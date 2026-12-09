@@ -36,7 +36,7 @@
 #include "resolver/modifiers.h"
 #include "resolver/resolver.h"
 
-namespace llk2
+namespace llk
 {
 
 /// The packer's input format (In_data_format) for Dest format `dest` and L1 format `out`: infer_pack_in for Blackhole,
@@ -214,4 +214,4 @@ constexpr Plan pack_plan(const Spec& src, const Spec& dst, const pack_modifiers&
 
 inline constexpr OpApi<pack_modifiers> pack_op {&pack_accepts, &pack_options, &pack_work, &pack_plan};
 
-} // namespace llk2
+} // namespace llk

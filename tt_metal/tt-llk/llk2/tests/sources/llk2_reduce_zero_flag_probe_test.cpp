@@ -21,7 +21,7 @@
 // the write did not see it.
 //
 // The math thread's part is llk-lib called directly (reduce_configure, then one of the forms); the unpack and pack
-// threads run what llk2::reduce and llk2::pack run.
+// threads run what llk::reduce and llk::pack run.
 
 #include <cstdint>
 
@@ -44,16 +44,16 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 constexpr DataFormat in_format  = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
-constexpr llk2::reduce_modifiers mods {.kind = IS_SUM ? llk2::ReduceKind::Sum : llk2::ReduceKind::Max};
+constexpr llk::reduce_modifiers mods {.kind = IS_SUM ? llk::ReduceKind::Sum : llk::ReduceKind::Max};
 
-inline constexpr auto& in_spec     = llk2::l1_spec<llk2::default_tile_dim, KT_DIM * llk2::default_tile_dim, in_format>;
-inline constexpr auto& scaler_spec = llk2::l1_spec<llk2::default_tile_dim, llk2::default_tile_dim, in_format>;
-inline constexpr auto& out_spec    = llk2::l1_spec<llk2::default_tile_dim, llk2::default_tile_dim, out_format>;
-inline constexpr auto& acc_spec    = llk2::dst_spec<llk2::default_tile_dim, llk2::default_tile_dim, llk2::kernel_dest_format>;
-using AccRing                      = llk2::DestRing<acc_spec>;
+inline constexpr auto& in_spec     = llk::l1_spec<llk::default_tile_dim, KT_DIM * llk::default_tile_dim, in_format>;
+inline constexpr auto& scaler_spec = llk::l1_spec<llk::default_tile_dim, llk::default_tile_dim, in_format>;
+inline constexpr auto& out_spec    = llk::l1_spec<llk::default_tile_dim, llk::default_tile_dim, out_format>;
+inline constexpr auto& acc_spec    = llk::dst_spec<llk::default_tile_dim, llk::default_tile_dim, llk::kernel_dest_format>;
+using AccRing                      = llk::DestRing<acc_spec>;
 
-constexpr const llk2::Resolved& resolved_reduce = llk2::resolved<llk2::reduce_op, in_spec, scaler_spec, mods>;
-constexpr llk2::llk_lib::reduce_params reduce_p = llk2::llk_lib::reduce_params_from(resolved_reduce.plan);
+constexpr const llk::Resolved& resolved_reduce = llk::resolved<llk::reduce_op, in_spec, scaler_spec, mods>;
+constexpr llk::llk_lib::reduce_params reduce_p = llk::llk_lib::reduce_params_from(resolved_reduce.plan);
 static_assert(reduce_p.tile_rows == 1, "one output tile per reduce");
 
 enum class Form
@@ -70,7 +70,7 @@ constexpr std::uint32_t forms = 4;
 template <bool WriteFlag>
 inline __attribute__((always_inline)) void reduce_execute_waited(std::uint32_t dest_row)
 {
-    using namespace llk2::llk_lib;
+    using namespace llk::llk_lib;
     using namespace hal::counters::rwc;
     constexpr auto& P                         = reduce_p;
     constexpr std::uint32_t default_zero_flag = src_zero_flag_disabled(P.src_a_format, P.src_b_format) ? 1u : 0u;
@@ -97,11 +97,11 @@ inline __attribute__((always_inline)) void reduce_execute_waited(std::uint32_t d
     reduce_zero_face<P>(dest_row, 3);
 }
 
-/// llk2::reduce (compute_api/reduce.h) with the math thread's execute in form F.
+/// llk::reduce (compute_api/reduce.h) with the math thread's execute in form F.
 template <Form F, class In, class Scaler, class Acc>
 inline __attribute__((always_inline)) auto probe_reduce(const In& in, const Scaler& scaler, const Acc& acc)
 {
-    using namespace llk2;
+    using namespace llk;
     using hal::sync::StallCondition;
     using hal::sync::StallTarget;
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, in_spec>();
@@ -133,20 +133,20 @@ inline __attribute__((always_inline)) auto probe_reduce(const In& in, const Scal
 template <Form F, class In, class Scaler, class Out>
 inline __attribute__((always_inline)) void run_form(const In& in, const Scaler& scaler, const Out& out)
 {
-    const auto y = probe_reduce<F>(in, scaler, llk2::reserve_back<AccRing>());
-    llk2::pack(y, out);
-    llk2::release(y);
+    const auto y = probe_reduce<F>(in, scaler, llk::reserve_back<AccRing>());
+    llk::pack(y, out);
+    llk::release(y);
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
-    const auto in     = llk2::Tensor<in_spec>(params.buffer_A[0]);
-    const auto scaler = llk2::Tensor<scaler_spec>(params.buffer_B[0]);
+    const auto in     = llk::Tensor<in_spec>(params.buffer_A[0]);
+    const auto scaler = llk::Tensor<scaler_spec>(params.buffer_B[0]);
     for (std::uint32_t rep = 0; rep < REPS; rep++)
     {
-        run_form<Form::Library>(in, scaler, llk2::Tensor<out_spec>(params.buffer_Res[rep * forms + 0]));
-        run_form<Form::Waited>(in, scaler, llk2::Tensor<out_spec>(params.buffer_Res[rep * forms + 1]));
-        run_form<Form::PoolsFlagOn>(in, scaler, llk2::Tensor<out_spec>(params.buffer_Res[rep * forms + 2]));
-        run_form<Form::MovesFlagOff>(in, scaler, llk2::Tensor<out_spec>(params.buffer_Res[rep * forms + 3]));
+        run_form<Form::Library>(in, scaler, llk::Tensor<out_spec>(params.buffer_Res[rep * forms + 0]));
+        run_form<Form::Waited>(in, scaler, llk::Tensor<out_spec>(params.buffer_Res[rep * forms + 1]));
+        run_form<Form::PoolsFlagOn>(in, scaler, llk::Tensor<out_spec>(params.buffer_Res[rep * forms + 2]));
+        run_form<Form::MovesFlagOff>(in, scaler, llk::Tensor<out_spec>(params.buffer_Res[rep * forms + 3]));
     }
 }

@@ -9,7 +9,7 @@
 
 #include <cstdint>
 
-namespace llk2
+namespace llk
 {
 
 /// The reduction a reduce applies.
@@ -27,4 +27,4 @@ enum class ReduceDim : std::uint8_t
     Scalar ///< over every datum (LLK 1.0's REDUCE_SCALAR). Not ported: the Resolver refuses it
 };
 
-} // namespace llk2
+} // namespace llk

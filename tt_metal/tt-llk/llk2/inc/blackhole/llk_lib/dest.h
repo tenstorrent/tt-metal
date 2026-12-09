@@ -62,7 +62,7 @@
 #include "tensix_types.h" // DEST_REGISTER_FULL_SIZE
 #include "tensor/tensor.h"
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 using hal::sync::SemaphoreCondition;
@@ -183,4 +183,4 @@ inline __attribute__((always_inline)) void ring_release()
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib

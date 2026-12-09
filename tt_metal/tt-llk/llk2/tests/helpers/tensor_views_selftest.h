@@ -15,7 +15,7 @@
 
 #include "tensor/tensor.h"
 
-namespace llk2::views_selftest
+namespace llk::views_selftest
 {
 
 inline constexpr const auto& s_spec = l1_spec<3 * 32, 16 * 32, DataFormat::Float16_b>; // [3, 16] tiles
@@ -77,4 +77,4 @@ inline void views_hold()
         &narrow_up_to<Cols, 8>(s, 4, 5).spec == &u.spec && &narrow_up_to<Rows, 2>(s, 1, 1).spec == &v.spec, "cols_up_to and rows_up_to are narrow_up_to");
 }
 
-} // namespace llk2::views_selftest
+} // namespace llk::views_selftest

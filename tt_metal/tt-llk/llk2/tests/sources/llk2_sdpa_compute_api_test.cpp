@@ -50,7 +50,7 @@ namespace
 
 constexpr DataFormat format = static_cast<DataFormat>(UNPACK_A_IN); // the host's choice for BF16 inputs
 // S, P, L and 1 / L: with a 32-bit Dest the host keeps them in Float32 (sdpa_program_factory.cpp: qk_im_df, sum_df).
-constexpr DataFormat wide_format = llk2::kernel_settings.dest_fp32 ? DataFormat::Float32 : format;
+constexpr DataFormat wide_format = llk::kernel_settings.dest_fp32 ? DataFormat::Float32 : format;
 
 // MASK, the test's mask kind.
 constexpr std::uint32_t no_mask          = 0;
@@ -154,8 +154,8 @@ constexpr T get_arg_val(int i)
 void run_kernel(RUNTIME_PARAMETERS params)
 {
     using llk2_test::buffer_configs;
-    constexpr std::uint32_t page    = llk2::tile_bytes(format, llk2::default_tile_datums);
-    constexpr std::uint32_t wide    = llk2::tile_bytes(wide_format, llk2::default_tile_datums) / page; // pages of `format` a wide_format tile takes
+    constexpr std::uint32_t page    = llk::tile_bytes(format, llk::default_tile_datums);
+    constexpr std::uint32_t wide    = llk::tile_bytes(wide_format, llk::default_tile_datums) / page; // pages of `format` a wide_format tile takes
     constexpr std::uint32_t chunks  = (KEEP_KV ? 1 : Q_CHUNKS) * K_CHUNKS; // K and V chunks the kernel pops
     constexpr std::uint32_t k_tiles = chunks * DHT * SK, v_tiles = chunks * SK * VDHT;
     constexpr std::uint32_t mask_tiles  = MASK == mask_tensor ? Q_CHUNKS * K_CHUNKS * SQ * SK : (MASK == partial_key_tile ? 2 : 0);

@@ -25,7 +25,7 @@
 
 #ifdef LLK2_SFPU_THREAD
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 /*
@@ -779,6 +779,6 @@ inline void vec_exp_even_columns_iterations()
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib
 
 #endif // LLK2_SFPU_THREAD

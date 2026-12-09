@@ -44,7 +44,7 @@
 #include "kernel_settings.h"
 #include "resolver/plan.h"
 
-namespace llk2
+namespace llk
 {
 
 /// What accepts returns: whether the op can run, as the named parts of its rule (the form of an op's file, above).
@@ -112,4 +112,4 @@ inline constexpr bool accepted = accepted_parts<Api, A, B, Mods>.all();
 template <const auto& Api, const Spec& A, const Spec& B, auto Mods>
 inline constexpr Resolved resolved = resolve(Api, A, B, Mods, kernel_settings);
 
-} // namespace llk2
+} // namespace llk

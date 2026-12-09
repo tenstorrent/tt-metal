@@ -12,15 +12,15 @@
 //   by count: math waits only when every section is in use, so with two sections math works on the next block while
 //   the pack thread still reads the last one.
 //
-//     using AccRing  = llk2::DestRing<acc_spec>;        // a view of the kernel's Dest ring: each section as acc_spec
-//     const auto acc = llk2::reserve_back<AccRing>();   // math: wait for a free section. Every thread: a Dest tensor
+//     using AccRing  = llk::DestRing<acc_spec>;        // a view of the kernel's Dest ring: each section as acc_spec
+//     const auto acc = llk::reserve_back<AccRing>();   // math: wait for a free section. Every thread: a Dest tensor
 //                                                       // at that section's first row, zero, the FPU's
-//     const auto y   = llk2::matmul(x, w, acc);         // ops write it and return it (compute_api/sync.h)
-//     const auto out = llk2::pack(y, slot);             // the math -> pack hand-off is inside pack
-//     llk2::release(y);                                 // pack: once the packer has read it, zero the section and
+//     const auto y   = llk::matmul(x, w, acc);         // ops write it and return it (compute_api/sync.h)
+//     const auto out = llk::pack(y, slot);             // the math -> pack hand-off is inside pack
+//     llk::release(y);                                 // pack: once the packer has read it, zero the section and
 //                                                       // give it back. Every thread: on to the next section
 //
-//   For tests, a Dest tensor at a fixed row: llk2::dst_tensor<Rows, Cols, Format>(row) (tensor/tensor.h). Nobody's,
+//   For tests, a Dest tensor at a fixed row: llk::dst_tensor<Rows, Cols, Format>(row) (tensor/tensor.h). Nobody's,
 //   so the first op waits for no one. Write after read by identity: complete<Thread::Math>(out) after its last pack, before
 //   math writes it again (compute_api/sync.h). Nothing zeroes it.
 //
@@ -29,10 +29,10 @@
 // mixes Dest tensors of different shapes freely; each reserve_back takes the ring's next section, whichever view it
 // goes through:
 //
-//     using ScoreRing = llk2::DestRing<qk_spec>;        // [1 x 8] tiles: a whole 16-bit section
-//     using OutRing   = llk2::DestRing<out_spec>;       // [1 x 4] tiles
-//     const auto s = llk2::reserve_back<ScoreRing>();   // section 0
-//     const auto o = llk2::reserve_back<OutRing>();     // section 1: both held at once
+//     using ScoreRing = llk::DestRing<qk_spec>;        // [1 x 8] tiles: a whole 16-bit section
+//     using OutRing   = llk::DestRing<out_spec>;       // [1 x 4] tiles
+//     const auto s = llk::reserve_back<ScoreRing>();   // section 0
+//     const auto o = llk::reserve_back<OutRing>();     // section 1: both held at once
 //     ...  release(s); release(o);                      // in reserve order
 //
 // Rules:
@@ -56,7 +56,7 @@
 #include "llk_lib/dest.h"
 #include "tensor/tensor.h"
 
-namespace llk2
+namespace llk
 {
 
 /// A view of the kernel's Dest ring whose sections each hold one tensor with spec S. A type: name it, then
@@ -106,4 +106,4 @@ inline __attribute__((always_inline)) auto reserve_back()
     return Tensor<owned_by<Ring::spec, Thread::Math, Exu::Fpu>, DestRingRelease<Ring>>(row, DestRingRelease<Ring> {row});
 }
 
-} // namespace llk2
+} // namespace llk

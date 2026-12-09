@@ -23,7 +23,7 @@
 #include "resolver/vec_function.h"    // VecFunction
 #include "tensor/tensor.h"
 
-namespace llk2
+namespace llk
 {
 
 /// Where an operand goes, or where math reads it from.
@@ -249,4 +249,4 @@ struct Plan
     Work work;       ///< loop counts and tile geometry
 };
 
-} // namespace llk2
+} // namespace llk

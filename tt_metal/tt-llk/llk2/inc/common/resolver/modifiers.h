@@ -32,7 +32,7 @@
 #include "resolver/vec_function.h"    // VecFunction
 #include "tensor/tensor.h"            // Thread
 
-namespace llk2
+namespace llk
 {
 
 /// Modifiers of matmul.
@@ -105,4 +105,4 @@ struct pack_modifiers
                                   ///< Off overwrites dst (dst = the sum), On adds as well (dst += the sum)
 };
 
-} // namespace llk2
+} // namespace llk

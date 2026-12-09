@@ -13,7 +13,7 @@
 
 #ifdef LLK2_SFPU_THREAD
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 // relu_max(x) = max(min(x, threshold), 0): two SFPSWAP min/max folds in place of two predicated
@@ -75,6 +75,6 @@ inline void vec_relu_max_init()
 {
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib
 
 #endif // LLK2_SFPU_THREAD

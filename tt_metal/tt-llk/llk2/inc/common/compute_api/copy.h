@@ -29,7 +29,7 @@
 #include "llk_lib/unpack.h"
 #include "resolver/copy.h"
 
-namespace llk2
+namespace llk
 {
 
 /// src, tile i to tile i, each tile transposed when Mods.transpose is set, written to acc and returned as math's.
@@ -57,4 +57,4 @@ inline __attribute__((always_inline)) auto copy(const Tensor<A, RA>& src, const 
     return result_of<Thread::Math, Exu::Fpu, r.work>(acc, counts);
 }
 
-} // namespace llk2
+} // namespace llk

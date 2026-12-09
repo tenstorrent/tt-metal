@@ -23,7 +23,7 @@
 #include "hal/sync.h"
 #include "llk_assert.h"
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 /// ckernel::semaphore::UNPACK_SYNC: config contexts handed to the unpackers and not yet finished.
@@ -77,4 +77,4 @@ inline __attribute__((always_inline)) void semaphore_setup_once()
     LLK_ASSERT(semaphore_max<S> == Max, "semaphore set up with another maximum earlier in this kernel");
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib

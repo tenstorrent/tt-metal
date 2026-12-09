@@ -17,7 +17,7 @@
 
 #include "resolver/resolver.h"
 
-namespace llk2
+namespace llk
 {
 
 /// accepts: see the file comment. T is the word's type.
@@ -29,4 +29,4 @@ constexpr Accepts read_value_accepts(const Spec& t)
     return {.storage = storage, .formats = formats};
 }
 
-} // namespace llk2
+} // namespace llk

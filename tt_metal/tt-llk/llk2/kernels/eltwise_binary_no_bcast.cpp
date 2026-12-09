@@ -44,7 +44,7 @@
 namespace
 {
 
-using namespace llk2;
+using namespace llk;
 
 constexpr std::uint32_t tiles_per_cycle = get_compile_time_arg_val(0); // compile-time arg 0 of the 1.0 kernel
 constexpr std::uint32_t binary_op       = get_named_compile_time_arg_val("binary_op");

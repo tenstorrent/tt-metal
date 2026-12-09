@@ -31,7 +31,7 @@
 // its tile where it has only one (Row: one tile row, so back to its first tile every run; Col: one tile per row, so
 // it stays inside a run; Scalar: one tile). The unpacker reads only the faces the broadcast reads (unpack.h).
 // A tile row is the operand's tile-row step (tile_row_step): its own width when it is contiguous, its parent's when
-// it is a window of a wider tile grid (llk2::cols of a tensor with several tile rows), as in matmul and reduce.
+// it is a window of a wider tile grid (llk::cols of a tensor with several tile rows), as in matmul and reduce.
 // (1.0's SDPA sub holds a column-broadcast in1 in SrcB for the run instead, llk_unpack_AB_sub_bcast_col_custom: the
 // same result with tile_cols - 1 fewer tiles through unpacker 1 per run.)
 //
@@ -52,7 +52,7 @@
 #include "resolver/modifiers.h"
 #include "resolver/resolver.h"
 
-namespace llk2
+namespace llk
 {
 
 /// The Dest format an eltwise binary writes: FP32 with a 32-bit Dest, else FP16 or BF16 by the Src style (ELWADD.md).
@@ -234,4 +234,4 @@ inline constexpr OpApi<eltwise_binary_modifiers> mul_op {
     &eltwise_binary_plan<BinaryFunction::Mul>,
 };
 
-} // namespace llk2
+} // namespace llk

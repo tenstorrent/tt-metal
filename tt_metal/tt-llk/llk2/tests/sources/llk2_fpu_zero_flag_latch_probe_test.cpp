@@ -8,9 +8,9 @@
 // A copy through SrcA moves each tile to Dest with MOVA2Ds (four cycles in the FPU). MOVA2D flushes a SrcA datum whose
 // low eight bits are 0 unless the flag is set (tt-isa-documentation, MOVA2D.md). Every repetition copies the same
 // tiles, half of them BF16 denormals, in three forms, each packed to its own output tiles:
-//   0  Default   llk2::copy as it is: the flag is clear
+//   0  Default   llk::copy as it is: the flag is clear
 //   1  FlagOn    the flag is set (with a wait for the FPU) before the MOVA2Ds
-//   2  Behind    llk2::copy as it is, then the flag is set rep * NOP_STEP NOPs behind the last MOVA2D with no wait
+//   2  Behind    llk::copy as it is, then the flag is set rep * NOP_STEP NOPs behind the last MOVA2D with no wait
 //                for the FPU, then a wait
 // Behind must equal Default. Measured: so does FlagOn (a BF16 denormal comes out as 0 whatever the flag); see
 // test_llk2_fpu_zero_flag_latch_probe.py. reduce.h writes the flag right behind its last pool and its last MOVB2D
@@ -38,25 +38,25 @@ std::uint32_t math_sync_tile_dst_index = 0;
 constexpr DataFormat in_format  = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
 
-inline constexpr auto& in_spec  = llk2::l1_spec<llk2::default_tile_dim, TILES * llk2::default_tile_dim, in_format>;
-inline constexpr auto& out_spec = llk2::l1_spec<llk2::default_tile_dim, TILES * llk2::default_tile_dim, out_format>;
-inline constexpr auto& acc_spec = llk2::dst_spec<llk2::default_tile_dim, TILES * llk2::default_tile_dim, llk2::kernel_dest_format>;
-using AccRing                   = llk2::DestRing<acc_spec>;
+inline constexpr auto& in_spec  = llk::l1_spec<llk::default_tile_dim, TILES * llk::default_tile_dim, in_format>;
+inline constexpr auto& out_spec = llk::l1_spec<llk::default_tile_dim, TILES * llk::default_tile_dim, out_format>;
+inline constexpr auto& acc_spec = llk::dst_spec<llk::default_tile_dim, TILES * llk::default_tile_dim, llk::kernel_dest_format>;
+using AccRing                   = llk::DestRing<acc_spec>;
 
-constexpr const llk2::Resolved& resolved_copy = llk2::resolved<llk2::copy_op, in_spec, in_spec, llk2::copy_modifiers {}>;
-static_assert(resolved_copy.plan.in0.to == llk2::Where::SrcA, "the copy goes through SrcA (MOVA2D)");
-constexpr llk2::llk_lib::copy_params copy_p = llk2::llk_lib::copy_params_from(resolved_copy.plan);
+constexpr const llk::Resolved& resolved_copy = llk::resolved<llk::copy_op, in_spec, in_spec, llk::copy_modifiers {}>;
+static_assert(resolved_copy.plan.in0.to == llk::Where::SrcA, "the copy goes through SrcA (MOVA2D)");
+constexpr llk::llk_lib::copy_params copy_p = llk::llk_lib::copy_params_from(resolved_copy.plan);
 
 inline __attribute__((always_inline)) void set_src_zero_flag_disabled()
 {
     ckernel::cfg_reg_rmw_tensix<ALU_ACC_CTRL_Zero_Flag_disabled_src_RMW>(1);
 }
 
-/// llk2::copy (compute_api/copy.h) with the flag set before the math thread's MOVA2Ds.
+/// llk::copy (compute_api/copy.h) with the flag set before the math thread's MOVA2Ds.
 template <class Src, class Acc>
 inline __attribute__((always_inline)) auto copy_flag_on(const Src& src, const Acc& acc)
 {
-    using namespace llk2;
+    using namespace llk;
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, in_spec>();
     llk_lib::acquire<Thread::Math, Exu::Fpu, acc_spec>();
     llk_lib::unpack<Thread::Unpack, resolved_copy.plan>(WorkCounts<resolved_copy.work> {}, src.address);
@@ -72,21 +72,21 @@ inline __attribute__((always_inline)) auto copy_flag_on(const Src& src, const Ac
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
-    const auto src = llk2::Tensor<in_spec>(params.buffer_A[0]);
+    const auto src = llk::Tensor<in_spec>(params.buffer_A[0]);
     for (std::uint32_t rep = 0; rep < REPS; rep++)
     {
         {
-            const auto y = llk2::copy(src, llk2::reserve_back<AccRing>());
-            llk2::pack(y, llk2::Tensor<out_spec>(params.buffer_Res[(3 * rep + 0) * TILES]));
-            llk2::release(y);
+            const auto y = llk::copy(src, llk::reserve_back<AccRing>());
+            llk::pack(y, llk::Tensor<out_spec>(params.buffer_Res[(3 * rep + 0) * TILES]));
+            llk::release(y);
         }
         {
-            const auto y = copy_flag_on(src, llk2::reserve_back<AccRing>());
-            llk2::pack(y, llk2::Tensor<out_spec>(params.buffer_Res[(3 * rep + 1) * TILES]));
-            llk2::release(y);
+            const auto y = copy_flag_on(src, llk::reserve_back<AccRing>());
+            llk::pack(y, llk::Tensor<out_spec>(params.buffer_Res[(3 * rep + 1) * TILES]));
+            llk::release(y);
         }
         {
-            const auto y = llk2::copy(src, llk2::reserve_back<AccRing>());
+            const auto y = llk::copy(src, llk::reserve_back<AccRing>());
 #ifdef LLK_TRISC_MATH
             for (std::uint32_t nop = 0; nop < rep * NOP_STEP; nop++)
             {
@@ -95,8 +95,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_src_zero_flag_disabled();
             TTI_STALLWAIT(ckernel::p_stall::STALL_THREAD, ckernel::p_stall::MATH);
 #endif
-            llk2::pack(y, llk2::Tensor<out_spec>(params.buffer_Res[(3 * rep + 2) * TILES]));
-            llk2::release(y);
+            llk::pack(y, llk::Tensor<out_spec>(params.buffer_Res[(3 * rep + 2) * TILES]));
+            llk::release(y);
         }
     }
 }

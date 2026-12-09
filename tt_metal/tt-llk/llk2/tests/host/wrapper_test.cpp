@@ -23,8 +23,8 @@
 
 namespace
 {
-using namespace llk2;
-namespace w = llk2::wrapper;
+using namespace llk;
+namespace w = llk::wrapper;
 
 enum class Format : std::uint8_t
 {

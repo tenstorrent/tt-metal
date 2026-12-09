@@ -38,15 +38,15 @@ std::uint32_t math_sync_tile_dst_index = 0;
 constexpr DataFormat in0_format = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat in1_format = static_cast<DataFormat>(UNPACK_B_IN);
 constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
-constexpr std::uint32_t tile    = llk2::default_tile_dim;
+constexpr std::uint32_t tile    = llk::default_tile_dim;
 
-inline constexpr auto& in0_spec = llk2::l1_spec<tile, (SFPU_OP ? TILES : KT_DIM) * tile, in0_format>; // SFPU_OP: the tensor itself
-inline constexpr auto& in1_spec = llk2::l1_spec<KT_DIM * tile, TILES * tile, in1_format>;
-inline constexpr auto& out_spec = llk2::l1_spec<tile, TILES * tile, out_format>;
-inline constexpr auto& acc_spec = llk2::dst_spec<tile, TILES * tile, llk2::kernel_dest_format>;
+inline constexpr auto& in0_spec = llk::l1_spec<tile, (SFPU_OP ? TILES : KT_DIM) * tile, in0_format>; // SFPU_OP: the tensor itself
+inline constexpr auto& in1_spec = llk::l1_spec<KT_DIM * tile, TILES * tile, in1_format>;
+inline constexpr auto& out_spec = llk::l1_spec<tile, TILES * tile, out_format>;
+inline constexpr auto& acc_spec = llk::dst_spec<tile, TILES * tile, llk::kernel_dest_format>;
 
-constexpr llk2::pack_modifiers plain_pack {.relu = false};
-constexpr llk2::pack_modifiers relu_pack {.relu = true};
+constexpr llk::pack_modifiers plain_pack {.relu = false};
+constexpr llk::pack_modifiers relu_pack {.relu = true};
 
 /// The round's op into acc: a copy of a and a silu on the math thread's SFPU (Sfpu), or the matmul a b.
 template <bool Sfpu, class A, class B, class Acc>
@@ -54,35 +54,35 @@ inline __attribute__((always_inline)) auto math_op(const A& a, const B& b, const
 {
     if constexpr (Sfpu)
     {
-        return llk2::vec_silu<llk2::vec_modifiers {.thread = llk2::Thread::Math}>(llk2::copy(a, acc));
+        return llk::vec_silu<llk::vec_modifiers {.thread = llk::Thread::Math}>(llk::copy(a, acc));
     }
     else
     {
-        return llk2::matmul(a, b, acc);
+        return llk::matmul(a, b, acc);
     }
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
-    const auto a = llk2::Tensor<in0_spec>(params.buffer_A[0]);
-    const auto b = llk2::Tensor<in1_spec>(params.buffer_B[0]);
+    const auto a = llk::Tensor<in0_spec>(params.buffer_A[0]);
+    const auto b = llk::Tensor<in1_spec>(params.buffer_B[0]);
 
-    using AccRing = llk2::DestRing<acc_spec>;
+    using AccRing = llk::DestRing<acc_spec>;
     for (std::uint32_t round = 0; round < ROUNDS; round++)
     {
-        const auto out = llk2::Tensor<out_spec>(params.buffer_Res[round * TILES]);
+        const auto out = llk::Tensor<out_spec>(params.buffer_Res[round * TILES]);
         const auto run = [&](const auto& y)
         {
             if (round % 2 == 0)
             {
-                llk2::pack<plain_pack>(y, out);
+                llk::pack<plain_pack>(y, out);
             }
             else
             {
-                llk2::pack<relu_pack>(y, out);
+                llk::pack<relu_pack>(y, out);
             }
-            llk2::release(y);
+            llk::release(y);
         };
-        run(math_op<SFPU_OP>(a, b, llk2::reserve_back<AccRing>()));
+        run(math_op<SFPU_OP>(a, b, llk::reserve_back<AccRing>()));
     }
 }

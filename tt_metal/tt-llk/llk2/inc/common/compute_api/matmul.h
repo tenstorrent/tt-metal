@@ -29,7 +29,7 @@
 #include "llk_lib/unpack.h"
 #include "resolver/matmul.h"
 
-namespace llk2
+namespace llk
 {
 
 /// acc + in0 * in1, every K step, written to acc and returned as the FPU's. in0 [M, K] and in1 [K, N] in L1, acc [M, N]
@@ -65,4 +65,4 @@ inline __attribute__((always_inline)) auto matmul(const Tensor<A, RA>& in0, cons
     return result_of<Thread::Math, Exu::Fpu, r.work>(acc, counts);
 }
 
-} // namespace llk2
+} // namespace llk

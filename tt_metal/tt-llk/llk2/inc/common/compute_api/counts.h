@@ -21,7 +21,7 @@
 #include "llk_assert.h"
 #include "resolver/work_counts.h"
 
-namespace llk2
+namespace llk
 {
 
 namespace detail
@@ -102,4 +102,4 @@ inline __attribute__((always_inline)) auto result_of(const Tensor<D, RD>& acc, [
     }
 }
 
-} // namespace llk2
+} // namespace llk

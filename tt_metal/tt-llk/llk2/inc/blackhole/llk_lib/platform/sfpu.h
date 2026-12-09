@@ -12,7 +12,7 @@
 // HAL gap: the Blackhole HAL has no vector unit (SFPU) file. These are the SFPU instructions llk-lib issues as
 // encoded words (the fast exp's SFPLOADMACRO programming and the lane control reset), typed the way the HAL types
 // its own; the rest of the SFPU's instruction set is reached through SFPI and the TTI_SFP* macros in the vec bodies.
-namespace llk2::platform::sfpu
+namespace llk::platform::sfpu
 {
 
 /**
@@ -74,7 +74,7 @@ constexpr std::uint32_t shift_by_register_operation()
 template <ShiftByRegister Operation>
 inline __attribute__((always_inline)) void shift_by_register()
 {
-    ::llk2::platform::issue<(shift_by_register_operation<Operation>())>();
+    ::llk::platform::issue<(shift_by_register_operation<Operation>())>();
 }
 
 /**
@@ -119,7 +119,7 @@ constexpr std::uint32_t load_immediate_operation()
 template <LoadImmediate Operation>
 inline __attribute__((always_inline)) void load_immediate()
 {
-    ::llk2::platform::issue<(load_immediate_operation<Operation>())>();
+    ::llk::platform::issue<(load_immediate_operation<Operation>())>();
 }
 
 /**
@@ -203,7 +203,7 @@ constexpr std::uint32_t configure_operation()
 template <Configure Operation>
 inline __attribute__((always_inline)) void configure()
 {
-    ::llk2::platform::issue<(configure_operation<Operation>())>();
+    ::llk::platform::issue<(configure_operation<Operation>())>();
 }
 
 /**
@@ -328,7 +328,7 @@ template <MacroInstruction Register, std::uint32_t Operation>
 inline __attribute__((always_inline)) void install_macro_instruction()
 {
     constexpr std::uint32_t destination_field = 0xFu << 4;
-    ::llk2::platform::issue<((Operation & ~destination_field) | (static_cast<std::uint32_t>(Register) << 4))>();
+    ::llk::platform::issue<((Operation & ~destination_field) | (static_cast<std::uint32_t>(Register) << 4))>();
 }
 
 /**
@@ -384,7 +384,7 @@ template <LoadMacro Operation>
 inline __attribute__((always_inline)) void load_macro()
 {
     static_assert(static_cast<std::uint32_t>(Operation.destination) < 4, "LOADMACRO loads L0-L3");
-    ::llk2::platform::issue<(load_macro_operation<Operation>())>();
+    ::llk::platform::issue<(load_macro_operation<Operation>())>();
 }
 
-} // namespace llk2::platform::sfpu
+} // namespace llk::platform::sfpu

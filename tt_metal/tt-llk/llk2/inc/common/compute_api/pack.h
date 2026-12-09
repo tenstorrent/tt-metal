@@ -61,7 +61,7 @@
 #include "llk_lib/sync.h"
 #include "resolver/pack.h"
 
-namespace llk2
+namespace llk
 {
 
 namespace detail
@@ -113,4 +113,4 @@ inline __attribute__((always_inline)) auto pack(const Tensor<D, RD>& src, const 
     return detail::pack<Mods>(src, dst, accumulate);
 }
 
-} // namespace llk2
+} // namespace llk

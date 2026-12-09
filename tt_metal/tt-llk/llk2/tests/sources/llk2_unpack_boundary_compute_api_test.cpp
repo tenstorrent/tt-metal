@@ -44,11 +44,11 @@ constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
 constexpr std::uint32_t side    = 2; // a, b and every result are [side, side] tiles
 constexpr std::uint32_t tiles   = side * side;
 
-inline constexpr auto& in_spec  = llk2::l1_spec<side * llk2::default_tile_dim, side * llk2::default_tile_dim, in_format>;
-inline constexpr auto& out_spec = llk2::l1_spec<side * llk2::default_tile_dim, side * llk2::default_tile_dim, out_format>;
-inline constexpr auto& acc_spec = llk2::dst_spec<side * llk2::default_tile_dim, side * llk2::default_tile_dim, llk2::kernel_dest_format>;
+inline constexpr auto& in_spec  = llk::l1_spec<side * llk::default_tile_dim, side * llk::default_tile_dim, in_format>;
+inline constexpr auto& out_spec = llk::l1_spec<side * llk::default_tile_dim, side * llk::default_tile_dim, out_format>;
+inline constexpr auto& acc_spec = llk::dst_spec<side * llk::default_tile_dim, side * llk::default_tile_dim, llk::kernel_dest_format>;
 
-using AccRing = llk2::DestRing<acc_spec>;
+using AccRing = llk::DestRing<acc_spec>;
 
 enum class Op
 {
@@ -67,19 +67,19 @@ inline __attribute__((always_inline)) auto compute(const A& a, const B& b, const
 {
     if constexpr (O == Op::MatmulTransposed)
     {
-        return llk2::matmul<llk2::matmul_modifiers {.transpose_in1 = true}>(a, b, acc);
+        return llk::matmul<llk::matmul_modifiers {.transpose_in1 = true}>(a, b, acc);
     }
     else if constexpr (O == Op::Matmul)
     {
-        return llk2::matmul(a, b, acc);
+        return llk::matmul(a, b, acc);
     }
     else if constexpr (O == Op::AddRowBias)
     {
-        return llk2::add<llk2::add_modifiers {.bcast = llk2::Broadcast::Row}>(a, llk2::row(b, 0), acc);
+        return llk::add<llk::add_modifiers {.bcast = llk::Broadcast::Row}>(a, llk::row(b, 0), acc);
     }
     else
     {
-        return llk2::add(a, b, acc);
+        return llk::add(a, b, acc);
     }
 }
 
@@ -92,18 +92,18 @@ inline __attribute__((always_inline)) void run_op(const A& a, const B& b, const 
     {
     }
 #endif
-    const auto y = compute<O>(a, b, llk2::reserve_back<AccRing>());
-    llk2::pack(y, out);
-    llk2::release(y);
+    const auto y = compute<O>(a, b, llk::reserve_back<AccRing>());
+    llk::pack(y, out);
+    llk::release(y);
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
-    const auto a = llk2::Tensor<in_spec>(params.buffer_A[0]);
-    const auto b = llk2::Tensor<in_spec>(params.buffer_B[0]);
+    const auto a = llk::Tensor<in_spec>(params.buffer_A[0]);
+    const auto b = llk::Tensor<in_spec>(params.buffer_B[0]);
     for (std::uint32_t round = 0; round < ROUNDS; round++)
     {
-        run_op<first_op>(a, b, llk2::Tensor<out_spec>(params.buffer_Res[2 * round * tiles]));
-        run_op<second_op>(a, b, llk2::Tensor<out_spec>(params.buffer_Res[(2 * round + 1) * tiles]));
+        run_op<first_op>(a, b, llk::Tensor<out_spec>(params.buffer_Res[2 * round * tiles]));
+        run_op<second_op>(a, b, llk::Tensor<out_spec>(params.buffer_Res[(2 * round + 1) * tiles]));
     }
 }

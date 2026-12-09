@@ -13,7 +13,7 @@
 
 #ifdef LLK2_SFPU_THREAD
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 /// x * sigmoid(x) on Iterations iterations, the sigmoid in its exact form. Fast is not read: silu has one form.
@@ -54,6 +54,6 @@ inline void vec_silu_init()
     vec_sigmoid_init<false /*Fast*/, Fp32>();
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib
 
 #endif // LLK2_SFPU_THREAD

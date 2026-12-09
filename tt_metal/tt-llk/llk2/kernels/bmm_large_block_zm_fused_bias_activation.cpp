@@ -78,7 +78,7 @@
 namespace
 {
 
-using namespace llk2;
+using namespace llk;
 
 // The 1.0 kernel's positional compile-time args this one reads; the others it ignores.
 constexpr std::uint32_t in0_block_w       = get_compile_time_arg_val(0);  // compile-time arg 0 of the 1.0 kernel: K tiles per block

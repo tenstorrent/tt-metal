@@ -136,7 +136,7 @@
 #include "llk_lib/platform/limits.h"
 #pragma GCC diagnostic pop
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 namespace cfg = hal::cfg;
@@ -706,4 +706,4 @@ inline __attribute__((always_inline)) void pack(const WorkCounts<Pl.work>& count
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib

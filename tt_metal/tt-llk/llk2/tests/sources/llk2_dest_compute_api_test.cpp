@@ -39,59 +39,59 @@ std::uint32_t math_sync_tile_dst_index = 0;
 constexpr DataFormat in0_format = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat in1_format = static_cast<DataFormat>(UNPACK_B_IN);
 constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
-constexpr std::uint32_t tile    = llk2::default_tile_dim;
+constexpr std::uint32_t tile    = llk::default_tile_dim;
 
 static_assert(ADD_CT_DIM <= KT_DIM && ITERATIONS <= KT_DIM, "the add reads x_i's first tiles and B's tile row i");
 static_assert(!INTERLEAVE || DEST_SECTIONS == 2, "holding two Dest tensors at once takes two sections");
 
-inline constexpr auto& x_spec     = llk2::l1_spec<tile, KT_DIM * tile, in0_format>;             // x_i, [1, KT]
-inline constexpr auto& w_spec     = llk2::l1_spec<KT_DIM * tile, MM_CT_DIM * tile, in1_format>; // w, [KT, MM_CT]
-inline constexpr auto& a_spec     = llk2::l1_spec<tile, ADD_CT_DIM * tile, in0_format>;         // x_i's first ADD_CT tiles
-inline constexpr auto& b_spec     = llk2::l1_spec<tile, ADD_CT_DIM * tile, in1_format>;         // B_i
-inline constexpr auto& c_spec     = llk2::l1_spec<tile, tile, in1_format>;                      // B[i, MM_CT - 1]
-inline constexpr auto& mm_out     = llk2::l1_spec<tile, MM_CT_DIM * tile, out_format>;
-inline constexpr auto& add_out    = llk2::l1_spec<tile, ADD_CT_DIM * tile, out_format>;
-inline constexpr auto& one_out    = llk2::l1_spec<tile, tile, out_format>;
-inline constexpr auto& mm_spec    = llk2::dst_spec<tile, MM_CT_DIM * tile, llk2::kernel_dest_format>;  // [1 x MM_CT]: the score row
-inline constexpr auto& add_spec   = llk2::dst_spec<tile, ADD_CT_DIM * tile, llk2::kernel_dest_format>; // [1 x ADD_CT]: the output row
-inline constexpr auto& one_spec   = llk2::dst_spec<tile, tile, llk2::kernel_dest_format>;              // [1 x 1]: a statistics tile
+inline constexpr auto& x_spec     = llk::l1_spec<tile, KT_DIM * tile, in0_format>;             // x_i, [1, KT]
+inline constexpr auto& w_spec     = llk::l1_spec<KT_DIM * tile, MM_CT_DIM * tile, in1_format>; // w, [KT, MM_CT]
+inline constexpr auto& a_spec     = llk::l1_spec<tile, ADD_CT_DIM * tile, in0_format>;         // x_i's first ADD_CT tiles
+inline constexpr auto& b_spec     = llk::l1_spec<tile, ADD_CT_DIM * tile, in1_format>;         // B_i
+inline constexpr auto& c_spec     = llk::l1_spec<tile, tile, in1_format>;                      // B[i, MM_CT - 1]
+inline constexpr auto& mm_out     = llk::l1_spec<tile, MM_CT_DIM * tile, out_format>;
+inline constexpr auto& add_out    = llk::l1_spec<tile, ADD_CT_DIM * tile, out_format>;
+inline constexpr auto& one_out    = llk::l1_spec<tile, tile, out_format>;
+inline constexpr auto& mm_spec    = llk::dst_spec<tile, MM_CT_DIM * tile, llk::kernel_dest_format>;  // [1 x MM_CT]: the score row
+inline constexpr auto& add_spec   = llk::dst_spec<tile, ADD_CT_DIM * tile, llk::kernel_dest_format>; // [1 x ADD_CT]: the output row
+inline constexpr auto& one_spec   = llk::dst_spec<tile, tile, llk::kernel_dest_format>;              // [1 x 1]: a statistics tile
 constexpr std::uint32_t out_tiles = MM_CT_DIM + ADD_CT_DIM + 1;                                        // per iteration
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
-    using MmRing  = llk2::DestRing<mm_spec>; // three views of the kernel's one Dest ring
-    using AddRing = llk2::DestRing<add_spec>;
-    using OneRing = llk2::DestRing<one_spec>;
+    using MmRing  = llk::DestRing<mm_spec>; // three views of the kernel's one Dest ring
+    using AddRing = llk::DestRing<add_spec>;
+    using OneRing = llk::DestRing<one_spec>;
 
-    const auto w = llk2::Tensor<w_spec>(params.buffer_B[0]);
+    const auto w = llk::Tensor<w_spec>(params.buffer_B[0]);
     for (std::uint32_t i = 0; i < ITERATIONS; ++i)
     {
-        const auto x               = llk2::Tensor<x_spec>(params.buffer_A[i * KT_DIM]);
-        const auto a               = llk2::Tensor<a_spec>(params.buffer_A[i * KT_DIM]);
-        const auto b               = llk2::Tensor<b_spec>(params.buffer_B[i * MM_CT_DIM]);
-        const auto c               = llk2::Tensor<c_spec>(params.buffer_B[i * MM_CT_DIM + MM_CT_DIM - 1]);
+        const auto x               = llk::Tensor<x_spec>(params.buffer_A[i * KT_DIM]);
+        const auto a               = llk::Tensor<a_spec>(params.buffer_A[i * KT_DIM]);
+        const auto b               = llk::Tensor<b_spec>(params.buffer_B[i * MM_CT_DIM]);
+        const auto c               = llk::Tensor<c_spec>(params.buffer_B[i * MM_CT_DIM + MM_CT_DIM - 1]);
         const std::uint32_t out_at = i * out_tiles;
 
         if constexpr (INTERLEAVE)
         {
-            const auto y = llk2::matmul(x, w, llk2::reserve_back<MmRing>()); // one section
-            const auto z = llk2::add(a, b, llk2::reserve_back<AddRing>());   // the other, while y is still held
-            llk2::pack(y, llk2::Tensor<mm_out>(params.buffer_Res[out_at]));
-            llk2::release(y);
-            llk2::pack(z, llk2::Tensor<add_out>(params.buffer_Res[out_at + MM_CT_DIM]));
-            llk2::release(z);
+            const auto y = llk::matmul(x, w, llk::reserve_back<MmRing>()); // one section
+            const auto z = llk::add(a, b, llk::reserve_back<AddRing>());   // the other, while y is still held
+            llk::pack(y, llk::Tensor<mm_out>(params.buffer_Res[out_at]));
+            llk::release(y);
+            llk::pack(z, llk::Tensor<add_out>(params.buffer_Res[out_at + MM_CT_DIM]));
+            llk::release(z);
         }
         else
         {
-            const auto y = llk2::matmul(x, w, llk2::reserve_back<MmRing>());
-            llk2::pack(y, llk2::Tensor<mm_out>(params.buffer_Res[out_at]));
-            llk2::release(y);
-            const auto z = llk2::add(a, b, llk2::reserve_back<AddRing>());
-            llk2::pack(z, llk2::Tensor<add_out>(params.buffer_Res[out_at + MM_CT_DIM]));
-            llk2::release(z);
+            const auto y = llk::matmul(x, w, llk::reserve_back<MmRing>());
+            llk::pack(y, llk::Tensor<mm_out>(params.buffer_Res[out_at]));
+            llk::release(y);
+            const auto z = llk::add(a, b, llk::reserve_back<AddRing>());
+            llk::pack(z, llk::Tensor<add_out>(params.buffer_Res[out_at + MM_CT_DIM]));
+            llk::release(z);
         }
-        const auto s = llk2::copy(c, llk2::reserve_back<OneRing>());
-        llk2::pack(s, llk2::Tensor<one_out>(params.buffer_Res[out_at + MM_CT_DIM + ADD_CT_DIM]));
-        llk2::release(s);
+        const auto s = llk::copy(c, llk::reserve_back<OneRing>());
+        llk::pack(s, llk::Tensor<one_out>(params.buffer_Res[out_at + MM_CT_DIM + ADD_CT_DIM]));
+        llk::release(s);
     }
 }

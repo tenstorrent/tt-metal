@@ -54,7 +54,7 @@
 #include "llk_lib/unpack.h"
 #include "resolver/eltwise_binary.h"
 
-namespace llk2
+namespace llk
 {
 
 namespace detail
@@ -117,4 +117,4 @@ inline __attribute__((always_inline)) auto mul(const Tensor<A, RA>& in0, const T
     return detail::eltwise_binary<mul_op, Mods>(in0, in1, acc);
 }
 
-} // namespace llk2
+} // namespace llk

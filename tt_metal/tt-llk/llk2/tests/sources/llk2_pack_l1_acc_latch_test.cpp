@@ -44,16 +44,16 @@ constexpr DataFormat in0_format = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat in1_format = static_cast<DataFormat>(UNPACK_B_IN);
 constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
 
-inline constexpr auto& in0_spec  = llk2::l1_spec<llk2::default_tile_dim, llk2::default_tile_dim, in0_format>;
-inline constexpr auto& in1_spec  = llk2::l1_spec<llk2::default_tile_dim, TILES * llk2::default_tile_dim, in1_format>;
-inline constexpr auto& out_spec  = llk2::l1_spec<llk2::default_tile_dim, TILES * llk2::default_tile_dim, out_format>;
-inline constexpr auto& tile_spec = llk2::l1_spec<llk2::default_tile_dim, llk2::default_tile_dim, out_format>;
-inline constexpr auto& acc_spec  = llk2::dst_spec<llk2::default_tile_dim, TILES * llk2::default_tile_dim, llk2::kernel_dest_format>;
+inline constexpr auto& in0_spec  = llk::l1_spec<llk::default_tile_dim, llk::default_tile_dim, in0_format>;
+inline constexpr auto& in1_spec  = llk::l1_spec<llk::default_tile_dim, TILES * llk::default_tile_dim, in1_format>;
+inline constexpr auto& out_spec  = llk::l1_spec<llk::default_tile_dim, TILES * llk::default_tile_dim, out_format>;
+inline constexpr auto& tile_spec = llk::l1_spec<llk::default_tile_dim, llk::default_tile_dim, out_format>;
+inline constexpr auto& acc_spec  = llk::dst_spec<llk::default_tile_dim, TILES * llk::default_tile_dim, llk::kernel_dest_format>;
 
 static_assert(SWITCH_AT <= 16, "a tile is 16 PACRs");
 static_assert(!USE_MOP || SWITCH_AT == 16, "the MOP issues the whole tile: the switch can only follow it");
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 /// One Dest tile to one L1 tile, with Pack_L1_Acc switched from From to To behind PACR number SwitchAt - 1 and no
@@ -112,26 +112,26 @@ inline __attribute__((always_inline)) void latch_pack_tile(std::uint32_t dest_ro
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib
 
 /// The experiment's pack of every tile of src to the same tile of dst: the hand-off and the configure of a pack, then
 /// latch_pack_tile per tile. src_tile and dst_tile only carry the specs of one tile (a plain one-tile pack's Plan).
 template <
-    const llk2::TensorSpec<llk2::tensor_rank>& D,
+    const llk::TensorSpec<llk::tensor_rank>& D,
     class RD,
-    const llk2::TensorSpec<llk2::tensor_rank>& O,
+    const llk::TensorSpec<llk::tensor_rank>& O,
     class RO,
-    const llk2::TensorSpec<llk2::tensor_rank>& SrcTile,
+    const llk::TensorSpec<llk::tensor_rank>& SrcTile,
     class RSrcTile,
-    const llk2::TensorSpec<llk2::tensor_rank>& DstTile,
+    const llk::TensorSpec<llk::tensor_rank>& DstTile,
     class RDstTile>
 inline __attribute__((always_inline)) void latch_pack(
-    const llk2::Tensor<D, RD>& src,
-    const llk2::Tensor<O, RO>& dst,
-    const llk2::Tensor<SrcTile, RSrcTile>& /*src_tile*/,
-    const llk2::Tensor<DstTile, RDstTile>& /*dst_tile*/)
+    const llk::Tensor<D, RD>& src,
+    const llk::Tensor<O, RO>& dst,
+    const llk::Tensor<SrcTile, RSrcTile>& /*src_tile*/,
+    const llk::Tensor<DstTile, RDstTile>& /*dst_tile*/)
 {
-    using namespace llk2;
+    using namespace llk;
     constexpr const Resolved& r      = resolved<pack_op, SrcTile, DstTile, pack_modifiers {}>;
     constexpr llk_lib::pack_params params = llk_lib::pack_params_from(r.plan);
     llk_lib::acquire<Thread::Pack, Exu::Packer, D>();
@@ -143,27 +143,27 @@ inline __attribute__((always_inline)) void latch_pack(
         for (std::uint32_t tile = 0; tile < TILES; tile++)
         {
             llk_lib::latch_pack_tile<params, ACC_FROM, ACC_TO, SWITCH_AT, USE_MOP>(
-                src.address + tile * rows_per_tile, dst.address + tile * params.tile_words * llk2::l1_word_bytes);
+                src.address + tile * rows_per_tile, dst.address + tile * params.tile_words * llk::l1_word_bytes);
         }
     }
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
-    const auto x   = llk2::Tensor<in0_spec>(params.buffer_A[0]);
-    const auto w   = llk2::Tensor<in1_spec>(params.buffer_B[0]);
-    const auto out = llk2::Tensor<out_spec>(params.buffer_Res[0]);
+    const auto x   = llk::Tensor<in0_spec>(params.buffer_A[0]);
+    const auto w   = llk::Tensor<in1_spec>(params.buffer_B[0]);
+    const auto out = llk::Tensor<out_spec>(params.buffer_Res[0]);
 
-    using AccRing = llk2::DestRing<acc_spec>;
+    using AccRing = llk::DestRing<acc_spec>;
     {
-        const auto y = llk2::matmul(x, w, llk2::reserve_back<AccRing>());
-        llk2::pack(y, out); // L1 holds Y
-        llk2::release(y);
+        const auto y = llk::matmul(x, w, llk::reserve_back<AccRing>());
+        llk::pack(y, out); // L1 holds Y
+        llk::release(y);
     }
     for (std::uint32_t pass = 0; pass < PASSES; pass++)
     {
-        const auto y = llk2::matmul(x, w, llk2::reserve_back<AccRing>());
-        latch_pack(y, out, llk2::dst_tensor<llk2::default_tile_dim, llk2::default_tile_dim, llk2::kernel_dest_format>(0), llk2::Tensor<tile_spec>(0));
-        llk2::release(y);
+        const auto y = llk::matmul(x, w, llk::reserve_back<AccRing>());
+        latch_pack(y, out, llk::dst_tensor<llk::default_tile_dim, llk::default_tile_dim, llk::kernel_dest_format>(0), llk::Tensor<tile_spec>(0));
+        llk::release(y);
     }
 }

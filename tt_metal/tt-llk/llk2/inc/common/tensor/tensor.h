@@ -48,7 +48,7 @@
 #include "llk_assert.h"
 #include "tensix_types.h" // DataFormat
 
-namespace llk2
+namespace llk
 {
 
 // ---- vocabulary -----------------------------------------------------------------------------------------------------
@@ -273,7 +273,7 @@ constexpr std::uint32_t round_up(std::uint32_t value, std::uint32_t multiple)
 /// part padded to whole L1 words.
 constexpr std::uint32_t tile_bytes(DataFormat f, std::uint32_t datums)
 {
-    const std::uint32_t exponents = llk2::is_bfp(f) ? round_up(datums / bfp_block_datums, l1_word_bytes) : 0;
+    const std::uint32_t exponents = llk::is_bfp(f) ? round_up(datums / bfp_block_datums, l1_word_bytes) : 0;
     return round_up(datums * datum_bits(f) / bits_per_byte + exponents, l1_word_bytes);
 }
 
@@ -554,17 +554,17 @@ constexpr auto with_count(const Tensor<S, R>& t, std::uint32_t count)
 //
 // Two general views, with torch's names, over the tile grid's two dims by name (Rows, Cols):
 //
-//   llk2::narrow<Rows, 2>(s, r0)                              // 2 tile rows of s from row r0 (run time):    [2, Sk]
-//   llk2::narrow<Cols, 8, 0>(s)                               // the first 8 tile columns (compile time):    [G, 8]
-//   llk2::select<Rows>(s, i)                                  // tile row i:                                 [1, Sk]
+//   llk::narrow<Rows, 2>(s, r0)                              // 2 tile rows of s from row r0 (run time):    [2, Sk]
+//   llk::narrow<Cols, 8, 0>(s)                               // the first 8 tile columns (compile time):    [G, 8]
+//   llk::select<Rows>(s, i)                                  // tile row i:                                 [1, Sk]
 //
 // and the names a kernel reads best, each one of the above:
 //
-//   const auto s = llk2::wait_front<rows_spec>(scores);      // [G, Sk] tiles
-//   llk2::row(s, i)                                           // select<Rows>(s, i)
-//   llk2::rows<2>(s, r0)                                      // narrow<Rows, 2>(s, r0)
-//   llk2::cols<8>(llk2::row(s, i), c0)                        // narrow<Cols, 8>(...): 8 tiles of row i from c0: [1, 8]
-//   llk2::tile(m, i)                                          // tile i of a column of tiles
+//   const auto s = llk::wait_front<rows_spec>(scores);      // [G, Sk] tiles
+//   llk::row(s, i)                                           // select<Rows>(s, i)
+//   llk::rows<2>(s, r0)                                      // narrow<Rows, 2>(s, r0)
+//   llk::cols<8>(llk::row(s, i), c0)                        // narrow<Cols, 8>(...): 8 tiles of row i from c0: [1, 8]
+//   llk::tile(m, i)                                          // tile i of a column of tiles
 //
 // The LENGTH is a template argument: it decides the view's spec, and every op needs its operands' specs at compile
 // time. The START is a function argument when it is known at run time only (it moves the address and nothing else),
@@ -575,8 +575,8 @@ constexpr auto with_count(const Tensor<S, R>& t, std::uint32_t count)
 // argument is the length's upper BOUND (what the view's spec holds, and every compile-time decision is made on) and
 // the length is the last function argument (what the view holds: "run-time sizes", above):
 //
-//   llk2::cols_up_to<8>(llk2::row(s, i), c0, n)               // n (1..8) tiles of row i from c0: [1, <= 8]
-//   llk2::rows_up_to<4>(v, 0, n)                              // the first n (1..4) tile rows
+//   llk::cols_up_to<8>(llk::row(s, i), c0, n)               // n (1..8) tiles of row i from c0: [1, <= 8]
+//   llk::rows_up_to<4>(v, 0, n)                              // the first n (1..4) tile rows
 //
 // A view is a Tensor of its own spec (the block's size is in its type) at an address inside the tensor it was taken
 // from, with that tensor's format, tile and owner. It owns no storage: release the tensor it was taken from. Ops take
@@ -724,4 +724,4 @@ constexpr auto tile(const Tensor<S, R>& t, std::uint32_t i)
     return select<Rows>(t, i);
 }
 
-} // namespace llk2
+} // namespace llk

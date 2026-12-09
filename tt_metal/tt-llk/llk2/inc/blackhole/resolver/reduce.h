@@ -49,7 +49,7 @@
 #include "resolver/modifiers.h"
 #include "resolver/resolver.h"
 
-namespace llk2
+namespace llk
 {
 
 /// A sum in a 32-bit Dest is computed as a product with the scaler (the file comment); every other reduce by pooling.
@@ -177,4 +177,4 @@ constexpr Plan reduce_plan(const Spec& in, const Spec& scaler, const reduce_modi
 
 inline constexpr OpApi<reduce_modifiers> reduce_op {&reduce_accepts, &reduce_options, &reduce_work, &reduce_plan};
 
-} // namespace llk2
+} // namespace llk

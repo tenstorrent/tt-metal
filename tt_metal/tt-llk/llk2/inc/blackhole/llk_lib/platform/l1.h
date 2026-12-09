@@ -9,7 +9,7 @@
 
 #include "llk_memory_checks.h"
 
-namespace llk2::platform::l1
+namespace llk::platform::l1
 {
 
 /**
@@ -38,4 +38,4 @@ template <class T>
     return reinterpret_cast<const volatile T*>(byte_address)[index];
 }
 
-} // namespace llk2::platform::l1
+} // namespace llk::platform::l1

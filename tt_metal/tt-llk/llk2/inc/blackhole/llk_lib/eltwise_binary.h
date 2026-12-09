@@ -69,7 +69,7 @@
 #include "resolver/plan.h"
 #include "resolver/work_counts.h"
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 namespace cfg = hal::cfg;
@@ -380,4 +380,4 @@ inline __attribute__((always_inline)) void eltwise_binary(const WorkCounts<Pl.wo
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib

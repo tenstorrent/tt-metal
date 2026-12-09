@@ -33,7 +33,7 @@
 #include "resolver/modifiers.h"
 #include "resolver/resolver.h"
 
-namespace llk2
+namespace llk
 {
 
 /// True when copy unpacks straight to Dest instead of through SrcA.
@@ -126,4 +126,4 @@ constexpr Plan copy_plan(const Spec& src, const Spec&, const copy_modifiers& mod
 
 inline constexpr OpApi<copy_modifiers> copy_op {&copy_accepts, &copy_options, &copy_work, &copy_plan};
 
-} // namespace llk2
+} // namespace llk

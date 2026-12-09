@@ -153,23 +153,23 @@ an SFPU call to the pack thread changes only its modifier:
 
 ```
 // Specs: constants at namespace scope. [2, 4] x [4, 3] tiles of 32x32 -> [2, 3].
-inline constexpr auto& x_spec   = llk2::l1_spec<2 * 32, 4 * 32, DataFormat::Float16_b>;      // rows, columns, format
-inline constexpr auto& w_spec   = llk2::l1_spec<4 * 32, 3 * 32, DataFormat::Float16_b>;
-inline constexpr auto& out_spec = llk2::l1_spec<2 * 32, 3 * 32, DataFormat::Float16_b>;
-inline constexpr auto& acc_spec = llk2::dst_spec<2 * 32, 3 * 32, llk2::kernel_dest_format>;  // the result, in Dest
-inline constexpr llk2::vec_modifiers on_pack {.thread = llk2::Thread::Pack};
-using AccRing = llk2::DestRing<acc_spec>;
+inline constexpr auto& x_spec   = llk::l1_spec<2 * 32, 4 * 32, DataFormat::Float16_b>;      // rows, columns, format
+inline constexpr auto& w_spec   = llk::l1_spec<4 * 32, 3 * 32, DataFormat::Float16_b>;
+inline constexpr auto& out_spec = llk::l1_spec<2 * 32, 3 * 32, DataFormat::Float16_b>;
+inline constexpr auto& acc_spec = llk::dst_spec<2 * 32, 3 * 32, llk::kernel_dest_format>;  // the result, in Dest
+inline constexpr llk::vec_modifiers on_pack {.thread = llk::Thread::Pack};
+using AccRing = llk::DestRing<acc_spec>;
 
 // The kernel body, compiled for all three threads. x, w and out are L1 Tensors (from wait_front / reserve_back).
-const auto y = llk2::matmul(x, w, llk2::reserve_back<AccRing>()); // y = x w in a Dest ring section, math's
-const auto z = llk2::vec_silu<on_pack>(y);                        // math hands y to the pack thread's SFPU
-llk2::pack(z, out);                                               // the packer waits for the SFPU
-llk2::release(z);                                                 // frees the section
+const auto y = llk::matmul(x, w, llk::reserve_back<AccRing>()); // y = x w in a Dest ring section, math's
+const auto z = llk::vec_silu<on_pack>(y);                        // math hands y to the pack thread's SFPU
+llk::pack(z, out);                                               // the packer waits for the SFPU
+llk::release(z);                                                 // frees the section
 ```
 
 In a tt-metal kernel `x`, `w` and `out` come from dataflow buffers and are released back to them:
-`const auto x = llk2::wait_front<x_spec>(in0);` ... `llk2::release(x);` (pop), and
-`const auto out = llk2::reserve_back<out_spec>(out_buf);` ... `llk2::release(out);` (push).
+`const auto x = llk::wait_front<x_spec>(in0);` ... `llk::release(x);` (pop), and
+`const auto out = llk::reserve_back<out_spec>(out_buf);` ... `llk::release(out);` (push).
 
 Dataflow buffers stay tt-metal's: `compute_api/dataflow.h` calls their `wait_front` / `pop_front` / `reserve_back` /
 `push_back` and returns the Tensor at the pointer, with the pop or push in its type. A pointer, and so an L1 Tensor's
@@ -185,10 +185,10 @@ arguments), and a structural value cannot hold a run-time number. Every compile-
 only loop counts, buffer page counts and pack's MOP count follow the value.
 
 ```
-const auto a = llk2::wait_front<llk2::runtime_cols<row_spec>>(in0, n);   // n tiles of a row of at most row_spec's
-const auto b = llk2::cols_up_to<8>(llk2::row(s, i), c0, n);              // a view: n (1..8) tiles of row i from c0
-const auto y = llk2::add(a, b, llk2::reserve_back<AccRing>());           // y holds n: the next op takes it from y
-llk2::pack(y, llk2::reserve_back<llk2::runtime_cols<out_spec>>(out, n));
+const auto a = llk::wait_front<llk::runtime_cols<row_spec>>(in0, n);   // n tiles of a row of at most row_spec's
+const auto b = llk::cols_up_to<8>(llk::row(s, i), c0, n);              // a view: n (1..8) tiles of row i from c0
+const auto y = llk::add(a, b, llk::reserve_back<AccRing>());           // y holds n: the next op takes it from y
+llk::pack(y, llk::reserve_back<llk::runtime_cols<out_spec>>(out, n));
 ```
 
 How it goes down the stack: the Resolver's `work` names where each of the Work's three counts comes from

@@ -9,7 +9,7 @@
 #include "ckernel.h"
 
 // HAL gaps: two values the Blackhole HAL keeps to itself or does not have.
-namespace llk2::platform
+namespace llk::platform
 {
 
 /** @brief Largest MOP Template 1 loop count, outer or inner: the expander reads 10 bits of each (MOPExpander.md, Blackhole). */
@@ -25,4 +25,4 @@ inline constexpr std::uint32_t mop_max_loop_count = (1u << 10) - 1u;
     return ::unp_cfg_context;
 }
 
-} // namespace llk2::platform
+} // namespace llk::platform

@@ -10,7 +10,7 @@
 
 // Which Tensix GPR each thread uses for what. The numbers are ckernel's (ckernel_gpr_map.h), so code on this HAL and
 // code on the older LLKs agree on who owns a GPR.
-namespace llk2::platform::gpr_map
+namespace llk::platform::gpr_map
 {
 
 namespace unpack
@@ -27,4 +27,4 @@ inline constexpr std::uint32_t scratch0       = ckernel::p_gpr_pack::TMP0;      
 inline constexpr std::uint32_t output_address = ckernel::p_gpr_pack::OUTPUT_ADDR; ///< the L1 address the packer writes to
 } // namespace pack
 
-} // namespace llk2::platform::gpr_map
+} // namespace llk::platform::gpr_map

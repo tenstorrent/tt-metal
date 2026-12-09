@@ -17,7 +17,7 @@
 #include "resolver/reduce.h"
 #include "resolver/vec.h"
 
-using namespace llk2;
+using namespace llk;
 
 namespace
 {

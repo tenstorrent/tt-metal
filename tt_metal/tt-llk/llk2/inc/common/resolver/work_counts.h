@@ -41,7 +41,7 @@
 #include "resolver/plan.h"
 #include "wrapper/wrapper.h"
 
-namespace llk2
+namespace llk
 {
 
 /// A count as llk-lib's execute takes it: the constant Number, or a run-time value of at most Number.
@@ -90,4 +90,4 @@ constexpr auto plan_count(const WorkCounts<W>& w)
     }
 }
 
-} // namespace llk2
+} // namespace llk

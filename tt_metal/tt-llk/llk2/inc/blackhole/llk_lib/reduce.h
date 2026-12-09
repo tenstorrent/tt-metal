@@ -94,7 +94,7 @@
 #include "resolver/reduce_function.h"
 #include "resolver/work_counts.h"
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 namespace cfg = hal::cfg;
@@ -413,4 +413,4 @@ inline __attribute__((always_inline)) void reduce(const WorkCounts<Pl.work>& cou
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib

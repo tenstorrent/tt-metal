@@ -13,7 +13,7 @@
 
 #ifdef LLK2_SFPU_THREAD
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 /// hardtanh's part of vec_configure: nothing of its own. Fast and Fp32 are not read.
@@ -40,6 +40,6 @@ inline void vec_hardtanh_iterations(std::uint32_t min_bits, std::uint32_t max_bi
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib
 
 #endif // LLK2_SFPU_THREAD

@@ -49,9 +49,9 @@ constexpr DataFormat in_format  = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
 static_assert(in_format == DataFormat::Float16_b && static_cast<DataFormat>(UNPACK_B_IN) == DataFormat::Float16_b, "the poison values assume BF16 inputs");
 
-inline constexpr auto& in_spec  = llk2::l1_spec<llk2::default_tile_dim, TILES * llk2::default_tile_dim, in_format>;
-inline constexpr auto& out_spec = llk2::l1_spec<llk2::default_tile_dim, TILES * llk2::default_tile_dim, out_format>;
-inline constexpr auto& acc_spec = llk2::dst_spec<llk2::default_tile_dim, TILES * llk2::default_tile_dim, llk2::kernel_dest_format>;
+inline constexpr auto& in_spec  = llk::l1_spec<llk::default_tile_dim, TILES * llk::default_tile_dim, in_format>;
+inline constexpr auto& out_spec = llk::l1_spec<llk::default_tile_dim, TILES * llk::default_tile_dim, out_format>;
+inline constexpr auto& acc_spec = llk::dst_spec<llk::default_tile_dim, TILES * llk::default_tile_dim, llk::kernel_dest_format>;
 
 #ifdef LLK_TRISC_UNPACK
 /// One write that would change what the unpackers deliver, were it read after it lands. BF16 in L1 and in Src, 32x32
@@ -134,9 +134,9 @@ inline __attribute__((always_inline)) void poison()
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
-    using AccRing = llk2::DestRing<acc_spec>;
-    const auto a  = llk2::Tensor<in_spec>(params.buffer_A[0]);
-    const auto b  = llk2::Tensor<in_spec>(params.buffer_B[0]);
+    using AccRing = llk::DestRing<acc_spec>;
+    const auto a  = llk::Tensor<in_spec>(params.buffer_A[0]);
+    const auto b  = llk::Tensor<in_spec>(params.buffer_B[0]);
     for (std::uint32_t round = 0; round < ROUNDS; round++)
     {
 #ifdef LLK_TRISC_MATH
@@ -144,7 +144,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
         }
 #endif
-        const auto y = llk2::add(a, b, llk2::reserve_back<AccRing>());
+        const auto y = llk::add(a, b, llk::reserve_back<AccRing>());
 #ifdef LLK_TRISC_UNPACK
         for (std::uint32_t nop = 0; nop < round * NOP_STEP; nop++)
         {
@@ -153,7 +153,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         poison();
         TTI_STALLWAIT(ckernel::p_stall::STALL_THREAD, ckernel::p_stall::UNPACK0 | ckernel::p_stall::UNPACK1);
 #endif
-        llk2::pack(y, llk2::Tensor<out_spec>(params.buffer_Res[round * TILES]));
-        llk2::release(y);
+        llk::pack(y, llk::Tensor<out_spec>(params.buffer_Res[round * TILES]));
+        llk::release(y);
     }
 }

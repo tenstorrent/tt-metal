@@ -58,7 +58,7 @@
 #include "resolver/plan.h"
 #include "resolver/work_counts.h"
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 namespace cfg = hal::cfg;
@@ -321,4 +321,4 @@ inline __attribute__((always_inline)) void matmul(const WorkCounts<Pl.work>& cou
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib

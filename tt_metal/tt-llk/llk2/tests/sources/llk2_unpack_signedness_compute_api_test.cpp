@@ -43,12 +43,12 @@ static_assert(u_format == DataFormat::UInt8, "buffer A holds bytes, declared uns
 constexpr std::uint32_t side  = 2; // every tensor is [side, side] tiles
 constexpr std::uint32_t tiles = side * side;
 
-inline constexpr auto& u_spec   = llk2::l1_spec<side * llk2::default_tile_dim, side * llk2::default_tile_dim, u_format>;
-inline constexpr auto& s_spec   = llk2::l1_spec<side * llk2::default_tile_dim, side * llk2::default_tile_dim, s_format>;
-inline constexpr auto& out_spec = llk2::l1_spec<side * llk2::default_tile_dim, side * llk2::default_tile_dim, out_format>;
+inline constexpr auto& u_spec   = llk::l1_spec<side * llk::default_tile_dim, side * llk::default_tile_dim, u_format>;
+inline constexpr auto& s_spec   = llk::l1_spec<side * llk::default_tile_dim, side * llk::default_tile_dim, s_format>;
+inline constexpr auto& out_spec = llk::l1_spec<side * llk::default_tile_dim, side * llk::default_tile_dim, out_format>;
 // Integers accumulate as Int32 in the 32-bit Dest (resolver/matmul.h), not in the kernel's float Dest format.
-inline constexpr auto& acc_spec = llk2::dst_spec<side * llk2::default_tile_dim, side * llk2::default_tile_dim, DataFormat::Int32>;
-using AccRing                   = llk2::DestRing<acc_spec>;
+inline constexpr auto& acc_spec = llk::dst_spec<side * llk::default_tile_dim, side * llk::default_tile_dim, DataFormat::Int32>;
+using AccRing                   = llk::DestRing<acc_spec>;
 
 /// Keeps the math thread away from its Src banks for a while (MATH_SPIN > 0), then squares x and packs it.
 template <class X, class Out>
@@ -59,18 +59,18 @@ inline __attribute__((always_inline)) void square(const X& x, const Out& out)
     {
     }
 #endif
-    const auto y = llk2::matmul(x, x, llk2::reserve_back<AccRing>());
-    llk2::pack(y, out);
-    llk2::release(y);
+    const auto y = llk::matmul(x, x, llk::reserve_back<AccRing>());
+    llk::pack(y, out);
+    llk::release(y);
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
-    const auto u = llk2::Tensor<u_spec>(params.buffer_A[0]);
-    const auto s = llk2::Tensor<s_spec>(params.buffer_A[0]);
+    const auto u = llk::Tensor<u_spec>(params.buffer_A[0]);
+    const auto s = llk::Tensor<s_spec>(params.buffer_A[0]);
     for (std::uint32_t round = 0; round < ROUNDS; round++)
     {
-        square(u, llk2::Tensor<out_spec>(params.buffer_Res[2 * round * tiles]));
-        square(s, llk2::Tensor<out_spec>(params.buffer_Res[(2 * round + 1) * tiles]));
+        square(u, llk::Tensor<out_spec>(params.buffer_Res[2 * round * tiles]));
+        square(s, llk::Tensor<out_spec>(params.buffer_Res[(2 * round + 1) * tiles]));
     }
 }

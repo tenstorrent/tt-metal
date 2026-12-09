@@ -97,7 +97,7 @@
 #include "llk_lib/vec/softplus.h"
 #include "llk_lib/vec/tanh.h"
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 namespace cfg = hal::cfg;
@@ -440,4 +440,4 @@ inline __attribute__((always_inline)) void vec(const WorkCounts<Pl.work>& counts
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib

@@ -11,7 +11,7 @@
 
 #include <cstdint>
 
-namespace llk2
+namespace llk
 {
 
 /// One SFPU activation; None is no function.
@@ -48,4 +48,4 @@ enum class VecRegion : std::uint32_t
     LeftFacesEvenColumns ///< the even columns of faces 0 and 2: half the iterations of LeftFaces
 };
 
-} // namespace llk2
+} // namespace llk

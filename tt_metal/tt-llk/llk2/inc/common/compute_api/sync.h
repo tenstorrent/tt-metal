@@ -8,11 +8,11 @@
 // Read after write needs no call. Every op returns what it wrote as a Tensor owned by its own (thread, unit), and the
 // next op that touches it hands it over itself (llk_lib/sync.h):
 //
-//   const auto y = llk2::matmul(x, w, acc);                          // y: acc's rows, the FPU's (math)
-//   const auto z = llk2::vec_silu<llk2::vec_modifiers {.thread = llk2::Thread::Pack}>(y);
+//   const auto y = llk::matmul(x, w, acc);                          // y: acc's rows, the FPU's (math)
+//   const auto z = llk::vec_silu<llk::vec_modifiers {.thread = llk::Thread::Pack}>(y);
 //                                                                    // math drains the FPU and posts, the pack
 //                                                                    // thread waits; z: the SFPU's (pack)
-//   const auto out = llk2::pack(z, slot);                            // the same thread, another unit: a STALLWAIT
+//   const auto out = llk::pack(z, slot);                            // the same thread, another unit: a STALLWAIT
 //
 //   hand-off           read after write                         write after read
 //   unpack -> math     Src valid, inside an op                  inside an op
@@ -36,10 +36,10 @@
 //                            T is an unsigned integer of 1, 2 or 4 bytes (uint32_t by default); index counts Ts from
 //                            t's first byte, inside its first tile (tile(t, i) names another). 1.0's read_tile_value.
 //
-//   const auto range         = llk2::wait_front<range_spec>(k_range);   // one tile of words from the reader
-//   const std::uint32_t k_lo = llk2::read_value(range, 0);
-//   const std::uint32_t k_hi = llk2::read_value(range, 1);
-//   llk2::release(range);
+//   const auto range         = llk::wait_front<range_spec>(k_range);   // one tile of words from the reader
+//   const std::uint32_t k_lo = llk::read_value(range, 0);
+//   const std::uint32_t k_hi = llk::read_value(range, 1);
+//   llk::release(range);
 //
 // Who syncs, and when the value is valid (llk_lib/sync.h): the unpack thread loads the word when it reaches the call
 // (wait_front has returned, so the page is written) and sends it to math and pack through its mailboxes; each of them
@@ -62,7 +62,7 @@
 #include "resolver/read_value.h"
 #include "tensor/tensor.h"
 
-namespace llk2
+namespace llk
 {
 
 /// Thread T waits until t is written: t's writer is done, its inputs read. Write after read, by identity.
@@ -92,4 +92,4 @@ inline __attribute__((always_inline)) T read_value(const Tensor<S, R>& t, std::u
     return llk_lib::read_value<T>(t.address, index);
 }
 
-} // namespace llk2
+} // namespace llk

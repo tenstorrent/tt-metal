@@ -15,7 +15,7 @@
 
 #ifdef LLK2_SFPU_THREAD
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 // ======================================================================
@@ -165,6 +165,6 @@ inline void vec_selu_iterations(std::uint32_t scale_bits, std::uint32_t alpha_bi
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib
 
 #endif // LLK2_SFPU_THREAD

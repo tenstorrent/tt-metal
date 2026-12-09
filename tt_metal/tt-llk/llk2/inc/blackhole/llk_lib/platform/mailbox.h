@@ -9,7 +9,7 @@
 #include "ckernel.h"
 
 // HAL gap: the Blackhole HAL has no thread mailboxes. These wrap ckernel's.
-namespace llk2::platform::mailbox
+namespace llk::platform::mailbox
 {
 
 /** @brief Select the TRISC a mailbox word goes to or comes from. */
@@ -36,4 +36,4 @@ inline __attribute__((always_inline)) void write(const Thread to, const std::uin
     return ckernel::mailbox_read(static_cast<std::uint8_t>(from));
 }
 
-} // namespace llk2::platform::mailbox
+} // namespace llk::platform::mailbox

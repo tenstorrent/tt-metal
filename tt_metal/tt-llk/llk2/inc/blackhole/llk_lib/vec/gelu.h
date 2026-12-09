@@ -18,7 +18,7 @@
 
 #ifdef LLK2_SFPU_THREAD
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 // ============================================================================
@@ -481,6 +481,6 @@ sfpi_inline void vec_gelu_tanh_iterations()
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib
 
 #endif // LLK2_SFPU_THREAD

@@ -10,7 +10,7 @@
 #include "tensix_types.h"
 
 // What the format fields of the unpackers, the packer and the ALU take, and the format classes their config depends on.
-namespace llk2::platform::format
+namespace llk::platform::format
 {
 
 /** @brief Return the id a THCON or ALU format field takes for a DataFormat: its value without the high flag bits. */
@@ -43,4 +43,4 @@ constexpr bool uses_integer_math(const DataFormat format)
     return ckernel::is_int8_or_int32_format(static_cast<std::uint32_t>(format));
 }
 
-} // namespace llk2::platform::format
+} // namespace llk::platform::format

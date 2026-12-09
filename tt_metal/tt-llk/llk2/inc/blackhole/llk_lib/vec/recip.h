@@ -23,7 +23,7 @@
 
 #ifdef LLK2_SFPU_THREAD
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 // Computes the reciprocal of a floating point value x.
@@ -489,6 +489,6 @@ void vec_recip_init()
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib
 
 #endif // LLK2_SFPU_THREAD

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Compute API test: llk2::read_value, a scalar from a dataflow buffer on all three threads (compute_api/sync.h), one
+// Compute API test: llk::read_value, a scalar from a dataflow buffer on all three threads (compute_api/sync.h), one
 // kernel body for all three threads.
 //
 // The kernel runs ROUNDS rounds. Each round takes one tile of words from the control buffer (buffer C) and reads
@@ -41,50 +41,50 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 constexpr DataFormat in_format  = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
-constexpr std::uint32_t tile    = llk2::default_tile_dim;
+constexpr std::uint32_t tile    = llk::default_tile_dim;
 
-inline constexpr auto& a_spec    = llk2::runtime_cols<llk2::l1_spec<tile, CT_DIM * tile, in_format>>; // up to CT_DIM tiles of a row
-inline constexpr auto& out_spec  = llk2::runtime_cols<llk2::l1_spec<tile, CT_DIM * tile, out_format>>;
-inline constexpr auto& ctrl_spec = llk2::l1_spec<tile, tile, DataFormat::UInt32>; // one tile of words
-inline constexpr auto& acc_spec  = llk2::dst_spec<tile, CT_DIM * tile, llk2::kernel_dest_format>;
+inline constexpr auto& a_spec    = llk::runtime_cols<llk::l1_spec<tile, CT_DIM * tile, in_format>>; // up to CT_DIM tiles of a row
+inline constexpr auto& out_spec  = llk::runtime_cols<llk::l1_spec<tile, CT_DIM * tile, out_format>>;
+inline constexpr auto& ctrl_spec = llk::l1_spec<tile, tile, DataFormat::UInt32>; // one tile of words
+inline constexpr auto& acc_spec  = llk::dst_spec<tile, CT_DIM * tile, llk::kernel_dest_format>;
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
-    llk2_test::DataflowBuffer in0(0, params.buffer_A[0], llk2::tile_bytes(in_format, llk2::default_tile_datums), TOTAL_TILES);
-    llk2_test::DataflowBuffer in1(1, params.buffer_B[0], llk2::tile_bytes(in_format, llk2::default_tile_datums), TOTAL_TILES);
-    llk2_test::DataflowBuffer ctrl(2, params.buffer_C[0], llk2::tile_bytes(ctrl_spec), ROUNDS);
-    llk2_test::DataflowBuffer out(16, params.buffer_Res[0], llk2::tile_bytes(out_format, llk2::default_tile_datums), TOTAL_TILES);
+    llk2_test::DataflowBuffer in0(0, params.buffer_A[0], llk::tile_bytes(in_format, llk::default_tile_datums), TOTAL_TILES);
+    llk2_test::DataflowBuffer in1(1, params.buffer_B[0], llk::tile_bytes(in_format, llk::default_tile_datums), TOTAL_TILES);
+    llk2_test::DataflowBuffer ctrl(2, params.buffer_C[0], llk::tile_bytes(ctrl_spec), ROUNDS);
+    llk2_test::DataflowBuffer out(16, params.buffer_Res[0], llk::tile_bytes(out_format, llk::default_tile_datums), TOTAL_TILES);
     // TEST ONLY: the reader kernels' pushes, and the firmware's counter reset for the output.
     in0.preload(TOTAL_TILES);
     in1.preload(TOTAL_TILES);
     ctrl.preload(ROUNDS);
     out.zero_counters();
 
-    using AccRing = llk2::DestRing<acc_spec>;
+    using AccRing = llk::DestRing<acc_spec>;
     for (std::uint32_t round = 0; round < ROUNDS; ++round)
     {
-        const auto words         = llk2::wait_front<ctrl_spec>(ctrl);
-        const std::uint32_t n    = llk2::read_value(words, 0);                         // the same n on unpack, math and pack
-        const bool subtract      = llk2::read_value(words, 1) != 0;                    // the branch every thread takes
-        const std::uint16_t same = llk2::read_value<std::uint16_t>(words, WIDE_INDEX); // a 16-bit word further into the tile
-        llk2::release(words);
+        const auto words         = llk::wait_front<ctrl_spec>(ctrl);
+        const std::uint32_t n    = llk::read_value(words, 0);                         // the same n on unpack, math and pack
+        const bool subtract      = llk::read_value(words, 1) != 0;                    // the branch every thread takes
+        const std::uint16_t same = llk::read_value<std::uint16_t>(words, WIDE_INDEX); // a 16-bit word further into the tile
+        llk::release(words);
         const std::uint32_t count = n == same ? n : CT_DIM + 1; // a wrong word: a count no buffer holds
 
-        const auto a    = llk2::wait_front<a_spec>(in0, count);
-        const auto b    = llk2::wait_front<a_spec>(in1, count);
-        const auto acc  = llk2::reserve_back<AccRing>();
-        const auto slot = llk2::reserve_back<out_spec>(out, count);
+        const auto a    = llk::wait_front<a_spec>(in0, count);
+        const auto b    = llk::wait_front<a_spec>(in1, count);
+        const auto acc  = llk::reserve_back<AccRing>();
+        const auto slot = llk::reserve_back<out_spec>(out, count);
         if (subtract)
         {
-            llk2::pack(llk2::sub(a, b, acc), slot);
+            llk::pack(llk::sub(a, b, acc), slot);
         }
         else
         {
-            llk2::pack(llk2::add(a, b, acc), slot);
+            llk::pack(llk::add(a, b, acc), slot);
         }
-        llk2::release(a);
-        llk2::release(b);
-        llk2::release(slot);
-        llk2::release(acc);
+        llk::release(a);
+        llk::release(b);
+        llk::release(slot);
+        llk::release(acc);
     }
 }

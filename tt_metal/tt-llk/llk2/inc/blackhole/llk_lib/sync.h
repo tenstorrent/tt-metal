@@ -47,7 +47,7 @@
 #include "llk_lib/thread.h"
 #include "tensor/tensor.h"
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 using hal::sync::Semaphore;
@@ -192,4 +192,4 @@ inline __attribute__((always_inline)) T read_value(std::uint32_t address, std::u
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib

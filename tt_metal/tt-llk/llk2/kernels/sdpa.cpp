@@ -125,7 +125,7 @@
 namespace
 {
 
-using namespace llk2;
+using namespace llk;
 
 // The op, as the host's named compile-time args.
 constexpr std::uint32_t DHt        = get_named_compile_time_arg_val("DHt");            // head dimension of Q and K, in tiles

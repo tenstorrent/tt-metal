@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Compute API test: the SFPU activations (llk2::vec_*) on Tensors, one kernel body for all three threads. The
-// activation is a compile-time parameter (VEC_FUNCTION, an llk2::VecFunction; VEC_FORM; VEC_REGION; VEC_SCALE, exp's
-// FP32 input scale), and so is the thread that drives the SFPU (VEC_THREAD: llk2::Thread::Math or, as the target matmul
+// Compute API test: the SFPU activations (llk::vec_*) on Tensors, one kernel body for all three threads. The
+// activation is a compile-time parameter (VEC_FUNCTION, an llk::VecFunction; VEC_FORM; VEC_REGION; VEC_SCALE, exp's
+// FP32 input scale), and so is the thread that drives the SFPU (VEC_THREAD: llk::Thread::Math or, as the target matmul
 // kernel does, Thread::Pack).
 // Only Tensors, the Compute API (copy, vec_*, pack) and a Dest ring: no LLK, init or per-thread code.
 
@@ -30,10 +30,10 @@ std::uint32_t math_sync_tile_dst_index = 0;
 constexpr DataFormat in_format  = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
 
-inline constexpr auto& in_spec       = llk2::l1_spec<ROWS, COLS, in_format>;
-inline constexpr auto& out_spec      = llk2::l1_spec<ROWS, COLS, out_format>;
-inline constexpr auto& acc_spec      = llk2::dst_spec<ROWS, COLS, llk2::kernel_dest_format>; // the whole tensor in Dest
-inline constexpr llk2::Thread thread = VEC_THREAD;
+inline constexpr auto& in_spec       = llk::l1_spec<ROWS, COLS, in_format>;
+inline constexpr auto& out_spec      = llk::l1_spec<ROWS, COLS, out_format>;
+inline constexpr auto& acc_spec      = llk::dst_spec<ROWS, COLS, llk::kernel_dest_format>; // the whole tensor in Dest
+inline constexpr llk::Thread thread = VEC_THREAD;
 
 // The scalars each activation takes, as FP32 bit patterns. The goldens in test_llk2_vec.py use the same values.
 constexpr std::uint32_t relu_max_max        = 0x40a00000u; // 5.0 (RELU_MAX_THRESHOLD)
@@ -47,60 +47,60 @@ constexpr std::uint32_t softplus_threshold  = 0x41a00000u; // 20.0 (SOFTPLUS_THR
 
 /// VEC_FUNCTION on acc, driven from VEC_THREAD; returns acc as that thread's SFPU's.
 template <const auto& Acc, class R>
-inline auto apply(const llk2::Tensor<Acc, R>& acc)
+inline auto apply(const llk::Tensor<Acc, R>& acc)
 {
-    using llk2::VecFunction;
+    using llk::VecFunction;
     // The fast exp is the one form without input clamping (its stimulus stays in its range).
-    constexpr bool unclamped = VEC_FUNCTION == VecFunction::Exp && VEC_FORM == llk2::VecForm::Fast;
-    constexpr llk2::vec_modifiers mods {.form = VEC_FORM, .region = VEC_REGION, .clamp_input = !unclamped, .thread = thread, .input_scale = VEC_SCALE};
+    constexpr bool unclamped = VEC_FUNCTION == VecFunction::Exp && VEC_FORM == llk::VecForm::Fast;
+    constexpr llk::vec_modifiers mods {.form = VEC_FORM, .region = VEC_REGION, .clamp_input = !unclamped, .thread = thread, .input_scale = VEC_SCALE};
     constexpr VecFunction f = VEC_FUNCTION;
     if constexpr (f == VecFunction::Silu)
     {
-        return llk2::vec_silu<mods>(acc);
+        return llk::vec_silu<mods>(acc);
     }
     else if constexpr (f == VecFunction::Tanh)
     {
-        return llk2::vec_tanh<mods>(acc);
+        return llk::vec_tanh<mods>(acc);
     }
     else if constexpr (f == VecFunction::Gelu)
     {
-        return llk2::vec_gelu<mods>(acc);
+        return llk::vec_gelu<mods>(acc);
     }
     else if constexpr (f == VecFunction::GeluTanh)
     {
-        return llk2::vec_gelu_tanh<mods>(acc);
+        return llk::vec_gelu_tanh<mods>(acc);
     }
     else if constexpr (f == VecFunction::ReluMax)
     {
-        return llk2::vec_relu_max<mods>(acc, relu_max_max);
+        return llk::vec_relu_max<mods>(acc, relu_max_max);
     }
     else if constexpr (f == VecFunction::Sigmoid)
     {
-        return llk2::vec_sigmoid<mods>(acc);
+        return llk::vec_sigmoid<mods>(acc);
     }
     else if constexpr (f == VecFunction::Hardsigmoid)
     {
-        return llk2::vec_hardsigmoid<mods>(acc);
+        return llk::vec_hardsigmoid<mods>(acc);
     }
     else if constexpr (f == VecFunction::Hardtanh)
     {
-        return llk2::vec_hardtanh<mods>(acc, hardtanh_min, hardtanh_max);
+        return llk::vec_hardtanh<mods>(acc, hardtanh_min, hardtanh_max);
     }
     else if constexpr (f == VecFunction::Selu)
     {
-        return llk2::vec_selu<mods>(acc, selu_scale, selu_alpha);
+        return llk::vec_selu<mods>(acc, selu_scale, selu_alpha);
     }
     else if constexpr (f == VecFunction::Softplus)
     {
-        return llk2::vec_softplus<mods>(acc, softplus_beta, softplus_beta_recip, softplus_threshold);
+        return llk::vec_softplus<mods>(acc, softplus_beta, softplus_beta_recip, softplus_threshold);
     }
     else if constexpr (f == VecFunction::Exp)
     {
-        return llk2::vec_exp<mods>(acc);
+        return llk::vec_exp<mods>(acc);
     }
     else if constexpr (f == VecFunction::Reciprocal)
     {
-        return llk2::vec_recip<mods>(acc);
+        return llk::vec_recip<mods>(acc);
     }
     else
     {
@@ -110,14 +110,14 @@ inline auto apply(const llk2::Tensor<Acc, R>& acc)
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
-    const auto x   = llk2::Tensor<in_spec>(params.buffer_A[0]);
-    const auto out = llk2::Tensor<out_spec>(params.buffer_Res[0]);
+    const auto x   = llk::Tensor<in_spec>(params.buffer_A[0]);
+    const auto out = llk::Tensor<out_spec>(params.buffer_Res[0]);
 
     // The same body whichever thread drives the SFPU: the hand-offs follow the owners. With VEC_THREAD = Math, apply
     // stalls for the FPU and pack takes z from math; with Pack, apply takes y from math and pack stalls for the SFPU.
-    using AccRing = llk2::DestRing<acc_spec>;
-    const auto y  = llk2::copy(x, llk2::reserve_back<AccRing>()); // y = x, math's
+    using AccRing = llk::DestRing<acc_spec>;
+    const auto y  = llk::copy(x, llk::reserve_back<AccRing>()); // y = x, math's
     const auto z  = apply(y);                                     // z = f(y), every tile, the SFPU's on VEC_THREAD
-    llk2::pack(z, out);
-    llk2::release(z);
+    llk::pack(z, out);
+    llk::release(z);
 }

@@ -80,7 +80,7 @@
 #include "llk_lib/vec.h"
 #include "resolver/vec.h"
 
-namespace llk2
+namespace llk
 {
 
 namespace detail
@@ -198,4 +198,4 @@ inline __attribute__((always_inline)) auto vec_recip(const Tensor<D, RD>& acc)
     return detail::vec<vec_call {VecFunction::Reciprocal, Mods}>(acc);
 }
 
-} // namespace llk2
+} // namespace llk

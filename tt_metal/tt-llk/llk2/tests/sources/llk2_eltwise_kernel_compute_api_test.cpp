@@ -78,9 +78,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     using llk2_test::buffer_configs;
     num_tiles_arg = params.NUM_TILES;
     // TEST ONLY: the host's CB config; every buffer holds MAX_TILES pages.
-    buffer_configs[lhs_id] = {params.buffer_A[0], llk2::tile_bytes(in_format, llk2::default_tile_datums), MAX_TILES};
-    buffer_configs[rhs_id] = {params.buffer_B[0], llk2::tile_bytes(in_format, llk2::default_tile_datums), MAX_TILES};
-    buffer_configs[out_id] = {params.buffer_Res[0], llk2::tile_bytes(out_format, llk2::default_tile_datums), MAX_TILES};
+    buffer_configs[lhs_id] = {params.buffer_A[0], llk::tile_bytes(in_format, llk::default_tile_datums), MAX_TILES};
+    buffer_configs[rhs_id] = {params.buffer_B[0], llk::tile_bytes(in_format, llk::default_tile_datums), MAX_TILES};
+    buffer_configs[out_id] = {params.buffer_Res[0], llk::tile_bytes(out_format, llk::default_tile_datums), MAX_TILES};
 
     // TEST ONLY: what the reader kernel and the firmware do in tt-metal (see the top of the file).
     DataflowBuffer(lhs_id).preload(params.NUM_TILES);

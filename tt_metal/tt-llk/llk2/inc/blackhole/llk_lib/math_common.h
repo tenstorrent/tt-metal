@@ -66,7 +66,7 @@
 #include "tensix_types.h"  // DataFormat, DEST_REGISTER_HALF_SIZE
 #include "tensor/tensor.h" // max_face_rows
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 /// Rows of SrcB and Dest one MVMUL covers, and rows of SrcA, SrcB and Dest one ELWADD, ELWSUB or MOVA2D (its
@@ -253,4 +253,4 @@ inline __attribute__((always_inline)) void run_tile_replay()
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib

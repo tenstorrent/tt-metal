@@ -67,7 +67,7 @@
 #include "llk_lib/thread.h"
 #include "resolver/work_counts.h"
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 namespace cfg = hal::cfg;
@@ -252,4 +252,4 @@ inline __attribute__((always_inline)) void copy(const WorkCounts<Pl.work>&, std:
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib

@@ -5,13 +5,13 @@
 // Compute API: Tensors from a kernel's dataflow buffers. Every TRISC runs these calls; there is no llk-lib part,
 // because the buffer itself does each call only on the thread that owns that side of it (see "Ownership" below).
 //
-//   const auto x    = llk2::wait_front<x_spec>(in0);     // unpack waits for x's pages; x at the read pointer
-//   const auto bias = llk2::peek_front<bias_spec>(b);    // the same, but release() does not pop: pop_front later
-//   const auto slot = llk2::reserve_back<out_spec>(out); // pack waits for free pages; slot at the write pointer
+//   const auto x    = llk::wait_front<x_spec>(in0);     // unpack waits for x's pages; x at the read pointer
+//   const auto bias = llk::peek_front<bias_spec>(b);    // the same, but release() does not pop: pop_front later
+//   const auto slot = llk::reserve_back<out_spec>(out); // pack waits for free pages; slot at the write pointer
 //   ...
-//   llk2::release(x);                                    // unpack pops x's pages
-//   llk2::release(out);                                  // pack pushes the pages the op wrote (pack returns slot's)
-//   llk2::pop_front<bias_spec>(b);                       // unpack pops a peeked tensor's pages
+//   llk::release(x);                                    // unpack pops x's pages
+//   llk::release(out);                                  // pack pushes the pages the op wrote (pack returns slot's)
+//   llk::pop_front<bias_spec>(b);                       // unpack pops a peeked tensor's pages
 //
 // A wait or reservation that may not be taken: wait_front, peek_front, peek_front_rows and reserve_back with a last
 // argument `when`. With when false nothing is waited for, release() does nothing, and the Tensor must not be used: for
@@ -21,9 +21,9 @@
 // was taken (BufferPopIf / BufferPushIf), and the unconditional form's Tensor should not carry that. `when` is a bool
 // and nothing else: an integer there is a count (below), and does not compile for a spec without a run-time size.
 //
-//   const auto next = llk2::reserve_back<row_spec>(scores, has_next);   // the last pass has no next row
+//   const auto next = llk::reserve_back<row_spec>(scores, has_next);   // the last pass has no next row
 //   if (has_next) { ... pack(s, next); }
-//   llk2::release(next);                                               // pushes only if it was reserved
+//   llk::release(next);                                               // pushes only if it was reserved
 //
 // A buffer only some builds of a kernel have (the mask's, for an op that may have none): buffer_if<Buffer, Has> is
 // Buffer with Has true and otherwise an AbsentBuffer, an object with nothing in it, made from the same argument. The
@@ -33,27 +33,27 @@
 // the Tensor must not be used. It is what the kernel hands a helper in place of the operand of a step that
 // `if constexpr (Has)` leaves out.
 //
-//   llk2::buffer_if<DataflowBuffer, has_mask> mask_in(mask_buffer_id);
-//   const auto mask = llk2::wait_front<mask_spec>(mask_in);              // absent without has_mask
+//   llk::buffer_if<DataflowBuffer, has_mask> mask_in(mask_buffer_id);
+//   const auto mask = llk::wait_front<mask_spec>(mask_in);              // absent without has_mask
 //
 // A tensor read as it arrives: peek_front_rows<S, N>(buffer, r0) waits only for S's first r0 + N tile rows and returns
 // those N rows; pop_front<S>(buffer) frees all of S at the end.
 //
-//   const auto q_rows = llk2::peek_front_rows<q_spec, G>(q_in, r0);     // the reader sends Q a row at a time
+//   const auto q_rows = llk::peek_front_rows<q_spec, G>(q_in, r0);     // the reader sends Q a row at a time
 //
 // A tensor whose size is known only at run time (tensor/tensor.h, "run-time sizes"): a spec that marks its tile rows or
 // columns run time (runtime_rows<S> / runtime_cols<S>, tensor/tensor.h) takes the count as the call's argument, and the
 // pages waited for, reserved, popped and pushed follow it. The count is an integer and nothing else: a bool there is
 // a `when`, and does not compile for a spec with a run-time size (the conditional form is not ported for one).
 //
-//   const auto x    = llk2::wait_front<runtime_cols<x_spec>>(in0, n);      // n tiles of a row of at most x_spec's
-//   const auto slot = llk2::reserve_back<runtime_cols<out_spec>>(out, n);
+//   const auto x    = llk::wait_front<runtime_cols<x_spec>>(in0, n);      // n tiles of a row of at most x_spec's
+//   const auto slot = llk::reserve_back<runtime_cols<out_spec>>(out, n);
 //
 // A scalar the kernel's control flow needs from a buffer (a chunk's start index, a range of blocks) is read from a
 // Tensor at the buffer's front with read_value (compute_api/sync.h): it has to reach all three threads. Such a page
 // holds words, not a tile: its spec is words_spec<N, F>, N words of format F in one page. No op takes it.
 //
-//   const auto range = llk2::wait_front<llk2::words_spec<4, DataFormat::Int32>>(range_in);
+//   const auto range = llk::wait_front<llk::words_spec<4, DataFormat::Int32>>(range_in);
 //
 // The buffers stay the kernel's (tt-metal's DataflowBuffer, or the tt-llk harness's stand-in, tests/helpers/): these
 // calls only call their wait_front / pop_front / reserve_back / push_back and read their pointers. Buffer is any type
@@ -76,7 +76,7 @@
 #include "llk_assert.h"
 #include "tensor/tensor.h"
 
-namespace llk2
+namespace llk
 {
 
 // ---- pages and addresses -----------------------------------------------------------------------------------------
@@ -403,4 +403,4 @@ inline __attribute__((always_inline)) auto reserve_back(Buffer& buffer, Count co
     return Tensor<owned_by<S, Thread::Pack, Exu::Packer>, BufferPushCount<Buffer>>(back_address(buffer), BufferPushCount<Buffer> {&buffer, pages}, count);
 }
 
-} // namespace llk2
+} // namespace llk

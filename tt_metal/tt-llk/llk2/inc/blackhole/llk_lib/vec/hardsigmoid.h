@@ -12,7 +12,7 @@
 
 #ifdef LLK2_SFPU_THREAD
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 /// min(max(v / 6 + 1 / 2, 0), 1) on one value; the slope and the offset are Prgm0 and Prgm1 (vec_hardsigmoid_init).
@@ -49,6 +49,6 @@ void vec_hardsigmoid_init()
     sfpi::vConstFloatPrgm1 = 0.5f;
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib
 
 #endif // LLK2_SFPU_THREAD

@@ -127,7 +127,7 @@
 #include "llk_lib/platform/mailbox.h"
 #pragma GCC diagnostic pop
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 namespace cfg = hal::cfg;
@@ -977,4 +977,4 @@ inline __attribute__((always_inline)) void unpack(const WorkCounts<Pl.work>& cou
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib

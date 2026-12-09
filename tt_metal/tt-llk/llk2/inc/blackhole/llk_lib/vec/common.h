@@ -49,7 +49,7 @@
 #include "sfpi.h"
 #endif
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 /// Whether this build may use SFPLOADMACRO schedules. Not with DISABLE_SFPLOADMACRO (TT_METAL_DISABLE_SFPLOADMACRO=1,
@@ -262,4 +262,4 @@ using vec_hoisted_if = std::conditional_t<Cond, sfpi::vFloat, float>;
 
 #endif // LLK2_SFPU_THREAD
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib

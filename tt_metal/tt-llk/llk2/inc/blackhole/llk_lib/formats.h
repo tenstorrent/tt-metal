@@ -14,7 +14,7 @@
 #include "llk_lib/platform/format.h"
 #include "tensix_types.h" // DataFormat
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 /// The format id a THCON or ALU format field takes for f (platform::format::id).
@@ -32,4 +32,4 @@ constexpr bool src_zero_flag_disabled(DataFormat a, DataFormat b)
     return a == DataFormat::UInt16 || b == DataFormat::UInt16;
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib

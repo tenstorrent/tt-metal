@@ -17,7 +17,7 @@
 // tile_cols in1 tiles of row k stream through SrcA; otherwise each in1 tile is held in SrcA while the tile_rows in0
 // tiles of column k stream through SrcB. in0 is [tile_rows, k_tiles] tiles and in1 [k_tiles, tile_cols], both
 // row-major, so moving down in0's column is k_tiles tiles and moving along in1's row is 1 tile. Either may be a window
-// of a wider tile grid (llk2::cols of a wider tensor): moving down a column is then the parent's tile-row step
+// of a wider tile grid (llk::cols of a wider tensor): moving down a column is then the parent's tile-row step
 // (tile_row_step).
 //
 // transpose_in1 uses each in1 tile transposed (the unpacker transposes inside each face, math swaps faces 1 and 2),
@@ -40,7 +40,7 @@
 #include "resolver/modifiers.h"
 #include "resolver/resolver.h"
 
-namespace llk2
+namespace llk
 {
 
 /// Sizes of the product [M, N] of in0 [M, K] and in1 [K, N]: the tile rows and the tile's height from in0's sizes a,
@@ -178,4 +178,4 @@ constexpr Plan matmul_plan(const Spec& in0, const Spec& in1, const matmul_modifi
 
 inline constexpr OpApi<matmul_modifiers> matmul_op {&matmul_accepts, &matmul_options, &matmul_work, &matmul_plan};
 
-} // namespace llk2
+} // namespace llk

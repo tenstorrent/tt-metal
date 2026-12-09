@@ -43,10 +43,10 @@ _HOST_COMPILER = shutil.which("g++")
 # EXPECT_FAIL case -> the pieces of the diagnostic that show it failed for the right reason: what was refused, of
 # which type.
 _MUST_NOT_COMPILE = {
-    1: ("cannot convert", "llk2::ct<5>", "std::uint32_t"),
-    2: ("conversion from", "llk2::ct<5>", "llk2::rt<"),
-    3: ("no matching function", "sum_to(llk2::ct<-4>)"),
-    4: ("could not convert", "llk2::ct<5>", "bool"),
+    1: ("cannot convert", "llk::ct<5>", "std::uint32_t"),
+    2: ("conversion from", "llk::ct<5>", "llk::rt<"),
+    3: ("no matching function", "sum_to(llk::ct<-4>)"),
+    4: ("could not convert", "llk::ct<5>", "bool"),
 }
 
 needs_host_compiler = pytest.mark.skipif(_HOST_COMPILER is None, reason="no host g++")

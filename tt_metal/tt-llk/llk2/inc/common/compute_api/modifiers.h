@@ -47,7 +47,7 @@
 //                       Accepts); each part has one sentence here: what the part takes, then what is not ported.
 //   Calls               llk-lib only, driven by the Plan.
 //   Families            ops that differ only in their OpApi or their function (add / sub / mul, the vec_ calls) share
-//                       one body in llk2::detail, named after the family. The named calls are the API.
+//                       one body in llk::detail, named after the family. The named calls are the API.
 //   Header comment      the "Compute API: <op>" paragraph (threads, where addresses are read), the call forms, what
 //                       the op computes and what of 1.0 it replaces, "Result and owners.", "Resolver and llk-lib.".
 //

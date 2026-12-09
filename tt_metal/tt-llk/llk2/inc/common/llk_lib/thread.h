@@ -77,7 +77,7 @@
 
 #include "tensor/tensor.h"
 
-namespace llk2
+namespace llk
 {
 
 /// The thread this build is for, from the TRISC define the build sets (tt-llk harness: LLK_TRISC_*; tt-metal:
@@ -102,4 +102,4 @@ inline constexpr Thread current_thread = Thread::None;
 template <Thread On>
 inline constexpr bool runs_on = current_thread == On;
 
-} // namespace llk2
+} // namespace llk

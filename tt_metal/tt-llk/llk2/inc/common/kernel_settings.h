@@ -29,7 +29,7 @@
 #define LLK2_DEST_SECTIONS 2
 #endif
 
-namespace llk2
+namespace llk
 {
 
 /// The settings every Compute API call of a kernel shares.
@@ -74,4 +74,4 @@ inline constexpr DataFormat kernel_dest_format = dest_format_for(kernel_settings
 inline constexpr std::uint32_t kernel_dest_sections = LLK2_DEST_SECTIONS;
 static_assert(kernel_dest_sections == 1 || kernel_dest_sections == 2, "LLK2_DEST_SECTIONS is 1 or 2");
 
-} // namespace llk2
+} // namespace llk

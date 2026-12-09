@@ -42,7 +42,7 @@ from llk2_paths import cpp_source, include_dirs
 
 TILE_GRIDS = [(1, 1), (1, 3), (2, 2), (2, 4), (4, 1)]  # (rt, ct)
 
-# llk2::Broadcast values (resolver/plan.h)
+# llk::Broadcast values (resolver/plan.h)
 LLK2_BROADCAST = {
     BroadcastType.None_: 0,
     BroadcastType.Row: 1,

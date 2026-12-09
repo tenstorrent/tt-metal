@@ -17,7 +17,7 @@
 
 #ifdef LLK2_SFPU_THREAD
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 // ======================================================================
@@ -220,6 +220,6 @@ inline void vec_softplus_iterations(std::uint32_t beta_bits, std::uint32_t beta_
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib
 
 #endif // LLK2_SFPU_THREAD

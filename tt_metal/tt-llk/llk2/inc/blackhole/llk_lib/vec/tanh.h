@@ -12,7 +12,7 @@
 
 #ifdef LLK2_SFPU_THREAD
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 // tanh(x): t = 0.5*expm1(abs(2*x)); sgn(x) * t / (t + 1)
@@ -269,6 +269,6 @@ inline void vec_tanh_init()
     }
 }
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib
 
 #endif // LLK2_SFPU_THREAD

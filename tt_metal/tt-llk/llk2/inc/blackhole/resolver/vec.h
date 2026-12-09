@@ -28,7 +28,7 @@
 #include "resolver/modifiers.h" // vec_call
 #include "resolver/resolver.h"
 
-namespace llk2
+namespace llk
 {
 
 /// Whether function f has the form: llk_lib/vec/<function>.h has a body for it. Every function has Exact; Fast is a
@@ -127,4 +127,4 @@ constexpr Plan vec_plan(const Spec&, const Spec&, const vec_call& call, const Op
 
 inline constexpr OpApi<vec_call> vec_op {&vec_accepts, &vec_options, &vec_work, &vec_plan};
 
-} // namespace llk2
+} // namespace llk

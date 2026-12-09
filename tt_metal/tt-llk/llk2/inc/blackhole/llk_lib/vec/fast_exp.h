@@ -45,7 +45,7 @@
 #include "llk_lib/vec/common.h"
 #include "wrapper/wrapper.h"
 
-namespace llk2::llk_lib
+namespace llk::llk_lib
 {
 
 /// Replay slots of the fast exp's body on the thread that drives the SFPU: 16 LOADMACRO + shift pairs, each pair one
@@ -189,4 +189,4 @@ void vec_fast_exp_plain_iterations()
 
 #endif // LLK2_SFPU_THREAD
 
-} // namespace llk2::llk_lib
+} // namespace llk::llk_lib

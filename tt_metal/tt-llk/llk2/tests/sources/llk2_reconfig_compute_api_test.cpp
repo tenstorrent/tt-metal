@@ -31,36 +31,36 @@ constexpr DataFormat a_format   = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat b_format   = static_cast<DataFormat>(UNPACK_B_IN);
 constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
 
-inline constexpr auto& a_spec   = llk2::l1_spec<TILES_Y * llk2::default_tile_dim, TILES_X * llk2::default_tile_dim, a_format>;
-inline constexpr auto& b_spec   = llk2::l1_spec<TILES_Y * llk2::default_tile_dim, TILES_X * llk2::default_tile_dim, b_format>;
-inline constexpr auto& out_spec = llk2::l1_spec<TILES_Y * llk2::default_tile_dim, TILES_X * llk2::default_tile_dim, out_format>;
-inline constexpr auto& acc_spec = llk2::dst_spec<TILES_Y * llk2::default_tile_dim, TILES_X * llk2::default_tile_dim, llk2::kernel_dest_format>;
+inline constexpr auto& a_spec   = llk::l1_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, a_format>;
+inline constexpr auto& b_spec   = llk::l1_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, b_format>;
+inline constexpr auto& out_spec = llk::l1_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, out_format>;
+inline constexpr auto& acc_spec = llk::dst_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, llk::kernel_dest_format>;
 
 // The two copies must differ on the unpack thread, or the test checks nothing new.
 static_assert(a_format != b_format, "the two inputs must have different formats");
 // With a 32-bit Dest the test expects exactly the 32-bit input to go straight to Dest (A_TO_DEST / B_TO_DEST).
-static_assert((llk2::resolved<llk2::copy_op, a_spec, a_spec, llk2::copy_modifiers {}>.plan.in0.to == llk2::Where::Dest) == A_TO_DEST);
-static_assert((llk2::resolved<llk2::copy_op, b_spec, b_spec, llk2::copy_modifiers {}>.plan.in0.to == llk2::Where::Dest) == B_TO_DEST);
+static_assert((llk::resolved<llk::copy_op, a_spec, a_spec, llk::copy_modifiers {}>.plan.in0.to == llk::Where::Dest) == A_TO_DEST);
+static_assert((llk::resolved<llk::copy_op, b_spec, b_spec, llk::copy_modifiers {}>.plan.in0.to == llk::Where::Dest) == B_TO_DEST);
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
-    using AccRing = llk2::DestRing<acc_spec>;
-    const auto a  = llk2::Tensor<a_spec>(params.buffer_A[0]);
-    const auto b  = llk2::Tensor<b_spec>(params.buffer_B[0]);
+    using AccRing = llk::DestRing<acc_spec>;
+    const auto a  = llk::Tensor<a_spec>(params.buffer_A[0]);
+    const auto b  = llk::Tensor<b_spec>(params.buffer_B[0]);
     for (std::uint32_t round = 0; round < ROUNDS; round++)
     {
-        const auto out = llk2::Tensor<out_spec>(params.buffer_Res[round * TILES_Y * TILES_X]);
+        const auto out = llk::Tensor<out_spec>(params.buffer_Res[round * TILES_Y * TILES_X]);
         if (round % 2 == 0)
         {
-            const auto y = llk2::copy(a, llk2::reserve_back<AccRing>());
-            llk2::pack(y, out);
-            llk2::release(y);
+            const auto y = llk::copy(a, llk::reserve_back<AccRing>());
+            llk::pack(y, out);
+            llk::release(y);
         }
         else
         {
-            const auto y = llk2::copy(b, llk2::reserve_back<AccRing>());
-            llk2::pack(y, out);
-            llk2::release(y);
+            const auto y = llk::copy(b, llk::reserve_back<AccRing>());
+            llk::pack(y, out);
+            llk::release(y);
         }
     }
 }

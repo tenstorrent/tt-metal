@@ -23,7 +23,7 @@
 
 namespace
 {
-using namespace llk2;
+using namespace llk;
 using views_selftest::m_spec;
 using views_selftest::s_spec;
 

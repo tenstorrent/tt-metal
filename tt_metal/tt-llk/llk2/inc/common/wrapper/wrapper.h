@@ -36,7 +36,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace llk2
+namespace llk
 {
 
 /// A value known at compile time. Empty: V is in the type. No conversion: wrapper::value(c) reads it.
@@ -134,4 +134,4 @@ inline constexpr bool is_ctrt_v<ct<V>, T> = detail::constant_fits<T, V>;
 template <class X, class T>
 using ctrt = std::enable_if_t<wrapper::is_ctrt_v<wrapper::detail::bare<X>, T>, int>;
 
-} // namespace llk2
+} // namespace llk

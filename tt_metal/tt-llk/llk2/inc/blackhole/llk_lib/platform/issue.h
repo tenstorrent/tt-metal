@@ -11,7 +11,7 @@
 
 // How llk-lib's own instruction words reach the instruction buffer, and its scoped wait. The HAL issues its words
 // itself; this is for the words llk-lib encodes because the HAL has no descriptor for them (platform/sfpu.h).
-namespace llk2::platform
+namespace llk::platform
 {
 
 /** @brief Issue a compile-time instruction word. */
@@ -44,4 +44,4 @@ inline __attribute__((always_inline, flatten)) void stall_scope(Callable&& guard
     static_cast<Callable&&>(guarded)();
 }
 
-} // namespace llk2::platform
+} // namespace llk::platform

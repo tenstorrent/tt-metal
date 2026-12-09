@@ -49,7 +49,7 @@
 #include "llk_lib/unpack.h"
 #include "resolver/reduce.h"
 
-namespace llk2
+namespace llk
 {
 
 /// The Mods.kind reduction of every row of in (over all its tile row's tiles) into column 0 of acc, returned as the
@@ -95,4 +95,4 @@ inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const
     return reduce<seeded>(in, scaler, copy<to_folded_rows>(seed, acc));
 }
 
-} // namespace llk2
+} // namespace llk

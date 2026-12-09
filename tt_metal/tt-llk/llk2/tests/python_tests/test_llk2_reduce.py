@@ -9,7 +9,7 @@ seed is a previous result: its values in column 0, and the other columns filled 
 ignore. Max is exact, so it is compared bit for bit; the sum accumulates in a BF16 Dest and gets a tolerance.
 
 test_llk2_reduce_window reduces a view of a wider tensor: ct tile columns from column col0 of a [rt, parent_ct]
-grid (llk2::cols), whose tile rows are parent_ct tiles apart. The columns outside the view hold values above every
+grid (llk::cols), whose tile rows are parent_ct tiles apart. The columns outside the view hold values above every
 row max, which a reduce that walked the parent's tile rows densely would pick up. SDPA's narrow last K chunk.
 
 Shapes, the kind and the seed are compile time in LLK 2.0 and reach the kernel as constexprs (LLK2_REDUCE_PARAMS),

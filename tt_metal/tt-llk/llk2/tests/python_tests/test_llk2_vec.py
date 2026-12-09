@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""LLK 2.0 SFPU activations (llk2::vec_*) through the Compute API.
+"""LLK 2.0 SFPU activations (llk::vec_*) through the Compute API.
 
 One kernel (llk2_vec_compute_api_test.cpp) picks the activation from a compile-time parameter; only the golden
 changes per activation. Stimuli domains, goldens and tolerances are the ones test_eltwise_unary_sfpu.py uses.
@@ -33,7 +33,7 @@ from helpers.test_variant_parameters import DEST_SYNC, TemplateParameter
 from helpers.utils import passed_test
 from llk2_paths import cpp_source, include_dirs
 
-# The llk2::VecFunction enumerator (resolver/vec_function.h) for each activation, and the harness op whose golden,
+# The llk::VecFunction enumerator (resolver/vec_function.h) for each activation, and the harness op whose golden,
 # domain and tolerance it uses.
 VEC_FUNCTIONS = {
     "silu": ("Silu", MathOperation.Silu),
@@ -55,28 +55,28 @@ HAS_FAST_FORM = {"tanh", "gelu", "gelu_tanh", "sigmoid"}
 FAST_FORM_OP = {"sigmoid": MathOperation.SigmoidAppx}
 
 
-# The llk2::Thread enumerator (tensor/tensor.h) for the thread that drives the SFPU.
+# The llk::Thread enumerator (tensor/tensor.h) for the thread that drives the SFPU.
 VEC_THREADS = {"math": "Math", "pack": "Pack"}
 
 
 @dataclass
 class LLK2_VEC(TemplateParameter):
     function: str
-    form: str  # llk2::VecForm: Exact, Fast or Polynomial
+    form: str  # llk::VecForm: Exact, Fast or Polynomial
     thread: str
     rows: int
     cols: int
     scale: int = 0x3F800000  # exp's input scale, an FP32 bit pattern
-    region: str = "All"  # llk2::VecRegion: All, LeftFaces or LeftFacesEvenColumns
+    region: str = "All"  # llk::VecRegion: All, LeftFaces or LeftFacesEvenColumns
 
     def convert_to_cpp(self) -> str:
         return (
             '#include "resolver/vec_function.h"\n'
             '#include "tensor/tensor.h"\n'
-            f"constexpr auto VEC_FUNCTION = llk2::VecFunction::{self.function};\n"
-            f"constexpr auto VEC_FORM = llk2::VecForm::{self.form};\n"
-            f"constexpr auto VEC_REGION = llk2::VecRegion::{self.region};\n"
-            f"constexpr auto VEC_THREAD = llk2::Thread::{self.thread};\n"
+            f"constexpr auto VEC_FUNCTION = llk::VecFunction::{self.function};\n"
+            f"constexpr auto VEC_FORM = llk::VecForm::{self.form};\n"
+            f"constexpr auto VEC_REGION = llk::VecRegion::{self.region};\n"
+            f"constexpr auto VEC_THREAD = llk::Thread::{self.thread};\n"
             f"constexpr std::uint32_t ROWS = {self.rows};\n"
             f"constexpr std::uint32_t COLS = {self.cols};\n"
             f"constexpr std::uint32_t VEC_SCALE = {self.scale:#010x}u;"
@@ -228,7 +228,7 @@ def _tile_masks():
     }
 
 
-# name: (llk2::VecFunction, llk2::VecRegion, the datums that region writes, the forms run on it)
+# name: (llk::VecFunction, llk::VecRegion, the datums that region writes, the forms run on it)
 SDPA_FUNCTIONS = {
     # The fast exp is unclamped Schraudolph, right for scale x in [-88, 0.72]: scores after max subtraction.
     "exp": ("Exp", "All", "all", ("Exact", "Fast")),
