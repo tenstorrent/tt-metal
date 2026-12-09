@@ -34,7 +34,7 @@ small)
   $SSH $BOX "cd $T && sha256sum -c --quiet SHA256SUMS.small && cat tree-${SHA:0:12}/COMMIT && touch DONE-small"
   ;;
 build)
-  "${RS[@]}" --exclude=/.git --exclude=/.cpmcache --exclude=/tech_reports --exclude=/docs --exclude=/tt-train \
+  "${RS[@]}" -z --compress-choice=zstd --exclude=/.git --exclude=/.cpmcache --exclude=/tech_reports --exclude=/docs --exclude=/tt-train \
     --exclude=/models --exclude=/tests --exclude=/tt-project --exclude=/build_Release/_deps \
     --exclude=/build_Release/CMakeFiles --exclude='__pycache__' \
     $B0/ $BOX:$T/build-f1d42f712847/
