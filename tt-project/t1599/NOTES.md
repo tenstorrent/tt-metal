@@ -298,6 +298,14 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
   fix, 17572). No note newer than 17584 names f302. Wait set: open.state `17584 <17:00 EST>`.
   No job, no ssh to the box and no note to sulphur in this run.
 
+- 11:15 EST 12-09 (run 6331, light wake): the free note is in. Sulphur's note 3bf97af8352c88c2 (message 17628,
+  11:09 EST), whole body: "f302 is free for your preemptable jobs between ours, under ltx-idle-check as agreed
+  (sulphur task 9870 proof done at 10:52 EST)." The fixed probe passed on it (its own body, no facts suffix). The wait
+  is over. The opening step is a machine action and ends in the READY line the user reads, so this light run did not
+  run it: handed off `waiting`, `retry_after_s` 0, `wake_tier` deep. No job, no ssh to the box, no note to sulphur.
+  Next run, at once: step 2 below with the id 3bf97af8352c88c2 (`open1599.sh open 3bf97af8352c88c2`; if the script
+  wants the message id, 17628).
+
 ## Exact next step (a light wake after the probe passes)
 
 1. `tt-project/harness/bin/ttp said --notes --days 1 -n 8 f302`: read sulphur's notes newer than message 17584.
