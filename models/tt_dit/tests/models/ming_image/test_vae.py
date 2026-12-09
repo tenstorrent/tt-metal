@@ -137,29 +137,29 @@ def test_vae_decoder(mesh_device: ttnn.MeshDevice, latent_size: int) -> None:
         if floor:
             logger.info(f"RESULT|vae|{tag}|floor_torch_bf16_vs_fp32|{json.dumps(floor)}|INFO")
 
-        # warm device time of the decode (device in -> device out), production path first untraced, then traced
-        if case == cases[0]:
-            tt_latents = tensor.from_torch(
-                latents.permute(0, 2, 3, 1),
-                device=mesh_device,
-                dtype=ttnn.float32,
-                mesh_axes=vae.latents_mesh_axes,
-            )
-            times = [_sync_time(lambda: vae.decode_device(tt_latents, traced=False), mesh_device)[0] for _ in range(WARM_ITERS)]
-            logger.info(f"RESULT|vae|{tag}|device_time_untraced_s={min(times):.4f}|all={[round(t, 4) for t in times]}|INFO")
-            t_e2e, _ = _sync_time(lambda: vae.decode(latents, traced=False), mesh_device)
-            logger.info(f"RESULT|vae|{tag}|end_to_end_untraced_s={t_e2e:.4f} (host latents in, torch image out)|INFO")
-            try:
-                t_cap, _ = _sync_time(lambda: vae.decode_device(tt_latents, traced=True), mesh_device)
-                times = [_sync_time(lambda: vae.decode_device(tt_latents, traced=True), mesh_device)[0] for _ in range(WARM_ITERS)]
-                logger.info(
-                    f"RESULT|vae|{tag}|device_time_traced_s={min(times):.4f}|capture_s={t_cap:.2f}|"
-                    f"all={[round(t, 4) for t in times]}|INFO"
-                )
-                out_tr = vae.decode(latents, traced=True)
-                p2, r2 = _metrics(ref, out_tr)
-                logger.info(f"RESULT|vae|{tag}|image_all_traced|pcc={p2:.6f}|rrmse={r2 * 100:.3f}%|INFO")
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"RESULT|vae|{tag}|traced run failed: {str(e).splitlines()[0][:300]}|INFO")
+    # Warm device time of the decode (device in -> device out), untraced then traced. After the trace is captured
+    # the Tracer refuses untraced calls, so this comes after every accuracy check.
+    case = cases[0]
+    tag = f"{case}_{latent_size}"
+    latents = torch.load(ref_dir / f"{case}_{latent_size}_latents.pt").float()
+    ref = torch.load(ref_dir / f"{case}_{latent_size}_image.pt").float()
+    tt_latents = tensor.from_torch(
+        latents.permute(0, 2, 3, 1), device=mesh_device, dtype=ttnn.float32, mesh_axes=vae.latents_mesh_axes
+    )
+    times = [_sync_time(lambda: vae.decode_device(tt_latents, traced=False), mesh_device)[0] for _ in range(WARM_ITERS)]
+    logger.info(f"RESULT|vae|{tag}|device_time_untraced_s={min(times):.4f}|all={[round(t, 4) for t in times]}|INFO")
+    t_e2e, _ = _sync_time(lambda: vae.decode(latents, traced=False), mesh_device)
+    logger.info(f"RESULT|vae|{tag}|end_to_end_untraced_s={t_e2e:.4f} (host latents in, torch image out)|INFO")
+    try:
+        t_cap, _ = _sync_time(lambda: vae.decode_device(tt_latents, traced=True), mesh_device)
+        times = [_sync_time(lambda: vae.decode_device(tt_latents, traced=True), mesh_device)[0] for _ in range(WARM_ITERS)]
+        logger.info(
+            f"RESULT|vae|{tag}|device_time_traced_s={min(times):.4f}|capture_s={t_cap:.2f}|"
+            f"all={[round(t, 4) for t in times]}|INFO"
+        )
+        p2, r2 = _metrics(ref, vae.decode(latents, traced=True))
+        logger.info(f"RESULT|vae|{tag}|image_all_traced|pcc={p2:.6f}|rrmse={r2 * 100:.3f}%|INFO")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"RESULT|vae|{tag}|traced run failed: {str(e).splitlines()[0][:300]}|INFO")
 
     assert not failed, "; ".join(failed)
