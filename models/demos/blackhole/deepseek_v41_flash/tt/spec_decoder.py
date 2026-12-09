@@ -17,6 +17,19 @@ from models.demos.blackhole.deepseek_v41_flash.tt import hostopt
 from models.demos.blackhole.deepseek_v41_flash.tt.decoder import DSV41Decoder
 
 
+def _ctrl_split(ctrl, T):
+    """The round's tokens (uint32 [T,1]) and positions (int32 [T]) from the packed control rows. DSV41_CTRL_SPLIT=1 (default off,
+    bit-identical): one program (draft_fused.ctrl_split) instead of slice + typecast and slice + reshape."""
+    if os.environ.get("DSV41_CTRL_SPLIT", "0") == "1":
+        from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+        if _DF.ctrl_split_ok(ctrl, T):
+            return _DF.ctrl_split(ctrl, T)
+    return ttnn.typecast(ttnn.slice(ctrl, [0, 0], [T, 1]), ttnn.uint32), ttnn.reshape(
+        ttnn.slice(ctrl, [0, 1], [T, 2]), [T]
+    )
+
+
 class SpecVerifier(DSV41Decoder):
     def _engram_rows(self, T):
         """Engram rows of every token row from the packed host upload (same layout as ``DSV41Decoder.forward``: v2 = one [T,Kin] tile block)."""
@@ -55,8 +68,7 @@ class SpecVerifier(DSV41Decoder):
     def forward(self):
         """-> logits shard [1,1,T,vocab/cols] fp32 for every token row; ``self.sampled`` = per-row greedy (max, idx) pairs (see DSV41DeviceHead.sample)."""
         T = self.ctrl.shape[0]
-        tokens = ttnn.typecast(ttnn.slice(self.ctrl, [0, 0], [T, 1]), ttnn.uint32)
-        self.pos = ttnn.reshape(ttnn.slice(self.ctrl, [0, 1], [T, 2]), [T])
+        tokens, self.pos = _ctrl_split(self.ctrl, T)
         self._engram_rows(T)
         x, pre = self.embedding.forward(tokens)
         states = {k: ss.build(self.pos) for k, ss in self.step_states.items()}
@@ -510,8 +522,7 @@ class SpecDecoder(SpecVerifier):
         T = self.U * self.n
         if self._b1fuse_ok():
             return self._tail1_fused()
-        tokens = ttnn.typecast(ttnn.slice(self.ctrl, [0, 0], [T, 1]), ttnn.uint32)
-        self.pos = ttnn.reshape(ttnn.slice(self.ctrl, [0, 1], [T, 2]), [T])
+        tokens, self.pos = _ctrl_split(self.ctrl, T)
         return self._accept_commit_draft(self.a_in, tokens, self.hidden_buf, None, phase=1)
 
     def _b1fuse_ok(self):
@@ -588,8 +599,7 @@ class SpecDecoder(SpecVerifier):
     def forward_tail(self):
         """Trace B of the split round: accept (rule of ``forward``) over the host-chosen ids ``a_in``, commit, drafter. Same ``pack`` as ``forward``."""
         T = self.U * self.n
-        tokens = ttnn.typecast(ttnn.slice(self.ctrl, [0, 0], [T, 1]), ttnn.uint32)
-        self.pos = ttnn.reshape(ttnn.slice(self.ctrl, [0, 1], [T, 2]), [T])
+        tokens, self.pos = _ctrl_split(self.ctrl, T)
         return self._accept_commit_draft(self.a_in, tokens, self.hidden_buf, None)
 
     def _hidden(self, taps, x, xs):
@@ -615,8 +625,7 @@ class SpecDecoder(SpecVerifier):
     def _verify_body(self):
         U, n = self.U, self.n
         T = U * n
-        tokens = ttnn.typecast(ttnn.slice(self.ctrl, [0, 0], [T, 1]), ttnn.uint32)
-        self.pos = ttnn.reshape(ttnn.slice(self.ctrl, [0, 1], [T, 2]), [T])
+        tokens, self.pos = _ctrl_split(self.ctrl, T)
         self._engram_rows(T)
         states = {k: ss.build(self.pos) for k, ss in self.step_states.items()}
         taps = []
@@ -652,8 +661,7 @@ class SpecDecoder(SpecVerifier):
     def forward(self):
         U, n = self.U, self.n
         T = U * n
-        tokens = ttnn.typecast(ttnn.slice(self.ctrl, [0, 0], [T, 1]), ttnn.uint32)
-        self.pos = ttnn.reshape(ttnn.slice(self.ctrl, [0, 1], [T, 2]), [T])
+        tokens, self.pos = _ctrl_split(self.ctrl, T)
         self._engram_rows(T)
         states = {k: ss.build(self.pos) for k, ss in self.step_states.items()}
         taps = []

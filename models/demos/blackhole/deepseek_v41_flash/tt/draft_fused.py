@@ -1006,6 +1006,50 @@ def accept_glue(a, tokens, pos, force, cap, U, n, keff=None):
     return idx3, m_u32, t_u32, f_i32
 
 
+def ctrl_split_ok(ctrl, T):
+    """True where ``ctrl_split`` takes the packed control rows: int32 ROW_MAJOR interleaved [>= T, >= 2], one row per page, T <= 64."""
+    return (
+        ctrl is not None
+        and ctrl.dtype == ttnn.int32
+        and ctrl.layout == ttnn.ROW_MAJOR_LAYOUT
+        and not ctrl.memory_config().is_sharded()
+        and len(ctrl.shape) == 2
+        and int(ctrl.shape[0]) >= T
+        and int(ctrl.shape[1]) >= 2
+        and _rm_pages(ctrl)[1] == int(ctrl.shape[1])
+        and 0 < T <= 64
+    )
+
+
+def ctrl_split(ctrl, T):
+    """DSV41_CTRL_SPLIT=1: the round's tokens and positions from ctrl as ONE single-core program (draft_kernels/ctrl_split.cpp) instead of
+    slice + typecast and slice + reshape -> (tokens uint32 [T,1], pos int32 [T]) ROW_MAJOR DRAM, the tensors the stock pair returns.
+    """
+    mesh = ctrl.device()
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    tok = ttnn.allocate_tensor_on_device(ttnn.Shape([T, 1]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, dram)
+    pos = ttnn.allocate_tensor_on_device(ttnn.Shape([T]), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, mesh, dram)
+    cslot = -(-int(ctrl.buffer_aligned_page_size()) // 64) * 64
+    core_set = _crs([(0, 0)])
+    ct = [0, T, cslot]
+    io = [ctrl, tok, pos]
+    for t in io:
+        ct += _acc(t)
+    kern = _kernel(
+        f"{KDIR}/ctrl_split.cpp",
+        core_set,
+        ct,
+        ttnn.RuntimeArgs(),
+        ttnn.ReaderConfigDescriptor(),
+        [t.buffer_address() for t in io],
+    )
+    cbs = [_cb(core_set, 0, 1, T * cslot + T * 64 + 256, ttnn.uint32)]
+    prog = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=cbs)
+    prog.custom_program_hash = _hash(0xD16, tuple(ct))
+    ttnn.generic_op(io, prog)
+    return tok, pos
+
+
 def b1_ok(a, ctrl, force, cap, U, n, t_keep=None, f_keep=None):
     """True where ``b1_glue`` takes the split tail's trace-B1 operands: accept_ok's a / force / cap, ctrl int32 ROW_MAJOR interleaved [>= U n, >= 2]
     with one row per page, and (when given) the persistent t_keep uint32 / f_keep int32 ROW_MAJOR [U,1]."""

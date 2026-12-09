@@ -18,7 +18,8 @@ Run: pytest on a device (mesh_device (1, 1)), or ``python tests/test_draft2_one_
 xmm (DSV41_XMM): the exact skinny matmul vs ttnn.matmul / ttnn.linear (D2_XMM_CFG, see _xmm_cfgs).
 meanpad (DSV41_HEAD_MEANPAD): the verify head's mean with x * x over the full tile (one reduce) vs clone + fill_pad + reduce (D2_MP_T).
 b1fuse (DSV41_SPLIT_B1FUSE): trace B1's glue (ctrl slices, accept_glue, keep copies, pack1 concat) vs b1_glue, U 1 / 2 / 4 x n 4 / 6.
-Env: D2_ONLY (comma list of sgreedy / sfin / mchain / xmm / meanpad / b1fuse), D2_K (default 16), D2_REPS (default 20), D2_OUT (json results file), D2_SIM=1 (no timing).
+ctrlsplit (DSV41_CTRL_SPLIT): the round's tokens / positions from ctrl (slice + typecast, slice + reshape) vs ctrl_split.
+Env: D2_ONLY (comma list of sgreedy / sfin / mchain / xmm / meanpad / b1fuse / ctrlsplit), D2_K (default 16), D2_REPS (default 20), D2_OUT (json results file), D2_SIM=1 (no timing).
 """
 
 import json
@@ -36,7 +37,7 @@ from ttnn import _ttnn
 
 K = int(os.environ.get("D2_K", "16"))
 REPS = int(os.environ.get("D2_REPS", "20"))
-ONLY = os.environ.get("D2_ONLY", "sgreedy,sfin,mchain,xmm,meanpad,b1fuse").split(",")
+ONLY = os.environ.get("D2_ONLY", "sgreedy,sfin,mchain,xmm,meanpad,b1fuse,ctrlsplit").split(",")
 OUT = os.environ.get("D2_OUT", "")
 SIM = os.environ.get("D2_SIM", "0") == "1"
 V8 = 16160
@@ -736,7 +737,46 @@ def case_b1fuse(md):
     return ok_all
 
 
+def case_ctrlsplit(md):
+    """DSV41_CTRL_SPLIT: the round's tokens / positions from ctrl (slice + typecast, slice + reshape) vs ctrl_split, bit for bit."""
+    ok_all = True
+    g = torch.Generator().manual_seed(13)
+    for T in SERVED_T + (32,):
+        for W in (32, 48):
+            ctrl_h = torch.randint(-(1 << 31), (1 << 31) - 1, (T + 3, W), generator=g, dtype=torch.int64).to(
+                torch.int32
+            )
+            ctrl = ttnn.from_torch(
+                ctrl_h,
+                device=md,
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+            )
+            stock = lambda: (  # noqa: E731
+                ttnn.typecast(ttnn.slice(ctrl, [0, 0], [T, 1]), ttnn.uint32),
+                ttnn.reshape(ttnn.slice(ctrl, [0, 1], [T, 2]), [T]),
+            )
+            fused = lambda: DF.ctrl_split(ctrl, T)  # noqa: E731
+            if not DF.ctrl_split_ok(ctrl, T):
+                _log(f"ctrlsplit T{T} W{W}: ctrl_split_ok False")
+                ok_all = False
+                continue
+            (ts, ps), (tf, pf) = stock(), fused()
+            r1, r2 = _cmp(_host(ts), _host(tf)), _cmp(_host(ps), _host(pf))
+            ok = r1[0] and r2[0] and tuple(ts.shape) == tuple(tf.shape) and tuple(ps.shape) == tuple(pf.shape)
+            row = dict(T=T, W=W, bitexact=ok, tokens=r1[1], pos=r2[1])
+            if W == 32:
+                for tag, fn in (("stock", stock), ("fused", fused)):
+                    row[f"{tag}_ms"], row[f"{tag}_programs"] = _trace_ms(md, fn)
+            _save("ctrlsplit", row)
+            ok_all &= ok
+    return ok_all
+
+
 CASES = {
+    "ctrlsplit": case_ctrlsplit,
     "sgreedy": case_sgreedy,
     "sfin": case_sfin,
     "mchain": case_mchain,
