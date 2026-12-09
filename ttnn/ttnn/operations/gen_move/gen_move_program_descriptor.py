@@ -64,7 +64,12 @@ def effective_max_chunk_bytes(shard_bytes: int, max_chunk_bytes=None) -> int:
 
 
 class CachedProgram:
-    """Spec-only part of the program; the two addresses are patched on every call."""
+    """Spec-only part of the program; the two addresses are patched on every call.
+
+    Perf 1 (host fast path): the ProgramDescriptor is built once, its `custom_program_hash` set to
+    the structural hash generic_op would otherwise walk on every call (runtime-arg values are not
+    part of it), and `descriptor(src, dst)` patches the common runtime args IN PLACE and returns
+    that same object. Callers must dispatch it before asking for the next one."""
 
     def __init__(self, kernels, shard_bytes, grid, cbs=None, semaphores=None, common_args=None):
         self.kernels = kernels
@@ -72,13 +77,37 @@ class CachedProgram:
         self.grid = grid
         self.cbs = cbs or []
         self.semaphores = semaphores or []
-        # per kernel: callable (src, dst) -> common RT args; default [src, dst]
-        self.common_args = common_args or [lambda s, d: [s, d]] * len(kernels)
+        # per kernel: callable (src, dst) -> common RT args; None = the default [src, dst]
+        self.common_args = common_args
+        self._desc = None
+        self._patch = None
+
+    def _build(self):
+        desc = ttnn.ProgramDescriptor(kernels=list(self.kernels), semaphores=list(self.semaphores), cbs=list(self.cbs))
+        desc.custom_program_hash = ttnn.compute_program_descriptor_hash(desc)
+        handles = [k.common_runtime_args for k in desc.kernels]  # references into desc, not copies
+        if self.common_args is None:
+
+            def patch(src, dst):
+                for h in handles:
+                    h[0] = src
+                    h[1] = dst
+
+        else:
+            pairs = list(zip(handles, self.common_args))
+
+            def patch(src, dst):
+                for h, f in pairs:
+                    for i, v in enumerate(f(src, dst)):
+                        h[i] = v
+
+        self._desc, self._patch = desc, patch
 
     def descriptor(self, src_addr: int, dst_addr: int) -> ttnn.ProgramDescriptor:
-        for k, f in zip(self.kernels, self.common_args):
-            k.common_runtime_args = f(src_addr, dst_addr)
-        return ttnn.ProgramDescriptor(kernels=list(self.kernels), semaphores=list(self.semaphores), cbs=list(self.cbs))
+        if self._desc is None:
+            self._build()
+        self._patch(src_addr, dst_addr)
+        return self._desc
 
 
 # ---------------------------------------------------------------------------------------------

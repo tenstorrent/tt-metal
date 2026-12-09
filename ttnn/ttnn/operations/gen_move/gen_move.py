@@ -19,6 +19,8 @@ Exactly one generic_op dispatch when bytes move; no native ttnn op.
 
 from __future__ import annotations
 
+import operator
+
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
@@ -149,8 +151,31 @@ def core_roles(input_tensor):
     return roles
 
 
-# Python-side descriptor cache keyed by the spec; only the two common RT values change per call.
+# Python-side program cache keyed by the spec (built on a miss only); only the two common RT values
+# change per call.
 _PROGRAM_CACHE = {}
+
+
+# Every module knob a cached program depends on (tests and sweeps mutate them); read with one C call
+# per lookup (operator.attrgetter), so a mutated knob gets its own cache entry.
+_knobs = operator.attrgetter(
+    "MAX_CHUNK_BYTES",  # block-extent knob: a CT arg
+    "NUM_MOVERS",  # mover-count knob: kernel count + CT arg
+    "PROFILE_ZONES",
+    "STAGE_SLOT_BYTES",
+    "RESIDUE_CHUNK_BYTES",
+    "STAGE_DEPTH",
+    "STAGE_READ_BATCH",
+    "MIN_SEG_BYTES",
+    "MOVERS_PER_BANK_MAX",
+    "STAGE_MIN_CHAIN",
+    "DRAM_LOCAL_CORES",
+    "RELAYOUT_BLOCK_PAGES",
+    "RELAYOUT_DEPTH",
+    "RELAYOUT_STRIDED",
+    "PULL_BARRIER_PAGES",
+    "PULL_MAX_SHARD_CORES",
+)
 
 
 def _cache_key(input_tensor, plan="l1_self", extra=()):
@@ -163,11 +188,7 @@ def _cache_key(input_tensor, plan="l1_self", extra=()):
         str(input_tensor.tile),
         str(input_tensor.memory_config()),
         input_tensor.buffer_page_size(),
-        _pd.MAX_CHUNK_BYTES,  # block-extent knob: a CT arg, so it must key the Python cache too
-        _pd.NUM_MOVERS,  # mover-count knob: kernel count + CT arg
-        _pd.dram_knobs(),
-        _pd.relayout_knobs(),
-        _pd.pull_knobs(),
+        _knobs(_pd),
     ) + tuple(extra)
 
 
@@ -186,11 +207,110 @@ def _out_spec(input_tensor, out_mc):
     return ttnn.TensorSpec(input_tensor.shape, input_tensor.dtype, input_tensor.layout, out_mc, tile=input_tensor.tile)
 
 
+# ---------------------------------------------------------------------------
+# Host fast path (Perf 1): one lookup per call
+# ---------------------------------------------------------------------------
+# key -> [_Entry, ...]. The key holds only values that hash by value (MemoryConfig, page count, the
+# knob tuple); ttnn's TensorSpec / Shape / Tile hash by object id, so the entries under one key are told
+# apart by full TensorSpec equality (one C++ compare). An entry exists only for a (spec,
+# memory_config) pair that passed validate(), and holds everything the call needs: out spec, region,
+# plan, the program(s). The dynamic checks (type, device storage, allocated) run on every call.
+_FAST = {}
+
+_raw_deallocate = ttnn._ttnn.operations.core.deallocate
+_raw_allocate = ttnn._ttnn.operations.core.allocate_tensor_on_device
+_raw_generic_op = ttnn._ttnn.operations.generic.generic_op
+_DEVICE_STORAGE = ttnn.StorageType.DEVICE
+
+
+class _Entry:
+    __slots__ = (
+        "spec",
+        "dtype",
+        "layout",
+        "relayout",
+        "out_mc",
+        "out_spec",
+        "region",
+        "no_program",
+        "is_l1",
+        "plan",
+        "main",
+        "stage",
+        "dram_sharded",
+        "src_info",
+        "relayout_key",
+        "cb_base",
+    )
+
+
+def _build_entry(input_tensor, memory_config):
+    """Miss path, before the release, after validate() passed."""
+    device = input_tensor.device()
+    in_mc = input_tensor.memory_config()
+    e = _Entry()
+    e.spec = input_tensor.spec
+    e.dtype = input_tensor.dtype
+    e.layout = input_tensor.layout
+    e.out_mc = _out_memory_config(input_tensor, memory_config)
+    e.out_spec = _out_spec(input_tensor, e.out_mc)
+    e.relayout = not _same_placement(in_mc, e.out_mc)
+    empty = input_tensor.buffer_num_pages() == 0
+    e.region = 0 if empty else _pd.region_bytes(input_tensor.spec, device)
+    e.no_program = empty or (not e.relayout and e.region == 0)
+    e.is_l1 = in_mc.buffer_type == ttnn.BufferType.L1
+    e.plan = "relayout" if e.relayout else ("l1_self" if e.is_l1 else "dram_stage")
+    e.dram_sharded = e.out_mc.buffer_type == ttnn.BufferType.DRAM and e.out_mc.is_sharded()
+    e.main = e.stage = e.src_info = e.relayout_key = e.cb_base = None
+    if e.no_program:
+        return e
+    if e.relayout:
+        e.src_info = _pd.relayout_source_info(input_tensor)
+        e.relayout_key = _cache_key(input_tensor, "relayout", (str(e.out_mc),))
+    elif e.is_l1:
+        e.main = _cached(_cache_key(input_tensor, "l1_self"), lambda: _pd.build_l1_program(input_tensor))
+        # the L1 staging alternative (chosen per call once d is known)
+        e.stage = _cached(_cache_key(input_tensor, "l1_stage"), lambda: _pd.build_stage_program(input_tensor))
+    else:
+        e.main = _cached(_cache_key(input_tensor, e.plan), lambda: _pd.build_stage_program(input_tensor))
+    return e
+
+
+def _entry(input_tensor, memory_config):
+    # dynamic part of validate(): anything that would raise takes validate()'s own error
+    if not (
+        isinstance(input_tensor, ttnn.Tensor)
+        and (memory_config is None or isinstance(memory_config, ttnn.MemoryConfig))
+        and input_tensor.storage_type() == _DEVICE_STORAGE
+        and input_tensor.is_allocated()
+    ):
+        validate(input_tensor, memory_config)
+    spec = input_tensor.spec
+    key = (memory_config, input_tensor.buffer_num_pages(), _knobs(_pd))
+    bucket = _FAST.get(key)
+    if bucket is not None:
+        for e in bucket:
+            if e.spec == spec:
+                # the registry may change between calls (tests narrow it): re-check the claim
+                if (
+                    INPUT_TAGGERS
+                    or EXCLUSIONS
+                    or e.dtype not in SUPPORTED["dtype"]
+                    or e.layout not in SUPPORTED["layout"]
+                ):
+                    validate(input_tensor, memory_config)
+                return e
+    validate(input_tensor, memory_config)
+    e = _build_entry(input_tensor, memory_config)
+    _FAST.setdefault(key, []).append(e)
+    return e
+
+
 def _dispatch(out, topology, descriptor):
     # ttnn.move's output carries the input's tensor topology when a program produced it (a
     # program-free answer keeps the fresh allocation's topology, as stock does).
     out.update_tensor_topology(topology)
-    return ttnn.generic_op([out], descriptor)
+    return _raw_generic_op([out], descriptor)
 
 
 # ---------------------------------------------------------------------------
@@ -198,86 +318,64 @@ def _dispatch(out, topology, descriptor):
 # ---------------------------------------------------------------------------
 def gen_move(input_tensor: ttnn.Tensor, *, memory_config: ttnn.MemoryConfig | None = None) -> ttnn.Tensor:
     global _LAST_PLAN
-    validate(input_tensor, memory_config)
+    e = _entry(input_tensor, memory_config)  # validates (fully on a miss)
 
     # Snapshot (before the release; nothing is allocated here).
     device = input_tensor.device()
-    in_mc = input_tensor.memory_config()
-    out_mc = _out_memory_config(input_tensor, memory_config)
-    same = _same_placement(in_mc, out_mc)
-    out_spec = _out_spec(input_tensor, out_mc)
-    topology = input_tensor.tensor_topology()
     src_addr = input_tensor.buffer_address()
-    empty = input_tensor.buffer_num_pages() == 0
-    region = 0 if empty else _pd.region_bytes(input_tensor.spec, device)
-    src_info = None
-    if same:
-        is_l1 = in_mc.buffer_type == ttnn.BufferType.L1
-        plan = "l1_self" if is_l1 else "dram_stage"
-        if not empty and region > 0:
-            if is_l1:
-                program = _cached(_cache_key(input_tensor, "l1_self"), lambda: _pd.build_l1_program(input_tensor))
-                # the L1 staging alternative (chosen per call once d is known)
-                stage_program = _cached(
-                    _cache_key(input_tensor, "l1_stage"), lambda: _pd.build_stage_program(input_tensor)
-                )
-            else:
-                program = _cached(_cache_key(input_tensor, plan), lambda: _pd.build_stage_program(input_tensor))
-    else:
-        plan = "relayout"
-        if not empty:
-            src_info = _pd.relayout_source_info(input_tensor)
-            relayout_key = _cache_key(input_tensor, plan, (str(out_mc),))
 
     # Release, then allocate immediately (nothing in between).
-    ttnn.deallocate(input_tensor, force=True)
+    _raw_deallocate(input_tensor, True)
     if input_tensor.is_allocated():
         raise RuntimeError("gen_move: input_tensor storage could not be released")
-    out = ttnn.allocate_tensor_on_device(out_spec, device)
+    out = _raw_allocate(e.out_spec, device)
 
-    if empty or (same and region == 0):
+    if e.no_program:
         _LAST_PLAN = {"plan": "no_program", "d": 0, "regime": None}
         return out
 
     dst_addr = out.buffer_address()
     d = dst_addr - src_addr
-    if same:
+    if not e.relayout:
         if d == 0:
             _LAST_PLAN = {"plan": "no_program", "d": 0, "regime": None}
             return out
-        if out_mc.buffer_type == ttnn.BufferType.DRAM and out_mc.is_sharded() and not DRAM_SHARDED_MOVES:
+        if e.dram_sharded and not DRAM_SHARDED_MOVES:
             # Stock refuses a DRAM-sharded move that has to copy (after the release, as here).
             ttnn.deallocate(out)
             raise RuntimeError("gen_move: Only L1 buffers can have an associated circular buffer!")
-        if (
-            is_l1
-            and _pd.l1_stage_wins(region, d)
-            and _pd.l1_cb_base(device) + stage_program.cb_bytes <= min(src_addr, dst_addr)
-        ):
-            # long self-move chain: stage through an L1 ring that lies below both buffers
-            plan, program = "l1_stage", stage_program
+        plan, program = e.plan, e.main
+        region = e.region
+        if e.is_l1 and _pd.l1_stage_wins(region, d):
+            if e.cb_base is None:
+                e.cb_base = _pd.l1_cb_base(device)
+            if e.cb_base + e.stage.cb_bytes <= min(src_addr, dst_addr):
+                # long self-move chain: stage through an L1 ring that lies below both buffers
+                plan, program = "l1_stage", e.stage
         if abs(d) >= region:
             regime = "disjoint"
         else:
             regime = "ordered_up" if d > 0 else "ordered_down"
         _LAST_PLAN = {"plan": "one_program", "kind": plan, "d": d, "regime": regime}
-        return _dispatch(out, topology, program.descriptor(src_addr, dst_addr))
+        # the input's tensor topology: a tensor attribute, still readable after the release
+        return _dispatch(out, input_tensor.tensor_topology(), program.descriptor(src_addr, dst_addr))
 
     # relayout: the released source and the new storage can only overlap in the same memory
-    in_bt, out_bt = in_mc.buffer_type, out_mc.buffer_type
+    in_bt, out_bt = e.spec.memory_config.buffer_type, e.out_mc.buffer_type
+    src_info, region = e.src_info, e.region
     overlap = False
     if in_bt == out_bt:
         out_region = _pd.region_bytes(out.spec, device)
         overlap = src_addr < dst_addr + out_region and dst_addr < src_addr + region
     mode = _pd.relayout_mode(src_info, overlap)
-    if _pd.pull_wins(out_mc) and mode != _pd.RELAYOUT_TWO_PHASE:
+    if _pd.pull_wins(e.out_mc) and mode != _pd.RELAYOUT_TWO_PHASE:
         # into L1 shards on few cores: the shard cores pull their pages (stashing an overlapped
         # L1 source first) instead of every core pushing into the few shard cores
         stash = mode == _pd.RELAYOUT_STASH
         mode = "pull_stash" if stash else "pull"
-        program = _cached(relayout_key + (mode,), lambda: _pd.build_pull_program(src_info, out, stash))
+        program = _cached(e.relayout_key + (mode,), lambda: _pd.build_pull_program(src_info, out, stash))
     else:
-        program = _cached(relayout_key + (mode,), lambda: _pd.build_relayout_program(src_info, out, mode))
+        program = _cached(e.relayout_key + (mode,), lambda: _pd.build_relayout_program(src_info, out, mode))
     if in_bt == ttnn.BufferType.L1 and _pd.l1_cb_base(device) + program.cb_bytes > src_addr:
         # the staging CB region (bottom of L1) would cover bytes of the released source
         raise RuntimeError(f"gen_move: staging {program.cb_bytes} B per core would cover the released L1 source")
@@ -287,4 +385,4 @@ def gen_move(input_tensor: ttnn.Tensor, *, memory_config: ttnn.MemoryConfig | No
         "d": d,
         "regime": mode if isinstance(mode, str) else ("stream", "two_phase", "stash")[mode],
     }
-    return _dispatch(out, topology, program.descriptor(src_addr, dst_addr))
+    return _dispatch(out, input_tensor.tensor_topology(), program.descriptor(src_addr, dst_addr))
