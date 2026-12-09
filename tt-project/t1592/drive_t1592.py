@@ -100,7 +100,7 @@ def _crc(a):
     return f"{zlib.crc32(memoryview(np.ascontiguousarray(a)).cast('B')):08x}"
 
 
-def _np(x):
+def decoded_host_array(x):
     if isinstance(x, torch.Tensor):
         return x.float().numpy() if x.is_floating_point() else x.numpy()
     a = x.numpy() if hasattr(x, "numpy") else np.asarray(x)
@@ -293,7 +293,7 @@ def test_t1592(mesh_device):
             p0, t1 = programs(), time.perf_counter()
             out = pipeline._decode_video(vae, rows, *args, on_frames=on_frames())
             wall = time.perf_counter() - t1
-            a = _np(out)
+            a = decoded_host_array(out)
             rec["runs"].append({"wall_s": round(wall, 3), "crc32": _crc(a), "shape": list(a.shape), "dtype": str(a.dtype),
                                 "programs_added": programs() - p0, "host": _host(), "profile": prof()})  # fmt: skip
             if i == 0 and not tag:

@@ -1,7 +1,7 @@
 #!/bin/bash
 # t1592, box side (a yyz2 lane; the lane folder is where this file lies, <lane>/in/t1592/): one decode-only device job as a direct run, after task 1588's job1588.sh (the same
 # job.lock, the same holders check, the same environment). There is no broker on this box: the caller holds the shared
-# lock, on blx04:
+# lock and starts it as:
 #   ttp lock yyz2-<lane> -- ssh -o BatchMode=yes yyz2-<lane> /mnt/raid/smarton/fasth3-<lane>/in/t1592/job1592.sh \
 #     run <tag> <budget s, 150..570> <label> <file under tasks/ with T1592_PLAN= and T1592_TREE= lines>
 # No reset, no chip write, no sudo. 570 s at most: the driver stops at its deadline (exit 7 = send it again, the arms
@@ -10,7 +10,7 @@ set -uo pipefail
 MODE=${1:?run}; JOB=${2:-x}; BUDGET=${3:-570}; LABEL=${4:-dec1592}; MORE=${5:-}
 T=$(cd "$(dirname "$0")/../.." && pwd); B=$T/build-f1d42f712847; W=; O=$T/out; I=$T/in/t1592
 START=$(date +%s)
-say() { echo "job1592 $(TZ=America/Toronto date '+%H:%M:%S EST'): $*"; }
+job_log1592() { echo "job1592 $(TZ=America/Toronto date '+%H:%M:%S EST'): $*"; }
 case $T in /mnt/raid/smarton/fasth3-[a-z][0-9][0-9]u[0-9][0-9]) ;; *) echo "job1592: $T is no lane folder"; exit 2 ;; esac
 [ "$(hostname -s)" = bh-glx-803-${T##*-} ] || { echo "job1592: this is $(hostname -s), not the box of $T"; exit 2; }
 holders() {  # read only: a process with a chip open (same account: by open file), or a chip tool by its name
@@ -35,28 +35,28 @@ case $LABEL in ''|*[!a-z0-9-]*) echo "label: a-z, 0-9 and -"; exit 2 ;; esac
 case $MORE in ''|*..*|/*|*[!A-Za-z0-9_./-]*) echo "more: a file under $T/tasks"; exit 2 ;; esac
 for f in READY DONE-build DONE-venv DONE-check DONE-flash DONE-base in/t1592/drive_t1592.py in/t1592/ref.npy \
   in/t1592/m10.npy models/minimax-h3/model_index.json models/flash/fl2va_bf16/config.json tasks/$MORE; do
-  [ -e $T/$f ] || { say "missing: $f; nothing opened"; exit 3; }
+  [ -e $T/$f ] || { job_log1592 "missing: $f; nothing opened"; exit 3; }
 done
-grep -q '# READY1592' $I/drive_t1592.py || { say "the driver copy is not whole"; exit 3; }
+grep -q '# READY1592' $I/drive_t1592.py || { job_log1592 "the driver copy is not whole"; exit 3; }
 EXTRA=()
 while IFS= read -r l; do case $l in T1592_[A-Z0-9_]*=*) EXTRA+=("$l") ;; esac; done < $T/tasks/$MORE
 for l in "${EXTRA[@]}"; do case $l in T1592_TREE=tree-[0-9a-f]*) W=$T/${l#T1592_TREE=} ;; esac; done
-[ -n "$W" ] && [ -s $W/COMMIT ] || { say "no staged tree (T1592_TREE=tree-<12 hex> in tasks/$MORE)"; exit 3; }
+[ -n "$W" ] && [ -s $W/COMMIT ] || { job_log1592 "no staged tree (T1592_TREE=tree-<12 hex> in tasks/$MORE)"; exit 3; }
 J=$T/jobs/$JOB; ROOT=$O/$LABEL
 mkdir -p $J $ROOT $T/home $T/tmp/job $T/cache/jit $T/cache/dit || exit 3
 exec 9> $T/job.lock
-flock -n 9 || { say "another FastH3 job holds $T/job.lock; nothing opened"; exit 75; }
+flock -n 9 || { job_log1592 "another FastH3 job holds $T/job.lock; nothing opened"; exit 75; }
 N=$(ls /dev/tenstorrent 2> /dev/null | grep -c '^[0-9]')
-[ "$N" = 32 ] || { say "not started: $N of 32 chips in /dev/tenstorrent; nothing opened"; exit 4; }
+[ "$N" = 32 ] || { job_log1592 "not started: $N of 32 chips in /dev/tenstorrent; nothing opened"; exit 4; }
 H=$(holders)
-if [ -n "$H" ]; then say "not started, the chips are held:"; echo "$H" | head -n 8; exit 75; fi
+if [ -n "$H" ]; then job_log1592 "not started, the chips are held:"; echo "$H" | head -n 8; exit 75; fi
 DL=$((START + BUDGET - 30))
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1592_${LABEL//-/_}_${JOB//-/_}.py
 cp $I/drive_t1592.py $DRV || exit 3
 cd $O || exit 3
 rm -f $ROOT/stopped $ROOT/done
 left=$((DL - $(date +%s)))
-say "start $JOB: label $LABEL, $left s to the deadline, tree $(cut -c1-12 $W/COMMIT), load $(cut -d' ' -f1 /proc/loadavg)"
+job_log1592 "start $JOB: label $LABEL, $left s to the deadline, tree $(cut -c1-12 $W/COMMIT), load $(cut -d' ' -f1 /proc/loadavg)"
 trap 'true' TERM HUP INT
 # TT_METAL_KERNEL_PATH: the build copy has no models/, the tree's own kernels (models/tt_dit/.../kernels/*.cpp) are in $W
 env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
@@ -80,12 +80,12 @@ cat $J/dec.log >> $ROOT/run.log
 passed=$(grep -acE '^=+ 1 passed' $J/dec.log)
 grep -aE 'T1592 load|T1592 stopped|T1592 arm' $J/dec.log | tail -n 14 | cut -c1-260
 errs() { grep -anE 'Error|Traceback|FAILED|TT_FATAL|TT_THROW|refus' $J/dec.log | head -n 3 | cut -c1-300; }
-say "end $JOB after $(($(date +%s) - START)) s, rc $rc, load $(cut -d' ' -f1 /proc/loadavg)"
+job_log1592 "end $JOB after $(($(date +%s) - START)) s, rc $rc, load $(cut -d' ' -f1 /proc/loadavg)"
 if [ $rc = 0 ] && [ "$passed" -ge 1 ] && [ -e $ROOT/done ]; then
-  say "DONE: $(cd $ROOT && ls *.json 2> /dev/null | tr '\n' ' ')"; exit 0
+  job_log1592 "DONE: $(cd $ROOT && ls *.json 2> /dev/null | tr '\n' ' ')"; exit 0
 fi
 if [ $rc = 0 ] && [ "$passed" -ge 1 ]; then
-  say "STOPPED, send it again: $(head -c 300 $ROOT/stopped 2> /dev/null | tr '\n' ' ')"; exit 7
+  job_log1592 "STOPPED, send it again: $(head -c 300 $ROOT/stopped 2> /dev/null | tr '\n' ' ')"; exit 7
 fi
-say "FAILED rc $rc; first error lines, then the last 20 lines"; errs; tail -n 20 $J/dec.log | cut -c1-300
+job_log1592 "FAILED rc $rc; first error lines, then the last 20 lines"; errs; tail -n 20 $J/dec.log | cut -c1-300
 exit 6
