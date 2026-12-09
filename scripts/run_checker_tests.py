@@ -53,6 +53,16 @@ CHECKS = (
         ),
     ),
     (
+        "scripts/test_check_import_layering.py",
+        frozenset(
+            {
+                RUNNER,
+                "scripts/check_import_layering.py",
+                "scripts/test_check_import_layering.py",
+            }
+        ),
+    ),
+    (
         "scripts/test_check_ttnn_tests_do_not_import_shared_helpers.py",
         frozenset(
             {
