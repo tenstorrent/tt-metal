@@ -57,3 +57,9 @@ Next, in this order:
 3. d30u08 the same way: restage job1612/1637, move aside job1631/1648/1653; never job1667.sh; ledger entry.
 4. `wait1658.sh pick` for both lanes; f201 skipped (outage; ledger entry 8745 covers its files).
 5. Notes, `tp-commit --check`, result.json (no_push).
+
+## State at 19:05 EST (run 6431, after the 5th compaction)
+- Lane changes: `t1666/box1666.sh <alias> [change|undo]` started detached for both lanes (run folder logs `box1666-c21u08.log`, `box1666-d30u08.log`; result in `t1666/scratch/stage-<alias>/RESULT`). At 19:02 EST both still wait on the lanes' locks (c21u08: ttproject task 11502; d30u08: Quad task 15554). The script replaces 1603/1612/1637 pairs from git HEAD, moves 1617/1634 (c21u08) and 1631/1648/1653 (d30u08) aside as `.pre-stoppath`, adds the ledger entry, and on c21u08 runs the 1634/1656 undo scripts and removes the spike file and the one `_factored_ec86e9a3` cache folder.
+- Dry results of the first run: 1603 all ok. 1622, 1644, 1654, 1660: rc 2 (the harness plan `wex,ex` has no canvas). 1633: 3 misses, `say` not defined in the ported body.
+- Fixes at 19:05 EST: dry1649.sh takes a plan per body (`PLN`, canvas z1536x672 for 1622, 1644, 1654, 1660) with canvas-named stand-in pictures; bodies that call `say` without defining it get `say() { job_say "$@"; }`. Rerun detached as `dry1666b` (1622 1644 1633 1654 1660), logs in `t1666/scratch/dry/`.
+- Next: read `dry1666b.log` and `dry1666.log` (1653); read both box logs; when c21u08's clean-up is clean, `ttp note` what was removed and `ttp machines change close 8583`; `bash tt-project/t1658/wait1658.sh pick <alias> <folder>` for both lanes; hand-off. f201: skipped (outage), ledger entry 8745 covers its files.

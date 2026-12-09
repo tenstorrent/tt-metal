@@ -24,9 +24,9 @@ case $n in
   1637) DIFFS=3:1; TREE=tree-e6b750851e27; DRVIN=in/drive1637.py ;;
   # t1666: the bodies left in finished tasks' folders (1603, 1622, 1644, 1653) and on finished tasks' branches only
   # (1633, 1654, 1660: their ported pairs are in t1666/ported/)
-  1603|1622) DIFFS=4:1; DRVIN=in/drive_flash$n.py; BODYDEF=t$n/lane/job$n.sh ;;
-  1644) DIFFS=3:1; DRVIN=in/drive_flash$n.py; BODYDEF=t$n/lane/job$n.sh ;;
-  1654|1660) DIFFS=3:1; DRVIN=in/drive_flash$n.py; BODYDEF=t1666/ported/job$n.sh ;;
+  1603|1622) DIFFS=4:1; [ $n = 1603 ] || PLN=wex-z1536x672,ex-z1536x672; DRVIN=in/drive_flash$n.py; BODYDEF=t$n/lane/job$n.sh ;;
+  1644) DIFFS=3:1; PLN=wex-z1536x672,ex-z1536x672; DRVIN=in/drive_flash$n.py; BODYDEF=t$n/lane/job$n.sh ;;
+  1654|1660) DIFFS=3:1; PLN=wex-z1536x672,ex-z1536x672; DRVIN=in/drive_flash$n.py; BODYDEF=t1666/ported/job$n.sh ;;
   1633) DIFFS=3:1; TREE=tree-e6b750851e27; DRVIN=t1633/drive_flash1633.py; BODYDEF=t1666/ported/job$n.sh ;;
   1653) DIFFS=3:1; DRVIN=in/drive1653.py ;;
   *) echo "1588, 1593, 1594, 1597, 1591, 1612, 1637, 1603, 1622, 1644, 1633, 1654, 1660 or 1653"; exit 2 ;;
@@ -53,7 +53,7 @@ sed -E -e "s#^T=[^;]*;#T=$D;#" -e '/^\[ "\$\(hostname -s( \| tr A-Z a-z)?\)" = /
 gone=$(diff $BODY $D/bin/job$n.sh | grep -c '^<'); new=$(diff $BODY $D/bin/job$n.sh | grep -c '^>')
 case $gone:$new in $DIFFS) ;; *) echo "DRY: miss $n the copy differs by $gone/$new lines, not $DIFFS"; exit 1 ;; esac
 for f in DONE-small DONE-tree DONE-build DONE-build-a29b7b89691c DONE-venv DONE-check DONE-check-a29b7b89691c DONE-flash DONE-base DONE-transformer \
-  in/cases.json in/prof1637.py in/frames/ex4-first.png in/frames/ex4-last.png models/minimax-h3/model_index.json \
+  in/cases.json in/prof1637.py in/frames/ex4-first.png in/frames/ex4-last.png in/frames/ex4-first-z1536x672.png in/frames/ex4-last-z1536x672.png in/frames/ex4-first-1536x672.png in/frames/ex4-last-1536x672.png models/minimax-h3/model_index.json \
   models/flash/fl2va_bf16/config.json models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors \
   models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors; do : > $D/$f; done
 echo '# READY1205' > $D/$DRVIN
@@ -88,8 +88,8 @@ run() {  # run <case> <tasks file> <tenths of a second after the driver's start>
   local c=$1 pid rc t0=$(date +%s) i=0 x=ok o=$D/$1.out l=$D/jobs/dry$1/flash.log drv want=$5 res=
   # f201's body: exit 0 for all but FAILED (a REFUSED too), so its verdict is read from the result file
   if [ $n = 1597 ]; then want=0; res=DONE; [ $5 = 7 ] && res=STOPPED; fi
-  if [ "${8:-}" = pipe ]; then bash $D/bin/job$n.sh flash dry$c 150 dry-${c,,} wex,ex $2 > >(head -n 1 > $o.pipe) 2> $o &
-  else bash $D/bin/job$n.sh flash dry$c 150 dry-${c,,} wex,ex $2 > $o 2>&1 &
+  if [ "${8:-}" = pipe ]; then bash $D/bin/job$n.sh flash dry$c 150 dry-${c,,} ${PLN:-wex,ex} $2 > >(head -n 1 > $o.pipe) 2> $o &
+  else bash $D/bin/job$n.sh flash dry$c 150 dry-${c,,} ${PLN:-wex,ex} $2 > $o 2>&1 &
   fi
   pid=$!
   while [ ! -e $l ] && [ $i -lt 600 ] && kill -0 $pid 2> /dev/null; do sleep 0.1; i=$((i + 1)); done   # the driver runs: the traps are set
