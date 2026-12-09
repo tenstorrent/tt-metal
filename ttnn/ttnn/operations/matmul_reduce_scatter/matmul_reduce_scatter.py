@@ -134,8 +134,11 @@ def _check_caller(input_tensor, weight, cluster_axis, scatter_dim, topology, mem
     return sd
 
 
-def validate(input_tensor, weight, *, cluster_axis, scatter_dim=-2, topology=Topology.Linear, num_links=None):
-    sd = _check_caller(input_tensor, weight, cluster_axis, scatter_dim, topology, None)
+def validate(
+    input_tensor, weight, *, cluster_axis, scatter_dim=-2, topology=Topology.Linear, num_links=None, memory_config=None
+):
+    """Caller errors (ValueError) first, then the support gate: SUPPORTED per axis, then EXCLUSIONS."""
+    sd = _check_caller(input_tensor, weight, cluster_axis, scatter_dim, topology, memory_config)
     mesh = input_tensor.device()
     links = _resolve_links(mesh, cluster_axis, topology, num_links)
     axes = {
@@ -182,9 +185,14 @@ def matmul_reduce_scatter(
     block p of sum_g A[g] @ W[g] along scatter_dim (-2: rows, -1: columns), in bfloat16, TILE layout.
     """
     scatter_dim, links = validate(
-        input_tensor, weight, cluster_axis=cluster_axis, scatter_dim=scatter_dim, topology=topology, num_links=num_links
+        input_tensor,
+        weight,
+        cluster_axis=cluster_axis,
+        scatter_dim=scatter_dim,
+        topology=topology,
+        num_links=num_links,
+        memory_config=memory_config,
     )
-    _check_caller(input_tensor, weight, cluster_axis, scatter_dim, topology, memory_config)
     mesh = input_tensor.device()
     G = tuple(mesh.shape)[cluster_axis]
     schedule = _schedule(mesh, cluster_axis, topology)
@@ -192,6 +200,16 @@ def matmul_reduce_scatter(
     if compute_kernel_config is not None and getattr(compute_kernel_config, "math_fidelity", None) is not None:
         fidelity = compute_kernel_config.math_fidelity
     a_shape, w_shape = tuple(input_tensor.shape), tuple(weight.shape)
+    out_shape = list(a_shape[:-1]) + [w_shape[-1]]
+    out_shape[scatter_dim] //= G
+    # the output first: an L1 output then sits below the plan's L1 budget (make_plan reads the lowest L1 buffer)
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape(out_shape),
+        ttnn.bfloat16,
+        ttnn.TILE_LAYOUT,
+        mesh,
+        memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG,
+    )
     plan = _pd.make_plan(
         mesh,
         a_shape,
@@ -202,15 +220,6 @@ def matmul_reduce_scatter(
         fidelity=fidelity,
         a_dtype=input_tensor.dtype,
         w_dtype=weight.dtype,
-    )
-    out_shape = list(a_shape[:-1]) + [w_shape[-1]]
-    out_shape[scatter_dim] //= G
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(out_shape),
-        ttnn.bfloat16,
-        ttnn.TILE_LAYOUT,
-        mesh,
-        memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG,
     )
     mesh_desc, scratch = _pd.create_mesh_program_descriptor(
         mesh,

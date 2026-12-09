@@ -72,8 +72,8 @@ void kernel_main() {
     uint32_t n_arr_fwd = 0, n_arr_bwd = 0;                      // arrivals of my half this call (D_land = all of them)
     for (uint32_t i = 0; i < NI; ++i) {
         const uint32_t word = get_common_arg_val<uint32_t>(items_idx + half * NI + i);
-        n_arr_fwd += (word & mrs::item::ARR_FWD) ? 1 : 0;
-        n_arr_bwd += (word & mrs::item::ARR_BWD) ? 1 : 0;
+        n_arr_fwd += (!mrs::ablate::NO_XFER && (word & mrs::item::ARR_FWD)) ? 1 : 0;
+        n_arr_bwd += (!mrs::ablate::NO_XFER && (word & mrs::item::ARR_BWD)) ? 1 : 0;
     }
 
     // store_piece: the item's valid tiles (SubblockMajor in the slot) to their output tile ids
@@ -93,7 +93,7 @@ void kernel_main() {
         for (uint32_t t = 0; t < core_m * core_n; ++t) {
             uint32_t r, c;
             mrs::subblock_major_rc(t, sb, core_n, r, c);
-            noc_async_write_tile((r0 + r) * out_row_tiles + c0 + c, out, slot_addr + t * tile_bytes);
+            noc_async_write_page((r0 + r) * out_row_tiles + c0 + c, out, slot_addr + t * tile_bytes);
         }
         noc_async_write_barrier();
     };
@@ -123,7 +123,7 @@ void kernel_main() {
             const uint32_t word = get_common_arg_val<uint32_t>(items_idx + half * NI + sig);
             if (word & mrs::item::FINAL) {
                 store(word, fin_base + (sig % D_fin) * P_fin * tile_bytes);
-            } else {
+            } else if constexpr (!mrs::ablate::NO_XFER) {
                 noc_semaphore_inc((word & mrs::item::OUT_FWD) ? mbox_fwd : mbox_bwd, 1);
             }
             ++sig;
@@ -132,7 +132,9 @@ void kernel_main() {
         if (popped < sig) {
             const uint32_t word = get_common_arg_val<uint32_t>(items_idx + half * NI + popped);
             bool done = true;
-            if (word & mrs::item::OUT_FWD) {
+            if (mrs::ablate::NO_XFER) {
+                // stage ablation: nothing is handed to a port
+            } else if (word & mrs::item::OUT_FWD) {
                 done = *consumed_fwd >= acked_fwd + 1;
                 acked_fwd += done ? 1 : 0;
             } else if (word & mrs::item::OUT_BWD) {

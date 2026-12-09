@@ -103,6 +103,7 @@ void kernel_main() {
     constexpr uint32_t P_fin = get_compile_time_arg_val(8);
     constexpr uint32_t P_land = get_compile_time_arg_val(9);
     constexpr uint32_t sb_limit = get_compile_time_arg_val(10);  // the writer maps SubblockMajor with the same limit
+    constexpr uint32_t spill_pages = get_compile_time_arg_val(11);  // cb_partial_spill capacity (host spill_pages)
     static_assert(sb_limit >= 1 && sb_limit <= ckl::DEST_AUTO_LIMIT, "subblock limit exceeds DEST");
     constexpr uint32_t a_push = nom_m * kb;
     constexpr uint32_t w_push = kb * nom_n;
@@ -118,6 +119,7 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_act, cb_weight, cb_finished);
     CircularBuffer act_buf(cb_act), weight_buf(cb_weight), fin_buf(cb_finished), interm_buf(cb_interm);
     cb_wait_front(cb_zero, 1);  // the writer's zero tile; never popped
+    uint32_t spill_wr = 0;  // cb_partial_spill write offset (pages, mod spill_pages); the FIFO is empty between pieces
 
     for (uint32_t i = 0; i < NI; ++i) {
         const uint32_t word = get_common_arg_val<uint32_t>(items_idx + half * NI + i);
@@ -125,11 +127,24 @@ void kernel_main() {
         const uint32_t dims = get_common_arg_val<uint32_t>(pieces_idx + (half * C + ch) * 2);
         const uint32_t core_m = mrs::line_extent(dims & 0xFFFF, lines_m, m_idx);
         const uint32_t core_n = mrs::line_extent(dims >> 16, lines_n, n_idx);
-        const bool fwd = (word & mrs::item::ARR_FWD) != 0;
-        const bool bwd = (word & mrs::item::ARR_BWD) != 0;
-        const uint32_t tiles = core_m * core_n;
+        const bool fwd = !mrs::ablate::NO_XFER && (word & mrs::item::ARR_FWD) != 0;
+        const bool bwd = !mrs::ablate::NO_XFER && (word & mrs::item::ARR_BWD) != 0;
+        const uint32_t tiles = mrs::ablate::NO_MATH ? 0 : core_m * core_n;  // tiles packed into this item's slot
 
         if (tiles > 0) {
+            if constexpr (nkb > 1) {
+                // The helper spills one subblock per push and a push must not straddle the FIFO end. The spill FIFO
+                // is empty here (the last K-block reloaded everything), so wrap it back to its base with a
+                // credit-only push + pop; spill_pages is a multiple of every subblock size, so no push straddles.
+                const uint32_t pad = (spill_pages - spill_wr) % spill_pages;
+                if (pad > 0) {
+                    cb_reserve_back(cb_spill, pad);
+                    cb_push_back(cb_spill, pad);
+                    cb_wait_front(cb_spill, pad);
+                    cb_pop_front(cb_spill, pad);
+                }
+                spill_wr = ((nkb - 1) * tiles) % spill_pages;  // one spill of the core's tiles per non-last K-block
+            }
             const mrs::Subblock sb = mrs::choose_subblock(core_m, core_n, sb_limit);
             const auto shape = ckl::MatmulBlockShape::of(core_m / sb.h, core_n / sb.w, sb.h, sb.w, kb, nkb);
             ckl::matmul_block<

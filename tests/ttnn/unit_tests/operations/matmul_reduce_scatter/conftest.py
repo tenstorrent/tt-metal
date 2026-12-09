@@ -13,3 +13,6 @@ import pytest
 def pytest_collection_modifyitems(items):
     for item in items:
         item.add_marker(pytest.mark.use_module_device)
+    # The precision baseline holds a module-scoped fabric mesh; run it before the acceptance file, whose session-scoped
+    # mesh stays open to the end of the session (two meshes on one cluster cannot be open together).
+    items.sort(key=lambda item: 0 if "precision_baseline" in item.nodeid else 1)

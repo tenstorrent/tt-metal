@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -57,8 +58,9 @@ FINAL = 1 << 30
 FWD, BWD = 0, 1
 # CB ids (twins of mrs::cb)
 CB_ACT, CB_WEIGHT, CB_SPILL, CB_FINISHED, CB_LAND_FWD, CB_LAND_BWD, CB_ZERO, CB_PORT_STAGE = 0, 1, 2, 3, 4, 5, 6, 8
+NUM_CBS = 64  # circular buffers per core (NUM_CIRCULAR_BUFFERS): length of the per-CB unpack_to_dest_mode list
 SEM_CONSUMED_FWD, SEM_CONSUMED_BWD, SEM_COUNT = 0, 1, 2
-MBOX_STRIDE = 16
+MBOX_STRIDE = 16  # bytes between a port's mailbox words (one word per served core); passed to the port reader as CT
 
 CALL, STEP, STREAM = "CALL", "STEP", "STREAM"
 M_ON_Y, M_ON_X = "M_ON_Y", "M_ON_X"
@@ -66,6 +68,16 @@ RING, LINE = "RING", "LINE"
 
 # Private knob pins for perf work: keys "C", "kb", "orientation", "a_mode", "w_mode".
 _PLAN_OVERRIDES: dict = {}
+
+
+def _ablations():
+    """Stage ablations for the perf breakdown (kernels: mrs::ablate). TT_MRS_ABLATE = comma list of
+    no_xfer / no_math / no_read. Results are WRONG under any ablation: measure with CCL_PERF_QUICK=1 only."""
+    names = {n.strip().lower() for n in os.environ.get("TT_MRS_ABLATE", "").split(",") if n.strip()}
+    bad = names - {"no_xfer", "no_math", "no_read"}
+    if bad:
+        raise ValueError(f"TT_MRS_ABLATE: unknown stage(s) {sorted(bad)}")
+    return sorted(names)
 
 
 def _split(n, k):
@@ -79,6 +91,20 @@ def _line_extent(extent, lines, idx):
     per = -(-extent // lines)
     off = idx * per
     return 0 if off >= extent else min(per, extent - off)
+
+
+def _subblock(core_m, core_n, limit):
+    """Twin of mrs::choose_subblock: the largest h * w <= limit with h | core_m and w | core_n (ties: wider w)."""
+    best = (1, 1)
+    for h in range(1, min(core_m, limit) + 1):
+        if core_m % h:
+            continue
+        w = 1
+        while w <= core_n and h * w <= limit:
+            if core_n % w == 0 and h * w >= best[0] * best[1]:
+                best = (h, w)
+            w += 1
+    return best
 
 
 def _fidelity_name(fid):
@@ -121,6 +147,24 @@ class Plan:
     @property
     def nkb(self):
         return self.Kt // self.kb
+
+    @property
+    def spill_pages(self):
+        """cb_partial_spill capacity: P rounded up to a multiple of every output-subblock size any core packs. The
+        matmul helper spills one subblock per push, and a push must not straddle the FIFO end; the compute realigns
+        the (empty) spill FIFO to its base before every piece, so with this capacity every push lands whole."""
+        sizes = set()
+        for half in self.pieces:
+            for pr, pc, _, _ in half:
+                for mi in range(self.lines_m):
+                    cm = _line_extent(pr, self.lines_m, mi)
+                    for ni in range(self.lines_n):
+                        cn = _line_extent(pc, self.lines_n, ni)
+                        if cm and cn:
+                            h, w = _subblock(cm, cn, SB_LIMIT)
+                            sizes.add(h * w)
+        step = math.lcm(*sizes) if sizes else 1
+        return -(-self.P // step) * step
 
     def cap_pages(self, which):
         mode, nom, slabs = (
@@ -170,31 +214,21 @@ def _l1_size(mesh):
         return 1572864 if "BLACKHOLE" in str(mesh.arch()).upper() else 1499136
 
 
-def _l1_top(mesh):
-    """Top of the L1 this op may fill (static CBs from the base up + its own scratch below the top): the lowest L1
-    buffer that is not this op's own scratch. The op's scratch is replaceable (one per mesh, re-sized on a plan
-    change), so it is not a limit; buffers allocated after it that sit lower are."""
-    low = mesh.lowest_occupied_compute_l1_address()
-    entry = _SCRATCH_CACHE.get(id(mesh))
-    if entry is None:
-        return int(low) if low is not None else _l1_size(mesh)
-    _, _, slots, mbox, top_before = entry
-    ours = min(int(slots.buffer_address()), int(mbox.buffer_address()))
-    if low is None or int(low) >= ours:
-        return top_before
-    return int(low)
-
-
 def _l1_budget(mesh):
+    """L1 this call may fill: from the allocator base up to the lowest L1 buffer already on the mesh (static CBs
+    grow up from the base, this call's slot scratch is allocated top-down below that buffer), minus headroom. The
+    output (when L1) is allocated before the plan, so it is already below `lowest`."""
     base = int(ttnn._ttnn.device.GetAllocatorBaseAddress(mesh, ttnn.BufferType.L1))
-    return _l1_top(mesh) - base - L1_HEADROOM
+    low = mesh.lowest_occupied_compute_l1_address()
+    top = int(low) if low is not None else _l1_size(mesh)
+    return top - base - L1_HEADROOM
 
 
 def _footprint(plan, schedule):
     P = plan.P
     a = plan.cap_pages("A") * plan.a_tile_bytes
     w = plan.cap_pages("W") * plan.w_tile_bytes
-    spill = P * FP32_TILE_BYTES if plan.nkb > 1 else 0
+    spill = plan.spill_pages * FP32_TILE_BYTES if plan.nkb > 1 else 0
     fwd, bwd = _landing_pages_per_dir(plan.G, plan.C, schedule)
     land = (max(fwd, bwd) if schedule == RING else fwd + bwd) * P
     return a + w + spill + (D_FIN * P + land) * BF16_TILE_BYTES + BF16_TILE_BYTES
@@ -422,7 +456,7 @@ def arrival_ordinals(items, arr_bit):
 # ---------------------------------------------------------------------------------------------------------------
 
 _SEM_CACHE: dict = {}
-_SCRATCH_CACHE: dict = {}
+_MBOX_CACHE: dict = {}
 
 
 def _crs_rect(x0, y0, x1, y1):
@@ -459,41 +493,19 @@ def _semaphores(mesh, plan, L):
     return tuple(int(ttnn.get_global_semaphore_address(s)) for s in _SEM_CACHE[key][1])
 
 
-def _scratch(mesh, plan, L, land_fwd_pages, land_bwd_pages, alias_landing, mbox_words):
-    """Landing + finished slots on the rectangle (one bf16 sharded tensor, CBs at offsets) and the port mailboxes."""
-    fin_pages = D_FIN * plan.P
-    land_pages = land_fwd_pages if alias_landing else land_fwd_pages + land_bwd_pages
-    pages = fin_pages + land_pages
-    key = (plan.gx, plan.gy, L, pages, mbox_words)
-    entry = _SCRATCH_CACHE.get(id(mesh))
-    if entry is not None and entry[1] != key:
-        # one scratch per mesh: a plan with a different size replaces it (stacking one per shape would walk the
-        # lowest L1 buffer down into the static CB region of later calls)
-        ttnn.deallocate(entry[2])
-        ttnn.deallocate(entry[3])
-        del _SCRATCH_CACHE[id(mesh)]
-        entry = None
-    if entry is None:
-        low = mesh.lowest_occupied_compute_l1_address()
-        top_before = int(low) if low is not None else _l1_size(mesh)
+def _mailbox(mesh, plan, L, mbox_words):
+    """Port mailboxes: one word per served matmul core on each port core. Persistent per (mesh, rect, L) -- its size
+    depends on the grid and the link count only, never on the plan -- zeroed once at creation and re-armed to 0 by
+    the port reader at the end of every call (trace-safe: no host write per call)."""
+    key = (id(mesh), plan.gx, plan.gy, L)
+    if key not in _MBOX_CACHE:
         import torch  # host-side only
 
-        rect = _crs_rect(0, 0, plan.rect_w - 1, plan.gy - 1)
-        n_cores = plan.rect_w * plan.gy
-        mm = ttnn.MemoryConfig(
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            ttnn.BufferType.L1,
-            ttnn.ShardSpec(rect, (pages * TILE, TILE), ttnn.ShardOrientation.ROW_MAJOR),
-        )
-        slots = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([n_cores * pages * TILE, TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, mm
-        )
-        strip = _strip_crs(plan, L)
         n_ports = 2 * L
         mc = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
             ttnn.BufferType.L1,
-            ttnn.ShardSpec(strip, (1, mbox_words), ttnn.ShardOrientation.ROW_MAJOR),
+            ttnn.ShardSpec(_strip_crs(plan, L), (1, mbox_words), ttnn.ShardOrientation.ROW_MAJOR),
         )
         mbox = ttnn.from_torch(
             torch.zeros((n_ports, mbox_words), dtype=torch.int32),
@@ -504,9 +516,27 @@ def _scratch(mesh, plan, L, land_fwd_pages, land_bwd_pages, alias_landing, mbox_
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
         ttnn.synchronize_device(mesh)
-        _SCRATCH_CACHE[id(mesh)] = (mesh, key, slots, mbox, top_before)
-    _, _, slots, mbox, _ = _SCRATCH_CACHE[id(mesh)]
-    return slots, mbox
+        _MBOX_CACHE[key] = (mesh, mbox)
+    return _MBOX_CACHE[key][1]
+
+
+def _slots(mesh, plan, pages):
+    """cb_finished + cb_landing_* backing: one bf16 HEIGHT_SHARDED L1 tensor over the matmul rectangle, allocated
+    per call like any intermediate (the mesh allocator gives it the same address on every chip, which the remote
+    landing writes need). Its contents never cross a call: finished slots are packed before they are read, landing
+    slots are written by a peer only after both chips passed this call's ready fence, so a fresh allocation is
+    safe and nothing persistent is ever deallocated inside a call."""
+    mm = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            _crs_rect(0, 0, plan.rect_w - 1, plan.gy - 1), (pages * TILE, TILE), ttnn.ShardOrientation.ROW_MAJOR
+        ),
+    )
+    n_cores = plan.rect_w * plan.gy
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape([n_cores * pages * TILE, TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, mm
+    )
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -543,6 +573,8 @@ def create_mesh_program_descriptor(
 ):
     L = num_links
     G = plan.G
+    ablate = _ablations()
+    defines = [(f"MRS_ABLATE_{n.upper()}", "1") for n in ablate]
     C = plan.C
     NI = G * C
     P = plan.P
@@ -561,9 +593,11 @@ def create_mesh_program_descriptor(
     D_land_fwd = D_land_bwd = D_land
     max_served = rect_w * gy  # a port serves at most the whole rectangle (Line, L = 1)
     mbox_words = max_served * (MBOX_STRIDE // 4)
-    slots, mbox = _scratch(mesh, plan, L, D_land_fwd * P, D_land_bwd * P, alias, mbox_words)
+    mbox = _mailbox(mesh, plan, L, mbox_words)
+    fin_pages = D_FIN * P
+    slots = _slots(mesh, plan, fin_pages + D_land_fwd * P + (0 if alias else D_land_bwd * P))
     slots_addr = int(slots.buffer_address())
-    fin_bytes = D_FIN * P * BF16_TILE_BYTES
+    fin_bytes = fin_pages * BF16_TILE_BYTES
     land_fwd_off = fin_bytes
     land_bwd_off = fin_bytes if alias else fin_bytes + D_land_fwd * P * BF16_TILE_BYTES
     mbox_addr = int(mbox.buffer_address())
@@ -647,9 +681,22 @@ def create_mesh_program_descriptor(
         *a_ct,
         *w_ct,
     ]
-    compute_ct = [plan.kb, plan.nkb, plan.nom_m, plan.nom_n, plan.lines_m, plan.lines_n, C, NI, P, P, SB_LIMIT]
+    compute_ct = [
+        plan.kb,
+        plan.nkb,
+        plan.nom_m,
+        plan.nom_n,
+        plan.lines_m,
+        plan.lines_n,
+        C,
+        NI,
+        P,
+        P,
+        SB_LIMIT,
+        plan.spill_pages,
+    ]
     writer_ct = [C, NI, P, P, D_FIN, plan.lines_m, plan.lines_n, plan.blk_cols, BF16_TILE_BYTES, SB_LIMIT, *o_ct]
-    port_reader_ct = [C, P, D_FIN, pkt_tiles, D_STAGE, plan.lines_m, plan.lines_n, BF16_TILE_BYTES, batch]
+    port_reader_ct = [C, P, D_FIN, pkt_tiles, D_STAGE, plan.lines_m, plan.lines_n, BF16_TILE_BYTES, batch, MBOX_STRIDE]
 
     a_lines_rows = plan.orientation == M_ON_Y  # A-lines are rows of a half (W-lines its columns), else swapped
     mc_cfg = ttnn.McastConfig(noc=ttnn.NOC.NOC_0, handshake=True)
@@ -679,8 +726,9 @@ def create_mesh_program_descriptor(
                 _fidelity_name(fidelity),
                 pkt_tiles,
                 out.memory_config().buffer_type,
-                slots_addr,  # the scratch is re-allocated on a plan change: never reuse a program across addresses
+                slots_addr,  # the per-call slot scratch: a different address is a different landing map
                 mbox_addr,
+                *ablate,
             )
         )
         program.custom_program_hash = int.from_bytes(hashlib.sha1(key.encode()).digest()[:8], "little") >> 1
@@ -709,7 +757,7 @@ def create_mesh_program_descriptor(
         if plan.nkb > 1:
             cbs.append(
                 ttnn.CBDescriptor(
-                    total_size=P * FP32_TILE_BYTES,
+                    total_size=plan.spill_pages * FP32_TILE_BYTES,
                     core_ranges=rect,
                     format_descriptors=[ttnn.CBFormatDescriptor(CB_SPILL, ttnn.float32, FP32_TILE_BYTES)],
                 )
@@ -745,26 +793,37 @@ def create_mesh_program_descriptor(
                 rt[c["x"]][c["y"]] = list(args)
         reader = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_reader.cpp"),
+            defines=defines,
             core_ranges=rect,
             compile_time_args=reader_ct,
             runtime_args=mm_rts[0],
             common_runtime_args=common,
             config=ttnn.ReaderConfigDescriptor(),
         )
+        compute_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=fidelity,
+            fp32_dest_acc_en=True,  # a floor: the cross-chip adds run in the matmul's DEST
+            math_approx_mode=False,
+        )
+        if plan.nkb > 1:
+            # The fp32 K-block spill is reloaded with copy_tile. Through SrcA it is truncated to TF32 on every
+            # reload (a systematic shrink of ~2e-4 per K-block: 0.95x on K = 8448 at kb = 1); unpacked straight to
+            # DEST it is lossless. The spill CB is only ever read by that reload, never through SrcA/SrcB.
+            modes = [ttnn.UnpackToDestMode.Default] * NUM_CBS
+            modes[CB_SPILL] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            compute_cfg.unpack_to_dest_mode = modes
         compute = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_compute.cpp"),
+            defines=defines,
             core_ranges=rect,
             compile_time_args=compute_ct,
             runtime_args=mm_rts[1],
             common_runtime_args=common,
-            config=ttnn.ComputeConfigDescriptor(
-                math_fidelity=fidelity,
-                fp32_dest_acc_en=True,  # a floor: the cross-chip adds run in the matmul's DEST
-                math_approx_mode=False,
-            ),
+            config=compute_cfg,
         )
         writer = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_writer.cpp"),
+            defines=defines,
             core_ranges=rect,
             compile_time_args=writer_ct,
             runtime_args=mm_rts[2],
@@ -791,7 +850,7 @@ def create_mesh_program_descriptor(
         # ---- ports ----
         pr_rt, ps_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         port_cells = []
-        for d in (FWD, BWD):
+        for d in (FWD, BWD) if "no_xfer" not in ablate else ():
             q = neighbour(p, d)
             if q is None:
                 continue
@@ -843,7 +902,11 @@ def create_mesh_program_descriptor(
                 ps_rt[cell[0]][cell[1]] = ps_args
         if port_cells:
             port_sender_ct = [C, P, D_land, pkt_tiles, D_STAGE, plan.lines_m, plan.lines_n, BF16_TILE_BYTES, batch]
-            port_crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in port_cells])
+            port_crs = ttnn.CoreRangeSet(
+                [ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in port_cells]
+            ).merge(
+                ttnn.CoreRangeSet([])
+            )  # merged into strip rectangles (DISPATCH-BOUND rule)
             cbs.append(
                 ttnn.CBDescriptor(
                     total_size=D_STAGE * pkt_tiles * BF16_TILE_BYTES,

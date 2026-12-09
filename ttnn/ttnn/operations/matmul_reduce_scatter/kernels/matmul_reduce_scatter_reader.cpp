@@ -92,8 +92,8 @@ void kernel_main() {
         const uint32_t row0 =
             (scatter_rows ? o * blk_rows : 0) + (orig & 0xFFFF) + mrs::line_offset(pr, lines_m, m_idx);
         const uint32_t col0 = (scatter_rows ? 0 : o * blk_cols) + (orig >> 16) + mrs::line_offset(pc, lines_n, n_idx);
-        const bool load_a = (word & mrs::item::LOAD_A) && core_m > 0;
-        const bool load_w = (word & mrs::item::LOAD_W) && core_n > 0;
+        const bool load_a = !mrs::ablate::NO_READ && (word & mrs::item::LOAD_A) && core_m > 0;
+        const bool load_w = !mrs::ablate::NO_READ && (word & mrs::item::LOAD_W) && core_n > 0;
 
         for (uint32_t b = 0; b < nkb; ++b) {
             const uint32_t k0 = b * kb;
@@ -104,7 +104,7 @@ void kernel_main() {
                 if (a_sender) {
                     for (uint32_t m = 0; m < core_m; ++m) {
                         for (uint32_t k = 0; k < kb; ++k) {
-                            noc_async_read_tile((row0 + m) * Kt + k0 + k, a_acc, dst + (m * kb + k) * a_tile_bytes);
+                            noc_async_read_page((row0 + m) * Kt + k0 + k, a_acc, dst + (m * kb + k) * a_tile_bytes);
                         }
                     }
                     noc_async_read_barrier();
@@ -125,7 +125,7 @@ void kernel_main() {
                 if (w_sender) {
                     for (uint32_t k = 0; k < kb; ++k) {
                         for (uint32_t n = 0; n < core_n; ++n) {
-                            noc_async_read_tile((k0 + k) * Nt + col0 + n, w_acc, dst + (k * nom_n + n) * w_tile_bytes);
+                            noc_async_read_page((k0 + k) * Nt + col0 + n, w_acc, dst + (k * nom_n + n) * w_tile_bytes);
                         }
                     }
                     noc_async_read_barrier();

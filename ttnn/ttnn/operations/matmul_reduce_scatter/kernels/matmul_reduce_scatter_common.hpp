@@ -109,4 +109,26 @@ inline void subblock_major_rc(uint32_t t, const Subblock& sb, uint32_t core_n, u
     c = (s % n_sb_c) * sb.w + within % sb.w;
 }
 
+// ---- stage ablation (perf breakdown only; host: TT_MRS_ABLATE, never set in production, results are wrong) ----
+// NO_XFER: no ports, no arrivals (local matmul + operand movement + store of every piece's slot pop).
+// NO_MATH: the compute drains its windows and arrivals but runs no matmul / add / pack.
+// NO_READ: the line senders skip DRAM reads and multicasts (credit-only window pushes).
+namespace ablate {
+#ifdef MRS_ABLATE_NO_XFER
+constexpr bool NO_XFER = true;
+#else
+constexpr bool NO_XFER = false;
+#endif
+#ifdef MRS_ABLATE_NO_MATH
+constexpr bool NO_MATH = true;
+#else
+constexpr bool NO_MATH = false;
+#endif
+#ifdef MRS_ABLATE_NO_READ
+constexpr bool NO_READ = true;
+#else
+constexpr bool NO_READ = false;
+#endif
+}  // namespace ablate
+
 }  // namespace mrs

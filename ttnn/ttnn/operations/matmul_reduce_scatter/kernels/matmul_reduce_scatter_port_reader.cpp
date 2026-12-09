@@ -30,10 +30,10 @@ void kernel_main() {
     constexpr uint32_t lines_m = get_compile_time_arg_val(5);
     constexpr uint32_t lines_n = get_compile_time_arg_val(6);
     constexpr uint32_t tile_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t batch = get_compile_time_arg_val(8);  // packets per reservation (<= D_stage / 2)
+    constexpr uint32_t batch = get_compile_time_arg_val(8);        // packets per reservation (<= D_stage / 2)
+    constexpr uint32_t MBOX_STRIDE = get_compile_time_arg_val(9);  // bytes per mailbox word (host MBOX_STRIDE)
     constexpr uint32_t pkt_bytes = pkt_tiles * tile_bytes;
     constexpr uint32_t cb_stage = mrs::cb::PORT_STAGE;
-    constexpr uint32_t MBOX_STRIDE = 16;
 
     const uint32_t fin_base = get_common_arg_val<uint32_t>(0);
     const uint32_t mailbox_addr = get_common_arg_val<uint32_t>(1);
