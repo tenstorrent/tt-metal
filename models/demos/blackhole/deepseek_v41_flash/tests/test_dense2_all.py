@@ -84,3 +84,37 @@ def test_d2_j2_prof(mesh_device):
     from models.demos.blackhole.deepseek_v41_flash.tests import test_dense2_rarms as A
 
     A.test_d2_rarms_prof(mesh_device)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [pytest.param(DEV, id="ring")], indirect=True)
+@pytest.mark.timeout(3600)
+@torch.no_grad()
+def test_d2_j3(mesh_device):
+    """min-byte attention front (test_dense2_minbyte.test_d2_minbyte) then router arms (D2A_ARMS, e.g. layout + bfp8); D2_PARTS"""
+    from models.demos.blackhole.deepseek_v41_flash.tests import test_dense2_minbyte as B
+    from models.demos.blackhole.deepseek_v41_flash.tests import test_dense2_rarms as A
+
+    parts = os.environ.get("D2_PARTS", "minbyte,rarms").split(",")
+    err = []
+    for name, fn in (("minbyte", B.test_d2_minbyte), ("rarms", A.test_d2_rarms)):
+        if name in parts:
+            try:
+                fn(mesh_device)
+            except Exception as e:
+                import traceback
+
+                traceback.print_exc()
+                err.append(f"{name}: {e!r}")
+    assert not err, err
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [pytest.param(DEV, id="ring")], indirect=True)
+@pytest.mark.timeout(3000)
+@torch.no_grad()
+def test_d2_j3_prof(mesh_device):
+    """min-byte attention front under the device profiler (test_dense2_minbyte.test_d2_minbyte_prof)"""
+    from models.demos.blackhole.deepseek_v41_flash.tests import test_dense2_minbyte as B
+
+    B.test_d2_minbyte_prof(mesh_device)

@@ -98,6 +98,7 @@ void kernel_main() {
 
     {
         DeviceZoneScopedN("B_XLOAD");
+#if !defined(AF_NO_MM1)  // DSV41_AF_MINBYTE stage B: no x (y comes from the push landing)
         cbx.reserve_back(KT1);
         if constexpr (MT == 2) {
             cbx1.reserve_back(KT1);
@@ -209,6 +210,7 @@ void kernel_main() {
                 cbx1.push_back(KT1);
             }
         }
+#endif
         if constexpr (stage >= 2) {
             // gamma tiles of this core's wqkv output tiles
             cbg.reserve_back(PN1);
@@ -271,6 +273,21 @@ void kernel_main() {
     {
         DeviceZoneScopedN("B_CONV");
         const uint32_t y_ptr = cby.get_read_ptr();
+#if defined(AF_STAGE_A)
+        // DSV41_AF_MINBYTE stage A: this core's one wqkv column tile (column 7 * chip column + c; MT tiny 8x32 row
+        // tiles)
+        // -> staging rows c * MT + m (512 B each), which the push-gather sends to the row; core 7 has no column
+        cby.wait_front(MT);
+        if (c < 7) {
+            const auto s_acc = TensorAccessor(qr_args, qr_addr, 512);
+            for (uint32_t m = 0; m < MT; ++m) {
+                noc_async_write(y_ptr + m * 512, s_acc.get_noc_addr(c * MT + m), 512);
+            }
+            noc_async_write_barrier();
+        }
+        cby.pop_front(MT);
+        return;
+#endif
         if constexpr (stage == 1) {
             cby.wait_front(PN1 * MT);
             // test output: all 56 tiles of y go to the qr tensor (pages 0..55 of a 56-page tensor, std layout faces
@@ -285,6 +302,43 @@ void kernel_main() {
             return;
         }
         const uint32_t ys_ptr = cbys.get_write_ptr();
+#if defined(AF_NO_MM1)
+        {
+            // DSV41_AF_MINBYTE stage B: y of this core's 7 tiles was computed by stage A on chip column c and pushed
+            // into landing slot c (tt/idx_push.Push: pages c * NP + p of RP rows, row q = t * MT + m, a flag increment
+            // per page)
+            (void)y_ptr;
+            (void)my_x;
+            (void)my_y;
+            constexpr auto l_args = TensorAccessorArgs<q_args.next_compile_time_args_offset() + 5>();
+            constexpr uint32_t MB_NP = get_compile_time_arg_val(l_args.next_compile_time_args_offset());
+            constexpr uint32_t MB_RP = get_compile_time_arg_val(l_args.next_compile_time_args_offset() + 1);
+            const uint32_t fx = get_arg_val<uint32_t>(1), fy = get_arg_val<uint32_t>(2);
+            const uint64_t flag_noc = get_noc_addr(fx, fy, get_arg_val<uint32_t>(3));
+            volatile tt_l1_ptr uint32_t* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(4));
+            const auto l_acc = TensorAccessor(l_args, get_arg_val<uint32_t>(5), MB_RP * 512);
+            const uint32_t target = *cnt + MB_NP;
+            *cnt = target;
+            {
+                DeviceZoneScopedN("B_MBWAIT");
+                const uint32_t scr = cby.get_write_ptr();  // cb_y is unused in stage B
+                volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr);
+                do {
+                    noc_async_read(flag_noc, scr, 4);
+                    noc_async_read_barrier();
+                    invalidate_l1_cache();
+                } while ((int32_t)(*sp - target) < 0);
+            }
+            for (uint32_t qq = 0; qq < PN1 * MT; ++qq) {
+                const uint32_t t = qq / MT, m = qq - t * MT;
+                const uint64_t src = l_acc.get_noc_addr(c * MB_NP + qq / MB_RP, (qq % MB_RP) * 512);
+                noc_async_read(src, ys_ptr + t * 2048 + m * 256, 256);
+                noc_async_read(src + 256, ys_ptr + t * 2048 + 512 + m * 256, 256);
+            }
+            noc_async_read_barrier();
+            cbys.push_back(PN1);
+        }
+#else
         {
             uint32_t r = 0, waited = 0;
             for (uint32_t g = 0; g < af::NG1; ++g) {  // convert group by group while the matmul runs on
@@ -305,6 +359,7 @@ void kernel_main() {
         noc_async_write_barrier();
         cby.pop_front(PN1 * MT);
         cbys.push_back(PN1);
+#endif
     }
 
     {

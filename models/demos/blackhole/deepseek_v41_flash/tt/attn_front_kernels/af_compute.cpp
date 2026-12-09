@@ -216,13 +216,27 @@ void kernel_main() {
         compute_kernel_hw_startup(0, 0, 0);
     }
 
+#if defined(AF_ONE_GROUP)
+    // DSV41_AF_MINBYTE stage A (tt/af_minbyte.py): this core computes ONE column group of the chip's 7 wqkv tiles (the
+    // group of bank core c today: same ct, same K blocking, so the same tile products in the same order), then stops
+    {
+        DeviceZoneScopedN("T_MM1");
+        constexpr uint32_t ONE[1] = {AF_ONE_GROUP};
+        mm_groups<MT, 1, 160, (fp32 != 0), (x_prog != 0), cb_x, cb_x1, cb_w, cb_y>(ONE);
+    }
+    return;
+#else
+#if !defined(AF_NO_MM1)
     {
         DeviceZoneScopedN("T_MM1");
         mm_groups<MT, af::NG1, 160, (fp32 != 0), (x_prog != 0), cb_x, cb_x1, cb_w, cb_y>(af::GRP1);
     }
+#endif
+    // AF_NO_MM1 (DSV41_AF_MINBYTE stage B): y arrives from the push-gather; the writer fills cb_ys with it
     if constexpr (stage == 1) {
         return;
     }
+#endif
 
     CircularBuffer ys(cb_ys), sq(cb_sq), pout(cb_pout), part(cb_part), sc(cb_sc), eps(cb_eps), g(cb_g), ex(cb_ex),
         rsq(cb_rsq), rsk(cb_rsk), xr(cb_xr), nn(cb_n), zero(cb_zero);

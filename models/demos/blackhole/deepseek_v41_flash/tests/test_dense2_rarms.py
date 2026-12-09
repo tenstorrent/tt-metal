@@ -43,7 +43,13 @@ from models.demos.blackhole.deepseek_v41_flash.tt.skinny_shared import SkinnySha
 
 OUT = os.environ.get("FD_OUT", "/tmp/d2_rarms")
 DIM = 5120
-KEYS = ("DSV41_ROUTER_STREAM", "DSV41_ROUTER_NOCSWAP", "DSV41_ROUTER_LAYOUT", "DSV41_ROUTER_RBANK")
+KEYS = (
+    "DSV41_ROUTER_STREAM",
+    "DSV41_ROUTER_NOCSWAP",
+    "DSV41_ROUTER_LAYOUT",
+    "DSV41_ROUTER_RBANK",
+    "DSV41_ROUTER_WBFP8",
+)
 ARMDEF = {
     "prod": {},
     "stream": {"DSV41_ROUTER_STREAM": "1"},
@@ -55,6 +61,9 @@ ARMDEF = {
     "wide_swap": {"DSV41_ROUTER_LAYOUT": "wide", "DSV41_ROUTER_NOCSWAP": "1"},
     "wide_swap_stream": {"DSV41_ROUTER_LAYOUT": "wide", "DSV41_ROUTER_NOCSWAP": "1", "DSV41_ROUTER_STREAM": "1"},
     "rbank_swap": {"DSV41_ROUTER_RBANK": "1", "DSV41_ROUTER_NOCSWAP": "1"},
+    # with the (not bit-exact) bfp8 gate weight: does the layout gain add to the bfp8 gain (bits vs prod are expected to differ)
+    "rb8": {"DSV41_ROUTER_WBFP8": "1"},
+    "wide_lo_rb8": {"DSV41_ROUTER_LAYOUT": "wide_lo", "DSV41_ROUTER_WBFP8": "1"},
 }
 
 

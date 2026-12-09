@@ -218,6 +218,13 @@ class DSV41Attention:
             self.af_w2 = blaze_weight(
                 md, w["wq_b"].T.reshape(1, 1, Q_LORA, N_HEADS * HEAD_DIM), wdt, 3, mesh_cols=self.cols, groups=[2] * 8
             )
+            from models.demos.blackhole.deepseek_v41_flash.tt import af_minbyte as _MB
+
+            if _MB.enabled() and self.af_split == 1:
+                # DSV41_AF_MINBYTE: the stage-A copy of wqkv (chip column c streams only the 7 tiles of bank core c)
+                self.af_w1mb = _MB.mb_weight(
+                    md, torch.cat([w["wq_a"].T, w["wkv"].T], dim=1).reshape(1, 1, DIM, Q_LORA + HEAD_DIM)
+                )
         # grouped o-projection: group g = column g
         wo_a = w["wo_a"].reshape(N_GROUPS, O_LORA, N_HEADS * HEAD_DIM // N_GROUPS)  # [g, r, d]
         wo_a = wo_a.permute(2, 0, 1).reshape(-1, N_GROUPS * O_LORA)  # [4096, 8*1024]
@@ -528,15 +535,7 @@ class DSV41Attention:
                 ttnn.Shape([1, 1, T, n]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md_, l1act.mc()
             )  # (DSV41_L1_ACT: the attn_front out-args in L1 interleaved)
             qr, kv, q = mk(Q_LORA), mk(HEAD_DIM), mk(N_HEADS // N_GROUPS * HEAD_DIM)
-            attn_front(
-                x,
-                self.af_w1,
-                self.af_w2,
-                self.qk_gamma,
-                qr,
-                kv,
-                q,
-                stage=3,
+            af_kw = dict(
                 eps=self.eps,
                 ring_tiles=int(os.environ.get("DSV41_ATTN_FRONT_RING", "240")),
                 fp32=int(os.environ.get("DSV41_ATTN_FRONT_FP32", "1")),
@@ -544,6 +543,13 @@ class DSV41Attention:
                 x_mcast=int(os.environ.get("DSV41_ATTN_FRONT_XMCAST", "0")),
                 split=self.af_split,
             )
+            from models.demos.blackhole.deepseek_v41_flash.tt import af_minbyte as _MB
+
+            if hasattr(self, "af_w1mb") and _MB.enabled() and af_kw["x_split"] == 1:
+                # DSV41_AF_MINBYTE: stage A (1/8 of wqkv per chip) + push-gather over the row + stage B (tt/af_minbyte.py)
+                _MB.af_minbyte(x, self.af_w1mb, self.af_w2, self.qk_gamma, qr, kv, q, **af_kw)
+            else:
+                attn_front(x, self.af_w1, self.af_w2, self.qk_gamma, qr, kv, q, stage=3, **af_kw)
             self._last_qr = qr
             return qk_heads(kv, q, st["Ch"], st["Sh"], T)
         y = self._lin(x, self.wqkv, "QKV")

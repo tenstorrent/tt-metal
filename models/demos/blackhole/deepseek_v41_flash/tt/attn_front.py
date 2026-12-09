@@ -188,10 +188,16 @@ def attn_front(
     split=1,
     x1=None,
     T=None,
+    mb=None,
 ):
+    """``mb`` (DSV41_AF_MINBYTE, tt/af_minbyte.py): None = the whole front; "A" = stage A (stage 1, one wqkv column tile per bank core
+    from the min-byte weight copy, written to the staging rows in ``qr``); a Push instance = stage B (no wqkv stream: the writer takes y
+    from the push landing)."""
     md = x.device()
-    args = (x, w1, w2, gamma, qr, kvn, q, stage, eps, ring_tiles, use_ds_init, fp32, x_split, x_mcast, split, x1, T)
-    io = [x, w1, w2, gamma, qr, kvn, q] + ([x1] if x1 is not None else [])
+    args = (x, w1, w2, gamma, qr, kvn, q, stage, eps, ring_tiles, use_ds_init, fp32, x_split, x_mcast, split, x1, T, mb)
+    io = (
+        [x, w1, w2, gamma, qr, kvn, q] + ([x1] if x1 is not None else []) + ([mb.land] if mb not in (None, "A") else [])
+    )
     BP.generic_op(md, *CD.host(md, io, lambda cores: _program(cores, *args)))  # + a deferred mHC comb Sinkhorn
     return qr, kvn, q
 
@@ -215,6 +221,7 @@ def _program(
     split,
     x1,
     T,
+    mb=None,
 ):
     """the attention-front program with ``cores`` (logical, by DRAM bank) as the bank reader cores."""
     md = x.device()
@@ -224,6 +231,12 @@ def _program(
     G = split  # compute cores per DRAM bank (they read disjoint columns of the bank shard directly)
     assert G in (1, 2)
     PN1 = 7 if G == 1 else 8 // G  # wqkv column tiles per core (G > 1: weight padded to 8 tiles per bank)
+    mb_a, mb_b = mb == "A", mb not in (None, "A")
+    if mb_a:  # min-byte stage A: one column tile (160 K tiles) per bank shard
+        assert G == 1 and stage == 1 and x_split, "DSV41_AF_MINBYTE stage A: split 1, stage 1, x split over the 8 cores"
+        PN1 = 1
+    if mb_b:
+        assert G == 1 and stage == 3
     PN2 = 16 // G
     NKT = 56
     if G > 1:
@@ -435,8 +448,11 @@ def _program(
             readers[-1].defines = [("RT_BANK", "1")]
     rt_w = ttnn.RuntimeArgs()
     rt_c = ttnn.RuntimeArgs()
+    if mb_b:
+        fxy = md.worker_core_from_logical_core(ttnn.CoreCoord(*mb.fcore))
     for i, c in enumerate(cores):
-        rt_w[c.x][c.y] = [i]
+        # stage B: + flag core, flag of source i, launch counter, landing address
+        rt_w[c.x][c.y] = [i] + ([fxy.x, fxy.y, mb.flag_addrs[i], mb.cnt_addr, mb.land.buffer_address()] if mb_b else [])
         rt_c[c.x][c.y] = [i]
     for c in idle:
         rt_w[c.x][c.y] = [BP.IDLE]
@@ -496,7 +512,8 @@ def _program(
         + _acc(qr)
         + _acc(kvn)
         + _acc(q)
-        + [MT, CB_X1, CB_IN0B1, NKT, G],
+        + [MT, CB_X1, CB_IN0B1, NKT, G]
+        + ((_acc(mb.land) + [mb.np, mb.rp]) if mb_b else []),
         runtime_args=rt_w,
         common_runtime_args=common_w,
         config=ttnn.WriterConfigDescriptor(),
@@ -557,6 +574,13 @@ def _program(
     if rect:
         writer.defines = [("RECT_IDLE", "1")]
         compute.defines = [("RECT_IDLE", "1")]
+    mbd = [("AF_STAGE_A", "1")] if mb_a else [("AF_NO_MM1", "1")] if mb_b else []
+    if mbd:
+        writer.defines = list(writer.defines) + mbd
+        compute.defines = list(compute.defines) + ([("AF_ONE_GROUP", "1")] if mb_a else mbd)
+        if mb_b:
+            for r_ in readers:
+                r_.defines = list(r_.defines) + mbd
     prog = ttnn.ProgramDescriptor(
         kernels=readers + [writer, compute],
         semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(5 + 8)],
@@ -582,5 +606,8 @@ def _program(
         tuple(_acc(x)),
         tuple(_acc(q)),
         tuple((c.x, c.y) for c in cores_bank),
+        "mbA"
+        if mb_a
+        else (("mbB", mb.land.buffer_address(), tuple(mb.flag_addrs), mb.cnt_addr, mb.np, mb.rp) if mb_b else None),
     )
     return prog
