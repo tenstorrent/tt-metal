@@ -135,21 +135,24 @@ def test_dram_group_norm_vae_two_pass_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    expected_duration_ns = 511912  # Wormhole n150
+    # Centre of 5 wh_n300 CI samples with the planned group_norm (467577..534832 ns). The VAE two-pass case
+    # varies by up to ~14% from one CI VM to the next, so it gets a much wider margin than the other ops.
+    expected_duration_ns = 500000
+    margin = 0.10
 
     # Log the performance result
     print(
         f"DRAM GroupNorm VAE two-pass Device Kernel Duration: {device_kernel_duration:.2f} ns (expected: {expected_duration_ns} ns)"
     )
 
-    # Performance validation with 1.5% margin
-    lower_bound = expected_duration_ns * (1 - MARGIN)
-    upper_bound = expected_duration_ns * (1 + MARGIN)
+    # Performance validation with 10% margin
+    lower_bound = expected_duration_ns * (1 - margin)
+    upper_bound = expected_duration_ns * (1 + margin)
 
     # Performance validation - assert if outside expected range
     assert (
         lower_bound <= device_kernel_duration <= upper_bound
-    ), f"Performance outside expected range. Got {device_kernel_duration:.2f} ns, expected {expected_duration_ns} ± {MARGIN * 100}% ({lower_bound:.2f}-{upper_bound:.2f} ns)"
+    ), f"Performance outside expected range. Got {device_kernel_duration:.2f} ns, expected {expected_duration_ns} ± {margin * 100}% ({lower_bound:.2f}-{upper_bound:.2f} ns)"
 
 
 @skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
@@ -172,11 +175,8 @@ def test_block_sharded_group_norm_sdxl_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    # #55698 (2026-09-25) migrated the GroupNorm kernels to eltwise_chain and set 68875 from its own measurement;
-    # #56292, three hours later, removed the legacy rsqrt from the sharded kernel (modern routine, fewer SFPU
-    # instructions per pass). Thirteen single-kernel readings since then span 67332-68004 ns, mean 67712.
-    # #57652 added a write barrier before each VALID multicast (8 per op): five N150 readings 69887-70075 ns, mean 69986.
-    expected_duration_ns = 33154  # Wormhole n150
+    # Median of 3 wh_n300 CI runs 2026-12-09 with the planned group_norm (34646..34663 ns).
+    expected_duration_ns = 34659
 
     # Log the performance result
     print(
