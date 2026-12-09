@@ -36,6 +36,9 @@ These are all the metrics tt-dit's tests score.
   biases a score, the ports stay in fp32:
   - The ViT encoders keep the residual stream, softmax and GELU in fp32.
   - RAFT's correlation lookup blends in fp32, and so does its final flow upsampling.
+  - AMT's final full-resolution warps of the input frames run on the host in fp32. `ttnn.grid_sample`
+    reads its input at bf16 precision, which put about one grey level of error into every interpolated
+    frame of a bright clip and moved `motion_smoothness` out of tolerance.
 
   The module docstrings explain each choice.
 - **Shared pieces:**
@@ -50,16 +53,15 @@ The reference is VBench itself for the VBench metrics, and the `cpu` backend for
 `dynamic_degree` is a yes/no answer, so it must match exactly. Three checks enforce it:
 
 1. **`tests/unit/test_vbench_tt_parity.py`** is the reference check. Model gates score on the device
-   only, and rely on it. It runs in two tier-1 CI jobs, "TT-DiT VBench device port vs CPU reference
-   unit tests" and its "(720p)" twin, on a single-card `bh_p150` for now, until the `bh_quietbox_2`
-   runners have capacity for them. The test runs only on Blackhole and skips elsewhere. It has two
-   kinds of test:
-   - `test_scores_match_cpu_vbench` scores committed Wan2.2 clips with VBench on the CPU and with the
-     device. Every metric must agree within `SCORE_TOLERANCE`. It runs at each resolution a model gates
-     on with the device scorer, because each resolution compiles its own kernels and slicing: 480p
-     (`tests/unit/media/vbench_wan22_t2v_33f.mp4`, Wan2.2 on QuietBox) and 720p
-     (`tests/unit/media/vbench_wan22_t2v_720p_17f.mp4`, Wan2.2 on quad Galaxy). Gating a new
-     resolution on the device means adding a clip here first.
+   only, and rely on it. It runs in three tier-1 CI jobs named "TT-DiT VBench device port vs CPU
+   reference unit tests", one per group of sizes, on a single-card `bh_p150` for now, until the
+   `bh_quietbox_2` runners have capacity for them. The test runs only on Blackhole and skips elsewhere.
+   It has two kinds of test:
+   - `test_scores_match_cpu_vbench` scores committed Wan2.2 clips (`tests/unit/media/`) with VBench on
+     the CPU and with the device. Every metric must agree within `SCORE_TOLERANCE`. It runs at every
+     size a model gates on with the device scorer, because each size compiles its own kernels and
+     slicing: 832x480 and 1280x720 (Wan2.2 T2V and the perf tests), and the Wan2.2 I2V pipeline test's
+     768x512 and 1168x768. Gating at a new size on the device means adding a clip to `SCORE_CLIPS` first.
    - One test per model compares the port's output with the torch model's, by PCC and model-specific
      error bounds, so a regression points at a model.
 2. **`cross_check.py`** scores a whole rendered bundle both ways. It fails on any per-clip disagreement,
@@ -76,7 +78,7 @@ machine. First-time model downloads go to `~/.cache/vbench`, or to `VBENCH_CACHE
 ```bash
 source python_env/bin/activate && export PYTHONPATH=$PWD
 
-# The CI check: end-to-end scores against VBench at 480p and 720p, plus every port against its torch
+# The CI check: end-to-end scores against VBench at every gated size, plus every port against its torch
 # model (a few minutes with a warm kernel cache; about 15 on an empty one).
 pytest models/tt_dit/tests/unit/test_vbench_tt_parity.py
 

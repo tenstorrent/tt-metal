@@ -10,7 +10,7 @@ Frame pairs are split across the chips and every stage runs on the device:
 - the IFRNet pyramid encoder, the three decoders and update blocks, with PReLU / LeakyReLU, transposed
   convs, bilinear resizes (``ttnn.upsample``; downsizing by 2 or 4 is an exact 2x2 average pool) and
   warps (``ttnn.grid_sample``; border padding is the zeros mode on coordinates clamped to the image);
-- the multi-flow combination at full resolution.
+- the multi-flow combination at full resolution, except its final warps (below).
 
 AMT's odd channel counts (20, 44, 76, ...) travel in tile-aligned channel blocks (``conv.Act.layout``),
 so concatenation and splitting are whole-tile slices; a conv scatters the torch weight into the blocks.
@@ -19,6 +19,14 @@ Two exact rewrites keep the full-resolution path in fp32 and cheap: the final wa
 frames, not the mean-subtracted ones (bilinear weights with border padding sum to 1, so
 ``mask * warp(img0 - m) + (1 - mask) * warp(img1 - m) + m == mask * warp(img0) + (1 - mask) * warp(img1)``),
 and the embt input channel of the first decoder is a constant block.
+
+The final warps of the original frames run on the host (torch ``grid_sample``, exact fp32): the device
+downloads their sampling grids and uploads the warped frames. ``ttnn.grid_sample`` reads its input at
+bf16 precision and computes coordinates at reduced precision, which put about one grey level of error
+into every interpolated frame of a bright clip (motion_smoothness off by 0.003, over its tolerance),
+and a systematic offset of about half a grey level even with the input split into bf16 high and low
+parts. The interpolated frame is compared with the real one pixel by pixel, so it needs this
+precision; the warps inside the network (feature maps, lower resolutions) stay on the device.
 """
 
 from __future__ import annotations
@@ -391,6 +399,20 @@ class TTAmt:
         corr = Act(ttnn.concat([corr0, corr1], dim=-1), flow0.b, flow0.h, flow0.w, self.lookup_layout)
         return corr, cat(flow0, flow1)
 
+    def _host_warp(self, images, grid, n):
+        """``flow_utils.warp`` of the (padded) host frames on a device sampling grid, exact on the host.
+
+        ``grid`` is the batch-sharded (n, H, W, 2) normalized grid from ``Warper.grid``, clamped to the
+        image, so zeros padding there equals the reference's border padding. Returns the warped frames
+        as a batch-sharded (1, 1, n*H*W, TILE) fp32 tile tensor, channels 0-2 real.
+        """
+        g = ttnn.to_torch(grid, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
+        warped = torch.nn.functional.grid_sample(images, g, mode="bilinear", padding_mode="border", align_corners=True)
+        # Upload the 3 real channels and pad to a tile on the device: 10x less PCIe traffic than padding first.
+        out = upload_nhwc(self.mesh, warped, dtype=ttnn.float32)
+        t = ttnn.pad(out.t, [(0, 0), (0, 0), (0, 0), (0, TILE - out.c)], 0.0)
+        return ttnn.to_layout(t, ttnn.TILE_LAYOUT)
+
     def _run(self, img0, img1, embt, chips):
         total = len(img0)
         n = -(-total // chips)
@@ -469,18 +491,12 @@ class TTAmt:
         base1 = resize_up(flow1, 2)
         base0 = ttnn.multiply(ttnn.typecast(base0.t, ttnn.float32), 2.0)
         base1 = ttnn.multiply(ttnn.typecast(base1.t, ttnn.float32), 2.0)
-        # Upload the 3 real channels and pad to a tile on the device: 10x less PCIe traffic than padding first.
-        orig = upload_nhwc(self.mesh, _per_chip(img0, img1, chips, n), dtype=ttnn.float32)
-        orig_t = ttnn.pad(orig.t, [(0, 0), (0, 0), (0, 0), (0, TILE - orig.c)], 0.0)
-        orig = Act(ttnn.to_layout(orig_t, ttnn.TILE_LAYOUT), orig.b, orig.h, orig.w)
-        o0 = Act(ttnn.slice(orig.t, [0, 0, 0, 0], [1, 1, n * H * W, TILE]), n, H, W)
-        o1 = Act(ttnn.slice(orig.t, [0, 0, n * H * W, 0], [1, 1, 2 * n * H * W, TILE]), n, H, W)
         warps = []
         for k in range(nf):
             fl0 = parts[k].like(ttnn.add(ttnn.typecast(parts[k].t, ttnn.float32), base0))
             fl1 = parts[nf + k].like(ttnn.add(ttnn.typecast(parts[nf + k].t, ttnn.float32), base1))
-            a = self.warp.sample(o0, self.warp.grid(fl0), dtype=ttnn.float32).t
-            b = self.warp.sample(o1, self.warp.grid(fl1), dtype=ttnn.float32).t
+            a = self._host_warp(img0, self.warp.grid(fl0), n)
+            b = self._host_warp(img1, self.warp.grid(fl1), n)
             mask = ttnn.typecast(ttnn.sigmoid(parts[2 * nf + k].t), ttnn.float32)
             res = ttnn.typecast(parts[3 * nf + k].t, ttnn.float32)
             # mask * a + (1 - mask) * b + res (+ mean, cancelled by warping the original frames)
@@ -503,7 +519,3 @@ class TTAmt:
         pred = ttnn.to_torch(pred, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
         pred = pred.reshape(chips * n, H, W, 3).permute(0, 3, 1, 2)
         return pred[:total]
-
-
-def _per_chip(img0, img1, chips, n):
-    return torch.cat([torch.cat([img0[k * n : (k + 1) * n], img1[k * n : (k + 1) * n]]) for k in range(chips)])

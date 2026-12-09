@@ -28,6 +28,14 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 DEFAULT_SCORER = "models.tt_dit.utils.vbench:score_vbench"
+# The device port (models/tt_dit/vbench_tt), checked against DEFAULT_SCORER by
+# models/tt_dit/tests/unit/test_vbench_tt_parity.py.
+DEVICE_SCORER = "models.tt_dit.vbench_tt.scorer:score_clip"
+
+
+def device_scorer():
+    """``write_manifest`` / ``evaluate`` keyword arguments that score on the device."""
+    return {"scorer": DEVICE_SCORER, "scorer_kwargs": {"backend": "tt"}}
 
 
 @dataclass(frozen=True)
@@ -237,8 +245,16 @@ def score_bundle(bundle, *, workers=None, scorer=None, scorer_kwargs=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["evaluate"])
-    parser.add_argument("--bundle", required=True)
+    parser.add_argument("--bundle", required=True, nargs="+", help="one or more bundle directories")
     parser.add_argument("--scorer", help="override the manifest's scorer, module:function")
     parser.add_argument("--scorer-kwargs", type=json.loads, help="override the manifest's scorer kwargs (JSON)")
     args = parser.parse_args()
-    evaluate(args.bundle, scorer=args.scorer, scorer_kwargs=args.scorer_kwargs)
+    # Every bundle is scored, so one run reports every gate that fails.
+    failures = []
+    for bundle in args.bundle:
+        try:
+            evaluate(bundle, scorer=args.scorer, scorer_kwargs=args.scorer_kwargs)
+        except AssertionError as error:
+            failures.append(f"{bundle}: {error}")
+    if failures:
+        raise SystemExit("\n\n".join(failures))

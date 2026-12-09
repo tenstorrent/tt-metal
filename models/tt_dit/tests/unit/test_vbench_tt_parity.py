@@ -5,8 +5,9 @@
 
 ``test_scores_match_cpu_vbench`` scores real Wan2.2 clips end to end on the device and with VBench
 itself on the CPU, and requires every metric to agree within ``SCORE_TOLERANCE``. It runs at each
-resolution a model gates on with the device scorer: 480p (Wan2.2 on QuietBox) and 720p (Wan2.2 on
-Galaxy), since every resolution compiles its own kernels and slicing. The other tests check each ported
+resolution a model gates on with the device scorer, since every resolution compiles its own kernels
+and slicing: 832x480 and 1280x720 (Wan2.2 T2V, and the I2V perf test), 768x512 and 1168x768 (the Wan2.2
+I2V pipeline test, which sizes its output to its seed image). The other tests check each ported
 model's output against the CPU torch model by PCC (plus model-specific error bounds) on the 480p clip, so
 a regression points at a model. Their thresholds sit below the measured bf16 values with some margin:
 
@@ -14,10 +15,11 @@ a regression points at a model. Their thresholds sit below the measured bf16 val
 
 The clip (media/vbench_wan22_t2v_33f.mp4) is the first 33 frames of a Wan2.2 T2V 480p render, cut with
 ``ffmpeg -frames:v 33 -c copy`` so its frames are bit-identical to the render the thresholds were
-measured on: re-encoding moves RAFT's flow PCC by more than its margin. The 720p clip
-(media/vbench_wan22_t2v_720p_17f.mp4) is the first 17 frames of a Wan2.2 T2V 720p render from the
-quad-Galaxy perf job, re-encoded (CRF 34) to fit the repository's file size limit; only the score
-comparison uses it, and both sides score the same file. VBENCH_TT_TEST_VIDEO replaces both clips with
+measured on: re-encoding moves RAFT's flow PCC by more than its margin. The 1280x720 clip
+(media/vbench_wan22_t2v_720p_17f.mp4) is the first 17 frames of a Wan2.2 T2V render from the quad-Galaxy
+perf job, re-encoded (CRF 34) to fit the repository's file size limit; only the score comparison uses
+it, and both sides score the same file. The 768x512 I2V clip is the first 29 frames of a QuietBox
+render, cut the same way as the 480p one. VBENCH_TT_TEST_VIDEO replaces both clips with
 one (and VBENCH_TT_TEST_PROMPT sets the CLIP score's prompt). The port is validated on Blackhole only.
 """
 
@@ -47,16 +49,28 @@ pytestmark = pytest.mark.skipif(not is_blackhole(), reason="The VBench device po
 
 MEDIA = Path(__file__).parent / "media"
 DEFAULT_VIDEO = MEDIA / "vbench_wan22_t2v_33f.mp4"
-# The score comparison runs at every resolution a model gates on with the device scorer.
-SCORE_CLIPS = {"480p": DEFAULT_VIDEO, "720p": MEDIA / "vbench_wan22_t2v_720p_17f.mp4"}
 DEFAULT_PROMPT = (
     "Two anthropomorphic cats in comfy boxing gear and bright gloves fight intensely on a spotlighted stage."
 )
 
+I2V_PROMPT = (
+    "At sunset on a sandy beach, a yellow Labrador in a harness raises its paw to the hand of a smiling young woman "
+    "in a plaid shirt sitting cross-legged beside it. Small waves roll in behind them under a bright, hazy sky."
+)
+# The score comparison runs at every resolution a model gates on with the device scorer.
+# id: (clip, prompt). CI runs each size group in its own job; see models_unit_tests.yaml.
+SCORE_CLIPS = {
+    "t2v_480p": (DEFAULT_VIDEO, DEFAULT_PROMPT),
+    "t2v_720p": (MEDIA / "vbench_wan22_t2v_720p_17f.mp4", DEFAULT_PROMPT),
+    "i2v_768x512": (MEDIA / "vbench_wan22_i2v_768x512_29f.mp4", I2V_PROMPT),
+}
+
 
 def _score_clips():
     override = os.environ.get("VBENCH_TT_TEST_VIDEO")
-    return {"custom": Path(override)} if override else SCORE_CLIPS
+    if override:
+        return {"custom": (Path(override), os.environ.get("VBENCH_TT_TEST_PROMPT", DEFAULT_PROMPT))}
+    return SCORE_CLIPS
 
 
 @pytest.fixture(scope="module")
@@ -90,10 +104,8 @@ def test_scores_match_cpu_vbench(clip, cpu, tt):
     """Every metric on the device within SCORE_TOLERANCE of VBench's own CPU scoring of the clip."""
     from models.tt_dit.utils.vbench import score_vbench
 
-    video_path = _score_clips()[clip]
+    video_path, prompt = _score_clips()[clip]
     assert video_path.exists(), f"No test clip at {video_path}"
-
-    prompt = os.environ.get("VBENCH_TT_TEST_PROMPT", DEFAULT_PROMPT)
     reference = score_vbench(str(video_path), prompt=prompt, dimensions=list(VBENCH_METRICS))
     reference.update(
         Scorer(cpu).score(video_path, prompt=prompt, dimensions=[m for m in METRICS if m not in reference])
@@ -166,6 +178,10 @@ def test_amt(video, cpu, tt):
     ref, out = cpu.amt(in0, in1, embt), tt.amt(in0, in1, embt)
     assert pcc(ref, out) > 0.9999
     assert relative_rmse(ref, out) < 0.02
+    # motion_smoothness compares the interpolated frame with the real one pixel by pixel, so a uniform
+    # offset that PCC barely sees moves it: ~0.27 grey levels here (and ~1 on bright clips) was enough to
+    # put a clip out of tolerance. Measured 0.06 with the exact final warp.
+    assert (out - ref).abs().mean() * 255 < 0.15
 
 
 @torch.no_grad()

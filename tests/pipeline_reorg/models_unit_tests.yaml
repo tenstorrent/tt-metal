@@ -1284,11 +1284,11 @@
   cmd: |
     # Scores a committed 480p Wan2.2 clip with VBench on the CPU and with models/tt_dit/vbench_tt on the
     # device, and checks each ported model against its torch model. See models/tt_dit/vbench_tt/README.md.
-    # The 720p score check runs in its own job below, in parallel. Each run starts with an empty kernel
+    # The other sizes Wan2.2 gates on run in their own jobs below, in parallel. Each run starts with an empty kernel
     # cache and compiles about 5300 kernels, and downloads the scorer weights (about 900 MB). Measured
     # 34.4 min for the whole job (28.8 min in pytest, 22.4 of it in the 480p score check), run
     # 48235760077; 45 min leaves room for a slower runner.
-    pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py -k "not 720p"
+    pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py -k "not t2v_720p and not i2v_"
   model: dit-common
   skus:
     # TODO: move to bh_quietbox_2, where Wan2.2's VBench gate scores on four chips, once the
@@ -1305,12 +1305,27 @@
     # The same score check on a 720p Wan2.2 clip, the resolution the quad-Galaxy Wan2.2 perf jobs gate
     # on with the device scorer. About 4400 kernels on an empty cache: 7 min on 16 cores locally,
     # roughly 3.4x that on this runner.
-    pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py -k 720p
+    pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py -k t2v_720p
   model: dit-common
   skus:
-    # TODO: move to bh_quietbox_2 with the job above.
+    # TODO: move to bh_quietbox_2 with the jobs above and below.
     bh_p150:
       timeout: 40
+      tier: 1
+  owner_id: U0ATR08RCQ0 # James Lee
+  team: models
+  budget_type: unit
+
+- name: TT-DiT VBench device port vs CPU reference unit tests (I2V sizes)
+  cmd: |
+    # The same score check at the sizes the Wan2.2 I2V pipeline test gates on with the device scorer
+    # (it sizes its output to its seed image's aspect ratio).
+    pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py -k i2v_
+  model: dit-common
+  skus:
+    # TODO: move to bh_quietbox_2 with the jobs above.
+    bh_p150:
+      timeout: 45
       tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
@@ -1785,7 +1800,8 @@
   cmd: |
     export TT_METAL_WATCHER=45
     unset HF_HUB_OFFLINE
-    export NO_PROMPT=1 VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
+    # The VBench gate is off: the device scorer is not ported to Wormhole.
+    export NO_PROMPT=1 RUN_VBENCH=0 VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
     pytest --timeout 10000 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and is_fsdp1"
   # NOTE! The -k filtering above is a hack! We ideally should test both is_fsdp0 and is_fsdp1
   # but wh_galaxies error with OOM right now for fsdp0. This workaround lets tests pass on wh_galaxy.
@@ -1948,8 +1964,13 @@
     [ -n "${VBENCH_CACHE_DIR:-}" ] || echo "WARNING: no vbench cache found; quality checks may download"
     # No is_fsdp1 filter here: that is a wh_galaxy workaround for an OOM on is_fsdp0, and Blackhole
     # has the DRAM headroom to run both.
+    # Each test leaves its VBench gate clip in a bundle; the device scores them all after pytest.
+    export VBENCH_EXPORT_DIR="${PIPELINE_DIR:?CI staging directory required}/vbench_pipeline"
     mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
-      python3 -m pytest --maxfail 10 --timeout 10000 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k i2v
+      python3 -m pytest --maxfail 10 --timeout 10000 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k i2v || exit $?
+    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
+      python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "${VBENCH_EXPORT_DIR}"/*/ \
+        --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
   model: wan-2.2-i2v
   model_family: Wan
   skus:
