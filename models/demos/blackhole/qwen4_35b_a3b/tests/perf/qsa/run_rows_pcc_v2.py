@@ -153,7 +153,7 @@ def rows_sets(u, p0, t_, cap, blocks):
 def mask_sets(u, p0, t_, smask):
     """The same for the composite pass: ``smask`` [1, 1, tp, lk] is 0 where a key is selected AND visible; real rows only."""
     sm = smask[0, 0, :t_] == 0
-    return {(u, p0 + i): np.flatnonzero(sm[i].numpy()).astype(np.uint16) for i in range(t_)}
+    return {(u, p0 + i): np.flatnonzero(sm[i].numpy()).astype(np.uint16) for i in range(len(sm))}
 
 
 def run_pass(name):
