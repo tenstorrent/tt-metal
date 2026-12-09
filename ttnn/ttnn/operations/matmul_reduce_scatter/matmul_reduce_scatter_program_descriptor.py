@@ -163,13 +163,31 @@ def _landing_pages_per_dir(G, C, schedule):
     return fwd, bwd
 
 
-def _l1_budget(mesh):
+def _l1_size(mesh):
     try:
-        size = int(mesh.l1_size_per_core())
+        return int(mesh.l1_size_per_core())
     except Exception:  # noqa: BLE001
-        size = 1572864 if "BLACKHOLE" in str(mesh.arch()).upper() else 1499136
+        return 1572864 if "BLACKHOLE" in str(mesh.arch()).upper() else 1499136
+
+
+def _l1_top(mesh):
+    """Top of the L1 this op may fill (static CBs from the base up + its own scratch below the top): the lowest L1
+    buffer that is not this op's own scratch. The op's scratch is replaceable (one per mesh, re-sized on a plan
+    change), so it is not a limit; buffers allocated after it that sit lower are."""
+    low = mesh.lowest_occupied_compute_l1_address()
+    entry = _SCRATCH_CACHE.get(id(mesh))
+    if entry is None:
+        return int(low) if low is not None else _l1_size(mesh)
+    _, _, slots, mbox, top_before = entry
+    ours = min(int(slots.buffer_address()), int(mbox.buffer_address()))
+    if low is None or int(low) >= ours:
+        return top_before
+    return int(low)
+
+
+def _l1_budget(mesh):
     base = int(ttnn._ttnn.device.GetAllocatorBaseAddress(mesh, ttnn.BufferType.L1))
-    return size - base - L1_HEADROOM
+    return _l1_top(mesh) - base - L1_HEADROOM
 
 
 def _footprint(plan, schedule):
@@ -446,8 +464,18 @@ def _scratch(mesh, plan, L, land_fwd_pages, land_bwd_pages, alias_landing, mbox_
     fin_pages = D_FIN * plan.P
     land_pages = land_fwd_pages if alias_landing else land_fwd_pages + land_bwd_pages
     pages = fin_pages + land_pages
-    key = (id(mesh), plan.gx, plan.gy, L, pages, mbox_words)
-    if key not in _SCRATCH_CACHE:
+    key = (plan.gx, plan.gy, L, pages, mbox_words)
+    entry = _SCRATCH_CACHE.get(id(mesh))
+    if entry is not None and entry[1] != key:
+        # one scratch per mesh: a plan with a different size replaces it (stacking one per shape would walk the
+        # lowest L1 buffer down into the static CB region of later calls)
+        ttnn.deallocate(entry[2])
+        ttnn.deallocate(entry[3])
+        del _SCRATCH_CACHE[id(mesh)]
+        entry = None
+    if entry is None:
+        low = mesh.lowest_occupied_compute_l1_address()
+        top_before = int(low) if low is not None else _l1_size(mesh)
         import torch  # host-side only
 
         rect = _crs_rect(0, 0, plan.rect_w - 1, plan.gy - 1)
@@ -476,8 +504,8 @@ def _scratch(mesh, plan, L, land_fwd_pages, land_bwd_pages, alias_landing, mbox_
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
         ttnn.synchronize_device(mesh)
-        _SCRATCH_CACHE[key] = (mesh, slots, mbox)
-    _, slots, mbox = _SCRATCH_CACHE[key]
+        _SCRATCH_CACHE[id(mesh)] = (mesh, key, slots, mbox, top_before)
+    _, _, slots, mbox, _ = _SCRATCH_CACHE[id(mesh)]
     return slots, mbox
 
 
@@ -651,6 +679,8 @@ def create_mesh_program_descriptor(
                 _fidelity_name(fidelity),
                 pkt_tiles,
                 out.memory_config().buffer_type,
+                slots_addr,  # the scratch is re-allocated on a plan change: never reuse a program across addresses
+                mbox_addr,
             )
         )
         program.custom_program_hash = int.from_bytes(hashlib.sha1(key.encode()).digest()[:8], "little") >> 1
