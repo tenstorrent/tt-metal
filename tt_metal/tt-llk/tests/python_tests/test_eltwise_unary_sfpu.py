@@ -1458,6 +1458,82 @@ def test_eltwise_unary_sfpu_signbit_int32():
     )
 
 
+_SUM_INT_MIXED_VALUES = [_INT32_MIN, _INT32_MIN + 1, -100, -1, 0, 1, 7, 100, _INT32_MAX]
+
+
+def _sum_int_tile_stimuli() -> torch.Tensor:
+    """Four 32x32 Int32 tiles, one after another in L1 tile order.
+
+    Tile 0 cycles the int32 extremes with a stride coprime to the row length, so every
+    column and row mixes signs. The constant tiles make the reductions land on edges:
+    -2**28 sums to exactly INT32_MIN down a column (8 terms), -2**29 to exactly INT32_MIN
+    along a row (4 terms) and wraps to 0 down a column, INT32_MAX wraps both ways.
+    """
+    mixed = torch.tensor(_SUM_INT_MIXED_VALUES, dtype=torch.int32)
+    count = 32 * 32
+    tiles = [
+        mixed.repeat(count // mixed.numel() + 1)[:count].reshape(32, 32),
+        torch.full((32, 32), -(2**28), dtype=torch.int32),
+        torch.full((32, 32), -(2**29), dtype=torch.int32),
+        torch.full((32, 32), _INT32_MAX, dtype=torch.int32),
+    ]
+    return torch.cat([tile.flatten() for tile in tiles])
+
+
+@wormhole_only
+@pytest.mark.parametrize("mathop", [MathOperation.SumIntCol, MathOperation.SumIntRow])
+def test_eltwise_unary_sfpu_sum_int(mathop: MathOperation):
+    """int_sum's partial column / row reductions on two's-complement Int32 words, bit-exact.
+
+    INT32_MIN goes in raw (StimuliSpec would clamp it to INT32_MIN + 1) and comes out as an
+    exact sum, which a sign-magnitude Dest load or store cannot represent.
+    """
+    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+    dest_acc = DestAccumulation.Yes
+    input_dimensions = [32, 128]
+    src_A = _sum_int_tile_stimuli()
+
+    generate_golden = get_golden_generator(UnarySFPUGolden)
+    golden = src_A
+    for tile in range(input_dimensions[1] // 32):
+        golden = generate_golden(
+            mathop,
+            golden,
+            formats.output_format,
+            dest_acc,
+            formats.input_format,
+            input_dimensions,
+            dest_idx=tile,
+            skip_tilize=True,
+        )
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc,
+        approx_mode=ApproximationMode.No,
+        mathop=mathop,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        src_A=src_A,
+        src_B=src_A.clone(),
+        twos_complement=True,
+        unpack_to_dest=True,
+        check_golden=False,
+    )
+
+    res_tensor = torch.tensor(res_from_L1, dtype=torch.int64)
+    golden = golden.to(torch.int64)
+    assert res_tensor.shape == golden.shape, "Result and golden differ in length"
+    mismatch = torch.nonzero(res_tensor != golden).flatten()
+    assert mismatch.numel() == 0, (
+        f"{mismatch.numel()} of {golden.numel()} words differ from {mathop.name}; first: "
+        + ", ".join(
+            f"[{i}] in {int(src_A[i])} got {int(res_tensor[i]) & UINT32_MASK:#x} want {int(golden[i]) & UINT32_MASK:#x}"
+            for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
+        )
+    )
+
+
 # Words a float load/store could alter: both int32 extremes, -1, float NaN/inf/subnormal bit
 # patterns and mixed-byte words.
 _IDENTITY_INT32_VALUES = [

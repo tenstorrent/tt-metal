@@ -3,7 +3,7 @@
 
 import pytest
 import test_eltwise_binary_sfpu as _func
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar, skip_for_wormhole, wormhole_only
 from helpers.constraints import distinct_dest_accumulation_modes
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
@@ -558,6 +558,33 @@ def test_perf_eltwise_binary_sfpu_rsub_int32(
     is_perf,
 ):
     _func.test_eltwise_binary_sfpu_rsub_int32(
+        formats,
+        dest_acc,
+        mathop,
+        **_perf_kwargs(
+            perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
+        ),
+    )
+
+
+@pytest.mark.perf
+@wormhole_only
+@parametrize(
+    **_func.INT_SUM_ADD_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_int_sum_add(
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    run_types,
+    loop_factor,
+    iterations,
+    approx_mode,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_int_sum_add(
         formats,
         dest_acc,
         mathop,

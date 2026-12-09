@@ -62,6 +62,9 @@
 #include "llk_sfpu/ckernel_sfpu_i0.h"
 #include "llk_sfpu/ckernel_sfpu_i1.h"
 #include "llk_sfpu/ckernel_sfpu_identity.h"
+#ifdef ARCH_WORMHOLE
+#include "llk_sfpu/ckernel_sfpu_int_sum.h"
+#endif
 #include "llk_sfpu/ckernel_sfpu_isclose.h"
 #include "llk_sfpu/ckernel_sfpu_isinf_isnan.h"
 #include "llk_sfpu/ckernel_sfpu_lcm.h"
@@ -699,6 +702,12 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
         // exp polynomial's C2..C4, which calculate_tanh_derivative_sech2 reads.
         llk_math_eltwise_unary_sfpu_init<OPERATION>(tanh_derivative_sech2_init<APPROX_MODE>);
     }
+#ifdef ARCH_WORMHOLE
+    else if constexpr (OPERATION == SfpuType::sum_int_col || OPERATION == SfpuType::sum_int_row)
+    {
+        llk_math_eltwise_unary_sfpu_init<OPERATION>(sum_int_init<APPROX_MODE>);
+    }
+#endif
     else if constexpr (OPERATION == SfpuType::typecast)
     {
         // Typecast selects its concrete init from the (IN, OUT) format pair.
@@ -1332,6 +1341,18 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     {
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_i0, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
     }
+#ifdef ARCH_WORMHOLE
+    // int_sum's partial reductions read fixed offsets into the faces below / beside, so they run
+    // on faces 0, 1 (col, VectorMode::R) and 0, 2 (row, VectorMode::C) only, as the compute API calls them.
+    else if constexpr (OPERATION == SfpuType::sum_int_col)
+    {
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sum_int_col, (APPROX_MODE), dst_index, VectorMode::R);
+    }
+    else if constexpr (OPERATION == SfpuType::sum_int_row)
+    {
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sum_int_row, (APPROX_MODE), dst_index, VectorMode::C);
+    }
+#endif
 #ifdef ARCH_BLACKHOLE
     else if constexpr (OPERATION == SfpuType::quick_gelu)
     {
@@ -1964,6 +1985,13 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
         // polynomial coefficients the Wormhole kernel keeps in vConstFloatPrgm0..2.
         SFPU_BINARY_INIT_FN(add1, logsigmoid_init, (APPROXIMATION_MODE));
     }
+#ifdef ARCH_WORMHOLE
+    else if constexpr (BINOP == BinaryOp::INT_SUM_ADD)
+    {
+        // The compute API's sfpu_sum_int_init: add_int is a unary-style kernel.
+        SFPU_UNARY_INIT_FN(unused, sum_int_init, (APPROXIMATION_MODE));
+    }
+#endif
 #ifdef ARCH_BLACKHOLE
     else if constexpr (BINOP == BinaryOp::SILU_GLU)
     {
@@ -2369,6 +2397,16 @@ void call_binary_sfpu_operation(
             dst_index_out,
             vector_mode);
     }
+#ifdef ARCH_WORMHOLE
+    else if constexpr (BINOP == BinaryOp::INT_SUM_ADD)
+    {
+        // add_int reads the tile it is pointed at and the one after it and writes in place, so it
+        // fits the binary harness only with in1 = in0 + 1 and out = in0 (sfpu_add_int(dst0, dst1)).
+        LLK_ASSERT(dst_index_in1 == dst_index_in0 + 1 && dst_index_out == dst_index_in0, "INT_SUM_ADD needs in1 = in0 + 1 and out = in0");
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE, DST_ACCUM_MODE, add_int, (APPROXIMATION_MODE, PER_FACE_ITERATIONS), dst_index_in0, VectorMode::RC, dst_index_in1 - dst_index_in0);
+    }
+#endif
     else if constexpr (BINOP == BinaryOp::FLOAT_TO_INT32_POSITIVE)
     {
         SFPU_BINARY_CALL(
