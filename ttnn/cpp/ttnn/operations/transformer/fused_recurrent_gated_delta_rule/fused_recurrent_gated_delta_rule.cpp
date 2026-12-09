@@ -46,19 +46,21 @@ constexpr const char* kOp = "fused_recurrent_gated_delta_rule";
 // Splitting a head shortens a core's compute, but the head's state bytes stay and every core adds traffic, so the
 // largest NV is not always the fastest: at one token four slices win up to 72 cores, and two wherever they fit.
 uint64_t predicted_time_ns(uint64_t heads, uint64_t Kt, uint64_t Vt, uint64_t T, uint64_t NV, uint64_t C, uint64_t U) {
-    // Signed: the first-unit term goes negative past Vs = 32 (the model is fitted at Vs up to 4), and the DRAM bound,
-    // at least 2000, is taken before the result turns unsigned, as in the mirror.
-    const auto Vs = static_cast<int64_t>(Vt / NV);
-    const int64_t first = 4000 + 3150 * Vs - 100 * Vs * Vs;
-    const int64_t later_token = 2950 + 1420 * Vs;
-    const int64_t later_unit = 3000 + 1100 * Vs;
-    const auto state_tiles = static_cast<int64_t>(heads * Kt * Vt);
-    const auto t = static_cast<int64_t>(T);
-    const auto u = static_cast<int64_t>(U);
-    const int64_t core = first + (t - 1) * later_token + (u - 1) * (later_unit + (t - 1) * later_token) +
-                         state_tiles * 25 / 2 + 75 * static_cast<int64_t>(C);
-    const int64_t dram = 2000 + state_tiles * 25;
-    return static_cast<uint64_t>(std::max(core, dram));
+    // 128-bit, as the mirror's ints: the inputs fit 32 bits, so nothing here overflows. Saturates at uint64's max.
+    using i128 = __int128;
+    const i128 Vs = static_cast<i128>(Vt / NV);
+    const i128 first = 4000 + 3150 * Vs - 100 * Vs * Vs;
+    const i128 later_token = 2950 + 1420 * Vs;
+    const i128 later_unit = 3000 + 1100 * Vs;
+    const i128 state_tiles = static_cast<i128>(heads) * Kt * Vt;
+    const i128 t = T;
+    const i128 u = U;
+    const i128 core = first + (t - 1) * later_token + (u - 1) * (later_unit + (t - 1) * later_token) +
+                      state_tiles * 25 / 2 + 75 * static_cast<i128>(C);
+    const i128 dram = 2000 + state_tiles * 25;
+    constexpr uint64_t max64 = std::numeric_limits<uint64_t>::max();
+    const i128 ns = std::max(core, dram);
+    return ns > static_cast<i128>(max64) ? max64 : static_cast<uint64_t>(ns);
 }
 
 }  // namespace
