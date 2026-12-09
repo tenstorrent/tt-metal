@@ -107,21 +107,44 @@ def format_timestamp(frame_index: int, fps: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}.{ms % 1000:03d}"
 
 
+def chunk_timestamps(plan: VideoPlan, fps: float) -> list[str]:
+    """Each chunk's start time: its first frame's, from the source frame index and rate (`format_timestamp`)."""
+    return [format_timestamp(chunk[0], fps) for chunk in plan.chunks]
+
+
 def video_chunks(
-    frames: np.ndarray, fps: float, config: MoonViTConfig
+    frames: np.ndarray, fps: float, config: MoonViTConfig, plan: VideoPlan | None = None
 ) -> tuple[list[np.ndarray], list[str], VideoPlan]:
     """A video's decoded frames, uint8 RGB [N, height, width, 3] at `fps` frames a second -> its chunks, each the
     resized and padded frames of one grid, uint8 [t, H, W, 3] with t up to `TEMPORAL_MERGE_KERNEL_SIZE` and H and W
     multiples of 28; each chunk's start time (`format_timestamp`); and the plan. Each frame is resized as
     `image_prep.resize_array` resizes an image, at the per-frame limit, bit for bit.
 
+    Without `plan`, `frames` is every source frame and the plan is made here (`plan_video`). With the `plan` of the
+    source video (`plan_video` of its frame count, rate and size), `frames` is only the frames the plan samples,
+    `plan.indices`, in that order: a caller that decodes the video keeps no other frame. The result is the same
+    either way, timestamps included, which come from the source frame indices.
+
     ValueError for anything but a non-empty uint8 RGB [N, height, width, 3] array, a frame rate that is not
-    positive, or frames under `MIN_CHUNK_TOKENS` tokens."""
+    positive, frames under `MIN_CHUNK_TOKENS` tokens, or frames that are not the plan's in number or size."""
     if frames.dtype != np.uint8 or frames.ndim != 4 or frames.shape[3] != 3 or 0 in frames.shape:
         raise ValueError(
             f"expected non-empty uint8 RGB frames [N, height, width, 3], got {frames.dtype} {frames.shape}"
         )
-    plan = plan_video(frames.shape[0], fps, frames.shape[2], frames.shape[1], config)
     resize = frame_config(config)
-    chunks = [np.stack([resize_array(frames[i], resize) for i in chunk]) for chunk in plan.chunks]
-    return chunks, [format_timestamp(chunk[0], fps) for chunk in plan.chunks], plan
+    if plan is None:
+        plan = plan_video(frames.shape[0], fps, frames.shape[2], frames.shape[1], config)
+        sampled = plan.indices
+    else:
+        if not fps > 0:
+            raise ValueError(f"a video needs a positive frame rate, got {fps} fps")
+        if frames.shape[0] != len(plan.indices):
+            raise ValueError(f"the plan samples {len(plan.indices)} frames, got {frames.shape[0]}")
+        if resize_plan(frames.shape[2], frames.shape[1], resize) != plan.frame:
+            raise ValueError(f"{frames.shape[2]}x{frames.shape[1]} frames are not the size the plan was made for")
+        sampled = range(frames.shape[0])
+    k = TEMPORAL_MERGE_KERNEL_SIZE
+    chunks = [
+        np.stack([resize_array(frames[i], resize) for i in sampled[at : at + k]]) for at in range(0, len(sampled), k)
+    ]
+    return chunks, chunk_timestamps(plan, fps), plan

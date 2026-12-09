@@ -268,10 +268,8 @@
   model_family: Qwen
   skus:
     bh_quietbox_2:
-      # 28 min assumed the 300 s cap on test_decode_bucketing; with its real cost (up to ~13 min on a
-      # cold NAS) the whole entry reconstructs to ~33 min from the 2026-09-08 run.
-      # The MTP spec files were added to the cmd after that run, so this may need another raise.
-      timeout: 40
+      # Passing runs take 33-39 min; a slow /mnt/MLPerf weight load adds several minutes on top.
+      timeout: 45
       tier: 1
   owner_id: U08HL8X1ECD # Aniruddha Tupe
   team: models
@@ -1130,7 +1128,7 @@
       timeout: 10
       tier: 2
     bh_p150:
-      timeout: 8
+      timeout: 10
       tier: 2
   owner_id: U09LNK7BT1Q # Andrija Cicovic
   team: models

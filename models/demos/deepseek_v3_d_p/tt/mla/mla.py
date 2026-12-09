@@ -5,7 +5,7 @@ import contextlib
 import math
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 from loguru import logger
@@ -2300,7 +2300,11 @@ class ttMLA:
         force_kv_only: bool = False,
         next_step: "PresendStep | str | None" = SAME_CHUNK_NEXT_LAYER,
         new_indices: Optional[bool] = None,
+        attention: Optional[Callable] = None,
     ) -> "ttnn.Tensor | tuple[ttnn.Tensor, Optional[dict]]":
+        # attention: an attention core to run instead of the one bound at construction (self._attention), with the
+        # same keyword arguments: a model variant's own mode of this layer (GLM-5.4's loop pass 2,
+        # TtGlm54LoopMLA.pass2_attention). None: the bound core.
         # next_step: the attention step after this one, whose prefix rows this step sends beside its attention when
         # that step is a dispatched (shared) one. SAME_CHUNK_NEXT_LAYER (one chunk per forward): the next layer's step
         # on this chunk. A packed forward passes its next step (PresendStep), or None for no pre-send.
@@ -2463,6 +2467,8 @@ class ttMLA:
                 selection_state=selection_state,
                 **attention_kwargs,
             )
+        elif attention is not None:
+            attn_out = attention(**attention_kwargs)
         else:
             attn_out = self._attention(**attention_kwargs)
 

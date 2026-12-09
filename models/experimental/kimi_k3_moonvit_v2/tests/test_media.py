@@ -220,6 +220,30 @@ def test_prepare_video(media):
     assert media.stored_nbytes(item) == 16 + item.n_tokens * TEXT_HIDDEN * 2
 
 
+def test_prepare_video_from_its_plan_and_sampled_frames(media, expect_error):
+    """A caller that decodes a video asks for its plan, keeps the frames the plan samples and prepares those: the item
+    and its expansion are those of every frame, and the expansion also comes from the plan alone."""
+    frames = np.stack([random_array(200, 300, seed=s) for s in range(30)])
+    whole = media.prepare("video", frames, fps=30.0)
+    plan = media.video_plan(30, 30.0, 300, 200)
+    assert plan == video_prep.plan_video(30, 30.0, 300, 200, media.config) and len(plan.indices) == 8
+    item = media.prepare("video", frames[list(plan.indices)], fps=30.0, plan=plan)
+    assert len(item.chunks) == len(whole.chunks) == 2
+    assert all(np.array_equal(a, b) for a, b in zip(item.chunks, whole.chunks))
+    assert (item.timestamps, item.grid_h, item.grid_w, item.width, item.height) == (
+        whole.timestamps,
+        whole.grid_h,
+        whole.grid_w,
+        whole.width,
+        whole.height,
+    )
+    assert media.expansion(item) == media.expansion(whole) == media.video_plan_expansion(plan, 30.0, 300, 200)
+    with expect_error(ValueError, "the plan samples 8 frames, got 30"):
+        media.prepare("video", frames, fps=30.0, plan=plan)
+    with expect_error(ValueError, "plan is for a video"):
+        media.prepare("image", frames[0], plan=plan)
+
+
 def test_same_picture_as_image_and_as_video_frame(media):
     """The kind decides the resize: a 4K picture as an image keeps 4x the patches it has as a video frame."""
     picture = np.zeros((2160, 3840, 3), np.uint8)
