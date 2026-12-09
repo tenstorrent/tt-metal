@@ -35,7 +35,7 @@
 #   test_group: Group identifier for selecting multiple related tests at once.
 #   test_tags: Optional list of coarse selectors for workflow_dispatch, matched exactly and
 #              OR-ed with test_type / test_group. Two vocabularies in one list: the model a
-#              leg covers (kimi_k2_7, kimi_k3, kimi_k3_1, glm_5_3, minimax_m3)
+#              leg covers (kimi_k2_7, kimi_k3, kimi_k3_1, glm_5_3, glm_5_4, minimax_m3)
 #              and the unit under test (moe, gate, mla, hca, swa, csa, sdpa, ccl, block, transformer,
 #              kv_cache, dflash, mtp, runner, determinism). So `moe` runs every MoE leg and `kimi_k3`
 #              every K3 leg. Multiple tokens UNION, they do not intersect: `moe,kimi_k3` is every MoE
@@ -981,6 +981,92 @@
   sp_config: sc1
 
 
+# ===== GLM-5.4-744B ====================================================================================
+
+# GLM-5.4's device tests on one 8x4 Galaxy (tier-1 random weights, so no checkpoint): the damp gates, the two-bank
+# pass-2 attention with its window ring (production's scaled_fp8 window; the bf16 rows are the nightly leg below), the
+# looped stack's accuracy in one test (step checks teacher-forced on the first chunk, then free-running against the CPU
+# stack reference; its determinism and trace replay are the stage placement's), the perf-only leg's output check, the
+# four-stage placement chained in process, and the G1 -> G2 loop handoff over D2D, with the device-time gate of its KV
+# read (read_padded_kv_cache, real-time profiler: this pool runs with host IOMMU, the op leg's bh_galaxy pool does not).
+# Plus the synthetic gates' beta range on GLM-5.3 activations, which reads the GLM-5.3 golden trace on Weka (read only;
+# under CI it fails without it), and the tier-1 weights run through the CPU reference stack (~2 min CPU, ~23 GB host
+# RAM; here because the LB op job has no time left). Its other host tests run in the LB leg of ops_unit_tests.yaml, and
+# the SC4 perf leg is the GLM-5.4 entry of the disaggregated prefill section.
+# Measured at the PR head before the review trim, on one BH Galaxy at this leg's environment (CI=true, torus_xy
+# profile), one pytest process, warm JIT:
+# 21 items in 1531 s (25.5 min; free-running stack 7.2 with its two CPU reference stacks, stage 4.3, loop 4.7, two-bank
+# 7.6, damp gate + handoff + output checks 1.2 min of it); the tier-1 reference stack adds ~2 min of CPU. The 40 min
+# bound covers a cold JIT; it is the shield team's first bh_sc1 leg (120 min budget, none used before).
+- name: "(GLM-5.4-744B) damp gate, two-bank attention, loop, stage placement and loop handoff accuracy 5k"
+  fabric_profile: torus_xy
+  cmd: |
+    export MESH_DEVICE=TG
+    # The free-running test reads its CPU reference stack (~3 min to compute) from this pre-filled cache, keyed by
+    # everything it depends on (stack_floor.stack_reference_streams). CI only reads it: a miss or a missing
+    # directory computes the reference and writes nothing.
+    export TT_GLM54_STACK_REF_CACHE=/mnt/models/deepseek-prefill-cache/glm54_stack_ref_cache
+    timeout -k 2m 40m mpirun --bind-to none --pernode --tag-output bash -lc '
+      export OMP_NUM_THREADS=$(nproc)
+      python3 -m pytest \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate.py::test_glm54_damp_gate_matches_reference[blackhole-torus-xy-8x4-scalar]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate.py::test_glm54_damp_gate_matches_reference[blackhole-torus-xy-8x4-per_channel]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_index_list[blackhole-8x4-torus-xy]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-scaled_fp8-two_slots]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_traced[blackhole-8x4-torus-xy-scaled_fp8]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_presend_matches_inline_dispatch[blackhole-8x4-torus-xy]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_stack_free_running_on_device[blackhole-torus-xy-8x4]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_stages_on_device[blackhole-torus-xy-8x4]" \
+          "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4]" \
+          "models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_deepseek_prefill_read_padded_kv_cache_perf.py::test_read_padded_kv_cache_handoff_performance[blackhole-fabric2d-8x4]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_gate_beta_on_glm53_activations" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_tier1_weights_run_the_reference_stack" \
+          "models/demos/deepseek_v3_d_p/tests/test_runner_output_check.py::test_output_check_counts_non_finite_rows[blackhole-8x4]" \
+          "models/demos/deepseek_v3_d_p/tests/test_runner_output_check.py::test_output_check_time_at_the_sc4_request[blackhole-8x4]" \
+          -vvv --tb=short
+    '
+  test_type: glm54_components_suite
+  test_tags: [glm_5_4, mla, block, transformer, determinism]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 45
+      tier: 2
+      release_ready: false
+  owner_id: U0AC4LTJH1P # Jaksa Jovicic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
+# The two-bank pass-2 attention's bf16 window rows. GLM-5.4 runs its window in scaled_fp8
+# (GLM54Config.LOOP_WINDOW_FORMAT), whose rows stay in the components leg above; the bf16 window is not a production
+# format, so its rows run nightly (every leg runs on the nightly cron) and on dispatch with
+# glm54_two_bank_bf16_nightly or glm_5_4, not with glm54_components_suite. Measured on one BH Galaxy at the components
+# leg's environment, warm JIT: two_slots 173.5 s, traced 21.8-34.5 s, ~5 s mesh open each, ~15 s process start.
+- name: "(GLM-5.4-744B) two-bank attention, bf16 window"
+  fabric_profile: torus_xy
+  cmd: |
+    export MESH_DEVICE=TG
+    timeout -k 2m 15m mpirun --bind-to none --pernode --tag-output bash -lc '
+      export OMP_NUM_THREADS=$(nproc)
+      python3 -m pytest \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-bf16-two_slots]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_traced[blackhole-8x4-torus-xy-bf16]" \
+          -vvv --tb=short
+    '
+  test_type: glm54_two_bank_bf16_nightly
+  test_tags: [glm_5_4, mla]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 20
+      tier: 2
+      release_ready: false
+  owner_id: U0AC4LTJH1P # Jaksa Jovicic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
 # ===== MiniMax-M3-428B =================================================================================
 
 # MiniMax-M3 full-model real-weights prefill + per-layer KV PCC (standalone harness, not pytest).
@@ -1630,6 +1716,44 @@
       tier: 1
       release_ready: true
   owner_id: U085GDCAZTN # Pavle Josipovic
+  team: shield
+  budget_type: demo
+  sp_config: sc4
+
+
+# 4-galaxy (SC4) GLM-5.4 prefill throughput on its production placement: GLM-5.3 with layers 27-54 run twice, as
+# four 8x4 stages over the 106 layer passes (G0 L1-26, G1 loop pass 1 + gate 1, G2 loop pass 2 + gate 2 fed by G1's
+# loop handoff over D2D, G3 L55-78 + MTP). Perf only: GLM-5.4's weights are not published, so it runs GLM-5.3's
+# weights and TTNN cache read-only with seeded synthetic loop gates, has no golden and no KV PCC. The summary reports
+# per-stage chunk times and each boundary's D2D transfer (PREFILL_D2D_TIMING) next to tok/s and TTFT. The timing stays
+# on, so every reported period, tok/s and TTFT includes its cost: each rank dispatches a chunk's forward only once the
+# host sees the D2D lease fence pass, one trace replay's dispatch latency per chunk (prefill_runner._D2DStageClock).
+- name: "(GLM-5.4-744B) disaggregated prefill perf 1M@5k, SC4"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54
+  test_type: prefill_runner_perf
+  test_tags: [glm_5_4, runner, mtp]
+  test_group: disagg_prefill
+  skus:
+    bh_sc4:
+      # Measured in run 45418316719 (d20054ac6ca, TtMoe): the test step took 5.1 min -- all ranks ready 235 s after
+      # launch, the producer done 59 s later (34 s of it the 204-chunk request), the step over 11 s after that; the job
+      # took 12 min 22 s with setup. The MoE block adds about 3 min of bring-up (run_multirank_pcc.sh). The bound
+      # covers the slowest failing run, a stall right after the longest bring-up, through its last diagnostic: the
+      # launcher's 25 min readiness wait (3.6x the expected ~415 s), <=1 min of request, 10.5 min for the stall
+      # watchdog to see the silence (600 s plus its 30 s poll), 10.25 min of stacks and tt-triage, then the exit trap's
+      # Inspector collection (<=2 min) and summary and Gantt (<=5 min with the matplotlib install): ~54 min. 62 min
+      # leaves 8 min (15%) over it.
+      timeout: 62
+      tier: 1
+      release_ready: false
+  owner_id: U0AC4LTJH1P # Jaksa Jovicic
   team: shield
   budget_type: demo
   sp_config: sc4
