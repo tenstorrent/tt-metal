@@ -1149,6 +1149,40 @@ def test_eltwise_binary_sfpu_remainder_signed_zero(formats, dest_acc):
     )
 
 
+# Mixed and same signs, exact multiples (zero result) and non-multiples, all exact in fp32.
+_REMAINDER_SIGN_EDGE_PAIRS = [
+    (a, b)
+    for a in (-7.0, -6.0, -5.5, -4.0, -1.0, 1.0, 4.0, 5.5, 6.0, 7.0)
+    for b in (2.0, -2.0, 3.0, -3.0, 0.5, -0.5)
+]
+
+
+def test_eltwise_binary_sfpu_remainder_sign_edges():
+    """Float32 remainder sign edges; zero lanes by value, since WH flushes -0 to +0."""
+    res, golden = sfpu_binary(
+        input_output_formats([DataFormat.Float32])[0],
+        DestAccumulation.Yes,
+        MathOperation.SfpuBinaryRemainder,
+        src_A_override=_build_paired_tile_override(
+            _REMAINDER_SIGN_EDGE_PAIRS, torch.float32
+        ),
+        input_dimensions=_EXACT_DIMS,
+        check_contract=False,
+    )
+    zero = golden == 0
+    if not bool(zero.any()) or bool(zero.all()):
+        raise AssertionError("stimulus needs both zero and nonzero remainders")
+    if not torch.equal(res[zero], torch.zeros_like(res[zero])):
+        raise AssertionError(
+            f"{int((res[zero] != 0).sum())} zero-remainder lanes are nonzero"
+        )
+    differ = fp32_bits_as_int32(res[~zero]) != fp32_bits_as_int32(golden[~zero])
+    if bool(differ.any()):
+        raise AssertionError(
+            f"{int(differ.sum())} of {int((~zero).sum())} nonzero lanes differ in bits"
+        )
+
+
 @parametrize(**MASK_SWEEP)
 def test_eltwise_binary_sfpu_mask(formats, dest_acc, mathop, **run_kwargs):
     # float mask: data at tile0, mask at tile1. Output is data where mask != 0, else 0
@@ -1208,6 +1242,87 @@ def test_eltwise_binary_sfpu_float_comparison(formats, dest_acc, mathop, **run_k
 
     spec_A, spec_B = _comparison_stimuli_specs()
     sfpu_binary(formats, dest_acc, mathop, spec_A=spec_A, spec_B=spec_B, **run_kwargs)
+
+
+# Float32 bit patterns paired all-against-all: signed zeros, the smallest, a middle and the
+# largest subnormal, the extreme normals, infinities, and NaNs of both signs with distinct
+# payloads (quiet, all-ones mantissa, signalling).
+_FP32_COMPARE_SPECIAL_BITS = (
+    0x00000000,
+    0x80000000,
+    0x00000001,
+    0x80000001,
+    0x00400000,
+    0x80400000,
+    0x007FFFFF,
+    0x807FFFFF,
+    0x00800000,
+    0x80800000,
+    0x3F800000,
+    0xBF800000,
+    0x7F7FFFFF,
+    0xFF7FFFFF,
+    0x7F800000,
+    0xFF800000,
+    0x7FC00000,
+    0xFFC00000,
+    0x7FFFFFFF,
+    0xFFFFFFFF,
+    0x7F800001,
+)
+_FP32_COMPARE_REFERENCE = {
+    MathOperation.SfpuElwEq: torch.eq,
+    MathOperation.SfpuElwNe: torch.ne,
+    MathOperation.SfpuElwLt: torch.lt,
+    MathOperation.SfpuElwGt: torch.gt,
+    MathOperation.SfpuElwLe: torch.le,
+    MathOperation.SfpuElwGe: torch.ge,
+}
+
+
+def _fp32_from_bits(words):
+    return torch.tensor(
+        [w - (1 << 32) if w >= 1 << 31 else w for w in words], dtype=torch.int32
+    ).view(torch.float32)
+
+
+# The expected verdicts model the Wormhole and Blackhole SFPU, which read a subnormal as zero.
+@skip_for_quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float32]),
+    mathop=list(_FP32_COMPARE_REFERENCE),
+    dest_acc=[DestAccumulation.Yes],
+)
+def test_eltwise_binary_sfpu_float_comparison_specials(formats, mathop, dest_acc):
+    # Float32 into a 32-bit Dest delivers subnormals and NaN payloads to the SFPU. Expected:
+    # operands flushed to zero when subnormal, then IEEE comparison (any NaN is unordered).
+    pairs = [
+        (float(a), float(b))
+        for a, b in itertools.product(
+            _fp32_from_bits(_FP32_COMPARE_SPECIAL_BITS), repeat=2
+        )
+    ]
+    src = _build_paired_tile_override(pairs, torch.float32)
+    res, _ = sfpu_binary(
+        formats,
+        dest_acc,
+        mathop,
+        src_A_override=src,
+        input_dimensions=_EXACT_DIMS,
+        check_contract=False,
+    )
+    a, b = src[:_ELEMENTS_PER_TILE], src[_ELEMENTS_PER_TILE:]
+    tiny = torch.finfo(torch.float32).tiny
+    a, b = (torch.where(x.abs() < tiny, torch.zeros_like(x), x) for x in (a, b))
+    expected = _FP32_COMPARE_REFERENCE[mathop](a, b).to(torch.float32)
+    got = res[:_ELEMENTS_PER_TILE].to(torch.float32)
+    bad = (got != expected).nonzero().flatten().tolist()
+    bits = fp32_bits_as_int32(src)
+    assert not bad, f"{mathop.name}: {len(bad)} lanes differ, first " + ", ".join(
+        f"(0x{int(bits[i]) & 0xFFFFFFFF:08x}, "
+        f"0x{int(bits[_ELEMENTS_PER_TILE + i]) & 0xFFFFFFFF:08x}) -> {float(got[i])}"
+        for i in bad[:8]
+    )
 
 
 @parametrize(**ISCLOSE_SWEEP)
@@ -2213,6 +2328,48 @@ def test_eltwise_binary_sfpu_int_uniform(mathop, dest_acc, **run_kwargs):
     )
 
 
+_MUL_INT32_EDGE_VALUES = [
+    0,
+    1,
+    -1,
+    2047,
+    2048,
+    -2048,
+    2**22 - 1,
+    2**22,
+    2**22 + 1,
+    -(2**22),
+    2**31 - 1,
+    -(2**31),
+    -(2**31) + 1,
+    0x55555555,
+    -0x55555555,
+    46341,
+    -46341,
+    0x7FF007FF,
+    -0x0F0F0F0F,
+]
+
+
+def test_eltwise_binary_sfpu_mul_int32_full_range():
+    """Bit-exact Int32 multiply mod 2**32 on chunk-boundary edge pairs and random full-range pairs."""
+    edges = [(a, b) for a in _MUL_INT32_EDGE_VALUES for b in _MUL_INT32_EDGE_VALUES]
+    gen = np.random.default_rng(0x3238)
+    n = 2 * _ELEMENTS_PER_TILE
+    rand = gen.integers(-(2**31), 2**31, size=(n - len(edges), 2), dtype=np.int64)
+    pairs = np.concatenate([np.array(edges, dtype=np.int64), rand])
+    in0 = pairs[:, 0].astype(np.int32)
+    in1 = pairs[:, 1].astype(np.int32)
+    got = _run_sfpu_binary_word_pairs(
+        MathOperation.SfpuMulInt32, in0, in1, 0, DataFormat.Int32
+    )
+    want = ((pairs[:, 0] * pairs[:, 1]) & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+    bad = np.flatnonzero(got != want)
+    assert bad.size == 0, f"{bad.size}/{n} lanes differ, first: " + ", ".join(
+        f"{in0[i]}*{in1[i]}: got {got[i]} want {want[i]}" for i in bad[:8]
+    )
+
+
 _DIV_INT32_SIGNED_DIVIDENDS = [
     *integer_specials(DataFormat.Int32),
     -7,
@@ -2385,6 +2542,32 @@ def test_eltwise_binary_sfpu_int_shift_edge_cases(
         mathop,
         src_A_override=_build_shift_edge_case_src(mathop),
         twos_complement=True,
+    )
+
+
+@parametrize(**EQ_NE_INT_SWEEP)
+def test_eltwise_binary_sfpu_eq_ne_int_edge_cases(formats, dest_acc, mathop):
+    # Every pair of the shift edge values plus INT32_MIN + 1, so a ^ b covers zero, the sign
+    # bit alone (0 / INT32_MIN, 1 / INT32_MIN + 1, -1 / INT32_MAX) and the int32 extremes.
+    values = _SHIFT_EDGE_VALUES + [_INT32_MIN + 1]
+    pairs = list(itertools.product(values, repeat=2))
+    src = _build_paired_tile_override(pairs, torch.int32)
+    res, _ = sfpu_binary(
+        formats,
+        dest_acc,
+        mathop,
+        src_A_override=src,
+        input_dimensions=_EXACT_DIMS,
+        twos_complement=True,
+        check_contract=False,
+    )
+    a, b = src[:_ELEMENTS_PER_TILE], src[_ELEMENTS_PER_TILE:]
+    equal = a == b
+    expected = (equal if mathop == MathOperation.SfpuEqInt else ~equal).to(torch.int32)
+    got = res[:_ELEMENTS_PER_TILE].to(torch.int32)
+    bad = (got != expected).nonzero().flatten().tolist()
+    assert not bad, f"{mathop.name}: {len(bad)} lanes differ, first " + ", ".join(
+        f"({int(a[i])}, {int(b[i])}) -> {int(got[i])}" for i in bad[:8]
     )
 
 

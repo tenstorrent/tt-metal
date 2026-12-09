@@ -136,7 +136,7 @@ def _load_env_config(check_budget: bool = True) -> None:
     global SP_FACTOR, CHUNK_SIZE, MAX_SEQ_LEN, NUM_LAYERS, ADAPTER, NUM_ACK_LAYERS, MTP_LEVELS
     global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA
     # The host payload is one row per SP chip, in SP order, whichever mesh axis SP runs on; the
-    # runner's H2D mapper (PREFILL_SP_AXIS) places the rows, so the producer needs only the factor.
+    # runner's H2D mapper places the rows, so the producer needs only the factor.
     SP_FACTOR = int(os.environ.get("PREFILL_SP", 8))
     CHUNK_SIZE = prefill_chunk_tokens()
     # Tokens per forward, a multiple of the chunk size; must match the runner's.
@@ -869,6 +869,8 @@ def _read_slot_kv_and_check_pcc(
         return _read_slot_kv_and_check_pcc_llama(table, device_map, slot_id, real_len, trace_dir)
     if ADAPTER.name == "gpt_oss_d_p":
         return _read_slot_kv_and_check_pcc_gpt_oss(table, device_map, slot_id, real_len, trace_dir, num_ranks)
+    if hasattr(ADAPTER, "read_slot_kv_and_check_pcc"):
+        return ADAPTER.read_slot_kv_and_check_pcc(table, device_map, slot_id, real_len, trace_dir)
     return _read_slot_kv_and_check_pcc_mla(table, device_map, slot_id, real_len, trace_dir)
 
 

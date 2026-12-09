@@ -615,7 +615,7 @@ export TT_METAL_RUNTIME_ROOT=/path/to/tt-metal
 
 ```bash
 cd "$TT_METAL_RUNTIME_ROOT"
-./build/tt-train/sources/examples/nano_gpt/nano_gpt \
+python tt-train/sources/examples/train/train.py \
     --config tt-train/configs/training_configs/training_llama8b_tp_ddp_galaxy.yaml
 ```
 
@@ -649,7 +649,7 @@ cd $TT_METAL_RUNTIME_ROOT
 # Pick one of the MGDs from the table
 export TT_MESH_GRAPH_DESC_PATH=$TT_METAL_RUNTIME_ROOT/tt-train/configs/mgd/bh_galaxy_4_8_line_line.textproto
 
-./build/tt-train/sources/examples/nano_gpt/nano_gpt \
+python tt-train/sources/examples/train/train.py \
     --config tt-train/configs/training_configs/llama8b/training_shakespeare_llama_8b_tp8_ddp4.yaml
 ```
 
