@@ -76,7 +76,16 @@ _REACHED_METADATA = (_ReachedMetadata, "reached _device_metadata")
 
 
 def _denoise_until_metadata(
-    fake, monkeypatch, expect_error, *, condition_rows=0, steps=8, switch=None, stops=_REACHED_METADATA, **request
+    fake,
+    monkeypatch,
+    expect_error,
+    *,
+    condition_rows=0,
+    steps=8,
+    switch=None,
+    stops=_REACHED_METADATA,
+    prompt=None,
+    **request,
 ):
     monkeypatch.setattr(pm, "build_slot_routing", lambda layout, roles: (None, ()))
     monkeypatch.setattr(pm, "adaln_indices", lambda token_tags, row_slot: None)
@@ -92,13 +101,13 @@ def _denoise_until_metadata(
         sequence_length=1000,
         digest=lambda: b"",
     )
-    scheduler = SimpleNamespace(timesteps=torch.zeros(steps))
+    scheduler = SimpleNamespace(timesteps=torch.zeros(steps), step_coefficient=lambda i: 0.0)
     with expect_error(*stops):
         pm.MiniMaxH3Pipeline._denoise(
             fake,
             fake._transformer,
             layout,
-            None,
+            prompt,
             torch.zeros(condition_rows + 4, 1),
             torch.zeros(4, 1),
             scheduler,

@@ -496,6 +496,45 @@ def test_flash_s_balanced_pins_run_on_the_measured_canvas_alone_and_off_the_pinn
         ] * 2
 
 
+def test_each_side_of_the_balanced_pins_gate_runs_untraced_once_and_traced_from_its_next_request(
+    monkeypatch, expect_error
+):
+    """`_denoise` marks a trace key warm once a request has run its steps on it: the table's key
+    (`_BucketState.warm_table`) after a request the gate turns down, the pins' key (`warm`) after any other."""
+    monkeypatch.delenv(pm._RECAPTURE_KEEPS_AUDIO_ENV, raising=False)
+    monkeypatch.setattr(pm, "ttnn", MagicMock())
+    stub, traced = MagicMock(), []
+
+    def log(message):
+        if message.startswith("denoise breakdown"):  # the line `_denoise` logs once its steps have run
+            raise LookupError("steps ran")
+
+    pipeline = _fake_pipeline(trace_denoise=True)
+    state = pipeline._request_state = MagicMock(warm=False, warm_table=False, tile_rows=False)
+    transformer = pipeline._transformer = MagicMock(
+        side_effect=lambda **inputs: traced.append(inputs["traced"]) or (stub, stub)
+    )
+    stubbed = "_tt_cond_video _tt_video _tt_audio _tt_timestep _tt_logical_n _tt_video_out_idx _tt_audio_out_idx"
+    vars(pipeline).update(
+        dict.fromkeys(f"{stubbed} _pad_host_rows _logical_length _output_indices _before_step".split(), stub),
+        _balanced_pins_at=lambda rung, canvas: canvas == (48, 84),
+        _log=log,
+        mesh_device=None,
+        use_persistent_ccl_buffers=True,
+        _index_shape_key=None,
+        _adaln_segment=lambda *args: None,
+        _timestep_inputs=lambda levels: (stub, None),
+        _step_cache=lambda *args: (None, None),
+    )
+    request = dict(steps=1, prompt=stub, stops=(LookupError, "steps ran"))
+    for canvas, warm in (((42, 96), (False, True)), ((42, 96), (False, True)), ((48, 84), (True, True))):
+        _denoise_until_metadata(pipeline, monkeypatch, expect_error, canvas=canvas, **request)
+        assert (state.warm, state.warm_table) == warm
+    _denoise_until_metadata(pipeline, monkeypatch, expect_error, canvas=(48, 84), **request)
+    assert traced == [False, True, False, True]
+    assert transformer.release_traces.call_count == 2, "one untraced run a key"
+
+
 @pytest.mark.parametrize(
     ("cls", "task", "mesh", "blackhole", "flag", "rungs"),
     [
