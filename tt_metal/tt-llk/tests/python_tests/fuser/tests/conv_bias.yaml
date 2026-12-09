@@ -1,4 +1,3 @@
-
 # Convolution + bias: matmul followed by element-wise add with broadcast.
 # Models conv2d with per-channel bias: row broadcast repeats one bias vector
 # down the spatial rows, and broadcast_tile reuses it across all output tiles.
