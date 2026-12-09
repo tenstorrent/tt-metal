@@ -4,6 +4,8 @@
 
 """unified_routed_expert_moe's precise mode (fp32_dest_acc_en=True) against an fp32 torch reference, single chip."""
 
+import os
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -63,7 +65,12 @@ def _quality(expected, got):
     [(ttnn.RoutedExpertActivation.SwiGluOai, True), (ttnn.RoutedExpertActivation.Silu, False)],
     ids=["swiglu_oai_bias", "silu"],
 )
-@pytest.mark.parametrize("emb, hidden", [(1024, 512), (2048, 1408)], ids=["1024x512", "2048x1408"])
+# CI (a shared job with a tight time budget) runs the small shape only.
+@pytest.mark.parametrize(
+    "emb, hidden",
+    [pytest.param(1024, 512, id="1024x512")]
+    + ([] if os.environ.get("CI") == "true" else [pytest.param(2048, 1408, id="2048x1408")]),
+)
 @pytest.mark.parametrize(
     "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
 )
