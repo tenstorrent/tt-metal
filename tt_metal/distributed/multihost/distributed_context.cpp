@@ -6,13 +6,19 @@
 
 #include <algorithm>
 #include <array>
+#include <csignal>
 #include <cstdlib>
+#include <mutex>
+#include <string>
+#include <unistd.h>
 #include <string_view>
 #include <typeinfo>
 
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
+#include "rank_process.hpp"
+#include "tt_run/mpi_rank_control.hpp"
 #include "single_host_context.hpp"
 #if defined(OPEN_MPI)
 #include "mpi_distributed_context.hpp"
@@ -58,6 +64,31 @@ bool use_mpi() {
 #endif
 
 }  // namespace
+
+std::atomic<int> rank_process::world_rank{-1};
+
+void rank_process::teardown(const std::string& reason) {
+    static std::once_flag teardown_once;
+    std::call_once(teardown_once, [&] {
+        const auto failure = job_stop::rank_failure();
+        const int code = failure ? failure->code : 128 + SIGTERM;
+        const int rank = world_rank.load();
+        const auto rank_label = rank < 0 ? std::string("initializing") : std::to_string(rank);
+        const auto line = "[rank " + rank_label + "] teardown initiated: " + (failure ? failure->reason : reason) +
+                          "; exiting with code " + std::to_string(code) + "\n";
+        // MPI and stdio can be busy on another thread.
+        (void)!::write(STDERR_FILENO, line.data(), line.size());
+        cleanup_children();
+        ::_exit(code);
+    });
+    std::terminate();  // The teardown owner exits the process inside call_once.
+}
+
+void rank_process::install_termination_handler() {
+    if (std::getenv("TT_METAL_SIMULATOR") == nullptr) {
+        rank_control::install_stop_handler([] { teardown("SIGTERM"); });
+    }
+}
 
 /* -------------------- factory for generic interface --------------------- */
 void DistributedContext::create(int argc, char** argv) {

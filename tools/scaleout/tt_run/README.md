@@ -84,4 +84,4 @@ first installed callback once. Reinstalling the handlers preserves that callback
 | Reporting over the inherited pipe, signal dispatch, failure state, and peer history | [Rank control implementation](mpi_rank_control.cpp) |
 | Encoding and decoding JSON frames | [Report codec](rank_report_json.cpp) |
 | Deciding whether a departed rank interrupts a particular MPI wait | [MPI context](../../../tt_metal/distributed/multihost/mpi_distributed_context.cpp) |
-| Cleaning up a workload and exiting on STOP | [Rank teardown](../../../tt_metal/distributed/multihost/distributed_termination.cpp) |
+| Cleaning up a workload and exiting on STOP | [Workload exit path](../../../tt_metal/distributed/multihost/distributed_context.cpp) and [rank child cleanup](../../../tt_metal/distributed/multihost/rank_child_processes.cpp) |

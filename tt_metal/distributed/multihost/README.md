@@ -27,7 +27,9 @@ In-tree Metal workloads include [`"tt_run/mpi_rank_control.hpp"`](../../../tools
 for failure reports, STOP and NOTIFY handling, and `PeerExitError`.
 [Rank control](../../../tools/scaleout/tt_run/mpi_rank_control.cpp) implements both ends of the event pipe
 and records the first local failure.
-The TT-Metal [teardown callback](distributed_termination.cpp) owns local cleanup.
+The [MPI context](mpi_distributed_context.cpp) chooses between normal finalization and local teardown.
+The [workload exit path](distributed_context.cpp) also handles uncaught Python rank failures and runs
+[child-process cleanup](rank_child_processes.cpp) before exiting.
 
 | Trigger | Workload action | Coordination |
 |---|---|---|
