@@ -350,6 +350,7 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
     const uint32_t m_tiles = tt::div_up(logical_m, TILE_HEIGHT);
     const uint32_t k_tiles = tt::div_up(logical_k, TILE_WIDTH);
     const uint32_t n_tiles = tt::div_up(logical_n, TILE_WIDTH);
+    const uint32_t k_tail = logical_k % TILE_HEIGHT;
 
     const uint32_t num_slices_a = operation_attributes.num_slices_a;
     const uint32_t num_slices_b = operation_attributes.num_slices_b;
@@ -501,6 +502,7 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         batch_info.a_strides[1],
         batch_info.a_strides[2],
         batch_info.a_strides[3],
+        k_tail,
     };
     TensorAccessorArgs(*weight.buffer()).append_to(reader_compile_args);
     if (use_dual_noc_a) {

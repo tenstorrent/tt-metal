@@ -42,13 +42,17 @@ OzakiSliceBProgramFactory::cached_program_t OzakiSliceBProgramFactory::create(
     Program program = CreateProgram();
 
     const auto& weight = tensor_args.weight_tensor;
+    const auto& weight_logical_shape = weight.logical_shape();
     const auto& weight_padded_shape = weight.padded_shape();
+    uint32_t logical_k_dim = weight_logical_shape[-2];
     uint32_t padded_k_dim = weight_padded_shape[-2];
     uint32_t padded_n_dim = weight_padded_shape[-1];
     if (operation_attributes.transpose_b) {
+        logical_k_dim = weight_logical_shape[-1];
         padded_k_dim = weight_padded_shape[-1];
         padded_n_dim = weight_padded_shape[-2];
     }
+    const uint32_t k_tail = logical_k_dim % TILE_HEIGHT;
     const uint32_t k_tiles = padded_k_dim / TILE_HEIGHT;
     const uint32_t n_tiles = padded_n_dim / TILE_WIDTH;
     const uint32_t total_batches =
@@ -89,7 +93,7 @@ OzakiSliceBProgramFactory::cached_program_t OzakiSliceBProgramFactory::create(
         {"TRANSPOSE_B", transpose_b_flag},
     };
 
-    std::vector<uint32_t> reader_compile_args = {k_tiles, n_tiles};
+    std::vector<uint32_t> reader_compile_args = {k_tiles, n_tiles, k_tail};
     TensorAccessorArgs(*weight.buffer()).append_to(reader_compile_args);
 
     std::vector<uint32_t> writer_compile_args = {k_tiles, n_tiles, num_slices};

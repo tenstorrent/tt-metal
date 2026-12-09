@@ -47,6 +47,25 @@ ttnn::Tensor ozaki_matmul(
     const bool presliced = b_is_presliced.value_or(weight_tensor.dtype() == DataType::BFLOAT16);
     const auto act = operations::experimental::ozaki_matmul::parse_ozaki_activation(activation);
 
+    if (!presliced) {
+        const auto& input_shape = input_tensor.logical_shape();
+        const auto& weight_shape = weight_tensor.logical_shape();
+        TT_FATAL(input_shape.rank() >= 2 && weight_shape.rank() >= 2, "ozaki_matmul: inputs must have rank >= 2");
+        uint32_t input_k = input_shape[-1];
+        if (transpose_a) {
+            input_k = input_shape[-2];
+        }
+        uint32_t weight_k = weight_shape[-2];
+        if (transpose_b) {
+            weight_k = weight_shape[-1];
+        }
+        TT_FATAL(
+            weight_k == input_k,
+            "ozaki_matmul: raw weight K dimension ({}) does not match input K ({})",
+            weight_k,
+            input_k);
+    }
+
     bool use_inline_slice_b = false;
     Tensor b_input;
     if (presliced) {

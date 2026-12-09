@@ -5,6 +5,7 @@
 #include "ozaki_slice_b_device_operation.hpp"
 #include "ozaki_common.hpp"
 
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::operations::experimental::ozaki_matmul {
@@ -28,6 +29,16 @@ void validate_slice_b_common(const OzakiSliceBParams& operation_attributes, cons
 
     // Input tensor format and shape checks
     TT_FATAL(weight.layout() == Layout::TILE, "ozaki_slice_weight input must have TILE layout");
+    const auto tile = weight.tensor_spec().tile();
+    TT_FATAL(
+        tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH &&
+            !tile.get_transpose_within_face() && !tile.get_transpose_of_faces(),
+        "ozaki_slice_weight input must use standard non-transposed 32x32 tiles, got tile shape ({}, {}) "
+        "transpose_within_face={} transpose_of_faces={}",
+        tile.get_height(),
+        tile.get_width(),
+        tile.get_transpose_within_face(),
+        tile.get_transpose_of_faces());
     TT_FATAL(
         weight.dtype() == DataType::FLOAT32,
         "ozaki_slice_weight input must have FLOAT32 dtype, got {}",

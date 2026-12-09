@@ -44,6 +44,55 @@ FORCE_INLINE uint32_t input_a_page_id(
 }
 #endif
 
+#if INLINE_SLICE_B
+// Zero invalid K-padding lanes [k_tail, 32) in a 32x32 FP32 tile (4 row-major 16x16 faces)
+// so non-zero padding in raw weights cannot inflate Ozaki column scales or matmul sums.
+FORCE_INLINE void zero_fp32_tile_k_padding(uint32_t tile_l1_addr, uint32_t k_tail) {
+    auto* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile_l1_addr);
+#if TRANSPOSE_B
+    if (k_tail < 16u) {
+        for (uint32_t row = 0; row < 16u; ++row) {
+            const uint32_t row_off = row * 16u;
+            for (uint32_t col = k_tail; col < 16u; ++col) {
+                tile[row_off + col] = 0u;
+                tile[512u + row_off + col] = 0u;
+            }
+        }
+        for (uint32_t idx = 256u; idx < 512u; ++idx) {
+            tile[idx] = 0u;
+            tile[512u + idx] = 0u;
+        }
+    } else {
+        const uint32_t col_start = k_tail - 16u;
+        for (uint32_t row = 0; row < 16u; ++row) {
+            const uint32_t row_off = row * 16u;
+            for (uint32_t col = col_start; col < 16u; ++col) {
+                tile[256u + row_off + col] = 0u;
+                tile[768u + row_off + col] = 0u;
+            }
+        }
+    }
+#else
+    if (k_tail < 16u) {
+        const uint32_t face_start = k_tail * 16u;
+        for (uint32_t idx = face_start; idx < 256u; ++idx) {
+            tile[idx] = 0u;
+            tile[256u + idx] = 0u;
+        }
+        for (uint32_t idx = 512u; idx < 1024u; ++idx) {
+            tile[idx] = 0u;
+        }
+    } else {
+        const uint32_t face_start = (k_tail - 16u) * 16u;
+        for (uint32_t idx = face_start; idx < 256u; ++idx) {
+            tile[512u + idx] = 0u;
+            tile[768u + idx] = 0u;
+        }
+    }
+#endif
+}
+#endif
+
 }  // namespace
 
 void kernel_main() {
@@ -82,8 +131,12 @@ void kernel_main() {
 #else
     (void)m_tiles_total;
 #endif
+    constexpr uint32_t k_tail = get_compile_time_arg_val(22);
+#if !INLINE_SLICE_B
+    (void)k_tail;
+#endif
 
-    constexpr auto weight_accessor_args = TensorAccessorArgs<22>();
+    constexpr auto weight_accessor_args = TensorAccessorArgs<23>();
     const auto weight_accessor = TensorAccessor(weight_accessor_args, weight_addr);
 #if DUAL_NOC_A
     constexpr auto input_accessor_args = TensorAccessorArgs<weight_accessor_args.next_compile_time_args_offset()>();
@@ -198,6 +251,17 @@ void kernel_main() {
                 }
             }
             noc.async_read_barrier();
+            if constexpr (k_tail != 0u) {
+                if (k_tile_start + k_block_tiles == k_tiles_total) {
+                    const uint32_t last_k_offset = k_block_tiles - 1u;
+                    const uint32_t base_write_addr = weight_raw_cb.get_write_ptr();
+                    for (uint32_t col_offset = 0; col_offset < block_n_tiles; ++col_offset) {
+                        zero_fp32_tile_k_padding(
+                            base_write_addr + (last_k_offset * block_n_tiles + col_offset) * weight_tile_bytes,
+                            k_tail);
+                    }
+                }
+            }
             weight_raw_cb.push_back(kRawWeightSlotTiles);
 #else
             weight_slices_cb.reserve_back(kWeightSlotTiles);

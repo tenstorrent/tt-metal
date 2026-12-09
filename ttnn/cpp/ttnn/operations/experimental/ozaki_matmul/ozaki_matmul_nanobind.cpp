@@ -39,8 +39,8 @@ void bind_ozaki_matmul(nb::module_& mod) {
         nb::arg("num_slices_b") = kDefaultNumSlicesB,
         nb::arg("bits_b") = kDefaultBitsB,
         nb::arg("transpose_b") = false,
-        nb::arg("memory_config") = std::nullopt,
-        nb::arg("sub_core_grids") = std::nullopt);
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("sub_core_grids") = nb::none());
 
     ttnn::bind_function<"ozaki_matmul", "ttnn.experimental.">(
         mod,
@@ -91,17 +91,17 @@ void bind_ozaki_matmul(nb::module_& mod) {
         nb::arg("input_tensor"),
         nb::arg("weight_tensor"),
         nb::kw_only(),
-        nb::arg("bias_tensor") = std::nullopt,
-        nb::arg("residual_tensor") = std::nullopt,
-        nb::arg("activation") = std::nullopt,
+        nb::arg("bias_tensor") = nb::none(),
+        nb::arg("residual_tensor") = nb::none(),
+        nb::arg("activation") = nb::none(),
         nb::arg("num_slices_a") = kDefaultNumSlicesA,
         nb::arg("num_slices_b") = kDefaultNumSlicesB,
         nb::arg("max_bit_sum") = kDefaultMaxBitSum,
-        nb::arg("b_is_presliced") = std::nullopt,
+        nb::arg("b_is_presliced") = nb::none(),
         nb::arg("transpose_a") = false,
         nb::arg("transpose_b") = false,
-        nb::arg("memory_config") = std::nullopt,
-        nb::arg("sub_core_grids") = std::nullopt);
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("sub_core_grids") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::ozaki_matmul::detail

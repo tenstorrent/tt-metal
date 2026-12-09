@@ -656,3 +656,62 @@ def test_ozaki_matmul_l1_output_dynamic_budget(device):
     assert list(output.shape) == list(reference.shape)
     rel_l2_err = _rel_l2(output, reference)
     assert rel_l2_err < 3e-7, f"l1_output_budget rel_l2={rel_l2_err:.3e}"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
+def test_ozaki_matmul_validation_mismatched_k_and_tile(device):
+    """Verify mismatched logical K with matching padded K and non-default tiles are rejected."""
+    a_tt = _to_tt_fp32(torch.randn(32, 33, dtype=torch.float32), device)
+    b_bad_k_tt = _to_tt_fp32(torch.randn(34, 32, dtype=torch.float32), device)
+    with pytest.raises(RuntimeError):
+        ttnn.experimental.ozaki_matmul(a_tt, b_bad_k_tt)
+
+    tiny_tile = ttnn.Tile((16, 32))
+    b_tiny_tt = ttnn.from_torch(
+        torch.randn(32, 32, dtype=torch.float32),
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        tile=tiny_tile,
+    )
+    with pytest.raises(RuntimeError):
+        ttnn.experimental.ozaki_slice_weight(b_tiny_tt)
+    a_ok_tt = _to_tt_fp32(torch.randn(32, 32, dtype=torch.float32), device)
+    with pytest.raises(RuntimeError):
+        ttnn.experimental.ozaki_matmul(a_ok_tt, b_tiny_tt)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
+@pytest.mark.parametrize("K", [33, 50])
+@pytest.mark.parametrize("transpose_b", [False, True])
+@pytest.mark.parametrize("preslice", [True, False])
+def test_ozaki_matmul_nonzero_k_padding(device, K, transpose_b, preslice):
+    """Verify non-zero tile padding in K tail lanes does not corrupt slicing or accumulation."""
+    torch.manual_seed(1010)
+    M = 64
+    N = 64
+    # transpose_a=True guarantees the inline streaming slice-B path (`INLINE_SLICE_B=1`) when preslice=False.
+    transpose_a = not preslice
+    a_shape = (K, M) if transpose_a else (M, K)
+    b_shape = (N, K) if transpose_b else (K, N)
+    a_host = torch.randn(*a_shape, dtype=torch.float32) * 0.1
+    b_base = torch.randn(*b_shape, dtype=torch.float32) * 0.1
+
+    # Elementwise scalar add populates all 32x32 tile lanes including K-padding lanes with 50.0.
+    a_tt = ttnn.add(_to_tt_fp32(a_host, device), 1.0)
+    b_tt = ttnn.add(_to_tt_fp32(b_base, device), 50.0)
+
+    a_ref = (a_host + 1.0).transpose(-2, -1) if transpose_a else (a_host + 1.0)
+    b_ref = (b_base + 50.0).transpose(-2, -1) if transpose_b else (b_base + 50.0)
+    reference = _ref_fp64_matmul(a_ref, b_ref)
+
+    if preslice:
+        b_in = ttnn.experimental.ozaki_slice_weight(b_tt, transpose_b=transpose_b)
+        output_tt = ttnn.experimental.ozaki_matmul(a_tt, b_in, b_is_presliced=True)
+    else:
+        output_tt = ttnn.experimental.ozaki_matmul(a_tt, b_tt, transpose_a=transpose_a, transpose_b=transpose_b)
+
+    output = ttnn.to_torch(output_tt)
+    assert list(output.shape) == list(reference.shape)
+    rel_l2_err = _rel_l2(output, reference)
+    assert rel_l2_err < 3e-7, f"nonzero_k_pad (K={K}, tb={transpose_b}, pre={preslice}): rel_l2={rel_l2_err:.3e}"

@@ -35,6 +35,20 @@ uint64_t saturating_sub_u64(uint64_t lhs, uint64_t rhs) {
     return 0ULL;
 }
 
+void validate_default_tile(const Tensor& tensor, const char* name) {
+    const auto tile = tensor.tensor_spec().tile();
+    TT_FATAL(
+        tile.get_height() == TILE_HEIGHT && tile.get_width() == TILE_WIDTH && !tile.get_transpose_within_face() &&
+            !tile.get_transpose_of_faces(),
+        "ozaki_matmul: {} must use standard non-transposed 32x32 tiles, got tile shape ({}, {}) "
+        "transpose_within_face={} transpose_of_faces={}",
+        name,
+        tile.get_height(),
+        tile.get_width(),
+        tile.get_transpose_within_face(),
+        tile.get_transpose_of_faces());
+}
+
 uint32_t resolve_logical_m(const ttnn::Shape& input_shape, bool transpose_a) {
     if (transpose_a) {
         return input_shape[-1];
@@ -494,6 +508,9 @@ void OzakiMatmulDeviceOperation::validate_on_program_cache_miss(
         input.buffer() != nullptr && weight.buffer() != nullptr,
         "ozaki_matmul: input and weight must be allocated");
     TT_FATAL(
+        weight.device() == input.device(),
+        "ozaki_matmul: input and weight tensors must reside on the same device");
+    TT_FATAL(
         input.device()->arch() == tt::ARCH::BLACKHOLE,
         "ozaki_matmul is only supported on Blackhole architecture, got {}",
         input.device()->arch());
@@ -523,6 +540,8 @@ void OzakiMatmulDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         input.layout() == Layout::TILE && weight.layout() == Layout::TILE,
         "ozaki_matmul: inputs must be TILE_LAYOUT");
+    validate_default_tile(input, "input_tensor");
+    validate_default_tile(weight, "weight_tensor");
 
     // Shape and slice configuration checks
     const auto& input_shape = input.logical_shape();
@@ -585,9 +604,13 @@ void OzakiMatmulDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             bias.storage_type() == StorageType::DEVICE && bias.buffer() != nullptr,
             "ozaki_matmul: bias must be on device");
+        TT_FATAL(
+            bias.device() == input.device(),
+            "ozaki_matmul: bias tensor must reside on the same device as input_tensor");
         TT_FATAL(!bias.is_sharded(), "ozaki_matmul: sharded bias is not supported");
         TT_FATAL(bias.dtype() == DataType::FLOAT32, "ozaki_matmul: bias must be FLOAT32, got {}", bias.dtype());
         TT_FATAL(bias.layout() == Layout::TILE, "ozaki_matmul: bias must be TILE_LAYOUT");
+        validate_default_tile(bias, "bias_tensor");
 
         const auto& bias_shape = bias.logical_shape();
         TT_FATAL(bias_shape.rank() >= 1, "ozaki_matmul: bias rank must be >= 1");
@@ -630,12 +653,16 @@ void OzakiMatmulDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             residual.storage_type() == StorageType::DEVICE && residual.buffer() != nullptr,
             "ozaki_matmul: residual must be on device");
+        TT_FATAL(
+            residual.device() == input.device(),
+            "ozaki_matmul: residual tensor must reside on the same device as input_tensor");
         TT_FATAL(!residual.is_sharded(), "ozaki_matmul: sharded residual is not supported");
         TT_FATAL(
             residual.dtype() == DataType::FLOAT32,
             "ozaki_matmul: residual must be FLOAT32, got {}",
             residual.dtype());
         TT_FATAL(residual.layout() == Layout::TILE, "ozaki_matmul: residual must be TILE_LAYOUT");
+        validate_default_tile(residual, "residual_tensor");
 
         const auto output_spec = compute_output_specs(operation_attributes, tensor_args);
         TT_FATAL(
@@ -666,7 +693,7 @@ OzakiMatmulDeviceOperation::spec_return_value_t OzakiMatmulDeviceOperation::comp
     out_dims.push_back(
         resolve_logical_n(weight_shape, operation_attributes.inline_slice_b, operation_attributes.transpose_b));
 
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         ttnn::Shape(out_dims),
         tt::tt_metal::TensorLayout(
             DataType::FLOAT32,
