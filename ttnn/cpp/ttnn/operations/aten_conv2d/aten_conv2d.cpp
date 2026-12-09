@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -89,6 +91,46 @@ void check_device_tensor(const Tensor& t, std::string_view what) {
 
 std::array<uint32_t, 2> to_u32(const Pair& p) { return {static_cast<uint32_t>(p[0]), static_cast<uint32_t>(p[1])}; }
 
+constexpr std::string_view kSpace = " \t\n\r\f\v";
+
+// int(v.split("=", 1)[1]) of _win_fallback_forced(): surrounding whitespace, an optional sign and decimal digits with
+// single underscores between them; anything else is a ValueError. A negative or past-uint32 chunk matches no tap
+// split (the forced solve finds nothing and the normal plan runs, as in Python); 0 and -0 are the best chunk.
+uint32_t parse_forced_chunk(std::string_view text, const std::string& mode) {
+    const auto invalid = [&mode]() {
+        return std::invalid_argument(
+            fmt::format("TT_CONV2D_NHWC_WIN_FALLBACK='{}': expected sparse, chunk or chunk=N", mode));
+    };
+    const size_t first = text.find_first_not_of(kSpace);
+    if (first == std::string_view::npos) {
+        throw invalid();
+    }
+    text = text.substr(first, text.find_last_not_of(kSpace) - first + 1);
+    const bool negative = text.front() == '-';
+    if (negative || text.front() == '+') {
+        text.remove_prefix(1);
+    }
+    constexpr uint64_t kNoChunk = std::numeric_limits<uint32_t>::max();
+    constexpr uint64_t kDecimalBase = 10;
+    uint64_t value = 0;
+    bool after_digit = false;
+    for (const char c : text) {
+        if (c == '_' && after_digit) {
+            after_digit = false;
+            continue;
+        }
+        if (std::isdigit(static_cast<unsigned char>(c)) == 0) {
+            throw invalid();
+        }
+        value = std::min(value * kDecimalBase + static_cast<uint64_t>(c - '0'), kNoChunk);
+        after_digit = true;
+    }
+    if (!after_digit) {  // no digits, or a trailing underscore
+        throw invalid();
+    }
+    return static_cast<uint32_t>(negative && value != 0 ? kNoChunk : value);
+}
+
 // The plan's environment knobs, read per call (conv2d_nhwc_program_descriptor.plan_env): TT_CONV2D_FP32_SFPU and
 // TT_CONV2D_NHWC_WIN_FALLBACK.
 void read_plan_env(AtenConv2dParams& params) {
@@ -99,7 +141,6 @@ void read_plan_env(AtenConv2dParams& params) {
         return;
     }
     // _win_fallback_forced(): stripped and lower-cased; empty = unset; anything else but the three forms is an error.
-    constexpr std::string_view kSpace = " \t\n\r\f\v";
     const std::string_view raw(fallback);
     const size_t first = raw.find_first_not_of(kSpace);
     if (first == std::string_view::npos) {
@@ -116,7 +157,7 @@ void read_plan_env(AtenConv2dParams& params) {
         params.win_fallback = WinFallback::CHUNK;
     } else if (mode.starts_with(kChunkEq)) {
         params.win_fallback = WinFallback::CHUNK;
-        params.win_fallback_chunk = static_cast<uint32_t>(std::stoul(mode.substr(kChunkEq.size())));
+        params.win_fallback_chunk = parse_forced_chunk(std::string_view(mode).substr(kChunkEq.size()), mode);
     } else {
         throw std::invalid_argument(
             fmt::format("TT_CONV2D_NHWC_WIN_FALLBACK='{}': expected sparse, chunk or chunk=N", mode));
