@@ -27,15 +27,17 @@ holders() {  # read only: a process with a chip open (same account: by open file
   done
   return 0
 }
-chips() {  # read only, opens nothing: Blackhole PCI functions (vendor 1e52) and device nodes; the smaller count
-  local a b
+chips() {  # read only, opens nothing: Blackhole PCI functions (vendor 1e52), device nodes, and the chips whose
+  # firmware answers the driver (sysfs tt_fw_bundle_ver; "No data available" after a failed reset); the smallest count
+  local a b c=0 f
   a=$(grep -l 0x1e52 /sys/bus/pci/devices/*/vendor 2> /dev/null | wc -l); b=$(ls /dev/tenstorrent 2> /dev/null | grep -c '^[0-9]')
-  CH_PCI=$a; CH_DEV=$b; [ $a -le $b ] && echo $a || echo $b
+  for f in /sys/class/tenstorrent/tenstorrent*/tt_fw_bundle_ver; do [ -n "$(cat "$f" 2> /dev/null)" ] && c=$((c + 1)); done
+  CH_PCI=$a; CH_DEV=$b; CH_FW=$c; [ $b -lt $a ] && a=$b; [ $c -lt $a ] && a=$c; echo $a
 }
 if [ $MODE = chips ]; then
   n=$(chips); chips > /dev/null
   slow=$(for v in $(grep -l 0x1e52 /sys/bus/pci/devices/*/vendor); do d=${v%/vendor}; echo "$(cat $d/current_link_speed 2> /dev/null | cut -d' ' -f1)x$(cat $d/current_link_width 2> /dev/null)"; done | sort | uniq -c | tr -s ' ' | tr '\n' ';')
-  say "CHIPS $n of 32 (PCI $CH_PCI, device nodes $CH_DEV; links$slow), load $(cut -d' ' -f1 /proc/loadavg)"
+  say "CHIPS $n of 32 (PCI $CH_PCI, device nodes $CH_DEV, firmware answers on $CH_FW; links$slow), load $(cut -d' ' -f1 /proc/loadavg)"
   H=$(holders); echo "${H:-holders: none}" | head -n 8
   [ "$n" -ge 32 ] && exit 0 || exit 9
 fi

@@ -35,17 +35,28 @@ for i in $(seq 150); do
 done
 say "set-up markers: 7 of 7"
 
-# 1b. the first device step: a read-only chip count under the lock (it opens no chip). Under 32: no device job.
-for n in 1 2 3 4 5 6; do
+# 1b. the first device step: a read-only chip read under the lock (it opens no chip): PCI functions, device nodes and
+# the chips whose firmware answers the driver. Under 32: no device is opened. Quad repairs the box, never we: the
+# chain reads again every 2 minutes, reminds Quad once after T1594_REMIND_AT (epoch) and gives up after 5 hours.
+REMIND_AT=${T1594_REMIND_AT:-0}; W0=$(date +%s); last=
+while :; do
   $P/harness/bin/ttp lock --timeout 1500 $BOX -- $SSH $BOX $T/bin/job1594.sh chips > $D/chain/chips.log 2>&1; rc=$?
-  [ $rc = 75 ] || break
-  say "chips: the lock is busy (75), try $n"
+  line=$(grep -a CHIPS $D/chain/chips.log | tail -n 1 | cut -c1-220); key="$rc ${line%%, load*}"
+  [ "$key" = "$last" ] || say "chips rc=$rc: $line"
+  last=$key; now=$(date +%s)
+  [ $rc = 0 ] && break
+  if [ $rc = 9 ]; then
+    echo "CPU_ONLY yyz2-d26u08 at $(TZ=America/Toronto date '+%H:%M EST'): no device job, chip read rc=9: $line" > $D/ROWS.txt
+    if [ $REMIND_AT -gt 0 ] && [ $now -ge $REMIND_AT ] && [ ! -e $D/chain/reminded ] && [ -s $D/REMIND.txt ]; then
+      : > $D/chain/reminded
+      $P/harness/bin/ttp note --to Quad "$(cat $D/REMIND.txt) Our read at $(TZ=America/Toronto date '+%H:%M EST'): ${line#* EST } [Authored by AI]" > $D/chain/remind.log 2>&1
+      say "reminder to Quad: rc=$?"
+    fi
+  fi
+  [ $((now - W0)) -ge 18000 ] && { say "CHAIN_STOP chips: no device job after 5 h (last rc=$rc)"; exit 6; }
+  sleep 120
 done
-say "chips rc=$rc: $(grep -a CHIPS $D/chain/chips.log | tail -n 1 | cut -c1-220)"
-if [ $rc != 0 ]; then
-  echo "CPU_ONLY yyz2-d26u08: chip count rc=$rc: $(grep -a . $D/chain/chips.log | tail -n 1 | cut -c1-200)" > $D/ROWS.txt
-  say "CHAIN_STOP chips: no device job"; exit 6
-fi
+rm -f $D/ROWS.txt
 
 job() {  # job <tag> <label> [env file under tasks/]: 0 done, 7 stopped on time, 255 ssh lost, else failed
   local tag=$1 rc n=0; shift
