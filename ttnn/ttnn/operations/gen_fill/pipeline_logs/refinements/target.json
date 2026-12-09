@@ -1,0 +1,14 @@
+{
+  "dtype": [
+    "FLOAT32",
+    "INT32"
+  ],
+  "layout": [
+    "TILE",
+    "ROW_MAJOR"
+  ],
+  "alignment": [
+    "w_non_aligned",
+    "h_non_aligned"
+  ]
+}
