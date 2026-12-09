@@ -29,7 +29,7 @@
 
 #include <tt-logger/tt-logger.hpp>
 
-#include "profiler_paths.hpp"
+#include "impl/profiler/profiler_paths.hpp"
 
 #include "tt_metal/tools/profiler/tracy_debug_zones.hpp"
 
@@ -467,6 +467,7 @@ void harvest_zone_src_locations_from_dir(const std::string& out_dir) {
             harvest_zone_src_locations_from_ii(read_file_bytes(entry.path().string()));
         } catch (const std::exception&) {
             // Unreadable .ii: skip it. Profiler bookkeeping must never fail a build.
+            continue;
         }
     }
 }
