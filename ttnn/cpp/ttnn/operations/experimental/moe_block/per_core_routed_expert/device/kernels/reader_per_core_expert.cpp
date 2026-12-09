@@ -2,14 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Per-core routed experts, reader. Reads the routing (counts, local -> global expert ids, region offsets) and takes
-// units (an expert's row tiles, up to unit_tiles) from the work queue (work_queue.hpp) while the compute and writer
-// kernels have room, one unit page each for them. Per unit (local expert e, output rows first ... first + rows - 1):
-// the first gate / up block, the
-// unit's x rows (one tile-row of 32 rows per push; row r of the unit is x row x_row_index[first + r], or x row
-// first + r; each page of x holds x_page_rows rows), then the other gate / up blocks of the hidden slice. A gate / up
-// block is block_tiles hidden tiles: per k tile [gate h0, up h0, gate h1, up h1, ...], read from gate_proj / up_proj
-// ([E, d, H] or blocked [E, H / B, d, B]). The down blocks are the writer's.
+// Per-core routed experts, reader. Per unit taken from the work queue: the first gate / up block, the unit's x rows,
+// then the other gate / up blocks. A block is per k tile [gate h0, up h0, gate h1, up h1, ...]. The writer reads down.
 
 #include <cstdint>
 

@@ -2,20 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The routed experts' GLU activation on the SFPU, fp32 dest, binary (gate tile, up tile -> out tile). Self-contained:
-// include it from a compute kernel and call routed_expert_glu_init / routed_expert_glu_tile from the thread that runs
-// the SFPU (PACK or MATH).
-//
-// SWIGLU_OAI: (clamp(up, +-7) + 1) * g * sigmoid(1.702 g), g = clamp(gate, -50, 7); otherwise SiLU-GLU:
-// up * gate * sigmoid(gate), the sigmoid's argument clamped to [-50, 80] (below -50 the output is ~1e-20 instead of
-// ~0). The sigmoid's exp as 2^a with the scale folded into one multiply (a = g * -1.702 / ln2, or -gate / ln2), a
-// polynomial of degree EXP_DEG for 2^f on f = a - round(a) in [-1/2, 1/2], and the reciprocal of 1 + 2^a (finite and >=
-// 1 after the clamps) by NEWTON Newton steps from SFPARECIP's estimate, with no special cases. Max relative error of
-// the 2^f polynomial: 1.7e-7 (degree 5), 2.9e-6 (4), 1.0e-4 (3), 2.0e-3 (2); each term is 3 SFPU instructions per row,
-// each Newton step 2. EXP_DEG 5, NEWTON 2 is fp32-accurate (relative error ~3e-7, 46 instructions). The default, 3 and
-// 1 (38 instructions), rounds ~0.8 % of the bf16 outputs one ulp away from 5 / 2; in MAGI-2 it leaves the MoE layer
-// error and the pipeline's CLIP unchanged and cuts the routed experts' time ~5.6 % (degree 2 is no faster there and
-// moves ~14 % of the outputs).
+// The routed experts' GLU activation on the SFPU, fp32 dest (gate tile, up tile -> out tile), on the PACK or MATH
+// thread. SWIGLU_OAI: (clamp(up, +-7) + 1) * g * sigmoid(1.702 g), g = clamp(gate, -50, 7); otherwise SiLU-GLU with the
+// sigmoid's argument clamped to [-50, 80]. The clamps keep 1 + 2^a finite and >= 1, so its reciprocal needs no special
+// cases. EXP_DEG 5 / NEWTON 2 is fp32-accurate; the default 3 / 1 moves ~0.8 % of the bf16 outputs by one ulp.
 
 #pragma once
 

@@ -2,11 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The routed experts' GLU activation (routed_expert_glu.hpp) over fp32 (gate, up) tile pairs, run as the expert kernel
-// runs it: the pair in fp32 dest, the SFPU on the pack thread, the result packed to bf16. compile args: num_tiles,
-// reps (the activation runs reps times per tile into dest tile 2, for timing; the result is the same).
-// Defines GLU_EXP_DEG / GLU_NEWTON (test only) pick the variant; without them, the header's default, as the expert
-// kernel runs it.
+// routed_expert_glu.hpp over fp32 (gate, up) tile pairs as the expert kernel runs it. reps: extra activation calls per
+// tile into dest tile 2, for timing. GLU_EXP_DEG / GLU_NEWTON pick a variant; without them, the header's default.
 
 #include <cstdint>
 

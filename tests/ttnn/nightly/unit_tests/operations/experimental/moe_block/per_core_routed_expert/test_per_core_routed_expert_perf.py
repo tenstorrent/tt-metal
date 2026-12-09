@@ -2,15 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device time of per_core_routed_expert_moe against unified_routed_expert_moe on the same rows, one chip.
+"""Device time of per_core_routed_expert_moe against unified_routed_expert_moe on the same rows, one chip."""
 
-Shapes: many small experts, the case the per-core path is for: 96 local experts (3 groups of 32, each group's tokens
-routed top-6 over 256 experts, of which the chip holds 32), d 256, hidden 1280, 14848 tokens per group, Zipf-skewed
-or uniform expert popularity. Time per call: calls captured in a trace and replayed (no host dispatch in the time).
-unified_routed_expert_moe runs at LoFi (its only setting), per_core_routed_expert_moe at HiFi2 and at LoFi, with
-blocked gate / up weights (and at HiFi2 with [E, d, H] ones).
-"""
-
+import os
 import time
 
 import pytest
@@ -67,7 +61,6 @@ def traced_ms(mesh_device, fn, reps=4):
 
 
 def setup(mesh_device, zipf, seed=3):
-    """Device tensors of one routing and weight set, and the per-expert counts."""
     gen = torch.Generator().manual_seed(seed)
     row_index, counts = routing(zipf, gen)
     n = TOKENS_PER_GROUP
@@ -141,6 +134,7 @@ def unified_call(t):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
 @pytest.mark.parametrize("zipf", [1.2, 0.0], ids=["zipf1.2", "uniform"])
 @pytest.mark.parametrize("mesh_device, device_params", TRACE_PARAMS, indirect=["mesh_device", "device_params"])
 def test_per_core_routed_expert_perf(mesh_device, device_params, zipf):

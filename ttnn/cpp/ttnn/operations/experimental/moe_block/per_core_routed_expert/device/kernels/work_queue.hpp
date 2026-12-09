@@ -2,16 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The routed rows' work queue. Expert e's t_e row tiles are cut into units of at most unit_tiles row tiles (full
-// units, then the remainder). The units are dealt in one order, largest first: all full units (in expert order), then
-// the remainders from unit_tiles - 1 row tiles down to 1. One core (the dealer) computes no units; it hands the next
-// unit's index to each core that asks, so the cores finish within about one small unit of each other whatever their
-// speed, and every row is computed exactly as on any other core.
-//
-// Only plain NoC writes: a core's request is a 16-byte record [seq, its NoC x | y << 16] written into its slot on the
-// dealer; the dealer's reply is [seq, unit index] written into the core's box. No NoC atomic: on Blackhole a
-// fetch-and-add's returned value was sometimes never written to L1 although its response had arrived (the reader then
-// waited forever; seen 2 hangs in 2 x 14 layer runs, triage: one core per hung device waiting for the value).
+// The routed rows' work queue: units of at most unit_tiles row tiles, dealt largest first by one dealer core that
+// computes none. A request is a 16-byte record [seq, NoC x | y << 16] in the core's slot on the dealer; the reply is
+// [seq, unit index] in the core's box. Plain NoC writes only: on Blackhole a NoC fetch-and-add's returned value was
+// sometimes never written to L1, which hung the reader.
 
 #pragma once
 

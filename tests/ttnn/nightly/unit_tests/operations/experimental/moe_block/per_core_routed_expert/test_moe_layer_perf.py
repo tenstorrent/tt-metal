@@ -2,14 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Time of a whole multi-head routed MoE layer on a 4x8 Blackhole Galaxy, built from the per-core MoE op family.
-
-Mesh: heads over axis 0 (3 heads of 256 experts per device), token rows over axis 1 (a ring of 8; each device holds
-32 experts per head and, for ring balancing, its predecessor's 32). Per call every device routes its own rows,
-all-gathers the rows and the routing over the ring, builds the routing index, runs its experts, combines each row's
-routed outputs and reduce-scatters the result over the ring. Times: the whole layer and each stage, traced (no host
-dispatch in the time). Variants run in one process, and their outputs are compared with the first one's.
-"""
+"""Time of a multi-head routed MoE layer on a 4x8 Blackhole Galaxy, whole and per stage, traced."""
 
 import os
 import time
@@ -49,8 +42,6 @@ def traced_ms(mesh_device, fn, reps=3, runs=5):
 
 
 class Layer:
-    """Device inputs and weights of one layer (random, seeded); `rows` token rows per device."""
-
     def __init__(self, mesh_device, rows, seed=7):
         self.mesh = mesh_device
         self.ring = mesh_device.shape[RING_AXIS]
@@ -116,8 +107,6 @@ class Layer:
             packer_l1_acc=True,
         )
 
-    # ---- stages of the baseline layer
-
     def route(self, x):
         return ops.moe_router(
             ttnn.reshape(x, [HEADS_PER_DEVICE, self.rows, D]), self.gate, self.bias, TOP_K, route_scale=ROUTE_SCALE
@@ -127,8 +116,7 @@ class Layer:
         return self.ccl.all_gather(x, dim=2, mesh_axis=RING_AXIS, use_hyperparams=True)
 
     def gather_routing(self, t):
-        """[H, rows, k] row-major -> [H * n, k] in ring order (gathered as pages of 16 rows: the gather needs
-        DRAM-aligned pages)."""
+        """[H, rows, k] -> [H * n, k] in ring order, gathered as 16-row pages (the gather needs DRAM-aligned pages)."""
         t = ttnn.reshape(t, [1, HEADS_PER_DEVICE, self.rows // 16, 16 * TOP_K])
         t = self.ccl.all_gather(t, dim=2, mesh_axis=RING_AXIS, use_hyperparams=True)
         return ttnn.reshape(t, [HEADS_PER_DEVICE * self.n, TOP_K])
@@ -162,7 +150,6 @@ class Layer:
         return ops.moe_routed_combine([y], index[3], w_all, dtype=ttnn.bfloat16)
 
     def reduce_scatter(self, combined, **kwargs):
-        """The reduce-scatter as MAGI-2 calls it (ttnn.reduce_scatter)."""
         return ttnn.reduce_scatter(
             ttnn.reshape(combined, [1, HEADS_PER_DEVICE, self.n, D]),
             2,
@@ -174,8 +161,6 @@ class Layer:
         )
 
     def router_gather_rows(self, x, rows, num_workers_per_link=None):
-        """The packed router while `rows` (a part of the packed x) is all-gathered over the ring (one program for the
-        router scores and the all-gather)."""
         hyper = self.ccl.get_ag_hyperparams(rows.shape)
         if num_workers_per_link is not None:
             hyper["num_workers_per_link"] = num_workers_per_link
@@ -194,8 +179,8 @@ class Layer:
             route_scale=ROUTE_SCALE,
             **hyper,
         )
+
     def combine_reduce_scatter(self, y, index, w_all, sems=None, **kwargs):
-        """The combine and the reduce-scatter in one program (a batch per head), on the op's own semaphores."""
         sems, barrier = sems or (self.fused_sems, self.fused_barrier)
         out = ops.moe_routed_combine_reduce_scatter(
             [y],
@@ -213,7 +198,6 @@ class Layer:
         return ttnn.reshape(out, [1, HEADS_PER_DEVICE, self.n // self.ring, D])
 
     def index_gather_rows(self, ids_all, x):
-        """The routing index while x is all-gathered over the ring (one program)."""
         *index, x_all = ops.moe_routing_index_all_gather(
             ids_all,
             self.table,
@@ -257,9 +241,7 @@ class Layer:
         return self.reduce_scatter(self.combine(y, index, w_all))
 
     def layer_split_front(self, x, split=1, num_workers_per_link=2, fuse_back=False):
-        """The "all" layer with x's all-gather split by heads: heads [0, split) travel during the router scores
-        (moe_router_packed_all_gather), heads [split, H) during the routing index (moe_routing_index_all_gather);
-        the experts read the two gathered parts. split 0 or H: the "all" layer."""
+        """x's all-gather split by heads: [0, split) with the router scores, the rest with the routing index."""
         if split in (0, HEADS_PER_DEVICE):
             return self.layer(x, pack_x=True, pack_routing=True, overlap=True, fuse_back=fuse_back)
         x_first, x_rest = ops.moe_pack_rows_split(x, split)
@@ -272,7 +254,6 @@ class Layer:
         return self.reduce_scatter(self.combine(y, index, routing_all))
 
     def stage_times(self):
-        """Each baseline stage alone, traced, on the outputs of the stages before it."""
         x = self.x
         weights, ids = self.route(x)
         x_all = self.gather_rows(x)
@@ -298,7 +279,6 @@ class Layer:
         return times
 
     def opt_stage_times(self):
-        """The stages the optimised layer changes, each alone, traced."""
         x = self.x
         x_packed = ops.moe_pack_rows(x)
         x3 = ttnn.reshape(x, [HEADS_PER_DEVICE, self.rows, D])
@@ -333,7 +313,6 @@ class Layer:
         return times
 
     def split_stage_times(self, split=1, num_workers_per_link=None):
-        """The split front's stages, each alone, traced."""
         x = self.x
         x_first, x_rest = ops.moe_pack_rows_split(x, split)
         routing, x_first_all = self.router_gather_rows(x, x_first, num_workers_per_link)
@@ -380,7 +359,12 @@ VARIANTS = {
     "split_fuse": lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
 }
 # the split stages timed with each split variant: (split, num_workers_per_link)
-SPLIT_STAGES = {"split_front": (1, 2), "split_front_w3": (1, None), "split_front2": (2, None), "split_front2_w2": (2, 2)}
+SPLIT_STAGES = {
+    "split_front": (1, 2),
+    "split_front_w3": (1, None),
+    "split_front2": (2, None),
+    "split_front2_w2": (2, 2),
+}
 
 
 def pcc_rmse(got, want):
@@ -390,6 +374,7 @@ def pcc_rmse(got, want):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
 @pytest.mark.parametrize(
     "variants",
     [
@@ -451,9 +436,6 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
 )
 @pytest.mark.timeout(900)
 def test_moe_split_front(mesh_device, device_params):
-    """The split front's ops: moe_router_packed_all_gather's routing is moe_router_packed's and its gathered rows the
-    all-gather's; moe_pack_rows_split's parts are moe_pack_rows's heads; the layer with x's all-gather split at every
-    head (and with fewer all-gather workers) is the "all" layer bit for bit."""
     layer = Layer(mesh_device, 1024)
     x = layer.x
 
@@ -478,6 +460,8 @@ def test_moe_split_front(mesh_device, device_params):
         for workers in (None, 2):
             out = layer.to_host(layer.layer_split_front(x, split, workers)).float()
             assert torch.equal(out, ref), f"layer, split {split}, {workers} workers a link"
+
+
 @pytest.mark.parametrize("workers", [None, 3], ids=["workers_default", "workers3"])
 @pytest.mark.parametrize("rows", [512, 7264], ids=["rows512", "rows7264"])
 @pytest.mark.parametrize(
@@ -487,10 +471,7 @@ def test_moe_split_front(mesh_device, device_params):
 )
 @pytest.mark.timeout(900)
 def test_moe_combine_reduce_scatter(mesh_device, device_params, rows, workers):
-    """moe_routed_combine_reduce_scatter (a batch per head) against moe_routed_combine, then ttnn.reduce_scatter, on
-    the layer's routed rows: bit for bit on every head and ring position. Each fused call runs straight after the
-    experts (inputs freed, as the model calls it), several calls back to back with no host sync, then the same inside
-    a trace. MOE_FUSED_SHARED_SEMS=1 also runs it on CCLManager's shared semaphores (diagnostic, not asserted)."""
+    """Fused combine + reduce-scatter matches the unfused ops bit for bit, eager and traced."""
     layer = Layer(mesh_device, rows)
     kwargs = {} if workers is None else {"num_workers_per_link": workers}
     x3 = ttnn.reshape(layer.x, [HEADS_PER_DEVICE, rows, D])

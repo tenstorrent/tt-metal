@@ -2,14 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The routed experts' SwiGLU-OAI activation (moe_block/per_core_routed_expert/device/kernels/routed_expert_glu.hpp) on
-device over fp32 (gate, up) pairs, as the expert kernel runs it (fp32 dest, SFPU on the pack thread, bf16 out): for
-each (2^f polynomial degree, Newton steps) variant, its bf16 outputs against the fp32-accurate variant (5, 2) and
-against the exact value, and its SFPU time per tile (logged; the variant is a test-only define). Asserted for the
-header's default (the expert kernel's, "default" below, degree 3 / 1 Newton step): its outputs equal the (3, 1)
-variant's, at most one bf16 ulp from (5, 2) in at most 2 % of the values (0.8 % measured).
-"""
+"""routed_expert_glu.hpp's SwiGLU-OAI variants on device against the fp32-accurate variant and the exact value."""
 
+import os
 import time
 
 import pytest
@@ -125,6 +120,7 @@ def timed(device, call, n=5):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole SFPU kernel")
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Sweep - skip on CI")
 def test_routed_expert_glu_sweep(device):
     gate, up = sweep_inputs(SWEEP_TILES)
     ex = exact(gate, up)

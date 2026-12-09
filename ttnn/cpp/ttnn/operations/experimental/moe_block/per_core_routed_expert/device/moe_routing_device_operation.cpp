@@ -134,8 +134,6 @@ TensorSpec tiles_spec(const ttnn::Shape& shape, DataType dtype) {
 
 }  // namespace
 
-// ---- router scores
-
 void MoeRouterScoresDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t&, const tensor_args_t& t) {
     validate_device("x", t.x);
@@ -276,8 +274,6 @@ ProgramDescriptor router_scores_descriptor(
     desc.kernels.push_back(std::move(compute));
     return desc;
 }
-
-// ---- router top-k
 
 void MoeRouterTopkDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& op, const tensor_args_t& t) {
@@ -438,8 +434,6 @@ ProgramDescriptor MoeRouterTopkDeviceOperation::create_descriptor(
     desc.kernels.push_back(std::move(compute));
     return desc;
 }
-
-// ---- routing index
 
 namespace {
 
@@ -671,8 +665,6 @@ ProgramDescriptor routing_index_descriptor(
     return desc;
 }
 
-// ---- combine
-
 void MoeRoutedCombineDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& op, const tensor_args_t& t) {
     TT_FATAL(
@@ -886,8 +878,6 @@ ProgramDescriptor routed_combine_descriptor(
     desc.kernels.push_back(std::move(compute));
     return desc;
 }
-
-// ---- row packing
 
 void MoePackRowsDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& op, const tensor_args_t& t) {
