@@ -14,3 +14,12 @@
 
 ## Next step
 Write run1586.sh + drive copy + chain; plan: job A/B = tree 48f9 HF / LX, C/D = tip HF / LX, E = switch HF->Flash->HF.
+
+## 00:22 EST 12-09 (after compaction 5)
+- Step 1 done: /home/smarton/fasth3/private/h3-warm-seconds/TABLE.txt (old rows). Console row still to append (16-17 s).
+- Gate tt-project/harness/bin/fasth3-blx04-turn absent at 00:22 EST: nothing submitted.
+- Job script model: t1581/run1581.sh label `served*` already does h... and l... tokens (one process per adapter) with
+  build worktrees/t1442-build + tree copy /home/smarton/fasth3/data/t1581/tree-<sha12> (mktree1581.sh), driver
+  drive_flash1581.py; switch tokens swaph/swapf are in t1584/drive_flash1584.py.
+- Next: check t1442 build matches 48f9f6a47a13 and 632e733c6260 (git diff --quiet $BUILD <sha> -- ttnn tt_metal),
+  write t1586/{run1586.sh,mktree,drive1586.py,blx04-submit.sh,chain1586.sh}, lint, commit, wait for the gate.
