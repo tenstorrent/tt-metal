@@ -10,6 +10,10 @@ combine, MoE head); the Python `MoEBlock` (models/demos/deepseek_v3_d_p/tt/moe_b
   DRAM tables, one program for the mesh, and the cache-hit writer that rewrites every address each call).
 - `moe_head/`, `sparse_dispatch_2d/`, `flat_routed_expert/`, `routed_experts_combine/`, `moe_tail/`: one device op
   each (one program a chip); each has its own README.
+- `per_core_routed_expert/`: the per-core MoE ops for many small experts - `per_core_routed_expert_moe` (each core
+  runs whole experts, dealt on device from the counts), and the router (`moe_router`, `moe_router_packed`: exact fp32
+  logits), row packing (`moe_pack_rows`), routing index (`moe_routing_index`, `..._all_gather`) and combine
+  (`moe_routed_combine`) around them; also bound under their earlier names, `ttnn.experimental.deepseek_prefill.*`.
 - `block/`: `moe_block_arena_spec`, the block's one L1 arena a call (the MoE head runs in it, then the routed
   experts + combine; both take `arena=`).
 
