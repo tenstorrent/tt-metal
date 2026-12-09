@@ -32,17 +32,18 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_distribution_spec.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_command_queue.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
@@ -534,42 +535,72 @@ struct SelectorLocation {
 // page names its core's virtual coordinates. The address is mesh-uniform. One page serves every device, so
 // the devices must agree on the endpoint, which is resolved per device because DRAM harvesting may move it;
 // bank 0 is the same on every device.
+//
+// A NONZERO_MASK selector holds one word per group; an INDEX_LIST selector holds one per group id it lists, in
+// order, and may also be a TILE row no wider than a tile face, whose ids then sit in face 0's first row at the
+// same offsets a ROW_MAJOR stick has. `num_words` is how many words the kernel reads: the weight's group count
+// for a mask, the list length for a list.
 SelectorLocation resolve_group_selector(
     const MeshDevice& mesh_device,
     const std::vector<IDevice*>& devices,
-    const MeshTensor& mask,
-    uint32_t num_groups,
+    const experimental::TensorPrefetcherGroupSelector& selector,
+    uint32_t num_words,
     uint32_t tensor_idx) {
-    TT_FATAL(
-        num_groups <= kTensorPrefetcherSelectorMaxEntries,
-        "Tensor prefetcher input {}: a group selector reads one mask word per group into a {}-entry scratch, but the "
-        "weight has {} groups",
-        tensor_idx,
-        kTensorPrefetcherSelectorMaxEntries,
-        num_groups);
+    const MeshTensor& mask = selector.mask.get();
+    const bool index_list = selector.mode == experimental::TensorPrefetcherGroupSelectorMode::IndexList;
+    const std::string_view word_kind = index_list ? "listed group id" : "group";
     TT_FATAL(
         &mask.device() == &mesh_device,
-        "Tensor prefetcher input {}: the group selector mask must live on the prefetcher's mesh device",
+        "Tensor prefetcher input {}: the group selector must live on the prefetcher's mesh device",
         tensor_idx);
-    TT_FATAL(
-        mask.layout() == Layout::ROW_MAJOR,
-        "Tensor prefetcher input {}: the group selector mask must be ROW_MAJOR, got {}",
-        tensor_idx,
-        mask.layout());
-    TT_FATAL(
-        mask.dtype() == DataType::BFLOAT16 || mask.dtype() == DataType::UINT16,
-        "Tensor prefetcher input {}: the group selector mask holds one 16-bit word per group, so it must be BFLOAT16 "
-        "or UINT16, got {}",
-        tensor_idx,
-        mask.dtype());
     const auto& mask_shape = mask.logical_shape();
     TT_FATAL(
-        mask.logical_volume() == mask_shape[-1] && mask_shape[-1] == num_groups,
-        "Tensor prefetcher input {}: the group selector mask must be a single row of one entry per group ({}), got "
-        "shape {}",
+        mask.logical_volume() == mask_shape[-1] && mask_shape[-1] == num_words,
+        "Tensor prefetcher input {}: the group selector must be a single row of one entry per {} ({}), every dim but "
+        "the last 1, got shape {}",
         tensor_idx,
-        num_groups,
+        word_kind,
+        num_words,
         mask_shape);
+    TT_FATAL(
+        num_words >= 1 && num_words <= kTensorPrefetcherSelectorMaxEntries,
+        "Tensor prefetcher input {}: the kernel reads one group selector word per {} into a {}-entry scratch, so it "
+        "takes 1 to {} of them, got {}",
+        tensor_idx,
+        word_kind,
+        kTensorPrefetcherSelectorMaxEntries,
+        kTensorPrefetcherSelectorMaxEntries,
+        num_words);
+    TT_FATAL(
+        mask.dtype() == DataType::UINT16 || (!index_list && mask.dtype() == DataType::BFLOAT16),
+        "Tensor prefetcher input {}: the group selector holds 16-bit words: UINT16 ids for an index list, BFLOAT16 or "
+        "UINT16 for a mask; got {}",
+        tensor_idx,
+        mask.dtype());
+    const bool tile_list = index_list && mask.layout() == Layout::TILE;
+    TT_FATAL(
+        mask.layout() == Layout::ROW_MAJOR || tile_list,
+        "Tensor prefetcher input {}: the group selector must be ROW_MAJOR (an index list may also be TILE), got {}",
+        tensor_idx,
+        mask.layout());
+    if (tile_list) {
+        const Tile& tile = mask.tensor_spec().tile();
+        // Transposed within its faces, a tile stores face 0's first row down its first column, face height words
+        // apart, so the ids are no longer at a stick's offsets.
+        TT_FATAL(
+            !tile.get_transpose_within_face(),
+            "Tensor prefetcher input {}: a TILE index-list group selector must not transpose within its faces, which "
+            "would spread its ids a face height apart; use an untransposed tile or ROW_MAJOR",
+            tensor_idx);
+        const uint32_t face_width = tile.get_face_shape()[1];
+        TT_FATAL(
+            num_words <= face_width,
+            "Tensor prefetcher input {}: a TILE index-list group selector keeps its ids in the first row of tile face "
+            "0, so it holds at most {} ids, got {}; untilize it to name more",
+            tensor_idx,
+            face_width,
+            num_words);
+    }
 
     const MemoryConfig& memory_config = mask.memory_config();
     auto& cluster = mesh_device.impl().metal_env().get_cluster();
@@ -589,12 +620,19 @@ SelectorLocation resolve_group_selector(
                                      .get_preferred_worker_core_for_dram_view(static_cast<int>(channel), /*noc=*/0);
             here.noc_xy = pack_virtual_xy(xy);
             here.addr = static_cast<uint32_t>(mask.mesh_buffer().get_reference_buffer()->page_address(0, 0));
+        } else if (memory_config.buffer_type() == BufferType::L1 && !memory_config.is_sharded()) {
+            // Page 0 of an interleaved buffer sits in bank 0, here the L1 bank of one worker core.
+            const Buffer* reference = mask.mesh_buffer().get_reference_buffer();
+            const CoreCoord xy =
+                device->worker_core_from_logical_core(reference->allocator()->get_logical_core_from_bank_id(0));
+            here.noc_xy = pack_virtual_xy(xy);
+            here.addr = static_cast<uint32_t>(reference->page_address(0, 0));
         } else {
             TT_FATAL(
                 memory_config.buffer_type() == BufferType::L1 && mask.shard_spec().has_value() &&
                     mask.shard_spec()->grid.num_cores() == 1,
-                "Tensor prefetcher input {}: the group selector mask must be DRAM interleaved or sharded onto a single "
-                "L1 core, got {}",
+                "Tensor prefetcher input {}: the group selector must be DRAM interleaved, L1 interleaved or sharded "
+                "onto a single L1 core, got {}",
                 tensor_idx,
                 memory_config);
             const CoreCoord xy =
@@ -960,8 +998,9 @@ void TensorPrefetcherManager::start(const experimental::TensorPrefetcherConfig& 
     const auto& hal = mesh_device_->impl().metal_env().get_hal();
     TT_FATAL(
         mesh_device_->impl().dram_sender_placement().has_value(),
-        "Tensor prefetcher requires programmable DRAM cores, which auto-enable on Blackhole with firmware "
-        ">= 19.12.0.0, or fast dispatch on a dispatch engine serving one command queue");
+        "Tensor prefetcher requires programmable DRAM cores, which are off ({}), or fast dispatch on a dispatch "
+        "engine serving one command queue",
+        mesh_device_->impl().metal_env().get_dram_cores_off_reason());
 
     // Populate devices_ before resolving sender slots: enumerate_dram_senders checks the slots
     // against every device's DRAM topology. Build the coord->index map at the same time so
@@ -1325,9 +1364,18 @@ std::vector<std::vector<std::vector<uint8_t>>> TensorPrefetcherManager::serializ
                 "Tensor prefetcher input {} has a group selector but is not a grouped weight: give it a "
                 "receiver-contiguous NdShardSpec shard of (num_groups, K, N / ring_size)",
                 tensor_idx);
-            entry.selector_mode = TENSOR_PREFETCHER_SELECTOR_NONZERO_MASK;
-            entry.selector = resolve_group_selector(
-                *mesh_device_, devices_, input.group_selector->mask.get(), entry.num_groups, tensor_idx);
+            const bool index_list =
+                input.group_selector->mode == experimental::TensorPrefetcherGroupSelectorMode::IndexList;
+            entry.selector_mode =
+                index_list ? TENSOR_PREFETCHER_SELECTOR_INDEX_LIST : TENSOR_PREFETCHER_SELECTOR_NONZERO_MASK;
+            // For a list, num_groups becomes the list length: the kernel reads that many ids and bounds each one by
+            // the layout (index_list_group_in_range).
+            const uint32_t num_words = index_list
+                                           ? static_cast<uint32_t>(input.group_selector->mask.get().logical_shape()[-1])
+                                           : entry.num_groups;
+            entry.selector =
+                resolve_group_selector(*mesh_device_, devices_, *input.group_selector, num_words, tensor_idx);
+            entry.num_groups = static_cast<uint16_t>(num_words);
         }
         plan->entries.push_back(entry);
     }
@@ -1614,10 +1662,10 @@ void TensorPrefetcherManager::capture(
     const std::vector<experimental::TensorPrefetcherInput>& tensors) {
     const RequestTarget target = target_for(prefetcher_pipes);
     auto lock = lock_api_function_();
-    TT_FATAL(active_, "CommandListBuilder::add_tensor_prefetcher_request called before StartTensorPrefetcher");
+    TT_FATAL(active_, "AddTensorPrefetcherRequest called before StartTensorPrefetcher");
     TT_FATAL(
         captured.requests.empty() || captured.run_id == run_id_,
-        "CommandListBuilder::add_tensor_prefetcher_request: the builder holds requests from a Tensor prefetcher that "
+        "AddTensorPrefetcherRequest: the builder holds requests from a Tensor prefetcher that "
         "has since been stopped. Call clear() on the builder after StopTensorPrefetcher.");
     std::vector<std::shared_ptr<const Request>> requests = build_requests(target, device_subset, tensors);
     captured.run_id = run_id_;
@@ -2075,14 +2123,17 @@ bool IsTensorPrefetcherSupported(const distributed::MeshDevice& mesh_device) {
 }
 
 void StartTensorPrefetcher(distributed::MeshDevice& mesh_device, const TensorPrefetcherConfig& config) {
+    const std::string& dram_cores_off_reason = mesh_device.impl().metal_env().get_dram_cores_off_reason();
     TT_FATAL(
         IsTensorPrefetcherSupported(mesh_device),
         "Tensor prefetcher is not supported on this mesh device. Either it cannot run DRAM-sender endpoints "
-        "(that takes Blackhole with firmware >= 19.12.0.0, or Quasar fast dispatch with one command queue), or "
-        "the streaming profiler "
+        "(that takes Blackhole with firmware >= 19.12.0.0 and TT_METAL_DRAM_KERNEL_SEATS unset, or Quasar fast "
+        "dispatch with one command queue), or the streaming profiler "
         "is enabled (TT_METAL_STREAMING_PROFILER=1) and holds the DRISCs the prefetcher needs. Unset "
         "TT_METAL_STREAMING_PROFILER to use the prefetcher, or call IsTensorPrefetcherSupported() first to "
-        "skip the prefetcher path.");
+        "skip the prefetcher path.{}",
+        dram_cores_off_reason.empty() ? std::string()
+                                      : fmt::format(" DRAM programmable cores are off: {}.", dram_cores_off_reason));
     auto& manager = mesh_device.impl().tensor_prefetcher(&mesh_device);
     manager.start(config);
 }
