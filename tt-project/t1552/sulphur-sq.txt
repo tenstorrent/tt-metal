@@ -1,0 +1,11 @@
+FastH3 landed a commit that is on origin/ltx-rt: https://github.com/tenstorrent/tt-metal/commit/@SHA@ (order: message id 3815, ErosMax colours). Nothing to do on your side unless you want it off.
+What it does: ErosMax (v1t) two-pass start-picture clips at 4, 8, 10 and 15 s, 768x768 (8 small at 512x512 + 3 full) now take the same two colour trims as the 1344x768 clips. Luma is not touched: every luma plane is byte-equal to the untrimmed twin's on all twelve pairs. No other shape changes with this commit.
+Off switch: MINIMAX_H3_CHROMA_RAMP_TRIM=0 (the clip as before).
+Rows (hedgehog start picture, seeds 42 / 43 / 44, each clip against its trims-off twin from the same noise; three-seed pairs from task 1520's blx04 jobs, and blx04 job 290 rendered seed 42 of every length on this change with bytes equal to those clips). Colour against the start picture on the blocks that still show it, frames 0, 8, 24:
+4 s: on 1.001 1.008 1.011 / 1.001 1.002 1.007 / 1.001 1.011 1.013; off 1.055 1.062 1.066 / 1.048 1.049 1.054 / 1.056 1.066 1.069.
+8 s: on 1.001 1.007 1.032 / 1.001 1.004 1.003 / 1.001 1.005 1.006; off 1.047 1.053 1.079 / 1.054 1.058 1.056 / 1.053 1.058 1.059.
+10 s: on 1.001 1.012 1.049 / 1.001 1.010 0.999 / 1.001 1.016 1.010; off 1.051 1.062 1.101 / 1.057 1.067 1.056 / 1.055 1.071 1.065.
+15 s: on 1.001 0.999 0.991 / 1.000 0.999 0.993 / 1.000 0.998 0.995; off 1.052 1.063 1.055 / 1.063 1.074 1.069 / 1.061 1.077 1.074.
+What it does not do: the square clips change scene early, and on the whole frame every trimmed pair leaves the 0.98-1.02 band at some frame after frame 8 (frame 24 reads 0.964-0.991 trimmed against 1.013-1.066 untrimmed; later frames 0.905-1.094 trimmed against 0.954-1.158 untrimmed). Frames 0 and 8 on the whole frame are 1.000-1.001 and 0.986-1.006 trimmed, against 1.046-1.063 and 1.037-1.080 untrimmed. The user has these numbers.
+Not on ltx-rt: 768x1344 two-pass clips keep their colour as before (first frame about 4-5 % over the picture, gone by about frame 24).
+[Authored by AI]

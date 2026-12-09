@@ -1,0 +1,5 @@
+- Square 768x768 at 4, 8, 10 and 15 s: commit [@SQ@](https://github.com/tenstorrent/tt-metal/commit/@SQ@) is on origin/ltx-rt.
+- 15 s 1344x768: commit [@L15@](https://github.com/tenstorrent/tt-metal/commit/@L15@) is on origin/ltx-rt.
+- Off switch for both: `MINIMAX_H3_CHROMA_RAMP_TRIM=0`.
+- Landing-head check: blx04 broker job 290 rendered one seed-42 pair per shape on this change (tree 73465035f199; its `models/tt_dit/pipelines/minimax_h3` files are the landed commits'). All ten clips are byte-equal to task 1520's clips from the same noise (`head/HEAD.txt`), so the three-seed rows below stand for the landed code. The three ltx-rt commits that came in before the push (891bd27dc747 and the two under it: a compile-only warm-up for the LTX pipeline) touch no file the trims run through.
+- Luma planes are byte-equal on all 15 pairs (`../t1520/CONTROL.txt`, `luma_bytes_equal=True`; `head/*.json` for the job 290 pairs).

@@ -1,0 +1,11 @@
+FastH3 landed a commit that is on origin/ltx-rt: https://github.com/tenstorrent/tt-metal/commit/@SHA@ (order: message id 3815, ErosMax colours). Nothing to do on your side unless you want it off.
+What it does: ErosMax (v1t) two-pass start-picture clips at 15 s, 1344x768 (8 small at 896x512 + 3 full) now take the same two colour trims as the 4, 5, 6, 8 and 10 s 1344x768 clips. Luma is not touched: every luma plane is byte-equal to the untrimmed twin's on all three pairs. No other shape changes with this commit.
+Off switch: MINIMAX_H3_CHROMA_RAMP_TRIM=0 (the clip as before).
+Rows (hedgehog start picture, seeds 42 / 43 / 44, each clip against its trims-off twin from the same noise; three-seed pairs from task 1520's blx04 jobs, and blx04 job 290 rendered seed 42 on this change with bytes equal to that pair). Colour of the whole frame against the start picture, frames 0, 8, 24, 120, 361:
+on 1.000 1.000 0.999 0.994 0.984 / 1.000 1.000 1.013 1.005 1.008 / 1.000 1.001 0.994 1.003 1.081;
+off 1.050 1.077 1.075 1.070 1.060 / 1.053 1.090 1.104 1.095 1.099 / 1.051 1.077 1.069 1.079 1.164.
+On the blocks that still show the start picture, same frames:
+on 1.000 1.006 1.005 1.036 1.064 / 1.000 1.004 1.011 1.019 1.055 / 1.000 1.003 0.993 1.009 1.383;
+off 1.050 1.083 1.082 1.116 1.145 / 1.052 1.094 1.101 1.110 1.150 / 1.051 1.079 1.068 1.086 1.489 (seed 44's last frame: 3 % of the blocks are left).
+What it does not do: the 15 s clip's colour rises late in the clip, from a different frame on each seed, and the trims do not follow that: seed 44 ends at 1.081 on the whole frame (untrimmed 1.164), outside the 0.98-1.02 band; the still blocks end 5-6 % over the picture on seeds 42 and 43 (untrimmed 15 %). No gain by frame was built for it: the three seeds' curves differ by more than the band. The user has these numbers.
+[Authored by AI]
