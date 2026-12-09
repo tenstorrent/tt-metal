@@ -3,11 +3,14 @@
 
 #include "aten_pool_nanobind.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -25,6 +28,127 @@
 namespace ttnn::operations::aten_pool {
 
 namespace {
+
+// kernel_size, stride, padding, dilation and output_size as the call gave them: a sequence of ints, or None.
+// The Python op's _int_seq refused a bool element (bool is an int subclass, so _is_int excludes it), while nanobind's
+// int64 caster takes one in its converting pass through PyNumber_Long; this type's caster refuses it.
+struct IntListArg {
+    std::optional<std::vector<int64_t>> ints;
+};
+
+// divisor_override as the call gave it: an int, or None; a bool refused as above.
+struct IntArg {
+    std::optional<int64_t> integer;
+};
+
+}  // namespace
+
+}  // namespace ttnn::operations::aten_pool
+
+namespace nanobind::detail {
+
+// nanobind's list caster (stl/detail/nb_list.h) with int64 entries, taking None as absent and refusing a bool entry.
+// Like the Python op's _int_seq, it takes a list or a tuple only (nanobind's caster takes any sequence: a range, an
+// array). A refused value fails the overload, so a call with one raises TypeError, as nanobind does for a float entry.
+template <>
+struct type_caster<ttnn::operations::aten_pool::IntListArg> {
+    NB_TYPE_CASTER(
+        ttnn::operations::aten_pool::IntListArg,
+        io_name("collections.abc.Sequence", "list") + const_name("[") + make_caster<int64_t>::Name + const_name("]"))
+
+    bool from_python(handle src, uint8_t flags, cleanup_list* cleanup) noexcept {
+        if (src.is_none()) {
+            value.ints.reset();
+            return true;
+        }
+        if (!isinstance<nanobind::list>(src) && !isinstance<nanobind::tuple>(src)) {
+            return false;
+        }
+        size_t size = 0;
+        PyObject* temp = nullptr;
+        PyObject** items = seq_get(src.ptr(), &size, &temp);
+        bool success = items != nullptr;
+        std::vector<int64_t> ints;
+        if (success) {
+            ints.reserve(size);
+            make_caster<int64_t> caster;
+            const uint8_t entry_flags = flags_for_local_caster<int64_t>(flags);
+            for (PyObject* item : std::span<PyObject* const>(items, size)) {
+                if (isinstance<bool_>(handle(item)) || !caster.from_python(handle(item), entry_flags, cleanup)) {
+                    success = false;
+                    break;
+                }
+                ints.push_back(caster.value);
+            }
+        }
+        Py_XDECREF(temp);
+        if (success) {
+            value.ints = std::move(ints);
+        }
+        return success;
+    }
+};
+
+// nanobind's int64 caster, taking None as absent and refusing a bool.
+template <>
+struct type_caster<ttnn::operations::aten_pool::IntArg> {
+    NB_TYPE_CASTER(ttnn::operations::aten_pool::IntArg, make_caster<int64_t>::Name)
+
+    bool from_python(handle src, uint8_t flags, cleanup_list* cleanup) noexcept {
+        if (src.is_none()) {
+            value.integer.reset();
+            return true;
+        }
+        if (isinstance<bool_>(src)) {
+            return false;
+        }
+        make_caster<int64_t> caster;
+        if (!caster.from_python(src, flags_for_local_caster<int64_t>(flags), cleanup)) {
+            return false;
+        }
+        value.integer = caster.value;
+        return true;
+    }
+};
+
+}  // namespace nanobind::detail
+
+namespace ttnn::operations::aten_pool {
+
+namespace {
+
+// The public call: ttnn::aten_pool with the int arguments read through the bool-refusing casters above.
+AtenPoolResult call_aten_pool(
+    const Tensor& x,
+    const std::string& mode,
+    const IntListArg& kernel_size,
+    const IntListArg& stride,
+    const IntListArg& padding,
+    const IntListArg& dilation,
+    bool ceil_mode,
+    bool count_include_pad,
+    const IntArg& divisor_override,
+    const IntListArg& output_size,
+    bool return_indices,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor,
+    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors) {
+    return ttnn::aten_pool(
+        x,
+        mode,
+        kernel_size.ints,
+        stride.ints,
+        padding.ints,
+        dilation.ints,
+        ceil_mode,
+        count_include_pad,
+        divisor_override.integer,
+        output_size.ints,
+        return_indices,
+        memory_config,
+        output_tensor,
+        output_tensors);
+}
 
 // A support refusal reaches Python as the ttnn.operations._op_contract exception of the same name, the
 // NotImplementedError subclasses the eval harness recognizes as a deliberate refusal. Any other exception
@@ -49,14 +173,14 @@ void translate_support_refusal(const std::exception_ptr& exception, void* /*payl
 AtenPoolResult refuse_non_tensor_x(
     nb::handle x,
     const std::string& /*mode*/,
-    const std::optional<std::vector<int64_t>>& /*kernel_size*/,
-    const std::optional<std::vector<int64_t>>& /*stride*/,
-    const std::optional<std::vector<int64_t>>& /*padding*/,
-    const std::optional<std::vector<int64_t>>& /*dilation*/,
+    const IntListArg& /*kernel_size*/,
+    const IntListArg& /*stride*/,
+    const IntListArg& /*padding*/,
+    const IntListArg& /*dilation*/,
     bool /*ceil_mode*/,
     bool /*count_include_pad*/,
-    const std::optional<int64_t>& /*divisor_override*/,
-    const std::optional<std::vector<int64_t>>& /*output_size*/,
+    const IntArg& /*divisor_override*/,
+    const IntListArg& /*output_size*/,
     bool /*return_indices*/,
     const std::optional<MemoryConfig>& /*memory_config*/,
     const std::optional<Tensor>& /*output_tensor*/,
@@ -110,7 +234,7 @@ void bind_aten_pool_operation(nb::module_& mod) {
             NotImplementedError: one output tile's input footprint does not fit L1.
         )doc",
         ttnn::overload_t(
-            &ttnn::aten_pool,
+            &call_aten_pool,
             nb::arg("x"),
             nb::kw_only(),
             nb::arg("mode"),
