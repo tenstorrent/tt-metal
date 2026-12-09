@@ -13,6 +13,7 @@ D=/home/smarton/fasth3/data/t1597
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
 PLAN=wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44; CLIP=ex4s-n243-f6-e-s44
 BL=flashon-f201b; PL=flashon-f201   # the label whose jobs build the leaves, and the proof label (no build switch)
+PL2=flashon-f201r   # the proof clip a second time, a job of its own (update of 04:03 EST 12-09: READY needs both equal)
 GEN=${T1597_GEN:-}
 TWIN=${T1597_TWIN:-/home/smarton/fasth3/data/t1526/out/flashon-b1574/flashon-b1574-$CLIP.json}
 SRC=${T1597_SETUP_RC:-$P/state/runs/6035/resetup1597.rc}
@@ -172,11 +173,12 @@ run() {  # run <tag prefix> <most jobs> <label> [env file]: sends the job again,
 # 2. the leaves a Flash clip loads, written on the box over as many jobs as it takes; 3. the proof clip
 run b 20 $BL build.env || exit 4
 run p 4 $PL || exit 5
+run q 4 $PL2 || exit 5
 
 # 4. the records beside the twin
-for L in $PL $BL; do mkdir -p $D/out/$L; scp -q -o BatchMode=yes -o ConnectTimeout=20 $BOX:$T/out/$L/$L-$CLIP.json $D/out/$L/ || say "no record of $L"; done
+for L in $PL $PL2 $BL; do mkdir -p $D/out/$L; scp -q -o BatchMode=yes -o ConnectTimeout=20 $BOX:$T/out/$L/$L-$CLIP.json $D/out/$L/ || say "no record of $L"; done
 scp -q -o BatchMode=yes -o ConnectTimeout=20 $BOX:$T/out/$PL/$PL-$CLIP.mp4 $BOX:$T/out/$PL/$PL-$CLIP.rows.npy $D/out/$PL/ || say "no mp4 or rows of $PL"
-python3 - $TWIN $D/out/$PL/$PL-$CLIP.json $D/out/$BL/$BL-$CLIP.json > $D/ROWS.txt <<'EOF'
+python3 - $TWIN $D/out/$PL/$PL-$CLIP.json $D/out/$PL2/$PL2-$CLIP.json $D/out/$BL/$BL-$CLIP.json > $D/ROWS.txt <<'EOF'
 import json, os, sys
 keys = ("noise_sha256", "latent_sha256", "frames_sha256", "audio_sha256")
 recs = [(p, json.load(open(p))) for p in sys.argv[1:] if os.path.exists(p)]
@@ -188,11 +190,12 @@ for p, r in recs:
                       "first_of_kind_in_process": r.get("first_of_kind_in_process"),
                       **{k: (r.get(k) if isinstance(r.get(k), dict) else str(r.get(k))[:16]) for k in keys},
                       "equal_to_twin": {k: r.get(k) == twin.get(k) for k in keys}}))
-ok = len(recs) > 1 and recs[1][0] == sys.argv[2] and all(recs[1][1].get(k) == twin.get(k) for k in keys)
-print("BYTES_EQUAL" if ok else "BYTES_DIFFER", "proof clip against", sys.argv[1])
+by = dict(recs)
+ok = all(p in by and all(by[p].get(k) == twin.get(k) for k in keys) for p in sys.argv[2:4])
+print("BYTES_EQUAL" if ok else "BYTES_DIFFER", "both proof clips (two jobs) against", sys.argv[1])
 EOF
 # the box's 1-minute load at the start and end of each job of the proof label and its build label
-grep -ahE 'job1597 .*(start|end) ' $D/chain/p*.log $D/chain/b*.log 2> /dev/null | cut -c1-220 | sed 's/^/LOAD /' >> $D/ROWS.txt
+grep -ahE 'job1597 .*(start|end) ' $D/chain/p*.log $D/chain/q*.log $D/chain/b*.log 2> /dev/null | cut -c1-220 | sed 's/^/LOAD /' >> $D/ROWS.txt
 # not byte-equal: PSNR over the lossless frames of the two clips (yuv420, uint8; CPU, one process, through fasth3-cpu)
 TY=$(dirname $TWIN)/frames/$(basename ${TWIN%.json}).yuv; PY=$D/out/$PL/$PL-$CLIP.yuv
 if grep -aq '^BYTES_DIFFER' $D/ROWS.txt && [ -s $TY ]; then

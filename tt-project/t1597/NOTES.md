@@ -167,3 +167,23 @@ ends 2026-12-23 01:14 EST; its undo is in the ledger entry). Touch only that fol
 - wake1597.sh now reads run 6147's chain1597c.rc.
 - Next step: unchanged, "Next step (the wake)" above, with chain1597c in place of chain1597b. If a job is refused
   again: read `/home/smarton/fasth3/data/t1597/chain/<tag>.log` and chips.log first.
+
+## Update of 04:03 EST applied (run 6147, 04:15 EST)
+
+- Quad's note f77e18f509bd220f: f201 failed its full tray test, is not going into LTX service, free to share under
+  `ttp lock f201` while not serving. READY now needs the proof clip twice, as two jobs, both byte-equal to the twin
+  (noise, latent, frames, audio). If they differ: no READY, no rows from the box, progress line
+  `FIRST: f201 proof differs: <what>`, and the stage and chips that differ go to Quad with
+  `ttp note --reply f77e18f509bd220f "<rows> [Authored by AI]"`.
+- chain1597.sh now has a second proof label `flashon-f201r` (tags q1c..) and ROWS.txt says BYTES_EQUAL only when both
+  proof records equal the twin. chain1597c runs the older text (leaf builds, first proof); chain1597d.sh (detached,
+  run 6147) waits for its rc 0 and runs the chain again, which sends only the second proof job and rewrites ROWS.txt.
+  wake1597.sh reads both: wakes when chain1597c failed, when chain1597d ended, or on a hung chain.
+- sulphur told the first job started: note queued as number 11 of the outbox, its id will be 66ba497befc94c59.
+- tip1597.sh (detached, run 6147, log tip1597.log): copies blx04's build a29b7b89691c (the build key of the ltx-rt tip
+  2b2e9aef9905) and tree-2b2e9aef9905 to f201 as new folders, import check, file DONE-tip on the box. CPU only.
+  job1597.sh still runs tree-ba296b215de6 on build-f1d42f712847 (the proof's tree); READY names both.
+- At the wake: 1. wake1597.sh, the tails of chain1597c.log and chain1597d.log; 2. /home/smarton/fasth3/data/t1597/ROWS.txt
+  (three records: both proof labels and the build label); 3. BYTES_EQUAL: PROOF.txt, `ready1597.sh put` (with the tip
+  folders when DONE-tip is on the box), `ttp note "READY: f201 ..."`, lanes file line and coordinator rule in the
+  harness repo, o634 and o639 receipts, the closing line to sulphur; BYTES_DIFFER: the FIRST line and the reply to Quad.
