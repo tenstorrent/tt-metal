@@ -24,6 +24,12 @@
 #if (DST_TILE_START != 0) && (defined(SFPU_OP_CHAIN_0) || defined(SFPU_BINARY_OP) || defined(SFPU_TERNARY_OP))
 #error "DST_TILE_START is a unary datacopy knob: SFPU chains target DEST tile 0, binary / ternary inputs sit at 1 / 2"
 #endif
+// Which DEST tile the unary / binary chains pack back. Defaults to the tile they computed into; a chain
+// that must observe a neighbouring DEST tile it has to leave untouched (tiled_prod_next_tile) packs that
+// one instead. Unlike DST_TILE_START this does not move where the chain runs, so it is legal with a chain.
+#ifndef SFPU_PACK_DST_INDEX
+#define SFPU_PACK_DST_INDEX DST_TILE_START
+#endif
 
 void kernel_main() {
     const uint32_t per_core_block_cnt = get_arg(args::per_core_block_cnt);
@@ -61,6 +67,7 @@ void kernel_main() {
         dfb_out.reserve_back(SECTION_NTILES);
 
         tile_regs_acquire();
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
         copy_init(in0_id);
 #if defined(SECTION_USE_COPY_TILE)
         for (uint32_t i = 0; i < SECTION_NTILES; ++i) {
@@ -69,6 +76,7 @@ void kernel_main() {
 #else
         copy_block(in0_id, /*start_in_tile_index=*/0, /*start_dst_tile_index=*/DST_TILE_START, SECTION_NTILES);
 #endif
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t i = 0; i < SECTION_NTILES; ++i) {
@@ -90,6 +98,7 @@ void kernel_main() {
             dfb_out.reserve_back(1);
 
             tile_regs_acquire();
+            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
             copy_init(in0_id);
             copy_tile(in0_id, /*tile_index=*/0, /*dst_index=*/DST_TILE_START);
 #if defined(SFPU_BINARY_OP) || defined(SFPU_TERNARY_OP)
@@ -100,6 +109,7 @@ void kernel_main() {
             copy_init(in2_id);
             copy_tile(in2_id, /*tile_index=*/0, /*dst_index=*/2);
 #endif
+            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 #ifdef SFPU_OP_CHAIN_0
             SFPU_OP_CHAIN_0
 #endif
@@ -108,7 +118,7 @@ void kernel_main() {
 #if defined(SFPU_TERNARY_OP)
             pack_tile(/*dst_index=*/3, out_id);
 #else
-            pack_tile(/*dst_index=*/DST_TILE_START, out_id);
+            pack_tile(/*dst_index=*/SFPU_PACK_DST_INDEX, out_id);
 #endif
             tile_regs_release();
 

@@ -2,6 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// NOTE: A Metal 2.0 fork of this kernel lives beside it, as
+// welford_reader_mcast_receiver_unary_gn_metal2.cpp. Ops ported to Metal 2.0 bind the fork; this file serves
+// the consumers still on the legacy API. Until the last of them migrates and
+// this file is retired, changes here likely belong in the fork too.
+
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "hostdevcommon/common_values.hpp"
@@ -43,12 +48,12 @@ void kernel_main() {
 
     constexpr auto src0_args = TensorAccessorArgs<0>();
 
-    const std::uint32_t src_addr = get_arg_val<std::uint32_t>(0);
-    const std::uint32_t start_id = get_arg_val<std::uint32_t>(2);
-    const std::uint32_t num_channels_tiles = get_arg_val<std::uint32_t>(4);
+    const auto src_addr = get_arg_val<std::uint32_t>(0);
+    const auto start_id = get_arg_val<std::uint32_t>(2);
+    const auto num_channels_tiles = get_arg_val<std::uint32_t>(4);
 
-    const std::uint32_t mcast_sender_noc_x = get_arg_val<std::uint32_t>(5);
-    const std::uint32_t mcast_sender_noc_y = get_arg_val<std::uint32_t>(6);
+    const auto mcast_sender_noc_x = get_arg_val<std::uint32_t>(5);
+    const auto mcast_sender_noc_y = get_arg_val<std::uint32_t>(6);
 
     constexpr std::uint32_t dfb_ex_partial_id = tt::CBIndex::c_8;
     constexpr std::uint32_t dfb_ex_global_id = tt::CBIndex::c_15;

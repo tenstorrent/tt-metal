@@ -2,23 +2,29 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 #include <map>
+#include <optional>
 #include <ostream>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
+#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
+#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
 #include <tt_stl/assert.hpp>
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/reflection.hpp>
 #include "erisc_datamover_builder.hpp"
-#include <umd/device/types/cluster_descriptor_types.hpp>  // ChipId
+#include "tt_metal/fabric/axis_route_topology.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
 #include "tt_metal/fabric/fabric_host_utils.hpp"
+#include "tt_metal/fabric/packet_header_types.hpp"
 #include "fabric/hw/inc/fabric_routing_mode.h"
+#include "llrt/hal.hpp"
 
 namespace tt::tt_fabric {
 
@@ -71,28 +77,11 @@ uint32_t FabricContext::get_max_2d_action_map_bytes_from_topology(const ControlP
         const auto shape = control_plane.get_physical_mesh_shape(mesh_id, MeshScope::GLOBAL);
         max_bytes = std::max(max_bytes, static_cast<uint32_t>(shape[0]) + static_cast<uint32_t>(shape[1]));
     }
-    return max_bytes;
-}
-
-uint32_t FabricContext::compute_1d_pkt_hdr_extension_words(uint32_t max_hops) const {
-    // Precondition: max_hops validated by compute_packet_specifications()
-
-    // Base routing word supports 16 hops; extension words add 16 hops each
-    // ExtensionWords=0: 1-16 hops (48B header)
-    // ExtensionWords=1: 17-32 hops (64B header)
-
-    return (max_hops - 1) / ROUTING_1D_HOPS_PER_WORD;
-}
-
-// Precondition: required_route_bytes is validated by compute_packet_specifications().
-uint32_t FabricContext::compute_2d_pkt_hdr_route_buffer_size(uint32_t required_route_bytes) const {
-    for (const auto& tier : ROUTING_2D_HEADER_TIERS) {
-        if (required_route_bytes <= tier.max_action_map_bytes) {
-            return tier.route_buffer_size;
-        }
+    if (inter_domain_mesh_) {
+        const auto shape = inter_domain_mesh_->shape();
+        max_bytes = std::max(max_bytes, static_cast<uint32_t>(shape[0]) + static_cast<uint32_t>(shape[1]));
     }
-
-    return Limits::MAX_2D_ACTION_MAP_BYTES;
+    return max_bytes;
 }
 
 void FabricContext::compute_packet_specifications(
@@ -140,6 +129,9 @@ void FabricContext::compute_packet_specifications(
             max_1d_hops_,
             Limits::MAX_1D_HOPS);
 
+        static_assert(
+            compute_1d_pkt_hdr_extension_words(Limits::MAX_1D_HOPS) <= PKT_HDR_1D_EXTENSION_WORDS.back(),
+            "a 1D header must have enough extension words for the most hops the memory map allows");
         routing_1d_extension_words_ = compute_1d_pkt_hdr_extension_words(max_1d_hops_);
     }
 
@@ -160,53 +152,26 @@ tt::tt_fabric::Topology FabricContext::get_topology_from_config(tt::tt_fabric::F
         case tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY: return tt::tt_fabric::Topology::Torus;
         case tt::tt_fabric::FabricConfig::DISABLED:
         case tt::tt_fabric::FabricConfig::CUSTOM:
+        case tt::tt_fabric::FabricConfig::MGD_DEFAULT:
             TT_THROW("Unsupported fabric config: {}", enchantum::to_string(fabric_config));
     }
     return tt::tt_fabric::Topology::Linear;
 }
 
-size_t FabricContext::get_1d_header_size(uint32_t extension_words) const {
-    // Use explicit template instantiation for compile-time type safety
-    switch (extension_words) {
-        case 0: return sizeof(tt::tt_fabric::LowLatencyPacketHeaderT<0>);
-        case 1: return sizeof(tt::tt_fabric::LowLatencyPacketHeaderT<1>);
-        case 2: return sizeof(tt::tt_fabric::LowLatencyPacketHeaderT<2>);
-        case 3: return sizeof(tt::tt_fabric::LowLatencyPacketHeaderT<3>);
-        default: TT_THROW("Unsupported extension words: {}", extension_words);
-    }
-}
-
-size_t FabricContext::get_2d_header_size(uint32_t route_buffer_size) const {
-    // Use explicit template instantiation for compile-time type safety
-    // Only max-capacity tiers per header size (20, 36, 52, 68) to avoid switch bloat
-    switch (route_buffer_size) {
-        case 20: return sizeof(tt::tt_fabric::HybridMeshPacketHeaderT<20>);  // 80B header, max capacity
-        case 36: return sizeof(tt::tt_fabric::HybridMeshPacketHeaderT<36>);  // 96B header, max capacity
-        case 52: return sizeof(tt::tt_fabric::HybridMeshPacketHeaderT<52>);  // 112B header, max capacity
-        case Limits::MAX_2D_ACTION_MAP_BYTES:
-            return sizeof(tt::tt_fabric::HybridMeshPacketHeaderT<Limits::MAX_2D_ACTION_MAP_BYTES>);
-        default: TT_THROW("Unsupported 2D route buffer size: {}", route_buffer_size);
-    }
-}
-
-size_t FabricContext::get_udm_header_size(uint32_t route_buffer_size) const {
-    // UDM header = base 2D header + UDM control fields
-    return get_2d_header_size(route_buffer_size) + sizeof(tt::tt_fabric::UDMControlFields);
-}
-
 size_t FabricContext::compute_packet_header_size_bytes(const ControlPlane& control_plane) const {
-    bool udm_enabled = control_plane.get_fabric_udm_mode() == tt::tt_fabric::FabricUDMMode::ENABLED;
+    const PacketHeaderConfig config{
+        .is_2d = is_2D_routing_enabled_,
+        .extension_words = routing_1d_extension_words_,
+        .route_buffer_size = routing_2d_buffer_size_};
+    const size_t header_size =
+        visit_packet_header_type(config, []<typename Header>(std::type_identity<Header>) { return sizeof(Header); });
 
-    if (udm_enabled) {
+    if (control_plane.get_fabric_udm_mode() == tt::tt_fabric::FabricUDMMode::ENABLED) {
         TT_FATAL(is_2D_routing_enabled_, "UDM mode only supports 2D routing");
-        return get_udm_header_size(routing_2d_buffer_size_);
+        // The UDM header is the 2D header followed by its control fields
+        return header_size + sizeof(tt::tt_fabric::UDMControlFields);
     }
-
-    if (is_2D_routing_enabled_) {
-        return get_2d_header_size(routing_2d_buffer_size_);
-    }
-
-    return get_1d_header_size(routing_1d_extension_words_);
+    return header_size;
 }
 
 size_t FabricContext::compute_max_payload_size_bytes(const tt_metal::Hal& hal, tt::ARCH arch) const {
@@ -254,6 +219,29 @@ FabricContext::FabricContext(
     // Step 4: Compute and validate routing mode (depends on: topology_)
     this->compute_routing_mode();
 
+    if (rtoptions_.get_fabric_inter_domain() && this->is_2D_routing_enabled_) {
+        const auto& mesh_graph = control_plane.get_mesh_graph();
+        const auto& psd = control_plane.get_physical_system_descriptor();
+        std::vector<DomainLink> physical;
+        for (MeshId mesh : mesh_graph.get_mesh_ids()) {
+            for (ChipId chip = 0; chip < mesh_graph.get_mesh_shape(mesh).mesh_size(); ++chip) {
+                const FabricNodeId a(mesh, chip);
+                const auto asic = control_plane.get_asic_id_from_fabric_node_id(a);
+                for (const auto& [peer_asic, link] : psd.get_eth_links(asic)) {
+                    const auto id = psd.find_physical_node_id(peer_asic);
+                    const auto b =
+                        id ? control_plane.get_topology_mapper().find_fabric_node_id_from_physical_node_id(*id)
+                           : std::nullopt;
+                    if (b && a < *b) {
+                        physical.push_back(
+                            DomainLink{.a = a, .a_chan = link.src_chan, .b = *b, .b_chan = link.dst_chan});
+                    }
+                }
+            }
+        }
+        this->inter_domain_mesh_ = make_inter_domain_mesh(mesh_graph, physical);
+    }
+
     // Step 5: Compute packet specifications (depends on: routing flags)
     this->compute_packet_specifications(control_plane, hal, cluster.arch());
 
@@ -289,16 +277,18 @@ bool FabricContext::is_switch_mesh(MeshId mesh_id) const {
 // ============ Builder Context Access ============
 
 FabricBuilderContext& FabricContext::get_builder_context() {
-    if (!builder_context_) {
-        builder_context_ = std::make_unique<FabricBuilderContext>(*this);
-    }
+    // Builder context is lazily initialized on first access. Wrap in std::call_once to prevent race conditions when
+    // this function is called by multiple threads.
+    std::call_once(
+        builder_context_init_flag_, [this]() { builder_context_ = std::make_unique<FabricBuilderContext>(*this); });
     return *builder_context_;
 }
 
 const FabricBuilderContext& FabricContext::get_builder_context() const {
-    if (!builder_context_) {
-        builder_context_ = std::make_unique<FabricBuilderContext>(*this);
-    }
+    // Builder context is lazily initialized on first access. Wrap in std::call_once to prevent race conditions when
+    // this function is called by multiple threads.
+    std::call_once(
+        builder_context_init_flag_, [this]() { builder_context_ = std::make_unique<FabricBuilderContext>(*this); });
     return *builder_context_;
 }
 
@@ -317,6 +307,10 @@ bool FabricContext::need_deadlock_avoidance_support(
         return true;
     }
     if (topology_ == Topology::Torus) {
+        // Express meshes returned above, so a Z port here is an inter-mesh link or inter-domain cable: on no ring.
+        if (direction == eth_chan_directions::Z) {
+            return false;
+        }
         const auto fabric_type = get_fabric_type(fabric_config_, is_ubb_galaxy_);
         // if we are not torused along a dimension, we dont need deadlock avoidance for that direction
         const bool is_north_south =
@@ -354,14 +348,41 @@ std::map<std::string, std::string> FabricContext::get_fabric_kernel_defines(cons
         // 2D routing: inject route buffer size
         defines["FABRIC_2D_PKT_HDR_ROUTE_BUFFER_SIZE"] = std::to_string(routing_2d_buffer_size_);
 
-        // Worker connection-manager capacity is a compile-time upper bound. Compile every local kernel
-        // for the express-capable superset when any locally bound mesh uses express routing; exact mesh
-        // shape remains per-device runtime metadata in routing_l1_info_t.
+        // Express routing is a compile-time choice on the device. When any locally bound mesh uses
+        // express routing, compile every local kernel for it: FABRIC_EXPRESS_ENABLED gates express
+        // support (e.g. worker connection-manager capacity), and FABRIC_EXPRESS_AXIS names the axis the
+        // chords run along (RoutingDimension::Y = N/S, RoutingDimension::X = E/W) for
+        // Fabric2DRoutingConfig. The defines serve the whole configuration, so the local meshes must
+        // agree on the axis; exact mesh shape remains per-device runtime metadata in
+        // routing_l1_info_t.
+        std::optional<RoutingDimension> express_axis;
         for (const auto mesh_id : control_plane.get_local_mesh_id_bindings()) {
-            if (control_plane.express_routing_enabled(mesh_id)) {
-                defines["FABRIC_EXPRESS_ENABLED"] = "1";
-                break;
+            if (!control_plane.express_routing_enabled(mesh_id)) {
+                continue;
             }
+            const auto* express_rings = control_plane.ring_for_direction(mesh_id, RoutingDirection::Z);
+            TT_FATAL(express_rings != nullptr, "Mesh {} reports express routing but has no express rings", *mesh_id);
+            // axis_dim numbers the axes Y = 0, X = 1.
+            TT_FATAL(
+                express_rings->axis_dim == 0 || express_rings->axis_dim == 1,
+                "Mesh {} express rings have axis_dim {}, expected 0 (Y) or 1 (X)",
+                *mesh_id,
+                express_rings->axis_dim);
+            const auto mesh_axis = express_rings->axis_dim == 0 ? RoutingDimension::Y : RoutingDimension::X;
+            if (express_axis.has_value() && *express_axis != mesh_axis) {
+                TT_FATAL(
+                    false,
+                    "FABRIC_EXPRESS_AXIS is configuration-wide: mesh {} runs express links along {} but another "
+                    "locally bound mesh uses {}",
+                    *mesh_id,
+                    enchantum::to_string(mesh_axis),
+                    enchantum::to_string(*express_axis));
+            }
+            express_axis = mesh_axis;
+        }
+        if (express_axis.has_value()) {
+            defines["FABRIC_EXPRESS_ENABLED"] = "1";
+            defines["FABRIC_EXPRESS_AXIS"] = *express_axis == RoutingDimension::Y ? "0" : "1";
         }
     } else {
         // 1D routing: inject extension words

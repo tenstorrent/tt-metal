@@ -9,7 +9,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "api/tensor/local_tensor_accessor.h"
-#include "ttnn/operations/embedding/device/kernels/dataflow/embeddings_common_metal2.hpp"
+#include "ttnn/operations/embedding/device/kernels/dataflow/embeddings_common.hpp"
 #include "experimental/kernel_args.h"
 
 void kernel_main() {
@@ -62,6 +62,18 @@ void kernel_main() {
     uint32_t index = index_idx;
     uint32_t input_elem_size_bytes = input_block_size_bytes / rows_per_block;
 
+#if !defined PADDED && !defined BINARY && !defined OUTPUT_SHARDED
+    // Consecutive equal tokens (token_type_ids of a single-segment batch are all 0, repeated padding) would all
+    // fetch the same weight page from one DRAM bank; copy the row already staged for the previous token instead.
+    // This relies on three facts about dfb_in0: (1) this reader is its only producer, (2) the writer only reads it,
+    // and (3) it is a FIFO ring (two slots whenever the core has more than one row, see
+    // embeddings_rm_program_factory.cpp), so the previous token's slot keeps its row, even after push_back, until
+    // the ring wraps and this reader reserves that slot again.
+    CoreLocalMem<uint8_t> prev_mem(static_cast<uint8_t*>(nullptr));
+    input_token_t prev_token = 0;
+    bool have_prev = false;
+#endif
+
     bool read_indices = true;
     for (uint32_t i = 0; i < num_rows; ++i) {
         if (read_indices) {
@@ -81,14 +93,28 @@ void kernel_main() {
 
         for (uint32_t chunk = 0; chunk < num_chunks; ++chunk) {
 #ifdef OUTPUT_SHARDED
-            uint32_t l1_write_addr = out_shard.get_bank_base_address() + out_offset;
+            const CoreLocalMem<uint8_t> l1_write_mem = out_shard.local_mem() + out_offset;
 #else
             dfb_in0.reserve_back(1);
-            uint32_t l1_write_addr = dfb_in0.get_write_ptr();
+            const CoreLocalMem<uint8_t> l1_write_mem(dfb_in0.get_write_ptr());
 #endif
             uint32_t current_chunk_size = (chunk < num_chunks - 1) ? chunk_size : last_chunk_size;
             uint32_t chunk_offset = chunk * chunk_size;
-            read_token_async(noc, token, weights, l1_write_addr, current_chunk_size, chunk_offset);
+#if !defined PADDED && !defined BINARY && !defined OUTPUT_SHARDED
+            if (num_chunks == 1 && have_prev && token == prev_token) {
+                // With a single staging slot the reserve returns the same slot, which already holds the row.
+                if (!(prev_mem == l1_write_mem)) {
+                    noc.async_read(prev_mem, l1_write_mem, current_chunk_size, {.offset_bytes = 0}, {});
+                }
+            } else {
+                read_token_async(noc, token, weights, l1_write_mem, current_chunk_size, chunk_offset);
+            }
+            prev_mem = l1_write_mem;
+            prev_token = token;
+            have_prev = true;
+#else
+            read_token_async(noc, token, weights, l1_write_mem, current_chunk_size, chunk_offset);
+#endif
             noc.async_read_barrier();
 #ifdef OUTPUT_SHARDED
             out_offset += chunk_size;

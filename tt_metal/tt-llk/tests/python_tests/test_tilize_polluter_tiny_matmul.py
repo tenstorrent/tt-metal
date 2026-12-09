@@ -26,15 +26,13 @@ Tensix. Keep them in the sweep.
 
 from dataclasses import dataclass
 
-import torch
 from helpers.format_config import DataFormat
 from helpers.golden_generators import MatmulGolden, get_golden_generator
 from helpers.llk_params import (
+    ALL_MATH_FIDELITIES,
     DestAccumulation,
-    MathFidelity,
     StochasticRounding,
     Transpose,
-    format_dict,
 )
 from helpers.matmul_sweep import (
     FaceLayoutConfig,
@@ -60,7 +58,7 @@ from helpers.test_variant_parameters import (
     TemplateParameter,
 )
 from helpers.tilize_untilize import tilize_block
-from helpers.utils import passed_test
+from helpers.utils import passed_test, result_tensor
 
 # Tiny in0 (SrcB) is 2 horizontal faces; in1 (SrcA) is a regular 4-face 32x32 tile.
 TINY_NUM_FACES_IN0 = 2
@@ -107,18 +105,12 @@ def _tiny_matmul_layout(in0_tile_r_dim: int):
     formats=input_output_formats(
         [
             DataFormat.Float16_b,
-            DataFormat.Float16,
             DataFormat.Float32,
         ],
         same=False,
     ),
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
-    math_fidelity=[
-        MathFidelity.LoFi,
-        MathFidelity.HiFi2,
-        MathFidelity.HiFi3,
-        MathFidelity.HiFi4,
-    ],
+    math_fidelity=ALL_MATH_FIDELITIES,
     in0_tile_r_dim=[8, 4, 2, 1],
     do_restore=[True, False],
 )
@@ -138,14 +130,13 @@ def test_tilize_polluter_tiny_matmul(
         num_faces=face.num_faces_in0,
         stimuli_format=formats.input_format,
         input_dimensions=in0_dimensions,
-        is_matrix_A=True,  # SrcB uses f0,f1
+        wide_tile=True,  # tiny in0 is 32 wide: keeps f0,f1
         face_r_dim=(in0_tile_r_dim if in0_tile_r_dim < 16 else 16),
     )
     in1 = generate_face_matmul_data(
         num_faces=face.num_faces_in1,
         stimuli_format=formats.input_format,
         input_dimensions=in1_dimensions,
-        is_matrix_A=False,  # SrcA uses f0,f2
     )
 
     generate_golden = get_golden_generator(MatmulGolden)
@@ -229,12 +220,7 @@ def test_tilize_polluter_tiny_matmul(
 
     res_from_L1 = configuration.run().result
 
-    assert len(res_from_L1) == len(
-        golden_tensor
-    ), "Result tensor and golden tensor are not of the same length"
-
-    torch_format = format_dict[formats.output_format]
-    res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
+    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
     # num_faces < 4: compare only the active faces of each output tile.
     num_elements_per_tile = tile_dims.in0_tile_r_dim * tile_dims.in1_tile_c_dim

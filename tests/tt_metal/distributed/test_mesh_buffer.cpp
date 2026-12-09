@@ -2,21 +2,26 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <boost/move/utility_core.hpp>
 #include <gtest/gtest.h>
+#include "gmock/gmock.h"
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <array>
 #include <cstddef>
-#include <iomanip>
 #include <iostream>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -25,35 +30,42 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/circular_buffer_constants.h>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/dispatch_core_common.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include "env_lib.hpp"
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/dispatch_core_config.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
+#include <internal/mesh_device.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include "common/env_lib.hpp"
 #include "hostdevcommon/common_values.hpp"
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_command_queue.hpp>
-#include <tt-metalium/mesh_config.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/mesh/mesh_config.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/experimental/core_subset_write/mesh_command_queue.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/runtime_args_data.hpp>
-#include <tt-metalium/shape2d.hpp>
+#include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include <tt-metalium/experimental/forge_backdoor/global_semaphore.hpp>
+#include <tt-metalium/experimental/sockets/mesh_socket.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/vocabulary/shape2d.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/memory_pin.hpp>
-#include <tt-metalium/host_buffer.hpp>
+#include <tt-metalium/memory/utils/memory_pin.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
+#include "tests/tt_metal/tt_metal/common/host_transfer_stats_scope.hpp"
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/distributed/pinned_memory_cache.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
+#include "tt_metal/impl/dispatch/system_memory_manager.hpp"
 #include "tt_metal/impl/dispatch/vector_aligned.hpp"
 
 namespace tt::tt_metal::distributed::test {
@@ -67,6 +79,29 @@ static_assert(std::is_move_assignable_v<MeshBuffer>, "MeshBuffer should be move 
 using MeshBufferTest2x4 = MeshDevice2x4Fixture;
 using MeshBufferTest1x2 = MeshDevice1x2Fixture;
 using MeshBufferTestSuite = GenericMeshDeviceFixture;
+using MeshBufferViewTest = MeshDevice1x1Fixture;
+
+// Runs only under slow dispatch, which the other mesh device suites skip on hardware.
+class SlowDispatchMeshBufferTest : public MeshDeviceFixtureBase {
+protected:
+    SlowDispatchMeshBufferTest() :
+        MeshDeviceFixtureBase(Config{.mesh_shape = MeshShape{1, 1}, .allow_slow_dispatch = true}) {}
+
+    void SetUp() override {
+        if (getenv("TT_METAL_SLOW_DISPATCH_MODE") == nullptr) {
+            GTEST_SKIP() << "Covers the slow dispatch write path";
+        }
+        MeshDeviceFixtureBase::SetUp();
+    }
+};
+
+class MeshBufferViewBoundsTest : public MeshDeviceFixtureBase {
+protected:
+    // Reserve small SRAM and reduce worker capacity to exercise both allocator boundaries.
+    MeshBufferViewBoundsTest() :
+        MeshDeviceFixtureBase(
+            Config{.mesh_shape = MeshShape{1, 1}, .l1_small_size = 32 * 1024, .worker_l1_size = 512 * 1024}) {}
+};
 
 class MeshBufferTest1x2MultiCQ : public MeshDeviceFixtureBase {
 protected:
@@ -144,6 +179,224 @@ std::vector<uint32_t> expected_shard_host_layout_after_filtered_write(
     return expected;
 }
 
+// Reject incomplete, inconsistent and invalid addresses through the Metal API itself.
+TEST_F(MeshBufferViewTest, RejectsInvalidPlacements) {
+    using namespace tt::tt_metal::experimental::per_core_allocation;
+    // Leave room for unequal addresses so that case tests equality rather than SRAM bounds.
+    DeviceLocalShardedBufferTestConfig config{
+        .num_pages_per_core = {1, 3}, .num_cores = {2, 1}, .page_shape = {1, 256}};
+    const DeviceLocalBufferConfig local{
+        .page_size = config.page_size(),
+        .buffer_type = BufferType::L1,
+        .sharding_args = BufferShardingArgs(config.shard_parameters(), config.mem_config)};
+    const ReplicatedBufferConfig replicated{.size = config.num_pages() * config.page_size()};
+    auto owner = MeshBuffer::create(replicated, local, mesh_device_.get());
+    const TensorSpec spec(
+        Shape{2, 64},
+        TensorLayout(
+            DataType::UINT32,
+            PageConfig(Layout::ROW_MAJOR),
+            MemoryConfig(
+                TensorMemoryLayout::HEIGHT_SHARDED,
+                BufferType::L1,
+                ShardSpec(config.shard_grid(), {1, 64}, ShardOrientation::ROW_MAJOR))));
+    const DeviceAddr address = owner->address();
+    const MeshCoordinate coord(0, 0);
+    PerNodeMeshDeviceMemorySpan valid;
+    valid.per_device_spans[coord].per_node_spans = {
+        {CoreCoord(0, 0), {address, 256}}, {CoreCoord(1, 0), {address, 256}}};
+    using ::testing::HasSubstr;
+    using ::testing::ThrowsMessage;
+    EXPECT_EQ(create_sram_buffer_view(*mesh_device_, spec, valid).address(), address);
+    EXPECT_THAT(
+        [&] { create_sram_buffer_view(*mesh_device_, spec, {}); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("requires addresses")));
+    auto invalid = valid;
+    invalid.per_device_spans.at(coord).per_node_spans.erase(CoreCoord(1, 0));
+    EXPECT_THAT(
+        [&] { create_sram_buffer_view(*mesh_device_, spec, invalid); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("must cover every configured data core")));
+    invalid = valid;
+    invalid.per_device_spans.at(coord).per_node_spans.emplace(CoreCoord(2, 0), NodeLocalSpan{address, 256});
+    EXPECT_THAT(
+        [&] { create_sram_buffer_view(*mesh_device_, spec, invalid); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("core is not in the buffer configuration")));
+    invalid = valid;
+    invalid.per_device_spans.at(coord).per_node_spans.at(CoreCoord(1, 0)).address += 1;
+    EXPECT_THAT(
+        [&] { create_sram_buffer_view(*mesh_device_, spec, invalid); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("address must be aligned")));
+    invalid.per_device_spans.at(coord).per_node_spans.at(CoreCoord(1, 0)).address = address + 256;
+    EXPECT_THAT(
+        [&] { create_sram_buffer_view(*mesh_device_, spec, invalid); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("requires one address on every core")));
+    invalid = valid;
+    invalid.per_device_spans.emplace(MeshCoordinate(0, 1), valid.per_device_spans.at(coord));
+    EXPECT_THAT(
+        [&] { create_sram_buffer_view(*mesh_device_, spec, invalid); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("device coordinate is outside the mesh")));
+    invalid = valid;
+    for (auto& [core, span] : invalid.per_device_spans.at(coord).per_node_spans) {
+        span.address = tt::tt_metal::internal::get_device(*mesh_device_, coord)->l1_size_per_core();
+    }
+    EXPECT_THAT(
+        [&] { create_sram_buffer_view(*mesh_device_, spec, invalid); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("outside allocatable L1")));
+    invalid = valid;
+    invalid.per_device_spans.at(coord).per_node_spans.at(CoreCoord(0, 0)).address = 0;
+    EXPECT_THAT(
+        [&] { create_sram_buffer_view(*mesh_device_, spec, invalid); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("outside allocatable L1")));
+    invalid = valid;
+    invalid.per_device_spans.at(coord).per_node_spans.at(CoreCoord(0, 0)).size = 255;
+    EXPECT_THAT(
+        [&] { create_sram_buffer_view(*mesh_device_, spec, invalid); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("padded tensor footprint exceeds supplied span")));
+    invalid = valid;
+    invalid.per_device_spans.at(coord).per_node_spans.at(CoreCoord(0, 0)).size = std::numeric_limits<uint64_t>::max();
+    EXPECT_THAT(
+        [&] { create_sram_buffer_view(*mesh_device_, spec, invalid); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("outside allocatable L1")));
+}
+
+// Ordinary views and semaphores must not cross into reserved small SRAM, even when physically in bounds.
+TEST_F(MeshBufferViewBoundsTest, RespectsAllocatorRegions) {
+    using namespace tt::tt_metal::experimental::per_core_allocation;
+    using ::testing::HasSubstr;
+    using ::testing::ThrowsMessage;
+    const MeshCoordinate coord(0, 0);
+    auto* device = tt::tt_metal::internal::get_device(*mesh_device_, coord);
+    const auto& allocator = device->allocator();
+    const DeviceAddr base = allocator->get_base_allocator_addr(HalMemType::L1);
+    const DeviceAddr end = base + allocator->get_bank_size(BufferType::L1);
+    const DeviceAddr alignment = allocator->get_alignment(BufferType::L1);
+    ASSERT_EQ(device->l1_size_per_core() - end, 32 * 1024);
+    ASSERT_GE(base, device->l1_size_per_core() - 512 * 1024);
+    DeviceLocalShardedBufferTestConfig config{
+        .num_pages_per_core = {1, 1}, .num_cores = {1, 1}, .page_shape = {1, 256}};
+    const TensorSpec spec(
+        Shape{1, 64},
+        TensorLayout(
+            DataType::UINT32,
+            PageConfig(Layout::ROW_MAJOR),
+            MemoryConfig(
+                TensorMemoryLayout::HEIGHT_SHARDED,
+                BufferType::L1,
+                ShardSpec(config.shard_grid(), {1, 64}, ShardOrientation::ROW_MAJOR))));
+    const auto footprint = spec.compute_consumed_memory_bytes_per_bank(alignment, 1);
+    // Describe the supplied bytes without claiming ownership or writing them.
+    const auto memory_at = [&](DeviceAddr address) {
+        PerNodeMeshDeviceMemorySpan memory;
+        memory.per_device_spans[coord].per_node_spans.emplace(CoreCoord(0, 0), NodeLocalSpan{address, footprint});
+        return memory;
+    };
+    // Boundary views carry metadata only; no writes occur without an owning allocation.
+    for (const DeviceAddr address : {base, end - footprint}) {
+        EXPECT_EQ(create_sram_buffer_view(*mesh_device_, spec, memory_at(address)).address(), address);
+    }
+    for (const DeviceAddr address : {base - alignment, end - alignment, end, end + 16 * 1024}) {
+        EXPECT_THAT(
+            [&] { create_sram_buffer_view(*mesh_device_, spec, memory_at(address)); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("outside allocatable L1")));
+    }
+    const DeviceLocalBufferConfig small_config{
+        .page_size = config.page_size(),
+        .buffer_type = BufferType::L1_SMALL,
+        .sharding_args = BufferShardingArgs(config.shard_parameters(), config.mem_config)};
+    auto small_owner = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = config.num_pages() * config.page_size()}, small_config, mesh_device_.get());
+    std::vector<uint32_t> expected(64, 91);
+    WriteShard(mesh_device_->mesh_command_queue(), small_owner, expected, coord, true);
+    EXPECT_THAT(
+        [&] {
+            tt::tt_metal::experimental::CreateGlobalSemaphore(
+                *mesh_device_, config.shard_grid(), 37, BufferType::L1, small_owner->address());
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("outside allocatable L1")));
+    for (const DeviceAddr address : {end - alignment, DeviceAddr{device->l1_size_per_core()}}) {
+        EXPECT_THAT(
+            [&] {
+                tt::tt_metal::experimental::CreateGlobalSemaphore(
+                    *mesh_device_, config.shard_grid(), 37, BufferType::L1_SMALL, address);
+            },
+            ThrowsMessage<std::runtime_error>(HasSubstr("outside allocatable L1")));
+    }
+    std::vector<uint32_t> readback;
+    ReadShard(mesh_device_->mesh_command_queue(), readback, small_owner, coord);
+    EXPECT_EQ(readback, expected);
+    {
+        auto semaphore = tt::tt_metal::experimental::CreateGlobalSemaphore(
+            *mesh_device_, config.shard_grid(), 37, BufferType::L1_SMALL, small_owner->address());
+        EXPECT_EQ(semaphore.address(), small_owner->address());
+    }
+    ReadShard(mesh_device_->mesh_command_queue(), readback, small_owner, coord);
+    ASSERT_EQ(readback.size(), expected.size());
+    EXPECT_EQ(readback.front(), 37);
+    // Padding within the written word's alignment block is unspecified; neighboring blocks stay intact.
+    EXPECT_TRUE(std::equal(
+        readback.begin() + alignment / sizeof(uint32_t),
+        readback.end(),
+        expected.begin() + alignment / sizeof(uint32_t)));
+    // A null initializer checks the final valid word without writing unowned memory.
+    EXPECT_EQ(
+        tt::tt_metal::experimental::CreateGlobalSemaphore(
+            *mesh_device_, config.shard_grid(), std::nullopt, BufferType::L1, end - alignment)
+            .address(),
+        end - alignment);
+}
+
+// Different per-core addresses must survive transfers and view destruction without touching neighbors.
+TEST_F(MeshBufferViewTest, DistinctCoreAddressesPreserveBacking) {
+    using namespace tt::tt_metal::experimental::per_core_allocation;
+    DeviceLocalShardedBufferTestConfig config{
+        .num_pages_per_core = {1, 3}, .num_cores = {2, 1}, .page_shape = {1, 256}};
+    DeviceLocalBufferConfig local{
+        .page_size = config.page_size(),
+        .buffer_type = BufferType::L1,
+        .sharding_args = BufferShardingArgs(config.shard_parameters(), config.mem_config)};
+    auto owner = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = config.num_pages() * config.page_size()}, local, mesh_device_.get());
+    const MeshCoordinate coord(0, 0);
+    std::vector<uint32_t> expected(384, 91);
+    WriteShard(mesh_device_->mesh_command_queue(), owner, expected, coord, true);
+    config.num_pages_per_core = {1, 1};
+    local.sharding_args = BufferShardingArgs(config.shard_parameters(), config.mem_config);
+    set_per_core_allocation(local.sharding_args, true);
+    MemoryConfig memory(
+        TensorMemoryLayout::HEIGHT_SHARDED,
+        BufferType::L1,
+        ShardSpec(config.shard_grid(), {1, 64}, ShardOrientation::ROW_MAJOR));
+    set_per_core_allocation(memory, true);
+    const TensorSpec spec(Shape{2, 64}, TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), memory));
+    PerNodeMeshDeviceMemorySpan spans;
+    spans.per_device_spans[coord].per_node_spans = {
+        {CoreCoord(0, 0), {owner->address(), 256}}, {CoreCoord(1, 0), {owner->address() + 256, 256}}};
+    // These legacy transfer helpers require shared ownership; the view factory itself does not.
+    auto view = std::make_shared<MeshBuffer>(create_sram_buffer_view(*mesh_device_, spec, spans));
+    std::vector<uint32_t> values(128, 17);
+    std::fill(values.begin() + 64, values.end(), 29);
+    WriteShard(mesh_device_->mesh_command_queue(), view, values, coord, true);
+    std::vector<uint32_t> readback;
+    ReadShard(mesh_device_->mesh_command_queue(), readback, view, coord);
+    EXPECT_EQ(readback, values);
+    std::fill(expected.begin(), expected.begin() + 64, 17);
+    std::fill(expected.begin() + 256, expected.begin() + 320, 29);
+    view.reset();
+    ReadShard(mesh_device_->mesh_command_queue(), readback, owner, coord);
+    EXPECT_EQ(readback, expected);
+}
+
+TEST_F(MeshBufferTestSuite, CreateOnSingleDeviceSetsAddress) {
+    constexpr DeviceAddr page_size = 1024;
+    const DeviceLocalBufferConfig local{.page_size = page_size, .buffer_type = BufferType::L1};
+    const MeshCoordinate coord = mesh_device_->get_view().get_local_mesh_coord_range().start_coord();
+    auto mesh_buffer = experimental::per_core_allocation::create_on_single_device(
+        ReplicatedBufferConfig{.size = 4 * page_size}, local, mesh_device_.get(), coord);
+    const DeviceAddr device_address = mesh_buffer->get_device_buffer(coord)->address();
+    EXPECT_NE(device_address, 0);
+    EXPECT_EQ(mesh_buffer->address(), device_address);
+}
+
 TEST_F(MeshBufferTest2x4, ShardedBufferInitialization) {
     const DeviceLocalBufferConfig device_local_config{
         .page_size = 1024, .buffer_type = BufferType::DRAM, .bottom_up = false};
@@ -156,6 +409,10 @@ TEST_F(MeshBufferTest2x4, ShardedBufferInitialization) {
     EXPECT_EQ(sharded_buffer->size(), 16 << 10);
     EXPECT_EQ(sharded_buffer->global_layout(), MeshBufferLayout::SHARDED);
     EXPECT_EQ(sharded_buffer->device_local_size(), 2 << 10);
+    EXPECT_THAT(
+        [&] { (void)sharded_buffer->replicated_config(); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("Can only query the replicated config for a replicated MeshBuffer")));
 }
 
 TEST_F(MeshBufferTest2x4, ReplicatedBufferInitialization) {
@@ -168,6 +425,30 @@ TEST_F(MeshBufferTest2x4, ReplicatedBufferInitialization) {
     EXPECT_EQ(replicated_buffer->size(), 16 << 10);
     EXPECT_EQ(replicated_buffer->global_layout(), MeshBufferLayout::REPLICATED);
     EXPECT_EQ(replicated_buffer->device_local_size(), 16 << 10);
+    EXPECT_EQ(replicated_buffer->replicated_config().size, 16 << 10);
+}
+
+TEST_F(MeshBufferTest2x4, CreateViewKeepsSourceConfig) {
+    const DeviceLocalBufferConfig device_local_config{
+        .page_size = 1024, .buffer_type = BufferType::DRAM, .bottom_up = false};
+
+    auto replicated_buffer =
+        MeshBuffer::create(ReplicatedBufferConfig{.size = 16 << 10}, device_local_config, mesh_device_.get());
+    auto replicated_view = MeshBuffer::create_view(
+        *replicated_buffer, device_local_config, mesh_device_.get(), replicated_buffer->address());
+    EXPECT_EQ(replicated_view->address(), replicated_buffer->address());
+    EXPECT_EQ(replicated_view->global_layout(), MeshBufferLayout::REPLICATED);
+    EXPECT_EQ(replicated_view->replicated_config().size, 16 << 10);
+
+    const ShardedBufferConfig sharded_config{
+        .global_size = 16 << 10, .global_buffer_shape = {64, 128}, .shard_shape = {32, 32}};
+    auto sharded_buffer = MeshBuffer::create(sharded_config, device_local_config, mesh_device_.get());
+    auto sharded_view =
+        MeshBuffer::create_view(*sharded_buffer, device_local_config, mesh_device_.get(), sharded_buffer->address());
+    EXPECT_EQ(sharded_view->address(), sharded_buffer->address());
+    EXPECT_EQ(sharded_view->global_layout(), MeshBufferLayout::SHARDED);
+    EXPECT_EQ(sharded_view->size(), 16 << 10);
+    EXPECT_EQ(sharded_view->device_local_size(), 2 << 10);
 }
 
 TEST_F(MeshBufferTestSuite, EnqueueWriteMeshBufferValidSrcSize) {
@@ -224,12 +505,56 @@ TEST_F(MeshBufferTest2x4, Deallocation) {
     EXPECT_FALSE(buffer_view->is_allocated());
 }
 
+// Frees a MeshBuffer after its MeshDevice was closed and another MeshDevice opened the same chip. The free must not
+// reach the new MeshDevice's devices, where it would release an address that a buffer of the new MeshDevice holds.
+TEST(MeshBufferTest, DeallocationAfterMeshDeviceReopened) {
+    const MeshDeviceConfig config(MeshShape(1, 1));
+    const DeviceLocalBufferConfig device_local_config{
+        .page_size = 2048, .buffer_type = BufferType::DRAM, .bottom_up = false};
+    const ReplicatedBufferConfig buffer_config{.size = 2048};
+
+    auto closed_mesh_device =
+        MeshDevice::create(config, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, DispatchCoreType::WORKER);
+    auto stale = MeshBuffer::create(buffer_config, device_local_config, closed_mesh_device.get());
+    closed_mesh_device->close();
+
+    auto mesh_device =
+        MeshDevice::create(config, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, DispatchCoreType::WORKER);
+    auto held = MeshBuffer::create(buffer_config, device_local_config, mesh_device.get());
+    // Its devices are closed, even though the chip is open again, so no device buffer can be built.
+    EXPECT_THAT(
+        [&] { (void)stale->get_device_buffer(MeshCoordinate(0, 0)); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("the MeshBuffer's devices are closed")));
+    stale.reset();
+    auto next = MeshBuffer::create(buffer_config, device_local_config, mesh_device.get());
+    EXPECT_NE(next->address(), held->address());
+
+    next.reset();
+    held.reset();
+    mesh_device->close();
+}
+
+// A MeshBuffer of a closed submesh serves no device buffers, even though the parent keeps the devices open: the close
+// released its allocation, and a new submesh may since have allocated the same address.
+TEST_F(MeshBufferTestSuite, ClosedSubmeshServesNoDeviceBuffers) {
+    const DeviceLocalBufferConfig device_local_config{
+        .page_size = 1024, .buffer_type = BufferType::DRAM, .bottom_up = false};
+    const ReplicatedBufferConfig buffer_config{.size = 1024};
+
+    auto closed_submesh = mesh_device_->create_submesh(MeshShape(1, 1));
+    auto stale = MeshBuffer::create(buffer_config, device_local_config, closed_submesh.get());
+    closed_submesh->close();
+
+    auto submesh = mesh_device_->create_submesh(MeshShape(1, 1));
+    auto live = MeshBuffer::create(buffer_config, device_local_config, submesh.get());
+    EXPECT_THAT(
+        [&] { (void)stale->get_device_buffer(MeshCoordinate(0, 0)); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("the MeshBuffer's MeshDevice is closed")));
+    EXPECT_NE(live->get_device_buffer(MeshCoordinate(0, 0)), nullptr);
+}
+
 TEST(MeshBufferTest, DeallocationWithoutMeshDevice) {
-    // Repeated device init takes very long on TG. Lower the number of iterations.
-    int iterations = 100;
-    if (tt::tt_metal::MetalContext::instance().get_cluster().is_galaxy_cluster()) {
-        iterations = 10;
-    }
+    constexpr int iterations = 100;
 
     for (int i = 0; i < iterations; i++) {
         MeshDeviceConfig config(MeshShape(1, 1));
@@ -246,11 +571,7 @@ TEST(MeshBufferTest, DeallocationWithoutMeshDevice) {
 }
 
 TEST(MeshBufferTest, DeallocationWithMeshDeviceClosed) {
-    // Repeated device init takes very long on TG. Lower the number of iterations.
-    int iterations = 100;
-    if (tt::tt_metal::MetalContext::instance().get_cluster().is_galaxy_cluster()) {
-        iterations = 10;
-    }
+    constexpr int iterations = 100;
 
     for (int i = 0; i < iterations; i++) {
         MeshDeviceConfig config(MeshShape(1, 1));
@@ -266,6 +587,47 @@ TEST(MeshBufferTest, DeallocationWithMeshDeviceClosed) {
     }
 }
 
+TEST(MeshBufferTest, GetDeviceBufferWithoutMeshDevice) {
+    // A device buffer fetched before its MeshDevice is destroyed is not returned after it: its Device is gone.
+    auto mesh_device = MeshDevice::create(
+        MeshDeviceConfig(MeshShape(1, 1)),
+        DEFAULT_L1_SMALL_SIZE,
+        DEFAULT_TRACE_REGION_SIZE,
+        1,
+        DispatchCoreType::WORKER);
+    const DeviceLocalBufferConfig device_local_config{
+        .page_size = 2048, .buffer_type = BufferType::DRAM, .bottom_up = false};
+    auto buffer = MeshBuffer::create(ReplicatedBufferConfig{.size = 2048}, device_local_config, mesh_device.get());
+    const MeshCoordinate coord(0, 0);
+    EXPECT_NE(buffer->get_device_buffer(coord), nullptr);
+
+    mesh_device.reset();
+    EXPECT_ANY_THROW(buffer->get_device_buffer(coord));
+}
+
+TEST(MeshBufferTest, GetDeviceBufferAfterCloseWithTwoDevices) {
+    // Fetching another entry after the close does not make the one fetched before it trusted again.
+    if (tt::tt_metal::GetNumAvailableDevices() < 2) {
+        GTEST_SKIP() << "Needs two devices";
+    }
+    auto mesh_device = MeshDevice::create(
+        MeshDeviceConfig(MeshShape(1, 2)),
+        DEFAULT_L1_SMALL_SIZE,
+        DEFAULT_TRACE_REGION_SIZE,
+        1,
+        DispatchCoreType::WORKER);
+    const DeviceLocalBufferConfig device_local_config{
+        .page_size = 2048, .buffer_type = BufferType::DRAM, .bottom_up = false};
+    auto buffer = MeshBuffer::create(ReplicatedBufferConfig{.size = 2048}, device_local_config, mesh_device.get());
+    const MeshCoordinate fetched(0, 1);
+    const MeshCoordinate other(0, 0);
+    EXPECT_NE(buffer->get_device_buffer(fetched), nullptr);
+
+    mesh_device.reset();
+    EXPECT_ANY_THROW(buffer->get_device_buffer(other));
+    EXPECT_ANY_THROW(buffer->get_device_buffer(fetched));
+}
+
 TEST_F(MeshBufferTest2x4, GetDeviceBuffer) {
     const DeviceLocalBufferConfig device_local_config{
         .page_size = 1024, .buffer_type = BufferType::DRAM, .bottom_up = false};
@@ -277,6 +639,144 @@ TEST_F(MeshBufferTest2x4, GetDeviceBuffer) {
     EXPECT_ANY_THROW(replicated_buffer->get_device_buffer(MeshCoordinate{2, 4}));
 
     EXPECT_NO_THROW(replicated_buffer->get_device_buffer(MeshCoordinate{1, 3}));
+}
+
+TEST_F(MeshBufferTest2x4, GetDeviceBufferForEveryLocalDevice) {
+    // Device buffers other than the reference one are built on first use; each must still be a buffer on its own
+    // device at the lockstep address, and be built only once.
+    const DeviceLocalBufferConfig device_local_config{
+        .page_size = 1024, .buffer_type = BufferType::DRAM, .bottom_up = false};
+    const ShardedBufferConfig buffer_config{
+        .global_size = 16 << 10, .global_buffer_shape = {64, 128}, .shard_shape = {32, 32}};
+    auto mesh_buffer = MeshBuffer::create(buffer_config, device_local_config, mesh_device_.get());
+    // A view over the same address takes the externally-owned path.
+    auto mesh_buffer_view =
+        MeshBuffer::create(buffer_config, device_local_config, mesh_device_.get(), mesh_buffer->address());
+
+    for (const auto& buffer : {mesh_buffer, mesh_buffer_view}) {
+        std::optional<MeshCoordinate> first_local_coord;
+        for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+            if (!mesh_device_->is_local(coord)) {
+                continue;
+            }
+            if (!first_local_coord.has_value()) {
+                first_local_coord = coord;
+            }
+            Buffer* device_buffer = buffer->get_device_buffer(coord);
+            ASSERT_NE(device_buffer, nullptr);
+            EXPECT_EQ(device_buffer->device(), tt::tt_metal::internal::get_device(*mesh_device_, coord));
+            EXPECT_EQ(device_buffer->address(), buffer->address());
+            EXPECT_EQ(device_buffer->size(), buffer->device_local_size());
+            EXPECT_EQ(device_buffer->page_size(), buffer->page_size());
+            EXPECT_EQ(device_buffer->buffer_type(), BufferType::DRAM);
+            EXPECT_EQ(buffer->get_device_buffer(coord), device_buffer);
+        }
+        ASSERT_TRUE(first_local_coord.has_value());
+        EXPECT_EQ(buffer->get_reference_buffer(), buffer->get_device_buffer(*first_local_coord));
+    }
+}
+
+// Local device coordinates in the order MeshBuffer visits them; the first one holds the reference buffer.
+std::vector<MeshCoordinate> local_coords(const MeshDevice& mesh_device) {
+    std::vector<MeshCoordinate> coords;
+    for (const auto& coord : MeshCoordinateRange(mesh_device.shape())) {
+        if (mesh_device.is_local(coord)) {
+            coords.push_back(coord);
+        }
+    }
+    return coords;
+}
+
+TEST_F(MeshBufferTest2x4, GetDeviceBufferConcurrentFirstUse) {
+    // Threads racing on the first use of a device buffer must all get the same one.
+    const DeviceLocalBufferConfig device_local_config{
+        .page_size = 1024, .buffer_type = BufferType::DRAM, .bottom_up = false};
+    const auto coords = local_coords(*mesh_device_);
+    if (coords.size() < 2) {
+        GTEST_SKIP() << "Needs two local devices";
+    }
+    // Not the first device, whose buffer is the reference one and is built at allocation.
+    const MeshCoordinate& coord = coords[1];
+    constexpr int kNumThreads = 8;
+    // A fresh MeshBuffer per round, so that every round races on an entry that is not built yet.
+    constexpr int kNumRounds = 20;
+
+    for (int round = 0; round < kNumRounds; round++) {
+        auto mesh_buffer =
+            MeshBuffer::create(ReplicatedBufferConfig{.size = 16 << 10}, device_local_config, mesh_device_.get());
+        std::vector<Buffer*> device_buffers(kNumThreads, nullptr);
+        std::atomic<bool> start{false};
+        std::vector<std::thread> threads;
+        threads.reserve(kNumThreads);
+        for (int i = 0; i < kNumThreads; i++) {
+            threads.emplace_back([&, i]() {
+                while (!start.load()) {
+                    std::this_thread::yield();
+                }
+                // An exception escaping the thread would terminate the test binary.
+                try {
+                    device_buffers[i] = mesh_buffer->get_device_buffer(coord);
+                } catch (const std::exception& e) {
+                    ADD_FAILURE() << e.what();
+                }
+            });
+        }
+        start = true;
+        for (auto& thread : threads) {
+            thread.join();
+        }
+
+        ASSERT_NE(device_buffers[0], nullptr);
+        for (auto* device_buffer : device_buffers) {
+            EXPECT_EQ(device_buffer, device_buffers[0]);
+        }
+        EXPECT_EQ(device_buffers[0]->address(), mesh_buffer->address());
+        EXPECT_EQ(mesh_buffer->get_device_buffer(coord), device_buffers[0]);
+    }
+}
+
+TEST_F(MeshBufferTest2x4, GetDeviceBufferAfterDeallocate) {
+    // After deallocate() the address may already belong to another buffer, so no device buffer is returned, whether it
+    // was built before or not.
+    const auto coords = local_coords(*mesh_device_);
+    if (coords.size() < 2) {
+        GTEST_SKIP() << "Needs two local devices";
+    }
+    const DeviceLocalBufferConfig device_local_config{
+        .page_size = 1024, .buffer_type = BufferType::DRAM, .bottom_up = false};
+    const ReplicatedBufferConfig buffer_config{.size = 16 << 10};
+    auto used_buffer = MeshBuffer::create(buffer_config, device_local_config, mesh_device_.get());
+    EXPECT_NE(used_buffer->get_device_buffer(coords[1]), nullptr);
+    auto unused_buffer = MeshBuffer::create(buffer_config, device_local_config, mesh_device_.get());
+
+    for (const auto& mesh_buffer : {used_buffer, unused_buffer}) {
+        mesh_buffer->deallocate();
+        EXPECT_FALSE(mesh_buffer->is_allocated());
+        // The reference buffer and the second device's buffer.
+        EXPECT_ANY_THROW(mesh_buffer->get_device_buffer(coords[0]));
+        EXPECT_ANY_THROW(mesh_buffer->get_device_buffer(coords[1]));
+    }
+}
+
+TEST_F(MeshBufferTestSuite, UniqueId) {
+    const DeviceLocalBufferConfig device_local_config{
+        .page_size = 1024, .buffer_type = BufferType::DRAM, .bottom_up = false};
+    const ReplicatedBufferConfig buffer_config{.size = 16 << 10};
+    auto owner = MeshBuffer::create(buffer_config, device_local_config, mesh_device_.get());
+    auto other = MeshBuffer::create(buffer_config, device_local_config, mesh_device_.get());
+
+    const auto owner_id = owner->unique_id();
+    ASSERT_TRUE(owner_id.has_value());
+    ASSERT_TRUE(other->unique_id().has_value());
+    EXPECT_NE(*owner_id, *other->unique_id());
+
+    // A MeshBuffer created at an explicit address doesn't own the allocation.
+    auto view = MeshBuffer::create(buffer_config, device_local_config, mesh_device_.get(), owner->address());
+    EXPECT_FALSE(view->unique_id().has_value());
+
+    // The ID identifies the allocation for the MeshBuffer's lifetime, as Buffer::unique_id() does.
+    owner->deallocate();
+    EXPECT_EQ(owner->unique_id(), owner_id);
 }
 
 TEST_F(MeshBufferTestSuite, MoveConstructor) {
@@ -560,7 +1060,7 @@ TEST_F(MeshBufferTestSuite, ColMajorShardingAndReplication) {
     DeviceLocalBufferConfig per_device_buffer_config{
         .page_size = single_tile_size, .buffer_type = BufferType::DRAM, .bottom_up = true};
 
-    std::vector<Shape2D> global_buffer_shapes = {{256, 64}, {1024, 1024}, {128, 32}, {512, 64}, {2048, 256}};
+    std::vector<Shape2D> global_buffer_shapes = {{256, 64}, {1024, 1024}, {256, 32}, {512, 64}, {2048, 256}};
 
     for (auto global_buffer_shape : global_buffer_shapes) {
         Shape2D shard_shape = {global_buffer_shape.height() / mesh_device_->num_rows(), 0};
@@ -1057,6 +1557,82 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryFullRange) {
     }
 }
 
+// A region write from pinned memory takes its host pointer as the region's first byte, as the unpinned path does.
+TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryRegion) {
+    if (!tt_metal::experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc) {
+        GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
+        return;
+    }
+    const uint32_t single_tile_size = ::tt::tile_size(DataFormat::UInt32);
+    DeviceLocalBufferConfig per_device_buffer_config{
+        .page_size = single_tile_size, .buffer_type = BufferType::DRAM, .bottom_up = true};
+    const uint32_t tiles_per_device = 128;
+    const uint32_t bytes_per_device = tiles_per_device * single_tile_size;
+    ReplicatedBufferConfig global_buffer_config{.size = bytes_per_device};
+    auto mesh_buffer = MeshBuffer::create(global_buffer_config, per_device_buffer_config, mesh_device_.get());
+
+    // Pages [32, 64) come from the same pages of a pinned image of the whole buffer. Reading from the pointer plus the
+    // region offset would take pages [64, 96) instead, which are still inside the pinned range.
+    const uint32_t region_first_page = 32;
+    const uint32_t region_num_pages = 32;
+    const BufferRegion region(region_first_page * single_tile_size, region_num_pages * single_tile_size);
+
+    constexpr int device_read_align{64};
+    using AlignedWords = std::vector<uint32_t, ttsl::aligned_allocator<uint32_t, device_read_align>>;
+    auto src = std::make_shared<AlignedWords>(bytes_per_device / sizeof(uint32_t), 0);
+    std::iota(src->begin(), src->end(), 0);
+    HostBuffer host_buffer(ttsl::Span<uint32_t>(src->data(), src->size()), MemoryPin(src));
+    AlignedWords zeros(bytes_per_device / sizeof(uint32_t), 0);
+    AlignedWords dst(bytes_per_device / sizeof(uint32_t), 0);
+
+    AlignedWords expected = zeros;
+    const auto region_first_word = region.offset / sizeof(uint32_t);
+    const auto region_end_word = region_first_word + (region.size / sizeof(uint32_t));
+    std::copy(src->begin() + region_first_word, src->begin() + region_end_word, expected.begin() + region_first_word);
+
+    distributed::MeshCoordinateRange coord_range(mesh_device_->shape());
+    auto pinned_shared = tt_metal::experimental::PinnedMemory::Create(
+        *mesh_device_,
+        MeshCoordinateRangeSet(coord_range),
+        host_buffer,
+        /*map_to_noc=*/true);
+    ASSERT_TRUE(pinned_shared);
+    auto& cq = mesh_device_->mesh_command_queue();
+    for (const auto& coord : coord_range) {
+        auto clear_transfer = distributed::ShardDataTransfer{coord}
+                                  .host_data(static_cast<void*>(zeros.data()))
+                                  .region(BufferRegion(0, bytes_per_device));
+        cq.enqueue_write_shards(mesh_buffer, {clear_transfer}, /*blocking=*/true);
+
+        auto write_transfer =
+            distributed::ShardDataTransfer{coord}
+                .host_data(static_cast<void*>(reinterpret_cast<uint8_t*>(src->data()) + region.offset))
+                .region(region);
+        tt_metal::experimental::ShardDataTransferSetPinnedMemory(write_transfer, pinned_shared);
+        // The copy path puts the payload in the issue queue during the call; the pinned path writes only commands.
+        // (lock_may_block() can't tell them apart: the barrier event is dropped if the write has already completed.)
+        auto& sysmem = mesh_device_->impl().get_device(coord)->sysmem_manager();
+        const auto cq_id = static_cast<uint8_t>(cq.id());
+        const uint32_t issue_queue_size = sysmem.get_issue_queue_size(cq_id);
+        const uint32_t issue_wr_ptr_before = sysmem.get_issue_queue_write_ptr(cq_id);
+        cq.enqueue_write_shards(mesh_buffer, {write_transfer}, /*blocking=*/false);
+        const uint32_t issue_bytes =
+            (sysmem.get_issue_queue_write_ptr(cq_id) + issue_queue_size - issue_wr_ptr_before) % issue_queue_size;
+        EXPECT_LT(issue_bytes, region.size) << "shard " << coord << ": the write went through the issue queue";
+
+        // Read back the whole shard through the hugepage.
+        std::fill(dst.begin(), dst.end(), 0);
+        auto read_transfer = distributed::ShardDataTransfer{coord}
+                                 .host_data(static_cast<void*>(dst.data()))
+                                 .region(BufferRegion(0, bytes_per_device));
+        cq.enqueue_read_shards({read_transfer}, mesh_buffer, /*blocking=*/true);
+        const auto first_mismatch = static_cast<size_t>(
+            std::distance(expected.begin(), std::mismatch(expected.begin(), expected.end(), dst.begin()).first));
+        EXPECT_EQ(first_mismatch, expected.size()) << "shard " << coord << ": word " << first_mismatch << " is "
+                                                   << dst[first_mismatch] << ", expected " << expected[first_mismatch];
+    }
+}
+
 TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryWaitsOnClose) {
     if (!tt_metal::experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc) {
         GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
@@ -1349,6 +1925,73 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryFullRangeUnaligned
     }
 }
 
+// Slow dispatch writes a shard with a pin attached synchronously. Page writes large enough for DMA read straight from
+// the pinned pages, smaller ones go over MMIO, and pages outside the pinned range go through the driver's bounce
+// buffer. Each case overwrites the source as soon as the write returns, so a write that still read host memory
+// afterwards would read back the overwrite.
+TEST_F(SlowDispatchMeshBufferTest, WriteShardFromPinnedHostMemory) {
+    if (!tt_metal::experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc) {
+        GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
+    }
+    const uint32_t dma_min_bytes =
+        tt::tt_metal::MetalContext::instance().hal().get_dma_write_min_bytes(tt::umd::IoOrdering::Relaxed);
+    if (dma_min_bytes == UINT32_MAX) {
+        GTEST_SKIP() << "This architecture has no DMA writes";
+    }
+
+    struct Case {
+        const char* name;
+        uint32_t page_size;
+        bool pin_whole_source;
+    };
+    const std::vector<Case> cases = {
+        {"DMA from pinned pages", dma_min_bytes, true},
+        {"MMIO", 2048, true},
+        {"DMA from bounce buffer past the pinned range", dma_min_bytes, false},
+    };
+
+    constexpr int device_read_align = 64;
+    // The source starts this far into its allocation, so it starts partway into the pinned mapping's first page.
+    constexpr size_t source_offset_words = 16;
+    constexpr uint32_t pages = 8;
+    const MeshCoordinate coord(0, 0);
+    auto& cq = mesh_device_->mesh_command_queue();
+
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        const uint32_t bytes = pages * c.page_size;
+        const size_t words = bytes / sizeof(uint32_t);
+        DeviceLocalBufferConfig per_device_buffer_config{
+            .page_size = c.page_size, .buffer_type = BufferType::DRAM, .bottom_up = true};
+        auto mesh_buffer =
+            MeshBuffer::create(ReplicatedBufferConfig{.size = bytes}, per_device_buffer_config, mesh_device_.get());
+
+        auto src = std::make_shared<std::vector<uint32_t, ttsl::aligned_allocator<uint32_t, device_read_align>>>(
+            words + source_offset_words, 0);
+        uint32_t* data = src->data() + source_offset_words;
+        std::iota(data, data + words, c.page_size);
+        const std::vector<uint32_t> expected(data, data + words);
+
+        const size_t pinned_words = c.pin_whole_source ? words : words / 2;
+        HostBuffer pinned_part(ttsl::Span<uint32_t>(data, pinned_words), MemoryPin(src));
+        auto pinned = tt_metal::experimental::PinnedMemory::Create(
+            *mesh_device_, MeshCoordinateRangeSet(MeshCoordinateRange(coord, coord)), pinned_part, /*map_to_noc=*/true);
+        ASSERT_TRUE(pinned);
+
+        auto write_transfer =
+            distributed::ShardDataTransfer{coord}.host_data(static_cast<void*>(data)).region(BufferRegion(0, bytes));
+        tt_metal::experimental::ShardDataTransferSetPinnedMemory(write_transfer, pinned);
+        cq.enqueue_write_shards(mesh_buffer, {write_transfer}, /*blocking=*/false);
+        std::fill(data, data + words, 0xdeadbeef);
+
+        std::vector<uint32_t> dst(words, 0);
+        auto read_transfer =
+            distributed::ShardDataTransfer{coord}.host_data(static_cast<void*>(dst.data())).region(BufferRegion(0, bytes));
+        cq.enqueue_read_shards({read_transfer}, mesh_buffer, /*blocking=*/true);
+        EXPECT_EQ(dst, expected);
+    }
+}
+
 TEST_F(MeshBufferTestSuite, EnqueueProgramAfterPinnedMemoryWriteRerunsCorrectly) {
     if (!tt_metal::experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc) {
         GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
@@ -1370,7 +2013,7 @@ TEST_F(MeshBufferTestSuite, EnqueueProgramAfterPinnedMemoryWriteRerunsCorrectly)
     std::vector<uint16_t> input(single_tile_size / sizeof(uint16_t), 1);
     EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(), input_buffer, input, /*blocking=*/true);
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(*this->mesh_device_);
     auto kernel = CreateKernel(
         program,
         "tests/tt_metal/tt_metal/test_kernels/misc/full_grid_eltwise_device_reuse.cpp",
@@ -1590,6 +2233,7 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteDeviceLocalWidthShardedBufferWithPinnedM
 
     auto distributed_host_buffer = DistributedHostBuffer::create(mesh_device_->shape());
     distributed_host_buffer.emplace_shard(coord, [&host_buffer]() { return host_buffer; });
+    tt::tt_metal::test::HostTransferStatsScope transfer_stats;
     mesh_device_->mesh_command_queue().enqueue_write(buf, distributed_host_buffer, /*blocking=*/false);
     EXPECT_TRUE(pinned_shared->lock_may_block());
 
@@ -1597,6 +2241,14 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteDeviceLocalWidthShardedBufferWithPinnedM
     ReadShard(mesh_device_->mesh_command_queue(), dst, buf, coord);
     ASSERT_EQ(dst.size(), expected.size());
     EXPECT_EQ(dst, expected);
+
+    // The pinned write's interval closes once the device has read the host memory, not when the command is issued.
+    Finish(mesh_device_->mesh_command_queue());
+    if (tt::tt_metal::test::buffer_transfers_recorded()) {
+        const auto writes = transfer_stats.totals(tt::tt_metal::test::buffer_write_category());
+        EXPECT_EQ(writes.bytes, buf_size);
+        EXPECT_GT(writes.busy, HostTransferStats::Clock::duration::zero());
+    }
 }
 
 TEST_F(MeshBufferTestSuite, EnqueueWriteDeviceLocalShardedBufferWithCoreFilter) {
@@ -1629,8 +2281,19 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteDeviceLocalShardedBufferWithCoreFilter) 
     CoreRangeSet filter(CoreRange(CoreCoord(0, 0), CoreCoord(0, 0)));
     DistributedHostBuffer distributed_host_buffer = DistributedHostBuffer::create(mesh_device_->shape());
     distributed_host_buffer.emplace_shard(coord, [newest]() { return HostBuffer(newest); });
-    tt::tt_metal::experimental::core_subset_write::enqueue_write(
-        mesh_device_->mesh_command_queue(), *buf, distributed_host_buffer, /*blocking=*/true, filter);
+    {
+        tt::tt_metal::test::HostTransferStatsScope transfer_stats;
+        tt::tt_metal::experimental::core_subset_write::enqueue_write(
+            mesh_device_->mesh_command_queue(), *buf, distributed_host_buffer, /*blocking=*/true, filter);
+        Finish(mesh_device_->mesh_command_queue());
+        if (tt::tt_metal::test::buffer_transfers_recorded()) {
+            // Only the filtered core's pages count as written.
+            const auto& pages_per_core = test_config.num_pages_per_core;
+            EXPECT_EQ(
+                transfer_stats.totals(tt::tt_metal::test::buffer_write_category()).bytes,
+                pages_per_core.height() * pages_per_core.width() * test_config.page_size());
+        }
+    }
 
     std::vector<uint32_t> dst_vec;
     ReadShard(mesh_device_->mesh_command_queue(), dst_vec, buf, coord);
@@ -1680,6 +2343,119 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteWithNullFilterIsEquivalent) {
     ReadShard(mesh_device_->mesh_command_queue(), out_b, buf_default, coord);
     EXPECT_EQ(out_a, out_b);
     EXPECT_EQ(out_a, src_vec);
+}
+
+TEST_F(MeshBufferTestSuite, HostTransferStatsCountShardWritesAndReads) {
+    if (!tt::tt_metal::test::buffer_transfers_recorded()) {
+        GTEST_SKIP() << "Buffer transfers are not recorded on this target";
+    }
+    const uint32_t buf_size = 64 * 1024;
+    DeviceLocalBufferConfig per_device_buffer_config{
+        .page_size = 2048, .buffer_type = BufferType::DRAM, .bottom_up = false};
+    auto buf =
+        MeshBuffer::create(ReplicatedBufferConfig{.size = buf_size}, per_device_buffer_config, mesh_device_.get());
+    const MeshCoordinate coord = *MeshCoordinateRange(mesh_device_->shape()).begin();
+    if (!mesh_device_->impl().is_local(coord)) {
+        GTEST_SKIP() << "The first shard is not on this host";
+    }
+    std::vector<uint32_t> src(buf_size / sizeof(uint32_t));
+    std::iota(src.begin(), src.end(), 0);
+
+    tt::tt_metal::test::HostTransferStatsScope transfer_stats;
+    WriteShard(mesh_device_->mesh_command_queue(), buf, src, coord, /*blocking=*/false);
+    std::vector<uint32_t> dst;
+    ReadShard(mesh_device_->mesh_command_queue(), dst, buf, coord);
+    EXPECT_EQ(dst, src);
+    Finish(mesh_device_->mesh_command_queue());
+
+    const auto writes = transfer_stats.totals(tt::tt_metal::test::buffer_write_category());
+    EXPECT_EQ(writes.bytes, buf_size);
+    EXPECT_EQ(writes.transfers, 1u);
+    EXPECT_GT(writes.busy, HostTransferStats::Clock::duration::zero());
+    const auto reads = transfer_stats.totals(tt::tt_metal::test::buffer_read_category());
+    EXPECT_EQ(reads.bytes, buf_size);
+    EXPECT_EQ(reads.transfers, 1u);
+    EXPECT_GT(reads.busy, HostTransferStats::Clock::duration::zero());
+}
+
+TEST_F(MeshBufferTestSuite, HostTransferStatsCountReplicatedMeshBufferWrite) {
+    if (!tt::tt_metal::test::buffer_transfers_recorded()) {
+        GTEST_SKIP() << "Buffer transfers are not recorded on this target";
+    }
+    const uint32_t buf_size = 32 * 1024;
+    DeviceLocalBufferConfig per_device_buffer_config{
+        .page_size = 1024, .buffer_type = BufferType::DRAM, .bottom_up = false};
+    auto buf =
+        MeshBuffer::create(ReplicatedBufferConfig{.size = buf_size}, per_device_buffer_config, mesh_device_.get());
+    std::vector<uint32_t> src(buf_size / sizeof(uint32_t), 7);
+    uint64_t num_local_devices = 0;
+    for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+        num_local_devices += mesh_device_->impl().is_local(coord) ? 1 : 0;
+    }
+
+    tt::tt_metal::test::HostTransferStatsScope transfer_stats;
+    EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(), buf, src, /*blocking=*/true);
+    Finish(mesh_device_->mesh_command_queue());
+
+    EXPECT_EQ(transfer_stats.totals(tt::tt_metal::test::buffer_write_category()).bytes, buf_size * num_local_devices);
+}
+
+TEST_F(MeshBufferTestSuite, HostTransferStatsCountShardedMeshBufferWriteAndRead) {
+    if (!tt::tt_metal::test::buffer_transfers_recorded()) {
+        GTEST_SKIP() << "Buffer transfers are not recorded on this target";
+    }
+    for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+        if (!mesh_device_->impl().is_local(coord)) {
+            GTEST_SKIP() << "Expected byte counts assume every shard is on this host";
+        }
+    }
+    const uint32_t shard_w = 1024;
+    const Shape2D global_buffer_shape{mesh_device_->num_rows(), shard_w * mesh_device_->num_cols()};
+    const uint32_t global_size = global_buffer_shape.height() * global_buffer_shape.width() * sizeof(uint32_t);
+    const DeviceLocalBufferConfig per_device_config{
+        .page_size = shard_w * sizeof(uint32_t), .buffer_type = BufferType::DRAM, .bottom_up = false};
+    const ShardedBufferConfig sharded_config{
+        .global_size = global_size,
+        .global_buffer_shape = global_buffer_shape,
+        .shard_shape = {1, shard_w},
+        .shard_orientation = ShardOrientation::ROW_MAJOR,
+    };
+    auto buf = MeshBuffer::create(sharded_config, per_device_config, mesh_device_.get());
+    std::vector<uint32_t> src(global_buffer_shape.height() * global_buffer_shape.width());
+    std::iota(src.begin(), src.end(), 0);
+
+    tt::tt_metal::test::HostTransferStatsScope transfer_stats;
+    EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(), buf, src);
+    std::vector<uint32_t> dst;
+    EnqueueReadMeshBuffer(mesh_device_->mesh_command_queue(), dst, buf);
+    EXPECT_EQ(dst, src);
+    Finish(mesh_device_->mesh_command_queue());
+
+    EXPECT_EQ(transfer_stats.totals(tt::tt_metal::test::buffer_write_category()).bytes, global_size);
+    EXPECT_EQ(transfer_stats.totals(tt::tt_metal::test::buffer_read_category()).bytes, global_size);
+}
+
+TEST_F(MeshBufferTestSuite, HostTransferStatsRecordNothingWhileOff) {
+    const uint32_t buf_size = 8 * 1024;
+    DeviceLocalBufferConfig per_device_buffer_config{
+        .page_size = 1024, .buffer_type = BufferType::DRAM, .bottom_up = false};
+    auto buf =
+        MeshBuffer::create(ReplicatedBufferConfig{.size = buf_size}, per_device_buffer_config, mesh_device_.get());
+    const MeshCoordinate coord = *MeshCoordinateRange(mesh_device_->shape()).begin();
+    std::vector<uint32_t> src(buf_size / sizeof(uint32_t), 3);
+
+    auto& stats = MetalContext::instance().host_transfer_stats();
+    const bool was_enabled = stats.enabled();
+    stats.reset();
+    stats.set_enabled(false);
+    WriteShard(mesh_device_->mesh_command_queue(), buf, src, coord, /*blocking=*/true);
+    std::vector<uint32_t> dst;
+    ReadShard(mesh_device_->mesh_command_queue(), dst, buf, coord);
+    Finish(mesh_device_->mesh_command_queue());
+    stats.set_enabled(was_enabled);
+
+    EXPECT_EQ(dst, src);
+    EXPECT_TRUE(stats.summary_rows().empty());
 }
 
 // On a single host all coords are local, so this test exercises the SD sharded buffer
@@ -1735,6 +2511,76 @@ TEST_F(SDMeshBufferFixture, ShardedBufferWriteReadRoundtrip) {
     EnqueueReadMeshBuffer(mesh_device_->mesh_command_queue(), dst, mesh_buffer);
 
     EXPECT_EQ(dst, src);
+}
+
+TEST_F(SDMeshBufferFixture, HostTransferStatsCountWritesAndReads) {
+    if (!tt::tt_metal::test::buffer_transfers_recorded()) {
+        GTEST_SKIP() << "Buffer transfers are not recorded on this target";
+    }
+    const uint32_t shard_w = 1024;
+    const Shape2D global_buffer_shape{mesh_device_->num_rows(), shard_w * mesh_device_->num_cols()};
+    const uint32_t global_size = global_buffer_shape.height() * global_buffer_shape.width() * sizeof(uint32_t);
+    const DeviceLocalBufferConfig per_device_config{
+        .page_size = shard_w * sizeof(uint32_t), .buffer_type = BufferType::DRAM, .bottom_up = false};
+    const ShardedBufferConfig sharded_config{
+        .global_size = global_size,
+        .global_buffer_shape = global_buffer_shape,
+        .shard_shape = {1, shard_w},
+        .shard_orientation = ShardOrientation::ROW_MAJOR,
+    };
+    auto mesh_buffer = MeshBuffer::create(sharded_config, per_device_config, mesh_device_.get());
+    std::vector<uint32_t> src(global_buffer_shape.height() * global_buffer_shape.width());
+    std::iota(src.begin(), src.end(), 0);
+
+    tt::tt_metal::test::HostTransferStatsScope transfer_stats;
+    EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(), mesh_buffer, src);
+    std::vector<uint32_t> dst;
+    EnqueueReadMeshBuffer(mesh_device_->mesh_command_queue(), dst, mesh_buffer);
+    EXPECT_EQ(dst, src);
+
+    // Slow dispatch transfers are done when the call returns, and each shard is one transfer.
+    const auto writes = transfer_stats.totals(HostTransferCategory::BufferWriteSlowDispatch);
+    EXPECT_EQ(writes.bytes, global_size);
+    EXPECT_EQ(writes.transfers, mesh_device_->num_devices());
+    EXPECT_GT(writes.busy, HostTransferStats::Clock::duration::zero());
+    const auto reads = transfer_stats.totals(HostTransferCategory::BufferReadSlowDispatch);
+    EXPECT_EQ(reads.bytes, global_size);
+    EXPECT_EQ(reads.transfers, mesh_device_->num_devices());
+    EXPECT_GT(reads.busy, HostTransferStats::Clock::duration::zero());
+}
+
+TEST_F(SDMeshBufferFixture, HostTransferStatsCountOnlyCoreFilteredPages) {
+    if (!tt::tt_metal::test::buffer_transfers_recorded()) {
+        GTEST_SKIP() << "Buffer transfers are not recorded on this target";
+    }
+    CoreCoord core_grid_size = mesh_device_->compute_with_storage_grid_size();
+    DeviceLocalShardedBufferTestConfig test_config{
+        .num_pages_per_core = {2, 2},
+        .num_cores = {core_grid_size.x, core_grid_size.y},
+        .page_shape = {1, 1024},
+        .mem_config = TensorMemoryLayout::HEIGHT_SHARDED};
+    DeviceLocalBufferConfig per_device_buffer_config{
+        .page_size = test_config.page_size(),
+        .buffer_type = BufferType::L1,
+        .sharding_args = BufferShardingArgs(test_config.shard_parameters(), test_config.mem_config),
+        .bottom_up = false};
+    const uint32_t buf_size = test_config.num_pages() * test_config.page_size();
+    auto buf =
+        MeshBuffer::create(ReplicatedBufferConfig{.size = buf_size}, per_device_buffer_config, mesh_device_.get());
+    const MeshCoordinate coord(0, 0);
+    std::vector<uint32_t> src(buf_size / sizeof(uint32_t), 0x55555555u);
+    DistributedHostBuffer distributed_host_buffer = DistributedHostBuffer::create(mesh_device_->shape());
+    distributed_host_buffer.emplace_shard(coord, [src]() { return HostBuffer(src); });
+    CoreRangeSet filter(CoreRange(CoreCoord(0, 0), CoreCoord(0, 0)));
+
+    tt::tt_metal::test::HostTransferStatsScope transfer_stats;
+    tt::tt_metal::experimental::core_subset_write::enqueue_write(
+        mesh_device_->mesh_command_queue(), *buf, distributed_host_buffer, /*blocking=*/true, filter);
+
+    const auto& pages_per_core = test_config.num_pages_per_core;
+    EXPECT_EQ(
+        transfer_stats.totals(HostTransferCategory::BufferWriteSlowDispatch).bytes,
+        pages_per_core.height() * pages_per_core.width() * test_config.page_size());
 }
 
 }  // namespace

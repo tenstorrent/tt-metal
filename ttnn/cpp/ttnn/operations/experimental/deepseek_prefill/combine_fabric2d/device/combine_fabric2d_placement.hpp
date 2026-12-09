@@ -9,7 +9,7 @@
 #include <optional>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include "ttnn/distributed/types.hpp"
 #include "kernels/dataflow/combine_fabric2d_stream.hpp"
@@ -17,6 +17,7 @@
 namespace ttnn::operations::experimental::deepseek_prefill::combine_fabric2d {
 
 using cmbf2d::make_stream_id;
+using cmbf2d::reverse_stream;
 using cmbf2d::stream_count;
 using cmbf2d::stream_is_cw;
 using cmbf2d::StreamId;

@@ -11,17 +11,19 @@
 
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt_metal.hpp>
 #include "context/metal_env_accessor.hpp"
 #include "dispatch/dispatch_query_manager.hpp"
-#include "dprint_server.hpp"
+#include "impl/debug/dprint_server.hpp"
 #include "fabric/fabric_host_utils.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/profiler/host_capture.hpp"
 #include "impl/context/context_descriptor.hpp"
 #include "firmware/command_queue_initializer.hpp"
 #include "firmware/profiler_initializer.hpp"
 #include "firmware/fabric_firmware_initializer.hpp"
 #include "firmware/dispatch_kernel_initializer.hpp"
+#include "impl/streaming_profiler/sync/link_sync.hpp"
+#include "impl/streaming_profiler/sync/tile_sync.hpp"
 
 #include <experimental/fabric/control_plane.hpp>
 #include <experimental/fabric/fabric_types.hpp>
@@ -31,7 +33,7 @@
 #include "dispatch/topology.hpp"
 #include "dispatch/system_memory_manager.hpp"
 
-#include <device.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "device_impl.hpp"
 
 using namespace tt::tt_metal;
@@ -398,33 +400,41 @@ void DeviceManager::add_devices_to_pool(const std::vector<ChipId>& device_ids) {
         }
     }
 
+    // Only can launch Fabric if all devices in the local fabric meshes are active.
+    // Checked before activating any device so that a rejected open leaves no devices open.
+    tt_fabric::FabricConfig fabric_config = ctx_.get_fabric_config();
+    if (tt_fabric::is_tt_fabric_config(fabric_config) and
+        tt_fabric::has_flag(ctx_.get_fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC) and
+        !env_impl_.get_cluster().is_mock_or_emulated()) {
+        const auto& control_plane = env_impl_.get_control_plane();
+        for (const auto& mesh_id : control_plane.get_local_mesh_id_bindings()) {
+            for (const auto& mesh_coord : control_plane.get_coord_range(mesh_id, tt_fabric::MeshScope::LOCAL)) {
+                const auto fabric_chip_id = control_plane.get_mesh_graph().coordinate_to_chip(mesh_id, mesh_coord);
+                const ChipId device_id = control_plane.get_physical_chip_id_from_fabric_node_id(
+                    tt_fabric::FabricNodeId(mesh_id, fabric_chip_id));
+                // Fabric currently requires all devices to be active
+                TT_FATAL(
+                    devices_to_activate.contains(device_id) || this->is_device_active(device_id),
+                    "Fabric is being used but Device {} is not active. "
+                    "This may indicate that the fabric was launched on a subset of the devices available in the "
+                    "system, which is currently not supported. "
+                    "To launch on a subset of devices, first create a MeshDevice of the full system size, then create "
+                    "submeshes accordingly.\n"
+                    "For example, on a 6u system (8x4), if you wanted to run a 2x4 workload you could do:\n"
+                    "ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)\n"
+                    "mesh_device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(8, 4))\n"
+                    "submesh = mesh_device.create_submesh(ttnn.MeshShape(2, 4))",
+                    device_id);
+            }
+        }
+    }
+
     std::vector<Device*> activated_devices;
     activated_devices.reserve(devices_to_activate.size());
     for (const auto& device_id : devices_to_activate) {
         if (not this->is_device_active(device_id)) {
             this->activate_device(device_id);
             activated_devices.push_back(this->get_device(device_id));
-        }
-    }
-
-    // Only can launch Fabric if all devices are active
-    tt_fabric::FabricConfig fabric_config = ctx_.get_fabric_config();
-    if (tt_fabric::is_tt_fabric_config(fabric_config) and
-        (env_impl_.get_cluster().mmio_chip_ids().size() != env_impl_.get_cluster().all_chip_ids().size())) {
-        for (int i = 0; i < env_impl_.get_cluster().number_of_devices(); i++) {
-            // Fabric currently requires all devices to be active
-            TT_FATAL(
-                this->is_device_active(i),
-                "Fabric is being used but Device {} is not active. "
-                "This may indicate that the fabric was launched on a subset of the devices available in the system, "
-                "which is currently not supported. "
-                "To launch on a subset of devices, first create a MeshDevice of the full system size, then create "
-                "submeshes accordingly.\n"
-                "For example, on a 6u system (8x4), if you wanted to run a 2x4 workload you could do:\n"
-                "ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)\n"
-                "mesh_device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(4, 8))\n"
-                "submeshes = mesh_device.create_submeshes(ttnn.MeshShape(2,8))",
-                i);
         }
     }
 
@@ -447,7 +457,7 @@ void DeviceManager::add_devices_to_pool(const std::vector<ChipId>& device_ids) {
 }
 
 void DeviceManager::initialize_profiler() {
-    auto active_devices = this->get_all_active_devices_impl();
+    auto active_devices = this->get_all_active_devices();
     initializers_[ProfilerInitializer::key] =
         std::make_unique<ProfilerInitializer>(descriptor_, skip_remote_devices_, ctx_.profiler_state_manager().get());
     initializers_[ProfilerInitializer::key]->init(active_devices, init_done_);
@@ -461,7 +471,15 @@ void DeviceManager::initialize_fabric_and_dispatch_fw() {
             tt::LogMetal, "Initializing Fabric and Dispatch Firmware for Galaxy cluster (this may take a few minutes)");
     }
 
-    auto active_devices = this->get_all_active_devices_impl();
+    auto active_devices = this->get_all_active_devices();
+
+    // These run before the fabric and dispatch firmware start. Measuring the tile clock offsets needs the Tensix, eth
+    // and DRAM cores to itself, and a fabric router that runs the device-to-device sync must not read what an earlier
+    // process left in its L1.
+    if (env_impl_.get_rtoptions().get_streaming_profiler_enabled()) {
+        streaming_profiler::measure_tile_clock_offsets(active_devices, ctx_.get_context_id());
+        streaming_profiler::link_sync::clear_port_state(active_devices, ctx_.get_context_id());
+    }
 
     initializers_[FabricFirmwareInitializer::key] =
         std::make_unique<FabricFirmwareInitializer>(descriptor_, env_impl_.get_control_plane());
@@ -474,6 +492,11 @@ void DeviceManager::initialize_fabric_and_dispatch_fw() {
     initializers_[DispatchKernelInitializer::key]->configure();
     initializers_[FabricFirmwareInitializer::key]->configure();
 
+    // The fabric routers change the ethernet keepalive traffic, so rates of the running system are measured now.
+    for (auto* device : active_devices) {
+        host_capture::after_firmware_start(ctx_, *device);
+    }
+
     log_trace(tt::LogMetal, "Fabric and Dispatch Firmware initialized");
 }
 
@@ -485,7 +508,7 @@ void DeviceManager::reset_dispatch_topology() {
 void DeviceManager::initialize_dispatch_firmware(bool force_recreate_topology) {
     // This function is used by DispatchContext for manual FD setup.
     // It will re initialize the dispatch firmware on the active devices after it was manually disabled
-    auto active_devices = this->get_all_active_devices_impl();
+    auto active_devices = this->get_all_active_devices();
     init_done_.erase(DispatchKernelInitializer::key);
     if (force_recreate_topology) {
         reset_dispatch_topology();
@@ -538,7 +561,7 @@ const std::unordered_set<CoreCoord>& DeviceManager::get_virtual_dispatch_routing
 }
 
 void DeviceManager::init_firmware_on_active_devices() {
-    auto active_devices = this->get_all_active_devices_impl();
+    auto active_devices = this->get_all_active_devices();
 
     initializers_[CommandQueueInitializer::key] =
         std::make_unique<CommandQueueInitializer>(descriptor_, skip_remote_devices_);
@@ -559,27 +582,14 @@ DeviceManager::DeviceManager(MetalEnv& env, MetalContext& ctx) :
     log_debug(tt::LogMetal, "DeviceManager constructor");
 }
 
-Device* DeviceManager::get_active_device_internal(ChipId device_id) const {
+Device* DeviceManager::get_active_device(ChipId device_id) const {
     auto* device = get_device(device_id);
     TT_ASSERT(device != nullptr, "DeviceManager does not contain device {}", device_id);
     TT_ASSERT(device->is_initialized(), "Device {} is not initialized", device_id);
     return device;
 }
 
-IDevice* DeviceManager::get_active_device(ChipId device_id) const { return get_active_device_internal(device_id); }
-
-std::vector<IDevice*> DeviceManager::get_all_active_devices() const {
-    std::vector<IDevice*> user_devices;
-    user_devices.reserve(this->devices_.size());
-    for (const auto& device : this->devices_) {
-        if (device && device->is_initialized()) {
-            user_devices.push_back(device.get());
-        }
-    }
-    return user_devices;
-}
-
-std::vector<Device*> DeviceManager::get_all_active_devices_impl() const {
+std::vector<Device*> DeviceManager::get_all_active_devices() const {
     std::vector<Device*> user_devices;
     user_devices.reserve(this->devices_.size());
     for (const auto& device : this->devices_) {
@@ -617,7 +627,7 @@ std::unordered_map<ChipId, std::vector<uint32_t>> DeviceManager::get_all_command
             const auto num_hw_cqs = device->num_hw_cqs();
             vec.resize(num_hw_cqs);
             for (size_t cq_id = 0; cq_id < num_hw_cqs; cq_id++) {
-                const auto event_id = device->sysmem_manager().get_last_event(static_cast<uint8_t>(cq_id));
+                const auto event_id = device->sysmem_manager().get_last_issued_event(static_cast<uint8_t>(cq_id));
                 vec[cq_id] = event_id;
             }
         }
@@ -651,7 +661,7 @@ bool DeviceManager::close_device(ChipId device_id) {
     // from device close, we can call this on remote devices too
     ZoneScoped;
     const auto& mmio_device_id = env_impl_.get_cluster().get_associated_mmio_device(device_id);
-    std::vector<IDevice*> devices_to_close;
+    std::vector<Device*> devices_to_close;
     for (const auto& mmio_controlled_device_id :
          env_impl_.get_cluster().get_devices_controlled_by_mmio_device(mmio_device_id)) {
         auto* device = this->get_device(mmio_controlled_device_id);
@@ -662,7 +672,7 @@ bool DeviceManager::close_device(ChipId device_id) {
     return this->close_devices(devices_to_close);
 }
 
-bool DeviceManager::close_devices(const std::vector<IDevice*>& devices, bool /*skip_synchronize*/) {
+bool DeviceManager::close_devices(const std::vector<Device*>& devices, bool /*skip_synchronize*/) {
     ZoneScoped;
 
     // Ordered, because we need to shutdown tunnels from the farthest to the closest.
@@ -688,6 +698,12 @@ bool DeviceManager::close_devices(const std::vector<IDevice*>& devices, bool /*s
         }
         devices_to_close.push_back(mmio_device_id);
         mmio_devices_to_close.insert(mmio_device_id);
+    }
+
+    // The command queues are drained by now, and the fabric still runs, so the last snapshot of a run sees neither
+    // undelivered traffic nor the teardown of the routers.
+    for (const auto& dev_id : devices_to_close) {
+        host_capture::end_run(ctx_, *this->get_active_device(dev_id));
     }
 
     // Teardown in reverse initialization order.  Dispatch/Fabric/Profiler are

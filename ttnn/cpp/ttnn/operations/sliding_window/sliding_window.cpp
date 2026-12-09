@@ -8,8 +8,8 @@
 #include <tt-logger/tt-logger.hpp>
 #include <vector>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <shared_mutex>
 
 using namespace tt::tt_metal;
@@ -1314,13 +1314,15 @@ Tensor move_config_tensor_to_device(
     return config_tensor.to_device(device, memory_config);
 }
 
-uint32_t align_buffer(uint32_t size) {
-    uint32_t alignment_bytes = tt::tt_metal::hal::get_dram_alignment();
+uint32_t align_buffer(uint32_t size, uint32_t alignment_bytes) {
     uint32_t factor = (size + alignment_bytes - 1) / alignment_bytes;
     return factor * alignment_bytes;
 };
 
 std::string SlidingWindowConfig::to_string() const {
+    // Key the effective ceil padding rather than the raw ceil_pad_hw override: the override is ignored outside ceil
+    // mode, and when unset the padding is derived from fields already in this string.
+    const auto [ceil_pad_h, ceil_pad_w] = get_ceil_pad_hw();
     return "batch=" + std::to_string(batch_size) + "_ch=" + std::to_string(channels) +
            "_in_h=" + std::to_string(std::get<0>(input_hw)) + "_in_w=" + std::to_string(std::get<1>(input_hw)) +
            "_win_h=" + std::to_string(std::get<0>(window_hw)) + "_win_w=" + std::to_string(std::get<1>(window_hw)) +
@@ -1334,7 +1336,8 @@ std::string SlidingWindowConfig::to_string() const {
            "_cores_nhw=" + std::to_string(num_cores_nhw) + "_cores_c=" + std::to_string(num_cores_c) +
            "_grid=" + core_range_set.str() + (snap_to_tile ? "_snap_to_tile" : "") + (is_bilinear ? "_bilinear" : "") +
            (is_transpose ? "_transpose" : "") + (ceil_mode ? "_ceil_mode" : "") +
-           (padding_mode == PaddingMode::Replicate ? "_replicate_pad" : "");
+           (padding_mode == PaddingMode::Replicate ? "_replicate_pad" : "") +
+           "_ceil_pad_h=" + std::to_string(ceil_pad_h) + "_ceil_pad_w=" + std::to_string(ceil_pad_w);
 }
 
 }  // namespace ttnn::operations::sliding_window

@@ -10,6 +10,7 @@ from typing import List, Optional, Tuple, Union
 import ml_dtypes
 import numpy as np
 
+from .chip_architecture import ChipArchitecture
 from .tile_constants import SRCS_SLICE_32B_ELEMENT_COUNT, SRCS_SLICE_ELEMENT_COUNT
 
 # ============================================================================
@@ -66,6 +67,8 @@ class DataFormat(Enum):
     UInt16 = DataFormatInfo("UInt16", 2)  # WH/BH specific
     Int8 = DataFormatInfo("Int8", 1)
     UInt8 = DataFormatInfo("UInt8", 1)
+    Int4 = DataFormatInfo("Int4", Fraction(1, 2))  # QSR specific
+    UInt4 = DataFormatInfo("UInt4", Fraction(1, 2))  # QSR specific
     MxFp8R = DataFormatInfo("MxFp8R", 1)  # QSR specific
     MxFp8P = DataFormatInfo("MxFp8P", 1)  # QSR specific
     MxFp4 = DataFormatInfo(
@@ -118,11 +121,17 @@ class DataFormat(Enum):
             DataFormat.UInt16,
             DataFormat.Int8,
             DataFormat.UInt8,
+            DataFormat.Int4,
+            DataFormat.UInt4,
         }
 
     def needs_int8_math_config(self) -> bool:
         """Checks if the format requires int8 math mode in the ALU."""
         return self in {DataFormat.Int8, DataFormat.UInt8, DataFormat.Int32}
+
+    def is_4bit_integer(self) -> bool:
+        """Checks if the data format is Int4 or UInt4."""
+        return self in {DataFormat.Int4, DataFormat.UInt4}
 
     def is_32_bit(self) -> bool:
         """Checks if the data format is a 32-bit type."""
@@ -227,6 +236,11 @@ class DataFormat(Enum):
         }
 
 
+FOUR_BIT_INTEGER_RANGE = {
+    DataFormat.Int4: (-7, 7),
+    DataFormat.UInt4: (0, 15),
+}
+
 # ============================================================================
 # MX (Microscaling) Format Value Maps
 # ============================================================================
@@ -235,6 +249,39 @@ class DataFormat(Enum):
 # This is a size of a basic block with one scale factor in MX formats.
 # Bare in mind that MX formats can have multiple contiguous scales with corresponding values after.
 MX_FORMAT_BLOCK_SIZE = 32
+
+#: How every MX format stores its per-block scale: an 8-bit exponent with bias
+#: 127, plus two reserved codes -- 0xFF for an all-NaN block, 0xFE for one that
+#: saturated. Use these names only for MX block scales. The same numbers turn up
+#: elsewhere as the fp32 bias and as register limits, and those are not this.
+E8M0_BIAS = 127
+E8M0_NAN_CODE = 0xFF
+E8M0_INF_CODE = 0xFE
+
+
+#: The exponent range of the register MX data is unpacked into. It has no
+#: subnormals, so anything at or above the ceiling becomes +/-Inf and anything
+#: at or below the floor becomes +/-0. The floor happens to be -127, the same
+#: number as :data:`E8M0_BIAS`, but it is a register limit rather than a bias.
+REG_EXP_SATURATE_AT = 128
+REG_EXP_FLUSH_AT = -127
+
+
+def e8m0_scale_factors(scales_e8m0_array):
+    """E8M0 scale codes decoded to float32 multipliers, NaN where the code is 0xFF.
+
+    Only a block that is *entirely* NaN gets 0xFF, and unpacking then turns all
+    32 of its datums into NaN. If just one datum is NaN the scale carries
+    nothing, and whether that NaN survives depends on the element format: MXFP8
+    can hold one, MXFP4 and MxInt cannot. The hardware behaves the same way.
+
+    0xFF is swapped for a harmless code before exponentiating, because
+    ``exp2(128)`` overflows float32.
+    """
+    nan_scales = scales_e8m0_array == E8M0_NAN_CODE
+    safe_scales = np.where(nan_scales, E8M0_BIAS, scales_e8m0_array).astype(np.float32)
+    return np.where(nan_scales, np.nan, np.exp2(safe_scales - E8M0_BIAS))
+
 
 # Map of MX formats to their maximum normal values
 # Per OCP MX Specification:
@@ -548,6 +595,23 @@ class FormatConfig:
                 "the ALU SrcA/SrcB formats must be the formats the unpackers wrote."
             )
 
+        for field_name, value in (
+            ("unpack_A_dst", self.unpack_A_dst),
+            ("unpack_B_dst", self.unpack_B_dst),
+            ("unpack_S_dst", self.unpack_S_dst),
+            ("math", self.math),
+            ("sfpu_src", self.sfpu_src),
+            ("sfpu_dst", self.sfpu_dst),
+            ("pack_src", self.pack_src),
+            ("pack_dst", self.pack_dst),
+            ("pack_S_src", self.pack_S_src),
+            ("pack_S_dst", self.pack_S_dst),
+        ):
+            if value is not None and value.is_4bit_integer():
+                raise ValueError(
+                    f"{value.name} is an L1 input-only format and cannot be used as {field_name}."
+                )
+
     @property
     def output_format(self) -> DataFormat:
         return self.pack_dst
@@ -686,6 +750,14 @@ QUASAR_DATA_FORMAT_ENUM_VALUES = {
     DataFormat.UInt8: 17,
     DataFormat.UInt16: 130,
     DataFormat.Int16: 9,
+    DataFormat.Int4: 23,
+    DataFormat.UInt4: 25,
+}
+
+ARCH_DATA_FORMAT_ENUM_VALUES = {
+    ChipArchitecture.WORMHOLE: WORMHOLE_DATA_FORMAT_ENUM_VALUES,
+    ChipArchitecture.BLACKHOLE: BLACKHOLE_DATA_FORMAT_ENUM_VALUES,
+    ChipArchitecture.QUASAR: QUASAR_DATA_FORMAT_ENUM_VALUES,
 }
 
 

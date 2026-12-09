@@ -59,7 +59,7 @@ def _sweep_stats(d):
     from helpers.format_config import DataFormat
     from helpers.llk_params import ApproximationMode, MathOperation
     from helpers.ulp import FLUSH_SUBNORMAL_OUTPUTS, ulp_distance, ulp_stats
-    from helpers.ulp_sweep import measurable_mask, nonfinite_failures
+    from helpers.ulp_sweep import Swept
 
     in_fmt, out_fmt = DataFormat[d["in"]], DataFormat[d["out"]]
     src, golden, result = d["src"], torch.as_tensor(d["golden"]), d["result"]
@@ -70,24 +70,18 @@ def _sweep_stats(d):
     # The Dest width decides which inputs reach the SFPU as subnormals (flushed), so
     # the sweep's own masking needs it, as the nightly ULP sweep passes it.
     dest = DestAccumulation[d["dest_acc"]]
-    mask = measurable_mask(src, golden, result, in_fmt, output_format=out_fmt, dest_acc=dest)
+    # Ranked as the sweep ranks: measurable lanes within the op's claim, which the
+    # non-finite column below already reads.
+    swept = Swept(src, golden, result, in_fmt, out_fmt, dest, MathOperation[d["op"]], ApproximationMode[d["approx"]])
+    mask = swept.ranked
     if d.get("binary"):
         # A lane is measurable only if both operands are.
-        mask = mask & measurable_mask(d["src_b"], golden, result, in_fmt, output_format=out_fmt, dest_acc=dest)
+        mask = mask & Swept(d["src_b"], golden, result, in_fmt, out_fmt, dest).measurable
     # As test_unary_sfpu_ulp.py measures it: the Dest flushes subnormal results, and
     # the approx mode names the cell for the sweep's known non-finite lanes.
     distance = ulp_distance(golden, result, flush_subnormals=FLUSH_SUBNORMAL_OUTPUTS)
     stats = ulp_stats(distance, mask)
-    nonfinite = nonfinite_failures(
-        MathOperation[d["op"]],
-        src,
-        golden,
-        result,
-        in_fmt,
-        out_fmt,
-        dest_acc=dest,
-        approx_mode=ApproximationMode[d["approx"]],
-    )
+    nonfinite = swept.nonfinite_failures
     flat = distance.reshape(-1).to(torch.int64)
     measured = mask.reshape(-1) & (flat >= 0)
     le1 = float(((flat <= 1) & measured).sum()) / max(int(measured.sum()), 1)
@@ -139,6 +133,44 @@ def _exact_stats(d):
         ],
         "_wrong": wrong,
     }
+
+
+#: How close to an input a float result must be to be that input: the coarsest output
+#: format (bf16, bfp8) keeps 8 significant bits, so rounding an fp32 input to it moves
+#: the value by up to 2**-8 of itself.
+SAME_AS_INPUT = 2.0**-7
+
+#: Fewer compared lanes than this say nothing about a whole tile.
+MIN_LANES = 64
+
+
+def _returns_input(d, lanes=None, exact=False):
+    """``"first"`` or ``"second"``: the operand the result is, unchanged, on every compared
+    lane; None when it is neither. It is what comes back when no kernel ran over the
+    tile: the unpacked input, still in Dest.
+
+    ``lanes`` selects the lanes to compare (all when None); non-finite ones never count.
+    A float result may differ from its input by the output format's rounding, an exact
+    op's (comparisons, integers) not at all.
+    """
+    import torch
+
+    result = d["result"].reshape(-1).to(torch.float64)
+    for name, operand in (("first", "src"), ("second", "src_b")):
+        if operand not in d:
+            continue
+        src = torch.as_tensor(d[operand]).reshape(-1).to(torch.float64)
+        if src.numel() != result.numel():
+            continue
+        keep = torch.isfinite(src) & torch.isfinite(result)
+        if lanes is not None:
+            keep &= lanes.reshape(-1)
+        if int(keep.sum()) < MIN_LANES:
+            continue
+        allowed = 0.0 if exact else SAME_AS_INPUT * src[keep].abs()
+        if bool(((result[keep] - src[keep]).abs() <= allowed).all()):
+            return name
+    return None
 
 
 #: The smallest normal magnitude of a float format: a nonzero input below it is subnormal.
@@ -250,7 +282,13 @@ def compare(base_dir, head_dir):
                 rec["kind"] = kind
                 rec["binary"] = bool(h.get("binary"))
                 rec["coverage"] = h.get("coverage")
-                if bs.get("metric") == "exact":
+                # A side that hands back an input unchanged ran no kernel over the tile.
+                exact = bs.get("metric") == "exact"
+                rec["returns_input"] = {
+                    "base": _returns_input(b, bs.get("_measured"), exact),
+                    "head": _returns_input(h, hs.get("_measured"), exact),
+                }
+                if exact:
                     rec["worse"] = int((hs["_wrong"] & ~bs["_wrong"]).sum())
                     rec["better"] = int((~hs["_wrong"] & bs["_wrong"]).sum())
                     bs.pop("_wrong")

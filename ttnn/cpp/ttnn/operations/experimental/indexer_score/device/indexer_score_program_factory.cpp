@@ -11,12 +11,12 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <tt-logger/tt-logger.hpp>  // log_info: per-program schedule/mcast summary
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include "hostdevcommon/kernel_structs.h"  // tt::CBIndex
 
 #include "ttnn/operations/transformer/sdpa/device/sdpa_subblock_utils.hpp"
@@ -36,7 +36,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     const ttnn::MeshCoordinate& coord,
     const tensor_args_t& tensors,
     tensor_return_value_t& out) {
-    tt::tt_metal::Program program = tt::tt_metal::CreateProgram();
+    tt::tt_metal::Program program = tt::tt_metal::CreateProgram(*tensors.q.device());
 
     const auto& q = tensors.q;
     const auto& k = tensors.k;
@@ -241,7 +241,8 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     make_cb(cb_acc_strip_arg, std::max(2u * KC, QC * KC), acc_fmt, acc_tile);
 
     // Common dimensions (including compressed-key ratio), then CB indices. chunk_t stays a runtime arg.
-    std::vector<uint32_t> common_ct = {Hi, Sqt, Tt, Dt, QC, KC, HB, G, block_tiles, args.key_compression_ratio};
+    std::vector<uint32_t> common_ct = {
+        Hi, Sqt, Tt, Dt, QC, KC, HB, G, block_tiles, args.key_compression_ratio, /*block maxima off*/ 0u, 0u};
     common_ct.insert(common_ct.end(), cb_id.begin(), cb_id.end());
 
     // MSA synthesizes the constant gate in-kernel (no weights tensor / no fill op): the reader fills cb_w
@@ -326,6 +327,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     tt::tt_metal::TensorAccessorArgs(*out.buffer()).append_to(writer_ct);
     writer_ct.push_back(0u);
     writer_ct.push_back(0u);
+    tt::tt_metal::TensorAccessorArgs(*out.buffer()).append_to(writer_ct);  // block maxima off: placeholder accessor
 
     std::vector<uint32_t> compute_ct = common_ct;
     compute_ct.push_back(qk_subblock_h);
@@ -351,8 +353,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
         {"schedule_max_bands", max_bands},
         {"schedule_ring_size", 1u},
         {"schedule_units", band_count},
-        {"schedule_cols", cols_used},
-        {"schedule_rotate", 0u}};
+        {"schedule_cols", cols_used}};
     const std::string kdir = "ttnn/cpp/ttnn/operations/experimental/indexer_score/device/kernels/";
     auto reader_id = tt::tt_metal::CreateKernel(
         program,
@@ -381,16 +382,28 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     const auto [k_batch_page_offset, kv_len_tiles] = persistent_cache_args(args, k);
     std::vector<uint32_t> reader_values(indexer_common::reader::Count, 0u);
     const std::array<uint32_t, 6> reader_prefix = {
-        q.buffer()->address(), k.buffer()->address(), w.buffer()->address(), 0u, k_batch_page_offset, kv_len_tiles};
+        q.mesh_buffer().address(),
+        k.mesh_buffer().address(),
+        w.mesh_buffer().address(),
+        0u,
+        k_batch_page_offset,
+        kv_len_tiles};
     std::copy(reader_prefix.begin(), reader_prefix.end(), reader_values.begin());
     append_multicast_axes(reader_values, phys);
     tt::tt_metal::SetCommonRuntimeArgs(program, reader_id, reader_values);
     tt::tt_metal::SetCommonRuntimeArgs(
-        program, compute_id, {kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles});
+        program,
+        compute_id,
+        {kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles, /*BlockMaxFrom*/ 0u});
     tt::tt_metal::SetCommonRuntimeArgs(
         program,
         writer_id,
-        {out.buffer()->address(), kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles});
+        {out.mesh_buffer().address(),
+         kv_len_tiles,
+         chunk_t,
+         geom.straddle_q_tile,
+         geom.straddle_jump_tiles,
+         /*BlockMaxFrom*/ 0u});
     for (uint32_t row = 0; row < rows_used; ++row) {
         for (uint32_t col = 0; col < cols_used; ++col) {
             const CoreCoord core{col, row};
@@ -442,13 +455,13 @@ void IndexerScoreProgramFactory::override_runtime_arguments(
     // Refresh the uniform reader block once per dispatch, then copy it to each program.
     // Fused-only slots stay zero on the single-chip/unfused path.
     const std::array<uint32_t, indexer_common::reader::Count> reader_values = {
-        tensors.q.buffer()->address(),
-        tensors.k.buffer()->address(),
-        tensors.weights.buffer()->address(),
+        tensors.q.mesh_buffer().address(),
+        tensors.k.mesh_buffer().address(),
+        tensors.weights.mesh_buffer().address(),
         0u,
         k_batch_page_offset,
         kv_len_tiles};
-    const uint32_t out_address = out.buffer()->address();
+    const uint32_t out_address = out.mesh_buffer().address();
     for (auto& [range, shared] : cached.shared_variables) {
         auto& program = cached.workload.get_programs().at(range);
         auto& reader_args = tt::tt_metal::GetCommonRuntimeArgs(program, shared.reader_kernel);
@@ -456,7 +469,7 @@ void IndexerScoreProgramFactory::override_runtime_arguments(
         auto& writer_args = tt::tt_metal::GetCommonRuntimeArgs(program, shared.writer_kernel);
         const auto geom = device_causal_geometry(args, shared.device_index, shared.tp_index, Sq);
         const std::array<uint32_t, indexer_common::compute::Count> causal_values = {
-            kv_len_tiles, geom.chunk_start_tiles, geom.straddle_q_tile, geom.straddle_jump_tiles};
+            kv_len_tiles, geom.chunk_start_tiles, geom.straddle_q_tile, geom.straddle_jump_tiles, /*BlockMaxFrom*/ 0u};
         std::copy(reader_values.begin(), reader_values.end(), reader_args.data());
         std::copy(causal_values.begin(), causal_values.end(), compute_args.data());
         writer_args[indexer_common::writer::Output] = out_address;

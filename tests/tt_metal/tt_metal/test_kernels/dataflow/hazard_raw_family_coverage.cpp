@@ -12,10 +12,12 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "experimental/kernel_args.h"
+#include "internal/local_mem/address_access.h"
 
 void kernel_main() {
     Scratchpad<uint32_t> pad(scratch::pad);
-    const uint32_t l1 = pad.get_base_address();
+    // Raw address: this kernel exercises the raw-address dataflow_api families on purpose.
+    const uint32_t l1 = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(pad.local_mem()));
     const uint32_t size = pad.size_in_bytes();
     const uint64_t self_addr = get_noc_addr(l1);
 
@@ -92,10 +94,6 @@ void kernel_main() {
 #elif defined(FAMILY_WRITE_MULTICAST_LOOPBACK_SRC)
     noc_async_write_multicast_loopback_src(
         l1, get_noc_multicast_addr(MCAST_X_START, MCAST_Y_START, MCAST_X_END, MCAST_Y_END, l1), size, /*num_dests=*/2);
-    noc_async_write_barrier();
-#elif defined(FAMILY_INLINE_MCAST_DW_WRITE)
-    noc_inline_mcast_dw_write(
-        get_noc_multicast_addr(MCAST_X_START, MCAST_Y_START, MCAST_X_END, MCAST_Y_END, l1), 0x1234);
     noc_async_write_barrier();
 #else
 #error "hazard_raw_family_coverage.cpp: no FAMILY_* define selected"
