@@ -122,3 +122,24 @@ ltx-rt 632e733c6260. Seed 44 is task 1584's (blx04). Verdict per shape by the fi
 - `cpu1603.sh` in mp4 mode now takes `tmp/cpu1603-mp4.flock`, so m44, m44b and after1603 never run two jobs at once.
 - `tmp/m44b.sh` launched detached (`cpu1603-m44b`): waits for m44's rc, runs the 15 s pair of seed 44 again, writes
   `t1603-mp4/means-s44.txt`. m44's own second call (14 s pair) stages the fixed job script.
+
+## State 02:52 EST 12-09 (run 6096, after the 3rd compaction)
+- Main chain done on blx04: jobs 378 (on15), 389 (off15), 393 (on14), 395 (off14), all exit 0; chain1603.rc = 0 at 02:48 EST.
+  No lane was READY while they ran; seconds rows carry blx04 load 34-68 (over 16).
+- after1603 (run 6055, detached) is measuring seeds 42/43 on yyz2-c31u02 from the mp4s (about 3 min a token, 8 tokens);
+  ends with `AFTER1603 DONE rc=<n>` in tt-project/state/runs/6055/after1603.log and writes
+  /home/smarton/fasth3/private/flash/text-rung-shapes/t1603-mp4/{rows-15.txt,rows-14.txt,means.txt}.
+- Seed 44 on the mp4 basis: t1603-mp4/means-s44.txt (m44c rc 0). Basis shift against task 1584's frames basis:
+  flicker windows agree to 0.03; bgstab ratio_own shifts (14 s 1344x768 1.114 mp4 against 1.074 frames; 14 s 768x1344
+  0.993 against 0.806), kept_min shifts (14 s 1344x768 0.030/0.110 against 0.062/0.265). A verdict row inside this
+  shift is named as such, with the frames-basis value of seed 44 beside it.
+- Update's 10 s 768x1344 pair: chain1603p found lane yyz2-c21u08 READY at 02:48 EST (READY file of task 1593, proof
+  clip equal to blx04 byte for byte), so it submitted nothing on blx04 (RESULT-1603p.txt: p10=lane-ready) and
+  after1603p ended rc 1 (no clip). NEXT: render the pair on the lane:
+  `ttp lock yyz2-c21u08 -- ssh yyz2-c21u08 /mnt/raid/smarton/fasth3-c21u08/bin/job1593.sh flash <tag> <budget> <label> <plan> [<env file>]`
+  (tree of commit 6922546cce57 staged with tt-project/t1593/stage1593.sh tree <commit>; off arm = env file with
+  MINIMAX_H3_AGMM_TABLE_FLOOR=0), both arms in one lock hold of at most 600 s, then the look/pair/crops on
+  yyz2-c31u02 (cpu1603.sh mp4 mode, CPU1603_RES=res-p10, CPU1603_CROP2X=1, DST t1603-mp4/p10).
+- Then: verdict per shape on three-seed means (means1603.py), TABLE.txt new section, ROWS notes (4 + 1), note to
+  sulphur, obligation o569 receipt, result.json. Wait probe: bash tt-project/t1603/wake1603.sh (needs a rewrite if
+  the p10 pair runs under another name than after1603p).
