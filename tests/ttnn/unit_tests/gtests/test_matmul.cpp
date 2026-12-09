@@ -946,9 +946,9 @@ inline uint32_t sharded_largest_divisor(uint32_t n, uint32_t max_divisor = 8) {
 // in1 [K,N] bf16 WIDTH_SHARDED across the DRAM banks, explicit DRAMSharded program config,
 // output L1 WIDTH_SHARDED (shard spec computed by the op). Config math ports
 // models/tt_transformers/tt/model_config.py::{create_dram_sharded_mem_config,
-// dram_matmul_config}. Missing coverage (deliberate): dram-sharded + bias is known broken --
-// models apply bias as a separate add (models/tt_transformers/tt/attention.py
-// "FIXME: File bug against dram-sharded matmuls with bias") -- so bias is NOT tested here.
+// dram_matmul_config}. A fused bias on this path, in four bias memory layouts and with more than
+// one weight tile per DRAM bank, is covered by
+// tests/ttnn/unit_tests/operations/matmul/test_matmul_dram_sharded_bias_layout.py, not here.
 // Tiny tiles (tile_h < 16) are rejected on this path per #42927; this test uses 32x32 tiles.
 TEST_F(MatmulSmoke, DramShardedDecodeProjection) {
     auto& device = *device_;
