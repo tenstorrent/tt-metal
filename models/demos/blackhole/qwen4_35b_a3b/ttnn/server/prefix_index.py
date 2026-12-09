@@ -256,4 +256,5 @@ class PrefixIndex:
                     busy.add(k)
                     k = self.nodes[k].parent
         assert self.evictable_keys() == set(self.nodes) - busy, "evictable set"
+        assert pool.evictable() == len(self.evictable_keys()), "the pool's evictable hook is not the exact set"
         pool.check()

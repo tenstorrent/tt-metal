@@ -395,9 +395,17 @@ def test_a_held_chain_is_not_evicted_for_an_earlier_row_of_the_same_call(monkeyp
     assert ah.verdict == ac.verdict == ADMIT and ah.pair == ac.pair == 0 and ah.hit_tokens == 768
     ph = x + prompt(4, 30)
     drv.events.clear()
+    pins, begin = [], a.prefix.begin
+
+    def spy(*args, **kw):  # the hold lives until every row has its own pages: a pinned row begins with its pin alive
+        pins.append(None if kw.get("pin") is None else kw["pin"].live)
+        return begin(*args, **kw)
+
+    monkeypatch.setattr(a.prefix, "begin", spy)
     res = call(a, [z, ph], starts=[0, 0], slots=[0, 1], request_ids=["c", "h"])
     assert first(res) == [cold_first(z), cold_first(ph)]
     assert [e[2] for e in drv.events] == [0, 768], "the held row lost its chain to the cold row before it began"
+    assert True in pins and False not in pins, f"a row began with its hold already released: {pins}"
     for s in (0, 1):
         a.release_request(s)
     for lane in range(4, 8):

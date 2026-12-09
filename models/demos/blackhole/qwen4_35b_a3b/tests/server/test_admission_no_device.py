@@ -486,6 +486,25 @@ def test_the_hold_serves_its_pinned_chain_when_the_scheduler_starts_the_request_
     r.audit()
 
 
+def test_a_start_pos_deeper_than_the_holds_pin_is_honoured_when_the_cache_grew_since_the_admit():
+    """B-3: the cap of a pinned begin is max(start_pos, pin.resume), not the pin alone: the admit told 4096 (one record), another request committed the chain to 8192 before the scheduler started this one at 8192 (its
+    confirm is deeper now).  Serving 4096 would recompute 4096 tokens the scheduler counted as computed."""
+    r = Rig(data_pages=140, arena=8)
+    r.bound[2], r.bound[3] = "x", "y"  # pair 1 is busy: everything goes to pair 0
+    r.cached(P(1))  # 32 pages, a record at 4096
+    D = toks((1, 64), tail=50)
+    a = r.ask("d", D)
+    assert a.verdict == ADMIT and a.hit_tokens == 4096 and r.gate.holds["d"].pin.resume == 4096
+    r.cached(
+        toks((1, 64), tail=60), lane=1
+    )  # a cold twin commits records at 4096 and 8192 while the hold pins the first 32 pages
+    h, lane = r.bind("d", 8192)
+    assert h.start == 8192 and r.cache.S["phantom"] == 0
+    r.audit()
+    r.finish(lane)
+    r.audit()
+
+
 def test_overlapping_cold_twins_leave_the_gate_no_pages_it_cannot_get():
     """B-2: two cold prefills of one prefix at once, the longer one commits under the shorter one's pages; when the short one is done its 32 pages are unreferenced but stuck under the long one's tail.  The gate must not
     count them: a request that needs them WAITs and is admitted (and binds) when the long one is done."""
@@ -510,8 +529,10 @@ def test_overlapping_cold_twins_leave_the_gate_no_pages_it_cannot_get():
     r.gate.begin_pass()
     a = r.ask("e", E)
     assert a.verdict == WAIT
+    assert not r.cache.route_info(E, None, len(E) + 64)[0][1], "route_info counts the stuck pages as evictable"
     r.audit()
     r.finish(1)  # the long twin is done: everything is evictable
+    assert r.cache.route_info(E, None, len(E) + 64)[0][1]
     r.gate.begin_pass()
     assert r.ask("e", E).verdict == ADMIT
     h, lane = r.bind("e", 0)  # binds (evicts what it needs)
