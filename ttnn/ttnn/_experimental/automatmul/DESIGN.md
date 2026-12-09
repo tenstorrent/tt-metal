@@ -6773,14 +6773,20 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **NTP-2: the il clock (§2.30).** On the dies' own contours the il read's activity (duty form, DUTY_K_IL) prices M128
   ibw 5-16 at 1.309-1.324 GHz against 1.325-1.340 measured (~1 % low); on the default contour 1.25-1.28. A power
   term beyond duty for these shapes (ACT-1) or the contour; unmeasured.
-- **NTP-3: few readers with deep blocks issue slower than the il price assumes (§2.30).** il_head_m32 on p01t06 d1
-  picks pcn 122 ibw 2 (16 readers, 244 requests per reader per block): priced 805 us (link-bound), measured 1022 (30.6
-  B/clk per bank: 71 cycles per request per reader). The il price issues every request at the il reader's 40.5 cycles;
-  past ~48 requests in flight per reader on a saturated path the issue slows (MEAS_dm s10A: from 48 requests per reader;
-  MEAS_cp s6: 74 cycles per page for the in0 sender's 112-page prefetch). 108 + 48 x 40.5 + 196 x 74 = 16.6 k cycles per
-  block x 80 blocks reproduces it (1.38 M cycles measured), but the slowed issue rate of the il reader itself is not
-  measured: not priced. Until it is, the il price over-rates configurations with more than 48 requests per reader per
-  block (pcn x ibw > 48) where few readers carry the read.
+- **NTP-3: il_head_m32's pick on p01t06 d1-d3 (pcn 122 ibw 2, 16 readers) is priced 805 us and measures 1022 (§2.30).**
+  The issue-saturation hypothesis is refuted [M] (exabox 267045, p01t06 d0 / d1 / d2, `fp_model/ntp/` NTP4: the il
+  reader's block issue sampled with the NIU's response counter, il_probe.cpp mode 6): 16 readers at 122 / 244 / 488
+  requests per block issue at 69.8 / 55.8 / 47.9-53.2 cycles per request including the block's fixed cost, exactly as
+  one reader alone on an idle path (44.4 at 976); in the full replay 39.5-42.6 cycles per request; in flight up to 43-54
+  per reader on the il_q27 box with no stall. No outstanding-request cap: nothing to exclude from the candidates. What
+  is slow is the read itself: the replay of that layout runs 948 us on d1 (33.0 B/clk per bank, 0.82 of the fluid bound
+  40.2 at f_L 1.50), its row 3 west group (7 readers) ending 18 % after the others (1220 vs 1036 k cycles), where the
+  price's groups end together; the op adds 74 us of compute coupling over it (the old pick: 4 us). Across il_head's and
+  tra's layouts the measured rate is 0.82-0.95 of the fluid bound and nearly flat (31-37 B/clk per bank) while the bound
+  moves with f_L (35.8-40.3): the layouts the bound rates highest (f_L 1.50) are the ones the new price wrongly prefers
+  (tra pcn 1, il_head pcn 122 on d1). A row-level head-of-line term (a group's requests to its second door column pass
+  the first column's turn router behind those turning there) does not move the replays (prototype `ntp_block_hol.py`).
+  Open: the per-layout base rate below the fluid bound (with NTP-1).
 - **DRM-2: the m128 tt in0 chain (§2.29).** Zone data per stage on dies 0 / 1; the price's credit-landing term and the
   per-page issue (34 vs 44 cycles) disagree with it, in opposite directions.
 - **TRC-4 (for MAIN): the contract's model-like number.** Add the 40-call timing to `vs_strong.py` (P = (40 u40 - 10
