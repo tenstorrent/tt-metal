@@ -2,7 +2,7 @@
 
 Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST (America/Toronto).
 
-## State (01:30 EST 12-09, run 6045)
+## State (01:36 EST 12-09, run 6045)
 
 | cell | state |
 | --- | --- |
@@ -10,7 +10,7 @@ Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST 
 | exception | NOT in run 6045's Restrictions block (coordinator: refused twice on wording, resent 01:20 EST). No device is opened until a run's block shows the exception citing message id 4386 or 4379 |
 | note | sent: note d65a4004a705ef5f to sulphur (text: note-sulphur-1.txt, questions a-e). At 01:28 EST still queued in FastH3's outbox (hourly limit), so sulphur has not seen it; no answer |
 | setup | open: waits on sulphur's answer to (a), the folder. Nothing has been written on f302 |
-| wrapper | drafted here (submit1599.sh), not on the box; needs sulphur's answer to (c) for its route |
+| wrapper | written and tested here (submit1599.sh: parser on 12 status variants, gates against a stub broker in `/home/smarton/fasth3/data/t1599/test/lane`); not on the box; it submits nothing until `$T/ROUTE` is written from sulphur's answer to (c) |
 | proof-clip | open: needs the exception in the run's block, an idle window and the set-up |
 | ready | open |
 
@@ -46,9 +46,11 @@ No ledger entry yet: nothing was changed on the box (read-only reads under `ttp 
   just the preemptable ltx-host worker (or nothing) RUNNING, nothing QUEUED, no FastH3 job of ours, and the hold check
   of `$T/ROUTE` passes; always `--preemptable`, `-t` at most 600; exit 75 otherwise. Without `$T/ROUTE` (written only
   after sulphur's answer to c) it submits nothing.
-- Still to write: `stage1599.sh` (from t1593/stage1593.sh: small, build, tree, weights, more; refuses without
-  `tt-project/t1599/LANE`, which is set only after answer a), `chain1599.sh`, `cmp1599.py`, `READY.tmpl`,
-  `drive_flash1599.py` (copies of t1593's with the box and paths changed).
+- `stage1599.sh` (blx04 side, CPU and disk only): modes lane, small, build, tree, box, weights-fetch, more-fetch, adapters,
+  route. Refuses (exit 75) without `tt-project/t1599/LANE`, the one-line file with the folder from sulphur's answer to (a).
+  The driver staged as `in/drive_flash.py` is `t1593/drive_flash1593.py` unchanged (nothing in it names a box).
+- `cmp1599.py`: the proof clip's record beside the blx04 twin (hashes equal or not, seconds rows).
+- Still to write: `chain1599.sh` (the sender: occupancy, lock, submit, status, rows) and `READY.tmpl`.
 
 ## Set-up plan once (a) is answered
 
