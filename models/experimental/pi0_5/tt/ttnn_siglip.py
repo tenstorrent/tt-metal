@@ -82,6 +82,9 @@ _SIGLIP_LN_CFG = (
     if os.environ.get("PI0_SIGLIP_LN_FP32") == "1"
     else _RMS_NORM_COMPUTE_CONFIG
 )
+# PI0_SIGLIP_QKV_IL=1: QKV linear writes L1 interleaved and O-proj reads the concat-heads output as is
+# (drops the sharded_to_interleaved and interleaved_to_sharded round trips; unset = unchanged)
+_SIGLIP_QKV_IL = os.environ.get("PI0_SIGLIP_QKV_IL") == "1"
 
 
 def _siglip_bs_enabled() -> bool:
@@ -652,14 +655,15 @@ class SigLIPAttentionTTNN:
             self.wqkv,
             bias=self.bqkv,
             dtype=_SIGLIP_ACT_DTYPE,
-            memory_config=bs_memcfg_qkv,
+            memory_config=ttnn.L1_MEMORY_CONFIG if _SIGLIP_QKV_IL else bs_memcfg_qkv,
             compute_kernel_config=self.compute_kernel_config_hifi4,
             program_config=qkv_pcfg,
         )
 
         # 2) BS → L1 interleaved for nlp_create_qkv_heads. Then un-flatten
         # the batch dim so SDPA computes attention per-image (not across).
-        xqkv = ttnn.sharded_to_interleaved(xqkv, memory_config=ttnn.L1_MEMORY_CONFIG)
+        if not _SIGLIP_QKV_IL:
+            xqkv = ttnn.sharded_to_interleaved(xqkv, memory_config=ttnn.L1_MEMORY_CONFIG)
         qkv_dim = int(xqkv.shape[-1])
         xqkv = ttnn.reshape(xqkv, (n_batch, 1, n_seq, qkv_dim))
 
@@ -706,7 +710,8 @@ class SigLIPAttentionTTNN:
         ttnn.deallocate(attn_output)
         concat_dim = int(attn_concat.shape[-1])
         attn_concat = ttnn.reshape(attn_concat, (1, 1, n_batch * n_seq, concat_dim))
-        attn_concat = ttnn.to_memory_config(attn_concat, bs_memcfg_attn)
+        if not _SIGLIP_QKV_IL:
+            attn_concat = ttnn.to_memory_config(attn_concat, bs_memcfg_attn)
 
         # 5) O-proj — BS in → BS out.
         oproj_pcfg = _build_bs_matmul_pcfg(

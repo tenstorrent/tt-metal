@@ -233,6 +233,7 @@ class TtPi07:
         os.environ.setdefault("PI0_SIGLIP_ACT_DTYPE", "bf16")
         os.environ.setdefault("PI0_SIGLIP_LN_FP32", "1")
         os.environ.setdefault("PI0_SDPA_HIFI", "4")
+        os.environ.setdefault("PI0_SIGLIP_QKV_IL", "1")  # QKV -> L1 interleaved, O-proj reads concat heads as is
         from models.experimental.pi0_5.common.configs import SigLIPConfig
         from models.experimental.pi0_5.tt.ttnn_siglip import SigLIPVisionTowerTTNN
         from models.experimental.pi0_7.common.vision import interp_pos
