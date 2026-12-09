@@ -211,3 +211,7 @@ Checks on 2b2e9aef9905 running (state/runs/6130/checks.out). Next: `ttp push --d
   (/home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-10s-c4-s42.lat.npy, (74592, 96) float16 = 2016 condition
   rows + 72 x 1008; drive_t1592.py `rows_of` assumes 1008 condition rows), then the stream default if they hold.
 - Nothing of mine runs on a lane; both chains ended (CHAIN_DONE 03:49:54 EST).
+- 04:10 EST: hand-off check sent back the de-slop scan of the drivers; ddd82d15d53a renames `_np` and `say` and rewords
+  five comment lines; the rest (magic numbers, two globals, one long function, all in tt-project/t1592) is answered in the
+  hand-off. Coordinator update of 04:03 EST: no further note to sulphur; the device check of the landed head is the
+  yyz2-d30u08 lane task's, so the follow-up holds only the stream clip.
