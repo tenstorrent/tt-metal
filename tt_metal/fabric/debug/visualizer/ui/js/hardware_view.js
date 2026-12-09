@@ -429,13 +429,13 @@ function drawPacketPath(model, layout, shown) {
     }
     path.forEach((node, index) => {
         const chip = chipOf(node.chip);
-        const parentChip = node.parent === null ? null : chipOf(path[node.parent]?.chip);
+        const parentChip = node.from ? chipOf(path[node.from.parent]?.chip) : null;
         if (parentChip && chip) {
-            arrows += drawHopArrow(layout, parentChip, chip, node.via, "path-hop");
+            arrows += drawHopArrow(layout, parentChip, chip, node.from.via, "path-hop");
         } else if (parentChip) {
             // A stop with no chip: an arrow out of the parent's side, ending in the reason.
             const box = chipBox(layout, parentChip);
-            const [dx, dy] = DIRECTION_VECTORS[node.via] ?? [1, -1];
+            const [dx, dy] = DIRECTION_VECTORS[node.from.via] ?? [1, -1];
             const startX = box.centerX + (dx * CHIP_SIZE) / 2;
             const startY = box.centerY + (dy * CHIP_SIZE) / 2;
             const endX = startX + dx * (STUB_LENGTH + 6);

@@ -18,7 +18,8 @@ const PATH_END_NOTES = {
     loops: "the route reaches a chip and side it already reached",
     leaves_mesh: "the route crosses an intermesh link, whose far side rewrites the route",
 };
-const PLANAR_DIRECTIONS = ["east", "west", "north", "south", "z"];
+// The direction each of a 2D action byte's direction bits sends the packet, by the bit's name in a hop's action.
+const ACTION_BIT_DIRECTIONS = { action_east: "east", action_west: "west", action_north: "north", action_south: "south", action_z: "z" };
 
 // The router path without its mesh, "C1/E0", for a table that has many.
 function shortRouterPath(path) {
@@ -115,7 +116,7 @@ function renderRoute(route) {
 
 function describePathShape(path) {
     if (!path?.length) return "none";
-    const childCounts = path.map((_, index) => path.filter((node) => node.parent === index).length);
+    const childCounts = path.map((_, index) => path.filter((node) => node.from?.parent === index).length);
     const nodes = `${path.length} node${path.length === 1 ? "" : "s"}`;
     return childCounts.some((count) => count > 1)
         ? `a tree of ${nodes}, ${childCounts.filter((count) => count === 0).length} branch ends` : `a chain of ${nodes}`;
@@ -140,7 +141,7 @@ function describeHopRouter(model, node) {
     const notes = [];
     const directions = router.directions?.find((entry) => entry.vc === node.vc);
     if (Array.isArray(node.action) && directions?.live) {
-        const notLive = node.action.filter((direction) => PLANAR_DIRECTIONS.includes(direction) && !directions.live.includes(direction));
+        const notLive = node.action.map((bit) => ACTION_BIT_DIRECTIONS[bit]).filter((direction) => direction && !directions.live.includes(direction));
         if (notLive.length) notes.push(`${notLive.join(", ")} not live here`);
     }
     if (router.receivers.some((channel) => channel.vc === `vc${node.vc}` && channel.forwardingDisabled)) {
@@ -163,10 +164,10 @@ function renderPathList(model, path, onSelectRouter) {
             element("div", { className: "hop-body" },
                 element("div", { className: "hop-line" },
                     element("b", {}, where),
-                    term("vc", node.vc === null || node.vc === undefined ? "—" : String(node.vc)),
-                    node.parent === null ? term("parent", "none") : term("from", `#${node.parent} via ${node.via ?? "?"}`),
+                    node.kind === "hop" ? term("vc", node.vc === null ? "—" : String(node.vc)) : null,
+                    node.from ? term("from", `#${node.from.parent} via ${node.from.via}`) : term("parent", "none"),
                     node.reads ? term("reads", node.reads) : null,
-                    term("action", formatAction(node.action)),
+                    term("action", formatAction(node.kind === "hop" ? node.action : null)),
                     node.delivers ? element("span", { className: "hop-tag" }, "delivers") : null,
                     node.end ? element("span", { className: problem ? "hop-tag problem" : "hop-tag", title: PATH_END_NOTES[node.end] ?? "" },
                         `end: ${node.end.replaceAll("_", " ")}`) : null),
@@ -193,7 +194,7 @@ export function renderHeaderSummary(model, slotHeaders, onSelectRouter) {
     for (const slotHeader of written) {
         const path = slotHeader.path ?? [];
         const first = path[0];
-        const children = path.filter((node) => node.parent === 0);
+        const children = path.filter((node) => node.from?.parent === 0);
         const then = children.length
             ? children.map((node) => shortRouterPath(node.router) || node.chip || node.end?.replaceAll("_", " ") || "stop").join(", ")
             : first?.end?.replaceAll("_", " ") ?? "—";
