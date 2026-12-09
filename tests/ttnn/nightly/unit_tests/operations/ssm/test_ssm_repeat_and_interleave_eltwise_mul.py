@@ -109,3 +109,11 @@ def test_ssm_eltwise_mul_with_program_cache(device):
         tt_dummy_tensor = ttnn.Tensor(py_dummy_tensor, dtype).to(ttnn.TILE_LAYOUT).to(device, mem_config)
 
     assert device.num_program_cache_entries() == 3
+
+
+def test_ssm_eltwise_mul_rejects_mismatched_logical_heights(device, expect_error):
+    a = ttnn.from_torch(torch.ones(1, 1, 33, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    b = ttnn.from_torch(torch.ones(1, 1, 40, 5120), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    with expect_error(RuntimeError, "Logical number of users must match in both inputs"):
+        ttnn.experimental.repeat_and_interleave_eltwise_mul(a, b)

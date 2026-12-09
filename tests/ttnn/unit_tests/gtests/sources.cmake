@@ -45,6 +45,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_reduction.cpp
     test_relational_int.cpp
     test_rsub_int.cpp
+    test_repeat_and_interleave_eltwise_mul.cpp
     test_sort_prim_validation.cpp
     test_codegen_gates_unallocated.cpp
     test_sub_int.cpp
