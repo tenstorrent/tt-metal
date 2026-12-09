@@ -118,8 +118,11 @@ class LaneTables:
         P = np.zeros(TILE, dtype=np.int64)
         P[r0 : r0 + nlive] = lp
         out = {}
-        length = lp + 1
-        cb = length // ratio  # complete blocks of every live lane
+        act = self.rm.active(
+            self.user
+        )  # request liveness of every live lane (paged: idle / released / not decoding lanes are dead rows; static: all True)
+        length = np.where(act, lp + 1, 0)
+        cb = length // ratio  # complete blocks of every live lane (an inactive lane has none and no tail)
         if names & {"cos", "sin", "cosb32", "sinb32"}:
             Pr, Pbr = (
                 P,
@@ -154,7 +157,7 @@ class LaneTables:
             blocks = np.minimum(cb, self.topk)
             if "keep_bits" in names:
                 ki = np.full(TILE, nb)
-                ki[self.rows] = blocks
+                ki[self.rows] = np.where(act, blocks, nb)  # an inactive lane selects the dead row = the one zero KV row
                 out["keep_bits"] = (
                     torch.from_numpy(self.keep_t[ki]).reshape(1, 1, TILE, -1),
                     u32,
@@ -162,7 +165,7 @@ class LaneTables:
                 )
             if "fill" in names:
                 fi = np.full(TILE, nb)
-                fi[self.rows] = blocks
+                fi[self.rows] = np.where(act, blocks, nb)
                 fill = self.fill_t[fi]
                 done, tail_start, tail = ratio * blocks, ratio * cb, length - ratio * cb
                 for j in range(
@@ -173,9 +176,8 @@ class LaneTables:
                 out["fill"] = (torch.from_numpy(fill).reshape(1, 1, TILE, -1), u32, ttnn.ROW_MAJOR_LAYOUT)
         if "mt_row" in names:
             rows_abs = np.zeros(TILE, dtype=np.int64)
-            rows_abs[r0 : r0 + self.nl] = self.rm.write_rows(
-                self.pool_user, P[r0 : r0 + self.nl], np.arange(self.nl) < nlive
-            )
+            live_pool = (np.arange(self.nl) < nlive) & self.rm.active(self.pool_user)
+            rows_abs[r0 : r0 + self.nl] = self.rm.write_rows(self.pool_user, P[r0 : r0 + self.nl], live_pool)
             out["mt_row"] = (
                 torch.from_numpy(rows_abs.astype(np.uint32)).reshape(1, 1, 1, TILE),
                 u32,

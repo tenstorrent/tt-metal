@@ -367,8 +367,13 @@ class PrefillDriver:
         hooks: Hooks | None = None,
         ple: PleRows | None = None,
         eos_token_id: int = 0,
+        pages=None,
     ):
+        """``pages`` (paged KV, ``paged_kv.PagedKV``: ``reserve(lane, n_tokens)`` / ``release(lane)``): a bound lane gets the pages of its whole slot before the first chunk, and gives them back when it is released or fails.
+        Every caller (the server adapter, the demo's prefill batch, the perf scripts) goes through here; both calls are idempotent.
+        """
         plan_chunks(1, chunk)  # validates the chunk size
+        self.pages = pages
         self.backend, self.slots, self.layer_types, self.chunk = backend, slots, tuple(layer_types), chunk
         self.hooks, self.ple, self.eos = hooks or Hooks(), ple, eos_token_id
         self.state: dict[str, State] = {}
@@ -404,6 +409,14 @@ class PrefillDriver:
         self.slots.fit(prompt.size, max_new_tokens)
         plan = plan_chunks(prompt.size, self.chunk, self.slots.slot_rows)
         binding = self.slots.bind(request_id, user)
+        if self.pages is not None:
+            try:
+                self.pages.reserve(
+                    binding.user, self.slots.slot_rows
+                )  # before any chunk writes a row (the padded end of the last chunk is inside the slot)
+            except BaseException:
+                self.slots.release(binding)
+                raise
         self.state[request_id] = State.PREFILLING
         t_start, timings = time.perf_counter(), {}
         try:
@@ -446,6 +459,8 @@ class PrefillDriver:
         for u, rid in self.slots.bound.items():
             if rid == request_id:
                 self.slots.release(Binding(rid, u, u // self.slots.qusers, u % self.slots.qusers))
+                if self.pages is not None:
+                    self.pages.release(u)
                 return
         raise ValueError(f"no lane bound to {request_id}")
 
@@ -454,5 +469,7 @@ class PrefillDriver:
             self.backend.abort(binding)
         finally:
             self.slots.release(binding)
+            if self.pages is not None:
+                self.pages.release(binding.user)
             self.state[binding.request_id] = state
             self._cancel.discard(binding.request_id)

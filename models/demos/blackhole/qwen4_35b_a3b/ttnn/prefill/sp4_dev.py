@@ -277,6 +277,10 @@ class LayerPF:
             self.qp = QsaPrefill(
                 mesh, dec.mix.chain, mbd.qsa_weights_from_files(cfg, unit, chip), dec.cos, dec.sin, **kw
             )
+            if (
+                getattr(dec.mix, "paged", None) is not None
+            ):  # paged KV: the request's rows go through the OWNER pair's page table (``mixer``)
+                self.qp.rowmaps = dec.mix.paged.rowmaps
         mode = os.environ.get(MOE_ENV, "stock")
         bw = full_block_weights(cfg, unit, self.chips)
         if mode == "stock":
@@ -370,6 +374,12 @@ class LayerPF:
         elif tp < n_pad:
             x = ttnn.slice(x_full, (0, 0, 0, 0), (1, 1, tp, HID), memory_config=DRAM)
         mask_rows, rs_row = self._pair_rows(ctx.binding.dp_pair)
+        if (
+            qp.rowmaps is not None and mask_rows is None
+        ):  # a paged lane has pages on its OWNER pair only: a device of the other pair must read back and rewrite what it holds, never write the chunk
+            raise ValueError(
+                f"paged KV needs the QSA owner-flag blend (write mask) on every chunk: {QSA_MASK_ENV}={os.environ.get(QSA_MASK_ENV, 'auto')!r} gave none (0, or a mesh of one pair)"
+            )
         if (
             mask_rows is not None
         ):  # the pool of the lane lives on ONE pair: the other pair's chips must leave slot lane % 16 of their pool alone
@@ -740,5 +750,6 @@ def build_driver(
         chunk=chunk,
         ple=ple,
         eos_token_id=int(host.table.eos) if host is not None else 0,
+        pages=getattr(model, "paged", None),
     )
     return driver, ops, seams

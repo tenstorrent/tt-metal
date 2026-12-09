@@ -218,6 +218,11 @@ def attach(model, mesh, ms, chips, holder, topo, *, chunk: int = 4096, g_offset=
     """
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import sp4_dev
 
+    pg = getattr(model, "paged", None)
+    if (
+        pg is not None and attach_lanes(model) // 2 != pg.h
+    ):  # ``Binding.qslot = user % (lanes / 2)`` is the pair-local lane the page tables are keyed by
+        raise ValueError(f"paged KV: PagedKV.h = {pg.h} users per pair, the SlotTable has {attach_lanes(model) // 2}")
     io = sp4_dev.MeshIO(mesh, list(chips), ms.topology, topo)
     holder["io"] = io
     g = sp4_dev.PRODUCT_G_OFFSET if g_offset is None else g_offset

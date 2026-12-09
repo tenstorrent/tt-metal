@@ -24,6 +24,7 @@ import numpy as np
 import torch
 
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.lanes import LaneTable
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PoolFull
 
 try:
     from vllm.exceptions import VLLMValidationError
@@ -355,6 +356,9 @@ class Qwen4MTPForCausalLM:
         # ``--runner generate`` whenever this class is what an architecture resolves to (the bare arch registered by hand, VLLM_PLUGINS="").  Never
         # passed on the TT path (the plugin builds the model through ``initialize_vllm_model``); accepted and ignored.
         self.model, self.driver, self.io, self.B, self.context = model, driver, io, int(B), int(context)
+        self.paged = getattr(
+            model, "paged", None
+        )  # P1: ``paged_kv.PagedKV`` (QWEN4_PAGED_KV=1) or None = the static slab
         self.mrope, self._ms_cls = bool(mrope), ms_cls
         self.vision = vision  # None: a text-only entry (media is a 4xx)
         self._S_lane = np.zeros(
@@ -451,7 +455,7 @@ class Qwen4MTPForCausalLM:
             self.warmup_model_prefill()
         z = np.zeros(self.B, dtype=np.int64)
         for _ in range(TRACE_WARMUP_ROUNDS if enable_trace else 1):
-            self._round(z, z, np.full(self.B, PARK_POS, dtype=np.int64))
+            self._round(z, z, np.full(self.B, PARK_POS, dtype=np.int64), np.zeros(self.B, dtype=bool))
             self._commit(np.zeros(self.B, dtype=bool))
         if enable_trace:
             self.model.reset_state()
@@ -581,9 +585,16 @@ class Qwen4MTPForCausalLM:
     def _bind_and_prefill(self, lane, ids, vision=None):
         tag = f"s{self._seq}"
         self._seq += 1
+        if self.paged is not None:
+            try:  # the adapter does not know max_tokens at prefill: a lane gets the static slab's capacity (the whole context); a finer reservation needs the request's cap from the plugin
+                self.paged.reserve(lane, self.context)
+            except PoolFull as e:
+                raise Qwen4RequestError(f"no KV pages for lane {lane}: {e}") from e
         try:
             res = self.driver.prefill_forward(ids, tag, user=lane, **({} if vision is None else {"vision": vision}))
         except Exception:
+            if self.paged is not None:
+                self.paged.release(lane)
             self._tags.pop(lane, None)
             logger.error(
                 "[qwen4] prefill FAILED: lane %d n=%d tag=%s round=%d", lane, len(ids), tag, self.stats.rounds
@@ -595,6 +606,10 @@ class Qwen4MTPForCausalLM:
 
     def _release_lane(self, lane):
         self._S_lane[lane] = 0
+        if self.paged is not None:
+            self.paged.release(
+                lane
+            )  # its pages go back to the pair's free list; the next round's block table / feeds see the lane as empty
         tag = self._tags.pop(lane, None)
         if tag is not None:
             self.driver.release(tag)
@@ -639,13 +654,24 @@ class Qwen4MTPForCausalLM:
         )  # no draft: the dummy d = 0 (forced-reject round, D-152)
         pos = np.where(live, pos0, PARK_POS)
         self._shifts(self.lanes.to_lanes(live), kwargs.get("rope_deltas_all_users"))
-        ro, ctx_after = self._round(self.lanes.to_lanes(x), self.lanes.to_lanes(d), self.lanes.to_lanes(pos))
+        ro, ctx_after = self._round(
+            self.lanes.to_lanes(x), self.lanes.to_lanes(d), self.lanes.to_lanes(pos), self.lanes.to_lanes(live)
+        )
         self._pending.update(live=live, nv=nvn)
         y = torch.stack([ro.y0, ro.y1], dim=1).numpy().astype(np.int32)  # [B lanes, 2]
         ids = torch.from_numpy(np.ascontiguousarray(self.lanes.to_rows(y)))
         return sd.VerifyOutput(spec_mode="argmax_ids", argmax_ids=ids, hidden=None)
 
-    def _round(self, x, d, pos):
+    def _round(self, x, d, pos, live_lane=None):
+        """``live_lane`` [B lanes] bool: the lanes whose request decodes this round (the others run their dummy round at PARK_POS).  Paged KV needs it (an idle lane must write nowhere and read nothing): required then."""
+        if self.paged is not None:
+            if live_lane is None:
+                raise ValueError("paged KV: every round states which lanes are live")
+            lv = np.zeros(
+                2 * self.paged.h, dtype=bool
+            )  # PagedKV counts pairs x h lanes (B itself when B is even and unbalanced pairs are not configured)
+            lv[: self.B] = live_lane
+            self.paged.set_live(lv)
         ro, ctx_after = self.model.round(
             torch.as_tensor(x, dtype=torch.int64),
             torch.as_tensor(d, dtype=torch.int64),

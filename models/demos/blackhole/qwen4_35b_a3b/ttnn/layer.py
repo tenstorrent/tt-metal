@@ -23,6 +23,7 @@ the manifest and the tensorbin files itself.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -810,6 +811,10 @@ class QsaShard:
     (10 / 8); the index pass is one index_tail4 program per row (+13.4 us per layer per extra row), everything else is per lane and unchanged.
     """
 
+    paged = (
+        None  # ``paged_kv.PagedKV`` (a class default: host-test fakes built with ``__new__`` never ran ``__init__``)
+    )
+
     @staticmethod
     def check_equal_live(users: int, live_total: int | None, live_users: int | None) -> None:
         """The 1x4 mesh runs ONE program on every chip, so every pair needs the SAME live-lane count (WP4): ``live_users`` states it directly (both pairs of a mesh build get the
@@ -852,12 +857,15 @@ class QsaShard:
         """Live lanes of ``pair`` (rows ``users * pair ..``) when rows 0..``live_total``-1 hold the live users."""
         return max(0, min(users, live_total - users * pair))
 
-    def __init__(self, mesh, ws, unit: Unit | None, chip: int, *, ctx=8320, users=16, chunk=96, pad=2112, kv_mode="row", files_chip: int | None = None, live_total: int | None = None, rows_per_user: int = 1, live_users: int | None = None,):  # fmt: skip
+    def __init__(self, mesh, ws, unit: Unit | None, chip: int, *, ctx=8320, users=16, chunk=96, pad=2112, kv_mode="row", files_chip: int | None = None, live_total: int | None = None, rows_per_user: int = 1, live_users: int | None = None, paged=None,):  # fmt: skip
         """``files_chip``: take the projection files of ANOTHER chip (mutation sanity: swapped slices). ``live_total``: B (default all rows).
         ``rows_per_user``: 1 plain, 2 MTP k=1 (``users`` = users per pair, so ``users * rows_per_user`` = the 16 lanes of a pair).
         ``live_users``: live USERS of THIS pair (their lanes are the first ``live_users * rows_per_user`` tile rows of the pair's block), overrides ``live_total``
-        (a balanced split, e.g. B / 2 per pair, needs it: ``live_total`` packs pair 0 first)."""
+        (a balanced split, e.g. B / 2 per pair, needs it: ``live_total`` packs pair 0 first).
+        ``paged``: a ``paged_kv.PagedKV`` (paged KV pool, 1x4 mesh feeds only): the chain's pool is the pair's flat page pool and the per-device feeds use the row map of each device's pair.
+        """
         fc = chip if files_chip is None else files_chip
+        self.paged = paged
         self.rpu = rows_per_user
         self.block = (
             users * rows_per_user
@@ -902,7 +910,13 @@ class QsaShard:
             self.live = live_users
         if QSA_CANONICAL_ROWS:
             self.check_equal_live(users, live_total, live_users)
-        self.shape = qs.QsaShape.from_dims(ws.dims, users=users, ctx=ctx, pad_to=pad)
+        if paged is not None and (not QSA_CANONICAL_ROWS or users != paged.pool_users or ctx != paged.ctx):
+            raise ValueError(
+                f"paged KV needs the canonical-rows (1x4 mesh) chain and the pool geometry of PagedKV: users {users} vs {paged.pool_users}, ctx {ctx} vs {paged.ctx}"
+            )
+        self.shape = qs.QsaShape.from_dims(
+            ws.dims, users=users, ctx=ctx, pad_to=pad, rowmap=None if paged is None else paged.rowmaps[0]
+        )  # the chain's allocation is pair-independent: pair 0's map
         self.margins = []
         self.chain = qs.QsaChipStock(
             mesh, ws, self.shape, self.row0, wdtype="bf8", sdpa_chunk=chunk, fused=True, mask_out=False, kv_mode=kv_mode,
@@ -940,6 +954,7 @@ class QsaShard:
 
     def set_pos2(self, pos: int, cos, sin):
         """Pass-2 inputs: the d rows (moved to lanes 0..B-1) sit at position ``pos + 1``."""
+        self._no_paged("set_pos2")
         _no_shift(getattr(self, "rope_shift", None), "set_pos2")
         saved, self.chain.inp = self.chain.inp, self.chain.inp2
         try:
@@ -986,8 +1001,16 @@ class QsaShard:
 
     def set_pos(self, pos: int, cos, sin):
         """Refresh the position-dependent device inputs in place (outside a trace). Every user at ``pos`` (MTP: row 0 at ``pos``, row 1 at ``pos + 1``)."""
+        self._no_paged("set_pos")
         _no_shift(getattr(self, "rope_shift", None), "set_pos")
         self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu).host(pos))
+
+    def _no_paged(self, what):
+        """The single-feed paths build one ``StepInputs`` for every lane from ONE row map (and the all-lanes-live ``host``): paged KV is fed per device (``set_lane_pos`` with ``pd`` / ``pairs``) only."""
+        if self.paged is not None:
+            raise NotImplementedError(
+                f"{what}: paged KV is fed per device pair (set_lane_pos with pd / pairs), not through the single feed"
+            )
 
     def set_lane_pos(self, lane_pos, cos, sin, pd=None, pairs=None, hosts=None):
         """Per-lane positions (MTP k=1 and diverging users): ``lane_pos[row]`` = position of tile row ``row`` of the FULL tile (>= ``16 * pair + live lanes``
@@ -1000,6 +1023,7 @@ class QsaShard:
         n = self.live * self.rpu
         lane_pos = [int(x) for x in lane_pos]
         if pd is None:
+            self._no_paged("set_lane_pos without pd / pairs")
             lp = lane_pos[self.global_row0 : self.global_row0 + n]
             si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
             self.chain.set_inputs(
@@ -1017,16 +1041,19 @@ class QsaShard:
     def _lane_hosts(self, lane_pos, cos, sin, pairs):
         """The host half of the per-device ``set_lane_pos`` (numpy / torch only, no ttnn call): the ``StepInputs`` dict of every device (devices of one pair share the dict)."""
         n = self.live * self.rpu
-        si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
-        build = self._lane_tables(si, cos)
         by_pair = {
-            p: build(
+            p: self._lane_tables(self._pair_si(p, cos, sin), cos)(
                 lane_pos[self.block * p : self.block * p + n],
                 **_shift_kw(getattr(self, "rope_shift", None), self.block * p, n),
             )
             for p in set(pairs)
         }
         return [by_pair[p] for p in pairs]
+
+    def _pair_si(self, pair, cos, sin):
+        """``StepInputs`` of DP pair ``pair``: paged KV gives every pair its OWN row map (pages, liveness); the static slab has one for all."""
+        shape = self.shape if self.paged is None else dataclasses.replace(self.shape, rowmap=self.paged.rowmaps[pair])
+        return qs.StepInputs(shape, self.row0, cos, sin, self.live, self.rpu)
 
     def lane_pos_hosts(self, lane_pos, cos, sin, pairs):
         """``_lane_hosts`` for a worker thread: None until the first feed created the device tensors, or off the canonical-rows chain (``set_lane_pos`` then builds inline)."""
@@ -1035,13 +1062,14 @@ class QsaShard:
         return self._lane_hosts([int(x) for x in lane_pos], cos, sin, pairs)
 
     _tables_created = False  # the first per-device feed creates every step-input tensor (the reference ``host_lanes``); later rounds feed only what the chain reads
-    _fast_tables = None  # (id of the cos table, LaneTables | None)
+    _fast_tables = None  # {(id of the cos table, id of the row map): LaneTables | None}
 
     def _lane_tables(self, si, cos):
         """WP7a: ``LaneTables`` (vectorised, 8 of the 21 tables, bit-exact) once every tensor exists, else the reference ``StepInputs.host_lanes``.  ``QWEN4_FEED_FULL=1`` forces the reference."""
         if not self._tables_created or os.environ.get("QWEN4_FEED_FULL") == "1":
             return si.host_lanes
-        if self._fast_tables is None or self._fast_tables[0] != id(cos):
+        key = (id(cos), id(si.s.rm))  # one LaneTables per row map (a paged pair has its own)
+        if self._fast_tables is None or key not in self._fast_tables:
             names = host_feed.used_inputs(self.chain)
             ks = getattr(
                 self.chain, "ks", None
@@ -1054,8 +1082,8 @@ class QsaShard:
                     ValueError
                 ):  # K-split geometry the vectorised builder does not cover (dead pool lanes, pad != 2112): the reference path + ``ksplit_host``
                     fast = None
-            self._fast_tables = (id(cos), fast)
-        return self._fast_tables[1] or si.host_lanes
+            self._fast_tables = {**(self._fast_tables or {}), key: fast}
+        return self._fast_tables[key] or si.host_lanes
 
     def _feed_devices(self, hosts, pd):
         """``hosts[d]`` = ``StepInputs`` dict of device d (name -> (torch, dtype, layout)): in place (created on the first call, like ``QsaChipStock.set_inputs``)."""
@@ -1099,6 +1127,7 @@ class QsaShard:
     def set_lane_pos_pass(self, i: int, lane_pos, cos, sin):
         """Pass ``i`` (1-based extra pass): ``lane_pos`` = the PASS-1 lane positions of ``set_lane_pos``, the lanes run at position + ``i``; written into the pass dict (every tensor of it)."""
         n = self.live * self.rpu
+        self._no_paged("set_lane_pos_pass")
         _no_shift(getattr(self, "rope_shift", None), "set_lane_pos_pass")
         lp = [int(x) for x in lane_pos[self.global_row0 : self.global_row0 + n]]
         if self.perm_in is not None:

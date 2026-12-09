@@ -257,6 +257,8 @@ class ModelOptions:
     # ---- F-HC PACK: the GDN / QSA (and, with the R1 packing writer, MoE) partials go to the all-reduce as the packed payload [1,1,32,64 B] (B live users
     # in 2 / 4 / 8 / 16; ``ttnn/fused/ar_pack``); the HC write / absorbed read gather it. Default OFF, env QWEN4_AR_PACK=1. Plain decode only (not the MTP lanes).
     ar_pack: bool = field(default_factory=lambda: os.environ.get("QWEN4_AR_PACK", "0") == "1")
+    # ---- P1 (LONG_CONTEXT_PLAN 4.3): the paged KV pool (``paged_kv.PagedKV``; env QWEN4_PAGED_KV=1 builds it, ``paged_kv.from_options``); None = the static slab.  One object for every layer and chip of the build.
+    paged: object = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if self.mtp_k not in (1, 2, 3):
@@ -267,6 +269,10 @@ class ModelOptions:
             pair_users(
                 self.live, self.mtp_pair_users
             )  # B = 1 / odd B without mtp_pair_users: ValueError here, not a silently dropped user later
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_kv
+
+        if self.paged is None and paged_kv.enabled():
+            self.paged = paged_kv.from_options(self)
 
     def pack_users(self) -> int | None:
         """B when the packed all-reduce payload applies (``ar_pack``, B | 16, plain decode), else None."""

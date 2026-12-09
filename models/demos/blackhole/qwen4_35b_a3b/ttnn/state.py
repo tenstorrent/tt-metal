@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, TILE, Qwen4Config
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE
 
 DECODE_WINDOW = (
     128  # rows past the context a QSA pool keeps (b2-qsa: ctx = context + 128; row ctx-1 of user 0 is the all-zero row)
@@ -66,12 +67,25 @@ class StateSpec:
     qsa: tuple[Buf, ...]  # per QSA layer
     ple: tuple[Buf, ...]
     residual: tuple[Buf, ...]
+    block_table: tuple[
+        Buf, ...
+    ] = ()  # paged KV: the ONE per-device block map (``paged_kv.BlockMapTable``), shared by every QSA layer
 
     @classmethod
     def from_config(
-        cls, cfg: Qwen4Config, *, users: int = 32, context: int = 8192, tp: int = 4, live: int | None = None
+        cls,
+        cfg: Qwen4Config,
+        *,
+        users: int = 32,
+        context: int = 8192,
+        tp: int = 4,
+        live: int | None = None,
+        kv_pool_pages: int | None = None,
     ) -> "StateSpec":
-        """``live`` = B live users (default ``users``): the GDN state / ring rows are B (the QSA pool, PLE ring and residual stay the 32-row carrier)."""
+        """``live`` = B live users (default ``users``): the GDN state / ring rows are B (the QSA pool, PLE ring and residual stay the 32-row carrier).
+        ``kv_pool_pages`` (paged KV, P1): pages of 128 rows per pair pool (``PagedKV.n_pages``); the KV pool is then ``[1, 1, pages * 128, 2hd]`` (the static slab's ``qusers * ctx`` rows + the reserved pages by default) and the
+        block table ``[1, 1, 32, block_rows]`` fp32 is added once per chip.  The index cache and ring stay per-lane slabs.
+        """
         pc = cfg.per_chip(tp)
         live = users if live is None else live
         if not 1 <= live <= users:
@@ -89,14 +103,20 @@ class StateSpec:
             *(Buf(f"gdn_ring{i}", (1, 1, live, g.qkv_width), "bf16", "tile") for i in range(GDN_RING_SLOTS)),
         )
         qsa = (
-            Buf("qsa_kv", (1, qusers, ctx, kv_row), "bf16", "rm"),
+            Buf(
+                "qsa_kv",
+                (1, qusers, ctx, kv_row) if kv_pool_pages is None else (1, 1, kv_pool_pages * PAGE, kv_row),
+                "bf16",
+                "rm",
+            ),
             Buf("qsa_idx", (qusers, 1, block_rows, cfg.index_head_dim), "bf16", "tile"),
             Buf("qsa_idx_ring", (1, qusers, TILE, cfg.index_head_dim), "bf16", "tile"),
             Buf("qsa_staging", (1, TILE, TILE, kv_row), "bf16", "tile"),
         )
         ple = tuple(Buf(f"ple_slot{i}", (1, br, users, hid), "bf16", "tile") for i in range(PLE_SLOTS))
         res = tuple(Buf(f"residual{i}", (1, br, users, hid), "bf16", "tile") for i in range(3))  # in / out / scratch
-        return cls(users, context, qusers, ctx, len(cfg.gdn_layers), len(cfg.qsa_layers), gdn, qsa, ple, res)
+        table = () if kv_pool_pages is None else (Buf("block_table", (1, 1, TILE, block_rows), "fp32", "rm"),)
+        return cls(users, context, qusers, ctx, len(cfg.gdn_layers), len(cfg.qsa_layers), gdn, qsa, ple, res, table)
 
     # ---- bytes ---------------------------------------------------------------------------------------------------------
     @staticmethod
@@ -118,6 +138,7 @@ class StateSpec:
             + self.qsa_layers * self.qsa_layer_bytes
             + self._sum(self.ple)
             + self._sum(self.residual)
+            + self._sum(self.block_table)
         )
 
     def kv_bytes_per_user_token(self) -> float:

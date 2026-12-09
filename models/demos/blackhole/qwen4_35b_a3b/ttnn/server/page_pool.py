@@ -6,10 +6,12 @@ P1 of LONG_CONTEXT_PLAN.md 4.3.  A page = 128 tokens = 32 compressed blocks = on
 ``pos`` of a lane is ``table[lane][pos // 128] * 128 + pos % 128`` and the physical compressed block of logical block ``b`` is ``table[lane][b >> 5] * 32 + (b & 31)``.  Page ids are pair-local (both chips
 of a pair hold the same pool).  An unmapped logical page (idle / parked lane, the padded tail of a prefill chunk, a position past the table) maps to page 0: whatever an idle lane's dummy round (PARK_POS) or a
 padded row writes lands in the scratch page, never in a page that a request (or, later, the prefix cache) owns.  No padded-end term: a request needs ``pages_needed(n_prompt + max_new)`` pages.
-The adapter turns ``PoolFull`` into its 4xx; the device copy of ``table`` is rewritten by the host only when ``take_dirty()`` says a page was allocated or released.
+The adapter turns ``PoolFull`` into its 4xx.  The device block maps (one per device) are rewritten when ``PagedKV.version`` moved past what each table saw (any number of consumers); ``take_dirty`` is a CONSUME-ONCE flag, so a second reader would lose the change: the model wiring does not use it.
 """
 
 from __future__ import annotations
+
+import threading
 
 import numpy as np
 
@@ -52,12 +54,13 @@ class PairPool:
         self.table = np.full((self.lanes, self.max_pages), SCRATCH, dtype=np.int32)
         self.mapped = [0] * self.lanes  # logical pages [0, mapped) of the lane hold real pages
         self.dirty = True
+        self.lock = threading.RLock()  # host feeds are built on a worker thread while the adapter reserves / releases
 
     @classmethod
-    def from_table(cls, table, n_pages: int) -> "PairPool":
-        """A pool with an explicit table (identity = the static slab, or a permutation of it), for the bit-equality gates; no allocator state beyond the table."""
+    def from_table(cls, table, n_pages: int, reserved: int = 1) -> "PairPool":
+        """A pool with an explicit table (identity = the static slab, or a permutation of it), for the bit-equality gates; no allocator state beyond the table.  ``reserved_pages(lanes)`` for ``kv_rows.PagedRows``."""
         table = np.asarray(table, dtype=np.int32)
-        p = cls(n_pages, *table.shape)
+        p = cls(n_pages, *table.shape, reserved=reserved)
         p.table, p.mapped, p.free = table.copy(), [table.shape[1]] * table.shape[0], []
         return p
 
@@ -70,22 +73,24 @@ class PairPool:
         need = pages_needed(n_tokens)
         if need > self.max_pages:
             raise PoolFull(f"{n_tokens} tokens need {need} pages, a lane holds at most {self.max_pages}")
-        add = need - self.mapped[lane]
-        if add <= 0:
-            return []
-        if add > len(self.free):
-            raise PoolFull(f"{n_tokens} tokens need {add} more pages, {len(self.free)} free")
-        new = [self.free.pop() for _ in range(add)]
-        self.table[lane, self.mapped[lane] : need] = new
-        self.mapped[lane], self.dirty = need, True
-        return new
+        with self.lock:
+            add = need - self.mapped[lane]
+            if add <= 0:
+                return []
+            if add > len(self.free):
+                raise PoolFull(f"{n_tokens} tokens need {add} more pages, {len(self.free)} free")
+            new = [self.free.pop() for _ in range(add)]
+            self.table[lane, self.mapped[lane] : need] = new
+            self.mapped[lane], self.dirty = need, True
+            return new
 
     def release(self, lane: int) -> list[int]:
         """Back to the free list; the lane's row points at the scratch page again (park)."""
-        got = self.table[lane, : self.mapped[lane]].tolist()
-        self.free.extend(reversed(got))
-        self.table[lane], self.mapped[lane], self.dirty = SCRATCH, 0, self.dirty or bool(got)
-        return got
+        with self.lock:
+            got = self.table[lane, : self.mapped[lane]].tolist()
+            self.free.extend(reversed(got))
+            self.table[lane], self.mapped[lane], self.dirty = SCRATCH, 0, self.dirty or bool(got)
+            return got
 
     def rows(self, lane: int, pos):
         """Physical KV row(s) of logical position(s) ``pos``; a position past the table maps into the scratch page."""

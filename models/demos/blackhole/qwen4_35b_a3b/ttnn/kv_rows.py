@@ -9,6 +9,8 @@ Every ``user * ctx + pos`` of ``qsa_stock.StepInputs`` / ``host_feed.LaneTables`
 * ``segments(user, p0, t)``   [(j, n, row)]: the page-aligned pieces of the chunk rows [p0, p0 + t) a prefill writes with one ``slice_write`` each: rows [j, j + n) of the chunk go to physical rows [row, row + n).
 * ``write_rows(users, pos, live)``  the row a pool lane writes its decode KV entry to: ``rows`` for live lanes; an idle / parked / dead pool lane writes a private PARK row (static: its own slot, paged: scratch page row
   ``lane``), never through the table: a parked lane may still own pages (and, with the prefix cache, shared ones).
+* ``active(users)``           REQUEST liveness: True for a lane whose request is decoding (static: always).  The server's idle lanes run rounds at PARK_POS inside the static lane count, with no pages, released pages
+  or pages reserved for a request that is not decoding yet: the feeds treat an inactive lane as a dead row (selection = the zero row, KV write = its park row, never ``rows()`` / the lane's own pages).
 * ``scratch(users, rel)``     MTP draft scratch row, ``rel`` in [ctx - 128, ctx - 2] (``qsa_stock.scratch_row``): static = the top rows of the lane's own region; paged = the lane's own draft page, so no two lanes share one.
 * ``zero``                    the one all-zero KV row that dead lanes select (static: ctx - 1 of lane 0; paged: last row of the zero page, which nothing writes).
 * ``slab_park``               start of the 32-row slab (``mt_start``) a dead row writes (legacy chain only).
@@ -42,6 +44,9 @@ class StaticRows:
     def read_rows(self, users, pos):
         return self.rows(users, pos)
 
+    def active(self, users):
+        return np.ones(np.shape(users), dtype=bool)
+
     def segments(self, user, p0, t):
         return [(0, int(t), int(self.rows(user, p0)))] if t else []  # the slab is contiguous: one write
 
@@ -68,18 +73,34 @@ class PagedRows:
                 f"a paged pool reserves {reserved_pages(pool.lanes)} pages (scratch, zero, {pool.lanes} draft pages), got {pool.reserved}"
             )
         self.pool, self.ctx = pool, int(ctx)
+        self.live = np.ones(
+            pool.lanes, dtype=bool
+        )  # request liveness per pair-local user, set per round by the driver (``PagedKV.set_live``)
         self.zero = ZERO * PAGE + PAGE - 1
         self.slab_park = SCRATCH * PAGE + PAGE - SLAB
+
+    def set_live(self, live):
+        live = np.asarray(live, dtype=bool)
+        if live.shape != self.live.shape:
+            raise ValueError(f"liveness of {self.live.shape[0]} users, got {live.shape}")
+        self.live = live.copy()
+
+    def active(self, users):
+        """live AND holding pages: a released lane (mapped = 0) is never active, whatever the flag says."""
+        users = np.asarray(users, dtype=np.int64)
+        with self.pool.lock:
+            return self.live[users] & (np.asarray(self.pool.mapped, dtype=np.int64)[users] > 0)
 
     def rows(self, users, pos):
         users, pos = np.broadcast_arrays(np.asarray(users, dtype=np.int64), np.asarray(pos, dtype=np.int64))
         pg = pos // PAGE
-        mapped = np.asarray(self.pool.mapped, dtype=np.int64)
-        bad = (pos < 0) | (pg >= mapped[users])
-        if bad.any():
-            i = np.flatnonzero(bad.reshape(-1))[0]
-            raise ValueError(f"lane {users.reshape(-1)[i]} position {pos.reshape(-1)[i]} is on an unmapped page")
-        return self.pool.table[users, pg].astype(np.int64) * PAGE + pos % PAGE
+        with self.pool.lock:
+            mapped = np.asarray(self.pool.mapped, dtype=np.int64)
+            bad = (pos < 0) | (pg >= mapped[users])
+            if bad.any():
+                i = np.flatnonzero(bad.reshape(-1))[0]
+                raise ValueError(f"lane {users.reshape(-1)[i]} position {pos.reshape(-1)[i]} is on an unmapped page")
+            return self.pool.table[users, pg].astype(np.int64) * PAGE + pos % PAGE
 
     def read_rows(self, users, pos):
         users, pos = np.broadcast_arrays(np.asarray(users, dtype=np.int64), np.asarray(pos, dtype=np.int64))

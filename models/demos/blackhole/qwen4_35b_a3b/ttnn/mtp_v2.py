@@ -52,6 +52,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS, RoundOut, RowShift, shift_matrices
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.paged_kv import BlockMapTable
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
 
 logger = logging.getLogger(__name__)
@@ -196,6 +197,7 @@ class FeedPrefetch:
     """The next round's worker jobs (``MtpV2Model.prefetch_feeds``); ``key`` = what they were built for."""
 
     key: tuple
+    epoch: int | None = None  # ``PagedKV.snapshot`` taken before the worker job started (paged KV: host tables are stale once the epoch moved)
     lanes: object = None  # per layer: ``lane_pos_hosts`` or None
     taps: object = None  # (tap_hosts, write0_host)
     ple: object = None  # (rows, ctx_after)
@@ -597,6 +599,9 @@ class MtpV2Model(Qwen4Model):
         if self.v2.dead_rows == "moe":
             self.v2.fold_dead([*self.layers, self.draft.layer])
             self.draft.block_hook = self.v2.fill_dead
+        self.paged = getattr(o, "paged", None)
+        if self.paged is not None:
+            self._wire_paged()
         self.expert_log = None  # ``ExpertLog`` (eager rounds only)
         self.ple_rows2 = self.ple_lane = None
         if self.uses_ple:
@@ -614,6 +619,35 @@ class MtpV2Model(Qwen4Model):
         self.lane_mutation = 0  # mutation sanity: QSA lane positions of user 1 off by this much
         self._write0_pos = None  # positions of the round whose PLE write mask of row 0 is already on the device (``round`` feeds it, ``commit`` consumes it)
         self._init_va()
+
+    paged = None  # ``paged_kv.PagedKV`` (ModelOptions.paged) or None = the static slab; a class default for host-test fakes built with ``__new__``
+
+    def _wire_paged(self):
+        """P1: ONE block table per device (from the DP pair of the device) is allocated here, before any trace capture, and every QSA chain (the 10 trunk layers + the draft layer) holds it; the first ``round`` freezes the wiring
+        (``PagedKV.freeze``: nothing may change after a capture)."""
+        pg, qsa = self.paged, [layer.mix for layer in [*self.layers, self.draft.layer] if layer.kind == "qsa"]
+        if self.pairs is None or self.v2.pd is None:
+            raise ValueError("paged KV needs a mesh that spans both QSA pairs (the single-pair feeds are not paged)")
+        if pg.h != self.h or any(m.paged is not pg for m in qsa):
+            raise ValueError(
+                f"paged KV: PagedKV(h={pg.h}) vs the model's pair users {self.h}, or a QSA layer built without it"
+            )
+        m0 = qsa[0]
+        BlockMapTable(self.mesh, pg, m0.row0, m0.rpu, m0.shape.block_rows, pd=self.v2.pd, pairs=self.pairs)
+        for m in qsa:
+            pg.attach(m.chain)
+        phase("paged_kv_wired", layers=len(qsa), pages=pg.n_pages, pool_users=pg.pool_users, h=pg.h, pairs=pg.pairs)
+
+    def _paged_round_start(self, pre):
+        """Paged KV, start of every round: freeze the wiring (the first call), rewrite the device block table in place if a page moved, and drop the worker-built lane tables of an older epoch (the caller rebuilds them inline).
+        Returns the prefetch to use."""
+        pg = self.paged
+        pg.freeze()
+        pg.table.refresh()
+        if pre is not None and pre.lanes is not None and pre.epoch != pg.snapshot():
+            join_feed(pre.lanes, "the stale lane tables")  # no worker may still read the row maps
+            pre.lanes = None
+        return pre
 
     def set_expert_log(self, log) -> None:
         self.expert_log = log
@@ -789,7 +823,9 @@ class MtpV2Model(Qwen4Model):
             raise RuntimeError("MtpV2Model.prefetch_feeds: the previous prefetch was not consumed")
         x, d, pos = torch.as_tensor(x).clone(), torch.as_tensor(d).clone(), np.asarray(pos, dtype=np.int64).copy()
         self._worker = self._worker or FeedWorker()
-        w, pre = self._worker, FeedPrefetch(self._feed_key(x, d, pos))
+        w, pre = self._worker, FeedPrefetch(
+            self._feed_key(x, d, pos), epoch=None if self.paged is None else self.paged.snapshot()
+        )
         dev_tables = (
             self._va_active and self._va_seeded and self.va_level >= 2
         )  # P2 of the commit just launched writes the lane tables and the PLE masks: nothing to prefetch for them
@@ -843,6 +879,8 @@ class MtpV2Model(Qwen4Model):
         if int(pos.max()) + 2 > self.opts.context:
             raise ValueError(f"position {int(pos.max())} + 2 exceeds the context {self.opts.context}")
         pre = self._take_prefetch(x, d, pos)
+        if self.paged is not None:
+            pre = self._paged_round_start(pre)
         tp = time.perf_counter()
         dev_fed = (
             self._va_active and self._va_seeded

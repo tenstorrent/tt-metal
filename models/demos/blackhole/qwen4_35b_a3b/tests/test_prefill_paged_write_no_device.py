@@ -18,12 +18,22 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, Pai
 CTX, LANES, WD = 1024 + 128, 3, 8
 
 
+class Calls(list):
+    """slice_write (begin, end) list + the program-key-relevant shapes of the other ops (``slices``: (input shape, begin, end); ``gathers``: number of ids)."""
+
+    slices, gathers = (), ()
+
+
 @pytest.fixture
 def fake_ttnn(monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        ttnn, "slice", lambda x, b, e, memory_config=None: x[tuple(slice(i, j) for i, j in zip(b, e))].clone()
-    )
+    calls = Calls()
+    calls.slices, calls.gathers = [], []
+
+    def slice_(x, b, e, memory_config=None):
+        calls.slices.append((tuple(x.shape), tuple(b), tuple(e)))
+        return x[tuple(slice(i, j) for i, j in zip(b, e))].clone()
+
+    monkeypatch.setattr(ttnn, "slice", slice_)
 
     def slice_write(src, dst, b, e, st):
         calls.append((tuple(b), tuple(e)))
@@ -36,7 +46,12 @@ def fake_ttnn(monkeypatch):
     monkeypatch.setattr(ttnn, "add", lambda a, b, memory_config=None: a + b)
     monkeypatch.setattr(ttnn, "reshape", lambda x, shape: x.reshape(shape))
     monkeypatch.setattr(ttnn, "from_torch", lambda t, **kw: t)
-    monkeypatch.setattr(ttnn, "embedding", lambda ids, w, layout=None, memory_config=None: w[0, 0][ids.long()])
+
+    def embedding(ids, w, layout=None, memory_config=None):
+        calls.gathers.append(ids.numel())
+        return w[0, 0][ids.long()]
+
+    monkeypatch.setattr(ttnn, "embedding", embedding)
     return calls
 
 
@@ -99,6 +114,29 @@ def test_non_owner_blend_leaves_the_pool_alone_and_owner_blend_writes(fake_ttnn)
     qp.write_mask = {WD: (keep, own)}
     qp._write_kv(r, SimpleNamespace(kv=pool_kv), 0, 128, 300, WD)
     assert torch.equal(pool_kv[0, 0][torch.from_numpy(rm.rows(0, np.arange(128, 428)))], r[0, 0])
+
+
+def test_blend_read_back_keys_no_program_on_a_page_id(fake_ttnn):
+    """The audit's persist_guard leak: ``ttnn.slice`` of the pool at the physical row keys one program per page.  The read-back is ONE row gather per chunk (ids are runtime values) and every remaining slice is of the
+    CHUNK at a page position inside it: the same (lane, n) on differently shuffled pages gives the identical op keys."""
+    keys, t = [], 812 + 200
+    for seed in (0, 1, 6):
+        rm, pool_kv = paged(seed)
+        pool_kv += 3
+        qp, keep, own = prefill(rm), torch.ones(1, 1, 1, WD).bfloat16(), torch.zeros(1, 1, 1, WD).bfloat16()
+        qp.write_mask = {WD: (keep, own)}
+        fake_ttnn.slices.clear(), fake_ttnn.gathers.clear(), fake_ttnn.clear()
+        r = rows_of(t, 5)
+        qp._write_kv(r, SimpleNamespace(kv=pool_kv), 0, 0, t, WD)
+        assert all(shape[2] == t for shape, _, _ in fake_ttnn.slices)  # no slice of the pool
+        assert fake_ttnn.gathers == [t]  # one read-back for the whole chunk
+        assert torch.equal(pool_kv[0, 0][torch.from_numpy(rm.rows(0, np.arange(t)))], r[0, 0])
+        keys.append(
+            (list(fake_ttnn.slices), list(fake_ttnn.gathers), [(b[:2], b[3:], e[:2], e[3:]) for b, e in fake_ttnn])
+        )
+    assert keys[0] == keys[1] == keys[2]
+    # the slice_write rows are runtime args; a different shuffle moves them but not the program shape (n)
+    assert {e[2] - b[2] for b, e in fake_ttnn} <= set(range(1, PAGE + 1))
 
 
 def test_history_gather_is_the_lanes_logical_rows_and_pads_with_the_zero_row(fake_ttnn):

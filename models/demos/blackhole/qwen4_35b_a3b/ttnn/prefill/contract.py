@@ -23,6 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
+import numpy as np
 import torch
 
 from .. import ksplit as ksp
@@ -113,6 +114,10 @@ def qsa_pool_users(model, read: Callable) -> int | None:
     """Pool users of the QSA chain as allocated (dim 1 of the kv pool of the first QSA layer): 16 (plain B = 32), 8 (V2, ``users // 4`` per pair) or the live users per pair (K-split pool)."""
     for layer in model.layers:
         if layer.kind != "gdn":
+            if (
+                getattr(layer.mix, "paged", None) is not None
+            ):  # the paged KV pool is [1, 1, pages * 128, W]: dim 1 is not the users (the index slab / ring still have ``PagedKV.pool_users``)
+                return layer.mix.paged.pool_users
             return int(ksp.strip_ones(read(layer.mix.chain.kv, 0)).shape[1])
     return None
 
@@ -151,7 +156,12 @@ def snapshot(
                 kv = ksp.strip_ones(
                     read(ch.kv, d)
                 )  # [1, pool users, ctx, 2hd] (the K-split pool's ones columns dropped)
-                snap[f"qsa_kv_rows[{li}]@{d}"] = kv.reshape(pu, -1, kv.shape[-1])[qslot, :n].float()
+                paged = getattr(layer.mix, "paged", None)
+                if paged is None:
+                    snap[f"qsa_kv_rows[{li}]@{d}"] = kv.reshape(pu, -1, kv.shape[-1])[qslot, :n].float()
+                else:  # the lane's rows [0, n) are scattered over its pages: the pair's row map (strict: a position without a page raises)
+                    rows = torch.from_numpy(paged.rowmaps[d // 2].rows(qslot, np.arange(n)))
+                    snap[f"qsa_kv_rows[{li}]@{d}"] = kv.reshape(-1, kv.shape[-1])[rows].float()
                 idx = read(ch.idx, d)  # [pool users, 1, blocks, 128]
                 snap[f"qsa_index_keys[{li}]@{d}"] = idx.reshape(pu, -1, idx.shape[-1])[
                     qslot, : n // INDEX_RATIO
@@ -199,6 +209,10 @@ def nonowner_max_abs(
         if layer.kind == "gdn":
             continue
         ch = layer.mix.chain
+        if getattr(layer.mix, "paged", None) is not None:
+            raise NotImplementedError(
+                "nonowner_max_abs reads the lane's pool SLOT of the other pair, which a paged pool does not have: the paged check is the page canary (zero page, draft pages, free pages unchanged: P1 window G3)"
+            )
         for d in range(devices):
             if owners(d):
                 continue

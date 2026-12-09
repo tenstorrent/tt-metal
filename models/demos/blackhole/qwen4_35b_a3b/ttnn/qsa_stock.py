@@ -341,6 +341,7 @@ class StepInputs:
             self.host_lanes([p + d for p in lane_pos])
         )  # rope rows at q, dead lanes, legacy vectors; the five tables below are rebuilt
         nlive = self.live * rpu
+        act = rm.active(np.arange(s.users))
         keep = torch.zeros(TILE, s.sel_width, dtype=torch.int64)
         fill = torch.full((TILE, s.sel_width), SENT, dtype=torch.int64)
         neg = h["neg_mask"][0].reshape(1, 1, TILE, -1).float().clone()
@@ -351,6 +352,10 @@ class StepInputs:
             fill[r, 0] = rm.zero
         for k in range(nlive):
             r, user, j, p = r0 + k, k // rpu, k % rpu, lane_pos[k]
+            if not act[user]:  # inactive lane: dead row (the base feed already parks its KV write)
+                neg[0, 0, r, :] = NEG
+                fill[r, 0] = rm.zero
+                continue
             cb = (p + 1) // s.ratio  # TRUE complete blocks (written by pass 1 / earlier rounds)
             done_tok = s.ratio * min(cb, s.topk)
             tail_start = s.ratio * cb
@@ -402,8 +407,15 @@ class StepInputs:
         keep = torch.zeros(TILE, s.sel_width, dtype=torch.int64)
         fill = torch.full((TILE, s.sel_width), SENT, dtype=torch.int64)
         neg = torch.zeros(1, 1, TILE, s.block_rows)
+        act = rm.active(np.arange(s.users))  # request liveness per user (static: all True)
         for k in range(nlive):
             r, user, p = r0 + k, k // rpu, lane_pos[k]
+            if not act[
+                user
+            ]:  # idle / released / reserved-but-not-decoding: a dead row (selection = the zero row, everything masked, KV write = park row)
+                neg[0, 0, r, :] = NEG
+                fill[r, 0] = rm.zero
+                continue
             length = p + 1
             cb = length // s.ratio
             done_tok = s.ratio * min(cb, s.topk)
@@ -420,10 +432,8 @@ class StepInputs:
         rows_abs = torch.zeros(TILE, dtype=torch.int64)
         ring_slot = torch.zeros(TILE, dtype=torch.int64)
         starts = torch.full((TILE,), rm.slab_park, dtype=torch.int64)
-        pool, is_live = (
-            np.arange(nl) // rpu,
-            np.arange(nl) < nlive,
-        )  # pool lanes: dead pool lanes (P = 0) write their park row
+        pool = np.arange(nl) // rpu
+        is_live = (np.arange(nl) < nlive) & act[pool]  # pool lanes: dead / idle pool lanes (P = 0) write their park row
         Pp = P[r0 : r0 + nl].numpy()
         rows_abs[r0 : r0 + nl] = torch.from_numpy(rm.write_rows(pool, Pp, is_live))
         starts[r0 : r0 + nl] = torch.from_numpy(rm.write_rows(pool, Pp & ~31, is_live))
@@ -806,13 +816,31 @@ class QsaChipStock:
     )
     tap: tuple = ()  # names whose value is copied to host (self.dbg) before they are freed (PCC debugging; never in a trace)
 
-    paged = None  # ``paged_kv.BlockMapTable`` (paged KV: the top-k ids are logical blocks, remapped to physical ones before the selection); None = static slab
+    _paged = None
+    _paged_frozen = False
+
+    @property
+    def paged(self):
+        """``paged_kv.BlockMapTable`` (paged KV: the top-k ids are logical blocks, remapped to physical ones before the selection); None = static slab.  Fixed once ``freeze_paged`` ran (first round)."""
+        return self._paged
+
+    @paged.setter
+    def paged(self, table):
+        if self._paged_frozen:
+            raise RuntimeError("paged KV: chain.paged is fixed after the first round / trace capture")
+        self._paged = table
+
+    def freeze_paged(self):
+        self._paged_frozen = True
 
     def _remap_ids(self):
-        if self.paged is not None:
-            old = self.t["ids"]
-            self.t["ids"] = self.paged.remap(old)
-            ttnn.deallocate(old)
+        if self._paged is None:
+            if self.s.rm.paged:  # a paged pool with no block table would select logical ids as physical rows
+                raise RuntimeError("paged KV: this chain's pool is paged but it has no block table (PagedKV.attach)")
+            return
+        old = self.t["ids"]
+        self.t["ids"] = self._paged.remap(old)
+        ttnn.deallocate(old)
 
     def _free(self, *names):
         for n in names:

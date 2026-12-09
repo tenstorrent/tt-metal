@@ -142,8 +142,12 @@ def test_set_lane_pos_geometry(on, users, rpu, pair):
     block = users * rpu
     fake = SimpleNamespace(
         live=live, rpu=rpu, global_row0=block * pair, row0=block * pair, block=block, shape=s, perm_in=None,
-        chain=SimpleNamespace(set_inputs=lambda h: got.append(h)), _lane_tables=lambda si, cos: si.host_lanes,
+        chain=SimpleNamespace(set_inputs=lambda h: got.append(h)), _lane_tables=lambda si, cos: si.host_lanes, paged=None,
     )  # fmt: skip
+    fake._no_paged = lambda what: QsaShard._no_paged(fake, what)  # the single-feed path refuses a paged chain
+    fake._pair_si = lambda p, c, s_: QsaShard._pair_si(
+        fake, p, c, s_
+    )  # each pair's StepInputs (its own row map when paged)
     fake._lane_hosts = lambda lp, c, s_, pairs: QsaShard._lane_hosts(
         fake, lp, c, s_, pairs
     )  # the canonical path builds its per-device tables through it (FEED_THREAD split)

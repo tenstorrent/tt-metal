@@ -475,7 +475,13 @@ class ConverterLayer:
             else:
                 lanes = dict(users=b.opts.users // 2, live_total=pu or b.opts.live)
             self.mix = L.QsaShard(
-                mesh, qsa_weights_from_files(cfg, unit, chip), unit, chip, ctx=b.opts.context + 128, **lanes
+                mesh,
+                qsa_weights_from_files(cfg, unit, chip),
+                unit,
+                chip,
+                ctx=b.opts.context + 128,
+                paged=getattr(b.opts, "paged", None),
+                **lanes,
             )
         self.owns_inputs = True
         if self.kind == "qsa" and b.opts.share_qsa_inputs:
