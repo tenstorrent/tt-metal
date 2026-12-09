@@ -43,8 +43,8 @@ namespace llk
 {
 
 /// X = L^-1 rhs (L unit lower-triangular, read from L1) into out; returns out as the SFPU's on math.
-template <vec_triangle_solve_modifiers Mods = vec_triangle_solve_modifiers {}, const auto& L, class RL, const auto& B, class RB, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_triangle_solve(const Tensor<L, RL>& l, const Tensor<B, RB>& rhs, const Tensor<D, RD>& out)
+template <vec_triangle_solve_modifiers Mods = vec_triangle_solve_modifiers {}, const auto& L, class RL, const auto& B, class RB, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_triangle_solve(const Tensor<L, RL>& l, const Tensor<B, RB>& rhs, const Tensor<Dst, RD>& out)
 {
     constexpr const Accepts& ok = accepted_parts<vec_triangle_solve_op, L, B, Mods>;
     static_assert(ok.storage, "vec_triangle_solve reads L from L1 at a buffer's front (wait_front) and rhs from Dest");
@@ -54,15 +54,15 @@ inline __attribute__((always_inline)) auto vec_triangle_solve(const Tensor<L, RL
     static_assert(ok.dest_mode, "vec_triangle_solve needs a 32-bit Dest (LLK2_DEST_FP32)");
     static_assert(ok.modifiers, "vec_triangle_solve is driven from the math thread only");
     static_assert(ok.runtime, "vec_triangle_solve takes no run-time sizes");
-    static_assert(D.storage == Storage::Dest, "out is a Dest tensor");
+    static_assert(Dst.storage == Storage::Dest, "out is a Dest tensor");
 
     constexpr const Resolved& r = resolved<vec_triangle_solve_op, L, B, Mods>;
     static_assert(
-        equal(r.config.result.shape.sizes, D.shape.sizes) && same_runtime_size(r.config.result, D) && r.config.result.format == D.format,
+        equal(r.config.result.shape.sizes, Dst.shape.sizes) && same_runtime_size(r.config.result, Dst) && r.config.result.format == Dst.format,
         "out has rhs's shape and format");
 
     llk_lib::acquire<Mods.thread, Exu::Sfpu, B>();
-    llk_lib::acquire<Mods.thread, Exu::Sfpu, D>();
+    llk_lib::acquire<Mods.thread, Exu::Sfpu, Dst>();
     llk_lib::vec_triangle_solve<Mods.thread, r.plan, Mods.l_negated>(l.address, rhs.address, out.address);
     return as_owned<Mods.thread, Exu::Sfpu>(out);
 }
