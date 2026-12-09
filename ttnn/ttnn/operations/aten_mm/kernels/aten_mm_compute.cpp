@@ -49,6 +49,10 @@
 //                            the block. So compute starts on the first A rows instead of after the whole panel, and the
 //                            writer drains each finished chunk while the next one computes (the store overlaps the
 //                            rest of the block instead of following it). No fp32 partial accumulation, no downcast.
+//                            Streamed rows (Refinement 7c, a_stream_slice_rows > 0): the same per-slice call over the
+//                            reader's ring of row slices (ceil(bm / slice rows) of them, the last one shorter), each
+//                            popped before its slot is refilled; the output is a ring the writer drains. (The K-streamed
+//                            2D map uses the K-major stages above: matmul_accumulate_block + downcast_block per block.)
 //
 //   transpose_a_slice        (bfloat16 transpose_a with the A multicast; the group's injector only, before the block)
 //                            the writer lands each STORED panel slice and pushes the alias cb_a_stored up to the
@@ -334,6 +338,9 @@ void kernel_main() {
     // The A panel's slice unit (2D map, Refinement 7b): 0 = whole K windows; > 0 = this many rows of the whole-K window
     // (a multiple of out_subblock_h): panel_rows_block.
     constexpr uint32_t a_slice_unit_rows = get_compile_time_arg_val(20);
+    // Streamed rows (2D map, Refinement 7c): rows per A slice of the reader's ring (a multiple of out_subblock_h; the
+    // last slice may hold fewer); 0: the resident panel's a_mcast_slices slices.
+    constexpr uint32_t a_stream_slice_rows = get_compile_time_arg_val(21);
 
     constexpr uint32_t bm = in0_num_subblocks * out_subblock_h;
     constexpr uint32_t bn = in1_num_subblocks * out_subblock_w;
@@ -410,18 +417,33 @@ void kernel_main() {
     // needs DEST between windows). A split-K slice keeps its fp32 partial (its root combines fp32 partials).
     constexpr bool dest_resident =
         num_k_slices == 1 && in0_num_subblocks == 1 && in1_num_subblocks == 1 && !transpose_a;
-    // panel_rows_block (2D map's row-sliced panels): one block per core.
-    if constexpr (a_slice_unit_rows != 0 && !dest_resident) {
+    // panel_rows_block (2D map's row-sliced panels): one block per core. Resident panel: its a_mcast_slices slices of
+    // whole sub-block rows (a_slice_first_window's cut). Streamed rows (Refinement 7c): ceil(bm / a_stream_slice_rows)
+    // slices of a_stream_slice_rows rows (the last one shorter), each consumed (popped) before the reader reuses its
+    // ring slot; the output rows go to the writer's ring as they are packed.
+    constexpr bool streamed_rows = a_stream_slice_rows != 0;
+    if constexpr (streamed_rows || (a_slice_unit_rows != 0 && !dest_resident)) {
         static_assert(a_slice_unit_rows % out_subblock_h == 0, "aten_mm: an A row slice is whole sub-block rows");
+        static_assert(a_stream_slice_rows % out_subblock_h == 0, "aten_mm: a streamed slice is whole sub-block rows");
         MaybeDeviceZoneScope("compute_panel_rows_block");  // occupancy: includes waiting for each A slice
         [[maybe_unused]] CircularBuffer bias_buf(cb_bias);
         if constexpr (has_bias) {
             bias_buf.wait_front(bn);  // caller-owned bias lifecycle (helper contract), kept for every chunk
         }
         constexpr uint32_t a_units = bm / (a_slice_unit_rows != 0 ? a_slice_unit_rows : 1);
-        for (uint32_t slice = 0; slice < a_mcast_slices; ++slice) {
-            const uint32_t u0 = aten_mm::a_slice_first_window<a_mcast_slices>(slice, a_units);
-            const uint32_t u1 = aten_mm::a_slice_first_window<a_mcast_slices>(slice + 1, a_units);
+        constexpr uint32_t stream_units = a_stream_slice_rows / (a_slice_unit_rows != 0 ? a_slice_unit_rows : 1);
+        constexpr uint32_t num_slices =
+            streamed_rows ? (a_units + (stream_units != 0 ? stream_units : 1) - 1) / (stream_units != 0 ? stream_units : 1)
+                          : a_mcast_slices;
+        for (uint32_t slice = 0; slice < num_slices; ++slice) {
+            uint32_t u0, u1;
+            if constexpr (streamed_rows) {
+                u0 = slice * stream_units;
+                u1 = (u0 + stream_units) < a_units ? (u0 + stream_units) : a_units;
+            } else {
+                u0 = aten_mm::a_slice_first_window<a_mcast_slices>(slice, a_units);
+                u1 = aten_mm::a_slice_first_window<a_mcast_slices>(slice + 1, a_units);
+            }
             if (u0 == u1) {
                 continue;
             }

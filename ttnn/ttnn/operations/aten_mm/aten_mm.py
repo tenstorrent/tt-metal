@@ -76,6 +76,9 @@ INPUT_TAGGERS = {
 #    Refinement 7: bias=True — a (N,) / (1, N) row bias added to the fp32 sum once per output block by the core that
 #    finishes it (bf16: DEST preload or the downcast's FPU row-broadcast add; float32: SFPU row-broadcast add in DEST),
 #    on every regime above.
+#    Refinements 7b / 7c (perf, no SUPPORTED change): bfloat16 blockings on a 2-D block grid run on the 2D multicast map
+#    (A along block-rows, B along block-columns): whole-K panels resident (7b), or, when they do not fit L1, streamed
+#    rows (B resident, A in row slices through a handshake ring) or K-streamed panels (both in K windows) (7c).
 # ---------------------------------------------------------------------------------------------------------------
 
 SUPPORTED = {

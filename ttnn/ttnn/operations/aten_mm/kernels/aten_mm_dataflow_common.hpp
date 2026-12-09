@@ -332,14 +332,17 @@ template <uint32_t CT, uint32_t RT, uint32_t N>
 struct PanelSliceChannels {
     using Head = dataflow_kernel_lib::McastArgs<CT, RT>;
     using Next = PanelSliceChannels<Head::next_compile_time_args_offset(), Head::next_runtime_args_offset(), N - 1>;
-    // Multicast [l1, l1 + bytes) into the same address of the group's cores on channel `slice`. The panel's slots are
-    // single-use and never rewritten after their send, and the channel's flag has one writer: no source guard.
+    // Multicast [l1, l1 + bytes) into the same address of the group's cores on channel `slice`. The resident panels'
+    // slots are single-use and never rewritten after their send, and the channel's flag has one writer: no source guard
+    // (CallerManaged). A ring slot that is rewritten (the streamed rows, Refinement 7c) passes Guard: the send returns
+    // once its source has been read out, so the next DRAM read into the slot cannot overtake it.
+    template <dataflow_kernel_lib::SourceL1Guard guard = dataflow_kernel_lib::SourceL1Guard::CallerManaged>
     static void send(uint32_t slice, const Noc& noc, uint32_t l1, uint32_t bytes) {
         if (slice == 0) {
             constexpr Head channel{};
-            channel.sender(noc).template send<dataflow_kernel_lib::SourceL1Guard::CallerManaged>(l1, l1, bytes);
+            channel.sender(noc).template send<guard>(l1, l1, bytes);
         } else {
-            Next::send(slice - 1, noc, l1, bytes);
+            Next::template send<guard>(slice - 1, noc, l1, bytes);
         }
     }
     static void receive(uint32_t slice, const Noc& noc) {
@@ -361,6 +364,7 @@ struct PanelSliceChannels {
 };
 template <uint32_t CT, uint32_t RT>
 struct PanelSliceChannels<CT, RT, 0> {
+    template <dataflow_kernel_lib::SourceL1Guard guard = dataflow_kernel_lib::SourceL1Guard::CallerManaged>
     static void send(uint32_t, const Noc&, uint32_t, uint32_t) {}
     static void receive(uint32_t, const Noc&) {}
     static bool can_send(uint32_t) { return false; }

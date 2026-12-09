@@ -1144,3 +1144,79 @@ Not bypasses (helper used), recorded as helper feedback:
   - `test_aten_mm_mcast2d_perf.py`: perf driver (SDXL's linears, (1024)^3, stock ttnn.linear at default / HiFi2 /
     HiFi4).
   - `test_aten_mm_bias.py::test_multi_injector_knob` pins the 1D path (`B_MCAST=False`): it tests a 1D knob.
+
+## Refinement 7c — Tall-M linears whose panels do not fit L1: K-streamed panels and M blocks in the 2D map
+- Date: 2026-12-09
+- What was done (perf, bf16 only, no SUPPORTED change, one native dispatch). R7b's 2D map (block (m, n) on core (m, n)
+  of a sub-grid, A along block-rows, B along block-columns) now also serves blocks whose whole-K panels do not fit L1.
+  A slot is then rewritten, so each channel is a ring slot with a readiness handshake (`McastConfig(handshake=True)`;
+  the send waits for every receiver's ack and returns once its source was read out). Both rings run on the reader
+  (NoC0); the writer only stores. The resident map keeps precedence (`mcast_2d_fits`); then:
+  - Streamed rows (`mcast_2d_stream_plan`, reader `stream_a_rows`): B's whole-K panel stays resident (sent once, as in
+    R7b), A streams along the block-row in row slices of whole K through `A_STREAM_DEPTH` slots. Compute is R7b's
+    `panel_rows_block` over the slices; the output is a ring (`OUT_STREAM_DEPTH_SLICES`) the writer drains. A core's
+    rows form an M stream (the "M blocks per core"), so the block has no output cap.
+  - K-streamed panels (`mcast_2d_kstream_plan`, reader `stream_k_windows`): when not even B's panel fits (long K),
+    both operands travel in K windows (A's bm x kw, B's kw x bn; `K_STREAM_*_DEPTH` slots, kw ≤
+    `K_STREAM_WINDOW_TILES_MAX`). Compute is the 1D path's `matmul_accumulate_block` + `downcast_block` (fp32
+    partial); bf16 transpose_a works there (every core transposes its windows).
+  - S blocks per core on wide N (K-streamed): when the block-columns outnumber the grid, a core runs S consecutive
+    blocks of its block-row, A re-streamed per block. The blocking key prices the 2D map's waves as its blocks per
+    core and A's DRAM crossings as S.
+  - The blocking search tries the 2D blocks above `OUT_BLOCK_2D_TILES_MAX` (one per block grid, each axis ≤
+    `MCAST_2D_GRID_DIM_MAX`).
+  - Tuned (each a live knob, measured): no read-ahead on the injectors (the next slice's DRAM responses share the
+    injector's NoC0 port with its multicast: 5–25% slower with 1–2 ahead), 96 KiB A slices, a 3-slice output ring,
+    the depth kept before the slice size when L1 is short (`A_STREAM_DEPTH_FIRST`), 8-tile K windows (4 / 6 / 10 / 12
+    / 16 measured).
+- Accuracy achieved (bias, w scaled by 1/sqrt(K), vs float64): PCC 0.9999986, rel RMS 1.687e-3 .. 1.691e-3 at HiFi3
+  and HiFi4 on [(8192,640,640), (16384,512,512), (4096,1024,1024), (8192,2560,640), (2048,5120,1280),
+  (1500,1280,5120)]: the R7 bias level.
+- Performance (Blackhole, device µs, bf16 + bias, transpose_b, HiFi3 + fp32 accumulation = the backend's config; stock
+  `ttnn.linear` with the backend's 2D-multicast program config; one run each, 2 calls):
+
+  | Shape                         | Path now        | Before | R7c    | Stock |
+  |-------------------------------|-----------------|--------|--------|-------|
+  | `(8192,640)@w(640,640)^T`     | rows `24×2`     | 144    | 58–62  | 95    |
+  | `(8192,640)@w(5120,640)^T`    | rows `24×16`    | 1223   | 357    | 683   |
+  | `(8192,2560)@w(640,2560)^T`   | rows `24×2`     | 607    | 185    | 293   |
+  | `(16384,512)@w(512,512)^T`    | rows `47×2`, 88 | 243    | 84–101 | 183   |
+  | `(4096,1024)@w(1024,1024)^T`  | rows `13×3`     | 227    | 65     | 94    |
+  | `(4096,1024)@w(4096,1024)^T`  | rows `13×12`    | 775    | 247    | 357   |
+  | `(4096,4096)@w(1024,4096)^T`  | K `13×3`        | 750    | 227    | 245   |
+  | `(2048,1280)@w(10240,1280)^T` | K `6×8` ×4      | 1153   | 341    | 624   |
+  | `(2048,5120)@w(1280,5120)^T`  | K `6×4`         | 814    | 171    | 201   |
+  | `(1970,768)@w(3072,768)^T`    | rows `7×9`      | 261    | 97     | 126   |
+  | `(1970,3072)@w(768,3072)^T`   | rows `7×3`, 80  | 297    | 111    | 102   |
+  | `(1500,1280)@w(5120,1280)^T`  | K `5×8` ×2, 100 | 525    | 159    | 203   |
+  | `(1500,5120)@w(1280,5120)^T`  | K `5×4`, 100    | 624    | 150    | 147   |
+  | `(4096,512)@w(4096,512)^T`    | rows `13×12`    | 445    | 164    | 249   |
+  | `(2048,2048)@w(2048,2048)^T`  | K `6×7`         | 405    | 141    | 147   |
+  | `(1024,4096)@w(4096,4096)^T`  | K `3×13`        | 740    | 232    | 279   |
+  | `(256,2048)@w(2048,2048)^T`   | rows `1×6`, 88  | 78     | 56     | 38    |
+
+  "Before" is the same tree with `A_STREAM_2D = K_STREAM_2D = False` (the R7b schedule). Unchanged (same descriptors):
+  R7b's `(4096,640)@w(640,640)^T` 35.4 (stock 51), `(4096,640)@w(2560,640)^T` 107 (168), `(2048,1280)@w(1280,1280)^T`
+  64 (71), `(1024)^3` 33 (29), prefill 18.5 (34), decode 15.4 (25.7); and the R3 guard set ((15,1000)@w(50,1000)^T,
+  attention, float32 long K, split-K, wide N, 3-D x, float32 prefill: identical program descriptors).
+- What binds now (ablations, one stage stubbed at a time vs all at once):
+  - `(8192,640)@w(5120,640)^T` 357 µs: compute stubbed 320, store stubbed 347, DRAM reads stubbed 335, multicasts
+    stubbed 343, all stubbed 35. The stages are balanced and overlapping, not overhead.
+  - Compute floor ~43 ns per tile product at HiFi3: the K-streamed shapes run at 91–97% of their busiest core's
+    compute, the streamed rows at 70–93%.
+  - Without a bias, `(8192,640)@w(5120,640)^T` runs 384–433 µs depending on the output ring (the direct bf16 pack
+    lets the output stores burst against the A delivery). The bias path paces them.
+- Issues encountered:
+  - A `static_assert` inside `if constexpr` of the non-template `kernel_main` is still evaluated (as R7b found): written
+    as an implication.
+  - The blocking key first counted the sub-blocked map's waves as `num_blocks / G`, which picked an 80-core grid for
+    `(2048,1280)@w(10240,1280)^T`; it now counts blocks per core.
+- Golden test progress: bf16 golden slice 29/29 (`-k bfloat16`); unit tests 416/416 (`test_aten_mm_mcast2d_stream.py`
+  142, `test_aten_mm_mcast2d.py` 72, `test_aten_mm_bias.py` 74, `test_aten_mm_garbage_padding.py` 128).
+- Tests added:
+  - `test_aten_mm_mcast2d_stream.py` (142 cases): both streamed maps forced onto small shapes. Covers ring wrap,
+    ragged slices / M / N, K padding with NaN garbage, both orientations, S = 2 / 3 blocks per core, transpose_a / _b,
+    the bias with garbage padding rows, and every stream knob turned. It also runs the R7c targets on their own at
+    HiFi3 and HiFi4 with the plan asserted.
+  - `test_aten_mm_r7c_perf.py` + `perf_summary.py`: the perf driver (the backend's cases and stock comparator,
+    `ATEN_MM_PERF_KNOBS` / `_SHAPES` / `_NO_BIAS`).

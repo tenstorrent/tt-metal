@@ -259,3 +259,43 @@ Decode `(1,1024)@w(3072,1024)^T` (1×1, k_chunk 8): 64 + 32 + 6 = 102 KiB. Prefi
   SDXL `(4096,640)@w(640,640)^T` 2560 A + 400 B + 2560 C = 5520 tiles = 10.8 MiB (R7's 1D 6×4: 2560 + 22 × 400 +
   2560 = 13920 tiles = 27.2 MiB). Cross-core: A multicast (each row slice once per block-row, NoC1) and B multicast
   (once per block-column, NoC0); a cb_a_landed token per A slice (core-local).
+
+### Refinement 7c (streamed 2D maps: `bf16_out2d_mcast2d_stream`, `bf16_out2d_mcast2d_kstream`) — as built
+
+Streamed rows (the whole-K A panel does not fit; B's does):
+
+| CB                      | Capacity (pages)                                   | Live set              | Axis accounting                                                            | Page format  | Producer                                                            | Consumer                                      | Lifetime           | Shares with / why not                                                                            |
+|-------------------------|----------------------------------------------------|-----------------------|----------------------------------------------------------------------------|--------------|---------------------------------------------------------------------|-----------------------------------------------|--------------------|--------------------------------------------------------------------------------------------------|
+| `cb_a_chunk` (id 0)     | `depth * slice_rows * Kt` (`A_STREAM_DEPTH` slots) | ≤ depth row slices    | `{M: streams in slice_rows, N: shared along the block-row, K: spans → Kt}` | `a.dtype`    | reader (`stream_a_rows`: injector reads + sends, receivers receive) | compute (`panel_rows_block`, pops each slice) | one slice per slot | A ring: a slot is refilled only after compute popped it and every receiver acked it (handshake). |
+| `cb_b_chunk` (id 1)     | `Kt * bn` (the B panel)                            | the panel             | `{M: shared along the block-column, N: spans → bn, K: spans → Kt}`         | `b.dtype`    | reader (`deliver_b_panel`)                                          | compute (kept for every slice)                | the block          | Resident: every slice multiplies it (B reused across the core's M stream).                       |
+| `cb_partial_acc` (id 2) | `slice_rows * bn` with a bias, else 1              | one slice's fp32 rows | `{M: slice_rows, N: bn, K: n/a}`                                           | Float32      | compute (`matmul_block` Interm)                                     | compute (`add_bias_bcast_rows`)               | one slice          | Bias path only (1 page declares the format otherwise).                                           |
+| `cb_out_block` (id 3)   | `OUT_STREAM_DEPTH_SLICES * slice_rows * bn`        | ≤ 3 slices' rows      | `{M: slice rows, N: bn}`                                                   | `a.dtype`    | compute                                                             | writer (`store_row`)                          | a row              | Output ring: no block cap on the streamed map.                                                   |
+| `cb_bias` (id 9)        | `bn`                                               | the block's bias row  | `{N: bn}`                                                                  | `bias.dtype` | reader                                                              | compute                                       | the block          | One block per core: nothing to prefetch.                                                         |
+
+K-streamed panels (not even B's whole-K panel fits): `cb_a_chunk` = `K_STREAM_A_DEPTH * bm * kw` (A window ring; with
+bf16 `transpose_a` its alias `cb_a_stored` is what the reader fills), `cb_b_chunk` = `K_STREAM_B_DEPTH * kw * bn` (B
+window ring), `cb_partial_acc` = `bm * bn` fp32 (C3), `cb_out_block` = `bm * bn` (C5), `cb_bias` = `bn` (two blocks'
+with S > 1 blocks per core). The rings' slots are rewritten every depth windows, so both use the handshake channels.
+
+- Budget (`mcast_2d_stream_plan` / `mcast_2d_kstream_plan`): everything above ≤ `MCAST_2D_L1_BYTES_MAX` (1152 KiB);
+  streamed rows also B ≤ `B_PANEL_STREAM_BYTES_MAX` (768 KiB). Short L1 shrinks the slices first, then the ring
+  (`A_STREAM_DEPTH_FIRST`); the K window is the widest balanced one ≤ `K_STREAM_WINDOW_TILES_MAX` that fits.
+
+  | Shape (bf16, bias, HiFi3)     | Map, blocks, cores   | A ring | B   | out + partial + bias | Total    |
+  |-------------------------------|----------------------|--------|-----|----------------------|----------|
+  | `(8192,640)@w(640,640)^T`     | rows `24×2`, 110     | 240    | 80  | 24 + 16 + 4          | 364 KiB  |
+  | `(8192,640)@w(5120,640)^T`    | rows `24×16`, 110    | 120    | 640 | 96 + 64 + 32         | 952 KiB  |
+  | `(8192,2560)@w(640,2560)^T`   | rows `24×2`, 110     | 640    | 320 | 24 + 16 + 4          | 1004 KiB |
+  | `(16384,512)@w(512,512)^T`    | rows `47×2`, 88      | 288    | 64  | 36 + 24 + 4          | 416 KiB  |
+  | `(4096,1024)@w(1024,1024)^T`  | rows `13×3`, 110     | 192    | 192 | 18 + 12 + 6          | 420 KiB  |
+  | `(4096,1024)@w(4096,1024)^T`  | rows `13×12`, 110    | 192    | 768 | 72 + 48 + 24         | 1104 KiB |
+  | `(2048,5120)@w(1280,5120)^T`  | K `6×4` kw 8, 110    | 288    | 192 | 48 + 96 + 8          | 632 KiB  |
+  | `(4096,4096)@w(1024,4096)^T`  | K `13×3` kw 8, 110   | 624    | 144 | 78 + 156 + 6         | 1008 KiB |
+  | `(2048,1280)@w(10240,1280)^T` | K `6×8` ×4/core, 110 | 288    | 384 | 96 + 192 + 32        | 992 KiB  |
+  | `(1500,1280)@w(5120,1280)^T`  | K `5×8` ×2/core, 100 | 240    | 384 | 80 + 160 + 32        | 896 KiB  |
+
+- **Data-movement budget** (streamed maps): A crosses DRAM once (S times with S blocks per core), B once, C once:
+  `(8192,640)@w(5120,640)^T` 5120 A + 3200 B + 40960 C tiles = 96 MiB, of which the output is 80 MiB;
+  `(2048,1280)@w(10240,1280)^T` 4 × 2560 A + 12800 B + 20480 C = 43520 tiles = 85 MiB (the 1D `8×8` plan before:
+  A × 40 + B × 8 + C = 225280 tiles). Cross-core: A multicast along block-rows (each slice / window once per block-row,
+  NoC0), B along block-columns (once, or per window), one readiness ack per receiver and slot (NoC atomics).

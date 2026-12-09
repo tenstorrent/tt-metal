@@ -452,3 +452,67 @@ Next, and why not here:
   reader.
 - `(4096,2560)@w(640,2560)^T` (K = 2560, 406 / 435 µs vs stock 216 / 227) needs K-streamed panels with a per-window
   handshake: a whole-K A panel is 1.9 MiB. That is a different scheme.
+
+### [x] Refinement 7c — Tall-M linears whose panels do not fit L1: K-streamed panels and M blocks in the 2D map
+
+**Type**: perf
+
+**Goal**: carry R7b's 2D multicast map (`bf16_out2d_mcast2d`) to the large linears whose whole-K panels do not fit
+L1, so that aten_mm beats stock `ttnn.linear` there too. The torch backend sends every bfloat16 product with more than
+255 rows (tile-padded, batch fused) to stock today, because aten_mm loses there by 1.4–4×. Measured with a row bias,
+bf16, HiFi3 + fp32 accumulation (the backend's config), device kernel time, 110 cores; stock with the backend's 2D
+multicast program where it takes one (poc_runs/mm_bias/hifi3_v2.json), aten_mm against stock:
+- SDXL UNet 64×64 proj `(8192,640)@w(640,640)^T`: 144 vs 96 µs.
+- SDXL 64×64 GEGLU `(8192,640)@w(5120,640)^T`: 1246 vs 684 µs.
+- SDXL 64×64 FF out `(8192,2560)@w(640,2560)^T`: 609 vs 293 µs.
+- SDXL 32×32 GEGLU `(2048,1280)@w(10240,1280)^T`: 1137 vs 626 µs.
+- SDXL 32×32 FF out `(2048,5120)@w(1280,5120)^T`: 814 vs 202 µs.
+- SDXL VAE attention `(16384,512)@w(512,512)^T`: 244 vs 183 µs.
+- BGE-M3 proj `(4096,1024)@w(1024,1024)^T`: 227 vs 95 µs; FFN up `(4096,1024)@w(4096,1024)^T`: 786 vs 358 µs; FFN
+  down `(4096,4096)@w(1024,4096)^T`: 743 vs 247 µs.
+
+The SDXL rows are a 1024×1024 image's UNet at batch 2 (classifier-free guidance): its 64×64 level is 8192 rows. Wins to
+keep (R7b): `(4096,640)@w(640,640)^T` 36 vs 51 µs, `(4096,640)@w(2560,640)^T` 107 vs 169, `(2048,1280)@w(1280,1280)^T`
+65 vs 71. No SUPPORTED change.
+
+**Lever** (scheme change): R7b's map with panels that stream instead of staying resident.
+- K-streamed panels: the A and B channels carry K in windows (a few tiles of K each) with a per-window handshake, and
+  the output block accumulates across the windows. R7b's outcome named this for K = 2560 (a whole-K A panel is
+  1.9 MiB there).
+- M blocks per core: when a core's rows do not fit, the core loops over several M blocks. B's panel is reused across
+  them where it fits; A is streamed again for each.
+- Block sizes per shape from the L1 ledger (`l1_ledger.md`), as R7b did.
+
+**Verifier notes**: compose with R7b's 2D map (keep it where whole-K panels fit), R3's A channel and the 1-D groups
+(prefill / decode), R1's K-pad fill, transpose_b, and R7's bias (a per-block reader load). One native dispatch.
+
+**Done when**: aten_mm with the bias measures below stock on the three SDXL 64×64 rows, the SDXL VAE row and BGE-M3's
+proj at the backend's config (HiFi3 + fp32 accumulation); the other rows improve; the golden suite stays green; and
+there is no regression on R7b's targets, the decode / prefill targets or the R3 guard set.
+
+**Outcome**: met. Device µs, bf16 + bias, HiFi3 + fp32 accumulation, before → after (stock):
+- SDXL 64×64 proj 144 → 58–62 (95), GEGLU 1223 → 357 (683), FF out 607 → 185 (293).
+- SDXL VAE 243 → 84–101 (183), BGE-M3 proj 227 → 65 (94).
+- Other rows: SDXL 32×32 GEGLU 1153 → 341 (624), FF out 814 → 171 (201); BGE-M3 FFN up 775 → 247 (357), down
+  750 → 227 (245); ViT MLP up 261 → 97 (126), down 297 → 111 (102); Whisper fc1 525 → 159 (203), fc2 624 → 150 (147).
+- R7b's targets, decode / prefill and the R3 guard set keep identical descriptors.
+
+Two new streamed 2D maps with handshake rings on the reader:
+- Streamed rows: B resident, A row slices of whole K, the core's rows an M stream.
+- K-streamed panels: A and B in K windows through rings, with S blocks per core on wide N.
+
+What binds now: the stages are balanced, not overhead. On SDXL 64×64 GEGLU, stubbing compute, store, reads or
+multicast alone saves 3–10%; stubbing all of them saves 90%. The K-streamed shapes run at 91–97% of the busiest core's
+compute, the streamed rows at 70–93%.
+
+Still behind stock: ViT MLP down (80 cores is the most a 2D grid gets from N = 24 tiles) and Whisper fc2 (2%). Two
+shapes outside the target list are also behind: (1024)³ on R7b's map (33 vs 29) and (256,2048)@w(2048,2048)^T (56 vs
+38: a 768 KiB resident B panel before the first product; the K-streamed map gives 50).
+
+Next, not done here:
+- A B panel that streams while the rows start (column-sliced B, or K-streamed B with row slices): it removes the
+  resident-B startup on the large-B row shapes.
+- The bias added in DEST by the matmul's PostCompute, instead of the fp32 chunk + `add_bias_bcast_rows` pass.
+- Pacing the output stores on the no-bias path: SDXL 64×64 GEGLU without a bias runs 384–433 µs depending on the
+  output ring, because the direct bf16 pack lets the stores burst against the A delivery.
+These are compute-path and pacing changes outside this refinement's dataflow scope.

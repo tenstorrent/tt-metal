@@ -27,6 +27,10 @@
 // the writer reading, a_read_ahead slices are in flight ahead of the one sent (up-front issue blocked on the NoC's
 // outstanding-read credits until most of the panel was on the wire, holding the first send).
 //
+// Streamed 2D maps (Refinement 7c): the reader delivers A (and B) through its rings; this kernel only stores — the
+// streamed rows' output ring row by row as compute packs it, or each block of the K-streamed map (S of them per core on
+// wide N) after its downcast.
+//
 // transpose_a_slice (bfloat16 with transpose_a; injector only): the panel carries STORED tiles; before a slice's send,
 // this kernel hands it to its own compute through cb_a_stored (alias of cb_a_chunk: pushed up to the slice's end),
 // which transposes it in place and answers with one cb_a_token page; the slice then travels as LOGICAL tiles, so no
