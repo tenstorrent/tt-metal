@@ -553,7 +553,7 @@ def test_height_sharded_width_concat_groups_must_fill_faces(device, expect_error
         ttnn.concat(tt_inputs, dim=3, memory_config=mem(2 * width), groups=groups)
 
     # A face-aligned group width keeps working and still matches the golden.
-    aligned_width, aligned_groups = 64, 2
+    aligned_width, aligned_groups = 96, 2
     torch_aligned = [random_torch_tensor(ttnn.bfloat16, (1, 1, height, aligned_width)) for _ in range(2)]
     tt_aligned = [
         ttnn.from_torch(
