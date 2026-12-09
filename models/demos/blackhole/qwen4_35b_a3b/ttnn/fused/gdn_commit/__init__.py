@@ -56,6 +56,9 @@ TABLE_SCRATCH = 2048  # bytes of the per-RISC table copy: LANE_WORDS + LAYER_WOR
 CB_TABLE_RING, CB_TABLE_STATE, CB_RING, CB_STATE = 0, 1, 2, 3  # the kernel's cb ids (cb_table = COMMIT_ROLE)
 RING_SETS, RING_PAGES_PER_SET = 2, 4
 UINT32, BF16, FP32 = ttnn.uint32, ttnn.bfloat16, ttnn.float32
+ADDRESS_LIMIT = (
+    1 << 32
+)  # the device reads the table words as uint32 (commit.cpp ``tw``); a BH DRAM bank is 4 GiB, so every real buffer address is below this
 
 
 def enabled() -> bool:
@@ -65,6 +68,13 @@ def enabled() -> bool:
 # ---- the kernel's arithmetic, transcribed (tests/gdn_commit_model.py runs these against the ``where`` chain) ------------------------------
 def table_words(layers: int) -> int:
     return LANE_WORDS + LAYER_WORDS * layers
+
+
+def address_words(addresses) -> np.ndarray:
+    """The host table's int32 words of uint32 ``addresses``: the same 32 bits (two's-complement view), which the device reads back as uint32.
+    An address of 2 GiB or more (a DRAM pool of tens of GB allocated before these buffers) is a negative word here; below 2 GiB the words are the addresses unchanged.
+    """
+    return np.asarray(addresses, dtype=np.uint32).view(np.int32)
 
 
 def row_offset(lane: int, half: int) -> int:
@@ -119,6 +129,10 @@ def _check_chunk():
         raise ValueError(f"QWEN4_GDN_COMMIT_CHUNK {CHUNK} must be a multiple of {FP32_TILE} and divide {ITEM_BYTES}")
 
 
+def _is_dram(t) -> bool:
+    return t.memory_config().buffer_type == ttnn.BufferType.DRAM
+
+
 class GdnCommit:
     """The batched commit of the GDN layers ``shards`` (``GdnShard`` after ``enable_v2``: ``ring`` a, b, c, w1; ``w2``, ``snap``, ``state``).
 
@@ -140,9 +154,14 @@ class GdnCommit:
         words = table_words(self.layers)
         self._host = np.zeros(words, dtype=np.int32)
         self._addresses = [self._layer_addresses(s) for s in shards]
-        self._check_unique_and_int32(self._addresses)
+        self._check_unique_and_u32(self._addresses)
         for layer, a in enumerate(self._addresses):
-            self._host[LANE_WORDS + LAYER_WORDS * layer : LANE_WORDS + LAYER_WORDS * layer + 7] = a
+            self._host[LANE_WORDS + LAYER_WORDS * layer : LANE_WORDS + LAYER_WORDS * layer + 7] = address_words(a)
+        self.max_address = max(a for row in self._addresses for a in row)
+        self.max_dram_address = max(
+            (a for s, row in zip(shards, self._addresses) for t, a in zip(self._buffers(s), row) if _is_dram(t)),
+            default=0,
+        )
         self.table = ttnn.from_torch(
             torch.from_numpy(self._host).reshape(1, 1, 1, words),
             dtype=UINT32,
@@ -209,21 +228,65 @@ class GdnCommit:
         a, b, c, w1 = (r.buffer_address() for r in s.ring)
         return [a, b, c, w1, s.w2.buffer_address(), s.snap.buffer_address(), s.state.buffer_address()]
 
-    def _check_unique_and_int32(self, addresses):
-        """Audit M2 / L1: the ``7 * layers`` buffers are distinct buffers (a layer-to-layer alias would be a race nothing guards) and every address fits the
-        host table's int32 words (the device reads them back as uint32, bit-preserving; a wrapped address would be a silent wrong write).
+    @staticmethod
+    def _buffers(s):
+        return (*s.ring, s.w2, s.snap, s.state)
+
+    def _check_unique_and_u32(self, addresses):
+        """Audit M2 / L1: the ``7 * layers`` buffers are distinct buffers (a layer-to-layer alias would be a silent race nothing guards) and every address fits the
+        table's uint32 words (``0 <= a < 1 << 32``: the host words are the int32 view of the same bits, the device reads them as uint32; a wrapped address would be
+        a silent wrong write).  Addresses of 2 GiB and more are legal: a paged KV pool of tens of GB allocated first puts the later buffers (``snap``, ``w2``) there.
         """
         keys = [
             (str(t.memory_config().buffer_type), a)
             for s, row in zip(self.shards, addresses)
-            for t, a in zip((*s.ring, s.w2, s.snap, s.state), row)
+            for t, a in zip(self._buffers(s), row)
         ]
         if len(set(keys)) != len(keys):
             raise ValueError(
                 f"gdn_commit: {len(keys) - len(set(keys))} of the {len(keys)} layer buffers share an address"
             )
-        if max(a for row in addresses for a in row) >= 1 << 31:
-            raise ValueError("gdn_commit: a buffer address does not fit the int32 table words")
+        lo, hi = min(a for row in addresses for a in row), max(a for row in addresses for a in row)
+        if lo < 0 or hi >= ADDRESS_LIMIT:
+            raise ValueError(
+                f"gdn_commit: a buffer address does not fit the uint32 table words (min {lo:#x}, max {hi:#x}, bound {ADDRESS_LIMIT:#x})"
+            )
+
+    def address_report(self) -> dict:
+        """INFO for the boot log (JSON-able): the table's highest address and, when the allocator view answers, the DRAM bytes per bank (``dram_hw_est`` = allocator base + allocated per bank: the
+        top of a compact bottom-up heap, an estimate under fragmentation) and the free / largest free block per bank (the headroom for what is allocated later).
+        """
+        rep = dict(max_addr=f"{self.max_address:#x}", max_dram_addr=f"{self.max_dram_address:#x}")
+        try:
+            mv = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
+            base = int(ttnn.get_allocator_base_address(self.mesh, ttnn.BufferType.DRAM))
+            rep.update(
+                dram_base=base,
+                dram_alloc_per_bank=int(mv.total_bytes_allocated_per_bank),
+                dram_hw_est=base + int(mv.total_bytes_allocated_per_bank),
+                dram_free_per_bank=int(mv.total_bytes_free_per_bank),
+                dram_largest_free_per_bank=int(mv.largest_contiguous_bytes_free_per_bank),
+            )
+        except Exception as e:  # diagnostics only: an allocator view that does not answer never fails the build
+            rep["dram_view"] = f"unavailable ({type(e).__name__})"
+        return rep
+
+    def boot_check(self) -> dict:
+        """``address_report`` plus a readback of the device table against the host words on every shard (``table_matches``): the first table with addresses of 2 GiB and more, and the verdict_advance path never
+        re-uploads it (only ``set_accept`` does).  A mismatch raises; a readback that does not answer is reported (``table_ok``), not fatal.
+        """
+        rep = self.address_report()
+        try:
+            ok = self.table_matches()
+        except Exception as e:  # diagnostics only
+            rep["table_ok"] = f"unreadable ({type(e).__name__})"
+            return rep
+        rep["table_ok"] = all(ok)
+        if not all(ok):
+            raise RuntimeError(
+                f"gdn_commit: the device table differs from the host words on shard(s) {[i for i, g in enumerate(ok) if not g]} (max address {self.max_address:#x})"
+            )
+        return rep
 
     def table_matches(self):
         """Read the device table back (every shard of the mesh) and compare with the host words: one bool per shard."""

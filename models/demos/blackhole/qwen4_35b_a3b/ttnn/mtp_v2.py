@@ -591,7 +591,11 @@ class MtpV2Model(Qwen4Model):
             self.committer = gdn_commit.GdnCommit(
                 [layer.mix for layer in self.layers if layer.kind == "gdn"], self.mesh
             )
-            phase("gdn_commit_constructed", layers=self.committer.layers)
+            rep = (
+                self.committer.boot_check()
+            )  # first boot above 2 GiB per bank: the real addresses, the DRAM headroom and the table readback go to the arm log (a plain print like persist_trace: a window sets no logging level)
+            print(f"INFO gdn_commit table layers={self.committer.layers} {rep}", flush=True)
+            phase("gdn_commit_constructed", layers=self.committer.layers, **rep)
         self.draft = (draft_factory or MtpDraft)(self.build, self.parts)
         page_cache.drop_noted()  # QWEN4_DROP_WEIGHT_CACHE=1: the MTP layer's weight files too
         phase("v2_draft_built")
