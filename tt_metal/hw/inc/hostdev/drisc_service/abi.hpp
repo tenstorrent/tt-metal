@@ -16,7 +16,7 @@
 namespace tt::tt_metal::internal::drisc_service::abi {
 
 // Bump on any change to this file that the kernel and the host must agree on.
-inline constexpr uint32_t ABI_VERSION = 10;
+inline constexpr uint32_t ABI_VERSION = 11;
 
 // ServiceHeader.state. Magic values, so L1 left over from anything else reads as not running.
 enum ServiceState : uint32_t {
@@ -63,22 +63,28 @@ enum CommandKind : uint16_t {
     CMD_STREAM = 3,
 };
 
-// Credit-paced GDDR -> Tensix streaming descriptor (Path B: shares the 96 KB BounceArena & 24 KB fairness).
+// Credit-paced GDDR -> Tensix streaming descriptor (Unified Option 1: TP + MoE load-list + contiguous scatter,
+// sharing the 96 KB BounceArena & 24 KB fairness).
 inline constexpr uint32_t STREAM_MAX_RECV = 8;
+inline constexpr uint32_t STREAM_MAX_LOADS = 32;
 struct StreamDesc {
     uint64_t dram_src_base;                  // bank-local GDDR base offset
-    uint32_t dram_recv_stride;               // byte stride between receiver slabs (0 = shared)
-    uint32_t dram_layer_blocks;              // blocks before DRAM offset wraps (power of 2; 0 = linear)
+    uint32_t dram_recv_stride;               // TP: byte stride between recv slabs (0=shared) | MoE: chunk_stride
+    uint32_t dram_layer_blocks;              // TP: blocks before DRAM wrap (pow2, 0=linear) | MoE: loads_l1_addr (0=default)
     uint32_t recv_l1_base;                   // receiver L1 ring base
-    uint32_t recv_sent_l1_addr;              // receiver L1 address of SENT credit word
-    uint32_t block_bytes;                    // bytes per block
-    uint32_t window_blocks;                  // receiver ring depth in blocks (power of 2)
-    uint32_t total_blocks;                   // total blocks to deliver per receiver
+    uint32_t recv_sent_l1_addr;              // receiver L1 address of SENT/DATA credit word
+    uint32_t block_bytes;                    // bytes per receiver block
+    uint32_t window_blocks;                  // receiver ring depth in blocks (TP: pow2; MoE: ring slots)
+    uint32_t total_blocks;                   // total blocks (chunks) to deliver per receiver
     uint16_t num_receivers;                  // 1..STREAM_MAX_RECV
-    uint16_t max_coalesce;                   // max contiguous blocks per transaction (0 = auto)
+    uint16_t max_coalesce;                   // TP: max contiguous blocks per txn (0=auto)
     uint16_t recv_noc_xy[STREAM_MAX_RECV];   // (y << 6) | x on seat's NoC
+    uint16_t per_e;                          // MoE: chunks per expert load (0 = TP linear/layer mode)
+    uint16_t n_load;                         // MoE: number of loads in loads[] (0 = TP mode, 1..STREAM_MAX_LOADS)
+    uint8_t scatter_fan;                     // MoE: contiguous scatter factor (0/1=single, 2=pairs, 4=quad)
+    uint8_t pad[3];
 };
-static_assert(sizeof(StreamDesc) == 56);
+static_assert(sizeof(StreamDesc) == 64);
 inline constexpr uint32_t NOC_COORD_BITS = 6;
 inline constexpr uint32_t CMD_KIND_SHIFT = 2 * NOC_COORD_BITS;
 constexpr uint32_t noc_xy(uint32_t x, uint32_t y) { return (y << NOC_COORD_BITS) | x; }

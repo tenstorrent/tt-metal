@@ -39,7 +39,12 @@ typedef struct {
     uint16_t num_receivers;
     uint16_t max_coalesce;
     uint16_t recv_noc_xy[8];
+    uint16_t per_e;
+    uint16_t n_load;
+    uint8_t scatter_fan;
+    uint8_t pad[3];
 } x280_db_stream_desc_t;
+_Static_assert(sizeof(x280_db_stream_desc_t) == 64, "StreamDesc must be 64 B");
 
 typedef struct {
     volatile uint8_t* drisc_l1;
@@ -61,10 +66,20 @@ typedef struct {
 
 static inline void write_cmd_to_drisc(volatile void* dst_void, const x280_db_kernel_cmd_t* cmd) {
     volatile uint64_t* d64 = (volatile uint64_t*)dst_void;
-    const uint64_t* s64 = (const uint64_t*)cmd;
-    d64[0] = s64[0];
-    d64[1] = s64[1];
-    d64[2] = s64[2];
+    uint64_t tmp[3];
+    __builtin_memcpy(tmp, cmd, sizeof(tmp));
+    d64[0] = tmp[0];
+    d64[1] = tmp[1];
+    d64[2] = tmp[2];
+}
+
+static inline void write_stream_desc_to_drisc(volatile void* dst_void, const x280_db_stream_desc_t* sd) {
+    volatile uint64_t* d64 = (volatile uint64_t*)dst_void;
+    uint64_t tmp[8];
+    __builtin_memcpy(tmp, sd, sizeof(tmp));
+    for (uint32_t k = 0; k < 8u; ++k) {
+        d64[k] = tmp[k];
+    }
 }
 
 static inline void fill_copy_cmd(
@@ -207,15 +222,17 @@ int main(uint64_t hartid) {
         ls->drisc_l1 = (volatile uint8_t*)noc_configure_tlb_2m(
             win_base + win_used++, s->drisc_tx, s->drisc_ty, DRISC_L1_NOC_OFFSET, posted, strict);
 
+        for (uint32_t r = 0; r < s->num_receivers; ++r) {
+            ls->recv_ack[r] = (volatile uint32_t*)(args_addr + X280_DB_OFF_RECV_ACKS +
+                                                   (uint64_t)(i * 4u + r) * 64u);
+            ls->issued_blk[r] = 0u;
+            ls->sent_blk[r] = 0u;
+        }
         if (args->send_credits) {
             for (uint32_t r = 0; r < s->num_receivers; ++r) {
                 volatile uint8_t* rwin = (volatile uint8_t*)noc_configure_tlb_2m(
                     win_base + win_used++, s->recv_tx[r], s->recv_ty[r], 0ULL, /*posted=*/1, /*strict_order=*/0);
                 ls->recv_sent[r] = (volatile uint32_t*)(rwin + args->recv_sent_l1_addr);
-                ls->recv_ack[r] = (volatile uint32_t*)(args_addr + X280_DB_OFF_RECV_ACKS +
-                                                       (uint64_t)(i * 4u + r) * 64u);
-                ls->issued_blk[r] = 0u;
-                ls->sent_blk[r] = 0u;
             }
         }
         for (uint32_t q = 0; q < X280_DB_QUEUE_CAP; ++q) {
@@ -338,11 +355,11 @@ int main(uint64_t hartid) {
                     for (uint32_t r = 0; r < 8u; ++r) {
                         sd.recv_noc_xy[r] = (r < s->num_receivers) ? (uint16_t)(s->recv_noc_xy[r] & 0x0FFFu) : 0u;
                     }
-                    volatile uint64_t* sd_dst = (volatile uint64_t*)(ls->drisc_l1 + desc_l1);
-                    const uint64_t* sd_src = (const uint64_t*)&sd;
-                    for (uint32_t k = 0; k < 7u; ++k) {
-                        sd_dst[k] = sd_src[k];
-                    }
+                    sd.per_e = 0u;
+                    sd.n_load = 0u;
+                    sd.scatter_fan = 0u;
+                    sd.pad[0] = sd.pad[1] = sd.pad[2] = 0u;
+                    write_stream_desc_to_drisc(ls->drisc_l1 + desc_l1, &sd);
                     x280_fence_ow();
 
                     const uint32_t qidx = ls->issued & (X280_DB_QUEUE_CAP - 1u);
@@ -362,6 +379,190 @@ int main(uint64_t hartid) {
             }
         }
         total_cmds = my_count * num_streams;
+    } else if (mode == X280_DB_MODE_MOE_STREAM) {
+        /* Phase 3 Option 1: Unified CMD_STREAM + indirect loads[] + contiguous scatter (fan=1,2,4).
+         * Runs moe_num_calls sequential MoE weight-stream calls across all owned seats, synchronized
+         * across active harts per call so wall time reflects true max across all 16 seats. */
+        const uint32_t per_e = args->moe_per_e;
+        const uint32_t n_load = args->moe_n_load;
+        const uint32_t fan = args->moe_scatter_fan;
+        const uint32_t num_calls = args->moe_num_calls ? args->moe_num_calls : 1u;
+        const uint32_t chunks_per_call = n_load * per_e;
+        const uint32_t window = args->recv_ring_blocks;
+        const uint32_t block_bytes = args->block_bytes;
+        const uint32_t active_harts = args->num_harts ? args->num_harts : 1u;
+        const uint32_t loads_u64 = (n_load + 1u) >> 1;
+        const uint32_t steady_state_desc = (args->send_credits == 1u);
+
+        /* Zero ACK slots [256..383] in DRISC L1 once before call 0.
+         * If steady_state_desc=1, also program the static 64 B StreamDesc once into slot 0 before call 0. */
+        for (uint32_t idx = 0; idx < my_count; ++idx) {
+            local_seat_t* ls = &my_seats[idx];
+            const x280_db_seat_t* s = &args->seats[ls->seat_idx];
+            volatile uint64_t* ack_dst = (volatile uint64_t*)(ls->drisc_l1 + s->stream_desc_l1_addr + 256u);
+            for (uint32_t k = 0; k < 16u; ++k) {
+                ack_dst[k] = 0ULL;
+            }
+            if (steady_state_desc) {
+                x280_db_stream_desc_t sd;
+                sd.dram_src_base = args->dram_src_base + ((s->noc != 0u) ? (uint64_t)(4u * block_bytes) : 0ULL);
+                sd.dram_recv_stride = (uint32_t)args->dram_src_stride;
+                sd.dram_layer_blocks = 0u;
+                sd.recv_l1_base = (uint32_t)args->recv_l1_base;
+                sd.recv_sent_l1_addr = args->recv_sent_l1_addr;
+                sd.block_bytes = block_bytes;
+                sd.window_blocks = window;
+                sd.total_blocks = chunks_per_call;
+                sd.num_receivers = (uint16_t)s->num_receivers;
+                sd.max_coalesce = 0u;
+                for (uint32_t r = 0; r < 8u; ++r) {
+                    sd.recv_noc_xy[r] = (r < s->num_receivers) ? (uint16_t)(s->recv_noc_xy[r] & 0x0FFFu) : 0u;
+                }
+                sd.per_e = (uint16_t)per_e;
+                sd.n_load = (uint16_t)n_load;
+                sd.scatter_fan = (uint8_t)fan;
+                sd.pad[0] = sd.pad[1] = sd.pad[2] = 0u;
+                write_stream_desc_to_drisc(ls->drisc_l1 + s->stream_desc_l1_addr, &sd);
+            }
+            total_blocks_all += num_calls * chunks_per_call * s->num_receivers;
+        }
+        x280_fence_ow();
+
+        volatile uint32_t* bar_my = (volatile uint32_t*)(args_addr + X280_DB_OFF_BARRIER + hartid * 64u);
+        uint32_t bar_step = 0u;
+        uint64_t prep_ticks_total = 0ULL;
+        volatile uint64_t* seat_ticks = (volatile uint64_t*)(args_addr + X280_DB_OFF_SEAT_TICKS);
+
+        for (uint32_t call = 0; call < num_calls && status == X280_DB_STATUS_OK; ++call) {
+            if (active_harts > 1u) {
+                ++bar_step;
+                *bar_my = bar_step;
+                x280_fence_iorw();
+                for (uint32_t h = 0; h < active_harts; ++h) {
+                    volatile uint32_t* bp = (volatile uint32_t*)(args_addr + X280_DB_OFF_BARRIER + (uint64_t)h * 64u);
+                    while (*bp < bar_step) {
+                        x280_fence_ir();
+                        if (x280_hart_stop_requested(hartid, run_value)) {
+                            status = X280_DB_STATUS_STOPPED;
+                            break;
+                        }
+                    }
+                    if (status != X280_DB_STATUS_OK) break;
+                }
+                if (status != X280_DB_STATUS_OK) break;
+            }
+
+            const uint64_t call_t0 = x280_mtime();
+            const uint32_t desc_off = steady_state_desc ? 0u : ((call & 3u) * 64u);
+            const uint32_t init_seq = call * chunks_per_call;
+
+            /* Prep loads[] + (full or dynamic-only) StreamDesc + 24B CMD_STREAM + 1 doorbell per owned seat. */
+            const uint64_t p0 = x280_mtime();
+            for (uint32_t idx = 0; idx < my_count; ++idx) {
+                local_seat_t* ls = &my_seats[idx];
+                const x280_db_seat_t* s = &args->seats[ls->seat_idx];
+                const uint32_t desc_l1 = s->stream_desc_l1_addr + desc_off;
+                const uint32_t loads_l1 = s->stream_desc_l1_addr + 384u;
+
+                volatile uint64_t* ld_dst = (volatile uint64_t*)(ls->drisc_l1 + loads_l1);
+                for (uint32_t k = 0; k < loads_u64; ++k) {
+                    uint64_t pair = (uint64_t)args->moe_loads[2u * k] |
+                                    ((uint64_t)args->moe_loads[2u * k + 1u] << 32);
+                    ld_dst[k] = pair;
+                }
+
+                if (steady_state_desc) {
+                    /* Dynamic-only update: total_blocks (offset 32) + word [per_e|n_load|fan] (offset 56). */
+                    *(volatile uint32_t*)(ls->drisc_l1 + desc_l1 + 32u) = chunks_per_call;
+                    const uint64_t tail =
+                        (uint64_t)(uint16_t)per_e | ((uint64_t)(uint16_t)n_load << 16) | ((uint64_t)(uint8_t)fan << 32);
+                    *(volatile uint64_t*)(ls->drisc_l1 + desc_l1 + 56u) = tail;
+                } else {
+                    x280_db_stream_desc_t sd;
+                    sd.dram_src_base = args->dram_src_base + ((s->noc != 0u) ? (uint64_t)(4u * block_bytes) : 0ULL);
+                    sd.dram_recv_stride = (uint32_t)args->dram_src_stride;
+                    sd.dram_layer_blocks = 0u; /* default slot loads[] addr */
+                    sd.recv_l1_base = (uint32_t)args->recv_l1_base;
+                    sd.recv_sent_l1_addr = args->recv_sent_l1_addr;
+                    sd.block_bytes = block_bytes;
+                    sd.window_blocks = window;
+                    sd.total_blocks = chunks_per_call;
+                    sd.num_receivers = (uint16_t)s->num_receivers;
+                    sd.max_coalesce = 0u;
+                    for (uint32_t r = 0; r < 8u; ++r) {
+                        sd.recv_noc_xy[r] = (r < s->num_receivers) ? (uint16_t)(s->recv_noc_xy[r] & 0x0FFFu) : 0u;
+                    }
+                    sd.per_e = (uint16_t)per_e;
+                    sd.n_load = (uint16_t)n_load;
+                    sd.scatter_fan = (uint8_t)fan;
+                    sd.pad[0] = sd.pad[1] = sd.pad[2] = 0u;
+                    write_stream_desc_to_drisc(ls->drisc_l1 + desc_l1, &sd);
+                }
+                x280_fence_ow();
+
+                const uint32_t qidx = ls->issued & (X280_DB_QUEUE_CAP - 1u);
+                x280_db_kernel_cmd_t scmd;
+                scmd.src_addr = (uint64_t)desc_l1;
+                scmd.dst_addr = (uint64_t)init_seq;
+                scmd.size = block_bytes;
+                scmd.src_noc_xy_addr = 0u;
+                scmd.dst_noc_xy_addr = (uint16_t)DRISC_CMD_STREAM_TAG;
+                write_cmd_to_drisc(ls->drisc_l1 + s->queue_l1_addr + qidx * X280_DB_CMD_BYTES, &scmd);
+                x280_fence_ow();
+                ls->issued++;
+                *(volatile uint32_t*)(ls->drisc_l1 + s->doorbell_l1_addr) = ls->issued;
+                x280_fence_ow();
+            }
+            prep_ticks_total += x280_mtime() - p0;
+
+            uint32_t done_mask = 0u;
+            const uint32_t all_mask = (1u << my_count) - 1u;
+            while (done_mask != all_mask) {
+                if (x280_hart_stop_requested(hartid, run_value)) {
+                    status = X280_DB_STATUS_STOPPED;
+                    break;
+                }
+                x280_fence_ir();
+                for (uint32_t idx = 0; idx < my_count; ++idx) {
+                    if (done_mask & (1u << idx)) continue;
+                    local_seat_t* ls = &my_seats[idx];
+                    const x280_db_seat_t* s = &args->seats[ls->seat_idx];
+                    const uint32_t dc = ls->ctrl->done_count - s->initial_doorbell;
+                    if (dc >= call + 1u) {
+                        seat_ticks[ls->seat_idx] += x280_mtime() - call_t0;
+                        done_mask |= (1u << idx);
+                    }
+                }
+            }
+            if (status != X280_DB_STATUS_OK) break;
+
+            if (active_harts > 1u) {
+                ++bar_step;
+                *bar_my = bar_step;
+                x280_fence_iorw();
+                for (uint32_t h = 0; h < active_harts; ++h) {
+                    volatile uint32_t* bp = (volatile uint32_t*)(args_addr + X280_DB_OFF_BARRIER + (uint64_t)h * 64u);
+                    while (*bp < bar_step) {
+                        x280_fence_ir();
+                        if (x280_hart_stop_requested(hartid, run_value)) {
+                            status = X280_DB_STATUS_STOPPED;
+                            break;
+                        }
+                    }
+                    if (status != X280_DB_STATUS_OK) break;
+                }
+                if (status != X280_DB_STATUS_OK) break;
+            }
+
+            const uint64_t dt = x280_mtime() - call_t0;
+            if (dt < min_rt) min_rt = dt;
+            if (dt > max_rt) max_rt = dt;
+            sum_rt += dt;
+        }
+
+        volatile uint64_t* pt = (volatile uint64_t*)(args_addr + X280_DB_OFF_PREP_TICKS);
+        pt[hartid] = prep_ticks_total;
+        total_cmds = my_count * num_calls;
     } else if (mode == X280_DB_MODE_CREDIT_STREAM) {
         /* Real Tensix credit-paced streaming with wrap-safe contiguous coalescing.
          * Cache all read-only args/seat fields in registers/stack so the hot loop touches
@@ -667,7 +868,8 @@ int main(uint64_t hartid) {
     res->seats_driven = my_count;
     res->total_cmds = total_cmds;
     res->total_blocks =
-        (mode == X280_DB_MODE_CREDIT_STREAM || mode == X280_DB_MODE_PATH_B_STREAM)
+        (mode == X280_DB_MODE_CREDIT_STREAM || mode == X280_DB_MODE_PATH_B_STREAM ||
+         mode == X280_DB_MODE_MOE_STREAM)
             ? total_blocks_all
             : (total_cmds * blocks_per_cmd);
     res->total_bytes = (uint64_t)res->total_blocks * (uint64_t)args->block_bytes;

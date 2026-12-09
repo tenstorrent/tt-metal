@@ -1295,4 +1295,418 @@ TEST_F(X280DriscBenchHw, Phase2PathBDirectCreditsBench) {
         wo_pipe.wall_ms, wo_pipe.agg_gbps, (wo_pipe.wall_ms - wo_1cmd.wall_ms) * 1e3 / 99.0);
 }
 
+TEST_F(X280DriscBenchHw, Phase3MoeUnifiedStreamBench) {
+    // Option 1: Unified CMD_STREAM + indirect loads[] + contiguous scatter (fan=1/2/4) inside drisc_service,
+    // sharing the 96 KB BounceArena & 24 KB fairness scheduler across all 16 seats / 64 Tensix gate/up cores.
+    const uint32_t unreserved_l1 =
+        static_cast<uint32_t>(mesh_->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1));
+    const uint32_t sent_l1_addr = (unreserved_l1 + 0x1FFFu) & ~0xFFFu;
+    const uint32_t ack_scratch_addr = sent_l1_addr + 0x1000u;
+    const uint32_t ring_l1_base = (ack_scratch_addr + 0x3FFFu) & ~0x3FFFu;
+    const std::string kernel_path =
+        "tt_metal/fabric/experimental/x280/tests/device/kernels/tensix_tp_consumer.cpp";
+
+    struct MoeModelSpec {
+        const char* name;
+        uint32_t blk_bytes;
+        uint32_t per_e;
+        uint32_t n_load;
+        uint32_t window_blocks;
+    };
+    // Exact Galaxy 8x4 per-chip gate/up geometry from moe-glx (BFP4 576B/tile, kKBlk=8, 8 cores/bank = 4/seat):
+    const std::array<MoeModelSpec, 3> models = {{
+        {"glm53_flash",  9216u, 16u,  9u, 32u},  // H=4096, I=2048, E=288/32=9,  144 chunks/seat, 84.93 MB/chip
+        {"glm53",        9216u, 24u,  8u, 48u},  // H=6144, I=2048, E=256/32=8,  192 chunks/seat, 113.25 MB/chip
+        {"k3",          13824u, 14u, 28u, 28u},  // H=3584, I=3072, E=896/32=28, 392 chunks/seat, 346.82 MB/chip
+    }};
+
+    auto make_loads = [](uint32_t n_load, bool pinned) {
+        std::vector<uint32_t> loads(n_load);
+        for (uint32_t l = 0; l < n_load; ++l) {
+            // Bijective non-sequential permutation (gcd(5, 9)=gcd(5, 8)=gcd(5, 28)=1) simulating dynamic routing order.
+            const uint32_t exp_id = (l * 5u + 3u) % n_load;
+            const uint32_t reg = pinned ? (l == 0u ? 0u : 1u) : (l & 1u);
+            loads[l] = (exp_id & 0xFFu) | ((reg & 0xFFu) << 8);
+        }
+        return loads;
+    };
+
+    auto init_moe_dram = [&](const MoeModelSpec& m) {
+        const uint32_t chunk_stride = 8u * m.blk_bytes;
+        const uint32_t total_chunks = m.n_load * m.per_e;
+        const uint32_t bank_bytes = total_chunks * chunk_stride;
+        const uint32_t words_per_blk = m.blk_bytes / 4u;
+        std::vector<uint32_t> buf(bank_bytes / 4u, 0u);
+        for (uint32_t e = 0; e < m.n_load; ++e) {
+            for (uint32_t ce = 0; ce < m.per_e; ++ce) {
+                const uint32_t chunk_word_base = (e * m.per_e + ce) * (chunk_stride / 4u);
+                for (uint32_t r = 0; r < 8u; ++r) {
+                    const uint32_t wbase = chunk_word_base + r * words_per_blk;
+                    const uint32_t tag =
+                        0xA0000000u | ((e & 0x3Fu) << 22) | ((ce & 0x1Fu) << 17) | ((r & 0x7u) << 14);
+                    buf[wbase + 0u] = tag | 0u;
+                    buf[wbase + (words_per_blk >> 1)] = tag | ((words_per_blk >> 1) & 0x3FFFu);
+                    buf[wbase + words_per_blk - 1u] = tag | ((words_per_blk - 1u) & 0x3FFFu);
+                }
+            }
+        }
+        const auto soc = drisc::soc_descriptor(*umd_cluster_, chip_);
+        for (uint32_t b = 0; b < num_banks_; ++b) {
+            const auto ep = soc.get_preferred_worker_core_for_dram_view(static_cast<int>(b), 0);
+            const tt::umd::CoreCoord dc(ep.x, ep.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED);
+            umd_cluster_->write_to_device(buf.data(), buf.size() * 4u, chip_, dc, kDramSrcBase);
+            umd_cluster_->l1_membar(chip_, {dc});
+        }
+    };
+
+    fmt::print("\n=== PHASE 3 OPTION 1: UNIFIED CMD_STREAM + LOADS[] + SCATTER (MoE Flash / GLM / K3) ===\n");
+
+    auto run_moe = [&](const char* label,
+                       const MoeModelSpec& m,
+                       uint32_t fan,
+                       uint32_t num_calls,
+                       bool verify,
+                       bool pinned = false,
+                       uint32_t num_harts = 4u,
+                       bool with_host_dgen = false,
+                       bool steady_state_desc = false) {
+        const auto loads = make_loads(m.n_load, pinned);
+        const uint32_t window = pinned ? m.per_e : m.window_blocks;
+        const uint32_t chunks_per_call = m.n_load * m.per_e;
+        const uint32_t total_blocks = num_calls * chunks_per_call;
+        const uint32_t chunk_stride = 8u * m.blk_bytes;
+
+        const std::array<uint32_t, 4> zeros4 = {0, 0, 0, 0};
+        for (uint32_t i = 0; i < 64u; ++i) {
+            umd_cluster_->write_to_device(zeros4.data(), 16, chip_, tensix_translated_[i], sent_l1_addr);
+            umd_cluster_->write_to_device(zeros4.data(), 16, chip_, tensix_translated_[i], ack_scratch_addr);
+        }
+        umd_cluster_->l1_membar(chip_, {tensix_translated_.begin(), tensix_translated_.end()});
+
+        std::vector<uint8_t> ctrl_zeros(X280_DB_OFF_BATCH_SLOTS - X280_DB_OFF_CTRL_PAGES, 0);
+        tile_->write_available_lim(lim_base_ + X280_DB_OFF_CTRL_PAGES, ctrl_zeros);
+
+        std::set<tt::tt_metal::CoreRange> ranges;
+        for (const auto& c : tensix_logical_) {
+            ranges.insert(tt::tt_metal::CoreRange(c, c));
+        }
+        const tt::tt_metal::CoreRangeSet core_set(ranges);
+        tt::tt_metal::Program program = tt::tt_metal::CreateProgram();
+        const std::vector<uint32_t> ct_args = {
+            m.blk_bytes,
+            window,
+            total_blocks,
+            verify ? 2u : 0u,
+            0u,
+            ring_l1_base,
+            sent_l1_addr,
+            ack_scratch_addr,
+        };
+        auto k = tt::tt_metal::CreateKernel(
+            program,
+            kernel_path,
+            core_set,
+            tt::tt_metal::DataMovementConfig{
+                .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
+                .noc = tt::tt_metal::NOC::RISCV_0_default,
+                .compile_args = ct_args});
+        for (uint32_t seat_idx = 0; seat_idx < 16u; ++seat_idx) {
+            const drisc::Seat& seat = seats_.at(seat_idx);
+            const uint32_t drisc_x = static_cast<uint32_t>(seat.translated.x);
+            const uint32_t drisc_y = static_cast<uint32_t>(seat.translated.y);
+            const uint32_t half_off = (seat.noc != 0u) ? 4u : 0u;
+            for (uint32_t r = 0; r < 4u; ++r) {
+                const uint32_t global_r = seat_idx * 4u + r;
+                const uint32_t drisc_ack_addr = l1::stream_ack_addr(kX280Slot, r);
+                std::vector<uint32_t> rt = {drisc_ack_addr, global_r, drisc_x, drisc_y};
+                if (verify) {
+                    rt.push_back(m.per_e);
+                    rt.push_back(m.n_load);
+                    rt.push_back(half_off + r);
+                    for (uint32_t lv : loads) {
+                        rt.push_back(lv);
+                    }
+                }
+                tt::tt_metal::SetRuntimeArgs(program, k, tensix_logical_[global_r], rt);
+            }
+        }
+        distributed::MeshWorkload workload;
+        workload.add_program(distributed::MeshCoordinateRange(mesh_->shape()), std::move(program));
+
+        std::vector<std::unique_ptr<X280SeatAttachment>> attachments;
+        attachments.reserve(16);
+        const uint32_t gen = ++gen_counter_;
+
+        x280_db_args_t args{};
+        args.magic = X280_DB_MAGIC;
+        args.mode = X280_DB_MODE_MOE_STREAM;
+        args.num_seats = 16u;
+        args.num_harts = num_harts;
+        args.block_bytes = m.blk_bytes;
+        args.batch_size = 0u;
+        args.num_iters = chunks_per_call;
+        args.send_credits = steady_state_desc ? 1u : 0u;
+        args.recv_ring_blocks = window;
+        args.recv_sent_l1_addr = sent_l1_addr;
+        args.posted_drisc_tlb = 0u;
+        args.dram_src_base = kDramSrcBase;
+        args.dram_src_stride = chunk_stride;
+        args.recv_l1_base = ring_l1_base;
+        args.lim_base_addr = lim_base_;
+        args.moe_per_e = m.per_e;
+        args.moe_n_load = m.n_load;
+        args.moe_scatter_fan = fan;
+        args.moe_num_calls = num_calls;
+        for (uint32_t l = 0; l < m.n_load; ++l) {
+            args.moe_loads[l] = loads[l];
+        }
+
+        for (uint32_t i = 0; i < 16u; ++i) {
+            const drisc::Seat& seat = seats_.at(i);
+            const uint64_t ctrl_addr = lim_base_ + X280_DB_OFF_CTRL_PAGES + i * sizeof(x280_db_ctrl_page_t);
+            attachments.push_back(std::make_unique<X280SeatAttachment>(
+                *umd_cluster_, chip_, seat, kX280Slot, gen, ctrl_addr, l2cpu_xy_[seat.noc]));
+
+            auto& sd = args.seats[i];
+            sd.drisc_tx = static_cast<uint32_t>(seat.translated.x);
+            sd.drisc_ty = static_cast<uint32_t>(seat.translated.y);
+            sd.slot = kX280Slot;
+            sd.noc = seat.noc;
+            sd.queue_l1_addr = dabi::L1CommandBlockLayout::command_queue_addr(kX280Slot);
+            sd.doorbell_l1_addr = dabi::L1CommandBlockLayout::doorbell_addr(kX280Slot);
+            sd.stream_desc_l1_addr = l1::stream_desc_addr(kX280Slot);
+            sd.bank_noc_xy = seat.bank_endpoint;
+            sd.l2cpu_noc_xy = l2cpu_xy_[seat.noc];
+            sd.num_receivers = 4u;
+            sd.hart_owner = (num_harts > 1u) ? (i % num_harts) : 0u;
+            sd.initial_doorbell = 0u;
+            for (uint32_t r = 0; r < 4u; ++r) {
+                const auto& tc = tensix_translated_[i * 4u + r];
+                sd.recv_tx[r] = static_cast<uint32_t>(tc.x);
+                sd.recv_ty[r] = static_cast<uint32_t>(tc.y);
+                sd.recv_noc_xy[r] = dabi::noc_xy(static_cast<uint32_t>(tc.x), static_cast<uint32_t>(tc.y));
+            }
+        }
+        write_lim_aligned(lim_base_ + X280_DB_OFF_ARGS, &args, sizeof(args));
+
+        std::atomic<bool> stop_host{false};
+        double host_gbps = 0.0;
+        std::thread host_thread;
+        if (with_host_dgen) {
+            auto& host_seat = host_client_->seat(0, 0);
+            constexpr uint32_t kDgenSize = 36864u;
+            std::vector<drisc::Copy> dgen_batch;
+            dgen_batch.reserve(64);
+            for (uint32_t j = 0; j < 64; ++j) {
+                dgen_batch.push_back(drisc::Copy{
+                    host_client_->dram(0, kDramSrcBase + j * kDgenSize),
+                    host_client_->dram(0, (2ull << 30) + j * kDgenSize),
+                    kDgenSize});
+            }
+            host_thread = std::thread([&, dgen_batch]() {
+                const auto t0 = std::chrono::steady_clock::now();
+                uint64_t batches = 0;
+                while (!stop_host.load(std::memory_order_relaxed)) {
+                    if (host_seat.issue_batch(dgen_batch).has_value()) {
+                        batches++;
+                    }
+                }
+                host_seat.drain(5s);
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                host_gbps = static_cast<double>(batches) * 64.0 * kDgenSize / sec / 1e9;
+            });
+            std::this_thread::sleep_for(3ms);
+        }
+
+        distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(), workload, /*blocking=*/false);
+        std::this_thread::sleep_for(5ms);
+
+        const uint64_t run_val = ++run_counter_;
+        const size_t aligned_args_bytes = (sizeof(args) + 63u) & ~63u;
+        const auto enqueued = runtime_->enqueue(
+            *tile_,
+            ActiveRunRequest{
+                .image_path = image_path_,
+                .run_value = run_val,
+                .args_addr = lim_base_,
+                .args_bytes = aligned_args_bytes});
+        EXPECT_TRUE(static_cast<bool>(enqueued.session)) << x280::describe(enqueued);
+        const auto waited = runtime_->session(enqueued.session).wait_until_result_ready(3s);
+        if (!waited.succeeded()) {
+            uint32_t hb0 = 0, hb1 = 0, cmdw[6] = {}, descw[16] = {}, loadw[4] = {};
+            umd_cluster_->read_from_device(&hb0, chip_, seats_[0].translated, MEM_DRISC_L1_NOC_OFFSET + dabi::L1CommandBlockLayout::heartbeat_addr, 4);
+            std::this_thread::sleep_for(2ms);
+            umd_cluster_->read_from_device(&hb1, chip_, seats_[0].translated, MEM_DRISC_L1_NOC_OFFSET + dabi::L1CommandBlockLayout::heartbeat_addr, 4);
+            umd_cluster_->read_from_device(cmdw, chip_, seats_[0].translated, MEM_DRISC_L1_NOC_OFFSET + dabi::L1CommandBlockLayout::command_queue_addr(kX280Slot), 24);
+            umd_cluster_->read_from_device(descw, chip_, seats_[0].translated, MEM_DRISC_L1_NOC_OFFSET + l1::stream_desc_addr(kX280Slot), 64);
+            umd_cluster_->read_from_device(loadw, chip_, seats_[0].translated, MEM_DRISC_L1_NOC_OFFSET + l1::stream_loads_addr(kX280Slot), 16);
+            fmt::print(stderr, "  SEAT0 hb={}->{} cmd=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}]\n",
+                hb0, hb1, cmdw[0], cmdw[1], cmdw[2], cmdw[3], cmdw[4], cmdw[5]);
+            fmt::print(stderr, "  SEAT0 desc: src={:#x} stride={} layer={} l1={:#x} sent={:#x} blk={} win={} tot={} nrecv_mc={:#x} per_nload={:#x} fan={:#x} loads=[{:#x},{:#x}]\n",
+                descw[0], descw[2], descw[3], descw[4], descw[5], descw[6], descw[7], descw[8], descw[9], descw[14], descw[15], loadw[0], loadw[1]);
+            const auto hraw = tile_->read_available_lim(lim_base_ + X280_DB_OFF_RESULTS, 4 * sizeof(x280_db_hart_result_t));
+            std::array<x280_db_hart_result_t, 4> hres{};
+            std::memcpy(hres.data(), hraw.data(), sizeof(hres));
+            fmt::print(stderr, "  HARTS: ");
+            for (uint32_t h = 0; h < 4u; ++h) {
+                fmt::print(stderr, "h{}(st={} seats={}) ", h, hres[h].status, hres[h].seats_driven);
+            }
+            fmt::print(stderr, "\n");
+            for (uint32_t s = 0; s < 16u; ++s) {
+                const auto cp_raw = tile_->read_available_lim(
+                    lim_base_ + X280_DB_OFF_CTRL_PAGES + s * sizeof(x280_db_ctrl_page_t), 8);
+                uint32_t dc = 0, db = 0, st_w = 0;
+                std::memcpy(&dc, cp_raw.data(), 4);
+                if (dc >= num_calls) continue;
+                umd_cluster_->read_from_device(&db, chip_, seats_[s].translated, MEM_DRISC_L1_NOC_OFFSET + dabi::L1CommandBlockLayout::doorbell_addr(kX280Slot), 4);
+                umd_cluster_->read_from_device(&st_w, chip_, seats_[s].translated, MEM_DRISC_L1_NOC_OFFSET + dabi::L1CommandBlockLayout::state_addr, 4);
+                fmt::print(stderr, "  STUCK seat {:2d} (b={} n={}) done={}/{} db={} st={:#x}:", s, seats_[s].bank, seats_[s].noc, dc, num_calls, db, st_w);
+                for (uint32_t r = 0; r < 4u; ++r) {
+                    uint32_t d_ack = 0, r_sent = 0, r_ack = 0;
+                    umd_cluster_->read_from_device(&d_ack, chip_, seats_[s].translated, MEM_DRISC_L1_NOC_OFFSET + l1::stream_ack_addr(kX280Slot, r), 4);
+                    umd_cluster_->read_from_device(&r_sent, chip_, tensix_translated_[s * 4 + r], sent_l1_addr, 4);
+                    umd_cluster_->read_from_device(&r_ack, chip_, tensix_translated_[s * 4 + r], ack_scratch_addr, 4);
+                    fmt::print(stderr, " r{}(da={} rs={} ra={})", r, d_ack, r_sent, r_ack);
+                }
+                fmt::print(stderr, "\n");
+            }
+            std::fflush(stderr);
+            // Unblock any waiting Tensix consumers so MeshDevice teardown finishes cleanly.
+            const uint32_t unblock = 0x7FFFFFFFu;
+            for (uint32_t i = 0; i < 64u; ++i) {
+                umd_cluster_->write_to_device(&unblock, 4, chip_, tensix_translated_[i], sent_l1_addr);
+            }
+            umd_cluster_->l1_membar(chip_, {tensix_translated_.begin(), tensix_translated_.end()});
+            stop_host.store(true, std::memory_order_relaxed);
+            if (host_thread.joinable()) host_thread.join();
+            runtime_->cleanup(enqueued.session, 5s);
+            distributed::Finish(mesh_->mesh_command_queue());
+            ADD_FAILURE() << "MoE Option 1 timed out on " << label;
+            return;
+        }
+        stop_host.store(true, std::memory_order_relaxed);
+        if (host_thread.joinable()) {
+            host_thread.join();
+        }
+        const auto cleaned = runtime_->cleanup(enqueued.session, 10s);
+        distributed::Finish(mesh_->mesh_command_queue());
+        EXPECT_TRUE(waited.succeeded()) << x280::describe(waited);
+        EXPECT_TRUE(cleaned.cleaned_up()) << x280::describe(cleaned);
+        attachments.clear();
+
+        if (verify) {
+            uint32_t total_errs = 0;
+            for (uint32_t i = 0; i < 64u; ++i) {
+                uint32_t scratch[3] = {0, 0, 0};
+                umd_cluster_->read_from_device(scratch, chip_, tensix_translated_[i], ack_scratch_addr, 12);
+                EXPECT_EQ(scratch[0], total_blocks) << label << " core " << i << " incomplete";
+                EXPECT_EQ(scratch[1], 0u) << label << " core " << i << " verify errors=" << scratch[1];
+                total_errs += scratch[1];
+            }
+            EXPECT_EQ(total_errs, 0u);
+        }
+
+        const auto raw = tile_->read_available_lim(
+            lim_base_ + X280_DB_OFF_RESULTS, 4 * sizeof(x280_db_hart_result_t));
+        std::array<x280_db_hart_result_t, 4> results{};
+        std::memcpy(results.data(), raw.data(), sizeof(results));
+
+        const auto st_raw = tile_->read_available_lim(lim_base_ + X280_DB_OFF_SEAT_TICKS, 16 * sizeof(uint64_t));
+        std::array<uint64_t, 16> st{};
+        std::memcpy(st.data(), st_raw.data(), sizeof(st));
+
+        const auto pt_raw = tile_->read_available_lim(lim_base_ + X280_DB_OFF_PREP_TICKS, 4 * sizeof(uint64_t));
+        std::array<uint64_t, 4> pt{};
+        std::memcpy(pt.data(), pt_raw.data(), sizeof(pt));
+
+        uint64_t total_bytes = 0;
+        uint64_t max_prep_ticks = 0;
+        for (uint32_t h = 0; h < num_harts; ++h) {
+            EXPECT_EQ(results[h].status, X280_DB_STATUS_OK);
+            total_bytes += results[h].total_bytes;
+            max_prep_ticks = std::max(max_prep_ticks, pt[h]);
+        }
+        const double tick_us = 1e6 / static_cast<double>(X280_MTIME_HZ);
+        const double call_avg_us = (static_cast<double>(results[0].sum_rt_ticks) / num_calls) * tick_us;
+        const double call_min_us = static_cast<double>(results[0].min_rt_ticks) * tick_us;
+        const double call_max_us = static_cast<double>(results[0].max_rt_ticks) * tick_us;
+        const double prep_avg_us = (static_cast<double>(max_prep_ticks) / num_calls) * tick_us;
+
+        std::array<double, 16> seat_us{};
+        for (uint32_t s = 0; s < 16u; ++s) {
+            seat_us[s] = (static_cast<double>(st[s]) / num_calls) * tick_us;
+        }
+        const double s0_us = seat_us[0];
+        auto sorted = seat_us;
+        std::sort(sorted.begin(), sorted.end());
+        const double seat_min = sorted[0];
+        const double seat_med = 0.5 * (sorted[7] + sorted[8]);
+        const double seat_max = sorted[15];
+
+        const double bytes_per_call = static_cast<double>(total_bytes) / num_calls;
+        const double agg_gbps = call_avg_us > 0.0 ? (bytes_per_call / (call_avg_us * 1e-6) / 1e9) : 0.0;
+
+        if (with_host_dgen) {
+            const double s0_gbps = s0_us > 0.0 ? ((bytes_per_call / 16.0) / (s0_us * 1e-6) / 1e9) : 0.0;
+            fmt::print(
+                "MOE_OPT1 {:<22s} fan={} h={} | call={:6.1f}us (min={:5.1f} max={:5.1f}) | seat0={:5.1f}us ({:5.2f} GB/s) + host_dgen={:5.2f} GB/s | agg={:6.1f} GB/s\n",
+                label, fan, num_harts, call_avg_us, call_min_us, call_max_us, s0_us, s0_gbps, host_gbps, agg_gbps);
+        } else {
+            fmt::print(
+                "MOE_OPT1 {:<22s} fan={} h={} | call={:6.1f}us (min={:5.1f} max={:5.1f}) | seat min/med/max={:5.1f}/{:5.1f}/{:5.1f}us | prep={:4.1f}us | agg={:6.1f} GB/s{}\n",
+                label, fan, num_harts, call_avg_us, call_min_us, call_max_us,
+                seat_min, seat_med, seat_max, prep_avg_us, agg_gbps,
+                verify ? " [VERIFIED 0 errs]" : "");
+        }
+    };
+
+    // 1. 64-core adversarial verification (permuted loads[], tail-word-first 0xDEADBEEF check) across all 3 models:
+    init_moe_dram(models[0]);
+    run_moe("VERIFY_flash_f1", models[0], 1u, 1u, /*verify=*/true);
+    if (HasFailure()) return;
+    run_moe("VERIFY_flash_f2", models[0], 2u, 1u, /*verify=*/true);
+    if (HasFailure()) return;
+    run_moe("VERIFY_flash_f4", models[0], 4u, 1u, /*verify=*/true);
+    if (HasFailure()) return;
+    run_moe("VERIFY_flash_pin_f4", models[0], 4u, 1u, /*verify=*/true, /*pinned=*/true);
+    if (HasFailure()) return;
+    run_moe("VERIFY_flash_coex_f2", models[0], 2u, 2u, /*verify=*/true, /*pinned=*/false, 4u, /*with_host_dgen=*/true);
+    if (HasFailure()) return;
+
+    init_moe_dram(models[1]);
+    run_moe("VERIFY_glm_f2", models[1], 2u, 1u, /*verify=*/true);
+    if (HasFailure()) return;
+    run_moe("VERIFY_glm_f4", models[1], 4u, 1u, /*verify=*/true);
+    if (HasFailure()) return;
+
+    init_moe_dram(models[2]);
+    run_moe("VERIFY_k3_f1", models[2], 1u, 1u, /*verify=*/true);
+    if (HasFailure()) return;
+    run_moe("VERIFY_k3_f2", models[2], 2u, 1u, /*verify=*/true);
+    if (HasFailure()) return;
+
+    // 2. Full steady-state perf sweep (30 calls/config) across Flash, GLM, K3 x fan={1, 2, 4}:
+    constexpr uint32_t kPerfCalls = 30u;
+    for (const auto& m : models) {
+        for (uint32_t fan : {1u, 2u, 4u}) {
+            const std::string tag = fmt::format("{}_f{}", m.name, fan);
+            run_moe(tag.c_str(), m, fan, kPerfCalls, /*verify=*/false, /*pinned=*/false, 4u);
+        }
+    }
+
+    // 3. Steady-state dynamic-only prep (static StreamDesc programmed once; per-call writes loads[] + dynamic counts + doorbell):
+    run_moe("flash_dynprep_f2", models[0], 2u, kPerfCalls, false, false, 4u, false, /*steady_state_desc=*/true);
+    run_moe("glm_dynprep_f2",   models[1], 2u, kPerfCalls, false, false, 4u, false, /*steady_state_desc=*/true);
+    run_moe("k3_dynprep_f2",    models[2], 2u, kPerfCalls, false, false, 4u, false, /*steady_state_desc=*/true);
+
+    // 4. Single X280 hart driving all 16 seats vs 4 harts (Flash fan=2 & fan=4):
+    run_moe("flash_1hart_f2", models[0], 2u, kPerfCalls, false, false, 1u);
+    run_moe("flash_1hart_f4", models[0], 4u, kPerfCalls, false, false, 1u);
+    run_moe("flash_1h_dyn_f2", models[0], 2u, kPerfCalls, false, false, 1u, false, /*steady_state_desc=*/true);
+
+    // 5. Same-seat host d-gen 36.9 KB coexistence during MoE Flash (50 calls):
+    run_moe("COEX_flash_f2", models[0], 2u, 50u, false, false, 4u, /*with_host_dgen=*/true);
+    run_moe("COEX_flash_f4", models[0], 4u, 50u, false, false, 4u, /*with_host_dgen=*/true);
+}
+
 }  // namespace

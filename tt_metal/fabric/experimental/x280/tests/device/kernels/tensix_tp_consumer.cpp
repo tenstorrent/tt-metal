@@ -36,6 +36,79 @@ void kernel_main() {
     // Pre-program stateful 4-byte posted NoC0 write to X280 LIM (Path A) or DRISC L1 (Path B).
     noc_async_write_one_packet_set_state</*posted=*/true>(ack_noc, 4);
 
+    if constexpr (verify == 2) {
+        const uint32_t per_e = get_arg_val<uint32_t>(4);
+        const uint32_t n_load = get_arg_val<uint32_t>(5);
+        const uint32_t recv_in_bank = get_arg_val<uint32_t>(6);
+        // Poison all ring slots before first transfer so every slot must be overwritten by incoming data.
+        for (uint32_t s = 0; s < window_blocks; ++s) {
+            volatile tt_l1_ptr uint32_t* blk =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ring_l1_base + s * block_bytes);
+            blk[0] = 0xDEADBEEFu;
+            blk[words_per_blk >> 1] = 0xDEADBEEFu;
+            blk[words_per_blk - 1u] = 0xDEADBEEFu;
+        }
+        asm volatile("fence" ::: "memory");
+
+        uint32_t l = 0u;
+        uint32_t ce = 0u;
+        uint32_t lw = get_arg_val<uint32_t>(7);
+        for (uint32_t i = 0; i < total_blocks; ++i) {
+            const uint32_t exp_id = lw & 0xFFu;
+            const uint32_t reg = (lw >> 8) & 0xFFu;
+            const uint32_t slot_idx = reg * per_e + ce;
+            volatile tt_l1_ptr uint32_t* blk =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ring_l1_base + slot_idx * block_bytes);
+            const uint32_t tag =
+                0xA0000000u | ((exp_id & 0x3Fu) << 22) | ((ce & 0x1Fu) << 17) | ((recv_in_bank & 0x7u) << 14);
+            const uint32_t exp0 = tag | 0u;
+            const uint32_t exp_mid = tag | ((words_per_blk >> 1) & 0x3FFFu);
+            const uint32_t exp_last = tag | ((words_per_blk - 1u) & 0x3FFFu);
+
+            while (true) {
+                invalidate_l1_cache();
+                if (*sent_ptr > i) {
+                    break;
+                }
+            }
+
+            // Read VERY LAST word first (last flit on the wire) to catch any credit-vs-data race!
+            const uint32_t got_last = blk[words_per_blk - 1u];
+            const uint32_t got_mid = blk[words_per_blk >> 1];
+            const uint32_t got0 = blk[0];
+            if (got_last != exp_last || got_mid != exp_mid || got0 != exp0) {
+                verify_errors++;
+            }
+            // Re-poison slot BEFORE sending ACK so next lap cannot pass on stale data.
+            blk[0] = 0xDEADBEEFu;
+            blk[words_per_blk >> 1] = 0xDEADBEEFu;
+            blk[words_per_blk - 1u] = 0xDEADBEEFu;
+            asm volatile("fence" ::: "memory");
+
+            if constexpr (compute_cycles != 0) {
+                riscv_wait(compute_cycles);
+            }
+
+            ack_scratch[0] = i + 1u;
+            (void)ack_scratch[0];
+            asm volatile("fence" ::: "memory");
+            noc_async_write_one_packet_with_state</*posted=*/true>(ack_scratch_l1_addr, ack_noc);
+
+            if (++ce == per_e) {
+                ce = 0u;
+                if (++l == n_load) {
+                    l = 0u;
+                }
+                lw = get_arg_val<uint32_t>(7 + l);
+            }
+        }
+
+        ack_scratch[1] = verify_errors;
+        ack_scratch[2] = recv_tag;
+        noc_async_posted_writes_flushed();
+        return;
+    }
+
     if constexpr (verify != 0) {
         // Poison all ring slots before first transfer so every slot must be overwritten by incoming data.
         for (uint32_t s = 0; s < window_blocks; ++s) {
