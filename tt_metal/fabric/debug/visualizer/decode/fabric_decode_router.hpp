@@ -19,6 +19,7 @@
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -39,6 +40,19 @@ struct DecodedArchArea {
 };
 
 // One router, decoded: only its own results. What needs other routers too is the rank's (DecodedRank).
+// The router's analysis: what decode concludes about the router as a whole. Each member is a block of its node's
+// analysis, under the member's name.
+struct RouterAnalysis {
+    CaptureCoverage capture;
+    // Null when capture read nothing of the router. A router whose full read failed has one from its rounds.
+    std::optional<RouterActivityVerdict> activity;
+    // Null in 1D.
+    std::optional<std::vector<VcDirections>> directions;
+    // Which of its chip's routing table copies holds the router's table, from the rank's routing analysis. Null when
+    // the router has no full read of its table.
+    std::optional<RouterRoutingTable> routing_table;
+};
+
 struct DecodedRouter {
     manifest::RouterRef ref;
     // Such as "M0/C7/E0".
@@ -49,11 +63,8 @@ struct DecodedRouter {
     std::vector<DecodedRegion> regions;
     // In for_each_arch_area's order.
     std::vector<DecodedArchArea> arch_areas;
-    CaptureCoverage capture;
-    // Null when capture read nothing of the router. A router whose full read failed has one from its rounds.
-    std::optional<RouterActivityVerdict> activity;
-    // Null in 1D.
-    std::optional<std::vector<VcDirections>> directions;
+    // decode_router fills all but routing_table, which decode_rank fills once the rank's routing analysis has run.
+    RouterAnalysis analysis;
     // Each ERISC's handshake whose region capture read in full.
     std::vector<EriscHandshake> handshakes;
     // Each ERISC's code profiling timers that are on, where it has a code_profiling region.

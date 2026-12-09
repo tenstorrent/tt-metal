@@ -80,7 +80,7 @@ json decode_region(std::string_view path, const Region& region, RouterWalk& walk
     const ValueContext context{.rank = walk.rank, .mesh = walk.mesh, .path = path};
     const std::string region_path = fmt::format("{}/{}", walk.decoded.path, path);
     const auto decode_values = [&](const auto& values) {
-        count_region(values, walk.decoded.capture);
+        count_region(values, walk.decoded.analysis.capture);
         add_region_findings(values, region_path, walk.region_findings);
     };
     if constexpr (manifest::is_stream_reg_v<Region>) {
@@ -118,8 +118,8 @@ DecodedRouter decode_router(const RouterCapture& capture, const RankContext& ran
     const manifest::ManifestFacts& facts = rank.facts;
     const manifest::Router& router = capture.get_router();
     DecodedRouter decoded{.ref = capture.get_ref(), .path = capture.get_path(), .router = &router};
-    decoded.capture.status = capture.get_read_status();
-    decoded.capture.reason = capture.get_unread_reason();
+    decoded.analysis.capture.status = capture.get_read_status();
+    decoded.analysis.capture.reason = capture.get_unread_reason();
     std::vector<Finding> region_findings;
     RouterWalk walk{
         .capture = capture,
@@ -137,10 +137,10 @@ DecodedRouter decode_router(const RouterCapture& capture, const RankContext& ran
         decoded.arch_areas.push_back(DecodedArchArea{.name = std::string(name), .decoded = std::move(area_decoded)});
     });
 
-    if (decoded.capture.status != RouterReadStatus::NOT_READ) {
-        decoded.activity = judge_router_activity(capture, facts.arch);
+    if (decoded.analysis.capture.status != RouterReadStatus::NOT_READ) {
+        decoded.analysis.activity = judge_router_activity(capture, facts.arch);
     }
-    decoded.directions = find_router_directions(router);
+    decoded.analysis.directions = find_router_directions(router);
     decoded.handshakes = analyze_handshakes(capture);
     decoded.code_profiling_timers = find_enabled_code_profiling_timers(router);
     decoded.telemetry = {.written = find_written_telemetry_statistics(router)};
@@ -148,7 +148,8 @@ DecodedRouter decode_router(const RouterCapture& capture, const RankContext& ran
 
     decoded.findings = find_capture_findings(capture);
     std::ranges::move(region_findings, std::back_inserter(decoded.findings));
-    std::ranges::move(find_direction_findings(decoded.path, decoded.directions), std::back_inserter(decoded.findings));
+    std::ranges::move(
+        find_direction_findings(decoded.path, decoded.analysis.directions), std::back_inserter(decoded.findings));
     return decoded;
 }
 
