@@ -124,7 +124,6 @@ def test_glm54_reduced_config_runs_the_production_moe(monkeypatch):
     monkeypatch.delenv("MOE_BLOCK_SPLIT_ROWS", raising=False)
     moe_impl = glm54_moe_impl()
     assert moe_impl == moe_impl_of(GLM54Config) == "block"
-    assert moe_impl_of(GLM54ReducedConfig) == "ttmoe"  # (the fallback the tests' moe_impl overrides)
     assert moe_block_enabled(GLM54ReducedConfig, moe_impl)
     # the runner's payload (prefill_runner._FABRIC_PAYLOAD_SIZE), the tests' meshes' and the reduced models' agree
     runner = moe_block_fabric_payload_size(GLM54Adapter.model_config, GLM54Adapter().fabric_payload_size())

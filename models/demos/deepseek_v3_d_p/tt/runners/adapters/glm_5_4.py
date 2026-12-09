@@ -34,12 +34,11 @@ class GLM54Adapter(GLM53Adapter):
     # GLM-5.3's checkpoint, cache and golden trace (inherited paths), read unchanged.
     weight_cache_model = "glm_5_3"
     builds_missing_weight_cache = False
-    # GLM-5.3's budget plus what a mesh of every GLM-5.4 layer role adds on the MoE block: the damp gate's two
-    # collectives (its norm's stats all_gather and its own all_gather of the normed input, each an all_gather multicast
-    # program at two 16 B/bank semaphores; both gates share the programs) and 64 B more that was hidden on TtMoe (no
-    # words slab) and is not attributed to an op. Measured: the tier-1 stack (dense, MoE block, both gates, pass 2) on
-    # one 8x4 mesh peaks at 5824 B a bank (test_glm54_stages_on_device, 2026-12-09); 5760 runs out compiling it.
-    l1_small_size = GLM53Adapter.l1_small_size + 2 * 2 * 16 + 64
+    # GLM-5.3's budget plus the damp gate's two collectives (its norm's stats all_gather and its own all_gather of the
+    # normed input), each an all_gather multicast program at two 16 B/bank semaphores; both gates share the programs.
+    # On the MoE block, one runtime holding every GLM-5.4 layer role (dense, MoE block, both gates, pass 2) compiles
+    # and runs in it on one 8x4 mesh (test_glm54_stack_free_running_on_device, 2026-12-09).
+    l1_small_size = GLM53Adapter.l1_small_size + 2 * 2 * 16
     # The loop runs per chunk: TtGlm54Transformer runs no packed forward.
     supports_packed_forward = False
     supports_packed_forward_trace = False
