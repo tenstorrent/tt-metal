@@ -77,9 +77,8 @@ class DeviceRecordStore:
             ]
             for _ in range(self.n)
         ]
-        self.snapshot(
-            None, 0
-        )  # one round trip now: the copy / fill programs compile here, not under the first request after a capture
+        # one round trip now: the copy / fill programs compile here, not under the first request after a capture
+        self.snapshot(None, 0)
         self.restore(None, 0)
 
     def _slot(self, slot: int) -> list:
