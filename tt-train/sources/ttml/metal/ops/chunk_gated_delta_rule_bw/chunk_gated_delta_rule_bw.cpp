@@ -56,11 +56,13 @@ std::vector<std::optional<ttnn::Tensor>> chunk_gated_delta_rule_bw(
     const ChunkGatedDeltaRuleBwNeeds& needs) {
     using namespace ops::chunk_gated_delta_rule_bw::device;
 
-    // The architecture comes off q's device, so q has to be on one before the device op validates the rest.
+    // The architecture comes off q's device, so q has to be on one, and allocated (an unallocated tensor has no
+    // device), before the device op validates the rest.
     TT_FATAL(
         q.storage_type() == ttnn::StorageType::DEVICE,
         "chunk_gated_delta_rule_bw: q must be on Device. Storage type: {}",
         enchantum::to_string(q.storage_type()));
+    TT_FATAL(q.is_allocated(), "chunk_gated_delta_rule_bw: q buffer is null");
 
     const auto kernel_config = ttnn::init_device_compute_kernel_config(
         q.device()->arch(),

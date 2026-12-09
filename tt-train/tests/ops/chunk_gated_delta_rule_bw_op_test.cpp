@@ -576,6 +576,39 @@ TEST_F(ChunkGatedDeltaRuleBwTest, RejectsHostTensor) {
         [&] { call_backward(in, d.K, d.C); }, ThrowsMessage<std::runtime_error>(HasSubstr("q must be on Device")));
 }
 
+TEST_F(ChunkGatedDeltaRuleBwTest, RejectsDeallocatedQ) {
+    const Dims d{1, 64, 1, 1, 32, 32, 32};
+    auto in = zero_inputs(d);
+    in.q.deallocate(/*force=*/true);
+    EXPECT_THAT([&] { call_backward(in, d.K, d.C); }, ThrowsMessage<std::runtime_error>(HasSubstr("q buffer is null")));
+}
+
+// `like`'s shape, dtype and memory config on `tile`, uninitialized: validation rejects it before any kernel reads it.
+ttnn::Tensor on_tile(const ttnn::Tensor& like, const tt::tt_metal::Tile& tile) {
+    const tt::tt_metal::TensorSpec spec(
+        like.logical_shape(),
+        tt::tt_metal::TensorLayout(like.dtype(), ttnn::PageConfig(ttnn::Layout::TILE, tile), like.memory_config()));
+    return ttnn::create_device_tensor(spec, like.device());
+}
+
+TEST_F(ChunkGatedDeltaRuleBwTest, RejectsNonDefaultTiles) {
+    const Dims d{1, 64, 1, 1, 32, 32, 32};
+    const tt::tt_metal::Tile half_height({16U, 32U});
+    const tt::tt_metal::Tile transposed({32U, 32U}, /*transpose_tile=*/true);
+    for (const auto& tile : {half_height, transposed}) {
+        auto in = zero_inputs(d);
+        in.k = on_tile(in.k, tile);
+        EXPECT_THAT(
+            [&] { call_backward(in, d.K, d.C); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("k must use the default 32x32 tile")));
+        in = zero_inputs(d);
+        in.a = on_tile(in.a, tile);
+        EXPECT_THAT(
+            [&] { call_backward(in, d.K, d.C); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("a must use the default 32x32 tile")));
+    }
+}
+
 TEST_F(ChunkGatedDeltaRuleBwTest, RejectsSavedTensorsInTheWrongDtype) {
     const Dims d{1, 64, 1, 1, 32, 32, 32};
     auto in = zero_inputs(d);
