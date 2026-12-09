@@ -79,16 +79,25 @@ from pathlib import Path
 
 import torch
 
+from models.experimental.hy4_preview.checkpoint import (  # noqa: F401 (the drafter's users read them here)
+    EMBEDDING,
+    MODEL,
+    PREVIEW,
+    PREVIEW_LATENT_EPS,
+    STAMP_ROWS,
+    backbone_latent_eps,
+    embedding_stamp,
+    hub_revision,
+    model_name,
+    read_config,
+)
 from models.experimental.hy4_preview.reference import dfly2 as D
 from models.experimental.hy4_preview.reference.attention import rms_norm
 
-MODEL = "tencent/Hy4"
-PREVIEW = "tencent/Hy4-preview"
 # any change of what a file holds, of its order or of the stamp's form is a new number (2: two checkpoints named
 # apart, the embedding outside the stamp)
 FORMAT = 2
 CONFIGURATIONS = ("hy4", "mechanical")
-PREVIEW_LATENT_EPS = 1e-6  # the preview's latent norms: HF's RMSNorm default (spec 2.2)
 PREFIX = D.CHECKPOINT_PREFIX
 SHARD_FILE = D.SHARD_FILE
 SHARD_ENV = "HY4_DFLY_SHARD"  # shard 245 itself (else found through $HY4_HF_MODEL's index)
@@ -114,8 +123,6 @@ TABLES = {
     "up": "TU[t] = U_e embed_norm(E[t])",
 }
 PARTS = ("dense", "halves", "tables")
-EMBEDDING = "model.embed_tokens.weight"
-STAMP_ROWS = 64  # embedding rows at the start, the middle and the end the embedding's hash is taken over
 SHARD_SAMPLES, SHARD_CHUNK = 64, 1 << 20  # the shard's hash: its header and 64 chunks of 1 MiB spread over its data
 
 
@@ -340,58 +347,6 @@ def half_from_stream(stream: torch.Tensor, k_rows: int, out: int) -> torch.Tenso
 # ---------------------------------------------------------------------------------------------------------------
 # Stamps (spec 4.5)
 # ---------------------------------------------------------------------------------------------------------------
-def _sha(*tensors) -> str:
-    """A hash of BF16 tensors' shapes and values."""
-    h = hashlib.sha256()
-    for t in tensors:
-        t = t.detach().to(torch.bfloat16).contiguous()
-        h.update(str(tuple(t.shape)).encode())
-        h.update(t.view(torch.int16).numpy().tobytes())
-    return h.hexdigest()[:32]
-
-
-def model_name(config: dict) -> str:
-    """Which checkpoint a config.json is: tencent/Hy4 (the VL architecture, no MTP layer, a drafter) or
-    tencent/Hy4-preview (HYV4ForCausalLM with its MTP layer). Anything else is an error."""
-    c = config.get("text_config", config)
-    get = lambda k: c.get(k, config.get(k))
-    arch = list(config.get("architectures") or [])
-    if (
-        "HYV4VLForConditionalGeneration" in arch
-        and get("num_nextn_predict_layers") == 0
-        and get("dfly_num_hidden_layers")
-    ):
-        return "tencent/Hy4"
-    if "HYV4ForCausalLM" in arch and (get("num_nextn_predict_layers") or 0) > 0:
-        return "tencent/Hy4-preview"
-    raise ValueError(f"not a Hy4 checkpoint's config: architectures {arch}, MTP {get('num_nextn_predict_layers')}")
-
-
-def read_config(root=None) -> dict:
-    root = root or os.environ.get("HY4_HF_MODEL")
-    assert root, "the checkpoint's config.json: set HY4_HF_MODEL"
-    return json.loads((Path(root) / "config.json").read_text())
-
-
-def hub_revision(root=None, env="HY4_HF_REVISION"):
-    """The Hub commit a checkpoint directory was downloaded at: $``env`` (HY4_HF_REVISION; None: no variable), else
-    the snapshot directory's name (an HF cache), else the commit ``hf download --local-dir`` recorded for config.json;
-    None when unknown."""
-    if env and os.environ.get(env):
-        return os.environ[env]
-    root = root or os.environ.get("HY4_HF_MODEL")
-    if not root:
-        return None
-    parts = Path(root).resolve().parts
-    if "snapshots" in parts[:-1]:
-        return parts[parts.index("snapshots") + 1]
-    meta = Path(root) / ".cache" / "huggingface" / "download" / "config.json.metadata"
-    if meta.is_file():
-        first = meta.read_text().splitlines()[:1]
-        return first[0].strip() if first else None
-    return None
-
-
 def shard_stamp(path, samples: int = SHARD_SAMPLES, chunk: int = SHARD_CHUNK) -> dict:
     """Shard 245 by its size, a hash of its safetensors header (names, dtypes, shapes, offsets) and a hash of the
     header and ``samples`` chunks of ``chunk`` bytes spread evenly over its data (64 MiB of 6.6 GB: read in well
@@ -419,29 +374,6 @@ def shard_stamp(path, samples: int = SHARD_SAMPLES, chunk: int = SHARD_CHUNK) ->
     }
 
 
-def _rows_sampled(vocab: int) -> list:
-    n = min(STAMP_ROWS, vocab)
-    return sorted({(a, a + n) for a in (0, max(0, vocab // 2 - n // 2), vocab - n)})
-
-
-def embedding_stamp(embedding: torch.Tensor | None = None, root=None) -> dict:
-    """The backbone embedding the three tables are functions of: its shape and a hash of STAMP_ROWS rows at its start,
-    middle and end (read by slice from $HY4_HF_MODEL when ``embedding`` is not handed in)."""
-    if embedding is None:
-        import safetensors
-
-        root = Path(root or os.environ["HY4_HF_MODEL"])
-        name = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"][EMBEDDING]
-        with safetensors.safe_open(str(root / name), framework="pt") as f:
-            rows = f.get_slice(EMBEDDING)
-            vocab, width = (int(v) for v in rows.get_shape())
-            sample = [rows[a:b] for a, b in _rows_sampled(vocab)]
-    else:
-        vocab, width = (int(v) for v in embedding.shape)
-        sample = [embedding[a:b] for a, b in _rows_sampled(vocab)]
-    return {"vocab": vocab, "width": width, "sha": _sha(*sample)}
-
-
 def layout_stamp(cfg: D.Dfly2Config) -> dict:
     """How every part is stored: a loader built for another layout refuses the files."""
     from models.experimental.hy4_preview.fused.moe import prepare as MP
@@ -463,16 +395,6 @@ def layout_stamp(cfg: D.Dfly2Config) -> dict:
         },
         "tables": {"names": dict(TABLES), "dtype": "bfloat16", "rounding": "once, of the fp32 value"},
     }
-
-
-def backbone_latent_eps(config: dict) -> float:
-    """The latent norms' eps of a backbone checkpoint (spec 2.2): tencent/Hy4's ``rms_norm_eps`` (1e-5), the
-    preview's 1e-6 (HF's RMSNorm default, which its modeling file and our engine use)."""
-    name = model_name(config)
-    if name == MODEL:
-        c = config.get("text_config", config)
-        return float(c.get("rms_norm_eps", config.get("rms_norm_eps")))
-    return PREVIEW_LATENT_EPS
 
 
 def drafter_stamp(
