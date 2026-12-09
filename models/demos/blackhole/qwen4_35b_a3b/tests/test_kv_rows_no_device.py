@@ -16,6 +16,7 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.host_feed import SUPPORTED, LaneTables
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.kv_layout import KvLayout
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.kv_rows import PagedRows, StaticRows
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, SCRATCH, ZERO, PairPool, reserved_pages
 
@@ -323,7 +324,8 @@ def test_load_history_and_dummy_row_paged_equal_static(monkeypatch, k):
     for name, rm in (("static", StaticRows(CTX)), ("paged", PagedRows(paged_pool(users, seed=7, tokens=hist), CTX))):
         c = object.__new__(qs.QsaChipStock)
         c.s, c.ks = shape(users, rowmap=rm), (ksp.KSplit(lanes=users, k=k) if k else None)
-        c.kv_cols, c.kv, c.idx = (ksp.KV_WIDTH if k else 2 * hd), None, None
+        c.layout = KvLayout("bf16", bool(k))  # P2: the chain's pool geometry
+        c.kv_cols, c.kv, c.idx = c.layout.row_cols, None, None
         c.load_history(keys, vals, raw)
         out[name] = cap["kv"].clone()
     st, pg = out["static"], out["paged"]

@@ -11,7 +11,9 @@ kernel that holds the head count:
 
 Import this module before calling ``qsa_block.main_tail`` / ``post_attention`` (the functions read the globals at call time).
 """
+
 from ... import ksplit as ksp
+from ... import kv_layout
 from .. import program as fp
 from .. import qsa_block as qb
 
@@ -206,6 +208,10 @@ def selection_row_ks(block_ids, offsets, keep, fill, *, row0, ks, page_table=Non
 
 KV_ROW_WRITER = fp.kernel_source("qsa_q4", "kv_row_writer.cpp")
 KV_ROW_WRITER_KS = fp.kernel_source("qsa_q4", "kv_row_writer_ks.cpp")  # F-QSA (a): 544-wide pool row [V | ones | K]
+KV_ROW_WRITER_Q = fp.kernel_source(
+    "qsa_q4", "kv_row_writer_q.cpp"
+)  # P2 F1 W1: the raw fp8_e4m3 pool (512 / 576 B rows), kv_quant.h
+KV_ROW_WRITER_Q_OPT = "O2"  # the instruction-budget gate (tests/test_kv_quant_budget_no_device.py) is measured at this level; the build default for data movement is Os
 RING_ROW_WRITER = fp.kernel_source("qsa_q4", "ring_row_writer.cpp")
 SEGMENT_ROWS = fp.kernel_source("qsa_q4", "segment_rows.cpp")
 SEGMENT_ROWS_MASKED = fp.kernel_source("qsa_q4", "segment_rows_masked.cpp")
@@ -362,34 +368,84 @@ def post_attention_ks(attention, qg_ws, consts, *, ks, qg_first: int = 0, memory
     return fp.run_program([attention, qg_ws, consts, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
 
 
-def kv_row_stage(v_ws, row_index, kv_cache, *, lanes, v_first: int = 0, ks: bool = False):
+def kv_row_stage(
+    v_ws, row_index, kv_cache, *, lanes, v_first: int = 0, ks: bool = False, fmt: str = "bf16", nan_flag=None
+):
     """``qb.KVStage`` for ``main_tail(..., kv_stage=...)``: one core per lane in ``lanes`` (tile rows) writes the lane's packed [v | k] row
     to cache row ``row_index[lane]`` (``row_index`` uint32 ROW_MAJOR [1, 1, 1, 32]); other lanes are not staged (their k / v are dropped).
     Replaces main's staging tiles + 32-row slab write (``main_tail(..., staging, kv_cache)``) by one 1 KB row write per lane.
     ``ks`` (F-QSA a, K-split): the cache rows are 544 wide [v | ones | k] (kv_row_writer_ks.cpp: 1088 bytes per lane).
+    ``fmt`` "e4m3" (P2 F1): ``kv_cache`` is the raw FP8 pool and the row is quantized by ``kv_quant.h`` (kv_row_writer_q.cpp: plain 512 B [V | K],
+    K-split 576 B [V | ones 0x38 | K | pad 0]); ``nan_flag`` (optional, e4m3 only; uint32 ROW_MAJOR [1, 1, 32, 16], ``kv_pool.nan_flag_create``): a lane whose row held a
+    NaN input gets its count written to its 64-byte page (the N1 prefix-cache insertion guard).
     """
 
     lanes = list(lanes)
+    if fmt not in ("bf16", "e4m3"):
+        raise ValueError(f"kv_row_stage fmt {fmt!r}: expected 'bf16' or 'e4m3'")
+    pool_fp8 = kv_cache.dtype == qb.ttnn.DataType.FP8_E4M3
+    if pool_fp8 != (fmt == "e4m3"):
+        raise ValueError(
+            f"kv_row_stage fmt {fmt!r} with a {kv_cache.dtype} pool: the writer and the pool dtype must agree"
+        )
+    if nan_flag is not None and fmt != "e4m3":
+        raise ValueError(
+            "kv_row_stage nan_flag is an e4m3 writer feature (the bf16 writers copy bytes, they never produce 0x7F)"
+        )
+    if fmt == "e4m3":
+        want = kv_quant_row_cols(ks)
+        if kv_cache.shape[-1] != want:
+            raise ValueError(
+                f"the e4m3 {'K-split' if ks else 'plain'} pool row is {want} wide, got {kv_cache.shape[-1]}"
+            )
     cores = [qb.ttnn.CoreCoord(i % qb.LANE_COLUMNS, 2 + i // qb.LANE_COLUMNS) for i in range(len(lanes))]
 
     def kernels(ctx):
         acc = ctx["acc"]
+        if fmt == "e4m3":
+            source = KV_ROW_WRITER_Q
+            defines = [("KQ_KS", "1" if ks else "0")] + ([("KQ_NAN_FLAG", "1")] if nan_flag is not None else [])
+            compile_args = [
+                *acc(v_ws),
+                *acc(row_index),
+                *acc(kv_cache),
+                *(acc(nan_flag) if nan_flag is not None else []),
+            ]
+            extra = [nan_flag.buffer_address()] if nan_flag is not None else []
+            kw = dict(defines=defines, opt_level=KV_ROW_WRITER_Q_OPT)
+        else:
+            source, defines, extra, kw = KV_ROW_WRITER_KS if ks else KV_ROW_WRITER, (), [], {}
+            compile_args = [*acc(v_ws), *acc(row_index), *acc(kv_cache)]
         return [
             fp.reader_kernel(
-                KV_ROW_WRITER_KS if ks else KV_ROW_WRITER,
+                source,
                 ctx["staging_set"],
-                [*acc(v_ws), *acc(row_index), *acc(kv_cache)],
+                compile_args,
                 [
                     (
                         core,
-                        [v_ws.buffer_address(), row_index.buffer_address(), kv_cache.buffer_address(), v_first, lane],
+                        [
+                            v_ws.buffer_address(),
+                            row_index.buffer_address(),
+                            kv_cache.buffer_address(),
+                            v_first,
+                            lane,
+                            *extra,
+                        ],
                     )
                     for core, lane in zip(cores, lanes)
                 ],
+                **kw,
             )
         ]
 
-    return qb.KVStage(cores=cores, cb_descriptors=lambda all_set: [], kernels=kernels, io=[v_ws, row_index, kv_cache])
+    io = [v_ws, row_index, kv_cache] + ([nan_flag] if nan_flag is not None else [])
+    return qb.KVStage(cores=cores, cb_descriptors=lambda all_set: [], kernels=kernels, io=io)
+
+
+def kv_quant_row_cols(ks: bool) -> int:
+    """Width of an e4m3 pool row in elements (= bytes): plain 512, K-split 576 (``kv_layout.KvLayout("e4m3", ks).row_cols``)."""
+    return kv_layout.KvLayout("e4m3", bool(ks)).row_cols
 
 
 def ring_write(projection, slot, ring, *, lanes, first_tile: int):
@@ -1005,8 +1061,8 @@ def index_tail4(
     xy = lambda c: coords[(c.x, c.y)]
     pairs = range(npairs)  # pair j: rpu lanes from lanes[j] (none for j >= users), query head j when j < heads
     q = lambda j: int(query and j < heads)
-    lane_of = (
-        lambda j: lanes[j] if j < users else (lanes[0] if users else 0)
+    lane_of = lambda j: (
+        lanes[j] if j < users else (lanes[0] if users else 0)
     )  # key-less pairs: placeholder, never read (lane_count 0)
     count = lambda j: rpu if j < users else 0  # pair j runs lanes lane_of(j) .. + count(j) - 1, all of user user_of[j]
     base_of = lambda j: user_of[j] if j < users else (user_of[0] if users else 0)  # ring / cache user of pair j
@@ -1186,13 +1242,14 @@ def main_tail_live(
     k_first=0,
     v_first=0,
     ks=None,
+    q_cols: int | None = None,
     build_only: bool = False,
 ):
     """``qsa_block.main_tail`` (kv_stage form) into the PERSISTENT sparse-query buffer ``query`` [1, 32, rows, 512] bf16 ROW_MAJOR, which the caller zero-filled
     once: only the live lanes ``live = (lo, hi)`` of the 8 query heads are written, and only their non-zero bytes (the zero V half, the 24 absent heads
     and the dead lanes keep their zeros): the head's norm-core writer issues 192 instead of 512 NoC writes. Same cores, CBs, semaphores and
     handoffs as ``main_tail`` (the two writer kernels are the *_live copies with two more runtime args). Returns ``query``.
-    ``ks`` (``ksplit.KSplit``, F-QSA a): ``query`` is [1, 32, ks.rows, 544] and every live lane's q row is written to its ``ks.k`` virtual rows
+    ``ks`` (``ksplit.KSplit``, F-QSA a): ``query`` is [1, 32, ks.rows, ``q_cols``] (default 544; the raw fp8_e4m3 K-split pool: 576, ``kv_layout.KvLayout.q_cols``; q at byte 576 in both) and every live lane's q row is written to its ``ks.k`` virtual rows
     (*_live_ks writers: gather into scratch CB 29, one write per virtual row; same CB / semaphore protocol plus the scratch CB).
     ``build_only``: return the ``Parts`` of the launch instead of running it (``tails_fused``).
     """
@@ -1205,7 +1262,11 @@ def main_tail_live(
     qb._window(k_ws, k_first, qb.HEAD_DIM, "k")
     qb._window(v_ws, v_first, qb.HEAD_DIM, "v")
     lo, hi = live
-    want = (1, qb.SPARSE_HEADS, ks.rows, ksp.KV_WIDTH) if ks else (1, qb.SPARSE_HEADS, rows, qb.KV_WIDTH)
+    want = (
+        (1, qb.SPARSE_HEADS, ks.rows, q_cols or ksp.KV_WIDTH)
+        if ks
+        else (1, qb.SPARSE_HEADS, rows, q_cols or qb.KV_WIDTH)
+    )
     if tuple(query.shape) != want or query.layout != ttnn.ROW_MAJOR_LAYOUT:
         raise ValueError(f"query must be ROW_MAJOR {list(want)}, got {tuple(query.shape)}")
     if ks and (ks.lanes != hi - lo or ks.k < 2):

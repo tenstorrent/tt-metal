@@ -563,7 +563,9 @@ def test_driver_failure_and_pool_exhaustion_leave_no_pages_and_no_bound_lane(lay
 
 
 # ------------------------------------------------------------------------------------------------------------------------ unconverted sites
-def paged_snapshot_model(pg, W=8):
+def paged_snapshot_model(
+    pg, W=512
+):  # a real plain pool row width (``ksplit.strip_ones`` refuses unknown widths); values stay < 2^24: exact in float32
     pool = [torch.arange(pg.n_pages * PAGE * W, dtype=torch.float32).reshape(1, 1, -1, W) * (p + 1) for p in range(2)]
     chain = NS(kv="kv", idx="idx", ring="ring")
     read = lambda name, d: {  # noqa: E731
@@ -587,7 +589,7 @@ def test_contract_snapshot_reads_the_lanes_rows_through_the_owner_pairs_page_tab
         pair, user = divmod(lane, 2)
         rows = pg.rowmaps[pair].rows(user, np.arange(n))
         for d in (2 * pair, 2 * pair + 1):
-            assert torch.equal(snap[f"qsa_kv_rows[3]@{d}"], pool[pair].reshape(-1, 8)[torch.from_numpy(rows)])
+            assert torch.equal(snap[f"qsa_kv_rows[3]@{d}"], pool[pair].reshape(-1, 512)[torch.from_numpy(rows)])
         assert not any(
             k.endswith(f"@{d}") and "qsa_kv" in k for d in (2 * (1 - pair), 2 * (1 - pair) + 1) for k in snap
         )
