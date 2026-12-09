@@ -160,3 +160,29 @@ sulphur, `ttp obligation receipt o569`. A cell that misses: rows and pairs1574 t
   driver is fixed at 768x1344).
 - Next: write chain1574b/go1574b, tp-commit; opus review of the two commits; VBench list when qual1574 ends;
   hand off `waiting` on the turn file.
+
+## Run 6012, state at 00:31 EST 12-09 (after the 4th compaction)
+
+Done since the last entry:
+- Project-root drivers written (not yet tp-committed at this line; see below): `tt-project/t1574/chain1574b.sh`
+  (three one-arm jobs at the new tip: b2 = tip `flashon-b21574`, x1 = H1' `flashon-x1574t`, x2 = H2' `flashon-x1574k`;
+  each plan text x4 + first keyframe x4 + one first+last clip, about 330-380 s, `-t 600`), `bytes1574b.py`
+  (`R/BYTES-1574b.txt`), `go1574b.sh` (gate on the turn file, rebase on a moved tip + CPU tests, tree copies, detach).
+- Tree copies made: `R/tree-ba296b215de6`, `R/tree-312dbd95a2cd`, `R/tree-1cc4de6049c8`; `run1574.sh <sha> <label> check`
+  printed "T1205 check ok" for all three.
+- Independent review (opus subagent): verdict pass. Finding 1: a load that runs warm-up binds and traces every rung of
+  `bucket_ladder` (`_warm_denoise_buckets`, pipeline_minimax_h3.py:3523), so each added rung costs load time and trace
+  memory there; the commit messages must say so (as 632e733c6260 does) and the note to sulphur too. Nits: simplify
+  `_request_ladder`, two comments out of date, two test lines repeat others.
+- device-lint answers 75 without `FASTH3_BLX04_REASON` (guard `harness/bin/fasth3-blx04-last-resort`): the chain must
+  export a true reason. The guard also answers 75 while another FastH3 job is queued or running on blx04 or another
+  owner's job waits: that is the one-at-a-time rule, the chain retries once a minute.
+- The turn file `harness/bin/fasth3-blx04-turn` did not exist at 00:30 EST: nothing submitted (coordinator, 00:13 EST).
+
+Exact next step:
+1. Add the `FASTH3_BLX04_REASON` export to chain1574b.sh, tp-commit the three files, `tp-commit --check`.
+2. Land worktree: add the warm-up sentence to both commit messages (+ cheap nits), rerun the test file, record hashes.
+3. `ttp detach --check tt-project/state/runs/6012/qual1574.rc`; when done read `R/QUAL-1574.txt`, start VBench list
+   through `fasth3-score --list R/vb-1574.list` detached.
+4. Hand off `waiting` on `test -x tt-project/harness/bin/fasth3-blx04-turn` (light); next wake: `bash
+   tt-project/t1574/go1574b.sh`, then wait on `tt-project/t1574/chain1574b.done`.
