@@ -1,6 +1,6 @@
 #!/bin/bash
 # status1659.sh [detach dir]: one read of the CPU reference render's state on the box. Read-only.
-T=$(cd "$(dirname "$0")/.." && pwd); O=$T/ref-lxr-fl-s44; J=${1:-$T/detach}
+T=$(cd "$(dirname "$0")/.." && pwd); O=$T/ref-hfr-fl-s44; J=${1:-$T/detach}
 fwd=$(ls "$O"/forward??.pt 2>/dev/null | wc -l); frames=$(ls "$O"/frames 2>/dev/null | wc -l)
 done=0; [ -e "$O/DONE" ] && done=1; setup=0; [ -e "$T/setup.ok" ] && setup=1
 echo "sig: fwd=$fwd done=$done frames=$frames node=$(cat "$O/node" 2>/dev/null) setup=$setup"

@@ -1,5 +1,5 @@
 #!/bin/bash
-# task 1659: the model-free chain of the CPU reference render (the authors' ref2va code with LightX2V ref2v v1.0 and our
+# task 1659: the model-free chain of the CPU reference render (the authors' ref2va code with HyperFlow 8 step v1.0 and our
 # anchored first + last pictures of ex4, seed 44, 243 frames).
 # It waits for a route to a CPU host of the machine list that reads free, reads the host free twice, tells
 # the owners, records the change, stages, starts the self-ending job there, notes each kept forward and
@@ -11,11 +11,11 @@ R=/home/smarton/fasth3/tt-metal
 TTP=$R/tt-project/harness/bin/ttp
 D=/home/smarton/fasth3/data/t1659
 STAGE=$D/stage/fasth3-t1659
-F=$D/ref-lxr-fl-s44
+F=$D/ref-hfr-fl-s44
 M=$D/started
 LOG=$D/go1659.log
-T=${T:-/mnt/raid/smarton/fasth3-c21u08/cpu1659}  # coordinator, 00:45 EST 12-09: on yyz2-c21u08, under FastH3's lane folder there
-CAND=${CAND:-"yyz2-c21u08"}  # coordinator, 00:45 EST 12-09: this host now, not the wait for yyz2-d30u08 or yyz2-c31u02
+T=${T:-/mnt/raid/smarton/fasth3-c21u08/cpu1659}  # as task 1542 (coordinator, 00:45 EST 12-09): on yyz2-c21u08, under FastH3's lane folder there
+CAND=${CAND:-"yyz2-c21u08"}  # as task 1542; it read free at 11:20 EST 12-09 (yyz2-d26u08 and yyz2-c31u02 hold other renders)
 # user msg 4245: these ten boxes go to a customer; nothing of ours starts on them, whatever CAND or a marker says
 GONE="yyz2-b20u08 yyz2-c28u02 yyz2-c31u08 yyz2-d27u08 yyz2-c21u02 yyz2-d30u20 yyz2-b20u20 yyz2-d35u08 yyz2-d26u02 yyz2-c28u08"
 MEM_GB=${MEM_GB:-240}; DISK_GB=${DISK_GB:-260}  # the render peaks at about 190 GB; the weights fetched there take about 140 GB, and 100 GB of the disk stays free
@@ -45,9 +45,9 @@ free() {  # $1 alias: 0 when every free rule holds now; the reason is left in $w
   UPD=
   case " $GONE " in *" $a "*) why="$a: withdrawn (user msg 4245)"; return 1 ;; esac
   "$TTP" config FastH3 machines.allowed 2> /dev/null | grep -q "\"$a\"" || { why="$a: not in machines.allowed"; return 1; }
-  # FastH3's own queue on yyz2-c31u02 (coordinator, 16:15 PST 12-08): tasks 1536, 1495, then 1659, one render at a time;
+  # FastH3's own queue on yyz2-c31u02 (coordinator, 16:15 PST 12-08): tasks 1536, 1495, then 1542 and this task after it, one render at a time;
   # the coordinator wakes the next one, and that wake writes the turn file. Without it this chain never takes the host.
-  [ "$a" != yyz2-c31u02 ] || [ -e "$D/turn-$a" ] || { why="$a: FastH3's queue on this host (tasks 1536, 1495, then 1659): not our turn (no file turn-$a)"; return 1; }
+  [ "$a" != yyz2-c31u02 ] || [ -e "$D/turn-$a" ] || { why="$a: FastH3's queue on this host (tasks 1536, 1495, then 1542 and this task after it): not our turn (no file turn-$a)"; return 1; }
   l=$(python3 -I "$R/tt-project/t1446/boxok1446.py" "$a" 2>&1 | tail -n 1)
   UPD=$(echo "$l" | sed -n 's/.*tsv \[[^]]*updated=\([^];]*\).*/\1/p'); l=$(echo "$l" | cut -c1-200)
   row=$l
@@ -108,12 +108,12 @@ fi
 case " $GONE " in *" $A "*) fail "the host marker names $A, a box withdrawn by user msg 4245: move $M aside first" ;; esac
 BOX=$(echo "$A" | sed 's/^yyz2-/bh-glx-803-/')
 if [ ! -e "$M/told" ]; then
-  txt="FYI, no action needed: FastH3 task 1659 starts one host-CPU-only render on $A ($BOX) at $(est): the authors' H3 reference-pictures code with the LightX2V adapter, one 10 s clip, under a day, $THREADS threads pinned to CPUs $CPUS at nice 19, folder $T, up to 190 GB of memory and about 150 GB under $T (public weights fetched there without a token), no chip access and no reset. It ends by itself and its folder is removed after the fetch. To pause it: touch $T/stop (it leaves within about 25 minutes, after its next saved state). It also writes that stop file itself when a process that is not FastH3's holds a chip. Say stop and we stop at the saved state. [Authored by AI]"
+  txt="FYI, no action needed: FastH3 task 1659 starts one host-CPU-only render on $A ($BOX) at $(est): the authors' H3 reference-pictures code with the HyperFlow 8-step adapter, one 10 s clip, under a day, $THREADS threads pinned to CPUs $CPUS at nice 19, folder $T, up to 190 GB of memory and about 150 GB under $T (public weights fetched there without a token), no chip access and no reset. It ends by itself and its folder is removed after the fetch. To pause it: touch $T/stop (it leaves within about 25 minutes, after its next saved state). It also writes that stop file itself when a process that is not FastH3's holds a chip. Say stop and we stop at the saved state. [Authored by AI]"
   for p in Quad; do "$TTP" note --to "$p" "$txt" >> "$LOG" 2>&1 || say "note to $p not filed (rc $?)"; done
   : > "$M/told"
 fi
 if [ ! -e "$M/ledger" ]; then
-  "$TTP" machines change add "$A" "task 1659: CPU-only reference render of base H3 with reference pictures and LightX2V (authors' code), seed 44, in $T: host CPUs $CPUS at nice 19, up to 190 GB of memory, about 150 GB of disk, no chip access; folder removed once its render is fetched" \
+  "$TTP" machines change add "$A" "task 1659: CPU-only reference render of base H3 with reference pictures and HyperFlow 8 steps (authors' code), seed 44, in $T: host CPUs $CPUS at nice 19, up to 190 GB of memory, about 150 GB of disk, no chip access; folder removed once its render is fetched" \
     --undo "ssh $A rm -rf $T" --expires 3d > "$M/ledger.tmp" 2>&1 || fail "the change ledger refused the entry: $(head -c 300 "$M/ledger.tmp")"
   mv "$M/ledger.tmp" "$M/ledger"; say "ledger: $(head -c 200 "$M/ledger")"
 fi
@@ -130,7 +130,7 @@ fi
 # 2. the render: start once, then watch; a yield (rc 75) waits for free looks and starts it again
 noted=$(cat "$M/noted" 2> /dev/null || echo 0)
 while :; do
-  deadline "$D/go1659.render-deadline" "${RENDER_WAIT_S:-172800}" "the render on $A did not end in the wait (forwards kept: $noted of 4)"
+  deadline "$D/go1659.render-deadline" "${RENDER_WAIT_S:-172800}" "the render on $A did not end in the wait (forwards kept: $noted of 8)"
   s=$(timeout 90 $SSH "$A" "bash $T/bin/status1659.sh" < /dev/null) || { say "status: ssh to $A failed"; sleep 240; continue; }
   echo "$s" > "$D/go1659.status"
   fwd=$(echo "$s" | sed -n 's/^sig: fwd=\([0-9]*\) .*/\1/p'); dn=$(echo "$s" | sed -n 's/^sig: .* done=\([01]\) .*/\1/p')
@@ -141,12 +141,12 @@ while :; do
   if [ "$dn" != 1 ] && [ $((now - $(cat "$D/go1659.beat" 2> /dev/null || echo 0))) -ge 6000 ]; then
     echo "$now" > "$D/go1659.beat"
     ev="its set-up (environment, weights) runs"; [ -z "$blk" ] || ev="last saved block: $blk"
-    "$TTP" obligation progress o569 "t1659: CPU reference render (authors' code, arm lxr-fl, seed 44) on $A at $(est): $fwd of 4 forwards kept; $ev" --task 1659 > /dev/null 2>&1
-    say "beat: $fwd of 4 forwards; ${blk:-set-up}"
+    "$TTP" obligation progress o569 "t1659: CPU reference render (authors' code, arm hfr-fl, seed 44) on $A at $(est): $fwd of 8 forwards kept; $ev" --task 1659 > /dev/null 2>&1
+    say "beat: $fwd of 8 forwards; ${blk:-set-up}"
   fi
-  while [ "$noted" -lt "$fwd" ] && [ "$noted" -lt 4 ]; do
+  while [ "$noted" -lt "$fwd" ] && [ "$noted" -lt 8 ]; do
     noted=$((noted + 1)); echo $noted > "$M/noted"
-    tell "ref-lxr-fl-s44-f$noted" "t1659: CPU reference render (authors' code, references + LightX2V, our anchored layout, seed 44) on $A: forward $noted of 4 kept at $(est)"
+    tell "ref-hfr-fl-s44-f$noted" "t1659: CPU reference render (authors' code, references + HyperFlow 8 steps, our anchored layout, seed 44) on $A: forward $noted of 8 kept at $(est)"
   done
   if [ "$dn" = 1 ]; then break; fi
   if [ "$alive" = 1 ]; then sleep 240; continue; fi
@@ -163,9 +163,9 @@ while :; do
   case $rc in
     0) sleep 60 ;;  # ended: the next look reads DONE
     75) y=$(( $(cat "$M/yields" 2> /dev/null || echo 0) + 1 )); echo $y > "$M/yields"
-        tell "ref-lxr-fl-s44-yield$y" "t1659: the CPU reference render on $A left after a saved state at $(est) with $fwd of 4 forwards kept (stop file: a process that is not FastH3's holds a chip, or an owner paused it); it starts again from the saved state once the host reads free twice"
+        tell "ref-hfr-fl-s44-yield$y" "t1659: the CPU reference render on $A left after a saved state at $(est) with $fwd of 8 forwards kept (stop file: a process that is not FastH3's holds a chip, or an owner paused it); it starts again from the saved state once the host reads free twice"
         while timeout 30 $SSH "$A" "[ -e $T/stop ] && [ ! -s $T/stop ]" < /dev/null; do  # an owner's pause (an empty stop file) holds until they remove it
-          deadline "$D/go1659.render-deadline" "${RENDER_WAIT_S:-172800}" "an owner's stop file on $A held the render in the wait (forwards kept: $noted of 4)"; sleep 240; done
+          deadline "$D/go1659.render-deadline" "${RENDER_WAIT_S:-172800}" "an owner's stop file on $A held the render in the wait (forwards kept: $noted of 8)"; sleep 240; done
         waitfree "$A"; launch || say "relaunch: ssh failed"; say "started again on $A after yield $y"; sleep 120 ;;
     *) fail "the job on $A ended with rc $rc" ;;
   esac
@@ -174,11 +174,11 @@ done
 # 3. the fetch (frames, record, logs, final latents and the per-forward states)
 ok=0
 for try in 1 2 3 4 5 6 7 8; do
-  timeout 3000 rsync -a --partial -e "$SSH" --exclude 'noise-*.pt' --exclude text-state.pt "$A:$T/ref-lxr-fl-s44/" "$F"/ >> "$LOG" 2>&1 && { ok=1; break; }
+  timeout 3000 rsync -a --partial -e "$SSH" --exclude 'noise-*.pt' --exclude text-state.pt "$A:$T/ref-hfr-fl-s44/" "$F"/ >> "$LOG" 2>&1 && { ok=1; break; }
   say "fetch try $try failed"; sleep 240
 done
 [ $ok = 1 ] && [ -e "$F/DONE" ] && [ "$(ls "$F/frames" 2> /dev/null | wc -l)" = 243 ] || fail "the fetch from $A is incomplete ($(ls "$F/frames" 2> /dev/null | wc -l) frames here)"
 timeout 120 $SSH "$A" "cat $T/detach/bean-ref.log" > "$F/bean-ref.log" 2> /dev/null < /dev/null
 : > "$M/fetched"
-tell "ref-lxr-fl-s44-fetched" "t1659: the CPU reference clip (243 frames, authors' code with references + LightX2V and our anchored layout, seed 44, host $A) is fetched at $(est) to $F; the read beside our lxr-fl clip is next"
+tell "ref-hfr-fl-s44-fetched" "t1659: the CPU reference clip (243 frames, authors' code with references + HyperFlow 8 steps and our anchored layout, seed 44, host $A) is fetched at $(est) to $F; the read beside our hfr-fl clip is next"
 exit 0

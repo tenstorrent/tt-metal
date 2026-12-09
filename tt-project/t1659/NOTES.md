@@ -40,10 +40,19 @@ See the bottom section; it is rewritten at each step.
 
 ## Now
 
-- Done: `ref1659.py` adapted and compiled. The bean scripts and the two read scripts are still raw copies
-  of task 1542's with the task number changed (they still name LightX2V, lxr-fl and 4 forwards).
-- Next: edit `bean/job1659.sh` (adapter fetch from VideoRebirthAI/hyperflow, `--hyperflow-src`, output
-  folder ref-hfr-fl-s44, folder guard), `bean/stage1659.sh` (arm hfr-fl, the authors' repo, the adapter's
-  hash line), `bean/go1659.sh` (8 forwards, names, host list), `bean/status1659.sh`; then stage, probe
-  hosts (yyz2-c31u02, a lane's host CPUs; never the ten withdrawn boxes, never blx04, no render on
-  yyz2-d30u08), launch the chain with `ttp detach bean1659 --resumable --idle-ok ...`, hand off waiting.
+- Done (11:35 EST 12-09): `ref1659.py`, the six `bean/` scripts and `cmp1659.py` are adapted to HyperFlow
+  (arm hfr-fl, 8 forwards, output `ref-hfr-fl-s44`, the authors' repo staged as `src-hyperflow/repo`, the
+  adapter fetched from VideoRebirthAI/hyperflow when the lane has no copy). All pass `bash -n`,
+  `ttp killscan` and `py_compile`. `hyperflow_blocks("ref2va")` builds in venv-ref on blx04 (no weights).
+- Host: yyz2-c21u08 (a FastH3 lane; Quad's row free, look at 11:20 EST: raid=1 mem=497 disk=320 otherref=0
+  soak=0 chip=0 load=11; `ttp occupancy` free). Box folder `/mnt/raid/smarton/fasth3-c21u08/cpu1659`, CPUs
+  40-63, 24 threads, nice 19. yyz2-c31u02 holds three other renders; yyz2-d26u08 holds one.
+- Next: `bash tt-project/t1659/bean/stage1659.sh` (prints "stage built"), then
+  `ttp detach bean1659 --resumable --idle-ok "waits on the CPU host" -- env LOOK_GAP_S=60 bash
+  tt-project/t1659/bean/go1659.sh`. The chain tells Quad, records the ledger entry (undo: remove the box
+  folder), stages, launches, notes each forward and fetches to
+  `/home/smarton/fasth3/data/t1659/ref-hfr-fl-s44`. Markers: `/home/smarton/fasth3/data/t1659/started/`.
+- After the fetch: `read1659.py <clip> --out ...` for the offsets at frames 0, 8, 24 against the rule above,
+  `cmp1659.py /home/smarton/fasth3/data/t1659/ref-hfr-fl-s44 /home/smarton/fasth3/data/t1524/hfr-fl
+  /home/smarton/fasth3/data/t1542/layout/layout-tree-<N>.pt` (N = the text rows the box's layout.pt
+  shows), then the ledger's undo on the box folder and its close, o569 progress, the hand-off.

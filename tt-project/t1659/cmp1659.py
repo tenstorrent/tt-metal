@@ -1,4 +1,4 @@
-"""Task 1659: our device arm lxr-fl (task 1524) against the CPU reference clip of the same recipe and noise.
+"""Task 1659: our device arm hfr-fl (task 1524, HyperFlow 8 step v1.0) against the CPU reference clip of the same recipe and noise.
 
   cmp1659.py <reference dir> <our arm dir> <layout-tree-N.pt>
 
@@ -79,12 +79,12 @@ for i in (0, 1, 2, 4, 8, 16, 24, 47, 64, 96, 120, 144, 200, 236, 242):
 # against ours: which forward decides the middle of the clip, and which of the reference's predictions ours is near.
 print("the reference's clean-latent prediction per forward (x + sigma v), PCC with the reference's final latent "
       "and with ours, over latent frames 0-3 / 12-42 / 68-71:")
-for k in range(4):
+for k in range(8):
     s = load(ref + "/forward%02d.pt" % k)
     xk, vk = s["x"][0].float(), s["v"][0].float() if s["v"].dim() == 3 else s["v"].float()
     sigma = 1.0 - float(torch.as_tensor(s["timestep"]).flatten()[0])  # the saved time is 1 - sigma, video first
     xk, vk = xk[-o.shape[0]:], vk[-o.shape[0]:]
-    p = xk + sigma * vk  # v points from the noise to the clean latent: forward 4's line must read 1.000
+    p = xk + sigma * vk  # v points from the noise to the clean latent: HyperFlow's v is the mean flow to the step's endpoint, so only forward 8's line (endpoint 0) must read 1.000
     spans = ((0, 4), (12, 43), (68, 72))
     print("  forward %d (sigma %.4f): reference final %s, ours %s; input x against ours %s" % (
         k + 1, sigma,
