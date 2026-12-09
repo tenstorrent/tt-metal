@@ -56,3 +56,30 @@ dashboards:
       - job: train-smoke-p150b-asan
         when:
           changed: [tt-train, image]
+      # llk-smoke-tests with the sku-allowlist's wh_n150_civ2.
+      - job: llk-smoke-n150-g1
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-wormhole, llk-perf, image]
+      - job: llk-smoke-n150-g2
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-wormhole, llk-perf, image]
+      # llk-smoke-tests with the sku-allowlist's bh_p150b_civ2_viommu.
+      - job: llk-smoke-p150b-g1
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-blackhole, image]
+      - job: llk-smoke-p150b-g2
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-blackhole, image]
+      - job: llk-smoke-p150b-g3
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-blackhole, image]
+      - job: llk-sfpu-ulp-p150b
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-blackhole, image]
+      - job: llk-sfpu-ulp-n150
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-wormhole, llk-perf, image]
+      - job: clang-tidy
+        when:
+          changed: [clang-tidy-source, cmake-raw, clang-tidy-config, llk-wormhole, llk-blackhole, llk-common, llk-sfpi,
+                    submodule, clang-tidy-key-workflow, image]

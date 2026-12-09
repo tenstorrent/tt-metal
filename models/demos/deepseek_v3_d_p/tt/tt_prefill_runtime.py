@@ -812,7 +812,14 @@ class TtPrefillRuntime:
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+            # Replicated on each mesh axis, not ReplicateTensorToMesh: that one records a one-axis distribution over
+            # all chips, which cannot represent a gather on mesh axis 1 (TP). The first layer's unfused norm would
+            # then gather through ttnn.all_gather instead of high_bw_all_gather, one more program with its own
+            # L1_SMALL semaphore pair, which the model's L1_SMALL size does not hold.
+            mesh_mapper=ttnn.create_mesh_mapper(
+                self.mesh_device,
+                ttnn.MeshMapperConfig(placements=[ttnn.PlacementReplicate(), ttnn.PlacementReplicate()]),
+            ),
         )
 
     def _first_rank_past_layer_0(self) -> bool:
@@ -1071,8 +1078,10 @@ class TtPrefillRuntime:
                     indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
                     **mtp,
                 )
-                if out is not None:
-                    ttnn.deallocate(out)
+                # (an MTP forward returns a list: the activation and its chunk / lookahead ids)
+                for t in out if isinstance(out, (list, tuple)) else [out]:
+                    if t is not None:
+                        ttnn.deallocate(t)
             ttnn.synchronize_device(self.mesh_device)
         finally:
             self._layer_completion_sink = prev_sink

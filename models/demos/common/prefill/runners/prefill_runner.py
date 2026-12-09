@@ -50,7 +50,8 @@ from models.demos.common.prefill.runners.migration import (
 )
 from models.demos.common.prefill.runners.runner_utils import (
     MTP_PAD_TOKEN_ID,
-    SP_AXIS_ENV,
+    SP_AXIS,
+    TP_AXIS,
     activation_global_spec,
     axis_mapper_config,
     build_h2d_service,
@@ -121,10 +122,6 @@ MODEL_CFG = ADAPTER.model_config
 
 _sp = int(os.environ.get("PREFILL_SP", 8))
 _tp = int(os.environ.get("PREFILL_TP", 4))
-# Mesh axis SP runs on; TP takes the other. The SP-axis knob: the manifest sets the stage's axis, and an exported
-# PREFILL_SP_AXIS overrides it.
-SP_AXIS = int(os.environ.get(SP_AXIS_ENV, 0))
-TP_AXIS = 1 - SP_AXIS
 GLOBAL_MESH_SHAPE = stage_mesh_shape(_sp, _tp, SP_AXIS)
 # A [RING,RING] seam stage's mesh spans two hosts: this process drives only its host's row block, so host reads of a
 # replicated tensor start at the first shard of that block (shards are listed row-major).
@@ -316,7 +313,21 @@ assert not (MTP_LEVELS and DFLASH_ENABLED), "PREFILL_MTP_LEVELS>0 and PREFILL_DF
 assert (
     not MEDIA_MAX_REFS or ADAPTER.supports_media
 ), f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: model {ADAPTER.name!r} does not take media refs"
-assert not (MEDIA_MAX_REFS and USE_TRACE), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_USE_TRACE=1 yet"
+# Traced media: a model that splices under trace (supports_traced_media), packed forwards (the first rank's traced
+# record then takes the chunk metadata without the refs, _ack_metadata), and D2H acks, as kimi_k3_1_media.json runs.
+assert not (
+    MEDIA_MAX_REFS
+    and USE_TRACE
+    and not (
+        getattr(ADAPTER, "supports_traced_media", False)
+        and FORWARD_CHUNKS > 1
+        and os.environ.get("PREFILL_LAYER_ACK_D2H", "0") == "1"
+    )
+), (
+    f"PREFILL_MEDIA_MAX_REFS>0 with PREFILL_USE_TRACE=1 needs a model that splices under trace "
+    f"({ADAPTER.name!r}: {getattr(ADAPTER, 'supports_traced_media', False)}), packed forwards "
+    f"(PREFILL_FORWARD_TOKENS_BUDGET over PREFILL_CHUNK_SIZE) and PREFILL_LAYER_ACK_D2H=1"
+)
 assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_MTP_LEVELS>0"
 # The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
 # one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.
@@ -350,7 +361,6 @@ assert not (DFLASH_ENABLED and not USE_TRACE), (
 )
 
 os.environ.setdefault("PREFILL_TTNN_CACHE", ADAPTER.ttnn_cache_default)
-os.environ.setdefault("TT_METAL_SHM_TRACKING_DISABLED", "1")
 
 _shutdown = False
 
@@ -392,11 +402,19 @@ def _no_provided_levels():
     return provided_levels_from_words([0] * max(MTP_LEVEL_WORDS, 1))
 
 
+def _attach_media_failure_sink(runtime, connect):
+    """With D2H layer acks, a first rank that takes media refs reports a chunk whose media cannot be served from the
+    host, into the ring beside the device's acks. connect() opens a producer on that ring; returns it, or None."""
+    if MEDIA_MAX_REFS and runtime.config.is_first_rank and getattr(runtime, "set_chunk_failure_sink", None) is not None:
+        producer = connect()
+        runtime.set_chunk_failure_sink(LayerCompletionRingWriter(producer, is_shutdown=lambda: _shutdown))
+        return producer
+    return None
+
+
 def _decode_metadata(metadata_msg: ttnn.Tensor, with_provided_levels: bool = False, with_media: bool = False) -> dict:
     """The forward's metadata from one D2H read: the words after the chunk metadata are MTP provided_levels (one per
-    chunk) on D2D, the media refs on H2D. A malformed ref is a protocol error and stops the runner. A missing or
-    wrong-size embedding stops it too, until the runner fails only that request with a failed-chunk layer
-    completion (#66192)."""
+    chunk) on D2D, the media refs on H2D. A malformed ref is a protocol error and stops the runner."""
     m = _first_local_shard(metadata_msg).view(torch.int32).flatten()
     n = CHUNK_METADATA_SIZE_BYTES // 4
     meta = _meta_from_words(m[:n].tolist())
@@ -802,12 +820,18 @@ def _send_metadata_record(outbound, meta: dict) -> ttnn.Tensor:
 
 
 def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor:
-    """Metadata sent back in the D2H ack. Normally this is the metadata the rank received. On the first rank with
-    media refs, the received metadata also carries the refs and is too long for the ack, so send only the chunk
-    records, rebuilt every forward."""
-    if not (MEDIA_MAX_REFS and d2h_service is not None and runtime.config.is_first_rank):
+    """Metadata passed as metadata_msg: on the first rank with media refs, D2H acks and one chunk per forward, the
+    chunk's 12 B ack record, refilled every forward (the received metadata also carries the refs); otherwise the
+    received metadata. At several chunks per forward that is not the ack: prefill_forward builds a 12 B record per
+    chunk. A traced packed first rank with media refs (SocketBuffers' pre-allocated ack_record) gets the forward's chunk
+    metadata without the refs instead: the traced runtime copies metadata_msg into its persistent record."""
+    if MEDIA_MAX_REFS and FORWARD_CHUNKS > 1 and sockets.ack_record is not None and runtime.config.is_first_rank:
+        words = torch.tensor(forward_metadata_words(meta["chunks"], FORWARD_CHUNKS), dtype=torch.int32)
+        _fill_record(sockets.ack_record, words.reshape(1, 1, 1, -1))
+        return sockets.ack_record
+    if not (MEDIA_MAX_REFS and FORWARD_CHUNKS == 1 and d2h_service is not None and runtime.config.is_first_rank):
         return sockets.metadata
-    words = torch.tensor(forward_metadata_words(meta["chunks"], FORWARD_CHUNKS), dtype=torch.int32).reshape(1, 1, 1, -1)
+    words = torch.tensor(forward_metadata_words(meta["chunks"], 1), dtype=torch.int32).reshape(1, 1, 1, -1)
     # Refilling in place is safe: _socket_next's blocking metadata read already waited for the previous forward,
     # whose D2H ack read this record.
     if sockets.ack_record is not None and sockets.ack_record.is_allocated():
@@ -932,7 +956,7 @@ def _lease_grant_receive(inbound: D2DBoundary) -> None:
 
 
 class SocketBuffers:
-    def __init__(self, metadata, tokens=None, overhang=None, send_record=None, extras=None):
+    def __init__(self, metadata, tokens=None, overhang=None, send_record=None, extras=None, ack_record=None):
         self.metadata = metadata
         # Only a buffer handed in here is ours to reuse; `metadata` is rebound per chunk otherwise.
         self._metadata_is_persistent = metadata is not None
@@ -941,7 +965,8 @@ class SocketBuffers:
         # Persistent destinations of the inbound D2D extra segments, in segment order, or None.
         self.extras = extras
         self.send_record = send_record
-        self.ack_record = None
+        # The first rank's media-free record (_ack_metadata). Traced packed: allocated here, before the capture.
+        self.ack_record = ack_record
         self.per_chunk = PerChunkBuffers()
         self.drain_trace = None
         self.send_trace = None
@@ -1400,7 +1425,7 @@ def _print_config() -> None:
         ("resolved weight_cache_path", str(ADAPTER.weight_cache_path(GLOBAL_MESH_SHAPE, sp_axis=SP_AXIS))),
         ("PREFILL_SP", str(_sp)),
         ("PREFILL_TP", str(_tp)),
-        ("PREFILL_SP_AXIS", f"{SP_AXIS} (mesh shape {GLOBAL_MESH_SHAPE})"),
+        ("mesh shape", f"{GLOBAL_MESH_SHAPE} (SP on axis {SP_AXIS})"),
         ("PREFILL_NUM_LAYERS", str(NUM_LAYERS)),
         ("PREFILL_PP_LAYER_COUNTS", os.environ.get("PREFILL_PP_LAYER_COUNTS", "<even split>")),
         ("PREFILL_PP_LAYER_OFFSET", os.environ.get("PREFILL_PP_LAYER_OFFSET", "<unset>")),
@@ -1453,6 +1478,16 @@ def _print_config() -> None:
     logger.info("\n" + "\n".join(lines))
 
 
+def _check_media_first_stage_hosts(layout: StageLayout) -> None:
+    """Each host of the first stage decides on its own which chunks' media failed, so the hosts of one shared mesh
+    could disagree (#68209)."""
+    if MEDIA_MAX_REFS and layout.hosts_per_stage[0] > 1:
+        raise RuntimeError(
+            f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} needs the first stage on one host, not "
+            f"{layout.hosts_per_stage[0]} (PREFILL_STAGE_HOSTS); see #68209"
+        )
+
+
 def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
     if num_ranks <= 1:
         return
@@ -1474,6 +1509,7 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
         "PREFILL_ENABLE_MIGRATION": migration_publish_enabled(),
         "PREFILL_MIGRATION_EXPORT_TO_FILE": migration_file_export_enabled(),
         "PREFILL_HYBRID_PAGE_POOL_V2": HYBRID_PAGE_POOL_V2,
+        "PREFILL_MEDIA_MAX_REFS": MEDIA_MAX_REFS,
         "PREFILL_MASTER_RANK": int(os.environ.get("PREFILL_MASTER_RANK", "0")),
         # Only the master rank writes it, and a rank started without it would skip the write unnoticed.
         model_descriptor.PATH_ENV: os.environ.get(model_descriptor.PATH_ENV, ""),
@@ -1495,6 +1531,24 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
     )
 
 
+def _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank: int, is_first_rank: bool) -> None:
+    """Serve requests, then call the runtime's release_trace hook, also when serving raises. After a failed serve, a
+    failing hook is logged, so the serve error is the one raised."""
+
+    def release_trace():
+        getattr(runtime, "release_trace", lambda: None)()
+
+    try:
+        _serve_request(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
+    except BaseException:
+        try:
+            release_trace()
+        except Exception:
+            logger.exception("[prefill] release_trace after a failed serve")
+        raise
+    release_trace()
+
+
 def main() -> None:
     signal.signal(signal.SIGTERM, _handle_sigterm)
     signal.signal(signal.SIGINT, _handle_sigterm)
@@ -1513,6 +1567,7 @@ def main() -> None:
     _assert_ranks_agree_on_config(rank, num_ranks)
     if os.environ.get(model_descriptor.PATH_ENV) and rank == int(os.environ.get("PREFILL_MASTER_RANK", "0")):
         model_descriptor.remove(os.environ[model_descriptor.PATH_ENV])
+    _check_media_first_stage_hosts(layout)
     check_packed_forward_support(
         FORWARD_CHUNKS,
         indexer_indices=num_stages > 1 and ADAPTER.passes_indexer_indices,
@@ -1546,7 +1601,6 @@ def main() -> None:
         _FABRIC_PAYLOAD_SIZE,
         l1_small_size=_L1_SMALL_SIZE,
         trace_region_size=_TRACE_REGION_SIZE,
-        sp_axis=SP_AXIS,
     )
 
     if CHUNK_TIMEOUT_SECONDS:
@@ -1574,6 +1628,7 @@ def main() -> None:
         mtp_levels=MTP_LEVELS,
         mtp_decode_levels=MTP_DECODE_LEVELS,
         forward_chunks=FORWARD_CHUNKS,
+        media_max_refs=MEDIA_MAX_REFS,
         weight_cache_path=ADAPTER.weight_cache_path(GLOBAL_MESH_SHAPE, sp_axis=SP_AXIS),
         tp_shard_kv=TP_SHARD_KV,
         sp_axis=SP_AXIS,
@@ -1596,13 +1651,14 @@ def main() -> None:
             f"{'implements' if hasattr(runtime, 'prefill_forward') else 'does not implement'} prefill_forward."
         )
     kv_caches = ADAPTER.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
+    # Every rank has built its model, and with it the cross-chip state its modules make at construction (global
+    # semaphores, exchange buffers peers write by address, e.g. AttnRes's), each reset or filled by a blocking write on
+    # this rank's own chips only. On a mesh several ranks drive, nothing else orders one rank's construction before
+    # another rank's first op that writes into it; a late rank's reset would erase what an early one already sent.
+    ttnn.distributed_context_barrier()
     runtime.compile(kv_caches)
 
-    _serve_request(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
-
-    _release_trace = getattr(runtime, "release_trace", None)
-    if _release_trace is not None:
-        _release_trace()
+    _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
 
     ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
     ttnn.close_mesh_device(mesh_device)
@@ -1792,9 +1848,12 @@ def _serve_request(
                 runtime.set_d2h_ack_service(d2h_service)
             else:
                 layer_ack_service.start()
+            producer = _attach_media_failure_sink(
+                runtime, lambda: LayerCompletionQueue.connect(ring_shm_name, connect_timeout_ms=30000)
+            )
             source_desc = "D2H device records"
         else:
-            # Host-callback transport: the only one MiniMax-M3 and GPT-OSS have.
+            # Host-callback transport (PREFILL_LAYER_ACK_D2H=0).
             if getattr(runtime, "set_layer_completion_sink", None) is None:
                 raise RuntimeError(
                     f"runtime {type(runtime).__name__} does not implement set_layer_completion_sink(sink), "
@@ -1896,6 +1955,12 @@ def _serve_request(
         send_record=(
             _make_socket_metadata_buffer(mesh_device, D2D_METADATA_SIZE_BYTES)
             if traced and MTP_LEVELS and is_first_rank and outbound.activation is not None
+            else None
+        ),
+        # A traced packed first rank's media-free chunk record (_ack_metadata), allocated before the capture.
+        ack_record=(
+            _make_socket_metadata_buffer(mesh_device, CHUNK_METADATA_SIZE_BYTES)
+            if traced and MEDIA_MAX_REFS and is_first_rank and FORWARD_CHUNKS > 1
             else None
         ),
     )

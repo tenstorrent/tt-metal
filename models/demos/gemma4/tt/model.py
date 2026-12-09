@@ -2356,9 +2356,10 @@ class Gemma4Model:
         host_cache = {}
         new_last = [None] * len(page_tables_per_layer)
         # A device buffer shared by the layers of one KV-cache group slot is written once per update, from the
-        # slot's first layer; every other layer of the slot must carry that table (the same object, or equal
-        # content: the plugin pads per layer when its shapes miss the warmup's), or the grouping assumption is
-        # wrong and the call fails loudly instead of reallocating under the captured traces.
+        # slot's first layer; every other layer of the slot must carry that table (the same object: the plugin hands
+        # the layers of one kv-cache group one tensor, padded or not, vllm-tt-plugin#397; or equal content, from a
+        # plugin that still pads per layer), or the grouping assumption is wrong and the call fails loudly instead of
+        # reallocating under the captured traces.
         written: dict = {}
         # The layers of one kv-cache group are handed the same host tensor: pad it,
         # compare it with the last upload and snapshot it once per distinct
@@ -2722,10 +2723,11 @@ class Gemma4Model:
         return tt_embeds, tt_page_table, tt_chunk_page_table, tt_chunk_start_idx
 
     def _prefill_seq_parallel_applies(self, hidden_states, is_decode, batch_size) -> bool:
-        """GEMMA4_PREFILL_SEQ_PARALLEL=1 on an eager single-user dense prefill over a TP axis whose rows split into
+        """GEMMA4_PREFILL_SEQ_PARALLEL=1 on an eager single-user prefill over a TP axis whose rows split into
         whole tiles per chip (S % (32 tp) == 0). Excluded: decode, batched prefill, the prefill trace, fractured /
-        lane-sharded meshes, MoE layers, per-layer inputs and dFlash taps (they read the full residual), and a mesh
-        opened without an L1_SMALL region: its reduce-scatter / all-to-all make their semaphores on every new
+        lane-sharded meshes, MoE layers whose expert path for these rows does not hand back TP partials
+        (``Gemma4Experts.tp_partial_prefill``), per-layer inputs and dFlash taps (they read the full residual), and a
+        mesh opened without an L1_SMALL region: its reduce-scatter / all-to-all make their semaphores on every new
         prefill length, in worker L1 a captured decode trace rewrites (``ccl_semaphores_in_l1_small``)."""
         from models.demos.gemma4.tt.ccl import ccl_semaphores_in_l1_small, prefill_seq_parallel_enabled
 
@@ -2740,10 +2742,14 @@ class Gemma4Model:
             return False
         if getattr(self, "_prefill_trace_mode", False) or self._dflash_tap_layers is not None:
             return False
-        if any(layer.enable_moe_block or layer.hidden_size_per_layer_input for layer in self.layers):
+        if any(layer.hidden_size_per_layer_input for layer in self.layers):
             return False
         shape = [int(s) for s in hidden_states.shape]
-        return len(shape) == 4 and shape[0] == 1 and shape[1] == 1 and shape[2] % (32 * int(mc.tp)) == 0
+        if not (len(shape) == 4 and shape[0] == 1 and shape[1] == 1 and shape[2] % (32 * int(mc.tp)) == 0):
+            return False
+        return all(
+            layer.moe.experts.tp_partial_prefill(hidden_states) for layer in self.layers if layer.enable_moe_block
+        )
 
     def ttnn_prefill_forward(
         self,
