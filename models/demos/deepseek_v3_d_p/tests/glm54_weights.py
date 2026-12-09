@@ -49,11 +49,14 @@ class GLM54ReducedConfig(GLM54Config):
     INDEX_TOPK_PATTERN = "FFSF"
 
 
-# The MoE GLM-5.4 runs: its adapter's choice (moe_impl_of; $MOE_IMPL overrides it). GLM54ReducedConfig is a test class no
-# adapter declares (adapter_of_model_config matches the exact class), so moe_impl_of(GLM54ReducedConfig) would fall back
-# to TtMoe; models built on it pass this, as GLM-5.3's test models pass MOE_IMPL for _TestGLM53Config. Their meshes open
-# at the runner's payload for that MoE: fabric_profiles.model_fabric_payload("glm_5_4").
-GLM54_MOE_IMPL = moe_impl_of(GLM54Config)
+def glm54_moe_impl() -> str:
+    """The MoE GLM-5.4 runs: its adapter's choice (moe_impl_of; $MOE_IMPL overrides it). GLM54ReducedConfig is a test
+    class no adapter declares (adapter_of_model_config matches the exact class), so moe_impl_of(GLM54ReducedConfig)
+    would fall back to TtMoe; models built on it pass this, as GLM-5.3's test models pass MOE_IMPL for
+    _TestGLM53Config. Their meshes open at the runner's payload for that MoE: fabric_profiles.model_fabric_payload
+    ("glm_5_4"). A call, not a constant: resolving it imports every runner adapter, which the CPU reference stack
+    (stack_floor, keyed on the modules it loads) does not read."""
+    return moe_impl_of(GLM54Config)
 
 
 def glm54_reduced_config(max_seq_len: int):

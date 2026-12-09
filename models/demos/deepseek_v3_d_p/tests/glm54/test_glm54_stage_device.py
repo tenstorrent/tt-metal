@@ -48,8 +48,8 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedul
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
-    GLM54_MOE_IMPL,
     GLM54ReducedConfig,
+    glm54_moe_impl,
     glm54_reduced_config,
     glm54_tier1_weights,
 )
@@ -74,7 +74,11 @@ STAGES = {"G0": (0, 1), "G1": (1, 2), "G2": (3, 2), "G3": (5, 1)}  # pass positi
 ACKS = {"U": [0, 1, 2, 5, 6, 3], "G0": [0], "G1": [1, 2], "G2": [5, 6], "G3": [3]}
 
 
-def _stage(msg: str, t0: float) -> None:
+def _stage(msg: str, t0: float, mesh=None) -> None:
+    """A timestamped stage line; with ``mesh``, its L1_SMALL use (the evidence for GLM54Adapter.l1_small_size)."""
+    if mesh is not None:
+        view = ttnn.get_memory_view(mesh, ttnn.BufferType.L1_SMALL)
+        msg += f" - L1_SMALL {view.total_bytes_allocated_per_bank} of {view.total_bytes_per_bank} B a bank"
     logger.info(f"[{time.perf_counter() - t0:7.1f}s] {msg}")
 
 
@@ -151,7 +155,7 @@ class _Rig:
                 capacity_factor=8,
                 gate_fallback_mode=GateComputeMode.DEVICE_FP32,
                 model_cfg=GLM54ReducedConfig,
-                moe_impl=GLM54_MOE_IMPL,
+                moe_impl=glm54_moe_impl(),
                 routing_use_l1_small_for_semaphores=GLM53Adapter.routing_use_l1_small_for_semaphores,
                 sparse_kv_cache_format=FORMAT,
                 use_trace=use_trace,
@@ -256,7 +260,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     # ---------------- eager ----------------
     rig = _Rig(mesh_device, device_params, num_links, config, weights, use_trace=False, names=["U", *STAGES])
     rt = rig.rt
-    _stage("eager runtimes built and compiled", t0)
+    _stage("eager runtimes built and compiled", t0, mesh_device)
     g2_forward = rt["G2"].model.forward
     g2_bank_a = {}
 
@@ -322,7 +326,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
             for name in rig.taps:
                 rig.taps[name].clear()
         outs["acks"] = {name: list(s.layers) for name, s in rig.sinks.items()}
-        _stage(f"eager chain {tag} done", t0)
+        _stage(f"eager chain {tag} done", t0, mesh_device)
         return outs
 
     def rig_last_tap_host(rig, name):
@@ -403,7 +407,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     def run_traced(name, step):
         rig = _Rig(mesh_device, device_params, num_links, config, weights, use_trace=True, names=[name])
         rig.sinks[name].layers.clear()  # acks of the warm-up and capture passes
-        _stage(f"traced {name} built, compiled, captured", t0)
+        _stage(f"traced {name} built, compiled, captured", t0, mesh_device)
         nxt = {}
         for rep in range(2):
             for c, (start, end) in enumerate(CHUNKS):

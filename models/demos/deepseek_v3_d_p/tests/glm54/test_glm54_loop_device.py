@@ -71,7 +71,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54.stack_floor import (
     step_names,
     teacher_forced,
 )
-from models.demos.deepseek_v3_d_p.tests.glm54_weights import GLM54_MOE_IMPL, GLM54ReducedConfig
+from models.demos.deepseek_v3_d_p.tests.glm54_weights import GLM54ReducedConfig, glm54_moe_impl
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
@@ -212,7 +212,7 @@ def _build(mesh_device, device_params, num_links, config, weights, max_seq: int)
         mesh_device=mesh_device,
         config=config,
         model_cfg=GLM54ReducedConfig,
-        moe_impl=GLM54_MOE_IMPL,
+        moe_impl=glm54_moe_impl(),
         state_dict={**weights.state_dict, "loop_gates": weights.gates},
         num_layers=n,
         seq_len=CHUNK,
