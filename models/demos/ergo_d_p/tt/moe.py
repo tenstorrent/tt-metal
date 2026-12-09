@@ -274,7 +274,7 @@ class ErgoMoE:
             cluster_axis=0,
             num_links=ccl_manager.num_links,
             topology=ttnn.Topology.Linear,
-            init_zeros=True,
+            init_zeros=False,
         )
         self.reduce = TtReduceModule(
             mesh_device=mesh_device,
