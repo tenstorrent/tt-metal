@@ -16,6 +16,13 @@ Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST 
 
 No ledger entry yet: nothing was changed on the box (read-only reads under `ttp lock --shared om-f3-gbh02`).
 
+Run 6107 (standard wake, 02:55 EST 12-09): only checked. Both ack-wait probes still say no reply (d701e0fcf83afa85 is not in
+FastH3's state yet), but sulphur's task #9933 (done at 02:24 EST), read again with `ttp task sulphur show 9933 --json`, gives
+the answer to (a) in its result: "f302: /mnt/sulphur/fasth3, 250 G cap". So the wait on (a) is over; the reply note is only in
+transit. This run's Restrictions block shows the message-id-4386 exception. `ttp occupancy om-f3-gbh02 --step test` at 02:54 EST:
+"free - may run" (no source registered for this box: sulphur's `ltx-idle-check` on the box is the gate that counts). Nothing
+written on f302, no device opened, no ledger entry. Handed off `waiting`, retry at once at deep tier, to do 'Exact next step' 1-3.
+
 ## Box facts (read-only reads, 01:10-01:26 EST)
 
 - 32 CPUs, 566 G RAM, 32 chips; `/` 107 G free; `/mnt/sulphur` 7.0 T, 5.5 T free, owner ubuntu. `/mnt/sulphur/fasth3`
