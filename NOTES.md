@@ -221,3 +221,28 @@ Done in this segment:
    `bin/fasth3-gap-row`, note to sulphur (rung, requests it serves, rows, the extra trace to warm),
    /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt per o635, `ttp obligation receipt o569`.
    Text misses: no landing; rows and pairs to the coordinator.
+
+## Run 6012, state at 00:48 EST 12-09: chain at the tip started (coordinator update 00:37 EST)
+
+- Update 00:37 EST: the turn file will never exist; device-lint's blx04 guard keeps the turn (75 while another FastH3
+  job is there or another owner's job waits); retry a 75 every 5 minutes; text first; a yyz2 lane takes the rest once
+  its READY marker is there (yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/READY: absent at 00:40 EST).
+- chain1574b started 00:39 EST: `ttp detach chain1574b` (run 6012; pid 932287; log tt-project/t1574/chain1574b.log,
+  results chain1574b.results, done marker chain1574b.done). Arms b2 (tip as served), x1 (H1''), s2 (spread arm).
+  At 00:42 EST it waited for its turn behind task 1584's job 361. tp-commits b56063fc20f5, 397b76daae1b.
+- Readers as a detached job: `ttp detach post1574b` (tt-project/t1574/post1574b.sh, tp-commit c1ad964a0f6e).
+  Stage A after x1's completed job, stage B after the chain: time1574.py, bytes1574b.py, qual1574.sh, fasth3-score
+  --list, verdict1574.py with T1574_OUT=/home/smarton/fasth3/data/t1526/tip1574 T1574_OFF=flashon-b21574
+  T1574_H1=flashon-x1574t T1574_S=flashld-s1574b2. Markers tip1574/STAGE-A.done, STAGE-B.done; log tip1574/post1574b.log.
+- VBench of the old-base clips (vb1574 ended rc=0, 12 scored on yyz2-c31u02), three-seed means, arm / as served:
+  text 2b/2a: subject 0.8696 / 0.8726 (under by 0.0030), background 0.9172 / 0.9123, imaging 0.6920 / 0.6822.
+  first keyframe 2e/2d: subject 0.9567 / 0.9717, background 0.9701 / 0.9804, imaging 0.7851 / 0.7888 (seed 43:
+  0.9298 / 0.9740, 0.9499 / 0.9789, 0.7793 / 0.7911): all three under.
+
+## Exact next step
+1. Wait: `test -e /home/smarton/fasth3/data/t1526/tip1574/STAGE-A.done` or the end of post1574b
+   (`ttp detach --check tt-project/state/runs/6012/post1574b.rc`).
+2. Read tip1574/TIME-1574.txt, QUAL-1574.txt, VERDICT-1574.txt, R/BYTES-1574b.txt; look at the pairs in
+   tip1574/pairs1574/ (videos and crops must agree with a number before it is quoted).
+3. Text passes (gain line at the tip; picture lines, a miss only inside the spread of s2 once stage B is there):
+   land H1'' alone as step 4 of the section above. Else no landing; rows and pairs to the coordinator.
