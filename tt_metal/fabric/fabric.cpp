@@ -14,6 +14,7 @@
 #include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -883,8 +884,12 @@ namespace {
 //
 // Reads the HAL, routing and RT-arg size from `control_plane`, not through the public queries, which
 // each do their own lookup.
+//
+// `l1_allocator_base` is the lowest L1 address a semaphore may have. A larger worker_l1_size moves the device's
+// allocator base below DEFAULT_UNRESERVED, into L1 the kernel config ring gives up.
 std::vector<uint32_t> compute_fabric_connection_rt_args_impl(
     const tt::tt_fabric::ControlPlane& control_plane,
+    uint32_t l1_allocator_base,
     const tt::tt_fabric::FabricNodeId& src_fabric_node_id,
     const std::vector<tt::tt_fabric::FabricNodeId>& dst_nodes,
     const std::vector<uint32_t>& connection_link_indices,
@@ -915,11 +920,9 @@ std::vector<uint32_t> compute_fabric_connection_rt_args_impl(
         // a 16 B SenderChannelProducerCursor into the buffer-index address.
         constexpr uint32_t k_sem_address_alignment = 16;
         const auto& hal = fabric_context.get_hal();
-        const uint32_t l1_unreserved_base = hal.get_dev_addr(
-            tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED);
-        const uint32_t l1_end = l1_unreserved_base + hal.get_dev_size(
-                                                         tt::tt_metal::HalProgrammableCoreType::TENSIX,
-                                                         tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED);
+        const uint32_t l1_end =
+            hal.get_dev_addr(tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::BASE) +
+            hal.get_dev_size(tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::BASE);
         for (const auto& [values, name] : sem_arg_arrays) {
             for (size_t i = 0; i < values.size(); i++) {
                 TT_FATAL(
@@ -930,13 +933,13 @@ std::vector<uint32_t> compute_fabric_connection_rt_args_impl(
                     values[i],
                     k_sem_address_alignment);
                 TT_FATAL(
-                    values[i] >= l1_unreserved_base,
-                    "{}[{}] ({:#x}) is below the unreserved L1 base ({:#x}); it looks like a program "
-                    "semaphore id, but sem_args_are_l1_addresses says these are addresses",
+                    values[i] >= l1_allocator_base,
+                    "{}[{}] ({:#x}) is below allocatable L1 ({:#x}); sem_args_are_l1_addresses says these are L1 "
+                    "addresses, not program semaphore ids",
                     name,
                     i,
                     values[i],
-                    l1_unreserved_base);
+                    l1_allocator_base);
                 TT_FATAL(
                     values[i] <= l1_end - k_sem_address_alignment,
                     "{}[{}] ({:#x}) must leave its {} B landing zone below the Tensix L1 end ({:#x})",
@@ -1031,8 +1034,17 @@ std::vector<uint32_t> compute_fabric_connection_rt_args(
     const std::vector<uint32_t>& teardown_sem_args,
     const std::vector<uint32_t>& buffer_index_sem_args,
     bool sem_args_are_l1_addresses) {
+    const auto& control_plane = mesh_device.impl().metal_env().get_control_plane();
+    // A remote-only mesh has no local allocator to ask. No worker_l1_size puts an allocator base below the kernel
+    // config ring's start (Device::initialize caps it there).
+    const uint32_t l1_allocator_base =
+        mesh_device.is_remote_only()
+            ? control_plane.get_fabric_context().get_hal().get_dev_addr(
+                  tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::KERNEL_CONFIG)
+            : mesh_device.allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
     return compute_fabric_connection_rt_args_impl(
-        mesh_device.impl().metal_env().get_control_plane(),
+        control_plane,
+        l1_allocator_base,
         src_fabric_node_id,
         dst_nodes,
         connection_link_indices,
@@ -1049,8 +1061,13 @@ std::vector<uint32_t> compute_fabric_connection_rt_args(
     const std::vector<uint32_t>& buffer_index_sem_args,
     bool sem_args_are_l1_addresses) {
     // TODO(#52020): resolves the default context; deprecated in favour of the MeshDevice form.
+    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    // With no device to ask, keep the default worker_l1_size's base; expanded worker L1 needs the MeshDevice form.
+    const uint32_t l1_allocator_base = control_plane.get_fabric_context().get_hal().get_dev_addr(
+        tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED);
     return compute_fabric_connection_rt_args_impl(
-        tt::tt_metal::MetalContext::instance().get_control_plane(),
+        control_plane,
+        l1_allocator_base,
         src_fabric_node_id,
         dst_nodes,
         connection_link_indices,
