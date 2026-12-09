@@ -9,6 +9,7 @@
 #include "ttnn/operations/pool/device/kernels/pool_kernels_common.hpp"
 #include "../grid_sample_reader_common.hpp"
 #include "experimental/kernel_args.h"
+#include "api/scratchpad.h"
 
 #define PRINT_AND_PROFILE 0
 #if PRINT_AND_PROFILE
@@ -37,7 +38,8 @@ void kernel_main() {
     const auto grid_tensor_accessor = TensorAccessor(tensor::grid);
     const auto input_tensor_accessor = TensorAccessor(tensor::input);
 
-    DataflowBuffer grid_dfb(dfb::grid);
+    // Private landing area for one grid stick (a scratchpad: this reader is its only user).
+    const Scratchpad<uint16_t> grid_stick(scratch::grid_stick);
     Noc noc;
 
     const uint32_t end_id = start_page_id + num_pages;
@@ -50,11 +52,12 @@ void kernel_main() {
     problem.
 
     However, if there was no previous read for the appropriate stick, the memory in that location is invalid, and could
-    include NaN and Inf values. For that reason we zero out the input_dfb at the start.
+    include NaN and Inf values. For that reason we zero out the input_dfb (and the scalar_dfb, whose pages we only
+    partly write) at the start.
     */
     DataflowBuffer input_dfb(dfb::in);
     DataflowBuffer scalar_dfb(dfb::scalar);
-    zero_out_tiles<dfb::in>(noc, input_dfb);
+    zero_out_input_and_scalar_dfbs(noc, input_dfb, scalar_dfb);
 
     // Calculate starting batch from starting spatial position (avoid division in loop)
     uint32_t curr_batch = start_page_id / output_hw_size;
@@ -64,12 +67,13 @@ void kernel_main() {
     // Outer loop: iterate over spatial positions (output sticks)
     for (uint32_t spatial_pos = start_page_id; spatial_pos < end_id; ++spatial_pos) {
         // Read the grid stick for this spatial position (contains grid_batches sets of coordinates)
-        noc.async_read(grid_tensor_accessor, grid_dfb, grid_stick_nbytes, {.page_id = spatial_pos}, {});
+        noc.async_read(grid_tensor_accessor, grid_stick, grid_stick_nbytes, {.page_id = spatial_pos}, {});
         noc.async_read_barrier();
 
-        // Cast to appropriate pointer type for grid data access
-        volatile tt_l1_ptr uint16_t* grid_ptr =
-            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(grid_dfb.get_write_ptr());
+        // The NoC wrote the stick behind the DM cache (Quasar): the lock invalidates the range so the reads
+        // below see the new stick, not a line cached for the previous one.
+        const auto grid_stick_lock = grid_stick.scoped_lock(0, grid_stick_nbytes / sizeof(uint16_t));
+        volatile tt_l1_ptr uint16_t* grid_ptr = &grid_stick[0];
 
         // Inner loop: process grid_batches coordinate sets within this spatial position
         for (uint32_t grid_idx = 0; grid_idx < grid_batches; ++grid_idx) {

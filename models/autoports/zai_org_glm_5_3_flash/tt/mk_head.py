@@ -25,6 +25,7 @@ import os
 import struct
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.autoports.zai_org_glm_5_3_flash.tt.mhc_pre import merged_ranges
@@ -72,12 +73,44 @@ def _chunk_addrs(chunks) -> list:
     return a + [0] * (MAX_CHUNKS - 1 - len(a))
 
 
+_GATHER_ASYNC_LOGGED: list = []  # GLM53_HEAD_GATHER_ASYNC applied to a logits read (logged once)
+
+
+def head_gather_async(env=None) -> bool:
+    """GLM53_HEAD_GATHER_ASYNC (default 1): MkHead.gather reads every chip's logits shard through one non-blocking
+    copy per split and one event, instead of one blocking to_torch per chip per split (TP32: 32 reads in a row). The
+    host values are the same bytes either way; 0 restores the blocking reads."""
+    env = os.environ if env is None else env
+    return env.get("GLM53_HEAD_GATHER_ASYNC", "1") == "1"
+
+
+def device_grammar(env=None) -> bool:
+    """GLM53_DEVICE_GRAMMAR (default 0): the sampling head takes a per-row vocab mask (vLLM's packed grammar bitmask)
+    in its readers' top-K scan (kernels/mk/topk.hpp MK_TOPK_MASK), so a structured-output row is sampled on device."""
+    env = os.environ if env is None else env
+    return env.get("GLM53_DEVICE_GRAMMAR", "0") == "1"
+
+
+def mask_buffers(device, tp: int, w: int) -> tuple:
+    """GLM53_DEVICE_GRAMMAR: a head's zeroed vocab-mask pages (MkHead mask; kernels/mk/topk.hpp MK_TOPK_MASK) -> (flags
+    [1, 32] replicated: row r constrained if nonzero, pages [tp x w / 32, 32] sharded over the chips: chip r's page i =
+    its tile i, a word per row), uint32 ROW_MAJOR in DRAM. The decode head's (MkHead(mask=True)) and the masked verify
+    head's (tt/spec_mtp.py head_clone(mask=True), GLM53_SPEC_DEVICE_MASK)."""
+    flags = ttnn.from_torch(torch.zeros(1, 32, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                            device=device, memory_config=DRAM,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(device) if tp > 1 else None)  # fmt: skip
+    pages = ttnn.from_torch(torch.zeros(tp * (w // TILE), 32, dtype=torch.int32), dtype=ttnn.uint32,
+                            layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=DRAM,
+                            mesh_mapper=ttnn.ShardTensorToMesh(device, dim=0) if tp > 1 else None)  # fmt: skip
+    return flags, pages
+
+
 class MkHead:
     """final norm + lm_head (this chip's vocab shard) as ONE program. __call__(res) -> [logits chunk per split]."""
 
     def __init__(self, device, lm_w: torch.Tensor, norm_w: torch.Tensor, *, t: int, eps: float,
                  splits: int | None = None, kb: int = 8, ocfg=None, topk: int = 0, fabric=None,
-                 n_prod: int | None = None, sample: bool = False):  # fmt: skip
+                 n_prod: int | None = None, sample: bool = False, mask: bool = False):  # fmt: skip
         """device: one chip, or a mesh (TP over the vocab: chip r = rank r in row-major mesh order holds columns
         [W r, W (r + 1)); the program differs per chip only in the vocab base of the top-K candidates).
         fabric (TP + top-K): the layers' FabricPhase (tt/fabric_ar.py, "cb" mode) -> the chips' candidates are merged
@@ -85,7 +118,11 @@ class MkHead:
         next step's token on every chip); n_prod = the layers' producers per all-reduce (the lanes' OWN_READY step).
         sample (top-K): device sampling in the select core (kernels/head/topk_select.cpp TOPK_SAMPLE) from the per-row
         params page `samp_par` (k, p, 1 / temperature, flags) and RNG page `samp_rng` (xoshiro128** states), both
-        [1, 128] uint32 DRAM written by the host between steps (the RNG page also advanced by the kernel)."""
+        [1, 128] uint32 DRAM written by the host between steps (the RNG page also advanced by the kernel).
+        mask (top-K, GLM53_DEVICE_GRAMMAR): a per-row vocab mask in the readers' scan (kernels/mk/topk.hpp
+        MK_TOPK_MASK): mask_flags [1, 32] (replicated; row r constrained if nonzero) and mask_pages [tp x W / 32, 32]
+        (sharded: chip r's page i = its tile i, a word per row, bit c allows column W r + 32 i + c), written by the host
+        before a masked step (set_token_mask) and cleared after it."""
         from models.autoports.zai_org_glm_5_3_flash.tt.optimized_decoder import DSLinear, OptimizedDecoderConfig
         from models.autoports.zai_org_glm_5_3_flash.tt.precision import hifi2_fp32
 
@@ -152,6 +189,10 @@ class MkHead:
                                               mesh_mapper=repl())  # fmt: skip
             self.samp_par, self.samp_rng = mk_page(), mk_page()
         self._repl = repl
+        self.mask_flags = self.mask_pages = None
+        if mask:
+            assert topk, "the vocab mask applies in the readers' top-K scan"
+            self.mask_flags, self.mask_pages = mask_buffers(device, tp, self.w)
         self.h = None
         self.outs = None
         self.probe = None  # GLM53_HEAD_PROBE=1: [2 NREAD + 1, 16] uint32 phase marks (kernels/mk/probe.hpp)
@@ -246,13 +287,17 @@ class MkHead:
             assert all(len(v) == n_a for v in a_rt.values()), "uniform activation-mover args"
             slot = {(int(c.x), int(c.y)): i for i, (c, _, _) in enumerate(rd.assign)}
             land = self.topk_land.buffer_address()
+            masked = self.mask_flags is not None
+            m_args = [self.mask_flags.buffer_address(), self.mask_pages.buffer_address()] if masked else []
             a_rt_r = [{xy: list(v) + [t, self.cw, self.w * r, int(self.select_noc.x), int(self.select_noc.y), land,
-                                      slot[xy]] for xy, v in a_rt.items()} for r in range(self.tp)]  # fmt: skip
+                                      slot[xy]] + m_args for xy, v in a_rt.items()} for r in range(self.tp)]  # fmt: skip
             # the readers' heap composites (kernels/mk/topk.hpp): local column = (phase slot << 12) | column within the
             # reader's tiles of the phase -> <= 15 phases, <= 128 tiles per reader per phase
             assert self.splits <= 15 and rd.nr_max <= 128, (self.splits, rd.nr_max)
             a_defs = list(a_defs) + [("MK_TOPK_K", str(K)), ("MK_TOPK_SEM", str(SEM_TOPK)), ("MK_TOPK_CB", str(TOPK_CB)),
                                      ("MK_TOPK_RT", str(n_a)), ("MK_TOPK_PAGE", str(page))]  # fmt: skip
+            if masked:
+                a_defs.append(("MK_TOPK_MASK", "1"))
             r_kernels = [
                 rd.kernel(*raw["w"]),
                 rd.kernel(raw["a"][0], a_ct, a_rt_r[0], a_defs, a_cfg),
@@ -260,6 +305,8 @@ class MkHead:
             ]
             a_per_rank = [rd.kernel(raw["a"][0], a_ct, a_rt_r[r], a_defs, a_cfg) for r in range(self.tp)]
             scratch = 32 * K * 8 + 128  # the running rows + 32 counts (kernels/mk/topk.hpp)
+            if masked:  # + the flags page + one phase's mask pages (a 128-B page per tile)
+                scratch += 128 + rd.nr_max * 128
             r_cbs = list(r_cbs) + [ttnn.CBDescriptor(total_size=scratch, core_ranges=rd.cores, format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=TOPK_CB, data_format=ttnn.uint32, page_size=scratch)])]  # fmt: skip
             land_cb, out_cb = 0, 1
@@ -304,6 +351,7 @@ class MkHead:
             sems.append(ttnn.SemaphoreDescriptor(id=SEM_TOPK, core_ranges=sel, initial_value=0))
             io += [self.topk_out, self.topk_land, self.sampled] + ([pos] if pos is not None else []) + copies
             io += [self.samp_par, self.samp_rng] if self.sample else []
+            io += [self.mask_flags, self.mask_pages] if masked else []
         if self.tp == 1 or not self.topk:
             ttnn.generic_op(io, checked(ttnn.ProgramDescriptor(kernels=kernels + r_kernels, semaphores=sems,
                                                                cbs=cbs + r_cbs)))  # fmt: skip
@@ -363,9 +411,23 @@ class MkHead:
         return [(ttnn.to_torch(d).to(torch.int64) & 0xFFFFFFFF) for d in devs]
 
     def gather(self, outs) -> torch.Tensor:
-        """host: the logits [t, Vpad] in vocab order (every chip's shard, DS padding dropped)"""
-        per_rank = [[ttnn.to_torch(d).float().reshape(-1, d.shape[-1])[: self.t, : self.cw]
-                     for d in ttnn.get_device_tensors(o)] for o in outs]  # fmt: skip
+        """host: the logits [t, Vpad] in vocab order (every chip's shard, DS padding dropped). Under
+        GLM53_HEAD_GATHER_ASYNC (head_gather_async) every split's device -> host copy is enqueued non-blocking on all
+        chips, then one event wait; the host conversion and slicing are the blocking path's."""
+        if head_gather_async():
+            hosts = [ttnn.from_device(o, blocking=False) for o in outs]
+            ttnn.event_synchronize(ttnn.record_event(self.device))
+            parts = [ttnn.get_device_tensors(h) if self.tp > 1 else [h] for h in hosts]
+            if not _GATHER_ASYNC_LOGGED:
+                _GATHER_ASYNC_LOGGED.append(True)
+                logger.info(
+                    f"MkHead: GLM53_HEAD_GATHER_ASYNC active ({self.tp} chips x {self.splits} split(s) read "
+                    "behind one event)"
+                )
+        else:
+            parts = [ttnn.get_device_tensors(o) for o in outs]
+        per_rank = [[ttnn.to_torch(d).float().reshape(-1, d.shape[-1])[: self.t, : self.cw] for d in p]
+                    for p in parts]  # fmt: skip
         return torch.cat([torch.cat([per_rank[j][r] for j in range(self.splits)], -1) for r in range(self.tp)], -1)
 
     def topk_host(self) -> torch.Tensor:

@@ -29,9 +29,8 @@ using namespace tt;
 using namespace tt::tt_metal;
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceSingleReplay) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     auto mesh_device = devices_[0];
@@ -91,9 +90,8 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceSingleReplay) {
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceMultipleReplays) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     auto mesh_device = devices_[0];
@@ -161,9 +159,8 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceMultipleReplays) {
 // Each trace must replay the DFB config that was current at its own capture. Change the DFB's
 // entry size between two captures and check each replay reports its own entry size.
 TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceDFBSizeOverride) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     auto mesh_device = devices_[0];
@@ -287,9 +284,8 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarTraceDFBSizeOverride) {
 }
 
 TEST_F(QuasarMultiCQMeshDeviceSingleCardFixture, QuasarTraceMultipleReplaysAcrossCQs) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
+    if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
+        GTEST_SKIP() << "This test can only run in fast dispatch mode. Unset TT_METAL_SLOW_DISPATCH_MODE.";
     }
 
     auto mesh_device = devices_[0];
