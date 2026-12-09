@@ -788,7 +788,7 @@ class QsaChipStock:
 
     def load_history(self, keys, values, raw_blocks):
         """keys/values [U,1,S,D] post-RoPE bf16, raw_blocks [U,S//ratio,Dk] compressed index keys (post norm/RoPE) of the complete blocks."""
-        if self.pidx is not None:
+        if getattr(self, "pidx", None) is not None:  # (host tests call this unbound on a namespace fake)
             raise NotImplementedError(
                 "load_history writes the static index slab; the paged index is written by prefill / decode"
             )

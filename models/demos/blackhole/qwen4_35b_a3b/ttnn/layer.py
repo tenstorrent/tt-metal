@@ -1068,7 +1068,9 @@ class QsaShard:
     def _lane_tables(self, si, cos):
         """WP7a: ``LaneTables`` (vectorised, 8 of the 21 tables, bit-exact) once every tensor exists, else the reference ``StepInputs.host_lanes``.  ``QWEN4_FEED_FULL=1`` forces the reference."""
         if not self._tables_created or os.environ.get("QWEN4_FEED_FULL") == "1":
-            if getattr(self.chain, "pidx", None) is None:
+            if (
+                getattr(getattr(self, "chain", None), "pidx", None) is None
+            ):  # (host tests drive this on partial fakes without a chain)
                 return si.host_lanes
             extra = host_feed.LaneTables(si, host_feed.PIDX_NAMES)
 
