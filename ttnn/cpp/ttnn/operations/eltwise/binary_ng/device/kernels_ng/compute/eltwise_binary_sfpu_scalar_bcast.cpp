@@ -36,7 +36,11 @@
 // still used for the shared preprocess_*_impl helper call sites (see PREPROCESS below).
 #include "api/dataflow/dataflow_buffer.h"
 
+template <typename ExpDfbBcastDFB, typename ExpDfbPostOtherDFB, typename ExpDfbOutDFB>
 ALWI void process_tile(
+    ExpDfbBcastDFB& exp_dfb_bcast,
+    ExpDfbPostOtherDFB& exp_dfb_post_other,
+    ExpDfbOutDFB& exp_dfb_out,
     tt::CBIndex cb_bcast,
     tt::CBIndex cb_pre_other,
     tt::CBIndex cb_post_other,
@@ -55,9 +59,6 @@ ALWI void process_tile(
     constexpr uint32_t other_dst_offset = 0;
 #endif
     constexpr auto cb_srca_home = BINARY_FPU_SRCA_FORMAT_CB;
-    DataflowBuffer exp_dfb_bcast(cb_bcast);
-    DataflowBuffer exp_dfb_post_other(cb_post_other);
-    DataflowBuffer exp_dfb_out(cb_out);
 
     exp_dfb_bcast.wait_front(num_tiles_per_cycle);
 
@@ -150,6 +151,10 @@ void kernel_main() {
 #endif
     constexpr auto cb_post_lhs = HAS_ACTIVATIONS(LHS) ? tt::CBIndex::c_3 : tt::CBIndex::c_0;
 
+    DataflowBuffer exp_dfb_bcast(cb_bcast);
+    DataflowBuffer exp_dfb_post_other(cb_post_other);
+    DataflowBuffer exp_dfb_out(cb_out);
+
     // SrcB stays on cb_bcast; SrcA switches to it only for unary_bcast (Wormhole MOVB2D needs it).
     compute_kernel_hw_startup(cb_post_lhs, cb_out);
     reconfig_data_format_srcb(cb_post_lhs, cb_bcast);
@@ -167,6 +172,9 @@ void kernel_main() {
 
     for (uint32_t i = 0; i < complete_iterations; ++i, tile_start = 0) {
         process_tile(
+            exp_dfb_bcast,
+            exp_dfb_post_other,
+            exp_dfb_out,
             cb_bcast,
             cb_pre_other,
             cb_post_other,
@@ -178,6 +186,9 @@ void kernel_main() {
 
     if (remaining_iterations > 0) {
         process_tile(
+            exp_dfb_bcast,
+            exp_dfb_post_other,
+            exp_dfb_out,
             cb_bcast,
             cb_pre_other,
             cb_post_other,

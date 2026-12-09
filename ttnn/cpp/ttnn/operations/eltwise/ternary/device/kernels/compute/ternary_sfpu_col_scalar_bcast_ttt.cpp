@@ -23,13 +23,16 @@ constexpr bool init_once = unpack_src_format[dfb::in_a] == static_cast<std::uint
 constexpr bool init_once = false;
 #endif
 
-ALWI void process_tile(uint32_t freq, uint32_t tile_start, uint32_t num_tiles_per_cycle) {
+template <typename PredicateDFB, typename TrueDFB, typename FalseDFB, typename OutDFB>
+ALWI void process_tile(
+    PredicateDFB& predicate_dfb,
+    TrueDFB& true_dfb,
+    FalseDFB& false_dfb,
+    OutDFB& dfb_out,
+    uint32_t freq,
+    uint32_t tile_start,
+    uint32_t num_tiles_per_cycle) {
     using namespace ckernel;
-
-    DataflowBuffer predicate_dfb(dfb::in_a);
-    DataflowBuffer true_dfb(dfb::in_b);
-    DataflowBuffer false_dfb(dfb::in_c);
-    DataflowBuffer dfb_out(dfb::out);
 
     // 3-tensor broadcast-aware synchronization - wait for broadcast DFBs outside loop
 #if BCAST_A
@@ -124,6 +127,11 @@ void kernel_main() {
         return;
     }
 
+    DataflowBuffer predicate_dfb(dfb::in_a);
+    DataflowBuffer true_dfb(dfb::in_b);
+    DataflowBuffer false_dfb(dfb::in_c);
+    DataflowBuffer dfb_out(dfb::out);
+
     copy_init(dfb::in_a);
     if constexpr (init_once) {
         TERNARY_SFPU_OP_INIT();
@@ -133,10 +141,11 @@ void kernel_main() {
     uint32_t remaining_iterations = (num_tiles + tile_start) % tile_freq;
 
     for (uint32_t i = 0; i < complete_iterations; ++i, tile_start = 0) {
-        process_tile(tile_freq, tile_start, num_tiles_per_cycle);
+        process_tile(predicate_dfb, true_dfb, false_dfb, dfb_out, tile_freq, tile_start, num_tiles_per_cycle);
     }
 
     if (remaining_iterations > 0) {
-        process_tile(remaining_iterations, tile_start, num_tiles_per_cycle);
+        process_tile(
+            predicate_dfb, true_dfb, false_dfb, dfb_out, remaining_iterations, tile_start, num_tiles_per_cycle);
     }
 }
