@@ -111,7 +111,8 @@ ends 2026-12-23 01:14 EST; its undo is in the ledger entry). Touch only that fol
 - chain1597b (run 6061) is alive and holds: log line of 03:00:31 EST reads `BUSY another task holds the box: holds
   f201: task #15477 ...`. Nothing of ours is on f201's broker, no f201 lock is held by us.
 - wake1597.sh rewritten: passes when the chain is over (`ttp detach --check`, live job record, any exit code), or alive
-  but silent 45 min, or silent 15 min while the gate reads the box free. It no longer tests for sulphur's answer.
+  but silent 15 min while the gate reads the box free (the chain logs only when the gate text changes). It no longer
+  tests for sulphur's answer.
 - Notes: reply to Quad's d46f1bdbf0d3f173 queued as c5da07bca37ce41d (does task 1609's CPU replay disturb the tray
   test? FastH3 moves it if so). If Quad says it disturbs: a progress line starting `FIRST:` for the coordinator and a
   note to task 1609. sulphur has not answered 77fbef8301b8df52; nothing waits on it.
