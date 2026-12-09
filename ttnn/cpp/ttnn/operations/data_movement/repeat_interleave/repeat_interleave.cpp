@@ -4,7 +4,7 @@
 
 #include "repeat_interleave.hpp"
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include "ttnn/operations/data_movement/repeat/repeat.hpp"
 #include "ttnn/operations/data_movement/reshape_on_device/reshape.hpp"
@@ -127,10 +127,9 @@ Tensor repeat_interleave_native(
     if (input_a_shape[normalized_dim] == 1) {
         ttsl::SmallVector<uint32_t> repetition_vector(input_rank, 1);
         repetition_vector[normalized_dim] = repeat;
-        bool typecast = input_a.layout() == Layout::TILE &&
-                        (input_a.dtype() == DataType::UINT8 || input_a.dtype() == DataType::BFLOAT4_B ||
-                         input_a.dtype() == DataType::BFLOAT8_B);
-        if (typecast) {
+        const bool cast_singleton =
+            input_a.layout() == Layout::TILE && (is_block_float(input_a.dtype()) || input_a.dtype() == DataType::UINT8);
+        if (cast_singleton) {
             auto casted = ttnn::typecast(input_a, DataType::BFLOAT16, mem_config);
             auto repeated = ttnn::repeat(casted, repetition_vector, mem_config);
             return ttnn::typecast(repeated, input_a.dtype(), mem_config);
@@ -138,9 +137,9 @@ Tensor repeat_interleave_native(
         return ttnn::repeat(input_a, repetition_vector, mem_config);
     }
 
+    const bool typecast = is_block_float(input_a.dtype()) || input_a.dtype() == DataType::UINT8;
     if (normalized_dim == input_rank - 1) {
         ttnn::Tensor transpose_input = input_a;
-        bool typecast = input_a.dtype() == DataType::UINT8;
         if (typecast) {
             transpose_input = ttnn::typecast(transpose_input, DataType::BFLOAT16, mem_config);
         }
@@ -159,10 +158,6 @@ Tensor repeat_interleave_native(
     // numerically lossless for these formats. A pure TILE-preserving path works for BFLOAT16/BFLOAT8_B but fails
     // for BFLOAT4_B (tensor_spec TILE constraint) and UINT8 (reshape), so the typecast path is kept for them.
     ttnn::Tensor rm_input = input_a;
-    bool typecast =
-        input_a.dtype() == DataType::BFLOAT8_B ||
-        input_a.dtype() == DataType::BFLOAT4_B ||
-        input_a.dtype() == DataType::UINT8;
     if (typecast) {
         rm_input = ttnn::typecast(rm_input, DataType::BFLOAT16, mem_config);
     }
