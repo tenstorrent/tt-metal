@@ -132,6 +132,17 @@ def test_topk_sub_core_grids(N, C, H, W, dim, k, dtype, sorted, largest, device,
     run_topk_test(N, C, H, W, k, dtype, dim, sorted, largest, device, sub_core_grids, pass_indices_tensor)
 
 
+# A 3x3 grid allows two local cores, so for k <= 32 the final core merges Wt = 2 tiles in one rebuild
+# iteration per row. Float32 makes each row's output transposes record into the replay buffer
+# between those rebuilds.
+@pytest.mark.parametrize("dtype", (ttnn.float32, ttnn.bfloat16), ids=("FLOAT32", "BFLOAT16"))
+@pytest.mark.parametrize("k", (8, 32))
+@pytest.mark.parametrize("H, W", ((64, 1024), (128, 8192)))
+def test_topk_multi_row_single_final_merge(H, W, k, dtype, device):
+    sub_core_grids = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 2))])
+    run_topk_test(1, 1, H, W, k, dtype, 3, True, True, device, sub_core_grids)
+
+
 # W=20 and W=32 also get a whole pad tile appended by the reader.
 @pytest.mark.parametrize("W", [20, 32, 40, 1000])
 @pytest.mark.parametrize("largest", [True, False])
