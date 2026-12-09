@@ -191,3 +191,20 @@ sulphur's 12-07 rows (20.0 s; 12.5-12.7 s) by over 0.5 s.
   at veryfast crf 17 through fasth3-cpu, read them with first.py, add that reading and the one line to rows1586.py, post
   again with `POST=1 bash tt-project/t1586/rows1586.sh splithf2`. Hand off by 02:15 EST: `waiting` on
   `bash tt-project/t1586/probe1586.sh` if the chain still runs.
+
+## State at 01:40 EST (hand-off `waiting` on job d)
+
+- LightX2V job c = blx04 job 372 done (rows in `/home/smarton/fasth3/data/t1586/rows-splitlx.txt`, posted 01:34 EST): as
+  served `dddd` 12.32 s (flicker 0.24 / 0.18); Sol-Attn 1 dense `dsss` 9.74 s (0.30 / 0.31: fails); preset `ddss` 10.52 s
+  (0.31 / 0.29: fails). As served is within 0.5 s of sulphur's 12.5-12.7 s: tree 48f9f6a47a13 not rendered.
+- The 0.24 question is settled by measure: the same as-served frames at x264 veryfast crf 17 read 0.14 / 0.16 (HyperFlow)
+  and 0.15 / 0.15 (LightX2V); rows1586.py now gives that second reading per arm and the why-line (commit b151ecf0a4bc);
+  the HyperFlow ROWS were posted again with both at 01:33 EST. Verdicts are the same on both encodes.
+- Job d (`splitlf`: LightX2V S, A, P with LoFi ring matmuls loaded) is being retried by the chain every 60 s (refused
+  while another FastH3 job runs or waits on blx04). Its ROWS post by themselves.
+- `tt-project/t1586/message-draft.md` is the final chat message with one placeholder line `LOFI_ROWS`.
+- Next step on the wake (probe1586.sh passes when the chain ends or at 02:15 EST): read
+  `/home/smarton/fasth3/data/t1586/rows-splitlf.txt` (patterns dddd, dsss, ddss; LoFi's share of the 2.5 s; 1.05x line;
+  beside the 12-01 record 8.98 s with LoFi against 10.21 s without), put its rows in place of `LOFI_ROWS` (table rows, the
+  stage split, the gap line), write result.json `done` with the message, cells, `no_push`. If job d has not run by
+  02:15 EST: stop the chain by its pid (`tt-project/t1586/chain1586.pid`), say so, and name the LoFi job as a follow-up.
