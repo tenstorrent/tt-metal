@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
@@ -66,8 +67,8 @@ protected:
     }
 
     // Where E0's ring buffer at `path` is, under the same rule as make_context.
-    SlotLocation make_slot_location(std::string_view path) {
-        return SlotLocation{.rank = get_rank(), .router = get_router(), .router_ref = router_ref_, .path = path};
+    SlotLocation make_slot_location(const manifest::RegionPathChannel& channel) {
+        return SlotLocation{.rank = get_rank(), .router = get_router(), .router_ref = router_ref_, .channel = channel};
     }
 
     const RankContext& get_rank() {
@@ -179,19 +180,16 @@ TEST_F(DecodeInterpretTest, TelemetryShowsItsMaskAndPostcodeNamed) {
 }
 
 TEST_F(DecodeInterpretTest, ReceiverSlotsPathStartsAtItsOwnRouter) {
-    const std::string path =
-        manifest::format_channel_region_path({.is_receiver = true, .vc = 0, .channel = 0}) + "/ring_buffer";
-    const json nodes = make_header_path_json(make_write_here_header(), make_slot_location(path));
+    const std::vector<PathNode> nodes = trace_header_path(
+        make_write_here_header(), make_slot_location({.is_receiver = true, .vc = 0, .channel = 0}));
 
-    ASSERT_TRUE(nodes.is_array());
     ASSERT_EQ(nodes.size(), 1u);
-    EXPECT_EQ(nodes[0].at("router"), "M0/C0/E0");
-    EXPECT_EQ(nodes[0].at("vc"), 0);
-    EXPECT_EQ(nodes[0].at("delivers"), true);
-}
-
-TEST_F(DecodeInterpretTest, SlotOutsideAChannelHasNoPath) {
-    EXPECT_TRUE(make_header_path_json(make_write_here_header(), make_slot_location("leftover_l1")).is_null());
+    const Hop* hop = std::get_if<Hop>(&nodes[0]);
+    ASSERT_NE(hop, nullptr);
+    ASSERT_TRUE(hop->router.has_value());
+    EXPECT_EQ(manifest::router_path(*hop->router), "M0/C0/E0");
+    EXPECT_EQ(hop->vc, 0u);
+    EXPECT_TRUE(hop->delivers);
 }
 
 TEST_F(DecodeInterpretTest, HeaderShowsItsRouteAndNoPath) {

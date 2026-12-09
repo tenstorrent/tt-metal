@@ -10,7 +10,7 @@ it's the ring buffer's analysis, written by `analyze_header_slots` in the router
 flowchart LR
     header(["packet header<br/>one slot"]) --> command["make_noc_command_json"]
     header --> route["1D: read_1d_hop_actions<br/>2D: split_2d_route_maps"]
-    route --> path["make_header_path_json"]
+    route --> path["trace_header_path"]
     location(["SlotLocation<br/>router, slot's channel"]) --> path
     geometry(["MeshGeometry"]) --> path
     command --> decoded(["slot's decoded:<br/>command, route"])
@@ -39,7 +39,7 @@ Each ring buffer that capture read in full has an `analysis` on its node: `{ slo
 | Key | What it is |
 | --- | --- |
 | `written` | Whether a packet was ever written to the slot: some byte of its header isn't zero (`is_slot_written`) |
-| `path` | The hops the slot's route takes. Null for a slot never written, or outside a channel |
+| `path` | The nodes the slot's route reaches. Null for a slot never written |
 
 ## The route
 
@@ -49,10 +49,11 @@ reads them in that order, up to and including the first action that doesn't forw
 `{ actions: [...] }`, each action by name.
 
 **2D** (`HybridMeshPacketHeaderT`): a route buffer holding two maps, the Y map with one action byte per row of the
-mesh, then the X map with one per column. Each action byte has a bit per direction (east, west, north, south, z), a
-local delivery bit, and two reserved bits. The route is `{ y, x, dst, mcast }`: both maps' bytes as names, the
-destination chip (for a multicast, the chip the map was built from), and the hops in each direction, or null for a
-unicast.
+mesh, then the X map with one per column. Each action byte has a bit per direction (east, west, north, south, z) and a
+local delivery bit, the enumerators of `Routing2DCodec::ActionBit`, and two reserved bits. The route is
+`{ y, x, dst, mcast }`: both maps' bytes as their set bits by name, such as `["action_east", "action_local_deliver"]`,
+with a reserved bit as its value; the destination chip (for a multicast, the chip the map was built from); and the hops
+in each direction, or null for a unicast.
 
 ## Mesh geometry
 
@@ -77,25 +78,34 @@ two routers of a chip and plane face the same way, so the walk reads the first E
 
 ## The path
 
-A path is a list of nodes. Each node has the index of its parent, so it's a chain in 1D and for a 2D unicast, and a
-tree for a 2D multicast.
+A path is a list of nodes. Each node but the first links to its parent, so it's a chain in 1D and for a 2D unicast,
+and a tree for a 2D multicast. A node is a hop or a stop, written with its `kind`.
+
+A **hop** (`"kind": "hop"`) is where a router reads the route:
 
 | Key | What it is |
 | --- | --- |
-| `chip` | The chip the node is on. Null on a stop that has no chip |
-| `router` | The router whose receiver reads the hop, when it's on this rank |
-| `vc` | That receiver's VC, when decode knows it |
-| `parent` | The node this one came from. Null on the first node |
-| `via` | The direction the parent sent it in |
-| `reads` | 2D only: which map the hop's action byte came from, `y` or `x` |
-| `action` | What the hop reads: a 1D hop action, or a 2D byte as names. Null on a stop |
+| `chip` | The chip the hop is on |
+| `router` | The router whose receiver reads the hop. Null when the chip is another rank's |
+| `vc` | That receiver's VC. Null once the walk has passed a hop with no router |
+| `from` | `{ parent, via }`: the node this one came from, and the direction that node sent it in. Null on the first node |
+| `reads` | 2D only: which map the hop's action byte came from, `y` or `x`. Null in 1D |
+| `action` | What the hop reads: a 1D hop action by name, or a 2D byte as its set bits by name |
 | `delivers` | Whether the action writes to the chip |
-| `end` | Why the branch ends here, or null when it goes on |
+| `end` | `delivered` or `no_action` when the action sends the packet nowhere; null when the branch goes on |
+
+A **stop** (`"kind": "stop"`) is where a branch ends before anything reads it:
+
+| Key | What it is |
+| --- | --- |
+| `chip` | The chip the branch reaches. Null past the edge of a mesh, and past a Z link decode can't follow |
+| `from` | As a hop's. Null on the first node: a sender slot whose link leaves the mesh |
+| `end` | Why the branch ends |
 
 ### The first node
 
-The path starts at the router that reads the slot's route next, found from the slot's channel, which the slot
-location's path names:
+The path starts at the router that reads the slot's route next, found from the slot's channel. Every ring buffer is a
+channel's, and `analyze_header_slots` fails if one isn't:
 
 ```mermaid
 flowchart TD
@@ -156,14 +166,14 @@ a `loops` stop, so a bad route can't walk forever.
 
 | `end` | When |
 | --- | --- |
-| `delivered` | The action delivers to the chip and sends the packet nowhere |
-| `no_action` | The action is empty: a 2D byte with no direction or local bit, or a 1D noop |
+| `delivered` | A hop: the action delivers to the chip and sends the packet nowhere |
+| `no_action` | A hop: the action is empty, a 2D byte with no direction or local bit, or a 1D noop |
 | `off_mesh` | A stop past the edge of a mesh that doesn't wrap that way. It has no chip |
 | `unknown_chip` | A stop past a Z link decode can't follow: the chip's Z router isn't on this rank, or has no peer |
 | `loops` | 2D: a stop at a chip and side the path already reached |
 | `leaves_mesh` | A stop past an intermesh link, whose far side rewrites the map as the packet lands. Its chip is the link's peer |
 
-A stop reads nothing, but the visualizer still draws the arrow toward it.
+Every other `end` is a stop's. A stop reads nothing, but the visualizer still draws the arrow toward it.
 
 ## What the path doesn't model
 
