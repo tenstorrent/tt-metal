@@ -5,7 +5,7 @@
 #include <gtest/gtest.h>
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
