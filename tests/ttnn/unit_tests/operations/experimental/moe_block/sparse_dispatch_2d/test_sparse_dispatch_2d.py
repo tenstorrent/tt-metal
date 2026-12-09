@@ -158,10 +158,7 @@ def _host_us(mesh_device, fn, calls=20):
     indirect=["mesh_device", "device_params"],
 )
 def test_dispatch_sp_traffic_only(mesh_device, width):
-    R, C = tuple(mesh_device.shape)
-    if (R, C) != (8, 4):
-        pytest.skip("a Galaxy 8x4 torus (every chip a neighbour in every direction)")
-    us = {}
+    us, y_ports = {}, None
     for only in (False, True):
         resources = _resources(mesh_device, width, sp_traffic_only=only)
         S, per_chip, model = _inputs(mesh_device, resources, width, seed=7, column_only=True)
@@ -169,9 +166,12 @@ def test_dispatch_sp_traffic_only(mesh_device, width):
         out = ttnn.experimental.moe_block.sparse_dispatch_2d(xbuf, route, resources)
         ttnn.synchronize_device(mesh_device)
         _check(mesh_device, out, model)
-        ports = sum(len(p["links"]) for chip in resources.mesh_plan.values() for p in chip.values())
-        expected = R * C * resources.config.num_links * (2 if only else 4)  # (a torus: every direction has a neighbour)
-        assert ports == expected, (only, ports, expected)
+        plan = [(d, len(p["links"])) for chip in resources.mesh_plan.values() for d, p in chip.items()]
+        ports = sum(n for _, n in plan)
+        if only:
+            assert ports == y_ports, (ports, y_ports)  # the full plan's Y (SP axis) ports
+        else:
+            y_ports = sum(n for d, n in plan if d.startswith("Y"))
         us[only] = _host_us(mesh_device, lambda: ttnn.experimental.moe_block.sparse_dispatch_2d(xbuf, route, resources))
         logger.info(f"SP TRAFFIC ONLY {only}: {us[only]:.1f} us a dispatch (host-timed), {ports} ports on the mesh")
         resources.release()

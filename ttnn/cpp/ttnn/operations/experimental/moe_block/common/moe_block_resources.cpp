@@ -177,6 +177,7 @@ MoEBlockResources::MoEBlockResources(
         config_.check();  // (again: the padding changes plan_tokens, which chunk_splits must divide)
     }
     if (config_.sp_traffic_only) {
+        TT_FATAL(plan_.topo.R > 1, "moe_block: sp_traffic_only needs at least two chips along the SP axis");
         for (auto& [chip, ports] : plan_.chips) {
             ports[static_cast<size_t>(Dir::XPlus)].reset();
             ports[static_cast<size_t>(Dir::XMinus)].reset();
