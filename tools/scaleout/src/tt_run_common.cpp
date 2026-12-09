@@ -30,6 +30,19 @@ bool parse_stop_grace(const char* value, double& grace, const char* source) {
 #ifdef TT_RUN_RANK_HAS_PMIX
 const int kPeerEvent = PMIX_EXTERNAL_ERR_BASE - 4242;  // PMIx event carrying the "tt.peer" payload.
 
+pmix_status_t signal_ranks(int32_t signal, const char* job_namespace) {
+    pmix_proc_t all;
+    if (job_namespace != nullptr) {
+        PMIX_LOAD_PROCID(&all, job_namespace, PMIX_RANK_WILDCARD);
+    }
+    pmix_info_t directive;
+    PMIX_INFO_LOAD(&directive, PMIX_JOB_CTRL_SIGNAL, &signal, PMIX_INT32);
+    const auto rc =
+        PMIx_Job_control(job_namespace ? &all : nullptr, job_namespace ? 1 : 0, &directive, 1, nullptr, nullptr);
+    PMIX_INFO_DESTRUCT(&directive);
+    return rc;
+}
+
 int connect_pmix_tool(const char* tool_namespace, const char* server_uri) {
     pmix_rank_t rank = 0;
     pmix_info_t init[3];
@@ -49,6 +62,19 @@ int connect_pmix_tool(const char* tool_namespace, const char* server_uri) {
 bool is_owned_rendezvous_path(const char* path) {
     struct stat st{};
     return ::lstat(path, &st) == 0 && st.st_uid == ::getuid() && !S_ISLNK(st.st_mode);
+}
+
+std::string read_tool_uri(const std::string& path) {
+    std::string uri;
+    if (FILE* file = is_owned_rendezvous_path(path.c_str()) ? std::fopen(path.c_str(), "r") : nullptr) {
+        char line[1024];
+        if (std::fgets(line, sizeof line, file) != nullptr) {
+            uri = line;
+            uri.erase(uri.find_last_not_of(" \r\n") + 1);
+        }
+        std::fclose(file);
+    }
+    return uri;
 }
 
 // The host, for every line: RUNNER_NAME (a CI runner) when the kernel's name is a generic container one.

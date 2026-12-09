@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import threading
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Callable, Optional
@@ -107,30 +107,26 @@ _UP_LINE = re.compile(r"\[rank (\d+)\] up \(on (\S+), pid \d+\)")
 
 class LauncherGuard:
     def __init__(self):
-        self.input_fd: Optional[int] = None
+        self.input = None
         self._lock = threading.Lock()
         self._process = None
         self._reader = None
 
     def start(self, args: list[str], drain_fd: int, env: dict[str, str], on_report: Callable[[RankReport], None]):
         # The guard drains launcher stderr if tt-run dies. Losing the last reader would stop prterun with SIGPIPE.
-        read_fd, write_fd = os.pipe()
         try:
             self._process = subprocess.Popen(
                 [*args, "--drain-fd", str(drain_fd)],
-                stdin=read_fd,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 start_new_session=True,
                 pass_fds=(drain_fd,),
                 env=env,
             )
         except OSError as e:
-            os.close(write_fd)
             logger.warning(f"[tt-run] could not start the tt-run-guard: {e}")
             return
-        finally:
-            os.close(read_fd)
-        self.input_fd = write_fd
+        self.input = self._process.stdin
         self._reader = threading.Thread(target=self._read_reports, args=(on_report,), daemon=True)
         self._reader.start()
 
@@ -159,27 +155,24 @@ class LauncherGuard:
             self._write((json.dumps(frame) + "\n").encode())
 
     def _write(self, data: bytes):
-        with self._lock:
-            if self.input_fd is not None:
-                try:
-                    os.write(self.input_fd, data)
-                except OSError:
-                    pass  # the guard has exited
+        with self._lock, suppress(OSError):
+            if self.input is not None:
+                self.input.write(data)
+                self.input.flush()
 
     def close_input(self, *, done: bool = False):
         with self._lock:
-            if self.input_fd is not None:
+            if self.input is not None:
                 if done:
-                    try:
-                        os.write(self.input_fd, b"done\n")
-                    except OSError:
-                        pass
-                os.close(self.input_fd)
-                self.input_fd = None
+                    with suppress(OSError):
+                        self.input.write(b"done\n")
+                with suppress(OSError):
+                    self.input.close()
+                self.input = None
 
     def finish(self, timeout: float):
         """Signal normal teardown and drain every report before the caller classifies the job."""
-        if self.input_fd is None:
+        if self.input is None:
             return  # no guard, or it took ownership of a still-running job
         self.close_input(done=True)
         try:

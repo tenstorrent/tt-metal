@@ -287,26 +287,10 @@ void Job::on_peer(const std::string& what) {
     }
 }
 
-void peer_event(
-    size_t,
-    pmix_status_t,
-    const pmix_proc_t*,
-    pmix_info_t info[],
-    size_t ninfo,
-    pmix_info_t*,
-    size_t,
-    pmix_event_notification_cbfunc_fn_t done,
-    void* cbdata) {
-    for (size_t i = 0; i < ninfo; ++i) {
-        if (std::strcmp(info[i].key, "tt.peer") == 0 && info[i].value.type == PMIX_STRING) {
-            const std::string w = info[i].value.data.string;
-            if (w.compare(0, g_job.nspace.size() + 1, g_job.nspace + " ") == 0) {
-                g_job.on_peer(w.substr(g_job.nspace.size() + 1));
-            }
-        }
-    }
-    if (done != nullptr) {
-        done(PMIX_EVENT_ACTION_COMPLETE, nullptr, 0, nullptr, nullptr, cbdata);
+void receive_peer(const char* payload) {
+    const std::string message = payload;
+    if (message.starts_with(g_job.nspace + " ")) {
+        g_job.on_peer(message.substr(g_job.nspace.size() + 1));
     }
 }
 
@@ -347,15 +331,7 @@ void connect_tool(pid_t daemon) {
         }
         ::globfree(&found);
     }
-    std::string uri;
-    if (FILE* f = is_owned_rendezvous_path(file.c_str()) ? std::fopen(file.c_str(), "r") : nullptr) {
-        char line[1024] = {};
-        if (std::fgets(line, sizeof line, f) != nullptr) {
-            uri = line;
-            uri.erase(uri.find_last_not_of(" \r\n") + 1);
-        }
-        std::fclose(f);
-    }
+    const auto uri = read_tool_uri(file);
     g_job.nspace = ns;
     const std::string rank_env = std::getenv("PMIX_RANK") != nullptr ? std::getenv("PMIX_RANK") : "";
     ::unsetenv("PMIX_NAMESPACE");  // a tool, not a second client for the rank
@@ -371,10 +347,8 @@ void connect_tool(pid_t daemon) {
     }
     ::pthread_sigmask(SIG_BLOCK, &forwarded, &previous);
     pmix_status_t rc = uri.empty() ? PMIX_ERR_NOT_FOUND : connect_pmix_tool(tool_ns, uri.c_str());
-    pmix_status_t code = kPeerEvent;
     if (rc == PMIX_SUCCESS) {
-        rc = PMIx_Register_event_handler(&code, 1, nullptr, 0, peer_event, nullptr, nullptr);
-        rc = rc < 0 ? rc : PMIX_SUCCESS;  // the blocking form returns the handler's reference
+        rc = subscribe_rank_events<kPeerPayload, receive_peer>();
         // The daemon is gone when its connection is: the only sign of it in a container, where the parent never
         // changes.
         pmix_status_t lost = PMIX_ERR_LOST_CONNECTION;
@@ -418,8 +392,8 @@ bool tell(const std::string& what, const std::string& report = "") {
     }
     const std::string payload = g_job.nspace + " " + what;
     pmix_info_t info[2];
-    PMIX_INFO_LOAD(&info[0], "tt.peer", payload.c_str(), PMIX_STRING);
-    PMIX_INFO_LOAD(&info[1], "tt.report", report.c_str(), PMIX_STRING);
+    PMIX_INFO_LOAD(&info[0], kPeerPayload, payload.c_str(), PMIX_STRING);
+    PMIX_INFO_LOAD(&info[1], kReportPayload, report.c_str(), PMIX_STRING);
     const auto rc =
         PMIx_Notify_event(kPeerEvent, nullptr, PMIX_RANGE_GLOBAL, info, report.empty() ? 1 : 2, nullptr, nullptr);
     PMIX_INFO_DESTRUCT(&info[0]);
@@ -442,14 +416,8 @@ void stop_job() {
         (g_child > 0 || std::getenv("PMIX_NAMESPACE") == nullptr || PMIx_Init(&me, nullptr, 0) != PMIX_SUCCESS)) {
         return;  // the launcher ends the job
     }
-    pmix_proc_t all;
-    PMIX_LOAD_PROCID(&all, client ? me.nspace : g_job.nspace.c_str(), PMIX_RANK_WILDCARD);
-    int32_t signum = SIGTERM;
-    pmix_info_t directive;
-    PMIX_INFO_LOAD(&directive, PMIX_JOB_CTRL_SIGNAL, &signum, PMIX_INT32);
     g_own_stop = 1;
-    const pmix_status_t rc = PMIx_Job_control(&all, 1, &directive, 1, nullptr, nullptr);
-    PMIX_INFO_DESTRUCT(&directive);
+    const auto rc = signal_ranks(SIGTERM, client ? me.nspace : g_job.nspace.c_str());
     if (rc != PMIX_SUCCESS) {
         g_own_stop = 0;
         std::fprintf(stderr, "[tt-run-rank] rank %s: PMIx_Job_control: %s\n", rank_name(), PMIx_Error_string(rc));

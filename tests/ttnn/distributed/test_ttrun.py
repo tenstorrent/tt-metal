@@ -2329,7 +2329,8 @@ class TestJobOwnership:
         job.proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
         read_fd = None
         if guarded:
-            read_fd, job._guard.input_fd = os.pipe()
+            read_fd, write_fd = os.pipe()
+            job._guard.input = os.fdopen(write_fd, "wb")
         try:
             text = self._logged(lambda: job.__exit__(RuntimeError, RuntimeError("a tt-run bug"), None))
             if guarded:
