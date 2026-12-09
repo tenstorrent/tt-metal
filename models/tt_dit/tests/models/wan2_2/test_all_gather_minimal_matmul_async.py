@@ -1745,8 +1745,21 @@ def test_linear_output_dtype(
             9,
             0,
         ],
+        # Wormhole T3K, a ring of 4 along mesh axis 1 (test_linear's 2x4links1): the fused SiLU-GLU on Wormhole
+        [
+            (2, 4),
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": 90112},
+            ttnn.Topology.Ring,
+            1,
+            4,
+            0,
+            1,
+            4,
+            4,
+            1,
+        ],
     ],
-    ids=["bh4x8links2"],
+    ids=["bh4x8links2", "t3k_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("use_bias", [False, True], ids=["no_bias", "bias"])
@@ -1787,6 +1800,8 @@ def test_linear_swiglu(
     ring device's N-slice holds whole pairs; the op emits silu(gate)*up of width N in one matmul.
     N here is the OUTPUT width (weight width is 2N).
     """
+    if situ_betas is not None and mesh_device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("SiTU-GLU is Blackhole only")
     submesh = _create_cluster_submesh(mesh_device, cluster_axis)
     check_result = run_test_linear(
         submesh,
