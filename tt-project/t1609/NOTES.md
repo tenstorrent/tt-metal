@@ -33,3 +33,12 @@ No device job. CPU only, on f201's host CPUs (nice 19, at most 16 threads), file
 Xd, Xc: device / CPU input of the half; Yd, Yc: device / CPU output; Yf = H_f32(Xd); Yb = H_bf16(Xd).
 input error |Xd-Xc|/|Xc|; total |Yd-Yc|/|Yc|; device's own |Yd-Yf|/|Yc|; given error after the half
 |Yf-Yc|/|Yc|; gain |Yf-Yc|/|Xd-Xc|; bf16's own |Yb-Yf|/|Yc|; own/bf16; the same on the update |Yf-Xd|.
+
+## 02:33 EST: replay1609.py written (compiles); not yet run
+- `replay1609.py` stages: probe, fwd32, halves, fwd16, curve (docstring at its top). Runs on f201 as
+  `nice -n 19 /home/smarton/fasth3-f201/venv/bin/python -I -S replay1609.py <stage> --root /home/smarton/fasth3-f201/t1609
+  --weights /home/smarton/fasth3-f201/models/flash/fl2va_bf16 --threads 16` with `T1609_SITE=<root>/site-ref T1609_SRC=<root>/src`.
+- Still to do: `run1609.sh` (fwd32, halves, fwd16, halves, curve), rewrite `copy1609.sh` phase1 (small files + 12 device
+  tensors in parallel streams, `dev/bNN.done` markers), probe on f201, start with `ttp detach --remote f201`, Quad note,
+  o639 progress, `table1609.py` on blx04 after the results are back.
+- `copyenv1609` (site-packages, then src, to f201) still running at 02:32 EST.
