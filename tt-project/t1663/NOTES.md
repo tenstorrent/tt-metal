@@ -92,7 +92,7 @@ State log (times EST, 2026-12-09). Run 6336 started 11:18.
 - Lane files of mine beyond ledger 8731: bin/box1663.sh, bin/job1663.sh, jobs/1663-*, DONE-ref1663, tmp/box1663.*,
   tmp/hf-ref1663.log, hf-home, models/minimax-h3/.cache (second ledger line added in this run).
 
-## 13:20 EST: compare rows are in (run 6352); stage check is next
+## 13:05 EST: compare rows are in (run 6352); stage check is next
 
 - chain1663 ended `CHAIN1663 DONE jobs=2 cmp_rc=1`: its compare call used `python3 -I` (no torch there). Rerun by hand:
   `harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I t1663/cmp1663.py $D/lxr-fl /home/smarton/fasth3/data/t1542/ref-lxr-fl-s44 > $D/CMP-1663.txt`
@@ -116,9 +116,9 @@ State log (times EST, 2026-12-09). Run 6336 started 11:18.
   2288 rows) put in place of ours before forward 1. v00 PCC in frames 12-42 near 1: the encoder output is the stage.
   Still about 0.74: the device forward is. This is the mirror of the spec's CPU check and needs no 140 GB staging.
 
-## 14:05 EST: stage check started (run 6352): chain1663b, device job 2 (the encoder swap)
+## 13:15 EST: stage check started (run 6352): chain1663b, device job 2 (the encoder swap)
 
-What is known (reference: the authors' code on CPU, fp32, seed 44 only, 243 frames, 1344x768; [task 1542](https://github.com/tenstorrent/tt-metal/tree/ltx-rt)'s folder `/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44`):
+What is known (reference: the authors' code on CPU, fp32, seed 44 only, 243 frames, 1344x768; task #1542's folder `/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44`):
 - Noise equal; x of forward 1 PCC 0.999999. Forward 1's v already differs in the middle (latent frames 12-42: PCC 0.7363),
   the clean prediction 0.4755; forwards 2-4: v 0.7729, 0.7827, 0.7818; final latent 0.5488 (frames 0-3 0.9834, 68-71 0.9958).
 - Encoder output: text rows equal (0.9997-1.0000), picture 2 tokens 0.9765, picture 1 tokens 0.7338. The reference has four
