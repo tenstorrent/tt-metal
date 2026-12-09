@@ -388,9 +388,8 @@ def test_balance_perf(bench, results_file, rows, structure, pooled):
     time_mask(bench, results_file, rows, make, FAMILY_K_CHUNK, pooled, structure=f"balance_{structure}")
 
 
-# Local-window attention with a few global queries: every query block keeps the key blocks within WINDOW_TOKENS of it
-# (in sequence order), and the last GLOBAL_TOKENS queries of the sequence (on the last device) keep every key.
-# LOCAL_ROWS rows per device, LOCAL_HEADS query heads per device, LOCAL_KV_HEADS K / V heads under GQA.
+# Each query block keeps the key blocks within WINDOW_TOKENS of it; with the global queries, the sequence's last
+# GLOBAL_TOKENS queries keep every key.
 LOCAL_ROWS = 16384
 LOCAL_HEADS, LOCAL_KV_HEADS = 8, 2
 WINDOW_TOKENS = 1024
@@ -415,8 +414,6 @@ LOCAL_VARIANTS = {
 
 
 class LocalBench:
-    """Inputs of the local-window shape, uploaded once; K / V both per query head (MHA) and per K / V head (GQA)."""
-
     def __init__(self, rt):
         self.rt = rt
         self.geo = {b: Geometry(LOCAL_ROWS, LOCAL_ROWS * MESH_CONFIG.sp_size, 256, block=b) for b in (64, 128)}

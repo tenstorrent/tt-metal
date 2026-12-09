@@ -34,10 +34,8 @@ struct SparseRingSDPAParams {
     uint32_t block_size = 64;
     // Q blocks per core per pass. nullopt: the largest count whose CBs fit L1.
     std::optional<uint32_t> q_blocks_per_pass = std::nullopt;
-    // Head-group K/V chains: one core per head group reads each live piece of a shard and passes it to the group's
-    // other cores, which then stream every live piece of every shard in every Q pass. Without them each core reads
-    // only the pieces its own resident Q blocks keep, from DRAM: fewer bytes when there are many passes or sparse,
-    // local masks. GQA needs them off.
+    // Head-group K/V chains: one core per head group reads each live piece and forwards it to the group. Off, each
+    // core reads only the pieces its own Q blocks keep, from DRAM. GQA needs them off.
     bool kv_chains = true;
 
     // We need a constructor, because all_gather_struct is not default initializable.

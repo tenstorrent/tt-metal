@@ -1202,8 +1202,7 @@ void sdpa_ring_resident(
         }
     };
     // With load balancing, global_q_start and global_q_end are positions in the core's unit table.
-    // The K/V segment key of resident chunk i: its query head, or (GQA: units in (K/V head, Q block, query head)
-    // order) its K/V head, as the reader groups the streamed pieces.
+    // Must group chunks as the reader groups the streamed pieces: by query head, or with GQA by K/V head.
     constexpr uint32_t gqa_group = get_named_compile_time_arg_val("gqa_group");
     const auto res_head = [&](uint32_t i) -> uint32_t {
         if constexpr (gqa_group > 1) {

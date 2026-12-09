@@ -87,10 +87,7 @@ FORCE_INLINE GlobalQIndex decompose_global_q_index(uint32_t idx, uint32_t num_q_
     };
 }
 
-/**
- * Decompose a linear global Q index in GQA order, (batch, K/V head, q_chunk, query head of the group): the `group`
- * query heads of a K/V head are innermost, so consecutive indices share K/V. No remap.
- */
+// GQA order (batch, K/V head, q_chunk, query head of the group): consecutive indices share K/V. No remap.
 FORCE_INLINE GlobalQIndex
 decompose_global_q_index_gqa(uint32_t idx, uint32_t num_q_chunks, uint32_t NQH, uint32_t group) {
     const uint32_t per_b = NQH * num_q_chunks;

@@ -492,8 +492,7 @@ class Case:
         """pooled=False omits pooled K / V (kept blocks only). dense_floor=True (with want_ref="slice") also computes
         the exact dense reference on the slice. counts: the block_counts input ([S * nb_pad]), also used by the
         pooling and the reference. logical_n_tensor: the op's runtime length input (holding geo.logical_n);
-        host_logical_n: the logical_n argument instead of geo.logical_n (a placeholder with the tensor). op_kwargs:
-        further op arguments (e.g. kv_chains)."""
+        host_logical_n: the logical_n argument instead of geo.logical_n (a placeholder with the tensor)."""
         rt, geo = self.rt, self.geo
         tq = self._upload(q, self.seq_dims, dtype=self.q_dtype)
         tk, tv = (self._upload(x, self.seq_dims, dtype=self.dtype) for x in (k, v))
@@ -735,8 +734,7 @@ def test_kept_partial_blocks(runtime, geom, pooled):
     _check(f"kept partial {_mode(pooled)} {geom}", r, _density(mask, geo, case.S, live), dense_min=None, ref_min=0.999)
 
 
-# Many K pieces per shard (more than 64: more than two words of piece bits), few heads per device to keep the torch
-# side small.
+# More than 64 K pieces per shard: more than two words of piece bits.
 MANY_PIECES = {
     "r8192k64": Geometry(8192, 8192 * MESH_CONFIG.sp_size, 64),  # 128 pieces
     "r16384k64": Geometry(16384, 16384 * MESH_CONFIG.sp_size - 1000, 64),  # 256 pieces, a short last shard
@@ -747,8 +745,6 @@ MANY_PIECES = {
 @pytest.mark.parametrize("pooled", [False, True], ids=["kept_only", "pooled"])
 @pytest.mark.parametrize("geom", ["r1024k256", "r1184k256"])
 def test_kv_chains(runtime, geom, pooled, kv_chains):
-    """With and without head-group K/V chains (without: each core reads its own Q blocks' kept pieces); the two runs
-    compute the same pieces in the same order."""
     geo = GEOMETRIES[geom]
     case = Case(runtime, geo)
     mask = make_mask(geo, case.S, case.H, density=0.2, seed=30)
@@ -764,7 +760,6 @@ def test_kv_chains(runtime, geom, pooled, kv_chains):
     ids=["r8192k64-chains", "r8192k64-no_chains", "r16384k64-no_chains"],
 )
 def test_many_pieces(runtime, geom, kv_chains, heads):
-    """Up to 256 K pieces per shard, kept blocks only, a windowed (band) mask plus random blocks."""
     geo = MANY_PIECES[geom]
     case = Case(runtime, geo, heads_per_device=heads)
     mask = make_mask(geo, case.S, case.H, density=0.02, band=4, seed=32)
@@ -772,7 +767,7 @@ def test_many_pieces(runtime, geom, kv_chains, heads):
     _check(f"pieces {geom} chains {kv_chains}", r, _density(mask, geo, case.S), dense_min=None, ref_min=0.999)
 
 
-# 128-token blocks (and Q chunks): aligned, and shards ending in a partial block with a logical_n tail.
+# r1184ln_off: shards end in a partial block, with a logical_n tail.
 BLOCK128 = {
     "r1024k256": Geometry(1024, 1024 * MESH_CONFIG.sp_size, 256, block=128),
     "r1024k512": Geometry(1024, 1024 * MESH_CONFIG.sp_size, 512, block=128),
@@ -791,14 +786,12 @@ def test_block_size_128(runtime, geom, pooled):
 
 
 def test_block_size_128_keep_all(runtime):
-    """Every block kept with 128-token blocks: dense attention."""
     case = Case(runtime, BLOCK128["r1024k256"])
     mask = make_mask(case.geo, case.S, case.H, density=KEEP_ALL)
     r = case.run(*case.inputs(34), mask)
     _check("block 128 keepall", r, _density(mask, case.geo, case.S), dense_min=0.9995, ref_min=0.9995)
 
 
-# GQA (kv_chains=False, kept blocks only): query head h uses K / V head h // group; 8 query heads per device.
 @pytest.mark.parametrize("block", [64, 128])
 @pytest.mark.parametrize("group", [2, 4])
 @pytest.mark.parametrize("geom", ["r1024k256", "r1184ln_off"])
@@ -811,7 +804,6 @@ def test_gqa(runtime, geom, group, block):
 
 
 def test_gqa_passes(runtime):
-    """GQA with each core's Q blocks split into two passes."""
     geo = Geometry(2048, 2048 * MESH_CONFIG.sp_size, 256)  # at least two Q blocks on every core
     case = Case(runtime, geo, heads_per_device=8, kv_heads_per_device=2)
     mask = make_mask(case.geo, case.S, case.H, density=0.2, seed=36)

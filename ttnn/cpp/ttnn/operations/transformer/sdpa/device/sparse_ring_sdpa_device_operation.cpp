@@ -274,8 +274,7 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
         N_global);
 
     // MHA, or GQA without K/V chains: a K/V chain must stream one piece schedule on every member, and GQA / shared-K
-    // chains span query heads whose masks differ. Without chains a core streams each kept piece of a K/V head once for
-    // the query heads of its group it holds. One K head would take the shared-K chain.
+    // chains span query heads whose masks differ. One K head would take the shared-K chain.
     TT_FATAL(NKH == NVH, "SparseRingSDPA: K and V must have the same number of heads, got {} and {}", NKH, NVH);
     if (NQH != NKH) {
         TT_FATAL(
