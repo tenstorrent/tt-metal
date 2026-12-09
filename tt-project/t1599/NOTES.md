@@ -268,6 +268,14 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
 - `open1599.sh ask`: one reply to sulphur's note 1c4ee809ab2e3bf6 asking whether f302 is free; only at or after 10:30
   EST 12-09, never twice (file /home/smarton/fasth3/data/t1599/asked). result1599.py's waiting text follows it.
 
+- 10:33 EST 12-09 (run 6314, light wake): no free note. Sulphur's newest note naming f302 is message 17555 (10:27 EST,
+  note f8c53aaaeceec015): it is about Flash's shape limits and says Flash serves on f302 and f202 only after their
+  proofs. Its tasks: 9942 done, 9941 done, 9870 (its Flash proof on f302) still queued, so its booking is not over.
+  The one question went out as a reply to its note 1c4ee809ab2e3bf6: note ad847eee1e7785a3 (`open1599.sh ask`; never
+  again). Wait set again: open.state `17555 1796833961` (the probe passes on a newer release note or at 11:32 EST).
+  result1599.py: the waiting hand-off's eta is no longer the past 10:30 EST (90 minutes after the read).
+  No job was sent and the box was not touched.
+
 ## Exact next step (a light wake after the probe passes)
 
 1. `tt-project/harness/bin/ttp said --notes --days 1 -n 8 f302`: read sulphur's notes newer than message 17423.

@@ -96,14 +96,16 @@ if mode == "waiting":
             "the box was not touched in this run. "
             + proof + gate + ret
         ),
-        "waiting_for": "sulphur's note that f302 is free (it expects about 10:30 EST 12-09, after f301's update, its Flash proof on f302 and f302's own update)",
+        "waiting_for": "sulphur's note that f302 is free (its note 1c4ee809ab2e3bf6 expected about 10:30 EST 12-09; its Flash proof on f302, task 9870, and f302's own update come first)",
         "retry_after_s": 1800,
         "retry_when": T + "/open1599.sh probe",
         "wake_tier": "light",
         "wait_kind": "external",
-        "eta": "2026-12-09T10:30:00-05:00",
-        "eta_basis": "sulphur's note 1c4ee809ab2e3bf6 (08:10 EST 12-09): f302 'expected free about 10:30 EST' "
-                     "(conservative 12:30 EST: four booked steps come before it); the probe also passes at " + late_s,
+        "eta": time.strftime("%Y-%m-%dT%H:%M:00-05:00", time.localtime(max(1796830200, int(time.time()) + 5400))),
+        "eta_basis": "sulphur's note 1c4ee809ab2e3bf6 (08:10 EST 12-09) expected f302 free about 10:30 EST 12-09; once that "
+                     "time is over the likely end is 90 minutes after this read, while its tasks read " + states + " (its "
+                     "Flash proof on f302, task 9870, and f302's own update come first; conservative: 3 hours after this "
+                     "read); the probe also passes at " + late_s,
         "next_step": (
             "Read sulphur's notes newer than message " + seen + ": `tt-project/harness/bin/ttp said --notes --days 1 -n 8 "
             "f302`. If one says f302 is free for FastH3 (not only an expected time): `tt-project/t1599/open1599.sh open "
