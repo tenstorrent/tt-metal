@@ -1,0 +1,120 @@
+---
+# Merge Gate ttnn-smoke-tests on the card SKUs: tt-nn-validation-smoke against
+# tsan-build's packages, as GitHub's smoke.yaml installs them.
+jobs:
+  - id: ttnn-smoke-p150b-tsan
+    name: TT-NN smoke p150b (TSan)
+    checkout: false
+    description: "Run the Merge Gate ttnn validation smoke test on one p150b with the TSan packages"
+    # The test step's 5m plus a few minutes for the rest of the job. Image
+    # pull and package restore happen before this clock starts.
+    timeout: 10m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image
+          image: ci-build
+        accelerator:
+          type: p150b
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '8'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+    packages:
+      artifacts:
+        - from-job: tsan-build
+          name: packages-ubuntu-24.04-amd64-TSan-x86_64-linux-clang-20-libstdcpp
+          install: [tt-metalium, tt-metalium-validation, tt-nn, tt-nn-validation]
+    # GitHub uploads the gtest XML; gtest names it after the binary.
+    artifacts:
+      publish:
+        - name: ttnn-smoke-p150b-tsan-test-report
+          path: test-reports/tt-nn-validation-smoke.xml
+          content-type: application/junit+xml
+          when: always
+    env:
+      TT_METAL_CACHE: /tmp/tt-metal-cache
+      TSAN_OPTIONS: color=always
+      UBSAN_OPTIONS: "color=always:print_stacktrace=1:halt_on_error=1"
+      GTEST_COLOR: 'yes'
+      TT_METAL_WATCHER_TEST_MODE: '1'
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /usr/libexec/tt-metalium
+      LSAN_OPTIONS: "suppressions=/usr/share/tt-metalium/lsan.supp"
+    steps:
+      - id: smoke
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 5m
+        shell:
+          run:
+            - mkdir -p "$TT_METAL_CACHE" test-reports
+            - >-
+              tt-nn-validation-smoke
+              --gtest_output=xml:test-reports/
+  - id: ttnn-smoke-n300-tsan
+    name: TT-NN smoke n300 (TSan)
+    checkout: false
+    description: "Run the Merge Gate ttnn validation smoke test on one n300 with the TSan packages"
+    # The test step's 15m plus a few minutes for the rest of the job. Image
+    # pull and package restore happen before this clock starts.
+    timeout: 20m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image
+          image: ci-build
+        accelerator:
+          type: n300
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '8'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+    packages:
+      artifacts:
+        - from-job: tsan-build
+          name: packages-ubuntu-24.04-amd64-TSan-x86_64-linux-clang-20-libstdcpp
+          install: [tt-metalium, tt-metalium-validation, tt-nn, tt-nn-validation]
+    # GitHub uploads the gtest XML; gtest names it after the binary.
+    artifacts:
+      publish:
+        - name: ttnn-smoke-n300-tsan-test-report
+          path: test-reports/tt-nn-validation-smoke.xml
+          content-type: application/junit+xml
+          when: always
+    env:
+      TT_METAL_CACHE: /tmp/tt-metal-cache
+      TSAN_OPTIONS: color=always
+      UBSAN_OPTIONS: "color=always:print_stacktrace=1:halt_on_error=1"
+      GTEST_COLOR: 'yes'
+      TT_METAL_WATCHER_TEST_MODE: '1'
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /usr/libexec/tt-metalium
+      LSAN_OPTIONS: "suppressions=/usr/share/tt-metalium/lsan.supp"
+    steps:
+      - id: smoke
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - mkdir -p "$TT_METAL_CACHE" test-reports
+            - >-
+              tt-nn-validation-smoke
+              --gtest_output=xml:test-reports/
