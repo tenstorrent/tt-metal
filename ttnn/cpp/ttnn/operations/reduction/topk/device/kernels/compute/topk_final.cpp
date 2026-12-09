@@ -81,6 +81,9 @@ void kernel_main() {
     // init pack, compute and unpack
     compute_kernel_hw_startup(input_dfb_index, values_dfb_index);
     copy_init(input_dfb_index);
+#ifndef ARCH_WORMHOLE
+    ckernel::topk_tile_init<fused_keys>();
+#endif
     constexpr auto tie_order = ckernel::topk_tie_order_from_global_direction(largest);
 
     DataflowBuffer input_dfb(input_dfb_index);
@@ -107,8 +110,10 @@ void kernel_main() {
         // fabricated ~1e38 values in every ht>=1 row).
         reconfig_data_format_srca(input_dfb_index);
         copy_init(input_dfb_index);
+#ifdef ARCH_WORMHOLE
         // The previous row's UInt32 index transpose overwrites topk's cached replay windows.
         ckernel::topk_tile_init<fused_keys>();
+#endif
         pack_reconfig_data_format(input_transposed_dfb_index);
         // Copy all received value tiles from local cores to transposed staging buffer
         for (std::uint32_t wt = 0; wt < Wt; wt++) {
