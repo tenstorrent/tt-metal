@@ -71,3 +71,65 @@
     expected to hide min(read, multicast) of each window.
   - Prediction for the `no_xfer+no_math` ablation (operand path, 152.7 µs): L1 alone → ~85 µs (−67 µs read time,
     multicast still serial); L1 + L2 → toward max(read 43, multicast) per call.
+- What was done (all in the reader kernel + host plan; one dispatch, no CB size change, no SUPPORTED change):
+  1. **Staggered operand-line senders** (`SENDER_PLACEMENT = "Staggered"`, `McastFixedSenderConfig(placement=
+     Staggered)`): line g's sender is core g % line_len, a diagonal, so the 10 W-line senders no longer share logical
+     column 0's NoC0 link. Kernels unchanged (they only ask "am I my line's sender"). `Uniform` restores the old map.
+  2. **Streamed family first** (`w_first` CT arg): when A is resident (CALL/STEP) and W streams, the reader handles
+     the W window before the A credit-only re-push. The A CB holds exactly the slab set, so A-first held W(i+1)'s
+     read behind the matmul of item i (reader and matmul in lockstep: local work ≈ operand path + matmul).
+  3. **Bank-column W addressing**: when Nt % NUM_DRAM_BANKS == 0, W column n stays on one bank. Its NoC base is
+     computed once per window and stepped per k-row (step measured as get_noc_addr(banks) − get_noc_addr(0)).
+     This removes the per-tile divide and two table loads: the read was issue-bound (~69 cycles per 1088 B page).
+     Any other Nt keeps the TensorAccessor page path.
+  4. **Async multicast** (`ASYNC_MCAST = True`): `send<SourceL1Guard::CallerManaged>` with a writes-flushed wait
+     before the next send (and before the reads when the family's CB holds a single window); write barrier at
+     kernel end.
+  5. **Multicast rounds** knob (`MCAST_ROUND_TILES`, read trid ring of 2, a window sent in rounds): parked at 0 =
+     one round per window, since rounds measured slower (below).
+  6. Ablations `no_mcast` / `no_dram` (`TT_MRS_ABLATE`) split the operand path into its read and multicast halves.
+- Measured (eval/ccl_perf harness, flagged-shape Linear G=4 stand-in, 5 experiments; ablations CCL_PERF_QUICK=1,
+  fastest chip; raw JSON in perf/r2/):
+
+  | Variant | full fastest / slowest | operand path (no_xfer+no_math) | local work (no_xfer) |
+  |---|---|---|---|
+  | Phase 0 / R1 baseline | 242.7 / 263.7 | 152.7 | 222.6 |
+  | + staggered senders | 221.0 / 225.3 | 105.8 | 179.5 |
+  | + async mcast, rounds = 1 | — | 108.8 | — |
+  | + bank-column W addressing | 217.9 / 222.2 | 92.8 | 164.7 |
+  | + streamed family first (final) | **212.6 / 217.2** | 94.1 | **110.5** |
+
+  Final: fastest 212.6 µs = 3.44× SOL 61.8 µs (−30.1 µs vs base; measured − SOL = 150.8 µs), slowest 263.7 → 217.2.
+  `eval.ccl_perf compare`: win. Not dispatch-bound.
+  - Calculator vs device (W read alone): estimate for staggered senders 43.2 µs (44.3 with the real 3-bank page
+    map). Measured `no_xfer+no_math+no_mcast`: 84.6 µs (page path), then 76.2 µs (bank-column), against a 9.2 µs
+    scaffolding floor (`no_xfer+no_math+no_read`). The kernel loses ~25 µs that the schedule model does not show.
+    The calculator got the ranking right (Uniform → Staggered: est. −67, measured −47 on the operand path).
+  - Multicast alone (`no_dram`): 35.1 µs. Read + multicast ≈ operand path, so they still do not overlap.
+    Async multicast is neutral on its own (94.1 vs 95.2 µs operand path, 110.5 vs 110.6 local work): it is
+    correct and live, but reads and multicast seem to share NoC0 links, so nothing overlaps yet.
+  - Rounds (trid ring, per-round handshake): rt 96 / 48 / 24 → operand path 120.7 / 124.0 / 132.6 µs (vs 111.8 at
+    one round). Even with multicast off, rounds read slower (94.6 vs 84.6). The per-round handshake and the trid
+    path cost more than the overlap saves, so the knob is parked at 0.
+  - Stateful one-packet W reads (column-major, set_state once per column): 99.5 / 81.9 µs, worse, because they
+    hit one bank at a time. Reverted to row-major.
+  - Guard set (base → final, fastest / slowest): 640×3072×7168 HiFi3 Linear 379.7 → 262.3 / 388.9 → 270.8;
+    MiMo 2048×2048×4096 sd −2 Linear 390.7 → 342.8 / 438.1 → 353.1; STREAM 2560×8448×7168 Linear 2556.5 → 1849.3 /
+    2588.7 → 1956.5 µs. All wins.
+- Bottleneck now: the full op (212.6) is **transport-bound**. Local work is 110.5 µs, transport alone
+  (`no_math,no_read`) is 173.0 µs, so full − transport-only ≈ 40 µs is first-piece latency plus coupling. That
+  is Refinement 3's scope.
+- Accuracy achieved: unchanged datapath (no compute change); unit suite 115/115 incl. the precision baseline
+  (PCC ≥ 0.99999, relative RMS 0.0030–0.0051 as in Refinement 1); golden slice bit-checked by the harness.
+- Golden test progress: targeted slice 160/160 passing (every cell of 640×2048×7168, MiMo 2048×2048×4096 bf8b-W,
+  640×1536 Ring); test_regression 6/6 (deterministic). Full suite is the harness's run.
+- Issues encountered: the planner's W-read estimate (53 µs) used "first 10 cores row by row", not the real
+  sender cells (logical column 0, 110 µs). Rounds and stateful reads measured slower and were not kept as defaults.
+- Tests added: none (existing unit + golden coverage exercises every new path; the bank-column path runs on every
+  Nt % 8 == 0 case, the page path on the others).
+- Next levers (findings, not queue items): (a) the read is still ~1.7× its schedule estimate. Spread it over more
+  cores, either rotating per-window senders (window w read by core (g + w) % line_len, reads of w+1 in flight
+  under the multicast of w; D_stream 3) or splitting the issue across NCRISC / BRISC. (b) Put the multicast on the
+  other NoC from the reads, so the async-multicast overlap can happen. (c) The L1-ledger surplus: A is read twice
+  per chip when the halves cut columns (+2.6 MB). Not done here, because the full op is now transport-bound and
+  further local-work cuts only reach it through first-piece latency.

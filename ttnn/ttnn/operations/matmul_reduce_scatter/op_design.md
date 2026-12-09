@@ -384,3 +384,16 @@ None beyond `feature_spec.py`'s `INVALID = []`. The infeasible cells (2-device r
 | 6 | 10 | 32 | 0 | 53 000 | no | 34 816 |
 
 Phase 0 builds on rank 1: the streamed operand rides **NoC0** (split NoC is 22% worse). The barrier spacing knob `batch` is 16 tiles with 20 line senders and 32 with 10 (ranks 1 and 6). 20 senders = 10 W-lines per half = `M_ON_Y` (10 core columns split the piece cols). The orientation is decided by whole tiles per core first: the perf-focus piece 20×14 is 6 tiles per core under `M_ON_X` against 8 under `M_ON_Y`, a 25% compute difference, which outweighs the W read (53.0 vs 39.5 µs, both under the ~98 µs op). So the perf-focus case runs `M_ON_X` with 10 W senders and batch 32. `M_ON_Y` is the tie-break. The remaining shortlist rows are the lamps for the orientation and batch knobs. The multicast and fabric legs are refused by `estimate.py` (L1-to-L1, fabric). They are ranked by the opgraph above and by the transport benches cited in Dataflow Strategy.
+
+## Refinement 2 — operand-path knobs (host: matmul_reduce_scatter_program_descriptor.py)
+
+| Knob | Default | Meaning |
+|---|---|---|
+| `SENDER_PLACEMENT` | `Staggered` | operand-line sender = core g % line_len of line g (diagonal); `Uniform` = first core of every line |
+| `w_first` (derived) | A resident ∧ W streamed | the reader serves the streamed family before the resident family's credit-only re-push |
+| bank-column W path (derived) | Nt % NUM_DRAM_BANKS == 0 | per-window column NoC bases, per-row byte step; otherwise TensorAccessor page reads |
+| `ASYNC_MCAST` | `True` | caller-managed multicast source guard (flush before the next send / before a single-slot re-read) |
+| `MCAST_ROUND_TILES` | `0` (one round per window) | window sent in rounds with a read trid ring; measured slower on the flagged shape, parked |
+
+All are pinnable per case via `_PLAN_OVERRIDES` (`sender_placement`, `async_mcast`, `round_tiles`). Data-movement
+budget (DRAM crossings per tensor) is unchanged; no CB was added or resized (l1_ledger.md unchanged).

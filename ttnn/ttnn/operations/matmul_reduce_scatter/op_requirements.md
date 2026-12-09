@@ -76,7 +76,7 @@ board (any `EXCLUSIONS` entry carries a structural reason), the four bf8b-activa
 here pass, golden + acceptance + precision baseline green, `verify_supported` loud categories 0, and the stand-in's
 fastest chip does not regress.
 
-### [ ] Refinement 2 — Speed up the operand DRAM → multicast path (flagged shape)
+### [x] Refinement 2 — Speed up the operand DRAM → multicast path (flagged shape)
 
 **Type**: perf
 
@@ -104,6 +104,16 @@ row is the serial window schedule, which the model does not see — fix the sche
 **Done when**: the stand-in's fastest chip improves by a measured device-ns win (`eval.ccl_perf compare`, report
 measured / SOL and measured − SOL), the `no_xfer + no_math` ablation shows the operand path moving toward its 40 µs
 DRAM term, the slowest chip does not regress, no regression across the guard set, golden green.
+
+**Outcome**: stand-in fastest 242.7 → **212.6 µs** (3.44× SOL 61.8, measured − SOL 150.8), slowest 263.7 → 217.2;
+operand path (`no_xfer+no_math`) 152.7 → 94.1 µs; local work (`no_xfer`) 222.6 → 110.5 µs; guard set all wins
+(640×3072 HiFi3 379.7 → 262.3, MiMo 2048² sd −2 390.7 → 342.8, STREAM 2560×8448 2556 → 1849). Levers kept:
+staggered senders (diagonal; W read off one NoC0 column), streamed family before the resident credit push (broke
+the reader/matmul lockstep), bank-column W addressing (the read was issue-bound), async multicast (neutral, kept
+live); multicast rounds parked at 0 (measured slower). Bottleneck now: transport (alone 173 µs > local 110.5).
+The read alone is still 76 µs against a 44 µs estimate, and read and multicast do not overlap (shared NoC0).
+Next: rotating per-window senders or a split NCRISC/BRISC issue, the multicast on the other NoC, and reading A once
+per chip. Not done here because the op is transport-bound (Refinement 3).
 
 ### [ ] Refinement 3 — Speed up the fabric transport and its overlap (flagged shape)
 
