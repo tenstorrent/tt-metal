@@ -917,3 +917,26 @@ still pixels); the whole-frame read beside it stays inside the dense spread. The
 keyframe, 15 s first + last, 10 s first + last, 10 s text, 5 s text) render byte-identical. Cost: one more 15 s trace,
 26.0 MB a device; the first 15 s text call of a process takes 49.85 s. Please keep your off keys on Flash text
 requests until task 1525 has its swim rows. [Authored by AI]"
+
+## Run 5912, verdict at 20:35 EST 12-08: cell floor-15s-text NOT pushed (done)
+
+- chain1526c ended 18:45 EST: `chain fail=0`, `BYTES TOTAL: 11 of 11 SAME` on the exact head f56c19aae289. ON
+  26.269 / 26.121 / 26.093 s at 109568, OFF 28.110 / 27.942 / 27.992 s at 111616.
+- VBench (18 of 18 through fasth3-score on yyz2-c31u02): table in `tt-project/t1526/VERDICT-1526.txt` (root commit
+  3943e3225f8e; script `scratch/verdict1526.py`). subject_consistency, ON - OFF of the three-seed means: mo -0.0079
+  against a dense spread of 0.0005, sc1 -0.0060 against 0.0010: both beyond 3 times the spread. mo imaging_quality
+  -0.0018 against 0.0014 (within 3 times); sc1 background -0.0005 against 0.0168 (tolerated). The rest holds.
+- By the rule's MISS BEYOND THE SPREAD line and the coordinator's item 6: nothing pushed; the six pairs (OFF left, ON
+  right) and the per-seed table go to the user in the hand-off message. No note to sulphur, no gap row, no nits commit.
+- blx04 hold of 20:16 EST: no job of this task was queued or running (chain ended 18:45 EST); note `HELD: none`.
+- Machine changes: 8160 undone and closed (t1488 folder removed at 20:23 EST after its ten text records were copied
+  to `/home/smarton/fasth3/data/t1526/post/t1488-records/`; no open task read it). 8240 edited: the t1526 folder
+  stays for the user's read of the pairs, ends 2026-12-15 12:26 EST with auto-undo.
+- ltx-rt moved to 891bd27dc747 (6 commits past c7a9095bf2e8, among them tt_metal kernel_prewarm and
+  models/tt_dit/utils/cache.py).
+
+Next step, only on the user's go (a follow-up task, not this one): rebase `tt-project/worktrees/t1526-land` onto
+the tip, `fasth3-build --tree <head>`, CPU tests of test_flash_minimax_h3.py, `ttp checks --target origin/ltx-rt`,
+ponytail lane on the new head, one blx04 block `ron` with the byte compare against
+`/home/smarton/fasth3/data/t1526/out` (chain1526c.sh / bytes1526c.py), `ttp push`, `ttp note "landed: ..."`, the
+sulphur note (draft above, VBench row from the verdict file), then `scratch/nits-f56c19aae289.patch`.
