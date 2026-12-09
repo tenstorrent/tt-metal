@@ -1431,6 +1431,23 @@ void MeshDeviceImpl::validate_sub_device_manager_tracker() const {
     }
 }
 
+void MeshDeviceImpl::validate_sub_device_manager_switch_nolock(std::string_view action) const {
+    TT_FATAL(!command_list_builder_active_, "Cannot {} while a CommandListBuilder is active", action);
+    validate_sub_device_manager_tracker();
+}
+
+void MeshDeviceImpl::validate_no_work_since_drain_nolock(SubDeviceManagerId outgoing, std::string_view caller) const {
+    TT_FATAL(
+        get_active_sub_device_manager_id() == outgoing &&
+            std::none_of(
+                mesh_command_queues_.begin(),
+                mesh_command_queues_.end(),
+                [](const auto& command_queue) { return command_queue->has_held_workloads_nolock(); }),
+        "MeshDevice {}: work was enqueued or the sub-device manager changed while {} was freeing held workloads",
+        id(),
+        caller);
+}
+
 SubDeviceManagerId MeshDeviceImpl::acquire_command_list_builder() {
     auto lock = lock_api();
     TT_FATAL(!command_list_builder_active_, "Only one CommandListBuilder may exist for a MeshDevice");
@@ -1476,8 +1493,7 @@ void MeshDeviceImpl::remove_sub_device_manager(SubDeviceManagerId sub_device_man
 }
 void MeshDeviceImpl::load_sub_device_manager(SubDeviceManagerId sub_device_manager_id) {
     std::unique_lock<std::mutex> lock(api_mutex_);
-    TT_FATAL(!command_list_builder_active_, "Cannot load a sub-device manager while a CommandListBuilder is active");
-    validate_sub_device_manager_tracker();
+    validate_sub_device_manager_switch_nolock("load a sub-device manager");
     // Sub-device managers aren't supported with manual Fast Dispatch: the session's L1 preflight can't see
     // buffers under a non-default manager, and loading one inside a session left terminate_fast_dispatch
     // hanging on a Blackhole Galaxy. Loads need the Fast Dispatch flag, which a session sets, so refuse here.
@@ -1485,7 +1501,8 @@ void MeshDeviceImpl::load_sub_device_manager(SubDeviceManagerId sub_device_manag
         !::tt::tt_metal::experimental::DispatchContext::get().is_fast_dispatch_session_active(),
         "Sub-device managers are not supported with manual Fast Dispatch: a session opened with "
         "DispatchContext::initialize_fast_dispatch is active.");
-    if (sub_device_manager_id != get_active_sub_device_manager_id() &&
+    const SubDeviceManagerId outgoing = get_active_sub_device_manager_id();
+    if (sub_device_manager_id != outgoing &&
         sub_device_manager_tracker_->find_sub_device_manager(sub_device_manager_id) != nullptr) {
         ReleasedWorkloads released;
         drain_held_workloads_nolock(released);
@@ -1495,21 +1512,25 @@ void MeshDeviceImpl::load_sub_device_manager(SubDeviceManagerId sub_device_manag
             lock.unlock();
             released.clear();
             lock.lock();
+            validate_sub_device_manager_switch_nolock("load a sub-device manager");
+            validate_no_work_since_drain_nolock(outgoing, "load_sub_device_manager");
         }
     }
     sub_device_manager_tracker_->load_sub_device_manager(sub_device_manager_id);
 }
 void MeshDeviceImpl::clear_loaded_sub_device_manager() {
     std::unique_lock<std::mutex> lock(api_mutex_);
-    TT_FATAL(!command_list_builder_active_, "Cannot clear the sub-device manager while a CommandListBuilder is active");
-    validate_sub_device_manager_tracker();
-    if (get_active_sub_device_manager_id() != get_default_sub_device_manager_id()) {
+    validate_sub_device_manager_switch_nolock("clear the sub-device manager");
+    const SubDeviceManagerId outgoing = get_active_sub_device_manager_id();
+    if (outgoing != get_default_sub_device_manager_id()) {
         ReleasedWorkloads released;
         drain_held_workloads_nolock(released);
         if (!released.empty()) {
             lock.unlock();
             released.clear();
             lock.lock();
+            validate_sub_device_manager_switch_nolock("clear the sub-device manager");
+            validate_no_work_since_drain_nolock(outgoing, "clear_loaded_sub_device_manager");
         }
     }
     sub_device_manager_tracker_->clear_loaded_sub_device_manager();

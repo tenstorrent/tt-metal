@@ -16,6 +16,7 @@
 #include <ostream>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -209,6 +210,12 @@ private:
     // workloads, runs a cross-host barrier on active ranks if the mesh spans hosts, and detaches held workloads into
     // `released` (to be destroyed after releasing the API lock).
     void drain_held_workloads_nolock(ReleasedWorkloads& released);
+    // With the API lock held: the CommandListBuilder and tracker preconditions shared by loading and clearing a
+    // sub-device manager. `action` completes "Cannot {action} while a CommandListBuilder is active".
+    void validate_sub_device_manager_switch_nolock(std::string_view action) const;
+    // With the API lock re-taken after destroying drained workloads: TT_FATALs if the active manager is no longer
+    // `outgoing` or any command queue holds a workload again. Never drains, so divergent ranks can't deadlock.
+    void validate_no_work_since_drain_nolock(SubDeviceManagerId outgoing, std::string_view caller) const;
 
     // Owns the real-time profiler subsystem (per-device sockets, receiver thread, Tracy
     // handler). Constructed by init_realtime_profiler_socket() and torn down in close_impl()
