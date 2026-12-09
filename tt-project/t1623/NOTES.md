@@ -105,3 +105,47 @@ subject_consistency / background_consistency / imaging_quality, seeds 42, 43, 45
 - fp32 attention: 0.9676 / 0.9786 / 0.7857;  0.9754 / 0.9829 / 0.7897;  0.9707 / 0.9785 / 0.7920  (means 0.9713 / 0.9800 / 0.7891)
 Not worse than dense on the means (largest single drop: subject seed 42, -0.0020).
 Left for the wake: only Step B's read (steps 1-3 and 5 of "Next step"); step 4 (VBench) is done.
+
+## Step B read (run 6143, 03:50 EST 12-09): MISS, no Step B camera clips
+- blx04 broker job 419 ended 03:45 EST, exit 0. Census: every matmul-family call with a config already has fp32
+  accumulation on (664 on, 0 off; `ff_fp32 True, wrapped 12, absent []`), so "attention + feed-forward fp32" is the
+  attention-alone arm. Inputs bit-equal to the base arm (`same-input.txt`).
+- Forward-0 video velocity error 9.60 % (base) -> 6.25 % (audio 6.13 -> 6.23 %); block 00 2.14 -> 1.45 %, block 20
+  3.14 -> 2.35 %, block 30 20.74 -> 13.58 %, block 38 39.24 -> 31.52 %. Pass line 4.13 % not met (`ffB-vs-base.md`).
+- `FIRST:` note written. Pairs copied to `/home/smarton/fasth3/private/flash-camera/t1623/` (`ROWS` note 03:58 EST).
+
+## Coordinator update of 03:45 EST: Step C (per-op read of the attention half)
+- One device job (<= 600 s, preemptable, never 1200): dump input and output of each op inside the attention half
+  (to_qkv, rotary step, ring SDPA, to_out) for blocks 0 and 24, forward 0, seed 42, base arm. Then a CPU replay (not on
+  blx04's CPUs: f201 host CPUs or yyz2-c31u02, nice 19, <= 24 threads) of each op with the authors' code in float32
+  and bf16 on the device's own input; per op: error the device adds, error bf16 adds, ratio. Name the op(s).
+- Stop: no op holds >= half of the half's extra error over bf16, or the only closing setting costs > 1 s a 10 s clip
+  -> hand off table + Step A pairs + the choice as a proposal. Else: list settings with seconds, run an existing
+  per-op switch in one more job (forward-0 error + camera clips 42/43/45 vs base arm, seconds), hand off, no landing.
+
+## Step C design (run 6143, 04:02 EST; nothing written yet)
+- Ops: (a) norm1 + fused (1+scale), shift [gather of rows at HiFi2]; (b) to_qkv; (c) per-head RMS norm of Q,K + RoPE;
+  (d) ring SDPA; (e) to_out + fused gate*x + residual.
+- Device job: `drive_ops1623.py` = copy of `drive_blocks1623.py` with extra wrappers in `_hook_inner`:
+  `block.norm1.forward` input (X), `block.attn.forward` kwarg `addcmul_gate`, `block.attn.to_qkv.forward` outputs
+  (q, k, v; read sp_dim=2, tp_dim=3 -> (pad_to, 7168)), `block.attn.norm_q/norm_k.forward` outputs (per device
+  [1,14,N,128]; read sp_dim=2, tp_dim=1), `block.attn.to_out.forward` input (att). Generic grab that records shapes
+  (no (pad_to, 5376) assert). `T1577_INSIDE=0,24`, base-arm label `flashorefpops`, out
+  `/home/smarton/fasth3/data/t1623/dev/flashorefpops/blocks/`. `run1623c.sh`, `chain1623c.sh` (state file under
+  `/home/smarton/fasth3/data/t1623/`, not in the tree).
+- Device weight layout: Q,K channels permuted inside each head by `rope_channel_permutation(128, rotary_dim)`;
+  q_dev[:, h*128+j] = q_ref[:, h*128+perm[j]]; V not permuted; TP concat gives canonical head order.
+- Replay `ops1623.py` (functions copied from `t1609/replay1609.py`, which cannot be imported: argparse + dispatch at
+  module level). Telescoping at the half's output: T_k = authors' float32 chain from op k+1 on the device's output
+  of op k; device error of op k = T_k - T_{k-1}; bf16 error of op k = float32 downstream of bf16 op k on the device's
+  input - T_{k-1}; relative to the float32 half's output norm, per row group; SDPA on a query-row subset with all
+  keys.
+- f201: `/home/smarton/fasth3-f201/t1609/` has site-ref, src, dev (X and ares of blocks 0, 24 ...), cpu, f32, venv at
+  `/home/smarton/fasth3-f201/venv`, weights `/home/smarton/fasth3-f201/models/flash/fl2va_bf16`. Task 1609's last wake
+  runs clean1609.sh (removes site-ref, src, dev, cpu, f32) -> hardlink copy into `/home/smarton/fasth3-f201/t1623/`
+  first, with a ledger entry. Link blx04 -> f201: 0.5-1.6 MB/s a stream, streams add up.
+
+## Next step (exact)
+1. ssh f201: `cp -al` of t1609/{site-ref,src,dev,cpu,cmp1577.py} and f32/{block-in.pt,blocks.json} into t1623/; ledger.
+2. Write drive_ops1623.py, run1623c.sh, chain1623c.sh; check mode; device-lint; launch detached.
+3. Write ops1623.py + transfer script; run on f201; table; stop-condition check; hand-off.
