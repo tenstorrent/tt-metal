@@ -268,7 +268,10 @@ FORCE_INLINE void general_dims_writer(const OutArgs& out_args, const IdxArgs& id
     const uint32_t root_y = get_arg_val<uint32_t>(writer_general_rt::ROOT_Y);
     OutputTileCursor o;
     o.init(ot_start, writer_general_common::OUT_TILE_ROWS);
-    const uint32_t idx_addr = get_common_arg_val<uint32_t>(writer_common::IDX_ADDR);  // the indices output
+    uint32_t idx_addr = 0;  // the indices output (its common slot exists only with indices)
+    if constexpr (with_indices) {
+        idx_addr = get_common_arg_val<uint32_t>(writer_general_common::IDX_ADDR);
+    }
     constexpr bool grouped = cores_per_row > 1;
     // Perf 1, the value-only selection's writer twin (value_direct, PLACE_COL_TO_COL only): compute zeroed every lane
     // of the unit tile but column 0, which already sits at its output place, so the page is stored / sent as it is (no

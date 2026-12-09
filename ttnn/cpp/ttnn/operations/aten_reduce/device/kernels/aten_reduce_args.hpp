@@ -144,12 +144,12 @@ enum : uint32_t {
     COUNT  // the primary output's TensorAccessorArgs, then the indices output's (the primary's when none)
 };
 }  // namespace writer_ct
-// Common args: the primary output (values; argmax / argmin: indices), the indices output (the primary's when there
-// are no indices), then the variant's tail.
+// Common args: the primary output (values; argmax / argmin: indices), then the variant's tail.
 namespace writer_common {
-enum : uint32_t { OUT_ADDR, IDX_ADDR, COUNT };
+enum : uint32_t { OUT_ADDR, COUNT };
 }  // namespace writer_common
-// Common tail, general dims: the output-tile geometry (the Python's per-core slots 8..13, the same on every core).
+// Common tail, general dims: the output-tile geometry (the Python's per-core slots 8..13, the same on every core),
+// then the indices output (the Python's slot 14), emitted only when the op has an indices output.
 namespace writer_general_common {
 enum : uint32_t {
     OUT_TILE_ROWS = writer_common::COUNT,
@@ -158,6 +158,7 @@ enum : uint32_t {
     OUT_W,
     HAS_UNIT_ROWS,
     HAS_UNIT_COLS,
+    IDX_ADDR,  // with an indices output only
     COUNT
 };
 }  // namespace writer_general_common
