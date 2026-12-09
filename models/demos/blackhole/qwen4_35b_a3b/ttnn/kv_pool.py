@@ -8,7 +8,7 @@ Why a module of its own: every op that would create, zero or read the pool in on
 Bytes 0x7F / 0xFF are never produced here (zero is 0x00, the ones column 0x38).
 
 ``READY`` is False per side until that side's writers exist: a chain that would run bf16 writers into an FP8 pool corrupts it silently, so ``check_ready`` refuses the construction.  ``decode`` is True since P2 M2 (the W1 row writer
-``kv_row_writer_q.cpp`` over THE quantizer ``kv_quant.h``: CPU-exhaustive, ttsim-exact, audited with no blocking finding, SILICON NOT YET RUN: window gates G1-G3 of ``p2/m2w1`` must pass before this line says otherwise); ``prefill`` stays False until W2 ``kv_quant_rows`` and the history reader R1 exist (M3).  Tests flip a side explicitly.
+``kv_row_writer_q.cpp`` over THE quantizer ``kv_quant.h``: CPU-exhaustive, ttsim-exact, audited with no blocking finding; silicon: W1 window v2 PASS, 2026-12-09, one chip, one attempt: G1 bytes, G2 all 65,536 patterns, G3 race 2 x 200 steps, G4, see ``p2/P2_W1_RESULT.md``.  Caveat V2-3 of that result: G3's ability to SEE the stale-K-tile residue fault is shown on a CPU fake only, so a G3 PASS means no fault seen by an instrument whose sensitivity is not established on silicon); ``prefill`` stays False until W2 ``kv_quant_rows`` and the history reader R1 exist (M3).  Tests flip a side explicitly.
 The bf16 path of every caller is untouched (bit for bit as before).
 """
 
@@ -131,8 +131,8 @@ def read_bytes(dev, t) -> np.ndarray:
 #   * ``nan_flag_reset`` zeroes ALL 32 lanes of this device's tensor: it is a GLOBAL reset.  A per-request reset on a running server would drop the unread flag of every other live lane, so the adapter must either read all lanes,
 #     accumulate per request id on the host, and reset in one blocking section with no decode step in flight, or use a per-lane reset that does not exist yet (one 64 B zero page via ``slice_write`` as ``write_rows``).
 #   * the writer of an idle / parked lane and of every non-owner device's lane carries dummy input: the adapter reads ACTIVE lanes (``kv_rows.PagedRows.active``) on OWNER devices only (``nan_flag_read`` returns every device).
-#   * scope: only a NaN that REACHES the writer is counted.  V passes through untouched; K goes through the key cores, which in ttsim turn a NaN input into finite saturated bytes (0x7E / 0xFE, flag 0): a K-side NaN may be a silent
-#     corruption this guard does not see (silicon unmeasured: window gate G6).
+#   * scope: only a NaN that REACHES the writer is counted.  V passes through untouched; K goes through the key cores, which in ttsim turn a NaN input into finite saturated bytes (0x7E / 0xFE, flag 0): a K-side NaN is a silent
+#     corruption this guard does not see (W1 window v2, gate G6 on silicon: V-side NaN flagged as above; K-side NaN on a K-split lane: flag count 0, no 0x7F byte, 3 saturated bytes 0x7E / 0xFE in the row; the flag is a V-side guard only).
 NAN_FLAG_LANES, NAN_FLAG_WORDS = 32, 16
 
 

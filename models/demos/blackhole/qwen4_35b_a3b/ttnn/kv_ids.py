@@ -10,7 +10,8 @@ at an all-zero page (reads).  ``own`` = the per-device 0/1 owner flags (``prefil
 
                  owner devices                                                   non-owner devices
   W2 write  ``rm.rows(user, p0 + arange(t))``, the padded tail rows [t, tp) -> page 0   rows of page 0 (SCRATCH): ``i % 128`` (repeats across pages of 128 are harmless: page 0 is never read as KV by an owner pair)
-  R1 read   ``rm.read_rows(user, arange(lk))`` (unmapped -> the ZERO row)               rows of page 1 (ZERO): ``i % 128`` (never written by anything, all bytes 0x00 = e4m3 0.0, finite)
+  R1 read   ``rm.read_rows(user, arange(lk))`` (unmapped -> the ZERO row)               rows of page 1 (ZERO): ``i % 128`` (never written by anything; V / K bytes 0x00 = e4m3 0.0, and on a FRESH K-split pool the ones
+                                                                                          columns are 0x38 (``kv_pool.create`` zeroes only ``zero_rows``; every byte is 0 after a ``reset``); always FINITE)
 
 ``check_*`` re-derive the invariants (spec v2 s1 (i)-(iv)) from the ids alone; ``write_ids`` / ``read_ids`` run them, so a wrong id never reaches an upload.
 """
@@ -52,8 +53,10 @@ def page_of(ids) -> np.ndarray:
     return np.asarray(ids, dtype=np.int64) // PAGE
 
 
-def write_ids(rm, own, user: int, p0: int, t: int, tp: int, n_rows: int | None = None) -> list[np.ndarray]:
-    """W2 ids per device, each uint32 [tp]: rows [0, t) of the chunk are real (positions p0 .. p0 + t - 1), rows [t, tp) are the pad of the SDPA / tile chunk.  ``rm.rows`` is strict: an unmapped page raises."""
+def write_ids(rm, own, user: int, p0: int, t: int, tp: int, n_rows: int) -> list[np.ndarray]:
+    """W2 ids per device, each uint32 [tp]: rows [0, t) of the chunk are real (positions p0 .. p0 + t - 1), rows [t, tp) are the pad of the SDPA / tile chunk.  ``rm.rows`` is strict: an unmapped page raises.
+    ``n_rows`` (the pool's row count) is REQUIRED: the kernels have no bounds guard, an id >= rows would silently read / write another buffer (audit F-5).
+    """
     flags = _flags(own)
     if not 0 < t <= tp:
         raise ValueError(f"chunk of {t} real rows padded to {tp}")
@@ -64,8 +67,8 @@ def write_ids(rm, own, user: int, p0: int, t: int, tp: int, n_rows: int | None =
     return ids
 
 
-def read_ids(rm, own, user: int, lk: int, n_rows: int | None = None) -> list[np.ndarray]:
-    """R1 ids per device, each uint32 [lk]: owner devices ``rm.read_rows`` (positions past the mapped pages read the ZERO row), non-owner devices the zero page."""
+def read_ids(rm, own, user: int, lk: int, n_rows: int) -> list[np.ndarray]:
+    """R1 ids per device, each uint32 [lk]: owner devices ``rm.read_rows`` (positions past the mapped pages read the ZERO row), non-owner devices the zero page.  ``n_rows`` (the pool's row count) is REQUIRED (see ``write_ids``)."""
     flags = _flags(own)
     if lk <= 0:
         raise ValueError(f"history of {lk} rows")

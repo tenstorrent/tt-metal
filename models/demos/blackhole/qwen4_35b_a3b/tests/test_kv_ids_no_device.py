@@ -98,13 +98,13 @@ def battery(m):
         rm = pair_rm(3 + pair)
         for own in (OWN[pair], [1, 0], [1, 1]):
             for user, p0, t, tp in CHUNKS:
-                ids = m.write_ids(rm, own, user, p0, t, tp)
+                ids = m.write_ids(rm, own, user, p0, t, tp, n_rows=rm.pool.n_pages * PAGE)
                 assert len(ids) == len(own)
                 for v, o in zip(ids, own):
                     assert v.dtype == np.uint32 and v.shape == (tp,)
                     assert np.array_equal(v.astype(np.int64), expected_write(rm, user, p0, t, tp, bool(o)))
             for user, lk in [(0, 4224), (1, 4224), (2, 512), (3, 1024), (2, 4096), (0, 128)]:
-                ids = m.read_ids(rm, own, user, lk)
+                ids = m.read_ids(rm, own, user, lk, n_rows=rm.pool.n_pages * PAGE)
                 for v, o in zip(ids, own):
                     assert v.dtype == np.uint32 and v.shape == (lk,)
                     assert np.array_equal(v.astype(np.int64), expected_read(rm, user, lk, bool(o)))
@@ -113,31 +113,40 @@ def battery(m):
     huge = SimpleNamespace(rows=lambda u, pos: np.asarray(pos) + 2**32, pool=SimpleNamespace(reserved=1, lanes=1))
     for bad, match in (
         (
-            lambda: m.write_ids(rm, OWN[0], 3, 0, 256, 256),
+            lambda: m.write_ids(rm, OWN[0], 3, 0, 256, 256, n_rows=rm.pool.n_pages * PAGE),
             "unmapped page",
         ),  # user 3 holds one page: rows past it are unmapped
-        (lambda: m.write_ids(rm, OWN[0], 0, 0, 300, 256), "padded to 256"),  # t > tp
-        (lambda: m.write_ids(rm, OWN[0], 0, 0, 0, 32), "padded to 32"),
-        (lambda: m.write_ids(rm, [], 0, 0, 1, 32), "no devices"),
+        (lambda: m.write_ids(rm, OWN[0], 0, 0, 300, 256, n_rows=rm.pool.n_pages * PAGE), "padded to 256"),  # t > tp
+        (lambda: m.write_ids(rm, OWN[0], 0, 0, 0, 32, n_rows=rm.pool.n_pages * PAGE), "padded to 32"),
+        (lambda: m.write_ids(rm, [], 0, 0, 1, 32, n_rows=rm.pool.n_pages * PAGE), "no devices"),
         (
             lambda: m.write_ids(rm, OWN[0], 0, 0, 4096, 4096, n_rows=top),
             "pool rows",
         ),  # pool smaller than the largest id
         (lambda: m.read_ids(rm, OWN[0], 0, 4224, n_rows=PAGE * 4), "pool rows"),
-        (lambda: m.read_ids(rm, OWN[0], 0, 0), "history of 0"),
+        (lambda: m.read_ids(rm, OWN[0], 0, 0, n_rows=rm.pool.n_pages * PAGE), "history of 0"),
         (
-            lambda: m.write_ids(huge, [1], 0, 0, 4, 32),
+            lambda: m.write_ids(huge, [1], 0, 0, 4, 32, n_rows=2**40),
             "outside uint32",
         ),  # an id above 2^32 - 1 is never silently wrapped
     ):
         must_raise(bad, match)
     # a read past the table of a lane (padded history tail) is the ZERO row, never an error
-    v = m.read_ids(rm, OWN[0], 3, 1024)[0].astype(np.int64)
+    v = m.read_ids(rm, OWN[0], 3, 1024, n_rows=rm.pool.n_pages * PAGE)[0].astype(np.int64)
     assert (v[PAGE:] == ZERO * PAGE + PAGE - 1).all() and (pages(v[:PAGE]) == rm.pool.table[3, 0]).all()
 
 
 def test_the_builders_match_an_independent_derivation():
     battery(ki)
+
+
+def test_n_rows_is_required_by_both_builders(expect_error):
+    """audit F-5: the kernels have no bounds guard, so a caller cannot skip the pool-row check by omitting it."""
+    rm = pair_rm(5)
+    with expect_error(TypeError, "n_rows"):
+        ki.write_ids(rm, OWN[0], 0, 0, 32, 32)
+    with expect_error(TypeError, "n_rows"):
+        ki.read_ids(rm, OWN[0], 0, 128)
 
 
 def test_the_ids_agree_with_the_l1_model_of_the_pool_ops():
@@ -147,11 +156,11 @@ def test_the_ids_agree_with_the_l1_model_of_the_pool_ops():
 
     rm = pair_rm(21)
     for user, p0, t, tp in CHUNKS:
-        w = ki.write_ids(rm, OWN[0], user, p0, t, tp)
+        w = ki.write_ids(rm, OWN[0], user, p0, t, tp, n_rows=rm.pool.n_pages * PAGE)
         assert np.array_equal(w[0][:t].astype(np.int64), kq.chunk_row_ids(rm, user, p0, t, owner=True))
         assert np.array_equal(w[2][:t].astype(np.int64), kq.chunk_row_ids(rm, user, p0, t, owner=False))
     for user, lk in [(0, 4224), (2, 512), (3, 1024), (1, 128)]:
-        r = ki.read_ids(rm, OWN[0], user, lk)
+        r = ki.read_ids(rm, OWN[0], user, lk, n_rows=rm.pool.n_pages * PAGE)
         assert np.array_equal(r[0].astype(np.int64), kq.history_row_ids(rm, user, lk, owner=True))
         assert np.array_equal(r[2].astype(np.int64), kq.history_row_ids(rm, user, lk, owner=False))
 
@@ -160,7 +169,7 @@ def test_owner_ids_are_the_page_table_rows_with_a_scrambled_pool():
     rm = pair_rm(11)
     assert not np.array_equal(np.diff(rm.pool.table[0, :8]), np.ones(7))  # the shuffle really permuted the pages
     for user, p0, t, tp in CHUNKS:
-        own = ki.write_ids(rm, OWN[0], user, p0, t, tp)[0].astype(np.int64)
+        own = ki.write_ids(rm, OWN[0], user, p0, t, tp, n_rows=rm.pool.n_pages * PAGE)[0].astype(np.int64)
         assert np.array_equal(own[:t], rm.rows(user, p0 + np.arange(t)))
         assert (pages(own[t:]) == SCRATCH).all()
         assert (pages(own[:t]) >= rm.pool.reserved).all()
@@ -170,8 +179,8 @@ def test_non_owner_devices_never_reach_a_data_page():
     for pair in (0, 1):
         rm = pair_rm(20 + pair)
         for user, p0, t, tp in CHUNKS:
-            w = ki.write_ids(rm, OWN[pair], user, p0, t, tp)
-            r = ki.read_ids(rm, OWN[pair], user, tp)
+            w = ki.write_ids(rm, OWN[pair], user, p0, t, tp, n_rows=rm.pool.n_pages * PAGE)
+            r = ki.read_ids(rm, OWN[pair], user, tp, n_rows=rm.pool.n_pages * PAGE)
             for d, o in enumerate(OWN[pair]):
                 if not o:
                     assert (pages(w[d]) == SCRATCH).all()
@@ -184,7 +193,7 @@ def test_the_two_pairs_get_opposite_owners_from_the_same_pool_pair():
     rms = [pair_rm(40), pair_rm(41)]
     assert not np.array_equal(rms[0].pool.table, rms[1].pool.table)  # pair-local page ids differ per pair
     for pair in (0, 1):
-        w = ki.write_ids(rms[pair], OWN[pair], 1, 0, 1000, 1024)
+        w = ki.write_ids(rms[pair], OWN[pair], 1, 0, 1000, 1024, n_rows=rms[pair].pool.n_pages * PAGE)
         assert np.array_equal(w[2 * pair].astype(np.int64)[:1000], rms[pair].rows(1, np.arange(1000)))
         assert (pages(w[2 * (1 - pair)]) == SCRATCH).all()
 
@@ -192,7 +201,8 @@ def test_the_two_pairs_get_opposite_owners_from_the_same_pool_pair():
 def test_ids_of_two_users_on_a_pair_never_overlap(expect_error):
     rm = pair_rm(7)
     byuser = {
-        u: (ki.write_ids(rm, OWN[0], u, 0, t, -(-t // 32) * 32)[0], t) for u, t in enumerate((4224, 4097, 300, 128))
+        u: (ki.write_ids(rm, OWN[0], u, 0, t, -(-t // 32) * 32, n_rows=rm.pool.n_pages * PAGE)[0], t)
+        for u, t in enumerate((4224, 4097, 300, 128))
     }
     ki.check_users_disjoint(byuser, OWN[0], 0)
     clash = dict(byuser)
@@ -218,7 +228,7 @@ def test_one_million_rows_are_exact_in_uint32_and_past_2_20():
 def test_the_invariant_checks_fail_for_corrupted_ids(expect_error):
     rm = pair_rm(9)
     user, p0, t, tp = 0, 4096, 128, 256
-    good = ki.write_ids(rm, OWN[0], user, p0, t, tp)
+    good = ki.write_ids(rm, OWN[0], user, p0, t, tp, n_rows=rm.pool.n_pages * PAGE)
 
     def bad_write(dev, new, dtype=np.uint32):
         ids = [v.copy() for v in good]
@@ -238,7 +248,7 @@ def test_the_invariant_checks_fail_for_corrupted_ids(expect_error):
     for name, ids in cases.items():
         with expect_error(ValueError, "row ids"):
             ki.check_write_ids(ids, OWN[0], rm, user, p0, t, tp)
-    r_good = ki.read_ids(rm, OWN[0], 0, 512)
+    r_good = ki.read_ids(rm, OWN[0], 0, 512, n_rows=rm.pool.n_pages * PAGE)
     r_bad_page0 = [r_good[0], r_good[1], ki.scratch_rows(512).astype(np.uint32), r_good[3]]
     with expect_error(ValueError, "non-owner"):
         ki.check_read_ids(r_bad_page0, OWN[0], rm, 0, 512)

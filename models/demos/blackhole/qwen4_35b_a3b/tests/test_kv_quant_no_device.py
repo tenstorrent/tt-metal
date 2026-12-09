@@ -450,6 +450,27 @@ def test_history_gather_returns_the_written_rows_and_the_zero_row_past_the_mappi
     assert (kq.history_row_ids(rm, 0, 512, owner=True)[:300] != non[:300]).all()  # and never the owner's rows
 
 
+def test_a_non_owner_gather_returns_the_bytes_of_the_zero_page_and_they_are_finite_on_a_ksplit_pool():
+    """Audit F-4: page 1 is NOT all zero in a fresh K-split pool (``kv_pool.create`` writes the ones 0x38 on every row except ``zero_rows`` = ``[rm.zero]``); the non-owner rule stands because the bytes are FINITE and deterministic."""
+    pool, rm = _pair(40, tokens=(300, 0, 0, 0))
+    base = np.zeros((pool.n_pages * PAGE, kq.KSPLIT_COLS), np.uint8)
+    base[:, kq.V_COLS : kq.V_COLS + kq.ONES_COLS] = kq.ONES_CODE
+    base[rm.zero] = 0
+    non = kq.history_row_ids(rm, 0, 512, owner=False)
+    got = kq.gather_rows(base, non)
+    assert (got == base[non]).all() and (non // PAGE == ZERO).all()
+    k0 = kq.V_COLS + kq.ONES_COLS
+    assert (
+        (got[:, : kq.V_COLS] == 0).all()
+        and (got[:, k0 : k0 + kq.K_COLS] == 0).all()
+        and (got[:, k0 + kq.K_COLS :] == 0).all()
+    )
+    ones = got[:, kq.V_COLS : k0]
+    assert set(np.unique(ones).tolist()) == {0, kq.ONES_CODE}  # 0x38 on a fresh pool's page 1, 0 only on the dummy row
+    assert not (got == 0).all(), "the K-split page-1 rows are not all zero bytes"
+    assert np.isfinite(kq.dequant_codes(got)).all()
+
+
 def test_scatter_refuses_a_duplicate_destination_outside_the_scratch_page():
     pool, rm = _pair(40, tokens=(300, 0, 0, 0))
     base = _bytes_pool(pool)
