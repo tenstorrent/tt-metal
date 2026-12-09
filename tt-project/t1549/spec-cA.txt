@@ -1,0 +1,7 @@
+ID=t1549-cA
+TASK=t1549
+CONFIG=t1549-O
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1549
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1549/tt-project/t1549/run1549.sh O 570 warm,ref:off:2,ref:default:2,o:off:2,o:default:2,hf:off:1,hf:default:1,m10:off:4,m10:default:4,em:off:1,em:default:1,m10:off:1:b,m10:default:1:b,ref:off:1:b,ref:default:1:b -

@@ -48,7 +48,7 @@
 - Next: tree copy of the head under `data/t1549/`, `tt-project/t1549/{drive_t1549.py,run1549.sh,chain1549.sh,blx04-submit.sh}`,
   check + collect on CPU, device-lint, submit job A through the chain under `ttp detach`, then rows with `fasth3-cpu`.
 
-## State 19:50 EST 12-08 (run 5882): job A launched
+## State 19:41 EST 12-08 (run 5882): job A launched
 
 - Drivers in `tt-project/t1549/`: `drive_t1549.py` (decode only, no render), `run1549.sh`, `chain1549.sh`,
   `blx04-submit.sh` (the template, names only). Tree copy of the code commit 8e3d4329a8e5:
@@ -68,3 +68,45 @@
   both ways; if that does not fit, L2's static part is reported as not read and nothing lands.
 - 10 s estimate from the 4 s numbers: +0.34 to +0.40 s, over L3(c)'s +0.25 s, so the landing rests on L3(b)
   (per request: HiFi4 on all but first + last jobs).
+
+## State 19:47 EST 12-08 (run 5882, hand-off `waiting` after the 8th compaction)
+
+- Job A = blx04 broker job 282 (chain `cA`, detached as `chain1549`, rc file
+  `tt-project/state/runs/5882/chain1549.rc`), submitted 19:40 EST 12-08, 600 s, preemptable. It was 4th in
+  the broker's line at 19:42 EST. Nothing read yet: no rows, no seconds, no verdict on L1, L2 or L3.
+- The chain's state files (`tt-project/t1549/cA.*`, `spec-cA.txt`) are chain_job's own records, in the task folder.
+- Not known yet: whether the driver's four load asserts pass on the device (a fail exits 6 and uses one of the 2 jobs).
+
+### Next steps, in order
+1. Job A ended: read `/home/smarton/fasth3/data/t1549/out/O/arms.jsonl` and `setup.jsonl`.
+   - L1 bytes: `ref-off` crc 02a7562c, `ref-default` d1e73dfa, `o-off` e9df60f2, `o-default` 68f6c408
+     (task 1546's bytes on f0920c13c067; the pipeline file changed since, so a different `off` crc is the head's
+     own control, not a miss by itself: then the rows decide).
+   - L3(b): `programs_added` must be 0 on every arm after `warm` (and on the `:b` arms); the `warm` record gives
+     the seconds of the served, the HiFi4 and the repeated warm-up.
+   - L3(a): `m10-off` and `m10-default`, 4 decodes each, drop the first, profile totals of the other three;
+     served + added = HiFi4; device or host part from the profile, or say not known (`device_synced`).
+   - Step 3: `hf-*` (HyperFlow on base H3, task 1419's rows) and `em-*` (ErosMax v1t, task 1482's rows).
+2. Rows from the kept `.yuv` clips through `tt-project/harness/bin/fasth3-cpu` with task 1546's scripts
+   (`tt-project/t1546/post1546.py`, `post1546b.py`, `map1546.py`): text, leaves, sharpness, luma per latent and
+   model; difference videos; pairs served left, HiFi4 right. No VBench, nothing scores on blx04.
+3. Job B (second and last job) for L2's static-camera Mystic clip: no saved latent of one exists
+   (task 1418's `mys-ex4st-*` clips have no latents). Design: new files, never an edit of job A's files while
+   job A may run: `drive_t1549b.py` (job A's driver plus a `render:<case>:<seed>` token), `run1549b.sh`
+   (`DRIVER=$D/drive_t1549b.py`), `chain1549b.sh` (`RUN=run1549b.sh`).
+   Render under the same O load: case `ex4st` of `/home/smarton/fasth3/data/t1418/cases.json` (static camera
+   prompt), start picture `/home/smarton/fasth3/data/t1418/frames/ex4-first.png`, seed 44, 4 s (107 frames),
+   1344x768, task 1513's arm E: 8 forwards (`num_inference_steps=9`), one pass, Euler through
+   `h3_sampler.use(pipeline, h3_sampler.EULER)` (`T1549_SAMPLER=$P/t1418/h3_sampler.py`, run1549.sh line 87),
+   request keys `MINIMAX_H3_PROMPT_REUSE=0`, `MINIMAX_H3_PROMPT_KEYFRAMES=0`, `H3_SOL_DENSE_JOB=1`,
+   call `pipeline(prompt, seed=44, on_event=..., num_inference_steps=9, num_frames=107, height=768, width=1344,
+   image=<PIL RGB>)`. Capture the rows by wrapping `pipeline._decode_video` (as `tt-project/t1513/drive_t1513.py`
+   does), save them as `ROOT/st-s44.latent.npy`, then arms `st:off:2,st:default:2` from them (check whether the
+   rows carry the keyframe's 1008 rows: `num_condition_video_rows`). Plan: `render:ex4st:44,st:off:2,st:default:2`.
+   Still to read: `pipeline.video_shift` (task 1513 sets `float(c["shift"] or shift0)`).
+   If job B cannot run: L2's static part is reported as not read, and nothing lands.
+4. Step 4 (why HiFi4 is about 0.2 grey levels darker), step 5 (authors' decode beside served and HiFi4).
+5. Step 6: L1, L2, L3 hold: `ttp checks --target origin/ltx-rt`, `ttp push` of the one code commit
+   8e3d4329a8e59a992f540a006d961d7af454c960 from a `-land` branch, the `landed:` note, the note to sulphur.
+   A line misses: no landing, the proposal with rows, seconds and pairs.
+6. `ttp obligation progress o569` before 21:40 EST 12-08; `ttp obligation receipt o569` once checked.
