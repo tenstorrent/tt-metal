@@ -324,3 +324,16 @@ Checks on 2b2e9aef9905 running (state/runs/6130/checks.out). Next: `ttp push --d
   takes), hand off `done` without `no_push`; the review lands e6b750851e27; the post-landing steps go in a follow-up.
   The notes stay on branch `ttp/t1626-continue-h3-vae-decoder-attention-only-h` (and a copy of NOTES.md in
   `/home/smarton/fasth3/data/t1626/NOTES.md`).
+
+## Landed (04:45 EST 12-09)
+
+- (Times in the section above run about 3 min fast: the missing-entry note went out at about 04:41 EST.)
+- The coordinator's update of 04:42 EST allowed the landing. `ttp push --detach` from `ttp/t1626-land`: its 4 checks
+  passed on yyz2-c31u02, pushed 2b2e9aef9905..e6b750851e27 to ltx-rt (marker
+  `tt-project/state/pushes/t1626-20261209-094228-819589.json`). `git ls-remote origin ltx-rt` = e6b750851e27156b6c89be39e656ac9ce9fbc54c.
+- Done after it: the `landed:` note; gap row `fasth3-gap-row vae-decode 0.07 e6b750851e27 1626` (root commit
+  784cc5afb5f8; the table's clip is a start-picture clip that this landing does not change, so the row keeps task
+  1592's 0.07 s; stream jobs go from 0.18 s to about 0.08 s saved); the note to sulphur (queued, id 50f6a577d820b3a3);
+  `ttp obligation receipt o569`.
+- Nothing is left. The land worktree `worktrees/t1626-land` is removed; this branch holds notes and drivers only
+  (hand-off with `no_push`).
