@@ -39,6 +39,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
+#include "aten_typecast_args.hpp"
 #include "aten_typecast_elements.hpp"
 #include "aten_typecast_lm_elements.hpp"
 
@@ -195,12 +196,12 @@ ALWI void convert(
 }
 
 void kernel_main() {
-    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t recipe_id = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(aten_typecast::compute_ct::CB_INPUT);
+    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(aten_typecast::compute_ct::CB_OUTPUT);
+    constexpr uint32_t recipe_id = get_compile_time_arg_val(aten_typecast::compute_ct::RECIPE);
 
-    const uint32_t num_blocks = get_arg_val<uint32_t>(0);
-    const uint32_t block_tiles = get_arg_val<uint32_t>(1);
+    const uint32_t num_blocks = get_arg_val<uint32_t>(aten_typecast::compute_rt::NUM_BLOCKS);
+    const uint32_t block_tiles = get_common_arg_val<uint32_t>(aten_typecast::compute_common::BLOCK_TILES);
 
     DataflowBuffer input_tiles(cb_input_tiles);
     DataflowBuffer output_tiles(cb_output_tiles);

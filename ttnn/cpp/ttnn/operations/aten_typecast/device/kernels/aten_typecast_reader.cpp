@@ -42,17 +42,19 @@
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "aten_typecast_page_io.hpp"
 #include "aten_typecast_page_walk.hpp"
+#include "aten_typecast_args.hpp"
 
 void kernel_main() {
-    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t in_page_bytes = get_compile_time_arg_val(1);
-    constexpr auto x_args = TensorAccessorArgs<2>();
-    constexpr uint32_t walk_group = get_named_compile_time_arg_val("walk_group");
-    constexpr uint32_t walk_skip = get_named_compile_time_arg_val("walk_skip");
+    using namespace aten_typecast;
+    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(reader_ct::CB_INPUT);
+    constexpr uint32_t in_page_bytes = get_compile_time_arg_val(reader_ct::IN_PAGE_BYTES);
+    constexpr auto x_args = TensorAccessorArgs<reader_ct::COUNT>();
+    constexpr uint32_t walk_group = get_named_compile_time_arg_val(WALK_GROUP_NAME);
+    constexpr uint32_t walk_skip = get_named_compile_time_arg_val(WALK_SKIP_NAME);
     using Walk = aten_typecast::PageWalk<walk_group, walk_skip>;
-    constexpr uint32_t walk_first_arg =
-        5;          // runtime args: x_addr, num_blocks, block_tiles, cb_blocks, read_depth, walk
-    const Noc noc;  // this RISC's default NoC: the one the page reads issue on
+    static_assert(Walk::NUM_ARGS == walk_word::COUNT, "walk words out of sync with aten_typecast_args.hpp");
+    constexpr uint32_t walk_first_arg = reader_rt::WALK;  // per-core runtime args: num_blocks, walk
+    const Noc noc;                                        // this RISC's default NoC: the one the page reads issue on
 
     uint32_t num_blocks;
     uint32_t read_depth;
@@ -61,7 +63,8 @@ void kernel_main() {
     {
         // Issue every block (and, past read_depth blocks, retire the oldest per trid: that wait is inside this zone).
         MaybeDeviceZoneScope("reader_issue");
-        const auto x_accessor = TensorAccessor(x_args, get_arg_val<uint32_t>(0), in_page_bytes);
+        const auto x_accessor =
+            TensorAccessor(x_args, get_common_arg_val<uint32_t>(reader_common::X_ADDR), in_page_bytes);
         auto read_page = [&](uint32_t page, uint32_t l1_addr) {
 #ifdef ATEN_TYPECAST_ABLATE_READS
             (void)page;
@@ -76,10 +79,10 @@ void kernel_main() {
         dataflow_kernel_lib::set_read_trid(noc, 1);               // tags every read below until changed
         read_page(get_arg_val<uint32_t>(walk_first_arg), cb_start);
 
-        num_blocks = get_arg_val<uint32_t>(1);
-        block_tiles = get_arg_val<uint32_t>(2);
-        const uint32_t cb_blocks = get_arg_val<uint32_t>(3);
-        read_depth = get_arg_val<uint32_t>(4);
+        num_blocks = get_arg_val<uint32_t>(reader_rt::NUM_BLOCKS);
+        block_tiles = get_common_arg_val<uint32_t>(reader_common::BLOCK_TILES);
+        const uint32_t cb_blocks = get_common_arg_val<uint32_t>(reader_common::CB_BLOCKS);
+        read_depth = get_common_arg_val<uint32_t>(reader_common::READ_DEPTH);
         Walk walk(walk_first_arg);
         ASSERT(read_depth >= 1 && read_depth <= NOC_MAX_TRANSACTION_ID && read_depth <= cb_blocks);
         ASSERT(block_tiles <= NOC_MAX_TRANSACTION_ID_COUNT);
