@@ -998,7 +998,6 @@ Plan Solver::solve() const {
             .row_major = row_major_a,
             .staggered = true,
             .first_sender = 0,
-            .multi_injector = false,
         };
         p.b_mcast = McastPlan{
             .count = static_cast<uint32_t>(b_stream_depth != 0 ? b_stream_depth : num_b_slices),
@@ -1008,7 +1007,6 @@ Plan Solver::solve() const {
             .row_major = !row_major_a,
             .staggered = true,
             .first_sender = static_cast<uint32_t>(num_blocks_m / 2),
-            .multi_injector = false,
         };
         if (a_stream_depth != 0) {
             p.a_stream_mcast = a_channels;
@@ -1020,7 +1018,7 @@ Plan Solver::solve() const {
             num_b_slices = 0;
         }
     } else if (!stream_k && num_row_slabs == 1) {
-        p.a_mcast_candidate = !in.a_mcast_refused && a_mcast_applies(num_units, num_grid_cores, num_blocks_n, a_panel);
+        p.a_mcast_candidate = a_mcast_applies(num_units, num_grid_cores, num_blocks_n, a_panel);
         if (p.a_mcast_candidate) {
             p.a_mcast = McastPlan{
                 .count = static_cast<uint32_t>(num_a_slices),
@@ -1030,7 +1028,6 @@ Plan Solver::solve() const {
                 .row_major = true,
                 .staggered = false,
                 .first_sender = 0,
-                .multi_injector = false,
             };
             a_mcast_present = true;
         }
@@ -1106,16 +1103,14 @@ Plan Solver::solve() const {
     p.num_a_read_slices = u32(num_a_read_slices);
     p.a_read_split = u32(a_read_split);
     p.a_slice_unit_rows = u32(a_slice_unit_rows);
-    p.a_multi_injector = false;
     p.a_read_after_b = a_read_after_b;
-    p.stream_ahead = 0;  // A_STREAM_READ_AHEAD / K_STREAM_READ_AHEAD are 0
     p.out_subblock_h = u32(out_subblock_h);
     p.out_subblock_w = u32(out_subblock_w);
     p.splat_words = splat_words;
     p.transpose_a_in_l1 = transpose_a_in_l1;
     p.a_chunk_tiles = u32(a_chunk_tiles);
     p.b_chunk_tiles = u32(b_chunk_depth * b_window_tiles);
-    p.out_block_tiles = u32(OUT_BLOCK_DEPTH * out_block_tiles);
+    p.out_block_tiles = u32(out_block_tiles);
     p.partial_tiles = u32(partial_tiles);
     p.bias_depth = u32(bias_depth);
     return p;
@@ -1146,8 +1141,7 @@ bool PlanInputs::operator<(const PlanInputs& o) const {
             x.grid_y,
             x.num_dram_banks,
             x.math_fidelity,
-            x.dst_full_sync_en,
-            x.a_mcast_refused);
+            x.dst_full_sync_en);
     };
     return tie(*this) < tie(o);
 }
@@ -1211,9 +1205,8 @@ uint32_t split_k_unit_id(uint32_t block_id, uint32_t k_slice, uint32_t num_block
     return (((block_row * num_k_slices) + k_slice) * num_blocks_n) + n_block;
 }
 
-uint32_t mcast_2d_a_sender(uint32_t slice_index, uint32_t m_block, uint32_t num_blocks_n, bool multi_injector) {
-    const uint32_t first = multi_injector ? slice_index : 0;
-    return (first + m_block) % num_blocks_n;  // MCAST_2D_DIAGONAL
+uint32_t mcast_2d_a_sender(uint32_t m_block, uint32_t num_blocks_n) {
+    return m_block % num_blocks_n;  // MCAST_2D_DIAGONAL
 }
 
 const CombineTree& combine_tree(uint32_t num_k_slices, uint32_t fan_in) {

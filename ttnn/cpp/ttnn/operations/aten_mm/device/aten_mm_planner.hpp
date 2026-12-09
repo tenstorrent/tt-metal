@@ -25,7 +25,7 @@ constexpr uint32_t B_CHUNK_DEPTH = 3;
 constexpr uint32_t OUT_BLOCK_DEPTH = 1;
 constexpr uint32_t B_NOC1_PERIOD = 3;
 constexpr uint32_t B_NOC1_MIN_TILES = 16;
-constexpr uint32_t A_MCAST_SLICES_MAX = 4;  // also SEM_PARTIAL_GATHER's id: above the 1D A channels' semaphores
+constexpr uint32_t A_MCAST_SLICES_MAX = 4;
 constexpr uint32_t A_READ_AHEAD_SLICES_2D = 2;
 constexpr uint32_t OUT_STREAM_DEPTH_SLICES = 3;
 constexpr uint32_t BIAS_DEPTH_BLOCKS = 2;
@@ -61,9 +61,6 @@ struct PlanInputs {
     uint32_t num_dram_banks = 0;  // device dram_grid_size x * y
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::HiFi4;
     bool dst_full_sync_en = false;
-    // The 1D A multicast was refused by the factory (its cores are not in block-row order, or the Mcast helper threw):
-    // re-solve with every core reading its own A (the Python's plan_a_mcast returning None).
-    bool a_mcast_refused = false;
 
     bool operator<(const PlanInputs& o) const;  // memo key order (field-wise)
 
@@ -76,15 +73,15 @@ struct PlanInputs {
 };
 
 // One A / B multicast channel set, as the Python builds its ttnn.Mcast list (one channel per slice / ring slot).
+// A_MCAST_MULTI_INJECTOR / A_MCAST_2D_MULTI_INJECTOR are off: every channel of a set has the same sender.
 struct McastPlan {
-    uint32_t count = 0;           // channels (0: absent)
-    bool noc1 = false;            // NOC_1 (else NOC_0)
-    bool handshake = false;       // ring slots: readiness handshake
-    uint32_t group_size = 0;      // receivers per group
-    bool row_major = true;        // McastCoreOrder
-    bool staggered = false;       // McastSenderPlacement::Staggered (2D diagonal) else Uniform
-    uint32_t first_sender = 0;    // sender_index of channel 0
-    bool multi_injector = false;  // channel s's sender_index = (s + first_sender) % group_size
+    uint32_t count = 0;         // channels (0: absent)
+    bool noc1 = false;          // NOC_1 (else NOC_0)
+    bool handshake = false;     // ring slots: readiness handshake
+    uint32_t group_size = 0;    // receivers per group
+    bool row_major = true;      // McastCoreOrder
+    bool staggered = false;     // McastSenderPlacement::Staggered (2D diagonal) else Uniform
+    uint32_t first_sender = 0;  // sender_index of every channel
 };
 
 // The solved plan: every scalar create_descriptor needs before it walks the cores.
@@ -109,11 +106,9 @@ struct Plan {
     // A / B delivery
     uint32_t num_a_slices = 0, num_b_slices = 0, num_a_read_slices = 0, a_read_split = 0;
     uint32_t a_slice_unit_rows = 0;
-    bool a_multi_injector = false;
     bool a_mcast_candidate = false;  // a_mcast_applies (the factory still checks the block-row order of its cores)
     McastPlan a_mcast, b_mcast, a_stream_mcast;
     bool a_read_after_b = false;
-    uint32_t stream_ahead = 0;
     uint32_t out_subblock_h = 1, out_subblock_w = 1;
     bool splat_words = false;
     bool transpose_a_in_l1 = false;
@@ -140,7 +135,7 @@ uint32_t k_rotation_period(
 std::pair<uint32_t, uint32_t> split_k_unit(
     uint32_t unit, uint32_t num_blocks_n, uint32_t num_k_slices);  // (block, slice)
 uint32_t split_k_unit_id(uint32_t block_id, uint32_t k_slice, uint32_t num_blocks_n, uint32_t num_k_slices);
-uint32_t mcast_2d_a_sender(uint32_t slice_index, uint32_t m_block, uint32_t num_blocks_n, bool multi_injector);
+uint32_t mcast_2d_a_sender(uint32_t m_block, uint32_t num_blocks_n);  // a block-row's A injector (diagonal)
 
 // combine_tree(Gk, fan_in): parent per slice (nullopt: root), slot in its parent, children per slice.
 struct CombineTree {

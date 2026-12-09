@@ -355,7 +355,7 @@ void kernel_main() {
     // loaded (0 / bm * 32 otherwise: every tile).
     const uint32_t a_tile_begin = get_arg_val<uint32_t>(aten_mm_args::reader_rt::ROW_BEGIN) / 32;
     const uint32_t a_tile_end = (get_arg_val<uint32_t>(aten_mm_args::reader_rt::ROW_END) + 31) / 32;
-    [[maybe_unused]] const uint32_t bias_addr = get_arg_val<uint32_t>(aten_mm_args::reader_rt::BIAS_ADDR);
+    [[maybe_unused]] const uint32_t bias_addr = get_common_arg_val<uint32_t>(aten_mm_args::reader_common::BIAS_ADDR);
     // read_a_panel: this core is its block-row's A injector.
     [[maybe_unused]] const bool a_injector =
         a_read_slices > 0 && get_arg_val<uint32_t>(aten_mm_args::reader_rt::A_INJECTOR) != 0;
