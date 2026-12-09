@@ -29,6 +29,7 @@ set(HW_JIT_API_HEADERS
     inc/api/debug/noc_logging.h
     inc/api/debug/ring_buffer.h
     inc/api/debug/waypoint.h
+    inc/api/debug/wait_profiler.hpp
     inc/api/debug/kernel_profiler.hpp
     inc/api/numeric/bfloat16.h
     inc/api/numeric/float32.h
