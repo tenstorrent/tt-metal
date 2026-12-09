@@ -53,3 +53,21 @@ Left (in order):
 5. Land: rung alone (only if saving >= 1.5 s a step and the rule passes), resize alone, each from a land branch off
    origin/ltx-rt; ttp checks, ponytail review, ttp push detached; landed note, sulphur note, LTX-RT-SERVE.txt line 1.
    The resize's own test needs an environment where test_references_minimax_h3.py is not skipped.
+
+## Run 6381 (12-09, from 14:40 EST)
+- Pair scripts reviewed against tt-project/t1663: three fixes in chain1667.sh (stop path waits for the box job, lock take
+  with `--timeout 20`, last line on a stop), root commit 1b2a1d23ac6b. Open notes of the review: ttp ends a detached chain
+  by SIGKILL, so a box job then runs on to its own deadline (at most 570 s) without the lock; stage1667.sh holds the lock
+  during its local work; measure1667.py marks an N or noise mismatch as a miss but exits 0 (read `verdict`).
+- Own reference source with sound: /home/smarton/fasth3/data/t1573/lane-yyz2-c21u08/out/flashon-f1c/flashon-f1c-ex4s-n362-f6-a-s42.mp4
+  (1344x768, 24 fps, 15.08 s, aac; hedgehog and rabbit at a counter, speech). Make ref.mp4 from it:
+  `tt-project/t1667/mkref1667.sh <that file> 14.5`, then fit /home/smarton/fasth3/data/t1667/in/prompt.txt to the scene.
+- Coordinator update 14:53 EST: stop rule first, as a timing-only job (a few denoise steps of rung 240,640 and of 212,992
+  in one job) on f201 if it can be done there; the picture pair stays on a Beanfield box. c21u08 and d26u08 are with Quad
+  until about 17:00-17:30 EST; d30u08 has three Flash tasks ahead of this one.
+- f201 at 15:10 EST: gate1597.sh GO, lock free, occupancy free. Its folder has the tip build (build-a29b7b89691c), base H3
+  and the HyperFlow adapter, no `transformer_ref` (62 G) and no leaf. The copy from blx04 runs at about 1 MB/s, so the
+  62 G can only come from Hugging Face on the box (MiniMaxAI/MiniMax-H3, no token, as box1597.sh does for `transformer`).
+  submit1597.sh sends only the Flash body (`job1597.sh flash`), so a ref2va timing job needs a body and a submit of its own.
+- Landing order unchanged: resize alone (0fb9fdc8bf9c) from a land branch off origin/ltx-rt (29a433ebbce3); rung
+  (f70f9cc2bc0e) only after the pair passes RULE-1667.txt.
