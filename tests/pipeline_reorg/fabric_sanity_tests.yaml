@@ -46,6 +46,18 @@
   budget_type: sanity
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
 
+- name: BH ubench - Fabric BW && Latency
+  # Same cmd as the BH entry in fabric_perf_tests.yaml (TM fabric pipeline).
+  # Gates on golden_*_summary_blackhole_p300_x2.csv.
+  cmd: TT_METAL_CLEAR_L1=1 TT_METAL_DEVICE_PROFILER=0 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config ./tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_ubench_at_least_2x2_mesh.yaml
+  skus:
+    bh_quietbox_2:
+      timeout: 4  # test step ~2m05s on 4 runs
+  team: scaleout
+  budget_type: sanity
+  owner_id: U08FXFFH7L0 # Abhishek Agarwal
+  upload_benchmarks: true
+
 - name: DRAM ubench
   # run_moreh_microbenchmark.sh hard-exits unless TT_METAL_DEVICE_PROFILER=1
   # and refuses to produce numbers outside an ENABLE_TRACY=ON build; the sanity
