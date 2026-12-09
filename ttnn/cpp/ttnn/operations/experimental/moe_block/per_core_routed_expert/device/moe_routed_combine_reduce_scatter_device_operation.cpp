@@ -29,8 +29,8 @@ constexpr uint32_t RS_DIM = 2;
 
 // The reduce-scatter's partial sums go through L1 ring buffers on the receiving workers (kernels/rs_l1_*.cpp)
 // instead of a DRAM intermediate: RS_L1_SLOTS chunks per stream, ring steps skewed by RS_L1_SKEW rounds.
-constexpr uint32_t RS_L1_SLOTS = 12;
-constexpr uint32_t RS_L1_SKEW = 1;
+constexpr uint32_t RS_L1_SLOTS = 24;
+constexpr uint32_t RS_L1_SKEW = 2;
 constexpr uint32_t RS_L1_RX_CB = tt::CBIndex::c_5;
 constexpr const char* kKernelDir = "ttnn/cpp/ttnn/operations/experimental/moe_block/per_core_routed_expert/device/kernels/";
 
