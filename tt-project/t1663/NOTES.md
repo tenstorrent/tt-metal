@@ -115,3 +115,30 @@ State log (times EST, 2026-12-09). Run 6336 started 11:18.
 - Next (stage check): diagnostic device job 2 = the same arm with the reference's encoder output (text-state.pt, first
   2288 rows) put in place of ours before forward 1. v00 PCC in frames 12-42 near 1: the encoder output is the stage.
   Still about 0.74: the device forward is. This is the mirror of the spec's CPU check and needs no 140 GB staging.
+
+## 14:05 EST: stage check started (run 6352): chain1663b, device job 2 (the encoder swap)
+
+What is known (reference: the authors' code on CPU, fp32, seed 44 only, 243 frames, 1344x768; [task 1542](https://github.com/tenstorrent/tt-metal/tree/ltx-rt)'s folder `/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44`):
+- Noise equal; x of forward 1 PCC 0.999999. Forward 1's v already differs in the middle (latent frames 12-42: PCC 0.7363),
+  the clean prediction 0.4755; forwards 2-4: v 0.7729, 0.7827, 0.7818; final latent 0.5488 (frames 0-3 0.9834, 68-71 0.9958).
+- Encoder output: text rows equal (0.9997-1.0000), picture 2 tokens 0.9765, picture 1 tokens 0.7338. The reference has four
+  huge rows in picture 1 (58, 34, 64, 62: norms 21631, 21448, 16209, 15870), ours two (58, 64); 34 and 62 are ordinary in ours.
+- So the first place is the encoder output. Not yet shown: that the middle follows it.
+
+The stage check (replaces the spec's 2 h CPU check: the same question asked the other way round, on the device, in one
+job of about 3 min, with no staging of the authors' transformer to a CPU host): driver job `j2s` of `drive1663.py`,
+three arms from the same noise:
+- `lxr-fl-b`: as it is (run to run: encoder output and v against the first job's `lxr-fl`)
+- `lxr-fl-refenc`: the reference's encoder output (`stage/ref-embeds.pt`, made by `mkref1663.py`) in rows 0-2287 before forward 1
+- `lxr-fl-ref4`: only its rows 34, 58, 62, 64
+How to judge (table `/home/smarton/fasth3/data/t1663/CMP-1663b.txt`, last line `STAGE: `):
+- refenc's forward 1 v in frames 12-42 near 1 against the reference: the encoder output is the stage, and it is ours (the bf16
+  device encoder). Still about 0.74: the device forward is the stage. ref4 near 1: the four huge rows carry it alone.
+- arm.json `enc` of each swapped arm: `moved_rms` (how far the rows moved), `upload_rel_rms` (what bf16 on upload costs).
+  A refenc v equal to b's: the swap did not take.
+
+Where things are: chain log `state/runs/6352/chain1663b.log`, rc file `state/runs/6352/chain1663b.rc`, job logs and state
+`/home/smarton/fasth3/data/t1663/chainb/` (tags j3..j6), dumps `/home/smarton/fasth3/data/t1663/<arm>/`.
+Next step: read `CMP-1663b.txt`, then the hand-on: the cause with the loss per forward, one follow-up of kind code, the reply
+to sulphur (`ttp note --reply ab375718822603d0`), obligation o569 progress, result.json with the chat message.
+Stop condition count: 2 device jobs of the diagnosis (j2, j3) and no CPU check so far.
