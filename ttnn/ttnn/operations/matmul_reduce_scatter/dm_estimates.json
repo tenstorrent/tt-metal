@@ -1698,6 +1698,60 @@
    },
    "calculator": "8300e0e3443a9fb1",
    "measurements": []
+  },
+  {
+   "id": "a14c199a",
+   "utc": "2026-12-09T22:37:24.125127+00:00",
+   "phase": "Refinement 3",
+   "label": "port pull, current (batch 1)",
+   "schedule": {
+    "op": "matmul_reduce_scatter",
+    "case": "flagged shape Linear stand-in: port pull of finished slots (12 KB L1->L1 per core, 600 per port per call)",
+    "groups": [
+     {
+      "name": "port_pull",
+      "family": "l1_read",
+      "cores": [
+       [
+        10,
+        0
+       ],
+       [
+        10,
+        1
+       ],
+       [
+        10,
+        5
+       ],
+       [
+        10,
+        6
+       ]
+      ],
+      "bytes": 12288,
+      "pages_per_core": 600,
+      "batch": 1,
+      "noc": 0
+     }
+    ]
+   },
+   "result": {
+    "op": "matmul_reduce_scatter",
+    "case": "flagged shape Linear stand-in: port pull of finished slots (12 KB L1->L1 per core, 600 per port per call)",
+    "aiclk_mhz": 1350,
+    "groups": [
+     {
+      "name": "port_pull",
+      "family": "l1_read",
+      "status": "refused",
+      "reason": "reads from other cores' L1 (sharded, halo, all-to-all, reshard) are not modelled"
+     }
+    ],
+    "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
+   },
+   "calculator": "8300e0e3443a9fb1",
+   "measurements": []
   }
  ]
 }

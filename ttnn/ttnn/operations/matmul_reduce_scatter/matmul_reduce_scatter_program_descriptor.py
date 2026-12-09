@@ -35,7 +35,12 @@ HALVES = 2  # one half per ring direction (R7 one-direction ring = 1, rejected)
 D_STREAM = 2  # streamed operand windows in flight
 D_FIN = 2  # cb_finished piece slots
 D_STAGE = 8  # cb_port_stage packets
-STAGE_BATCH = 4  # packets per port reservation / header set (<= D_STAGE / 2)
+# Port pipeline (Refinement 3). The port reader keeps up to PORT_READ_DEPTH packet pulls in flight across the cores it
+# serves (trid ring; 1 = the old read / barrier / push per packet). The port sender sends up to STAGE_BATCH packets,
+# across cores, between flushes (one header each, <= 8). The sender holds at most STAGE_BATCH pages while it waits,
+# so PORT_READ_DEPTH + STAGE_BATCH <= D_STAGE keeps the reader's reservation from blocking on it.
+PORT_READ_DEPTH = 4
+STAGE_BATCH = 4
 SB_LIMIT = 4  # output subblock tiles: fp32 DEST, half sync
 # Operand-line sender placement (Refinement 2). "Uniform": the first core of every line sends (all W-line senders
 # of an M_ON_X plan stack in logical column 0 and share one NoC0 link: est. 110 us for the W read on the flagged
@@ -80,7 +85,7 @@ M_ON_Y, M_ON_X = "M_ON_Y", "M_ON_X"
 RING, LINE = "RING", "LINE"
 
 # Private knob pins for perf work: keys "C", "kb", "orientation", "a_mode", "w_mode", "sender_placement",
-# "round_tiles", "async_mcast".
+# "round_tiles", "async_mcast", "d_stage", "port_read_depth", "stage_batch".
 _PLAN_OVERRIDES: dict = {}
 
 
@@ -628,7 +633,11 @@ def create_mesh_program_descriptor(
     if 2 * L > gy:
         raise ValueError(f"matmul_reduce_scatter: {2 * L} port cores do not fit the strip of {gy} cells")
     pkt_tiles = max(1, min(payload_bytes // BF16_TILE_BYTES, P))
-    batch = min(STAGE_BATCH, D_STAGE // 2)
+    d_stage = int(_PLAN_OVERRIDES.get("d_stage", D_STAGE))
+    batch = int(_PLAN_OVERRIDES.get("stage_batch", STAGE_BATCH))
+    read_depth = int(_PLAN_OVERRIDES.get("port_read_depth", PORT_READ_DEPTH))
+    if not (1 <= batch <= 8 and 1 <= read_depth <= 15 and read_depth + batch <= d_stage):
+        raise ValueError(f"matmul_reduce_scatter: port pipeline depth {read_depth} + batch {batch} > stage {d_stage}")
 
     arr_fwd_sem, arr_bwd_sem, ready_sem = _semaphores(mesh, plan, L)
     arr_fwd_max, arr_bwd_max = _landing_pages_per_dir(G, C, schedule)
@@ -751,7 +760,18 @@ def create_mesh_program_descriptor(
         plan.spill_pages,
     ]
     writer_ct = [C, NI, P, P, D_FIN, plan.lines_m, plan.lines_n, plan.blk_cols, BF16_TILE_BYTES, SB_LIMIT, *o_ct]
-    port_reader_ct = [C, P, D_FIN, pkt_tiles, D_STAGE, plan.lines_m, plan.lines_n, BF16_TILE_BYTES, batch, MBOX_STRIDE]
+    port_reader_ct = [
+        C,
+        P,
+        D_FIN,
+        pkt_tiles,
+        d_stage,
+        plan.lines_m,
+        plan.lines_n,
+        BF16_TILE_BYTES,
+        read_depth,
+        MBOX_STRIDE,
+    ]
 
     a_lines_rows = plan.orientation == M_ON_Y  # A-lines are rows of a half (W-lines its columns), else swapped
     mc_cfg = ttnn.McastConfig(noc=ttnn.NOC.NOC_0, handshake=True)
@@ -788,6 +808,9 @@ def create_mesh_program_descriptor(
                 bool(math_approx_mode),
                 bool(dst_full_sync_en),
                 pkt_tiles,
+                d_stage,
+                batch,
+                read_depth,
                 out.memory_config().buffer_type,
                 slots_addr,  # the per-call slot scratch: a different address is a different landing map
                 mbox_addr,
@@ -966,7 +989,7 @@ def create_mesh_program_descriptor(
                 ps_args += list(ttnn.setup_fabric_connection(mesh, src_node, dst_node, link_ids[l], program, core))
                 ps_rt[cell[0]][cell[1]] = ps_args
         if port_cells:
-            port_sender_ct = [C, P, D_land, pkt_tiles, D_STAGE, plan.lines_m, plan.lines_n, BF16_TILE_BYTES, batch]
+            port_sender_ct = [C, P, D_land, pkt_tiles, d_stage, plan.lines_m, plan.lines_n, BF16_TILE_BYTES, batch]
             port_crs = ttnn.CoreRangeSet(
                 [ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in port_cells]
             ).merge(
@@ -974,7 +997,7 @@ def create_mesh_program_descriptor(
             )  # merged into strip rectangles (DISPATCH-BOUND rule)
             cbs.append(
                 ttnn.CBDescriptor(
-                    total_size=D_STAGE * pkt_tiles * BF16_TILE_BYTES,
+                    total_size=d_stage * pkt_tiles * BF16_TILE_BYTES,
                     core_ranges=port_crs,
                     format_descriptors=[
                         ttnn.CBFormatDescriptor(CB_PORT_STAGE, ttnn.bfloat16, pkt_tiles * BF16_TILE_BYTES)

@@ -133,3 +133,19 @@
   other NoC from the reads, so the async-multicast overlap can happen. (c) The L1-ledger surplus: A is read twice
   per chip when the halves cut columns (+2.6 MB). Not done here, because the full op is now transport-bound and
   further local-work cuts only reach it through first-piece latency.
+
+## Refinement 3 — Speed up the fabric transport and its overlap (flagged shape)
+- Date: 2026-12-09
+- Prediction (written before measuring). TRANSPORT lever: pipelined port pull + sender batches that span cores.
+  - Calculator: `estimate.py` refuses the port pull (record `a14c199a`, `l1_read`: "reads from other cores' L1 are
+    not modelled"), so this is a hand calculation from the kernels.
+  - Current: on the flagged shape's Linear stand-in, the port (chip 0, fwd, link l) serves 50 cores × 12 units
+    = 600 packets of about 11.2 KB (3.4 MB per link). Per core, the reader waits on the mailbox, issues one 12 KB
+    read, waits on its barrier, then pushes. The sender sends one packet and flushes it before taking the next page
+    (npk = 1, so a batch never spans cores). So each packet is serialised: NoC read latency + 12 KB at ~64 B/cycle
+    + flush. Measured transport-only is 173.0 µs, which is 0.29 µs per packet, or 39 GB/s per link.
+  - Candidate: up to `PORT_READ_DEPTH` reads in flight across cores (transaction-id ring; a core is acked when its
+    last read retires; in-flight reads are retired before blocking on a mailbox). The sender sends up to
+    `STAGE_BATCH` packets across cores before one flush/pop. Expected per packet: max(the link at the measured
+    fabric_reduce_scatter rate of ~74 GB/s, i.e. ~0.15 µs; the NoC read at ~0.14 µs). Transport-only prediction:
+    173 → ~100–110 µs (600 × 0.15 = 90 µs, plus the Line chain's fill and the fence). eth term 45.9 µs.

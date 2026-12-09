@@ -11,6 +11,9 @@
 //   same logical matmul core's landing slot on the neighbour (slot = the item's arrival ordinal there; the landing
 //   CBs are scratch-backed, so the address is the same on every chip); a core's last packet carries the fused
 //   increment of that core's arrival semaphore for this direction; an empty core gets an atomic-only packet.
+//   Batches span cores (Refinement 3): up to `batch` packets are sent (one header each) before one flush and one
+//   pop of all of them; the reader pushes one page per packet, so the sender waits page by page and never holds
+//   more than `batch` pages (host: PORT_READ_DEPTH + STAGE_BATCH <= D_STAGE, so the reader can always reserve).
 //
 // Raw-API note (op_design API mapping): WorkerToFabricEdmSender + packet headers, as fabric_ring_exchange's port and
 // the matmul_reduce_scatter_prefill port sender.
@@ -105,7 +108,15 @@ void kernel_main() {
     }
 
     // ---- send ----
-    uint32_t pos = 0;
+    const uint32_t stage_base = get_read_ptr(cb_stage);  // page 0 at launch
+    uint32_t pos = 0, held = 0;                          // pages sent / sent but not popped
+    auto release = [&]() {
+        if (held > 0) {
+            noc_async_writes_flushed();  // payloads and headers have left L1
+            cb_pop_front(cb_stage, held);
+            held = 0;
+        }
+    };
     for (uint32_t u = 0; u < n_units; ++u) {
         const uint32_t w1 = get_arg_val<uint32_t>(units_idx + 2 * u + 1);
         const uint32_t ch = w1 & 0xFFFF;
@@ -121,41 +132,37 @@ void kernel_main() {
             const uint32_t npk = (tiles + pkt_tiles - 1) / pkt_tiles;
             const uint64_t ctr = get_noc_addr(x, y, arr_sem);
             if (npk == 0) {  // empty extent: keep the arrival count uniform
+                release();   // hdrs[0] may still be in flight
                 hdrs[0]->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{ctr, 1, true});
                 conn.wait_for_empty_write_slot();
                 conn.send_payload_flush_blocking_from_address(
                     reinterpret_cast<uint32_t>(hdrs[0]), sizeof(PACKET_HEADER_TYPE));
                 continue;
             }
-            for (uint32_t done = 0; done < npk;) {
-                uint32_t b = npk - done;
-                b = b < batch ? b : batch;
-                const uint32_t room = D_stage - pos % D_stage;
-                b = b < room ? b : room;
-                cb_wait_front(cb_stage, b);
-                const uint32_t rptr = get_read_ptr(cb_stage);
-                for (uint32_t q = 0; q < b; ++q) {
-                    const uint32_t p = done + q;
-                    const uint32_t t0 = p * pkt_tiles;
-                    const uint32_t bytes = (tiles - t0 < pkt_tiles ? tiles - t0 : pkt_tiles) * tile_bytes;
-                    const uint64_t dst = get_noc_addr(x, y, slot + t0 * tile_bytes);
-                    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[q];
-                    if (p + 1 == npk) {
-                        hdr->to_noc_fused_unicast_write_atomic_inc(
-                            NocUnicastAtomicIncFusedCommandHeader{dst, ctr, 1, true}, bytes);
-                    } else {
-                        hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, bytes);
-                    }
-                    conn.wait_for_empty_write_slot();
-                    conn.send_current_slot_non_blocking(rptr + q * pkt_bytes, bytes, reinterpret_cast<uint32_t>(hdr));
+            for (uint32_t p = 0; p < npk; ++p) {
+                if (held == batch) {
+                    release();
                 }
-                noc_async_writes_flushed();  // payloads and headers have left L1
-                cb_pop_front(cb_stage, b);
-                pos += b;
-                done += b;
+                cb_wait_front(cb_stage, held + 1);
+                const uint32_t t0 = p * pkt_tiles;
+                const uint32_t bytes = (tiles - t0 < pkt_tiles ? tiles - t0 : pkt_tiles) * tile_bytes;
+                const uint64_t dst = get_noc_addr(x, y, slot + t0 * tile_bytes);
+                volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = hdrs[held];
+                if (p + 1 == npk) {
+                    hdr->to_noc_fused_unicast_write_atomic_inc(
+                        NocUnicastAtomicIncFusedCommandHeader{dst, ctr, 1, true}, bytes);
+                } else {
+                    hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, bytes);
+                }
+                conn.wait_for_empty_write_slot();
+                conn.send_current_slot_non_blocking(
+                    stage_base + (pos % D_stage) * pkt_bytes, bytes, reinterpret_cast<uint32_t>(hdr));
+                ++pos;
+                ++held;
             }
         }
     }
+    release();
     noc_async_writes_flushed();
     conn.close();
 }

@@ -1,0 +1,4 @@
+{"op": "matmul_reduce_scatter", "case": "flagged shape Linear stand-in: port pull of finished slots (12 KB L1->L1 per core, 600 per port per call)",
+ "groups": [
+  {"name": "port_pull", "family": "l1_read", "cores": [[10,0],[10,1],[10,5],[10,6]], "bytes": 12288, "pages_per_core": 600, "batch": 1, "noc": 0}
+ ]}
