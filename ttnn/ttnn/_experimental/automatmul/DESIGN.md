@@ -5849,7 +5849,8 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   planner's pick, old -> new, measured: d0 m32 60.7 -> 58.3 (the measured best; tt 59.1), m128 69.2 -> 63.8 (tt 67.3);
   d1 m32 63.2 -> 63.2 (tt 63.6), m128 70.9 -> 68.5 (tt 70.7). Rank correlation m128 0.87-0.92 -> 0.94-0.95.
 - **Parity** (sandbox, `fp_model/ntp/sb/ntp_parity.sh`): il cost replay (`cost_trace.py --il`, 7 problems on d0 / d1 /
-  Galaxy geometries: 3495 calls) bit-exact; programs + call path QB2 grid GREEN; the rest of the sets unchanged.
+  Galaxy geometries: 3495 calls) bit-exact; programs + call path on the QB2 grid (1340 identical; 960 + 350 + 24 calls)
+  and the Galaxy grid (1434 records) GREEN; cost replay over the signatures 25660 / 25660 calls GREEN.
 - **Debug hook** `1D_ILQ=0` (C++ + _pyref): the CH_MED price (A / B only).
 - **Pick diff** (C++ NAT cells, the five recorded dies, `fp_model/ntp/sb/ntp_pickdiff.sh`): four cells move:
   il_q27_inproj_m32 (d0: pcn 5 ibw 8 -> pcn 3 ibw 5; p04t04 -> pcn 2 ibw 5; d1-d3 unchanged), il_q27_inproj_m128 (pcn 2
