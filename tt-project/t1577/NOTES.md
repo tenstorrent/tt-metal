@@ -209,10 +209,10 @@ Next run, in order (small reads only):
    (as 'no single op' with the half that adds more), fix-named; `no_push`; `tp-commit --check`;
    `ttp obligation receipt o569` only if the deliverable is whole.
 
-## Run 6041, 01:25 EST 12-09: the attention path of job 350, settled from the dump and the code
+## Run 6041, 01:20 EST 12-09: the attention path of job 350, settled from the dump and the code
 
-Compare (cmp1577.py, pid 2521505, started 01:03 EST) still ran at 01:22 EST: 136 of about 213 GB read at
-140 MB/s under blx04 load 58, so `post1577.rc` is expected about 01:35-01:45 EST and `local1577.rc` (queued
+Compare (cmp1577.py, pid 2521505, started 01:03 EST) still ran at 01:19 EST: 136 of about 213 GB read at
+140 MB/s under blx04 load 58, so `post1577.rc` is expected about 01:30-01:40 EST and `local1577.rc` (queued
 behind it on the fasth3-cpu lock, about 51 GB to read) about 10 minutes after that. Nothing new to read yet.
 
 Settled meanwhile (tree 632e733c6260; lines read by `git show`, this run):
@@ -252,9 +252,9 @@ Settled meanwhile (tree 632e733c6260; lines read by `git show`, this run):
 
 Next run: step 1-4 of the section above ("what the next run does") unchanged; in the answer, point (3) and
 the first lever come from this section, picked by which half local-table.md blames.
-- Added 01:30 EST: our H3 call (attention_minimax_h3.py:875-900) passes no kv_stripe_split, attention sink or
+- Added 01:21 EST: our H3 call (attention_minimax_h3.py:875-900) passes no kv_stripe_split, attention sink or
   kv_actual_isl and has separate K and V buffers (grep: no hit for any of them in the file), so the op's fp32
   path may take it as it is: `fp32_dest_acc_en=True` in `sdpa_compute_kernel_config` together with the SDPA
   fidelity flag unset (the flag needs the streaming path). Not run: whether it fits L1 at our chunk sizes
   and handles `logical_n` padding (34892 of 36096) is not known.
-- Run 6041 handed off `waiting` on both rc files at 01:30 EST; no result table read yet in this run.
+- Run 6041 handed off `waiting` on both rc files at 01:22 EST; no result table read yet in this run.
