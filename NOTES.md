@@ -67,3 +67,38 @@ Next step: read /home/smarton/fasth3/data/t1669/post/SEC-a1.txt and the chain lo
 `Flash factored: ff1 0 blocks, to_qkv N blocks`; `ttp note "FIRST: ..."` with the rows; obligation progress o569;
 launch a2 (same line as a1b, stage a2, name chain1669-a2) once no other FastH3 task waits on the lane; then
 `chain1669.sh pic`, scatter1669.py --allow ALLOW-rule.json on the tx10 table, per seed; verdict; landing or proposal.
+
+## Run 6389 (2026-12-09, 15:25-15:40 EST)
+
+- Job k1669a11-202653 (stage a1, 153 s, yyz2-d30u08): base arm rc 0, three timed text clips; qkv arm rc 1 at the
+  device open, 4 s after the base process closed the device. Chain rc=6. First error line (15:29:23 EST):
+  `TT_THROW: Device 27: Timed out while waiting for active ethernet core 21-25 to become active again. Try resetting
+  the board. Minimum tt-firmware version is 18.10.0 (assert.hpp:104)` (llrt.cpp:781, base-firmware heartbeat).
+  The arm never loaded a model: not a fault of the change. No reset by us (borrowed box). Quad told and asked whether
+  their 15:31 EST job opened every chip: note 438be316a5bf4052 (delivered; no answer read yet).
+- Base rows of that job (kept: /home/smarton/fasth3/data/t1669/post/SEC-a1.job202653.txt, ab-a1.job202653.jsonl):
+  seed 44 13.925 s (load 7.2), 42 13.787 s (6.6), 43 13.850 s (5.9); mean 13.854 s; forward 2.033 s x 6 = 12.206 s,
+  decode 1.385 s. Untimed warm clip first; body sets MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1. Not like-for-like with
+  Parshwa's 13.54 s. Frame hashes: s44 c126f1c4565da800, s42 0c2afa7c3514daa5, s43 271a81ad431ebe84 (the rerun's
+  base arm should repeat them).
+- `FIRST:` note posted (base rows, qkv no row, the device-open failure).
+- Files of job 202653 set aside with suffix `.job202653`: on the lane t1669/out/fl1669a-{base,qkv}.job202653, here
+  /home/smarton/fasth3/data/t1669/out/fl1669a-{base,qkv}.job202653 and post/*.job202653.*.
+- Relaunched a1 with BOTH arms in one job (the seconds rule needs both arms in one job), 15:33 EST:
+  `RETRY1669=1 BOX1669=yyz2-d30u08 ARM1669=qkv INPLACE1669=1 X1669=/home/smarton/fasth3/data/t1669/land
+   SHA1669=ee99b3368114dff877ec31253a6f9300a6f0dcc7 ttp detach chain1669-a1c --idle-ok "waits on the lane lock of
+   yyz2-d30u08" -- tt-project/t1669/chain1669.sh a1` (pid 1744102).
+  Log and rc: tt-project/state/runs/6389/chain1669-a1c.{log,rc}. At 15:35 EST it waits on the lane lock (Quad task
+  15516, job b5smoke2, since 15:31 EST).
+- Job count (cap 4): 195754 (1 s, opened nothing), 202653 (base ok, qkv lost at the open), a1c (3rd). a2 is the 4th.
+  A default-path clip on the exact head, needed only if the text cell lands, would be a 5th submission: say so.
+- ltx-rt tip is now f45ee407c95d (one ref2va-only commit); the land head ee99b3368114 is still on 29a433ebbce3;
+  `ttp push` rebases. Does not touch Flash text clips.
+- Rule for the text cell: PICTURE-RULE.txt covers tx10 (12 lines under "tx10" in NUMBERS OF 2, hard lines 3c and 3d);
+  no need for task 1634's lines.
+
+Next step: read post/SEC-a1.txt and chain1669-a1c.log; if the device-open error came back, no reset: tell Quad, hand
+off with it. Else check the qkv arm's `Flash factored: ff1 0 blocks, to_qkv N blocks` line and the base hashes, post
+the rows, obligation progress o569, launch a2 (stage a2, name chain1669-a2, same line without RETRY1669) once no
+other FastH3 task waits on the lane; then `chain1669.sh pic`, scatter1669.py --allow ALLOW-rule.json on the tx10
+table, per seed; verdict; landing or proposal.
