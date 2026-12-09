@@ -738,3 +738,64 @@ DRAM, and QKᵀ / PV reading K/V from DRAM costs more than the concats into L1 s
 
 Denoise stage profile now: ~180 µs of kernels per layer (real ~190 µs incl. hops, so kernel-bound): weight matmuls 73,
 attention (QKᵀ 22 + softmax 15 + PV 18) 55, 4 RMSNorms 27, the two fused kernels 20, misc 7 µs.
+
+### 2026-12-09: Fused expert attention kernel (16-chip 70.8 -> 66.3 ms)
+
+`tt/fused_ex_attn.py` + `kernels/ex_attn_{reader,writer,compute}.cpp`: QKᵀ + mask + softmax + PV + head concat for the
+expert's 64 query rows in one `generic_op`, replacing 2 batched matmuls, `scale_mask_softmax_in_place` and
+`nlp_concat_heads` (QKᵀ 22 + softmax 15 + PV 18 + concat 3 µs per layer).
+
+Design (flash-decoding style, keys split into 12 chunks of 3 tiles):
+- GQA: the 2 query heads of a kv head are stacked as 128 rows (4 query tile rows) sharing one K/V read.
+- Each kv head gets a 6×2 block of cores (48 cores). Core (h, 0) reads the head's q and multicasts it over the block;
+  every core reads its K / V / mask chunk.
+- Per query tile row: s = q Kᵀ + mask, m = rowmax, P = exp(scale (s - m)) (approximate exp, scale folded in),
+  l = rowsum P, O = P V unnormalized.
+- Partials are written straight into the L1 circular buffers of the block's 8 combiner cores (one per query tile row
+  and half of head_dim) with a semaphore count; each combiner rescales the 12 chunks to the global max, normalizes and
+  writes the concatenated-heads layout the o projection reads.
+
+What it took (each measured with in-kernel `DeviceZoneScopedN` zones):
+
+| Step | partial + combine kernel time |
+|---|---|
+| First version: two ops (partials to an interleaved L1 tensor, then a combine op), 12 chunks × 4 rows | 44.7 + 30.1 µs |
+| Approximate exp (exact exp with scale: 1.1 µs per tile) | 34.3 + 15.3 µs |
+| Per-core rotated start page for the K / V reads (V chunk 22 -> 6.7 µs) | 32.5 + 15.2 µs |
+| One op: q multicast over a head's block, partials pushed into the combiners' L1 | **30.3 µs** |
+
+In the 5-layer denoise stage: 0.90 -> 0.78 ms of kernels (~24 µs saved per layer).
+
+| Traced | before | fused attention | Actions PCC |
+|---|---|---|---|
+| 16-chip | 70.8 | **66.3 ms** (row 0 unchanged at 38.4) | 0.99921 |
+| throughput mode | 39.5 | 39.5 ms (row 0 bound) | 0.99921 |
+| 1×8 | 78.4 | **73.8 ms** (denoise step 7.8 -> 6.9 ms) | 0.99954 |
+| 1 chip | 187.1 | **182.6 ms** | 0.99953 |
+
+Things learned, for the next kernel:
+- **Blackhole FPU ELWMUL accumulates into DST** (`Dst += A * B`; DST comes back zeroed after a pack). A chain of
+  `mul_tiles` into the same DST tile is a free accumulator; writing a product into a DST tile that already holds one
+  silently adds to it (our first combine summed chunk 1 three times).
+- **Worker NoC columns on Blackhole jump 7 -> 10.** A multicast rectangle spanning the gap hangs the device; keep each
+  multicast group inside logical columns 0-6 (or 7-11). With the sender inside the rectangle, use
+  `noc_async_write_multicast_loopback_src` (linked) + `noc_semaphore_set_multicast_loopback_src`, and swap the
+  rectangle corners when the kernel runs on NOC1.
+- **Interleaved L1 reads collapse when many cores read contiguous page ranges in lockstep**: their start pages land on
+  a few banks. Rotating each core's start page cut a 24-tile chunk read from 22 to 6.7 µs. Aggregate read bandwidth from
+  interleaved L1 (or DRAM) with ~100 cores reading at once is only ~0.3-0.9 TB/s here (`rd_only` probe: 1 core reads
+  24 tiles in 1 µs; 96 cores in 16 µs), so K/V traffic (4.7 MB per layer) sets the floor.
+- Fill constant tiles (zeros, reduce scaler) with `Noc::async_write_zeros` + a few stores; a 512-store loop from a
+  data-movement core costs ~4 µs per tile.
+- The op's circular buffers must fit below the L1 K/V buffers of the 16-chip denoise chips: the first single-op version
+  (436 KB) clashed; computing a_c in place and dropping the separate weight buffer brought it to ~380 KB.
+
+Next for this kernel: the partial compute (~12 µs for 4 rows on 48 cores) and input arrival (~7 µs) are now the critical
+path; options are matmul_block for QKᵀ / PV, more cores (2 blocks per head), and bf8 K/V (halves the K/V traffic, also
+the socket transfer; accuracy untested).
+
+pi0.5 -> pi0.7 audit (read-only, against the same tree): everything pi0.5 does is in pi0.7 as the same or a stronger
+variant, or was dropped for a measured reason (accuracy or no gain), except: bf8 prefix K/V on the denoise chips,
+prefix norm outputs kept block-sharded into the next matmul, bf8 prefix matmul outputs, fp32 accumulation off on the
+expert LoFi matmuls / norms, RoPE tables in L1, and 2 command queues with persistent input buffers (the last one does not
+change the measured latency; inputs are uploaded before the timer).
