@@ -19,3 +19,34 @@ Task 1517 kept no per-block outputs (only whole-forward dumps), so both sides ar
   (8 threads on CPUs 16-23 at nice 19, as task 1517 ran its forward for the same order).
 - Output: /home/smarton/fasth3/data/t1577/f32-f0 (run.log, forward00.pt, blocks/). Done marker: the detach rc file
   `tt-project/state/runs/5976/cpu1577.rc` holds 0.
+
+## Device side (run 5999, from 23:40 EST 12-08)
+- Per-block device dump: `run1577.sh <commit> <label> <budget|check> <inside> [<force>]` (driver `drive_blocks1577.py`,
+  pytest `test_t1577`), chain `chain1577.sh <name> <label> <inside> [<force>] [<max jobs>]`, submit `blx04-submit.sh`.
+  Head 632e733c6260 on shared build /home/smarton/fasth3/data/builds/f1d42f712847, tree copy and kernel cache under
+  /home/smarton/fasth3/data/t1577 (`tree-632e733c6260`, `jit`). Label `flashorefp` = arm O switches + the CPU run's
+  prompt rows (t1517 `ref-prompt-s42.npz`), so the text encoder's own error is out.
+- blx04 job 350 (queued 23:49 EST 12-08, preemptable, 600 s): chain `c1577a` detached as `chain1577`
+  (`tt-project/state/runs/5999/chain1577.{log,rc}`; state `c1577a.state`; resubmits once on exit 7).
+  Output: /home/smarton/fasth3/data/t1577/dev/flashorefp/blocks/ (`meta.json` complete = true when whole).
+- CPU forward cpu1577 (run 5976's detach, pids 1012244/1012265): 23 block files at 23:53 EST, about 2 min a block;
+  done marker `tt-project/state/runs/5976/cpu1577.rc`. It holds task 1577's fasth3-cpu lock: no other CPU batch of
+  this task until it ends. Never start a second one.
+- Sign-crop measure: `sway.py` here is a copy of /home/smarton/chat-run/flash1208/sway.py (that folder is another
+  party's: read only). Not yet validated on the served clips (needs fasth3-cpu, so after cpu1577 ends):
+  expect 0 px on `h3-hyperflow-i2v-s{44,42,43}.mp4`, Flash i2v seed 43 207 px (frames 131-133), seed 45 58 px.
+
+## Check job (update of 20:13 PST 12-08): 10 s first-picture clips, seeds 42/43/45, as served against arm O
+- Files: `drive_clips1577.py` (copy of `t1581/drive_flash1581.py`, seed 45 added to the plan token), `run1577c.sh`,
+  `chain1577c.sh`; out /home/smarton/fasth3/data/t1577/clips/<label> (`flashs10` as served, `flasho10` arm O);
+  plan `ex4s-n243-f6-a-s42,ex4s-n243-f6-a-s43,ex4s-n243-f6-a-s45`.
+- Pass line: `PASSLINE.md` (written before any clip is opened; never rewritten).
+- Pairs go under /home/smarton/fasth3/private/flash/camera-hold/ (record the folder with `ttp machines change add`).
+
+## Next steps (in order)
+1. When job 350 and cpu1577 are done: write `cmp1577.py` (per block rel L2 and PCC, video and audio rows apart;
+   entry: hidden-in against `block-in.pt`, rope, `-mod` rows), table to `tt-project/t1577/blocks-table.md`,
+   `ttp note "FIRST: ..."` naming the block or 'none jumps'. A jump: one inner dump job
+   (`chain1577.sh c1577b flashorefp <block> - 1`). Even growth: report the curve and the fidelity lever, stop.
+2. Check job clips: sway.py copy + difference video under each colour video; `FIRST:` line with the six shifts.
+3. result.json with `message`, acceptance rows for the fix task, job ids, what was not checked.
