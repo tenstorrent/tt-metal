@@ -43,7 +43,7 @@
   cmd: TT_METAL_CLEAR_L1=1 TT_METAL_DEVICE_PROFILER=0 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config ./tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_ubench_at_least_2x2_mesh.yaml
   skus:
     bh_quietbox_2:
-      timeout: 20
+      timeout: 4  # test step ~2m05s on 4 runs
     bh_loudbox:
       timeout: 5
   team: scaleout
