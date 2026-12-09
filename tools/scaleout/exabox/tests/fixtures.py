@@ -16,6 +16,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
+
+def fresh_sudo_cache(case: unittest.TestCase) -> None:
+    """Empty diag.common's per-process sudo listing caches for *case*, and again when it ends: a fake subprocess.run
+    that answers `sudo -n -l` must not leak its list into, or be skipped by, another test."""
+    from diag import common
+
+    for cached in (common.sudo_rules, common.raw_argv):
+        cached.cache_clear()
+        case.addCleanup(cached.cache_clear)
+
+
 # Opaque caller-supplied path recorded as artifact_uri; never read from disk.
 ARTIFACT_DIR = "/tmp/exabox/physical_validation/example"
 

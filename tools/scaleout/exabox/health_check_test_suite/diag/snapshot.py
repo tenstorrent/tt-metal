@@ -16,6 +16,8 @@ import subprocess
 from pathlib import Path
 
 from .common import log, run
+from .eth_status import dev_bdfs
+from .galaxy import format_bdf
 from .model import PASS, SKIP, Check, Phase
 
 # Default provisioned tt-smi path (metal team deploy hosts; absent on debug units).
@@ -59,18 +61,37 @@ def detect_tt_smi_version(tt_smi: str) -> tuple[int, ...] | None:
     return tuple(int(x) for x in m.groups())
 
 
-def take_snapshot(tt_smi: str, out_path: Path) -> dict:
+SNAPSHOT_TIMEOUT_S = 120
+
+
+def take_snapshot(tt_smi: str, out_path: Path, timeout: float = SNAPSHOT_TIMEOUT_S) -> dict:
     """tt-smi -f <out_path>. Always executes — read-only operation.
 
-    Use --input-snapshot for fully-offline runs."""
+    A hung chip can stall tt-smi; past ``timeout`` it is a RuntimeError like any
+    other failed snapshot. Use --input-snapshot for fully-offline runs."""
     log(f"$ {tt_smi} -f {out_path}")
-    cp = subprocess.run([tt_smi, "-f", str(out_path)], capture_output=True, text=True)
+    try:
+        # An argv list, no shell: tt_smi is the executable file resolve_tt_smi() found.
+        cp = subprocess.run([tt_smi, "-f", str(out_path)], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"tt-smi -f timed out after {timeout:g} s") from None
     if cp.returncode != 0:
         raise RuntimeError(f"tt-smi -f failed (rc={cp.returncode}): {cp.stderr or cp.stdout}")
     if not out_path.exists():
         raise RuntimeError(f"snapshot file not written: {out_path}")
     with out_path.open() as f:
         return json.load(f)
+
+
+# tt-umd's error for a chip whose PCIe reads come back all ones; the ID is its device node number.
+UNREAD_ID = re.compile(r"Read 0xffffffff over PCIe ID (\d+)")
+
+
+def unread_chips(error: str, sys_root: Path = Path("/sys")) -> list[str]:
+    """The chips a failed snapshot read as all ones, as format_bdf names them (the ID when sysfs does not map it)."""
+    nodes = dev_bdfs(sys_root)
+    ids = sorted({int(i) for i in UNREAD_ID.findall(error)})
+    return [format_bdf(nodes[i]) if i in nodes else f"PCIe ID {i}" for i in ids]
 
 
 def parse_fru_print(text: str) -> list[dict]:

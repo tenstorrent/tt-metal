@@ -8,22 +8,51 @@ Also run after every pre-test reset, against a fresh snapshot (see resets.py).
 """
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 
 from .galaxy import (
-    BOARD_ID_PREFIX_REVAB,
-    BOARD_ID_PREFIX_REVC,
     BOARD_REV_EXPECTATIONS,
     ETH_EXAMAX_BY_ASIC,
     ETH_INTERNAL_BY_ASIC,
+    EXPECTED_BDFS,
     EXPECTED_CHIP_COUNT,
+    REV_LABEL_SEP,
     TRAY_TO_UBB_NIBBLE,
     UBB_NIBBLE_TO_TRAY,
     expected_bdf,
     format_bdf,
     parse_bdf_physical,
+    rev_expectations,
+    rev_labels,
 )
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
+from .naming import blamed, chip
+
+# Check names the verdict's rows match on.
+PCIE_ENUM_COUNT = "pcie_enum_count"
+ASIC_LOCATION_PER_UBB = "asic_location_per_ubb"
+PCIE_GEN = "pcie_gen"
+PCIE_LANE_WIDTH = "pcie_lane_width"
+ASIC_THERMAL_PRECHECK = "asic_thermal_precheck"
+GDDR_TRAINING_PER_CHANNEL = "gddr_training_per_channel"
+GDDR_BIST_PER_CHANNEL = "gddr_bist_per_channel"
+DRAM_STATUS = "dram_status"
+ETH_SPEED = "eth_speed"
+GDDR_DBI_FW = "gddr_dbi_fw"
+GDDR_DBI_MIN_FW = (19, 17, 1)  # older FW bundles give GDDR DBI errors
+
+
+def fw_bundles(versions) -> tuple[list[str], list[str]]:
+    """(parsed FW bundle versions, those older than GDDR_DBI_MIN_FW); one that does not parse is not judged."""
+    known = {v: tuple(map(int, m.groups())) for v in versions if (m := re.match(r"(\d+)\.(\d+)\.(\d+)", str(v)))}
+    return sorted(known), sorted(v for v, t in known.items() if t < GDDR_DBI_MIN_FW)
+
+
+def _parts(bdfs) -> list[str]:
+    """Check.parts for these BDFs: each chip once, named by tray and ASIC."""
+    return [format_bdf(b) for b in dict.fromkeys(bdfs)]
+
 
 # GDDR train+BIST bitmask layout — tt-system-firmware telemetry.h:103-118.
 # Exposed by tt-smi -s as smbus_telem.DDR_STATUS (legacy WH name; on BH this is
@@ -39,9 +68,11 @@ def detect_board_rev(devs: list[dict]) -> tuple[str | None, dict[str, list[str]]
     """Classify chips by board ID prefix → revision.
 
     Returns (rev_label, per_rev_bdfs).
-    rev_label is 'RevA/B', 'RevC', or None when chips are mixed or any chip
-    has an unrecognised board_id (callers should treat None as indeterminate
-    and surface a FAIL on the board_rev check).
+    rev_label is a BOARD_REV_EXPECTATIONS key. When the chips carry several known revisions
+    whose expected values are identical (0x473 beside 0x474), it is their keys joined by
+    REV_LABEL_SEP in table order. It is None when any chip has an unrecognised board_id or
+    the known revisions expect different values: the caller reports that on the board_rev
+    check and skips the rev-dependent checks, as no baseline is safe to pick.
     per_rev_bdfs maps each observed bucket label (including 'unknown:<prefix>')
     to its list of BDFs, for diagnostic output.
     """
@@ -49,22 +80,166 @@ def detect_board_rev(devs: list[dict]) -> tuple[str | None, dict[str, list[str]]
     for d in devs:
         bid = (d.get("board_info") or {}).get("board_id") or ""
         bdf = (d.get("board_info") or {}).get("bus_id", "?")
-        if bid.startswith(BOARD_ID_PREFIX_REVAB):
-            per_rev["RevA/B"].append(bdf)
-        elif bid.startswith(BOARD_ID_PREFIX_REVC):
-            per_rev["RevC"].append(bdf)
-        else:
-            per_rev[f"unknown:{bid[:8] or '<empty>'}"].append(bdf)
-    buckets = list(per_rev.keys())
-    if len(buckets) == 1 and buckets[0] in BOARD_REV_EXPECTATIONS:
-        return buckets[0], dict(per_rev)
+        rev = next((r for r, e in BOARD_REV_EXPECTATIONS.items() if bid.startswith(e["board_id_prefix"])), None)
+        per_rev[rev or f"unknown:{bid[:8] or '<empty>'}"].append(bdf)
+    known = [r for r in BOARD_REV_EXPECTATIONS if r in per_rev]
+    if known and len(known) == len(per_rev) and len(_expected_values(known)) == 1:
+        return REV_LABEL_SEP.join(known), dict(per_rev)
     return None, dict(per_rev)
+
+
+def _is_newer_ubb_rev(prefix: str) -> bool:
+    """True for a UBB board id prefix (0000047<digit>) whose revision digit is above every table entry's."""
+    newest = max(e["board_id_prefix"] for e in BOARD_REV_EXPECTATIONS.values())
+    return re.fullmatch(r"0000047[0-9a-f]", prefix) is not None and prefix > newest
+
+
+def _expected_values(labels: list[str]) -> set[tuple]:
+    """The distinct expected values (everything but the prefix) the given BOARD_REV_EXPECTATIONS keys carry."""
+    return {
+        tuple(sorted((k, v) for k, v in BOARD_REV_EXPECTATIONS[r].items() if k != "board_id_prefix")) for r in labels
+    }
+
+
+def pcie_enum_check(devs: list[dict], name: str = PCIE_ENUM_COUNT) -> Check:
+    """All 32 chips present in the snapshot's device list; on a short count, the slots that did not show up
+    (set diff against the full 32-BDF Galaxy 6U topology). Also run on the post-test snapshot."""
+    n = len(devs)
+    actual_bdfs = sorted((d.get("board_info") or {}).get("bus_id", "") for d in devs)
+    missing_bdfs_enum = sorted(set(EXPECTED_BDFS) - set(actual_bdfs))
+    enum_details = f"{n}/{EXPECTED_CHIP_COUNT} chips enumerated"
+    if missing_bdfs_enum:
+        enum_details += "; missing: " + ", ".join(format_bdf(b) for b in missing_bdfs_enum)
+    return Check(
+        name=name,
+        status=PASS if n == EXPECTED_CHIP_COUNT else FAIL,
+        details=enum_details,
+        data={
+            "actual": n,
+            "expected": EXPECTED_CHIP_COUNT,
+            "missing_bdfs": missing_bdfs_enum,
+            "missing": [chip(b) for b in missing_bdfs_enum],
+            "blamed_chips": blamed(missing_bdfs_enum),
+            "actual_bdfs": actual_bdfs,
+        },
+        ip="pcie",
+        parts=_parts(missing_bdfs_enum),
+    )
+
+
+# Plausible range of each tt-smi telemetry reading; anything else (the 65535 and 0xFFFF sentinels, 0, negative,
+# text) is garbage and is never judged.
+PLAUSIBLE = {
+    "asic_temperature": (1.0, 150.0),
+    "power": (1.0, 1000.0),
+    "current": (1.0, 2000.0),
+    "voltage": (0.3, 1.5),
+}
+# C8 WARN thresholds: max temperature, power, current and min vcore.
+C8_TEMP_C, C8_POWER_W, C8_CURRENT_A, C8_VCORE_V = 75.0, 320.0, 400.0, 0.66
+
+
+def _reading(d: dict, key: str) -> float | None:
+    """The chip's telemetry value for ``key``, or None when missing or implausible."""
+    try:
+        v = float(d.get("telemetry", {}).get(key))
+    except (TypeError, ValueError):
+        return None
+    lo, hi = PLAUSIBLE[key]
+    return v if lo <= v <= hi else None
+
+
+def _thermal_and_telemetry(devs: list[dict], phase: Phase) -> None:
+    """``asic_thermal_precheck`` (FAIL at a chip's thermal limit, WARN within 20 C of it) and ``c8_telemetry`` (WARN)."""
+    # 14. ASIC thermal pre-check (JSON only). Each chip is judged against its own
+    # thm_limit (110 °C when missing): FAIL at or over it, WARN within 20 °C below it.
+    # Readings outside 1-150 °C are torn reads and are ignored, with a WARN naming the chip.
+    temps, ignored, limits = [], [], {}
+    for d in devs:
+        tel = d.get("telemetry", {})
+        bdf = d["board_info"]["bus_id"]
+        # a reading that is there but implausible is ignored (per reading, as the C8 check does)
+        ignored += [
+            {"bdf": bdf, **chip(bdf), "reading": k}
+            for k in PLAUSIBLE
+            if tel.get(k) is not None and _reading(d, k) is None
+        ]
+        t = _reading(d, "asic_temperature")
+        if t is None:
+            continue
+        try:
+            lim = float(d.get("limits", {}).get("thm_limit", 110))
+        except (ValueError, TypeError):
+            lim = 110.0
+        temps.append((bdf, t))
+        limits[bdf] = lim
+    if temps or ignored:
+        hottest_bdf, hottest_t = max(temps, key=lambda x: x[1]) if temps else (None, None)
+        over = [b for b, t in temps if t >= limits[b]]
+        warm = [b for b, t in temps if limits[b] - 20 <= t < limits[b]]
+        # a temperature outside 1-150 °C is not judged, and a real 151 °C chip must not pass silently: WARN naming the chip
+        unjudged = [i["bdf"] for i in ignored if i["reading"] == "asic_temperature"]
+        status = FAIL if over else WARN if warm or unjudged else PASS
+        hot = dict(temps)
+        notes = [f"{format_bdf(b)} {hot[b]:.1f}°C at limit {limits[b]:g}°C" for b in over + warm]
+        notes += [f"{format_bdf(b)} temperature reading outside 1-150°C, not judged" for b in unjudged]
+        notes = notes or ["no chip within 20°C of its limit"]
+        if ignored:
+            notes.append(f"{len(ignored)} implausible readings ignored")
+        phase.add(
+            Check(
+                name=ASIC_THERMAL_PRECHECK,
+                status=status,
+                details="; ".join(notes),
+                data={
+                    "hottest_chip": hottest_bdf,
+                    "hottest_temp_c": hottest_t,
+                    "thm_limit_c": limits.get(hottest_bdf),
+                    "all_temps_c": hot,
+                    "over": over,
+                    "warm": warm,
+                    "blamed_chips": blamed(over + warm + unjudged),
+                    "ignored": ignored,
+                },
+                ip="thermal",
+                console_visible=bool(over or warm or unjudged),
+                parts=_parts(over + warm + unjudged),
+            )
+        )
+
+    # C8 telemetry: WARN on a hot, high-power, high-current or low-vcore reading; implausible readings are ignored.
+    rows = []
+    for d in devs:
+        bdf = d["board_info"]["bus_id"]
+        rows.append({"bdf": bdf, **{k: _reading(d, k) for k in PLAUSIBLE}})
+    flagged = [
+        {"bdf": r["bdf"], **chip(r["bdf"]), "why": why}
+        for r in rows
+        for why in (
+            *(["temperature"] if (r["asic_temperature"] or 0) >= C8_TEMP_C else []),
+            *(["power"] if (r["power"] or 0) >= C8_POWER_W else []),
+            *(["current"] if (r["current"] or 0) >= C8_CURRENT_A else []),
+            *(["vcore"] if r["voltage"] is not None and r["voltage"] < C8_VCORE_V else []),
+        )
+    ]
+    c8_ignored = [{"bdf": r["bdf"], "reading": k} for r in rows for k in PLAUSIBLE if r[k] is None]
+    phase.add(
+        Check(
+            name="c8_telemetry",
+            status=WARN if flagged else PASS,
+            details="; ".join(f"{format_bdf(f['bdf'])} {f['why']}" for f in flagged)
+            or f"temperature, power, current and vcore in range on {len(rows)} chips",
+            data={"flagged": flagged, "ignored": c8_ignored},
+            ip="asic",
+            parts=_parts(f["bdf"] for f in flagged),
+        )
+    )
 
 
 def validate_snapshot(snap: dict, phase: Phase) -> str | None:
     """Run all snapshot checks. Returns the detected board revision
-    ('RevA/B', 'RevC') or None if indeterminate, so the caller can record it
-    on the report.
+    (a BOARD_REV_EXPECTATIONS key, or several joined by REV_LABEL_SEP) or None if indeterminate,
+    so the caller can record it on the report.
     """
     devs = snap.get("device_info") or []
 
@@ -72,58 +247,65 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
     # show up (set diff against the full 32-BDF Galaxy 6U topology). Helps ops
     # localise the missing chip(s) without manual cross-referencing.
     n = len(devs)
-    actual_bdfs = sorted((d.get("board_info") or {}).get("bus_id", "") for d in devs)
-    all_expected_bdfs = sorted(expected_bdf(t, a) for t in range(1, 5) for a in range(1, 9))
-    missing_bdfs_enum = sorted(set(all_expected_bdfs) - set(actual_bdfs))
-    enum_details = f"{n}/{EXPECTED_CHIP_COUNT} chips enumerated"
-    if missing_bdfs_enum:
-        enum_details += "; missing: " + ", ".join(format_bdf(b) for b in missing_bdfs_enum)
-    phase.add(
-        Check(
-            name="pcie_enum_count",
-            status=PASS if n == EXPECTED_CHIP_COUNT else FAIL,
-            details=enum_details,
-            data={
-                "actual": n,
-                "expected": EXPECTED_CHIP_COUNT,
-                "missing_bdfs": missing_bdfs_enum,
-                "actual_bdfs": actual_bdfs,
-            },
-            ip="pcie",
-        )
-    )
+    phase.add(pcie_enum_check(devs))
     if n == 0:
         return None  # nothing else we can check
 
     # 1b. Board revision — gates GDDR speed + PCIe gen expectations below.
     # RevA/B (board_id 00000471xxxxxxxx): 14G GDDR, Gen4 PCIe.
     # RevC   (board_id 00000473xxxxxxxx): 16G GDDR, Gen5 PCIe.
-    # Mixed-rev or unknown-prefix board_ids => FAIL here, downstream
-    # rev-dependent checks => SKIP. Spec: Confluence SYS-4055.
+    # UBB-rev4 (board_id 00000474xxxxxxxx): 16G GDDR, Gen5 PCIe.
+    # Revisions that expect the same values (0x473 beside 0x474) pass as one galaxy.
+    # Revisions that expect different values, or a chip with no board_id => FAIL here.
+    # A UBB board_id (0x47) with a revision digit above every one in the table => WARN with its raw value,
+    # unless a RevA/B chip sits beside it (RevA/B expects other values) => FAIL. Any other prefix (zeros, a
+    # corrupt read) => FAIL. In every case the downstream rev-dependent checks => SKIP.
     rev, per_rev_bdfs = detect_board_rev(devs)
     rev_dist = {k: len(v) for k, v in per_rev_bdfs.items()}
     if rev is not None:
-        prefix = BOARD_REV_EXPECTATIONS[rev]["board_id_prefix"]
+        parts = ", ".join(
+            f"{r} {rev_dist[r]}/{n} chips, board_id prefix {BOARD_REV_EXPECTATIONS[r]['board_id_prefix']}"
+            for r in rev_labels(rev)
+        )
         phase.add(
             Check(
                 name="board_rev",
                 status=PASS,
-                details=f"Rev: {rev} ({rev_dist[rev]}/{n} chips, board_id prefix {prefix})",
+                details=f"Rev: {rev} ({parts})",
                 data={
                     "rev": rev,
                     "distribution": rev_dist,
                     "per_rev_bdfs": per_rev_bdfs,
-                    "expectations": BOARD_REV_EXPECTATIONS[rev],
+                    "expectations": rev_expectations(rev),
                 },
                 ip="board",
             )
         )
     else:
+        known = [k for k in per_rev_bdfs if k in BOARD_REV_EXPECTATIONS]
+        unknown = {k.removeprefix("unknown:"): v for k, v in rev_dist.items() if k not in BOARD_REV_EXPECTATIONS}
+        if "<empty>" in unknown:
+            status, why = FAIL, "a chip reports no board_id"
+        elif len(_expected_values(known)) > 1:
+            status, why = FAIL, "the board revisions on this galaxy expect different values"
+        elif not all(_is_newer_ubb_rev(k) for k in unknown):
+            status = FAIL
+            why = f"board_id prefix not in the revision table: {sorted(k for k in unknown if not _is_newer_ubb_rev(k))}"
+        elif "RevA/B" in known:
+            status, why = FAIL, f"RevA/B beside a UBB revision newer than the table: {sorted(unknown)}"
+        else:
+            status = WARN
+            ids = [(d.get("board_info") or {}) for d in devs]
+            first = next(b for b in ids if (b.get("board_id") or "")[:8] in unknown)
+            why = (
+                f"UBB board_id prefix newer than the revision table: {sorted(unknown)} "
+                f"(e.g. {first.get('bus_id', '?')} board_id {first['board_id']}); GDDR speed and PCIe gen not judged"
+            )
         phase.add(
             Check(
                 name="board_rev",
-                status=FAIL,
-                details=f"indeterminate board revision: {rev_dist}",
+                status=status,
+                details=f"indeterminate board revision: {why} ({rev_dist})",
                 data={"rev": None, "distribution": rev_dist, "per_rev_bdfs": per_rev_bdfs},
                 ip="board",
             )
@@ -161,12 +343,13 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
     bad = [d["board_info"]["bus_id"] for d, ok in zip(devs, dram_ok) if not ok]
     phase.add(
         Check(
-            name="dram_status",
+            name=DRAM_STATUS,
             status=PASS if all(dram_ok) else FAIL,
             details=f"{sum(dram_ok)}/{n} dram_status=True"
             + (f"; failed: [{', '.join(format_bdf(b) for b in bad)}]" if bad else ""),
             data={"failed_chips": bad},
             ip="gddr",
+            parts=_parts(bad),
         )
     )
 
@@ -181,6 +364,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             + (f"; partial: [{', '.join(f'{format_bdf(b)}={m}' for b, m in gddr_bad[:5])}]" if gddr_bad else ""),
             data={"partial_chips": gddr_bad},
             ip="gddr",
+            parts=_parts(b for b, _ in gddr_bad),
         )
     )
 
@@ -197,6 +381,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             data={"harvested_chips": harv_bad, "distribution": dict(Counter(harv))},
             ip="asic",
             console_visible=False,
+            parts=_parts(b for b, _ in harv_bad),
         )
     )
 
@@ -231,7 +416,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
         details.append(f"expected BDFs: {missing_bdfs}")
     phase.add(
         Check(
-            name="asic_location_per_ubb",
+            name=ASIC_LOCATION_PER_UBB,
             status=PASS if asic_loc_ok else FAIL,
             details="all UBBs complete" if asic_loc_ok else "; ".join(details),
             data={
@@ -241,6 +426,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
                 "missing_bdfs": missing_bdfs,
             },
             ip="asic",
+            parts=_parts(missing_bdfs),
         )
     )
 
@@ -273,6 +459,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             + (f"; mismatches: [{'; '.join(_fmt_mismatch(m) for m in mismatches[:3])}]" if mismatches else ""),
             data={"mismatches": mismatches},
             ip="asic",
+            parts=_parts(m["bdf"] for m in mismatches),
         )
     )
 
@@ -331,6 +518,18 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             )
         )
 
+    bundles, old = fw_bundles([d.get("firmwares", {}).get("fw_bundle_version") for d in devs])
+    phase.add(
+        Check(
+            name=GDDR_DBI_FW,
+            status=WARN if old else PASS if bundles else SKIP,
+            details=f"FW bundle {', '.join(old or bundles) or 'not read'}"
+            + (" is older than 19.17.1: GDDR DBI errors" if old else ""),
+            data={"old": old},
+            ip="fw",
+        )
+    )
+
     # 8. GDDR per-channel training + BIST decoded from smbus_telem.DDR_STATUS.
     # Layout in header comment at top of file.
     train_failures: list[dict] = []
@@ -370,7 +569,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
     total_channels = n * 8
     phase.add(
         Check(
-            name="gddr_training_per_channel",
+            name=GDDR_TRAINING_PER_CHANNEL,
             status=PASS if not train_failures else FAIL,
             details=f"{total_channels - len(train_failures)}/{total_channels} channels trained"
             + (
@@ -380,11 +579,12 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             ),
             data={"failures": train_failures},
             ip="gddr",
+            parts=_parts(f["bdf"] for f in train_failures),
         )
     )
     phase.add(
         Check(
-            name="gddr_bist_per_channel",
+            name=GDDR_BIST_PER_CHANNEL,
             status=PASS if not bist_failures else FAIL,
             details=f"{total_channels - len(bist_failures)}/{total_channels} channels BIST passed"
             + (
@@ -394,6 +594,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             ),
             data={"failures": bist_failures},
             ip="gddr",
+            parts=_parts(f["bdf"] for f in bist_failures),
         )
     )
 
@@ -433,7 +634,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
 
     phase.add(
         Check(
-            name="pcie_lane_width",
+            name=PCIE_LANE_WIDTH,
             status=PASS if not lane_mismatches else FAIL,
             details=(
                 f"{n - len(lane_mismatches)}/{n} chips at expected lane width "
@@ -446,6 +647,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             ),
             data={"mismatches": lane_mismatches},
             ip="pcie",
+            parts=_parts(m["bdf"] for m in lane_mismatches),
         )
     )
 
@@ -459,7 +661,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
     if rev is None:
         phase.add(
             Check(
-                name="pcie_gen",
+                name=PCIE_GEN,
                 status=SKIP,
                 details="board_rev indeterminate; cannot pick expected gen (see board_rev)",
                 data={"per_chip": dict(per_chip_gen), "expected": None, "rev": None},
@@ -467,7 +669,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             )
         )
     else:
-        expected_gen = BOARD_REV_EXPECTATIONS[rev]["pcie_gen"]
+        expected_gen = rev_expectations(rev)["pcie_gen"]
 
         # WARN only on chips trained *below* the rev's expected gen (the known
         # down-train bug). Above-expected is silicon-out-of-spec but not a
@@ -491,7 +693,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             bits.append(f"above-spec: {', '.join(format_bdf(bdf) for bdf, _ in over)}")
         phase.add(
             Check(
-                name="pcie_gen",
+                name=PCIE_GEN,
                 status=WARN if under else PASS,
                 details="; ".join(bits),
                 data={
@@ -502,6 +704,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
                     "rev": rev,
                 },
                 ip="pcie",
+                parts=_parts(bdf for bdf, _ in under),
             )
         )
 
@@ -519,7 +722,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             )
         )
     else:
-        expected_speed = BOARD_REV_EXPECTATIONS[rev]["gddr_speed"]
+        expected_speed = rev_expectations(rev)["gddr_speed"]
         gddr_speed_bad = [
             (d["board_info"]["bus_id"], d["board_info"].get("dram_speed"))
             for d in devs
@@ -544,13 +747,14 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
                     "rev": rev,
                 },
                 ip="gddr",
+                parts=_parts(b for b, _ in gddr_speed_bad),
             )
         )
 
     # 12. ETH speed — no eth speed field in tt-smi 4.1.2 or 5.1.1 schema.
     phase.add(
         Check(
-            name="eth_speed",
+            name=ETH_SPEED,
             status=SKIP,
             details="no eth speed field in tt-smi snapshot schema",
             data={},
@@ -558,9 +762,12 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
         )
     )
 
-    # 12b. ETH links up — verify internal (non-QSFP) ports report as live.
-    # Expected per chip = (Internal | ExaMAX) & ENABLED_ETH. Compare to
-    # ETH_LIVE_STATUS masked to the same non-QSFP set.
+    # 12b. ETH links up — verify on-host internal (non-QSFP) ports report link up.
+    # Expected per chip = (Internal | ExaMAX) & ENABLED_ETH. Compare to the
+    # link-up half of ETH_LIVE_STATUS (bits 16-31; bits 0-15 are the port
+    # heartbeats, which stop while a workload owns the ports) masked to the
+    # same set. QSFP ports lead to other hosts or loop back on this one;
+    # eth_status_cabling judges those.
     #
     # The port-topology tables (ETH_INTERNAL_BY_ASIC, ETH_EXAMAX_BY_ASIC) are
     # indexed by *physical* ASIC_LOCATION (the chip's slot on the UBB, fixed
@@ -592,7 +799,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
         loc = _phys_asic_loc(d)
         live_str = d.get("smbus_telem", {}).get("ETH_LIVE_STATUS")
         try:
-            live = int(live_str, 16) if live_str is not None else None
+            live = int(live_str, 16) >> 16 & 0xFFFF if live_str is not None else None
         except (ValueError, TypeError):
             live = None
         live_status_vals.append(live)
@@ -661,6 +868,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
                 ),
                 data={"failures": eth_link_failures},
                 ip="eth",
+                parts=_parts(f["bdf"] for f in eth_link_failures),
             )
         )
     else:
@@ -715,34 +923,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             )
         )
 
-    # 14. ASIC thermal pre-check — kept in JSON only.
-    temps = []
-    for d in devs:
-        t = d.get("telemetry", {}).get("asic_temperature")
-        if t is not None:
-            try:
-                temps.append((d["board_info"]["bus_id"], float(t)))
-            except (ValueError, TypeError):
-                pass
-    if temps:
-        hottest_bdf, hottest_t = max(temps, key=lambda x: x[1])
-        thm_limit = float(devs[0].get("limits", {}).get("thm_limit", 110))
-        threshold = thm_limit - 20  # idle should be well below throttle
-        status = PASS if hottest_t < threshold else WARN
-        phase.add(
-            Check(
-                name="asic_thermal_precheck",
-                status=status,
-                details=f"hottest chip {hottest_bdf} @ {hottest_t:.1f}°C (limit {thm_limit}°C)",
-                data={
-                    "hottest_chip": hottest_bdf,
-                    "hottest_temp_c": hottest_t,
-                    "thm_limit_c": thm_limit,
-                    "all_temps_c": dict(temps),
-                },
-                ip="thermal",
-                console_visible=False,
-            )
-        )
+    # 14. ASIC thermal pre-check and C8 telemetry (JSON only).
+    _thermal_and_telemetry(devs, phase)
 
     return rev

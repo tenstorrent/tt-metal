@@ -1,0 +1,383 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""The links stage's pair test and sweep.
+
+pair   every chip-to-chip Ethernet link UMD discovers, tested as a 2-chip all-gather of each linked pair (galaxy/fabric_repro.py,
+       data checked bit for bit); pairs run in rounds, no chip in two pairs of a round
+sweep  after a link or CCL failure or a hang (in the pair test or a bus-bar step): tt-smi -glx_reset with its rescan and recount,
+       then the links are read again and the pair test runs again, no new round past the sweep's cap. Where no reset can
+       run (no tt-smi) the sweep runs on the chips as they are; a refused reset gate or a chip still missing after the
+       reset ends it
+
+The QSFP-DD cables of ports 9, 10, 13, 14 are judged only against cable layouts the caller passes in as data (stage
+config cable_layouts); with none, they are not judged.
+
+Ethernet bandwidth is judged once, by the tests' eth_bandwidth: the pair test judges data and hangs only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Callable
+
+from .busbar import GALAXY_DIR, SETUP_ERR, STOP_GRACE_S, hardware_error
+from .common import emit_result, emit_running, kill_process_group, log
+from .galaxy import UBB_ETH_PORT_OF, UBB_ETH_PORTS, format_bdf, parse_bdf_physical
+from .model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Check, Phase
+from .naming import chip, link_end
+
+LINKS_PAIR, LINKS_SWEEP = "links_pair", "links_sweep"
+SETUP_S = 60
+PAIR_S, SWEEP_S, OP_TIMEOUT_S, COMPILE_S = 10, 300, 30, 60  # a round waits PAIR_S + OP_TIMEOUT_S + COMPILE_S at most
+DATA_MISMATCH_RC = 4  # fabric_repro's exit code for a bit-for-bit mismatch
+DISCOVER = """import json, tt_umd as u
+cd = u.TopologyDiscovery.create_cluster_descriptor()
+print(json.dumps({"bdfs": {int(k): v for k, v in cd.get_chip_pci_bdfs().items()},
+                  "links": {int(c): {int(ch): [int(rc), int(rch)] for ch, (rc, rch) in v.items()}
+                            for c, v in cd.get_ethernet_connections().items()}}))"""
+
+
+def discover(tt_metal: Path) -> dict:
+    """UMD's chips and links, read in a child process so this one holds no device: {"bdfs": {chip: bdf}, "links": ...}."""
+    out = subprocess.run([sys.executable, "-c", DISCOVER], capture_output=True, text=True, timeout=SETUP_S, check=True)
+    d = json.loads(out.stdout.strip().splitlines()[-1])
+    return {
+        "bdfs": {int(k): v for k, v in d["bdfs"].items()},
+        "links": {int(c): {int(ch): v for ch, v in m.items()} for c, m in d["links"].items()},
+    }
+
+
+class SweepSkipped(Exception):
+    """The reset callback's refusal (the reset gate said no): the sweep does not run; the message says why."""
+
+
+def pairs(links: dict) -> list[list[tuple[int, int, list[int]]]]:
+    """Linked chip pairs as rounds of (a, b, a's channels): greedy edge colouring, most-connected chips first."""
+    chans: dict[tuple[int, int], set[int]] = {}
+    for c, m in links.items():
+        for ch, (rc, rch) in m.items():
+            a, b = sorted((int(c), int(rc)))
+            chans.setdefault((a, b), set()).add(int(ch) if int(c) == a else int(rch))
+    deg: dict[int, int] = {}
+    for a, b in chans:
+        deg[a], deg[b] = deg.get(a, 0) + 1, deg.get(b, 0) + 1
+    rounds: list[list[tuple[int, int, list[int]]]] = []
+    busy: list[set[int]] = []
+    for a, b in sorted(chans, key=lambda e: (-(deg[e[0]] + deg[e[1]]), e)):
+        i = next((i for i, r in enumerate(busy) if a not in r and b not in r), len(rounds))
+        if i == len(rounds):
+            rounds.append([])
+            busy.append(set())
+        rounds[i].append((a, b, sorted(chans[(a, b)])))
+        busy[i].update((a, b))
+    return rounds
+
+
+def umd_index(bdfs: list[str], sys_root: Path = Path("/sys")) -> list[int] | None:
+    """The TT_VISIBLE_DEVICES index of each BDF: its rank among the PCI devices with a tt-kmd node, sorted by address
+    (UMD's own order, not the /dev number). None when one has no node (off the bus)."""
+    root = sys_root / "bus/pci/devices"
+    live = (
+        sorted(d.name for d in root.iterdir() if any((d / "tenstorrent").glob("tenstorrent!*")))
+        if root.is_dir()
+        else []
+    )
+    full = [b if b.count(":") == 2 else f"0000:{b}" for b in bdfs]
+    return [live.index(b) for b in full] if all(b in live for b in full) else None
+
+
+def _short(bdf: str) -> str:
+    return bdf.replace("0000:", "")
+
+
+def _label(disc: dict, a: int, b: int) -> str:
+    return f"{_short(disc['bdfs'][a])}-{_short(disc['bdfs'][b])}"
+
+
+def link_ends(disc: dict, a: int, b: int, channels: list[int]) -> list[dict]:
+    """The links of pair (a, b) by their *channels* on chip a, each end named by tray, port, ASIC and BDF (naming.link_end)."""
+    return [
+        {"a": link_end(disc["bdfs"][a], ch), "b": link_end(disc["bdfs"][b], disc["links"][a][ch][1])} for ch in channels
+    ]
+
+
+def name_chips(report: dict) -> None:
+    """Add to every check of the *report*: ``bdf``, ``tray`` and ``asic`` (parallel lists, one entry per Galaxy chip the check
+    blames, empty when it blames none) and ``link_ends`` (the links it names). A check blames chips in its data:
+    ``blamed_chips`` (only the failing or warned ones, as naming.chip), the ends of ``link_ends`` and its ``parts``
+    (the chips as format_bdf names them); nothing is read from its text."""
+    for phase in report["phases"].values():
+        for c in phase["checks"]:
+            d = c["data"]
+            ends = d.get("link_ends", [])
+            bdfs = [m["bdf"] for m in d.get("blamed_chips", [])] + [e["bdf"] for link in ends for e in link.values()]
+            bdfs += [p.split()[0] for p in c.get("parts", [])]
+            named = {b: n for b in bdfs if (n := chip(b))["tray"] is not None}
+            c["bdf"], c["tray"], c["asic"] = ([n[k] for n in named.values()] for k in ("bdf", "tray", "asic"))
+            c["link_ends"] = ends
+
+
+CABLE_PORTS = (9, 10, 13, 14)
+FAMILY_PORTS = range(1, 7)  # the QSFP-DD ports whose cables tell a layout's family
+
+
+def cable_check(disc: dict, layouts: list[dict]) -> Check:
+    """links_cables: the closest of the caller's *layouts* ({"name", "cables": {port: [[tray, tray], ...]}, "ring": [port,
+    ...], optional "family": {port: [[tray, tray], ...]} of ports 1-6}) to the lanes up on CABLE_PORTS (fewest expected
+    lanes absent plus lanes not its own; a tie to the layout with more lanes), none with fewer cables than the floor the
+    box's family sets: the first layout whose "family" lanes hold the box's ports 1-6 lanes (none up: no floor), which wins a tie.
+    One WARN per absent cable, both ends by tray, port, ASIC and BDF; FAIL when it is on a ring port of a
+    layout not marked "confirmed": false (that layout's absent cables are WARNs, not judged); WARN
+    'layout unknown' with the lanes seen when the closest leaves lanes unexplained. A lane is absent only when both its
+    chips are on PCIe."""
+    on = {c: parse_bdf_physical(b) for c, b in disc["bdfs"].items()}
+    bdf = {on[c]: b for c, b in disc["bdfs"].items() if on[c]}
+
+    def lanes(spec: dict) -> set:  # (port, lower tray, higher tray, ASIC, channel)
+        return {
+            (int(p), a, b, asic, ch)
+            for p, pairs_ in spec.items()
+            for a, b in pairs_
+            for asic, ch in UBB_ETH_PORTS[("QSFP_DD", int(p))]
+            if (a, asic) in bdf and (b, asic) in bdf
+        }
+
+    def seen_on(ports) -> set:
+        found = set()
+        for c, m in disc["links"].items():
+            for ch, (rc, rch) in m.items():
+                if on.get(c) and on.get(rc) and on[c][0] < on[rc][0]:
+                    e, f = UBB_ETH_PORT_OF.get((on[c][1], ch)), UBB_ETH_PORT_OF.get((on[rc][1], rch))
+                    if e == f and e and e[0] == "QSFP_DD" and e[1] in ports:
+                        found.add((e[1], on[c][0], on[rc][0], on[c][1], ch))
+        return found
+
+    up, low = seen_on(CABLE_PORTS), seen_on(FAMILY_PORTS)
+    cables = [sum(map(len, lay["cables"].values())) for lay in layouts]
+    floor = next((i for i, lay in enumerate(layouts) if low and low <= lanes(lay.get("family", {}))), None)
+    fits = []
+    for i, lay in enumerate(layouts):
+        if floor is None or cables[i] >= cables[floor]:
+            want = lanes(lay["cables"])
+            fits.append((len(want - up) + len(up - want), -len(want), i != floor, i, want))
+    *_, i, want = min(fits)
+    name, ring = layouts[i]["name"], layouts[i].get("ring", [])
+    confirmed = layouts[i].get("confirmed", True)
+    missing = []
+    for p, a, b in sorted({k[:3] for k in want - up}):
+        absent = sorted(k[3:] for k in want - up if k[:3] == (p, a, b))
+        ends = [{"a": link_end(bdf[(a, asic)], ch), "b": link_end(bdf[(b, asic)], ch)} for asic, ch in absent]
+        missing.append({"port": p, "trays": [a, b], "ring": confirmed and p in ring, "ends": ends})
+    unknown = up - want
+    seen = ", ".join(f"tray {a}<->{b} port {p} ASIC U{asic} ch {ch}" for p, a, b, asic, ch in sorted(up))
+    status = FAIL if any(m["ring"] for m in missing) else WARN if missing or unknown else PASS
+    details = (
+        f"cable layout {name}{'' if confirmed else ' (not confirmed, absent cables not judged)'}: {len(missing)} cables absent"
+        + (f"; layout unknown, lanes up: {seen}" if unknown else "")
+    )
+    return Check(
+        name="links_cables",
+        status=status,
+        ip="eth",
+        details=details[:400],
+        data={
+            "layout": name,
+            "missing": missing,
+            "unknown": bool(unknown),
+            "seen": seen,
+            "link_ends": [e for m in missing for e in m["ends"]],
+        },
+    )
+
+
+def _start_pair(d: Path, lab: str, idx: list[int], seconds: int, tt_metal: Path) -> subprocess.Popen:
+    """The 2-chip all-gather of the chips at UMD indices *idx*, logging to <d>/<lab>.log."""
+    # A whole-box TT_MESH_GRAPH_DESC_PATH (torus-cabled units) would replace the pair's own discovered 2-chip topology.
+    env = {k: v for k, v in os.environ.items() if k != "TT_MESH_GRAPH_DESC_PATH"}
+    # The pair runs from the installed wheel or the bundle, as the suite itself does: this python, cwd = galaxy/, and
+    # the wheel's own kernels. A source tree's sources (a checkout without the fabric router headers) never JIT-build it.
+    for k in ("TT_METAL_HOME", "TT_METAL_RUNTIME_ROOT"):
+        if Path(env.get(k, "/")).resolve() == tt_metal.resolve():
+            del env[k]
+    env.update(TT_VISIBLE_DEVICES=",".join(map(str, idx)), TT_METAL_OPERATION_TIMEOUT_SECONDS=str(OP_TIMEOUT_S))
+    argv = [sys.executable, str(GALAXY_DIR / "fabric_repro.py"), "--n", "2", "--seconds", str(seconds)]
+    argv += ["--rows", str(d / f"{lab}.rows"), "--beat", str(d / f"{lab}.beat"), "--label", lab]
+    with open(d / f"{lab}.log", "w") as f:
+        return subprocess.Popen(
+            argv, stdout=f, stderr=subprocess.STDOUT, env=env, cwd=str(GALAXY_DIR), start_new_session=True
+        )
+
+
+def _round(d: Path, r: list, disc: dict, seconds: int, tt_metal: Path, sys_root: Path) -> list[dict]:
+    """Run the pairs of round *r* together, *seconds* each; the failed or hung ones."""
+    failed, jobs = [], []
+    try:
+        for a, b, ch in r:
+            ba, bb, ends = disc["bdfs"][a], disc["bdfs"][b], link_ends(disc, a, b, ch)
+            lab, idx = _label(disc, a, b), umd_index([ba, bb], sys_root)
+            fail = {"pair": lab, "channels": ch, "ends": ends, "chips": [ba, bb]}
+            if idx is None:
+                gone = " and ".join(_short(x) for x in (ba, bb) if umd_index([x], sys_root) is None)
+                failed.append({**fail, "why": f"no tt-kmd node on {gone}: not opened"})
+                continue
+            jobs.append((fail, _start_pair(d, lab, idx, seconds, tt_metal)))
+        deadline = time.monotonic() + seconds + OP_TIMEOUT_S + COMPILE_S  # the round's pairs run together: one limit
+        for fail, p in jobs:
+            try:
+                rc = p.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                rc = None
+                kill_process_group(p, STOP_GRACE_S)
+            if rc is None:
+                failed.append({**fail, "why": "hung"})
+            elif rc:
+                # A kernel build error or a missing option is a gap in the install, not a fault of the pair's links,
+                # unless the log also shows an ethernet timeout or a hang error (a traceback comes with a setup error too).
+                text = "" if rc == DATA_MISMATCH_RC else (d / f"{fail['pair']}.log").read_text(errors="replace")
+                m = None if hardware_error(text.splitlines()) else SETUP_ERR.search(text)
+                why = "data mismatch" if rc == DATA_MISMATCH_RC else f"rc {rc}"
+                failed.append({**fail, "why": why, **({"setup": m.group(0)[:200]} if m else {})})
+    finally:
+        for _, p in jobs:
+            if p.poll() is None:
+                kill_process_group(p, STOP_GRACE_S)
+    return failed
+
+
+def pair_test(
+    phase: Phase,
+    out: Path,
+    name: str,
+    seconds: int,
+    disc: dict,
+    tt_metal: Path,
+    dry_run: bool = False,
+    sys_root: Path = Path("/sys"),
+    cap_s: float | None = None,
+    max_rounds: int | None = None,
+) -> bool:
+    """One 2-chip all-gather per linked pair, *seconds* each, a round at a time; with *cap_s*, no round starts after
+    cap_s s and its pairs are reported not reached; with *max_rounds* (smoke), only the first rounds are the test, so
+    the later pairs are no pairs of it and are not reported. Adds the check *name* (FAIL on a failed or hung pair, else
+    SKIP when a pair was not reached or UMD found no pair at all, else PASS); True when a pair failed or hung."""
+    rounds, failed, missed = pairs(disc["links"])[:max_rounds], [], []
+    n = sum(len(r) for r in rounds)
+    if dry_run:
+        cap = f", {cap_s:g} s in total" if cap_s is not None else ""
+        log(f"[dry-run] {name}: {n} pairs in {len(rounds)} rounds, {seconds} s each{cap}")
+        print(f"  {name:30} (dry-run)")
+        phase.add(Check(name=name, status=SKIP, details="dry run", ip="eth"))
+        return False
+    d = out / name
+    d.mkdir(parents=True, exist_ok=True)
+    emit_running(name)
+    start = time.monotonic()
+    for r in rounds:
+        if cap_s is not None and time.monotonic() - start >= cap_s:
+            missed += [
+                {"pair": _label(disc, a, b), "channels": ch, "ends": link_ends(disc, a, b, ch)} for a, b, ch in r
+            ]
+        else:
+            failed += _round(d, r, disc, seconds, tt_metal, sys_root)
+
+    # B4: a per-link fix line: each failed pair says whether its ends are QSFP-DD ports (a cable
+    # to reseat or replace) or trace ports (that tray's board), with the port pair and channels.
+    def fix(f: dict) -> str:
+        qsfp = [1 for e in f["ends"] for end in e.values() if "QSFP" in (end["port"] or "")]
+        how = "reseat, then replace, the QSFP-DD cable" if qsfp else "the trace ports point at the tray board"
+        return f"{f['pair']} (channels {','.join(map(str, f['channels']))}): {f['why']}; fix: {how}"
+
+    setup = sorted({f["setup"] for f in failed if "setup" in f})
+    failed = [f for f in failed if "setup" not in f]
+    what = "; ".join(fix(f) for f in failed)
+    if setup:
+        what = "; ".join(filter(None, (what, f"setup error: {setup[0]}: the pairs could not run")))
+    if missed:
+        what = "; ".join(filter(None, (what, f"{len(missed)} of {n} pairs not reached in the {cap_s:g} s cap")))
+    status = FAIL if failed else SKIP if missed or setup or not n else PASS
+    parts = sorted({format_bdf(b) for f in failed for b in f["chips"]})
+    emit_result(name, status, suffix=f"({time.monotonic() - start:.1f}s, {n} pairs)")
+    phase.add(
+        Check(
+            name=name,
+            status=status,
+            ip="eth",
+            details=what[:400]
+            or (f"{n} linked pairs, {len(rounds)} rounds" if n else "UMD found no linked chip pair: no link tested"),
+            data={
+                **({SETUP_ERROR: setup[0]} if setup else {}),
+                "pairs": n,
+                "rounds": len(rounds),
+                "failed": failed,
+                "not_reached": missed,
+                "link_ends": [e for f in failed for e in f["ends"]],
+                "dir": str(d),
+            },
+            parts=parts,
+        )
+    )
+    return bool(failed)
+
+
+def _discover(phase: Phase, name: str, tt_metal: Path, dry_run: bool, find: Callable[[Path], dict]) -> dict | None:
+    """UMD's chips and links, or None after a FAIL check *name* when discovery failed."""
+    try:
+        return {"bdfs": {}, "links": {}} if dry_run else find(tt_metal)
+    except Exception as e:  # a child that printed nothing or junk is as failed as one that exited non-zero
+        phase.add(Check(name=name, status=FAIL, details=f"UMD discovery failed: {e!r}"[:400], ip="eth"))
+        return None
+
+
+def run_links(
+    tt_metal: Path,
+    phase: Phase,
+    out: Path,
+    pair_s: int,
+    sweep_s: float,
+    link_fault: bool,
+    reset: Callable[[], list[str] | None],
+    dry_run: bool,
+    sys_root: Path = Path("/sys"),
+    find: Callable[[Path], dict] = discover,
+    max_rounds: int | None = None,
+    cable_layouts: list[dict] | None = None,
+) -> None:
+    """With *cable_layouts*, the cable check, then the pair test, then, when it failed or *link_fault* (a bus-bar step's link or CCL failure or hang) and *sweep_s* is
+    set, the sweep. *max_rounds* limits both tests to their first rounds (smoke). *reset* runs tt-smi -glx_reset with
+    its rescan and recount: the chips still missing, or None where no reset can run (the sweep then runs without one);
+    it raises SweepSkipped when the reset gate refused it. A *link_fault* sweeps even when the first discovery failed (a
+    hang can leave the chips unreadable until that reset).
+    """
+    disc = _discover(phase, LINKS_PAIR, tt_metal, dry_run, find)
+    if disc is not None and cable_layouts and not dry_run:
+        phase.add(cable_check(disc, cable_layouts))
+    failed = disc is not None and pair_test(
+        phase, out, LINKS_PAIR, pair_s, disc, tt_metal, dry_run, sys_root, max_rounds=max_rounds
+    )
+    if not (sweep_s and (failed or link_fault)):
+        return
+    if dry_run:
+        phase.add(Check(name=LINKS_SWEEP, status=SKIP, details="dry run", ip="eth"))
+        return
+    try:
+        missing = reset()
+    except SweepSkipped as e:
+        phase.add(Check(name=LINKS_SWEEP, status=SKIP, details=f"sweep skipped: {e}"[:400], ip="eth"))
+        return
+    if missing:
+        why = f"sweep skipped: {len(missing)} chip(s) missing after tt-smi -glx_reset: {', '.join(missing)}"
+        phase.add(Check(name=LINKS_SWEEP, status=SKIP, details=why, ip="eth", parts=missing))
+        return
+    if missing is None:
+        log("links sweep: no reset can run; the sweep runs on the chips as they are")
+    disc = _discover(phase, LINKS_SWEEP, tt_metal, dry_run, find)  # the reset may bring back what the first read lacked
+    if disc is not None:
+        pair_test(
+            phase, out, LINKS_SWEEP, pair_s, disc, tt_metal, dry_run, sys_root, cap_s=sweep_s, max_rounds=max_rounds
+        )
