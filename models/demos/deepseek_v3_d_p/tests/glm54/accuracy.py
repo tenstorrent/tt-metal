@@ -82,9 +82,10 @@ BARS = {
     #   little above the measured error (2026-11-30): L0 0.2375 / L1 0.174 / L2 0.154 / gate 1 0.0038 / L1 pass 2 0.174
     #   / L2 pass 2 0.150 / gate 2 0.0010 / L3 0.143. Gain as the component bars (0.03 layers, 0.003 gates). Measured
     #   gain: L0 0.962 (PCC 0.996 at 512 rows, 0.972 here, falling with position; a 3.8% shortfall along the reference
-    #   plus uncorrelated error fits its NRMSE as well, so scale vs decorrelation is not established); MoE sites 1.016
-    #   (+1.6% along the reference, stable across sites and context). Both open, filed as the layer-0 long-context and
-    #   MoE-site magnitude issue. L0's gain fails its 0.03 bar until it is resolved (EXPECTED_FAILURES).
+    #   plus uncorrelated error fits its NRMSE as well, so scale vs decorrelation is not established; open, filed as
+    #   the layer-0 long-context issue). MoE sites were 1.016 on TtMoe (+1.6% along the reference); on the MoE block,
+    #   GLM-5.4's MoE (2026-12-09), they are 0.989 .. 0.995, NRMSE 0.138 .. 0.170, every site and tap inside the bars
+    #   below unchanged. L0's gain fails its 0.03 bar until it is resolved (EXPECTED_FAILURES).
     # * Taps: the reference's drift with every site at its noise level (--seeds 5, spread <= 0.001): worst seed - 0.02
     #   PCC, + 0.04 NRMSE, gain within 0.02 of the seeds' mean gain. Device vs worst seed (PCC / NRMSE): L0 0.9715 /
     #   0.237 vs 0.9678 / 0.260; pass 1 0.8423 / 0.569 vs 0.8415 / 0.567; gate 1 0.9444 / 0.332 vs 0.9423 / 0.346;
