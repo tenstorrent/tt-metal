@@ -30,6 +30,10 @@ def test_get_padded_hidden_dim():
         assert padded % num_devices == 0
         assert (padded // num_devices) % 32 == 0
 
+    from models.experimental.llama32_1b_quasar.tensor_utils import get_padded_hidden_dim as quasar_padded_hidden_dim
+
+    assert quasar_padded_hidden_dim(32001, 8) == 32256
+
     # Already tile-aligned: unchanged
     check(4096, 8, 4096)
     check(32000, 8, 32000)
