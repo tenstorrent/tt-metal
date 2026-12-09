@@ -1,0 +1,27 @@
+# Task 1608 notes (fp32 accumulation in the ring SDPA against the per-block read of Flash)
+
+## 02:18 EST 12-09: files written, job not yet submitted
+- Pass line (from the spec, written before the read, never rewritten): forward-0 velocity error at or below 4.13 %
+  (device today 9.60 %), and device blocks 20, 30, 38 below 3.1, 20.7, 39.2 %.
+- Arm: label `flashofp32refp` = task 1577's arm O (job 350, label flashorefp) with MINIMAX_H3_SDPA_MM_FIDELITY unset
+  and `fp32_dest_acc_en=True` set on every block's `attn.sdpa_compute_kernel_config` by the driver. No model code change.
+- Files here: `drive_blocks1608.py` (copy of t1577's driver; search "1608" for the changes), `run1608.sh`, `chain1608.sh`,
+  `blx04-submit.sh` (template copy). Tree, build, jit cache and inputs are task 1577's. Output:
+  `/home/smarton/fasth3/data/t1608/dev/flashofp32refp/blocks` (T1577_INSIDE=none: block outputs and v.pt only).
+- Code read of the op (build f1d42f712847, ring_joint_sdpa_program_factory.cpp): fp32 is the non-streaming path
+  (`use_streaming_compute = !fp32_dest_acc_en`, :1904); no validation refuses it without a matmul fidelity. On it each
+  chunk's QK^T and P@V sums and the softmax denominator are fp32; the running output over K chunks, the ring-step merge
+  and the matmul inputs (HiFi2, not arm O's HiFi4) stay bf16. L1 has no check in the op: estimated CB total at the
+  model's own pair (256, 512) about 1.56 MiB (streaming today about 1.30 MiB) against about 1.4 MiB usable, so it may
+  not fit. The driver logs the first error line (`T1608 ... FIRST ERROR LINE`) and tries (128, 512), then (128, 256), in
+  the same job; what ran is in meta.json under `t1608` and in the log lines `T1608 ...`.
+- The sparse ring and the plain SDPA call sites of the attention file are not reached in this arm (H3_SOL_ATTN=0, SP=8).
+- Check mode and the CPU-only collect of the driver pass.
+
+## Next step
+1. Launch (after FastH3's blx04 pause for users ends, 02:20 EST):
+   `FASTH3_BLX04_REASON="..." ttp detach chain1608 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1608/chain1608.sh fp32a flashofp32refp none`
+2. When the chain ends 0: compare with
+   `FASTH3_CPU_THREAD_CAP=8 tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t1577/cmp1577.py --cpu /home/smarton/fasth3/data/t1577/f32-f0 --dev /home/smarton/fasth3/data/t1608/dev/flashofp32refp/blocks --out tt-project/t1608/blocks-table.md --json tt-project/t1608/blocks-rows.json`
+   then the arm beside the base (`tt-project/t1577/blocks-rows.json`), the verdict against the pass line, `ttp note "FIRST: ..."`.
+3. Pass: the three-seed camera job (t1577 PASSLINE.md). Fail: the read of the 1517 job's 'configs set' line only.
