@@ -383,8 +383,7 @@ ProgramDescriptor AtenReduceProgramFactory::create_descriptor(
     }
     {
         KernelDescriptor::RTArgList common;
-        common.push_back(primary.buffer());                                     // writer_common::OUT_ADDR
-        common.push_back(with_indices ? indices->buffer() : primary.buffer());  // writer_common::IDX_ADDR
+        common.push_back(primary.buffer());  // writer_common::OUT_ADDR
         if (general) {
             common.push_back(geo.out_tile_rows());  // writer_general_common::OUT_TILE_ROWS
             common.push_back(geo.out_tile_cols());
@@ -392,12 +391,17 @@ ProgramDescriptor AtenReduceProgramFactory::create_descriptor(
             common.push_back(geo.out_w);
             common.push_back(geo.unit_row_stride != 0 ? 1u : 0u);
             common.push_back(geo.unit_col_stride != 0 ? 1u : 0u);  // writer_general_common::HAS_UNIT_COLS
+            if (with_indices) {
+                common.push_back(indices->buffer());  // writer_general_common::IDX_ADDR
+            }
         } else {
             common.push_back(plan.h_tiles);  // writer_last_dim_common::H_TILES
         }
         writer.emplace_common_runtime_args(common);
-        const size_t writer_common_count = general ? static_cast<size_t>(ar::writer_general_common::COUNT)
-                                                   : static_cast<size_t>(ar::writer_last_dim_common::COUNT);
+        size_t writer_common_count = ar::writer_last_dim_common::COUNT;
+        if (general) {
+            writer_common_count = with_indices ? ar::writer_general_common::COUNT : ar::writer_general_common::IDX_ADDR;
+        }
         TT_FATAL(
             writer.common_runtime_args.size() == writer_common_count,
             "aten_reduce: writer common args out of sync with aten_reduce_args.hpp");
@@ -591,25 +595,27 @@ void AtenReduceProgramFactory::override_runtime_arguments(
     AtenReduceOutputs& outputs,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     // The key (attributes + tensor specs) pins the plan: every CT arg, CB, semaphore and per-core work slot. A hit
-    // rewrites only the three tensor addresses, all common args: x (reader X_ADDR), the primary output (writer
-    // OUT_ADDR) and the indices output (writer IDX_ADDR, the primary's when there are none). A hit whose three
-    // addresses all match the slots (a repeat of the last call) writes nothing.
+    // rewrites only the tensor addresses, all common args: x (reader X_ADDR), the primary output (writer OUT_ADDR)
+    // and, when the op has an indices output (general dims only), that output (writer IDX_ADDR, a slot the program
+    // has only then). A hit whose addresses all match the slots (a repeat of the last call) writes nothing.
     const std::optional<Tensor>& values = outputs[output_slot::VALUES];
     const std::optional<Tensor>& indices = outputs[output_slot::INDICES];
     const Tensor& primary = values.has_value() ? *values : *indices;
     const uint32_t x_addr = tensor_args.input.buffer()->address();
     const uint32_t out_addr = primary.buffer()->address();
-    const uint32_t idx_addr = indices.has_value() ? indices->buffer()->address() : out_addr;
+    const uint32_t idx_addr = indices.has_value() ? indices->buffer()->address() : 0;
 
     auto& reader_common = GetCommonRuntimeArgs(program, ar::kernel_index::READER);
     auto& writer_common = GetCommonRuntimeArgs(program, ar::kernel_index::WRITER);
     if (reader_common[ar::reader_common::X_ADDR] == x_addr && writer_common[ar::writer_common::OUT_ADDR] == out_addr &&
-        writer_common[ar::writer_common::IDX_ADDR] == idx_addr) {
+        (!indices.has_value() || writer_common[ar::writer_general_common::IDX_ADDR] == idx_addr)) {
         return;
     }
     reader_common[ar::reader_common::X_ADDR] = x_addr;
     writer_common[ar::writer_common::OUT_ADDR] = out_addr;
-    writer_common[ar::writer_common::IDX_ADDR] = idx_addr;
+    if (indices.has_value()) {
+        writer_common[ar::writer_general_common::IDX_ADDR] = idx_addr;
+    }
 }
 
 }  // namespace ttnn::operations::aten_reduce
