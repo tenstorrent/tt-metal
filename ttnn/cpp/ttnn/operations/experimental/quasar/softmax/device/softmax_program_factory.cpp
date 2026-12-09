@@ -145,8 +145,8 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
     spec.dataflow_buffers.push_back(dfb(OUT, out_df, cb_length));
     if (mask_padded) {
         // Both bf16: the reader fills the mask tile, and the masked input tile is packed back at bf16 (the
-        // input is bf16, or MX, which the unpacker expands to bf16), so it unpacks like dfb::in. A FLOAT32
-        // input (rejected by validation today) would need a Float32 inm ring.
+        // input is bf16, or MX, which the unpacker expands to bf16), so it unpacks like dfb::in. Validation
+        // rejects FLOAT32 input with padded columns.
         spec.dataflow_buffers.push_back(dfb(MASK, tt::DataFormat::Float16_b, 1));
         spec.dataflow_buffers.push_back(dfb(INM, tt::DataFormat::Float16_b, 1));
     }
@@ -181,9 +181,20 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
         .hw_config = reader_hw,
     };
 
-    // Compute: C NEOs.
+    // Compute: C NEOs. FP32 input (validation requires an FP32 Dest) runs every step on the SFPU from operands
+    // unpacked straight to Dest, since the FPU reads FP32 through TF32 source registers.
+    const bool accurate_fp32 = in_df == tt::DataFormat::Float32;
+    auto compute_defines = defines;
     auto compute_hw = ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config);
-    if (stats_df == tt::DataFormat::Float32) {
+    if (accurate_fp32) {
+        compute_defines.emplace("ACCURATE_FP32", "1");
+        for (const auto& name : {IN, ROWMAX, ROWSUM, RSUM}) {
+            compute_hw.unpack_modes.emplace(name, UnpackMode::UnpackToDest);
+        }
+        for (const auto& name : {EXPS, PSUM}) {
+            compute_hw.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
+        }
+    } else if (stats_df == tt::DataFormat::Float32) {
         for (const auto& name : {ROWMAX, EXPS, PSUM, ROWSUM, RSUM}) {
             compute_hw.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
         }
@@ -192,7 +203,7 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
         .unique_id = COMPUTE,
         .source = std::string(KERNEL_DIR) + "compute/softmax.cpp",
         .num_threads = C,
-        .compiler_options = {.defines = defines},
+        .compiler_options = {.defines = compute_defines},
         .dfb_bindings =
             {ConsumerOf(IN, "in"),
              ConsumerOf(SCALER, "scaler"),

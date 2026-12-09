@@ -796,6 +796,159 @@ def test_softmax_accuracy(device, shape, fp32_acc_en, math_approx_mode, expected
     )
 
 
+def _softmax_fp32(device, variant, x, compute_kernel_config, numeric_stable=True):
+    """Runs one FP32 softmax variant; returns (device output, fp64 reference)."""
+    scale = 0.125
+    W = x.shape[-1]
+    if variant.startswith("softmax"):
+        out = ttnn.softmax(
+            ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device),
+            dim=-1,
+            numeric_stable=numeric_stable,
+            compute_kernel_config=compute_kernel_config,
+        )
+        return ttnn.to_torch(out).double(), torch.softmax(x.double(), dim=-1)
+    if variant == "causal":
+        mask = torch.triu(torch.full(x.shape, float("-inf")), diagonal=1)
+    else:
+        # identical rows: the 32-row mask is broadcast over H
+        mask = torch.zeros(1, 1, 1, W)
+        mask[torch.rand_like(mask) < 0.2] = float("-inf")
+        mask = mask.expand(x.shape[0], 1, 32, W).contiguous()
+    tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    tm = ttnn.from_torch(mask, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, preserve_nan_values=True)
+    if variant == "causal":
+        out = ttnn.scale_mask_softmax_in_place(
+            tx,
+            scale,
+            tm,
+            is_causal_mask=True,
+            numeric_stable=numeric_stable,
+            compute_kernel_config=compute_kernel_config,
+        )
+    else:
+        out = ttnn.scale_mask_softmax(
+            tx, scale, tm, numeric_stable=numeric_stable, compute_kernel_config=compute_kernel_config
+        )
+        mask = mask[:, :, :1, :]
+    return ttnn.to_torch(out).double(), torch.softmax(x.double() * scale + mask.double(), dim=-1)
+
+
+def _fp32_config(device, approx=False):
+    return ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=approx,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+
+
+# FP32 input with an FP32 Dest runs on the SFPU, so softmax(x + shift) keeps FP32 accuracy for any shift; through the
+# FPU's TF32 source registers the error grows with the shift (about 3e-2 at 4096 for W=1024).
+@pytest.mark.parametrize(
+    "variant, W",
+    [
+        ("softmax", 1024),
+        ("softmax_padded", 1000),
+        ("scale_mask", 1024),
+        ("scale_mask_padded", 1000),
+        ("causal", 1024),
+        # rows too wide for L1: the large-row kernel
+        ("softmax", 16384),
+        ("softmax_padded", 16000),
+        ("scale_mask", 16384),
+        ("scale_mask_padded", 16000),
+        ("causal", 16384),
+    ],
+)
+@pytest.mark.parametrize("shift", [0.0, 4096.0])
+def test_softmax_fp32_shift_invariant(device, variant, W, shift):
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, W) + shift
+    out, ref = _softmax_fp32(device, variant, x, _fp32_config(device))
+    assert (out - ref).abs().max().item() < 1e-6
+
+
+# Without the max subtraction exp(x) overflows FP32 past x ~ 88, so the shift stays small; the FP32 path still
+# keeps FP32 accuracy (TF32 truncation alone gives about 1e-3 at shift 64).
+@pytest.mark.parametrize(
+    "variant, W",
+    [("softmax", 1024), ("softmax_padded", 1000), ("scale_mask_padded", 1000), ("causal", 1024), ("causal", 16384)],
+)
+@pytest.mark.parametrize("shift", [0.0, 64.0])
+def test_softmax_fp32_not_numeric_stable(device, variant, W, shift):
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, W) + shift
+    out, ref = _softmax_fp32(device, variant, x, _fp32_config(device), numeric_stable=False)
+    assert (out - ref).abs().max().item() < 1e-6
+
+
+# No compute config: FP32 input defaults to an FP32 Dest. Logits near 2**17 one 1/32 step apart, which TF32 rounds away.
+def test_softmax_fp32_large_logits_default_config(device):
+    r = torch.arange(32).reshape(32, 1)
+    c = torch.arange(32).reshape(1, 32)
+    x = (131072.0 + ((r % 4) + c) / 32.0).reshape(1, 1, 32, 32)
+    out, ref = _softmax_fp32(device, "softmax", x, None)
+    assert (out - ref).abs().max().item() < 1e-6
+
+
+# Approximate exp sets the error floor, which stays flat across the shift.
+@pytest.mark.parametrize("shift", [0.0, 4096.0])
+def test_softmax_fp32_approx(device, shift):
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, 1024) + shift
+    out, ref = _softmax_fp32(device, "softmax", x, _fp32_config(device, approx=True))
+    assert (out - ref).abs().max().item() < 5e-3
+
+
+# Without the max subtraction the shift stays small, as in test_softmax_fp32_not_numeric_stable.
+@pytest.mark.parametrize(
+    "numeric_stable, shift", [(True, 0.0), (True, 4096.0), (False, 0.0), (False, 64.0)], ids=lambda v: str(v)
+)
+@pytest.mark.parametrize("mask_kind", ["none", "row", "causal", "causal_sharded"])
+@pytest.mark.parametrize("W", [512, 1000])
+def test_softmax_sharded_fp32_shift_invariant(device, W, mask_kind, numeric_stable, shift):
+    torch.manual_seed(0)
+    H, Wp, scale = 64, (W + 31) // 32 * 32, 0.125
+    x = torch.randn(1, 1, H, W) + shift
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    shard_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [H, Wp], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    kwargs = dict(
+        program_config=ttnn.SoftmaxShardedMultiCoreProgramConfig(
+            compute_with_storage_grid_size=(1, 1), subblock_w=1, block_h=H // 32, block_w=Wp // 32
+        ),
+        compute_kernel_config=_fp32_config(device),
+        numeric_stable=numeric_stable,
+    )
+    tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=shard_config)
+    if mask_kind == "none":
+        out = ttnn.softmax_in_place(tx, **kwargs)
+        ref = torch.softmax(x.double(), dim=-1)
+    else:
+        if mask_kind == "row":
+            mask = torch.zeros(1, 1, 1, W)
+            mask[torch.rand_like(mask) < 0.2] = float("-inf")
+        else:
+            mask = torch.triu(torch.full((1, 1, H, W), float("-inf")), diagonal=1)
+        tm = ttnn.from_torch(
+            mask,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=shard_config if mask_kind == "causal_sharded" else ttnn.DRAM_MEMORY_CONFIG,
+            preserve_nan_values=True,
+        )
+        out = ttnn.scale_mask_softmax_in_place(tx, scale, tm, is_causal_mask=mask_kind != "row", **kwargs)
+        ref = torch.softmax(x.double() * scale + mask.double(), dim=-1)
+    out = ttnn.to_torch(ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG)).double()
+    assert (out - ref).abs().max().item() < 1e-6
+
+
 @pytest.mark.parametrize(
     "Wt",
     [

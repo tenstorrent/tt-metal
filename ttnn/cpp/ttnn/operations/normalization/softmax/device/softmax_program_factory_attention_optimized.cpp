@@ -372,6 +372,14 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     if (!use_large_kernel && mask_padded_data) {
         compute_defines["MASK_PADDED_DATA"] = "1";
     }
+    // FP32 input with an FP32 Dest: every elementwise and reduce step runs on the SFPU from operands unpacked
+    // straight to Dest, since the FPU reads FP32 through TF32 source registers. Not on Quasar, which has no
+    // accurate FP32 reduce helper path or sfpu_bcast_scalar; ttnn.experimental.quasar.softmax covers FP32 there.
+    const bool accurate_fp32 =
+        fp32_dest_acc_en && in0_cb_data_format == tt::DataFormat::Float32 && arch != tt::ARCH::QUASAR;
+    if (accurate_fp32) {
+        compute_defines["ACCURATE_FP32"] = "1";
+    }
 
     // ---- Reader kernel ----
     Group<DFBBinding> reader_bindings = {
@@ -506,35 +514,36 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     auto compute_hw = ttnn::to_compute_hardware_config(attributes.compute_kernel_config);
     if (fp32_dest_acc_en) {
         auto& gen1 = compute_hw;
-        auto add_unpack = [&](const DFBSpecName& name, tt::DataFormat fmt) {
+        auto add_unpack = [&](const DFBSpecName& name, tt::DataFormat fmt, bool to_dest = false) {
             if (fmt == tt::DataFormat::Float32) {
-                gen1.unpack_modes.insert({name, tt::tt_metal::UnpackMode::UnpackToSrc});
+                gen1.unpack_modes.insert(
+                    {name, to_dest ? tt::tt_metal::UnpackMode::UnpackToDest : tt::tt_metal::UnpackMode::UnpackToSrc});
             }
         };
         // Each DFB registers under the format it was declared with. The sum accumulators
         // follow acc_cb_data_format, the bulk buffers follow im_cb_data_format, and the two
         // differ for a non-fp32 input.
-        add_unpack(IN0, in0_cb_data_format);
+        add_unpack(IN0, in0_cb_data_format, accurate_fp32);
         add_unpack(MAX_SCALER, max_scaler_cb_data_format);
         add_unpack(SUM_SCALER, sum_scaler_cb_data_format);
         add_unpack(MASK_PADDED, tt::DataFormat::Float16_b);
-        add_unpack(EXPS, im_cb_data_format);
-        add_unpack(RECIP_SUM_EXPS, acc_cb_data_format);
+        add_unpack(EXPS, im_cb_data_format, accurate_fp32);
+        add_unpack(RECIP_SUM_EXPS, acc_cb_data_format, accurate_fp32);
         if (has_mask) {
             add_unpack(FUSED_SCALE, tt::DataFormat::Float16_b);
-            add_unpack(FUSED_ATTN, mask_cb_data_format);
-            add_unpack(SCALE_MASK, im_cb_data_format);
+            add_unpack(FUSED_ATTN, mask_cb_data_format, accurate_fp32);
+            add_unpack(SCALE_MASK, im_cb_data_format, accurate_fp32);
         }
         if (attributes.numeric_stable) {
-            add_unpack(MAX, im_cb_data_format);
+            add_unpack(MAX, im_cb_data_format, accurate_fp32);
         }
         if (alloc_cb_x) {
-            add_unpack(X, im_cb_data_format);
+            add_unpack(X, im_cb_data_format, accurate_fp32);
         }
         if (use_large_kernel) {
-            add_unpack(PREV_REDUCE, acc_cb_data_format);
-            add_unpack(PREV_MAX, im_cb_data_format);
-            add_unpack(RECIP, acc_cb_data_format);
+            add_unpack(PREV_REDUCE, acc_cb_data_format, accurate_fp32);
+            add_unpack(PREV_MAX, im_cb_data_format, accurate_fp32);
+            add_unpack(RECIP, acc_cb_data_format, accurate_fp32);
         }
     }
 
