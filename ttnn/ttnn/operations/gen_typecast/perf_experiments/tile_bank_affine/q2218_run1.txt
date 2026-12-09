@@ -1,0 +1,12 @@
+Q2218  stock      ok=1 cores=110 med=8239.0 B=8222 N=7819 T0=7866 T1=6000 T2=7419
+   TBA_VARIANT=stock
+Q2218 stride1 FAIL (log /tmp/tba.bWDQ)
+SAFE_PYTEST_RESULT: FAIL (pytest exit code: 70; wrapper exit: 1)
+Q2218  rmblk      ok=1 cores=110 med=8699.0 B=8656 N=8229 T0=8309 T1=3413 T2=7270
+   TBA_PLAN variant=rmblk N=1024 nb=8 cores=110 max=10 block=4 depth=2 burst=0 TBA_VARIANT=rmblk
+Q2218  near       ok=1 cores=110 med=8798.0 B=8756 N=8413 T0=8470 T1=5996 T2=8070
+   TBA_PLAN variant=near N=1024 nb=8 cores=110 max=10 block=4 depth=2 burst=0 TBA_VARIANT=near
+Q2218  near_burst ok=1 cores=110 med=7906.0 B=7867 N=7523 T0=7569 T1=5750 T2=7276
+   TBA_PLAN variant=near_burst N=1024 nb=8 cores=110 max=10 block=4 depth=2 burst=1 TBA_VARIANT=near_burst
+Q2218  rmblk_burst ok=1 cores=110 med=7901.0 B=7876 N=7457 T0=7531 T1=3572 T2=6487
+   TBA_PLAN variant=rmblk_burst N=1024 nb=8 cores=110 max=10 block=4 depth=2 burst=1 TBA_VARIANT=rmblk_burst

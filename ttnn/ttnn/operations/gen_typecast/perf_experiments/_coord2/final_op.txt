@@ -1,0 +1,46 @@
+Q2185  op    ok=1 cores=110 med=16928.0 B=16880 N=16125 T0=16235 T1=14590 T2=16276
+Q2186  op    ok=1 cores=110 med=8984.0 B=8925 N=8336 T0=8422 T1=6257 T2=7918
+Q2187  op    ok=1 cores=110 med=7436.0 B=7393 N=7019 T0=7063 T1=4316 T2=6732
+Q2188  op    ok=1 cores=110 med=1484.0 B=1441 N=898 T0=946 T1=318 T2=398
+Q2189  op    ok=1 cores=11 med=725.0 B=725 N=- T0=- T1=- T2=-
+Q2190  op    ok=1 cores=110 med=4883.0 B=4850 N=4401 T0=4450 T1=359 T2=3826
+Q2192  op    ok=1 cores=64 med=1164.0 B=1161 N=656 T0=716 T1=303 T2=379
+Q2203  op    ok=1 cores=64 med=1153.0 B=1150 N=707 T0=764 T1=298 T2=379
+Q2209 op FAIL (log /tmp/g6bench.v2WM)
+2026-12-02 00:56:38.516 | ERROR    | __main__:main:466 - Tracy capture tool (tracy-capture) exited with code 3 before writing a trace. The profiling stream crashed the capture tool, so NO .tracy was produced. This is a capture-side failure -- the test itself may have passed. Re-run under a debugger/ASan build of tracy-capture to root-cause.
+========================================
+SAFE_PYTEST_RESULT: FAIL (pytest exit code: 70; wrapper exit: 1)
+========================================
+SAFE_PYTEST_TOTAL_RUNTIME: 0m09s (9s total, device-lock-acquired -> exit)
+Q2212  op    ok=1 cores=40 med=1048.0 B=1040 N=628 T0=672 T1=296 T2=377
+Q2215 op FAIL (log /tmp/g6bench.ZfYk)
+2026-12-02 00:57:17.761 | ERROR    | __main__:main:466 - Tracy capture tool (tracy-capture) exited with code 3 before writing a trace. The profiling stream crashed the capture tool, so NO .tracy was produced. This is a capture-side failure -- the test itself may have passed. Re-run under a debugger/ASan build of tracy-capture to root-cause.
+========================================
+SAFE_PYTEST_RESULT: FAIL (pytest exit code: 70; wrapper exit: 1)
+========================================
+SAFE_PYTEST_TOTAL_RUNTIME: 0m08s (8s total, device-lock-acquired -> exit)
+Q2218  op    ok=1 cores=110 med=7987.0 B=7930 N=7453 T0=7533 T1=4250 T2=6869
+Q2219 op FAIL (log /tmp/g6bench.wH1t)
+2026-12-02 00:57:56.912 | ERROR    | __main__:main:466 - Tracy capture tool (tracy-capture) exited with code 3 before writing a trace. The profiling stream crashed the capture tool, so NO .tracy was produced. This is a capture-side failure -- the test itself may have passed. Re-run under a debugger/ASan build of tracy-capture to root-cause.
+========================================
+SAFE_PYTEST_RESULT: FAIL (pytest exit code: 70; wrapper exit: 1)
+========================================
+SAFE_PYTEST_TOTAL_RUNTIME: 0m09s (9s total, device-lock-acquired -> exit)
+Q2220  op    ok=1 cores=11 med=738.0 B=738 N=- T0=- T1=- T2=-
+Q2224  op    ok=1 cores=110 med=2496.0 B=2453 N=1839 T0=1949 T1=336 T2=1989
+F315   op    ok=1 cores=64 med=1689.0 B=1685 N=953 T0=1046 T1=1300 T2=381
+F316   op    ok=1 cores=110 med=4869.0 B=4834 N=3285 T0=3538 T1=4330 T2=4350
+F317   op    ok=1 cores=110 med=312088.0 B=312030 N=303109 T0=303150 T1=303824 T2=311145
+F319   op    ok=1 cores=64 med=1687.0 B=1681 N=950 T0=1039 T1=1299 T2=378
+F320   op    ok=1 cores=91 med=1447.0 B=1444 N=843 T0=939 T1=1056 T2=380
+F322   op    ok=1 cores=110 med=1205677.0 B=1205619 N=1201758 T0=1201819 T1=1202467 T2=1204736
+F323   op    ok=1 cores=72 med=1348.0 B=1340 N=770 T0=867 T1=975 T2=379
+F324   op    ok=1 cores=91 med=1446.0 B=1444 N=840 T0=941 T1=1056 T2=375
+P22    op    ok=1 cores=110 med=2239.0 B=2199 N=1686 T0=1736 T1=360 T2=1640
+P31    op    ok=1 cores=110 med=5030.0 B=4984 N=4463 T0=4564 T1=3632 T2=4616
+P39    op    ok=1 cores=110 med=16715.0 B=16681 N=16147 T0=16261 T1=15551 T2=16289
+P46    op    ok=1 cores=110 med=3116.0 B=3073 N=2683 T0=2710 T1=1799 T2=2615
+P50    op    ok=1 cores=110 med=9136.0 B=9093 N=8689 T0=8740 T1=8091 T2=8636
+Q2209  op    ok=1 cores=110 med=2430.0 B=2375 N=1753 T0=1884 T1=336 T2=1921
+Q2215  op    ok=1 cores=110 med=2291.0 B=2250 N=1397 T0=1515 T1=328 T2=1557
+Q2219  op    ok=1 cores=110 med=1546.0 B=1497 N=895 T0=972 T1=324 T2=397
