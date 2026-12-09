@@ -25,10 +25,8 @@ jobs:
             memory: 32Gi
             ephemeral-storage: 30Gi
     env:
-      - name: CHIP_ARCH
-        value: wormhole
-      - name: PYTEST_MARKERS
-        value: not perf and not nightly and not quasar and not accuracy
+      CHIP_ARCH: wormhole
+      PYTEST_MARKERS: not perf and not nightly and not quasar and not accuracy
     steps:
       - id: setup
         kind: shell
@@ -67,10 +65,8 @@ jobs:
             memory: 32Gi
             ephemeral-storage: 30Gi
     env:
-      - name: CHIP_ARCH
-        value: wormhole
-      - name: PYTEST_MARKERS
-        value: not perf and not nightly and not quasar and not accuracy
+      CHIP_ARCH: wormhole
+      PYTEST_MARKERS: not perf and not nightly and not quasar and not accuracy
     steps:
       - id: setup
         kind: shell

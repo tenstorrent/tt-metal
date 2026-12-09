@@ -192,6 +192,7 @@ class TT_CCL:
         self.sparse_mla_overlap_semaphores: dict[str, tuple] = {}
 
         self.sparse_kv_dispatch_planner = None  # SparseKvDispatchPlanner, created on first use
+        self.layer_shared = {}  # objects a model variant's layers share on this mesh; see get_layer_shared
 
         # The routed expert / combine_fabric2d overlap's fwd_arrived, final_arrived and expert_go, then its channel
         # counters, shared by every MoE layer; one set per combine axis. Created on first use; see
@@ -541,6 +542,13 @@ class TT_CCL:
                 ),
             )
         return self.mla_chunked_kv_buffers[key]
+
+    def get_layer_shared(self, key, build):
+        """The object ``build()`` made for ``key`` on this mesh, built on first use: state a model variant's layers
+        share (they run serially). ``key`` names the owner and every input ``build`` depends on."""
+        if key not in self.layer_shared:
+            self.layer_shared[key] = build()
+        return self.layer_shared[key]
 
     def get_sparse_kv_dispatch_planner(self, links: int):
         """The sparse KVPE dispatch planner; layers run serially and share it."""
