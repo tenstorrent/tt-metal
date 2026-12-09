@@ -50,7 +50,7 @@ except Exception:
   echo "f302 lane: a newer note of sulphur names f302 with a word of release: read it"
   ;;
 rewait)
-  S=${2:?the id of the newest note of sulphur read}; M=${3:?minutes}
+  S=${2:?the id of the newest note read}; M=${3:?minutes}
   case "$S$M" in *[!0-9]*) echo "rewait: a message id and minutes"; exit 2 ;; esac
   [ "$M" -ge 30 ] && [ "$M" -le 180 ] || { echo "rewait: 30..180 minutes"; exit 2; }
   R=$(out) || exit 2
@@ -63,7 +63,7 @@ rewait)
   python3 -I $P/t1599/result1599.py waiting "$R" "$ST" "$LATE" "$S"
   ;;
 open)
-  NOTE=${2:?the id of sulphur's note that f302 is free}
+  NOTE=${2:?the id of the note that says f302 is free}
   case $NOTE in *[!A-Za-z0-9]*) echo "open: a note id"; exit 2 ;; esac
   R=$(out) || exit 2
   $P/t1599/send1599.sh ready | tail -n 1 | grep '^READY_OK ' || { echo "open: READY was not written"; exit 3; }

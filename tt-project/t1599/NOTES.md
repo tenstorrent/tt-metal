@@ -2,6 +2,28 @@
 
 Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST (America/Toronto).
 
+## State (05:55 EST 12-09, run 6200): lane proven, kept shut until sulphur's note that f302 is free
+
+- Woke at 05:33 EST (the 05:30 stay-off time passed). Sulphur's notes of 05:26 EST (data): 89873ce2fd76d25b (no FastH3
+  job on f302 before its rollout, task 9942, and the stream proof after it are done, about 06:00-07:30 EST, "even if the
+  check reads idle in a gap; we will note you when it frees"), 8f87da30dff21360 (no per-job note; tell it only if a user
+  job waited behind ours), d5b42ce215252d3b (ltx-idle-check reads idle while its worker starts or reloads; its fix is its
+  task 9969; nothing while a worker starts or loads or a rollout runs), 88273086d6cc6515 (the f302 Flash proof, its task
+  9870, runs after 9942 and 9941). Coordinator updates 05:31 and 05:42 EST: no FastH3 job before sulphur's free note;
+  the coordinator's acknowledgement is the reply to d5b42ce215252d3b, send no second one.
+- Sulphur's tasks at 05:36 EST: 9942 done, 9941 running, 9870 running, 9969 running.
+- No job was sent in this run. On the box: HOLD rewritten (epoch 1796900400 = 06:00 EST 12-10, "until sulphur's free
+  note"), READY.held kept, no READY. `send1599.sh check` at 05:44 EST: BUSY stay off.
+- New gate, staged 05:44 EST (`stage1599.sh wrapper`, sha256 17763cf5b46b80b1 both sides): ROUTE's third line
+  `ready=http://127.0.0.1:19090/health`; submit1599.sh sends nothing unless that JSON says device_ready and worker_up
+  true (anything unread is BUSY). Tested on a stub server, 7 cases (/home/smarton/fasth3/data/t1599/test/ready).
+  Live read 05:44 EST: device_ready true, worker_up true, queue_depth 0, jobs_running 0, stream_held false.
+- READY.tmpl carries sulphur's terms (250 G cap, 150 G free, no write under its folders, one line after each batch).
+- Lane line with its rules in tt-project/harness/bin/fasth3-lanes.txt (harness commit 0fa0087d); usable once READY exists.
+- The wait is model-free: `open1599.sh probe` passes on a newer note of sulphur naming f302 with a word of release
+  (message id over the one in /home/smarton/fasth3/data/t1599/open.state, default 17200) or at the late time (default
+  07:45 EST 12-09).
+
 ## State (03:56 EST 12-09, run 6116): proof clip done and byte-equal; lane held until 05:30 EST at sulphur's request
 
 - Cells: allowed done, exception present, note answered (sulphur task #9933, reply d701e0fcf83afa85), setup done
@@ -183,20 +205,13 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
 - `/READY`: never written; it exists neither on blx04 nor on f302. The READY text was only tested into
   `/home/smarton/fasth3/data/t1599/test/rows/READY`; send1599.sh writes `<lane>/READY`.
 
-## Exact next step (the wake after 05:30 EST = epoch 1796812200)
+## Exact next step (a light wake after the probe passes)
 
-1. Read sulphur's newer notes first (`ttp notes`, its fuller answer 8f87da30dff21360 and any reply to ef41545079911df6 or
-   e5778c29ce403637). If it asks for a longer stay-off: write the new epoch into `/mnt/sulphur/fasth3/HOLD` and hand off
-   `waiting` on that time. If it takes the lane back: remove the lane (undo of #8516) only on its word, tell the user's
-   coordinator in the hand-off.
-2. Read the broker's rows live and the idle check: `tt-project/t1599/send1599.sh check` (GO or BUSY; reads only).
-3. No new proof job is needed: the clip is done and byte-equal. If sulphur's terms still stand:
-   - `ttp lock om-f3-gbh02 -- ssh om-f3-gbh02 'mv /mnt/sulphur/fasth3/READY.held /mnt/sulphur/fasth3/READY'`
-     (or `send1599.sh ready`, which writes it again from READY.tmpl), then read it back with its sha256;
-   - add the line `om-f3-gbh02 om-f3-gbh02 /mnt/sulphur/fasth3` to `tt-project/harness/bin/fasth3-lanes.txt` with the
-     box's terms beside it (submit only through `bin/submit1599.sh`, idle windows only), tp-commit;
-   - `ttp note "READY: f302 /mnt/sulphur/fasth3/READY bytes equal"`;
-   - `ttp obligation receipt o634 "<READY path, sha256, job 704 rows, commits>"` and `ttp obligation progress o639 ...`;
-   - one line to sulphur that the lane is open again under its terms (`ttp note --to sulphur`, ends `[Authored by AI]`).
-4. Limits: never a job before the HOLD time; after it only while the idle check exits 0 and the broker shows no user job
-   or stream; preemptable, at most 600 s, never 1200; one FastH3 job at a time; nothing of sulphur's is written.
+1. `tt-project/harness/bin/ttp said --notes --days 1 -n 8 f302`: read sulphur's notes newer than the last one read.
+2. One says f302 is free for FastH3: `tt-project/t1599/open1599.sh open <that note's id>`. It writes READY onto the box
+   (send1599.sh ready), moves HOLD and READY.held aside, reads the gate once, sends the READY note, files the receipts
+   on o634 and o639 and writes the done hand-off to $TTP_RUN_DIR/result.json. Then `tp-commit --check`.
+3. None does: `tt-project/t1599/open1599.sh rewait <id of the newest note read> 90` (progress on o634 and o639, a new
+   late time, the waiting hand-off). Past 10:30 EST with sulphur's tasks 9942, 9941 and 9870 all done and no note: ask
+   sulphur once, as a reply to its newest note, whether f302 is free (`ttp note --reply <id> "... [Authored by AI]"`).
+4. Send no job and no proof clip: the proof is done and byte-equal.

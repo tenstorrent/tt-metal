@@ -1,12 +1,12 @@
 READY: f302 (om-f3-gbh02, OM-F3-GBH02, a TYO2 serving box) takes FastH3 device jobs in idle windows only. Written @WHEN@ by FastH3 task 1599.
-users first: this box serves users. A FastH3 job enters only through the box's broker by @LANE@/bin/submit1599.sh: preemptable, at most 600 s (never more), one at a time, and only when the broker shows no job running but sulphur's own preemptable serving worker, nothing queued, and the stream-hold check sulphur named passes; else exit 75 and nothing is sent. The job gives the chips back at once on the broker's SIGTERM and on the stop file of sulphur's guard.
-folder: @LANE@ (the only place FastH3 writes on this box; sulphur's trees, caches, services, broker and hold files are read-only for us).
+users first: this box serves users. A FastH3 job enters only through the box's broker by @LANE@/bin/submit1599.sh: preemptable, at most 600 s (never more), one at a time, and only when the broker shows no job running but sulphur's own preemptable serving worker, nothing queued, the stream-hold check sulphur named passes (its ltx-idle-check, run as it is right before each submit; any running or pending count on its front door is busy), and its serving worker is up with the device ready (/health: device_ready and worker_up true; nothing goes in while the worker starts, loads or a rollout runs); else exit 75 and nothing is sent. A HOLD file in the lane folder ("<epoch> <why>") shuts the gate for a time sulphur asks to be kept free: write one as soon as sulphur asks, and remove it only on sulphur's word. The job gives the chips back at once on the broker's SIGTERM and on the stop file of sulphur's guard.
+folder: @LANE@ (the only place FastH3 writes on this box, at most 250 G, and 150 G stay free on /mnt/sulphur; sulphur's trees, caches, services, broker and hold files are read-only for us: nothing is written under /mnt/sulphur/srv, /mnt/sulphur/models, /mnt/sulphur/tt_dit_cache or /home/sulphur, and its yield_submit.py is not used).
 commit: ltx-rt @COMMIT@ (Python tree tree-ba296b215de6; build build-f1d42f712847, copied from blx04, not compiled on the box; its ttnn and tt_metal equal that commit's).
 staged (markers): @MARKERS@
 weights, sha256 equal to blx04's lists: @WEIGHTS@
 entry route and stream-hold check (from sulphur's answer, file ROUTE): @ROUTE@
 proof clip, bytes equal to its blx04 twin (job 366): @BYTES@. @PROOF@
-one device job, from blx04 (no retry loop: on exit 75 hand off waiting and try in the next idle window; tell sulphur before and after, the way its answer names):
+one device job, from blx04 (no retry loop: on exit 75 hand off waiting and try in the next idle window; one line to sulphur after each batch, not each job, and at once if a user job waited behind ours: `ttp note --to sulphur`, ending [Authored by AI]):
   tt-project/t1599/send1599.sh check
   tt-project/t1599/send1599.sh submit <tag> <budget s, 150..570> <label> [<file under tasks/ of KEY=VALUE lines>]
   tt-project/t1599/send1599.sh wait     (a retry_when probe: 0 once the job has left the broker)
