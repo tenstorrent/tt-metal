@@ -43,6 +43,7 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import damp_gate_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule, stage_indexer_types
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
@@ -151,8 +152,8 @@ class _Rig:
                 num_layers=rs.num_layers,
                 max_seq_len=SEQ,
                 mesh_shape=tuple(mesh_device.shape),
-                sp_axis=0,
-                tp_axis=1,
+                sp_axis=SP_AXIS,
+                tp_axis=TP_AXIS,
                 chunk_size=CHUNK,
                 num_users=1,
                 num_links=num_links,
@@ -191,8 +192,8 @@ class _Rig:
                     mesh_device=mesh_device,
                     seq_len=cache_seq,
                     mesh_shape=list(mesh_device.shape),
-                    sp_axis=0,
-                    tp_axis=1,
+                    sp_axis=SP_AXIS,
+                    tp_axis=TP_AXIS,
                     num_kvpe_cache_layers=rs.num_layers,
                     num_users=slots,
                     bank_aligned=aligned,
@@ -204,8 +205,8 @@ class _Rig:
                     mesh_device=mesh_device,
                     seq_len=cache_seq,
                     mesh_shape=list(mesh_device.shape),
-                    sp_axis=0,
-                    tp_axis=1,
+                    sp_axis=SP_AXIS,
+                    tp_axis=TP_AXIS,
                     num_kvpe_cache_layers=n_index,
                     num_users=slots,
                     dtype=ttnn.bfloat8_b,
@@ -289,8 +290,8 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
         mesh_device=mesh_device,
         seq_len=SEQ,
         mesh_shape=list(mesh_device.shape),
-        sp_axis=0,
-        tp_axis=1,
+        sp_axis=SP_AXIS,
+        tp_axis=TP_AXIS,
         num_kvpe_cache_layers=2,
         num_users=rig.rt["G2"].config.cache_num_users,
         bank_aligned=True,
@@ -447,8 +448,8 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
                 mesh_device=mesh_device,
                 seq_len=SEQ,
                 mesh_shape=list(mesh_device.shape),
-                sp_axis=0,
-                tp_axis=1,
+                sp_axis=SP_AXIS,
+                tp_axis=TP_AXIS,
                 num_kvpe_cache_layers=2,
                 num_users=r.config.cache_num_users,
                 bank_aligned=True,

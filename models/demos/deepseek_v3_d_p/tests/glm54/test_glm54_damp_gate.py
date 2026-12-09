@@ -18,6 +18,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.common.prefill.runners.runner_utils import TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import damp_gate_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED, synthetic_gates
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
@@ -85,8 +86,7 @@ def _beta_to_host(mesh_device, t, width, tp):
     indirect=["mesh_device", "device_params"],
 )
 def test_glm54_damp_gate_matches_reference(mesh_device, device_params, width):
-    sp_axis, tp_axis = 0, 1
-    tp = mesh_device.shape[tp_axis]
+    tp = mesh_device.shape[TP_AXIS]
     config = glm_5_4_hf_config()
     hidden = config.hidden_size
     gate = synthetic_gates(hidden, 1, seed=GLM54_SYNTHETIC_SEED, per_channel=width == "per_channel")[0]
@@ -96,9 +96,9 @@ def test_glm54_damp_gate_matches_reference(mesh_device, device_params, width):
         mesh_device,
         gate,
         eps=config.rms_norm_eps,
-        tp_axis=tp_axis,
+        tp_axis=TP_AXIS,
         num_links=2,
-        topology=per_axis_topology(device_params["fabric_config"])[tp_axis],
+        topology=per_axis_topology(device_params["fabric_config"])[TP_AXIS],
     )
     assert tt_gate.width == w
     x, h = _inputs(hidden)

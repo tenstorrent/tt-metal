@@ -7,7 +7,8 @@
 Boxes, from the device count and TT_MESH_GRAPH_DESC_PATH:
   * Galaxy: 8x4, SP=8 on mesh axis 0, torus XY, 5k chunks.
   * Galaxy 4x4: one 4x4 prefill stage on a tray half (tests/run_4x4_stage_tests.sh; [LINE, RING] descriptor): SP=4
-    on the axis-1 ring, TP=4 on the axis-0 line, torus X, 2.5k chunks over the same 50k / 500k contexts.
+    on mesh axis 0, TP=4 on the axis-1 ring (as the models' 4x4 stages), torus X, 2.5k chunks over the same 50k / 500k
+    contexts.
   * Galaxy 4x4 subtorus: the same stage on the 16-chip subtorus (single_bh_galaxy_subtorus_xy4 descriptor; its header
     names the chips to make visible): rings on both axes, torus XY.
   * LoudBox: 2x4, SP on axis 0, Fabric2D (QuietBox 2x2 for the exploration matrix).
@@ -225,9 +226,9 @@ def _galaxy_box() -> PerfBox:
     descriptor = os.environ.get("TT_MESH_GRAPH_DESC_PATH")
     topologies = set(mesh_descriptor_topologies(descriptor)) if descriptor else set()
     if topologies == {STAGE_4X4_TOPOLOGY}:
-        return PerfBox("Galaxy 4x4", (4, 4), torus_x_device_params, 1, STAGE_4X4_CHUNK_TOKENS, Fraction(1))
+        return PerfBox("Galaxy 4x4", (4, 4), torus_x_device_params, 0, STAGE_4X4_CHUNK_TOKENS, Fraction(1))
     if topologies == {("4", "4", "RING", "RING")}:
-        return PerfBox("Galaxy 4x4 subtorus", (4, 4), torus_xy_device_params, 1, STAGE_4X4_CHUNK_TOKENS, Fraction(1))
+        return PerfBox("Galaxy 4x4 subtorus", (4, 4), torus_xy_device_params, 0, STAGE_4X4_CHUNK_TOKENS, Fraction(1))
     assert not any(t[:2] == ("4", "4") for t in topologies), f"{descriptor}: unsupported 4x4 layout {topologies}"
     return PerfBox("Galaxy", (8, 4), torus_xy_device_params, 0, CHUNK_TOKENS, Fraction(1))
 
@@ -528,12 +529,15 @@ def gate_params():
                 marks=pytest.mark.skip(reason="sparse MLA perf gate runs on Blackhole Galaxy and LoudBox only"),
             )
         ]
+    # The model's L1_SMALL: ops keep their carried semaphores there, else they pin general L1 below the layer's tensors.
+    l1_small = {"kimi_k3_1": KimiK31Adapter.l1_small_size, "glm_5_3": GLM53Adapter.l1_small_size}
     params = []
     for case, (variant, _) in GATE_CASES.items():
         dp = BOX.device_params(
             fabric_payload_size=model_fabric_payload(variant),
             worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
             trace_region_size=16 * 1024 * 1024,
+            l1_small_size=l1_small[variant],
         )
         params.append(pytest.param(BOX.mesh, dp, variant, case, id=f"{BOX.id}-{case}"))
     return params

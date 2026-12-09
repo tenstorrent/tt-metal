@@ -56,9 +56,9 @@ MESHES = pytest.mark.parametrize(
         pytest.param(
             (2, 4), marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"), id="2x4"
         ),
-        # SP 4 x TP 4 with SP on mesh axis 0: a Galaxy tray half (run_4x4_stage_tests.sh), the GLM-5.4 stage layout.
+        # SP 4 x TP 4: a Galaxy tray half (run_4x4_stage_tests.sh).
         pytest.param(
-            (4, 4), marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"), id="4x4-sp0"
+            (4, 4), marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"), id="4x4"
         ),
     ],
     indirect=True,
