@@ -15,16 +15,17 @@
 // Circular buffers, argument slots and kernel order of the group_norm kernels. The kernels and the
 // program factory index every slot through these names.
 //
-// Kernel order in the descriptor (and so the kernel's handle in the cached Program): the readers (NCRISC), then the
-// writers (BRISC), then the compute kernels, each group holding only the kernels its variant creates:
+// Kernel order the program factory must create (and so each kernel's handle in the cached Program): the readers
+// (NCRISC), then the writers (BRISC), then the compute kernels, each group holding only the kernels its variant
+// creates:
 //   readers  [NoC pairing (read NOC0, write NOC1), swapped pairing (read NOC1)]
 //   writers  [root, root swapped, member, member swapped]
 //   compute  [root, member]
-// Every kernel of one role has the same per-core slot layout below; the mesh workload factory sorts the cached
-// Program's kernels into roles by their processor once, on the miss, and a cache hit walks those lists.
+// Every kernel of one role has the same per-core slot layout below, so a program-cache hit can update the runtime
+// arguments of a role's kernels without knowing which variant each one is.
 namespace groupnorm_kernel_args {
 
-// The generic op's ids, unchanged.
+// CB ids. CBs commented with the same alias group letter share one allocation.
 namespace cb {
 constexpr uint32_t INPUT_RM = 0;
 constexpr uint32_t OUTPUT_RM = 1;     // sharded RM: the output shard
