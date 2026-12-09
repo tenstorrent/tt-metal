@@ -133,3 +133,37 @@
   `_warm_vae_decode` on the head to be pushed (job B).
 - Other models, both decodes repeat: HyperFlow 4 s `hf` ddbfff36 / 3bc54c50; ErosMax 10 s `em` 668f4c32 / 065893dc;
   Mystic 10 s `m10` d85c31bf / 34c70de1. Rows: next.
+
+## State 20:40 EST 12-08 (run 5907): rows, review fix, hold
+
+- Task branch head (code): bcb49145b27d (review fix on top of 8e3d4329a8e5). Land branch `ttp/t1549-land`
+  (worktree ../t1549-land) = origin/ltx-rt 84df873aec96 + ONE commit
+  78029507e40b57c685a76075e378ed5b03566777 (127 added / 30 removed; model code 73 / 19). CPU tests on the fix:
+  208 passed (3 files, build B = worktrees/t1140-land).
+- Review (opus, ponytail lane) on the old land head a4ba5183bc21: fail, one block (empty key gave HiFi4 to stream
+  clips) = fixed in 78029507e40b; two notes (stored attribute: removed; 74 model lines against "about 60").
+  ponytail.json must be redone on 78029507e40b (or the head after a re-pick).
+- HOLD: coordinator update 20:16 EST 12-08: no FastH3 blx04 device job until the coordinator lifts it
+  (fasth3-blx04-users-first exits 75 meanwhile). Job B (chain cB) NOT submitted. No job of mine queued or running.
+- Rows (job A's yuv, x264 clips as task 1546; script tt-project/t1549/post1549.py; outputs
+  /home/smarton/fasth3/private/mystic-ref/decode-1549/: ROWS-1549.txt, diff/t49-<latent>-stack.mp4,
+  pairs/t49-<latent>-pair.mp4, pairs/t49-map-*.png). served / HiFi4, frames 24-106:
+  ref text 0.4205/0.3990 leaves 0.2555/0.2515 sharp 169.80/167.23 luma 118.84/118.65 (inside task 1546's rule)
+  o   text 0.4522/0.4310 leaves 0.2857/0.2797 sharp 170.02/167.50 luma 119.20/118.98
+  hf  text 0.2357/0.2353 leaves 0.1781/0.1744 sharp 196.44/193.45 luma 122.81/122.61
+  m10 text 1.3182/1.3007 leaves 1.1746/1.1673 sharp 110.57/109.15 luma 118.75/118.55 (camera moves: no still window)
+  em  text 0.4156/0.3971 leaves 0.3899/0.3647 sharp 282.48/277.03 luma 122.42/122.22
+  L2 leaves ratio HiFi4/served: ref 0.9841, o 0.9791 (24-48: 1.0009), hf 0.9789, em 0.9354, m10 0.9938: all
+  <= 1.005; luma about -0.2 grey levels everywhere (inside 0.5). Caveats: flat wall patch (480,256,192), not in
+  the rule, 1.0266 on ref; raw yuv before x264: ref leaves 1.0024, o 1.0037; sharpness -1 to -2 %.
+  L2 still missing: the static-camera Mystic clip (job B).
+- Seconds (job 282): 10 s served 1.09 s, HiFi4 1.50 s (+0.41 s, in readback_join = the unsynced device wait);
+  4 s 0.51 vs 0.69 (+0.18 s). L3(c) fails (+0.41 > +0.25), so only L3(b) (per request, both warm) can land.
+- Darker read: HiFi4 minus served, stored Y: mean -0.17, fit -0.206 - 0.0034*(Y-128) (black +0.17, white -0.57):
+  a slight contrast loss. Served is closer to the authors' decode in mean luma (ref 24-106: served -0.07,
+  HiFi4 -0.23 stored levels). Op not known: job B's partial-fidelity arms (SDPA only / to_qkv+to_out / ff1+ff2).
+- NEXT: (1) opus re-review of 78029507e40b -> ponytail.json pass. (2) job B files drive_t1549b.py, run1549b.sh,
+  chain1549b.sh + tree copy of the land head, no submit during the hold. (3) hand off waiting on
+  fasth3-blx04-users-first. (4) on the wake: re-pick if origin/ltx-rt moved, submit cB (preemptable, <= 600 s),
+  then post1549.py st, judge L1-L3, ttp checks --target origin/ltx-rt, ttp push --detach, landed note, sulphur
+  note, obligation receipt o569.
