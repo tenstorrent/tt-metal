@@ -501,7 +501,7 @@ tensor[a] → ttnn::multiply ──────────→ ttnn::add
 
 ### Test Structure
 
-Graph tracing tests are in `tests/ttnn/unit_tests/base_functionality/test_graph_report.py`, except the ResNet50 end-to-end test, which runs nightly from `tests/ttnn/nightly/unit_tests/base_functionality/test_graph_report_resnet50.py`. They are organized into:
+Graph tracing tests are in `tests/ttnn/unit_tests/base_functionality/test_graph_report.py`, except the ResNet50 end-to-end test, which runs nightly from `tests/ttnn/integration_tests/resnet50/test_graph_report_resnet50.py`. They are organized into:
 
 #### Unit Tests (no hardware required)
 

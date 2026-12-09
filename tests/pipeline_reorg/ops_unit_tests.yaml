@@ -320,7 +320,9 @@
 
 # Own job so that a failure reaches the TTNN Visualizer team; the test runs on Wormhole B0 only
 - name: ttnn nightly graph report tests
-  cmd: 'pytest tests/ttnn/nightly/unit_tests/base_functionality -xv -m "not disable_fast_runtime_mode" --timeout=600'
+  cmd: |
+    pytest tests/ttnn/integration_tests/resnet50/test_graph_report_resnet50.py \
+      -xv -m "not disable_fast_runtime_mode" --timeout=600
   skus:
     wh_n150_civ2:
       timeout: 10
