@@ -46,3 +46,37 @@ Step 4: table (t1584/SHAPES.txt row style), t1611/table1611.py RENDERED map + re
   (lock held by Quad task 15399's landing smoke since 01:13 EST). To use it: job1622.sh needs the other hostname and T, the staging and a
   ledger entry; LANE1622_BOX / LANE1622_DIR switch the hold and chain scripts. A pair never splits over two boxes.
 - Obligation o569: progress sent 03:33 EST; next is due within 2 h (the chain reports each fetched cell).
+
+## State at 04:30 EST 12-09 (end of run 6121): two detached jobs run, nothing rendered yet
+
+- Render chain `lane1622b`: still at the yyz2-c21u08 lock at 04:22 EST (3 waiting; holds of FastH3 tasks 1593, 1617, 1612 went first).
+- Rule addendum (written before any clip was opened): RULE-add-1622-addendum-2026-12-09.txt (+ .sha256; copy in
+  /home/smarton/fasth3/private/flash/). Self-check clip is task 1474's flashld1/flashlb1 pair (task 1488's clips are gone from
+  blx04); perframe's A9 BOX gives nan at 768x1344, so the fur rows use tools/perframe1622.py with A5's box.
+- Tools (commit 4cd9fc7ede3e): tools/{method,perframe,crisp,crops,pulse,steps,export,first}1622.py, windows1622.json,
+  selfcheck1622.sh, SELFCHECK.txt (part 1: 20 PASS, 0 FAIL at 1344x768; synthetic clips of both new canvases ran end to end).
+  cadence.py, dark.py, bands.py, bgkept.py, bgstab.py are used as they are (they read the size from the clip).
+- qual1622.sh <cell>: validity (rung + noise hash; exit 4 if not valid), first pass, the rows of 1488's table with A5's
+  windows, bgkept/bgstab, raw export + difference video, side-by-side (off left, on right), crops, table
+  /home/smarton/fasth3/private/flash/firstlast-rung-shapes/QUAL-<cell>.txt. Work files /home/smarton/fasth3/data/t1622/post/<cell>/.
+  NOT yet run on real driver output or on a 362-frame cell: read its log first; untested branches are named in the
+  hand-off of run 6121 (TOLERATED MISS branch of emit(), n/a branches for pulse and bgstab, QUAL1622_FURROW=a9,
+  the file-time fallback of first1622.py when()).
+- Post job `post1622` (post1622.sh, started 04:28 EST from /home/smarton/fasth3/data/t1622/post, --results '*.qual'):
+  per cell waits for out/<cell>.fetched or the chain's rc file, runs qual1622.sh (log post/<cell>.qual.log, marker
+  post/<cell>.qual), then sends the raw exports of measured cells to fasth3-score --list (post/vb1622.list, logs post/vb/,
+  post/vb1622.log; exit 75 there = no scoring route, send again later). Last line `POST1622 DONE rc=<0|1>`.
+  log tt-project/state/runs/6121/post1622.log, rc file tt-project/state/runs/6121/post1622.rc.
+  retry_when: tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6121/post1622.rc
+
+## Exact next step (next wake)
+
+1. tail tt-project/state/runs/6121/lane1622b.log and post1622.log. A cell with no .fetched: read the chain's `hold try` lines
+   and the job log on the box (jobs/t1622-*/flash.log: last 20 lines, first error line) before naming a cause; start
+   lane1622.sh again the same way (it resumes), then post1622.sh.
+2. A cell whose qual1622.sh failed: read post/<cell>.qual.log, fix the script (rename a temp file over it), run it again
+   detached (`ttp detach --cores 4 qual1622 -- bash tt-project/t1622/qual1622.sh <cell>`).
+3. Look at the pairs yourself (side-by-side, difference videos, crops) before quoting a number; seconds of each arm with
+   the 1-minute load from times.json / the job's start line; gap, reconcile and conclusion lines of the spec.
+4. Per-shape table in 1584's row style, RENDERED map of tt-project/t1611/table1611.py + rebuild of SHAPES-72.txt, ROWS note,
+   one note to sulphur, obligation receipt o569, undo and close change ledger 8521.
