@@ -1,0 +1,38 @@
+/home/smarton/fasth3/data/t1656/post/QUAL-fl1656c-qkv-vs-fl1656c-base.txt
+cell fl10: arm fl1656c-qkv against base fl1656c-base, seeds 44 42 43. Per seed: arm/base gap; gap > 0 = arm worse. Against the allowance: ok / OVER.
+line                                      worse   seed 44   seed 42   seed 43     largest       mean  allowance (seed / mean)
+first pass: luma PSNR dB (min)            -       30.93     29.07     29.50             -          -
+first pass: PCC denoised latent           -       0.9920    0.9898    0.9917            -          -
+first pass: PCC frames (steps1429)        lower   +0.0216 ok  +0.0304 ok  +0.0256 ok    +0.0304   +0.02587  +0.0351 / +0.03230 ok
+first pass: audio cosine                  -       0.6635    0.4867    0.5029            -          -
+1 FLICKER static_text (method)            higher  -0.005 ok  -0.002 ok  -0.004 ok     -0.002    -0.0037  +0.008 / +0.0037 ok
+1 FLICKER static_leaves (method)          higher  -0.007 ok  +0.000 ok  -0.006 ok     +0.000    -0.0043  +0.007 / +0.0007 ok
+2 PULSE still amp (pulse1432)             higher  -0.0240 ok  -0.0111 ok  +0.0035 ok    +0.0035   -0.01053  +0.0454 / +0.01393 ok
+3 HELD FRAMES % (cadence)                 higher  +0.0 ok   -1.0 ok   -1.0 ok        +0.0      -0.67  +2.0 / +1.00 ok
+4 FUR DETAIL frame 8 (perframe)           lower   -0.04 ok  +0.10 ok  +0.04 ok      +0.10     +0.033  +0.11 / +0.050 ok
+4 FUR DETAIL frame 24 (perframe)          lower   +0.02 ok  -0.07 ok  +0.09 OVER      +0.09     +0.013  +0.03 / +0.020 ok
+4 FUR DETAIL frame 120 (perframe)         lower   +0.05 ok  -0.25 ok  +0.12 ok      +0.12     -0.027  +0.17 / +0.090 ok
+4 beside: hair scale (bands finest) f8    lower   +0.00 ok  +0.01 ok  +0.01 ok      +0.01     +0.007  +0.02 / +0.003 OVER
+4 beside: hair scale (bands finest) f24   lower   +0.00 ok  +0.00 ok  +0.02 ok      +0.02     +0.007  +0.02 / +0.003 OVER
+4 beside: hair scale (bands finest) f120  lower   -0.01 ok  -0.01 ok  +0.03 OVER      +0.03     +0.003  +0.02 / +0.000 OVER
+4 beside: edge scale (bands mid) f8       lower   +0.00 ok  +0.00 ok  +0.01 ok      +0.01     +0.003  +0.01 / +0.000 OVER
+4 beside: edge scale (bands mid) f24      lower   +0.01 ok  +0.00 ok  +0.01 ok      +0.01     +0.007  +0.02 / +0.003 OVER
+4 beside: edge scale (bands mid) f120     lower   +0.00 ok  +0.00 ok  +0.02 OVER      +0.02     +0.007  +0.01 / +0.000 OVER
+5 THIN LINES eyes (crisp c, all)          lower   -0.004 ok  +0.058 OVER  +0.013 ok     +0.058    +0.0223  +0.051 / +0.0250 ok
+5 beside: quill (crisp c, all)            lower   -0.003 ok  +0.009 ok  +0.011 ok     +0.011    +0.0057  +0.029 / +0.0067 ok
+5 beside: head (crisp c, all)             lower   +0.005 ok  +0.003 ok  +0.018 ok     +0.018    +0.0087  +0.027 / +0.0050 OVER
+6 LUMA mean Y frame 0 (dark)              lower   +0.0 ok   +0.0 ok   +0.0 ok        +0.0      +0.00  +0.1 / +0.10 ok
+6 LUMA mean Y frame 8 (dark)              lower   +0.0 ok   +0.0 ok   +0.0 ok        +0.0      +0.00  +0.3 / +0.27 ok
+6 LUMA mean Y frame 24 (dark)             lower   +0.0 ok   +0.0 ok   +0.1 ok        +0.1      +0.03  +0.2 / +0.20 ok
+6 LUMA mean Y frame 120 (dark)            lower   +0.0 ok   +0.3 ok   +0.1 ok        +0.3      +0.13  +0.4 / +0.30 ok
+7 LAST FRAME vs last picture dB           lower   -0.02 ok  +0.05 ok  +0.00 ok      +0.05     +0.010  +0.27 / +0.217 ok
+7 frame 0 vs start picture dB             lower   +0.00 ok  +0.04 ok  +0.02 ok      +0.04     +0.020  +0.09 / +0.033 ok
+BACKGROUND ratio_own (bgstab)             higher  -0.007 ok  +0.013 ok  -0.057 ok     +0.013    -0.0170  +0.100 / +0.1000 ok
+swim px a frame (own mask)                higher  -0.001 ok  +0.001 ok  -0.004 ok     +0.001    -0.0013  +0.005 / +0.0040 ok
+camera px a frame                         higher  +0.00 ok  +0.00 ok  +0.00 ok      +0.00     +0.000  +0.01 / +0.003 ok
+static_frac                               signed  +0.004    -0.008    -0.006       +0.004    -0.0033  none
+KD camera slide: max shift px (sway)      higher  +0 ok     +0 ok     +0 ok            +0       +0.0  +0 / +0.0 ok
+KD luma f8 vs start picture (dark)        lower   +0.0 ok   +0.0 ok   +0.0 ok        +0.0      +0.00  +0.3 / +0.27 ok
+KD luma f24 vs start picture (dark)       lower   +0.0 ok   +0.0 ok   +0.1 ok        +0.1      +0.03  +0.2 / +0.20 ok
+KD luma f120 vs start picture (dark)      lower   +0.0 ok   +0.3 ok   +0.1 ok        +0.3      +0.13  +0.4 / +0.30 ok
+OVER the allowance: 4 seed reads, 7 means

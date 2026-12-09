@@ -45,3 +45,25 @@ Exact next step on wake: read `/home/smarton/fasth3/data/t1669/post/SEC-a1.txt` 
 arm logged `Flash factored: ff1 0 blocks, to_qkv N blocks`; post `FIRST:` with the text rows (seconds per arm,
 load, stages); `ttp obligation progress o569`; then launch stage `e1` the same way (name chain1669-e1), later
 `a2`, `e2`, then `pic`; judge with `scatter1669.py --allow ALLOW-rule.json`.
+
+## Run 6384 (12-09, 15:00-15:40 EST)
+
+- First text job k1669a11-195754 ended rc=3 after 1 s, device never opened. First error line:
+  `job1669 15:15:04 EST: missing: t1669/test_t1669_spike.py; nothing opened`. Cause: the chain stages no spike test
+  (6f0eaea40f55) but the job body still required it; the dry run's stand-in lane made the file, so it passed.
+  Fix fec543198186 (body + dry run); dry run passes on the new body and misses on the old one.
+- Relaunched 15:17 EST as `chain1669-a1b` (pid 1048291), stage a1 = text seeds 44 42 43, both arms in one job.
+  Log and rc: tt-project/state/runs/6384/chain1669-a1b.{log,rc}. It re-stages the job files under the lane lock first.
+- Coordinator update 14:50 EST: the 10 s text cell is the whole device work (six seeds: a1 then a2). NO e1/e2.
+  First + last is a proposal from task 1656's tables: written, tt-project/t1669/PROPOSAL-firstlast10.md and
+  RULE-fl10-qkv-1656.txt. By the rule as written that table has 4 seed reads over (fur f24 s43 the hard-line one;
+  hair f120 s43, edge f120 s43, thin lines eyes s42 of part 2), not one.
+- Update (d): the body sets MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1, read only in the pipeline's warmup(); the driver
+  builds with warmup=False and renders an untimed warm clip first in each process, and does not set trace_audio off.
+  Say so beside each seconds row; the row is not like-for-like with Parshwa's 13.54 s.
+- Jobs so far: 0 opened the device. Plan: a1, a2, and one default-path clip if the text cell lands (3 of 4).
+
+Next step: read /home/smarton/fasth3/data/t1669/post/SEC-a1.txt and the chain log; check the qkv arm logged
+`Flash factored: ff1 0 blocks, to_qkv N blocks`; `ttp note "FIRST: ..."` with the rows; obligation progress o569;
+launch a2 (same line as a1b, stage a2, name chain1669-a2) once no other FastH3 task waits on the lane; then
+`chain1669.sh pic`, scatter1669.py --allow ALLOW-rule.json on the tx10 table, per seed; verdict; landing or proposal.
