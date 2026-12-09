@@ -37,8 +37,8 @@ SLOW = pytest.mark.skipif(os.environ.get("CI") == "true", reason="production-siz
 TRACE_REGION_SIZE = 8 * 1024 * 1024
 # On CI (a shared job with a tight time budget) only these cases run, about 2 minutes on a Galaxy: one per feature
 # (dense equivalence, one local head, a short last shard, ragged shards, partial blocks, LoFi block float, block
-# counts, several passes, no block 0, frame masks, per-head masks, load balancing, no K/V chains, many pieces,
-# 128-token blocks, GQA, side queries, argument checks). The rest run locally.
+# counts, several passes, no block 0, frame masks, per-head masks, load balancing, many pieces, GQA with 128-token
+# blocks and no K/V chains, side queries, argument checks). The rest run locally.
 CI_SUBSET = {
     "test_keep_all_matches_dense[r1024k256]",
     "test_keep_all_matches_dense[r1024k256-one_head]",
@@ -53,9 +53,7 @@ CI_SUBSET = {
     "test_heads_differ",
     "test_balance[r1024k256-prefix-kept_only]",
     "test_balance_masks_per_call",
-    "test_kv_chains[r1184k256-pooled-no_chains]",
     "test_many_pieces[r8192k64-no_chains]",
-    "test_block_size_128[r1184ln_off-kept_only]",
     "test_gqa[r1184ln_off-4-128]",
     "test_side_queries[64-mha-stats]",
     "test_side_queries[128-gqa-inline]",
