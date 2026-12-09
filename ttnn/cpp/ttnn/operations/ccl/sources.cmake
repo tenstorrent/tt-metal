@@ -42,6 +42,9 @@ set(TTNN_OP_CCL_SRCS
     broadcast/broadcast.cpp
     broadcast/device/broadcast_device_operation.cpp
     broadcast/device/broadcast_program_factory.cpp
+    pull_all_gather/device/pull_all_gather_device_operation.cpp
+    pull_all_gather/device/pull_all_gather_factory.cpp
+    pull_all_gather/device/pull_all_gather_program.cpp
 )
 
 set(TTNN_OP_CCL_API_HEADERS

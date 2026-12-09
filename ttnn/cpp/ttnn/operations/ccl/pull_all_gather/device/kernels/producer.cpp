@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// Design deviation: every chunk is filled with explicit DFB credits (reserve_back / push_back), including full
+// chunks that the design reads with an implicit-credit async_read<TXN_ID>. Mixing the two paths in one STRIDED DFB
+// deadlocks: implicit credits are a collective across the producer threads (a rendezvous on every thread's tail
+// TRID) that a thread taking the explicit path for a short chunk never joins. Explicit credits throughout avoid the
+// mix; see the Task 11 report.
+
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/kernel_thread_globals.h"
@@ -50,28 +56,22 @@ void kernel_main() {
             const uint32_t page_id = shard * in_shard_tiles;
             const uint32_t offset_bytes = cursor - shard * in_shard_bytes;
 
-            if (size == bytes_per_dma_txn) {
-                // One read fills the whole entry. The overload issues a single
-                // noc_async_read of get_entry_size() bytes from this address,
-                // and the chunk is contiguous inside one shard. The ISR bumps
-                // `posted` when it lands -- no reserve_back, no push_back, no
-                // barrier, and the credit is tied to the read completing rather
-                // than to the thread reaching a barrier.
-                noc.async_read<NocOptions::TXN_ID>(
-                    input_tensor, payload, {.page_id = page_id, .offset_bytes = offset_bytes});
-            } else {
-                // Short chunk. The implicit overload has no size argument -- it
-                // would over-read past the shard, into a different core -- so
-                // this one goes the explicit way. The read must stay untagged:
-                // a tagged one would also bump `posted` through the ISR and
-                // double-count against the push_back below.
-                payload.reserve_back(1);
-                noc.async_read(input_tensor, payload, size, {.page_id = page_id, .offset_bytes = offset_bytes});
-                noc.async_read_barrier();
-                payload.push_back(1);
-            }
+            // Explicit credits for every chunk. The implicit-TRID overload
+            // cannot be mixed in: its credits are a collective across the
+            // producer threads (handle_final_credits waits for every thread's
+            // tail TRID), so a thread that took this path for a short chunk
+            // leaves the implicit threads waiting forever (seen on TT-sim:
+            // WTP1). It also has no size argument for the short chunks.
+            payload.reserve_back(1);
+            noc.async_read(
+                input_tensor, payload, size, {.page_id = page_id, .offset_bytes = offset_bytes}, {.offset_bytes = 0});
+            noc.async_read_barrier();
+            payload.push_back(1);
         }
 
         cursor += size;
     }
+
+    // Returns once the sender has released every entry.
+    payload.finish();
 }
