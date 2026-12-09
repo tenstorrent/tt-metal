@@ -101,9 +101,11 @@ struct CaptureRecord {
     bool operator==(const CaptureRecord&) const = default;
 };
 
+// The record's JSON: its version and kind, then its members as the visualizer's serializer writes them
+// (common/docs/SERIALIZE.md), each by name, in declaration order.
 nlohmann::ordered_json make_capture_record_json(const CaptureRecord& record);
 
-// Reads a record back with the visualizer's strict JSON reader, so that
+// Reads a record back through the serializer's strict reader, so that
 // make_capture_record_json(parse_capture_record(json)) == json. Fails on another file kind or version, a key it doesn't
 // read, or a key that's missing or of the wrong type, naming the key's JSON pointer.
 CaptureRecord parse_capture_record(const nlohmann::ordered_json& document);

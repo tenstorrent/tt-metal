@@ -119,6 +119,21 @@ struct TsName<RouterChannelLayout::Channel> {
 };
 
 template <>
+struct Serializer<FabricNodeId> {
+    using Wire = std::string;
+
+    static Wire to_wire(const FabricNodeId& chip) { return manifest::chip_path(chip); }
+
+    static FabricNodeId from_wire(const Wire& path) {
+        try {
+            return manifest::parse_chip_path(path);
+        } catch (const std::exception&) {
+            throw std::invalid_argument(fmt::format("is \"{}\", which is not a chip path, such as M0/C7", path));
+        }
+    }
+};
+
+template <>
 struct Serializer<manifest::RouterRef> {
     using Wire = std::string;
 
