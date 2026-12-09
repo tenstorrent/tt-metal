@@ -1070,7 +1070,7 @@ class QsaPrefill:
                     ch.kv_flat,
                     idx,
                     hd,
-                    kv_format=ttnn.transformer.SparseKVFormat.BF16,
+                    kv_format=ch._sparse_kv_format(),
                     scale=hd**-0.5,
                     k_chunk_size=rw.k_chunk(),
                     compute_kernel_config=ch.ckc_sdpa,

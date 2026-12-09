@@ -947,6 +947,14 @@ class QsaChipStock:
             block_rows=self.s.block_rows,
         )
 
+    def _sparse_kv_format(self):
+        """The ``sparse_sdpa`` KV row format of this chain's pool (D-621: the shipped pool is fp8 e4m3; bf16 is the test-side reference)."""
+        return (
+            ttnn.transformer.SparseKVFormat.FP8_E4M3
+            if self.layout.fmt == "e4m3"
+            else ttnn.transformer.SparseKVFormat.BF16
+        )
+
     def _remap_ids(self, fold_ok=False):
         """Paged KV: the top-k ids are logical blocks.  Gather form (P1): remap them to physical blocks here.  Fold form (P5, ``BlockMapTable.fold``): they stay logical and the selection kernel maps them, which only the
         fused selections (selection_row_pipe / selection_row_ks) can do (``fold_ok``)."""
@@ -1173,7 +1181,7 @@ class QsaChipStock:
                     self.kv_flat,
                     T["sparse"],
                     ksp.V_DIM,
-                    kv_format=ttnn.transformer.SparseKVFormat.BF16,
+                    kv_format=self._sparse_kv_format(),
                     scale=hd**-0.5,
                     k_chunk_size=self.ks.chunk,
                     compute_kernel_config=self.ckc_sdpa,
@@ -1186,7 +1194,7 @@ class QsaChipStock:
                 self.kv_flat,
                 T["sparse"],
                 hd,
-                kv_format=ttnn.transformer.SparseKVFormat.BF16,
+                kv_format=self._sparse_kv_format(),
                 scale=hd**-0.5,
                 k_chunk_size=self.chunk,
                 compute_kernel_config=self.ckc_sdpa,
