@@ -9,6 +9,7 @@
 #include <set>
 #include <tuple>
 
+#include <enchantum/enchantum.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -240,7 +241,7 @@ private:
                 "fabric graph: {} {} has {} live inter-domain link(s) on no routing plane but only {} owning one: "
                 "more than two links per routing plane on an inter-domain side is not supported (#65599)",
                 side.first,
-                *side.second,
+                enchantum::to_string(*side.second),
                 aux.size(),
                 owners.size());
             // an owner taking a down router's relay scatters what it receives onto that plane, through the same VC0
