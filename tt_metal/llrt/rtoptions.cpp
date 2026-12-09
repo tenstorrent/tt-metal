@@ -99,6 +99,7 @@ enum class EnvVarID {
     TT_METAL_TENSIX_DISPATCH_CORES,     // Quasar: force interim Tensix dispatch cores from core descriptor YAML
     TT_METAL_DISABLE_FDS,               // Quasar: send dispatch-engine go/done over the NOC instead of FDS
     TT_METAL_NOC_ATT,                   // Quasar: NoC address-translation-table map for device traffic
+    TT_METAL_QUASAR_IP_VARIANT,         // Quasar: TEMPORARY sim hack, overrides the SoC descriptor's IP variant
     TT_METAL_SKIP_LOADING_FW,           // Skip firmware loading
     // ========================================
     // HARDWARE CONFIGURATION
@@ -865,6 +866,30 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
                 lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char ch) { return std::tolower(ch); });
             this->noc_att_map_ =
                 (lowered == "off" || lowered == "none" || lowered == "0") ? std::string() : std::string(value);
+            break;
+        }
+
+        // TT_METAL_QUASAR_IP_VARIANT
+        // Quasar: compile kernels and firmware for the named IP variant (grendel, horizon, saturn, trinity) instead
+        // of the one the SoC descriptor reports. Only the JIT IP_VARIANT_* define changes; the HAL memory map, the
+        // register headers and the includes stay the descriptor's, so the build still matches the device.
+        // TODO: TEMPORARY simulator hack. TT-sim v1.17.1's SoC descriptor reports GRENDEL (and it faults on Saturn's
+        // register map), so the Saturn fabric router tests set TT_METAL_QUASAR_IP_VARIANT=saturn to select the Saturn
+        // fabric API (IP_VARIANT_SATURN) on it. Remove this option once a TT-sim release ships a Saturn SoC
+        // descriptor.
+        // Default: unset (use the SoC descriptor's variant)
+        // Usage: export TT_METAL_QUASAR_IP_VARIANT=saturn
+        case EnvVarID::TT_METAL_QUASAR_IP_VARIANT: {
+            std::string upper(value);
+            std::transform(
+                upper.begin(), upper.end(), upper.begin(), [](unsigned char ch) { return std::toupper(ch); });
+            const auto variant = enchantum::cast<tt::IpVariant>(upper);
+            TT_FATAL(variant.has_value(), "TT_METAL_QUASAR_IP_VARIANT: unknown Quasar IP variant '{}'", value);
+            this->quasar_ip_variant_override_ = *variant;
+            log_warning(
+                tt::LogMetal,
+                "TT_METAL_QUASAR_IP_VARIANT={}: building kernels for this Quasar IP variant (temporary simulator hack)",
+                value);
             break;
         }
 

@@ -26,6 +26,7 @@
 #include <vector>
 #include "llrt/hal_proc_set.hpp"  // HalProcessorSet — internal, no full Hal singleton
 #include "tt_target_device.hpp"
+#include <tt-umd/types/arch.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>  // For DispatchCoreConfig
@@ -332,6 +333,11 @@ class RunTimeOptions {
 
     std::string noc_att_map_;
     bool noc_att_specified_ = false;
+
+    // Quasar IP variant whose IP_VARIANT_* define the JIT emits instead of the SoC descriptor's
+    // (TT_METAL_QUASAR_IP_VARIANT). TODO: temporary simulator hack (TT-sim v1.17.1 reports GRENDEL); remove once
+    // TT-sim ships a Saturn SoC descriptor.
+    std::optional<tt::IpVariant> quasar_ip_variant_override_;
 
     std::filesystem::path simulator_path = "";
 
@@ -766,6 +772,10 @@ public:
             compile_hash_str += "_att:";
             compile_hash_str += noc_att_map_;
         }
+        // A forced Quasar IP_VARIANT_* define changes the firmware and kernel builds (temporary simulator hack).
+        if (quasar_ip_variant_override_.has_value()) {
+            compile_hash_str += fmt::format("_ipvariant{}", static_cast<int>(*quasar_ip_variant_override_));
+        }
         // The selects are compile-time constants, so runs with different selects need separate builds.
         if (profiler_riscv_pmc_enabled) {
             compile_hash_str += fmt::format("_pmc{:x}_{:x}", profiler_riscv_pmc_event3, profiler_riscv_pmc_event4);
@@ -984,6 +994,10 @@ public:
     }
     // True when TT_METAL_NOC_ATT was set explicitly.
     bool is_noc_att_specified() const { return noc_att_specified_; }
+
+    // Quasar IP variant for the JIT IP_VARIANT_* define (TT_METAL_QUASAR_IP_VARIANT); nullopt = the SoC descriptor's.
+    // TODO: temporary simulator hack; remove once TT-sim ships a Saturn SoC descriptor.
+    std::optional<tt::IpVariant> get_quasar_ip_variant_override() const { return quasar_ip_variant_override_; }
     void set_noc_att_map(std::string map) { noc_att_map_ = std::move(map); }
 
     bool get_skip_eth_cores_with_retrain() const { return skip_eth_cores_with_retrain; }
