@@ -60,3 +60,15 @@ See the end of this file (updated at each checkpoint).
   sign); Flash's still area is clean.
 - Next: VBench lines into the table once `vb1605.rc` exists, write TABLE.txt in the private folder, ROWS note, obligation
   receipt o639, result.json (`message` = table + three sentences); follow-up `continue:` for the quiet-box seconds batch.
+
+## 02:25 EST 12-09: table written, hand-off
+- VBench of the 12 text clips is in (`vb1605` rc 0, yyz2-c31u02, 506 s): /home/smarton/fasth3/data/t1605/vb.json.
+  Text clip, mean of seeds 42 and 43, subject / background / imaging: 8-step served 0.892 / 0.944 / 0.645, low-res
+  0.855 / 0.910 / 0.699, Sol 0.894 / 0.932 / 0.645, Flash served 0.879 / 0.906 / 0.687, Flash 73728 0.879 / 0.914 / 0.689.
+- The table is /home/smarton/fasth3/private/sol-vs-flash/TABLE.txt (the step-1 table beside it is marked superseded).
+- Low-res text pair viewed (frames 30, 100, 170, 235, seed 42): another street from the same noise, both sharp.
+- No device job ran in this task: at 02:18 EST yyz2-d30u08 was held by Quad, yyz2-c21u08 by ttproject, yyz2-d26u08 had
+  no READY file, blx04 was at load 45-48. Every seconds row is from jobs 351, 366, 368, 370, 371 at host load 34-66.
+- Next step (the `continue:` follow-up): the quiet-box batch on a READY lane, both models in one chain on one tree:
+  text-clip seconds of the five rows at host load 16 or less (seeds 42, 44), the 8-step arms on start-picture seeds 42
+  and 43, Flash at 75776 on the head with seed 43 (does the cut repeat), 3-4 jobs of at most 600 s.
