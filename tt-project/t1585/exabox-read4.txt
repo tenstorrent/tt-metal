@@ -1,0 +1,43 @@
+---TIME 2026-12-09 05:23:55 UTC
+---STATE
+bh-glx-120-b05u08 idle none
+---BAD
+2026-11-27T17:44:58Z job=241723 only 0 MiB of hugepages free (the weights' pin ring needs 1024)
+2026-11-28T00:40:06Z job=242206 only 0 MiB of hugepages free (the weights' pin ring needs 1024)
+2026-11-28T18:35:15Z job=243187 only 0 MiB of hugepages free (the weights' pin ring needs 1024)
+2026-12-08T00:50:42Z job=263043 8 of 33 chips read 0xffffffff (clock, id or firmware; clocks as found: 24x800 8x4294967295 ): the board needs a reset by the cluster's admins
+2026-12-08T16:31:36Z job=265152 8 of 33 chips read 0xffffffff (clock, id or firmware; clocks as found: 24x800 8x4294967295 ): the board needs a reset by the cluster's admins
+2026-12-08T16:38:11Z job=265162 8 of 33 chips read 0xffffffff (clock, id or firmware; clocks as found: 24x800 8x4294967295 ): the board needs a reset by the cluster's admins
+2026-12-08T16:45:41Z job=265198 8 of 33 chips read 0xffffffff (clock, id or firmware; clocks as found: 24x800 8x4294967295 ): the board needs a reset by the cluster's admins
+2026-12-08T16:59:41Z job=265230 8 of 33 chips read 0xffffffff (clock, id or firmware; clocks as found: 24x800 8x4294967295 ): the board needs a reset by the cluster's admins
+2026-12-09T05:21:59Z job=266835 device open failed (Query mappings failed on device 0 (0000:01:00.0): No such device); in jobs 266829, 266833 and 266835 no chip answered a clock or firmware read (33 entries in /dev/tenstorrent, aiclk_as_found empty): chips that do not answer need a look by the cluster's admins (record added by hand, FastH3 task 1557; the two pre-checks passed before fh_reads exist
+---TXT
+2026-11-27T17:44:57Z job=241723 mode=device chips=33 mem_available_g=515 root_pct=69
+2026-11-28T00:40:06Z job=242206 mode=device chips=33 mem_available_g=510 root_pct=72
+2026-11-28T18:35:15Z job=243187 mode=cpu chips=33 mem_available_g=507 root_pct=70
+2026-12-08T00:50:42Z job=263043 mode=device chips=33 mem_available_g=511 root_pct=74
+2026-12-08T16:31:36Z job=265152 mode=device chips=33 mem_available_g=510 root_pct=74
+2026-12-08T16:38:11Z job=265162 mode=device chips=33 mem_available_g=510 root_pct=74
+2026-12-08T16:45:41Z job=265198 mode=device chips=33 mem_available_g=510 root_pct=74
+2026-12-08T16:59:41Z job=265230 mode=device chips=33 mem_available_g=510 root_pct=74
+2026-12-09T05:10:58Z job=266829 mode=device chips=33 mem_available_g=504 root_pct=74
+2026-12-09T05:11:33Z job=266833 mode=device chips=33 mem_available_g=504 root_pct=74
+2026-12-09T05:12:27Z job=266835 mode=device chips=33 mem_available_g=504 root_pct=74
+---MARKS
+on smarton 1562 2026-12-09T05:21:59 bh-glx-120-b05u08.bad
+on smarton  932 2026-12-09T05:12:27 bh-glx-120-b05u08.txt
+---SACCT
+266829        smarton-fasth3-stage-check-b05u08  COMPLETED      0:0 2026-12-09T05:10:57 2026-12-09T05:10:59 bh-glx-120-b05+ 
+266833        smarton-fasth3-stage-check-b05u08  COMPLETED      0:0 2026-12-09T05:11:33 2026-12-09T05:11:34 bh-glx-120-b05+ 
+266835              smarton-fasth3-stage-b05u08     FAILED     77:0 2026-12-09T05:12:26 2026-12-09T05:13:53 bh-glx-120-b05+ 
+---RUNS
+/data/smarton/fasth3/runs/stage-b05u08-1209T051212
+/data/smarton/fasth3/runs/stage-check-b05u08-1209T051118
+/data/smarton/fasth3/runs/stage-check-b05u08-1209T051030
+/data/smarton/fasth3/runs/stage-check-b05u08-1208T165826
+---RUNLOG /data/smarton/fasth3/runs/stage-b05u08-1209T051212
+[chain] 2026-12-09 05:12:26 run: submitted job 266835
+[chain] 2026-12-09 05:13:56 run: job 266835 ended: status FAILED exit 77
+[fh-run 05:13:57] run: job 266835 on bh-glx-120-b05u08 status FAILED exit 77 job script exit 77 (rc 1)
+RUN_RC=1 2026-12-09T05:13:57Z device job 266835 FAILED (run, run 1 of at most 4)
+---END
