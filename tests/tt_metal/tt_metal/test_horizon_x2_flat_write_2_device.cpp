@@ -213,9 +213,13 @@ TEST_F(FlatWrite2DevBothChipsFixture, HorizonX2FlatWrite2DevNonPosted) {
     expect_flat_write_2dev_with_checker(*devices_[0], *devices_[1], 0, 1, 0, false);
 }
 
-// Chip 0's second access point, NOC2AXI 1 at 0x11_...: chip 1's kernels can't use 0x10_...,
-// which is tt-metal's own REMOTE window.
-TEST_F(FlatWrite2DevBothChipsFixture, HorizonX2FlatWrite2DevReversePosted) {
+// Disabled: the kernel writes chip 0's flat address as is, without the tile ATT's GLOBAL prefix, which breaks
+// the rule that cross-XBAR traffic goes through GLOBAL (0x200_0000_0000 | exit << 40 | flat). Chip 0's first
+// NOC2AXI sits at 0x10_..., inside the tile ATT's REMOTE window (0x10_0000_0000-0x10_FFFF_FFFF), so a
+// write there stays on the sender's own NoC. The test works only by taking access point 1 (0x11_..., which
+// matches no tile window), and fails on a column device (UE), which has a single access point.
+// HorizonX2GlobalWindow covers chip 1 -> chip 0 through both access points.
+TEST_F(FlatWrite2DevBothChipsFixture, DISABLED_HorizonX2FlatWrite2DevReversePosted) {
     if (!flat_write_2dev_two_chips()) {
         GTEST_SKIP() << "needs a horizon_x2 build with both chips visible";
     }
