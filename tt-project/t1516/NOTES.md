@@ -299,3 +299,23 @@ Coordinator update: the driver of run 5699 submitted a pre-check about every 6 m
   12-09, will be over).
 - Ledger entries the follow-up owns: 7943, 8078, 8180 (tree, weights, old run folders; end 12-13 10:00 EST) and
   8226, 8228-8231 (the five pre-check run folders of b05u08; end 12-13).
+
+## Run 5909 (task 1557, the continue of 1516; 20:06-20:15 EST 12-08): probe still "not yet", handed off waiting on it
+- Probe run once at 20:09:44 EST (under `ttp lock exabox`, one sinfo over the shared connection), exit 1:
+  b02u02, b02u08, b03u02, b05u02 drained; b03u08 drained and not responding; b04u02, b04u08 allocated to others;
+  b05u08 idle but carrying our bad mark of 12:21 EST 12-08 (it counts until 12:21 EST 12-09). Same picture as
+  19:58 EST. Nothing submitted, no Slurm job of FastH3's pending or running, no driver alive (process list read).
+- state/end removed (its cap was 03:28 EST 12-09; no driver was alive): the next launch writes a new 16 h cap, so
+  the wake's step is the one detach command, with no "if the cap is over" before it.
+- Ledger read: 7943, 8078, 8180, 8226, 8228-8231 all open, end 2026-12-13 10:00 EST; the lane still needs the tree
+  and weights, nothing extended or closed.
+- No note to Quad in this run: the 8 unread chips of b05u08 were told in note 1a42ec40a6a89af5 (run 5733).
+
+### Next step (light wake, once tt-project/t1516/probe-idle.sh exits 0)
+1. Once, never a second time in a wake:
+   `ttp detach wait1516 --idle-ok "waits on its own exabox run" -- bash tt-project/t1516/wait1516.sh`
+2. Hand off `waiting`, wake_tier standard, retry_when the `ttp detach --check ...` line it prints.
+3. The judging wake reads wait1516.rc: 0 -> tt-project/t1516/match.md, tp-commit, a `ttp note` per Slurm job,
+   the AUTOMOVE-FIRST line from tmp/t1516/submit-sacct.txt; 6 -> waiting on the probe again; 9 or 11 -> the node
+   is marked for 24 h, tell Quad of chips that do not read, waiting on the probe; 14 -> `tt-project/exabox/submit.sh
+   jobs`, settle by hand before any submit; 8 -> quote the job log's last 20 lines and first error line.
