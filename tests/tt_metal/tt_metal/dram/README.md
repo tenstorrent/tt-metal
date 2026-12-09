@@ -2373,3 +2373,355 @@ Proposed steps, none done yet:
 3. Add a 2 KiB snoop leg that must pass, so the snoop tag stays covered meanwhile.
 4. Correct `kIdmaSnoopNote` and the earlier notes in this file that blame VC 5.
 5. If a snooped preload is ever added to the runtime, put the size limit or the invalidate in that helper.
+
+## Results on `mimir_1x1` in random order, 2026-12-07
+
+Final: 331 of 331 cases: 292 pass, 27 skip, 12 fail.
+
+Run against `a5864de1032` with UMD `70a8abe7` plus the uncommitted partial-word write change in `chippy_memory.cpp`, in the Debug build (`build_Debug`). Emulator `models/mimir`, each session after `bringup_mimir_1x1.py`: soc-c-26, soc-c-23. `TT_METAL_OPERATION_TIMEOUT_SECONDS=600`. Results, logs, the order and the runner are in `/localdev/sagarwal/mimir_random_2026-12-07/` (`results.tsv`, `logs/`, `order.tsv`, `run.py`).
+
+Changes from the run order:
+- The 331 cases that run on `mimir_1x1` ran in a shuffled order (seed 20261207), one case per process. The table below is in the order they ran. A case that several rows name (rows 3a, 74 and 113) ran once.
+- `MimirFwLoadNegative.SkipLoadNeverDone` (row 2c) was kept last: it leaves CCE1 failing firmware init until the emulator restarts.
+- No planned fresh sessions: the run started in a session that had already run two host and firmware cases after bring-up, and none started before rows 17 or 81.
+- A failure that prints a kernel timeout code, a host deadline or MIM-601, a lost emulator connection, and a case past its time limit are each followed by an emulator restart with bring-up. The limit is 4 times the case's 2026-11-19 time plus 5 min (at least 15 min), and 3 h 30 min for `SizeAlignmentMatrix`. Restarts so far: 2.
+- After a `DirtyLineRace` failure the session is kept when `SnoopConfig` on both CCEs and the `OwnTl1` and `SiblingTl1` iDMA copies pass in it. Checks so far: 3, 3 passed.
+- One emulator restart: the soc-c-26 session was interrupted from outside 3 h 27 min after launch, while `SizeAlignmentMatrix/Cce0` was running as case 74. That case was moved to the end, next to `SizeAlignmentMatrix/Cce1`, and the run resumed on soc-c-23 from case 75.
+- The rows marked 2x only did not run. The 2x-only cases inside rows that run on all descriptors ran and skip.
+- Kernels were built from a frozen copy of `test_kernels/cce`, `dataflow` and `misc`.
+
+Results that differ from 2026-11-19: `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce0_Cfg5` (fail, 2026-11-19: pass); `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce0_Cfg7` (pass, 2026-11-19: fail); `MimirPrefetcher.PrefetchOnePagePerSessionLocal0To1` (pass, 2026-11-19: fail); `CceCache/MimirCacheScopedLock.NonSnoopingProducer/Cce0` (fail, 2026-11-19: pass); `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce1_Cfg7` (pass, 2026-11-19: fail); `CceCache/MimirCacheScopedLock.MultiConsumer/Cce1` (fail, 2026-11-19: pass); `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce1_Cfg1` (pass, 2026-11-19: fail); `DmSuitePort/MimirDmScopedLockClm.CacheOps/InvalidateOnAcquire` (fail, 2026-11-19: pass); `DmSuitePort/MimirDmCache.Op/InvalidateFreshRead` (fail, 2026-11-19: pass); `DmSuitePort/MimirDmCachePerf.WritePath/CachedFastFlush` (fail, 2026-11-19: pass); `DmSuitePort/MimirDmCache.Op/HartToHartCoherent` (pass, 2026-11-19: fail); `HostDram/MimirHostDramView.BoundaryAndAlias/View0` (pass, 2026-11-19: fail); `DmSuitePort/MimirDmCachePerf.WritePath/CachedRangeFlush` (pass, 2026-11-19: fail); `MimirHostDram.HostSideRejections` (pass, 2026-11-19: fail); `MimirFwPreflight.FirmwareLoadPreflight` (pass, 2026-11-19: fail); `LocalDram/MimirLocalDram.SizeAlignmentMatrix/Cce0` (pass, 2026-11-19: timeout); `LocalDram/MimirLocalDram.SizeAlignmentMatrix/Cce1` (pass, 2026-11-19: timeout).
+
+| Order | Row | Test | Result | Time |
+|---|---|---|---|---|
+| 1 | 1 | `MimirHostTl1.BoundaryAndIsolation` | pass | 1.7 s |
+| 2 | 114 | `IdmaTransactionId/MimirTridIdma.DuplicateId/Cce1` | pass | 42 s |
+| 3 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce0_Cfg5` | fail: Failed DirtyLineRace on CCE0 cfg5_Neighbour_Flush64: the hart's budget ran out before it read the external words, so the iDMA may still be in flight; the writer's command was acked, so its words were accepted but are not visible in TL1 (kernel code acked flags [vc_space true acked true landed false], 1 commands issued, last poll ack done, cycles vc_space 40 ack 274 data 0, pending high water 1, pr | 40 s |
+| 4 | contract | `MimirEmuSameMimirDirect/AllHartsIdmaWriteGddr.WritesMagic/Cce0Partition1` | pass | 8.1 s |
+| 5 | contract | `MimirEmuCrossMimirNoc/CopiesGddrWithRuntimeArgs.RoundTrip/Cce0Partition1` | skip: Configured descriptor does not expose CCE 0 partition 1 as a remote partition. | 0.0 s |
+| 6 | 128 | `CceAtomics/MimirAtomicIdmaAccum.SingleHart/Cce1` | pass | 8.5 s |
+| 7 | 97 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce1_Host_InvalidateOnly` | pass | 9.4 s |
+| 8 | contract | `MimirEmuSameMimirDirect/IdmaCopiesGddrLargerThanAlignment.RoundTrip/Cce1Partition1` | pass | 14 s |
+| 9 | contract | `MimirEmuCrossMimirNoc/CopiesGddrWithRuntimeArgs.RoundTrip/Cce1Partition0` | skip: Configured descriptor does not expose CCE 1 partition 0 as a remote partition. | 0.0 s |
+| 10 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce0_Cfg2` | pass | 1 min 4 s |
+| 11 | 118 | `IdmaTransactionId/MimirTridIdma.Saturate/Cce0` | pass | 3 min 7 s |
+| 12 | 92 | `CceCache/MimirCacheSharedL2.SameLineSameOffset/Cce1_WriterReader` | pass | 17 s |
+| 13 | 51 | `TensorPrefetcher/MimirPrefetcherSinglePipe.Delivers/BelowStageThirdLocal0To1` | pass | 17 s |
+| 14 | 110 | `CceAtomics/MimirAtomicLocal.Distributed/Cce0` | pass | 1 min 35 s |
+| 15 | 103 | `CceCache/MimirCacheCoherence.CrossCce/Cce0` | pass | 23 s |
+| 16 | 112 | `CceAtomics/MimirAtomicLocal.CleanDirtyLineSnoopedWrite/Cce0` | pass | 16 s |
+| 17 | 128 | `CceAtomics/MimirAtomicIdmaAccum.AllHartsDisjoint/Cce0` | pass | 44 s |
+| 18 | 109 | `CceCache/MimirCacheStress.PreloadChurn/Cce1` | fail: Expected equality of these values: status[abi::kStatusStaleBefore] Which is: 1024 0u Which is: 0 | 1 min 32 s |
+| 19 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce1_Cfg6` | pass | 1 min 8 s |
+| 20 | contract | `MimirEmuSameMimirDirect/AllHartsIdmaWriteGddr.WritesMagic/Cce1Partition0` | pass | 9.3 s |
+| 21 | 92 | `CceCache/MimirCacheSharedL2.SameLineSameOffset/Cce0_EightWriters` | pass | 44 s |
+| 22 | 110 | `CceAtomics/MimirAtomicLocal.Soak/Cce0` | pass | 14 s |
+| 23 | 25 | `MimirPrefetcher.PipeSmokeDiscardDrain` | pass | 9.0 s |
+| 24 | 128 | `CceAtomics/MimirAtomicIdmaAccum.BackToBack/Cce1` | pass | 27 s |
+| 25 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce0_Cfg4` | pass | 53 s |
+| 26 | 31 | `MimirPrefetcher.PipeSmokeStallUntilReleased` | pass | 12 s |
+| 27 | contract | `MimirEmuCrossMimirNoc/CopiesGddrLargerThanAlignment.RoundTrip/Cce1Partition0` | skip: Configured descriptor does not expose CCE 1 partition 0 as a remote partition. | 0.0 s |
+| 28 | 30 | `MimirPrefetcher.PipeSmokeDrainUntilStopped` | pass | 6.5 s |
+| 29 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce0_Cfg7` | pass | 54 s |
+| 30 | contract | `MimirEmu/AllHartsRunDramKernel.WritesMagic/Cce0` | pass | 8.6 s |
+| 31 | 38 | `MimirPrefetcher.LifecycleQueueRejectsReceiverOnSender` | pass | 7.9 s |
+| 32 | 81 | `CceKernelCompile/MimirCceTestKernelCompile.Kernel/cce_idma_copy` | pass | 5.2 s |
+| 33 | 92 | `CceCache/MimirCacheSharedL2.AdjacentLine/Cce0_WriterReader` | pass | 18 s |
+| 34 | 75 | `DmSuitePort/MimirDmCache.Op/L2FlushFull` | pass | 11 s |
+| 35 | 126 | `CceAtomics/MimirAccumProbe.FmtOpMatrix/Cce1` | pass | 2 min 12 s |
+| 36 | 3b | `LocalDram/MimirLocalDram.CceWritesTl1ToDram/Cce0` | pass | 2 min 40 s |
+| 37 | 110 | `CceAtomics/MimirAtomicLocal.Hotspot/Cce1` | pass | 55 s |
+| 38 | 110 | `CceAtomics/MimirAtomicLocal.Hotspot/Cce0` | pass | 57 s |
+| 39 | 77 | `DmSuitePort/MimirDmAddrgen.Pattern/Strided1D_DstOnly` | pass | 5.9 s |
+| 40 | 78 | `DmSuitePort/MimirDmAddrgen.Pattern/Im2Col_FullImage` | pass | 5.8 s |
+| 41 | 121 | `IdmaTransactionId/MimirTridIdma.Soak/Cce0` | pass | 1 min 40 s |
+| 42 | 81 | `CceKernelCompile/MimirCceTestKernelCompile.Kernel/cce_cache_ops` | pass | 4.4 s |
+| 43 | 97 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce1_RemoteCce_SnoopOffInvalidate` | skip: Descriptor exposes 1 Mimir; the case needs two. | 0.2 s |
+| 44 | contract | `MimirEmuSameMimirDirect/AllHartsIdmaWriteGddr.WritesMagic/Cce1Partition1` | pass | 7.4 s |
+| 45 | 41 | `MimirPrefetcher.PrefetchOnePagePerSessionLocal0To1` | pass | 12 s |
+| 46 | 1 | `MimirHostDram.ReconnectPersists` | pass | 2.7 s |
+| 47 | 114 | `IdmaTransactionId/MimirTridIdma.BarrierThenDependentReadAfterWrite/Cce1` | pass | 23 s |
+| 48 | 3b | `LocalDram/MimirLocalDram.LoopbackChecksIntermediate/Cce1` | pass | 5 min 47 s |
+| 49 | 119 | `IdmaTransactionId/MimirTridIdma.MultiHart/Cce1` | pass | 1 min 27 s |
+| 50 | 111 | `CceAtomics/MimirAtomicItnControl.SiblingWriteThenAmo/Cce0` | pass | 11 s |
+| 51 | 108 | `CceCache/MimirCacheStress.PerfSweep/Cce0` | pass | 2 min 5 s |
+| 52 | 21 | `MimirPrefetcher.PipeLayoutLocalReceiver` | pass | 5.0 s |
+| 53 | contract | `MimirEmu/CopiesEveryMimirBlock.RoundTrip/Cce1` | pass | 5.2 s |
+| 54 | 90 | `CceCache/MimirCacheOps.L1DcacheFlushFull/Cce0` | pass | 8.2 s |
+| 55 | 116 | `IdmaTransactionId/MimirTridIdma.NominalDepth/Cce0` | pass | 26 s |
+| 56 | 99 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce1_LocalIdma_InvalidateOnly` | pass | 16 s |
+| 57 | 120 | `IdmaTransactionId/MimirTridIdma.Fairness/Cce1` | pass | 1 min 0 s |
+| 58 | 3 | `KernelLoad/MimirKernelLoad.MinimalKernelExecutes/Cce1` | pass | 6.4 s |
+| 59 | 2b | `FirmwareLoad/MimirFwLaunch.NoOpLaunchCompletes/Cce0` | pass | 5.3 s |
+| 60 | 110 | `CceAtomics/MimirAtomicLocal.Wrap/Cce0` | pass | 1 min 46 s |
+| 61 | 97 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce0_SiblingSpa_SnoopOffInvalidate` | pass | 12 s |
+| 62 | 110 | `CceAtomics/MimirAtomicLocal.Wrap/Cce1` | pass | 1 min 59 s |
+| 63 | 3a | `DmSuitePort/MimirDmIdma.Copy/LocalGddr` | pass | 13 s |
+| 64 | 110 | `CceAtomics/MimirAtomicLocal.Distributed/Cce1` | pass | 1 min 13 s |
+| 65 | contract | `MimirEmuCrossMimirNoc/CopiesGddrWithRuntimeArgs.RoundTrip/Cce0Partition0` | skip: Configured descriptor does not expose CCE 0 partition 0 as a remote partition. | 0.0 s |
+| 66 | 2b | `MimirFwLoad.ImageManifest` | pass | 4.5 s |
+| 67 | contract | `MimirEmu/DramChannelsDoNotAliasThroughPublicDeviceApi.RoundTrip/Partition1` | pass | 4.4 s |
+| 68 | 92 | `CceCache/MimirCacheSharedL2.SameLineDiffOffset/Cce0_WriterReader` | pass | 13 s |
+| 69 | contract | `MimirEmu/CceSramRoundTripThroughUnitMesh.RoundTrip/Cce1` | pass | 4.4 s |
+| 70 | 102 | `CceCache/MimirCacheScopedLock.NonSnoopingProducer/Cce0` | fail: Expected equality of these values: warm Which is: { 30408704, 30408720, 30408736, 30408752, 30408768, 30408784, 30408800, 30408816 } sentinel_values(abi::kOldBase) Which is: { 47872, 47873, 47874, 47875, 47876, 47877, 47878, 47879 } | 7.9 s |
+| 71 | 110 | `CceAtomics/MimirAtomicLocal.NeighbourWriteRace/Cce1` | pass | 37 s |
+| 72 | 92 | `CceCache/MimirCacheSharedL2.SameLineSameOffset/Cce0_WriterReader` | pass | 15 s |
+| 73 | 110 | `CceAtomics/MimirAtomicLocal.OpMatrix/Cce1` | pass | 11 s |
+| 75 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce0_Cfg3` | fail: Failed DirtyLineRace on CCE0 cfg3_Neighbour_Evict: the hart's budget ran out before it read the external words, so the iDMA may still be in flight; the writer's command was acked, so its words were accepted but are not visible in TL1 (kernel code acked flags [vc_space true acked true landed false], 1 commands issued, last poll ack done, cycles vc_space 40 ack 300 data 0, pending high water 1, prob | 26 s |
+| 76 | contract | `MimirEmu/PrefetchesLocalGddrToRemoteCceSram.RoundTrip/Cce1` | skip: Configured descriptor does not expose a remote Mimir CCE. | 5.7 s |
+| 77 | 3b | `LocalDram/MimirLocalDram.RepeatedAndOverlappingPerHart/Cce0` | pass | 22 min 55 s |
+| 78 | 104 | `CceCache/MimirCacheCoherence.CrossCceSnoopOn/Cce1` | pass | 12 s |
+| 79 | 109 | `CceCache/MimirCacheStress.PreloadChurn/Cce0` | fail: Expected equality of these values: status[abi::kStatusStaleBefore] Which is: 1024 0u Which is: 0 | 1 min 21 s |
+| 80 | 99 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce1_LocalIdma_SnoopOffInvalidate` | pass | 16 s |
+| 81 | 108 | `CceCache/MimirCacheStress.PerfSweep/Cce1` | pass | 2 min 2 s |
+| 82 | 114 | `IdmaTransactionId/MimirTridIdma.UniqueIdsSiblingTl1/Cce1` | pass | 27 s |
+| 83 | 83 | `CceCache/MimirCacheProbe.SnoopConfig/Cce0` | pass | 8.7 s |
+| 84 | 39 | `MimirPrefetcher.LifecycleWaitCq` | pass | 11 s |
+| 85 | 74 | `DmSuitePort/MimirDmIdma.Copy/Strided1DSubLineLocalGddr` | pass | 7.8 s |
+| 86 | 72 | `DmSuitePort/MimirDmRuntimeArgs.IllegalTooManyRuntimeArgs/Cce0` | pass | 6.3 s |
+| 87 | 78 | `DmSuitePort/MimirDmAddrgen.Pattern/Im2Col_Dilation1` | pass | 6.8 s |
+| 88 | contract | `MimirEmu/WritesCrossMimirCceSram.WritesMagic/Cce1` | skip: Configured descriptor does not expose a remote Mimir CCE. | 4.4 s |
+| 89 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce1_Cfg7` | pass | 58 s |
+| 90 | 1 | `MimirHostTl1.Tl1MapLayout` | pass | 0.4 s |
+| 91 | 2b | `FirmwareLoad/MimirFwLaunch.NoOpLaunchCompletes/Cce1` | pass | 5.9 s |
+| 92 | contract | `MimirEmuCrossMimirNoc/CopiesGddrWithRuntimeArgs.RoundTrip/Cce1Partition1` | skip: Configured descriptor does not expose CCE 1 partition 1 as a remote partition. | 0.0 s |
+| 93 | 54 | `TensorPrefetcher/MimirPrefetcherSinglePipe.Delivers/AboveStageThirdLocal0To1` | pass | 11 s |
+| 94 | 97 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce0_Host_SnoopOffInvalidate` | pass | 9.3 s |
+| 95 | 75 | `DmSuitePort/MimirDmCache.Op/L2FlushRange` | pass | 9.1 s |
+| 96 | 128 | `CceAtomics/MimirAtomicIdmaAccum.BackToBack/Cce0` | pass | 27 s |
+| 97 | 107 | `CceCache/MimirCacheStress.ReuseThrash/Cce1` | pass | 3 min 28 s |
+| 98 | 79 | `DmSuitePort/MimirDmDramUnary.ReaderWriterHandshake/Cce1` | pass | 13 s |
+| 99 | 128 | `CceAtomics/MimirAtomicIdmaAccum.SequentialAmoAccumulateAmo/Cce1` | pass | 14 s |
+| 100 | 110 | `CceAtomics/MimirAtomicLocal.CleanDirtyLine/Cce0` | pass | 24 s |
+| 101 | 77 | `DmSuitePort/MimirDmAddrgen.Pattern/Strided2D_Both` | pass | 5.1 s |
+| 102 | 3 | `KernelLoad/MimirKernelLoad.MinimalKernelExecutes/Cce0` | pass | 6.7 s |
+| 103 | contract | `MimirEmu/HartZeroRunsDramKernel.WritesMagic/Cce1` | pass | 5.2 s |
+| 104 | 1 | `MimirHostTl1.HostSideRejections` | pass | 0.3 s |
+| 105 | 74 | `DmSuitePort/MimirDmIdma.Copy/RemoteGddr` | skip: Remote iDMA cases need a 2x descriptor (two Mimirs). | 0.2 s |
+| 106 | 1 | `HostTl1/MimirHostTl1Cce.PerCceVisibility/Cce0` | pass | 6 min 15 s |
+| 107 | 36 | `MimirPrefetcher.LifecycleStartStopTwice` | pass | 7.4 s |
+| 108 | 92 | `CceCache/MimirCacheSharedL2.SameLineDiffOffset/Cce0_EightWriters` | pass | 35 s |
+| 109 | 114 | `IdmaTransactionId/MimirTridIdma.BarrierThenDependentWriteAfterRead/Cce1` | pass | 24 s |
+| 110 | 93 | `CceCache/MimirCacheScopedLock.MultiConsumer/Cce1` | fail: Expected equality of these values: warm Which is: { 47872, 427460, 4066281553, 1562739593, 47876, 47877, 47878, 47879 } sentinel_values(abi::kOldBase) Which is: { 47872, 47873, 47874, 47875, 47876, 47877, 47878, 47879 } | 14 s |
+| 111 | 3 | `KernelLoad/MimirKernelLoad.EachHartAlone/Cce0` | pass | 16 s |
+| 112 | 114 | `IdmaTransactionId/MimirTridIdma.BarrierThenDependentWriteAfterRead/Cce0` | pass | 24 s |
+| 113 | contract | `MimirEmuCrossMimirNoc/AllHartsWriteGddr.WritesMagic/Cce0Partition1` | skip: Configured descriptor does not expose CCE 0 partition 1 as a remote partition. | 0.0 s |
+| 114 | 128 | `CceAtomics/MimirAtomicIdmaAccum.AllHartsShared/Cce1` | pass | 31 s |
+| 115 | 114 | `IdmaTransactionId/MimirTridIdma.UniqueIdsOwnTl1/Cce0` | pass | 15 s |
+| 116 | 75 | `DmSuitePort/MimirDmCache.Op/L1FlushFull` | pass | 8.5 s |
+| 117 | 81 | `CceKernelCompile/MimirCceTestKernelCompile.Kernel/cce_scoped_lock_consumer` | pass | 13 s |
+| 118 | 118 | `IdmaTransactionId/MimirTridIdma.Saturate/Cce1` | pass | 2 min 27 s |
+| 119 | contract | `MimirEmuCrossMimirNoc/CopiesGddrWithCompileTimeArgs.RoundTrip/Cce1Partition0` | skip: Configured descriptor does not expose CCE 1 partition 0 as a remote partition. | 0.0 s |
+| 120 | contract | `MimirEmuSameMimirDirect/IdmaCopiesGddrWithRuntimeArgs.RoundTrip/Cce1Partition1` | pass | 13 s |
+| 121 | 27 | `MimirPrefetcher.PipeSmokeValidatorWrongSeed` | pass | 8.8 s |
+| 122 | contract | `MimirEmu/AllocatedDramBufferHostLoopback.RoundTrip/Partition1` | pass | 6.1 s |
+| 123 | contract | `MimirEmu/AllocatedDramBufferHostLoopback.RoundTrip/Partition0` | pass | 5.5 s |
+| 124 | 100 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce1_LocalGddrIdma_SnoopOffInvalidate` | pass | 19 s |
+| 125 | 66 | `MimirPrefetcher.QueueRejectsStreamingTensor` | pass | 11 s |
+| 126 | contract | `MimirEmuCrossMimirNoc/AllHartsWriteGddr.WritesMagic/Cce1Partition0` | skip: Configured descriptor does not expose CCE 1 partition 0 as a remote partition. | 0.0 s |
+| 127 | 77 | `DmSuitePort/MimirDmAddrgen.Pattern/Strided2D_DstOnly` | pass | 5.5 s |
+| 128 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce1_Cfg1` | pass | 59 s |
+| 129 | 19 | `MimirPrefetcher.SupportStartStopSucceeds` | pass | 6.0 s |
+| 130 | 3a | `DmSuitePort/MimirDmIdma.Copy/OwnTl1` | pass | 8.8 s |
+| 131 | 128 | `CceAtomics/MimirAtomicIdmaAccum.AllHartsDisjoint/Cce1` | pass | 35 s |
+| 132 | 57 | `TensorPrefetcher/MimirPrefetcherSinglePipe.Delivers/AbaLocal0To1` | pass | 14 s |
+| 133 | 110 | `CceAtomics/MimirAtomicLocal.LrScCas/Cce1` | pass | 2 min 2 s |
+| 134 | 80 | `DmSuitePort/MimirDmScopedLockClm.CacheOps/InvalidateOnAcquire` | fail: Expected equality of these values: warm Which is: { 47872, 47873, 47874, 47875, 1778397184, 942669904, 47878, 47879 } old_values Which is: { 47872, 47873, 47874, 47875, 47876, 47877, 47878, 47879 } | 7.5 s |
+| 135 | 128 | `CceAtomics/MimirAtomicIdmaAccum.AllHartsShared/Cce0` | pass | 31 s |
+| 136 | 74 | `DmSuitePort/MimirDmIdma.Copy/Strided1DLocalGddr` | pass | 8.6 s |
+| 137 | 92 | `CceCache/MimirCacheSharedL2.AdjacentLine/Cce0_EightWriters` | pass | 38 s |
+| 138 | 24 | `MimirPrefetcher.PipeLayoutRejectsConflictingReceivers` | pass | 4.6 s |
+| 139 | 115 | `IdmaTransactionId/MimirTridIdma.UniqueIdsLocalGddr/Cce0` | pass | 52 s |
+| 140 | 34 | `MimirPrefetcher.PipeSmokeRelaunchResumes` | pass | 8.6 s |
+| 141 | contract | `MimirEmuCrossMimirNoc/CopiesGddrLargerThanAlignment.RoundTrip/Cce0Partition1` | skip: Configured descriptor does not expose CCE 0 partition 1 as a remote partition. | 0.0 s |
+| 142 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce1_Cfg3` | pass | 52 s |
+| 143 | 33 | `MimirPrefetcher.PipeSmokeReceiverWaitTimeout` | pass | 19 s |
+| 144 | 76 | `DmSuitePort/MimirDmCachePerf.WritePath/Uncached1B` | pass | 57 s |
+| 145 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce0_Cfg6` | pass | 58 s |
+| 146 | 117 | `IdmaTransactionId/MimirTridIdma.MixedTargets/Cce1` | pass | 12 s |
+| 147 | 81 | `CceKernelCompile/MimirCceTestKernelCompile.Kernel/cce_amo_ops` | pass | 4.6 s |
+| 148 | 18 | `MimirPrefetcher.SupportPreconditionsFailOnUninitializedSender` | pass | 4.6 s |
+| 149 | 104 | `CceCache/MimirCacheCoherence.CrossCceSnoopOn/Cce0` | pass | 12 s |
+| 150 | 110 | `CceAtomics/MimirAtomicLocal.OpMatrix/Cce0` | pass | 10 s |
+| 151 | 26 | `MimirPrefetcher.PipeSmokeValidatorLocal` | pass | 7.2 s |
+| 152 | 73 | `DmSuitePort/MimirDmMeshBufferDram.InterleavedPlacement/mimir_1x1` | pass | 14 s |
+| 153 | 72 | `DmSuitePort/MimirDmRuntimeArgs.IllegallyModifyRuntimeArgs/Cce0` | pass | 6.4 s |
+| 154 | contract | `MimirEmuSameMimirDirect/IdmaCopiesGddrWithRuntimeArgs.RoundTrip/Cce0Partition1` | pass | 13 s |
+| 155 | 3b | `LocalDram/MimirLocalDram.RepeatedAndOverlappingPerHart/Cce1` | pass | 25 min 36 s |
+| 156 | 93 | `CceCache/MimirCacheScopedLock.RingWrap/Cce1` | pass | 6.8 s |
+| 157 | contract | `MimirEmu/HartZeroRunsDramKernel.WritesMagic/Cce0` | pass | 5.2 s |
+| 158 | contract | `MimirEmuSameMimirDirect/IdmaCopiesGddrLargerThanAlignment.RoundTrip/Cce0Partition1` | pass | 12 s |
+| 159 | 80 | `DmSuitePort/MimirDmScopedLockClm.CacheOps/FlushOnRelease` | pass | 7.2 s |
+| 160 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce1_Cfg5` | pass | 51 s |
+| 161 | 97 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce0_SiblingSpa_InvalidateOnly` | pass | 12 s |
+| 162 | 32 | `MimirPrefetcher.PipeSmokeDrainTimeout` | pass | 8.8 s |
+| 163 | 77 | `DmSuitePort/MimirDmAddrgen.Pattern/Strided1D_Both` | pass | 5.1 s |
+| 164 | 110 | `CceAtomics/MimirAtomicLocal.Storm/Cce1` | pass | 56 s |
+| 165 | contract | `MimirEmuSameMimirDirect/IdmaCopiesGddrWithRuntimeArgs.RoundTrip/Cce1Partition0` | pass | 14 s |
+| 166 | 93 | `CceCache/MimirCacheScopedLock.MultiConsumer/Cce0` | pass | 18 s |
+| 167 | 110 | `CceAtomics/MimirAtomicLocal.CleanDirtyLine/Cce1` | pass | 29 s |
+| 168 | 61 | `TensorPrefetcher/MimirPrefetcherPipeSwitch.Delivers/PipeSwitchLocal0To1` | pass | 15 s |
+| 169 | contract | `MimirEmuCrossMimirNoc/CopiesGddrWithCompileTimeArgs.RoundTrip/Cce0Partition1` | skip: Configured descriptor does not expose CCE 0 partition 1 as a remote partition. | 0.0 s |
+| 170 | contract | `MimirEmu.RuntimeFirmwareInitializesThroughPublicDeviceApi` | pass | 4.6 s |
+| 171 | 40 | `MimirPrefetcher.LifecycleDrainAtStop` | pass | 11 s |
+| 172 | 75 | `DmSuitePort/MimirDmCache.Op/InvalidateFreshRead` | fail: Expected equality of these values: status[abi::kStatusStaleBefore] Which is: 16 kCacheWords Which is: 64 | 8.4 s |
+| 173 | 125 | `IdmaTransactionId/MimirTridReset.NoStaleIdAfterReinit/Cce0` | pass | 1 min 18 s |
+| 174 | 76 | `DmSuitePort/MimirDmCachePerf.WritePath/Uncached8B` | pass | 1 min 0 s |
+| 175 | 28 | `MimirPrefetcher.PipeSmokeResize` | pass | 6.4 s |
+| 176 | 76 | `DmSuitePort/MimirDmCachePerf.WritePath/CachedFastFlush` | fail: Expected equality of these values: read_cce_tl1(device, kCce, data_offset + num_bytes, kGuardBytes) Which is: { 3389521922, 3389521923, 3389521924, 3389521925, 3389521926, 3389521927, 3389521928, 3389521929, 3389521930, 3389521931, 3389521932, 3389521933, 3389521934, 3389521935, 1778487310, 1778487311 } make_guard(tag) Which is: { 1778487296, 1778487297, 1778487298, 1778487299, 1778487300, 1778487 | 46 s |
+| 177 | 114 | `IdmaTransactionId/MimirTridIdma.DuplicateId/Cce0` | pass | 27 s |
+| 178 | 3 | `KernelLoad/MimirKernelLoad.EachHartAlone/Cce1` | pass | 12 s |
+| 179 | 98 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce0_SiblingSpa_SnoopOn` | pass | 12 s |
+| 180 | 81 | `CceKernelCompile/MimirCceTestKernelCompile.Kernel/cce_scoped_lock_producer` | pass | 5.0 s |
+| 181 | 96 | `CceCache/MimirCacheOps.FullInvalidate/Cce0` | pass | 14 s |
+| 182 | 3 | `LocalTl1/MimirLocalTl1.SameMimirCopy/Cce1To0` | pass | 13 s |
+| 183 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce0_Cfg1` | fail: Failed DirtyLineRace on CCE0 cfg1_Neighbour_Flush64: the hart's budget ran out before it read the external words, so the iDMA may still be in flight; the writer's command was acked, so its words were accepted but are not visible in TL1 (kernel code acked flags [vc_space true acked true landed false], 1 commands issued, last poll ack done, cycles vc_space 40 ack 274 data 0, pending high water 1, pr | 29 s |
+| 184 | 67 | `MimirPrefetcher.QueueRejectsRangePastTensor` | pass | 8.2 s |
+| 185 | 92 | `CceCache/MimirCacheSharedL2.AdjacentLine/Cce1_EightWriters` | pass | 35 s |
+| 186 | 114 | `IdmaTransactionId/MimirTridIdma.BarrierThenDependentReadAfterWrite/Cce0` | pass | 23 s |
+| 187 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce0_Cfg0` | pass | 50 s |
+| 188 | 128 | `CceAtomics/MimirAtomicIdmaAccum.SequentialAmoAccumulateAmo/Cce0` | pass | 13 s |
+| 189 | 56 | `TensorPrefetcher/MimirPrefetcherSinglePipe.Delivers/PageSplitLocal0To1` | pass | 12 s |
+| 190 | 114 | `IdmaTransactionId/MimirTridIdma.ReuseWrap/Cce1` | pass | 41 s |
+| 191 | contract | `MimirEmu/CopiesEveryMimirBlock.RoundTrip/Cce0` | pass | 4.8 s |
+| 192 | 93 | `CceCache/MimirCacheScopedLock.RingWrap/Cce0` | pass | 6.9 s |
+| 193 | 3a | `DmSuitePort/MimirDmIdma.Copy/LocalGddr1` | pass | 12 s |
+| 194 | 74 | `DmSuitePort/MimirDmIdma.Copy/Strided1DSubLine` | pass | 7.5 s |
+| 195 | 121 | `IdmaTransactionId/MimirTridIdma.Soak/Cce1` | pass | 1 min 39 s |
+| 196 | 92 | `CceCache/MimirCacheSharedL2.SameLineSameOffset/Cce1_EightWriters` | pass | 35 s |
+| 197 | 3 | `KernelLoad/MimirKernelLoad.ArgsReplaceStale/Cce1` | pass | 9.1 s |
+| 198 | 35 | `MimirPrefetcher.LifecycleStartStop` | pass | 5.7 s |
+| 199 | 83 | `CceCache/MimirCacheProbe.SnoopConfig/Cce1` | pass | 8.2 s |
+| 200 | 97 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce1_SiblingSpa_SnoopOffInvalidate` | pass | 12 s |
+| 201 | 73 | `DmSuitePort/MimirDmMeshBufferDram.MultipleWriteReadRounds/mimir_1x1` | pass | 28 s |
+| 202 | contract | `MimirEmuSameMimirDirect/IdmaCopiesGddrWithCompileTimeArgs.RoundTrip/Cce1Partition0` | pass | 5.3 s |
+| 203 | 2b | `MimirFwLoad.LoadAndReachInitDone` | pass | 19 s |
+| 204 | 99 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce0_LocalIdma_SnoopOffInvalidate` | pass | 15 s |
+| 205 | 128 | `CceAtomics/MimirAtomicIdmaAccum.SingleHart/Cce0` | pass | 7.9 s |
+| 206 | 77 | `DmSuitePort/MimirDmAddrgen.Pattern/Strided1D_SrcOnly` | pass | 5.0 s |
+| 207 | 75 | `DmSuitePort/MimirDmCache.Op/HartToHartCoherent` | pass | 12 s |
+| 208 | contract | `MimirEmuCrossMimirNoc/CopiesGddrLargerThanAlignment.RoundTrip/Cce1Partition1` | skip: Configured descriptor does not expose CCE 1 partition 1 as a remote partition. | 0.0 s |
+| 209 | 3 | `LocalTl1/MimirLocalTl1.SameMimirCopy/Cce0To1` | pass | 13 s |
+| 210 | 91 | `CceCache/MimirCacheOps.DirtyEvictionPartialLine/Cce1` | pass | 13 s |
+| 211 | 77 | `DmSuitePort/MimirDmAddrgen.Pattern/Face_DstOnly` | pass | 5.3 s |
+| 212 | 102 | `CceCache/MimirCacheScopedLock.NonSnoopingProducer/Cce1` | pass | 6.9 s |
+| 213 | 99 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce0_LocalIdma_InvalidateOnly` | pass | 15 s |
+| 214 | 98 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce1_SiblingSpa_SnoopOn` | pass | 12 s |
+| 215 | 115 | `IdmaTransactionId/MimirTridIdma.UniqueIdsLocalGddr/Cce1` | pass | 47 s |
+| 216 | contract | `MimirEmuSameMimirDirect/AllHartsIdmaWriteGddr.WritesMagic/Cce0Partition0` | pass | 7.5 s |
+| 217 | 100 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce0_LocalGddrIdma_SnoopOffInvalidate` | pass | 15 s |
+| 218 | 107 | `CceCache/MimirCacheStress.ReuseThrash/Cce0` | pass | 3 min 16 s |
+| 219 | 120 | `IdmaTransactionId/MimirTridIdma.Fairness/Cce0` | pass | 50 s |
+| 220 | 110 | `CceAtomics/MimirAtomicLocal.Soak/Cce1` | pass | 32 s |
+| 221 | contract | `MimirEmuSameMimirDirect/IdmaCopiesGddrLargerThanAlignment.RoundTrip/Cce0Partition0` | pass | 13 s |
+| 222 | 126 | `CceAtomics/MimirAccumProbe.FmtOpMatrix/Cce0` | pass | 2 min 21 s |
+| 223 | 75 | `DmSuitePort/MimirDmCache.Op/L1InvalidateLine` | pass | 8.5 s |
+| 224 | 90 | `CceCache/MimirCacheOps.L1DcacheFlushFull/Cce1` | pass | 8.7 s |
+| 225 | contract | `MimirEmuSameMimirDirect/IdmaCopiesGddrWithCompileTimeArgs.RoundTrip/Cce1Partition1` | pass | 5.5 s |
+| 226 | 74 | `DmSuitePort/MimirDmIdma.Copy/SiblingTl1` | pass | 13 s |
+| 227 | contract | `MimirEmu/AllHartsRunDramKernel.WritesMagic/Cce1` | pass | 7.1 s |
+| 228 | 75 | `DmSuitePort/MimirDmCache.Op/NoFlushNotVisible` | pass | 8.5 s |
+| 229 | contract | `MimirEmu/CceSramRoundTripThroughMetalCluster.RoundTrip/Cce0` | pass | 0.0 s |
+| 230 | 1 | `HostDram/MimirHostDramView.PatternReadback/View1` | pass | 18 min 15 s |
+| 231 | 75 | `DmSuitePort/MimirDmCache.Op/L1InvalidateFull` | pass | 18 s |
+| 232 | 110 | `CceAtomics/MimirAtomicLocal.NeighbourWriteRace/Cce0` | pass | 33 s |
+| 233 | contract | `MimirEmu/WritesCrossMimirCceSram.WritesMagic/Cce0` | skip: Configured descriptor does not expose a remote Mimir CCE. | 5.9 s |
+| 234 | 77 | `DmSuitePort/MimirDmAddrgen.Pattern/Strided2D_SrcOnly` | pass | 8.5 s |
+| 235 | 92 | `CceCache/MimirCacheSharedL2.AdjacentLine/Cce1_WriterReader` | pass | 17 s |
+| 236 | 3 | `MimirKernelLoad.SameBinaryAllCcesUnicast` | pass | 13 s |
+| 237 | 74 | `DmSuitePort/MimirDmIdma.Copy/Strided1D` | pass | 12 s |
+| 238 | 92 | `CceCache/MimirCacheSharedL2.SameLineDiffOffset/Cce1_EightWriters` | pass | 44 s |
+| 239 | 63 | `MimirPrefetcher.PrefetchFenceHoldsDeliveryLocal0To1` | pass | 15 s |
+| 240 | 110 | `CceAtomics/MimirAtomicLocal.LrScCas/Cce0` | pass | 2 min 18 s |
+| 241 | 91 | `CceCache/MimirCacheOps.DirtyEvictionPartialLine/Cce0` | pass | 16 s |
+| 242 | 110 | `CceAtomics/MimirAtomicLocal.Ordering/Cce1` | pass | 19 s |
+| 243 | contract | `MimirEmu.AllCcesCopyLocalMimirBlock` | pass | 20 s |
+| 244 | 100 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce0_LocalGddrIdma_InvalidateOnly` | pass | 19 s |
+| 245 | 112 | `CceAtomics/MimirAtomicLocal.CleanDirtyLineSnoopedWrite/Cce1` | pass | 16 s |
+| 246 | 74 | `DmSuitePort/MimirDmIdma.Copy/RemoteTl1KernelVerified` | skip: Remote iDMA cases need a 2x descriptor (two Mimirs). | 0.3 s |
+| 247 | 129 | `CceAtomics/MimirAtomicIdmaAccum.MaxOutstanding/Cce0` | pass | 13 s |
+| 248 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce1_Cfg2` | pass | 58 s |
+| 249 | contract | `MimirEmuSameMimirDirect/IdmaCopiesGddrWithCompileTimeArgs.RoundTrip/Cce0Partition1` | pass | 5.6 s |
+| 250 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce1_Cfg0` | pass | 50 s |
+| 251 | 1 | `HostDram/MimirHostDramView.BoundaryAndAlias/View0` | pass | 1.0 s |
+| 252 | 92 | `CceCache/MimirCacheSharedL2.SameLineDiffOffset/Cce1_WriterReader` | pass | 13 s |
+| 253 | 76 | `DmSuitePort/MimirDmCachePerf.WritePath/CachedRangeFlush` | pass | 1 min 13 s |
+| 254 | contract | `MimirEmuCrossMimirNoc/AllHartsWriteGddr.WritesMagic/Cce1Partition1` | skip: Configured descriptor does not expose CCE 1 partition 1 as a remote partition. | 0.0 s |
+| 255 | 2b | `MimirFwLoad.AllCcesIndependent` | pass | 51 s |
+| 256 | 77 | `DmSuitePort/MimirDmAddrgen.Pattern/Face_Both` | pass | 6.0 s |
+| 257 | 111 | `CceAtomics/MimirAtomicItnControl.SiblingWriteThenAmo/Cce1` | pass | 13 s |
+| 258 | 97 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce0_RemoteCce_InvalidateOnly` | skip: Descriptor exposes 1 Mimir; the case needs two. | 0.3 s |
+| 259 | 129 | `CceAtomics/MimirAtomicIdmaAccum.MaxOutstanding/Cce1` | pass | 14 s |
+| 260 | 117 | `IdmaTransactionId/MimirTridIdma.MixedTargets/Cce0` | pass | 14 s |
+| 261 | 75 | `DmSuitePort/MimirDmCache.Op/L2FlushLine` | pass | 11 s |
+| 262 | 97 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce1_SiblingSpa_InvalidateOnly` | pass | 15 s |
+| 263 | 65 | `MimirPrefetcher.QueueRejectsKRowMajorTensor` | pass | 12 s |
+| 264 | 82 | `CceCache/MimirCacheProbe.EightHartLaunch/Cce0` | pass | 46 s |
+| 265 | 125 | `IdmaTransactionId/MimirTridReset.NoStaleIdAfterReinit/Cce1` | pass | 1 min 20 s |
+| 266 | 110 | `CceAtomics/MimirAtomicLocal.Storm/Cce0` | pass | 56 s |
+| 267 | 90 | `CceCache/MimirCacheOps.L1DcacheFlushLine/Cce1` | pass | 8.7 s |
+| 268 | 53 | `TensorPrefetcher/MimirPrefetcherSinglePipe.Delivers/PartialStageChunkLocal0To1` | pass | 12 s |
+| 269 | 74 | `DmSuitePort/MimirDmIdma.Copy/MaxPacket` | pass | 15 s |
+| 270 | none | `MimirPrefetcher.SupportPublicStartRejectsCceSenders` | pass | 4.4 s |
+| 271 | 1 | `HostDram/MimirHostDramView.BoundaryAndAlias/View1` | pass | 1.0 s |
+| 272 | 3b | `LocalDram/MimirLocalDram.LoopbackChecksIntermediate/Cce0` | pass | 5 min 47 s |
+| 273 | 97 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce1_Host_SnoopOffInvalidate` | pass | 9.8 s |
+| 274 | 95 | `CceCache/MimirCacheOps.FlushFenceOrdering/Cce1` | pass | 46 s |
+| 275 | 79 | `DmSuitePort/MimirDmDramUnary.ReaderWriterHandshake/Cce0` | pass | 13 s |
+| 276 | 95 | `CceCache/MimirCacheOps.FlushFenceOrdering/Cce0` | pass | 45 s |
+| 277 | 1 | `MimirHostDram.HostSideRejections` | pass | 0.5 s |
+| 278 | contract | `MimirEmuSameMimirDirect/IdmaCopiesGddrLargerThanAlignment.RoundTrip/Cce1Partition0` | pass | 14 s |
+| 279 | 80 | `DmSuitePort/MimirDmScopedLockClm.CacheOps/LockedRangeOnly` | pass | 7.8 s |
+| 280 | 84 | `CceAtomics/MimirAtomicProbe.TwoHartAmo/Cce0` | pass | 11 s |
+| 281 | 119 | `IdmaTransactionId/MimirTridIdma.MultiHart/Cce0` | pass | 1 min 33 s |
+| 282 | contract | `MimirEmuSameMimirDirect/IdmaCopiesGddrWithCompileTimeArgs.RoundTrip/Cce0Partition0` | pass | 6.6 s |
+| 283 | 37 | `MimirPrefetcher.LifecycleBusySenderFailsStart` | pass | 5.8 s |
+| 284 | 100 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce1_LocalGddrIdma_InvalidateOnly` | pass | 16 s |
+| 285 | 114 | `IdmaTransactionId/MimirTridIdma.UniqueIdsSiblingTl1/Cce0` | pass | 26 s |
+| 286 | contract | `MimirEmu.CceSramChannelsDoNotAliasThroughMetalCluster` | pass | 0.0 s |
+| 287 | 84 | `CceAtomics/MimirAtomicProbe.TwoHartAmo/Cce1` | pass | 11 s |
+| 288 | 3 | `KernelLoad/MimirKernelLoad.ArgsReplaceStale/Cce0` | pass | 12 s |
+| 289 | 97 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce0_Host_InvalidateOnly` | pass | 13 s |
+| 290 | contract | `MimirEmuCrossMimirNoc/CopiesGddrLargerThanAlignment.RoundTrip/Cce0Partition0` | skip: Configured descriptor does not expose CCE 0 partition 0 as a remote partition. | 0.0 s |
+| 291 | 17 | `MimirPrefetcher.SupportPreconditionsHold` | pass | 6.7 s |
+| 292 | 1 | `HostTl1/MimirHostTl1Cce.PerCceVisibility/Cce1` | pass | 6 min 21 s |
+| 293 | contract | `MimirEmuSameMimirDirect/IdmaCopiesGddrWithRuntimeArgs.RoundTrip/Cce0Partition0` | pass | 11 s |
+| 294 | contract | `MimirEmu/CceSramRoundTripThroughMetalCluster.RoundTrip/Cce1` | pass | 0.0 s |
+| 295 | contract | `MimirEmu/DramChannelsDoNotAliasThroughPublicDeviceApi.RoundTrip/Partition0` | pass | 5.3 s |
+| 296 | 20 | `MimirPrefetcher.SupportPreconditionsHoldWhileReceiverRuns` | pass | 6.3 s |
+| 297 | 59 | `TensorPrefetcher/MimirPrefetcherSinglePipe.Delivers/WrapAndResizeLocal0To1` | pass | 17 s |
+| 298 | 75 | `DmSuitePort/MimirDmCache.Op/L2InvalidateLine` | pass | 8.4 s |
+| 299 | 75 | `DmSuitePort/MimirDmCache.Op/L1FlushLine` | pass | 9.3 s |
+| 300 | 3 | `KernelLoad/MimirKernelLoad.FirmwareKeepsRunningAcrossReopen/Cce1` | pass | 13 s |
+| 301 | 97 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce1_RemoteCce_InvalidateOnly` | skip: Descriptor exposes 1 Mimir; the case needs two. | 0.3 s |
+| 302 | 74 | `DmSuitePort/MimirDmIdma.Copy/RemoteTl1` | skip: Remote iDMA cases need a 2x descriptor (two Mimirs). | 0.2 s |
+| 303 | 73 | `DmSuitePort/MimirDmMeshBufferDram.WriteRead/mimir_1x1` | pass | 6.8 s |
+| 304 | 77 | `DmSuitePort/MimirDmAddrgen.Pattern/Face_SrcOnly` | pass | 5.4 s |
+| 305 | 97 | `CceCache/MimirCacheWriterProbe.ExternalWriters/Cce0_RemoteCce_SnoopOffInvalidate` | skip: Descriptor exposes 1 Mimir; the case needs two. | 0.2 s |
+| 306 | 49 | `TensorPrefetcher/MimirPrefetcherSinglePipe.Delivers/SubChunkLocal0To1` | pass | 15 s |
+| 307 | contract | `MimirEmuCrossMimirNoc/CopiesGddrWithCompileTimeArgs.RoundTrip/Cce0Partition0` | skip: Configured descriptor does not expose CCE 0 partition 0 as a remote partition. | 0.0 s |
+| 308 | contract | `MimirEmuCrossMimirNoc/CopiesGddrWithCompileTimeArgs.RoundTrip/Cce1Partition1` | skip: Configured descriptor does not expose CCE 1 partition 1 as a remote partition. | 0.0 s |
+| 309 | 3 | `KernelLoad/MimirKernelLoad.FirmwareKeepsRunningAcrossReopen/Cce0` | pass | 16 s |
+| 310 | 106 | `CceCache/MimirCacheCoherenceRace.DirtyLineRace/Cce1_Cfg4` | pass | 58 s |
+| 311 | 103 | `CceCache/MimirCacheCoherence.CrossCce/Cce1` | pass | 26 s |
+| 312 | contract | `MimirEmu/PrefetchesLocalGddrToRemoteCceSram.RoundTrip/Cce0` | skip: Configured descriptor does not expose a remote Mimir CCE. | 5.8 s |
+| 313 | 2a | `MimirFwPreflight.FirmwareLoadPreflight` | pass | 21 s |
+| 314 | contract | `MimirEmuCrossMimirNoc/AllHartsWriteGddr.WritesMagic/Cce0Partition0` | skip: Configured descriptor does not expose CCE 0 partition 0 as a remote partition. | 0.0 s |
+| 315 | 116 | `IdmaTransactionId/MimirTridIdma.NominalDepth/Cce1` | pass | 32 s |
+| 316 | 110 | `CceAtomics/MimirAtomicLocal.Ordering/Cce0` | pass | 19 s |
+| 317 | 3b | `LocalDram/MimirLocalDram.CceReadsDramToTl1/Cce1` | pass | 3 min 0 s |
+| 318 | 96 | `CceCache/MimirCacheOps.FullInvalidate/Cce1` | pass | 15 s |
+| 319 | 114 | `IdmaTransactionId/MimirTridIdma.UniqueIdsOwnTl1/Cce1` | pass | 16 s |
+| 320 | 114 | `IdmaTransactionId/MimirTridIdma.ReuseWrap/Cce0` | pass | 45 s |
+| 321 | 68 | `MimirPrefetcher.QueueRejectsRangePastView` | pass | 8.7 s |
+| 322 | 2d | `MimirFwReinit.ReloadsOnEveryOpen` | pass | 17 s |
+| 323 | 1 | `HostDram/MimirHostDramView.PatternReadback/View0` | pass | 18 min 11 s |
+| 324 | 75 | `DmSuitePort/MimirDmCache.Op/L2InvalidateFreshRead` | fail: Expected equality of these values: status[abi::kStatusStaleBefore] Which is: 0 kCacheWords Which is: 64 | 17 s |
+| 325 | 82 | `CceCache/MimirCacheProbe.EightHartLaunch/Cce1` | pass | 47 s |
+| 326 | 90 | `CceCache/MimirCacheOps.L1DcacheFlushLine/Cce0` | pass | 10 s |
+| 327 | 3b | `LocalDram/MimirLocalDram.CceWritesTl1ToDram/Cce1` | pass | 3 min 3 s |
+| 328 | 3b | `LocalDram/MimirLocalDram.CceReadsDramToTl1/Cce0` | pass | 2 min 55 s |
+| 329 | contract | `MimirEmu/CceSramRoundTripThroughUnitMesh.RoundTrip/Cce0` | pass | 6.3 s |
+| 74 | 3b | `LocalDram/MimirLocalDram.SizeAlignmentMatrix/Cce0` | pass | 2 h 28 min |
+| 330 | 3b | `LocalDram/MimirLocalDram.SizeAlignmentMatrix/Cce1` | pass | 2 h 34 min |
+| 331 | 2c | `MimirFwLoadNegative.SkipLoadNeverDone` | fail: Failed Device open succeeded without loading CCE firmware ../tests/tt_metal/tt_metal/dram/test_mimir_fw_load.cpp:393: Failure Expected equality of these values: read_go_signal(cluster, kFwLoadChip, cce_index) | 23 s |
