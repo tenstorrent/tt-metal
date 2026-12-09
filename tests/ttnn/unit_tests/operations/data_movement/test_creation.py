@@ -328,6 +328,8 @@ def test_full(device, input_shape, fill_value, layout):
         (ttnn.uint16, 65536),
         (ttnn.uint16, -1),
         (ttnn.uint32, -1),
+        (ttnn.uint32, 2**32),
+        (ttnn.int8, 128),
         (ttnn.int32, 2**31),
         (ttnn.int32, float("nan")),
     ],
@@ -347,6 +349,10 @@ def test_full_integer_fill_value_out_of_range(device, dtype, fill_value, on_devi
         (ttnn.uint8, 7.9),
         (ttnn.uint16, 65535),
         (ttnn.uint32, 2**31 - 1),
+        (ttnn.uint32, 2**31),
+        (ttnn.uint32, 2**32 - 1),
+        (ttnn.int8, -128),
+        (ttnn.int8, 127),
         (ttnn.int32, -(2**31)),
         (ttnn.int32, 2**31 - 1),
     ],
@@ -637,6 +643,16 @@ def test_empty_like(device, input_shapes):
     assert (
         output_tensor.memory_config() == input_tensor.memory_config()
     ), f"memory_config mismatch: input={input_tensor.memory_config()}, output={output_tensor.memory_config()}"
+
+
+def test_empty_like_host_tensor():
+    input_tensor = ttnn.from_torch(torch.ones((1, 1, 32, 32), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
+    output_tensor = ttnn.empty_like(input_tensor)
+
+    assert ttnn.is_tensor_storage_on_device(output_tensor) is False
+    assert list(output_tensor.shape) == list(input_tensor.shape)
+    assert output_tensor.dtype == input_tensor.dtype
+    assert output_tensor.layout == input_tensor.layout
 
 
 @pytest.mark.parametrize(
