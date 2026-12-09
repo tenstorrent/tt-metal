@@ -195,3 +195,36 @@ State at the start of this run: chain1561 was running on land head b4574fcadc8b 
   The HyperFlow 8-step text clip's old want e3cfdbb1a5528bec predates the decoder commit: see the section below
   for how the head check compares it.
 - 00:31 EST: chain1561 started detached (run 6011's folder: chain1561.log, chain1561.rc); it waits at the turn gate (events: tt-project/t1561/chain1561.results). Wake: `ttp detach --check tt-project/state/runs/6011/chain1561.rc`.
+
+## Run 6019 (12-09, about 00:40-01:05 EST): the turn-file gate dropped, chain restarted, landing scripted
+
+- Update of 00:3x EST: `harness/bin/fasth3-blx04-turn` will never exist. The submit check is device-lint's
+  `fasth3-blx04-last-resort` (exit 75 unless FASTH3_BLX04_REASON is set, no other owner's job waits on blx04 and no
+  other FastH3 job runs or waits there). Exabox takes no FastH3 job tonight. Tasks 1577, 1584 and 1586 retry every
+  60 s and go first; this task retries every 5 minutes.
+- chain1561.sh: the wait on the turn file is gone, FASTH3_BLX04_REASON is the update's line, a refused submit is
+  retried every 300 s, 96 times a job (8 h). The old chain (run 6011, pid 443277) was stopped with
+  `ttp detach --stop chain1561`; it had no job in the broker. Restarted 00:45 EST: `ttp detach chain1561` in run 6019
+  (pid 1234908; log and rc in tt-project/state/runs/6019/chain1561.{log,rc}). Arms as before: optestb, headf, headh,
+  flashonheadb_15 on land head dda3df31bb44. First submit refused in turn (job 361 of task 1584 ran).
+- Landing without a model run: `tt-project/t1561/land1561.sh dda3df31bb44... <chain rc>` runs detached in run 6019
+  (pid 1392974; land1561.{log,rc}). It waits for the chain's end and lands only on `LAND CHECK PASS` with the land
+  worktree clean at dda3df31bb44 and origin/ltx-rt still ba296b215de6: `ttp push --detach`, the landed note, the note
+  to sulphur, `ttp task FastH3 superseded 1540`, the o569 receipt, one line appended to LTX-RT-SERVE.txt, and
+  /home/smarton/fasth3/data/t1561/final.json (the hand-off; the wait's on_pass_cmd copies it to the result).
+  Exit codes: 3 nothing pushed (check failed, or worktree or ltx-rt not what was tested), 4 push ended without
+  landing, 5 landed but commit not found, 6 landed but the note to sulphur failed. The landed sha: data/t1561/land1561.sha.
+- No gap-table row: fasth3-gap-row counts seconds on the 10 s clip (tt-project/t879), this cut is on the 15 s clip.
+- Not done: a yyz2 lane was not READY; if one is, the remaining arms move there under `ttp lock <box>` as its marker says
+  (byte checks against blx04 clips count only if the lane's proof clip matched blx04's bytes).
+
+### Exact next step (a wake after land1561 ended non-zero)
+1. `tail -20 tt-project/state/runs/6019/land1561.log`; `cat /home/smarton/fasth3/data/t1561/HEADCHECK.txt`.
+2. rc 3 with ltx-rt moved: rebase the one commit in worktrees/t1561-land; if a build input or a Flash/HyperFlow path
+   moved, re-point chain1561.sh (new tree copy, new labels) and run it again; else `ttp checks --target origin/ltx-rt`,
+   then `ttp push --detach` and the post-landing steps of land1561.sh by hand.
+3. rc 3 with LAND CHECK FAIL: land nothing; quote the failed job's first error line and last 20 log lines; hand back
+   the rows and side-by-side pairs (dense left, arm right).
+4. rc 4: `ttp push --result $(cat /home/smarton/fasth3/data/t1561/land1561.marker)`; fix what the check names (a test
+   sulphur fixed at a tip holding 908f02e36f72: rebase and rerun, no fix in this commit).
+5. rc 5 or 6: finish the notes by hand (land1561.sh's texts).

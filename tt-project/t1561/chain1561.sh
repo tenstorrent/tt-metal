@@ -7,7 +7,8 @@
 # Arm headh: the 8-step HyperFlow text clip with H3_VAE_DECODER_MM_FIDELITY=off (the decoder as before ltx-rt
 # ba296b215de6, which changed text jobs' decode), to be byte-equal to the old base's bytes: the denoise is what this
 # commit could touch, and the first + last decode did not change.
-# It submits nothing before harness/bin/fasth3-blx04-turn exists (coordinator's update of 12-09 00:13 EST).
+# blx04 in turn (device-lint's last-resort check answers 75 while another FastH3 job runs or waits there or another
+# owner's job waits): chainlib retries a refused submit every 5 minutes, up to 8 h a job.
 # Arm optest first: the op test of the extra worker cores (optest1561.sh), one job.
 # Then arm head10 (the UNCHANGED check): a Flash 10 s first + last clip and the served 8-step HyperFlow clip, to be
 # byte-equal to the base's (task 1510's head10l and servedbase rows). Then arm flashonhead_15: the Flash 15 s first +
@@ -20,7 +21,7 @@
 set -o pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1561; P=/home/smarton/fasth3/tt-metal/tt-project
 # device-lint's last-resort rule (correction #4346) wants the reason a job goes to blx04:
-export FASTH3_BLX04_REASON="exabox has no free node tonight and nothing of task 1561 moves there (coordinator's update of 2026-12-09 00:13 EST); blx04 is FastH3's dev box"
+export FASTH3_BLX04_REASON="FastH3's dev box in turn, one job at a time, while exabox takes no job and no yyz2 lane is READY; the baseline clips of these checks were measured on blx04"
 N=chain1561; MAXJOBS=3; ARMS="optestb headf headh flashonheadb_15"
 SHA=$(cat /home/smarton/fasth3/data/t1561/tree-dda3df31bb44/COMMIT 2>/dev/null)
 [ -n "$SHA" ] || { echo "$N: no tree copy at /home/smarton/fasth3/data/t1561/tree-dda3df31bb44"; exit 3; }
@@ -38,7 +39,7 @@ echo $$ > $PIDF
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true
 rm -f $R/HEADCHECK.txt
-CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=1000; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=2
+CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=96; CHAIN_SUBMIT_WAIT=300; CHAIN_PLAN=2
 FAIL=0; STOP=0
 # A driver ended from outside (a reboot, a kill) before its last line leaves 75, never a clean 0.
 ENDED=0; trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; [ $rc != 0 ] || [ $ENDED = 1 ] || rc=75; echo $rc > "$M"' EXIT
@@ -90,9 +91,6 @@ arm() {
 SUMMARY=
 # The head's keyed build may still run (fasth3-build --tree holds this lock for its whole run): wait for its end.
 flock /home/smarton/fasth3/data/builds/31b1be538848.lock true; say "build lock free"
-# blx04's turn rule: one FastH3 job in the broker at a time, another owner's waiting job first. device-lint answers 75
-# for it once this file exists (chainlib retries each minute); before that nothing is submitted.
-while [ ! -x $P/harness/bin/fasth3-blx04-turn ]; do sleep 60; done; say "turn check present"
 for a in $ARMS; do
   [ $STOP = 0 ] || { SUMMARY="$SUMMARY $a=not-run"; continue; }
   arm $a
