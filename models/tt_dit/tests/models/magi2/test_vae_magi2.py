@@ -25,15 +25,11 @@ from models.tt_dit.parallel.config import ParallelFactor, VaeHWParallelConfig
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.cfg import submesh_shape
 from models.tt_dit.pipelines.fibo.pipeline_fibo import FiboPipelineConfig
+from models.tt_dit.tests.models.magi2.common import BF16, FLOOR
 from models.tt_dit.tests.models.magi2.reference_shim_vae_magi2 import import_reference
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
 from models.tt_dit.utils.test import line_params_req_exact_devices
-
-# Accuracy bars: bf16 modules PCC 0.9999 / RMSE 1 % of the reference's std; the floor (PCC 0.9998 / 2 %) only where a
-# measurement shows the bf16 bar cannot be met.
-BF16_PCC, BF16_RMSE = 0.9999, 0.01
-FLOOR_PCC, FLOOR_RMSE = 0.9998, 0.02
 
 # conv3d and the encoder's avg_pool2d reserve L1_SMALL.
 ONE_CHIP = pytest.mark.parametrize(
@@ -195,7 +191,7 @@ def test_turbo_vaed_up_block(mesh_device, block, frames_h_w, is_first_chunk):
     out = tensor.to_torch(out_tt, mesh_axes=mesh_axes)[..., : args["out_channels"]].float().permute(0, 4, 1, 2, 3)
 
     assert out.shape == expected.shape
-    assert_quality(expected, out, pcc=BF16_PCC, relative_rmse=BF16_RMSE)
+    assert_quality(expected, out, **BF16)
 
 
 @ONE_CHIP
@@ -228,7 +224,7 @@ def test_turbo_vaed_decoder(mesh_device, latent_t_h_w, is_first_chunk):
 
     # The floor: ~30 bf16 convs in a chain.
     assert out.shape == expected.shape
-    assert_quality(expected, out, pcc=FLOOR_PCC, relative_rmse=FLOOR_RMSE)
+    assert_quality(expected, out, **FLOOR)
 
 
 @GALAXY
@@ -303,7 +299,8 @@ def test_frames_uint8_device_exhaustive(mesh_device):
 )
 @pytest.mark.timeout(600)
 def test_oobleck_decoder(mesh_device, frames):
-    """fp32 as upstream; asserted at the bf16 bars (ttnn's fp32 conv3d is not fp32-exact)."""
+    """fp32 as upstream; asserted at the bf16 bars (ttnn's fp32 conv3d is not fp32-exact: ~11-bit multiply without the
+    hi/lo split, see oobleck_magi2.py)."""
     sa_audio_vae = import_reference("sa_audio_vae")
     ref = sa_audio_vae.OobleckDecoder(use_snake=True, **OOBLECK_CONFIG).eval()
     _init_weights(ref, seed=21)
@@ -325,14 +322,12 @@ def test_oobleck_decoder(mesh_device, frames):
         expected = ref(latent)
     out = tt_decoder(latent)
     logger.info(f"reference waveform std {expected.std():.3e}, max |x| {expected.abs().max():.3e}")
-    # The bf16 bars: ttnn's fp32 conv3d is not fp32-exact (~11-bit multiply without the hi/lo split, see
-    # oobleck_magi2.py).
     assert out.shape == expected.shape
-    assert_quality(expected, out, pcc=BF16_PCC, relative_rmse=BF16_RMSE)
+    assert_quality(expected, out, **BF16)
     if mesh_device.get_num_devices() > 1:  # the pipeline's path: the clip split over the devices in time
         chunked = tt_decoder.forward_chunked(latent)
         assert chunked.shape == expected.shape
-        assert_quality(expected, chunked, pcc=BF16_PCC, relative_rmse=BF16_RMSE)
+        assert_quality(expected, chunked, **BF16)
 
 
 def _wan_encoder_state_to_diffusers(state: dict[str, torch.Tensor], *, num_res_blocks: int) -> dict[str, torch.Tensor]:
@@ -393,12 +388,7 @@ def test_wan22_encoder_single_frame(mesh_device, height, width):
 
     config = FiboPipelineConfig.default(mesh_shape=mesh_device.shape, edit=False)
     vae_device = mesh_device.create_submesh(submesh_shape(config.dit_parallel_config))
-    parallel = {
-        "parallel_config": config.vae_parallel_config,
-        "ccl_manager": CCLManager(vae_device, num_links=config.num_links, topology=config.topology),
-    }
-    pc = parallel["parallel_config"]
-    mesh_device = vae_device
+    pc = config.vae_parallel_config
     tt_encoder = WanVaeEncoder2D(
         base_dim=WAN22_ENCODER["dim"],
         z_dim=WAN22_ENCODER["z_dim"],
@@ -408,8 +398,8 @@ def test_wan22_encoder_single_frame(mesh_device, height, width):
         in_channels=12,
         is_residual=True,
         parallel_config=pc,
-        device=mesh_device,
-        ccl_manager=parallel["ccl_manager"],
+        device=vae_device,
+        ccl_manager=CCLManager(vae_device, num_links=config.num_links, topology=config.topology),
     )
     tt_encoder.load_torch_state_dict(
         _wan_encoder_state_to_diffusers(ref.state_dict(), num_res_blocks=WAN22_ENCODER["num_res_blocks"])
@@ -422,10 +412,10 @@ def test_wan22_encoder_single_frame(mesh_device, height, width):
 
     mesh_axes = [None, pc.height_parallel.mesh_axis, pc.width_parallel.mesh_axis, None]
     x_tt = tensor.from_torch(
-        _patchify(image[:, :, 0], patch_size=2), device=mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_axes=mesh_axes
+        _patchify(image[:, :, 0], patch_size=2), device=vae_device, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_axes=mesh_axes
     )
     out = tensor.to_torch(tt_encoder.forward(x_tt), mesh_axes=mesh_axes).float().permute(0, 3, 1, 2)
 
     # The floor: the in-tree encoder is bf16-only (bf16 norm and conv islands).
     assert out.shape == expected.shape
-    assert_quality(expected, out, pcc=FLOOR_PCC, relative_rmse=FLOOR_RMSE)
+    assert_quality(expected, out, **FLOOR)
