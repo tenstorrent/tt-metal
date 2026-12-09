@@ -415,6 +415,13 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
                 if (const auto target_dtype = unary::utils::typecast_target_dtype(activation)) {
                     lane_dtype = target_dtype;
                 }
+            } else {
+                TT_FATAL(
+                    !lane_dtype.has_value() || !tt::tt_metal::is_floating_point(*lane_dtype),
+                    "Post activation {} cannot run on a {} value of 8-bit subtract and multiply. Only casts are "
+                    "accepted between a cast to a floating-point dtype and the cast back to an integer dtype.",
+                    activation.type(),
+                    lane_dtype.value_or(DataType::INT32));
             }
         }
         TT_FATAL(

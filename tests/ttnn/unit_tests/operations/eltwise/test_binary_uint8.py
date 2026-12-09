@@ -277,6 +277,41 @@ def test_binary_sub_mul_uint8_rejects_post_activation_ending_in_float(device, ex
         ttnn_op(a, b, activations=[to_float])
 
 
+@pytest.mark.parametrize("activation", [ttnn.UnaryOpType.SQUARE, ttnn.UnaryOpType.NEG])
+@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
+def test_binary_sub_mul_uint8_rejects_post_activation_between_float_casts(device, expect_error, ttnn_op, activation):
+    a = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.uint8), device)
+    b = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.uint8), device)
+    to_float = ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.INT32.value, ttnn.DataType.FLOAT32.value)
+    to_int = ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.FLOAT32.value, ttnn.DataType.INT32.value)
+    with expect_error(RuntimeError, r"cannot run on a .* value of 8-bit subtract and multiply"):
+        ttnn_op(a, b, activations=[to_float, activation, to_int])
+
+
+@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
+def test_binary_sub_mul_uint8_post_activation_integer_casts(device, ttnn_op, torch_op):
+    values = torch.arange(0, 256, dtype=torch.int32)
+    torch_input_tensor_a = values.reshape(256, 1).expand(256, 256).to(torch.uint8).contiguous()
+    torch_input_tensor_b = values.reshape(1, 256).expand(256, 256).to(torch.uint8).contiguous()
+    narrow = ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.INT32.value, ttnn.DataType.UINT8.value)
+    to_bfloat16 = ttnn.UnaryWithParam(
+        ttnn.UnaryOpType.TYPECAST, ttnn.DataType.INT32.value, ttnn.DataType.BFLOAT16.value
+    )
+    to_int = ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.BFLOAT16.value, ttnn.DataType.INT32.value)
+    a = _to_device(torch_input_tensor_a, device)
+    b = _to_device(torch_input_tensor_b, device)
+    torch_output_tensor = torch_op(torch_input_tensor_a, torch_input_tensor_b)
+
+    output_tensor = ttnn_op(a, b, activations=[narrow, ttnn.UnaryOpType.SQUARE])
+    assert torch.equal(ttnn.to_torch(output_tensor), torch.square(torch_output_tensor))
+
+    output_tensor = ttnn_op(a, b, activations=[ttnn.UnaryOpType.SQUARE, narrow, ttnn.UnaryOpType.NEG])
+    assert torch.equal(ttnn.to_torch(output_tensor), torch.neg(torch.square(torch_output_tensor)))
+
+    output_tensor = ttnn_op(a, b, activations=[to_bfloat16, to_int])
+    assert torch.equal(ttnn.to_torch(output_tensor), torch_output_tensor)
+
+
 @pytest.mark.parametrize("activation_arg", ["input_tensor_a_activations", "input_tensor_b_activations"])
 @pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
 def test_binary_sub_mul_uint8_rejects_activations(device, expect_error, ttnn_op, activation_arg):
