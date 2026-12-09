@@ -6,7 +6,7 @@ One kernel (llk2_vec_compute_api_test.cpp) picks the activation from a compile-t
 changes per activation. Stimuli domains, goldens and tolerances are the ones test_eltwise_unary_sfpu.py uses.
 
 test_llk2_vec_exp_recip covers vec_exp and vec_recip in their forms (Exact, Fast, Polynomial) and regions (All,
-LeftFaces, LeftFacesEvenColumns)
+LeftFaces, LeftFacesEvenColumns, TopFaces)
 with torch goldens and per-path tolerances in the style of test_sfpu_sdpa.py, and checks which datums each one writes.
 """
 
@@ -67,7 +67,7 @@ class LLK2_VEC(TemplateParameter):
     rows: int
     cols: int
     scale: int = 0x3F800000  # exp's input scale, an FP32 bit pattern
-    region: str = "All"  # llk::VecRegion: All, LeftFaces or LeftFacesEvenColumns
+    region: str = "All"  # llk::VecRegion: All, LeftFaces, LeftFacesEvenColumns or TopFaces
 
     def convert_to_cpp(self) -> str:
         return (
@@ -225,6 +225,7 @@ def _tile_masks():
         "all": torch.ones(TILE_DATUMS, dtype=torch.bool),
         "left": left,  # 1.0's VectorMode::C
         "left_even": left & (col % 2 == 0),  # VecRegion::LeftFacesEvenColumns
+        "top": face < 2,  # faces 0 and 1: tile rows 0..15, VecRegion::TopFaces (1.0's VectorMode::R)
     }
 
 
@@ -241,6 +242,8 @@ SDPA_FUNCTIONS = {
     ),
     "recip": ("Reciprocal", "All", "all", ("Exact", "Fast")),
     "recip_left_faces": ("Reciprocal", "LeftFaces", "left", ("Exact", "Fast")),
+    "exp_top_faces": ("Exp", "TopFaces", "top", ("Exact",)),  # ext.vec_region_top_faces (llk-regen U09)
+    "recip_top_faces": ("Reciprocal", "TopFaces", "top", ("Exact",)),
 }
 
 # (atol, rtol), bf16 out. The fast exp is Schraudolph: up to 3.1% off by construction (modelled), plus the bf16 store
@@ -256,6 +259,8 @@ SDPA_TOLERANCES = {
     ("recip", "Exact"): (1e-12, 1.6e-2),
     ("recip_left_faces", "Fast"): (1e-12, 1.6e-2),
     ("recip_left_faces", "Exact"): (1e-12, 1.6e-2),
+    ("exp_top_faces", "Exact"): (1e-12, 1.6e-2),
+    ("recip_top_faces", "Exact"): (1e-12, 1.6e-2),
 }
 
 
@@ -272,6 +277,8 @@ SDPA_FP32_RTOL = {
     ("recip", "Exact"): 5e-7,
     ("recip_left_faces", "Fast"): 8e-3,
     ("recip_left_faces", "Exact"): 5e-7,
+    ("exp_top_faces", "Exact"): 5e-7,
+    ("recip_top_faces", "Exact"): 5e-7,
 }
 
 

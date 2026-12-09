@@ -114,14 +114,20 @@ REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::Exp, vec_modifiers {
 ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::Exp, vec_modifiers {.input_scale = 0x40000000u}});
 REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::Silu, vec_modifiers {.input_scale = 0x40000000u}});
 REFUSED(runtime, vec_op, cols_d24, cols_d24, vec_call {VecFunction::Silu, vec_modifiers {}}); // two tile rows
-// ext.vec_new_unary_functions (llk-regen U08): one Exact form, every region of a face walk; TopFaces not ported yet
+// ext.vec_new_unary_functions (llk-regen U08): one Exact form, every region of a face walk
 ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::Rsqrt, vec_modifiers {}});
 ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::Square, vec_modifiers {}});
 ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::MulScalar, vec_modifiers {}});
 ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::AddScalar, vec_modifiers {.region = VecRegion::LeftFaces}});
 REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::Rsqrt, vec_modifiers {.form = VecForm::Fast}}); // no fast rsqrt
 REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::MulScalar, vec_modifiers {.input_scale = 0x40000000u}});
-REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::Square, vec_modifiers {.region = VecRegion::TopFaces}});
+// ext.vec_region_top_faces (llk-regen U09): faces 0 and 1 (1.0's VectorMode::R), for the Exact forms only
+ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::Square, vec_modifiers {.region = VecRegion::TopFaces}});
+ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::Exp, vec_modifiers {.region = VecRegion::TopFaces}});
+ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::Reciprocal, vec_modifiers {.region = VecRegion::TopFaces}});
+REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::Reciprocal, vec_modifiers {.form = VecForm::Fast, .region = VecRegion::TopFaces}});
+REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::Exp, vec_modifiers {.form = VecForm::Fast, .region = VecRegion::TopFaces, .clamp_input = false}});
+REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::Exp, vec_modifiers {.form = VecForm::Polynomial, .region = VecRegion::TopFaces}});
 
 // pack
 ACCEPTED(pack_op, d24, a24, pack_modifiers {});
