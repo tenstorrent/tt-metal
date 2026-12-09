@@ -52,7 +52,7 @@ jobs:
       build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
       sp-config: sc4
 
-  # Single BH Galaxy (SC1): fabric ubench perf vs golden_*_summary_blackhole_galaxy.csv.
+  # Single BH Galaxy (SC1): fabric ubench perf vs golden_*_summary_blackhole_blackhole_galaxy.csv.
   fabric-sc1-tests:
     name: "SC1 Fabric Tests"
     needs: build-artifact
