@@ -1,0 +1,16 @@
+{
+  "dtype": [
+    "BFLOAT16"
+  ],
+  "layout": [
+    "TILE"
+  ],
+  "in_buffer": [
+    "dram",
+    "l1"
+  ],
+  "in_scheme": [
+    "interleaved",
+    "width_sharded"
+  ]
+}
