@@ -92,3 +92,20 @@ Next, in this order:
   with task 1649's stand-in driver). Started detached 18:53 EST as `dry1526d` (rc file state/runs/6439/dry1526d.rc).
 - Both second lane runs still wait on the lanes' locks (c21u08: a ttproject holder since 18:46 EST; d30u08: Quad task 15554's
   job b6smoke3 since 18:47 EST).
+
+## State at 18:58 EST (run 6439, after its 2nd compaction)
+- yyz2-d30u08: DONE at 18:54 EST (run `box1666-d30u08-2` rc 0, between jobs, under the lane's lock). Replaced from the ported
+  tracked copies: bin/job1612.sh, in/drive1612.py, bin/job1637.sh, in/drive1637.py (DONE-stage1637 rewritten, its check
+  passes). Moved aside as `.pre-stoppath`: bin/job1631.sh, bin/job1648.sh, bin/job1653.sh. No old trap is left under a
+  runnable name there. Ledger entry 8783 (undo `ttp lock yyz2-d30u08 -- bash tt-project/t1666/box1666.sh yyz2-d30u08 undo`,
+  ends 2026-12-16 18:54 EST).
+- yyz2-c21u08: run `box1666-c21u08-2` still waits on the lane's lock (a ttproject holder, shared, since 18:46 EST).
+- Dry: 1644 and 1654 all ok (8 ok, 0 miss each); 1660 runs; `dry1526d` waits behind it.
+- `t1666/finish1666.sh [run folder]`: the closing steps as one call. It writes `t1666/scratch/FINISH`; when c21u08's log
+  shows both undo scripts rc 0, clean-up rc 0, no `*factor*` name left and an empty LEFT list, it posts the note of what was
+  removed and closes ledger entry 8583 (once). Exit 0 all done, 1 a lane run has not ended, 4 read FINISH.
+- Exact next step for a wake: `bash tt-project/t1666/finish1666.sh` (if not run by the wait), read `t1666/scratch/FINISH`;
+  a c21u08 run that ended 75 is started again (`ttp detach box1666-c21u08-3 --lock yyz2-c21u08 --idle-ok "waits on the
+  lane's lock" -- bash tt-project/t1666/box1666.sh yyz2-c21u08`, then `finish1666.sh <its run folder>`); a clean-up that
+  could not run: ledger entry for task 1656's files with undo `bash tt-project/t1666/scratch/undo/undo1656.sh yyz2-c21u08`,
+  7 d, entry 8583 stays open. Then the hand-off (no_push).
