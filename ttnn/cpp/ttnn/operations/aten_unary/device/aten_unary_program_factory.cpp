@@ -10,6 +10,7 @@
 #include <variant>
 #include <vector>
 
+#include <tt-metalium/circular_buffer_constants.h>
 #include <tt-metalium/constants.hpp>
 #include <tt-metalium/hal.hpp>
 #include <tt-metalium/host_api.hpp>
@@ -26,10 +27,6 @@ namespace args = ::aten_unary;
 namespace {
 
 constexpr const char* kAtenUnaryKernelDir = "ttnn/cpp/ttnn/operations/aten_unary/device/kernels/";
-
-// unpack_to_dest_mode holds one entry per CB id, sized for the largest CB count across architectures (the Python's
-// MAX_CIRCULAR_BUFFERS).
-constexpr size_t kUnpackToDestModeSlots = 64;
 
 // FACES_PER_TILE of the 32x32 tile (2x2 faces).
 constexpr uint32_t kFacesPerTile =
@@ -58,6 +55,19 @@ constexpr std::array<std::string_view, 17> kAtenUnaryOpNames = {
 };
 
 std::string aten_unary_kernel_path(const char* name) { return std::string(kAtenUnaryKernelDir) + name; }
+
+using ArgSlot = std::variant<uint32_t, Buffer*>;
+
+// A kernel's common runtime args, filled by name (aten_unary_args.hpp) and declared in slot order, so each Buffer*
+// is recorded as a binding at its own slot.
+void set_common_args(KernelDescriptor& kernel, const std::vector<ArgSlot>& slots) {
+    KernelDescriptor::RTArgList list;
+    list.reserve(slots.size());
+    for (const ArgSlot& slot : slots) {
+        std::visit([&list](auto value) { list.push_back(value); }, slot);
+    }
+    kernel.emplace_common_runtime_args(list);
+}
 
 CBDescriptor aten_unary_cb(uint32_t id, DataType dtype, uint32_t page_size, uint32_t total, const CoreRangeSet& cores) {
     return CBDescriptor{
@@ -148,18 +158,26 @@ ProgramDescriptor AtenUnaryProgramFactory::create_descriptor(
     reader.compile_time_args[args::reader_ct::CB_INPUT_TILES] = args::cb::INPUT_TILES;
     reader.compile_time_args[args::reader_ct::HAS_EDGE_TILES] = plan.has_edge_tiles ? 1 : 0;
     reader.compile_time_args[args::reader_ct::BANK_STAGGER] = plan.bank_stagger ? 1 : 0;
-    reader.compile_time_args[args::reader_ct::EMPTY_FACES_BY_READER] = plan.empty_faces_by_reader ? 1 : 0;
+    // The Python's EMPTY_FACES_BY_READER = False (measured slower): the writer issues the empty-face writes.
+    reader.compile_time_args[args::reader_ct::EMPTY_FACES_BY_READER] = 0;
     reader.compile_time_args[args::reader_ct::CB_ZERO_FACES] = args::cb::ZERO_FACES;
     reader.compile_time_args[args::reader_ct::UNIT_SHIFT] = plan.unit_shift;
     reader.compile_time_args[args::reader_ct::HAS_ROW_TAILS] = plan.has_row_tails ? 1 : 0;
     reader.compile_time_args[args::reader_ct::STAGE_COLUMN_TAILS] = plan.stage_column_tails ? 1 : 0;
     TensorAccessorArgs(*x.buffer()).append_to(reader.compile_time_args);
     TensorAccessorArgs(*output.buffer()).append_to(reader.compile_time_args);
-    // reader_common: SRC_ADDR, BLOCK_TILES, RELEASE_TILES.
-    reader.emplace_common_runtime_args({x.buffer(), plan.block_tiles, plan.release_tiles});
-    TT_FATAL(
-        reader.common_runtime_args.size() == args::reader_common::COUNT,
-        "aten_unary: reader common args out of sync with aten_unary_args.hpp");
+    std::vector<ArgSlot> reader_common(args::reader_common::COUNT, 0u);
+    reader_common[args::edge_geometry::TENSOR_ROW_TILES] = geo.row_tiles;
+    reader_common[args::edge_geometry::TENSOR_COL_TILES] = geo.col_tiles;
+    reader_common[args::edge_geometry::LAST_ROW_VALID] = geo.last_row_valid;
+    reader_common[args::edge_geometry::LAST_COL_VALID] = geo.last_col_valid;
+    reader_common[args::reader_common::SRC_ADDR] = x.buffer();
+    reader_common[args::reader_common::BLOCK_TILES] = plan.block_tiles;
+    reader_common[args::reader_common::RELEASE_TILES] = plan.release_tiles;
+    reader_common[args::reader_common::LEAD_TILES] = plan.lead_tiles;
+    reader_common[args::reader_common::DST_ADDR] = output.buffer();
+    reader_common[args::reader_common::WINDOW_GROUPS] = plan.window_groups;
+    set_common_args(reader, reader_common);
     reader.config = ReaderConfigDescriptor{};
 
     // ---- Writer ----
@@ -175,16 +193,19 @@ ProgramDescriptor AtenUnaryProgramFactory::create_descriptor(
     writer.compile_time_args[args::writer_ct::BANK_STAGGER] = plan.bank_stagger ? 1 : 0;
     writer.compile_time_args[args::writer_ct::STAGE_COLUMN_TAILS] = plan.stage_column_tails ? 1 : 0;
     writer.compile_time_args[args::writer_ct::CB_TAIL_STAGING] = args::cb::TAIL_STAGING;
-    writer.compile_time_args[args::writer_ct::EMPTY_FACES_BY_READER] = plan.empty_faces_by_reader ? 1 : 0;
+    writer.compile_time_args[args::writer_ct::EMPTY_FACES_BY_READER] = 0;  // as the reader's
     writer.compile_time_args[args::writer_ct::UNIT_SHIFT] = plan.unit_shift;
     writer.compile_time_args[args::writer_ct::HAS_ROW_TAILS] = plan.has_row_tails ? 1 : 0;
     writer.compile_time_args[args::writer_ct::IN_PLACE_COLUMN_TAILS] = plan.in_place_column_tails ? 1 : 0;
     TensorAccessorArgs(*output.buffer()).append_to(writer.compile_time_args);
-    // writer_common: DST_ADDR, BLOCK_TILES.
-    writer.emplace_common_runtime_args({output.buffer(), plan.block_tiles});
-    TT_FATAL(
-        writer.common_runtime_args.size() == args::writer_common::COUNT,
-        "aten_unary: writer common args out of sync with aten_unary_args.hpp");
+    std::vector<ArgSlot> writer_common(args::writer_common::COUNT, 0u);
+    writer_common[args::edge_geometry::TENSOR_ROW_TILES] = geo.row_tiles;
+    writer_common[args::edge_geometry::TENSOR_COL_TILES] = geo.col_tiles;
+    writer_common[args::edge_geometry::LAST_ROW_VALID] = geo.last_row_valid;
+    writer_common[args::edge_geometry::LAST_COL_VALID] = geo.last_col_valid;
+    writer_common[args::writer_common::DST_ADDR] = output.buffer();
+    writer_common[args::writer_common::BLOCK_TILES] = plan.block_tiles;
+    set_common_args(writer, writer_common);
     writer.config = WriterConfigDescriptor{};
 
     // ---- Compute ----
@@ -205,7 +226,8 @@ ProgramDescriptor AtenUnaryProgramFactory::create_descriptor(
     };
     if (x.dtype() == DataType::FLOAT32 || x.dtype() == DataType::INT32) {
         // 32-bit inputs go straight to DEST (no TF32 truncation through srcA).
-        compute_config.unpack_to_dest_mode.assign(kUnpackToDestModeSlots, UnpackToDestMode::Default);
+        // One entry per CB id, sized for the host's maximum CB count across architectures.
+        compute_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
         compute_config.unpack_to_dest_mode[args::cb::INPUT_TILES] = UnpackToDestMode::UnpackToDestFp32;
     }
     compute.config = compute_config;
@@ -218,38 +240,27 @@ ProgramDescriptor AtenUnaryProgramFactory::create_descriptor(
         const detail::CoreWork& work = plan.cores[core_index];
         const uint32_t rotation = plan.bank_stagger ? static_cast<uint32_t>(core_index % plan.block_tiles) : 0;
 
-        std::vector<std::variant<uint32_t, Buffer*>> r(args::reader_rt::COUNT, 0u);
+        KernelDescriptor::CoreRuntimeArgs r(args::reader_rt::COUNT, 0u);
+        r[args::edge_position::START_ROW] = work.start_row;
+        r[args::edge_position::START_COL] = work.start_col;
         r[args::reader_rt::START_TILE] = work.start_tile;
         r[args::reader_rt::CORE_TILES] = work.units;
-        r[args::reader_rt::START_ROW] = work.start_row;
-        r[args::reader_rt::START_COL] = work.start_col;
-        r[args::reader_rt::TENSOR_ROW_TILES] = geo.row_tiles;
-        r[args::reader_rt::TENSOR_COL_TILES] = geo.col_tiles;
-        r[args::reader_rt::LAST_ROW_VALID] = geo.last_row_valid;
-        r[args::reader_rt::LAST_COL_VALID] = geo.last_col_valid;
         r[args::reader_rt::ROTATION] = rotation;
-        r[args::reader_rt::LEAD_TILES] = plan.lead_tiles;
-        r[args::reader_rt::DST_ADDR] = output.buffer();
-        r[args::reader_rt::WINDOW_GROUPS] = plan.window_groups;
         r[args::reader_rt::START_SUB] = work.start_sub;
-        reader.emplace_runtime_args(work.core, r);
+        reader.runtime_args.emplace_back(work.core, std::move(r));
 
-        std::vector<std::variant<uint32_t, Buffer*>> w(args::writer_rt::COUNT, 0u);
+        KernelDescriptor::CoreRuntimeArgs w(args::writer_rt::COUNT, 0u);
+        w[args::edge_position::START_ROW] = work.start_row;
+        w[args::edge_position::START_COL] = work.start_col;
         w[args::writer_rt::START_TILE] = work.start_tile;
         w[args::writer_rt::CORE_TILES] = work.units;
-        w[args::writer_rt::START_ROW] = work.start_row;
-        w[args::writer_rt::START_COL] = work.start_col;
-        w[args::writer_rt::TENSOR_ROW_TILES] = geo.row_tiles;
-        w[args::writer_rt::TENSOR_COL_TILES] = geo.col_tiles;
-        w[args::writer_rt::LAST_ROW_VALID] = geo.last_row_valid;
-        w[args::writer_rt::LAST_COL_VALID] = geo.last_col_valid;
         w[args::writer_rt::ROTATION] = rotation;
         w[args::writer_rt::START_SUB] = work.start_sub;
-        writer.emplace_runtime_args(work.core, w);
+        writer.runtime_args.emplace_back(work.core, std::move(w));
 
-        std::vector<std::variant<uint32_t, Buffer*>> c(args::compute_rt::COUNT, 0u);
+        KernelDescriptor::CoreRuntimeArgs c(args::compute_rt::COUNT, 0u);
         c[args::compute_rt::CORE_TILES] = work.units;
-        compute.emplace_runtime_args(work.core, c);
+        compute.runtime_args.emplace_back(work.core, std::move(c));
     }
 
     desc.kernels.resize(args::kernel_index::COUNT);
@@ -266,26 +277,21 @@ void AtenUnaryProgramFactory::override_runtime_arguments(
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     // The key (op, x's spec, the output's spec) pins every compile-time arg, CB and per-core work slot; a hit writes
-    // only x's and y's addresses. The program's own slots are the record of the last write: when both addresses
-    // repeat, nothing is written.
+    // only x's and y's addresses, three common args. Those slots are themselves the record of what the last call
+    // wrote, and the comparison covers every slot this hook writes, so a hit that repeats the last addresses writes
+    // nothing and any slot left stale makes the next hit rewrite all three.
     const uint32_t src_addr = tensor_args.input.buffer()->address();
     const uint32_t dst_addr = output.buffer()->address();
     auto& reader_common = GetCommonRuntimeArgs(program, args::kernel_index::READER);
     auto& writer_common = GetCommonRuntimeArgs(program, args::kernel_index::WRITER);
     if (reader_common[args::reader_common::SRC_ADDR] == src_addr &&
+        reader_common[args::reader_common::DST_ADDR] == dst_addr &&
         writer_common[args::writer_common::DST_ADDR] == dst_addr) {
         return;
     }
     reader_common[args::reader_common::SRC_ADDR] = src_addr;
+    reader_common[args::reader_common::DST_ADDR] = dst_addr;
     writer_common[args::writer_common::DST_ADDR] = dst_addr;
-    auto& reader_grid = GetRuntimeArgs(program, args::kernel_index::READER);
-    for (auto& column : reader_grid) {
-        for (auto& core_args : column) {
-            if (core_args.size() > 0) {
-                core_args[args::reader_rt::DST_ADDR] = dst_addr;
-            }
-        }
-    }
 }
 
 }  // namespace ttnn::operations::aten_unary

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
 
 #include <fmt/format.h>
 
@@ -19,26 +20,31 @@ using namespace tt::tt_metal;
 
 namespace {
 
-uint32_t default_tile_padding(uint32_t logical_dim) {
-    return tt::constants::TILE_HEIGHT * std::max<uint32_t>(1, tt::div_up(logical_dim, tt::constants::TILE_HEIGHT));
+uint32_t default_tile_padding(uint32_t logical_dim, uint32_t tile_dim) {
+    return tile_dim * std::max<uint32_t>(1, tt::div_up(logical_dim, tile_dim));
 }
 
-void refuse_value(bool ok, const std::string& message) {
+// A contract violation, raised as the Python's ValueError. The message is formatted only when the check fails, so a
+// call that passes builds no string.
+template <typename... Args>
+void refuse_unless(bool ok, fmt::format_string<Args...> message, Args&&... args) {
     if (!ok) {
-        throw std::invalid_argument(message);
+        throw std::invalid_argument(fmt::format(message, std::forward<Args>(args)...));
     }
 }
 
-// In place is refused: an edge tile's zero spans are written from the zero page by the core owning its sub 0 at
-// the head of a block, while another core may still be reading that tile's other units, and the reader reads
-// whole logical faces whose row tails another core's writes zero.
-void check_no_alias(const AtenUnaryInputs& t) {
+// What the program key leaves out of a preallocated output, checked on every call, hits included: its device, and
+// whether it shares x's memory. In place is refused: an edge tile's zero spans are written from the zero page by the
+// core owning its sub 0 at the head of a block, while another core may still be reading that tile's other units, and
+// the reader reads whole logical faces whose row tails another core's writes zero.
+void check_output_placement(const AtenUnaryInputs& t) {
     if (!t.output_tensor.has_value()) {
         return;
     }
+    TT_FATAL(t.output_tensor->device() == t.input.device(), "aten_unary: output_tensor must be on x's device");
     const Buffer* in = t.input.buffer();
     const Buffer* out = t.output_tensor->buffer();
-    if (in->buffer_type() != out->buffer_type() || t.input.device() != t.output_tensor->device()) {
+    if (in->buffer_type() != out->buffer_type()) {
         return;
     }
     const uint64_t in_begin = in->address();    // smuggled-rta-ok: aliasing check, not a kernel argument
@@ -81,7 +87,6 @@ void check_output(const AtenUnaryParams& attrs, const AtenUnaryInputs& t) {
         "aten_unary: output_tensor spec {} does not match {}",
         out.tensor_spec(),
         expected);
-    TT_FATAL(out.device() == t.input.device(), "aten_unary: output_tensor must be on x's device");
 }
 
 }  // namespace
@@ -90,37 +95,41 @@ void check_support(const AtenUnaryParams& attrs, bool memory_config_given, const
     const Tensor& x = t.input;
     const DataType dtype = x.dtype();
     // 2. dtype
-    refuse_value(
+    refuse_unless(
         dtype == DataType::BFLOAT16 || dtype == DataType::FLOAT32 || dtype == DataType::INT32,
-        fmt::format("aten_unary: x.dtype={} is not bfloat16, float32 or int32", dtype));
+        "aten_unary: x.dtype={} is not bfloat16, float32 or int32",
+        dtype);
     // 3. int32 only with the integer ops
-    refuse_value(
+    refuse_unless(
         dtype != DataType::INT32 || aten_unary_op_supports_int32(attrs.op),
-        fmt::format(
-            "aten_unary: op='{}' is not defined on int32 (only [neg, abs, relu, square]); cast x to float",
-            aten_unary_op_name(attrs.op)));
+        "aten_unary: op='{}' is not defined on int32 (only [neg, abs, relu, square]); cast x to float",
+        aten_unary_op_name(attrs.op));
     // 4. interleaved, on device
-    refuse_value(ttnn::is_device_tensor(x), "aten_unary: x must be on device");
-    refuse_value(!x.memory_config().is_sharded(), "aten_unary: a sharded x is not accepted (interleaved only)");
-    refuse_value(
+    refuse_unless(ttnn::is_device_tensor(x), "aten_unary: x must be on device");
+    refuse_unless(!x.memory_config().is_sharded(), "aten_unary: a sharded x is not accepted (interleaved only)");
+    refuse_unless(
         !memory_config_given || !attrs.output_memory_config.is_sharded(),
         "aten_unary: a sharded output memory_config is not accepted (interleaved only)");
     // 5. TILE geometry: 32x32 tiles with the default tile padding
     if (x.layout() == Layout::TILE) {
         const auto tile_shape = x.tensor_spec().tile().get_tile_shape();
-        refuse_value(
+        refuse_unless(
             tile_shape[0] == tt::constants::TILE_HEIGHT && tile_shape[1] == tt::constants::TILE_WIDTH,
-            fmt::format("aten_unary: tile shape [{}, {}] is not 32x32", tile_shape[0], tile_shape[1]));
+            "aten_unary: tile shape [{}, {}] is not 32x32",
+            tile_shape[0],
+            tile_shape[1]);
         const auto& shape = x.logical_shape();
         const auto& padded = x.padded_shape();
         const uint32_t h = shape.rank() >= 2 ? shape[-2] : 1;
         const uint32_t w = shape.rank() >= 1 ? shape[-1] : 1;
         const uint32_t padded_h = padded.rank() >= 2 ? padded[-2] : 1;
         const uint32_t padded_w = padded.rank() >= 1 ? padded[-1] : 1;
-        refuse_value(
-            padded_h == default_tile_padding(h) && padded_w == default_tile_padding(w),
-            fmt::format(
-                "aten_unary: x's padded shape {} is not the default tile padding of its shape {}", padded, shape));
+        refuse_unless(
+            padded_h == default_tile_padding(h, tt::constants::TILE_HEIGHT) &&
+                padded_w == default_tile_padding(w, tt::constants::TILE_WIDTH),
+            "aten_unary: x's padded shape {} is not the default tile padding of its shape {}",
+            padded,
+            shape);
     }
     // 6. SUPPORTED["layout"]
     if (x.layout() != Layout::TILE) {
@@ -136,12 +145,12 @@ AtenUnaryDeviceOperation::program_factory_t AtenUnaryDeviceOperation::select_pro
 void AtenUnaryDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     check_output(attrs, tensor_args);
-    check_no_alias(tensor_args);
+    check_output_placement(tensor_args);
 }
 
 void AtenUnaryDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& /*attrs*/, const tensor_args_t& tensor_args) {
-    check_no_alias(tensor_args);
+    check_output_placement(tensor_args);
 }
 
 AtenUnaryDeviceOperation::spec_return_value_t AtenUnaryDeviceOperation::compute_output_specs(

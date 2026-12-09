@@ -17,8 +17,9 @@
 // computed page and the empty runs straight from a persistent zero page. Face 0 always holds data, so at most
 // MAX_EMPTY_FACES faces are empty, in one run of at most that many faces.
 //
-// Runtime args (EDGE_TILE_ARG_COUNT, starting at the kernel's first_arg):
-//   start_row, start_col, tensor_row_tiles, tensor_col_tiles, last_row_valid, last_col_valid.
+// Args (aten_unary_args.hpp): the cursor's start position, per core, is edge_position (start_row, start_col) at the
+// front of the kernel's per-core args; the image geometry, the same on every core, is edge_geometry
+// (tensor_row_tiles, tensor_col_tiles, last_row_valid, last_col_valid) at the front of its common args.
 
 #pragma once
 
@@ -26,12 +27,13 @@
 
 #include "api/dataflow/dataflow_api.h"
 
+#include "aten_unary_args.hpp"
+
 namespace aten_unary {
 
 constexpr uint32_t TILE_DIM = 32;
 constexpr uint32_t FACE_DIM = 16;
 constexpr uint32_t FACES_PER_TILE = 4;
-constexpr uint32_t EDGE_TILE_ARG_COUNT = 6;
 constexpr uint32_t MAX_EMPTY_FACES = FACES_PER_TILE - 1;  // face 0 always holds logical data
 
 // fn(byte_offset, bytes) for each contiguous run of the tile's logical faces, in face order:
@@ -141,14 +143,15 @@ struct EdgeTileCursor {
     uint32_t last_row_valid;  // [1, 32]: valid rows of the last tile-row
     uint32_t last_col_valid;  // [1, 32]: valid columns of the last tile-column
 
-    static FORCE_INLINE EdgeTileCursor from_args(uint32_t first_arg) {
+    // The core's start position from its per-core args, the image geometry from the common args (aten_unary_args.hpp).
+    static FORCE_INLINE EdgeTileCursor from_args() {
         return EdgeTileCursor{
-            get_arg_val<uint32_t>(first_arg + 0),
-            get_arg_val<uint32_t>(first_arg + 1),
-            get_arg_val<uint32_t>(first_arg + 2),
-            get_arg_val<uint32_t>(first_arg + 3),
-            get_arg_val<uint32_t>(first_arg + 4),
-            get_arg_val<uint32_t>(first_arg + 5)};
+            get_arg_val<uint32_t>(edge_position::START_ROW),
+            get_arg_val<uint32_t>(edge_position::START_COL),
+            get_common_arg_val<uint32_t>(edge_geometry::TENSOR_ROW_TILES),
+            get_common_arg_val<uint32_t>(edge_geometry::TENSOR_COL_TILES),
+            get_common_arg_val<uint32_t>(edge_geometry::LAST_ROW_VALID),
+            get_common_arg_val<uint32_t>(edge_geometry::LAST_COL_VALID)};
     }
 
     FORCE_INLINE uint32_t rows_valid() const { return tile_row + 1 == tensor_row_tiles ? last_row_valid : TILE_DIM; }
@@ -186,8 +189,8 @@ struct EdgeUnitCursor {
     uint32_t rows;        // valid rows of the current unit (0: empty), cached by update()
     uint32_t cols;        // valid columns of the current unit (0: empty)
 
-    static FORCE_INLINE EdgeUnitCursor from_args(uint32_t first_geom_arg, uint32_t tile, uint32_t sub) {
-        EdgeUnitCursor cursor{EdgeTileCursor::from_args(first_geom_arg), tile, sub, 0, 0};
+    static FORCE_INLINE EdgeUnitCursor from_args(uint32_t tile, uint32_t sub) {
+        EdgeUnitCursor cursor{EdgeTileCursor::from_args(), tile, sub, 0, 0};
         cursor.update();
         return cursor;
     }
