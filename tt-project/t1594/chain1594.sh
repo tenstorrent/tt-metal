@@ -82,6 +82,7 @@ run p 3 $PL || exit 5
 
 # 4. the records beside the twin
 for L in $PL $BL; do mkdir -p $D/out/$L; scp -q -o BatchMode=yes -o ConnectTimeout=15 $BOX:$T/out/$L/$L-$CLIP.json $D/out/$L/ || say "no record of $L"; done
+scp -q -o BatchMode=yes -o ConnectTimeout=15 $BOX:$T/out/$PL/$PL-$CLIP.mp4 $BOX:$T/out/$PL/$PL-$CLIP.rows.npy $D/out/$PL/ || say "no mp4 or rows of $PL"
 python3 - $TWIN $D/out/$PL/$PL-$CLIP.json $D/out/$BL/$BL-$CLIP.json > $D/ROWS.txt <<'EOF'
 import json, os, sys
 keys = ("noise_sha256", "latent_sha256", "frames_sha256", "audio_sha256")
@@ -90,6 +91,8 @@ twin = recs[0][1]
 for p, r in recs:
     print(json.dumps({"record": p, "tree": r.get("tree", "")[:12], "job": r.get("job"), "call_s": r.get("call_s"),
                       "forwards": r.get("forwards"), "frames_shape": r.get("frames_shape"),
+                      "step_t": r.get("step_t"), "marks": r.get("marks"), "host": r.get("host"),
+                      "first_of_kind_in_process": r.get("first_of_kind_in_process"),
                       **{k: (r.get(k) if isinstance(r.get(k), dict) else str(r.get(k))[:16]) for k in keys},
                       "equal_to_twin": {k: r.get(k) == twin.get(k) for k in keys}}))
 ok = len(recs) > 1 and all(recs[1][1].get(k) == twin.get(k) for k in keys)
@@ -97,5 +100,22 @@ print("BYTES_EQUAL" if ok else "BYTES_DIFFER", "proof clip against", sys.argv[1]
 EOF
 # the box's 1-minute load at the start and end of each job of the proof label and its build label
 grep -ahE 'job1594 .*(start|end) ' $D/chain/p*.log $D/chain/b*.log 2> /dev/null | cut -c1-200 | sed 's/^/LOAD /' >> $D/ROWS.txt
-grep -a -E '^(BYTES_EQUAL|BYTES_DIFFER)' $D/ROWS.txt
+# not byte-equal: PSNR over the lossless frames of the two clips (yuv420, uint8; CPU, one process, through fasth3-cpu)
+TY=$(dirname $TWIN)/frames/$(basename ${TWIN%.json}).yuv; PY=$D/out/$PL/$PL-$CLIP.yuv
+if grep -aq '^BYTES_DIFFER' $D/ROWS.txt && [ -s $TY ]; then
+  nice -n 19 rsync -a --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH" $BOX:$T/out/$PL/frames/$PL-$CLIP.yuv $PY || say "no yuv of $PL"
+  [ -s $PY ] && { $P/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I -c '
+import sys, numpy as np
+a = np.fromfile(sys.argv[1], dtype=np.uint8); b = np.fromfile(sys.argv[2], dtype=np.uint8)
+if a.size != b.size: print("PSNR_FRAMES sizes differ", a.size, b.size); raise SystemExit(0)
+n = 243; a = a.reshape(n, -1, 1344); b = b.reshape(n, -1, 1344); h = a.shape[1] * 2 // 3
+ps = lambda m: 99.0 if m == 0 else float(10 * np.log10(255.0 ** 2 / m))
+per = [float(((a[i, :h].astype(np.float32) - b[i, :h].astype(np.float32)) ** 2).mean()) for i in range(n)]
+allm = float(np.mean([float(((a[i].astype(np.float32) - b[i].astype(np.float32)) ** 2).mean()) for i in range(n)]))
+w = int(np.argmax(per))
+print("PSNR_FRAMES luma %.2f dB, all planes %.2f dB over %s (twin against proof clip); lowest frame %.2f dB at frame %d; first frame %.2f dB; frames equal %d of %d"
+      % (ps(float(np.mean(per))), ps(allm), a.shape, ps(per[w]), w, ps(per[0]), sum(m == 0 for m in per), n))
+' $TY $PY >> $D/ROWS.txt 2>> $D/chain/psnr.err || say "psnr step failed (chain/psnr.err)"; }
+fi
+grep -a -E '^(BYTES_EQUAL|BYTES_DIFFER|PSNR_FRAMES)' $D/ROWS.txt
 say "CHAIN_DONE"
