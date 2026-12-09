@@ -153,6 +153,21 @@ inline __attribute__((always_inline)) void acquire()
     }
 }
 
+/// Thread T waits until every unit it drives is idle (math: FPU and SFPU; pack: SFPU and packer), holding every
+/// instruction class: what rejoin (compute_api/sync.h, Dest views) emits before it names one owner for a Dest tensor
+/// whose parts several units of T wrote. Other threads: nothing.
+template <Thread T>
+inline __attribute__((always_inline)) void units_idle()
+{
+    static_assert(T == Thread::Math || T == Thread::Pack, "rejoin: Dest tensors are written on the math or the pack thread");
+    if constexpr (runs_on<T>)
+    {
+        constexpr StallCondition units = T == Thread::Math ? (idle_condition(Exu::Fpu) | idle_condition(Exu::Sfpu))
+                                                           : (idle_condition(Exu::Sfpu) | idle_condition(Exu::Packer));
+        hal::sync::wait::stall<StallTarget::All, units>();
+    }
+}
+
 /// Hands unit E from thread From to thread To: see the top of this file.
 template <Exu E, Thread From, Thread To>
 inline __attribute__((always_inline)) void migrate()

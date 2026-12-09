@@ -73,6 +73,62 @@ inline __attribute__((always_inline)) void complete(const Tensor<S, R>&)
     llk_lib::acquire<T, Exu::None, S>();
 }
 
+namespace detail
+{
+/// The thread that owns every one of the specs that has an owner, or Thread::None when none has one; Thread::None
+/// also when two disagree (rejoin refuses that).
+template <const auto&... Parts>
+constexpr Thread common_owner_thread()
+{
+    const Thread owners[] = {Parts.thread...};
+    Thread t = Thread::None;
+    for (const Thread o : owners)
+    {
+        if (o == Thread::None)
+        {
+            continue;
+        }
+        if (t != Thread::None && t != o)
+        {
+            return static_cast<Thread>(0xff); // two owner threads
+        }
+        t = o;
+    }
+    return t;
+}
+
+/// The last spec of a pack.
+template <const auto& First, const auto&... Rest>
+constexpr const Spec& last_spec()
+{
+    if constexpr (sizeof...(Rest) == 0)
+    {
+        return First;
+    }
+    else
+    {
+        return last_spec<Rest...>();
+    }
+}
+} // namespace detail
+
+/// A Dest tensor t that ops wrote through its views (tensor/tensor.h, Dest views), under one owner again: thread T
+/// (the one that owns the parts) waits until every unit it drives is idle, and t comes back owned as the last part,
+/// with its own address and release. The next op that reads t then hands it over from all of its writers.
+template <const auto& S, class R, const auto&... P, class... RP>
+inline __attribute__((always_inline)) auto rejoin(const Tensor<S, R>& t, const Tensor<P, RP>&... parts)
+{
+    static_assert(sizeof...(P) >= 1, "rejoin(t, parts...): name at least the last part an op wrote");
+    static_assert(S.storage == Storage::Dest && ((P.storage == Storage::Dest) && ...), "rejoin joins the views of a Dest tensor");
+    constexpr Thread T = detail::common_owner_thread<S, P...>();
+    static_assert(T != static_cast<Thread>(0xff), "rejoin: every part is written on one thread (math or pack); hand them over first");
+    constexpr const Spec& last = detail::last_spec<P...>();
+    static_assert(T != Thread::None && last.thread == T, "rejoin: the last part is one an op wrote (it has an owner)");
+    ((void)parts, ...);
+    llk_lib::units_idle<T>();
+    return as_owned<T, last.exu>(t);
+}
+
 /// Hands unit E from thread From to thread To: From waits until E is idle and posts, To waits.
 template <Exu E, Thread From, Thread To>
 inline __attribute__((always_inline)) void migrate()
