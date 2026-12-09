@@ -555,6 +555,8 @@ ComputeActivations get_compute_activations(
     // cast brings the lane back to an integer dtype.
     //   uint8: (d & 0xFF)
     //   int8:  ((d + 128) & 0xFF) - 128, which also sign-extends the byte for relu, abs and other such ops.
+    // A cast from INT8 reads the lane as a byte, but the int8 wrap leaves the lane sign extended. So we mask the lane
+    // to its low byte before such a cast.
     if (int8_wrapping) {
         const auto append_wrap = [&](ttsl::SmallVector<unary::EltwiseUnaryWithParam>& chain) {
             if (a_dtype == DataType::INT8) {
@@ -572,8 +574,12 @@ ComputeActivations get_compute_activations(
         bool lane_is_float = false;
         for (size_t i = 0; i < post_activations.size(); ++i) {
             const auto& activation = post_activations[i];
+            const bool is_cast = activation.type() == unary::UnaryOpType::TYPECAST;
+            if (is_cast && !lane_is_float && unary::utils::typecast_source_dtype(activation) == DataType::INT8) {
+                wrapped_chain.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
+            }
             wrapped_chain.push_back(activation);
-            if (activation.type() == unary::UnaryOpType::TYPECAST) {
+            if (is_cast) {
                 if (const auto target_dtype = unary::utils::typecast_target_dtype(activation)) {
                     lane_is_float = tt::tt_metal::is_floating_point(*target_dtype);
                 }

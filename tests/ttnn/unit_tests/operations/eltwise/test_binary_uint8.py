@@ -312,6 +312,66 @@ def test_binary_sub_mul_uint8_post_activation_integer_casts(device, ttnn_op, tor
     assert torch.equal(ttnn.to_torch(output_tensor), torch_output_tensor)
 
 
+def _cast(source, target):
+    return ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, source.value, target.value)
+
+
+# Each chain comes with what Torch gives for it, from the wrapped result of the op.
+CAST_CHAINS = [
+    (
+        [_cast(ttnn.int32, ttnn.uint8), _cast(ttnn.uint8, ttnn.float32), _cast(ttnn.float32, ttnn.int32)],
+        lambda wrapped: wrapped,
+    ),
+    (
+        [_cast(ttnn.int32, ttnn.uint8), _cast(ttnn.uint8, ttnn.bfloat16), _cast(ttnn.bfloat16, ttnn.int32)],
+        lambda wrapped: wrapped,
+    ),
+    ([_cast(ttnn.uint8, ttnn.float32), _cast(ttnn.float32, ttnn.int32)], lambda wrapped: wrapped),
+    (
+        [_cast(ttnn.uint8, ttnn.bfloat16), _cast(ttnn.bfloat16, ttnn.float32), _cast(ttnn.float32, ttnn.int32)],
+        lambda wrapped: wrapped,
+    ),
+    (
+        [
+            _cast(ttnn.uint8, ttnn.float32),
+            _cast(ttnn.float32, ttnn.int32),
+            ttnn.UnaryOpType.NEG,
+            ttnn.UnaryOpType.RELU,
+        ],
+        lambda wrapped: torch.relu(torch.neg(wrapped)),
+    ),
+    # The wrap resumes after the casts. RELU sees the wrapped SQUARE.
+    (
+        [
+            _cast(ttnn.int32, ttnn.float32),
+            _cast(ttnn.float32, ttnn.int32),
+            ttnn.UnaryOpType.SQUARE,
+            ttnn.UnaryOpType.RELU,
+        ],
+        lambda wrapped: torch.relu(torch.square(wrapped)),
+    ),
+]
+
+
+@pytest.mark.parametrize("chain, torch_chain", CAST_CHAINS)
+@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
+def test_binary_sub_mul_uint8_post_activation_cast_chains(device, ttnn_op, torch_op, chain, torch_chain):
+    values = torch.arange(0, 256, dtype=torch.int32)
+    torch_input_tensor_a = values.reshape(256, 1).expand(256, 256).to(torch.uint8).contiguous()
+    torch_input_tensor_b = values.reshape(1, 256).expand(256, 256).to(torch.uint8).contiguous()
+    torch_output_tensor = torch_chain(torch_op(torch_input_tensor_a, torch_input_tensor_b))
+
+    output_tensor = ttnn_op(
+        _to_device(torch_input_tensor_a, device), _to_device(torch_input_tensor_b, device), activations=chain
+    )
+    assert output_tensor.dtype == ttnn.uint8
+    assert torch.equal(ttnn.to_torch(output_tensor), torch_output_tensor)
+
+    golden_function = ttnn.get_golden_function(ttnn_op)
+    golden_tensor = golden_function(torch_input_tensor_a, torch_input_tensor_b, activations=chain)
+    assert torch.equal(golden_tensor, torch_output_tensor)
+
+
 @pytest.mark.parametrize(
     "cast_dtype", [ttnn.DataType.UINT16, ttnn.DataType.UINT32, ttnn.DataType.INT8, ttnn.DataType.BFLOAT8_B]
 )

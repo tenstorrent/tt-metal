@@ -314,12 +314,24 @@ def apply_activations(tensor, activations, reference_tensor=None):
         ),
     }
 
+    # 8-bit operands compute in a wider lane on device and the lane is wrapped to the operand dtype between
+    # activations. Torch wraps each step of an 8-bit tensor the same way, so a cast to an integer dtype goes back to
+    # that dtype and the later steps wrap as the device does.
+    eight_bit_dtype = tensor.dtype if torch.is_tensor(tensor) and tensor.dtype in (torch.int8, torch.uint8) else None
+
     if activations is not None:
         for activation in activations:
             # The API accepts either a bare enum or a parameter descriptor for fused activations.
             # Normalize both forms before dispatching so comparison goldens match device-side overloads.
             activation_type = getattr(activation, "op_type", activation)
-            if activation_type == ttnn.UnaryOpType.NEG:
+            if activation_type == ttnn.UnaryOpType.TYPECAST:
+                params = getattr(activation, "params", ())
+                if len(params) < 2:
+                    raise ValueError(f"{activation_type} requires source and target dtype parameters")
+                tensor = golden_to_output_dtype(tensor, ttnn.DataType(int(params[1])))
+                if eight_bit_dtype is not None and not tensor.dtype.is_floating_point:
+                    tensor = tensor.to(eight_bit_dtype)
+            elif activation_type == ttnn.UnaryOpType.NEG:
                 tensor = (
                     integer_golden.binary(tensor, 0, lambda value, _: -value)
                     if integer_golden.is_unsigned_dtype(tensor.dtype)
