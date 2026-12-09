@@ -48,26 +48,30 @@
 #include "partial_tile.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 
+#include "aten_scatter_args.hpp"
+
 using namespace index_copy_rows;
+namespace wct = aten_scatter::src_writer_ct;
+namespace tail = aten_scatter::rows_writer_tail;
 
 void kernel_main() {
-    constexpr uint32_t cb_src_block = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_index_entries = get_compile_time_arg_val(1);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(3);
-    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(4);
-    constexpr uint32_t index_tile_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t index_face_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t index_face_row_bytes = get_compile_time_arg_val(7);
-    constexpr bool src_is_value = get_compile_time_arg_val(8) != 0;
-    constexpr bool partial_cols = get_compile_time_arg_val(9) != 0;  // partial_tiles: W ends mid-tile (Wv < 32)
-    constexpr auto index_args = TensorAccessorArgs<10>();
+    constexpr uint32_t cb_src_block = get_compile_time_arg_val(wct::CB_SRC_BLOCK);
+    constexpr uint32_t cb_index_entries = get_compile_time_arg_val(wct::CB_INDEX_ENTRIES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(wct::TILE_BYTES);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(wct::FACE_BYTES);
+    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(wct::FACE_ROW_BYTES);
+    constexpr uint32_t index_tile_bytes = get_compile_time_arg_val(wct::INDEX_TILE_BYTES);
+    constexpr uint32_t index_face_bytes = get_compile_time_arg_val(wct::INDEX_FACE_BYTES);
+    constexpr uint32_t index_face_row_bytes = get_compile_time_arg_val(wct::INDEX_FACE_ROW_BYTES);
+    constexpr bool src_is_value = get_compile_time_arg_val(wct::SRC_IS_VALUE) != 0;
+    constexpr bool partial_cols = get_compile_time_arg_val(wct::PARTIAL) != 0;  // partial_tiles: W ends mid-tile
+    constexpr auto index_args = TensorAccessorArgs<wct::COUNT>();
     constexpr auto x_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
     constexpr uint32_t rows_ct = x_args.next_compile_time_args_offset();  // the rows-only CT args
-    constexpr Share share = static_cast<Share>(get_compile_time_arg_val(rows_ct));
-    constexpr bool posted = get_compile_time_arg_val(rows_ct + 1) != 0;
-    constexpr uint32_t cb_index_ready = get_compile_time_arg_val(rows_ct + 2);  // split: this block's slots landed
-    constexpr uint32_t cb_index_free = get_compile_time_arg_val(rows_ct + 3);   // split: the reader is done with them
+    constexpr Share share = static_cast<Share>(get_compile_time_arg_val(rows_ct + tail::SHARE));
+    constexpr bool posted = get_compile_time_arg_val(rows_ct + tail::POSTED) != 0;
+    constexpr uint32_t cb_index_ready = get_compile_time_arg_val(rows_ct + tail::CB_INDEX_READY);
+    constexpr uint32_t cb_index_free = get_compile_time_arg_val(rows_ct + tail::CB_INDEX_FREE);
 
     constexpr uint32_t face_rows = face_bytes / face_row_bytes;  // 16
     constexpr uint32_t tile_rows = 2 * face_rows;                // 32

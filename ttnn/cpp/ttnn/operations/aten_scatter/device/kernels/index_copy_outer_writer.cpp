@@ -38,20 +38,23 @@
 #include "partial_tile.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 
+#include "aten_scatter_args.hpp"
+
 using namespace index_copy_rows;
+namespace wct = aten_scatter::src_writer_ct;
 
 void kernel_main() {
-    constexpr uint32_t cb_src_block = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_index_entries = get_compile_time_arg_val(1);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(3);
-    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(4);
-    constexpr uint32_t index_tile_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t index_face_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t index_face_row_bytes = get_compile_time_arg_val(7);
-    constexpr bool src_is_value = get_compile_time_arg_val(8) != 0;
-    constexpr bool partial = get_compile_time_arg_val(9) != 0;  // partial_tiles: a matrix ends mid-tile
-    constexpr auto index_args = TensorAccessorArgs<10>();
+    constexpr uint32_t cb_src_block = get_compile_time_arg_val(wct::CB_SRC_BLOCK);
+    constexpr uint32_t cb_index_entries = get_compile_time_arg_val(wct::CB_INDEX_ENTRIES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(wct::TILE_BYTES);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(wct::FACE_BYTES);
+    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(wct::FACE_ROW_BYTES);
+    constexpr uint32_t index_tile_bytes = get_compile_time_arg_val(wct::INDEX_TILE_BYTES);
+    constexpr uint32_t index_face_bytes = get_compile_time_arg_val(wct::INDEX_FACE_BYTES);
+    constexpr uint32_t index_face_row_bytes = get_compile_time_arg_val(wct::INDEX_FACE_ROW_BYTES);
+    constexpr bool src_is_value = get_compile_time_arg_val(wct::SRC_IS_VALUE) != 0;
+    constexpr bool partial = get_compile_time_arg_val(wct::PARTIAL) != 0;  // partial_tiles: a matrix ends mid-tile
+    constexpr auto index_args = TensorAccessorArgs<wct::COUNT>();
     constexpr auto x_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t entries_per_face_row = index_face_row_bytes / sizeof(int32_t);  // 16

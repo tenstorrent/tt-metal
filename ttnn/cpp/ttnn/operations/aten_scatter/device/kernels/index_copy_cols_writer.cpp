@@ -48,29 +48,32 @@
 #include "index_copy_cols_args.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 
+#include "aten_scatter_args.hpp"
+
 using namespace index_copy_cols;
+namespace wct = aten_scatter::cols_writer_ct;
 
 void kernel_main() {
-    constexpr uint32_t cb_src_pieces = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_index_entries = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_x_pieces = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_cols_plan = get_compile_time_arg_val(3);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(4);
-    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t index_tile_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t index_face_bytes = get_compile_time_arg_val(8);
-    constexpr uint32_t index_face_row_bytes = get_compile_time_arg_val(9);
-    constexpr uint32_t cb_x_ready = get_compile_time_arg_val(10);
-    constexpr uint32_t cb_placed = get_compile_time_arg_val(11);
-    constexpr bool src_is_value = get_compile_time_arg_val(12) != 0;
-    constexpr auto index_args = TensorAccessorArgs<13>();
+    constexpr uint32_t cb_src_pieces = get_compile_time_arg_val(wct::CB_SRC_PIECES);
+    constexpr uint32_t cb_index_entries = get_compile_time_arg_val(wct::CB_INDEX_ENTRIES);
+    constexpr uint32_t cb_x_pieces = get_compile_time_arg_val(wct::CB_X_PIECES);
+    constexpr uint32_t cb_cols_plan = get_compile_time_arg_val(wct::CB_COLS_PLAN);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(wct::FACE_BYTES);
+    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(wct::FACE_ROW_BYTES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(wct::TILE_BYTES);
+    constexpr uint32_t index_tile_bytes = get_compile_time_arg_val(wct::INDEX_TILE_BYTES);
+    constexpr uint32_t index_face_bytes = get_compile_time_arg_val(wct::INDEX_FACE_BYTES);
+    constexpr uint32_t index_face_row_bytes = get_compile_time_arg_val(wct::INDEX_FACE_ROW_BYTES);
+    constexpr uint32_t cb_x_ready = get_compile_time_arg_val(wct::CB_X_READY);
+    constexpr uint32_t cb_placed = get_compile_time_arg_val(wct::CB_PLACED);
+    constexpr bool src_is_value = get_compile_time_arg_val(wct::SRC_IS_VALUE) != 0;
+    constexpr auto index_args = TensorAccessorArgs<wct::COUNT>();
     constexpr auto x_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
 
-    constexpr uint32_t face_rows = face_bytes / face_row_bytes;  // 16
-    constexpr uint32_t tile_cols = 2 * face_rows;                // 32
-    constexpr uint32_t elem_bytes = face_row_bytes / face_rows;  // 2 (bf16)
-    constexpr uint32_t slot_bytes = 2 * face_bytes;              // one piece slot (dest_rmw.hpp)
+    constexpr uint32_t face_rows = face_bytes / face_row_bytes;         // 16
+    constexpr uint32_t tile_cols = 2 * face_rows;                       // 32
+    constexpr uint32_t elem_bytes = face_row_bytes / face_rows;         // 2 (bf16)
+    constexpr uint32_t slot_bytes = 2 * face_bytes;                     // one piece slot (dest_rmw.hpp)
     constexpr uint32_t src_col_stride = src_is_value ? 0 : slot_bytes;  // src piece bytes per src tile column
     constexpr uint32_t index_slot_bytes = 2 * index_face_row_bytes;
     static_assert(

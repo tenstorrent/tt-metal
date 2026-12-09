@@ -47,6 +47,7 @@ add_subdirectory(rand)
 add_subdirectory(randn)
 add_subdirectory(uniform)
 add_subdirectory(aten_reduce)
+add_subdirectory(aten_scatter)
 
 # Umbrella target for everything migrated into this file: ttnncpp links this
 # one target instead of enumerating these op libraries itself. Add/remove
@@ -84,6 +85,7 @@ target_link_libraries(
         TTNN::Ops::SlidingWindow
         TTNN::Ops::Uniform
         TTNN::Ops::AtenReduce
+        TTNN::Ops::AtenScatter
 )
 
 # target_link_libraries() alone is not enough: per the CMake docs, an OBJECT
@@ -127,4 +129,5 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::SlidingWindow>
         $<TARGET_OBJECTS:TTNN::Ops::Uniform>
         $<TARGET_OBJECTS:TTNN::Ops::AtenReduce>
+        $<TARGET_OBJECTS:TTNN::Ops::AtenScatter>
 )

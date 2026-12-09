@@ -38,26 +38,30 @@
 #include "index_copy_rows_store.hpp"
 #include "partial_tile.hpp"
 
+#include "aten_scatter_args.hpp"
+
 using namespace index_copy_rows;
+namespace rct = aten_scatter::src_reader_ct;
+namespace tail = aten_scatter::reader_tail;
 
 void kernel_main() {
-    constexpr uint32_t cb_src_block = get_compile_time_arg_val(0);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(1);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(3);
-    constexpr bool whole_tiles = get_compile_time_arg_val(4) != 0;  // outer: every tile is written whole
-    constexpr bool partial = get_compile_time_arg_val(5) != 0;      // partial_tiles: some tile carries padding to zero
-    constexpr auto src_args = TensorAccessorArgs<6>();
+    constexpr uint32_t cb_src_block = get_compile_time_arg_val(rct::CB_SRC_BLOCK);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(rct::TILE_BYTES);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(rct::FACE_BYTES);
+    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(rct::FACE_ROW_BYTES);
+    constexpr bool whole_tiles = get_compile_time_arg_val(rct::WHOLE_TILES) != 0;  // outer: every tile written whole
+    constexpr bool partial = get_compile_time_arg_val(rct::PARTIAL) != 0;          // partial_tiles: padding to zero
+    constexpr auto src_args = TensorAccessorArgs<rct::COUNT>();
     constexpr uint32_t rows_ct = src_args.next_compile_time_args_offset();  // Refinement 6 (rows; outer: 0s)
-    constexpr bool split_writes = get_compile_time_arg_val(rows_ct) != 0;
-    constexpr uint32_t tight_rows = get_compile_time_arg_val(rows_ct + 1);
-    constexpr uint32_t cb_index_entries = get_compile_time_arg_val(rows_ct + 2);  // split: the writer's index slots
-    constexpr uint32_t cb_index_ready = get_compile_time_arg_val(rows_ct + 3);    // split: writer -> reader signal
-    constexpr uint32_t cb_index_free = get_compile_time_arg_val(rows_ct + 4);     // split: reader -> writer signal
-    constexpr uint32_t index_face_bytes = get_compile_time_arg_val(rows_ct + 5);
-    constexpr uint32_t index_face_row_bytes = get_compile_time_arg_val(rows_ct + 6);
-    constexpr bool posted = get_compile_time_arg_val(rows_ct + 7) != 0;
-    [[maybe_unused]] constexpr auto x_args = TensorAccessorArgs<rows_ct + 8>();
+    constexpr bool split_writes = get_compile_time_arg_val(rows_ct + tail::SPLIT_WRITES) != 0;
+    constexpr uint32_t tight_rows = get_compile_time_arg_val(rows_ct + tail::TIGHT_ROWS);
+    constexpr uint32_t cb_index_entries = get_compile_time_arg_val(rows_ct + tail::CB_INDEX_ENTRIES);
+    constexpr uint32_t cb_index_ready = get_compile_time_arg_val(rows_ct + tail::CB_INDEX_READY);
+    constexpr uint32_t cb_index_free = get_compile_time_arg_val(rows_ct + tail::CB_INDEX_FREE);
+    constexpr uint32_t index_face_bytes = get_compile_time_arg_val(rows_ct + tail::INDEX_FACE_BYTES);
+    constexpr uint32_t index_face_row_bytes = get_compile_time_arg_val(rows_ct + tail::INDEX_FACE_ROW_BYTES);
+    constexpr bool posted = get_compile_time_arg_val(rows_ct + tail::POSTED) != 0;
+    [[maybe_unused]] constexpr auto x_args = TensorAccessorArgs<rows_ct + tail::COUNT>();
     static_assert(!(split_writes && whole_tiles), "the write split is the rows variant's");
 
     constexpr uint32_t face_rows = face_bytes / face_row_bytes;  // 16

@@ -26,23 +26,23 @@ namespace index_reduce {
 enum DimKind : uint32_t { ROWS = 0, COLS = 1, OUTER = 2 };
 
 namespace common_arg {
-constexpr uint32_t index_addr = 0;     // index buffer (int32, TILE, 1-D: entry k at tile k / 32, row 0)
-constexpr uint32_t src_addr = 1;       // src buffer (x.dtype, TILE); 0 for a number src
-constexpr uint32_t x_addr = 2;         // x buffer, written in place
-constexpr uint32_t value_bits = 3;     // value_src: the number's bits in x's dtype
-constexpr uint32_t n = 4;              // index entries
-constexpr uint32_t D = 5;              // x.size(d): entries clamp to [0, D - 1]
-constexpr uint32_t H = 6;              // x rows per matrix (x.shape[-2]; 1 for a 1-D x)
-constexpr uint32_t Ht = 7;             // ceil(H / 32)
-constexpr uint32_t Wt = 8;             // x tile columns
-constexpr uint32_t inner = 9;          // outer: x matrices per step along d (the dims between d and the last two)
-constexpr uint32_t src_Ht = 10;        // src tile rows per matrix (rows: ceil(n / 32); else Ht)
-constexpr uint32_t src_Wt = 11;        // src tile columns (cols: ceil(n / 32); else Wt)
-constexpr uint32_t key_shift = 12;     // bucket key = (band - first band of the RISC) >> key_shift
-constexpr uint32_t num_keys = 13;      // bucket capacity: ceil(bands / 2^key_shift) (a RISC uses its band range only)
-constexpr uint32_t entry_block = 14;   // E: entries per entry block (a multiple of 32)
-constexpr uint32_t unit_block = 15;    // U: units resident per unit block (rows + accumulator)
-constexpr uint32_t stage_pieces = 16;  // src pieces per staging buffer (two buffers: one landing, one consumed)
+constexpr uint32_t index_addr = 0;       // index buffer (int32, TILE, 1-D: entry k at tile k / 32, row 0)
+constexpr uint32_t src_addr = 1;         // src buffer (x.dtype, TILE); 0 for a number src
+constexpr uint32_t x_addr = 2;           // x buffer, written in place
+constexpr uint32_t value_bits = 3;       // value_src: the number's bits in x's dtype
+constexpr uint32_t n = 4;                // index entries
+constexpr uint32_t D = 5;                // x.size(d): entries clamp to [0, D - 1]
+constexpr uint32_t H = 6;                // x rows per matrix (x.shape[-2]; 1 for a 1-D x)
+constexpr uint32_t Ht = 7;               // ceil(H / 32)
+constexpr uint32_t Wt = 8;               // x tile columns
+constexpr uint32_t inner = 9;            // outer: x matrices per step along d (the dims between d and the last two)
+constexpr uint32_t src_Ht = 10;          // src tile rows per matrix (rows: ceil(n / 32); else Ht)
+constexpr uint32_t src_Wt = 11;          // src tile columns (cols: ceil(n / 32); else Wt)
+constexpr uint32_t key_shift = 12;       // bucket key = (band - first band of the RISC) >> key_shift
+constexpr uint32_t num_keys = 13;        // bucket capacity: ceil(bands / 2^key_shift) (a RISC uses its band range only)
+constexpr uint32_t entry_block = 14;     // E: entries per entry block (a multiple of 32)
+constexpr uint32_t unit_block = 15;      // U: units resident per unit block (rows + accumulator)
+constexpr uint32_t stage_pieces = 16;    // src pieces per staging buffer (two buffers: one landing, one consumed)
 constexpr uint32_t unit_rows_log2 = 17;  // rlog: R = 2^rlog rows per unit (R divides 16)
 constexpr uint32_t Wv = 18;              // valid columns of x's last tile column (1..32; < 32: partial_tiles, R5)
 }  // namespace common_arg
