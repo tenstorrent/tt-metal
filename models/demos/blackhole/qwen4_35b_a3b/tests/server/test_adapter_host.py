@@ -704,19 +704,24 @@ def test_max_servable_context_is_the_qsa_prefill_block_mask_bound():
     assert q.chunk_violation(4096, 4096, lim + 128) is None and q.chunk_violation(4096, 4096, lim + 256) is not None
 
 
-def test_rows_path_lifts_the_context_bound_to_the_tiers(monkeypatch, expect_error):
-    """P4 T3: with QWEN4_PF_QSA_ROWS=1 there is no block mask: the bound is the full context (1M), every tier of the ladder admits prompts of every shape, a tier that is not a multiple of 4096 pads its tail chunk past the
-    slot, and with the composite (default) nothing above the dense regime is admissible past 16000."""
+def test_rows_path_lifts_the_context_bound_to_the_probed_tier(monkeypatch, expect_error):
+    """P4 T3: with QWEN4_PF_QSA_ROWS=1 there is no block mask: the bound is the probed tier (qsa_rows.PROBED_CONTEXT = 131072, raised with each tier's window; NOT the program's 1M), the host replay admits prompts of every
+    shape at every tier of the ladder, a tier that is not a multiple of 4096 pads its tail chunk past the slot, and with the composite (default) nothing above the dense regime is admissible past 16000.
+    """
     monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKET_ENV)
     monkeypatch.delenv("QWEN4_PF_QSA_ROWS", raising=False)
     assert ad.max_servable_context() == 16000
     assert ad.prefill_admissible(4097, 32768) is not None  # composite: 12-bit block ids
     monkeypatch.setenv("QWEN4_PF_QSA_ROWS", "1")
-    assert ad.max_servable_context() == 1 << 20
+    assert ad.max_servable_context() == 1 << 17
     mesh = type("Mesh", (), {"shape": (1, 4)})
-    with expect_error(ValueError, "multiple of 128 in 256..1048576"):
-        ad.Qwen4MTPForCausalLM.initialize_vllm_model(None, mesh, 4, (1 << 20) + 128)
-    for tier in (16384, 32768, 131072, 262144, 524288, 1048576):
+    with expect_error(ValueError, "multiple of 128 in 256..131072"):
+        ad.Qwen4MTPForCausalLM.initialize_vllm_model(None, mesh, 4, (1 << 17) + 128)  # above the probed tier
+    with expect_error(ValueError, "multiple of 128 in 256..131072"):
+        ad.Qwen4MTPForCausalLM.initialize_vllm_model(
+            None, mesh, 4, 1 << 20
+        )  # the program's full context is not cleared yet
+    for tier in (16384, 32768, 131072, 262144, 524288, 1048576):  # the host replay itself has no bound below 1M
         for n in sorted({1, 2051, 2052, 4096, 4097, 8193, tier // 2 + 5, tier - 4097, tier - 4096, tier - 1}):
             assert ad.prefill_admissible(n, tier) is None, (tier, n, ad.prefill_admissible(n, tier))
     assert "slot" in ad.prefill_admissible(

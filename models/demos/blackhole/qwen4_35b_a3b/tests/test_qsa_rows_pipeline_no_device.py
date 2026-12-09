@@ -169,6 +169,12 @@ class Fake:
     ):
         self.use(iq, gate)
         ih, n, w = iq.shape[1], iq.shape[2], idx_cache.block_rows
+        tag = iq.x[
+            0, :, :, 0
+        ]  # the test tags every index-query row with its absolute position (``Setup.run``): the rows handed to the op must be the ones it scores
+        assert (
+            tag == (chunk_start_idx + torch.arange(n)).float()
+        ).all(), "the index queries are not the rows of chunk_start .. chunk_start + n"
         assert iq.shape == (1, IH, n, IDM) and iq.layout == TLX and n % 32 == 0
         assert gate.shape == (1, 1, n, IH) and gate.layout == TLX
         assert chunk_start_idx % 32 == 0 and kv_len % 32 == 0 and 0 < kv_len <= w, (chunk_start_idx, kv_len, w)
@@ -296,9 +302,11 @@ class Setup:
         g = torch.Generator().manual_seed(seed)
         q8 = torch.randn(1, QH, tp, HD, generator=g)
         steps = dict(q.steps(None, self.user, p0, t))
+        iq = torch.randn(1, IH, tp, IDM, generator=g)
+        iq[0, :, :, 0] = (p0 + torch.arange(tp)).float()  # the row's absolute position, exact in float32
         q.t.update(
             q8r=f.mk(q8.clone(), BF16, TLX),
-            iqr=f.mk(torch.randn(1, IH, tp, IDM, generator=g), BF16, TLX),
+            iqr=f.mk(iq, BF16, TLX),
             kr=f.mk(torch.zeros(1, 1, tp, HD), BF16, TLX),
             v=f.mk(torch.zeros(1, 1, tp, HD), BF16, TLX),
         )
@@ -514,3 +522,37 @@ def test_end_chunk_frees_the_rows_tables_whatever_p0_and_keep_prep_say(monkeypat
         not a.q._store.rows and a.q._store.prep
     )  # the request-bound tables are gone, the kept position tables are not
     assert (a.q._store.rows_builds, a.q._store.rows_hits) == (0, 0)  # counters reset per chunk
+
+
+# ---------------------------------------------------------------------------------------------------------------------------- audit follow-ups (A-3, A-5)
+def test_rows_tables_are_keyed_by_the_row_map(monkeypatch):
+    """A new request on the same lane (same p0 / t / user, other pages) must not be served the previous request's tables, even if nobody freed them (the per-chunk free is the protection, the key is the second one)."""
+    a = Setup(monkeypatch, paged=True, ksplit=False, sub=256)
+    t1 = a.q._rows_tables(2304, 200, a.user, 224)
+    a.q.rm = PagedRows(make_pool(a.users, CTX // PAGE, 99), CTX)  # other pages, same lane
+    t2 = a.q._rows_tables(2304, 200, a.user, 224)
+    assert t2 is not t1 and a.q._store.rows_builds == 2 and not torch.equal(t1["tail", 0].x, t2["tail", 0].x)
+
+
+def test_the_pool_size_is_checked_on_every_rows_chunk(monkeypatch, expect_error):
+    a = Setup(monkeypatch, paged=False, ksplit=False, sub=256)
+    a.q.prepare(0, 2400)  # the fake pool is small: fine
+    a.q.chain.kv_flat = SimpleNamespace(
+        shape=(1, 1, (1 << 31) + 256, a.kv_cols)
+    )  # 2**24 + 2 pages: the f32 page table cannot name them
+    with expect_error(ValueError, "not representable"):
+        a.q.prepare(128, 2300)  # another chunk: the first one's tables are cached
+
+
+def test_admission_plans_the_engines_sdpa_chunk(monkeypatch):
+    """A-2: ``chunk_violation`` (the server's admission replay) must plan the padded chunk with the chunk size the engine builds its layers with (QWEN4_PF_SDPA_CHUNK)."""
+    seen = []
+    orig = rw.plan_violation
+    monkeypatch.setattr(rw, "plan_violation", lambda p0, tp, sub, ctx: (seen.append(tp), orig(p0, tp, sub, ctx))[1])
+    monkeypatch.delenv("QWEN4_PF_SDPA_CHUNK", raising=False)
+    assert qp_mod.engine_sdpa_chunk() == 256
+    qp_mod.chunk_violation(4096, 70, 8320, rows=True)
+    monkeypatch.setenv("QWEN4_PF_SDPA_CHUNK", "64")
+    assert qp_mod.engine_sdpa_chunk() == 64
+    qp_mod.chunk_violation(4096, 70, 8320, rows=True)
+    assert seen == [96, 128]  # 70 rows pad to a tile (chunk 256) / to the 64-row SDPA chunk

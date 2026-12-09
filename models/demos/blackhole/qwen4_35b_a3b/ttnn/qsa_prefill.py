@@ -43,6 +43,11 @@ def rows_enabled() -> bool:
     return os.environ.get(ROWS_ENV, "0") == "1"
 
 
+def engine_sdpa_chunk() -> int:
+    """The SDPA chunk of the engine's QSA layers (``QWEN4_PF_SDPA_CHUNK``, 64 at the shipped launch): the one source of ``sp4_dev`` and of the admission replay (``chunk_violation``), so both plan the same padded chunk."""
+    return int(os.environ.get("QWEN4_PF_SDPA_CHUNK", "256"))
+
+
 def rows_kwargs(keep_prep: bool) -> dict:
     """``QsaPrefill`` kwargs of the P4 rows path from the environment ({} = off, the shipped composite): ``QWEN4_PF_QSA_ROWS=1`` [+ ``QWEN4_PF_ROWS_SUB``].  The rows tables are request-bound (the lane's pages): they are freed
     with every chunk, so ``QWEN4_SP4_KEEP_PREP=1`` (tables kept across requests) is refused."""
@@ -158,7 +163,7 @@ def chunk_violation(
     ratio: int = 4,
     topk: int = 512,
     rows: bool | None = None,
-    sdpa_chunk: int = 256,
+    sdpa_chunk: int | None = None,
     *,
     page_aligned: bool | None = None,
 ) -> str | None:
@@ -166,7 +171,7 @@ def chunk_violation(
     ``prepare`` (pool bound, block-mask width, >= topk compressed rows) and, in the sparse regime, ``indexer_score_dsa`` (chunk_start tile-aligned, chunk_start < T * ratio, 0 < kv_len <= T, kv_len tile-aligned,
     chunk_start < kv_len * ratio: indexer_score_device_operation.cpp ``validate_chunk_start`` / ``validate_runtime_values``) and ``topk_large_indices`` (k % 16 == 0, 0 < valid_length <= row width).
     A violation is a TT_FATAL on the device (the whole EngineCore dies), so the server asks this before it touches a lane (``adapter.prefill_admissible``).
-    ``rows`` (P4, None = ``QWEN4_PF_QSA_ROWS``): the rows path has no block mask, so no 12-bit block-id bound; it needs a 32-aligned chunk start (``qsa_rows.rows_violation``).
+    ``rows`` (P4, None = ``QWEN4_PF_QSA_ROWS``): the rows path has no block mask, so no 12-bit block-id bound; it needs a 32-aligned chunk start (``qsa_rows.rows_violation``); ``sdpa_chunk`` None = the engine's (``engine_sdpa_chunk``).
     ``page_aligned`` (IDX, ``QWEN4_PAGED_IDX``; None = ``paged_idx.enabled()``): the paged index writes whole 128-token pages (``paged_fill_cache``), so a chunk must start on a page boundary.
     """
     if p0 + t > ctx - 1:
@@ -182,6 +187,7 @@ def chunk_violation(
             return why
         if topk % 16 or topk > block_rows:
             return f"topk_large_indices k {topk}: multiple of 16 and <= the row width {block_rows} required"
+        sdpa_chunk = engine_sdpa_chunk() if sdpa_chunk is None else sdpa_chunk
         tp = _ceil(t, sdpa_chunk) if t > sdpa_chunk else _ceil(t, TILE)
         sub = rows_sub_rows(tp, block_rows)
         if sub % TILE or sub < TILE:
@@ -461,7 +467,9 @@ class QsaPrefill:
         if (
             sparse_mode and self.rows
         ):  # P4: no composite tables at all; the index rows are built per sub-block from the top-k ids (``_rows_tables`` holds the request's tail / dense tables)
-            why = rw.rows_violation(p0, t, s.ctx)
+            why = rw.rows_violation(
+                p0, t, s.ctx, int(self.chain.kv_flat.shape[-2])
+            )  # the flat pool [1, 1, rows, kv_cols]: its page ids must be f32-exact
             if why:
                 raise ValueError(why)
             prep["rows"] = True
