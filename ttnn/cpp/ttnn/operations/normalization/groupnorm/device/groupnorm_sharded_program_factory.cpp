@@ -1580,7 +1580,7 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
             writer_run_args.runtime_array_arg_values["split_segments"][core] = seg_args;
             auto& compute_run_args = mcast_sender_core_ranges.contains(CoreRange(core)) ? compute_sender_run_args
                                                                                         : compute_receiver_run_args;
-            compute_run_args.runtime_array_arg_values["split_segments"][core] = std::move(seg_args);
+            compute_run_args.runtime_array_arg_values["split_segments"][core] = seg_args;
         }
 
         if (gamma.has_value()) {
