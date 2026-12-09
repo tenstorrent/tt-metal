@@ -272,6 +272,20 @@ def test_a_chunk_below_the_resume_page_of_a_hit_lane_is_refused_not_written():
     r.check()
 
 
+def test_a_page_mapped_by_two_lanes_is_refused_even_when_the_index_does_not_hold_it():
+    """The refcount clause of the guard on its own (a state the pool cannot reach today: every multiply-mapped page is held): defence in depth that a later change to ``hold`` cannot silently drop."""
+    r = Rig()
+    r.cache.begin(0, A, 0, len(A) + 64)
+    own = r.pages(0)[5]
+    assert not r.pool.held[own]
+    r.px.chunk_pages(0, 0, 5 * PAGE, 32)  # one owner: fine
+    r.pool.lane_refs[own] += 1  # a second mapper appears
+    with expect(ValueError, "shared with the prefix cache or another lane"):
+        r.px.chunk_pages(0, 0, 5 * PAGE, 32)
+    r.pool.lane_refs[own] -= 1
+    r.px.chunk_pages(0, 0, 5 * PAGE, 32)
+
+
 def test_a_cold_lane_may_write_its_pages_until_commit_and_a_released_lane_writes_scratch_only():
     r = Rig()
     h = r.cache.begin(0, A, 0, len(A) + 64)
