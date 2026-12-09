@@ -531,8 +531,8 @@ TEST_F(UncachedWorkloadLifetimeTest, HeldWorkloadDoesNotBlockOtherSubDevice) {
 }
 
 // Enqueuing an already-committed workload on the same sub-device as a gated uncached workload must not inject a
-// CQ-wide completion-event prefetch stall that blocks a signaler enqueued on another sub-device.
-TEST_F(UncachedWorkloadLifetimeTest, CommittedWorkloadBetweenGatedOpAndSignalerDoesNotDeadlock) {
+// CQ-wide completion-event prefetch stall that blocks subsequent commands on another sub-device.
+TEST_F(UncachedWorkloadLifetimeTest, CommittedWorkloadAfterGatedOpDoesNotStallOtherSubDevice) {
     if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
         GTEST_SKIP() << "Sub-device managers need fast dispatch";
     }
@@ -555,15 +555,19 @@ TEST_F(UncachedWorkloadLifetimeTest, CommittedWorkloadBetweenGatedOpAndSignalerD
     (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
     EXPECT_EQ(num_pending(), 1u);
 
-    // Re-enable caching and hit NoopFactory on SD0 (ProgramBinaryStatus::Committed). Because completion stamping only
-    // runs for InFlight binaries, this must not emit a CQ-wide prefetch stall ahead of the SD1 signaler below.
+    // Re-enable caching and hit NoopFactory on SD0 (ProgramBinaryStatus::Committed). Completion stamping only runs for
+    // InFlight binaries, so this must not emit a CQ-wide prefetch stall on dispatch_d ahead of SD1 commands below.
+    // (NoopFactory's go signal still waits on SD0 in dispatch_s, so another program on this same CQ cannot launch
+    // before SD0 finishes, whereas SD1 Finish/events travel only through prefetch and dispatch_d and must not stall.)
     mesh_device_->enable_program_cache();
     (void)ttnn::device_operation::launch<GatedOp<NoopFactory>>(Attrs{}, args);
 
     mesh_device_->set_sub_device_stall_group({{metal::SubDeviceId{1}}});
-    (void)ttnn::device_operation::launch<GatedOp<GateOpenerFactory>>(Attrs{.global_semaphores = {gate}}, args);
+    // Hangs if completion stamping emitted a CQ-wide prefetch stall for the Committed workload above.
     metal::distributed::Finish(mesh_device_->mesh_command_queue());
+    EXPECT_EQ(num_pending(), 1u) << "A finish of SD1 should not release the gated op on SD0";
 
+    open(gate);
     mesh_device_->reset_sub_device_stall_group();
     metal::distributed::Finish(mesh_device_->mesh_command_queue());
     EXPECT_EQ(values_at(owned_semaphore_address_), all(1));
