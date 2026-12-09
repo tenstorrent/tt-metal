@@ -184,6 +184,11 @@ def _module_name(key: str) -> str:
     return key.rsplit("/", 2)[-2] if key.count("/") >= 2 else key
 
 
+def is_fused_name(key: str) -> bool:
+    """Whether ``key``'s module name suggests a fused projection (``kv_linear``, ``qkv_proj``, ``gate_up_proj``)."""
+    return bool(_FUSION_HINT.search(_module_name(key)))
+
+
 def _lint_fusion(key: str, label: Label, declaration: dict, tensor: Any = None) -> None:
     """A TP-sharded weight that looks fused by name but declares no segments loads silently wrong across TP sizes.
 
@@ -196,7 +201,7 @@ def _lint_fusion(key: str, label: Label, declaration: dict, tensor: Any = None) 
     shards = int(np.prod([label.dist_shape[a] for a in axes])) if axes else 1
     if shards <= 1:
         return
-    if _FUSION_HINT.search(_module_name(key)):
+    if is_fused_name(key):
         warnings.warn(
             f"{key} is sharded on dim 2 across {shards} devices and its name suggests a fused projection, but it "
             f"declares no fused_segments; a checkpoint of it reshards correctly only between equal TP sizes",
@@ -244,7 +249,7 @@ def collect_model(model) -> list[LiveTensor]:
             live_keys,
             tp_split=tp_split(label, fsdp_axis_of(tensor), len(local_shape)),
         )
-        fused_name = bool(_FUSION_HINT.search(_module_name(key)))
+        fused_name = is_fused_name(key)
         live.append(LiveTensor(key, tensor, info, fused_name=fused_name))
     live.extend(_collect_buffers(model, _root_name(model, params)))
     return live
@@ -362,6 +367,24 @@ def _undescribed_split(transform: Transform, split: tuple[int, ...]) -> tuple[in
     """The TP split of a fused-looking weight that its layout does not describe: none when its transform reorders
     segments (a declared fusion), else the TP split itself."""
     return (1,) * len(split) if isinstance(transform, Segments) else tuple(split)
+
+
+def check_canonical_fusion(key: str, transform: Transform, split: tuple[int, ...], *, fused_name: bool) -> None:
+    """Refuse to convert an undeclared TP-sharded fused projection to or from canonical order.
+
+    A canonical array has segments in canonical order ([Q; K; V]), whereas a TP-sharded fused weight without
+    ``fused_segments`` has per-shard interleaved rows ([Q_0; K_0; V_0; Q_1; ...]) that ``Identity`` leaves in device
+    order. FSDP-only sharding has ``split`` of all ones and passes; a declared ``Segments`` transform has nothing
+    undescribed and passes."""
+    if not fused_name:
+        return
+    undescribed = _undescribed_split(transform, split)
+    if any(n > 1 for n in undescribed):
+        raise LayoutError(
+            f"{key}: its name suggests a fused projection with an undescribed TP split of {list(undescribed)} per "
+            f"dim; canonical conversion requires fused_segments where the layer is built (C++-bound modules cannot "
+            f"declare it yet: #65584)"
+        )
 
 
 def check_undeclared_fusion(live: LiveTensor, entry: Entry) -> None:
