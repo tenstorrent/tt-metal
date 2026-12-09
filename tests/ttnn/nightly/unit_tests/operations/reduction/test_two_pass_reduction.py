@@ -9,7 +9,7 @@ import torch
 import ttnn
 
 from tests.ttnn.utils_for_testing import assert_numeric_metrics
-from tt_py_test_utils_common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0
 from tests.ttnn.unit_tests.operations.reduce.test_reduction import enabled_program_cache
 
 
@@ -116,9 +116,13 @@ def test_std_w_streaming_output_padding_is_finite(device):
     assert torch.isfinite(padded_output).all()
 
 
-@pytest.mark.skipif(not is_blackhole(), reason="Width-sharded FP32 statistics are enabled on Blackhole")
-@pytest.mark.parametrize("shape", [(2, 1, 33, 8192), (1, 1, 640, 4096)])
-def test_fp32_width_shard_statistics(device, enabled_program_cache, shape):
+@pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
+@pytest.mark.parametrize("shards", [4, 8])
+def test_fp32_width_shard_statistics(device, enabled_program_cache, shards):
+    grid = device.compute_with_storage_grid_size()
+    # One row group beyond eight-way capacity forces the four-way path on either grid.
+    four_shard_tile_rows = grid.x * grid.y // 8 + 1
+    shape = (1, 1, 32 * four_shard_tile_rows, 4096) if shards == 4 else (2, 1, 33, 8192)
     generator = torch.Generator().manual_seed(69121)
     values = torch.randn(shape, generator=generator) + 65536
     values += (torch.arange(shape[-1]) // 512) * 0.25
@@ -266,7 +270,7 @@ def test_std_var_fp32_w_l1_replay_respects_occupied_l1(device, enabled_program_c
     # either full-row replay or an eight-way width shard and its gather buffers.
     memory_view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
     replay_bytes = torch_input.numel() * torch_input.element_size()
-    remaining_bytes_per_bank = replay_bytes // (8 if is_blackhole() else 2)
+    remaining_bytes_per_bank = replay_bytes // (8 if is_blackhole() or is_wormhole_b0() else 2)
     bf16_tile_bytes = 32 * 32 * 2
     free_bytes_per_bank = memory_view.largest_contiguous_bytes_free_per_bank
     if free_bytes_per_bank <= replay_bytes:
