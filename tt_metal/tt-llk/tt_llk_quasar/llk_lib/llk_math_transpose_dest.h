@@ -236,6 +236,7 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
     // preceding math instructions so their source-bank release has landed before SRCB_VLD tests it.
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH, p_stall::WAIT_SFPU, p_stall::SRCB_VLD);
 
+    // The four-row path is not run by CI yet: the Quasar jobs build the eight-row arch.
     if constexpr (ELTWISE_MATH_ROWS == 4)
     {
         if (transpose_dest_issue_from_risc)
