@@ -1,0 +1,6 @@
+read1536.sh bf16, 2026-12-08 22:43 EST, blx04, ffmpeg version 4.4.2-0ubuntu0.22.04.1 Co
+export: libx264 veryfast crf 17 bframes=0 mbtree=0 yuv420p 24 fps tagged bt709/smpte170m/tv, no sharpen: task 1419's line (bf16 and float32: from the lossless frames; O: the pipeline's own export)
+bf16 frames: /home/smarton/fasth3/data/t1536/ref-bf16-s42/frames
+float32 /home/smarton/fasth3/data/t1446/post-yyz2-c28u02-s42/ref-s42.mp4 sha256 3ac17548ab2546beb4a403708b07c6de314f185ea3ca9414608c176316f87633
+bf16 /home/smarton/fasth3/data/t1536/read/bf16-s42.mp4 sha256 e4b570654cbca83501b1fd341b89e259ea02903aff6ce57218d89d76d4410d68
+O /home/smarton/fasth3/data/t1517/out/flasho1517/flashO-ex4s-n107-f6-a-s42.mp4 sha256 8e0c0dc289cabc8fe51011a453b86adf476360172ae644cc8ca8fc15425aaa16

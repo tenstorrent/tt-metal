@@ -1,0 +1,18 @@
+ref-s42.mp4  tags range=tv space=smpte170m  still pixels 76%
+   mean Y / U / V: f0 123.9/112.8/125.9  f8 122.1/113.2/126.2  f24 121.3/113.3/126.2  f96 119.5/113.5/126.3
+   frame 0 vs start picture:  601 full: Y0 = 0.857*pic +15.0   709 full: Y0 = 0.847*pic +14.1   (picture mean 601 126.6, 709 129.2)
+   frame 8   vs frame 0 on still pixels: Y = 0.986*Y0 -0.4   (dark end -0.8 at Y0=30, bright end -3.5 at Y0=220)
+   frame 24  vs frame 0 on still pixels: Y = 0.985*Y0 -0.5   (dark end -1.0 at Y0=30, bright end -3.8 at Y0=220)
+   frame 96  vs frame 0 on still pixels: Y = 0.984*Y0 -0.5   (dark end -1.0 at Y0=30, bright end -4.0 at Y0=220)
+bf16-s42.mp4  tags range=tv space=smpte170m  still pixels 76%
+   mean Y / U / V: f0 123.9/112.8/125.9  f8 121.8/113.3/126.3  f24 121.1/113.4/126.3  f96 119.4/113.5/126.4
+   frame 0 vs start picture:  601 full: Y0 = 0.857*pic +15.0   709 full: Y0 = 0.847*pic +14.1   (picture mean 601 126.6, 709 129.2)
+   frame 8   vs frame 0 on still pixels: Y = 0.987*Y0 -0.7   (dark end -1.1 at Y0=30, bright end -3.5 at Y0=220)
+   frame 24  vs frame 0 on still pixels: Y = 0.984*Y0 -0.6   (dark end -1.1 at Y0=30, bright end -4.0 at Y0=220)
+   frame 96  vs frame 0 on still pixels: Y = 0.983*Y0 -0.4   (dark end -1.0 at Y0=30, bright end -4.2 at Y0=220)
+flashO-ex4s-n107-f6-a-s42.mp4  tags range=None space=None  still pixels 46%
+   mean Y / U / V: f0 124.0/112.7/125.8  f8 120.5/113.5/126.6  f24 120.1/113.8/126.6  f96 118.9/114.0/126.8
+   frame 0 vs start picture:  601 full: Y0 = 0.859*pic +15.0   709 full: Y0 = 0.849*pic +14.0   (picture mean 601 126.6, 709 129.2)
+   frame 8   vs frame 0 on still pixels: Y = 0.978*Y0 -1.5   (dark end -2.1 at Y0=30, bright end -6.4 at Y0=220)
+   frame 24  vs frame 0 on still pixels: Y = 0.975*Y0 -1.4   (dark end -2.1 at Y0=30, bright end -6.9 at Y0=220)
+   frame 96  vs frame 0 on still pixels: Y = 0.971*Y0 -0.7   (dark end -1.6 at Y0=30, bright end -7.2 at Y0=220)

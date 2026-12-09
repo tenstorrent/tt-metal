@@ -1,0 +1,2 @@
+bf16 {'frames': 107, 'mean_diff': 1.297, 'top_phase': 18, 'top_median_r': 6.034, 'top_over': '3/4', 'top_frames': [42, 66, 90], 'next_phase': 19, 'next_median_r': 3.336}
+O {'frames': 107, 'mean_diff': 1.867, 'top_phase': 18, 'top_median_r': 3.718, 'top_over': '4/4', 'top_frames': [18, 42, 66, 90], 'next_phase': 14, 'next_median_r': 2.985}

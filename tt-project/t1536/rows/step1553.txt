@@ -1,0 +1,2 @@
+bf16 frames 107 container raw I420 | pc median step 0.12 px; long at [] ratios [] gaps [] mod24 []; short at [] | tm median step 0.00 px; long at [] ratios [] gaps [] mod24 []; short at []
+O frames 107 container raw I420 | pc median step 0.24 px; long at [] ratios [] gaps [] mod24 []; short at [] | tm median step 0.00 px; long at [] ratios [] gaps [] mod24 []; short at []

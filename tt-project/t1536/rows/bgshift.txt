@@ -1,0 +1,6 @@
+BGSHIFT ref  text   track dx,dy at 48: -0.02,-0.02 72: -0.04,-0.01 96: -0.02,-0.03 106: -0.04,-0.01; largest 0.05 px at frame 87 | step mean 0.010 px, max 0.020 | flicker 0.6569, shift out 0.6630 (101% left)
+BGSHIFT ref  leaves track dx,dy at 48: -0.02,-0.00 72: -0.03,+0.01 96: -0.00,-0.00 106: -0.03,+0.01; largest 0.07 px at frame 102 | step mean 0.018 px, max 0.049 | flicker 0.4693, shift out 0.4859 (104% left)
+BGSHIFT bf16 text   track dx,dy at 48: -0.02,-0.02 72: -0.04,+0.00 96: -0.02,-0.03 106: -0.04,-0.01; largest 0.05 px at frame 104 | step mean 0.011 px, max 0.020 | flicker 0.6558, shift out 0.6621 (101% left)
+BGSHIFT bf16 leaves track dx,dy at 48: -0.02,-0.02 72: -0.03,+0.00 96: -0.00,-0.01 106: -0.03,+0.01; largest 0.06 px at frame 68 | step mean 0.019 px, max 0.050 | flicker 0.4706, shift out 0.4892 (104% left)
+BGSHIFT O    text   track dx,dy at 48: -2.52,-0.43 72: -0.50,-3.73 96: -4.59,-2.38 106: -5.07,-2.58; largest 6.64 px at frame 88 | step mean 0.276 px, max 0.844 | flicker 1.9734, shift out 0.8380 (42% left)
+BGSHIFT O    leaves track dx,dy at 48: -2.52,-1.66 72: -0.43,-3.45 96: -4.50,-2.02 106: -5.00,-2.56; largest 6.27 px at frame 88 | step mean 0.236 px, max 0.687 | flicker 1.2368, shift out 0.7044 (57% left)

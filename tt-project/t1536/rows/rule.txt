@@ -1,0 +1,6 @@
+RULE ref      text   sway 0.05 px at frame 87 (1: no) | 3.0 px or more for 0 frames in a row (2: no) | flicker 0.6569, shift out 0.6630 (3: no) | holds still (0.5 px or less)
+RULE ref      leaves sway 0.07 px at frame 102 (1: no) | 3.0 px or more for 0 frames in a row (2: no) | flicker 0.4693, shift out 0.4859 (3: no) | holds still (0.5 px or less)
+RULE bf16     text   sway 0.05 px at frame 104 (1: no) | 3.0 px or more for 0 frames in a row (2: no) | flicker 0.6558, shift out 0.6621 (3: no) | holds still (0.5 px or less)
+RULE bf16     leaves sway 0.06 px at frame 68 (1: no) | 3.0 px or more for 0 frames in a row (2: no) | flicker 0.4706, shift out 0.4892 (3: no) | holds still (0.5 px or less)
+RULE O        text   sway 6.64 px at frame 88 (1: yes) | 3.0 px or more for 37 frames in a row from frame 70 (2: yes) | flicker 1.9734, shift out 0.8380 (3: yes) | moves as a camera move (all three hold)
+RULE O        leaves sway 6.27 px at frame 88 (1: yes) | 3.0 px or more for 37 frames in a row from frame 70 (2: yes) | flicker 1.2368, shift out 0.7044 (3: yes) | moves as a camera move (all three hold)

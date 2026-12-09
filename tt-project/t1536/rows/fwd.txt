@@ -1,0 +1,7 @@
+FWD forward 1: input x 0.00 % | velocity v 4.15 % | audio va 2.57 %
+FWD forward 2: input x 0.10 % | velocity v 5.93 % | audio va 7.46 %
+FWD forward 3: input x 0.63 % | velocity v 6.07 % | audio va 16.24 %
+FWD forward 4: input x 3.03 % | velocity v 7.13 % | audio va 36.19 %
+FWD forward 5: input x 6.26 % | velocity v 8.96 % | audio va 39.18 %
+FWD forward 6: input x 7.87 % | velocity v 13.07 % | audio va 34.43 %
+FWD final video latents (1, 24, 32, 48, 84): 7.07 %

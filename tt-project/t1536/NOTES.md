@@ -2,6 +2,46 @@
 
 Order o569. CPU only, no device job, no timing. `no_push`: clips, rows and notes only.
 
+## State after run 5970 (2026-12-08 22:47 EST): DONE, answer (b). It replaces the sections below where they differ
+
+Answer: the authors' bf16 format does NOT move the camera on seed 42. It holds still like float32.
+
+| clip | sign text sway | leaves sway | frames in a row at 3.0 px or more | rule |
+| --- | --- | --- | --- | --- |
+| float32 CPU (task 1446, yyz2-c28u02) | 0.05 px (frame 87) | 0.07 px (frame 102) | 0 | holds still |
+| bf16 CPU (this task, yyz2-c31u02) | 0.05 px (frame 104) | 0.06 px (frame 68) | 0 | holds still |
+| device arm O (blx04 job 141, tree 10155687b2b4) | 6.64 px (frame 88) | 6.27 px (frame 88) | 37 from frame 70 | moves as a camera move |
+
+- Seen by eye too (RULE: a number counts only after videos and crops agree): `windows-text-small.jpg` and
+  `windows-leaves-small.jpg` (the rule's two windows at frames 24, 48, 72, 88, 106, with |f - f24| x4 under each row) are
+  near black for float32 and bf16 and show bright doubled edges for O; the stack and diff videos say the same.
+- The bf16 clip is a truly different run from float32, not a copy: velocity differs by 4.15 % at forward 1 rising to
+  13.07 % at forward 6, final video latents 7.07 % apart (`rows/fwd.txt`). It still holds the camera.
+- How bf16 was confirmed: `--transformer-dtype bfloat16` passed (bean/job1536.sh:85); run.log's "transformer dtype
+  torch.float32" is only the first parameter, which sits in a module the authors' class keeps in fp32
+  (`_keep_in_fp32_modules`, transformer.py:129-130); the process held 29.4 GB (float32 reference 57.8 GB).
+  `dtype1536.py` (are kept outputs bf16-exact?) decides nothing: 0.0 % exact in both runs.
+- First frames (do not change the answer): bf16 as sharp as float32 (sharp_mean 74.7 against 75.0, 0.996), flicker on
+  still pixels 0.602 against 0.656, luma against the start picture -1.0 at frame 1 to -5.3 at frame 96 (float32 -0.4 to
+  -5.1; device O -1.4 to -6.0). Defect to name: both CPU clips darken slowly by about 4.5 grey levels over the clip,
+  the same in float32 and bf16; the device darkens a little more and earlier.
+- Task 1553's checkers: step1553 says "motion too small to tell" for both (median step bf16 0.12 px, O 0.24 px a
+  frame, no long or short step) = pan step not known. fold1553: the frame difference rises once every 24 frames in
+  both (phase 18; bf16 frames 42, 66, 90; O frames 18, 42, 66, 90), and in the float32 clip as well.
+- Not known: one sample of the authors' format (forward 1 made on blx04 with 8 threads by task 1517, forwards 2-6 on
+  yyz2-c31u02 with 16 threads; bf16 rounding differs with both). Seeds 44 and 43 were not rendered in bf16. Whether a
+  pan step exists (motion too small). Which block of the device's forward 0 carries the fixed error.
+- Next step, named and NOT started: the per-block read of forward 0, device against CPU (task 1517 found about 9 %
+  shared error at forward 0 on every device arm).
+- Files: clip `/home/smarton/fasth3/data/t1536/ref-bf16-s42/` (bf16-s42.mp4 sha256 e4b570654cbca835... in read/);
+  read outputs `/home/smarton/fasth3/data/t1536/read/` (FILES.txt lists them); pair video
+  `/home/smarton/fasth3/data/t1536/read/pair-bf16-left-device-O-right.mp4`; rows copied to `rows/` here.
+  No folder under /home/smarton/fasth3/private/flash/ was made: answer (a) alone asks for it.
+- Clean-up done: `/mnt/raid/smarton/fasth3-t1536` removed from yyz2-c31u02 (39 GB; checked gone, no process of ours
+  left; Quad's tray-test processes untouched), machine change #8342 closed. Render ended 22:38 EST 12-08.
+- Scripts added this run: `fwd1536.py`, `windows1536.py`, `dtype1536.py`.
+
+
 ## State after run 5922 (2026-12-08 21:00 EST): READ THIS FIRST, it replaces the sections below where they differ
 
 - blx04 restarted at 20:43 EST 12-08 and ended the chain of run 5891. The render on yyz2-c31u02 was not touched by it:
