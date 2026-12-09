@@ -42,6 +42,8 @@ if [ ! -e $R/$CELL.wide.small ]; then
   [ $ok = 1 ] || { say "small files not all here"; echo "WIDE1644 DONE rc=1"; exit 1; }
   touch $R/$CELL.wide.small; say "small files here"
 fi
+# WIDE1644_QUICK=0: stop after the fetch (the quick read then runs as a step of its own, which waits for blx04 to be free).
+if [ "${WIDE1644_QUICK:-1}" != 1 ]; then say "quick read left out (WIDE1644_QUICK=0)"; echo "WIDE1644 DONE rc=0"; exit 0; fi
 $P/harness/bin/fasth3-cpu $PY -I $D/quick1644.py $CELL mp4 $Q 44,42,43,45,46,47,48,49,50 > $Q/quick.log 2>&1; rc=$?
 say "quick read rc $rc ($Q/QUICK.txt)"
 echo "WIDE1644 DONE rc=$rc"
