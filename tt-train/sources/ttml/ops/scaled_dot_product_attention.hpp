@@ -14,13 +14,19 @@ namespace ttml::ops {
 // shape (B, H, S, Dv) and receives its own gradient in backward. To save memory, when the gate requires grad
 // backward overwrites the output's value with grad_gate: don't read it after backward, and don't run backward
 // twice over a retained graph (it throws).
+// high_precision: a mode for very large attention scores (raw scores ~1e4 in a peaked softmax, where the default
+// kernels' TF32 operand reads and fast exp skew the gradients). The forward forms score - max in FP32 with the accurate
+// exp and at most 2 key tiles per K/V step, and without a gate writes the output in FP32 for the backward; the backward
+// reads lse, u and dP - u at full FP32 and corrects each row of dS to sum to zero. Costs step time, L1 and, without a
+// gate, an FP32 copy of the output.
 autograd::TensorPtr scaled_dot_product_attention(
     const autograd::TensorPtr& query,
     const autograd::TensorPtr& key,
     const autograd::TensorPtr& value,
     const std::optional<autograd::TensorPtr>& mask = std::nullopt,
     float dropout_probability = 0.0F,
-    const std::optional<autograd::TensorPtr>& gate = std::nullopt);
+    const std::optional<autograd::TensorPtr>& gate = std::nullopt,
+    bool high_precision = false);
 
 // Composite implementation using individual TTNN ops (fallback)
 // Requires a mask: unlike the fused op it does not generate a causal one, and attending to every key would

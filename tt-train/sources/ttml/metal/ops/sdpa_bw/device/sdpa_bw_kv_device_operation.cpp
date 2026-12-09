@@ -268,11 +268,15 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation::tensor_return_
     const float dropout_probability,
     const ttml::metal::ops::sdpa_bw::device::kv::SDPABackwardKVOutputs& outputs,
     const std::optional<ttnn::Tensor>& preallocated_grad_key,
-    const std::optional<ttnn::Tensor>& preallocated_grad_value) {
+    const std::optional<ttnn::Tensor>& preallocated_grad_value,
+    const bool high_precision) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
-        .mask_type = mask_type, .dropout_probability = dropout_probability, .outputs = outputs};
+        .mask_type = mask_type,
+        .dropout_probability = dropout_probability,
+        .outputs = outputs,
+        .high_precision = high_precision};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,

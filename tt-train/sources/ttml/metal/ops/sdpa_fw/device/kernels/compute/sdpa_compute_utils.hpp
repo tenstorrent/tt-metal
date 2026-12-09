@@ -158,17 +158,62 @@ void update_cur_row_max_value(
 // Apply exp(scale * (score - max)) in place on Sk_chunk_t attention-weight tiles, and produce
 // the per-row partial chunk sum (sum over the Sk_chunk_t tiles) into cb_cur_exp_sum.
 //
+// Default: score - max is an FPU column-broadcast subtract (operands read at TF32) followed by the fast scaled exp.
+//
+// SDPA_HIGH_PRECISION (large attention scores): score - max runs on the SFPU in FP32: the scores' FP32 copy
+// (cb_exact_scores, UnpackToDestFp32, packed alongside cb_attention_weights) is copied to DST at full FP32 and the row
+// max is column-broadcast into one more DST slot. cb_attention_weights keeps the default unpack mode because FPU ops
+// (the row-max reduce, the P @ V matmul) read it; the exp tiles overwrite it. The backward recomputes P = exp(scale *
+// score - lse) from FP32 scores, so the lse stored here must come from FP32 scores too: an FPU sub_tiles_bcast_cols
+// reads its operands at TF32 precision, which for scores of magnitude ~3e4 is off by up to ~16 (x scale), and then the
+// backward's P no longer sums to one and its gradients blow up.
+//
 // For Sk_chunk_t > 1 the chunk sum is built directly in L1 via the packer's L1-accumulate path:
 // the first exp tile overwrites cb_cur_exp_sum[0], subsequent tiles add to it. This avoids an
 // extra DST cycle (and an extra row-reduce CB) just to fold the per-tile partial sums together.
 //
-// DST budget: Sk_chunk_t registers are held live across sub_tiles_bcast_cols + exp_tile +
-// (two) pack passes. With fp32_dest_acc_en=true the DST has 4 tiles, so Sk_chunk_t <= 4.
+// DST budget: Sk_chunk_t score registers are held live across the pass (plus the broadcast max with
+// SDPA_HIGH_PRECISION). With fp32_dest_acc_en=true the DST has 4 tiles, so Sk_chunk_t <= 4 by default and <= 3 with
+// SDPA_HIGH_PRECISION (pick_sk_chunk_t caps it at 2 there).
 template <uint32_t scaler_fp32, uint32_t scaler_bf16, uint32_t Sk_chunk_t = 1U>
-void apply_exp_inplace_and_find_exp_sum(uint32_t cb_attention_weights, uint32_t cb_cur_max, uint32_t cb_cur_exp_sum) {
+void apply_exp_inplace_and_find_exp_sum(
+    uint32_t cb_attention_weights, uint32_t cb_exact_scores, uint32_t cb_cur_max, uint32_t cb_cur_exp_sum) {
     cb_wait_front(cb_attention_weights, Sk_chunk_t);
     cb_wait_front(cb_cur_max, onetile);
+#ifdef SDPA_HIGH_PRECISION
+    static_assert(Sk_chunk_t + 1U <= 4U, "Sk_chunk_t score tiles plus the broadcast max must fit the FP32 DST");
+    constexpr uint32_t max_reg = Sk_chunk_t;
+    cb_wait_front(cb_exact_scores, Sk_chunk_t);
 
+    reconfig_data_format(cb_exact_scores, cb_cur_max);
+    copy_init(cb_exact_scores);
+
+    tile_regs_acquire();
+    for (uint32_t n = 0; n < Sk_chunk_t; ++n) {
+        copy_tile(cb_exact_scores, /* tile_idx */ n, /* dst_reg_idx */ n);
+    }
+    // Lightweight MOP reinit for unary_bcast<COL> (B2D path), safe inside the acquire block.
+    UNPACK((llk_unpack_A_init<BroadcastType::COL, false, EltwiseBinaryReuseDestType::NONE, false>(
+        false, false, cb_cur_max)));
+    MATH((llk_math_eltwise_unary_datacopy_init<ckernel::DataCopyType::B2D, DST_ACCUM_MODE, BroadcastType::COL>(
+        cb_cur_max)));
+    unary_bcast<BroadcastType::COL>(cb_cur_max, /* tile_idx */ 0, max_reg);
+
+    // exp(scale * (score - max)) after the FP32 subtraction, with the accurate FP32 exp: the backward recomputes P as
+    // exp(scale * score - lse) with the same exp on different arguments, and the fast bf16 exp's argument-dependent
+    // error (~0.2%) then makes P_bw differ from the forward's P (which O, and so u, comes from). Where the softmax is
+    // peaked and the scores large, the resulting nonzero row sums of dS = P (dP - u) dominate dQ.
+    for (uint32_t n = 0; n < Sk_chunk_t; ++n) {
+        sub_binary_tile_init();
+        sub_binary_tile(n, max_reg, n);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(n, scaler_fp32);
+        exp_tile_init</* approx */ false>();
+        exp_tile</* approx */ false>(n);
+    }
+    tile_regs_commit();
+    cb_pop_front(cb_exact_scores, Sk_chunk_t);
+#else
     reconfig_data_format(cb_attention_weights, cb_cur_max);
     sub_bcast_cols_init(cb_attention_weights, cb_cur_max);
 
@@ -181,6 +226,7 @@ void apply_exp_inplace_and_find_exp_sum(uint32_t cb_attention_weights, uint32_t 
         sdpa_exp_tile_scaled<scaler_fp32, scaler_bf16>(n);
     }
     tile_regs_commit();
+#endif
 
     // In-place overwrite of cb_attention_weights. The CB is sized exactly Sk_chunk_t (no
     // double-buffering), so pop+reserve aliases to the same physical L1 slots.

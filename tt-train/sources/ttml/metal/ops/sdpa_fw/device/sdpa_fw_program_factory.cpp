@@ -65,6 +65,10 @@ constexpr auto kOutputCbIndex = tt::CBIndex::c_15;
 constexpr auto kGateCbIndex = tt::CBIndex::c_16;
 // Default-mode copy of the row's exp sum: the sum CBs are UnpackToDestFp32, which the row-reduce matmul cannot read.
 constexpr auto kSumReduceCbIndex = tt::CBIndex::c_18;
+// High-precision mode only: a second FP32 copy of the masked QK^T scores, UnpackToDestFp32, which
+// apply_exp_inplace_and_find_exp_sum copies into DST at full FP32 for the score - max subtraction. cb_attention_weights
+// itself must stay in the default unpack mode, since the FPU row-max reduce and the P @ V matmul read it.
+constexpr auto kExactScoresCbIndex = tt::CBIndex::c_17;
 
 constexpr uint32_t kNumScalerTiles = 1U;
 constexpr uint32_t kNumCausalMaskTiles = 2U;  // [0] = causal-diag pattern (0 kept / -1e9 masked),
@@ -80,6 +84,7 @@ const std::string kCausalMaskDefKey = "CAUSAL_MASK";
 const std::string kBalancedParallelismDefKey = "BALANCED_PARALLELISM";
 
 const std::string kHasGateDefKey = "HAS_GATE";
+const std::string kHighPrecisionDefKey = "SDPA_HIGH_PRECISION";
 
 // Pick the multi-tile K/V chunk size. Returns the number of K tiles processed per inner-loop
 // iteration of the compute kernel.
@@ -88,16 +93,18 @@ const std::string kHasGateDefKey = "HAS_GATE";
 //   1. Must divide Ht (so the diagonal of the causal mask falls cleanly within a chunk,
 //      and so the reader never reads past the end of the sequence).
 //   2. Must fit DST under fp32_dest_acc_en=true (DST has 4 tiles): the chunked softmax
-//      holds Sk_chunk_t exp tiles live across one tile_regs cycle, so we cap at 4.
+//      holds Sk_chunk_t exp tiles live across one tile_regs cycle, so at most 4. In high-precision
+//      mode the broadcast row max takes one more DST tile (apply_exp_inplace_and_find_exp_sum), so
+//      at most 3; as a power of two, 2.
 //   3. Larger chunks amortize softmax / correction overhead more, but consume L1
 //      proportionally for cb_key, cb_value, and cb_attention_weights.
 //
-// We pick the largest power-of-2 in {1, 2, 4} that divides Ht. Bumping past 4 would require
+// We pick the largest power-of-2 up to that cap that divides Ht. Bumping past 4 would require
 // either fp32_dest_acc_en=false (loses precision) or splitting the exp pass into multiple
 // DST cycles.
-uint32_t pick_sk_chunk_t(uint32_t Ht) {
-    constexpr uint32_t kMaxSkChunkT = 4U;
-    for (uint32_t c = kMaxSkChunkT; c > 1U; c /= 2U) {
+uint32_t pick_sk_chunk_t(uint32_t Ht, bool high_precision) {
+    const uint32_t max_sk_chunk_t = high_precision ? 2U : 4U;
+    for (uint32_t c = max_sk_chunk_t; c > 1U; c /= 2U) {
         if (Ht % c == 0U) {
             return c;
         }
@@ -341,7 +348,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
 
     // Multi-tile K/V chunking factor. Compute kernel processes Sk_chunk_t K and V tiles per
     // inner-loop iteration; reader pre-stages chunk-sized K/V blocks in L1.
-    const uint32_t Sk_chunk_t = pick_sk_chunk_t(St);
+    const uint32_t Sk_chunk_t = pick_sk_chunk_t(St, args.high_precision);
     TT_FATAL(Sk_chunk_t > 0U && (St % Sk_chunk_t == 0U), "Sk_chunk_t={} must be > 0 and divide St={}", Sk_chunk_t, St);
 
     const auto data_format = input_data_format;
@@ -407,6 +414,10 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     // through this CB for the softmax critical path (~20 ms regression).
     desc.cbs.push_back(make_cb_descriptor(
         all_cores, kAttentionWeightsCbIndex, precise_data_format, float32_single_tile_size_bytes, Sk_chunk_t));
+    if (args.high_precision) {
+        desc.cbs.push_back(make_cb_descriptor(
+            all_cores, kExactScoresCbIndex, precise_data_format, float32_single_tile_size_bytes, Sk_chunk_t));
+    }
 
     desc.cbs.push_back(make_cb_descriptor(
         all_cores, kPrevMaxValueCbIndex, data_format, bfloat16_single_tile_size_bytes, kMaxValueHolderTiles));
@@ -433,8 +444,10 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     desc.cbs.push_back(
         make_cb_descriptor(all_cores, kCurMmOutCbIndex, precise_data_format, float32_single_tile_size_bytes, vWt));
 
+    // The output CB takes the output tensor's format: bf16 normally, FP32 in high-precision mode without a gate.
+    const auto output_data_format = datatype_to_dataformat_converter(output.front().dtype());
     desc.cbs.push_back(
-        make_cb_descriptor(all_cores, kOutputCbIndex, data_format, bfloat16_single_tile_size_bytes, vWt));
+        make_cb_descriptor(all_cores, kOutputCbIndex, output_data_format, tt::tile_size(output_data_format), vWt));
 
     // -------------------------------------------------------------------------
     // 3) Create reader/writer kernels
@@ -513,6 +526,10 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         defines[kHasGateDefKey] = "1";
     }
 
+    if (args.high_precision) {
+        defines[kHighPrecisionDefKey] = "1";
+    }
+
     // Add balanced parallelism define if using that mode
     if (use_balanced_parallelism) {
         defines[kBalancedParallelismDefKey] = "1";
@@ -559,13 +576,17 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     // UnpackToDestFp32 for mm_out accum buffers and broadcast scratch:
     // copy_tile from these CBs bypasses SrcA and DMAs directly to DST at full FP32.
     // Only SFPU operations (mul_binary_tile, etc.) may be used on data loaded this way.
-    auto create_unpack_to_dest_mode = []() {
+    auto create_unpack_to_dest_mode = [high_precision = args.high_precision]() {
         std::vector<tt::tt_metal::UnpackToDestMode> mode(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         mode[kPrevMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         mode[kCurMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         // The running exp sum, so it is rescaled and read back as exactly as the output accumulator.
         mode[kPrevSumExpCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         mode[kCurSumExpCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        if (high_precision) {
+            // The scores' FP32 copy: apply_exp_inplace_and_find_exp_sum subtracts the row max from them in FP32.
+            mode[kExactScoresCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        }
         return mode;
     };
 
