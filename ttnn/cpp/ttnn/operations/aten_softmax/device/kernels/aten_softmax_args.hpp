@@ -74,6 +74,20 @@ constexpr uint32_t EXCHANGE_CB_IDS[exchange_cb::COUNT] = {
     cb::GLOBAL_NORM,
     cb::STATS_LANDING,
     cb::STATS_STAGE};
+// The list above is positional: each exchange_cb slot must hold the CB of the same name.
+static_assert(
+    EXCHANGE_CB_IDS[exchange_cb::LANE_MAX] == cb::LANE_MAX && EXCHANGE_CB_IDS[exchange_cb::LANE_SUM] == cb::LANE_SUM &&
+        EXCHANGE_CB_IDS[exchange_cb::STATS_LOCAL] == cb::STATS_LOCAL &&
+        EXCHANGE_CB_IDS[exchange_cb::GATHER_MAX] == cb::GATHER_MAX &&
+        EXCHANGE_CB_IDS[exchange_cb::GATHER_SUM] == cb::GATHER_SUM &&
+        EXCHANGE_CB_IDS[exchange_cb::COMBINE_MAX] == cb::COMBINE_MAX &&
+        EXCHANGE_CB_IDS[exchange_cb::COMBINE_TERMS] == cb::COMBINE_TERMS &&
+        EXCHANGE_CB_IDS[exchange_cb::STATS_GLOBAL_OUT] == cb::STATS_GLOBAL_OUT &&
+        EXCHANGE_CB_IDS[exchange_cb::GLOBAL_MAX] == cb::GLOBAL_MAX &&
+        EXCHANGE_CB_IDS[exchange_cb::GLOBAL_NORM] == cb::GLOBAL_NORM &&
+        EXCHANGE_CB_IDS[exchange_cb::STATS_LANDING] == cb::STATS_LANDING &&
+        EXCHANGE_CB_IDS[exchange_cb::STATS_STAGE] == cb::STATS_STAGE,
+    "aten_softmax: EXCHANGE_CB_IDS is out of exchange_cb order");
 constexpr uint32_t NUM_EXCHANGE_CBS = sizeof(EXCHANGE_CB_IDS) / sizeof(EXCHANGE_CB_IDS[0]);
 
 // Mode ids (compute CT mode_id, compared against the MODE table the host passes).
@@ -307,5 +321,19 @@ enum : uint32_t {
 namespace compute_col_rt {
 enum : uint32_t { CORE_LINES, UNUSED_0, UNUSED_1, COUNT };
 }  // namespace compute_col_rt
+
+// The kernels read a core's first unit and unit count through the row layout's names in every regime, so the
+// column layouts keep those two slots at the same positions.
+static_assert(
+    static_cast<uint32_t>(reader_rt::START_TILE_ROW) == static_cast<uint32_t>(reader_col_rt::START_LINE) &&
+        static_cast<uint32_t>(reader_rt::CORE_TILE_ROWS) == static_cast<uint32_t>(reader_col_rt::CORE_LINES),
+    "aten_softmax: reader_rt and reader_col_rt disagree on the start / count slots");
+static_assert(
+    static_cast<uint32_t>(writer_rt::START_TILE_ROW) == static_cast<uint32_t>(writer_col_rt::START_LINE) &&
+        static_cast<uint32_t>(writer_rt::CORE_TILE_ROWS) == static_cast<uint32_t>(writer_col_rt::CORE_LINES),
+    "aten_softmax: writer_rt and writer_col_rt disagree on the start / count slots");
+static_assert(
+    static_cast<uint32_t>(compute_rt::CORE_TILE_ROWS) == static_cast<uint32_t>(compute_col_rt::CORE_LINES),
+    "aten_softmax: compute_rt and compute_col_rt disagree on the count slot");
 
 }  // namespace aten_softmax
