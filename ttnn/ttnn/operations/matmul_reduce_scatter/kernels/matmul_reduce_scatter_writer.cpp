@@ -160,12 +160,22 @@ void kernel_main() {
 }
 
 #else  // final
+// Perf 1: the final's arrival reads (DRAM scratch -> cb_arr_a / cb_arr_b) run here on BRISC / NoC1,
+// a group of up to ABATCH packets ahead of the compute, instead of on the reader (NCRISC / NoC0) beside the own-tile
+// gather. Ablation evidence: the final is reader-bound and the arrival DRAM reads are its extra cost.
 void kernel_main() {
+    constexpr uint32_t cb_arr_a = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_arr_b = get_compile_time_arg_val(2);
     constexpr uint32_t cb_send = get_compile_time_arg_val(3);
     constexpr uint32_t PK = get_compile_time_arg_val(4);
     constexpr uint32_t L = get_compile_time_arg_val(5);
+    constexpr uint32_t E = get_compile_time_arg_val(6);
+    constexpr uint32_t NB = get_compile_time_arg_val(7);
+    constexpr uint32_t ABATCH = get_compile_time_arg_val(8);  // the CBs hold 2 x ABATCH packets
     constexpr auto o_args = TensorAccessorArgs<16>();
+    constexpr auto s_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
     constexpr uint32_t TB = mrs::TB;
+    constexpr uint32_t cb_arr[2] = {cb_arr_a, cb_arr_b};
 
     const uint32_t n_items = get_arg_val<uint32_t>(0);
     if (n_items == 0) {
@@ -176,16 +186,68 @@ void kernel_main() {
     const uint32_t coff = get_arg_val<uint32_t>(3);
     const uint32_t out_cols = get_arg_val<uint32_t>(4);
     const uint32_t link = get_arg_val<uint32_t>(5);
+    const uint32_t s_addr = get_arg_val<uint32_t>(6);
+    const uint32_t base[2] = {get_arg_val<uint32_t>(7), get_arg_val<uint32_t>(8)};
+    const uint32_t arr_mask = get_arg_val<uint32_t>(9) & 3;
+    const uint32_t sem_arr[2] = {get_arg_val<uint32_t>(10), get_arg_val<uint32_t>(11)};
+    constexpr uint32_t ITEMS = 12;
     const auto O = TensorAccessor(o_args, o_addr, TB);
+    const auto S = TensorAccessor(s_args, s_addr, TB);
     mrs::LaneGeo lanes[mrs::MAX_LANES];
     mrs::parse_lanes(lanes);
     MaybeDeviceZoneScope("final-write");
 
+    uint32_t slot_ctr[2] = {0, 0}, incs[2] = {0, 0}, pkts = 0;
     for (uint32_t it = 0; it < n_items; ++it) {
-        const uint32_t w0 = get_arg_val<uint32_t>(6 + 2 * it);
-        const uint32_t n = get_arg_val<uint32_t>(7 + 2 * it);
+        const uint32_t w0 = get_arg_val<uint32_t>(ITEMS + 2 * it);
+        const uint32_t n = get_arg_val<uint32_t>(ITEMS + 2 * it + 1);
         const mrs::LaneGeo& g = lanes[w0 & 1];
         const mrs::Piece p = g.piece((w0 >> 1) & 0x7FF);
+        const uint32_t npk = (n + PK - 1) / PK;
+        uint32_t next_issue = 0, pushed = 0, pending = 0;
+        // issue the next group of arrival packets (aligned to ABATCH in the CBs, so a reservation never wraps)
+        auto issue_group = [&]() {
+            if (arr_mask == 0 || next_issue >= npk) {
+                return;
+            }
+            uint32_t bs = ABATCH - pkts % ABATCH;
+            bs = (npk - next_issue) < bs ? (npk - next_issue) : bs;
+            for (uint32_t st = 0; st < 2; ++st) {
+                if (!((arr_mask >> st) & 1)) {
+                    continue;
+                }
+                cb_reserve_back(cb_arr[st], bs * PK);
+                const uint32_t wp = get_write_ptr(cb_arr[st]);
+                for (uint32_t q = 0; q < bs; ++q) {
+                    const uint32_t jj = next_issue + q;
+                    const uint32_t t = (n - jj * PK) < PK ? (n - jj * PK) : PK;
+                    noc_semaphore_wait_min(
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_arr[st]), incs[st] + (jj + 1 + E - 1) / E);
+                    const uint32_t page = mrs::slot_page(base[st] + slot_ctr[st], PK, NB);
+                    noc_async_read(S.get_noc_addr(page), wp + q * PK * TB, t * TB);
+                    slot_ctr[st]++;
+                }
+            }
+            next_issue += bs;
+            pkts += bs;
+            pending = bs;
+        };
+        auto push_pending = [&]() {
+            if (pending == 0) {
+                return;
+            }
+            noc_async_read_barrier();
+            for (uint32_t st = 0; st < 2; ++st) {
+                if ((arr_mask >> st) & 1) {
+                    cb_push_back(cb_arr[st], pending * PK);
+                }
+            }
+            pushed += pending;
+            pending = 0;
+        };
+        issue_group();
+        push_pending();
+        issue_group();
         uint32_t pos = 0, rp = 0;
         mrs::walk_share(
             g,
@@ -199,6 +261,10 @@ void kernel_main() {
                 for (uint32_t b = 0; b < wv; ++b) {
                     const uint32_t in_pkt = pos % PK;
                     if (in_pkt == 0) {
+                        if (arr_mask != 0 && pos / PK >= pushed) {
+                            push_pending();
+                            issue_group();
+                        }
                         cb_wait_front(cb_send, PK);
                         rp = get_read_ptr(cb_send);
                     }
@@ -212,6 +278,18 @@ void kernel_main() {
             },
             [&](uint32_t, uint32_t) {});
         noc_async_write_barrier();
+        for (uint32_t st = 0; st < 2; ++st) {
+            if ((arr_mask >> st) & 1) {
+                incs[st] += (npk + E - 1) / E;
+            }
+        }
     }
+    // re-arm the arrival counters (global semaphores): every increment this call has been waited for
+    for (uint32_t st = 0; st < 2; ++st) {
+        if (incs[st] > 0) {
+            noc_semaphore_inc(get_noc_addr(sem_arr[st]), 0u - incs[st]);
+        }
+    }
+    noc_async_atomic_barrier();
 }
 #endif

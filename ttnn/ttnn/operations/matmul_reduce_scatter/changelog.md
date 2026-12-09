@@ -47,3 +47,35 @@ after the last matmul piece.
    G-1 blocks; order / chunking of the line ends. Headroom up to ~25 % on the 5 Linear cases.
 4. **Port placement under the Ethernet cores** (fabric rule 6) — ports sit in the last column today. Small (< 5 %)
    unless the links bind (DFlash).
+
+## Perf 1
+
+**Reference** (op unchanged since the Stage 3 breakdown; `perf_measure.py`, 5 experiments, fastest chip, us; full
+table in `## Phase 0` "Measured"): DS-V3 o_proj 242.0, DFlash fc Ring 256.0, GLM q_a rows 77.5, MiMo o_proj 181.1,
+K3 o_proj Linear 309.0, GLM FFN packed4 700.3.
+**Breakdown** (`generated/solo_perf/breakdown_stage3.txt`): matmul phase (reader + matmul) ends ~205-217 us (o_proj),
+~218-244 (DFlash), ~51-85 (q_a rows), ~138-155 (MiMo); worker tail 25-40 us after it. Ranked: (1) matmul reader
+(reader-bound where P is small: DFlash 214 us phase vs ~64 us of math), (2) worker tail, (3) Line schedule.
+**Portfolio** (3 ideas, each a perf-part-optimizer in `perf_experiments/<slug>/`, measured with eval.ccl_perf, 5
+experiments, fastest chip, base and variant back to back in one session):
+
+| Idea | Kind | Verdict | Before -> after (us) | Domain |
+|------|------|---------|----------------------|--------|
+| `mm_reader_split`: W DRAM read + multicast on the matmul writer RISC (BRISC, NoC1) | local (matmul reader) | **loss** | o_proj 241.8 -> 363.3 (+50%); DFlash 256.0 -> 255.6 (flat); MiMo 181.2 -> 189.1; q_a rows 77.4 -> 74.8; Linear -2 205.6 -> 223.8 | the writer then sits in W barriers / multicast handshakes and stops publishing pieces; not graduated |
+| `worker_tail`: the final's arrival DRAM reads moved from its reader (NCRISC, beside the own-tile gather) to its writer (BRISC, NoC1), one batch ahead | OVERLAP (post-exchange chain) | **win** | o_proj 242.4 -> 230.7; MiMo 181.3 -> 174.0; GLM FFN 218.7 -> 206.6; K3 o_proj Linear 310.4 -> 296.2; q_a rows 77.6 -> 73.9; DSpark 404.5 -> 390.3 | everywhere (Ring, Linear, both dims); ablations: no output writes / no add = unchanged, no arrival reads = 15 -> 9-10 us per final item |
+| `line_schedule`: Line pieces ordered by a per-piece lock-step simulation that alternates East / West port pieces (own block when no port piece is ready) | OVERLAP + TRANSPORT (line) | **win** | K3 o_proj 308.4 -> 276.2; DSpark 400.3 -> 334.9; K3 q_a 102.5 -> 93.3; KDA 329.4 -> 299.6; K3 FFN flat | every Line case; Ring untouched; deadlock-free by step induction; host check that each receiver stream matches its sender's order |
+
+**Graduated**: `worker_tail` and `line_schedule` (independent: final writer/reader vs host schedule), each as the one
+path (the old final-reader arrival path and the depth-sorted line order are gone).
+
+**Whole op after Perf 1** (perf_measure.py, 18 cases, 5 experiments, fastest chip, us; before -> after):
+DS-V3 o_proj 242.0 -> 230.8, GLM o_proj 232.0 -> 219.9, K3.1 o_proj 219.3 -> 208.9, K3 o_proj (L) 309.0 -> 264.7,
+KDA o_proj (L) 329.9 -> 286.8, q_a -1 Ring 87.8 -> 87.7 (flat), q_a -1 (L) 102.5 -> 92.3, GLM q_a rows 77.5 -> 73.7,
+K3.1 q_a rows 69.0 -> 66.5, K3 FFN (L) 541.4 -> 515.3, K3 FFN packed4 (L) 2905.5 -> 2809.4, GLM FFN 219.5 -> 207.6,
+packed2 412.2 -> 385.9, packed4 700.3 -> 650.0, DFlash fc 256.0 -> 247.4, DSpark fc (L) 400.3 -> 323.3,
+MiMo o_proj 181.1 -> 173.9, MiMo MLP down 241.0 -> 236.4. No case regressed.
+**Guard**: golden 85/85 (`generated/solo_golden/matmul_reduce_scatter/perf1`), acceptance 15/15.
+**Calculator**: the graduated levers are a RISC re-assignment and a schedule order (not modelled by estimate.py /
+opgraph.py); no dm_estimates entry.
+
+### Helper bypasses — none

@@ -1,0 +1,76 @@
+--- op_base/kernels/matmul_reduce_scatter_reader.cpp	2026-12-09 13:29:11.512283000 +0000
++++ op_split/kernels/matmul_reduce_scatter_reader.cpp	2026-12-09 13:29:33.089337000 +0000
+@@ -40,17 +40,14 @@
+     constexpr auto w_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
+     constexpr auto mc_a =
+         McastArgs<get_named_compile_time_arg_val("a_ct_offset"), get_named_compile_time_arg_val("a_rt_offset")>();
+-    constexpr auto mc_w =
+-        McastArgs<get_named_compile_time_arg_val("w_ct_offset"), get_named_compile_time_arg_val("w_rt_offset")>();
+
+     const uint32_t a_addr = get_arg_val<uint32_t>(0);
+-    const uint32_t w_addr = get_arg_val<uint32_t>(1);
++    [[maybe_unused]] const uint32_t w_addr = get_arg_val<uint32_t>(1);
+     const uint32_t gi = get_arg_val<uint32_t>(2);
+-    const uint32_t gj = get_arg_val<uint32_t>(3);
++    [[maybe_unused]] const uint32_t gj = get_arg_val<uint32_t>(3);
+     const uint32_t npieces = get_common_arg_val<uint32_t>(0);
+
+     const auto A = TensorAccessor(a_args, a_addr, ta);
+-    const auto W = TensorAccessor(w_args, w_addr, tw);
+     Noc noc;
+
+     // Resident operand (rows / cols constant over the lane's pieces, whole K in the CB): loaded by the first piece,
+@@ -60,17 +57,12 @@
+         const mrs::Piece p =
+             mrs::piece_from(get_common_arg_val<uint32_t>(1 + 2 * k), get_common_arg_val<uint32_t>(2 + 2 * k));
+         const uint32_t hv = mrs::clamp_extent(p.h, gi * mt, mt);
+-        const uint32_t wv = mrs::clamp_extent(p.w, gj * nt, nt);
+         const uint32_t row0 = p.r0 + gi * mt;
+-        const uint32_t col0 = p.c0 + gj * nt;
+         const bool load_a = !a_res || k == 0;
+-        const bool load_w = !w_res || k == 0;
+         for (uint32_t b = 0; b < nkb; ++b) {
+             cb_reserve_back(cb_act, mt * kb);
+-            cb_reserve_back(cb_w, kb * nt);
+             const uint32_t a_dst = get_write_ptr(cb_act);
+-            const uint32_t w_dst = get_write_ptr(cb_w);
+-            // DRAM reads of both operands under one barrier (A: mt x kb row-major, W: kb x nt k-major)
++            // A DRAM read (mt x kb row-major). [mm_reader_split] the W path moved to the BRISC writer (NoC1).
+             bool any = false;
+             if constexpr (a_send) {
+                 if (load_a) {
+@@ -83,17 +75,6 @@
+                     any = true;
+                 }
+             }
+-            if constexpr (w_send) {
+-                if (load_w) {
+-                    for (uint32_t kk = 0; kk < kb; ++kk) {
+-                        const uint32_t page = (b * kb + kk) * Nt + col0;
+-                        for (uint32_t c = 0; c < wv; ++c) {
+-                            noc_async_read(W.get_noc_addr(page + c), w_dst + (kk * nt + c) * tw, tw);
+-                        }
+-                    }
+-                    any = true;
+-                }
+-            }
+             if (any) {
+                 noc_async_read_barrier();
+             }
+@@ -107,16 +88,6 @@
+                 }
+             }
+             cb_push_back(cb_act, mt * kb);
+-            if (load_w) {
+-                if constexpr (w_send) {
+-                    auto pipe = mc_w.sender(noc);
+-                    pipe.send(w_dst, w_dst, kb * nt * tw);
+-                } else {
+-                    auto pipe = mc_w.receiver(noc);
+-                    pipe.receive();
+-                }
+-            }
+-            cb_push_back(cb_w, kb * nt);
+         }
+     }
+ }

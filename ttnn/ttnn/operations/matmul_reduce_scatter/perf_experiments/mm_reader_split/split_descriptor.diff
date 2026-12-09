@@ -1,0 +1,81 @@
+--- op_base/matmul_reduce_scatter_program_descriptor.py	2026-12-09 13:29:11.478558000 +0000
++++ op_split/matmul_reduce_scatter_program_descriptor.py	2026-12-09 13:30:09.279344000 +0000
+@@ -609,7 +609,7 @@
+                         for cell in tgt:
+                             v = virt(cell)
+                             base_targets += [v.x, v.y]
+-                    mm_writer_rt[x][y] = cons + [len(base_targets) // 2] + base_targets
++                    mm_writer_rt[x][y] = cons + [len(base_targets) // 2] + base_targets + [w_addr, gj]
+             reader_kernels = []
+             for (a_send, w_send), members in groups.items():
+                 rt = ttnn.RuntimeArgs()
+@@ -632,9 +632,13 @@
+                 mesh_device, ttnn.McastConfig(handshake=True), act_crs, gn, ttnn.McastFixedSenderConfig(), order_a
+             )
+             mc_w = ttnn.Mcast(
+-                mesh_device, ttnn.McastConfig(handshake=True), act_crs, gm, ttnn.McastFixedSenderConfig(), order_w
++                mesh_device,
++                ttnn.McastConfig(noc=ttnn.NOC.NOC_1, handshake=True),
++                act_crs,
++                gm,
++                ttnn.McastFixedSenderConfig(),
++                order_w,
+             )
+-            mcasts.append((mc_a, mc_w, reader_kernels))
+             kernels += reader_kernels
+             kernels.append(
+                 ttnn.KernelDescriptor(
+@@ -659,19 +663,29 @@
+                     config=mm_cfg,
+                 )
+             )
+-            kernels.append(
+-                ttnn.KernelDescriptor(
+-                    kernel_source=WRITER,
+-                    core_ranges=act_crs,
+-                    compile_time_args=[ROLE_MM, CB_HANDOFF, lane.P, SEM_DONE, lane.idx]
+-                    + list(SEM_READY)
+-                    + list(SEM_BASE),
+-                    runtime_args=mm_writer_rt,
+-                    common_runtime_args=[len(tab)] + tab_words,
+-                    defines=plan_key + [("MRS_ROLE", "0")],
+-                    config=dm("RISCV_0", "NOC_1"),
++            # [mm_reader_split] matmul writer carries the W path: sender (gi == 0) / receiver kernels
++            writer_kernels = []
++            for w_send in (1, 0):
++                members = [m for (asnd, wsnd), ms in groups.items() if wsnd == w_send for m in ms]
++                if not members:
++                    continue
++                writer_kernels.append(
++                    ttnn.KernelDescriptor(
++                        kernel_source=WRITER,
++                        core_ranges=_crs([(m[0], m[1]) for m in members]),
++                        compile_time_args=[ROLE_MM, CB_HANDOFF, lane.P, SEM_DONE, lane.idx]
++                        + list(SEM_READY)
++                        + list(SEM_BASE)
++                        + [w_send, CB_WEIGHT, nt, lane.kb, lane.nkb, Nt, int(lane.w_res), tw]
++                        + w_ct,
++                        runtime_args=_subset_rt(mm_writer_rt, [(m[0], m[1]) for m in members]),
++                        common_runtime_args=[len(tab)] + tab_words,
++                        defines=plan_key + [("MRS_ROLE", "0")],
++                        config=dm("RISCV_0", "NOC_1"),
++                    )
+                 )
+-            )
++            kernels += writer_kernels
++            mcasts.append((mc_a, mc_w, reader_kernels, writer_kernels))
+             sems.append(ttnn.SemaphoreDescriptor(id=SEM_DONE, core_ranges=act_crs, initial_value=0))
+
+         # ---------------- workers
+@@ -809,9 +823,9 @@
+         program.semaphores = sems
+         # Mcast attachment (A then W per lane; lanes are disjoint so they reuse ids 0..3), before the kernels are
+         # copied into the program: attach rewrites the reader descriptors in place
+-        for mc_a, mc_w, reader_kernels in mcasts:
++        for mc_a, mc_w, reader_kernels, writer_kernels in mcasts:
+             mc_a.attach(program, "a", reader_kernels, 0)
+-            mc_w.attach(program, "w", reader_kernels, mc_a.next_semaphore_id())
++            mc_w.attach(program, "w", writer_kernels, mc_a.next_semaphore_id())
+         program.kernels = kernels
+         # fabric connections go LAST on each port writer
+         for cell, node, dnode, link in port_wr_cells:

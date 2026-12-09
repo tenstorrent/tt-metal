@@ -1,0 +1,119 @@
+--- op_base/kernels/matmul_reduce_scatter_writer.cpp	2026-12-09 13:29:11.522719000 +0000
++++ op_split/kernels/matmul_reduce_scatter_writer.cpp	2026-12-09 14:02:52.315688000 +0000
+@@ -25,6 +25,16 @@
+ #endif
+
+ #if MRS_ROLE == 0
++// [mm_reader_split] The matmul core's W operand path lives here (BRISC, NoC1), next to the handoff publishing, so the
++// W DRAM read + multicast overlap the A path on NCRISC / NoC0 (the ttnn 2D-mcast matmul's in0 / in1 split).
++// Publishing never blocks the W loader: every wait (CB space for the next W block, the next finished piece, a
++// worker's `done`) spins on progress(), which advances the publish state machine without blocking. One ordering
++// rule keeps the multicast lines live: before the first W block of piece j, `ready` has gone out for every piece
++// <= j - 2 (that piece only needs W(j-2), already delivered, and the handoff slot of piece j-4, popped by then).
++#include "api/dataflow/noc.h"
++#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
++using namespace dataflow_kernel_lib;
++
+ void kernel_main() {
+     constexpr uint32_t cb_out = get_compile_time_arg_val(1);
+     constexpr uint32_t P = get_compile_time_arg_val(2);
+@@ -36,6 +46,17 @@
+         get_compile_time_arg_val(7),
+         get_compile_time_arg_val(8)};
+     constexpr uint32_t sem_base = get_compile_time_arg_val(9 + lane);
++    constexpr uint32_t w_send = get_compile_time_arg_val(11);
++    constexpr uint32_t cb_w = get_compile_time_arg_val(12);
++    constexpr uint32_t nt = get_compile_time_arg_val(13);
++    constexpr uint32_t kb = get_compile_time_arg_val(14);
++    constexpr uint32_t nkb = get_compile_time_arg_val(15);
++    constexpr uint32_t Nt = get_compile_time_arg_val(16);
++    constexpr bool w_res = get_compile_time_arg_val(17) != 0;
++    constexpr uint32_t tw = get_compile_time_arg_val(18);
++    constexpr auto w_args = TensorAccessorArgs<19>();
++    constexpr auto mc_w =
++        McastArgs<get_named_compile_time_arg_val("w_ct_offset"), get_named_compile_time_arg_val("w_rt_offset")>();
+
+     uint32_t cx[3], cy[3];
+     for (uint32_t i = 0; i < 3; ++i) {
+@@ -43,6 +64,8 @@
+         cy[i] = get_arg_val<uint32_t>(2 * i + 1);
+     }
+     const uint32_t nbase = get_arg_val<uint32_t>(6);
++    const uint32_t w_addr = get_arg_val<uint32_t>(7 + 2 * nbase);
++    const uint32_t gj = get_arg_val<uint32_t>(8 + 2 * nbase);
+     if (nbase > 0) {
+         const uint32_t base = get_read_ptr(cb_out);
+         for (uint32_t i = 0; i < nbase; ++i) {
+@@ -53,20 +76,63 @@
+     }
+     const uint32_t npieces = get_common_arg_val<uint32_t>(0);
+     volatile tt_l1_ptr uint32_t* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_done));
++    const auto W = TensorAccessor(w_args, w_addr, tw);
++    Noc noc;
+     uint32_t cnt[3] = {0, 0, 0};
++    uint32_t nready = 0, npop = 0;  // pieces whose `ready` went out / whose slot was popped
++    // one non-blocking step of the publish state machine. One piece outstanding at a time: `done` is one counter fed
++    // by up to three workers, so it only identifies the piece when a single `ready` is unanswered.
++    auto progress = [&]() {
++        if (nready == npop && nready < npieces && cb_pages_available_at_front(cb_out, P)) {
++            const uint32_t grp = get_common_arg_val<uint32_t>(2 + 2 * nready) >> 30;
++            const uint32_t par = cnt[grp] & 1;
++            cnt[grp]++;
++            noc_semaphore_inc(get_noc_addr(cx[grp], cy[grp], get_semaphore(sem_ready[2 * lane + par])), 1);
++            nready++;
++        }
++        if (npop < nready && *done >= npop + 1) {
++            cb_pop_front(cb_out, P);
++            npop++;
++        }
++    };
+     MaybeDeviceZoneScope("mm-wr-handoff");
+     for (uint32_t k = 0; k < npieces; ++k) {
+-        const uint32_t grp = get_common_arg_val<uint32_t>(2 + 2 * k) >> 30;
+-        {
+-            cb_wait_front(cb_out, P);
++        while (nready + 2 <= k) {
++            progress();
+         }
+-        const uint32_t par = cnt[grp] & 1;
+-        cnt[grp]++;
+-        noc_semaphore_inc(get_noc_addr(cx[grp], cy[grp], get_semaphore(sem_ready[2 * lane + par])), 1);
+-        {
+-            noc_semaphore_wait_min(done, k + 1);
++        const mrs::Piece p =
++            mrs::piece_from(get_common_arg_val<uint32_t>(1 + 2 * k), get_common_arg_val<uint32_t>(2 + 2 * k));
++        const uint32_t wv = mrs::clamp_extent(p.w, gj * nt, nt);
++        const uint32_t col0 = p.c0 + gj * nt;
++        const bool load_w = !w_res || k == 0;
++        for (uint32_t b = 0; b < nkb; ++b) {
++            while (!cb_pages_reservable_at_back(cb_w, kb * nt)) {
++                progress();
++            }
++            cb_reserve_back(cb_w, kb * nt);
++            const uint32_t w_dst = get_write_ptr(cb_w);
++            if (load_w) {
++                if constexpr (w_send) {
++                    for (uint32_t kk = 0; kk < kb; ++kk) {
++                        const uint32_t page = (b * kb + kk) * Nt + col0;
++                        for (uint32_t c = 0; c < wv; ++c) {
++                            noc_async_read(W.get_noc_addr(page + c), w_dst + (kk * nt + c) * tw, tw);
++                        }
++                    }
++                    noc_async_read_barrier();
++                    auto pipe = mc_w.sender(noc);
++                    pipe.send(w_dst, w_dst, kb * nt * tw);
++                } else {
++                    auto pipe = mc_w.receiver(noc);
++                    pipe.receive();
++                }
++            }
++            cb_push_back(cb_w, kb * nt);
++            progress();
+         }
+-        cb_pop_front(cb_out, P);
++    }
++    while (npop < npieces) {
++        progress();
+     }
+     noc_async_atomic_barrier();
+ }

@@ -309,22 +309,60 @@ def lane_pieces(s, G, ring, lane):
             for q in range(lane.npo):
                 out.append((o, q, port if t < G - 1 else GROUP_FINAL))
         return out
-    keyed = []
-    for o in range(G):
-        if o > s:
-            key = (s, 0, -o)
-            grp = GROUP_PORT_E
-        elif o < s:
-            key = (G - 1 - s, 1, o)
-            grp = GROUP_PORT_W
-        else:
-            key = (G + 1, 2, 0)
-            grp = GROUP_FINAL
-        keyed.append((key, o, grp))
-    keyed.sort()
-    for _, o, grp in keyed:
-        for q in range(lane.npo):
-            out.append((o, q, grp))
+    return _line_schedule(G, lane.npo)[s]
+
+
+_LINE_CACHE = {}
+
+
+def _line_schedule(G, npo):
+    """{s: [(owner, q, group)]} for a line (Perf 1: per-piece list schedule, unit-time steps, chips in lock step).
+    Per chip three queues: East pieces (owners > s, farthest first, q ascending), West pieces (owners < s, farthest
+    first), own pieces. At step t a chip may take a queue head whose upstream piece (same owner, q) the upstream
+    neighbour took at a step < t (own: both arrivals). Among the feasible port heads it takes the direction it has fed
+    least, so both ports drain at once; its own pieces go when no port piece is ready. Every dependency sits at a
+    strictly earlier step, so processing in step order on every chip is deadlock-free (induction on the step), and
+    each direction's queue order is the same on every chip, so a sender's per-receiver stream equals the receiver's
+    consumption order (checked in create_mesh_program_descriptor)."""
+    key = (G, npo)
+    if key in _LINE_CACHE:
+        return _LINE_CACHE[key]
+    q_e = {s: [(o, q) for o in range(G - 1, s, -1) for q in range(npo)] for s in range(G)}
+    q_w = {s: [(o, q) for o in range(0, s) for q in range(npo)] for s in range(G)}
+    q_f = {s: [(s, q) for q in range(npo)] for s in range(G)}
+    done = {}  # (chip, queue, o, q) -> step
+    out = {s: [] for s in range(G)}
+    fed = {s: [0, 0, 0] for s in range(G)}
+    t = 0
+    total = G * G * npo
+    while sum(len(v) for v in out.values()) < total:
+        assert t < 4 * total + 4, "matmul_reduce_scatter: line schedule stalled"
+        took = []
+        for s in range(G):
+            cands = []
+            if q_e[s]:
+                o, q = q_e[s][0]
+                if s == 0 or done.get((s - 1, 0, o, q), t) < t:
+                    cands.append(0)
+            if q_w[s]:
+                o, q = q_w[s][0]
+                if s == G - 1 or done.get((s + 1, 1, o, q), t) < t:
+                    cands.append(1)
+            if q_f[s] and not cands:
+                o, q = q_f[s][0]
+                if (s == 0 or done.get((s - 1, 0, o, q), t) < t) and (s == G - 1 or done.get((s + 1, 1, o, q), t) < t):
+                    cands.append(2)
+            if not cands:
+                continue
+            c = min(cands, key=lambda c: (fed[s][c], -len((q_e, q_w, q_f)[c][s]), c))
+            o, q = (q_e, q_w, q_f)[c][s].pop(0)
+            fed[s][c] += 1
+            out[s].append((o, q, (GROUP_PORT_E, GROUP_PORT_W, GROUP_FINAL)[c]))
+            took.append((s, c, o, q))
+        for s, c, o, q in took:
+            done[(s, c, o, q)] = t
+        t += 1
+    _LINE_CACHE[key] = out
     return out
 
 
@@ -487,6 +525,27 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
             return True if k >= lane_by[lane_idx].npo else False
         # line: East pieces at s have upstream iff s > 0; West iff s < G-1
         return s > 0 if d == EAST else s < G - 1
+
+    # Every receiver stream must consume in the upstream sender's order (landing slots are allocated in that order)
+    for coord, ch in chips.items():
+        r, c = coord
+        s_ = ch["s"]
+        for d in (EAST, WEST):
+            if not ch["has"][d]:
+                continue
+            dpos = (s_ + 1) % G if d == EAST else (s_ - 1) % G
+            dch = chips[coord_of(r, c, dpos)]
+            sent = {"port": [], **{li: [] for li in lane_by}}
+            for li, k in ch["port_items"][d]:
+                o, q = ch["tables"][li][k][:2]
+                sent[li if o == dpos else "port"].append((li, o, q))
+            got = [(li, *dch["tables"][li][k][:2]) for li, k in dch["port_items"][d] if is_relay(dch, d, li, k)]
+            if sent["port"] != got:
+                raise RuntimeError(f"matmul_reduce_scatter: relay stream order mismatch {coord} dir {d}")
+            for li in lane_by:
+                fin = [(li, *dch["tables"][li][k][:2]) for k in dch["final_items"][li]]
+                if sent[li] != (fin if _final_has(dch, d, G, ring, li) else []):
+                    raise RuntimeError(f"matmul_reduce_scatter: final stream order mismatch {coord} dir {d}")
 
     # Receiving streams per chip: port (d,l) relay stream; final (lane,l) arrivals from E and W.
     # Packets per stream (in consumption order), then bases (packet slots) per chip.
@@ -755,7 +814,21 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
             ] + words
             cp_rt[x][y] = [len(its)] + [(int(hE) | (int(hW) << 1) | (n << 4)) for n in words[1::2]]
             roff, coff = (0, s * (Nt // G)) if sd == -1 else (s * (Mt // G), 0)
-            wr_rt[x][y] = [len(its), o_addr, roff, coff, out_cols, l] + words
+            # final writer: also reads the arrival packets (Perf 1: off the reader, which gathers the own tiles)
+            wr_rt[x][y] = [
+                len(its),
+                o_addr,
+                roff,
+                coff,
+                out_cols,
+                l,
+                s_addr,
+                ch["stream_base"][("final", li, l, EAST)],
+                ch["stream_base"][("final", li, l, WEST)],
+                int(hE) | (int(hW) << 1),
+                g_arr_a,
+                g_arr_b,
+            ] + words
             final_cells_used.append(cell)
 
         port_cells = list(port_cell.values())
@@ -798,7 +871,7 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
             ttnn.KernelDescriptor(
                 kernel_source=WRITER,
                 core_ranges=final_crs,
-                compile_time_args=wk_ct + o_ct,
+                compile_time_args=wk_ct + o_ct + s_ct,
                 runtime_args=_subset_rt(wr_rt, final_cells),
                 common_runtime_args=common,
                 defines=role(ROLE_FINAL),

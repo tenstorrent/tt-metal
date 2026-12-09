@@ -188,7 +188,8 @@ void kernel_main() {
 #if MRS_ROLE == 1
         const uint32_t arr_mask = (w0 >> 12) & 1;  // relay: one arrival on stream 0
 #else
-        const uint32_t arr_mask = flags & 3;
+        const uint32_t arr_mask = 0;  // the final's arrivals are read by its writer (BRISC, NoC1) — Perf 1
+        (void)flags;
 #endif
         const mrs::LaneGeo& g = lanes[lane];
         const mrs::Piece p = g.piece(k);
