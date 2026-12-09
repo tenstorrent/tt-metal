@@ -8,12 +8,17 @@ This file is not rewritten; a change comes as a dated addendum below. It takes R
 a three-seed mean.
 
 JOB. Tree 29a433ebbce3 (ltx-rt 1eb139608025 plus this task's warm-up change; the pins code is ltx-rt's), one lane
-box, both arms in one job under one take of the box's lock, each arm a process of its own, at most 570 s together.
+box, both arms in one job under one take of the box's lock and in one process (one model load a job), at most 570 s.
 Seeds 44, 42, 43; one untimed clip first in each arm. Same start noise per seed (noise_sha256 equal; a seed whose
 noise differs is not a row).
-  B   = as served: MINIMAX_H3_AGMM_MODE unset. The gate turns this canvas down, so it reads the table pins.
-  BAL = MINIMAX_H3_AGMM_MODE=balanced: class pins on to_qkv and ff1 (the pins a landed gate would give this cell;
-        each arm logs its pins, and BAL counts only if its log shows class pins at 9728 rows).
+  AMENDED 13:35 EST 12-09, before any clip: the coordinator's order of 13:12 EST asks for one model load a job, and
+  MINIMAX_H3_AGMM_MODE is read at load. So the driver builds the transformer with this cell's rung among the balanced
+  rungs (T1661_BAL_RUNGS, what a landing would add to FLASH_BALANCED_RUNGS) and sets the gate per clip.
+  B   = the tree's own gate: it turns this canvas down, so the clip reads the table pins as served. B counts only if
+        its seed-44 clip equals, bytes equal (frames_sha256), 342f5af56f2cd30f of PROOF-land2.txt.
+        If it does not, the pair is redone as two processes (MINIMAX_H3_AGMM_MODE unset against balanced).
+  BAL = the gate held on for the clip (token -b): class pins on to_qkv and ff1, the pins a landed gate would give this
+        cell. BAL counts only if its own record (pins_clip) shows class pins at 9728 rows.
 
 GAIN LINE. Call seconds of the timed clips, BAL against B of the same job, per seed and as their mean: the cell
 lands only with 0.10 s or more saved a clip on the mean and no seed slower than B. Each seconds row carries the

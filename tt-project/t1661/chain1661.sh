@@ -11,7 +11,7 @@ SSH="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30"
 now() { TZ=America/Toronto date '+%H:%M:%S EST'; }
 mkdir -p $D/out; touch $ST
 BOXES=""
-for box in ${T1661_BOXES:-yyz2-c21u08 yyz2-d30u08}; do
+for box in ${T1661_BOXES:-yyz2-d30u08}; do
   out=$($H/stage1661.sh $box $commit 2>&1); echo "STAGE $box rc=$? $(now): $(echo "$out" | tail -n 6 | tr '\n' ' ' | cut -c1-400)"
   if echo "$out" | grep -q '^STAGED'; then BOXES="$BOXES $box"; else echo "CHAIN $(now): $box not staged, left out"; fi
 done
@@ -39,7 +39,9 @@ job() {
       done
       [ $total -le 570 ] || { echo "JOB $name: $total s is over 570"; return 2; }
       echo "TAKE $name on $box, send $sent, $(now)"
-      ttp lock --timeout 20 $box -- $SSH $box "$cmd exit 0"; local rc=$?
+      # the staged driver and body move into place here: under the lane's lock and its job lock, so no job runs
+      local put="if [ -e $T/t1661/new/job1661.sh ]; then flock -n $T/job.lock mv -f $T/t1661/new/job1661.sh $T/t1661/new/drive_flash1661.py $T/t1661/ || exit 75; fi;"
+      ttp lock --timeout 20 $box -- $SSH $box "$put $cmd exit 0"; local rc=$?
       [ $rc = 75 ] && continue
       sent=$((sent + 1)); echo "BOX $name $box" >> $ST
       # an ssh that dropped leaves the job running on the lane: wait for its end before anything else
@@ -55,9 +57,11 @@ job() {
   echo "JOB $name: not done after $sent sends and $round rounds $(now)"; return 1
 }
 A=ex4s-n243-f6-e-s44
-arm() { echo "w$A-c$1,$A-c$1,ex4s-n243-f6-e-s42-c$1,ex4s-n243-f6-e-s43-c$1"; }
-job warm 570 fl1661w3 $A-c1536x672,$A,$A-c1536x672-r2,mos-n243-f6-t-s44 t1661-warm.env
-job warm82 420 fl1661p3 $A-c768x1344,$A-c768x1344-r2 t1661-warm82.env
-job c768 285 fl1661tp $(arm 768x1344) t1661-tab.env 285 fl1661bp $(arm 768x1344) t1661-bal.env
-job c1536 285 fl1661tw $(arm 1536x672) t1661-tab.env 285 fl1661bw $(arm 1536x672) t1661-bal.env
+# one canvas of the pins pairs: an untimed clip of each arm first, then B (the tree's gate: table pins) and BAL (-b) as
+# blocks of seeds 44, 42, 43; the same noise per seed
+arms() { local c=$1 o="w$A-c$1,w$A-c$1-b" x s; for x in "" -b; do for s in 44 42 43; do o="$o,ex4s-n243-f6-e-s$s-c$c$x"; done; done; echo $o; }
+# the proof of the warm-up change, and the same first-request check at 768x1344 (rung 82688), in one process
+job warm 570 fl1661w5 $A-c1536x672,$A,$A-c1536x672-r2,mos-n243-f6-t-s44,$A-c768x1344,$A-c768x1344-r2 t1661-warm.env
+# both canvases' pairs in one process: 16 clips
+job pins 570 fl1661a5 $(arms 768x1344),$(arms 1536x672) t1661-arms.env
 echo "CHAIN_END $(now)"

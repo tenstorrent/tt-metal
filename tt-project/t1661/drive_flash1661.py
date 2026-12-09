@@ -113,7 +113,7 @@ ATTRS = (
 
 TOKEN = re.compile(
     r"(w)?(h|l)?(ex4|mo|sc1)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44|45)"
-    r"(?:-c(\d+)x(\d+))?(?:-r\d)?"  # t1661: -r<n>, the clip again under its own name; t1633: an optional canvas, -c<width>x<height>; without it 1344x768 and every name as before
+    r"(?:-c(\d+)x(\d+))?(-b)?(?:-r\d)?"  # t1661: -r<n>, the clip again under its own name; t1633: an optional canvas, -c<width>x<height>; without it 1344x768 and every name as before
 )
 COLD_S = {107: 60.0, 124: 70.0, 243: 110.0, 362: 170.0}  # time a first clip of its kind must still have
 WARM_S = {107: 14.0, 124: 16.0, 243: 30.0, 362: 50.0}
@@ -121,6 +121,10 @@ WARM_S = {107: 14.0, 124: 16.0, 243: 30.0, 362: 50.0}
 
 TRACE = os.environ.get("T1661_TRACE") == "1"  # t1661: ask for the denoise trace (a quad preset by default)
 WARM_RUNGS = tuple(int(x) for x in os.environ.get("T1661_WARM_RUNGS", "").split(",") if x)
+# t1661: both pins arms in one process (one model load a job). T1661_BAL_RUNGS names the rungs whose rows the
+# transformer is built to pin, as a landing would list them in FLASH_BALANCED_RUNGS; a clip named -b runs those pins
+# at its rung, any other clip keeps the tree's own gate (the table on the canvases it turns down).
+BAL_RUNGS = tuple(int(x) for x in os.environ.get("T1661_BAL_RUNGS", "").split(",") if x)
 
 
 def _keys(pipeline):
@@ -162,6 +166,7 @@ def _plan():
             seed=int(m.group(7)),
             name=f"{MODEL}{arm}-{tok}",
             canvas=(int(m.group(8)), int(m.group(9))) if m.group(8) else None,  # (width, height); None: 1344x768
+            bal=bool(m.group(10)),  # t1661: -b, this clip runs the balanced pins at its rung whatever its canvas
             cv=f"-c{m.group(8)}x{m.group(9)}" if m.group(8) else "",  # in the names of the clip's noise and time
         )
         if c["canvas"]:  # the tree snaps a canvas it does not keep to another one without a word
@@ -185,8 +190,55 @@ class OutOfTime(Exception):
     pass
 
 
+# Stop path (t1649: taken from drive_flash1598.py of commit 8382d9212763, proven on a galaxy by task 1639,
+# `STOPPATH: ok ecd815daadbf`; it came after job 526 on f202: a SIGTERM that never reached this handler, then a
+# SIGKILL with the device open). A stop must end in the device close of the fixture's teardown, never in a kill:
+# - the handlers are set at import and only record until the test body arms them, so a stop that lands while the
+#   fixture opens the device is kept and the open is not torn;
+# - the first stop also collapses the deadline, so every deadline checkpoint stops as well;
+# - outside the test body a signal raises nothing, so the close itself is never interrupted;
+# - the job body's stop file is read by a thread and handed to the main thread without a kernel signal (the route
+#   that does not depend on what the launcher or a library did to the signal table);
+# - SIGUSR1 dumps every thread's stack to the log (the job body asks for it when a stop is not taken).
+import _thread  # noqa: E402
+import faulthandler  # noqa: E402
+import sys  # noqa: E402
+import threading  # noqa: E402
+
+_STOP = {"why": None, "armed": False, "raised": 0.0, "at": []}
+STOP_FILE = Path(os.environ.get("T1205_STOP_FILE") or (ROOT / "stop-request"))
+RETRY_S = 0.5  # a stop that did not reach the test body is raised again after this long (job 464: 3 s lost 9 s)
+
+
 def _term(signum, frame):
-    raise KeyboardInterrupt(f"signal {signum}")
+    global DEADLINE
+    now = time.time()
+    if _STOP["why"] is None:
+        _STOP["why"] = f"signal {signum}"
+        DEADLINE = 0.0
+    if _STOP["armed"] and now - _STOP["raised"] >= RETRY_S:
+        _STOP["raised"] = now
+        if frame is not None and len(_STOP["at"]) < 40:  # where each raise went in: the log names the ones that were lost
+            _STOP["at"].append(f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno} {frame.f_code.co_name}")
+        raise KeyboardInterrupt(_STOP["why"])
+
+
+def _watch_stop_file():
+    while True:
+        if STOP_FILE.exists() and (_STOP["why"] is None or _STOP["armed"]):
+            try:
+                _thread.interrupt_main(signal.SIGTERM)
+            except TypeError:  # Python < 3.10: only SIGINT can be simulated
+                _thread.interrupt_main()
+            time.sleep(RETRY_S)
+        time.sleep(0.1)
+
+
+for _s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(_s, _term)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGUSR1})
+faulthandler.register(signal.SIGUSR1, file=sys.__stderr__, all_threads=True)
+threading.Thread(target=_watch_stop_file, name="t1205-stop-file", daemon=True).start()
 
 
 def _left():
@@ -217,6 +269,7 @@ def _plain(v):
     return str(v)
 
 
+PINS_CLIP = {}  # t1661: the same record for the clip that runs now, with its own class_pin
 PINS = {}  # t1633: the all-gather matmul and fused ff2 programs each layer shape ran, by layer, K, N and rows a device
 
 
@@ -243,6 +296,8 @@ def _watch_pins():
         def agmm_kwargs(pins, k, n, rows, *a, **kw):
             out = inner(pins, k, n, rows, *a, **kw)
             key = f"agmm {where} K{k} N{n} rows{rows}"
+            if key not in PINS_CLIP:
+                PINS_CLIP[key] = {"class_pin": pins is not None, **{x: _show(y) for x, y in out.items()}}
             if key not in PINS:
                 PINS[key] = {"class_pin": pins is not None, **{x: _show(y) for x, y in out.items()}}
                 logger.info(f"T1633 pins {key}: {json.dumps(PINS[key])}")
@@ -622,6 +677,9 @@ def _render(pipeline, c, req, image, first, last):
         "qkv_env": os.environ.get("MINIMAX_H3_QKV_MM_FIDELITY"),
         "agmm_mode_env": os.environ.get("MINIMAX_H3_AGMM_MODE"),
         "pins": dict(PINS),
+        "pins_clip": dict(PINS_CLIP),
+        "bal": c.get("bal", False),
+        "bal_rungs": list(BAL_RUNGS),
         "ff_up_env": os.environ.get("MINIMAX_H3_FF_UP_MM_FIDELITY"),
         "fps": out.fps,
         "sampling_rate": out.sampling_rate,
@@ -696,6 +754,11 @@ def _run_plan(mesh_device):
             else {int(x) for x in LADDER.split(",") if x}
         )
         ladder = {"bucket_ladder": tuple(sorted(set(pm.MINIMAX_H3_BUCKET_LADDER_4X8) | extra))} if extra else {}
+        if BAL_RUNGS:
+            from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_flash as pf
+
+            pf.FLASH_BALANCED_RUNGS = {("t2va", 4, 8): BAL_RUNGS}
+            logger.info(f"T1661 arms in one process: the transformer pins the rows of rungs {BAL_RUNGS}")
         pipeline = MiniMaxH3FlashPipeline.create_pipeline(**common, flash_path=FLASH, **vsa, **ladder)
     warm_s = None
     if TRACE:
@@ -842,6 +905,12 @@ def _run_plan(mesh_device):
             if _left() < need:
                 raise OutOfTime(f"{name}: {_left():.0f} s left, the clip needs about {need:.0f} s")
             c["first_of_kind"], c["first_of_grid"] = kind not in seen, (c["model"], c["forwards"]) not in grids
+            PINS_CLIP.clear()
+            if c.get("bal"):
+                assert BAL_RUNGS, f"{name}: a -b clip needs T1661_BAL_RUNGS"
+                pipeline._balanced_pins_at = lambda rung, canvas: True
+            else:
+                pipeline.__dict__.pop("_balanced_pins_at", None)
             clip_s = _render(pipeline, c, req, _cover(image, c["canvas"]), rendered == 0, _cover(last, c["canvas"]))
             rendered += 1
             logger.info(f"T1661 clip {name} {clip_s:.3f} s; {_keys(pipeline)}")
@@ -857,13 +926,41 @@ def _run_plan(mesh_device):
     (ROOT / "done").write_text("all clips exist\n")
 
 
+@pytest.fixture(autouse=True)
+def _stop_gate():
+    # set up before mesh_device (autouse fixtures come first in a scope): a stop that is already there ends the job
+    # before the device open
+    why = _STOP["why"] or (STOP_FILE.read_text().strip()[:200] if STOP_FILE.exists() else None)
+    if why:
+        ROOT.mkdir(parents=True, exist_ok=True)
+        (ROOT / "stopped").write_text(f"stop before the device open: {why}\n")
+        logger.warning(f"T1205 stopped before the device open: {why}")
+        pytest.skip(f"stopped before the device open: {why}")
+    logger.info("T1205 gate: no stop, the device opens next")
+    yield
+
+
 @pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
 def test_t1205(mesh_device):
-    signal.signal(signal.SIGTERM, _term)
     ROOT.mkdir(parents=True, exist_ok=True)
     (ROOT / "stopped").unlink(missing_ok=True)
+    logger.info("T1205 body: the device is open")
     try:
-        _run_plan(mesh_device)
-    except (OutOfTime, KeyboardInterrupt) as e:
-        (ROOT / "stopped").write_text(f"{type(e).__name__}: {e}\n")
-        logger.warning(f"T1205 stopped: {type(e).__name__}: {e}")
+        try:
+            _STOP["armed"] = True
+            if _STOP["why"] is not None:
+                raise KeyboardInterrupt(f"{_STOP['why']} before the test body")
+            _run_plan(mesh_device)
+        except (OutOfTime, KeyboardInterrupt) as e:
+            _STOP["armed"] = False
+            (ROOT / "stopped").write_text(f"{type(e).__name__}: {e}\n")
+            logger.warning(f"T1205 stopped: {type(e).__name__}: {e}")
+        finally:
+            _STOP["armed"] = False
+    except KeyboardInterrupt as e:  # a second raise that came in before the first one's disarm
+        _STOP["armed"] = False
+        (ROOT / "stopped").write_text(f"KeyboardInterrupt: {e}\n")
+        logger.warning(f"T1205 stopped: KeyboardInterrupt (second raise): {e}")
+    if _STOP["at"]:
+        logger.info(f"T1205 stop raised {len(_STOP['at'])} time(s), at: {' | '.join(_STOP['at'])}")
+    logger.info("T1205 body ends: the fixture closes the device")
