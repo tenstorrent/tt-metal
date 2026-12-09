@@ -1,0 +1,38 @@
+# Task 1661 notes (Flash balanced pins on the other first + last canvases)
+
+State at 2026-12-09 11:36 EST (run 6329). Worktree: tt-project/worktrees/t1661.
+Branches: task `ttp/t1661-flash-balanced-pins-on-the-other-first-l` (old notes, scratch/run_test.sh),
+land `ttp/t1661-flash-balanced-pins-on-the-other-first-l-land` (one commit, head 1eb1396080251feec45323cae691683bd68bbffd).
+
+## Done
+- Cells warm-table-test + lean-tests (update 11:18 EST, items 1a and 1b): one commit 1eb139608025 on the land branch off
+  origin/ltx-rt c1c2bd5c8ad3. test_trace_release_minimax_h3.py gate test walks 4 requests through `_denoise`
+  (traced == [True, False, True, True]); with `state.warm_table = True` removed it fails
+  ([True, False, False, True]). The two Flash balanced-pins tests are one; feedforward.py docstring reflowed.
+  `ttp checks --target origin/ltx-rt`: 4 checks passed on 1eb139608025. Ponytail lane: pass on that head.
+  Push started 11:34 EST: marker tt-project/state/pushes/t1661-20261209-163434-3991394.json
+  (`ttp push --result <marker>`). After it lands: `ttp note "landed: <sha> ..."`.
+- Cell serving-answer: sulphur note 656c1f82d69b4c04: Flash 10 s first + last is served at 768x1344 and at 1536x672;
+  15 s 768x1344 first + last is refused at submit (their task 10035).
+
+## Facts for the open cells
+- Keys are (height, width). FLASH_BALANCED_RUNGS = {("t2va",4,8): (77824,)}, FLASH_BALANCED_CANVAS = (768, 1344).
+- 10 s first + last rung by canvas: 1344x768 -> 77824 (pins), 1536x672 -> 77824 (table, gate off),
+  768x1344 -> 82688 (no-floor rung since c1c2bd5c8ad3; table), 1024x768 / 768x1024 -> 61184, 768x768 -> 48896.
+- BALANCED pins in agmm_config.py are keyed by layer (K, N), not rows: to_qkv (8,7,12), ff1 (8,6,16). Rows only say
+  where they apply; rows with pins today {9728}. At 10336 rows (rung 82688) nothing needs building, but: not measured
+  there; the gate has one canvas, so it needs a canvas per rung; 82688 is a base ladder rung (text and first-only
+  clips reach it too), and the gate checks canvas only.
+- Warm-up: `_warmup_on_init` (pipeline_minimax_h3.py:3413) warms every rung at 1344x768 (latent (48, 84)), so at rung
+  77824 only the pins' programs are compiled; the first 1536x672 first + last request after load runs untraced once.
+  Hook: `rung_requests` (forced request per rung) or one more request after `warmup`.
+- PROOF hashes (/home/smarton/fasth3/data/t1633/post/PROOF-land2.txt): 1344x768 first+last 1130b80fcce284ad,
+  text c126f1c4565da800, 1536x672 first+last 342f5af56f2cd30f, pins-off arm 2d24fdb520f8f854.
+- Tests run with `$TTP_RUN_DIR/run_test.sh <ids>` (copy of scratch/run_test.sh on the task branch).
+
+## Next steps
+1. Report the push; `landed:` note; `ttp obligation progress o569`.
+2. Cell cold-once-warmup (c): code in `_warmup_on_init` (only when `_balanced_pin_rows()` is not empty), CPU test,
+   one device job on a READY lane (yyz2-d30u08 / yyz2-c21u08 / f201 after a broker read), 600 s at most:
+   1536x672 f+l, 1344x768 f+l, 1536x672 again, text; hashes as above; own land commit after landing 1.
+3. Cell pins-768x1344 (2): decide run or `not run (<why>)` with a follow-up.
