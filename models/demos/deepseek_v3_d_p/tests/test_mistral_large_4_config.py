@@ -526,14 +526,34 @@ def test_serving_golden_covers_every_kv_slot(expect_error):
     )
 
     adapter = get_adapter("mistral_large_4")
-    golden, trace = Path(adapter.prefill_trace_default), Path(adapter.test_prefill_trace_default)
+    golden = Path(adapter.prefill_trace_default)
     if not (golden / "metadata.json").is_file():
         pytest.skip(f"no serving golden at {golden}")
     token_ids = load_trace_token_ids(golden)
-    source = json.loads((trace / "metadata.json").read_text())
     rows = 8192  # 60 prompt tokens + 8132 of the 8133 completion tokens: the last one is never fed back
     assert len(token_ids) == rows and load_trace_golden_span(golden) == (0, rows)
-    assert token_ids == (source["token_ids"] + source["completion_token_ids"])[:rows]
+    # The token_ids are the tokens of the KV rows: the checkpoint's embedding of token_ids[r] is the trace's layer-0
+    # input row r, bit for bit, on the prompt/completion seam (59|60), the trace's shard seam (4095|4096) and the end.
+    import torch
+    from safetensors import safe_open
+
+    checkpoint = Path(adapter.hf_model_default)
+    index = checkpoint / "consolidated.safetensors.index.json"
+    if not index.is_file():
+        pytest.skip(f"no checkpoint index at {index}")
+    shard = json.loads(index.read_text())["weight_map"]["tok_embeddings.weight"]
+    with safe_open(checkpoint / shard, "pt") as f:
+        table = f.get_slice("tok_embeddings.weight")
+        embedded = {
+            r: table[token_ids[r] : token_ids[r] + 1][0] for r in (0, 58, 59, 60, 61, 62, 4095, 4096, 8190, 8191)
+        }
+    for start in (0, 4096):
+        stream = golden / "decoder_io" / "decoder_input_layer_0" / f"rows_{start:08d}_{start + 4096:08d}.safetensors"
+        with safe_open(stream, "pt") as f:
+            (key,) = f.keys()
+            trace_rows = f.get_slice(key)
+            for r in [r for r in embedded if start <= r < start + 4096]:
+                assert torch.equal(trace_rows[r - start : r - start + 1][0], embedded[r]), f"row {r}"
     assert _load_golden_kv_post(golden, 0, rows).shape == (rows, 576)
     with expect_error(FileNotFoundError, re.escape(f"shards cover only {rows} of rows [0,{rows + 1})")):
         _load_golden_kv_post(golden, 0, rows + 1)
