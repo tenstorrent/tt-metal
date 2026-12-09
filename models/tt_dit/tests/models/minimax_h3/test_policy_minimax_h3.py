@@ -28,6 +28,7 @@ from ....pipelines.minimax_h3 import policy
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     MINIMAX_H3_BUCKET_LADDER,
     MINIMAX_H3_REF2VA_BUCKET_LADDER,
+    MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8,
     MINIMAX_H3_REF2VA_PRESENTATION_RUNGS,
     MINIMAX_H3_VISION_PATCH_LADDER,
     MiniMaxH3ArenaCaps,
@@ -156,6 +157,18 @@ def test_served_reference_image_sizes_deduped_and_stable():
         for height, width in sizes:
             assert height % p.MINIMAX_H3_CANVAS_MULTIPLE == 0
             assert width % p.MINIMAX_H3_CANVAS_MULTIPLE == 0
+
+
+@pytest.mark.parametrize(
+    ("seq_len", "rung"),
+    [
+        (211183, 212992),  # 13 s 1344x768 with a full-length video + audio reference, as served
+        (212887, 212992),  # that request with the largest reference and the longest prompt
+        (212993, 240640),
+    ],
+)
+def test_ref2va_4x8_rung_for_a_13s_clip_with_a_full_length_reference(seq_len, rung):
+    assert select_bucket(seq_len, MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8) == rung
 
 
 def test_ref2va_presentation_ladder_pad_to_rung(expect_error):
