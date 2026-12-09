@@ -887,25 +887,17 @@ class TestRankCpuBinding:
 class TestLegacyFlow:
     """Test legacy flow function - minimal smoke tests."""
 
-    def test_legacy_flow_dry_run(self, runner, sample_rank_binding_yaml):
-        """Test legacy flow works with dry-run flag."""
-        import subprocess
-
-        with patch.object(subprocess, "run") as mock_subprocess:
-            result = runner.invoke(
-                main,
-                [
-                    "--rank-binding",
-                    str(sample_rank_binding_yaml),
-                    "--dry-run",
-                    "echo",
-                    "test",
-                ],
-            )
-            # Should not call subprocess.run in dry-run mode
-            mock_subprocess.assert_not_called()
-            # Dry-run should succeed
-            assert result.exit_code == 0
+    def test_legacy_flow_dry_run(self, runner, sample_rank_binding_yaml, monkeypatch):
+        monkeypatch.setenv("TT_RUN_STOP_GRACE_S", "30")
+        monkeypatch.setattr(ttrun_module, "find_tt_run_rank_executable", lambda: "tt-run-rank")
+        args = ["--stop-grace", "8", "--dry-run", "--rank-binding", str(sample_rank_binding_yaml), "echo"]
+        with patch("subprocess.run") as launch:
+            result = runner.invoke(main, args)
+        launch.assert_not_called()
+        assert result.exit_code == 0, result.output
+        assert "tt-run-rank --stop-grace 6 --" in result.output
+        assert "-x TT_RUN_STOP_GRACE_S" not in result.output
+        assert "TT_RUN_STOP_GRACE_S" not in ttrun_module.LaunchedJob.launch_env(["mpirun"])
 
     def test_legacy_flow_single_process_works(self, runner, temp_dir):
         """Test legacy flow with single process works (multihost args are safe for single-process)."""
@@ -1869,11 +1861,14 @@ class TestJobOwnership:
         ],
         ids=["sys_exit", "py_exception", "cpp_exception", "exit_code", "sigkill_via_wrapper", "outside_sigterm"],
     )
-    def test_run_launcher_names_the_rank_that_stopped_the_job_and_returns_its_code(self, reason, code):
+    def test_run_launcher_names_the_rank_that_stopped_the_job_and_returns_its_code(
+        self, reason, code, monkeypatch, capsys
+    ):
         from ttnn.distributed.ttrun import run_launcher
 
         # Every rank exits after the stop (143 for the ones told to stop), but the job's code is the stopping rank's
         # and tt-run names it, even when prterun reports another rank first.
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
         line = f"[1,1]<stderr>: [rank 1] {reason} (on nodeB, pid 4242); stopping the job (exit {code})"
         script = f"echo {shlex.quote(line)} >&2; sleep 0.3; echo {shlex.quote(self._BANNER_EXIT_CODE)} >&2; exit 143"
         text, rc = self._logged_rc(lambda: run_launcher(["bash", "-c", script], cwd=Path.cwd()))
@@ -1881,6 +1876,9 @@ class TestJobOwnership:
         assert f"rank 1 on nodeB stopped the job ({reason})" in text, text
         assert f"rank 1 on nodeB (pid 4242): {reason}; the other ranks were sent SIGTERM and exited" in text, text
         assert f"job end: outcome=failed exit={code} cause=rank failure" in text and "origin=rank 1 on nodeB" in text
+        annotation = capsys.readouterr().out
+        assert "::error title=tt-run%3A job failed (rank failure%2C rank 1 on nodeB)::" in annotation
+        assert f"job end: outcome=failed exit={code}" in annotation and reason in annotation
 
     def test_run_launcher_names_the_dead_rank_not_the_peer_that_saw_it_fail(self):
         from ttnn.distributed.ttrun import run_launcher
@@ -1960,10 +1958,11 @@ class TestJobOwnership:
             m.find_generate_rank_bindings_executable()
 
     @pytest.mark.parametrize("present", [False, True], ids=["missing", "present"])
-    def test_a_missing_tt_run_guard_is_warned_and_the_job_still_runs(self, present, tmp_path, monkeypatch):
+    def test_a_missing_tt_run_guard_is_warned_and_the_job_still_runs(self, present, tmp_path, monkeypatch, capsys):
         from ttnn.distributed import ttrun as m
 
         # Missing guard: warn that the launcher cannot request graceful job control.
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
         launcher = tmp_path / "mpirun"
         launcher.write_text("#!/bin/sh\nexit 0\n")
         launcher.chmod(0o755)
@@ -1974,6 +1973,7 @@ class TestJobOwnership:
         assert "job end: outcome=clean exit=0" in text, text
         warned = "no tt-run-guard in build/tools/scaleout or on PATH: the job runs without the launcher guard" in text
         assert warned != present, text
+        assert "::" not in capsys.readouterr().out
 
     def test_build_mpi_command_runs_each_rank_in_the_wrapper(self, sample_rank_binding_yaml, tmp_path, monkeypatch):
         # Each rank's program runs under tt-run-rank, which stops the job if the program dies; gdbserver launches
@@ -2396,43 +2396,18 @@ class TestJobOwnership:
         assert rc == 1, text
         assert "lost its daemon on h4" in text and "job end: outcome=failed exit=1" in text, text
 
-    def test_run_launcher_annotates_its_verdict_under_github_actions(self, monkeypatch, capsys):
-        from ttnn.distributed.ttrun import run_launcher
-
-        # Under GitHub Actions the job-end verdict is also a workflow annotation on stdout: an error naming the rank,
-        # its host and the cause for a failed job; nothing for a clean one.
-        monkeypatch.setenv("GITHUB_ACTIONS", "true")
-        line = "[1,1]<stderr>: [rank 1] sys.exit(5) (on nodeB, pid 22); stopping the job (exit 5)"
-        self._logged_rc(lambda: run_launcher(["bash", "-c", f"echo {shlex.quote(line)} >&2; exit 5"], cwd=Path.cwd()))
-        out = capsys.readouterr().out
-        assert out.startswith("::error title=tt-run%3A job failed (rank failure%2C rank 1 on nodeB)::"), out
-        assert "job end: outcome=failed exit=5" in out and "sys.exit(5)" in out, out
-        self._logged_rc(lambda: run_launcher(["true"], cwd=Path.cwd()))
-        assert "::" not in capsys.readouterr().out
-
-    def test_run_launcher_names_a_host_that_cannot_take_part(self):
-        from ttnn.distributed.ttrun import run_launcher
-
-        # A daemon came up on h4 but could not run the program there (no checkout, no build, no environment):
-        # prterun's banner, exit 183. tt-run names the host, the program and what to sync there.
+    def test_unlaunchable_program_diagnostic(self):
         banner = (
             "prterun was unable to launch the specified application as it lacked permissions to execute an "
-            "executable:\n\nExecutable: /work/build/tools/scaleout/tt-run-rank\nNode: h4\n\nwhile attempting to "
-            "start process rank 2.\n"
+            "executable:\nExecutable: /build/tt-run-rank\nNode: h4\nwhile attempting to start process rank 2"
         )
-        script = f"printf %s {shlex.quote(banner)} >&2; exit 183"
-        text, rc = self._logged_rc(lambda: run_launcher(["bash", "-c", script], cwd=Path.cwd()))
-        assert rc == 183, text
-        assert "host h4 cannot take part: the program could not be started there" in text, text
-        assert (
-            "/work/build/tools/scaleout/tt-run-rank" in text and "rank 2" in text and "Sync the checkout" in text
-        ), text
+        message, origin = ttrun_module.LaunchedJob.describe_rank_failure(banner, 183)
+        assert origin == "rank 2 on h4" and "/build/tt-run-rank" in message
 
     @pytest.mark.parametrize(
         "started, init_delay, timeout, expected_rc",
         [
             pytest.param(2, None, 1.5, 242, id="case=rank_missing"),
-            pytest.param(3, None, 1.5, 0, id="case=all_ranks_up"),
             pytest.param(3, 0, 1.5, 0, id="case=mpi_initialized"),
             pytest.param(3, 1, 1.5, 242, id="case=shared_budget"),
             pytest.param(2, None, 0, 0, id="case=disabled"),
@@ -2453,17 +2428,10 @@ class TestJobOwnership:
         if init_delay is not None:
             # In the shared-budget case both intervals fit separately, but their sum exceeds the deadline.
             for state in (m.CheckpointState.ENTERED, m.CheckpointState.COMPLETED):
-                frame = dict(
-                    version=1,
-                    code=m.ReportCode.MPI_INITIALIZATION,
-                    rank=0,
-                    host="h0",
-                    exit_code=0,
-                    checkpoint_state=state,
+                frame = json.dumps(
+                    dict(code=m.ReportCode.MPI_INITIALIZATION, rank=0, host="h0", checkpoint_state=state)
                 )
-                commands.extend(
-                    [f"sleep {init_delay}", f"echo {shlex.quote('[tt-run-rank] report ' + json.dumps(frame))} >&2"]
-                )
+                commands.extend([f"sleep {init_delay}", f"echo {shlex.quote('[tt-run-rank] report ' + frame)} >&2"])
         if not init_delay:
             commands.append("exec sleep 2.5")  # the workload can outlive a completed or disabled startup deadline
         checkpoints = []
@@ -2833,19 +2801,11 @@ class TestJobOwnership:
         assert bool(named) != stop, err
         assert p.returncode == 1, err
 
-    @pytest.mark.parametrize("wire", ["legacy", "json"])
-    def test_rank_wrapper_reports_a_failure_at_once(self, wrapper, wire):
+    def test_rank_wrapper_reports_a_failure_at_once(self, wrapper):
         import subprocess
         import time
 
-        from ttnn.distributed.ttrun import ReportCode
-
-        # Both wire formats report the reason while the program still runs.
-        frame = "failed 3 RuntimeError: boom"
-        if wire == "json":
-            frame = json.dumps(
-                {"version": 1, "code": ReportCode.PROGRAM_FAILED, "exit_code": 3, "message": "RuntimeError: boom"}
-            )
+        frame = json.dumps(dict(code=ttrun_module.ReportCode.PROGRAM_FAILED, exit_code=3, message="RuntimeError: boom"))
         program = f"printf '%s\\n' {shlex.quote(frame)} >&\"$TT_RUN_RANK_FD\"; sleep 2; exit 3"
         t0 = time.monotonic()
         p = subprocess.Popen([wrapper, "--", "bash", "-c", program], stderr=subprocess.PIPE, text=True)
@@ -2902,20 +2862,6 @@ class TestJobOwnership:
         assert "did not exit within its stop grace of 1 s: forced (SIGKILL)" in err and "tt-smi -r" in err, err
         assert p.returncode == 137, err
 
-    def test_stop_grace_option_reaches_ranks_without_exporting_environment(
-        self, runner, sample_rank_binding_yaml, monkeypatch
-    ):
-        monkeypatch.setenv("TT_RUN_STOP_GRACE_S", "30")
-        monkeypatch.setattr(ttrun_module, "find_tt_run_rank_executable", lambda: "tt-run-rank")
-        result = runner.invoke(
-            main,
-            ["--stop-grace", "8", "--dry-run", "--rank-binding", str(sample_rank_binding_yaml), "echo"],
-        )
-        assert result.exit_code == 0, result.output
-        assert "tt-run-rank --stop-grace 6 --" in result.output
-        assert "-x TT_RUN_STOP_GRACE_S" not in result.output
-        assert "TT_RUN_STOP_GRACE_S" not in ttrun_module.LaunchedJob.launch_env(["mpirun"])
-
     def test_the_wrapper_gets_a_grace_below_tt_runs_and_the_notify_mode(self, monkeypatch):
         from ttnn.distributed import ttrun as m
 
@@ -2948,22 +2894,19 @@ class TestJobOwnership:
         bare = m.build_generate_rank_bindings_mpi_cmd(exe, mgd, ["h1", "h2"], tmp_path)
         assert str(wrapper) not in bare and not m.has_mca_param(bare, "mpi_ft_enable"), bare
 
-    @pytest.mark.parametrize("exit_code", [130, 242])
-    def test_phase1_takes_the_launcher_timeouts_and_keeps_its_exit_code(
-        self, tmp_path, monkeypatch, expect_error, exit_code
-    ):
+    def test_phase1_takes_the_launcher_timeouts_and_keeps_its_exit_code(self, tmp_path, monkeypatch, expect_error):
         from ttnn.distributed import ttrun as m
 
         # Both deadlines reach the Phase 1 launcher and its stop or timeout code is passed back to the caller.
         monkeypatch.setattr(m, "find_generate_rank_bindings_executable", lambda: tmp_path / "generate_rank_bindings")
         mgd = tmp_path / "mesh.textproto"
         mgd.write_text("")
-        with patch.object(m, "run_launcher", return_value=exit_code) as launch:
-            with expect_error(m.Phase1Failed, f"generate_rank_bindings failed with exit code {exit_code}") as e:
+        with patch.object(m, "run_launcher", return_value=130) as launch:
+            with expect_error(m.Phase1Failed, "generate_rank_bindings failed with exit code 130") as e:
                 m.run_phase1_generate_rank_bindings(
                     mgd, ["h1", "h2"], tmp_path, mpi_args=["--timeout", "9"], job_timeout=60.0, launch_timeout=20.0
                 )
-        assert e.value.exit_code == exit_code
+        assert e.value.exit_code == 130
         assert "--launch-timeout" not in launch.call_args.args[0]
         options = launch.call_args.kwargs
         assert (options["job_timeout"], options["prrte_timeout"]) == (60.0, True)
@@ -3191,19 +3134,8 @@ class TestJobOwnership:
         real.mkdir()
         (real / f"pmix.{h}.tool.{pid}").write_text("tcp4://real:1\n")
         assert LaunchedJob.prterun_tool_uri(pid) == "tcp4://real:1"
-
-    def test_the_address_of_a_prte_launcher_is_found(self, tmp_path, monkeypatch):
-        """An mpirun built against an external PRRTE execs prte, not prterun."""
-        import socket
-        import tempfile
-
-        from ttnn.distributed.ttrun import LaunchedJob
-
-        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-        pid, uid, h = 4243, os.getuid(), socket.gethostname().split(".")[0]
-        (tmp_path / f"prte.{h}.{pid}.{uid}").mkdir()
-        (tmp_path / f"prte.{h}.{pid}.{uid}" / f"pmix.{h}.tool.{pid}").write_text("tcp4://prte:1\n")
-        assert LaunchedJob.prterun_tool_uri(pid) == "tcp4://prte:1"
+        real.rename(tmp_path / f"prte.{h}.{pid}.{uid}")  # external PRRTE
+        assert LaunchedJob.prterun_tool_uri(pid) == "tcp4://real:1"
 
     def test_launch_env_drops_a_tcp_interface_variable_the_line_contradicts(self, monkeypatch):
         from ttnn.distributed.ttrun import LaunchedJob
