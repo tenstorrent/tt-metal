@@ -33,6 +33,11 @@ SUPPORTED = frozenset(
 )
 
 
+SUPPORTED_EXTRA = frozenset(
+    {"it_tile"}
+)  # IDX: tile row of the paged index writer (no ``host_lanes`` counterpart: the static slab computes it in the kernel)
+
+
 def used_inputs(chain) -> frozenset | None:
     """The step-input names ``chain`` (a ``QsaChipStock``) reads in EVERY round, or None when its configuration is not the one analysed here (then every table is fed)."""
     if not (chain.fused and chain.idx_tail and chain.idx_fast and chain.kv_mode == "row"):
@@ -71,8 +76,8 @@ class LaneTables:
 
     def __init__(self, si: StepInputs, names, ks=None):
         names = frozenset(names)
-        if not names <= SUPPORTED:
-            raise ValueError(f"unsupported step inputs {sorted(names - SUPPORTED)}")
+        if not names <= SUPPORTED | SUPPORTED_EXTRA:
+            raise ValueError(f"unsupported step inputs {sorted(names - SUPPORTED - SUPPORTED_EXTRA)}")
         s = si.s
         self.si, self.names, self.s = si, names, s
         if ks is not None and not (
@@ -180,6 +185,15 @@ class LaneTables:
             rows_abs[r0 : r0 + self.nl] = self.rm.write_rows(self.pool_user, P[r0 : r0 + self.nl], live_pool)
             out["mt_row"] = (
                 torch.from_numpy(rows_abs.astype(np.uint32)).reshape(1, 1, 1, TILE),
+                u32,
+                ttnn.ROW_MAJOR_LAYOUT,
+            )
+        if "it_tile" in names:  # rows outside the pool lanes never write an index row: tile 0 (the scratch page)
+            tile = np.zeros(TILE, dtype=np.int64)
+            live_pool = (np.arange(self.nl) < nlive) & self.rm.active(self.pool_user)
+            tile[r0 : r0 + self.nl] = self.rm.idx_tile(self.pool_user, P[r0 : r0 + self.nl], live_pool)
+            out["it_tile"] = (
+                torch.from_numpy(tile.astype(np.uint32)).reshape(1, 1, 1, TILE),
                 u32,
                 ttnn.ROW_MAJOR_LAYOUT,
             )

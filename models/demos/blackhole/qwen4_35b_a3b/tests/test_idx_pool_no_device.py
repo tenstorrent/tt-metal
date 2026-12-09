@@ -1,0 +1,265 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""CPU: the paged index pool (IDX, ``c-idx/IDX_DESIGN.md``): the host reference (``ttnn/idx_pool.py``) of the writers / gather / scorer / two-stage top-k against the static slab and against itself, the
+``it_tile`` host feed, the invariants (idle lanes, shared pages, live bound, finite mask).  Mutants: ``c-idx/mutants_idx_v1.py``.
+
+    env -u TT_VISIBLE_DEVICES TT_METAL_MOCK_CLUSTER_DESC_PATH=<umd descriptors>/blackhole_P150.yaml python -m pytest --confcutdir=tests tests/test_idx_pool_no_device.py
+"""
+
+import numpy as np
+import pytest
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import idx_pool as ip
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.host_feed import LaneTables
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.kv_rows import PagedRows, StaticRows
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import BLOCKS, PAGE, SCRATCH, PairPool, reserved_pages
+
+CTX = 4224  # 33 pages
+PAGES = CTX // PAGE
+W = CTX // 4 + 32  # block_rows: 34 pages of blocks
+K, SEG = (
+    32,
+    256,
+)  # test top-k and segment width (the real ones: 512 / 16384): W = 4 x 256 + 64, a ragged tail like the 1M row
+
+
+def mk_pool(users, seed, tokens=CTX, extra=40):
+    pool = PairPool(reserved_pages(users) + users * PAGES + extra, users, PAGES, reserved_pages(users))
+    np.random.default_rng(seed).shuffle(pool.free)
+    for lane in range(users):
+        pool.reserve(lane, tokens)
+    return pool
+
+
+def key(prompt, b):
+    return ip.bf16(np.random.default_rng([prompt, b]).standard_normal(128))
+
+
+def keys(prompt, b0, nb):
+    return np.stack([key(prompt, b) for b in range(b0, b0 + nb)])
+
+
+def qg(seed=0):
+    g = np.random.default_rng(1000 + seed)
+    return ip.bf16(g.standard_normal((4, 128))), ip.bf16(np.abs(g.standard_normal(4)) * 0.25 + 0.1)
+
+
+def prefill(pool, ip_pool, lane, prompt, n, owner=True, start=0, chunk=1024):
+    """Chunked prefill of tokens [start, n) of lane's prompt (chunks start on pages, like the 4096 grid)."""
+    p0 = start
+    while p0 < n:
+        t = min(chunk, n - p0)
+        nb = (p0 + t) // 4 - p0 // 4  # complete blocks the chunk finishes
+        pages = ip.chunk_pages(pool.table[lane], p0, nb, owner)
+        ip.write_prefill(ip_pool, pages, keys(prompt, p0 // 4, nb))
+        p0 += t
+
+
+def decode(rm, ip_pool, users, pos, live, prompts):
+    tiles = rm.idx_tile(users, pos, live)
+    ip.write_decode(ip_pool, tiles, pos, [key(prompts[u], int(p) >> 2) for u, p in zip(users, pos)])
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test_t1_slab_equals_paged(seed):
+    """Writes through a permuted page table give, per lane, the keys and the scores of the dense slab."""
+    users, rng = 4, np.random.default_rng(seed)
+    pool = mk_pool(users, seed + 11)
+    rm, p = PagedRows(pool, CTX), ip.IdxPool(pool.n_pages)
+    prompts, n = [3, 4, 5, 6], [int(x) for x in rng.integers(300, 3000, size=users)]
+    slab = np.zeros((users, W, 128), dtype=np.float32)
+    for u in range(users):
+        prefill(pool, p, u, prompts[u], n[u])
+        slab[u, : n[u] // 4] = keys(prompts[u], 0, n[u] // 4)
+    for step in range(30):
+        pos = np.array([n[u] + step for u in range(users)])
+        live = rng.random(users) < 0.75
+        decode(rm, p, np.arange(users), pos, live, prompts)
+        for u in np.flatnonzero(live):
+            slab[u, pos[u] >> 2] = key(prompts[u], int(pos[u]) >> 2)
+    q, g = qg(seed)
+    for u in range(users):
+        nb = (n[u] + 30) // 4  # complete blocks every step wrote
+        assert np.array_equal(ip.gather_stage(p, pool.table[u], nb)[:nb], slab[u, :nb])
+        sp = ip.score_paged(p, pool.table[u], q, g, nb, W)
+        ref = np.concatenate(
+            [ip.page_scores(q, g, slab[u, j * BLOCKS : (j + 1) * BLOCKS]) for j in range(-(-nb // BLOCKS))]
+        )
+        assert np.array_equal(sp[:nb], ref[:nb])
+
+
+def test_t2_idle_lanes_write_only_scratch_and_scratch_never_scores():
+    users = 4
+    pool = mk_pool(users, 5)
+    rm, p = PagedRows(pool, CTX), ip.IdxPool(pool.n_pages)
+    prompts, n = [3, 4, 5, 6], [900, 1500, 700, 2100]
+    for u in range(users):
+        prefill(pool, p, u, prompts[u], n[u])
+    before = p.k.copy()
+    live = np.array([True, False, True, False])
+    pos = np.array([n[0], 4100, n[2], 4100])  # idle lanes park at a high position
+    p.writes.clear()
+    decode(rm, p, np.arange(users), pos, live, prompts)
+    changed = np.flatnonzero((p.k != before).any(axis=(1, 2)))
+    assert set(changed) <= {SCRATCH, int(pool.table[0, n[0] >> 7]), int(pool.table[2, n[2] >> 7])}
+    assert [w for w in p.writes if w != SCRATCH] == [int(pool.table[0, n[0] >> 7]), int(pool.table[2, n[2] >> 7])]
+    assert (
+        p.k[pool.table[1, : (n[1] >> 7) + 1]] == before[pool.table[1, : (n[1] >> 7) + 1]]
+    ).all()  # an idle lane's own pages untouched
+    # NaN in the scratch page AND in every page past the live ones cannot reach a score or a pick (the mask overwrites; the bound stops at the live chunk)
+    q, g = qg()
+    live_blocks = 701 // 4
+    ref = ip.score_paged(p, pool.table[2], q, g, live_blocks, W)
+    nan_pool = ip.IdxPool(pool.n_pages)
+    nan_pool.k[:] = p.k
+    nan_pool.k[SCRATCH] = np.nan
+    nan_pool.k[pool.table[2, (live_blocks // BLOCKS) + 1 :]] = np.nan
+    got = ip.score_paged(nan_pool, pool.table[2], q, g, live_blocks, W)
+    wr = -(-max(live_blocks, 512) // BLOCKS // ip.KC) * ip.KC * BLOCKS
+    assert np.array_equal(got[:wr], ref[:wr]) and np.isfinite(got[:wr]).all()
+    short = pool.table[2].copy()
+    short[(live_blocks // BLOCKS) + 1 :] = SCRATCH  # unmapped tail of the row reads the NaN scratch page
+    assert np.array_equal(ip.score_paged(nan_pool, short, q, g, live_blocks, W)[:wr], ref[:wr])
+    assert np.array_equal(ip.topk_two_stage(got, live_blocks, K, SEG), ip.topk_two_stage(ref, live_blocks, K, SEG))
+
+
+@pytest.mark.parametrize("resume_pages", [1, 3, 8])
+def test_t3_hit_equals_cold_and_shared_pages_never_written(resume_pages):
+    users, n, prompt = 3, 3100, 9
+    pool = mk_pool(users, 7)
+    rm, p = PagedRows(pool, CTX), ip.IdxPool(pool.n_pages)
+    donor, hit, cold = 0, 1, 2
+    prefill(pool, p, donor, prompt, n)
+    prefill(pool, p, cold, prompt, n)
+    shared = [int(x) for x in pool.table[donor, :resume_pages]]
+    pool.table[hit, :resume_pages] = shared  # the hit maps the donor's pages BEFORE its first chunk
+    p.writes.clear()
+    prefill(pool, p, hit, prompt, n, start=resume_pages * PAGE)
+    for step in range(20):
+        decode(rm, p, [hit], [n + step], [True], [prompt] * users)
+    assert not set(p.writes) & set(shared)  # I3 / I4: no write of the hit lane lands in a shared page
+    q, g = qg()
+    nb = (n + 20) // 4
+    stage_h, stage_c = ip.gather_stage(p, pool.table[hit], nb), ip.gather_stage(p, pool.table[cold], nb)
+    assert np.array_equal(stage_h[: n // 4], stage_c[: n // 4])
+    assert np.array_equal(
+        ip.score_paged(p, pool.table[hit], q, g, n // 4, W)[: n // 4],
+        ip.score_paged(p, pool.table[cold], q, g, n // 4, W)[: n // 4],
+    )
+
+
+def test_t3b_prefill_chunk_never_starts_inside_a_page(expect_error):
+    pool = mk_pool(2, 0)
+    with expect_error(ValueError, "page boundary"):
+        ip.chunk_pages(pool.table[0], 64, 100)
+    assert (ip.chunk_pages(pool.table[0], 256, 100, owner=False) == SCRATCH).all()  # non-owner pair: scratch, no blend
+    assert list(ip.chunk_pages(pool.table[1], 256, 100)) == [int(x) for x in pool.table[1, 2:6]]
+
+
+LIVES = [0, 1, 31, 32, 255, 256, 257, 300, 511, 512, 513, 700, 1000, W - 1, W]
+
+
+@pytest.mark.parametrize("live", LIVES)
+def test_t4_live_bound_equals_full_masked_scorer(live):
+    users = 2
+    pool = mk_pool(users, 3)
+    p = ip.IdxPool(pool.n_pages)
+    for u in range(users):
+        prefill(pool, p, u, 20 + u, 4000)
+    q, g = qg()
+    full = ip.score_paged(p, pool.table[1], q, g, live, W, bounded=False)
+    bound = ip.score_paged(p, pool.table[1], q, g, live, W)
+    wr = int(np.sum(~np.isnan(bound)))
+    assert wr == min(
+        -(-W // BLOCKS) * BLOCKS, -(-max(live, 512) // (ip.KC * BLOCKS)) * ip.KC * BLOCKS
+    )  # whole chunks, >= 512 columns, never more
+    assert np.array_equal(bound[:wr], full[:wr]) and np.isnan(bound[wr:]).all()
+    assert (full[live:] == ip.NEG).all() and np.isfinite(full).all()
+    assert np.array_equal(
+        ip.topk_two_stage(bound, live, K, SEG), ip.topk_ref(full, live, K)
+    )  # picks never read a STALE column
+
+
+def test_t4b_empty_row_is_all_neg_and_idle_lane_reads_nothing():
+    pool = mk_pool(1, 0)
+    p = ip.IdxPool(pool.n_pages)
+    p.k[:] = np.nan
+    q, g = qg()
+    row = ip.score_paged(p, np.full(PAGES, SCRATCH), q, g, 0, W)
+    assert (row[:512] == ip.NEG).all()
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_t5_two_stage_equals_single(seed):
+    rng = np.random.default_rng(seed)
+    for w, seg, k in ((W, SEG, K), (4 * 1024 + 64, 1024, 64), (3 * 16384 + 64, 16384, 512)):
+        for valid in (k - 5, k, k + 1, seg - 1, seg, seg + 1, 2 * seg + 7, w - 64, w - 1, w):
+            row = ip.bf16(rng.standard_normal(w))
+            heavy = np.round(row * 2) / 2  # heavy ties
+            conc = row.copy()
+            conc[min(seg + 3, w - 2 * k) : min(seg + 3, w - 2 * k) + 2 * k] += 10  # the whole top-k inside ONE segment
+            for r in (row, ip.bf16(heavy), ip.bf16(conc)):
+                got, want = ip.topk_two_stage(r, valid, k, seg), ip.topk_ref(r, valid, k)
+                assert np.array_equal(got, want), (w, valid)
+    masked = ip.bf16(rng.standard_normal(W))
+    masked[300:] = ip.NEG  # an all-NEG tail (segments 1.. empty of live scores)
+    assert np.array_equal(ip.topk_two_stage(masked, 300, K, SEG), ip.topk_ref(masked, 300, K))
+
+
+def tables_for(rm_cls, users, live, rpu, seed=0, row0=0):
+    g = torch.Generator().manual_seed(seed)
+    cos, sin = torch.randn(CTX, 64, generator=g), torch.randn(CTX, 64, generator=g)
+    if rm_cls is PagedRows:
+        pool = mk_pool(users, seed + 2, extra=400)  # > 255 pages: a narrow page-id field would truncate
+        rm = PagedRows(pool, CTX)
+    else:
+        pool, rm = None, StaticRows(CTX)
+    shape = qs.QsaShape(2048, 8, 1, 256, 64, 4, 128, 4, 2048, users, CTX, 0, rm)
+    return pool, rm, qs.StepInputs(shape, row0, cos, sin, live, rpu)
+
+
+@pytest.mark.parametrize(
+    "row0,users,live,rpu", [(0, 4, 2, 2), (0, 4, 4, 2), (0, 8, 3, 1), (16, 8, 4, 2), (16, 16, 5, 1)]
+)
+def test_t6_it_tile_feed(row0, users, live, rpu):
+    """``it_tile``: live lane -> the page of its position; idle / released / dead pool lane -> scratch; static -> the slab tile; independent re-derivation from the pool table."""
+    pool, rm, si = tables_for(PagedRows, users, live, rpu, row0=row0)
+    lt = LaneTables(si, {"it_pos", "it_tile"})
+    rng = np.random.default_rng(users)
+    pool.release(0) if users > 1 and live > 1 else None  # an inactive (released) lane
+    for _ in range(8):
+        lp = rng.integers(0, CTX - 2, size=live * rpu)
+        out = lt(lp.tolist())
+        P = out["it_pos"][0].reshape(32).numpy().astype(np.int64)
+        tile = out["it_tile"][0].reshape(32).numpy().astype(np.int64)
+        for lane in range(users * rpu):
+            u = lane // rpu
+            alive = lane < live * rpu and pool.mapped[u] > 0 and bool(rm.live[u])
+            want = int(pool.table[u, P[si.row0 + lane] >> 7]) if alive else SCRATCH
+            assert tile[si.row0 + lane] == want, (lane, alive)
+        assert (tile[si.row0 + users * rpu :] == 0).all()
+        assert out["it_tile"][1:] == (ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+
+
+def test_t6b_static_tile_is_the_slab_formula():
+    pool, rm, si = tables_for(StaticRows, 4, 3, 2)
+    out = LaneTables(si, {"it_pos", "it_tile"})([5, 700, 4000, 129, 258, 3000])
+    P = out["it_pos"][0].reshape(32).numpy().astype(np.int64)
+    tile = out["it_tile"][0].reshape(32).numpy().astype(np.int64)
+    for lane in range(8):
+        assert tile[si.row0 + lane] == (lane // 2) * (CTX // PAGE + 1) + (
+            P[si.row0 + lane] >> 7
+        )  # ring_user * lane_tile_rows + (row >> 5)
+
+
+def test_t7_gather_is_pool_at_table():
+    pool = mk_pool(2, 1)
+    p = ip.IdxPool(pool.n_pages)
+    prefill(pool, p, 1, 30, 2500)
+    for nb in (1, 31, 32, 33, 500, 625):
+        st = ip.gather_stage(p, pool.table[1], nb)
+        assert st.shape[0] == -(-nb // BLOCKS) * BLOCKS
+        assert np.array_equal(st[:nb], keys(30, 0, nb))
