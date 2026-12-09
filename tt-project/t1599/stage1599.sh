@@ -98,6 +98,22 @@ adapters)
     /home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors $BOX:$T/models/lightx2v-h3-turbo/
   $X sha SHA256SUMS.adapters models/lightx2v-h3-turbo adapters
   ;;
+cache)
+  # Our own Flash transformer leaf (36 G; written by our blx04 jobs 623 and 632, its manifest carries no content key and
+  # its folder name the Flash file's digest), copied so the box need not convert it in device jobs that each push the
+  # serving worker out. Never sulphur's cache (its answer b): a leaf that is a link on blx04 (text encoder, audio
+  # decoder, vision tower: they point into sulphur's cache there) is refused here and is built on the box by the job.
+  LEAF=transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9/TP4_0_SP8_1_mesh4x8_bf16
+  SRC=/home/smarton/fasth3/data/t1444/dit_cache/minimax-h3/$LEAF; DP=$T/cache/dit/minimax-h3/${LEAF%/*}; DN=${LEAF##*/}
+  [ -d $SRC ] && [ ! -L $SRC ] && [ ! -L ${SRC%/*} ] && [ -z "$(find $SRC -type l | head -n 1)" ] || { echo "cache: $SRC is not a real folder of our own"; exit 3; }
+  [ "$(stat -c %U $SRC)" = smarton ] || { echo "cache: $SRC is not ours"; exit 3; }
+  n=$(find $SRC -type f | wc -l); b=$(find $SRC -type f -printf '%s\n' | awk '{s += $1} END {print s}')
+  $SSH $BOX "[ \"\$(cat $T/LANE)\" = $T ] && mkdir -p $DP && if [ -e $DP/$DN ]; then echo 'CACHE_THERE $DP/$DN'; exit 9; fi" || { r=$?; [ $r = 9 ] && exit 0; exit $r; }
+  # at most 50 MB/s: the box serves users over the same line
+  "${RS[@]}" --bwlimit=50000 $SRC/ $BOX:$DP/.copy-$DN/
+  $SSH $BOX "cd $DP && [ \"\$(find .copy-$DN -type f | wc -l)\" = $n ] && [ \"\$(find .copy-$DN -type f -printf '%s\n' | awk '{s += \$1} END {print s}')\" = $b ] \
+    && mv .copy-$DN $DN && touch $T/DONE-cache-flash && echo \"CACHE_OK $DP/$DN: $n files, $b bytes\""
+  ;;
 route)
   # the entry route and the stream-hold check, exactly as sulphur's answer to question (c) names them
   R=${2:?broker or yield}; shift 2; H="$*"
@@ -106,5 +122,5 @@ route)
   case $H in *[!A-Za-z0-9_./\ =:,-]*) echo "route: the hold check has a character this script does not pass on"; exit 2 ;; esac
   printf 'route=%s\nhold=%s\n' "$R" "$H" | $SSH $BOX "[ \"\$(cat $T/LANE)\" = $T ] && cat > $T/ROUTE.new && mv $T/ROUTE.new $T/ROUTE && cat $T/ROUTE"
   ;;
-*) echo "lane, small, build, tree, box, weights-fetch, more-fetch, adapters or route"; exit 2 ;;
+*) echo "lane, small, build, tree, box, weights-fetch, more-fetch, adapters, cache or route"; exit 2 ;;
 esac

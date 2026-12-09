@@ -2,16 +2,16 @@
 
 Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST (America/Toronto).
 
-## State (02:50 EST 12-09, run 6093)
+## State (03:25 EST 12-09, run 6116)
 
 | cell | state |
 | --- | --- |
 | allowed | done: `ttp config FastH3 machines.allowed` names om-f3-gbh02 |
 | exception | present: run 6058's Restrictions block shows the message-id-4386 exception (a permitted device job may run on a serving box of the machine list "as long as it's not actively serving", a set-up task's proof clip too). The proof clip still needs an idle window |
 | note | sent: note d65a4004a705ef5f to sulphur (questions a-e) and the one re-ask 7d1c73a5e09422e2 (queued in FastH3's outbox at 02:30 EST). ANSWERED on sulphur's side: its task #9933 (done, read with `ttp task sulphur show 9933 --json` at 02:40 EST) sent reply note d701e0fcf83afa85 for f302, still queued in sulphur's outbox (numbers 24-26), not in our inbox yet. The answer as its record gives it is in 'Sulphur's answer' below. Wait (coordinator update 02:36 EST): `ttp ack-wait probe --from sulphur --hash 7d1c73a5e09422e2 || ttp ack-wait probe --from sulphur --hash d65a4004a705ef5f` |
-| setup | open: nothing has been written on f302 (02:45 EST: `/mnt/sulphur/fasth3` and `/READY` do not exist there). Run 6093 did not start it: the coordinator's 02:36 EST update limits that run to the hand-off. The small stage is ready on blx04 (`stage1599.sh prep`: `/home/smarton/fasth3/data/t1599/stage`, 256 M, tree ba296b215de6, 13 files in SHA256SUMS.small) |
+| setup | done on the CPU and disk side (run 6116, ledger change 8516): lane folder `/mnt/sulphur/fasth3` on f302 holds tree ba296b215de6, build f1d42f712847 copied from blx04 (2.0 G, no compile), venv (torch 2.11.0+cpu), import check OK (ttnn from the copied build), links to sulphur's weights (flash 1, base 9, transformer 1 link), sha256 of what the links point at equal to blx04's lists (see the run 6116 paragraph for which markers exist), ROUTE. Open: our own Flash transformer cache leaf by rsync (`stage1599.sh cache`), the other leaves are built by the first job (`build.env`) |
 | wrapper | written and tested here (submit1599.sh: parser on 12 status variants, gates against a stub broker in `/home/smarton/fasth3/data/t1599/test/lane`); not on the box; it submits nothing until `$T/ROUTE` is written from sulphur's answer to (c) |
-| proof-clip | open: needs the set-up and an idle window. Coordinator update 01:50 EST: f302 is actively serving (18 user H3 jobs queued on f202 and f302 since 01:12 EST, sulphur note e7ea897db0b48140): no device open until that batch has drained and the box shows no user job or stream |
+| proof-clip | open: needs an idle window. 03:12 EST: sulphur's `ltx-idle-check` on f302 read `busy: 0 job(s) running, 10 pending` (rc 1); at 03:03 EST it read idle. No device job was sent |
 | ready | open |
 
 No ledger entry yet: nothing was changed on the box (read-only reads under `ttp lock --shared om-f3-gbh02`).
@@ -22,6 +22,27 @@ the answer to (a) in its result: "f302: /mnt/sulphur/fasth3, 250 G cap". So the 
 transit. This run's Restrictions block shows the message-id-4386 exception. `ttp occupancy om-f3-gbh02 --step test` at 02:54 EST:
 "free - may run" (no source registered for this box: sulphur's `ltx-idle-check` on the box is the gate that counts). Nothing
 written on f302, no device opened, no ledger entry. Handed off `waiting`, retry at once at deep tier, to do 'Exact next step' 1-3.
+
+Run 6116 (deep wake, 03:00-03:30 EST 12-09): set-up done.
+- `stage1599.sh lane`, `small`: lane folder made (5.4 T free there), DONE-small. Ledger change 8516 (undo: `ssh om-f3-gbh02 rm -rf /mnt/sulphur/fasth3`).
+- Detached `setup1599.sh` (run folder 6116, `setup1599.log`): build copy + venv in 169 s, import check OK. Then a fault of our
+  own: box1599.sh's link branch had `${3:?sulphur's folder}`; the apostrophe opened a quote that swallowed the branch's end, so
+  `box link flash` ran on into `fetch` and downloaded Flash (26 G) and 9 G of the base model from public Hugging Face (no
+  token) into `models/` of our own lane folder, from about 03:09 to 03:12 EST. Stopped by its two pids (2374496, 2374509),
+  the copies and `hf-home` removed (all inside the lane folder), script fixed (commit 715d1bac2c47), re-staged, and run again
+  as `setup1599b` (log `setup1599b.log`): LINK_END flash 1 link, base 9 links, transformer 1 link; SHA_OK flash (9 files).
+  Nothing of sulphur's was written. Sulphur is told in the note before the first job.
+- job1599.sh now also gives the chips back by itself when the hold check of ROUTE reads busy twice in a row (read every 2 s;
+  tested with stubs in `/home/smarton/fasth3/data/t1599/test/watch`): the broker's preempt alone would make a user wait.
+- Cache leaves: blx04's text encoder, audio decoder and vision tower leaves are links into sulphur's cache
+  (`/home/sulphur/tt_dit_cache/...`), so they are NOT copied (sulphur's answer b); the job builds them on the box with
+  `tasks/build.env` (T1588_BUILD=1; on c21u08 task 1593 measured text encoder 40.9 s, VAE decoder 28.8 s, the rest under 5 s
+  each). The leaves whose names end in a key (VAE decoder, VAE encoders, vision tower) carry the weights file's path, size
+  and mtime, so they differ per box anyway. Only the Flash transformer leaf is our own real folder on blx04 (36 G, 505 files,
+  manifest without a content key, folder name carries the Flash file's digest 914cbb9c38f9, the same on c21u08): it is
+  copied by `stage1599.sh cache` (rsync at most 50 MB/s, to `.copy-<leaf>`, renamed once file count and bytes agree,
+  marker DONE-cache-flash). With it one job should hold the remaining builds and the proof clip (1593: load 46-98 s, the two
+  clips about 50 s); without it the first job spends most of its 570 s converting the transformer.
 
 ## Box facts (read-only reads, 01:10-01:26 EST)
 
@@ -132,17 +153,16 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
 
 ## Exact next step
 
-1. Once the probe passes (or the coordinator wakes the task): read the reply; if it names the same folder,
-   `echo /mnt/sulphur/fasth3 > tt-project/t1599/LANE` (tp-commit), then under `ttp lock om-f3-gbh02 --`:
-   `stage1599.sh lane`, `small`, then detached `build` (`ttp detach stage-build --lock om-f3-gbh02 -- ...`), `box venv`,
-   `box check`, `box link flash /mnt/sulphur/srv/models/hyperflow-flash/fl2va_bf16`, `box link` of minimax-h3
-   (`/mnt/sulphur/models/minimax-h3`), `box sha ...`, `adapters` only if a Flash clip needs them,
-   `route broker python3 /home/sulphur/ltx-server/deploy/host/ltx-idle-check`. Ledger entry in the same run:
-   `ttp machines change add om-f3-gbh02 "FastH3 lane folder /mnt/sulphur/fasth3 (tree, build copy, venv, links to sulphur's weights; at most 250 G) for o634" --undo "ssh om-f3-gbh02 rm -rf /mnt/sulphur/fasth3" --expires <t>`.
-2. Cache leaves: bring our own from blx04 by rsync if the link is fast (text encoder 50 G, Flash transformer 38 G), else
-   build them in device jobs of at most 570 s in idle windows.
-3. Only in an idle window (ltx-idle-check rc 0, `ttp occupancy` free, broker gate GO), after `ttp note --to sulphur`:
-   `send1599.sh check`, `send1599.sh submit p1 570 flashon-f302` (the first job may end STOPPED while cache leaves
-   build: send it again in the next idle window), hand off waiting on `send1599.sh wait`, then `send1599.sh after`
-   (tell sulphur the job ended; WORKER_NOT_BACK: tell sulphur at once), `send1599.sh rows flashon-f302`,
-   `send1599.sh ready`, `ttp note "READY: f302 <lane>/READY <bytes equal or not>"`, `ttp obligation receipt o634`.
+1. If `setup1599b` has not ended: `ttp detach --check tt-project/state/runs/6116/setup1599b.rc`; its log must show SHA_OK
+   base, the ROUTE lines and SETUP_PROOF_READY (SHA_OK transformer and SETUP_OK are for the lane's other clips).
+2. Cache: `ttp detach --lock om-f3-gbh02 --idle-ok "rsync to f302" cache1599 -- tt-project/t1599/stage1599.sh cache`
+   (CACHE_OK or CACHE_THERE; marker DONE-cache-flash on the box).
+3. Only in an idle window (on the box `python3 /home/sulphur/ltx-server/deploy/host/ltx-idle-check` rc 0,
+   `ttp occupancy om-f3-gbh02 --step test` free, `send1599.sh check` GO), after `ttp note --to sulphur` (the text must also
+   own up to the 3-minute Hugging Face fetch of 03:09 EST): `send1599.sh submit p1 570 flashon-f302 build.env` (the job
+   may end STOPPED while leaves build or when a user arrives: send it again in the next idle window with a new tag), hand
+   off waiting on `send1599.sh wait`, then `send1599.sh after` (tell sulphur the job ended; WORKER_NOT_BACK: tell sulphur
+   at once), `send1599.sh rows flashon-f302`, `send1599.sh ready`,
+   `ttp note "READY: f302 /mnt/sulphur/fasth3/READY <bytes equal or not>"`, `ttp obligation receipt o634`.
+4. First job: read `jobs/<tag>/hold.out` and the `hold check` lines of the broker log: if sulphur's idle check reads busy
+   only because our own job runs, the watch stops the job early for nothing; then tell sulphur and narrow the watch.
