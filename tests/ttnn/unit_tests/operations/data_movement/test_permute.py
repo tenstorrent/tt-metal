@@ -181,15 +181,37 @@ def test_permute_negative_dim(device, h, w, dtype):
     assert_equal(torch_output_tensor, output_tensor)
 
 
-def test_permute_bfloat8(device):
-    torch.manual_seed(2005)
-    input_a = torch.randn(1, 160, 32, 32)
-    torch_output = torch.permute(input_a, (0, 2, 3, 1))
+def _one_exponent_input(shape, seed=0):
+    """Values in +-[1, 2) for a block float. They share one exponent, so values an op moves into another block of the
+    tile come back exactly."""
+    torch.manual_seed(seed)
+    magnitude = 1 + torch.rand(shape)
+    return torch.where(torch.rand(shape) < 0.5, -magnitude, magnitude)
 
-    tt_input = ttnn.from_torch(input_a, device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b)
-    tt_output = ttnn.permute(tt_input, (0, 2, 3, 1))
-    tt_output = ttnn.to_torch(tt_output)
-    assert_with_pcc(torch_output, tt_output, 0.9999)
+
+def _mixed_exponent_input(shape, seed=0):
+    """Integers whose range (+-1, +-3 or +-7) changes every 16 values of the last dim, so block-float blocks get
+    different shared exponents. Integers up to 7 in magnitude are exact under any of those exponents, so values an op
+    moves into another block still come back exactly."""
+    torch.manual_seed(seed)
+    groups = (*shape[:-1], -(-shape[-1] // 16))
+    limit = torch.tensor([1.0, 3.0, 7.0])[torch.randint(0, 3, groups)].repeat_interleave(16, dim=-1)[..., : shape[-1]]
+    return torch.round((torch.rand(shape) * 2 - 1) * limit)
+
+
+@pytest.mark.parametrize(
+    "shape, dims",
+    [(shape, dims) for shape in [(2, 3, 32, 64), (2, 3, 32, 60)] for dims in itertools.permutations(range(4))]
+    + [((1, 160, 32, 32), (0, 2, 3, 1))],
+)
+@pytest.mark.parametrize("make_input", [_one_exponent_input, _mixed_exponent_input], ids=["one_exp", "mixed_exp"])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+def test_permute_block_float(device, dtype, make_input, dims, shape):
+    tt_input = ttnn.from_torch(make_input(shape, seed=2005), device=device, layout=ttnn.TILE_LAYOUT, dtype=dtype)
+    expected = ttnn.to_torch(tt_input).permute(dims).contiguous()
+    tt_output = ttnn.permute(tt_input, dims)
+    assert tt_output.dtype == dtype, f"Unexpected dtype: {tt_output.dtype}"
+    assert_equal(expected, ttnn.to_torch(tt_output))
 
 
 @pytest.mark.parametrize(
