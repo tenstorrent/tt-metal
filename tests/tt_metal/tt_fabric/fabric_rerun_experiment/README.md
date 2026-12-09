@@ -39,17 +39,17 @@ R6 counts: a link counter that moved is a failure of the cell even when the reru
 
 | cell | single host | two hosts |
 |---|---|---|
-| S0 plain clean close | 10/10 all-gather pairs | **FAIL** (W1 pass; W2's rerun moved c06u02's uncorrected-FEC counters, R6; W3 skipped) |
-| S5 idle open/close loop | 25 pairs, 50 opens | **FAIL** (1 of 2: the second dropped c06u02's sixteen cross-host links, R6) |
+| S0 plain clean close | 10/10 all-gather pairs | W1 pass 2 of 2; W2 **FAIL** 0 of 2 and W3 **FAIL** 2 of 3 on R6 only (uncorrected codewords on one host's links during traffic or an idle retrain); every rerun opened with no reset |
+| S5 idle open/close loop | 25 pairs, 50 opens | **FAIL** 11 of 12 under the rule: 10 of 10 on c08 (counters flat); the one failure dropped c06u02's sixteen cross-host links (R6) |
 | S6 soak then close | 30 min, 9.25 M all-gathers, rerun 0.14 s | **FAIL** on R6 only (c08 pair): 24.5 min of traffic, close, rerun with no reset, 18.7 min more (R5 holds, no retrain); uncorrected codewords on all 16 cross-host channels of both hosts during both runs |
 | S7 single-ERISC | 1/1 | pass (open 234 s cold, 44 s rerun) |
 | S8 bounded waits / dispatch | operation timeout 30 s: 1/1 | op timeout 30 s on W1: pass; slow dispatch on W3: pass after the node-local kernel cache (open 308 s cold, 37 s rerun; sync timeout on the shared NFS cache before); slow dispatch with a 120 s sync window: pass |
 | S9 1D vs 2D, mux | 1D mux, 2D mux: 2/2; native 2D: 1/1 | no two-host cell on main: 1D is single-mesh only, the mux is refused on a multi-mesh fabric with an inter-mesh VC |
 | S10 skew at close | not applicable | the two hosts' closes start within 0.1 s (4 s once: an open 4 s slower on one rank); close 0.02 to 0.14 s |
 | two MPI ranks on one host | 2 chips per rank 2/2, 1 chip per rank 1/1 | the campaign |
-| S1 S2 S3 S4 close under traffic / backpressure / open connection | queued-at-close only (1/1) | S1 flood pass 1 of 1 (900 M packets, close 0.02 s); S2 one-way pass; S4a pass 3 of 3; S2 both ways and S4b **FAIL** on uncorrected-FEC noise of c10u08's chip 3 / chip 19 channels; S1 tracked **FAIL**: after the 30 s operation timeout the close waits 30 s per chip for all 32, and the 15 min job clock cut it (25 min clock queued); S3 not built |
+| S1 S2 S3 S4 close under traffic / backpressure / open connection | queued-at-close only (1/1) | every close under load reran with no reset (R5): S1 flood pass 1 of 1; S2 one-way pass; S4a pass 3 of 3; S4b 2 of 4 and S2 both ways 0 of 2 **FAIL** on R6 (c10u08 chip 3 / 19, c08u08 chip 27 codewords); S1 tracked **FAIL** on R6 only once its clock was long enough: a close after the 30 s operation timeout is 32 x 30 s = 990 s per host, serial; S3 not built |
 | S11 link down under the close | not run | not built |
-| E1 to E6 the endings | not run | **FAIL**, not luck: E1 3 of 3, E5 4 of 4, E6 3 of 3, E4 under traffic 3 of 3, E3 1 of 1 all need a reset (the same few cores); E4 during init came back; E2 (a raise that reaches the close) passed 1 of 1 |
+| E1 to E6 the endings | not run | **FAIL**, not luck: E1 3 of 3, E5 4 of 4, E6 3 of 3, E4 under traffic 3 of 3, E3 3 of 3 all need a reset, on the same four cores on two pairs (devices 16, 17, 24 core 25-25; device 25 core 23-25); E4 during init came back; E2 (a raise that reaches the close) reran with no reset 3 of 3, 2 of 3 under the rule (R6 codewords once) |
 
 What the two results say together: the clean path of main meets R5 on one host and on two, for the ttnn path
 and the native fabric path, with or without the mux, in both ERISC modes, under slow dispatch and a bounded
@@ -59,8 +59,8 @@ FEC, resends, drops) move on both. The endings are measured on two pairs (c10, c
 back; Ctrl-C, a dead daemon, a kill-all and one SIGKILLed rank with routers running do not, failing on a few
 Ethernet cores near the same chips every time. The close under load passes for the untracked flood, the one-way
 cross-host flood and a connection left open; a close after an operation timeout is a 32 x timeout serial wait.
-The soak comes back across a close with no reset. Still open: repeats on a clean pair (queued), the dead-link close
-(S11) and the backpressured receiver (S3), neither built; see [plan.html](plan.html#coverage) for the coverage table and the plan.
+The soak comes back across a close with no reset. R5 (the rerun opens with no reset) failed only on the endings that skip the close; every clean-cell failure under the
+rule is R6 link noise on a few links of each pair. Still open: the dead-link close (S11) and the backpressured receiver (S3), neither built; see [plan.html](plan.html#coverage) for the coverage table and the plan.
 
 ## Single-host testing first
 

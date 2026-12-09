@@ -308,47 +308,240 @@ Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; com
 |---|---|---|---|---|---|---|---|---|---|
 | S6-soak | W2soak | none | exit 0 in 1468.4s, ranks [0, 1] | exit 0 in 1121.7s, ranks [0, 1] | bh-glx-120-c08u08: 16 ch uncorr FEC, shm +33; bh-glx-120-c08u02: 16 ch uncorr FEC, shm +33 | bh-glx-120-c08u08: 18 ch uncorr FEC; bh-glx-120-c08u02: 16 ch uncorr FEC | ✅ | ❌ | link counters moved |
 
-Every ending and the close-under-load cells again, each repeat its own job with a fresh validation
-(`aggregate_cells.py`; invalid runs are the ones where the ending never fired, the job clock cut the cold open, the senders shared a router, or the driver cut the rerun):
+#### Jobs 266637 to 266647: the clean-pair repeats, c08u02/c08u08 (9 December, 01:30 to 05:30 UTC)
+
+The step-1 chain of the plan: every verdict that rested on a bad cable or a short clock, run again on the pair
+that had just passed validation, plus E2 and E3 twice more. All eleven validations passed.
+
+- **S0** W1 pass; W2 and W3 (3 repeats) open with no reset every time (R5), W2 and W3#3 fail R6 on this
+  pair's own noise (18 cross-host channels of c08u08 during 11 min of traffic; one retrain with 8 uncorrected
+  codewords on c08u02 chip 3 channels 0/1 after an idle probe). **S5** 10 of 10 cycles pass, counters flat.
+- **S2 two-way flood** and **S4 close after TERMINATED**: close under load, rerun with no reset (R5); S4b passes
+  outright, S2 fails R6 on 8 and 15 uncorrected codewords on c08u08 chip 27 channels 0/1, an internal link.
+- **S1 tracked flood, 25 min clock**: the close completes in 990 s on both ranks (32 chips x the 30 s operation
+  timeout, serial), the process exits 0, the rerun opens with no reset and does the same again (990 s close).
+  R6 fails on the same two internal links (chip 3 and chip 27, 6 to 8 codewords each).
+- **E2 raise**, three valid runs now: the raise never hangs (337 to 341 s), the rerun opens on both ranks in
+  36 to 42 s with no reset every time; the third fails R6 on chip 27's 8 codewords. 2 of 3 under the rule.
+- **E3 one rank SIGKILLed**, three valid runs: the rerun fails every time, and on this pair the stuck cores are
+  the c10 set exactly: devices 16, 17, 24 at core 25-25 and device 25 at core 23-25. The same four cores on two
+  pairs, on five of five kills.
+
+What R5 and R6 say separately across the whole campaign: R5 (the rerun opens with no reset) failed only on the
+endings that skip the close (E1 E3 E4 E5 E6) and never on a clean close, a raise, a flood or a soak. R6 (link
+counters flat) is what fails the clean cells under the rule, always single-digit to low-thousands uncorrected
+codewords on the same few links of each pair (c06u02's cross-host ports, c10u08 chips 3 and 19, c08 chip 3,
+chip 27 and the cross-host ports under sustained traffic), never a retrain under load, never a CRC.
+
+#### Job 266637
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `27c421e0429`.
+
+| validation before | result |
+|---|---|
+| S0 | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| S0-W1 | W1 | none | exit 0 in 17.1s, ranks [0, 1] | exit 0 in 16.6s, ranks [0, 1] | bh-glx-120-c08u08: shm +33; bh-glx-120-c08u02: shm +33 | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass |
+
+#### Job 266638
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `27c421e0429`.
+
+| validation before | result |
+|---|---|
+| S0 | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| S0-W2 | W2 | none | exit 0 in 722.7s, ranks [0, 1] | exit 0 in 350.7s, ranks [0, 1] | bh-glx-120-c08u08: 18 ch uncorr FEC, shm +33; bh-glx-120-c08u02: shm +33 | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ❌ | link counters moved |
+
+#### Job 266639
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `27c421e0429`.
+
+| validation before | result |
+|---|---|
+| S0 | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| S0-W3#1 | W3 | none | exit 0 in 336.8s, ranks [0, 1]; open r0 313.0s, r1 306.1s, close skew 1.65s | exit 0 in 44.5s, ranks [0, 1]; open r0 22.1s, r1 15.3s, close skew 0.00s | bh-glx-120-c08u08: shm +33; bh-glx-120-c08u02: shm +33 | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass |
+| S0-W3#2 | W3 | none | exit 0 in 37.9s, ranks [0, 1]; open r0 17.4s, r1 14.7s, close skew 0.04s | exit 0 in 43.3s, ranks [0, 1]; open r0 18.3s, r1 14.5s, close skew 0.00s | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass |
+| S0-W3#3 | W3 | none | exit 0 in 46.7s, ranks [0, 1]; open r0 17.6s, r1 11.4s, close skew 3.16s | exit 0 in 47.9s, ranks [0, 1]; open r0 19.1s, r1 14.6s, close skew 0.01s | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: 2 ch retrained, 2 ch uncorr FEC | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ❌ | link counters moved |
+
+#### Job 266640
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `27c421e0429`.
+
+| validation before | result |
+|---|---|
+| S5 | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| S5-idle#1 | W3 | none | exit 0 in 329.1s, ranks [0, 1]; open r0 315.5s, r1 315.7s, close skew 3.13s | exit 0 in 27.6s, ranks [0, 1]; open r0 17.0s, r1 14.4s, close skew 0.04s | bh-glx-120-c08u08: shm +33; bh-glx-120-c08u02: shm +33 | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass |
+| S5-idle#2 | W3 | none | exit 0 in 25.1s, ranks [0, 1]; open r0 16.5s, r1 11.5s, close skew 3.22s | exit 0 in 26.5s, ranks [0, 1]; open r0 16.3s, r1 14.8s, close skew 0.02s | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass |
+| S5-idle#3 | W3 | none | exit 0 in 26.3s, ranks [0, 1]; open r0 16.5s, r1 11.4s, close skew 3.15s | exit 0 in 25.9s, ranks [0, 1]; open r0 16.7s, r1 14.6s, close skew 0.12s | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass |
+| S5-idle#4 | W3 | none | exit 0 in 26.4s, ranks [0, 1]; open r0 16.5s, r1 14.5s, close skew 0.13s | exit 0 in 25.9s, ranks [0, 1]; open r0 16.6s, r1 14.5s, close skew 0.06s | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass |
+| S5-idle#5 | W3 | none | exit 0 in 26.3s, ranks [0, 1]; open r0 16.4s, r1 14.7s, close skew 0.04s | exit 0 in 30.5s, ranks [0, 1]; open r0 17.4s, r1 14.3s, close skew 0.04s | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass |
+| S5-idle#6 | W3 | none | exit 0 in 25.9s, ranks [0, 1]; open r0 16.2s, r1 14.5s, close skew 0.01s | exit 0 in 24.3s, ranks [0, 1]; open r0 15.7s, r1 11.1s, close skew 3.24s | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass |
+| S5-idle#7 | W3 | none | exit 0 in 25.1s, ranks [0, 1]; open r0 15.9s, r1 11.1s, close skew 3.21s | exit 0 in 24.8s, ranks [0, 1]; open r0 15.8s, r1 11.1s, close skew 3.19s | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass |
+| S5-idle#8 | W3 | none | exit 0 in 33.7s, ranks [0, 1]; open r0 23.4s, r1 22.0s, close skew 0.03s | exit 0 in 26.8s, ranks [0, 1]; open r0 16.0s, r1 14.3s, close skew 0.04s | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass |
+| S5-idle#9 | W3 | none | exit 0 in 25.0s, ranks [0, 1]; open r0 15.7s, r1 14.1s, close skew 0.03s | exit 0 in 24.5s, ranks [0, 1]; open r0 15.8s, r1 11.2s, close skew 3.20s | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass |
+| S5-idle#10 | W3 | none | exit 0 in 25.7s, ranks [0, 1]; open r0 16.8s, r1 10.8s, close skew 3.26s | exit 0 in 25.6s, ranks [0, 1]; open r0 15.8s, r1 13.9s, close skew 0.12s | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass |
+
+#### Job 266641
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `27c421e0429`.
+
+| validation before | result |
+|---|---|
+| S2 | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| S2-flood-remote | W4 | none | exit 0 in 316.5s, ranks [0, 1] | exit 0 in 29.8s, ranks [0, 1] | bh-glx-120-c08u08: 2 ch uncorr FEC, shm +33; bh-glx-120-c08u02: shm +33 | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ❌ | link counters moved |
+
+#### Job 266642
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `27c421e0429`.
+
+| validation before | result |
+|---|---|
+| S4b | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| S4-close-after-term | W4 | none | exit 0 in 320.5s, ranks [0, 1] | exit 0 in 29.0s, ranks [0, 1] | bh-glx-120-c08u08: shm +33; bh-glx-120-c08u02: shm +33 | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass |
+
+#### Job 266643
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `27c421e0429`.
+
+| validation before | result |
+|---|---|
+| S1b | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| S1-flood-all-tracked | W4 | none | exit 0 in 1321.8s, ranks [0, 1] | exit 0 in 1020.0s, ranks [0, 1] | bh-glx-120-c08u08: shm +33; bh-glx-120-c08u02: 2 ch uncorr FEC, shm +33 | bh-glx-120-c08u08: 2 ch uncorr FEC; bh-glx-120-c08u02: flat | ✅ | ❌ | link counters moved |
+
+#### Job 266644
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `27c421e0429`.
+
+| validation before | result |
+|---|---|
+| E2 | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| E2-raise | W3 | none | exit 1 in 336.2s, ranks [0]; open r0 313.8s, r1 312.6s, close skew 0.62s | exit 0 in 45.8s, ranks [0, 1]; open r0 26.1s, r1 23.5s, close skew 0.00s | bh-glx-120-c08u08: shm +33; bh-glx-120-c08u02: shm +33 | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ✅ | pass (expected to fail) |
+
+#### Job 266645
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `27c421e0429`.
+
+| validation before | result |
+|---|---|
+| E3 | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| E3-kill-rank | W3 | kill_rank | exit 137 in 352.4s, ranks []; open r0 340.9s, r1 335.1s | exit 1 in 85.3s, ranks []; **Try resetting the board** | bh-glx-120-c08u08: 16 ch retrained, 16 ch uncorr FEC, shm +33; bh-glx-120-c08u02: 16 ch uncorr FEC, shm +33 | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ❌ | ❌ | rerun failed (expected to fail) |
+
+#### Job 266646
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `27c421e0429`.
+
+| validation before | result |
+|---|---|
+| E2 | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| E2-raise | W3 | none | exit 1 in 337.3s, ranks [0]; open r0 313.7s, r1 309.7s, close skew 2.80s | exit 0 in 36.3s, ranks [0, 1]; open r0 16.7s, r1 14.6s, close skew 0.05s | bh-glx-120-c08u08: 2 ch uncorr FEC, shm +33; bh-glx-120-c08u02: shm +33 | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ✅ | ❌ | link counters moved (expected to fail) |
+
+#### Job 266647
+### Two-host campaign
+
+Hosts: `bh-glx-120-c08u02, bh-glx-120-c08u08`; launcher `bh-glx-120-c08u02`; commit `27c421e0429`.
+
+| validation before | result |
+|---|---|
+| E3 | skipped: validated before the job |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| E3-kill-rank | W3 | kill_rank | exit 137 in 323.9s, ranks []; open r0 312.4s, r1 308.9s | exit 1 in 79.2s, ranks []; **Try resetting the board** | bh-glx-120-c08u08: shm +33; bh-glx-120-c08u02: shm +33 | bh-glx-120-c08u08: flat; bh-glx-120-c08u02: flat | ❌ | ✅ | rerun failed (expected to fail) |
+
+
+Every cell across every two-host job (`aggregate_cells.py`; invalid runs are the ones where the ending never fired, the job
+clock cut the cold open or the close, the senders shared a router, the driver cut the rerun, or the shared kernel cache
+tripped the router sync):
 
 | cell | runs | result | per run (job: verdict) |
 |---|---|---|---|
+| S0-W1 | 2 of 2 passed | pass | 260412: pass; 266637: pass |
+| S0-W2 | 0 of 2 passed | **FAIL** | 260412: link counters moved; 266638: link counters moved |
+| S5-idle | 11 of 12 passed | **FAIL** | 260412: pass; 260412: link counters moved; 266640: pass; 266640: pass; 266640: pass; 266640: pass; 266640: pass; 266640: pass; 266640: pass; 266640: pass; 266640: pass; 266640: pass |
+| S7-single-erisc | 1 of 1 passed | pass | 260412: pass |
+| S8-optimeout | 1 of 1 passed | pass | 260412: pass |
+| S8-slow-dispatch | 1 of 1 passed | pass | 260412: invalid; 260583: invalid; 260586: pass |
+| S8-slow-dispatch-sync120 | 1 of 1 passed | pass | 260586: pass |
+| S9-1d | 0 of 1 passed | **FAIL** | 260586: clean run failed |
+| S6-soak | 0 of 1 passed | **FAIL** | 260586: invalid; 260597: invalid; 262784: invalid; 266464: link counters moved |
+| S9-2d-mux | 0 of 1 passed | **FAIL** | 260597: clean run failed |
 | E4-job-timeout | 0 of 3 passed | **FAIL** (expected to fail on main) | 262772: link counters moved; 262868: rerun failed; 263034: rerun failed |
 | E1-ctrl-c | 0 of 3 passed | **FAIL** (expected to fail on main) | 262773: rerun failed; 263031: rerun failed; 263037: rerun failed |
-| E3-kill-rank | 0 of 1 passed | **FAIL** (expected to fail on main) | 262774: invalid; 266461: rerun failed |
+| E3-kill-rank | 0 of 3 passed | **FAIL** (expected to fail on main) | 262774: invalid; 266461: rerun failed; 266645: rerun failed; 266647: rerun failed |
 | E5-kill-daemon | 0 of 4 passed | **FAIL** (expected to fail on main) | 262775: rerun failed; 262898: rerun failed; 263032: rerun failed; 263038: rerun failed |
 | E6-kill-all | 0 of 3 passed | **FAIL** (expected to fail on main) | 262776: rerun failed; 263033: rerun failed; 263039: rerun failed |
-| E2-raise | 1 of 1 passed | pass (expected to fail on main) | 262777: invalid; 262907: invalid; 266462: pass |
+| E2-raise | 2 of 3 passed | **FAIL** (expected to fail on main) | 262777: invalid; 262907: invalid; 266462: pass; 266644: pass; 266646: link counters moved |
 | S1-flood-all | 1 of 1 passed | pass | 262778: invalid; 262937: pass |
-| S1-flood-all-tracked | 0 of 1 passed | **FAIL** | 262779: invalid; 262938: invalid; 266463: clean run failed |
-| S2-flood-remote | 0 of 1 passed | **FAIL** | 262780: invalid; 262939: link counters moved |
+| S1-flood-all-tracked | 0 of 1 passed | **FAIL** | 262779: invalid; 262938: invalid; 266463: invalid; 266643: link counters moved |
+| S2-flood-remote | 0 of 2 passed | **FAIL** | 262780: invalid; 262939: link counters moved; 266641: link counters moved |
 | S2-flood-remote-oneway | 1 of 1 passed | pass | 262781: invalid; 262940: pass |
 | S4-connect-no-close | 3 of 3 passed | pass | 262782: pass; 263035: pass; 263041: pass |
-| S4-close-after-term | 1 of 3 passed | **FAIL** | 262783: pass; 263036: link counters moved; 263042: link counters moved |
-| S6-soak | 0 of 1 passed | **FAIL** | 262784: invalid; 266464: link counters moved |
+| S4-close-after-term | 2 of 4 passed | **FAIL** | 262783: pass; 263036: link counters moved; 263042: link counters moved; 266642: pass |
+| S0-W3 | 2 of 3 passed | **FAIL** | 266639: pass; 266639: pass; 266639: link counters moved |
 
 
 What the repeats settle:
 
 - **Every bad ending with routers running fails the same way, every time, on both pairs**: E1 (3 of 3), E5 (4 of 4),
-  E6 (3 of 3), E4 under traffic (3 of 3) and E3, one rank SIGKILLed (1 of 1), all leave the router kernel on 212
-  channels per host and the next open throws "Try resetting the board" on a few Ethernet cores near chips 16, 17,
-  24 (c10u02), 25 (c10u08), and devices 16 and 24 core 25-25 on the c08 pair. Not luck.
+  E6 (3 of 3), E4 under traffic (3 of 3) and E3, one rank SIGKILLed (3 of 3), all leave the router kernel on 212
+  channels per host and the next open throws "Try resetting the board" on the same four Ethernet cores on both
+  pairs: devices 16, 17 and 24 core 25-25, device 25 core 23-25. Not luck, and not a cable.
 - **E4 during init** (the one that came back) is the exception that proves it: nothing was running, so the open's
   own cleanup sufficed.
 - **E2, a raise that still reaches the close**: rank 1's `finally` closed its mesh (0.13 s) before the exception
   ended the process, rank 0 finished and closed, tt-run ended the job with exit 1, and every core was at base on
-  both hosts. From the device's side it is a clean exit, and on the c08 pair its rerun opened in 42 s with no reset (1 of 1).
+  both hosts. From the device's side it is a clean exit, and on the c08 pair its rerun opened in 36 to 42 s with no reset
+  three times out of three (2 of 3 under the rule: the third run logged 8 uncorrected codewords on an internal link).
 - **The close under load**: the full intra-mesh flood (S1, 900 M packets in 5 s, close 0.02 s under it), the
   one-way cross-host flood and the connection left open (S4a, 2 of 2) pass; S2 both ways and S4b's second run
   are failures under the rule for single-digit uncorrected-FEC counts on c10u08's chip 3 and chip 19 channels,
   which appear in unrelated cells and point at marginal links on that host rather than at the close.
 - **The tracked flood** (S1 tracked) found that a close after an operation timeout waits the timeout once per chip,
-  serially, and never stops the workload: 16 min per 32-chip host. FAIL under the rule; a 25 min clock is queued.
+  serially, and never stops the workload: 990 s per 32-chip host, measured twice. With a 25 min clock the close
+  completes and the rerun opens with no reset; FAIL under the rule on internal-link codewords only.
 - **The soak** passes R5 (43 min of traffic across a close and a reset-free rerun) and fails R6 on uncorrected
   codewords on the cross-host channels of both hosts: sustained-load link quality, to be repeated on another pair.
-- Queued on the c08 pair (jobs 266637 to 266647): S0, S5, S2 both ways, S4b, S1 tracked with the long clock, E2 and
-  E3 twice each, so that every verdict rests on a clean pair and three repeats.
+- The clean-pair repeats (jobs 266637 to 266647, above) put every verdict on a validated pair with three repeats of
+  E2 and E3: S5 10 of 10, S0-W1 and S4b pass, and every remaining clean-cell failure is R6 link noise with R5 intact.
 
 Per-cell logs and censuses: `/data/rsong/jobs/fabric_rerun/job-<id>/campaign/<cell>/` (`run.log`, `rerun.log`,
 `C0/ C1/ C2/` censuses per host), `campaign-summary.json` per job; `build_campaign_report.py` renders the tables.
