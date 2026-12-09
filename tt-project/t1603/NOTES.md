@@ -102,3 +102,14 @@ ltx-rt 632e733c6260. Seed 44 is task 1584's (blx04). Verdict per shape by the fi
   venv and ffmpeg paths of that host in `cpu/job1603.sh`).
 - Seconds rows: blx04's host load was 34-68 on every row (over 16). Forwards are device time and repeat to 0.01 s over
   seeds; a retake at load under 16 needs a lane box.
+
+## State 02:21 EST (after the 7th compaction)
+- blx04's pause for FastH3 ended: the chain submitted off15 as broker job 389 at 02:17:40. on14 and off14 follow
+  (about 9 min a job when the broker is free); then `after1603` measures seeds 42, 43 on yyz2-c31u02 (mp4 basis).
+- `wake1603.sh` now wakes on a READY lane only while blx04 is paused and the chain has not ended; else on after1603's end.
+- m44 (seed 44 on the mp4 basis): 3 of the 4 clips of the 15 s pair staged at 02:17:38; its remote job is the first
+  full run of `cpu/job1603.sh` (remote log `/mnt/raid/smarton/fasth3-t1603/log/res-mp4-<ON label>-*.log`).
+- parity2: one rsync try timed out (rc 124) while m44 shared the link; it retries (12 tries).
+- Next run (wake): read `t1603-mp4/rows-15.txt`, `rows-14.txt`, `means.txt`; eye sheets (`t1603-mp4/look/eye-1603`)
+  through a subagent for line 9; seed 44 mp4-basis rows beside task 1584's rows; TABLE.txt section; `ttp note "ROWS
+  ..."` per shape; note to sulphur; `ttp obligation receipt o569`; remove the staged frames on yyz2-c31u02.
