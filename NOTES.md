@@ -225,3 +225,6 @@ Code stays on this branch: 16490d010193 (land head 141f1387e2f1 on ttp/t1540-...
   that never reach the change; 10 s gets no even share. Caller path at 14208 rows and the off value confirmed.
 - By eye (crop sheets quills, chest, seed 44): same scene, no seam or new artifact. Videos not played.
 - build1540l stopped, /home/smarton/fasth3/data/builds/141f1387e2f1 (partial, 1.4 G) removed. chain1540h never launched; dropped.
+
+## 2026-12-08 20:45 EST, run 5910, send-back 1 (de-slop scan)
+The hand-off check sent the hand-off back with the de-slop scan counts. Nothing fixed: result.json now has `slop_answer` (also in self_check): the findings are in tt-project/t1540 drivers and notes that never reach ltx-rt, name matches with files this task did not touch, and the one table entry of the unlanded code. Next step: none, stop.
