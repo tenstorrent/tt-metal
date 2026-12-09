@@ -60,6 +60,7 @@ ADMITTED_B = (
 )  # the validated MTP V2 ring batches (D-330 1): 2 rows per user in the 32-row tile, B > 16 refused
 PARK_POS = 0  # position of an idle lane's dummy round (any value in [0, context - 2])
 RING_CHIPS = (0, 1, 2, 3)
+DRAFT_ZERO_ENV = "QWEN4_DRAFT_ZERO"  # A12 (D-551): 1 = zero the draft chain's pages of a lane at admission (ttnn/draft_zero.py); default 0 = nothing changes
 DEFAULT_ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
 
 
@@ -178,6 +179,8 @@ def _spec():
 
 
 class Qwen4MTPForCausalLM:
+    _dz = None  # A12: ``draft_zero.DraftZero`` iff QWEN4_DRAFT_ZERO=1 (class default: flag off never sets or reads anything else)
+
     # ---- vLLM inspects this protocol before selecting the TT loader; execution is through prefill_forward / decode_forward
     def embed_input_ids(self, input_ids):
         raise NotImplementedError("Use the TT plugin prefill_forward/decode_forward interface")
@@ -360,6 +363,12 @@ class Qwen4MTPForCausalLM:
             model, "paged", None
         )  # P1: ``paged_kv.PagedKV`` (QWEN4_PAGED_KV=1) or None = the static slab
         self.mrope, self._ms_cls = bool(mrope), ms_cls
+        # A12: built (and its flag rows created) here, before any trace capture; flag off = this branch never runs
+        if os.environ.get(DRAFT_ZERO_ENV, "0") == "1":
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn import draft_zero
+
+            self._dz = draft_zero.DraftZero(model, io, lanes_per_pair=self.B // 2)
+            self._dz.warm()
         self.vision = vision  # None: a text-only entry (media is a 4xx)
         self._S_lane = np.zeros(
             self.B, dtype=np.int64
@@ -585,12 +594,16 @@ class Qwen4MTPForCausalLM:
     def _bind_and_prefill(self, lane, ids, vision=None):
         tag = f"s{self._seq}"
         self._seq += 1
+        new = None
         if self.paged is not None:
             try:  # the adapter does not know max_tokens at prefill: a lane gets the static slab's capacity (the whole context); a finer reservation needs the request's cap from the plugin
-                self.paged.reserve(lane, self.context)
+                new = self.paged.reserve(lane, self.context)
             except PoolFull as e:
                 raise Qwen4RequestError(f"no KV pages for lane {lane}: {e}") from e
         try:
+            # A12: the draft chain's pages of this request start zero (before the first prefill chunk, same queue as the rounds; a failure releases the lane like a failed prefill)
+            if self._dz is not None:
+                self._dz.zero_lane(lane, new)
             res = self.driver.prefill_forward(ids, tag, user=lane, **({} if vision is None else {"vision": vision}))
         except Exception:
             if self.paged is not None:
