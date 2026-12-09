@@ -12,7 +12,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/small_vector.hpp>
 
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>  // RoutingDirection
 

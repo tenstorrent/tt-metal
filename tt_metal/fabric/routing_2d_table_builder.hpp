@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 
 namespace tt::tt_fabric {
 

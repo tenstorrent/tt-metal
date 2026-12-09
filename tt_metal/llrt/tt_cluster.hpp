@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>

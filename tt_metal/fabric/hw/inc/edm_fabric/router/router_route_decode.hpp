@@ -49,7 +49,8 @@ template <size_t VC>
 __attribute__((noinline)) uint32_t exit_action(uint32_t dst_mesh) {
     const auto& routing_table = l1_routing_table();
     const auto direction = static_cast<eth_chan_directions>(
-        routing_table.inter_mesh_direction_table.get_original_direction(static_cast<uint16_t>(dst_mesh)));
+        tt::tt_fabric::direction_table::get_original_direction(
+            routing_table.inter_mesh_direction_table.packed_directions, static_cast<uint16_t>(dst_mesh)));
     const bool addressable = direction < eth_chan_directions::COUNT &&
                              direction != static_cast<eth_chan_directions>(my_direction) &&
                              downstream_compact_index(direction) < DownstreamTraits<VC>::count;

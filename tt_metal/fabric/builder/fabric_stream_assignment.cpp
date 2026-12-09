@@ -5,7 +5,7 @@
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
 
 #include <enchantum/enchantum.hpp>
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
 

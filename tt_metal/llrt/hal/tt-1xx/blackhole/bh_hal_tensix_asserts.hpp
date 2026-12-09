@@ -11,7 +11,7 @@
 #include "hostdev/dev_msgs.h"
 #include "hostdev/device_events.h"
 #include "noc/noc_parameters.h"
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_msgs.h"
 
 // Validate assumptions on mailbox layout on host compile
 // Constexpr definitions allow for printing of breaking values at compile time
@@ -37,19 +37,19 @@ static_assert(offsetof(l1_ecc_halt_msg_t, ecc_ctrl) == 12);
 // A NoC write's source must have its destination's offset within 16 B.
 static_assert((MEM_L1_ECC_HALT_BASE + offsetof(l1_ecc_halt_slot_t, pmm_message)) % 16 == arc_pmm_message_addr % 16);
 
-static_assert(sizeof(tt::tt_fabric::routing_l1_info_t) == MEM_ROUTING_TABLE_SIZE, "Struct size mismatch!");
+static_assert(sizeof(::routing_l1_info_t) == MEM_ROUTING_TABLE_SIZE, "Struct size mismatch!");
 static_assert(
-    sizeof(tt::tt_fabric::tensix_fabric_connections_l1_info_t) == MEM_TENSIX_FABRIC_CONNECTIONS_SIZE,
+    sizeof(::tensix_fabric_connections_l1_info_t) == MEM_TENSIX_FABRIC_CONNECTIONS_SIZE,
     "Struct size mismatch!");
 static_assert(
-    offsetof(tt::tt_fabric::tensix_fabric_connections_l1_info_t, read_write) ==
+    offsetof(::tensix_fabric_connections_l1_info_t, read_write) ==
         MEM_TENSIX_FABRIC_OFFSET_OF_ALIGNED_INFO,
     "Read-write connections offset must be 432 bytes!");
 static_assert(
-    sizeof(tt::tt_fabric::tensix_fabric_connections_l1_info_t) % 16 == 0, "Struct size must be 16-byte aligned!");
+    sizeof(::tensix_fabric_connections_l1_info_t) % 16 == 0, "Struct size must be 16-byte aligned!");
 static_assert(MEM_TENSIX_ROUTING_TABLE_BASE % 16 == 0, "Tensix routing table base must be 16-byte aligned");
 static_assert(MEM_ROUTING_TABLE_SIZE % 16 == 0, "Tensix routing table size must be 16-byte aligned");
 static_assert(MEM_TENSIX_FABRIC_CONNECTIONS_BASE % 16 == 0, "Tensix fabric connections base must be 16-byte aligned");
 static_assert(MEM_TENSIX_FABRIC_CONNECTIONS_SIZE % 16 == 0, "Tensix fabric connections size must be 16-byte aligned");
 static_assert(
-    MEM_TENSIX_FABRIC_CONNECTIONS_BASE - MEM_TENSIX_ROUTING_TABLE_BASE == sizeof(tt::tt_fabric::routing_l1_info_t));
+    MEM_TENSIX_FABRIC_CONNECTIONS_BASE - MEM_TENSIX_ROUTING_TABLE_BASE == sizeof(::routing_l1_info_t));

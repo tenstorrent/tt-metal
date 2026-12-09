@@ -12,7 +12,7 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_stream_regs.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
-#include <hostdevcommon/fabric_mux_v2_common.h>
+#include "hostdev/fabric_mux_v2_common.h"
 
 namespace tt::tt_fabric {
 

@@ -10,7 +10,7 @@
 #include "noc_overlay_parameters.h"
 #include "internal/ethernet/dataflow_api.h"
 #include "eth_chan_noc_mapping.h"
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include "internal/tt-1xx/risc_common.h"
 #include "hostdev/fabric_edm_packet_header.hpp"
 #include "fabric_2d_route_interface.h"
@@ -27,10 +27,12 @@ inline eth_chan_directions get_next_hop_router_direction(uint32_t dst_mesh_id, u
     tt_l1_ptr routing_l1_info_t* routing_table = reinterpret_cast<tt_l1_ptr routing_l1_info_t*>(ROUTING_TABLE_BASE);
     if (dst_mesh_id == routing_table->my_mesh_id) {
         return static_cast<eth_chan_directions>(
-            routing_table->intra_mesh_direction_table.get_original_direction(dst_dev_id));
+            direction_table::get_original_direction(
+                routing_table->intra_mesh_direction_table.packed_directions, dst_dev_id));
     } else {
         return static_cast<eth_chan_directions>(
-            routing_table->inter_mesh_direction_table.get_original_direction(dst_mesh_id));
+            direction_table::get_original_direction(
+                routing_table->inter_mesh_direction_table.packed_directions, dst_mesh_id));
     }
 }
 

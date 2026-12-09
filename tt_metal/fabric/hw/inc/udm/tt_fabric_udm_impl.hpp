@@ -359,7 +359,7 @@ WorkerToFabricEdmSender build_from_reserved_l1_info() {
     // Use second region for worker_teardown_sem_addr
     constexpr uint32_t eth_channel_teardown = 1;
     static_assert(
-        eth_channel_teardown < tensix_fabric_connections_l1_info_t::MAX_FABRIC_ENDPOINTS,
+        eth_channel_teardown < MAX_FABRIC_ENDPOINTS,
         "eth_channel_teardown out of bounds");
     const auto aligned_conn_teardown = &connection_info->read_write[eth_channel_teardown];
     volatile uint32_t* worker_teardown_sem_addr = reinterpret_cast<volatile uint32_t*>(
@@ -368,7 +368,7 @@ WorkerToFabricEdmSender build_from_reserved_l1_info() {
     // Use third region for worker_buffer_index_semaphore_addr
     constexpr uint32_t eth_channel_buffer_index = 2;
     static_assert(
-        eth_channel_buffer_index < tensix_fabric_connections_l1_info_t::MAX_FABRIC_ENDPOINTS,
+        eth_channel_buffer_index < MAX_FABRIC_ENDPOINTS,
         "eth_channel_buffer_index out of bounds");
     const auto aligned_conn_buffer_index = &connection_info->read_write[eth_channel_buffer_index];
     uint32_t worker_buffer_index_semaphore_addr =

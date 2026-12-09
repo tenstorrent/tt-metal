@@ -16,7 +16,7 @@
 #include <type_traits>
 #include <utility>
 
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"

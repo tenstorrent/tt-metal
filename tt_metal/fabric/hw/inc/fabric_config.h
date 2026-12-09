@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include "dev_mem_map.h"
 
 namespace tt::tt_fabric {
@@ -23,7 +23,7 @@ FORCE_INLINE uint32_t get_fabric_max_packet_size() {
     uint32_t valid_mask = connection_info->valid_connections_mask;
 
     // Find first valid connection
-    for (uint8_t i = 0; i < tensix_fabric_connections_l1_info_t::MAX_FABRIC_ENDPOINTS; i++) {
+    for (uint8_t i = 0; i < MAX_FABRIC_ENDPOINTS; i++) {
         if (valid_mask & (1 << i)) {
             uint32_t buffer_size = connection_info->read_only[i].buffer_size_bytes;
             uint32_t header_size = sizeof(PACKET_HEADER_TYPE);

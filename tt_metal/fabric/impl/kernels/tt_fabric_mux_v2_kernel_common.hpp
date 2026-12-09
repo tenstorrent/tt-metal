@@ -12,7 +12,7 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux_v2_kernel_ct_args.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_utils.h"
-#include <hostdevcommon/fabric_mux_v2_common.h>
+#include "hostdev/fabric_mux_v2_common.h"
 
 namespace tt::tt_fabric::mux_v2::kernel {
 

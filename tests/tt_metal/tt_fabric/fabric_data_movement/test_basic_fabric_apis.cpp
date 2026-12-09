@@ -5,7 +5,7 @@
 #include <fmt/base.h>
 #include <gtest/gtest.h>
 #include <cstdint>
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include <map>
 #include <memory>
 #include <string>

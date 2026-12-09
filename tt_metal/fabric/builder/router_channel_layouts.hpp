@@ -5,7 +5,7 @@
 #pragma once
 
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <hostdevcommon/fabric_common.h>  // chan_id_t
+#include "hostdev/fabric_common.h"  // chan_id_t
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 
 #include <array>

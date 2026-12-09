@@ -9,7 +9,7 @@
 
 #include "api/debug/assert.h"
 #include "hostdev/fabric_edm_packet_header.hpp"
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include "internal/risc_attribs.h"
 
 namespace tt::tt_fabric {

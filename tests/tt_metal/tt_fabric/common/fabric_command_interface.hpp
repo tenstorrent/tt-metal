@@ -7,9 +7,14 @@
 #include <vector>
 #include <utility>
 
-#include "hostdevcommon/fabric_common.h"
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include "tt_metal/llrt/hal/generated/fabric_msgs.hpp"  // RouterCommand, RouterState
 
 namespace tt::tt_fabric {
+
+// A router's command and state words (hostdev/fabric_msgs.h, through the HAL)
+using fabric_msgs::RouterCommand;
+using fabric_msgs::RouterState;
 
 // Forward declaration of ControlPlane
 class ControlPlane;

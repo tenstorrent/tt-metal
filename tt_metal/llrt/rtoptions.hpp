@@ -30,7 +30,6 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>  // For DispatchCoreConfig
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include "hostdevcommon/fabric_telemetry_msgs.h"
 
 // Forward declarations — full definitions not needed in this header
 namespace tt::tt_metal {
@@ -142,9 +141,8 @@ struct FabricTelemetrySelection {
 };
 
 struct FabricTelemetrySettings {
-    static constexpr uint8_t kAllStatsMask =
-        static_cast<uint8_t>(DynamicStatistics::ROUTER_STATE) | static_cast<uint8_t>(DynamicStatistics::BANDWIDTH) |
-        static_cast<uint8_t>(DynamicStatistics::HEARTBEAT_TX) | static_cast<uint8_t>(DynamicStatistics::HEARTBEAT_RX);
+    // Every DynamicStatistics bit (the router telemetry's: hostdev/fabric_msgs.h, through the HAL; rtoptions.cpp)
+    static const uint8_t kAllStatsMask;
 
     bool enabled = false;
     FabricTelemetrySelection<uint32_t> chips;

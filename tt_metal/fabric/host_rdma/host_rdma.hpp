@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include <hostdevcommon/fabric_common.h>  // chan_id_t
+#include "hostdev/fabric_common.h"  // chan_id_t
 #include "tt_metal/fabric/hw/inc/edm_fabric/host_rdma_service_abi.hpp"
 #include "tt_metal/fabric/host_rdma/host_rdma_client.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>

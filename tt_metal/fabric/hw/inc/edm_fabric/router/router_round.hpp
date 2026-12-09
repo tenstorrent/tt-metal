@@ -121,7 +121,7 @@ FORCE_INLINE bool context_switch_requested() {
 // Whether to run another round: no termination or disconnect, and (master) no router command pending.
 __attribute__((noinline)) bool next_round() {
     if constexpr (is_context_switch_master || NUM_ACTIVE_ERISCS == 1) {
-        return keep_running() && !router_state()->is_non_run_command_pending();
+        return keep_running() && router_state()->command == RouterCommand::RUN;
     } else {
         return keep_running();
     }
