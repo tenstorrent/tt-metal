@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import ml_dtypes
@@ -1190,6 +1192,53 @@ class TestWriteHf:
         write_hf([("a", a), ("b", b)], self.LAYOUT, out, np.float32)
         assert sorted(p.name for p in out.iterdir()) == ["model.safetensors"]
         assert_same_tensors(read_safetensors_dir(out), {"a.weight": a, "b.weight": b})
+
+    def test_failed_second_replacement_rolls_back_to_previous_export(self, tmp_path, monkeypatch, expect_error):
+        old_a = np.arange(8, dtype=np.float32).reshape(4, 2)
+        old_b = np.arange(8, 16, dtype=np.float32).reshape(4, 2)
+        new_a = old_a + 100.0
+        new_b = old_b + 100.0
+
+        # 1. Sharded -> sharded: failing on the second staged replacement restores every prior shard.
+        out = tmp_path / "sharded"
+        write_hf([("a", old_a), ("b", old_b)], self.LAYOUT, out, np.float32, max_shard_size=40)
+        before_files = sorted(p.name for p in out.iterdir())
+        real_replace = os.replace
+        installs = 0
+
+        def fail_second_install(src, dst):
+            nonlocal installs
+            if Path(dst).parent == out and Path(src).parent.name.startswith(".hf_export_"):
+                installs += 1
+                if installs == 2:
+                    raise OSError("injected replace failure")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", fail_second_install)
+        with expect_error(OSError, "injected replace failure"):
+            write_hf([("a", new_a), ("b", new_b)], self.LAYOUT, out, np.float32, max_shard_size=40)
+        assert sorted(p.name for p in out.iterdir()) == before_files
+        assert_same_tensors(read_safetensors_dir(out), {"a.weight": old_a, "b.weight": old_b})
+
+        # 2. Single-file -> sharded: failing on the second staged replacement removes new shards and keeps the prior file.
+        monkeypatch.setattr(os, "replace", real_replace)
+        single_out = tmp_path / "single"
+        write_hf([("a", old_a), ("b", old_b)], self.LAYOUT, single_out, np.float32)
+        installs = 0
+
+        def fail_second_single(src, dst):
+            nonlocal installs
+            if Path(dst).parent == single_out and Path(src).parent.name.startswith(".hf_export_"):
+                installs += 1
+                if installs == 2:
+                    raise OSError("injected replace failure")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", fail_second_single)
+        with expect_error(OSError, "injected replace failure"):
+            write_hf([("a", new_a), ("b", new_b)], self.LAYOUT, single_out, np.float32, max_shard_size=40)
+        assert sorted(p.name for p in single_out.iterdir()) == ["model.safetensors"]
+        assert_same_tensors(read_safetensors_dir(single_out), {"a.weight": old_a, "b.weight": old_b})
 
 
 class TestExportHfFromCheckpointValidation:
