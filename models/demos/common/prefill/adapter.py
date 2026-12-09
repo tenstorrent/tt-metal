@@ -173,10 +173,6 @@ class PrefillModelAdapter(ABC):
     # tail_spec("indexer_indices"), which covers all forward_chunks chunks) and leaves its own the same way
     # (outbound_tail_tensors). Otherwise the runner refuses F > 1 on a split that passes indices.
     supports_packed_forward_indexer_indices: bool = False
-    # With supports_packed_forward, whether prefill_forward takes and leaves a pipeline boundary's KV-sharing record
-    # (a model with kv_source_layers: tt/mla/kv_sharing.py) the same way, for every chunk of the forward. Otherwise the
-    # runner refuses F > 1 on a split that passes a record.
-    supports_packed_forward_kv_record: bool = False
     # Whether prefill_forward runs MTP over a packed forward (one lookahead block and one provided-levels count per
     # chunk). Otherwise the runner refuses PREFILL_MTP_LEVELS > 0 at F > 1.
     supports_packed_forward_mtp: bool = False

@@ -24,8 +24,8 @@ trace is the adapter's (``test_prefill_trace_default``, PREFILL_TRACE_DIR overri
   expert scores can differ.
 
 Bars: the values below are regression bounds set under the device values the work notes record (.2.20), not
-accuracy bars; the owner sets those. The reference self-noise beside the global bounds is the HF-pinned CPU oracle
-against the same trace on the same rows (reference/mistral_large_4/tests/test_golden_trace.py): how close an fp32
+accuracy bars; the owner sets those. The reference self-noise beside the global bounds is the CPU oracle
+against the same trace on the same rows (measured in the .2.20 work notes): how close an fp32
 implementation of the model's semantics gets to vLLM's bf16 / fp8 numerics. ``LAYER_BOUNDS`` lowers a bound for the
 layers whose device value sits under it, each beside the stored-format oracle (weights as the cache stores them) it is
 judged against.
@@ -46,10 +46,6 @@ from ttnn.device import is_blackhole
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.config import ML4Dims
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4.tests.test_golden_trace import (
-    expert_agreement,
-    selection_overlap,
-)
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks import (
     device_selection,
@@ -83,6 +79,26 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import (
     unrotate_cache_layer,
 )
 
+
+def selection_overlap(actual: torch.Tensor, expected: torch.Tensor, first_row: int) -> float:
+    """Fraction of the trace's selected (query, key) pairs that ``actual`` ``[tokens, k]`` (key positions, -1 for
+    none) also selected, over query rows ``>= first_row``. Pass the indexer's top-k: a query with no more causal keys
+    than top-k slots selects all of them on both sides, which would only dilute the measure."""
+    actual, expected = actual[first_row:], expected[first_row:]
+    tokens = int(max(actual.max(), expected.max())) + 1
+    selected = torch.zeros(2, actual.shape[0], tokens + 1, dtype=torch.bool)
+    for side, topk in enumerate((actual, expected)):
+        selected[side].scatter_(1, torch.where(topk >= 0, topk, tokens), True)
+    selected = selected[:, :, :tokens]
+    return ((selected[0] & selected[1]).sum() / selected[1].sum()).item()
+
+
+def expert_agreement(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    """Fraction of the trace's (token, expert) routing pairs that ``actual`` ``[tokens, top_k]`` also routed."""
+    hits = (actual[:, :, None] == expected[:, None, :]).any(dim=1)
+    return hits.float().mean().item()
+
+
 CHUNK = 2560  # the 4x4 manifest's PREFILL_CHUNK_SIZE
 # The cache window: a multiple of the chunk whose rows per chip (over the 16 TP-deduped stripes) start every slot on
 # DRAM bank 0 (check_kv_bank_aligned: 256-row multiples), the smallest that holds the trace's 8193 rows.
@@ -90,8 +106,8 @@ MAX_SEQ_LEN = 20480
 INDEX_TOPK = MistralLarge4Config.INDEX_TOPK
 
 # Regression bounds, not accuracy bars (the owner sets those): each sits under the lowest device value of layers 0, 1,
-# 3, 17, 35, 39 over 7680 rows (.2.20 work notes); in brackets the HF-pinned oracle on the same rows (reference
-# self-noise, test_golden_trace.py). A consumer's relayed KV slot must equal its source's record exactly.
+# 3, 17, 35, 39 over 7680 rows (.2.20 work notes); in brackets the CPU oracle on the same rows (reference
+# self-noise, .2.20 work notes). A consumer's relayed KV slot must equal its source's record exactly.
 MIN_UPDATE_PCC = 0.993  # device 0.99488 (layer 39) .. 0.99988; oracle 0.99850 (39) .. 0.99999
 MIN_OUTPUT_PCC = 0.9995  # device 0.99979 (layer 35) .. 0.999995
 MIN_LATENT_PCC = 0.9999  # device 0.99993 (35) .. 0.99997; oracle 0.999997
@@ -416,7 +432,7 @@ def test_ml4_layer_vs_trace(mesh_device, device_params, layer, chunks):
 def test_ml4_layer_vs_trace_detects_zero_lerope_alpha(mesh_device, device_params, monkeypatch):
     """Mutation control: layer 1 with LeRoPE alpha 0 (the plain YaRN tables) must fall below the rotated-key and
     selection-overlap bounds of test_ml4_layer_vs_trace (the oracle's selection overlap drops 0.978 -> 0.694 the
-    same way, test_golden_trace.py)."""
+    same way, .2.20 work notes)."""
     if MOCK:
         pytest.skip("device test")
     monkeypatch.setattr(CONFIG, "lerope_alpha", [0.0] * (CONFIG.qk_rope_head_dim // 2), raising=False)

@@ -782,9 +782,8 @@ def test_indexer_score_multigroup_rejects_indivisible(device, expect_error):
 
 
 # ---------------------------------------------------------------------------
-# compute_kernel_config: math_fidelity is honored (default dtype-derived). This classic path needs bf16 DEST
-# half-sync, so fp32_dest_acc_en / dst_full_sync_en are rejected by validate; ring_indexer_score_dsa accepts
-# fp32_dest_acc_en (test_ring_indexer_score_dsa.py).
+# compute_kernel_config: math_fidelity is the one honored knob (default dtype-derived); the bf16-DEST
+# half-sync modes are required, so fp32_dest_acc_en / dst_full_sync_en are rejected by validate.
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("math_fidelity", [ttnn.MathFidelity.HiFi4, ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.LoFi])
 def test_indexer_score_compute_kernel_config(device, math_fidelity):
@@ -799,12 +798,12 @@ def test_indexer_score_compute_kernel_config(device, math_fidelity):
 
 
 def test_indexer_score_rejects_fp32_dest_acc(device, expect_error):
-    """fp32_dest_acc_en=True off the fused-ring path -> validate must reject it (8-tile DEST batches here)."""
+    """fp32_dest_acc_en=True is not supported by the custom LLK -> validate must reject it."""
     heads, dim, sq, t = MINI["heads"], MINI["dim"], MINI["sq"], MINI["t"]
     cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32, head_group_size=0)
     ckc = ttnn.init_device_compute_kernel_config(device.arch(), fp32_dest_acc_en=True)
     q, k, w = make_inputs(heads, dim, sq, t)
-    with expect_error(RuntimeError, "fp32_dest_acc_en only on the fused-ring path"):
+    with expect_error(RuntimeError, "fp32_dest_acc_en=false"):
         run_dsa(q, k, w, 128, device, program_config=cfg, compute_kernel_config=ckc)
 
 

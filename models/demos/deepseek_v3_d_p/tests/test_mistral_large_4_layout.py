@@ -3,11 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only tests of Mistral Large 4's stage layout (no device, no weights): 4x4 tray-half stages, [LINE, RING], SP on
-the line (axis 0) and TP on the ring, two a Galaxy. One manifest (mistral_large_4_4x4.json) serves both layouts; the
-mesh-graph descriptor the run is launched on sets the stage count, and compute_layer_split the layers:
-
-* SC4 (ci/sc4_4x4_sp1_mgd.textproto): 8 stages of 9 layers;
-* one Galaxy (pipeline_prefill_intragalaxy_2x4x4_sp1_mgd.textproto): 2 stages of 36 layers.
+the line (axis 0) and TP on the ring, two a Galaxy. The model runs one layout: the manifest (mistral_large_4_4x4.json)
+on one Galaxy (pipeline_prefill_intragalaxy_2x4x4_sp1_mgd.textproto), 2 stages of 36 layers by compute_layer_split.
 
 Each stage must bind (MistralLarge4Adapter.check_binding), DRAM capacity included (mistral_large_4_capacity.py). The
 expected splits, stage roles and user counts are written out by hand.
@@ -35,7 +32,6 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
 MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
 TOPOLOGY = Path(__file__).parents[2] / "common" / "prefill" / "runners" / "topology_configuration"
-SC4_MGD = TOPOLOGY / "ci" / "sc4_4x4_sp1_mgd.textproto"
 ONE_GALAXY_MGD = TOPOLOGY / "pipeline_prefill_intragalaxy_2x4x4_sp1_mgd.textproto"
 
 NUM_LAYERS = 72
@@ -107,15 +103,6 @@ def test_the_manifest_names_the_one_stage_layout_the_adapter_runs():
 
 LAYOUTS = [
     pytest.param(
-        SC4_MGD,
-        [(0, 9), (9, 9), (18, 9), (27, 9), (36, 9), (45, 9), (54, 9), (63, 9)],
-        # Stages starting on a shared-indexer layer take the previous stage's top-k indices.
-        [18, 45, 54],
-        # (takes the layer-35 KV record, hands it on): 27-35 ends on the source; 36-44 .. 63-71 hold consumers.
-        [(False, False)] * 3 + [(False, True), (True, True), (True, True), (True, True), (True, False)],
-        id="sc4-8x9",
-    ),
-    pytest.param(
         ONE_GALAXY_MGD,
         [(0, 36), (36, 36)],
         [],
@@ -143,12 +130,32 @@ def test_a_descriptor_places_its_stages_and_each_binds(monkeypatch, mgd, split, 
 
     indexer_types = MistralLarge4Config.indexer_types()
     assert [first for first, _ in split if indexer_types[first] == "shared"] == index_takers
-    assert adapter.passes_indexer_indices
     roles = [
-        (kv_sharing.receives_kv_record(ML4, first), kv_sharing.forwards_kv_record(ML4, first, count))
+        (kv_sharing.kv_record_crosses(ML4, first), kv_sharing.kv_record_crosses(ML4, first + count))
         for first, count in split
     ]
     assert roles == kv_roles
+
+
+@pytest.mark.parametrize(
+    "first, count",
+    [
+        pytest.param(0, 72, id="whole-model"),
+        pytest.param(0, 9, id="8x9-first"),
+        pytest.param(63, 9, id="8x9-last"),
+        pytest.param(0, 35, id="cut-at-35"),
+        pytest.param(35, 37, id="from-35"),
+        pytest.param(70, 9, id="past-the-model"),
+        pytest.param(0, 0, id="no-layers"),
+    ],
+)
+def test_binding_refuses_any_stage_but_the_two_of_one_galaxy(first, count, expect_error):
+    """The model runs only as the one-Galaxy layout: layers [0, 36) and [36, 72) (both bind, see above); any other
+    stage is refused, with the contract in the message."""
+    with expect_error(
+        ValueError, "it runs as two 4x4 stages on one Galaxy, layers \\[0, 36\\) and \\[36, 72\\), one a tray half"
+    ):
+        get_adapter("mistral_large_4").check_binding(_params(first, count), BLACKHOLE_DRAM)
 
 
 def test_every_stage_of_every_split_gets_the_kv_record_its_consumers_need():
@@ -159,14 +166,13 @@ def test_every_stage_of_every_split_gets_the_kv_record_its_consumers_need():
     for first in range(NUM_LAYERS):
         for count in range(1, NUM_LAYERS - first + 1):
             end = first + count
-            takes = kv_sharing.receives_kv_record(ML4, first)
-            hands_on = kv_sharing.forwards_kv_record(ML4, first, count)
+            takes = kv_sharing.kv_record_crosses(ML4, first)
+            hands_on = kv_sharing.kv_record_crosses(ML4, end)
             needs = any(sources[l] < first for l in range(first, end))
             later_needs = any(sources[l] < end for l in range(end, NUM_LAYERS) if sources[l] != l)
             assert takes == (first > 35 and first <= CONSUMERS[-1]), (first, count)
             assert not needs or takes, (first, count)
             assert hands_on == (end < NUM_LAYERS and later_needs), (first, count)
-            assert hands_on == (end < NUM_LAYERS and kv_sharing.receives_kv_record(ML4, end)), (first, count)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -207,28 +213,11 @@ def test_the_kv_of_more_users_is_the_kv_of_one_times_the_users():
     assert 0 <= 961_130_496 - 4 * need.kv_per_user <= 4096
 
 
-def test_runtime_buffers_are_the_traced_probe_plus_a_measured_increment_per_layer():
-    # I4 capacity-moe-forward-traced-{8192,1064960}.json, two layers: the residual after this module's charges; one
-    # layer more or less moves it by the eager 1-layer / 2-layer difference at 1M (559,168 B per bank).
-    def runtime(window, count):
-        return stage_dram(ML4, _params(1, count, max_seq_len=window), MlaKvCacheFormat.SCALED_FP8, 8).runtime
-
-    assert runtime(WINDOW_1M, 2) == 146_526_208
-    assert runtime(8192, 2) == 19_578_048
-    assert runtime(WINDOW_1M, 1) == 146_526_208 - 559_168
-    assert runtime(WINDOW_1M, 36) == 146_526_208 + 34 * 559_168
-
-
 @pytest.mark.parametrize(
     "split, max_users",
     [
         # Stage 0 carries the embedding, so no stage of its layout fits fewer users.
         pytest.param([(0, 36), (36, 36)], [5, 5], id="one-galaxy-2x36"),
-        pytest.param(
-            [(0, 9), (9, 9), (18, 9), (27, 9), (36, 9), (45, 9), (54, 9), (63, 9)],
-            [53, 54, 58, 57, 57, 58, 58, 57],
-            id="sc4-8x9",
-        ),
     ],
 )
 def test_users_that_fit_each_stage_at_the_1m_window(split, max_users):
@@ -243,13 +232,12 @@ def test_users_that_fit_each_stage_at_the_1m_window(split, max_users):
 @pytest.mark.parametrize(
     "first, count, overrides, message",
     [
-        pytest.param(0, 72, {}, "predicted to fit 0 user slot\\(s\\)", id="whole-model-on-one-stage"),
         pytest.param(
             0, 36, dict(num_users=6), "for 6 user slot\\(s\\) .* predicted to fit 5 user slot", id="2x36-6-users"
         ),
         pytest.param(36, 36, dict(num_users=6), "predicted to fit 5 user slot", id="2x36-stage1-6-users"),
         pytest.param(
-            0, 9, dict(chunk_size=5120), "measured at chunks up to 2560 tokens", id="chunk-larger-than-measured"
+            0, 36, dict(chunk_size=5120), "measured at chunks up to 2560 tokens", id="chunk-larger-than-measured"
         ),
     ],
 )

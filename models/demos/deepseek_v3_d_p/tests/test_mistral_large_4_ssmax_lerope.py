@@ -7,8 +7,7 @@ the rope tables, the per-chunk position terms and the per-layer SSMax weight.
 
 Expected values are HuggingFace's: transformers' own YaRN function and the text of
 ``MistralLarge4TextRotaryEmbedding.forward`` / ``MistralLarge4TextSoftmaxScaling.forward`` written out, or small
-values worked by hand. ``tests/torch/test_mistral_large_4_ssmax_lerope_reference.py`` pins the CPU reference to
-the HF classes themselves.
+values worked by hand.
 """
 
 import math
@@ -31,7 +30,6 @@ from models.demos.deepseek_v3_d_p.tt.mla.rope import (
     ssmax_weight_host,
 )
 from models.demos.deepseek_v3_d_p.tt.mla.utils import rotated_row_of_position
-from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 from models.demos.deepseek_v3_d_p.utils.chunked_prefill_utils import _ref_cache_key
 
 MAX_POSITIONS = MistralLarge4Config.MAX_POSITION_EMBEDDINGS  # 1,048,576
@@ -171,15 +169,6 @@ def test_lerope_needs_its_alpha(expect_error):
     assert lerope_alpha(glm_5_3_hf_config()) is None
 
 
-def test_reference_needs_the_lerope_alpha_too(expect_error):
-    from models.demos.deepseek_v3_d_p.reference.mla_reference import MLAReference
-
-    config = mistral_large_4_hf_config()
-    config.attention_dropout = 0.0
-    with expect_error(ValueError, "lerope_alpha"):
-        MLAReference(config, layer_idx=0)
-
-
 # ---------------------------------------------------------------------------------------------------
 # SSMax: position terms per chunk, per-layer weight, and their product
 # ---------------------------------------------------------------------------------------------------
@@ -265,10 +254,6 @@ def test_query_scale_buffer_holds_the_position_terms_for_an_ssmax_model():
     assert _llama4_scale_geometry(small, mesh, 0) == (1, small.q_lora_rank, [2, None])
     host = _llama4_scale_host_for(large, mesh, 2560, 2560, 0)
     assert torch.equal(host, ssmax_position_terms_host(2560, 4, 640))
-
-
-def test_the_adapter_no_longer_lists_ssmax_and_lerope_as_pending():
-    assert not [item for item, _ in mistral_large_4.PENDING_FEATURES if item.endswith("5nmd.2.8")]
 
 
 def test_reference_cache_key_follows_ssmax_and_lerope():

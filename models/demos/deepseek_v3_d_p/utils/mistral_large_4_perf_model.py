@@ -406,11 +406,11 @@ def d2d_ns(payload: dict) -> float:
 def boundary_payload(cfg, boundary: int) -> dict:
     """Bytes per chunk crossing the cut before layer ``boundary``: the activation; the top-k when that layer reuses the
     previous layer's (``receives_indexer_indices``); the KV record when a later layer attends to a source below the cut
-    (``kv_sharing.boundary_kv_source``: the TP-replicated pack, ``ROWS`` rows of every chip)."""
+    (``kv_sharing.kv_record_crosses``: the TP-replicated pack, ``ROWS`` rows of every chip)."""
     out = {"activation": CHUNK * cfg.hidden_size * BYTES["bf16"]}
     if cfg.indexer_types[boundary] == "shared":
         out["topk"] = CHUNK * cfg.index_topk * BYTES["u32"]
-    if kv_sharing.boundary_kv_source(cfg, boundary) is not None:
+    if kv_sharing.kv_record_crosses(cfg, boundary):
         out["kv_record"] = CHIPS * ROWS * KVPE_ROW_BYTES
     return out
 

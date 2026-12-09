@@ -56,7 +56,7 @@ void bind_indexer_score(nb::module_& mod) {
             compute_kernel_config: optional DeviceComputeKernelConfig. Only
                 math_fidelity is honored (default: HiFi2, or LoFi when q and k
                 are both bfloat8_b); fp32_dest_acc_en / dst_full_sync_en must
-                stay false here (bf16 DEST half-sync; ring_indexer_score_dsa accepts fp32_dest_acc_en).
+                stay false (the custom LLK is validated for bf16 DEST half-sync).
             cache_batch_idx: optional int. Selects the batch slot of a shared
                 [B, 1, T, D] k cache (which may then be ND-sharded across DRAM
                 banks). Re-applied each dispatch, so switching slots does not
@@ -158,7 +158,7 @@ void bind_indexer_score(nb::module_& mod) {
             compute_kernel_config: optional DeviceComputeKernelConfig. Only
                 math_fidelity is honored (default: HiFi2, or LoFi when q and k
                 are both bfloat8_b); fp32_dest_acc_en / dst_full_sync_en must
-                stay false here (bf16 DEST half-sync; ring_indexer_score_dsa accepts fp32_dest_acc_en).
+                stay false (the custom LLK is validated for bf16 DEST half-sync).
             cache_batch_idx: optional int. Selects the batch slot of a shared
                 [B, 1, T, D] k cache (which may then be ND-sharded across DRAM
                 banks). Re-applied each dispatch, so switching slots does not
@@ -265,11 +265,7 @@ void bind_indexer_score(nb::module_& mod) {
                 kv_len are compressed-key rows.
             program_config: IndexerScoreProgramConfig work-unit knobs; see indexer_score_dsa.
                 head_group_size must be 0 (all Hi resident) or Hi -- head streaming is not supported here
-            compute_kernel_config: optional DeviceComputeKernelConfig. math_fidelity (default as in
-                indexer_score_dsa) and fp32_dest_acc_en (default false: bf16 DEST) are honored; fp32 DEST
-                makes the q.k and head-sum accumulation fp32 and doubles cb_qk / the accumulator, so it may
-                need a smaller k_chunk_size (rejected with that hint when the buffers exceed L1).
-                dst_full_sync_en must stay false.
+            compute_kernel_config: optional DeviceComputeKernelConfig (only math_fidelity honored)
             cache_batch_idx: optional int selecting one k_local cache slot; only that slot is gathered into
                 k slot 0. See indexer_score_dsa.
             kv_len: optional int, valid tile-aligned key prefix in (0, T]. With block-cyclic K, transport is

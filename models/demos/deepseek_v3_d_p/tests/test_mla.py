@@ -1736,8 +1736,8 @@ def test_mla_single_shot_nope_and_rope_layers_share_ring_buffers(mesh_device, de
 
 
 # ---------------------------------------------------------------------------------------------------
-# SSMax query scaling and LeRoPE (Mistral Large 4). The CPU reference is MLAReference, pinned to the HF
-# classes by tests/torch/test_mistral_large_4_ssmax_lerope_reference.py.
+# SSMax query scaling and LeRoPE (Mistral Large 4). The CPU reference is MLAReference, checked against the HF
+# classes at d57e2f176b7 (tt_metal_tracker-5nmd.4.5 record; that check is not in the tree).
 #
 # The output PCC gate alone does not certify SSMax: measured on the CPU reference at the reduced case,
 # an SSMax factor built from chunk-local positions leaves the second chunk's output at PCC 0.9925

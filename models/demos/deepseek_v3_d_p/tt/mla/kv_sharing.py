@@ -12,7 +12,7 @@ Prefill keeps one cache slot per layer, consumers included (the decode KV table 
 source layer packs its chunk's KV rows in the cache's storage format into a *KV record* and writes its own slot from
 it; every consumer writes the same record into its own slot and attends over that slot. A consumer on a later pipeline
 stage than its source receives the record across each stage boundary in between, after the activation, as the top-k
-indices travel (``boundary_kv_source``).
+indices travel (``kv_record_crosses``).
 
 These helpers are pure functions of the config and a stage's layer range, shared by the model, its runtime, the runner
 wiring and the adapter's bind checks, so they cannot disagree on which stage sends or receives the record.
@@ -64,41 +64,22 @@ def check_kv_schedule(config) -> None:
                 f"KV sharing: layer {layer} ({kind(layer)}) attends to layer {source}'s ({kind(source)}) KV; "
                 "their records differ in the rope columns"
             )
-    record_sources = sorted(kv_record_sources(config))
+    record_sources = sorted({s for layer, s in enumerate(sources) if s != layer})
     if len(record_sources) > 1:
         raise ValueError(f"KV sharing: layers {record_sources} are each attended to; prefill relays one KV source")
 
 
-def kv_record_sources(config) -> frozenset:
-    """The layers at least one other layer attends to: each packs and hands on a KV record per chunk."""
-    sources = getattr(config, "kv_source_layers", None)
-    if sources is None:
-        return frozenset()
-    return frozenset(s for layer, s in enumerate(sources) if s != layer)
+def kv_shared_source(config) -> Optional[int]:
+    """The layer other layers attend to (one: check_kv_schedule), which packs and hands on a KV record per chunk; None
+    when no layer shares its KV."""
+    sources = getattr(config, "kv_source_layers", None) or ()
+    return min((s for layer, s in enumerate(sources) if s != layer), default=None)
 
 
-def boundary_kv_source(config, boundary: int) -> Optional[int]:
-    """The source layer whose KV record crosses the cut just before layer ``boundary`` (between layers
-    ``boundary - 1`` and ``boundary``): a source below the cut with a consumer at or above it. None when no record
-    crosses there. The schedule has one source (check_kv_schedule)."""
-    sources = getattr(config, "kv_source_layers", None)
-    if sources is None:
-        return None
-    crossing = {s for layer, s in enumerate(sources) if s != layer and s < boundary <= layer}
-    return next(iter(crossing), None)
-
-
-def receives_kv_record(config, first_layer_idx: int) -> bool:
-    """Whether a stage starting at ``first_layer_idx`` takes a KV record from the stage before it: a layer of it, or of
-    a later stage, attends to a source on an earlier stage. A stage with no consumer of its own still takes the record
-    to pass it on."""
-    return first_layer_idx > 0 and boundary_kv_source(config, first_layer_idx) is not None
-
-
-def forwards_kv_record(config, first_layer_idx: int, num_layers: int) -> bool:
-    """Whether a stage over layers ``[first_layer_idx, first_layer_idx + num_layers)`` hands a KV record to the stage
-    after it: a later layer attends to a source at or below this stage's last layer. False on the model's last stage
-    (no layer follows it)."""
-    end = first_layer_idx + num_layers
-    num_model_layers = len(getattr(config, "kv_source_layers", None) or ())
-    return end < num_model_layers and boundary_kv_source(config, end) is not None
+def kv_record_crosses(config, boundary: int) -> bool:
+    """Whether the KV record crosses the cut just before layer ``boundary`` (between layers ``boundary - 1`` and
+    ``boundary``): a source below the cut has a consumer at or above it. A stage starting at ``first`` takes the record
+    exactly when it crosses ``first``, and a stage ending before ``end`` hands it on exactly when it crosses ``end``;
+    never at the model's ends (0, or the layer count), as no layer lies on both sides there."""
+    sources = getattr(config, "kv_source_layers", None) or ()
+    return any(s < boundary <= layer for layer, s in enumerate(sources) if s != layer)

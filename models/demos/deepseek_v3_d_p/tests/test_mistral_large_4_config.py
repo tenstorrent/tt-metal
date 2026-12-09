@@ -22,7 +22,6 @@ from models.demos.common.prefill.adapter import (
     adapter_of_model_config,
     get_adapter,
 )
-from models.demos.common.prefill.runners.runner_utils import compute_layer_split
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import kimi_k3_1_hf_config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_hf_config
@@ -36,7 +35,7 @@ from models.demos.deepseek_v3_d_p.utils import kv_cache_utils
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
 MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
-NUM_STAGES = 8  # SC4: four Galaxies, two 4x4 stages each
+STAGES = [(0, 36), (36, 36)]  # the one layout: two 4x4 stages on one Galaxy
 BLACKHOLE_DRAM_BANKS = 8
 MESH_WITH_8_DRAM_BANKS = types.SimpleNamespace(dram_grid_size=lambda: types.SimpleNamespace(x=BLACKHOLE_DRAM_BANKS))
 # A Blackhole chip's DRAM as the runner's mesh (256 MiB trace region) reports it (I4, capacity-moe-forward-*.json).
@@ -185,7 +184,7 @@ def test_adapter_defaults_are_its_own(monkeypatch):
     assert adapter.default_gate_mode == "GPT_DEVICE"
     assert adapter.default_sparse_kv_cache_format is MlaKvCacheFormat.SCALED_FP8
     assert adapter.l1_small_size == 5696 and adapter.routing_use_l1_small_for_semaphores
-    assert adapter.passes_indexer_indices and adapter.supports_tp_shard_kv and adapter.tp_shard_kv_default
+    assert adapter.supports_tp_shard_kv and adapter.tp_shard_kv_default
     # Not taken from GLM-5.3: MTP, packed forwards, the D2D relay, and its accuracy bars.
     assert not (adapter.supports_mtp or adapter.supports_packed_forward or adapter.d2d_relay_default)
     assert adapter.mla_pcc_threshold == PrefillModelAdapter.mla_pcc_threshold
@@ -204,7 +203,7 @@ def _manifest_env() -> dict:
         return json.load(f)["env"]
 
 
-def _params(first_layer_idx=0, num_layers=9, **overrides) -> PrefillRunParams:
+def _params(first_layer_idx=0, num_layers=36, **overrides) -> PrefillRunParams:
     env = _manifest_env()
     fields = dict(
         mesh_shape=(int(env["PREFILL_SP"]), int(env["PREFILL_TP"])),
@@ -264,8 +263,6 @@ def test_manifest_window_is_the_smallest_that_holds_the_model_limit():
         pytest.param(dict(max_seq_len=1049600), "use a multiple of 4096", id="window-bank-quantum"),
         pytest.param(dict(tp_axis=0), "runs on 4x4 tray-half stages", id="same-axis"),
         pytest.param(dict(tp_shard_kv=False), "tp_shard_kv=False is not available", id="kv-not-deduped"),
-        pytest.param(dict(first_layer_idx=70, num_layers=9), "layers \\[70, 79\\) are not inside", id="layers"),
-        pytest.param(dict(num_layers=0), "layers \\[0, 0\\) are not inside", id="no-layers"),
     ],
 )
 def test_binding_rejects_what_it_does_not_run(overrides, message, expect_error):
@@ -315,18 +312,8 @@ def test_binding_rejects_a_kv_schedule_prefill_cannot_relay(edit, message, expec
         get_adapter("mistral_large_4").check_binding(_params(), BLACKHOLE_DRAM, _schedule(edit))
 
 
-def test_binding_accepts_any_layer_split_of_the_kv_schedule(monkeypatch):
-    # Uneven and same-stage splits bind; the stage roles themselves are test_kv_sharing.py's, and a split whose stage
-    # does not fit its DRAM is test_mistral_large_4_layout.py's.
-    adapter = get_adapter("mistral_large_4")
-    for counts in ([10, 10, 10, 6, 9, 9, 9, 9], [12, 12, 16, 32], [36, 4, 32]):
-        monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", ",".join(map(str, counts)))
-        for first, count in compute_layer_split(MistralLarge4Config.NUM_LAYERS, len(counts)):
-            adapter.check_binding(_params(first, count), BLACKHOLE_DRAM)
-
-
-def test_build_runtime_checks_the_binding_and_nothing_is_pending(monkeypatch, expect_error):
-    # KV sharing (.2.7) was the last pending feature; build_runtime's start-up is test_mistral_large_4_startup.py's.
+def test_build_runtime_checks_the_binding(monkeypatch, expect_error):
+    # build_runtime's start-up is test_mistral_large_4_startup.py's.
     monkeypatch.setattr(DramBanks, "of", classmethod(lambda cls, mesh_device: BLACKHOLE_DRAM))
     adapter = get_adapter("mistral_large_4")
     hf_config = adapter.load_hf_config()
@@ -334,11 +321,10 @@ def test_build_runtime_checks_the_binding_and_nothing_is_pending(monkeypatch, ex
         adapter.build_runtime(
             mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=_params(mesh_shape=(6, 4))
         )
-    assert mistral_large_4.PENDING_FEATURES == ()
 
 
 def test_each_stage_allocates_a_kvpe_slot_per_layer_and_an_index_slot_per_full_layer(monkeypatch):
-    """The shared DSA allocation (allocate_dsa_kv_caches), in this model's own format: over the eight 9-layer stages,
+    """The shared DSA allocation (allocate_dsa_kv_caches), in this model's own format: over the two 36-layer stages,
     one KVPE slot per layer (72, the nine layers that read layer 35's KV included: each writes the record into its own
     slot) and one indexer-key slot per full-indexer layer (44: the consumers own an indexer)."""
     seen = []
@@ -347,8 +333,8 @@ def test_each_stage_allocates_a_kvpe_slot_per_layer_and_an_index_slot_per_full_l
     adapter = get_adapter("mistral_large_4")
     hf_config = adapter.load_hf_config()
     kvpe_layers, index_layers = [], []
-    for stage in range(NUM_STAGES):
-        params = _params(9 * stage, 9)
+    for first, count in STAGES:
+        params = _params(first, count)
         seen.clear()
         caches = adapter.allocate_kv_cache(mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=params)
         assert (caches.kvpe, caches.index) == ("kvpe", "index")
@@ -359,8 +345,8 @@ def test_each_stage_allocates_a_kvpe_slot_per_layer_and_an_index_slot_per_full_l
             assert (kw["tp_axis"], kw["sp_axis"], kw["num_users"]) == (params.tp_axis, params.sp_axis, params.num_users)
         kvpe_layers.append(kvpe["num_kvpe_cache_layers"])
         index_layers.append(index["num_kvpe_cache_layers"])
-    assert kvpe_layers == [9] * NUM_STAGES
-    stage_full = [sum(l not in SHARED_INDEXER_LAYERS for l in range(9 * s, 9 * s + 9)) for s in range(NUM_STAGES)]
+    assert kvpe_layers == [36, 36]
+    stage_full = [sum(l not in SHARED_INDEXER_LAYERS for l in range(first, first + count)) for first, count in STAGES]
     assert index_layers == stage_full and sum(index_layers) == 72 - len(SHARED_INDEXER_LAYERS)
 
 

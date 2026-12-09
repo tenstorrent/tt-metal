@@ -243,9 +243,9 @@ class TtPrefillTransformer(LightweightModule):
         # rank takes the live source's KV record from the rank before it / hands it to the rank after it. The
         # record crosses a boundary packed like the indices (kv_record_spec()); last_kv_record is the outgoing one.
         self._kv_consumer = [not kv_sharing.owns_kv(config, first_layer_idx + i) for i in range(num_layers)]
-        self.receives_kv_record = kv_sharing.receives_kv_record(config, first_layer_idx)
-        self.forwards_kv_record = not is_last_rank and kv_sharing.forwards_kv_record(
-            config, first_layer_idx, num_layers
+        self.receives_kv_record = kv_sharing.kv_record_crosses(config, first_layer_idx)
+        self.forwards_kv_record = not is_last_rank and kv_sharing.kv_record_crosses(
+            config, first_layer_idx + num_layers
         )
         self.last_kv_record = None
 

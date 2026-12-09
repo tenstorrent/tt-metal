@@ -299,12 +299,6 @@ _FABRIC_PAYLOAD_SIZE = moe_block_fabric_payload_size(ADAPTER.model_config, ADAPT
 if MTP_LEVELS:
     _L1_SMALL_SIZE += 512
 USE_TRACE = os.environ.get("PREFILL_USE_TRACE", "0") == "1"
-# A sanity-generation hook (decode by repeated prefill, e.g. scripts/run_mistral_large_4_mode_c.sh): when set, the last
-# stage builds its runtime as reload_pipeline.AdapterStageBuilder builds Mode R's last stage (not last, no kv-only last
-# layer), so each forward returns the last layer's hidden state, and writes the forward's last real token's row
-# ([hidden] float32, reload_pipeline.hidden_rows) to <dir>/forward_<c>.pt; the final norm, LM head and soft cap run on
-# the host. One chunk a forward, no MTP or DFlash.
-LAST_HIDDEN_DIR = os.environ.get("PREFILL_LAST_HIDDEN_DIR") or None
 # Hybrid page pool v2: the engine finds each rank's D2D receiver from the exported pipeline descriptor.
 HYBRID_PAGE_POOL_V2 = os.environ.get("PREFILL_HYBRID_PAGE_POOL_V2", "0") == "1"
 # GLM KVPE cache: scaled FP8 unless PREFILL_SCALED_FP8_KV_CACHE=0 (bf16). Dense-MLA models get None.
@@ -1157,25 +1151,6 @@ def _prefill_chunks(
     return bufs.out
 
 
-def _write_last_hidden(out, meta: dict, c: int, *, free: bool) -> None:
-    """Forward ``c``'s last real token's hidden row to ``LAST_HIDDEN_DIR/forward_<c>.pt`` (written whole, then renamed
-    into place, so a reader polling for the file never sees a partial one)."""
-    from models.demos.common.prefill.prefill_chunk import PrefillChunk
-    from models.demos.deepseek_v3_d_p.tt.runners.reload_pipeline import hidden_rows
-
-    act = out[0] if isinstance(out, (list, tuple)) else out
-    chunk = PrefillChunk(meta["slot_id"], meta["actual_start"], meta["actual_end"])
-    last = meta["actual_end"] - 1
-    row = hidden_rows(act, [chunk], CHUNK_SIZE, GLOBAL_MESH_SHAPE, SP_AXIS, [(0, last)])[0]
-    if free:
-        for t in out if isinstance(out, (list, tuple)) else [out]:
-            ttnn.deallocate(t)
-    path = os.path.join(LAST_HIDDEN_DIR, f"forward_{c}.pt")
-    torch.save({"slot_id": meta["slot_id"], "position": last, "hidden": row}, path + ".tmp")
-    os.replace(path + ".tmp", path)
-    logger.info(f"[pp rank last] forward {c}: hidden row of position {last} -> {path}")
-
-
 def _compute_and_send(
     runtime,
     kv_caches,
@@ -1260,10 +1235,7 @@ def _compute_and_send(
                 **({"tails": list(tails)} if tails else {}),
             )
     forward_md = None
-    if LAST_HIDDEN_DIR and d2d_out is None:
-        # The last stage built as non-last (LAST_HIDDEN_DIR): its hidden state goes to the host, not downstream.
-        _write_last_hidden(out, meta, c, free=not runtime.config.use_trace)
-    elif not runtime.config.is_last_rank:
+    if not runtime.config.is_last_rank:
         if sockets.send_trace is None:
             if runtime.config.use_trace and not (MTP_LEVELS and runtime.config.is_first_rank):
                 persistent_md = getattr(runtime, "trace_metadata_msg", None)
@@ -1611,11 +1583,7 @@ def main() -> None:
     first_layer_idx, num_my_layers = layer_split[stage]
     is_first_rank = stage == 0
     is_last_rank = stage == num_stages - 1
-    if LAST_HIDDEN_DIR and (MTP_LEVELS or DFLASH_ENABLED or FORWARD_CHUNKS > 1):
-        raise ValueError("PREFILL_LAST_HIDDEN_DIR supports one chunk a forward without MTP or DFlash")
-    # With LAST_HIDDEN_DIR the last stage's runtime is built as a non-last one (see LAST_HIDDEN_DIR).
-    runtime_is_last = is_last_rank and not LAST_HIDDEN_DIR
-    kv_only_last_layer = runtime_is_last and not MTP_LEVELS
+    kv_only_last_layer = is_last_rank and not MTP_LEVELS
     if PP_LAYER_OFFSET is not None:
         first_layer_idx += int(PP_LAYER_OFFSET)
         assert (
@@ -1650,7 +1618,7 @@ def main() -> None:
         num_layers=num_my_layers,
         first_layer_idx=first_layer_idx,
         is_first_rank=is_first_rank,
-        is_last_rank=runtime_is_last,
+        is_last_rank=is_last_rank,
         max_seq_len=MAX_SEQ_LEN,
         chunk_size=CHUNK_SIZE,
         num_users=NUM_USERS,
