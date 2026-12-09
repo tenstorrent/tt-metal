@@ -1048,3 +1048,27 @@ gate · up multiply outputs bf8 for down.
 What is left in the prefix MLP: gate / up at the DRAM floor plus the 25 µs tanh GELU fused into gate (it runs after
 the matmul, not under the weight stream). A fused gate|up kernel that streams both weights and applies the GELU while
 the next weights arrive could reach ~150 µs for the pair (56 MB at ~370 GB/s) vs 184 µs + the multiply today.
+
+### 2026-12-09: Fused prefix gate | up + geglu kernel: parity, not shipped
+
+Goal: put the prefix MLP front (gate + GELU 104 µs, up 80 µs, bf8 multiply; 193 µs per layer on one chip) on one
+DRAM weight stream (floor ~150 µs for the 56 MB of gate + up) with the GELU applied while the next weights arrive.
+Kernel (archived outside the tree, `pi07_logs/fused_gate_up_2026-12-09/`): every core owns 2-3 output columns (one
+(up, gate) weight column pair each), h (160 × 2560) is multicast once and stays resident (the expert kernel's reader),
+weights stream in K chunks with fp32 partials in L1 (packer L1 accumulation), geglu on the previous pair, bf8 output.
+
+| Step (1 chip, traced, stock 193 µs) | µs | What it showed |
+|---|---|---|
+| first version: 80 cores, weights read tile by tile on BRISC | 334-411 | streaming at ~190 GB/s |
+| host tile layout: each core's K-chunk block contiguous in one DRAM bank, banks rotated per step (one read per block) | 271 | a [K, 2F] layout 640 tiles wide put every core on the same 2 banks at once |
+| weight stream on NCRISC / NOC0 (the DRAM-read NoC) instead of BRISC / NOC1 | 223 | **1.4× on the same reads**; streaming alone now 157 µs (~357 GB/s, the stock matmul's rate) |
+| h read on its own chunk size, right after the first weight blocks | 209 | device profile: h multicast (800 KB from one sender) 50-77 µs, ~16 GB/s; compute per pair ~30 µs (HiFi2 math ~21, epilogue 8.5) |
+| all 120 cores (80 × 3 + 40 × 2 columns, per-core block lists) | **189** | parity |
+| h in bf8 (80 cores) | 177 | gate·up PCC 0.99994 -> 0.99979 on an outlier test input |
+| cores pinned to their nearest DRAM bank | 248 | loads the banks unevenly; rotating is better |
+| several block reads in flight (transaction ids) | no change | waiting on transaction id 0 never returns: use ids ≥ 1 |
+
+In the model: 1×8 65.8 -> 65.6 ms (actions 0.99949 -> 0.99952; bf8 h: 65.9 ms), 16-chip 56.9 -> 56.8 ms but throughput
+mode 34.6 -> 34.9 ms. Not worth three kernel files and a custom weight layout: removed. What would make it pay: a
+faster h distribution (several senders on separate paths: one sender per rectangle hung in the 16-chip pipeline, see
+the up|gate entry) or LoFi math (dropped earlier for accuracy). The stock prefix MLP is within ~25% of its DRAM floor.
