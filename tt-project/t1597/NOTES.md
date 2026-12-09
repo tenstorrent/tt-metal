@@ -264,3 +264,22 @@ ends 2026-12-23 01:14 EST; its undo is in the ledger entry). Touch only that fol
   READY, one `ttp note`, hand off done. BYTES_DIFFER or a failed job: quote the log's first error line and last 20 lines,
   say in TIP.txt that the tip is not proven on f201 (jobs at the tip stay on the other lanes), put, hand off done with
   a follow-up. A chip that does not read: one line to Quad (`ttp note --reply 0c6b9d4c9b94fa3c`), nothing else.
+
+## State at 04:50 EST 12-09 (run 6172): the tip check and the hand-off scripts
+
+- Tip check: chain1597t (tags b1t, p1t, q1t; rows `/home/smarton/fasth3/data/t1597/ROWS-tip.txt`; log and rc
+  `tt-project/state/runs/6172/chain1597t.log` / `.rc`). b1t (f201 broker job 470, compiled the tip build's kernels) ended DONE
+  at 04:44 EST, p1t DONE at 04:46 EST, q1t was running when this was written.
+- `tt-project/t1597/tipdone1597.sh` (model-free): exit 1 while the chain runs; else writes
+  `/home/smarton/fasth3/data/t1597/TIP.txt` (TIP_EQUAL, TIP_DIFFER or TIP_NOT_PROVEN), runs `ready1597.sh put`, commits
+  `tt-project/t1597/READY`, sends one `ttp note`. `T1597_TIPDONE_DRY=1` prints the verdict and writes nothing.
+- `tt-project/t1597/finish1597.sh` (model-free, the `on_pass_cmd` of a waiting hand-off): runs tipdone1597.sh; on TIP_EQUAL
+  it fills `@TIP@` in `/home/smarton/fasth3/data/t1597/final.json` and writes that done hand-off into `$TTP_RESULT`; anything
+  else exits 3 with the verdict and the chain log's tail, so a run wakes.
+- `/home/smarton/fasth3/data/t1597/handoff.py` (data folder, not tracked) holds the hand-off's text: `handoff.py waiting`
+  writes run 6172's result.json (waiting) and final.json; `handoff.py done /home/smarton/fasth3/data/t1597/TIP.txt` writes
+  the done one.
+- Next step for a woken run: read TIP.txt, ROWS-tip.txt and the chain log. A failed job: quote its first error line and
+  its last 20 log lines, say in TIP.txt that the tip is not proven on f201, `ready1597.sh put`, tp-commit READY. A chip that
+  does not read: one line to Quad (`ttp note --reply 0c6b9d4c9b94fa3c "<chip address, time> [Authored by AI]"`), no reset.
+  Then the done hand-off (`handoff.py done`, the tip sentence corrected by hand where the verdict is not TIP_EQUAL).
