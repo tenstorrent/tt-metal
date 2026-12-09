@@ -669,14 +669,16 @@ class TtPi07:
             kv, (kg, vg) = self._gather_kv(k, v, untrimmed=True)
             if kv_only:
                 return None, kv
-            if self.fused_pattn and kg.shape[2] == 10 * 128 and q.shape[2] == 5 * 32:  # 10 key chunks x 2 row blocks
+            kt = -(-self.prefix_len // (12 * 32)) * 12  # attended key tiles: 12 chunks over the real keys (36 of 40)
+            if self.fused_pattn and kg.shape[2] >= kt * 32 and q.shape[2] == 5 * 32:  # 2 row blocks per kv head
                 a = fused_ex_attn(
                     q,
                     kg,
                     vg,
                     mask,
                     scale=cfg.query_pre_attn_scalar**-0.5,
-                    C=10,
+                    C=12,
+                    kt=kt,
                     split=2,
                     nj=4,
                     exp_approx=False,
@@ -755,9 +757,11 @@ class TtPi07:
         """Sequence-parallel prefix: all-gather K and V over the sequence (bandwidth-bound: merging K and V into one
         op or sending bf8 didn't help, see post_mortem.md). untrimmed: also return the gathered K/V with the padding."""
         dram = ttnn.DRAM_MEMORY_CONFIG  # 34 layers of gathered K/V (~180 MB) live in DRAM
-        kv = tuple(ttnn.all_gather(t, 2, memory_config=dram, **_ccl_kwargs("kv")) for t in (k, v))
+        gm = ttnn.L1_MEMORY_CONFIG if untrimmed and os.environ.get("PI07_KV_GATHER_L1", "1") == "1" else dram
+        kv = tuple(ttnn.all_gather(t, 2, memory_config=gm, **_ccl_kwargs("kv")) for t in (k, v))
         # drop the padding keys (rows past prefix_len) before attention; the expert reads these K/V as they are
-        trimmed = tuple(ttnn.slice(t, (0, 0, 0, 0), (1, t.shape[1], self.prefix_len, t.shape[3])) for t in kv)
+        end = lambda t: (1, t.shape[1], self.prefix_len, t.shape[3])  # noqa: E731
+        trimmed = tuple(ttnn.slice(t, (0, 0, 0, 0), end(t), memory_config=dram) for t in kv)
         return (trimmed, kv) if untrimmed else trimmed
 
     def _geglu(self, x, mc):

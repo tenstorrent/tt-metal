@@ -58,6 +58,12 @@ def _desc(name, cores, ct, rt, cfg):
     )
 
 
+def _exa_bits(exp_approx):
+    """exp_approx: bool, or (partials, combine)"""
+    p, c = exp_approx if isinstance(exp_approx, tuple) else (exp_approx, exp_approx)
+    return int(p) | int(c) << 1
+
+
 def _compute_cfg(fidelity):
     return ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
 
@@ -93,6 +99,7 @@ def fused_ex_attn(
     split=2,
     nj=2,
     C=12,
+    kt=None,
     o_dtype=ttnn.bfloat8_b,
     fidelity=ttnn.MathFidelity.HiFi2,
     exp_approx=True,
@@ -102,7 +109,8 @@ def fused_ex_attn(
     stacked query heads, or one copy shared by them). Returns softmax(scale * q k^T + mask) v as [1, 1, M, n_q*Dh]
     (tile, bf16). C: key chunks (cores per block); split: core blocks per kv head (each takes 1 / split of the head's
     stacked query tile rows); nj: output tiles per combiner; o_dtype: format of the partial O tiles sent to the
-    combiners; fidelity / exp_approx: matmul fidelity and fast approximate exp. The mask may be bf4 (0 / -1e9 survive
+    combiners; kt: key tiles attended (the first kt of S / 32: keys past them are skipped, e.g. padding);
+    fidelity / exp_approx: matmul fidelity and fast approximate exp (a bool, or (partials, combine)). The mask may be bf4 (0 / -1e9 survive
     block floats).
     """
     dev = q.device()
@@ -113,10 +121,11 @@ def fused_ex_attn(
     rq = rows // split
     cpr = ht // nj  # combiners per query tile row
     ncomb = rq * cpr
-    assert rows % split == 0 and st % C == 0 and ncomb <= C and ht % nj == 0, (rows, split, st, C, ncomb)
+    kt = kt or st
+    assert rows % split == 0 and kt <= st and kt % C == 0 and ncomb <= C and ht % nj == 0, (rows, split, kt, C, ncomb)
     assert int(mask.shape[2]) in (rep * M, M) and int(mask.shape[3]) == S, mask.shape
     mr = int(mask.shape[2]) // 32
-    kc = st // C
+    kc = kt // C
     mc = memory_config or ttnn.L1_MEMORY_CONFIG
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, M, n_q * D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
     blocks = _blocks(dev, C, n_kv * split)
@@ -170,7 +179,9 @@ def fused_ex_attn(
                 wr,
                 ttnn.WriterConfigDescriptor(),
             ),
-            _desc("ex_attn_compute.cpp", cset, [kc, ht, C, nj, sc, rq, int(exp_approx)], cp, _compute_cfg(fidelity)),
+            _desc(
+                "ex_attn_compute.cpp", cset, [kc, ht, C, nj, sc, rq, _exa_bits(exp_approx)], cp, _compute_cfg(fidelity)
+            ),
         ],
         cbs=[
             _cb(0, rq * ht, cset),

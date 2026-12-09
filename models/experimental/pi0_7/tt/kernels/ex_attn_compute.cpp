@@ -7,7 +7,8 @@
 // Combine (the block's combiner cores, one per (query tile row, NJ output tiles)), over the C chunks:
 //   M = max_c m_c ;  a_c = exp(scale * (m_c - M)) ;  out = sum_c(a_c * O_c) / sum_c(a_c * l_c)
 // The sums over chunks use the FPU's ELWMUL, which accumulates into DST (Dst += A * B; DST is zero after each pack).
-// Compile-time args: KC, Ht, C, NJ, scale (fp32 bits), RQ, exp_approx. Runtime args: is_combiner
+// Compile-time args: KC, Ht, C, NJ, scale (fp32 bits), RQ, exp_approx (bit 0 partials, bit 1 combine).
+// Runtime args: is_combiner
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
@@ -266,7 +267,8 @@ void kernel_main() {
     constexpr uint32_t NJ = get_compile_time_arg_val(3);
     constexpr uint32_t scale_f32 = get_compile_time_arg_val(4);
     constexpr uint32_t RQ = get_compile_time_arg_val(5);
-    constexpr bool EXA = get_compile_time_arg_val(6) == 1;  // fast approximate exp
+    constexpr bool EXA = get_compile_time_arg_val(6) & 1;           // fast approximate exp: partials
+    constexpr bool EXA_C = (get_compile_time_arg_val(6) >> 1) & 1;  // and combine
     const uint32_t is_combiner = get_arg_val<uint32_t>(0);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 24);
@@ -274,6 +276,6 @@ void kernel_main() {
 
     if (is_combiner) {
         reconfig_data_format(6, 6);
-        combine<C, NJ, scale_f32, EXA>();
+        combine<C, NJ, scale_f32, EXA_C>();
     }
 }

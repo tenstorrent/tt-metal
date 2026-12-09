@@ -889,7 +889,22 @@ than C = 10 at approximate exp. The trims stay (the expert reads the 1,088-key K
 | 1×8 | 71.7 ms (prefix 26.6) | 69.7 ms (prefix 24.5) | 0.99951 |
 | 1 chip (prefix not sequence parallel: unchanged) | 180.5 ms | 180.3 ms | 0.99952 |
 
-Next on row 0: the gate matmul's fused GELU (+24 µs over the up matmul), the K/V trim slices (27 µs per layer), and the
-exact exp in the prefix attention (~20 exp tiles per core).
+Follow-ups (same day):
+
+| Change | Result |
+|---|---|
+| Attend only the first 36 of the 40 gathered key tiles (the last 6 are padding): C = 12 chunks of 3, 96 cores (`kt` argument) | kernel 73.7 -> 69.0 µs; 1×8 prefix 24.49 -> 24.40 ms |
+| K/V all-gather into L1 (the kernel reads L1, the trims write the expert's copies to DRAM; `PI07_KV_GATHER_L1`) | 1×8 prefix 24.40 -> 23.99 ms, full 69.1 ms (PCC 0.99952); 16-chip **60.3 ms** (row 0 35.9, PCC 0.99920, new noise 0.99932), throughput 37.1 ms (27/s) |
+
+Profile of the kernel on the prefix (device zones, C = 12): q / K land at 6-22 µs (96 cores reading 4.6 MB of K/V from
+DRAM), 5 query rows at ~6 µs each (exact exp), combine ~11 µs after the last chunk, of which ~6.5 µs is the exact exp
+of the 12 chunk maxima. Measured and dropped:
+
+| Try | Result |
+|---|---|
+| Approximate exp in the combine only | 69.0 -> 62.5 µs, PCC vs torch 0.99994 -> 0.99973 |
+| GELU in the multiply instead of the gate matmul (`input_tensor_a_activations`) | MLP front 193.0 -> 191.2 µs |
+| Merged [up \| gate] matmul + `fused_geglu` on 160 rows | 177 µs matmul + geglu = 211 µs, slower |
+| fp32 accumulation off on the matmuls (`PI07_MM_FP32ACC=0`, audit item) | 1×8 69.7 -> 69.7 ms, actions PCC 0.99951 -> 0.99940 |
 
 Remaining audit gaps: bf8 prefix matmul outputs, fp32 accumulation off on expert norms, RoPE tables in L1.
