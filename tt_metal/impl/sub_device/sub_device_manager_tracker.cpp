@@ -203,13 +203,8 @@ std::optional<DeviceAddr> SubDeviceManagerTracker::lowest_occupied_compute_l1_ad
         const auto& compute_cores =
             default_sub_device_manager_->sub_device(SubDeviceId{0}).impl()->cores(HalProgrammableCoreType::TENSIX);
         auto include_per_core_addresses = [&](const AllocatorImpl& allocator) {
-            for (const auto& range : compute_cores.ranges()) {
-                for (const auto& core : range) {
-                    const auto bank_id = allocator.get_bank_ids_from_logical_core(BufferType::L1, core).front();
-                    const auto address = allocator.get_lowest_occupied_l1_address(bank_id);
-                    lowest_addr = std::min(lowest_addr, address.value_or(lowest_addr));
-                }
-            }
+            const auto address = allocator.get_lowest_occupied_hybrid_l1_address(compute_cores);
+            lowest_addr = std::min(lowest_addr, address.value_or(lowest_addr));
         };
         // A mesh tracks lockstep allocations itself, but per-core allocations live on its physical devices.
         if (const auto* mesh = dynamic_cast<const distributed::MeshDevice*>(device_)) {

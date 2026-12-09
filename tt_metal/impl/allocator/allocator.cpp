@@ -158,6 +158,7 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
 
     // Per-core allocation path: each core gets an independent address
     if (buffer->impl().per_core_allocation_) {
+        hybrid_l1_frontier_.reset();
         TT_FATAL(
             config_->allocator_mode == AllocatorMode::HYBRID,
             "Per-core allocation requires AllocatorMode::HYBRID when opening the device");
@@ -303,6 +304,7 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
 
     // Per-core deallocation path
     if (buffer->impl().per_core_allocation_) {
+        hybrid_l1_frontier_.reset();
         TT_FATAL(buffer_type == BufferType::L1, "per_core_allocation is only supported for L1 buffers");
         using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
         for (const auto& [core, addr] : buffer->impl().per_core_addresses_) {
@@ -333,6 +335,7 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
 
 void AllocatorImpl::deallocate_buffers() {
     std::lock_guard<std::mutex> lock(mutex_);
+    hybrid_l1_frontier_.reset();
     dram_manager_->deallocate_all();
     l1_manager_->deallocate_all();
     l1_small_manager_->deallocate_all();
@@ -598,11 +601,47 @@ std::optional<DeviceAddr> AllocatorImpl::get_lowest_occupied_l1_address(uint32_t
     return lowest;
 }
 
+std::optional<DeviceAddr> AllocatorImpl::get_lowest_occupied_hybrid_l1_address(
+    const CoreRangeSet& compute_cores) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
+    if (!hybrid_l1_frontier_ || hybrid_l1_frontier_->cores != compute_cores) {
+        std::optional<uint32_t> lowest_offset_bank;
+        std::optional<DeviceAddr> per_core_address;
+        for (const auto& range : compute_cores.ranges()) {
+            for (const auto& core : range) {
+                const uint32_t bank = logical_core_to_bank_ids_.at(BufferType::L1).at(core).front();
+                if (!lowest_offset_bank ||
+                    l1_manager_->bank_offset(bank) < l1_manager_->bank_offset(*lowest_offset_bank)) {
+                    lowest_offset_bank = bank;
+                }
+                const auto address = l1_manager_->lowest_occupied_address(bank, AllocatorID{bank + 1});
+                if (address && (!per_core_address || *address < *per_core_address)) {
+                    per_core_address = address;
+                }
+            }
+        }
+        if (!lowest_offset_bank) {
+            return std::nullopt;
+        }
+        hybrid_l1_frontier_ = HybridL1Frontier{compute_cores, *lowest_offset_bank, per_core_address};
+    }
+    const auto& frontier = *hybrid_l1_frontier_;
+    const auto lockstep = l1_manager_->lowest_occupied_address(frontier.lowest_offset_bank, AllocatorID{0});
+    if (lockstep && (!frontier.per_core_address || *lockstep < *frontier.per_core_address)) {
+        return lockstep;
+    }
+    return frontier.per_core_address;
+}
+
 void AllocatorImpl::shrink_allocator_size(const BufferType& buffer_type, DeviceAddr shrink_size, bool bottom_up) {
     std::lock_guard<std::mutex> lock(mutex_);
     switch (buffer_type) {
         case BufferType::DRAM: dram_manager_->shrink_size(shrink_size, bottom_up); break;
-        case BufferType::L1: l1_manager_->shrink_size(shrink_size, bottom_up); break;
+        case BufferType::L1:
+            hybrid_l1_frontier_.reset();
+            l1_manager_->shrink_size(shrink_size, bottom_up);
+            break;
         case BufferType::L1_SMALL: l1_small_manager_->shrink_size(shrink_size, bottom_up); break;
         case BufferType::TRACE: trace_buffer_manager_->shrink_size(shrink_size, bottom_up); break;
         default: {
@@ -615,7 +654,10 @@ void AllocatorImpl::reset_allocator_size(const BufferType& buffer_type) {
     std::lock_guard<std::mutex> lock(mutex_);
     switch (buffer_type) {
         case BufferType::DRAM: dram_manager_->reset_size(); break;
-        case BufferType::L1: l1_manager_->reset_size(); break;
+        case BufferType::L1:
+            hybrid_l1_frontier_.reset();
+            l1_manager_->reset_size();
+            break;
         case BufferType::L1_SMALL: l1_small_manager_->reset_size(); break;
         case BufferType::TRACE: trace_buffer_manager_->reset_size(); break;
         default: {
@@ -651,6 +693,7 @@ DeviceAddr AllocatorImpl::get_dram_deletion_high_water_mark() const {
 
 void AllocatorImpl::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
+    hybrid_l1_frontier_.reset();
     dram_manager_->clear();
     l1_manager_->clear();
     l1_small_manager_->clear();
@@ -693,6 +736,7 @@ AllocatorImpl::~AllocatorImpl() {
 
 AllocatorState AllocatorImpl::extract_state() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    hybrid_l1_frontier_.reset();
     for (auto* buf : allocated_buffers_) {
         TT_FATAL(!buf->impl().per_core_allocation_, "extract_state does not yet support per-core L1 allocations");
     }
@@ -724,6 +768,7 @@ AllocatorState AllocatorImpl::extract_state() const {
 
 void AllocatorImpl::override_state(const AllocatorState& state) {
     std::lock_guard<std::mutex> lock(mutex_);
+    hybrid_l1_frontier_.reset();
     for (auto* buf : allocated_buffers_) {
         TT_FATAL(!buf->impl().per_core_allocation_, "override_state does not yet support per-core L1 allocations");
     }
