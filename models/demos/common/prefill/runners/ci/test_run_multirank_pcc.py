@@ -283,12 +283,14 @@ class MultirankPccHarnessTests(unittest.TestCase):
         # Kimi-K3's, Kimi-K3.1's and GLM-5.3's layouts are their manifests', so the harness reads the real ones.
         for name in (
             "kimi_k3.json",
+            "kimi_k3_packed.json",
             "kimi_k3_1.json",
             "kimi_k3_1_packed.json",
             "glm53.json",
             "glm53_4x4.json",
             "glm53_4x4_packed.json",
             "glm53_mtp_kv_share.json",
+            "glm53_mtp_kv_share_packed.json",
         ):
             shutil.copyfile(REPO / MANIFESTS / name, manifest_dir / name)
         checkpoint = root / "checkpoint"
@@ -301,15 +303,14 @@ class MultirankPccHarnessTests(unittest.TestCase):
         cache = root / "cache"
         if not missing_cache:
             (cache / "mistral_small_4_bh_8dev/8x1").mkdir(parents=True)
-            # Both SP axes of each 4x4 cache: the Kimi ones under the checkpoint, at the TP axis; GLM's by mesh key.
-            for tp_axis in (0, 1):
-                for kimi in ("kimi_k3", "kimi_k3_1"):
-                    kimi_cache = cache / f"{kimi}_bh_16dev" / checkpoint_cache_key(checkpoint, (4, 4), tp_axis)
-                    kimi_cache.mkdir(parents=True)
-                    (kimi_cache / "layer_0.tensorbin").touch()
-            for key in ("4x4_sp1", "4x4"):
-                (cache / "glm_5_3_bh_16dev" / key).mkdir(parents=True)
-                (cache / "glm_5_3_bh_16dev" / key / "layer_0.tensorbin").touch()
+            # Only the caches for SP on mesh axis 0: the Kimi ones under the checkpoint, at TP axis 1; GLM's by mesh
+            # key. A launch that probed the other axis's directory would find none.
+            for kimi in ("kimi_k3", "kimi_k3_1"):
+                kimi_cache = cache / f"{kimi}_bh_16dev" / checkpoint_cache_key(checkpoint, (4, 4), 1)
+                kimi_cache.mkdir(parents=True)
+                (kimi_cache / "layer_0.tensorbin").touch()
+            (cache / "glm_5_3_bh_16dev" / "4x4").mkdir(parents=True)
+            (cache / "glm_5_3_bh_16dev" / "4x4" / "layer_0.tensorbin").touch()
         golden = root / "golden"
         (golden / "kv_cache").mkdir(parents=True)
         for layer in range(36):
@@ -353,11 +354,16 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "TEST_VERDICT": verdict,
             "TEST_RUNNER_RC": str(runner_rc),
         }
-        # K3.1 and every packed run demand a throughput measurement (PREFILL_REQUIRE_TPS defaults to 1 for them), so
+        # K3.1 and every variant demand a throughput measurement (PREFILL_REQUIRE_TPS defaults to 1 for them), so
         # their runs report one unless a test says otherwise.
-        if model == "kimi_k3_1" or "packed" in args:
+        if model == "kimi_k3_1" or "--variant" in args:
             env["TEST_TPS"] = "1000"
+        # The harness has no perf_baselines.json, so K3's, K3.1's and GLM-5.3's legs (which fail without a baseline)
+        # are run without that requirement unless a test asks for it.
+        env["PREFILL_REQUIRE_BASELINE"] = "0"
         env.update(extra_env or {})
+        # A None value unsets the variable, so a test can run the script's own default.
+        env = {key: value for key, value in env.items() if value is not None}
         command = ["bash", str(harness), model]
         if config is not None:
             command.append(config)
@@ -548,21 +554,21 @@ class MultirankPccHarnessTests(unittest.TestCase):
     KIMI_REQUEST_LEN = {"kimi_k3": 1049600, "kimi_k3_1": 1049600}
     KIMI_4X4_USERS = {"kimi_k3": "127", "kimi_k3_1": "100"}
     # Packed holds more per forward (four chunks), so it fits fewer slots than the one-chunk run, not just one fewer.
-    KIMI_K31_PACKED_USERS = "95"
+    KIMI_PACKED_USERS = {"kimi_k3": "110", "kimi_k3_1": "90"}
     KIMI_8X4_USERS = {"kimi_k3": "100", "kimi_k3_1": "76"}
-    KIMI_4X4_SP_AXIS = {"kimi_k3": 1, "kimi_k3_1": 0}
 
-    def kimi_4x4_cache(self, model, sp_axis=1):
-        """The [4,4] cache of the checkpoint, at the TP axis (KimiK3Adapter.weight_cache_key), below the cache root."""
-        return f"/cache/{model}_bh_16dev/{checkpoint_cache_key(self.checkpoint, (4, 4), 1 - sp_axis)}"
+    def kimi_4x4_cache(self, model):
+        """The [4,4] cache of the checkpoint for SP on mesh axis 0, so at TP axis 1 (KimiK3Adapter.weight_cache_key),
+        below the cache root."""
+        return f"/cache/{model}_bh_16dev/{checkpoint_cache_key(self.checkpoint, (4, 4), 1)}"
 
-    def assert_kimi_4x4_cache_check(self, result, records, model, sp_axis=1):
-        """The pre-launch probe checks the model's own [4,4] cache for the SP axis under PREFILL_TTNN_CACHE, and the
-        runner reads that same root. The host resolves the key itself: the launcher reads nothing on Weka."""
+    def assert_kimi_4x4_cache_check(self, result, records, model):
+        """The pre-launch probe checks the model's own [4,4] cache under PREFILL_TTNN_CACHE, and the runner reads that
+        same root. The host resolves the key itself: the launcher reads nothing on Weka."""
         checks = [r for r in records if r["kind"] == "mpi" and "no 4x4 weight cache" in r["args"][-1]]
         self.assertEqual(len(checks), 1, records)
         self.assertIn("python3 -m models.demos.deepseek_v3_d_p.tt.kimi_k3.cache_layout", checks[0]["args"][-1])
-        self.assertIn(f"4x4 weight cache {self.root}{self.kimi_4x4_cache(model, sp_axis)}", result.stdout)
+        self.assertIn(f"4x4 weight cache {self.root}{self.kimi_4x4_cache(model)}", result.stdout)
         self.assertTrue(self.one_record(records, "runner")["env"]["PREFILL_TTNN_CACHE"].endswith("/cache"))
 
     def test_kimi_sc4_is_eight_4x4_stages_from_the_manifest(self):
@@ -582,9 +588,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
         runner = self.one_record(records, "runner")["env"]
         # The stage shape is the manifest's, which the runner applies itself: the launcher exports none of it.
         self.assertTrue(runner["PREFILL_MANIFEST"].endswith(f"manifests/{model}.json"))
-        for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_SP_AXIS", "PREFILL_NUM_USERS"):
+        for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_NUM_USERS"):
             self.assertNotIn(key, runner, key)
-        self.assert_kimi_4x4_cache_check(result, records, model, self.KIMI_4X4_SP_AXIS[model])
+        self.assert_kimi_4x4_cache_check(result, records, model)
         producer = self.one_record(records, "producer")["env"]
         self.assertTrue(producer["PREFILL_PRODUCER_MANIFEST"].endswith(f"manifests/{model}.json"))
         # The manifest's 2560-token chunk (640 tokens per chip), and the request in those chunks.
@@ -622,8 +628,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         # 24 layers, 12 per tray half, at sc4's slot count.
         self.assertEqual(runner["PREFILL_NUM_LAYERS"], "24")
         self.assertEqual(runner["PREFILL_NUM_USERS"], self.KIMI_4X4_USERS[model])
-        self.assertNotIn("PREFILL_SP_AXIS", runner)
-        self.assert_kimi_4x4_cache_check(result, records, model, self.KIMI_4X4_SP_AXIS[model])
+        self.assert_kimi_4x4_cache_check(result, records, model)
         producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
         mpi_args = producer_mpi[0]["args"]
         self.assertEqual(mpi_args[mpi_args.index("-np") + 1], "2")
@@ -636,15 +641,18 @@ class MultirankPccHarnessTests(unittest.TestCase):
             self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "410")
         self.assertIn("PCC GATE PASS", result.stdout)
 
-    def test_kimi_k3_1_sc1_packed_runs_four_chunks_per_forward(self):
-        """--variant packed: kimi_k3_1_packed.json's 2560-token chunks, four per forward (budget 10240), at its own
+    def test_kimi_sc1_packed_runs_four_chunks_per_forward(self):
+        for model in ("kimi_k3", "kimi_k3_1"):
+            with self.subTest(model=model):
+                self._check_kimi_sc1_packed(model)
+
+    def _check_kimi_sc1_packed(self, model):
+        """--variant packed: <model>_packed.json's 2560-token chunks, four per forward (budget 10240), at its own
         (smaller) slot count, on the same two 4x4 stages, golden and PCC gate."""
-        result, records = self.run_harness(
-            "kimi_k3_1", config="sc1", hosts=self.SC4_HOSTS[:1], args=["--variant", "packed"]
-        )
+        result, records = self.run_harness(model, config="sc1", hosts=self.SC4_HOSTS[:1], args=["--variant", "packed"])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         runner = self.one_record(records, "runner")["env"]
-        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/kimi_k3_1_packed.json"))
+        self.assertTrue(runner["PREFILL_MANIFEST"].endswith(f"manifests/{model}_packed.json"))
         manifest = json.loads(Path(runner["PREFILL_MANIFEST"]).read_text())["env"]
         # What makes the run packed: the manifest's budget is four of its chunks, and the chunk the harness exports
         # over the manifest is that chunk (an 8x4 layout's 5120 would pack two).
@@ -653,16 +661,23 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(runner["PREFILL_CHUNK_SIZE"], "2560")
         self.assertNotIn("PREFILL_FORWARD_TOKENS_BUDGET", runner)
         self.assertEqual(runner["PREFILL_NUM_LAYERS"], "24")
-        self.assertEqual(runner["PREFILL_NUM_USERS"], self.KIMI_K31_PACKED_USERS)
-        self.assert_kimi_4x4_cache_check(result, records, "kimi_k3_1")
+        self.assertEqual(runner["PREFILL_NUM_USERS"], self.KIMI_PACKED_USERS[model])
+        # Batch 1 and batch 4 read the same cache.
+        self.assert_kimi_4x4_cache_check(result, records, model)
         producer = self.one_record(records, "producer")["env"]
-        self.assertTrue(producer["PREFILL_PRODUCER_MANIFEST"].endswith("manifests/kimi_k3_1_packed.json"))
+        self.assertTrue(producer["PREFILL_PRODUCER_MANIFEST"].endswith(f"manifests/{model}_packed.json"))
         self.assertEqual(producer["PREFILL_CHUNK_SIZE"], "2560")
         self.assertIn("PCC GATE PASS", result.stdout)
 
-    def test_packed_runs_are_perf_gated_and_must_measure(self):
-        """--variant packed keeps the perf gate, keyed <model>/<config>_packed in perf_baselines.json, and demands a
-        measurement before a baseline exists; the other variants stay ungated."""
+    def test_kimi_k3_packed_refuses_the_8x4_configs(self):
+        result, records = self.run_harness("kimi_k3", config="sc1_8x4", args=["--variant", "packed"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("kimi_k3 --variant packed runs the 4x4 configs (sc1, sc4) only", result.stderr)
+        self.assertFalse(records)
+
+    def test_every_variant_is_perf_gated_and_must_measure(self):
+        """Every --variant keeps the perf gate, keyed <model>/<config><variant> in perf_baselines.json, and demands a
+        measurement before a baseline exists."""
         packed = dict(config="sc1", hosts=self.SC4_HOSTS[:1], args=["--variant", "packed"])
         result, _ = self.run_harness("kimi_k3_1", extra_env={"TEST_TPS": ""}, **packed)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -674,7 +689,39 @@ class MultirankPccHarnessTests(unittest.TestCase):
         result, _ = self.run_harness(
             "glm53", config="sc1", args=["--variant", "mtp_kv_share"], extra_env={"TEST_TPS": ""}
         )
-        self.assertNotIn("TPS GATE", result.stdout + result.stderr)
+        self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
+
+    def test_a_leg_without_a_baseline_fails_after_reporting_it(self):
+        """K3's, K3.1's and GLM-5.3's legs must be gated by default (PREFILL_REQUIRE_BASELINE unset, as in CI): with no
+        baseline for <config><variant> the run fails, naming the key, after printing what it measured; other models
+        still report ungated."""
+        cases = (
+            ("kimi_k3", dict(config="sc1", hosts=self.SC4_HOSTS[:1]), "kimi_k3 sc1"),
+            (
+                "kimi_k3",
+                dict(config="sc1", hosts=self.SC4_HOSTS[:1], args=["--variant", "packed"]),
+                "kimi_k3 sc1_packed",
+            ),
+            ("kimi_k3_1", dict(hosts=self.SC4_HOSTS), "kimi_k3_1 sc4"),
+            (
+                "glm53",
+                dict(config="sc1_4x4", hosts=self.SC4_HOSTS[:1], args=["--variant", "mtp_kv_share"]),
+                "glm53 sc1_4x4_mtp_kv_share",
+            ),
+        )
+        for model, kwargs, key in cases:
+            with self.subTest(key=key):
+                result, _ = self.run_harness(
+                    model, extra_env={"TEST_TPS": "1000", "PREFILL_REQUIRE_BASELINE": None}, **kwargs
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"PERF GATE FAIL: {key} has no baseline", result.stdout + result.stderr)
+                self.assertIn("TPS @55k: 1,000 tok/s (no baseline)", result.stdout)
+        result, _ = self.run_harness(
+            "mistral4", extra_env={"TEST_TPS": "17000", "PREFILL_REQUIRE_TPS": "1", "PREFILL_REQUIRE_BASELINE": None}
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("reporting, not gating", result.stdout)
 
     def test_a_stage_split_and_an_eager_run_reach_the_runner_only(self):
         """Stage balancing runs a config with its own split and untraced: both knobs reach every runner rank (tt-run
@@ -744,9 +791,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertIn("PCC GATE PASS" if passes else "PCC GATE FAIL: expected mtp caches", out)
 
     def test_kimi_k3_1_sc4_rr_is_eight_ring_ring_stages_on_twelve_ranks(self):
-        """sc4_rr: sc4's eight 4x4 stages on the [RING,RING] carve, the seam stages on two hosts each. SP moves to mesh
-        axis 1, so the probe checks that axis's cache; one chunk per forward acks through the completion router, packed
-        through D2H acks, and each producer rank follows its runner rank's host."""
+        """sc4_rr: sc4's eight 4x4 stages on the [RING,RING] carve, the seam stages on two hosts each. The
+        probe checks the tray-half stages' cache; layer acks keep the manifest's D2H transport, packed or not, and each
+        producer rank follows its runner rank's host."""
         for variant in ([], ["--variant", "packed"]):
             with self.subTest(variant=variant):
                 result, records = self.run_harness("kimi_k3_1", config="sc4_rr", hosts=self.SC4_HOSTS, args=variant)
@@ -761,9 +808,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertEqual(runner["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
                 self.assertEqual(runner["PREFILL_FABRIC_MODE"], "2d_torus_xy")
                 self.assertEqual(runner["PREFILL_FUSED_RMSNORM"], "0")
-                self.assertEqual(runner["PREFILL_LAYER_ACK_D2H"], "1" if variant else "0")
-                self.assertEqual(runner["PREFILL_SP_AXIS"], "1")
-                self.assert_kimi_4x4_cache_check(result, records, "kimi_k3_1", 1)
+                self.assertNotIn("PREFILL_LAYER_ACK_D2H", runner)
+                self.assert_kimi_4x4_cache_check(result, records, "kimi_k3_1")
                 producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
                 mpi_args = producer_mpi[0]["args"]
                 self.assertIn("rankfile:file=generated/ttrun/producer_rankfile", mpi_args)
@@ -821,8 +867,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 producer = self.one_record(records, "producer")["env"]
                 for env in (runner, producer):
                     self.assertEqual(
-                        (env["PREFILL_SP"], env["PREFILL_TP"], env["PREFILL_SP_AXIS"], env["PREFILL_CHUNK_SIZE"]),
-                        ("8", "4", "0", "5120"),
+                        (env["PREFILL_SP"], env["PREFILL_TP"], env["PREFILL_CHUNK_SIZE"]),
+                        ("8", "4", "5120"),
                     )
                 self.assertEqual(runner["PREFILL_NUM_USERS"], self.KIMI_8X4_USERS[model])
                 self.assertEqual(runner.get("PREFILL_NUM_LAYERS"), layers)
@@ -912,7 +958,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 result, records = self.run_harness(model, hosts=self.SC4_HOSTS, missing_cache=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("no 4x4 weight cache at", result.stdout + result.stderr)
-                self.assertIn(self.kimi_4x4_cache(model, self.KIMI_4X4_SP_AXIS[model]), result.stdout + result.stderr)
+                self.assertIn(self.kimi_4x4_cache(model), result.stdout + result.stderr)
                 self.assertFalse([record for record in records if record["kind"] in ("probe", "runner_launch")])
 
     def test_glm53_sc4_and_sc1_are_8x4_stages_from_the_manifest(self):
@@ -926,7 +972,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 producer = self.one_record(records, "producer")["env"]
                 # glm53.json carries no stage layout, so the adapter's 8x4 default applies.
                 self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm53.json"))
-                for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_SP_AXIS"):
+                for key in ("PREFILL_SP", "PREFILL_TP"):
                     self.assertNotIn(key, runner, key)
                 self.assertEqual(producer["PREFILL_CHUNK_SIZE"], "5120")
                 self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], str(1044480 // 5120))
@@ -943,7 +989,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         runner = self.one_record(records, "runner")["env"]
         # The stage shape and the slots are the manifest's, which the runner applies itself.
         self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm53_4x4.json"))
-        for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_SP_AXIS", "PREFILL_NUM_USERS"):
+        for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_NUM_USERS"):
             self.assertNotIn(key, runner, key)
         self.assertTrue(runner["PREFILL_TTNN_CACHE"].endswith("cache"))
         producer = self.one_record(records, "producer")["env"]
@@ -971,8 +1017,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(producer_mpi[0]["args"][producer_mpi[0]["args"].index("-np") + 1], "2")
         producer = self.one_record(records, "producer")["env"]
         self.assertEqual(producer["PREFILL_CHUNK_SIZE"], "2560")
-        # SP on axis 0 from the manifest (no knob exported): the probe checks the axis-0 cache, glm_5_3_bh_16dev/4x4.
-        self.assertNotIn("PREFILL_SP_AXIS", runner)
+        # The probe checks the cache for SP on mesh axis 0, glm_5_3_bh_16dev/4x4.
         self.assertRegex(result.stdout, rf"4x4 weight cache {re.escape(self.root)}/cache/glm_5_3_bh_16dev/4x4\n")
         self.assertIn("PCC GATE PASS", result.stdout)
 
@@ -990,9 +1035,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(runner["PREFILL_FABRIC_MODE"], "2d_torus_xy")
         self.assertNotIn("PREFILL_STAGE_HOSTS", runner)
         self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm53_4x4.json"))
-        # SP on axis 1 over the manifest's tray-half axis 0: the probe checks the axis-1 cache, glm_5_3_bh_16dev/4x4_sp1.
-        self.assertEqual(runner["PREFILL_SP_AXIS"], "1")
-        self.assertRegex(result.stdout, rf"4x4 weight cache {re.escape(self.root)}/cache/glm_5_3_bh_16dev/4x4_sp1\n")
+        # The probe checks the tray-half stages' cache, glm_5_3_bh_16dev/4x4.
+        self.assertRegex(result.stdout, rf"4x4 weight cache {re.escape(self.root)}/cache/glm_5_3_bh_16dev/4x4\n")
         self.assertIn("PCC GATE PASS", result.stdout)
 
     def test_glm53_sc1_4x4_packed_runs_two_chunks_per_forward(self):
@@ -1007,7 +1051,6 @@ class MultirankPccHarnessTests(unittest.TestCase):
         manifest = json.loads(Path(runner["PREFILL_MANIFEST"]).read_text())["env"]
         self.assertEqual(manifest["PREFILL_CHUNK_SIZE"], "2560")
         self.assertEqual(manifest["PREFILL_FORWARD_TOKENS_BUDGET"], "5120")
-        self.assertEqual(manifest["PREFILL_SP_AXIS"], "0")
         self.assertNotIn("PREFILL_FORWARD_TOKENS_BUDGET", runner)
         producer = self.one_record(records, "producer")["env"]
         self.assertEqual(producer["PREFILL_CHUNK_SIZE"], "2560")
@@ -1031,31 +1074,31 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertIn("KV table not published within 5s", result.stdout)
         self.assertLess(time.monotonic() - start, 120)
 
-    def test_kimi_sp_axis_knob_moves_sp_on_runner_and_cache(self):
-        """PREFILL_SP_AXIS=0 alone puts a 4x4 stage's SP on axis 0: exported to the runner over the manifest,
-        the pre-launch probe checks that axis's cache, and the fabric is left to the stage's descriptor."""
-        for model in ("kimi_k3", "kimi_k3_1"):
-            with self.subTest(model=model):
-                result, records = self.run_harness(
-                    model, config="sc1", hosts=self.SC4_HOSTS[:1], extra_env={"PREFILL_SP_AXIS": "0"}
-                )
+    def test_every_4x4_leg_probes_the_cache_for_sp_on_mesh_axis_0(self):
+        """Tray-half and [RING,RING] legs of each model check one cache before launch: Kimi's <checkpoint
+        id>/mesh4x4.tpaxis1, GLM's 4x4. The fabric is left to the stage's descriptor on the tray-half legs."""
+        kimi_legs = [("kimi_k3", "sc1"), ("kimi_k3", "sc4"), ("kimi_k3_1", "sc1"), ("kimi_k3_1", "sc4")]
+        for model, config in kimi_legs + [("kimi_k3_1", "sc4_rr")]:
+            with self.subTest(model=model, config=config):
+                hosts = self.SC4_HOSTS[:1] if config == "sc1" else self.SC4_HOSTS
+                result, records = self.run_harness(model, config=config, hosts=hosts)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                launch = self.one_record(records, "runner_launch")["args"]
-                self.assertTrue(
-                    launch[launch.index("--mesh-graph-descriptor") + 1].endswith(
-                        "topology_configuration/pipeline_prefill_intragalaxy_2x4x4_sp1_mgd.textproto"
-                    )
-                )
-                runner = self.one_record(records, "runner")["env"]
-                launch_line = launch[-1]
-                self.assertIn("export PREFILL_SP_AXIS=0;", launch_line)
-                self.assertNotIn("PREFILL_FABRIC_MODE", launch_line)
+                self.assertTrue(self.kimi_4x4_cache(model).endswith("/mesh4x4.tpaxis1"))
+                self.assert_kimi_4x4_cache_check(result, records, model)
+                launch_line = self.one_record(records, "runner_launch")["args"][-1]
+                if (model, config) in kimi_legs:
+                    self.assertNotIn("PREFILL_FABRIC_MODE", launch_line)
                 # The runner keys its cache by the checkpoint the pre-launch check keyed (tt-run forwards no
                 # PREFILL_* to remote ranks).
                 self.assertIn(f"export PREFILL_HF_MODEL={self.checkpoint};", launch_line)
-                self.assertTrue(runner["PREFILL_MANIFEST"].endswith(f"manifests/{model}.json"))
-                self.assert_kimi_4x4_cache_check(result, records, model, sp_axis=0)
-                self.assertIn("PCC GATE PASS", result.stdout)
+        for config in ("sc1_4x4", "sc4_4x4", "sc1_rr", "sc4_rr"):
+            with self.subTest(model="glm53", config=config):
+                hosts = self.SC4_HOSTS[:1] if config.startswith("sc1") else self.SC4_HOSTS
+                result, _ = self.run_harness("glm53", config=config, hosts=hosts)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertRegex(
+                    result.stdout, rf"4x4 weight cache {re.escape(self.root)}/cache/glm_5_3_bh_16dev/4x4\n"
+                )
 
     def test_kimi_4x4_checkpoint_without_index_fails_on_the_host_before_launch(self):
         # The cache key reads the checkpoint's index; the host probe, not the launcher, resolves it.
@@ -1067,41 +1110,11 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(len([r for r in records if r["kind"] == "mpi"]), 1, records)
         self.assertFalse([record for record in records if record["kind"] in ("probe", "runner_launch")])
 
-    def test_sp_axis_knob_missing_flipped_cache_names_its_dir(self):
-        result, records = self.run_harness(
-            "kimi_k3_1", hosts=self.SC4_HOSTS, missing_cache=True, extra_env={"PREFILL_SP_AXIS": "0"}
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(self.kimi_4x4_cache("kimi_k3_1", sp_axis=0), result.stdout + result.stderr)
-        self.assertFalse([record for record in records if record["kind"] in ("probe", "runner_launch")])
-
-    def test_sp_axis_knob_on_glm53_4x4_checks_its_mesh_key(self):
-        result, records = self.run_harness(
-            "glm53", config="sc4_4x4", hosts=self.SC4_HOSTS, missing_cache=True, extra_env={"PREFILL_SP_AXIS": "1"}
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("glm_5_3_bh_16dev/4x4_sp1", result.stdout + result.stderr)
-
-    def test_sp_axis_knob_rejects_axis_1_off_a_4x4_stage_and_bad_values(self):
-        for model, config, value, message in (
-            ("kimi_k3_1", "sc1_8x4", "1", "runs SP on mesh axis 0 only"),
-            ("glm53", "sc1", "1", "runs SP on mesh axis 0 only"),
-            ("kimi_k3_1", "sc1", "2", "PREFILL_SP_AXIS must be 0 or 1"),
-        ):
-            with self.subTest(model=model, config=config, value=value):
-                result, records = self.run_harness(
-                    model, config=config, hosts=self.SC4_HOSTS[:1], extra_env={"PREFILL_SP_AXIS": value}
-                )
-                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertIn(message, result.stderr)
-                self.assertFalse([record for record in records if record["kind"] in ("mpi", "probe", "runner_launch")])
-
     def test_glm53_4x4_missing_cache_names_the_glm_dir(self):
         result, records = self.run_harness("glm53", config="sc4_4x4", hosts=self.SC4_HOSTS, missing_cache=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no 4x4 weight cache at", result.stdout + result.stderr)
-        # glm53_4x4.json's SP axis 0: mesh_cache_key((4, 4), 0) == "4x4".
-        self.assertRegex(result.stdout + result.stderr, r"glm_5_3_bh_16dev/4x4\b(?!_sp1)")
+        self.assertRegex(result.stdout + result.stderr, r"glm_5_3_bh_16dev/4x4\b(?!_)")
         self.assertFalse([record for record in records if record["kind"] in ("probe", "runner_launch")])
 
     def test_glm53_mtp_runs_8x4_stages_from_its_manifest(self):
@@ -1111,7 +1124,6 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 _, records = self.run_harness("glm53", config=config, args=["--variant", "mtp_kv_share"])
                 runner = self.one_record(records, "runner")["env"]
                 self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm53_mtp_kv_share.json"))
-                self.assertNotIn("PREFILL_SP_AXIS", runner)
                 producer = self.one_record(records, "producer")["env"]
                 self.assertEqual(producer["PREFILL_CHUNK_SIZE"], "5120")
 
@@ -1131,12 +1143,11 @@ class MultirankPccHarnessTests(unittest.TestCase):
                             for k in (
                                 "PREFILL_SP",
                                 "PREFILL_TP",
-                                "PREFILL_SP_AXIS",
                                 "PREFILL_CHUNK_SIZE",
                                 "PREFILL_TP_SHARD_KV",
                             )
                         ),
-                        ("4", "4", "0", "2560", "1"),
+                        ("4", "4", "2560", "1"),
                     )
                 if config == "sc4_4x4":
                     # The MTP variants keep their manifest's slots.
@@ -1375,6 +1386,24 @@ class PerfGateTableTests(unittest.TestCase):
         self.assertIn("TPS: 10,000 tok/s @55k", result.stdout)
         self.assertIn("reporting, not gating", result.stdout)
         self.assertEqual(verdicts, "")
+
+    def test_require_baseline_fails_an_unbaselined_leg_and_lists_its_probes(self):
+        result, verdicts = self.gate(
+            "unknown", {"@5k": 20000, "@55k": 10000}, extra_args=["--require", "1", "--require-baseline", "1"]
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("PERF GATE FAIL: unknown sc1 has no baseline", result.stdout + result.stderr)
+        self.assertIn("TPS @5k: 20,000 tok/s (no baseline)", result.stdout)
+        self.assertIn("| @55k | TPS (tok/s) | 10,000 | - | FAIL (no baseline) |", verdicts)
+        # A missing baseline repeats on a re-run, so auto-retry skips it.
+        _, reasons = self.gate_records("unknown", {"@5k": 20000, "@55k": 10000}, extra_args=["--require-baseline", "1"])
+        self.assertEqual(len(reasons), 1, reasons)
+        self.assertIn("has no baseline", reasons[0])
+
+    def test_require_baseline_still_gates_a_baselined_leg(self):
+        result, _ = self.gate("legacy", {"@5k": 1.0, "@55k": 10000}, extra_args=["--require-baseline", "1"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("TPS GATE PASS", result.stdout)
 
     def test_unbaselined_leg_is_not_gated(self):
         result, _ = self.gate("unknown", {"@5k": 1.0, "@55k": 1.0}, power="8kw")

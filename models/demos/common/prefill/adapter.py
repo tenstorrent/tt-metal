@@ -93,6 +93,8 @@ class PrefillRunParams:
     mtp_decode_levels: int = 0
     # Chunks per forward, PREFILL_FORWARD_TOKENS_BUDGET // chunk_size.
     forward_chunks: int = 1
+    # Most media refs per forward in the first rank's H2D metadata, PREFILL_MEDIA_MAX_REFS; 0 = no media.
+    media_max_refs: int = 0
 
     @property
     def sp_factor(self) -> int:
@@ -411,6 +413,7 @@ ADAPTER_PATHS = {
     "minimax_m3": "models.demos.minimax_m3.tt.runners.adapters.minimax_m3:MiniMaxM3PrefillAdapter",
     # Mistral-Small-4-119B: dense MLA + MoE; config hand-built (transformers 5.x rope_parameters).
     "mistral_small_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_small_4:MistralSmall4Adapter",
+    "mistral_large_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4:MistralLarge4PrefillAdapter",
 }
 
 _ADAPTER_INSTANCES: dict = {}

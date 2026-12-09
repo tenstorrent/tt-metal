@@ -7,6 +7,7 @@ import ttnn
 import torch
 from loguru import logger
 
+from tt_py_test_utils_common.utility_functions import is_quasar
 from tests.ttnn.utils_for_testing import assert_with_pcc, assert_equal
 from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     check_readable,
@@ -823,6 +824,20 @@ def test_indexed_fill_dim_out_of_bounds(device, expect_error):
         ttnn.indexed_fill(batch_id_ttnn, input_tensor_a, input_tensor_b, dim=-5)  # -5 < -rank=-4
 
 
+@pytest.mark.parametrize("host_arg", ["batch_id", "input_a", "input_b"])
+def test_indexed_fill_host_input_raises(device, expect_error, host_arg):
+    # A host tensor must raise an error rather than segfault on a null device().
+    def make(tensor, dtype, layout, name):
+        return ttnn.from_torch(tensor, dtype=dtype, layout=layout, device=device if host_arg != name else None)
+
+    batch_id = make(torch.tensor([[[[0, 1]]]]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, "batch_id")
+    input_a = make(torch.ones(4, 1, 32, 32), ttnn.bfloat16, ttnn.TILE_LAYOUT, "input_a")
+    input_b = make(torch.ones(2, 1, 32, 32), ttnn.bfloat16, ttnn.TILE_LAYOUT, "input_b")
+
+    with expect_error(RuntimeError, "must all be on device"):
+        ttnn.indexed_fill(batch_id, input_a, input_b)
+
+
 # Specless sharded output must shrink CoreRangeSet to populated shard count.
 
 
@@ -943,14 +958,14 @@ def test_indexed_fill_docstring_supported_inputs(dtype, layout, buffer_type, dim
     shape_b = list(shape_a)
     shape_b[dim] = 2
     last_dim = dim in (3, -1)
+    # On Quasar the last-dim permute loses BFLOAT16 NaN and -0.0, as the docstring states (#67719).
+    quasar_bfloat16_last_dim = dtype == ttnn.bfloat16 and last_dim and is_quasar()
     if dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b) and last_dim:
         # On the last dim the permute regroups values into new blocks, so only values that share one exponent and
         # fit the block's fraction bits survive it, as the docstring states.
         make_input = lambda shape, seed: convertible_input(shape, dtype, dtype, seed=seed)
     else:
-        # On the last dim the permute turns BFLOAT16 NaN into infinity, as the docstring states (#67719).
-        nan = not (dtype == ttnn.bfloat16 and last_dim)
-        make_input = lambda shape, seed: full_range_input(shape, dtype, seed=seed, nan=nan)
+        make_input = lambda shape, seed: full_range_input(shape, dtype, seed=seed, nan=not quasar_bfloat16_last_dim)
     input_a = ttnn.from_torch(
         make_input(shape_a, 1), dtype=dtype, layout=layout, device=device, memory_config=memory_config
     )
@@ -968,8 +983,7 @@ def test_indexed_fill_docstring_supported_inputs(dtype, layout, buffer_type, dim
     assert output.memory_config() == memory_config
     assert output.buffer_address() != input_a.buffer_address()
     expected = golden_indexed_fill(ttnn.to_torch(input_a), ttnn.to_torch(input_b), torch.tensor(ids), dim)
-    # On the last dim the permute turns BFLOAT16 -0.0 into 0.0, as the docstring states (#67719).
-    assert_exact(expected, ttnn.to_torch(output), signed_zeros=not (dtype == ttnn.bfloat16 and last_dim))
+    assert_exact(expected, ttnn.to_torch(output), signed_zeros=not quasar_bfloat16_last_dim)
 
 
 @pytest.mark.parametrize(
@@ -1257,9 +1271,10 @@ def test_indexed_fill_docstring_row_major_sharded_last_dim(strategy, grid, outpu
     B, H, W = 4, 64, 128
     sharded = _row_major_sharded(strategy, (B, 1, H, W), grid)
     memory_config = sharded if output_sharded else ttnn.L1_MEMORY_CONFIG
-    # BFLOAT16 NaN does not survive the last-dim permute, as the docstring states (#67719).
-    torch_a = full_range_input((B, 1, H, W), ttnn.bfloat16, seed=1, nan=False)
-    torch_b = full_range_input((B, 1, H, 2), ttnn.bfloat16, seed=2, nan=False)
+    # On Quasar BFLOAT16 NaN and -0.0 do not survive the last-dim permute, as the docstring states (#67719).
+    quasar = is_quasar()
+    torch_a = full_range_input((B, 1, H, W), ttnn.bfloat16, seed=1, nan=not quasar)
+    torch_b = full_range_input((B, 1, H, 2), ttnn.bfloat16, seed=2, nan=not quasar)
     input_a = ttnn.from_torch(torch_a, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=sharded)
     input_b = ttnn.from_torch(torch_b, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
 
@@ -1267,7 +1282,7 @@ def test_indexed_fill_docstring_row_major_sharded_last_dim(strategy, grid, outpu
 
     assert output.memory_config() == memory_config
     expected = golden_indexed_fill(torch_a, torch_b, torch.tensor([5, 64]), 3)
-    assert_exact(expected, ttnn.to_torch(output), signed_zeros=False)
+    assert_exact(expected, ttnn.to_torch(output), signed_zeros=not quasar)
 
 
 @pytest.mark.parametrize(
