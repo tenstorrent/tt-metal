@@ -352,6 +352,67 @@ def ring_write(projection, slot, ring, *, lanes, first_tile: int):
     return fp.run_program([projection, slot, ring], fp.program_descriptor([kernel], cbs=cbs))
 
 
+IDX_PAGE_GATHER = fp.kernel_source("qsa_q4", "idx_page_gather.cpp")
+
+
+def idx_page_gather(pool, table, out):
+    """IDX G1: ``out`` page j = ``pool`` page ``table[j]`` for every page of ``out`` (the prefill staging slab the stock ``indexer_score_dsa`` reads; pages past the lane's mapped ones
+    hold whatever the table maps them to, the scratch page for the padding of ``page_row``). ``pool`` [P, 1, 32, 128] bf16 TILE (the paged index pool), ``table`` uint32 / int32
+    ROW_MAJOR [1, 1, 1, N] (N a multiple of 16, N >= out pages; a per-call persistent tensor), ``out`` [1, 1, W, 128] bf16 TILE (W a multiple of 32). Entries >= P read page 0.
+    Shapes decide the program (no page id or length in any argument that varies per call)."""
+
+    ttnn = qb.ttnn
+    ps, ts, os_ = tuple(pool.shape), tuple(table.shape), tuple(out.shape)
+    if (
+        len(ps) != 4
+        or ps[1:] != (1, fp.TILE, qb.INDEX_HEAD_DIM)
+        or pool.dtype != qb.BF16
+        or pool.layout != ttnn.TILE_LAYOUT
+    ):
+        raise ValueError(f"pool must be bf16 TILE [P, 1, 32, 128], got {ps} {pool.dtype}")
+    if (
+        os_[:2] != (1, 1)
+        or os_[3] != qb.INDEX_HEAD_DIM
+        or os_[2] % fp.TILE
+        or out.dtype != qb.BF16
+        or out.layout != ttnn.TILE_LAYOUT
+    ):
+        raise ValueError(f"out must be bf16 TILE [1, 1, 32k, 128], got {os_} {out.dtype}")
+    pages = os_[2] // fp.TILE
+    if (
+        len(ts) != 4
+        or ts[:3] != (1, 1, 1)
+        or ts[3] % 16
+        or ts[3] < pages
+        or table.dtype not in (ttnn.uint32, ttnn.int32)
+        or table.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise ValueError(
+            f"table must be uint32 / int32 ROW_MAJOR [1, 1, 1, N], N % 16 == 0, N >= {pages}; got {ts} {table.dtype}"
+        )
+    mesh = pool.device()
+    work = fp.split_work(-(-pages // 16), mesh)
+    core_set = fp.core_set(work)
+    acc = fp.accessor_args
+    kernel = fp.reader_kernel(
+        IDX_PAGE_GATHER,
+        core_set,
+        [qb.INDEX_TILES, qb.TILE_BF16, *acc(pool), *acc(table), *acc(out)],
+        [
+            (
+                w.core,
+                [pool.buffer_address(), table.buffer_address(), out.buffer_address(), w.start, w.count, pages, ps[0]],
+            )
+            for w in work
+        ],
+    )
+    cbs = [
+        fp.cb_descriptor(0, ttnn.uint32, 64, 1, core_set),
+        fp.cb_descriptor(1, qb.BF16, qb.TILE_BF16, qb.INDEX_TILES, core_set),
+    ]
+    return fp.run_program([pool, table, out], fp.program_descriptor([kernel], cbs=cbs))
+
+
 def segment_rows(scores, segments, width: int, positions=None):
     """Row r of the result [1, 1, len(segments), width] = columns ``segments[r] * width`` .. ``+ width`` of row r of ``scores`` ([1, 1, >= rows, k * width]
     bf16 ROW_MAJOR): the wide indexer's own-user score segment of every row, one core and one 4 KB row copy per row (replaces ttnn.embedding).
