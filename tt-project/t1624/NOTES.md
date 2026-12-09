@@ -20,13 +20,24 @@ Ours (task 1616) 4 / 6: text 0.201 / 0.166 (+21 %), leaves 0.197 / 0.164 (+20 %)
 Y8 121.2 / 122.3, Y24 120.6 / 121.8, Y120 119.9 / 120.8, last frame 33.70 / 34.24 dB, frame 0 35.91 / 36.64 dB.
 So the misses are in the author's branch too (text within 5 points, pulse over 2x; leaves 8 points apart on the mean).
 
+## State at 03:57 EST 12-09 (after the 4th compaction)
+- `cpu1624.sh` (commit cea2a3b89c49) ran detached as `cpu1624` and ended `CPU1624 DONE rc=0` at 03:55 EST: the job on
+  yyz2-c31u02 took 61 s (python of fasth3-checks, ffmpeg 4.4.2, host load 14.4), fail=0. Results copied to
+  `/home/smarton/fasth3/data/t1624/post/` (`QUAL-a4-vs-a6.txt`, `a4-vs-a6/{method,pulse,pf-fur,dark,...,look}`, `log-host/`).
+- Change ledger of yyz2-c31u02: entry 8527 (folder `/mnt/raid/smarton/fasth3-t1624`); still open.
+- Obligation o639: one progress line recorded; the receipt is owed once TABLE.txt and the pairs are checked.
+- Flash card (https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash, README fetched this run), its words on 4 forwards:
+  "- **Sampling:** 4, 6, or 8 steps without classifier-free guidance (CFG). The default is 6 steps."
+  "| `--steps` | `4`, `6` (`6`), `8` | `4` for speed, `6` balanced, `8` for quality |"
+  "| `4` | Speed | `1, 0.681872, 0.205019, 0.036496, 0` |"  (no caveat on flicker or quality at 4 anywhere in the card)
+- Rule file read: `/home/smarton/fasth3/private/flash/RULE-add-1616.txt` (flicker at most 1.03 x base; pulse not higher
+  than base; fur not lower by 0.10; eyes not lower by 0.10; luma within 1.0 grey at frames 0, 8, 24, 120; last frame and
+  frame 0 PSNR not more than 1.0 dB under base; background ratio_own mean at most 1.100; a line missed on 2 or 3 seeds).
+
 ## Next step
-1. Write `cpu1624.sh` (driver in the style of `tt-project/t1603/cpu1603.sh`): stage tools, the six raw exports, json,
-   rows.npy, audio.npy and steps records (pcc_vs_S / psnr_vs_S_mean dropped) to
-   `yyz2-c31u02:/mnt/raid/smarton/fasth3-t1624`, ledger entry first, run `cpu/job1624.sh` there, copy back to
-   `/home/smarton/fasth3/data/t1624/post/`. Launch: `ttp detach cpu1624 --idle-ok "waits on the CPU host" -- bash tt-project/t1624/cpu1624.sh`.
-2. Parity of the host re-measure against task 1445's FINAL.txt rows.
-3. `table1624.py` -> `/home/smarton/fasth3/private/flash-cuts/t1616-author/TABLE.txt`; copy the three pages
-   (`look/*-page.mp4`: author's 6 left, 4 right, diff under colour) there.
-4. Model card quote on the 4-forward grid; `ttp obligation receipt o639`; ROWS note; result.json (cells: author-pair, table).
-5. Remove the host folder, close the ledger entry.
+1. Parity of the host re-measure against task 1445's FINAL.txt rows (text, leaves, pulse, luma, held %, fur).
+2. `table1624.py` (reads `/home/smarton/fasth3/data/t1624/post/a4-vs-a6/` and `/home/smarton/fasth3/data/t1616/post/d4-vs-b6/`)
+   -> `/home/smarton/fasth3/private/flash-cuts/t1616-author/TABLE.txt`; copy `look/*-page.mp4` there as
+   `flash-author-10s-first-last-6-left-4-right-seed<seed>.mp4`, plus QUAL-a4-vs-a6.txt and the crop pngs.
+3. `ttp obligation receipt o639`; ROWS note; remove the host folder and the local stage, close ledger 8527;
+   tp-commit; result.json (cells: author-pair, table; no_push).
