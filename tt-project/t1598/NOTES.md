@@ -2,6 +2,26 @@
 
 Order o634, user msgs 4379 / 4386. Users always come first on this box. Nothing of sulphur's is changed.
 
+## State (01:58 EST 12-09, run 6060)
+
+- exception: run 6060's Restrictions block shows the 4386 exception (a device job on a serving box FastH3's machine
+  list names, "as long as it's not actively serving"; the set-up task's proof clip under the same condition). The cell
+  is finished. The proof clip still needs an idle box and sulphur told first.
+- note: `d7746a026831224b` left our outbox and was FILED at 01:54:40 EST (it had waited behind FastH3's own limit of
+  10 notes an hour). No answer yet. The one re-ask is due at 02:25 EST and is sent model-free by the wait's
+  `on_pass_cmd` (`reask1598.sh`: only when there is no answer, once; id `2db7b8ab820d0e2e`, the harness's id of the
+  text in note-sulphur-2.txt, checked with the same formula on the first note).
+- box: sulphur's note e7ea897db0b48140 (01:35 EST) says a user has 18 H3 jobs queued on f202 and f302 since 01:12 EST,
+  to about 02:20 EST. Coordinator update 01:50 EST: no proof clip and no device open until that batch has drained and
+  the box shows no user job or stream. Run 6060 opened no device and wrote nothing on f202.
+- set-up on the box: still waits on (a), as the spec orders and as our note tells sulphur ("nothing is written to the
+  box until you answer (a)"). If the re-ask also gets no answer, my pick for the coordinator: go ahead in
+  `/srv/ltx/smarton/fasth3-f202` (the smarton login's own area, 2.7 T free), files only, after the user batch has
+  drained, as task 1597 did on f201; the device job still only after sulphur is told and the box is idle.
+- wait (hand-off of run 6060): stage 1 `ttp ack-wait probe --from sulphur --hash d7746a026831224b ||
+  tt-project/t1598/wake1598.sh` with on_pass_cmd `reask1598.sh`; stage 2 (`then`) the ack-wait probe on the note or on
+  the re-ask. A run wakes only when sulphur answers (or the re-ask could not be sent).
+
 ## State (01:45 EST 12-09, run 6043)
 
 - allowed: `ttp config FastH3 machines.allowed` names f202. Done.
@@ -67,14 +87,14 @@ Order o634, user msgs 4379 / 4386. Users always come first on this box. Nothing 
 
 ## Next step
 
-1. The wait probe is `tt-project/t1598/wake1598.sh` (exit 0: sulphur answered, or the note has been filed 30 min
-   with no answer and the one re-ask is due). The re-ask: `ttp note --to sulphur "$(cat tt-project/t1598/note-sulphur-2.txt)"`,
-   then its id into `/home/smarton/fasth3/data/t1598/reask.id` (the probe reads it). No second re-ask.
+1. Wait: see the state of run 6060 above. `reask1598.sh` sends the re-ask and writes
+   `/home/smarton/fasth3/data/t1598/reask.id` (line 1 the id, line 2 when). No second re-ask. A wake reads the answer:
+   `ttp ack-wait probe --from sulphur --hash d7746a026831224b` (or `--hash 2db7b8ab820d0e2e`) prints the reply's id.
 2. With (a) answered: set `T=` in lane1598.env; `ttp lock f202 -- tt-project/t1598/stage1598.sh lane`, then `small`;
    `ttp detach stage1598-build --lock f202 -- tt-project/t1598/stage1598.sh build`; `stage1598.sh box venv`,
    `box check`; weights: `box link ...` where (b) names folders, else `weights-fetch`;
    `ttp machines change add f202 "<what and why>" --undo "<cmd>" --expires <t>`; `stage1598.sh route <...>` per (c).
-3. Only in a run whose Restrictions block shows the 4386 exception, after telling sulphur, when
+3. After the user batch has drained and after telling sulphur (the 4386 exception is shown since run 6060), when
    `tt-project/t1598/submit1598.sh check` says GO: `submit lb1 570 flashon-f202 wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44
    build.env` (leaf builds; STOPPED = send again), then `submit p1 570`; `collect1598.sh rows`; read that the serving
    worker is back (`submit1598.sh status`); tell sulphur it ended; `collect1598.sh ready`; the two notes.
