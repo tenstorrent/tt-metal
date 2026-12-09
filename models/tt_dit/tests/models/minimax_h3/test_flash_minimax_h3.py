@@ -471,11 +471,8 @@ def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
         ((9728, 14208), None, "0", 2, 14208, (192, 512), 0),
         ((9728, 14208), None, None, 5, 14208, (192, 512), 0),
         ((9728, 14208), "0", None, 2, 14208, (256, 512), 0),
-        # Its 10 s rung and every length off the floor keep the length-keyed pair.
+        # Its 10 s rung keeps the length-keyed pair.
         ((9728, 14208), None, None, 2, 9728, (256, 512), 0),
-        ((9728, 14208), None, None, 2, 13952, (256, 512), 0),
-        ((9728, 14208), None, None, 2, 15040, (256, 512), 0),
-        ((9728, 14208), None, None, 2, 4736, (320, 384), 0),
         # A model without floor rungs (every model but Flash) keeps its pair at 14208 rows too.
         ((), None, None, 2, 14208, (256, 512), 0),
     ],

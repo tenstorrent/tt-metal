@@ -553,6 +553,19 @@ def run_ring_joint_sdpa(
                 passing = False
             passing = passing and out_pass
 
+            if extra_sdpa_cores:
+                # The extra cores come last in the flat Q split: on each device (one on the head axis) they take the
+                # last Q chunks of the last head, too few rows to move the whole-output PCC when they are wrong.
+                local_len = padded_seq_len // submesh.shape[rp_axis]
+                q_chunks = math.ceil(local_len / q_chunk_size)
+                cores = sdpa_compute_grid[0] * sdpa_compute_grid[1] + extra_sdpa_cores
+                first_row = (q_chunks - nh * q_chunks * extra_sdpa_cores // cores) * q_chunk_size
+                for start in range(0, base_seq_len, local_len):
+                    rows = slice(start + first_row, start + local_len)
+                    out_pass, out_pcc = comp_pcc(tt_out[:, -1, rows], gt_out[:, -1, rows], pcc_threshold)
+                    logger.debug(f"extra-core rows {rows.start}-{rows.stop}: {out_pcc}")
+                    passing = passing and out_pass
+
             if joint_seq_len > 0:
                 logger.debug("prompt")
                 for joint_replica_id in range(tt_joint_out.shape[0]):
