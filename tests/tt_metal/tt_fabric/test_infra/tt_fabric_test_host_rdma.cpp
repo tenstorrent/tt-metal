@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
@@ -183,8 +184,9 @@ void HostRdmaDriver::drive_scheduled() {
         return static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     };
-    // The lap a flow's poster is in: the beacon's laps done, or laps of the host clock at the chip's AICLK (read once
-    // here: each read is an ARC message).
+    // Laps started on a flow's grid: the beacon's laps-started count, or laps of the host clock at the chip's AICLK
+    // (read once here: each read is an ARC message), counting the lap in progress. Lap k is posted once more than k
+    // laps have started, so with a beacon nothing is posted before the model's first lap.
     std::map<ChipId, double> aiclk_mhz;
     for (const HostRdmaFlow& flow : flows_) {
         if (flow.schedule->poster == RdmaPoster::Host && flow.beacon_addr == 0 && !aiclk_mhz.contains(flow.src_chip)) {
@@ -197,7 +199,7 @@ void HostRdmaDriver::drive_scheduled() {
             return read_word(cluster, flow.src_chip, flow.beacon_core, flow.beacon_addr);
         }
         const double cycles = static_cast<double>(since_ns()) * aiclk_mhz.at(flow.src_chip) / 1000.0;
-        return static_cast<uint32_t>(cycles / flow.schedule->lap_period);
+        return static_cast<uint32_t>(cycles / flow.schedule->lap_period) + 1;
     };
 
     auto last_progress = std::chrono::steady_clock::now();
@@ -214,7 +216,7 @@ void HostRdmaDriver::drive_scheduled() {
             posting = true;
             const uint32_t lap = lap_now(flow);
             laps_sum += lap;
-            while (posts[i].next_lap <= lap && posts[i].next_lap < flow.schedule->laps) {
+            while (posts[i].next_lap < lap && posts[i].next_lap < flow.schedule->laps) {
                 const uint32_t due = posts[i].next_lap++;
                 if (!flow.schedule->posts_in(due)) {
                     continue;
@@ -260,6 +262,11 @@ void HostRdmaDriver::drive_scheduled() {
             }
             waiting |= flow.completed < flow.num_requests;
         }
+        if (waiting) {
+            // Completion is checked at a coarse interval: back-to-back PCIe reads of the receiver's L1 would add NoC
+            // traffic on the destination chip in "active" runs only (pre-phase-B review, Q10).
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         if (waiting && std::chrono::steady_clock::now() - last_progress > kNoProgressTimeout) {
             std::string state;
             for (const HostRdmaFlow& flow : flows_) {
@@ -292,7 +299,7 @@ void HostRdmaDriver::drive_scheduled() {
         };
         log_info(
             tt::LogTest,
-            "PLOGH flow={} src_chip={} dst={} bursts={} burst={} lap_due={} lap_seen={} host_ns={}",
+            "PLOGH flow={} src_chip={} dst={} bursts={} burst={} lap_due={} laps_started={} host_ns={}",
             flow.flow_uid,
             flow.src_chip,
             flow.dst_node,

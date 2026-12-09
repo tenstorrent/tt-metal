@@ -154,9 +154,17 @@ struct LapHistogram {
         words(reinterpret_cast<tt_l1_ptr uint32_t*>(result_buffer_base) + LAP_HIST_BASE_WORD_INDEX),
         log(reinterpret_cast<tt_l1_ptr uint32_t*>(result_buffer_base) + LAP_LOG_BASE_WORD_INDEX) {}
 
+    // Lap beacon (exp 09): the laps *started* so far, live, for host_rdma posters that gate on this sender's laps.
+    // Written as each lap starts (loop start, then after each pacing wait), so a poster's lap k follows this sender's
+    // lap k. Volatile: another core reads it during the run. finish() overwrites the word with the final lap count.
+    FORCE_INLINE void publish_laps_started(uint32_t started) {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(words)[0] = started;
+    }
+
     FORCE_INLINE void start(uint32_t now) {
         lap_start = now;
         next_grid = now;
+        publish_laps_started(1);
     }
 
     // The low word alone: a 64-bit get_timestamp() read can tear at the low-word wrap (see stream_idle_wait).
@@ -168,8 +176,6 @@ struct LapHistogram {
             log[laps] = cycles;
         }
         laps++;
-        // Lap beacon: the laps done so far, live, for host_rdma posters that gate on this sender's laps (exp 09).
-        words[0] = laps;
         sum += cycles;
         min = cycles < min ? cycles : min;
         max = cycles > max ? cycles : max;
@@ -195,6 +201,7 @@ struct LapHistogram {
         if (static_cast<int32_t>(now - next_grid) > 0) {
             overruns++;
             lap_start = now;
+            publish_laps_started(laps + 1);
             return 0;
         }
         const uint32_t wait_start = now;
@@ -202,6 +209,7 @@ struct LapHistogram {
             now = get_timestamp_32b();
         }
         lap_start = next_grid;
+        publish_laps_started(laps + 1);
         return now - wait_start;
     }
 

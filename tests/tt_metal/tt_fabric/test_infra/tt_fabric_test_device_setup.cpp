@@ -1616,6 +1616,14 @@ void TestDevice::create_sender_kernels() {
                 {sender_memory_map_->get_result_buffer_address(), sender_memory_map_->get_result_buffer_size()});
         }
 
+        // A paced stream's lap beacon (exp 09): a host_rdma poster may read it before this kernel clears its result
+        // buffer, so the host zeroes it before launch; otherwise it would still hold the previous test's lap count.
+        if (sender.stream_.has_value() && sender.stream_->lap_period > 0) {
+            addresses_and_size_to_clear.push_back(
+                {sender_memory_map_->get_result_buffer_address() + (LAP_HIST_BASE_WORD_INDEX * sizeof(uint32_t)),
+                 LAP_HIST_HEADER_WORDS * sizeof(uint32_t)});
+        }
+
         // clear out local sync address (if line sync is enabled)
         if (global_sync_) {
             addresses_and_size_to_clear.push_back(

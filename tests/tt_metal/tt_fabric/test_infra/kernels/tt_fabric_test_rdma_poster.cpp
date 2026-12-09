@@ -84,9 +84,10 @@ void kernel_main() {
     uint32_t bursts = 0;
     const uint32_t start = get_timestamp_32b();
     for (uint32_t lap = 0; lap < laps; lap++) {
-        // Lap `lap` begins once the beacon has finished `lap` laps (or at its point on the kernel's own grid).
+        // Lap `lap` begins once the beacon sender has started its lap `lap` (its laps-started count exceeds `lap`;
+        // lap 0 included, so nothing is posted before the model runs), or at its point on the kernel's own grid.
         if (beacon_addr != 0) {
-            while (read_remote(beacon_noc) < lap) {
+            while (read_remote(beacon_noc) <= lap) {
                 const uint32_t t = get_timestamp_32b();
                 while (get_timestamp_32b() - t < 256) {
                 }
@@ -100,8 +101,14 @@ void kernel_main() {
         }
         const uint32_t post_time = get_timestamp_32b();
         for (uint32_t i = 0; i < burst; i++) {
-            while (produced - consumed >= sabi::QUEUE_DEPTH) {
-                consumed = read_remote(consumed_noc);
+            if (produced - consumed >= sabi::QUEUE_DEPTH) {
+                // A burst longer than the queue: publish what is queued so the service can drain it, then wait for
+                // room (without this, a burst > QUEUE_DEPTH waits forever on requests the service cannot see).
+                noc_async_write_barrier();
+                noc_inline_dw_write(produced_noc, produced);
+                while (produced - consumed >= sabi::QUEUE_DEPTH) {
+                    consumed = read_remote(consumed_noc);
+                }
             }
             noc_async_write(
                 scratch_address,

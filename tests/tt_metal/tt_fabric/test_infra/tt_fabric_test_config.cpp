@@ -2234,12 +2234,14 @@ void TestConfigBuilder::validate_host_rdma_pattern(
         "Test '{}': unscheduled 'source: host_rdma' runs in validation mode only, and a 'schedule' in benchmark mode "
         "only.",
         test.name);
+    // Sync gates device sender kernels only; a host_rdma flow's stimulus/poster core is not one, and its receiver
+    // counts itself in the start gate like any receiver (exp 09 pre-phase-B review). A scheduled flow is held by the
+    // beacon instead. Unscheduled (validation) flows stay sync-free, as tested on the branch.
     TT_FATAL(
-        !test.global_sync,
-        "Test '{}': 'source: host_rdma' is not supported with 'sync: true'.",
+        !test.global_sync || pattern.rdma_schedule.has_value(),
+        "Test '{}': unscheduled 'source: host_rdma' is not supported with 'sync: true'.",
         test.name);
-    TT_FATAL(
-        !sender.use_vc2(), "Test '{}': 'source: host_rdma' requests travel on VC0, not 'vc_id: 2'.", test.name);
+    TT_FATAL(!sender.use_vc2(), "Test '{}': 'source: host_rdma' requests travel on VC0, not 'vc_id: 2'.", test.name);
     // The service picks the router toward a destination itself, so a flow cannot be put on a chosen link.
     TT_FATAL(
         test.fabric_setup.num_links == 1 && sender.link_id == 0,

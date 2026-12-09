@@ -236,6 +236,13 @@ int main(int argc, char** argv) {
         }
         tt::tt_metal::MetalContext::instance().rtoptions().set_enable_fabric_host_rdma(
             host_rdma_from_environment || test_config.fabric_setup.host_rdma);
+        log_info(
+            tt::LogTest,
+            "Test '{}': host_rdma channel {} (fabric_setup.host_rdma={}, TT_METAL_ENABLE_FABRIC_HOST_RDMA={})",
+            test_config.name,
+            (host_rdma_from_environment || test_config.fabric_setup.host_rdma) ? "ON" : "OFF",
+            test_config.fabric_setup.host_rdma,
+            host_rdma_from_environment);
 
         log_info(
             tt::LogTest,

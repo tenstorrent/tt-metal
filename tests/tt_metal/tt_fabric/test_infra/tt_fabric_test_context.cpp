@@ -1315,6 +1315,12 @@ void TestContext::start_host_traffic_services() {
                 }
             }
             if (beacon.has_value()) {
+                log_info(
+                    tt::LogTest,
+                    "host_rdma flow {}: follows the lap beacon of stream sender {} on its source chip; its schedule's "
+                    "lap_period is not used",
+                    pending.flow.flow_uid,
+                    beacon.value().str());
                 pending.flow.beacon_core = fixture_->get_virtual_core_from_logical_core(beacon.value());
                 pending.flow.beacon_addr = sender_memory_map_.get_result_buffer_address() +
                                            (tt::tt_fabric::fabric_tests::LAP_HIST_BASE_WORD_INDEX * sizeof(uint32_t));
