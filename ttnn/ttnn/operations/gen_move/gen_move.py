@@ -8,7 +8,7 @@ gen_move(input_tensor, *, memory_config=None) releases input_tensor's storage, a
 
 * same spec, d = dst - src == 0, or an empty buffer -> no program (the output is the storage);
 * same spec in L1 (interleaved or any sharding) -> each L1 bank core memmoves its own region with
-  self-aimed NoC reads (`l1_self`, the Phase 0 kernel);
+  self-aimed NoC writes (`l1_self`, the Phase 0 kernel; writes since Perf 1);
 * same spec in DRAM -> each DRAM bank's region is memmoved through an L1 staging ring
   (`dram_stage`);
 * another memory config -> page-by-page relayout (`relayout`), two-phase when the released
@@ -164,7 +164,6 @@ def _cache_key(input_tensor, plan="l1_self", extra=()):
         str(input_tensor.memory_config()),
         input_tensor.buffer_page_size(),
         _pd.MAX_CHUNK_BYTES,  # block-extent knob: a CT arg, so it must key the Python cache too
-        _pd.INFLIGHT_DEPTH,  # hazard-chain depth knob: a CT arg too
         _pd.NUM_MOVERS,  # mover-count knob: kernel count + CT arg
         _pd.dram_knobs(),
         _pd.relayout_knobs(),

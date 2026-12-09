@@ -10,7 +10,6 @@ core) with src / dst chosen by hand, covering:
   - overlap from below (d < 0, ascending branch), several |d|
   - overlap from above with many chunks (|d| = one tile -> 8 serialized chunks)
   - disjoint both ways
-  - the INFLIGHT_DEPTH hazard-chain knob m in {1, 2, 4} (trid-pipelined sub-chunks, Refinement 1)
   - the NUM_MOVERS knob in {1, 2} (NCRISC/NoC0 + BRISC/NoC1, residue-mod-|d| split, Refinement 1)
   - the MAX_CHUNK_BYTES block knob below |d| (multi-chunk disjoint, no inter-chunk barrier;
     sub-tile chunks), which Phase 0 never turns.
@@ -57,7 +56,7 @@ def _bits(t):
     "src_tile,dst_tile,max_chunk",
     [
         (4, 0, None),  # d = -4352: overlap from below (the mirror of the production case)
-        (1, 0, None),  # d = -1088: overlap from below, 8 chunks, 8 barriers
+        (1, 0, None),  # d = -1088: overlap from below, 8 chunks, 8 flushes
         (7, 0, None),  # d = -7616: overlap from below, chunk = |d|, 2 chunks (remainder chunk)
         (0, 1, None),  # d = +1088: overlap from above, 8 chunks
         (0, 3, None),  # d = +3264: overlap from above, remainder chunk first in descending order
@@ -68,9 +67,8 @@ def _bits(t):
         (4, 0, 2 * TILE_BYTES),  # overlap below, knob (2176 B) < |d| (4352 B)
     ],
 )
-@pytest.mark.parametrize("depth", [1, 2, 4])
 @pytest.mark.parametrize("movers", [1, 2])
-def test_gen_move_kernel_pinned_addresses(device, src_tile, dst_tile, max_chunk, depth, movers):
+def test_gen_move_kernel_pinned_addresses(device, src_tile, dst_tile, max_chunk, movers):
     torch.manual_seed(1000 + 17 * src_tile + dst_tile)
     mc = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.BLOCK_SHARDED,
@@ -88,7 +86,7 @@ def test_gen_move_kernel_pinned_addresses(device, src_tile, dst_tile, max_chunk,
         assert y.buffer_page_size() == TILE_BYTES
         before = _shard_tiles(ttnn.to_torch(y))
         base = y.buffer_address()
-        program = build_program_for(S_TILES * TILE_BYTES, _grid(), max_chunk, depth, movers)
+        program = build_program_for(S_TILES * TILE_BYTES, _grid(), max_chunk, movers)
         ttnn.generic_op([y], program.descriptor(base + src_tile * TILE_BYTES, base + dst_tile * TILE_BYTES))
         after = _shard_tiles(ttnn.to_torch(y))
         for gy in range(GRID[1]):
@@ -99,7 +97,7 @@ def test_gen_move_kernel_pinned_addresses(device, src_tile, dst_tile, max_chunk,
                 assert not bool(bad.any()), (
                     f"core ({gx},{gy}): {int(bad.sum())} elements differ; bad tiles "
                     f"{sorted(set(int(i) for i in bad.nonzero()[:, 0]))} "
-                    f"(src tile {src_tile}, dst tile {dst_tile}, max_chunk {max_chunk}, depth {depth}, movers {movers})"
+                    f"(src tile {src_tile}, dst tile {dst_tile}, max_chunk {max_chunk}, movers {movers})"
                 )
     finally:
         ttnn.deallocate(y)

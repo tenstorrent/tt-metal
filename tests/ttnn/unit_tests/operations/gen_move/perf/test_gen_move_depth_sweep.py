@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """gen_move knob sweep (Refinement 1). Same harness as test_gen_move_perf_bench.py, but the
-hazard-chain depth knob m (INFLIGHT_DEPTH) and the mover count (NUM_MOVERS) are pinned per row
-instead of taken from the module defaults:
+mover count (NUM_MOVERS) is pinned per row instead of taken from the module default (the
+INFLIGHT_DEPTH trid knob was removed in Perf 1 with the read path it pipelined):
 
     eval/eval_test_runner.sh tests/ttnn/unit_tests/operations/gen_move/perf/ /tmp/gen_move_perf
 """
@@ -27,9 +27,8 @@ def _grid():
 
 @pytest.mark.parametrize("rep", range(3))
 @pytest.mark.parametrize("movers", [1, 2])
-@pytest.mark.parametrize("depth", [1, 2, 4])
 @pytest.mark.parametrize("case", list(CASES))
-def test_depth_sweep(device, case, depth, movers, rep):
+def test_depth_sweep(device, case, movers, rep):
     mc = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.BLOCK_SHARDED,
         ttnn.BufferType.L1,
@@ -42,7 +41,7 @@ def test_depth_sweep(device, case, depth, movers, rep):
         device=device,
         memory_config=mc,
     )
-    program = build_program_for(S, _grid(), inflight_depth=depth, num_movers=movers)
+    program = build_program_for(S, _grid(), num_movers=movers)
     s_t, d_t = CASES[case]
     base = y.buffer_address()
     desc = program.descriptor(base + s_t * TILE_BYTES, base + d_t * TILE_BYTES)

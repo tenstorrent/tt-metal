@@ -9,8 +9,8 @@ Three plans, exactly one program per call (none when nothing moves):
   one dataflow kernel source on the cores that hold the buffer (the shard grid, or every L1 bank
   core for an interleaved buffer), built once per mover: mover 0 on NCRISC / NoC0 and
   (NUM_MOVERS = 2) mover 1 on BRISC / NoC1; zero CBs, no compute. Each core memmoves its
-  per-bank region [src, src + B) -> [dst, dst + B) with self-aimed NoC reads.
-    CT args  : [region_bytes, max_chunk_bytes, inflight_depth, num_movers, mover_id] — spec-derived
+  per-bank region [src, src + B) -> [dst, dst + B) with self-aimed NoC writes (Perf 1: write + writes_flushed per overlapping chunk).
+    CT args  : [region_bytes, max_chunk_bytes, num_movers, mover_id] — spec-derived
     Common RT: [src_addr, dst_addr]                    — raw uint32 per call, never buffer bindings
 * DRAM same spec (`dram_stage`, Refinement 2): every DRAM bank's region is memmoved through an
   L1 staging ring by a reader (NCRISC) / writer (BRISC) pair; MOVERS_PER_BANK_MAX cores per bank
@@ -39,14 +39,6 @@ MAX_CHUNK_BYTES = None
 # ordered_copy so every hazard chain stays on one RISC (no cross-RISC sync). 1 = Phase 0.
 NUM_MOVERS = 2
 
-# Hazard-chain depth knob (single source; Refinement 1). In ordered_copy each mover segment is cut
-# into INFLIGHT_DEPTH sub-chunks kept in flight under rotating NoC transaction ids, retiring only
-# the item whose source the next destination covers. 1 = untagged, full barrier per chunk (Phase 0
-# schedule). Range [1, 15] (trids 1..m; 0 is untagged). Measured: >1 is slower on this op (each
-# extra tagged sub-chunk costs ~50-60 ns of RISC issue/wait work, more than the latency it hides).
-INFLIGHT_DEPTH = 1
-MAX_INFLIGHT_DEPTH = 15
-
 # Profiler-zone knob (single source; Refinement 2). True compiles the BB-21 zones (plan / copy /
 # every wait) into every kernel (define G6_MOVE_ZONES); False (production) leaves them out — on a
 # ~300 ns per-core kernel the zones are a measurable share of the device time.
@@ -55,12 +47,6 @@ PROFILE_ZONES = False
 
 def zone_defines():
     return [("G6_MOVE_ZONES", "1")] if PROFILE_ZONES else []
-
-
-def effective_inflight_depth(inflight_depth=None) -> int:
-    m = INFLIGHT_DEPTH if inflight_depth is None else inflight_depth
-    assert 1 <= m <= MAX_INFLIGHT_DEPTH, f"INFLIGHT_DEPTH={m} must be in [1, {MAX_INFLIGHT_DEPTH}]"
-    return m
 
 
 def effective_num_movers(num_movers=None) -> int:
@@ -419,16 +405,13 @@ def build_relayout_program(src_info, out_tensor, mode: int) -> CachedProgram:
     return program
 
 
-def build_program_for(
-    shard_bytes: int, grid, max_chunk_bytes=None, inflight_depth=None, num_movers=None
-) -> CachedProgram:
+def build_program_for(shard_bytes: int, grid, max_chunk_bytes=None, num_movers=None) -> CachedProgram:
     """Spec-level builder (also used by the kernel tests to pin src/dst/d directly)."""
     assert shard_bytes > 0 and shard_bytes % L1_ALIGN == 0
     r = effective_num_movers(num_movers)
     ct_common = [
         shard_bytes,
         effective_max_chunk_bytes(shard_bytes, max_chunk_bytes),
-        effective_inflight_depth(inflight_depth),
         r,
     ]
     # mover 0: NCRISC / NoC0; mover 1: BRISC / NoC1 (each RISC on its own default NoC)
