@@ -58,7 +58,8 @@ def fused_qk_norm_rope(qkv, q_w, k_w, cos, sin_signed, *, n_q, n_kv, head_dim, e
     g = dev.compute_with_storage_grid_size()
     assert len(units) <= g.x * g.y
     cores = [(i % g.x, i // g.x) for i in range(len(units))]
-    core_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in cores])
+    # merged rectangles, not one range per core: binaries and CB configs then go out by multicast
+    core_set = ttnn.num_cores_to_corerangeset(len(cores), g, True)
 
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for (mode, h, r), (x, y) in zip(units, cores):

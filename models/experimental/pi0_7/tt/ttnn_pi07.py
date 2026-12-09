@@ -23,6 +23,7 @@ import os
 import torch
 import ttnn
 
+from models.experimental.pi0_7.tt.fused_geglu import fused_geglu
 from models.experimental.pi0_7.tt.fused_qk_norm_rope import fused_qk_norm_rope, signed_sin
 
 from models.experimental.pi0_7.reference.torch_pi07 import (
@@ -131,6 +132,7 @@ class TtPi07:
         # PI07_FUSED_QK: expert head split + q/k RMSNorm + RoPE (+ K/V suffix write) in one generic_op kernel
         # (tt/fused_qk_norm_rope.py; 71.7 -> 15.5 us per layer in a traced micro-benchmark, PCC 0.99999 vs torch)
         self.fused_qk = os.environ.get("PI07_FUSED_QK", "1") == "1"
+        self.fused_geglu = os.environ.get("PI07_FUSED_GEGLU", "1") == "1"  # tt/fused_geglu.py
         self.ex_mm_cfg = _matmul_cfg(getattr(ttnn.MathFidelity, os.environ.get("PI07_EX_MM_FIDELITY", "LoFi")), True)
         self.norm_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi2, True)
         self.norm_ex_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi2, True)
@@ -722,12 +724,16 @@ class TtPi07:
         # drop the padding keys (rows past prefix_len) before attention; the expert reads these K/V as they are
         return tuple(ttnn.slice(t, (0, 0, 0, 0), (1, t.shape[1], self.prefix_len, t.shape[3])) for t in kv)
 
+    def _geglu(self, x, mc):
+        """up * gelu(gate) from the expert's [up | gate] matmul output"""
+        if self.fused_geglu:  # one kernel with the expert's tanh GELU (23.8 -> 8.1 us in a traced micro-benchmark)
+            return fused_geglu(x, memory_config=mc)
+        return ttnn.geglu(x, memory_config=mc)
+
     def _mlp(self, x, L):
         mc = self._mc(x)
         if L["upgate"] is not None:
-            return self._linear(
-                ttnn.geglu(self._linear(x, L["upgate"], ex_mm=True), memory_config=mc), L["down"], ex_mm=True
-            )
+            return self._linear(self._geglu(self._linear(x, L["upgate"], ex_mm=True), mc), L["down"], ex_mm=True)
         g = self._linear(x, L["gate"], act=ttnn.UnaryOpType.GELU_TANH, ck=self.mlp_cfg)  # Gemma3: gelu_pytorch_tanh
         d = self._linear(ttnn.multiply(g, self._linear(x, L["up"], ck=self.mlp_cfg), memory_config=mc), L["down"])
         return self._all_reduce(d) if L["tp"] > 1 else d
