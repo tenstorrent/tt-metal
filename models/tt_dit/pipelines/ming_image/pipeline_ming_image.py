@@ -1,0 +1,246 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""Ming-Image-0.2-Design text-to-image on one Blackhole Galaxy (4x8 mesh).
+
+    prompt -> tokenizer (host) -> MLLM prefill (BailingMoeV2, once) -> query states -> connector (once)
+           -> caption features: connector output + proj_directvlm of the MLLM hidden states
+           -> DiT caption prep + context refiner (once per image)
+           -> num_inference_steps x [DiT forward -> host FlowMatch Euler step]
+           -> VAE decode (RGBA)
+
+The sampling follows the reference pipeline (github.com/inclusionAI/Ming-Image, `diffusion/pipeline.py`): fp32 noise
+from `torch.manual_seed(seed)`, the checkpoint's FlowMatchEulerDiscreteScheduler (static shift, sigma_min 0), model
+timestep (1000 - t) / 1000, latents cast to bf16 for the transformer, velocity negated, Euler step in fp32. With
+guidance_scale <= 1 the reference runs no classifier-free guidance (one transformer forward per step); guidance > 1 is
+not implemented here.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+import torch
+from loguru import logger
+from PIL import Image
+
+import ttnn
+
+from ...encoders.ming_image.connector import MingConnector, MingConnectorConfig, load_connector_state_dict
+from ...encoders.ming_image.mllm import MingMllm
+from ...models.transformers.ming_image.transformer_ming_image import (
+    MingImageTransformer,
+    MingPrecision,
+    load_ming_dit_state_dict,
+)
+from ...models.vae.vae_ming_image import MingVaeDecoderAdapter
+from ...parallel.config import DiTParallelConfig, ParallelFactor, VaeHWParallelConfig
+from ...parallel.manager import CCLManager
+from ...utils import tensor as tensor_utils
+
+# The reference processor's text-to-image chat text (BailingMM2Processor.apply_chat_template with one HUMAN text
+# message and add_generation_prompt=True): a fixed system turn, the prompt, then the assistant role.
+CHAT_TEMPLATE = (
+    "<role>SYSTEM</role>你是一个友好的AI助手。\n\ndetailed thinking off<|role_end|>"
+    "<role>HUMAN</role>{prompt}<|role_end|><role>ASSISTANT</role>"
+)
+
+
+class FlowMatchEulerSchedule:
+    """The checkpoint's FlowMatchEulerDiscreteScheduler as the reference pipeline sets it up (sigma_min forced to 0),
+    computed as diffusers does (float64 linspace and shift, then float32)."""
+
+    def __init__(self, scheduler_dir: str | Path) -> None:
+        config = json.loads((Path(scheduler_dir) / "scheduler_config.json").read_text())
+        if config.get("use_dynamic_shifting"):
+            msg = "dynamic shifting is not implemented (the Ming checkpoint uses a static shift)"
+            raise NotImplementedError(msg)
+        self.num_train_timesteps = int(config.get("num_train_timesteps", 1000))
+        self.shift = float(config.get("shift", 1.0))
+
+    def sigmas(self, num_inference_steps: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """(timesteps [n] float32, sigmas [n + 1] float32 ending in 0)."""
+        n = self.num_train_timesteps
+        t = np.linspace(1.0 * n, 0.0 * n, num_inference_steps)  # sigma_max 1, sigma_min 0 (reference override)
+        s = t / n
+        s = self.shift * s / (1 + (self.shift - 1) * s)
+        sigmas = torch.from_numpy(s).to(dtype=torch.float32)
+        timesteps = sigmas * n
+        return timesteps, torch.cat([sigmas, torch.zeros(1)])
+
+
+@dataclass
+class MingImageTimings:
+    load_s: dict[str, float] = field(default_factory=dict)
+    encode_s: float = 0.0
+    caption_s: float = 0.0
+    step_s: list[float] = field(default_factory=list)
+    decode_s: float = 0.0
+    total_s: float = 0.0
+
+    def summary(self) -> str:
+        steps = sum(self.step_s)
+        return (
+            f"encode {self.encode_s:.2f}s, caption {self.caption_s:.2f}s, "
+            f"{len(self.step_s)} steps {steps:.2f}s ({steps / max(len(self.step_s), 1):.3f}s/step), "
+            f"decode {self.decode_s:.2f}s, total {self.total_s:.2f}s"
+        )
+
+
+class MingImagePipeline:
+    """Text-to-image. `MingImagePipeline(mesh_device=..., weights_dir=...)` loads every component on the mesh; calling
+    it with a prompt returns the RGBA PIL image (and records `last_timings`, `last_latents`)."""
+
+    def __init__(
+        self,
+        *,
+        mesh_device: ttnn.MeshDevice,
+        weights_dir: str | Path,
+        sp_axis: int = 0,
+        tp_axis: int = 1,
+        num_links: int = 2,
+        dit_precision: MingPrecision = MingPrecision(),
+    ) -> None:
+        from tokenizers import Tokenizer
+
+        self.mesh_device = mesh_device
+        self.weights_dir = Path(weights_dir)
+        self.load_timings: dict[str, float] = {}
+        shape = tuple(mesh_device.shape)
+
+        t = time.time()
+        self.tokenizer = Tokenizer.from_file(str(self.weights_dir / "mllm" / "tokenizer.json"))
+        self.schedule = FlowMatchEulerSchedule(self.weights_dir / "scheduler")
+
+        # MLLM: the encoder tests' CCL setup (one link).
+        self.mllm_ccl = CCLManager(mesh_device=mesh_device, num_links=1, topology=ttnn.Topology.Linear)
+        self.mllm = MingMllm.from_checkpoint(self.weights_dir, mesh_device=mesh_device, ccl_manager=self.mllm_ccl)
+        self.load_timings["mllm"] = time.time() - t
+
+        t = time.time()
+        self.connector = MingConnector(MingConnectorConfig.from_checkpoint(self.weights_dir), mesh_device=mesh_device)
+        self.connector.load_torch_state_dict(load_connector_state_dict(self.weights_dir))
+        self.load_timings["connector"] = time.time() - t
+
+        t = time.time()
+        self.dit_ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=ttnn.Topology.Linear)
+        parallel = DiTParallelConfig(
+            cfg_parallel=ParallelFactor(factor=1, mesh_axis=0),
+            tensor_parallel=ParallelFactor(factor=shape[tp_axis], mesh_axis=tp_axis),
+            sequence_parallel=ParallelFactor(factor=shape[sp_axis], mesh_axis=sp_axis),
+        )
+        config, state = load_ming_dit_state_dict(self.weights_dir / "transformer")
+        self.dit = MingImageTransformer.from_config(
+            config, mesh_device=mesh_device, ccl_manager=self.dit_ccl, parallel_config=parallel, precision=dit_precision
+        )
+        self.dit.load_torch_state_dict(state)
+        del state
+        self.load_timings["dit"] = time.time() - t
+
+        # VAE: the Qwen-Image layout on 4x8 (H over the TP axis, W over the SP axis).
+        t = time.time()
+        self.vae_ccl = CCLManager(mesh_device, num_links=num_links, topology=ttnn.Topology.Linear)
+        self.vae = MingVaeDecoderAdapter(
+            vae_dir=self.weights_dir / "vae",
+            parallel_config=VaeHWParallelConfig.from_axes(mesh_device, h_axis=tp_axis, w_axis=sp_axis),
+            ccl_manager=self.vae_ccl,
+        )
+        self.load_timings["vae"] = time.time() - t
+        logger.info("loaded: " + ", ".join(f"{k} {v:.1f}s" for k, v in self.load_timings.items()))
+
+        self.last_timings: MingImageTimings | None = None
+        self.last_latents: torch.Tensor | None = None
+
+    # ------------------------------------------------------------------------------------------------------------
+    # host helpers
+    # ------------------------------------------------------------------------------------------------------------
+
+    def tokenize(self, prompt: str) -> torch.Tensor:
+        """Chat-templated token ids [L_text] (no BOS, as the reference processor)."""
+        ids = self.tokenizer.encode(CHAT_TEMPLATE.format(prompt=prompt), add_special_tokens=False).ids
+        return torch.tensor(ids, dtype=torch.int64)
+
+    def latent_size(self, width: int, height: int) -> tuple[int, int]:
+        r = self.vae.spatial_compression_ratio
+        return 2 * (height // (r * 2)), 2 * (width // (r * 2))
+
+    @staticmethod
+    def initial_latents(latent_h: int, latent_w: int, channels: int, seed: int) -> torch.Tensor:
+        """The reference's noise: randn_tensor(generator=torch.manual_seed(seed)) on CPU, fp32."""
+        return torch.randn(1, channels, latent_h, latent_w, generator=torch.manual_seed(seed), dtype=torch.float32)
+
+    # ------------------------------------------------------------------------------------------------------------
+    # stages
+    # ------------------------------------------------------------------------------------------------------------
+
+    def encode_prompt(self, prompt: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """Prompt -> (cap_feats [1, 256, 2560] connector output, cap_feats_2 [1, L_text, 3840] direct-VLM features)."""
+        out = self.mllm.encode(self.tokenize(prompt))
+        q = out.query_states
+        q = ttnn.reshape(q, [1, q.shape[-2], q.shape[-1]])
+        cond = self.connector.forward(q)
+        cap_feats = tensor_utils.to_torch(cond).float().reshape(1, -1, cond.shape[-1])
+        cap_feats_2 = tensor_utils.to_torch(out.directvlm).float().reshape(1, out.text_len, -1)
+        return cap_feats, cap_feats_2
+
+    def denoise_step(
+        self, latents: torch.Tensor, t: torch.Tensor, sigma: torch.Tensor, sigma_next: torch.Tensor, caption, geometry
+    ) -> torch.Tensor:
+        """One reference denoising step: DiT forward at model timestep (1000 - t) / 1000, Euler step on -velocity."""
+        _, _, h, w = latents.shape
+        x = self.dit.upload_latents(latents.to(torch.bfloat16))
+        t_freq = self.dit.upload_timestep(((1000 - t) / 1000).reshape(1))
+        out = self.dit.forward(x, t_freq, caption, geometry)
+        velocity = -self.dit.download_velocity(out, geometry, h, w)
+        return latents + (sigma_next - sigma) * velocity
+
+    def __call__(
+        self,
+        prompt: str,
+        *,
+        width: int = 2048,
+        height: int = 2048,
+        num_inference_steps: int = 12,
+        guidance_scale: float = 1.0,
+        seed: int = 0,
+    ) -> Image.Image:
+        if guidance_scale > 1.0:
+            msg = "classifier-free guidance (guidance_scale > 1) is not implemented; the checkpoint's setting is 1.0"
+            raise NotImplementedError(msg)
+        timings = MingImageTimings(load_s=dict(self.load_timings))
+        sync = lambda: ttnn.synchronize_device(self.mesh_device)  # noqa: E731
+        t_all = time.time()
+
+        cap_feats, cap_feats_2 = self.encode_prompt(prompt)
+        sync()
+        timings.encode_s = time.time() - t_all
+
+        t = time.time()
+        latent_h, latent_w = self.latent_size(width, height)
+        geometry = self.dit.prepare_geometry(latent_h=latent_h, latent_w=latent_w, text_len=cap_feats_2.shape[1])
+        caption = self.dit.prepare_caption(cap_feats, cap_feats_2, geometry)
+        sync()
+        timings.caption_s = time.time() - t
+
+        latents = self.initial_latents(latent_h, latent_w, self.dit.in_channels, seed)
+        timesteps, sigmas = self.schedule.sigmas(num_inference_steps)
+        for i, ts in enumerate(timesteps):
+            t = time.time()
+            latents = self.denoise_step(latents, ts, sigmas[i], sigmas[i + 1], caption, geometry)
+            timings.step_s.append(time.time() - t)
+            logger.info(f"step {i + 1}/{num_inference_steps} t={float(ts):.2f}: {timings.step_s[-1]:.3f}s")
+        self.last_latents = latents
+
+        t = time.time()
+        image = self.vae.decode(latents)
+        pil = MingVaeDecoderAdapter.postprocess(image)[0]
+        timings.decode_s = time.time() - t
+        timings.total_s = time.time() - t_all
+        self.last_timings = timings
+        logger.info(f"generated {width}x{height}: {timings.summary()}")
+        return pil
