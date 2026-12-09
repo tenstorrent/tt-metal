@@ -1,0 +1,1 @@
+warmvae,ref:off:1:h,ref:default:1:h,o:off:1:h,o:default:1:h,render,st:off:2,st:default:2,m10:off:3:h,m10:default:3:h,ref:sdpa:1,ref:attn:1,ref:ff:1

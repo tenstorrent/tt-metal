@@ -167,3 +167,48 @@
   fasth3-blx04-users-first. (4) on the wake: re-pick if origin/ltx-rt moved, submit cB (preemptable, <= 600 s),
   then post1549.py st, judge L1-L3, ttp checks --target origin/ltx-rt, ttp push --detach, landed note, sulphur
   note, obligation receipt o569.
+
+## State 21:30 EST 12-08 (run 5924) — read this first
+
+- Land head: `3d34f00c1cc0d88fd3f9c11f9c32ee9d78a90028` on branch `ttp/t1549-land` (worktree `../t1549-land`), NOT on
+  origin/ltx-rt. One commit on base 5c9369c8e26e (ltx-rt's tip at 21:06 EST 12-08). It is the reviewed patch
+  f7d34b003bc4 rebased cleanly (patch-id 3ba4d7543c968b05); the earlier heads 78029507e40b / 682983c5694f are replaced.
+  Model code +63 / -19 lines (decoder 29/15, pipeline 20/4, policy 14/0), 127 added with tests.
+  CPU tests on it: 208 passed (log /home/smarton/fasth3/data/t1549/tmp/cpu-3d34f00c.log). Review: `ponytail.json`
+  of run 5924 names 3d34f00c1cc0 (verdict pass, same patch).
+- Rule of the head: key unset: first + last jobs (stream clips) decode at each op's own fidelity (served bytes), every
+  other job at HiFi4; `H3_VAE_DECODER_MM_FIDELITY=off`: each op's own everywhere; a named fidelity: that for every job.
+  Both variants are compiled in the warm-up (`_warm_decode`, called per canvas by `_warm_vae_decode`).
+- Pause: the coordinator's 21:07 EST update holds every FastH3 blx04 device job until
+  `tt-project/harness/bin/fasth3-box-health blx04` passes. Nothing was submitted in run 5924.
+- Build: my detached build of key f1d42f712847 was stopped at 21:22 EST (network-bound in dependency clones; the
+  coordinator's 21:20 EST update). Job B does not need it: it runs the land head's Python on task 1140's build
+  (`worktrees/t1140-land`, build commit e73131f2687c), whose kernel cache `/home/smarton/fasth3/data/t1437/jit` is
+  warm. That build's sources differ from the land head only in the six files of commit f1d42f712847 (compile-only
+  warm-up, `TT_DIT_WARM_BUILD_ONLY`: a path the job does not take). run1549b.sh checks exactly that. A new build
+  would start with a cold kernel cache (the cache folder is keyed per build) and could not fit 600 s. Say this
+  plainly in the hand-off: job B = the head's Python on a C++ build one commit older.
+- Job B files (tt-project/t1549/): `drive_t1549b.py`, `run1549b.sh` (arm B, out dir
+  /home/smarton/fasth3/data/t1549/out/B, tree copy /home/smarton/fasth3/data/t1549/tree-3d34f00c1cc0),
+  `chain1549b.sh`, `plan-cB.txt`, `submit-cB.sh`. Checked on CPU: collect + names test pass, the script's input
+  check passes, killscan clean, device-lint reaches only the pause (rc 75).
+  Plan: warmvae, ref/o off+default (L1 bytes: 02a7562c d1e73dfa e9df60f2 68f6c408), render (ex4st static camera,
+  seed 44, 4 s, 8 forwards, Euler, soundtrack decode stubbed), st off x2 + default x2 (decode of the render's rows,
+  kept as st-off.yuv / st-default.yuv; st-render.yuv is the request's own output and should equal st-default),
+  m10 off x3 + default x3 (10 s seconds on this head), ref with HiFi4 on sdpa / attn / ff alone (darker read).
+  Each arm is fail-soft (`<arm>.err.json`), since the task's job cap (2) leaves no retry.
+- Next steps, in order:
+  1. When the pause is off: `bash tt-project/t1549/submit-cB.sh` from a worker run (it checks ltx-rt's tip against
+     the land head's base, the inputs and device-lint, then starts chain cB under ttp detach). Exit 5 = ltx-rt moved:
+     rebase the land head (SKIP=check-models-do-not-import-tests), rerun the 3 CPU test files, new tree copy, new SHA
+     in run1549b.sh (line 22) and the tree path in chain1549b.sh, then submit.
+  2. Wait on `tt-project/t1549/cB.done` (results `cB.results`). Read /home/smarton/fasth3/data/t1549/out/B/*.json:
+     warmvae.json (per canvas: served and HiFi4 seconds and programs added; canvases skipped for time),
+     render.json (decode.programs_added should be 0, block0 sdpa HiFi4, released counters unchanged),
+     L1 crcs, st rows.
+  3. Rows of st-off / st-default with `tt-project/t1549/post1549.py` through `fasth3-cpu` (flicker ratio <= 1.005,
+     luma within 0.5), difference video and pair into /home/smarton/fasth3/private/mystic-ref/decode-1549/.
+  4. Judge L1-L3. Hold: `ttp checks --target origin/ltx-rt` in ../t1549-land, `ttp push --detach`, note
+     `landed: <full sha>`, one note to sulphur (commit, key, off value, requests covered, seconds), obligation
+     receipt o569. Miss: land nothing, proposal with rows, seconds and pairs.
+  5. Write-ups: darker read (partial arms name the op group or say not known), accuracy method.
