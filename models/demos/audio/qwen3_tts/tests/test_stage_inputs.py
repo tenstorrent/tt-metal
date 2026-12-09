@@ -129,16 +129,22 @@ def test_the_prompt_is_fit_to_the_schedulers_length(tables, encoded, extra):
     assert torch.equal(shorter, built[:, : length - extra])
 
 
-@pytest.mark.parametrize("task_type", [None, "CustomVoice", "VoiceDesign"])
-def test_only_base_requests_are_built(tables, encoded, task_type, expect_error):
+def test_voice_design_requests_are_refused(tables, encoded, expect_error):
     info = _info(encoded)
-    if task_type is None:
-        del info["task_type"]  # vLLM-Omni's default is CustomVoice, not Base
-    else:
-        info["task_type"] = [task_type]
+    info["task_type"] = ["VoiceDesign"]
     reference = stage_inputs.clone_reference(info)
 
-    with expect_error(ValueError, "only Base"):
+    with expect_error(ValueError, "only Base and CustomVoice"):
+        stage_inputs.build_stage_prefill(info, reference, 64, tables)
+
+
+def test_a_request_without_a_task_type_is_not_taken_for_base(tables, encoded, expect_error):
+    """vLLM-Omni's default is CustomVoice, and this Base checkpoint defines no speakers."""
+    info = _info(encoded, speaker="ryan")
+    del info["task_type"]
+    reference = stage_inputs.clone_reference(info)
+
+    with expect_error(ValueError, "defines no speakers"):
         stage_inputs.build_stage_prefill(info, reference, 64, tables)
 
 

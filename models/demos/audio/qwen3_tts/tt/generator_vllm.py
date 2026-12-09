@@ -30,6 +30,7 @@ import torch
 
 import ttnn
 from models.demos.audio.qwen3_tts import stage_inputs as stage
+from models.demos.audio.qwen3_tts import weights as checkpoint
 from models.demos.audio.qwen3_tts.tt.ttnn_qwen3_pipeline import CONTROL_ID_COUNT, Qwen3TTSPipeline, ReferenceEncoders
 
 # The talker's KV dtype. The plugin passes vLLM's torch dtype; the talker is bf16 throughout.
@@ -114,8 +115,8 @@ class Qwen3TTSTalkerForConditionalGeneration:
             prefill_lengths=_prefill_lengths(self.max_seq_len),
         )
         # On the host: a clip length the device encoders have not seen compiles for seconds,
-        # stalling every request on this device.
-        self._encoders = ReferenceEncoders()
+        # stalling every request on this device. Only Base carries the speaker encoder.
+        self._encoders = ReferenceEncoders() if checkpoint.model_kind() == "base" else None
         return kv_cache
 
     def warmup_model_prefill(self, kv_cache, can_sample_on_device, enable_trace):
@@ -164,7 +165,11 @@ class Qwen3TTSTalkerForConditionalGeneration:
         for row, (length, info, slot) in enumerate(zip(prompt_lens, stage_inputs, slots, strict=True)):
             if not isinstance(info, dict):
                 raise ValueError("a talker prefill needs the request's additional_information as stage_inputs")
-            reference = self._references.reference(info, self.device, self._encoders)
+            reference = None
+            if stage.task_type(info) == "Base":
+                if self._encoders is None:
+                    raise ValueError(f"a Base request needs the Base checkpoint, not {checkpoint.model_kind()}")
+                reference = self._references.reference(info, self.device, self._encoders)
             embeddings, feed = stage.build_stage_prefill(info, reference, length, self.pipeline.tables)
             self.pipeline.talker.set_page_table(page_table[row], slot)
             # vLLM ends the request by the context length, which bounds its frames.
