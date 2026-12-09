@@ -13,6 +13,7 @@
 #include "device/moe_routing_device_operation.hpp"
 #include "device/moe_router_scores_all_gather_device_operation.hpp"
 #include "device/moe_routing_index_all_gather_device_operation.hpp"
+#include "device/moe_routed_combine_reduce_scatter_device_operation.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/reduction/topk/topk.hpp"
 
@@ -273,6 +274,36 @@ ttnn::Tensor moe_routed_combine(
         dtype.value_or(tt::tt_metal::DataType::BFLOAT16),
         memory_config.value_or(
             tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}));
+}
+
+ttnn::Tensor moe_routed_combine_reduce_scatter(
+    const std::vector<ttnn::Tensor>& expert_outputs,
+    const ttnn::Tensor& combine_row_index,
+    const ttnn::Tensor& weights,
+    uint32_t cluster_axis,
+    const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
+    const GlobalSemaphore& barrier_semaphore,
+    uint32_t num_links,
+    ttnn::ccl::Topology topology,
+    uint32_t num_batches,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    std::optional<uint32_t> chunks_per_sync,
+    std::optional<uint32_t> num_workers_per_link,
+    std::optional<uint32_t> num_buffers_per_channel) {
+    return ttnn::prim::moe_routed_combine_reduce_scatter(
+        expert_outputs,
+        combine_row_index,
+        weights,
+        dtype.value_or(tt::tt_metal::DataType::BFLOAT16),
+        num_batches,
+        cluster_axis,
+        multi_device_global_semaphore,
+        barrier_semaphore,
+        num_links,
+        topology,
+        chunks_per_sync,
+        num_workers_per_link,
+        num_buffers_per_channel);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
