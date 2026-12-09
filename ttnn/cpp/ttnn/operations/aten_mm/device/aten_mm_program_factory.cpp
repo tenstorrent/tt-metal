@@ -106,6 +106,9 @@ CBDescriptor pf_cb(uint32_t index, DataType dtype, uint32_t page_size, uint32_t 
 std::vector<mc::Mcast> pf_make_channels(
     const distributed::MeshDevice& device, const planner::McastPlan& p, const CoreRangeSet& receivers) {
     std::vector<mc::Mcast> channels;
+    if (p.count == 0) {
+        return channels;  // an absent channel set (group_size 0): no channel, no sender
+    }
     channels.reserve(p.count);
     const uint32_t sender = p.first_sender % p.group_size;
     for (uint32_t s = 0; s < p.count; ++s) {
