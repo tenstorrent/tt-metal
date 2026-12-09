@@ -575,23 +575,31 @@ ShardedArgs build_sharded_core_args(
         num_cores,
         cores.size());
 
-    // q_x/q_y index the input cores the kernel remote-reads. An origin-anchored input keeps the
-    // historical output-grid table (identical coordinates for a row-major prefix of the device grid).
-    // An offset input is its own rectangle: local 0 is the bounding box origin, and the table width
-    // is that rectangle's width so the kernel's wrap lands on the next real shard.
-    const auto input_bbox = input_tensor.shard_spec().value().grid.bounding_box();
-    CoreCoord noc_table_origin = {0, 0};
-    uint32_t num_cores_x = 0;
-    uint32_t num_cores_y = 0;
-    if (input_bbox.start_coord == CoreCoord{0, 0}) {
-        const auto output_bbox = q_cores.bounding_box();
-        num_cores_x = output_bbox.end_coord.x + 1;
-        num_cores_y = output_bbox.end_coord.y + 1;
-    } else {
-        noc_table_origin = input_bbox.start_coord;
-        const auto input_extent = input_bbox.grid_size();
-        num_cores_x = input_extent.x;
-        num_cores_y = input_extent.y;
+    // q_x/q_y/kv_x/kv_y index the input cores the kernel remote-reads, so the coordinate tables
+    // describe the input grid: local 0 is its bounding box origin and the kernel wraps rows at its
+    // width. The output grid has no say here: an input narrower than the output (e.g. 2x2 input
+    // feeding an 8x1 output) would otherwise map source shard 2 to (2, 0) instead of (0, 1).
+    const auto& input_grid = input_tensor.shard_spec().value().grid;
+    const auto input_bbox = input_grid.bounding_box();
+    const CoreCoord noc_table_origin = input_bbox.start_coord;
+    const auto input_extent = input_bbox.grid_size();
+    const uint32_t num_cores_x = input_extent.x;
+    const uint32_t num_cores_y = input_extent.y;
+    // The kernel walks source shards in row-major order over that rectangle, so shard i must sit
+    // at (i % width, i / width) from the origin: a row-major fill of the bounding box.
+    {
+        const auto input_cores = corerange_to_cores(input_grid, std::nullopt, /*row_wise=*/true);
+        for (uint32_t i = 0; i < input_cores.size(); ++i) {
+            const CoreCoord expected{noc_table_origin.x + (i % num_cores_x), noc_table_origin.y + (i / num_cores_x)};
+            TT_FATAL(
+                input_cores[i] == expected,
+                "Sharded input grid {} must fill its bounding box in row-major order: shard {} is on {} but the "
+                "remote reads expect {}",
+                input_grid,
+                i,
+                input_cores[i],
+                expected);
+        }
     }
 
     ShardedArgs args;
