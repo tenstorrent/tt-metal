@@ -31,15 +31,15 @@ CapturePlan make_plan() {
         .arch = tt::ARCH::BLACKHOLE,
         .chips =
             {{.path = "M0/C0",
-              .asic_id = 0xa,
+              .asic_id = {0xa},
               .routers =
                   {make_router("M0/C0/E0", 0, {1, 1}),
                    make_router("M0/C0/E1", 1, {2, 1}),
                    make_router("M0/C0/E2", 5, {5, 1}),
                    make_router("M0/C0/E3", 3, {9, 9}),
                    make_router("M0/C0/E4", 4, {6, 1})}},
-             {.path = "M0/C1", .asic_id = 0xb, .routers = {make_router("M0/C1/E0", 0, {1, 1})}},
-             {.path = "M0/C2", .asic_id = 0xc, .routers = {make_router("M0/C2/E0", 0, {1, 1})}}},
+             {.path = "M0/C1", .asic_id = {0xb}, .routers = {make_router("M0/C1/E0", 0, {1, 1})}},
+             {.path = "M0/C2", .asic_id = {0xc}, .routers = {make_router("M0/C2/E0", 0, {1, 1})}}},
     };
 }
 
@@ -50,11 +50,11 @@ ClusterFacts make_facts() {
         .cluster_id = "bh-glx-120-c02u14",
         .chips =
             {{.chip = 0,
-              .asic_id = 0xa,
+              .asic_id = {0xa},
               .arch = tt::ARCH::BLACKHOLE,
               .eth_cores_by_channel = {CoreXY{1, 1}, CoreXY{3, 1}, CoreXY{2, 1}, CoreXY{4, 1}, CoreXY{6, 1}}},
-             {.chip = 1, .asic_id = 0xc, .arch = tt::ARCH::WORMHOLE_B0, .eth_cores_by_channel = {CoreXY{1, 1}}}},
-        .skipped_cores = {{.asic_id = 0xa, .core = {6, 1}, .reason = "heartbeat stalled"}},
+             {.chip = 1, .asic_id = {0xc}, .arch = tt::ARCH::WORMHOLE_B0, .eth_cores_by_channel = {CoreXY{1, 1}}}},
+        .skipped_cores = {{.asic_id = {0xa}, .core = {6, 1}, .reason = "heartbeat stalled"}},
     };
 }
 

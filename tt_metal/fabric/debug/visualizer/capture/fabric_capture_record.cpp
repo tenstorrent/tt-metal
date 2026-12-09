@@ -4,7 +4,6 @@
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_record.hpp"
 
-#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -115,7 +114,7 @@ json make_router_record_json(const RouterRecord& router) {
 
 json make_chip_record_json(const ChipRecord& chip) {
     json out;
-    out["asic_id"] = manifest::make_asic_id_text(chip.asic_id);
+    out["asic_id"] = manifest::make_asic_id_text(chip.asic_id.value);
     // Chip ids are never negative, so the record writes them unsigned, as it reads them.
     out["reader_chip_id"] = chip.chip.has_value() ? json(static_cast<uint32_t>(*chip.chip)) : json(nullptr);
     out["location"] = visualizer::lower_enum_name(chip.location);
@@ -146,13 +145,13 @@ std::optional<E> read_nullable_enum(const JsonValueReader& value) {
 }
 
 // An ASIC id as manifest::make_asic_id_text writes it.
-uint64_t read_asic_id(const JsonValueReader& value) {
+manifest::HexU64 read_asic_id(const JsonValueReader& value) {
     const std::string text = value.read<std::string>();
     const std::optional<uint64_t> asic_id = manifest::parse_asic_id_text(text);
     if (!asic_id.has_value()) {
         value.fail("is \"{}\", not an ASIC id written as 0x and 16 hex digits", text);
     }
-    return *asic_id;
+    return manifest::HexU64{*asic_id};
 }
 
 CoreXY read_core(const JsonValueReader& value) {
@@ -274,31 +273,30 @@ json make_capture_record_json(const CaptureRecord& record) {
     out["manifest"] = make_manifest_identity_json(record.manifest);
 
     json capture;
-    capture["capture_id"] = record.capture_id;
-    capture["git_sha"] = record.capture_git_sha;
-    capture["cluster_id"] = make_optional_json(record.cluster_id);
-    capture["started_at"] = record.started_at;
-    capture["finished_at"] = record.finished_at;
+    capture["capture_id"] = record.capture.capture_id;
+    capture["git_sha"] = record.capture.git_sha;
+    capture["cluster_id"] = make_optional_json(record.capture.cluster_id);
+    capture["started_at"] = record.capture.started_at;
+    capture["finished_at"] = record.capture.finished_at;
     capture["rounds"] = {
-        {"num_rounds", record.round_options.num_rounds},
-        {"interval_ms", static_cast<uint64_t>(record.round_options.interval.count())},
+        {"num_rounds", record.capture.rounds.num_rounds},
+        {"interval_ms", record.capture.rounds.interval_ms},
     };
-    out["capture"] = std::move(capture);
-
-    json bin;
-    bin["file"] = record.bin_file;
-    bin["size_bytes"] = record.bin_size_bytes;
-    bin["blake3"] = record.bin_blake3;
-    out["bin"] = std::move(bin);
-
     json skipped = json::array();
-    for (const DiscoverySkippedCore& core : record.discovery_skipped_cores) {
+    for (const DiscoverySkippedCore& core : record.capture.discovery_skipped_cores) {
         skipped.push_back(
-            {{"asic_id", manifest::make_asic_id_text(core.asic_id)},
+            {{"asic_id", manifest::make_asic_id_text(core.asic_id.value)},
              {"core", make_core_json(core.core)},
              {"reason", core.reason}});
     }
-    out["discovery_skipped_cores"] = std::move(skipped);
+    capture["discovery_skipped_cores"] = std::move(skipped);
+    out["capture"] = std::move(capture);
+
+    json bin;
+    bin["file"] = record.bin.file;
+    bin["size_bytes"] = record.bin.size_bytes;
+    bin["blake3"] = record.bin.blake3;
+    out["bin"] = std::move(bin);
 
     json chips = json::object();
     for (const ChipRecord& chip : record.chips) {
@@ -314,31 +312,32 @@ CaptureRecord parse_capture_record(const json& document) {
         record_json.check("file_kind", std::string(visualizer::k_capture_file_kind));
         CaptureRecord record{.manifest = read_manifest_identity(record_json.take("manifest"))};
         record_json.take("capture").read_object([&record](JsonObjectReader& capture_json) {
-            record.capture_id = capture_json.take<std::string>("capture_id");
-            record.capture_git_sha = capture_json.take<std::string>("git_sha");
-            record.cluster_id = capture_json.take("cluster_id").read_nullable<std::string>();
-            record.started_at = capture_json.take<std::string>("started_at");
-            record.finished_at = capture_json.take<std::string>("finished_at");
-            record.round_options = capture_json.take("rounds").read_object([](JsonObjectReader& rounds_json) {
+            CaptureMetadata& capture = record.capture;
+            capture.capture_id = capture_json.take<std::string>("capture_id");
+            capture.git_sha = capture_json.take<std::string>("git_sha");
+            capture.cluster_id = capture_json.take("cluster_id").read_nullable<std::string>();
+            capture.started_at = capture_json.take<std::string>("started_at");
+            capture.finished_at = capture_json.take<std::string>("finished_at");
+            capture.rounds = capture_json.take("rounds").read_object([](JsonObjectReader& rounds_json) {
                 return RoundOptions{
                     .num_rounds = rounds_json.take<uint32_t>("num_rounds"),
-                    .interval = std::chrono::milliseconds(rounds_json.take<uint64_t>("interval_ms")),
+                    .interval_ms = rounds_json.take<uint32_t>("interval_ms"),
                 };
+            });
+            capture_json.take("discovery_skipped_cores").read_array([&capture](const JsonValueReader& core) {
+                capture.discovery_skipped_cores.push_back(core.read_object([](JsonObjectReader& core_json) {
+                    return DiscoverySkippedCore{
+                        .asic_id = read_asic_id(core_json.take("asic_id")),
+                        .core = read_core(core_json.take("core")),
+                        .reason = core_json.take<std::string>("reason"),
+                    };
+                }));
             });
         });
         record_json.take("bin").read_object([&record](JsonObjectReader& bin_json) {
-            record.bin_file = bin_json.take<std::string>("file");
-            record.bin_size_bytes = bin_json.take<uint64_t>("size_bytes");
-            record.bin_blake3 = bin_json.take<std::string>("blake3");
-        });
-        record_json.take("discovery_skipped_cores").read_array([&record](const JsonValueReader& core) {
-            record.discovery_skipped_cores.push_back(core.read_object([](JsonObjectReader& core_json) {
-                return DiscoverySkippedCore{
-                    .asic_id = read_asic_id(core_json.take("asic_id")),
-                    .core = read_core(core_json.take("core")),
-                    .reason = core_json.take<std::string>("reason"),
-                };
-            }));
+            record.bin.file = bin_json.take<std::string>("file");
+            record.bin.size_bytes = bin_json.take<uint64_t>("size_bytes");
+            record.bin.blake3 = bin_json.take<std::string>("blake3");
         });
         record_json.take("chips").read_object([&record](JsonObjectReader& chips_json) {
             chips_json.take_each([&record](std::string_view path, const JsonValueReader& chip) {

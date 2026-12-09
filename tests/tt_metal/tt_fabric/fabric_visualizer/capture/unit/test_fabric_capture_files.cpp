@@ -106,7 +106,7 @@ TEST_F(CaptureFilesTest, EachReadsOffsetFindsItsBytes) {
     CaptureBinWriter writer(bin_path);
     const RouterRecord e0_record = writer.append_router(e0, e0_rounds, e0_core);
     const RouterRecord e1_record = writer.append_router(e1, {}, e1_core);
-    const FinishedBin finished = writer.finish();
+    const visualizer::FileDigest finished = writer.finish();
 
     const std::vector<std::byte> bin = read_file(bin_path);
     ASSERT_EQ(e0_record.rounds.size(), e0_rounds.size());
@@ -118,6 +118,7 @@ TEST_F(CaptureFilesTest, EachReadsOffsetFindsItsBytes) {
     expect_reads_find_their_bytes(e0_record.reads, e0_core.reads, bin);
     EXPECT_TRUE(e1_record.rounds.empty());
     expect_reads_find_their_bytes(e1_record.reads, e1_core.reads, bin);
+    EXPECT_EQ(finished.file, "capture.bin");
     EXPECT_EQ(finished.size_bytes, bin.size());
     EXPECT_EQ(finished.blake3, compute_blake3_hex(bin));
 }

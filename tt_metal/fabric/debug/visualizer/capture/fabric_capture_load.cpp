@@ -60,18 +60,18 @@ LoadedCapture::LoadedCapture(CaptureRecord record, const std::filesystem::path& 
     std::tie(bin_bytes_, bin_size_bytes_) = map_file(bin_path);
     try {
         TT_FATAL(
-            bin_size_bytes_ == record_.bin_size_bytes,
+            bin_size_bytes_ == record_.bin.size_bytes,
             "Fabric capture: {} is {} bytes, but its record says {}",
             bin_path.string(),
             bin_size_bytes_,
-            record_.bin_size_bytes);
+            record_.bin.size_bytes);
         const std::string blake3 = compute_blake3_hex({bin_bytes_, bin_size_bytes_});
         TT_FATAL(
-            blake3 == record_.bin_blake3,
+            blake3 == record_.bin.blake3,
             "Fabric capture: {} has BLAKE3 {}, but its record says {}; it isn't the .bin the record was written with",
             bin_path.string(),
             blake3,
-            record_.bin_blake3);
+            record_.bin.blake3);
         // Every read's bytes, its rounds' and its full read's, are inside the .bin.
         const auto check_read_in_bin = [&](const RouterRecord& router, const ReadRecord& read) {
             TT_FATAL(
@@ -139,11 +139,11 @@ LoadedCapture load_capture(const std::filesystem::path& record_path) {
     CaptureRecord record = parse_capture_record(document);
     // The .bin is named, not pathed, so it's always the one beside its record.
     TT_FATAL(
-        std::filesystem::path(record.bin_file).filename() == record.bin_file,
+        std::filesystem::path(record.bin.file).filename() == record.bin.file,
         "Fabric capture: the capture record {} names its .bin \"{}\", which isn't a file name",
         record_path.string(),
-        record.bin_file);
-    const std::filesystem::path bin_path = record_path.parent_path() / record.bin_file;
+        record.bin.file);
+    const std::filesystem::path bin_path = record_path.parent_path() / record.bin.file;
     return LoadedCapture(std::move(record), bin_path);
 }
 

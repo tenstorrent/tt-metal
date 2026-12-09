@@ -12,7 +12,7 @@ namespace tt::tt_fabric::capture {
 namespace {
 
 // Finds a chip in the cluster facts by its asic_id.
-const FoundChip* find_chip(const ClusterFacts& facts, uint64_t asic_id) {
+const FoundChip* find_chip(const ClusterFacts& facts, manifest::HexU64 asic_id) {
     const auto it = std::ranges::find(facts.chips, asic_id, &FoundChip::asic_id);
     return it == facts.chips.end() ? nullptr : &*it;
 }
@@ -28,7 +28,7 @@ bool is_eth_core(const FoundChip& chip, const CoreXY& core) {
 }
 
 // Checks if a core was skipped by discovery.
-bool was_skipped_by_discovery(const ClusterFacts& facts, uint64_t asic_id, const CoreXY& core) {
+bool was_skipped_by_discovery(const ClusterFacts& facts, manifest::HexU64 asic_id, const CoreXY& core) {
     return std::ranges::any_of(facts.skipped_cores, [&](const DiscoverySkippedCore& skipped) {
         return skipped.asic_id == asic_id && skipped.core == core;
     });

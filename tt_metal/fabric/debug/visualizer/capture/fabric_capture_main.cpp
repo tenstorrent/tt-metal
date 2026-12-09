@@ -9,7 +9,6 @@
 // Exit status: 0 when everything the manifest names on this rank was read, 1 when the capture was written with
 // problems its record describes, 2 when it failed and wrote nothing.
 
-#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -73,7 +72,7 @@ int run_capture(const cxxopts::ParseResult& options) {
         .round_options =
             {
                 .num_rounds = options["rounds"].as<uint32_t>(),
-                .interval = std::chrono::milliseconds(options["round-interval-ms"].as<uint32_t>()),
+                .interval_ms = options["round-interval-ms"].as<uint32_t>(),
             },
         .capture_git_sha = std::string(visualizer::get_build_identity().git_sha),
     };

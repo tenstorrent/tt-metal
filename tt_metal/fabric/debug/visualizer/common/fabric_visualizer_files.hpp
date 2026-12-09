@@ -35,6 +35,16 @@ inline constexpr uint32_t k_manifest_version = 1;
 inline constexpr std::string_view k_capture_file_kind = "fabric_capture";
 inline constexpr uint32_t k_capture_version = 1;
 
+// A file one stage wrote and a later one read: its name, without its folder, its size and the BLAKE3 hash of its
+// bytes, so the reader can tell it has the bytes that were written.
+struct FileDigest {
+    std::string file;
+    uint64_t size_bytes = 0;
+    std::string blake3;
+
+    bool operator==(const FileDigest&) const = default;
+};
+
 // One rank's manifest file name, by its rank in the whole job:
 // fabric_manifest_rank_<mpi_rank + 1>_of_<world_size>.json.
 inline std::string make_manifest_file_name(uint32_t mpi_rank, uint32_t world_size) {

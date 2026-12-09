@@ -14,6 +14,7 @@
 #include <tt-umd/types/arch.hpp>
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_utils.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 namespace tt::tt_fabric::capture {
 
@@ -22,7 +23,7 @@ struct FoundChip {
     // The reader's id for the chip, which reads address it by.
     int32_t chip = 0;
     // The chip's unique id, as the manifest's asic_id holds it.
-    uint64_t asic_id = 0;
+    manifest::HexU64 asic_id;
     tt::ARCH arch = tt::ARCH::Invalid;
     // Each Ethernet channel's core, indexed by channel. Null for a channel the chip doesn't have.
     std::vector<std::optional<CoreXY>> eth_cores_by_channel;
@@ -31,7 +32,7 @@ struct FoundChip {
 // An Ethernet core topology discovery skipped, such as one whose base firmware heartbeat stalled. Its chip was still
 // found, and the core can still be read.
 struct DiscoverySkippedCore {
-    uint64_t asic_id = 0;
+    manifest::HexU64 asic_id;
     CoreXY core;
     std::string reason;
 

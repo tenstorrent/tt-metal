@@ -94,20 +94,21 @@ CaptureResult capture_rank(
     }
 
     // 6. The .bin is complete: move it into place, then write the record that describes it, last.
-    const FinishedBin finished_bin = bin.finish();
+    visualizer::FileDigest finished_bin = bin.finish();
     identity.path = identity.path.filename();
     const CaptureRecord record{
         .manifest = std::move(identity),
-        .capture_id = request.capture_id,
-        .capture_git_sha = request.capture_git_sha,
-        .cluster_id = facts.cluster_id,
-        .started_at = started_at,
-        .finished_at = visualizer::get_utc_now_iso8601(),
-        .round_options = request.round_options,
-        .bin_file = paths.bin_path.filename().string(),
-        .bin_size_bytes = finished_bin.size_bytes,
-        .bin_blake3 = finished_bin.blake3,
-        .discovery_skipped_cores = facts.skipped_cores,
+        .capture =
+            CaptureMetadata{
+                .capture_id = request.capture_id,
+                .git_sha = request.capture_git_sha,
+                .cluster_id = facts.cluster_id,
+                .started_at = started_at,
+                .finished_at = visualizer::get_utc_now_iso8601(),
+                .rounds = request.round_options,
+                .discovery_skipped_cores = facts.skipped_cores,
+            },
+        .bin = std::move(finished_bin),
         .chips = std::move(chips),
     };
     write_capture_record(paths.record_path, record);

@@ -15,6 +15,7 @@
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_manifest.hpp"
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_reads.hpp"
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_targets.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
 
 namespace tt::tt_fabric::capture {
 
@@ -55,7 +56,7 @@ struct RouterRecord {
 struct ChipRecord {
     // The chip's path, such as "M0/C7".
     std::string path;
-    uint64_t asic_id = 0;
+    manifest::HexU64 asic_id;
     // The reader's id for the chip, when it found the chip.
     std::optional<int32_t> chip;
     ChipLocation location = ChipLocation::FOUND;
@@ -65,29 +66,35 @@ struct ChipRecord {
     bool operator==(const ChipRecord&) const = default;
 };
 
+// What a capture was: its id, the build and host that took it, when, how it took its rounds, and which Ethernet cores
+// the reader's topology discovery skipped. The record's `capture` block.
+struct CaptureMetadata {
+    // The capture's id, which names its folder in the run's folder. Every rank captured together has the same one,
+    // including those across hosts.
+    std::string capture_id;
+    // The commit capture was built from.
+    std::string git_sha;
+    // The reader's cluster id, which names the host it ran on.
+    std::optional<std::string> cluster_id;
+    // When the capture started and finished, in UTC, as ISO 8601.
+    std::string started_at;
+    std::string finished_at;
+    RoundOptions rounds;
+    // The Ethernet cores the reader's topology discovery skipped.
+    std::vector<DiscoverySkippedCore> discovery_skipped_cores;
+
+    bool operator==(const CaptureMetadata&) const = default;
+};
+
 // A record of a capture, written as the .json beside its .bin: what the capture was taken from, where it found each
 // chip and router, what it read from each and where those bytes are in the .bin, and what failed. It's written after
 // the .bin, so a record on disk means its .bin is complete.
 struct CaptureRecord {
     // The manifest the capture read, including its run id.
     ManifestIdentity manifest;
-    // The capture's id, which names its folder in the run's folder. Every rank captured together has the same one,
-    // including those across hosts.
-    std::string capture_id;
-    // The commit capture was built from.
-    std::string capture_git_sha;
-    // The reader's cluster id, which names the host it ran on.
-    std::optional<std::string> cluster_id;
-    // When the capture started and finished, in UTC, as ISO 8601.
-    std::string started_at;
-    std::string finished_at;
-    RoundOptions round_options;
-    // The .bin beside the record: its file name, size and hash.
-    std::string bin_file;
-    uint64_t bin_size_bytes = 0;
-    std::string bin_blake3;
-    // The Ethernet cores the reader's topology discovery skipped.
-    std::vector<DiscoverySkippedCore> discovery_skipped_cores;
+    CaptureMetadata capture;
+    // The .bin beside the record.
+    visualizer::FileDigest bin;
     // One per chip the manifest has on this rank, in the manifest's order.
     std::vector<ChipRecord> chips;
 
