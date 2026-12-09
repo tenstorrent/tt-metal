@@ -223,6 +223,20 @@ def h3_side_tensors(path: str, *, scale: float = 1.0) -> dict[str, torch.Tensor]
     return out
 
 
+def zero_side_pairs(state: dict[str, torch.Tensor], rank: int) -> int:
+    """Add zero `lora_A` / `lora_B` for each side-target weight in `state` the adapter leaves out (the blocks run the
+    side branch on all of them); returns how many."""
+    added = 0
+    for key in [key for key in state if key.endswith(".weight")]:
+        module = key[: -len(".weight")]
+        if is_side_target(module) and f"{module}.lora_A.weight" not in state:
+            out, inp = state[key].shape
+            state[f"{module}.lora_A.weight"] = torch.zeros(rank, inp, dtype=torch.bfloat16)
+            state[f"{module}.lora_B.weight"] = torch.zeros(out, rank)
+            added += 1
+    return added
+
+
 def round_bf16_stochastic(tensor: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
     bits = tensor.float().contiguous().view(torch.int32)
     noise = torch.randint(0, 1 << 16, bits.shape, dtype=torch.int32, generator=generator)

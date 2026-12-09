@@ -14,6 +14,7 @@ from models.tt_dit.experimental.lora.h3_adapter_loader import (
     h3_side_tensors,
     is_side_target,
     iter_h3_host_deltas,
+    zero_side_pairs,
 )
 from models.tt_dit.models.transformers.minimax_h3.lora_side import (
     augment_col_weight,
@@ -125,3 +126,21 @@ def test_side_split_and_scale(tmp_path):
     torch.testing.assert_close(side["transformer_blocks.0.attn.to_q.lora_B.weight"], 2.0 * 16 / rank * b)
     host = dict(iter_h3_host_deltas(str(path), ("",), scale=2.0, keep=lambda base: not is_side_target(base)))
     assert set(host) == {"transformer_blocks.0.adaln_proj.linear.weight"}
+
+
+def test_untargeted_side_projections_get_zero_pairs():
+    rank = 32
+    a, b = torch.ones(rank, 6), torch.ones(8, rank)
+    state = {
+        "transformer_blocks.0.attn.to_q.weight": torch.zeros(8, 6),
+        "transformer_blocks.0.attn.to_q.lora_A.weight": a,
+        "transformer_blocks.0.attn.to_q.lora_B.weight": b,
+        "transformer_blocks.0.ff.net.2.weight": torch.zeros(4, 10),
+        "transformer_blocks.0.adaln_proj.linear.weight": torch.zeros(3, 4),
+    }
+    assert zero_side_pairs(state, rank) == 1
+    assert state["transformer_blocks.0.attn.to_q.lora_A.weight"] is a
+    assert state["transformer_blocks.0.ff.net.2.lora_A.weight"].shape == (rank, 10)
+    assert state["transformer_blocks.0.ff.net.2.lora_B.weight"].shape == (4, rank)
+    assert not state["transformer_blocks.0.ff.net.2.lora_B.weight"].any()
+    assert "transformer_blocks.0.adaln_proj.linear.lora_A.weight" not in state

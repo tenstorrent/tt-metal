@@ -85,6 +85,7 @@ from ...experimental.lora.h3_adapter_loader import (
     iter_h3_dense_edits,
     iter_h3_host_deltas,
     round_bf16_stochastic,
+    zero_side_pairs,
 )
 from ...layers.audio_ops import weights_variant
 from ...layers.module import Module
@@ -1343,6 +1344,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if missing:
             raise KeyError(f"side adapter targets {missing[:3]} are not in the {self.transformer_subfolder} checkpoint")
         state.update(side)
+        zeroed = zero_side_pairs(state, self.lora_side_rank)
         generator = torch.Generator().manual_seed(0)
         merged = 0
         for key, delta in iter_h3_host_deltas(path, ("",), scale=strength, keep=lambda base: not is_side_target(base)):
@@ -1358,7 +1360,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             merged += 1
         self._host_log(
             f"side adapter {self.lora_side_path.name}: {len(side) // 2} side-branch targets (rank "
-            f"{self.lora_side_rank}), {merged} merged on host, strength {strength:g}"
+            f"{self.lora_side_rank}, {zeroed} untargeted at zero), {merged} merged on host, strength {strength:g}"
         )
 
     # ------------------------------------------------------------------ residency

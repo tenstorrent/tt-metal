@@ -102,6 +102,15 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         )
         # Before the weights load: a wrong adapter must fail in seconds, not after warmup.
         self._check_adapter()
+        side = kwargs.get("lora_side_path")
+        if (
+            self.hyperflow is not None
+            and side is not None
+            and next(iter_h3_host_deltas(str(side), HYPERFLOW_HOST_PREFIXES), None)
+        ):
+            raise ValueError(
+                f"{side}: HyperFlow rebuilds the time embedders, which would drop this side adapter's deltas"
+            )
         super().__init__(**kwargs)
 
     @classmethod
