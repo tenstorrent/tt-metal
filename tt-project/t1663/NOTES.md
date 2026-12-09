@@ -34,3 +34,23 @@ State log (times EST, 2026-12-09). Run 6336 started 11:18.
    adapter, cache leaf, ex4 inputs; ledger entry `ttp machines change add yyz2-d30u08`.
 2. Write drive1663.py, job1663.sh, cmp1663.py; job under `ttp lock yyz2-d30u08` via ttp detach.
 3. Compare, `ttp note "FIRST: ..."`, stage check, hand on.
+
+## State at 11:46 EST (run 6336, after the 5th compaction)
+
+- First staging (`stage1663.sh all`, rsync of tree + 62 G transformer_ref + adapter + 63 G leaf) FAILED at 11:34 EST
+  at the tree rsync: the ssh route to yyz2-d30u08 drops now and then ("route (bridge or tunnel) down: the loopback
+  forward refused the connection"). 226 of 14,912 tree files landed in `$T/tree-c1c2bd5c8ad3` (partial).
+- That route was wrong anyway: blx04 -> box by rsync is about 3.8 MB/s (task 1588's notes), 126 G would take 9 h.
+- New route (as task 1588 did for Flash): `transformer_ref` is fetched ON the box from public Hugging Face with no
+  token (`box1663.sh`, HF_HUB_DISABLE_IMPLICIT_TOKEN=1, own HF_HOME) and checked against blx04's sha256 list
+  (`in/t1663/SHA256SUMS.transformer_ref`); only the 1.38 G adapter goes by rsync (with retries); the cache leaf is
+  built on the box inside the job (`T1663_BUILD=1`, the resumable writer of t1588/drive_flash1588.py; a build job is
+  not one of the two diagnostic jobs). The tree goes by `rsync -c --copy-dest=$T/tree-a29b7b89691c` with retries.
+- Ledger entry #8731 on yyz2-d30u08 (expires 5d) names the folders; other lane files of mine: `DONE-ref1663`,
+  `tmp/box1663.log`, `tmp/hf-ref1663.log`, `bin/box1663.sh`, `bin/job1663.sh`, `jobs/1663*`, the leaf's
+  `.…t1663-staging` dir while a build is under way.
+- No device job has run yet. Obligation o569: call `ttp obligation progress o569 "<evidence>"` at each commit of
+  evidence and before a `waiting` hand-off; `receipt` once the deliverable exists.
+- Next: write box1663.sh + new stage1663.sh, start it detached; patch drive1663.py (BUILD switch, dump hooks, noise
+  sha check, stop path, lxr-fl only), job1663.sh (from t1588/job1588.sh), cmp1663.py (from t1542/cmp1542.py),
+  chain1663.sh (under `ttp lock yyz2-d30u08`); launch detached; hand off `waiting` on it.
