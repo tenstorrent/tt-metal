@@ -324,7 +324,7 @@ struct GatedOp {
 
 struct ScopedSubDeviceManager {
     metal::distributed::MeshDevice* device = nullptr;
-    metal::SubDeviceManagerId id{};
+    metal::SubDeviceManagerId id;
 
     ScopedSubDeviceManager(
         metal::distributed::MeshDevice* mesh_device,
