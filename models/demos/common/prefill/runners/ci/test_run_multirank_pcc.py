@@ -322,7 +322,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         shutil.copyfile(HARNESS.with_name("perf_gate.py"), perf_gate)
         ci_failure = metal / "models/common/ci_failure.py"
         ci_failure.parent.mkdir(parents=True)
-        shutil.copyfile(HARNESS.parents[6] / "models/common/ci_failure.py", ci_failure)
+        shutil.copyfile(HARNESS.parents[6] / "tt_py_test_utils_common/ci_failure.py", ci_failure)
         # Each host's pre-launch probe keys the Kimi 4x4 cache with it, from TT_METAL_HOME.
         cache_layout = metal / "models/demos/deepseek_v3_d_p/tt/kimi_k3/cache_layout.py"
         cache_layout.parent.mkdir(parents=True)
