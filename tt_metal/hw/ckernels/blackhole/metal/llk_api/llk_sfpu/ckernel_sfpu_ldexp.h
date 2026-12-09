@@ -108,7 +108,7 @@ inline void calculate_sfpu_ldexp(
         if constexpr (is_fp32_dest_acc_en) {
             result = _sfpu_ldexp_fp32_(a, b);
         } else {
-            // SFPSTORE truncates to bfloat16; round to nearest even instead.
+            // SFPSTORE truncates to bfloat16; round to nearest instead, ties away from zero.
             result = sfpi::convert<sfpi::vFloat16b>(_sfpu_ldexp_bf16_(a, b), sfpi::RoundMode::Nearest);
         }
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
