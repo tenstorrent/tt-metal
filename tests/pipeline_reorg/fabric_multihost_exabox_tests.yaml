@@ -543,7 +543,7 @@
     '
   skus:
     bh_sc1:
-      timeout: 8  # test step ~4m45s on 4 runs (setup is outside this step)
+      timeout: 10  # floor 10; test step ~4m45s on 4 runs (setup is outside this step)
   owner_id: U08FXFFH7L0 # Abhishek Agarwal
   team: scaleout
   budget_type: e2e
