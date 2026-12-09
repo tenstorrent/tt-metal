@@ -16,21 +16,17 @@ RING_NAMES = re.compile(rf"\b({_P}ADDRESS|{_P}RING_TILES|{_P}INPUT_[ABC]|{_P}OUT
 SCANNED = ("sources", "helpers/include", "python_tests")
 
 
-def _wh_bh_files():
+def _test_files():
     for root in SCANNED:
         for path in (TESTS / root).rglob("*"):
-            if (
-                path.suffix in (".cpp", ".h", ".py")
-                and "quasar" not in path.parts
-                and path != Path(__file__)
-            ):
+            if path.suffix in (".cpp", ".h", ".py") and path != Path(__file__):
                 yield path
 
 
-def test_no_wrapped_tile_ring_in_wh_bh_tests():
+def test_no_wrapped_tile_ring_in_tests():
     hits = [
         f"{path.relative_to(TESTS)}:{n}: {line.strip()}"
-        for path in _wh_bh_files()
+        for path in _test_files()
         for n, line in enumerate(path.read_text(errors="ignore").splitlines(), 1)
         if RING_NAMES.search(line)
     ]
