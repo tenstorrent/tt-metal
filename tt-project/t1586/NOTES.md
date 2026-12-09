@@ -151,3 +151,19 @@ sulphur's 12-07 rows (20.0 s; 12.5-12.7 s) by over 0.5 s.
 - Switch paragraph sent to sulphur (queued as 20edec9987baba62), text in `switch-note.txt` (commit 2015abf56798).
 - Next: read rows-splithf1.txt, check the L arm pattern is `LLdddddd`; at 01:30 EST look at blx04 job b and the READY
   markers; hand off by 02:15 EST (`waiting` on the chain's detach check, wake_tier standard).
+
+## State at 01:20 EST 12-09 (run 6026, hand-off `waiting`)
+- Job 1 (blx04 job 368, splithf1) done; ROWS posted twice (01:11 EST without flicker: wrong start-picture path in
+  rows1586.py, fixed in a10707ee8e1f; again at 01:14 EST with flicker). o636 split-rows receipt recorded.
+  HyperFlow text as served 19.64 s (2 clips; forwards 8 x 2.24 s; load 64-65); low-res first stage alone 16.73 s
+  (-2.90 s; L 0.71 s, d 2.25 s; set-up 0.38 against 0.12). Flicker (hedgehog ex4 s44 start-picture clip): as served
+  sign text 0.24, leaves 0.19; low-res alone 0.23 / 0.16 = 0.96x / 0.84x: passes the 1.05x line.
+- Job 2 (blx04 job 370, splithf2: Sol-Attn alone, then both on) submitted 01:11:08 EST, waited 7 min behind the serving
+  worker's broker job 369, running since about 01:18 EST. Jobs 3 (splitlx) and 4 (splitlf) follow in the chain.
+- Lanes at 01:18 EST: no READY marker on c21u08, d30u08, d26u08 (loads 35, 4, 5). blx04 did not refuse job 2.
+- Wait: `tt-project/t1586/probe1586.sh` (chain ended, or 02:15 EST). At the wake: `tail -6 chain1586.log | cut -c1-250`,
+  read `/home/smarton/fasth3/data/t1586/rows-split{hf2,lx,lf}.txt` (the chain posts each as a ROWS note), check the
+  patterns (A `dddsssss`, B `LLdddsss`; LightX2V S `dddd`, A `dsss`, P `ddss`), judge each arm on the 1.05x line, each
+  shortcut's share of the 5.3 s and 2.5 s, the tip rows against sulphur's 12-07 rows (48f9f6a47a13 only if over 0.5 s
+  apart), then write result.json with all ROWS in `message` (EST, links) and the follow-ups (lane runner for
+  drive1586.py; default-on change for each passing arm; the fix task takes the rows).
