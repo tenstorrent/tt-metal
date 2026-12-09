@@ -244,7 +244,14 @@ def test_prefill_chunk_traced_matches_eager(
         runtime.compile(kv_caches)
         runtime.capture_trace(kv_caches)
 
+        programs_after_capture = mesh_device.num_program_cache_entries()
         _run_traced(runtime, kv_caches, mesh_device, token_ids, SLOT_TRACED)
+        # compile() warms the query-scale copy each traced call runs: a program compiled after the capture can land
+        # on trace memory.
+        new_programs = mesh_device.num_program_cache_entries() - programs_after_capture
+        logger.info(f"programs cached at capture {programs_after_capture}, compiled by the traced calls {new_programs}")
+        assert programs_after_capture > 0, "the program cache is off; the compile count below would be vacuous"
+        assert new_programs == 0, f"{new_programs} program(s) compiled by the traced calls after the capture"
         _run_eager_reference(runtime, kv_caches, mesh_device, token_ids, SLOT_EAGER)
 
         betas = [layer.mla._llama4_beta for layer in runtime.model.layers]
@@ -449,16 +456,12 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
                 )
             logger.info(f"{label} traced pass into slot {slot} done ({time.perf_counter() - t0:.1f}s)")
         ttnn.synchronize_device(mesh_device)
-        # The first traced call compiles its staging copies, which no warm pass runs: prefill_chunk's device copy of the
-        # chunk offset's pre-built SSMax terms into the captured buffer (`ttnn.copy(src,
-        # self._trace_metadata.llama4_scale)`) and _stage_tails' copies of the received tails into their persistent
-        # seeds (at most one program each; L37-39 measured 2 for its 3 copies). Every replay after it compiles nothing.
-        staging_copies = 1 + len(runtime.inbound_tails)
+        # compile() warms every staging copy prefill_chunk runs (the chunk offset's SSMax terms into the captured buffer,
+        # the received tails into their persistent seeds): a program compiled after the capture can land on trace
+        # memory, so no traced call, the first included, may compile one.
         new_programs = mesh_device.num_program_cache_entries() - programs_after_capture
         logger.info(f"{label} programs compiled by the first traced call {first_call_programs}, by all {new_programs}")
-        assert (
-            first_call_programs <= staging_copies
-        ), f"{label} {first_call_programs} program(s) compiled by the first traced call, over its {staging_copies} staging copies"
+        assert first_call_programs == 0, f"{label} {first_call_programs} program(s) compiled by the first traced call"
         assert (
             new_programs == first_call_programs
         ), f"{label} {new_programs - first_call_programs} program(s) compiled by later replays"

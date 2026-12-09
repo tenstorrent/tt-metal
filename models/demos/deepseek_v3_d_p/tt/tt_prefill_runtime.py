@@ -1901,6 +1901,11 @@ class TtPrefillRuntime:
             self.make_chunk_input([0] * chunk), warm_metadata_msg, warm_mtp_tokens, warm_mtp_id_segments
         )
         ttnn.deallocate(warm_metadata_msg)
+        # And prefill_chunk's other staging copies: the received tails into their seeds, and the chunk offset's
+        # pre-built query-scale buffer into the captured one (offset 0's, which the warm forward then reads).
+        self._stage_tails(dict(zip(self.inbound_tails, self._placeholder_tails())))
+        if self._trace_metadata.llama4_scale is not None:
+            ttnn.copy(self._llama4_scale_by_offset[0], self._trace_metadata.llama4_scale)
         # Keep the output: send_warmup_inputs needs its spec.
         self._send_warmup_activation = self._forward_traced(kv_caches)
         ttnn.synchronize_device(self.mesh_device)
