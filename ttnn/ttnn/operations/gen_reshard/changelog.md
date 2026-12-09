@@ -123,3 +123,41 @@
 - Golden test progress: slice `-k "P or I3"` passed 12/12 (with the conftest reading the removed switch). The full suite is the harness's run.
 - Issues encountered: the Tracy wrapper needs `TT_METAL_HOME` set to this checkout, because the shell's profile points at another tree. The kernel source path is not in the program cache key, so a monkeypatched probe kernel poisons later settings in the same session.
 - Tests added: `test_gen_reshard_ttnn_calls.py` (12 cases: both conv calls, 3 argument forms, 6 dtypes, P bfloat16; each compared with ttnn.reshard). `probes/reshard_shim_plugin.py` (pytest plugin shim, counts answered and refused calls). `probes/perf_conv_knobs.py` + `probes/kernels/reader_empty.cpp` (knob A/B and empty-kernel ablation vs stock).
+
+## Refinement 4 — ttnn.reshard on ROW_MAJOR tensors
+- Date: 2026-12-09
+- What was done:
+  - `SUPPORTED["layout"]` now has ROW_MAJOR. `_check_inputs` takes HEIGHT, WIDTH and BLOCK sharded inputs in L1 or DRAM, and HEIGHT, WIDTH and BLOCK sharded outputs in L1. The output must be L1 because PULL lands each row in the holder's own shard. ROW_MAJOR has no multiple-of-32 rule.
+  - Page-based units. `Placement` now counts tiles for TILE and (rows, elements) for ROW_MAJOR. A ROW_MAJOR page is one shard row. The page id of row r, column c is `r * pages_per_row + c / page_width`, and per-side row strides are `round_up(shard_w * elem, read alignment)`. HEIGHT/WIDTH placements map shards to cores in orientation order (`_shard_cores`). The kernel takes `in_pages_per_row`, `unit_bytes`, `in_page_width` and the in/out row strides as CT args. For TILE they fold to the old tile walk (`in_page_width == 1`), and the TILE device time is unchanged (table below).
+  - Rows merge into one run only when the shard widths and the row strides both match. DRAM→L1 has 64 B vs 16 B strides, so it reads per row.
+  - Scratch path, needed by the 12 DRAM cases. A NoC read needs source ≡ destination modulo the read alignment (64 B for DRAM on Blackhole, 16 B for L1). `needs_scratch()` detects the reads where that fails. The out-address class `out_addr % align` is now in the cache key, because a cached program only rewrites addresses.
+    - **PUSH helpers** (`PUSH_HELPERS`, default on when every row agrees modulo 16). Each out block's rows are cut into tasks of `PUSH_ROWS_PER_ISSUER` = 2 rows, which never cross a source shard row. Each task goes to one issuer of a worker core. The issuer reads its rows from DRAM into its own scratch, then NoC-writes each row into the holder's out shard (write barrier at the end).
+    - **Single read** (`push_single`): each task is one source piece. The host names that read in the first-run slots, so the DRAM read is issued right after the accessor is built, before the rest of setup, and the walk is skipped.
+    - Fallback when PUSH does not apply (column cuts at byte offsets that disagree modulo 16): the holders read into scratch and copy each row, by RISC (≤ `RISC_COPY_MAX_BYTES`) or by NoC loopback, with `invalidate_l1_cache()` after each barrier.
+  - Fixed a latent cache bug. `_placement_key` ignored buffer type and memory layout, so a DRAM input could reuse the cached L1 program of the same grid and shard shape (wrong data).
+  - Built and measured, parked as live non-default knobs:
+    - `PUSH_NOCS=(read, write)`: dynamic NoC mode costs ~200 ns on these cases with every combination.
+    - One issuer per helper core, on either NoC: +5–15%.
+    - `PUSH_ROWS_PER_ISSUER` 1 / 4 / 8 / 16: 4 and 8 are equal to 2 on narrow pages, slower on 65 channels; 1 and 16 are slower.
+  - Reused: the PULL walk, the segment encoding, the NoC policies, the stateful and early-first-run paths, the TensorAccessor (sharded DRAM included) and the descriptor cache. Added: the page-unit fields of `Placement`, HEIGHT/WIDTH core order, the scratch CB and its three kernel branches (PUSH single, PUSH walk, holder copy), the helper task split, and the knobs `SCRATCH_BYTES`, `RISC_COPY_MAX_BYTES`, `PUSH_HELPERS`, `PUSH_ROWS_PER_ISSUER` and `PUSH_NOCS`, all in the cache key.
+- Accuracy achieved: bit-exact (`torch.equal` against ttnn.reshard and torch; memory config, shape, padded shape, dtype and layout equal):
+  - All 24 scratch_race forms: [1,1,128,C], C ∈ {1,2,3,4,5,6,7,9,10,17,33,65}, L1 and DRAM input.
+  - height→block, block→width and width 8→16 (L1); height with 25-row shards; DRAM height and DRAM width; bfloat16 and float32 each.
+  - A width cut at misaligned byte offsets (20→30 wide). Stock refuses this one, so it is checked against torch only.
+- Perf (Blackhole, Tracy `DEVICE KERNEL DURATION`, median of 11 launches, stock and ours in the same session):
+  - L1 input (12 cases): ours 341–399 ns vs stock 841–1116 ns, −56% to −68% on every case.
+  - DRAM input (12 cases): ours 986–1055 ns vs stock 1040–1188 ns, −2.7% to −16% on every case.
+    - Path history: holder-only scratch measured 1.5–6.1 µs (the per-row copy dominates), PUSH 1.07–1.21 µs, PUSH plus the single early read ~1.0 µs.
+    - Ablation (D1 / D17): kernel launch and setup on the helpers ~390 ns, DRAM read +385 ns, helper→holder write +285 ns. The three are serial.
+  - TILE path, before (this refinement's diff reversed) → after, medians of 11: P 1293 → 1287 / 1299, I0 644 → 642 / 643, I3 1950 → 1941 / 1933, I5 1422 → 1376 / 1400, O1 2451 → 2382 / 2460. All within noise.
+- Golden test progress: the slice that was run (`-k "P or I3 or O1 or I0"`) passed 12/12. The full suite is the harness's run.
+- ttnn's tests with the op swapped in (shim, no fallback, strict): the 24 pinned `test_reshard_unaligned_height_sharded_scratch_race` ids pass 24/24, each answered by gen_reshard (`ops reshard [1,0,0,0]`).
+- Issues encountered:
+  - The cache-key bug above.
+  - Stock refuses some ROW_MAJOR width cuts that this op takes (20→30 wide). DRAM block-sharded inputs need a one-row bank grid (`core.y == 0`).
+  - The DRAM margin over stock is thin on some cases (−2.7% on C=2 and C=17). The remaining wall is DRAM read latency plus one write round trip. A next lever would be to place helpers next to their source DRAM bank and their holder.
+  - The `--profile` CSV had no `OP CODE` column in this session, so rows are matched by test order.
+- Tests added:
+  - `test_gen_reshard_row_major.py` (37 cases: the 24 scratch_race forms vs ttnn.reshard, 6 wider forms × 2 dtypes, the misaligned width cut vs torch).
+  - `probes/perf_row_major_ab.py` (stock vs ours A/B, knob overrides through `G6_AB_SET`) and `probes/ab_rows.py` (CSV medians).
+  - `probes/make_zoned_kernel.py` anchors updated and `reader_zoned.cpp` regenerated.

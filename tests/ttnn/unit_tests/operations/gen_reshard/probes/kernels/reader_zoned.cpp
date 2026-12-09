@@ -78,7 +78,14 @@ void kernel_main() {
     constexpr uint32_t src_align = get_compile_time_arg_val(15);
     constexpr uint32_t risc_copy_max_bytes = get_compile_time_arg_val(16);
     constexpr uint32_t issuer_index = get_compile_time_arg_val(17);
-    constexpr auto in_args = TensorAccessorArgs<18>();
+    // PUSH helper (scratch path only): this core is not the out block's holder; each scratch row
+    // is written into the holder's out shard over the NoC instead of copied locally.
+    constexpr bool push_mode = get_compile_time_arg_val(18) != 0;
+    // PUSH helper whose task is one source piece read in one go: the host names the read in the
+    // first-run slots (page id, column offset in a scratch row, out offset, bytes, NoC), the read is
+    // issued before anything else, and the walk is skipped.
+    constexpr bool push_single = get_compile_time_arg_val(19) != 0;
+    constexpr auto in_args = TensorAccessorArgs<20>();
 
     constexpr bool use_scratch = scratch_rows != 0;
     // Rows are contiguous on both sides only when a piece spans both shard widths at one row stride.
@@ -88,14 +95,16 @@ void kernel_main() {
     constexpr bool row_runs_stateful = stateful_reads && in_row_stride_bytes <= NOC_MAX_BURST_SIZE;
 
     // Per core: block origin (row, col); first run (page id, offset in the page, out offset in bytes,
-    // bytes, NoC). Per segment: rows [begin, end), columns [begin, end), NoC.
+    // bytes, NoC); PUSH only: the holder's NoC x, y and the NoC of the writes. Per segment: rows
+    // [begin, end), columns [begin, end), NoC.
     constexpr uint32_t args_per_segment = 5;
-    constexpr uint32_t first_segment_arg = 7;
+    constexpr uint32_t first_segment_arg = push_mode ? 10 : 7;
 
     // NoCs are chosen on the host from a route model of the placement pair (NoC0 carries data
     // east/south, NoC1 west/north). Any NoC other than the configured one makes the host build
     // the kernel in dynamic NoC mode.
     uint32_t nocs_used = 0;
+    uint32_t nocs_written = 0;
 
     {
         // Argument loads and accessor setup are per-block fixed cost: kept inside the zone (BB-21).
@@ -113,6 +122,43 @@ void kernel_main() {
         const auto in_accessor = TensorAccessor(in_args, in_addr, in_page_bytes);
         {
             DeviceZoneScopedN("P-T-ACC");
+        }
+
+        if constexpr (push_single) {
+            const uint32_t read_bytes = get_arg_val<uint32_t>(5);
+            if (read_bytes != 0) {
+                const uint8_t noc = static_cast<uint8_t>(get_arg_val<uint32_t>(6));
+                const uint32_t scratch = ((get_write_ptr(scratch_cb) + src_align - 1) & ~(src_align - 1)) +
+                                         issuer_index * scratch_issuer_bytes;
+                noc_async_read(in_accessor.get_noc_addr(get_arg_val<uint32_t>(2), 0, noc), scratch, read_bytes, noc);
+                const uint32_t holder_x = get_arg_val<uint32_t>(7);
+                const uint32_t holder_y = get_arg_val<uint32_t>(8);
+                const uint8_t write_noc = static_cast<uint8_t>(get_arg_val<uint32_t>(9));
+                const uint32_t rows =
+                    get_arg_val<uint32_t>(first_segment_arg + 1) - get_arg_val<uint32_t>(first_segment_arg);
+                const uint32_t run_bytes =
+                    (get_arg_val<uint32_t>(first_segment_arg + 3) - get_arg_val<uint32_t>(first_segment_arg + 2)) *
+                    unit_bytes;
+                uint32_t s = scratch + get_arg_val<uint32_t>(3);
+                uint32_t dst = out_addr + get_arg_val<uint32_t>(4);
+                noc_async_read_barrier(noc);
+                for (uint32_t i = 0; i < rows; ++i) {
+                    noc_async_write(s, get_noc_addr(holder_x, holder_y, dst, write_noc), run_bytes, write_noc);
+                    s += in_row_stride_bytes;
+                    dst += out_row_stride_bytes;
+                }
+                noc_async_write_barrier(write_noc);
+            }
+            return;
+        }
+
+        uint32_t holder_x = 0;
+        uint32_t holder_y = 0;
+        uint8_t write_noc = 0;
+        if constexpr (push_mode) {
+            holder_x = get_arg_val<uint32_t>(7);
+            holder_y = get_arg_val<uint32_t>(8);
+            write_noc = static_cast<uint8_t>(get_arg_val<uint32_t>(9));
         }
 
         // This issuer's scratch, rounded up to the source alignment.
@@ -175,10 +221,30 @@ void kernel_main() {
                         uint64_t chunk_src = in_accessor.get_noc_addr(page_row0 + piece_col0 / in_page_width, 0, noc);
                         for (uint32_t row = 0; row < piece_rows; row += scratch_rows) {
                             const uint32_t n = piece_rows - row < scratch_rows ? piece_rows - row : scratch_rows;
+                            if constexpr (push_mode) {
+                                if (row != 0) {
+                                    // The writes of the previous chunk must have left the scratch.
+                                    noc_async_writes_flushed(write_noc);
+                                }
+                            }
                             noc_async_read(chunk_src, scratch_addr, n * in_row_stride_bytes, noc);
                             noc_async_read_barrier(noc);
-                            bool noc_copies = false;
                             uint32_t s = scratch_addr + src_col_bytes;
+                            if constexpr (push_mode) {
+                                // The host checked that every row agrees with its destination modulo 16.
+                                for (uint32_t i = 0; i < n; ++i) {
+                                    noc_async_write(
+                                        s, get_noc_addr(holder_x, holder_y, dst, write_noc), run_bytes, write_noc);
+                                    s += in_row_stride_bytes;
+                                    dst += out_row_stride_bytes;
+                                }
+                                nocs_written |= 1u << write_noc;
+                                chunk_src += n * in_row_stride_bytes;
+                                continue;
+                            }
+                            // The RISC reads scratch the NoC just wrote: drop stale cache lines (Blackhole).
+                            invalidate_l1_cache();
+                            bool noc_copies = false;
                             for (uint32_t i = 0; i < n; ++i) {
                                 if (run_bytes > risc_copy_max_bytes &&
                                     ((s ^ dst) & (NOC_L1_READ_ALIGNMENT_BYTES - 1)) == 0) {
@@ -250,6 +316,9 @@ void kernel_main() {
         for (uint8_t noc = 0; noc < NUM_NOCS; ++noc) {
             if (nocs_used & (1u << noc)) {
                 noc_async_read_barrier(noc);
+            }
+            if (nocs_written & (1u << noc)) {
+                noc_async_write_barrier(noc);
             }
         }
     }

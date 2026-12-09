@@ -22,8 +22,7 @@ EDITS = [
         '        { DeviceZoneScopedN("P-T-ACC"); }\n',
     ),
     (
-        "                    uint64_t src =\n"
-        "                        in_accessor.get_noc_addr(page_row0 + piece_col0 / in_page_width, src_col_bytes, noc);\n",
+        "                    uint64_t src = in_accessor.get_noc_addr(page_row0 + piece_col0 / in_page_width, src_col_bytes, noc);\n",
         "                    uint64_t src;\n"
         "                    {\n"
         '                        DeviceZoneScopedN("P-ADDR");\n'

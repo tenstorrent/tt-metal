@@ -108,7 +108,7 @@ Each lever is a compile-time or host switch, so several can be measured in one p
 
 **Outcome**: SUPPORTED dtype widened to every tiled dtype (the kernel moves whole tile pages as stored); fallback removed; ttnn's `test_reshard_conv` (2 calls) answered 2/0 through the shim. Device ns (Tracy): P bfloat16 g6 1979 vs stock 3505 (−44%); the bfloat8_b production path is unchanged device code. Loss: the reshard_conv 224x384 1x3→1x4 bfloat16 placement (84 tiles) g6 ~1000 vs stock 784–850; empty-kernel floor 130 ns, so ~870 ns is data movement, every NoC/issuer knob lands 976–1267. Next: model local (same-core) pieces and the single-row east-flowing remote traffic for this tiny grid; not done because it is not a production scenario.
 
-### [ ] Refinement 4 — ttnn.reshard on ROW_MAJOR tensors
+### [x] Refinement 4 — ttnn.reshard on ROW_MAJOR tensors
 
 **Type**: feature
 
@@ -120,3 +120,11 @@ Each lever is a compile-time or host switch, so several can be measured in one p
 - The 24 listed tests pass with the op swapped in.
 - The golden suite and the unit tests pass; the A/B against stock in device kernel time (median of 11 launches, same session) shows no case that was faster before is slower now.
 - How to run ttnn's tests with the op swapped in (no native fallback): tests of the tracker's tt-metal commit are in /localdev/pmilojevic/rec13/pin/tests (copy of tests/ of 110f5ad9536); run from that directory with `PYTHONPATH=/localdev/pmilojevic/rec13/pin:/localdev/pmilojevic/rec13/shim13:<slot>/ttnn:<slot>:<slot>/tools G6_SHIM=1 G6_SHIM_NOFB=1 G6_SHIM_STRICT=1 G6_SHIM_OPS=reshard G6_TESTS_OUT=<file>.jsonl python -m pytest -p g6_ttnn_tests_plugin -c /localdev/pmilojevic/rec13/pin/pytest.ini --rootdir /localdev/pmilojevic/rec13/pin <test ids>` (the shim swaps `ttnn.reshard` for `gen_reshard`; a refused call fails the test). The failing test ids are in `ttnn_pinned_test_failures.md` in the op folder.
+
+**Outcome**:
+- 24/24 pinned tests pass with the op swapped in, and every call is answered by gen_reshard.
+- Device kernel time vs stock, medians of 11, same session:
+  - L1 input: 341–399 ns vs 841–1116 ns (−56% to −68%).
+  - DRAM input: 986–1055 ns vs 1040–1188 ns (−2.7% to −16%).
+- TILE path unchanged: P, I0, I3, I5 and O1 are within noise before vs after.
+- DRAM path: PUSH helpers with one early read per task. Its wall is DRAM read latency (~385 ns), plus one helper→holder write round trip (~285 ns), plus ~390 ns of launch and setup. Next lever: place helpers near their DRAM bank and their holder. Not done: every case already beats stock.

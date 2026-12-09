@@ -920,6 +920,9 @@ def _cache_key(input_tensor, memory_config, out_addr_class=0):
         out_addr_class,
         SCRATCH_BYTES,
         RISC_COPY_MAX_BYTES,
+        PUSH_HELPERS,
+        PUSH_ROWS_PER_ISSUER,
+        None if PUSH_NOCS is None else tuple(PUSH_NOCS),
     )
 
 
@@ -929,6 +932,19 @@ def _program_hash(key):
 
 # CB slot of the scratch buffer (raw L1 per issuer; no push/pop).
 SCRATCH_CB = 0
+
+# Scratch path work distribution. The out shard holders alone copy every row serially (one NoC read
+# or RISC copy per row after the source lands), which costs far more than the source read itself.
+#   True:  PUSH helpers. Each out block's rows are cut into tasks of PUSH_ROWS_PER_ISSUER rows (more
+#          when the worker grid runs out of issuers); each task goes to one issuer of a worker core,
+#          which reads its source rows into its own scratch and writes each row into the holder's
+#          out shard. Needs every row to agree with its destination modulo the L1 write alignment.
+#   False: the holders do the scratch copy themselves.
+PUSH_HELPERS = True
+PUSH_ROWS_PER_ISSUER = 2
+# (read NoC, write NoC) of every PUSH helper issuer, or None for each slot's default NoC on both.
+# Two NoCs per issuer need dynamic NoC mode.
+PUSH_NOCS = None
 
 
 def scratch_layout(in_p, issuers):
@@ -940,6 +956,73 @@ def scratch_layout(in_p, issuers):
     return rows, per_issuer, per_issuer * issuers + align
 
 
+def push_eligible(plan):
+    """Whether every scratch row can be NoC-written to its destination (agrees modulo 16)."""
+    in_p, out_p = plan["in_placement"], plan["out_placement"]
+    if out_p.row_stride_bytes % L1_READ_ALIGNMENT or in_p.row_stride_bytes % L1_READ_ALIGNMENT:
+        return False
+    iw = in_p.block_width_tiles
+    for role in plan["roles"]:
+        r0, r1 = role["block_rows"]
+        c0, c1 = role["block_cols"]
+        for ci in range(c0 // iw, (c1 - 1) // iw + 1):
+            c = max(c0, ci * iw)
+            src = (c % in_p.page_width_units) * in_p.unit_bytes
+            if (src - (c - c0) * in_p.unit_bytes) % L1_READ_ALIGNMENT:
+                return False
+    return True
+
+
+def _push_tasks(plan, rows_per):
+    """(role, rectangle) tasks of at most `rows_per` rows; a task never crosses a source shard row edge."""
+    in_p = plan["in_placement"]
+    tasks = []
+    for role in plan["roles"]:
+        r0, r1 = role["block_rows"]
+        c0, c1 = role["block_cols"]
+        b = r0
+        while b < r1:
+            edge = (b // in_p.block_height_tiles + 1) * in_p.block_height_tiles
+            e = min(r1, b + rows_per, edge)
+            tasks.append((role, (b, e, c0, c1)))
+            b = e
+    return tasks
+
+
+def push_assignment(plan, device, issuers):
+    """[(helper core, [(role, rectangle) or None per issuer])], or None if the worker grid is too small."""
+    grid = device.compute_with_storage_grid_size()
+    cores = [(x, y) for y in range(grid.y) for x in range(grid.x)]
+    slots = issuers * len(cores)
+    in_p = plan["in_placement"]
+    rows_per = PUSH_ROWS_PER_ISSUER
+    tasks = _push_tasks(plan, rows_per)
+    while len(tasks) > slots and rows_per < in_p.block_height_tiles:
+        rows_per = min(in_p.block_height_tiles, rows_per * 2)
+        tasks = _push_tasks(plan, rows_per)
+    if len(tasks) > slots:
+        return None
+    helpers = []
+    for k in range(0, len(tasks), issuers):
+        chunk = tasks[k : k + issuers]
+        helpers.append((cores[k // issuers], chunk + [None] * (issuers - len(chunk))))
+    return helpers
+
+
+def push_single_read(plan, helpers, scratch_rows):
+    """Whether every helper task is one source piece that fits the scratch in one read."""
+    in_p = plan["in_placement"]
+    iw = in_p.block_width_tiles
+    for _, tasks in helpers:
+        for task in tasks:
+            if task is None:
+                continue
+            _, (r0, r1, c0, c1) = task
+            if c0 // iw != (c1 - 1) // iw or r1 - r0 > scratch_rows:
+                return False
+    return True
+
+
 def _build(input_tensor, output_tensor, memory_config, out_addr_class):
     plan = describe_plan(input_tensor, memory_config)
     in_p, out_p = plan["in_placement"], plan["out_placement"]
@@ -948,8 +1031,18 @@ def _build(input_tensor, output_tensor, memory_config, out_addr_class):
 
     scratch = needs_scratch(plan, out_addr_class)
     plan["scratch"] = scratch
+    push = scratch and PUSH_HELPERS and push_eligible(plan)
+    helpers = push_assignment(plan, input_tensor.device(), plan["issuers_per_core"]) if push else None
+    push = helpers is not None
+    plan["push_helpers"] = len(helpers) if push else 0
+    if push:
+        core_ranges = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(*core), ttnn.CoreCoord(*core)) for core, _ in helpers]
+        )
     early = early_first_run(plan) and not scratch
-    max_segments = max(1, max(len(issuer["segments"]) for role in plan["roles"] for issuer in role["issuers"]))
+    max_segments = (
+        1 if push else max(1, max(len(issuer["segments"]) for role in plan["roles"] for issuer in role["issuers"]))
+    )
     scratch_rows, scratch_issuer_bytes, scratch_cb_bytes = (
         scratch_layout(in_p, plan["issuers_per_core"]) if scratch else (0, 0, 0)
     )
@@ -974,6 +1067,10 @@ def _build(input_tensor, output_tensor, memory_config, out_addr_class):
     ]
     issuer_ct_index = len(compile_time_args)
     compile_time_args.append(0)
+    compile_time_args.append(int(push))
+    single = push and push_single_read(plan, helpers, scratch_rows)
+    plan["push_single"] = single
+    compile_time_args.append(int(single))
     compile_time_args.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
 
     common_runtime_args = [0, 0]
@@ -981,11 +1078,14 @@ def _build(input_tensor, output_tensor, memory_config, out_addr_class):
     common_runtime_args[COMMON_ARG_OUT_ADDR] = output_tensor.buffer_address()
 
     # A RISC may read on a NoC other than its configured one only in dynamic NoC mode.
-    off_default = any(
-        segment[4] != ISSUER_SLOTS[k][1]
-        for role in plan["roles"]
-        for k, issuer in enumerate(role["issuers"])
-        for segment in issuer["segments"]
+    off_default = (push and PUSH_NOCS is not None) or (
+        not push
+        and any(
+            segment[4] != ISSUER_SLOTS[k][1]
+            for role in plan["roles"]
+            for k, issuer in enumerate(role["issuers"])
+            for segment in issuer["segments"]
+        )
     )
     noc_mode = ttnn.NOC_MODE.DM_DYNAMIC_NOC if off_default else ttnn.NOC_MODE.DM_DEDICATED_NOC
 
@@ -993,7 +1093,32 @@ def _build(input_tensor, output_tensor, memory_config, out_addr_class):
     for issuer in range(plan["issuers_per_core"]):
         processor, default_noc = ISSUER_SLOTS[issuer]
         runtime_args = ttnn.RuntimeArgs()
-        for role in plan["roles"]:
+        read_noc, write_noc = PUSH_NOCS if PUSH_NOCS is not None else (default_noc, default_noc)
+        for core, tasks in helpers or []:
+            task = tasks[issuer]
+            if task is None:
+                runtime_args[core[0]][core[1]] = [0, 0] + [0] * 5 + [0, 0, write_noc] + [0, 0, 0, 0, read_noc]
+                continue
+            role, (r0, r1, c0, c1) = task
+            holder = input_tensor.device().worker_core_from_logical_core(ttnn.CoreCoord(*role["core"]))
+            read = [0] * 5
+            if single:
+                # The one read: page id, column offset in a scratch row, out offset, bytes, NoC.
+                read = [
+                    r0 * in_p.pages_per_row + c0 // in_p.page_width_units,
+                    (c0 % in_p.page_width_units) * in_p.unit_bytes,
+                    (r0 - role["block_rows"][0]) * out_p.row_stride_bytes
+                    + (c0 - role["block_cols"][0]) * in_p.unit_bytes,
+                    (r1 - r0) * in_p.row_stride_bytes,
+                    read_noc,
+                ]
+            runtime_args[core[0]][core[1]] = (
+                [role["block_rows"][0], role["block_cols"][0]]
+                + read
+                + [holder.x, holder.y, write_noc]
+                + [r0, r1, c0, c1, read_noc]
+            )
+        for role in [] if push else plan["roles"]:
             x, y = role["core"]
             segments = role["issuers"][issuer]["segments"]
             # Unused segment slots carry an empty row range.
