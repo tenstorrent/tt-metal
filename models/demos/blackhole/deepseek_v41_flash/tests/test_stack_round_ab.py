@@ -12,7 +12,8 @@ stock included), then the set's flags. Three kinds of switch:
   - call-time env flags (decode fusions, drafter, dense levers, DSV41_MOE_RC_ACTIVE: the replica choice op and its dispatch in the trace or not);
   - moe_compute's program-build env (MZ_FLAGS, MOE_COMPUTE_WSLOTS, MOE_COMPUTE_PIN_EAST_X): while a set holds MZ_FLAGS, every moe_compute call
     passes num_shared_experts_per_device=None instead of 0 (same op, another program-cache key), so the variant compiles its own programs;
-  - boot-time: DSV41_MOE_RC=R installs the 12 + R slot experts for the whole process (both arms run on them).
+  - boot-time: DSV41_MOE_RC=R installs the 12 + R slot experts for the whole process (both arms run on them);
+  - table data: DSV41_MOE_RC_MINMAX (the tilize copy choice rule) is rewritten into the choice tables before each arm's replays.
 Order: one compile pass with every flag at its highest value of any set (persistent outputs and variant programs before any trace exists), the
 stock capture, then per set its ON capture, the alternation, and the ON traces released before the next set. Per runner and route draw,
 stock / set alternate STACK_ALT times from the same restored state:
@@ -104,6 +105,41 @@ def _set_flags(flags):
     _apply(BASE)
     _apply(flags or ())
     _variant_on = any(f.partition("=")[0] == VARIANT_KEY for f in (flags or ()))
+
+
+RC_RULE_KEY = "DSV41_MOE_RC_MINMAX"  # table data (moe_rc.Plan.cmp_page word 3), not a capture-time switch
+_rc_rule_cur = None
+
+
+def _flag_val(flags, name):
+    """value of ``name`` in an arm with ``flags`` (start value, then STACK_BASE, then the flags), without touching the env"""
+    v = _ORIG.get(name, os.environ.get(name))
+    for f in list(BASE) + list(flags or ()):
+        n, _, val = f.partition("=")
+        if n == name:
+            v = val or "1"
+    return v
+
+
+def _rc_rule(md, flags):
+    """before an arm's replays: rewrite the tilize choice tables when the arm's DSV41_MOE_RC_MINMAX differs from the tables'"""
+    global _rc_rule_cur
+    from models.demos.blackhole.deepseek_v41_flash.tt import moe_rc
+
+    if not moe_rc.rc_R() or not moe_rc._STATE["cmp"]:
+        return
+    want = _flag_val(flags, RC_RULE_KEY) or "0"
+    if want == _rc_rule_cur:
+        return
+    old = os.environ.get(RC_RULE_KEY)
+    os.environ[RC_RULE_KEY] = want
+    moe_rc.set_tables(md, on=moe_rc._STATE["on"])
+    if old is None:
+        os.environ.pop(RC_RULE_KEY, None)
+    else:
+        os.environ[RC_RULE_KEY] = old
+    ttnn.synchronize_device(md)
+    _rc_rule_cur = want
 
 
 def _union_flags():
@@ -388,6 +424,7 @@ def test_stack_round_ab(mesh_device):
                 def bind(v):
                     r.tr = tr[v][k]
                     r._use(base)
+                    _rc_rule(md, flags if v == "on" else None)
 
                 def fresh():
                     dec.restore_states(snaps)

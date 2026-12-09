@@ -78,6 +78,13 @@ def choice_mode():
     return v
 
 
+def minmax_rule():
+    """DSV41_MOE_RC_MINMAX=1 (default 0, tilize choice only): the tilize cores pick the home / copy choice that minimises
+    the column's busiest chip (exact search, tilize_rc_choice.hpp refine()) instead of the greedy rule; bit-exact either way
+    """
+    return os.environ.get("DSV41_MOE_RC_MINMAX", "0") == "1"
+
+
 def layers():
     """DSV41_MOE_RC_LAYERS ("0-36", "0-9,20-29"; default every layer): the layers that get replicas (DRAM fit)"""
     v = os.environ.get("DSV41_MOE_RC_LAYERS", "").strip()
@@ -144,13 +151,14 @@ class Plan:
 
     def cmp_page(self, l, on=True):
         """u16 [384 + 32 R] choice table page of layer l for moe_compute's tilize cores (tilize_rc_choice.hpp): [0] experts
-        with a copy (0 = off), [1] EPC, [2] experts per column, [8 + c] first expert of column c, [32 + e] the copy of
-        expert e as (row of its chip << 8) | its local slot, or 0xFFFF"""
+        with a copy (0 = off), [1] EPC, [2] experts per column, [3] choice rule (1: minmax_rule()), [8 + c] first expert
+        of column c, [32 + e] the copy of expert e as (row of its chip << 8) | its local slot, or 0xFFFF"""
         W = E_ALL + ROWS * COLS * self.R
         assert C_HDR + E_ALL <= W, W
         t = np.full(W, 0xFFFF, dtype=np.uint16)
         t[:C_HDR] = 0
         t[1], t[2] = EPC, 48
+        t[3] = 1 if minmax_rule() else 0
         t[8 : 8 + COLS] = np.arange(COLS) * 48
         n = 0
         for (l2, c, j), e in self.slot_src.items():
