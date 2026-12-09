@@ -5,6 +5,7 @@
 #include "typecast_device_op.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
@@ -179,7 +180,9 @@ void TypecastDeviceOperation::validate_on_program_cache_miss(
             preallocated_output_tensor.value().layout());
         TT_FATAL(
             input_tensor.layout() != Layout::TILE || input_tensor.is_sharded() ||
-                preallocated_output_tensor.value().padded_shape() == input_tensor.padded_shape(),
+                preallocated_output_tensor.value().padded_shape() == input_tensor.padded_shape() ||
+                (!operations::data_movement::padding_tiles_precede_data(input_tensor) &&
+                 !operations::data_movement::has_non_default_tile_padding(preallocated_output_tensor.value())),
             "Typecast operation copies tiles in order, so an interleaved preallocated TILE output needs the input's "
             "padded shape. Input padded shape: {}, Preallocated output padded shape: {}",
             input_tensor.padded_shape(),
@@ -196,13 +199,15 @@ tt::tt_metal::TensorSpec TypecastDeviceOperation::compute_output_specs(
     const Layout output_layout = tensor_args.input.layout();
 
     const Shape output_shape = tensor_args.input.logical_shape();
-    // The row-major factory maps logical rows to padded pages on both sides, so only TILE needs this.
-    if (args.output_memory_config.is_sharded() || output_layout != Layout::TILE) {
+    // The row-major factory maps logical rows to padded pages on both sides, so only TILE needs this, and only when a
+    // whole padding tile comes before a data tile.
+    if (args.output_memory_config.is_sharded() || output_layout != Layout::TILE ||
+        !operations::data_movement::padding_tiles_precede_data(tensor_args.input)) {
         return tt::tt_metal::TensorSpec(
             output_shape, TensorLayout(args.output_dtype, output_layout, args.output_memory_config));
     }
-    // Interleaved tiles are copied in order, so the output keeps the input's padded shape: a padded shape
-    // with whole padding tiles past the logical one would otherwise shift every later tile row.
+    // Interleaved tiles are copied in order, so the output keeps the input's padded shape: whole padding tiles
+    // before data tiles would otherwise shift every later tile row.
     return tt::tt_metal::TensorSpec(
         output_shape,
         tt::tt_metal::experimental::tensor_layout_from_padded_shape(

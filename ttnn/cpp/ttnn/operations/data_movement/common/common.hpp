@@ -347,6 +347,11 @@ uint32_t pack_scalar_into_uint32(DataType dtype, float value);
 // default padding, such as a sharded one, then misplace every tile row after the first.
 bool has_non_default_tile_padding(const ttnn::Tensor& tensor);
 
+// Whether such a tensor has a whole padding tile before a data tile in page order. When all of them come last, as
+// with only extra tile rows in a single-batch tensor or extra entries in its outermost dim, the pages of the default
+// tile grid are a prefix of its pages and copying that prefix in order is already right.
+bool padding_tiles_precede_data(const ttnn::Tensor& tensor);
+
 // Rebuilds a tensor with non-default tile padding on the default tile grid of its logical shape; other tensors are
 // returned as they are.
 ttnn::Tensor with_default_tile_padding(const ttnn::Tensor& tensor);
