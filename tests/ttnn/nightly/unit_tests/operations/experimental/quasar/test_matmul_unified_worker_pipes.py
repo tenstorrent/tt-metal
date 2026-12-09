@@ -74,7 +74,7 @@ def test_unified_matmul_worker_pipes(
     layout = _Layout(device, recv_per_reader)
     layout.in0_block_w = in0_block_w
     entry_sizes = [layout.entry_size(dtype, per_core_n) for dtype, per_core_n in _TWO_TENSORS]
-    _space, pipes = _make_pipes(device, layout, _ring_size(entry_sizes))
+    _space, pipes = _make_pipes(device, layout, _ring_size(device, entry_sizes))
     runs = [_make_weights(device, layout, _TWO_TENSORS, num_layers, seed=run) for run in range(2)]
 
     torch.manual_seed(1234)
@@ -188,7 +188,7 @@ def test_unified_matmul_minimal_worker_pipe(device, num_layers, num_receivers, i
         device,
         sender_cores=layout.sender_cores,
         receiver_domain=layout.receiver_cores,
-        ring_size=round_up(5 * layout.entry_size // 2, ttnn.get_l1_alignment()),
+        ring_size=round_up(5 * layout.entry_size // 2, ttnn.get_l1_alignment(device)),
         max_receivers_per_pipe=num_receivers,
     )
     pipes = space.create_pipes(layout.mapping)
@@ -243,7 +243,7 @@ def test_rejects_a_guessed_K_chunk_over_worker_pipes(device, expect_error, cores
         device,
         sender_cores=layout.sender_cores,
         receiver_domain=layout.receiver_cores,
-        ring_size=round_up(5 * layout.entry_size // 2, ttnn.get_l1_alignment()),
+        ring_size=round_up(5 * layout.entry_size // 2, ttnn.get_l1_alignment(device)),
         max_receivers_per_pipe=1,
     )
     pipes = space.create_pipes(layout.mapping)
