@@ -547,7 +547,9 @@ class DSV41Attention:
 
             if hasattr(self, "af_w1mb") and _MB.enabled() and af_kw["x_split"] == 1:
                 # DSV41_AF_MINBYTE: stage A (1/8 of wqkv per chip) + push-gather over the row + stage B (tt/af_minbyte.py)
-                _MB.af_minbyte(x, self.af_w1mb, self.af_w2, self.qk_gamma, qr, kv, q, **af_kw)
+                (_MB.af_minbyte_fused if _MB.fused_enabled() else _MB.af_minbyte)(
+                    x, self.af_w1mb, self.af_w2, self.qk_gamma, qr, kv, q, **af_kw
+                )  # DSV41_AF_MINBYTE_FUSED: the three parts as one program per chip
             else:
                 attn_front(x, self.af_w1, self.af_w2, self.qk_gamma, qr, kv, q, stage=3, **af_kw)
             self._last_qr = qr

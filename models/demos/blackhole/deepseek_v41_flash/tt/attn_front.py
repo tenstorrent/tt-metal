@@ -222,8 +222,11 @@ def _program(
     x1,
     T,
     mb=None,
+    sig=None,
 ):
-    """the attention-front program with ``cores`` (logical, by DRAM bank) as the bank reader cores."""
+    """the attention-front program with ``cores`` (logical, by DRAM bank) as the bank reader cores. ``sig`` (min-byte stage A inside a
+    fused program, tt/af_minbyte.py): (semaphore id, [physical (x, y) of the push cores]) each stage-A core increments once its staging
+    rows are written."""
     md = x.device()
     cores = list(cores)
     nb = len(cores)
@@ -235,6 +238,7 @@ def _program(
     if mb_a:  # min-byte stage A: one column tile (160 K tiles) per bank shard
         assert G == 1 and stage == 1 and x_split, "DSV41_AF_MINBYTE stage A: split 1, stage 1, x split over the 8 cores"
         PN1 = 1
+    assert sig is None or mb_a
     if mb_b:
         assert G == 1 and stage == 3
     PN2 = 16 // G
@@ -452,7 +456,11 @@ def _program(
         fxy = md.worker_core_from_logical_core(ttnn.CoreCoord(*mb.fcore))
     for i, c in enumerate(cores):
         # stage B: + flag core, flag of source i, launch counter, landing address
-        rt_w[c.x][c.y] = [i] + ([fxy.x, fxy.y, mb.flag_addrs[i], mb.cnt_addr, mb.land.buffer_address()] if mb_b else [])
+        rt_w[c.x][c.y] = (
+            [i]
+            + ([fxy.x, fxy.y, mb.flag_addrs[i], mb.cnt_addr, mb.land.buffer_address()] if mb_b else [])
+            + ([len(sig[1])] + [v for xy in sig[1] for v in xy] if sig else [])
+        )
         rt_c[c.x][c.y] = [i]
     for c in idle:
         rt_w[c.x][c.y] = [BP.IDLE]
@@ -576,7 +584,7 @@ def _program(
         compute.defines = [("RECT_IDLE", "1")]
     mbd = [("AF_STAGE_A", "1")] if mb_a else [("AF_NO_MM1", "1")] if mb_b else []
     if mbd:
-        writer.defines = list(writer.defines) + mbd
+        writer.defines = list(writer.defines) + mbd + ([("AF_MB_SIG", str(sig[0]))] if sig else [])
         compute.defines = list(compute.defines) + ([("AF_ONE_GROUP", "1")] if mb_a else mbd)
         if mb_b:
             for r_ in readers:
@@ -606,7 +614,9 @@ def _program(
         tuple(_acc(x)),
         tuple(_acc(q)),
         tuple((c.x, c.y) for c in cores_bank),
-        "mbA"
+        ("mbA", sig[0], tuple(sig[1]))
+        if sig
+        else "mbA"
         if mb_a
         else (("mbB", mb.land.buffer_address(), tuple(mb.flag_addrs), mb.cnt_addr, mb.np, mb.rp) if mb_b else None),
     )

@@ -6,6 +6,8 @@ test_d2_timed    : test_dense2_mhc.test_d2_mhc_us (mHC front variants, traced us
 test_d2_prof_all : test_dense2_mhc.test_d2_mhc_prof (front zones) then test_dense2_prof.test_dense2_prof (af / wo / router + shared zones)
 test_d2_j2       : test_dense2_rarms.test_d2_rarms (router weight-stream arms: bits + us) then test_dense2_prec.test_d2_prec (format cuts)
 test_d2_j2_prof  : test_dense2_rarms.test_d2_rarms_prof (router arms, zones per core)
+test_d2_j3 / _prof: min-byte front, indexer select, router arms (bits + us) / min-byte zones
+test_d2_v1_prof  : fused min-byte front + indexer select under the profiler
 Env: as the tests called.
 """
 
@@ -120,3 +122,29 @@ def test_d2_j3_prof(mesh_device):
     from models.demos.blackhole.deepseek_v41_flash.tests import test_dense2_minbyte as B
 
     B.test_d2_minbyte_prof(mesh_device)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [pytest.param(DEV, id="ring")], indirect=True)
+@pytest.mark.timeout(3000)
+@torch.no_grad()
+def test_d2_v1_prof(mesh_device):
+    """under the device profiler: the fused min-byte front (test_dense2_minbyte.test_d2_mbfused with D2F_PROF=1: deployed, 3-program and
+    fused, eager) then the indexer select against the deployed pair (test_dense2_sel.test_d2_sel_prof); D2_PARTS picks (mbf,sel)
+    """
+    from models.demos.blackhole.deepseek_v41_flash.tests import test_dense2_minbyte as B
+    from models.demos.blackhole.deepseek_v41_flash.tests import test_dense2_sel as S
+
+    os.environ["D2F_PROF"] = "1"
+    parts = os.environ.get("D2_PARTS", "mbf,sel").split(",")
+    err = []
+    for name, fn in (("mbf", B.test_d2_mbfused), ("sel", S.test_d2_sel_prof)):
+        if name in parts:
+            try:
+                fn(mesh_device)
+            except Exception as e:
+                import traceback
+
+                traceback.print_exc()
+                err.append(f"{name}: {e!r}")
+    assert not err, err

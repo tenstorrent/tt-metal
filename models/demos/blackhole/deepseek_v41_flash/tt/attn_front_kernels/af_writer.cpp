@@ -300,6 +300,20 @@ void kernel_main() {
             noc_async_write_barrier();
         }
         cby.pop_front(MT);
+#if defined(AF_MB_SIG)
+        {
+            // DSV41_AF_MINBYTE_FUSED: the push cores of this program wait for every stage-A core (semaphore AF_MB_SIG
+            // of each push core, physical coords in runtime args 2..)
+            const uint32_t nsig = get_arg_val<uint32_t>(1);
+            for (uint32_t j = 0; j < nsig; ++j) {
+                noc_semaphore_inc(
+                    get_noc_addr(
+                        get_arg_val<uint32_t>(2 + 2 * j), get_arg_val<uint32_t>(3 + 2 * j), get_semaphore(AF_MB_SIG)),
+                    1);
+            }
+            noc_async_atomic_barrier();
+        }
+#endif
         return;
 #endif
         if constexpr (stage == 1) {

@@ -49,6 +49,16 @@ void kernel_main() {
     }
     const uint32_t pkt = get_write_ptr(CB_PKT);
     uint32_t k = 0;
+#if defined(QP_WAIT_N)
+    {
+        // DSV41_AF_MINBYTE_FUSED: the source rows are written by producer cores of the same program; each increments
+        // semaphore QP_WAIT_SEM of this core once its rows are in DRAM (the connection opened above meanwhile)
+        DeviceZoneScopedN("QP_WAIT");
+        volatile tt_l1_ptr uint32_t* ws = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(QP_WAIT_SEM));
+        noc_semaphore_wait(ws, QP_WAIT_N);
+        *ws = 0;
+    }
+#endif
     {
         DeviceZoneScopedN("QP_READ");
         for (uint32_t p = LANE; p < NP; p += LANES) {

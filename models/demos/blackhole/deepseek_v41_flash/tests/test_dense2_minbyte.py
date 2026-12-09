@@ -192,3 +192,91 @@ def test_d2_minbyte_prof(mesh_device):
             print(f"D2M_PROF_DONE T={T} arm={arm}", flush=True)
         for t in o + (x,):
             ttnn.deallocate(t)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [pytest.param(DEV, id="ring")], indirect=True)
+@pytest.mark.timeout(3000)
+@torch.no_grad()
+def test_d2_mbfused(mesh_device):
+    """DSV41_AF_MINBYTE_FUSED (MB.af_minbyte_fused: stage A + push + stage B in one program per chip) against the deployed front and the
+    3-program min-byte form, per T in D2F_T: q_lora / kv / q bits on every chip, D2F_RERUN reruns, traced walls of all three alternated
+    D2M_ALT times (D2F_XMCAST=1: stage-A x multicast in both min-byte forms). D2F_PROF=1: eager calls under the device profiler only.
+    D2F lines + FD_OUT/d2_mbfused.json."""
+    md = mesh_device
+    os.makedirs(OUT, exist_ok=True)
+    if os.environ.get("D2F_XMCAST", "0") == "1":
+        os.environ["DSV41_AF_MINBYTE_XMCAST"] = "1"
+    prof = os.environ.get("D2F_PROF", "0") == "1"
+    w1, w2, w1mb, gam, dev = _setup(md)
+    res = {}
+    for T in [int(v) for v in os.environ.get("D2F_T", "4,6,8,12,16").split(",")]:
+        x = dev(torch.randn(1, 1, T, DIM).bfloat16().float())
+        mk = lambda n: ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, T, n]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md, ttnn.L1_MEMORY_CONFIG
+        )
+        po, mo, fo = [(mk(QL), mk(HD), mk(NQ // 8)) for _ in range(3)]
+        prod = lambda: attn_front(x, w1, w2, gam, *po, stage=3, **KW)
+        mbyte = lambda k=None: MB.af_minbyte(x, w1mb, w2, gam, *mo, slot=k, **KW)
+        fused = lambda k=None: MB.af_minbyte_fused(x, w1mb, w2, gam, *fo, slot=k, **KW)
+        r = dict(T=T, xmcast=os.environ.get("DSV41_AF_MINBYTE_XMCAST", "0"))
+        try:
+            if prof:
+                prod()
+                fused(0)
+                fused(1)
+                ttnn.synchronize_device(md)
+                ttnn.ReadDeviceProfiler(md)
+                for k in range(int(os.environ.get("D2M_REPS", "2"))):
+                    prod()
+                    ttnn.synchronize_device(md)
+                    mbyte(k)
+                    ttnn.synchronize_device(md)
+                    fused(k)
+                    ttnn.synchronize_device(md)
+                ttnn.ReadDeviceProfiler(md)
+                print(f"D2F_PROF_DONE T={T}", flush=True)
+            else:
+                prod()
+                fused(0)
+                ttnn.synchronize_device(md)
+                gp = [_chips(t) for t in po]
+                gf = [_chips(t) for t in fo]
+                for k_, a_, b_ in zip(("q_lora", "kv", "q"), gp, gf):
+                    r[k_] = _cmp(a_, b_, T)
+                rr = []
+                for k in range(int(os.environ.get("D2F_RERUN", "4"))):
+                    fused(k)
+                    ttnn.synchronize_device(md)
+                    g2 = [_chips(t) for t in fo]
+                    rr.append(all(_cmp(a_, b_, T)["identical"] for a_, b_ in zip(gf, g2)))
+                r["rerun_identical"] = rr
+                print("D2F " + json.dumps(r), flush=True)
+                walls = {"prod": [], "minbyte": [], "fused": []}
+                for _ in range(ALT):
+                    walls["prod"].append(_wall(md, prod))
+                    walls["minbyte"].append(_wall(md, mbyte))
+                    walls["fused"].append(_wall(md, fused))
+                med = {k_: round(statistics.median(v), 2) for k_, v in walls.items()}
+                r.update(
+                    us=med,
+                    saving_fused_us=round(med["prod"] - med["fused"], 2),
+                    saving_minbyte_us=round(med["prod"] - med["minbyte"], 2),
+                    walls={k_: [round(v, 2) for v in vs] for k_, vs in walls.items()},
+                )
+        except Exception as e:  # keep going with the next T
+            import traceback
+
+            traceback.print_exc()
+            r["error"] = repr(e)[:400]
+        res[f"T{T}"] = r
+        print("D2F " + json.dumps(r), flush=True)
+        for t in po + mo + fo + (x,):
+            ttnn.deallocate(t)
+    with open(os.path.join(OUT, "d2_mbfused.json"), "w") as f:
+        json.dump(res, f, indent=1)
+    print("D2F_DONE", flush=True)
+    assert all(
+        "error" not in v and all(v.get(k, {}).get("identical", True) for k in ("q_lora", "kv", "q"))
+        for v in res.values()
+    )
