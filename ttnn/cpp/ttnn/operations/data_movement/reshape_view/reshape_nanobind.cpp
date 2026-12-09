@@ -84,6 +84,10 @@ void bind_reshape_view_operation(nb::module_& mod) {
 
                 ``BFLOAT8_B`` and ``BFLOAT4_B`` reshapes that move data go through a ``BFLOAT16`` typecast.
 
+                On Quasar, the input can also be an MX tensor (one of ``ttnn.MX_DTYPES``) in TILE layout. A reshape that
+                moves data goes through a ``BFLOAT16`` typecast like the block-float dtypes, which re-quantizes the
+                result.
+
                 ``UINT8`` reshapes run directly, except that an explicit ``pad_value`` on a TILE output with tile padding
                 fills that padding through a ``BFLOAT16`` typecast, which needs a temporary tensor twice the size of the
                 output. A fractional ``pad_value`` is truncated and one above 255 is clamped to 255.

@@ -186,7 +186,8 @@ Tensor post_scatter_transform_tensor(
     const int32_t dim,
     const bool is_dim_last_idx,
     const Shape& original_logical_shape,
-    const Layout& original_layout) {
+    const Layout& original_layout,
+    const DataType original_dtype) {
     const auto orig_rank = original_logical_shape.rank();
 
     // Only the padding applied on the way in needs undoing; rank >= 4 went through untouched.
@@ -209,7 +210,13 @@ Tensor post_scatter_transform_tensor(
 
     // if the output tensor's original layout is not row-major, convert the output tensor back
     if (original_layout != Layout::ROW_MAJOR) {
-        output_tensor = ttnn::to_layout(output_tensor, original_layout);
+        // An MX input (Quasar) was untilized to bfloat16 on the way in: scatter moves single elements, which an MX
+        // tile cannot do without a decode. Pack the result back to the input's MX format while tilizing, so the
+        // output keeps the input dtype instead of coming back as bfloat16.
+        output_tensor = ttnn::to_layout(
+            output_tensor,
+            original_layout,
+            tt::tt_metal::is_mx(original_dtype) ? std::optional<DataType>(original_dtype) : std::nullopt);
     }
 
     return output_tensor;
@@ -327,7 +334,12 @@ Tensor scatter(
         reduction,
         sub_core_grid);
     output = post_scatter_transform_tensor(
-        output, normalized_dim, input_tensor_is_dim_last_idx, original_input_tensor_lshape, original_layout);
+        output,
+        normalized_dim,
+        input_tensor_is_dim_last_idx,
+        original_input_tensor_lshape,
+        original_layout,
+        input_tensor.dtype());
     return output;
 }
 

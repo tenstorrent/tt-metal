@@ -65,6 +65,11 @@ bool can_use_specialized_factory(const CopyParams& operation_attributes, const C
 
 CopyDeviceOperation::program_factory_t CopyDeviceOperation::select_program_factory(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    // MX tensors exist on Quasar only, which runs the Metal 2.0 factories; SameMemoryConfig is still a legacy
+    // descriptor. DefaultTilized copies whole pages of the buffer's own page size for any pair of memory configs.
+    if (tt::tt_metal::is_mx(tensor_args.input.dtype())) {
+        return DefaultTilized{};
+    }
     if (CMAKE_UNIQUE_NAMESPACE::can_use_specialized_factory(operation_attributes, tensor_args)) {
         return SameMemoryConfig{};
     }
@@ -84,8 +89,8 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
             input_tensor_a.dtype() == DataType::FLOAT32 or input_tensor_a.dtype() == DataType::BFLOAT4_B or
             input_tensor_a.dtype() == DataType::UINT32 or input_tensor_a.dtype() == DataType::INT32 or
             input_tensor_a.dtype() == DataType::UINT16 or input_tensor_a.dtype() == DataType::UINT8 or
-            input_tensor_a.dtype() == DataType::FP8_E4M3,
-        "ttnn.copy only supports float, bfloat, fp8_e4m3, int32, uint32, uint16 and uint8 inputs but got {}",
+            input_tensor_a.dtype() == DataType::FP8_E4M3 or tt::tt_metal::is_mx(input_tensor_a.dtype()),
+        "ttnn.copy only supports float, bfloat, fp8_e4m3, MX, int32, uint32, uint16 and uint8 inputs but got {}",
         input_tensor_a.dtype());
     TT_FATAL(
         operation_attributes.output_dtype == DataType::BFLOAT16 or
@@ -96,8 +101,18 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
             operation_attributes.output_dtype == DataType::INT32 or
             operation_attributes.output_dtype == DataType::UINT16 or
             operation_attributes.output_dtype == DataType::UINT8 or
-            operation_attributes.output_dtype == DataType::FP8_E4M3,
-        "ttnn.copy only supports float, bfloat, fp8_e4m3, int32, uint32, uint16 and uint8 output tensors but got {}",
+            operation_attributes.output_dtype == DataType::FP8_E4M3 or
+            tt::tt_metal::is_mx(operation_attributes.output_dtype),
+        "ttnn.copy only supports float, bfloat, fp8_e4m3, MX, int32, uint32, uint16 and uint8 output tensors but got "
+        "{}",
+        operation_attributes.output_dtype);
+    // An MX tensor is copied as whole tiles only (no unpack / pack): converting to or from an MX format is a
+    // typecast, not a copy.
+    TT_FATAL(
+        (!tt::tt_metal::is_mx(input_tensor_a.dtype()) && !tt::tt_metal::is_mx(operation_attributes.output_dtype)) ||
+            input_tensor_a.dtype() == operation_attributes.output_dtype,
+        "ttnn.copy with an MX tensor copies whole tiles and cannot convert dtypes ({} -> {}); use ttnn.typecast.",
+        input_tensor_a.dtype(),
         operation_attributes.output_dtype);
     TT_FATAL(
         ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(

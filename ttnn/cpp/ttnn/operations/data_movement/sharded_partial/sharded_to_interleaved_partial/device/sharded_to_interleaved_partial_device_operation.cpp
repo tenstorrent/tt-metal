@@ -60,6 +60,16 @@ void ShardedToInterleavedPartialDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(input_tensor.is_allocated(), "Operands to shard need to be allocated in buffers on device!");
 
     TT_FATAL(input_tensor.memory_config().is_sharded(), "Input tensor must be sharded");
+    // The shard is addressed as a run of tiles of the format's tile size. An MX tile (Quasar: 32 B of block exponents
+    // plus the elements) is not a multiple of every buffer alignment; a shard whose pages are padded up to the
+    // alignment would be read at the wrong offsets.
+    TT_FATAL(
+        !tt::tt_metal::is_mx(input_tensor.dtype()) ||
+            input_tensor.mesh_buffer().page_size() == input_tensor.mesh_buffer().aligned_page_size(),
+        "sharded_to_interleaved_partial: an MX input ({}) whose {} B tile is padded to {} B pages is not supported",
+        input_tensor.dtype(),
+        input_tensor.mesh_buffer().page_size(),
+        input_tensor.mesh_buffer().aligned_page_size());
     if (input_tensor.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
         if (input_tensor.padded_shape()[-1] % shard_spec.shape[1] != 0 ||
             ((input_tensor.physical_volume() / input_tensor.padded_shape()[-1]) % shard_spec.shape[0]) != 0) {

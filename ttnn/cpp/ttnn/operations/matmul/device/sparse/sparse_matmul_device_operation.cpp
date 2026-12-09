@@ -266,6 +266,8 @@ void SparseMatmulDeviceOperation::validate_on_program_cache_miss(
     if (operation_attributes.output_dtype.has_value()) {
         ttnn::operations::matmul::validate_matmul_output_dtype(operation_attributes.output_dtype.value());
     }
+    ttnn::operations::matmul::validate_matmul_no_mx(
+        "ttnn.sparse_matmul", input_tensor_a, input_tensor_b, operation_attributes.output_dtype);
     TT_FATAL(
         sparsity.layout() == ttnn::Layout::ROW_MAJOR,
         "Sparsity tensor must be ROW_MAJOR layout, got {}",

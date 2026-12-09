@@ -258,6 +258,17 @@ void RotaryEmbeddingIndexedDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(sin.layout() == Layout::TILE, "sin must be TILE layout");
     TT_FATAL(trans_mat.layout() == Layout::TILE, "trans_mat must be TILE layout");
 
+    // MX (OCP microscaling) operands are unpacked to Float16_b and the intermediate buffers are kept in Float16_b
+    // (see create_program_artifacts_at), so only the final pack into the output (the input's dtype) is MX. MXFP4 is
+    // rejected: matmul_init unpacks it as the 2x-packed src format, which the kernel does not undo (mm_uninit)
+    // before the cos / sin multiplies read the same buffers.
+    for (const auto* operand : {&input, &cos, &sin, &trans_mat}) {
+        TT_FATAL(
+            operand->dtype() != DataType::MXFP4,
+            "rotary_embedding_indexed does not support MXFP4 operands: the matmul's 2x-packed MXFP4 src format is "
+            "not undone before the cos / sin multiplies. Use another MX format or BFLOAT16.");
+    }
+
     const auto& input_shape = input.padded_shape();
     const auto& cos_shape = cos.padded_shape();
     const auto& sin_shape = sin.padded_shape();
@@ -435,6 +446,14 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_program_artif
     const uint32_t trans_mat_single_tile_size = tt::tile_size(trans_mat_cb_data_format);
     const tt::DataFormat output_cb_data_format = datatype_to_dataformat_converter(out.dtype());
     const uint32_t output_single_tile_size = tt::tile_size(output_cb_data_format);
+    // The intermediates take their producer operand's format, except for MX operands: packing the rotated input and
+    // the cos / sin products to MX would re-quantize them before the final add, so those stay Float16_b.
+    const auto interm_data_format = [](DataType dtype, tt::DataFormat operand_format) {
+        return tt::tt_metal::is_mx(dtype) ? tt::DataFormat::Float16_b : operand_format;
+    };
+    const tt::DataFormat rotated_interm_data_format = interm_data_format(input.dtype(), input_cb_data_format);
+    const tt::DataFormat cos_interm_data_format = interm_data_format(cos.dtype(), cos_cb_data_format);
+    const tt::DataFormat sin_interm_data_format = interm_data_format(sin.dtype(), sin_cb_data_format);
 
     const uint32_t batch = input.padded_shape()[0];
     const uint32_t n_heads = input.padded_shape()[1];
@@ -516,19 +535,19 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_program_artif
             .data_format_metadata = trans_mat_cb_data_format},
         DataflowBufferSpec{
             .unique_id = ROTATED_INTERM_DFB,
-            .entry_size = input_single_tile_size,
+            .entry_size = tt::tile_size(rotated_interm_data_format),
             .num_entries = head_dim_t,
-            .data_format_metadata = input_cb_data_format},
+            .data_format_metadata = rotated_interm_data_format},
         DataflowBufferSpec{
             .unique_id = COS_INTERM_DFB,
-            .entry_size = cos_single_tile_size,
+            .entry_size = tt::tile_size(cos_interm_data_format),
             .num_entries = head_dim_t,
-            .data_format_metadata = cos_cb_data_format},
+            .data_format_metadata = cos_interm_data_format},
         DataflowBufferSpec{
             .unique_id = SIN_INTERM_DFB,
-            .entry_size = sin_single_tile_size,
+            .entry_size = tt::tile_size(sin_interm_data_format),
             .num_entries = head_dim_t,
-            .data_format_metadata = sin_cb_data_format},
+            .data_format_metadata = sin_interm_data_format},
         DataflowBufferSpec{
             .unique_id = OUT_DFB,
             .entry_size = output_single_tile_size,

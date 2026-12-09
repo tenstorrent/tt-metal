@@ -187,6 +187,25 @@ void Conv2dDeviceOperation::validate_on_program_cache_miss(
             "Untilize output requires BFLOAT16 or FLOAT32 data type but got {}",
             args.dtype);
     }
+    // MX (OCP microscaling). The activation reaches this op row-major (halo output, BFLOAT16 / FLOAT32), the weights
+    // and the bias are unpacked from MX to Float16_b, and an MX output is packed from Float16_b / Float32
+    // intermediates (the factories retarget ACT_TILIZED / MATMUL_PARTIALS). MXFP4 weights are rejected: the matmul
+    // unpacks MXFP4 as the 2x-packed src format, which needs both operands in MXFP4 (the activation never is) and an
+    // mm_uninit before the partials reload / bias add / next tilize, which the conv kernel does not issue.
+    TT_FATAL(
+        input_tensor_b.dtype() != DataType::MXFP4,
+        "Quasar conv2d does not support MXFP4 weights (the matmul's 2x-packed MXFP4 src format needs both operands in "
+        "MXFP4 and the activation is {}); use another MX format or BFLOAT16 weights",
+        input_tensor_a.dtype());
+    TT_FATAL(
+        !tensor_args.bias.has_value() || tensor_args.bias->dtype() != DataType::MXFP4,
+        "Quasar conv2d does not support an MXFP4 bias; use another MX format or a BFLOAT16 bias");
+    TT_FATAL(
+        !tt::tt_metal::is_mx(args.dtype) || (std::getenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM") == nullptr &&
+                                             std::getenv("TT_METAL_QSR_CONV_UNPACK_TILIZE") == nullptr),
+        "Quasar conv2d: the split-program paths do not support an MX output ({}): the first program emits the tilized "
+        "activation in the output format",
+        args.dtype);
     // OPTION B / Program A (TT_METAL_QSR_CONV_SPLIT_PROGRAM): the op output is the tilized activation
     // (width = act_block_w_ntiles = K), NOT the conv output (width = per_core_out_matrix_width_ntile = N),
     // so the N-width / out_subblock checks below do not apply. Skip them for the split-program path.

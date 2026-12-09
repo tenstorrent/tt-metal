@@ -35,6 +35,13 @@ void NLPCreateQKVHeadsDecodeDeviceOperation::validate_on_program_cache_miss(
     // NOTE: Checks for head_dim and shape[3] is done in nlp_create_qkv_heads because it's needed to infer head_dim
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Operands to TM need to be on device!");
     TT_FATAL(input_tensor.is_allocated(), "Operands to TM need to be allocated in buffers on device!");
+    // The decode readers copy single rows out of a tile by byte offset. An MX (Quasar) tile carries one shared scale
+    // per 32-element block, so a row cannot be lifted out of it: reject MX by name.
+    TT_FATAL(
+        !tt::tt_metal::is_mx(input_tensor.dtype()),
+        "nlp_create_qkv_heads_decode does not support MX inputs ({}): it moves sub-tile rows, and MX tiles can only be "
+        "moved whole. Typecast to BFLOAT16 first.",
+        input_tensor.dtype());
     TT_FATAL(
         input_tensor.dtype() == tt::tt_metal::DataType::FLOAT32 ||
             input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16,

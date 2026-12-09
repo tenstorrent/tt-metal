@@ -23,6 +23,8 @@ void GroupAttnMatmulDeviceOperation::validate_on_program_cache_miss(
 
     const auto& input_tensor_a = tensor_args.input_tensor_a;
     const auto& input_tensor_b = tensor_args.input_tensor_b;
+    ttnn::operations::matmul::validate_matmul_no_mx(
+        "group_attn_matmul", input_tensor_a, input_tensor_b, operation_attributes.output_dtype);
     TT_FATAL(
         (input_tensor_a.layout() == Layout::TILE && input_tensor_b.layout() == Layout::TILE),
         "Inputs to matmul must be tilized");

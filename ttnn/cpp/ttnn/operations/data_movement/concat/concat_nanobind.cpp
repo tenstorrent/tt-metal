@@ -60,6 +60,8 @@ void bind_concat(nb::module_& mod) {
                * - BFLOAT8_B
                  - TILE
 
+            On Quasar, the inputs can also be MX tensors (one of ``ttnn.MX_DTYPES``) in TILE layout, all with the same dtype. A concat along a dimension without tile padding copies whole tiles. A concat along a tile-padded dimension runs in ``BFLOAT16`` and is packed back to MX, which re-quantizes the result and needs interleaved inputs and output.
+
             L1 block-sharded width concat (`dim` = -1) requires each input to start on an L1 alignment boundary: the sum of the widths before it, times the element size, must be a multiple of the NOC alignment (16 bytes on Wormhole and Blackhole). A ragged width that breaks this is rejected, since the concat boundary falls inside a shard where the NOC cannot write. Pad each width to a multiple of `l1_alignment / element_size` elements, or concat before sharding.
 
         Memory Support:

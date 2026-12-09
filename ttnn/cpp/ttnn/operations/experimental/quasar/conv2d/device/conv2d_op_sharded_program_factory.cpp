@@ -654,7 +654,13 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     const bool skip_activation_mcast = skip_mcast.skip_activation_mcast;
     const bool skip_weights_mcast = skip_mcast.skip_weights_mcast;
 
-    const tt::DataFormat tilized_act_df = tt::tt_metal::datatype_to_dataformat_converter(output.dtype());
+    // The tilized activation normally takes the output format. An MX output keeps it (and the other intermediates,
+    // see the retarget after get_cb_info below) in the activation's own float format: the packer only converts to
+    // MX on the final pack into OUT.
+    const bool mx_output = tt::tt_metal::is_mx(output.dtype());
+    const tt::DataFormat tilized_act_df =
+        mx_output ? (a.dtype() == DataType::FLOAT32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
+                  : tt::tt_metal::datatype_to_dataformat_converter(output.dtype());
 
     const auto& fp32_dest_acc_en = compute_kernel_config.fp32_dest_acc_en;
     const auto& packer_l1_acc = compute_kernel_config.packer_l1_acc;
@@ -1249,6 +1255,35 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         skip_activation_mcast,
         input_channels_padded,
         reader_indices_actual_page_size);
+
+    // MX output: the shared get_cb_info() declares ACT_TILIZED, the block-sharded ACT (mcast of the tilized
+    // activation) and, without packer_l1_acc, MATMUL_PARTIALS in the output format. In an MX format the activation
+    // would be quantized before the matmul and the partial sums re-quantized on every K block, so retarget them to
+    // Float16_b / Float32; only OUT is MX.
+    if (mx_output) {
+        TT_FATAL(
+            !is_conv_1d_depthwise_conv,
+            "Quasar conv2d: the 1D depthwise conv does not support an MX output ({}): it accumulates the kernel taps "
+            "in place on the output buffer, which would re-quantize the sum to MX on every tap. Use a BFLOAT16 "
+            "output and typecast.",
+            output.dtype());
+        TT_FATAL(
+            !split_program_tilize_only,
+            "Quasar conv2d: the split-program path (TT_METAL_QSR_CONV_SPLIT_PROGRAM) does not support an MX output "
+            "({}): its first program emits the tilized activation in the output format.",
+            output.dtype());
+        const tt::DataFormat mx_output_df = tt::tt_metal::datatype_to_dataformat_converter(output.dtype());
+        const auto retarget = [&](Conv2dCb name, tt::DataFormat df) {
+            CBInfo& info = access_cb_info_by_name(cb_info, name);
+            if (info.data_format == mx_output_df) {
+                info.data_format = df;
+                info.page_size = tt::tile_size(df);
+            }
+        };
+        retarget(Conv2dCb::ACT_TILIZED, tilized_act_df);
+        retarget(Conv2dCb::ACT, tilized_act_df);
+        retarget(Conv2dCb::MATMUL_PARTIALS, fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b);
+    }
 
     // [#48552] QSR: disable the height-sharded "fully buffered weights" optimization, self-contained here.
     // The shared get_cb_info() inflates the WEIGHTS CB by kernel_size[0] (e.g. 3x for a 3x3 kernel) so the

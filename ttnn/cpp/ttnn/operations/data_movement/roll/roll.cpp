@@ -7,6 +7,7 @@
 #include <algorithm>
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
 #include "ttnn/operations/data_movement/concat/concat.hpp"
 #include "ttnn/operations/data_movement/tilize/tilize.hpp"
@@ -54,6 +55,33 @@ ttnn::Tensor roll(
 
         int shift_size = input_tensor.logical_shape()[dim];
         adjusted_shifts[i] = ((shift % shift_size) + shift_size) % shift_size;
+    }
+
+    // An MX tile (Quasar) carries per-block shared exponents, so a roll can only move it as whole tiles: a shift
+    // along a leading dim, or a shift along one of the last two dims that is a multiple of the tile size (the
+    // slices below then copy whole tiles and the concat joins tile-aligned pieces). Any other roll runs in bfloat16
+    // (staged in DRAM) and is packed back to the input's MX format. The detour is interleaved, so a sharded input
+    // or output would silently change placement: reject it.
+    if (tt::tt_metal::is_mx(input_tensor.dtype())) {
+        bool moves_whole_tiles = num_dims >= 2;
+        for (size_t i = 0; i < adjusted_shifts.size(); ++i) {
+            const int dim = input_dims[i] < 0 ? input_dims[i] + num_dims : input_dims[i];
+            if (dim >= num_dims - 2) {
+                constexpr int tile_dim = 32;
+                moves_whole_tiles = moves_whole_tiles && (adjusted_shifts[i] % tile_dim == 0) &&
+                                    (input_tensor.logical_shape()[dim] % tile_dim == 0);
+            }
+        }
+        if (!moves_whole_tiles) {
+            TT_FATAL(
+                !input_tensor.is_sharded() && !(memory_config.has_value() && memory_config->is_sharded()),
+                "roll of an MX tensor ({}) by a shift that is not a whole number of tiles supports interleaved input "
+                "and output only; convert with ttnn.to_memory_config first.",
+                input_tensor.dtype());
+            auto as_bf16 = ttnn::typecast(input_tensor, DataType::BFLOAT16, ttnn::DRAM_MEMORY_CONFIG);
+            auto rolled = roll(as_bf16, shifts, input_dims, ttnn::DRAM_MEMORY_CONFIG);
+            return ttnn::typecast(rolled, input_tensor.dtype(), memory_config.value_or(input_tensor.memory_config()));
+        }
     }
 
     const ttsl::SmallVector<int> stride_vector(num_dims, 1);
@@ -192,6 +220,18 @@ ttnn::Tensor roll(const ttnn::Tensor& input_tensor, const int shift, const std::
     TT_FATAL(
         !input_tensor.is_sharded(),
         "ttnn::roll without dims does not support sharded inputs. Convert to interleaved first.");
+
+    // Flattening re-cuts every tile, which an MX tile (Quasar, per-block shared exponents) cannot take: roll the
+    // bfloat16 copy and pack the result back to the input's MX format.
+    if (tt::tt_metal::is_mx(input_tensor.dtype())) {
+        TT_FATAL(
+            !(memory_config.has_value() && memory_config->is_sharded()),
+            "roll of an MX tensor ({}) without dims supports interleaved output only.",
+            input_tensor.dtype());
+        auto as_bf16 = ttnn::typecast(input_tensor, DataType::BFLOAT16, ttnn::DRAM_MEMORY_CONFIG);
+        auto rolled = roll(as_bf16, shift, ttnn::DRAM_MEMORY_CONFIG);
+        return ttnn::typecast(rolled, input_tensor.dtype(), memory_config.value_or(input_tensor.memory_config()));
+    }
 
     ttsl::SmallVector<int> shifts = {shift};
     ttsl::SmallVector<int> dims = {1};  // Rolling will happen on dimension 1 after flattening

@@ -78,6 +78,16 @@ void Conv3dDeviceOperation::validate_on_program_cache_hit(
     }
 
     const auto& weight_tensor = tensor_args.weight_tensor;
+    // MX (OCP microscaling) weights / bias are not supported: the program sizes and formats every buffer (weights,
+    // bias, vol2col, partials) from the activation's dtype, the activation and the output are row-major (MX is TILE
+    // only), and the compute kernel fuses the matmul with tilize / copy / bias-add steps.
+    TT_FATAL(
+        !tt::tt_metal::is_mx(weight_tensor.dtype()) &&
+            !(tensor_args.bias_tensor.has_value() && tt::tt_metal::is_mx(tensor_args.bias_tensor->dtype())),
+        "Quasar conv3d does not support MX weights or bias (weights {}): its buffers take the row-major activation's "
+        "format ({}). Use BFLOAT16 / FLOAT32 weights matching the activation.",
+        weight_tensor.dtype(),
+        input_tensor_a.dtype());
     TT_FATAL(
         weight_tensor.dtype() == DataType::BFLOAT16 || weight_tensor.dtype() == DataType::FLOAT32,
         "Weight tensor must be bfloat16 or float32. got {}",

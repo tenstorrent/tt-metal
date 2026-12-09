@@ -32,6 +32,7 @@
 #include "ttnn/operations/conv/conv2d/conv2d_op_program_factory_common.hpp"  // get_cb_info (L1-fit correction)
 #include "ttnn/operations/conv/conv2d/prepare_conv2d_weights.hpp"
 #include "ttnn/operations/data_movement/move/move.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/matmul/matmul.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/matmul.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/device/config/matmul_program_config_types.hpp"
@@ -74,6 +75,17 @@ using ttnn::operations::experimental::quasar::Conv2dResult;
 using ttnn::operations::experimental::quasar::Conv2dResultWithOptions;
 using Result = Conv2dResult;
 using ResultWithOptions = Conv2dResultWithOptions;
+
+// The 1x1 (matmul) conv path hands the prepared bias to quasar matmul::linear. The shared weight preparation packs
+// the bias in the weights dtype, and quasar matmul takes MX operands with a BFLOAT16 / FLOAT32 bias only (it rejects
+// an MX bias), so an MX bias is unpacked to BFLOAT16 for the matmul. The prepared (MX) bias the conv returns to the
+// caller is left as is.
+static std::optional<ttnn::Tensor> matmul_bias_from_conv_bias_qsr(const std::optional<ttnn::Tensor>& bias) {
+    if (bias.has_value() && tt::tt_metal::is_mx(bias->dtype())) {
+        return ttnn::typecast(*bias, DataType::BFLOAT16);
+    }
+    return bias;
+}
 
 // Mirrors to_layout_op.cpp::requires_padding_change for a RM->TILE conversion: true when tiling the
 // tensor would change its padded shape (i.e. needs val-padding, not just a layout repack).
@@ -877,8 +889,11 @@ Result conv2d_L1(
         // matmul-partials accumulate is reintroduced.
         const uint32_t act_in_units_per_tile =
             tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input_tensor_post_tm.dtype())) / 16u;
+        // An MX output keeps ACT_TILIZED in the activation's float format (see the conv2d program factories).
         const uint32_t act_tilized_units_per_tile =
-            tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(output_dtype)) / 16u;
+            (tt::tt_metal::is_mx(output_dtype)
+                 ? act_in_units_per_tile
+                 : tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(output_dtype)) / 16u);
         const uint32_t act_db = conv_config.enable_act_double_buffer ? 2u : 1u;
         // Worst-case ring units per act_block_h tile-row = act_block_w(full-K) * max(ACT CB, ACT_TILIZED CB).
         // ACT uses the input data format and may be double-buffered; ACT_TILIZED uses the output data format.
@@ -1395,7 +1410,7 @@ Result conv2d_L1(
             ttnn::Tensor matmul_output = ttnn::operations::experimental::quasar::matmul::linear(
                 conv_output,  // Program A output = tilized activation [M, K]
                 weight_tensor_on_device,
-                bias_tensor_on_device,
+                matmul_bias_from_conv_bias_qsr(bias_tensor_on_device),
                 false,
                 false,
                 mm_output_memory_config,
@@ -1491,7 +1506,7 @@ Result conv2d_L1(
     ttnn::Tensor matmul_output = ttnn::operations::experimental::quasar::matmul::linear(
         input_tensor_post_tm,
         weight_tensor_on_device,
-        bias_tensor_on_device,
+        matmul_bias_from_conv_bias_qsr(bias_tensor_on_device),
         false,
         false,
         mm_output_memory_config,
@@ -2092,6 +2107,28 @@ Conv2dResultWithOptions conv2d(
     using namespace detail;
     using operations::conv::Conv2dExecutionPath;
     using operations::conv::determine_conv2d_execution_path;
+    // MX (OCP microscaling) operands. An MX TILE activation is unpacked to BFLOAT16 by the halo (or consumed by the
+    // 1x1 matmul path directly), MX weights / bias are prepared on the host, and an MX output is packed from
+    // Float16_b / Float32 intermediates. What the conv kernels cannot do is rejected here.
+    {
+        const DataType mx_output_dtype = dtype.value_or(input_tensor.dtype());
+        const DataType mx_weights_dtype = (conv_config_.has_value() && conv_config_->weights_dtype.has_value())
+                                              ? conv_config_->weights_dtype.value()
+                                              : weight_tensor.dtype();
+        TT_FATAL(
+            input_tensor.dtype() != DataType::MXFP4 && mx_weights_dtype != DataType::MXFP4,
+            "Quasar conv2d does not support MXFP4 operands (input {}, weights {}): the matmul unpacks MXFP4 as the "
+            "2x-packed src format, which the fused tilize / matmul / bias kernel does not undo. Use another MX format "
+            "or BFLOAT16.",
+            input_tensor.dtype(),
+            mx_weights_dtype);
+        TT_FATAL(
+            !(tt::tt_metal::is_mx(mx_output_dtype) && conv_config_.has_value() &&
+              conv_config_->output_layout == Layout::ROW_MAJOR),
+            "Quasar conv2d: output_layout=ROW_MAJOR is not supported for an MX output ({}): MX formats only exist in "
+            "TILE layout. Request a BFLOAT16 output or TILE layout.",
+            mx_output_dtype);
+    }
     // Determine execution path based on configuration and input properties
     Conv2dExecutionPath path = determine_conv2d_execution_path(input_tensor, slice_config_);
 

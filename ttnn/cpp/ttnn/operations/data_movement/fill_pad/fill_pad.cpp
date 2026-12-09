@@ -28,7 +28,11 @@ Tensor fill_implicit_tile_padding(
     }
     auto mutable_input_tensor = input_tensor;
     auto output_memory_config = memory_config.value_or(input_tensor.memory_config());
-    if (is_block_float(input_tensor.dtype())) {
+    // MX (Quasar) tiles take the same detour as block float: the fill kernel writes single elements, which an MX tile
+    // (32-element blocks with a shared scale) does not have. The pack back to MX derives each block's scale from the
+    // filled block, so a fill value far outside the data's range coarsens the real values that share its block.
+    const bool via_bfloat16 = is_block_float(input_tensor.dtype()) || tt::tt_metal::is_mx(input_tensor.dtype());
+    if (via_bfloat16) {
         mutable_input_tensor =
             ttnn::typecast(mutable_input_tensor, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids);
     }
@@ -69,10 +73,10 @@ Tensor fill_implicit_tile_padding(
     } else {
         output_tensor = ttnn::prim::fill_pad(mutable_input_tensor, fill_value, output_memory_config, sub_core_grids);
     }
-    // Block-float inputs were typecast to BFLOAT16 above for fill_pad; restore the original dtype on every
+    // Block-float and MX inputs were typecast to BFLOAT16 above for fill_pad; restore the original dtype on every
     // return path, including the rank>3 branch (previously the cast-back only fired on the rank<=3 path,
     // leaking BFLOAT16 for rank>3 block-float inputs).
-    if (is_block_float(input_tensor.dtype())) {
+    if (via_bfloat16) {
         return ttnn::typecast(output_tensor, input_tensor.dtype(), std::nullopt, std::nullopt, sub_core_grids);
     }
     return output_tensor;

@@ -50,14 +50,24 @@ void FastReduceNCDeviceOperation::validate_on_program_cache_miss(
     const auto& input = tensor_args.input;
     const auto& preallocated_output = tensor_args.preallocated_output;
 
-    operations::check_tensor(
-        input, "FastReduceNC", "input", {DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::FLOAT32, DataType::INT32});
+    // MX (Quasar): the unpacker expands MX tiles to Float16_b, the sum accumulates in Dest against the Float16_b zero
+    // tile and the packer converts back for an MX output, so the kernels see MX only at the input and at the pack.
+    const std::initializer_list<DataType> supported_dtypes = {
+        DataType::BFLOAT16,
+        DataType::BFLOAT8_B,
+        DataType::FLOAT32,
+        DataType::INT32,
+        DataType::MXFP8_E4M3,
+        DataType::MXFP8_E5M2,
+        DataType::MXFP6_E2M3,
+        DataType::MXFP6_E3M2,
+        DataType::MXFP4,
+        DataType::MXINT8,
+        DataType::MXINT4,
+        DataType::MXINT2};
+    operations::check_tensor(input, "FastReduceNC", "input", supported_dtypes);
     if (preallocated_output.has_value()) {
-        operations::check_tensor(
-            preallocated_output.value(),
-            "FastReduceNC",
-            "output",
-            {DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::FLOAT32, DataType::INT32});
+        operations::check_tensor(preallocated_output.value(), "FastReduceNC", "output", supported_dtypes);
         TT_FATAL(
             preallocated_output.value().logical_shape().rank() == input.logical_shape().rank(),
             "FastReduceNC preallocated output rank {} must match input rank {}",

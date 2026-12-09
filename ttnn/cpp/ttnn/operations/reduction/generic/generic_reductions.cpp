@@ -669,13 +669,51 @@ Tensor reduce(
             const int axis = d < 0 ? d + mx_rank : d;
             return axis == mx_rank - 1 || axis == mx_rank - 2;
         });
-        const bool mx_native =
-            keepdim && mx_rank >= 2 && mx_hw_axes_only && mx_shape[-2] % tt::constants::TILE_HEIGHT == 0 &&
-            mx_shape[-1] % tt::constants::TILE_WIDTH == 0 && reduce_type != reduction_common::ReduceType::Min;
+        // One axis per native call: a single call over both H and W is wrong on Quasar for bfloat16 as well (issue
+        // #62742), so it takes the bfloat16 route below, which reduces the two axes in separate calls.
+        const bool mx_native = keepdim && mx_rank >= 2 && mx_hw_axes_only && mx_dims.size() == 1 &&
+                               mx_shape[-2] % tt::constants::TILE_HEIGHT == 0 &&
+                               mx_shape[-1] % tt::constants::TILE_WIDTH == 0 &&
+                               reduce_type != reduction_common::ReduceType::Min;
         if (!mx_native) {
             const DataType mx_dtype = input_tensor_arg.dtype();
             Tensor as_bf16 =
                 ttnn::typecast(input_tensor_arg, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids);
+            // Exactly H and W: a single call over both axes is wrong on Quasar for bfloat16 as well (issue #62742),
+            // so reduce W and then H, each a single-axis bfloat16 call. Sum, Mean, Max and Min all compose over the
+            // two axes; the scalar is applied once, by the second stage. A rank-2 keepdim=False call would need a
+            // rank-0 reshape and keeps the single call.
+            if (mx_hw_axes_only && mx_dims.size() == 2 && (keepdim || mx_rank > 2)) {
+                using DimArg = std::variant<int, int64_t, ttsl::SmallVector<int>>;
+                const Tensor w_reduced = reduce<reduce_type>(
+                    as_bf16,
+                    DimArg{mx_rank - 1},
+                    /*keepdim=*/true,
+                    memory_config_arg,
+                    compute_kernel_config,
+                    /*scalar=*/1.0f,
+                    sub_core_grids,
+                    fast_and_approximate_mode,
+                    output_layout);
+                Tensor hw_reduced = reduce<reduce_type>(
+                    w_reduced,
+                    DimArg{mx_rank - 2},
+                    /*keepdim=*/true,
+                    memory_config_arg,
+                    compute_kernel_config,
+                    scalar,
+                    sub_core_grids,
+                    fast_and_approximate_mode,
+                    output_layout);
+                if (!keepdim) {
+                    ttsl::SmallVector<uint32_t> squeezed_shape;
+                    for (int axis = 0; axis < mx_rank - 2; ++axis) {
+                        squeezed_shape.push_back(mx_shape[axis]);
+                    }
+                    hw_reduced = ttnn::reshape(hw_reduced, ttnn::Shape{squeezed_shape});
+                }
+                return ttnn::typecast(hw_reduced, mx_dtype, std::nullopt, std::nullopt, sub_core_grids);
+            }
             Tensor result = reduce<reduce_type>(
                 as_bf16,
                 dim_arg,

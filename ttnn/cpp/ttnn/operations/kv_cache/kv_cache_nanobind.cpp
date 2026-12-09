@@ -86,6 +86,8 @@ void bind_update_cache(nb::module_& mod) {
     const auto* doc = R"doc(
         Updates the cache tensor in place with the values from input at the specified update_idx. When cache has batch less than 32, input is assumed to have batch padded to 32 and [batch_offset:batch_offset+batch] from dim[-2] of input is used to update the cache.
 
+        Supported dtypes for cache and input: FLOAT32, BFLOAT16, BFLOAT8_B, or an MX format (Quasar; any of ``ttnn.MX_DTYPES``).
+
         Args:
             * :attr:`cache` (ttnn.Tensor): The cache tensor to be written to.
             * :attr:`input` (ttnn.Tensor): The token tensor to be written to the cache.
@@ -119,6 +121,9 @@ void bind_fill_cache(nb::module_& mod) {
     const auto* doc = R"doc(
         Fills the cache tensor in place with the values from input at the specified batch_idx,
         optionally offset along the sequence dimension by update_idx (tile-aligned).
+
+        Supported dtypes: FLOAT32, BFLOAT16, BFLOAT8_B, or an MX format (Quasar; any of ``ttnn.MX_DTYPES``). The
+        input and cache tensors must have the same dtype.
 
         Args:
             * :attr:`cache_tensor` (ttnn.Tensor): The cache tensor to be written to.

@@ -91,6 +91,12 @@ void GatherDeviceOperation::validate_on_program_cache_miss(
             tensor_args.output_tensor->dtype(),
             tensor_args.input_tensor.dtype());
     }
+    // ttnn.gather typecasts MX to bfloat16 before it reaches this op; the kernels pick raw elements out of the tile.
+    TT_FATAL(
+        !tt::tt_metal::is_mx(tensor_args.input_tensor.dtype()),
+        "gather does not support MX tensors ({}) natively: it moves single elements, which an MX tile (blocks with a "
+        "shared scale) does not have. Typecast to bfloat16 first.",
+        tensor_args.input_tensor.dtype());
     TT_FATAL(
         tensor_args.input_index_tensor.dtype() == DataType::UINT32 ||
             tensor_args.input_index_tensor.dtype() == DataType::UINT16,

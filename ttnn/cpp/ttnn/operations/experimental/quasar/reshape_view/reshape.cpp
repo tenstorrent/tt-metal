@@ -382,14 +382,35 @@ ttnn::Tensor reshape_tiled(
     bool explicit_memory_config,
     const bool skip_padding_fill,
     const bool pad_value_explicit) {
-    TT_FATAL(
-        !tt::tt_metal::is_mx(tensor.dtype()),
-        "Quasar reshape of MX tensors ({}) supports only metadata-only views (unchanged last dim and a "
-        "tile-aligned or unchanged second-to-last dim); reshapes that change the tile structure copy sub-tile "
-        "face rows and need an MX-aware kernel. Got {} -> {}.",
-        tensor.dtype(),
-        tensor.logical_shape(),
-        logical_shape);
+    // A reshape that changes the tile structure copies sub-tile face rows, which an MX tile (32-element blocks
+    // with a shared scale) cannot take. Run it in bfloat16 and pack the result back to MX. The bfloat16 copy is 2x
+    // the MX size, so it and the reshaped result are staged in DRAM; only the final pack lands in the requested
+    // config. The implicit tile padding is always filled before the pack: a padding lane shares its block scale
+    // with logical lanes, so unfilled garbage there would cost them precision. The detour is interleaved, so a
+    // sharded input or output would silently change placement: reject it.
+    if (tt::tt_metal::is_mx(tensor.dtype())) {
+        TT_FATAL(
+            !tensor.memory_config().is_sharded() && !memory_config.is_sharded(),
+            "Quasar reshape of an MX tensor ({}) that changes the tile structure supports interleaved input and "
+            "output only: it runs in bfloat16 and packs the result back to MX. Only metadata-only views (unchanged "
+            "last dim and a tile-aligned or unchanged second-to-last dim) keep sharded MX tensors. Got {} -> {}.",
+            tensor.dtype(),
+            tensor.logical_shape(),
+            logical_shape);
+        const Tensor as_bf16 =
+            ttnn::typecast(tensor, DataType::BFLOAT16, ttnn::DRAM_MEMORY_CONFIG, std::nullopt, sub_core_grid);
+        const Tensor reshaped = reshape_tiled(
+            as_bf16,
+            logical_shape,
+            ttnn::DRAM_MEMORY_CONFIG,
+            pad_value,
+            recreate_mapping_tensor,
+            sub_core_grid,
+            /*explicit_memory_config=*/true,
+            /*skip_padding_fill=*/false,
+            /*pad_value_explicit=*/true);
+        return ttnn::typecast(reshaped, tensor.dtype(), memory_config, std::nullopt, sub_core_grid);
+    }
     // fill_implicit_tile_padding takes float; integer pad is not bit-exact for all dtypes/values.
     const float fill_value = detail::pad_value_as_float(pad_value, tensor.dtype());
     // squeeze input tensor and requested shape to 3D

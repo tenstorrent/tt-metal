@@ -169,6 +169,32 @@ std::pair<bool, std::string> ReshardDeviceOperation::validate_inputs(
         return {false, "output must be sharded"};
     }
 
+    // MX (Quasar): a tile is 32 B of block exponents plus the elements, so it is not a multiple of every buffer
+    // alignment, and an MX element has no byte size. The L1 -> L1 factories for 2D shard specs (same-width and generic)
+    // copy whole tiles at the tile size, which is exact as long as the L1 pages carry no alignment padding. The ND
+    // factories size their copies from element_size(), and a DRAM shard pads each tile up to the DRAM alignment, so
+    // those paths are rejected rather than left to copy from the wrong offsets.
+    if (tt::tt_metal::is_mx(input_tensor.dtype())) {
+        const bool both_l1 = input_tensor.memory_config().buffer_type() == BufferType::L1 &&
+                             out_mem_config.buffer_type() == BufferType::L1;
+        const bool both_2d_specs =
+            input_tensor.memory_config().shard_spec().has_value() && out_mem_config.shard_spec().has_value();
+        const uint32_t mx_tile_size =
+            tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype()));
+        const bool pages_unpadded =
+            input_tensor.mesh_buffer().page_size() == input_tensor.mesh_buffer().aligned_page_size() &&
+            mx_tile_size % input_tensor.device()->allocator()->get_alignment(out_mem_config.buffer_type()) == 0;
+        if (!both_l1 || !both_2d_specs || !pages_unpadded) {
+            return {
+                false,
+                fmt::format(
+                    "reshard of an MX tensor ({}) supports only L1 input and output with 2D (height / width / block) "
+                    "shard specs and unpadded tile pages; go through interleaved memory with ttnn.to_memory_config "
+                    "instead",
+                    input_tensor.dtype())};
+        }
+    }
+
     // Legacy 2D-grid BLOCK_SHARDED on DRAM is unsupported across ttnn (interleaved_to_sharded,
     // untilize, reduce_scatter all reject it): DRAM banks form a 1D grid, so a 2D block core-grid
     // collides on bank id. Reject it here too rather than silently producing wrong data. Block-shaped

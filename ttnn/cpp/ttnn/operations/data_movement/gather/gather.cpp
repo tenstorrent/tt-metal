@@ -11,6 +11,7 @@
 #include "codegen/gather_codegen_supported.hpp"
 #include "device/gather_device_operation.hpp"
 
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
@@ -624,6 +625,28 @@ Tensor gather(
     const std::optional<CoreRangeSet>& sub_core_grids) {
     namespace detail = operations::data_movement::detail;
     namespace gather_ns = operations::data_movement::gather;
+
+    // An MX tile (Quasar) is 32-element blocks with a shared scale, not a flat element array, and gather picks single
+    // elements. Gather a bfloat16 copy and pack the result back to MX. Sharded MX tensors are rejected: the bfloat16
+    // detour is interleaved, so a sharded input would silently change placement.
+    if (tt::tt_metal::is_mx(input_tensor.dtype())) {
+        TT_FATAL(
+            !input_tensor.is_sharded() && !(memory_config.has_value() && memory_config->is_sharded()),
+            "gather of an MX tensor ({}) supports interleaved input and output only; convert with "
+            "ttnn.to_memory_config first.",
+            input_tensor.dtype());
+        TT_FATAL(
+            !optional_output_tensor.has_value() || optional_output_tensor->dtype() == input_tensor.dtype(),
+            "gather: output tensor dtype must match the input tensor dtype. Got output dtype: {} and input dtype: {}",
+            optional_output_tensor.has_value() ? optional_output_tensor->dtype() : input_tensor.dtype(),
+            input_tensor.dtype());
+        const DataType mx_dtype = input_tensor.dtype();
+        const auto output_memory_config = memory_config.value_or(input_tensor.memory_config());
+        Tensor as_bf16 = ttnn::typecast(input_tensor, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids);
+        Tensor gathered =
+            gather(as_bf16, dim, input_index_tensor, sparse_grad, output_memory_config, std::nullopt, sub_core_grids);
+        return ttnn::typecast(gathered, mx_dtype, output_memory_config, optional_output_tensor, sub_core_grids);
+    }
 
     const bool use_codegen =
         operations::data_movement::codegen_supported_on_arch(input_tensor) &&

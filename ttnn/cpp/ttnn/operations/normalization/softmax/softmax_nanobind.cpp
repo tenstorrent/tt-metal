@@ -130,6 +130,9 @@ void bind_normalization_softmax_operation(nb::module_& mod) {
 
                 The output tensor will be in TILE layout and have the same dtype as the :attr:`input_tensor`
 
+                On Quasar the input may also be an MX data type (any of ``ttnn.MX_DTYPES``) for a softmax over the
+                last dim of an interleaved rank-4 tensor with the default program config.
+
             Memory Support:
                 - Interleaved: DRAM and L1
                 - Sharded (L1): Height sharded

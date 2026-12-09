@@ -181,9 +181,27 @@ void SoftmaxDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         tensors_args.input_tensor.dtype() == DataType::FLOAT32 ||
             tensors_args.input_tensor.dtype() == DataType::BFLOAT16 ||
-            tensors_args.input_tensor.dtype() == DataType::BFLOAT8_B,
-        "Input tensor must be FLOAT32, BFLOAT16, or BFLOAT8_B, got: {}",
+            tensors_args.input_tensor.dtype() == DataType::BFLOAT8_B || is_mx(tensors_args.input_tensor.dtype()),
+        "Input tensor must be FLOAT32, BFLOAT16, BFLOAT8_B or an MX format, got: {}",
         tensors_args.input_tensor.dtype());
+    if (is_mx(tensors_args.input_tensor.dtype())) {
+        // MX (Quasar): the interleaved attention-optimized factory unpacks the input to Float16_b, keeps every scratch
+        // ring in Float16_b / Float32 and packs only the output as MX. The general factories declare their mask and
+        // scaler rings in the input format (the readers fill those with bfloat16 datums) and have no Quasar run on
+        // the W and C axes; the sharded factory normalizes the resident input shard in place.
+        TT_FATAL(
+            std::holds_alternative<SoftmaxProgramFactoryAttentionOptimized>(
+                select_program_factory(attributes, tensors_args)) &&
+                !tensors_args.input_tensor.is_sharded(),
+            "softmax supports an MX input ({}) only over the last dim of an interleaved rank-4 tensor with the default "
+            "program config: the general (other dim / rank) and sharded softmax factories are not wired for MX "
+            "tiles. Typecast the input to bfloat16 for those.",
+            tensors_args.input_tensor.dtype());
+        TT_FATAL(
+            !tensors_args.mask.has_value() || !is_mx(tensors_args.mask->dtype()),
+            "softmax does not support an MX attention mask ({})",
+            tensors_args.mask->dtype());
+    }
 
     // subblock_w == 0 reaches `block_w % subblock_w` in the mask branch below, a modulo by zero on
     // the host that kills the process with SIGFPE, so the zero check runs here, ahead of both branches.

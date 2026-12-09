@@ -32,6 +32,29 @@ using namespace operations;
 
 namespace q = ttnn::operations::experimental::quasar::binary;
 
+namespace {
+// MX tensors run only on the binary_ng path (add, subtract, multiply, divide, maximum and minimum of two tensors),
+// whose native gate admits or refuses each case. The composites below hand a tensor to a unary, ternary, typecast or
+// matmul op that has no MX path, so they refuse MX here instead of deep in that op, or with a wrong result.
+void reject_mx_composite(const char* op, const Tensor& input, const char* reason) {
+    TT_FATAL(
+        !tt::tt_metal::is_mx(input.dtype()),
+        "ttnn.experimental.quasar.{}: MX dtype {} is not supported ({}); convert the tensor to BFLOAT16 first",
+        op,
+        input.dtype(),
+        reason);
+}
+
+void reject_mx_composite_output(const char* op, const std::optional<const DataType>& dtype, const char* reason) {
+    TT_FATAL(
+        !dtype.has_value() || !tt::tt_metal::is_mx(*dtype),
+        "ttnn.experimental.quasar.{}: MX output dtype {} is not supported ({}); use a BFLOAT16 output",
+        op,
+        dtype.has_value() ? *dtype : DataType::INVALID,
+        reason);
+}
+}  // namespace
+
 // nextafter
 Tensor nextafter(const Tensor& input_a, const Tensor& input_b, const std::optional<MemoryConfig>& output_mem_config) {
     auto* device = input_a.device();
@@ -87,6 +110,7 @@ Tensor minimum(
     ttsl::Span<const unary::EltwiseUnaryWithParam> /*post_activations*/,
     ttsl::Span<const unary::EltwiseUnaryWithParam> /*lhs_activations*/,
     ttsl::Span<const unary::EltwiseUnaryWithParam> /*rhs_activations*/) {
+    reject_mx_composite("minimum", input_a, "with a scalar it runs a unary op, which has no MX path");
     return std::visit(
         [&](auto input_b) {
             return ttnn::operations::unary::detail::unary_impl(
@@ -128,6 +152,7 @@ Tensor maximum(
     ttsl::Span<const unary::EltwiseUnaryWithParam> /*post_activations*/,
     ttsl::Span<const unary::EltwiseUnaryWithParam> /*lhs_activations*/,
     ttsl::Span<const unary::EltwiseUnaryWithParam> /*rhs_activations*/) {
+    reject_mx_composite("maximum", input_a, "with a scalar it runs a unary op, which has no MX path");
     return std::visit(
         [&](auto input_b) {
             return ttnn::operations::unary::detail::unary_impl(
@@ -246,6 +271,12 @@ Tensor div(
     TT_FATAL(
         (rounding_mode == "trunc" || rounding_mode == "floor"),
         "Incorrect rounding mode (expected None, 'trunc', or 'floor')");
+    constexpr const char* rounding_reason = "a rounding mode runs a unary trunc / floor, which has no MX path";
+    reject_mx_composite("divide", input, rounding_reason);
+    reject_mx_composite_output("divide", output_dtype, rounding_reason);
+    if (output_tensor.has_value()) {
+        reject_mx_composite("divide", *output_tensor, rounding_reason);
+    }
 
     // Workaround for a known bfloat16 fast_and_approximate divide bug (issue #43209):
     // 0/0 returns 0 instead of NaN, and sign-of-zero is lost. The pre-legacy-removal
@@ -389,6 +420,13 @@ Tensor div(
     TT_FATAL(
         (rounding_mode == "trunc" || rounding_mode == "floor"),
         "Incorrect rounding mode (expected None, 'trunc', or 'floor')");
+    constexpr const char* rounding_reason = "a rounding mode runs a unary trunc / floor, which has no MX path";
+    reject_mx_composite("divide", input_a, rounding_reason);
+    reject_mx_composite("divide", input_b, rounding_reason);
+    reject_mx_composite_output("divide", output_dtype, rounding_reason);
+    if (output_tensor.has_value()) {
+        reject_mx_composite("divide", *output_tensor, rounding_reason);
+    }
 
     // Workaround for a known bfloat16 fast_and_approximate divide bug (issue #43209):
     // 0/0 returns 0 instead of NaN, and sign-of-zero is lost. The pre-legacy-removal
@@ -440,6 +478,7 @@ Tensor div(
 
 Tensor div_no_nan(
     const Tensor& input_a, unary::ScalarVariant value, const std::optional<MemoryConfig>& output_mem_config) {
+    reject_mx_composite("div_no_nan", input_a, "a scalar beside an MX tensor is not validated");
     float value_f = std::visit([](auto v) -> float { return static_cast<float>(v); }, value);
     if (value_f == 0) {
         return ttnn::zeros_like(input_a, std::nullopt, std::nullopt, std::nullopt, output_mem_config);
@@ -448,6 +487,9 @@ Tensor div_no_nan(
 }
 
 Tensor div_no_nan(const Tensor& input_a, const Tensor& input_b, const std::optional<MemoryConfig>& output_mem_config) {
+    constexpr const char* div_no_nan_reason = "it runs eqz and where, which have no MX path";
+    reject_mx_composite("div_no_nan", input_a, div_no_nan_reason);
+    reject_mx_composite("div_no_nan", input_b, div_no_nan_reason);
     if (input_a.dtype() == DataType::FLOAT32 && input_b.dtype() == DataType::FLOAT32) {
         // Not using SFPU div op here since inf/nan handling is not required
         Tensor div_result = q::multiply(input_a, ttnn::reciprocal(input_b), std::nullopt, output_mem_config);
@@ -458,17 +500,22 @@ Tensor div_no_nan(const Tensor& input_a, const Tensor& input_b, const std::optio
 }
 
 Tensor prelu(const Tensor& input, unary::ScalarVariant weight, const std::optional<MemoryConfig>& output_mem_config) {
+    reject_mx_composite("prelu", input, "it runs a unary prelu, which has no MX path");
     float weight_f = std::visit([](auto v) -> float { return static_cast<float>(v); }, weight);
     return ttnn::prelu_sfpu(input, weight_f, output_mem_config);
 }
 
 Tensor prelu(
     const Tensor& input, const std::array<float, 1>& weight, const std::optional<MemoryConfig>& output_mem_config) {
+    reject_mx_composite("prelu", input, "it runs a unary prelu, which has no MX path");
     float scalar_weight = weight[0];
     return ttnn::prelu_sfpu(input, scalar_weight, output_mem_config);
 }
 
 Tensor prelu(const Tensor& input_a, const Tensor& input_b, const std::optional<MemoryConfig>& output_mem_config) {
+    constexpr const char* prelu_reason = "it runs ltz and where, which have no MX path";
+    reject_mx_composite("prelu", input_a, prelu_reason);
+    reject_mx_composite("prelu", input_b, prelu_reason);
     const auto& s_a = input_a.logical_shape();
     const auto volume = input_b.logical_volume();
     TT_FATAL(
@@ -525,6 +572,7 @@ Tensor remainder(
     ttsl::Span<const unary::EltwiseUnaryWithParam> rhs_activations,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    reject_mx_composite("remainder", input, "a scalar beside an MX tensor is not validated");
     // binary_ng packs the scalar with a static_cast to the INT32 input dtype, which is exact only for a finite
     // integer in range. 2^31 is written as a float because INT32_MAX is not representable as one.
     if (input.dtype() == DataType::INT32 && std::holds_alternative<float>(scalar)) {
@@ -589,12 +637,14 @@ Tensor fmod(
     const std::optional<MemoryConfig>& output_mem_config,
     const std::optional<CoreRangeSet>& /*sub_core_grids*/,
     const std::optional<tt::tt_metal::SubDeviceId>& /*sub_device_id*/) {
+    reject_mx_composite("fmod", input, "with a scalar it runs a unary fmod, which has no MX path");
     float scalar_f = std::visit([](auto v) -> float { return static_cast<float>(v); }, scalar);
     return ttnn::unary_fmod(input, scalar_f, output_mem_config);
 }
 
 Tensor floor_div(
     const Tensor& input_a, unary::ScalarVariant value, const std::optional<MemoryConfig>& output_mem_config) {
+    reject_mx_composite("floor_div", input_a, "it runs unary and where ops, which have no MX path");
     float value_f = std::visit([](auto v) -> float { return static_cast<float>(v); }, value);
     if (value_f == 0) {
         float t_inf = std::numeric_limits<float>::infinity();
@@ -609,6 +659,9 @@ Tensor floor_div(
 }
 
 Tensor floor_div(const Tensor& input_a, const Tensor& input_b, const std::optional<MemoryConfig>& output_mem_config) {
+    constexpr const char* floor_div_reason = "it runs floor and where, which have no MX path";
+    reject_mx_composite("floor_div", input_a, floor_div_reason);
+    reject_mx_composite("floor_div", input_b, floor_div_reason);
     // With an fp32 operand on Quasar, this chain returns wrong results, and how many depends on the kernels that ran
     // before it. Each of its steps on its own is right.
     TT_FATAL(
@@ -635,6 +688,9 @@ Tensor floor_div(const Tensor& input_a, const Tensor& input_b, const std::option
  *   by running reshape.
  */
 Tensor outer(const Tensor& input_a, const Tensor& input_b, const std::optional<MemoryConfig>& output_mem_config) {
+    constexpr const char* outer_reason = "it runs ttnn.matmul, which has no MX path on Quasar";
+    reject_mx_composite("outer", input_a, outer_reason);
+    reject_mx_composite("outer", input_b, outer_reason);
     TT_FATAL(
         input_a.logical_shape().rank() >= 1 && input_b.logical_shape().rank() >= 1,
         "outer: inputs must be at least 1D, but got shapes {} and {}",
@@ -750,6 +806,7 @@ Tensor pow(
     float exponent,
     const std::optional<MemoryConfig>& output_mem_config,
     const std::optional<Tensor>& output_tensor) {
+    reject_mx_composite("pow", input_a, "with a scalar exponent it runs a unary power, which has no MX path");
     if (ttnn::operations::unary::utils::is_int32_integer(exponent)) {
         const auto exp = static_cast<int32_t>(exponent);
         return pow(input_a, exp, output_mem_config, output_tensor);
@@ -763,6 +820,7 @@ Tensor pow(
     int32_t exponent,
     const std::optional<MemoryConfig>& output_mem_config,
     const std::optional<Tensor>& output_tensor) {
+    reject_mx_composite("pow", input, "with a scalar exponent it runs a unary power, which has no MX path");
     // For exponents 0, 1, 2, 3: use iterative approach
     if (exponent == 0 || exponent == 1 || exponent == 2 || exponent == 3) {
         uint32_t exp = exponent;
