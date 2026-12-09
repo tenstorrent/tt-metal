@@ -2,7 +2,7 @@
 
 Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST (America/Toronto).
 
-## State (01:52 EST 12-09, run 6045)
+## State (01:42 EST 12-09, run 6045)
 
 | cell | state |
 | --- | --- |
@@ -56,6 +56,9 @@ No ledger entry yet: nothing was changed on the box (read-only reads under `ttp 
   `ready` (fills `READY.tmpl`, puts READY in the lane folder). Refuses (exit 75) without `tt-project/t1599/LANE`.
   The rows and READY text steps were tested here on the twin record (`/home/smarton/fasth3/data/t1599/test/rows`).
 - `READY.tmpl`: the marker's text (folder, commit, staged markers, weights, route, proof rows, how to send a job, rules).
+- `wake1599.sh`: the retry_when probe of the wait (exit 0 once sulphur replied naming the note or the re-ask, or once the
+  note has been filed for 30 minutes with no reply and no re-ask is sent yet; state in `/home/smarton/fasth3/data/t1599/`).
+- `note-sulphur-2.txt`: the text of the one re-ask, ready to send.
 - All local files are written. Nothing is left to write before sulphur's answer.
 
 ## Set-up plan once (a) is answered
@@ -76,8 +79,10 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
 
 ## Exact next step
 
-1. `ttp note --status d65a4004a705ef5f`; `ttp ack-wait probe --from sulphur --hash d65a4004a705ef5f`. Re-ask once, 30 min
-   after the note was filed, only if (a) is unanswered.
+1. `tt-project/t1599/wake1599.sh` says why the run woke. At 01:38 EST the note (and the coordinator's announcing note
+   5e00ac2ee2712171) was still queued in FastH3's outbox (hourly limit). If it says the re-ask is due:
+   `ttp note --to sulphur "$(cat tt-project/t1599/note-sulphur-2.txt)"`, write the printed id to
+   `/home/smarton/fasth3/data/t1599/reask.id`, hand off waiting on `wake1599.sh` again. Only one re-ask.
 2. With (a): write `tt-project/t1599/LANE`, stage (small, build, tree, venv, check, weights), ledger entries.
 3. With (c): write `$T/ROUTE` on the box (`route=yield` or `route=broker` + `hold=<their check>`).
 4. Only in a run whose Restrictions block shows the 4386/4379 exception, in an idle window, after telling sulphur:
