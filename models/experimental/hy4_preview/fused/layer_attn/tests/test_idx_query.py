@@ -206,7 +206,9 @@ def check_query(case, streams, label):
         ref_q = frames.index_to_device(case.indexer.queries(q_resid, case.cos_hf, case.sin_hf), L.ROPE)  # [8, 32, 128]
         ref_w = case.indexer.head_weights(x)
         q_a_raw = torch.nn.functional.linear(x, case.ref.q_a_proj)
-    norm = torch.rsqrt(q_a_raw.double().pow(2).mean(dim=1) + AttentionConfig().norm_eps)
+    # the q_a norm's scalar ref_q carries: at the eps of case.ref (random_reference, the preview's configs), not the
+    # checkpoint's
+    norm = torch.rsqrt(q_a_raw.double().pow(2).mean(dim=1) + case.ref.cfg.norm_eps)
     present = sorted(topo.chip(c) for c in topo.chips)
     dev_q = first["landed"].permute(1, 0, 2).contiguous()  # [token row, head, 128]
     rows_pcc = [pcc(ref_q[u, present].float(), dev_q[u, present]) for u in range(L.ROWS)]

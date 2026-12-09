@@ -89,21 +89,25 @@ def test_load_golden_checks_model_and_eps(tmp_path, interleaved):
     # a field-less file is the preview's at 1e-6
     assert H.golden_model(torch.load(plain, weights_only=False)) == (C.PREVIEW, 1e-6)
     assert H.load_golden(plain, _ck("preview"))["meta"] == {"rope_pairing": "interleaved"}
-    with pytest.raises(AssertionError, match=r"recorded on tencent/Hy4-preview at latent eps 1e-06; .* tencent/Hy4 "):
+    with pytest.raises(  # allow-pytest.raises
+        AssertionError, match=r"recorded on tencent/Hy4-preview at latent eps 1e-06; .* tencent/Hy4 "
+    ):
         H.load_golden(plain, _ck("hy4"))
 
     assert H.load_golden(hy4, _ck("hy4"))["meta"]["latent_eps"] == 1e-5
     assert H.load_golden(preview, _ck("preview"))["meta"]["model"]["name"] == C.PREVIEW
     for path, ck in ((hy4, _ck("preview")), (preview, _ck("hy4"))):  # the other family
-        with pytest.raises(AssertionError, match="HY4_HF_MODEL and HY4_GOLDEN_DIR must change together"):
+        with pytest.raises(  # allow-pytest.raises
+            AssertionError, match="HY4_HF_MODEL and HY4_GOLDEN_DIR must change together"
+        ):
             H.load_golden(path, ck)
     for path, ck in ((hy4_1e6, _ck("hy4")), (preview_1e5, _ck("preview")), (hy4, _ck("hy4", 1e-6))):  # another eps
-        with pytest.raises(AssertionError, match="latent eps"):
+        with pytest.raises(AssertionError, match="latent eps"):  # allow-pytest.raises: a host check
             H.load_golden(path, ck)
 
     # the pairing is still checked, and first
     half = _golden(tmp_path, "half.pt", model={"name": C.MODEL}, latent_eps=1e-5, rope_pairing="half_split")
-    with pytest.raises(AssertionError, match="RoPE pairing 'half_split'"):
+    with pytest.raises(AssertionError, match="RoPE pairing 'half_split'"):  # allow-pytest.raises: a host check
         H.load_golden(half, _ck("hy4"))
 
 
@@ -115,13 +119,13 @@ def test_load_golden_default_is_the_process(tmp_path, interleaved, monkeypatch):
     assert H.process_model() == (C.PREVIEW, 1e-6)
     H.load_golden(_golden(tmp_path, "fieldless.pt"))
     H.load_golden(_golden(tmp_path, "preview.pt", model={"name": C.PREVIEW}, latent_eps=1e-6))
-    with pytest.raises(AssertionError, match="tencent/Hy4 at latent eps 1e-05"):
+    with pytest.raises(AssertionError, match="tencent/Hy4 at latent eps 1e-05"):  # allow-pytest.raises: a host check
         H.load_golden(_golden(tmp_path, "hy4.pt", model={"name": C.MODEL}, latent_eps=1e-5))
 
     root = tmp_path / "goldens"
     root.mkdir()
     _golden(root, "hy4_decode_L1_P2_T1_bfloat16_000000000000.pt", model={"name": C.MODEL}, latent_eps=1e-5)
-    with pytest.raises(AssertionError, match="tencent/Hy4 at latent eps"):
+    with pytest.raises(AssertionError, match="tencent/Hy4 at latent eps"):  # allow-pytest.raises: a host check
         H.find_decode_golden(1, 2, root=root)
     _golden(root, "hy4_prefill_L1_S2_bfloat16_000000000000.pt")
     assert H.find_golden(1, 2, root=root)["meta"]["file"].endswith("hy4_prefill_L1_S2_bfloat16_000000000000.pt")
@@ -140,10 +144,10 @@ def test_load_golden_real_process(tmp_path, interleaved, monkeypatch, family):
     H.load_golden(own)
     other = "preview" if family == "hy4" else "hy4"
     foreign = _golden(tmp_path, "foreign.pt", model={"name": C.FAMILIES[other]}, latent_eps=_ck(other).latent_eps)
-    with pytest.raises(AssertionError, match="must change together"):
+    with pytest.raises(AssertionError, match="must change together"):  # allow-pytest.raises: a host check
         H.load_golden(foreign)
     if family == "hy4":
-        with pytest.raises(AssertionError, match="tencent/Hy4-preview at latent eps 1e-06"):
+        with pytest.raises(AssertionError, match="tencent/Hy4-preview at latent eps 1e-06"):  # allow-pytest.raises
             H.load_golden(_golden(tmp_path, "fieldless.pt"))
     else:
         H.load_golden(_golden(tmp_path, "fieldless.pt"))
@@ -158,7 +162,9 @@ def test_run_checkpoint_latent_eps_override(tmp_path, interleaved):
     assert other.latent_eps == 1e-6 and other.name == hy4.name and other.stamp() == hy4.stamp()
     golden = _golden(tmp_path, "eps1e-6.pt", model=other.stamp(), latent_eps=other.latent_eps)
     H.load_golden(golden, other)
-    with pytest.raises(AssertionError, match="latent eps 1e-06; this process runs tencent/Hy4 at 1e-05"):
+    with pytest.raises(  # allow-pytest.raises
+        AssertionError, match="latent eps 1e-06; this process runs tencent/Hy4 at 1e-05"
+    ):
         H.load_golden(golden, hy4)
 
 
@@ -190,9 +196,13 @@ def _module(name: str, calls_by_name: bool = True, with_function: bool = True):
 
 
 def test_pairing_patch_refuses_a_module_without_the_function(rotary_state):
-    with pytest.raises(AssertionError, match="has no apply_rotary_pos_emb: the RoPE pairing patch would do nothing"):
+    with pytest.raises(  # allow-pytest.raises
+        AssertionError, match="has no apply_rotary_pos_emb: the RoPE pairing patch would do nothing"
+    ):
         H.set_hf_rope_pairing("interleaved", module=_module("fake_no_fn", with_function=False))
-    with pytest.raises(AssertionError, match="HYV4Attention.forward does not call apply_rotary_pos_emb by name"):
+    with pytest.raises(  # allow-pytest.raises
+        AssertionError, match="HYV4Attention.forward does not call apply_rotary_pos_emb by name"
+    ):
         H.set_hf_rope_pairing("interleaved", module=_module("fake_other_name", calls_by_name=False))
     assert H._HF_ROTARY == {}, "a refused module must leave the patch state untouched"
 
@@ -206,7 +216,7 @@ def test_pairing_patch_installs_and_restores(rotary_state):
     assert module.apply_rotary_pos_emb.rotation is H._apply_rotary_pos_emb_interleaved
     assert H.set_hf_rope_pairing("half_split", module=module) == "half_split"
     assert module.apply_rotary_pos_emb is original
-    with pytest.raises(AssertionError, match="only the interleaved one"):
+    with pytest.raises(AssertionError, match="only the interleaved one"):  # allow-pytest.raises: a host check
         H.set_hf_rope_pairing("half_split", fp32=True, module=module)
 
 
@@ -235,17 +245,19 @@ def test_pairing_patch_must_be_called_in_the_forward(rotary_state):
     for rotations in (0, 1):
         silent = _Model(module, layers=2, rotations=rotations)
         H._watch_rope(silent, module)
-        with pytest.raises(AssertionError, match=f"was called {rotations} times in a forward of 2 layers"):
+        with pytest.raises(  # allow-pytest.raises
+            AssertionError, match=f"was called {rotations} times in a forward of 2 layers"
+        ):
             silent(x)
     # a second load of the same pairing and precision installs a new wrapper of the same rotation: accepted
     H.set_hf_rope_pairing("interleaved", module=module)
     torch.testing.assert_close(good(x), x)
     # the patch is process-wide: a later swap is refused at the next forward of a model loaded before it
     H.set_hf_rope_pairing("interleaved", fp32=True, module=module)
-    with pytest.raises(AssertionError, match="changed since this model was loaded"):
+    with pytest.raises(AssertionError, match="changed since this model was loaded"):  # allow-pytest.raises
         good(x)
     H.set_hf_rope_pairing("half_split", module=module)
-    with pytest.raises(AssertionError, match="changed since this model was loaded"):
+    with pytest.raises(AssertionError, match="changed since this model was loaded"):  # allow-pytest.raises
         good(x)
 
 
@@ -258,13 +270,13 @@ def test_hf_rope_patched_restores(rotary_state):
         assert pairing == "interleaved"
         assert module.apply_rotary_pos_emb.rotation is H._apply_rotary_pos_emb_interleaved
     assert module.apply_rotary_pos_emb is original
-    with pytest.raises(RuntimeError, match="inside"):
+    with pytest.raises(RuntimeError, match="inside"):  # allow-pytest.raises: a host check
         with H.hf_rope_patched(module, "interleaved", fp32=True):
             raise RuntimeError("inside")
     assert module.apply_rotary_pos_emb is original
     refused = _module("fake_hy_v4_ctx_other", calls_by_name=False)
     before = refused.apply_rotary_pos_emb
-    with pytest.raises(AssertionError, match="does not call apply_rotary_pos_emb by name"):
+    with pytest.raises(AssertionError, match="does not call apply_rotary_pos_emb by name"):  # allow-pytest.raises
         with H.hf_rope_patched(refused, "interleaved"):
             pass
     assert refused.apply_rotary_pos_emb is before
@@ -302,7 +314,7 @@ class _NormStoresButIgnores(_NormReadsEps):
 def test_eps_patch_refuses_a_norm_that_does_not_read_it():
     H._check_eps_site(_NormReadsVarianceEpsilon())
     for norm in (_NormReadsEps(), _NormStoresButIgnores()):
-        with pytest.raises(AssertionError, match="the latent eps patch would do nothing"):
+        with pytest.raises(AssertionError, match="the latent eps patch would do nothing"):  # allow-pytest.raises
             H._check_eps_site(norm)
 
 
@@ -318,12 +330,14 @@ def test_measurement_target(tmp_path, monkeypatch):
     assert H.measurement_target(golden_dir / name, own, own) == golden_dir / name
     out = H.measurement_target(other / name, measured, own)
     assert out == other / "hy4_decode_L6_P31_T32_bfloat16_2fa5f8fd8b14_latent_eps1e-06.pt"
-    with pytest.raises(AssertionError, match=r"may not go into the golden directory .*HY4_GOLDEN_DIR"):
+    with pytest.raises(  # allow-pytest.raises
+        AssertionError, match=r"may not go into the golden directory .*HY4_GOLDEN_DIR"
+    ):
         H.measurement_target(golden_dir / name, measured, own)
     elsewhere = tmp_path / "goldens_by_hand"
     elsewhere.mkdir()
     (elsewhere / name).write_bytes(b"")  # an ordinary golden there
-    with pytest.raises(AssertionError, match="holds goldens at the checkpoint's own eps"):
+    with pytest.raises(AssertionError, match="holds goldens at the checkpoint's own eps"):  # allow-pytest.raises
         H.measurement_target(elsewhere / name, measured, own)
     other.mkdir()
     out.write_bytes(b"")  # measurements beside measurements are fine
@@ -499,7 +513,7 @@ def test_set_eps_refuses_a_norm_without_the_attribute():
     M = _hy_v4()
     model = _tiny_model(M)
     model.layers[1].self_attn.kv_a_layernorm = _NormReadsEps()
-    with pytest.raises(AssertionError, match="the latent eps patch would do nothing"):
+    with pytest.raises(AssertionError, match="the latent eps patch would do nothing"):  # allow-pytest.raises
         H._set_eps(model, _ck("hy4"))
 
 
@@ -514,7 +528,7 @@ def test_set_eps(monkeypatch):
         assert layer.self_attn.kv_a_layernorm.variance_epsilon == 1e-5
     H._set_eps(model, _ck("preview"))
     assert {layer.self_attn.kv_a_layernorm.variance_epsilon for layer in model.layers} == {1e-6}
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError):  # allow-pytest.raises: a host check
         H._set_eps(_tiny_model(M, rms_norm_eps=1e-6), _ck("hy4"))  # its layer norms are not the checkpoint's
 
 
@@ -556,7 +570,9 @@ def test_hf_config_checks_the_layer_lists(monkeypatch):
         pytest.skip(f"{DIRS['hy4']} is not on this host")
     ck = C.checkpoint(DIRS["hy4"])
     monkeypatch.setattr(H, "_hf_layer_types", lambda values: list(reversed(list(values))))
-    with pytest.raises(AssertionError, match="HF's config holds .* the checkpoint's text config"):
+    with pytest.raises(  # allow-pytest.raises
+        AssertionError, match="HF's config holds .* the checkpoint's text config"
+    ):
         H.hf_config(ck)
 
 
@@ -603,7 +619,9 @@ def test_load_truncated_model_wiring(real):
     assert H._HF_ROTARY["calls"] - calls == 2  # layer 0's attention and its (full) indexer
     # the watch is on: another rotation installed after the load refuses the next forward; the same one does not
     H.set_hf_rope_pairing("interleaved", fp32=not hy4, module=M)
-    with pytest.raises(AssertionError, match="changed since this model was loaded"), torch.no_grad():
+    with pytest.raises(  # allow-pytest.raises
+        AssertionError, match="changed since this model was loaded"
+    ), torch.no_grad():
         model(input_ids=_TOKENS, use_cache=False)
     H.set_hf_rope_pairing("interleaved", fp32=hy4, module=M)
     with torch.no_grad():
@@ -619,7 +637,9 @@ def test_load_truncated_model_wiring(real):
     if hy4:
         assert recorder["summary"].endswith("patched to v5.24.0 hy_v4_vl in the pairing (fp32) and the latent eps")
         assert {"rope_parameters.mrope_section", "qk_norm"} <= set(recorder["config_dropped"])
-        with pytest.raises(AssertionError, match="rotates adjacent pairs: pairing 'half_split' refused"):
+        with pytest.raises(  # allow-pytest.raises
+            AssertionError, match="rotates adjacent pairs: pairing 'half_split' refused"
+        ):
             H.load_truncated_model(DIRS["hy4"], 1, pairing="half_split")
     else:
         assert recorder["summary"].endswith("hy_v4, RoPE patched to adjacent pairs (model-dtype rotation)")
@@ -640,7 +660,7 @@ def test_record_golden_at_one_layer(real, tmp_path):
     assert meta["index_key_eps"] == ck.index_key_eps and meta["rope_pairing"] == "interleaved"
     assert meta["recorder"]["patches"]["latent_eps"] == ck.latent_eps
     other = "preview" if ck.family == "hy4" else "hy4"
-    with pytest.raises(AssertionError, match="must change together"):
+    with pytest.raises(AssertionError, match="must change together"):  # allow-pytest.raises: a host check
         H.load_golden(file, _ck(other))
 
     rank = 512
@@ -659,9 +679,9 @@ def test_recorder_refuses_vision_tokens(real, tmp_path, monkeypatch):
     """Both recorders refuse a prompt with one of tencent/Hy4's vision tokens before loading anything."""
     _, ck = real
     ids = torch.tensor([120000, 11, 22, ck.vision_token_ids[0], 33])
-    with pytest.raises(ValueError, match="is a vision token of tencent/Hy4"):
+    with pytest.raises(ValueError, match="is a vision token of tencent/Hy4"):  # allow-pytest.raises: a host check
         H.record_decode_golden(ids, 1, 1, DIRS["hy4"], root=tmp_path)
     monkeypatch.setattr(H, "tokenize", lambda prompt, path=None, seq_len=None: ids)
-    with pytest.raises(ValueError, match="is a vision token of tencent/Hy4"):
+    with pytest.raises(ValueError, match="is a vision token of tencent/Hy4"):  # allow-pytest.raises: a host check
         H.record_golden("x", 1, None, DIRS["hy4"], root=tmp_path)
     assert not list(tmp_path.iterdir())

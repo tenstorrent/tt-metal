@@ -20,9 +20,10 @@ os.environ.setdefault(
 )
 from models.experimental.hy4_preview.fused.ihc_site.op import golden_pre
 from models.experimental.hy4_preview.reference import hf_harness
-from models.experimental.hy4_preview.reference.attention import AttentionConfig, rms_norm, rope_cos_sin
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+from models.experimental.hy4_preview.reference.attention import configs, rms_norm, rope_cos_sin
 from models.experimental.hy4_preview.reference.ihc import IHCConfig, ihc_expand
-from models.experimental.hy4_preview.reference.indexer import Hy4Indexer, IndexerConfig
+from models.experimental.hy4_preview.reference.indexer import Hy4Indexer
 from models.experimental.hy4_preview.tests.common import hy4_tensors
 
 K, LAYER, CHUNK = 2048, 0, 4096
@@ -36,11 +37,11 @@ gamma, q_a, q_norm = hy4_tensors(
 )
 names = ["wq_b.weight", "wk.weight", "k_norm.weight", "k_norm.bias", "weights_proj.weight"]
 idx = (
-    Hy4Indexer(IndexerConfig())
+    Hy4Indexer(configs(checkpoint_or_none()).indexer)
     .eval()
     .load_weights(dict(zip(names, hy4_tensors([P + "self_attn.indexer." + n for n in names]))))
 )
-icfg, acfg = IHCConfig(dim=embed.shape[1]), AttentionConfig()
+icfg, acfg = IHCConfig(dim=embed.shape[1]), configs(checkpoint_or_none()).attention
 # the layer's attention (reference/attention_decode.py), for what the picks that differ do to the sublayer's output F
 from models.experimental.hy4_preview.reference.attention import Hy4Attention
 from models.experimental.hy4_preview.reference.attention_decode import Hy4AttentionDecode

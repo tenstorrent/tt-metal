@@ -1031,12 +1031,16 @@ def test_mtp_adoption(tmp_path, use, world, expect_error):
     # --verify --source of the layer is fused/mtp's (under the layer's names); convert.py refuses layer 78 for it
     assert MW.main(["--out", str(out), "--verify-source"]) == 0
     for flags in (["--verify", "--source"], ["--adopt-model"]):
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit):  # allow-pytest.raises: a host check
             convert.main(["--layers", str(MTP_LAYER), "--split", "tp8g4", "--out", str(out)] + flags)
     shared = _copy(world.mtp_shared, tmp_path / "mtp_shared")
     status, message = PMS.adopt(str(shared))
     assert status == "adopted", message
     prepare.check_shared_stamp(shared, MTP_LAYER, "tp8g4", kinds=("gate_up", "down"), model=record)
+    # fused/model decode_model.py loads these files through moe/shared.py own_stream with model=MW.model_record(): on
+    # the preview that is the identity own_stream's default ("backbone") asks for, so the record check is the same
+    assert prepare.model_identity(record) == prepare.model_identity("backbone")
+    prepare.check_shared_stamp(shared, MTP_LAYER, "tp8g4", kinds=("gate_up", "down"))
     assert (shared / f"layer{MTP_LAYER}" / "tp8g4" / "files.shared.json").is_file()
     assert PMS.main([str(shared), "--verify-source"]) == 0
     # an entry that differs: found by --verify-source (its checksum recorded again, as for files converted wrong)

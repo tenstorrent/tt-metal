@@ -47,8 +47,9 @@ from models.experimental.hy4_preview.fused.projections import prepare as PP
 from models.experimental.hy4_preview.fused.sparse_mla import layout as SL
 from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
 from models.experimental.hy4_preview.reference import hf_harness
-from models.experimental.hy4_preview.reference.attention import AttentionConfig, rope_cos_sin, rope_pairing
-from models.experimental.hy4_preview.reference.indexer import Hy4Indexer, IndexerConfig, compare_selection
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+from models.experimental.hy4_preview.reference.attention import configs, rope_cos_sin, rope_pairing
+from models.experimental.hy4_preview.reference.indexer import Hy4Indexer, compare_selection
 from models.experimental.hy4_preview.tests.common import pcc
 from models.experimental.hy4_preview.tt import frames
 
@@ -88,7 +89,7 @@ class GoldenCase:
         self.contexts = [p + 1 for p in self.positions]
         attention, gamma, indexer = PP.checkpoint_layer(layer)
         self.lw = L.layer_weights(attention, None, indexer)
-        self.indexer = Hy4Indexer(IndexerConfig()).eval().load_weights(indexer)
+        self.indexer = Hy4Indexer(configs(checkpoint_or_none()).indexer).eval().load_weights(indexer)
         self.keys_ref = cache["index_key"].float()  # [S, 128], HF frame
         S = self.keys_ref.shape[0]
         assert S > max(self.positions)
@@ -98,7 +99,7 @@ class GoldenCase:
         )
         a.set_site([site_params(layer)], 0, gamma)
         a.set_weights(self.lw)
-        acfg = AttentionConfig()
+        acfg = configs(checkpoint_or_none()).attention
         # the latent store: the golden's cache rows, the own position's zero
         self.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=LAT_ROWS, num_layers=1)
         held = frames.tail_to_device(cache["latent"].float(), acfg.qk_rope_head_dim)  # [S, 576], the cache's frame

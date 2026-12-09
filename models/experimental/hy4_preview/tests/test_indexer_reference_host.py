@@ -21,6 +21,8 @@ import inspect
 import pytest
 import torch
 
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+from models.experimental.hy4_preview.reference import hf_harness
 from models.experimental.hy4_preview.reference.attention import causal_mask, rope_cos_sin
 from models.experimental.hy4_preview.reference.indexer import (
     Hy4Indexer,
@@ -38,6 +40,26 @@ from models.experimental.hy4_preview.tt.kv_layout import BlockCyclicLayout
 
 hy_v4 = pytest.importorskip("transformers.models.hy_v4.modeling_hy_v4")
 from transformers.models.hy_v4.configuration_hy_v4 import HYV4Config  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def hf_rope_pairing():
+    """HF's hy_v4 rotating in the process's pairing (HY4_ROPE_PAIRING), as the reference does (as in
+    test_decoder_reference_host.py): the HF modules here are built directly, not through load_truncated_model, and
+    the file runs with --noconftest, so nothing else patches the module; under "interleaved" HF's own half-split
+    rotation would be compared with the reference's adjacent pairs. In the arithmetic the recorder runs for the
+    process's checkpoint (load_truncated_model): tencent/Hy4 rotates in fp32 and rounds once, the preview (and a
+    process without a checkpoint) in the model dtype. The module's function is put back after each test."""
+    with hf_harness.hf_rope_patched(hy_v4, fp32=_hy4_rotation()):
+        yield
+
+
+def _hy4_rotation() -> bool:
+    """Whether the process's checkpoint is tencent/Hy4, whose HF rotation the recorder runs in fp32
+    (hf_harness.load_truncated_model)."""
+    ck = checkpoint_or_none()
+    return ck is not None and ck.family == "hy4"
+
 
 SMALL = IndexerConfig(hidden_size=96, q_lora_rank=48, num_heads=4, head_dim=32, qk_rope_head_dim=8, topk=16)
 # The real top-k and head count on narrow projections, so a prompt longer than 2048 stays cheap.
@@ -136,7 +158,10 @@ def test_indexer_matches_hf(config, seq_len, mask_kind):
         picks, keys = ref(x, q_resid, cos, sin, mask)
         scores = ref.scores(ref.queries(q_resid, cos, sin), ref.head_weights(x), keys)
 
-    assert torch.equal(cos, position_embeddings[0][0]) and torch.equal(sin, position_embeddings[1][0])
+    # HF hands its table as cat(freqs, freqs) whatever the pairing (the interleaved patch takes the first half): the
+    # reference's table in that layout holds the same frequencies
+    half_cos, half_sin = rope_cos_sin(positions, cfg, "half_split")
+    assert torch.equal(half_cos, position_embeddings[0][0]) and torch.equal(half_sin, position_embeddings[1][0])
     # the head weights carry HF's two scales (a positive factor does not move the selection, so the
     # selected sets below would not notice a wrong one)
     with torch.no_grad():
@@ -288,7 +313,8 @@ def test_decode_and_reuse_match_hf_model(prefill_len):
             first = 0 if call == 0 else prefill_len + call - 1
             positions = torch.arange(first, first + x.shape[0])
             cos, sin = rope_cos_sin(positions, cfg)
-            assert torch.equal(cos, hf_cos[0]) and torch.equal(sin, hf_sin[0])
+            half_cos, half_sin = rope_cos_sin(positions, cfg, "half_split")  # HF's table layout (as above)
+            assert torch.equal(half_cos, hf_cos[0]) and torch.equal(half_sin, hf_sin[0])
             with torch.no_grad():
                 picks, cached = ref(x, q_resid, cos, sin, mask, cached_keys=cached)
             num_keys = first + x.shape[0]

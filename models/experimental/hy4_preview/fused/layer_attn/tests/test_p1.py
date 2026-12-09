@@ -193,10 +193,10 @@ def check_p1(case, streams, label):
                 failed.append(f"chip {coord}: lane sums of chip {other} differ")
         # query: against exact arithmetic for what the chip holds
         lanes_sum = v["lanes_all"].double().sum(dim=0).float()
-        q_ref, _ = L.query_golden(v["q_a_all"], lanes_sum, case.cos, case.sin, ws)
+        q_ref, _ = L.query_golden(v["q_a_all"], lanes_sum, case.cos, case.sin, ws, eps=a.latent_eps)
         if note("query vs stored weights", q_ref, v["q_lat"]) < 0.999:
             failed.append(f"chip {coord} query")
-        q_true, _ = L.query_golden(v["q_a_all"], lanes_sum, case.cos, case.sin, w)
+        q_true, _ = L.query_golden(v["q_a_all"], lanes_sum, case.cos, case.sin, w, eps=a.latent_eps)
         note("query vs the reference weights", q_true, v["q_lat"])
         # X3: the head group's landing on this chip
         for other in topo.chips:

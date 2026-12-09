@@ -50,7 +50,8 @@ from loguru import logger
 
 import ttnn
 from models.experimental.hy4_preview.reference import hf_harness
-from models.experimental.hy4_preview.reference.attention import AttentionConfig, rms_norm
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+from models.experimental.hy4_preview.reference.attention import AttentionConfig, configs, rms_norm
 from models.experimental.hy4_preview.reference.decoder import (
     LAYER_PARAMETERS,
     STAGES,
@@ -585,7 +586,7 @@ def test_layer_sc1_checkpoint(mesh_device, layer, dtype):
     golden = hf_harness.find_golden()
     if golden is None:
         pytest.skip(f"no golden under {hf_harness.GOLDEN_ROOT}: record one with reference/hf_harness.py")
-    cfg = HY4
+    cfg = configs(checkpoint_or_none()).decoder  # the checkpoint's weights
     weight_dtype = DTYPES[dtype][0]
     dense = cfg.is_dense(layer)
     hf = golden["layers"][layer]

@@ -747,7 +747,8 @@ class DecodeModel:
 
             assert self.mlp_split == MS.SPLIT, (self.mlp_split, MS.SPLIT)
             root = self.mtp_streams or os.environ.get(MW.SHARED_STREAMS_ENV, MW.DEFAULT_SHARED_STREAMS)
-            streams = [MS.own_stream(self.mesh, MW.MTP_LAYER, kind, root=root) for kind in MS.KINDS]
+            record = MW.model_record()  # the MTP layer's record, as the present order's load_experts asks for it
+            streams = [MS.own_stream(self.mesh, MW.MTP_LAYER, kind, root=root, model=record) for kind in MS.KINDS]
         logger.info(
             f"HY4_MF DecodeModel: weight sources: the MTP layer's experts ({self.expert_order} order) from {root}; its "
             f"attention, router and norm weights converted from the checkpoint {os.environ.get('HY4_HF_MODEL')}"

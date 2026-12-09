@@ -99,6 +99,12 @@ def buffers(desc, mesh_shape):
 @pytest.mark.timeout(0)
 def test_draft_ring(monkeypatch):
     assert is_mock(), "mock only: HY4_MOCK=1"
+    if FORM == "draft":  # the MTP form: only a checkpoint with the MTP layer has it
+        from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+
+        ck = checkpoint_or_none()
+        if ck is not None and "mtp" not in ck.forms:
+            pytest.skip(f"{ck.name} has no MTP layer")
     extra = DM.ring_worker_l1(FORM in ("draft", "dfly2", "dfly2s"))
     ring = DEFAULT_RING + (RL.DEFAULT_WORKER_L1 - extra)
     cache = RL.Cache()

@@ -29,8 +29,15 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.experimental.hy4_preview.reference.attention import AttentionConfig, Hy4Attention, rms_norm, rope_cos_sin
-from models.experimental.hy4_preview.reference.indexer import Hy4Indexer, IndexerConfig
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+from models.experimental.hy4_preview.reference.attention import (
+    AttentionConfig,
+    Hy4Attention,
+    configs,
+    rms_norm,
+    rope_cos_sin,
+)
+from models.experimental.hy4_preview.reference.indexer import Hy4Indexer
 from models.experimental.hy4_preview.tests.common import (
     GALAXY_DEVICE_PARAMS,
     GALAXY_MESH,
@@ -589,8 +596,8 @@ def test_bfp8_cost_on_checkpoint_latents(mesh_device):
     layers below it."""
     length = 2000
     caches = {dtype: _cache(mesh_device, dtype, max_users=1, max_context=ROUND, layers=(0,)) for dtype in DTYPES}
-    ref = Hy4Attention(HY4).eval()
-    indexer = Hy4Indexer(IndexerConfig()).eval()
+    ref = Hy4Attention(configs(checkpoint_or_none()).attention).eval()  # the checkpoint's weights below
+    indexer = Hy4Indexer(configs(checkpoint_or_none()).indexer).eval()
     rope = HY4.qk_rope_head_dim
 
     def stored(kind, rows, label):

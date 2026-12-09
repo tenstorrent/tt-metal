@@ -25,6 +25,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+from models.experimental.hy4_preview.reference import hf_harness
 from models.experimental.hy4_preview.reference.attention import AttentionConfig, Hy4Attention, causal_mask, rope_cos_sin
 from models.experimental.hy4_preview.tt.kv_cache import (
     HY4_INDEXER_LAYERS,
@@ -42,6 +44,30 @@ from models.experimental.hy4_preview.tt.kv_layout import BlockCyclicLayout
 
 LAYOUTS = [BlockCyclicLayout(), BlockCyclicLayout(8, 128), BlockCyclicLayout(4, 32), BlockCyclicLayout(1, 128)]
 layouts = pytest.mark.parametrize("layout", LAYOUTS, ids=lambda layout: f"{layout.num_chips}x{layout.block}")
+
+
+@pytest.fixture(autouse=True)
+def hf_rope_pairing():
+    """HF's hy_v4 rotating in the process's pairing (HY4_ROPE_PAIRING), as the reference does (as in
+    test_decoder_reference_host.py): test_cache_entries_are_what_hf_caches builds HYV4Attention directly, and the file
+    runs with --noconftest in the recorder's environment, so nothing else patches the module. Without hy_v4 (the rest
+    of the file needs no transformers) there is nothing to patch. In the arithmetic the recorder runs for the
+    process's checkpoint (load_truncated_model): tencent/Hy4 rotates in fp32 and rounds once, the preview (and a process
+    without a checkpoint) in the model dtype. The module's function is put back after each test."""
+    try:
+        from transformers.models.hy_v4 import modeling_hy_v4
+    except ImportError:
+        yield
+        return
+    with hf_harness.hf_rope_patched(modeling_hy_v4, fp32=_hy4_rotation()):
+        yield
+
+
+def _hy4_rotation() -> bool:
+    """Whether the process's checkpoint is tencent/Hy4, whose HF rotation the recorder runs in fp32
+    (hf_harness.load_truncated_model)."""
+    ck = checkpoint_or_none()
+    return ck is not None and ck.family == "hy4"
 
 
 # ---------------------------------------------------------------------------------------------

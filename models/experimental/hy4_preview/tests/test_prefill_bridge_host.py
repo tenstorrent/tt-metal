@@ -24,9 +24,10 @@ import pytest
 import torch
 
 from models.experimental.hy4_preview.reference import hf_harness
-from models.experimental.hy4_preview.reference.attention import AttentionConfig, Hy4Attention
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+from models.experimental.hy4_preview.reference.attention import Hy4Attention, configs
 from models.experimental.hy4_preview.reference.attention_decode import DecodeCache, Hy4AttentionDecode
-from models.experimental.hy4_preview.reference.indexer import Hy4Indexer, IndexerConfig, full_layers
+from models.experimental.hy4_preview.reference.indexer import Hy4Indexer, full_layers
 from models.experimental.hy4_preview.tt import frames
 from models.experimental.hy4_preview.tt.kv_cache import HY4_INDEXER_LAYERS
 from models.experimental.hy4_preview.tt.kv_layout import BlockCyclicLayout
@@ -253,7 +254,7 @@ def _reference(layer, full):
         f"model.layers.{layer}.self_attn.{n}" + ("" if n == "learnable_sink_param" else ".weight")
         for n in Hy4Attention.PARAMETER_NAMES
     ]
-    attention = Hy4Attention(AttentionConfig()).eval()
+    attention = Hy4Attention(configs(checkpoint_or_none()).attention).eval()
     with torch.no_grad():
         for name, value in zip(Hy4Attention.PARAMETER_NAMES, hf_harness.checkpoint_tensors(names)):
             getattr(attention, name).copy_(value.reshape(getattr(attention, name).shape))
@@ -261,7 +262,7 @@ def _reference(layer, full):
     if full:
         keys = list(Hy4Indexer.CHECKPOINT_NAMES.values())
         tensors = hf_harness.checkpoint_tensors([f"model.layers.{layer}.self_attn.indexer.{k}" for k in keys])
-        indexer = Hy4Indexer(IndexerConfig()).eval().load_weights(dict(zip(keys, tensors)))
+        indexer = Hy4Indexer(configs(checkpoint_or_none()).indexer).eval().load_weights(dict(zip(keys, tensors)))
     return Hy4AttentionDecode(attention, indexer)
 
 

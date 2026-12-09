@@ -17,8 +17,9 @@ os.environ.setdefault(
     "tt_metal/third_party/umd/tests/cluster_descriptor_examples/blackhole_galaxy.yaml",
 )
 from models.experimental.hy4_preview.reference import hf_harness
-from models.experimental.hy4_preview.reference.attention import AttentionConfig, rope_cos_sin
-from models.experimental.hy4_preview.reference.indexer import Hy4Indexer, IndexerConfig
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+from models.experimental.hy4_preview.reference.attention import AttentionConfig, configs, rope_cos_sin
+from models.experimental.hy4_preview.reference.indexer import Hy4Indexer
 from models.experimental.hy4_preview.tests.common import hy4_tensors
 
 near = lambda t: t.bfloat16().float()
@@ -62,7 +63,7 @@ total = {k: [] for k in KEYS}
 crowd = []
 for layer in layers:
     idx = (
-        Hy4Indexer(IndexerConfig())
+        Hy4Indexer(configs(checkpoint_or_none()).indexer)
         .eval()
         .load_weights(dict(zip(names, hy4_tensors([f"model.layers.{layer}.self_attn.indexer.{n}" for n in names]))))
     )

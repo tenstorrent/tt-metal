@@ -45,7 +45,8 @@ from models.experimental.hy4_preview.fused.projections import prepare as PP
 from models.experimental.hy4_preview.fused.sparse_mla import layout as SL
 from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
 from models.experimental.hy4_preview.reference import hf_harness
-from models.experimental.hy4_preview.reference.attention import AttentionConfig, rope_cos_sin, rope_pairing
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+from models.experimental.hy4_preview.reference.attention import configs, rope_cos_sin, rope_pairing
 from models.experimental.hy4_preview.reference.ihc import IHCConfig, IHCHead
 from models.experimental.hy4_preview.reference.lm_head import Hy4LMHead, LMHeadConfig
 from models.experimental.hy4_preview.tests.common import hy4_tensors, pcc
@@ -177,7 +178,7 @@ class Chain:
         # (the golden's topk_indices: computed on the full-indexer layers, repeated on the shared layers behind them)
         self.picked = any(sum(layer["dsa_dropped_rows"]) for g_ in all_goldens for layer in g_["layers"])
         self.sels = []
-        self.acfg = AttentionConfig()
+        self.acfg = configs(checkpoint_or_none()).attention
         if (
             LATENT_SCALE is not None
         ):  # AttnLayer(latent_scale=): one scalar on the stored rows' latent part, in the weights
