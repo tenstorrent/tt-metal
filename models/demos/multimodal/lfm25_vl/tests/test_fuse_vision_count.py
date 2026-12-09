@@ -13,11 +13,11 @@ import torch
 
 _COMMON_STUBS = [
     "ttnn",
-    "models.tt_transformers",
-    "models.tt_transformers.tt",
-    "models.tt_transformers.tt.model",
-    "models.tt_transformers.tt.generator",
-    "models.tt_transformers.tt.common",
+    "models.ttt_compat",
+    "models.ttt_compat.tt",
+    "models.ttt_compat.tt.model",
+    "models.ttt_compat.tt.generator",
+    "models.ttt_compat.tt.common",
 ]
 
 _MODELS = {
@@ -43,8 +43,9 @@ def e2e_cls(request):
     with mock.patch.dict("sys.modules"):
         for name in _COMMON_STUBS + extra_stubs:
             sys.modules[name] = mock.MagicMock()
-        sys.modules["models.tt_transformers.tt.model"].Transformer = type("Transformer", (), {})
-        sys.modules["models.tt_transformers.tt.generator"].Generator = type("Generator", (), {})
+        sys.modules["models.ttt_compat.tt.model"].Transformer = type("Transformer", (), {})
+        sys.modules["models.ttt_compat.tt.generator"].Generator = type("Generator", (), {})
+        sys.modules["models.ttt_compat.tt"].model = sys.modules["models.ttt_compat.tt.model"]
         sys.modules.pop(module_name, None)
         module = importlib.import_module(module_name)
         for obj in vars(module).values():

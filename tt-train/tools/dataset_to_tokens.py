@@ -5,7 +5,7 @@
 """
 Tokenizes a UTF-8 text corpus with a Hugging Face fast tokenizer into a flat uint32 token
 stream, framed with the tokenizer's BOS/EOS special tokens, and writes it as YAML
-(`tokens`, `tokenizer_vocab_size`, `data_length`) for the C++ examples/nano_gpt and the Python examples/train.
+(`tokens`, `tokenizer_vocab_size`, `data_length`) for the Python examples/train.
 Pre-tokenizing here avoids long start-up times for those examples.
 """
 
