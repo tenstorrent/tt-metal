@@ -440,12 +440,22 @@ class QsaPrefill:
         """History rows read back for the chunk's attention: through the last chunk row, rounded to the SDPA chunk (capped at the pool slot)."""
         return min(_ceil(p0 + t, self.sdpa_chunk), self.s.ctx)
 
+    def _check_rm(self):
+        """P1 audit R2 C1: the prefill's row map and the decode chain's pool layout must agree.  A paged chain (``s.rm.paged``) with ``rm`` unset (``LayerPF`` built without ``rowmaps``) would take the static branch and
+        ``slice_write`` the chunk over rows [p0, p0 + t) of the flat pool = the park / zero / draft pages, shape-valid and silent; a static chain with a paged ``rm`` would write rows no decode round reads.
+        """
+        if (self.rm is not None) != bool(self.s.rm.paged):
+            raise RuntimeError(
+                f"QsaPrefill: the prefill row map is {'set' if self.rm is not None else 'unset'} but the chain's pool is {'paged' if self.s.rm.paged else 'the static slab'} (qp.rowmaps / qp.rm wiring)"
+            )
+
     def _write_kv(self, r, ch, user, p0, t, wd):
         """Write the ``t`` RM rows ``r`` [1,1,t,wd] of positions p0.. to the pool; returns the tensor the caller frees (the static blend replaces ``r``).
         Static slab: one ``slice_write`` at (user, p0).  Paged (``self.rm``): the owner-flag blend (when set) runs once over the whole chunk against ONE row gather of the old rows (``_gather_rows``: ids are runtime values), then one
         ``slice_write`` per 128-row page piece at the physical row (``kv_rows.PagedRows.segments``; chunks start on page boundaries, only the last piece of a prompt is partial).  A non-owner pair's chips read back the rows they
         hold and write them again.  No op's program-cache key holds a page id: the distinct programs are the piece slices (j, n) and slice_write n (both <= 128 rows) and the gather per chunk length.
         """
+        self._check_rm()
         tile, rm, mc = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, DRAM
         if self.rm is None:
             if self.write_mask is not None:
@@ -500,6 +510,7 @@ class QsaPrefill:
 
     def _read_history(self, ch, user, lk):
         """The first ``lk`` pool rows of the lane as [1,1,lk,kv_cols] RM: a slice of the slab, or (paged) a row gather of the flat pool (``ttnn.embedding``: ids = ``PagedRows.read_rows``, bf16 weights = the pool)."""
+        self._check_rm()
         if self.rm is None:
             return ttnn.slice(ch.kv, (0, user, 0, 0), (1, user + 1, lk, self.kv_cols), memory_config=DRAM)
         return self._gather_rows(ch.kv, self.rm.read_rows(user, np.arange(lk)), self.kv_cols)

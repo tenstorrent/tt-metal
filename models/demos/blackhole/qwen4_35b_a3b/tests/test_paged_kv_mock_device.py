@@ -142,6 +142,7 @@ def test_prefill_read_back_adds_no_program_for_a_repeated_chunk_on_other_pages(m
 
     def write(user, rowmap):
         qp.rm = rowmap
+        qp.s = type("S", (), {"rm": rowmap})()  # the chain's pool layout agrees with the row map (QsaPrefill._check_rm)
         r = ttnn.from_torch(
             torch.randn(1, 1, t, wd),
             dtype=ttnn.bfloat16,

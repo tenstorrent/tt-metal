@@ -273,6 +273,15 @@ class ModelOptions:
 
         if self.paged is None and paged_kv.enabled():
             self.paged = paged_kv.from_options(self)
+        if (
+            self.paged is not None
+        ):  # P1 audit R2 C3: refuse at option time, not at the first round after the multi-minute boot (the shipped lever default is level 2)
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import verdict_advance as va_mod
+
+            if va_mod.level() == 2:
+                raise ValueError(
+                    f"paged KV needs {va_mod.ENV}=0 or 1: level 2 builds the QSA lane tables on device with static user * ctx rows (no page-table path); export {va_mod.ENV}=0 (the lever default is 2)"
+                )
 
     def pack_users(self) -> int | None:
         """B when the packed all-reduce payload applies (``ar_pack``, B | 16, plain decode), else None."""

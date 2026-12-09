@@ -12,7 +12,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_prefill as qpf
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.kv_rows import PagedRows
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.kv_rows import PagedRows, StaticRows
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, PairPool, reserved_pages
 
 CTX, LANES, WD = 1024 + 128, 3, 8
@@ -55,9 +55,11 @@ def fake_ttnn(monkeypatch):
     return calls
 
 
-def prefill(rm):
+def prefill(rm, chain_rm=None):
+    """A ``QsaPrefill`` whose chain (``s.rm``) has the pool layout of ``rm`` (paged iff ``rm``) unless ``chain_rm`` says otherwise (the wiring-mismatch tests)."""
     qp = object.__new__(qpf.QsaPrefill)
     qp.rm, qp.write_mask, qp.dev, qp.kv_cols = rm, None, None, WD
+    qp.s = SimpleNamespace(rm=(rm if rm is not None else StaticRows(CTX)) if chain_rm is None else chain_rm)
     return qp
 
 
@@ -156,3 +158,21 @@ def test_static_write_is_one_slice_write_at_user_p0(fake_ttnn):
     kv = torch.zeros(1, LANES, CTX, WD, dtype=torch.bfloat16)
     prefill(None)._write_kv(rows_of(200, 1), SimpleNamespace(kv=kv), 2, 128, 200, WD)
     assert fake_ttnn == [((0, 2, 128, 0), (1, 3, 328, WD))]
+
+
+def test_prefill_row_map_must_agree_with_the_chains_pool_layout(fake_ttnn, expect_error):
+    """P1 audit R2 C1 (the one silent corruption of the call-site blind spots): a paged chain whose prefill has no row map (``LayerPF`` built without ``rowmaps``) would take the static branch and write the
+    chunk over the park / zero / draft pages of the flat pool; a paged row map on a static chain writes rows no decode round reads.  Both refuse, in the write and in the history read.
+    """
+    rm, pool_kv = paged(0, tokens=300)
+    ch = SimpleNamespace(kv=pool_kv)
+    for qp in (prefill(None, chain_rm=rm), prefill(rm, chain_rm=StaticRows(CTX))):
+        with expect_error(RuntimeError, "row map is"):
+            qp._write_kv(rows_of(200, 1), ch, 1, 0, 200, WD)
+        with expect_error(RuntimeError, "row map is"):
+            qp._read_history(ch, 1, 128)
+    assert not pool_kv.any() and not fake_ttnn  # nothing was written
+    prefill(rm)._write_kv(rows_of(200, 1), ch, 1, 0, 200, WD)  # the consistent pairs still work (both branches)
+    prefill(None)._write_kv(
+        rows_of(200, 1), SimpleNamespace(kv=torch.zeros(1, LANES, CTX, WD, dtype=torch.bfloat16)), 1, 0, 200, WD
+    )

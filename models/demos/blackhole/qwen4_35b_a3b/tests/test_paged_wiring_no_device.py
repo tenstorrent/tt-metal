@@ -22,6 +22,7 @@ from models.demos.blackhole.qwen4_35b_a3b.tests.test_kv_rows_no_device import (
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_kv as pk
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import verdict_advance as va_mod
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.host_feed import SUPPORTED, LaneTables
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import contract as ct
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, PoolFull, reserved_pages
@@ -39,6 +40,9 @@ RPU = 2
 # ------------------------------------------------------------------------------------------------------------------------ options -> PagedKV
 def opts(monkeypatch, on=True, **kw):
     monkeypatch.delenv(pk.MASK_ENV, raising=False)
+    monkeypatch.delenv(
+        va_mod.ENV, raising=False
+    )  # the lever default (2) may have leaked in from a test that called apply_lever_defaults: paging refuses it
     monkeypatch.setenv(pk.ENV, "1" if on else "0")
     base = dict(live=8, context=16000, mtp_lanes=True, mesh_chips=(0, 1, 2, 3))
     return M.ModelOptions(**{**base, **kw})
@@ -91,15 +95,37 @@ def test_pool_lanes_are_the_chains_pool_users_with_and_without_the_live_lanes_le
         (dict(mesh_chips=None), {}, "spans both QSA pairs"),
         (dict(mesh_chips=(0, 1)), {}, "spans both QSA pairs"),
         (dict(), {pk.MASK_ENV: "0"}, "owner-flag blend"),
+        (
+            dict(),
+            {va_mod.ENV: "2"},
+            "VERDICT_ADVANCE=0 or 1",
+        ),  # audit R2 C3: option time, not the first round after the boot
     ],
 )
 def test_options_refuse_what_paging_does_not_cover(monkeypatch, expect_error, kw, env, why):
+    monkeypatch.delenv(va_mod.ENV, raising=False)
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setenv(pk.ENV, "1")
     base = dict(live=8, context=16000, mtp_lanes=True, mesh_chips=(0, 1, 2, 3))
     with expect_error(ValueError, why):
         M.ModelOptions(**{**base, **kw})
+
+
+def test_verdict_advance_level_2_is_fine_when_paging_is_off(monkeypatch):
+    """The C3 refusal is paging's: the static slab keeps the shipped lever default (level 2) working."""
+    monkeypatch.delenv(pk.MASK_ENV, raising=False)
+    monkeypatch.setenv(pk.ENV, "0")
+    monkeypatch.setenv(va_mod.ENV, "2")
+    assert M.ModelOptions(live=8, context=16000, mtp_lanes=True, mesh_chips=(0, 1, 2, 3)).paged is None
+
+
+def test_verdict_advance_levels_0_and_1_build_a_paged_pool(monkeypatch):
+    monkeypatch.delenv(pk.MASK_ENV, raising=False)
+    monkeypatch.setenv(pk.ENV, "1")
+    for level in ("0", "1"):
+        monkeypatch.setenv(va_mod.ENV, level)
+        assert M.ModelOptions(live=8, context=16000, mtp_lanes=True, mesh_chips=(0, 1, 2, 3)).paged is not None
 
 
 def mixer_view(rowmaps, mask):
@@ -275,6 +301,42 @@ def test_feed_thread_tables_of_an_older_epoch_are_dropped_and_the_table_refreshe
     pg.set_live(np.zeros(4, dtype=bool))
     stale = FeedPrefetch(key=(), epoch=pg.snapshot() - 1, lanes=fut)
     assert m._paged_round_start(stale).lanes is None  # a liveness change alone also invalidates
+
+
+def test_a_paged_round_starts_with_the_paged_round_start_before_any_feed(expect_error):
+    """P1 audit R2 C1: ``round()`` must call ``_paged_round_start`` (freeze, table refresh, stale feed tables) right after the prefetch is taken and before anything is built; a paging-off round must not."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import MtpV2Model
+
+    class Stop(Exception):
+        pass
+
+    def model(paged):
+        m, seen = object.__new__(MtpV2Model), []
+        m.paged, m._pending, m.opts, m.B = paged, False, NS(users=16, context=16000), 8
+        m._take_prefetch = lambda x, d, pos: seen.append("take") or "pre"
+
+        def start(pre):
+            seen.append(("start", pre))
+            raise Stop
+
+        m._paged_round_start = start
+        return m, seen
+
+    x, d, pos = torch.zeros(8, dtype=torch.long), torch.zeros(8, dtype=torch.long), np.zeros(8, dtype=np.int64)
+    m, seen = model(object())
+    with expect_error(Stop):
+        m.round(x, d, pos)
+    assert seen == ["take", ("start", "pre")]  # the prefetch the start hook gets is the one that was taken
+    m, seen = model(
+        None
+    )  # static: the hook is never called (the round runs on into the unbuilt fake and fails somewhere unrelated)
+    try:
+        m.round(x, d, pos)
+    except Stop:
+        raise AssertionError("a paging-off round called the paged round start")
+    except Exception:  # noqa: BLE001 - incidental: the fake model has nothing the rest of the round needs
+        pass
+    assert seen == ["take"]
 
 
 # ------------------------------------------------------------------------------------------------------------------------ the adapter against the real feeds
