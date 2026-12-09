@@ -42,8 +42,10 @@ def test_fastpath_does_not_leak_a_spec(device, expect_error):
         with expect_error(ValueError, "rank 4"):  # rank gate must not be skipped after a primed call
             gen_empty_like(bad_rank)
         gen_empty_like(good)
-        with expect_error(ValueError, "device tensor"):
-            gen_empty_like(host)
+        # A host input (same spec as ``good`` apart from storage) after a primed call:
+        # a host result, never the primed device allocation (Refinement 3).
+        y = gen_empty_like(host)
+        assert y.storage_type() == ttnn.StorageType.HOST and y.spec == host.spec
         # An override on the primed input never takes the fast path.
         y = gen_empty_like(good, dtype=ttnn.float32)
         assert y.dtype == ttnn.float32 and y.shape == good.shape

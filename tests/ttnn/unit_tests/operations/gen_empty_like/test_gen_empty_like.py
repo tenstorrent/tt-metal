@@ -109,10 +109,13 @@ def test_gen_empty_like_three_live_outputs(device):
     ttnn.deallocate(x)
 
 
-def test_gen_empty_like_rejects_host_tensor(expect_error):
+def test_gen_empty_like_host_tensor_returns_host_tensor():
+    """Refinement 3: a host input with no device= returns a host tensor like it (was a refusal
+    up to Refinement 2b). Full coverage in test_gen_empty_like_host_tensor.py."""
     x = ttnn.from_torch(torch.randn(1, 1, 1, 5120, dtype=torch.bfloat16), dtype=DTYPE, layout=LAYOUT)
-    with expect_error((ValueError, RuntimeError), ""):
-        gen_empty_like(x)
+    y = gen_empty_like(x)
+    assert y.storage_type() == ttnn.StorageType.HOST
+    assert y.spec == x.spec
 
 
 def test_gen_empty_like_rejects_rank_3(device, expect_error):

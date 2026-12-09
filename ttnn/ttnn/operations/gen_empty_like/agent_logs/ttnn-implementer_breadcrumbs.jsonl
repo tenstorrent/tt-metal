@@ -1,0 +1,1 @@
+{"event":"test_run","status":"partial","unit":"118 passed","golden":"23/24, test_host_tensor_raises conflicts with refinement goal","shim":"13 passed 0 refusals","ts":"2026-12-09T20:45:17+01:00"}

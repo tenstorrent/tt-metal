@@ -101,7 +101,7 @@ Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (respons
 
 **Outcome**: the one regressed cell was golden `test_regression.py::test_rank3_raises` (read-only), which pins the Phase-0 rank-4 input contract that Refinement 2 had removed. Restored it: `validate()` raises `ValueError` for an input of rank != 4 (checked on every slow path; the last-spec fast path only ever stores rank-4 specs). Everything else from Refinement 2 is kept (signature, 9 dtypes x 2 layouts, DRAM/L1 interleaved + height/width/block sharded, overrides, host input with `device=`, topology carry-over, native error classes). Full golden suite 24/24, no hangs; unit dir 79/79; ttnn's own empty_like tests under the no-fallback shim: 11 calls, 0 refusals (all rank 4). Rank 0-3 and 5-8 inputs are now refused where `ttnn.empty_like` answers them. That parity gap is a conflict between this refinement's goal and the golden contract, and it needs a human decision on `feature_spec`/`test_regression.py`.
 
-### [ ] Refinement 3 — ttnn.empty_like on a host tensor
+### [~] Refinement 3 — ttnn.empty_like on a host tensor
 
 **Type**: bug fix
 
@@ -113,3 +113,14 @@ Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (respons
 - `test_empty_like_host_tensor` passes with the op swapped in.
 - The golden suite and the unit tests pass; no device-time case that was faster than stock becomes slower.
 - How to run ttnn's tests with the op swapped in (no native fallback): tests of the tracker's tt-metal commit are in /localdev/pmilojevic/rec13/pin/tests; run from /localdev/pmilojevic/rec13/pin with `PYTHONPATH=/localdev/pmilojevic/rec13/pin:/localdev/pmilojevic/rec13/shim13:<slot>/ttnn:<slot>:<slot>/tools G6_SHIM=1 G6_SHIM_NOFB=1 G6_SHIM_STRICT=1 G6_SHIM_OPS=empty_like G6_TESTS_OUT=<file>.jsonl python -m pytest -p g6_ttnn_tests_plugin -c /localdev/pmilojevic/rec13/pin/pytest.ini --rootdir /localdev/pmilojevic/rec13/pin <test ids>`.
+
+**Outcome**: a host input with no `device=` now returns a HOST tensor of the rebuilt spec: logical shape; dtype, layout and memory_config from the input or the override; the default tile and its padding. It is built with the `ttnn.Tensor` host constructor (no device, no program, no upload; `ttnn.allocate_tensor_on_host` needs a MeshDevice). All 9 dtypes x 2 layouts and every override are covered. `device=` with a host input still allocates on that device (compared against stock). The rank-4 gate still applies. ttnn's `test_empty_like_host_tensor` passes with the op swapped in (shim, no fallback: test_creation `-k empty_like` 13 passed / 2 skipped, 0 refusals). The unit dir is 118 passed / 2 skipped. Device time is unchanged (no program on any path).
+
+**BLOCKED ON A HUMAN, not on this board**: golden is 23/24. The read-only golden `test_regression.py::test_host_tensor_raises` pins the Phase-0 rule "a host input is refused" on exactly this call form: a rank-4 bf16 TILE host tensor with no `device=`. That contradicts this refinement's goal. Three attempts hit the same wall.
+
+No legitimate discriminator separates the two contracts:
+- The native op crashes on this form in this build, with or without a device open, so it cannot arbitrate.
+- ttnn's default device is cleared by the autouse `reset_default_device` fixture while the module device stays open, so a "device open" context cannot be detected.
+- The only remaining differences are the two tests' shapes, and keying behaviour on them would be test-gaming.
+
+Fix: update or retire `test_host_tensor_raises` (and the matching rule in the golden brief) to the stock contract "host in, host out". No follow-up refinement is filed, because an agent cannot do that edit.

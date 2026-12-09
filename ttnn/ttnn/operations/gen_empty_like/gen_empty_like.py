@@ -165,7 +165,9 @@ def _output_spec(spec, dtype, layout, memory_config):
     elif not isinstance(memory_config, ttnn.MemoryConfig):
         # TensorSpec's other overloads would coerce e.g. an int into a
         # TensorMemoryLayout; the native op rejects it with a TypeError.
-        raise TypeError(f"gen_empty_like: memory_config must be a ttnn.MemoryConfig, got {type(memory_config).__name__}")
+        raise TypeError(
+            f"gen_empty_like: memory_config must be a ttnn.MemoryConfig, got {type(memory_config).__name__}"
+        )
     if layout is None:
         layout = spec.layout
     elif not isinstance(layout, ttnn.Layout):
@@ -218,10 +220,12 @@ def validate(tensor, dtype=None, layout=None, device=None, memory_config=None):
     # A host-storage tensor has no device (``device()`` is None).
     input_device = tensor.device()
     if device is None:
-        if input_device is None:
-            # The native op has no device to allocate on here (it crashes the
-            # process); refuse cleanly instead.
-            raise ValueError("gen_empty_like: input_tensor must be a device tensor (or pass device=)")
+        # Refinement 3: a host input with no ``device=`` gets a HOST tensor back
+        # (ttnn.empty_like's contract, pinned by ttnn's
+        # test_creation.py::test_empty_like_host_tensor); ``device`` stays None and
+        # the entry point allocates on the host. NOTE: this contradicts the
+        # read-only golden test_regression.py::test_host_tensor_raises (Phase-0
+        # "device tensors only" contract), which needs a human update.
         device = input_device
     topology = None if input_device is None else tensor.tensor_topology()
 
@@ -246,6 +250,24 @@ def validate(tensor, dtype=None, layout=None, device=None, memory_config=None):
     return out_spec, device, topology
 
 
+def _allocate_on_host(spec):
+    """A host tensor of exactly ``spec`` (Refinement 3: host input, no device).
+
+    ``ttnn.allocate_tensor_on_host`` needs a MeshDevice, which a host-only call
+    does not have, so the host buffer is built by the ttnn.Tensor constructor
+    from a zero host array of the logical shape (values are unspecified; zeros
+    keep the int / block-float conversions well defined). The constructor applies
+    the dtype, the layout (tilizing and padding to the default tile, as the
+    rebuilt spec does) and the memory config. Host only: no device, no program,
+    no upload.
+    """
+    import torch
+
+    return ttnn.Tensor(
+        torch.zeros(tuple(spec.shape), dtype=torch.float32), spec.dtype, None, spec.layout, spec.memory_config
+    )
+
+
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
@@ -255,6 +277,8 @@ def gen_empty_like(tensor, *, dtype=None, layout=None, device=None, memory_confi
     """Same call surface as ``ttnn.empty_like``: ``tensor`` positional or keyword,
     every other argument keyword-only, each defaulting to the input's own."""
     spec, device, topology = validate(tensor, dtype, layout, device, memory_config)
+    if device is None:
+        return _allocate_on_host(spec)
     # One fresh allocation on the target device: zero device programs (values
     # are unspecified, so the minimal correct work is none -- op_design.md).
     output = ttnn.allocate_tensor_on_device(spec, device)

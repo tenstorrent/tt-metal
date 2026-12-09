@@ -254,11 +254,14 @@ def test_host_input_with_device(device):
     _same_call(h, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.float32)
 
 
-def test_host_input_without_device_raises():
-    """No device to allocate on. (The native op crashes the process here, so it is not run.)"""
+def test_host_input_without_device_returns_host():
+    """No device= on a host input: a host tensor of the rebuilt spec (Refinement 3).
+    The native op crashes the process here in this build, so it is not run;
+    test_gen_empty_like_host_tensor.py covers the form in full."""
     h = _make(None, (2, 1, 4, 4))
-    with _EXPECT["fn"]((ValueError, RuntimeError), "device"):
-        gen_empty_like(h)
+    y = gen_empty_like(h)
+    assert y.storage_type() == ttnn.StorageType.HOST
+    assert y.spec == h.spec
 
 
 def test_call_style_errors(device):

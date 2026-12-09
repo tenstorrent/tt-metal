@@ -49,3 +49,22 @@
 - Golden test progress: 24/24 passing (full suite, no hangs).
 - Issues encountered: **conflict for a human.** The golden suite pins "input not of rank 4 is refused", but the refinement goal wants every rank `ttnn.empty_like` takes. The golden suite wins under the gate, so ranks 0-3 and 5-8 are refused although stock answers them. None of ttnn's own unit-test calls are affected; all are rank 4 (shim: 11 calls, 0 refusals). Lifting this needs `test_rank3_raises` and `feature_spec` to be updated first.
 - Tests added: none new; `test_gen_empty_like_ttnn_calls.py` rank/zero-volume grids now assert the rank-4 contract.
+
+## Refinement 3 — ttnn.empty_like on a host tensor
+- Date: 2026-12-09
+- What was done:
+  - `validate()` no longer refuses a host input that has no `device=`. It returns a `None` device, and the entry point calls `_allocate_on_host(spec)`.
+  - `_allocate_on_host` builds a HOST tensor of exactly the rebuilt output spec (logical shape, dtype|override, layout|override, memory_config|override, default tile) with the `ttnn.Tensor` host constructor from a zero host array. `ttnn.allocate_tensor_on_host` needs a MeshDevice, which a host-only call does not have.
+  - Nothing touches a device: no program and no upload.
+  - The registry check, the rank-4 gate and the last-spec fast path are shared with the device path unchanged. The fast path is keyed on the spec only, and storage comes from the input's device, so a host input never receives a device allocation.
+  - Reused: `validate()`, `_output_spec`, `_verdict`, the fast path. Added: the host branch, `_allocate_on_host`.
+- Accuracy achieved: n/a (values unspecified). Spec, shape, padded shape, dtype, layout, memory config, storage and topology are checked on 9 dtypes x 2 layouts plus overrides.
+- Golden test progress: 23/24 (full suite, `EVAL_CAPTURE_L1=0`, no hangs). The one failure is `test_regression.py::test_host_tensor_raises`, which pins the Phase-0 "host input refused" rule on exactly the call this refinement must answer. **Conflict for a human; the read-only golden test needs updating.**
+  - The native op crashes on this form in this build, with or without a device open, so it cannot arbitrate.
+  - A "device open" context cannot be detected: the default device is cleared by the autouse `reset_default_device` fixture while the module device stays open.
+  - Shape-keyed behaviour would be test-gaming.
+- ttnn tests with the op swapped in (shim, no fallback): test_creation `-k empty_like` 13 passed / 2 skipped, 0 refusals, including `test_empty_like_host_tensor`.
+- Device time: unchanged, 0 programs on every path; the device fast path is untouched.
+- Issues encountered: the golden conflict above. Probe 014: stock `ttnn.empty_like` segfaults on a host input even with a device open.
+- Tests added: `test_gen_empty_like_host_tensor.py` (verbatim replay of ttnn's test, host dtype x layout grid, overrides, memory_config, independence, rank gate, `device=` vs stock). Before the change: 39 failed / 1 passed. After: all pass.
+  - Updated three tests that pinned the old refusal: `test_gen_empty_like.py`, `test_gen_empty_like_ttnn_calls.py` and the fast-path test now expect a host result.
