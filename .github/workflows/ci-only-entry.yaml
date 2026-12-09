@@ -16,7 +16,6 @@ jobs:
     if: >-
       github.repository == 'tenstorrent/tt-metal'
       && github.event.issue.pull_request != null
-      && vars.CI_ONLY_ENABLED == 'true'
       && startsWith(github.event.comment.body, '/ci-only ')
     runs-on: ubuntu-slim
     timeout-minutes: 5
@@ -26,7 +25,6 @@ jobs:
     outputs:
       command: ${{ steps.parse.outputs.command }}
       sha: ${{ steps.snapshot.outputs.sha }}
-      author: ${{ github.event.issue.user.login }}
     env:
       GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ github.event.issue.number }}
@@ -156,29 +154,27 @@ jobs:
     secrets:
       user-id: ${{ github.event.issue.user.id }}
 
-  # The only way past check 4; ci-only-maintainers are the required reviewers.
-  approve:
+  reject:
     needs: [parse, membership]
     if: needs.membership.outputs.member == 'false'
     runs-on: ubuntu-slim
     timeout-minutes: 5
-    environment: ci-only-approve
-    permissions: {}
+    permissions:
+      pull-requests: write
     steps:
-      - name: Approved
+      - name: "Check 4 failed: the PR author is not in ci-only-maintainers"
         env:
-          SHA: ${{ needs.parse.outputs.sha }}
-          AUTHOR: ${{ needs.parse.outputs.author }}
-        run: echo "ci-only-maintainers approved ${AUTHOR}'s snapshot ${SHA}" | tee -a "$GITHUB_STEP_SUMMARY"
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --silent \
+            -f body="Author required to be a member of ci-only-maintainers." || true
+          echo "::error::Author required to be a member of ci-only-maintainers"
+          exit 1
 
   add:
-    needs: [parse, membership, approve]
-    if: >-
-      always()
-      && needs.parse.result == 'success'
-      && needs.parse.outputs.command == 'add'
-      && needs.membership.result == 'success'
-      && (needs.membership.outputs.member == 'true' || needs.approve.result == 'success')
+    needs: [parse, membership]
+    if: needs.parse.outputs.command == 'add' && needs.membership.outputs.member == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -231,13 +227,8 @@ jobs:
           )"
 
   update:
-    needs: [parse, membership, approve]
-    if: >-
-      always()
-      && needs.parse.result == 'success'
-      && needs.parse.outputs.command == 'update'
-      && needs.membership.result == 'success'
-      && (needs.membership.outputs.member == 'true' || needs.approve.result == 'success')
+    needs: [parse, membership]
+    if: needs.parse.outputs.command == 'update' && needs.membership.outputs.member == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
