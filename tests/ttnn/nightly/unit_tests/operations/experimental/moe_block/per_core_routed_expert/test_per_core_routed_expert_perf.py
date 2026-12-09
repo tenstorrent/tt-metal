@@ -4,6 +4,7 @@
 
 """Device time of per_core_routed_expert_moe against unified_routed_expert_moe on the same rows, one chip."""
 
+import os
 import time
 
 import pytest
@@ -133,6 +134,7 @@ def unified_call(t):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
 @pytest.mark.parametrize("zipf", [1.2, 0.0], ids=["zipf1.2", "uniform"])
 @pytest.mark.parametrize("mesh_device, device_params", TRACE_PARAMS, indirect=["mesh_device", "device_params"])
 def test_per_core_routed_expert_perf(mesh_device, device_params, zipf):

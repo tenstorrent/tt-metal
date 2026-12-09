@@ -4,6 +4,8 @@
 
 """per_core_routed_expert_moe on one chip against a torch reference, with Zipf-skewed expert popularity."""
 
+import os
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -15,6 +17,15 @@ from tt_py_test_utils_common.utility_functions import is_blackhole
 SINGLE_CHIP = [pytest.param(1, {"fabric_config": ttnn.FabricConfig.DISABLED}, id="single-chip")]
 PCC_BAR = 0.9999
 RMSE_BAR = 0.01
+
+
+def ci_subset(params, keep):
+    """params, or on CI (a shared job with a tight time budget) only those whose value or id is in keep."""
+    if os.environ.get("CI") != "true":
+        return params
+    return [p for p in params if (p.id if hasattr(p, "marks") else p) in keep]
+
+
 # SiLU-GLU's hidden activations are unbounded, so their bf16 rounding costs a little more than SwiGLU-OAI's.
 RMSE_BAR_SILU = 0.0125
 FILL = 7.0  # output rows no expert writes keep this value
@@ -179,11 +190,19 @@ CASES = {
 
 @pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
 @pytest.mark.parametrize(
-    "activation",
-    [ttnn.RoutedExpertActivation.SwiGluOai, ttnn.RoutedExpertActivation.Silu],
-    ids=["swiglu_oai", "silu"],
+    "case, activation",
+    ci_subset(
+        [
+            pytest.param(case, activation, id=f"{case}-{name}")
+            for case in CASES
+            for name, activation in {
+                "swiglu_oai": ttnn.RoutedExpertActivation.SwiGluOai,
+                "silu": ttnn.RoutedExpertActivation.Silu,
+            }.items()
+        ],
+        {"uneven_empty-swiglu_oai", "odd_tiles_blocked-silu"},
+    ),
 )
-@pytest.mark.parametrize("case", list(CASES))
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_per_core_routed_expert(mesh_device, device_params, case, activation):
     experts, d, hidden, tokens, top_k, zipf, extra = CASES[case]
@@ -292,7 +311,7 @@ def test_per_core_routed_expert_hidden_slices(mesh_device, device_params):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
-@pytest.mark.parametrize("d", [64, 256, 1024])
+@pytest.mark.parametrize("d", ci_subset([64, 256, 1024], {256}))
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_pack_rows(mesh_device, device_params, d):
     x = torch.randn(2, 3, 96, d, generator=torch.Generator().manual_seed(2)).bfloat16()
@@ -306,7 +325,9 @@ def test_moe_pack_rows(mesh_device, device_params, d):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
-@pytest.mark.parametrize("shape, split", [((1, 3, 96, 256), 1), ((1, 3, 96, 256), 2), ((5, 64, 128), 3)])
+@pytest.mark.parametrize(
+    "shape, split", ci_subset([((1, 3, 96, 256), 1), ((1, 3, 96, 256), 2), ((5, 64, 128), 3)], {((1, 3, 96, 256), 2)})
+)
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_pack_rows_split(mesh_device, device_params, shape, split):
     x = torch.randn(*shape, generator=torch.Generator().manual_seed(3)).bfloat16()

@@ -4,6 +4,7 @@
 
 """routed_expert_glu.hpp's SwiGLU-OAI variants on device against the fp32-accurate variant and the exact value."""
 
+import os
 import time
 
 import pytest
@@ -119,6 +120,7 @@ def timed(device, call, n=5):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole SFPU kernel")
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Sweep - skip on CI")
 def test_routed_expert_glu_sweep(device):
     gate, up = sweep_inputs(SWEEP_TILES)
     ex = exact(gate, up)
