@@ -1,0 +1,21 @@
+The checked rows per Flash shape you asked for are in /home/smarton/fasth3/private/flash/shapes-72/SHAPES-72.txt on blx04: all 72 shapes, from text and with first + last pictures, with token count, rung on, rung off and whether an on-against-off render exists.
+
+One question for you: once you have a Flash load on ltx-rt [6922546cce57](https://github.com/tenstorrent/tt-metal/commit/6922546cce57) or later, did the load's warm-up bind and trace every rung of the ladder (largest first; the first rung that does not fit ends the warm-up), and how does the load time compare with the load before? Please send the log lines of that warm-up.
+
+Summary. The rows come from the tree's own packing and ladder code, run on CPU at ltx-rt [a29b7b89691c](https://github.com/tenstorrent/tt-metal/commit/a29b7b89691c78f625dd18c3b71074ef6ae9e077); the tip [b3c81d4fdda5](https://github.com/tenstorrent/tt-metal/commit/b3c81d4fdda52ec29f97bebd3bb3917bc2047051) has the same code, and four device log lines match. Flash has four rungs of its own, on by default with MINIMAX_H3_DYNAMIC_LENGTH=0 on a Blackhole 4x8 mesh. MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load removes all four together; no key removes one alone.
+
+Shapes whose rung changes (1344x768, 1536x672 and 768x1344 pack to the same count, so they go together):
+- Text, rung 109568 instead of 111616 ([632e733c6260](https://github.com/tenstorrent/tt-metal/commit/632e733c6260)): 14 s with any prompt, 15 s with a prompt up to 506 tokens.
+- Text, rung 73728 instead of 76800 ([6922546cce57](https://github.com/tenstorrent/tt-metal/commit/6922546cce57)): 10 s with a prompt up to 342 tokens. Also 9 s, but only with a prompt of 2879-3008 tokens; 8000 characters of English are about 1691 tokens, so that needs a dense script.
+- First + last, rung 77824 instead of 82688 ([0edcac8c1928](https://github.com/tenstorrent/tt-metal/commit/0edcac8c1928)): 10 s with a prompt up to 390 tokens.
+- First + last, rung 113664 instead of 120320 ([bb3645e89ac9](https://github.com/tenstorrent/tt-metal/commit/bb3645e89ac9)): 15 s with a prompt up to 554 tokens.
+- No change on against off: every start-picture-only request, every 1024x768, 768x1024 and 768x768 shape, and 4-8 s and 11-13 s at the three large sizes.
+
+Rendered on against off from the same noise:
+- Three seeds, passed: text 15 s 1344x768, text 10 s 1344x768, first + last 10 s and 15 s 1344x768.
+- One seed (44): text 14 s 1536x672 passed. Text 14 s 1344x768, 14 s 768x1344, 15 s 1536x672 and 15 s 768x1344 were not decided on one seed (one flicker or kept-detail row at the edge); seeds 42 and 43 are being rendered on blx04 now and the verdict follows.
+- Not rendered: text 10 s 1536x672; text 10 s 768x1344 (one pair is queued); text 9 s with the 2879+ token prompt; first + last 10 s and 15 s at 1536x672 and 768x1344.
+
+For tonight: with the rungs on, only the 1344x768 rows are checked on three seeds; 1536x672 and 768x1344 at 10 s, 14 s and 15 s are not fully checked yet. If you want only checked rungs, MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load puts every shape back on the rung it had before these four commits, at the cost of the time they save (about 0.4 s on a 10 s text clip and 0.6 s on a 15 s first + last clip, by the commit messages).
+
+[Authored by AI]
