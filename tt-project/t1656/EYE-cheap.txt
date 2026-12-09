@@ -19,3 +19,10 @@ fl1656c-ff1 (ff1 only factored) against fl1656c-base, read 14:03 EST 12-09, befo
   seed 42: f8 slightly softer                             f24 slightly softer
   seed 43: f8 same                                        f24 slightly softer
   -> softer at f24 on every seed: a miss of 3b. By eye not told apart from the both-layers arm either.
+
+fl1656c-qkv (to_qkv only factored) against fl1656c-base, read 14:14 EST 12-09, before the numbers:
+  seed 44: f8 softer (strands smoother across the chest)    f24 softer (upper chest smoothed, clumps less defined)
+  seed 42: f8 softer (arm chest plainly smoother)           f24 softer (upper chest smooth)
+  seed 43: f8 slightly softer                               f24 softer (base clumps defined, arm smoothed)
+  -> softer at f24 on every seed, and at f8 on seeds 44 and 42: a miss of 3b. By eye the softest of the three
+     single-change arms (wide, ff1, qkv): closest to the both-layers bf16 arm.
