@@ -1,0 +1,52 @@
+QUAL rows, task 1647: Flash 10 s text 1344x768, 6 forwards, base vs arm: arm still10-mid-lfm against base still10-mid-lf0 from the same start noise, n243 f6. Written 2026-12-09 06:14 PST by tt-project/t1647/rows1647.sh on bh-glx-803-c31u02 (tag still10-lfm).
+arm  still10-mid-lfm: job still1-135610, tree 8704eb7f1ed9, forwards 6
+base still10-mid-lf0: job still1-135610, tree 8704eb7f1ed9, forwards 6
+Rows: the text-cell rows of task 1617's qual1617.sh, same tools and parameters (lines 1, 2, 3 and 6, the background line, the per-seed reading; D = base).
+Read on each clip's one x264 export (-raw.mp4). The first pass's luma PSNR and PCC of the frames are read on the frames decoded from that export, not on the frames before the encode.
+Cells are arm/base. '*' = that seed alone is outside the line (lines judged on the three-seed mean still read the mean).
+n/a = not computed, the reason at the end of its row ('pair not measured' = a clip is missing or its first pass failed: the log).
+First-pass rows decide nothing.
+Tool outputs and log: beside this table (first steps pulse method cadence dark bg bgviz, log/qual.log)
+
+== TEXT REQUEST (from text, no start picture): sts-n243-f6-t-s44/42/43
+row (tool)                                          seed 44          seed 42          seed 43      3-seed mean  threshold                                HOLD/MISS
+first pass: start noise sha256                        equal            equal            equal                   equal, else the pair is no row           HOLD
+first pass: luma PSNR dB (min)                 29.61 (29.2)     27.94 (26.7)     29.05 (28.0)            28.87  posted, decides nothing                  -
+first pass: PCC denoised latent                         n/a              n/a              n/a              n/a  posted, decides nothing                  -   [n/a: s44: no .rows.npy staged]
+first pass: PCC frames (steps1429)            0.9866/1.0000    0.9831/1.0000    0.9801/1.0000    0.9833/1.0000  posted (arm / base against itself)       -
+first pass: audio cosine                             0.9100           0.9771           0.9366           0.9413  posted, decides nothing                  -
+1 FLICKER static_text (method)                 0.152/0.138*     0.151/0.142*      1.861/2.091      0.721/0.790  mean <= 1.03 x D                         HOLD
+1 FLICKER static_leaves (method)               0.129/0.118*     0.090/0.073*      2.587/2.680      0.935/0.957  mean <= 1.03 x D                         HOLD
+2 PULSE still amp (pulse1432)                0.0700/0.0655*   0.1045/0.1020*   0.1649/0.1517*    0.1131/0.1064  mean not higher than D's                 MISS
+3 HELD FRAMES % (cadence)                           0.0/0.0          0.0/0.0          0.0/0.0          0.0/0.0  mean not higher than D's                 HOLD
+6 LUMA frame 8 minus own frame 0 (dark)           -0.3/-0.2        -0.2/-0.1        -0.3/-0.1        -0.3/-0.1  mean within 1.0 grey level of D          HOLD
+6 LUMA frame 24 minus own frame 0 (dark)          -0.3/-0.2        -0.2/-0.1         -0.1/0.1        -0.2/-0.1  mean within 1.0 grey level of D          HOLD
+6 LUMA frame 120 minus own frame 0 (dark)         -0.1/-0.1          0.0/0.1          0.3/0.5          0.1/0.2  mean within 1.0 grey level of D          HOLD
+6 beside: mean Y frame 0 (dark)                 100.4/100.7      107.1/107.2        89.5/89.5        99.0/99.1  posted: the scenes differ, no threshold  -
+6 beside: mean Y frame 8 (dark)                 100.1/100.5      106.9/107.1        89.2/89.4        98.7/99.0  posted: the scenes differ, no threshold  -
+6 beside: mean Y frame 24 (dark)                100.1/100.5      106.9/107.1        89.4/89.6        98.8/99.1  posted: the scenes differ, no threshold  -
+6 beside: mean Y frame 120 (dark)               100.3/100.6      107.1/107.3        89.8/90.0        99.1/99.3  posted: the scenes differ, no threshold  -
+BACKGROUND ratio_own (bgstab)                         0.932            1.032            0.989            0.984  mean <= 1.100; seed misses (*) > 1.100   HOLD
+  swim px a frame (own mask)                    0.019/0.021      0.039/0.038      0.235/0.238      0.098/0.099  posted, no threshold                     -
+  camera px a frame                               0.00/0.01        0.01/0.01        0.00/0.01        0.00/0.01  posted, no threshold                     -
+  static_frac                                   0.920/0.919      0.936/0.936      0.936/0.936      0.931/0.930  posted, no threshold                     -
+9 NO NEW ARTIFACT BY EYE: n/a [by eye: the pairs named at the end; no number]
+
+PER-SEED READING (task 1617's stop rule): is the line missed on that seed?
+FLICKER line missed on the seed                         yes              yes               no     2 of 3 seeds  text or leaves > 1.03 x D, same seed     2 or 3 seeds: STOP
+BACKGROUND line missed on the seed                       no               no               no     0 of 3 seeds  ratio_own > 1.100                        under 2 seeds
+STOP RULE (either line missed on 2 or 3 of the seeds): MET
+
+Not in this table: lines 4, 5 and 7 (no start picture), line 8, VBench (another tool), the audio listen row, the seconds.
+
+For looking, every seed (pair = base left, arm right, each side's difference video, frame minus the one before x8, under its colour video;
+bgviz = bgstab's mask and swim maps), names relative to this table's folder:
+pair-still10-mid-lfm-sts-n243-f6-t-s44.mp4
+bgviz/sts-n243-f6-t-s44.mask.jpg
+bgviz/sts-n243-f6-t-s44.swim.jpg
+pair-still10-mid-lfm-sts-n243-f6-t-s42.mp4
+bgviz/sts-n243-f6-t-s42.mask.jpg
+bgviz/sts-n243-f6-t-s42.swim.jpg
+pair-still10-mid-lfm-sts-n243-f6-t-s43.mp4
+bgviz/sts-n243-f6-t-s43.mask.jpg
+bgviz/sts-n243-f6-t-s43.swim.jpg

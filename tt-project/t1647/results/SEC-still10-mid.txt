@@ -1,0 +1,34 @@
+SECONDS, task 1647 (tt-project/t1647/sec1647.py): clip records under /home/smarton/fasth3/data/t1647/lane/<label>/, rule tt-project/t1647/RULE-1647-annex-A.txt
+
+== still10-mid   [beside set (yyz2-d30u08): its seconds stand beside, the rule names the job that decides the gain line]
+whole clip (call_s, seconds) and the 1-minute host load after each call; timed clips only, 4 warm-up clips left out
+arm   n    mean     s44     s42     s43 spread | load   s44   s42   s43 | job, lofi_forwards
+lf0   3  13.935  13.966  13.898  13.940  0.068 |        4.7   4.9   5.1 | still1-135610, unset
+lf2   3  13.557  13.584  13.569  13.519  0.065 |       10.4   9.0   8.3 | still1-135610, 2
+lf3   3  13.600  13.559  13.603  13.638  0.079 |        7.0   6.4  50.7 | still1-135610, 3  LOAD OVER 16: the block is taken again before its seconds decide
+lfm   3  13.399  13.336  13.470  13.390  0.134 |      108.3 112.6 115.6 | still1-135610, 2,3  LOAD OVER 16: the block is taken again before its seconds decide
+per forward (ms, mean over the timed clips; forward 1 holds the set-up before the first step) and stages (seconds)
+               fwd1    fwd2    fwd3    fwd4    fwd5    fwd6 | forwards   after    text picture   audio  decode    rest
+lf0            2125    2046    2042    2043    2046    2045 |   12.346   0.015   0.070   0.000   0.057   1.387   0.060
+lf2            2125    2056    1723    2043    2049    2045 |   12.041   0.013   0.003   0.000   0.056   1.382   0.061
+lf3            2134    2055    2059    1725    2050    2043 |   12.066   0.017   0.003   0.000   0.058   1.396   0.060
+lfm            2199    2055    1724    1714    2049    2052 |   11.794   0.024   0.005   0.000   0.070   1.429   0.076
+lf2 - lf0        -1     +10    -318      +1      +3      +1 |   -0.304  -0.001  -0.066  +0.000  -0.001  -0.005  +0.001
+lf3 - lf0        +8      +9     +17    -318      +4      -1 |   -0.280  +0.002  -0.067  +0.000  +0.001  +0.009  -0.000
+lfm - lf0       +73     +10    -317    -328      +4      +8 |   -0.551  +0.010  -0.065  +0.000  +0.013  +0.042  +0.016
+arm minus lf0, whole clip (mean of the timed clips; minus = saved)
+  lf2 - lf0: -0.377 s (s44 -0.382, s42 -0.329, s43 -0.421)  beside only (0.377 s saved: 0.3 s or more)
+      of it: the forwards -0.304 s, everything else -0.073 s (the rule's gain line reads the whole clip)
+  lf3 - lf0: -0.335 s (s44 -0.407, s42 -0.295, s43 -0.302)  beside only (0.335 s saved: 0.3 s or more); LOAD OVER 16 in a block: taken again before the seconds decide
+      of it: the forwards -0.280 s, everything else -0.055 s (the rule's gain line reads the whole clip)
+  lfm - lf0: -0.536 s (s44 -0.630, s42 -0.428, s43 -0.550)  beside only (0.536 s saved: 0.3 s or more); LOAD OVER 16 in a block: taken again before the seconds decide
+      of it: the forwards -0.551 s, everything else +0.015 s (the rule's gain line reads the whole clip)
+reconcile (mean of the timed clips, seconds): forwards + after + text + picture + audio + decode + rest = call_s
+  lf0: 12.346 + 0.015 + 0.070 + 0.000 + 0.057 + 1.387 = 13.875; call_s 13.935; rest +0.060 (outside the marked sections: before the first, between them, after the last)
+  lf2: 12.041 + 0.013 + 0.003 + 0.000 + 0.056 + 1.382 = 13.496; call_s 13.557; rest +0.061 (outside the marked sections: before the first, between them, after the last)
+  lf3: 12.066 + 0.017 + 0.003 + 0.000 + 0.058 + 1.396 = 13.540; call_s 13.600; rest +0.060 (outside the marked sections: before the first, between them, after the last)
+  lfm: 11.794 + 0.024 + 0.005 + 0.000 + 0.070 + 1.429 = 13.323; call_s 13.399; rest +0.076 (outside the marked sections: before the first, between them, after the last)
+checks
+  noise sha256 per seed across arms: s44 equal; s42 equal; s43 equal   (4 arms)
+  lofi_forwards of every clip of the arm (warm-up too): lf0 unset ok; lf2 2 ok; lf3 3 ok; lfm 2,3 ok
+  warm traces kept: no timed clip is the first of its kind in its process (json); job log: 1 trace captures in warm-up clips, 0 in the 12 timed clips

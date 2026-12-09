@@ -1,0 +1,6 @@
+line 1 on the still text scene (RULE-1647.txt): still-area flicker of the arm over unset, at most 1.03x, per seed
+calibration (task 1635's known miss: first + last, seed 44, last forward LoFi over unset): 3.735x: the tool reads the known miss
+lf2 (forward 2): seed 44 1.275x MISSES (unset 0.0719, arm 0.0917); seed 42 1.297x MISSES (unset 0.0863, arm 0.1119); seed 43 1.004x holds (unset 0.9090, arm 0.9122) -> ENDED by the kill rule
+lf3 (forward 3): seed 44 1.214x MISSES (unset 0.0719, arm 0.0873); seed 42 1.170x MISSES (unset 0.0863, arm 0.1010); seed 43 0.999x holds (unset 0.9090, arm 0.9085) -> ENDED by the kill rule
+lfm (forwards 2,3): seed 44 1.352x MISSES (unset 0.0719, arm 0.0972); seed 42 1.394x MISSES (unset 0.0863, arm 0.1203); seed 43 0.997x holds (unset 0.9090, arm 0.9060) -> ENDED by the kill rule
+GOON:

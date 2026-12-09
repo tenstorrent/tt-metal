@@ -1,0 +1,71 @@
+RESULT of task 1647 (FastH3): Flash LoFi attention on a middle forward. Written 09:25 EST 2026-12-09.
+Rule: RULE-1647.txt (commit 34e18f5fdce1, written before any clip). Tools and raw tables: this folder and results/.
+
+OUTCOME
+  Every arm is ended by the kill rule on job 1 (still text scene). Nothing more was rendered, nothing lands.
+  The selector commits 8704eb7f1ed9 and 96ab623b2bab (task 1635's local branch) stay off ltx-rt.
+
+JOB 1: still text scene, Flash 10 s (243 frames) 1344x768, six forwards, seeds 44, 42, 43, same noise per seed,
+  arms unset / forward 2 / forward 3 / forwards 2,3, one job (still1-135610) on yyz2-d30u08, 08:56-09:01 EST,
+  each arm's 3 timed clips after a warm clip of that arm.
+
+LINE 1, still-area flicker by still1647.py, arm over unset, limit 1.03x, read per seed (mean change in grey levels)
+  arm            seed 44                    seed 42                    seed 43                    kill rule
+  forward 2      1.275x MISS (.0719>.0917)  1.297x MISS (.0863>.1119)  1.004x holds (.9090>.9122)  ENDED (2 of 3 miss)
+  forward 3      1.214x MISS (.0719>.0873)  1.170x MISS (.0863>.1010)  0.999x holds (.9090>.9085)  ENDED (2 of 3 miss)
+  forwards 2,3   1.352x MISS (.0719>.0972)  1.394x MISS (.0863>.1203)  0.997x holds (.9090>.9060)  ENDED (2 of 3 miss)
+  calibration (task 1635's known miss, first + last seed 44, last forward LoFi): 3.735x, so the tool reads a miss.
+  All 3 seeds readable (unset under 1.0 grey level). Seed 43's unset value is 0.909, ten times the other seeds':
+  its mask is not as still, so its hold is weak. Beside, the stillest tenth of the mask (not the rule's line):
+  forward 2 2.72x / 2.83x / 1.07x, forward 3 2.01x / 2.11x / 1.07x, forwards 2,3 3.01x / 2.91x / 1.11x.
+  For scale: task 1635 read 3.28x / 2.08x / 1.17x (last forward) and 3.72x / 2.27x / 1.19x (last two) on this scene.
+
+OTHER LINES (rows1647.sh, results/QUAL-*.txt; posted, the arms are already ended by line 1)
+  pulse (line 2), arm minus unset per seed 44 / 42 / 43 (a rise under 0.002 counts as equal):
+    forward 2     +0.0011 equal / -0.0025 holds / +0.0132 MISS
+    forward 3     +0.0021 MISS  / -0.0015 holds / +0.0050 MISS   (three-seed mean +0.0019: the table prints MISS on the
+                                                                 mean, the rule's 0.002 tolerance would read it equal)
+    forwards 2,3  +0.0045 MISS  / +0.0025 MISS  / +0.0132 MISS
+  held frames 0.0 % on every clip; luma within 0.3 grey levels of unset at frames 8, 24, 120;
+  background ratio_own 0.93-1.08 per seed (limit 1.100): these hold on every arm and seed.
+  First pass (decides nothing): luma PSNR against unset 28.0-29.7 dB (forward 2).
+  By eye and VBench: not read, the arms were ended before those lines.
+
+SECONDS a call (results/SEC-still10-mid.txt; 3 timed clips an arm; 1-minute host load after each clip)
+  arm            call_s    minus unset   forwards alone   load s44 / s42 / s43
+  unset          13.935                                    4.7 /   4.9 /   5.1
+  forward 2      13.557    -0.377        -0.304           10.4 /   9.0 /   8.3
+  forward 3      13.600    -0.335        -0.280            7.0 /   6.4 /  50.7   one clip over 16: not decided
+  forwards 2,3   13.399    -0.536        -0.551          108.3 / 112.6 / 115.6   all over 16: not decided
+  A LoFi forward runs 1.72 s against 2.04 s (0.318-0.328 s less), in line with task 1635's 0.33-0.39 s a clip.
+  0.066 s of each whole-clip difference is the text stage (0.070 s in the unset block, 0.003 s in the arms'), not the arm.
+  The blocks over load 16 were not taken again: the rule renders nothing more once every arm is ended.
+  The load came from other work on the host, not from this task (its CPU rows ran on yyz2-c31u02).
+  reconcile (unset): forwards 12.346 + after 0.015 + text 0.070 + audio 0.057 + decode 1.387 = 13.875; call 13.935;
+  rest 0.060 s outside the marked sections.
+
+GAP
+  Flash 10 s text 1344x768: 14.01 s a call on record against the author's 13.54 s: 0.47 s left (this job's unset arm:
+  13.93 s on yyz2-d30u08). Open cuts on the LoFi attention line: none. First forward changes the sample, last and last
+  two flicker (task 1635), 2 / 3 / 2,3 flicker on 2 of 3 seeds (here).
+  First + last 10 s: 15.41 s on record against 8.0 s: 7.41 s left; not rendered in this task.
+
+CONDITION FOR ANY REUSE OF THE SELECTOR (MINIMAX_H3_SDPA_LOFI_FORWARDS, review of task 1635)
+  Warm-up fault: _run_forced in pipeline_minimax_h3.py warms 1 forward (num_inference_steps=2), the selector assumes 2.
+  With the key set the one warm-up forward runs LoFi, the built-fidelity attention program and trace are never warmed,
+  and the first request compiles them. The trace-key part never ran on a device (trace_denoise was off in every job).
+  Fix (follow-up 17460's text) and a device run with trace_denoise on come before any landing. Not fixed here.
+
+PAIRS (unset left, arm right, frame-to-frame difference x8 below, labelled, 1280x732, 243 frames), on the project host:
+  /home/smarton/fasth3/data/t1647/post/still10-mid/<lf2|lf3|lfm>/pair-still10-mid-<arm>-sts-n243-f6-t-s<44|42|43>.mp4
+  Raw clips and records: /home/smarton/fasth3/data/t1647/lane/still10-mid/
+
+CLEANUP (09:19-09:21 EST, rm at nice 19, idle io class; no process used the tree; clip counts on the lanes matched
+the copies on the project host first)
+  yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08: tree-8704eb7f1ed9, bin/job1635.sh, bin/job1647.sh, tasks/t1635.env,
+    tasks/t1647.env, in/drive_flash1635.py, in/export1635.py, in/drive_flash1647.py, in/export1647.py,
+    out/fl10-lofi-d30, out/still10-lofi, out/text10-lofi-d30, out/still10-mid
+  yyz2-c21u08 /mnt/raid/smarton/fasth3-c21u08: tree-8704eb7f1ed9, bin/job1635.sh, tasks/t1635.env,
+    in/drive_flash1635.py, in/export1635.py, out/fl10-lofi, out/text10-lofi
+  yyz2-c31u02: /mnt/raid/smarton/fasth3-t1635, /mnt/raid/smarton/fasth3-t1647
+  READY is still in both lane folders. Both lane locks were held by other tasks' jobs during the rm (seconds long).

@@ -1,0 +1,63 @@
+RULE of task 1647 (FastH3): Flash LoFi attention on a middle forward. Written 2026-12-09 before any clip of this task
+is rendered. Never rewritten: later changes are addenda in files of their own (RULE-1647-add<N>.txt).
+
+WHAT IS TESTED
+  HyperFlow Flash on base H3, 10 s (243 frames) 1344x768, six forwards. Key MINIMAX_H3_SDPA_LOFI_FORWARDS (selector of
+  task 1635, commit 8704eb7f1ed9): the forwards whose attention matmuls run LoFi.
+  Arms, all from the same start noise, seeds 44, 42, 43:
+    lf0  key unset (as served)        lf2  key 2 (forward index 2)
+    lf3  key 3 (forward index 3)      lfm  key 2,3
+  Every arm is read against the lf0 arm of its own job on its own box. No clip of another job stands in for lf0.
+
+THE LINES (every line of annex A = task 1635's RULE-add-1635.txt, in the order annex C = README-rows.md gives,
+with annex B's reading of line 1 on the still scene; "lf0" there is this task's unset arm)
+  1  still-area flicker: arm at most 1.03 x lf0.
+       still text scene (annex B's prompt, request sts-n243-f6-t): by still1647.py (a sed copy of still1635.py,
+       sha256 of the source fb1fd7c6e4a565ed...): the mask comes from the lf0 clip alone, value = mean frame-to-frame
+       change on it, ratio arm / lf0.
+       first + last and tracking text: by the tools annex A and annex C name (method.py static masks through the
+       rows scripts), as task 1635 read them.
+  2  pulse not higher than lf0 (a rise under 0.002 counts as equal).
+  3  held frames not more than lf0.
+  4  fur at frames 8, 24, 120 not lower than lf0 by 0.10 or more (first + last only).
+  5  eyes not lower than lf0 by 0.10 or more (first + last only).
+  6  luma within 1.0 grey level of lf0 at frames 0, 8, 24, 120.
+  7  last frame and frame 0 PSNR against the pictures not more than 1.0 dB under lf0 (first + last only).
+  camera sway (first + last): max shift not more than 2 px over lf0's.
+  background (bgstab.py ratio_own, arm over lf0): at most 1.100.
+  by eye on the labelled pairs: no new artifact, no swimming background.
+  VBench (only through fasth3-score): subject_consistency and background_consistency not below lf0's three-seed mean
+    by more than lf0's seed spread.
+  gain: 0.3 s or more saved a clip; a block whose timed clips saw a 1-minute load over 16 is taken again before its
+    seconds decide.
+  first pass (luma PSNR, PCC, audio cosine): posted, decides nothing. Audio is its own quality (RMS, clipped, silence).
+
+HOW LINE 1 IS READ IN THIS TASK
+  Per seed, never on the three-seed mean. A seed holds line 1 when its own ratio is at most 1.03.
+  Still scene: a seed is readable only when lf0's value on its mask is under 1.0 grey level (annex B). An unreadable
+  seed is neither a hold nor a miss and is named as unreadable. Fewer than 2 readable seeds: the scene proves nothing
+  and the job is taken once more; it is not read as a hold.
+  Calibration (annex B): still1647.py is run on the known miss (task 1635's first + last clips of seed 44, lf0 against
+  lfl, read 3.73 x there). If it reads 1.03 or less on that pair, a hold clears no arm.
+
+KILL RULE (job 1 = the still text scene, arms lf0, lf2, lf3, lfm in one job on one box)
+  An arm that misses line 1 on 2 or more of the 3 seeds is ended. If every arm is ended, the task ends there: the
+  table and the labelled pairs go in the hand-off and nothing more is rendered.
+
+WHAT GOES ON
+  Only an arm that holds line 1 on the still scene on every readable seed (at least 2 readable) goes on to
+  first + last (hedgehog ex4, request ex4s-n243-f6-e). An arm with exactly one missed seed is not ended by the kill
+  rule but cannot land (see LANDING): it is not rendered further and is reported with its table.
+  Only an arm that then holds every line on first + last on every seed goes on to the tracking text clip
+  (request mos-n243-f6-t).
+
+LANDING
+  Only an arm that holds every line above in every cell on every seed, with the gain line, lands, as Flash's setting
+  with an off key, each model-and-length cell in its own commit. One missed line on one seed in one cell: that cell
+  does not land. If no arm holds: nothing lands, the tables and pairs go to the user through the coordinator.
+
+FILES
+  annex A  RULE-1647-annex-A.txt  = tt-project/t1635/RULE-add-1635.txt   sha256 20019ca9dd0beef3...
+  annex B  RULE-1647-annex-B.txt  = tt-project/t1635/RULE-add2-1635.txt  sha256 988aeb27523f3413...
+  annex C  RULE-1647-annex-C.txt  = tt-project/t1635/README-rows.md      sha256 cc13a035b7beb919...
+  Where an annex and this file differ, the stricter reading holds.
