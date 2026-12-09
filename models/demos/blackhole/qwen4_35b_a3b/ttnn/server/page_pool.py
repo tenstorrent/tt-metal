@@ -114,9 +114,28 @@ class PairPool:
             bm = np.concatenate([bm, np.arange(width - len(bm), dtype=np.int32) % BLOCKS + SCRATCH * BLOCKS])
         return bm
 
+    def page_row(self, lane: int, pages: int) -> np.ndarray:
+        """int32 [pages]: the lane's page table row padded with the scratch page: what the P5 fold (``QSA_PT`` in the selection kernels) reads, row = ``table[lane]`` (a logical page past ``max_pages`` = the scratch page, as in ``block_map``)."""
+        if pages < self.max_pages:
+            raise ValueError(f"page row width {pages} < {self.max_pages} logical pages")
+        return np.concatenate([self.table[lane], np.full(pages - self.max_pages, SCRATCH, dtype=np.int32)])
+
     def take_dirty(self) -> bool:
         d, self.dirty = self.dirty, False
         return d
+
+
+def fold_pages(width: int) -> int:
+    """Entries of the fold's device page table row for an index row of ``width`` blocks: one page per 32 blocks, padded to a multiple of 16 (the kernel reads 64 B groups of 16 entries): 16000 tier 4064 -> 128, 1M tier 262,208 -> 8,208."""
+    return -(-(-(-int(width) // BLOCKS)) // 16) * 16
+
+
+def fold_map(table, ids) -> np.ndarray:
+    """Host reference of the ``QSA_PT`` lookup in ``selection_row_pipe.cpp`` / ``selection_row_ks.cpp``: ``table`` [R, pages] (the lanes' page table rows, scratch page padded) and ``ids`` [R, n] logical blocks (uint32 values,
+    ``0xFFFFFFFF`` = a -inf pick) -> physical blocks ``(table[r, min(id >> 5, pages - 1)] << 5) | (id & 31)``.  An id past the table reads the LAST entry (a masked / dead pick: its columns are dropped by ``keep``);
+    for every id below ``pages * 32`` it equals ``PagedRows.remap_ids`` (the P1 gather form)."""
+    t, i = np.asarray(table, dtype=np.int64), np.asarray(ids, dtype=np.int64) & 0xFFFFFFFF
+    return (np.take_along_axis(t, np.minimum(i >> 5, t.shape[-1] - 1), axis=-1) << 5) | (i & (BLOCKS - 1))
 
 
 class PagePools:

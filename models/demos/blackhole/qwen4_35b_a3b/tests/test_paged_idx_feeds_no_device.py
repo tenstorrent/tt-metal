@@ -160,7 +160,7 @@ def test_wire_paged_pads_the_block_map_and_attaches_the_pool_to_every_chain(on, 
     width = pi.s1_width(4064) if on else 4064
     assert width != 4064 or not on  # 4064 is not a whole number of 256-column chunks: the padding is real
     bm = [e for e in log if e[0] == "block_map"]
-    assert len(bm) == 1 and bm[0][1] == (0, 2, width) and bm[0][2] == dict(pd="pd", pairs=[0, 1])
+    assert len(bm) == 1 and bm[0][1] == (0, 2, width) and bm[0][2] == dict(pd="pd", pairs=[0, 1], fold=False)
     attach = [e for e in log if e[0] == "pidx.attach"]
     assert [e[1] for e in attach] == ([f"c{i}" for i in range(11)] if on else [])
     assert len([e for e in log if e[0] == "pg.attach"]) == 11

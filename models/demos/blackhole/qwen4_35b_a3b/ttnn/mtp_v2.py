@@ -44,7 +44,14 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import host_feed, moe_front_flag, page_cache, paged_idx, reset_fast
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import (
+    host_feed,
+    moe_front_flag,
+    page_cache,
+    paged_idx,
+    paged_kv,
+    reset_fast,
+)
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import verdict_advance as va_mod
@@ -644,7 +651,14 @@ class MtpV2Model(Qwen4Model):
             raise ValueError("paged index: a QSA layer was built without the model's PagedIdx")
         # the scorer's row is padded to whole S1 chunks: the block map covers those columns (masked top-k picks gather in range)
         width = m0.shape.block_rows if pidx is None else paged_idx.s1_width(m0.shape.block_rows)
-        BlockMapTable(self.mesh, pg, m0.row0, m0.rpu, width, pd=self.v2.pd, pairs=self.pairs)
+        fold = (
+            paged_kv.fold_enabled()
+        )  # P5: the selection kernels read the u32 page table (a fused chain only: sel_pipe or K-split)
+        if fold and not all(m.chain.sel_pipe or m.chain.ks for m in qsa):
+            raise ValueError(
+                f"{paged_kv.FOLD_ENV}=1 needs the fused selection (QWEN4_QSA_FAST=1 or QWEN4_QSA_KSPLIT=1) on every QSA layer"
+            )
+        BlockMapTable(self.mesh, pg, m0.row0, m0.rpu, width, pd=self.v2.pd, pairs=self.pairs, fold=fold)
         for m in qsa:
             pg.attach(m.chain)
         if pidx is not None:
