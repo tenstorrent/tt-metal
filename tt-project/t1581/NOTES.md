@@ -73,3 +73,35 @@ requests). Timing then: sparse 13.77 / 13.45 / 13.47 s against dense 16.74 / 16.
   those figures are task 1474's tracking-shot row; task 1474 did not run bgstab on this request. Say so in the answer.
 - Next: seconds table (fasth3_ab.py table on out/flashsol125/results.jsonl vs dense), verify sol_dense_blocks and noise sha,
   FIRST note once the background ratio is read from the table, stop rule, result.json.
+
+## 23:46 EST 12-08: seconds read (job 339, one job, exit 0)
+
+Script: `tt-project/t1581/time1581.py` (through fasth3-cpu); rows `tt-project/t1581/times1581.jsonl`;
+table `/home/smarton/fasth3/private/flash/sol-tau125/SECONDS-flashsol125-vs-flashq256_10.txt`.
+Start noise equal on all three seeds. Record check: 47 blocks, dense [0, 1, 45, 46], tau 1.25, dense_steps 2.
+
+| arm | seed | call s | forwards s | forwards 3-6 each s | decode s |
+|---|---|---|---|---|---|
+| dense (job 135) | 44 / 42 / 43 | 15.422 / 15.127 / 15.134 | 13.302 / 13.350 / 13.373 | 2.218 / 2.224 / 2.228 | 1.304 / 1.311 / 1.297 |
+| Sol tau 1.25 (job 339) | 44 / 42 / 43 | 12.916 / 12.588 / 12.626 | 10.806 / 10.855 / 10.848 | 1.594 / 1.597 / 1.596 | 1.308 / 1.290 / 1.303 |
+
+Pairs: -2.506 / -2.539 / -2.508 s, mean -2.518 s (15.228 -> 12.710 s). Steady clips (seeds 42, 43): 15.13 -> 12.61 s.
+About 0.63 s less per sparse forward (28%), four sparse forwards. Other parts within 0.05 s. fasth3-reconcile D -> P (forwards): exit 0.
+Host load 60-74 in both jobs.
+
+Earlier A/B of the same stage: task 1474, tau 1.0 on this request on the older head: -2.96 to -2.98 s a clip
+(0.74 s a sparse forward when a dense forward took about 2.44 s). Tau 1.0 there = SolSchedule defaults
+(tau 1.0, forwards 1-2 dense, blocks 0-1 dense, sinks, pooled). Tau 1.0's background ratio on THIS request was
+never measured (the figures in RULE-add-1581.txt's history sentence are the tracking-shot row; the rule file is not rewritten).
+Task 1492: tau 1.0 on the moving-camera text scene, six-seed background mean 1.143 against 1.100: MISS.
+
+Our Sol code (tree 2cb1d70adf65): 64-token blocks, threshold q.mean(K) + tau*sqrt(q^2.var(K)), +-1 band, sinks kept,
+dropped blocks folded in as their mean K/V (pooled), mask rebuilt every forward, no top-k floor.
+(sol_prepass.py:57, :240-249, :374; sol_route_compute.cpp:285-303; policy.py:75-84)
+
+## Next step
+1. `qual1581` detached at 23:41 EST (about 10 min): check `tt-project/state/runs/5981/qual1581.rc`;
+   table `/home/smarton/fasth3/private/flash/sol-tau125/QUAL-flashsol125-vs-flashq256_10.txt`, last line `QUAL1581 DONE`.
+2. `ttp note "FIRST: ..."` with seconds and background ratio. Apply the per-seed stop rule. No second job.
+3. Look at pairs (line 9). VBench only through `fasth3-score --list` (never on blx04).
+4. result.json with the required lines; `ttp obligation receipt o569`.
