@@ -127,7 +127,8 @@ sfpi_inline sfpi::vFloat u23_to_fp32(sfpi::vUInt x) {
     return sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vMag>(x), sfpi::RoundMode::Nearest);
 }
 
-constexpr std::uint32_t MUL_INT32_CHUNK_MASK = 0x7ff;
+constexpr std::uint32_t MUL_INT32_CHUNK_BITS = 11;
+constexpr std::uint32_t MUL_INT32_CHUNK_MASK = (1u << MUL_INT32_CHUNK_BITS) - 1;
 
 template <bool APPROXIMATION_MODE>
 inline void mul_int32_unary_init() {
@@ -146,13 +147,13 @@ inline void mul_int32_unary_init() {
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 void calculate_mul_int32(std::uint32_t scalar) {
     const sfpi::vFloat s0 = u23_to_fp32(scalar & MUL_INT32_CHUNK_MASK);
-    const sfpi::vFloat s1 = u23_to_fp32((scalar >> 11) & MUL_INT32_CHUNK_MASK);
-    const sfpi::vFloat s2 = u23_to_fp32(scalar >> 22);
+    const sfpi::vFloat s1 = u23_to_fp32((scalar >> MUL_INT32_CHUNK_BITS) & MUL_INT32_CHUNK_MASK);
+    const sfpi::vFloat s2 = u23_to_fp32(scalar >> (2 * MUL_INT32_CHUNK_BITS));
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vUInt x = sfpi::dst_reg[0].mode<sfpi::DataLayout::U32>();
-        sfpi::vFloat x2 = u23_to_fp32(x >> 22);
-        sfpi::vFloat x1 = u23_to_fp32((x >> 11) & sfpi::vConstIntPrgm0);
+        sfpi::vFloat x2 = u23_to_fp32(x >> (2 * MUL_INT32_CHUNK_BITS));
+        sfpi::vFloat x1 = u23_to_fp32((x >> MUL_INT32_CHUNK_BITS) & sfpi::vConstIntPrgm0);
         sfpi::vFloat x0 = u23_to_fp32(x & sfpi::vConstIntPrgm0);
 
         sfpi::vFloat top = x0 * s2 + sfpi::vConstFloatPrgm2;
@@ -164,8 +165,8 @@ void calculate_mul_int32(std::uint32_t scalar) {
 
         // The shifts push the sign and exponent bits of mid and top past bit 31, so only low needs exman.
         sfpi::vUInt result = sfpi::exman(low);
-        result += sfpi::as<sfpi::vUInt>(mid) << 11;
-        result += sfpi::as<sfpi::vUInt>(top) << 22;
+        result += sfpi::as<sfpi::vUInt>(mid) << MUL_INT32_CHUNK_BITS;
+        result += sfpi::as<sfpi::vUInt>(top) << (2 * MUL_INT32_CHUNK_BITS);
         sfpi::dst_reg[0].mode<sfpi::DataLayout::U32>() = result;
         sfpi::dst_reg++;
     }
