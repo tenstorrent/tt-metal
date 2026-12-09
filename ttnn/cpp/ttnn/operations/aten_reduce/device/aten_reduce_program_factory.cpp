@@ -4,13 +4,12 @@
 #include "aten_reduce_program_factory.hpp"
 
 #include <algorithm>
-#include <array>
 #include <optional>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
+#include <tt-metalium/circular_buffer_constants.h>
 #include <tt-metalium/constants.hpp>
 #include <tt-metalium/hal.hpp>
 #include <tt-metalium/host_api.hpp>
@@ -40,8 +39,6 @@ constexpr uint32_t kSumIdentityBits = 0;
 constexpr uint32_t kRowsPerGroup = 4;
 // row_packed landing slots start aligned to Blackhole's DRAM read alignment (the reader's land_stride).
 constexpr uint32_t kLandingAlignBytes = 64;
-// ComputeConfigDescriptor.unpack_to_dest_mode length (the Python's NUM_CIRCULAR_BUFFERS).
-constexpr uint32_t kUnpackModeSlots = 64;
 
 std::string aten_reduce_kernel_path(const char* name) { return std::string(kAtenReduceKernelDir) + name; }
 
@@ -81,20 +78,28 @@ std::optional<AtenReduceFold> aten_reduce_fold_config(ReduceOp op, planner::Dtyp
     return std::nullopt;
 }
 
-// The Python's _pad_mask_args: the compute PadCursor's counters over the core's stream position from s0.
-std::array<uint32_t, 5> aten_reduce_pad_mask_tail(const planner::StreamGeometry& geo, uint32_t s0) {
-    const uint32_t w_mod = geo.mask_w_cols != 0 ? geo.red_axes[0][0] : 1;
+// The Python's _pad_mask_args: the compute PadCursor's periods (the same on every core); a core's counters are its
+// stream position s0 mod w_mod and mod h_mod.
+struct AtenReducePadMask {
+    uint32_t w_mod = 1;
     uint32_t h_mod = 1;
     uint32_t h_thr = 1;
+};
+
+AtenReducePadMask aten_reduce_pad_mask(const planner::StreamGeometry& geo) {
+    AtenReducePadMask pad;
+    if (geo.mask_w_cols != 0) {
+        pad.w_mod = geo.red_axes[0][0];
+    }
     if (geo.mask_h_rows != 0) {
         uint32_t inner = 1;
         for (uint32_t i = 0; i < geo.h_axis; ++i) {
             inner *= geo.red_axes[i][0];
         }
-        h_mod = inner * geo.red_axes[geo.h_axis][0];
-        h_thr = inner * (geo.red_axes[geo.h_axis][0] - 1);
+        pad.h_mod = inner * geo.red_axes[geo.h_axis][0];
+        pad.h_thr = inner * (geo.red_axes[geo.h_axis][0] - 1);
     }
-    return {w_mod, s0 % w_mod, h_mod, h_thr, s0 % h_mod};
+    return pad;
 }
 
 void aten_reduce_add_cb(
@@ -375,7 +380,22 @@ ProgramDescriptor AtenReduceProgramFactory::create_descriptor(
         TensorAccessorArgs(with_indices ? *indices->buffer() : *primary.buffer()).append_to(ct);
         writer.compile_time_args = std::move(ct);
     }
-    writer.emplace_common_runtime_args({primary.buffer()});  // writer_common::OUT_ADDR
+    {
+        KernelDescriptor::RTArgList common;
+        common.push_back(primary.buffer());                                     // writer_common::OUT_ADDR
+        common.push_back(with_indices ? indices->buffer() : primary.buffer());  // writer_common::IDX_ADDR
+        if (general) {
+            common.push_back(geo.out_tile_rows());  // writer_general_common::OUT_TILE_ROWS
+            common.push_back(geo.out_tile_cols());
+            common.push_back(geo.out_h);
+            common.push_back(geo.out_w);
+            common.push_back(geo.unit_row_stride != 0 ? 1u : 0u);
+            common.push_back(geo.unit_col_stride != 0 ? 1u : 0u);  // writer_general_common::HAS_UNIT_COLS
+        } else {
+            common.push_back(plan.h_tiles);  // writer_last_dim_common::H_TILES
+        }
+        writer.emplace_common_runtime_args(common);
+    }
     writer.config = WriterConfigDescriptor{};
 
     // ---- compute ----
@@ -430,7 +450,7 @@ ProgramDescriptor AtenReduceProgramFactory::create_descriptor(
     }
     {
         // float32 operands bypass SrcA / SrcB on every CB compute unpacks into DEST
-        ComputeConfigDescriptor::UnpackToDestModes modes(kUnpackModeSlots, UnpackToDestMode::Default);
+        ComputeConfigDescriptor::UnpackToDestModes modes(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
         for (const uint32_t cb_index :
              {ar::cb::INPUT_TILES, ar::cb::GATHERED_PARTIALS, ar::cb::SLICE_ACCUMULATOR, ar::cb::GATHERED_INDICES}) {
             modes[cb_index] = UnpackToDestMode::UnpackToDestFp32;
@@ -443,10 +463,32 @@ ProgramDescriptor AtenReduceProgramFactory::create_descriptor(
         };
     }
 
-    // ---- per-core runtime args ----
+    // ---- compute common args (the same on every core) ----
     const bool select_tail = select || fold.has_value();
-    const std::vector<uint32_t> select_args = select_tail ? geo.select_args(row_packed) : std::vector<uint32_t>{};
-    Buffer* idx_buffer = with_indices ? indices->buffer() : primary.buffer();
+    const AtenReducePadMask pad = (general && !select_tail) ? aten_reduce_pad_mask(geo) : AtenReducePadMask{};
+    {
+        KernelDescriptor::CommonRuntimeArgs common;
+        if (general) {
+            common.push_back(geo.unit_stream);  // compute_general_common::UNIT_STREAM
+            common.push_back(plan.inv_n_bits);  // compute_general_common::INV_N_BITS
+            if (select_tail) {
+                const std::vector<uint32_t> select_args = geo.select_args(row_packed);  // compute_select_common
+                common.insert(common.end(), select_args.begin(), select_args.end());
+            } else {
+                common.push_back(pad.w_mod);  // compute_sum_common::W_MOD
+                common.push_back(pad.h_mod);  // compute_sum_common::H_MOD
+                common.push_back(pad.h_thr);  // compute_sum_common::H_THR
+                TT_FATAL(
+                    common.size() == ar::compute_sum_common::COUNT,
+                    "aten_reduce: compute sum common args out of sync with aten_reduce_args.hpp");
+            }
+        } else {
+            common.push_back(plan.inv_n_bits);  // compute_last_dim_common::INV_N_BITS
+        }
+        compute.common_runtime_args = std::move(common);
+    }
+
+    // ---- per-core runtime args ----
     reader.runtime_args.reserve(plan.cores.size());
     writer.runtime_args.reserve(plan.cores.size());
     compute.runtime_args.reserve(plan.cores.size());
@@ -472,7 +514,7 @@ ProgramDescriptor AtenReduceProgramFactory::create_descriptor(
         reader.runtime_args.emplace_back(cp.logical, std::move(reader_args));
 
         if (general) {
-            std::vector<std::variant<uint32_t, Buffer*>> writer_args(ar::writer_general_rt::COUNT, 0u);
+            KernelDescriptor::CoreRuntimeArgs writer_args(ar::writer_general_rt::COUNT, 0u);
             writer_args[ar::writer_general_rt::OT_START] = cp.ot_start;
             writer_args[ar::writer_general_rt::U0] = cp.u0;
             writer_args[ar::writer_general_rt::N_UNITS] = cp.n_units;
@@ -480,28 +522,17 @@ ProgramDescriptor AtenReduceProgramFactory::create_descriptor(
             writer_args[ar::writer_general_rt::MEMBER] = cp.member;
             writer_args[ar::writer_general_rt::ROOT_X] = static_cast<uint32_t>(root_virtual.x);
             writer_args[ar::writer_general_rt::ROOT_Y] = static_cast<uint32_t>(root_virtual.y);
-            writer_args[ar::writer_general_rt::OUT_TILE_ROWS] = geo.out_tile_rows();
-            writer_args[ar::writer_general_rt::OUT_TILE_COLS] = geo.out_tile_cols();
-            writer_args[ar::writer_general_rt::OUT_H] = geo.out_h;
-            writer_args[ar::writer_general_rt::OUT_W] = geo.out_w;
-            writer_args[ar::writer_general_rt::HAS_UNIT_ROWS] = geo.unit_row_stride != 0 ? 1u : 0u;
-            writer_args[ar::writer_general_rt::HAS_UNIT_COLS] = geo.unit_col_stride != 0 ? 1u : 0u;
-            writer_args[ar::writer_general_rt::IDX_ADDR] = idx_buffer;
-            writer.emplace_runtime_args(cp.logical, writer_args);
+            writer.runtime_args.emplace_back(cp.logical, std::move(writer_args));
 
             KernelDescriptor::CoreRuntimeArgs compute_args(ar::compute_general_rt::TAIL, 0u);
             compute_args[ar::compute_general_rt::S0] = cp.s0;
             compute_args[ar::compute_general_rt::STREAM_TILES] = cp.stream_tiles;
-            compute_args[ar::compute_general_rt::UNIT_STREAM] = geo.unit_stream;
             compute_args[ar::compute_general_rt::IS_ROOT] = is_root;
             compute_args[ar::compute_general_rt::GATHER_COUNT] = cp.group_size;
-            compute_args[ar::compute_general_rt::INV_N_BITS] = plan.inv_n_bits;
-            if (select_tail) {
-                compute_args.insert(compute_args.end(), select_args.begin(), select_args.end());
-            } else {
+            if (!select_tail) {
                 compute_args.push_back(geo.ot_valid_rows(cp.ot_start));  // compute_sum_rt::ROOT_VALID_ROWS
-                const auto pad = aten_reduce_pad_mask_tail(geo, cp.s0);  // compute_sum_rt::W_MOD .. H_C
-                compute_args.insert(compute_args.end(), pad.begin(), pad.end());
+                compute_args.push_back(cp.s0 % pad.w_mod);               // compute_sum_rt::W_C
+                compute_args.push_back(cp.s0 % pad.h_mod);               // compute_sum_rt::H_C
                 TT_FATAL(
                     compute_args.size() == ar::compute_sum_rt::COUNT,
                     "aten_reduce: compute sum args out of sync with aten_reduce_args.hpp");
@@ -515,7 +546,6 @@ ProgramDescriptor AtenReduceProgramFactory::create_descriptor(
             writer_args[ar::writer_last_dim_rt::MEMBER] = cp.member;
             writer_args[ar::writer_last_dim_rt::ROOT_X] = static_cast<uint32_t>(root_virtual.x);
             writer_args[ar::writer_last_dim_rt::ROOT_Y] = static_cast<uint32_t>(root_virtual.y);
-            writer_args[ar::writer_last_dim_rt::H_TILES] = plan.h_tiles;
             writer_args[ar::writer_last_dim_rt::ROW_IN_IMAGE] = cp.ot_start % plan.h_tiles;
             writer.runtime_args.emplace_back(cp.logical, std::move(writer_args));
 
@@ -530,7 +560,6 @@ ProgramDescriptor AtenReduceProgramFactory::create_descriptor(
             compute_args[ar::compute_last_dim_rt::N_UNITS] = cp.n_units;
             compute_args[ar::compute_last_dim_rt::CORE_W_TILES] = core_w_tiles;
             compute_args[ar::compute_last_dim_rt::IS_ROOT] = is_root;
-            compute_args[ar::compute_last_dim_rt::INV_N_BITS] = plan.inv_n_bits;
             compute_args[ar::compute_last_dim_rt::PAD_POS] = pad_pos;
             compute.runtime_args.emplace_back(cp.logical, std::move(compute_args));
         }
@@ -550,9 +579,9 @@ void AtenReduceProgramFactory::override_runtime_arguments(
     AtenReduceOutputs& outputs,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     // The key (attributes + tensor specs) pins the plan: every CT arg, CB, semaphore and per-core work slot. A hit
-    // rewrites only the tensor addresses: x (reader common X_ADDR), the primary output (writer common OUT_ADDR) and,
-    // on general plans, the indices output (every core's writer IDX_ADDR). A slot already holding the call's address
-    // is left alone, so a hit that repeats the last one writes nothing.
+    // rewrites only the three tensor addresses, all common args: x (reader X_ADDR), the primary output (writer
+    // OUT_ADDR) and the indices output (writer IDX_ADDR, the primary's when there are none). A hit whose three
+    // addresses all match the slots (a repeat of the last call) writes nothing.
     const std::optional<Tensor>& values = outputs[output_slot::VALUES];
     const std::optional<Tensor>& indices = outputs[output_slot::INDICES];
     const Tensor& primary = values.has_value() ? *values : *indices;
@@ -561,27 +590,14 @@ void AtenReduceProgramFactory::override_runtime_arguments(
     const uint32_t idx_addr = indices.has_value() ? indices->buffer()->address() : out_addr;
 
     auto& reader_common = GetCommonRuntimeArgs(program, ar::kernel_index::READER);
-    if (reader_common[ar::reader_common::X_ADDR] != x_addr) {
-        reader_common[ar::reader_common::X_ADDR] = x_addr;
-    }
     auto& writer_common = GetCommonRuntimeArgs(program, ar::kernel_index::WRITER);
-    if (writer_common[ar::writer_common::OUT_ADDR] != out_addr) {
-        writer_common[ar::writer_common::OUT_ADDR] = out_addr;
+    if (reader_common[ar::reader_common::X_ADDR] == x_addr && writer_common[ar::writer_common::OUT_ADDR] == out_addr &&
+        writer_common[ar::writer_common::IDX_ADDR] == idx_addr) {
+        return;
     }
-
-    // Only the general writer's per-core list has IDX_ADDR (its length tells the variant apart).
-    auto& writer_grid = GetRuntimeArgs(program, ar::kernel_index::WRITER);
-    for (auto& column : writer_grid) {
-        for (auto& args : column) {
-            if (args.size() != ar::writer_general_rt::COUNT) {
-                continue;
-            }
-            if (args[ar::writer_general_rt::IDX_ADDR] == idx_addr) {
-                return;  // every core holds the same address: written on the last hit already
-            }
-            args[ar::writer_general_rt::IDX_ADDR] = idx_addr;
-        }
-    }
+    reader_common[ar::reader_common::X_ADDR] = x_addr;
+    writer_common[ar::writer_common::OUT_ADDR] = out_addr;
+    writer_common[ar::writer_common::IDX_ADDR] = idx_addr;
 }
 
 }  // namespace ttnn::operations::aten_reduce

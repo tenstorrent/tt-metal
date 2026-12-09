@@ -15,8 +15,7 @@ namespace ttnn::operations::aten_reduce {
 
 // One program for every variant (last-dim keepdim / general / select / fold), planned by planner::get_plan.
 // Kernels in ::aten_reduce::kernel_index order. A hit rewrites x's address (reader common X_ADDR), the primary
-// output's (writer common OUT_ADDR) and, on general plans, the indices output's per-core IDX_ADDR; the key fixes
-// everything else.
+// output's (writer common OUT_ADDR) and the indices output's (writer common IDX_ADDR); the key fixes everything else.
 struct AtenReduceProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const AtenReduceParams& attrs, const AtenReduceInputs& tensor_args, AtenReduceOutputs& outputs);

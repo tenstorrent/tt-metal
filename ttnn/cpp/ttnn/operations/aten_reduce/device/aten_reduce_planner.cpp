@@ -7,7 +7,6 @@
 #include <bit>
 #include <cmath>
 #include <cstddef>
-#include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -16,6 +15,7 @@
 #include <tt-metalium/constants.hpp>
 #include <tt-metalium/math.hpp>
 #include <tt-metalium/work_split.hpp>
+#include <tt_stl/reflection.hpp>
 
 #include "kernels/aten_reduce_args.hpp"
 
@@ -50,13 +50,13 @@ uint32_t planner_cores_per_row(
     if (2 * tile_rows > num_cores) {
         return 1;
     }
-    auto g = static_cast<uint32_t>(std::sqrt(static_cast<double>(w_tiles) / kCombineWeight) + 0.5);
+    auto g = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(w_tiles) / kCombineWeight)));
     g = std::min({g, w_tiles, num_cores / tile_rows, kMaxCoresPerRow});
     if (g < 2) {
         return 1;
     }
     if (fold_cores.has_value()) {
-        g = static_cast<uint32_t>(std::sqrt(static_cast<double>(w_tiles) / combine_weight) + 0.5);
+        g = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(w_tiles) / combine_weight)));
         g = std::min({g, tt::div_up(*fold_cores, tile_rows), w_tiles, num_cores / tile_rows, kMaxCoresPerRow});
         g = std::max(g, 2u);
     }
@@ -409,23 +409,16 @@ ReducePlan planner_solve(const PlanInputs& in) {
 
 struct PlanInputsHash {
     size_t operator()(const PlanInputs& p) const {
-        size_t h = std::hash<size_t>{}(p.shape.size());
-        auto mix = [&h](size_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
-        for (uint32_t d : p.shape) {
-            mix(d);
-        }
-        mix(p.reduced_dims.size());
-        for (uint32_t d : p.reduced_dims) {
-            mix(d);
-        }
-        mix(p.keepdim ? 1 : 0);
-        mix(static_cast<size_t>(p.op));
-        mix(static_cast<size_t>(p.dtype_class));
-        mix(static_cast<size_t>(p.x_dtype));
-        mix(p.grid_x);
-        mix(p.grid_y);
-        mix(p.num_dram_banks);
-        return h;
+        return ttsl::hash::hash_objects_with_default_seed(
+            p.shape,
+            p.reduced_dims,
+            p.keepdim,
+            p.op,
+            p.dtype_class,
+            p.x_dtype,
+            p.grid_x,
+            p.grid_y,
+            p.num_dram_banks);
     }
 };
 
@@ -502,10 +495,6 @@ DtypeClass dtype_class(SrcDtype src) {
 bool is_select(ReduceOp op) {
     return op == ReduceOp::AMAX || op == ReduceOp::AMIN || op == ReduceOp::MAX || op == ReduceOp::MIN ||
            op == ReduceOp::ARGMAX || op == ReduceOp::ARGMIN;
-}
-
-uint32_t select_cores_per_row(uint32_t tile_rows, uint32_t w_tiles, uint32_t num_cores) {
-    return planner_cores_per_row(tile_rows, w_tiles, num_cores, kCombineWeight, {});
 }
 
 std::vector<uint32_t> output_shape(const std::vector<uint32_t>& shape, const std::vector<uint32_t>& red, bool keepdim) {

@@ -98,13 +98,13 @@ struct OutputTileCursor {
         nr = has_unit_rows ? vr : 1;
         nc = has_unit_cols ? vc : 1;
     }
-    void init(uint32_t ot_start, uint32_t arg) {
-        out_h_tiles = get_arg_val<uint32_t>(arg++);
-        out_w_tiles = get_arg_val<uint32_t>(arg++);
-        out_h = get_arg_val<uint32_t>(arg++);
-        out_w = get_arg_val<uint32_t>(arg++);
-        has_unit_rows = get_arg_val<uint32_t>(arg++);
-        has_unit_cols = get_arg_val<uint32_t>(arg++);
+    void init(uint32_t ot_start, uint32_t arg) {  // arg: the geometry's first common arg
+        out_h_tiles = get_common_arg_val<uint32_t>(arg++);
+        out_w_tiles = get_common_arg_val<uint32_t>(arg++);
+        out_h = get_common_arg_val<uint32_t>(arg++);
+        out_w = get_common_arg_val<uint32_t>(arg++);
+        has_unit_rows = get_common_arg_val<uint32_t>(arg++);
+        has_unit_cols = get_common_arg_val<uint32_t>(arg++);
         ot = ot_start;
         owt = ot_start % out_w_tiles;
         oht = (ot_start / out_w_tiles) % out_h_tiles;
@@ -267,8 +267,8 @@ FORCE_INLINE void general_dims_writer(const OutArgs& out_args, const IdxArgs& id
     const uint32_t root_x = get_arg_val<uint32_t>(writer_general_rt::ROOT_X);
     const uint32_t root_y = get_arg_val<uint32_t>(writer_general_rt::ROOT_Y);
     OutputTileCursor o;
-    o.init(ot_start, writer_general_rt::OUT_TILE_ROWS);
-    const uint32_t idx_addr = get_arg_val<uint32_t>(writer_general_rt::IDX_ADDR);  // the indices output
+    o.init(ot_start, writer_general_common::OUT_TILE_ROWS);
+    const uint32_t idx_addr = get_common_arg_val<uint32_t>(writer_common::IDX_ADDR);  // the indices output
     constexpr bool grouped = cores_per_row > 1;
     // Perf 1, the value-only selection's writer twin (value_direct, PLACE_COL_TO_COL only): compute zeroed every lane
     // of the unit tile but column 0, which already sits at its output place, so the page is stored / sent as it is (no
@@ -600,7 +600,7 @@ void kernel_main() {
     const uint32_t member = get_arg_val<uint32_t>(writer_last_dim_rt::MEMBER);
     const uint32_t root_x = get_arg_val<uint32_t>(writer_last_dim_rt::ROOT_X);
     const uint32_t root_y = get_arg_val<uint32_t>(writer_last_dim_rt::ROOT_Y);
-    const uint32_t h_tiles = get_arg_val<uint32_t>(writer_last_dim_rt::H_TILES);      // Ht: tile rows per image
+    const uint32_t h_tiles = get_common_arg_val<uint32_t>(writer_last_dim_common::H_TILES);  // Ht: rows per image
     uint32_t row_in_image = get_arg_val<uint32_t>(writer_last_dim_rt::ROW_IN_IMAGE);  // out_tile_start mod Ht
 
     // ---- send_partial_block (contributor of a W-split group) ----

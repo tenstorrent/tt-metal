@@ -75,6 +75,23 @@ bool is_integer_src(SrcDtype src) {
            src == SrcDtype::UINT8;
 }
 
+// The torch dtype name of a src (kSrcs' key).
+std::string_view src_name(SrcDtype src) {
+    const auto* it = std::find_if(kSrcs.begin(), kSrcs.end(), [&](const auto& e) { return e.second == src; });
+    return it->first;
+}
+
+// dims as a list: None stays None; an int d is [d].
+std::optional<std::vector<int32_t>> dims_list(const std::optional<std::variant<int32_t, std::vector<int32_t>>>& dims) {
+    if (!dims.has_value()) {
+        return std::nullopt;
+    }
+    if (const auto* d = std::get_if<int32_t>(&*dims)) {
+        return std::vector<int32_t>{*d};
+    }
+    return std::get<std::vector<int32_t>>(*dims);
+}
+
 std::string dims_text(const std::optional<std::vector<int32_t>>& dims) {
     if (!dims.has_value()) {
         return "None";
@@ -119,13 +136,15 @@ std::vector<uint32_t> canonical_dims(uint32_t rank, const std::optional<std::vec
 
 std::variant<Tensor, std::tuple<Tensor, Tensor>> aten_reduce(
     const Tensor& x,
-    const std::optional<std::vector<int32_t>>& dims,
+    const std::optional<std::variant<int32_t, std::vector<int32_t>>>& dims_arg,
     const std::string& op,
     bool keepdim,
     const std::optional<std::string>& src,
     const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors) {
     namespace ar = operations::aten_reduce;
+    const std::optional<std::vector<int32_t>> dims = dims_list(dims_arg);
     // 1. op
     const auto* op_it = std::find_if(kOps.begin(), kOps.end(), [&](const auto& e) { return e.first == op; });
     if (op_it == kOps.end()) {
@@ -175,7 +194,8 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> aten_reduce(
     // 8. torch raises for these
     const bool integral = *src_dtype == SrcDtype::BOOL || is_integer_src(*src_dtype);
     if (reduce_op == ReduceOp::MEAN && integral) {
-        throw std::invalid_argument("aten_reduce: mean of a bool or integer x is undefined (torch raises)");
+        throw std::invalid_argument(
+            fmt::format("aten_reduce: mean of a {} x is undefined (torch raises)", src_name(*src_dtype)));
     }
     if ((reduce_op == ReduceOp::ARGMAX || reduce_op == ReduceOp::ARGMIN) && *src_dtype == SrcDtype::BOOL) {
         throw std::invalid_argument(fmt::format("aten_reduce: {} of a bool x is undefined (torch raises)", op));
@@ -203,6 +223,19 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> aten_reduce(
     const bool with_indices = ar::returns_indices(reduce_op);
     std::optional<Tensor> values_output;
     std::optional<Tensor> indices_output;
+    if (output_tensor.has_value()) {
+        TT_FATAL(
+            !output_tensors.has_value(), "aten_reduce: output_tensor: pass output_tensor or output_tensors, not both");
+        TT_FATAL(
+            !(with_values && with_indices),
+            "aten_reduce: output_tensor: {} returns (values, indices); pass output_tensors",
+            op);
+        if (with_values) {
+            values_output = output_tensor;
+        } else {
+            indices_output = output_tensor;
+        }
+    }
     if (output_tensors.has_value()) {
         const size_t expected = (with_values ? 1 : 0) + (with_indices ? 1 : 0);
         TT_FATAL(

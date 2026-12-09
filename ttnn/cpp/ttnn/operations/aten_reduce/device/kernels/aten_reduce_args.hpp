@@ -144,32 +144,34 @@ enum : uint32_t {
     COUNT  // the primary output's TensorAccessorArgs, then the indices output's (the primary's when none)
 };
 }  // namespace writer_ct
+// Common args: the primary output (values; argmax / argmin: indices), the indices output (the primary's when there
+// are no indices), then the variant's tail.
 namespace writer_common {
-enum : uint32_t { OUT_ADDR, COUNT };  // the primary output (values; argmax / argmin: indices)
+enum : uint32_t { OUT_ADDR, IDX_ADDR, COUNT };
 }  // namespace writer_common
-// Per-core args, general dims (the Python's slots 1..14).
-namespace writer_general_rt {
+// Common tail, general dims: the output-tile geometry (the Python's per-core slots 8..13, the same on every core).
+namespace writer_general_common {
 enum : uint32_t {
-    OT_START,
-    U0,
-    N_UNITS,
-    IS_ROOT,
-    MEMBER,
-    ROOT_X,
-    ROOT_Y,
-    OUT_TILE_ROWS,
+    OUT_TILE_ROWS = writer_common::COUNT,
     OUT_TILE_COLS,
     OUT_H,
     OUT_W,
     HAS_UNIT_ROWS,
     HAS_UNIT_COLS,
-    IDX_ADDR,  // the indices output (Buffer*; the primary output's when there are no indices)
     COUNT
 };
+}  // namespace writer_general_common
+// Common tail, last-dim keepdim variant: tile rows per image (the Python's per-core slot 7).
+namespace writer_last_dim_common {
+enum : uint32_t { H_TILES = writer_common::COUNT, COUNT };
+}  // namespace writer_last_dim_common
+// Per-core args, general dims (the Python's slots 1..7).
+namespace writer_general_rt {
+enum : uint32_t { OT_START, U0, N_UNITS, IS_ROOT, MEMBER, ROOT_X, ROOT_Y, COUNT };
 }  // namespace writer_general_rt
-// Per-core args, last-dim keepdim variant (the Python's slots 1..8).
+// Per-core args, last-dim keepdim variant (the Python's slots 1..6 and 8).
 namespace writer_last_dim_rt {
-enum : uint32_t { OT_START, NUM_OUT_TILES, IS_ROOT, MEMBER, ROOT_X, ROOT_Y, H_TILES, ROW_IN_IMAGE, COUNT };
+enum : uint32_t { OT_START, NUM_OUT_TILES, IS_ROOT, MEMBER, ROOT_X, ROOT_Y, ROW_IN_IMAGE, COUNT };
 }  // namespace writer_last_dim_rt
 
 // ---- compute ----
@@ -209,22 +211,34 @@ enum : uint32_t {
     COUNT
 };
 }  // namespace compute_ct
-// Per-core args, general dims: the fixed head, then one of two tails.
+// Per-core args, general dims: the fixed head, then (sum / mean) the core's tail.
 namespace compute_general_rt {
-enum : uint32_t { S0, STREAM_TILES, UNIT_STREAM, IS_ROOT, GATHER_COUNT, INV_N_BITS, TAIL };
+enum : uint32_t { S0, STREAM_TILES, IS_ROOT, GATHER_COUNT, TAIL };
 }  // namespace compute_general_rt
-// sum / mean tail (from compute_general_rt::TAIL): the root OT's valid rows, then the PadCursor counters.
+// sum / mean per-core tail (from compute_general_rt::TAIL): the root OT's valid rows, then the PadCursor's counters.
 namespace compute_sum_rt {
-enum : uint32_t { ROOT_VALID_ROWS = 6, W_MOD, W_C, H_MOD, H_THR, H_C, COUNT };
+enum : uint32_t { ROOT_VALID_ROWS = compute_general_rt::TAIL, W_C, H_C, COUNT };
 }  // namespace compute_sum_rt
-// select / fold tail: lane strides, the axis count, then (extent, index stride) per reduction axis.
-namespace compute_select_rt {
-enum : uint32_t { LANE_S_H = 6, LANE_S_W, N_AXES, AXES };
-}  // namespace compute_select_rt
+// Common args, general dims: the fixed head (the same on every core), then one of two tails.
+namespace compute_general_common {
+enum : uint32_t { UNIT_STREAM, INV_N_BITS, TAIL };
+}  // namespace compute_general_common
+// sum / mean common tail (from compute_general_common::TAIL): the PadCursor's periods.
+namespace compute_sum_common {
+enum : uint32_t { W_MOD = compute_general_common::TAIL, H_MOD, H_THR, COUNT };
+}  // namespace compute_sum_common
+// select / fold common tail: lane strides, the axis count, then (extent, index stride) per reduction axis.
+namespace compute_select_common {
+enum : uint32_t { LANE_S_H = compute_general_common::TAIL, LANE_S_W, N_AXES, AXES };
+}  // namespace compute_select_common
 // Per-core args, last-dim keepdim variant.
 namespace compute_last_dim_rt {
-enum : uint32_t { N_UNITS, CORE_W_TILES, IS_ROOT, INV_N_BITS, PAD_POS, COUNT };
+enum : uint32_t { N_UNITS, CORE_W_TILES, IS_ROOT, PAD_POS, COUNT };
 }  // namespace compute_last_dim_rt
+// Common args, last-dim keepdim variant.
+namespace compute_last_dim_common {
+enum : uint32_t { INV_N_BITS, COUNT };
+}  // namespace compute_last_dim_common
 
 // Kernel order in the ProgramDescriptor (= kernel handle in the cached Program).
 namespace kernel_index {
