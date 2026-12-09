@@ -42,10 +42,12 @@ SHARD = "model-00001-of-00001.safetensors"
 # (height, width) in pixels: 4 x 6 and 10 x 4 patches after the padding, so the second image has a grid the trace
 # was not captured with; then the first again, which must not keep any of the second's rows.
 IMAGES = [(56, 84), (130, 50), (56, 84)]
-# Videos, (frames, height, width) in pixels at 8 fps, so every frame is sampled, after the image IMAGES[1]: 7 frames on
-# that image's 10 x 4 grid, so only the frame count changes (chunks of 4 and 3), then 6 on a grid of their own (4 and
-# 2), then a third video with three independent blocks (4, 4 and 1).
-VIDEOS = [(7, 140, 56), (6, 112, 84), (9, 56, 84)]
+# Videos, (frames, height, width) in pixels at 8 fps, so every frame is sampled, after the image VIDEO_IMAGE: 7 frames
+# on that image's 12 x 14 grid, so only the frame count changes (chunks of 4 and 3), then 6 on a grid of their own (4
+# and 2), then a third video with three independent blocks (4, 4 and 1). All are over the smallest frames a video may
+# have (`MIN_CHUNK_TOKENS`).
+VIDEO_IMAGE = (168, 196)
+VIDEOS = [(7, 168, 196), (6, 196, 224), (9, 168, 196)]
 VIDEO_FPS = 8.0
 # Relative RMSE of a video chunk against the fp32 reference, or the bf16 reference's own if that is larger. On a few
 # small chunks of noise frames the fp32 reference is so sensitive that the bf16 reference is 27-40% off it (the device
@@ -151,7 +153,7 @@ def test_encode_video(mesh_device, sp_axis, num_links, weights, reference, tmp_p
 
     media.load(mesh_device, weights_path, "image", {})
     try:
-        image = random_array(*IMAGES[1])
+        image = random_array(*VIDEO_IMAGE)
         _, before, _ = encode(media, image)
         frame_counts = []
         for seed, (num_frames, height, width) in enumerate(VIDEOS):

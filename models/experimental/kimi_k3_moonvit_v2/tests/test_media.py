@@ -492,7 +492,7 @@ def test_stub_does_not_import_ttnn(media_args):
         f"media = KimiK3Media(*{media_args!r})\n"
         "media.load(None, '', 'image', {'stub_embeddings': True})\n"
         "item = media.prepare('image', np.zeros((30, 40, 3), np.uint8))\n"
-        "video = media.prepare('video', np.zeros((5, 30, 40, 3), np.uint8), fps=8.0)\n"
+        "video = media.prepare('video', np.zeros((5, 168, 224, 3), np.uint8), fps=8.0)\n"
         "media.encode([item, video], [memoryview(bytearray(media.stored_nbytes(i))) for i in (item, video)])\n"
         "media.close()\n"
         "assert 'ttnn' not in sys.modules, 'ttnn imported'\n"
@@ -535,10 +535,10 @@ def test_stub_encode_writes_a_value_prefill_reads(stub_media):
 @pytest.mark.parametrize("num_frames", [1, 5, 9])
 def test_stub_encode_writes_a_video_value_prefill_reads(media, num_frames):
     """Split encode's slot using only the descriptor and pad counts, as the service does for independent refs."""
-    item = media.prepare("video", np.stack([random_array(56, 84, seed=s) for s in range(num_frames)]), fps=8.0)
+    item = media.prepare("video", np.stack([random_array(168, 224, seed=s) for s in range(num_frames)]), fps=8.0)
     header, row = media.stored_row_layout(item)  # available to expansion before the encoder is loaded
     counts = [n for token, n in media.expansion(item) if token == media.placeholder_token_ids["video"]]
-    assert counts == [6] * ((num_frames + 3) // 4)
+    assert counts == [48] * ((num_frames + 3) // 4)
     assert (header, row) == (16, 2 * TEXT_HIDDEN)
     media.load(None, "", "video", {"stub_embeddings": True})
     buf = memoryview(bytearray(media.stored_nbytes(item)))

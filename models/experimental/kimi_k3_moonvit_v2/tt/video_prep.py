@@ -16,6 +16,16 @@ token counts its tests check against Moonshot's hosted K3 estimator:
   * If the sampled frames would exceed `IN_PATCH_LIMIT_VIDEO` patches, keep the frame size and sample fewer frames.
   * Group the sampled frames in fours; the last chunk may be shorter.
 
+Two limits are ours, not the processor's. They bound what one video costs the encoder and the prefill that reads
+its chunks, each chunk being one run of the encoder and one stored value with its own media ref:
+
+  * At most `MAX_FRAMES_PER_VIDEO` (640) sampled frames, 160 chunks. 640 is what the patch budget gives a 448x448
+    video, so only videos of smaller frames get fewer tokens than SGLang's plan gives them.
+  * At least `MIN_CHUNK_TOKENS` (39) tokens a chunk; a video of smaller frames is rejected. Kimi's prefill packs
+    four 2,560-token chunks into a forward and one page of its media metadata holds 231 refs, 57 a chunk. A
+    chunk's 7 timestamp tokens and 39 pads are 46 tokens, so no 2,560-token window overlaps more than 57 chunks;
+    at 38 pads it can overlap 58. 176x144 frames (42 tokens) pass, 168x168 (36) and 160x120 (30) do not.
+
 Each chunk becomes `grid_h * grid_w` tokens (the 2x2 merge, the frames averaged); its start time is its first
 frame's, from the source frame rate (`format_timestamp`).
 """
@@ -32,7 +42,9 @@ from .image_prep import ResizePlan, resize_array, resize_plan
 from .model_config import (
     IN_PATCH_LIMIT_EACH_FRAME,
     IN_PATCH_LIMIT_VIDEO,
+    MAX_FRAMES_PER_VIDEO,
     MAX_NUM_FRAMES_EACH_VIDEO,
+    MIN_CHUNK_TOKENS,
     SAMPLE_FPS,
     TEMPORAL_MERGE_KERNEL_SIZE,
     MoonViTConfig,
@@ -65,14 +77,20 @@ class VideoPlan(NamedTuple):
 
 def plan_video(num_frames: int, fps: float, width: int, height: int, config: MoonViTConfig) -> VideoPlan:
     """Which of `num_frames` source frames of width x height at `fps` frames a second to sample, and how each is
-    resized (SGLang's `_plan_k3_video`). ValueError for no frames or a frame rate that is not positive."""
+    resized (SGLang's `_plan_k3_video`, with at most `MAX_FRAMES_PER_VIDEO` frames). ValueError for no frames, a
+    frame rate that is not positive, or frames under `MIN_CHUNK_TOKENS` tokens."""
     if num_frames <= 0 or not fps > 0:
         raise ValueError(f"a video needs frames and a positive frame rate, got {num_frames} frames at {fps} fps")
     frame = resize_plan(width, height, frame_config(config))
+    chunk_tokens = frame.grid_h * frame.grid_w // 4
+    if chunk_tokens < MIN_CHUNK_TOKENS:
+        raise ValueError(
+            f"{width}x{height} video frames make {chunk_tokens} tokens a chunk, under the minimum of {MIN_CHUNK_TOKENS}"
+        )
     p = config.patch_size
     # The patches of the resized frame before its pad, as SGLang counts them for the budget.
     frame_patches = math.ceil(frame.new_w / p) * math.ceil(frame.new_h / p)
-    max_frames = IN_PATCH_LIMIT_VIDEO // frame_patches
+    max_frames = min(IN_PATCH_LIMIT_VIDEO // frame_patches, MAX_FRAMES_PER_VIDEO)
     if MAX_NUM_FRAMES_EACH_VIDEO is not None:
         max_frames = min(max_frames, MAX_NUM_FRAMES_EACH_VIDEO)
     sample_fps = min(SAMPLE_FPS, fps)
@@ -97,8 +115,8 @@ def video_chunks(
     multiples of 28; each chunk's start time (`format_timestamp`); and the plan. Each frame is resized as
     `image_prep.resize_array` resizes an image, at the per-frame limit, bit for bit.
 
-    ValueError for anything but a non-empty uint8 RGB [N, height, width, 3] array, or a frame rate that is not
-    positive."""
+    ValueError for anything but a non-empty uint8 RGB [N, height, width, 3] array, a frame rate that is not
+    positive, or frames under `MIN_CHUNK_TOKENS` tokens."""
     if frames.dtype != np.uint8 or frames.ndim != 4 or frames.shape[3] != 3 or 0 in frames.shape:
         raise ValueError(
             f"expected non-empty uint8 RGB frames [N, height, width, 3], got {frames.dtype} {frames.shape}"

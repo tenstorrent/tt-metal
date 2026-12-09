@@ -6,7 +6,7 @@ model's width (7168). One still image, or one video chunk of up to 4 frames, per
 each frame's position embeddings get the fixed time embedding, RoPE repeats per frame, attention runs over
 every frame together, and the merger averages each window over the frames (`tt/patch_merger.py`). Videos are
 sampled at up to 8 frames a second, each frame resized to 16,384 patches (a quarter of an image's), fewer frames
-over the 655,360-patch budget, and grouped in chunks of up to 4 (`tt/video_prep.py`, following SGLang's Kimi-K3
+over the 655,360-patch budget or over 640 frames, frames under 39 tokens a chunk rejected (both limits ours), and grouped in chunks of up to 4 (`tt/video_prep.py`, following SGLang's Kimi-K3
 video path, which matches Moonshot's hosted API; Moonshot has released no K3 video processor).
 
 Layout: a ring of 4 Blackhole chips along mesh axis 1 (`(1, 4)` mesh, 2 links, `FABRIC_2D_TORUS_X`);
