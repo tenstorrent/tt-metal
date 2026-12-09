@@ -17,6 +17,24 @@ import ttnn
 import ttml
 import ttml.distributed_checkpointing as dcp
 from bf16_ulp import assert_within_bf16_ulp
+from llama_safetensors_helpers import (
+    INTERMEDIATE,
+    MODEL_HEAD_DIM,
+    MODEL_HIDDEN,
+    N_HEADS,
+    N_KV_HEADS,
+    N_LAYERS,
+    SEQ_LEN,
+    VOCAB,
+    assert_same_tensors,
+    coverage_config,
+    e2e_config,
+    hf_tensors,
+    read_safetensors_dir,
+    save_checkpoint,
+    store_as,
+    write_hf_checkpoint,
+)
 from ttml.common.utils import build_causal_mask, permute_proj_rows, unpermute_proj_rows
 from ttml.models import EmbeddingPlacement, WeightTyingType
 from ttml.models.llama import (
@@ -43,7 +61,6 @@ from ttml.models.llama.safetensors_loader import (
     _canonical,
     _check_coverage,
     _check_sources,
-    _hf_name,
     _load_plan,
     _pad_to,
     _rules,
@@ -51,7 +68,15 @@ from ttml.models.llama.safetensors_loader import (
     _tp_axis,
 )
 from ttml.distributed_checkpointing._layouts import Identity, fused_segments
-from ttml.models.hf import HF_CONFIG_FILES, _export_dtype, check_fused_layout, split_hf_tensors
+from ttml.models.hf import (
+    HF_CONFIG_FILES,
+    _export_dtype,
+    check_fused_layout,
+    export_hf,
+    export_hf_from_checkpoint,
+    split_hf_tensors,
+    write_hf,
+)
 from ttml.parallel import TPStrategy
 
 HEAD_DIM = 8  # even: RoPE splits each head into two halves
@@ -351,6 +376,15 @@ class TestHelpers:
         with expect_error(RuntimeError, "must be even"):
             permute_proj_rows(np.zeros((6, 2)), 2)
 
+    @pytest.mark.parametrize("n_heads", [0, -2], ids=["zero", "negative"])
+    def test_permute_rejects_non_positive_heads(self, expect_error, n_heads):
+        with expect_error(RuntimeError, "must be positive"):
+            permute_proj_rows(np.zeros((8, 2)), n_heads)
+
+    def test_permute_rejects_scalar_array(self, expect_error):
+        with expect_error(RuntimeError, "at least a 1-D"):
+            permute_proj_rows(np.array(1.0), 2)
+
 
 class TestExportDtype:
     @pytest.mark.parametrize(
@@ -372,13 +406,6 @@ class TestExportDtype:
     def test_rejects_parameters_that_disagree(self, expect_error):
         with expect_error(ValueError, "pass dtype"):
             _export_dtype(None, {np.dtype(np.float32), np.dtype(ml_dtypes.bfloat16)})
-
-
-def save_checkpoint(directory, *shards: dict[str, np.ndarray]) -> None:
-    """Each dict as one HF-named shard file."""
-    save_file = pytest.importorskip("safetensors.numpy").save_file
-    for i, shard in enumerate(shards, 1):
-        save_file(shard, str(directory / f"model-{i:05d}-of-{len(shards):05d}.safetensors"))
 
 
 class TestReadCheckpoint:
@@ -456,31 +483,8 @@ _PER_LAYER_PRE_FUSION = (
 )
 
 
-N_LAYERS = 2
-N_HEADS = 4
-N_KV_HEADS = 2
-MODEL_HIDDEN = 128
-INTERMEDIATE = 128
-VOCAB = 128
-SEQ_LEN = 64
-MODEL_HEAD_DIM = MODEL_HIDDEN // N_HEADS
-
-
 def param_names(per_layer):
     return {*_TOP_LEVEL, *(f"Llama/blocks/{i}/{p}" for i in range(N_LAYERS) for p in per_layer)}
-
-
-def coverage_config(**overrides):
-    defaults = dict(
-        hidden_size=MODEL_HIDDEN,
-        num_attention_heads=N_HEADS,
-        num_key_value_heads=N_KV_HEADS,
-        num_hidden_layers=N_LAYERS,
-        intermediate_size=INTERMEDIATE,
-        vocab_size=VOCAB,
-        max_position_embeddings=SEQ_LEN,
-    )
-    return LlamaConfig(**{**defaults, **overrides})
 
 
 def hf_sources(param: str, tied: bool = False) -> tuple[str, ...]:
@@ -615,61 +619,6 @@ class TestSources:
 # ── End-to-end: a synthetic HF checkpoint through the real loader ──
 
 
-def e2e_config(tp_strategy: TPStrategy, placement: EmbeddingPlacement, tying=WeightTyingType.Disabled, **overrides):
-    return coverage_config(tp_strategy=tp_strategy, embedding_placement=placement, weight_tying=tying, **overrides)
-
-
-def hf_tensors(
-    vocab: int = VOCAB,
-    dtype=np.float32,
-    tied: bool = False,
-    hidden: int = MODEL_HIDDEN,
-    heads: int = N_HEADS,
-    kv_heads: int = N_KV_HEADS,
-) -> dict[str, np.ndarray]:
-    """A synthetic HF Llama checkpoint; real ones are bf16, so *dtype* covers that read path. *hidden*, *heads* and
-    *kv_heads* size the attention (the defaults are the coverage config's)."""
-    rng = np.random.default_rng(99)
-    head_dim = hidden // heads
-
-    def w(rows, cols):
-        return rng.standard_normal((rows, cols)).astype(dtype)
-
-    def gamma():
-        return rng.standard_normal(hidden).astype(dtype)
-
-    tensors = {
-        "model.embed_tokens.weight": w(vocab, hidden),
-        "lm_head.weight": w(vocab, hidden),
-        "model.norm.weight": gamma(),
-    }
-    if tied:
-        del tensors["lm_head.weight"]
-    for layer in range(N_LAYERS):
-        pfx = f"model.layers.{layer}"
-        tensors.update(
-            {
-                f"{pfx}.input_layernorm.weight": gamma(),
-                f"{pfx}.post_attention_layernorm.weight": gamma(),
-                f"{pfx}.self_attn.q_proj.weight": w(heads * head_dim, hidden),
-                f"{pfx}.self_attn.k_proj.weight": w(kv_heads * head_dim, hidden),
-                f"{pfx}.self_attn.v_proj.weight": w(kv_heads * head_dim, hidden),
-                f"{pfx}.self_attn.o_proj.weight": w(hidden, hidden),
-                f"{pfx}.mlp.gate_proj.weight": w(INTERMEDIATE, hidden),
-                f"{pfx}.mlp.up_proj.weight": w(INTERMEDIATE, hidden),
-                f"{pfx}.mlp.down_proj.weight": w(hidden, INTERMEDIATE),
-            }
-        )
-    return tensors
-
-
-def write_hf_checkpoint(directory, tensors: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    """Save *tensors* as two shard files, alternating tensors so each fused group spans both files."""
-    items = list(tensors.items())
-    save_checkpoint(directory, dict(items[0::2]), dict(items[1::2]))
-    return tensors
-
-
 def as_stored(param, array: np.ndarray) -> np.ndarray:
     """*array* as *param* stores it, so a read-back comparison can be exact: an fp32 parameter
     keeps the checkpoint's values, a bf16 one rounds them."""
@@ -690,17 +639,6 @@ def gather(tensor, shard_dim: int | None) -> np.ndarray:
             isinstance(placement, ttnn.PlacementShard) and placement.dim == shard_dim
         ), f"expected a shard on dim {shard_dim} over 'tp', got {sharding.placements}"
     return sharding.gather(tensor).astype(np.float32)
-
-
-def store_as(model, dtype) -> None:
-    """Store every parameter as *dtype*, as a run that trains in that precision does. New parameters are bf16."""
-    precision = (
-        ttml.autograd.PreferredPrecision.FULL
-        if dtype == ttnn.DataType.FLOAT32
-        else ttml.autograd.PreferredPrecision.HALF
-    )
-    for param in model.parameters().values():
-        param.set_value(param.get_value(precision))
 
 
 def read_param(params, name: str, shard_dim: int | None) -> np.ndarray:
@@ -972,6 +910,507 @@ class TestMatchesHuggingFace:
             assert_logits_match_hf(tmp_path, tied=False)
 
 
+# ── Export: the HF checkpoint back from a loaded model ──
+
+
+class TestSplitHfTensors:
+    """Device-free: ``split_hf_tensors`` undoes how a loader assembles a parameter from its HF tensors."""
+
+    def test_splits_a_fused_qkv_parameter_into_its_tensors(self):
+        """q and k come back in HF's row order, which the loader permutes for RoPE."""
+        hf = hf_tensors()
+        q_name = "model.layers.0.self_attn.q_proj.weight"
+        k_name = "model.layers.0.self_attn.k_proj.weight"
+        v_name = "model.layers.0.self_attn.v_proj.weight"
+        held = HfTensors(
+            (
+                HfTensor(q_name, hf[q_name].shape),
+                HfTensor(k_name, hf[k_name].shape),
+                HfTensor(v_name, hf[v_name].shape),
+            ),
+            transform=lambda q, k, v: [unpermute_proj_rows(q, N_HEADS), unpermute_proj_rows(k, N_KV_HEADS), v],
+            inverse=lambda q, k, v: [permute_proj_rows(q, N_HEADS), permute_proj_rows(k, N_KV_HEADS), v],
+        )
+        fused = fuse_qkv(hf[q_name], hf[k_name], hf[v_name], N_HEADS, N_KV_HEADS, tp_size=1)
+        split = split_hf_tensors(fused, held)
+        assert list(split) == [q_name, k_name, v_name]
+        for name in (q_name, k_name, v_name):
+            assert np.array_equal(split[name], hf[name]), f"{name}: not the checkpoint's"
+
+    def test_splits_a_fused_gate_up_parameter_into_its_tensors(self):
+        hf = hf_tensors()
+        gate_name = "model.layers.1.mlp.gate_proj.weight"
+        up_name = "model.layers.1.mlp.up_proj.weight"
+        held = HfTensors((HfTensor(gate_name, hf[gate_name].shape), HfTensor(up_name, hf[up_name].shape)))
+        fused = fuse_gate_up(hf[gate_name], hf[up_name], tp_size=1)
+        split = split_hf_tensors(fused, held)
+        assert list(split) == [gate_name, up_name]
+        for name in (gate_name, up_name):
+            assert np.array_equal(split[name], hf[name]), f"{name}: not the checkpoint's"
+
+    def test_refuses_rows_past_its_tensors(self, expect_error):
+        """A canonical parameter carries no vocab padding: extra rows mean the array is not canonical."""
+        vocab = VOCAB - 8
+        hf = hf_tensors(vocab=vocab)
+        held = HfTensors((HfTensor("model.embed_tokens.weight", (vocab, MODEL_HIDDEN)),))
+        padded = np.concatenate([hf["model.embed_tokens.weight"], np.ones((8, MODEL_HIDDEN), np.float32)])
+        with expect_error(RuntimeError, f"need a 2-D array of {vocab} rows"):
+            split_hf_tensors(padded, held)
+
+    def test_splits_1d_tensors_laid_side_by_side_in_one_row(self, expect_error):
+        """A fused bias holds its 1-D tensors as columns of its one row; the inverse runs on the 1-D blocks."""
+        k, v = np.arange(4, dtype=np.float32), np.arange(4, 10, dtype=np.float32)
+        held = HfTensors(
+            (HfTensor("k.bias", (4,)), HfTensor("v.bias", (6,))),
+            transform=lambda k, v: [k[::-1], v],
+            inverse=lambda k, v: [k[::-1], v],
+        )
+        split = split_hf_tensors(np.concatenate([k[::-1], v]).reshape(1, 1, 1, -1), held)
+        assert np.array_equal(split["k.bias"], k) and np.array_equal(split["v.bias"], v)
+        with expect_error(RuntimeError, "need one row of 10 values"):
+            split_hf_tensors(np.zeros((2, 10), np.float32), held)
+
+    def test_hf_tensor_and_hf_tensors_validation(self, expect_error):
+        with expect_error(ValueError, "1-D or 2-D HF tensor shape"):
+            HfTensor("x", (2, 3, 4))
+        with expect_error(ValueError, "must be positive"):
+            HfTensor("x", (4, 0))
+        with expect_error(ValueError, "at least one HfTensor"):
+            HfTensors(())
+        with expect_error(ValueError, "1-D or 2-D tensors, not both"):
+            HfTensors((HfTensor("w", (4, 2)), HfTensor("b", (4,))))
+        with expect_error(ValueError, "share one column count"):
+            HfTensors((HfTensor("a", (4, 2)), HfTensor("b", (4, 3))))
+        with expect_error(ValueError, "needs its inverse"):
+            HfTensors((HfTensor("w", (4, 2)),), transform=lambda x: [x])
+
+    def test_takes_the_parameters_4d_shape(self):
+        hf = hf_tensors()
+        name = "model.layers.0.mlp.down_proj.weight"
+        held = HfTensors((HfTensor(name, hf[name].shape),))
+        split = split_hf_tensors(hf[name].reshape(1, 1, *hf[name].shape), held)
+        assert np.array_equal(split[name], hf[name])
+
+    def test_rejects_non_unit_leading_dims(self, expect_error):
+        held = HfTensors((HfTensor("w", (4, 2)),))
+        with expect_error(RuntimeError, "leading dims"):
+            split_hf_tensors(np.zeros((2, 1, 4, 2), np.float32), held)
+
+    def test_rejects_column_mismatch_and_bad_inverse_output(self, expect_error):
+        held = HfTensors((HfTensor("a", (4, 2)), HfTensor("b", (4, 2))))
+        with expect_error(RuntimeError, r"shape \(8, 2\)"):
+            split_hf_tensors(np.zeros((8, 3), np.float32), held)
+
+        short_inv = HfTensors(
+            (HfTensor("a", (4, 2)), HfTensor("b", (4, 2))),
+            transform=lambda a, b: [a, b],
+            inverse=lambda a, b: [a],
+        )
+        with expect_error(RuntimeError, "inverse returned 1 blocks, expected 2"):
+            split_hf_tensors(np.zeros((8, 2), np.float32), short_inv)
+
+        transposed_inv = HfTensors(
+            (HfTensor("w", (4, 2)),),
+            transform=lambda w: [w],
+            inverse=lambda w: [w.T],
+        )
+        with expect_error(RuntimeError, r"block has shape \(2, 4\), expected \(4, 2\)"):
+            split_hf_tensors(np.zeros((4, 2), np.float32), transposed_inv)
+
+    def test_gives_a_norm_back_as_1d(self):
+        hf = hf_tensors()
+        held = HfTensors((HfTensor("model.norm.weight", (MODEL_HIDDEN,)),))
+        split = split_hf_tensors(hf["model.norm.weight"].reshape(1, -1), held)
+        assert split["model.norm.weight"].shape == (MODEL_HIDDEN,)
+        assert np.array_equal(split["model.norm.weight"], hf["model.norm.weight"])
+
+    def test_copies_out_of_the_parameter(self):
+        hf = hf_tensors()
+        name = "model.layers.0.mlp.down_proj.weight"
+        held = HfTensors((HfTensor(name, hf[name].shape),))
+        values = hf[name].copy()
+        split = split_hf_tensors(values, held)
+        values[:] = 0.0
+        assert np.array_equal(split[name], hf[name]), "the split tensor is a view of the parameter's values"
+
+    def test_needs_the_rows_of_every_tensor(self, expect_error):
+        held = HfTensors((HfTensor("q", (128, MODEL_HIDDEN)), HfTensor("k", (64, MODEL_HIDDEN))))
+        with expect_error(RuntimeError, "need a 2-D array of 192 rows"):
+            split_hf_tensors(np.zeros((191, MODEL_HIDDEN), np.float32), held)
+
+
+class TestCheckFusedLayout:
+    """Device-free: dcp's row order for a fused parameter must be the one the HF tensors an export cuts it into imply,
+    or the export would cut q, k and v in the wrong places while the row total still adds up."""
+
+    QKV = HfTensors((HfTensor("q", (128, 32)), HfTensor("k", (64, 32)), HfTensor("v", (64, 32))))
+    TP2_ROWS = (1, 1, 2, 1)  # the tp_split of a column-parallel weight over two shards
+
+    def test_the_declared_segments_pass(self):
+        check_fused_layout("qkv", self.QKV, fused_segments(2, (128, 64, 64), 2), self.TP2_ROWS)
+
+    def test_a_weight_not_split_over_tp_has_nothing_to_reorder(self):
+        check_fused_layout("qkv", self.QKV, Identity(), (1, 1, 1, 1))
+
+    def test_segments_that_disagree_with_the_hf_tensors_are_refused(self, expect_error):
+        # The same 256 rows declared as [k; q; v]: the total agrees, the blocks do not.
+        with expect_error(ValueError, "disagree"):
+            check_fused_layout("qkv", self.QKV, fused_segments(2, (64, 128, 64), 2), self.TP2_ROWS)
+
+    def test_a_fused_weight_split_over_tp_without_a_declaration_is_refused(self, expect_error):
+        with expect_error(ValueError, "disagree"):
+            check_fused_layout("qkv", self.QKV, Identity(), self.TP2_ROWS)
+
+    def test_hf_tensors_that_do_not_split_over_the_shards_are_refused(self, expect_error):
+        with expect_error(ValueError, "cannot split over 3 TP shards"):
+            check_fused_layout("qkv", self.QKV, Identity(), (1, 1, 3, 1))
+
+    def test_1d_tensors_are_checked_along_the_one_row(self, expect_error):
+        kv_bias = HfTensors((HfTensor("k", (64,)), HfTensor("v", (64,))))
+        check_fused_layout("kv_bias", kv_bias, fused_segments(3, (64, 64), 2), (1, 1, 1, 2))
+        with expect_error(ValueError, "disagree"):
+            check_fused_layout("kv_bias", kv_bias, Identity(), (1, 1, 1, 2))
+
+    def test_a_parameter_of_one_tensor_is_not_checked(self):
+        check_fused_layout("o", HfTensors((HfTensor("o", (32, 32)),)), Identity(), self.TP2_ROWS)
+
+    @pytest.mark.parametrize("tp_split", [(), (2,)], ids=["0d", "1d"])
+    def test_rejects_tp_split_with_too_few_dims(self, expect_error, tp_split):
+        with expect_error(ValueError, "at least 2-D tp_split"):
+            check_fused_layout("qkv", self.QKV, Identity(), tp_split)
+
+
+class TestHfLayout:
+    """Device-free: the layout is built from the config, as for a checkpoint with no model."""
+
+    @pytest.mark.parametrize("tying", TYINGS, ids=lambda v: v.name)
+    def test_names_every_tensor_of_the_checkpoint_once(self, tying):
+        hf = hf_tensors(tied=tying == WeightTyingType.Enabled)
+        layout = hf_layout(coverage_config(weight_tying=tying), param_names(_PER_LAYER_FUSED))
+        tensors = [tensor for held in layout.values() for tensor in held.tensors]
+        assert sorted(tensor.name for tensor in tensors) == sorted(hf)
+        assert {tensor.name: tensor.shape for tensor in tensors} == {name: value.shape for name, value in hf.items()}
+
+    def test_holds_the_vocab_without_its_padding(self):
+        vocab = VOCAB - 8
+        layout = hf_layout(coverage_config(vocab_size=vocab), param_names(_PER_LAYER_FUSED))
+        for param in ("Llama/tok_emb/weight", "Llama/fc/weight"):
+            (tensor,) = layout[param].tensors
+            assert tensor.shape == (vocab, MODEL_HIDDEN), param
+
+    def test_only_qkv_reorders_its_rows(self):
+        layout = hf_layout(coverage_config())
+        reordered = {param for param, held in layout.items() if held.transform is not None}
+        assert reordered == {f"Llama/blocks/{i}/attention/qkv_linear/weight" for i in range(N_LAYERS)}
+        assert all((held.transform is None) == (held.inverse is None) for held in layout.values())
+
+    @pytest.mark.parametrize("tied", _TIED_NAMES)
+    def test_a_tied_embedding_goes_by_the_models_name(self, tied):
+        names = (param_names(_PER_LAYER_FUSED) - set(_TIED_NAMES)) | {tied}
+        layout = hf_layout(coverage_config(weight_tying=WeightTyingType.Enabled), names)
+        assert set(_TIED_NAMES) & set(layout) == {tied}
+        (tensor,) = layout[tied].tensors
+        assert tensor.name == "model.embed_tokens.weight"
+
+
+class TestWriteHf:
+    """Device-free: validation, error paths, and atomic replacement in ``write_hf``."""
+
+    LAYOUT = {
+        "a": HfTensors((HfTensor("a.weight", (4, 2)),)),
+        "b": HfTensors((HfTensor("b.weight", (4, 2)),)),
+    }
+
+    def test_rejects_unmapped_duplicate_and_missing_parameters(self, tmp_path, expect_error):
+        w = np.zeros((4, 2), np.float32)
+        with expect_error(NotImplementedError, "extra"):
+            write_hf([("extra", w)], self.LAYOUT, tmp_path / "u", np.float32)
+        assert not (tmp_path / "u").exists()
+
+        with expect_error(RuntimeError, "given twice"):
+            write_hf([("a", w), ("a", w)], self.LAYOUT, tmp_path / "d", np.float32)
+        assert not (tmp_path / "d").exists()
+
+        with expect_error(RuntimeError, "no values were given"):
+            write_hf([("a", w)], self.LAYOUT, tmp_path / "m", np.float32)
+        assert not (tmp_path / "m").exists()
+
+    def test_rejects_duplicate_hf_tensor_names_and_bad_dtype(self, tmp_path, expect_error):
+        dup = {
+            "a": HfTensors((HfTensor("same.weight", (4, 2)),)),
+            "b": HfTensors((HfTensor("same.weight", (4, 2)),)),
+        }
+        with expect_error(ValueError, "duplicate HF tensor name"):
+            write_hf([], dup, tmp_path / "dup", np.float32)
+        with expect_error(ValueError, "float64"):
+            write_hf([], self.LAYOUT, tmp_path / "f64", np.float64)
+        with expect_error(ValueError, "at least one parameter"):
+            write_hf([], {}, tmp_path / "empty", np.float32)
+        file_out = tmp_path / "not_a_dir"
+        file_out.write_bytes(b"file")
+        with expect_error(NotADirectoryError, "not a directory"):
+            write_hf([], self.LAYOUT, file_out, np.float32)
+
+    def test_validates_hf_source_dir_and_preserves_prior_export_on_error(self, tmp_path, expect_error):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "config.json").write_text("{}")
+        earlier = src / "model.safetensors"
+        earlier.write_bytes(b"keep me")
+
+        with expect_error(FileNotFoundError, "hf_source_dir"):
+            write_hf([], self.LAYOUT, tmp_path / "out", np.float32, hf_source_dir=tmp_path / "missing")
+        with expect_error(ValueError, "different directories"):
+            write_hf([], self.LAYOUT, src, np.float32, hf_source_dir=src)
+        assert earlier.read_bytes() == b"keep me"
+
+        # Mid-stream failure leaves an existing export untouched.
+        out = tmp_path / "existing"
+        out.mkdir()
+        prev = out / "model.safetensors"
+        prev.write_bytes(b"prior export")
+
+        def failing_stream():
+            yield "a", np.zeros((4, 2), np.float32)
+            raise RuntimeError("boom")
+
+        with expect_error(RuntimeError, "boom"):
+            write_hf(failing_stream(), self.LAYOUT, out, np.float32)
+        assert sorted(p.name for p in out.iterdir()) == ["model.safetensors"]
+        assert prev.read_bytes() == b"prior export"
+
+    def test_sharded_then_single_file_removes_stale_shards_and_index(self, tmp_path):
+        a = np.arange(8, dtype=np.float32).reshape(4, 2)
+        b = np.arange(8, 16, dtype=np.float32).reshape(4, 2)
+        out = tmp_path / "out"
+        write_hf([("a", a), ("b", b)], self.LAYOUT, out, np.float32, max_shard_size=40)
+        assert (out / "model.safetensors.index.json").is_file()
+        assert len(list(out.glob("model-*-of-*.safetensors"))) == 2
+
+        write_hf([("a", a), ("b", b)], self.LAYOUT, out, np.float32)
+        assert sorted(p.name for p in out.iterdir()) == ["model.safetensors"]
+        assert_same_tensors(read_safetensors_dir(out), {"a.weight": a, "b.weight": b})
+
+
+class TestExportHfFromCheckpointValidation:
+    """Device-free: ``export_hf_from_checkpoint`` validates keys, shapes, and dtypes before touching out_dir."""
+
+    @staticmethod
+    def _write_fake_index(ckpt_dir, entries: dict) -> None:
+        from ttml.distributed_checkpointing._index import Index
+
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        index = Index(checkpoint_id="test", world={}, files=[], entries=entries, scalars={})
+        (ckpt_dir / "index.json").write_text(json.dumps(index.to_json()))
+
+    @staticmethod
+    def _entry(key: str, shape: tuple[int, ...], dtype: str = "BF16", role: str = "param"):
+        from ttml.distributed_checkpointing._index import Entry
+        from ttml.distributed_checkpointing._topology import Label, Placement
+
+        label = Label.normalized([Placement.replicate()], [1], [(0,)], rank=len(shape))
+        return Entry(
+            key=key,
+            role=role,
+            dtype=dtype,
+            layout="TILE",
+            global_shape=shape,
+            canonical_shape=shape,
+            transform=Identity(),
+            label=label,
+            tp_split=(1,) * len(shape),
+            chunks=[],
+            live_keys=(key,),
+        )
+
+    def test_refuses_unmapped_missing_shape_mismatch_and_unsupported_dtype(self, tmp_path, expect_error):
+        layout = {"a": HfTensors((HfTensor("a.weight", (4, 2)),))}
+
+        ckpt_unmapped = tmp_path / "unmapped"
+        self._write_fake_index(
+            ckpt_unmapped,
+            {"model/a": self._entry("model/a", (1, 1, 4, 2)), "model/b": self._entry("model/b", (1, 1, 4, 2))},
+        )
+        with expect_error(NotImplementedError, "b"):
+            export_hf_from_checkpoint(ckpt_unmapped, layout, tmp_path / "o1")
+        assert not (tmp_path / "o1").exists()
+
+        ckpt_missing = tmp_path / "missing"
+        self._write_fake_index(ckpt_missing, {})
+        with expect_error(RuntimeError, "has no parameters"):
+            export_hf_from_checkpoint(ckpt_missing, layout, tmp_path / "o2")
+        assert not (tmp_path / "o2").exists()
+
+        ckpt_shape = tmp_path / "shape"
+        self._write_fake_index(ckpt_shape, {"model/a": self._entry("model/a", (1, 1, 4, 3))})
+        with expect_error(RuntimeError, "canonical shape"):
+            export_hf_from_checkpoint(ckpt_shape, layout, tmp_path / "o3")
+        assert not (tmp_path / "o3").exists()
+
+        ckpt_dtype = tmp_path / "dtype"
+        self._write_fake_index(ckpt_dtype, {"model/a": self._entry("model/a", (1, 1, 4, 2), dtype="I32")})
+        with expect_error(ValueError, "saved as I32"):
+            export_hf_from_checkpoint(ckpt_dtype, layout, tmp_path / "o4")
+        assert not (tmp_path / "o4").exists()
+
+    def test_callable_layout_receives_only_model_param_names(self, tmp_path, expect_error):
+        ckpt = tmp_path / "mixed_roles"
+        self._write_fake_index(
+            ckpt,
+            {
+                "model/a": self._entry("model/a", (1, 1, 4, 2), dtype="I32", role="param"),
+                "model/buf": self._entry("model/buf", (1, 1, 4, 2), role="buffer"),
+                "optimizer/m/a": self._entry("optimizer/m/a", (1, 1, 4, 2), role="optimizer_state"),
+            },
+        )
+        seen: list[str] = []
+
+        def build_layout(names):
+            seen.extend(sorted(names))
+            return {"a": HfTensors((HfTensor("a.weight", (4, 2)),))}
+
+        with expect_error(ValueError, "saved as I32"):
+            export_hf_from_checkpoint(ckpt, build_layout, tmp_path / "out")
+        assert seen == ["a"]
+
+
+def loaded_model(directory, dtype=ml_dtypes.bfloat16, stored=None, **config_overrides):
+    """A model, its parameters stored as *stored* (the model's default if None), loaded from a synthetic checkpoint of
+    *dtype* written to *directory*; and that checkpoint's tensors."""
+    directory.mkdir()
+    vocab = config_overrides.get("vocab_size", VOCAB)
+    tied = config_overrides.get("weight_tying") == WeightTyingType.Enabled
+    hf = write_hf_checkpoint(directory, hf_tensors(vocab=vocab, dtype=dtype, tied=tied))
+    model = Llama(coverage_config(**config_overrides))
+    if stored is not None:
+        store_as(model, stored)
+    load_from_safetensors(model, directory)
+    return model, hf
+
+
+# A few tensors of the synthetic checkpoint each: it is about 450 kB of bf16.
+SHARD_BYTES = 100_000
+
+
+@pytest.mark.requires_device
+class TestExportHfModel:
+    """Single-device export tests (placed before ``tp_mesh`` classes so they run on a single device)."""
+
+    @pytest.mark.parametrize("tied", [False, True], ids=["untied", "tied"])
+    def test_reproduces_a_save_pretrained_checkpoint(self, tmp_path, tied):
+        """bf16 in, bf16 out: the export of a loaded model is its checkpoint bit for bit, a tied embedding written once
+        as HF writes it, with the config and tokenizer files copied alongside."""
+        source = tmp_path / "source"
+        hf_llama(source, tied)
+        model = Llama(LlamaConfig.from_hf(source, max_position_embeddings=SEQ_LEN))
+        load_from_safetensors(model, source)
+
+        export = export_hf_model(model, tmp_path / "export", hf_source_dir=source)
+
+        exported = read_safetensors_dir(export)
+        assert_same_tensors(exported, read_safetensors_dir(source))
+        assert ("lm_head.weight" in exported) != tied
+        copied = [name for name in HF_CONFIG_FILES if (source / name).is_file()]
+        assert "config.json" in copied
+        for name in copied:
+            assert (export / name).read_bytes() == (source / name).read_bytes(), name
+
+    def test_sharded_export_reloads_with_transformers_from_pretrained(self, tmp_path):
+        """A sharded export with config files reloads via HuggingFace's AutoModelForCausalLM.from_pretrained."""
+        transformers = pytest.importorskip("transformers")
+        torch = pytest.importorskip("torch")
+        source = tmp_path / "source"
+        ids, _ = hf_llama(source, tied=False)
+        model = Llama(LlamaConfig.from_hf(source, max_position_embeddings=SEQ_LEN))
+        load_from_safetensors(model, source)
+
+        export = export_hf_model(model, tmp_path / "export", hf_source_dir=source, max_shard_size=SHARD_BYTES)
+        assert (export / "model.safetensors.index.json").is_file()
+
+        reference = transformers.AutoModelForCausalLM.from_pretrained(source, dtype=torch.float32)
+        reloaded = transformers.AutoModelForCausalLM.from_pretrained(export, dtype=torch.float32)
+        reference.eval()
+        reloaded.eval()
+        with torch.no_grad():
+            ref_logits = reference(torch.from_numpy(ids)).logits[0].numpy()
+            got_logits = reloaded(torch.from_numpy(ids)).logits[0].numpy()
+        assert np.array_equal(got_logits, ref_logits)
+
+    def test_drops_the_vocab_padding(self, tmp_path):
+        model, hf = loaded_model(tmp_path / "source", vocab_size=VOCAB - 8)
+        assert model.padded_vocab_size > VOCAB - 8, "premise: the model rounds the vocab up"
+        assert_same_tensors(read_safetensors_dir(export_hf_model(model, tmp_path / "export")), hf)
+
+    def test_writes_an_fp32_model_as_fp32(self, tmp_path):
+        model, hf = loaded_model(tmp_path / "source", dtype=np.float32, stored=ttnn.DataType.FLOAT32)
+        assert_same_tensors(read_safetensors_dir(export_hf_model(model, tmp_path / "export")), hf)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16], ids=["f32", "f16"])
+    def test_writes_the_dtype_it_is_asked_for(self, tmp_path, dtype):
+        model, hf = loaded_model(tmp_path / "source")
+        exported = read_safetensors_dir(export_hf_model(model, tmp_path / "export", dtype=dtype))
+        assert_same_tensors(exported, {name: value.astype(dtype) for name, value in hf.items()})
+
+    def test_writes_shards_that_load_back(self, tmp_path):
+        """Shards, an index naming every tensor's, and nothing left of an earlier export into the directory, which
+        the loader would read too. Loading them gives back the model's values."""
+        model, hf = loaded_model(tmp_path / "source")
+        export = tmp_path / "export"
+        export_hf_model(model, export)
+        assert (export / "model.safetensors").is_file(), "premise: the first export is one file"
+
+        export_hf_model(model, export, max_shard_size=SHARD_BYTES)
+
+        shards = sorted(path.name for path in export.glob("*.safetensors"))
+        assert len(shards) > 1 and "model.safetensors" not in shards, shards
+        index = json.loads((export / "model.safetensors.index.json").read_text())
+        assert sorted(index["weight_map"]) == sorted(hf)
+        assert sorted(set(index["weight_map"].values())) == shards
+        assert_same_tensors(read_safetensors_dir(export), hf)
+
+        reloaded = Llama(coverage_config())
+        load_from_safetensors(reloaded, export)
+        for name, param in model.parameters().items():
+            assert np.array_equal(
+                reloaded.parameters()[name].to_numpy(ttnn.DataType.FLOAT32),
+                param.to_numpy(ttnn.DataType.FLOAT32),
+            ), name
+
+    def test_rejects_a_model_with_parameters_it_cannot_write(self, tmp_path, expect_error):
+        """Attention biases have no HF tensor in the export, so it refuses rather than drop them, before touching the
+        directory: an earlier export there survives."""
+        model, _ = loaded_model(tmp_path / "source", attention_bias=True)
+        biases = sorted(name for name in model.parameters() if name.endswith("/bias"))
+        assert biases, "premise: the model has attention biases"
+        export = tmp_path / "export"
+        export.mkdir()
+        earlier = export / "model.safetensors"
+        earlier.write_bytes(b"an earlier export")
+
+        with expect_error(NotImplementedError, biases[0]):
+            export_hf_model(model, export)
+
+        assert sorted(path.name for path in export.iterdir()) == ["model.safetensors"]
+        assert earlier.read_bytes() == b"an earlier export"
+
+    @pytest.mark.parametrize("dtype", [None, ml_dtypes.bfloat16], ids=["default_dtype", "explicit_dtype"])
+    def test_rejects_layout_with_parameters_missing_from_model(self, tmp_path, expect_error, dtype):
+        model, _ = loaded_model(tmp_path / "source", weight_tying=WeightTyingType.Enabled)
+        untied_layout = hf_layout(coverage_config(weight_tying=WeightTyingType.Disabled))
+        with expect_error(RuntimeError, "has no parameters"):
+            export_hf(model, untied_layout, tmp_path / "export", dtype=dtype)
+        assert not (tmp_path / "export").exists()
+
+    @pytest.mark.parametrize("tying", TYINGS, ids=lambda v: v.name)
+    def test_a_dcp_checkpoint_exports_offline_as_the_live_model_does(self, tmp_path, tying):
+        """The checkpoint is read on the host: the same files as exporting the model it was saved from."""
+        model, hf = loaded_model(tmp_path / "source", weight_tying=tying)
+        ckpt = tmp_path / "ckpt"
+        dcp.save(str(ckpt), model=model)
+        export = export_hf_checkpoint(ckpt, model.config, tmp_path / "export")
+        assert_same_tensors(read_safetensors_dir(export), hf)
+
+
 @pytest.mark.requires_device
 @pytest.mark.usefixtures("tp_mesh")
 class TestLoadIntoTensorParallelModel:
@@ -1015,282 +1454,6 @@ class TestLoadIntoTensorParallelModel:
         assert_logits_match_hf(
             tmp_path, tied=True, tp_strategy=TPStrategy.TENSOR, embedding_placement=EmbeddingPlacement.VocabParallel
         )
-
-
-# ── Export: the HF checkpoint back from a loaded model ──
-
-
-def held_by(param: str, hf: dict[str, np.ndarray], **config_overrides) -> HfTensors:
-    """What ``hf_layout`` says *param* holds, read off the loader's rules and the checkpoint *hf*, without a model."""
-    config = coverage_config(**config_overrides)
-    rule = next(rule for rule in _rules(config, param_names(_PER_LAYER_FUSED)) if rule.param == param)
-    tensors = tuple(HfTensor(_hf_name(source), hf[_hf_name(source)].shape) for source in rule.sources)
-    return HfTensors(tensors, transform=rule.transform, inverse=rule.inverse)
-
-
-class TestSplitHfTensors:
-    """Device-free: ``split_hf_tensors`` undoes how the loader assembles a parameter from its HF tensors."""
-
-    @pytest.mark.parametrize(
-        "param",
-        ["Llama/blocks/0/attention/qkv_linear/weight", "Llama/blocks/1/mlp/w_gate_up/weight"],
-        ids=["qkv", "gate_up"],
-    )
-    def test_splits_a_fused_parameter_into_its_tensors(self, param):
-        """q and k come back in HF's row order, which the loader permutes for RoPE."""
-        hf = hf_tensors()
-        held = held_by(param, hf)
-        split = split_hf_tensors(expected_value(param, hf, tp_size=1, tied=False), held)
-        assert list(split) == [tensor.name for tensor in held.tensors]
-        for name, value in split.items():
-            assert np.array_equal(value, hf[name]), f"{name}: not the checkpoint's"
-
-    def test_refuses_rows_past_its_tensors(self, expect_error):
-        """A canonical parameter carries no vocab padding: extra rows mean the array is not canonical."""
-        vocab = VOCAB - 8
-        hf = hf_tensors(vocab=vocab)
-        padded = np.concatenate([hf["model.embed_tokens.weight"], np.ones((8, MODEL_HIDDEN), np.float32)])
-        with expect_error(RuntimeError, f"need a 2-D array of {vocab} rows"):
-            split_hf_tensors(padded, held_by("Llama/tok_emb/weight", hf, vocab_size=vocab))
-
-    def test_splits_1d_tensors_laid_side_by_side_in_one_row(self, expect_error):
-        """A fused bias holds its 1-D tensors as columns of its one row; the inverse runs on the 1-D blocks."""
-        k, v = np.arange(4, dtype=np.float32), np.arange(4, 10, dtype=np.float32)
-        held = HfTensors(
-            (HfTensor("k.bias", (4,)), HfTensor("v.bias", (6,))),
-            transform=lambda k, v: [k[::-1], v],
-            inverse=lambda k, v: [k[::-1], v],
-        )
-        split = split_hf_tensors(np.concatenate([k[::-1], v]).reshape(1, 1, 1, -1), held)
-        assert np.array_equal(split["k.bias"], k) and np.array_equal(split["v.bias"], v)
-        with expect_error(RuntimeError, "need one row of 10 values"):
-            split_hf_tensors(np.zeros((2, 10), np.float32), held)
-
-    def test_a_parameter_holds_1d_or_2d_tensors_not_both(self, expect_error):
-        with expect_error(ValueError, "1-D or 2-D tensors, not both"):
-            HfTensors((HfTensor("w", (4, 2)), HfTensor("b", (4,))))
-
-    def test_takes_the_parameters_4d_shape(self):
-        hf = hf_tensors()
-        name = "model.layers.0.mlp.down_proj.weight"
-        split = split_hf_tensors(hf[name].reshape(1, 1, *hf[name].shape), held_by("Llama/blocks/0/mlp/w2/weight", hf))
-        assert np.array_equal(split[name], hf[name])
-
-    def test_gives_a_norm_back_as_1d(self):
-        hf = hf_tensors()
-        split = split_hf_tensors(hf["model.norm.weight"].reshape(1, -1), held_by("Llama/ln_fc/gamma", hf))
-        assert split["model.norm.weight"].shape == (MODEL_HIDDEN,)
-        assert np.array_equal(split["model.norm.weight"], hf["model.norm.weight"])
-
-    def test_copies_out_of_the_parameter(self):
-        hf = hf_tensors()
-        name = "model.layers.0.mlp.down_proj.weight"
-        values = hf[name].copy()
-        split = split_hf_tensors(values, held_by("Llama/blocks/0/mlp/w2/weight", hf))
-        values[:] = 0.0
-        assert np.array_equal(split[name], hf[name]), "the split tensor is a view of the parameter's values"
-
-    def test_needs_the_rows_of_every_tensor(self, expect_error):
-        hf = hf_tensors()
-        held = held_by("Llama/blocks/0/attention/qkv_linear/weight", hf)
-        rows = sum(tensor.rows for tensor in held.tensors)
-        with expect_error(RuntimeError, f"need a 2-D array of {rows} rows"):
-            split_hf_tensors(np.zeros((rows - 1, MODEL_HIDDEN), np.float32), held)
-
-
-class TestCheckFusedLayout:
-    """Device-free: dcp's row order for a fused parameter must be the one the HF tensors an export cuts it into imply,
-    or the export would cut q, k and v in the wrong places while the row total still adds up."""
-
-    QKV = HfTensors((HfTensor("q", (128, 32)), HfTensor("k", (64, 32)), HfTensor("v", (64, 32))))
-    TP2_ROWS = (1, 1, 2, 1)  # the tp_split of a column-parallel weight over two shards
-
-    def test_the_declared_segments_pass(self):
-        check_fused_layout("qkv", self.QKV, fused_segments(2, (128, 64, 64), 2), self.TP2_ROWS)
-
-    def test_a_weight_not_split_over_tp_has_nothing_to_reorder(self):
-        check_fused_layout("qkv", self.QKV, Identity(), (1, 1, 1, 1))
-
-    def test_segments_that_disagree_with_the_hf_tensors_are_refused(self, expect_error):
-        # The same 256 rows declared as [k; q; v]: the total agrees, the blocks do not.
-        with expect_error(ValueError, "disagree"):
-            check_fused_layout("qkv", self.QKV, fused_segments(2, (64, 128, 64), 2), self.TP2_ROWS)
-
-    def test_a_fused_weight_split_over_tp_without_a_declaration_is_refused(self, expect_error):
-        with expect_error(ValueError, "disagree"):
-            check_fused_layout("qkv", self.QKV, Identity(), self.TP2_ROWS)
-
-    def test_hf_tensors_that_do_not_split_over_the_shards_are_refused(self, expect_error):
-        with expect_error(ValueError, "cannot split over 3 TP shards"):
-            check_fused_layout("qkv", self.QKV, Identity(), (1, 1, 3, 1))
-
-    def test_1d_tensors_are_checked_along_the_one_row(self, expect_error):
-        kv_bias = HfTensors((HfTensor("k", (64,)), HfTensor("v", (64,))))
-        check_fused_layout("kv_bias", kv_bias, fused_segments(3, (64, 64), 2), (1, 1, 1, 2))
-        with expect_error(ValueError, "disagree"):
-            check_fused_layout("kv_bias", kv_bias, Identity(), (1, 1, 1, 2))
-
-    def test_a_parameter_of_one_tensor_is_not_checked(self):
-        check_fused_layout("o", HfTensors((HfTensor("o", (32, 32)),)), Identity(), self.TP2_ROWS)
-
-
-class TestHfLayout:
-    """Device-free: the layout is built from the config, as for a checkpoint with no model."""
-
-    @pytest.mark.parametrize("tying", TYINGS, ids=lambda v: v.name)
-    def test_names_every_tensor_of_the_checkpoint_once(self, tying):
-        hf = hf_tensors(tied=tying == WeightTyingType.Enabled)
-        layout = hf_layout(coverage_config(weight_tying=tying), param_names(_PER_LAYER_FUSED))
-        tensors = [tensor for held in layout.values() for tensor in held.tensors]
-        assert sorted(tensor.name for tensor in tensors) == sorted(hf)
-        assert {tensor.name: tensor.shape for tensor in tensors} == {name: value.shape for name, value in hf.items()}
-
-    def test_holds_the_vocab_without_its_padding(self):
-        vocab = VOCAB - 8
-        layout = hf_layout(coverage_config(vocab_size=vocab), param_names(_PER_LAYER_FUSED))
-        for param in ("Llama/tok_emb/weight", "Llama/fc/weight"):
-            (tensor,) = layout[param].tensors
-            assert tensor.shape == (vocab, MODEL_HIDDEN), param
-
-    def test_only_qkv_reorders_its_rows(self):
-        layout = hf_layout(coverage_config())
-        reordered = {param for param, held in layout.items() if held.transform is not None}
-        assert reordered == {f"Llama/blocks/{i}/attention/qkv_linear/weight" for i in range(N_LAYERS)}
-        assert all((held.transform is None) == (held.inverse is None) for held in layout.values())
-
-    @pytest.mark.parametrize("tied", _TIED_NAMES)
-    def test_a_tied_embedding_goes_by_the_models_name(self, tied):
-        names = (param_names(_PER_LAYER_FUSED) - set(_TIED_NAMES)) | {tied}
-        layout = hf_layout(coverage_config(weight_tying=WeightTyingType.Enabled), names)
-        assert set(_TIED_NAMES) & set(layout) == {tied}
-        (tensor,) = layout[tied].tensors
-        assert tensor.name == "model.embed_tokens.weight"
-
-
-def read_safetensors_dir(directory) -> dict[str, np.ndarray]:
-    """Every tensor of every .safetensors file in *directory*."""
-    load_file = pytest.importorskip("safetensors.numpy").load_file
-    tensors: dict[str, np.ndarray] = {}
-    for path in sorted(directory.glob("*.safetensors")):
-        tensors.update(load_file(str(path)))
-    return tensors
-
-
-def assert_same_tensors(got: dict[str, np.ndarray], expected: dict[str, np.ndarray]) -> None:
-    """The same names, and each tensor of the same dtype, shape and bits."""
-    assert sorted(got) == sorted(expected)
-    for name, value in expected.items():
-        assert (got[name].dtype, got[name].shape) == (value.dtype, value.shape), name
-        assert got[name].tobytes() == value.tobytes(), f"{name}: other values than the checkpoint's"
-
-
-def loaded_model(directory, dtype=ml_dtypes.bfloat16, stored=None, **config_overrides):
-    """A model, its parameters stored as *stored* (the model's default if None), loaded from a synthetic checkpoint of
-    *dtype* written to *directory*; and that checkpoint's tensors."""
-    directory.mkdir()
-    vocab = config_overrides.get("vocab_size", VOCAB)
-    tied = config_overrides.get("weight_tying") == WeightTyingType.Enabled
-    hf = write_hf_checkpoint(directory, hf_tensors(vocab=vocab, dtype=dtype, tied=tied))
-    model = Llama(coverage_config(**config_overrides))
-    if stored is not None:
-        store_as(model, stored)
-    load_from_safetensors(model, directory)
-    return model, hf
-
-
-def replica_values(param) -> np.ndarray:
-    """*param*'s values as one device holds them: the model is replicated, so every device holds the same."""
-    device = ttml.autograd.AutoContext.get_instance().get_device()
-    composer = ttml.core.distributed.concat_mesh_to_tensor_composer(device, 0)
-    values = param.to_numpy(ttnn.DataType.FLOAT32, composer=composer)
-    return values.reshape(-1, *values.shape[-2:])[0]
-
-
-# A few tensors of the synthetic checkpoint each: it is about 450 kB of bf16.
-SHARD_BYTES = 100_000
-
-
-@pytest.mark.requires_device
-class TestExportHfModel:
-    @pytest.mark.parametrize("tied", [False, True], ids=["untied", "tied"])
-    def test_reproduces_a_save_pretrained_checkpoint(self, tmp_path, tied):
-        """bf16 in, bf16 out: the export of a loaded model is its checkpoint bit for bit, a tied embedding written once
-        as HF writes it, with the config and tokenizer files copied alongside."""
-        source = tmp_path / "source"
-        hf_llama(source, tied)
-        model = Llama(LlamaConfig.from_hf(source, max_position_embeddings=SEQ_LEN))
-        load_from_safetensors(model, source)
-
-        export = export_hf_model(model, tmp_path / "export", hf_source_dir=source)
-
-        exported = read_safetensors_dir(export)
-        assert_same_tensors(exported, read_safetensors_dir(source))
-        assert ("lm_head.weight" in exported) != tied
-        copied = [name for name in HF_CONFIG_FILES if (source / name).is_file()]
-        assert "config.json" in copied
-        for name in copied:
-            assert (export / name).read_bytes() == (source / name).read_bytes(), name
-
-    def test_drops_the_vocab_padding(self, tmp_path):
-        model, hf = loaded_model(tmp_path / "source", vocab_size=VOCAB - 8)
-        assert model.padded_vocab_size > VOCAB - 8, "premise: the model rounds the vocab up"
-        assert_same_tensors(read_safetensors_dir(export_hf_model(model, tmp_path / "export")), hf)
-
-    def test_writes_an_fp32_model_as_fp32(self, tmp_path):
-        model, hf = loaded_model(tmp_path / "source", dtype=np.float32, stored=ttnn.DataType.FLOAT32)
-        assert_same_tensors(read_safetensors_dir(export_hf_model(model, tmp_path / "export")), hf)
-
-    def test_writes_the_dtype_it_is_asked_for(self, tmp_path):
-        model, hf = loaded_model(tmp_path / "source")
-        exported = read_safetensors_dir(export_hf_model(model, tmp_path / "export", dtype=np.float32))
-        assert_same_tensors(exported, {name: value.astype(np.float32) for name, value in hf.items()})
-
-    def test_writes_shards_that_load_back(self, tmp_path):
-        """Shards, an index naming every tensor's, and nothing left of an earlier export into the directory, which
-        the loader would read too. Loading them gives back the model's values."""
-        model, hf = loaded_model(tmp_path / "source")
-        export = tmp_path / "export"
-        export_hf_model(model, export)
-        assert (export / "model.safetensors").is_file(), "premise: the first export is one file"
-
-        export_hf_model(model, export, max_shard_size=SHARD_BYTES)
-
-        shards = sorted(path.name for path in export.glob("*.safetensors"))
-        assert len(shards) > 1 and "model.safetensors" not in shards, shards
-        index = json.loads((export / "model.safetensors.index.json").read_text())
-        assert sorted(index["weight_map"]) == sorted(hf)
-        assert sorted(set(index["weight_map"].values())) == shards
-        assert_same_tensors(read_safetensors_dir(export), hf)
-
-        reloaded = Llama(coverage_config())
-        load_from_safetensors(reloaded, export)
-        for name, param in model.parameters().items():
-            assert np.array_equal(replica_values(reloaded.parameters()[name]), replica_values(param)), name
-
-    def test_rejects_a_model_with_parameters_it_cannot_write(self, tmp_path, expect_error):
-        """Attention biases have no HF tensor in the export, so it refuses rather than drop them, before touching the
-        directory: an earlier export there survives."""
-        model, _ = loaded_model(tmp_path / "source", attention_bias=True)
-        biases = sorted(name for name in model.parameters() if name.endswith("/bias"))
-        assert biases, "premise: the model has attention biases"
-        export = tmp_path / "export"
-        export.mkdir()
-        earlier = export / "model.safetensors"
-        earlier.write_bytes(b"an earlier export")
-
-        with expect_error(NotImplementedError, biases[0]):
-            export_hf_model(model, export)
-
-        assert sorted(path.name for path in export.iterdir()) == ["model.safetensors"]
-        assert earlier.read_bytes() == b"an earlier export"
-
-    def test_a_dcp_checkpoint_exports_offline_as_the_live_model_does(self, tmp_path):
-        """The checkpoint is read on the host: the same files as exporting the model it was saved from."""
-        model, hf = loaded_model(tmp_path / "source")
-        ckpt = tmp_path / "ckpt"
-        dcp.save(str(ckpt), model=model)
-        export = export_hf_checkpoint(ckpt, model.config, tmp_path / "export")
-        assert_same_tensors(read_safetensors_dir(export), hf)
 
 
 @pytest.mark.requires_device
