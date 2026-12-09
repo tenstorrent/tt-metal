@@ -111,7 +111,7 @@ def fused_qk_norm_rope(
             format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=page)],
         )
 
-    cbs = [cb(0, ht), cb(1, ht), cb(2, ht), cb(3, ht), cb(4, 1), cb(16, 2), cb(17, 2, k_out.dtype)]
+    cbs = [cb(0, ht), cb(1, ht), cb(2, ht), cb(3, ht), cb(4, 1), cb(16, 4), cb(17, 4, k_out.dtype)]
     cbs += [cb(24, ht), cb(25, 1), cb(26, ht)]
     ta = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     desc = ttnn.ProgramDescriptor(
@@ -139,7 +139,7 @@ def fused_qk_norm_rope(
                 compile_time_args=[ht, _f32_bits(1.0 / head_dim), _f32_bits(eps)],
                 runtime_args=cp,
                 config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+                    math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
                 ),
             ),
         ],

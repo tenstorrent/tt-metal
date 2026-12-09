@@ -31,17 +31,12 @@ void kernel_main() {
     for (uint32_t j = 0; j < Ht; ++j) {
         noc_async_read_page(src_tile0 + j, acc_x, p + j * tb);
     }
+    noc_async_read_barrier();
+    cb_push_back(cb_x, Ht);  // the squares start while the weight / cos / sin reads are in flight
     if (mode < 2) {
         const auto acc_w = TensorAccessor(ta_w, w_addr, tb);
         const auto acc_cos = TensorAccessor(ta_cos, cos_addr, tb);
         const auto acc_sin = TensorAccessor(ta_sin, sin_addr, tb);
-        // ones tile for the row-sum reduce (bf16 1.0 = 0x3f80)
-        cb_reserve_back(cb_scaler, 1);
-        volatile tt_l1_ptr uint32_t* s32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scaler));
-        for (uint32_t i = 0; i < 512; ++i) {
-            s32[i] = 0x3f803f80u;
-        }
-        cb_push_back(cb_scaler, 1);
         cb_reserve_back(cb_w, Ht);
         cb_reserve_back(cb_cos, Ht);
         cb_reserve_back(cb_sin, Ht);
@@ -51,13 +46,16 @@ void kernel_main() {
             noc_async_read_page(rope_tile0 + j, acc_cos, pc + j * tb);
             noc_async_read_page(rope_tile0 + j, acc_sin, ps + j * tb);
         }
+        // ones tile for the row-sum reduce (bf16 1.0 = 0x3f80), filled while the reads are in flight
+        cb_reserve_back(cb_scaler, 1);
+        volatile tt_l1_ptr uint32_t* s32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scaler));
+        for (uint32_t i = 0; i < 512; ++i) {
+            s32[i] = 0x3f803f80u;
+        }
+        cb_push_back(cb_scaler, 1);
         noc_async_read_barrier();
-        cb_push_back(cb_x, Ht);
         cb_push_back(cb_w, Ht);
         cb_push_back(cb_cos, Ht);
         cb_push_back(cb_sin, Ht);
-    } else {
-        noc_async_read_barrier();
-        cb_push_back(cb_x, Ht);
     }
 }

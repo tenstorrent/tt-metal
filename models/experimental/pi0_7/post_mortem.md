@@ -1242,3 +1242,26 @@ The isolated slice micro-benchmark (`up|gate -> down -> norm -> qkv`: 59.3 -> 53
 gave. DRAM is the limit: a layer reads ~15 MB of weights from DRAM (qkv 5.6, o 2.6, down 5.9), ~37 us at the 397 GB/s
 ceiling, and only attention (25 us, K/V in L1) and qk norm + RoPE (13 us) leave DRAM idle. The next step is to move
 reads into that window: the o weights during attention, which is the program right before o.
+
+### 2026-12-09: q/k norm + RoPE kernel: x handed to compute before the DRAM reads, HiFi2 (16-chip 53.0 -> 52.0 ms)
+
+A zone profile of `fused_qk_norm_rope` (24 q/k cores, 8 tiles each) showed compute waiting ~6 us for its input: the
+reader held the 8 x tiles (L1, ~1 us) until the norm weight, cos and sin (DRAM) had also arrived, and filled the
+reduce's ones tile with 512 scalar stores before issuing those reads. The reader now pushes x as soon as it lands and
+fills the ones tile while the DRAM reads are in flight. HiFi4 -> HiFi2 on the elementwise products (bf16 inputs)
+saves ~1 us more at the stock chain's PCC (0.99998 vs torch; LoFi drops to 0.99971).
+
+| `fused_qk_norm_rope`, expert shape | kernel time (device) | traced (1 chip) |
+|---|---|---|
+| before | 13.2 us | 14.2 us |
+| x pushed first | | 10.8 us |
+| + HiFi2 | 8.4 us | 9.7 us |
+
+Tried, no gain: cos / sin read by the idle writer RISC in parallel with x (8.9 us; compute-bound now), and RoPE in
+2-tile blocks with one init per op type (the per-tile init switches were not the cost).
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 5-layer stage velocity (1 chip) | 592 us | 571.5 us | |
+| 16-chip | 53.0 ms (denoise 20.9, row 0 32.1) | **52.0 ms** (denoise 20.1, row 0 31.9) | 0.99916 (new noise 0.99930) |
+| throughput mode | 32.5-33.1 ms | 32.3 ms | |

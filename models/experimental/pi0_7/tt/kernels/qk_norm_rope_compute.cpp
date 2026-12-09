@@ -138,20 +138,29 @@ void kernel_main() {
     cb_wait_front(cb_cos, Ht);
     cb_wait_front(cb_sin, Ht);
     pack_reconfig_data_format(cb_out);
-    for (uint32_t j = 0; j < Ht; ++j) {
+    constexpr uint32_t RB = 2;  // tiles per block: DST 0..RB-1 = xn * cos, RB..2RB-1 = swapped xn * sin'
+    for (uint32_t j0 = 0; j0 < Ht; j0 += RB) {
         tile_regs_acquire();
         mul_tiles_init(cb_xn, cb_cos);
-        mul_tiles(cb_xn, cb_cos, j, j, 0);
+        for (uint32_t j = 0; j < RB; ++j) {
+            mul_tiles(cb_xn, cb_cos, j0 + j, j0 + j, j);
+        }
         mul_tiles_init(cb_xn, cb_sin);
-        mul_tiles(cb_xn, cb_sin, (j + HALF) % Ht, j, 1);
+        for (uint32_t j = 0; j < RB; ++j) {
+            mul_tiles(cb_xn, cb_sin, (j0 + j + HALF) % Ht, j0 + j, RB + j);
+        }
         add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
+        for (uint32_t j = 0; j < RB; ++j) {
+            add_binary_tile(j, RB + j, j);
+        }
         tile_regs_commit();
-        cb_reserve_back(cb_out, 1);
+        cb_reserve_back(cb_out, RB);
         tile_regs_wait();
-        pack_tile(0, cb_out);
+        for (uint32_t j = 0; j < RB; ++j) {
+            pack_tile(j, cb_out);
+        }
         tile_regs_release();
-        cb_push_back(cb_out, 1);
+        cb_push_back(cb_out, RB);
     }
     cb_pop_front(cb_xn, Ht);
     cb_pop_front(cb_cos, Ht);
