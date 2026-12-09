@@ -1,0 +1,42 @@
+RULE of task 1677 (Flash first + last, 10 s, 768x1344, 6 forwards: does the author's branch leave the scene on seeds 52 and 51)
+Written 2026-12-09 18:50 EST, before the job was sent and before any clip of it was rendered or opened.
+Never rewritten; a later change is a dated line at the end.
+
+What is rendered: the author's branch pshah/hyperflow-flash at 4bf18ea1f153 on its own build of main 87a83b29395d (the
+  tree task 1672 put on yyz2-d30u08, read as built), with its own defaults: no H3_, MINIMAX_H3_, TT_DIT_ or LTX_ switch
+  set beyond the model and cache paths. Hedgehog ex4 first + last pictures fitted to 768x1344 (sha256 5d26437ea984 /
+  431974964a39), the ex4 prompt of cases.json (sha256 7f0e4d9a9d79), 243 frames, 6 forwards. The same pictures, prompt
+  and length as task 1668's sweep. Driver: task 1655's driver of the author's seed-49 clip, with the stop path of task
+  1672 and seeds 51 and 52 added to its seed list; nothing else changed.
+
+The job: ONE device job, seeds 49, 52, 51 in that order, in one process, no warm-up clip, at most 600 s.
+  A send that opens no device (the lock busy, the lane's job lock held, Quad's soak not handed over, a failed check
+  before the open) is not the job and may be sent again. Once the device was opened the job is spent, whatever came out.
+  If the time runs out the clips are dropped from the end: seed 51 first, never the twin.
+
+Measure (task 1668's, unchanged): each clip's lossless frames (.yuv) are encoded once with task 1622's raw export line
+  (export1622.py export --arms raw: x264 veryfast crf 17), and /home/smarton/chat-run/bgkept.py reads that encode.
+  kept_min = the lowest of kept_25 / kept_50 / kept_75 / kept_100.
+Cut: a seed leaves its scene when kept_min <= 0.5. Above 0.5 it keeps its scene.
+
+Twin (decides whether the job's rows count): seed 49 on this tree was read by task 1655 on the project host
+  (final latent a00b0c79, kept_min 0.673, start noise cf778d647fa349fc). In this job seed 49 must give
+    a final latent that starts a00b0c79, and
+    kept_min between 0.62 and 0.72 (about 0.67).
+  If either fails, the rows of seeds 52 and 51 do not count as the author's branch's answer; the hand-off gives the
+  numbers and says why.
+
+Same start noise: the start noise of each clip is set beside task 1668's as-served clip of that seed (video noise
+  sha256: seed 49 cf778d647fa349fc, seed 51 24acbbc838f94914, seed 52 351817de8565625e). A seed whose noise differs is
+  reported as "not the same noise" and its pair is no same-noise pair; its kept_min is still the branch's own.
+
+What is set beside (task 1668's rows, raw export, nothing new taken):
+  ours as served (S)        seed 49 kept_min 0.139 CUT   seed 51 0.571 keeps   seed 52 0.032 CUT   (cuts on 2 of 12 seeds)
+  ours with his two settings (X)  seed 49 0.673 keeps    seed 51 0.314 CUT     seed 52 0.183 CUT   (cuts on 2 of 12 seeds)
+  final latents of X: seed 49 a00b0c79c6806bef, seed 51 ae29a2a3d20d64ed, seed 52 08f4ce413cddf05c. A clip of this job
+  whose final latent equals X's is the same clip as X's.
+
+Answer per seed: "leaves the scene" (kept_min <= 0.5) or "keeps the scene", with the four kept shares.
+  Seed 52 keeps on the branch: the cut on 52 is an open defect of ours.
+  Seed 52 cuts on the branch: that cut is not our port's alone; the model's official code on CPU is still not known.
+No speed is read from this job. No background row is taken; task 1668's rows for 52 and 51 are quoted.
