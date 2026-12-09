@@ -2174,7 +2174,7 @@ def test_group_norm_row_major_non_aligned_channels(device, C, num_groups):
     ],
 )
 def test_group_norm_rejects_tile_non_aligned_groups_straddling_tiles(device, C, num_groups, expect_error):
-    # Interleaved TILE input whose groups cannot be split across cores is rejected until #40280.
+    # Interleaved TILE input whose groups cannot be split across cores is rejected until #43826.
     x = torch.randn(1, 1, 1024, C, dtype=torch.bfloat16)
     tt_x = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     with expect_error(RuntimeError, "straddle tile edges"):
