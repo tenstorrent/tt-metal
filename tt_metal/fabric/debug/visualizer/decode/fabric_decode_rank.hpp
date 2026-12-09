@@ -8,9 +8,11 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -50,6 +52,20 @@ struct DecodeProvenance {
     capture::CaptureMetadata capture;
     DecodeIdentity decode;
 };
+
+// How much of the rank decode has values for: its routers by how much of each capture read, and its regions. The
+// decoded file's top-level `coverage`.
+struct RankCoverage {
+    size_t num_routers = 0;
+    size_t num_routers_complete = 0;
+    size_t num_routers_partial = 0;
+    size_t num_routers_not_read = 0;
+    size_t num_regions = 0;
+    size_t num_regions_unread = 0;
+};
+
+// Counts the routers' read statuses and their regions.
+RankCoverage count_rank_coverage(std::span<const DecodedRouter> routers);
 
 struct DecodedRank {
     DecodeProvenance provenance;
