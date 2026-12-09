@@ -84,8 +84,9 @@ class KimiK3Adapter(MLAPrefillAdapter):
     # DFLASH_HF_MODEL (or dflash_checkpoint_path) at its checkpoint and the runtime picks the MLA drafter from
     # its config.json (DFlashDrafterConfig.hf_attention_mode), writing one 576-wide latent cache that migrates
     # as the "dflash_latent" table config. Its golden is a latent_cache.safetensors (dflash_kv_validation) set
-    # via PREFILL_DFLASH_GOLDEN_KV_DIR. Not the default: no DFlash2 checkpoint or golden is staged yet, and the
-    # DSpark golden below is what CI checks. Swap both defaults together once they are.
+    # via PREFILL_DFLASH_GOLDEN_KV_DIR. Not the default: no K3 DFlash2 checkpoint or golden is staged yet, and
+    # the DSpark golden below is what CI checks. Swap both defaults together once they are. (Kimi-K3.1's
+    # DFlash2 is released and has its own taps: see KimiK31Adapter.)
     supports_dflash = True
     # The drafter partial is one more handoff plane (TtKimiK3Runtime._pack_activation), not a 2H width.
     dflash_partial_separate_plane = True
@@ -364,7 +365,33 @@ class KimiK3Adapter(MLAPrefillAdapter):
 
     def layer_position_range(self, layer_idx: int, real_len: int) -> tuple[int, int]:
         """MLA layers migrate the request's tokens; a KDA layer migrates its whole state, the one window
-        `[0, W)` its Snapshot configs span, whatever the prompt length."""
+        `[0, W)` its Snapshot configs span, whatever the prompt length.
+
+        Rows past the model's layers are the drafter's context caches (93..97, see `_dflash_stages`): token
+        caches written over `[0, real_len)`. A drafter whose layers all slide (DFlash2: 1024 tokens) reads
+        nothing below `real_len - window` once decode resumes at `real_len`, so only that window moves,
+        rounded down to a 32-token chunk -- the range tt-blaze's decode spec names for these layers
+        (`blaze/models/dflash/kv_migration.py:latent_context_range`). Full history otherwise."""
+        if layer_idx >= KimiK3Config.NUM_LAYERS:
+            import json
+
+            from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import drafter_context_window
+
+            env_path = os.environ.get("DFLASH_HF_MODEL")
+            path = env_path or self.dflash_model_default
+            window = drafter_context_window(path) if path else None
+            if window is None:
+                if env_path:
+                    try:
+                        with open(os.path.join(env_path, "config.json")) as f:
+                            json.load(f)
+                    except (OSError, ValueError) as e:
+                        logger.warning(
+                            f"[{self.name}] DFLASH_HF_MODEL={env_path!r} config.json unreadable ({e}); "
+                            "migrating full drafter history"
+                        )
+                return 0, real_len
+            return max(0, real_len - window) // 32 * 32, real_len
         if layer_idx in KimiK3Config.mla_layer_ids():
             return 0, real_len
         from models.demos.deepseek_v3_d_p.tt.kimi_k3.kda_geometry import kimi_k3_kda_geometry
