@@ -60,11 +60,12 @@ def compare_boolq_answers(completion, golden_answer) -> tuple[bool, str]:
 
 
 if __name__ == "__main__":
-    # The tokenizer, the config and the weights all load from the pinned snapshot named in the config.
-    model_dir = snapshot_download(
-        _RAW_CONFIG["training_config"]["model_source"], revision=_RAW_CONFIG["training_config"]["model_revision"]
-    )
-    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    model_source = _RAW_CONFIG["training_config"]["model_source"]
+    model_revision = _RAW_CONFIG["training_config"].get("model_revision")
+    if model_revision and not os.path.isdir(model_source):
+        # Fetch the pinned snapshot once; the tokenizer, the config and the weights then all load from it.
+        model_source = snapshot_download(model_source, revision=model_revision)
+    tokenizer = AutoTokenizer.from_pretrained(model_source)
 
     def format_boolq(example):
         messages = [
@@ -103,7 +104,7 @@ if __name__ == "__main__":
         )
         csv_writer.writeheader()
 
-        model, _ = setup_ttml_model(TRANSFORMER_CONFIG, DEVICE_CONFIG, model_dir)
+        model, _ = setup_ttml_model(TRANSFORMER_CONFIG, DEVICE_CONFIG, model_source)
         sampler = TTMLRolloutSampler(model, tokenizer, MAX_COMPLETION_LENGTH, TEMPERATURE, NUM_GENERATIONS)
 
         correct_answers = 0

@@ -93,7 +93,7 @@ if __name__ == "__main__":
 
     model_id = raw["training_config"].get("model_source") or DEFAULT_MODEL_ID
     model_revision = raw["training_config"].get("model_revision")
-    if model_revision:
+    if model_revision and not os.path.isdir(model_id):
         # Fetch the pinned snapshot once; the tokenizer, the config and the weights then all load from it.
         model_id = snapshot_download(model_id, revision=model_revision)
 
