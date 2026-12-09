@@ -2,7 +2,7 @@
 
 Measurement and notes only (order o569). No code change, no push.
 
-## State (05:52 EST 12-09)
+## State (05:47 EST 12-09)
 - Step 1 chain: `ttp detach lane1630 ... -- bash tt-project/t1630/lane1630.sh` (waits on the yyz2-c21u08 lock, renders
   ON `flashon-t1630-sc1` and OFF `flashoff-t1630-sc1`, seeds 42, 43, 44, fetches to
   /home/smarton/fasth3/data/t1526/out/<label>/, then after1630.sh: rows, look rows and pairs on yyz2-c31u02 into
@@ -12,9 +12,9 @@ Measurement and notes only (order o569). No code change, no push.
 - Seeds: the spec says 42, 43, 44 (the rule's 15 s line names 43, 44, 45): the spec is followed.
 - Step 3 (seed-43 tracking-shot landmark track, frames 100-170): done, see below.
 - Ledger: 8550 (yyz2-c21u08: out/flash{on,off}-t1630-sc1), 8552 (yyz2-c31u02: t1630-track, out-mp4, res-sc1-1630); both end in 7 days.
-- 05:52 EST: the chain still waits on the yyz2-c21u08 lock (held shared since 05:14 EST by ttproject's post-land job, pid 3899164; 2 ahead).
+- 05:47 EST: the chain still waits on the yyz2-c21u08 lock (held shared since 05:14 EST by ttproject's post-land job, pid 3899164; 2 ahead).
 
-## Step 3: seed-43 tracking shot, landmark track, frames 100-170 (read 05:50 EST 12-09)
+## Step 3: seed-43 tracking shot, landmark track, frames 100-170 (read 05:43 EST 12-09)
 Clips /home/smarton/fasth3/data/t1526/out/flash{on,off}-t1603-x10/flash{on,off}-t1603-x10-mos-z1536x672-n243-f6-t-s43.mp4
 (the #1603 pair; ON = rung 73728, OFF = 76800). Corners tracked with a forward-backward check on yyz2-c31u02
 (track1630.py, track1630.sh; ledger entry 8552). Files: /home/smarton/fasth3/private/flash/text-rung-shapes/t1630-sc1/track/
@@ -42,6 +42,21 @@ Answer: no stretch. Both arms move as rigid layers with a step at a recess, not 
 - Not checked: one seed, one scene; landmarks picked by hand from the numbered sheets; no depth map, so "set back"
   rests on the step being clean, each side rigid and the gate behind being slower again.
 
+- TABLE.txt: part 1 (the track) appended at the end of section 6 at 05:47 EST; the copy before it is t1630-sc1/TABLE.before-1630.txt. Part 2 (sc1 rows) and table1611.py are still to do.
+- Other lanes at 05:46 EST: yyz2-d30u08 held by Quad, yyz2-d26u08 has no READY file, f201 and f302 have no leaves for this shape: stay on yyz2-c21u08.
+
 ## Next step
-Read lane1630.log's last line; then means-sc1.txt, rows-sc1.txt, the pairs; step 4 (TABLE.txt section 6,
-t1611/table1611.py entry ("text", 10, "1536x672"), ROWS note, note to sulphur, o569 receipt).
+1. `tail -1 tt-project/state/runs/6199/lane1630.log` (the chain of run 6199; its rc file is lane1630.rc beside it).
+   `AFTER1630 DONE rc=0`: go to 2. Still "ttp lock: waiting for yyz2-c21u08": the holder was ttproject's post-land
+   check group (pid 3899164, shared, since 05:14 EST); if that pid is gone and the chain is not running any more
+   (`ttp detach --check` on the rc file), start it again: `ttp detach lane1630 --idle-ok "waits on the yyz2-c21u08 lock"
+   -- bash tt-project/t1630/lane1630.sh` (it skips what is fetched: marker tt-project/t1630/lane1630.fetched).
+2. Valid arms: run.log of each label under /home/smarton/fasth3/data/t1526/out/flash{on,off}-t1630-sc1/ shows bucket
+   73728 (ON) and 76800 (OFF), and the noise sha of each seed is the same in both.
+3. Read OUT=/home/smarton/fasth3/private/flash/text-rung-shapes/t1630-sc1: means-sc1.txt (background line: mean of
+   valid seeds at most 1.10, no seed outside, two valid seeds or more), rows-sc1.txt (seconds, load1; 6 x forward +
+   stages = call), look-<token>.txt per seed, pair-<token>.txt (PSNR, PCC), then stills/ and the pairs by eye.
+4. TABLE.txt: part 2 of the task-1630 block (sc1 rows) after part 1; tt-project/t1611/table1611.py entry
+   ("text", 10, "1536x672") and SHAPES-72.txt again; one ROWS note; the note to sulphur; `ttp obligation receipt o569`.
+5. A miss: change no code; the one decision is to key rung 73728 to 1344x768 and 768x1344 only (about 0.35 s a call
+   at 10 s 1536x672).
