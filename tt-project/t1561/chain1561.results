@@ -6,3 +6,7 @@ job 348 ended by a preempt or a kill (status failed exit 7): retried once 23:57 
 build lock free 00:30 EST
 build lock free 00:44 EST
 optestb.1 job=365 status=completed exit=0 rc=0: 0 clips kept under optestb 00:56 EST
+headf.1 job=373 status=completed exit=0 rc=0: 3 clips kept under headf 01:35 EST
+headh.1 job=374 status=completed exit=0 rc=0: 3 clips kept under headh 01:39 EST
+flashonheadb_15.1 job=376 status=completed exit=0 rc=0: 3 clips kept under flashonheadb_15 01:48 EST
+chain done fail=0: optestb=0 headf=0 headh=0 flashonheadb_15=0 01:48 EST

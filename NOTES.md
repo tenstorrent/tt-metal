@@ -252,3 +252,34 @@ State at the start of this run: chain1561 was running on land head b4574fcadc8b 
 - chain1561 (pid 1234914) and land1561.sh (pid 1392974), both in run 6019, still run. headf.1 refused 4 times
   (01:12 EST: another FastH3 job in blx04's broker); nothing of this task is in the broker between tries.
 - Next step unchanged: 'Exact next step' of run 6019 above.
+
+## Run 6062 (12-09, about 06:50-07:45 EST): head check passed, rebased onto the moved ltx-rt, checks and push started
+
+- chain1561 ended rc 0: /home/smarton/fasth3/data/t1561/HEADCHECK.txt says `HEADCHECK PASS: 0 differ, missing []`,
+  `op test: 1 passed in 24.38s`, `LAND CHECK PASS` on head dda3df31bb44 (jobs 365 op test, 373 headf same bytes
+  0b9816e082610250 call 15.418 s, 374 headh same bytes e3cfdbb1a5528bec call 7.707 s, 376 flashonheadb_15 same bytes
+  8adfa694a6742f08 call 28.022 s with host load 44-55; sdpa rows [14208, True, False, 256, 512]).
+- land1561.sh of run 6019 ended rc 3: ltx-rt had moved ba296b215de6 -> deb2f7ef46dd. Rebased the one commit in
+  tt-project/worktrees/t1561-land: new head 402925332dff7df1212433832ae6a353017454ff. `git patch-id --stable` equal to
+  dda3df31bb44's; `git diff dda3df31bb44 402925332dff` equals the ltx-rt move itself (one docstring line in policy.py
+  and test_policy_minimax_h3.py). No build input and no Flash or HyperFlow path moved: the device head check was not
+  run again.
+- Ponytail lane (opus) on 402925332dff: pass, notes only (run 6062's ponytail.json). 193 added lines against ltx-rt.
+- land1561.sh now takes `<sha to push> <chain rc file> [<tested sha> [<ltx-rt tip>]]`, names the tested head in its
+  texts, cancels the push (exit 7) when it fell back from a spill host and waits over 3 min at blx04's load gate.
+- First start (detached land1561) ended rc 4 at once: ttp push wants `ttp checks` passed on the head in the land
+  worktree. Nothing was pushed.
+- Started 07:40 EST: detached `land1561b` = tt-project/t1561/checks-then-land.sh (ttp checks --target origin/ltx-rt in
+  the land worktree, log tt-project/state/runs/6062/checks1561.log, then land1561.sh). Log and rc:
+  tt-project/state/runs/6062/land1561b.{log,rc}.
+
+### Exact next step (run 6062)
+
+Wake when `ttp detach --check tt-project/state/runs/6062/land1561b.rc` passes.
+- rc 0: landed and posted; /home/smarton/fasth3/data/t1561/final.json is the hand-off (the wait's on_pass_cmd copies it).
+- rc 2: ttp checks failed on 402925332dff: read checks1561.log; a failure that also fails on origin/ltx-rt is not ours.
+- rc 3 with `ltx-rt moved`: rebase the one commit again, compare `git diff <old head> <new head>` with the ltx-rt move;
+  rerun the chain only if a build input or a Flash/HyperFlow path moved; then start checks-then-land.sh with the new
+  head as arg 1, dda3df31bb44 as arg 3 and the new tip as arg 4.
+- rc 4: `ttp push --result $(cat /home/smarton/fasth3/data/t1561/land1561.marker)`. rc 7: start it again once
+  `tt-project/harness/bin/fasth3-checks-spill-pre <host>` passes. rc 5 or 6: finish the notes by hand.

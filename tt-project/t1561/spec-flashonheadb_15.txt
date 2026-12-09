@@ -1,0 +1,7 @@
+ID=flash-t1561-flashonheadb_15
+TASK=t1561
+CONFIG=flash-t1561-flashonheadb_15
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1561
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1561/tt-project/t1561/run1561.sh dda3df31bb445b1aabd03aae319f50c2e8e1aa86 flashonheadb_15 570 wex4s-n362-f6-e-s44,ex4s-n362-f6-e-s44 -
