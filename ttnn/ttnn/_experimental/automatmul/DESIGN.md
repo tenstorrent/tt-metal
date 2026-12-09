@@ -5780,6 +5780,147 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   per call in a model's trace (ev) and in the first launch of a replay. The next probe: the same contexts with A's
   binaries kept resident (X with no new binaries during A), and with X writing nothing to DRAM, to split "the next
   program's binaries during A's first block" from "the previous program's DRAM write tail".
+  IBW (§2.33): not the launch spread's mechanism as far as measured; the new tra pick (ibw 8) does not pay it (ev - P
+  +0.03 us on a09u20 chip 1 vs +0.75 at ibw 16).
+
+### 2.33 The il read's block turnover: the readers' launch spread keeps every door working (IBW, 2026-12-09)
+
+- **Question.** On a09u14's harvest the il price (§2.30) picks tra_m32's 1D pcn 2 ibw 16 over pcn 2 ibw 8 (priced 13.16
+  vs 15.04 us) where the hardware measures the opposite (P 12.80 vs 12.65, ev +6.5 %, §2.31); the price lands an
+  ibw-16 block every 2.35 us where the QB2 d0 replay takes ~3.1 us. Why, and what to price.
+- **Decision.** Price the readers' launch spread in the il read: C++ `cost1d.cpp` (`il_groups`, `il_coupled`,
+  `simulate_il`) and _pyref `_mode1d.py` (`_il_groups`, `il_coupled`, `_simulate_il`), `IL_SKEW` 740 cycles, `IL_NPH`
+  4. The binding doors' rate below the fluid bound stays unpriced (NTP-1). tra_m32 on a09u14's harvest now picks pcn 2
+  ibw 8 and passes the bar; one moved il_q27 pick does not (below, §4 IBW-1).
+- **Data.** `fp_model/ibw/` (`scripts/`, `analysis/`, `results/out_<job>/`). Exabox bh_110a_sc16, 75 W cap
+  (TDP_LIMIT_MAX 0x4b), NTP's staged tree 141887b5ecf (this branch's base code); untraced timing unless stated.
+  - **267265** (bh-glx-110-a09u20; chip 1 = a09u14 chip 0's harvest, columns 1, 3-7, 10-15; chip 0 = columns 1-3, 5-7,
+    10-15). Resets at start, end and in the exit trap rc 0; container removed.
+    - Read replays (`il_probe.cpp` + a K-stride option, `il_lab.py`, `mk_ibw.py`): tra's blind layouts at pcn 2 ibw
+      4 / 8 / 16 / 32 and pcn 1 ibw 8 / 16 / 32, free (mode 1), W 2 (mode 3) and the op's coupling (mode 5: compute
+      spin = the price's block compute, in0 read from DRAM and multicast, ns0 2); variants: every block spanning all of
+      K (kstride), 3 in1 slots, one bank pair's 8 readers alone. Per reader and block: start, issue end, barrier end.
+      No NoC-event tracing.
+    - The op, time mode (`dsp_probe.py`: R-call traces, P, 10-call, ev) for pcn 2 ibw 8 / 16 / 32, pcn 1 ibw 8 / 16 /
+      32, both in0 senders, tt g12x3 ibw 8 pcn 2; two passes in opposite orders.
+    - The op under the device profiler with HRV job G's reader zones (I1_RSV around the slot reservation, I1_BAR
+      around the read barrier) and the compute zones, [A] x 10.
+  - **267435** (bh-glx-110-a09u08; chip 10 = a09u14's harvest, chip 0 = columns 1-7, 10, 12-15): the validation below.
+    Resets at start, end and in the exit trap rc 0; container removed.
+- **Measured.**
+  - **The read ends at nearly the same time at ibw 8, 16 and 32** (chip 1, the slowest reader's last landing, k cycles;
+    free / W 2 / op coupling): pcn 2 ibw 4 18.7 / 18.9 / 25.4, ibw 8 15.8 / 15.6 / 15.7, ibw 16 15.0 / 15.0 / 14.7,
+    ibw 32 14.7 / 14.7 / 14.8; pcn 1 ibw 8-32 17.5-19.1. Chip 0 within 2.5 %. The price's own read (the same fluid, no
+    gate): ibw 8 16.5, ibw 16 13.5, ibw 32 13.3.
+  - **In the op the reader never waits for a slot** (I1_RSV ~50 cycles every block, ibw 8 and 16) and its last block
+    lands at 15.46 k (ibw 8) and 15.50 k (ibw 16) cycles from the first kernel start; ibw 16 then computes a longer last
+    block (in1 landed -> pack end 1.21 k vs 0.68 k). P (us, chip 1 / chip 0): pcn 2 ibw 8 12.63 / 12.66, ibw 16 12.80 /
+    12.82, ibw 32 14.28 / 14.33; pcn 1 ibw 8 13.74 / 13.75 (tt and amm in0 alike), ibw 16 14.73 / 14.72, ibw 32 15.72 /
+    15.75; tt g12x3 ibw 8 pcn 2 13.30 / 13.32.
+  - **Not the mechanism:** the block's address span (every block spanning all of K: ibw 16 unchanged, ibw 8 +4 %); the
+    slot depth (3 in1 slots: within 1.5 % at ibw 8 and 16); a barrier cost growing with requests in flight (the issue
+    is 45-50 cycles a request at every depth and the barrier waits for the door); the window between the in0 multicast
+    and the weight read (the op-coupling replay ends with the free one).
+  - **The launch spread** [M]: the probe's first stamp per reader (no profiler) spreads over 725-742 cycles in every
+    run, for 32 and 64 readers alike, in an order fixed by the core's physical column (row 3, cycles, median of five
+    dies, +-10: x 10 0, 11 123, 7 158, 6 170, 13 234, 12 247, 5 310, 15 354, 14 364, 4 459, 3 465, 2 631, 1 639; rows
+    4-7 +70 to +99, row 2 +9), the same on Galaxy chips 0 / 1 (267265) and QB2 p01t06 d0 / d1 / d2 (NTP 267045). The
+    profiled op spreads its kernel starts over 1.1-1.2 k.
+- **Mechanism.** A door serves one request at a time, in arrival order, and each reader restarts on its own landing. The
+  readers of a door start up to 740 cycles apart, so they end their blocks at different times and each one's turnover
+  (its last response's half round trip + ISS0 + the first issue + the request's half round trip: 585 cycles) is covered
+  by the others' queued requests: the door works through every block boundary, and the read costs the binding door's
+  bytes at its rate whatever the depth. The price's fluid shares a door column between row groups in proportion; with
+  every group starting at t 0, every group ends each block at one instant and every door idles for the turnover once a
+  block (~570 cycles x 8 blocks at ibw 8, x 4 at ibw 16). That charge, not the read rate, made ibw 8 look 1.9 us
+  slower than ibw 16. A request-level reference (`analysis/des.py`: per-reader issue, doors in arrival order, the
+  measured starts) reproduces the flat read.
+- **The price.** Every row group is split into IL_NPH launch-phase classes (consecutive, so a stream's groups stay
+  adjacent for the merge rule) starting at IL_SKEW p / (IL_NPH - 1), each with 1 / IL_NPH of the group's requests
+  (exact scaling); the in0 sender's core is the middle class (starts at 493); block 0's credits come as the receivers
+  launch, the last IL_SKEW after the first: ready_0 = max(cred, IL_SKEW + one receiver's credit). IL_SKEW is the
+  measured spread (start stamps, not fitted to a landing). IL_NPH 4: consecutive classes 247 cycles apart, under the
+  585-cycle turnover; 4 -> 8 moves tra's prices by <= 0.05 us (0.4 %), 2 does not resolve it (ibw 8 / 16 swap). The
+  lower bound is unchanged. The il read's fluid now has 4x the groups: il_head_m32's plan takes about 4x as long.
+- **Held-out error** (every landing and P is held out; IL_SKEW comes from the start stamps).
+  - The read alone vs the free replays (slowest reader's last landing): chip 1 pcn 2 ibw 8 / 16 / 32 old +4.9 / -10.4
+    / -9.8 %, new -15.2 / -9.1 / -9.0 %; chip 0 old +6.1 / -8.4 / -8.5 %, new -14.3 / -7.1 / -7.7 %. The depth trend is
+    the hardware's (the ibw 8 - ibw 16 error gap: old +15 points, new -6); the level stays ~9 % fast (the base rate,
+    below). pcn 1 unchanged (-11 to -14 %); QB2 d0-d2 tra: median -9 to -10 % (old -5 to -9 %); il_q27's 65-reader
+    QB2 d0 layouts at ibw 5 / 8 / 16 -3.2 / -4.7 / -3.8 % (old -4.9 / -5.5 / -3.4 %). pcn 2 ibw 4 -16 % (old -7 %):
+    §4 IBW-1.
+  - The op, chip 1, priced t vs P (us; t carries the period overhead, ~0.3-0.5 us above P where the span is right):
+
+    | config | P | old t | new t |
+    |---|---|---|---|
+    | pcn 2 ibw 8 tt | 12.63 | 15.04 | 13.05 |
+    | pcn 2 ibw 16 tt | 12.80 | 13.16 | 13.30 |
+    | pcn 2 ibw 32 tt | 14.28 | 13.76 | 13.83 |
+    | pcn 1 ibw 8 amm | 13.74 | 14.16 | 14.12 |
+    | pcn 1 ibw 8 tt | 13.74 | 14.95 | 15.12 |
+    | pcn 1 ibw 16 tt | 14.73 | 14.41 | 14.41 |
+    | pcn 1 ibw 32 tt | 15.72 | 14.73 | 14.73 |
+
+    The measured best is now the price's best (the old price ranked it last of the seven).
+- **Not priced: the binding doors' rate (NTP-1).** The read's level is ~9 % fast because the row-11 doors (0 at
+  (0, 11), 4 at (9, 11)) stream below the fluid bound R: chip 1's pcn 2 replays land the slowest bank's blocks at
+  34.5-38.6 B/clk (a fit over ibw 8 / 16: 38.05 B/clk + 100-200 exposed cycles a block) where R = 43.96. That is the
+  ibw-16 block the brief asked about (2.35 us priced, ~2.7 us at the slow door): it is short at every depth, and the
+  old price hid it at ibw 8 behind the turnover charge. NTQ-1's paced door (door paced at 44.6 B/clk per response,
+  per-packet flit round robin with the other row-11 door's through responses: C / (1 + w (2 C / L - 1))), tested as the
+  law: the request-level reference with it is within -7 .. +6 % of tra's free replays at ibw >= 8 (Galaxy chips 0 / 1,
+  QB2 d0-d2) but +0.5 .. +7 % pessimistic on il_q27's QB2 layouts. Not landed. With it tra's picks are the same and
+  il_q27's move further (m32 pcn 3 ibw 4, m128 pcn 2 ibw 20 on a09u14's harvest).
+- **Tried, not landed: the launch order by column** (each row group's phases spanning its own readers' measured
+  offsets instead of 0 .. IL_SKEW; _pyref experiment only). It keeps il_q27_m32's old pick on chip 0's harvest
+  (below) but moves other picks unmeasured (tra pcn 2 ibw 8 to the amm sender, il_q27_m32 pcn 4 ibw 5 / pcn 3 ibw 4)
+  and returns il_q27_m128 to pcn 2 ibw 16, which measures 1.3-3.7 % slower than the new pick. §4 IBW-2.
+- **Parity** (sandbox `/tmp/tcheda_ibw`, `ibw_parity.sh` = NTP's harness with the paths moved): il cost replay
+  (`cost_trace.py --il`, the 7 NTP problems; the set is regenerated by the new price's branch and bound) 3474 / 3474
+  calls bit-exact; programs + call path on the QB2 grid GREEN (1340 identical; call 960 + 350 + 24 same); call path on
+  the Galaxy grid GREEN (1434); cost replay over the parity signatures 25660 / 25660 calls GREEN (the il price does not
+  apply to their strip weights).
+- **Pick diff** (C++ NAT cells, ntp vs this branch, the five recorded QB2 dies: `ibw_pickdiff.sh`, `pd.py`; _pyref on
+  the Galaxy geometries with the 75 W record: `scripts/picks.py`). Only il weights move; il_q27_inproj_m128 and
+  il_head_m32 keep their configurations on every QB2 die (prices within 0.3 %).
+
+  | cell | die | old (ntp) | new |
+  |---|---|---|---|
+  | tra_m32 | Galaxy a09u14 harvest, a09u20 c0 | pcn 2 ibw 16 tt | pcn 2 ibw 8 tt |
+  | tra_m32 | Galaxy a08u02 c0, a09u08 c0 | pcn 1 ibw 8 amm | unchanged |
+  | il_q27_inproj_m32 | Galaxy a09u14 harvest, a09u20 c0 | pcn 3 ibw 5 tt | pcn 3 ibw 5 amm |
+  | il_q27_inproj_m32 | Galaxy a08u02 c0, a09u08 c0 | pcn 2 ibw 5 tt | pcn 5 ibw 4 tt |
+  | il_q27_inproj_m128 | Galaxy a09u14 harvest, a09u08 c0 | pcn 2 ibw 16 tt | pcn 3 ibw 10 tt |
+  | tra_m32 | QB2 p01t06 d1-d3 | pcn 1 ibw 8 tt | pcn 2 ibw 8 tt |
+  | tra_m32 | QB2 p01t06 d0, p04t04 | pcn 1 ibw 16 tt | unchanged |
+  | il_q27_inproj_m32 | QB2 p01t06 d0 | pcn 3 ibw 5 tt | pcn 3 ibw 4 tt |
+  | il_q27_inproj_m32 | QB2 p01t06 d1-d3 | pcn 5 ibw 8 tt | pcn 5 ibw 4 tt |
+  | il_q27_inproj_m32 | QB2 p04t04 | pcn 2 ibw 5 tt | pcn 5 ibw 4 amm |
+
+  il_head_m32 on Galaxy (_pyref): pcn 18 ibw 20 tt unchanged on a09u14's harvest (804.26 us, as before), pcn 67 ibw 1
+  tt unchanged on a08u02 c0 (811.03 -> 811.09 us).
+- **Validation, Galaxy** (267435, cmp4.py's sustained 10-call protocol, ABBA, us; new = this branch's pick forced on the
+  tree with AMM_1D_PCN / IBW / IN0 / PLACE, the program its planner builds; old = the tree's own pick; tt = tt-metal's
+  model call and interleaved-weight families, screened; P in brackets):
+
+  | chip | case | new pick | new | old | tt best | new / tt | new / old |
+  |---|---|---|---|---|---|---|---|
+  | a09u08 c10 (a09u14 harvest) | tra_m32 | pcn 2 ibw 8 tt | 13.38 (12.64) | 13.97 (12.68) pcn 2 ibw 16 | 14.25 (13.29) g12x4 ibw 8 pcn 2 | 0.939 | 0.958 |
+  | a09u08 c10 | il_q27_inproj_m32 | pcn 3 ibw 5 amm | 58.72 (57.91) | 58.65 (57.81) pcn 3 ibw 5 tt | 60.74 (59.58) g12x4 ibw 4 pcn 3 | 0.967 | 1.001 |
+  | a09u08 c10 | il_q27_inproj_m128 | pcn 3 ibw 10 tt | 80.71 (80.35) | 83.80 (83.34) pcn 2 ibw 16 | 85.30 (84.92) g12x6 ibw 8 pcn 2 | 0.946 | 0.963 |
+  | a09u08 c0 | tra_m32 | pcn 1 ibw 8 amm (unmoved) | 14.45 (13.63) | 14.45 (13.64) | 16.00 (14.88) g12x8 ibw 8 pcn 1 | 0.903 | 1.000 |
+  | a09u08 c0 | il_q27_inproj_m32 | pcn 5 ibw 4 tt | 60.16 (59.41) | 59.07 (58.23) pcn 2 ibw 5 | 64.41 (63.14) g12x8 ibw 8 pcn 2 | 0.934 | **1.018** |
+  | a09u08 c0 | il_q27_inproj_m128 | pcn 3 ibw 10 tt | 82.20 (81.90) | 83.31 (82.63) pcn 2 ibw 16 | 85.36 (84.90) g12x8 ibw 8 pcn 2 | 0.963 | 0.987 |
+
+  Also 267265 (a09u20, dsp_probe, 10-call): tra_m32 pcn 2 ibw 8 13.40 / 13.41 vs pcn 2 ibw 16 13.60 / 13.58 vs tt
+  14.33 / 14.38 (chips 1 / 0). AICLK 1.342-1.348 GHz at M 32, 1.033 / 1.089 at il_q27 M 128 (75 W).
+- **Against the bar.** tra_m32 passes on a09u14's harvest (new / old 0.958, new / tt 0.939); on a08u02 c0 / a09u08 c0
+  its pick is unmoved (a09u08 c0 14.45 us, as §2.31). il_q27_inproj m128 passes on both chips (0.963 / 0.987 vs old,
+  0.946 / 0.963 vs tt) and m32 on the a09u14 harvest (1.001 vs old, the in0 sender only). **il_q27_inproj_m32 fails on
+  a09u08 c0: pcn 5 ibw 4 measures 1.8 % slower than the old pcn 2 ibw 5** (still 0.934 of tt): §4 IBW-1. QB2 numbers
+  needed (later): tra_m32 on p01t06 d1-d3 (pcn 2 ibw 8, the pre-NTP pick: NTP's 266968 measured it 14.63 us on d1 vs
+  NTP's pcn 1 ibw 8 14.50), il_q27_inproj_m32 on p01t06 d0 (pcn 3 ibw 4), d1-d3 (pcn 5 ibw 4) and p04t04 (pcn 5 ibw 4
+  amm), each against the old pick and tt's best on the same die.
 
 ### 2.28 The 1D TDP activity, duty-proportional as 2D's: measured, not landed (ACT, 2026-12-08)
 
@@ -6868,6 +7009,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   measured best (pcn 2 ibw 4-5 amm at M128, pcn 5 ibw 5 at M32 on d1-d3) is not yet the pick.
   Short K is the same residual: tra_m32 (K 2048, 2 to 8 blocks) moves to pcn 1 ibw 16 on d0 and measures 1.0 % slower
   than the old pcn 2 ibw 8 (the price spreads the two by 9 % in the other direction).
+  IBW (§2.33): the short-K ibw preference was the fluid's lockstep block turnover (every door idle ~570 cycles a block),
+  now priced away by the readers' launch spread; the base-rate part (the row-11 doors below the fluid bound, ~9 %
+  fast on tra's free replays at every depth) remains, with NTQ-1's paced door tested and not landed.
 - **NTP-2: the il clock (§2.30).** On the dies' own contours the il read's activity (duty form, DUTY_K_IL) prices M128
   ibw 5-16 at 1.309-1.324 GHz against 1.325-1.340 measured (~1 % low); on the default contour 1.25-1.28. A power
   term beyond duty for these shapes (ACT-1) or the contour; unmeasured.
@@ -6948,11 +7092,29 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     one every 2.35 us, i.e. 128 requests a bank at 44 B/clk with the issue hidden, where the QB2 d0 replay takes 4.2 k
     cycles (3.1 us) a block. The 2.4 us the price gives ibw 16 is its block read, ~0.9 k cycles a block short (DSP-1's
     late first block is the same size). Tra's readers each hit two fixed banks (Nt % 8 = 0). Mechanism not identified.
+    **Found (IBW, §2.33):** the ibw-16 block is short at every depth (the row-11 doors' base rate); ibw 8 matched only
+    because the price charged it the fluid's lockstep turnover once per block. Priced: the launch spread; tra_m32 on
+    a09u14's harvest now picks pcn 2 ibw 8.
   - The Galaxy lead (readers in row 11) does not apply: on the 12 x 10 Galaxy grid pcn 18 and pcn 20 both use physical
     rows 2-10 (`mk_ntq3.py` prints the rows). The Galaxy replay that separates depth from layout (pcn 18 / 20 x ibw 20 /
     10, and tra p1 / p2 x ibw 8 / 16, chip 0 and the first chip with a09u14's harvest: `ntq3_glx.sh`) is staged in
     /data/tcheda/ntqx/scripts but did not run: a07u14's /scratch failed at staging (job 267159, no device work, exit
     reset rc 0), then bh_110a_sc16 stayed ~15 jobs deep (267163 / 267175 / 267228 cancelled while pending).
+- **IBW-1: the shallow-block read under load (§2.33); NOT priced.** With the turnover priced away, the il read at few
+  requests per reader per block is priced fast: tra pcn 2 ibw 4 (8 requests a block) -16 % on its free replay;
+  il_q27_m32 on a09u08 c0 pcn 5 ibw 4 (20 requests, 26 readers) -4.2 % against pcn 2 ibw 5 (10 requests, 65 readers)
+  -2.1 %, so the price picks pcn 5 ibw 4 there and it measures +1.8 % against the old pick (267435: the bar fails in
+  this one cell). The lockstep turnover the old price charged had stood in for this cost. The probe's barrier at tra
+  ibw 4 (chip 1) ends 520-660 cycles after the block's last issue (unloaded round trip 437); the request-level
+  reference with doors in arrival order also misses it (-15 %), so the extra wait is on the way (links / routers under load), not at the door.
+  Next: per-request landing stamps (il_probe mode 6's NIU response counter) at ibw 2-5 with and without the other
+  readers, to find where a loaded request waits.
+- **IBW-2: the launch order by column (§2.33); measured, not landed.** The kernel starts follow the physical column
+  (row 3: x 10 0, 11 123, 7 158, 6 170, 13 234, 12 247, 5 310, 15 354, 14 364, 4 459, 3 465, 2 631, 1 639 cycles; rows
+  4-7 +70 to +99; five dies within +-10; x 16 never measured); its source on the dispatch side is unknown. Giving each
+  row group the span of its own readers (a _pyref experiment) changes picks that are not measured (tra pcn 2 ibw 8 amm
+  on a09u14's harvest, il_q27_m32 pcn 4 ibw 5 on a09u08 c0, pcn 3 ibw 4 on the harvest) and returns il_q27_m128 to the
+  slower pcn 2 ibw 16. To land it: those picks measured, and the order's source (go / launch-message path) found.
 - **DRM-2: the m128 tt in0 chain (§2.29).** Zone data per stage on dies 0 / 1; the price's credit-landing term and the
   per-page issue (34 vs 44 cycles) disagree with it, in opposite directions.
 - **TRC-4 (for MAIN): the contract's model-like number.** Add the 40-call timing to `vs_strong.py` (P = (40 u40 - 10

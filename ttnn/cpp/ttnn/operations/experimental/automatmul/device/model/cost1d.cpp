@@ -1052,7 +1052,7 @@ namespace {
 
 constexpr double IL_DOOR_GBPS = 60.2, IL_RT = 437.0, IL_ISS0 = 108.0, IL_ISS = 40.5, IL_DT = 8.0, IL_T_REF = 100000.0;
 constexpr int IL_DOOR_RD = 8, IL_BUF = 16, IL_GX = 17, IL_GY = 12;
-// IBW (DESIGN.md 2.32, _mode1d.IL_SKEW / IL_NPH): the launch spread of a program's cores, every row group split into
+// IBW (DESIGN.md 2.33, _mode1d.IL_SKEW / IL_NPH): the launch spread of a program's cores, every row group split into
 // IL_NPH launch-phase classes starting at IL_SKEW p / (IL_NPH - 1) with 1 / IL_NPH of its requests
 constexpr double IL_SKEW = 740.0;
 constexpr int64_t IL_NPH = 4;

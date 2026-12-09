@@ -932,7 +932,7 @@ IL_DT = 8.0           # time step of the read's fluid (cycles), for reads up to 
 IL_T_REF = 100000.0   # IL_DT x ceil(read bound / IL_T_REF) (numerics only: il_q27's read keeps 8; the 62080-column
 #                       head's ~1.1 M-cycle read steps 96, its plan 190 s -> ~15 s on the device)
 IL_GX, IL_GY = 17, 12
-# IBW (DESIGN.md 2.32): a program's cores start their kernels over IL_SKEW cycles after the go (the dispatch's launch
+# IBW (DESIGN.md 2.33): a program's cores start their kernels over IL_SKEW cycles after the go (the dispatch's launch
 # spread, fixed by the core's physical column: 725-742 cycles over 32 or 64 readers on two Galaxy chips and three QB2
 # dies, every run [M] IBW 267265, NTP 267045). The readers of a door therefore start, and keep, distinct phases: a door
 # serves one request at a time and each reader restarts on its own landing, so a door works through every reader's
