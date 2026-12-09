@@ -1,5 +1,36 @@
 # Task 1540 notes (dense ring SDPA: same Q tile rows on each of the 110 cores)
 
+## State 2026-12-08 20:40 EST, run 5910, later part (read this first, then the 20:25 section)
+
+- **blx04 device hold** (spec update 20:16 EST): no blx04 device job is submitted until the coordinator lifts it
+  (`fasth3-blx04-users-first` exits 0 again; device-lint exits 75 meanwhile). Task 1540 has no queued or running
+  broker job. `chain1540h` is written and linted but NOT launched.
+- **Land head**: worktree `tt-project/worktrees/t1540-land`, branch `ttp/t1540-dense-ring-sdpa-kernels-the-same-number--land`,
+  head `141f1387e2f1a666cd59932d8fdf639395446223` = origin/ltx-rt `891bd27dc747` + the extra-cores commit
+  (cherry-pick of 16490d010193; the test was rewritten in the tip's `_one_block_transformer` style). 4 files, 139 added
+  lines. 17 SDPA/floor-rung tests passed on it (against build 16490d010193's libraries).
+- **Its build**: key `141f1387e2f1` (the tip brought 43 C++ lines in 6 tt_metal/ttnn files, so build 16490d010193
+  cannot stand for the exact head). Detached as `build1540l` from run 5910:
+  rc `tt-project/state/runs/5910/build1540l.rc`, target `/home/smarton/fasth3/data/builds/141f1387e2f1`
+  (done when `.fh-build-ok` is there; lock `/home/smarton/fasth3/data/builds/141f1387e2f1.lock`).
+- **Tree copy for the device job**: `/home/smarton/fasth3/data/t1540/tree-141f1387e2f1` (`COMMIT`, `BUILD` files set).
+- **Head check chain** `tt-project/t1540/chain1540h.sh` (arms `head10` then `flashonhead_15`, 10 s cell first per the
+  19:15 EST update): writes `/home/smarton/fasth3/data/t1540/HEAD141.txt`, last lines `HEADCHECK PASS|FAIL` and
+  `CHAIN1540H DONE`. Wanted frame hashes: Flash 10 s first + last s44 `0b9816e082610250` and HyperFlow 8-step
+  `hmos-n124-f8-t-s44` `e3cfdbb1a5528bec` (task 1510's head10l and servedbase rows, the base's bytes), Flash 15 s
+  first + last s44 `8adfa694a6742f08` (arm flashon112_15). Launch after the lift, from this worktree:
+  `ttp detach chain1540h --idle-ok "waits on the tree build, then the blx04 broker" -- bash tt-project/t1540/chain1540h.sh`
+  The first job on the new build pays the cold kernel compile (about 300 s at 15 s), so head10 may take 2 jobs.
+  If ltx-rt moved again with build inputs, rebase the land branch, rebuild, and change SHA and the tree copy first.
+- **Picture rows**: `qual1540` (rc `tt-project/state/runs/5910/qual1540.rc`) writes
+  `/home/smarton/fasth3/private/flash/timings/QUAL-flashon112_15-vs-flashx0_15-n362.txt` and
+  `/home/smarton/fasth3/data/t1540/AUDIO-1540.txt`. VBench (`vb1540`) ended rc 75, route none: yyz2-c31u02 has a
+  serving worker, yyz2-d30u08 has no parity clip, no exabox node listed. Rerun
+  `fasth3-score --list /home/smarton/fasth3/data/t1540/vb/list.txt` once `tt-project/harness/bin/fasth3-score-bean up` passes.
+- Order after the lift and a PASS of the written lines: head chain -> `HEADCHECK PASS` -> whole test file by exact id on
+  the land head with its own build -> ponytail review lane on the exact head -> `ttp slop --diff` -> `ttp checks` ->
+  `ttp push --detach` from the land worktree -> landed notes (ttp note, note to sulphur, fasth3-gap-row, obligation receipt).
+
 ## State 2026-12-08 20:25 EST, run 5910 (read this first)
 
 ### Stop check (spec step 2): PASS
