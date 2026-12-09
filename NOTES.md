@@ -45,3 +45,24 @@ State at 2026-12-08 22:40 EST (run 5966, after compaction 3).
 ttp obligation progress o569; RULE addendum; drivers in the project root tt-project/t1574/ (from t1560's), tp-commit;
 note the job count and box-minutes; `fasth3-box-health blx04`: still paused -> hand off waiting on it
 (on_pass_cmd go1574.sh starts the chain detached).
+
+## Device arms (design, 2026-12-08 22:52 EST, after compaction 5; nothing submitted yet)
+Reuse task 1526's data root /home/smarton/fasth3/data/t1526 (trees, jit, out/<label>), driver t1526/drive_flash1526.py,
+cases1526.json. One label = one broker job = one model load, <= 600 s, resumable (up to 3 jobs an arm).
+- A  flashon-b1574  at base 14036f3c9c2f (as served): 2a text w+44,42,43; 2d first kf w+44,42,43; base clips of
+  unchanged cells ex4s-n243-f6-e-s44, mos-n124-f6-t-s44, ex4s-n124-f6-a-s44.
+- B  flashld-t1574  at base (flag 0 + T1488_LADDER=73728,75776): 2b + 2e (same 8 tokens).
+- C1 flashon-h1574t at H1 874dfa315fee: 2c text w+44,42,43 + unchanged ex4s-n243-f6-a-s44, ex4s-n243-f6-e-s44, mos-n124-f6-t-s44.
+- C2 flashon-h1574k at H2 6e2c4d83a5d3: 2f first kf w+44,42,43 + mos-n243-f6-t-s44 + unchanged e-s44, mos-n124, ex4-n124-a.
+- S  flashld-s1574  at base (flag 0 + T1488_LADDER=74752,76288): spread arm (DENSE2) for both cells, last.
+Text tokens: wmos-n243-f6-t-s44, mos-n243-f6-t-s{44,42,43}. First kf: wex4s-n243-f6-a-s44, ex4s-n243-f6-a-s{44,42,43}.
+Jobs: 5-7 of at most 600 s; about 36 box-minutes expected, at most 70.
+Bytes table (bytes1574.py over post1526's PAIRS): 2c vs 2b, 2f vs 2e per seed (expect SAME); unchanged cells at H1/H2
+vs A; text s44 at H2 vs H1.
+Templates: tt-project/t1560/{blx04-submit.sh,run1560.sh,chain1560.sh,go1560.sh,bytes1560.py}, t1526/mktree1526.sh.
+
+## Exact next step
+RULE addendum /home/smarton/fasth3/private/flash/RULE-port-add-1574.txt; write tt-project/t1574/ drivers in the project
+root (sed copies of t1560's), check modes + killscan + device-lint, tp-commit; ttp note job count; box health; if paused
+hand off waiting (retry_when fasth3-box-health blx04; next_step bash tt-project/t1574/go1574.sh from a worker run, then
+wait on tt-project/t1574/chain1574.done).
