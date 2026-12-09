@@ -1,0 +1,49 @@
+Camera read on the 10 s start-picture cell: the author's branch on a device against our Flash port (task 1642)
+
+Written 2026-12-09 09:10 EST. Rule: tt-project/t1642/RULE-camera10.txt (commit ef0a63faec5b), written before the
+author's clips of this cell existed.
+
+Cell: hedgehog ex4 start picture, no last picture, 10 s (243 frames), 1344x768, 6 forwards, seeds 42, 43, 45.
+Author: branch pshah/hyperflow-flash at 4bf18ea1f153 on the build of 87a83b29395d, blx04 broker job 474
+  (2026-12-09 08:52-08:57 EST), label flasha-cam10, /home/smarton/fasth3/data/t1642/out/flasha-cam10/.
+Ours:   task 1623's base arm, tree 632e733c6260, blx04 broker job 415, label flasho10,
+  /home/smarton/fasth3/data/t1623/clips/flasho10/.
+Valid: on every seed the author's clip has the same request, 6 forwards, frame count and start noise sha256 as ours
+  (video noise 8373e3a61427c5c3 / 43ac775f2b95f8c3 / e7c1a2edc4a92813 on seeds 42 / 43 / 45); the start picture is
+  the same file (sha256 fa775f75695c). /home/smarton/fasth3/data/t1642/cam10/valid.txt
+One encode: both arms exported anew from their lossless frames with one line (libx264 veryfast crf 17, no B-frames).
+
+Sign shift, px (crop 640:224:0:0; sway.py max shift / xc.py max; both scripts are task 1623's, unchanged)
+  seed   author (sway / xc)   ours (sway / xc)   author's path by xc at frames 60/120/180/240   ours
+  42     10 / 34              28 / 33            (-4,-4) (-15,-6) (-17,-11) (-32,-11)           (-4,-3) (-10,-7) (-16,-11) (-31,-11)
+  43     69 / 69              0 / 4              (-2,-2) (-4,-4) (-21,-61) (-26,-64)            (-1,-1) (-2,-2) (-3,-3) (-3,-3)
+  45     55 / 56              49 / 46            (-1,-1) (-17,-13) (-35,-17) (-51,-23)          (-2,-3) (-16,-9) (-32,-15) (-40,-23)
+  (ours on task 1623's own mp4: sway 32 / 0 / 50, xc 33 / 4 / 46)
+
+Stills read before the numbers (stills-s<seed>.png, sign-s<seed>.png, s43-author-frames124-180-step8.png):
+  seed 42: same take; the author's sign moves left and a little up over the clip, about 30 px by the last frame, as
+    ours does. xc.py agrees (34 px, the same path as ours frame by frame); sway.py reads 10 px for the author's clip,
+    under what the stills show.
+  seed 43: same take until about frame 120. Then the author's sign rises (frames 124-150) and its top line
+    "Greenfield" fades out and is repainted as broken letters (frames 150-172); the lower line sits about 60 px
+    higher from there to the end. No cut to another scene: animals, shelf and price tag stay. Ours holds the sign and
+    its text on this seed.
+  seed 45: same take; the sign moves left and up in both, a slide through the clip.
+  Not watched in motion; three seeds of one prompt on one box.
+
+Verdict by the rule: the author's branch SLIDES LIKE OURS: its sign shift is over 10 px by sway.py on 2 of 3 seeds
+  (43: 69 px, 45: 55 px; xc.py 69 and 56 px, the same side). Seed 42 is unsettled by the rule (sway 10 px, xc 34 px,
+  on two sides of 10 px), though its stills show the same slide as ours. Seed 43's shift is a slide followed by a
+  repaint of the sign text, not a slide alone; it is no cut. 'Holds' (10 px or under on 3 of 3) is not met by either
+  measure on any reading.
+  Plainly: the author's branch on TT hardware does not hold the camera where ours slides. On seeds 42 and 45 it moves
+  the sign along the same path as ours; on seed 43, where ours holds (0 / 4 px), it moves and repaints the sign.
+
+Seconds (no result of this task): author's call 15.30 s (seed 43) and 15.46 s (seed 45), 6 forwards in 12.85 s,
+  host load1 35.8 at the record (29.7 at the job's end); seed 42 was the process's first clip (120.3 s). Ours in task
+  1623's job 415: 22.25 s a call, 6 forwards in 19.9 s, load1 34.0 (another job, another rung: the served length).
+
+Pairs (author left, ours right, labelled, 1280 px wide, one encode):
+  /home/smarton/fasth3/private/flash/kf15-1c-vs-author/camera10/s42-author-left-ours-right.mp4
+  /home/smarton/fasth3/private/flash/kf15-1c-vs-author/camera10/s43-author-left-ours-right.mp4
+  /home/smarton/fasth3/private/flash/kf15-1c-vs-author/camera10/s45-author-left-ours-right.mp4

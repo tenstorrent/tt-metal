@@ -1,0 +1,6 @@
+flasha-cam10-ex4s-n243-f6-a-s42-raw.mp4 frames 243  max shift 10 px  at 1s/4s/9s: [(0, 0), (0, 0), (0, 0)]  largest 4-frame step 10 px
+flasha-cam10-ex4s-n243-f6-a-s43-raw.mp4 frames 243  max shift 69 px  at 1s/4s/9s: [(0, 0), (0, 0), (-24, -62)]  largest 4-frame step 66 px
+flasha-cam10-ex4s-n243-f6-a-s45-raw.mp4 frames 243  max shift 55 px  at 1s/4s/9s: [(0, 0), (0, 0), (-46, -20)]  largest 4-frame step 44 px
+flasho10-ex4s-n243-f6-a-s42-raw.mp4 frames 243  max shift 28 px  at 1s/4s/9s: [(0, 0), (0, 0), (-27, -9)]  largest 4-frame step 27 px
+flasho10-ex4s-n243-f6-a-s43-raw.mp4 frames 243  max shift 0 px  at 1s/4s/9s: [(0, 0), (0, 0), (0, 0)]  largest 4-frame step 0 px
+flasho10-ex4s-n243-f6-a-s45-raw.mp4 frames 243  max shift 49 px  at 1s/4s/9s: [(0, 0), (0, 0), (-41, -17)]  largest 4-frame step 45 px
