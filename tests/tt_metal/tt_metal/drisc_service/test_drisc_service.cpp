@@ -443,6 +443,7 @@ public:
             env.emplace_back(entry);
         }
         std::vector<char*> envp;
+        envp.reserve(env.size() + 1);
         for (auto& var : env) {
             envp.push_back(var.data());
         }
@@ -578,7 +579,7 @@ std::string metal_cycle(std::vector<std::string> env = {}) {
         child.kill();
     }
     const int code = child.wait();
-    TT_FATAL(!line.empty(), "the metal open/close child wrote no report (exit code {})", code);
+    TT_FATAL(!line.empty() && code == 0, "the metal open/close child failed (exit code {}, report '{}')", code, line);
     return line;
 }
 
