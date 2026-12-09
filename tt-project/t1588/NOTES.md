@@ -94,6 +94,9 @@ Obligation o634: progress recorded 00:47 EST; the chain reports each job (`ttp p
 - The draft of the chat answer is the `message` of tt-project/state/runs/6014/result.json (read it, write the new one
   in the new run's folder): bring its lines on the proof clip, READY, the transformer and adapters and the cache jobs
   up to date.
+- 01:04 EST: `SHA_OK transformer: 16 files equal blx04's list` (weights1588c.log); the two adapters (4 G from blx04,
+  about 18 min) are copying. An rc file of `ttp detach` holds the bare exit code (build1588.rc reads `2`), as the
+  follower expects. Job b1 ends by itself by 01:07 EST; the chain sends b2 and so on.
 
 ## Next step (a wake after `ready1588` ends)
 0. `cat tt-project/state/runs/6014/ready1588.rc; tail -n 2 tt-project/state/runs/6014/ready1588.log`.
