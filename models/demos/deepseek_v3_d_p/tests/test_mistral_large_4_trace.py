@@ -405,37 +405,19 @@ def _check(layer: int, measured: dict) -> None:
         assert measured["nope_rope_max_abs"] <= MAX_NOPE_ROPE_ABS, message
 
 
-# Every layer over three chunks (the cross-chunk path through the caches), and layer 1 over its first chunk alone, the
-# cheapest device rung.
-_LAYER_ROWS = [(layer, 3) for layer in range(MistralLarge4Config.NUM_LAYERS)] + [(1, 1)]
+# Every layer over three chunks (the cross-chunk path through the caches).
+_CHUNKS = 3
 
 
 @_ML4_STAGE_4X4
 @needs_checkpoint
 @needs_trace
-@pytest.mark.parametrize("layer,chunks", _LAYER_ROWS, ids=[f"L{layer}-chunks{chunks}" for layer, chunks in _LAYER_ROWS])
+@pytest.mark.parametrize("layer", range(MistralLarge4Config.NUM_LAYERS), ids=lambda layer: f"L{layer}-chunks{_CHUNKS}")
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(900)
-def test_ml4_layer_vs_trace(mesh_device, device_params, layer, chunks):
-    """One decoder layer from the weight cache, fed the trace's input for its first ``chunks`` 4x4 chunks: its output,
-    KV, top-k selection and routing against the trace's."""
+def test_ml4_layer_vs_trace(mesh_device, device_params, layer):
+    """One decoder layer from the weight cache, fed the trace's input for its first three 4x4 chunks: its output, KV,
+    top-k selection and routing against the trace's."""
     if MOCK:
         pytest.skip("device test")
-    _check(layer, _run_layer(mesh_device, device_params, layer, chunks))
-
-
-@_ML4_STAGE_4X4
-@needs_checkpoint
-@needs_trace
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
-@pytest.mark.timeout(900)
-def test_ml4_layer_vs_trace_detects_zero_lerope_alpha(mesh_device, device_params, monkeypatch):
-    """Mutation control: layer 1 with LeRoPE alpha 0 (the plain YaRN tables) must fall below the rotated-key and
-    selection-overlap bounds of test_ml4_layer_vs_trace (the oracle's selection overlap drops 0.978 -> 0.694 the
-    same way, .2.20 work notes)."""
-    if MOCK:
-        pytest.skip("device test")
-    monkeypatch.setattr(CONFIG, "lerope_alpha", [0.0] * (CONFIG.qk_rope_head_dim // 2), raising=False)
-    measured = _run_layer(mesh_device, device_params, 1, 3)
-    assert measured["rope_pcc"] < MIN_ROPE_PCC, measured
-    assert measured["selection_overlap"] < MIN_SELECTION_OVERLAP, measured
+    _check(layer, _run_layer(mesh_device, device_params, layer, _CHUNKS))

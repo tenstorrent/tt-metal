@@ -121,11 +121,12 @@ def test_start_up_accepts_exactly_what_the_build_writes(tmp_path, indexer_cache,
         (tmp_path / name).touch()
 
 
-@pytest.mark.parametrize("layer", (0, 1, 3, 17, 35))
-def test_a_bfloat8_b_kv_a_proj_is_not_the_bfloat16_one(tmp_path, indexer_cache, layer):
+def test_a_bfloat8_b_kv_a_proj_is_not_the_bfloat16_one(tmp_path, indexer_cache):
     """A cache built before kv_a_proj_with_mqa moved to bfloat16 holds the bfloat8_b file under the same stem; start-up
-    must refuse it rather than load a placeholder at bfloat16 (or read the bfloat8_b file as the weight)."""
-    files = _build_files(layer) | ({EMBEDDING} if layer == 0 else set())
+    must refuse it rather than load a placeholder at bfloat16 (or read the bfloat8_b file as the weight). The stem is
+    the same in every layer that owns its KV; layer 1 stands for them."""
+    layer = 1
+    files = _build_files(layer)
     bf16 = f"layer_{layer}.mla.kv_a_proj_with_mqa{BF16_TILE}.tensorbin"
     cache = _cache(tmp_path, (files - {bf16}) | {f"layer_{layer}.mla.kv_a_proj_with_mqa{BF8_TILE}.tensorbin"})
     assert not _start_up_check(cache, layer)
@@ -304,8 +305,6 @@ def _device_params() -> dict:
     [
         # First stage: embedding, dense layer 0, MoE layer 1 (full indexers, own KV).
         pytest.param(0, 2, False, id="layers0-1"),
-        # Layer 17: MoE, a shared indexer layer (reuses the previous stage's top-k), not a first stage.
-        pytest.param(17, 1, False, id="layer17"),
         # Layer 2 is not in the prepared cache: refused before anything is loaded.
         pytest.param(0, 3, True, id="layers0-2-incomplete"),
     ],

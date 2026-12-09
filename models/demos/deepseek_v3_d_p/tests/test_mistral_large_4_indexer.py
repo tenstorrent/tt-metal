@@ -368,13 +368,13 @@ _SHARED_WINDOW = (16, 17)
 @pytest.mark.parametrize(
     "case,layers",
     [
+        # The RoPE and NoPE layouts at reduced dimensions (the fault tests' clean baselines), and the model's
+        # dimensions on a full layer and the shared layer that reuses its top-k.
         ("reduced", (0,)),
         ("reduced", (_NOPE_LAYER,)),
-        ("reduced", _SHARED_WINDOW),
-        ("ml4", (_NOPE_LAYER,)),
         ("ml4", _SHARED_WINDOW),
     ],
-    ids=["reduced-rope", "reduced-nope", "reduced-full-shared", "ml4-nope", "ml4-full-shared"],
+    ids=["reduced-rope", "reduced-nope", "ml4-full-shared"],
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(0)

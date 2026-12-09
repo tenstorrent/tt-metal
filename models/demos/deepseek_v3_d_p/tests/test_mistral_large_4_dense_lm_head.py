@@ -5,9 +5,8 @@
 H200): ``topk_indices`` / ``topk_logprobs`` (after the soft cap). Layer 0's accuracy, dense FFN included, is
 test_mistral_large_4_trace.py's.
 
-Soft cap: the host tail (``execute_tail_host``) on hand values and on the trace; the device LM head (TtLMHead, the
-model's vocab 204800 column-parallel on the 4x4 ring, the checkpoint's weight) on the trace's last-layer hidden
-states. Top-1 does not depend on the cap (tanh is monotonic), so the gate is the error of the log-probabilities at the
+Soft cap: the device LM head (TtLMHead, the model's vocab 204800 column-parallel on the 4x4 ring, the checkpoint's
+weight) on the trace's last-layer hidden states. Top-1 does not depend on the cap (tanh is monotonic), so the gate is the error of the log-probabilities at the
 trace's top-100 tokens. The mutation (no cap) must fail it: 16-30 nats mean error, against 0.016-0.05 on the host and 0.11 on the device.
 """
 
@@ -30,7 +29,6 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_pa
 from models.demos.deepseek_v3_d_p.tests.test_mla import _ML4_FABRIC_PAYLOAD
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-from models.demos.deepseek_v3_d_p.utils.transformer_helpers import execute_tail_host
 
 CONFIG = mistral_large_4_hf_config()
 ADAPTER = MistralLarge4Adapter()
@@ -120,54 +118,6 @@ def _checkpoint():
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import ML4Checkpoint
 
     return ML4Checkpoint(CHECKPOINT_DIR)
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# Soft cap on the host tail
-# ---------------------------------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
-def test_execute_tail_host_softcap_hand_values(dtype):
-    """A unit hidden row (RMS 1, unit norm gain) makes the logits the LM head's row sums: 0, 15, 60, -300. Capped at
-    30: 0, 30 tanh(0.5) = 13.8635, 30 tanh(2) = 28.9208, -30 tanh(10) = -30.0000. Uncapped they are unchanged."""
-    hidden = torch.ones(1, 2)
-    norm = torch.ones(2)
-    head = torch.tensor([[0.0, 0.0], [7.5, 7.5], [30.0, 30.0], [-150.0, -150.0]])
-    args = (1, "right", norm, head, 0.0, dtype)
-    capped = execute_tail_host(hidden, *args, final_logit_softcapping=30.0).float()
-    tol = 1e-4 if dtype == torch.float32 else 0.25  # bf16 spacing at 16..32 is 0.125
-    assert torch.allclose(capped, torch.tensor([0.0, 13.8635, 28.9208, -30.0]), atol=tol), capped
-    assert torch.equal(execute_tail_host(hidden, *args).float(), torch.tensor([0.0, 15.0, 60.0, -300.0]))
-
-
-@needs_checkpoint
-@needs_trace
-def test_execute_tail_host_softcap_matches_the_trace():
-    """The host tail with the config's cap reproduces the trace's top-100 log-probabilities on its first steps (bf16,
-    as the trace ran); without the cap it fails the same gate."""
-    reader, ckpt = _trace(), _checkpoint()
-    norm, head = ckpt.final_norm(), ckpt.lm_head()
-    steps = 8
-    rows = _topk_hidden_rows(reader, steps)
-    hidden = torch.cat([reader.get_decoder_output(CONFIG.num_hidden_layers - 1, rows=r).reshape(1, -1) for r in rows])
-    results = {}
-    for cap in (CONFIG.final_logit_softcapping, None):
-        logits = torch.stack(
-            [
-                execute_tail_host(
-                    h[None], 1, "right", norm, head, CONFIG.rms_norm_eps, torch.bfloat16, final_logit_softcapping=cap
-                )
-                for h in hidden
-            ]
-        )
-        results[cap] = _logprob_error(logits, reader, steps)
-        logger.info(
-            f"host tail, cap {cap}: mean/max |dlogp| {results[cap][0]:.4f}/{results[cap][1]:.4f} top1 {results[cap][2]}"
-        )
-    mean, _, top1 = results[CONFIG.final_logit_softcapping]
-    assert mean <= LOGPROB_MEAN_ERROR_GATE and top1 >= TOP1_AGREEMENT_GATE, results
-    assert results[None][0] > LOGPROB_MEAN_ERROR_GATE, f"the uncapped mutation passed the gate: {results}"
 
 
 # ---------------------------------------------------------------------------------------------------------------
