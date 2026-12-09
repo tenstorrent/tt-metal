@@ -184,7 +184,6 @@ ProgramDescriptor pf_src_tile_descriptor(
     if (rows) {
         std::array<uint32_t, sa::rows_writer_tail::COUNT> tail{};
         tail[sa::rows_writer_tail::SHARE] = p.split_writes ? 1u : 0u;  // index_copy_rows::Share::first
-        tail[sa::rows_writer_tail::POSTED] = p.posted;
         tail[sa::rows_writer_tail::CB_INDEX_READY] = sa::cb::INDEX_READY;
         tail[sa::rows_writer_tail::CB_INDEX_FREE] = sa::cb::INDEX_FREE;
         wct.insert(wct.end(), tail.begin(), tail.end());
@@ -223,13 +222,11 @@ ProgramDescriptor pf_src_tile_descriptor(
     TensorAccessorArgs(pf_src_buffer(t)).append_to(rct);
     std::array<uint32_t, sa::reader_tail::COUNT> rtail{};
     rtail[sa::reader_tail::SPLIT_WRITES] = p.split_writes ? 1u : 0u;
-    rtail[sa::reader_tail::TIGHT_ROWS] = rows ? planner::ROWS_TIGHT_SPAN_MAX_ROWS : 0u;
     rtail[sa::reader_tail::CB_INDEX_ENTRIES] = sa::cb::INDEX_ENTRIES;
     rtail[sa::reader_tail::CB_INDEX_READY] = sa::cb::INDEX_READY;
     rtail[sa::reader_tail::CB_INDEX_FREE] = sa::cb::INDEX_FREE;
     rtail[sa::reader_tail::INDEX_FACE_BYTES] = g.index_face_bytes;
     rtail[sa::reader_tail::INDEX_FACE_ROW_BYTES] = g.index_face_row_bytes;
-    rtail[sa::reader_tail::POSTED] = p.posted;
     rct.insert(rct.end(), rtail.begin(), rtail.end());
     TensorAccessorArgs(x.buffer()).append_to(rct);
     reader.compile_time_args = std::move(rct);
@@ -351,7 +348,7 @@ ProgramDescriptor pf_reduce_descriptor(
     Tensor& x) {
     const CoreRangeSet cores = pf_rect(p.split.w, p.split.h);
     ProgramDescriptor desc;
-    constexpr std::array<uint32_t, 5> ids = {
+    constexpr std::array ids = {
         sa::cb::IR_ENTRIES, sa::cb::IR_BUCKETS, sa::cb::IR_UNITS, sa::cb::IR_STAGE, sa::cb::IR_SYNC};
     for (const uint32_t id : ids) {
         const uint32_t bytes = 2 * p.region_bytes[id];
@@ -476,71 +473,97 @@ ProgramDescriptor pf_scatter_descriptor(
         }
     }
 
+    // Every slot by its scatter_route_layout.hpp name: the three buffers lead (bound by position), then the scalars
+    // and the lead table, then the rectangle's NoC coordinates from core_xy on.
+    namespace ca = ::scatter_route::common_arg;
+    static_assert(
+        ca::index_addr == 0 && ca::src_addr == 1 && ca::x_addr == 2 && ca::value_bits == 3,
+        "aten_scatter: the scatter common args lead with the three buffer addresses");
+    std::vector<uint32_t> scalars(ca::core_xy);
+    scalars[ca::value_bits] = a.value_bits;
+    scalars[ca::H_i] = p.H_i;
+    scalars[ca::Ht_i] = p.Ht_i;
+    scalars[ca::Wt_i] = p.Wt_i;
+    scalars[ca::Ht_s] = p.Ht_s;
+    scalars[ca::Wt_s] = p.Wt_s;
+    scalars[ca::H_x] = p.H_x;
+    scalars[ca::Ht_x] = p.Ht_x;
+    scalars[ca::Wt_x] = p.Wt_x;
+    scalars[ca::D] = p.D;
+    scalars[ca::dstride_tiles] = p.dstride_tiles;
+    scalars[ca::x_units] = p.x_units;
+    scalars[ca::owner_tiles] = p.owner_tiles;
+    scalars[ca::owner_magic] = p.owner_magic;
+    scalars[ca::num_owners] = p.num_owners;
+    scalars[ca::rounds] = p.rounds;
+    scalars[ca::num_cores] = p.num_cores;
+    scalars[ca::num_senders] = p.num_senders;
+    scalars[ca::block_tiles] = p.block_tiles;
+    scalars[ca::idx_slot_bytes] = p.idx_slot_bytes;
+    scalars[ca::src_slot_bytes] = p.src_slot_bytes;
+    scalars[ca::recv_records] = p.recv_records;
+    scalars[ca::rect_w] = p.w;
+    scalars[ca::n_lead] = p.n_lead;
+    scalars[ca::Wv_i] = p.Wv_i;
+    std::copy(p.lead.begin(), p.lead.end(), scalars.begin() + ca::lead);
+    scalars[ca::read_group_tiles] = std::max(1u, planner::SCATTER_READ_GROUP_TILES);
+    scalars[ca::read_groups_ahead] = p.read_groups_ahead;
+    scalars[ca::slice_unit_rows] = p.slice_unit_rows;
+    scalars[ca::region_records] = p.region_records;
+    scalars[ca::recv_regions] = p.recv_regions;
+    scalars[ca::spill_records] = p.spill_records;
+
     IDevice* device = x.device();
     KernelDescriptor::RTArgList common;
+    common.reserve(ca::core_xy + p.w + p.h);
     common.push_back(t.index.buffer());
     common.push_back(pf_src_buffer(t));
     common.push_back(x.buffer());
-    common.append({a.value_bits,     p.H_i,          p.Ht_i,        p.Wt_i,        p.Ht_s,
-                   p.Wt_s,           p.H_x,          p.Ht_x,        p.Wt_x,        p.D,
-                   p.dstride_tiles,  p.x_units,      p.owner_tiles, p.owner_magic, p.num_owners,
-                   p.rounds,         p.num_cores,    p.num_senders, p.block_tiles, p.idx_slot_bytes,
-                   p.src_slot_bytes, p.recv_records, p.w,           p.n_lead,      p.Wv_i});
-    common.append(std::vector<uint32_t>(p.lead.begin(), p.lead.end()));
-    common.append(
-        {planner::SCATTER_TIGHT_MAX_ROWS,
-         std::max(1u, planner::SCATTER_READ_GROUP_TILES),
-         p.read_groups_ahead,
-         p.slice_unit_rows,
-         planner::SCATTER_INDEX_TIGHT_MAX_ROWS,
-         p.land_groups,
-         p.region_records,
-         p.recv_regions,
-         p.spill_records});
-    std::vector<uint32_t> noc_xy;
-    noc_xy.reserve(p.w + p.h);
+    for (uint32_t slot = ca::value_bits; slot < ca::core_xy; ++slot) {
+        common.push_back(scalars[slot]);
+    }
     for (uint32_t cx = 0; cx < p.w; ++cx) {
-        noc_xy.push_back(device->worker_core_from_logical_core(CoreCoord(cx, 0)).x);
+        common.push_back(static_cast<uint32_t>(device->worker_core_from_logical_core(CoreCoord(cx, 0)).x));
     }
     for (uint32_t cy = 0; cy < p.h; ++cy) {
-        noc_xy.push_back(device->worker_core_from_logical_core(CoreCoord(0, cy)).y);
+        common.push_back(static_cast<uint32_t>(device->worker_core_from_logical_core(CoreCoord(0, cy)).y));
     }
-    common.append(noc_xy);
 
+    namespace sct = ::scatter_route::ct;
     auto ct_args = [&](uint32_t half) {
-        std::vector<uint32_t> ct(sa::sc_ct::ACCESSORS);
-        ct[sa::sc_ct::DIM_KIND] = static_cast<uint32_t>(p.kind);
-        ct[sa::sc_ct::SRC_IS_VALUE] = a.src_is_value ? 1u : 0u;
-        ct[sa::sc_ct::TILE_BYTES] = g.tile_bytes;
-        ct[sa::sc_ct::FACE_BYTES] = g.face_bytes;
-        ct[sa::sc_ct::FACE_ROW_BYTES] = g.face_row_bytes;
-        ct[sa::sc_ct::INDEX_TILE_BYTES] = g.index_tile_bytes;
-        ct[sa::sc_ct::INDEX_FACE_BYTES] = g.index_face_bytes;
-        ct[sa::sc_ct::INDEX_FACE_ROW_BYTES] = g.index_face_row_bytes;
-        ct[sa::sc_ct::HALF] = half;
-        ct[sa::sc_ct::DENSE] = p.dense ? 1u : 0u;
-        ct[sa::sc_ct::CB_INDEX_BLOCK] = sa::cb::SC_INDEX_BLOCK;
-        ct[sa::sc_ct::CB_SRC_BLOCK] = sa::cb::SC_SRC_BLOCK;
-        ct[sa::sc_ct::COMPACT] = p.compact ? 1u : 0u;
-        ct[sa::sc_ct::CB_BUCKETS] = sa::cb::SC_BUCKETS;
-        ct[sa::sc_ct::CB_TABLE] = sa::cb::SC_TABLE;
-        ct[sa::sc_ct::CB_COUNTS] = sa::cb::SC_COUNTS;
-        ct[sa::sc_ct::CB_SYNC_TO_WRITER] = sa::cb::SC_SYNC_TO_WRITER;
-        ct[sa::sc_ct::CB_SYNC_TO_READER] = sa::cb::SC_SYNC_TO_READER;
-        ct[sa::sc_ct::CB_OWNER_IMAGE] = sa::cb::SC_IMAGE;
-        ct[sa::sc_ct::CB_OWNER_HDR] = sa::cb::SC_HDR;
-        ct[sa::sc_ct::CB_OWNER_RECV] = sa::cb::SC_RECV;
-        ct[sa::sc_ct::CB_OWNER_BITMAP] = sa::cb::SC_BITMAP;
-        ct[sa::sc_ct::REDUCE_OP] = static_cast<uint32_t>(a.reduce);
-        ct[sa::sc_ct::INCLUDE_SELF] = a.include_self ? 1u : 0u;
-        ct[sa::sc_ct::ELEM] = pf_elem_kind(x.dtype());
-        ct[sa::sc_ct::CB_OWNER_REDUCE] = sa::cb::SC_REDUCE;
-        ct[sa::sc_ct::OWNER_UNIT_LOG2] = p.unit_log2;
-        ct[sa::sc_ct::PARTIAL_COLS] = p.partial_cols ? 1u : 0u;
-        ct[sa::sc_ct::ROUTERS] = p.routers;
-        ct[sa::sc_ct::APPLIERS] = p.appliers;
-        ct[sa::sc_ct::APPLY_DM_PARTS] = std::max(1u, planner::SCATTER_APPLY_DM_PARTS);
-        ct[sa::sc_ct::FIXED] = p.fixed ? 1u : 0u;
+        std::vector<uint32_t> ct(sct::accessors);
+        ct[sct::dim_kind] = static_cast<uint32_t>(p.kind);
+        ct[sct::src_is_value] = a.src_is_value ? 1u : 0u;
+        ct[sct::tile_bytes] = g.tile_bytes;
+        ct[sct::face_bytes] = g.face_bytes;
+        ct[sct::face_row_bytes] = g.face_row_bytes;
+        ct[sct::index_tile_bytes] = g.index_tile_bytes;
+        ct[sct::index_face_bytes] = g.index_face_bytes;
+        ct[sct::index_face_row_bytes] = g.index_face_row_bytes;
+        ct[sct::half] = half;
+        ct[sct::dense] = p.dense ? 1u : 0u;
+        ct[sct::cb_index_block] = sa::cb::SC_INDEX_BLOCK;
+        ct[sct::cb_src_block] = sa::cb::SC_SRC_BLOCK;
+        ct[sct::compact] = p.compact ? 1u : 0u;
+        ct[sct::cb_buckets] = sa::cb::SC_BUCKETS;
+        ct[sct::cb_table] = sa::cb::SC_TABLE;
+        ct[sct::cb_counts] = sa::cb::SC_COUNTS;
+        ct[sct::cb_sync_to_writer] = sa::cb::SC_SYNC_TO_WRITER;
+        ct[sct::cb_sync_to_reader] = sa::cb::SC_SYNC_TO_READER;
+        ct[sct::cb_owner_image] = sa::cb::SC_IMAGE;
+        ct[sct::cb_owner_hdr] = sa::cb::SC_HDR;
+        ct[sct::cb_owner_recv] = sa::cb::SC_RECV;
+        ct[sct::cb_owner_bitmap] = sa::cb::SC_BITMAP;
+        ct[sct::reduce_op] = static_cast<uint32_t>(a.reduce);
+        ct[sct::include_self] = a.include_self ? 1u : 0u;
+        ct[sct::elem] = pf_elem_kind(x.dtype());
+        ct[sct::cb_owner_reduce] = sa::cb::SC_REDUCE;
+        ct[sct::owner_unit_log2] = p.unit_log2;
+        ct[sct::partial_cols] = p.partial_cols ? 1u : 0u;
+        ct[sct::routers] = p.routers;
+        ct[sct::appliers] = p.appliers;
+        ct[sct::apply_dm_parts] = std::max(1u, planner::SCATTER_APPLY_DM_PARTS);
+        ct[sct::fixed] = p.fixed ? 1u : 0u;
         TensorAccessorArgs(t.index.buffer()).append_to(ct);
         TensorAccessorArgs(a.src_is_value ? x.buffer() : pf_src_buffer(t)).append_to(ct);
         TensorAccessorArgs(x.buffer()).append_to(ct);
@@ -552,14 +575,14 @@ ProgramDescriptor pf_scatter_descriptor(
         .total_units = p.index_tiles,
         .max_units_per_core = tt::div_up(p.index_tiles, p.num_cores)};
     auto set_core_args = [&](KernelDescriptor& k) {
+        namespace cra = ::scatter_route::core_arg;
         k.runtime_args.reserve(p.num_cores);
         for (uint32_t i = 0; i < p.num_cores; ++i) {
             const auto u = planner::core_units(senders, i);
-            std::vector<uint32_t> args(sa::sc_core::COUNT);
-            args[sa::sc_core::CORE_INDEX] = i;
-            args[sa::sc_core::S_BEGIN] = u.begin;
-            args[sa::sc_core::S_COUNT] = u.count;
-            args[sa::sc_core::ISSUER_FLIP] = (i / p.w) < planner::SCATTER_ISSUER_FLIP_ROWS ? 1u : 0u;
+            std::vector<uint32_t> args(cra::count);
+            args[cra::core_index] = i;
+            args[cra::s_begin] = u.begin;
+            args[cra::s_count] = u.count;
             k.runtime_args.emplace_back(CoreCoord(i % p.w, i / p.w), std::move(args));
         }
     };
@@ -586,10 +609,10 @@ ProgramDescriptor pf_scatter_descriptor(
     set_core_args(writer);
 
     TT_FATAL(
-        writer.common_runtime_args.size() == sa::sc_common::CORE_XY + p.w + p.h,
-        "aten_scatter: scatter common args out of sync with aten_scatter_args.hpp");
+        writer.common_runtime_args.size() == ca::core_xy + p.w + p.h,
+        "aten_scatter: scatter common args out of sync with scatter_route_layout.hpp");
 
-    pf_add_semaphores(desc, cores, sa::SC_ROUTER_SEMS);
+    pf_add_semaphores(desc, cores, ::scatter_route::ROUTER_SEMS);
     // the one global barrier: core 0 gathers every core's ready and multicasts the go flag (writer, NoC1)
     const mh::Mcast barrier(
         *x.device(),
@@ -598,7 +621,7 @@ ProgramDescriptor pf_scatter_descriptor(
         p.num_cores,
         mh::McastFixedSenderConfig{.sender_index = 0});
     const std::array kernels{std::ref(writer)};
-    barrier.attach(desc, "mcast", kernels, sa::SC_ROUTER_SEMS);
+    barrier.attach(desc, "mcast", kernels, ::scatter_route::ROUTER_SEMS);
 
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(writer));
@@ -606,7 +629,7 @@ ProgramDescriptor pf_scatter_descriptor(
         KernelDescriptor router;
         router.kernel_source = pf_kernel_path("scatter_route_router.cpp");
         router.core_ranges = cores;
-        router.compile_time_args = ct_args(sa::SC_DM_ROUTERS);
+        router.compile_time_args = ct_args(::scatter_route::DM_ROUTERS);
         router.emplace_common_runtime_args(common);
         router.config = ComputeConfigDescriptor{};
         set_core_args(router);
@@ -760,11 +783,12 @@ void AtenScatterProgramFactory::override_runtime_arguments(
             break;
         }
         case planner::Variant::SCATTER: {
+            namespace ca = ::scatter_route::common_arg;
             auto write_sc = [&](RuntimeArgsData& args) {
-                patch.add(args, sa::sc_common::INDEX_ADDR, index_addr);
-                patch.add(args, sa::sc_common::SRC_ADDR, src_addr);
-                patch.add(args, sa::sc_common::X_ADDR, x_addr);
-                patch.add(args, sa::sc_common::VALUE_BITS, bits);
+                patch.add(args, ca::index_addr, index_addr);
+                patch.add(args, ca::src_addr, src_addr);
+                patch.add(args, ca::x_addr, x_addr);
+                patch.add(args, ca::value_bits, bits);
             };
             auto& reader = GetCommonRuntimeArgs(program, sa::kernel_index::SC_READER);
             write_sc(reader);

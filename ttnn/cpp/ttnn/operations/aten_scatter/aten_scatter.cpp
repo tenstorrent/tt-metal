@@ -111,9 +111,16 @@ void check_given_output(const Tensor& x, const Tensor& index, const Tensor* src,
     TT_FATAL(src == nullptr || !shares_memory(out, *src), "aten_scatter: output_tensor must not share src's buffer");
 }
 
-}  // namespace
+// A Python int src outside [-2^63, 2^64) (held as its float value): torch takes no scalar for it, so the Python op's
+// conversion (value_bits) raised OverflowError, once every contract check had passed and only for an index with
+// elements (an empty index returned x before converting).
+void entry_refuse_beyond_scalar_range(bool src_beyond_scalar_range, const Tensor& index) {
+    TT_FATAL(
+        !src_beyond_scalar_range || entry_volume(index) == 0,
+        "aten_scatter: src is an int outside [-2^63, 2^64), which torch cannot convert to a scalar");
+}
 
-Tensor aten_scatter(
+Tensor entry_run(
     const Tensor& x,
     int64_t dim,
     const Tensor& index,
@@ -122,7 +129,8 @@ Tensor aten_scatter(
     const std::optional<std::string>& reduce,
     bool include_self,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output_tensor) {
+    const std::optional<Tensor>& output_tensor,
+    bool src_beyond_scalar_range) {
     // 1-3: arguments
     AtenScatterMode mode_value = AtenScatterMode::INDEX_COPY;
     if (mode == "scatter") {
@@ -250,6 +258,7 @@ Tensor aten_scatter(
     if (layout != Layout::TILE) {
         throw UnsupportedAxisValue(fmt::format("aten_scatter: layout={} not in SUPPORTED [TILE]", layout));
     }
+    entry_refuse_beyond_scalar_range(src_beyond_scalar_range, index);
 
     // A given output of x's own buffer is written in place; another one receives a copy of x and the writes go
     // there, leaving x as it was. Either way the op runs on a tensor of x's spec, so the program is the same.
@@ -274,5 +283,57 @@ Tensor aten_scatter(
     const std::optional<Tensor> src_opt = src_tensor != nullptr ? std::optional<Tensor>(*src_tensor) : std::nullopt;
     return ttnn::prim::aten_scatter(target, index, src_opt, output_tensor, params);
 }
+
+}  // namespace
+
+Tensor aten_scatter(
+    const Tensor& x,
+    int64_t dim,
+    const Tensor& index,
+    const AtenScatterSource& src,
+    const std::string& mode,
+    const std::optional<std::string>& reduce,
+    bool include_self,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor) {
+    return entry_run(
+        x,
+        dim,
+        index,
+        src,
+        mode,
+        reduce,
+        include_self,
+        memory_config,
+        output_tensor,
+        /*src_beyond_scalar_range=*/false);
+}
+
+namespace operations::aten_scatter {
+
+Tensor aten_scatter_int_beyond_scalar_range(
+    const Tensor& x,
+    int64_t dim,
+    const Tensor& index,
+    const AtenScatterSource& src,
+    const std::string& mode,
+    const std::optional<std::string>& reduce,
+    bool include_self,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor) {
+    return entry_run(
+        x,
+        dim,
+        index,
+        src,
+        mode,
+        reduce,
+        include_self,
+        memory_config,
+        output_tensor,
+        /*src_beyond_scalar_range=*/true);
+}
+
+}  // namespace operations::aten_scatter
 
 }  // namespace ttnn

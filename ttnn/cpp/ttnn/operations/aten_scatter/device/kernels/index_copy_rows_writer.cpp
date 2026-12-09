@@ -17,13 +17,11 @@
 //                       (faces f and f+1), or one for a run of a whole half. One flush + one pop per block; one write
 //                       barrier per kernel.
 //
-// Refinement 6, CT `share` (host knob ROWS_SPLIT_WRITES): Share::all — this RISC issues every write of the block;
+// Refinement 6, CT `share` (host: SrcTilePlan::split_writes): Share::all — this RISC issues every write of the block;
 // Share::first — a block whose estimated writes reach `split_min_writes` is split: the reader RISC issues the second
 // half of each band segment's tile columns after its reads (catalog `split_reader`: the writer RISC was issue-bound on
 // many-run cells). The reader reads this kernel's index slots in place once they landed (cb_index_ready) and hands
 // them back before they are reloaded (cb_index_free); both RISCs reach the same per-block answer from the same entries.
-// CT `posted` (ROWS_POSTED_WRITES): posted data writes plus a non-posted fence per DRAM bank
-// (index_copy_rows_store.hpp).
 //
 // Only src rows j < v_t are ever addressed (src's padding never reaches x), only entries j < v_t are ever read as a
 // position (the index's padding is never used), and x is never read (written rows are whole face rows, 16-B aligned).
@@ -69,7 +67,6 @@ void kernel_main() {
     constexpr auto x_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
     constexpr uint32_t rows_ct = x_args.next_compile_time_args_offset();  // the rows-only CT args
     constexpr Share share = static_cast<Share>(get_compile_time_arg_val(rows_ct + tail::SHARE));
-    constexpr bool posted = get_compile_time_arg_val(rows_ct + tail::POSTED) != 0;
     constexpr uint32_t cb_index_ready = get_compile_time_arg_val(rows_ct + tail::CB_INDEX_READY);
     constexpr uint32_t cb_index_free = get_compile_time_arg_val(rows_ct + tail::CB_INDEX_FREE);
 
@@ -97,7 +94,6 @@ void kernel_main() {
         index_face_row_bytes,
         src_is_value,
         partial_cols,
-        posted,
         share>
         store;
     store.init(0, get_write_ptr(cb_index_entries), value_last_l1);
@@ -148,9 +144,6 @@ void kernel_main() {
             store.flush_block();  // the reader may refill these pages only after the writes left L1
             cb_pop_front(cb_src_block, store.block_src_tiles);
         }
-    }
-    if constexpr (src_is_value) {
-        store.flush_block();  // posted: the fence writes
     }
     ROWS_ZONE("W_WRITE_BARRIER");
     noc_async_write_barrier();

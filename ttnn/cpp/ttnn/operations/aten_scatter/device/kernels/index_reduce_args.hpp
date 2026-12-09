@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // aten_scatter, variant index_copy with a reduce (regime dest_rmw_reduce, R4): the argument layout, the unit geometry
-// and the L1 layout of index_reduce.cpp. Single source of truth on the device side; the host list that fills the
-// common args is aten_scatter_program_descriptor.py::INDEX_REDUCE_ARGS (same order), and the host's
-// _index_reduce_l1 mirrors l1_layout() below — keep each pair in step.
+// and the L1 layout of index_reduce.cpp. Single source of truth for the kernels and the host: the program factory fills
+// the common args in this order, and the planner sizes the scratch CBs with l1_layout() below.
 //
 // x[a, clamp(index[k]), s] (+)= src[a, k, s] along d. The work unit is R consecutive rows (a *row group*, R = 2^rlog
 // divides 16) of one face of one x tile: u = ((4 * g + f) << (4 - rlog)) + rg (x page g, face f, row group rg). A unit
@@ -57,10 +56,17 @@ constexpr uint32_t ACC_ROW_BYTES = 4 * LANES;  // one float32 / int32 accumulato
 constexpr uint32_t LANE_BYTES = 4 * LANES;     // per-lane term counts
 constexpr uint32_t FLAG_BYTES = 16;            // per-unit flags (word 0: the rows are read and the lanes zeroed)
 constexpr uint32_t ROW_PIECE_SLOT = 64;        // rows: a src face row lands at its DRAM offset mod 64
+// The descriptor rings to the TRISC helpers (index_reduce_combine.hpp; cb_sync holds one ring per data-movement RISC)
+constexpr uint32_t SLOTS = 8;        // descriptor slots per stream
+constexpr uint32_t SLOT_BYTES = 64;  // one Item per slot
 
 inline uint32_t round_up64(uint32_t b) { return (b + 63u) & ~63u; }
 // An L1 slot for R face rows landing at their DRAM offset mod 64 (an odd first row starts 32 B in).
 inline uint32_t rows_slot_bytes(uint32_t R, uint32_t face_row_bytes) { return round_up64(R * face_row_bytes + 32); }
+// One resident unit: its x rows, its accumulator rows, its lane term counts and its flags.
+inline uint32_t resident_unit_bytes(uint32_t R, uint32_t face_row_bytes) {
+    return rows_slot_bytes(R, face_row_bytes) + (R * ACC_ROW_BYTES) + LANE_BYTES + FLAG_BYTES;
+}
 
 // One RISC's region of each scratch CB (each CB holds two: role 0, then role 1). Everything 64-B aligned.
 struct L1Layout {
@@ -85,7 +91,7 @@ inline L1Layout l1_layout(
     l.entries_bytes = round_up64(4 * E);
     l.buckets_bytes = round_up64(4 * (num_keys + 1) + 8 * E);
     l.xslot_bytes = rows_slot_bytes(R, face_row_bytes);
-    l.units_bytes = round_up64(U * (l.xslot_bytes + R * ACC_ROW_BYTES + LANE_BYTES + FLAG_BYTES));
+    l.units_bytes = round_up64(U * resident_unit_bytes(R, face_row_bytes));
     l.piece_slot = dim_kind == ROWS ? ROW_PIECE_SLOT : l.xslot_bytes;
     l.stage_bytes = round_up64(stage_bufs * stage_pieces * l.piece_slot);
     return l;

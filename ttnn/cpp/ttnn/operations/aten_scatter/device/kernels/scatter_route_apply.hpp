@@ -109,10 +109,10 @@ inline void apply_regions(uint32_t part_l1, uint32_t r0, uint32_t r1, uint32_t r
 constexpr uint32_t APPLY_FLUSH = 1;
 constexpr uint32_t APPLY_ROUND_END = 2;
 constexpr uint32_t APPLY_REGIONS = 3;  // fixed regions: {REGIONS, regions in the owner RISC's part, stride in words}
-constexpr uint32_t OWNER_RISCS = 2;    // the dense owners: both data-movement RISCs
 
 // cb_owner_hdr: S table entries (16 B), each owner RISC's pending pieces (S x 8 B), then the descriptor slots (16 B
-// per owner RISC) and the helpers' ack words (one per (helper, owner RISC)).
+// per owner RISC) and the helpers' ack words (one per (helper, owner RISC)): APPLY_SLOT_BYTES
+// (scatter_route_layout.hpp) after the pending pieces, OWNER_RISCS owner RISCs and at most MAX_APPLIERS helpers.
 struct ApplyLayout {
     uint32_t hdr_l1;
     uint32_t S;
