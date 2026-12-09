@@ -88,27 +88,30 @@ constexpr auto rows_in = page_in<bn::cb_param_rows>;
 
 void kernel_main() {
     // ---- compile-time args (order mirrors aten_batch_norm_program_descriptor.py, _train_rowcol_compute_ct) ----
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t plane_tiles = get_compile_time_arg_val(1);  // tiles per run: Nt (last, one run) or Lt
-    constexpr uint32_t num_units = get_compile_time_arg_val(2);    // 32-channel blocks
-    constexpr bool has_row_pad = get_compile_time_arg_val(3) != 0;
-    constexpr bool has_col_pad = get_compile_time_arg_val(4) != 0;
-    constexpr uint32_t h_valid_last = get_compile_time_arg_val(5);
-    constexpr uint32_t w_valid_last = get_compile_time_arg_val(6);
-    constexpr uint32_t table_tiles = get_compile_time_arg_val(7);
-    constexpr uint32_t window_units_max = get_compile_time_arg_val(8);
-    constexpr uint32_t num_params = get_compile_time_arg_val(9);
-    constexpr uint32_t weight_slot = get_compile_time_arg_val(10);
-    constexpr uint32_t bias_slot = get_compile_time_arg_val(11);
-    constexpr uint32_t rmean_slot = get_compile_time_arg_val(12);
-    constexpr uint32_t rvar_slot = get_compile_time_arg_val(13);
-    constexpr bool has_weight = get_compile_time_arg_val(14) != 0;
-    constexpr bool has_bias = get_compile_time_arg_val(15) != 0;
-    constexpr bool has_stats = get_compile_time_arg_val(16) != 0;
-    constexpr uint32_t channel_tiles = get_compile_time_arg_val(17);  // tiles per block
-    constexpr bool resident = get_compile_time_arg_val(18) != 0;
-    constexpr uint32_t layout = get_compile_time_arg_val(19);  // bn::LAYOUT_LAST / bn::LAYOUT_SECOND_LAST
-    [[maybe_unused]] constexpr uint32_t num_gather_values = get_compile_time_arg_val(20);
+    namespace ct = ::aten_batch_norm::train_rowcol_compute_ct;
+    namespace rt = ::aten_batch_norm::train_compute_rt;
+    namespace common = ::aten_batch_norm::train_compute_common;
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+    constexpr uint32_t plane_tiles = get_compile_time_arg_val(ct::PLANE_TILES);  // tiles per run: Nt or Lt
+    constexpr uint32_t num_units = get_compile_time_arg_val(ct::NUM_UNITS);      // 32-channel blocks
+    constexpr bool has_row_pad = get_compile_time_arg_val(ct::HAS_ROW_PAD) != 0;
+    constexpr bool has_col_pad = get_compile_time_arg_val(ct::HAS_COL_PAD) != 0;
+    constexpr uint32_t h_valid_last = get_compile_time_arg_val(ct::H_VALID_LAST);
+    constexpr uint32_t w_valid_last = get_compile_time_arg_val(ct::W_VALID_LAST);
+    constexpr uint32_t table_tiles = get_compile_time_arg_val(ct::TABLE_TILES);
+    constexpr uint32_t window_units_max = get_compile_time_arg_val(ct::WINDOW_UNITS_MAX);
+    constexpr uint32_t num_params = get_compile_time_arg_val(ct::NUM_PARAMS);
+    constexpr uint32_t weight_slot = get_compile_time_arg_val(ct::WEIGHT_SLOT);
+    constexpr uint32_t bias_slot = get_compile_time_arg_val(ct::BIAS_SLOT);
+    constexpr uint32_t rmean_slot = get_compile_time_arg_val(ct::RMEAN_SLOT);
+    constexpr uint32_t rvar_slot = get_compile_time_arg_val(ct::RVAR_SLOT);
+    constexpr bool has_weight = get_compile_time_arg_val(ct::HAS_WEIGHT) != 0;
+    constexpr bool has_bias = get_compile_time_arg_val(ct::HAS_BIAS) != 0;
+    constexpr bool has_stats = get_compile_time_arg_val(ct::HAS_STATS) != 0;
+    constexpr uint32_t channel_tiles = get_compile_time_arg_val(ct::CHANNEL_TILES);  // tiles per block
+    constexpr bool resident = get_compile_time_arg_val(ct::RESIDENT) != 0;
+    constexpr uint32_t layout = get_compile_time_arg_val(ct::LAYOUT);  // bn::LAYOUT_LAST / bn::LAYOUT_SECOND_LAST
+    [[maybe_unused]] constexpr uint32_t num_gather_values = get_compile_time_arg_val(ct::NUM_GATHER_VALUES);
 
     static_assert(layout == bn::LAYOUT_LAST || layout == bn::LAYOUT_SECOND_LAST, "train_rowcol: BatchNorm1d layouts");
     constexpr bool non_aligned = has_row_pad || has_col_pad;
@@ -118,12 +121,12 @@ void kernel_main() {
     static_assert(num_params == 0 || table_tiles == 1, "x-first parameter staging: one block per window");
 
     // ---- runtime args ----
-    const uint32_t c_lo = get_arg_val<uint32_t>(0);  // first block
-    const uint32_t c_count = get_arg_val<uint32_t>(1);
-    const uint32_t eps_bits = get_arg_val<uint32_t>(2);
-    const uint32_t n_count = get_arg_val<uint32_t>(3);  // logical elements per channel
-    const uint32_t momentum_bits = get_arg_val<uint32_t>(4);
-    const uint32_t unbias_bits = get_arg_val<uint32_t>(5);  // n / (n - 1)
+    const uint32_t c_lo = get_arg_val<uint32_t>(rt::C_LO);  // first block
+    const uint32_t c_count = get_arg_val<uint32_t>(rt::C_COUNT);
+    const uint32_t eps_bits = get_common_arg_val<uint32_t>(common::EPS_BITS);
+    const uint32_t n_count = get_common_arg_val<uint32_t>(common::N_COUNT);  // logical elements per channel
+    const uint32_t momentum_bits = get_common_arg_val<uint32_t>(common::MOMENTUM_BITS);
+    const uint32_t unbias_bits = get_common_arg_val<uint32_t>(common::UNBIAS_BITS);  // n / (n - 1)
 
     compute_kernel_hw_startup(bn::cb_x_tiles, bn::cb_x_tiles, bn::cb_out_tiles);
 
@@ -255,7 +258,8 @@ void kernel_main() {
                 ckl::Optional<has_stats, bnv::RunningCc<layout>>{&vec_args},
                 ckl::Optional<has_stats, ckl::CopyTile<rows_in, Dst::D3>>{rows, rvar_slot * table_tiles + stage},
                 ckl::Optional<has_stats, bnv::RunningDc<layout>>{&vec_args},
-                ckl::Optional<layout == bn::LAYOUT_LAST, bnv::RecordsLast<has_stats>>{},
+                ckl::Optional < layout == bn::LAYOUT_LAST,
+                bnv::RecordsLast < has_stats >> {},
                 ckl::PackTile<page_out<bn::cb_operand_scale>, Dst::D0>{operand_scale, 0},
                 ckl::PackTile<page_out<bn::cb_operand_shift>, Dst::D1>{operand_shift, 0},
                 ckl::PackTile<page_out<bn::cb_gather_values>, Dst::D2>{gather, 0});

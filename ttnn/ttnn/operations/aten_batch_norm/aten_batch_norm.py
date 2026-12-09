@@ -17,8 +17,6 @@ import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .aten_batch_norm_program_descriptor import create_program_descriptor
-
 OP = "aten_batch_norm"
 
 # ---------------------------------------------------------------------------
@@ -164,53 +162,8 @@ def validate(x, weight, bias, running_mean, running_var, training, momentum, eps
 
 
 # ---------------------------------------------------------------------------
-# Public entry point
+# Public entry point: the registered C++ operation (ttnn/cpp/ttnn/operations/aten_batch_norm), which checks the
+# contract above and returns (out, save_mean, save_invstd).
 # ---------------------------------------------------------------------------
 
-
-def aten_batch_norm(
-    x: ttnn.Tensor,
-    weight: ttnn.Tensor | None,
-    bias: ttnn.Tensor | None,
-    running_mean: ttnn.Tensor | None,
-    running_var: ttnn.Tensor | None,
-    training: bool,
-    momentum: float,
-    eps: float,
-    *,
-    memory_config: ttnn.MemoryConfig = None,
-) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
-    """ATen native_batch_norm: (out, save_mean, save_invstd); train updates running_mean / running_var in place.
-    One device program per call."""
-    validate(x, weight, bias, running_mean, running_var, training, momentum, eps, memory_config=memory_config)
-
-    device = x.device()
-    out_memory_config = memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
-    C = int(x.shape[1])
-    # allocate_tensor_on_device takes positional args only. Three NEW buffers, never aliasing an input.
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(list(x.shape)), x.dtype, ttnn.TILE_LAYOUT, device, out_memory_config
-    )
-    save_mean = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([C]), ttnn.float32, ttnn.TILE_LAYOUT, device, out_memory_config
-    )
-    save_invstd = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([C]), ttnn.float32, ttnn.TILE_LAYOUT, device, out_memory_config
-    )
-
-    descriptor = create_program_descriptor(
-        x,
-        weight,
-        bias,
-        running_mean,
-        running_var,
-        out,
-        save_mean,
-        save_invstd,
-        float(eps),
-        training=bool(training),
-        momentum=float(momentum),
-    )
-    io_tensors = [t for t in (x, weight, bias, running_mean, running_var) if t is not None]
-    ttnn.generic_op(io_tensors + [out, save_mean, save_invstd], descriptor)
-    return out, save_mean, save_invstd
+aten_batch_norm = ttnn.aten_batch_norm

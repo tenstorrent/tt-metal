@@ -88,6 +88,7 @@
 #include "ttnn/operations/aten_binary/aten_binary_nanobind.hpp"
 #include "ttnn/operations/aten_cat/aten_cat_nanobind.hpp"
 #include "ttnn/operations/aten_compare/aten_compare_nanobind.hpp"
+#include "ttnn/operations/aten_batch_norm/aten_batch_norm_nanobind.hpp"
 
 namespace nb = nanobind;
 
@@ -241,6 +242,9 @@ void py_module(nb::module_& mod) {
 
     auto m_aten_compare = mod.def_submodule("aten_compare", "aten_compare operation");
     aten_compare::bind_aten_compare_operation(m_aten_compare);
+
+    auto m_aten_batch_norm = mod.def_submodule("aten_batch_norm", "aten_batch_norm operation");
+    aten_batch_norm::bind_aten_batch_norm_operation(m_aten_batch_norm);
 }
 }  // namespace ttnn::operations
 

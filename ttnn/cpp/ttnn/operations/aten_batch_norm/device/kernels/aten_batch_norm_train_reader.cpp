@@ -55,39 +55,42 @@
 
 void kernel_main() {
     // ---- compile-time args (order mirrors aten_batch_norm_program_descriptor.py, _train_reader_ct) ----
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t plane_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t num_channels = get_compile_time_arg_val(2);
-    constexpr uint32_t ht_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t wt_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t h_valid_last = get_compile_time_arg_val(5);
-    constexpr uint32_t w_valid_last = get_compile_time_arg_val(6);
-    constexpr bool has_row_pad = get_compile_time_arg_val(7) != 0;
-    constexpr bool has_col_pad = get_compile_time_arg_val(8) != 0;
-    constexpr uint32_t table_tiles = get_compile_time_arg_val(9);
-    constexpr uint32_t slot_bytes = get_compile_time_arg_val(10);
-    constexpr uint32_t window_channels_max = get_compile_time_arg_val(11);
-    constexpr uint32_t num_params = get_compile_time_arg_val(12);
-    constexpr uint32_t weight_slot = get_compile_time_arg_val(13);
-    constexpr uint32_t bias_slot = get_compile_time_arg_val(14);
-    constexpr uint32_t rmean_slot = get_compile_time_arg_val(15);
-    constexpr uint32_t rvar_slot = get_compile_time_arg_val(16);
-    constexpr bool read_valid_rows = get_compile_time_arg_val(17) != 0;
-    constexpr uint32_t x_elem_bytes = get_compile_time_arg_val(18);
-    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(19);
-    constexpr uint32_t param_elem_bytes = get_compile_time_arg_val(20);
-    constexpr uint32_t param_page_bytes = get_compile_time_arg_val(21);
-    constexpr bool has_weight = get_compile_time_arg_val(22) != 0;
-    constexpr bool has_bias = get_compile_time_arg_val(23) != 0;
-    constexpr bool has_stats = get_compile_time_arg_val(24) != 0;
-    constexpr uint32_t channel_tiles = get_compile_time_arg_val(25);
-    constexpr bool resident = get_compile_time_arg_val(26) != 0;
-    constexpr uint32_t layout = get_compile_time_arg_val(27);  // bn::LAYOUT_*
-    constexpr uint32_t reads_done_sem_id = get_compile_time_arg_val(28);
-    constexpr uint32_t x_ring_tiles = get_compile_time_arg_val(29);  // cb_x_tiles capacity in tiles
-    constexpr uint32_t read_depth = get_compile_time_arg_val(30);    // x blocks in flight (<= the ring's blocks)
-    constexpr bool split_mode = get_compile_time_arg_val(31) != 0;   // train_split_combine
-    constexpr auto x_args = TensorAccessorArgs<32>();
+    namespace ct = ::aten_batch_norm::train_reader_ct;
+    namespace rt = ::aten_batch_norm::train_reader_rt;
+    namespace common = ::aten_batch_norm::train_reader_common;
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+    constexpr uint32_t plane_tiles = get_compile_time_arg_val(ct::PLANE_TILES);
+    constexpr uint32_t num_channels = get_compile_time_arg_val(ct::NUM_UNITS);
+    constexpr uint32_t ht_tiles = get_compile_time_arg_val(ct::HT_TILES);
+    constexpr uint32_t wt_tiles = get_compile_time_arg_val(ct::WT_TILES);
+    constexpr uint32_t h_valid_last = get_compile_time_arg_val(ct::H_VALID_LAST);
+    constexpr uint32_t w_valid_last = get_compile_time_arg_val(ct::W_VALID_LAST);
+    constexpr bool has_row_pad = get_compile_time_arg_val(ct::HAS_ROW_PAD) != 0;
+    constexpr bool has_col_pad = get_compile_time_arg_val(ct::HAS_COL_PAD) != 0;
+    constexpr uint32_t table_tiles = get_compile_time_arg_val(ct::TABLE_TILES);
+    constexpr uint32_t slot_bytes = get_compile_time_arg_val(ct::SLOT_BYTES);
+    constexpr uint32_t window_channels_max = get_compile_time_arg_val(ct::WINDOW_UNITS_MAX);
+    constexpr uint32_t num_params = get_compile_time_arg_val(ct::NUM_PARAMS);
+    constexpr uint32_t weight_slot = get_compile_time_arg_val(ct::WEIGHT_SLOT);
+    constexpr uint32_t bias_slot = get_compile_time_arg_val(ct::BIAS_SLOT);
+    constexpr uint32_t rmean_slot = get_compile_time_arg_val(ct::RMEAN_SLOT);
+    constexpr uint32_t rvar_slot = get_compile_time_arg_val(ct::RVAR_SLOT);
+    constexpr bool read_valid_rows = get_compile_time_arg_val(ct::READ_VALID_ROWS) != 0;
+    constexpr uint32_t x_elem_bytes = get_compile_time_arg_val(ct::X_ELEM_BYTES);
+    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(ct::X_PAGE_BYTES);
+    constexpr uint32_t param_elem_bytes = get_compile_time_arg_val(ct::PARAM_ELEM_BYTES);
+    constexpr uint32_t param_page_bytes = get_compile_time_arg_val(ct::PARAM_PAGE_BYTES);
+    constexpr bool has_weight = get_compile_time_arg_val(ct::HAS_WEIGHT) != 0;
+    constexpr bool has_bias = get_compile_time_arg_val(ct::HAS_BIAS) != 0;
+    constexpr bool has_stats = get_compile_time_arg_val(ct::HAS_STATS) != 0;
+    constexpr uint32_t channel_tiles = get_compile_time_arg_val(ct::CHANNEL_TILES);
+    constexpr bool resident = get_compile_time_arg_val(ct::RESIDENT) != 0;
+    constexpr uint32_t layout = get_compile_time_arg_val(ct::LAYOUT);  // bn::LAYOUT_*
+    constexpr uint32_t reads_done_sem_id = get_compile_time_arg_val(ct::READS_DONE_SEM_ID);
+    constexpr uint32_t x_ring_tiles = get_compile_time_arg_val(ct::X_RING_TILES);  // cb_x_tiles capacity in tiles
+    constexpr uint32_t read_depth = get_compile_time_arg_val(ct::READ_DEPTH);      // x blocks in flight
+    constexpr bool split_mode = get_compile_time_arg_val(ct::SPLIT_MODE) != 0;     // train_split_combine
+    constexpr auto x_args = TensorAccessorArgs<ct::COUNT>();
     [[maybe_unused]] constexpr auto weight_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto bias_args = TensorAccessorArgs<weight_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto rmean_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();
@@ -103,17 +106,17 @@ void kernel_main() {
     static_assert(read_depth >= 1 && read_depth * block_tiles <= x_ring_tiles && read_depth <= 4, "x blocks in flight");
 
     // ---- runtime args ----
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    [[maybe_unused]] const uint32_t weight_addr = get_arg_val<uint32_t>(1);
-    [[maybe_unused]] const uint32_t bias_addr = get_arg_val<uint32_t>(2);
-    [[maybe_unused]] const uint32_t rmean_addr = get_arg_val<uint32_t>(3);
-    [[maybe_unused]] const uint32_t rvar_addr = get_arg_val<uint32_t>(4);
-    const uint32_t c_lo = get_arg_val<uint32_t>(5);
-    const uint32_t c_count = get_arg_val<uint32_t>(6);
-    const bool wait_for_predecessor = get_arg_val<uint32_t>(7) != 0;  // staggered start (group g > 0)
-    const bool signal_successor = get_arg_val<uint32_t>(8) != 0;
-    const uint32_t successor_x = get_arg_val<uint32_t>(9);
-    const uint32_t successor_y = get_arg_val<uint32_t>(10);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
+    [[maybe_unused]] const uint32_t weight_addr = get_arg_val<uint32_t>(rt::WEIGHT_ADDR);
+    [[maybe_unused]] const uint32_t bias_addr = get_arg_val<uint32_t>(rt::BIAS_ADDR);
+    [[maybe_unused]] const uint32_t rmean_addr = get_arg_val<uint32_t>(rt::RMEAN_ADDR);
+    [[maybe_unused]] const uint32_t rvar_addr = get_arg_val<uint32_t>(rt::RVAR_ADDR);
+    const uint32_t c_lo = get_arg_val<uint32_t>(rt::C_LO);
+    const uint32_t c_count = get_arg_val<uint32_t>(rt::C_COUNT);
+    const bool wait_for_predecessor = get_arg_val<uint32_t>(rt::WAIT_FOR_PREDECESSOR) != 0;  // staggered start
+    const bool signal_successor = get_arg_val<uint32_t>(rt::SIGNAL_SUCCESSOR) != 0;
+    const uint32_t successor_x = get_arg_val<uint32_t>(rt::SUCCESSOR_X);
+    const uint32_t successor_y = get_arg_val<uint32_t>(rt::SUCCESSOR_Y);
 
     const auto x_acc = TensorAccessor(x_args, x_addr, x_page_bytes);
     [[maybe_unused]] const auto weight_acc = TensorAccessor(weight_args, weight_addr, param_page_bytes);
@@ -139,8 +142,8 @@ void kernel_main() {
     constexpr uint32_t SAMPLE_TRID = 6;
     constexpr uint32_t SAMPLE_BYTES = 64;  // the first DRAM-aligned chunk of a tile holds its element 0
     const uint32_t x_ring_base = get_write_ptr(bn::cb_x_tiles);  // nothing reserved yet: the ring's start
-    uint32_t ring_pos = 0;                                         // next tile's slot in the ring
-    uint32_t tiles_in_flight = 0;                                  // issued, not yet pushed
+    uint32_t ring_pos = 0;                                       // next tile's slot in the ring
+    uint32_t tiles_in_flight = 0;                                // issued, not yet pushed
     uint32_t blocks_issued = 0;
     uint32_t blocks_pushed = 0;
     uint32_t block_sizes[read_depth];
@@ -200,20 +203,40 @@ void kernel_main() {
         dataflow_kernel_lib::set_read_trid(noc, PARAM_TRID);  // x blocks re-tag their own
         if constexpr (has_weight) {
             bn::issue_param_row_reads(
-                weight_acc, rows_l1 + weight_slot * stage_bytes, window.pt_lo, window.pt_count, slot_bytes, row_bytes,
+                weight_acc,
+                rows_l1 + weight_slot * stage_bytes,
+                window.pt_lo,
+                window.pt_count,
+                slot_bytes,
+                row_bytes,
                 param_face_bytes);
         }
         if constexpr (has_bias) {
             bn::issue_param_row_reads(
-                bias_acc, rows_l1 + bias_slot * stage_bytes, window.pt_lo, window.pt_count, slot_bytes, row_bytes,
+                bias_acc,
+                rows_l1 + bias_slot * stage_bytes,
+                window.pt_lo,
+                window.pt_count,
+                slot_bytes,
+                row_bytes,
                 param_face_bytes);
         }
         if constexpr (has_stats) {
             bn::issue_param_row_reads(
-                rmean_acc, rows_l1 + rmean_slot * stage_bytes, window.pt_lo, window.pt_count, slot_bytes, row_bytes,
+                rmean_acc,
+                rows_l1 + rmean_slot * stage_bytes,
+                window.pt_lo,
+                window.pt_count,
+                slot_bytes,
+                row_bytes,
                 param_face_bytes);
             bn::issue_param_row_reads(
-                rvar_acc, rows_l1 + rvar_slot * stage_bytes, window.pt_lo, window.pt_count, slot_bytes, row_bytes,
+                rvar_acc,
+                rows_l1 + rvar_slot * stage_bytes,
+                window.pt_lo,
+                window.pt_count,
+                slot_bytes,
+                row_bytes,
                 param_face_bytes);
         }
     };
@@ -227,8 +250,9 @@ void kernel_main() {
     if constexpr (split_mode) {
         // ---- train_split_combine: the rooted channels' rows, the slices' samples, then the unit's slices ----
         MaybeDeviceZoneScope("reader_split_total");
-        num_parts = get_arg_val<uint32_t>(11);
-        constexpr uint32_t parts_args = 12;  // (c, i_lo, i_count) per slice
+        num_parts = get_arg_val<uint32_t>(rt::NUM_PARTS);
+        constexpr uint32_t parts_args = rt::PARTS;  // (c, i_lo, i_count) per slice
+        static_assert(rt::PART_WORDS == 3, "slice args are (c, i_lo, i_count)");
         if constexpr (num_params > 0) {
             if (c_count > 0) {
                 window = bn::open_window<layout>(c_lo, c_count, num_channels, window_channels_max);
@@ -245,8 +269,8 @@ void kernel_main() {
             // tile would put every core's sample read on the same one or two banks).
             const uint32_t c = get_arg_val<uint32_t>(parts_args + 3 * j);
             constexpr uint32_t images = channel_tiles / plane_tiles;
-            const uint64_t sample_tile = x_acc.get_noc_addr(
-                bn::x_page<layout>(c % images, c, c % plane_tiles, num_channels, plane_tiles));
+            const uint64_t sample_tile =
+                x_acc.get_noc_addr(bn::x_page<layout>(c % images, c, c % plane_tiles, num_channels, plane_tiles));
             noc_async_read(sample_tile, samples_l1 + j * x_page_bytes, SAMPLE_BYTES);
         }
         samples_pending = true;
@@ -296,8 +320,14 @@ void kernel_main() {
                     rowcol_rows_l1 = get_write_ptr(bn::cb_param_rows);
                     dataflow_kernel_lib::set_read_trid(noc, PARAM_TRID);
                     auto issue = [&](const auto& acc, uint32_t slot) {
-                        bn::issue_param_vec_reads(acc, rowcol_rows_l1 + slot * stage_bytes, window.pt_lo,
-                                                  window.pt_count, param_page_bytes, row_bytes, param_face_bytes);
+                        bn::issue_param_vec_reads(
+                            acc,
+                            rowcol_rows_l1 + slot * stage_bytes,
+                            window.pt_lo,
+                            window.pt_count,
+                            param_page_bytes,
+                            row_bytes,
+                            param_face_bytes);
                     };
                     if constexpr (has_weight) {
                         issue(weight_acc, weight_slot);
@@ -340,7 +370,8 @@ void kernel_main() {
                     if constexpr (layout == bn::LAYOUT_SECOND_LAST) {
                         for (uint32_t k = 0; k < num_params; ++k) {
                             for (uint32_t j = 0; j < window.pt_count; ++j) {
-                                bn::row0_to_col0<param_elem_bytes>(rowcol_rows_l1 + k * stage_bytes + j * param_page_bytes);
+                                bn::row0_to_col0<param_elem_bytes>(
+                                    rowcol_rows_l1 + k * stage_bytes + j * param_page_bytes);
                             }
                         }
                     }

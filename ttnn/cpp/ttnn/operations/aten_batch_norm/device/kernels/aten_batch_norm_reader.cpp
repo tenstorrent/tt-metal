@@ -49,55 +49,58 @@ using bn::issue_param_row_reads;
 
 void kernel_main() {
     // ---- compile-time args (order mirrors aten_batch_norm_program_descriptor.py) ----
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t plane_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t num_channels = get_compile_time_arg_val(2);
-    constexpr uint32_t ht_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t wt_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t h_valid_last = get_compile_time_arg_val(5);
-    constexpr uint32_t w_valid_last = get_compile_time_arg_val(6);
-    constexpr bool has_row_pad = get_compile_time_arg_val(7) != 0;
-    constexpr bool has_col_pad = get_compile_time_arg_val(8) != 0;
-    constexpr uint32_t table_tiles = get_compile_time_arg_val(9);
-    constexpr uint32_t slot_bytes = get_compile_time_arg_val(10);
-    constexpr uint32_t window_channels_max = get_compile_time_arg_val(11);
-    constexpr uint32_t window_param_tiles_max = get_compile_time_arg_val(12);
-    constexpr uint32_t num_params = get_compile_time_arg_val(13);
-    constexpr uint32_t weight_slot = get_compile_time_arg_val(14);
-    constexpr uint32_t bias_slot = get_compile_time_arg_val(15);
-    constexpr uint32_t rmean_slot = get_compile_time_arg_val(16);
-    constexpr uint32_t rvar_slot = get_compile_time_arg_val(17);
-    constexpr bool read_valid_rows = get_compile_time_arg_val(18) != 0;
-    constexpr uint32_t x_elem_bytes = get_compile_time_arg_val(19);
-    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(20);
-    constexpr uint32_t param_elem_bytes = get_compile_time_arg_val(21);
-    constexpr uint32_t param_page_bytes = get_compile_time_arg_val(22);
-    constexpr bool has_weight = get_compile_time_arg_val(23) != 0;
-    constexpr bool has_bias = get_compile_time_arg_val(24) != 0;
-    constexpr uint32_t layout = get_compile_time_arg_val(25);  // bn::LAYOUT_*
-    constexpr bool param_mcast = get_compile_time_arg_val(26) != 0;  // eval_outer_param_mcast (full-table window)
-    constexpr auto x_args = TensorAccessorArgs<27>();
+    namespace ct = ::aten_batch_norm::eval_reader_ct;
+    namespace rt = ::aten_batch_norm::eval_reader_rt;
+    namespace common = ::aten_batch_norm::eval_reader_common;
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(ct::BLOCK_TILES);
+    constexpr uint32_t plane_tiles = get_compile_time_arg_val(ct::PLANE_TILES);
+    constexpr uint32_t num_channels = get_compile_time_arg_val(ct::NUM_UNITS);
+    constexpr uint32_t ht_tiles = get_compile_time_arg_val(ct::HT_TILES);
+    constexpr uint32_t wt_tiles = get_compile_time_arg_val(ct::WT_TILES);
+    constexpr uint32_t h_valid_last = get_compile_time_arg_val(ct::H_VALID_LAST);
+    constexpr uint32_t w_valid_last = get_compile_time_arg_val(ct::W_VALID_LAST);
+    constexpr bool has_row_pad = get_compile_time_arg_val(ct::HAS_ROW_PAD) != 0;
+    constexpr bool has_col_pad = get_compile_time_arg_val(ct::HAS_COL_PAD) != 0;
+    constexpr uint32_t table_tiles = get_compile_time_arg_val(ct::TABLE_TILES);
+    constexpr uint32_t slot_bytes = get_compile_time_arg_val(ct::SLOT_BYTES);
+    constexpr uint32_t window_channels_max = get_compile_time_arg_val(ct::WINDOW_UNITS_MAX);
+    constexpr uint32_t window_param_tiles_max = get_compile_time_arg_val(ct::WINDOW_PARAM_TILES_MAX);
+    constexpr uint32_t num_params = get_compile_time_arg_val(ct::NUM_PARAMS);
+    constexpr uint32_t weight_slot = get_compile_time_arg_val(ct::WEIGHT_SLOT);
+    constexpr uint32_t bias_slot = get_compile_time_arg_val(ct::BIAS_SLOT);
+    constexpr uint32_t rmean_slot = get_compile_time_arg_val(ct::RMEAN_SLOT);
+    constexpr uint32_t rvar_slot = get_compile_time_arg_val(ct::RVAR_SLOT);
+    constexpr bool read_valid_rows = get_compile_time_arg_val(ct::READ_VALID_ROWS) != 0;
+    constexpr uint32_t x_elem_bytes = get_compile_time_arg_val(ct::X_ELEM_BYTES);
+    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(ct::X_PAGE_BYTES);
+    constexpr uint32_t param_elem_bytes = get_compile_time_arg_val(ct::PARAM_ELEM_BYTES);
+    constexpr uint32_t param_page_bytes = get_compile_time_arg_val(ct::PARAM_PAGE_BYTES);
+    constexpr bool has_weight = get_compile_time_arg_val(ct::HAS_WEIGHT) != 0;
+    constexpr bool has_bias = get_compile_time_arg_val(ct::HAS_BIAS) != 0;
+    constexpr uint32_t layout = get_compile_time_arg_val(ct::LAYOUT);             // bn::LAYOUT_*
+    constexpr bool param_mcast = get_compile_time_arg_val(ct::PARAM_MCAST) != 0;  // eval_outer_param_mcast
+    constexpr auto x_args = TensorAccessorArgs<ct::COUNT>();
     [[maybe_unused]] constexpr auto weight_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto bias_args = TensorAccessorArgs<weight_args.next_compile_time_args_offset()>();
     constexpr auto rmean_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();
     constexpr auto rvar_args = TensorAccessorArgs<rmean_args.next_compile_time_args_offset()>();
 
-    constexpr uint32_t rows_pages = num_params * table_tiles;  // nominal cb_param_rows quantum
+    constexpr uint32_t rows_pages = num_params * table_tiles;                 // nominal cb_param_rows quantum
     constexpr uint32_t save_rows_pages = bn::SAVE_ROWS_PARAMS * table_tiles;  // cb_save_rows quantum (rm, rv)
     constexpr uint32_t stage_bytes = table_tiles * param_page_bytes;
     constexpr uint32_t row_bytes = bn::CHANNELS_PER_SLOT * param_elem_bytes;
     constexpr uint32_t param_face_bytes = bn::FACE_ELEMS * param_elem_bytes;
 
     // ---- runtime args ----
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t weight_addr = get_arg_val<uint32_t>(1);
-    const uint32_t bias_addr = get_arg_val<uint32_t>(2);
-    const uint32_t rmean_addr = get_arg_val<uint32_t>(3);
-    const uint32_t rvar_addr = get_arg_val<uint32_t>(4);
-    const uint32_t tile_start = get_arg_val<uint32_t>(5);
-    const uint32_t core_tiles = get_arg_val<uint32_t>(6);
-    const uint32_t save_lo = get_arg_val<uint32_t>(7);
-    const uint32_t save_count = get_arg_val<uint32_t>(8);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
+    const uint32_t weight_addr = get_arg_val<uint32_t>(rt::WEIGHT_ADDR);
+    const uint32_t bias_addr = get_arg_val<uint32_t>(rt::BIAS_ADDR);
+    const uint32_t rmean_addr = get_arg_val<uint32_t>(rt::RMEAN_ADDR);
+    const uint32_t rvar_addr = get_arg_val<uint32_t>(rt::RVAR_ADDR);
+    const uint32_t tile_start = get_arg_val<uint32_t>(rt::TILE_START);
+    const uint32_t core_tiles = get_arg_val<uint32_t>(rt::CORE_TILES);
+    const uint32_t save_lo = get_arg_val<uint32_t>(rt::SAVE_LO);
+    const uint32_t save_count = get_arg_val<uint32_t>(rt::SAVE_COUNT);
 
     const auto x_acc = TensorAccessor(x_args, x_addr, x_page_bytes);
     [[maybe_unused]] const auto weight_acc = TensorAccessor(weight_args, weight_addr, param_page_bytes);
@@ -110,7 +113,13 @@ void kernel_main() {
     auto stage_outer_rows = [&](uint32_t rows_l1, uint32_t pt_lo, uint32_t pt_count) {
         if constexpr (has_weight) {
             issue_param_row_reads(
-                weight_acc, rows_l1 + weight_slot * stage_bytes, pt_lo, pt_count, slot_bytes, row_bytes, param_face_bytes);
+                weight_acc,
+                rows_l1 + weight_slot * stage_bytes,
+                pt_lo,
+                pt_count,
+                slot_bytes,
+                row_bytes,
+                param_face_bytes);
         }
         if constexpr (has_bias) {
             issue_param_row_reads(
@@ -140,19 +149,39 @@ void kernel_main() {
                 MaybeDeviceZoneScope("reader_param_mcast_send");
                 if constexpr (has_weight) {
                     issue_param_row_reads(
-                        weight_acc, land_l1 + weight_slot * land_param_bytes, 0, num_channels, slot_bytes, row_bytes,
+                        weight_acc,
+                        land_l1 + weight_slot * land_param_bytes,
+                        0,
+                        num_channels,
+                        slot_bytes,
+                        row_bytes,
                         param_face_bytes);
                 }
                 if constexpr (has_bias) {
                     issue_param_row_reads(
-                        bias_acc, land_l1 + bias_slot * land_param_bytes, 0, num_channels, slot_bytes, row_bytes,
+                        bias_acc,
+                        land_l1 + bias_slot * land_param_bytes,
+                        0,
+                        num_channels,
+                        slot_bytes,
+                        row_bytes,
                         param_face_bytes);
                 }
                 issue_param_row_reads(
-                    rmean_acc, land_l1 + rmean_slot * land_param_bytes, 0, num_channels, slot_bytes, row_bytes,
+                    rmean_acc,
+                    land_l1 + rmean_slot * land_param_bytes,
+                    0,
+                    num_channels,
+                    slot_bytes,
+                    row_bytes,
                     param_face_bytes);
                 issue_param_row_reads(
-                    rvar_acc, land_l1 + rvar_slot * land_param_bytes, 0, num_channels, slot_bytes, row_bytes,
+                    rvar_acc,
+                    land_l1 + rvar_slot * land_param_bytes,
+                    0,
+                    num_channels,
+                    slot_bytes,
+                    row_bytes,
                     param_face_bytes);
                 noc_async_read_barrier();
                 param_sender->send(land_l1, land_l1, num_params * land_param_bytes);
@@ -215,10 +244,20 @@ void kernel_main() {
         cb_reserve_back(bn::cb_save_rows, save_rows_pages);
         const uint32_t rows_l1 = get_write_ptr(bn::cb_save_rows);
         issue_param_row_reads(
-            rmean_acc, rows_l1 + bn::SAVE_ROWS_RMEAN * stage_bytes, pt_lo, pt_count, slot_bytes, row_bytes,
+            rmean_acc,
+            rows_l1 + bn::SAVE_ROWS_RMEAN * stage_bytes,
+            pt_lo,
+            pt_count,
+            slot_bytes,
+            row_bytes,
             param_face_bytes);
         issue_param_row_reads(
-            rvar_acc, rows_l1 + bn::SAVE_ROWS_RVAR * stage_bytes, pt_lo, pt_count, slot_bytes, row_bytes,
+            rvar_acc,
+            rows_l1 + bn::SAVE_ROWS_RVAR * stage_bytes,
+            pt_lo,
+            pt_count,
+            slot_bytes,
+            row_bytes,
             param_face_bytes);
         noc_async_read_barrier();
         cb_push_back(bn::cb_save_rows, save_rows_pages);
