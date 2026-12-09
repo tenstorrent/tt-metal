@@ -136,16 +136,11 @@ void validate_float_input_dtype(const std::vector<EltwiseUnaryWithParam>& op_cha
     if (is_integer_dtype(input_dtype)) {
         return;
     }
-    // A TYPECAST in a multi-op chain changes the dtype for later ops; this checker only
-    // sees the original tensor dtype, so skip rather than reject a valid post-cast bitwise op.
-    if (op_chain.size() > 1) {
-        for (const auto& op : op_chain) {
-            if (op.type() == UnaryOpType::TYPECAST) {
-                return;
-            }
-        }
-    }
+    // The original dtype applies only to operations before the first typecast.
     for (const auto& op : op_chain) {
+        if (op.type() == UnaryOpType::TYPECAST) {
+            break;
+        }
         TT_FATAL(
             !unary_op_requires_integer_dtype(op.type()),
             "Unary: {} requires an integer input dtype, got {}",
