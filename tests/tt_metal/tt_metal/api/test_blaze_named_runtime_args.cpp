@@ -54,11 +54,6 @@ constexpr const char* kBlazeNamedArgsAreGen1Only =
     "ProgramDescriptor path: a Metal 2.0 ProgramSpec has no blaze_named_args (its named args are declared in "
     "KernelSpec and tested in api/metal2_host_api/), and Quasar rejects the Gen 1 kernels a ProgramDescriptor "
     "creates.";
-constexpr const char* kDescriptorRuntimeArgsAreGen1Only =
-    "this test checks apply_descriptor_runtime_args(), which re-applies the positional runtime args of a Gen 1 "
-    "ProgramDescriptor on a program-cache hit: Metal 2.0 has no ProgramDescriptor (a ProgramSpec program is updated "
-    "with Program::update_program_run_args, tested in api/metal2_host_api/), and Quasar rejects the Gen 1 kernels a "
-    "ProgramDescriptor creates.";
 
 TEST_F(NamedArgsTest, TensixTestNamedCommonAndPerCoreRuntimeArgs) {
     SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
