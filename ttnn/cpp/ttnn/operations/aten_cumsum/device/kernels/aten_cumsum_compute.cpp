@@ -128,6 +128,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "aten_cumsum_alt_noc.hpp"
+#include "aten_cumsum_args.hpp"
 
 #ifdef TRISC_MATH
 #include "ckernel_addrmod.h"
@@ -615,10 +616,10 @@ inline void fold_slots(const uint32_t count) {
 //     guard does; when the final H is finite no band's s was non-finite and neither form zeroes L. 5 of fold_slot's 17
 //     instructions per band.
 //  2. Software-pipelined over two bands (a modulo schedule of initiation interval 11 = the band's 11 instructions: 2
-//     loads, 8 MADs, 1 MOV, no NOP): band n+1's loads, S, Bb and L += lo run between band n's error-term MADs, every MAD
-//     result read >= 2 issue slots later. The bands are walked with the DEST address counter: hi / lo at RWC_D + 0 / + 2,
-//     the lo load advancing RWC_D by 4 rows (ADDR_MOD_6, programmed by FoldBands::init) to the next band's 4-row group,
-//     so the steady-state body is position-independent.
+//     loads, 8 MADs, 1 MOV, no NOP): band n+1's loads, S, Bb and L += lo run between band n's error-term MADs, every
+//     MAD result read >= 2 issue slots later. The bands are walked with the DEST address counter: hi / lo at RWC_D + 0
+//     / + 2, the lo load advancing RWC_D by 4 rows (ADDR_MOD_6, programmed by FoldBands::init) to the next band's 4-row
+//     group, so the steady-state body is position-independent.
 //  3. That 11-instruction body is recorded once (FoldBands::init) in the SFPU half of the math replay buffer (slots
 //     0-10; the FPU's transpose records at replay_buf_offset = 16) and each band is ONE replay instruction: as a TTI
 //     stream fold_slot cost the math RISC-V ~28 cycles per band.
@@ -632,27 +633,27 @@ constexpr uint32_t kFoldBodyLen = 11;
 // Prologue: band 0's loads, S, Bb and L += lo, ordered (c, -, e, d) as the body's tail so that the body (or the
 // epilogue) that follows reads Bb and L >= 2 slots later.
 inline void fold_fast_head() {
-    TTI_SFPLOAD(L0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);         // a: A = hi_0
+    TTI_SFPLOAD(L0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);        // a: A = hi_0
     TTI_SFPLOAD(L1, InstrModLoadStore::DEFAULT, kFoldStepAddrMod, 2);  // b: B = lo_0; RWC_D += 4
-    ACS_ADD(HI, L0, L2);                                                // c: S = H + A
-    TTI_SFPNOP;                                                         //
-    ACS_SUB_FROM(HI, L2, L3);                                           // e: Bb = S - H
-    ACS_ADD(L1, LO, LO);                                                // d: L = L + B
+    ACS_ADD(HI, L0, L2);                                               // c: S = H + A
+    TTI_SFPNOP;                                                        //
+    ACS_SUB_FROM(HI, L2, L3);                                          // e: Bb = S - H
+    ACS_ADD(L1, LO, LO);                                               // d: L = L + B
 }
 
 // Steady state: finish band n (f g h i j k) interleaved with band n+1's head (a b c e d).
 inline void fold_fast_body() {
-    ACS_SUB_FROM(L3, L2, P);                                            // 1  f: T1 = S - Bb
-    ACS_SUB_FROM(L3, L0, TMP);                                          // 2  g: T3 = A - Bb
-    ACS_SUB_FROM(P, HI, P);                                             // 3  h: T2 = H - T1
-    TTI_SFPMOV(0, L2, HI, 0);                                           // 4  i: H = S
-    TTI_SFPLOAD(L0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);         // 5  a: A = hi_{n+1}
-    ACS_ADD(P, TMP, TMP);                                               // 6  j: E = T2 + T3
+    ACS_SUB_FROM(L3, L2, P);                                           // 1  f: T1 = S - Bb
+    ACS_SUB_FROM(L3, L0, TMP);                                         // 2  g: T3 = A - Bb
+    ACS_SUB_FROM(P, HI, P);                                            // 3  h: T2 = H - T1
+    TTI_SFPMOV(0, L2, HI, 0);                                          // 4  i: H = S
+    TTI_SFPLOAD(L0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);        // 5  a: A = hi_{n+1}
+    ACS_ADD(P, TMP, TMP);                                              // 6  j: E = T2 + T3
     TTI_SFPLOAD(L1, InstrModLoadStore::DEFAULT, kFoldStepAddrMod, 2);  // 7  b: B = lo_{n+1}; RWC_D += 4
-    ACS_ADD(HI, L0, L2);                                                // 8  c: S = H + A
-    ACS_ADD(LO, TMP, LO);                                               // 9  k: L = L + E      (band n)
-    ACS_SUB_FROM(HI, L2, L3);                                           // 10 e: Bb = S - H
-    ACS_ADD(L1, LO, LO);                                                // 11 d: L = L + B      (band n+1)
+    ACS_ADD(HI, L0, L2);                                               // 8  c: S = H + A
+    ACS_ADD(LO, TMP, LO);                                              // 9  k: L = L + E      (band n)
+    ACS_SUB_FROM(HI, L2, L3);                                          // 10 e: Bb = S - H
+    ACS_ADD(L1, LO, LO);                                               // 11 d: L = L + B      (band n+1)
 }
 
 // Epilogue: finish the last band.
@@ -677,7 +678,9 @@ inline void fold_fast_guard() {
 }
 
 // Recorded once per fold phase (FoldBands::init), replayed once per band after the first.
-inline void fold_fast_record() { load_replay_buf(kFoldReplaySlot, kFoldBodyLen, [] { fold_fast_body(); }); }
+inline void fold_fast_record() {
+    load_replay_buf(kFoldReplaySlot, kFoldBodyLen, [] { fold_fast_body(); });
+}
 
 inline void fold_fast_bands(const uint32_t count) {
     fold_fast_head();
@@ -1663,11 +1666,11 @@ template <
 ALWI void scan_lines(DataflowBuffer& in_buf, DataflowBuffer& out_buf, const bool apply_offset = false) {
     static_assert(in_alt_period == 0 || out_alt_period == 0, "a pass alternates one side only");
     constexpr uint32_t block_tiles = block_units * block_scan;
-    const uint32_t core_units = get_arg_val<uint32_t>(0);
-    const uint32_t core_scan_tiles = get_arg_val<uint32_t>(1);
-    const uint32_t s_edge_pos = get_arg_val<uint32_t>(2);
-    const uint32_t unit_period = get_arg_val<uint32_t>(3);
-    const uint32_t first_unit_phase = get_arg_val<uint32_t>(4);
+    const uint32_t core_units = get_arg_val<uint32_t>(aten_cumsum::compute_rt::CORE_UNITS);
+    const uint32_t core_scan_tiles = get_arg_val<uint32_t>(aten_cumsum::compute_rt::CORE_S);
+    const uint32_t s_edge_pos = get_arg_val<uint32_t>(aten_cumsum::compute_rt::S_EDGE_POS);
+    const uint32_t unit_period = get_arg_val<uint32_t>(aten_cumsum::compute_rt::UNIT_PERIOD);
+    const uint32_t first_unit_phase = get_arg_val<uint32_t>(aten_cumsum::compute_rt::UNIT_PHASE0);
 
     copy_init(cb_in, 0, ScanElement::kCopyTransposes ? 1 : 0);  // bfloat16 x of a row stage: transposed on the copy
     ScanElement::init();
@@ -1740,10 +1743,10 @@ template <
     uint32_t cb_out_alt = cb_out,
     uint32_t alt_write_period = 0>
 ALWI void scan_row_split(DataflowBuffer& in_buf, DataflowBuffer& out_buf) {
-    const uint32_t chunk_index = get_arg_val<uint32_t>(5);
-    const uint32_t gather_tiles = get_arg_val<uint32_t>(6);  // gather tiles holding bands 0..k-1
-    const uint32_t exports_band = get_arg_val<uint32_t>(7);  // k < K - 1
-    constexpr bool bf16_out = NUM::round_output;             // the boot programmed the packer for a bfloat16 cb_out
+    const uint32_t chunk_index = get_arg_val<uint32_t>(aten_cumsum::compute_rt::CHUNK_INDEX);
+    const uint32_t gather_tiles = get_arg_val<uint32_t>(aten_cumsum::compute_rt::GATHER_TILES);  // bands 0..k-1
+    const uint32_t exports_band = get_arg_val<uint32_t>(aten_cumsum::compute_rt::EXPORTS_BAND);  // k < K - 1
+    constexpr bool bf16_out = NUM::round_output;  // the boot programmed the packer for a bfloat16 cb_out
 
     DataflowBuffer local_buf(cb_local);
 
@@ -1968,11 +1971,12 @@ template <
     class NUM>
 ALWI void scan_outer(DataflowBuffer& in_buf, DataflowBuffer& out_buf) {
     constexpr uint32_t block_tiles = block_units * block_scan;
-    const uint32_t core_units = get_arg_val<uint32_t>(0);
-    const uint32_t scan_tiles = get_arg_val<uint32_t>(1);  // D, the outer dim's extent
-    const uint32_t w_tiles = get_arg_val<uint32_t>(2);
-    const uint32_t h_tiles = get_arg_val<uint32_t>(3);
-    const uint32_t first_matrix_tile = get_arg_val<uint32_t>(4);  // first position's tile index in its matrix
+    const uint32_t core_units = get_arg_val<uint32_t>(aten_cumsum::compute_outer_rt::CORE_UNITS);
+    const uint32_t scan_tiles = get_arg_val<uint32_t>(aten_cumsum::compute_outer_rt::SCAN_TILES);  // D
+    const uint32_t w_tiles = get_arg_val<uint32_t>(aten_cumsum::compute_outer_rt::W_TILES);
+    const uint32_t h_tiles = get_arg_val<uint32_t>(aten_cumsum::compute_outer_rt::H_TILES);
+    const uint32_t first_matrix_tile = get_arg_val<uint32_t>(
+        aten_cumsum::compute_outer_rt::FIRST_MATRIX_TILE);  // first position's tile index in its matrix
 
     DataflowBuffer hi_buf(cb_hi);
     DataflowBuffer lo_buf(cb_lo);
@@ -2022,8 +2026,8 @@ void kernel_main() {
     constexpr uint32_t h_tail =
         get_compile_time_arg_val(5);  // valid rows of a matrix's last row of tiles (32: aligned)
     constexpr uint32_t regime = get_compile_time_arg_val(6);
-    constexpr uint32_t cb_carry_hi = get_compile_time_arg_val(7);  // stream_outer only
-    constexpr uint32_t cb_carry_lo = get_compile_time_arg_val(8);  // stream_outer only
+    constexpr uint32_t cb_carry_hi = get_compile_time_arg_val(7);        // stream_outer only
+    constexpr uint32_t cb_carry_lo = get_compile_time_arg_val(8);        // stream_outer only
     constexpr uint32_t cb_local_prefix = get_compile_time_arg_val(9);    // row split only
     constexpr uint32_t cb_state_band = get_compile_time_arg_val(10);     // row split only
     constexpr uint32_t cb_totals_gather = get_compile_time_arg_val(11);  // row split only

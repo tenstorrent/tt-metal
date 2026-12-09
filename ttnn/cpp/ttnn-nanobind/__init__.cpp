@@ -102,6 +102,7 @@
 #include "ttnn/operations/aten_sort/aten_sort_nanobind.hpp"
 #include "ttnn/operations/aten_unary/aten_unary_nanobind.hpp"
 #include "ttnn/operations/aten_where/aten_where_nanobind.hpp"
+#include "ttnn/operations/aten_cumsum/aten_cumsum_nanobind.hpp"
 
 namespace nb = nanobind;
 
@@ -291,6 +292,9 @@ void py_module(nb::module_& mod) {
 
     auto m_aten_where = mod.def_submodule("aten_where", "aten_where operation");
     aten_where::bind_aten_where_operation(m_aten_where);
+
+    auto m_aten_cumsum = mod.def_submodule("aten_cumsum", "aten_cumsum operation");
+    aten_cumsum::bind_aten_cumsum_operation(m_aten_cumsum);
 }
 }  // namespace ttnn::operations
 

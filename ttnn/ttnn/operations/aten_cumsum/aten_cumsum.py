@@ -24,7 +24,8 @@ holders): only row 0 of each tile is read, 32 tiles' row 0 compacted into one ti
 streamed while the scan runs. Refinement 7 adds op "prod" (torch.cumprod) for every dtype / result pair in every regime:
 the same schedules with x for + and 1 for 0, a compute variant of its own; a float product is a plain float32 running
 product (no compensation), an integer one an exact wrapping low-32 multiply, bool's a running AND (0 / 1 products).
-One ttnn.generic_op dispatch per call; no other ttnn op is called.
+The operation is the native C++ ttnn.aten_cumsum (ttnn/cpp/ttnn/operations/aten_cumsum), which checks this support
+contract and refuses inputs outside it with the same exceptions; this module keeps the contract tables and validate().
 """
 
 from __future__ import annotations
@@ -32,8 +33,6 @@ from __future__ import annotations
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
-
-from .aten_cumsum_program_descriptor import create_program_descriptor
 
 
 # ---------------------------------------------------------------------------
@@ -224,35 +223,5 @@ def validate(x, dim, *, op="sum", src=None, dtype=None, memory_config=None):
 # ---------------------------------------------------------------------------
 
 
-def aten_cumsum(
-    x: ttnn.Tensor,
-    dim: int,
-    *,
-    op: str = "sum",
-    src: str = None,
-    dtype: str = None,
-    memory_config: ttnn.MemoryConfig = None,
-) -> ttnn.Tensor:
-    """Inclusive scan of x along dim: torch.cumsum (op="sum") or torch.cumprod (op="prod"), torch's dtype= semantics.
-
-    One native program per call (reader + compute + writer). Returns a new tensor of x's shape in the result dtype's
-    holder, TILE layout, placed by memory_config (interleaved; default DRAM).
-    """
-    axes, result_name = validate(x, dim, op=op, src=src, dtype=dtype, memory_config=memory_config)
-
-    device = x.device()
-    output_memory_config = memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
-    # allocate_tensor_on_device takes positional args only; always a new buffer.
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(list(x.shape)),
-        HOLDER_OF_RESULT[result_name],
-        ttnn.TILE_LAYOUT,
-        device,
-        output_memory_config,
-    )
-
-    program_descriptor = create_program_descriptor(
-        x, out, dim_kind=axes["dim_kind"], dim=_canonical_dim(tuple(x.shape), dim), result=result_name, op=op
-    )
-    # Output tensor last.
-    return ttnn.generic_op([x, out], program_descriptor)
+# Inclusive scan of x along dim (torch.cumsum / torch.cumprod), the registered C++ operation.
+aten_cumsum = ttnn.aten_cumsum
