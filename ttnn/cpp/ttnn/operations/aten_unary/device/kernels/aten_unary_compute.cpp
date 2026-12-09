@@ -109,11 +109,13 @@
 
 #include <type_traits>
 
+#include "aten_unary_args.hpp"
 #include "aten_unary_sfpu.hpp"
 
 namespace ckl = compute_kernel_lib;
 
-constexpr VectorMode sfpu_vector_mode = static_cast<VectorMode>(get_compile_time_arg_val(2));
+constexpr VectorMode sfpu_vector_mode =
+    static_cast<VectorMode>(get_compile_time_arg_val(aten_unary::compute_ct::SFPU_VECTOR_MODE));
 // Perf 2 row_scope: SFPU row iterations per visited face (CT arg 3). 8 = the whole face; on a decode geometry (one
 // tile-row per image with r <= 16 valid rows, VectorMode R / None, tile units) the host passes RI = 2 ceil(r / 4), the
 // iterations covering face rows 0..r-1: one iteration is one SFPU vector op over 4 DEST face rows x 8 columns of one
@@ -121,7 +123,7 @@ constexpr VectorMode sfpu_vector_mode = static_cast<VectorMode>(get_compile_time
 // test_iteration_map), and the face advance is a SETRWC carriage return, independent of how many steps a face ran.
 // Rows past r are padding the writer never writes from the computed page. The exact family's kernel_lib structs ignore
 // RI as they ignore the vector mode (scoping them measured flat, perf_experiments/row_scope).
-constexpr int RI = static_cast<int>(get_compile_time_arg_val(3));
+constexpr int RI = static_cast<int>(get_compile_time_arg_val(aten_unary::compute_ct::SFPU_ROW_ITERATIONS));
 static_assert(RI >= 2 && RI <= 8 && RI % 2 == 0, "row_scope: 2, 4, 6 or 8 SFPU iterations per face");
 
 // int32 DEST elements (two's-complement): thin structs over the integer SFPU LLKs, same CRTP as the float structs.
@@ -345,8 +347,8 @@ constexpr bool has_int32_variant = false;
 #endif
 
 void kernel_main() {
-    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(aten_unary::compute_ct::CB_INPUT_TILES);
+    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(aten_unary::compute_ct::CB_OUTPUT_TILES);
 
     // Dtype class from the output CB's L1 format (= x.dtype): it picks the int32 element and the bf16 rounding.
     constexpr uint32_t output_format = ckl::dfb_l1_format<cb_output_tiles>();
@@ -359,7 +361,7 @@ void kernel_main() {
         !result_exact_in_input_format && output_format == static_cast<uint32_t>(DataFormat::Float16_b);
     using SfpuOp = std::conditional_t<int32_class, Int32Op, std::conditional_t<round_to_bf16_in_dest, Bf16Op, FloatOp>>;
 
-    const uint32_t core_tiles = get_arg_val<uint32_t>(0);
+    const uint32_t core_tiles = get_arg_val<uint32_t>(aten_unary::compute_rt::CORE_TILES);
 
     // Caller-owned engine init (chain contract): first statement before any chain call.
     {

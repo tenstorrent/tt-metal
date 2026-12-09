@@ -66,6 +66,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
+#include "aten_unary_args.hpp"
 #include "aten_unary_edge_tiles.hpp"
 
 // row_tail_zero_page: zero `words` 32-bit words (plus one leading 16-bit element with half_head) at the same offset of
@@ -356,35 +357,40 @@ FORCE_INLINE void store_block(
 }
 
 void kernel_main() {
-    const uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    const uint32_t start_tile = get_arg_val<uint32_t>(1);
-    const uint32_t core_tiles = get_arg_val<uint32_t>(2);
-    const uint32_t block_tiles = get_arg_val<uint32_t>(3);
+    using namespace aten_unary;
+    const uint32_t dst_addr = get_common_arg_val<uint32_t>(writer_common::DST_ADDR);
+    const uint32_t start_tile = get_arg_val<uint32_t>(writer_rt::START_TILE);
+    const uint32_t core_tiles = get_arg_val<uint32_t>(writer_rt::CORE_TILES);
+    const uint32_t block_tiles = get_common_arg_val<uint32_t>(writer_common::BLOCK_TILES);
 
-    aten_unary::EdgeTileCursor cursor = aten_unary::EdgeTileCursor::from_args(4);
+    aten_unary::EdgeTileCursor cursor = aten_unary::EdgeTileCursor::from_args(writer_rt::START_ROW);
 
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(0);
-    constexpr bool has_edge_tiles = get_compile_time_arg_val(1) != 0;
-    constexpr uint32_t elem_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_zero_faces = get_compile_time_arg_val(3);
-    constexpr bool empty_faces_from_zero_page = has_edge_tiles && get_compile_time_arg_val(4) != 0;
-    constexpr bool bank_stagger = get_compile_time_arg_val(5) != 0;
-    constexpr bool stage_column_tails = empty_faces_from_zero_page && get_compile_time_arg_val(6) != 0;
-    constexpr uint32_t cb_tail_staging = get_compile_time_arg_val(7);
+    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(writer_ct::CB_OUTPUT_TILES);
+    static_assert(cb_output_tiles == cb::OUTPUT_TILES, "aten_unary writer: output CB id");
+    constexpr bool has_edge_tiles = get_compile_time_arg_val(writer_ct::HAS_EDGE_TILES) != 0;
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(writer_ct::ELEM_BYTES);
+    constexpr uint32_t cb_zero_faces = get_compile_time_arg_val(writer_ct::CB_ZERO_FACES);
+    constexpr bool empty_faces_from_zero_page =
+        has_edge_tiles && get_compile_time_arg_val(writer_ct::EMPTY_FACES_FROM_ZERO_PAGE) != 0;
+    constexpr bool bank_stagger = get_compile_time_arg_val(writer_ct::BANK_STAGGER) != 0;
+    constexpr bool stage_column_tails =
+        empty_faces_from_zero_page && get_compile_time_arg_val(writer_ct::STAGE_COLUMN_TAILS) != 0;
+    constexpr uint32_t cb_tail_staging = get_compile_time_arg_val(writer_ct::CB_TAIL_STAGING);
     // R6: the reader owns the zero page and issues the empty-face writes on its NoC; this kernel writes logical faces.
-    constexpr bool empty_faces_by_reader = empty_faces_from_zero_page && get_compile_time_arg_val(8) != 0;
+    constexpr bool empty_faces_by_reader =
+        empty_faces_from_zero_page && get_compile_time_arg_val(writer_ct::EMPTY_FACES_BY_READER) != 0;
     // half_tile_units (R7): log2 of work units per tile (0: tiles; 1: half tiles, tile_aligned only; see the reader).
-    constexpr uint32_t unit_shift = get_compile_time_arg_val(9);
+    constexpr uint32_t unit_shift = get_compile_time_arg_val(writer_ct::UNIT_SHIFT);
     // row_tail_zero_page geometry flags (see the file header).
-    constexpr bool has_row_tails = get_compile_time_arg_val(10) != 0;
-    constexpr bool in_place_column_tails = get_compile_time_arg_val(11) != 0;
-    constexpr auto dst_args = TensorAccessorArgs<12>();
+    constexpr bool has_row_tails = get_compile_time_arg_val(writer_ct::HAS_ROW_TAILS) != 0;
+    constexpr bool in_place_column_tails = get_compile_time_arg_val(writer_ct::IN_PLACE_COLUMN_TAILS) != 0;
+    constexpr auto dst_args = TensorAccessorArgs<writer_ct::COUNT>();
     // bank_stagger: the issue-order rotation the reader uses (same RT value), so CB page s holds the same tile here.
-    const uint32_t rotation = bank_stagger ? get_arg_val<uint32_t>(4 + aten_unary::EDGE_TILE_ARG_COUNT) : 0;
+    const uint32_t rotation = bank_stagger ? get_arg_val<uint32_t>(writer_rt::ROTATION) : 0;
     // edge_tile_stream: start_tile is the first unit's tile (page); start_sub its unit inside the tile.
     using UnitCursor = aten_unary::EdgeUnitCursor<unit_shift>;
     UnitCursor unit_cursor =
-        UnitCursor::from_args(4, start_tile, get_arg_val<uint32_t>(5 + aten_unary::EDGE_TILE_ARG_COUNT));
+        UnitCursor::from_args(writer_rt::START_ROW, start_tile, get_arg_val<uint32_t>(writer_rt::START_SUB));
 
     const uint32_t page_bytes = get_tile_size(cb_output_tiles);
     const auto dst = TensorAccessor(dst_args, dst_addr, page_bytes);

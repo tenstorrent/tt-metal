@@ -103,6 +103,7 @@
 #include "ttnn/operations/aten_sort/aten_sort_nanobind.hpp"
 #include "ttnn/operations/aten_strided_copy/aten_strided_copy_nanobind.hpp"
 #include "ttnn/operations/aten_typecast/aten_typecast_nanobind.hpp"
+#include "ttnn/operations/aten_unary/aten_unary_nanobind.hpp"
 
 namespace nb = nanobind;
 
@@ -295,6 +296,8 @@ void py_module(nb::module_& mod) {
     aten_strided_copy::bind_aten_strided_copy_operation(m_aten_strided_copy);
     auto m_aten_typecast = mod.def_submodule("aten_typecast", "aten_typecast operation");
     aten_typecast::bind_aten_typecast_operation(m_aten_typecast);
+    auto m_aten_unary = mod.def_submodule("aten_unary", "aten_unary operation");
+    aten_unary::bind_aten_unary_operation(m_aten_unary);
 }
 }  // namespace ttnn::operations
 
