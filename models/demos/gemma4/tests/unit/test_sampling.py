@@ -238,6 +238,8 @@ def test_device_grammar_mask_keeps_draws_inside_the_allowed_tokens(mesh_device, 
     tt_tokens, _ = sampling.sample(logits_tt, enable_trace=False, grammar_bitmask=mask)
     assert _extract_tokens(tt_tokens, BATCH_SIZE) == [allowed[0]] * BATCH_SIZE
 
+    # The mask is added to the logits in place; sample unmasked logits so this stage tests the mask itself.
+    logits_tt = _shard_logits(logits_cpu, mesh_device)
     params = format_sampling_params(SamplingParams(temperature=1.0, top_k=MAX_TOP_K, top_p=1.0), BATCH_SIZE)
     sampling.reset_sampling_params(params)
     sampling.seed_manager.reset_seed(None, list(range(BATCH_SIZE)))
