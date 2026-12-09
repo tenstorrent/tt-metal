@@ -53,6 +53,7 @@ void kernel_main() {
     Noc noc;
 
     uint32_t prev_r0 = 0xFFFFFFFF, prev_h = 0xFFFFFFFF;
+    MaybeDeviceZoneScope("mm-rd");
     for (uint32_t k = 0; k < npieces; ++k) {
         const mrs::Piece p =
             mrs::piece_from(get_common_arg_val<uint32_t>(1 + 2 * k), get_common_arg_val<uint32_t>(2 + 2 * k));
@@ -63,7 +64,6 @@ void kernel_main() {
         const bool load_a = !resident || p.r0 != prev_r0 || p.h != prev_h;
         prev_r0 = p.r0;
         prev_h = p.h;
-        MaybeDeviceZoneScope("mm-rd-piece");
         for (uint32_t b = 0; b < nkb; ++b) {
             // ---- A block b: mt x kb tiles, row-major
             cb_reserve_back(cb_act, mt * kb);
@@ -163,6 +163,7 @@ void kernel_main() {
     uint32_t slot_ctr[2] = {0, 0};  // landing slots consumed per arrival stream
     uint32_t incs[2] = {0, 0};      // arrival increments consumed per stream
     constexpr uint32_t cb_arr[2] = {cb_arr_a, cb_arr_b};
+    MaybeDeviceZoneScope("wk-rd");
 
     for (uint32_t it = 0; it < n_items; ++it) {
         const uint32_t w0 = get_arg_val<uint32_t>(items_idx + 2 * it);
@@ -176,7 +177,6 @@ void kernel_main() {
 #endif
         const mrs::LaneGeo& g = lanes[lane];
         const mrs::Piece p = g.piece(k);
-        MaybeDeviceZoneScope("wk-rd-item");
         if (slot_base[lane] == 0) {
             volatile tt_l1_ptr uint32_t* bp =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_base[lane]));
@@ -184,7 +184,6 @@ void kernel_main() {
             slot_base[lane] = *bp;
         }
         {
-            MaybeDeviceZoneScope("wk-rd-wait-mm");
             const uint32_t par = ready_cnt[lane] & 1;
             volatile tt_l1_ptr uint32_t* rp =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ready[2 * lane + par]));
@@ -204,7 +203,6 @@ void kernel_main() {
                 cb_reserve_back(cb_arr[st], PK);
                 const uint32_t need = incs[st] + (j + 1 + E - 1) / E;
                 {
-                    MaybeDeviceZoneScope("wk-rd-wait-arr");
                     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_arr[st]), need);
                 }
                 const uint32_t page = mrs::slot_page(base[st] + slot_ctr[st], PK, NB);

@@ -54,17 +54,16 @@ void kernel_main() {
     const uint32_t npieces = get_common_arg_val<uint32_t>(0);
     volatile tt_l1_ptr uint32_t* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_done));
     uint32_t cnt[3] = {0, 0, 0};
+    MaybeDeviceZoneScope("mm-wr-handoff");
     for (uint32_t k = 0; k < npieces; ++k) {
         const uint32_t grp = get_common_arg_val<uint32_t>(2 + 2 * k) >> 30;
         {
-            MaybeDeviceZoneScope("mm-wr-wait-piece");
             cb_wait_front(cb_out, P);
         }
         const uint32_t par = cnt[grp] & 1;
         cnt[grp]++;
         noc_semaphore_inc(get_noc_addr(cx[grp], cy[grp], get_semaphore(sem_ready[2 * lane + par])), 1);
         {
-            MaybeDeviceZoneScope("mm-wr-wait-done");
             noc_semaphore_wait_min(done, k + 1);
         }
         cb_pop_front(cb_out, P);
@@ -128,17 +127,16 @@ void kernel_main() {
     }
 
     uint32_t ctr[3] = {0, 0, 0};
+    MaybeDeviceZoneScope("port-send");
     for (uint32_t it = 0; it < n_items; ++it) {
         const uint32_t word = get_arg_val<uint32_t>(items_idx + it);
         const uint32_t ds = word & 3;
         const uint32_t n = word >> 4;
         const uint32_t npk = (n + PK - 1) / PK;
         const uint64_t ctr_noc = get_noc_addr(dx[ds], dy[ds], dsem[ds]);
-        MaybeDeviceZoneScope("port-send-item");
         for (uint32_t j = 0; j < npk; ++j) {
             const uint32_t t = (n - j * PK) < PK ? (n - j * PK) : PK;
             {
-                MaybeDeviceZoneScope("port-wait-sum");
                 cb_wait_front(cb_send, PK);
             }
             const uint32_t src = get_read_ptr(cb_send);
@@ -181,13 +179,13 @@ void kernel_main() {
     const auto O = TensorAccessor(o_args, o_addr, TB);
     mrs::LaneGeo lanes[mrs::MAX_LANES];
     mrs::parse_lanes(lanes);
+    MaybeDeviceZoneScope("final-write");
 
     for (uint32_t it = 0; it < n_items; ++it) {
         const uint32_t w0 = get_arg_val<uint32_t>(6 + 2 * it);
         const uint32_t n = get_arg_val<uint32_t>(7 + 2 * it);
         const mrs::LaneGeo& g = lanes[w0 & 1];
         const mrs::Piece p = g.piece((w0 >> 1) & 0x7FF);
-        MaybeDeviceZoneScope("final-write-item");
         uint32_t pos = 0, rp = 0;
         mrs::walk_share(
             g,

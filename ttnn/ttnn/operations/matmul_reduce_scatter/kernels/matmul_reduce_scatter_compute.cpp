@@ -10,6 +10,10 @@
 
 #include <cstdint>
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/debug/kernel_profiler.hpp"
+#ifndef MaybeDeviceZoneScope
+#define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+#endif
 
 #if MRS_ROLE == 0
 #include "api/compute/matmul.h"
@@ -34,6 +38,7 @@ void kernel_main() {
     CircularBuffer interm(l1_acc ? cb_interm : cb_out);
     using namespace compute_kernel_lib;
     const auto shape = MatmulBlockShape::of(mt / sbh, nt / sbw, sbh, sbw, kb, nkb);
+    MaybeDeviceZoneScope("mm-matmul");
     for (uint32_t k = 0; k < npieces; ++k) {
         matmul_block<false, l1_acc, LastBlockTarget::Out, OutputCBLayout::TileRowMajor>(act, w, out, interm, shape);
     }
@@ -57,6 +62,7 @@ void kernel_main() {
     using namespace compute_kernel_lib;
     DataflowBuffer own(cb_own), arr_a(cb_a), arr_b(cb_b), send(cb_send);
     constexpr auto shape = IterationShape::tiles(PK);
+    MaybeDeviceZoneScope("wk-add");
     for (uint32_t it = 0; it < n_items; ++it) {
         const uint32_t word = get_arg_val<uint32_t>(1 + it);
         const uint32_t mode = word & 3;
