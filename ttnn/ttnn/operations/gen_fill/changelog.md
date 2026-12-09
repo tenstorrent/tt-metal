@@ -121,3 +121,27 @@
 - Golden test progress: not re-run; no op code changed (19/19 at Refinement 3).
 - Issues encountered: Done-when bullet 1 (the 3 zeros_like ids pass with the op swapped in) cannot be met from gen_fill. It needs stock C++ `zeros_like` fixed, or `zeros_like` routed to a generated op by the shim.
 - Tests added: `test_gen_fill_pinned_failures.py::test_zeros_like_l1_non_default_tile_keeps_neighbors`. It covers 3 tiles × {in_place, new} × guards in the {default, same} tile, with guards on both sides of the output. It passes before and after, since there was no gen_fill fault to fix. Unit dir: 273 passed.
+
+## Refinement 5 — gen_fill: what the op leaves behind that breaks the zeros_like tests that follow it
+- Date: 2026-12-09
+- What was done: Investigation; no op or kernel code changed.
+  - Reproduced with the op swapped in. The control fails too: the three `test_zeros_like_non_default_tile_keeps_neighbors[l1-*]` run alone, with gen_fill never called, fail with the shim, without it, and on both the slot and the base build. They also fail in the full file, stock and gen.
+  - The tracker's "passes with stock" reproduces only on the base build, with its id list, with the g6 plugin and output capture on.
+  - An observer plugin logged L1 allocator state at every test start. At the zeros_like tests the stock run still holds 42,496 B/bank in 16 L1 buffers: targets and guards of 4 failed stock fill tests, kept alive by reference cycles of their tracebacks (uncollected garbage). The gen run holds 0 B.
+  - That garbage leaves a free hole above the zeros_like target, which absorbs stock `zeros_like`'s overrun for non-default tiles. A single `gc.collect()` before the zeros_like tests, or `-s`, makes base stock fail all three.
+  - With gen_fill the fill tests pass, so no garbage exists. Stock zeros_like then overruns into guard 0 (L1 is allocated top-down), exactly as on a clean allocator.
+  - gen_fill itself leaves nothing:
+    - after every call form (L1 / DRAM / height-sharded, in place / new output, non-default tiles) the L1 allocator is one free block again;
+    - probe allocations land at the same L1 and DRAM addresses as before any gen_fill call;
+    - in DRAM only the program cache's kernel binaries remain (at the top of DRAM, which does not move tensor placement);
+    - a fill whose tensor is freed at once does not write into the tensors that reuse its memory;
+    - a later op (ttnn.add) between fresh guards keeps them intact.
+  - Done-when bullet 1 cannot be met from gen_fill. It needs stock C++ `zeros_like` fixed for non-default tiles, or `zeros_like` routed through the shim to a generated op. A note is added to `ttnn_pinned_test_failures.md`.
+- Accuracy achieved: bit-exact (torch.equal) on (1,1,64,256) bf16/f32, tiles 16x32 / 32x16 / 8x32, DRAM / L1 / height-sharded, and on (1,1,96,128) bf16 DRAM / L1 (unchanged).
+- Golden test progress: not re-run; no op code changed (19/19 at Refinement 3).
+- ttnn tests with the op swapped in: test_fill.py full file 41/47. The 6 failures are the zeros_like ids, all of which stock fails too in this slot's full-file run (stock: 35 failed / 12 passed).
+- Issues encountered: The refinement's premise was the reverse of what happens: stock leaves state behind, gen_fill does not. The base-build stock pass of the l1 ids depends on garbage collection timing, so it is not a property of stock zeros_like.
+- Tests added in `test_gen_fill_pinned_failures.py`:
+  - `test_leaves_nothing_behind`: the test_fill.py sequence of gen_fill calls, then a check that the L1 allocator and the probe addresses are unchanged. Verified to fail on a mutant gen_fill that keeps its outputs alive.
+  - `test_no_write_after_free_and_later_op_keeps_neighbors` (3 tiles × dram/l1): fill, free at once, new neighbours over the freed memory, ttnn.add between them, every neighbour checked.
+  - Both pass before and after, because there was no gen_fill fault. The file now passes 105/105.

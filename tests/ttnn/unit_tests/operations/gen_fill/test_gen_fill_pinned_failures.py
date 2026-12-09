@@ -13,6 +13,8 @@ compared. ttnn.fill is only the reference; gen_fill never calls it. The guard ch
 the gen_fill call alone (before ttnn.fill runs), so they pin gen_fill's writes only.
 """
 
+import gc
+
 import pytest
 import torch
 import ttnn
@@ -256,4 +258,111 @@ def test_zeros_like_l1_non_default_tile_keeps_neighbors(device, tile_shape, form
     # In place the output is the target (its own tile); a new output takes ttnn.fill's default 32x32 tile.
     assert out.tile.tile_shape == (list(tile_shape) if form == "in_place" else [32, 32])
     assert torch.equal(ttnn.to_torch(out), torch.zeros(shape, dtype=torch.bfloat16))
+    _check_guards(guards)
+
+
+# Refinement 5: what gen_fill leaves behind for the tests that follow it in the same process.
+# The sequence of ttnn's test_fill.py: fills of non-default-tile targets between guards (L1, DRAM, height-
+# sharded, both call forms), every tensor freed, then new neighbours and a different op. gen_fill must leave
+# no allocation (the L1 allocator and the next allocations' addresses are those of a process that never
+# called it), no write that lands after its tensor was freed and the memory reused, and nothing that makes
+# a later op write outside its own tensors. Device memory is compared after gc.collect(): what earlier
+# *failed* tests leave (tensors held by reference cycles of their tracebacks) is garbage, not op state.
+def _l1_allocated(device):
+    view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+    blocks = sorted((b["address"], b["size"]) for b in view.block_table if b["allocated"] == "yes")
+    return view.total_bytes_allocated_per_bank, blocks
+
+
+def _probe_addresses(device):
+    probes = [
+        ttnn.from_torch(
+            torch.ones(1, 1, 96, 128, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=mc,
+            **({} if tile is None else {"tile": ttnn.Tile(tile)}),
+        )
+        for mc in (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG)
+        for tile in (None, (16, 32))
+    ]
+    addresses = [p.buffer_address() for p in probes]
+    for p in probes:
+        ttnn.deallocate(p)
+    return addresses
+
+
+def _fill_sequence(device):
+    """The gen_fill calls of test_fill.py's neighbour tests; every tensor is dropped on return."""
+    shape = (1, 1, 64, 256)
+    for mc in (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG):
+        for dtype in (ttnn.bfloat16, ttnn.float32):
+            for tile_shape in TILES:
+                for value in (0.0, 7.0):
+                    target, guards = _with_guards(device, shape, dtype, mc, mc, tile_shape, -1.0)
+                    gen_fill(target, value, output_tensor=target)
+                    new = gen_fill(target, value)
+                    assert torch.equal(ttnn.to_torch(new), torch.full(shape, value, dtype=_tdt(dtype)))
+                    _check_guards(guards)
+    for tile_shape in TILES:
+        shard_height = max(tile_shape[0], 16)
+        sharded = ttnn.from_torch(
+            torch.full(shape, -1.0, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=_height_sharded(shape[2] // shard_height, shard_height, shape[3]),
+            tile=ttnn.Tile(tile_shape),
+        )
+        gen_fill(sharded, 7.0, output_tensor=sharded)
+
+
+def test_leaves_nothing_behind(device):
+    gc.collect()
+    ttnn.synchronize_device(device)
+    l1_before = _l1_allocated(device)
+    addresses_before = _probe_addresses(device)
+
+    _fill_sequence(device)
+    gc.collect()
+    ttnn.synchronize_device(device)
+
+    assert _l1_allocated(device) == l1_before, "gen_fill left an L1 allocation behind"
+    assert _probe_addresses(device) == addresses_before, "allocations after gen_fill land elsewhere"
+
+
+def _covers(device, tensor, address):
+    """tensor's per-bank range holds address (interleaved: ceil(pages / banks) aligned pages per bank)."""
+    banks = ttnn.get_memory_view(device, tensor.memory_config().buffer_type).num_banks
+    per_bank = -(-tensor.buffer_num_pages() // banks) * tensor.buffer_aligned_page_size()
+    return tensor.buffer_address() <= address < tensor.buffer_address() + per_bank
+
+
+@pytest.mark.parametrize("mc", [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG], ids=["dram", "l1"])
+@pytest.mark.parametrize("tile_shape", TILES, ids=lambda s: f"tile_{s[0]}x{s[1]}")
+def test_no_write_after_free_and_later_op_keeps_neighbors(device, tile_shape, mc):
+    shape = (1, 1, 96, 128)
+    # 1. Fill and free at once (no read-back): the next tensors reuse the freed memory, and a write of the
+    #    fill that landed after the free would show in them.
+    target = ttnn.from_torch(
+        torch.full(shape, 5.0, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=mc,
+        tile=ttnn.Tile(tile_shape),
+    )
+    target_address = target.buffer_address()
+    gen_fill(target, 0.0, output_tensor=target)
+    ttnn.deallocate(target)
+    del target
+    # 2. New neighbours (the first takes the freed address) and a different op between them.
+    a, b = torch.full(shape, 1.5, dtype=torch.bfloat16), torch.full(shape, 2.5, dtype=torch.bfloat16)
+    ta, guards = _with_guards(device, shape, ttnn.bfloat16, mc, mc, (32, 32), 1.5)
+    assert any(_covers(device, t, target_address) for t in [ta] + [tg for _, tg in guards]), "freed memory not reused"
+    tb = ttnn.from_torch(b, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
+    out = ttnn.add(ta, tb, memory_config=mc)
+    assert torch.equal(ttnn.to_torch(out), a + b)
+    assert torch.equal(ttnn.to_torch(ta), a)
     _check_guards(guards)
