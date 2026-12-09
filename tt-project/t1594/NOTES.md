@@ -357,3 +357,14 @@ Woken by the coordinator's updates of 05:22, 08:20 and 08:32 EST.
      (`D/chain/c<i>-*.log`).
   3. `CACHE_OK`: `python3 tt-project/t1594/wait1594.py reproof` (two proof jobs, rows, READY only on two byte-equal
      clips: `reproof1594.sh finish`).
+
+## Run 6279 (12-09, 08:48-09:00 EST): Quad's result read, task ended, follow-up waits on the repair
+- Quad's change-ledger entry 8687 (its task 15490, read 08:50 EST): the automatic series stored vdd_min 760 -> 780 ->
+  800 mV on chip 05:00.0 (tray 1 ASIC 5) in runs 1-3; none clean; Quad's state: rollback + REPAIR; 800 mV still stored
+  at 08:45 EST. So the chip is not fixed and no voltage step is left; the fix is the repair of ticket DIIM-915.
+- The lock yyz2-d26u08 read free at 08:51 EST; no job of ours ran or is queued; no ssh to the box in this run.
+- `D/gate.ledger` is 8687. New mode `gate1594.sh fixed`: passes only on an entry of Quad's above that id that says
+  the chip passes or its board was swapped (not on 'none clean' or a fail); no deadline. Tested: rc 1 now and with
+  T1594_GATE_LEDGER=8544 (entry 8687 is no pass).
+- Hand-off `done`, lane set up and not READY, cell `ready` unrunnable until the repair; the follow-up waits on
+  `gate1594.sh fixed`, then steps 1-3 of 'Exact next step' above (df rule 160 G, cache rebuild, two proof clips).
