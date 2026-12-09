@@ -117,7 +117,19 @@ def fused_upgate_geglu(
             kernel_source=str(_K / "ugg_writer.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[Mt, Kt, Ft, ncol, kc, int(sharded_out), pf_tiles, pf_tiles // 2, *ta(out), *ta(h)],
+            compile_time_args=[
+                Mt,
+                Kt,
+                Ft,
+                ncol,
+                kc,
+                int(sharded_out),
+                pf_tiles,
+                pf_tiles // 2,
+                2 * ncol,
+                *ta(out),
+                *ta(h),
+            ],
             runtime_args=wr,
             config=ttnn.WriterConfigDescriptor(),
         ),
@@ -125,7 +137,7 @@ def fused_upgate_geglu(
             kernel_source=str(_K / "ugg_compute.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[Mt, Kt, ncol, kc],
+            compile_time_args=[Mt, Kt, ncol, kc, 1],
             runtime_args=ttnn.RuntimeArgs(),
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=fidelity, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
@@ -138,15 +150,17 @@ def fused_upgate_geglu(
         prt = ttnn.RuntimeArgs()
         for x, y in rest:
             prt[x][y] = pf_args[(x, y)]
-        rcores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in rest])
+        from models.experimental.pi0_7.tt.fused_mm64 import core_set as as_ranges
+
+        rcores = as_ranges(rest)
         h1 = pf_tiles // 2
         prt1 = ttnn.RuntimeArgs()
         for x, y in rest:
             a, b_, o = pf_args[(x, y)]
             prt1[x][y] = [a, b_, o + h1 * pf_tb]
         for cta, rta, cfg in (
-            ([h1, 0], prt, ttnn.ReaderConfigDescriptor()),
-            ([pf_tiles - h1, h1], prt1, ttnn.WriterConfigDescriptor()),
+            ([h1, 0, 7], prt, ttnn.ReaderConfigDescriptor()),
+            ([pf_tiles - h1, h1, 7], prt1, ttnn.WriterConfigDescriptor()),
         ):
             kernels.append(
                 ttnn.KernelDescriptor(

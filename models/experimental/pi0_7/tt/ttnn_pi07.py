@@ -28,6 +28,7 @@ from models.experimental.pi0_7.tt.fused_geglu import fused_geglu
 from models.experimental.pi0_7.tt.fused_upgate_geglu import fused_upgate_geglu, shard_upgate
 from models.experimental.pi0_7.tt.fused_down import fused_down, shard_down
 from models.experimental.pi0_7.tt.fused_res_norm import fused_res_norm
+from models.experimental.pi0_7.tt import fused_mm64
 from models.experimental.pi0_7.tt.fused_qk_norm_rope import fused_qk_norm_rope, signed_sin
 
 from models.experimental.pi0_7.reference.torch_pi07 import (
@@ -147,6 +148,11 @@ class TtPi07:
         # fused up|gate kernel just before it (both NoCs, round-robin banks), from a per-core DRAM layout
         self.fused_down = self.fused_ugg and self.ex_shard and os.environ.get("PI07_FUSED_DOWN", "1") == "1"
         self.fused_resnorm = os.environ.get("PI07_FUSED_RESNORM", "1") == "1"  # tt/fused_res_norm.py
+        # tt/fused_mm64.py: expert qkv of layers 1.. with its weights read into L1 by the fused_down and norm programs
+        # before it; PI07_QKV_PF_FRAC of each core's tiles by fused_down, the rest by the norm
+        self.fused_qkv = self.fused_down and self.fused_resnorm and os.environ.get("PI07_FUSED_QKV", "1") == "1"
+        self.ugg_bf8_h = self.fused_ugg and os.environ.get("PI07_UGG_BF8_H", "1") == "1"
+        self.qkv_pf_frac = float(os.environ.get("PI07_QKV_PF_FRAC", "0.75"))
         # bf8 inputs to the 160-row prefix o / down matmuls (their in0 multicast, not the weights, bounds them)
         self.sp_act_dtype = (
             ttnn.bfloat8_b if self.sp and os.environ.get("PI07_SP_BF8_ACT", "1") == "1" else ttnn.bfloat16
@@ -258,6 +264,8 @@ class TtPi07:
             )
         else:
             L["down"] = self._lin(pout(w[p + "mlp.down_proj.weight"]), shard_dim=row, mem=exw("down"))
+        if ada and self.fused_qkv:  # layer 0 of the chip keeps L["qkv"]: no fused_down runs before it
+            L["qkv_sd"] = fused_mm64.shard_cols(pin(qkv).T.contiguous(), self.device, dtype=self.w_dtype)
         if ada:  # expert: one [up | gate] matmul feeding geglu (= up * gelu(gate)), fused into one kernel if in L1
             ug = pin(torch.cat([w[p + "mlp.up_proj.weight"], w[p + "mlp.gate_proj.weight"]], 0))
             if self.fused_ugg:
@@ -656,10 +664,10 @@ class TtPi07:
             x = ttnn.matmul(self.sel, x, compute_kernel_config=self.norm_cfg, memory_config=self._mc(self.sel))
         return x
 
-    def _attention(self, x, L, rope, mask, kv_prefix=None, kv_only=False):
+    def _attention(self, x, L, rope, mask, kv_prefix=None, kv_only=False, qkv_prefetched=False):
         cfg = self.cfg
         is_ex = kv_prefix is not None
-        qkv = self._linear(x, L["qkv"], ex_mm=is_ex)
+        qkv = fused_mm64.fused_mm64(x, L["qkv_sd"]) if qkv_prefetched else self._linear(x, L["qkv"], ex_mm=is_ex)
         mc = self._mc(x)
         if is_ex and self.fused_qk:  # one kernel: head split + q/k norm + RoPE, K/V suffix rows written in place
             fill = kv_prefix[0].shape[2] == self.prefix_len + qkv.shape[-2]
@@ -814,13 +822,14 @@ class TtPi07:
             return fused_geglu(x, memory_config=mc)
         return ttnn.geglu(x, memory_config=mc)
 
-    def _mlp(self, x, L):
+    def _mlp(self, x, L, qkv_next=None):
         mc = self._mc(x)
         if "down_sd" in L:  # the up|gate kernel also reads the down weights into the CB fused_down then uses
             hs = fused_upgate_geglu(
                 x, L["upgate_sh"], sharded_out=True, out_dtype=ttnn.bfloat8_b, prefetch=L["down_sd"]
             )
-            return fused_down(hs, L["down_sd"], self.ex_ws, prefetched=True)
+            pf = dict(prefetch=qkv_next, prefetch_frac=self.qkv_pf_frac) if qkv_next is not None else {}
+            return fused_down(hs, L["down_sd"], self.ex_ws, prefetched=True, **pf)
         if "upgate_sh" in L:
             return self._linear(fused_upgate_geglu(x, L["upgate_sh"], memory_config=mc), L["down"], ex_mm=True)
         if L["upgate"] is not None:
@@ -899,17 +908,26 @@ class TtPi07:
         for j, (i, L) in enumerate(zip(self.ex_layers, self.ex)):
             g = cfg.is_global(i)
             rope = inp["suffix_rope_fused" if self.fused_qk else "suffix_rope"][g]
-            a, _ = self._attention(h, L, rope, inp["suffix_mask"][g], kv_prefix=kvs[j])
+            a, _ = self._attention(
+                h, L, rope, inp["suffix_mask"][g], kv_prefix=kvs[j], qkv_prefetched=j > 0 and self.fused_qkv
+            )
             ffw = mods[j]["pre_feedforward_layernorm"]
-            x, h = fused_res_norm(x, a, mods[j]["input_layernorm"][2], *ffw[:2], eps=self.ex_eps)
-            f = self._mlp(h, L)
+            hdt = dict(h_dtype=ttnn.bfloat8_b) if self.ugg_bf8_h else {}  # the up|gate kernel multicasts less
+            x, h = fused_res_norm(x, a, mods[j]["input_layernorm"][2], *ffw[:2], eps=self.ex_eps, **hdt)
+            # the next layer's qkv weights: read into L1 by fused_down and the norm after it (bf8 h for fused_mm64)
+            qn = self.ex[j + 1]["qkv_sd"] if j + 1 < n and self.fused_qkv else None
+            f = self._mlp(h, L, qkv_next=qn)
             if j + 1 < n:
                 nxt = mods[j + 1]["input_layernorm"][:2]
             elif self.has_act_out:
                 nxt = self.final_mods[step]
             else:
                 nxt = (None, None)
-            x, h = fused_res_norm(x, f, ffw[2], *nxt, eps=self.ex_eps)
+            pf = {}
+            if qn is not None:
+                t0 = int(fused_mm64.landing_cb(self.device, qn, 0)[0] * self.qkv_pf_frac)
+                pf = dict(h_dtype=ttnn.bfloat8_b, prefetch=(qn, t0))
+            x, h = fused_res_norm(x, f, ffw[2], *nxt, eps=self.ex_eps, **pf)
         if not self.has_act_out:  # hidden state for the next pipeline stage: [1, 1, 64, ex_w] interleaved L1
             return ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
         return self._linear(h, self.act_out_w, self.act_out_b)

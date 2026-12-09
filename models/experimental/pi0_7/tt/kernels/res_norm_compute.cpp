@@ -187,6 +187,7 @@ void kernel_main() {
     cb_wait_front(cb_w2, 1);
     cb_wait_front(cb_b2, 1);
     cb_wait_front(cb_r2, Mt);
+    pack_reconfig_data_format(cb_h);  // h may be bf8 (the next matmul multicasts it)
     for (uint32_t r = 0; r < Mt; ++r) {
         tile_regs_acquire();
         mul_bcast_cols_init_short(cb_xo, cb_r2);

@@ -5,7 +5,8 @@
 // columns) accumulated over K with matmul_block as each h chunk arrives (h k-major: tile (r, k) at k * Mt + r, so the
 // row stride passed to matmul_block is 1); then gelu_tanh on the gate tiles and up * gelu(gate) on the SFPU, all in
 // fp32 DST, and the Mt x NCOL results are packed once. Needs Mt * 2 * NCOL <= 8 (fp32, full-sync DST).
-// Compile-time args: Mt, Kt, NCOL, KC
+// With GEGLU = 0 it is a plain matmul: NCOL columns per core, packed as accumulated (fused_mm64.py).
+// Compile-time args: Mt, Kt, NCOL, KC, GEGLU
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
@@ -19,7 +20,8 @@ void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
     constexpr uint32_t NCOL = get_compile_time_arg_val(2);
     constexpr uint32_t KC = get_compile_time_arg_val(3);
-    constexpr uint32_t CT = 2 * NCOL;
+    constexpr uint32_t GEGLU = get_compile_time_arg_val(4);
+    constexpr uint32_t CT = GEGLU ? 2 * NCOL : NCOL;
     static_assert(Mt * CT <= 8, "outputs must fit one fp32 full-sync DST");
     constexpr uint32_t cb_h = 0, cb_w = 1, cb_out = 16;
 
@@ -33,16 +35,18 @@ void kernel_main() {
             matmul_block(cb_h, cb_w, k * Mt, k * CT, 0, 0, CT, Mt, 1);
         }
     }
-    gelu_tanh_tile_init();
-    for (uint32_t r = 0; r < Mt; ++r) {
-        for (uint32_t c = 0; c < NCOL; ++c) {
-            gelu_tanh_tile(r * CT + NCOL + c);
+    if constexpr (GEGLU) {
+        gelu_tanh_tile_init();
+        for (uint32_t r = 0; r < Mt; ++r) {
+            for (uint32_t c = 0; c < NCOL; ++c) {
+                gelu_tanh_tile(r * CT + NCOL + c);
+            }
         }
-    }
-    mul_binary_tile_init();
-    for (uint32_t r = 0; r < Mt; ++r) {
-        for (uint32_t c = 0; c < NCOL; ++c) {
-            mul_binary_tile(r * CT + c, r * CT + NCOL + c, r * CT + c);
+        mul_binary_tile_init();
+        for (uint32_t r = 0; r < Mt; ++r) {
+            for (uint32_t c = 0; c < NCOL; ++c) {
+                mul_binary_tile(r * CT + c, r * CT + NCOL + c, r * CT + c);
+            }
         }
     }
     tile_regs_commit();

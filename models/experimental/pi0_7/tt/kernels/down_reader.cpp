@@ -7,9 +7,11 @@
 // chunk, and multicasts each chunk to the group's rectangles followed by a semaphore set to c + 1 (ordered behind the
 // data on the same NoC). Everyone else waits for the last chunk. 72 sources each multicasting their own tiles
 // serialized (130 us), and every core reading all shards itself saturated the few rows the shards live in (120 us).
-// Compile-time args: Mt, KG (k tiles per group), SC (k tiles per source core), NSRC (sources per group), SPC
+// With PF_H1 > 0, non-senders that hold part of the next qkv's weights (fused_mm64) read the first PF_H1 of their
+// tiles into CB 6 on this NoC (the writer reads the rest).
+// Compile-time args: Mt, KG (k tiles per group), SC (k tiles per source core), NSRC (sources per group), SPC, PF_H1
 // Runtime args: is_sender; on senders: h shard address, n_rects, per rect: noc x0, y0, x1, y1, n, self; then NSRC
-// pairs of source noc x, y
+// pairs of source noc x, y; on the others: has_pf, pf_addr, pf_bank, pf_offset
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -18,6 +20,7 @@ void kernel_main() {
     constexpr uint32_t SC = get_compile_time_arg_val(2);
     constexpr uint32_t NSRC = get_compile_time_arg_val(3);
     constexpr uint32_t SPC = get_compile_time_arg_val(4);
+    constexpr uint32_t PF_H1 = get_compile_time_arg_val(5);
     constexpr uint32_t NCH = NSRC / SPC;
     constexpr uint32_t cb_in0 = 0;
     const uint32_t is_sender = get_arg_val<uint32_t>(0);
@@ -61,7 +64,20 @@ void kernel_main() {
         }
         noc_async_write_barrier();
     } else {
+        const bool pf = PF_H1 > 0 && get_arg_val<uint32_t>(1);
+        if (pf) {
+            noc_async_read(
+                get_noc_addr_from_bank_id<true>(
+                    get_arg_val<uint32_t>(3), get_arg_val<uint32_t>(2) + get_arg_val<uint32_t>(4)),
+                get_write_ptr(6),
+                PF_H1 * get_tile_size(6));
+        }
         noc_semaphore_wait_min(sem_ptr, NCH);
+        cb_push_back(cb_in0, Mt * KG);
+        if (pf) {
+            noc_async_read_barrier();
+        }
+        return;
     }
     cb_push_back(cb_in0, Mt * KG);
 }

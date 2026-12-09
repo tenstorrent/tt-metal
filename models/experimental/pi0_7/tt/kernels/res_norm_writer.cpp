@@ -140,7 +140,7 @@ void kernel_main() {
     phase(cb_g1, cb_r1, get_semaphore(0), get_semaphore(2), c, rx, ry, rects, n_rects);
     if constexpr (HAS2) {
         phase(cb_g2, cb_r2, get_semaphore(1), get_semaphore(3), c, rx, ry, rects, n_rects);
-        const auto acc_h = TensorAccessor(ta_h, h_addr, TB);
+        const auto acc_h = TensorAccessor(ta_h, h_addr, get_tile_size(cb_h));  // h may be bf8
         for (uint32_t r = 0; r < Mt; ++r) {
             cb_wait_front(cb_h, 1);
             noc_async_write_page(r * NC + c, acc_h, get_read_ptr(cb_h));

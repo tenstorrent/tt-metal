@@ -1210,3 +1210,35 @@ of fused_down's remaining 10.6 us).
 
 Also checked: receiving all 8 K/V layers of a stage before any `fill_cache` (row 0's sends wait on each receiver)
 changed nothing (55.5 ms).
+
+### 2026-12-09: Expert qkv with its weights prefetched by fused_down and the norm after it, bf8 h into the MLP (16-chip 53.7 -> 53.0 ms)
+
+`tt/fused_mm64.py`: the `[64, 1280] x [1280, 4096]` qkv of expert layers 1.. of each denoise chip on 64 cores (columns
+8-11, rows 5-7 of columns 0-7: outside the 8 x 5 grid of the residual stream and its norm kernel), each core
+accumulating its 2 output tiles over all of K in DST. It reuses the up|gate kernels with the geglu off. The weights
+(`shard_cols`: one contiguous 80-tile block per core, round-robin over the banks) are read into a landing CB by the
+programs before it: the first `PI07_QKV_PF_FRAC` (default 0.75) of each core's tiles by `fused_down` (on its
+non-sender cores, after the h chunks arrive), the rest by `fused_res_norm` (two `dram_prefetch` kernels on the 64
+cores, one per NoC). Every program lists the CBs ahead of the landing CB at the same sizes, so it lands at the same L1
+address in all three. Layer 0 of each chip keeps the stock DRAM qkv, since no fused_down runs before it.
+`PI07_FUSED_QKV=0` turns it off. Both norms now write bf8 h (`h_dtype`): the qkv kernel and the up|gate kernel
+(`PI07_UGG_BF8_H`) multicast half the bytes.
+
+Per layer in the model (device profile, 5-layer chip): qkv 18.9 -> 10.7 us. The norm that finishes the prefetch takes
+10 -> 16 us at a 0.5 split: 2.8 MB of DRAM reads do not hide behind a 10 us norm. The split matters:
+
+| 5-layer stage velocity, traced (1 chip) | µs |
+|---|---|
+| before | 613 |
+| split 0.25 / 0.5 / 0.65 / 0.75 / 0.85 / 1.0 | 621 / 613 / 605 / 600-602 / 604 / 604 |
+| split 0.75 + bf8 h into up\|gate | 592 |
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip | 53.7 ms (denoise 21.6) | **53.0 ms** (denoise 20.9) | 0.99919 (new noise 0.99931) |
+| throughput mode | 32.5 ms | 32.5-33.1 ms (row 0 bound, run to run) | |
+
+The isolated slice micro-benchmark (`up|gate -> down -> norm -> qkv`: 59.3 -> 53.5 us) promised more than the model
+gave. DRAM is the limit: a layer reads ~15 MB of weights from DRAM (qkv 5.6, o 2.6, down 5.9), ~37 us at the 397 GB/s
+ceiling, and only attention (25 us, K/V in L1) and qk norm + RoPE (13 us) leave DRAM idle. The next step is to move
+reads into that window: the o weights during attention, which is the program right before o.

@@ -101,10 +101,24 @@ def prefetch_plan(dev, w):
     return KG, {xy: [w.buffer_address(), b, s * KG * tb] for xy, (b, s) in _banks(dev).items()}, [cbd]
 
 
-def fused_down(h, w, memory_config, *, n=1280, spc=4, prefetched=False, fidelity=ttnn.MathFidelity.LoFi):
+def fused_down(
+    h,
+    w,
+    memory_config,
+    *,
+    n=1280,
+    spc=4,
+    prefetched=False,
+    prefetch=None,
+    prefetch_frac=1.0,
+    fidelity=ttnn.MathFidelity.LoFi,
+):
     """h [1,1,M,K] width-sharded row-major from core (0, 0) (shard [M, 32*SC]); w from shard_down (N = n);
     memory_config: width-sharded [M, 32] on the 8 x 5 grid -> [1,1,M,N] there. prefetched: the program right before
-    this one already read w into the weight CB (fused_upgate_geglu(..., prefetch=w)), so it is not read again."""
+    this one already read w into the weight CB (fused_upgate_geglu(..., prefetch=w)), so it is not read again.
+    prefetch: the next fused_mm64 weight (fused_mm64.shard_cols): its 64 cores also read their tiles of it into a landing
+    CB listed right after this program's weight CB; only the first prefetch_frac of each core's tiles (the program
+    in between, fused_res_norm(..., prefetch=...), reads the rest)."""
     dev = h.device()
     M, K, N = int(h.shape[-2]), int(h.shape[-1]), n
     Mt, Kt, Nt = M // 32, K // 32, N // 32
@@ -133,6 +147,13 @@ def fused_down(h, w, memory_config, *, n=1280, spc=4, prefetched=False, fidelity
         return r
 
     senders = {grp: _RECTS[grp][:2] for grp in range(NG)}  # each group's top-left core
+    pf_tiles, pf_args, pf_cb = 0, {}, []
+    if prefetch is not None:
+        from models.experimental.pi0_7.tt import fused_mm64
+
+        pf_all, pf_args, cbd = fused_mm64.prefetch_plan(dev, prefetch, 6)
+        pf_tiles, pf_cb = int(pf_all * prefetch_frac), [cbd]
+    h1 = pf_tiles // 2
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for (x, y), (grp, j) in gm.items():
         if (x, y) == senders[grp]:
@@ -150,10 +171,22 @@ def fused_down(h, w, memory_config, *, n=1280, spc=4, prefetched=False, fidelity
             srcs = [noc(si % g.x, si // g.x) for si in range(grp * KG // SC, (grp + 1) * KG // SC)]
             rd[x][y] = [1, h.buffer_address(), len(rs) // 6, *rs, *[v for c in srcs for v in (c.x, c.y)]]
         else:
-            rd[x][y] = [0]
+            rd[x][y] = [0, int((x, y) in pf_args), *pf_args.get((x, y), [0, 0, 0])]
+        is_sender = (x, y) == senders[grp]
+        pf_from = (0 if is_sender else h1) if (x, y) in pf_args else pf_tiles
         f = noc(j % 8, j // 8)
         b, sl = bm[(x, y)]
-        wr[x][y] = [w.buffer_address(), b, sl * KG * tw, int(grp == 0), f.x, f.y, max(grp - 1, 0)]
+        wr[x][y] = [
+            w.buffer_address(),
+            b,
+            sl * KG * tw,
+            int(grp == 0),
+            f.x,
+            f.y,
+            max(grp - 1, 0),
+            *pf_args.get((x, y), [0, 0, 0]),
+            pf_from,
+        ]
         cp[x][y] = [int(grp == 0)]
 
     def cb(idx, tiles, dt):
@@ -170,7 +203,7 @@ def fused_down(h, w, memory_config, *, n=1280, spc=4, prefetched=False, fidelity
                 kernel_source=str(_K / "down_reader.cpp"),
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=all_cores,
-                compile_time_args=[Mt, KG, SC, KG // SC, spc],
+                compile_time_args=[Mt, KG, SC, KG // SC, spc, h1],
                 runtime_args=rd,
                 config=ttnn.ReaderConfigDescriptor(),
             ),
@@ -178,7 +211,7 @@ def fused_down(h, w, memory_config, *, n=1280, spc=4, prefetched=False, fidelity
                 kernel_source=str(_K / "down_writer.cpp"),
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=all_cores,
-                compile_time_args=[Mt, KG, NG, int(prefetched)],
+                compile_time_args=[Mt, KG, NG, int(prefetched), pf_tiles],
                 runtime_args=wr,
                 config=ttnn.WriterConfigDescriptor(),
             ),
@@ -195,6 +228,7 @@ def fused_down(h, w, memory_config, *, n=1280, spc=4, prefetched=False, fidelity
         ],
         cbs=[
             _w_cb(dev, w, 1)[2],  # first: the same L1 address as a prefetching program's landing CB
+            *pf_cb,  # second: the next fused_mm64 finds it after a placeholder of the weight CB's size
             cb(0, Mt * KG, h.dtype),
             cb(3, (NG - 1) * Mt, ttnn.float32),
             cb(4, Mt, ttnn.float32),
@@ -202,5 +236,5 @@ def fused_down(h, w, memory_config, *, n=1280, spc=4, prefetched=False, fidelity
         ],
         semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=all_cores, initial_value=0) for i in (0, 1)],
     )
-    ttnn.generic_op([h, w, out], desc)
+    ttnn.generic_op([h, w, out] + ([prefetch] if pf_tiles else []), desc)
     return out

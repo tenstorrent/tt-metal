@@ -10,7 +10,7 @@
 // it also reads this core's share of the next down matmul's weights (PF_TILES tiles, contiguous in one DRAM bank) into
 // CB 7, which fused_down declares at the same L1 address (both programs list it first) and uses without fetching:
 // tiles PF_H1.. here, the first PF_H1 by the reader on the other NoC (all of them here on the multicast sender).
-// Compile-time args: Mt, Kt, Ft, NCOL, KC, SHARDED_OUT, PF_TILES, PF_H1, TensorAccessorArgs(out),
+// Compile-time args: Mt, Kt, Ft, NCOL, KC, SHARDED_OUT, PF_TILES, PF_H1, WCOLS, TensorAccessorArgs(out),
 // TensorAccessorArgs(h). Runtime args: out_addr, j0, is_sender, h_addr, pf_addr, pf_bank, pf_offset
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
@@ -24,14 +24,15 @@ void kernel_main() {
     constexpr uint32_t SHARDED_OUT = get_compile_time_arg_val(5);
     constexpr uint32_t PF_TILES = get_compile_time_arg_val(6);
     constexpr uint32_t PF_H1 = get_compile_time_arg_val(7);
-    constexpr auto ta_o = TensorAccessorArgs<8>();
+    constexpr uint32_t WCOLS = get_compile_time_arg_val(8);  // weight tiles per k: 2 * NCOL (up | gate), NCOL (plain)
+    constexpr auto ta_o = TensorAccessorArgs<9>();
     constexpr auto ta_h = TensorAccessorArgs<ta_o.next_compile_time_args_offset()>();
     const uint32_t o_addr = get_arg_val<uint32_t>(0);
     const uint32_t j0 = get_arg_val<uint32_t>(1);
     const uint32_t sender = get_arg_val<uint32_t>(2);
     constexpr uint32_t cb_h = 0, cb_w = 1, cb_pf = 7, cb_out = 16;
-    cb_reserve_back(cb_w, Kt * 2 * NCOL);
-    cb_push_back(cb_w, Kt * 2 * NCOL);
+    cb_reserve_back(cb_w, Kt * WCOLS);
+    cb_push_back(cb_w, Kt * WCOLS);
     if constexpr (PF_TILES > 0) {
         if (!sender) {
             // only once h is in (the reader's semaphore 0 counts its chunks): earlier, these reads slow the sender's h

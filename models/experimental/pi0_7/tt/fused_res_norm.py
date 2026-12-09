@@ -24,8 +24,11 @@ def _bf16_bits(v):
     return int(torch.tensor([v], dtype=torch.bfloat16).view(torch.int16).item()) & 0xFFFF
 
 
-def fused_res_norm(x, a, w1, w2=None, b2=None, *, eps):
-    """-> (x', h) with h None when w2 is None. eps and the mean are over the full (padded) width."""
+def fused_res_norm(x, a, w1, w2=None, b2=None, *, eps, h_dtype=ttnn.bfloat16, prefetch=None):
+    """-> (x', h) with h None when w2 is None. eps and the mean are over the full (padded) width. h_dtype: bf8 halves
+    what the next matmul multicasts (qkv 15.2 -> 11.3 us, up|gate 16.9 -> 15.0).
+    prefetch: (w, t0) to also read tiles t0.. of the next fused_mm64's weights (fused_mm64.shard_cols) into its landing
+    CB, on the 64 cores this kernel does not use (fused_down read tiles 0 .. t0 before)."""
     dev = x.device()
     M, W = int(x.shape[-2]), int(x.shape[-1])
     Mt, NC = M // 32, W // 32
@@ -40,9 +43,7 @@ def fused_res_norm(x, a, w1, w2=None, b2=None, *, eps):
 
     xo = ttnn.allocate_tensor_on_device(x.spec, dev)
     h = (
-        ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, M, W]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG
-        )
+        ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, M, W]), h_dtype, ttnn.TILE_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG)
         if has2
         else None
     )
@@ -79,7 +80,16 @@ def fused_res_norm(x, a, w1, w2=None, b2=None, *, eps):
         )
 
     nt = NC // 32 + 1  # gather tiles per tile row, with a spare row for eps
+    pf_cbs, pf_ks = [], []
+    if prefetch is not None:
+        from models.experimental.pi0_7.tt import fused_mm64
+
+        pw, t0 = prefetch
+        tiles, _, land = fused_mm64.prefetch_plan(dev, pw, 12)
+        pf_cbs = [fused_mm64.placeholder_cb(dev, pw, 11), land]  # first: same offsets as in fused_down / fused_mm64
+        pf_ks = fused_mm64.prefetch_kernels(dev, pw, t0, tiles, 12)
     cbs = [
+        *pf_cbs,
         ttnn.cb_descriptor_from_sharded_tensor(0, a),
         ttnn.cb_descriptor_from_sharded_tensor(1, x),
         ttnn.cb_descriptor_from_sharded_tensor(16, xo),
@@ -94,7 +104,15 @@ def fused_res_norm(x, a, w1, w2=None, b2=None, *, eps):
         cb(27, Mt),
     ]
     if has2:
-        cbs += [cb(3, 1), cb(4, 1), cb(7, Mt * nt), cb(9, Mt), cb(17, 2)]
+        hb = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088}[h_dtype]
+        cbs += [cb(3, 1), cb(4, 1), cb(7, Mt * nt), cb(9, Mt)]
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=2 * hb,
+                core_ranges=cset,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=17, data_format=h_dtype, page_size=hb)],
+            )
+        )
     ta = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     desc = ttnn.ProgramDescriptor(
         kernels=[
@@ -124,10 +142,11 @@ def fused_res_norm(x, a, w1, w2=None, b2=None, *, eps):
                     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
                 ),
             ),
+            *pf_ks,
         ],
         cbs=cbs,
         semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=cset, initial_value=0) for i in range(4)],
     )
-    io = [x, a, w1, xo] + ([w2, b2, h] if has2 else [])
+    io = [x, a, w1, xo] + ([w2, b2, h] if has2 else []) + ([prefetch[0]] if prefetch is not None else [])
     ttnn.generic_op(io, desc)
     return xo, h
