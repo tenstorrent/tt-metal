@@ -281,8 +281,11 @@ about, such as a handshake, its `analysis`;
 
 An analysis result is a plain struct that holds exactly what its JSON shows, and placing it writes it with the
 visualizer's serializer, `visualizer::write_json` ([common/docs/SERIALIZE.md](../common/docs/SERIALIZE.md)): each
-member by name, in declaration order. A member added to a result is in the file with no writer edit. Uncredited at
-peer is written this way.
+member by name, in declaration order. A member added to a result is in the file with no writer edit. The findings and
+the top-level inputs, capture, decode and coverage blocks are written the same way; a finding's severity and origin
+are looked up from its code as it's written, so they always agree with it. Two parts have writers of their own: the
+vocabulary lists, which list an enum's names rather than write a value, and each chip's routing `table`, the
+interpreter's output for the device-owned `routing_l1_info_t`.
 
 `write_decoded_file` writes it to a temporary file and moves it into place, so a decoded file on disk is always whole.
 
