@@ -26,8 +26,8 @@ std::string aten_unary_op_define(AtenUnaryOp op);
 
 // One program for every branch (tile_aligned / edge_tile_stream, tile / half / quarter units).
 //   create_descriptor          cache miss: solve_plan, CBs, kernels, every argument.
-//   override_runtime_arguments cache hit: x's and y's addresses only (reader common SRC_ADDR, writer common
-//                              DST_ADDR, reader per-core DST_ADDR on every core with args); the key pins the rest.
+//   override_runtime_arguments cache hit: x's and y's addresses only (reader common SRC_ADDR and DST_ADDR, writer
+//                              common DST_ADDR); the key pins the rest.
 struct AtenUnaryProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const AtenUnaryParams& attrs, const AtenUnaryInputs& tensor_args, Tensor& output);

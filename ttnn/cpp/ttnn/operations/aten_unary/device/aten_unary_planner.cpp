@@ -22,6 +22,7 @@ namespace ttnn::operations::aten_unary::detail {
 namespace {
 
 using tt::constants::FACE_HEIGHT;
+using tt::constants::FACE_WIDTH;
 using tt::constants::TILE_HEIGHT;
 using tt::constants::TILE_WIDTH;
 
@@ -45,7 +46,7 @@ bool planner_is_dm_bound(AtenUnaryOp op) {
 
 uint32_t planner_vector_mode(const TileGeometry& g) {
     const bool top = g.row_tiles == 1 && g.last_row_valid <= FACE_HEIGHT;
-    const bool left = g.col_tiles == 1 && g.last_col_valid <= FACE_HEIGHT;
+    const bool left = g.col_tiles == 1 && g.last_col_valid <= FACE_WIDTH;
     if (top && left) {
         return ::aten_unary::vector_mode::FACE0;
     }
@@ -71,9 +72,9 @@ uint32_t planner_row_iterations(uint32_t mode, uint32_t row_tiles, uint32_t last
 // _unit_extent: (valid rows, valid columns) of unit `sub` of a tile with rows x cols valid.
 std::array<int64_t, 2> planner_unit_extent(uint32_t shift, uint32_t sub, int64_t rows, int64_t cols) {
     const int64_t unit_rows = shift == 0 ? TILE_HEIGHT : FACE_HEIGHT;
-    const int64_t unit_cols = shift == 2 ? FACE_HEIGHT : TILE_WIDTH;
+    const int64_t unit_cols = shift == 2 ? FACE_WIDTH : TILE_WIDTH;
     const int64_t row0 = FACE_HEIGHT * (shift == 1 ? sub : (shift == 2 ? (sub >> 1) : 0));
-    const int64_t col0 = shift == 2 ? FACE_HEIGHT * (sub & 1) : 0;
+    const int64_t col0 = shift == 2 ? FACE_WIDTH * (sub & 1) : 0;
     return {
         std::min(std::max<int64_t>(rows - row0, 0), unit_rows), std::min(std::max<int64_t>(cols - col0, 0), unit_cols)};
 }
@@ -223,7 +224,7 @@ AtenUnaryPlan solve_plan(AtenUnaryOp op, const ttnn::Shape& logical_shape, const
     } else {
         plan.tensor_units = g.tensor_tiles << plan.unit_shift;
     }
-    const bool left_faces_only = g.col_tiles == 1 && g.last_col_valid <= FACE_HEIGHT;
+    const bool left_faces_only = g.col_tiles == 1 && g.last_col_valid <= FACE_WIDTH;
     if (plan.unit_shift == 1) {
         mode =
             (plan.has_edge_tiles && left_faces_only) ? ::aten_unary::vector_mode::FACE0 : ::aten_unary::vector_mode::R;
@@ -278,10 +279,9 @@ AtenUnaryPlan solve_plan(AtenUnaryOp op, const ttnn::Shape& logical_shape, const
     plan.bank_stagger = plan.block_tiles > 1;
 
     plan.empty_faces_from_zero_page = plan.has_edge_tiles;
-    plan.empty_faces_by_reader = false;
     plan.stage_column_tails = plan.empty_faces_from_zero_page && g.last_col_valid <= kColumnTailStagingMaxCols;
     plan.has_row_tails = plan.has_edge_tiles && g.last_row_valid % FACE_HEIGHT != 0;
-    plan.in_place_column_tails = plan.has_edge_tiles && g.last_col_valid % FACE_HEIGHT != 0 && !plan.stage_column_tails;
+    plan.in_place_column_tails = plan.has_edge_tiles && g.last_col_valid % FACE_WIDTH != 0 && !plan.stage_column_tails;
 
     // Per-core start positions, in the assignment order.
     plan.cores.reserve(assignment.size());

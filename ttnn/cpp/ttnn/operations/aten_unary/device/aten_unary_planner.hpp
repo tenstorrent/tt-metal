@@ -52,7 +52,6 @@ struct AtenUnaryPlan {
     uint32_t window_groups = 0;
     bool bank_stagger = false;
     bool empty_faces_from_zero_page = false;
-    bool empty_faces_by_reader = false;
     bool stage_column_tails = false;
     bool has_row_tails = false;
     bool in_place_column_tails = false;

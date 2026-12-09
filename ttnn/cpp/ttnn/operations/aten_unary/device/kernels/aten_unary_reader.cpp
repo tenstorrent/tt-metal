@@ -45,9 +45,10 @@
 // walks the unit axis with every empty unit dropped; each unit reads its logical faces from its tile at offset
 // sub * unit_bytes; start_tile is then the core's first unit's tile page and start_sub (the last RT arg) its unit.
 //
-// Runtime args: src_addr, start_tile, core_tiles, block_tiles, release_tiles, then the edge cursor's 6 args
-// (start_row, start_col, tensor_row_tiles, tensor_col_tiles, last_row_valid, last_col_valid), then rotation (read only
-// when bank_stagger), lead_tiles, dst_addr, window_groups, start_sub.
+// Runtime args (aten_unary_args.hpp): per core, the edge cursor's position (start_row, start_col), start_tile,
+// core_tiles, rotation (read only when bank_stagger), start_sub; common, the edge cursor's image geometry
+// (tensor_row_tiles, tensor_col_tiles, last_row_valid, last_col_valid), src_addr, block_tiles, release_tiles,
+// lead_tiles, dst_addr, window_groups.
 // Compile-time args: cb_input_tiles, has_edge_tiles, bank_stagger, empty_faces_by_reader, cb_zero_faces, unit_shift,
 // has_row_tails, stage_column_tails (row_tail_zero_page: the zero spans this kernel issues under
 // empty_faces_by_reader), TensorAccessorArgs(x), TensorAccessorArgs(y).
@@ -212,7 +213,7 @@ void kernel_main() {
     const uint32_t block_tiles = get_common_arg_val<uint32_t>(reader_common::BLOCK_TILES);
     const uint32_t release_tiles = get_common_arg_val<uint32_t>(reader_common::RELEASE_TILES);
 
-    aten_unary::EdgeTileCursor cursor = aten_unary::EdgeTileCursor::from_args(reader_rt::START_ROW);
+    aten_unary::EdgeTileCursor cursor = aten_unary::EdgeTileCursor::from_args();
 
     constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(reader_ct::CB_INPUT_TILES);
     static_assert(cb_input_tiles == cb::INPUT_TILES, "aten_unary reader: input CB id");
@@ -230,16 +231,15 @@ void kernel_main() {
     // bank_stagger: this core's issue-order rotation inside each block; off -> natural page order (constant 0).
     const uint32_t rotation = bank_stagger ? get_arg_val<uint32_t>(reader_rt::ROTATION) : 0;
     // Read lead (R6): tiles of the core's first block issued and released ahead of the rest (0 = off).
-    const uint32_t lead_tiles = get_arg_val<uint32_t>(reader_rt::LEAD_TILES);
+    const uint32_t lead_tiles = get_common_arg_val<uint32_t>(reader_common::LEAD_TILES);
 
     // R6 (empty_faces_by_reader): y's address; this kernel then owns the persistent zero page (cb_zero_faces).
-    const uint32_t dst_addr = get_arg_val<uint32_t>(reader_rt::DST_ADDR);
+    const uint32_t dst_addr = get_common_arg_val<uint32_t>(reader_common::DST_ADDR);
     // Read window (R7): release groups in flight per block (0 = unlimited: all of a block's reads at once).
-    const uint32_t window_groups = get_arg_val<uint32_t>(reader_rt::WINDOW_GROUPS);
+    const uint32_t window_groups = get_common_arg_val<uint32_t>(reader_common::WINDOW_GROUPS);
     // edge_tile_stream: start_tile is the first unit's tile (page); start_sub its unit inside the tile.
     using UnitCursor = aten_unary::EdgeUnitCursor<unit_shift>;
-    UnitCursor unit_cursor =
-        UnitCursor::from_args(reader_rt::START_ROW, start_tile, get_arg_val<uint32_t>(reader_rt::START_SUB));
+    UnitCursor unit_cursor = UnitCursor::from_args(start_tile, get_arg_val<uint32_t>(reader_rt::START_SUB));
 
     const uint32_t page_bytes = get_tile_size(cb_input_tiles);
     const auto src = TensorAccessor(src_args, src_addr, page_bytes);

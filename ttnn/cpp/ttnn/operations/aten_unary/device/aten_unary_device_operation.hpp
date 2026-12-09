@@ -26,7 +26,7 @@ struct AtenUnaryDeviceOperation {
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
-    // The key fixes every spec; only the aliasing of a preallocated output with x can differ on a hit.
+    // The key fixes every spec; only a preallocated output's device and its aliasing with x can differ on a hit.
     static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
 
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);

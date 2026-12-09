@@ -33,9 +33,9 @@
 // writes are plain noc_async_write from the zero page: Noc::async_write_zeros' DRAM overload static_asserts a DRAM
 // accessor, and the output may be L1 interleaved.
 //
-// Runtime args: dst_addr, start_tile, core_tiles, block_tiles, then the edge cursor's 6 args
-// (start_row, start_col, tensor_row_tiles, tensor_col_tiles, last_row_valid, last_col_valid), then rotation (read only
-// when bank_stagger), start_sub.
+// Runtime args (aten_unary_args.hpp): per core, the edge cursor's position (start_row, start_col), start_tile,
+// core_tiles, rotation (read only when bank_stagger), start_sub; common, the edge cursor's image geometry
+// (tensor_row_tiles, tensor_col_tiles, last_row_valid, last_col_valid), dst_addr, block_tiles.
 // Sub-tile units (R7 / Perf 1, CT arg unit_shift = 1 / 2; on edge_tile_stream too since Perf 2): every tile count
 // counts units, and each unit's data (computed at the front of its CB page) is written to its offset in the output tile
 // (see the reader); on edge_tile_stream a unit writes only its logical rows, and the tile's zero spans go out once,
@@ -363,7 +363,7 @@ void kernel_main() {
     const uint32_t core_tiles = get_arg_val<uint32_t>(writer_rt::CORE_TILES);
     const uint32_t block_tiles = get_common_arg_val<uint32_t>(writer_common::BLOCK_TILES);
 
-    aten_unary::EdgeTileCursor cursor = aten_unary::EdgeTileCursor::from_args(writer_rt::START_ROW);
+    aten_unary::EdgeTileCursor cursor = aten_unary::EdgeTileCursor::from_args();
 
     constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(writer_ct::CB_OUTPUT_TILES);
     static_assert(cb_output_tiles == cb::OUTPUT_TILES, "aten_unary writer: output CB id");
@@ -389,8 +389,7 @@ void kernel_main() {
     const uint32_t rotation = bank_stagger ? get_arg_val<uint32_t>(writer_rt::ROTATION) : 0;
     // edge_tile_stream: start_tile is the first unit's tile (page); start_sub its unit inside the tile.
     using UnitCursor = aten_unary::EdgeUnitCursor<unit_shift>;
-    UnitCursor unit_cursor =
-        UnitCursor::from_args(writer_rt::START_ROW, start_tile, get_arg_val<uint32_t>(writer_rt::START_SUB));
+    UnitCursor unit_cursor = UnitCursor::from_args(start_tile, get_arg_val<uint32_t>(writer_rt::START_SUB));
 
     const uint32_t page_bytes = get_tile_size(cb_output_tiles);
     const auto dst = TensorAccessor(dst_args, dst_addr, page_bytes);
