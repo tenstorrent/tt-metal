@@ -23,9 +23,14 @@
 namespace ckl = compute_kernel_lib;
 
 #ifdef ACCURATE_FP32
-constexpr auto reduce_fp32_mode = ReduceFp32Mode::Accurate;
+constexpr auto max_fp32_mode = ReduceFp32Mode::Accurate;
 #else
-constexpr auto reduce_fp32_mode = ReduceFp32Mode::Fast;
+constexpr auto max_fp32_mode = ReduceFp32Mode::Fast;
+#endif
+#ifdef ACCURATE_FP32_SUM
+constexpr auto sum_fp32_mode = ReduceFp32Mode::Accurate;
+#else
+constexpr auto sum_fp32_mode = ReduceFp32Mode::Fast;
 #endif
 
 // for scale+mask+softmax:
@@ -67,8 +72,7 @@ void calc_numeric_stable(
         dfb_max,
         compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop,
         compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT,
-        reduce_fp32_mode>(
-        dfb_in_obj, dfb_max_scaler_obj, dfb_max_obj, compute_kernel_lib::ReduceInputBlockShape::row(Wt));
+        max_fp32_mode>(dfb_in_obj, dfb_max_scaler_obj, dfb_max_obj, compute_kernel_lib::ReduceInputBlockShape::row(Wt));
 
     // calculate x-max(x)
 #ifdef ARCH_QUASAR
@@ -570,7 +574,7 @@ void kernel_main() {
             dfb_recipsumexps,
             compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop,
             compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
-            reduce_fp32_mode>(
+            sum_fp32_mode>(
             dfb_exps_obj,
             dfb_sum_scaler_obj,
             dfb_recipsumexps_obj,
@@ -592,7 +596,7 @@ void kernel_main() {
 #ifdef ARCH_QUASAR
         pack_init(dfb_out0);  // Quasar: retarget the packer to the output (see calc_numeric_stable)
 #endif
-#ifdef ACCURATE_FP32
+#ifdef ACCURATE_FP32_SUM
         // exps * (1/sum) on the SFPU from operands unpacked to Dest; output groups stay inside the writer's blocks.
         {
             constexpr std::uint32_t recip_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;

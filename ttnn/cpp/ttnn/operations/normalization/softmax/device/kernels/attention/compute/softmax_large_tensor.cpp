@@ -26,9 +26,14 @@
 #include "experimental/kernel_args.h"
 
 #ifdef ACCURATE_FP32
-constexpr auto reduce_fp32_mode = ReduceFp32Mode::Accurate;
+constexpr auto max_fp32_mode = ReduceFp32Mode::Accurate;
 #else
-constexpr auto reduce_fp32_mode = ReduceFp32Mode::Fast;
+constexpr auto max_fp32_mode = ReduceFp32Mode::Fast;
+#endif
+#ifdef ACCURATE_FP32_SUM
+constexpr auto sum_fp32_mode = ReduceFp32Mode::Accurate;
+#else
+constexpr auto sum_fp32_mode = ReduceFp32Mode::Fast;
 #endif
 
 // clang-format off
@@ -130,8 +135,9 @@ ALWI void drain_dfb_pad(DFB& dfb, std::uint32_t pad) {
 }
 
 #ifdef ACCURATE_FP32
-// FP32 input: every step runs on the SFPU from operands unpacked straight to Dest, since the FPU reads FP32 through
-// TF32 source registers. Dest tiles 0..aux_dst-1 hold data, aux_dst a broadcast or mask operand.
+// FP32 input: scale, mask, max and x - max (and with ACCURATE_FP32_SUM the sum and the final multiply) run on the SFPU
+// from operands unpacked straight to Dest, since the FPU reads FP32 through TF32 source registers. Dest tiles
+// 0..aux_dst-1 hold data, aux_dst a broadcast or mask operand.
 constexpr std::uint32_t aux_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
 
 // Copies `len` tiles of in to Dest, applies op(n, t) to Dest tiles 0..n-1 (tiles t..t+n-1 of the pass) and packs them
@@ -466,7 +472,7 @@ void reduce_cb(
         dfb_out_id,
         compute_kernel_lib::ReduceInputPolicy::WaitAndPopPerTile,
         compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
-        reduce_fp32_mode>(
+        reduce_type == PoolType::MAX ? max_fp32_mode : sum_fp32_mode>(
         dfb_in_obj,
         dfb_scaler_obj,
         dfb_out_obj,
@@ -524,7 +530,7 @@ ALWI void reduce_dfb_pass(
 template <typename InDFB, typename RecipDFB, typename OutDFB>
 void apply_recip(
     InDFB& dfb_in_obj, RecipDFB& dfb_recip_obj, OutDFB& dfb_out_obj, std::uint32_t dfb_length_t, std::uint32_t blk) {
-#ifdef ACCURATE_FP32
+#ifdef ACCURATE_FP32_SUM
     const std::uint32_t dfb_recip = dfb_recip_obj.get_id();
     dfb_recip_obj.wait_front(1);
     sfpu_pass(dfb_in_obj, dfb_out_obj, dfb_length_t, blk, [dfb_recip](std::uint32_t n, std::uint32_t) {

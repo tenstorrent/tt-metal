@@ -112,12 +112,14 @@ Tensor softmax(
     const MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config,
     bool numeric_stable,
+    bool fast_and_approximate_mode,
     const ThreadPlan& threads) {
     return ttnn::device_operation::launch<SoftmaxDeviceOperation>(
         SoftmaxParams{
             .output_mem_config = output_mem_config,
             .compute_kernel_config = compute_kernel_config,
             .numeric_stable = numeric_stable,
+            .fast_and_approximate_mode = fast_and_approximate_mode,
             .threads = threads,
         },
         SoftmaxInputs{.input = input_tensor});

@@ -183,9 +183,9 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         use_large_kernel = true;
         const std::uint32_t streamed_entry_bytes =
             in0_tile_size + (2 * im_tile_size) + (has_mask ? im_tile_size + mask_tile_size : 0);
-        const std::uint32_t single_entry_bytes = (out0_t * out0_tile_size) + (3 * acc_tile_size) +
-                                                 (2 * im_tile_size) + max_scaler_tile_size + sum_scaler_tile_size +
-                                                 mask_padded_tile_size + fused_attention_scale_tile_size;
+        const std::uint32_t single_entry_bytes = (out0_t * out0_tile_size) + (3 * acc_tile_size) + (2 * im_tile_size) +
+                                                 max_scaler_tile_size + sum_scaler_tile_size + mask_padded_tile_size +
+                                                 fused_attention_scale_tile_size;
         const std::uint32_t l1_free = device->allocator()->get_bank_size(BufferType::L1);
         const std::uint32_t entries_that_fit =
             l1_free > single_entry_bytes ? (l1_free - single_entry_bytes) / streamed_entry_bytes : 0;
@@ -372,13 +372,19 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     if (!use_large_kernel && mask_padded_data) {
         compute_defines["MASK_PADDED_DATA"] = "1";
     }
-    // FP32 input with an FP32 Dest: every elementwise and reduce step runs on the SFPU from operands unpacked
-    // straight to Dest, since the FPU reads FP32 through TF32 source registers. Not on Quasar, which has no
-    // accurate FP32 reduce helper path or sfpu_bcast_scalar; ttnn.experimental.quasar.softmax covers FP32 there.
+    // FP32 input with an FP32 Dest: scale, mask, row max and x - max (ACCURATE_FP32) run on the SFPU from operands
+    // unpacked straight to Dest, since the FPU reads FP32 through TF32 source registers; the row sum and the final
+    // multiply (ACCURATE_FP32_SUM) follow unless fast_and_approximate_mode leaves them on the FPU. Not on Quasar,
+    // which has no accurate FP32 reduce helper path or sfpu_bcast_scalar; ttnn.experimental.quasar.softmax covers
+    // FP32 there.
     const bool accurate_fp32 =
         fp32_dest_acc_en && in0_cb_data_format == tt::DataFormat::Float32 && arch != tt::ARCH::QUASAR;
+    const bool accurate_fp32_sum = accurate_fp32 && !attributes.fast_and_approximate_mode;
     if (accurate_fp32) {
         compute_defines["ACCURATE_FP32"] = "1";
+    }
+    if (accurate_fp32_sum) {
+        compute_defines["ACCURATE_FP32_SUM"] = "1";
     }
 
     // ---- Reader kernel ----
@@ -527,8 +533,8 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         add_unpack(MAX_SCALER, max_scaler_cb_data_format);
         add_unpack(SUM_SCALER, sum_scaler_cb_data_format);
         add_unpack(MASK_PADDED, tt::DataFormat::Float16_b);
-        add_unpack(EXPS, im_cb_data_format, accurate_fp32);
-        add_unpack(RECIP_SUM_EXPS, acc_cb_data_format, accurate_fp32);
+        add_unpack(EXPS, im_cb_data_format, accurate_fp32_sum);
+        add_unpack(RECIP_SUM_EXPS, acc_cb_data_format, accurate_fp32_sum);
         if (has_mask) {
             add_unpack(FUSED_SCALE, tt::DataFormat::Float16_b);
             add_unpack(FUSED_ATTN, mask_cb_data_format, accurate_fp32);
@@ -541,9 +547,9 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
             add_unpack(X, im_cb_data_format, accurate_fp32);
         }
         if (use_large_kernel) {
-            add_unpack(PREV_REDUCE, acc_cb_data_format, accurate_fp32);
+            add_unpack(PREV_REDUCE, acc_cb_data_format, accurate_fp32_sum);
             add_unpack(PREV_MAX, im_cb_data_format, accurate_fp32);
-            add_unpack(RECIP, acc_cb_data_format, accurate_fp32);
+            add_unpack(RECIP, acc_cb_data_format, accurate_fp32_sum);
         }
     }
 

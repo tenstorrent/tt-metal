@@ -148,16 +148,31 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryGeneralCLarge::create_program_artif
     if (fp32_dest_acc_en) {
         compute_defines["FP32_DEST_ACC_EN"] = "1";
     }
+    // FP32 input: the max and x - max run on the SFPU from operands unpacked straight to Dest, since the FPU reads FP32
+    // through TF32 source registers. Without fast_and_approximate_mode the sum and the final multiply run there too.
+    // Quasar keeps the FPU path.
+    const bool accurate_fp32 = data_format == tt::DataFormat::Float32 && arch != tt::ARCH::QUASAR;
+    const bool accurate_fp32_sum = accurate_fp32 && !attributes.fast_and_approximate_mode;
+    if (accurate_fp32) {
+        compute_defines["ACCURATE_FP32"] = "1";
+    }
+    if (accurate_fp32_sum) {
+        compute_defines["ACCURATE_FP32_SUM"] = "1";
+    }
 
     auto make_compute_hw = [&]() {
         auto hw = ttnn::to_compute_hardware_config(compute_kernel_config);
         if (fp32_dest_acc_en) {
+            const auto accurate_mode =
+                accurate_fp32 ? tt::tt_metal::UnpackMode::UnpackToDest : tt::tt_metal::UnpackMode::UnpackToSrc;
+            const auto sum_mode =
+                accurate_fp32_sum ? tt::tt_metal::UnpackMode::UnpackToDest : tt::tt_metal::UnpackMode::UnpackToSrc;
             hw.unpack_modes = {
-                {IN, tt::tt_metal::UnpackMode::UnpackToSrc},
+                {IN, accurate_mode},
                 {EXPS, tt::tt_metal::UnpackMode::UnpackToSrc},
-                {RECIP, tt::tt_metal::UnpackMode::UnpackToSrc},
-                {ADD, tt::tt_metal::UnpackMode::UnpackToSrc},
-                {MAX, tt::tt_metal::UnpackMode::UnpackToSrc},
+                {RECIP, sum_mode},
+                {ADD, sum_mode},
+                {MAX, accurate_mode},
                 {TMP, tt::tt_metal::UnpackMode::UnpackToSrc},
             };
         }

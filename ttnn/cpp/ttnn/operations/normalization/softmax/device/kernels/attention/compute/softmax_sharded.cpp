@@ -31,9 +31,15 @@
 namespace ckl = compute_kernel_lib;
 
 #ifdef ACCURATE_FP32
-// FP32 input: every step runs on the SFPU from operands unpacked straight to Dest, since the FPU reads FP32 through
-// TF32 source registers. Dest tiles 0..aux_dst-1 hold data, aux_dst a broadcast or mask operand.
+// FP32 input: scale, mask, max and x - max (and with ACCURATE_FP32_SUM the sum and the final multiply) run on the SFPU
+// from operands unpacked straight to Dest, since the FPU reads FP32 through TF32 source registers. Dest tiles
+// 0..aux_dst-1 hold data, aux_dst a broadcast or mask operand.
 constexpr std::uint32_t aux_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
+#ifdef ACCURATE_FP32_SUM
+constexpr auto sum_fp32_mode = ReduceFp32Mode::Accurate;
+#else
+constexpr auto sum_fp32_mode = ReduceFp32Mode::Fast;
+#endif
 
 template <typename DFB>
 ALWI void copy_to_aux(DFB& dfb_obj, std::uint32_t tile) {
@@ -445,7 +451,7 @@ void kernel_main() {
             dfb::recip_sum_exps,
             compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop,
             compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
-            ReduceFp32Mode::Accurate>(
+            sum_fp32_mode>(
             dfb_exps_obj,
             dfb_sum_scaler_obj,
             dfb_recip_sum_exps_obj,
@@ -456,6 +462,7 @@ void kernel_main() {
                 recip_tile_init<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>();
                 recip_tile<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>(dst_idx);
             });
+#ifdef ACCURATE_FP32_SUM
         dfb_recip_sum_exps_obj.wait_front(1);
         sfpu_row_pass(dfb_exps_obj, dfb_out0_obj, block_w, [&](std::uint32_t n, std::uint32_t) {
             copy_to_aux(dfb_recip_sum_exps_obj, 0);
@@ -466,6 +473,16 @@ void kernel_main() {
         });
         dfb_exps_obj.pop_front(block_w);
         dfb_recip_sum_exps_obj.pop_front(1);
+#else
+        ckl::mul<
+            ckl::input(dfb::exps, ckl::WaitPolicy::None, ckl::PopPolicy::AtEnd, ckl::InputTileMapping::Block),
+            ckl::input(dfb::recip_sum_exps, ckl::BroadcastDim::Col, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd),
+            ckl::output(dfb::out0, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd)>(
+            ckl::IterationShape::tiles(block_w).block_size(subblock_w),
+            dfb_exps_obj,
+            dfb_recip_sum_exps_obj,
+            dfb_out0_obj);
+#endif
         dfb_out0_obj.wait_front(block_w);
         dummy_unpack(dfb::out0);
         dfb_out0_obj.pop_front(block_w);

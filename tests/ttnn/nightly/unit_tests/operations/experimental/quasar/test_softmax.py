@@ -118,10 +118,10 @@ def _compute_config(device, approx=False, fp32_dest_acc_en=True):
     )
 
 
-def _max_error_fp32(device, x, numeric_stable=True, compute_kernel_config=None):
+def _max_error_fp32(device, x, numeric_stable=True, compute_kernel_config=None, **kwargs):
     tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
     out = ttnn.experimental.quasar.softmax(
-        tx, dim=-1, numeric_stable=numeric_stable, compute_kernel_config=compute_kernel_config
+        tx, dim=-1, numeric_stable=numeric_stable, compute_kernel_config=compute_kernel_config, **kwargs
     )
     return (ttnn.to_torch(out).double() - torch.softmax(x.double(), dim=-1)).abs().max().item()
 
@@ -137,11 +137,17 @@ def _max_error_fp32(device, x, numeric_stable=True, compute_kernel_config=None):
     ],
 )
 @pytest.mark.parametrize("numeric_stable, shift", [(True, 4096.0), (False, 0.0)])
-def test_quasar_softmax_fp32(device, shape, numeric_stable, shift):
+@pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
+def test_quasar_softmax_fp32(device, shape, numeric_stable, shift, fast_and_approximate_mode):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
     torch.manual_seed(0)
-    assert _max_error_fp32(device, torch.randn(shape) + shift, numeric_stable) < 1e-6
+    err = _max_error_fp32(
+        device, torch.randn(shape) + shift, numeric_stable, fast_and_approximate_mode=fast_and_approximate_mode
+    )
+    # The fast mode keeps x - max exact but sums and normalizes through TF32: two truncations of an output up to 1,
+    # a floor that does not grow with the shift.
+    assert err < (2e-3 if fast_and_approximate_mode else 1e-6)
 
 
 # Approximate exp sets the error floor; the shift does not raise it.
@@ -216,11 +222,15 @@ def test_quasar_softmax_rejects_non_last_dim(device, expect_error):
         ttnn.experimental.quasar.softmax(x, dim=2)
 
 
-def test_quasar_softmax_rejects_fp32_input_without_fp32_dest(device, expect_error):
+@pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
+def test_quasar_softmax_rejects_fp32_input_without_fp32_dest(device, expect_error, fast_and_approximate_mode):
     x = ttnn.from_torch(torch.randn((1, 1, 32, 64), dtype=torch.float32), layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "FLOAT32 input requires fp32_dest_acc_en"):
         ttnn.experimental.quasar.softmax(
-            x, dim=-1, compute_kernel_config=_compute_config(device, fp32_dest_acc_en=False)
+            x,
+            dim=-1,
+            compute_kernel_config=_compute_config(device, fp32_dest_acc_en=False),
+            fast_and_approximate_mode=fast_and_approximate_mode,
         )
 
 
