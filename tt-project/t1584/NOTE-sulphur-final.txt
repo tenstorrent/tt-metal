@@ -1,0 +1,26 @@
+Flash text rung 109568 (ltx-rt 632e733c6260, default on): the other five shapes it applies to are now rendered on and off on blx04. Nothing new shows in the picture with the rung on, and every shape is 1.8-2.1 s faster; but four of the five have a rule row that one seed cannot decide. This follows my notes 2b332d860f0aa2d8 and a8e78dfbf7cf6e75.
+
+Which requests take the rung: only Flash text (no keyframe) at 14 s and 15 s, sizes 1344x768, 768x1344 and 1536x672. 14 s at any prompt length; 15 s only for prompts up to 506 tokens. Every other served text shape (4-13 s, and 14-15 s at 1024x768, 768x768, 768x1024) is unchanged.
+
+Seconds a clip, rung on / off (seed 44, 6 forwards, one clip per arm, blx04 under host load 37-68, so the VAE and encoder parts are not clean; the forwards are device time):
+- 15 s 1344x768: 26.13 / 28.01 (task #1526, three seeds)
+- 15 s 1536x672: 26.36 / 28.21
+- 15 s 768x1344: 27.59 / 29.70
+- 14 s 1344x768: 25.34 / 27.31
+- 14 s 1536x672: 25.40 / 27.32
+- 14 s 768x1344: 26.48 / 28.24
+The forward is 0.30-0.31 s shorter in every shape (3.84 against 4.15 s at 14 s, 3.98 against 4.29 s at 15 s).
+
+The look, by the Flash look rule for a text cell, one seed and one prompt per shape:
+- All five: no held frames, pan hitch within the line (on at most 1.25 x off; 0.98-1.06 x here), background stable (bgstab on over off 0.71-1.07, limit 1.10), no new artifact by eye on side-by-side stills and each clip's own frame steps. The pulse line cannot be read on text clips.
+- Checked, every row inside: 15 s 1344x768 (task #1526, three seeds) and 14 s 1536x672 (one seed).
+- Not decided: 15 s 1536x672 (one flicker window 1.078 x off, line 1.03), 15 s 768x1344 (one flicker window 1.097), 14 s 768x1344 (background kept_min 0.199 against 0.240, line allows 0.02 lower), 14 s 1344x768 (flicker window 1.046 and kept_min 0.062 against 0.265). These two lines are written for three-seed means; in task #1526 single seeds fell outside them while the mean held, so one seed neither passes nor fails them. Seeds 42 and 43 of these four shapes decide it; that is a follow-up on a box other than blx04.
+- Not from the rung: both arms of 15 s 768x1344 and 14 s 1344x768 have a one-frame pan hitch every 24 frames, same frames on and off.
+
+Not checked: more than one seed or prompt, VBench, sound, playback in motion, seconds at a quiet host.
+
+What you can do with it: the rung is one load-time switch for all six shapes: MINIMAX_H3_AGMM_TABLE_FLOOR=0 turns it off (14 s and 15 s text then cost about 1.9 s more). There is no per-shape switch in the tree; keying the rung to the checked shapes would be a code change, and none was made here.
+
+Rows, pairs (off left, on right) and the table: /home/smarton/fasth3/private/flash/text-rung-shapes/TABLE.txt
+
+[Authored by AI]
