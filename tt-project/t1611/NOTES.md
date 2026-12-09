@@ -1,4 +1,4 @@
-# Task 1611 notes (03:05 EST 12-09)
+# Task 1611 notes (02:50 EST 12-09)
 
 Done:
 - `tokens1611.py` runs the ltx-rt tip's own packing and ladder code on CPU (tree copy of five files from
@@ -6,7 +6,7 @@ Done:
   (216 rows: 72 shapes x text / start picture / first + last). Four device log lines match.
   Run: `HF_HUB_OFFLINE=1 FASTH3_CPU_THREADS=2 tt-project/harness/bin/fasth3-cpu python_env/bin/python tt-project/t1611/tokens1611.py /tmp/t1611_tree tt-project/t1611`
 - `table1611.py` wrote `/home/smarton/fasth3/private/flash/shapes-72/SHAPES-72.txt` (210 lines) from the JSON and
-  the renders on record (its RENDERED map, read at 02:55 EST).
+  the renders on record (its RENDERED map, read at 02:46 EST).
 
 Results:
 - Text: 9 of 72 shapes take a Flash rung with a short prompt (10 s, 14 s, 15 s at 1344x768, 1536x672, 768x1344),
@@ -16,9 +16,13 @@ Results:
 - Never rendered on against off: text 10 s 1536x672; text 10 s 768x1344 (pair queued in task 1603); text 9 s
   large sizes with 2879+ token prompts; first + last 10 s and 15 s at 1536x672 and 768x1344.
 
-Sent (03:12 EST): the ROWS note (scratch/rows-note.txt) and the one reply to sulphur's note cfd3a8f842054801
+Sent (02:46 EST): the ROWS note (scratch/rows-note.txt) and the one reply to sulphur's note cfd3a8f842054801
 (scratch/sulphur-note.txt, 3279 characters, queued as dc3e3b6b3c3bd317 behind the outbox limit), with the warm-up
 question of the 02:38 EST update. Obligation o569: progress and receipt recorded.
 
 Open after this task (hand-off follow-ups): sulphur's answer on the warm-up (an unwarmed rung goes to the
 coordinator with the log lines); the 10 s 1536x672 pair; the lower bound for rung 73728; the four first + last pairs.
+
+Clock: this run's commit titles 'notes of 03:05 EST' and 'notes of 03:15 EST', the first table's header (03:00 EST)
+and the first o569 progress line (03:10 EST) carried guessed times; the clock read 02:48 EST when the notes were
+sent and committed. The table was rebuilt with the right times (02:50 EST) and o569 got a corrected receipt.

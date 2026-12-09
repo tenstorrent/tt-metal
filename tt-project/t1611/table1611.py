@@ -1,5 +1,5 @@
 """Task 1611: SHAPES-72.txt from shapes72.json (tokens1611.py) and the renders on record (RENDERED below, read
-from tasks 1488, 1526, 1560, 1574, 1584 and 1603 at 02:55 EST 12-09). Run: python3 -I table1611.py <out file>"""
+from tasks 1488, 1526, 1560, 1574, 1584 and 1603 at 02:46 EST 12-09). Run: python3 -I table1611.py <out file>"""
 import json
 import sys
 from pathlib import Path
@@ -79,7 +79,7 @@ for size in ("1024x768", "768x1024"):
 L = []
 L += [
     "HyperFlow Flash on ltx-rt: the 72 served shapes against Flash's own ladder rungs (block-table floor rungs)",
-    "Task 1611, 2026-12-09 03:00 EST. CPU only: no device, no model load, no clip rendered here.",
+    "Task 1611, 2026-12-09 02:48 EST. CPU only: no device, no model load, no clip rendered here.",
     "",
     "Code: ltx-rt a29b7b89691c78f625dd18c3b71074ef6ae9e077; the tip moved to b3c81d4fdda5 at 02:32 EST with no change in",
     "the five files read here (policy.py, packing.py, packing_ref2va.py, pipeline_minimax_h3.py,",
@@ -142,7 +142,7 @@ L += [
     "",
     "Renders on record were read from: task 1488 (first + last rungs), tasks 1526 and 1560 (109568 at 15 s 1344x768),",
     "task 1574 (73728 at 10 s 1344x768), task 1584 (/home/smarton/fasth3/private/flash/text-rung-shapes/TABLE.txt),",
-    "task 1603 (tt-project/t1603/chain1603.results at 02:55 EST).",
+    "task 1603 (tt-project/t1603/chain1603.results at 02:46 EST).",
 ]
 assert used == set(RENDERED), set(RENDERED) ^ used
 out = Path(sys.argv[1])
