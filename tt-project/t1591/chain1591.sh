@@ -93,5 +93,14 @@ pl3() {  # pl3 <clip without seed> <arm>...: per arm one warm-up clip, then the 
 # background rows; arm D sets no low-res key, so its text clip shows the table default of the land commit ($TREE).
 # The arms for the last 2 s (block-table floor, Sol kept off the last forwards) are parked: no job here.
 run 12 t1591-hfT3 "$(pl3 hmos-n243-f8-t S L),$(pl hmos-n243-f8-t 44 D)" t1591-hf.env && run 4 t1591-hfP3 "$(pl3 hex4s-n243-f8-a S L)" t1591-hf.env
+# 4. the rows and VERDICT lines (post1591.sh, CPU only), then VBench of the text clips, only through fasth3-score
+$P/t1591/post1591.sh > $D/chain/post.log 2>&1; say "post rc=$?: $(grep -h '^VERDICT' $D/rows-t1591-hf*.txt 2> /dev/null | cut -c1-160 | tr '\n' ' ')"
+mkdir -p $D/vb; : > $D/vb/list.txt
+for a in S L; do for s in 44 42 43; do n=t1591-hfT3-hmos-n243-f8-t-s$s-arm$a
+  [ -e $D/out/t1591-hfT3/$n.mp4 ] && echo "$D/out/t1591-hfT3/$n.mp4 vb$n subject_consistency,background_consistency,imaging_quality $D/vb/$n.log" >> $D/vb/list.txt
+done; done
+if [ -s $D/vb/list.txt ]; then
+  $P/harness/bin/fasth3-score --list $D/vb/list.txt > $D/chain/score.log 2>&1; say "score rc=$?: $(cat $D/vb/*.log 2> /dev/null | grep -c '^VB') VB lines of $(wc -l < $D/vb/list.txt)"
+fi
 say "CHAIN_DONE fails=$FAILS"
 [ $FAILS = 0 ]
