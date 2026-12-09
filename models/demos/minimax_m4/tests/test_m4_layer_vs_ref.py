@@ -1,0 +1,100 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""MiniMax-M4 prefill milestone 2: one dense (L0) and one MoE (L4) layer on an SP8xTP1 ring vs m4ref.
+
+Synthetic weights: the shared contract (/data/handrews/minimax-m4/shared/m4ref, seed 51, bit-exact to decode's
+tt-blaze generator). T > 2048 exercises sparse block selection (128 blocks x 16 tokens).
+Checks: indexer keys, block selection (set agreement per token), latent rows, pre-FFN residual, layer output.
+"""
+
+import os
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from m4ref import M4Config, M4Reference, SyntheticM4Weights
+from models.common.utility_functions import comp_pcc, is_blackhole
+from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_y_device_params
+from models.demos.minimax_m4.tt.layer import M4PrefillLayer
+from models.demos.minimax_m4.tt.weights import latent_perm
+
+SEED = 51
+
+
+def _rows(mesh, t, sp):
+    return ttnn.to_torch(t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh.shape, dims=(0, 1))).reshape(
+        -1, t.shape[-1]
+    )
+
+
+def _pcc(name, ref, got, bar):
+    ok, pcc = comp_pcc(ref.float(), got.float(), bar)
+    logger.info(f"{name}: PCC {pcc} (bar {bar})")
+    return ok, pcc
+
+
+@pytest.mark.parametrize("layer", [0, 4], ids=["dense_L0", "moe_L4"])
+@pytest.mark.parametrize("total_tokens", [2048, 4096], ids=["T2048", "T4096"])
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param(
+            (8, 1),
+            torus_y_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 1), topology="ring"),
+            id="torus-y-8x1",
+        )
+    ],
+    indirect=True,
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.timeout(3600)
+def test_m4_layer_vs_ref(mesh_device, device_params, layer, total_tokens):
+    cfg = M4Config.load()
+    w = SyntheticM4Weights(cfg, seed=SEED)
+    sp = mesh_device.shape[0]
+    t = total_tokens // sp
+    g = torch.Generator().manual_seed(87)
+    x = torch.randn(total_tokens, cfg.hidden, generator=g).bfloat16()
+    look = torch.randn(total_tokens, cfg.hidden, generator=g).bfloat16() if layer >= 2 else None
+
+    ref = M4Reference(cfg, w).layer(layer, x, look)
+    logger.info(f"reference L{layer} T={total_tokens} done")
+
+    dut = M4PrefillLayer(
+        mesh_device, cfg, w, layer, seq_len_per_chip=t, num_links=int(os.getenv("M4_NUM_LINKS", "1")),
+        cache_path=os.getenv("M4_WEIGHT_CACHE"),
+    )
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_device.shape, dims=(0, None))
+    up = lambda a: ttnn.from_torch(a.reshape(sp, 1, t, -1), device=mesh_device, dtype=ttnn.bfloat16,  # noqa: E731
+                                   layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
+    tx = up(x)
+    out = dut(tx, up(look) if look is not None else tx, total_tokens)
+    ttnn.synchronize_device(mesh_device)
+
+    results = {}
+    # Indexer keys (gathered: every chip holds all T/4).
+    keys = ttnn.to_torch(ttnn.get_device_tensors(out["keys"])[0]).reshape(-1, cfg.idx_dim)
+    results["index_keys"] = _pcc("index keys", ref.index_keys, keys, 0.99)
+    # Latent rows: device [V|rope] -> logical [rope|V].
+    lat = ttnn.to_torch(ttnn.get_device_tensors(out["latent"])[0]).reshape(-1, cfg.head_dim)
+    inv = torch.argsort(latent_perm(cfg.head_dim, cfg.rotary_dim))
+    results["latent"] = _pcc("latent rows", ref.kv_rows, lat[:, inv], 0.99)
+    # Block selection: per-token set agreement.
+    ids = out["block_ids"]
+    agree, overlap = 0, 0.0
+    for p in range(total_tokens):
+        a = set(i for i in ids[p].tolist() if i != 0xFFFFFFFF)
+        b = set(i for i in ref.block_ids[p].tolist() if i >= 0)
+        agree += a == b
+        overlap += len(a & b) / max(len(b), 1)
+    frac, ov = agree / total_tokens, overlap / total_tokens
+    logger.info(f"block selection: exact-set tokens {frac:.4f}, mean overlap {ov:.4f}")
+    results["selection"] = (ov > 0.98, ov)
+    results["pre_ffn"] = _pcc("pre-FFN", ref.pre_ffn, _rows(mesh_device, out["pre_ffn"], sp), 0.99)
+    results["out"] = _pcc("layer output", ref.out, _rows(mesh_device, out["out"], sp), 0.98)
+    bad = {k: v[1] for k, v in results.items() if not v[0]}
+    assert not bad, f"L{layer} T={total_tokens} failed: {bad}"
