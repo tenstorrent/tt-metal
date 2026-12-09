@@ -1,7 +1,8 @@
 """dense2 (opt2): zone profile of the bank_place decode ops as deployed (DSV41_DENSE_PLACE=1, DSV41_DENSE_RECT=1, router + shared expert
 merged with DSV41_ROUTER_SHARED_SEQ=1), eager, under the device profiler (TT_METAL_DEVICE_PROFILER=1). One 1x8 mesh row (SkinnyShared needs
-the 8 columns; the router needs the checkpoint gate of layer 2). Ops in launch order per T: af, sk (wo), rs (router + shared, T <= 8),
-D2P_REPS times after a warm-up whose zones are dropped. Env: D2P_T (4,8,16), D2P_OPS (af,sk,rs), D2P_REPS (2)."""
+the 8 columns; the router needs the checkpoint gate of layer 2). Ops in launch order per T: af, sk (wo), rs (router + shared, T <= 16), rsb
+(the same with DSV41_ROUTER_RBANK=1), D2P_REPS times after a warm-up whose zones are dropped. Env: D2P_T (4,8,16), D2P_OPS (af,sk,rs,rsb),
+D2P_REPS (2)."""
 
 import os
 
@@ -37,7 +38,7 @@ def test_dense2_prof(mesh_device):
     rep = ttnn.ReplicateTensorToMesh(md)
     torch.manual_seed(5)
     TS = [int(t) for t in os.environ.get("D2P_T", "4,8,16").split(",")]
-    OPS = os.environ.get("D2P_OPS", "af,sk,rs").split(",")
+    OPS = os.environ.get("D2P_OPS", "af,sk,rs,rsb").split(",")
     bf = lambda *s, sc=0.03: (torch.randn(*s) * sc).bfloat16().float()
     dev = lambda t, mc=ttnn.L1_MEMORY_CONFIG: ttnn.from_torch(
         t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=md, memory_config=mc, mesh_mapper=rep
@@ -49,7 +50,7 @@ def test_dense2_prof(mesh_device):
     shw = SkinnyShared(md, bf(1, 1, DIM, 2304), bf(1, 1, DIM, 2304), bf(1, 1, 2304, DIM))
     for T in TS:
         gate = None
-        if "rs" in OPS and T <= 8:
+        if ("rs" in OPS or "rsb" in OPS) and T <= 16:
             from models.demos.blackhole.deepseek_v41_flash.tests.test_router_v2 import make_gate
 
             gate, _ = make_gate(md, 2, T)
@@ -73,13 +74,16 @@ def test_dense2_prof(mesh_device):
             if "sk" in OPS:
                 skw(c, T, part)
                 ttnn.synchronize_device(md)
-            if "rs" in OPS and T <= 8:
-                out = RS.run(gate, shw, h, T)
-                ttnn.synchronize_device(md)
-                if out is not None:
-                    p2, (wr, ir) = out
-                    for t in (p2, wr, ir):
-                        ttnn.deallocate(t)
+            for op, rb in (("rs", "0"), ("rsb", "1")):
+                if op in OPS and T <= 16:
+                    os.environ["DSV41_ROUTER_RBANK"] = rb
+                    out = RS.run(gate, shw, h, T)
+                    ttnn.synchronize_device(md)
+                    os.environ["DSV41_ROUTER_RBANK"] = "0"
+                    if out is not None:
+                        p2, (wr, ir) = out
+                        for t in (p2, wr, ir):
+                            ttnn.deallocate(t)
 
         once()
         ttnn.ReadDeviceProfiler(md)

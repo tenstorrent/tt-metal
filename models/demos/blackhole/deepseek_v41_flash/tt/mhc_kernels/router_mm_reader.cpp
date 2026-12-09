@@ -51,7 +51,34 @@ void kernel_main() {
     experimental::CB cbx(cb_x), cbw(cb_w);
     cbx.reserve_back(KS);
     cbw.reserve_back(KS);
-#ifdef STREAM
+#if defined(RBANK)
+    // bank-paged weights (DSV41_ROUTER_RBANK, tt/router_mm.py relayout_weight_bank): this core's KS tiles are one
+    // contiguous run in bank kw0 % 8, so a block of B tiles is ONE B * 2 KB read; every block in flight (tag 1 + b %
+    // 15), then one push per landed block
+    static_assert(NUM_DRAM_BANKS == 8, "relayout_weight_bank places pages for 8 DRAM banks");
+    const uint32_t wp0 = NUM_DRAM_BANKS * ((kw0 / NUM_DRAM_BANKS) * KS) + kw0 % NUM_DRAM_BANKS;
+    for (uint32_t b = 0; b < KS / B; ++b) {
+        const NocOptVals tag{.trid = 1 + b % 15};
+        noc.async_read<NocOptions::TXN_ID>(
+            w_acc,
+            cbw,
+            B * TILE,
+            {.page_id = wp0 + NUM_DRAM_BANKS * b * B, .offset_bytes = 0},
+            {.offset_bytes = b * B * TILE},
+            tag);
+        for (uint32_t j = b * B; j < (b + 1) * B; ++j) {
+            noc.async_read<NocOptions::TXN_ID>(
+                x_acc, cbx, XB, {.page_id = kx0 + j, .offset_bytes = 0}, {.offset_bytes = j * TILE}, tag);
+        }
+    }
+    for (uint32_t b = 0; b < KS / B; ++b) {
+        noc.async_read_barrier<NocOptions::TXN_ID>({.trid = 1 + b % 15});
+        cbw.push_back(B);
+        cbx.push_back(B);
+    }
+    noc_async_read_set_trid(0);
+    noc.async_read_barrier();
+#elif defined(STREAM)
     // the whole slice in flight (block b tagged 1 + b % 15), then one push per landed block; a barrier per block of B
     // tiles leaves the 3.9 MB gate weight stream latency-bound (12-15 us vs 7.8 us at the DRAM ceiling)
     for (uint32_t b = 0; b < KS / B; ++b) {

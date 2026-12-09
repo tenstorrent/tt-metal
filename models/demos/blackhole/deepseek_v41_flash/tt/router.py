@@ -138,9 +138,13 @@ class DSV41Gate(TTMoEGate):
             packer_l1_acc=False,
         )
         if os.environ.get("DSV41_ROUTER", "fused") == "fused2" and E == 384:
-            self._mm_consts(ROUTER_S)  # device constants of router_fused, built outside any trace capture
+            from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_rbank
+
+            # call-time flag: the other layout is built at its first call, outside any trace capture
+            rb = router_rbank()
+            self._mm_consts(ROUTER_S, rb)  # device constants of router_fused, built outside any trace capture
             if int(os.environ.get("DSV41_ROUTER_T24_S", "0")):
-                self._mm_consts(int(os.environ["DSV41_ROUTER_T24_S"]))
+                self._mm_consts(int(os.environ["DSV41_ROUTER_T24_S"]), rb)
 
     def forward(self, tt_x: ttnn.Tensor):
         """``tt_x`` [1, 1, batch, hidden] -> (weights, indices), each [batch, 1, 1, k].
@@ -306,11 +310,17 @@ class DSV41Gate(TTMoEGate):
         ttnn.deallocate(score)
         return weights, indices
 
-    def _mm_consts(self, S):
-        """Weight pre-arranged per (column tile, K slice) core and the row-replicated bias tile of ``router_mm`` (built lazily)."""
+    def _mm_consts(self, S, rbank=False):
+        """Weight pre-arranged per (column tile, K slice) core and the row-replicated bias tile of ``router_mm`` (built lazily).
+        ``rbank``: the bank-paged layout (DSV41_ROUTER_RBANK, router_mm.relayout_weight_bank)."""
         c = self.__dict__.setdefault("_mm_cache", {})
-        if S not in c:
-            from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import bias_tile, relayout_weight
+        key = (S, True) if rbank else S
+        if key not in c:
+            from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import (
+                bias_tile,
+                relayout_weight,
+                relayout_weight_bank,
+            )
 
             md = self._tt_b_lo.device()
             w = ttnn.to_torch(ttnn.get_device_tensors(self._w_exact)[0]).reshape(-1, self._E)
@@ -319,14 +329,17 @@ class DSV41Gate(TTMoEGate):
             mk = lambda t, dt: ttnn.from_torch(
                 t, device=md, dtype=dt, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep
             )
-            c[S] = (mk(relayout_weight(w, S), ttnn.bfloat16), mk(bias_tile(b.float()), ttnn.float32))
-        return c[S]
+            c[key] = (
+                mk((relayout_weight_bank if rbank else relayout_weight)(w, S), ttnn.bfloat16),
+                mk(bias_tile(b.float()), ttnn.float32),
+            )
+        return c[key]
 
     def _forward_fused2(self, tt_x: ttnn.Tensor, S=None):
         """DSV41_ROUTER=fused2: ``router_fused`` (split-K matmul + score + bias + exact top-k in ONE program, outputs in the layouts
         the MoE dispatch wants); T > 32 uses ``_forward_fused``.  Image rows (``vl``) call ``_forward_fused`` directly.
         """
-        from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_fused
+        from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_fused, router_rbank
 
         T = tt_x.shape[2]
         # DSV41_ROUTER_T24_S=<S> (call time): T = 17..32 also take the one-program router, with S K slices (S = 1 sums K in the
@@ -337,7 +350,8 @@ class DSV41Gate(TTMoEGate):
         ):  # T = 24 / 32 with one K slice: the 12 row-owner cores take 2-3 rows each, slower than the 4-op chain
             return self._forward_fused(tt_x)
         S = S or (big_s if T > 16 else ROUTER_S)
-        wk, bt = self._mm_consts(S)
+        rb = router_rbank()
+        wk, bt = self._mm_consts(S, rb)
         return router_fused(
             tt_x,
             wk,
@@ -348,6 +362,7 @@ class DSV41Gate(TTMoEGate):
             self.scaling_factor / ROUTED_GAIN,
             out_l1=os.environ.get("DSV41_ROUTER_L1", "1") == "1",
             chain=True if T > 16 and os.environ.get("DSV41_ROUTER_T24_CHAIN", "0") == "1" else None,
+            rbank=rb,
         )
 
     def fused2_s(self):
@@ -356,12 +371,13 @@ class DSV41Gate(TTMoEGate):
     def fused2_program(self, tt_x: ttnn.Tensor, cores, signal=None, outs=None):
         """The program ``_forward_fused2`` runs at T <= 16, on ``cores`` (12 * ROUTER_S logical cores), not run: (ProgramDescriptor,
         io tensors, (weights, ids)); None where the forward would not use it (tt/router_shared.py)."""
-        from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_program
+        from models.demos.blackhole.deepseek_v41_flash.tt.router_mm import router_program, router_rbank
 
         T = tt_x.shape[2]
         if os.environ.get("DSV41_ROUTER", "fused") != "fused2" or T > 16 or self._E != 384 or tt_x.shape[3] != 5120:
             return None
-        wk, bt = self._mm_consts(ROUTER_S)
+        rb = router_rbank()
+        wk, bt = self._mm_consts(ROUTER_S, rb)
         return router_program(
             tt_x,
             wk,
@@ -374,6 +390,7 @@ class DSV41Gate(TTMoEGate):
             cores=cores,
             signal=signal,
             outs=outs,
+            rbank=rb,
         )
 
     def _forward_exact(self, tt_x: ttnn.Tensor):

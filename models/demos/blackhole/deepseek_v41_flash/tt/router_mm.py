@@ -18,6 +18,8 @@ the fp32 running sum of the slices before it (K summed in the order of one core:
 
 import os
 
+import torch
+
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_collapse import _acc, _cb, _hash, _kernel
@@ -43,6 +45,25 @@ def relayout_weight(w, S):
     KS = KT // S
     t = w.reshape(S, KS, 32, NT, 32).permute(1, 3, 0, 2, 4)  # [j, n, s, 32, 32]
     return t.reshape(1, 1, KS * NT * S * 32, 32).contiguous()
+
+
+def router_rbank():
+    """DSV41_ROUTER_RBANK=1 (call time; default off): bank-paged router weights (relayout_weight_bank), one B-tile packet per block."""
+    return os.environ.get("DSV41_ROUTER_RBANK", "0") == "1"
+
+
+def relayout_weight_bank(w, S, nb=8):
+    """w [5120, 384] (torch) -> torch [1, 1, slots*KS*nb*32, 32]: core c = n*S + s (column tile n, K slice s) keeps its KS tiles in ONE
+    DRAM bank, contiguous: tile j at page nb*((c // nb)*KS + j) + c % nb (interleaved page p sits in bank p % nb at offset (p // nb) * page),
+    so a block of B tiles is one B * 2 KB read; pages of the absent cores of the last slot are zero."""
+    KS = KT // S
+    NC = NT * S
+    slots = -(-NC // nb)
+    t = w.reshape(S, KS, 32, NT, 32).permute(3, 0, 1, 2, 4).reshape(NC, KS, 32, 32)  # [c = n*S + s, j]
+    out = torch.zeros(slots * nb, KS, 32, 32, dtype=w.dtype)
+    out[:NC] = t
+    out = out.reshape(slots, nb, KS, 32, 32).permute(0, 2, 1, 3, 4)  # [slot, j, bank]
+    return out.reshape(1, 1, slots * KS * nb * 32, 32).contiguous()
 
 
 def bias_tile(bias_torch):
@@ -78,12 +99,13 @@ def router_fused(
     gx=None,
     base=(0, 0),
     chain=None,
+    rbank=False,
 ):
-    """x bf16 TILE [1,1,T,5120] (T <= 32), wk = relayout_weight(w, S), bias = bias_tile(b) -> (weights bf16 RM [T,1,1,k],
+    """x bf16 TILE [1,1,T,5120] (T <= 32), wk = relayout_weight(w, S) (relayout_weight_bank when ``rbank``), bias = bias_tile(b) -> (weights bf16 RM [T,1,1,k],
     indices uint16 RM [T,1,1,k]) [, rank, score fp32 tiles when ``dump``].  ``out_l1``: outputs in the layouts the MoE dispatch
     wants (ids L1 interleaved, weights height-sharded L1).  ``half``: SFPU over rows 0..15 only (T <= 16)."""
     prog, io, outs = router_program(
-        x, wk, bias, S, k, eps, scale, block, dump, out_l1, half, opage, gx, base, chain=chain
+        x, wk, bias, S, k, eps, scale, block, dump, out_l1, half, opage, gx, base, chain=chain, rbank=rbank
     )
     ttnn.generic_op(
         *CD.host_prog(x.device(), io, prog)
@@ -110,12 +132,13 @@ def router_program(
     signal=None,
     outs=None,
     chain=None,
+    rbank=False,
 ):
     """router_fused's program without running it -> (ProgramDescriptor, io tensors, outputs).  ``cores``: 12 * S logical cores, core
     (n, s) = cores[n * S + s], instead of the gx-wide rectangle at ``base`` (to share a program with kernels on other cores).
     ``signal`` = (NOC coords of cores, semaphore id): every reader increments that semaphore on each of those cores once its weight
     reads have landed.  ``outs`` = (weights, ids) of an earlier build of the same call (no new outputs).  ``chain``: chained split-K
-    (None: DSV41_ROUTER_CHAIN).
+    (None: DSV41_ROUTER_CHAIN).  ``rbank``: ``wk`` is relayout_weight_bank(w, S) (bank-local B-tile packets, every block in flight).
     """
     _, _, T, K = (int(v) for v in x.shape)
     gx = gx or GX
@@ -191,6 +214,7 @@ def router_program(
         + ([("STREAM", "1")] if stream else [])
         + ([("SIGNAL_N", str(len(signal[0]))), ("SIGNAL_SEM", str(signal[1]))] if signal else [])
         + ([("CHAIN", "1")] if chain else [])
+        + ([("RBANK", "1")] if rbank else [])
     )
     writer = _kernel(
         "router_fused_writer.cpp",
@@ -272,6 +296,7 @@ def router_program(
         os.environ.get("RMM_SKIP", ""),
         stream,
         chain,
+        bool(rbank),
         tuple((p.x, p.y) for p in signal[0]) if signal else (),
         signal[1] if signal else -1,
         tuple(px),
