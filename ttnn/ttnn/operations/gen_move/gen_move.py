@@ -393,7 +393,7 @@ def gen_move(input_tensor: ttnn.Tensor, *, memory_config: ttnn.MemoryConfig | No
             regime = "ordered_up" if d > 0 else "ordered_down"
         _LAST_PLAN = {"plan": "one_program", "kind": plan, "d": d, "regime": regime}
         # the input's tensor topology: a tensor attribute, still readable after the release
-        return _dispatch(out, input_tensor.tensor_topology(), program.descriptor(src_addr, dst_addr))
+        return _dispatch(out, input_tensor.tensor_topology(), program.mesh_descriptor(src_addr, dst_addr, device))
 
     # relayout: the released source and the new storage can only overlap in the same memory
     in_bt, out_bt = e.spec.memory_config.buffer_type, e.out_mc.buffer_type
@@ -420,4 +420,4 @@ def gen_move(input_tensor: ttnn.Tensor, *, memory_config: ttnn.MemoryConfig | No
         "d": d,
         "regime": mode if isinstance(mode, str) else ("stream", "two_phase", "stash")[mode],
     }
-    return _dispatch(out, input_tensor.tensor_topology(), program.descriptor(src_addr, dst_addr))
+    return _dispatch(out, input_tensor.tensor_topology(), program.mesh_descriptor(src_addr, dst_addr, device))

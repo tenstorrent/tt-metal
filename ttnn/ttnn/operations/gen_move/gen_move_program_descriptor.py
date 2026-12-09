@@ -80,6 +80,7 @@ class CachedProgram:
         # per kernel: callable (src, dst) -> common RT args; None = the default [src, dst]
         self.common_args = common_args
         self._desc = None
+        self._mesh = None
         self._patch = None
         self._src = self._dst = None  # the addresses last patched into _desc
 
@@ -118,6 +119,23 @@ class CachedProgram:
             self._patch(src_addr, dst_addr)
             self._src, self._dst = src_addr, dst_addr
         return self._desc
+
+    def mesh_descriptor(self, src_addr: int, dst_addr: int, device) -> ttnn.MeshProgramDescriptor:
+        """Perf 2: the op's dispatch form. generic_op's ProgramDescriptor overload copies the
+        descriptor into a fresh MeshProgramDescriptor on every call (measured 2-3 us); this one is
+        built once, and the patcher is re-pointed at the copy inside it, so descriptor() and this
+        share one patched descriptor."""
+        mesh = self._mesh
+        if mesh is None:
+            if self._desc is None:
+                self._build()
+            mesh = ttnn.MeshProgramDescriptor()
+            mesh[ttnn.MeshCoordinateRange(device.shape)] = self._desc  # the one copy
+            _, inner = next(iter(mesh))  # reference_internal: the descriptor inside `mesh`
+            self._bind(inner)
+            self._mesh = mesh
+        self.descriptor(src_addr, dst_addr)
+        return mesh
 
 
 # ---------------------------------------------------------------------------------------------
