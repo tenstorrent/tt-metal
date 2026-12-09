@@ -29,6 +29,15 @@ inline uint32_t noc_nonposted_writes_acked[NUM_NOCS];
 inline uint32_t noc_nonposted_atomics_acked[NUM_NOCS];
 inline uint32_t noc_posted_writes_num_issued[NUM_NOCS];
 
+// Cached write_cmd_buf state to avoid redundant MMIO writes on steady-state packets.
+inline uint32_t last_write_dst_mid = ~0u;
+inline uint32_t last_write_len = 0;
+
+inline uint32_t last_pwrite_len = 0;
+
+inline uint32_t last_sent_addr = ~0u;
+inline uint32_t last_sent_delta = 0u;
+
 // Readies the NoC for this kernel. Sets both NIU modes to `noc2axi_niu_mask` as tt-metal's DRISC firmware does at its
 // boot (experimental/drisc_mode.h, "Who sets the mode"); the seat's NIU is one that layout leaves in stream mode
 // (bank_seats). The kernel writes NIU_CFG_0 nowhere else.
@@ -47,8 +56,52 @@ inline void noc_boot(uint8_t noc2axi_niu_mask) {
 
     // Non-posted: done_count is published only after the data writes are acked.
     noc_write_init_state<write_cmd_buf, CQ_NOC_mkp>(noc_index, NOC_UNICAST_WRITE_VC);
+    last_write_dst_mid = ~0u;
+    last_write_len = 0;
+
+    // Posted unicast writer on write_reg_cmd_buf for CMD_STREAM Tensix L1 payloads (same VC as write_at_cmd_buf).
+    while (!noc_cmd_buf_ready(noc_index, write_reg_cmd_buf));
+    noc_write_init_state<write_reg_cmd_buf, CQ_NOC_mkP>(noc_index, NOC_UNICAST_WRITE_VC);
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_reg_cmd_buf, NOC_RET_ADDR_MID, 0);
+    last_pwrite_len = 0;
+
+    // Dedicated 32-bit atomic increment writer on write_at_cmd_buf (no L1 store/readback/fence needed!).
+    while (!noc_cmd_buf_ready(noc_index, write_at_cmd_buf));
+    NOC_CMD_BUF_WRITE_REG(
+        noc_index,
+        write_at_cmd_buf,
+        NOC_CTRL,
+        NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(NOC_UNICAST_WRITE_VC) | NOC_CMD_RESP_MARKED | NOC_CMD_AT);
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_TARG_ADDR_MID, 0);
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_LO, l1::stream_sent_scratch_addr(0, 0));
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_MID, 0);
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_PACKET_TAG, 0);
+    last_sent_addr = ~0u;
+    last_sent_delta = 0u;
 
     noc_local_state_init(noc_index);
+}
+
+// Atomically increments a 32-bit SENT credit word on a receiver Tensix L1 by `delta` (zero L1 readback/fence!).
+inline void noc_inc_sent_credit(uint16_t dst_noc_xy, uint32_t dst_l1_addr, uint32_t delta) {
+    while (!noc_cmd_buf_ready(noc_index, write_at_cmd_buf));
+    if (dst_l1_addr != last_sent_addr) {
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_TARG_ADDR_LO, dst_l1_addr);
+        NOC_CMD_BUF_WRITE_REG(
+            noc_index,
+            write_at_cmd_buf,
+            NOC_AT_LEN_BE,
+            NOC_AT_INS(NOC_AT_INS_INCR_GET) | NOC_AT_WRAP(31) | NOC_AT_IND_32((dst_l1_addr >> 2) & 0x3) |
+                NOC_AT_IND_32_SRC(0));
+        last_sent_addr = dst_l1_addr;
+    }
+    if (delta != last_sent_delta) {
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_AT_DATA, delta);
+        last_sent_delta = delta;
+    }
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_TARG_ADDR_COORDINATE, dst_noc_xy);
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+    ++noc_nonposted_atomics_acked[noc_index];
 }
 
 static_assert(
@@ -78,9 +131,39 @@ inline uint32_t noc_try_write_packet_with_trid(
         return 0;
     }
     const uint32_t n = len_bytes > NOC_MAX_BURST_SIZE ? uint32_t(NOC_MAX_BURST_SIZE) : len_bytes;
-    ncrisc_noc_set_transaction_id<true>(noc_index, write_cmd_buf, trid);
-    noc_wwrite_with_state<DM_DEDICATED_NOC, write_cmd_buf, CQ_NOC_SNDL, CQ_NOC_SEND, CQ_NOC_wait>(
-        noc_index, src_l1, dst.noc_xy_addr, dst.local_addr, n);
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_PACKET_TAG, NOC_PACKET_TAG_TRANSACTION_ID(trid));
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_TARG_ADDR_LO, src_l1);
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_LO, static_cast<uint32_t>(dst.local_addr));
+    const uint32_t dst_mid = static_cast<uint32_t>(dst.local_addr >> 32);
+    if (dst_mid != last_write_dst_mid) {
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_MID, dst_mid);
+        last_write_dst_mid = dst_mid;
+    }
+    if (n != last_write_len) {
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_AT_LEN_BE, n);
+        last_write_len = n;
+    }
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_COORDINATE, dst.noc_xy_addr);
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+    return n;
+}
+
+// Issues one posted packet to an on-chip L1 endpoint (RET_ADDR_MID == 0) via write_reg_cmd_buf.
+// Returns bytes issued (and increments noc_posted_writes_num_issued[noc_index]), or 0 if cmd buf is busy.
+inline uint32_t noc_try_posted_write_packet(uint32_t src_l1, abi::NocEndpoint dst, uint32_t len_bytes) {
+    if (!noc_cmd_buf_ready(noc_index, write_reg_cmd_buf)) {
+        return 0;
+    }
+    const uint32_t n = len_bytes > NOC_MAX_BURST_SIZE ? uint32_t(NOC_MAX_BURST_SIZE) : len_bytes;
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_reg_cmd_buf, NOC_TARG_ADDR_LO, src_l1);
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_reg_cmd_buf, NOC_RET_ADDR_LO, static_cast<uint32_t>(dst.local_addr));
+    if (n != last_pwrite_len) {
+        NOC_CMD_BUF_WRITE_REG(noc_index, write_reg_cmd_buf, NOC_AT_LEN_BE, n);
+        last_pwrite_len = n;
+    }
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_reg_cmd_buf, NOC_RET_ADDR_COORDINATE, dst.noc_xy_addr);
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_reg_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+    ++noc_posted_writes_num_issued[noc_index];
     return n;
 }
 

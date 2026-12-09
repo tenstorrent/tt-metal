@@ -75,11 +75,31 @@ enum SlotState : uint8_t {
 // list. A command occupies the cursor until its last transaction is emitted; a CMD_BATCH occupies its queue entry until
 // its list's last transaction is emitted.
 enum CarveState : uint8_t {
-    CARVE_IDLE,         // no command; the next one comes from the client's queue
-    CARVE_SINGLE,       // cmd is a queue command
-    CARVE_BATCH_ENTRY,  // cmd is an entry of the batch list
-    CARVE_BATCH_NEXT,   // between entries; the next one may still be on its way into the window
+    CARVE_IDLE,          // no command; the next one comes from the client's queue
+    CARVE_SINGLE,        // cmd is a queue command
+    CARVE_BATCH_ENTRY,   // cmd is an entry of the batch list
+    CARVE_BATCH_NEXT,    // between entries; the next one may still be on its way into the window
+    CARVE_STREAM_NEXT,   // CMD_STREAM: scan receiver ACK credits in L1 for next ready transfer
 };
+
+struct alignas(256) StreamState {
+    abi::StreamDesc desc;
+    uint32_t issued[abi::STREAM_MAX_RECV];
+    uint32_t dram_off[abi::STREAM_MAX_RECV];
+    uint32_t dram_end[abi::STREAM_MAX_RECV];
+    uint32_t ring_addr[abi::STREAM_MAX_RECV];
+    uint32_t ring_end;
+    uint32_t dram_layer_bytes;
+    uint32_t window_mask;
+    uint32_t layer_mask;
+    uint32_t max_coalesce;
+    uint32_t ack_base;
+    uint32_t target_seq;
+    uint8_t next_r;
+    uint8_t done_recv;
+    bool all_issued;
+};
+static_assert(sizeof(StreamState) == 256, "StreamState must be power-of-two sized for shift indexing");
 
 struct CarveCursor {
     abi::KernelCommand cmd{};
@@ -92,7 +112,7 @@ struct CarveCursor {
     uint8_t pull_trid = 0;      // TRID of the next half's pull in flight; 0 = none
 };
 
-struct Client {
+struct alignas(128) Client {
     abi::NocEndpoint control_page{};
     uint32_t gen = 0;
     uint32_t accepted = 0;   // commands fully carved
@@ -101,10 +121,12 @@ struct Client {
     SlotState state = SLOT_IDLE;
     CarveCursor carve;
 };
+static_assert(sizeof(Client) == 128, "Client must be power-of-two sized for shift indexing");
 static_assert(abi::MAX_CLIENTS <= 32, "retire_transactions tracks clients in a 32-bit mask");
 static_assert(is_power_of_2(abi::MAX_CLIENTS));
 static_assert(abi::BATCH_MAX_COMMANDS <= 255, "CarveCursor counts list entries in a byte");
 Client clients[abi::MAX_CLIENTS];
+StreamState streams[abi::MAX_CLIENTS];
 
 // Batch window pull TRIDs not in use, one bit per TRID.
 uint32_t free_pull_trids = PULL_TRIDS_MASK;
@@ -132,8 +154,9 @@ void publish_control_page(const Client& client) {
 }
 // Wall clock at the last heartbeat publish to every attached client.
 uint64_t heartbeat_published_at;
-// A bit per client slot in SLOT_ATTACHED, and the round-robin start of the next pick.
+// A bit per client slot in SLOT_ATTACHED, active (non-idle) slots, and the round-robin start of the next pick.
 uint32_t attached_mask;
+uint32_t active_mask;
 uint32_t next_slot;
 constexpr uint32_t ALL_SLOTS_MASK = (1u << abi::MAX_CLIENTS) - 1;
 
@@ -141,6 +164,7 @@ constexpr uint32_t ALL_SLOTS_MASK = (1u << abi::MAX_CLIENTS) - 1;
 struct DmaInFlight {
     uint32_t reads = 0;
     uint32_t writes = 0;
+    bool read_started = false;
 };
 
 uint32_t window_entry_addr(uint32_t slot, uint32_t entry) {
@@ -174,6 +198,76 @@ FORCE_INLINE void pump_window(CarveCursor& carve, uint32_t slot) {
         carve.pull_trid);
 }
 
+// Lightweight cycle profiler for CMD_STREAM hot-path analysis (written to l1::PROF_BLOCK_ADDR on stream end).
+constexpr bool kProfileStream = false;
+struct StreamProf {
+    uint32_t t_start;
+    uint32_t total_cyc;
+    uint32_t passes;
+    uint32_t txns;
+    uint32_t c_retire;
+    uint32_t c_sent_at;
+    uint32_t c_accept;
+    uint32_t c_issue;
+    uint32_t c_dma_issue;
+    uint32_t c_carve;
+    uint32_t c_dma_poll;
+    uint32_t c_noc_wr;
+    uint32_t c_ret_poll;
+    uint32_t blk_arena;
+    uint32_t active;
+    uint32_t pad;
+};
+StreamProf g_prof;
+FORCE_INLINE uint32_t rdcyc() {
+    uint32_t c;
+    asm volatile("rdcycle %0" : "=r"(c));
+    return c;
+}
+
+FORCE_INLINE void load_stream_desc(StreamState& st, uint32_t slot, uint32_t desc_addr, uint32_t init_seq) {
+    const volatile abi::StreamDesc* src = reinterpret_cast<const volatile abi::StreamDesc*>(
+        desc_addr != 0u ? desc_addr : l1::stream_desc_addr(slot, 0));
+    st.desc.dram_src_base = src->dram_src_base;
+    st.desc.dram_recv_stride = src->dram_recv_stride;
+    st.desc.dram_layer_blocks = src->dram_layer_blocks;
+    st.desc.recv_l1_base = src->recv_l1_base;
+    st.desc.recv_sent_l1_addr = src->recv_sent_l1_addr;
+    st.desc.block_bytes = src->block_bytes;
+    st.desc.window_blocks = src->window_blocks;
+    st.desc.total_blocks = src->total_blocks;
+    st.desc.num_receivers = src->num_receivers;
+    st.desc.max_coalesce = src->max_coalesce;
+    st.ring_end = st.desc.recv_l1_base + st.desc.window_blocks * st.desc.block_bytes;
+    st.dram_layer_bytes = st.desc.dram_layer_blocks * st.desc.block_bytes;
+    st.ack_base = l1::stream_ack_addr(slot, 0);
+    st.window_mask = st.desc.window_blocks - 1u;
+    st.layer_mask = st.desc.dram_layer_blocks ? (st.desc.dram_layer_blocks - 1u) : 0u;
+    st.target_seq = init_seq + st.desc.total_blocks;
+    const uint32_t init_ring_addr = st.desc.recv_l1_base + (init_seq & st.window_mask) * st.desc.block_bytes;
+    for (uint32_t r = 0; r < st.desc.num_receivers; ++r) {
+        st.desc.recv_noc_xy[r] = src->recv_noc_xy[r];
+        st.issued[r] = init_seq;
+        const uint32_t dstart = r * st.desc.dram_recv_stride;
+        st.dram_off[r] = dstart;
+        st.dram_end[r] = dstart + st.dram_layer_bytes;
+        st.ring_addr[r] = init_ring_addr;
+    }
+    uint32_t mc = st.desc.max_coalesce ? uint32_t(st.desc.max_coalesce) : (abi::CHUNK_SIZE / st.desc.block_bytes);
+    if (mc == 0u) {
+        mc = 1u;
+    }
+    st.max_coalesce = mc;
+    st.next_r = 0;
+    st.done_recv = 0;
+    st.all_issued = false;
+    if constexpr (kProfileStream) {
+        g_prof = {};
+        g_prof.t_start = rdcyc();
+        g_prof.active = 1;
+    }
+}
+
 // True once the client's cursor holds a command with bytes left to emit. Loads the client's next queue command or
 // batch entry into the cursor, and keeps its batch window pulled ahead.
 FORCE_INLINE bool carve_ready(uint32_t slot) {
@@ -186,15 +280,44 @@ FORCE_INLINE bool carve_ready(uint32_t slot) {
         carve.cmd =
             read_command(command_block->slots[slot].command_queue[client.accepted & (abi::CLIENT_QUEUE_CAPACITY - 1)]);
         carve.off = 0;
-        if (abi::command_kind(carve.cmd) != abi::CMD_BATCH) {
+        const abi::CommandKind kind = abi::command_kind(carve.cmd);
+        if (kind == abi::CMD_STREAM) {
+            load_stream_desc(
+                streams[slot],
+                slot,
+                static_cast<uint32_t>(carve.cmd.src_addr),
+                static_cast<uint32_t>(carve.cmd.dst_addr));
+            carve.state = CARVE_STREAM_NEXT;
+        } else if (kind != abi::CMD_BATCH) {
             carve.state = CARVE_SINGLE;
             return true;
+        } else {
+            carve.batch_list = abi::NocEndpoint{carve.cmd.src_addr, carve.cmd.src_noc_xy_addr};
+            carve.batch_count = carve.cmd.size / sizeof(abi::KernelCommand);
+            carve.batch_next = 0;
+            carve.halves_landed = 0;
+            carve.state = CARVE_BATCH_NEXT;
         }
-        carve.batch_list = abi::NocEndpoint{carve.cmd.src_addr, carve.cmd.src_noc_xy_addr};
-        carve.batch_count = carve.cmd.size / sizeof(abi::KernelCommand);
-        carve.batch_next = 0;
-        carve.halves_landed = 0;
-        carve.state = CARVE_BATCH_NEXT;
+    }
+    if (carve.state == CARVE_STREAM_NEXT) {
+        StreamState& st = streams[slot];
+        const uint32_t nrecv = st.desc.num_receivers;
+        const uint32_t window = st.desc.window_blocks;
+        const uint32_t total = st.target_seq;
+        const uint32_t ack_base = st.ack_base;
+        uint32_t r = st.next_r;
+        for (uint32_t tries = 0; tries < nrecv; ++tries) {
+            const uint32_t iss = st.issued[r];
+            if (iss < total) {
+                const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << 4));
+                if (iss - acked < window) {
+                    st.next_r = static_cast<uint8_t>(r);
+                    return true;
+                }
+            }
+            r = (r + 1u == nrecv) ? 0u : (r + 1u);
+        }
+        return false;
     }
     if (carve.state != CARVE_BATCH_NEXT) {
         return true;
@@ -213,16 +336,19 @@ FORCE_INLINE bool carve_ready(uint32_t slot) {
     return true;
 }
 
-// Round-robin over the attached clients: the first from next_slot whose cursor has bytes to emit. Turns average
+// Round-robin over the active clients: the first from next_slot whose cursor has bytes to emit. Turns average
 // CHUNK_SIZE bytes (see turn_bytes), so clients share the seat equally by bytes.
 FORCE_INLINE bool pick_client(uint32_t& slot) {
     const uint32_t start = next_slot;
-    const uint32_t mask = attached_mask;
+    const uint32_t mask = active_mask;
     uint32_t pending = (mask >> start | mask << (abi::MAX_CLIENTS - start)) & ALL_SLOTS_MASK;
     for (; pending != 0; pending &= pending - 1) {
         slot = (start + __builtin_ctz(pending)) & (abi::MAX_CLIENTS - 1);
         if (carve_ready(slot)) {
             return true;
+        }
+        if (clients[slot].carve.state == CARVE_IDLE) {
+            active_mask &= ~(1u << slot);
         }
     }
     return false;
@@ -246,7 +372,7 @@ FORCE_INLINE void start_transaction(
     const BounceArena::Allocation& extent,
     DmaInFlight& dma) {
     const CarveCursor& carve = clients[slot].carve;
-    t.src = abi::NocEndpoint{carve.cmd.src_addr, carve.cmd.src_noc_xy_addr}.at_offset(carve.off);
+    const abi::NocEndpoint src = abi::NocEndpoint{carve.cmd.src_addr, carve.cmd.src_noc_xy_addr}.at_offset(carve.off);
     t.dst = abi::NocEndpoint{carve.cmd.dst_addr, carve.cmd.dst_noc_xy_addr}.at_offset(carve.off);
     t.l1_addr = extent.addr;
     t.payload_bytes = payload_bytes;
@@ -256,14 +382,22 @@ FORCE_INLINE void start_transaction(
     t.last_of_cmd = carve.off + payload_bytes == carve.cmd.size &&
                     (carve.state == CARVE_SINGLE || carve.batch_next == carve.batch_count);
     t.client_slot = static_cast<uint8_t>(slot);
+    t.stream_recv = 0xFFu;
+    t.stream_blocks = 0u;
     const bool local = abi::command_kind(carve.cmd) == abi::CMD_LOCAL;
-    t.dma_read_pending = local || dma_readable(t.src, payload_bytes);
+    t.dma_read_pending = local || dma_readable(src, payload_bytes);
+    t.noc_read_pending = !t.dma_read_pending;
     t.dma_write = local;
     if (t.dma_read_pending) {
-        experimental::dma_async_read(dma_read_stream, t.src.local_addr, t.l1_addr, payload_bytes);
+        if (dma.reads < 4) {
+            experimental::dma_async_read<false>(dma_read_stream, src.local_addr, t.l1_addr, payload_bytes);
+        } else {
+            experimental::dma_async_read<true>(dma_read_stream, src.local_addr, t.l1_addr, payload_bytes);
+        }
+        dma.read_started = true;
         ++dma.reads;
     } else {
-        noc_async_read_with_trid(t.l1_addr, t.src, payload_bytes, trid);
+        noc_async_read_with_trid(t.l1_addr, src, payload_bytes, trid);
     }
 }
 
@@ -284,11 +418,167 @@ FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bo
         const uint32_t slot = turn_slot;
         Client& client = clients[slot];
         CarveCursor& carve = client.carve;
-        const bool shared = (attached_mask & ~(1u << slot)) != 0;
+        const bool shared = (active_mask & ~(1u << slot)) != 0;
         uint32_t turn = turn_bytes;
+        if (carve.state == CARVE_STREAM_NEXT) {
+            StreamState& st = streams[slot];
+            const uint32_t nrecv = st.desc.num_receivers;
+            const uint32_t window = st.desc.window_blocks;
+            const uint32_t total = st.target_seq;
+            const uint32_t blk_bytes = st.desc.block_bytes;
+            const uint32_t ack_base = st.ack_base;
+            const uint32_t max_coal = st.max_coalesce;
+            uint32_t r = st.next_r;
+            while (!txn_ring.full()) {
+                if (dma.reads >= 4) {
+                    turn_bytes = turn;
+                    return;
+                }
+                if (max_coal == 1u && !bounce_arena.can_fit(blk_bytes)) {
+                    if constexpr (kProfileStream) {
+                        if (g_prof.active) ++g_prof.blk_arena;
+                    }
+                    turn_bytes = turn;
+                    return;
+                }
+                uint32_t tc0 = 0;
+                if constexpr (kProfileStream) { if (g_prof.active) tc0 = rdcyc(); }
+                bool found = false;
+                uint32_t run = 1u;
+                uint32_t bytes = blk_bytes;
+                for (uint32_t tries = 0; tries < nrecv; ++tries) {
+                    const uint32_t iss = st.issued[r];
+                    if (iss < total) {
+                        const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << 4));
+                        const uint32_t in_ring = iss - acked;
+                        if (in_ring < window) {
+                            if (max_coal > 1u) {
+                                run = window - in_ring;
+                                const uint32_t rem = total - iss;
+                                if (rem < run) run = rem;
+                                const uint32_t rpos = iss & st.window_mask;
+                                const uint32_t cring = window - rpos;
+                                if (cring < run) run = cring;
+                                if (st.desc.dram_layer_blocks != 0u) {
+                                    const uint32_t dpos = iss & st.layer_mask;
+                                    const uint32_t clayer = st.desc.dram_layer_blocks - dpos;
+                                    if (clayer < run) run = clayer;
+                                }
+                                if (max_coal < run) run = max_coal;
+                                if (run == 1u) {
+                                    bytes = blk_bytes;
+                                } else if (run == 2u) {
+                                    bytes = blk_bytes << 1;
+                                } else if (run == 3u) {
+                                    bytes = (blk_bytes << 1) + blk_bytes;
+                                } else if (run == 4u) {
+                                    bytes = blk_bytes << 2;
+                                } else if (run == 5u) {
+                                    bytes = (blk_bytes << 2) + blk_bytes;
+                                } else {
+                                    bytes = run * blk_bytes;
+                                }
+                            }
+                            found = true;
+                            break;
+                        }
+                    }
+                    r = (r + 1u == nrecv) ? 0u : (r + 1u);
+                }
+                if constexpr (kProfileStream) { if (g_prof.active) g_prof.c_carve += rdcyc() - tc0; }
+                if (!found) {
+                    turn_bytes = shared ? abi::CHUNK_SIZE : 0u;
+                    if (!shared) {
+                        return;
+                    }
+                    break;
+                }
+                if (shared && turn > 0 && bytes > abi::CHUNK_SIZE - turn) {
+                    turn_bytes = abi::CHUNK_SIZE;
+                    break;
+                }
+                BounceArena::Allocation extent;
+                if (!bounce_arena.try_alloc(bytes, extent)) {
+                    if constexpr (kProfileStream) {
+                        if (g_prof.active) ++g_prof.blk_arena;
+                    }
+                    turn_bytes = turn;
+                    return;
+                }
+                const uint32_t trid = txn_ring.claim_trid();
+                Transaction& t = transactions[trid];
+                const uint64_t src_addr = st.desc.dram_src_base + st.dram_off[r];
+                const uint32_t dst_addr = st.ring_addr[r];
+                const uint16_t recv_xy = st.desc.recv_noc_xy[r];
+                const uint8_t cur_r = static_cast<uint8_t>(r);
+
+                uint32_t raddr = dst_addr + bytes;
+                if (raddr == st.ring_end) raddr = st.desc.recv_l1_base;
+                st.ring_addr[r] = raddr;
+                uint32_t doff = st.dram_off[r] + bytes;
+                if (st.dram_layer_bytes != 0u && doff == st.dram_end[r]) doff -= st.dram_layer_bytes;
+                st.dram_off[r] = doff;
+
+                const uint32_t new_iss = st.issued[r] + run;
+                st.issued[r] = new_iss;
+                bool last = false;
+                if (new_iss == total) {
+                    ++st.done_recv;
+                    if (st.done_recv == nrecv) {
+                        st.all_issued = true;
+                        last = true;
+                        carve.state = CARVE_IDLE;
+                        ++client.accepted;
+                    }
+                }
+                r = (r + 1u == nrecv) ? 0u : (r + 1u);
+                st.next_r = static_cast<uint8_t>(r);
+
+                t.dst.local_addr = dst_addr;
+                t.dst.noc_xy_addr = recv_xy;
+                t.l1_addr = extent.addr;
+                t.payload_bytes = bytes;
+                t.alloc_bytes = extent.alloc_bytes;
+                t.last_of_cmd = last;
+                t.client_slot = static_cast<uint8_t>(slot);
+                t.dma_read_pending = true;
+                t.noc_read_pending = false;
+                t.dma_write = false;
+                t.stream_recv = cur_r;
+                t.stream_blocks = static_cast<uint16_t>(run);
+                t.stream_sent_l1_addr = st.desc.recv_sent_l1_addr;
+
+                uint32_t td0 = 0;
+                if constexpr (kProfileStream) { if (g_prof.active) td0 = rdcyc(); }
+                experimental::dma_async_read<false>(dma_read_stream, src_addr, extent.addr, bytes);
+                if constexpr (kProfileStream) { if (g_prof.active) g_prof.c_dma_issue += rdcyc() - td0; }
+                dma.read_started = true;
+                ++dma.reads;
+                ++client.inflight;
+                turn += bytes;
+                if (last) {
+                    turn_bytes = abi::CHUNK_SIZE;
+                    return;
+                }
+                if (shared && turn >= abi::CHUNK_SIZE) {
+                    turn_bytes = turn;
+                    break;
+                }
+            }
+            if (!shared) {
+                turn_bytes = 0;
+                return;
+            }
+            continue;
+        }
         bool ready;
         while ((ready = carve_ready(slot))) {
             const uint32_t remaining = carve.cmd.size - carve.off;
+            // Don't fragment a <= CHUNK_SIZE command across a turn boundary: yield the turn and emit it whole.
+            if (shared && turn > 0 && remaining <= abi::CHUNK_SIZE && remaining > abi::CHUNK_SIZE - turn) {
+                turn = abi::CHUNK_SIZE;
+                break;
+            }
             const uint32_t limit = shared ? (abi::CHUNK_SIZE - turn) & ~(DRAM_ALIGNMENT - 1) : abi::CHUNK_SIZE;
             if (limit == 0) {
                 turn = abi::CHUNK_SIZE;
@@ -297,6 +587,9 @@ FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bo
             const uint32_t payload_bytes = remaining > limit ? limit : remaining;
             BounceArena::Allocation extent;
             if (!bounce_arena.try_alloc(payload_bytes, extent)) {
+                if constexpr (kProfileStream) {
+                    if (g_prof.active) ++g_prof.blk_arena;
+                }
                 turn_bytes = turn;
                 return;
             }
@@ -307,7 +600,11 @@ FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bo
             turn += payload_bytes;
             carve.off += payload_bytes;
             if (carve.off == carve.cmd.size) {
-                carve.state = t.last_of_cmd ? CARVE_IDLE : CARVE_BATCH_NEXT;
+                if (t.last_of_cmd) {
+                    carve.state = CARVE_IDLE;
+                } else {
+                    carve.state = CARVE_BATCH_NEXT;
+                }
             }
             if (t.last_of_cmd) {
                 ++client.accepted;
@@ -329,12 +626,27 @@ FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bo
 // slot whose done_count changed.
 FORCE_INLINE uint32_t retire_transactions(TransactionRing& txn_ring, BounceArena& bounce_arena, DmaInFlight& dma) {
     uint32_t done_changed = 0;
+    bool posted_read = false;
+    uint32_t hw_posted_sent = 0;
     while (txn_ring.has_writing()) {
         const uint32_t trid = txn_ring.oldest_writing_trid();
-        if (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, trid)) {
+        const Transaction& t = transactions[trid];
+        uint32_t tr0 = 0;
+        if constexpr (kProfileStream) { if (g_prof.active) tr0 = rdcyc(); }
+        bool flushed;
+        if (t.stream_recv != 0xFFu) {
+            if (!posted_read) {
+                hw_posted_sent = NOC_STATUS_READ_REG(noc_index, NIU_MST_POSTED_WR_REQ_SENT);
+                posted_read = true;
+            }
+            flushed = static_cast<int32_t>(hw_posted_sent - t.posted_sent_target) >= 0;
+        } else {
+            flushed = ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, trid);
+        }
+        if constexpr (kProfileStream) { if (g_prof.active) g_prof.c_ret_poll += rdcyc() - tr0; }
+        if (!flushed) {
             break;
         }
-        const Transaction& t = transactions[trid];
         // A DMA stream completes in order, so the oldest of its requests is done
         // once fewer than all of them are outstanding.
         if (t.dma_write) {
@@ -347,8 +659,21 @@ FORCE_INLINE uint32_t retire_transactions(TransactionRing& txn_ring, BounceArena
         Client& client = clients[t.client_slot];
         --client.inflight;
         if (t.last_of_cmd) {
+            if (t.stream_recv != 0xFFu) {
+                // Ensure all non-posted SENT atomics (ordered behind posted writes on the same VC) have acked.
+                while (!ncrisc_noc_nonposted_atomics_flushed(noc_index));
+            }
             ++client.completed;
             done_changed |= 1u << t.client_slot;
+            if constexpr (kProfileStream) {
+                if (g_prof.active && t.stream_recv != 0xFFu) {
+                    g_prof.total_cyc = rdcyc() - g_prof.t_start;
+                    g_prof.active = 0;
+                    volatile uint32_t* dst = reinterpret_cast<volatile uint32_t*>(l1::PROF_BLOCK_ADDR);
+                    const uint32_t* src = reinterpret_cast<const uint32_t*>(&g_prof);
+                    for (uint32_t i = 0; i < 16; ++i) dst[i] = src[i];
+                }
+            }
         }
         txn_ring.retire();
     }
@@ -360,11 +685,24 @@ FORCE_INLINE uint32_t retire_transactions(TransactionRing& txn_ring, BounceArena
 // done_count implies visible data. A detaching client's NoC writes are dropped: its host memory may already be
 // unpinned.
 FORCE_INLINE void issue_writes(TransactionRing& txn_ring, DmaInFlight& dma, uint32_t done_changed) {
+    uint32_t hw_dma_reads = ~0u;
     while (txn_ring.has_reading()) {
         const uint32_t trid = txn_ring.oldest_reading_trid();
         Transaction& t = transactions[trid];
         if (t.dma_read_pending) {
-            if (experimental::dma_get_reads_outstanding(dma_read_stream) >= dma.reads) {
+            if (hw_dma_reads == ~0u) {
+                uint32_t tp0 = 0;
+                if constexpr (kProfileStream) { if (g_prof.active) tp0 = rdcyc(); }
+                if (dma.read_started) {
+                    (void)READ_TX_STREAM_REG(dma_read_stream, TX_REG_STREAM_TRANSFER_ATTRIBUTES_REG_OFFSET);
+                    dma.read_started = false;
+                }
+                DmaTxqStatus_u st;
+                st.val = READ_TX_STREAM_REG(dma_read_stream, TX_REG_STREAM_STATUS_REG_OFFSET);
+                hw_dma_reads = st.f.num_reads_outstanding;
+                if constexpr (kProfileStream) { if (g_prof.active) g_prof.c_dma_poll += rdcyc() - tp0; }
+            }
+            if (hw_dma_reads >= dma.reads) {
                 break;
             }
             --dma.reads;
@@ -372,8 +710,11 @@ FORCE_INLINE void issue_writes(TransactionRing& txn_ring, DmaInFlight& dma, uint
         }
         // Once its first write packet is out, the TRID counts the write, not the
         // read.
-        if (txn_ring.write_issued_bytes() == 0 && !ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid)) {
-            break;
+        if (t.noc_read_pending) {
+            if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid)) {
+                break;
+            }
+            t.noc_read_pending = false;
         }
         if (t.dma_write) {
             experimental::dma_async_write<false>(dma_write_stream, t.l1_addr, t.dst.local_addr, t.payload_bytes);
@@ -382,6 +723,54 @@ FORCE_INLINE void issue_writes(TransactionRing& txn_ring, DmaInFlight& dma, uint
             continue;
         }
         if (txn_ring.write_issued_bytes() == 0 && clients[t.client_slot].state == SLOT_DETACHING) {
+            t.stream_recv = 0xFFu;
+            txn_ring.mark_write_issued();
+            continue;
+        }
+        uint32_t tw0 = 0;
+        if constexpr (kProfileStream) { if (g_prof.active) tw0 = rdcyc(); }
+        if (t.stream_recv != 0xFFu) {
+            if (txn_ring.write_issued_bytes() == 0 && t.payload_bytes <= NOC_MAX_BURST_SIZE) {
+                const uint32_t n = noc_try_posted_write_packet(t.l1_addr, t.dst, t.payload_bytes);
+                if constexpr (kProfileStream) { if (g_prof.active) g_prof.c_noc_wr += rdcyc() - tw0; }
+                if (n == 0) {
+                    break;
+                }
+                t.posted_sent_target = noc_posted_writes_num_issued[noc_index];
+                noc_inc_sent_credit(
+                    static_cast<uint16_t>(t.dst.noc_xy_addr),
+                    t.stream_sent_l1_addr,
+                    t.stream_blocks);
+                txn_ring.mark_write_issued();
+                continue;
+            }
+            while (txn_ring.write_issued_bytes() < t.payload_bytes) {
+                const uint32_t done = txn_ring.write_issued_bytes();
+                const uint32_t n =
+                    noc_try_posted_write_packet(t.l1_addr + done, t.dst.at_offset(done), t.payload_bytes - done);
+                if (n == 0) {
+                    break;
+                }
+                txn_ring.add_write_issued_bytes(n);
+            }
+            if constexpr (kProfileStream) { if (g_prof.active) g_prof.c_noc_wr += rdcyc() - tw0; }
+            if (txn_ring.write_issued_bytes() < t.payload_bytes) {
+                break;
+            }
+            t.posted_sent_target = noc_posted_writes_num_issued[noc_index];
+            noc_inc_sent_credit(
+                static_cast<uint16_t>(t.dst.noc_xy_addr),
+                t.stream_sent_l1_addr,
+                t.stream_blocks);
+            txn_ring.mark_write_issued();
+            continue;
+        }
+        if (txn_ring.write_issued_bytes() == 0 && t.payload_bytes <= NOC_MAX_BURST_SIZE) {
+            const uint32_t n = noc_try_write_packet_with_trid(t.l1_addr, t.dst, t.payload_bytes, trid);
+            if constexpr (kProfileStream) { if (g_prof.active) g_prof.c_noc_wr += rdcyc() - tw0; }
+            if (n == 0) {
+                break;
+            }
             txn_ring.mark_write_issued();
             continue;
         }
@@ -394,6 +783,7 @@ FORCE_INLINE void issue_writes(TransactionRing& txn_ring, DmaInFlight& dma, uint
             }
             txn_ring.add_write_issued_bytes(n);
         }
+        if constexpr (kProfileStream) { if (g_prof.active) g_prof.c_noc_wr += rdcyc() - tw0; }
         if (txn_ring.write_issued_bytes() < t.payload_bytes) {
             break;
         }
@@ -427,6 +817,7 @@ bool try_attach(uint32_t s) {
     client.control_page.noc_xy_addr = slot.control_page.noc_xy_addr;
     client.state = SLOT_ATTACHED;
     attached_mask |= 1u << s;
+    active_mask |= 1u << s;
     slot.ack = request;
     return true;
 }
@@ -448,6 +839,7 @@ bool scan_slots() {
         if (client.state == SLOT_ATTACHED && slot.exit_mailbox == abi::slot_word(abi::SLOT_DETACH, client.gen)) {
             client.state = SLOT_DETACHING;
             attached_mask &= ~(1u << s);
+            active_mask &= ~(1u << s);
             if (s == turn_slot) {
                 turn_bytes = abi::CHUNK_SIZE;
             }
@@ -515,6 +907,32 @@ int main() {
     for (uint32_t spins = 0;; ++spins) {
         if ((spins & (abi::SLOT_SCAN_TICK_INTERVAL - 1)) == 0 && !scan_slots()) {
             break;
+        }
+        if (active_mask == 0 || (spins & 15) == 0) {
+            uint32_t idle = attached_mask & ~active_mask;
+            for (; idle != 0; idle &= idle - 1) {
+                const uint32_t s = __builtin_ctz(idle);
+                if (clients[s].carve.state != CARVE_IDLE ||
+                    command_block->slots[s].doorbell != clients[s].accepted) {
+                    active_mask |= 1u << s;
+                }
+            }
+        }
+        if constexpr (kProfileStream) {
+            if (g_prof.active) {
+                ++g_prof.passes;
+                const uint32_t t0 = rdcyc();
+                const uint32_t done_changed = retire_transactions(txn_ring, bounce_arena, dma);
+                const uint32_t t1 = rdcyc();
+                accept_transactions(txn_ring, bounce_arena, dma);
+                const uint32_t t2 = rdcyc();
+                issue_writes(txn_ring, dma, done_changed);
+                const uint32_t t3 = rdcyc();
+                g_prof.c_retire += t1 - t0;
+                g_prof.c_accept += t2 - t1;
+                g_prof.c_issue += t3 - t2;
+                continue;
+            }
         }
         const uint32_t done_changed = retire_transactions(txn_ring, bounce_arena, dma);
         accept_transactions(txn_ring, bounce_arena, dma);

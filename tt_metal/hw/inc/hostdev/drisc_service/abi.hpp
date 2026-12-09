@@ -60,7 +60,25 @@ enum CommandKind : uint16_t {
     CMD_SINGLE = 0,
     CMD_BATCH = 1,
     CMD_LOCAL = 2,
+    CMD_STREAM = 3,
 };
+
+// Credit-paced GDDR -> Tensix streaming descriptor (Path B: shares the 96 KB BounceArena & 24 KB fairness).
+inline constexpr uint32_t STREAM_MAX_RECV = 8;
+struct StreamDesc {
+    uint64_t dram_src_base;                  // bank-local GDDR base offset
+    uint32_t dram_recv_stride;               // byte stride between receiver slabs (0 = shared)
+    uint32_t dram_layer_blocks;              // blocks before DRAM offset wraps (power of 2; 0 = linear)
+    uint32_t recv_l1_base;                   // receiver L1 ring base
+    uint32_t recv_sent_l1_addr;              // receiver L1 address of SENT credit word
+    uint32_t block_bytes;                    // bytes per block
+    uint32_t window_blocks;                  // receiver ring depth in blocks (power of 2)
+    uint32_t total_blocks;                   // total blocks to deliver per receiver
+    uint16_t num_receivers;                  // 1..STREAM_MAX_RECV
+    uint16_t max_coalesce;                   // max contiguous blocks per transaction (0 = auto)
+    uint16_t recv_noc_xy[STREAM_MAX_RECV];   // (y << 6) | x on seat's NoC
+};
+static_assert(sizeof(StreamDesc) == 56);
 inline constexpr uint32_t NOC_COORD_BITS = 6;
 inline constexpr uint32_t CMD_KIND_SHIFT = 2 * NOC_COORD_BITS;
 constexpr uint32_t noc_xy(uint32_t x, uint32_t y) { return (y << NOC_COORD_BITS) | x; }
