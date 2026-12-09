@@ -12,3 +12,16 @@ head10.1	job	348
 head10.1	end	348	failed	7
 head10.2	pending
 head10.2	job	352
+optestb.1	pending
+optestb.1	refused
+optestb.1	pending
+optestb.1	refused
+optestb.1	pending
+optestb.1	job	365
+optestb.1	end	365	completed	0
+headf.1	pending
+headf.1	refused
+headf.1	pending
+headf.1	refused
+headf.1	pending
+headf.1	refused

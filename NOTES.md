@@ -228,3 +228,18 @@ State at the start of this run: chain1561 was running on land head b4574fcadc8b 
 4. rc 4: `ttp push --result $(cat /home/smarton/fasth3/data/t1561/land1561.marker)`; fix what the check names (a test
    sulphur fixed at a tip holding 908f02e36f72: rebase and rerun, no fix in this commit).
 5. rc 5 or 6: finish the notes by hand (land1561.sh's texts).
+
+## Run 6036 (12-09, about 01:06-01:20 EST): the lanes update read, nothing moved
+
+- Update (coordinator, 22:00 PST 12-08): lane markers are yyz2-d26u08 /home/smarton/fasth3-d26u08/READY (preferred),
+  yyz2-c21u08 /mnt/raid/smarton/fasth3-c21u08/READY, yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/READY. Read at
+  01:12 EST: all three folders have their DONE-* files and no READY, so no lane is usable and nothing moved.
+  A byte check against blx04 clips counts on a lane only if the lane's proof clip matched blx04's bytes; the three
+  jobs left are all such checks, so they stay on blx04 in turn unless a READY lane has that match.
+- Op test PASSED on blx04: job 365 (optestb.1) on land head dda3df31bb44, log
+  /var/log/tt-device-broker/2026-12-09_055530_365.log: `1 passed in 24.38s`, extra-core rows 10752-14208 PCC 0.99974,
+  rows 24960-28416 PCC 0.99974.
+- chain1561 (run 6019, pid 1234914) and land1561.sh (run 6019, pid 1392974) still run. headf.1 was refused 3 times
+  (a live stream held blx04, then another FastH3 job in the broker); it retries every 5 min. Nothing of this task is
+  in blx04's broker between tries.
+- Next step unchanged: 'Exact next step' of run 6019 above.
