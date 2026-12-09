@@ -12,12 +12,24 @@ chips and chunks. The chunk's cache slot and start position are device scalars (
 the cache write and the ring SDPA read on device, so one captured trace replays every chunk of every slot. With the
 bounded cache the local layers keep only two chunks in circular slabs, which the ring SDPA reads through the host's
 slot and start, so that cache runs eager.
+
+The input arrives TP-sharded on hidden. Its TP all-gather runs inside the QKV matmul
+(``all_gather_minimal_matmul_async``, as DeepSeek V3's dense FFN gathers into gate|up), so the matmul starts on the
+local shard while the peers' shards arrive. Its gather buffer and semaphores are shared per mesh and built at
+construction, before any trace capture.
 """
 
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.kda.kda import tp_gather_resources
 from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata
+from models.demos.deepseek_v3_d_p.tt.tt_ffn import (
+    FUSED_GATE_UP_K_BLOCKS,
+    FUSED_GATE_UP_M_BLOCK,
+    FUSED_GATE_UP_MAX_N_BLOCK,
+    FUSED_GATE_UP_MUX_BUFFERS,
+)
 from models.demos.gpt_oss_d_p.tt.attention.dense_sp import dense_sp_attention
 from models.demos.gpt_oss_d_p.tt.attention.kv_cache import GptOssKVCache
 from models.demos.gpt_oss_d_p.tt.attention.operations import apply_rope, concat_heads, split_qkv_heads_prefill
@@ -33,7 +45,9 @@ def _norm_weight(weight: torch.Tensor) -> torch.Tensor:
 
 
 class ErgoAttention:
-    def __init__(self, mesh_device, config, state_dict, layer_idx, ccl_manager, mesh_config, cache_path):
+    def __init__(
+        self, mesh_device, config, state_dict, layer_idx, ccl_manager, mesh_config, seq_len_per_chip, cache_path
+    ):
         self.mesh_device = mesh_device
         self.config = config
         self.layer_idx = layer_idx
@@ -111,6 +125,33 @@ class ErgoAttention:
             packer_l1_acc=True,
         )
         self.wo_compute = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi2)
+        # The gather's fabric muxes take the last column.
+        qkv_grid = ttnn.CoreCoord(grid.x - 1, grid.y)
+        local_k_tiles = config.hidden_size // tp // ttnn.TILE_SIZE
+        core_n_tiles = -(-self.wqkv.shape[-1] // ttnn.TILE_SIZE // qkv_grid.x)
+        n_block = next(b for b in range(min(core_n_tiles, FUSED_GATE_UP_MAX_N_BLOCK), 0, -1) if core_n_tiles % b == 0)
+        links = max(1, min(ccl_manager.num_links, qkv_grid.y // 2))
+        self.qkv_gather = dict(
+            tp_gather_resources(mesh_device, seq_len_per_chip, config.hidden_size),
+            config=ttnn.MinimalMatmulConfig(
+                M_block_size=min(FUSED_GATE_UP_M_BLOCK, -(-seq_len_per_chip // ttnn.TILE_SIZE // qkv_grid.y)),
+                K_block_size=next(b for b in FUSED_GATE_UP_K_BLOCKS if local_k_tiles % b == 0),
+                N_block_size=n_block,
+                subblock_h=1,
+                subblock_w=next(w for w in (4, 3, 2, 1) if n_block % w == 0),
+                compute_with_storage_grid_size=qkv_grid,
+            ),
+            compute_kernel_config=self.qkv_compute,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            dtype=ttnn.bfloat16,
+            topology=ccl_manager.topology,
+            cluster_axis=mesh_config.tp_axis,
+            num_links=links,
+            num_workers_per_link=-(-qkv_grid.y // links),
+            num_buffers_per_channel=FUSED_GATE_UP_MUX_BUFFERS,
+            force_transpose=False,
+            use_mcast=True,
+        )
 
     def __call__(
         self,
@@ -122,11 +163,13 @@ class ErgoAttention:
         cache_layer: int,
         slot_start: tuple[int, int],
     ) -> ttnn.Tensor:
-        """One SP chunk ``x`` [1, 1, chunk/SP, hidden] -> attention output, reduce-scattered over TP."""
+        """One TP-sharded SP chunk ``x`` [1, 1, chunk/SP, hidden/TP] -> attention output, reduce-scattered over TP."""
         seq_local = x.shape[-2]
         sp = self.mesh_config.sp
         axis = self.mesh_config.sp_axis
-        xqkv = ttnn.linear(x, self.wqkv, dtype=ttnn.bfloat16, compute_kernel_config=self.qkv_compute)
+        xqkv = ttnn.experimental.all_gather_minimal_matmul_async(
+            input_tensor=x, weight_tensor=self.wqkv, **self.qkv_gather
+        )[0]
         q, k, v = split_qkv_heads_prefill(xqkv, self.local_heads, 1)
         xqkv.deallocate(True)
         q_normed = ttnn.rms_norm(

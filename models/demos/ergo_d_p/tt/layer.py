@@ -7,7 +7,8 @@ HF computes ``s * (post_norm(branch) ) + c * residual`` with ``s = sigmoid(w)`` 
 ``c = sqrt(1 + s) * exp(-softplus(w) / 2)`` (so ``s^2 + c^2 = 1``) per hidden channel. Here ``s`` is folded
 into the post-norm gamma once at load, so each gate is one RMSNorm, one channel multiply and one add. The
 residual stream stays bf16 on device (HF keeps it fp32) and TP-sharded on hidden: the norms and gates run on each
-chip's hidden slice, and only the normed inputs of attention and the FFN are all-gathered to the full hidden.
+chip's hidden slice, and only the normed inputs of attention and the FFN are all-gathered to the full hidden
+(attention's inside its QKV matmul).
 """
 
 import torch
@@ -85,6 +86,7 @@ class ErgoDecoderLayer:
             layer_idx,
             ccl_manager,
             mesh_config,
+            seq_len_per_chip,
             get_cache_file_name(cache_path, "attn"),
         )
         if config.is_dense(layer_idx):
@@ -121,7 +123,7 @@ class ErgoDecoderLayer:
         )
 
     def _gathered_norm(self, x, weight):
-        """The norm of ``x`` with its full hidden on every chip: the input of attention and of the FFN."""
+        """The norm of ``x`` with its full hidden on every chip: the input of the FFN."""
         normed = self._norm(x, weight, gate=False)
         full = self.mesh_config.allgather(normed, self.ccl, axis=self.mesh_config.tp_axis, dim=3)
         normed.deallocate(True)
@@ -146,7 +148,7 @@ class ErgoDecoderLayer:
         slot_start: tuple[int, int],
     ) -> ttnn.Tensor:
         """One SP chunk of the TP-sharded residual stream [1, 1, chunk/SP, hidden/TP] -> the layer output."""
-        h = self._gathered_norm(x, self.attention_norm)
+        h = self._norm(x, self.attention_norm, gate=False)
         attn = self.attention(h, rope_mats, transformation_mat, kv_cache, metadata, cache_layer, slot_start)
         h.deallocate(True)
         x_attn = self._gate(attn, self.post_attention_norm, self.attention_residual, x)

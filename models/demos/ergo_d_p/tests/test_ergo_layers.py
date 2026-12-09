@@ -170,7 +170,7 @@ def test_layer_halves(mesh_device, device_params, expert_dtype):
         for start, end in prefill.chunks(n):
             prefill.write_metadata(start, end)
             x = prefill.shard_rows(ref[names[0]], start, tp_sharded=True)
-            h = layer._gathered_norm(x, layer.attention_norm)
+            h = layer._norm(x, layer.attention_norm)
             a = layer.attention(
                 h, prefill.rope, model.transformation_mat, prefill.kv, prefill.metadata, 0, prefill.slot_start
             )
