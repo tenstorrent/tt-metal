@@ -50,19 +50,11 @@ def _make_socket_pair(sender, receiver, num_connections):
     return ttnn.create_socket_pair(sender, receiver, socket_config)
 
 
-def _send_recv_and_compare(sender, receiver, send_socket, recv_socket, shape, dtype, layout, memory_config):
+def _prepare_tensors(sender, receiver, shape, dtype, layout, memory_config):
     torch_input = _random_input(shape, dtype)
     input_tensor = ttnn.from_torch(torch_input, dtype=dtype, layout=layout, device=sender, memory_config=memory_config)
     output_tensor = ttnn.allocate_tensor_on_device(input_tensor.spec, receiver)
-
-    ttnn.experimental.send_direct_async(input_tensor, send_socket)
-    ttnn.experimental.recv_direct_async(output_tensor, recv_socket)
-    ttnn.synchronize_device(sender)
-    ttnn.synchronize_device(receiver)
-
-    torch_output = ttnn.to_torch(output_tensor, mesh_composer=ttnn.ConcatMeshToTensor(receiver, dim=0))
-    assert torch.equal(torch_output.to(torch_input.dtype), torch_input)
-    return input_tensor, output_tensor
+    return torch_input, input_tensor, output_tensor
 
 
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_2D}], indirect=True)
@@ -81,14 +73,17 @@ def test_send_recv_direct_bit_exact(mesh_device, case):
         pytest.skip(f"Needs {num_connections} fabric links between the two chips")
 
     send_socket, recv_socket = _make_socket_pair(sender, receiver, num_connections)
-    args = (sender, receiver, send_socket, recv_socket, shape, dtype, layout, memory_config)
+    # Separate tensors per run, so each cached run gets new input and output addresses.
+    runs = [_prepare_tensors(sender, receiver, shape, dtype, layout, memory_config) for _ in range(3)]
     send_cache_entries = sender.num_program_cache_entries() + 1
     recv_cache_entries = receiver.num_program_cache_entries() + 1
-    # Earlier tensors stay allocated, so each cached run gets new input and output addresses.
-    kept = [_send_recv_and_compare(*args)]
-    assert sender.num_program_cache_entries() == send_cache_entries
-    assert receiver.num_program_cache_entries() == recv_cache_entries
-    for _ in range(2):
-        kept.append(_send_recv_and_compare(*args))
+    for torch_input, input_tensor, output_tensor in runs:
+        ttnn.experimental.send_direct_async(input_tensor, send_socket)
         assert sender.num_program_cache_entries() == send_cache_entries
+        ttnn.experimental.recv_direct_async(output_tensor, recv_socket)
         assert receiver.num_program_cache_entries() == recv_cache_entries
+        ttnn.synchronize_device(sender)
+        ttnn.synchronize_device(receiver)
+
+        torch_output = ttnn.to_torch(output_tensor, mesh_composer=ttnn.ConcatMeshToTensor(receiver, dim=0))
+        assert torch.equal(torch_output.to(torch_input.dtype), torch_input)
