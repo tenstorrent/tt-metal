@@ -1,4 +1,10 @@
 #!/bin/bash
+# Slurm login node (no devices): do not build here; build on the reserved node (see scripts/exabox/README.md).
+_XR="$(dirname "$0")/scripts/exabox/xrun"
+if [ -z "${XRUN_BYPASS:-}" ] && [ -x "$_XR" ] && [ "$("$_XR" mode)" = login ]; then
+    exec "$_XR" build "$@"
+fi
+unset _XR
 
 set -eo pipefail
 
