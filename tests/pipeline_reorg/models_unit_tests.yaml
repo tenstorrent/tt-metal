@@ -1325,7 +1325,7 @@
   skus:
     # TODO: move to bh_quietbox_2 with the jobs above.
     bh_p150:
-      timeout: 45
+      timeout: 75  # two sizes, each compiling its own kernels from a cold cache (~60 min estimated from local cold timings)
       tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
   team: models

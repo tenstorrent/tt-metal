@@ -244,34 +244,42 @@ class Conv:
         return self._run(x, key, self.slice_config or self._slices[key], dtype)
 
     def _calibrate(self, x: Act, key, dtype) -> Act:
-        """Pick an explicit DRAM height slicing for a large conv, once per input shape.
+        """Pick an explicit DRAM slicing for a conv, once per input shape.
 
         Left to choose (``slice_config=None``), ttnn searches slice counts 1, 2, 3, ... on every call,
         estimating L1 use for each; for full-resolution convs that search costs 100-400 ms of host time
         per call against a few ms on the device. Here the first count in ``SLICE_CANDIDATES`` that runs
-        (fewer slices run faster) is kept; counts that do not fit in L1 fail before anything is enqueued.
-        Small convs keep ttnn's choice, which is cheap to make for them.
+        (fewer slices run faster) is kept, height slices first; counts that do not fit in L1 fail before
+        anything is enqueued. Small convs keep ttnn's choice, which is cheap to make for them, unless it
+        fails: its L1 estimate is wrong for some odd widths (decoder 4's ConvTranspose2d at 1/16 of a
+        1168-wide frame, 73 columns, clashes with its own circular buffers), and an explicit slicing runs.
         """
         self._slices[key] = None
-        if self.calibrate and x.b * x.h * x.w * max(self.in_channels, self.out_channels) >= CALIBRATE_MIN_ELEMENTS:
-            if self.transpose:
-                out_h = (x.h - 1) * self.stride[0] - 2 * self.padding[0] + self.dilation[0] * (self.kernel[0] - 1) + 1
-            else:
-                out_h = self.out_hw(x.h, x.w)[0]
-            for n in SLICE_CANDIDATES:
-                if n > out_h:
-                    break
-                cfg = ttnn.Op2DSliceConfig(slice_type=ttnn.Op2DDRAMSliceHeight, num_slices=n)
-                # A count that does not fit throws, and the runtime logs each throw as critical before
-                # Python sees it; that expected noise is dropped. If no count works, the fallback below
-                # runs with its output shown, so a real error still surfaces.
-                try:
-                    with _output_dropped_on_error():
-                        out = self._run(x, key, cfg, dtype)
-                except RuntimeError:
-                    continue
-                self._slices[key] = cfg
-                return out
+        large = x.b * x.h * x.w * max(self.in_channels, self.out_channels) >= CALIBRATE_MIN_ELEMENTS
+        if not self.calibrate:
+            return self._run(x, key, None, dtype)
+        if self.transpose:
+            (kh, kw), (sh, sw), (dh, dw) = self.kernel, self.stride, self.dilation
+            out_h = (x.h - 1) * sh - 2 * self.padding[0] + dh * (kh - 1) + 1
+            out_w = (x.w - 1) * sw - 2 * self.padding[1] + dw * (kw - 1) + 1
+        else:
+            out_h, out_w = self.out_hw(x.h, x.w)
+        candidates = [] if large else [None]
+        for slice_type, extent in ((ttnn.Op2DDRAMSliceHeight, out_h), (ttnn.Op2DDRAMSliceWidth, out_w)):
+            candidates += [
+                ttnn.Op2DSliceConfig(slice_type=slice_type, num_slices=n) for n in SLICE_CANDIDATES if n <= extent
+            ]
+        for cfg in candidates:
+            # A slicing that does not fit throws, and the runtime logs each throw as critical before
+            # Python sees it; that expected noise is dropped. If none works, the fallback below runs
+            # with its output shown, so a real error still surfaces.
+            try:
+                with _output_dropped_on_error():
+                    out = self._run(x, key, cfg, dtype)
+            except RuntimeError:
+                continue
+            self._slices[key] = cfg
+            return out
         return self._run(x, key, None, dtype)
 
     def _run(self, x: Act, key, slice_config, dtype) -> Act:

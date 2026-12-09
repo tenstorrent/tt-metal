@@ -19,7 +19,8 @@ measured on: re-encoding moves RAFT's flow PCC by more than its margin. The 1280
 (media/vbench_wan22_t2v_720p_17f.mp4) is the first 17 frames of a Wan2.2 T2V render from the quad-Galaxy
 perf job, re-encoded (CRF 34) to fit the repository's file size limit; only the score comparison uses
 it, and both sides score the same file. The 768x512 I2V clip is the first 29 frames of a QuietBox
-render, cut the same way as the 480p one. VBENCH_TT_TEST_VIDEO replaces both clips with
+render, cut the same way as the 480p one; the 1168x768 one is the first 29 frames of a single-Galaxy
+render, re-encoded (CRF 22) to fit. VBENCH_TT_TEST_VIDEO replaces the clips with
 one (and VBENCH_TT_TEST_PROMPT sets the CLIP score's prompt). The port is validated on Blackhole only.
 """
 
@@ -63,6 +64,7 @@ SCORE_CLIPS = {
     "t2v_480p": (DEFAULT_VIDEO, DEFAULT_PROMPT),
     "t2v_720p": (MEDIA / "vbench_wan22_t2v_720p_17f.mp4", DEFAULT_PROMPT),
     "i2v_768x512": (MEDIA / "vbench_wan22_i2v_768x512_29f.mp4", I2V_PROMPT),
+    "i2v_1168x768": (MEDIA / "vbench_wan22_i2v_1168x768_29f.mp4", I2V_PROMPT),
 }
 
 
