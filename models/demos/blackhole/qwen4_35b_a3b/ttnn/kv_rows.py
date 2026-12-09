@@ -11,6 +11,7 @@ Every ``user * ctx + pos`` of ``qsa_stock.StepInputs`` / ``host_feed.LaneTables`
   ``lane``), never through the table: a parked lane may still own pages (and, with the prefix cache, shared ones).
 * ``active(users)``           REQUEST liveness: True for a lane whose request is decoding (static: always).  The server's idle lanes run rounds at PARK_POS inside the static lane count, with no pages, released pages
   or pages reserved for a request that is not decoding yet: the feeds treat an inactive lane as a dead row (selection = the zero row, KV write = its park row, never ``rows()`` / the lane's own pages).
+* ``idx_tile(users, pos, live)`` IDX: the index-pool tile row of a decode write (static slab tile / paged physical page; idle lane -> scratch page).
 * ``scratch(users, rel)``     MTP draft scratch row, ``rel`` in [ctx - 128, ctx - 2] (``qsa_stock.scratch_row``): static = the top rows of the lane's own region; paged = the lane's own draft page, so no two lanes share one.
 * ``zero``                    the one all-zero KV row that dead lanes select (static: ctx - 1 of lane 0; paged: last row of the zero page, which nothing writes).
 * ``slab_park``               start of the 32-row slab (``mt_start``) a dead row writes (legacy chain only).
@@ -55,6 +56,10 @@ class StaticRows:
 
     def scratch(self, users, rel):
         return self.rows(users, rel)
+
+    def idx_tile(self, users, pos, live):
+        """Tile row of the index slab a decode writer of lane ``users`` writes at ``pos``: ``users * (ctx // 128 + 1) + pos // 128`` (a dead lane writes its own slot)."""
+        return np.asarray(users, dtype=np.int64) * (self.ctx // PAGE + 1) + np.asarray(pos, dtype=np.int64) // PAGE
 
     def block_base(self, users):
         return np.asarray(users, dtype=np.int64) * self.ctx
@@ -125,6 +130,16 @@ class PagedRows:
         out = np.broadcast_to(SCRATCH * PAGE + users, users.shape).copy()  # park: one distinct scratch row per lane
         if live.any():
             out[live] = self.rows(users[live], pos[live])
+        return out
+
+    def idx_tile(self, users, pos, live):
+        """Tile row of the PAGED index pool (IDX) a decode writer writes: the physical page id (KV page id == index page id); an idle / parked / dead lane writes the scratch page."""
+        users, pos, live = np.broadcast_arrays(
+            np.asarray(users, dtype=np.int64), np.asarray(pos, dtype=np.int64), np.asarray(live, dtype=bool)
+        )
+        out = np.full(users.shape, SCRATCH, dtype=np.int64)
+        if live.any():
+            out[live] = self.rows(users[live], pos[live]) // PAGE
         return out
 
     def scratch(self, users, rel):
