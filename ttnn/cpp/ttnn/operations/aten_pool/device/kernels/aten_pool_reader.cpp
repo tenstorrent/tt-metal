@@ -129,10 +129,16 @@ void kernel_main() {
     constexpr auto x_args = TensorAccessorArgs<num_shared_ct_args>();
     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     if constexpr (global_window) {
-        const auto x_acc = TensorAccessor(x_args, get_arg_val<uint32_t>(0), in_page_bytes);
-        const auto out_acc = TensorAccessor(out_args, get_arg_val<uint32_t>(4), out_page_bytes);
+        const auto x_acc = TensorAccessor(x_args, get_common_arg_val<uint32_t>(reader_common::X_ADDR), in_page_bytes);
+        const auto out_acc =
+            TensorAccessor(out_args, get_common_arg_val<uint32_t>(reader_common::OUT_ADDR), out_page_bytes);
         MaybeDeviceZoneScope("GW_reader");
-        load_plane_slots(x_acc, out_acc, get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), get_arg_val<uint32_t>(3));
+        load_plane_slots(
+            x_acc,
+            out_acc,
+            get_arg_val<uint32_t>(core_rt::UNIT_START),
+            get_arg_val<uint32_t>(core_rt::NUM_UNITS),
+            get_arg_val<uint32_t>(core_rt::UNIT_STRIDE));
         return;
     }
     constexpr uint32_t in_batches_in_flight = in_rows_in_flight / in_rows_per_batch;  // the ring depth
@@ -146,14 +152,15 @@ void kernel_main() {
         in_rows_per_batch * (block_in_w_tiles + (trim_last_col ? 1 : 0)) <= NOC_MAX_TRANSACTION_ID_COUNT,
         "a batch exceeds the per-id counter");
 
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t unit_start = get_arg_val<uint32_t>(1);
-    const uint32_t num_blocks = get_arg_val<uint32_t>(2);
-    const uint32_t unit_stride = get_arg_val<uint32_t>(3);  // units between this core's blocks (Refinement 6)
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(reader_common::X_ADDR);
+    const uint32_t unit_start = get_arg_val<uint32_t>(core_rt::UNIT_START);
+    const uint32_t num_blocks = get_arg_val<uint32_t>(core_rt::NUM_UNITS);
+    const uint32_t unit_stride = get_arg_val<uint32_t>(core_rt::UNIT_STRIDE);  // units between this core's blocks
 
     const auto x_acc = TensorAccessor(x_args, x_addr, in_page_bytes);
     // Perf 1 (aten_pool_out_drain.hpp): with indices, the values output's writes, on NoC0.
-    [[maybe_unused]] const auto out_acc = TensorAccessor(out_args, get_arg_val<uint32_t>(4), out_page_bytes);
+    [[maybe_unused]] const auto out_acc =
+        TensorAccessor(out_args, get_common_arg_val<uint32_t>(reader_common::OUT_ADDR), out_page_bytes);
     const Noc noc;
     constexpr uint32_t plane_pages = tensor_in_h_tiles * tensor_in_w_tiles;
     constexpr uint32_t row_bytes = block_in_w_tiles * in_page_bytes;

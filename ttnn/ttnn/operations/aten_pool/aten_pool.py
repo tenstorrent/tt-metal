@@ -3,7 +3,9 @@
 
 """aten_pool: PyTorch's pooling over the last nd dims of a channels-first TILE tensor.
 
-One native device program per call (ttnn.generic_op). Phase 0 builds the `separable_gather`
+The operation is the native C++ ttnn.aten_pool (ttnn/cpp/ttnn/operations/aten_pool), which checks this support
+contract and refuses inputs outside it with the same exceptions; this module keeps the contract tables and validate()
+for checking a call without dispatching it. One device program per call. Phase 0 builds the `separable_gather`
 regime for 2-D max pooling, values only, bfloat16, windows inside tile-aligned planes
 (op_design.md: Blocking Model). Refinement 1 adds the edges: non-aligned planes (tile padding masked to the max
 identity on the way in, zeroed on the way out) and padded / dilated windows (identity tile-rows the padding,
@@ -26,8 +28,6 @@ import numbers
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
-
-from .aten_pool_program_descriptor import create_program_descriptor
 
 MODES = ("max", "avg", "adaptive_avg", "adaptive_max")
 
@@ -312,62 +312,6 @@ def validate(
 # ---------------------------------------------------------------------------
 
 
-def aten_pool(
-    x: ttnn.Tensor,
-    *,
-    mode: str,
-    kernel_size=None,
-    stride=None,
-    padding=None,
-    dilation=None,
-    ceil_mode: bool = False,
-    count_include_pad: bool = True,
-    divisor_override=None,
-    output_size=None,
-    return_indices: bool = False,
-    memory_config: ttnn.MemoryConfig = None,
-):
-    """PyTorch's pooling over x's last nd dims (see op_design.md). One device program per call."""
-    axes, geometry, x_shape = validate(
-        x,
-        mode=mode,
-        kernel_size=kernel_size,
-        stride=stride,
-        padding=padding,
-        dilation=dilation,
-        ceil_mode=ceil_mode,
-        count_include_pad=count_include_pad,
-        divisor_override=divisor_override,
-        output_size=output_size,
-        return_indices=return_indices,
-        memory_config=memory_config,
-    )
-
-    out_shape = output_shape((x_shape, geometry))
-    out_memory_config = memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
-    device = x.device()
-    # allocate_tensor_on_device takes positional args only.
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(list(out_shape)), x.dtype, ttnn.TILE_LAYOUT, device, out_memory_config
-    )
-    out_idx = None
-    if return_indices:
-        out_idx = ttnn.allocate_tensor_on_device(
-            ttnn.Shape(list(out_shape)), ttnn.int32, ttnn.TILE_LAYOUT, device, out_memory_config
-        )
-    program_descriptor = create_program_descriptor(
-        x,
-        out,
-        x_shape=x_shape,
-        geometry=geometry,
-        axes=axes,
-        out_idx=out_idx,
-        count_include_pad=count_include_pad,
-        divisor_override=divisor_override,
-    )
-    if out_idx is None:
-        # The output tensor must be last.
-        return ttnn.generic_op([x, out], program_descriptor)
-    # One dispatch writes both outputs (pre-allocated, last in the list).
-    ttnn.generic_op([x, out_idx, out], program_descriptor)
-    return out, out_idx
+# The registered C++ operation: same keyword-only arguments; returns the values, or (values, indices) with
+# return_indices. It also takes output_tensors=[values, indices] (preallocated outputs, keyword-only, last).
+aten_pool = ttnn.aten_pool
