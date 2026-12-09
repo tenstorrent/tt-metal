@@ -315,3 +315,23 @@ sulphur's cache. The text_encoder leaf for f202 must be our own conversion from 
 
 Next step: write the three files and the fixture, `bash -n`, py_compile, `ttp killscan`, tp-commit, then
 `ttp detach stoppath1598 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1598/chain1598b4.sh sp1 A,B,C,D`.
+
+## Task 1639, run 6221, 06:58 EST 12-09: design refinements before the files are written (nothing submitted yet)
+
+- Proof job on blx04 (`job1598b4.sh <budget> <tag> D,B,C,A`), stops in this order: D (stop file there before the driver
+  starts: the new autouse fixture `_stop_gate` in drive_flash1598.py skips before the device open), B (right after
+  `T1205 body: the device is open`), C (1 s after `T1205 gate: no stop, the device opens next`, i.e. during the open),
+  A (5 s after `converting weights to device`, text encoder, `T1588_BUILD=1`). E (a stop inside a render forward) is
+  not covered: say so in the STOPPATH line.
+- Guard found by reading: the body's SIGTERM at 4 s and SIGUSR1 at 8 s would kill a driver whose handlers are not
+  installed yet (import time). Send each only when `SigCgt` of /proc/PID/status has the bit (TERM 0x4000, USR1 0x200).
+  Goes into job1598.sh too, with: the gate's `1 skipped` counts as a clean end.
+- blx04 cache for the proof: `$Q/dit/minimax-h3/<leaf>/` real folders of ours with a link per config subfolder to
+  `readlink -f` of /home/smarton/fasth3/data/t1444/dit_cache's; `text_encoder` left out (converted, deleted after).
+  In that cache text_encoder, audio_decoder, vision_tower and two transformer leaves are links into sulphur's cache:
+  f202's missing leaves must come from a lane's own conversion (yyz2-c21u08), never from those links.
+- No warm JIT of build f1d42f712847 on blx04: the proof job uses its own cold `$Q/jit`.
+- Coordinator 06:55 EST: before a blx04 submit read /opt/tt-device-broker/pending-head against installed.sha; wait up
+  to 90 s for a match, then submit.
+- Next: write the fixture, job1598b4.sh, blx04-submit.sh (template copy), chain1598b4.sh; tp-commit; launch detached
+  `ttp detach stoppath1598 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1598/chain1598b4.sh sp1 D,B,C,A`.
