@@ -133,7 +133,17 @@ route)
   case $R in broker|yield) ;; *) echo "route: broker or yield"; exit 2 ;; esac
   [ -n "$H" ] || { echo "route: the hold check sulphur named (or guard, with yield)"; exit 2; }
   case $H in *[!A-Za-z0-9_./\ =:,-]*) echo "route: the hold check has a character this script does not pass on"; exit 2 ;; esac
-  printf 'route=%s\nhold=%s\n' "$R" "$H" | $SSH $BOX "[ \"\$(cat $T/LANE)\" = $T ] && cat > $T/ROUTE.new && mv $T/ROUTE.new $T/ROUTE && cat $T/ROUTE"
+  # READY_URL (optional): the serving edge's own /health; the gate then also wants device_ready and worker_up true
+  U=${READY_URL:-}; case $U in ''|http://127.0.0.1:*/health) ;; *) echo "route: READY_URL is the box's own /health URL"; exit 2 ;; esac
+  { printf 'route=%s\nhold=%s\n' "$R" "$H"; [ -z "$U" ] || printf 'ready=%s\n' "$U"; } | $SSH $BOX "[ \"\$(cat $T/LANE)\" = $T ] && cat > $T/ROUTE.new && mv $T/ROUTE.new $T/ROUTE && cat $T/ROUTE"
   ;;
-*) echo "lane, small, build, tree, box, weights-fetch, more-fetch, adapters, cache or route"; exit 2 ;;
+wrapper)
+  # the submit wrapper alone, after a change to its gate: a temporary name beside it, then renamed over it
+  bash -n $P/t1599/submit1599.sh
+  $SSH $BOX "[ \"\$(cat $T/LANE)\" = $T ]"
+  scp -q -o BatchMode=yes -o ConnectTimeout=15 $P/t1599/submit1599.sh $BOX:$T/bin/submit1599.sh.new
+  $SSH $BOX "cd $T/bin && bash -n submit1599.sh.new && chmod +x submit1599.sh.new && mv submit1599.sh.new submit1599.sh && sha256sum submit1599.sh | cut -c1-16"
+  sha256sum $P/t1599/submit1599.sh | cut -c1-16
+  ;;
+*) echo "lane, small, build, tree, box, weights-fetch, more-fetch, adapters, cache, route or wrapper"; exit 2 ;;
 esac

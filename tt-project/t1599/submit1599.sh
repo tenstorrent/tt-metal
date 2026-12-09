@@ -6,6 +6,8 @@
 #   - no FastH3 job of this lane runs or waits (submit.state, job.lock), and no other submit is under way;
 #   - the stream-hold check sulphur named for this box passes ($T/ROUTE, written only after sulphur's answer);
 #   - no stay-off time is set, or it is over ($T/HOLD: "<epoch> <why>", for a time the serving project asked for).
+#   - the serving worker is up with its device ready ($T/ROUTE's ready= line: sulphur's note d5b42ce215252d3b asks for
+#     nothing while its worker is starting or loading, which its idle check does not see until its fix is live).
 # Every job is --preemptable with -t <budget + 30> s, at most 600 s, never more (message id 945).
 #   submit1599.sh parse                    broker status text on stdin -> one line, GO ... (exit 0) or BUSY ... (exit 75)
 #   submit1599.sh check                    read-only: would a submit go now?
@@ -16,6 +18,7 @@
 #                                          chips back when serving queues, and names the stop file job1599.sh honours)
 #   hold=<command, exit 0 = no user job and no stream on the box> | hold=guard (route=yield only: sulphur said their
 #                                          guard's read of the serving queue is the check)
+#   ready=<url of the serving edge's /health>   optional third line: its JSON must say device_ready and worker_up true
 # It changes nothing of sulphur's, signals nothing, resets nothing.
 set -uo pipefail
 MODE=${1:?parse, check, submit or status}
@@ -73,6 +76,8 @@ route() {  # sets ROUTE and HOLD from $T/ROUTE, or exit 75
   [ -s $T/ROUTE ] || busy "no $T/ROUTE: the entry route and the stream-hold check are not confirmed by sulphur, nothing is submitted"
   ROUTE=$(sed -n 's/^route=//p' $T/ROUTE | head -n 1)
   HOLDLINE=$(sed -n 's/^hold=//p' $T/ROUTE | head -n 1)
+  READYURL=$(sed -n 's/^ready=//p' $T/ROUTE | head -n 1)
+  case $READYURL in ''|http://127.0.0.1:*/health|http://localhost:*/health) ;; *) busy "ROUTE: ready= takes the box's own /health URL" ;; esac
   case $ROUTE in broker|yield) ;; *) busy "ROUTE: route=broker or route=yield" ;; esac
   [ -n "$HOLDLINE" ] || busy "ROUTE: no hold= line, so no stream-hold check: nothing is submitted"
   [ "$HOLDLINE" = guard ] && [ $ROUTE != yield ] && busy "ROUTE: hold=guard only with route=yield"
@@ -93,6 +98,16 @@ gate() {  # the stream-hold check first, the broker's queue last (the freshest r
     read -r -a HOLD <<< "$HOLDLINE"
     timeout 60 "${HOLD[@]}" > $T/tmp/hold.out 2>&1; rc=$?
     [ $rc = 0 ] || busy "the stream-hold check says stay off (rc $rc): $(tail -n 1 $T/tmp/hold.out | cut -c1-160)"
+  fi
+  if [ -n "$READYURL" ]; then  # a read of /health, as sulphur's idle check does it; anything unread is BUSY
+    v=$(timeout 10 curl -s -m 5 "$READYURL" 2> /dev/null | python3 -I -c 'import json, sys
+try:
+    d = json.load(sys.stdin)
+    print("ok" if d.get("device_ready") is True and d.get("worker_up") is True
+          else "device_ready %s, worker_up %s" % (d.get("device_ready"), d.get("worker_up")))
+except Exception:
+    print("unreadable")' 2> /dev/null)
+    [ "$v" = ok ] || busy "the serving worker is starting or loading (/health: ${v:-unreadable}): stay off"
   fi
   s=$(timeout 20 $BR status 2>&1) || busy "the broker status is unreadable"
   v=$(printf '%s\n' "$s" | parse)
