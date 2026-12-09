@@ -121,16 +121,16 @@ jobs:
         run: |
           set -euo pipefail
           paths="$RUNNER_TEMP/paths"
-          # A rename counts both paths.
-          gh api --paginate "repos/${GITHUB_REPOSITORY}/compare/main...${SHA}?per_page=100" \
-            --jq '.files[] | .filename, (.previous_filename // empty)' > "$paths"
+          # A rename counts both paths. Files come only on the first page, so no --paginate.
+          gh api "repos/${GITHUB_REPOSITORY}/compare/main...${SHA}" \
+            --jq '(.files // [])[] | .filename, (.previous_filename // empty)' > "$paths"
           count="$(sort -u "$paths" | wc -l)"
           if [ "$count" -eq 0 ]; then
             echo "::error::The snapshot changes nothing relative to main"
             exit 1
           fi
-          # The compare API lists at most 3000 files.
-          if [ "$(wc -l < "$paths")" -ge 3000 ]; then
+          # The compare API lists at most 300 files; reject potentially truncated results.
+          if [ "$(wc -l < "$paths")" -ge 300 ]; then
             echo "::error::Too many changed files to check"
             exit 1
           fi
@@ -191,7 +191,7 @@ jobs:
       SHA: ${{ needs.parse.outputs.sha }}
     steps:
       - id: app
-        uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--ci-only
           github-token: tenstorrent--tt-metal--ci-only
@@ -245,7 +245,7 @@ jobs:
       SHA: ${{ needs.parse.outputs.sha }}
     steps:
       - id: app
-        uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--ci-only
           github-token: tenstorrent--tt-metal--ci-only
@@ -312,7 +312,7 @@ jobs:
           sparse-checkout: .github/scripts/ci-only
 
       - id: app
-        uses: tenstorrent/.github/actions/vault-secrets@vault-secrets-v1.2.0
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
           role: tenstorrent--tt-metal--ci-only
           github-token: tenstorrent--tt-metal--ci-only
