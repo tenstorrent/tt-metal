@@ -12,6 +12,7 @@
 #include <tt-metalium/core_coord.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
+#include "kernels/aten_layer_norm_args.hpp"
 
 // The planner of gen_layer_norm_program_descriptor.select_plan, reduced to what aten_layer_norm reaches: the
 // exact-statistics path of `row_resident` (TILE, bfloat16 / float32, interleaved, no residual, fp32 DEST), whole
@@ -25,13 +26,13 @@ constexpr uint32_t kL1BudgetBytes = 1048576;  // per-core allowance the model le
 constexpr uint32_t kInputDepthBlocks = 1;
 constexpr uint32_t kOutputDepth = 2;  // fallback output ring depth (write batches)
 constexpr uint32_t kWriteBatchTiles = 4;
-constexpr uint32_t kOutputDepthFloat32 = 8;  // OUTPUT_WINDOW_FLOAT32 (unused on the exact path: depth overridden)
 constexpr uint32_t kWriteBatchTilesFloat32 = 1;
 constexpr uint32_t kExactOutputDepth = 10;
 constexpr uint32_t kExactStatsPages = 2;
 constexpr uint32_t kExactNormalizeWindow = 3;
-constexpr uint32_t kExactAffineTilesPerPacked = 2;
-constexpr uint32_t kStatisticsOutTiles = 2;  // mean, rstd per tile-row
+// The kernels' quanta (aten_layer_norm_args.hpp), one definition for the planner, the factory and the kernels.
+constexpr uint32_t kExactAffineTilesPerPacked = ::aten_layer_norm::AFFINE_TILES_PER_PACKED;
+constexpr uint32_t kStatisticsOutTiles = ::aten_layer_norm::STATISTICS_OUT_TILES;  // mean, rstd per tile-row
 constexpr uint32_t kExactStatisticsOutRows = 2;
 constexpr uint32_t kExactSplitGridShare = 2;
 constexpr uint32_t kExactSplitMinWidthTiles = 16;
@@ -92,8 +93,9 @@ struct KernelVariant {
     CoreRangeSet ranges;                 // merged
 };
 
-// One kernel of the descriptor, in descriptor order (its index is its handle in the cached Program): per variant,
-// reader + writer per NoC subset (unswapped first, swapped second), then the variant's compute.
+// One kernel of the descriptor, in descriptor order (its index is its handle in the cached Program), grouped by
+// role: the compute of each variant, then a reader per variant and NoC subset (unswapped first, swapped second),
+// then the writers in the readers' order (one per reader).
 struct KernelSlot {
     KernelRole role = KernelRole::READER;
     uint32_t variant = 0;
@@ -157,7 +159,7 @@ PlanInputs plan_inputs(
     uint32_t norm_dims);
 
 // select_plan (and the core placement of _work_split / _exact_split_assignment / noc_swapped), memoized on the
-// inputs: the entry, the hash, create_descriptor and override_runtime_arguments all read the same Plan by const&.
+// inputs: the entry, the hash and create_descriptor all read the same Plan by const& (a cache hit reads none).
 // A zero-volume x yields num_cores == 0 (the entry then launches nothing).
 const Plan& solve_plan(const PlanInputs& inputs);
 

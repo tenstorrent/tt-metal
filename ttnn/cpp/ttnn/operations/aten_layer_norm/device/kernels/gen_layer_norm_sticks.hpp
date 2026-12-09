@@ -14,10 +14,12 @@
 
 #include <cstdint>
 
+#include "aten_layer_norm_args.hpp"
+
 namespace gen_layer_norm {
 
-constexpr uint32_t cb_input_sticks = 17;
-constexpr uint32_t cb_output_sticks = 18;
+constexpr uint32_t cb_input_sticks = ::aten_layer_norm::cb::INPUT_STICKS;
+constexpr uint32_t cb_output_sticks = ::aten_layer_norm::cb::OUTPUT_STICKS;
 constexpr uint32_t sticks_per_tile_row = 32;
 
 // Calls run(first_stick, num_sticks) once per image the tile-rows [first_tile_row, first_tile_row + tile_rows)

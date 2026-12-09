@@ -110,16 +110,19 @@ std::tuple<Tensor, std::optional<Tensor>, std::optional<Tensor>> aten_layer_norm
     double eps,
     bool stats,
     const std::optional<MemoryConfig>& memory_config,
-    const std::vector<std::optional<Tensor>>& output_tensors) {
+    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors) {
     namespace op = operations::aten_layer_norm;
     check_call(x, normalized_shape, weight, bias, memory_config);
+    // None (Python) / nullopt: allocate every output.
+    const std::vector<std::optional<Tensor>> no_outputs;
+    const std::vector<std::optional<Tensor>>& given = output_tensors.has_value() ? *output_tensors : no_outputs;
     const AtenLayerNormParams params{
         .eps = eps,
         .normalized_dims = static_cast<uint32_t>(normalized_shape.size()),
         .stats = stats,
         .output_memory_config = memory_config.has_value() ? *memory_config : ttnn::DRAM_MEMORY_CONFIG,
     };
-    const AtenLayerNormInputs inputs{.input = x, .weight = weight, .bias = bias, .output_tensors = output_tensors};
+    const AtenLayerNormInputs inputs{.input = x, .weight = weight, .bias = bias, .output_tensors = given};
     // The framework allocates the outputs before it validates: a refused call is refused here, allocating nothing.
     op::check_support(params, inputs);
 
@@ -129,7 +132,7 @@ std::tuple<Tensor, std::optional<Tensor>, std::optional<Tensor>> aten_layer_norm
         op::AtenLayerNormDeviceOperation::validate_outputs(params, inputs);
         outputs = op::AtenLayerNormDeviceOperation::create_output_tensors(params, inputs);
     } else {
-        outputs = ttnn::prim::aten_layer_norm(x, weight, bias, output_tensors, params);
+        outputs = ttnn::prim::aten_layer_norm(x, weight, bias, given, params);
     }
     return {
         *outputs[op::output_index::OUT],

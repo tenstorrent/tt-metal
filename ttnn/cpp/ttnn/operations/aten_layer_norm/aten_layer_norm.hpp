@@ -22,7 +22,7 @@ namespace ttnn {
 //   eps                per-call scalar; changing it reuses the cached program
 //   stats              native_layer_norm (mean / rstd) vs layer_norm
 //   memory_config      interleaved placement of every output (default DRAM interleaved)
-//   output_tensors     preallocated outputs in return order (out, mean, rstd), each optional; empty = allocate
+//   output_tensors     preallocated outputs in return order (out, mean, rstd), each optional; nullopt = allocate
 //
 // out: x's shape and dtype, TILE. mean / rstd: x.shape[:-k] + [1] * k, float32, TILE. Malformed calls throw
 // std::invalid_argument (ValueError); calls outside the support contract throw
@@ -35,6 +35,6 @@ std::tuple<Tensor, std::optional<Tensor>, std::optional<Tensor>> aten_layer_norm
     double eps = 1e-5,
     bool stats = true,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
-    const std::vector<std::optional<Tensor>>& output_tensors = {});
+    const std::optional<std::vector<std::optional<Tensor>>>& output_tensors = std::nullopt);
 
 }  // namespace ttnn

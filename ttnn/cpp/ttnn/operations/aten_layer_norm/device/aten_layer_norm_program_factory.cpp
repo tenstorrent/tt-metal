@@ -53,10 +53,15 @@ uint32_t epsilon_bits(double eps) { return std::bit_cast<uint32_t>(static_cast<f
 
 Buffer* optional_buffer(const std::optional<Tensor>& t) { return t.has_value() ? t->buffer() : nullptr; }
 
-// Tiles per push of a tile-row on the exact path (input_push_tiles: SFPU sums, no residual, one trid depth).
-uint32_t input_push_tiles_for(uint32_t width_tiles) {
-    return std::max(detail::kInputPushTiles, tt::div_up(width_tiles, detail::kNocTransactionIds));
-}
+// Kernel layout of create_descriptor (Plan::kernels): every compute kernel from kFirstKernel, then every reader,
+// then one writer per reader in the readers' order. A kernel's role is its common-arg count, which no two roles
+// share, so a cache hit reads the layout off the cached Program without the plan.
+constexpr KernelHandle kFirstKernel = 0;
+static_assert(
+    lnargs::compute_common::COUNT != lnargs::reader_common::COUNT &&
+        lnargs::compute_common::COUNT != lnargs::writer_common::COUNT &&
+        lnargs::reader_common::COUNT != lnargs::writer_common::COUNT,
+    "aten_layer_norm: a cache hit tells the kernels' roles apart by their common-arg counts");
 
 // DEST window of the pass that packs the output (Python _output_window_tiles), on a ring-aligned build.
 uint32_t output_window_tiles_for(const detail::Plan& plan, uint32_t width_tiles, bool has_bias) {
@@ -208,7 +213,7 @@ ProgramDescriptor AtenLayerNormProgramFactory::create_descriptor(
         a[lnargs::reader_ct::IMAGE_HEIGHT] = plan.height;
         a[lnargs::reader_ct::TENSOR_WIDTH_TILES] = plan.tensor_width_tiles;
         a[lnargs::reader_ct::READ_TRID_DEPTH] = 1;
-        a[lnargs::reader_ct::INPUT_PUSH_TILES] = input_push_tiles_for(v.width_tiles);
+        a[lnargs::reader_ct::INPUT_PUSH_TILES] = detail::input_push_tiles_for(plan, v.width_tiles);
         a[lnargs::reader_ct::READ_WAVES] = read_waves ? 1u : 0u;
         a[lnargs::reader_ct::READ_WAVE_SEM_ID] = wave_semaphore;
         a[lnargs::reader_ct::AFFINE_WHOLE_TILES] = whole_tiles ? 1u : 0u;
@@ -253,7 +258,7 @@ ProgramDescriptor AtenLayerNormProgramFactory::create_descriptor(
         a[lnargs::compute_ct::AFFINE_ROUND_TRIP] = has_bias ? 1u : 0u;
         a[lnargs::compute_ct::STAT_COLUMN_SCOPE] = 1;
         a[lnargs::compute_ct::CHAIN_BLOCK_TILES] = 1;
-        a[lnargs::compute_ct::MEAN_STREAMED] = input_push_tiles_for(v.width_tiles) != 0 ? 1u : 0u;
+        a[lnargs::compute_ct::MEAN_STREAMED] = detail::input_push_tiles_for(plan, v.width_tiles) != 0 ? 1u : 0u;
         a[lnargs::compute_ct::MEAN_ACCUMULATE_TILES] = detail::kMeanAccumulateTiles;
         a[lnargs::compute_ct::PACKED_GATHER] =
             (plan.block_height > 1 && plan.block_height <= tt::constants::TILE_HEIGHT) ? 1u : 0u;
@@ -366,6 +371,9 @@ ProgramDescriptor AtenLayerNormProgramFactory::create_descriptor(
                     k.runtime_args.emplace_back(work[i].core, compute_core_args(i));
                 }
                 k.common_runtime_args = {epsilon_bits(attrs.eps)};
+                TT_FATAL(
+                    k.common_runtime_args.size() == lnargs::compute_common::COUNT,
+                    "aten_layer_norm: compute common args out of sync with aten_layer_norm_args.hpp");
                 ComputeConfigDescriptor config;
                 config.math_fidelity = MathFidelity::HiFi4;
                 config.fp32_dest_acc_en = kFp32DestAccEn;
@@ -417,16 +425,10 @@ void AtenLayerNormProgramFactory::override_runtime_arguments(
     std::vector<std::optional<Tensor>>& outputs,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     // The key pins every per-core argument (work split, wave chain, peers) and every compile-time arg; a hit
-    // rewrites only the common args: the tensor addresses and epsilon, which the key leaves out. A slot is
-    // written only when its value changed, so a hit that repeats the last one writes nothing.
-    const detail::Plan& plan = plan_of(attrs, tensor_args);
+    // rewrites only the common args: the tensor addresses and epsilon, which the key leaves out. Every such slot of
+    // every kernel is written. The kernels are found by the layout above (kFirstKernel), never by re-planning.
     const auto address = [](const std::optional<Tensor>& t) -> uint32_t {
         return t.has_value() ? t->buffer()->address() : 0u;
-    };
-    const auto set = [](RuntimeArgsData& data, uint32_t slot, uint32_t value) {
-        if (data[slot] != value) {
-            data[slot] = value;
-        }
     };
     const uint32_t input_addr = tensor_args.input.buffer()->address();
     const uint32_t weight_addr = address(tensor_args.weight);
@@ -435,23 +437,32 @@ void AtenLayerNormProgramFactory::override_runtime_arguments(
     const uint32_t mean_addr = address(outputs.at(output_index::MEAN));
     const uint32_t rstd_addr = address(outputs.at(output_index::RSTD));
     const uint32_t eps = epsilon_bits(attrs.eps);
-    for (size_t kernel = 0; kernel < plan.kernels.size(); ++kernel) {
-        auto& common = GetCommonRuntimeArgs(program, static_cast<KernelHandle>(kernel));
-        switch (plan.kernels[kernel].role) {
-            case detail::KernelRole::READER:
-                set(common, lnargs::reader_common::INPUT_ADDR, input_addr);
-                set(common, lnargs::reader_common::WEIGHT_ADDR, weight_addr);
-                set(common, lnargs::reader_common::BIAS_ADDR, bias_addr);
-                break;
-            case detail::KernelRole::WRITER:
-                set(common, lnargs::writer_common::OUTPUT_ADDR, output_addr);
-                set(common, lnargs::writer_common::WEIGHT_ADDR, weight_addr);
-                set(common, lnargs::writer_common::BIAS_ADDR, bias_addr);
-                set(common, lnargs::writer_common::MEAN_ADDR, mean_addr);
-                set(common, lnargs::writer_common::RSTD_ADDR, rstd_addr);
-                break;
-            case detail::KernelRole::COMPUTE: set(common, lnargs::compute_common::EPSILON_BITS, eps); break;
-        }
+
+    KernelHandle kernel = kFirstKernel;
+    RuntimeArgsData* common = &GetCommonRuntimeArgs(program, kernel);
+    while (common->size() == lnargs::compute_common::COUNT) {
+        (*common)[lnargs::compute_common::EPSILON_BITS] = eps;
+        common = &GetCommonRuntimeArgs(program, ++kernel);
+    }
+    const KernelHandle first_reader = kernel;
+    while (common->size() == lnargs::reader_common::COUNT) {
+        (*common)[lnargs::reader_common::INPUT_ADDR] = input_addr;
+        (*common)[lnargs::reader_common::WEIGHT_ADDR] = weight_addr;
+        (*common)[lnargs::reader_common::BIAS_ADDR] = bias_addr;
+        common = &GetCommonRuntimeArgs(program, ++kernel);
+    }
+    const KernelHandle readers = kernel - first_reader;
+    TT_FATAL(readers != 0, "aten_layer_norm: the cached program's kernels are not in create_descriptor's layout");
+    for (KernelHandle writer = 0; writer < readers; ++writer) {
+        RuntimeArgsData& args = GetCommonRuntimeArgs(program, kernel + writer);
+        TT_FATAL(
+            args.size() == lnargs::writer_common::COUNT,
+            "aten_layer_norm: the cached program's kernels are not in create_descriptor's layout");
+        args[lnargs::writer_common::OUTPUT_ADDR] = output_addr;
+        args[lnargs::writer_common::WEIGHT_ADDR] = weight_addr;
+        args[lnargs::writer_common::BIAS_ADDR] = bias_addr;
+        args[lnargs::writer_common::MEAN_ADDR] = mean_addr;
+        args[lnargs::writer_common::RSTD_ADDR] = rstd_addr;
     }
 }
 
