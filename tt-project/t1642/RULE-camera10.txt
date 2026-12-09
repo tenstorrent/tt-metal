@@ -1,0 +1,9 @@
+camera read on the 10 s start-picture cell: does the author's branch slide like our port?
+
+Written 2026-12-09 08:25 EST, before any author's-branch clip of this cell exists or is opened (task 1642, coordinator update of 08:22 EST).
+Cell: task 1623's base arm (label flasho10): hedgehog ex4 start picture /home/smarton/fasth3/data/t1444/frames/ex4-first.png, no last picture, 10 s (243 frames), 1344x768, 6 forwards, seeds 42, 43, 45, the same start noise per seed (noise sha256 equal to task 1623's records; a clip whose hash differs is not read).
+Measure: the sign shift in px per clip (crop 640:224:0:0) by task 1623's sway.py (max shift) with its xc.py (max) as the cross-check, both scripts unchanged; one encode for every clip, ours and the author's.
+A seed is over 10 px when sway.py says so. Where xc.py falls on the other side of 10 px for that clip, or a still shows a cut to another scene instead of a slide, the seed is named unsettled in the note with both numbers and counts for neither line.
+Verdict (the coordinator's rule): the author's branch 'slides like ours' when its sign shift is over 10 px on 2 of 3 seeds; it 'holds' when it is 10 px or under on 3 of 3 seeds. Anything else (1 of 3 over, or an unsettled seed that leaves neither count reached): neither line is met, and the note says so with the px per seed.
+Ours for the same cell (task 1623, sway / xc): seed 42 32 / 33 px, seed 43 0 / 4 px, seed 45 50 / 46 px.
+The verdict decides nothing else: no kernel or port change follows from it in this task.
