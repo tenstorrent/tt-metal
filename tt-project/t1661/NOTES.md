@@ -269,3 +269,28 @@ A canvas with every line held on each seed: gate + test row (768x1344: add 82688
 the landing head, ttp checks --target origin/ltx-rt, review lane, ttp push --detach, landed note, fasth3-gap-row,
 sulphur reply. A canvas that misses: rows and pairs to the coordinator as a proposal. Also fix the stale comment at
 pipeline_minimax_h3_flash.py:50-51.
+
+## State at 14:30 EST 12-09 (run 6370, hand-off: done)
+Chain t1661-qchain ended rc 0 (14:16 EST). Both pins cells are judged by their rule: a line misses on a seed on both
+canvases, so nothing lands for the pins; 768x1344 (rung 82688) and 1536x672 (rung 77824) keep the table pins.
+- Tables: /home/smarton/fasth3/data/t1661/post/fl1661a5/QUAL-bal-vs-tab-c768x1344.txt, QUAL-bal-vs-tab-c1536x672.txt.
+  Pairs (table pins left, balanced right, 1280 px wide): .../bal-vs-tab-c<canvas>/look/ex4s-n243-fx-e-s{44,42,43}-pair.mp4.
+- 768x1344 misses: flicker static_text s44 (8.210 against 6.697), held frames s42 s43, fur f8 s42, f24 all, f120 s43,
+  thin lines eyes s42 s43, luma f120 s43, background s43 (1.108). Holds: pulse, leaves flicker, last frame, frame 0.
+- 1536x672 misses: flicker static_text s42, leaves s44, pulse s42 s43, held frames s42 (9.0 against 0.0), fur f24 s43,
+  background s44 (1.184, the same as task 1633's seed-44 pair). Holds: thin lines, luma, last frame, frame 0.
+- 3-seed means are level and misses go both ways: the arms are different clips (frames PCC 0.91-0.94), part is scatter.
+  The rule is per seed, so it is a miss all the same. VBench not read (rule: only when every line above holds).
+- Seconds (job c6-pins-1-s0, one process, tree 29a433ebbce3): 768x1344 table 18.22 / 17.74 / 17.51 s (load1 100 /
+  111 / 101), balanced 17.14 / 16.98 / 16.96 s (load1 78 / 63 / 47); 1536x672 table 15.71 / 15.40 / 15.30 s (load1
+  35 / 34 / 29), balanced 14.90 / 14.90 / 14.89 s (load1 23 / 18 / 16). Load fell through the job: the sound gain is
+  the denoise stage, 0.16-0.39 s at 768x1344 and 0.45 s at 1536x672.
+- Rule files: committed 12:59 EST, JOB section amended 13:20 EST (thresholds unchanged), first clip rendered about
+  13:40 EST, tables and pairs first opened 14:07-14:16 EST.
+- Pins are keyed by the rung's row count per device (rung // sp_factor) plus the canvas in pixels: the exact-length
+  768x1344 clip (74592 rows) would need pin rows and an A/B of its own.
+- Sent: FIRST note, proposal note, reply to sulphur's 656c1f82d69b4c04 (ce637204ee0b8916). Serve line 29a433ebbce3,
+  stale check clean. Lane files on yyz2-d30u08: change ledger entry 8753 (expires in 7 days).
+- Left for the next commit that touches pipeline_minimax_h3_flash.py: the comment at lines 48-51 is stale (it says
+  768x1344 packs to the same rung and was not rendered; it packs to 82688 and was rendered, both canvases missed on
+  3 seeds). No comment-only landing was made for it.
