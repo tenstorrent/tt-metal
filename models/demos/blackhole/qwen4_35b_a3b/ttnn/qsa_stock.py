@@ -692,6 +692,12 @@ class QsaChipStock:
                 raise ValueError(
                     f"the paged index scorer pads {self.nl} lane rows to {TILE}: needs fewer than {TILE} lanes"
                 )
+            if (
+                self.row0 != 0
+            ):  # the S1 output rows [nl,1,1,W] are padded to [1,1,32,W] with lane l at tile row l (f_s1_sel): only the canonical row0 = 0 chain is wired
+                raise ValueError(
+                    f"the paged index scorer needs the lanes on tile rows 0..{self.nl - 1} (row0 = 0), got row0 = {self.row0}"
+                )
             self.s1_width = paged_idx.s1_width(s.block_rows)
             pidx.score_buf(
                 dev, self.nl, self.s1_width

@@ -14,6 +14,7 @@ mapped pages of a SHUFFLED pool, random bytes everywhere else), same lane positi
 
 Cases: ``ph{0..3}`` (phase = which lane completes a block / crosses a page edge) x ``perm`` (all users live) and ``idle`` (user 1 parked).  ``--mutant``: a BROKEN host feed / call, expected DETECTED
 (``valid_plus1``, ``valid_all``, ``tile_static``, ``table_shift``, ``idle_not_scratch``, ``bound_small``).  Time: one chain build per flavour (the sim uploads the weights twice).
+``--ksplit`` builds both chains with K-split on (``QWEN4_QSA_KSPLIT``, the B = 4 default): the index ops take no K-split argument, so the same cases must pass bit for bit.
 Run: ``bin/sim.sh run c-idx -t 3000 -- bash -c '<built tree env>; python sim_idx_dec_rungs.py [--cases ph0_perm ...] [--mutant NAME]'`` (stock ``pad`` needs the built tree's runtime, see ``sim_paged_rungs.py``).
 """
 
@@ -63,16 +64,18 @@ def bf16_bits(t):
 
 
 class Rig:
-    def __init__(self, mesh, ws, cfg, paged: bool, mutant: str | None):
+    def __init__(self, mesh, ws, cfg, paged: bool, mutant: str | None, ksplit: bool = False):
         self.mesh, self.paged, self.idle, self.mutant = mesh, paged, False, mutant
         self.pk = PagedKV(h=U, pool_users=U, ctx=CTX, shuffle_seeds=(1, 2))
         for lane in range(U):
             self.pk.reserve(lane, CTX - 8)  # every page of every lane mapped (positions up to 4000)
         self.px = pi.PagedIdx(self.pk, layers=1) if paged else None
-        self.shape = QsaShape.from_dims(ws.dims, users=U, ctx=CTX, rowmap=self.pk.rowmaps[0] if paged else None)
+        self.shape = QsaShape.from_dims(
+            ws.dims, users=U, ctx=CTX, rowmap=self.pk.rowmaps[0] if paged else None, pad_to=2112 if ksplit else 0
+        )  # K-split: the sparse row is BODY + TAIL = 2112 wide
         self.chain = QsaChipStock(
             mesh, ws, self.shape, 0, wdtype="bf8", sdpa_chunk=32, fused=True, mask_out=False, kv_mode="row",
-            rows_per_user=RPU, idx_tail=True, sel_pipe=True, post_tiles=2, seg_mask=True, mt_live=True,
+            rows_per_user=RPU, idx_tail=True, sel_pipe=True, post_tiles=2, seg_mask=True, mt_live=True, ksplit=ksplit,
             **(dict(pidx=self.px) if paged else {}),
         )  # fmt: skip
         if paged:
@@ -254,6 +257,11 @@ def main():
     ap.add_argument("--cases", nargs="*", default=None)
     ap.add_argument("--mutant", choices=MUTANTS, default=None)
     ap.add_argument(
+        "--ksplit",
+        action="store_true",
+        help="both chains with K-split on (B = 4 default): the index path must not notice",
+    )
+    ap.add_argument(
         "--ovl", type=float, default=0.98
     )  # top-512 set overlap of the two score rows (lanes with more than 512 blocks)
     ap.add_argument(
@@ -266,7 +274,11 @@ def main():
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
     oks = []
     try:
-        rig_s, rig_p = Rig(mesh, ws, cfg, paged=False, mutant=None), Rig(mesh, ws, cfg, paged=True, mutant=a.mutant)
+        rig_s = Rig(mesh, ws, cfg, paged=False, mutant=None, ksplit=a.ksplit)
+        rig_p = Rig(mesh, ws, cfg, paged=True, mutant=a.mutant, ksplit=a.ksplit)
+        if a.ksplit:
+            assert rig_s.chain.ks is not None and rig_p.chain.ks is not None, "K-split did not engage"
+            print(f"K-SPLIT k={rig_p.chain.ks.k} rows={rig_p.chain.ks.rows} kv_cols={rig_p.chain.kv_cols}", flush=True)
         for c in cases:
             oks.append(run_case(mesh, rig_s, rig_p, c, c.endswith("idle"), a.mutant, a.tol, a.ovl))
     finally:

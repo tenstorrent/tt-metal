@@ -100,17 +100,19 @@ def record(fn):
 
 
 class Rig:
-    def __init__(self, mesh, weights, paged_idx: bool, layers: int = 1):
+    def __init__(self, mesh, weights, paged_idx: bool, layers: int = 1, ksplit: bool = False):
         ws, cfg = weights
         self.mesh = mesh
         self.pk = PagedKV(h=U, pool_users=U, ctx=CTX, shuffle_seeds=(1, 2))
         for lane in range(U):
             self.pk.reserve(lane, 1000 + 300 * lane)
         self.px = pi.PagedIdx(self.pk, layers=layers) if paged_idx else None
-        self.shape = QsaShape.from_dims(ws.dims, users=U, ctx=CTX, rowmap=self.pk.rowmaps[0])
+        self.shape = QsaShape.from_dims(
+            ws.dims, users=U, ctx=CTX, rowmap=self.pk.rowmaps[0], pad_to=2112 if ksplit else 0
+        )  # K-split: the sparse row is BODY + TAIL = 2112 wide (ksplit.split_tables)
         self.chain = QsaChipStock(
             mesh, ws, self.shape, 0, wdtype="bf8", sdpa_chunk=32, fused=True, mask_out=False, kv_mode="row",
-            rows_per_user=RPU, idx_tail=True, sel_pipe=True, post_tiles=2, seg_mask=True, mt_live=True,
+            rows_per_user=RPU, idx_tail=True, sel_pipe=True, post_tiles=2, seg_mask=True, mt_live=True, ksplit=ksplit,
             **({} if self.px is None else dict(pidx=self.px)),
         )  # fmt: skip
         width = self.shape.block_rows if self.px is None else pi.s1_width(self.shape.block_rows)
@@ -285,6 +287,8 @@ def test_build_refusals(mesh, weights):
         QsaChipStock(mesh, ws, shape, 0, **{**base, "idx_tail": False, "rows_per_user": 1})
     with expect(ValueError, "TAILFUSE"):
         QsaChipStock(mesh, ws, shape, 0, **base, tail_fuse=True)
+    with expect(ValueError, "row0 = 0"):  # f_s1_sel pads lane l to tile row l
+        QsaChipStock(mesh, ws, shape, 16, **base)
     static = QsaShape.from_dims(ws.dims, users=U, ctx=CTX)  # a static slab pool: no paged pages to address
     with expect(ValueError, "FAST chain"):
         QsaChipStock(mesh, ws, static, 0, **base)
@@ -292,3 +296,29 @@ def test_build_refusals(mesh, weights):
 
 def expect(exc, pattern):
     return pytest.raises(exc, match=pattern)  # allow-pytest.raises: no repo-level fixture under --confcutdir
+
+
+def test_paged_idx_under_ksplit_builds_and_runs_through_op_validation(mesh, weights):
+    """B = 4 turns K-split (+ the K2a stream) on by default (``model.STACK_LEVERS``).  The index path has no K-split argument (``index_tail4`` / S1 / the pad / the seam never see the 544-wide KV rows); the K-split
+    chain consumes the top-k ids as a free VIEW ``[32, 512] -> [32 k, 512 / k]`` (``selection_row_ks``), which needs the seam's output to be the stock ``[1,1,32,512]`` uint32 row-major tensor.  Every step of the paged-index K-split
+    chain runs through the real op validation; the K-split ops (main tail, selection, post attention) are the same calls as the static K-split chain's.
+    """
+    static = Rig(mesh, weights, paged_idx=False, ksplit=True)
+    assert static.chain.ks is not None and static.chain.kv_cols == 544
+    static.feed(LP)
+    off = [c[0] for c in static.run()]
+    rig = Rig(mesh, weights, paged_idx=True, ksplit=True)
+    assert rig.chain.ks is not None and rig.chain.pidx is rig.px and rig.chain.idx_flat is None
+    rig.feed(LP)
+    calls = rig.run()
+    names = [c[0] for c in calls]
+    assert (
+        "qsa_q4.index_score_paged" in names and "qsa_q4.selection_row_ks" in off and "qsa_q4.selection_row_ks" in names
+    )
+    assert "qsa_q4.post_attention_ks" in names and "qsa_q4.main_tail_live" in names
+    (sel,) = [c for c in calls if c[0] == "qsa_q4.selection_row_ks"]
+    assert sel[1][0] == [1, 1, 32, 512]  # the seam's ids tensor, the shape the K-split view expects
+    skip = {"qsa_q4.index_score_paged", "pad", "reshape", "qsa_q4.segment_rows", "experimental.indexer_score_dsa"}
+    assert [n for n in names if n not in skip] == [
+        n for n in off if n not in skip
+    ]  # nothing else of the K-split chain changed
