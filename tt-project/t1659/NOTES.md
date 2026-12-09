@@ -66,3 +66,36 @@ See the bottom section; it is rewritten at each step.
   Run 6325 handed off `waiting` on the chain's rc file, standard tier for the read.
 - At the wake: if `started/fetched` exists, do the "After the fetch" step above; if `started/FAILED` or
   `DEADLINE` exists, read the last lines of `go1659.log` and of the job log in `go1659.status` first.
+
+## The bf16 row of arm lxr-fl, forward 1 (coordinator update 14:10 EST 12-09; run 6368)
+
+Rule, written first: `RULE-BF16.md` (commit a6e5f65dda83). Driver: `bf16/bf16ref1542.py` (task 1542's
+`ref1542.py` plus `--bf16 1`; commit da7a3528bb6b).
+
+- Size (done, `size_bf16.py` on blx04 through fasth3-cpu, 4 threads): torch bf16 ops on this CPU kind take 0.3 to
+  1.0 times their fp32 time. The fp32 forward 1 took 125.44 min on 24 threads, so one bf16 forward is about
+  2.1 h or less: under 8 hours, no `FIRST: over 8 hours` line.
+- What `--bf16 1` loads: the authors' own mode for bf16 (`dtype={"transformer_ref": bfloat16, "default": float32}`):
+  the block stack and the stream in bf16, their `_keep_in_fp32_modules` (in/out projections, time embedder, rope)
+  in fp32, the loop's latents fp32. The LightX2V adapter stays an unmerged adapter, as in the fp32 reference.
+  Not the device: the device folds the adapter into the weights before rounding, and its kernels differ.
+- Host: yyz2-c31u02 is out (14:20 EST: two other FastH3 renders and a soak there), yyz2-d26u08 holds another
+  FastH3 render. So the forward runs on yyz2-c21u08, in its own folder `/mnt/raid/smarton/fasth3-c21u08/cpubf16`,
+  when Quad frees the host, BEFORE the HyperFlow render starts again (never both at once). That costs the
+  HyperFlow twin about 2 h; the coordinator's "(A) First, and now" is read as the bf16 row first. If chain
+  bean1659 starts HyperFlow first, the bf16 chain waits for that render to end.
+- Trap: `look1659.sh` skips every process whose command line holds `cpu1659` or `fasth3-t1659`, and counts one
+  whose command line matches `ref1[0-9]{3}\.py` as another render. So no command line of the bf16 job may hold
+  `cpu1659` (`$T/venv` and `$T/model/*` are links into cpu1659), and its job script carries the tag
+  `bf16ref1542.py`: then go1659 reads `otherref=1` and waits for the bf16 job by itself.
+- The HyperFlow render and Quad's take of yyz2-c21u08 (from 13:00 EST 12-09): forward 1 of 8 is kept; the job left
+  at forward 2 after a saved state at 13:55 EST (its guard saw Quad's chip holder). No kept forward is lost, at
+  most 4 blocks (about 12 min) plus the wait. Chain bean1659 still looks every 100 s and starts it again by
+  itself once the host reads free twice.
+- Next step (if not done below): write `bf16/{jobbf16,guardbf16,lookbf16,statusbf16,stagebf16,gobf16}.sh`, stage,
+  launch `ttp detach bf16-1659 --idle-ok "waits on the CPU host" -- bash tt-project/t1659/bf16/gobf16.sh`.
+- After the fetch to `/home/smarton/fasth3/data/t1659/bf16-lxr-fl-s44/`: the row with `cmp1663.py`'s functions
+  (bf16 against fp32 `/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/forward00.pt`, frames 12-42, pools 0-11 and
+  43-71; device `/home/smarton/fasth3/data/t1663/lxr-fl/v00` against bf16), judged by RULE-BF16.md, a `FIRST:` line,
+  and one line on a visible defect of our device clip against the reference's frames.
+- The per-block compare (folded from task 1663) does not start before the coordinator's written go.
