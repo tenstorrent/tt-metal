@@ -5,7 +5,11 @@
 # each, one model load a job, on the shared build (run1574.sh), tree defaults (the floor flag on):
 #    b2  B   flashon-b21574  2a text + 2d first keyframe as served (76800) + 10 s first + last (seed 44), at the tip
 #    x1  H1  flashon-x1574t  the same plan at H1: 2c text at its own rung 73728; first keyframe and first + last unchanged
-#    x2  H2  flashon-x1574k  the same plan at H2: 2f first keyframe at its own rung 75776; text as at H1; first + last unchanged
+#    s2  B   flashld-s1574b2 DENSE2, the spread arm at the tip: floor off, the driver's rungs 74752 (text) and 76288
+#                            (first keyframe). It is here because 2b missed the background line on seed 43 at the old
+#                            base (ratio_own 1.122 against 1.10), and the rule tolerates a miss only inside this spread.
+#    H2 gets no job: 2e (the same programs as 2f) missed the gain line and four picture lines at the old base
+#    (QUAL-1574.txt, seed 43), so the first-keyframe cell does not land (spec: a miss in a cell, no landing).
 #    BYTES bytes1574b.py -> /home/smarton/fasth3/data/t1526/BYTES-1574b.txt
 # One FastH3 job on blx04 at a time (coordinator, 00:13 EST 12-09): device-lint answers 75 while it is not this
 # task's turn, and the loop retries a 75 every 60 s without counting a try. State file t1574/chain1574b.state.
@@ -170,7 +174,7 @@ arms() {
 arms 3<<EOF2
 b2 $BASE flashon-b21574 $TX,$KF,$U Flash 10 s text mo and first keyframe ex4 as served (bucket 76800) and 10 s first + last, at the tip
 x1 $H1 flashon-x1574t $TX,$KF,$U the same plan at head H1: text at its own rung 73728, the rest unchanged
-x2 $H2 flashon-x1574k $TX,$KF,$U the same plan at head H2: text at 73728, first keyframe at its own rung 75776, first + last unchanged
+s2 $BASE flashld-s1574b2 $TX,$KF Flash 10 s text at 74752 and first keyframe at 76288, floor off, at the tip: the spread arm
 EOF2
 # BYTES: model-free, the heads against the base's clips and against the driver-rung arms.
 if [ $STOP = 0 ]; then

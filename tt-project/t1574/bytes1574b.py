@@ -17,8 +17,6 @@ B, H1, H2 = "flashon-b21574", "flashon-x1574t", "flashon-x1574k"
 P.PAIRS = (
     [(t, H1, B, "unchanged at H1: 10 s first keyframe") for t in KF]
     + [(U, H1, B, "unchanged at H1: 10 s first + last")]
-    + [(t, H2, H1, "unchanged at H2: 10 s text against H1's") for t in TX]
-    + [(U, H2, B, "unchanged at H2: 10 s first + last")]
 )
 _write = P.write
 
