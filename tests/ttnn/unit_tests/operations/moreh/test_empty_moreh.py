@@ -8,12 +8,21 @@ import torch
 import ttnn
 
 
-def test_moreh_mean_empty_reduced_dim(device):
+@pytest.mark.parametrize("dim", [3, [2, 3]])
+@pytest.mark.parametrize("preallocate", [False, True])
+def test_moreh_mean_empty_reduced_dim(device, dim, preallocate):
     # The mean over an empty dim is NaN in torch, and the W factory divides by that dim.
     x = torch.zeros((1, 1, 32, 0), dtype=torch.bfloat16)
     ttnn_input = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device)
-    output = ttnn.moreh_mean(ttnn_input, dim=3, keepdim=True)
-    expected = torch.mean(x.float(), dim=3, keepdim=True)
+    expected = torch.mean(x.float(), dim=dim, keepdim=True)
+    out = (
+        ttnn.from_torch(torch.zeros(expected.shape, dtype=x.dtype), layout=ttnn.TILE_LAYOUT, device=device)
+        if preallocate
+        else None
+    )
+    output = ttnn.moreh_mean(ttnn_input, dim=dim, keepdim=True, output=out)
+    if out is not None:
+        assert torch.isnan(ttnn.to_torch(out).float()).all()
     assert tuple(output.shape) == tuple(expected.shape)
     assert torch.isnan(ttnn.to_torch(output).float()).all()
 
@@ -30,11 +39,20 @@ def test_moreh_sgd_empty(device, shape):
 
 
 @pytest.mark.parametrize("shape", [(1, 4, 0, 32), (1, 4, 32, 0)])
-def test_moreh_group_norm_empty(device, shape):
+@pytest.mark.parametrize("preallocate", [False, True])
+def test_moreh_group_norm_empty(device, shape, preallocate):
     # An empty input has an empty output and NaN mean/rstd, as in torch; the program never completed on it.
     x = torch.zeros(shape, dtype=torch.bfloat16)
     ttnn_input = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device)
-    output, mean, rstd = ttnn.moreh_group_norm(ttnn_input, 2, are_required_outputs=[True, True, True])
+    stats = {}
+    if preallocate:
+        for name in ("mean", "rstd"):
+            stats[name] = ttnn.from_torch(
+                torch.zeros((1, 1, 1, 2), dtype=x.dtype), layout=ttnn.TILE_LAYOUT, device=device
+            )
+    output, mean, rstd = ttnn.moreh_group_norm(ttnn_input, 2, are_required_outputs=[True, True, True], **stats)
+    for supplied in stats.values():
+        assert torch.isnan(ttnn.to_torch(supplied).float()).all()
     assert tuple(output.shape) == shape
     assert tuple(mean.shape) == (1, 1, 1, 2)
     assert tuple(rstd.shape) == (1, 1, 1, 2)
@@ -42,22 +60,18 @@ def test_moreh_group_norm_empty(device, shape):
     assert torch.isnan(ttnn.to_torch(rstd).float()).all()
 
 
-def test_moreh_mean_rank0(device):
-    # The mean of a rank 0 tensor is the scalar itself; the dim loop indexed an empty dim list.
+@pytest.mark.parametrize("op", [ttnn.moreh_mean, ttnn.moreh_sum])
+@pytest.mark.parametrize("dim", [None, 0, -1, []])
+@pytest.mark.parametrize("preallocate", [False, True])
+def test_moreh_reduction_rank0(device, op, dim, preallocate):
     x = torch.tensor(3.0, dtype=torch.bfloat16)
     ttnn_input = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-    output = ttnn.moreh_mean(ttnn_input)
+    out = ttnn.from_torch(torch.zeros_like(x), layout=ttnn.ROW_MAJOR_LAYOUT, device=device) if preallocate else None
+    output = op(ttnn_input, dim=dim, output=out)
     assert tuple(output.shape) == ()
-    assert float(ttnn.to_torch(output).float().reshape(-1)[0]) == 3.0
-
-
-def test_moreh_sum_rank0(device):
-    # The sum of a rank 0 tensor is the scalar itself; the dim loop indexed an empty dim list.
-    x = torch.tensor(3.0, dtype=torch.bfloat16)
-    ttnn_input = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-    output = ttnn.moreh_sum(ttnn_input)
-    assert tuple(output.shape) == ()
-    assert float(ttnn.to_torch(output).float().reshape(-1)[0]) == 3.0
+    assert ttnn.to_torch(output).item() == 3.0
+    if out is not None:
+        assert ttnn.to_torch(out).item() == 3.0
 
 
 def test_moreh_empty_guards_nonempty_control(device):
