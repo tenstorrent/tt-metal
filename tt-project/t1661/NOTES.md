@@ -36,3 +36,18 @@ land `ttp/t1661-flash-balanced-pins-on-the-other-first-l-land` (one commit, head
    one device job on a READY lane (yyz2-d30u08 / yyz2-c21u08 / f201 after a broker read), 600 s at most:
    1536x672 f+l, 1344x768 f+l, 1536x672 again, text; hashes as above; own land commit after landing 1.
 3. Cell pins-768x1344 (2): decide run or `not run (<why>)` with a follow-up.
+
+## State at 11:46 EST 12-09 (run 6329, after the 5th compaction)
+- Landing 1 is on ltx-rt: 1eb1396080251feec45323cae691683bd68bbffd (11:42 EST), `landed:` note posted, o569 progress recorded.
+- 11:38 EST update: serving-answer settled (768x1344 and 1536x672 served). Cells left: cold-once-warmup, pins-1536x672,
+  pins-768x1344, landing. Replies to sulphur: `ttp note --reply 656c1f82d69b4c04`. Budget 70.
+- Finding: at 4x8 the preset has trace_denoise False (P:581-592, quad only); task 1633's lane proof ran untraced
+  (setup.jsonl trace_denoise false, driver warmup=False). So the 20.98 s first 1536x672 call there is the compile of the
+  table-pin programs, not a trace release. The warm-up change must cover both: compile (always) and capture (traced).
+- 1633 drivers (read only): tt-project/worktrees/t1633/tt-project/t1633/ {proof1633.sh, chain1633.sh, job1633.sh,
+  drive_flash1633.py, stageland1633.sh, canvaschain1633.sh, fetch1633.sh, check1633land.py, land1633.sh}. Lanes used:
+  yyz2-d30u08, yyz2-c21u08 (T=/mnt/raid/smarton/fasth3-<suffix>, build-a29b7b89691c, venv there). job budget 150..570 s.
+  drive_flash1633.py skips a repeated token (l.789) and builds the pipeline with warmup=False.
+- Next: (c) on a new land branch off origin/ltx-rt (design in the section above: _table_key_request, one more forced
+  request per pinned rung in _warm_denoise_buckets, one more capture in _capture_denoise), CPU test, device job on a lane
+  with a t1661 copy of the driver (warmup on, repeat token allowed), then checks, ponytail, push.
