@@ -72,9 +72,9 @@ constexpr uint32_t MAX_TRIDS = NOC_MAX_TRANSACTION_ID;  // ids 1..15 (0 = untagg
 static_assert(push_tiles >= 1 && block_tiles % push_tiles == 0);
 static_assert(!stream || stagger_width == 0, "streaming push uses the in-order issue loop");
 
-constexpr uint32_t TILE_DIM = 32;  // validate() refuses any other tile shape
-constexpr uint32_t FACE_DIM = 16;
-constexpr uint32_t NUM_FACES = 4;
+constexpr uint32_t TILE_DIM = tt::constants::TILE_HEIGHT;  // validate() refuses any other tile shape
+constexpr uint32_t FACE_DIM = tt::constants::FACE_HEIGHT;
+constexpr uint32_t NUM_FACES = tt::constants::TILE_HW / tt::constants::FACE_HW;
 using ClassRuns = partial_tile::ClassRuns<MAX_DATA_RUNS, MAX_ZERO_RUNS>;
 static_assert(sizeof(ClassRuns) == ClassRuns::WORDS * sizeof(uint32_t));
 }  // namespace
@@ -115,7 +115,7 @@ void kernel_main() {
         // Perf 2: the host's per-core start table (_reader_start_table, after the start args): entry (5 words) [slots,
         // source tile, digit 0, digit 1, first walk position]. A one-slot core runs no division and no split-arg load
         // (Blackhole's RISC data cache is off: every common-arg read is an uncached L1 load); K^T bf16 1999 -> 1835 ns.
-        constexpr uint32_t ENT = 5;
+        constexpr uint32_t ENT = aten_strided_copy::TILE_START_ENTRY;
         constexpr uint32_t table_arg = start_arg + 2 + work_split::SPLIT_ARGS;
         const tt_l1_ptr uint32_t* tab = reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(table_arg));
         const tt_l1_ptr uint32_t* ent = tab + 1 + (get_relative_logical_y() * tab[0] + get_relative_logical_x()) * ENT;
@@ -207,8 +207,8 @@ void kernel_main() {
                     } else {
                         const tt_l1_ptr ClassRuns& runs = class_runs[cls - 1];
                         for (uint32_t k = 0; k < runs.n_data; ++k) {
-                            const uint32_t start = runs.data[k] >> 16;
-                            const uint32_t len = runs.data[k] & 0xFFFF;
+                            const uint32_t start = partial_tile::run_start(runs.data[k]);
+                            const uint32_t len = partial_tile::run_length(runs.data[k]);
                             noc_async_read<tile_bytes>(src_noc_addr + start, slot_addr + start, len);
                         }
                     }
@@ -239,8 +239,8 @@ void kernel_main() {
                         tail_tiles += (cls & COL_PARTIAL) ? 1 : 0;
                         const tt_l1_ptr ClassRuns& runs = class_runs[cls - 1];
                         for (uint32_t i = 0; i < runs.n_data; ++i) {
-                            const uint32_t start = runs.data[i] >> 16;
-                            const uint32_t len = runs.data[i] & 0xFFFF;
+                            const uint32_t start = partial_tile::run_start(runs.data[i]);
+                            const uint32_t len = partial_tile::run_length(runs.data[i]);
                             noc_async_read<tile_bytes>(src_noc_addr + start, slot_addr + start, len);
                         }
                     }
@@ -308,7 +308,8 @@ void kernel_main() {
                 for (uint32_t r = 0; r < rows; ++r) {
                     const uint32_t dst =
                         row0_addr + (r / FACE_DIM) * 2 * face_bytes + (r & (FACE_DIM - 1)) * face_row_bytes;
-                    noc_async_read_with_state(MEM_ZEROS_BASE + (dst & 15), dst, tail_bytes);
+                    noc_async_read_with_state(
+                        MEM_ZEROS_BASE + (dst & (NOC_L1_READ_ALIGNMENT_BYTES - 1)), dst, tail_bytes);
                 }
             }
             noc_async_read_barrier();

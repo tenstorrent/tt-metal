@@ -39,11 +39,13 @@
 #else
 #include "api/dataflow/dataflow_api.h"
 #endif
+#include "api/tile_constants.h"
+#include "aten_strided_copy_args.hpp"
 
 namespace row_shuffle {
 
-constexpr uint32_t NK = 16;  // chunks per unit, both sides
-constexpr uint32_t GEOMETRY_ARGS = 13;
+constexpr uint32_t NK = tt::constants::FACE_HEIGHT;  // chunks per unit, both sides (the 16 x 16 face-row transpose)
+constexpr uint32_t GEOMETRY_ARGS = aten_strided_copy::ROW_SHUFFLE_GEOMETRY_ARGS;
 
 struct Geometry {
     uint32_t units, n_cores, row_width, a16, b16, ct_n, src_mat_pages, dst_mat_pages, src_batch_pages, dst_batch_pages,

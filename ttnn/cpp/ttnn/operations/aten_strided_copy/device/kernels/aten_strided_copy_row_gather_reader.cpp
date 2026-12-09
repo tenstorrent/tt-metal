@@ -105,11 +105,11 @@ constexpr uint32_t SRC_ACCESSOR_CT_ARG = ct::COUNT;
 constexpr bool general_runs =
     get_compile_time_arg_val(TensorAccessorArgs<SRC_ACCESSOR_CT_ARG>().next_compile_time_args_offset()) != 0;
 
+using aten_strided_copy::POS_WORDS;  // (matrix, row, col)
 using row_gather::DRAM_ALIGN;
 using row_gather::FACE_DIM;
 using row_gather::NUM_FACES;
 using row_gather::TILE_DIM;               // validate() refuses any other tile shape
-constexpr uint32_t POS_WORDS = 3;         // (matrix, row, col)
 constexpr uint32_t NO_TILE = 0xFFFFFFFF;  // general path: no band open
 
 using G = row_gather::Geometry<tile_bytes>;
@@ -261,7 +261,8 @@ void kernel_main() {
                 const uint32_t row0_addr = slot_addr + tail_in_row_offset;
                 for (uint32_t r = 0; r < tile_rows[first + t]; ++r) {
                     const uint32_t dst = row0_addr + row_offset(r);
-                    noc_async_read_with_state(MEM_ZEROS_BASE + (dst & 15), dst, tail_bytes);
+                    noc_async_read_with_state(
+                        MEM_ZEROS_BASE + (dst & (NOC_L1_READ_ALIGNMENT_BYTES - 1)), dst, tail_bytes);
                 }
             }
         }

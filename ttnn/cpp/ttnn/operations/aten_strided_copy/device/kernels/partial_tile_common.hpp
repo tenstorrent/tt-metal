@@ -23,10 +23,12 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/tile_constants.h"
+#include "aten_strided_copy_args.hpp"
 
 namespace partial_tile {
 
-constexpr uint32_t TILE_DIM = 32;  // the op refuses any other tile shape
+constexpr uint32_t TILE_DIM = tt::constants::TILE_HEIGHT;  // the op refuses any other tile shape
 
 // One partial class's run table, read in place from the common-runtime-arg region (no copy in the prologue).
 template <uint32_t MAX_DATA_RUNS, uint32_t MAX_ZERO_RUNS>
@@ -38,8 +40,8 @@ struct ClassRuns {
     uint32_t zero[MAX_ZERO_RUNS];  // (start << 16) | length
 };
 
-FORCE_INLINE uint32_t run_start(uint32_t run) { return run >> 16; }
-FORCE_INLINE uint32_t run_length(uint32_t run) { return run & 0xFFFF; }
+FORCE_INLINE uint32_t run_start(uint32_t run) { return run >> aten_strided_copy::RUN_START_SHIFT; }
+FORCE_INLINE uint32_t run_length(uint32_t run) { return run & aten_strided_copy::RUN_LENGTH_MASK; }
 
 // Zero the class's zero runs of the slot at `slot_addr`, from MEM_ZEROS in MEM_ZEROS_SIZE-bounded pieces. The raw
 // stateful read must already point at this core (noc_async_read_set_state(get_noc_addr(MEM_ZEROS_BASE))). Runs start
@@ -111,8 +113,8 @@ struct ClassWalk {
 // read must already point at this core (noc_async_read_set_state(get_noc_addr(MEM_ZEROS_BASE))).
 template <uint32_t tile_bytes>
 struct ColumnTails {
-    static constexpr uint32_t FACE_DIM = 16;
-    static constexpr uint32_t face_bytes = tile_bytes / 4;
+    static constexpr uint32_t FACE_DIM = tt::constants::FACE_HEIGHT;
+    static constexpr uint32_t face_bytes = tile_bytes / (tt::constants::TILE_HW / tt::constants::FACE_HW);
     static constexpr uint32_t face_row_bytes = face_bytes / FACE_DIM;
     static constexpr uint32_t elem_bytes = face_row_bytes / FACE_DIM;
     uint32_t in_row_offset;  // in-tile offset of row 0's first padding column
@@ -129,7 +131,7 @@ struct ColumnTails {
         const uint32_t row0 = slot_addr + in_row_offset;
         for (uint32_t r = 0; r < rows; ++r) {
             const uint32_t dst = row0 + (r / FACE_DIM) * 2 * face_bytes + (r & (FACE_DIM - 1)) * face_row_bytes;
-            noc_async_read_with_state(MEM_ZEROS_BASE + (dst & 15), dst, bytes);
+            noc_async_read_with_state(MEM_ZEROS_BASE + (dst & (NOC_L1_READ_ALIGNMENT_BYTES - 1)), dst, bytes);
         }
     }
 };

@@ -34,22 +34,14 @@ enum class Regime : uint8_t {
     ELEMENT_GATHER_GENERAL
 };
 
+// INPUT_TAGGERS' result (tag_view_kind, then tag_alignment), on a view the contract check already admitted.
 struct ViewAxes {
     ViewKind view_kind;
     Alignment alignment;
 };
 
-// INPUT_TAGGERS (tag_view_kind, then tag_alignment), on a view the contract check already admitted.
-ViewAxes tag_view(
-    const std::vector<uint32_t>& src_shape,
-    const std::vector<uint32_t>& size,
-    const std::vector<int64_t>& stride,
-    int64_t storage_offset);
-
-Regime select_regime(const ViewAxes& axes, const std::vector<uint32_t>& size, const std::vector<int64_t>& stride);
-
-// The scalars the plan depends on: the memo key. Everything here is fixed by the program cache key (src spec,
-// attributes, the device's grid).
+// The scalars the plan depends on: the memo key. The program cache key holds the src spec, size and the plan's
+// structure_hash, not stride / storage_offset themselves (the override writes what they change).
 struct PlanInputs {
     std::vector<uint32_t> src_shape;  // src.logical_shape()
     uint32_t tile_bytes = 0;          // src page size (one 32x32 tile of src's dtype)
@@ -113,6 +105,10 @@ struct Plan {
     std::vector<KernelPlan> kernels;                   // in aten_strided_copy::kernel order
     bool share_semaphore = false;                      // one semaphore on kernel_cores, initial value 0
     std::vector<tt::tt_metal::CoreCoord> share_cores;  // busy cores in split order (logical)
+    // Everything above the compiled program depends on (kernels, core sets, compile-time args, CBs, the share group
+    // and every arg count and address slot), without the runtime-arg values: the part of the program cache key the
+    // view contributes. Two views with equal structure_hash differ only in what override_runtime_arguments writes.
+    uint64_t structure_hash = 0;
 };
 
 // Memoized on the inputs: create_descriptor and override_runtime_arguments look the same plan up by const&.

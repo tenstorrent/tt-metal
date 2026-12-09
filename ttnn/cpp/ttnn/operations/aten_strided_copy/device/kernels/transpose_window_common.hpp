@@ -24,14 +24,16 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/tile_constants.h"
+#include "aten_strided_copy_args.hpp"
 #include "work_split_common.hpp"
 
 namespace transpose_window {
 
-constexpr uint32_t TILE_DIM = 32;
-constexpr uint32_t FACE_DIM = 16;
+constexpr uint32_t TILE_DIM = tt::constants::TILE_HEIGHT;
+constexpr uint32_t FACE_DIM = tt::constants::FACE_HEIGHT;
 constexpr uint32_t DRAM_ALIGN = NOC_DRAM_READ_ALIGNMENT_BYTES;
-constexpr uint32_t ENTRY = 7;
+constexpr uint32_t ENTRY = aten_strided_copy::WINDOW_START_ENTRY;
 
 template <uint32_t R, uint32_t CLASS_WORDS>
 struct Args {

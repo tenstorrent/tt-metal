@@ -53,11 +53,13 @@ constexpr uint32_t MAX_DATA_RUNS = get_compile_time_arg_val(ct::MAX_DATA_RUNS);
 constexpr uint32_t MAX_ZERO_RUNS = get_compile_time_arg_val(ct::MAX_ZERO_RUNS);
 constexpr uint32_t SRC_CT = ct::COUNT;
 
-constexpr uint32_t face_bytes = tile_bytes / 4;
+constexpr uint32_t face_bytes = tile_bytes / (tt::constants::TILE_HW / tt::constants::FACE_HW);
 constexpr uint32_t face_row_bytes = face_bytes / row_light::FACE_DIM;
 constexpr uint32_t elem_bytes = face_row_bytes / row_light::FACE_DIM;
 constexpr uint32_t A = row_light::DRAM_ALIGN;
-static_assert(pitch >= tile_bytes + A - 16, "a slot holds the tile at any 16-B shift below 64");
+static_assert(
+    pitch >= tile_bytes + A - NOC_L1_READ_ALIGNMENT_BYTES,
+    "a slot holds the tile at any L1-aligned shift below the DRAM read alignment");
 using ClassRuns = partial_tile::ClassRuns<MAX_DATA_RUNS, MAX_ZERO_RUNS>;
 }  // namespace
 
@@ -114,7 +116,8 @@ void kernel_main() {
                 const row_light::Pos& p = walk.p;
                 const uint32_t tile = p.m * src_tiles_per_matrix + (p.row >> 5) * src_tile_cols + (p.col >> 5);
                 const uint32_t srow = p.row & (row_light::TILE_DIM - 1);
-                const uint32_t src_off = (srow >> 4) * 2 * face_bytes + (srow & 15) * face_row_bytes;
+                const uint32_t src_off =
+                    (srow / row_light::FACE_DIM) * 2 * face_bytes + (srow % row_light::FACE_DIM) * face_row_bytes;
                 const uint32_t slot = base + t * pitch;
                 const uint32_t a = slot + ((src_off - slot) & (A - 1));  // row 0 congruent to the source mod 64
                 tile_addr[t] = a;
@@ -146,7 +149,7 @@ void kernel_main() {
             for (uint32_t t = 0; t < extent; ++t) {
                 if (col_part[t]) {
                     const uint32_t d = tile_addr[t] + tail_offset;
-                    noc_async_read_with_state(MEM_ZEROS_BASE + (d & 15), d, tail_bytes);
+                    noc_async_read_with_state(MEM_ZEROS_BASE + (d & (NOC_L1_READ_ALIGNMENT_BYTES - 1)), d, tail_bytes);
                 }
             }
             noc_async_read_barrier();

@@ -55,9 +55,9 @@ constexpr bool zero_fill_in_writer = get_compile_time_arg_val(ct::ZERO_FILL_IN_W
 constexpr bool start_from_core_index = get_compile_time_arg_val(ct::START_FROM_INDEX) != 0;  // no per-core args
 constexpr uint32_t SRC_ACCESSOR_CT_ARG = ct::COUNT;
 
-constexpr uint32_t TILE_DIM = 32;  // validate() refuses any other tile shape
-constexpr uint32_t FACE_DIM = 16;
-constexpr uint32_t NUM_FACES = 4;
+constexpr uint32_t TILE_DIM = tt::constants::TILE_HEIGHT;  // validate() refuses any other tile shape
+constexpr uint32_t FACE_DIM = tt::constants::FACE_HEIGHT;
+constexpr uint32_t NUM_FACES = tt::constants::TILE_HW / tt::constants::FACE_HW;
 constexpr uint32_t face_bytes = tile_bytes / NUM_FACES;
 constexpr uint32_t face_row_bytes = face_bytes / FACE_DIM;
 constexpr uint32_t elem_bytes = face_row_bytes / FACE_DIM;
@@ -109,7 +109,7 @@ void kernel_main() {
         // Perf 2: the host's per-core start table (_reader_start_table): entry (7 words) [slots, digit 0, digit 1,
         // level 0 (m, row, col), first walk position]; a one-slot core runs no division (cols_from_16 f32 2857 -> 2511
         // ns). Its digits >= 2 stay 0 and levels >= 1 unset: the walk step after its last tile never feeds a read.
-        constexpr uint32_t ENT = 7;
+        constexpr uint32_t ENT = aten_strided_copy::FACE_START_ENTRY;
         constexpr uint32_t table_arg = start_arg + 2 + work_split::SPLIT_ARGS;
         const tt_l1_ptr uint32_t* tab = reinterpret_cast<const tt_l1_ptr uint32_t*>(get_common_arg_addr(table_arg));
         const tt_l1_ptr uint32_t* ent = tab + 1 + (get_relative_logical_y() * tab[0] + get_relative_logical_x()) * ENT;

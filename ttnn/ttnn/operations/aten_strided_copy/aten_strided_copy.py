@@ -237,32 +237,6 @@ def select_regime(axes, size, stride):
     return "tile_copy"  # Phase 0
 
 
-_BUILT_REGIMES = {
-    "tile_copy",
-    "row_gather",
-    "tile_copy_repeat",
-    "tile_transpose",
-    "element_gather_tile",
-    "element_gather_general",
-}
-
-
-def pre_transpose_view(src_shape, size, stride, storage_offset, axes):
-    """A transpose view (tile_transpose; element_gather_tile when its runs start mid-tile): the view before the transpose — the output's last two dims swapped back, so out[..., i, j] =
-    pre[..., j, i] — and its data-movement regime. A transpose view has an output column that is one run of storage
-    (stride[-2] == 1), so the pre-transpose view's output rows are runs: a rows / slice / expand view with the same runs,
-    hence the same alignment (asserted). Returns (pre_size, pre_stride, regime of the pre-transpose view)."""
-    pre_size = list(size[:-2]) + [size[-1], size[-2]]
-    pre_stride = list(stride[:-2]) + [stride[-1], stride[-2]]
-    pre_axes = dict(axes)
-    inputs = (tuple(src_shape), tuple(pre_size), tuple(pre_stride), storage_offset)
-    for name, tagger in INPUT_TAGGERS.items():
-        pre_axes[name] = tagger(inputs, pre_axes)
-    assert pre_axes["view_kind"] not in ("transpose", "general"), pre_axes
-    assert pre_axes["alignment"] == axes["alignment"], (pre_axes, axes)
-    return pre_size, pre_stride, select_regime(pre_axes, pre_size, pre_stride)
-
-
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------

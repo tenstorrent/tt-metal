@@ -12,7 +12,10 @@
 #include <mutex>
 
 #include <tt-metalium/constants.hpp>
+#include <tt-metalium/hal.hpp>
+#include <tt-metalium/math.hpp>
 #include <tt-metalium/work_split.hpp>
+#include <tt_stl/reflection.hpp>
 
 #include "kernels/aten_strided_copy_args.hpp"
 
@@ -29,7 +32,7 @@ using CtArg = std::variant<uint32_t, TensorRole>;
 
 constexpr I TILE = tt::constants::TILE_HEIGHT;
 constexpr I FACE = tt::constants::FACE_HEIGHT;
-constexpr I NUM_FACES = 4;
+constexpr I NUM_FACES = tt::constants::TILE_HW / tt::constants::FACE_HW;
 
 // ---- the Python module's knobs that genuinely vary per view (the ones it only ever set to one value collapse) ----
 constexpr I BLOCK_TILES_CAP = 32;                // output tiles per CB handshake / read barrier
@@ -50,13 +53,23 @@ constexpr I GATHER_STAGING_BUDGET = 192 * 1024;  // bytes of row_gather staging 
 constexpr I GATHER_SHARE_STAGERS = 1;            // shared staging: the reader stages alone
 constexpr I MAX_DRAM_READ_ALIGNMENT = 64;        // bytes, the largest NoC DRAM read alignment of the archs
 constexpr I ELEMENT_STAGE_BUDGET = 64 * 1024;    // bytes of SEGMENT staging per gathering RISC
+// chunks per row_shuffle reader push (one NoC transaction id each): the packer starts on the first chunks while the
+// rest are on the wire (Perf 1, measured: 4 of 16)
 constexpr I ROW_SHUFFLE_PUSH_CHUNKS = 4;
+// units: views of at most this many split each unit by face column (q-split, twice the cores); measured 32-token Qwen3
+// head split f32 4452 -> 3437 ns, while 32 units ran 3-5 % slower (Perf 2)
 constexpr I ROW_SHUFFLE_QSPLIT_MAX_UNITS = 16;
-constexpr I ROW_SHUFFLE_KF_BF16 = 8;
-constexpr I TRANSPOSE_WINDOW_SPLIT_ROW = 16;
-constexpr I TRANSPOSE_WINDOW_SPLIT_CAP = 64;
+constexpr I ROW_SHUFFLE_KF_BF16 = 8;  // faces per srcA unpack + math MOP batch, bfloat16 (Perf 3: 39 -> 12-14 ns/face)
+// faces per unpack-to-DEST batch, 4-byte dtypes (Perf 2: 77 -> 17 ns per face): face-column-major or q-split reads
+// deliver one face column at a time, chunk-major reads whole chunks
+constexpr I ROW_SHUFFLE_KF_WIDE_FACE_COLUMN = 8;
+constexpr I ROW_SHUFFLE_KF_WIDE_CHUNK = 16;
+// transposed window (Perf 2): the writer assembles pre-transpose rows [SPLIT_ROW, TILE) beside the reader (two RISCs
+// issuing reads), which needs the core's tiles in one block of at most SPLIT_CAP tiles (L1: two tile CBs + both RISCs'
+// staging, < 700 KB at 64 4-byte tiles); a core with more runs the reader alone
+constexpr I TRANSPOSE_WINDOW_SPLIT_ROW = FACE;  // rows: the split at the face boundary
+constexpr I TRANSPOSE_WINDOW_SPLIT_CAP = 64;    // tiles
 
-I cdiv(I a, I b) { return (a + b - 1) / b; }
 uint32_t u32(I v) { return static_cast<uint32_t>(v); }  // wraps mod 2^32, as the Python's `& _U32`
 
 struct Dim {
@@ -96,7 +109,7 @@ I out_tiles(const std::vector<I>& size) {
         v *= size[k];
     }
     const I H_o = n >= 2 ? size[n - 2] : 1;
-    return v * cdiv(H_o, TILE) * cdiv(size[n - 1], TILE);
+    return v * tt::div_up(H_o, TILE) * tt::div_up(size[n - 1], TILE);
 }
 
 std::array<I, 3> split_position(I e, I W, I H) { return {e / (W * H), (e % (W * H)) / W, e % W}; }
@@ -281,8 +294,8 @@ TileWalk derive_tile_walk(
     const std::vector<I>& src, const std::vector<I>& size, const std::vector<I>& stride, I offset) {
     const I W = src.back();
     const I H = src.size() >= 2 ? src[src.size() - 2] : 1;
-    const I stc = cdiv(W, TILE);
-    const I str = cdiv(H, TILE);
+    const I stc = tt::div_up(W, TILE);
+    const I str = tt::div_up(H, TILE);
     auto tile_of = [&](I e) {
         const I m = e / (W * H);
         const I rem = e % (W * H);
@@ -293,8 +306,8 @@ TileWalk derive_tile_walk(
     const size_t n = size.size();
     const I W_o = size[n - 1];
     const I H_o = n >= 2 ? size[n - 2] : 1;
-    const I otc = cdiv(W_o, TILE);
-    const I otr = cdiv(H_o, TILE);
+    const I otc = tt::div_up(W_o, TILE);
+    const I otr = tt::div_up(H_o, TILE);
     const auto base = tile_of(offset);
     TT_FATAL(base[1] == 0 && base[2] == 0, "tile_aligned view must start at in-tile position (0, 0)");
     const I tc_stride = otc > 1 ? tile_of(offset + TILE * stride[n - 1])[0] - base[0] : 0;
@@ -390,7 +403,7 @@ std::vector<uint32_t> class_run_table(I cls, I valid_rows, I valid_cols, I face_
     std::vector<uint32_t> data_runs;
     std::vector<uint32_t> zero_runs;
     for (const auto& sg : segments) {
-        (sg.data ? data_runs : zero_runs).push_back(u32((sg.a << 16) | (sg.b - sg.a)));
+        (sg.data ? data_runs : zero_runs).push_back(u32((sg.a << asc::RUN_START_SHIFT) | (sg.b - sg.a)));
     }
     TT_FATAL(
         data_runs.size() <= asc::MAX_DATA_RUNS && zero_runs.size() <= asc::MAX_ZERO_RUNS,
@@ -429,18 +442,17 @@ struct RgWalk {
 };
 
 RgWalk derive_row_gather_walk(
-    const std::vector<I>& src, const std::vector<I>& size, const std::vector<I>& stride, I offset, I group_cap) {
-    (void)offset;
+    const std::vector<I>& src, const std::vector<I>& size, const std::vector<I>& stride, I group_cap) {
     RgWalk rg;
     const I W = src.back();
     const I H = src.size() >= 2 ? src[src.size() - 2] : 1;
-    const I stc = cdiv(W, TILE);
-    const I str = cdiv(H, TILE);
+    const I stc = tt::div_up(W, TILE);
+    const I str = tt::div_up(H, TILE);
     const size_t n = size.size();
     const I W_o = size[n - 1];
     const I H_o = n >= 2 ? size[n - 2] : 1;
-    const I otc = cdiv(W_o, TILE);
-    const I otr = cdiv(H_o, TILE);
+    const I otc = tt::div_up(W_o, TILE);
+    const I otr = tt::div_up(H_o, TILE);
     const I t_h = n >= 2 ? stride[n - 2] : 0;
     const Dim tc{otc, otc > 1 ? TILE * stride[n - 1] : 0, 1};
     const Dim tr{otr, otr > 1 ? TILE * t_h : 0, otc};
@@ -647,7 +659,7 @@ Staging row_gather_staging(I face_row_bytes) {
     const I general_half_per_tile = TILE * std::max(align, face_row_bytes);
     const I general_per_tile = 2 * general_half_per_tile + TILE * 4;
     const I piece =
-        std::max(2 * (face_row_bytes + align), face_row_bytes + cdiv(face_bytes + align, GATHER_MERGE_ROWS));
+        std::max(2 * (face_row_bytes + align), face_row_bytes + tt::div_up(face_bytes + align, GATHER_MERGE_ROWS));
     const I uniform_per_tile = TILE * (piece + align);
     return {general_half_per_tile, std::max(general_per_tile, uniform_per_tile), piece + align};
 }
@@ -705,7 +717,7 @@ Plan tile_family_plan(
         valid_cols = tw.valid_cols;
         tensor_out_tiles = tw.tensor_out_tiles;
     } else if (element) {
-        eg = derive_row_gather_walk(src, size, stride, offset, 1);
+        eg = derive_row_gather_walk(src, size, stride, 1);
         const Walk walk = transpose ? transpose_dst_strides(eg.walk, 0, 1) : eg.walk;
         reader_walk = writer_walk = walk;
         bool any_repeat = false;
@@ -724,7 +736,7 @@ Plan tile_family_plan(
         tensor_out_tiles = eg.tensor_out_tiles;
         face_mode = regime == Regime::ELEMENT_GATHER_TILE && runs_aligned_at(src, size, stride, offset, FACE);
     } else {
-        rg = derive_row_gather_walk(src, size, stride, offset, GATHER_GROUP_EXTENT);
+        rg = derive_row_gather_walk(src, size, stride, GATHER_GROUP_EXTENT);
         if (transpose) {
             rg.walk = transpose_dst_strides(rg.walk, rg.col_dim, rg.row_dim);
         }
@@ -755,7 +767,7 @@ Plan tile_family_plan(
     const bool zero_fill_in_writer = (valid_rows < TILE || valid_cols < TILE) && !transpose;
     const bool dst_walk = num_repeat_dims > 0 || transpose;
     const uint32_t cb_reader_out = transpose ? asc::cb::SRC_TILES : asc::cb::TILE_BLOCK;
-    I num_cores_target = std::min(grid_cells, std::max<I>(1, cdiv(tensor_out_tiles, min_tiles_per_core)));
+    I num_cores_target = std::min(grid_cells, std::max<I>(1, tt::div_up(tensor_out_tiles, min_tiles_per_core)));
     std::optional<std::pair<I, I>> share;
     if (rg_regime && !transpose && !light) {
         share = share_group_shape(rg, tensor_out_tiles, grid_cells);
@@ -789,7 +801,7 @@ Plan tile_family_plan(
     const I u2 = units_2;
     const I n1 = u1 != 0 ? static_cast<I>(corerange_to_cores(group_1, std::nullopt, true).size()) : 0;
     const std::vector<I> split_args{rect_w, static_cast<I>(assignments.size()), n1, u1, u2, split_unit};
-    const I table_cores = rect_w * cdiv(num_cores_target, rect_w);
+    const I table_cores = rect_w * tt::div_up(num_cores_target, rect_w);
     for (size_t k = 0; k < assignments.size(); ++k) {
         TT_FATAL(
             static_cast<I>(assignments[k].core.y) * rect_w + static_cast<I>(assignments[k].core.x) == static_cast<I>(k),
@@ -799,7 +811,7 @@ Plan tile_family_plan(
     }
     CoreRangeSet kernel_cores;
     if (spread && from_index) {
-        kernel_cores = rect_cores(rect_w, cdiv(num_cores_target, rect_w));
+        kernel_cores = rect_cores(rect_w, tt::div_up(num_cores_target, rect_w));
     } else {
         kernel_cores = all_cores;
         const I k = static_cast<I>(assignments.size()) - 1;
@@ -834,7 +846,7 @@ Plan tile_family_plan(
             plan_tiles = share->first * share->second;
         }
     }
-    const I num_blocks_max = cdiv(core_slots_max, block_tiles);
+    const I num_blocks_max = tt::div_up(core_slots_max, block_tiles);
     const I cb_depth_blocks = std::min(TILE_CB_DEPTH, num_blocks_max);
     const bool reader_pads = (valid_rows < TILE || valid_cols < TILE) && !zero_fill_in_writer;
     const bool col_tails = valid_cols < TILE && valid_cols != FACE;
@@ -882,7 +894,7 @@ Plan tile_family_plan(
         stage_bytes = block_tiles * stage.bytes_per_tile;
         if (share.has_value()) {
             const I share_set_bytes = plan_tiles * stage.uniform_per_piece + MAX_DRAM_READ_ALIGNMENT;
-            stage_bytes = std::max(stage_bytes, cdiv(TILE, share->first) * share_set_bytes);
+            stage_bytes = std::max(stage_bytes, tt::div_up(TILE, share->first) * share_set_bytes);
         }
         plan_page_bytes = 4 * (asc::PLAN_HEADER_WORDS + asc::PLAN_BAND_WORDS * plan_tiles);
         plan.cbs.push_back(cb_plan(asc::cb::SRC_STAGING, stage_bytes, stage_bytes, CbFormat::SRC_DTYPE));
@@ -1319,10 +1331,10 @@ std::optional<Shuffle> row_shuffle_plan(
         n_batch *= src[k];
     }
     const I ct_n = d / TILE;
-    const I br = cdiv(b, TILE);
-    const I ar = cdiv(a, TILE);
-    const I a16 = cdiv(a, FACE);
-    const I b16 = cdiv(b, FACE);
+    const I br = tt::div_up(b, TILE);
+    const I ar = tt::div_up(a, TILE);
+    const I a16 = tt::div_up(a, FACE);
+    const I b16 = tt::div_up(b, FACE);
     return Shuffle{
         .units = n_batch * b16 * a16 * ct_n,
         .a16 = a16,
@@ -1341,26 +1353,22 @@ Plan row_shuffle_descriptor_plan(const PlanInputs& in, const std::vector<I>& siz
     const I gx = in.grid_x;
     const I gy = in.grid_y;
     const bool wide = in.dtype != DataType::BFLOAT16;
-    const I face_bytes = FACE * FACE * in.element_size;
-    const I tile_bytes = NUM_FACES * face_bytes;
+    const I tile_bytes = in.tile_bytes;
+    const I face_bytes = tile_bytes / NUM_FACES;
     const I chunk_bytes = 2 * face_bytes;
-    const bool four_byte = face_bytes >= 1024;
+    const bool four_byte = in.element_size == sizeof(uint32_t);  // 1-KiB faces: face reads / two-piece writes pay off
     const I nq = sh.units <= ROW_SHUFFLE_QSPLIT_MAX_UNITS ? 1 : 2;
     const I units = sh.units * (2 / nq);
     I n_cores = std::min(gx * gy, units);
-    const I per_core = cdiv(units, n_cores);
-    n_cores = cdiv(units, per_core);
-    std::vector<CoreRange> ranges;
-    for (I y = 0; y < cdiv(n_cores, gx); ++y) {
-        const I x_end = std::min(gx, n_cores - y * gx) - 1;
-        ranges.emplace_back(CoreCoord(0, y), CoreCoord(x_end, y));
-    }
+    const I per_core = tt::div_up(units, n_cores);
+    n_cores = tt::div_up(units, per_core);
     const I depth = per_core > 1 ? 2 : 1;
     const bool split_push = per_core == 1;
     const bool face_major = nq == 2 && per_core == 1 && four_byte;
     const I ws = (four_byte && (nq == 1 || face_major)) ? 2 : 1;
     const I halves = (split_push && nq == 2) ? 2 : 1;
-    const I kf = four_byte ? ((face_major || nq == 1) ? 8 : 16) : ROW_SHUFFLE_KF_BF16;
+    const I kf = four_byte ? ((face_major || nq == 1) ? ROW_SHUFFLE_KF_WIDE_FACE_COLUMN : ROW_SHUFFLE_KF_WIDE_CHUNK)
+                           : ROW_SHUFFLE_KF_BF16;
     constexpr I PAGE_FACES = 4;
     const I push_pages = 2 * ROW_SHUFFLE_PUSH_CHUNKS;
     const I unit_bytes = FACE * nq * face_bytes;
@@ -1369,7 +1377,8 @@ Plan row_shuffle_descriptor_plan(const PlanInputs& in, const std::vector<I>& siz
     Plan plan;
     plan.kind = ProgramKind::ROW_SHUFFLE;
     plan.tensor_out_tiles = u32(out_tiles(size));
-    plan.kernel_cores = CoreRangeSet(ranges).merge_ranges();
+    // the first n_cores of the grid, row by row (the kernels' row-major core index)
+    plan.kernel_cores = num_cores_to_corerangeset(u32(n_cores), CoreCoord(gx, gy), true);
     plan.cbs.push_back(cb_plan(asc::cb::SRC_TILES, depth * unit_bytes, tile_bytes, CbFormat::TRANSPOSE_FORMAT));
     plan.cbs.push_back(cb_plan(asc::cb::TILE_BLOCK, depth * unit_bytes, face_bytes, CbFormat::TRANSPOSE_FORMAT, true));
     if (has_zero) {
@@ -1471,11 +1480,11 @@ struct Spread {
 
 Spread spread_split(const PlanInputs& in, I tiles, const Walk& walk) {
     const CoreCoord grid(in.grid_x, in.grid_y);
-    const I target = std::min<I>(in.grid_x * in.grid_y, std::max<I>(1, tiles));  // one tile per core
+    const I target = std::min<I>(in.grid_x * in.grid_y, std::max<I>(1, tt::div_up(tiles, MIN_TILES_PER_CORE_SPREAD)));
     const CoreRangeSet core_set = num_cores_to_corerangeset(u32(target), grid, true);
     Spread s{};
     s.rect_w = std::min<I>(target, in.grid_x);
-    s.rect_h = cdiv(target, s.rect_w);
+    s.rect_h = tt::div_up(target, s.rect_w);
     const auto [num_cores, all_cores, g1, g2, units_1, units_2] = split_work_to_cores(core_set, u32(tiles), true);
     s.u1 = units_1;
     s.u2 = units_2;
@@ -1503,7 +1512,7 @@ Plan row_light_plan(
     const std::vector<I>& size,
     const std::vector<I>& stride,
     I offset) {
-    const RgWalk rg = derive_row_gather_walk(src, size, stride, offset, 1);
+    const RgWalk rg = derive_row_gather_walk(src, size, stride, 1);
     TT_FATAL(rg.valid_rows == 1, "aten_strided_copy: the light row path needs one valid row per tile");
     const Walk& walk = rg.walk;
     const I W = rg.W;
@@ -1595,7 +1604,7 @@ Plan transpose_window_plan(
     const std::vector<I>& size,
     const std::vector<I>& stride,
     I offset) {
-    const RgWalk rg = derive_row_gather_walk(src, size, stride, offset, 1);
+    const RgWalk rg = derive_row_gather_walk(src, size, stride, 1);
     TT_FATAL(consecutive_rows(rg), "aten_strided_copy: the transposed-window path needs consecutive source rows");
     TT_FATAL(rg.col_dim == 0 && rg.row_dim == 1, "aten_strided_copy: the transposed-window walk has a gather dim");
     const Walk walk = transpose_dst_strides(rg.walk, 0, 1);
@@ -1611,7 +1620,7 @@ Plan transpose_window_plan(
     const bool split = core_max <= TRANSPOSE_WINDOW_SPLIT_CAP;
     const I split_row = split ? TRANSPOSE_WINDOW_SPLIT_ROW : 0;
     const I block_tiles = std::min(core_max, split ? TRANSPOSE_WINDOW_SPLIT_CAP : BLOCK_TILES_CAP);
-    const I num_blocks_max = cdiv(core_max, block_tiles);
+    const I num_blocks_max = tt::div_up(core_max, block_tiles);
     TT_FATAL(!split || num_blocks_max == 1, "aten_strided_copy: the window writer half needs one-block cores");
 
     const I valid_rows = rg.valid_rows;
@@ -1674,9 +1683,9 @@ Plan transpose_window_plan(
         cb_plan(asc::cb::TILE_BLOCK, depth * block_tiles * tile_bytes, tile_bytes, CbFormat::TRANSPOSE_FORMAT));
     plan.cbs.push_back(cb_plan(asc::cb::SRC_STAGING, stage_bytes, stage_bytes, CbFormat::SRC_DTYPE));
     if (split) {
-        // one 16-B signal page, two deep: the Python's (32, 16)
-        constexpr I SYNC_PAGE = 16;
-        plan.cbs.push_back(cb_plan(asc::cb::WINDOW_SYNC, 2 * SYNC_PAGE, SYNC_PAGE, CbFormat::TRANSPOSE_FORMAT));
+        // a data-less signal page of the smallest CB page (the L1 alignment), two deep: the Python's (32, 16)
+        const I sync_page = hal::get_l1_alignment();
+        plan.cbs.push_back(cb_plan(asc::cb::WINDOW_SYNC, 2 * sync_page, sync_page, CbFormat::TRANSPOSE_FORMAT));
     }
 
     KernelPlan reader;
@@ -1773,8 +1782,7 @@ Plan build_plan(const PlanInputs& in) {
             "aten_strided_copy: the pre-transpose view is itself transposed or general");
         TT_FATAL(pre_axes.alignment == axes.alignment, "aten_strided_copy: the pre-transpose view changes alignment");
         const Regime inner = regime_of(pre_axes, pre_size, pre_stride);
-        if (inner == Regime::ROW_GATHER &&
-            consecutive_rows(derive_row_gather_walk(src, pre_size, pre_stride, offset, 1))) {
+        if (inner == Regime::ROW_GATHER && consecutive_rows(derive_row_gather_walk(src, pre_size, pre_stride, 1))) {
             return transpose_window_plan(in, src, pre_size, pre_stride, offset);
         }
         return tile_family_plan(in, src, pre_size, pre_stride, offset, inner, true);
@@ -1790,6 +1798,45 @@ Plan build_plan(const PlanInputs& in) {
         return row_light_plan(in, src, size, stride, offset);
     }
     return tile_family_plan(in, src, size, stride, offset, regime, false);
+}
+
+// Plan::structure_hash: what generic_op's descriptor hash covered (kernel sources, core sets, compile-time args,
+// configs, CBs, the semaphore) plus every common-arg count, address slot and per-core arg list's core and length.
+// The runtime-arg values are left out: override_runtime_arguments writes them on every hit.
+uint64_t structure_hash(const Plan& plan) {
+    uint64_t hash = ttsl::hash::hash_objects_with_default_seed(
+        plan.kind,
+        plan.tensor_out_tiles,
+        plan.kernel_cores,
+        plan.cbs.size(),
+        plan.kernels.size(),
+        plan.share_semaphore,
+        plan.share_cores.size());
+    for (const CbPlan& cb : plan.cbs) {
+        hash = ttsl::hash::hash_objects(hash, cb.index, cb.total_size, cb.page_size, cb.format, cb.face_tile);
+    }
+    for (const KernelPlan& kp : plan.kernels) {
+        hash = ttsl::hash::hash_objects(
+            hash,
+            kp.source,
+            kp.role,
+            kp.compile_time_args,
+            kp.common_args.size(),
+            kp.address_slots,
+            kp.append_share_coords,
+            kp.share_sem_ct_slot,
+            kp.fp32_dest_acc_en,
+            kp.unpack_to_dest_on_src_tiles,
+            kp.core_args.size());
+        for (const auto& [core, args] : kp.core_args) {
+            hash = ttsl::hash::hash_objects(hash, core.x, core.y, args.size());
+        }
+    }
+    // the share group's NoC coordinates are common-arg values create_descriptor appends: kept by the key, not rewritten
+    for (const CoreCoord& core : plan.share_cores) {
+        hash = ttsl::hash::hash_objects(hash, core.x, core.y);
+    }
+    return hash;
 }
 
 std::vector<int64_t> memo_key(const PlanInputs& in) {
@@ -1809,22 +1856,6 @@ std::vector<int64_t> memo_key(const PlanInputs& in) {
 
 }  // namespace
 }  // namespace planner_impl
-
-ViewAxes tag_view(
-    const std::vector<uint32_t>& src_shape,
-    const std::vector<uint32_t>& size,
-    const std::vector<int64_t>& stride,
-    int64_t storage_offset) {
-    return planner_impl::tag(
-        std::vector<int64_t>(src_shape.begin(), src_shape.end()),
-        std::vector<int64_t>(size.begin(), size.end()),
-        stride,
-        storage_offset);
-}
-
-Regime select_regime(const ViewAxes& axes, const std::vector<uint32_t>& size, const std::vector<int64_t>& stride) {
-    return planner_impl::regime_of(axes, std::vector<int64_t>(size.begin(), size.end()), stride);
-}
 
 PlanInputs plan_inputs(const AtenStridedCopyParams& params, const Tensor& src) {
     PlanInputs in;
@@ -1854,6 +1885,7 @@ const Plan& solve_plan(const PlanInputs& inputs) {
         return *it->second;
     }
     auto plan = std::make_unique<Plan>(planner_impl::build_plan(inputs));
+    plan->structure_hash = planner_impl::structure_hash(*plan);
     const Plan& ref = *plan;
     cache.emplace(std::move(key), std::move(plan));
     return ref;

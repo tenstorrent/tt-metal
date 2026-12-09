@@ -38,12 +38,14 @@
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"  // MaybeDeviceZoneScope: permanent stage zones
 #include "api/dataflow/noc.h"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
+#include "api/tile_constants.h"
+#include "aten_strided_copy_args.hpp"
 
 namespace row_gather {
 
-constexpr uint32_t TILE_DIM = 32;
-constexpr uint32_t FACE_DIM = 16;
-constexpr uint32_t NUM_FACES = 4;
+constexpr uint32_t TILE_DIM = tt::constants::TILE_HEIGHT;
+constexpr uint32_t FACE_DIM = tt::constants::FACE_HEIGHT;
+constexpr uint32_t NUM_FACES = tt::constants::TILE_HW / tt::constants::FACE_HW;
 constexpr uint32_t DRAM_ALIGN = NOC_DRAM_READ_ALIGNMENT_BYTES;
 constexpr uint32_t MAX_TRIDS = NOC_MAX_TRANSACTION_ID;                       // ids 1..15 (0 = untagged)
 constexpr uint32_t READS_PER_TRID = (NOC_MAX_TRANSACTION_ID_COUNT + 1) / 2;  // outstanding reads per id, with margin
@@ -283,7 +285,8 @@ FORCE_INLINE uint32_t first_row_of_class(uint32_t lo, uint32_t row_begin, uint32
 FORCE_INLINE void share_signal(const ShareGroup& group) {
     for (uint32_t m = 0; m < group.n; ++m) {
         const uint32_t xy = group.coords[m];
-        noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, group.sem_addr), 1);
+        noc_semaphore_inc(
+            get_noc_addr(xy & aten_strided_copy::NOC_X_MASK, xy >> aten_strided_copy::NOC_Y_SHIFT, group.sem_addr), 1);
     }
 }
 
@@ -417,8 +420,8 @@ FORCE_INLINE void gather_rows_shared(
             continue;
         }
         const uint32_t xy = group.coords[o];
-        const uint32_t ox = xy & 0xFFFF;
-        const uint32_t oy = xy >> 16;
+        const uint32_t ox = xy & aten_strided_copy::NOC_X_MASK;
+        const uint32_t oy = xy >> aten_strided_copy::NOC_Y_SHIFT;
         noc.set_async_read_state<NocOptions::DEFAULT, G::face_row_bytes>(
             owner_ep, G::face_row_bytes, {.noc_x = ox, .noc_y = oy, .addr = stage_base});
         for (uint32_t r = r_first; r < o_hi; r += row_step) {
