@@ -188,9 +188,11 @@ Next steps:
 - The diagnostic job has not run yet: `diag1594` waits on the lock (held shared by ttproject's spilled checks, pid
   1222780 on blx04, since 02:21 EST; Quad task 15473 ahead of it).
 - The hand-off text is in `tt-project/t1594/handoff1594.py` (`waiting` wrote run 6082's result.json; the wake runs
-  `handoff1594.py done <reading file>` with its reading of the diagnostic lines). The wait's on_pass_cmd,
-  `tt-project/t1594/diagpass1594.sh`, writes the job's rc and diag1594.py's lines to
-  /home/smarton/fasth3/data/t1594/DIAG.txt and then wakes a worker.
+  `handoff1594.py done <reading file>` with its reading of the diagnostic lines). The wake first runs
+  `tt-project/t1594/diagread1594.sh`: it writes the job's rc and diag1594.py's lines to
+  /home/smarton/fasth3/data/t1594/DIAG.txt and prints them. The wait has no on_pass_cmd: run 6082's hand-off was
+  sent back because diagpass1594.sh wrote no hand-off (an on_pass_cmd must record done itself); the lines need a
+  worker's judgement, so run 6099 wrote the waiting hand-off again without one.
 - The job was started as `ttp detach diag1594 --lock yyz2-d26u08 --idle-ok "waits on the yyz2-d26u08 lock" --
   tt-project/t1594/chain1594.sh _job x1-073331 400 flashon-d26x diag.env` (`--step` cannot go with `--lock`).
   To send it again: `tt-project/t1594/stage1594.sh small` and `stage1594.sh task tt-project/t1594/diag.env` are

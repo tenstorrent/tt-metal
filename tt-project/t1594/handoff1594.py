@@ -132,10 +132,10 @@ def main():
             "retry_when": PROBE,
             "retry_after_s": 600,
             "wake_tier": "standard",
-            "on_pass_cmd": "/home/smarton/fasth3/tt-metal/tt-project/t1594/diagpass1594.sh",
             "next_step": (
-                "Read the last section of tt-project/t1594/NOTES.md and /home/smarton/fasth3/data/t1594/DIAG.txt "
-                "(diagpass1594.sh wrote it: the job's rc and diag1594.py's lines). rc 0: write the reading to a "
+                "Read the last section of tt-project/t1594/NOTES.md, then run tt-project/t1594/diagread1594.sh "
+                "(it prints the job's rc and diag1594.py's lines; a worker must judge them, so the wait has no "
+                "on_pass_cmd). rc 0: write the reading to a "
                 "file, one note to Quad only if a chip is named, then `python3 tt-project/t1594/handoff1594.py "
                 "done <reading file>`. rc 75 or 7: send the job again once with a new tag and wait again. rc 6 or "
                 "9: quote the first error line and the last 20 log lines, then hand off done without the reading."),
