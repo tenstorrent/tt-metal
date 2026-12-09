@@ -412,9 +412,16 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
         std::optional<DataType> lane_dtype;
         for (const auto& activation : attributes.post_activations) {
             if (activation.type() == unary::UnaryOpType::TYPECAST) {
-                if (const auto target_dtype = unary::utils::typecast_target_dtype(activation)) {
-                    lane_dtype = target_dtype;
-                }
+                const auto target_dtype = unary::utils::typecast_target_dtype(activation);
+                const bool lane_is_float = lane_dtype.has_value() && tt::tt_metal::is_floating_point(*lane_dtype);
+                const bool to_float = target_dtype == DataType::FLOAT32 || target_dtype == DataType::BFLOAT16;
+                TT_FATAL(
+                    to_float || target_dtype == (lane_is_float ? DataType::INT32 : input_tensor_a.dtype()),
+                    "Post activation cast to {} is not supported for 8-bit subtract and multiply. A cast is accepted "
+                    "only to the input dtype {}, or through FLOAT32 or BFLOAT16 and back to INT32.",
+                    target_dtype.value_or(DataType::INVALID),
+                    input_tensor_a.dtype());
+                lane_dtype = target_dtype;
             } else {
                 TT_FATAL(
                     !lane_dtype.has_value() || !tt::tt_metal::is_floating_point(*lane_dtype),
@@ -422,6 +429,7 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
                     "accepted between a cast to a floating-point dtype and the cast back to an integer dtype.",
                     activation.type(),
                     lane_dtype.value_or(DataType::INT32));
+                unary::validate_integer_input_dtype({activation}, DataType::INT32);
             }
         }
         TT_FATAL(

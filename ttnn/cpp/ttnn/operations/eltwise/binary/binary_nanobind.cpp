@@ -85,7 +85,7 @@ constexpr auto kMixedFloatFamilyFootnote =
 constexpr auto kSubtractDtypeFootnote =
     R"doc(Operands may mix float-family dtypes (BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32); all other dtype pairs must match.
 
-            UINT8 and INT8 results are returned in the input dtype and wrap modulo 256 on overflow. A scalar operand must be an integer within the dtype's range. Output activations run on the wrapped result and must end in an integer dtype. Between a cast to a floating-point dtype and the cast back, only casts are accepted. Input activations are not supported for these dtypes.)doc";
+            UINT8 and INT8 results are returned in the input dtype and wrap modulo 256 on overflow. A scalar operand must be an integer within the dtype's range. Output activations run on the wrapped result and must end in an integer dtype. A cast among them is accepted only to the input dtype, or through FLOAT32 or BFLOAT16 and back to INT32 with only casts in between. Input activations are not supported for these dtypes.)doc";
 constexpr auto kSameDtypeRequiredFootnote = R"doc(Operands must have the same dtype.)doc";
 constexpr auto kBitwiseScalarFootnote = R"doc(Operands must have the same dtype.
 
@@ -102,7 +102,7 @@ constexpr auto kMulDtypeFootnote =
 
             When one operand is float-family and the other is INT32 or UINT32 (range: [0, 4294967295]), the integer operand is automatically typecast to the float operand's dtype before device execution; output dtype follows the promoted float dtype.
 
-            UINT8 and INT8 results are returned in the input dtype and wrap modulo 256 on overflow. A scalar operand must be an integer within the dtype's range. Output activations run on the wrapped result and must end in an integer dtype. Between a cast to a floating-point dtype and the cast back, only casts are accepted. Input activations are not supported for these dtypes.)doc";
+            UINT8 and INT8 results are returned in the input dtype and wrap modulo 256 on overflow. A scalar operand must be an integer within the dtype's range. Output activations run on the wrapped result and must end in an integer dtype. A cast among them is accepted only to the input dtype, or through FLOAT32 or BFLOAT16 and back to INT32 with only casts in between. Input activations are not supported for these dtypes.)doc";
 constexpr auto kDivideDtypeFootnote =
     R"doc(Operands may mix float-family dtypes (BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32); all other dtype pairs must match.
 

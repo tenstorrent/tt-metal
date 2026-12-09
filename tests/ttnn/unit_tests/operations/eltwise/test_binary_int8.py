@@ -232,6 +232,46 @@ def test_sub_mul_int8_post_activation_integer_casts(device, ttnn_op, torch_op):
     assert torch.equal(ttnn.to_torch(output_tensor), torch_output_tensor)
 
 
+@pytest.mark.parametrize(
+    "cast_dtype", [ttnn.DataType.UINT16, ttnn.DataType.UINT32, ttnn.DataType.UINT8, ttnn.DataType.BFLOAT8_B]
+)
+@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
+def test_sub_mul_int8_rejects_post_activation_cast_to_other_dtype(device, expect_error, ttnn_op, cast_dtype):
+    a = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.int8), device)
+    b = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.int8), device)
+    cast = ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.INT32.value, cast_dtype.value)
+    with expect_error(RuntimeError, r"Post activation cast to .* is not supported"):
+        ttnn_op(a, b, activations=[ttnn.UnaryOpType.NEG, cast, ttnn.UnaryOpType.RELU])
+
+
+@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
+def test_sub_mul_int8_rejects_post_activation_signedness_change_through_float(device, expect_error, ttnn_op):
+    a = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.int8), device)
+    b = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.int8), device)
+    activations = [
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.INT32.value, ttnn.DataType.UINT8.value),
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.UINT8.value, ttnn.DataType.FLOAT32.value),
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.FLOAT32.value, ttnn.DataType.INT32.value),
+    ]
+    with expect_error(RuntimeError, r"Post activation cast to .* is not supported"):
+        ttnn_op(a, b, activations=activations)
+
+
+@pytest.mark.parametrize("cast_first", [False, True])
+@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
+def test_sub_mul_int8_rejects_post_activation_without_integer_form(device, expect_error, ttnn_op, cast_first):
+    # Activations are validated for an int32 value, including the ones after a cast.
+    a = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.int8), device)
+    b = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.int8), device)
+    to_float = ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.INT32.value, ttnn.DataType.FLOAT32.value)
+    to_int = ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.FLOAT32.value, ttnn.DataType.INT32.value)
+    activations = (
+        [to_float, to_int, ttnn.UnaryOpType.EXP] if cast_first else [ttnn.UnaryOpType.NEG, ttnn.UnaryOpType.EXP]
+    )
+    with expect_error(RuntimeError, r"does not support integer input dtype"):
+        ttnn_op(a, b, activations=activations)
+
+
 @pytest.mark.parametrize("activation_arg", ["input_tensor_a_activations", "input_tensor_b_activations"])
 @pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
 def test_sub_mul_int8_rejects_activations(device, expect_error, ttnn_op, activation_arg):
