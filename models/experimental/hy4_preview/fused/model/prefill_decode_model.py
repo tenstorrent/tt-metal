@@ -298,7 +298,9 @@ class PrefillDecodeModel:
         pool's index-key store is 8 slots of max_positions (Stack.set_indexer's shape: 8 x max_positions / 8,192 key
         frames whatever the pool has). "auto": K slots of max_positions, K the fewest that hold the pool
         (kv_store/frames.py key_slots_for; with pool_frames="auto" the pool and K are solved together, pool_for: the
-        keys' bytes come out of the pool's room); a number: that many slots (1 .. 8; the pool at most its frames).
+        keys' bytes come out of the pool's room); "frame": frame-major index-key pool of ``pool_frames`` frames
+        (``[pool_frames * full_layers, 1, 256, 128]``, ``cap == 1``, required for direct-DRAM NIXL transfer with
+        packed per-frame descriptors); a number: that many slots (1 .. 8; the pool at most its frames).
         The decode side's programs are the same (the key tensor's shape and address aside): its rows read and
         append keys through their frame tables only (DecodeModel: a key store of fewer slots).
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
@@ -375,7 +377,7 @@ class PrefillDecodeModel:
         self.bench = self.pool = self.copies = None
         self.pool_frames = self.bench_frames = 0
         if key_slots is None:
-            key_slots = os.environ.get("HY4_KEY_SLOTS", "") or "frame"
+            key_slots = os.environ.get("HY4_KEY_SLOTS", "") or "auto"
         if key_slots == "off" or not self.pooled:
             key_slots = None  # ("off": 8 slots of max_positions; in place there is no pool: the stack's caches, 8 rows)
         self.key_slots = key_slots if key_slots in (None, "auto", "frame") else int(key_slots)

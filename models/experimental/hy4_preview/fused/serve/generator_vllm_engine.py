@@ -145,8 +145,36 @@ def mock_bench(mesh_device, layers: int, max_positions: int):
 
 def keeps_logits() -> bool:
     """Whether the launch builds its model with logits (``keep_logits`` in HY4_VLLM_MODEL_ARGS): what is known of it
-    before the model exists, when the plugin reads the class's capabilities."""
-    return bool(json.loads(os.environ.get(MODEL_ARGS_ENV, "{}")).get("keep_logits", False))
+    before the model exists, when the plugin reads the class's capabilities. Defaults to True so standard
+    vllm-tt-plugin launches (which have no ``greedy_tokens_only`` admission gate) serve real logprobs and
+    stochastic sampling instead of synthetic one-hot logits."""
+    return bool(json.loads(os.environ.get(MODEL_ARGS_ENV, "{}")).get("keep_logits", True))
+
+
+def _configured_prefill_grid() -> int:
+    """The configured prefill continuation grid from HY4_VLLM_MODEL_ARGS (default 4,096)."""
+    args = json.loads(os.environ.get(MODEL_ARGS_ENV, "{}"))
+    if args.get("prefill_grid") is not None:
+        return int(args["prefill_grid"])
+    if args.get("prefill_long") is False and args.get("prefill_short"):
+        short = args["prefill_short"]
+        if isinstance(short, str):
+            short = [int(v) for v in short.split(",") if v]
+        elif isinstance(short, (list, tuple)):
+            short = [int(v) for v in short]
+        else:
+            short = [int(short)]
+        return max(short)
+    return 4096
+
+
+def _draft_loop_import_error() -> str | None:
+    """Return None if ``vllm_tt_plugin.hy4`` (required by ``_block_pass`` / ``_deal``) is importable, else reason."""
+    try:
+        importlib.import_module("models.experimental.hy4_preview.fused.serve.engine")
+    except ImportError as exc:
+        return str(exc)
+    return None
 
 
 class HostSamplingRefused(RuntimeError):
@@ -222,6 +250,13 @@ class HYV4EngineForCausalLM:
         self.one_hot = os.environ.get(ONE_HOT_ENV, "1") != "0"  # (host-sampled decode steps without logits: greedy)
         # verify blocks: rows of the widest block (1: the model has no drafts)
         self.max_block = int(getattr(model, "max_block", 1))
+        if self.max_block > 1:
+            draft_err = _draft_loop_import_error()
+            if draft_err is not None:
+                raise RuntimeError(
+                    f"HYV4EngineForCausalLM with draft_steps (max_block={self.max_block}) requires "
+                    f"vllm_tt_plugin.hy4 (absent in this plugin installation): {draft_err}"
+                )
         self._cap = (
             self.max_block - 1
         )  # drafts a conversation: the model's, cut to the launch's K at the first proposal
@@ -268,6 +303,15 @@ class HYV4EngineForCausalLM:
         frames = pool_frames_env()
         args.setdefault("max_positions", -(-int(max_seq_len) // FRAME) * FRAME)
         args.setdefault("pool_frames", frames)
+        args.setdefault("keep_logits", True)
+        if not os.environ.get("HY4_KEY_SLOTS"):
+            args.setdefault("key_slots", "frame")
+        if not args["keep_logits"] and os.environ.get(ONE_HOT_ENV) != "1" and _draft_loop_import_error() is not None:
+            raise ValueError(
+                f"HY4_VLLM engine class: keep_logits=False requires a plugin with greedy_tokens_only admission "
+                f"(vllm-tt-plugin-hy4) or explicit {ONE_HOT_ENV}=1; leave keep_logits=True on standard vllm-tt-plugin "
+                "so logprobs and stochastic sampling use real logits."
+            )
         if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH") and MODEL_ENV not in os.environ:
             args.setdefault("stores", mock_bench(mesh_device, int(args.get("layers", 78)), args["max_positions"]))
             args["shared_layers"] = ()  # (the mock loads no shared expert tensors)
@@ -301,6 +345,12 @@ class HYV4EngineForCausalLM:
             return SpecReject(
                 reason=f"the model is built without drafts ({MODEL_ARGS_ENV} has no draft_steps)", supported_k=()
             )
+        draft_err = _draft_loop_import_error()
+        if draft_err is not None:
+            return SpecReject(
+                reason=f"draft_steps requires vllm_tt_plugin.hy4 (absent in this plugin installation): {draft_err}",
+                supported_k=(),
+            )
         k = min(int(requested_k), 1 + int(steps))
         return SpecPlan(
             effective_k=k,
@@ -313,12 +363,22 @@ class HYV4EngineForCausalLM:
         )
 
     @classmethod
+    def get_prefill_chunk_alignment(cls, vllm_config) -> int:
+        """Multi-token prefill continuations must start on Hy4's configured prefill grid."""
+        return _configured_prefill_grid()
+
+    @classmethod
     def get_kv_cache_spec(cls, vllm_config):
         """One logical MLA KV layer for the packed frame-major latent + index pool (Option A)."""
         from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
         from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
         cache_config = vllm_config.cache_config
+        if int(cache_config.block_size) != FRAME:
+            raise ValueError(
+                f"HYV4EngineForCausalLM requires --block-size {FRAME} (one pool frame), "
+                f"got {cache_config.block_size}."
+            )
         model_config = vllm_config.model_config
         dtype = (
             model_config.dtype
@@ -381,7 +441,11 @@ class HYV4EngineForCausalLM:
 
     def note_kv_blocks_loaded(self, block_ids) -> None:
         """External KV connector wrote into local pool frames: bump each frame's version so any subsequent local
-        prefill copies it from the pool instead of reusing stale workbench rows."""
+        prefill copies it from the pool instead of reusing stale workbench rows. ``None`` conservatively invalidates
+        the whole workbench when a custom connector does not report overwritten block IDs."""
+        if block_ids is None:
+            self._bench.clear()
+            return
         for block in block_ids:
             frame = int(block)
             if 0 < frame < self.pool_frames:
