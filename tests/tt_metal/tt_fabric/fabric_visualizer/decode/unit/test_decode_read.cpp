@@ -26,6 +26,7 @@
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_type_registry.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -104,12 +105,15 @@ protected:
         const std::vector<capture::CapturedRound>& rounds, const capture::CapturedCore& core, bool in_record = true) {
         const std::filesystem::path bin_path = directory_ / "capture.bin";
         capture::CaptureRecord record;
-        record.chips.push_back(capture::ChipRecord{.path = "M0/C0", .location = capture::ChipLocation::FOUND});
+        record.chips.push_back(
+            capture::ChipRecord{.path = FabricNodeId(MeshId{0}, 0), .location = capture::ChipLocation::FOUND});
         {
             capture::CaptureBinWriter writer(bin_path);
             if (in_record) {
                 record.chips[0].routers.push_back(writer.append_router(
-                    capture::RouterTarget{.router = {.path = "M0/C0/E0"}, .location = capture::CoreLocation::FOUND},
+                    capture::RouterTarget{
+                        .router = {.path = manifest::parse_router_path("M0/C0/E0")},
+                        .location = capture::CoreLocation::FOUND},
                     rounds,
                     core));
             }

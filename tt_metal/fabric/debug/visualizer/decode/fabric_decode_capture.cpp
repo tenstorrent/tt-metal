@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <string_view>
+#include <string>
 #include <unordered_map>
 #include <utility>
 
@@ -84,21 +84,22 @@ struct RouterRecordEntry {
     const capture::RouterRecord* record = nullptr;
 };
 
-// The record's chip and router entries, each looked up by its path. The keys point into the record.
+// The record's chip and router entries, each looked up by its path.
 struct RecordEntriesByPath {
-    std::unordered_map<std::string_view, const capture::ChipRecord*> chips;
-    std::unordered_map<std::string_view, RouterRecordEntry> routers;
+    std::unordered_map<std::string, const capture::ChipRecord*> chips;
+    std::unordered_map<std::string, RouterRecordEntry> routers;
 };
 
 RecordEntriesByPath collect_record_entries_by_path(const capture::CaptureRecord& record) {
     RecordEntriesByPath entries;
     for (const capture::ChipRecord& chip : record.chips) {
+        const std::string chip_path = manifest::chip_path(chip.path);
         TT_FATAL(
-            entries.chips.emplace(chip.path, &chip).second,
+            entries.chips.emplace(chip_path, &chip).second,
             "Fabric decode: the capture record has chip {} twice",
-            chip.path);
+            chip_path);
         for (const capture::RouterRecord& router : chip.routers) {
-            const std::string& path = router.target.router.path;
+            const std::string path = manifest::router_path(router.target.router.path);
             TT_FATAL(
                 entries.routers.emplace(path, RouterRecordEntry{.chip_record = &chip, .record = &router}).second,
                 "Fabric decode: the capture record has router {} twice",
@@ -217,8 +218,9 @@ RankCapture index_rank_capture(const DecodeInputs& inputs) {
 
     for (const capture::ChipRecord& chip : record.chips) {
         for (const capture::RouterRecord& router : chip.routers) {
-            if (entries.routers.contains(router.target.router.path)) {
-                rank.record_routers_not_in_manifest.push_back(router.target.router.path);
+            std::string path = manifest::router_path(router.target.router.path);
+            if (entries.routers.contains(path)) {
+                rank.record_routers_not_in_manifest.push_back(std::move(path));
             }
         }
     }
