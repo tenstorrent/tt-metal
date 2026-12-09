@@ -48,7 +48,7 @@ def __getitem__(input_tensor: ttnn.Tensor, slices) -> ttnn.Tensor:
 
     # Gather some basic info
     input_rank = len(input_tensor.shape)
-    shape = input_tensor.shape  # Or input_tensor.logical_shape, depending on your library's conventions
+    shape = input_tensor.shape  # logical shape; the stop clamp below relies on this being logical, not padded
 
     # 1) Normalize slices into a tuple.
     #    e.g. if user wrote a[3], slices is just int(3), so wrap it into (3,).
@@ -128,6 +128,22 @@ def __getitem__(input_tensor: ttnn.Tensor, slices) -> ttnn.Tensor:
                 stop = shape[dim_idx]
             if step is None:
                 step = 1
+            elif step == 0:
+                raise ValueError("slice step cannot be zero")
+            elif step < 0:
+                raise ValueError("step must be greater than zero")
+
+            # Normalize start/stop like torch for step > 0: wrap a negative once, then clamp to
+            # [0, size] so a stop past the logical size returns data, not tile padding.
+            size = shape[dim_idx]
+            if start < 0:
+                start += size
+            start = max(0, min(start, size))
+            if stop < 0:
+                stop += size
+            stop = max(0, min(stop, size))
+            # torch yields an empty slice when stop < start; ttnn.slice rejects end < begin, so lift stop to start.
+            stop = max(stop, start)
 
             final_slices.append(slice(start, stop, step))
         else:
@@ -835,6 +851,11 @@ def verify_shards_match_topology(tensor: ttnn.Tensor, *, compare_replica_content
     ttnn._ttnn.tensor.verify_shards_match_topology(tensor, compare_replica_contents)
 
 
+def _is_default_tile(tile: ttnn.Tile) -> bool:
+    """True for the default 32x32 tile with no transpose (``Tile.__eq__`` compares the shapes only)."""
+    return tuple(tile.tile_shape) == (32, 32) and not tile.transpose_within_face and not tile.transpose_of_faces
+
+
 _as_tensor_cache_repair = True
 
 
@@ -875,6 +896,7 @@ def as_tensor(
     preprocess: Optional[Callable[[ttnn.Tensor], ttnn.Tensor]] = None,
     mesh_mapper: Optional[ttnn.CppTensorToMesh | ttnn.ReplicateTensorToMeshWrapper] = None,
     cache_dump_mode: ttnn.DumpTensorMode = ttnn.DumpTensorMode.DISTRIBUTED_GATHER,
+    tile: Optional[ttnn.Tile] = None,
 ) -> ttnn.Tensor:
     """
     Converts the `torch.Tensor` tensor into a `ttnn.Tensor`.
@@ -898,6 +920,9 @@ def as_tensor(
             Use ``ttnn.DumpTensorMode.LOCAL`` when ranks own different tensors (e.g. one pipeline stage per rank):
             with ``DISTRIBUTED_GATHER`` their cache misses never pair up and a cold fill deadlocks. ``LOCAL`` writes
             each rank's host-local tensor, so cache files must not be shared between ranks.
+        tile (ttnn.Tile, optional): The tile of a TILE layout tensor (e.g. ``ttnn.Tile((32, 32), transpose_tile=True)``),
+            passed to ``ttnn.from_torch``. A cached tensor keeps the tile it was saved with, so a caller that varies
+            the tile must vary ``cache_file_name`` too. Defaults to `None` (the default tile).
 
     Returns:
         ttnn.Tensor: The resulting `ttnn` tensor.
@@ -927,6 +952,7 @@ def as_tensor(
             mesh_mapper=mesh_mapper,
             memory_config=memory_config,
             device=device,
+            tile=tile,
         )
 
     if cache_file_name is None:
@@ -992,7 +1018,12 @@ def as_tensor(
         loaded_memory_config = tensor.memory_config()
         if loaded_memory_config != memory_config:
             logger.debug(f"Moving cache for {cache_file_name} from {loaded_memory_config} to {memory_config}")
-            tensor = ttnn.to_memory_config(tensor, memory_config)
+            if _is_default_tile(tensor.tile):
+                tensor = ttnn.to_memory_config(tensor, memory_config)
+            else:
+                # ttnn.to_memory_config's device copy writes the default tile: it drops a transposed tile's flags and
+                # rejects other tile shapes. So a tensor with another tile is placed again from host.
+                tensor = ttnn.from_device(tensor).to(device, memory_config)
 
     return tensor
 

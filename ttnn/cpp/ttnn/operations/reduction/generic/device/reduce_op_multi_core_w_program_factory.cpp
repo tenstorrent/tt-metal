@@ -6,10 +6,10 @@
 #include "ttnn/operations/reduction/generic/device/reduce_op.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -95,7 +95,6 @@ ReduceDeviceOperation::ReduceMultiCoreWProgramFactory::create_program_artifacts(
     tensor_return_value_t& tensor_return_value) {
     using namespace tt;
     using namespace tt::tt_metal;
-    using namespace tt::tt_metal::experimental;
     const auto& a = tensor_args.mesh_tensor();
     const auto& output = tensor_return_value.mesh_tensor();
     const bool rm_path = operation_attributes.row_major_w_dense_path;
@@ -480,11 +479,12 @@ ReduceDeviceOperation::ReduceMultiCoreWProgramFactory::create_program_artifacts(
     if (fp32_sfpu_reduce) {
         // Legacy: unpack_to_dest_mode[src0_cb_index] = UnpackToDestFp32 — unpacks the reduce
         // input straight into the fp32 DEST, bypassing the SrcA tf32 truncation. The RM
-        // path's chunk accumulator (legacy c_5) gets the same treatment so partials
-        // round-trip in fp32.
+        // path's staged rows (tilized in-kernel) and chunk accumulator (legacy c_5) get the
+        // same treatment so both reach DEST in fp32.
         compute_hw.unpack_modes.emplace(IN_DFB, UnpackMode::UnpackToDest);
         if (rm_path) {
             compute_hw.unpack_modes.emplace(ACC_DFB, UnpackMode::UnpackToDest);
+            compute_hw.unpack_modes.emplace(RM_DFB, UnpackMode::UnpackToDest);
         }
     }
     // Legacy left every other entry at Default (= UnpackToSrc). Metal 2.0 nonetheless requires an
@@ -776,13 +776,12 @@ ReduceDeviceOperation::ReduceMultiCoreWProgramFactory::create_program_artifacts(
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
-tt::tt_metal::experimental::ProgramRunArgs
-ReduceDeviceOperation::ReduceMultiCoreWProgramFactory::override_runtime_arguments(
+tt::tt_metal::ProgramRunArgs ReduceDeviceOperation::ReduceMultiCoreWProgramFactory::override_runtime_arguments(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    using namespace tt::tt_metal::experimental;
+    using namespace tt::tt_metal;
     const auto& a = tensor_args.mesh_tensor();
     const auto& output = tensor_return_value.mesh_tensor();
 
