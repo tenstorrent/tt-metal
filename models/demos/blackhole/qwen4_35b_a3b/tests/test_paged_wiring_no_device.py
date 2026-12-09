@@ -622,3 +622,43 @@ def test_state_byte_model_of_the_paged_pool():
         paged.total_bytes - static.total_bytes
         == paged.qsa_layers * (paged.qsa[0].bytes - static.qsa[0].bytes) + paged.block_table[0].bytes
     )
+
+
+def test_driver_on_reserve_runs_after_the_reserve_and_before_begin_with_the_fresh_range(layer_types):
+    """A12 hook point: every page of the lane is mapped, nothing ran on the lane yet; ``fresh`` = ``PagedKV.take_fresh`` (the new logical pages), None without a paged pool."""
+    pg = pk.PagedKV(h=4, pool_users=4, ctx=CTX)
+    drv, be = paged_driver(layer_types, pg)
+    seen = []
+    orig = be.begin
+    be.begin = lambda b: (seen.append(("begin", list(pg.pools[1].mapped))), orig(b))[1]
+    drv.prefill_forward(
+        list(range(1, 301)),
+        "a",
+        user=5,
+        on_reserve=lambda b, f: seen.append(("zero", b.user, f, list(pg.pools[1].mapped))),
+    )
+    pages = (CTX - 128) // PAGE + 1
+    assert seen[0] == ("zero", 5, (0, pages), [0, pages, 0, 0]) and seen[1][0] == "begin"
+    assert pg.take_fresh(5) is None  # the driver drained it: the hook is told once
+    drv.release("a")
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver as d
+
+    static = d.PrefillDriver(be, d.SlotTable(8, CTX - 128, 2), layer_types=layer_types, chunk=1024, pages=None)
+    got = []
+    static.prefill_forward(list(range(1, 100)), "s", user=0, on_reserve=lambda b, f: got.append(f))
+    assert got == [None]
+
+
+def test_driver_on_reserve_raising_gives_the_slot_back_and_runs_nothing_on_the_lane(layer_types, expect_error):
+    pg = pk.PagedKV(h=4, pool_users=4, ctx=CTX)
+    drv, be = paged_driver(layer_types, pg)
+
+    def boom(b, f):
+        raise RuntimeError("zero failed")
+
+    with expect_error(RuntimeError, "zero failed"):
+        drv.prefill_forward(list(range(1, 300)), "a", user=0, on_reserve=boom)
+    assert drv.slots.bound == {} and not be.ev  # the slot is free again and the device never saw the request
+    drv.prefill_forward(
+        list(range(1, 300)), "b", user=0
+    )  # the lane is usable (its pages stay mapped: the adapter releases them, as for any failed prefill)

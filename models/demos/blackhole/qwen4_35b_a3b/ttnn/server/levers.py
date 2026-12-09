@@ -48,9 +48,11 @@ def expected_levers(B: int, k: int = 1) -> dict:
         return {n: v for n, v in os.environ.items() if n.startswith("QWEN4_") and n != "QWEN4_MTP_K"}
 
 
-def catalog_env(B: int, *, off: bool = False, va: bool = False) -> dict:
+def catalog_env(B: int, *, off: bool = False, va: bool = False, pidx: bool = False) -> dict:
     """Catalog ``env_vars`` of the levers for batch ``B``: every toggle listed explicitly (1 = on per the table, 0 = off).  ``va`` False (S1-S3, D-330 item 4) lists the verdict advance as 0 even where the table
-    turns it on (the adapter drives the host-fed round); ``off``: the all-off bisect entry (every toggle 0, numeric parameters omitted).
+    turns it on (the adapter drives the host-fed round); ``off``: the all-off bisect entry (every toggle 0, numeric parameters omitted).  ``pidx`` (QWEN4_PAGED_IDX=1 entry, default off = the dict is unchanged):
+    adds ``QWEN4_PAGED_IDX=1`` and lists ``QWEN4_QSA_TAILFUSE=0`` EXPLICITLY (``expected_levers`` is computed without the flag and says 1: the fused tail has no ``tile_ids`` writer, so ``paged_idx.check_options``
+    refuses an explicit 1, and the paged-index decode runs the two-program tail: one extra program per QSA layer per step, unmeasured); ``QWEN4_QSA_ONE_INDEX`` stays absent (off).
     """
     on = {} if off else expected_levers(B)
     va_name = _model().VA_LEVER[0]
@@ -63,6 +65,12 @@ def catalog_env(B: int, *, off: bool = False, va: bool = False) -> dict:
             env[n] = "0" if off or n not in on else on[n]
     if not va:
         env[va_name] = "0"
+    if pidx:
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_idx, qsa_flag
+
+        env[paged_idx.ENV] = "1"
+        env[qsa_flag.ENV_TAILFUSE] = "0"
+        env.pop(qsa_flag.ENV_ONE_INDEX, None)
     return env
 
 

@@ -116,6 +116,11 @@ class PagedKV:
         self.frozen = False
         self.manual = False  # False (harness): a reserved lane is live until released; True (the adapter calls ``set_live`` before every round): the caller owns liveness
         self.chains: list = []
+        self.fresh: dict[
+            int, tuple[int, int]
+        ] = (
+            {}
+        )  # lane -> [lo, hi) LOGICAL pages taken from the free list since the last ``take_fresh`` (A12: the device-side draft zero of exactly these pages)
         self._lock = threading.RLock()
 
     @property
@@ -132,7 +137,9 @@ class PagedKV:
         """Map the pages of a request of ``n_tokens`` (prompt + everything it may decode; ``EXTRA`` rows more for the MTP rows); ``PoolFull`` when the pair has too few."""
         pair, user = self.where(lane)
         with self._lock:
+            before = int(self.pools[pair].mapped[user])
             new = self.pools[pair].reserve(user, min(int(n_tokens) + EXTRA, self.ctx))
+            self._note_fresh(lane, before, before + len(new))
             if not self.manual and not self.live[pair, user]:
                 self.live[pair, user] = True
                 self.rowmaps[pair].set_live(self.live[pair])
@@ -147,6 +154,9 @@ class PagedKV:
         pair, user = self.where(lane)
         with self._lock:
             new = self.pools[pair].reserve_shared(user, pages, min(int(n_tokens) + EXTRA, self.ctx))
+            self._note_fresh(
+                lane, len(pages), len(pages) + len(new)
+            )  # the shared pages are logical pages [0, len(pages)): never fresh
             if not self.manual and not self.live[pair, user]:
                 self.live[pair, user] = True
                 self.rowmaps[pair].set_live(self.live[pair])
@@ -154,9 +164,23 @@ class PagedKV:
             self.epoch += 1
             return new
 
+    def _note_fresh(self, lane: int, lo: int, hi: int) -> None:
+        """Record the logical pages [lo, hi) a reserve just took (the pages ``reserve`` returns are always the lane's tail: one contiguous range; an adjacent range merges)."""
+        if hi > lo:
+            old = self.fresh.get(int(lane))
+            self.fresh[int(lane)] = (old[0], hi) if old is not None and old[1] == lo else (lo, hi)
+
+    def take_fresh(self, lane: int):
+        """``(lo, hi)`` = the logical pages of ``lane`` that are new since the last call (None = no new page: a fully shared hit, or nothing reserved) and forget them.  The pages themselves are
+        ``pools[pair].table[user, lo:hi]``; the shared prefix pages of a hit are never in the range, and ``release`` forgets an undrained range (a released page is zeroed by its NEXT admission).
+        """
+        with self._lock:
+            return self.fresh.pop(int(lane), None)
+
     def release(self, lane: int):
         pair, user = self.where(lane)
         with self._lock:
+            self.fresh.pop(int(lane), None)
             got = self.pools[pair].release(user)
             was_live = bool(self.live[pair, user])
             self.live[pair, user] = False

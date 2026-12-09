@@ -65,6 +65,7 @@ ADMITTED_B = (
 PARK_POS = 0  # position of an idle lane's dummy round (any value in [0, context - 2])
 RING_CHIPS = (0, 1, 2, 3)
 DEFAULT_ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
+A12_ENV = "QWEN4_A12_DRAFT_ZERO"  # 1: device-side zero of the draft chain's new pages at admission (needs ``model.zero_draft_pages``); default 0 = nothing changes
 
 
 def _lens(name, default):
@@ -422,6 +423,17 @@ class Qwen4MTPForCausalLM:
             model, "paged", None
         )  # P1: ``paged_kv.PagedKV`` (QWEN4_PAGED_KV=1) or None = the static slab
         self.prefix = prefix  # P3h: ``prefix_cache.PrefixCache`` over ``self.paged`` (QWEN4_PREFIX_CACHE=1) or None = every prefill starts at 0
+        # A12 (``QWEN4_A12_DRAFT_ZERO=1``, default off): the draft chain's rows of every NEW page of a request and the lane's draft page are zeroed on the device before the first prefill chunk (b5, p3/P3_DRAFT_ZERO_SPEC_v1.md).
+        # The model supplies ``zero_draft_pages(lane, lo, hi)`` (logical pages [lo, hi) of the lane's owner pair + the lane's draft page; lo == hi == 0: the draft page only); a build without it refuses the flag at construction.
+        self._a12 = None
+        if os.environ.get(A12_ENV, "0") == "1":
+            zero = getattr(model, "zero_draft_pages", None)
+            if self.paged is None or zero is None:
+                raise ValueError(
+                    f"{A12_ENV}=1 needs the paged KV pool and a model with zero_draft_pages(lane, lo, hi) (b5's device-side draft zero, branch ssinghal/qwen4-35B-p1-a12): this build has "
+                    + ("no paged KV" if self.paged is None else "no such method")
+                )
+            self._a12 = lambda b, fresh: zero(b.user, *(fresh or (0, 0)))
         if prefix is not None and prefix.kv is not self.paged:
             raise ValueError("the prefix cache must be built over the model's own PagedKV")
         # ADM-2: ``admission.AdmissionGate`` (QWEN4_ADMISSION=1): holds a lane + pages + the hit chain per admitted request until ``prefill_forward(request_ids=)`` binds it
@@ -851,6 +863,8 @@ class Qwen4MTPForCausalLM:
                 restore=lambda b: self.prefix.restore(h, b),
                 on_chunk=lambda b, end: self.prefix.on_chunk(h, end, b),
             )
+        if self._a12 is not None:
+            kw["on_reserve"] = self._a12  # A12: after every page of the lane is mapped, before any chunk
         if reserve is not None:
             kw[
                 "reserve_rows"

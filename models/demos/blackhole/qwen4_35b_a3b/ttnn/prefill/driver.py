@@ -439,6 +439,7 @@ class PrefillDriver:
         restore: Callable | None = None,
         on_chunk: Callable | None = None,
         reserve_rows: int | None = None,
+        on_reserve: Callable | None = None,
     ) -> PrefillResult:
         """``vision`` = ``vision.VisionPrompt`` of an image request (its ``n`` must be the prompt length); the PLE rows are looked up on the RAW ids, placeholders included.
 
@@ -447,6 +448,9 @@ class PrefillDriver:
         ``on_chunk(binding, chunk_end)`` after every chunk (the cache snapshots the carries at record positions).  An image request cannot resume.  ``start == 0`` is the call as it was before the cache.
         ``reserve_rows`` (ADM-2, B-1): the rows the lane's pages are grown to (the admission hold's ``tokens``; the caller already reserved them, so this is a no-op there); None = the whole slot.  The padded end of
         a chunk may lie past it: a prefill writes only the real rows (``qsa_prefill`` slices to ``t`` before ``_write_kv``) and a read past the mapped pages is the zero row (``kv_rows``).
+        ``on_reserve(binding, fresh)`` (A12, ``QWEN4_A12_DRAFT_ZERO=1``; None = nothing runs): called once every page of the lane is mapped and before ``backend.begin`` / any chunk, with ``fresh`` = ``PagedKV.take_fresh``
+        = the logical pages ``[lo, hi)`` taken from the free list for this request (None: no new page, or no paged pool); the adapter's hook zeroes the draft rows of exactly those pages and of the lane's draft page.  A raise
+        gives the slot back and propagates (the adapter releases the pages).
         """
         prompt = np.asarray(prompt_ids, dtype=np.int64)
         if vision is not None and vision.n != prompt.size:
@@ -461,6 +465,12 @@ class PrefillDriver:
                 self.pages.reserve(
                     binding.user, self.slots.slot_rows if reserve_rows is None else reserve_rows
                 )  # before any chunk writes a row (no ``reserve_rows``: the padded end of the last chunk is inside the slot)
+            except BaseException:
+                self.slots.release(binding)
+                raise
+        if on_reserve is not None:
+            try:
+                on_reserve(binding, self.pages.take_fresh(binding.user) if self.pages is not None else None)
             except BaseException:
                 self.slots.release(binding)
                 raise
