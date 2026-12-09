@@ -90,3 +90,20 @@ def test_concat_at_the_input_limit_is_unchanged(device, num_inputs):
 
     output = ttnn.concat(input_tensors, dim=-1, memory_config=ttnn.L1_MEMORY_CONFIG)
     assert_equal(torch.concat(torch_input_tensors, dim=-1), ttnn.to_torch(output))
+
+
+def test_concat_recursively_groups_mixed_width_tile_inputs(device):
+    torch.manual_seed(0)
+    num_inputs = 1025
+    source = [torch.rand((1, 32, 1 + i % 3), dtype=torch.bfloat16) for i in range(num_inputs)]
+    tensors = [ttnn.from_torch(value, layout=ttnn.TILE_LAYOUT, device=device) for value in source]
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    try:
+        output = ttnn.concat(tensors, dim=-1)
+    finally:
+        graph = ttnn.graph.end_graph_capture()
+    names = [node["params"].get("name", "").lower() for node in graph if node["node_type"] == "function_start"]
+    # 1025 inputs need 33 first-level groups, then two second-level groups and a final concat.
+    assert sum("concatdeviceoperation" in name for name in names) >= 36, names
+    assert not any("untilize" in name or "transpose" in name or "concatcodegen" in name for name in names), names
+    torch.testing.assert_close(ttnn.to_torch(output), torch.cat(source, dim=-1), rtol=0, atol=0)

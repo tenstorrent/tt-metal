@@ -277,6 +277,13 @@ namespace {
 //
 // The result is the same bytes as concatenating every input at once: group concatenation is
 // associative along the concat dim, and no group crosses a tile-row boundary the factory works in.
+ttnn::Tensor concat_native(
+    const std::vector<ttnn::Tensor>& input_tensors,
+    int dim,
+    const MemoryConfig& mem_config,
+    unsigned int groups,
+    const std::optional<ttnn::CoreRangeSet>& sub_core_grids);
+
 ttnn::Tensor concat_tiled_unaligned_in_groups(
     const std::vector<ttnn::Tensor>& input_tensors,
     int dim,
@@ -299,21 +306,17 @@ ttnn::Tensor concat_tiled_unaligned_in_groups(
     for (size_t group = 0; group < num_groups; ++group) {
         const size_t group_size = base + (group < extra ? 1 : 0);
         const auto first = input_tensors.begin() + static_cast<std::ptrdiff_t>(offset);
-        group_outputs.push_back(ttnn::concat(
+        group_outputs.push_back(concat_native(
             std::vector<ttnn::Tensor>(first, first + static_cast<std::ptrdiff_t>(group_size)),
             dim,
-            mem_config,
-            std::nullopt,
+            ttnn::DRAM_MEMORY_CONFIG,
             groups,
             sub_core_grids));
         offset += group_size;
     }
     TT_FATAL(offset == num_inputs, "ttnn.concat: grouped {} of {} inputs", offset, num_inputs);
 
-    if (group_outputs.size() == 1) {
-        return group_outputs[0];
-    }
-    return ttnn::concat(group_outputs, dim, mem_config, std::nullopt, groups, sub_core_grids);
+    return concat_native(group_outputs, dim, mem_config, groups, sub_core_grids);
 }
 
 // Everything after validation, with `dim` already normalized and at least two inputs.

@@ -9,12 +9,8 @@
 
 namespace ttnn::prim {
 
-// Most inputs one ConcatTiledUnalignedProgramFactory program carries. Above this count the circular
-// buffers that hold a whole band of every input no longer fit reliably in one core's L1 window, so
-// ttnn::concat groups a longer list across several programs of this factory instead. This is not a
-// hardware limit: the enforced bounds are the per-core runtime-arg ceiling (4096 words per Tensix
-// kernel, tt_metal/impl/kernels/kernel.cpp) and the free L1 window, both far past this, and both
-// already checked at program-build time.
+// Grouping retains the previous single-program target of 32 inputs to bound the number of
+// input tile rows a program stages. The allocator's free L1 window is checked separately.
 constexpr size_t kMaxTiledUnalignedConcatInputs = 32;
 
 // Native width-concat for TILE-layout interleaved tensors whose last dim is not tile-aligned.
