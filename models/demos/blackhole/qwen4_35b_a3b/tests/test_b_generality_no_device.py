@@ -154,6 +154,7 @@ KNOWN = {
     ("ttnn/hcdense_consts.py", "ROWS"): "carrier tile rows (the residual / every kernel is 32 rows wide)",
     ("ttnn/mtp_rows.py", "ROWS"): "carrier tile rows of the V1 round",
     ("ttnn/mtp_k.py", "ROWS"): "carrier tile rows of the k-draft round",
+    ("ttnn/kv_quant_rows_plan.py", "N_LANES"): "W2 NaN-flag pages: one per lane row of the 32-row carrier (kernel ABI)",
     ("ttnn/mtp_k.py", "LANES_PER_PAIR"): "16 lane rows per QSA pair in the 32-row carrier",
     ("ttnn/fused/moe_front/__init__.py", "TOKENS"): "moe_front token rows (B = 32 product choice)",
     ("ttnn/fused/experts_stock/__init__.py", "TOKENS"): "decode batch B = 32 (a product choice, not a config field)",

@@ -183,26 +183,25 @@ def test_the_pool_helpers_never_call_an_op_that_refuses_fp8(fake):
     assert kv_pool.is_fp8(pool) and not kv_pool.is_fp8(FT((1, 1, 8, 8), dtype="bf16", data=None))
 
 
-def test_the_readiness_gate_opens_decode_with_w1_and_keeps_prefill_refused_until_w2_and_r1_exist(
-    monkeypatch, expect_error
-):
+def test_the_readiness_gate_is_open_on_both_sides_and_each_side_closes_alone(monkeypatch, expect_error):
     e, b = kl.KvLayout("e4m3", True), kl.KvLayout("bf16", True)
     kv_pool.check_ready(b)
     kv_pool.check_ready(b, "prefill")  # bf16: always
     assert kv_pool.READY == {
         "decode": True,
-        "prefill": False,
-    }  # W1 (P2 M2) exists; W2 kv_quant_rows / R1 kv_gather_rows (M3) do not
+        "prefill": True,
+    }  # W1 (P2 M2) and W2 (QsaPrefill._kv_write_w2; history reads go through the rows path)
     kv_pool.check_ready(e)
+    kv_pool.check_ready(e, "prefill")
+    monkeypatch.setitem(
+        kv_pool.READY, "prefill", False
+    )  # the sides are independent: closing prefill refuses prefill and nothing else
     with expect_error(NotImplementedError, "prefill"):
         kv_pool.check_ready(e, "prefill")
-    monkeypatch.setitem(
-        kv_pool.READY, "decode", False
-    )  # the sides are independent: closing decode refuses decode and nothing else
+    kv_pool.check_ready(e)
+    monkeypatch.setitem(kv_pool.READY, "decode", False)
     with expect_error(NotImplementedError, "decode"):
         kv_pool.check_ready(e)
-    monkeypatch.setitem(kv_pool.READY, "prefill", True)
-    kv_pool.check_ready(e, "prefill")
 
 
 def test_qsa_flag_parses_the_format_once_and_refuses_anything_else(monkeypatch, expect_error):

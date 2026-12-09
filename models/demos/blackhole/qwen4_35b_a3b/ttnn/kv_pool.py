@@ -24,8 +24,8 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import kv_quant_ref as kq
 BLK = 4096  # rows per host block: 4096 x 576 float32 = 9.4 MB
 READY = {
     "decode": True,
-    "prefill": False,
-}  # decode: W1 exists (P2 M2); prefill: W2 (+ R1 if it is built) and the arm-I SPMD gate do not yet (P2 M3)
+    "prefill": True,
+}  # decode: W1 (P2 M2); prefill: W2 (``QsaPrefill._kv_write_w2``; silicon arms A0/A/SPMD 2026-12-09) + the rows path for history (R1 is not built: ``_read_history`` refuses an e4m3 pool)
 
 
 def check_ready(layout: kl.KvLayout, what: str = "decode") -> None:

@@ -315,6 +315,7 @@ class Setup:
             ctx=CTX, ratio=4, topk=512, block_rows=self.block_rows, idx_heads=IH, idx_dim=IDM, q_heads=QH, head_dim=HD,
             rope=16, hidden=64, proj_width=64, rm=SimpleNamespace(paged=paged),
         )  # fmt: skip
+        q.layout = SimpleNamespace(fmt="bf16")
         q.chain = SimpleNamespace(
             kv_flat=self.kv_flat, ckc_sdpa=None, idx=SimpleNamespace(block_rows=self.block_rows, users=self.users)
         )

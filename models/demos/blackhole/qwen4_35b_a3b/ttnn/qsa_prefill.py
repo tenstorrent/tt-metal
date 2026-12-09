@@ -27,10 +27,12 @@ import numpy as np
 import torch
 
 import ttnn
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import kv_pool, paged_idx
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import kv_ids, kv_pool
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import kv_quant_rows as kqr
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices, paged_idx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_rows as rw
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import DTYPES, dm
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import DRAM, TILE, _rope, _u32
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import DRAM, TILE, _rope, _u32, sparse_kv_format
 
 DENSE_CTX = 2051  # last context length whose selection is "everything"
 MASK_NEG = -1.0e9
@@ -373,6 +375,10 @@ class QsaPrefill:
         if sub_rows is not None and (sub_rows % TILE or sub_rows < TILE):
             raise ValueError(f"sub_rows {sub_rows} must be a multiple of {TILE}")
         self.rows, self.sub_rows = bool(rows) and bool(sparse), sub_rows
+        if self.layout.fmt == "e4m3" and sparse and not self.rows:
+            raise ValueError(
+                f"the fp8_e4m3 pool's sparse prefill reads the pool through ``sparse_sdpa`` rows: set {ROWS_ENV}=1"
+            )
         self._store.claim(self._sig(), cos_tab, sin_tab)
         self.idx_kw = (
             {}
@@ -388,6 +394,7 @@ class QsaPrefill:
         # IDX: ``self.pidx`` (a read-only property below, ``getattr(chain, 'pidx')``): the ``paged_idx.PagedIdx`` of the decode chain, None = the static index slab
         self.rm = None  # ``kv_rows.PagedRows`` of the OWNER pair for this request (``Sp4Ops.mixer`` sets it around ``forward``): the pool is paged (flat [1,1,rows,kv_cols]); None = the static slab [1,U,ctx,kv_cols]
         self.write_mask = None  # None (default: every device writes) | {row width: (own, keep)} per-device 0/1 [1,1,1,width] TILE rows: pool writes of devices with own = 0 are no-ops
+        self.own_flags = None  # None | one 0/1 flag per mesh device (``Sp4Ops.mixer`` sets it with ``rm``): the fp8_e4m3 pool's W2 writer routes a non-owner device's rows to the scratch page through its ids
         self.op_times = None  # dict -> block_mask per-op us (bench only)
         self.tap: tuple = ()  # names copied to host (self.dbg) before they are freed: "smask" (sparse additive mask)
         self.dbg: dict = {}
@@ -588,6 +595,28 @@ class QsaPrefill:
                 ttnn.deallocate(piece)
         return r
 
+    def _kv_write_w2(self, T, ch, user, p0, t, tp):
+        """fp8_e4m3 pool: W2 ``kv_quant_rows`` quantizes the chunk's [V | K] bf16 rows straight into the paged pool (the kernel adds the ones block / pad of a K-split row).  Ownership is in the per-device ids
+        (a non-owner device writes the scratch page): no old-row gather, no blend.  The ids are a per-chunk upload (prefill is not traced).
+        """
+        self._check_rm()
+        if self.rm is None:
+            raise NotImplementedError("the fp8_e4m3 pool is paged only: a static slab has no W2 id builder")
+        mc, rm = DRAM, ttnn.ROW_MAJOR_LAYOUT
+        src = ttnn.concat([T["v"], T["kr"]], dim=3, memory_config=mc)
+        src_rm = ttnn.to_layout(src, rm, memory_config=mc)
+        ttnn.deallocate(src)
+        pd = mesh_slices.PerDevice(self.dev)
+        own = self.own_flags if self.own_flags is not None else [1] * pd.n
+        ids = kv_ids.write_ids(self.rm, own, user, p0, t, tp, int(ch.kv_flat.shape[-2]))
+        pages = np.zeros((pd.n, 1, -(-tp // 256), 256), dtype=np.int64)  # the tail stays row 0: a VALID id
+        for d, v in enumerate(ids):
+            pages[d].reshape(-1)[:tp] = v
+        ids_t = pd.upload([torch.from_numpy(pages[d]) for d in range(pd.n)], ttnn.uint32, rm, mc)
+        kqr.kv_quant_rows(src_rm, ids_t, ch.kv_flat, t_real=t)
+        ttnn.deallocate(ids_t)
+        ttnn.deallocate(src_rm)
+
     def _gather_rows(self, pool, rows, wd):
         """[1,1,len(rows),wd] RM = pool rows ``rows`` (``ttnn.embedding``, UINT32 ids over the flat bf16 pool): the program depends on len(rows) only."""
         ids = ttnn.from_torch(
@@ -604,6 +633,10 @@ class QsaPrefill:
     def _read_history(self, ch, user, lk):
         """The first ``lk`` pool rows of the lane as [1,1,lk,kv_cols] RM: a slice of the slab, or (paged) a row gather of the flat pool (``ttnn.embedding``: ids = ``PagedRows.read_rows``, bf16 weights = the pool)."""
         self._check_rm()
+        if self.layout.fmt == "e4m3":
+            raise NotImplementedError(
+                f"history read of {lk} rows from the fp8_e4m3 pool: ``ttnn.embedding`` / slice-to-tile need a bf16 pool (R1 kv_gather_rows is not built); the sparse regime must run the rows path ({ROWS_ENV}=1) and a dense chunk with p0 > 0 is refused"
+            )
         if self.rm is None:
             return ttnn.slice(ch.kv, (0, user, 0, 0), (1, user + 1, lk, self.kv_cols), memory_config=DRAM)
         return self._gather_rows(ch.kv, self.rm.read_rows(user, np.arange(lk)), self.kv_cols)
@@ -770,6 +803,8 @@ class QsaPrefill:
             self._free("q8", "k")
 
         def kv_write():
+            if self.layout.fmt == "e4m3":
+                return self._kv_write_w2(T, ch, user, p0, t, tp)
             wd = self.kv_cols
             parts = [T["v"], T["kr"]]
             if self.ones_cols:  # K-split pool row [V | 1 | K]
@@ -1070,7 +1105,7 @@ class QsaPrefill:
                     ch.kv_flat,
                     idx,
                     hd,
-                    kv_format=ch._sparse_kv_format(),
+                    kv_format=sparse_kv_format(self.layout),
                     scale=hd**-0.5,
                     k_chunk_size=rw.k_chunk(),
                     compute_kernel_config=ch.ckc_sdpa,

@@ -377,8 +377,11 @@ class LayerPF:
         elif tp < n_pad:
             x = ttnn.slice(x_full, (0, 0, 0, 0), (1, 1, tp, HID), memory_config=DRAM)
         mask_rows, rs_row = self._pair_rows(ctx.binding.dp_pair)
+        e4m3 = (
+            getattr(getattr(qp, "layout", None), "fmt", None) == "e4m3"
+        )  # the fp8 pool's W2 writer takes ownership from its ids, not from the blend
         if (
-            qp.rowmaps is not None and mask_rows is None
+            qp.rowmaps is not None and mask_rows is None and not e4m3
         ):  # a paged lane has pages on its OWNER pair only: a device of the other pair must read back and rewrite what it holds, never write the chunk
             raise ValueError(
                 f"paged KV needs the QSA owner-flag blend (write mask) on every chunk: {QSA_MASK_ENV}={os.environ.get(QSA_MASK_ENV, 'auto')!r} gave none (0, or a mesh of one pair)"
@@ -389,6 +392,7 @@ class LayerPF:
             qp.write_mask = mask_rows
         if qp.rowmaps is not None:  # paged pool: this request's rows go through the OWNER pair's page table
             qp.rm = qp.rowmaps[ctx.binding.dp_pair]
+            qp.own_flags = self.flags_for(ctx.binding.dp_pair)[0] if e4m3 else None
         try:
             kw = (
                 {} if getattr(ctx, "vision", None) is None else {"vision": ctx.vision}
@@ -397,6 +401,7 @@ class LayerPF:
         finally:
             qp.write_mask = None
             qp.rm = None
+            qp.own_flags = None
         if tp > n_pad:
             out = ttnn.slice(out, (0, 0, 0, 0), (1, 1, n_pad, HID), memory_config=DRAM)
         elif tp < n_pad:

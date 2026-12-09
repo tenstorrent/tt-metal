@@ -58,6 +58,7 @@ def fake_ttnn(monkeypatch):
 def prefill(rm, chain_rm=None):
     """A ``QsaPrefill`` whose chain (``s.rm``) has the pool layout of ``rm`` (paged iff ``rm``) unless ``chain_rm`` says otherwise (the wiring-mismatch tests)."""
     qp = object.__new__(qpf.QsaPrefill)
+    qp.layout = SimpleNamespace(fmt="bf16")
     qp.rm, qp.write_mask, qp.dev, qp.kv_cols = rm, None, None, WD
     qp.s = SimpleNamespace(rm=(rm if rm is not None else StaticRows(CTX)) if chain_rm is None else chain_rm)
     return qp
