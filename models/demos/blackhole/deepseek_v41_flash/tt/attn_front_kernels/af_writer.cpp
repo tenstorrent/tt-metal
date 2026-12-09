@@ -226,11 +226,21 @@ void kernel_main() {
             noc.async_write_zeros(cbzero, 2048, {.offset_bytes = 0});
             // scaler tile: 1.0 in row 0 of every face (bf16), zeros elsewhere
             cbsc.reserve_back(1);
+#if defined(AF_NO_MM1)
+            // DSV41_AF_MINBYTE stage B: nothing hides this setup (no mm1), so the zero background of the scaler and eps
+            // tiles goes by DMA and only their nonzero words are stored (same tile contents)
+            cbeps.reserve_back(1);
+            noc.async_write_zeros(cbsc, 2048, {.offset_bytes = 0});
+            noc.async_write_zeros(cbeps, 2048, {.offset_bytes = 0});
+            noc.async_write_barrier();
+#endif
             {
                 volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbsc.get_write_ptr());
+#if !defined(AF_NO_MM1)
                 for (uint32_t i = 0; i < 512; ++i) {
                     p[i] = 0;
                 }
+#endif
                 for (uint32_t f = 0; f < 4; ++f) {
                     for (uint32_t cc = 0; cc < 8; ++cc) {
                         p[f * 128 + cc] = 0x3F803F80u;
@@ -239,12 +249,16 @@ void kernel_main() {
             }
             cbsc.push_back(1);
             // eps tile (generate_bcast_col_scalar): bf16 eps in column 0 of faces 0 and 2
+#if !defined(AF_NO_MM1)
             cbeps.reserve_back(1);
+#endif
             {
                 volatile tt_l1_ptr uint16_t* p = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cbeps.get_write_ptr());
+#if !defined(AF_NO_MM1)
                 for (uint32_t i = 0; i < 1024; ++i) {
                     p[i] = 0;
                 }
+#endif
                 const uint16_t e = eps_bits >> 16;
                 for (uint32_t k = 0; k < 4; k += 2) {
                     const uint32_t idx = k << 8;

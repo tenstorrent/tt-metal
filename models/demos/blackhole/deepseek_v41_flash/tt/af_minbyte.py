@@ -106,7 +106,12 @@ def af_minbyte(x, w1mb, w2, gamma, qr, kvn, q, T=None, slot=None, **kw):
     push = ent["p"][slot % len(ent["p"])]
     kw = dict(kw)
     kw.pop("stage", None)
-    attn_front(x, w1mb, w2, gamma, ent["st"], kvn, q, stage=1, T=T, mb="A", **kw)
+    ka = dict(kw)
+    if os.environ.get("DSV41_AF_MINBYTE_XMCAST", "0") == "1":
+        # stage A: x reaches every core by one multicast per column strip (same bytes; the x exchange is on stage A's critical
+        # path, which the 4 us weight stream no longer hides)
+        ka["x_mcast"] = 1
+    attn_front(x, w1mb, w2, gamma, ent["st"], kvn, q, stage=1, T=T, mb="A", **ka)
     push(ent["st"])
     attn_front(x, w1mb, w2, gamma, qr, kvn, q, stage=3, T=T, mb=push, **kw)
     return qr, kvn, q
