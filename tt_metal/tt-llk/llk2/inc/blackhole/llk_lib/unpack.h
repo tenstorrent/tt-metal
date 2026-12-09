@@ -46,6 +46,15 @@
 //   math    waits for UNPACK_TO_DEST and takes it; Dest now holds the tiles
 // No Src bank changes hands on the way to Dest: those UNPACRs keep the bank (no data valid).
 //
+// Tiny tiles (llk2.ext.tiny_tiles: matmul's in0 as one row of 1x32 tiles). A stream whose faces are shorter than 16
+// rows is unpacked face by face, as tt-llk's partial-face unpack (llk_unpack_AB_matmul.h, unpB_partial_face): the
+// unpacker's bank is cleared to zero (UNPACR_NOP), then one UNPACR per face, each moving the input to L1's next face
+// (channel 0 Z, XDim = one face) and the output to Src's next 16-row face slot (channel 1 Z, the Z stride one full
+// face), the last one handing the bank to math; then both Z counters go back to 0. So a 1x32 tile's two faces land
+// in Src rows 0 and 16 with zeros around them, where math's partial-face MVMULs read them (llk_lib/matmul.h). Only a
+// held stream on unpacker 1 (SrcB) is unpacked so: its UNPACRs are issued directly, never recorded in the per-tile
+// replay bodies, whose slot count is fixed.
+//
 // Transpose. A stream with `transpose` set is transposed inside each 16x16 face by unpacker 0 (Haloize_mode). The
 // face order is the consumer's to fix (copy's MOVA2Ds; matmul's SrcA address modifiers). Unpacker 0 cannot transpose
 // on the way to Dest.
@@ -297,11 +306,24 @@ constexpr std::uint32_t unpack_faces(const unpack_stream& s)
     return s.broadcast == Broadcast::Row ? faces_per_face_row : s.broadcast == Broadcast::Scalar ? 1 : s.num_faces;
 }
 
-/// The last datum index of a tile along X, for the unpacker's X counter: every face read, every row, face_cols
-/// datums per row. 0 for an unused unpacker.
+/// A stream unpacked face by face: faces shorter than 16 rows (tiny tiles, file comment).
+constexpr bool unpack_face_by_face(const unpack_stream& s)
+{
+    return s.active && s.face_r_dim < max_face_rows;
+}
+
+/// The last datum index of one UNPACR along X, for the unpacker's X counter: every face read, every row, face_cols
+/// datums per row; one face for a stream unpacked face by face. 0 for an unused unpacker.
 constexpr std::uint32_t unpack_x_end(const unpack_stream& s)
 {
-    return s.active ? unpack_faces(s) * s.face_r_dim * face_cols - 1 : 0;
+    return !s.active ? 0 : unpack_face_by_face(s) ? s.face_r_dim * face_cols - 1 : unpack_faces(s) * s.face_r_dim * face_cols - 1;
+}
+
+/// Bytes of one 16-row face slot in Src, in the stream's Src format: the channel 1 Z stride of a stream unpacked face
+/// by face (each face to the next slot), as configure_unpack_AB's unpB_ch1_z_stride.
+constexpr std::uint32_t unpack_src_face_stride(const unpack_stream& s)
+{
+    return max_face_rows * face_cols * platform::format::datum_bytes(s.reg_format);
 }
 
 // Dest streams.
@@ -394,7 +416,7 @@ constexpr bool unpack_counter_steps(const unpack_stream& s)
 {
     const bool contiguous = s.tile_words * l1_word_bytes == s.num_faces * s.face_r_dim * face_cols * platform::format::datum_bytes(s.l1_format);
     const bool one_tile   = s.per_tile == s.tile_words && contiguous && s.num_faces <= 2 * unpack_post_increment_max;
-    return s.active && !s.to_dest && s.layout == Layout::Tilized && (s.per_tile == 0 || one_tile);
+    return s.active && !s.to_dest && !unpack_face_by_face(s) && s.layout == Layout::Tilized && (s.per_tile == 0 || one_tile);
 }
 
 /// Every streamed operand of P steps with the address counter, and a run is short enough for the counters.
@@ -455,6 +477,23 @@ inline __attribute__((always_inline)) void unpack_tile()
     {
         unpack_tile_to_dest<Un, St>();
     }
+    else if constexpr (unpack_face_by_face(St))
+    {
+        // Face by face (file comment, "Tiny tiles"): clear the bank, one UNPACR per face to the next 16-row slot,
+        // the last one hands the bank to math, then both Z counters back to 0.
+        static_assert(Un.index == 1 && St.broadcast == Broadcast::None && !St.transpose, "face-by-face unpack: SrcB, whole tiles, no transpose");
+        using namespace hal::counters::adc;
+        constexpr hal::unpack::AddressCounterPostIncrements next_face {.channel0 = {.z = 1}, .channel1 = {.z = 1}};
+        const hal::unpack::Unpacker u {Un.engine};
+        u.clear<hal::unpack::Clear {.value = hal::unpack::ClearValue::Zero, .handoff = hal::unpack::SrcHandoff::Keep, .wait = hal::unpack::ClearWait::UnpackerBank}>();
+#pragma GCC unroll 4
+        for (std::uint32_t face = 0; face + 1 < St.num_faces; face++)
+        {
+            u.transfer<hal::unpack::Transfer {.increments = next_face, .handoff = hal::unpack::SrcHandoff::Keep}>();
+        }
+        u.transfer<hal::unpack::Transfer {.increments = next_face, .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
+        hal::counters::set<AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<Un.counters>()>();
+    }
     else
     {
         // One UNPACR covers the tile (the X counter runs to unpack_x_end), then hands the bank to math. With Haloize_mode
@@ -502,6 +541,7 @@ inline __attribute__((always_inline)) void unpack_tile_and_step()
 template <unpacker Un, unpack_stream St, const cfg::Field& Base>
 inline __attribute__((always_inline)) void unpack_record_streamed_tile()
 {
+    static_assert(!unpack_face_by_face(St), "a stream unpacked face by face is held, not streamed: its UNPACRs do not fit the replay body");
     unpack_tile<Un, St>();
     cfg::read<cfg::Access::TensixCfgUnit, Base, Un.section>(hal::gpr<platform::gpr_map::unpack::scratch0>());
     hal::scalar::add(hal::gpr<platform::gpr_map::unpack::scratch0>(), hal::gpr<Un.per_tile_gpr>(), hal::gpr<platform::gpr_map::unpack::scratch0>());
@@ -629,14 +669,22 @@ inline __attribute__((always_inline)) void unpack_configure_formats()
     // Output strides. An unpacker writes at its write base plus channel 1's Y, Z and W counters times these strides
     // (UNPACR_Regular.md: there is no X term). configure sets the three counters to 0 (unpack_configure_counters) and
     // only a Dest stream's UNPACRs move one of them (Z, on by one tile: unpack_tile_to_dest). So a Dest stream's Z
-    // stride is written, and W's with it (the same word); every other stride multiplies a counter that stays 0 for
-    // the whole op, whatever the register holds, and is not written: unpacker 1's, and unpacker 0's for a Src stream.
+    // stride is written, and W's with it (the same word); so is unpacker 1's for a stream unpacked face by face (its
+    // UNPACRs move Z, unpack_tile). Every other stride multiplies a counter that stays 0 for the whole op, whatever the
+    // register holds, and is not written.
     using cfg::UnpackerReg;
     if constexpr (P.src_a.to_dest)
     {
         cfg::write<cfg::Access::TensixCfgUnit>(
             cfg::set<cfg::Unpacker[0].AddrCtrl[UnpackerReg::Reg1].Zstride, cfg::Sec::S0, unpack_dest_tile_stride(P.src_a)>(),
             cfg::set<cfg::Unpacker[0].AddrCtrl[UnpackerReg::Reg1].Wstride, cfg::Sec::S0, 0>());
+    }
+    // A stream unpacked face by face moves channel 1's Z one face slot per UNPACR (unpack_tile): its Z stride too.
+    if constexpr (unpack_face_by_face(P.src_b))
+    {
+        cfg::write<cfg::Access::TensixCfgUnit>(
+            cfg::set<cfg::Unpacker[1].AddrCtrl[UnpackerReg::Reg1].Zstride, cfg::Sec::S0, unpack_src_face_stride(P.src_b)>(),
+            cfg::set<cfg::Unpacker[1].AddrCtrl[UnpackerReg::Reg1].Wstride, cfg::Sec::S0, 0>());
     }
 
     // Descriptors and configs. Unpacker 0 takes its X dim from the per-context Tile_x_dim below, so 0 here.
@@ -732,7 +780,10 @@ template <unpack_params P>
 inline __attribute__((always_inline)) void unpack_configure()
 {
     static_assert(!P.src_a.active || (P.src_a.num_faces == faces_per_full_tile && P.src_a.face_r_dim == max_face_rows), "32x32 tiles only, for now");
-    static_assert(!P.src_b.active || (P.src_b.num_faces == faces_per_full_tile && P.src_b.face_r_dim == max_face_rows), "32x32 tiles only, for now");
+    static_assert(
+        !P.src_b.active || (P.src_b.num_faces == faces_per_full_tile && P.src_b.face_r_dim == max_face_rows) ||
+            (unpack_held_is_b(P) && P.src_b.num_faces == faces_per_face_row && P.src_b.face_r_dim == 1),
+        "SrcB: 32x32 tiles, or held 1x32 tiles (tiny), for now");
     static_assert(unpack_streams_a(P) || unpack_streams_b(P), "nothing streams: every op streams at least one operand");
     static_assert(P.src_a.per_tile <= unpack_gpr_half_max && P.src_b.per_tile <= unpack_gpr_half_max, "address step does not fit a GPR half");
 
