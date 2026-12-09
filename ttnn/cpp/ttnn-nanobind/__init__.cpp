@@ -86,6 +86,7 @@
 #include "ttnn/operations/randn/randn_nanobind.hpp"
 #include "ttnn/operations/experimental/test/hang_device/hang_device_operation_nanobind.hpp"
 #include "ttnn/operations/aten_unary/aten_unary_nanobind.hpp"
+#include "ttnn/operations/aten_where/aten_where_nanobind.hpp"
 
 namespace nb = nanobind;
 
@@ -233,6 +234,9 @@ void py_module(nb::module_& mod) {
 
     auto m_aten_unary = mod.def_submodule("aten_unary", "aten_unary operation");
     aten_unary::bind_aten_unary_operation(m_aten_unary);
+
+    auto m_aten_where = mod.def_submodule("aten_where", "aten_where operation");
+    aten_where::bind_aten_where_operation(m_aten_where);
 }
 }  // namespace ttnn::operations
 

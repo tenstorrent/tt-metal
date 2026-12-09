@@ -85,9 +85,9 @@ constexpr uint32_t BCAST_TRID = NOC_MAX_TRANSACTION_ID;
 constexpr bool is_expanded(uint32_t mode) {  // row / col / scalar: only its valid part read, expanded by compute
     return mode == MODE_BCAST_ROW || mode == MODE_BCAST_COL || mode == MODE_BCAST_SCALAR;
 }
-constexpr uint32_t NUM_EXPANDED = (is_expanded(get_compile_time_arg_val(9)) ? 1 : 0) +
-                                  (is_expanded(get_compile_time_arg_val(10)) ? 1 : 0) +
-                                  (is_expanded(get_compile_time_arg_val(11)) ? 1 : 0);
+constexpr uint32_t NUM_EXPANDED = (is_expanded(get_compile_time_arg_val(reader_ct::MODE_COND)) ? 1 : 0) +
+                                  (is_expanded(get_compile_time_arg_val(reader_ct::MODE_A)) ? 1 : 0) +
+                                  (is_expanded(get_compile_time_arg_val(reader_ct::MODE_B)) ? 1 : 0);
 constexpr uint32_t HEAD_TRIDS = NUM_EXPANDED > 0 ? 4 : 0;
 constexpr uint32_t RD_GROUP_TRIDS = GROUP_TRIDS - HEAD_TRIDS;
 inline uint32_t rd_trid(uint32_t g) { return 1 + g % RD_GROUP_TRIDS; }
@@ -347,22 +347,23 @@ OperandReader<Mode, Idx, Cb, PageBytes, Accessor> make_operand(const Accessor& a
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t cb_cond_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t push_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t walk_order = get_compile_time_arg_val(5);
-    constexpr uint32_t tensor_mat = get_compile_time_arg_val(6);
-    constexpr uint32_t tensor_ht = get_compile_time_arg_val(7);
-    constexpr uint32_t tensor_wt = get_compile_time_arg_val(8);
-    constexpr uint32_t mode_cond = get_compile_time_arg_val(9);
-    constexpr uint32_t mode_a = get_compile_time_arg_val(10);
-    constexpr uint32_t mode_b = get_compile_time_arg_val(11);
-    constexpr uint32_t cond_page_bytes = get_compile_time_arg_val(12);
-    constexpr uint32_t value_page_bytes = get_compile_time_arg_val(13);
-    constexpr uint32_t num_lead = get_compile_time_arg_val(14);
-    constexpr uint32_t lead_ct_base = 15;  // num_lead sizes, then num_lead strides per operand (cond, a, b)
+    constexpr uint32_t cb_cond_tiles = get_compile_time_arg_val(reader_ct::CB_COND);
+    constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(reader_ct::CB_A);
+    constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(reader_ct::CB_B);
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(reader_ct::BLOCK_TILES);
+    constexpr uint32_t push_tiles = get_compile_time_arg_val(reader_ct::PUSH_TILES);
+    constexpr uint32_t walk_order = get_compile_time_arg_val(reader_ct::WALK_ORDER);
+    constexpr uint32_t tensor_mat = get_compile_time_arg_val(reader_ct::TENSOR_MAT);
+    constexpr uint32_t tensor_ht = get_compile_time_arg_val(reader_ct::TENSOR_HT);
+    constexpr uint32_t tensor_wt = get_compile_time_arg_val(reader_ct::TENSOR_WT);
+    constexpr uint32_t mode_cond = get_compile_time_arg_val(reader_ct::MODE_COND);
+    constexpr uint32_t mode_a = get_compile_time_arg_val(reader_ct::MODE_A);
+    constexpr uint32_t mode_b = get_compile_time_arg_val(reader_ct::MODE_B);
+    constexpr uint32_t cond_page_bytes = get_compile_time_arg_val(reader_ct::COND_PAGE_BYTES);
+    constexpr uint32_t value_page_bytes = get_compile_time_arg_val(reader_ct::VALUE_PAGE_BYTES);
+    constexpr uint32_t num_lead = get_compile_time_arg_val(reader_ct::NUM_LEAD);
+    // num_lead sizes, then num_lead strides per operand (cond, a, b)
+    constexpr uint32_t lead_ct_base = reader_ct::LEAD_TABLE;
     constexpr auto cond_args = TensorAccessorArgs<lead_ct_base + 4 * num_lead>();
     [[maybe_unused]] constexpr auto a_args = TensorAccessorArgs<cond_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
@@ -379,15 +380,18 @@ void kernel_main() {
                                NOC_MAX_TRANSACTION_ID_COUNT,
         "a head id's reads exceed the per-trid counter");
 
-    const uint32_t cond_addr = get_arg_val<uint32_t>(0);
-    const uint32_t a_addr = get_arg_val<uint32_t>(1);
-    const uint32_t b_addr = get_arg_val<uint32_t>(2);
+    const uint32_t cond_addr = get_arg_val<uint32_t>(reader_rt::COND_ADDR);
+    const uint32_t a_addr = get_arg_val<uint32_t>(reader_rt::A_ADDR);
+    const uint32_t b_addr = get_arg_val<uint32_t>(reader_rt::B_ADDR);
     using Lead = LeadMap<num_lead, lead_ct_base>;
     using Cur = Cursor<walk_order, tensor_mat, tensor_ht, tensor_wt, Lead>;
-    Cur pos{{get_arg_val<uint32_t>(3), get_arg_val<uint32_t>(4), get_arg_val<uint32_t>(5)}, {}};
-    const uint32_t core_tiles = get_arg_val<uint32_t>(6);
-    const uint32_t issue_rot = get_arg_val<uint32_t>(7);  // bank-stagger rotation of the stream issue order (0: none)
-    pos.lead.init(8);
+    Cur pos{
+        {get_arg_val<uint32_t>(reader_rt::M), get_arg_val<uint32_t>(reader_rt::H), get_arg_val<uint32_t>(reader_rt::W)},
+        {}};
+    const uint32_t core_tiles = get_arg_val<uint32_t>(reader_rt::CORE_TILES);
+    // bank-stagger rotation of the stream issue order (0: none)
+    const uint32_t issue_rot = get_arg_val<uint32_t>(reader_rt::ISSUE_ROT);
+    pos.lead.init(reader_rt::LEAD_DIGITS);
 
     const Noc noc;
     auto cond_op = make_operand<mode_cond, 0, cb_cond_tiles, cond_page_bytes>(

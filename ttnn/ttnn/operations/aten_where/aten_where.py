@@ -18,8 +18,6 @@ import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .aten_where_program_descriptor import create_program_descriptor
-
 
 # ---------------------------------------------------------------------------
 # 1. INPUT_TAGGERS (verbatim from the prompt: feature_spec.py's expected tags come from this code)
@@ -268,31 +266,8 @@ def validate(cond, a, b, *, dtype=None, memory_config=None):
 
 
 # ---------------------------------------------------------------------------
-# Public entry point
+# Public entry point: the registered C++ operation (ttnn/cpp/ttnn/operations/aten_where), which checks this same
+# contract and refuses with the same exceptions.
 # ---------------------------------------------------------------------------
 
-
-def aten_where(cond, a, b, *, dtype: str = None, memory_config: ttnn.MemoryConfig = None) -> ttnn.Tensor:
-    """torch.where(cond != 0, a, b) over the broadcast shape, bit-exact; one device program per call."""
-    axes, (number_a, number_b) = _gate(cond, a, b, dtype, memory_config)  # validate() first
-    result = axes["dtype"]
-
-    device = cond.device()
-    out_memory_config = memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
-    out_shape = broadcast_shape(
-        _shape(cond), None if _is_number(a) else _shape(a), None if _is_number(b) else _shape(b)
-    )
-
-    # Always a new buffer (never an operand). allocate_tensor_on_device takes positional args only.
-    output = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(list(out_shape)),
-        HOLDER[result],
-        ttnn.TILE_LAYOUT,
-        device,
-        out_memory_config,
-    )
-
-    program_descriptor = create_program_descriptor(cond, a, b, output, axes, number_a, number_b)
-
-    io_tensors = [t for t in (cond, a, b) if isinstance(t, ttnn.Tensor)] + [output]  # output last
-    return ttnn.generic_op(io_tensors, program_descriptor)
+aten_where = ttnn.aten_where

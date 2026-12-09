@@ -213,26 +213,28 @@ Noc1Element<Mode, Cb, Accessor> make_noc1_element(const Accessor& acc) {
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t cb_out_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t push_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t walk_order = get_compile_time_arg_val(3);
-    constexpr uint32_t tensor_mat = get_compile_time_arg_val(4);
-    constexpr uint32_t tensor_ht = get_compile_time_arg_val(5);
-    constexpr uint32_t tensor_wt = get_compile_time_arg_val(6);
-    constexpr uint32_t out_page_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t valid_rows_last = get_compile_time_arg_val(8);  // valid rows of the last tile row (32: aligned)
-    constexpr uint32_t valid_cols_last = get_compile_time_arg_val(9);  // valid columns of the last tile column
+    constexpr uint32_t cb_out_tiles = get_compile_time_arg_val(writer_ct::CB_OUT);
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(writer_ct::BLOCK_TILES);
+    constexpr uint32_t push_tiles = get_compile_time_arg_val(writer_ct::PUSH_TILES);
+    constexpr uint32_t walk_order = get_compile_time_arg_val(writer_ct::WALK_ORDER);
+    constexpr uint32_t tensor_mat = get_compile_time_arg_val(writer_ct::TENSOR_MAT);
+    constexpr uint32_t tensor_ht = get_compile_time_arg_val(writer_ct::TENSOR_HT);
+    constexpr uint32_t tensor_wt = get_compile_time_arg_val(writer_ct::TENSOR_WT);
+    constexpr uint32_t out_page_bytes = get_compile_time_arg_val(writer_ct::OUT_PAGE_BYTES);
+    // valid rows of the last tile row (32: aligned)
+    constexpr uint32_t valid_rows_last = get_compile_time_arg_val(writer_ct::VALID_ROWS_LAST);
+    // valid columns of the last tile column
+    constexpr uint32_t valid_cols_last = get_compile_time_arg_val(writer_ct::VALID_COLS_LAST);
     // Split reader: the operand CBs, modes and page sizes (only MODE_STREAM_NOC1 operands are read here).
-    constexpr uint32_t cb_cond_tiles = get_compile_time_arg_val(10);
-    constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(11);
-    constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(12);
-    constexpr uint32_t mode_cond = get_compile_time_arg_val(13);
-    constexpr uint32_t mode_a = get_compile_time_arg_val(14);
-    constexpr uint32_t mode_b = get_compile_time_arg_val(15);
-    constexpr uint32_t cond_page_bytes = get_compile_time_arg_val(16);
-    constexpr uint32_t value_page_bytes = get_compile_time_arg_val(17);
-    constexpr auto out_args = TensorAccessorArgs<18>();
+    constexpr uint32_t cb_cond_tiles = get_compile_time_arg_val(writer_ct::CB_COND);
+    constexpr uint32_t cb_a_tiles = get_compile_time_arg_val(writer_ct::CB_A);
+    constexpr uint32_t cb_b_tiles = get_compile_time_arg_val(writer_ct::CB_B);
+    constexpr uint32_t mode_cond = get_compile_time_arg_val(writer_ct::MODE_COND);
+    constexpr uint32_t mode_a = get_compile_time_arg_val(writer_ct::MODE_A);
+    constexpr uint32_t mode_b = get_compile_time_arg_val(writer_ct::MODE_B);
+    constexpr uint32_t cond_page_bytes = get_compile_time_arg_val(writer_ct::COND_PAGE_BYTES);
+    constexpr uint32_t value_page_bytes = get_compile_time_arg_val(writer_ct::VALUE_PAGE_BYTES);
+    constexpr auto out_args = TensorAccessorArgs<writer_ct::COUNT>();
     [[maybe_unused]] constexpr auto cond_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto a_args = TensorAccessorArgs<cond_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
@@ -246,17 +248,19 @@ void kernel_main() {
         mode_cond == MODE_STREAM_NOC1 || mode_a == MODE_STREAM_NOC1 || mode_b == MODE_STREAM_NOC1;
     constexpr bool elem_reads = is_element(mode_cond) || is_element(mode_a) || is_element(mode_b);
 
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(writer_common::OUT_ADDR);
     using Odometer = WalkOdometer<walk_order, tensor_mat, tensor_ht, tensor_wt>;
-    Odometer pos{get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), get_arg_val<uint32_t>(3)};
-    const uint32_t core_tiles = get_arg_val<uint32_t>(4);
+    Odometer pos{
+        get_arg_val<uint32_t>(writer_rt::M), get_arg_val<uint32_t>(writer_rt::H), get_arg_val<uint32_t>(writer_rt::W)};
+    const uint32_t core_tiles = get_arg_val<uint32_t>(writer_rt::CORE_TILES);
 
     const auto out_acc = TensorAccessor(out_args, out_addr, out_page_bytes);
     [[maybe_unused]] const Noc noc;
 
-    const auto cond_acc = TensorAccessor(cond_args, get_arg_val<uint32_t>(5), cond_page_bytes);
-    const auto a_acc = TensorAccessor(a_args, get_arg_val<uint32_t>(6), value_page_bytes);
-    const auto b_acc = TensorAccessor(b_args, get_arg_val<uint32_t>(7), value_page_bytes);
+    const auto cond_acc =
+        TensorAccessor(cond_args, get_common_arg_val<uint32_t>(writer_common::COND_ADDR), cond_page_bytes);
+    const auto a_acc = TensorAccessor(a_args, get_common_arg_val<uint32_t>(writer_common::A_ADDR), value_page_bytes);
+    const auto b_acc = TensorAccessor(b_args, get_common_arg_val<uint32_t>(writer_common::B_ADDR), value_page_bytes);
     auto cond_rd = make_noc1_operand<mode_cond, cb_cond_tiles, cond_page_bytes>(cond_acc);
     auto a_rd = make_noc1_operand<mode_a, cb_a_tiles, value_page_bytes>(a_acc);
     auto b_rd = make_noc1_operand<mode_b, cb_b_tiles, value_page_bytes>(b_acc);
