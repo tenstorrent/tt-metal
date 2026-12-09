@@ -14,6 +14,7 @@
 #include <fmt/format.h>
 #include <tt_stl/assert.hpp>
 
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -31,7 +32,9 @@ std::optional<Unread> find_not_read_reason(const PairedRouter& router) {
         case capture::ChipLocation::MISSING:
             return Unread{
                 .code = UnreadCode::CHIP_MISSING,
-                .message = fmt::format("the reader found no chip with asic_id {}", router.chip_record->asic_id)};
+                .message = fmt::format(
+                    "the reader found no chip with asic_id {}",
+                    manifest::make_asic_id_text(router.chip_record->asic_id.value))};
         case capture::ChipLocation::ARCH_MISMATCH:
             return Unread{
                 .code = UnreadCode::CHIP_ARCH_MISMATCH, .message = "the chip isn't the manifest's architecture"};

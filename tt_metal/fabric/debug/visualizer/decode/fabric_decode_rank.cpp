@@ -29,40 +29,38 @@
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_stream_registers.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_serialize.hpp"
 
 namespace tt::tt_fabric::decode {
 
 namespace {
 
 // The BLAKE3 of the file at `path`'s bytes.
-std::string hash_file(const std::filesystem::path& path) {
+// The file at `path`, by its name, with its size and the BLAKE3 of its bytes.
+visualizer::FileDigest describe_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     TT_FATAL(in.is_open(), "Fabric decode: can't open {} to hash it", path.string());
     const std::vector<char> chars{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
     std::vector<std::byte> bytes(chars.size());
     std::ranges::transform(chars, bytes.begin(), [](char c) { return static_cast<std::byte>(c); });
-    return capture::compute_blake3_hex(bytes);
+    return visualizer::FileDigest{
+        .file = path.filename().string(), .size_bytes = bytes.size(), .blake3 = capture::compute_blake3_hex(bytes)};
 }
 
 DecodeProvenance make_provenance(const DecodeRequest& request, const DecodeInputs& inputs, DecodeIdentity identity) {
     const capture::CaptureRecord& record = inputs.capture.get_record();
+    visualizer::FileDigest manifest = describe_file(inputs.manifest.path);
+    // The manifest's hash is of the bytes decode parsed, which read_manifest_file hashed as it read them.
+    manifest.blake3 = inputs.manifest.blake3;
     return DecodeProvenance{
-        .manifest_file = inputs.manifest.path.filename().string(),
-        .manifest_blake3 = inputs.manifest.blake3,
-        .capture_record_file = request.capture_record_path.filename().string(),
-        .capture_record_blake3 = hash_file(request.capture_record_path),
-        .bin_file = record.bin_file,
-        .bin_size_bytes = record.bin_size_bytes,
-        .bin_blake3 = record.bin_blake3,
-        .capture_id = record.capture_id,
-        .capture_git_sha = record.capture_git_sha,
-        .cluster_id = record.cluster_id,
-        .capture_started_at = record.started_at,
-        .capture_finished_at = record.finished_at,
-        .round_options = record.round_options,
-        .discovery_skipped_cores = record.discovery_skipped_cores,
+        .inputs =
+            DecodeInputFiles{
+                .manifest = std::move(manifest),
+                .capture_record = describe_file(request.capture_record_path),
+                .bin = record.bin,
+            },
+        .capture = record.capture,
         .decode = std::move(identity),
     };
 }
@@ -75,46 +73,6 @@ json make_vocabulary_list_json() {
         names.push_back(visualizer::lower_enum_name(value));
     }
     return names;
-}
-
-json make_inputs_json(const DecodeProvenance& provenance) {
-    json out;
-    out["manifest"] = {{"file", provenance.manifest_file}, {"blake3", provenance.manifest_blake3}};
-    out["capture_record"] = {{"file", provenance.capture_record_file}, {"blake3", provenance.capture_record_blake3}};
-    out["bin"] = {
-        {"file", provenance.bin_file}, {"size_bytes", provenance.bin_size_bytes}, {"blake3", provenance.bin_blake3}};
-    return out;
-}
-
-json make_capture_provenance_json(const DecodeProvenance& provenance) {
-    json out;
-    out["capture_id"] = provenance.capture_id;
-    out["git_sha"] = provenance.capture_git_sha;
-    out["cluster_id"] = provenance.cluster_id.has_value() ? json(*provenance.cluster_id) : json(nullptr);
-    out["started_at"] = provenance.capture_started_at;
-    out["finished_at"] = provenance.capture_finished_at;
-    out["rounds"] = {
-        {"num_rounds", provenance.round_options.num_rounds},
-        {"interval_ms", static_cast<uint64_t>(provenance.round_options.interval.count())}};
-    json skipped = json::array();
-    for (const capture::DiscoverySkippedCore& core : provenance.discovery_skipped_cores) {
-        skipped.push_back(
-            {{"asic_id", manifest::make_asic_id_text(core.asic_id)},
-             {"core", {{"x", core.core.x}, {"y", core.core.y}}},
-             {"reason", core.reason}});
-    }
-    out["discovery_skipped_cores"] = std::move(skipped);
-    return out;
-}
-
-json make_decode_identity_json(const DecodeIdentity& identity) {
-    json out;
-    out["git_sha"] = identity.git_sha;
-    out["git_dirty"] = identity.git_dirty;
-    out["version"] = identity.version;
-    out["build_type"] = identity.build_type;
-    out["decoded_at"] = identity.decoded_at;
-    return out;
 }
 
 // How much of the rank decode has values for.
@@ -301,9 +259,9 @@ json make_decoded_json(const DecodedRank& rank, const manifest::ManifestFacts& f
     out["decoded_version"] = visualizer::k_decoded_version;
     out["file_kind"] = std::string(visualizer::k_decoded_file_kind);
     out["manifest_version"] = manifest_json.at("manifest_version");
-    out["inputs"] = make_inputs_json(rank.provenance);
-    out["capture"] = make_capture_provenance_json(rank.provenance);
-    out["decode"] = make_decode_identity_json(rank.provenance.decode);
+    out["inputs"] = visualizer::write_json(rank.provenance.inputs);
+    out["capture"] = visualizer::write_json(rank.provenance.capture);
+    out["decode"] = visualizer::write_json(rank.provenance.decode);
     out["coverage"] = make_coverage_json(rank);
     // The manifest within, as its writer wrote it, but for its own version and kind, which are above.
     for (const auto& [key, value] : manifest_json.items()) {
