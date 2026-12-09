@@ -32,10 +32,11 @@ void kernel_main() {
     constexpr uint32_t nkb = get_compile_time_arg_val(8);
     constexpr uint32_t Kt = get_compile_time_arg_val(9);
     constexpr uint32_t Nt = get_compile_time_arg_val(10);
-    constexpr bool resident = get_compile_time_arg_val(11) != 0;
-    constexpr uint32_t ta = get_compile_time_arg_val(12);
-    constexpr uint32_t tw = get_compile_time_arg_val(13);
-    constexpr auto a_args = TensorAccessorArgs<14>();
+    constexpr bool a_res = get_compile_time_arg_val(11) != 0;
+    constexpr bool w_res = get_compile_time_arg_val(12) != 0;
+    constexpr uint32_t ta = get_compile_time_arg_val(13);
+    constexpr uint32_t tw = get_compile_time_arg_val(14);
+    constexpr auto a_args = TensorAccessorArgs<15>();
     constexpr auto w_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     constexpr auto mc_a =
         McastArgs<get_named_compile_time_arg_val("a_ct_offset"), get_named_compile_time_arg_val("a_rt_offset")>();
@@ -52,7 +53,8 @@ void kernel_main() {
     const auto W = TensorAccessor(w_args, w_addr, tw);
     Noc noc;
 
-    uint32_t prev_r0 = 0xFFFFFFFF, prev_h = 0xFFFFFFFF;
+    // Resident operand (rows / cols constant over the lane's pieces, whole K in the CB): loaded by the first piece,
+    // re-pushed without data afterwards (the CB is exactly the operand, so the FIFO returns to the same bytes).
     MaybeDeviceZoneScope("mm-rd");
     for (uint32_t k = 0; k < npieces; ++k) {
         const mrs::Piece p =
@@ -61,44 +63,54 @@ void kernel_main() {
         const uint32_t wv = mrs::clamp_extent(p.w, gj * nt, nt);
         const uint32_t row0 = p.r0 + gi * mt;
         const uint32_t col0 = p.c0 + gj * nt;
-        const bool load_a = !resident || p.r0 != prev_r0 || p.h != prev_h;
-        prev_r0 = p.r0;
-        prev_h = p.h;
+        const bool load_a = !a_res || k == 0;
+        const bool load_w = !w_res || k == 0;
         for (uint32_t b = 0; b < nkb; ++b) {
-            // ---- A block b: mt x kb tiles, row-major
             cb_reserve_back(cb_act, mt * kb);
-            if (load_a) {
-                const uint32_t dst = get_write_ptr(cb_act);
-                if constexpr (a_send) {
+            cb_reserve_back(cb_w, kb * nt);
+            const uint32_t a_dst = get_write_ptr(cb_act);
+            const uint32_t w_dst = get_write_ptr(cb_w);
+            // DRAM reads of both operands under one barrier (A: mt x kb row-major, W: kb x nt k-major)
+            bool any = false;
+            if constexpr (a_send) {
+                if (load_a) {
                     for (uint32_t a = 0; a < hv; ++a) {
                         const uint32_t page = (row0 + a) * Kt + b * kb;
                         for (uint32_t kk = 0; kk < kb; ++kk) {
-                            noc_async_read(A.get_noc_addr(page + kk), dst + (a * kb + kk) * ta, ta);
+                            noc_async_read(A.get_noc_addr(page + kk), a_dst + (a * kb + kk) * ta, ta);
                         }
                     }
-                    noc_async_read_barrier();
+                    any = true;
+                }
+            }
+            if constexpr (w_send) {
+                if (load_w) {
+                    for (uint32_t kk = 0; kk < kb; ++kk) {
+                        const uint32_t page = (b * kb + kk) * Nt + col0;
+                        for (uint32_t c = 0; c < wv; ++c) {
+                            noc_async_read(W.get_noc_addr(page + c), w_dst + (kk * nt + c) * tw, tw);
+                        }
+                    }
+                    any = true;
+                }
+            }
+            if (any) {
+                noc_async_read_barrier();
+            }
+            if (load_a) {
+                if constexpr (a_send) {
                     auto pipe = mc_a.sender(noc);
-                    pipe.send(dst, dst, mt * kb * ta);
+                    pipe.send(a_dst, a_dst, mt * kb * ta);
                 } else {
                     auto pipe = mc_a.receiver(noc);
                     pipe.receive();
                 }
             }
             cb_push_back(cb_act, mt * kb);
-            // ---- W block b: kb x nt tiles, k-major
-            cb_reserve_back(cb_w, kb * nt);
-            {
-                const uint32_t dst = get_write_ptr(cb_w);
+            if (load_w) {
                 if constexpr (w_send) {
-                    for (uint32_t kk = 0; kk < kb; ++kk) {
-                        const uint32_t page = (b * kb + kk) * Nt + col0;
-                        for (uint32_t c = 0; c < wv; ++c) {
-                            noc_async_read(W.get_noc_addr(page + c), dst + (kk * nt + c) * tw, tw);
-                        }
-                    }
-                    noc_async_read_barrier();
                     auto pipe = mc_w.sender(noc);
-                    pipe.send(dst, dst, kb * nt * tw);
+                    pipe.send(w_dst, w_dst, kb * nt * tw);
                 } else {
                     auto pipe = mc_w.receiver(noc);
                     pipe.receive();
@@ -119,6 +131,7 @@ void kernel_main() {
     constexpr uint32_t L = get_compile_time_arg_val(5);
     constexpr uint32_t E = get_compile_time_arg_val(6);
     constexpr uint32_t NB = get_compile_time_arg_val(7);
+    constexpr uint32_t BATCH = get_compile_time_arg_val(8);
     constexpr uint32_t sem_done = get_compile_time_arg_val(9);
     constexpr uint32_t sem_ready[4] = {
         get_compile_time_arg_val(10),
@@ -128,6 +141,7 @@ void kernel_main() {
     constexpr uint32_t sem_base[2] = {get_compile_time_arg_val(14), get_compile_time_arg_val(15)};
     constexpr auto s_args = TensorAccessorArgs<16>();
     constexpr uint32_t TB = mrs::TB;
+    constexpr uint32_t MAX_PENDING = 64;
 
     size_t ai = 0;
     const uint32_t n_items = get_arg_val<uint32_t>(ai++);
@@ -162,6 +176,7 @@ void kernel_main() {
     uint32_t ready_cnt[2] = {0, 0};
     uint32_t slot_ctr[2] = {0, 0};  // landing slots consumed per arrival stream
     uint32_t incs[2] = {0, 0};      // arrival increments consumed per stream
+    uint32_t pkts_own = 0, pkts_arr[2] = {0, 0};  // packets pushed per CB (batch alignment)
     constexpr uint32_t cb_arr[2] = {cb_arr_a, cb_arr_b};
     MaybeDeviceZoneScope("wk-rd");
 
@@ -192,31 +207,61 @@ void kernel_main() {
         }
         const uint32_t slot = slot_base[lane] + (k & 1) * g.P * TB;
         const uint32_t npk = (n + PK - 1) / PK;
-        uint32_t pos = 0, j = 0, wp_own = 0;
-
+        // Packets go in batches of up to BATCH under one barrier; a batch never crosses a BATCH boundary of any CB it
+        // fills (the CBs hold 2 x BATCH packets), so its reservation never wraps.
+        uint32_t pos = 0, j = 0, jb = 0, bs = 0, wp_own = 0, wp_arr[2] = {0, 0};
+        // cores whose tiles are all requested; `done` goes out after the next barrier
+        uint32_t pend_x[MAX_PENDING], pend_y[MAX_PENDING], npend = 0;
+        auto flush_done = [&]() {
+            for (uint32_t i = 0; i < npend; ++i) {
+                noc_semaphore_inc(get_noc_addr(pend_x[i], pend_y[i], get_semaphore(sem_done)), 1);
+            }
+            npend = 0;
+        };
+        auto start_batch = [&]() {
+            bs = BATCH - pkts_own % BATCH;
+            for (uint32_t st = 0; st < 2; ++st) {
+                if ((arr_mask >> st) & 1) {
+                    const uint32_t r = BATCH - pkts_arr[st] % BATCH;
+                    bs = r < bs ? r : bs;
+                }
+            }
+            bs = (npk - j) < bs ? (npk - j) : bs;
+            jb = j;
+            cb_reserve_back(cb_own, bs * PK);
+            wp_own = get_write_ptr(cb_own);
+            for (uint32_t st = 0; st < 2; ++st) {
+                if ((arr_mask >> st) & 1) {
+                    cb_reserve_back(cb_arr[st], bs * PK);
+                    wp_arr[st] = get_write_ptr(cb_arr[st]);
+                }
+            }
+        };
         auto finish_packet = [&]() {
             const uint32_t t = pos - j * PK;  // valid tiles in this packet
             for (uint32_t st = 0; st < 2; ++st) {
                 if (!((arr_mask >> st) & 1)) {
                     continue;
                 }
-                cb_reserve_back(cb_arr[st], PK);
                 const uint32_t need = incs[st] + (j + 1 + E - 1) / E;
-                {
-                    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_arr[st]), need);
-                }
+                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_arr[st]), need);
                 const uint32_t page = mrs::slot_page(base[st] + slot_ctr[st], PK, NB);
-                noc_async_read(S.get_noc_addr(page), get_write_ptr(cb_arr[st]), t * TB);
+                noc_async_read(S.get_noc_addr(page), wp_arr[st] + (j - jb) * PK * TB, t * TB);
                 slot_ctr[st]++;
             }
-            noc_async_read_barrier();
-            cb_push_back(cb_own, PK);
-            for (uint32_t st = 0; st < 2; ++st) {
-                if ((arr_mask >> st) & 1) {
-                    cb_push_back(cb_arr[st], PK);
+            ++j;
+            if (j == jb + bs) {
+                noc_async_read_barrier();
+                flush_done();
+                cb_push_back(cb_own, bs * PK);
+                pkts_own += bs;
+                for (uint32_t st = 0; st < 2; ++st) {
+                    if ((arr_mask >> st) & 1) {
+                        cb_push_back(cb_arr[st], bs * PK);
+                        pkts_arr[st] += bs;
+                    }
                 }
             }
-            ++j;
         };
 
         mrs::walk_share(
@@ -231,13 +276,12 @@ void kernel_main() {
                 const uint32_t cx = g.core_x(gi, gj), cy = g.core_y(gi, gj);
                 while (len > 0) {
                     const uint32_t in_pkt = pos - j * PK;
-                    if (in_pkt == 0) {
-                        cb_reserve_back(cb_own, PK);
-                        wp_own = get_write_ptr(cb_own);
+                    if (in_pkt == 0 && j == jb + bs) {
+                        start_batch();
                     }
                     const uint32_t room = PK - in_pkt;
                     const uint32_t m = len < room ? len : room;
-                    noc_async_read(get_noc_addr(cx, cy, src), wp_own + in_pkt * TB, m * TB);
+                    noc_async_read(get_noc_addr(cx, cy, src), wp_own + ((j - jb) * PK + in_pkt) * TB, m * TB);
                     src += m * TB;
                     len -= m;
                     pos += m;
@@ -247,9 +291,16 @@ void kernel_main() {
                 }
             },
             [&](uint32_t gi, uint32_t gj) {
-                noc_async_read_barrier();
-                noc_semaphore_inc(get_noc_addr(g.core_x(gi, gj), g.core_y(gi, gj), get_semaphore(sem_done)), 1);
+                if (npend == MAX_PENDING) {
+                    noc_async_read_barrier();
+                    flush_done();
+                }
+                pend_x[npend] = g.core_x(gi, gj);
+                pend_y[npend] = g.core_y(gi, gj);
+                ++npend;
             });
+        noc_async_read_barrier();
+        flush_done();
         for (uint32_t st = 0; st < 2; ++st) {
             if ((arr_mask >> st) & 1) {
                 incs[st] += (npk + E - 1) / E;

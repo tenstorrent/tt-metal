@@ -61,7 +61,7 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_own, cb_a, cb_send);
     using namespace compute_kernel_lib;
     DataflowBuffer own(cb_own), arr_a(cb_a), arr_b(cb_b), send(cb_send);
-    constexpr auto shape = IterationShape::tiles(PK);
+    constexpr auto shape = IterationShape::tiles(PK).block_size(PK);  // clamped to the DEST capacity
     MaybeDeviceZoneScope("wk-add");
     for (uint32_t it = 0; it < n_items; ++it) {
         const uint32_t word = get_arg_val<uint32_t>(1 + it);

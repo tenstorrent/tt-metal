@@ -28,15 +28,18 @@ COMPUTE = str(KERNEL_DIR / "matmul_reduce_scatter_compute.cpp")
 WRITER = str(KERNEL_DIR / "matmul_reduce_scatter_writer.cpp")
 
 # ---- knobs (single source of truth) ----
-MAX_KB = 8  # K tiles per K-block (largest divisor of Kt <= MAX_KB that fits L1)
+MAX_KB = 64  # K tiles per K-block (largest divisor of Kt <= MAX_KB that fits L1): few multicast rounds per piece
 W_DEPTH = 2  # W K-blocks in flight
 HANDOFF_SLOTS = 2  # bf16 pieces per matmul core (fixed: the consumers' slot addressing assumes 2)
-PKT_DEPTH = 4  # packets per worker CB
-PKT_GROUP = 2  # packets per fabric flush (header ring size)
+PKT_BATCH = 4  # packets per worker-reader barrier (gather + arrival reads)
+PKT_DEPTH = 2 * PKT_BATCH  # packets per worker CB
 INC_EVERY = 4  # fused write + arrival increment on every INC_EVERY-th packet of an item (and its last)
-L1_BUDGET = 1_250_000  # bytes of CBs per matmul core
+L1_BUDGET = 1_300_000  # bytes of CBs per matmul core
 MAX_DEST_TILES = 4  # fp32 DEST, half sync
 EFFICIENCY_SLACK = 1.10  # chunks: the largest C <= the design rule whose lane matmul time is <= 1.10 x C=1's
+T_TILE_MM_NS = 24.0  # one 32x32x32 tile matmul at HiFi2 (sol.py's rate over 110 cores)
+FIDELITY_COST = {"LoFi": 0.5, "HiFi2": 1.0, "HiFi3": 1.5, "HiFi4": 2.0}
+LANE_DRAM_BYTES_PER_NS = 180.0  # DRAM read rate one lane's line senders reach (half the chip's)
 CHUNKS_OVERRIDE = None  # int: force C (perf experiments); None = chunks_for()
 
 # ---- CB indices (semantic) ----
@@ -144,7 +147,9 @@ class Lane:
         return block_r0 + r_off, block_c0 + c_off, h, w
 
 
-def plan_geometry(mesh_device, M, K, N, G, scatter_dim, a_tile_bytes, w_tile_bytes, num_links, chunks=None):
+def plan_geometry(
+    mesh_device, M, K, N, G, scatter_dim, a_tile_bytes, w_tile_bytes, num_links, chunks=None, fidelity="HiFi2"
+):
     """Lanes, chunk counts, lane rectangles and per-core blocks. Pure host arithmetic on device-read values."""
     Mt, Kt, Nt = M // 32, K // 32, N // 32
     if scatter_dim == -1:
@@ -180,62 +185,94 @@ def plan_geometry(mesh_device, M, K, N, G, scatter_dim, a_tile_bytes, w_tile_byt
 
     want = CHUNKS_OVERRIDE if CHUNKS_OVERRIDE is not None else (chunks or design_chunks(M, K, N, G, scatter_dim))
 
-    def lane_cost(lane, rect, c, co=1):
+    fid = FIDELITY_COST.get(str(fidelity).rsplit(".", 1)[-1], 1.0)
+
+    def evaluate(lane, rect, c, co=1):
+        """(estimated ns, state) of one lane at chunk counts (c, co); None when no block fits L1. Estimate =
+        max(matmul: whole tiles per core x pieces x Kt, DRAM: A and W bytes incl. re-reads of streamed operands)."""
         lane.set_chunks(c, co)
         P, cores, orient, mt, nt, gm, gn = _map_piece(lane.ph, lane.pw, rect[2], rect[3])
-        return P * lane.npo, (P, cores, orient, mt, nt, gm, gn)
+        rects = [
+            lane.piece_rect(q, *((0, o * bw) if scatter_dim == -1 else (o * bh, 0)))
+            for o in range(G)
+            for q in range(lane.npo)
+        ]
+        rows_const = len({(r[0], r[2]) for r in rects}) == 1
+        cols_const = len({(r[1], r[3]) for r in rects}) == 1
+        fit = _fit_l1(mt, nt, Kt, a_tile_bytes, w_tile_bytes, rows_const, cols_const)
+        if fit is None:
+            return None
+        kb, a_res, w_res = fit
+        mm_ns = len(rects) * P * Kt * T_TILE_MM_NS * fid
+        a_bytes = (rects[0][2] if a_res else sum(r[2] for r in rects)) * Kt * a_tile_bytes
+        w_bytes = (rects[0][3] if w_res else sum(r[3] for r in rects)) * Kt * w_tile_bytes
+        dram_ns = (a_bytes + w_bytes) / LANE_DRAM_BYTES_PER_NS
+        return max(mm_ns, dram_ns), (c, co, P, cores, orient, mt, nt, gm, gn, kb, a_res, w_res)
 
+    def evaluate_lanes(cut, c):
+        worst, states = 0.0, []
+        for lane, rect in zip(lanes, cut):
+            got = None
+            for co in range(1, (lane.hh if lane.chunk_axis == 1 else lane.hw) + 1):
+                got = evaluate(lane, rect, c, co)
+                if got is not None:
+                    break
+            if got is None:
+                return None
+            worst = max(worst, got[0])
+            states.append(got[1])
+        return worst, states
+
+    # chunk count: the largest C <= want whose estimate stays within EFFICIENCY_SLACK of the best C (more chunks
+    # shorten the transport tail behind the last piece); then the cut with the lowest estimate
     best = None
     for cut in cuts:
-        # chunk count: the largest C <= want whose matmul time (P x pieces) stays within EFFICIENCY_SLACK of C=1's
-        cs_choice = []
-        for lane, rect in zip(lanes, cut):
-            base, _ = lane_cost(lane, rect, 1)
-            c_sel = 1
-            for c in range(want, 0, -1):
-                cost, _ = lane_cost(lane, rect, c)
-                if CHUNKS_OVERRIDE is not None or cost <= EFFICIENCY_SLACK * base:
-                    c_sel = c
-                    break
-            cs_choice.append(c_sel)
-        c_common = min(cs_choice)
-        tot = max(lane_cost(lane, rect, c_common)[0] for lane, rect in zip(lanes, cut))
-        if best is None or tot < best[0]:
-            best = (tot, cut, c_common)
-    _, cut, C = best
-
-    # L1 fit: raise the other-axis split, then shrink kb, then stream A
-    for lane, rect in zip(lanes, cut):
-        co = 1
-        while True:
-            _, (P, cores, orient, mt, nt, gm, gn) = lane_cost(lane, rect, C, co)
-            fit = _fit_l1(mt, nt, Kt, a_tile_bytes, w_tile_bytes)
-            if fit is not None:
-                break
-            oext = lane.hh if lane.chunk_axis == 1 else lane.hw
-            if co >= oext and lane.C >= (lane.hw if lane.chunk_axis == 1 else lane.hh):
-                raise ValueError("matmul_reduce_scatter: no piece size fits L1")
-            if co < oext:
-                co += 1
-            else:
-                C += 1
+        ests = {}
+        for c in range(1, max(want, 1) + 1):
+            e = evaluate_lanes(cut, c)
+            if e is not None:
+                ests[c] = e
+        if not ests:
+            continue
+        floor = min(e[0] for e in ests.values())
+        if CHUNKS_OVERRIDE is not None and want in ests:
+            c_sel = want
+        else:
+            c_sel = max(c for c, e in ests.items() if e[0] <= EFFICIENCY_SLACK * floor)
+        key = (ests[c_sel][0], -c_sel)
+        if best is None or key < best[0]:
+            best = (key, cut, ests[c_sel][1])
+    if best is None:
+        raise ValueError("matmul_reduce_scatter: no piece size fits L1")
+    _, cut, states = best
+    for lane, rect, st in zip(lanes, cut, states):
+        c, co, P, cores, orient, mt, nt, gm, gn, kb, a_res, w_res = st
+        lane.set_chunks(c, co)
         lane.rect = rect
         lane.P, lane.cores, lane.orient, lane.mt, lane.nt, lane.gm, lane.gn = P, cores, orient, mt, nt, gm, gn
-        lane.kb, lane.resident_fit = fit
-        lane.nkb = Kt // lane.kb
+        lane.kb, lane.a_res, lane.w_res = kb, a_res, w_res
+        lane.nkb = Kt // kb
         lane.sbh, lane.sbw = _subblock(mt, nt)
     return dict(Mt=Mt, Kt=Kt, Nt=Nt, bh=bh, bw=bw, lanes=lanes, worker_cells=worker_cells, gx=gx, gy=gy)
 
 
-def _fit_l1(mt, nt, Kt, ta, tw):
-    """(kb, A resident possible) or None."""
-    for kb in sorted((d for d in range(1, min(MAX_KB, Kt) + 1) if Kt % d == 0), reverse=True):
-        nkb = Kt // kb
-        common = W_DEPTH * kb * nt * tw + (mt * nt * 4096 if nkb > 1 else 0) + HANDOFF_SLOTS * mt * nt * TB
-        if common + mt * Kt * ta <= L1_BUDGET:
-            return kb, True
-        if common + 2 * mt * kb * ta <= L1_BUDGET:
-            return kb, False
+def _fit_l1(mt, nt, Kt, ta, tw, rows_const, cols_const):
+    """(kb, A resident, W resident) or None. An operand is resident (loaded once, re-pushed without data) when its
+    rows / cols never change over the lane's pieces and its whole K fits; otherwise it streams double-buffered.
+    Residency wins over a larger K-block (a streamed operand is re-read from DRAM every piece)."""
+    options = sorted(
+        {(a, w) for a in (rows_const, False) for w in (cols_const, False)},
+        key=lambda o: (-int(o[0]) - int(o[1]), -int(o[0])),
+    )
+    kbs = sorted((d for d in range(1, min(MAX_KB, Kt) + 1) if Kt % d == 0), reverse=True)
+    for a_res, w_res in options:
+        for kb in kbs:
+            nkb = Kt // kb
+            common = (mt * nt * 4096 if nkb > 1 else 0) + HANDOFF_SLOTS * mt * nt * TB
+            a_b = mt * Kt * ta if a_res else 2 * mt * kb * ta
+            w_b = Kt * nt * tw if w_res else W_DEPTH * kb * nt * tw
+            if common + a_b + w_b <= L1_BUDGET:
+                return kb, a_res, w_res
     return None
 
 
@@ -352,13 +389,25 @@ def _cb(index, tiles, page, fmt, crs):
 # ------------------------------------------------------------------------------------------------------------------
 
 
-def build_plan(mesh_device, a, w, *, cluster_axis, scatter_dim, topology, num_links, ring, chunks=None):
+def build_plan(
+    mesh_device, a, w, *, cluster_axis, scatter_dim, topology, num_links, ring, chunks=None, fidelity="HiFi2"
+):
     a_shape, w_shape = list(a.shape), list(w.shape)
     M, K, N = a_shape[-2], a_shape[-1], w_shape[-1]
     rows, cols = tuple(mesh_device.shape)
     G = (rows, cols)[cluster_axis]
     geo = plan_geometry(
-        mesh_device, M, K, N, G, scatter_dim, ttnn.tile_size(a.dtype), ttnn.tile_size(w.dtype), num_links, chunks
+        mesh_device,
+        M,
+        K,
+        N,
+        G,
+        scatter_dim,
+        ttnn.tile_size(a.dtype),
+        ttnn.tile_size(w.dtype),
+        num_links,
+        chunks,
+        fidelity,
     )
     geo.update(M=M, K=K, N=N, G=G, ring=ring, L=num_links, scatter_dim=scatter_dim, cluster_axis=cluster_axis)
     return geo
@@ -512,11 +561,11 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
             else:
                 xs, ys = gm, gn
             act_crs = _rect_crs(x0, y0, x0 + xs - 1, y0 + ys - 1)
-            resident = lane.resident_fit  # A reloads only when the piece rows change (reader-side check)
-            a_tiles = mt * Kt if resident else 2 * mt * lane.kb
+            a_tiles = mt * Kt if lane.a_res else 2 * mt * lane.kb
+            w_tiles = Kt * nt if lane.w_res else W_DEPTH * lane.kb * nt
             cbs += [
                 _cb(CB_ACT, a_tiles, ta, a.dtype, act_crs),
-                _cb(CB_WEIGHT, W_DEPTH * lane.kb * nt, tw, w.dtype, act_crs),
+                _cb(CB_WEIGHT, w_tiles, tw, w.dtype, act_crs),
                 _cb(CB_HANDOFF, HANDOFF_SLOTS * lane.P, TB, ttnn.bfloat16, act_crs),
             ]
             if lane.nkb > 1:
@@ -524,7 +573,21 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
             tab = ch["tables"][lane.idx]
             tab_words = table_words(tab)
             # consumers of this lane's pieces, per link: (port E, port W, final)
-            reader_ct_tail = [CB_ACT, CB_WEIGHT, mt, nt, lane.kb, lane.nkb, Kt, Nt, int(resident), ta, tw] + a_ct + w_ct
+            reader_ct_tail = [
+                CB_ACT,
+                CB_WEIGHT,
+                mt,
+                nt,
+                lane.kb,
+                lane.nkb,
+                Kt,
+                Nt,
+                int(lane.a_res),
+                int(lane.w_res),
+                ta,
+                tw,
+            ]
+            reader_ct_tail += a_ct + w_ct
             groups = {}
             mm_writer_rt = ttnn.RuntimeArgs()
             for gi in range(gm):
@@ -623,7 +686,7 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
             common += [len(ch["tables"][lane.idx])] + table_words(ch["tables"][lane.idx])
         for lane in lanes:
             common += lane_geo_words(lane)
-        wk_ct = [CB_OWN, CB_ARR_A, CB_ARR_B, CB_SEND, PK, L, INC_EVERY, num_banks, PKT_GROUP, SEM_DONE]
+        wk_ct = [CB_OWN, CB_ARR_A, CB_ARR_B, CB_SEND, PK, L, INC_EVERY, num_banks, PKT_BATCH, SEM_DONE]
         wk_ct += list(SEM_READY) + list(SEM_BASE)
 
         rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()

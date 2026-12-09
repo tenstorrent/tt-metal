@@ -205,12 +205,13 @@ void kernel_main() {
                     noc_async_write(rp + in_pkt * TB, O.get_noc_addr(row * out_cols + col0 + b), TB);
                     ++pos;
                     if (pos % PK == 0 || pos == n) {
-                        noc_async_write_barrier();
+                        noc_async_writes_flushed();  // the tiles have left L1; the barrier is once per item
                         cb_pop_front(cb_send, PK);
                     }
                 }
             },
             [&](uint32_t, uint32_t) {});
+        noc_async_write_barrier();
     }
 }
 #endif
