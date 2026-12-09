@@ -27,6 +27,7 @@
 #include "impl/context/metal_context.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tt_metal/fabric/graph/fabric_graph_inputs.hpp"
+#include "tt_metal/fabric/graph/fabric_wiring_rules.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/graph/graph_fabric_build_session.hpp"
@@ -170,7 +171,14 @@ TEST_F(GraphFabricInterDomain, PerimeterLeavesTheDomain) {
 
     const auto api_ports = internal::get_inter_domain_ports(*mesh);
     EXPECT_EQ(api_ports.size(), ports.size());
+    // a port on Z gets a router only where the stock inter-mesh boundary router it would reuse can be built
+    const bool z_ports_get_routers = stock_z_boundary_router_fits(
+        tt::tt_metal::MetalContext::instance().get_control_plane().get_fabric_context().get_builder_context()
+            .get_intermesh_vc_config());
     for (const auto& port : api_ports) {
+        if (port.direction == RoutingDirection::Z && !z_ports_get_routers) {
+            EXPECT_FALSE(port.has_router) << port.node << " chan " << int(port.eth_chan) << " is on Z";
+        }
         if (!port.has_router) {
             continue;
         }

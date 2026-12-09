@@ -92,7 +92,7 @@ def _collect_kvpe_cache(cache, mesh_device, sp_axis=0):
 #   Galaxy   (32): (8,4) production TP=4 only.
 # Mesh shape is NOT correctness-invariant, so accuracy sweeps the whole box set; chunked pins to each
 # variant's anchor (highest supported TP) — see _sparse_cases(anchor_only=True). SP-on-axis-0 determinism is in
-# test_sparse_mla_determinism.py, at production shapes; test_sparse_mla_sp_axis_1 keeps its own.
+# test_sparse_mla_determinism.py, at production shapes; test_sparse_mla_4x4_stage keeps its own.
 SPARSE_MESH_BY_DEVICES = {
     4: [(2, 2), (1, 4)],
     8: [(2, 4), (4, 2)],
@@ -1129,6 +1129,28 @@ def test_sparse_mla_indexer_reuse_chunked(
     )
 
 
+# The dispatch-off twin on LoudBox's SP2xTP4 mesh only: Galaxy runs it on the 4x4 stage (test_sparse_mla_4x4_stage).
+SPARSE_REUSE_DISPATCH_OFF_CASES = [c for c in SPARSE_REUSE_CASES if c.values[1] == (2, 4)]
+
+
+@pytest.mark.parametrize(
+    "variant, mesh_device, seq_len, device_params",
+    SPARSE_REUSE_DISPATCH_OFF_CASES,
+    indirect=["variant", "mesh_device", "device_params"],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
+@pytest.mark.timeout(0)
+def test_sparse_mla_indexer_reuse_dispatch_off_chunked(
+    mesh_device, seq_len, device_params, variant, config_only, ds_layer, ds_checkpoint, ds_repo, monkeypatch
+):
+    """test_sparse_mla_indexer_reuse_chunked with shared layers gathering the whole prefix instead of receiving it
+    through sparse_kv_dispatch, which isolates the dispatch on meshes that enable it."""
+    monkeypatch.setattr(mla_module, "sparse_kv_dispatch_supported", lambda *_: False)
+    run_sparse_mla_indexer_reuse_case(
+        variant, config_only, mesh_device, seq_len, device_params, ds_layer, ds_checkpoint, ds_repo
+    )
+
+
 # Two production-size chunks (5120) on the production 8x4 TorusXY mesh (the dispatch runs on any 2D fabric).
 SPARSE_DISPATCH_LAYERS_CASES = [
     c for c in _sparse_cases([10240], anchor_only=True) if "glm_5_3" in c.id and "shape-8x4" in c.id
@@ -1311,27 +1333,17 @@ def test_sparse_mla_chunked(
     )
 
 
-SPARSE_SP1_MESH_CASES = [
-    *[
-        pytest.param(
-            "glm_5_3",
-            mesh,
-            fabric2d_device_params(worker_l1_size=_worker_l1_size()),
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=mesh, topology=f"mesh-{mesh[0]}x{mesh[1]}"),
-            id=f"glm_5_3-shape-{mesh[0]}x{mesh[1]}-sp1",
-        )
-        for mesh in [(2, 4), (4, 2)]
-    ],
-    # The 4x4 stage: one Galaxy tray half (run_4x4_stage_tests.sh), SP on the axis-1 ring. Square, but
-    # still a check: the KV write orders chips by SP axis, so a row-major reader would read the
-    # transpose, a different permutation on 4x4. GLM and K3.1 both run 4x4 stages.
+SPARSE_4X4_STAGE_MESH_CASES = [
+    # The 4x4 stage: one Galaxy tray half (run_4x4_stage_tests.sh), SP on the axis-0 line, TP on the axis-1
+    # ring. GLM and K3.1 both run 4x4 stages. The last row is the single-Galaxy [RING, RING] carve
+    # (run_subtorus_4x4_tests.sh).
     *[
         pytest.param(
             variant_name,
             (4, 4),
             torus_x_device_params(worker_l1_size=_worker_l1_size()),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id=f"{variant_name}-shape-4x4-sp1",
+            id=f"{variant_name}-shape-4x4",
         )
         for variant_name in SPARSE_VARIANTS
     ],
@@ -1340,26 +1352,23 @@ SPARSE_SP1_MESH_CASES = [
         (4, 4),
         torus_xy_device_params(worker_l1_size=_worker_l1_size()),
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id="glm_5_3-shape-xy4-sp1",
+        id="glm_5_3-shape-xy4",
     ),
 ]
 
 
-# SP on mesh axis 1: every full-mesh step (KVPE gather, fused indexer) must order chips SP-major, which
-# is column-major here. Non-square meshes, because a square one (the 4x4 tray half) cannot tell a
-# transposed order from the right one. TP stays <= 4: the indexer's TP gather needs index_head_dim / tp
-# (128 / tp) to be whole tiles, so 8x4 at SP on axis 1 (TP=8) is not a valid GLM layout. Each variant runs
-# its main KVPE cache format (SPARSE_MAIN_KV_FORMAT), the one it serves with.
+# The 4x4 prefill stage (SP on mesh axis 0, TP on the axis-1 ring). Each variant runs its main KVPE cache
+# format (SPARSE_MAIN_KV_FORMAT), the one it serves with.
 @pytest.mark.parametrize(
     "variant, mesh_device, device_params",
-    SPARSE_SP1_MESH_CASES,
+    SPARSE_4X4_STAGE_MESH_CASES,
     indirect=["variant", "mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("seq_len", [5120], ids=["seq5120"])
 @pytest.mark.parametrize("chunk", [1024], ids=["c1k"])
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
-def test_sparse_mla_chunked_sp_axis_1(
+def test_sparse_mla_chunked_4x4_stage(
     mesh_device,
     seq_len,
     chunk,
@@ -1382,14 +1391,13 @@ def test_sparse_mla_chunked_sp_axis_1(
         ds_checkpoint,
         ds_repo,
         ds_input,
-        sp_axis=1,
     )
 
 
-# The cases each variant runs at SP on axis 0, minus determinism for K3.1, which
+# The cases each variant runs on the full Galaxy, minus determinism for K3.1, which
 # test_sparse_mla_determinism.py owns at production shapes (8x4 and the 4x4 stage). The rest are GLM's alone:
-# indexer reuse needs a shared indexer layer, and kv_only and rotated run GLM only at SP on axis 0 too.
-SPARSE_SP1_CASES = {
+# indexer reuse needs a shared indexer layer, and kv_only and rotated run GLM only on the full Galaxy too.
+SPARSE_4X4_STAGE_CASES = {
     "glm_5_3": (
         "accuracy",
         "determinism",
@@ -1403,42 +1411,40 @@ SPARSE_SP1_CASES = {
 }
 
 
-# The remaining sparse cases at SP on mesh axis 1, on the same meshes as test_sparse_mla_chunked_sp_axis_1,
-# with the arguments their sp_axis=0 tests use, in the variant's main KVPE cache format.
+# The remaining sparse cases on the 4x4 stage, on the same meshes as test_sparse_mla_chunked_4x4_stage,
+# with the arguments their full-Galaxy tests use, in the variant's main KVPE cache format.
 @pytest.mark.parametrize(
     "variant, mesh_device, device_params",
-    SPARSE_SP1_MESH_CASES,
+    SPARSE_4X4_STAGE_MESH_CASES,
     indirect=["variant", "mesh_device", "device_params"],
 )
-@pytest.mark.parametrize("case", SPARSE_SP1_CASES["glm_5_3"])
-@pytest.mark.uncollect_if(pred=lambda variant, case, **_: case not in SPARSE_SP1_CASES[variant])
+@pytest.mark.parametrize("case", SPARSE_4X4_STAGE_CASES["glm_5_3"])
+@pytest.mark.uncollect_if(pred=lambda variant, case, **_: case not in SPARSE_4X4_STAGE_CASES[variant])
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
-def test_sparse_mla_sp_axis_1(
+def test_sparse_mla_4x4_stage(
     mesh_device, device_params, case, variant, config_only, ds_layer, ds_checkpoint, ds_repo, ds_input, monkeypatch
 ):
     seq_len, chunk, fmt = 5120, 1024, SPARSE_MAIN_KV_FORMAT[variant.name]
     topology = per_axis_topology(device_params["fabric_config"])
     ds = (ds_layer, ds_checkpoint, ds_repo)
     if case == "accuracy":
-        run_sparse_mla_accuracy_case(variant, config_only, mesh_device, seq_len, topology, fmt, *ds, sp_axis=1)
+        run_sparse_mla_accuracy_case(variant, config_only, mesh_device, seq_len, topology, fmt, *ds)
     elif case == "determinism":
-        run_sparse_mla_determinism_case(variant, config_only, mesh_device, seq_len, 3, topology, *ds, sp_axis=1)
+        run_sparse_mla_determinism_case(variant, config_only, mesh_device, seq_len, 3, topology, *ds)
     elif case == "indexer_reuse":
-        run_sparse_mla_indexer_reuse_case(variant, config_only, mesh_device, seq_len, device_params, *ds, sp_axis=1)
+        run_sparse_mla_indexer_reuse_case(variant, config_only, mesh_device, seq_len, device_params, *ds)
     elif case == "indexer_reuse_dispatch_off":
         # The same compute-vs-inject check with shared layers gathering the whole prefix instead of receiving it
         # through sparse_kv_dispatch, which isolates the dispatch on meshes that enable it.
         monkeypatch.setattr(mla_module, "sparse_kv_dispatch_supported", lambda *_: False)
-        run_sparse_mla_indexer_reuse_case(variant, config_only, mesh_device, seq_len, device_params, *ds, sp_axis=1)
+        run_sparse_mla_indexer_reuse_case(variant, config_only, mesh_device, seq_len, device_params, *ds)
     elif case == "kv_only":
-        run_sparse_mla_kv_only_case(variant, config_only, mesh_device, seq_len, chunk, fmt, *ds, sp_axis=1)
+        run_sparse_mla_kv_only_case(variant, config_only, mesh_device, seq_len, chunk, fmt, *ds)
     elif case == "pad_overflow":
-        run_sparse_mla_pad_overflow_case(
-            variant, config_only, mesh_device, seq_len, chunk, fmt, *ds, ds_input, sp_axis=1
-        )
+        run_sparse_mla_pad_overflow_case(variant, config_only, mesh_device, seq_len, chunk, fmt, *ds, ds_input)
     else:
-        run_sparse_mla_rotated_case(variant, config_only, mesh_device, [2560, 1600, 5120], seq_len, *ds, sp_axis=1)
+        run_sparse_mla_rotated_case(variant, config_only, mesh_device, [2560, 1600, 5120], seq_len, *ds)
 
 
 # Cache format is kept: it changes the page layout the clamp addresses.
