@@ -512,9 +512,22 @@ class SpecDecoder(SpecVerifier):
         self.pos = ttnn.reshape(ttnn.slice(self.ctrl, [0, 1], [T, 2]), [T])
         return self._accept_commit_draft(self.a_in, tokens, self.hidden_buf, None, phase=1)
 
+    @staticmethod
+    def _wm2():
+        """DSV41_SPLIT_TAIL_WM2 (default 0): the drafter's main-row write moves from trace B1 to trace B2, so the host gets pack1 earlier and the write runs
+        while the host loop does. 1 = the same ops in B2 (separate RoPE lookups); 2 = batched with the draft's lookup (``build_both``, the ops of the mono round).
+        B2 reads ``hidden_buf`` and the ctrl positions: both are written only by the next round's trace A / upload, queued behind B2 on CQ 0.
+        """
+        return os.environ.get("DSV41_SPLIT_TAIL_WM2", "0")
+
     def forward_tail2(self):
         """DSV41_SPLIT_TAIL=1, trace B2: the draft of 5 tokens from the kept bonus token / frontier; ``pack2`` = [drafts (5U), confidence (5U)] (the host concatenates pack1 | pack2 = the layout of ``pack``)."""
         U = self.U
+        wm2 = self._wm2()
+        if wm2 in ("1", "2"):
+            T = U * self.n
+            pos = ttnn.reshape(ttnn.slice(self.ctrl, [0, 1], [T, 2]), [T])
+            self.drafter.write_main_full(self.hidden_buf, pos, self.f_keep if wm2 == "2" else None)
         d, drafts = self.drafter.draft_full(self.t_keep, self.f_keep)
         self.draft_out = d
         parts = [ttnn.reshape(drafts, [1, 5 * U])]
@@ -734,9 +747,12 @@ class SpecDecoder(SpecVerifier):
             hidden = self._hidden(taps, x, xs)
         dr = self.drafter
         f = f_i32()
-        dr.write_main_full(
-            hidden, self.pos, f if (self.draft_on and phase is None) else None
-        )  # the drafter's RoPE lookups of the verify rows and the draft rows are batched (phase 1 of the split tail: separate, the batched draft state would not survive the trace boundary)
+        if not (
+            phase == 1 and self.draft_on and self._wm2() in ("1", "2")
+        ):  # (DSV41_SPLIT_TAIL_WM2: written in trace B2)
+            dr.write_main_full(
+                hidden, self.pos, f if (self.draft_on and phase is None) else None
+            )  # the drafter's RoPE lookups of the verify rows and the draft rows are batched (phase 1 of the split tail: separate, the batched draft state would not survive the trace boundary)
         if (
             not self.draft_on
         ):  # k = 0 'plain' round without drafting (adaptive scheduler's no-spec mode): rings stay current, pack = [a (T), m (U)]
