@@ -20,7 +20,20 @@ COLS = (1, 2, 3, 4, 5, 8)
 SEQ_SEM = 3  # DSV41_ROUTER_SHARED_SEQ: semaphore of the bank cores (SkinnyShared uses 0..2) counting the router cores whose reads landed
 
 
+# DSV41_ROUTER_LAYOUT (call time; default "" = the 6 x 10 rectangle above). dense2 j1 [M]: there the router's weight reads land by the row of
+# the rectangle (logical row 9 at 7.5 us ... row 1 at 20 us), 3.9 MB at ~200 GB/s. The other layouts spread the same 60 cores over the 9
+# columns of the 12 x 10 grid that hold no bank core, 7 rows: "wide" rows 0..6, "wide_lo" rows 3..9. Core (n, s) keeps its K slice, column
+# tile and role, so the outputs are bit-identical.
+COLS9 = (1, 2, 3, 4, 5, 8, 9, 10, 11)
+
+
 def router_cores(S):
+    lay = os.environ.get("DSV41_ROUTER_LAYOUT", "")
+    if lay in ("wide", "wide_lo"):
+        assert 12 * S <= 63, S
+        y0 = 3 if lay == "wide_lo" else 0
+        return [ttnn.CoreCoord(COLS9[(n * S + s) % 9], y0 + (n * S + s) // 9) for n in range(12) for s in range(S)]
+    assert lay == "", f"DSV41_ROUTER_LAYOUT={lay!r}"
     return [ttnn.CoreCoord(COLS[n % 6], 2 * s + n // 6) for n in range(12) for s in range(S)]
 
 

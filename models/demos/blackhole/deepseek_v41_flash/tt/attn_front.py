@@ -20,9 +20,19 @@ from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_collapse import _acc, _hash
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "attn_front_kernels")
-WDT = os.environ.get("AF_WDT", "bfp8")  # weight format of the streamed weights: bfp8 (production) or bfp4 (experiment)
-TILE_BYTES_B8 = 1088 if WDT == "bfp8" else 576
-WTYPE = ttnn.bfloat8_b if WDT == "bfp8" else ttnn.bfloat4_b
+TILE_BYTES_B8 = 1088
+
+
+def _wtype():
+    """AF_WDT (read when the weights are uploaded; NOT bit-exact unless bfp8): weight format of the streamed copies, bfp8 (production) or bfp4
+    (half the weight bytes). The program takes the format of the tensors it is given (_tile_bytes)."""
+    return ttnn.bfloat4_b if os.environ.get("AF_WDT", "bfp8") == "bfp4" else ttnn.bfloat8_b
+
+
+def _tile_bytes(dtype):
+    return 576 if dtype == ttnn.bfloat4_b else TILE_BYTES_B8
+
+
 Q_LORA, HEAD_DIM, DIM = 1280, 512, 5120
 NQT = Q_LORA // 32
 PN1 = 7
@@ -41,9 +51,8 @@ def af_rows_supported():
 # The dead-copy guard of the unified stack (DSV41_DEAD_COPY_GUARD) was dropped in stack7: it duplicated DSV41_COPY_GUARD (tt/dram_levers.py), which is the one switch.
 
 
-def _page_geometry(arch_is_bh, sbk):
+def _page_geometry(arch_is_bh, sbk, tile=TILE_BYTES_B8):
     """blaze get_max_page_size_and_num_pages (NoC max packet 16384 B on Blackhole)."""
-    tile = TILE_BYTES_B8
     total = sbk * tile
     page = (16384 // tile) * tile
     while total % page != 0 and page >= tile:
@@ -88,8 +97,8 @@ def blaze_weight(md, w, dtype, shard_dim, mesh_cols=1, n_pad=None, groups=None):
     """Upload w [1,1,K,N] (stored [in, out]) in the blaze streaming layout: bfp8 DRAM width-sharded over the 8 banks of every chip, tiles shuffled column-major per shard.
     shard_dim None: replicated; 3: columns split over the mesh columns (each chip's slice is shuffled for its own 8 banks).
     """
-    assert dtype == ttnn.bfloat8_b  # the model passes bfp8; the streamed copy uses WTYPE
-    dtype = WTYPE
+    assert dtype == ttnn.bfloat8_b  # the model passes bfp8; the streamed copy uses AF_WDT (_wtype)
+    dtype = _wtype()
     nb = 8
     rows, cols = tuple(md.shape)
     K, N = int(w.shape[-2]), int(w.shape[-1])
@@ -252,8 +261,10 @@ def _program(
     # grouped layout (af_groups.hpp): the shard is streamed as blocks of 80 tiles in memory order
     p1_sbk, p1_nsub = 80, (PN1 * 160) // 80
     p2_sbk, p2_nsub = 80, (PN2 * 40) // 80
-    p1_page, p1_np = _page_geometry(True, p1_sbk)
-    p2_page, p2_np = _page_geometry(True, p2_sbk)
+    TB = _tile_bytes(w1.dtype)
+    assert w2.dtype == w1.dtype, (w1.dtype, w2.dtype)
+    p1_page, p1_np = _page_geometry(True, p1_sbk, TB)
+    p2_page, p2_np = _page_geometry(True, p2_sbk, TB)
     assert ring_tiles % p1_sbk == 0 and ring_tiles % p2_sbk == 0
     nb1, nb2 = ring_tiles // p1_sbk, ring_tiles // p2_sbk
     x_std = tuple(x.get_tile().tile_shape) == (32, 32)
@@ -266,15 +277,15 @@ def _program(
     # CBs (ids)
     CB_X, CB_W, CB_Y, CB_YS, CB_SQ, CB_POUT, CB_PART, CB_SC, CB_EPS, CB_G = range(10)
     CB_EX, CB_RSQ, CB_RSK, CB_XR, CB_N, CB_IN0B, CB_Q, CB_ZERO, CB_X1, CB_IN0B1, CB_FWD = range(10, 21)
-    b8 = WTYPE
+    b8 = w1.dtype
     w_cb = ttnn.CBDescriptor(
-        total_size=ring_tiles * TILE_BYTES_B8,
+        total_size=ring_tiles * TB,
         core_ranges=core_set,
         format_descriptors=[
             ttnn.CBFormatDescriptor(
                 buffer_index=CB_W,
                 data_format=b8,
-                page_size=TILE_BYTES_B8,
+                page_size=TB,
                 tile=ttnn.TileDescriptor(ttnn.Tile([32, 32])),
             )
         ],
@@ -301,6 +312,7 @@ def _program(
     ]
     if G == 2:
         assert ring_tiles == 240
+        assert TB == TILE_BYTES_B8, "the split-2 readers (af_reader2 / bw_*) are bfp8 only"
         cbs.append(
             ttnn.CBDescriptor(
                 total_size=3 * 40 * TILE_BYTES_B8,
@@ -390,19 +402,19 @@ def _program(
             CB_W,
             i // G,
             (vcs[i // G] + (i % G)) & 3,
-            w1.buffer_address() + (i % G) * PN1 * 160 * TILE_BYTES_B8,
-            w2.buffer_address() + (i % G) * PN2 * 40 * TILE_BYTES_B8,
+            w1.buffer_address() + (i % G) * PN1 * 160 * TB,
+            w2.buffer_address() + (i % G) * PN2 * 40 * TB,
             p1_page,
             p1_np,
             p1_sbk,
             1,
-            p1_sbk * TILE_BYTES_B8,
+            p1_sbk * TB,
             p1_nsub,
             p2_page,
             p2_np,
             p2_sbk,
             1,
-            p2_sbk * TILE_BYTES_B8,
+            p2_sbk * TB,
             p2_nsub,
             nb1,
             nb2,
@@ -566,6 +578,7 @@ def _program(
         use_ds_init,
         w1.buffer_address(),
         w2.buffer_address(),
+        TB,
         tuple(_acc(x)),
         tuple(_acc(q)),
         tuple((c.x, c.y) for c in cores_bank),

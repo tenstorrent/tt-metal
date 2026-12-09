@@ -4,6 +4,8 @@
 
 test_d2_timed    : test_dense2_mhc.test_d2_mhc_us (mHC front variants, traced us) then test_dense2_router.test_d2_router (router RBANK bits + us)
 test_d2_prof_all : test_dense2_mhc.test_d2_mhc_prof (front zones) then test_dense2_prof.test_dense2_prof (af / wo / router + shared zones)
+test_d2_j2       : test_dense2_rarms.test_d2_rarms (router weight-stream arms: bits + us) then test_dense2_prec.test_d2_prec (format cuts)
+test_d2_j2_prof  : test_dense2_rarms.test_d2_rarms_prof (router arms, zones per core)
 Env: as the tests called.
 """
 
@@ -48,3 +50,34 @@ def test_d2_prof_all(mesh_device):
         M.test_d2_mhc_prof(mesh_device)
     if "dense" in parts:
         P.test_dense2_prof(mesh_device)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [pytest.param(DEV, id="ring")], indirect=True)
+@pytest.mark.timeout(3600)
+@torch.no_grad()
+def test_d2_j2(mesh_device):
+    """router weight-stream arms (test_dense2_rarms.test_d2_rarms) then the weight-format cuts (test_dense2_prec.test_d2_prec); D2_PARTS"""
+    from models.demos.blackhole.deepseek_v41_flash.tests import test_dense2_prec as C
+    from models.demos.blackhole.deepseek_v41_flash.tests import test_dense2_rarms as A
+
+    parts = os.environ.get("D2_PARTS", "rarms,prec").split(",")
+    err = []
+    for name, fn in (("rarms", A.test_d2_rarms), ("prec", C.test_d2_prec)):
+        if name in parts:
+            try:
+                fn(mesh_device)
+            except AssertionError as e:  # keep going: the next part's numbers are independent
+                err.append(f"{name}: {e}")
+    assert not err, err
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [pytest.param(DEV, id="ring")], indirect=True)
+@pytest.mark.timeout(3000)
+@torch.no_grad()
+def test_d2_j2_prof(mesh_device):
+    """router arms under the device profiler (test_dense2_rarms.test_d2_rarms_prof)"""
+    from models.demos.blackhole.deepseek_v41_flash.tests import test_dense2_rarms as A
+
+    A.test_d2_rarms_prof(mesh_device)

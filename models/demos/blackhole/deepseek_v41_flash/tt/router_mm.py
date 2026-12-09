@@ -52,6 +52,14 @@ def router_rbank():
     return os.environ.get("DSV41_ROUTER_RBANK", "0") == "1"
 
 
+def router_nocswap():
+    """DSV41_ROUTER_NOCSWAP=1 (call time; default off): the router's reader kernel (NCRISC: x and weight reads, owner assist) on NOC 0 and its
+    writer (BRISC: partial reduce, gather, top-k) on NOC 1, the reverse of the default. Same reads into the same L1 places, same arithmetic:
+    bit-identical; only the routes of the weight responses change (dense2 j1: the weight reads land by the row of the router rectangle).
+    """
+    return os.environ.get("DSV41_ROUTER_NOCSWAP", "0") == "1"
+
+
 def router_wbfp8():
     """DSV41_ROUTER_WBFP8=1 (call time; NOT bit-exact, default off): the gate weight as bfp8 tiles (1088 B instead of 2048 B per tile)."""
     return os.environ.get("DSV41_ROUTER_WBFP8", "0") == "1"
@@ -206,13 +214,24 @@ def router_program(
         _cb(core_set, CO, 1, 128, f32),
     ]
     XB = 1024 if T <= 16 else 2048
+    swap = router_nocswap()
+    rcfg = (
+        ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0)
+        if swap
+        else ttnn.ReaderConfigDescriptor()
+    )
+    wcfg = (
+        ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1)
+        if swap
+        else ttnn.WriterConfigDescriptor()
+    )
     reader = _kernel(
         "router_mm_reader.cpp",
         core_set,
         [CX, CW, KS, B, XB, NT * S, T, CG, SEM_FA, SEM_FB, k] + _acc(x) + _acc(wk),
         rt_r,
         None,
-        ttnn.ReaderConfigDescriptor(),
+        rcfg,
         common=[x.buffer_address(), wk.buffer_address()]
         + [v for p in (signal[0] if signal else []) for v in (p.x, p.y)],
     )
@@ -256,7 +275,7 @@ def router_program(
         + _acc(score),
         rt_w,
         None,
-        ttnn.WriterConfigDescriptor(),
+        wcfg,
         common=[
             bias.buffer_address(),
             w_out.buffer_address(),
@@ -309,6 +328,7 @@ def router_program(
         chain,
         bool(rbank),
         bool(wb8),
+        swap,
         tuple((p.x, p.y) for p in signal[0]) if signal else (),
         signal[1] if signal else -1,
         tuple(px),
