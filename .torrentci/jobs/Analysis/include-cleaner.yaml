@@ -1,0 +1,53 @@
+---
+# PR Gate code-analysis, Include cleaner (tt_metal API headers): every
+# tt_metal public header must include exactly what it uses (clang-tidy
+# misc-include-cleaner). Each header is analyzed as its own main file with
+# the flags of its CMake header-verification TU; only configure and the
+# generated API headers are needed, no build. Any finding, or any header that
+# cannot be analyzed, fails the job.
+jobs:
+  - id: include-cleaner
+    name: Include cleaner (tt_metal API headers)
+    description: Check that every tt_metal public header includes exactly what it uses (misc-include-cleaner)
+    timeout: 30m
+    compiler-cache: ccache
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image
+          image: ci-build
+        resources:
+          requests:
+            cpu: '8'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+          limits:
+            memory: 24Gi
+            ephemeral-storage: 50Gi
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '8'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
+    # No keyed CPM cache (interim until the source mirror retires it, tenstorrent/torrentci#2990):
+    # a restore only ever found a stale main entry, and a save was never read back (#5428).
+    steps:
+      - id: unit-tests
+        kind: shell
+        shell:
+          run:
+            - python3 .github/scripts/utils/test_run_api_header_include_cleaner.py
+      - id: configure
+        kind: shell
+        shell:
+          run:
+            - cmake --preset iwyu
+            - cmake --build .build/iwyu --target metalium_GeneratedHeaders
+      - id: include-cleaner
+        kind: shell
+        shell:
+          run:
+            - .github/scripts/utils/run_api_header_include_cleaner.py .build/iwyu --all --fail-on-findings -j 8

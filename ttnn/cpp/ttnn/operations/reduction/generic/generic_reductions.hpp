@@ -41,7 +41,8 @@ Tensor sum(
     bool fast_and_approximate_mode = false,
     // Layout of the result. std::nullopt (default) is TILE, except a ROW_MAJOR input reduced over
     // -1/-2 on the dense RM path, which stays ROW_MAJOR. An explicit layout is always honored.
-    const std::optional<Layout>& output_layout = std::nullopt);
+    const std::optional<Layout>& output_layout = std::nullopt,
+    const std::optional<Tensor>& output = std::nullopt);
 
 Tensor mean(
     const Tensor& input_tensor_arg,
@@ -54,7 +55,8 @@ Tensor mean(
     // When false (default), fp32 mean runs on the accurate SFPU path; true selects the faster tf32 FPU path.
     bool fast_and_approximate_mode = false,
     // See ttnn::sum above.
-    const std::optional<Layout>& output_layout = std::nullopt);
+    const std::optional<Layout>& output_layout = std::nullopt,
+    const std::optional<Tensor>& output = std::nullopt);
 
 Tensor max(
     const Tensor& input_tensor_arg,
@@ -65,7 +67,10 @@ Tensor max(
     float scalar = 1.0f,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
     // When false (default), fp32 max runs on the accurate SFPU path; true selects the faster tf32 FPU path.
-    bool fast_and_approximate_mode = false);
+    // A negative scalar computes scalar * min(x), which the flag does not affect.
+    bool fast_and_approximate_mode = false,
+    // See ttnn::sum above.
+    const std::optional<Layout>& output_layout = std::nullopt);
 
 Tensor min(
     const Tensor& input_tensor_arg,
@@ -75,8 +80,10 @@ Tensor min(
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config = std::nullopt,
     float scalar = 1.0f,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
-    // When false (default), fp32 min runs on the accurate SFPU path; true selects the faster tf32 FPU path.
-    bool fast_and_approximate_mode = false);
+    // Must stay false for fp32: the FPU has no min, so true is rejected. No effect for other dtypes.
+    bool fast_and_approximate_mode = false,
+    // See ttnn::sum above.
+    const std::optional<Layout>& output_layout = std::nullopt);
 
 Tensor std(
     const Tensor& input_tensor_arg,

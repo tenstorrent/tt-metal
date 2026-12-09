@@ -1,0 +1,200 @@
+---
+# Merge Gate ttnn-merge-gate-tests: the n300 legs of ttnn_merge_gate_tests.yaml,
+# against release-build's wheel. GitHub installs only the wheel, not the build
+# tree. The wheel's dependencies the image lacks install from PyPI, so each job
+# declares temporary-direct-egress until the package mirror serves them
+# (tenstorrent/torrentci#2835).
+jobs:
+  - id: ttnn-merge-gate-example-tests-n300
+    name: TTNN merge gate example tests n300
+    description: "Run the Merge Gate ttnn example tests on one n300 against the Release wheel"
+    # The test step's limit plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 25m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        accelerator:
+          type: n300
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 50Gi
+          limits:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 60Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+      - id: examples
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - ./tests/scripts/run_ttnn_examples.sh
+  - id: ttnn-merge-gate-codegen-ops-n300
+    name: TTNN merge gate codegen ops n300
+    description: "Run the Merge Gate ttnn codegen ops tests on one n300 against the Release wheel"
+    # The test step's limit plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 15m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        accelerator:
+          type: n300
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 50Gi
+          limits:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 60Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+      - id: codegen
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 5m
+        shell:
+          run:
+            - >-
+              pytest --timeout 60 -xv
+              tests/ttnn/unit_tests/operations/data_movement/test_untilize.py
+              tests/ttnn/unit_tests/operations/data_movement/test_repeat.py
+              tests/ttnn/unit_tests/operations/data_movement/test_repeat_interleave.py
+              tests/ttnn/unit_tests/operations/data_movement/test_gather.py
+              tests/ttnn/unit_tests/operations/data_movement/test_pad.py
+              tests/ttnn/unit_tests/operations/data_movement/test_reshape_codegen.py
+              -k codegen
+  - id: ttnn-merge-gate-eltwise-infra-n300
+    name: TTNN merge gate eltwise infra n300
+    description: "Run the Merge Gate ttnn eltwise infra tests on one n300 against the Release wheel"
+    # The test step's limit plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 25m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        accelerator:
+          type: n300
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 50Gi
+          limits:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 60Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+      - id: eltwise
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - >-
+              pytest --timeout 60 -xv
+              tests/ttnn/unit_tests/operations/eltwise/test_binary_bcast.py
+              tests/ttnn/unit_tests/operations/eltwise/test_binary_scalar.py
+              tests/ttnn/unit_tests/operations/eltwise/test_ternary.py
+              tests/ttnn/unit_tests/operations/eltwise/test_where.py
+              tests/ttnn/unit_tests/operations/eltwise/test_div_ops.py
+              tests/ttnn/unit_tests/operations/eltwise/test_binary_composite.py
+              tests/ttnn/unit_tests/operations/eltwise/test_elt_binary.py
+              tests/ttnn/unit_tests/operations/eltwise/test_binary_category1_bfloat16.py
+              tests/ttnn/unit_tests/operations/eltwise/test_binary_category2_bfloat16.py
+              tests/ttnn/unit_tests/operations/eltwise/test_binary_category3_bfloat16.py
+              tests/ttnn/unit_tests/operations/eltwise/test_binary_category4_bfloat16.py
+              tests/ttnn/unit_tests/operations/eltwise/test_binary_category5_bfloat16.py
+              tests/ttnn/unit_tests/operations/eltwise/test_ternary_category1_bfloat16.py
+              tests/ttnn/unit_tests/operations/eltwise/test_unary_category1_bfloat16.py
+              tests/ttnn/unit_tests/operations/eltwise/test_unary_category2_bfloat16.py
+              tests/ttnn/unit_tests/operations/eltwise/test_unary_category3_bfloat16.py
+              tests/ttnn/unit_tests/operations/eltwise/test_unary_category4_bfloat16.py
+              tests/ttnn/unit_tests/operations/eltwise/test_unary_category5_bfloat16.py
+              tests/ttnn/unit_tests/operations/eltwise/test_unary_category6_bfloat16.py
+              -k "(subtile or where_bcast or program_cache_different_broadcast_shapes
+              or test_where_tss or test_where_tst or test_where_tts
+              or (test_div_output_dtype and not sub_core_grids)
+              or test_div_int32_float_scalar_promotion_fast_mode
+              or test_binary_scalar
+              or test_binary_atan2_ttnn or test_floor_div or test_modulo_ops
+              or test_logical_ops or test_binary_nextafter_ttnn
+              or test_binary_left_shift or test_binary_right_shift
+              or test_ternary_category1_bfloat16
+              or test_arithmetic_operators
+              or test_binary_category1_bfloat16 or test_binary_category2_bfloat16 or test_binary_category4_bfloat16
+              or test_unary_category1_bfloat16 or test_unary_category2_bfloat16 or test_unary_category3_bfloat16
+              or test_unary_category4_bfloat16 or test_unary_category5_bfloat16 or test_unary_category6_bfloat16)
+              and not fused_relu_with_broadcast"
+              -m "not disable_fast_runtime_mode"

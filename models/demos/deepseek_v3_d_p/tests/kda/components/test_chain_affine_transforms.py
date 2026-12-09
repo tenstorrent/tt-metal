@@ -7,12 +7,9 @@ import torch
 
 import ttnn
 from models.common.utility_functions import run_for_blackhole
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    make_actual_start,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import distributed_prefix, kda_device_params
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 pytestmark = run_for_blackhole()
 
@@ -112,19 +109,31 @@ def test_chain_affine_transforms_matches_reference(mesh_device, start):
     ):
         rank, tp = divmod(index, tp_size)
         assert_accurate(
-            entries[rank], ttnn.to_torch(local_entry), name=f"entry rank={rank} tp={tp}", nrmse_threshold=0.025
+            entries[rank],
+            ttnn.to_torch(local_entry),
+            name=f"entry rank={rank} tp={tp}",
+            nrmse_threshold=0.025,
+            pcc_threshold=0.999,
         )
-        assert_accurate(carry, ttnn.to_torch(local_final), name=f"final rank={rank} tp={tp}", nrmse_threshold=0.03)
+        assert_accurate(
+            carry,
+            ttnn.to_torch(local_final),
+            name=f"final rank={rank} tp={tp}",
+            nrmse_threshold=0.03,
+            pcc_threshold=0.999,
+        )
         # Same arithmetic as the op-by-op chain, so the states match it bit for bit.
-        assert_bit_identical(
+        assert_equal(
             ttnn.to_torch(ttnn.get_device_tensors(op_by_op_entries[rank])[index]).reshape(_HEADS, _KEY, _VALUE),
             ttnn.to_torch(local_entry),
             name=f"entry vs op-by-op rank={rank} tp={tp}",
+            bitwise=True,
         )
-        assert_bit_identical(
+        assert_equal(
             ttnn.to_torch(ttnn.get_device_tensors(op_by_op_carry)[index]).reshape(_HEADS, _KEY, _VALUE),
             ttnn.to_torch(local_final),
             name=f"final vs op-by-op rank={rank} tp={tp}",
+            bitwise=True,
         )
 
 
@@ -177,8 +186,8 @@ def test_chain_affine_transforms_trace_replay_follows_actual_start(mesh_device):
                 rank, tp = divmod(index, tp_size)
                 replay_entry, replay_final, expected_entry, expected_final = (ttnn.to_torch(t) for t in tensors)
                 label = f"start={start} rank={rank} tp={tp}"
-                assert_bit_identical(expected_entry, replay_entry, name=f"replayed entry {label}")
-                assert_bit_identical(expected_final, replay_final, name=f"replayed final {label}")
+                assert_equal(expected_entry, replay_entry, name=f"replayed entry {label}", bitwise=True)
+                assert_equal(expected_final, replay_final, name=f"replayed final {label}", bitwise=True)
             ttnn.deallocate(eager_entry)
             ttnn.deallocate(eager_final)
     finally:

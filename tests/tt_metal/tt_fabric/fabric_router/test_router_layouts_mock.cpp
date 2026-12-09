@@ -8,6 +8,7 @@
 
 #include <cstdlib>
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -20,9 +21,11 @@
 #include "impl/context/metal_context.hpp"
 #include "impl/dispatch/dispatch_core_common.hpp"
 #include "llrt/tt_cluster.hpp"
+#include "tt_metal/fabric/builder/router_runtime_args.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
 
 namespace tt::tt_fabric {
 namespace {
@@ -89,12 +92,16 @@ TEST_F(RouterLayoutMockTest, Vc2BookkeepingAtRouterIndex) {
             direction,
             false,
             counts);
-        const auto rt_args = builder.get_runtime_args();
-        EXPECT_EQ(rt_args.at(vc2), config.sender_channels_connection_semaphore_address[vc2])
+        // Pack the runtime args, then read them back with the walk the router reads them with: the VC2 sender's
+        // values must come back at its index, and every word must survive the round trip.
+        const RouterShape shape = builder.get_router_shape();
+        const std::vector<uint32_t> rt_args = builder.get_runtime_args();
+        const RouterRuntimeArgValues read_back = unpack_router_runtime_args(rt_args, shape);
+        EXPECT_EQ(read_back.connection_semaphores.at(vc2), config.sender_channels_connection_semaphore_address[vc2])
             << "worker_connection_mode=" << worker_connection_mode;
-        EXPECT_EQ(
-            rt_args.at(builder_config::num_max_sender_channels + vc2),
-            config.sender_channels_buffer_index_semaphore_address[vc2])
+        EXPECT_EQ(read_back.producer_cursors.at(vc2), config.sender_channels_buffer_index_semaphore_address[vc2])
+            << "worker_connection_mode=" << worker_connection_mode;
+        EXPECT_EQ(pack_router_runtime_args(read_back, shape), rt_args)
             << "worker_connection_mode=" << worker_connection_mode;
     }
     mesh->close();
@@ -119,6 +126,27 @@ TEST_F(RouterLayoutMockTest, ManagedClientHasRouterLayouts) {
             ++routers;
             EXPECT_NE(builder_context.find_router_channel_layout(node, chan), nullptr)
                 << "router " << node << " channel " << static_cast<int>(chan);
+        }
+    }
+    mesh->close();
+    EXPECT_GT(routers, 0u);
+}
+
+TEST_F(RouterLayoutMockTest, RouterConnectionInfoMatchesLayout) {
+    SetFabricConfig(FabricConfig::FABRIC_2D);
+    auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
+    const auto& control_plane = MetalContext::instance().get_control_plane();
+    const auto& builder_context = control_plane.get_fabric_context().get_builder_context();
+    size_t routers = 0;
+    for (const auto id : mesh->get_device_ids()) {
+        const auto node = control_plane.get_fabric_node_id_from_physical_chip_id(id);
+        for (const auto& [chan, direction] : control_plane.get_active_fabric_eth_channels(node)) {
+            ++routers;
+            const auto info = control_plane.get_router_connection_info(node, chan, 0);
+            const auto& ch0 = builder_context.get_router_channel_layout(node, chan).senders[0].at(0);
+            EXPECT_EQ(info.edm_buffer_base_addr, ch0.base_address);
+            EXPECT_EQ(info.num_buffers_per_channel, ch0.num_slots);
+            EXPECT_EQ(info.worker_free_slots_stream_id, connection_interface::sender_channel_0_free_slots_stream_id);
         }
     }
     mesh->close();

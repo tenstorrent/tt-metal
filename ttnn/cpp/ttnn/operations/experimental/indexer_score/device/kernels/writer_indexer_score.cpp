@@ -38,17 +38,18 @@ constexpr uint32_t frag_bytes = tt::constants::TILE_WIDTH * sizeof(uint16_t);  /
 
 // Non-posted writes can hang the chip under other DRAM traffic, so writes to DRAM are posted, and write barriers are
 // replaced by waiting for the posted writes to be flushed. Posted writes return no acks, so to make sure the output
-// has landed in DRAM at the end of the op, the kernel ends with a fence: one non-posted write per DRAM bank (the last
-// strip's rows rewritten with their own first word), whose acks cover every earlier posted write to that bank.
+// has landed in DRAM at the end of the op, the kernel ends with a fence: one non-posted write per DRAM bank (the first
+// NUM_DRAM_BANKS rows of the last strip, consecutive interleaved pages, rewritten with their own first word), whose
+// acks cover every earlier posted write to that bank.
 constexpr bool posted_out = decltype(writer_out_args_probe)::is_dram;
 constexpr NocOptions out_opts = posted_out ? NocOptions::POSTED : NocOptions::DEFAULT;
 static_assert(!posted_out || NUM_DRAM_BANKS <= tt::constants::TILE_HEIGHT, "fence must reach every DRAM bank");
-uint32_t fence_page0, fence_offset, fence_bytes, fence_words[tt::constants::TILE_HEIGHT];  // no initializers allowed
+uint32_t fence_page0, fence_offset, fence_bytes, fence_words[NUM_DRAM_BANKS];  // no initializers allowed
 
 // Copy the fence words of the strip being written: row rr's first bytes at src + rr * pitch, to page page0 + rr.
 inline void fence_note(uint32_t src, uint32_t pitch, uint32_t page0, uint32_t offset, uint32_t bytes) {
     invalidate_l1_cache();
-    for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
+    for (uint32_t rr = 0; rr < NUM_DRAM_BANKS; ++rr) {
         fence_words[rr] = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + rr * pitch);
     }
     fence_page0 = page0, fence_offset = offset, fence_bytes = bytes < 4 ? bytes : 4;
@@ -246,7 +247,6 @@ void kernel_main() {
     constexpr uint32_t schedule_groups = get_named_compile_time_arg_val("schedule_groups");
     constexpr uint32_t schedule_group_rows = get_named_compile_time_arg_val("schedule_group_rows");
     constexpr uint32_t schedule_ring_size = get_named_compile_time_arg_val("schedule_ring_size");
-    constexpr uint32_t schedule_rotate = get_named_compile_time_arg_val("schedule_rotate");
     constexpr uint32_t schedule_units = get_named_compile_time_arg_val("schedule_units");
     const uint32_t out_addr = get_common_arg_val<uint32_t>(indexer_common::writer::Output);
     // Banded schedule (matches reader/compute): group-phase x band rectangle.
@@ -254,9 +254,7 @@ void kernel_main() {
     constexpr uint32_t group_stride = schedule_group_rows;
     constexpr uint32_t num_groups = schedule_groups;
     const auto schedule = indexer_schedule::for_core<fused_ring_enabled>(
-        core_id,
-        group_stride,
-        {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols, schedule_rotate});
+        core_id, group_stride, {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols});
     const uint32_t row_group0 = schedule.row_group;
     const uint32_t band0 = schedule.band_start;
     const uint32_t num_bands = schedule.band_count;
@@ -310,8 +308,7 @@ void kernel_main() {
 
     for (uint32_t phase = 0; phase < num_groups; ++phase) {
         auto ring_schedule = indexer_ring_schedule::
-            for_lane<shard_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols, schedule_rotate>(
-                band0);
+            for_lane<shard_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols>(band0);
         const uint32_t group = row_group0 + phase * group_stride;
         for (uint32_t band_i = 0; band_i < num_bands; ++band_i) {
             uint32_t band = band_i;
@@ -369,7 +366,7 @@ void kernel_main() {
     // The fence (see posted_out). Its words are staged in cb_out_strip, which is free once the last strip is drained.
     if (posted_out && fence_bytes != 0) {
         const uint32_t stage = CircularBuffer(cb_out_strip).get_read_ptr();
-        for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
+        for (uint32_t rr = 0; rr < NUM_DRAM_BANKS; ++rr) {
             const uint32_t word = stage + rr * NOC_L1_WRITE_ALIGNMENT_BYTES;
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(word) = fence_words[rr];
             noc.async_write(

@@ -17,7 +17,7 @@ import torch
 import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
 from models.common.ci_failure import assert_perf_gate
-from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+from tests.ttnn.unit_tests.operations.high_power import require_high_power
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
 
 
