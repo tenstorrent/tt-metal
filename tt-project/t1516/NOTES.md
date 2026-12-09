@@ -278,3 +278,24 @@ Coordinator update: the driver of run 5699 submitted a pre-check about every 6 m
    state/end first if the cap in it is over). It submits one pre-check and, on a pass, the stage run, then waits on
    that run only. Exit 6 or 11: hand back `waiting` on the probe; never launch it a second time in a wake.
 2. rc 0: tt-project/t1516/match.md (frames, sha256 per clip against blx04's twins); the old steps 2-5 above apply.
+
+## Run 5904 (19:58-20:2x EST 12-08): no usable node all day; handed off done, the byte match is the one step left
+- Woken with the probe still at "not yet". Cluster read 19:58 EST (one call, shared connection): b02u02, b02u08,
+  b03u02, b05u02 drained (bus-bar and reset-soak reasons), b03u08 drained and not responding, b04u02 and b04u08
+  allocated to others, b05u08 exactly idle but carrying our bad mark.
+- b05u08 since our four failed pre-checks (sacct on the node, 11:00-18:40 EST): no reboot (BootTime 12-07 05:04 EST),
+  no job that looks like a board reset, and 12 of the 14 later jobs of other users on it ended FAILED within 1-7
+  minutes (two CPU-side ones completed). Nothing says the 8 unread chips are back, so no pre-check was submitted in
+  this run. No Slurm job of FastH3's was submitted, pending or running in this run.
+- AUTOMOVE-FIRST evidence re-read in the same sacct: the jobs PREEMPTED on b05u08 on 12-08 ended 11:04, 12:48 and
+  16:24 EST, each as another wan job of another user or project started (264805 t9687blkb of another project on the
+  shared account, 265371, 266106). None is at a FastH3 submit or start (11:31:35, 11:38:11, 11:45:41, 11:59:41 EST).
+- Changed: a bad mark (state/bad.<node>) now counts for 24 h from its time in probe-idle.sh and wait1516.sh (the
+  charter: a failed node is left out "until a later pre-check passes"); wait1516.sh touches it again on each failed
+  pre-check, so a broken node gets at most one seconds-long pre-check a day. b05u08's mark is of 12:21 EST 12-08.
+- Hand-off: done, cells record, cancel, guard finished; match-1pass4 and match-fast not run (no usable node), the
+  lane stated as not available on bh_wan_machines; follow-up `continue:` waits on probe-idle.sh and launches the
+  one-shot driver once ("Next step" of run 5733 above still applies; remove state/end first: its cap, 03:28 EST
+  12-09, will be over).
+- Ledger entries the follow-up owns: 7943, 8078, 8180 (tree, weights, old run folders; end 12-13 10:00 EST) and
+  8226, 8228-8231 (the five pre-check run folders of b05u08; end 12-13).

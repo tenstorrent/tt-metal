@@ -106,7 +106,7 @@ while [ $(date +%s) -lt $END ]; do
   if [ -s $ST/stage.run ]; then stage_wait; continue; fi
   [ $(ls $ST/stage.*.done 2>/dev/null | wc -l) -lt 3 ] || { note "t1516 wait: 3 stage runs ended without both clips: driver stopped"; rep failure "3 stage runs without both clips"; exit 8; }
   line=$(bash $PROBE 2>/dev/null) || { say "no idle node now: nothing submitted; the probe is the wait, not this driver"; exit 6; }
-  N=; for c in ${line##*now: }; do case $c in bh-glx-120-b0[2-5]u0[28]) [ -e $ST/bad.$c ] || { N=$c; break; };; esac; done
+  N=; for c in ${line##*now: }; do case $c in bh-glx-120-b0[2-5]u0[28]) [ -n "$(find $ST/bad.$c -mmin -1440 2>/dev/null)" ] || { N=$c; break; };; esac; done
   [ -n "$N" ] || { say "no idle node that is not marked bad here: nothing submitted"; exit 6; }
   say "idle: $N"
   if [ -z "$(find $ST/fit.$N -mmin -360 2>/dev/null)" ]; then check $N || { say "pre-check on $N: nothing submitted; no second try"; exit 11; }; fi
