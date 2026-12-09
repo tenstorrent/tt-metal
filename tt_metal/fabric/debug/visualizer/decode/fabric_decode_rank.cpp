@@ -16,13 +16,13 @@
 #include <type_traits>
 #include <utility>
 
-#include <enchantum/enchantum.hpp>
 #include <fmt/format.h>
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_utils.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing.hpp"
@@ -68,113 +68,82 @@ DecodeProvenance make_provenance(const DecodeRequest& request, const DecodeInput
     };
 }
 
-// Every value of an enum the decoded file writes, by lower_enum_name, for analysis.vocabulary.
-template <typename E>
-json make_vocabulary_list_json() {
-    json names = json::array();
-    for (const E value : enchantum::values<E>) {
-        names.push_back(visualizer::lower_enum_name(value));
+// Puts `additions`' members on `node`, each under its member's name: what decode adds to a manifest node.
+template <typename Additions>
+void place_node_additions(const Additions& additions, json& node) {
+    // Held, since items() refers into it.
+    json members = visualizer::write_json(additions);
+    for (auto& member : members.items()) {
+        node[member.key()] = std::move(member.value());
     }
-    return names;
 }
 
-// Puts `analysis`, a conclusion about one region, on the region's node at `region_path` below the router's `node`.
-void place_region_analysis(const DecodedRouter& router, std::string_view region_path, json analysis, json& node) {
-    const json::json_pointer region_pointer("/" + std::string(region_path));
+// The node at `path` below the router's `node`, such as a region's or a channel's.
+json& find_router_child_node(const DecodedRouter& router, std::string_view path, json& node) {
+    const json::json_pointer pointer("/" + std::string(path));
     TT_FATAL(
-        node.contains(region_pointer) && node[region_pointer].is_object(),
-        "Fabric decode: {} has no region node at {} for its analysis",
-        router.path,
-        region_path);
-    node[region_pointer]["analysis"] = std::move(analysis);
+        node.contains(pointer) && node[pointer].is_object(), "Fabric decode: {} has no node at {}", router.path, path);
+    return node[pointer];
 }
 
-// Puts `analysis`, a channel's analysis, on the node of the channel `where` below the router's `node`.
-void place_channel_analysis(
-    const DecodedRouter& router, const manifest::RegionPathChannel& where, json analysis, json& node) {
-    const json::json_pointer channel_pointer("/" + manifest::format_channel_region_path(where));
-    TT_FATAL(
-        node.contains(channel_pointer),
-        "Fabric decode: {} has no channel node at {}",
-        router.path,
-        channel_pointer.to_string());
-    node[channel_pointer]["analysis"] = std::move(analysis);
+// Puts `analysis`, what decode concludes about the node at `path` below the router's `node`, on that node.
+template <typename Analysis>
+void place_node_analysis(const DecodedRouter& router, std::string_view path, const Analysis& analysis, json& node) {
+    place_node_additions(NodeAnalysis<Analysis>{.analysis = analysis}, find_router_child_node(router, path, node));
 }
 
-// Puts the router's `decoded` values, its l1_areas, its analysis and its channels' analyses on its node.
+// Puts the router's region values, its l1_areas, its analysis and its regions' and channels' analyses on its node.
 void place_router(const DecodedRouter& router, const json& arch_areas, json& manifest_json) {
     const json::json_pointer router_pointer(manifest::router_node_pointer(router.ref));
     TT_FATAL(
         manifest_json.contains(router_pointer), "Fabric decode: the manifest's JSON has no node for {}", router.path);
     json& node = manifest_json[router_pointer];
     for (const DecodedRegion& region : router.regions) {
-        const json::json_pointer region_pointer("/" + region.path);
-        TT_FATAL(
-            node.contains(region_pointer) && node[region_pointer].is_object(),
-            "Fabric decode: {} has no region node at {}, though for_each_router_region walks it",
-            router.path,
-            region.path);
-        node[region_pointer]["decoded"] = region.decoded;
+        place_node_additions(region.value, find_router_child_node(router, region.path, node));
     }
+    // Every router core has its own copy of the arch areas: its l1_areas node has the arch block's keys for each,
+    // and its own value.
+    RouterNodeAdditions additions{.l1_areas = json::object(), .analysis = router.analysis};
+    for (const DecodedArchArea& area : router.arch_areas) {
+        json area_json = arch_areas.at(area.name);
+        place_node_additions(area.value, area_json);
+        additions.l1_areas[area.name] = std::move(area_json);
+    }
+    place_node_additions(additions, node);
     // Each region's own analysis: what decode concludes about its value.
     for (const EriscHandshake& handshake : router.handshakes) {
-        place_region_analysis(
+        place_node_analysis(
             router,
-            manifest::format_fields_member_region_path("", handshake.erisc, "handshake"),
-            visualizer::write_json(handshake.analysis),
+            manifest::format_fields_member_region_path(
+                "", handshake.erisc, visualizer::get_member_name<&manifest::RouterFields::handshake>()),
+            handshake.analysis,
             node);
     }
     for (const EriscCodeProfilingTimers& timers : router.code_profiling_timers) {
-        place_region_analysis(
+        place_node_analysis(
             router,
-            manifest::format_fields_member_region_path("", timers.erisc, "code_profiling"),
-            visualizer::write_json(timers.analysis),
+            manifest::format_fields_member_region_path(
+                "", timers.erisc, visualizer::get_member_name<&manifest::RouterFields::code_profiling>()),
+            timers.analysis,
             node);
     }
     for (const RingBufferHeaderSlots& ring_buffer : router.header_slots) {
-        place_region_analysis(router, ring_buffer.path, visualizer::write_json(ring_buffer.analysis), node);
+        place_node_analysis(router, ring_buffer.path, ring_buffer.analysis, node);
     }
-    // Every router core has its own copy of the arch areas: its l1_areas node has the arch block's keys for each,
-    // and its own decoded.
-    json l1_areas = json::object();
-    for (const DecodedArchArea& area : router.arch_areas) {
-        json area_json = arch_areas.at(area.name);
-        area_json["decoded"] = area.decoded;
-        l1_areas[area.name] = std::move(area_json);
-    }
-    node["l1_areas"] = std::move(l1_areas);
-    place_region_analysis(
-        router, make_arch_area_path("fabric_telemetry"), visualizer::write_json(router.telemetry), node);
-    node["analysis"] = visualizer::write_json(router.analysis);
+    place_node_analysis(
+        router,
+        make_arch_area_path(visualizer::get_member_name<&manifest::ArchAreas::fabric_telemetry>()),
+        router.telemetry,
+        node);
     for (uint32_t vc = 0; vc < router.sender_channel_analyses.size(); ++vc) {
         for (uint32_t channel = 0; channel < router.sender_channel_analyses[vc].size(); ++channel) {
-            place_channel_analysis(
+            place_node_analysis(
                 router,
-                {.is_receiver = false, .vc = vc, .channel = channel},
-                visualizer::write_json(router.sender_channel_analyses[vc][channel]),
+                manifest::format_channel_region_path({.is_receiver = false, .vc = vc, .channel = channel}),
+                router.sender_channel_analyses[vc][channel],
                 node);
         }
     }
-}
-
-json make_analysis_json(const DecodedRank& rank) {
-    json vocabulary;
-    vocabulary["finding_code"] = make_vocabulary_list_json<FindingCode>();
-    vocabulary["finding_severity"] = make_vocabulary_list_json<FindingSeverity>();
-    vocabulary["finding_origin"] = make_vocabulary_list_json<FindingOrigin>();
-    vocabulary["router_activity"] = make_vocabulary_list_json<RouterActivity>();
-    vocabulary["read_status"] = make_vocabulary_list_json<RouterReadStatus>();
-    vocabulary["unread_code"] = make_vocabulary_list_json<UnreadCode>();
-    vocabulary["direction_table_entry"] = make_direction_table_entry_vocabulary_json();
-    vocabulary["axis_code_2d"] = make_2d_axis_code_vocabulary_json();
-    vocabulary["hop_action_1d"] = make_1d_hop_action_vocabulary_json();
-    vocabulary["action_2d"] = make_vocabulary_list_json<Routing2DCodec::ActionBit>();
-    vocabulary["path_end"] = make_vocabulary_list_json<PathEnd>();
-    vocabulary["credit_mode"] = make_vocabulary_list_json<CreditMode>();
-    json out;
-    out["vocabulary"] = std::move(vocabulary);
-    out["findings"] = visualizer::write_json(rank.findings);
-    return out;
 }
 
 }  // namespace
@@ -233,7 +202,8 @@ DecodedRank decode_rank(const DecodeRequest& request, const DecodeInputs& inputs
 
 json make_decoded_json(const DecodedRank& rank, const manifest::ManifestFacts& facts) {
     json manifest_json = make_manifest_json(facts, FieldsLayout::PER_ROUTER);
-    const json arch_areas = manifest_json.at("arch").at("l1_areas");
+    const json arch_areas = manifest_json.at(visualizer::get_member_name<&manifest::ManifestFacts::arch>())
+                                .at(visualizer::get_member_name<&manifest::Arch::l1_areas>());
     const MeshGeometry geometry(facts);
     const RankContext rank_context{.facts = facts, .geometry = geometry};
     for (const DecodedRouter& router : rank.routers) {
@@ -245,24 +215,24 @@ json make_decoded_json(const DecodedRank& rank, const manifest::ManifestFacts& f
             manifest_json.contains(chip_pointer),
             "Fabric decode: the manifest's JSON has no node for {}",
             manifest::chip_path(routing.chip));
-        manifest_json[chip_pointer]["analysis"]["routing"] = make_chip_routing_json(routing, rank_context);
+        place_node_additions(
+            NodeAnalysis<ChipAnalysis>{.analysis = make_chip_analysis(routing, rank_context)},
+            manifest_json[chip_pointer]);
     }
 
-    json out;
-    out["decoded_version"] = visualizer::k_decoded_version;
-    out["file_kind"] = std::string(visualizer::k_decoded_file_kind);
-    out["manifest_version"] = manifest_json.at("manifest_version");
-    out["inputs"] = visualizer::write_json(rank.provenance.inputs);
-    out["capture"] = visualizer::write_json(rank.provenance.capture);
-    out["decode"] = visualizer::write_json(rank.provenance.decode);
-    out["coverage"] = visualizer::write_json(count_rank_coverage(rank.routers));
-    // The manifest within, as its writer wrote it, but for its own version and kind, which are above.
+    json out = visualizer::write_json(DecodedFileHeader{
+        .inputs = rank.provenance.inputs,
+        .capture = rank.provenance.capture,
+        .decode = rank.provenance.decode,
+        .coverage = count_rank_coverage(rank.routers)});
+    // The manifest within, as its writer wrote it, but for its own header, whose version is in the decoded file's.
+    const json manifest_header = visualizer::write_json(manifest::ManifestHeader{});
     for (const auto& [key, value] : manifest_json.items()) {
-        if (key != "manifest_version" && key != "file_kind") {
+        if (!manifest_header.contains(key)) {
             out[key] = std::move(value);
         }
     }
-    out["analysis"] = make_analysis_json(rank);
+    place_node_additions(NodeAnalysis<RankAnalysis>{.analysis = {.findings = rank.findings}}, out);
     return out;
 }
 

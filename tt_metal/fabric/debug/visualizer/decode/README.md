@@ -276,16 +276,20 @@ about, such as a handshake, its `analysis`;
 - each router core's copy of the arch areas in its `l1_areas`;
 - each router's `analysis`: `capture`, `activity`, `directions` and `routing_table`;
 - each sender channel's `analysis.uncredited_at_peer`, and each chip's `analysis.routing`;
-- at the top: the inputs and their hashes, the capture and decode builds, the rank's coverage, and the top-level
-`analysis` with the findings.
+- at the top: a `DecodedFileHeader` before the manifest's keys, with the file's version and kind, the manifest's
+version, the inputs and their hashes, the capture and decode builds, and the rank's coverage; and after them a
+`RankAnalysis` as `analysis`, with the vocabulary and the findings. The manifest's own `ManifestHeader` is left out.
 
-An analysis result is a plain struct that holds exactly what its JSON shows, and placing it writes it with the
-visualizer's serializer, `visualizer::write_json` ([common/docs/SERIALIZE.md](../common/docs/SERIALIZE.md)): each
-member by name, in declaration order. A member added to a result is in the file with no writer edit. The findings and
-the top-level inputs, capture, decode and coverage blocks are written the same way; a finding's severity and origin
-are looked up from its code as it's written, so they always agree with it. Two parts have writers of their own: the
-vocabulary lists, which list an enum's names rather than write a value, and each chip's routing `table`, the
-interpreter's output for the device-owned `routing_l1_info_t`.
+An analysis result is a plain struct that holds exactly what its JSON shows. What decode adds to a node is a struct
+too, whose members are the keys it adds, such as `NodeAnalysis<SenderChannelAnalysis>` for a channel's `analysis`;
+`place_node_additions` writes it with the visualizer's serializer, `visualizer::write_json`
+([common/docs/SERIALIZE.md](../common/docs/SERIALIZE.md)), and sets each member on the node by name. A member added to
+a result is in the file with no writer edit, and the keys decode adds come from member names rather than strings. A
+member that holds JSON something else wrote, such as a region's `decoded` or each chip's routing `table` (the
+interpreter's output for the device-owned `routing_l1_info_t`), is written as it is. A finding's severity and origin
+are looked up from its code as it's written, so they always agree with it. Each vocabulary list is a member of
+`Vocabulary`: an `EnumNames<E>`, whose serializer lists the enum's names, or the routing table interpreter's list of
+names, held as JSON.
 
 `write_decoded_file` writes it to a temporary file and moves it into place, so a decoded file on disk is always whole.
 
