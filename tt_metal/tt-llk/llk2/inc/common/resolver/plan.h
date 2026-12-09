@@ -224,6 +224,7 @@ struct MathPlan
     ReduceKind reduce     = ReduceKind::Max;      ///< reduce: max or sum; read by reduce only
     bool by_product       = false;                ///< reduce: the sum as a product with the scaler (a 32-bit Dest), not by pooling
     bool accumulate       = false;                ///< matmul, mul, reduce: fold the result into what Dest holds instead of overwriting it
+    bool reduce_scalar    = false;                ///< reduce: over every datum into datum [0, 0] (ReduceDim::Scalar)
 };
 
 /// What the packer does.

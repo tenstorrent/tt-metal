@@ -8,10 +8,14 @@
 //   y = reduce(s, scaler, acc);                                          // y = row max of s, into column 0
 //   y = reduce<reduce_modifiers{.kind = ReduceKind::Sum}>(s, scaler, acc); // y = row sum of s (times the scaler)
 //   y = reduce(s, scaler, m_prev, acc);                                  // y = max(m_prev, row max of s): seeded
+//   y = reduce<reduce_modifiers{.kind = ReduceKind::Sum, .dim = ReduceDim::Scalar}>(s, scaler, acc);
+//                                                                        // y[0, 0] = sum of every datum of s (times
+//                                                                        // the scaler squared, as 1.0's REDUCE_SCALAR)
 //
 // in is [32 R, 32 N]: R tile rows of N tiles. Each row of in is folded over all N tiles of its tile row, into column 0
 // of that tile row's output tile; acc and y are [32 R, 32], every datum but column 0 is 0 (what 1.0's
-// reduce_tile / reduce_block_max_row leave after the pack reduce mask). scaler is one tile whose row 0 of face 0 is
+// reduce_tile / reduce_block_max_row leave after the pack reduce mask). With .dim = ReduceDim::Scalar, in is folded
+// whole into datum [0, 0] of one tile acc, every other datum 0 (1.0's REDUCE_SCALAR SUM; resolver/reduce.h). scaler is one tile whose row 0 of face 0 is
 // 1.0 for a plain max or sum (1/N for a mean). This replaces 1.0's reduce_init /
 // reduce_tile / reduce_uninit for REDUCE_ROW and the block max-row reduce SDPA uses (reduce_block_max_row*, with no
 // pack reduce mask config / clear: the output in Dest is already clean).
@@ -62,10 +66,10 @@ inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const
     static_assert(ok.storage, "reduce reads in and the scaler from L1");
     static_assert(ok.tiles, "reduce takes 32x32 tiles. Not ported: other tile sizes");
     static_assert(ok.shapes, "reduce's scaler is one tile");
-    static_assert(ok.layout, "reduce takes in contiguous, or as a window of a wider tile grid, and a contiguous scaler");
+    static_assert(ok.layout, "reduce takes in contiguous, or as a window of a wider tile grid (a row reduce only), and a contiguous scaler");
     static_assert(ok.formats, "reduce takes in and the scaler in an 8-bit-exponent float format (BF16, BFP8_b, ...). Not ported: 5-bit-exponent formats");
-    static_assert(ok.modifiers, "reduce reduces rows, to their max or their sum. Not ported: column and scalar reduce");
-    static_assert(ok.runtime, "reduce takes a run-time size as in's tile columns (the row length), and none on the scaler");
+    static_assert(ok.modifiers, "reduce reduces rows to their max or sum, or every datum to their sum (Scalar). Not ported: column reduce, a scalar max, a seeded scalar, a scalar with a 16-bit Dest");
+    static_assert(ok.runtime, "reduce takes a run-time size as in's tile columns (the row length; a row reduce only), and none on the scaler");
 
     constexpr const Resolved& r = resolved<reduce_op, A, B, Mods>;
     static_assert(

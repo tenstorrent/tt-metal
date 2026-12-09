@@ -24,7 +24,7 @@ enum class ReduceDim : std::uint8_t
 {
     Row,   ///< over each row's columns, every tile of a tile row: one datum per row, in column 0 (LLK 1.0's REDUCE_ROW)
     Col,   ///< over each column's rows (LLK 1.0's REDUCE_COL). Not ported: the Resolver refuses it
-    Scalar ///< over every datum (LLK 1.0's REDUCE_SCALAR). Not ported: the Resolver refuses it
+    Scalar ///< over every datum, into datum [0, 0] (LLK 1.0's REDUCE_SCALAR). Sum only; max is not ported
 };
 
 } // namespace llk
