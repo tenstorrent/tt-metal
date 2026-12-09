@@ -26,16 +26,17 @@ _COMPARISON = _REPO_ROOT / "ttnn" / "ttnn" / "comparison.py"
 @pytest.fixture(scope="module")
 def comparison():
     pytest.importorskip("torch")
-    if "ttnn" not in sys.modules:
-        stub = types.ModuleType("ttnn")
-        stub.Tensor = type("Tensor", (), {})
-        stub.to_torch = lambda tensor, **kwargs: tensor
-        stub.from_torch = lambda tensor, **kwargs: tensor
-        sys.modules["ttnn"] = stub
-    spec = importlib.util.spec_from_file_location("_comparison_ulp_shapes", _COMPARISON)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    with pytest.MonkeyPatch.context() as patch:
+        if "ttnn" not in sys.modules:
+            stub = types.ModuleType("ttnn")
+            stub.Tensor = type("Tensor", (), {})
+            stub.to_torch = lambda tensor, **kwargs: tensor
+            stub.from_torch = lambda tensor, **kwargs: tensor
+            patch.setitem(sys.modules, "ttnn", stub)
+        spec = importlib.util.spec_from_file_location("_comparison_ulp_shapes", _COMPARISON)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        yield module
 
 
 def test_same_shape_still_passes(comparison):
