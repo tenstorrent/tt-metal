@@ -258,3 +258,43 @@ the first lever come from this section, picked by which half local-table.md blam
   fidelity flag unset (the flag needs the streaming path). Not run: whether it fits L1 at our chunk sizes
   and handles `logical_n` padding (34892 of 36096) is not known.
 - Run 6041 handed off `waiting` on both rc files at 01:22 EST; no result table read yet in this run.
+
+## Run 6054, 01:38-02:00 EST 12-09: full table read, answer written, hand-off `done`
+
+Both sides are complete: `blocks-table.md` (rows `blocks-rows.json`, log `cmp1577.log`), half split `local-table.md`
+(rows `local-rows.json`). No device job and no CPU run in this run.
+
+Result (forward 0, 4 s hedgehog ex4, seed 42, arm O with the CPU run's prompt rows, blx04 job 350, against float32):
+- Entry clean: temb 5.6e-05, rotary 0, prompt rows 0, noise equal, hidden entering block 0 0.58 % (video rows).
+- Video rows after each device block: 00 2.14 %, 01-16 1.5-2.0 %, 17 2.95 %, 18-20 2.8-3.1 %, 21 3.31, 22 3.69,
+  23 4.02, 24 5.09, 25 5.96, 26 7.33, 27 10.21, 28 13.25, 29 17.08, 30 20.74, 31 24.30, 32 26.57, 33 25.31, 34 27.60,
+  35 31.43, 36 34.50, 37 37.85, 38 39.24, 39 39.62 (peak), 40 38.89, 41 33.38, 42 30.95, 43 30.30, 44 28.95, 45 25.67,
+  46 20.06. Velocity: video 9.60 % (PCC 0.9954), audio 6.13 %.
+- No single block, no single op. Largest step in the growth x1.39 (block 27). cmp1577.py's own rule names block 0
+  (0.58 -> 2.14 %), but the error then stays flat for 20 blocks, so that is no entry point of the 9 %.
+- Halves (local-table.md; error each half adds, % of the CPU stream after it; attention / feed-forward):
+  block 0 1.77 / 1.18, 20 0.90 / 0.61, 24 1.61 / 3.20, 27 4.17 / 7.87, 30 9.11 / 16.40, 34 13.28 / 18.50,
+  38 17.61 / 28.78, 46 13.93 / 5.36. So from block 21 on both residuals add, the feed-forward about twice the attention.
+  But in those blocks neither half is less accurate than its input (block 30: FF input 21.6 % off, its update about
+  18 % off; attention input 19.3 %, update about 14 %): the table cannot tell new error from the block's gain on the
+  2-3 % it is given. Only at block 0 is a half clearly worse than its input (attention: input 0.65 %, update 1.9 %).
+- Norm kernels: own error 0.3 % (0.56 / 0.83 % at block 0). bf16 storage floor of the stream 0.18-0.29 %. Not these.
+- Rows: all rows grow. Out of block 30: video 20.7, audio 11.6, text 28.5, first-picture 8.8 %; block 38: 39.2 / 22.7 /
+  102 / 15.4 %. Text rows fastest, first-picture rows slowest. Per latent frame the first frame is lowest (12 % at
+  block 30 against 16-25 %).
+- Settings of ours that differ from the authors' bf16 run in these halves: (a) SDPA: softmax built over K chunks and
+  ring hops, scores and running sums rounded to bf16 at each merge, `fp32_dest_acc_en=False` (the one fp32 flag off in
+  the transformer; no arm has changed it); (b) FF: fused SwiGLU, approx mode on by default; task 1517's job 2
+  (`flasho1517h4all`) set HiFi4 and approx off on every compute config made in transformers/minimax_h3/ and the 9 %
+  stayed, so (b) is not the first lever (not re-read: that job's `configs set` log line, and whether the fused kernel
+  honours the flag); (c) Flash low-rank pairs folded to one dense bf16 weight (authors' blocks <= 23 and 49: the flat
+  part).
+- Lever to test first: SDPA with fp32 accumulation (`fp32_dest_acc_en=True` on `sdpa_compute_kernel_config`, with the
+  SDPA fidelity flag unset since the op's fp32 path is its non-streaming path). Cost in seconds per clip: not known,
+  no record. Whether it fits L1 at 34892 rows: not known.
+- Three-seed check (blx04 job 357): arm O does not stop the slide (max shift served / arm O: seed 42 30 / 32 px,
+  43 0 / 0 px by sway.py and 6 / 4 px by the crops, 45 49 / 50 px). Fails PASSLINE.md.
+
+Not known: one seed, one request, forward 0 only; own error against gain per block (needs a CPU replay of single
+blocks on the device's own inputs, in float32 and bf16); no per-block dump of the authors' bf16 run; the every-5th-frame
+pattern at block 0; noise-check.txt is empty (noise equality is in the clip records); pairs not opened in this run.

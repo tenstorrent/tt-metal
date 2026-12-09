@@ -1,0 +1,9 @@
+h3-hyperflow-i2v-s44.mp4           frames 244  max shift 0 px  at 1s/4s/9s: [(0, 0), (0, 0), (0, 0)]  largest 4-frame step 0 px
+h3-hyperflow-i2v-s42.mp4           frames 244  max shift 0 px  at 1s/4s/9s: [(0, 0), (0, 0), (0, 0)]  largest 4-frame step 0 px
+h3-hyperflow-i2v-s43.mp4           frames 244  max shift 0 px  at 1s/4s/9s: [(0, 0), (0, 0), (0, 0)]  largest 4-frame step 0 px
+h3-hyperflow-flash-i2v-s42.mp4     frames 244  max shift 11 px  at 1s/4s/9s: [(0, 0), (0, 0), (0, 3)]  largest 4-frame step 14 px
+h3-hyperflow-flash-i2v-s43.mp4     frames 244  max shift 293 px  at 1s/4s/9s: [(0, 0), (0, 0), (0, 35)]  largest 4-frame step 302 px
+h3-hyperflow-flash-i2v-s44.mp4     frames 244  max shift 0 px  at 1s/4s/9s: [(0, 0), (0, 0), (0, 0)]  largest 4-frame step 0 px
+h3-hyperflow-flash-i2v-s45.mp4     frames 244  max shift 58 px  at 1s/4s/9s: [(0, 0), (0, 0), (0, -8)]  largest 4-frame step 51 px
+h3-hyperflow-flash-i2v-s46.mp4     frames 244  max shift 0 px  at 1s/4s/9s: [(0, 0), (0, 0), (0, 0)]  largest 4-frame step 0 px
+h3-hyperflow-flash-i2v-s47.mp4     frames 244  max shift 0 px  at 1s/4s/9s: [(0, 0), (0, 0), (0, 0)]  largest 4-frame step 0 px
