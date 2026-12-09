@@ -1,6 +1,6 @@
 {
   "summary": {
-    "total": 24,
+    "total": 26,
     "supported_pass": 22,
     "supported_fail": 0,
     "supported_marked_xfail": 0,
@@ -13,7 +13,7 @@
     "invalid_skipped": 0,
     "invalid_unexpected": 0,
     "infeasible_skipped": 0,
-    "no_axes_found": 2
+    "no_axes_found": 4
   },
   "by_category": {
     "supported_pass": [
@@ -240,9 +240,19 @@
     ],
     "no_axes_found": [
       {
+        "nodeid": "eval/golden_tests/gen_empty_like/test_regression.py::test_host_tensor_gives_host_tensor",
+        "test_name": "test_host_tensor_gives_host_tensor",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/gen_empty_like/test_regression.py::test_rank3_answered",
+        "test_name": "test_rank3_answered",
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/gen_empty_like/test_regression.py::test_host_tensor_raises",
         "test_name": "test_host_tensor_raises",
-        "status": "failed"
+        "status": "passed"
       },
       {
         "nodeid": "eval/golden_tests/gen_empty_like/test_regression.py::test_rank3_raises",
