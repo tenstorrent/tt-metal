@@ -152,18 +152,35 @@ void fx_patch_common(Program& program, uint32_t kernel, std::initializer_list<st
     }
 }
 
-}  // namespace
+// The plan a miss builds from. select_program_factory chose the factory with planner::choose_realization;
+// the plan must take the same realization.
+const pl::AtenGatherPlan& fx_plan(
+    const AtenGatherParams& attrs, const AtenGatherInputs& t, const Tensor& output, pl::Realization realization) {
+    const auto& plan = pl::solve_plan(attrs, t.x, t.index, output);
+    TT_FATAL(
+        plan.realization == realization,
+        "aten_gather: the plan's realization {} differs from the selected factory's {}",
+        static_cast<uint32_t>(plan.realization),
+        static_cast<uint32_t>(realization));
+    return plan;
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // row_gather, span realization
 // ---------------------------------------------------------------------------------------------------------------
 
-ProgramDescriptor RowGatherSpanProgramFactory::create_descriptor(
-    const AtenGatherParams& attrs, const AtenGatherInputs& t, Tensor& output) {
+// The descriptor of both span factories; `split` is the selected factory's NoC read split, the plan's too.
+ProgramDescriptor fx_row_gather_span(
+    const AtenGatherParams& attrs, const AtenGatherInputs& t, Tensor& output, bool split) {
     namespace rg = args::row_gather;
-    const auto& plan = pl::solve_plan(attrs, t.x, t.index, output);
+    const auto& plan = fx_plan(attrs, t, output, pl::Realization::RowGatherSpan);
     const auto& p = std::get<pl::RowGatherSpanPlan>(plan.detail);
     const auto& g = p.g;
+    TT_FATAL(
+        p.split_read_nocs == split,
+        "aten_gather: the span plan's NoC read split ({}) differs from the selected factory's ({})",
+        p.split_read_nocs,
+        split);
     fx_check_cb(rg::cb::OUTPUT_TILES);
     const uint32_t direct = p.direct ? 1 : 0;
     const uint32_t sparse = p.sparse_write ? 1 : 0;
@@ -289,8 +306,6 @@ ProgramDescriptor RowGatherSpanProgramFactory::create_descriptor(
     return desc;
 }
 
-namespace {
-
 // One reader / writer pair of the span realization: the tensor addresses are common args of both kernels.
 void fx_patch_row_gather_span_pair(
     Program& program, uint32_t reader, uint32_t writer, uint32_t x_addr, uint32_t index_addr, uint32_t out_addr) {
@@ -305,6 +320,11 @@ void fx_patch_row_gather_span_pair(
 }
 
 }  // namespace
+
+ProgramDescriptor RowGatherSpanProgramFactory::create_descriptor(
+    const AtenGatherParams& attrs, const AtenGatherInputs& t, Tensor& output) {
+    return fx_row_gather_span(attrs, t, output, /*split=*/false);
+}
 
 void RowGatherSpanProgramFactory::override_runtime_arguments(
     Program& program,
@@ -325,7 +345,7 @@ void RowGatherSpanProgramFactory::override_runtime_arguments(
 
 ProgramDescriptor RowGatherSpanSplitProgramFactory::create_descriptor(
     const AtenGatherParams& attrs, const AtenGatherInputs& t, Tensor& output) {
-    return RowGatherSpanProgramFactory::create_descriptor(attrs, t, output);
+    return fx_row_gather_span(attrs, t, output, /*split=*/true);
 }
 
 void RowGatherSpanSplitProgramFactory::override_runtime_arguments(
@@ -351,7 +371,7 @@ void RowGatherSpanSplitProgramFactory::override_runtime_arguments(
 ProgramDescriptor RowGatherColumnProgramFactory::create_descriptor(
     const AtenGatherParams& attrs, const AtenGatherInputs& t, Tensor& output) {
     namespace rc = args::row_gather_column;
-    const auto& plan = pl::solve_plan(attrs, t.x, t.index, output);
+    const auto& plan = fx_plan(attrs, t, output, pl::Realization::RowGatherColumn);
     const auto& p = std::get<pl::RowGatherColumnPlan>(plan.detail);
     const auto& g = p.g;
     const CoreRangeSet& rect = plan.rect;
@@ -478,7 +498,7 @@ void RowGatherColumnProgramFactory::override_runtime_arguments(
 ProgramDescriptor TileGatherProgramFactory::create_descriptor(
     const AtenGatherParams& attrs, const AtenGatherInputs& t, Tensor& output) {
     namespace tg = args::tile_gather;
-    const auto& plan = pl::solve_plan(attrs, t.x, t.index, output);
+    const auto& plan = fx_plan(attrs, t, output, pl::Realization::TileGather);
     const auto& p = std::get<pl::TileGatherPlan>(plan.detail);
     const CoreRangeSet& rect = plan.rect;
     fx_check_cb(tg::cb::TILES);
@@ -575,7 +595,7 @@ void TileGatherProgramFactory::override_runtime_arguments(
 ProgramDescriptor ColSelectProgramFactory::create_descriptor(
     const AtenGatherParams& attrs, const AtenGatherInputs& t, Tensor& output) {
     namespace cs = args::col_select;
-    const auto& plan = pl::solve_plan(attrs, t.x, t.index, output);
+    const auto& plan = fx_plan(attrs, t, output, pl::Realization::ColSelect);
     const auto& p = std::get<pl::ColSelectPlan>(plan.detail);
     const CoreRangeSet& rect = plan.rect;
     const bool row = p.stage_mode == cs::stage::ROW;
@@ -781,7 +801,7 @@ void ColSelectProgramFactory::override_runtime_arguments(
 ProgramDescriptor GatherStagedProgramFactory::create_descriptor(
     const AtenGatherParams& attrs, const AtenGatherInputs& t, Tensor& output) {
     namespace gs = args::gather_staged;
-    const auto& plan = pl::solve_plan(attrs, t.x, t.index, output);
+    const auto& plan = fx_plan(attrs, t, output, pl::Realization::GatherStaged);
     const auto& p = std::get<pl::GatherStagedPlan>(plan.detail);
     const auto& g = p.g;
     const CoreRangeSet& rect = plan.rect;
@@ -1028,7 +1048,7 @@ void GatherStagedProgramFactory::override_runtime_arguments(
 ProgramDescriptor GatherDirectProgramFactory::create_descriptor(
     const AtenGatherParams& attrs, const AtenGatherInputs& t, Tensor& output) {
     namespace gd = args::gather_direct;
-    const auto& plan = pl::solve_plan(attrs, t.x, t.index, output);
+    const auto& plan = fx_plan(attrs, t, output, pl::Realization::GatherDirect);
     const auto& p = std::get<pl::GatherDirectPlan>(plan.detail);
     const auto& g = p.g;
     const CoreRangeSet& rect = plan.rect;

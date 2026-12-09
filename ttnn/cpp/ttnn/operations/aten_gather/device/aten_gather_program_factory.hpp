@@ -46,7 +46,7 @@ ATEN_GATHER_DECLARE_FACTORY(RowGatherSpanSplitProgramFactory);
 #undef ATEN_GATHER_DECLARE_FACTORY
 
 // The device operation's program_factory_t: planner::Realization order, then the span realization's split form
-// (select_program_factory maps solve_plan(...).realization, and for the span realization its split_read_nocs).
+// (select_program_factory maps planner::choose_realization, which never reaches the planner's memo).
 using AtenGatherProgramFactories = std::variant<
     RowGatherSpanProgramFactory,
     RowGatherColumnProgramFactory,

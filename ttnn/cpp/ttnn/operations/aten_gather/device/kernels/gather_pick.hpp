@@ -105,7 +105,8 @@ struct MixedRadixMap {
     }
 };
 
-// RT args shared by both kernels (same layout from `base`; WORDS of them).
+// The walk's geometry, the same on every kernel of the gather regimes: its head (core_first, core_num) is per-core
+// runtime args, the rest (GEOMETRY_SHARED_WORDS) common runtime args (aten_gather_args.hpp); WORDS of them in all.
 struct Geometry {
     static constexpr uint32_t WORDS = ::aten_gather::GEOMETRY_WORDS;
     uint32_t core_first;     // first unit of this core
@@ -148,34 +149,7 @@ struct Geometry {
             g.map_b.size[k] = get_common_arg_val<uint32_t>(a++);
             g.map_b.stride[k] = get_common_arg_val<uint32_t>(a++);
         }
-        ASSERT(a == common_base + WORDS - 2);
-        return g;
-    }
-
-    static Geometry load(uint32_t base) {
-        Geometry g;
-        uint32_t a = base;
-        g.core_first = get_arg_val<uint32_t>(a++);
-        g.core_num = get_arg_val<uint32_t>(a++);
-        g.inner = get_arg_val<uint32_t>(a++);
-        g.last = get_arg_val<uint32_t>(a++);
-        g.out_rows = get_arg_val<uint32_t>(a++);
-        g.out_row_tiles = get_arg_val<uint32_t>(a++);
-        g.out_col_tiles = get_arg_val<uint32_t>(a++);
-        g.x_col_tiles = get_arg_val<uint32_t>(a++);
-        g.stage_count = get_arg_val<uint32_t>(a++);
-        g.stage_stride = get_arg_val<uint32_t>(a++);
-        g.qt_tiles = get_arg_val<uint32_t>(a++);
-        g.t_tiles = get_arg_val<uint32_t>(a++);
-        for (uint32_t k = 0; k < MAX_MAP_DIMS; ++k) {
-            g.map_a.size[k] = get_arg_val<uint32_t>(a++);
-            g.map_a.stride[k] = get_arg_val<uint32_t>(a++);
-        }
-        for (uint32_t k = 0; k < MAX_MAP_DIMS; ++k) {
-            g.map_b.size[k] = get_arg_val<uint32_t>(a++);
-            g.map_b.stride[k] = get_arg_val<uint32_t>(a++);
-        }
-        ASSERT(a == base + WORDS);
+        ASSERT(a == common_base + ::aten_gather::GEOMETRY_SHARED_WORDS);
         return g;
     }
 };

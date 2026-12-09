@@ -4,6 +4,7 @@
 #include "aten_gather_device_operation.hpp"
 
 #include <stdexcept>
+#include <utility>
 #include <variant>
 
 #include <fmt/format.h>
@@ -19,9 +20,12 @@ using namespace tt::tt_metal;
 
 namespace {
 
-void refuse_contract(bool ok, const std::string& message) {
+// A contract violation is a ValueError (std::invalid_argument). The message is formatted only when the check fails:
+// the public entry runs these checks on every call, so a call that passes them builds no string.
+template <typename... Args>
+void refuse_contract(bool ok, fmt::format_string<Args...> message, Args&&... args) {
     if (!ok) {
-        throw std::invalid_argument(message);
+        throw std::invalid_argument(fmt::format(message, std::forward<Args>(args)...));
     }
 }
 
@@ -68,17 +72,19 @@ AtenGatherParams check_support(
     const DataType xd = x.dtype();
     refuse_contract(
         xd == DataType::BFLOAT16 || xd == DataType::FLOAT32 || xd == DataType::INT32,
-        fmt::format("aten_gather: x must be held in bfloat16, float32 or int32, got {}", xd));
+        "aten_gather: x must be held in bfloat16, float32 or int32, got {}",
+        xd);
     refuse_contract(
-        index.dtype() == DataType::INT32,
-        fmt::format("aten_gather: index must be held in int32, got {}", index.dtype()));
+        index.dtype() == DataType::INT32, "aten_gather: index must be held in int32, got {}", index.dtype());
     refuse_contract(is_device_tensor(x) && is_device_tensor(index), "aten_gather: x and index must be on device");
     const auto& xs = x.logical_shape();
     const auto& is = index.logical_shape();
     const auto rank = static_cast<int32_t>(xs.rank());
     refuse_contract(
         rank != 0 && rank <= static_cast<int32_t>(planner::MAX_RANK),
-        fmt::format("aten_gather: x must have rank 1..{}, got {}", planner::MAX_RANK, rank));
+        "aten_gather: x must have rank 1..{}, got {}",
+        planner::MAX_RANK,
+        rank);
     refuse_contract(is.rank() != 0, "aten_gather: index must have rank >= 1");
     bool any_zero = false;
     for (uint32_t k = 0; k < xs.rank(); ++k) {
@@ -87,25 +93,30 @@ AtenGatherParams check_support(
     for (uint32_t k = 0; k < is.rank(); ++k) {
         any_zero = any_zero || is[k] == 0;
     }
-    refuse_contract(!any_zero, fmt::format("aten_gather: x {} and index {} must have no dim of size 0", xs, is));
+    refuse_contract(!any_zero, "aten_gather: x {} and index {} must have no dim of size 0", xs, is);
     refuse_contract(
-        -rank <= dim && dim < rank,
-        fmt::format("aten_gather: dim {} outside [{}, {}) for x of rank {}", dim, -rank, rank, rank));
+        -rank <= dim && dim < rank, "aten_gather: dim {} outside [{}, {}) for x of rank {}", dim, -rank, rank, rank);
     const auto d = static_cast<uint32_t>(dim < 0 ? dim + rank : dim);
     if (gather_mode == GatherMode::Gather) {
         refuse_contract(
             static_cast<int32_t>(is.rank()) == rank,
-            fmt::format("aten_gather: gather index of rank {} for x of rank {}", is.rank(), rank));
+            "aten_gather: gather index of rank {} for x of rank {}",
+            is.rank(),
+            rank);
         for (uint32_t k = 0; k < xs.rank(); ++k) {
             refuse_contract(
                 k == d || is[k] <= xs[k],
-                fmt::format("aten_gather: gather index {} larger than x {} along dim {} (dim is {})", is, xs, k, d));
+                "aten_gather: gather index {} larger than x {} along dim {} (dim is {})",
+                is,
+                xs,
+                k,
+                d);
         }
     } else if (gather_mode == GatherMode::IndexSelect) {
-        refuse_contract(is.rank() == 1, fmt::format("aten_gather: index_select index must be 1-D, got shape {}", is));
+        refuse_contract(is.rank() == 1, "aten_gather: index_select index must be 1-D, got shape {}", is);
     } else {
-        refuse_contract(rank == 2, fmt::format("aten_gather: embedding table must be 2-D, got shape {}", xs));
-        refuse_contract(d == 0, fmt::format("aten_gather: embedding dim must be 0 (or -2), got {}", dim));
+        refuse_contract(rank == 2, "aten_gather: embedding table must be 2-D, got shape {}", xs);
+        refuse_contract(d == 0, "aten_gather: embedding dim must be 0 (or -2), got {}", dim);
     }
     refuse_contract(
         !x.memory_config().is_sharded() && !index.memory_config().is_sharded(),
@@ -139,11 +150,12 @@ TensorSpec aten_gather_output_spec(const AtenGatherParams& attrs, const Tensor& 
 
 AtenGatherDeviceOperation::program_factory_t AtenGatherDeviceOperation::select_program_factory(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
-    TT_FATAL(t.output.has_value(), "aten_gather: the output tensor is resolved by the public entry");
-    const auto& plan = planner::solve_plan(attrs, t.x, t.index, *t.output);
-    switch (plan.realization) {
+    // The framework calls this on a program-cache hit too (and keeps the cached alternative), so the
+    // choice comes from integers alone, never from the planner; a miss's create_descriptor checks the plan agrees.
+    const planner::RealizationChoice choice = planner::choose_realization(attrs, t.x, t.index);
+    switch (choice.realization) {
         case planner::Realization::RowGatherSpan:
-            if (std::get<planner::RowGatherSpanPlan>(plan.detail).split_read_nocs) {
+            if (choice.split_read_nocs) {
                 return RowGatherSpanSplitProgramFactory{};
             }
             return RowGatherSpanProgramFactory{};

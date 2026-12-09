@@ -27,20 +27,22 @@
 
 struct CsBlock {
     static constexpr uint32_t MASK_WORDS = ::aten_gather::CS_MASK_WORDS;  // groups of <= 128 participants
-    static constexpr uint32_t WORDS = ::aten_gather::CS_BLOCK_WORDS;      // the 6 scalars below, then the mask
+    static constexpr uint32_t WORDS = ::aten_gather::CS_BLOCK_WORDS;      // the scalars below, then the mask
     uint32_t p0, p1, first_slot, t0, t1, expect;
     uint32_t mask[MASK_WORDS];
 
+    // The block whose words start at per-core arg `a` (word offsets: aten_gather_args.hpp cs_block).
     static CsBlock load(uint32_t a) {
+        namespace word = ::aten_gather::cs_block;
         CsBlock b;
-        b.p0 = get_arg_val<uint32_t>(a++);
-        b.p1 = get_arg_val<uint32_t>(a++);
-        b.first_slot = get_arg_val<uint32_t>(a++);
-        b.t0 = get_arg_val<uint32_t>(a++);
-        b.t1 = get_arg_val<uint32_t>(a++);
-        b.expect = get_arg_val<uint32_t>(a++);
-        for (uint32_t w = 0; w < MASK_WORDS; ++w) {
-            b.mask[w] = get_arg_val<uint32_t>(a++);
+        b.p0 = get_arg_val<uint32_t>(a + word::P0);
+        b.p1 = get_arg_val<uint32_t>(a + word::P1);
+        b.first_slot = get_arg_val<uint32_t>(a + word::FIRST_SLOT);
+        b.t0 = get_arg_val<uint32_t>(a + word::T0);
+        b.t1 = get_arg_val<uint32_t>(a + word::T1);
+        b.expect = get_arg_val<uint32_t>(a + word::EXPECT);
+        for (uint32_t m = 0; m < MASK_WORDS; ++m) {
+            b.mask[m] = get_arg_val<uint32_t>(a + word::MASK + m);
         }
         return b;
     }
