@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List
 
 import pytest
@@ -332,6 +333,14 @@ def test_eltwise_unary_datacopy_quasar(
         "unpack_to_dest": False,
         "dest_acc": dest_acc,
     }
+
+    # llk_math_unary_datacopy_api.h, which the test source includes, needs llk_io.h and the hw/inc circular buffer
+    # interface (extern, as in production; the tt-llk copy defines a 896 byte array). Only this test gets the roots.
+    hw_root = Path(__file__).resolve().parents[4] / "hw"
+    test_config_kwargs["include_dirs"] = [
+        hw_root / "ckernels" / "quasar" / "metal" / "llk_io",
+        hw_root / "inc",
+    ]
 
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
