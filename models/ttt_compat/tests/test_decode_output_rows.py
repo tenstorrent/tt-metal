@@ -10,6 +10,7 @@ import torch
 import ttnn
 from models.demos.gemma4.tt.model import Gemma4Model
 from models.demos.gpt_oss.tt.model import Model as GptOssModel
+from models.experimental.ops.quasar.gpt_oss.tt.model import Model as QuasarGptOssModel
 from models.ttt_compat.tt.generator import Generator
 from models.ttt_compat.tt.model import Transformer
 
@@ -56,13 +57,13 @@ def expected_decode_rows(model_class, rows, limit):
 def device_output(model_class, logits, tp):
     if tp == 1:
         return logits
-    if model_class is GptOssModel:
+    if model_class in (GptOssModel, QuasarGptOssModel):
         return list(logits.chunk(tp, dim=-1))
     # These models already gather logits on device, so TP ranks are replicas.
     return [logits.clone() for _ in range(tp)]
 
 
-@pytest.mark.parametrize("model_class", [Transformer, Gemma4Model, GptOssModel])
+@pytest.mark.parametrize("model_class", [Transformer, Gemma4Model, GptOssModel, QuasarGptOssModel])
 @pytest.mark.parametrize("tp", [1, 4])
 @pytest.mark.parametrize("rows,limit", [(1, 32), (8, 32), (32, 32), (32, 7)])
 def test_decode_preserves_available_rows_and_full_vocab(model_class, tp, rows, limit):
@@ -88,9 +89,10 @@ def test_pending_outputs_keep_their_own_rows(model_class, widths):
         assert log_probs is None
 
 
+@pytest.mark.parametrize("model_class", [GptOssModel, QuasarGptOssModel])
 @pytest.mark.parametrize("row_sharded", [False, True])
-def test_gpt_oss_tp_gather_distinguishes_dp_users_from_ep_replicas(row_sharded):
-    model = make_model(GptOssModel, tp=4, row_sharded=row_sharded)
+def test_gpt_oss_tp_gather_distinguishes_dp_users_from_ep_replicas(model_class, row_sharded):
+    model = make_model(model_class, tp=4, row_sharded=row_sharded)
     first = make_logits(4)
     second = make_logits(4, offset=10000) if row_sharded else first.clone()
     shards = list(first.chunk(4, dim=-1)) + list(second.chunk(4, dim=-1))
