@@ -16,3 +16,19 @@
 3. After the job: sway.py + xc/crops per seed, noise hashes equal, seconds per clip, pairs into
    `/home/smarton/fasth3/private/flash/camera-fp32/`, `FIRST:` note.
 4. Step B: forward-0 read with a matmul census and forced fp32 on the feed-forward matmuls (copies of task 1608's files).
+
+## State at 03:31 EST 12-09 (run 6123, after the 4th compaction)
+- Step A: chain `camA` detached (`ttp detach chain1623`), blx04 broker job 415 submitted 03:26 EST. Chain log
+  `tt-project/t1623/camA.log`; detach rc `tt-project/state/runs/6123/chain1623.rc`. At 03:31 EST arm O (flasho10) has its
+  `done` and 3 clips + warm-up in `/home/smarton/fasth3/data/t1623/clips/flasho10/`; the fp32 arm (flashofp10) is loading.
+- `pairs1623.sh` written (arm O left, fp32 right, difference video under each colour video, crops): run with
+  `tt-project/harness/bin/fasth3-cpu bash tt-project/t1623/pairs1623.sh` once both arms have their clips.
+- Step B files written, not yet run: `drive_blocks1623.py` (1608's driver + census of every matmul-family and norm op's
+  compute config at forward 0 in meta.json key `t1623_jobs`, and with T1623_FF_FP32=1 fp32 forced where a matmul-family call
+  has it off; a refusal records the first error line and falls back), `run1623b.sh` (label `*fp32ff*` sets T1623_FF_FP32=1),
+  `chain1623b.sh`. Launch after Step A's job has ended (one FastH3 job at a time on blx04):
+  `FASTH3_BLX04_REASON="<why>" ttp detach chain1623b --idle-ok "waits on the blx04 broker" -- bash tt-project/t1623/chain1623b.sh ffB flashofp32ffrefp none`
+  Read: `FASTH3_CPU_THREAD_CAP=8 tt-project/harness/bin/fasth3-cpu python_env/bin/python tt-project/t1577/cmp1577.py --cpu /home/smarton/fasth3/data/t1577/f32-f0 --dev /home/smarton/fasth3/data/t1623/dev/flashofp32ffrefp/blocks --out tt-project/t1623/blocks-table.md --json tt-project/t1623/blocks-rows.json`
+  then `python3 tt-project/t1608/table1608.py tt-project/t1577/blocks-rows.json tt-project/t1623/blocks-rows.json <meta.json>`.
+- Next: Step A read (records' t1623 state, noise hashes, sway.py + xc + crops per seed, seconds with stage split, load,
+  pairs, pass line, `FIRST:` note, obligation progress o639 and o569), stop-condition check, then Step B.

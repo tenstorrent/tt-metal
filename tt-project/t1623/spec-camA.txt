@@ -1,0 +1,7 @@
+ID=flash-t1623-camA
+TASK=t1623
+CONFIG=flash-t1623-camera-fp32
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1623
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1623/run1623.sh 632e733c626087492d717b6d6af0542bfe0d98a1 550 wex4s-n243-f6-a-s42,ex4s-n243-f6-a-s42,ex4s-n243-f6-a-s43,ex4s-n243-f6-a-s45
