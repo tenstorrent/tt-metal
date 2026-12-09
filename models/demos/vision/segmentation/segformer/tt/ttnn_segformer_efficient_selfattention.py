@@ -72,6 +72,9 @@ class TtSegformerEfficientSelfAttention:
             mm_d_y = 8
             mm_e_x = 8
 
+        else:
+            return self._interleaved_attention(device, hidden_states, height, width, output_attentions, parameters)
+
         hidden_states = ttnn.to_layout(hidden_states, ttnn.TILE_LAYOUT)
         hidden_states = ttnn.to_memory_config(
             hidden_states,
@@ -230,3 +233,35 @@ class TtSegformerEfficientSelfAttention:
         outputs = (context_layer, attention_probs) if output_attentions else (context_layer,)
 
         return outputs
+
+    def _interleaved_attention(self, device, hidden_states, height, width, output_attentions, parameters):
+        memory_config = ttnn.L1_MEMORY_CONFIG
+        batch_size = hidden_states.shape[0]
+        width_model = hidden_states.shape[-1]
+        hidden_states = ttnn.to_layout(ttnn.to_memory_config(hidden_states, memory_config), ttnn.TILE_LAYOUT)
+
+        def project(inputs, params):
+            output = ttnn.linear(
+                inputs, params.weight, bias=params.bias, memory_config=memory_config, dtype=ttnn.bfloat16
+            )
+            output = ttnn.reshape(output, (batch_size, -1, self.num_attention_heads, self.attention_head_size))
+            return ttnn.permute(output, (0, 2, 1, 3))
+
+        query = project(hidden_states, parameters.query)
+        if self.sr_ratio > 1:
+            hidden_states = ttnn.reshape(hidden_states, (batch_size, height, width, width_model))
+            hidden_states, _, _ = self.sr(device, hidden_states)
+            hidden_states = ttnn.layer_norm(
+                ttnn.to_memory_config(hidden_states, memory_config),
+                weight=parameters.layer_norm.weight,
+                bias=parameters.layer_norm.bias,
+                memory_config=memory_config,
+            )
+
+        key = ttnn.permute(project(hidden_states, parameters.key), (0, 1, 3, 2))
+        value = project(hidden_states, parameters.value)
+        scores = ttnn.matmul(query, key, memory_config=memory_config, dtype=ttnn.bfloat16)
+        probs = ttnn.softmax(ttnn.multiply(scores, self.attention_head_size**-0.5), dim=-1)
+        context = ttnn.matmul(probs, value, memory_config=memory_config, dtype=ttnn.bfloat16)
+        context = ttnn.reshape(ttnn.permute(context, (0, 2, 1, 3)), (batch_size, 1, height * width, width_model))
+        return (context, probs) if output_attentions else (context,)

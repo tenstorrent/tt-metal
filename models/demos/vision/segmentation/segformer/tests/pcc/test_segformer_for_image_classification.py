@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+import torch
 from datasets import load_dataset
+from models.demos.utils.common_demo_utils import get_mesh_mappers
 from transformers import AutoImageProcessor
+from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
-from models.demos.utils.common_demo_utils import get_mesh_mappers
 from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
 from models.demos.vision.segmentation.segformer.reference.segformer_for_image_classification import (
     SegformerForImageClassificationReference,
@@ -20,7 +22,6 @@ from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_model i
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_for_image_classification import (
     TtSegformerForImageClassification,
 )
-from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
 def create_custom_mesh_preprocessor(mesh_mapper=None, device=None):
@@ -113,3 +114,29 @@ def test_segformer_image_classificaton(device, model_location_generator):
     )
     ttnn_final_output = ttnn.to_torch(ttnn_output.logits)
     assert_with_pcc(torch_output.logits, ttnn_final_output, pcc=0.96)
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
+def test_segformer_classification_224_with_synthetic_image(device):
+    torch.manual_seed(0)
+    config = load_config("configs/segformer_img_classification_config.json")
+    reference = SegformerForImageClassificationReference(config).eval()
+    _, weights_mapper, _ = get_mesh_mappers(device)
+    parameters = preprocess_model_parameters(
+        initialize_model=lambda: reference,
+        custom_preprocessor=create_custom_mesh_preprocessor(weights_mapper, device),
+        device=None,
+    )
+    parameters = move_to_device(parameters, device)
+    image = torch.randn(1, 3, 224, 224)
+    tt_image = ttnn.from_torch(
+        image,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+        device=device,
+    )
+    with torch.no_grad():
+        reference_logits = reference(image).logits
+    result = TtSegformerForImageClassification(config, parameters)(tt_image, parameters=parameters, model=reference)
+    assert_with_pcc(reference_logits, ttnn.to_torch(result.logits), pcc=0.96)
