@@ -115,42 +115,55 @@ std::optional<job_stop::RankFailure> job_stop::rank_failure() {
 }
 
 namespace {
-struct Receiver {
-    std::mutex mutex;
-    int events_fd = -1;
-    std::string partial;
-    std::vector<rank_control::PeerExit> events;
-    std::atomic<size_t> count{0};
+class RankSignalReceiver {
+public:
+    static RankSignalReceiver& instance() {
+        // Exit handlers and MPI_Finalize can still read events after static destructors have run.
+        static auto* receiver = new RankSignalReceiver;
+        return *receiver;
+    }
+
+    void install_stop_handler(void (*on_stop)());
+    static bool stop_signal_seen() noexcept { return stopping_.load(); }
+    std::optional<rank_control::PeerExit> next(size_t& next_index);
+    std::vector<rank_control::PeerExit> peer_exits();
+
+private:
+    RankSignalReceiver() = default;
+    using Action = struct sigaction;
+    static void handle_signal(int sig, siginfo_t* info, void* context);
+    static void install_signal(int sig, std::atomic<const Action*>& previous);
+    void read_events();
+
+    // sigaction has no user-data pointer. The handler can read this state without calling instance() or locking.
+    inline static std::atomic<bool> stopping_{false};
+    inline static std::atomic<bool> notified_{false};
+    inline static std::atomic<int> wake_fd_{-1};
+    inline static std::atomic<pid_t> owner_{0};
+    inline static std::atomic<const Action*> previous_term_{nullptr}, previous_usr1_{nullptr};
+    static_assert(
+        std::atomic<bool>::is_always_lock_free && std::atomic<int>::is_always_lock_free &&
+        std::atomic<pid_t>::is_always_lock_free && std::atomic<const Action*>::is_always_lock_free);
+
+    std::mutex mutex_;
+    int events_fd_ = -1;
+    std::string partial_;
+    std::vector<rank_control::PeerExit> events_;
+    std::atomic<size_t> count_{0};
 };
 
-// Also available during exit handlers and MPI_Finalize, after static destructors may have run.
-Receiver& receiver() {
-    static auto* instance = new Receiver;
-    return *instance;
-}
-
-std::atomic<bool> stopping{false};
-std::atomic<bool> notified{false};
-std::atomic<int> wake_fd{-1};
-std::atomic<pid_t> owner{0};
-using Action = struct sigaction;
-std::atomic<const Action*> previous_term{nullptr}, previous_usr1{nullptr};
-static_assert(
-    std::atomic<bool>::is_always_lock_free && std::atomic<int>::is_always_lock_free &&
-    std::atomic<pid_t>::is_always_lock_free && std::atomic<const Action*>::is_always_lock_free);
-
-void rank_signal(int sig, siginfo_t* info, void* context) {
+void RankSignalReceiver::handle_signal(int sig, siginfo_t* info, void* context) {
     const int saved_errno = errno;
-    const auto* previous = (sig == SIGTERM ? previous_term : previous_usr1).load();
-    if (::getpid() == owner.load()) {
-        if (sig == SIGTERM && !stopping.exchange(true)) {
+    const auto* previous = (sig == SIGTERM ? previous_term_ : previous_usr1_).load();
+    if (::getpid() == owner_.load()) {
+        if (sig == SIGTERM && !stopping_.exchange(true)) {
             const uint64_t wake = 1;
             ssize_t n;
             do {
-                n = ::write(wake_fd.load(), &wake, sizeof(wake));
+                n = ::write(wake_fd_.load(), &wake, sizeof(wake));
             } while (n < 0 && errno == EINTR);
         } else if (sig == SIGUSR1) {
-            notified.store(true);
+            notified_.store(true);
         }
     } else if (!previous || previous->sa_handler == SIG_DFL) {
         // A forked helper has no dispatcher and must never wake its parent's.
@@ -167,18 +180,18 @@ void rank_signal(int sig, siginfo_t* info, void* context) {
     errno = saved_errno;
 }
 
-void install(int sig, std::atomic<const Action*>& previous) {
+void RankSignalReceiver::install_signal(int sig, std::atomic<const Action*>& previous) {
     Action current{};
     if (::sigaction(sig, nullptr, &current) < 0) {
         throw std::system_error(errno, std::generic_category(), "read rank signal handler");
     }
-    if ((current.sa_flags & SA_SIGINFO) && current.sa_sigaction == rank_signal) {
+    if ((current.sa_flags & SA_SIGINFO) && current.sa_sigaction == handle_signal) {
         return;
     }
     // A signal on another thread may still be chaining through an earlier installation.
     previous.store(new Action(current));
     Action action{};
-    action.sa_sigaction = rank_signal;
+    action.sa_sigaction = handle_signal;
     sigemptyset(&action.sa_mask);
     action.sa_flags = SA_SIGINFO | SA_RESTART;
     if (::sigaction(sig, &action, nullptr) < 0) {
@@ -186,37 +199,35 @@ void install(int sig, std::atomic<const Action*>& previous) {
     }
 }
 
-void read_events(Receiver& r) {
-    if (!notified.exchange(false)) {
+void RankSignalReceiver::read_events() {
+    if (!notified_.exchange(false)) {
         return;
     }
     char chunk[512];
     for (;;) {
-        const auto n = ::read(r.events_fd, chunk, sizeof(chunk));
+        const auto n = ::read(events_fd_, chunk, sizeof(chunk));
         if (n > 0) {
-            r.partial.append(chunk, n);
+            partial_.append(chunk, n);
         } else if (n >= 0 || errno != EINTR) {
             break;
         }
     }
-    for (auto nl = r.partial.find('\n'); nl != std::string::npos; nl = r.partial.find('\n')) {
-        std::istringstream line(r.partial.substr(0, nl));
+    for (auto nl = partial_.find('\n'); nl != std::string::npos; nl = partial_.find('\n')) {
+        std::istringstream line(partial_.substr(0, nl));
         std::string word;
         rank_control::PeerExit event{};
         if (line >> word >> event.rank >> event.exit_code >> event.signal && word == "exit" && event.rank >= 0) {
             std::getline(line >> std::ws, event.reason);
-            r.events.push_back(std::move(event));
+            events_.push_back(std::move(event));
         }
-        r.partial.erase(0, nl + 1);
+        partial_.erase(0, nl + 1);
     }
-    r.count.store(r.events.size());
+    count_.store(events_.size());
 }
-}  // namespace
 
-void rank_control::install_stop_handler(void (*on_stop)()) {
-    auto& r = receiver();
-    std::lock_guard lock(r.mutex);
-    if (wake_fd.load() < 0) {
+void RankSignalReceiver::install_stop_handler(void (*on_stop)()) {
+    std::lock_guard lock(mutex_);
+    if (wake_fd_.load() < 0) {
         const int fd = ::eventfd(0, EFD_CLOEXEC);
         if (fd < 0) {
             throw std::system_error(errno, std::generic_category(), "create rank stop eventfd");
@@ -236,44 +247,52 @@ void rank_control::install_stop_handler(void (*on_stop)()) {
             ::close(fd);
             throw;
         }
-        owner.store(::getpid());
-        wake_fd.store(fd);
+        owner_.store(::getpid());
+        wake_fd_.store(fd);
     }
-    install(SIGTERM, previous_term);
+    install_signal(SIGTERM, previous_term_);
     if (const int fd = inherited_fd("TT_RUN_RANK_EVENTS_FD"); fd >= 0) {
         const int flags = ::fcntl(fd, F_GETFL);
         if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
             throw std::system_error(errno, std::generic_category(), "configure rank event pipe");
         }
-        r.events_fd = fd;
-        install(SIGUSR1, previous_usr1);
+        events_fd_ = fd;
+        install_signal(SIGUSR1, previous_usr1_);
     }
 }
 
-bool job_stop::stop_signal_seen() noexcept { return stopping.load(); }
-
-namespace rank_control {
-std::optional<PeerExit> PeerExitCursor::next() {
-    auto& r = receiver();
-    if (!notified.load() && next_index_ >= r.count.load()) {
+std::optional<rank_control::PeerExit> RankSignalReceiver::next(size_t& next_index) {
+    if (!notified_.load() && next_index >= count_.load()) {
         return std::nullopt;
     }
-    std::lock_guard lock(r.mutex);
-    read_events(r);
-    if (next_index_ >= r.events.size()) {
+    std::lock_guard lock(mutex_);
+    read_events();
+    if (next_index >= events_.size()) {
         return std::nullopt;
     }
-    auto event = r.events[next_index_];
-    ++next_index_;
+    auto event = events_[next_index];
+    ++next_index;
     return event;
 }
 
-std::vector<PeerExit> peer_exits() {
-    auto& r = receiver();
-    std::lock_guard lock(r.mutex);
-    read_events(r);
-    return r.events;
+std::vector<rank_control::PeerExit> RankSignalReceiver::peer_exits() {
+    std::lock_guard lock(mutex_);
+    read_events();
+    return events_;
 }
+
+}  // namespace
+
+void rank_control::install_stop_handler(void (*on_stop)()) {
+    RankSignalReceiver::instance().install_stop_handler(on_stop);
+}
+
+bool job_stop::stop_signal_seen() noexcept { return RankSignalReceiver::stop_signal_seen(); }
+
+namespace rank_control {
+std::optional<PeerExit> PeerExitCursor::next() { return RankSignalReceiver::instance().next(next_index_); }
+
+std::vector<PeerExit> peer_exits() { return RankSignalReceiver::instance().peer_exits(); }
 
 std::string PeerExit::describe() const {
     std::ostringstream s;
