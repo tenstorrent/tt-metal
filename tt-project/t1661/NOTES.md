@@ -144,7 +144,7 @@ Judge (next run):
    misses flicker (0.146 vs 0.137) and background (1.184 > 1.100) in task 1633's pair: it goes to the coordinator as a
    proposal, not a landing. 768x1344 needs 82688 in FLASH_BALANCED_RUNGS and a per-rung canvas in the gate.
 
-## State at 13:25 EST 12-09 (run 6346)
+## State at 13:10 EST 12-09 (run 6346)
 
 Done:
 - Land branch `ttp/t1661-flash-balanced-pins-on-the-other-first-l-land`, head 29a433ebbce3405096053c245a1bf10792c8193a, on
