@@ -145,13 +145,22 @@ def test_split_query_key_value_and_split_heads_sharded_offset_grid(device, orien
         device=device,
         memory_config=mem_config,
     )
+    # The sharded op lays the output out as one block of heads per core, which only a
+    # HEIGHT_SHARDED spec can hold: inheriting the input's BLOCK_SHARDED layout gives
+    # (batch * num_heads) / heads_per_core height shards on a single-row (or single-column) grid.
     q, k, v = ttnn.experimental.split_query_key_value_and_split_heads(
         xt,
         ttnn.CoreCoord(compute_grid_size.x, compute_grid_size.y),
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1),
         num_heads=num_heads,
     )
 
-    ref_q, ref_k, ref_v = _ref_split_heads(torch_input, num_heads)
+    # Each width core's chunk of the fused input holds its own [q | k | v] for its heads,
+    # so regroup those chunks into a global [Q | K | V] before the plain head split.
+    num_w_cores = 2
+    chunks = [torch.split(c, c.shape[-1] // 3, dim=-1) for c in torch.split(torch_input, hidden // num_w_cores, dim=-1)]
+    regrouped = torch.cat([torch.cat([c[i] for c in chunks], dim=-1) for i in range(3)], dim=-1)
+    ref_q, ref_k, ref_v = _ref_split_heads(regrouped, num_heads)
     for name, got, ref in (
         ("Q", ttnn.to_torch(q), ref_q),
         ("K", ttnn.to_torch(k), ref_k),
