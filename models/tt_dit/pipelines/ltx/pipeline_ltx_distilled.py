@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import os
 import time
@@ -26,12 +27,14 @@ from ...models.transformers.ltx.transformer_ltx import (
 )
 from ...models.vae.vae_ltx import upsample_latent
 from ...utils import timing_tree, walltime
-from ...utils.cache import device_dispatch_off, warm_stage
+from ...utils import tracing as tracing_module
+from ...utils.cache import compile_only_supported, device_dispatch_off, program_compile_only, warm_stage
 from ...utils.ltx_euler import EulerTail
 from ...utils.patchifiers import AudioLatentShape, VideoPixelShape
+from ...utils.scratch_state import ScratchSnapshot
 from ...utils.tensor import bf16_tensor
 from ...utils.torch_threads import cap_torch_threads_to_half_the_cpus
-from ...utils.tracing import StateTensor, Tracer, traced_function
+from ...utils.tracing import StateTensor, Tracer, release_traced_functions, traced_function
 from ...utils.video import YuvVideoExport, export_video_audio, export_video_audio_yuv
 from ...utils.watchdog import run_with_stall_watchdog
 from ...utils.yuv_d2h import _local_range
@@ -54,6 +57,21 @@ _DEFAULT_S2_SIGMAS = [0.909375, 0.725, 0.421875, 0.0]
 
 # Serial number for LTX_DUMP_LATENTS files; see the dump site in generate().
 _LATENT_DUMP_N = 0
+
+
+def _dram_allocated(mesh_device) -> int:
+    """DRAM bytes allocated on one chip (every bank)."""
+    gc.collect()
+    view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+    return int(view.total_bytes_allocated_per_bank) * int(view.num_banks)
+
+
+def _module_tree(module) -> list:
+    """``module`` and every submodule under it."""
+    out = [module]
+    for _, child in module.named_children():
+        out += _module_tree(child)
+    return out
 
 
 def _env_on(name: str, default: str = "0") -> bool:
@@ -581,6 +599,119 @@ class LTXDistilledPipeline(LTXPipeline):
 
     # This host's devices for _step_done's wait, as a 1-tuple once computed (the range may be None).
     _step_event_range = None
+
+    @takes_on_event
+    def warm_kernels(self, num_frames: int, height: int, width: int, *, num_inference_steps: int = 2) -> dict:
+        """Compile another shape's programs into the program cache while the warm shape keeps serving.
+
+        Its stage-1 denoise, upsample, stage-2 denoise and video decode run under compile-only (programs
+        compiled and cached; no binary is allocated or uploaded and nothing is enqueued) on a scratch
+        upsampler and VAE decoder built and loaded here. The active shape's modules, buffers, traces and
+        trace I/O are left exactly as they were: the DiT runs untraced (no trace state or tracer is
+        added), traced calls in the scratch modules only stage their inputs (set_kernel_prewarm_capturing),
+        and a ScratchSnapshot undoes whatever the run cached on the pipeline, the DiT or the CCL managers.
+        The shape's first real gen then pays no compile, only the binary upload. Not covered: the trace-
+        only copy programs, the stage transition, the audio decode and the image encoders.
+
+        ``on_event`` may raise between denoise steps or at a stage start to stop; everything is cleaned
+        up first. Returns the shape warmed, seconds and the DRAM left over (``dram_delta``, 0 when clean).
+        """
+        if not compile_only_supported():
+            raise RuntimeError("warm_kernels needs tt-metal's compile-only mode (SetProgramCompileOnly)")
+        if self.dynamic_load:
+            raise RuntimeError("warm_kernels needs static weights: dynamic loading pages the warm shape's modules")
+        if self.vae_decoder is not None and getattr(self.vae_decoder, "requires_exclusive_residency", False):
+            raise RuntimeError("warm_kernels needs a VAE decoder that fits beside the DiT")
+        assert height % 64 == 0 and width % 64 == 0, f"H/W must be div by 64 (got {height}x{width})"
+        kf_anchors = self._kf_trace_anchors()
+        if os.environ.get("LTX_KF_TRACE_PAD", "0") in ("1", "true", "True") and kf_anchors:
+            num_frames += TEMPORAL_COMPRESSION  # the keyframe worker's padded shape, as warmup_buffers
+        shape = (num_frames, height, width)
+        if shape == self.warm_shape():
+            return {"shape": shape, "seconds": 0.0, "dram_delta": 0, "skipped": "warm shape"}
+
+        t0 = time.monotonic()
+        ttnn.synchronize_device(self.mesh_device)
+        dram0 = _dram_allocated(self.mesh_device)
+        roots = [self, *self._ccl_managers()]
+        for state in self.transformer_states:
+            roots += _module_tree(state.model)
+        snapshot = ScratchSnapshot(roots)
+        saved = {a: getattr(self, a, None) for a in self._SHAPE_SLOT_ATTRS}
+        scratch = []
+        prewarm_was = tracing_module._kernel_prewarm_capturing
+        stats = {}
+        try:
+            self._init_num_frames, self._init_height, self._init_width = shape
+            self._shape_suffix = self._shape_key_suffix(*shape)
+            self._t12_io = None
+            if self.upsampler is not None:
+                self.upsampler = self._new_upsampler(num_frames)
+                self._upsampler_nf = num_frames
+                scratch.append(self.upsampler)
+            if self.vae_decoder is not None:
+                self.vae_decoder = self._new_vae_decoder(num_frames)
+                self._vae_decoder_nf = num_frames
+                scratch.append(self.vae_decoder)
+            # Weights load with dispatch on, before compile-only.
+            self._prepare_upsampler()
+            if self.vae_decoder is not None:
+                self._prepare_vae()
+
+            gp = self.gemma_encoder_pair
+            v_p = torch.zeros(1, gp.sequence_length, gp.video_dim)
+            a_p = torch.zeros(1, gp.sequence_length, gp.audio_dim)
+            image_capable = bool(getattr(self.transformer, "image_conditioning", False))
+            families = [] if getattr(self, "_t2v_per_token", False) else ["kf" if kf_anchors else "scalar"]
+            if image_capable and not kf_anchors and not getattr(self, "_warmup_t2v_only", False):
+                families.append("frame0")
+
+            def conds(family, h, w):
+                _, lh, lw = latent_grid(num_frames, h, w)
+                anchors = kf_anchors if family == "kf" else [0] if family == "frame0" else []
+                return [(a, torch.zeros(1, self.in_channels, 1, lh, lw), 1.0) for a in anchors] or None
+
+            s1_sigmas = list(DISTILLED_SIGMA_VALUES[:-1])[:num_inference_steps] + [0.0]
+            s2_sigmas = list(STAGE_2_DISTILLED_SIGMA_VALUES[:-1])[:num_inference_steps] + [0.0]
+            lf, lh, lw = latent_grid(num_frames, height, width)
+            als = AudioLatentShape.from_video_pixel_shape(
+                VideoPixelShape(batch=1, frames=num_frames, height=height, width=width, fps=self.fps)
+            )
+            tracing_module.set_kernel_prewarm_capturing(True)
+            with program_compile_only(True):
+                for family in families:
+                    self._emit(SectionStart(f"warm_kernels:s1:{family}"))
+                    self._denoise_no_guidance(
+                        v_p, a_p, num_frames=num_frames, height=height // 2, width=width // 2,
+                        sigma_values=s1_sigmas, seed=0, image_conds=conds(family, height // 2, width // 2),
+                    )
+                self._emit(SectionStart("warm_kernels:upsample"))
+                self._warmup_upsample(num_frames, height, width)
+                for family in families:
+                    self._emit(SectionStart(f"warm_kernels:s2:{family}"))
+                    self._denoise_no_guidance(
+                        v_p, a_p, num_frames=num_frames, height=height, width=width, sigma_values=s2_sigmas,
+                        seed=0, initial_video_latent=torch.zeros(1, lf * lh * lw, self.in_channels),
+                        initial_audio_latent=torch.zeros(1, als.frames, self.in_channels),
+                        image_conds=conds(family, height, width),
+                    )
+                self._emit(SectionStart("warm_kernels:decode"))
+                self._warmup_decode(num_frames, height, width)
+        finally:
+            tracing_module.set_kernel_prewarm_capturing(prewarm_was)
+            for module in scratch:
+                release_traced_functions(module)
+                if module.is_loaded():
+                    module.deallocate_weights()
+            stats = snapshot.restore()
+            for a, v in saved.items():
+                setattr(self, a, v)
+            del scratch
+            gc.collect()
+            stats["dram_delta"] = _dram_allocated(self.mesh_device) - dram0
+            stats["seconds"] = round(time.monotonic() - t0, 2)
+            logger.info(f"warm_kernels {num_frames}x{height}x{width}: {stats}")
+        return {"shape": shape, **stats}
 
     @takes_on_event
     @cap_torch_threads_to_half_the_cpus()
