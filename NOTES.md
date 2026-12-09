@@ -82,10 +82,55 @@ picture is no longer the scene: export alone reads the same there, e.g. 8 s seed
   Cr 0.4408 -> 0.4413, RGB 1.1068 -> 1.1077; leaves Y 0.5711 -> 0.5711, Cb 0.3201 -> 0.3205, Cr 0.3177 -> 0.3181,
   RGB 0.9308 -> 0.9310. After export: sign RGB 1.1310 -> 1.1282, leaves RGB 0.9458 -> 0.9428.
 
-## Next step (as of 22:50 EST)
+## Step 4, the last rows (all nine pairs in; rows/<name>.json, luma stats in each)
 
-1. `ttp detach --check $TTP_RUN_DIR/replay1572b.rc` (rerun of the three 10 s pairs and 15 s seed 44 with luma stats).
-2. Look at every four-way sheet and crop for pattern or banding (rule (f)); then `ttp note "FIRST: ..."`.
-3. All six hold: `ttp checks --target origin/ltx-rt`, the ponytail lane on `git diff 5c9369c8e26e..828ec9e4c52e`,
-   re-fetch origin/ltx-rt, land branch, cherry-pick 828ec9e4c52e, `ttp push --detach`, `ttp note "landed: ..."`.
-4. One note to sulphur (step 6), then result.json.
+15 s 1344x768 seed 44 (frames 0, 8, 24, 120, 361): export alone 1.0000 1.0017 0.9972 1.0078 1.0394; old trim
+1.0000 1.0008 0.9935 1.0030 1.0814; new trim 1.0000 1.0007 0.9935 1.0030 1.0814; old + export 1.0000 0.9837 0.9808
+0.9977 1.0407; new + export 1.0000 1.0011 0.9982 1.0040 1.0338.
+
+Luma after the server's export, new + export against old + export: not byte-equal. At most 1 grey level (2 on 10 s
+seed 43), mean |difference| 0.002-0.003 on the 10 s clips, 0.012-0.044 on 15 s, 0.021-0.061 on 8 s. Cause: the
+export's `ok` mask in `_hold_bands` reads Y, Cb and Cr together, so the corrected chroma changes which pixels set
+its luma band offsets. The trim's own Y plane is byte-equal old against new on all nine clips.
+
+## Review and the test fix
+
+Ponytail lane (opus subagent) on 5c9369c8e26e..828ec9e4c52e: "Ship", one note: the test could pass if the trim did
+not run. Fixed in fe7fa82d5d38 (asserts frame 8's chroma changed). Rerun: base order `1 failed in 3.02s`,
+`AssertionError: (0, 0)`; with the change `2 passed in 4.75s` (it and the picture-ref test).
+
+## The look (rule f), all 45 pictures
+
+Mine: 10 s seed 44 sign f8, leaves f24, the seed 44 sheet, and 8 s seed 44 corner f8. A subagent: the other 42.
+- RGB panels: old and new look the same in all 36 crops, before and after export. No grid, stripes, banding or
+  blotches in a new panel that the old lacks.
+- new - old map (x100): +-1 code. Speckle on textured content; on flat areas (the 8 s clips' green panel and wall) a
+  regular lattice of the 4x4 tile, as two ordered dithers differ by construction. Nothing larger than the tile;
+  blank where the chroma is neutral (white letters, label card, black device).
+- new+exp - old+exp map: a broad offset with picture structure, the export's band offsets (below).
+- One crop differs in the stretched Cb view (x8): `crops-ex4s-8-768x768-s44-corner-f8.png`, new + export shows the
+  letters "eenf" one Cb code lighter than the field; old + export does not. `outline1572.py` (probe, first 24
+  frames, colours at frame 8 equal the rows) shows why: with the old dither the export adds +1 Cb code to 95 % of
+  the frame (the 3 % loss); with the new it adds 0 to field and edge pixels and +1 to 60 % of the bright ones in
+  that window (its band offset at luma 210 is -0.475 against -0.28 at 110 and 160; export alone has the same kind
+  of step, -0.70 at luma 64). It is the export's own per-band rounding, one code, not seen in the RGB crop at 2x.
+  Picture: `outline-ex4s-8-768x768-s44-corner-f8.png` (per arm off, old, new: Cb view after export, export's change).
+- Export band offsets at frame 8 (Cb): old + export sits 0.4-0.5 below export alone in every band (10 s seed 44:
+  -0.81 -0.74 -0.77 -0.91 -0.94 against -0.56 -0.37 -0.30 -0.57 -0.47); new + export is back at export alone's
+  (-0.37 -0.35 -0.35 -0.70 -0.47).
+- Sheets: new + export's difference-to-picture panels are more neutral than old + export's at frames 8 and 24 on
+  all nine; late frames of 15 s and 8 s clips cannot be judged against the picture (the camera moves).
+
+## Pass rule, judged (22:35 EST)
+
+(a) holds: 10 s frames 8/24 0.997/0.989, 0.994/0.993, 0.993/0.992; 15 s frame 8 1.004, 0.989, 1.001; 8 s frame 8
+1.003, 1.001, 0.997. (b) holds: at most 0.00015 over all frames of all nine clips. (c) holds for the trim's Y plane
+(byte-equal); the export's luma moves as above. (d) holds. (e) holds: sign RGB 1.1068 -> 1.1077, leaves RGB
+0.9308 -> 0.9310 (limit +0.02). (f) holds for the dither; the export's one-code letter step is reported.
+
+## Next step (as of 22:35 EST)
+
+1. `git fetch origin ltx-rt`; land branch from the tip, cherry-pick 828ec9e4c52e and fe7fa82d5d38 squashed into one
+   commit; rerun the two tests; `$TTP_RUN_DIR/ponytail.json` on that head; `ttp checks --target origin/ltx-rt`;
+   `ttp push --detach`; `ttp note "landed: <sha> ..."`.
+2. One note to sulphur (questions first), then result.json.
