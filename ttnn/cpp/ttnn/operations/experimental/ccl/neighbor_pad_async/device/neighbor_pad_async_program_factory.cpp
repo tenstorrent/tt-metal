@@ -13,15 +13,15 @@
 #include "ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
 #include "ttnn/operations/ccl/common/host/command_backend_runtime_args_overrider.hpp"
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <algorithm>
 #include <optional>
 #include <ranges>
@@ -412,8 +412,6 @@ ProgramDescriptor build_program_descriptor_at(
     CoreRangeSet w_fabric_core_range;
     bool is_first_w_device = true;
     bool is_last_w_device = true;
-    uint32_t w_forward_device_offset = 0;
-    uint32_t w_backward_device_offset = 0;
     std::optional<MeshCoordinate> w_forward_coord;
     std::optional<MeshCoordinate> w_backward_coord;
     uint32_t w_rows_per_link = 0;
@@ -437,25 +435,12 @@ ProgramDescriptor build_program_descriptor_at(
 
         is_first_w_device = !w_backward_coord.has_value();
         is_last_w_device = !w_forward_coord.has_value();
-        // W neighbors are physically adjacent (same row, adjacent columns) = 1 physical hop.
-        // The fabric chain chip_id difference can be much larger (e.g., 4 on a 4x8 mesh),
-        // but the EDM routing uses physical hops along the selected direction, NOT chain hops.
-        // Using the chain distance would cause packets to overshoot the target.
-        if (w_forward_coord.has_value()) {
-            w_forward_device_offset = 1;
-        }
-        if (w_backward_coord.has_value()) {
-            w_backward_device_offset = 1;
-        }
 
         log_trace(
             tt::LogOp,
-            "NeighborPad W-fabric: mesh_coord=({},{}), "
-            "w_fwd_offset={}, w_bwd_offset={}, is_first_w={}, is_last_w={}",
+            "NeighborPad W-fabric: mesh_coord=({},{}), is_first_w={}, is_last_w={}",
             mesh_coordinate[0],
             mesh_coordinate[1],
-            w_forward_device_offset,
-            w_backward_device_offset,
             is_first_w_device,
             is_last_w_device);
 
@@ -482,8 +467,8 @@ ProgramDescriptor build_program_descriptor_at(
         // the completion semaphore. DRAM write ordering is guaranteed by synchronize_device()
         // before the next op dispatch.
         w_t_total = outer_dim_size + t_front_pad;
-        w_rows_per_link = w_t_total / pad2_num_links;   // reused as t_per_link
-        w_extra_rows = w_t_total % pad2_num_links;       // reused as t_extra
+        w_rows_per_link = w_t_total / pad2_num_links;  // reused as t_per_link
+        w_extra_rows = w_t_total % pad2_num_links;     // reused as t_extra
     }
 
     // Compute H fabric unicast route configuration (for compile-time args)
@@ -603,7 +588,7 @@ ProgramDescriptor build_program_descriptor_at(
             std::vector<uint32_t> writer_rt_args = {
                 (operation_attributes.dim > 0)
                     ? writer_link_offset_start_id * output_halo_dim_size + t_front_pad_stick_offset
-                    : outer_dim_size - 1,  // outer_dim_offset_start_id
+                    : outer_dim_size - 1,                                             // outer_dim_offset_start_id
                 h_writer_stick_start,                                                 // stick_start_id
                 input_halo_dim_size,                                                  // input_halo_dim_size
                 output_halo_dim_size,                                                 // output_halo_dim_size
@@ -649,7 +634,7 @@ ProgramDescriptor build_program_descriptor_at(
                     const auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
                     const auto dst_fabric_node_id = mesh_device->get_fabric_node_id(backward_coord.value());
                     tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
-                        src_fabric_node_id, dst_fabric_node_id, link, desc, core, writer_rt_args);
+                        *mesh_device, src_fabric_node_id, dst_fabric_node_id, link, desc, core, writer_rt_args);
                 }
             } else {
                 writer_rt_args.push_back(forward_coord.has_value());
@@ -658,7 +643,7 @@ ProgramDescriptor build_program_descriptor_at(
                     const auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
                     const auto dst_fabric_node_id = mesh_device->get_fabric_node_id(forward_coord.value());
                     tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
-                        src_fabric_node_id, dst_fabric_node_id, link, desc, core, writer_rt_args);
+                        *mesh_device, src_fabric_node_id, dst_fabric_node_id, link, desc, core, writer_rt_args);
                 }
                 writer_rt_args.push_back(false);
             }
@@ -824,6 +809,9 @@ ProgramDescriptor build_program_descriptor_at(
             w_num_targets_forward,
             w_num_targets_backward,
             mesh_device);
+        auto [w_unicast_forward_args, w_unicast_backward_args] =
+            ::ttnn::ccl::get_forward_backward_line_unicast_configuration(
+                mesh_coordinate, w_forward_coord, w_backward_coord, mesh_device);
 
         // Create consolidated W fabric reader kernel (uniform compile args across all W cores)
         std::vector<uint32_t> w_reader_compile_args = {
@@ -928,18 +916,18 @@ ProgramDescriptor build_program_descriptor_at(
                 // outer_dim_offset_start_id is unused for W writer two-pass path but kept for
                 // arg index compatibility with the H writer path in the same kernel binary.
                 std::vector<uint32_t> w_writer_rt_args = {
-                    0,                              // outer_dim_offset_start_id (unused by W two-pass)
-                    0,                              // stick_start_id
-                    input_halo_dim_size,            // input_halo_dim_size (unused by W writer)
-                    output_num_sticks_per_halo_dim, // output_halo_dim_size = W'
+                    0,                                 // outer_dim_offset_start_id (unused by W two-pass)
+                    0,                                 // stick_start_id
+                    input_halo_dim_size,               // input_halo_dim_size (unused by W writer)
+                    output_num_sticks_per_halo_dim,    // output_halo_dim_size = W'
                     w_t_count * output_halo_dim_size,  // outer_dim_size (unused by W two-pass, kept for compat)
                     w_direction ? operation_attributes.pad2_right : operation_attributes.pad2_left,  // padding
-                    operation_attributes.pad2_left,  // padding_left
-                    1,                               // num_sticks_to_read
-                    1,                               // num_sticks_per_halo_dim
-                    w_virtual_core.x,                // neighbor_sem_noc0_x
-                    w_virtual_core.y,                // neighbor_sem_noc0_y
-                    true,                            // use_barrier_semaphore (W-axis startup barrier)
+                    operation_attributes.pad2_left,                                                  // padding_left
+                    1,                 // num_sticks_to_read
+                    1,                 // num_sticks_per_halo_dim
+                    w_virtual_core.x,  // neighbor_sem_noc0_x
+                    w_virtual_core.y,  // neighbor_sem_noc0_y
+                    true,              // use_barrier_semaphore (W-axis startup barrier)
                     w_fabric_virtual_cores[(w_link * 2) + (1 - w_direction)].x,   // barrier_sem_noc0_x (opp dir)
                     w_fabric_virtual_cores[(w_link * 2) + (1 - w_direction)].y};  // barrier_sem_noc0_y
                 // No Phase 2 signal targets (W writers don't signal further)
@@ -952,10 +940,9 @@ ProgramDescriptor build_program_descriptor_at(
                 w_writer_rt_args.push_back(w_direction ? is_last_w_device : is_first_w_device);  // is_first_chip
                 w_writer_rt_args.push_back(w_direction ? is_first_w_device : is_last_w_device);  // is_last_chip
                 w_writer_rt_args.push_back(w_direction);                                         // direction
-                // W fabric unicast route args: manually constructed with actual hop distances
-                uint32_t w_device_offset = w_direction ? w_backward_device_offset : w_forward_device_offset;
-                w_writer_rt_args.push_back(0);                // dst_mesh_id (unused for 1D)
-                w_writer_rt_args.push_back(w_device_offset);  // distance_in_hops
+                // W unicast route args: 1 hop to the W neighbour on 1D, its fabric node on 2D
+                const auto& w_unicast_args = w_direction ? w_unicast_backward_args : w_unicast_forward_args;
+                w_writer_rt_args.insert(w_writer_rt_args.end(), w_unicast_args.begin(), w_unicast_args.end());
                 // W barrier multicast route info (6 args)
                 const auto& w_mcast_args = w_direction ? w_mcast_backward_args : w_mcast_forward_args;
                 w_writer_rt_args.insert(w_writer_rt_args.end(), w_mcast_args.begin(), w_mcast_args.end());
@@ -967,7 +954,13 @@ ProgramDescriptor build_program_descriptor_at(
                         const auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
                         const auto dst_fabric_node_id = mesh_device->get_fabric_node_id(w_backward_coord.value());
                         tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
-                            src_fabric_node_id, dst_fabric_node_id, w_link, desc, w_core, w_writer_rt_args);
+                            *mesh_device,
+                            src_fabric_node_id,
+                            dst_fabric_node_id,
+                            w_link,
+                            desc,
+                            w_core,
+                            w_writer_rt_args);
                     }
                 } else {
                     w_writer_rt_args.push_back(w_forward_coord.has_value());
@@ -975,17 +968,23 @@ ProgramDescriptor build_program_descriptor_at(
                         const auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
                         const auto dst_fabric_node_id = mesh_device->get_fabric_node_id(w_forward_coord.value());
                         tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
-                            src_fabric_node_id, dst_fabric_node_id, w_link, desc, w_core, w_writer_rt_args);
+                            *mesh_device,
+                            src_fabric_node_id,
+                            dst_fabric_node_id,
+                            w_link,
+                            desc,
+                            w_core,
+                            w_writer_rt_args);
                     }
                     w_writer_rt_args.push_back(false);
                 }
                 // W writer two-pass args (appended after fabric connection args, read by kernel)
-                w_writer_rt_args.push_back(w_t_start);                          // w2_t_start
-                w_writer_rt_args.push_back(w_t_count);                          // w2_t_count
-                w_writer_rt_args.push_back(operation_attributes.padding_left);  // w2_h_pad_top
-                w_writer_rt_args.push_back(input_halo_dim_size);                // w2_h_in
-                w_writer_rt_args.push_back(operation_attributes.padding_right); // w2_h_pad_bot
-                w_writer_rt_args.push_back(output_halo_dim_size);               // w2_h_out
+                w_writer_rt_args.push_back(w_t_start);                           // w2_t_start
+                w_writer_rt_args.push_back(w_t_count);                           // w2_t_count
+                w_writer_rt_args.push_back(operation_attributes.padding_left);   // w2_h_pad_top
+                w_writer_rt_args.push_back(input_halo_dim_size);                 // w2_h_in
+                w_writer_rt_args.push_back(operation_attributes.padding_right);  // w2_h_pad_bot
+                w_writer_rt_args.push_back(output_halo_dim_size);                // w2_h_out
                 emplace_u32_runtime_args(w_writer_kernel, w_core, w_writer_rt_args);
             }
         }

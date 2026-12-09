@@ -29,23 +29,25 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include <tt-metalium/tensor/mesh_tensor.hpp>
-#include <tt-metalium/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/tensor/spec/layout/tensor_layout.hpp>
-#include <tt-metalium/tensor/spec/layout/page_config.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 #include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/utils/math.hpp>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/host_buffer.hpp>
-#include <tt-metalium/memory_pin.hpp>
-#include <tt-metalium/distributed_host_buffer.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/tensor/host_tensor.hpp>
-#include <tt-metalium/tensor/tensor_apis.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
+#include <tt-metalium/memory/utils/memory_pin.hpp>
+#include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
+#include <tt-metalium/vocabulary/node_coord.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 #include <tt-metalium/experimental/core_subset_write/tensor.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
@@ -53,6 +55,7 @@
 
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "tt_metal/tt_metal/common/device_fixture.hpp"
+#include "common_tensor_test_utils.hpp"
 
 #include "tt_metal/distributed/pinned_memory_cache.hpp"
 #include "impl/context/metal_context.hpp"
@@ -62,7 +65,9 @@ namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
 using ::testing::Eq;
+using ::testing::HasSubstr;
 using ::testing::Pointwise;
+using ::testing::ThrowsMessage;
 
 // Type trait tests verifying MeshTensor's semantic constraints
 
@@ -86,6 +91,8 @@ TEST(MeshTensorTypeTraitsTest, IsNothrowMoveAssignable) { EXPECT_TRUE(std::is_no
 
 // Device-based tests using GenericMeshDeviceFixture
 using MeshTensorDeviceTest = GenericMeshDeviceFixture;
+// The padding tests write a single-device host tensor, so they run on one device.
+using MeshTensor1x1DeviceTest = MeshDevice1x1Fixture;
 
 auto create_mesh_buffer(
     distributed::MeshDevice& mesh_device, const TensorSpec& spec, float buffer_size_multiplier = 1.0f) {
@@ -105,6 +112,108 @@ auto create_mesh_buffer(
     distributed::ReplicatedBufferConfig buffer_config{.size = buffer_size};
 
     return distributed::MeshBuffer::create(buffer_config, local_config, &mesh_device);
+}
+
+// The buffer must match the spec's memory type and hold its pages, not only be large enough.
+TEST_F(MeshTensorDeviceTest, ConstructionRejectsMismatchedBuffer) {
+    auto memory_config = MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+    auto row_major_spec =
+        TensorSpec(Shape{32, 32}, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), memory_config));
+
+    // A DRAM buffer for an L1 tensor.
+    auto l1_spec = TensorSpec(
+        Shape{32, 32},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::ROW_MAJOR),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1}));
+    EXPECT_ANY_THROW(MeshTensor::from_buffer(std::move(*create_mesh_buffer(*mesh_device_, row_major_spec)), l1_spec));
+
+    // A buffer of 64-byte rows for a tensor of 2048-byte tiles, though both hold 2048 bytes.
+    auto tile_spec =
+        TensorSpec(Shape{32, 32}, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), memory_config));
+    EXPECT_ANY_THROW(MeshTensor::from_buffer(std::move(*create_mesh_buffer(*mesh_device_, row_major_spec)), tile_spec));
+}
+
+// A ROW_MAJOR shard wider than the tensor pads the device tensor; the write pads the host data to match.
+TEST_F(MeshTensor1x1DeviceTest, WriteTensorPadsToMemoryConfig) {
+    const Shape shape{64, 10};
+    std::vector<uint32_t> data(shape.volume());
+    std::iota(data.begin(), data.end(), 1);
+    auto host_tensor = HostTensor::from_vector(
+        data, TensorSpec(shape, TensorLayout(DataType::UINT32, Layout::ROW_MAJOR, MemoryConfig{})));
+
+    const MemoryConfig memory_config{
+        TensorMemoryLayout::HEIGHT_SHARDED,
+        BufferType::L1,
+        ShardSpec{NodeRangeSet(NodeRange{NodeCoord{0, 0}, NodeCoord{1, 0}}), {32, 16}, ShardOrientation::ROW_MAJOR}};
+    auto& cq = mesh_device_->mesh_command_queue();
+    MeshTensor device_tensor = cq.enqueue_write_tensor(host_tensor, memory_config);
+    ASSERT_EQ(device_tensor.padded_shape(), Shape({64, 16}));
+
+    EXPECT_EQ(cq.enqueue_read_tensor(device_tensor).to_vector<uint32_t>(), data);
+}
+
+// Replicating a 1x1 host tensor onto a larger mesh takes the non-uniform write, which pads the host data too.
+TEST_F(MeshTensorDeviceTest, NonUniformWriteTensorPadsToMemoryConfig) {
+    if (mesh_device_->num_devices() < 2) {
+        GTEST_SKIP() << "Needs a mesh larger than the 1x1 host tensor";
+    }
+    const Shape shape{64, 10};
+    std::vector<uint32_t> data(shape.volume());
+    std::iota(data.begin(), data.end(), 1);
+    auto host_tensor = HostTensor::from_vector(
+        data, TensorSpec(shape, TensorLayout(DataType::UINT32, Layout::ROW_MAJOR, MemoryConfig{})));
+
+    const MemoryConfig memory_config{
+        TensorMemoryLayout::HEIGHT_SHARDED,
+        BufferType::L1,
+        ShardSpec{NodeRangeSet(NodeRange{NodeCoord{0, 0}, NodeCoord{1, 0}}), {32, 16}, ShardOrientation::ROW_MAJOR}};
+    auto& cq = mesh_device_->mesh_command_queue();
+    auto [device_tensor, coords] =
+        non_uniform_data_movement::enqueue_write_tensor(cq, host_tensor, *mesh_device_, memory_config);
+    ASSERT_EQ(device_tensor.padded_shape(), Shape({64, 16}));
+    ASSERT_EQ(coords.size(), mesh_device_->num_devices());
+
+    const auto read = cq.enqueue_read_tensor(device_tensor);
+    ASSERT_EQ(read.buffer().shard_coords().size(), mesh_device_->num_devices());
+    for (const auto& coord : read.buffer().shard_coords()) {
+        const auto shard = read.buffer().get_shard(coord);
+        ASSERT_TRUE(shard.has_value());
+        const auto rows = shard->view_as<uint32_t>();
+        for (uint32_t row = 0; row < shape[0]; row++) {
+            for (uint32_t col = 0; col < shape[1]; col++) {
+                ASSERT_EQ(rows[(row * 16) + col], data[(row * shape[1]) + col]) << "row " << row << ", column " << col;
+            }
+        }
+    }
+}
+
+// Writing a host tensor with other padding is rejected by every write path: the device buffer is laid out for the
+// device tensor's padding.
+TEST_F(MeshTensor1x1DeviceTest, WriteTensorRejectsDifferentPadding) {
+    const Shape shape{30, 30};
+    const auto device_spec = TensorSpec(
+        shape,
+        experimental::tensor_layout_with_custom_alignment(
+            DataType::UINT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}, Alignment({32, 32})));
+    auto device_tensor = MeshTensor::allocate_on_device(*mesh_device_, device_spec);
+
+    const auto host_spec = TensorSpec(shape, TensorLayout(DataType::UINT32, Layout::ROW_MAJOR, MemoryConfig{}));
+    ASSERT_NE(host_spec.padded_shape(), device_spec.padded_shape());
+    auto host_tensor = HostTensor::from_vector(std::vector<uint32_t>(shape.volume(), 0), host_spec);
+
+    auto& cq = mesh_device_->mesh_command_queue();
+    const auto rejects_padding = ThrowsMessage<std::exception>(HasSubstr("Host tensor has padded shape"));
+    EXPECT_THAT([&] { cq.enqueue_write_tensor(host_tensor, device_tensor); }, rejects_padding);
+    EXPECT_THAT(
+        [&] { non_uniform_data_movement::enqueue_write_tensor(cq, host_tensor, device_tensor); }, rejects_padding);
+    EXPECT_THAT(
+        [&] {
+            experimental::core_subset_write::enqueue_write_tensor(
+                cq, host_tensor, device_tensor, NodeRangeSet(NodeRange{NodeCoord{0, 0}, NodeCoord{0, 0}}));
+        },
+        rejects_padding);
 }
 
 TEST_F(MeshTensorDeviceTest, ConstructionWithMeshBuffer) {
@@ -147,6 +256,45 @@ TEST_F(MeshDeviceSingleCardFixture, AllocateFp8E4m3OnDevice) {
         EXPECT_ANY_THROW({ [[maybe_unused]] auto tensor = MeshTensor::allocate_on_device(mesh_device, spec); });
     }
 }
+
+// MX tensors can only be placed on Quasar. There the packed tiles (block scales included) must survive a
+// host -> device -> host round trip byte for byte; on any other arch allocation is rejected.
+class MeshTensorMxDeviceTest : public MeshDeviceSingleCardFixture, public ::testing::WithParamInterface<DataType> {};
+
+TEST_P(MeshTensorMxDeviceTest, RoundTripOnQuasarRejectedElsewhere) {
+    auto& mesh_device = *devices_[0];
+    const DataType dtype = GetParam();
+    // 2x2 tiles, so the round trip covers several pages.
+    const Shape shape{64, 64};
+    auto spec = TensorSpec(
+        shape,
+        TensorLayout(dtype, PageConfig(Layout::TILE), MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+
+    if (mesh_device.arch() != tt::ARCH::QUASAR) {
+        EXPECT_ANY_THROW({ [[maybe_unused]] auto tensor = MeshTensor::allocate_on_device(mesh_device, spec); });
+        return;
+    }
+
+    std::vector<float> data(shape.volume());
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<float>(i % 61) - 30.0f;
+    }
+    auto host_tensor = HostTensor::from_vector(data, spec);
+
+    auto& cq = mesh_device.mesh_command_queue();
+    MeshTensor device_tensor = cq.enqueue_write_tensor(host_tensor);
+    EXPECT_EQ(device_tensor.dtype(), dtype);
+    HostTensor result = cq.enqueue_read_tensor(device_tensor);
+
+    EXPECT_EQ(result.tensor_spec(), host_tensor.tensor_spec());
+    EXPECT_THAT(host_buffer::get_as<uint32_t>(result), Pointwise(Eq(), host_buffer::get_as<uint32_t>(host_tensor)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MeshTensorMxDevice,
+    MeshTensorMxDeviceTest,
+    ::testing::ValuesIn(::test_utils::kMxDataTypes),
+    ::test_utils::dtype_param_name);
 
 TEST_F(MeshTensorDeviceTest, MoveConstructionTransfersOwnership) {
     auto page_config = PageConfig(Layout::ROW_MAJOR);

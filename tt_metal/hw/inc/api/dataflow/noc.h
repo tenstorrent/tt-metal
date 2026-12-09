@@ -33,6 +33,11 @@ struct noc_traits_t<UnicastEndpoint>;
 template <>
 struct noc_traits_t<MulticastEndpoint>;
 
+// The arguments Noc's multicast APIs take for a destination of type T, such as a DataflowBuffer's node rectangle and
+// byte offset.
+template <typename T>
+using noc_dst_args_mcast_t = typename noc_traits_t<T>::dst_args_mcast_type;
+
 // May T be a local-L1 endpoint of noc.async_write_zeros?
 template <typename T>
 inline constexpr bool noc_zero_l1_endpoint_v = false;
@@ -45,6 +50,7 @@ inline constexpr bool is_scratchpad_v = false;
 // internal/tensor/generated_noc_addr.h), the transfer calls below are forced inline, so the sequencer's hit path ends
 // up in the kernel's transfer loop. Left to the compiler, the inline budget ran out somewhere along Noc call -> traits
 // -> sequencer, and the call that remained cost 20-45 cycles per transfer. Elsewhere the compiler decides, as before.
+// See tenstorrent/tt-metal#67149.
 #if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM) && defined(NOC_ATT_ENABLED) && !defined(TT_METAL_TTSIM) && \
     !defined(TT_TA_ADDRGEN_DISABLE)
 #define NOC_TRANSFER_INLINE FORCE_INLINE
@@ -58,6 +64,12 @@ inline constexpr bool noc_addrgen_push_v = false;
 template <typename T>
 inline constexpr bool noc_addrgen_push_v<T, std::void_t<decltype(noc_traits_t<T>::may_push)>> =
     noc_traits_t<T>::may_push;
+
+// True when T reports the nodes a multicast into it must stay within, multicast_node_set, for Watcher to check.
+template <typename T, typename = void>
+inline constexpr bool noc_multicast_node_set_v = false;
+template <typename T>
+inline constexpr bool noc_multicast_node_set_v<T, std::void_t<decltype(&noc_traits_t<T>::multicast_node_set)>> = true;
 
 /**
  * @brief Compile-time bit-flags that control optional NoC transaction behaviours.
@@ -122,8 +134,6 @@ private:
     using src_args_t = typename noc_traits_t<T>::src_args_type;
     template <typename T>
     using dst_args_t = typename noc_traits_t<T>::dst_args_type;
-    template <typename T>
-    using dst_args_mcast_t = typename noc_traits_t<T>::dst_args_mcast_type;
 
     template <AddressType address_type>
     using addr_underlying_t = std::conditional_t<address_type == AddressType::LOCAL_L1, uintptr_t, uint64_t>;
@@ -198,7 +208,7 @@ private:
     }
 
     template <AddressType address_type, typename Dst>
-    auto get_dst_ptr_mcast(const Dst& dst, const dst_args_mcast_t<Dst>& dst_args) const {
+    auto get_dst_ptr_mcast(const Dst& dst, const noc_dst_args_mcast_t<Dst>& dst_args) const {
         tt_buf_rw::note_if_bound<tt_buf_rw::kWrite, Dst>();
         return addr_underlying_t<address_type>{
             noc_traits_t<Dst>::template dst_addr_mcast<address_type>(dst, *this, dst_args)};
@@ -496,7 +506,7 @@ public:
         uint32_t size_bytes,
         uint32_t num_dsts,
         const src_args_t<Src>& src_args,
-        const dst_args_mcast_t<Dst>& dst_args,
+        const noc_dst_args_mcast_t<Dst>& dst_args,
         bool linked = false) const {
         static_assert(!has_flag(opts, NocOptions::TXN_ID), "Mcasts with transaction id are not supported yet");
         static_assert(
@@ -506,6 +516,19 @@ public:
         NOC_ASSERT_NOT_ZERO_MODE();  // no NoC write between async_write_zeros and write_zeros_l1_barrier
         auto src_addr = get_src_ptr<AddressType::LOCAL_L1>(src, src_args);
         auto dst_noc_addr = get_dst_ptr_mcast<AddressType::NOC>(dst, dst_args);
+        if constexpr (noc_multicast_node_set_v<Dst>) {
+            DEBUG_SANITIZE_NOC_MULTICAST_RECT_IN_NODE_SET(
+                noc_id_,
+                dst_noc_addr,
+                src_addr,
+                size_bytes,
+                dst_args.noc_x_start,
+                dst_args.noc_y_start,
+                dst_args.noc_x_end,
+                dst_args.noc_y_end,
+                noc_traits_t<Dst>::multicast_node_set(dst),
+                has_flag(opts, NocOptions::MCAST_INCL_SRC));
+        }
         if constexpr (has_flag(opts, NocOptions::MCAST_INCL_SRC)) {
             noc_async_write_multicast_loopback_src_impl(src_addr, dst_noc_addr, size_bytes, num_dsts, linked, noc_id_);
         } else {
@@ -798,6 +821,7 @@ public:
      *   - CircularBuffer / DataflowBuffer : get_write_ptr()
      *   - Scratchpad / LocalTensorAccessor / CoreLocalMem : the start of the local region
      * @p args.offset_bytes is in bytes, including for the typed handles (whose operator[] is not).
+     * A @p size_bytes of 0 issues nothing.
      *
      * @note The destination bytes are UNDEFINED until write_zeros_l1_barrier() returns: do not read
      *       or write the window before the barrier.

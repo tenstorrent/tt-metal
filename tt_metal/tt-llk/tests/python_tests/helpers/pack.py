@@ -1,17 +1,20 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-import struct
-
 import ml_dtypes
 import numpy as np
 import torch
 
+from .bfp_format_utils import _bf16_sign_exp_mantissa, _bfp8_mantissas_per_block
 from .format_config import (
+    E8M0_BIAS,
+    E8M0_INF_CODE,
+    E8M0_NAN_CODE,
     FOUR_BIT_INTEGER_RANGE,
     MX_FORMAT_BLOCK_SIZE,
     MX_FORMAT_MAX_NORMAL,
     DataFormat,
+    e8m0_scale_factors,
     l1_align,
 )
 from .tile_constants import (
@@ -23,6 +26,19 @@ from .tile_constants import (
     SRCS_SLICE_ELEMENT_COUNT,
     SRCS_SLICE_ROW_DIM,
 )
+
+
+def _int_to_sign_magnitude(array, unsigned):
+    """An already-narrow signed array as sign-magnitude bytes.
+
+    The most negative value has no encoding and clips to ``min + 1``. Same
+    bytes as clipping in a wider type and casting, minus the cast.
+    """
+    clipped = np.maximum(array, array.dtype.type(np.iinfo(array.dtype).min + 1))
+    sign_bit = unsigned(1 << (array.dtype.itemsize * 8 - 1))
+    return (
+        (clipped.view(unsigned) & sign_bit) | np.abs(clipped).view(unsigned)
+    ).tobytes()
 
 
 def pack_bfp16(torch_tensor):
@@ -65,6 +81,8 @@ def pack_int16(torch_tensor, twos_complement=False):
     # Sign-magnitude INT16 cannot represent -32768, so clip to [min+1, max]
     iinfo = torch.iinfo(torch.int16)
     array = torch_tensor.cpu().numpy()
+    if array.dtype == np.int16:
+        return _int_to_sign_magnitude(array, np.uint16)
     clipped = np.clip(array, iinfo.min + 1, iinfo.max).astype(np.int16)
     sign = clipped.view(np.uint16) & 0x8000
     magnitude = np.abs(clipped).astype(np.uint16)
@@ -88,6 +106,8 @@ def pack_int8(torch_tensor, twos_complement=False):
     # Sign-magnitude INT8 cannot represent -128, so clip to [min+1, max]
     iinfo = torch.iinfo(torch.int8)
     array = torch_tensor.cpu().numpy()
+    if array.dtype == np.int8:
+        return _int_to_sign_magnitude(array, np.uint8)
     clipped = np.clip(array, iinfo.min + 1, iinfo.max).astype(np.int8)
     sign = clipped.view(np.uint8) & 0x80
     magnitude = np.abs(clipped).astype(np.uint8)
@@ -137,6 +157,9 @@ def pack_uint4(torch_tensor, num_faces=None, face_r_dim=None):
 # BFP (Block Floating-Point) Format Helpers
 # ============================================================================
 
+FP32_QUIET_NAN_BIT = 1 << 22
+BFP8_MAGNITUDE_BITS = 7
+
 
 def _bfp_prepare_blocks(tensor, block_size, num_faces, face_r_dim):
     """Flatten, validate, and trim the input tensor for BFP packing.
@@ -159,74 +182,58 @@ def _bfp_prepare_blocks(tensor, block_size, num_faces, face_r_dim):
     return flattened_tensor[:elements_to_pack]
 
 
-def _bfp_collect_blocks(flattened_tensor, block_size, float_to_block_fn):
-    """Iterate over BFP blocks, collecting shared exponents and mantissas.
+def _bfp_collect_blocks(flattened_tensor, block_size, magnitude_bits):
+    """Quantize BFP blocks in a batch, collecting shared exponents and mantissas.
 
     Args:
         flattened_tensor: Pre-processed tensor (output of _bfp_prepare_blocks).
         block_size: Elements per block (16 for all current BFP formats).
-        float_to_block_fn: Callable(block) -> (shared_exponent, mantissas).
+        magnitude_bits: Magnitude width (7 for BFP8, 3 for BFP4, 1 for BFP2).
 
     Returns:
         (exponents, all_mantissas) where exponents is padded to at least MIN_BFP_EXPONENTS.
     """
     num_blocks = len(flattened_tensor) // block_size
-    exponents = []
-    all_mantissas = []
-    for i in range(num_blocks):
-        block = flattened_tensor[i * block_size : (i + 1) * block_size]
-        shared_exponent, bfp_mantissas = float_to_block_fn(block)
-        exponents.append(shared_exponent)
-        all_mantissas.extend(bfp_mantissas)
+    if num_blocks == 0:
+        return [0] * MIN_BFP_EXPONENTS, []
+
+    values = (
+        flattened_tensor[: num_blocks * block_size]
+        .detach()
+        .to(device="cpu", dtype=torch.float32)
+        .contiguous()
+    )
+    # Quiet signaling NaNs as the former scalar float conversion did.
+    bits = values.view(torch.int32)
+    values = torch.where(torch.isnan(values), bits | FP32_QUIET_NAN_BIT, bits).view(
+        torch.float32
+    )
+    signs, exps, mants = _bf16_sign_exp_mantissa(values)
+    # Round with the shared BFP8 guard-bit rule before narrowing to BFP4/BFP2.
+    shared_exps, bfp8_mants = _bfp8_mantissas_per_block(
+        mants.reshape(num_blocks, block_size), exps.reshape(num_blocks, block_size)
+    )
+    magnitudes = bfp8_mants >> (BFP8_MAGNITUDE_BITS - magnitude_bits)
+    # Drop the sign of zero magnitudes: a sign-only datum decodes to -inf in hardware.
+    mantissas = torch.where(
+        magnitudes != 0,
+        (signs.reshape(num_blocks, block_size) << magnitude_bits) | magnitudes,
+        0,
+    )
+    exponents = shared_exps.flatten().tolist()
     if len(exponents) < MIN_BFP_EXPONENTS:
         exponents.extend([0] * (MIN_BFP_EXPONENTS - len(exponents)))
-    return exponents, all_mantissas
+    return exponents, mantissas.flatten().tolist()
 
 
 def float_to_bfp8_block(block):
-    def bfloat16_to_binary(value):
-        float_value = struct.unpack("<I", struct.pack("<f", value))[0]
-        bfloat16_value = (float_value & 0xFFFF0000) >> 16
-        return f"{(bfloat16_value >> 8) & 0xFF:08b}{bfloat16_value & 0xFF:08b}"
-
-    exponents = []
-    mantissas = []
-    signs = []
-    max_exponent = -float("inf")
-
-    for value in block:
-        binary_str = bfloat16_to_binary(value)
-        sign = binary_str[0]
-        signs.append(int(sign, 2))
-        exponent = int(binary_str[1:9], 2)
-        mantissa = binary_str[9:-1]  # remove last
-        mantissa = "1" + mantissa  ## add 1
-        exponents.append(exponent)
-        mantissas.append(mantissa)
-        max_exponent = max(max_exponent, exponent)
-
-    shared_exponent = max_exponent
-
-    mantissas_explicit = [int(mantissa, 2) for mantissa in mantissas]
-
-    bfp8_mantissas = []
-    for i in range(len(block)):
-        exponent_delta = shared_exponent - exponents[i]
-        if exponent_delta > 0:
-            # Round-to-nearest, ties away from zero (per ISA spec for BFP8 packing)
-            guard_bit = (mantissas_explicit[i] >> (exponent_delta - 1)) & 1
-            mantissa = (mantissas_explicit[i] >> exponent_delta) + guard_bit
-        else:
-            mantissa = mantissas_explicit[i]
-        mantissa = mantissa & 0x7F
-        # Flush negative-zero to +0: when the magnitude rounds/shifts to 0, drop
-        # the sign bit. The tt-metal host quantizer (convert_u32_to_bfp) does the
-        # same, and the hardware unpacker decodes a sign-only mantissa (0x80) to
-        # -inf, so no valid producer should ever emit it.
-        mantissa = ((signs[i] << 7) | mantissa) if mantissa != 0 else 0
-        bfp8_mantissas.append(mantissa)
-
-    return shared_exponent, bfp8_mantissas
+    """Encode one block using the same quantizer as pack_bfp8_b."""
+    exponents, mantissas = _bfp_collect_blocks(
+        torch.as_tensor(block, dtype=torch.float32),
+        len(block),
+        magnitude_bits=BFP8_MAGNITUDE_BITS,
+    )
+    return exponents[0], mantissas
 
 
 def pack_bfp8_b(tensor, block_size=16, num_faces=4, face_r_dim=16):
@@ -248,54 +255,9 @@ def pack_bfp8_b(tensor, block_size=16, num_faces=4, face_r_dim=16):
     """
     flattened_tensor = _bfp_prepare_blocks(tensor, block_size, num_faces, face_r_dim)
     exponents, mantissas = _bfp_collect_blocks(
-        flattened_tensor, block_size, float_to_bfp8_block
+        flattened_tensor, block_size, magnitude_bits=BFP8_MAGNITUDE_BITS
     )
     return exponents + mantissas
-
-
-def truncate_bfp8(bfp8_mantissas, magnitude_bits):
-    """Truncate BFP8 mantissas to a narrower BFP format.
-
-    BFP8 mantissas are 8 bits: 1 sign bit + 7 magnitude bits.
-    The output keeps the sign bit and the top ``magnitude_bits`` of the
-    7 magnitude bits, dropping the bottom (7 - magnitude_bits) bits.
-    This matches hardware behavior which uses simple truncation when
-    narrowing BFP8 to BFP4 or BFP2 (per WormholeB0 Packers/FormatConversion.md).
-
-    Args:
-        bfp8_mantissas: List of 8-bit BFP8 mantissa values.
-        magnitude_bits: Number of magnitude bits to keep in the output
-            (3 for BFP4, 1 for BFP2).
-
-    Returns:
-        List of (magnitude_bits + 1)-bit truncated mantissas.
-    """
-    shift = 7 - magnitude_bits
-    mag_mask = (1 << magnitude_bits) - 1
-    out = []
-    for bfp8 in bfp8_mantissas:
-        magnitude = (bfp8 >> shift) & mag_mask
-        sign = (bfp8 >> 7) & 0x1
-        # Flush negative-zero to +0: truncation can drop a small BFP8 magnitude to
-        # 0 while leaving the sign bit set. Emit +0 so the hardware unpacker never
-        # sees a sign-only mantissa (which it decodes to -inf), matching the host
-        # quantizer's behavior.
-        out.append(((sign << magnitude_bits) | magnitude) if magnitude != 0 else 0)
-    return out
-
-
-def float_to_bfp4_block(block):
-    """Pack a 16-element block to BFP4_b format.
-
-    Per hardware spec (WormholeB0 Packers/FormatConversion.md):
-      Step 1: Convert to BFP8 using float_to_bfp8_block (round-to-nearest,
-              one shared 8-bit exponent per 16 datums).
-              BFP8 has 1 sign bit + 7 magnitude bits.
-      Step 2: Truncate BFP8 → BFP4 (keep top 3 of the 7 magnitude bits).
-    """
-    shared_exponent, bfp8_mantissas = float_to_bfp8_block(block)
-    bfp4_mantissas = truncate_bfp8(bfp8_mantissas, magnitude_bits=3)
-    return shared_exponent, bfp4_mantissas
 
 
 def pack_bfp4_b(tensor, block_size=16, num_faces=4, face_r_dim=16):
@@ -315,30 +277,15 @@ def pack_bfp4_b(tensor, block_size=16, num_faces=4, face_r_dim=16):
     """
     flattened_tensor = _bfp_prepare_blocks(tensor, block_size, num_faces, face_r_dim)
     exponents, all_mantissas = _bfp_collect_blocks(
-        flattened_tensor, block_size, float_to_bfp4_block
+        flattened_tensor, block_size, magnitude_bits=3
     )
 
-    packed_mantissas = []
-    for i in range(0, len(all_mantissas), 2):
-        low = all_mantissas[i]
-        high = all_mantissas[i + 1] if (i + 1) < len(all_mantissas) else 0
-        packed_mantissas.append((high << 4) | low)
+    mantissas = np.asarray(
+        all_mantissas + [0] * (-len(all_mantissas) % 2), dtype=np.uint8
+    ).reshape(-1, 2)
+    packed_mantissas = (mantissas[:, 0] | (mantissas[:, 1] << 4)).tolist()
 
     return exponents + packed_mantissas
-
-
-def float_to_bfp2_block(block):
-    """Pack a 16-element block to BFP2_b format.
-
-    Per hardware spec (WormholeB0 Packers/FormatConversion.md):
-      Step 1: Convert to BFP8 using float_to_bfp8_block (round-to-nearest,
-              one shared 8-bit exponent per 16 datums).
-              BFP8 has 1 sign bit + 7 magnitude bits.
-      Step 2: Truncate BFP8 → BFP2 (keep top 1 of the 7 magnitude bits).
-    """
-    shared_exponent, bfp8_mantissas = float_to_bfp8_block(block)
-    bfp2_mantissas = truncate_bfp8(bfp8_mantissas, magnitude_bits=1)
-    return shared_exponent, bfp2_mantissas
 
 
 def pack_bfp2_b(tensor, block_size=16, num_faces=4, face_r_dim=16):
@@ -360,18 +307,73 @@ def pack_bfp2_b(tensor, block_size=16, num_faces=4, face_r_dim=16):
     """
     flattened_tensor = _bfp_prepare_blocks(tensor, block_size, num_faces, face_r_dim)
     exponents, all_mantissas = _bfp_collect_blocks(
-        flattened_tensor, block_size, float_to_bfp2_block
+        flattened_tensor, block_size, magnitude_bits=1
     )
 
-    packed_mantissas = []
-    for i in range(0, len(all_mantissas), 4):
-        e0 = all_mantissas[i] if i < len(all_mantissas) else 0
-        e1 = all_mantissas[i + 1] if (i + 1) < len(all_mantissas) else 0
-        e2 = all_mantissas[i + 2] if (i + 2) < len(all_mantissas) else 0
-        e3 = all_mantissas[i + 3] if (i + 3) < len(all_mantissas) else 0
-        packed_mantissas.append((e3 << 6) | (e2 << 4) | (e1 << 2) | e0)
+    mantissas = np.asarray(
+        all_mantissas + [0] * (-len(all_mantissas) % 4), dtype=np.uint8
+    ).reshape(-1, 4)
+    packed_mantissas = (
+        mantissas[:, 0]
+        | (mantissas[:, 1] << 2)
+        | (mantissas[:, 2] << 4)
+        | (mantissas[:, 3] << 6)
+    ).tolist()
 
     return exponents + packed_mantissas
+
+
+def pack_dense_tiles(tensor, tile_count, pack_function, num_faces, face_r_dim):
+    if pack_function not in (
+        pack_bfp8_b,
+        pack_bfp4_b,
+        pack_bfp2_b,
+        pack_bfp16,
+        pack_fp16,
+        pack_fp32,
+    ):
+        return None
+
+    tile_elements = num_faces * face_r_dim * FACE_C_DIM
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or tensor.ndim != 1
+        or tile_count <= 0
+        or tile_elements <= 0
+        or tensor.numel() < tile_count * tile_elements
+    ):
+        return None
+
+    values = tensor[: tile_count * tile_elements]
+    magnitude_bits = {
+        pack_bfp8_b: BFP8_MAGNITUDE_BITS,
+        pack_bfp4_b: 3,
+        pack_bfp2_b: 1,
+    }.get(pack_function)
+    if magnitude_bits is None:
+        return pack_function(values)
+
+    exponents, mantissas = _bfp_collect_blocks(values, FACE_C_DIM, magnitude_bits)
+    blocks_per_tile = tile_elements // FACE_C_DIM
+    exponents = np.asarray(
+        exponents[: tile_count * blocks_per_tile], dtype=np.uint8
+    ).reshape(tile_count, blocks_per_tile)
+    mantissas = np.asarray(mantissas, dtype=np.uint8).reshape(tile_count, tile_elements)
+    if magnitude_bits == 3:
+        mantissas = mantissas[:, 0::2] | (mantissas[:, 1::2] << 4)
+    elif magnitude_bits == 1:
+        mantissas = (
+            mantissas[:, 0::4]
+            | (mantissas[:, 1::4] << 2)
+            | (mantissas[:, 2::4] << 4)
+            | (mantissas[:, 3::4] << 6)
+        )
+
+    exponent_bytes = max(MIN_BFP_EXPONENTS, blocks_per_tile)
+    packed = np.zeros((tile_count, exponent_bytes + mantissas.shape[1]), dtype=np.uint8)
+    packed[:, :blocks_per_tile] = exponents
+    packed[:, exponent_bytes:] = mantissas
+    return packed.tobytes()
 
 
 # ============================================================================
@@ -386,9 +388,87 @@ def _pad_to_l1_alignment(data: list[int]) -> list[int]:
     return data if pad == 0 else data + [0] * pad
 
 
-def _pack_mxfp8(tensor, fp8_dtype, element_max_normal, num_faces=4, face_r_dim=16):
+def _mx_tile_layout(scales, elements, tile_count: int = 1) -> bytes:
+    """Lay MX blocks out as `tile_count` back-to-back L1 tiles.
+
+    Each tile is [scales][elements], both zero-padded to the 16-byte L1 alignment.
+    """
+    scales = np.ascontiguousarray(scales, dtype=np.uint8).reshape(tile_count, -1)
+    elements = np.ascontiguousarray(elements).view(np.uint8).reshape(tile_count, -1)
+    scale_len = l1_align(scales.shape[1])
+    tiles = np.zeros(
+        (tile_count, scale_len + l1_align(elements.shape[1])), dtype=np.uint8
+    )
+    tiles[:, : scales.shape[1]] = scales
+    tiles[:, scale_len : scale_len + elements.shape[1]] = elements
+    return tiles.tobytes()
+
+
+def _mx_shared_exponents(blocks, elem_exp_max_unbiased):
+    """One block scale per 32 datums, derived the way the hardware packer does.
+
+        scale = floor(log2(block max)) - elem_exp_max_unbiased + 127
+
+    Always rounded *down*. A block whose largest value is too big for the element
+    format saturates that one value rather than scaling the whole block down.
+
+    Use ``np.frexp``, not ``log2()``: in float32 the largest value below 2^k
+    rounds up to exactly k, which would pick the next scale up.
+    """
+    # amax is taken over finite datums only.
+    finite = np.isfinite(blocks)
+    all_finite = bool(finite.all())
+    finite_blocks = blocks if all_finite else np.where(finite, blocks, 0.0)
+    max_abs_values = np.max(np.abs(finite_blocks), axis=1)
+    # amax = mantissa * 2^exp with mantissa in [0.5, 1), so floor(log2) = exp - 1
+    _, frexp_exp = np.frexp(max_abs_values)
+    shared_exp = np.where(max_abs_values == 0, 0, frexp_exp - 1)
+
+    # The hardware can be told to round this exponent up instead. That is not
+    # the default and no test turns it on, so we do not model it.
+    shared_exp_adj = np.maximum(shared_exp - elem_exp_max_unbiased, -E8M0_BIAS)
+    scales_e8m0_array = shared_exp_adj.astype(np.int32) + E8M0_BIAS
+
+    # Two scales are reserved: 0xFF for a block that is all NaN, 0xFE for one
+    # that holds an Inf and nothing else but Inf, NaN or zero. Neither can
+    # happen without a NaN or an Inf, so ordinary data is already finished.
+    if all_finite:
+        return scales_e8m0_array
+    all_nan_blocks = np.all(np.isnan(blocks), axis=1)
+    inf_or_zero_or_nan = np.isinf(blocks) | np.isnan(blocks) | (blocks == 0)
+    all_inf_or_zero = np.all(inf_or_zero_or_nan, axis=1)
+    has_inf = np.any(np.isinf(blocks), axis=1)
+
+    scales_e8m0_array = np.where(all_nan_blocks, E8M0_NAN_CODE, scales_e8m0_array)
+    return np.where(all_inf_or_zero & has_inf, E8M0_INF_CODE, scales_e8m0_array)
+
+
+def _pack_mxfp8(
+    tensor,
+    fp8_dtype,
+    element_max_normal,
+    num_faces=4,
+    face_r_dim=16,
+):
+    """One MXFP8 tile as a list of bytes. See :func:`_pack_mxfp8_tiles`."""
+    return list(
+        _pack_mxfp8_tiles(tensor, fp8_dtype, element_max_normal, num_faces, face_r_dim)
+    )
+
+
+def _pack_mxfp8_tiles(
+    tensor,
+    fp8_dtype,
+    element_max_normal,
+    num_faces=4,
+    face_r_dim=16,
+    tile_count=1,
+) -> bytes:
     """
     Internal helper to pack MXFP8 formats with FULLY SEPARATED layout.
+
+    Packs `tile_count` tiles in one pass. Blocks are independent, so the bytes
+    are the ones a tile-by-tile loop would produce back to back.
 
     Layout (similar to BFP8_b): [all_scales][all_elements], each section 16-byte aligned.
     Padding bytes (zeros) are appended after scales and after FP8 payload as needed.
@@ -397,29 +477,30 @@ def _pack_mxfp8(tensor, fp8_dtype, element_max_normal, num_faces=4, face_r_dim=1
 
     Element count must be a multiple of MX_FORMAT_BLOCK_SIZE (32).
 
-    Uses ml_dtypes for FP8 element conversion and E8M0 scale encoding.
-
     Args:
         tensor: Input tensor (first face_r_dim * FACE_C_DIM * num_faces elements used)
         fp8_dtype: ml_dtypes dtype (float8_e5m2 or float8_e4m3fn)
         element_max_normal: Maximum normal value for element format
         num_faces: Number of faces to pack (1, 2, or 4). Defaults to 4.
         face_r_dim: Number of rows per face (1, 2, 4, 8, or 16). Defaults to 16.
+        tile_count: Number of tiles to pack. Defaults to 1.
 
     Returns:
-        List of packed bytes: [all scales][all elements]
+        Packed bytes, per tile: [all scales][all elements]
     """
     # Convert to numpy and prepare data
     fp32_array = tensor.cpu().to(torch.float32).numpy().flatten()
 
     # Calculate elements per face based on face_r_dim
     elements_per_face = face_r_dim * FACE_C_DIM
-    elements_to_pack = elements_per_face * num_faces
+    elements_per_tile = elements_per_face * num_faces
+    elements_to_pack = elements_per_tile * tile_count
     assert (
         len(fp32_array) >= elements_to_pack
-    ), f"Tensor has {len(fp32_array)} elements, need {elements_to_pack} for {num_faces} face(s)"
-    assert elements_to_pack % MX_FORMAT_BLOCK_SIZE == 0, (
-        f"Element count ({elements_to_pack}) must be a multiple of "
+    ), f"Tensor has {len(fp32_array)} elements, need {elements_to_pack} for {num_faces} face(s) x {tile_count} tile(s)"
+    # Per tile, not in total: a block never spans two tiles.
+    assert elements_per_tile % MX_FORMAT_BLOCK_SIZE == 0, (
+        f"Element count ({elements_per_tile}) must be a multiple of "
         f"MX_FORMAT_BLOCK_SIZE ({MX_FORMAT_BLOCK_SIZE})"
     )
 
@@ -431,44 +512,31 @@ def _pack_mxfp8(tensor, fp8_dtype, element_max_normal, num_faces=4, face_r_dim=1
         num_blocks, MX_FORMAT_BLOCK_SIZE
     )
 
-    # Vectorized scale encoding - calculate all scales at once
-    max_abs_values = np.max(np.abs(blocks), axis=1)
-
-    # Handle special cases: zero, nan, inf
-    scale_ratio = max_abs_values / element_max_normal
-    exponents = np.ceil(
-        np.log2(scale_ratio, where=(scale_ratio > 0), out=np.zeros_like(scale_ratio))
+    # E8M0 block scales, per the packer's floor(log2(amax)) rule
+    scales_e8m0_array = _mx_shared_exponents(
+        blocks,
+        elem_exp_max_unbiased=ml_dtypes.finfo(fp8_dtype).maxexp - 1,
     )
 
-    # Apply special case handling
-    exponents = np.where(
-        (max_abs_values == 0) | np.isnan(max_abs_values),
-        0,  # Neutral scale (2^0 = 1) for zero/nan
-        np.where(np.isinf(max_abs_values), 127, exponents),  # Max scale for inf
-    )
+    scale_factors = e8m0_scale_factors(scales_e8m0_array)
 
-    # Clamp to E8M0 range [-127, 127] and add bias
-    scales_e8m0_array = np.clip(exponents, -127, 127).astype(np.int32) + 127
-    scales_e8m0 = scales_e8m0_array.astype(np.uint8).tolist()
-
-    # Vectorized scale decoding for applying to blocks
-    scale_factors = np.where(
-        scales_e8m0_array == 255,
-        np.nan,
-        np.exp2(scales_e8m0_array.astype(np.float32) - 127.0),
-    )
-
-    # Scale blocks and convert to FP8
+    # Rounding the block scale down can leave the largest datum above what fp8
+    # can hold. Clamping makes it saturate, which is what the hardware does by
+    # default; without the clamp the cast would give Inf or NaN instead.
     scaled_blocks = blocks / scale_factors[:, np.newaxis]
+    scaled_blocks = np.clip(scaled_blocks, -element_max_normal, element_max_normal)
     fp8_blocks = scaled_blocks.astype(fp8_dtype)
 
     # FULLY SEPARATED layout: all scales first, then all elements (both 16B-aligned)
-    # Convert FP8 blocks to list of bytes (integers 0-255)
-    fp8_bytes = list(fp8_blocks.tobytes())
-    return _pad_to_l1_alignment(scales_e8m0) + _pad_to_l1_alignment(fp8_bytes)
+    return _mx_tile_layout(scales_e8m0_array, fp8_blocks, tile_count)
 
 
-def _pack_mxfp8_srcs(tensor, fp8_dtype, element_max_normal, dest_acc: bool = False):
+def _pack_mxfp8_srcs(
+    tensor,
+    fp8_dtype,
+    element_max_normal,
+    dest_acc: bool = False,
+):
     """Pack a tensor into per-slice SrcS blocks for MX formats.
 
     Splits the tensor into SrcS slices and packs each independently as
@@ -500,7 +568,11 @@ def _pack_mxfp8_srcs(tensor, fp8_dtype, element_max_normal, dest_acc: bool = Fal
 
 
 def pack_mxfp8r(
-    tensor, num_faces=4, face_r_dim=16, use_srcs: bool = False, dest_acc: bool = False
+    tensor,
+    num_faces=4,
+    face_r_dim=16,
+    use_srcs: bool = False,
+    dest_acc: bool = False,
 ):
     """
     Pack tensor into MXFP8R format (MXFP8 E5M2 variant).
@@ -547,7 +619,11 @@ def pack_mxfp8r(
 
 
 def pack_mxfp8p(
-    tensor, num_faces=4, face_r_dim=16, use_srcs: bool = False, dest_acc: bool = False
+    tensor,
+    num_faces=4,
+    face_r_dim=16,
+    use_srcs: bool = False,
+    dest_acc: bool = False,
 ):
     """
     Pack tensor into MXFP8P format (MXFP8 E4M3 variant).
@@ -599,7 +675,6 @@ def pack_mxfp4(
     face_r_dim=16,
     use_srcs: bool = False,
     dest_acc: bool = False,
-    exp_rnd_en: bool = False,
 ):
     """
     Pack tensor into MXFP4 format (E2M1 variant).
@@ -628,8 +703,6 @@ def pack_mxfp4(
         use_srcs: If True, split into SrcS slices (per-slice blocks in L1).
         dest_acc: If True (with use_srcs), use 32-bit SrcS slice geometry
             (4×16, 40 bytes/slice) instead of 16-bit (8×16, 72 bytes/slice).
-        exp_rnd_en: If True, increment non-zero, non-special E8M0 scales to
-            model FMT_CTRL_MX_BLOCK_EXP_RND_TO_INF behavior (default: disabled).
 
     Returns:
         List of packed bytes in FULLY SEPARATED layout: [all_scales][all_elements]
@@ -638,20 +711,26 @@ def pack_mxfp4(
     # If needed in the future, implement similar to _pack_mxfp8_srcs
     if use_srcs:
         raise NotImplementedError("use_srcs=True not yet implemented for pack_mxfp4")
+    return list(_pack_mxfp4_tiles(tensor, num_faces, face_r_dim))
 
+
+def _pack_mxfp4_tiles(tensor, num_faces=4, face_r_dim=16, tile_count=1) -> bytes:
+    """`tile_count` MXFP4 tiles in one pass, as the bytes a tile loop would give."""
     # Convert to numpy and prepare data
     fp32_array = tensor.cpu().to(torch.float32).numpy().flatten()
 
     # Calculate elements per face based on face_r_dim
     elements_per_face = face_r_dim * FACE_C_DIM
-    elements_to_pack = elements_per_face * num_faces
+    elements_per_tile = elements_per_face * num_faces
+    elements_to_pack = elements_per_tile * tile_count
     assert (
         len(fp32_array) >= elements_to_pack
-    ), f"Tensor has {len(fp32_array)} elements, need {elements_to_pack} for {num_faces} face(s)"
-    if elements_to_pack % MX_FORMAT_BLOCK_SIZE != 0:
+    ), f"Tensor has {len(fp32_array)} elements, need {elements_to_pack} for {num_faces} face(s) x {tile_count} tile(s)"
+    # Per tile, not in total: a block never spans two tiles.
+    if elements_per_tile % MX_FORMAT_BLOCK_SIZE != 0:
         raise ValueError(
             "pack_mxfp4 requires a block-aligned geometry: "
-            f"elements_to_pack={elements_to_pack} is not a multiple of "
+            f"elements_to_pack={elements_per_tile} is not a multiple of "
             f"MX_FORMAT_BLOCK_SIZE={MX_FORMAT_BLOCK_SIZE} "
             f"(face_r_dim={face_r_dim}, num_faces={num_faces})"
         )
@@ -664,62 +743,15 @@ def pack_mxfp4(
 
     # Pre-process blocks for element conversion: NaN -> 0.0 (MXFP4 has no NaN)
     blocks_raw = blocks
-    blocks = np.where(np.isnan(blocks_raw), 0.0, blocks_raw)
+    nan = np.isnan(blocks_raw)
+    if nan.any():
+        blocks = np.where(nan, 0.0, blocks_raw)
 
-    # Scale selection aligned to ws-tensix storage.py verification model:
-    # shared_exp = floor(log2(amax))
-    # shared_exp_adj = max(shared_exp - elem_exp_max_unbiased, -127)
-    # E8M0 = shared_exp_adj + 127
-    # (elem_exp_max_unbiased is 2 for E2M1)
-    elem_exp_max_unbiased = 2
+    # E8M0 block scales, per the packer's floor(log2(amax)) rule
+    # (elem_exp_max_unbiased is 2 for E2M1: max normal 6.0 = 1.5 * 2^2)
+    scales_e8m0_array = _mx_shared_exponents(blocks_raw, elem_exp_max_unbiased=2)
 
-    # Max abs over finite values only (NaN/Inf ignored for scale selection)
-    finite_blocks = np.where(np.isfinite(blocks_raw), blocks_raw, 0.0)
-    max_abs_values = np.max(np.abs(finite_blocks), axis=1)
-
-    # np.where evaluates both branches eagerly, so log2(0) is still computed
-    # for all-zero blocks even though the result is discarded by the mask.
-    # That raises a "divide by zero" RuntimeWarning — silence it since the
-    # mask handles the zero case correctly.
-    with np.errstate(divide="ignore"):
-        max_abs_exp = np.where(
-            max_abs_values == 0, 0, np.floor(np.log2(max_abs_values))
-        )
-    shared_exp_adj = np.where(
-        (max_abs_exp - elem_exp_max_unbiased) >= -127,
-        max_abs_exp - elem_exp_max_unbiased,
-        -127,
-    )
-    scales_e8m0_array = shared_exp_adj.astype(np.int32) + 127
-
-    # Special cases (match storage.py):
-    # - All NaN -> 0xFF (NaN block)
-    # - Block contains only {Inf, NaN, 0} and has at least one Inf -> 0xFE
-    all_nan_blocks = np.all(np.isnan(blocks_raw), axis=1)
-    inf_or_zero_or_nan = np.isinf(blocks_raw) | np.isnan(blocks_raw) | (blocks_raw == 0)
-    all_inf_or_zero = np.all(inf_or_zero_or_nan, axis=1)
-    has_inf = np.any(np.isinf(blocks_raw), axis=1)
-
-    scales_e8m0_array = np.where(all_nan_blocks, 255, scales_e8m0_array)
-    scales_e8m0_array = np.where(all_inf_or_zero & has_inf, 254, scales_e8m0_array)
-
-    if exp_rnd_en:
-        # Match mx_block_exp_rnd_to_inf: increment only for non-zero, non-special exponents.
-        can_inc = (
-            (scales_e8m0_array != 0)
-            & (scales_e8m0_array != 254)
-            & (scales_e8m0_array != 255)
-        )
-        scales_e8m0_array = np.where(can_inc, scales_e8m0_array + 1, scales_e8m0_array)
-
-    scales_e8m0 = scales_e8m0_array.astype(np.uint8).tolist()
-
-    # Vectorized scale decoding for applying to blocks
-    scale_factors = np.where(
-        scales_e8m0_array == 255,
-        np.nan,
-        np.exp2(scales_e8m0_array.astype(np.float32) - 127.0),
-    )
+    scale_factors = e8m0_scale_factors(scales_e8m0_array)
 
     # Scale blocks and convert to FP4 using storage.py-style rounding.
     scaled_blocks = blocks / scale_factors[:, np.newaxis]
@@ -729,13 +761,28 @@ def pack_mxfp4(
     packed_bytes = ((fp4_nibbles[1::2] & 0x0F) << 4) | (fp4_nibbles[0::2] & 0x0F)
 
     # FULLY SEPARATED layout: [scales padded to 16B][packed elements padded to 16B]
-    return _pad_to_l1_alignment(scales_e8m0) + _pad_to_l1_alignment(
-        packed_bytes.tolist()
-    )
+    return _mx_tile_layout(scales_e8m0_array, packed_bytes, tile_count)
 
 
 def _quantize_fp4_storage_model(scaled_blocks: np.ndarray) -> np.ndarray:
-    """Quantize scaled values to FP4 nibbles."""
+    """Quantize scaled values to FP4 nibbles, via a lookup table.
+
+    :func:`_quantize_fp4_bitwise` is the real definition; it fills the table at
+    import. A table works because every place E2M1 rounds falls on one of a
+    handful of values, so the sign, the exponent, three mantissa bits and one
+    "is anything else set" bit are enough to pick the answer.
+    """
+    bits = np.ascontiguousarray(scaled_blocks, dtype=np.float32).ravel().view(np.uint32)
+    sticky = ((bits & 0xFFFFF) != 0) & ((bits & 0x7FFFFFFC) != _FP4_QUARTER_BITS)
+    return _FP4_NIBBLE_TABLE.take((bits >> 19) & ~np.uint32(1) | sticky)
+
+
+#: float32 bits of 0.25. See the note in _quantize_fp4_storage_model.
+_FP4_QUARTER_BITS = 0x3E800000
+
+
+def _quantize_fp4_bitwise(scaled_blocks: np.ndarray) -> np.ndarray:
+    """The FP4 quantization itself, one datum at a time in bit operations."""
     flat = scaled_blocks.astype(np.float32).ravel()
     ui32 = flat.view(np.uint32)
     sign = (ui32 >> 31) & 0x1
@@ -806,8 +853,31 @@ def _quantize_fp4_storage_model(scaled_blocks: np.ndarray) -> np.ndarray:
     return out
 
 
+def _build_fp4_nibble_table() -> np.ndarray:
+    """:func:`_quantize_fp4_bitwise` on one float32 per key.
+
+    Key ``2 * top + sticky``: `top` is the upper twelve bits of the float32 and
+    `sticky` says whether any of its lower twenty is set.
+    """
+    top = np.arange(1 << 12, dtype=np.uint32) << 20
+    # For the "some lower bit is set" half of each pair, bit 19 stands in for
+    # all twenty of them, because they all round the same way.
+    representatives = np.stack([top, top | (1 << 19)], axis=1).reshape(-1)
+    return _quantize_fp4_bitwise(representatives.view(np.float32))
+
+
+_FP4_NIBBLE_TABLE = _build_fp4_nibble_table()
+
+
 def _mxint_block_scale_and_quantize(
-    tensor, num_faces, face_r_dim, *, elem_scale: int, elem_max: int, fmt_name: str
+    tensor,
+    num_faces,
+    face_r_dim,
+    *,
+    elem_scale: int,
+    elem_max: int,
+    fmt_name: str,
+    tile_count: int = 1,
 ):
     """
     Shared block-scale + symmetric quantization for MxInt formats.
@@ -825,19 +895,22 @@ def _mxint_block_scale_and_quantize(
                   1 for MxInt2).
       fmt_name:   for error messages only.
 
-    Returns: (scales_e8m0 as list[int], int_values as np.int8 array, shape (num_blocks, 32)).
+    Returns: (scales_e8m0 as np.uint8 array, shape (num_blocks,), int_values as
+    np.int8 array, shape (num_blocks, 32)), covering all `tile_count` tiles.
     """
     fp32_array = tensor.cpu().to(torch.float32).numpy().flatten()
     elements_per_face = face_r_dim * FACE_C_DIM
-    elements_to_pack = elements_per_face * num_faces
+    elements_per_tile = elements_per_face * num_faces
+    elements_to_pack = elements_per_tile * tile_count
     assert len(fp32_array) >= elements_to_pack, (
         f"Tensor has {len(fp32_array)} elements, "
-        f"need {elements_to_pack} for {num_faces} face(s)"
+        f"need {elements_to_pack} for {num_faces} face(s) x {tile_count} tile(s)"
     )
-    if elements_to_pack % MX_FORMAT_BLOCK_SIZE != 0:
+    # Per tile, not in total: a block never spans two tiles.
+    if elements_per_tile % MX_FORMAT_BLOCK_SIZE != 0:
         raise ValueError(
             f"{fmt_name} requires a block-aligned geometry: "
-            f"elements_to_pack={elements_to_pack} is not a multiple of "
+            f"elements_to_pack={elements_per_tile} is not a multiple of "
             f"MX_FORMAT_BLOCK_SIZE={MX_FORMAT_BLOCK_SIZE} "
             f"(face_r_dim={face_r_dim}, num_faces={num_faces})"
         )
@@ -849,34 +922,14 @@ def _mxint_block_scale_and_quantize(
     # Element-level NaN -> 0 (no NaN representation in MxInt).
     blocks = np.where(np.isnan(blocks_raw), 0.0, blocks_raw)
 
-    # Block scale: shared_exp = floor(log2(amax)) over finite values. MxInt
-    # post-scaling values land in [1, 2), so elem_exp_max_unbiased = 0.
-    finite_blocks = np.where(np.isfinite(blocks_raw), blocks_raw, 0.0)
-    max_abs_values = np.max(np.abs(finite_blocks), axis=1)
-    # np.where evaluates both branches eagerly; silence log2(0) warnings for all-zero blocks.
-    with np.errstate(divide="ignore"):
-        max_abs_exp = np.where(
-            max_abs_values == 0, 0, np.floor(np.log2(max_abs_values))
-        )
-    shared_exp_adj = np.where(max_abs_exp >= -127, max_abs_exp, -127)
-    scales_e8m0_array = shared_exp_adj.astype(np.int32) + 127
+    # An MxInt element tops out just under 2, so the block scale is simply the
+    # largest value's own power of two. Pass blocks_raw rather than blocks:
+    # the all-NaN check needs to see the NaNs that were zeroed just above.
+    scales_e8m0_array = _mx_shared_exponents(blocks_raw, elem_exp_max_unbiased=0)
 
-    # Special-case block scales (mirror MxFp encoding).
-    all_nan_blocks = np.all(np.isnan(blocks_raw), axis=1)
-    inf_or_zero_or_nan = np.isinf(blocks_raw) | np.isnan(blocks_raw) | (blocks_raw == 0)
-    all_inf_or_zero = np.all(inf_or_zero_or_nan, axis=1)
-    has_inf = np.any(np.isinf(blocks_raw), axis=1)
-    scales_e8m0_array = np.where(all_nan_blocks, 255, scales_e8m0_array)
-    scales_e8m0_array = np.where(all_inf_or_zero & has_inf, 254, scales_e8m0_array)
+    scales_e8m0 = scales_e8m0_array.astype(np.uint8)
 
-    scales_e8m0 = scales_e8m0_array.astype(np.uint8).tolist()
-
-    # Decode scale factors for applying to blocks (NaN scale -> NaN -> 0 below).
-    scale_factors = np.where(
-        scales_e8m0_array == 255,
-        np.nan,
-        np.exp2(scales_e8m0_array.astype(np.float32) - 127.0),
-    )
+    scale_factors = e8m0_scale_factors(scales_e8m0_array)
 
     # Scale blocks; saturate Inf to ±2.0 and replace NaN with 0 so that int
     # conversion below can't overflow.
@@ -911,12 +964,18 @@ def pack_mxint8(
     - Out-of-range after rounding → saturate to ±127
 
     Block-scale special cases match MxFp encoding:
-    - All-NaN block → scale = 0xFF (unpacker yields zero block)
+    - All-NaN block → scale = 0xFF (unpacker NaNs the whole block: the gasket
+      sets its NaN flag from the block exponent alone for MxInt, since an
+      integer element cannot carry one)
     - Block with any Inf (else all-zero/Inf) → scale = 0xFE (max scale)
     """
     if use_srcs:
         raise NotImplementedError("use_srcs=True not yet implemented for pack_mxint8")
+    return list(_pack_mxint8_tiles(tensor, num_faces, face_r_dim))
 
+
+def _pack_mxint8_tiles(tensor, num_faces=4, face_r_dim=16, tile_count=1) -> bytes:
+    """`tile_count` MxInt8 tiles in one pass, as the bytes a tile loop would give."""
     scales_e8m0, int_values = _mxint_block_scale_and_quantize(
         tensor,
         num_faces,
@@ -924,12 +983,11 @@ def pack_mxint8(
         elem_scale=64,
         elem_max=127,
         fmt_name="pack_mxint8",
+        tile_count=tile_count,
     )
 
     # Layout: [scales padded to 16B][int8 elements padded to 16B].
-    return _pad_to_l1_alignment(scales_e8m0) + _pad_to_l1_alignment(
-        list(int_values.tobytes())
-    )
+    return _mx_tile_layout(scales_e8m0, int_values, tile_count)
 
 
 def pack_mxint4(
@@ -956,7 +1014,11 @@ def pack_mxint4(
     """
     if use_srcs:
         raise NotImplementedError("use_srcs=True not yet implemented for pack_mxint4")
+    return list(_pack_mxint4_tiles(tensor, num_faces, face_r_dim))
 
+
+def _pack_mxint4_tiles(tensor, num_faces=4, face_r_dim=16, tile_count=1) -> bytes:
+    """`tile_count` MxInt4 tiles in one pass, as the bytes a tile loop would give."""
     scales_e8m0, int_values = _mxint_block_scale_and_quantize(
         tensor,
         num_faces,
@@ -964,6 +1026,7 @@ def pack_mxint4(
         elem_scale=4,
         elem_max=7,
         fmt_name="pack_mxint4",
+        tile_count=tile_count,
     )
 
     # Pack 2 nibbles per byte: low nibble = even index, high nibble = odd index.
@@ -972,9 +1035,7 @@ def pack_mxint4(
     packed_bytes = ((nibbles[1::2] & 0x0F) << 4) | (nibbles[0::2] & 0x0F)
 
     # Layout: [scales padded to 16B][packed nibbles padded to 16B].
-    return _pad_to_l1_alignment(scales_e8m0) + _pad_to_l1_alignment(
-        packed_bytes.tolist()
-    )
+    return _mx_tile_layout(scales_e8m0, packed_bytes, tile_count)
 
 
 def pack_mxint2(
@@ -1002,7 +1063,11 @@ def pack_mxint2(
     """
     if use_srcs:
         raise NotImplementedError("use_srcs=True not yet implemented for pack_mxint2")
+    return list(_pack_mxint2_tiles(tensor, num_faces, face_r_dim))
 
+
+def _pack_mxint2_tiles(tensor, num_faces=4, face_r_dim=16, tile_count=1) -> bytes:
+    """`tile_count` MxInt2 tiles in one pass, as the bytes a tile loop would give."""
     scales_e8m0, int_values = _mxint_block_scale_and_quantize(
         tensor,
         num_faces,
@@ -1010,6 +1075,7 @@ def pack_mxint2(
         elem_scale=1,
         elem_max=1,
         fmt_name="pack_mxint2",
+        tile_count=tile_count,
     )
 
     # Pack 4 crumbs per byte: bits[1:0]=i, [3:2]=i+1, [5:4]=i+2, [7:6]=i+3.
@@ -1023,6 +1089,36 @@ def pack_mxint2(
     )
 
     # Layout: [scales padded to 16B][packed crumbs padded to 16B].
-    return _pad_to_l1_alignment(scales_e8m0) + _pad_to_l1_alignment(
-        packed_bytes.tolist()
-    )
+    return _mx_tile_layout(scales_e8m0, packed_bytes, tile_count)
+
+
+#: Packers that take `tile_count` whole tiles in one call and return the bytes
+#: the matching per-tile packer would produce back to back. Called as
+#: ``fn(tensor, num_faces, face_r_dim, tile_count)``. The SrcS slice layout is
+#: not covered: that one still goes tile by tile.
+TILE_BATCH_PACKERS = {
+    DataFormat.MxFp8R: lambda tensor, num_faces, face_r_dim, tile_count: (
+        _pack_mxfp8_tiles(
+            tensor,
+            ml_dtypes.float8_e5m2,
+            MX_FORMAT_MAX_NORMAL[DataFormat.MxFp8R],
+            num_faces,
+            face_r_dim,
+            tile_count,
+        )
+    ),
+    DataFormat.MxFp8P: lambda tensor, num_faces, face_r_dim, tile_count: (
+        _pack_mxfp8_tiles(
+            tensor,
+            ml_dtypes.float8_e4m3fn,
+            MX_FORMAT_MAX_NORMAL[DataFormat.MxFp8P],
+            num_faces,
+            face_r_dim,
+            tile_count,
+        )
+    ),
+    DataFormat.MxFp4: _pack_mxfp4_tiles,
+    DataFormat.MxInt8: _pack_mxint8_tiles,
+    DataFormat.MxInt4: _pack_mxint4_tiles,
+    DataFormat.MxInt2: _pack_mxint2_tiles,
+}

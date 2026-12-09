@@ -19,7 +19,9 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_erisc_router_ct_args.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_stream_regs.hpp"
 
+#include "api/alignment.h"
 #include "internal/ethernet/tunneling.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_context_switch.hpp"
 
 #include <cstdint>
 
@@ -31,11 +33,16 @@ struct EthTxqLinkTransport {
 
     // Assumes !is_busy() -- PLEASE CHECK BEFORE CALLING
     static FORCE_INLINE void send_packet(uint32_t src_addr, uint32_t dest_addr, uint32_t num_bytes) {
-        internal_::eth_send_packet_bytes_unsafe(TXQ_ID, src_addr, dest_addr, num_bytes);
+        uint32_t aligned_bytes = align_power_of_2(num_bytes, ETH_WORD_SIZE_BYTES);  // txq drops a partial last word
+        internal_::eth_send_packet_bytes_unsafe(TXQ_ID, src_addr, dest_addr, aligned_bytes);
     }
 
     static FORCE_INLINE void send_with_context_switch(uint32_t src_addr, uint32_t dest_addr, uint32_t num_bytes) {
-        internal_::eth_send_packet<true>(TXQ_ID, src_addr >> 4, dest_addr >> 4, num_bytes >> 4);
+        // eth_send_packet<true>'s wait, on the one copy of the context switch
+        while (internal_::eth_txq_is_busy(TXQ_ID)) {
+            fabric_run_routing();
+        }
+        internal_::eth_send_packet<false>(TXQ_ID, src_addr >> 4, dest_addr >> 4, num_bytes >> 4);
     }
 
     // Assumes !is_busy()

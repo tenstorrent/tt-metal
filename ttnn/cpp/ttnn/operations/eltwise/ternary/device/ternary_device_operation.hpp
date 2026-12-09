@@ -9,10 +9,10 @@
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/eltwise/ternary/common/ternary_op_types.hpp"
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/experimental/program_descriptor_patching.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 namespace ttnn::operations::ternary {
 
@@ -34,6 +34,9 @@ struct TernaryDeviceOperation {
         std::optional<ScalarVariant> scalar_input_a;
         std::optional<ScalarVariant> scalar_input_b;
 
+        // LERP only: selects the weight-in-[0, 1] kernel (Blackhole).
+        bool fast_interpolate = false;
+
         ttsl::hash::hash_t to_hash() const;
 
         DataType get_dtype() const;
@@ -47,17 +50,16 @@ struct TernaryDeviceOperation {
     };
 
     struct TernaryProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output);
 
-        // Cache-hit re-apply of ALL per-core runtime args, IN PLACE on the cached program -- no
-        // descriptor rebuild and no kernel recompile, but the work split and every shape-dependent
-        // arg is re-derived for the current tensors, via the same shared builder
-        // create_descriptor() uses.
-        static void override_runtime_arguments(
-            tt::tt_metal::Program& program,
+        // Cache-hit re-apply of ALL per-core runtime args and every tensor binding -- no program
+        // rebuild and no kernel recompile, but the work split and every shape-dependent arg is
+        // re-derived for the current tensors, via the same shared builder
+        // create_program_artifacts() uses.
+        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output,
@@ -84,7 +86,8 @@ ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary
     const std::optional<const DataType>& output_dtype = std::nullopt,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
-    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
+    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
+    bool fast_interpolate = false);
 
 ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary(
     ttnn::operations::ternary::TernaryOpType op_type,
@@ -105,7 +108,8 @@ ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary
     const std::optional<const DataType>& output_dtype = std::nullopt,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
-    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
+    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
+    bool fast_interpolate = false);
 
 ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary(
     ttnn::operations::ternary::TernaryOpType op_type,

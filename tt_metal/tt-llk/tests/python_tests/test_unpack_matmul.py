@@ -2,22 +2,27 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-import torch
 from helpers.format_config import DataFormat
 from helpers.golden_generators import (
+    FACE_DIM,
     MatmulGolden,
     TransposeGolden,
     get_golden_generator,
 )
 from helpers.llk_params import (
-    DestAccumulation,
+    ALL_MATH_FIDELITIES,
+    DEST_ACC_MODES,
     DestSync,
-    MathFidelity,
     StochasticRounding,
     Transpose,
-    format_dict,
 )
-from helpers.matmul_sweep import sweep_matmul, sweep_tiny_tiles_matmul
+from helpers.matmul_sweep import (
+    MATMUL_TILE_SHAPE_PAIRS,
+    MATMUL_TINY_IN0_PAIRS,
+    sweep_matmul,
+    sweep_matmul_tile_shape_pairs,
+    sweep_tiny_tiles_matmul,
+)
 from helpers.param_config import input_output_formats, parametrize
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import convert_to_l1_view, generate_face_matmul_data
@@ -37,7 +42,7 @@ from helpers.test_variant_parameters import (
     UNPACK_TRANS_WITHIN_FACE,
 )
 from helpers.tilize_untilize import tilize_block
-from helpers.utils import passed_test
+from helpers.utils import passed_test, result_tensor
 
 # Generate format-aware combinations
 MATMUL_FORMATS = input_output_formats(
@@ -46,7 +51,6 @@ MATMUL_FORMATS = input_output_formats(
         DataFormat.Float32,
     ]
 )
-DEST_ACC_MODES = [DestAccumulation.No, DestAccumulation.Yes]
 STOCHASTIC_ROUNDING_MODES = [
     StochasticRounding.No,
     StochasticRounding.Fpu,
@@ -72,15 +76,18 @@ TINY_TILES_MATMUL_COMBINATIONS = sweep_tiny_tiles_matmul(
     DEST_SYNC_MODES,
 )
 
+# Explicit in0 x in1 tile-shape pairs on top of the tiny-tile sweep (see MATMUL_TILE_SHAPE_PAIRS),
+# and tiny in0 with more than one K tile.
+TINY_TILES_MATMUL_COMBINATIONS += sweep_matmul_tile_shape_pairs(
+    MATMUL_FORMATS, DEST_ACC_MODES, MATMUL_TILE_SHAPE_PAIRS
+) + sweep_matmul_tile_shape_pairs(
+    MATMUL_FORMATS, DEST_ACC_MODES, MATMUL_TINY_IN0_PAIRS, kt_dims=(2,)
+)
+
 
 @pytest.mark.nightly
 @parametrize(
-    math_fidelity=[
-        MathFidelity.LoFi,
-        MathFidelity.HiFi2,
-        MathFidelity.HiFi3,
-        MathFidelity.HiFi4,
-    ],
+    math_fidelity=ALL_MATH_FIDELITIES,
     matmul_config=MATMUL_COMBINATIONS + TINY_TILES_MATMUL_COMBINATIONS,
 )
 def test_unpack_matmul(
@@ -109,15 +116,15 @@ def test_unpack_matmul(
         num_faces=num_faces_in0,
         stimuli_format=formats.input_format,
         input_dimensions=in0_dimensions,  # This will generate the right number of tiles
-        is_matrix_A=True,  # input 0 (SrcB) uses f0,f1 for 2-face mode
-        face_r_dim=(in0_tile_r_dim if in0_tile_r_dim < 16 else 16),
+        wide_tile=in0_tile_c_dim > FACE_DIM,
+        face_r_dim=(in0_tile_r_dim if in0_tile_r_dim < 16 else FACE_DIM),
     )
 
     in1 = generate_face_matmul_data(
         num_faces=num_faces_in1,
         stimuli_format=formats.input_format,
         input_dimensions=in1_dimensions,  # This will generate the right number of tiles
-        is_matrix_A=False,  # input 1 (SrcA) uses f0,f2 for 2-face mode
+        wide_tile=in1_tile_c_dim > FACE_DIM,
     )
 
     in1_golden = in1
@@ -213,12 +220,7 @@ def test_unpack_matmul(
     )
     res_from_L1 = configuration.run().result
 
-    assert len(res_from_L1) == len(
-        golden_tensor
-    ), "Result tensor and golden tensor are not of the same length"
-
-    torch_format = format_dict[formats.output_format]
-    res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
+    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
     # Convert golden tensor to L1 memory view for comparison
     golden_tensor = convert_to_l1_view(

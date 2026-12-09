@@ -9,12 +9,14 @@
 #include "ttnn/operations/experimental/quasar/binary/binary.hpp"
 #include "ttnn/operations/experimental/quasar/binary_ng/device/binary_ng_device_operation.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
+#include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/types.hpp"
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include "ttnn/operations/experimental/quasar/binary/binary_composite.hpp"
 #include "ttnn/operations/eltwise/ternary/ternary.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include "ttnn/operations/eltwise/unary/unary_composite.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 #include "ttnn/operations/matmul/matmul.hpp"
@@ -22,7 +24,7 @@
 #include "ttnn/operations/experimental/quasar/reshape_view/reshape.hpp"
 #include "ttnn/operations/experimental/quasar/to_layout/to_layout_op.hpp"
 #include <variant>
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 
 namespace ttnn::operations::experimental::quasar::binary {
 
@@ -32,7 +34,12 @@ namespace q = ttnn::operations::experimental::quasar::binary;
 
 // nextafter
 Tensor nextafter(const Tensor& input_a, const Tensor& input_b, const std::optional<MemoryConfig>& output_mem_config) {
-    const float eps = tt::tt_metal::hal::get_eps();
+    auto* device = input_a.device();
+    TT_FATAL(device != nullptr, "nextafter input A must be allocated on device");
+    // This chain is wrong in every element: it steps away from b, by a fixed sfpu_eps() that is not one ULP of each
+    // value. In bf16 the step rounds away, and the result is a. Quasar refuses it.
+    TT_FATAL(device->arch() != tt::ARCH::QUASAR, "nextafter is not supported on Quasar");
+    const float eps = tt::tt_metal::experimental::get_device_properties(*device).sfpu_eps();
     Tensor result(input_a);
     {
         Tensor eps_gt(input_a);
@@ -173,7 +180,7 @@ Tensor div(
                 input,
                 value,
                 binary::BinaryOpType::DIV_FLOOR,
-                std::nullopt,
+                output_dtype,
                 output_mem_config,
                 output_tensor,
                 post_activations,
@@ -188,7 +195,7 @@ Tensor div(
                 input,
                 value,
                 binary::BinaryOpType::DIV_TRUNC,
-                std::nullopt,
+                output_dtype,
                 output_mem_config,
                 output_tensor,
                 post_activations,
@@ -207,7 +214,7 @@ Tensor div(
             input,
             value,
             binary::BinaryOpType::DIV,
-            std::nullopt,
+            output_dtype,
             output_mem_config,
             output_tensor,
             post_activations,
@@ -225,7 +232,7 @@ Tensor div(
             input,
             value,
             binary::BinaryOpType::DIV,
-            std::nullopt,
+            output_dtype,
             output_mem_config,
             output_tensor,
             post_activations,
@@ -250,12 +257,28 @@ Tensor div(
     const bool suppress_fap = fast_and_approximate_mode && input.dtype() == DataType::BFLOAT16;
     const bool effective_fap = suppress_fap ? false : fast_and_approximate_mode;
 
+    // A preallocated output pins the result dtype exactly like an explicit dtype does, so the two
+    // have to agree before either can decide how the quotient is rounded.
+    TT_FATAL(
+        !output_dtype.has_value() || !output_tensor.has_value() || *output_dtype == output_tensor->dtype(),
+        "If both output dtype and output tensor are provided, their dtypes should match");
+    const std::optional<const DataType> requested_dtype =
+        output_tensor.has_value() ? std::optional<const DataType>{output_tensor->dtype()} : output_dtype;
+
+    // The quotient has to stay in floating point until it is rounded: narrowing it to an integer
+    // dtype first truncates toward zero, which would turn floor(-3.5) into -3 instead of -4. An
+    // integer destination is therefore filled by a typecast after the rounding step.
+    const bool cast_after_rounding = requested_dtype.has_value() && !tt::tt_metal::is_floating_point(*requested_dtype);
+    const std::optional<const DataType> quotient_dtype =
+        cast_after_rounding ? std::optional<const DataType>{} : output_dtype;
+    const std::optional<Tensor> quotient_output = cast_after_rounding ? std::optional<Tensor>{} : output_tensor;
+
     std::optional<Tensor> divided = q::divide(
         input,
         value,
-        std::nullopt,
+        quotient_dtype,
         output_mem_config,
-        output_tensor,
+        quotient_output,
         post_activations,
         lhs_activations,
         rhs_activations,
@@ -263,10 +286,13 @@ Tensor div(
         sub_core_grids,
         sub_device_id);
 
-    if (rounding_mode == "trunc") {
-        return ttnn::trunc(divided.value(), output_mem_config, output_tensor, sub_core_grids);
+    Tensor rounded = (rounding_mode == "trunc")
+                         ? ttnn::trunc(divided.value(), output_mem_config, quotient_output, sub_core_grids)
+                         : ttnn::floor(divided.value(), output_mem_config, quotient_output, sub_core_grids);
+    if (!cast_after_rounding) {
+        return rounded;
     }
-    return ttnn::floor(divided.value(), output_mem_config, output_tensor, sub_core_grids);
+    return ttnn::typecast(rounded, *requested_dtype, output_mem_config, output_tensor, sub_core_grids);
 }
 
 Tensor div(
@@ -297,7 +323,7 @@ Tensor div(
                 input_a,
                 input_b,
                 binary::BinaryOpType::DIV_FLOOR,
-                std::nullopt,
+                output_dtype,
                 output_mem_config,
                 output_tensor,
                 post_activations,
@@ -312,7 +338,7 @@ Tensor div(
                 input_a,
                 input_b,
                 binary::BinaryOpType::DIV_TRUNC,
-                std::nullopt,
+                output_dtype,
                 output_mem_config,
                 output_tensor,
                 post_activations,
@@ -331,7 +357,7 @@ Tensor div(
             input_a,
             input_b,
             binary::BinaryOpType::DIV,
-            std::nullopt,
+            output_dtype,
             output_mem_config,
             output_tensor,
             post_activations,
@@ -349,7 +375,7 @@ Tensor div(
             input_a,
             input_b,
             binary::BinaryOpType::DIV,
-            std::nullopt,
+            output_dtype,
             output_mem_config,
             output_tensor,
             post_activations,
@@ -374,12 +400,28 @@ Tensor div(
     const bool suppress_fap = fast_and_approximate_mode && input_dtype == DataType::BFLOAT16;
     const bool effective_fap = suppress_fap ? false : fast_and_approximate_mode;
 
+    // A preallocated output pins the result dtype exactly like an explicit dtype does, so the two
+    // have to agree before either can decide how the quotient is rounded.
+    TT_FATAL(
+        !output_dtype.has_value() || !output_tensor.has_value() || *output_dtype == output_tensor->dtype(),
+        "If both output dtype and output tensor are provided, their dtypes should match");
+    const std::optional<const DataType> requested_dtype =
+        output_tensor.has_value() ? std::optional<const DataType>{output_tensor->dtype()} : output_dtype;
+
+    // The quotient has to stay in floating point until it is rounded: narrowing it to an integer
+    // dtype first truncates toward zero, which would turn floor(-3.5) into -3 instead of -4. An
+    // integer destination is therefore filled by a typecast after the rounding step.
+    const bool cast_after_rounding = requested_dtype.has_value() && !tt::tt_metal::is_floating_point(*requested_dtype);
+    const std::optional<const DataType> quotient_dtype =
+        cast_after_rounding ? std::optional<const DataType>{} : output_dtype;
+    const std::optional<Tensor> quotient_output = cast_after_rounding ? std::optional<Tensor>{} : output_tensor;
+
     std::optional<Tensor> divided = q::divide(
         input_a,
         input_b,
-        std::nullopt,
+        quotient_dtype,
         output_mem_config,
-        output_tensor,
+        quotient_output,
         post_activations,
         lhs_activations,
         rhs_activations,
@@ -387,10 +429,13 @@ Tensor div(
         sub_core_grids,
         sub_device_id);
 
-    if (rounding_mode == "trunc") {
-        return ttnn::trunc(divided.value(), output_mem_config, output_tensor, sub_core_grids);
+    Tensor rounded = (rounding_mode == "trunc")
+                         ? ttnn::trunc(divided.value(), output_mem_config, quotient_output, sub_core_grids)
+                         : ttnn::floor(divided.value(), output_mem_config, quotient_output, sub_core_grids);
+    if (!cast_after_rounding) {
+        return rounded;
     }
-    return ttnn::floor(divided.value(), output_mem_config, output_tensor, sub_core_grids);
+    return ttnn::typecast(rounded, *requested_dtype, output_mem_config, output_tensor, sub_core_grids);
 }
 
 Tensor div_no_nan(
@@ -564,6 +609,12 @@ Tensor floor_div(
 }
 
 Tensor floor_div(const Tensor& input_a, const Tensor& input_b, const std::optional<MemoryConfig>& output_mem_config) {
+    // With an fp32 operand on Quasar, this chain returns wrong results, and how many depends on the kernels that ran
+    // before it. Each of its steps on its own is right.
+    TT_FATAL(
+        input_a.device()->arch() != tt::ARCH::QUASAR ||
+            (input_a.dtype() != DataType::FLOAT32 && input_b.dtype() != DataType::FLOAT32),
+        "floor_div: float32 is not supported on Quasar");
     Tensor temp = div(input_a, input_b, false, std::nullopt, std::nullopt, output_mem_config);
     Tensor result = div(input_a, input_b, false, "floor", std::nullopt, output_mem_config);
     // floor(nan, inf, -inf) = nan, inf, -inf
@@ -699,9 +750,8 @@ Tensor pow(
     float exponent,
     const std::optional<MemoryConfig>& output_mem_config,
     const std::optional<Tensor>& output_tensor) {
-    float exponent_floor = std::floor(exponent);
-    if (static_cast<int32_t>(exponent_floor) == exponent) {
-        int32_t exp = exponent;
+    if (ttnn::operations::unary::utils::is_int32_integer(exponent)) {
+        const auto exp = static_cast<int32_t>(exponent);
         return pow(input_a, exp, output_mem_config, output_tensor);
     }
     return ttnn::power(input_a, exponent, output_mem_config, output_tensor);
