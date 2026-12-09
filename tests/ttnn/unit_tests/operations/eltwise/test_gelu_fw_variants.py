@@ -411,7 +411,11 @@ def test_gelu_tanh_negative_tail(device, torch_dtype, tt_dtype):
     | fp32  | relative error <= 2e-5                   |
     | bf16  | <= 1 ULP from the correctly rounded value |
     """
-    x = torch.linspace(-9.5, -1.0, 1024).to(torch_dtype).reshape(1, 1, 32, 32)
+    x = torch.linspace(-9.5, -1.0, 1024, dtype=torch_dtype)
+    if torch_dtype == torch.float32:
+        # The exponential is subnormal here but its product with x is still normal.
+        x[:3] = torch.tensor([-10.0625, -10.03125, -10.0])
+    x = x.reshape(1, 1, 32, 32)
     x64 = x.double()
     u = math.sqrt(2.0 / math.pi) * (x64 + 0.044715 * x64**3)
     expected = (x64 / (1.0 + torch.exp(-2.0 * u))).to(torch_dtype)
