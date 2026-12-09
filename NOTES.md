@@ -74,3 +74,10 @@ decision; the unrelated failing commit hook; the landing race with task 1633.
   Records: /home/smarton/fasth3/data/t1654/out/t1654-{a,b}-{base,head}/, verdict /home/smarton/fasth3/data/t1654/out/VERDICT.txt.
 - Next: when the rc file is there, read VERDICT.txt; rc 0: copy it to tt-project/t1654/VERDICT.txt, commit, then step 4
   (land branch at c1c2bd5c8ad3, checks, push, notes, serve file, receipt for o569, undo + close #8715 and #8716).
+- 10:52 EST: pair (a) holds (read on the lane): base a3bcb6465a02 rung off and head c1c2bd5c8ad3 default both at rung
+  82688, frames sha256 56f7448572d6f8e7..., audio fd4b87a59fdb72d5...; call 17.551 s (load 3.73) against 17.611 s
+  (load 4.06). Pair (b) rendering. Land worktree: /home/smarton/fasth3/data/t1654/land, branch
+  `ttp/t1654-flash-first-last-floor-rung-keyed-by-can-land` at c1c2bd5c8ad3 (the h2 worktree is gone). 76 added lines,
+  `ttp slop` clean. `ttp checks --target origin/ltx-rt --detach` started there at 10:50 EST: output and rc in
+  tt-project/state/runs/6305/checks.{out,rc}. Draft of the sulphur note: tt-project/t1654/note-sulphur.txt
+  (fill @A_HEAD@, @A_LOAD@, @B_HEAD@, @B_LOAD@). Ledger entries to close after the undo: #8715, #8716.
