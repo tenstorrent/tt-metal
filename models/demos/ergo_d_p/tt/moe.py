@@ -10,10 +10,12 @@ all of it with ``n_groups=1`` and sentinel-marks the pad rows of a chunk. The pe
 and the dispatch read are derived on device from the chunk metadata (``moe_padding_config``) into one persistent
 tensor, so a captured trace stays right for every chunk. Dispatch, combine and the weighted reduce are the
 DeepSeek expert-parallel modules GPT-OSS prefill composes (EP=32, 8 experts per chip, one dispatch group per
-mesh column). All local experts run in one ``unified_routed_expert_moe`` launch, bounded by each expert's real
-token count on device: its ungated ReLU^2 activation reads only the up and down weights and computes
-``relu(x @ up)^2``, with no gate projection. Its weights sit DRAM ND-sharded (DeepSeek's placement), so each core reads
-its N slice in one request per K-row. Each expert's output RMSNorm then runs in place on its real rows, all local
+mesh column). All local experts run in one ``flat_routed_expert`` launch (Kimi K3's and GLM-5.3's spatial pipeline),
+bounded by each expert's real token count on device: its ungated ReLU^2 kind reads only the up and down weights and
+computes ``relu(x @ up)^2``, with no gate projection, at the references' precision (LoFi, fp32 down accumulation).
+Its weights sit in the flat plan's DRAM bank layout, laid out on device by ``flat_gather`` from the per-expert tensors
+of the weight cache, so the cache keeps one layout. The pinned down ring does not fit L1 at Ergo's width, so the plan
+runs unpinned. Each expert's output RMSNorm then runs in place on its real rows, all local
 experts in one ``routed_expert_rms_norm`` launch; it has to sit between the expert and the weighted sum, so it cannot
 fold into the down projection. The output stays reduce-scattered over TP, the residual stream's layout.
 """
@@ -32,16 +34,26 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_dispatch import TtDispatchModule
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import padding_config_tensor
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_routing_setup import TtMoERoutingSetup
 from models.demos.deepseek_v3_d_p.tt.moe.tt_reduce import TtReduceModule
-from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import routed_expert_weight_memory_config
+from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import (
+    flat_face_map,
+    flat_weights_module,
+    gather,
+    gather_batches,
+)
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 
 from .mlp import ReluSquaredMLP
 from .norm import load_tp_row, tp_rms_norm
 
+moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
+
 DISPATCH_CAPACITY_FACTOR = 2
 # Swept on one chip at 1,280 x 8,192 x 256.
 ROUTER_GRID = ttnn.CoreCoord(8, 10)
 ROUTER_IN0_BLOCK_W = 16
+FLAT_PIN = 0  # (the pinned down ring does not fit L1)
+GATHER_EXPERTS = 4  # (local experts a flat_gather batch)
+_FACE_MAPS: dict = {}  # plan inputs -> gather_batches: the same every layer
 
 
 class ErgoMoE:
@@ -131,10 +143,11 @@ class ErgoMoE:
         )
         bias_row.deallocate(True)
         weights_mapper = ExpertMapping.get_weights_mesh_mapper(mesh_device)
-        self.up, self.down, self.expert_norm = [], [], []
-        for local in range(self.experts_per_chip):
-            up_w, down_w = routed[local] if routed else (None, None)
-            for tensors, w, name in ((self.up, up_w, "up"), (self.down, down_w, "down")):
+
+        def sources(local):
+            """Local expert ``local``'s cached up and down weights in DRAM, as flat_gather's sources."""
+            out = []
+            for w, name in zip(routed[local] if routed else (None, None), ("up", "down")):
                 host = ttnn.as_tensor(
                     w,
                     dtype=expert_dtype,
@@ -143,8 +156,46 @@ class ErgoMoE:
                     cache_file_name=get_cache_file_name(cache_path, f"expert_{local}_{name}"),
                 )
                 host = ttnn.squeeze(ttnn.squeeze(host, dim=0), dim=0)
-                memory_config = routed_expert_weight_memory_config(mesh_device, host.shape[-1], dram_nd_sharded=True)
-                tensors.append(ttnn.to_device(host, mesh_device, memory_config=memory_config))
+                out.append(ttnn.to_device(host, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+            return out
+
+        fw = flat_weights_module()
+        self.flat_activation = fw.ACTS["relu2"]
+        self.flat_plan = moe_block_utils.flat_routed_expert_plan(
+            mesh_device,
+            hidden,
+            inter,
+            self.experts_per_chip,
+            num_experts,
+            self.max_tokens,
+            weights_bf8=expert_dtype == ttnn.bfloat8_b,
+            pin=FLAT_PIN,
+            activation=self.flat_activation,
+        )
+        lay = self.flat_plan.as_dict()
+        key = (hidden, inter, self.experts_per_chip, self.max_tokens, expert_dtype)
+        if key not in _FACE_MAPS:
+            face_map = flat_face_map(hidden, inter, self.experts_per_chip, lay)
+            _FACE_MAPS[key] = gather_batches(
+                face_map, (hidden // ttnn.TILE_SIZE) * (inter // ttnn.TILE_SIZE), self.experts_per_chip, GATHER_EXPERTS
+            )
+        shapes = fw.flat_weight_shapes(hidden, inter, self.experts_per_chip, lay)
+        self.flat_weights = {
+            n: fw.uninitialized_bank_sharded(*shapes[n], lay["dram_banks"], expert_dtype, mesh_device)
+            for n in ("w_gu", "w_d")
+        }
+        for e0, e1, batch in _FACE_MAPS[key]:
+            pairs = [sources(local) for local in range(e0, e1)]
+            # (no gate: its source slot is never read)
+            srcs = [t for up_src, down_src in pairs for t in (up_src, up_src, down_src)]
+            for n, (pages, face_map) in batch.items():
+                gather(mesh_device, srcs, face_map, self.flat_weights[n], pages=pages)
+            for pair in pairs:
+                for t in pair:
+                    ttnn.deallocate(t)
+        self.flat_done = moe_block_utils.create_flat_routed_expert_done_words(mesh_device, self.flat_plan)
+        self.expert_norm = []
+        for local in range(self.experts_per_chip):
             self.expert_norm.append(
                 ttnn.as_tensor(
                     norms[local] if norms else None,
@@ -237,14 +288,6 @@ class ErgoMoE:
             transpose_mcast=False,
             fuse_batch=True,
         )
-        # Kimi K3.1 / GLM-5.3: bfp4 experts at LoFi.
-        self.expert_compute = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(),
-            math_fidelity=ttnn.MathFidelity.LoFi,
-            math_approx_mode=False,
-            fp32_dest_acc_en=True,
-            packer_l1_acc=True,
-        )
         self.norm_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
         )
@@ -252,17 +295,19 @@ class ErgoMoE:
 
     def _experts(self, dispatched, counts, offsets):
         """All local experts in one launch, then all their output RMSNorms in place in another."""
-        out = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+        out = ttnn.experimental.moe_block.flat_routed_expert(
             dispatched,
-            offsets,
             counts,
+            offsets,
             self.global_expert_idx,
-            [],
-            self.up,
-            self.down,
-            max_dispatched_tokens_per_expert=self.max_tokens,
-            compute_kernel_config=self.expert_compute,
-            activation=ttnn.RoutedExpertActivation.ReluSquared,
+            self.flat_weights["w_gu"],
+            self.flat_weights["w_d"],
+            self.flat_done,
+            self.config.moe_intermediate_size,
+            self.max_tokens,
+            activation=self.flat_activation,
+            pin=FLAT_PIN,
+            down_fp32=True,
         )
         return ttnn.experimental.deepseek_prefill.routed_expert_rms_norm(
             out,
