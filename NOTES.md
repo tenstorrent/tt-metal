@@ -189,3 +189,41 @@ Left (in order):
    f45ee407c95d, else cherry-pick again and check the build key): tests by id on yyz2-c31u02, `ttp checks`, opus
    ponytail review, `ttp push --detach`, `landed:` note, note to sulphur, LTX-RT-SERVE.txt line 1 (backup .bak-1209p).
 4. `CHAIN1667 FAILED: <step>`: quote the job's last 20 lines and first error line (`$D/chain/<tag>.log`), fix, relaunch.
+
+## Run 6411 (17:07-17:35 EST, 12-09): host reboot, chain started again on a new land head
+
+- The project host rebooted at 17:02 EST (its device broker's power cycle): run 6404 was cut and its chain died before
+  any job. Its scratch files (`done`, `g.sh` in the root's tt-project/t1667, /tmp/t1667gate) are gone; `tp-commit --check` clean.
+- Ponytail lane (opus) on the rung diff: one block, the new test repeated the ladder alignment check of
+  `test_preset_bucket_ladder_is_aligned[ref2va]`; fixed (that line and the 204544 case removed). Claims of the commit
+  message verified from the code (212,887 rows at most for 13 s; 223,616 and 233,711 for 14 s and 15 s; warm-up one more
+  shape; nothing hard-codes the ladder). Caveat it found: the 212,887 bound needs the Qwen video processor's frame shrink
+  that ships with the weights (858 tokens a frame block); without it the count is 214,987 and the request takes 240,640 as before.
+- NEW rung land head: 4ffa7ad671bf4b0836989f0cf32fe37506ed8fb5 on branch `...--land-rung` (= ltx-rt f45ee407c95d + the
+  rung, +15/-1; differs from 88aa69b23bb0 by two deleted test lines; build key a29b7b89691c). `ttp checks --target
+  origin/ltx-rt` passed on it (4 checks, run 6411). Same test fix on this branch: 8f16d1b9b156.
+  Base evidence of the test: on 1eb139608025 the cases 211183 and 212887 select 240640 (2 failed), run 6381 on yyz2-c31u02.
+- RULE-1667.txt: addendum of 17:20 EST (root commits 054bb2ee9748, e972f2a1fc9b): tree f45ee407c95d + rung, head
+  4ffa7ad671bf, box yyz2-d30u08, the timing job as first read. Written before any clip.
+- Queue order of the coordinator (17:10 EST): task 1672 first, then this task, then 1668, 1669, 1673. chain1667.sh
+  (root commit 5ba823d52ea4): while task 1672 is `running` the chain takes the lock only when it is free and nobody
+  queues; else it queues in arrival order (`ttp lock --timeout 1520`). One job per lock hold.
+- Chain: `ttp detach t1667-chain3 ... chain1667.sh 4ffa7ad671bf...` (pid 1786056), log
+  `tt-project/state/runs/6411/t1667-chain3.log`, rc file `t1667-chain3.rc` beside it, state
+  `/home/smarton/fasth3/data/t1667/chain/state` (the 88aa state is in `chain-88aa69b23bb0/`). Ledger #8778 (tree-4ffa7ad671bf
+  on yyz2-d30u08) beside #8773; #8774 (yyz2-c31u02); #8760, #8761 (f201, not reachable: renew, do not undo).
+- Steps left in the chain: stage, timing-1 (builds the HyperFlow leaf, about 457 s, exits 7), timing-2 (the row), then
+  old, new, streams to yyz2-c31u02, measure. `CHAIN1667 DONE: timing only (...)` when the saving is under 0.5 s a step.
+
+### Next step (a wake, when `ttp detach --check tt-project/state/runs/6411/t1667-chain3.rc` passes)
+1. `tail -n 30 tt-project/state/runs/6411/t1667-chain3.log`; `cat /home/smarton/fasth3/data/t1667/out/timing/done`.
+   `ttp note "FIRST: OLD <s> / NEW <s> a step (steps 2-4), saving <s>, load <l>, job <tag>"`.
+   Under 1.5 s a step: nothing lands (stop rule b); hand off the rows as a proposal (with the pair if it ran).
+2. `CHAIN1667 DONE`: read `/home/smarton/fasth3/data/t1667/out/measure.json` by RULE-1667.txt (gain line from the pair's
+   own steps 2-8); look at the difference video and the crops on yyz2-c31u02 (`/mnt/raid/smarton/fasth3-t1667/pair/out`)
+   before a number is quoted; VBench only if PSNR is under 40 dB (fasth3-score).
+3. Pass and saving >= 1.5 s: check origin/ltx-rt is still f45ee407c95d (else cherry-pick 4ffa7ad671bf onto the tip, check
+   the build key, `ttp checks` again), `git switch ...--land-rung`, `ttp push --detach`, switch back; then the `landed:`
+   note, the note to sulphur (one more warm-up shape, no switch), LTX-RT-SERVE.txt line 1 (backup .bak-1209p).
+4. `CHAIN1667 FAILED: <step>`: last 20 lines and first error line of `/home/smarton/fasth3/data/t1667/chain/<tag>.log`, fix,
+   launch the same command again (it resumes from the state file).
