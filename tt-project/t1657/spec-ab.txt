@@ -1,0 +1,8 @@
+# blx04 reason: the ErosMax weight file and its caches exist only on blx04 (40 GB; a lane copy at 3.4 MB/s is over 20 min).
+ID=t1657-ab
+TASK=t1657
+CONFIG=t1657-ab
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1657
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1657/run1657.sh 570 c66a4ba22f62030d4fdff242e4de5dbb7e8174a4:B 48f9f6a47a132eb8f95c11758282dfad0ab946db:A,K
