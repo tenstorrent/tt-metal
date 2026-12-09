@@ -27,3 +27,27 @@ bean-off still in place; no ledger entry, no FYI notes, no staging started.
    ledger entries, FYI notes to Quad, tt-buddy, sulphur; `ttp detach` fasth3-checks-stage yyz2-c31u02;
    scoring chain (stage, parity clip, parity file, bean-off removed).
 3. Hand-off with HOSTS / SCORING / CHECKS-OVERFLOW lines.
+
+## 19:29 EST 12-08 (after compaction 4)
+
+Gate analysis for yyz2-c31u02 while Quad's soak 15422 runs there (to 19:11 EST 12-09):
+- scoring: only `quad_ok()` in bin/fasth3-score-bean refuses (Quad's row reads busy); the on-host guard
+  already exempts processes under /mnt/raid/smarton/ (Quad's soak), and `free_cpus()` keeps scoring off
+  weka's 0-3,32-35 and off the CPU list of any pinned process of ours (task 1536's render).
+- checks overflow: three refusals: spill-pre's Quad-row rule, spill-pre's tt-buddy-row rule, and
+  fasth3-checks-wrap's `busy()` (cgroup tray-reliability, a traytest- path, a chip open).
+
+Design (the coordinator's decision of 19:15 EST: c31u02 counts as usable for CPU-only work while Quad's
+row reads no for the tray repair):
+- A. DONE in the harness tree, uncommitted: bin/fasth3_cpu_only.py + bin/fasth3-boxes-cpu-only.txt
+  (yyz2-c31u02 until 2026-12-15). `row_ok(alias, what)`: the decision when Quad's `what` is Quad's own
+  run (`#<task>`) or the repair, "" for a loan, a customer, a serving worker.
+- B. DONE, uncommitted: `quad_ok()` in bin/fasth3-score-bean asks it.
+- C. open: bin/fasth3-checks-spill-pre (Quad row, tt-buddy row) asks it.
+- D. open: bin/fasth3-checks-wrap with `<stage>/cpu-only` on the box lets Quad's soak processes pass.
+
+Next, in order: run bin/tests/test_fasth3_score_bean.py, add a test, commit in the harness repo by path
+(never project.json); FYI notes to Quad, tt-buddy, sulphur; ledger entry; save bean-off to
+tt-project/t1551/bean-off.was and remove it (the stage refuses while it exists; the route stays shut by
+the missing parity file); detached chain tt-project/t1551/chain1551.sh (stage -> parity clip -> parity
+file -> up --fresh; markers in /home/smarton/fasth3/data/t1551/); then C and D and the checks stage.

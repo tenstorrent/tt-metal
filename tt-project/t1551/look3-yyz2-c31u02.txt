@@ -1,0 +1,29 @@
+00:25:21 UTC
+pid=358002 comm=bash chip=0 tr=1 rssM=6 ni=0 cwd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test exe=/usr/bin/bash cg=0::/system.slice/tray-reliability.service  cmd=bash /mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/reliability.sh --log /mnt/raid/smarton/t154
+pid=358218 comm=python3 chip=0 tr=1 rssM=19 ni=0 cwd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test exe=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/python/bin/python3.10 cg=0::/system.slice/tray-reliability.service  cmd=python3 /mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/reliability/telemetry.py --log /mnt/raid
+pid=358227 comm=bash chip=0 tr=1 rssM=3 ni=0 cwd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test exe=/usr/bin/bash cg=0::/system.slice/tray-reliability.service  cmd=bash /mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/reliability/tm_hsc.sh 
+pid=358233 comm=bash chip=0 tr=1 rssM=4 ni=0 cwd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test exe=/usr/bin/bash cg=0::/system.slice/tray-reliability.service  cmd=bash /mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/reliability/tm_hsc.sh --brick-mux 
+pid=358236 comm=journalctl chip=0 tr=1 rssM=10 ni=0 cwd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test exe=/usr/bin/journalctl cg=0::/system.slice/tray-reliability.service  cmd=journalctl -k -f -n 0 -o short-unix --no-pager 
+pid=362228 comm=timeout chip=0 tr=1 rssM=2 ni=0 cwd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test exe=/usr/bin/timeout cg=0::/system.slice/tray-reliability.service  cmd=timeout -k 60 8043 bash -c cd /mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test && TRAY_STOP_FILE=
+pid=362230 comm=run.sh chip=0 tr=1 rssM=13 ni=0 cwd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/traytest/hc exe=/usr/bin/bash cg=0::/system.slice/tray-reliability.service  cmd=/bin/bash /mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/traytest/hc/run.sh --auto-workaround 
+pid=362745 comm=run.sh chip=0 tr=1 rssM=9 ni=0 cwd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/traytest/hc exe=/usr/bin/bash cg=0::/system.slice/tray-reliability.service  cmd=/bin/bash /mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/traytest/hc/run.sh --auto-workaround 
+pid=378972 comm=run.sh chip=0 tr=1 rssM=12 ni=0 cwd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/traytest/hc exe=/usr/bin/bash cg=0::/system.slice/tray-reliability.service  cmd=/bin/bash /mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/traytest/hc/run.sh --auto-workaround 
+pid=379013 comm=run.sh chip=0 tr=1 rssM=12 ni=0 cwd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/traytest/hc exe=/usr/bin/bash cg=0::/system.slice/tray-reliability.service  cmd=/bin/bash /mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/traytest/hc/run.sh --auto-workaround 
+pid=379022 comm=bash chip=0 tr=1 rssM=3 ni=0 cwd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/traytest/hc exe=/usr/bin/bash cg=0::/system.slice/tray-reliability.service  cmd=bash /mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/traytest/hc/lib/../fleet/../metal_call.sh /
+pid=379165 comm=python3 chip=0 tr=1 rssM=29 ni=0 cwd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/traytest/hc exe=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/python/bin/python3.10 cg=0::/system.slice/tray-reliability.service  cmd=python3 /mnt/raid/smarton/t15422/rel/raw/c1-s1-regular-1208-1620/run_bh-glx-803-c31u02_20261209T002003Z/fleet/
+pid=393557 comm=python3 chip=0 tr=1 rssM=22 ni=0 cwd=/mnt/raid/smarton/t15422/rel/raw/c1-s1-regular-1208-1620/run_bh-glx-803-c31u02_20261209T002003Z/fleet/busbar/hc/metal/metal-tree/tools/scaleout/exabox/health_check_test_suite exe=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/python/bin/python3.10 cg=0::/system.slice/tray-reliability.service  cmd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/traytest/venv/bin/python3 -m diag.captures poll 
+pid=404314 comm=python3 chip=0 tr=1 rssM=57 ni=0 cwd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/tray-test/traytest/hc exe=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/python/bin/python3.10 cg=0::/system.slice/tray-reliability.service  cmd=/mnt/raid/smarton/traytest-t15372-c12567b3/traytest/python/bin/python3 -s -c import sys; sys.argv[0] = "tt-smi
+bash: line 6: /proc/409133/cgroup: No such file or directory
+bash: line 6: /proc/409341/cgroup: No such file or directory
+bash: line 6: /proc/409342/cgroup: No such file or directory
+bash: line 6: /proc/409364/cgroup: No such file or directory
+bash: line 6: /proc/409453/cgroup: No such file or directory
+bash: line 6: /proc/409454/cgroup: No such file or directory
+bash: line 6: /proc/409463/cgroup: No such file or directory
+bash: line 6: /proc/409466/cgroup: No such file or directory
+bash: line 6: /proc/409468/cgroup: No such file or directory
+bash: line 6: /proc/409470/cgroup: No such file or directory
+bash: line 6: /proc/409471/cgroup: No such file or directory
+bash: line 6: /proc/409472/cgroup: No such file or directory
+count=15
+load average: 3.93, 5.00, 9.49
