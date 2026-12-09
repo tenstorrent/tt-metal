@@ -17,7 +17,7 @@
 // builds the per-core work list and runs on a cache miss only.
 namespace ttnn::operations::normalization::group_norm::planner {
 
-// Planner constants (the tunables; the source selects exactly these values).
+// Planner constants (the tunables).
 constexpr uint32_t CHUNK_TILES_TARGET = 32;  // streaming quantum target (tiles per chunk)
 constexpr uint32_t D_IN = 2;                 // TILE input stream depth (chunks)
 constexpr uint32_t D_IN_MIN = 1;             // last-resort TILE stream depth when D_IN chunks leave no L1 plan
@@ -67,8 +67,8 @@ struct PlanInputs {
     bool out_l1 = false;
     Formats fmt;
     uint32_t grid_x = 0, grid_y = 0;  // device->compute_with_storage_grid_size()
-    // l1_cb_budget() measured before the output exists: by the entry, before the prim
-    // allocates the output (a caller's L1 output_tensor, when it is not the input, is excluded from the scan).
+    // l1_cb_budget(), measured by the caller before the output is allocated (a caller's L1 output tensor, when it is
+    // not the input, is excluded from the scan).
     uint64_t l1_budget = 0;
     uint32_t l1_num_banks = 0;  // out_l1: the L1 interleaved output's bank count
     // Sharded input (shard spec of the input's memory config).
@@ -84,6 +84,26 @@ struct PlanInputs {
 
 // The scalar plan (without the work list). Every field below except l1_budget, footprint and
 // K_max fixes the compiled program and is part of the program key.
+//
+// Glossary (counts; "tiles" are 32x32 tiles, "rows" tile rows):
+//   N, HW, C, G   images, positions per image (H * W), channels, groups; Cg = C / G channels per group
+//   Ht, Wt        tile rows per image, tile columns (interleaved: ceil(HW / 32), ceil(C / 32))
+//   span_tiles    interleaved: tiles in the narrowest column span holding whole groups and whole tiles
+//                 (lcm(Cg, 32) / 32); gps the groups in that span; S the spans across C
+//   gx            column slices C is cut into (interleaved: whole spans; sharded: shard columns)
+//   W             tile columns of one slice; G_core the groups in it (group lanes, at most MAX_GROUP_LANES)
+//   U             statistic units, one per (image, slice) = N * gx: each has its own mean and variance
+//   P             cores available (sharded: the shard grid); cpi cores per unit (a unit's rows split across cpi
+//                 cores, whose partial moments are gathered on the unit's root core); interleaved, 1 when U >= P (a
+//                 core takes whole units)
+//   rows_core_max most tile rows one core holds; h tile rows per chunk; T = h * W tiles per chunk
+//   B_max         chunks per core (ceil(rows_core_max / h)); K_max chunks the budget could keep in L1;
+//                 K_alloc chunks kept resident; stream = K_alloc < B_max (the rest re-read through the ring)
+//   R             tile rows of gathered partials per unit (ceil(gather_rows * cpi / 32))
+//   NU, NSEG      sharded: most images one band of shard rows spans, most image segments on one core (1 and 1
+//                 interleaved)
+//   map_period    channels per period of the group map (W * 32 interleaved, the shard width sharded)
+//   vc_last       valid channels of the last slice (col_mask when it is short of W * 32)
 struct Plan {
     uint32_t N = 0, HW = 0, C = 0, G = 0, Ht = 0, Wt = 0, Cg = 0;
     uint32_t span_tiles = 0, gps = 0, S = 0, gx = 0, W = 0, G_core = 0, U = 0, P = 0, cpi = 0;
@@ -121,6 +141,7 @@ struct Plan {
     // builds the gamma / beta maps there. Only planned when no plan with a separate group map fits L1.
     bool map_aliased = false;
     Formats fmt;
+    bool operator==(const Plan&) const = default;
 };
 
 // One per used core, in distribute_work's order.
