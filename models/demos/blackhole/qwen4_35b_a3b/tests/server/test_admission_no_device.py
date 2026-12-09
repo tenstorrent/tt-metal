@@ -300,6 +300,10 @@ def test_boot_refuses_a_pool_that_cannot_hold_one_full_request(expect_error):
     check_pool_holds_a_request(ok.kv, CONTEXT)
     with expect_error(ValueError, "159 data pages, one request of max_model_len 20352 needs 160"):
         check_pool_holds_a_request(Rig(data_pages=159).kv, CONTEXT)
+    uneven = Rig(data_pages=160)
+    uneven.kv.pools[1].n_pages -= 1  # the smallest pool decides
+    with expect_error(ValueError, "159 data pages"):
+        check_pool_holds_a_request(uneven.kv, CONTEXT)
 
 
 def test_admit_promises_but_evicts_nothing_and_the_bind_evicts_what_it_needs():
