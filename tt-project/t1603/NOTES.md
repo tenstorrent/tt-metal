@@ -255,3 +255,21 @@ NEXT (on wake, `ttp detach --check .../runs/6156/lanex1603.rc` passes)
   means1603.py -> t1603-mp4/w10/means-w10.txt. Last log line AFTER1603X DONE rc=<n>
   (tt-project/state/runs/6156/lanex1603.log, rc file lanex1603.rc).
 - NEXT: unchanged, the NEXT list of 'State 04:35 EST 12-09' above (steps 1-3).
+
+## State 05:20 EST 12-09 (run 6183): closed out, hand-off done
+
+- Chain lanex1603 ended rc 0 (run 6156's log). 10 s 1536x672, rung 73728 on/off, seeds 42 and 43 rendered on lane
+  yyz2-c21u08 (jobs t1603-on-092714 / t1603-off-092714, one hold of 278 s), rows on yyz2-c31u02.
+- Three-seed means (seeds 44, 42, 43; `t1603-mp4/w10/means-w10.txt`): flicker text 19.724/19.221 x1.026, leaves
+  20.202/20.365 x0.992, held 0/0, hitch 1.344/1.302 x1.032, kept_min 0.113/0.118 (-0.004): every deciding line of the
+  tracking shot holds. Seconds a call ON 14.582, OFF 14.929 (-0.347 s; forward 2.037/2.104), ON 1.04 s over 13.54 s.
+- Background row: posted only (the rule lets it decide on sc1). Seed 42 not measurable, seed 43 0.684 outside the
+  tool's range (static share 0.116 against 0.426), seed 44 1.056. means-w10.txt prints "miss: background"; that is the
+  script's sc1 wording, on the tracking shot the row decides nothing. By eye (subagent, stills): no new artifact; on
+  seed 43 a possible slow stretch of what enters from the right in ON, which stills cannot settle.
+- Written: TABLE.txt section 6 (three-seed block under the w10 block, NOT CHECKED line), table1611.py (commit
+  2cc3e2c9f465) and SHAPES-72.txt (213 lines), one ROWS note, closing note to sulphur (queued, sha256 b817f301ea3b,
+  with the decision line on rung 109568), obligation progress and receipt on o569.
+- No code changed, nothing pushed. Follow-up named in result.json: an sc1 pair (three seeds, on/off) at 10 s 1536x672
+  on a lane box to read the background row on the rule's deciding scene, plus a landmark track of the seed-43 pair.
+- NEXT: nothing in this task.
