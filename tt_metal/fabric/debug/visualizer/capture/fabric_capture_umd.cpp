@@ -30,12 +30,12 @@ namespace tt::tt_fabric::capture {
 namespace {
 
 // UMD's core for a capture core: an Ethernet core, in translated coordinates.
-tt::umd::CoreCoord make_umd_eth_core(CoreXY core) {
+tt::umd::CoreCoord make_umd_eth_core(manifest::CoreCoordinates core) {
     return tt::umd::CoreCoord(core.x, core.y, tt::CoreType::ETH, tt::CoordSystem::TRANSLATED);
 }
 
-CoreXY make_core_xy(const tt::umd::CoreCoord& core) {
-    return CoreXY{.x = static_cast<uint32_t>(core.x), .y = static_cast<uint32_t>(core.y)};
+manifest::CoreCoordinates make_core_coordinates(const tt::umd::CoreCoord& core) {
+    return manifest::CoreCoordinates{.x = static_cast<uint32_t>(core.x), .y = static_cast<uint32_t>(core.y)};
 }
 
 // How many small reads time each candidate channel.
@@ -122,7 +122,7 @@ ClusterFacts collect_umd_cluster_facts(tt::umd::Cluster& cluster) {
         found.eth_cores_by_channel.reserve(soc.get_num_eth_channels());
         for (uint32_t channel = 0; channel < soc.get_num_eth_channels(); ++channel) {
             found.eth_cores_by_channel.emplace_back(
-                make_core_xy(soc.get_eth_core_for_channel(channel, tt::CoordSystem::TRANSLATED)));
+                make_core_coordinates(soc.get_eth_core_for_channel(channel, tt::CoordSystem::TRANSLATED)));
         }
 
         // Discovery reports a stalled heartbeat at the core it checked, in that core's coordinate system.
@@ -135,7 +135,8 @@ ClusterFacts collect_umd_cluster_facts(tt::umd::Cluster& cluster) {
                 }
                 facts.skipped_cores.push_back(DiscoverySkippedCore{
                     .asic_id = found.asic_id,
-                    .core = make_core_xy(soc.translate_coord_to(heartbeat->data().core, tt::CoordSystem::TRANSLATED)),
+                    .core = make_core_coordinates(
+                        soc.translate_coord_to(heartbeat->data().core, tt::CoordSystem::TRANSLATED)),
                     .reason = heartbeat->message(),
                 });
             }
@@ -164,11 +165,12 @@ UmdDeviceReader::UmdDeviceReader(std::optional<std::string> cluster_id) {
 
 UmdDeviceReader::~UmdDeviceReader() = default;
 
-void UmdDeviceReader::read_l1(int32_t chip, CoreXY core, uint64_t address, std::span<std::byte> out) {
+void UmdDeviceReader::read_l1(
+    int32_t chip, manifest::CoreCoordinates core, uint64_t address, std::span<std::byte> out) {
     cluster_->read_from_device(out.data(), chip, make_umd_eth_core(core), address, out.size());
 }
 
-uint32_t UmdDeviceReader::read_register(int32_t chip, CoreXY core, uint64_t address) {
+uint32_t UmdDeviceReader::read_register(int32_t chip, manifest::CoreCoordinates core, uint64_t address) {
     uint32_t value = 0;
     cluster_->read_from_device_reg(&value, chip, make_umd_eth_core(core), address, sizeof(value));
     return value;

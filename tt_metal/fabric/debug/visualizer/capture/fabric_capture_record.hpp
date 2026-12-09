@@ -54,11 +54,11 @@ struct RouterRecord {
 
 // One chip in the record: where the reader found it, and its routers.
 struct ChipRecord {
-    // The chip's path, such as "M0/C7".
-    std::string path;
+    // The chip, written as its path, such as "M0/C7".
+    FabricNodeId path{MeshId{0}, 0};
     manifest::HexU64 asic_id;
     // The reader's id for the chip, when it found the chip.
-    std::optional<int32_t> chip;
+    std::optional<int32_t> reader_chip_id;
     ChipLocation location = ChipLocation::FOUND;
     // In the manifest's order.
     std::vector<RouterRecord> routers;

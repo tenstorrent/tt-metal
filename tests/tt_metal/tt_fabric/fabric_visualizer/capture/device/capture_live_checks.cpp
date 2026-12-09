@@ -46,6 +46,7 @@
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_targets.hpp"
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_umd.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 #include "../../manifest/support/manifest_checks.hpp"
 
@@ -103,17 +104,17 @@ std::vector<uint64_t> collect_stream_register_addresses(const manifest::Router& 
     return {addresses.begin(), addresses.end()};
 }
 
-std::byte get_fake_l1_byte(int32_t chip, capture::CoreXY core, uint64_t address) {
+std::byte get_fake_l1_byte(int32_t chip, manifest::CoreCoordinates core, uint64_t address) {
     return static_cast<std::byte>((address + static_cast<uint64_t>(chip) + core.x) & 0xff);
 }
 
-uint32_t get_fake_register(int32_t chip, capture::CoreXY core, uint64_t address) {
+uint32_t get_fake_register(int32_t chip, manifest::CoreCoordinates core, uint64_t address) {
     return static_cast<uint32_t>(address) ^ (static_cast<uint32_t>(chip) << 24) ^ (core.x << 16) ^ (core.y << 8);
 }
 
 // The bytes FakeDeviceReader gives for one recorded read: L1 bytes for a read inside the plan's L1, else a register.
 std::vector<std::byte> make_fake_read_bytes(
-    const capture::CapturePlan& plan, int32_t chip, capture::CoreXY core, const capture::ReadRecord& read) {
+    const capture::CapturePlan& plan, int32_t chip, manifest::CoreCoordinates core, const capture::ReadRecord& read) {
     if (read.address >= plan.l1_address && read.address < plan.l1_address + plan.l1_size_bytes) {
         std::vector<std::byte> bytes(read.size_bytes);
         for (uint32_t i = 0; i < read.size_bytes; ++i) {
@@ -129,7 +130,7 @@ std::vector<std::byte> make_fake_read_bytes(
 // A DeviceReader that serves the made-up bytes above, and fails one core's L1 reads of one size when told to.
 class FakeDeviceReader final : public capture::DeviceReader {
 public:
-    void read_l1(int32_t chip, capture::CoreXY core, uint64_t address, std::span<std::byte> out) override {
+    void read_l1(int32_t chip, manifest::CoreCoordinates core, uint64_t address, std::span<std::byte> out) override {
         if (failing_l1_ == std::tuple(chip, core, out.size())) {
             throw std::runtime_error("fake L1 read failure");
         }
@@ -138,18 +139,18 @@ public:
         }
     }
 
-    uint32_t read_register(int32_t chip, capture::CoreXY core, uint64_t address) override {
+    uint32_t read_register(int32_t chip, manifest::CoreCoordinates core, uint64_t address) override {
         return get_fake_register(chip, core, address);
     }
 
     // Fails `core`'s L1 reads of `size_bytes` bytes, such as its full read or one multi-sampled region's. Its other
     // reads still work.
-    void fail_l1_reads_at(int32_t chip, capture::CoreXY core, size_t size_bytes) {
+    void fail_l1_reads_at(int32_t chip, manifest::CoreCoordinates core, size_t size_bytes) {
         failing_l1_ = std::tuple(chip, core, size_bytes);
     }
 
 private:
-    std::optional<std::tuple<int32_t, capture::CoreXY, size_t>> failing_l1_;
+    std::optional<std::tuple<int32_t, manifest::CoreCoordinates, size_t>> failing_l1_;
 };
 
 capture::CaptureRequest make_capture_request(
@@ -212,7 +213,7 @@ void expect_reads_give_back_their_bytes(
     const capture::LoadedCapture& loaded,
     const capture::CapturePlan& plan,
     int32_t chip,
-    capture::CoreXY core,
+    manifest::CoreCoordinates core,
     const std::vector<capture::ReadRecord>& reads) {
     for (const capture::ReadRecord& read : reads) {
         const std::span<const std::byte> bytes = loaded.get_read_bytes(read);
@@ -227,7 +228,7 @@ bool is_planned_chip(const capture::CapturePlan& plan, manifest::HexU64 asic_id)
 }
 
 // A chip the reader found that the plan has routers on, and its first router's core, as the manifest names it.
-std::pair<int32_t, capture::CoreXY> find_first_planned_router(
+std::pair<int32_t, manifest::CoreCoordinates> find_first_planned_router(
     const capture::CapturePlan& plan, const capture::ClusterFacts& facts) {
     for (const capture::FoundChip& found : facts.chips) {
         const auto planned = std::ranges::find(plan.chips, found.asic_id, &capture::PlannedChip::asic_id);
@@ -290,9 +291,10 @@ void check_plan(const FixtureManifest& fixture_manifest) {
     size_t num_planned_routers = 0;
     for (const capture::PlannedChip& chip : plan.chips) {
         for (const capture::PlannedRouter& router : chip.routers) {
-            SCOPED_TRACE(router.path);
+            SCOPED_TRACE(manifest::router_path(router.path));
             ++num_planned_routers;
-            const auto entry = std::ranges::find(fixture_manifest.routers, router.path, &RouterEntry::path);
+            const auto entry =
+                std::ranges::find(fixture_manifest.routers, manifest::router_path(router.path), &RouterEntry::path);
             ASSERT_NE(entry, fixture_manifest.routers.end());
             EXPECT_EQ(router.eth_chan, entry->eth_chan);
             const manifest::Chip* manifest_chip = manifest::find_chip(fixture_manifest.facts, entry->node);
@@ -306,10 +308,11 @@ void check_plan(const FixtureManifest& fixture_manifest) {
 
     // The cluster's own UMD driver finds every chip and core the manifest names.
     for (const capture::ChipTarget& chip : capture::resolve_capture_targets(plan, collect_cluster_facts())) {
-        EXPECT_EQ(chip.location, capture::ChipLocation::FOUND) << chip.path;
+        EXPECT_EQ(chip.location, capture::ChipLocation::FOUND) << manifest::chip_path(chip.path);
         for (const capture::RouterTarget& target : chip.routers) {
             EXPECT_EQ(target.location, capture::CoreLocation::FOUND)
-                << target.router.path << " at " << target.router.virtual_core.x << "," << target.router.virtual_core.y;
+                << manifest::router_path(target.router.path) << " at " << target.router.virtual_core.x << ","
+                << target.router.virtual_core.y;
         }
     }
 }
@@ -339,20 +342,20 @@ void check_end_to_end(const FixtureManifest& fixture_manifest) {
 
     size_t num_routers = 0;
     for (const capture::ChipRecord& chip : record.chips) {
-        ASSERT_EQ(chip.location, capture::ChipLocation::FOUND) << chip.path;
+        ASSERT_EQ(chip.location, capture::ChipLocation::FOUND) << manifest::chip_path(chip.path);
         for (const capture::RouterRecord& router : chip.routers) {
-            SCOPED_TRACE(router.target.router.path);
+            SCOPED_TRACE(manifest::router_path(router.target.router.path));
             ++num_routers;
-            const capture::CoreXY core = *router.target.reader_core;
+            const manifest::CoreCoordinates core = *router.target.reader_core;
             ASSERT_EQ(router.rounds.size(), 2u);
             for (uint32_t round = 0; round < router.rounds.size(); ++round) {
                 EXPECT_EQ(router.rounds[round].round, round);
                 const std::vector<capture::ReadRecord>& reads = router.rounds[round].reads;
                 EXPECT_EQ(collect_read_addresses(reads), make_round_addresses(plan, router.target.router));
-                expect_reads_give_back_their_bytes(loaded, plan, *chip.chip, core, reads);
+                expect_reads_give_back_their_bytes(loaded, plan, *chip.reader_chip_id, core, reads);
             }
             EXPECT_EQ(collect_read_addresses(router.reads), make_full_read_addresses(plan, router.target.router));
-            expect_reads_give_back_their_bytes(loaded, plan, *chip.chip, core, router.reads);
+            expect_reads_give_back_their_bytes(loaded, plan, *chip.reader_chip_id, core, router.reads);
         }
     }
     EXPECT_EQ(num_routers, fixture_manifest.routers.size());
@@ -373,8 +376,8 @@ void check_no_rounds(const FixtureManifest& fixture_manifest) {
     const capture::LoadedCapture loaded = capture::load_capture(result.paths.record_path);
     for (const capture::ChipRecord& chip : loaded.get_record().chips) {
         for (const capture::RouterRecord& router : chip.routers) {
-            EXPECT_TRUE(router.rounds.empty()) << router.target.router.path;
-            EXPECT_FALSE(router.reads.empty()) << router.target.router.path;
+            EXPECT_TRUE(router.rounds.empty()) << manifest::router_path(router.target.router.path);
+            EXPECT_FALSE(router.reads.empty()) << manifest::router_path(router.target.router.path);
         }
     }
 }
@@ -414,14 +417,15 @@ void check_records_what_it_could_not_read(const FixtureManifest& fixture_manifes
             ++num_missing_chips;
             EXPECT_EQ(chip.location, capture::ChipLocation::MISSING);
             for (const capture::RouterRecord& router : chip.routers) {
-                EXPECT_TRUE(router.reads.empty() && router.rounds.empty()) << router.target.router.path;
+                EXPECT_TRUE(router.reads.empty() && router.rounds.empty())
+                    << manifest::router_path(router.target.router.path);
             }
             continue;
         }
         for (const capture::RouterRecord& router : chip.routers) {
-            SCOPED_TRACE(router.target.router.path);
+            SCOPED_TRACE(manifest::router_path(router.target.router.path));
             EXPECT_EQ(router.rounds.size(), 2u);
-            const bool is_failing = chip.chip == failing_chip && router.target.reader_core == failing_core;
+            const bool is_failing = chip.reader_chip_id == failing_chip && router.target.reader_core == failing_core;
             if (!is_failing) {
                 EXPECT_TRUE(std::ranges::none_of(
                     router.reads, [](const capture::ReadRecord& read) { return read.error.has_value(); }));
@@ -466,10 +470,10 @@ void check_stops_rounds_at_a_failed_read(const FixtureManifest& fixture_manifest
     size_t num_failed_routers = 0;
     for (const capture::ChipRecord& chip : loaded.get_record().chips) {
         for (const capture::RouterRecord& router : chip.routers) {
-            SCOPED_TRACE(router.target.router.path);
+            SCOPED_TRACE(manifest::router_path(router.target.router.path));
             EXPECT_TRUE(std::ranges::none_of(
                 router.reads, [](const capture::ReadRecord& read) { return read.error.has_value(); }));
-            if (chip.chip != failing_chip || router.target.reader_core != failing_core) {
+            if (chip.reader_chip_id != failing_chip || router.target.reader_core != failing_core) {
                 EXPECT_EQ(router.rounds.size(), 2u);
                 continue;
             }

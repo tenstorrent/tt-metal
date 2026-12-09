@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_reads.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 #include <algorithm>
 #include <array>
@@ -47,7 +48,7 @@ bool record_register_read(
     std::vector<CapturedRead>& reads,
     DeviceReader& reader,
     int32_t chip,
-    CoreXY core,
+    manifest::CoreCoordinates core,
     uint64_t address,
     CaptureClock& clock) {
     return record_read(reads, address, sizeof(uint32_t), clock, [&] {
@@ -60,7 +61,7 @@ bool record_l1_read(
     std::vector<CapturedRead>& reads,
     DeviceReader& reader,
     int32_t chip,
-    CoreXY core,
+    manifest::CoreCoordinates core,
     uint64_t address,
     uint32_t size_bytes,
     CaptureClock& clock) {
@@ -77,7 +78,7 @@ bool record_core_register_reads(
     const CapturePlan& plan,
     DeviceReader& reader,
     int32_t chip,
-    CoreXY core,
+    manifest::CoreCoordinates core,
     CaptureClock& clock) {
     return std::ranges::all_of(plan.core_registers, [&](const CoreRegister& core_register) {
         return record_register_read(reads, reader, chip, core, core_register.address, clock);
@@ -90,7 +91,7 @@ bool record_multi_sampled_reads(
     const std::vector<MultiSampledRegion>& regions,
     DeviceReader& reader,
     int32_t chip,
-    CoreXY core,
+    manifest::CoreCoordinates core,
     CaptureClock& clock) {
     return std::ranges::all_of(regions, [&](const MultiSampledRegion& region) {
         switch (region.kind) {
@@ -123,8 +124,9 @@ CapturedRound sample_router(
     DeviceReader& reader,
     CaptureClock& clock,
     uint32_t round) {
-    TT_FATAL(target.is_read(), "Fabric capture: {} isn't a core capture reads", target.router.path);
-    const CoreXY core = target.router.virtual_core;
+    TT_FATAL(
+        target.is_read(), "Fabric capture: {} isn't a core capture reads", manifest::router_path(target.router.path));
+    const manifest::CoreCoordinates core = target.router.virtual_core;
     CapturedRound sampled{.round = round, .t_ns = clock.get_steady_ns()};
     // A failed read ends the round: nothing after it is read.
 
@@ -143,8 +145,9 @@ CapturedRound sample_router(
 
 CapturedCore read_router_core(
     const CapturePlan& plan, int32_t chip, const RouterTarget& target, DeviceReader& reader, CaptureClock& clock) {
-    TT_FATAL(target.is_read(), "Fabric capture: {} isn't a core capture reads", target.router.path);
-    const CoreXY core = target.router.virtual_core;
+    TT_FATAL(
+        target.is_read(), "Fabric capture: {} isn't a core capture reads", manifest::router_path(target.router.path));
+    const manifest::CoreCoordinates core = target.router.virtual_core;
     CapturedCore captured;
     // A failed read ends the full read: nothing after it is read.
 

@@ -41,8 +41,8 @@ public:
     UmdDeviceReader(const UmdDeviceReader&) = delete;
     UmdDeviceReader& operator=(const UmdDeviceReader&) = delete;
 
-    void read_l1(int32_t chip, CoreXY core, uint64_t address, std::span<std::byte> out) override;
-    uint32_t read_register(int32_t chip, CoreXY core, uint64_t address) override;
+    void read_l1(int32_t chip, manifest::CoreCoordinates core, uint64_t address, std::span<std::byte> out) override;
+    uint32_t read_register(int32_t chip, manifest::CoreCoordinates core, uint64_t address) override;
 
     tt::umd::Cluster& get_cluster() { return *cluster_; }
 

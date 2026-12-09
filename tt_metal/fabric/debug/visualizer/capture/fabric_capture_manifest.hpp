@@ -31,7 +31,8 @@ ManifestFile read_manifest_file(const std::filesystem::path& path);
 
 // Which run a manifest is from: what a capture records about the manifest it read, and names its files by.
 struct ManifestIdentity {
-    std::filesystem::path path;
+    // The manifest's file name, without its folder: it's in the run's folder.
+    std::string file;
     std::string blake3;
     // The fabric run the manifest is from. It names the run's folder, which the capture's own folder sits in.
     std::string run_id;
@@ -78,10 +79,10 @@ struct MultiSampledRegion {
 
 // A router on a chip this rank owns.
 struct PlannedRouter {
-    // The router's path, such as "M0/C7/E0".
-    std::string path;
+    // The router, written as its path, such as "M0/C7/E0".
+    manifest::RouterRef path;
     uint32_t eth_chan = 0;
-    CoreXY virtual_core;
+    manifest::CoreCoordinates virtual_core;
     // Every stream register the manifest names for the router, by address: ascending, each once.
     std::vector<uint64_t> stream_register_addresses;
     // The router's own regions the manifest marks multi_sampled, by address: ascending, each once.
@@ -92,8 +93,8 @@ struct PlannedRouter {
 
 // A chip this rank owns. Contains its routers.
 struct PlannedChip {
-    // The chip's path, such as "M0/C7".
-    std::string path;
+    // The chip, written as its path, such as "M0/C7".
+    FabricNodeId path{MeshId{0}, 0};
     manifest::HexU64 asic_id;
     std::vector<PlannedRouter> routers;
 

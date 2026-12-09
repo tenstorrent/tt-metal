@@ -49,9 +49,9 @@ void sort_and_remove_duplicates(std::vector<T>& values, Key key = {}) {
 
 PlannedRouter collect_planned_router(FabricNodeId node, const manifest::Router& router) {
     PlannedRouter planned{
-        .path = manifest::router_path({.node = node, .key = router.key.value}),
+        .path = manifest::RouterRef{.node = node, .key = router.key.value},
         .eth_chan = router.placement.eth_chan,
-        .virtual_core = {.x = router.placement.virtual_core.x, .y = router.placement.virtual_core.y},
+        .virtual_core = router.placement.virtual_core,
     };
     // A region several ERISCs' fields name comes once per ERISC, so both lists are deduplicated below.
     manifest::for_each_router_region(
@@ -95,7 +95,7 @@ std::vector<PlannedChip> collect_planned_chips(const manifest::ManifestFacts& fa
             }
             const FabricNodeId node = manifest::get_fabric_node_id(mesh, chip);
             PlannedChip planned_chip{
-                .path = manifest::chip_path(node),
+                .path = node,
                 .asic_id = chip.local->asic_id,
             };
             for (const manifest::Router& router : chip.local->routers) {
@@ -140,7 +140,7 @@ ManifestFile read_manifest_file(const std::filesystem::path& path) {
 ManifestIdentity collect_manifest_identity(const ManifestFile& manifest_file) {
     const manifest::RunInfo& run = manifest_file.facts.run;
     return ManifestIdentity{
-        .path = manifest_file.path,
+        .file = manifest_file.path.filename().string(),
         .blake3 = manifest_file.blake3,
         .run_id = run.run_id,
         .mpi_rank = run.mpi_rank,

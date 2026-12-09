@@ -16,12 +16,13 @@
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_device.hpp"
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_manifest.hpp"
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_targets.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 namespace tt::tt_fabric::capture {
 namespace {
 
-PlannedRouter make_router(const std::string& path, uint32_t eth_chan, CoreXY virtual_core) {
-    return PlannedRouter{.path = path, .eth_chan = eth_chan, .virtual_core = virtual_core};
+PlannedRouter make_router(const std::string& path, uint32_t eth_chan, manifest::CoreCoordinates virtual_core) {
+    return PlannedRouter{.path = manifest::parse_router_path(path), .eth_chan = eth_chan, .virtual_core = virtual_core};
 }
 
 // Three planned chips: M0/C0 (asic 0xa), whose routers each meet a different case, M0/C1 (0xb), which the reader
@@ -30,7 +31,7 @@ CapturePlan make_plan() {
     return CapturePlan{
         .arch = tt::ARCH::BLACKHOLE,
         .chips =
-            {{.path = "M0/C0",
+            {{.path = manifest::parse_chip_path("M0/C0"),
               .asic_id = {0xa},
               .routers =
                   {make_router("M0/C0/E0", 0, {1, 1}),
@@ -38,8 +39,12 @@ CapturePlan make_plan() {
                    make_router("M0/C0/E2", 5, {5, 1}),
                    make_router("M0/C0/E3", 3, {9, 9}),
                    make_router("M0/C0/E4", 4, {6, 1})}},
-             {.path = "M0/C1", .asic_id = {0xb}, .routers = {make_router("M0/C1/E0", 0, {1, 1})}},
-             {.path = "M0/C2", .asic_id = {0xc}, .routers = {make_router("M0/C2/E0", 0, {1, 1})}}},
+             {.path = manifest::parse_chip_path("M0/C1"),
+              .asic_id = {0xb},
+              .routers = {make_router("M0/C1/E0", 0, {1, 1})}},
+             {.path = manifest::parse_chip_path("M0/C2"),
+              .asic_id = {0xc},
+              .routers = {make_router("M0/C2/E0", 0, {1, 1})}}},
     };
 }
 
@@ -52,8 +57,16 @@ ClusterFacts make_facts() {
             {{.chip = 0,
               .asic_id = {0xa},
               .arch = tt::ARCH::BLACKHOLE,
-              .eth_cores_by_channel = {CoreXY{1, 1}, CoreXY{3, 1}, CoreXY{2, 1}, CoreXY{4, 1}, CoreXY{6, 1}}},
-             {.chip = 1, .asic_id = {0xc}, .arch = tt::ARCH::WORMHOLE_B0, .eth_cores_by_channel = {CoreXY{1, 1}}}},
+              .eth_cores_by_channel =
+                  {manifest::CoreCoordinates{1, 1},
+                   manifest::CoreCoordinates{3, 1},
+                   manifest::CoreCoordinates{2, 1},
+                   manifest::CoreCoordinates{4, 1},
+                   manifest::CoreCoordinates{6, 1}}},
+             {.chip = 1,
+              .asic_id = {0xc},
+              .arch = tt::ARCH::WORMHOLE_B0,
+              .eth_cores_by_channel = {manifest::CoreCoordinates{1, 1}}}},
         .skipped_cores = {{.asic_id = {0xa}, .core = {6, 1}, .reason = "heartbeat stalled"}},
     };
 }
@@ -68,25 +81,25 @@ TEST(CaptureTargets, PutsEachChipAndRouterInTheRightCase) {
     EXPECT_EQ(found.chip, 0);
     struct Expected {
         std::string router_path;
-        std::optional<CoreXY> reader_core;
+        std::optional<manifest::CoreCoordinates> reader_core;
         CoreLocation location;
         bool discovery_skipped;
         bool is_read;
     };
     const std::vector<Expected> expected = {
-        {"M0/C0/E0", CoreXY{1, 1}, CoreLocation::FOUND, false, true},
+        {"M0/C0/E0", manifest::CoreCoordinates{1, 1}, CoreLocation::FOUND, false, true},
         // Channel 1 is at (3, 1), but the manifest's (2, 1) is channel 2's core, so the manifest's core is read.
-        {"M0/C0/E1", CoreXY{3, 1}, CoreLocation::CORE_MISMATCH, false, true},
+        {"M0/C0/E1", manifest::CoreCoordinates{3, 1}, CoreLocation::CORE_MISMATCH, false, true},
         {"M0/C0/E2", std::nullopt, CoreLocation::CHANNEL_NOT_FOUND, false, false},
         // Channel 3 is at (4, 1), and the manifest's (9, 9) is no Ethernet core of the chip.
-        {"M0/C0/E3", CoreXY{4, 1}, CoreLocation::CORE_NOT_FOUND, false, false},
-        {"M0/C0/E4", CoreXY{6, 1}, CoreLocation::FOUND, true, true},
+        {"M0/C0/E3", manifest::CoreCoordinates{4, 1}, CoreLocation::CORE_NOT_FOUND, false, false},
+        {"M0/C0/E4", manifest::CoreCoordinates{6, 1}, CoreLocation::FOUND, true, true},
     };
     ASSERT_EQ(found.routers.size(), expected.size());
     for (size_t i = 0; i < expected.size(); ++i) {
         const RouterTarget& router = found.routers[i];
         SCOPED_TRACE(expected[i].router_path);
-        EXPECT_EQ(router.router.path, expected[i].router_path);
+        EXPECT_EQ(manifest::router_path(router.router.path), expected[i].router_path);
         EXPECT_EQ(router.reader_core, expected[i].reader_core);
         EXPECT_EQ(router.location, expected[i].location);
         EXPECT_EQ(router.discovery_skipped, expected[i].discovery_skipped);

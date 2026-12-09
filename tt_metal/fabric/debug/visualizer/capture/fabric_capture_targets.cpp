@@ -18,17 +18,18 @@ const FoundChip* find_chip(const ClusterFacts& facts, manifest::HexU64 asic_id) 
 }
 
 // Finds a channel's core in a chip by its channel index.
-std::optional<CoreXY> find_channel_core(const FoundChip& chip, uint32_t eth_chan) {
+std::optional<manifest::CoreCoordinates> find_channel_core(const FoundChip& chip, uint32_t eth_chan) {
     return eth_chan < chip.eth_cores_by_channel.size() ? chip.eth_cores_by_channel[eth_chan] : std::nullopt;
 }
 
 // Checks if a core is an Ethernet core of a chip by its channel index.
-bool is_eth_core(const FoundChip& chip, const CoreXY& core) {
+bool is_eth_core(const FoundChip& chip, const manifest::CoreCoordinates& core) {
     return std::ranges::find(chip.eth_cores_by_channel, std::optional(core)) != chip.eth_cores_by_channel.end();
 }
 
 // Checks if a core was skipped by discovery.
-bool was_skipped_by_discovery(const ClusterFacts& facts, manifest::HexU64 asic_id, const CoreXY& core) {
+bool was_skipped_by_discovery(
+    const ClusterFacts& facts, manifest::HexU64 asic_id, const manifest::CoreCoordinates& core) {
     return std::ranges::any_of(facts.skipped_cores, [&](const DiscoverySkippedCore& skipped) {
         return skipped.asic_id == asic_id && skipped.core == core;
     });
@@ -44,7 +45,7 @@ ChipLocation locate_chip(const CapturePlan& plan, const FoundChip* chip) {
 
 // Where the reader found a router's core on its chip, checked in order: the channel, then the core.
 CoreLocation locate_core(const FoundChip& chip, const PlannedRouter& router) {
-    const std::optional<CoreXY> channel_core = find_channel_core(chip, router.eth_chan);
+    const std::optional<manifest::CoreCoordinates> channel_core = find_channel_core(chip, router.eth_chan);
     if (!channel_core.has_value()) {
         return CoreLocation::CHANNEL_NOT_FOUND;
     }
