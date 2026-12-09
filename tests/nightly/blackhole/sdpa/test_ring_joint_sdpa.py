@@ -7902,9 +7902,9 @@ def ring_joint_worker_cores(runtime, ccl_column_start):
 
 
 @pytest.mark.parametrize(
-    "local_seq, pad_rows, q_chunk_size, k_chunk_size", NON_CAUSAL_SHAPES, ids=["aligned", "padded"]
+    "use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases([{"no_sink": (False,), "sink": (True,)}, NON_CAUSAL_SHAPE_AXIS], {"sink-padded"}),
 )
-@pytest.mark.parametrize("use_attention_sink", [False, True], ids=["no_sink", "sink"])
 def test_ring_joint_attention_extra_worker_cores_accuracy(
     local_seq, pad_rows, q_chunk_size, k_chunk_size, use_attention_sink, expect_error
 ):
