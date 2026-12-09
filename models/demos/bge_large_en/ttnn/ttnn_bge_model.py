@@ -31,4 +31,6 @@ class TtnnBGEModel:
         ttnn.deallocate(embedding_output)
         if apply_post_process:
             sequence_output = ttnn_cls_pooling_normalize(sequence_output)
+            if attention_mask.is_sharded():
+                ttnn.deallocate(attention_mask)
         return (sequence_output,)
