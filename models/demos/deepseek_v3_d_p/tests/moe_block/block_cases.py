@@ -61,9 +61,7 @@ class MiniMaxM3BlockConfig(MiniMaxM3Config):
 
 
 class Narrow512BlockConfig(MiniMaxM3BlockConfig):
-    """A synthetic MoE with rows narrower than a tile (the combine's narrow rows: 512-wide rows, 2 tokens a sums tile):
-    MiniMax-M3's router and activation, 512 -> 1280 -> 512 experts (the small experts of a multi-head MoE such as
-    MAGI-2's, at the narrowest width the flat expert takes). Synthetic weights only."""
+    """Synthetic MoE with 512-wide rows (narrower than a tile), MiniMax-M3's router: 512 -> 1280 -> 512 experts."""
 
     EMB_SIZE = 512
     FABRIC_PAYLOAD_SIZE = EMB_SIZE
@@ -287,7 +285,6 @@ MODELS = {
     "kimi_k3_1": BlockModel("kimi_k3_1", KimiK31Config, _k3_weights, _k3_reference, pcc=0.965),
     "dsv41_flash": BlockModel("dsv41_flash", DeepSeekV41FlashConfig, _dsv41_weights, _dsv41_reference, pcc=0.98),
     "minimax_m3": BlockModel("minimax_m3", MiniMaxM3BlockConfig, _m3_weights, _m3_reference, pcc=0.98, layer=3),
-    # (the combine's narrow rows: M3's MoE at 512 wide)
     "narrow512": BlockModel(
         "narrow512",
         Narrow512BlockConfig,

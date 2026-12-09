@@ -20,10 +20,8 @@
 // That is fine because everything here is elementwise - the order of the elements inside a tile does not matter, and
 // they come back out in the same order.
 //
-// Narrow rows (rows_per_tile r > 1: W = 1024 / r): r tokens share a sums tile, token t in slice t % r of tile t / r.
-// The reader puts each row in its token's slice of a row tile whose other slices are zero, so the multiply adds zeros
-// to the neighbours' sums. The sums tiles are zeroed once at the start and every row accumulates (no first-row
-// overwrite). A token's output is its sums tile; the writer writes only its slice.
+// Narrow rows (rows_per_tile r > 1): token t is slice t % r of sums tile t / r. A row tile's other slices are zero, so
+// the multiply adds zeros to the neighbours' sums; the sums tiles are zeroed once and every row accumulates.
 //
 // combine_snap (snap_step_bits != 0, the step q a power of two): the sums are int32 counts of q. Each product v becomes
 // round(v / q) (ties away from zero) as a sign-magnitude int32 on the SFPU (snap_to_sign_magnitude_count_tile), and the
@@ -163,7 +161,6 @@ void kernel_main() {
         return;
     }
     const uint32_t n_tokens = first_page & ~kMetaActive;
-    // the sums tiles: a token's first one (narrow rows: rows_per_tile tokens a tile), and all of them
     auto sums_tile = [&](uint32_t token) { return token / rows_per_tile * tiles_per_row; };
     const uint32_t n_sums_tiles = (n_tokens + rows_per_tile - 1) / rows_per_tile * tiles_per_row;
     if constexpr (narrow) {  // every sums tile to zero, once: rows only ever accumulate (their neighbours share it)

@@ -78,8 +78,6 @@ inline constexpr const char* kSyncCb = "sync_cb";
 // ---- shapes ----
 inline constexpr const char* kRowBytes = "row_bytes";
 inline constexpr const char* kRowTiles = "row_tiles";
-// narrow rows (combine_host.hpp RowSlot): token t's sum is slice t % rows_per_tile of sums tile t / rows_per_tile, its
-// landed row in that slice of a row tile whose other slices are zero, its output row that slice of an output tile
 inline constexpr const char* kRowsPerTile = "rows_per_tile";
 // the router's top-k: the rows every real token gets, and so the rows after which an accumulator writes a token out
 inline constexpr const char* kTopK = "top_k";

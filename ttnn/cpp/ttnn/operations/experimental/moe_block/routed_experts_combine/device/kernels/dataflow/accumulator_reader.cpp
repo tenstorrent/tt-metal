@@ -44,8 +44,6 @@ constexpr uint32_t PSL = get_named_compile_time_arg_val(combine_names::kLandingS
 constexpr uint32_t A = get_named_compile_time_arg_val(combine_names::kAccumulatorCount);
 constexpr uint32_t AP = (A + 3) / 4 * 4;
 constexpr uint32_t NT = get_named_compile_time_arg_val(combine_names::kRowTiles);
-// narrow rows (rows_per_tile > 1): a row goes into its token's slice (local token % rows_per_tile) of a row-CB page
-// whose other slices are zero (accumulator_compute.cpp)
 constexpr uint32_t rows_per_tile = get_named_compile_time_arg_val(combine_names::kRowsPerTile);
 constexpr bool narrow_rows = rows_per_tile > 1;
 // the row CB's pages at most (row_depth: 2, or kPoolRows on the flat expert cores)
@@ -128,7 +126,7 @@ void kernel_main() {
     const uint32_t call = rec::next_call(bar, BAR_SLOT);
     rec::zero_l1(area, RINGS);
     // narrow rows: every row-CB page starts zero (count_in's barrier waits for it); slice[p] is the slice page p last
-    // took a row in (kNoSlice: none since it was zeroed) - cleared again before the page takes a row in another slice
+    // took a row in
     constexpr uint8_t kNoSlice = 0xFF;
     [[maybe_unused]] uint8_t slice[kMaxRowPages];
     [[maybe_unused]] const uint32_t row_cb_base =
@@ -139,8 +137,7 @@ void kernel_main() {
             slice[p] = kNoSlice;
         }
     }
-    // where the row of local token `token` goes in the row-CB page at rp (narrow rows: its slice, the page's previous
-    // slice zeroed by this RISC's stores, which precede the page's push)
+    // narrow rows: the page's previous slice is zeroed by this RISC's stores, which precede the page's push
     auto row_dst = [&](uint32_t rp, uint32_t token) -> uint32_t {
         if constexpr (!narrow_rows) {
             return rp;

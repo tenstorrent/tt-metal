@@ -67,15 +67,13 @@ inline constexpr uint32_t kPlanNinj = moe_block_plan_words::kPlanNinj, kPlanNret
 constexpr uint32_t align64(uint64_t v) { return static_cast<uint32_t>((v + 63) / 64 * 64); }
 
 // A W-wide bf16 row's landing slot: the row (one fabric packet), its 32 B trailer at row_bytes, 64 B aligned.
-// A row narrower than a tile whose width divides it (W = 1024 / r, r a power of two up to 32) shares its flat tile
-// with r - 1 other rows: the accumulator keeps r tokens' sums in one 4 KB sums tile, token t in its slice t % r (one
-// slice, row_bytes, a token), and handles each landed row in its slice of an otherwise zero row tile.
+// A row narrower than a tile (W = 1024 / r, r a power of two up to 32) shares a sums tile with r - 1 other rows:
+// token t takes slice t % r, and each landed row sits in its slice of an otherwise zero row tile.
 struct RowSlot {
     uint32_t row_bytes = 0;
     uint32_t row_tiles = 0;      // bf16 tiles a row (rows are handled as flat tiles)
     uint32_t rows_per_tile = 1;  // tokens a sums tile (narrow rows), else 1
     uint32_t slot_bytes = 0;     // the slot's stride: the row and its trailer, 64 B aligned
-    // the sums tiles of `tokens` tokens
     uint32_t sums_tiles(uint32_t tokens) const { return (tokens + rows_per_tile - 1) / rows_per_tile * row_tiles; }
     bool operator==(const RowSlot&) const = default;
 };
