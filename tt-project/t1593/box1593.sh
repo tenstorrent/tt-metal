@@ -4,7 +4,7 @@
 set -uo pipefail
 T=/mnt/raid/smarton/fasth3-c21u08; B=$T/build-f1d42f712847; W=$T/tree-ba296b215de6
 [ "$(hostname -s)" = bh-glx-803-c21u08 ] || { echo "box1593: this is $(hostname -s), not yyz2-c21u08"; exit 2; }
-LOW="nice -n 19 ionice -c3 taskset -c 60-63"
+LOW="nice -n 19 ionice -c3 taskset -c 8-15"
 CLEAN="env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0"
 case ${1:?venv, check, fetch or sha} in
 venv)
@@ -41,8 +41,10 @@ fetch)
   INC=(); while read -r _ f; do INC+=(--include "${f#./}"); done < <(grep -E -- "$RE" $L)
   [ ${#INC[@]} -ge 2 ] || { echo "fetch $2: no line of the list matches"; exit 3; }
   $LOW $HFENV $T/venv/bin/hf download $REPO "${INC[@]}" --local-dir $D --max-workers 4 > $T/tmp/hf-$2.log 2>&1 \
-    || { echo "FETCH_BAD $2"; tail -n 3 $T/tmp/hf-$2.log | cut -c1-300; exit 4; }
-  echo "FETCH_OK $2: $((${#INC[@]} / 2)) files asked, $(du -sh --exclude=.cache $D | cut -f1) in $D"
+    || echo "hf rc $?: $(tail -n 1 $T/tmp/hf-$2.log | cut -c1-200)"
+  # hf's own exit code is not the judge (this venv's hf ends a whole download with a click "Exit: 0" trace and rc 1):
+  # the sha256 check against blx04's list is
+  echo "FETCH_END $2: $((${#INC[@]} / 2)) files asked, $(du -sh --exclude=.cache $D | cut -f1) in $D"
   ;;
 sha)
   L=$T/in/${2:?list}; D=$T/${3:?folder}; M=$T/DONE-${4:?marker}
