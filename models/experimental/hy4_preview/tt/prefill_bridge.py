@@ -633,7 +633,9 @@ class PrefillBridge:
         os.environ.setdefault("PREFILL_TTNN_CACHE", self.weight_cache or DEFAULT_WEIGHT_CACHE)
         os.environ["PREFILL_MAX_SEQ_LEN"] = str(self.max_seq_len)
         adapter = get_adapter("hy4_preview")
-        hf_config = adapter.load_hf_config()
+        hf_config = adapter.load_hf_config()  # (tencent/Hy4 or Hy4-preview: the checkpoint's config.json decides)
+        if self.mtp_levels and not adapter.supports_mtp:
+            raise ValueError("mtp_levels=1: the checkpoint has no MTP layer (tencent/Hy4); build the stack without it")
         hf_config.max_seq_len = self.max_seq_len
         self.indexer_types = tuple(hf_config.indexer_types[: self.num_layers])
         # (the caches' slots: the trunk's layers, then the MTP level's: a full-indexer layer of its own)

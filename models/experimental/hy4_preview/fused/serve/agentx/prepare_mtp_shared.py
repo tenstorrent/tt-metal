@@ -27,6 +27,7 @@ from models.experimental.hy4_preview.fused.mtp import weights as MW
 
 out = sys.argv[1] if len(sys.argv) > 1 else MW.DEFAULT_SHARED_STREAMS
 torch.set_num_threads(16)
+MW.require_mtp()  # (tencent/Hy4 has no MTP layer)
 with MW._mapped_names():
     info = MP.prepare_shared_layer(out, MW.MTP_LAYER, "tp8g4", kinds=("gate_up", "down"))
 print(f"MTP experts, shared order: {info['bytes']} B in {info['seconds_total']} s under {out}; {info}", flush=True)

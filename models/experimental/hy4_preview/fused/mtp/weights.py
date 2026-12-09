@@ -34,9 +34,18 @@ SHARED_STREAMS_ENV = "HY4_MTP_SHARED_STREAMS"
 DEFAULT_SHARED_STREAMS = os.environ.get(SHARED_STREAMS_ENV, "generated/hy4_preview/weights/moe_mtp_shared")
 
 
+def require_mtp():
+    """Refuse a checkpoint without an MTP layer (tencent/Hy4) before reading or converting the layer."""
+    from models.demos.deepseek_v3_d_p.reference.hy4_identity import require_mtp_layer
+
+    require_mtp_layer(os.environ["HY4_HF_MODEL"], "the MTP layer's weights (fused/mtp)")
+
+
 def tensors(names):
     """Tensors of the MTP layer by their names under ``model.mtp_layers.0.``, fp32."""
     from models.experimental.hy4_preview.fused.projections import prepare as PP
+
+    require_mtp()
 
     return PP.checkpoint_tensors([PREFIX + n for n in names])
 
@@ -96,6 +105,7 @@ def prepare_experts(out, split="tp8g4"):
     <out>/layer78/<split>/ (fused/moe prepare.py's container and stamp)."""
     from models.experimental.hy4_preview.fused.moe import prepare as MP
 
+    require_mtp()
     with _mapped_names():
         return MP.prepare_layer(out, MTP_LAYER, split)
 
