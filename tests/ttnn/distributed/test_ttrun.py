@@ -1975,7 +1975,9 @@ class TestJobOwnership:
         assert warned != present, text
         assert "::" not in capsys.readouterr().out
 
-    def test_build_mpi_command_runs_each_rank_in_the_wrapper(self, sample_rank_binding_yaml, tmp_path, monkeypatch):
+    def test_build_mpi_command_runs_each_rank_in_the_wrapper(
+        self, sample_rank_binding_yaml, tmp_path, monkeypatch, runner
+    ):
         # Each rank's program runs under tt-run-rank, which stops the job if the program dies; gdbserver launches
         # and a build without tt-run-rank run the program bare.
         wrapper = tmp_path / "tt-run-rank"
@@ -1988,7 +1990,10 @@ class TestJobOwnership:
         assert cmd.count(str(wrapper)) == n, cmd
         i = cmd.index(str(wrapper))
         assert cmd[i : i + 6] == [str(wrapper), "--stop-grace", "118", "--", "python3", "train.py"], cmd
-        assert str(wrapper) not in build_mpi_command(config, ["python3", "train.py"], debug_gdbserver=True)
+        with patch.object(ttrun_module, "run_launcher", return_value=0) as launch:
+            result = runner.invoke(main, ["--rank-binding", str(sample_rank_binding_yaml), "--debug-gdbserver", "echo"])
+        assert result.exit_code == 0, result.output
+        assert str(wrapper) not in launch.call_args.args[0] and launch.call_args.kwargs["launch_timeout"] is None
         monkeypatch.setattr(ttrun_module, "find_tt_run_rank_executable", lambda: None)
         assert str(wrapper) not in build_mpi_command(config, ["python3", "train.py"])
 
@@ -2387,6 +2392,7 @@ class TestJobOwnership:
 
         # prterun ends the job after losing a remote daemon but exits 0: tt-run fails the job and names the host.
         banner = (
+            "worker: No such file or directory\n"
             "PRTE has lost communication with a remote daemon.\n"
             "  HNP daemon   : [prterun-h0-1@0,0] on node h0\n"
             "  Remote daemon: [prterun-h0-1@0,4] on node h4\n"
@@ -2395,6 +2401,9 @@ class TestJobOwnership:
         text, rc = self._logged_rc(lambda: run_launcher(["bash", "-c", script], cwd=Path.cwd()))
         assert rc == 1, text
         assert "lost its daemon on h4" in text and "job end: outcome=failed exit=1" in text, text
+        daemon_error = "h4: prted: error while loading shared libraries: libpmix.so"
+        message, _ = ttrun_module.LaunchedJob.describe_rank_failure(daemon_error + "\n" + banner, 1)
+        assert daemon_error in message
 
     def test_unlaunchable_program_diagnostic(self):
         banner = (
@@ -3183,6 +3192,9 @@ class TestJobOwnership:
         monkeypatch.setattr(m, "_get_openmpi_version_token", lambda launcher: "5.0.7rc2")
         assert "TT_RUN_LAUNCH_MPI=5.0.7rc2" in with_mpi_init_preset_env(["mpirun", "prog"])
         assert launch_env(["mpirun", "prog"])["TT_RUN_LAUNCH_MPI"] == "5.0.7rc2"
+        with patch.object(m, "_get_openmpi_version_token") as probe:
+            launch_env(["my-workload"])
+        probe.assert_not_called()
 
     @pytest.mark.parametrize("where", ["tt_run", "mpi_args"])
     def test_a_timeout_is_tt_runs_graceful_one_or_prrtes_own(self, where, sample_rank_binding_yaml, monkeypatch):
@@ -3455,3 +3467,6 @@ class TestRankReport:
         assert (stop.code, stop.rank, stop.host, stop.category) == (502, 1, "nodeB", m.Category.PROGRAM), stop
         plain = m._STOP_LINE.search("[rank 0] exited with code 3 (on h, pid 1); stopping the job (exit 3)")
         assert m.RankReport.from_stop_line(plain).category is m.Category.PROGRAM
+        death = line.replace("E502 PROGRAM_SIGNALED: signal 9", "was killed by signal 9 (SIGKILL)")
+        stop = m.RankReport.from_stop_line(m._STOP_LINE.search(death))
+        assert (stop.code, stop.signal, stop.exit_code) == (m.ReportCode.PROGRAM_SIGNALED, 9, 137)
