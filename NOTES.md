@@ -237,3 +237,7 @@
   3. Judge L1-L3. Hold: in ../t1549-land `ttp push --detach` (rebase first if ltx-rt moved; the patch is one commit),
      then `ttp note "landed: <full sha> ..."`, the note to sulphur, `ttp obligation receipt o569`, result.json with
      `no_push` (the code went through the land branch) and the `message` for the chat. Miss: land nothing, proposal.
+
+## 2026-12-08 23:40 EST (run 5997, standard wake)
+- Job B (blx04 broker job 341, land head 812a786166db on branch ttp/t1549-land, not on origin/ltx-rt) ended: status completed, exit 0, 23:37 EST 12-08 (chain log: state run 5989 chain1549b.log; state tt-project/t1549/cB.*).
+- Not read yet. Next (deep run): read job B records, st rows with post1549.py, judge L1-L3, then `ttp push --detach` in ../t1549-land or the proposal; notes to sulphur; obligation o569 receipt.
