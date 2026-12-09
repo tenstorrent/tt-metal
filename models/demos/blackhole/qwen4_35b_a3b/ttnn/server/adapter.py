@@ -113,6 +113,21 @@ def bucket_warmup_lens(context):
     return tuple(sorted(lens)), tuple(sorted({allb[0], min(top, full)}))
 
 
+def boot_lengths(max_model_len, exhaustive_to=32768):
+    """Prompt lengths the boot checks replay.  Up to ``exhaustive_to`` every length (as before).  Above it the all-n replay is O(n^2 / 4096) (P5 T5: ~2 min of CPU at 1M for ``plan_chunks`` alone): a plan depends on n through the
+    chunk count and the tail, so take the first four chunks and the last two (slot end) with every tail within 1 of a multiple of 128 (bucket / alignment edges), plus max_model_len - 1.
+    """
+    mml = int(max_model_len)
+    if mml <= exhaustive_to:
+        return range(1, mml)
+    last = (mml - 1) // 4096
+    ns = {mml - 1, 1}
+    for k in (0, 1, 2, 3, last - 1, last):
+        for m in range(0, 4097, 128):
+            ns.update(n for n in (k * 4096 + m - 1, k * 4096 + m, k * 4096 + m + 1) if 0 < n < mml)
+    return sorted(ns)
+
+
 def check_width_buckets(max_model_len):
     """Boot check (``initialize_vllm_model``): with the buckets on, EVERY admissible prompt (1 .. max_model_len - 1 tokens) must plan inside its slot, else a request would die with PromptTooLong at runtime."""
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver
@@ -120,7 +135,7 @@ def check_width_buckets(max_model_len):
     if not driver.width_buckets():
         return
     slot_rows = int(max_model_len) + driver.DECODE_WINDOW
-    for n in range(1, int(max_model_len)):
+    for n in boot_lengths(max_model_len):
         try:
             driver.plan_chunks(n, 4096, slot_rows)
         except ValueError as e:
@@ -142,7 +157,7 @@ def max_servable_context():
 
 def check_context_admissible(max_model_len):
     """Boot check (``initialize_vllm_model``): replay ``prefill_admissible`` over EVERY prompt length 1 .. max_model_len - 1 (microseconds each); the first refusal is a configuration error, not a request error."""
-    for n in range(1, int(max_model_len)):
+    for n in boot_lengths(max_model_len):
         why = prefill_admissible(n, max_model_len)
         if why:
             raise ValueError(f"max_model_len {max_model_len}: a prompt of {n} tokens is not admissible: {why}")

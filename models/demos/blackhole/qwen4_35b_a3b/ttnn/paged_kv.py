@@ -25,9 +25,10 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.kv_rows import PagedRows
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, PairPool, reserved_pages
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, PairPool, fold_pages, reserved_pages
 
 ENV = "QWEN4_PAGED_KV"  # 1: serve with the paged KV pool (P1); default 0 = the static slab, bit for bit as before
+FOLD_ENV = "QWEN4_PAGED_FOLD"  # 1 (needs QWEN4_PAGED_KV=1): the selection kernels map the logical ids through the device u32 PAGE table (P5 fold, LONG_CONTEXT_PLAN 4.2): no per-layer gather, no block map mirrored per core; default 0 = P1's gather
 PAGES_ENV = "QWEN4_PAGED_KV_PAGES"  # pages per DP pair (default = the static slab's capacity + the reserved pages)
 SHUFFLE_ENV = "QWEN4_PAGED_KV_SHUFFLE"  # "s0,s1": a seeded random free-list order per DP pair (gates: the pairs then hold DIFFERENT permutations); unset = pages in allocation order
 MASK_ENV = "QWEN4_PF_QSA_MASK"  # the prefill owner-flag blend (prefill/sp4_dev.py): 0 = every device writes, which a paged pool of ONE pair cannot take
@@ -37,6 +38,14 @@ EXTRA = 2  # rows past a request's last token the decode may write (MTP row 1 at
 
 def enabled() -> bool:
     return os.environ.get(ENV, "0") == "1"
+
+
+def fold_enabled() -> bool:
+    if os.environ.get(FOLD_ENV, "0") != "1":
+        return False
+    if not enabled():
+        raise ValueError(f"{FOLD_ENV}=1 needs {ENV}=1 (the fold maps through the paged KV's page table)")
+    return True
 
 
 def from_options(o) -> "PagedKV":
@@ -182,6 +191,16 @@ class PagedKV:
 
 
 class BlockMapTable:
+    fold = False  # class defaults: host-test fakes built with ``object.__new__`` never ran ``__init__``
+
+    @property
+    def pages(self) -> int:  # fold: entries of one page table row
+        return fold_pages(self.width)
+
+    @property
+    def dtype(self):
+        return ttnn.uint32 if self.fold else ttnn.float32
+
     def __init__(
         self,
         dev,
@@ -192,9 +211,12 @@ class BlockMapTable:
         pd=None,
         pairs=None,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        fold=False,
     ):
         """``paged`` = the model's ``PagedKV``; ``width`` = the index row width the top-k ranges over (``QsaShape.block_rows``).  ``pd`` (``mesh_slices.PerDevice``) + ``pairs`` (the DP pair of every device): one host
-        table per device; without them one replicated table of pair 0 (single chip)."""
+        table per device; without them one replicated table of pair 0 (single chip).  ``fold`` (P5): the device table is the UINT32 PAGE table ``[1, 1, 32, fold_pages(width)]`` (one entry per 128 tokens, same row
+        convention) that ``selection_row_pipe`` / ``selection_row_ks`` read (``QSA_PT``), 32 x smaller than the fp32 block map: 1 MB per mirrored row at 1M becomes 32 KB; ``remap`` is then not used.
+        """
         pool = paged.pools[0]
         if row0 + pool.lanes * rpu > TILE:
             raise ValueError(f"{pool.lanes} lanes x {rpu} rows from row {row0} do not fit one tile of {TILE} rows")
@@ -203,6 +225,7 @@ class BlockMapTable:
         if (pd is None) != (pairs is None):
             raise ValueError("pd and pairs go together")
         self.dev, self.paged, self.row0, self.rpu, self.width, self.mc = dev, paged, row0, rpu, width, memory_config
+        self.fold = bool(fold)
         self.pd, self.pairs = pd, None if pairs is None else [int(p) for p in pairs]
         if self.pairs is not None and not set(self.pairs) <= set(range(paged.pairs)):
             raise ValueError(f"pairs {self.pairs} outside the {paged.pairs} pools")
@@ -210,16 +233,24 @@ class BlockMapTable:
         hosts = self.host_tables()
         if pd is None:
             self.table = ttnn.from_torch(
-                hosts[0], dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=memory_config
+                hosts[0], dtype=self.dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=memory_config
             )
         else:
-            self.table = pd.upload(hosts, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, memory_config)
+            self.table = pd.upload(hosts, self.dtype, ttnn.ROW_MAJOR_LAYOUT, memory_config)
         self.uploads = 1
         paged.table = self
 
     def host_table(self, pair: int) -> torch.Tensor:
-        """float32 [1, 1, 32, width] of the pair: the rows described in the module docstring."""
+        """float32 [1, 1, 32, width] of the pair: the rows described in the module docstring (fold: int32 [1, 1, 32, fold_pages(width)], the page table rows, scratch page everywhere else)."""
         pool = self.paged.pools[pair]
+        if self.fold:
+            t = np.zeros(
+                (TILE, self.pages), dtype=np.int32
+            )  # every row = the scratch page (page 0) unless a pool lane owns it
+            with pool.lock:
+                for k in range(pool.lanes * self.rpu):
+                    t[self.row0 + k] = pool.page_row(k // self.rpu, self.pages)
+            return torch.from_numpy(t).reshape(1, 1, TILE, self.pages)
         t = np.tile((np.arange(self.width) % 32).astype(np.float32), (TILE, 1))  # scratch page 0: blocks 0..31
         with pool.lock:
             for k in range(pool.lanes * self.rpu):
@@ -241,16 +272,20 @@ class BlockMapTable:
         hosts = self.host_tables()
         if self.pd is None:
             ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(hosts[0], dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT), self.table
+                ttnn.from_torch(hosts[0], dtype=self.dtype, layout=ttnn.ROW_MAJOR_LAYOUT), self.table
             )
         else:
-            self.pd.feed(self.pd.hosts(hosts, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT), self.table)
+            self.pd.feed(self.pd.hosts(hosts, self.dtype, ttnn.ROW_MAJOR_LAYOUT), self.table)
         self.seen = v
         self.uploads += 1
         return True
 
     def remap(self, ids):
         """ids UINT32 ROW_MAJOR [1, 1, 32, n] (logical blocks) -> UINT32 ROW_MAJOR [1, 1, 32, n] (physical blocks); ``ids`` is NOT freed."""
+        if self.fold:
+            raise RuntimeError(
+                "paged fold: the selection kernels map the ids through the page table, there is no remap op"
+            )
         g = ttnn.gather(self.table, 3, ids, memory_config=self.mc)
         out = ttnn.typecast(g, ttnn.uint32, memory_config=self.mc)
         ttnn.deallocate(g)

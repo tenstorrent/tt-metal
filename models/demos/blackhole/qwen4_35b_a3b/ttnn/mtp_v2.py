@@ -44,7 +44,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import host_feed, moe_front_flag, page_cache, reset_fast
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import host_feed, moe_front_flag, page_cache, paged_kv, reset_fast
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import verdict_advance as va_mod
@@ -633,7 +633,14 @@ class MtpV2Model(Qwen4Model):
                 f"paged KV: PagedKV(h={pg.h}) vs the model's pair users {self.h}, or a QSA layer built without it"
             )
         m0 = qsa[0]
-        BlockMapTable(self.mesh, pg, m0.row0, m0.rpu, m0.shape.block_rows, pd=self.v2.pd, pairs=self.pairs)
+        fold = (
+            paged_kv.fold_enabled()
+        )  # P5: the selection kernels read the u32 page table (a fused chain only: sel_pipe or K-split)
+        if fold and not all(m.chain.sel_pipe or m.chain.ks for m in qsa):
+            raise ValueError(
+                f"{paged_kv.FOLD_ENV}=1 needs the fused selection (QWEN4_QSA_FAST=1 or QWEN4_QSA_KSPLIT=1) on every QSA layer"
+            )
+        BlockMapTable(self.mesh, pg, m0.row0, m0.rpu, m0.shape.block_rows, pd=self.v2.pd, pairs=self.pairs, fold=fold)
         for m in qsa:
             pg.attach(m.chain)
         phase("paged_kv_wired", layers=len(qsa), pages=pg.n_pages, pool_users=pg.pool_users, h=pg.h, pairs=pg.pairs)

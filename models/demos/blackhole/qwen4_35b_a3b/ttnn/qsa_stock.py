@@ -833,10 +833,36 @@ class QsaChipStock:
     def freeze_paged(self):
         self._paged_frozen = True
 
-    def _remap_ids(self):
+    def _selection_row(self, qsa_q4, ids, I):
+        """The fused selection of the top-k ``ids`` (K-split or pipelined row kernel).  Paged fold (P5): the ids are LOGICAL blocks and the kernel maps them through the device u32 page table."""
+        pt = self._paged.table if self._paged is not None and self._paged.fold else None
+        if self.ks:
+            return qsa_q4.selection_row_ks(
+                ids, self.ks_offsets, I["keep_bits"], I["fill"], row0=self.row0, ks=self.ks, page_table=pt
+            )
+        return qsa_q4.selection_row(
+            ids,
+            self.sentinel_pad1,
+            self.block_offsets,
+            I["keep_bits"],
+            I["fill"],
+            live=(self.row0, self.row0 + self.nl),
+            pipelined=self.sel_pipe,
+            page_table=pt,
+        )
+
+    def _remap_ids(self, fold_ok=False):
+        """Paged KV: the top-k ids are logical blocks.  Gather form (P1): remap them to physical blocks here.  Fold form (P5, ``BlockMapTable.fold``): they stay logical and the selection kernel maps them, which only the
+        fused selections (selection_row_pipe / selection_row_ks) can do (``fold_ok``)."""
         if self._paged is None:
             if self.s.rm.paged:  # a paged pool with no block table would select logical ids as physical rows
                 raise RuntimeError("paged KV: this chain's pool is paged but it has no block table (PagedKV.attach)")
+            return
+        if self._paged.fold:
+            if not fold_ok:
+                raise RuntimeError(
+                    "paged fold: this selection cannot map ids through the page table (needs the fused sel_pipe / K-split chain)"
+                )
             return
         old = self.t["ids"]
         self.t["ids"] = self._paged.remap(old)
@@ -1204,22 +1230,8 @@ class QsaChipStock:
                 self._free("scores")
 
             def f_select_row():
-                self._remap_ids()
-                if self.ks:
-                    T["sparse"] = qsa_q4.selection_row_ks(
-                        T["ids"], self.ks_offsets, I["keep_bits"], I["fill"], row0=self.row0, ks=self.ks
-                    )
-                    self._free("ids")
-                    return
-                T["sparse"] = qsa_q4.selection_row(
-                    T["ids"],
-                    self.sentinel_pad1,
-                    self.block_offsets,
-                    I["keep_bits"],
-                    I["fill"],
-                    live=(self.row0, self.row0 + self.nl),
-                    pipelined=self.sel_pipe,
-                )
+                self._remap_ids(fold_ok=True)
+                T["sparse"] = self._selection_row(qsa_q4, T["ids"], I)
                 self._free("ids")
 
             def f_main_tail():
