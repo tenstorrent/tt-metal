@@ -14,10 +14,12 @@
 //   leader: row -> out page r, 0xFFFFFFFF after the valid entries when a row has fewer than K.
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 #include "ttnn/operations/transformer/sdpa/device/kernels/dataflow/metadata_scalar_read.hpp"
 
 void kernel_main() {
+    DeviceZoneScopedN("SEL");
     constexpr uint32_t K = get_compile_time_arg_val(0);
     constexpr uint32_t NS = get_compile_time_arg_val(1);   // entries per row
     constexpr uint32_t M = get_compile_time_arg_val(2);    // entries per core (multiple of 32)
@@ -80,65 +82,77 @@ void kernel_main() {
         H[b] = 0;
         H2[b] = 0;
     }
-    noc_async_read_barrier();
+    {
+        DeviceZoneScopedN("SEL_RD");
+        noc_async_read_barrier();
+    }
     asm volatile("" ::: "memory");
     const uint16_t* __restrict__ const S = reinterpret_cast<const uint16_t*>(base);
     auto key = [](uint32_t b) -> uint32_t { return (b & 0x8000u) ? (~b & 0xFFFFu) : (b | 0x8000u); };
 
     // pass A
-    for (uint32_t i = 0; i < cnt; ++i) {
-        const uint32_t b = S[i];
-        if (b != NEG) {
-            H[key(b) >> 8]++;
+    {
+        DeviceZoneScopedN("SEL_A");
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const uint32_t b = S[i];
+            if (b != NEG) {
+                H[key(b) >> 8]++;
+            }
         }
     }
     asm volatile("" ::: "memory");
     const bool lead = (p == 0);
     const uint64_t lnoc = get_noc_addr(lx, ly, 0);
-    if (lead) {
-        uint32_t* d = reinterpret_cast<uint32_t*>(base + O_H1S);
-        for (uint32_t b = 0; b < 256; ++b) {
-            d[b] = H[b];
+    {
+        DeviceZoneScopedN("SEL_H1");
+        if (lead) {
+            uint32_t* d = reinterpret_cast<uint32_t*>(base + O_H1S);
+            for (uint32_t b = 0; b < 256; ++b) {
+                d[b] = H[b];
+            }
+        } else {
+            noc_async_write(base + O_H, lnoc | (base + O_H1S + p * 1024), 1024);
+            noc_async_write_barrier();
+            noc_semaphore_inc(lnoc | sem_h1, 1);
         }
-    } else {
-        noc_async_write(base + O_H, lnoc | (base + O_H1S + p * 1024), 1024);
-        noc_async_write_barrier();
-        noc_semaphore_inc(lnoc | sem_h1, 1);
     }
     volatile tt_l1_ptr uint32_t* mb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + O_MB);
-    if (lead) {
-        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_h1), P - 1);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_h1) = 0;
-        invalidate_l1_cache();
-        asm volatile("" ::: "memory");
-        const uint32_t* hs = reinterpret_cast<const uint32_t*>(base + O_H1S);
-        uint32_t acc = 0, hstar = 0;
-        for (int32_t b = 255; b >= 0; --b) {
-            uint32_t t = 0;
-            for (uint32_t c = 0; c < P; ++c) {
-                t += hs[c * 256 + b];
+    {
+        DeviceZoneScopedN("SEL_S1");
+        if (lead) {
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_h1), P - 1);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_h1) = 0;
+            invalidate_l1_cache();
+            asm volatile("" ::: "memory");
+            const uint32_t* hs = reinterpret_cast<const uint32_t*>(base + O_H1S);
+            uint32_t acc = 0, hstar = 0;
+            for (int32_t b = 255; b >= 0; --b) {
+                uint32_t t = 0;
+                for (uint32_t c = 0; c < P; ++c) {
+                    t += hs[c * 256 + b];
+                }
+                if (acc + t >= K) {
+                    hstar = b;
+                    break;
+                }
+                acc += t;
             }
-            if (acc + t >= K) {
-                hstar = b;
-                break;
+            mb[0] = hstar;
+            for (uint32_t c = 1; c < P; ++c) {
+                const uint64_t dn = get_noc_addr(get_arg_val<uint32_t>(4 + 2 * c), get_arg_val<uint32_t>(5 + 2 * c), 0);
+                noc_async_write(base + O_MB, dn | (base + O_MB), 16);
             }
-            acc += t;
+            noc_async_write_barrier();
+            for (uint32_t c = 1; c < P; ++c) {
+                const uint64_t dn = get_noc_addr(get_arg_val<uint32_t>(4 + 2 * c), get_arg_val<uint32_t>(5 + 2 * c), 0);
+                noc_semaphore_inc(dn | sem_b1, 1);
+            }
+        } else {
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_b1), 1);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_b1) = 0;
+            invalidate_l1_cache();
+            asm volatile("" ::: "memory");
         }
-        mb[0] = hstar;
-        for (uint32_t c = 1; c < P; ++c) {
-            const uint64_t dn = get_noc_addr(get_arg_val<uint32_t>(4 + 2 * c), get_arg_val<uint32_t>(5 + 2 * c), 0);
-            noc_async_write(base + O_MB, dn | (base + O_MB), 16);
-        }
-        noc_async_write_barrier();
-        for (uint32_t c = 1; c < P; ++c) {
-            const uint64_t dn = get_noc_addr(get_arg_val<uint32_t>(4 + 2 * c), get_arg_val<uint32_t>(5 + 2 * c), 0);
-            noc_semaphore_inc(dn | sem_b1, 1);
-        }
-    } else {
-        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_b1), 1);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_b1) = 0;
-        invalidate_l1_cache();
-        asm volatile("" ::: "memory");
     }
     const uint32_t hstar = mb[0];
 
@@ -147,95 +161,105 @@ void kernel_main() {
     uint32_t* __restrict__ const C = reinterpret_cast<uint32_t*>(base + O_C);
     uint32_t nd = 0, nc = 0;
     asm volatile("" ::: "memory");
-    for (uint32_t i = 0; i < cnt; ++i) {
-        const uint32_t b = S[i];
-        if (b == NEG) {
-            continue;
-        }
-        const uint32_t u = key(b);
-        const uint32_t hi = u >> 8;
-        if (hi > hstar) {
-            D[nd++] = i0 + i;
-        } else if (hi == hstar) {
-            C[nc++] = ((i0 + i) << 8) | (u & 0xFFu);
-            H2[u & 0xFFu]++;
+    {
+        DeviceZoneScopedN("SEL_B");
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const uint32_t b = S[i];
+            if (b == NEG) {
+                continue;
+            }
+            const uint32_t u = key(b);
+            const uint32_t hi = u >> 8;
+            if (hi > hstar) {
+                D[nd++] = i0 + i;
+            } else if (hi == hstar) {
+                C[nc++] = ((i0 + i) << 8) | (u & 0xFFu);
+                H2[u & 0xFFu]++;
+            }
         }
     }
     H2[256] = nd;
     asm volatile("" ::: "memory");
-    if (lead) {
-        uint32_t* d = reinterpret_cast<uint32_t*>(base + O_H2S);
-        for (uint32_t b = 0; b < 257; ++b) {
-            d[b] = H2[b];
+    {
+        DeviceZoneScopedN("SEL_H2");
+        if (lead) {
+            uint32_t* d = reinterpret_cast<uint32_t*>(base + O_H2S);
+            for (uint32_t b = 0; b < 257; ++b) {
+                d[b] = H2[b];
+            }
+        } else {
+            noc_async_write(base + O_H2, lnoc | (base + O_H2S + p * 1040), 1040);
+            noc_async_write_barrier();
+            noc_semaphore_inc(lnoc | sem_h2, 1);
         }
-    } else {
-        noc_async_write(base + O_H2, lnoc | (base + O_H2S + p * 1040), 1040);
-        noc_async_write_barrier();
-        noc_semaphore_inc(lnoc | sem_h2, 1);
     }
-    if (lead) {
-        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_h2), P - 1);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_h2) = 0;
-        invalidate_l1_cache();
-        asm volatile("" ::: "memory");
-        const uint32_t* hs = reinterpret_cast<const uint32_t*>(base + O_H2S);
-        uint32_t above = 0;
-        for (uint32_t c = 0; c < P; ++c) {
-            above += hs[c * 260 + 256];
-        }
-        // low byte of the K-th key; a row with fewer than K valid entries takes all of them (lstar 0, every tie)
-        uint32_t acc = above, lstar = 0, eq_left = 0;
-        bool found = false;
-        for (int32_t l = 255; l >= 0; --l) {
-            uint32_t t = 0;
+    {
+        DeviceZoneScopedN("SEL_S2");
+        if (lead) {
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_h2), P - 1);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_h2) = 0;
+            invalidate_l1_cache();
+            asm volatile("" ::: "memory");
+            const uint32_t* hs = reinterpret_cast<const uint32_t*>(base + O_H2S);
+            uint32_t above = 0;
             for (uint32_t c = 0; c < P; ++c) {
-                t += hs[c * 260 + l];
+                above += hs[c * 260 + 256];
             }
-            if (acc + t >= K) {
-                lstar = l;
-                eq_left = K - acc;
-                found = true;
-                break;
+            // low byte of the K-th key; a row with fewer than K valid entries takes all of them (lstar 0, every tie)
+            uint32_t acc = above, lstar = 0, eq_left = 0;
+            bool found = false;
+            for (int32_t l = 255; l >= 0; --l) {
+                uint32_t t = 0;
+                for (uint32_t c = 0; c < P; ++c) {
+                    t += hs[c * 260 + l];
+                }
+                if (acc + t >= K) {
+                    lstar = l;
+                    eq_left = K - acc;
+                    found = true;
+                    break;
+                }
+                acc += t;
             }
-            acc += t;
+            if (!found) {
+                eq_left = 0xFFFFFFFFu;
+            }
+            uint32_t off = 0;
+            uint32_t* lmb = reinterpret_cast<uint32_t*>(base + O_MB + 16);
+            for (uint32_t c = 0; c < P; ++c) {
+                uint32_t gt = hs[c * 260 + 256];
+                for (uint32_t l = lstar + 1; l < 256; ++l) {
+                    gt += hs[c * 260 + l];
+                }
+                const uint32_t eq = hs[c * 260 + lstar];
+                const uint32_t take = eq < eq_left ? eq : eq_left;
+                if (eq_left != 0xFFFFFFFFu) {
+                    eq_left -= take;
+                }
+                if (c == 0) {
+                    mb[8] = lstar;
+                    mb[9] = take;
+                    mb[10] = off;
+                } else {
+                    lmb[0] = lstar;
+                    lmb[1] = take;
+                    lmb[2] = off;
+                    asm volatile("" ::: "memory");
+                    const uint64_t dn =
+                        get_noc_addr(get_arg_val<uint32_t>(4 + 2 * c), get_arg_val<uint32_t>(5 + 2 * c), 0);
+                    noc_async_write(base + O_MB + 16, dn | (base + O_MB + 16), 16);
+                    noc_async_write_barrier();
+                    noc_semaphore_inc(dn | sem_b2, 1);
+                }
+                off += gt + take;
+            }
+            mb[11] = off;  // ids in the row (K, or fewer valid entries)
+        } else {
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_b2), 1);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_b2) = 0;
+            invalidate_l1_cache();
+            asm volatile("" ::: "memory");
         }
-        if (!found) {
-            eq_left = 0xFFFFFFFFu;
-        }
-        uint32_t off = 0;
-        uint32_t* lmb = reinterpret_cast<uint32_t*>(base + O_MB + 16);
-        for (uint32_t c = 0; c < P; ++c) {
-            uint32_t gt = hs[c * 260 + 256];
-            for (uint32_t l = lstar + 1; l < 256; ++l) {
-                gt += hs[c * 260 + l];
-            }
-            const uint32_t eq = hs[c * 260 + lstar];
-            const uint32_t take = eq < eq_left ? eq : eq_left;
-            if (eq_left != 0xFFFFFFFFu) {
-                eq_left -= take;
-            }
-            if (c == 0) {
-                mb[8] = lstar;
-                mb[9] = take;
-                mb[10] = off;
-            } else {
-                lmb[0] = lstar;
-                lmb[1] = take;
-                lmb[2] = off;
-                asm volatile("" ::: "memory");
-                const uint64_t dn = get_noc_addr(get_arg_val<uint32_t>(4 + 2 * c), get_arg_val<uint32_t>(5 + 2 * c), 0);
-                noc_async_write(base + O_MB + 16, dn | (base + O_MB + 16), 16);
-                noc_async_write_barrier();
-                noc_semaphore_inc(dn | sem_b2, 1);
-            }
-            off += gt + take;
-        }
-        mb[11] = off;  // ids in the row (K, or fewer valid entries)
-    } else {
-        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_b2), 1);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_b2) = 0;
-        invalidate_l1_cache();
-        asm volatile("" ::: "memory");
     }
     const uint32_t lstar = lead ? mb[8] : mb[4], take = lead ? mb[9] : mb[5], off = lead ? mb[10] : mb[6];
 
@@ -243,46 +267,52 @@ void kernel_main() {
     uint32_t* __restrict__ const E = reinterpret_cast<uint32_t*>(base + O_E) + (off & 3u);
     uint32_t ne = 0, a = 0, c2 = 0, taken = 0;
     asm volatile("" ::: "memory");
-    while (a < nd || c2 < nc) {
-        const uint32_t idd = a < nd ? D[a] : 0xFFFFFFFFu;
-        const uint32_t cv = c2 < nc ? C[c2] : 0xFFFFFFFFu;
-        const uint32_t idc = cv >> 8;
-        if (idd < idc) {
-            E[ne++] = idd;
-            ++a;
-        } else {
-            const uint32_t lo = cv & 0xFFu;
-            if (lo > lstar || (lo == lstar && taken < take)) {
-                E[ne++] = idc;
-                taken += (lo == lstar);
+    {
+        DeviceZoneScopedN("SEL_C");
+        while (a < nd || c2 < nc) {
+            const uint32_t idd = a < nd ? D[a] : 0xFFFFFFFFu;
+            const uint32_t cv = c2 < nc ? C[c2] : 0xFFFFFFFFu;
+            const uint32_t idc = cv >> 8;
+            if (idd < idc) {
+                E[ne++] = idd;
+                ++a;
+            } else {
+                const uint32_t lo = cv & 0xFFu;
+                if (lo > lstar || (lo == lstar && taken < take)) {
+                    E[ne++] = idc;
+                    taken += (lo == lstar);
+                }
+                ++c2;
             }
-            ++c2;
         }
     }
     asm volatile("" ::: "memory");
     const uint32_t row = base + O_ROW;
-    if (lead) {
-        uint32_t* dst = reinterpret_cast<uint32_t*>(row) + off;
-        for (uint32_t i = 0; i < ne; ++i) {
-            dst[i] = E[i];
-        }
-        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_e), P - 1);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_e) = 0;
-        invalidate_l1_cache();
-        asm volatile("" ::: "memory");
-        uint32_t* rw = reinterpret_cast<uint32_t*>(row);
-        for (uint32_t i = mb[11]; i < K; ++i) {
-            rw[i] = 0xFFFFFFFFu;
-        }
-        asm volatile("" ::: "memory");
-        noc_async_write(row, o_acc.get_noc_addr(r), K * 4);
-        noc_async_write_barrier();
-    } else {
-        if (ne) {
-            noc_async_write(reinterpret_cast<uint32_t>(E), lnoc | (row + off * 4), ne * 4);
+    {
+        DeviceZoneScopedN("SEL_E");
+        if (lead) {
+            uint32_t* dst = reinterpret_cast<uint32_t*>(row) + off;
+            for (uint32_t i = 0; i < ne; ++i) {
+                dst[i] = E[i];
+            }
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_e), P - 1);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_e) = 0;
+            invalidate_l1_cache();
+            asm volatile("" ::: "memory");
+            uint32_t* rw = reinterpret_cast<uint32_t*>(row);
+            for (uint32_t i = mb[11]; i < K; ++i) {
+                rw[i] = 0xFFFFFFFFu;
+            }
+            asm volatile("" ::: "memory");
+            noc_async_write(row, o_acc.get_noc_addr(r), K * 4);
             noc_async_write_barrier();
+        } else {
+            if (ne) {
+                noc_async_write(reinterpret_cast<uint32_t>(E), lnoc | (row + off * 4), ne * 4);
+                noc_async_write_barrier();
+            }
+            noc_semaphore_inc(lnoc | sem_e, 1);
+            noc_async_atomic_barrier();
         }
-        noc_semaphore_inc(lnoc | sem_e, 1);
-        noc_async_atomic_barrier();
     }
 }

@@ -226,7 +226,8 @@ def test_d2_rarms(mesh_device):
                 bits["prod_rerun"] = dict(part_rows=e[0], part_full=_eq(full0, full), weights=e[1], ids=e[2])
             else:
                 bits[a] = dict(part=e[0], weights=e[1], ids=e[2])
-                ok &= all(v is not False for v in e)
+                if "rb8" not in a:  # (the bfp8 arms differ from prod by design; their bits are reported, not asserted)
+                    ok &= all(v is not False for v in e)
         walls = {a: [] for a in live}
 
         def loop():

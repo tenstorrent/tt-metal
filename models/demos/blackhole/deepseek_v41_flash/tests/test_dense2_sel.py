@@ -147,3 +147,50 @@ def test_d2_sel(mesh_device):
     with open(os.path.join(OUT, "d2_sel.json"), "w") as f:
         json.dump(res, f, indent=1)
     print("D2S_DONE", flush=True)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [pytest.param(DEV, id="ring")], indirect=True)
+@pytest.mark.timeout(3000)
+@torch.no_grad()
+def test_d2_sel_prof(mesh_device):
+    """eager deployed pair (topk_large_indices + canonical_ids) and sel_asc under the device profiler (sel_asc zones SEL_RD / SEL_A /
+    SEL_H1 / SEL_S1 / SEL_B / SEL_H2 / SEL_S2 / SEL_C / SEL_E), cases D2S_PCASES (R x n, relu scores, live length n - 40), D2S_REPS each
+    """
+    md = mesh_device
+    for case in os.environ.get("D2S_PCASES", "8x2048,32x2048,8x8192,16x8192,8x32768").split(","):
+        R, n = (int(v) for v in case.split("x"))
+        bits = _scores(R, n, "relu", R * 7919 + n)
+        lim = n - 40
+        bits[:, lim:] = NEG_BITS
+        vt = ttnn.from_torch(
+            torch.tensor([lim], dtype=torch.int32).reshape(1, 1, 1, 1),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=md,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+        )
+        sc = ttnn.from_torch(
+            bits.to(torch.int16).view(torch.bfloat16).reshape(1, 1, R, n),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=md,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+        )
+        dep = lambda: canonical_ids(
+            ttnn.reshape(ttnn.experimental.topk_large_indices(sc, k=K, valid_length_tensor=vt), [R, 1, 1, K]), max_id=n
+        )
+        new = lambda: sel_asc(sc, K, valid=vt)
+        for arm, fn in (("deployed", dep), ("selasc", new)):
+            ttnn.deallocate(fn())
+            ttnn.synchronize_device(md)
+            ttnn.ReadDeviceProfiler(md)
+            for _ in range(int(os.environ.get("D2S_REPS", "3"))):
+                ttnn.deallocate(fn())
+                ttnn.synchronize_device(md)
+            ttnn.ReadDeviceProfiler(md)
+            print(f"D2S_PROF_DONE R={R} n={n} arm={arm}", flush=True)
+        ttnn.deallocate(sc)
+        ttnn.deallocate(vt)
