@@ -17,6 +17,12 @@ T=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd -P) || exit 2
 B=$T/build-$BUILD; W=$T/tree-${SHA:0:12}; O=$T/out
 START=$(date +%s)
 say() { echo "job1598 $(TZ=America/Toronto date '+%H:%M:%S EST'): $*"; }
+ms() { echo $(($(date +%s%N) / 1000000)); }
+caught() {  # caught <pid> <mask>: does the driver catch that signal now (SigCgt of /proc/<pid>/status)? An uncaught one would kill it.
+  local c; c=$(awk '/^SigCgt/ {print $2}' /proc/$1/status 2> /dev/null)
+  [ -n "$c" ] && [ $((0x$c & $2)) != 0 ]
+}
+nap() { sleep $1 & wait $!; }   # a trapped signal ends the wait at once: the broker's SIGTERM is seen without delay
 [ "$(hostname -s)" = "$HOST_S" ] || { echo "job1598: this is $(hostname -s), not f202"; exit 2; }
 [ $MODE = flash ] || { echo "flash"; exit 2; }
 case $JOB in ''|*[!A-Za-z0-9_-]*) echo "job tag: letters, digits, _ and - only"; exit 2 ;; esac
@@ -46,7 +52,7 @@ for l in "${EXTRA[@]}"; do case $l in T1598_TREE=tree-*) h=${l#T1598_TREE=tree-}
 [ -s $W/COMMIT ] || { res "NOTSTARTED no staged tree $W"; exit 0; }
 exec 9> $T/job.lock
 flock -n 9 || { res "NOTSTARTED another FastH3 job holds $T/job.lock"; exit 0; }
-idle() { timeout 20 "$IDLE" > $J/idle.last 2>&1; }
+idle() { timeout 20 "$IDLE" > $J/idle.last 2>&1 & wait $!; }   # wait: a trapped SIGTERM is not held up by a slow check
 # users who came while this job waited in the broker go first: nothing is opened
 idle || { res "YIELDED before the start, users first: $(head -c 160 $J/idle.last | tr '\n' ' ')"; exit 0; }
 # all 32 chips or no job: fewer is told to sulphur by note, never reset or repaired by us
@@ -79,31 +85,34 @@ PID=$!
 # the device itself and this body waits for that close. A driver that takes no stop is the broker's to end.
 WHY=; SENT=0; KILLED=; TERMSENT=; DUMPED=; i=0
 while kill -0 $PID 2> /dev/null; do
-  sleep 1; i=$((i + 1)); now=$(date +%s)
+  nap 0.25; i=$((i + 1)); now=$(date +%s)
   if [ -z "$WHY" ]; then
     if [ -n "$TERMED" ]; then WHY="TERMED the broker's SIGTERM"
     elif [ $now -ge $((START + BUDGET - 5)) ]; then WHY="STOPPED the budget of $BUDGET s"
     elif [ -n "${TTP_YIELD_FILE:-}" ] && [ -e "$TTP_YIELD_FILE" ]; then WHY="YIELDED the stop file of the serving project's yield guard"
-    elif [ $((i % 5)) = 0 ] && ! idle; then WHY="YIELDED users first: $(head -c 160 $J/idle.last | tr '\n' ' ')"
+    elif [ $((i % 20)) = 0 ] && ! idle; then
+      WHY="YIELDED users first: $(head -c 160 $J/idle.last | tr '\n' ' ')"; [ -z "$TERMED" ] || WHY="TERMED the broker's SIGTERM"
     fi
-    if [ -n "$WHY" ]; then SENT=$now; echo "$WHY" > $STOPF; say "stopping the driver by its stop file: $WHY; $(grep -E '^Sig(Blk|Ign|Cgt)' /proc/$PID/status 2> /dev/null | tr -s '\t\n' ' ')"; fi
-    [ $((i % 60)) = 0 ] && say "running $((now - START)) s, idle signal clear"   # also keeps the broker's hung watch quiet
-  elif [ -z "$TERMSENT" ] && [ $((now - SENT)) -ge 4 ]; then
+    if [ -n "$WHY" ]; then SENT=$(ms); echo "$WHY" > $STOPF; say "stopping the driver by its stop file: $WHY; $(grep -E '^Sig(Blk|Ign|Cgt)' /proc/$PID/status 2> /dev/null | tr -s '\t\n' ' ')"; fi
+    [ $((i % 240)) = 0 ] && say "running $((now - START)) s, idle signal clear"   # also keeps the broker's hung watch quiet
+  elif [ -z "$TERMSENT" ] && [ $(($(ms) - SENT)) -ge 4000 ] && caught $PID 0x4000; then
     say "the driver still runs 4 s after the stop file: SIGTERM to pid $PID"; kill -TERM $PID 2> /dev/null; TERMSENT=1
-  elif [ -z "$DUMPED" ] && [ $((now - SENT)) -ge 8 ]; then
+  elif [ -z "$DUMPED" ] && [ $(($(ms) - SENT)) -ge 8000 ] && caught $PID 0x200; then
     say "the driver still runs 8 s after the stop: SIGUSR1 for a stack dump, no SIGKILL from here"; kill -USR1 $PID 2> /dev/null; DUMPED=1
   fi
 done
 wait $PID; rc=$?
-[ -z "$WHY" ] || say "the driver ended $(($(date +%s) - SENT)) s after the stop, rc $rc: it closed the device itself"
+if [ -n "$WHY" ]; then d=$(($(ms) - SENT)); say "the driver ended $((d / 1000)).$((d % 1000 / 100)) s after the stop, rc $rc: it closed the device itself"; fi
 rm -f $DRV
 cat $J/flash.log >> $ROOT/run.log
 passed=$(grep -acE '^=+ 1 passed' $J/flash.log)
-grep -aE 'T1205 load|T1205 stopped|T1205 clip|T1205 warm|T1588 ' $J/flash.log | tail -n 12 | cut -c1-240
+# a stop that was there before the device open: the driver's gate skips the test, the device was never opened
+skipped=0; if grep -aqF 'T1205 stopped before the device open' $J/flash.log; then skipped=$(grep -acE '^=+ 1 skipped' $J/flash.log); fi
+grep -aE 'T1205 load|T1205 stop|T1205 clip|T1205 warm|T1588 ' $J/flash.log | tail -n 12 | cut -c1-240
 tail -n 40 $ROOT/setup.jsonl 2> /dev/null | grep -a "\"$JOB\"" | grep -aE 'leaf built|build stopped' | cut -c1-300
 say "end $JOB after $(($(date +%s) - START)) s, rc $rc, load $(cut -d' ' -f1 /proc/loadavg)"
 if [ -n "$KILLED" ]; then res "KILLED ${WHY:-}"; exit 9; fi
-if [ $rc = 0 ] && [ "$passed" -ge 1 ]; then
+if [ $rc = 0 ] && [ $((passed + skipped)) -ge 1 ]; then
   if [ -e $ROOT/done ]; then res "DONE $(cd $ROOT && ls $LABEL-*.json 2> /dev/null | tr '\n' ' ')"
   elif [ -n "$WHY" ]; then res "$WHY"
   else res "STOPPED on time, send it again: $(head -c 200 $ROOT/stopped 2> /dev/null | tr '\n' ' ')"; fi

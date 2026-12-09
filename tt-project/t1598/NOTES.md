@@ -389,3 +389,21 @@ Next step: write the three files and the fixture, `bash -n`, py_compile, `ttp ki
 - Next: extend `job1598b4.sh` (G,L,F,H), killscan, device-lint, tp-commit, launch `chain1598b4.sh sp2 G,L,F,H,A`
   detached; meanwhile `job1598.sh` (clean gate skip accepted, SigCgt guard), /health read, leaves staged from
   yyz2-c21u08's own cache; then the `STOPPATH:` note with seconds per test, gate/submit conditions, proof clip.
+
+## sp2 launched, f202 body fixed (task 1639, run 6245, 07:35 EST 12-09)
+
+- Chain `sp2` runs detached (`ttp detach sp2`, files `tt-project/state/runs/6245/sp2.log|rc`): `chain1598b4.sh sp2 G,L,A,F,H`
+  on blx04's broker, one preemptable job of at most 600 s. It waits while task 1642's job runs there
+  (blx04-submit.sh refuses a second FastH3 job; the chain retries every 120 s, 40 tries).
+  Result: `/home/smarton/fasth3/data/t1598/sp2.result` (`JOB <id> ...` plus the `STOPTEST`/`STOPRESULT` lines),
+  per test `b4/jobs/sp2-<t>/flash.log`.
+  Tests: G stop at the gate line as the device open starts; L 3 s into the load of the converted text encoder;
+  A 5 s into the text-encoder conversion (the only test that converts); F 25 s and H 45 s after the load (warm clip).
+- Commits: driver retry 0.5 s and raise frames 8382d9212763; proof body ecd815daadbf; chain cbe41f4c93ba.
+- `job1598.sh` (f202 body) changed in this section's commit: SIGTERM and SIGUSR1 go to the driver only when its
+  SigCgt shows it catches them (0x4000, 0x200); the loop naps 0.25 s under `wait`, so the broker's SIGTERM is
+  seen at once (was up to 1 s, and up to 20 s inside an idle check); the gate's clean skip (rc 0, `1 skipped`,
+  `T1205 stopped before the device open`) counts as a clean stop, exit 0, instead of FAILED.
+- Next: read sp2.result -> `ttp note "STOPPATH: ok <driver commit> ..."` with seconds per test, or `STOPPATH: miss <what>`.
+  Then f202: /health for 'preparing' (condition 2b), leaves staged from yyz2-c21u08's own cache (text_encoder 47 G;
+  never blx04's symlinked leaves), `stage1598.sh small`, gate/submit conditions, proof clip, READY, one note to sulphur.
