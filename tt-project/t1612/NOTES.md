@@ -134,3 +134,52 @@ and `cut` (Flash start picture at 75776: largest frame-to-frame luma jump per se
 on real frames (none exist yet); names checked against the plans. Run psnr and cut as
 `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t1612/measure1612.py <mode>`,
 measure as plain python (it starts its own fasth3-cpu children), one at a time.
+
+## State at 04:12 EST 12-09 (run 6146)
+
+Done in this run (all on tree a29b7b89691c, Flash 10 s 1344x768, warm, first clip of each arm dropped):
+
+- Flash seconds, yyz2-d30u08, job 1612f1-083830 (load 14-28), text seeds 42 / 44: tip default (length 73728)
+  14.16 / 14.26 (mean 14.21 = text encode 0.01 + set-up 0.09 + 6 x 2.04 + audio 0.06 + decode 1.75 + other 0.06);
+  `H3_VAE_DECODER_MM_FIDELITY=off` 13.69 / 13.84 (13.76, decode 1.27); padded to 76800 14.76 / 14.75 (6 x 2.12,
+  decode 1.76). Reconcile residue 0.005 s. Rows: `/home/smarton/fasth3/data/t1612-d30/out/t1612-flash/results.jsonl`.
+- Flash seconds, yyz2-c21u08, job 1612f1-083034 (load 28-38; it stopped on time, rc 7, before the low-res clips):
+  tip default seeds 42-45 mean 14.20 (decode 1.77); fidelity off 13.73 (decode 1.29); 76800 seeds 42 / 44 14.72;
+  start picture at 75776 seeds 42 / 43 / 44 15.40 / 14.98 / 14.92. Rows (fetched early by hand, 18 rows):
+  `/home/smarton/fasth3/data/t1612/out/t1612-flash/results.jsonl`. The boxes agree within 0.04 s per arm; the six
+  shared text clips have equal `frames_sha256`.
+- Decoder: fidelity off saves 0.48 s on both boxes (dispatch 0.70 s and joining 0.01 s the same in both arms). This
+  confirms task 1605's 0.5 s as the HiFi4 decoder default's cost. Earlier A/Bs: task 1549 +0.41 s, task 1592 +0.41 s.
+- Seed 43 at 75776 on the tip: the clip goes to a close-up again (push-in over frames 124-145, largest luma jump 24.5
+  at frame 132 against a median of 1.93). Seeds 42 and 44: no jump. Flicker text / leaves: s42 1.55 / 0.70,
+  s43 4.44 / 3.93, s44 0.09 / 0.07 (job 351: 1.55 / 0.70, 4.46 / 3.94, 0.08 / 0.06). Files:
+  `/home/smarton/fasth3/data/t1612/measure/cut.json`, `cut/sheet-s43.png`, `rows.json`. The three picture yuv files
+  were fetched early by hand to `/home/smarton/fasth3/data/t1612/out/t1612-flash/frames/` (the chain's `frames` step
+  will find them there; rsync skips what is whole).
+- measure1612.py: `measure` and `cut` ran on real frames (detached as measure1612a of run 6146, rc 0).
+- TABLE.txt edited in place twice (backup of the file as this run found it:
+  `/home/smarton/fasth3/data/t1612/TABLE.before-run6146.txt`): header lines, the decode cause, new section ONE TREE,
+  ONE BOX (both boxes), OPEN CUTS (decoder -0.48 s measured; 75776 is no cut to land as it is), FLASH BY SEED row of
+  the tip at 75776, NOT KNOWN (seed 43 answered), JOBS.
+- Notes posted: `ROWS` Flash seconds (d30u08), `ROWS` seed-43 close-up, `ROWS` second box; o639 progress at 04:10 EST.
+
+Still in the queues (both chains alive at 04:11 EST, each takes its lock itself):
+
+- yyz2-d30u08, chain1612d (pid 2038361, log `tt-project/state/runs/6132/chain1612d.log`): after FLASH_ROWS_READY it
+  sends PLAN_HF. First 8-step job 1612h1-085605 waits at the lock (`/home/smarton/fasth3/data/t1612-d30/chain/`).
+  The first jobs build the 8-step leaf and stop on time (rc 7); the chain sends them again, at most 12 jobs. Marker
+  at the end: `HF_ROWS_READY`, then `chain1612d.rc`.
+- yyz2-c21u08, chain1612 (pid 680707, log `tt-project/state/runs/6090/chain1612.log`): Flash job 2 (1612f2-090013)
+  waits at the lock for the four low-res clips (`wmos-...-s43-l`, `mos-...-s44-l`, `wex4s-...-s45-l`,
+  `ex4s-...-s44-l`); then fetch and lossless frames of the text clips, `FLASH_ROWS_READY`, `chain1612.rc`.
+
+Next step (a wake once chain1612d.log says HF_ROWS_READY or either chain ended):
+1. Each job log first (a failed job: first error line and last 20 lines).
+2. 8-step seconds rows from `/home/smarton/fasth3/data/t1612-d30/out/t1612-hf/results.jsonl` (warm-ups dropped, load1
+   per row, stage split, `fasth3_ab.py table ... --reconcile served <arm> forwards,set-up`); `ROWS` notes.
+3. `python tt-project/t1612/measure1612.py measure` (plain python, detached), then `psnr` through fasth3-cpu; VBench
+   only through `fasth3-score --list /home/smarton/fasth3/data/t1612/measure/vb.list`; pairs with the difference video
+   under each colour video; each 8-step arm's background against dense on the same seeds.
+4. Flash low-res rows from c21u08 job 2 (seed 44 text and start picture).
+5. TABLE.txt: main table's seconds and picture columns from the new boxes, NOT KNOWN, FILES, JOBS; say what changed.
+6. `ttp obligation progress o639` every 2 h at most apart; `ttp obligation receipt o639` once the table is whole.
