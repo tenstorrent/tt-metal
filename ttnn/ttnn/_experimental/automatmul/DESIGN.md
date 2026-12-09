@@ -7133,6 +7133,32 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     merge probe at partial load did not load the door: mode 0's readers delivered 5.6 B/clk each at 8 in flight (4
     readers 22.5 B/clk a door), so the partial-load curve is still unmeasured; next probe: 8-12 door readers at 15 in
     flight, through readers 1-8 at 1-15.
+  **Round 3 (2026-12-09): the door + through law, measured; it does not close the il read; NOT priced.** Exabox 267652
+  (a09u20 chips 3 / 1) and 267697 (a09u08 chip 0 = a09u08 c0's harvest, chip 10 = a09u14's); resets at start, end and
+  in the exit trap rc 0. il_probe mode 0 (`mk_ibw3.py`, `analysis/merge.py`): 10 own readers of door 0 (bank 0) or door 4
+  (bank 4) at 15 in flight, crossed with 1-8 through readers (door 4's responses to readers west of x 9 / door 0's to
+  readers east of it) at 1-15 in flight; each side's delivered B/clk from its readers' stamps (every 15 requests).
+  - **The readers' addresses matter first.** With the own readers' streams 1 MB apart (267652) a door delivers 15.2
+    B/clk, 8 such through streams 15.5; with the readers interleaved page by page over one region (267697, as an il
+    read's readers are at one K row) a door delivers **47.1 B/clk** alone (the price's IL_DOOR is 44.6) on both chips.
+    GDDR row locality is therefore a door-rate mechanism of its own (lead below).
+  - **Door vs through (267697, both chips, doors 0 and 4 alike within 0.5):** through 2.0-7.6 B/clk: door 47.0-47.2
+    (no loss); through 14.7-15.7: door 42.9-44.3 (sum 58.4-59.2); through 28.7-30.6: door 30.2-31.6 (sum 60.2-60.9);
+    both saturated: door 4 30.2 / through 30.2 (1 : 1), door 0 20.1 / through 40.3 (1 : 2, the shared response-VC
+    class). So the door is cut only when the injection link is full: door = min(C, L - through) with the link's payload
+    L 60.44 (the fluid, within 1.5 B/clk at 97 % link load), and the saturated split is per VC class. NTQ-1's paced door
+    is refuted (it predicts 43.5 B/clk at 7.6 through where 47.1 is measured).
+  - **It does not close the replays.** The request-level reference with these per-door rates (doors at 47.1, each
+    response link shared by its banks' streams up to 60.44: doors 0 / 4 38.1-39.3 on il_q27's layouts) is -4.6 to -8.1 %
+    on the five il_q27 free replays of chip 3 (267603). The remaining loss is not door-vs-through arbitration.
+  - **The drift** (landing spread 1.1 k -> 14 k cycles over 37 blocks, pcn 5 ibw 4) is unequal door rates plus each
+    reader restarting on its own landing: the reference reproduces it with unequal doors (15.8 k) and not with equal ones
+    (3.6 k). With the measured law the inequality is too small to give the level; the per-block ~350 exposed cycles at
+    ibw 4 ride on the same slow readers.
+  - **Lead (not tested): GDDR row locality vs the readers' address spread.** Drifted readers read K rows blocks apart
+    (il_q27 pcn 5 ibw 4: ~0.5 MB apart in a bank after 7 blocks); scattered streams cost a door up to 3x (above), and
+    the kstride replay cost ibw 8 4 %. Next probe: one door, 8-16 readers, stream separation 1-1024 pages and stream
+    count, delivered B/clk; then the il replays' own address spread per block.
 - **IBW-2: the launch order by column (§2.33); measured, not landed.** The kernel starts follow the physical column
   (row 3: x 10 0, 11 123, 7 158, 6 170, 13 234, 12 247, 5 310, 15 354, 14 364, 4 459, 3 465, 2 631, 1 639 cycles; rows
   4-7 +70 to +99; five dies within +-10; x 16 never measured); its source on the dispatch side is unknown. Giving each
