@@ -68,10 +68,11 @@ def _ckc(mesh_device, fidelity: ttnn.MathFidelity, fp32_acc: bool = True, packer
 @dataclass(frozen=True)
 class MingPrecision:
     """Math fidelity of the block matmuls and the SDPA (1b: SDPA HiFi4 + fp32 accumulation); `residual_fp32` keeps
-    the residual stream between blocks in fp32 (the block's own ops still read bf16). At 2048x2048 the fp32
-    residual is closer to the fp32 model (step 0 0.99% vs 1.00%, step 6 3.3% vs 4.0%) for +10 ms per forward."""
+    the residual stream between blocks in fp32 (the block's own ops still read bf16). Velocity RMSE/std vs the
+    fp32 model at 2048x2048 step 0: HiFi4 + fp32 residual 0.63%, HiFi2 + fp32 residual 0.99%, HiFi2 + bf16 residual
+    1.00% (the bf16 CPU reference itself: 0.79%); 0.421 s vs 0.403 s / 0.393 s per forward."""
 
-    matmul: ttnn.MathFidelity = ttnn.MathFidelity.HiFi2
+    matmul: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
     sdpa: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
     sdpa_fp32_acc: bool = True
     residual_fp32: bool = True

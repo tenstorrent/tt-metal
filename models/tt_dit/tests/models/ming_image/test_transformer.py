@@ -53,7 +53,7 @@ MESH = [pytest.param((4, 8), 0, 1, id="4x8sp4tp8")]
 DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768}]
 NUM_LINKS = 2
 FIDELITY = {"hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}
-MATMUL = os.environ.get("MING_DIT_MATMUL", "hifi2")
+MATMUL = os.environ.get("MING_DIT_MATMUL", "hifi4")  # MingPrecision default
 
 
 # ----------------------------------------------------------------------------------------------------------
