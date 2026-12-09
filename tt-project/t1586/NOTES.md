@@ -23,3 +23,16 @@ Write run1586.sh + drive copy + chain; plan: job A/B = tree 48f9 HF / LX, C/D = 
   drive_flash1581.py; switch tokens swaph/swapf are in t1584/drive_flash1584.py.
 - Next: check t1442 build matches 48f9f6a47a13 and 632e733c6260 (git diff --quiet $BUILD <sha> -- ttnn tt_metal),
   write t1586/{run1586.sh,mktree,drive1586.py,blx04-submit.sh,chain1586.sh}, lint, commit, wait for the gate.
+
+## 00:27 EST 12-09 (after compaction 6): builds, jit, tokens
+
+- Gate `tt-project/harness/bin/fasth3-blx04-turn` still absent at 00:26 EST: nothing submitted.
+- Two builds (the tip has C++ changes over 48f9):
+  - 48f9f6a47a13 -> `tt-project/worktrees/t1442-build` (74d30a3909cd; ttnn/tt_metal equal to 48f9). jit source `/home/smarton/fasth3/data/t1581/jit` (18G).
+  - 632e733c6260 -> `/home/smarton/fasth3/data/builds/f1d42f712847` (`.fh-build-ok`). jit source `/home/smarton/fasth3/data/t1526/jit` (21G).
+  - `/home/smarton/fasth3/data/builds/1544d8031e07` (key of 48f9) is unfinished: not used.
+- Script models: `tt-project/t1581/{run1581.sh,prep1581.sh,chain1581.sh,drive_flash1581.py,time1581.py}`; submit template `harness/templates/blx04-submit.sh`.
+- Driver tokens: `[w][h|l](ex4|mo)s-n243-f(4|6|8)-(e|a|t)-s(42|43|44)`; text needs scene `mo`, pictures `ex4`; `swapf`/`swaph`; `T1205_FIRST=hyperflow|lightx2v|flash`. COLD_S[243]=110, WARM_S[243]=30.
+- `MiniMaxH3FlashPipeline.release` exists at 48f9 (pipeline_minimax_h3_flash.py:255); the driver's `_swap` back to HyperFlow does not call it.
+- Jobs (at most 6, TIMEOUT=600, budget 570): A 48f9 HyperFlow, B 48f9 LightX2V, C tip HyperFlow, D tip LightX2V, E switch on 48f9, one spare.
+- Next: write prep1586.sh, run1586.sh, drive1586.py, blx04-submit.sh, chain1586.sh in `tt-project/t1586/`; prep through fasth3-cpu; check + collect on CPU; device-lint; tp-commit; chain waits on the gate.
