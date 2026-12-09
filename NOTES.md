@@ -75,3 +75,51 @@ the job, then step 3's per-seed curves.
   /home/smarton/fasth3/private/erosmax-colour/t1552/. Then in the land worktree: `ttp checks --target origin/ltx-rt`
   on bb9b74f16458, `ttp push --detach`; then the same for 73465035f199. `landed:` note + note to sulphur each.
 - Step 3 (gain-by-frame): per-seed curves from 1520's clips, CPU only, while job 1 waits.
+
+## Step 3 (gain-by-frame): measured on task 1520's clips, 20:20 EST
+
+Tools: `tt-project/t1552/curve1552.py` (curves on still-showing blocks, every 2 frames to 32, every 8 to 128, every
+24 after), `curvetable.py` (tables), `fixed1552.py` (one fixed set of blocks through the clip). Output:
+`/home/smarton/fasth3/private/erosmax-colour/t1552/{curves.json,CURVES.txt,FIXED-15s.txt,FIXED-8s.txt}`.
+
+Trims on, still-showing blocks, s42 s43 s44 (share of blocks) max/min. Stop check limit: max/min <= 1.0408.
+- 15 s 1344x768: f0 0.9999 0.9997 0.9996 -> 1.0003; f8 1.0058 1.0039 1.0026 (0.55/0.89/0.63) 1.0032;
+  f24 1.0050 1.0108 0.9926 (0.36/0.83/0.38) 1.0183; f120 1.0358 1.0191 1.0090 (0.16/0.37/0.19) 1.0266;
+  f361 1.0635 1.0554 1.3833 (0.08/0.23/0.03) 1.3107. FAILS at the last frame (seed 44: 1.38 on 3% of blocks).
+- 15 s 768x768: f0-f64 0.991-1.001; f120 1.0209 0.9727 1.0484 (0.01/0.01/0.09) 1.0778; f361 1.0681 0.9702 1.0824
+  (0.01/0.01/0.02) 1.1156. FAILS at frame 120 and last.
+- Portrait 768x1344: 4 s f24 0.9546 0.9688 0.9454 -> 1.0248, last 0.9457 0.9279 1.8198 (FAILS at last);
+  5 s f24 0.9420 0.8935 0.9545 -> 1.0683 (FAILS at 24); 6 s f24 0.9808 0.9824 0.9828, f120 0.9087 0.7532 0.9367
+  -> 1.2436 (FAILS at 120); 8 s f24 0.9398 1.0142 0.9551 -> 1.0792 (FAILS at 24).
+- 8 s 1344x768 (landed, for comparison): 0.996-1.012 on all seeds over the whole clip, spread <= 1.006.
+
+Verdict: the stop check fails for every shape of steps 4 and 5. Nothing is built: no gain-by-frame mechanism,
+no 15s-rise, no portrait-fade. Rows and a proposal with 1520's playable pairs instead.
+
+Cause read (fixed set of blocks that show the picture at frames 240 and 361, 15 s 1344x768, trims on):
+s42 (6.4% of blocks) 0.987-0.993 to frame 48, then smooth rise 1.005 (64), 1.021 (112), 1.040 (144), 1.067 (192),
+1.073 (240); s43 (21.3%) 1.012-1.024 to frame 144, then 1.028 (160), 1.046 (192), 1.053 (240), 1.058 (end);
+s44 (2.4%) falls to 0.940 at 48, jumps to 1.529 at 160 (scene change on those blocks, not a drift).
+Smooth, no steps at chunk joins -> not the per-chunk decode. Absent at 8 s on the same shape and seeds -> tied to
+length. Starts at a different frame per seed -> a gain fixed by frame index cannot follow it. Whole-frame line 1
+(ROWS.txt of 1520) holds on s42 and s43 at all five frames with trims as they are (last 0.984, 1.008); a late gain
+of about 0.94 would push them to 0.93-0.95, out of line 1.
+
+Portrait: untrimmed offset +4-5% at frame 0, gone by about frame 24 on its own (off f24 0.933-1.054). A fixed fade
+(0.96 at frame 0, linear to 1.00 at frame 24) would hold only 4 s at frames 0/8/24 and no length at late frames.
+
+Proposal (not built; my recommendation is not to build it now): 15 s stays with the trims as listed by 15s-asis;
+a real fix of the late rise is a per-clip measure against the start picture on still-showing blocks through the
+clip, with a floor on the share of blocks; larger than a per-shape gain. Portrait stays without a trim.
+
+## Coordinator update 20:04 EST: fold the trim test's positive loop
+
+Fold the positive loop of the trim test into one loop over the lengths, inside the land commits. The hashes change;
+job 290 rendered tree 73465035f199; the new heads differ from it only in the test file (show with git diff --stat).
+
+## Exact next step
+
+1. Fold in `worktrees/t1552-land` (amend bb9b74f16458 and 73465035f199), rerun exact-id tests.
+2. When `chain1552a.done` exists: cmp job 290's clips with 1520's, still1552.py on the pairs, sheets and videos.
+3. Land square-asis, then 15s-asis: `ttp checks --target origin/ltx-rt`, `ttp push --detach`, landed note, sulphur note.
+4. Page README, ponytail review, result.json with the message.
