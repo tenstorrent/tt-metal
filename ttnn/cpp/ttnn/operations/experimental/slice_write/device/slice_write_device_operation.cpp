@@ -107,9 +107,11 @@ void SliceWriteDeviceOperation::validate_on_program_cache_miss(
             "Tiled interleaved slice_write requires matching dtypes, got {} and {}",
             input_tensor.dtype(),
             output_tensor.dtype());
+        const auto& input_tile = input_tensor.tensor_spec().tile();
         TT_FATAL(
-            input_tensor.tensor_spec().tile() == tile,
-            "Tiled interleaved slice_write requires matching tile shapes");
+            input_tile == tile && input_tile.get_transpose_within_face() == tile.get_transpose_within_face() &&
+                input_tile.get_transpose_of_faces() == tile.get_transpose_of_faces(),
+            "Tiled interleaved slice_write requires matching tile shapes and transpose flags");
         TT_FATAL(
             output_padded_shape.rank() >= 2,
             "Tiled interleaved slice_write requires rank >= 2, got {}",

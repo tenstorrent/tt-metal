@@ -35,8 +35,11 @@ ttnn::Tensor slice_write(
         if (input_tensor.layout() != Layout::TILE || output_tensor.layout() != Layout::TILE) {
             return false;
         }
-        if (input_tensor.dtype() != output_tensor.dtype() ||
-            input_tensor.tensor_spec().tile() != output_tensor.tensor_spec().tile()) {
+        const auto& input_tile = input_tensor.tensor_spec().tile();
+        const auto& output_tile = output_tensor.tensor_spec().tile();
+        if (input_tensor.dtype() != output_tensor.dtype() || input_tile != output_tile ||
+            input_tile.get_transpose_within_face() != output_tile.get_transpose_within_face() ||
+            input_tile.get_transpose_of_faces() != output_tile.get_transpose_of_faces()) {
             return false;
         }
         const size_t rank = begins.size();
@@ -45,9 +48,8 @@ ttnn::Tensor slice_write(
             padded_input_shape.rank() != rank) {
             return false;
         }
-        const auto& tile = output_tensor.tensor_spec().tile();
-        const uint32_t tile_h = tile.get_height();
-        const uint32_t tile_w = tile.get_width();
+        const uint32_t tile_h = output_tile.get_height();
+        const uint32_t tile_w = output_tile.get_width();
         if (begins[rank - 2] % tile_h != 0 || begins[rank - 1] % tile_w != 0) {
             return false;
         }
@@ -60,7 +62,7 @@ ttnn::Tensor slice_write(
         // Require input's padded shape to match the tiled slice extent so extra manual padding cannot
         // underflow tile strides or overwrite tiles past `ends`.
         for (size_t dim = 0; dim < rank; ++dim) {
-            if (ends[dim] < begins[dim]) {
+            if (ends[dim] < begins[dim] || ends[dim] > out_logical[dim]) {
                 return false;
             }
             const uint32_t slice_extent = ends[dim] - begins[dim];
@@ -108,9 +110,18 @@ ttnn::Tensor slice_write(
     padded_shape_vec.reserve(ends.size());
 
     bool empty = false;
+    const auto& output_logical_shape = output_tensor.logical_shape();
     for (size_t i = 0; i < ends.size(); ++i) {
         TT_FATAL(ends[i] >= begins[i], "End {} must be greater than or equal to start {}", ends[i], begins[i]);
         TT_FATAL(step[i] > 0, "Step must be greater than 0, got {} in dim {}", step[i], i);
+        if (!input_tensor.is_sharded() && !output_tensor.is_sharded() && i < output_logical_shape.rank()) {
+            TT_FATAL(
+                ends[i] <= output_logical_shape[i],
+                "End {} must be less than or equal to output logical shape {} at dim {}",
+                ends[i],
+                output_logical_shape[i],
+                i);
+        }
         uint32_t offset = step[i] - begins[i] - 1;
         uint32_t dim_size = (ends[i] + offset) / step[i];
         empty |= dim_size == 0;
