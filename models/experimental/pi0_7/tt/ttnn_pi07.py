@@ -82,7 +82,7 @@ class TtPi07:
         # expert create_qkv_heads 38 -> ~8 us, concat_heads 19 -> ~4 us (pure data movement, exact).
         for k in ("QWEN_NLP_CREATE_HEADS_HEAD_SPLIT", "QWEN_NLP_CONCAT_HEADS_HEAD_SPLIT", "PI0_MQA_HEAD_SPLIT"):
             os.environ.setdefault(k, "1")
-        self.tp =device.get_num_devices() if hasattr(device, "get_num_devices") else 1
+        self.tp = device.get_num_devices() if hasattr(device, "get_num_devices") else 1
         assert cfg.num_kv_heads % self.tp == 0 or self.tp % cfg.num_kv_heads == 0, self.tp
         assert self.tp == 1 or num_cams <= self.tp, "vision runs one camera per chip"
         self.prefix_len = num_cams * cfg.tokens_per_image + text_len + 1
@@ -200,10 +200,14 @@ class TtPi07:
         qkv = torch.cat([torch.cat([q[c], k[c // rep], v[c // rep]], 0) for c in range(tp)], 0)
         # expert: [out, in] weights reading the residual stream get zero input columns, writers zero output rows
         pin, pout = (self._pad, lambda t: self._pad(t, 0)) if ada else (lambda t: t, lambda t: t)
+        # PI07_L1_EXW (comma list of qkv,o,down): with expert_l1_mlp, also keep these in L1 (4-5 layers per denoise chip)
+        # qkv in L1: 18 -> 12 us per layer; qkv + o + down do not fit next to the L1 K/V on the 5-layer chips
+        l1w = os.environ.get("PI07_L1_EXW", "qkv").split(",") if ada and self.expert_l1_mlp else []
+        exw = lambda n: ttnn.L1_MEMORY_CONFIG if n in l1w else None  # noqa: E731
         L = {
             "tp": tp,
-            "qkv": self._lin(pin(qkv), shard_dim=col),
-            "o": self._lin(pout(w[a + "o_proj.weight"]), shard_dim=row),
+            "qkv": self._lin(pin(qkv), shard_dim=col, mem=exw("qkv")),
+            "o": self._lin(pout(w[a + "o_proj.weight"]), shard_dim=row, mem=exw("o")),
             "q_norm": self._vec(1 + w[a + "q_norm.weight"]),
             "k_norm": self._vec(1 + w[a + "k_norm.weight"]),
             "gate": None if ada else self._lin(w[p + "mlp.gate_proj.weight"], shard_dim=col),
@@ -217,7 +221,7 @@ class TtPi07:
                 if ada
                 else None
             ),
-            "down": self._lin(pout(w[p + "mlp.down_proj.weight"]), shard_dim=row),
+            "down": self._lin(pout(w[p + "mlp.down_proj.weight"]), shard_dim=row, mem=exw("down")),
         }
         if not ada:  # the expert's post norms carry its adaRMS gate, so they live in self.mods
             L["post_attn"] = self._vec(1 + w[p + "post_attention_layernorm.weight"])
@@ -286,7 +290,11 @@ class TtPi07:
                         cond, w[p + n + ".dense.weight"], w[p + n + ".dense.bias"]
                     ).chunk(3, -1)
                     f, pad = self.ex_f, self._pad
-                    m[n] = (self._vec(pad((1 + sc) * f)), self._vec(pad(sh)), self._vec(pad((1 + w[p + post + ".weight"]) * g * f)))
+                    m[n] = (
+                        self._vec(pad((1 + sc) * f)),
+                        self._vec(pad(sh)),
+                        self._vec(pad((1 + w[p + post + ".weight"]) * g * f)),
+                    )
                 per_layer.append(m)
             self.mods.append(per_layer)
             sc, sh = torch.nn.functional.linear(cond, w["expert.norm.dense.weight"], w["expert.norm.dense.bias"]).chunk(
@@ -634,8 +642,11 @@ class TtPi07:
             rep_ = cfg.num_heads // cfg.num_kv_heads
             qs = ttnn.reshape(q, (1, cfg.num_kv_heads, rep_ * q.shape[-2], cfg.head_dim))
             sc = ttnn.matmul(qs, k, transpose_b=True, compute_kernel_config=self.ex_mm_cfg, memory_config=mc)
-            sc = ttnn.transformer.attention_softmax_(sc, head_size=int(cfg.query_pre_attn_scalar), attention_mask=mask)
-            a = ttnn.matmul(sc, v, program_config=self._pc_pv(sc), compute_kernel_config=self.ex_mm_cfg, memory_config=mc)
+            # same math as attention_softmax_(head_size=...), 62 -> 57 us for the QK^T/softmax/PV block
+            sc = ttnn.scale_mask_softmax_in_place(sc, cfg.query_pre_attn_scalar**-0.5, mask)
+            a = ttnn.matmul(
+                sc, v, program_config=self._pc_pv(sc), compute_kernel_config=self.ex_mm_cfg, memory_config=mc
+            )
             a = ttnn.reshape(a, (1, cfg.num_heads, q.shape[-2], cfg.head_dim))
             o = self._linear(ttnn.experimental.nlp_concat_heads(a, memory_config=mc), L["o"], ex_mm=True)
             return o, kv
