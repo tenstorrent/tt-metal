@@ -1,13 +1,15 @@
 # Task 1560: land Flash 15 s from text on its own rung 109568 (cell floor-15s-text of task 1526)
 
-State at 23:25 EST 12-08 (run 5990, standard wake: pause off, build f1d42f712847 done).
-- go1560.sh ran (exit 0): land branch rebased onto origin/ltx-rt 14036f3c9c2f (two more ErosMax chroma commits,
-  nothing of Flash; range-diff says the commit is unchanged). Landing head now
-  632e733c626087492d717b6d6af0542bfe0d98a1 (was 8cf1c0d10456; same build key f1d42f712847).
-- Chain started at 23:19 EST: `ttp detach chain1560` (pid 2609437; rc tt-project/state/runs/5990/chain1560.rc);
-  blx04 job 338 submitted and running at 23:19 EST (600 s preemptable). State file t1560/chain1560.state.
-- Next: step 2 of "Exact next step" below (BYTES-1560.txt, RESULT-1560.txt), then step 3 (push from t1560-land).
-Before that: run 5953 (build restart), run 5946 (fold-in).
+State at 23:32 EST 12-08 (run 5990).
+- Landing head 632e733c626087492d717b6d6af0542bfe0d98a1 = the one code commit on origin/ltx-rt 14036f3c9c2f
+  (rebased by go1560.sh; range-diff: unchanged against the reviewed 8cf1c0d10456).
+- Exact-head device run: blx04 job 338 (23:19-23:26 EST, completed, one 600 s preemptable job). BYTES TOTAL: 6 of
+  6 SAME against flashon-ron (f56c19aae289, job 255) and flashon-mo (4c8f8bd1563f, job 196). ON call times on the
+  landing head: seed 44 26.359, seed 42 26.134, seed 43 26.195 s (mean 26.229 s). Copies of BYTES-1560.txt and
+  RESULT-1560.txt: tt-project/t1560/ in the root (tp-commit).
+- `ttp push` refused (exit 2): checks had not passed on 632e733c6260. `ttp checks --detach --target origin/ltx-rt`
+  started 23:28 EST in tt-project/worktrees/t1560-land (result: `ttp checks --result tt-project/state/runs/5990`).
+- Next: checks pass -> `cd tt-project/worktrees/t1560-land && ttp push --detach`; then step 3's notes below.
 
 ## Done
 - Code commit, the only one on the land branch: 8cf1c0d104564db6f0b3999436898b28ba454e56 on origin/ltx-rt
