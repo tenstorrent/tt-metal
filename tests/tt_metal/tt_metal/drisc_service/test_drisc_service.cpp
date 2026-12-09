@@ -86,8 +86,6 @@ constexpr std::chrono::milliseconds reply_timeout{2000};
 constexpr std::chrono::milliseconds scan_wait{200};
 constexpr std::chrono::seconds child_timeout{180};
 constexpr std::chrono::milliseconds child_poll_interval{20};
-// Lets a client child get into a copy before it is killed.
-constexpr std::chrono::milliseconds mid_copy_wait{200};
 
 enum class Op : uint32_t { h2d, d2h, d2d, local };
 constexpr std::array<Op, 4> all_ops = {Op::h2d, Op::d2h, Op::d2d, Op::local};
@@ -436,8 +434,11 @@ public:
         env.push_back(fmt::format("DRISC_SERVICE_CHILD_FD={}", fds[write_end]));
         for (char** var = environ; *var != nullptr; var++) {
             const std::string_view entry(*var);
-            // The parent's gtest output, filter and sharding settings would clobber its XML report or skip Run.
-            if (entry.starts_with("GTEST_")) {
+            // The parent's gtest settings would clobber its XML report or skip Run, and its metal DRAM core settings
+            // would override what the metal tests ask for.
+            if (entry.starts_with("GTEST_") ||
+                entry.starts_with("TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=") ||
+                entry.starts_with("TT_METAL_DRAM_KERNEL_SEATS=")) {
                 continue;
             }
             env.emplace_back(entry);
@@ -520,19 +521,23 @@ void send_report(std::string text) {
         "writing the report failed");
 }
 
-// client: attaches to bank 0, reports "ready", then runs random rounds in DRAM region 1 until killed. Reports
-// "error: <what>" and exits 1 on any failure, a data mismatch included.
+// client: attaches to bank 0 and runs random rounds in DRAM region 1 until killed, reporting "ready" after the first.
+// Reports "error: <what>" and exits 1 on any failure, a data mismatch included.
 void run_client_child() {
     try {
         Device device;
         Client client(device.umd, chip_id, {0});
-        send_report("ready");
         Exerciser exerciser(device, client, 1, next_nonce());
-        while (true) {
+        const auto round = [&] {
             const std::string mismatch = exerciser.random_round();
             if (!mismatch.empty()) {
                 throw std::runtime_error(mismatch);
             }
+        };
+        round();
+        send_report("ready");
+        while (true) {
+            round();
         }
     } catch (const std::exception& e) {
         send_report(fmt::format("error: {}", e.what()));
@@ -571,6 +576,9 @@ TEST(DriscServiceChild, Run) {
 std::string metal_cycle(std::vector<std::string> env = {}) {
     Child child("metal_cycle", std::move(env));
     const std::string line = child.report(child_timeout);
+    if (line.empty()) {
+        child.kill();
+    }
     const int code = child.wait();
     TT_FATAL(!line.empty(), "the metal open/close child wrote no report (exit code {})", code);
     return line;
@@ -998,8 +1006,7 @@ TEST_F(DriscService, RefusedClientReleasesItsOtherSeats) {
 TEST_F(DriscService, MetalElsewhereLeavesClientsRunning) {
     const std::string alone = metal_cycle();
     if (alone == "0") {
-        GTEST_SKIP() << "Metal leaves its DRAM programmable cores off here (firmware, or "
-                        "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0), so it never takes a seat";
+        GTEST_SKIP() << "Metal leaves its DRAM programmable cores off on this firmware, so it never takes a seat";
     }
     ASSERT_EQ(alone, "1");
     std::optional<Client> client;
@@ -1042,11 +1049,10 @@ TEST_F(DriscService, DeadClientIsDetached) {
         };
         Child child("client", {});
         const std::string ready = child.report(child_timeout);
-        ASSERT_EQ(ready, "ready") << "the child did not attach";
+        ASSERT_EQ(ready, "ready") << "the child did not start copying";
         for (uint32_t noc = 0; noc < num_nocs; noc++) {
             ASSERT_EQ(others(noc), 1u) << "NoC" << noc;
         }
-        std::this_thread::sleep_for(mid_copy_wait);
         child.kill();
         EXPECT_EQ(child.wait(), -SIGKILL) << "the child ended before it was killed: " << child.report({});
         for (uint32_t noc = 0; noc < num_nocs; noc++) {
@@ -1336,14 +1342,15 @@ TEST_F(DriscService, Tickets) {
 // Host copies of sizes off the 64 B grid write exactly their bytes: the guard bands on both sides of the destination
 // keep their sentinel.
 TEST_F(DriscService, OddSizesWriteExactlyTheirBytes) {
-    std::optional<Client> client;
-    attach(client, {0});
     constexpr uint32_t chunk = abi::CHUNK_SIZE;
     constexpr uint32_t guard = 64;
     constexpr std::array<uint32_t, 6> odd_sizes = {1, 63, 65, chunk - 16, chunk + 16, 3 * chunk + 1};
     constexpr uint8_t sentinel = 0xA5;
     const auto round_up = [](uint32_t size) { return (size + 63) / 64 * 64; };
+    // Declared before the client, so it stays pinned until the client has detached.
     HostMemory host(device(), 2 * guard + round_up(odd_sizes.back()));
+    std::optional<Client> client;
+    attach(client, {0});
     auto* host_bytes = reinterpret_cast<uint8_t*>(host.at(0));
     std::mt19937 rng(10);
     const uint64_t dram = dram_test_offset;
