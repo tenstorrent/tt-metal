@@ -83,12 +83,16 @@ AtenScatterSource number_of(nb::handle v, DataType x_dtype, bool& beyond_scalar_
         PyErr_Clear();
         type_fail(fmt::format("{} is too large for {}", text, x_dtype));
     }
-    // torch takes an int scalar as an int64, or as a uint64 above that range
+    // torch takes an int scalar as an int64, or as a uint64 above that range, and rounds a uint64 to float directly:
+    // hand on that float (exact in a double), never the double's own rounding of the int, which can differ by an ulp
     beyond_scalar_range = overflow < 0;
     if (!beyond_scalar_range) {
-        static_cast<void>(PyLong_AsUnsignedLongLong(v.ptr()));
+        const auto u = PyLong_AsUnsignedLongLong(v.ptr());
         beyond_scalar_range = PyErr_Occurred() != nullptr;
         PyErr_Clear();
+        if (!beyond_scalar_range) {
+            return AtenScatterSource{static_cast<double>(static_cast<float>(u))};
+        }
     }
     return AtenScatterSource{f};
 }
