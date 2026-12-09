@@ -18,7 +18,7 @@ import time
 from loguru import logger
 
 import ttnn
-from models.demos.ergo_d_p.tests.common import CACHE_ROOT, CHUNK_SIZE, MESH_SHAPE, MODEL_DIR
+from models.demos.ergo_d_p.tests.common import CACHE_ROOT, CHUNK_SIZE, DEVICE_PARAMS, MESH_SHAPE, MODEL_DIR
 from models.demos.ergo_d_p.tt.checkpoint import ErgoCheckpoint
 from models.demos.ergo_d_p.tt.config import ErgoConfig
 from models.demos.ergo_d_p.tt.model import ErgoModel
@@ -34,6 +34,8 @@ def main() -> None:
     args = ap.parse_args()
     config = ErgoConfig.from_model_dir(MODEL_DIR)
     checkpoint = ErgoCheckpoint(MODEL_DIR)
+    # The fused norms size their stats buffers from the fabric.
+    ttnn.set_fabric_config(DEVICE_PARAMS["fabric_config"])
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(*MESH_SHAPE))
     try:
         ccl = CCLManager(mesh, num_links=1)
@@ -56,6 +58,7 @@ def main() -> None:
             logger.info(f"[ergo-pf] layer {layer_idx} cache built in {time.time() - t0:.0f} s")
     finally:
         ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 
 
 if __name__ == "__main__":
