@@ -35,14 +35,10 @@ const char* report_label(RankReportCode code) {
         case RankReportCode::RANK_NEVER_CHECKED: return "RANK_NEVER_CHECKED: the rank never reported its host checks";
         case RankReportCode::LAUNCH_TIMEOUT:
             return "LAUNCH_TIMEOUT: the launch did not complete before the startup deadline";
-        case RankReportCode::MPI_INIT_TIMEOUT:
-            return "MPI_INIT_TIMEOUT: MPI initialization did not complete before the startup deadline";
         case RankReportCode::PROGRAM_STARTED: return "PROGRAM_STARTED: the rank wrapper started the program";
-        case RankReportCode::MPI_INITIALIZATION: return "MPI_INITIALIZATION: MPI_Init_thread";
         case RankReportCode::APPLICATION_CHECKPOINT: return "APPLICATION_CHECKPOINT: an application checkpoint";
-        case RankReportCode::NONE: break;
+        default: return "?";
     }
-    return "?";
 }
 
 std::string describe(const RankReport& report) {

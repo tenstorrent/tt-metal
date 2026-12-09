@@ -3378,8 +3378,8 @@ def run_flow(flow: Callable[[], None], transport: Transport) -> None:
     type=click.FloatRange(min=0),
     default=LAUNCH_TIMEOUT_S,
     show_default=True,
-    help="Seconds from launch for all ranks to start their programs and for reported TT-Metal MPI initialization "
-    "to finish. On expiry tt-run stops the job and exits 242. 0 disables the startup deadline.",
+    help="Seconds from launch for all ranks to start their programs. On expiry tt-run stops the job and exits 242. "
+    "0 disables the startup deadline.",
 )
 @click.option(
     "--on-peer-exit",
