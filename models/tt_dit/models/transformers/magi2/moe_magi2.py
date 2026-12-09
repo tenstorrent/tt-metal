@@ -205,27 +205,42 @@ class CoreMultiHeadMoE(Module):
         self.prepare()
         x_heads = ttnn.experimental.nlp_create_qkv_heads(x, num_heads=hl, num_kv_heads=0, transpose_k_heads=False)[0]
         r = x_heads.shape[2]
-        routing = moe_ops.moe_router_packed(ttnn.reshape(x_heads, [hl, r, d]), self._gate_pieces,
-                                            self.expert_bias.data, k, route_scale=self.route_scale)  # fmt: skip
+        # x's all-gather split by heads: the first third of the heads travel while the router scores run (in one
+        # program), the rest while the routing index is built (job 266827: -0.38 ms a layer at 14528 rows).
+        split = hl // 3
+        x3 = ttnn.reshape(x_heads, [hl, r, d])
+        if split > 0:
+            x_a, x_b = moe_ops.moe_pack_rows_split(x_heads, split)
+            hyper = {**ccl.get_ag_hyperparams(x_a.shape), "num_workers_per_link": 2}
+            routing, x_a_all = moe_ops.moe_router_packed_all_gather(
+                x3, self._gate_pieces, self.expert_bias.data, k, x_a, 2, sa, ccl.get_ag_ping_pong_semaphore(sa),
+                barrier_semaphore=ccl.get_barrier_semaphore(sa), num_links=ccl.num_links, topology=ccl.topology,
+                route_scale=self.route_scale, **hyper,
+            )  # fmt: skip
+            ttnn.deallocate(x_a)
+        else:
+            routing = moe_ops.moe_router_packed(x3, self._gate_pieces, self.expert_bias.data, k,
+                                                route_scale=self.route_scale)  # fmt: skip
+            x_b, x_a_all = moe_ops.moe_pack_rows(x_heads), None
         self.last_routing = routing
-        x_packed = moe_ops.moe_pack_rows(x_heads)
         ttnn.deallocate(x_heads)
         routing_all = all_gather(ccl, ttnn.reshape(routing, [1, hl, r, routing.shape[-1]]), dim=2, mesh_axis=sa,
                                  use_hyperparams=True)  # fmt: skip
-        counts, offsets, x_row_index, combine_row_index, x_all = moe_ops.moe_routing_index_all_gather(
-            routing_all, self._expert_table, hl * self.num_experts, x_packed, 2, sa,
+        counts, offsets, x_row_index, combine_row_index, x_b_all = moe_ops.moe_routing_index_all_gather(
+            routing_all, self._expert_table, hl * self.num_experts, x_b, 2, sa,
             ccl.get_ag_ping_pong_semaphore(sa), barrier_semaphore=ccl.get_barrier_semaphore(sa),
             num_links=ccl.num_links, topology=ccl.topology, ring_size=lay.sp, experts_per_device=self.local_experts,
-            **ccl.get_ag_hyperparams(x_packed.shape),
+            **ccl.get_ag_hyperparams(x_b.shape),
         )  # fmt: skip
-        ttnn.deallocate(x_packed)
+        ttnn.deallocate(x_b)
+        x_all, x_tail = (x_a_all, x_b_all) if x_a_all is not None else (x_b_all, None)
         gate, up, down = self._experts
         y = moe_ops.per_core_routed_expert_moe(
             x_all, offsets, counts, self._expert_table, gate, up, down, r * lay.sp,
             compute_kernel_config=self.expert_compute, activation=ttnn.RoutedExpertActivation.SwiGluOai,
-            x_row_index=x_row_index,
+            x_row_index=x_row_index, dispatched_buffer_tail=x_tail,
         )  # fmt: skip
-        for t in (x_all, counts, offsets, x_row_index):
+        for t in (x_all, counts, offsets, x_row_index, *((x_tail,) if x_tail is not None else ())):
             ttnn.deallocate(t)
         combined = moe_ops.moe_routed_combine([y], combine_row_index, routing_all, dtype=ttnn.bfloat16)
         for t in (y, combine_row_index, routing_all):
