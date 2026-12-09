@@ -8,7 +8,7 @@
 #   pair-<tok>.{mp4,txt,log}, stills/; the job's own logs go to look/log-1603/ (task 1584's look/log is not touched).
 #   CPU1603_RES=<name>: the results folder on the host (res), for a run whose files must not mix (the parity pair).
 #   CPU1603_KEEP=1: leave the staged frames there.
-# Every ssh or rsync batch under `ttp lock yyz2-c31u02 --shared`, at most 280 s; a dropped connection or a busy lock
+# Every ssh or rsync batch under `ttp lock --shared yyz2-c31u02`, at most 280 s; a dropped connection or a busy lock
 # is tried again (the job on the host goes on and is found again by its log). Rerunnable. Last line: CPU1603 DONE rc=<n>.
 #   ttp detach cpu1603-<name> --idle-ok "waits on the CPU host" -- bash tt-project/t1603/cpu1603.sh <ON> <OFF> <tok>...
 set -u
@@ -20,7 +20,7 @@ DST=${CPU1603_DST:-/home/smarton/fasth3/private/flash/text-rung-shapes}
 ON=$1; OFF=$2; shift 2
 TAG=$RES-$ON-$(echo "$*" | md5sum | cut -c1-6); RLOG=$RD/log/$TAG.log
 say() { echo "[cpu1603] $(date -u '+%F %T') $*"; }
-lk() { ttp lock $H --shared -- "$@"; }
+lk() { ttp lock --shared $H -- "$@"; }
 rs() { lk timeout 280 nice -n 19 rsync -a --partial --rsync-path="nice -n 19 rsync" -e "$SSH -o BatchMode=yes -o ConnectTimeout=15" "$@"; }
 rsh() { lk timeout 120 $SSH -n -o BatchMode=yes -o ConnectTimeout=15 $H "$@"; }
 try() { local n=$1 i r; shift; for i in $(seq $n); do "$@" && return 0; r=$?; say "try $i of $n rc $r"; sleep 30; done; return 1; }

@@ -39,7 +39,7 @@ ltx-rt 632e733c6260. Seed 44 is task 1584's (blx04). Verdict per shape by the fi
 - CPU route files written: `cpu/cpu19`, `cpu/job1603.sh` (runs on the host), `eye1603.py` (by-eye sheets), `cpu1603.sh`
   (local driver: `ttp detach cpu1603-<name> --idle-ok "waits on the CPU host" -- bash tt-project/t1603/cpu1603.sh
   <ON label> <OFF label> <tok>...`; env CPU1603_RES, CPU1603_DST, CPU1603_KEEP). Every batch under
-  `ttp lock yyz2-c31u02 --shared`.
+  `ttp lock --shared yyz2-c31u02`.
 - Parity run planned first: `CPU1603_RES=res-parity CPU1603_DST=tt-project/t1603/tmp/parity` on
   flashon-t1584-14 / flashoff-t1584-14, token mos-n345-f6-t-s44, compared with blx04's look-mos-n345-f6-t-s44.txt.
 
@@ -51,3 +51,20 @@ ltx-rt 632e733c6260. Seed 44 is task 1584's (blx04). Verdict per shape by the fi
    shape, new section in TABLE.txt, `ttp note "ROWS ..."` per shape, note to sulphur, obligation receipt o569.
 4. If `chain1603.lane` exists: the remaining pair goes to that lane (driver staged there, `ttp lock <lock name>`,
    600 s, seed 44 again there unless the lane's proof clip matched blx04 byte for byte).
+
+## State 02:04 EST (after the 5th compaction)
+- Lock syntax fixed in `cpu1603.sh`: `ttp lock --shared yyz2-c31u02 -- <cmd>` (options before the resource). The first
+  parity job failed on that (rc 127) and was stopped by its own pids; `cpu1603-parity2` runs (log and rc in
+  `tt-project/state/runs/6055/cpu1603-parity2.{log,rc}`, results to `tt-project/t1603/tmp/parity/`).
+- `means1603.py [<folder>] [--json]`: three-seed means and HOLD/MISS per line from the `look-<tok>.txt` tables of
+  seeds 42, 43, 44 (tested on seed 44 alone).
+- on15 seconds read with `rows1603.py flashon-t1603-15 flashoff-t1584-15` (on arm only so far): 15 s 1536x672
+  26.440 / 26.416 s (6 x 3.992 / 3.993), 15 s 768x1344 27.622 / 27.378 s (6 x 3.984 / 3.982), host load1 34-42.
+- off15 still waits on blx04's broker (held by another job since 01:57).
+- yyz2-c31u02 change ledger #8494 (own folder `/mnt/raid/smarton/fasth3-t1603`, 7 d).
+- Order: parity compare -> when off15 ends `rows1603.py flashon-t1603-15 flashoff-t1603-15` and
+  `ttp detach cpu1603-15 --idle-ok "waits on the CPU host" -- bash tt-project/t1603/cpu1603.sh flashon-t1603-15
+  flashoff-t1603-15 mos-z768x1344-n362-f6-t-s42 mos-z768x1344-n362-f6-t-s43 mos-z1536x672-n362-f6-t-s42
+  mos-z1536x672-n362-f6-t-s43`; the same for 14 (`mos-n345-f6-t-s42 mos-n345-f6-t-s43 mos-z768x1344-n345-f6-t-s42
+  mos-z768x1344-n345-f6-t-s43`) -> eye read of `look/eye-1603` -> `means1603.py` -> TABLE.txt section, ROWS notes,
+  sulphur note, o569 receipt.
