@@ -111,6 +111,7 @@ std::vector<TestSemaphore> make_test_semaphores(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, const CoreRange& core_range, uint32_t num_semaphores) {
     const bool is_quasar = mesh_device->arch() == tt::ARCH::QUASAR;
     std::vector<TestSemaphore> semaphores;
+    semaphores.reserve(num_semaphores);
     for (uint32_t i = 0; i < num_semaphores; i++) {
         semaphores.push_back(TestSemaphore{.cores = CoreRangeSet(core_range), .initial_value = is_quasar ? 0 : i});
     }
@@ -193,7 +194,7 @@ void create_and_read_max_num_semaphores(
 }
 
 void try_creating_more_than_max_num_semaphores(
-    std::shared_ptr<distributed::MeshDevice> mesh_device, const CoreRange& core_range) {
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device, const CoreRange& core_range) {
     create_and_read_max_num_semaphores(mesh_device, core_range);
     std::cout << "created max num semaphores" << std::endl;
     // One semaphore more than fits on a core.

@@ -12,8 +12,7 @@
 #include <optional>
 #include <string>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
-namespace tt::tt_metal {
-namespace test_circular_buffer_wrapping_ns {
+namespace tt::tt_metal::test_circular_buffer_wrapping_ns {
 
 /**
  *
@@ -117,7 +116,9 @@ constexpr const char* kWrappingKernelDir = "tests/tt_metal/tt_metal/test_kernels
 // Runs a writer kernel and a reader kernel on WORKER_CORE with one DataflowBuffer of CB_SIZE / CB_PAGE_SIZE pages
 // between them (bound as "cb" in both), and returns the result buffer the reporting kernel wrote.
 std::vector<DataT> run_wrapping_test(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, WrappingKernel writer, WrappingKernel reader) {
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    const WrappingKernel& writer,
+    const WrappingKernel& reader) {
     auto& cq = mesh_device->mesh_command_queue();
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -321,5 +322,4 @@ TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingNonBlockingBack) {
 
 #undef SKIP_WRAPPING_TEST_ON_QUASAR
 
-}  // namespace test_circular_buffer_wrapping_ns
-}  // namespace tt::tt_metal
+}  // namespace tt::tt_metal::test_circular_buffer_wrapping_ns

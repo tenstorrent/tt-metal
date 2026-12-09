@@ -562,7 +562,6 @@ TEST(NamedArgsDescriptorCacheHit, CPU_SameSchemaDifferentValuesShareProgramHash)
 }
 
 TEST(NamedArgsDescriptorCacheHit, CPU_NamedValuesReappliedOnCacheHit) {
-    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     const CoreCoord core0{0, 0};
     const CoreCoord core1{1, 0};
     ProgramDescriptor desc_v1{.kernels = {blaze_cache_hit_kernel(core0, core1, 0)}};
@@ -583,7 +582,6 @@ TEST(NamedArgsDescriptorCacheHit, CPU_NamedValuesReappliedOnCacheHit) {
 }
 
 TEST(NamedArgsDescriptorCacheHit, CPU_NamedOnlyValuesReappliedOnCacheHit) {
-    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     // No positional args at all: before the fix, apply_descriptor_runtime_args had
     // nothing to copy for this descriptor, so EVERY named value stayed frozen at the
     // first invocation's.  Covers all four named-RT-arg variants in this configuration.
@@ -626,7 +624,6 @@ TEST(NamedArgsDescriptorCacheHit, CPU_NamedOnlyValuesReappliedOnCacheHit) {
 }
 
 TEST(NamedArgsDescriptorCacheHit, CPU_RepeatedCacheHitsKeepReapplyingValues) {
-    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     // Repeated same-schema invocations are the production norm.  The patch must be a
     // pure function of the current descriptor on EVERY hit — a works-once or otherwise
     // stateful re-application (e.g. one that corrupts sizes or skips later hits) must
@@ -649,7 +646,6 @@ TEST(NamedArgsDescriptorCacheHit, CPU_RepeatedCacheHitsKeepReapplyingValues) {
 }
 
 TEST(NamedArgsDescriptorCacheHit, CPU_MultipleNamedArgsPerVariantReappliedOnCacheHit) {
-    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     // Two entries per variant (arrays of different lengths) pack into adjacent slots
     // in declaration order: positional, then scalars, then arrays.  Every packed
     // offset must be re-applied on a cache hit, not just the first named slot.
@@ -702,7 +698,6 @@ TEST(NamedArgsDescriptorCacheHit, CPU_MultipleNamedArgsPerVariantReappliedOnCach
 }
 
 TEST(NamedArgsDescriptorCacheHit, CPU_PositionalRuntimeArgCountChangeIsRejected) {
-    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     const CoreCoord core0{0, 0};
     const CoreCoord core1{1, 0};
     ProgramDescriptor desc{.kernels = {blaze_cache_hit_kernel(core0, core1, 0)}};
@@ -721,7 +716,6 @@ TEST(NamedArgsDescriptorCacheHit, CPU_PositionalRuntimeArgCountChangeIsRejected)
 }
 
 TEST(NamedArgsDescriptorCacheHit, CPU_DroppedNamedOnlyCoreIsRejected) {
-    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     const CoreCoord core0{0, 0};
     const CoreCoord core1{1, 0};
     auto make_kernel = [&](bool both_cores) {
@@ -749,7 +743,6 @@ TEST(NamedArgsDescriptorCacheHit, CPU_DroppedNamedOnlyCoreIsRejected) {
 }
 
 TEST(RuntimeArgCountCacheHit, CPU_PaddedDispatchCapacityIsNotTheLogicalCount) {
-    SKIP_ON_QUASAR(kDescriptorRuntimeArgsAreGen1Only);
     const CoreCoord core0{0, 0};
     const CoreCoord core1{0, 1};
     ProgramDescriptor desc{
@@ -788,7 +781,6 @@ TEST(RuntimeArgCountCacheHit, CPU_PaddedDispatchCapacityIsNotTheLogicalCount) {
 }
 
 TEST(RuntimeArgCountCacheHit, CPU_DuplicateCoreEntryCannotExceedCachedCount) {
-    SKIP_ON_QUASAR(kDescriptorRuntimeArgsAreGen1Only);
     // Two equal-length entries for one core are legal; growing only the first must still be rejected.
     const CoreCoord core0{0, 0};
     const CoreCoord core1{0, 1};
@@ -828,7 +820,6 @@ TEST(RuntimeArgCountCacheHit, CPU_DuplicateCoreEntryCannotExceedCachedCount) {
 }
 
 TEST(RuntimeArgCountCacheHit, CPU_TrailingEmptyDuplicateReusesCachedCount) {
-    SKIP_ON_QUASAR(kDescriptorRuntimeArgsAreGen1Only);
     // SetRuntimeArgs skips an empty list, so a trailing empty duplicate keeps the earlier count.
     const CoreCoord core0{0, 0};
     const CoreCoord core1{0, 1};
@@ -870,7 +861,6 @@ TEST(RuntimeArgCountCacheHit, CPU_TrailingEmptyDuplicateReusesCachedCount) {
 }
 
 TEST(RuntimeArgCountCacheHit, CPU_OmittedCoreIsRejected) {
-    SKIP_ON_QUASAR(kDescriptorRuntimeArgsAreGen1Only);
     const CoreCoord core0{0, 0};
     const CoreCoord core1{0, 1};
     ProgramDescriptor desc{
@@ -891,7 +881,6 @@ TEST(RuntimeArgCountCacheHit, CPU_OmittedCoreIsRejected) {
 }
 
 TEST(RuntimeArgCountCacheHit, CPU_EmptyCommonArgsSurviveCountFinalization) {
-    SKIP_ON_QUASAR(kDescriptorRuntimeArgsAreGen1Only);
     const CoreCoord core{0, 0};
     ProgramDescriptor desc{
         .kernels = {KernelDescriptor{

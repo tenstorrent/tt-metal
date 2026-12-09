@@ -40,10 +40,9 @@ using namespace tt::tt_metal;
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
 
-namespace basic_tests::circular_buffer {
 // Everything of this file is in a namespace of its own: basic_tests::circular_buffer is shared with
 // test_CircularBuffer_allocation.cpp and circular_buffer_test_utils.hpp in the same unity build.
-namespace creation_tests {
+namespace basic_tests::circular_buffer::creation_tests {
 
 // The two tests that are skipped on Quasar enqueue a Gen 1 program (CreateCircularBuffer with a CircularBufferConfig,
 // or a ProgramDescriptor with CBDescriptors, plus Gen 1 kernels, which Quasar rejects) and read back the local
@@ -348,5 +347,4 @@ TEST_F(MeshDispatchFixture, TensixTestCircularBufferFromDescriptorWithOverlappin
     }
 }
 
-}  // namespace creation_tests
-}  // end namespace basic_tests::circular_buffer
+}  // namespace basic_tests::circular_buffer::creation_tests

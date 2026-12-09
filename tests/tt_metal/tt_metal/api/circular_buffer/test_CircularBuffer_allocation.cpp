@@ -60,10 +60,9 @@
 using std::vector;
 using namespace tt::tt_metal;
 
-namespace basic_tests::circular_buffer {
 // Everything of this file is in a namespace of its own: basic_tests::circular_buffer is shared with
 // test_CircularBuffer_creation.cpp and circular_buffer_test_utils.hpp in the same unity build.
-namespace allocation_tests {
+namespace basic_tests::circular_buffer::allocation_tests {
 
 // Why the CircularBuffer tests below are skipped on Quasar rather than ported to Metal 2.0.
 //
@@ -1076,5 +1075,4 @@ TEST_F(MeshDispatchFixture, TensixTestCircularBufferConfigDispatchWithOverlappin
     }
 }
 
-}  // namespace allocation_tests
-}  // end namespace basic_tests::circular_buffer
+}  // namespace basic_tests::circular_buffer::allocation_tests

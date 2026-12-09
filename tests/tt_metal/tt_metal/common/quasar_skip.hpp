@@ -19,6 +19,6 @@
 #define SKIP_ON_QUASAR(reason)                                                                   \
     do {                                                                                         \
         if (tt::get_arch_from_string(tt::test_utils::get_umd_arch_name()) == tt::ARCH::QUASAR) { \
-            GTEST_SKIP() << "Skipped on Quasar: " << reason;                                     \
+            GTEST_SKIP() << "Skipped on Quasar: " << (reason);                                   \
         }                                                                                        \
     } while (0)

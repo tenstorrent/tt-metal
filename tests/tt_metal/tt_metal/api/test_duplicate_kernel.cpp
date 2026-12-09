@@ -73,6 +73,7 @@ KernelSpec make_compute_kernel(const std::string& name) {
 ProgramSpec make_spec(
     const std::vector<KernelSpec>& kernels, const Nodes& nodes) {
     std::vector<KernelSpecName> kernel_names;
+    kernel_names.reserve(kernels.size());
     for (const auto& kernel : kernels) {
         kernel_names.push_back(kernel.unique_id);
     }
@@ -103,6 +104,7 @@ TEST_F(MeshDispatchFixture, TensixFailOnDuplicateKernelCreationDataflow) {
                           1;
         }
         std::vector<KernelSpec> kernels;
+        kernels.reserve(num_kernels);
         for (size_t i = 0; i < num_kernels; i++) {
             kernels.push_back(test_duplicate_kernel_ns::make_dm_kernel("dm_" + std::to_string(i)));
         }
