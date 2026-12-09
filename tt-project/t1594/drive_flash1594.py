@@ -64,6 +64,42 @@ from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 from models.tt_dit.utils import cache
 from models.tt_dit.utils.video import Audio, export_video_audio_yuv
 
+# T1594_DIAG=1 (yyz2-d26u08, whose renders of one request differ from run to run): a sha of every chip's copy or shard of
+# the prompt rows and of the video and audio rows after each forward, the keyframe rows' sha, and before the load the
+# same bf16 work on every chip from one replicated input (a chip that computes wrong differs from the others there).
+# All of it goes in the clip's json as `diag`; without the switch nothing changes.
+DIAG = os.environ.get("T1594_DIAG") == "1"
+DIAG_SELF = {}
+
+
+def _chip_sums(tt):
+    return [hashlib.sha256(ttnn.to_torch(d).float().numpy().tobytes()).hexdigest()[:8] for d in ttnn.get_device_tensors(tt)]
+
+
+def _diag_error(req, key, e):
+    req.setdefault("diag", {})[key] = f"{type(e).__name__}: {e}"[:300]
+
+
+def _selftest(mesh_device):
+    import torch
+
+    from models.tt_dit.utils.tensor import bf16_tensor
+
+    g = torch.Generator().manual_seed(1594)
+    x, w = torch.randn(1, 1, 2048, 2048, generator=g), torch.randn(1, 1, 2048, 2048, generator=g) / 45
+    passes, t0 = [], time.perf_counter()
+    for _ in range(3):
+        a, b = bf16_tensor(x, device=mesh_device), bf16_tensor(w, device=mesh_device)
+        for _ in range(24):  # chaotic on purpose: one wrong bit changes every later value
+            y = ttnn.matmul(a, b)
+            ttnn.deallocate(a)
+            a = ttnn.tanh(y)
+            ttnn.deallocate(y)
+        passes.append(_chip_sums(a))
+        ttnn.deallocate(a)
+        ttnn.deallocate(b)
+    return {"passes": passes, "seconds": round(time.perf_counter() - t0, 1)}
+
 ROOT = Path(os.environ["T1205_ROOT"])
 DEADLINE = float(os.environ["T1205_DEADLINE"])
 MODEL = os.environ["T1205_LABEL"]
@@ -349,6 +385,13 @@ def _render(pipeline, c, req, image, first, last):
         if kind == "DenoiseStep":
             rec.update(step=ev.step, total=ev.total, sigma=float(ev.sigma))
             steps.append({"step": ev.step, "total": ev.total, "sigma": float(ev.sigma), "t": now})
+            if DIAG:
+                try:
+                    d = req.setdefault("diag", {})
+                    d.setdefault("video", []).append(_chip_sums(pipeline._tt_video.value))
+                    d.setdefault("audio", []).append(_chip_sums(pipeline._tt_audio.value))
+                except Exception as e:  # noqa: BLE001 - the clip matters more than the read
+                    _diag_error(req, "step_error", e)
         elif hasattr(ev, "name"):
             rec["name"] = ev.name
             marks[f"{ev.name}:{'start' if kind == 'SectionStart' else 'end'}"] = now
@@ -417,6 +460,8 @@ def _render(pipeline, c, req, image, first, last):
         np.save(ROOT / f"{name}.rows.tmp.npy", rows)
         os.replace(ROOT / f"{name}.rows.tmp.npy", ROOT / f"{name}.rows.npy")
         rec["latent_sha256"], rec["latent_shape"] = hashlib.sha256(rows.tobytes()).hexdigest()[:16], list(rows.shape)
+    if DIAG:
+        rec["diag"] = {**req.get("diag", {}), "selftest": DIAG_SELF}
     t1 = time.perf_counter()
     export_video_audio_yuv(video, str(ROOT / f"{name}.tmp.mp4"), fps=out.fps, audio=Audio(waveform=wave, sampling_rate=out.sampling_rate))
     rec["export_s"] = round(time.perf_counter() - t1, 3)
@@ -431,6 +476,12 @@ def _run(mesh_device):
     if all((ROOT / f"{c['name']}.mp4").exists() for c in todo if not c["swap"] and not c["warm"]):
         (ROOT / "done").write_text("all clips exist\n")
         return
+    if DIAG and not DIAG_SELF:
+        try:
+            DIAG_SELF.update(_selftest(mesh_device))
+        except Exception as e:  # noqa: BLE001 - the clips matter more than the self-test
+            DIAG_SELF["error"] = f"{type(e).__name__}: {e}"[:300]
+        logger.info(f"T1594 selftest: {json.dumps(DIAG_SELF)[:1500]}")
     common = dict(
         mesh_device=mesh_device,
         weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
@@ -513,6 +564,28 @@ def _run(mesh_device):
         req.setdefault("buckets", []).append(rung if rung is None else int(rung))
         return rung
 
+    enc0, key0 = pipeline._encode_request_prompt, pipeline._encode_keyframes
+
+    def enc(*args, **kw):
+        out = enc0(*args, **kw)
+        try:
+            req.setdefault("diag", {})["prompt"] = _chip_sums(out[0])
+            req["diag"]["tags"] = hashlib.sha256(out[1].detach().cpu().numpy().tobytes()).hexdigest()[:8]
+        except Exception as e:  # noqa: BLE001
+            _diag_error(req, "prompt_error", e)
+        return out
+
+    def keyf(*args, **kw):
+        out = key0(*args, **kw)
+        try:
+            sha = hashlib.sha256(out.detach().cpu().float().numpy().tobytes()).hexdigest()[:8]
+            req.setdefault("diag", {}).setdefault("keyframes", []).append(sha)
+        except Exception as e:  # noqa: BLE001
+            _diag_error(req, "keyframes_error", e)
+        return out
+
+    if DIAG:
+        pipeline._encode_request_prompt, pipeline._encode_keyframes = enc, keyf
     pipeline._decode_video = decode
     pipeline._select_bucket = select
     pm.draw_request_latents = draw
@@ -563,6 +636,8 @@ def _run(mesh_device):
         pm.draw_request_latents = draw0
         pipeline._decode_video = decode0
         pipeline._select_bucket = select0
+        if DIAG:
+            pipeline._encode_request_prompt, pipeline._encode_keyframes = enc0, key0
         cache.load_model = _orig_load_model
     (ROOT / "done").write_text("all clips exist\n")
 
