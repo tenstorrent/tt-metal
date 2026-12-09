@@ -47,7 +47,7 @@ DISK = (
     "\n**Disk** (root disk of yyz2-d26u08, 879 G)\n"
     "- At 08:31 EST 12-09 the lane's DiT weight cache (90 G, `" + LANE + "/cache/dit/minimax-h3`) was removed to give "
     + h.task(1495) + "'s CPU render room: 289 G free before, 378 G after (change-ledger entry 8670). Only FastH3's own "
-    "files, no sudo; no process had the cache open.\n"
+    "files, no sudo; no process had the cache open. By 08:38 EST that render's files held 93 G and 285 G were free.\n"
     "- The lane keeps its tree, the 56 weight files (164 G) and the kernel cache (4 G). The first lane job after "
     "Quad's pass rebuilds the DiT cache (build jobs of at most 570 s under the lock), and it starts only if at least "
     "160 G stay free on the root disk afterwards; if that cannot hold, no job starts and the hand-off says so.\n")
