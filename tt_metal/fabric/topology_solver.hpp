@@ -1712,4 +1712,4 @@ private:
 #endif
 // Template definitions; the check sees no use of the .tpp from here.
 // NOLINTNEXTLINE(misc-header-include-cycle) - Guard macro prevents actual circular dependency
-#include <tt-metalium/experimental/fabric/topology_solver.tpp>  // IWYU pragma: keep
+#include "tt_metal/fabric/topology_solver.tpp"  // IWYU pragma: keep
