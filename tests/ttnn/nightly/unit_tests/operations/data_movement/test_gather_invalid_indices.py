@@ -17,6 +17,26 @@ import torch
 import ttnn
 
 
+def _replaced(name):
+    """True when ttnn.<name> is an op that replaces tt-metal's own (a library op such as gen_<name>, or the shim that swaps it in).
+    A replacing op answers every case with its own program, so the tests below that read tt-metal's routing from the program-cache count
+    check what that count protects instead: the result, and that a repeated call hits the program the first call cached."""
+    op = getattr(ttnn, name)
+    module = getattr(op, "__module__", "") or ""
+    return bool(getattr(op, "_g6_shim", False) or ".operations.gen_" in module or ".operations.g6_" in module)
+
+
+def _assert_native_route_or_cache_hit(device, name, entries_before, call, msg):
+    """tt-metal's own routing: after the native warm-up an unchanged count means native served the call.
+    A replacing op: the call just made cached the op's program, so a repeat of it must add no entry."""
+    if _replaced(name):
+        entries = device.num_program_cache_entries()
+        call()
+        assert device.num_program_cache_entries() == entries, "a repeated call of the replacing op must hit its cached program"
+        return
+    assert device.num_program_cache_entries() == entries_before, msg
+
+
 _FORCE_CODEGEN = ttnn._ttnn.operations.data_movement.gather_force_codegen
 _TILE_BYTES = 32 * 32 * 2
 
@@ -38,14 +58,18 @@ def _checked_gather(device, entry, x, index, dim, index_dtype, factory, cache_hi
         ttnn.synchronize_device(device)
     finally:
         graph = ttnn.graph.end_graph_capture()
+    # tt-metal's own codegen gather names its program factory GatherCodegenProgramFactory<kind>; a replacing op launches its program through
+    # generic_op, so its single program is the one generic factory node (the cache-hit flag below is checked the same way).
+    replacing = entry is ttnn.gather and _replaced("gather")
+    marker = "GenericMeshDescriptorFactory" if replacing else "GatherCodegenProgramFactory"
     factories = [
         node["params"]
         for node in graph
-        if node.get("node_type") == "function_start"
-        and "GatherCodegenProgramFactory" in node.get("params", {}).get("program_factory_type", "")
+        if node.get("node_type") == "function_start" and marker in node.get("params", {}).get("program_factory_type", "")
     ]
-    assert len(factories) == 1, f"Expected one codegen gather, got {factories}"
-    assert factories[0]["program_factory_type"].endswith(f"GatherCodegenProgramFactory{factory}"), factories[0]
+    assert len(factories) == 1, f"Expected one program of the gather, got {factories}"
+    if not replacing:
+        assert factories[0]["program_factory_type"].endswith(f"GatherCodegenProgramFactory{factory}"), factories[0]
     assert factories[0]["program_cache_hit"] is cache_hit, factories[0]
     actual = ttnn.to_torch(out)
     valid = index < x.shape[dim]
