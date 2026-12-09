@@ -14,11 +14,14 @@ SSH="ssh -o BatchMode=yes -o ConnectTimeout=20 f201"
 END=$(( $(date +%s) + ${CAP_S:-7200} ))
 now() { TZ=America/Toronto date '+%H:%M:%S %Z'; }
 late() { if [ "$(date +%s)" -ge "$END" ]; then echo "$(now) gave up after ${CAP_S:-7200} s: $1"; exit 3; fi; }
-rs() { nice -n 19 ionice -c3 rsync -a --partial --inplace -e "ssh -o BatchMode=yes -o ConnectTimeout=20" "$@"; }
+# the route to f201 drops now and then (06:15 EST: "ssh: connect to host 127.0.0.1 port 2223: Connection refused"): retry
+rs() { local i; for i in 1 2 3 4 5 6 7 8; do nice -n 19 ionice -c3 rsync -a --partial --inplace -e "ssh -o BatchMode=yes -o ConnectTimeout=20" "$@" && return 0
+  echo "$(now) rsync try $i failed: ${*: -1}"; sleep 15; done; return 1; }
+sshr() { local i rc; for i in 1 2 3 4 5 6 7 8; do $SSH "$@"; rc=$?; [ $rc -ne 255 ] && return $rc; echo "$(now) ssh try $i failed"; sleep 15; done; return 255; }
 mkdir -p "$ST" "$L"
 
 if [ ! -e "$Q/stage.done" ]; then
-  $SSH "test -e /home/smarton/fasth3-f201/READY && mkdir -p $R/dev $R/cpu $R/out $R/site $R/src" || { echo "f201: no READY or no ssh"; exit 5; }
+  sshr "test -e /home/smarton/fasth3-f201/READY && mkdir -p $R/dev $R/cpu $R/out $R/site $R/src" || { echo "f201: no READY or no ssh"; exit 5; }
   rs /home/smarton/fasth3/data/t1124/venv-ref/lib/python3.10/site-packages/diffusers "f201:$R/site/" || exit 1
   rs /home/smarton/fasth3/data/t1446/src-gh-flash/repo/src/ "f201:$R/src/" || exit 1
   rs "$ROOT/tt-project/t1577/cmp1577.py" "$H/ops1623.py" "$H8/run1638ops.sh" "f201:$R/" || exit 1
@@ -42,18 +45,18 @@ copy_block() {  # <NN>: the whole x, n1, k, v, kn and every 8th row of q, qn, at
   nice -n 19 "$ROOT/tt-project/harness/bin/fasth3-cpu" "$ROOT/python_env/bin/python" "$H/subset1623.py" "$D" "$ST" "$b" || rc=1
   rs "$ST"/block$b-*-s8.pt "f201:$R/dev/" || rc=1
   for f in $pids; do wait "$f" || rc=1; done
-  [ $rc = 0 ] && $SSH "touch $R/copy-b$b.done" && echo "$(now) block $b copied" || { echo "$(now) block $b copy FAILED"; return 1; }
+  [ $rc = 0 ] && sshr "touch $R/copy-b$b.done" && echo "$(now) block $b copied" || { echo "$(now) block $b copy FAILED"; return 1; }
 }
 start_replay() {  # <NN>
   local b=$1 n=$((10#$1))
   while :; do "$ROOT/tt-project/harness/bin/ttp" occupancy f201 --step test > /dev/null 2>&1; [ $? -eq 75 ] || break; late "f201 held by a stream"; sleep 60; done
-  $SSH "cd $R && rm -f out/run-b$b.rc && BLOCKS=$n setsid nohup bash -c './run1638ops.sh > out/run-b$b.log 2>&1; echo \$? > out/run-b$b.rc' > /dev/null 2>&1 < /dev/null &"
+  sshr "cd $R && { test -e out/run-b$b.started || { touch out/run-b$b.started; rm -f out/run-b$b.rc; BLOCKS=$n setsid nohup bash -c './run1638ops.sh > out/run-b$b.log 2>&1; echo \$? > out/run-b$b.rc' > /dev/null 2>&1 < /dev/null & }; }" || { echo "$(now) block $b replay not started"; exit 1; }
   echo "$(now) block $b replay started"
 }
 fetch_replay() {  # <NN>
   local b=$1
   until $SSH "test -e $R/out/run-b$b.rc"; do late "replay of block $b"; sleep 20; done
-  rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=20" "f201:$R/out/" "$L/"
+  rs "f201:$R/out/" "$L/" || exit 1
   echo "$(now) block $b replay rc $(cat "$L/run-b$b.rc")"
   grep -o 'd att device [0-9.]*\|d att bf16 [0-9.]*' "$L/ops-b$b.md" | tr '\n' ';'; echo
 }

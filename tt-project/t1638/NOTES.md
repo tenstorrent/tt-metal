@@ -39,11 +39,26 @@ preemptable, at most 600 s, FASTH3_BLX04_REASON set in the chain.
   results land in `/home/smarton/fasth3/data/t1638/ops-out/ops-b00.md`, `ops-b24.md` (+ json, run-bNN.log/rc).
   Expected: block 00 about 10 min after the start, block 24 about 10 min later (link to f201 about 4.4 MB/s).
 
+- 06:15 EST: the first launch (replay1638) ended rc 1 within a minute: "ssh: connect to host 127.0.0.1 port 2223:
+  Connection refused / rsync: connection unexpectedly closed" = the route to f201 dropped for a moment (a direct ssh
+  seconds later worked). replay1638.sh now retries rsync and ssh 8 times and starts each replay only once
+  (`out/run-bNN.started` on f201; remove a stale one before restarting a replay that did not finish).
+  Relaunched as `replay1638b`: log `tt-project/state/runs/6213/replay1638b.log`, rc `...replay1638b.rc`;
+  retry_when `tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6213/replay1638b.rc`.
+  06:16:17 EST "dump complete", block 00 copying (about 9 min), then its replay (about 30 s), block 24 after it.
+- `mktable1638.py` (tested on the base arm's files): the side-by-side table.
+  `python3 tt-project/t1638/mktable1638.py /home/smarton/fasth3/data/t1638/ops-out tt-project/t1623 > tt-project/t1638/ops-table-fp32.md`
+- For the answer, from task 1623: whole-model forward-0 video error by block, base -> fp32 arm
+  (`tt-project/t1623/ffB-vs-base.md`): block 00 2.14 -> 1.45 %, 01 1.51 -> 1.21, 02-16 about 1.9-2.0 -> 2.0-2.2
+  (no gain), 17 2.95 -> 2.26, 20 3.14 -> 2.35, 30 20.74 -> 13.58, 38 39.24 -> 31.52, end 9.60 -> 6.25 % against
+  4.13 % of the authors' bf16. Kernel facts and the emulation split: `tt-project/t1623/NOTES.md` lines 248-320.
+
 ## Next steps
 1. When `ops-out/ops-b00.md` and `ops-b24.md` exist: read the line "Error at each op's own output" (d att device)
    and the q, k layout fit (about 0.166 % = right mapping). `ttp note "FIRST: ..."` with op d's own error of the fp32
    arm at blocks 0 and 24 beside the base arm's 2.246 / 2.499 % and the authors' bf16 0.170 / 0.169 %.
 2. Stop condition: not under 0.5 % at both blocks = the kernel route is answered, say so.
-3. `tt-project/t1638/ops-table-fp32.md` = header + ops-b00.md + ops-b24.md; tp-commit with NOTES.md.
+3. `tt-project/t1638/ops-table-fp32.md` from mktable1638.py; copy ops-b00.json, ops-b24.json to
+   `tt-project/t1638/ops-fp32-bNN.json`; tp-commit with NOTES.md.
 4. Remove f201's folder, close ledger entry 8561; `ttp obligation receipt o569 "<evidence>"`; result.json
    (message = the full answer; cells dump, replay, answer; no_push).
