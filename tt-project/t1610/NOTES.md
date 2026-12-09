@@ -20,13 +20,14 @@ All times EST (America/Toronto), 2026-12-09.
 - sha256 of blx04's 28 model files: `/home/smarton/fasth3/data/t1610/sha.blx04.txt`.
 
 ## Running
-- `tt-project/t1610/chain1610.sh` detached at 02:21 as `chain1610` of run 6073 (pid 1131057 on blx04):
+- `tt-project/t1610/chain1610.sh` detached at 02:15 as `chain1610` of run 6073 (pid 1131057 on blx04):
   wait for the yyz2-c21u08 lock, stage, sha256 against blx04, parity clip, parity file, route check.
   Log `/home/smarton/fasth3/data/t1610/chain.log`; markers `DONE` / `FAILED` in the same folder.
 - The lock was held in read mode by ttproject's spilled checks since 01:29 with FastH3 task 1593 queued for a device
   job, so the chain's first step is a wait in that queue.
 
 ## Next step
+- The chain waits for the lock up to 25 min a try and gives up 3 h after its start (about 05:15).
 - `cat /home/smarton/fasth3/data/t1610/chain.log`. DONE: hand off done with the parity row
   (`tt-project/state/fasth3-score/bean-parity.yyz2-c21u08`). FAILED: read the reason; a rerun of the chain resumes
   (`ttp detach chain1610 --idle-ok "..." -- tt-project/t1610/chain1610.sh`). If it cannot pass, take the yyz2-c21u08
