@@ -49,17 +49,22 @@ These are all the metrics tt-dit's tests score.
 The reference is VBench itself for the VBench metrics, and the `cpu` backend for the CLIP score.
 `dynamic_degree` is a yes/no answer, so it must match exactly. Three checks enforce it:
 
-1. **`tests/unit/test_vbench_tt_parity.py`** runs in the tier-1 CI job "TT-DiT VBench device port vs
-   CPU reference unit tests". The job runs on a single-card `bh_p150` for now, until the `bh_quietbox_2`
-   runners have capacity for it. The test runs only on Blackhole and skips elsewhere. It has two kinds
-   of test:
-   - `test_scores_match_cpu_vbench` scores a committed Wan2.2 clip, `tests/unit/media/vbench_wan22_t2v_33f.mp4`,
-     with VBench on the CPU and with the device. Every metric must agree within `SCORE_TOLERANCE`.
+1. **`tests/unit/test_vbench_tt_parity.py`** is the reference check. Model gates score on the device
+   only, and rely on it. It runs in two tier-1 CI jobs, "TT-DiT VBench device port vs CPU reference
+   unit tests" and its "(720p)" twin, on a single-card `bh_p150` for now, until the `bh_quietbox_2`
+   runners have capacity for them. The test runs only on Blackhole and skips elsewhere. It has two
+   kinds of test:
+   - `test_scores_match_cpu_vbench` scores committed Wan2.2 clips with VBench on the CPU and with the
+     device. Every metric must agree within `SCORE_TOLERANCE`. It runs at each resolution a model gates
+     on with the device scorer, because each resolution compiles its own kernels and slicing: 480p
+     (`tests/unit/media/vbench_wan22_t2v_33f.mp4`, Wan2.2 on QuietBox) and 720p
+     (`tests/unit/media/vbench_wan22_t2v_720p_17f.mp4`, Wan2.2 on quad Galaxy). Gating a new
+     resolution on the device means adding a clip here first.
    - One test per model compares the port's output with the torch model's, by PCC and model-specific
      error bounds, so a regression points at a model.
 2. **`cross_check.py`** scores a whole rendered bundle both ways. It fails on any per-clip disagreement,
-   or if the device scores miss the bundle's gate. The quad-Galaxy Wan2.2 perf jobs run it on their
-   720p renders, because the device scores are validated at 480p but not yet at 720p.
+   or if the device scores miss the bundle's gate. It is a manual tool, for renders the parity test does
+   not cover yet, such as a new model or resolution.
 3. **`utils/vbench_timing.py --backend cpu|tt`** times and scores bundles per metric. It is how the
    tolerances and speedups were measured.
 
@@ -71,7 +76,8 @@ machine. First-time model downloads go to `~/.cache/vbench`, or to `VBENCH_CACHE
 ```bash
 source python_env/bin/activate && export PYTHONPATH=$PWD
 
-# The CI check: end-to-end scores against VBench, plus every port against its torch model (about 1 min).
+# The CI check: end-to-end scores against VBench at 480p and 720p, plus every port against its torch
+# model (a few minutes with a warm kernel cache; about 15 on an empty one).
 pytest models/tt_dit/tests/unit/test_vbench_tt_parity.py
 
 # One model while iterating on its port.
@@ -103,16 +109,18 @@ The device scorer needs a mesh with L1_SMALL reserved, which a model test's mesh
 scores only after the test has released its devices. There are three ways to run it:
 
 ```bash
-# 1. Wan2.2 perf test, scored on the device once the test's mesh is closed (single host).
-RUN_VBENCH=1 VBENCH_SCORER=tt pytest models/tt_dit/tests/models/wan2_2/test_performance_wan.py -k "2x2_sp0tp1 and resolution_480p and t2v"
+# 1. Wan2.2 perf test, scored on the device once the test's mesh is closed (single host). The device is
+#    the default; VBENCH_SCORER=cpu scores with VBench itself.
+RUN_VBENCH=1 pytest models/tt_dit/tests/models/wan2_2/test_performance_wan.py -k "2x2_sp0tp1 and resolution_480p and t2v"
 
 # 2. Export the bundle, then score it in a separate step. CI does this on QuietBox and on multihost
-#    runs, where the step runs on the first host.
+#    runs, where the step runs on the first host. The Wan2.2 test's manifest already names the device
+#    scorer; --scorer sets it for any bundle.
 RUN_VBENCH=1 VBENCH_EXPORT_DIR=/tmp/vbench pytest models/tt_dit/tests/models/wan2_2/test_performance_wan.py -k ...
 python -m models.tt_dit.utils.vbench_bundle evaluate --bundle /tmp/vbench \
     --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
 
-# 3. Same as 2, and also check every clip against VBench on the CPU (for configurations not yet validated).
+# 3. Instead of 2, also check every clip against VBench on the CPU (for renders the parity test does not cover).
 python -m models.tt_dit.vbench_tt.cross_check --bundle /tmp/vbench
 ```
 

@@ -37,7 +37,9 @@ DEVICE_PARAMS = {"trace_region_size": 150000000}
 # the prompt's mean over the seeds must clear its floors (models/tt_dit/utils/vbench_bundle.py). Many seeds
 # of one prompt rather than several prompts keeps the gate's render and scoring time down.
 VBENCH_SEEDS = [42, 43, 44, 45]
-# VBENCH_SCORER=tt scores the gate on the device instead of the CPU (see vbench_after_device).
+# The gate scores on the device (models/tt_dit/vbench_tt; see vbench_after_device), whose match with
+# VBench on the CPU is checked by models/tt_dit/tests/unit/test_vbench_tt_parity.py. VBENCH_SCORER=cpu
+# scores with VBench itself instead.
 TT_SCORER = "models.tt_dit.vbench_tt.scorer:score_clip"
 VBENCH_GATE = {
     # Motion is the content, so every seed should clear dynamic_degree.
@@ -170,12 +172,13 @@ def test_pipeline_performance(
     # them; a later `vbench_bundle evaluate` step scores them. Without it, rank 0 scores them at the end of
     # the test. CI sets VBENCH_EXPORT_DIR for the bh_sc4 perf legs because scoring is minutes of CPU work,
     # and doing it after pytest releases the devices keeps them and the other ranks from sitting idle.
-    # VBENCH_SCORER=tt (single host only) scores on the device once the test has released it; the
-    # default, cpu, is VBench itself.
+    # The default, VBENCH_SCORER=tt, scores on the device once the test has released it (single host
+    # only without VBENCH_EXPORT_DIR); an exported bundle's manifest records the device scorer, so
+    # `vbench_bundle evaluate` scores it there too. VBENCH_SCORER=cpu is VBench itself.
     run_vbench = os.environ.get("RUN_VBENCH", "0") == "1"
     vbench_export_dir = os.environ.get("VBENCH_EXPORT_DIR")
     vbench_dir = Path(vbench_export_dir) if vbench_export_dir else tmp_path / "vbench"
-    vbench_scorer = os.environ.get("VBENCH_SCORER", "cpu")
+    vbench_scorer = os.environ.get("VBENCH_SCORER", "tt")
     if vbench_scorer not in ("cpu", "tt"):
         raise ValueError(f"VBENCH_SCORER must be cpu or tt, got {vbench_scorer!r}")
     multihost = ttnn.distributed_context_is_initialized() and int(ttnn.distributed_context_get_size()) > 1
@@ -348,7 +351,8 @@ def test_pipeline_performance(
                 }
             )
         if is_global_rank_zero():
-            vbench_bundle.write_manifest(vbench_dir, prompts=gate_prompts, seeds=VBENCH_SEEDS)
+            scorer = {"scorer": TT_SCORER, "scorer_kwargs": {"backend": "tt"}} if vbench_scorer == "tt" else {}
+            vbench_bundle.write_manifest(vbench_dir, prompts=gate_prompts, seeds=VBENCH_SEEDS, **scorer)
 
     pipeline.release_traces()
 

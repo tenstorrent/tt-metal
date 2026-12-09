@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Gate a VBench bundle on the device, and check every clip's device scores against the CPU's.
+"""Check every clip of a VBench bundle: device scores against VBench's own on the CPU.
 
     python3 -m models.tt_dit.vbench_tt.cross_check --bundle DIR
 
-Scores the bundle twice: with its manifest's scorer (VBench on the CPU) and with the device port. Fails
-if any clip's device score is further from its CPU score than ``SCORE_TOLERANCE``, or if the device
-scores miss the bundle's gate. This is for configurations where the device scores have not been
-validated yet, such as 720p renders on a Galaxy. Once they have, score on the device alone:
+A manual tool, for renders the parity tests (models/tt_dit/tests/unit/test_vbench_tt_parity.py) do not
+cover, such as a new resolution or model. Scores the bundle with VBench on the CPU and with the device
+port. Fails if any clip's device score is further from its CPU score than ``SCORE_TOLERANCE``, or if
+the device scores miss the bundle's gate. CI gates score on the device alone:
 
     python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle DIR \\
         --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 import time
 
-from models.tt_dit.utils.vbench_bundle import aggregate, score_bundle
+from models.tt_dit.utils.vbench_bundle import DEFAULT_SCORER, aggregate, score_bundle
 from models.tt_dit.vbench_tt.scorer import SCORE_TOLERANCE, close_scorer
 
 TT_SCORER = "models.tt_dit.vbench_tt.scorer:score_clip"
@@ -28,7 +28,7 @@ TT_SCORER = "models.tt_dit.vbench_tt.scorer:score_clip"
 def cross_check(bundle):
     """Return the device scores' per-prompt means; raise if they miss the gate or disagree with the CPU."""
     start = time.perf_counter()
-    _, reference = score_bundle(bundle)
+    _, reference = score_bundle(bundle, scorer=DEFAULT_SCORER, scorer_kwargs={})
     cpu_s = time.perf_counter() - start
     start = time.perf_counter()
     try:

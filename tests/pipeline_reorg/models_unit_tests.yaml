@@ -1282,18 +1282,35 @@
 
 - name: TT-DiT VBench device port vs CPU reference unit tests
   cmd: |
-    # Scores a committed Wan2.2 clip with VBench on the CPU and with models/tt_dit/vbench_tt on the
+    # Scores a committed 480p Wan2.2 clip with VBench on the CPU and with models/tt_dit/vbench_tt on the
     # device, and checks each ported model against its torch model. See models/tt_dit/vbench_tt/README.md.
-    # Each run starts with an empty kernel cache and compiles about 5300 kernels, and downloads the
-    # scorer weights (about 900 MB). Measured 34.4 min for the whole job (28.8 min in pytest, 22.4 of
-    # it in test_scores_match_cpu_vbench), run 48235760077; 45 min leaves room for a slower runner.
-    pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py
+    # The 720p score check runs in its own job below, in parallel. Each run starts with an empty kernel
+    # cache and compiles about 5300 kernels, and downloads the scorer weights (about 900 MB). Measured
+    # 34.4 min for the whole job (28.8 min in pytest, 22.4 of it in the 480p score check), run
+    # 48235760077; 45 min leaves room for a slower runner.
+    pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py -k "not 720p"
   model: dit-common
   skus:
     # TODO: move to bh_quietbox_2, where Wan2.2's VBench gate scores on four chips, once the
     # bh_quietbox_2 runners have capacity for it. bh_p150 is the same Blackhole chip on one card.
     bh_p150:
       timeout: 45
+      tier: 1
+  owner_id: U0ATR08RCQ0 # James Lee
+  team: models
+  budget_type: unit
+
+- name: TT-DiT VBench device port vs CPU reference unit tests (720p)
+  cmd: |
+    # The same score check on a 720p Wan2.2 clip, the resolution the quad-Galaxy Wan2.2 perf jobs gate
+    # on with the device scorer. About 4400 kernels on an empty cache: 7 min on 16 cores locally,
+    # roughly 3.4x that on this runner.
+    pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py -k 720p
+  model: dit-common
+  skus:
+    # TODO: move to bh_quietbox_2 with the job above.
+    bh_p150:
+      timeout: 40
       tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
   team: models

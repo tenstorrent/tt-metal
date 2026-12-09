@@ -3,18 +3,22 @@
 
 """The on-device VBench / CLIP-score port against its CPU references.
 
-``test_scores_match_cpu_vbench`` scores a real Wan2.2 clip end to end on the device and with VBench
-itself on the CPU, and requires every metric to agree within ``SCORE_TOLERANCE``. The other tests check
-each ported model's output against the CPU torch model by PCC (plus model-specific error bounds), so a
-regression points at a model. Their thresholds sit below the measured bf16 values with some margin:
+``test_scores_match_cpu_vbench`` scores real Wan2.2 clips end to end on the device and with VBench
+itself on the CPU, and requires every metric to agree within ``SCORE_TOLERANCE``. It runs at each
+resolution a model gates on with the device scorer: 480p (Wan2.2 on QuietBox) and 720p (Wan2.2 on
+Galaxy), since every resolution compiles its own kernels and slicing. The other tests check each ported
+model's output against the CPU torch model by PCC (plus model-specific error bounds) on the 480p clip, so
+a regression points at a model. Their thresholds sit below the measured bf16 values with some margin:
 
     dino 0.99994  clip image 0.99976  clip text 0.99998  raft flow 0.9998  amt 0.999996  musiq 0.9993
 
 The clip (media/vbench_wan22_t2v_33f.mp4) is the first 33 frames of a Wan2.2 T2V 480p render, cut with
 ``ffmpeg -frames:v 33 -c copy`` so its frames are bit-identical to the render the thresholds were
-measured on: re-encoding moves RAFT's flow PCC by more than its margin. Override with
-VBENCH_TT_TEST_VIDEO (and VBENCH_TT_TEST_PROMPT for the CLIP score). The port is validated on Blackhole
-only.
+measured on: re-encoding moves RAFT's flow PCC by more than its margin. The 720p clip
+(media/vbench_wan22_t2v_720p_17f.mp4) is the first 17 frames of a Wan2.2 T2V 720p render from the
+quad-Galaxy perf job, re-encoded (CRF 34) to fit the repository's file size limit; only the score
+comparison uses it, and both sides score the same file. VBENCH_TT_TEST_VIDEO replaces both clips with
+one (and VBENCH_TT_TEST_PROMPT sets the CLIP score's prompt). The port is validated on Blackhole only.
 """
 
 from __future__ import annotations
@@ -41,10 +45,18 @@ from models.tt_dit.vbench_tt.tt.common import pcc, relative_rmse  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not is_blackhole(), reason="The VBench device port is validated on Blackhole only")
 
-DEFAULT_VIDEO = Path(__file__).parent / "media" / "vbench_wan22_t2v_33f.mp4"
+MEDIA = Path(__file__).parent / "media"
+DEFAULT_VIDEO = MEDIA / "vbench_wan22_t2v_33f.mp4"
+# The score comparison runs at every resolution a model gates on with the device scorer.
+SCORE_CLIPS = {"480p": DEFAULT_VIDEO, "720p": MEDIA / "vbench_wan22_t2v_720p_17f.mp4"}
 DEFAULT_PROMPT = (
     "Two anthropomorphic cats in comfy boxing gear and bright gloves fight intensely on a spotlighted stage."
 )
+
+
+def _score_clips():
+    override = os.environ.get("VBENCH_TT_TEST_VIDEO")
+    return {"custom": Path(override)} if override else SCORE_CLIPS
 
 
 @pytest.fixture(scope="module")
@@ -73,9 +85,13 @@ def tt():
     models.close()
 
 
-def test_scores_match_cpu_vbench(video_path, cpu, tt):
+@pytest.mark.parametrize("clip", list(_score_clips()))
+def test_scores_match_cpu_vbench(clip, cpu, tt):
     """Every metric on the device within SCORE_TOLERANCE of VBench's own CPU scoring of the clip."""
     from models.tt_dit.utils.vbench import score_vbench
+
+    video_path = _score_clips()[clip]
+    assert video_path.exists(), f"No test clip at {video_path}"
 
     prompt = os.environ.get("VBENCH_TT_TEST_PROMPT", DEFAULT_PROMPT)
     reference = score_vbench(str(video_path), prompt=prompt, dimensions=list(VBENCH_METRICS))

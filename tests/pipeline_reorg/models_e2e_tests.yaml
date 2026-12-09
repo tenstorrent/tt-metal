@@ -1726,11 +1726,11 @@
       --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
       -- \
       python3 -m pytest --timeout 10000 "${PERF_TEST}" -k "bh_4x32 and 720p and t2v" || exit $?
-    # Gate on the device scores, and check each clip's against VBench on the CPU: the device scorer is
-    # validated at 480p on QuietBox, not yet at 720p on Galaxy.
+    # Score the gate on the first host's chips. The device scorer's match with CPU VBench, 720p
+    # included, is checked by the "TT-DiT VBench device port vs CPU reference" unit tests.
     mpirun -np 1 --host "${RESOLVED_HOSTS%%,*}" --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
-      env OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 python3 -m models.tt_dit.vbench_tt.cross_check \
-        --bundle "${VBENCH_EXPORT_DIR}"
+      python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "${VBENCH_EXPORT_DIR}" \
+        --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
   model: wan-2.2-t2v
   model_family: Wan
   skus:
@@ -1802,11 +1802,11 @@
       --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
       -- \
       python3 -m pytest --timeout 10000 "${PERF_TEST}" -k "bh_4x32 and 720p and i2v" || exit $?
-    # Gate on the device scores, and check each clip's against VBench on the CPU: the device scorer is
-    # validated at 480p on QuietBox, not yet at 720p on Galaxy.
+    # Score the gate on the first host's chips. The device scorer's match with CPU VBench, 720p
+    # included, is checked by the "TT-DiT VBench device port vs CPU reference" unit tests.
     mpirun -np 1 --host "${RESOLVED_HOSTS%%,*}" --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
-      env OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 python3 -m models.tt_dit.vbench_tt.cross_check \
-        --bundle "${VBENCH_EXPORT_DIR}"
+      python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "${VBENCH_EXPORT_DIR}" \
+        --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
   model: wan-2.2-i2v
   model_family: Wan
   skus:
