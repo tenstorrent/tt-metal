@@ -88,7 +88,9 @@ def pack_untilize_ct_dims(benchmark, full_rt_dim):
     full_ct_dim=pack_untilize_ct_dims,
     dest_sync=[DestSync.Half],
     run_types=[PACK_UNTILIZE_RUN_TYPES],
-    loop_factor=[64],
+    # 32 like perf_fast_untilize and perf_pack_untilize_quasar, so paired rows
+    # amortize the loop's fixed cost over the same number of iterations.
+    loop_factor=[32],
     compile_time_formats=lambda benchmark: [
         benchmark == PackUntilizeBenchmark.FastUntilizeBaseline
     ],
