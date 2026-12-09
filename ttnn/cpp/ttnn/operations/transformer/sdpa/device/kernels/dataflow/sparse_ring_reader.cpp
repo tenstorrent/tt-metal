@@ -351,8 +351,7 @@ void kernel_main() {
     }();
 
     constexpr uint32_t q_heads_per_k = NH / NHK;
-    // GQA: units in (K/V head, Q block, query head) order; a head segment is one K/V head's units, which share every
-    // streamed piece. 1 for MHA (segments by query head).
+    // GQA unit order is (K/V head, Q block, query head); 1 for MHA.
     constexpr uint32_t gqa_group = get_named_compile_time_arg_val("gqa_group");
     static_assert(gqa_group == q_heads_per_k, "GQA groups are the K/V heads' query heads");
     static_assert(gqa_group == 1 || (!enable_kv_chains && !balance && !use_zigzag_balancing), "GQA runs unchained");
@@ -389,8 +388,6 @@ void kernel_main() {
         TensorAccessor(q_args, balance_remote ? get_arg_val<uint32_t>(balance_base + 4) : 0u), input_q_tile_logical);
     const auto import_mask_reader =
         TensorAccessor(mask_args, balance_remote ? get_arg_val<uint32_t>(balance_base + 5) : 0u);
-    // Side queries: chunks >= side_first are side blocks, read from side_q (Q's layout and memory config, side_Nt rows
-    // of tiles per head) at chunk - side_first.
     constexpr bool side_on = get_named_compile_time_arg_val("side_on") == 1;
     constexpr uint32_t side_first = get_named_compile_time_arg_val("side_first");
     constexpr uint32_t side_Nt = get_named_compile_time_arg_val("side_Nt");

@@ -303,8 +303,7 @@ static __attribute__((noinline, noclone)) void res_s5_flush(
 // Normalizes one slot from the front of the Float32 output and sum slots into cb_out. Per Q tile row the sum tile is
 // first copied to bf16 in cb_recip_scratch (the matmul cannot unpack Float32 into the 16-bit DEST). Unpacker in the
 // intermediate format and packer in cb_recip_scratch's on entry and exit.
-// With `stats` (a side block), each row first pushes two tiles to cb_side_stats for the writer: the slot's stored max
-// (tile max_row0 + row of cb_max_in) and the row sum the output is divided by (column 0 of each).
+// With `stats` (a side block), each row first pushes its stored max and its row sum to cb_side_stats for the writer.
 template <
     uint32_t Sq_chunk_t,
     uint32_t vDHt,
@@ -340,7 +339,6 @@ static __attribute__((noinline, noclone)) void res_normalize_slot(
         CircularBuffer(cb_sum_in).pop_front(1);
 
         if (side_on && stats) {
-            // The stored max (in the intermediate format, as cb_side_stats and cb_recip_scratch).
             sdpa_maybe_reconfig_data_format<cb_sum_in, cb_max_in, cb_recip_scratch, cb_recip_scratch>();
             copy_init(cb_max_in);
             CircularBuffer(cb_side_stats).reserve_back(2);
@@ -1202,8 +1200,7 @@ void sdpa_ring_resident(
         }
     };
     // With load balancing, global_q_start and global_q_end are positions in the core's unit table.
-    // The K/V segment key of resident chunk i: its query head, or (GQA: units in (K/V head, Q block, query head)
-    // order) its K/V head, as the reader groups the streamed pieces.
+    // Must group chunks as the reader groups the streamed pieces: by query head, or with GQA by K/V head.
     constexpr uint32_t gqa_group = get_named_compile_time_arg_val("gqa_group");
     const auto res_head = [&](uint32_t i) -> uint32_t {
         if constexpr (gqa_group > 1) {
@@ -1215,7 +1212,6 @@ void sdpa_ring_resident(
             return ((global_q_start + i) / num_q_chunks) % NH;
         }
     };
-    // Resident chunk i's Q chunk (side blocks are chunks >= side_first of their head).
     constexpr bool side_on = get_named_compile_time_arg_val("side_on") == 1;
     [[maybe_unused]] constexpr uint32_t side_first = get_named_compile_time_arg_val("side_first");
     [[maybe_unused]] constexpr uint32_t cb_side_stats = get_named_compile_time_arg_val("cb_side_stats");
