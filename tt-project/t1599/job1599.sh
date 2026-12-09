@@ -1,0 +1,94 @@
+#!/bin/bash
+# t1599, box side (f302 = OM-F3-GBH02, a TYO2 serving box): one FastH3 device job. It runs only as the command of a
+# broker job that bin/submit1599.sh queued (preemptable, -t at most 600 s), never by hand and never as a direct run:
+#   job1599.sh flash <tag> <budget s, 150..570> <label> <plan> [<file under tasks/ with more KEY=VALUE lines>]
+# Users first: it gives the chips back at once on SIGTERM (the broker's preempt) and when the stop file that sulphur's
+# guard names in TTP_YIELD_FILE appears; the driver also stops at its own deadline. Each of those is a clean end:
+# exit 0, the clips done and the caches stay, and jobs/<tag>/RESULT says DONE, STOPPED (send it again) or FAILED.
+# No reset, no chip write, no sudo; only this job's own child pid is ever signalled.
+set -uo pipefail
+MODE=${1:?flash}; JOB=${2:-x}; BUDGET=${3:-570}; LABEL=${4:-flashon-f302}; PLAN=${5:-wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44}; MORE=${6:-}
+T=$(dirname "$(dirname "$(readlink -f "$0")")"); B=$T/build-f1d42f712847; W=$T/tree-ba296b215de6; O=$T/out
+START=$(date +%s)
+say() { echo "job1599 $(TZ=America/Toronto date '+%H:%M:%S EST'): $*"; }
+[ "$(hostname -s)" = OM-F3-GBH02 ] || { echo "job1599: this is $(hostname -s), not f302"; exit 2; }
+[ -s $T/LANE ] && [ "$(cat $T/LANE)" = "$T" ] || { echo "job1599: $T is not the lane folder"; exit 2; }
+[ $MODE = flash ] || { echo "flash"; exit 2; }
+case $JOB in ''|*[!A-Za-z0-9_-]*) echo "job tag: letters, digits, _ and - only"; exit 2 ;; esac
+case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; exit 2 ;; esac
+[ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; exit 2; }
+case $LABEL in ''|*[!a-z0-9-]*) echo "label: a-z, 0-9 and -"; exit 2 ;; esac
+case $PLAN in ''|*[!a-z0-9,-]*) echo "plan: tokens of a-z, 0-9 and -, joined by commas"; exit 2 ;; esac
+case $MORE in *..*|/*|*[!A-Za-z0-9_./-]*) echo "more: a file under $T/tasks"; exit 2 ;; esac
+J=$T/jobs/$JOB; ROOT=$O/$LABEL
+mkdir -p $J $ROOT $T/home $T/tmp/job $T/cache/jit $T/cache/dit || exit 3
+end() { echo "$1" > $J/RESULT; say "RESULT $1"; exit "$2"; }
+for f in DONE-small DONE-build DONE-venv DONE-check DONE-flash DONE-base in/drive_flash.py in/cases.json \
+  in/frames/ex4-first.png in/frames/ex4-last.png models/minimax-h3/model_index.json models/flash/fl2va_bf16/config.json; do
+  [ -e $T/$f ] || { say "missing: $f; nothing opened"; end "FAILED missing $f" 3; }
+done
+grep -q '# READY1205' $T/in/drive_flash.py || { say "the driver copy is not whole"; end "FAILED driver copy" 3; }
+EXTRA=()
+if [ -n "$MORE" ]; then
+  [ -f $T/tasks/$MORE ] || { say "missing: tasks/$MORE"; end "FAILED missing tasks/$MORE" 3; }
+  while IFS= read -r l; do case $l in [A-Z]*=*) EXTRA+=("$l") ;; esac; done < $T/tasks/$MORE
+fi
+[ -s $W/COMMIT ] || { say "no staged tree $W"; end "FAILED no tree" 3; }
+exec 9> $T/job.lock
+flock -n 9 || { say "another FastH3 job holds $T/job.lock; nothing opened"; end "STOPPED another FastH3 job runs" 0; }
+YF=${TTP_YIELD_FILE:-}
+[ -n "$YF" ] && [ -e "$YF" ] && { say "the stop file $YF is already there; nothing opened"; end "STOPPED yield before start" 0; }
+# all 32 chips or no job: fewer is told to sulphur and Quad by note, never reset or repaired by us
+N=$(ls /dev/tenstorrent 2> /dev/null | grep -c '^[0-9]')
+[ "$N" = 32 ] || { say "not started: $N of 32 chips in /dev/tenstorrent; nothing opened"; end "FAILED $N of 32 chips" 4; }
+DL=$((START + BUDGET - 30))
+DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1205_${LABEL//-/_}_${JOB//-/_}.py
+cp $T/in/drive_flash.py $DRV || end "FAILED driver copy" 3
+cd $O || end "FAILED no out folder" 3
+rm -f $ROOT/stopped $ROOT/done
+left=$((DL - $(date +%s)))
+say "start $JOB: label $LABEL, plan $PLAN, $left s to the deadline, tree $(cut -c1-12 $W/COMMIT), load $(cut -d' ' -f1 /proc/loadavg)"
+PID=
+WHY=
+stop() { WHY=$1; [ -n "$PID" ] && kill -TERM $PID 2> /dev/null; return 0; }
+trap 'stop "signal from the broker or the guard"' TERM HUP INT
+env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
+  LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
+  HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit \
+  MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
+  MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 MINIMAX_H3_FLASH_PATH=$T/models/flash MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 \
+  T1205_ROOT=$ROOT T1205_LABEL=$LABEL T1205_CASES=$T/in/cases.json T1205_FRAME=$T/in/frames/ex4-first.png \
+  T1205_END=$T/in/frames/ex4-last.png T1205_PLAN=$PLAN T1205_OPT= T1205_SHA=$(cat $W/COMMIT) T1205_DEADLINE=$DL \
+  T1205_JOB=$JOB T1205_FIRST=flash \
+  T1205_LIGHTX2V=$T/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors \
+  T1205_ADAPTER=$T/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors "${EXTRA[@]}" \
+  nice -n 5 timeout -s TERM -k 15 $((left + 25)) \
+  $T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider --timeout=$((left + 20)) \
+  "$DRV" -k test_t1205 > $J/flash.log 2>&1 &
+PID=$!
+rc=0
+while kill -0 $PID 2> /dev/null; do
+  # the stop file of sulphur's guard: serving wants the chips, so the driver gets SIGTERM now (its own pid only)
+  if [ -z "$WHY" ] && [ -n "$YF" ] && [ -e "$YF" ]; then say "stop file $YF: giving the chips back"; stop "stop file of sulphur's guard"; fi
+  sleep 0.5   # a signal's trap runs when this tick ends: at most half a second later
+done
+wait $PID; rc=$?
+rm -f $DRV
+cat $J/flash.log >> $ROOT/run.log
+passed=$(grep -acE '^=+ 1 passed' $J/flash.log)
+grep -aE 'T1205 load|T1205 stopped|T1205 clip|T1205 warm|T1588 ' $J/flash.log | tail -n 12 | cut -c1-240
+tail -n 40 $ROOT/setup.jsonl 2> /dev/null | grep -a "\"$JOB\"" | grep -aE 'leaf built|build stopped' | cut -c1-300
+errs() { grep -anE 'Error|Traceback|FAILED|TT_FATAL|TT_THROW|refus' $J/flash.log | head -n 3 | cut -c1-300; }
+say "end $JOB after $(($(date +%s) - START)) s, rc $rc${WHY:+, stopped by: $WHY}"
+if [ $rc = 0 ] && [ "$passed" -ge 1 ] && [ -e $ROOT/done ]; then
+  end "DONE flash: $(cd $ROOT && ls $LABEL-*.json 2> /dev/null | tr '\n' ' ')" 0
+fi
+if [ $rc = 0 ] && [ "$passed" -ge 1 ]; then
+  end "STOPPED on time, send it again: $(head -c 300 $ROOT/stopped 2> /dev/null | tr '\n' ' ')" 0
+fi
+if [ -n "$WHY" ]; then
+  # a yield is a clean end for the broker (exit 0: no check, no reset); the clips done and the caches stay
+  end "STOPPED by $WHY (rc $rc), send it again in the next idle window" 0
+fi
+say "FAILED rc $rc; first error lines, then the last 20 lines"; errs; tail -n 20 $J/flash.log | cut -c1-300
+end "FAILED rc $rc" 6
