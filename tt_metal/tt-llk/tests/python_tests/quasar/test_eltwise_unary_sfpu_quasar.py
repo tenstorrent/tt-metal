@@ -142,14 +142,15 @@ TAN_RTOL = {
 }
 
 # Max |result - golden| for erf / erfc on [-3, 3], about two bf16 steps near 1; the suite's 0.05 is
-# far looser. Float32 inputs build erf's fp32 table, as ttnn does, and are held to 2**-21.
+# far looser. Float32 inputs build erf's fp32 table, as ttnn does, and are held to 2**-21. Float32
+# erfc is held to 2**-12 (measured max 1.4e-4 at x = -1.403).
 ERF_ERFC_ATOL = {
     (MathOperation.Erf, ApproximationMode.No, DataFormat.Float16_b): 2.0**-7,
     (MathOperation.Erf, ApproximationMode.No, DataFormat.Float32): 2.0**-7,
     (MathOperation.Erf, ApproximationMode.Yes, DataFormat.Float16_b): 2.0**-6,
     (MathOperation.Erf, ApproximationMode.Yes, DataFormat.Float32): 2.0**-6,
     (MathOperation.Erfc, ApproximationMode.No, DataFormat.Float16_b): 2.0**-6,
-    (MathOperation.Erfc, ApproximationMode.No, DataFormat.Float32): 2.0**-7,
+    (MathOperation.Erfc, ApproximationMode.No, DataFormat.Float32): 2.0**-12,
 }
 ERF_FP32_TABLE_ATOL = 2.0**-21
 
@@ -189,10 +190,58 @@ ERF_SPECIAL_VALUES = (
 )
 
 
-def _plant_erf_special_values(src_A: torch.Tensor) -> torch.Tensor:
+# Erfc inputs on both sides of the |x| = 1.4 polynomial / exp split, in the exp tail and around the
+# |x| = 5 clamp, huge, infinite and ±0 (all but 1e5 and 3e38 exact in Float16_b). NaN is left out,
+# as for erf.
+ERFC_SPECIAL_VALUES = (
+    0.0,
+    -0.0,
+    1.3984375,
+    -1.3984375,
+    1.40625,
+    -1.40625,
+    1.5,
+    2.0,
+    2.5,
+    3.0,
+    3.5,
+    4.0,
+    4.96875,
+    -4.96875,
+    5.0,
+    -5.0,
+    5.03125,
+    -5.03125,
+    1.0e5,
+    -1.0e5,
+    3.0e38,
+    -3.0e38,
+    math.inf,
+    -math.inf,
+)
+
+# The kernel's ERFC_SPLIT and ERFC_CLAMP: the exp tail covers |x| in (1.4, 5].
+ERFC_SPLIT = 1.4
+ERFC_CLAMP = 5.0
+# Relative bounds on erfc in the exp tail, where erfc(x) < 0.05 hides the error from the absolute bound;
+# measured max on ttsim: 0.031 for x <= 4, 0.158 at x = 5.
+ERFC_TAIL_NEAR_END = 4.0
+ERFC_TAIL_RTOL_NEAR = 0.04
+ERFC_TAIL_RTOL = 0.17
+# Float32 bound for |x| <= 1.4, the polynomial; measured max on ttsim 5.2e-5. A refit degree-7
+# polynomial reaches 1.8e-4 there, under the global 2**-12 that the exp tail (1.4e-4) needs.
+ERFC_POLY_ATOL_FP32 = 2.0**-13
+
+ERF_ERFC_SPECIAL_VALUES = {
+    MathOperation.Erf: ERF_SPECIAL_VALUES,
+    MathOperation.Erfc: ERFC_SPECIAL_VALUES,
+}
+
+
+def _plant_erf_special_values(src_A: torch.Tensor, mathop) -> torch.Tensor:
+    values = ERF_ERFC_SPECIAL_VALUES[mathop]
     flat = src_A.flatten().clone()
-    n = len(ERF_SPECIAL_VALUES)
-    flat[:n] = torch.tensor(ERF_SPECIAL_VALUES, dtype=torch.float32).to(flat.dtype)
+    flat[: len(values)] = torch.tensor(values, dtype=torch.float32).to(flat.dtype)
     return flat.view(src_A.shape)
 
 
@@ -419,6 +468,34 @@ def _plant_mish_large_negatives(src_A: torch.Tensor) -> torch.Tensor:
     return flat.view(src_A.shape)
 
 
+# Largest ULP error of tanhshrink against the golden (measured 1 and 13 over every bf16 input and
+# 65536 fp32 inputs).
+TANHSHRINK_MAX_ULP = {DataFormat.Float16_b: 1, DataFormat.Float32: 13}
+
+# Tanhshrink inputs at the |x| = 1 path switch, around the fp32 clamp at |x| = 9, huge and infinite.
+TANHSHRINK_SPECIAL_VALUES = (
+    1.0,
+    -1.0,
+    9.0,
+    -9.0,
+    9.0625,
+    -9.0625,
+    1.0e5,
+    -1.0e5,
+    math.inf,
+    -math.inf,
+)
+
+
+def _plant_tanhshrink_special_values(src_A: torch.Tensor) -> torch.Tensor:
+    flat = src_A.flatten().clone()
+    n = len(TANHSHRINK_SPECIAL_VALUES)
+    flat[:n] = torch.tensor(TANHSHRINK_SPECIAL_VALUES, dtype=torch.float32).to(
+        flat.dtype
+    )
+    return flat.view(src_A.shape)
+
+
 def prepare_inputs_for_operation(
     src_A: torch.Tensor,
     mathop: MathOperation,
@@ -599,16 +676,19 @@ def prepare_inputs_for_operation(
         MathOperation.I0,
         MathOperation.Erf,
         MathOperation.Erfc,
+        MathOperation.Tanhshrink,
     ):
         # for_op spans softplus' t < -5 tail and linear threshold, softsign's [-5, 5], i0's
-        # |x| <= 3.75 fit and erf / erfc's [-3, 3].
+        # |x| <= 3.75 fit, erf / erfc's [-3, 3] and tanhshrink's [-5, 5].
         spec = for_op(mathop, input_format).spec_A
         min_val = spec.low
         max_val = spec.high
         src_A = min_val + src_A.to(torch.float32) * (max_val - min_val)
         src_A = src_A.to(torch_format)
-        if mathop == MathOperation.Erf:
-            src_A = _plant_erf_special_values(src_A)
+        if mathop in ERF_ERFC_SPECIAL_VALUES:
+            src_A = _plant_erf_special_values(src_A, mathop)
+        if mathop == MathOperation.Tanhshrink:
+            src_A = _plant_tanhshrink_special_values(src_A)
     elif mathop in ROUNDING_OPS:
         # [-10, 10] spans both signs so floor/ceil differ from trunc. Overlay op_edge_points()
         # so ties and integer knees are exact; a uniform draw does not hit them.
@@ -1685,6 +1765,7 @@ OP_CONFIGS = [
     # Reaches hardmish through SFPU_UNARY_INIT(hardmish), the Compute API's hardmish_tile_init.
     OpConfig(MathOperation.Hardmish, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Mish, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
+    OpConfig(MathOperation.Tanhshrink, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Clamp, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Neg, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     # p = 0 only (golden x * 2.0); seeding is test_dropout_reseed_quasar, p = 1 the fuser YAMLs.
@@ -2284,14 +2365,32 @@ def run_eltwise_unary_sfpu_quasar(
             mathop, approx_mode, formats
         ), f"{mathop.name} is {err} from the golden"
 
-    if mathop == MathOperation.Erf:
-        n = len(ERF_SPECIAL_VALUES)
+    if mathop in ERF_ERFC_SPECIAL_VALUES:
+        values = ERF_ERFC_SPECIAL_VALUES[mathop]
+        n = len(values)
         got = res_tensor.flatten()[:n].to(torch.float64)
         want = golden_tensor.flatten()[:n].to(torch.float64)
         bad = ~((got - want).abs() <= _erf_erfc_atol(mathop, approx_mode, formats))
         assert not bool(
             bad.any()
-        ), f"Erf special inputs {[ERF_SPECIAL_VALUES[i] for i in torch.nonzero(bad).flatten().tolist()]}: got {got[bad].tolist()}, want {want[bad].tolist()}"
+        ), f"{mathop.name} special inputs {[values[i] for i in torch.nonzero(bad).flatten().tolist()]}: got {got[bad].tolist()}, want {want[bad].tolist()}"
+        if mathop == MathOperation.Erfc:
+            # Every element, planted and random, so the bound sees the fit between the planted points.
+            x = src_A.flatten().to(torch.float64)
+            got = res_tensor.flatten().to(torch.float64)
+            want = golden_tensor.flatten().to(torch.float64)
+            tail = (x > ERFC_SPLIT) & (x <= ERFC_CLAMP)
+            rtol = torch.where(
+                x <= ERFC_TAIL_NEAR_END, ERFC_TAIL_RTOL_NEAR, ERFC_TAIL_RTOL
+            )
+            off = (got - want).abs() > rtol * want.abs()
+            bad = tail & off
+            if formats.output_format == DataFormat.Float32:
+                poly = x.abs() <= ERFC_SPLIT
+                bad |= poly & ((got - want).abs() > ERFC_POLY_ATOL_FP32)
+            assert not bool(
+                bad.any()
+            ), f"Erfc inputs {x[bad].tolist()}: got {got[bad].tolist()}, want {want[bad].tolist()}"
 
     if mathop == MathOperation.Mish:
         values = _mish_large_negatives(src_A.dtype)
@@ -2308,6 +2407,14 @@ def run_eltwise_unary_sfpu_quasar(
             assert (
                 worst <= budget
             ), f"accurate mish is {worst} ULP from the golden (budget {budget})"
+
+    if mathop == MathOperation.Tanhshrink:
+        dtype = ulp_dtype(formats.output_format)
+        worst = int(ulp_distance(golden_tensor.to(dtype), res_tensor.to(dtype)).max())
+        budget = TANHSHRINK_MAX_ULP[formats.output_format]
+        assert (
+            worst <= budget
+        ), f"tanhshrink is {worst} ULP from the golden (budget {budget})"
 
     if mathop == MathOperation.Softplus:
         # atol 0.05 lets a flush to 0 through. Require t < -5 to stay positive

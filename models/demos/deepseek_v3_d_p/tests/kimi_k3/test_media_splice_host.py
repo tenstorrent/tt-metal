@@ -19,6 +19,7 @@ from models.common.multimedia_store.reader import StoreUnavailable
 from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (
     PLACEHOLDER_TOKEN_ID,
     assert_chip_major_placeholders,
@@ -30,9 +31,7 @@ from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbedd
 from models.experimental.kimi_k3_moonvit_v2.service import format as service_format
 
 PLACEHOLDER = PLACEHOLDER_TOKEN_ID
-# K3.1's 4x4 stage: SP=4 on one mesh axis, TP=4 on the other. The host plan does not depend on which mesh axis
-# carries SP.
-SP_AXES = (0, 1)
+# K3.1's 4x4 stage: SP=4 on mesh axis 0, TP=4 on axis 1.
 SP = 4
 MANIFESTS = Path(__file__).resolve().parents[2] / "tt" / "runners" / "manifests"
 # kimi_k3_1_media.json is kimi_k3_1_packed.json (SP axis 0, four 2560-token chunks per forward, traced) with media
@@ -63,11 +62,11 @@ def _manifest_env(name: str) -> dict:
 
 
 def test_media_manifest_is_kimi_k3_1_packed_with_media_on():
-    """kimi_k3_1_media.json follows kimi_k3_1_packed.json (SP axis and forward budget included) and differs only by
-    the media keys."""
+    """kimi_k3_1_media.json follows kimi_k3_1_packed.json (forward budget included) and differs only by the media
+    keys. Neither sets an SP axis: every stage runs SP on mesh axis 0."""
     base, media = _manifest_env(MEDIA_MANIFEST_BASE), _manifest_env("kimi_k3_1_media")
     assert media == {**base, **MEDIA_MANIFEST_DELTA}
-    assert int(media["PREFILL_SP_AXIS"]) in SP_AXES
+    assert "PREFILL_SP_AXIS" not in media
 
 
 def test_media_manifest_passes_the_runner_gates():
@@ -174,14 +173,13 @@ def test_plan_places_several_refs_including_one_that_spans_a_chunk():
             assert (int(plan.lookup[row, i]) != 0) == on
 
 
-@pytest.mark.parametrize("sp_axis", SP_AXES, ids=[f"sp{a}" for a in SP_AXES])
-def test_4x4_device_test_setup_crosses_the_chunk_boundary(sp_axis):
-    """test_media_splice_4x4.py's host setup (refs validated, chip-major ids checked) on both SP axes, and its
-    image really lands in both chunks."""
+def test_4x4_device_test_setup_crosses_the_chunk_boundary():
+    """test_media_splice_4x4.py's host setup (refs validated, chip-major ids checked), and its image really lands in
+    both chunks."""
     from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_media_splice_4x4 import PLACEHOLDER as PAD_4X4
     from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_media_splice_4x4 import host_setup
 
-    s = host_setup(sp_axis)
+    s = host_setup()
     plan = plan_media_splice(s.refs, s.chunks, _rows, s.sp, CHUNK_LOCAL, by_position=True)
     per_chunk = plan.is_img.view(s.sp, len(s.chunks), CHUNK_LOCAL).sum(dim=(0, 2)).tolist()
     assert per_chunk == [128 - s.lo, s.hi - 128] == [8, 12]
@@ -456,8 +454,8 @@ def _media_run_params():
         gate_mode_name="DEVICE_FP32",
         kv_only_last_layer=False,
         weight_cache_path=None,
-        sp_axis=1,
-        tp_axis=0,
+        sp_axis=SP_AXIS,
+        tp_axis=TP_AXIS,
         use_trace=False,
         forward_chunks=2,
         media_max_refs=4,
@@ -556,7 +554,7 @@ def test_the_warm_up_splices_given_rows_without_a_reader(monkeypatch):
 
     fetched = []
     reader = SimpleNamespace(fetch_batch=lambda reqs: fetched.append(reqs))
-    kimi = KimiMediaSplice(None, hidden=8, sp=SP, mesh_shape=(4, 4), sp_axis=1, tp_axis=0, reader=reader)
+    kimi = KimiMediaSplice(None, hidden=8, sp=SP, mesh_shape=(4, 4), sp_axis=SP_AXIS, tp_axis=TP_AXIS, reader=reader)
     kimi.buffers = SimpleNamespace(refill=lambda plan: None)
     kimi._s_local = CHUNK_LOCAL
     monkeypatch.setattr(media_splice_module, "splice_media", lambda emb, buffers: emb)
@@ -986,10 +984,10 @@ def test_the_transformer_keeps_the_axes_its_media_splices_read(monkeypatch, expe
             num_layers=1,
             seq_len=5120,
             topology=object(),
-            sp_axis=1,
-            tp_axis=0,
+            sp_axis=SP_AXIS,
+            tp_axis=TP_AXIS,
         )
-    assert (model.sp_axis, model.tp_axis) == (1, 0)
+    assert (model.sp_axis, model.tp_axis) == (SP_AXIS, TP_AXIS)
 
 
 # --- The runner side: the import gate, and the first rank's ack record. ------------------------------------------

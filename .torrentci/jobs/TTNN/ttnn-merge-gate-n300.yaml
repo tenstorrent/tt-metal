@@ -38,12 +38,9 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: PYTHONPATH
-        value: /workspace
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
     steps:
       - id: install-wheel
         kind: shell
@@ -91,12 +88,9 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: PYTHONPATH
-        value: /workspace
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
     steps:
       - id: install-wheel
         kind: shell
@@ -152,12 +146,9 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: PYTHONPATH
-        value: /workspace
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
     steps:
       - id: install-wheel
         kind: shell
