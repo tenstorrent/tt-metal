@@ -49,10 +49,23 @@ def test_copy_host_to_device_tensor_regions_writes_each_region_to_its_device(mes
 
 
 def test_copy_host_to_device_tensor_regions_refuses_a_region_past_the_shard(mesh_device, expect_error):
+    """The refused write's graph scope ends aborted, so the next write is not recorded inside it."""
     tensor = _zeros_on_mesh(mesh_device)
     data = np.zeros((2, WIDTH), dtype=np.uint16)
-    with expect_error(RuntimeError, "exceeds the shard size"):
-        ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), (ROWS - 1) * WIDTH * 2, data)])
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    try:
+        with expect_error(RuntimeError, "exceeds the shard size"):
+            ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), (ROWS - 1) * WIDTH * 2, data)])
+        ttnn.copy_host_to_device_tensor_regions(tensor, [(ttnn.MeshCoordinate(0, 0), 0, data)])
+    finally:
+        graph = ttnn.graph.end_graph_capture()
+    ends = [
+        n["params"].get("aborted")
+        for n in graph
+        if n["node_type"] == "function_end"
+        and n["params"]["name"] == "ttnn::experimental::region_write::write_tensor_regions"
+    ]
+    assert ends == ["true", None]
 
 
 @pytest.mark.parametrize(

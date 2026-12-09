@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include <internal/graph_function_abort.hpp>
 #include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <tt-metalium/memory/buffer/shard_data_transfer.hpp>
 
@@ -23,7 +24,7 @@ void write_tensor_regions(
     bool blocking,
     std::optional<QueueId> cq_id) {
     using namespace tt::tt_metal::distributed;
-    tt::tt_metal::GraphTracker::instance().track_function_start(
+    tt::tt_metal::internal::ScopedTrackedFunction tracked(
         "ttnn::experimental::region_write::write_tensor_regions", device_tensor, blocking, cq_id);
     TT_FATAL(is_device_tensor(device_tensor), "write_tensor_regions needs a device tensor");
     TT_FATAL(!device_tensor.is_sharded(), "write_tensor_regions supports interleaved buffers only");
@@ -78,7 +79,7 @@ void write_tensor_regions(
             .enqueue_write_shards(buffer, transfers, blocking);
     }
     device_tensor = ttnn::set_tensor_id(device_tensor);
-    tt::tt_metal::GraphTracker::instance().track_function_end(device_tensor);
+    tracked.end(device_tensor);
 }
 
 }  // namespace ttnn::experimental::region_write
