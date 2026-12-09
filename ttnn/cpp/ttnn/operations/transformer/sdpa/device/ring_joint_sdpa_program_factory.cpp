@@ -1223,7 +1223,7 @@ std::optional<std::vector<McastCandidate>> head_chain_mcast_candidates(
             continue;
         }
 
-        // A row multicast rectangle on the CCL row could include the all-gather's cores.
+        // Chains on the CCL row stay unicast; as for any ineligible chain below, multicast is then off for all heads.
         if (std::any_of(chain_core_indices.begin(), chain_core_indices.end(), [&](uint32_t ci) {
                 return ci >= mcast_core_count;
             })) {

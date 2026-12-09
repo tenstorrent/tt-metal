@@ -51,10 +51,11 @@ struct RingJointSDPAParams {
     // from one common runtime word. Supported feature set: validate_dynamic_local_n.
     bool dynamic_local_n = false;
     // The writer packs the heads side by side, output [B, 1, N_local, NH * vDH] (what nlp_concat_heads makes of
-    // [B, NH, N_local, vDH]); self-attention only
+    // [B, NH, N_local, vDH]); non-causal, unbalanced MHA self-attention only, tile-aligned vDH
     bool output_concat_heads = false;
     // V arrives as [B, 1, N_local, NHK * vDH], the heads side by side in each row (the QKV projection's v chunk, no
-    // head split); the reader takes head h's columns [h * vDHt, (h + 1) * vDHt). MHA self-attention only
+    // head split); the reader takes head h's columns [h * vDHt, (h + 1) * vDHt). Non-causal, unbalanced MHA
+    // self-attention only, tile-aligned vDH
     bool v_heads_in_row = false;
 
     // We need a constructor, because all_gather_struct is not default initializable.
@@ -276,6 +277,13 @@ inline bool kv_pad_rotation_active(const RingJointSDPAParams& args, const RingJo
 // Single-slot indexed KV cache: the host passes kv_cache_batch_idx, or the metadata path supplies the slot on-device.
 inline bool indexed_kv_cache_active(const RingJointSDPAParams& args, const RingJointSDPAInputs& tensor_args) {
     return args.has_indexed_kv_cache() || tensor_args.has_metadata();
+}
+
+// Self-attention with no sliding window or KV-cache path (chunked prefill, indexed cache, KV-pad rotation).
+// kv_valid_end needs the metadata path (validate_metadata_tensors), so indexed_kv_cache_active covers it.
+inline bool plain_self_attention(const RingJointSDPAParams& args, const RingJointSDPAInputs& tensor_args) {
+    return !args.is_cross && !args.has_sliding_window() && !tensor_args.is_chunked(args.kv_stripe_split) &&
+           !indexed_kv_cache_active(args, tensor_args) && !kv_pad_rotation_active(args, tensor_args);
 }
 
 // Index constants for RingJointSDPAResult vector

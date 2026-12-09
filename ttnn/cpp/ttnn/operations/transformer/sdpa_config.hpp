@@ -41,7 +41,7 @@ struct SDPAProgramConfig {
     // Ring joint only: also run SDPA on the cores (x .. grid.x - 1, grid.y) of the CCL row below the grid that the
     // fused all-gather does not use (it takes num_links * 2 cores from ccl_core_grid_offset). Only the core a (head, Q
     // chunk) unit runs on changes: outputs are byte-identical to the rectangle. No K splits, GQA / shared-K multicast,
-    // sliding window, dynamic_local_n or KV cache.
+    // cross attention, sliding window, dynamic_local_n or KV cache.
     std::optional<uint32_t> ccl_row_sdpa_start_x = std::nullopt;
 };
 

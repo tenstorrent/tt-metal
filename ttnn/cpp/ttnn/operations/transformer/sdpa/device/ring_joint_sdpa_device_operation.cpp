@@ -495,22 +495,29 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
         // keep the head-major layout)
         TT_FATAL(!tensor_args.joint_q.has_value(), "RingJointSDPA output_concat_heads: no joint inputs");
         TT_FATAL(
-            !args.has_sliding_window() && !args.kv_cache_batch_idx.has_value() && !tensor_args.has_metadata(),
-            "RingJointSDPA output_concat_heads: not with the sliding-window or KV-cache paths");
+            plain_self_attention(args, tensor_args),
+            "RingJointSDPA output_concat_heads: self-attention only, not with the sliding-window or KV-cache paths");
         TT_FATAL(args.latent_v_head_dim == 0, "RingJointSDPA output_concat_heads: not with a latent V head dim");
         const auto& q_shape = tensor_args.input_q.logical_shape();
         TT_FATAL(
             !args.is_causal && !args.is_balanced && q_shape[1] == tensor_args.input_k.logical_shape()[1] &&
                 q_shape[1] == tensor_args.v_num_heads(args.v_heads_in_row),
             "RingJointSDPA output_concat_heads: non-causal, unbalanced MHA only");
+        // v_heads_in_row checks its own head dim, after its V shape
+        TT_FATAL(
+            args.v_heads_in_row ||
+                tensor_args.v_head_dim(args.latent_v_head_dim, false) % tt::constants::TILE_WIDTH == 0,
+            "RingJointSDPA output_concat_heads: the V head dim must be a multiple of {}",
+            tt::constants::TILE_WIDTH);
     }
     if (args.v_heads_in_row) {
         // V as [B, 1, N_local, NHK * vDH]: plain MHA self-attention with its own V (the reader's head offset)
         TT_FATAL(tensor_args.input_v.has_value(), "RingJointSDPA v_heads_in_row: needs a V tensor");
         TT_FATAL(!tensor_args.joint_q.has_value(), "RingJointSDPA v_heads_in_row: no joint inputs");
         TT_FATAL(
-            !args.has_sliding_window() && !args.kv_cache_batch_idx.has_value() && !tensor_args.has_metadata(),
-            "RingJointSDPA v_heads_in_row: not with the sliding-window or KV-cache paths");
+            plain_self_attention(args, tensor_args),
+            "RingJointSDPA v_heads_in_row: self-attention only, not with the sliding-window or KV-cache paths");
+        TT_FATAL(!args.is_causal && !args.is_balanced, "RingJointSDPA v_heads_in_row: non-causal, unbalanced only");
         const auto& q_shape = tensor_args.input_q.logical_shape();
         const auto& k_shape = tensor_args.input_k.logical_shape();
         const auto& v_shape = tensor_args.input_v->logical_shape();
@@ -526,6 +533,11 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
             v_shape[1],
             v_shape[3],
             v_shape[2]);
+        TT_FATAL(
+            k_shape[3] % tt::constants::TILE_WIDTH == 0,
+            "RingJointSDPA v_heads_in_row: the head dim must be a multiple of {}, got {}",
+            tt::constants::TILE_WIDTH,
+            k_shape[3]);
         TT_FATAL(
             tensor_args.gathered_v.has_value() && tensor_args.gathered_v->logical_shape()[1] == 1 &&
                 tensor_args.gathered_v->logical_shape()[3] == v_shape[3],
@@ -721,9 +733,7 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
             has_latent_v);
         TT_FATAL(!has_joint_tensors, "streaming_fp32_dest does not support joint tensors");
         TT_FATAL(
-            !args.is_cross && !args.has_sliding_window() && !args.kv_cache_batch_idx.has_value() &&
-                !kv_pad_rotation_active(args, tensor_args) && !tensor_args.has_metadata() &&
-                !tensor_args.has_kv_valid_end(),
+            plain_self_attention(args, tensor_args),
             "streaming_fp32_dest does not support cross attention, sliding windows or the KV-cache paths");
         TT_FATAL(!args.dynamic_local_n, "streaming_fp32_dest does not support dynamic_local_n");
         TT_FATAL(
@@ -789,10 +799,8 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
             "sliding window (its halo exchange takes more CCL row cores)");
         // Its cache-hit test moves the buffers but changes no runtime scalar on the CCL row's cores
         TT_FATAL(
-            !args.dynamic_local_n && !args.kv_cache_batch_idx.has_value() &&
-                !kv_pad_rotation_active(args, tensor_args) && !tensor_args.has_metadata() &&
-                !tensor_args.has_kv_valid_end(),
-            "ccl_row_sdpa_start_x does not support dynamic_local_n or the KV-cache paths");
+            !args.dynamic_local_n && plain_self_attention(args, tensor_args),
+            "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention or the KV-cache paths");
     }
 
     // Chunked-prefill (`tensor_args.is_chunked(args.kv_stripe_split)`): Q is shorter than the per-device K shard

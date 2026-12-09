@@ -809,10 +809,11 @@ void bind_sdpa(nb::module_& mod) {
                 unbalanced. The program config should then be fixed per capacity, not per length. Defaults to
                 False.
             output_concat_heads (bool): Write the output as [b x 1 x s x nh*dh], the heads side by side (what
-                `nlp_concat_heads` makes of the default layout). Self-attention only. Defaults to False.
+                `nlp_concat_heads` makes of the default layout). Non-causal, unbalanced MHA self-attention only, with a
+                tile-aligned head dim. Defaults to False.
             v_heads_in_row (bool): V (and its persistent gathered buffer) is [b x 1 x s x nh*dh], the heads side by
-                side as the QKV projection writes them, so V needs no head split. MHA self-attention only.
-                Defaults to False.
+                side as the QKV projection writes them, so V needs no head split. Non-causal, unbalanced MHA
+                self-attention only, with a tile-aligned head dim. Defaults to False.
             kv_valid_end_tensor (ttnn.Tensor, optional): Global count of real tokens, read on-device;
                 attention stops at the tile holding the last real token of a partially filled chunk. Output
                 rows in the tiles past it are not written and hold unspecified values. Same one-element

@@ -5828,8 +5828,8 @@ def test_ring_joint_attention_sdpa_streaming_fp32_dest_takes_streaming_path(mode
 def test_ring_joint_attention_sdpa_ccl_row_cores(expect_error):
     """ccl_row_sdpa_start_x also runs SDPA on the CCL row's cores that the all-gather leaves free. Only the core each
     (head, Q chunk) unit runs on changes, so the output equals the rectangle's byte for byte. A program-cache hit with
-    new inputs at new addresses matches their own reference, so the hit path patches the CCL row's cores too. A start
-    column inside the all-gather's cores is refused."""
+    new inputs at new addresses matches their own reference: buffers move on a hit, the CCL row's cores included. A
+    start column inside the all-gather's cores is refused."""
     model = MODEL_CONFIGS["wan2_2_1xGLX"]
     runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
     try:
@@ -5943,19 +5943,54 @@ def test_ring_joint_attention_sdpa_concat_heads_and_v_in_row():
 
 # One case per refusal of output_concat_heads, v_heads_in_row, streaming_fp32_dest and ccl_row_sdpa_start_x: (changes
 # to a valid non-causal MHA call, text of that refusal). "v": "row" passes V and its gathered buffer as
-# [B, 1, N, NH * DH], "row_v_only" only V. "x0": the CCL-row start column, "grid" for one past the SDPA grid. The
+# [B, 1, N, NH * DH], "row_v_only" only V. "x0": the CCL-row start column, "grid" for one past the SDPA grid. "d": the
+# head dim, "chunked": Q half as long as K (chunked prefill), "metadata": pass slot_id and kv_actual_isl_tensor. The
 # latent-V and missing-V refusals are C++-only (no Python call reaches them): RingJointSdpaCclRowTest covers them.
+# kv_valid_end_tensor never reaches these checks: without the metadata path validate_metadata_tensors refuses it first.
 OPT_IN_REFUSALS = {
     "concat_joint": ({"output_concat_heads": True, "joint": True}, "output_concat_heads: no joint inputs"),
     "concat_sliding": (
         {"output_concat_heads": True, "sliding_window_size": 128},
-        "output_concat_heads: not with the sliding-window",
+        "output_concat_heads: self-attention only, not with the sliding-window",
+    ),
+    "concat_cross": ({"output_concat_heads": True, "is_cross": True}, "output_concat_heads: self-attention only"),
+    "concat_kv_actual_isl": (
+        {"output_concat_heads": True, "kv_actual_isl": 256},
+        "output_concat_heads: self-attention only",
+    ),
+    "concat_chunked": ({"output_concat_heads": True, "chunked": True}, "output_concat_heads: self-attention only"),
+    "concat_kv_cache_batch_idx": (
+        {"output_concat_heads": True, "kv_cache_batch_idx": 0},
+        "output_concat_heads: self-attention only",
     ),
     "concat_causal": ({"output_concat_heads": True, "is_causal": True}, "output_concat_heads: non-causal, unbalanced"),
+    "concat_head_dim_80": (
+        {"output_concat_heads": True, "d": 80},
+        "output_concat_heads: the V head dim must be a multiple",
+    ),
     "in_row_joint": ({"v_heads_in_row": True, "v": "row", "joint": True}, "v_heads_in_row: no joint inputs"),
     "in_row_sliding": (
         {"v_heads_in_row": True, "v": "row", "sliding_window_size": 128},
-        "v_heads_in_row: not with the sliding-window",
+        "v_heads_in_row: self-attention only, not with the sliding-window",
+    ),
+    "in_row_cross": ({"v_heads_in_row": True, "v": "row", "is_cross": True}, "v_heads_in_row: self-attention only"),
+    "in_row_chunked": ({"v_heads_in_row": True, "v": "row", "chunked": True}, "v_heads_in_row: self-attention only"),
+    "in_row_kv_actual_isl": (
+        {"v_heads_in_row": True, "v": "row", "kv_actual_isl": 256},
+        "v_heads_in_row: self-attention only",
+    ),
+    "in_row_metadata": ({"v_heads_in_row": True, "v": "row", "metadata": True}, "v_heads_in_row: self-attention only"),
+    "in_row_causal": (
+        {"v_heads_in_row": True, "v": "row", "is_causal": True},
+        "v_heads_in_row: non-causal, unbalanced",
+    ),
+    "in_row_balanced": (
+        {"v_heads_in_row": True, "v": "row", "is_balanced": True},
+        "v_heads_in_row: non-causal, unbalanced",
+    ),
+    "in_row_head_dim_80": (
+        {"v_heads_in_row": True, "v": "row", "d": 80},
+        "v_heads_in_row: the head dim must be a multiple",
     ),
     "in_row_head_major_v": ({"v_heads_in_row": True}, "v_heads_in_row: V must be [B, 1, N, NH * DH]"),
     "in_row_head_major_buffer": ({"v_heads_in_row": True, "v": "row_v_only"}, "the gathered V buffer must have V's"),
@@ -5996,6 +6031,10 @@ OPT_IN_REFUSALS = {
         {"fp32": True, "streaming_fp32_dest": True, "kv_actual_isl": 256},
         "streaming_fp32_dest does not support cross attention, sliding windows",
     ),
+    "streaming_chunked": (
+        {"fp32": True, "streaming_fp32_dest": True, "chunked": True},
+        "streaming_fp32_dest does not support cross attention, sliding windows",
+    ),
     "streaming_dynamic_local_n": (
         {"fp32": True, "streaming_fp32_dest": True, "dynamic_local_n": True},
         "streaming_fp32_dest does not support dynamic_local_n",
@@ -6010,11 +6049,19 @@ OPT_IN_REFUSALS = {
     "ccl_row_gqa": ({"x0": 4, "gqa": True}, "ccl_row_sdpa_start_x supports neither K split"),
     "ccl_row_dynamic_local_n": (
         {"x0": 4, "dynamic_local_n": True},
-        "ccl_row_sdpa_start_x does not support dynamic_local_n or the KV-cache paths",
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention or the KV-cache paths",
     ),
     "ccl_row_kv_actual_isl": (
         {"x0": 4, "kv_actual_isl": 256},
-        "ccl_row_sdpa_start_x does not support dynamic_local_n or the KV-cache paths",
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention or the KV-cache paths",
+    ),
+    "ccl_row_cross": (
+        {"x0": 4, "is_cross": True},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention or the KV-cache paths",
+    ),
+    "ccl_row_chunked": (
+        {"x0": 4, "chunked": True},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention or the KV-cache paths",
     ),
 }
 
@@ -6041,7 +6088,7 @@ class TestRingJointSdpaOptInRefusals:
         mesh_config = MESH_CONFIG
         runtime = refusal_runtime
         mesh_device = runtime.mesh_device
-        local_heads, d = 2, 128
+        local_heads, d = 2, change.get("d", 128)
         sq = 256 * mesh_config.sp_size
         nhq = local_heads * mesh_config.tp_size
         nhkv = nhq // 2 if change.get("gqa") else nhq
@@ -6060,7 +6107,7 @@ class TestRingJointSdpaOptInRefusals:
                 or ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=dims),
             )
 
-        tt_q = to_device(fa_rand(BATCH_SIZE, nhq, sq, d), 2, 1)
+        tt_q = to_device(fa_rand(BATCH_SIZE, nhq, sq // 2 if change.get("chunked") else sq, d), 2, 1)
         tt_k = to_device(fa_rand(BATCH_SIZE, nhkv, sq, d), 2, 1)
         p_buf_k = to_device(torch.zeros(BATCH_SIZE, nhkv, sq, d), None, 1)
         v = fa_rand(BATCH_SIZE, nhkv, sq, d)
@@ -6083,6 +6130,9 @@ class TestRingJointSdpaOptInRefusals:
                 device=mesh_device,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
             )
+        slot_id = kv_actual_isl_tensor = None
+        if change.get("metadata"):
+            slot_id, kv_actual_isl_tensor = (_make_ring_mla_scalar_tensor(mesh_device, value) for value in (0, sq))
         x0 = change.get("x0")
         grid, ccl_offset, column_major = runtime.sdpa_compute_grid, (runtime.ccl_column, 0), True
         if x0 is not None and not change.get("column_major"):
@@ -6113,6 +6163,9 @@ class TestRingJointSdpaOptInRefusals:
                 is_balanced=change.get("is_balanced", False),
                 is_cross=change.get("is_cross", False),
                 kv_actual_isl=change.get("kv_actual_isl"),
+                kv_cache_batch_idx=change.get("kv_cache_batch_idx"),
+                slot_id=slot_id,
+                kv_actual_isl_tensor=kv_actual_isl_tensor,
                 sliding_window_size=change.get("sliding_window_size"),
                 program_config=program_config,
                 compute_kernel_config=runtime.compute_kernel_config,
