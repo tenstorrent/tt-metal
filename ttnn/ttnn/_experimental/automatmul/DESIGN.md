@@ -5683,6 +5683,104 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   `cost1d::estimate` / `lower_bound` and `cost2d::estimate`. The parity runs are fp_model/hrv/parity with the base, d16
   and Galaxy sets.
 
+### 2.31 The replay boundary E: what it is, whether a call pays it, and tra_m32 (DSP, 2026-12-09)
+
+- **Question.** tra_m32's new pick (p2 ibw 16 on bh-glx-110-a09u14 chip 0) measured the same in-replay period P as the
+  old pick (p2 ibw 8) but a larger replay boundary E (12.8 vs 7.4 us), so it lost 4.3 % in the 10-call contract (§2.30).
+  Is E a dispatch cost that grows with ibw, and does a model's trace pay it per call?
+- **Decision: no price change.** E is the boundary TRC priced (§2.18 TRC, `replay_cyc`). It does not grow with ibw, and
+  a call never pays it. It stays reported as `replay10`, not priced. The ibw-dependent cost found here is a per-call
+  neighbour term (below): measured, mechanism not isolated, so not priced (no fitted terms). No pick moves; no code
+  changes, so parity is untouched.
+- **Data.** `fp_model/dsp/` (`scripts/dsp_probe.py`, `dsp_glx.sh`, `dsp.sbatch`; analysis `dsp_an.py`, `dsp_prof_tl.py`,
+  `dsp_prof_risc.py`, `dsp_prof_blk.py`; results `results/out_<job>/`). Exabox bh_110a_sc16, all chips 75 W cap
+  (TDP_LIMIT_MAX 0x4b), fw 19.17.1, stamped AICLK 1.330-1.349 GHz (none throttled). Tree: the ntp staged tree
+  141887b5ecf (code = this branch's base d40906ccdb6).
+  - **Jobs:** 267107, 267138 and 267160 on a08u02 chip 0 (columns 1-7, 11-16); 267179 on a09u08 chips 0 (columns 1-7,
+    10, 12-16) and 10. Chip 10 has a09u14 chip 0's harvest (columns 1, 3-7, 10-15, checked by the weight's `phys_x`),
+    and the planner gives it the same picks (new p2 ibw 16, old p2 ibw 8).
+  - **Resets:** every job reset at start, at end and in its exit trap, all rc 0.
+  - **Method.** tra_m32 as cmp4's case (in-place DRAM-interleaved weight, transpose_a), one configuration per process,
+    passes a / b in reverse order:
+    - R-call traces for R = 1, 2, 4, 10, 20 and 40, fitted to T(R) = E + R P;
+    - three contexts, each with A's marginal period P_AX - P_X: [A, X] x L for X = ttnn.add (dispatch-bound), a tt-metal
+      matmul of A's length (ttbig), and six tt-metal matmuls whose binaries evict A's every call (ev, TRC's model-like
+      context);
+    - device-profiler runs (kernel zones only, never NoC tracing) of [A] x 2 / 10 / 40, [add, A x 10], [A, add] x 10 and
+      [A, ev] x 10, on the global timeline. The go multicast is a common event on every core, so per call the span is
+      the last core's end and the launch is that end -> the next go.
+- **E, measured (profiler, cycles).** E = (boundary launch - in-replay launch) + (first call's span - steady span) +
+  (the launch after the first call - in-replay launch).
+  - **The boundary launch:**
+    - automatmul 1D (blind, 4 kernel-group rectangles): 11.6-12.7 k against 1.3-1.7 k in-replay, an excess of
+      10.1-11.3 k. `replay_cyc` prices 11.08 k (n_cfg 5, n_kg 4) for p1 and p2 on both harvests.
+    - tt-metal 1d_in0 g12x3: 15.6-16.0 k.
+    - ibw 8 and ibw 16 give the same launch to +-0.2 k on every chip.
+  - **The launch after the first call:** 0.7-0.9 k, about 0.6 k shorter than in-replay.
+  - **The first call's span:** -0.6 to +1.5 k against the steady span, varying by chip and configuration:
+    - a08u02 c0: p2 ibw 16 +1.3 to +1.5 k, p2 ibw 8 +0.2 to +0.6 k, p1 ibw 8 0, tt +1.2 to +1.5 k;
+    - a09u08 c10: p2 ibw 16 -0.6 k, p2 ibw 8 +0.3 k.
+    - On a08u02 the lag builds in the second and third weight blocks (compute's in1 wait). It is the same with trace
+      lengths 2 / 10 / 40, and with an add first in the replay ([add, A x 10]: A's first call lags +1.4 k). So it belongs
+      to the program's first launch in a replay, not to idle time or the trace fetch.
+  - **Host split, a09u08 c10 (a09u14 c0's harvest):** p2 ibw 16 E 7.9-8.9 us (fit 8.1-8.2), p2 ibw 8 7.6. The 12.8 us
+    of a09u14 does not reproduce on the same harvest. a09u14 itself was held by another user's 6 h job.
+  - **E's precision:** the 10/40 split has a process-to-process spread of up to +-1.3 us for these configurations (a
+    10-call replay differs by 0.7-1.9 us between processes while the 40-call replay is stable). 10-call ratios inside
+    ~1 % carry that noise.
+- **Per call or per replay (the model's question).**
+  - **The boundary is per replay.** After a different program (add, ttbig, the six ev programs), A's launch gap is
+    1.0-1.7 k cycles, the in-replay value, never the boundary's 10-12 k.
+  - **Marginal cost among the six ev programs** (us; a model's trace re-sends binaries every call, §2.27 FLR):
+
+    | chip | config | 10-call | P | ev marginal | ev - P |
+    |---|---|---|---|---|---|
+    | a08u02 c0 | p2 ibw 8 | 15.14 | 14.40 | 14.42 | +0.02 |
+    | a08u02 c0 | p2 ibw 16 | 16.00 | 15.14 | 15.54 | +0.40 |
+    | a08u02 c0 | p1 ibw 8 (pick) | 14.61 | 13.95 | 13.64 | -0.31 |
+    | a08u02 c0 | tt g12x3 ibw 8 | 16.61 | 15.62 | 15.37 | -0.24 |
+    | a09u08 c0 | p2 ibw 8 (old) | 15.14 | 14.36 | 14.19 | -0.17 |
+    | a09u08 c0 | p2 ibw 16 | 15.97 | 15.20 | 15.38 | +0.18 |
+    | a09u08 c0 | p1 ibw 8 (pick) | 14.45 | 13.65 | 13.55 | -0.10 |
+    | a09u08 c10 | p2 ibw 8 (old) | 13.42 | 12.65 | 12.79 | +0.14 |
+    | a09u08 c10 | p2 ibw 16 (pick) | 13.69 | 12.80 | 13.62 | +0.82 |
+    | a09u08 c10 | tt g12x3 ibw 8 | 14.33 | 13.30 | 13.35 | +0.05 |
+
+  - **What a call pays:** P plus a neighbour term, never E / 10.
+    - The term is +0.2 to +0.86 us for p2 ibw 16 and -0.3 to +0.25 us for ibw 8 and for tt.
+    - In the ttbig context: p2 ibw 16 +0.36 on c10, ibw 8 +0.04.
+    - Profiled (a08u02 c0, p2 ibw 16 among ev): A's first weight block lands about 1.1 k cycles later than back to back,
+      and the launch gap is 0.6 k shorter.
+  - **What it is not:** the 69 KB ring's binaries. A's own dispatch is written before its go, and its launch gap is
+    normal.
+  - **Not priced:** the mechanism behind the late first block (the previous program's DRAM tail, the next program's
+    binaries going out during A, or the state A leaves for itself) is not isolated (DSP-1).
+- **tra_m32 against the bar** (10-call us; P in brackets; tt = tt-metal 1d_in0 g12x3 ibw 8 pcn 2, NTP's tt winner;
+  a08u02 also had g12x6 pcn 1 at 16.05):
+
+  | chip | pick | pick | old (p2 ibw 8) | tt | pick / old | pick / tt |
+  |---|---|---|---|---|---|---|
+  | a08u02 c0 | p1 ibw 8 | 14.60-14.62 (13.95-13.98) | 15.13-15.16 (14.39-14.40) | 16.60 (15.57) | 0.965 | 0.880 |
+  | a09u08 c0 | p1 ibw 8 | 14.45 (13.65) | 15.14 (14.36) | 16.58 (15.57) | 0.954 | 0.871 |
+  | a09u08 c10 | p2 ibw 16 | 13.69 (12.80) | 13.42 (12.65) | 14.33 (13.30) | **1.021** | 0.955 |
+
+  - **Where it fails:** on a09u14's harvest the pick fails "not slower than the old pick", in every context: 10-call
+    +2.1 % (a09u14 +4.3 %), P +1.2 %, ev +6.5 %. The cause is the in-replay and neighbour cost of p2 ibw 16, not E.
+    That is the il price's ibw 16 preference (§2.30, §4 NTP-1), outside dispatch pricing.
+  - **Where it passes:** on the two other harvests the pick beats both the old pick and tt.
+- **The CMP methodology** (sustained 10 same calls; not changed here).
+  - E is not per call, so 10 same calls do not under-weight it. They over-weight it: E / 10 = 0.74-0.89 us per call
+    (automatmul) and 1.0 us (tt), where a model pays about E / 500.
+  - They also miss the per-call neighbour term above, which ranks p2 ibw 16 behind ibw 8 by 0.7 us on c10 while P ranks
+    them 0.15 us apart.
+  - Suggestion for MAIN, with TRC-4: report P and an ev-style marginal (A among six programs that evict its binaries)
+    beside the 10-call number. Judge a close pair (inside ~1 %) by the ev marginal, which is the model-like cost and
+    removes the E noise.
+- **DSP-1 (open): A's first weight block is late after a foreign program, up to +1.5 k cycles, more at ibw 16.** It is
+  per call in a model's trace (ev) and in the first launch of a replay. The next probe: the same contexts with A's
+  binaries kept resident (X with no new binaries during A), and with X writing nothing to DRAM, to split "the next
+  program's binaries during A's first block" from "the previous program's DRAM write tail".
+
 ### 2.28 The 1D TDP activity, duty-proportional as 2D's: measured, not landed (ACT, 2026-12-08)
 
 - **Proposed (not landed, see the measured picks below).** A 1D program's TDP activity counts its compute cycles at the power per cycle of its FPU duty, as 2D's
