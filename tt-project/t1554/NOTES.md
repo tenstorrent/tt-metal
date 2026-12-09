@@ -41,3 +41,27 @@ Run 5903 started 2026-12-08 19:52 EST.
 - Fix: the script now travels as `list-script.py` (harness commit after 967bef36, plain git; bean tests 9 passed).
 - Next: relaunch as detach `split1554b`, then `python3 tt-project/t1554/read1554.py` (gate first), the
   `FIRST:` note, the look at stills and pair videos, the `BACKGROUND:` line and the second note to sulphur.
+
+## 20:15-20:32 EST 12-08: one row scored, the route went off, the look done
+
+- Harness fix committed (harness repo 4d71c480, plain git): the `--py` script travels as `list-script.py`.
+- Relaunch `split1554b` (20:15 EST): 1 of 9 scored, then exit 75: at about 20:17 EST another tenant's device
+  test (a pytest with a chip open, pid 915578) started on yyz2-c31u02 and the scorer left (its guest rule).
+  `fasth3-score-bean up` exits 75 while that lasts. Not worked around.
+- Row 1 (gate passes): S seed 43: PRE 0.9786, FIR 0.6838, mean 0.83122 against the scored 0.8312.
+- Now running: detach `split1554c` (run folder 5903), the same fasth3-score call with
+  `--retry 40 --retry-rc 75 --retry-delay 180`: it resumes (scored clips are skipped) when the host is free.
+  retry_when: `ttp detach --check tt-project/state/runs/5903/split1554c.rc`.
+- Coordinator 20:15 EST: blx04 submits are paused from 20:12 EST. On a frame-to-frame gap the keys-back note
+  and the `BACKGROUND:` line go out at once; the one blx04 job waits on `fasth3-blx04-users-first` exiting 0.
+- The look (a subagent read all 20 pair stills, frames 120-123 and 200-203 of each of the six pair videos,
+  and the six swim maps; frames in /home/smarton/fasth3/data/t1554/look/):
+  s43, s44, s45: no swim seen in S beyond O/O2. S is a different picture from O on every seed (graffiti,
+  posters, pan offset), and O2 differs from O by about as much. Seed 44: the grille above the door is
+  brighter in the difference panel under S than under O, and as bright under O2. Seed 45: S is busier only on
+  its yellow brick (top band, window arch); O2 has the same arch and is as busy there. Not judged: slow wobble
+  over seconds (stills and 4-frame runs cannot show it; the x8 panels saturate on brick edges under the pan).
+- Next (on wake): `python3 tt-project/t1554/read1554.py` (gate, then the reading); `FIRST:` rows by ttp note;
+  the `BACKGROUND:` line; the second note to sulphur (keys stay dropped, or keys back at once);
+  TABLE.txt (both copies) and PROPOSAL.md; check note 1 (492163c2585f9f74) was filed; obligation receipt;
+  result.json with cells sulphur-now, term-split, sulphur-note.
