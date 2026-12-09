@@ -227,3 +227,19 @@ Exact next steps:
      `ttp occupancy blx04 --step test` passes.
   3. Another rc: quote the first error line and the last 20 lines of wide1644e.log before naming a cause.
 - Ledger: 8643 (yyz2-c21u08) stays open while Quad holds the box; 8699 (yyz2-d30u08) closes after the fetch.
+
+## Run 6286, 10:00 EST 12-09: the nine-seed look is done; the task is finished
+
+- Correction (coordinator's update of 09:55 EST, Quad's note 9d2ee4870e041b6f): the bus error and the unmapped chip 0 on
+  yyz2-c21u08 came from three chip resets a Quad CPU test shard issued at 09:24-09:26 EST while my job held the chips; the
+  host load of 283 noted above was not the cause, and it was not a box fault. The box is usable again since 09:46 EST.
+- wide1644e: seeds 45-50 on yyz2-d30u08, both arms in one lock hold (on 173 s, off 179 s, rc 0, 09:47-09:53 EST), fetched.
+  wide1644q: quick read done 09:55 EST (`/home/smarton/fasth3/data/t1644/post/wide/QUICK.txt`, quick.json, nine sheets).
+- Result (all nine seeds valid): repaint (kept_min < 0.40 and another background on the sheet) with the rung on at seeds 44
+  and 49 (2 of 9), with it off at seed 49 (1 of 9). Seed 49 cuts to another scene in both arms. By
+  `RULE-fl10-768x1344-wide.txt` the rung stays at 10 s 768x1344. Nothing queued: the coordinator decides the key.
+- Sent: `ROWS fl10-768x1344-wide:` at 09:57 EST. Table: part F of TABLE.txt and of `TABLE-1644.txt` (commit 8aff9fe3e485).
+  Counting script `widerows1644.py` (commit 2404bae68368), looks in `/home/smarton/fasth3/data/t1644/tmp/looks-wide.json`.
+- Clean-up: the ledger undos ran on both lanes (clips, driver, job script and env files removed; the two fitted pictures on
+  yyz2-d30u08 too); entries 8699 and 8643 closed 09:59 EST. Left on the lanes: the small job logs under `jobs/t1644-*`.
+- Nothing of this task runs anywhere now. Hand-off: result.json `done` through `tmp/mkresult.py done tmp/wide.json`.
