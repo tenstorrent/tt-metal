@@ -88,3 +88,7 @@ decision; the unrelated failing commit hook; the landing race with task 1633.
   `MINIMAX_H3_FLASH_FLOOR_EVERY_CANVAS=1` is appended to its line 2); `fasth3-serve-stale` rc 0.
 - 11:00 EST: receipt filed on o569; lane undo run (nothing of this task left on yyz2-d30u08), ledger #8715 and #8716
   closed; land worktree removed. Nothing is left but the hand-off (result.json, `no_push` naming the landed commit).
+- 11:10 EST: hand-off check sent the first hand-off back for the de-slop scan of the drivers in tt-project/t1654/.
+  Fixed: header comments and the driver's docstring now state the rule (no task history), helper names `_run` and
+  `say` renamed (`_run_plan`, `job_say`, `proof_say`); code paths unchanged. Left and answered in result.json: magic
+  numbers, 2 long functions and 1 global of the lane driver (a copy of the earlier lane driver, off the push branch).
