@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from models.ttt_compat.tt.stop_tokens import build_stop_tokens
+from models.ttt_compat.tt.stop_tokens import build_stop_tokens, config_stop_tokens
 
 
 def test_gemma_style_eos_list_adds_end_of_turn():
@@ -28,3 +28,8 @@ def test_none_tokenizer_eos_is_skipped():
 
 def test_config_int_eos_kept_without_generation_config():
     assert build_stop_tokens(2, 3, None) == [2, 3]
+
+
+def test_nested_text_eos_is_preserved_without_generation_config():
+    config = {"eos_token_id": 1, "text_config": {"eos_token_id": [1, 106]}}
+    assert build_stop_tokens(1, config_stop_tokens(config)) == [1, 106]

@@ -21,3 +21,8 @@ def build_stop_tokens(tokenizer_eos, config_eos=None, generation_eos=None, extra
         if tok not in out:
             out.append(tok)
     return out
+
+
+def config_stop_tokens(config):
+    """Read EOS IDs from the top-level and nested text configuration."""
+    return build_stop_tokens(config.get("eos_token_id"), (config.get("text_config") or {}).get("eos_token_id"))

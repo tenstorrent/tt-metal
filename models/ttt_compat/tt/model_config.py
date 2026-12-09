@@ -15,8 +15,6 @@ from typing import Tuple
 
 import torch
 from loguru import logger
-
-import ttnn
 from models.common.tensor_utils import with_dram_sharded_cores_per_bank
 from models.common.utility_functions import hf_cache_to_legacy, is_blackhole, is_wormhole_b0, nearest_32
 from models.common.weight_cache import WEIGHT_CACHE_FORMAT_VERSION as _WC_FORMAT_VERSION
@@ -24,6 +22,8 @@ from models.common.weight_cache import WEIGHT_CACHE_MARKER as _WC_MARKER
 from models.common.weight_cache import mark_weight_cache_complete as _mark_weight_cache_complete
 from models.common.weight_cache import marker_path as _wc_marker_path
 from models.common.weight_cache import weight_cache_is_complete as _weight_cache_is_complete
+
+import ttnn
 from models.ttt_compat.tt.common import (
     Mode,
     calculate_hidden_dim,
@@ -56,7 +56,7 @@ from models.ttt_compat.tt.load_checkpoints import (
     standardize_hf_keys_multimodal,
 )
 from models.ttt_compat.tt.prefetcher import Prefetcher
-from models.ttt_compat.tt.stop_tokens import build_stop_tokens
+from models.ttt_compat.tt.stop_tokens import build_stop_tokens, config_stop_tokens
 
 _HF_LAYER_KEY_RE = re.compile(r"^model\.layers\.(\d+)\.")
 
@@ -2973,12 +2973,11 @@ class ModelArgs:
 
     def _set_params_from_dict(self, config):
         eos_token_id = config.get("eos_token_id", None)
-        # kept as given (int or list) for the stop-token list; self.eos_token_id below drops a single int
-        self.config_eos_token_id = eos_token_id
         self.image_token_index = config.get("image_token_index", None)
 
-        # Try to get text_config, if it doesn't exist everything is text config
+        # Nested multimodal configs can specify additional text stop tokens.
         text_config = config.get("text_config", config)
+        self.config_eos_token_id = config_stop_tokens(config)
         self.eos_token_id = None if isinstance(eos_token_id, int) else eos_token_id
         layer_types = text_config["layer_types"] if "layer_types" in text_config else None
 
