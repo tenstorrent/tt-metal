@@ -45,3 +45,18 @@ See the end of this file (updated at each checkpoint).
 - No lane READY at 02:10 EST, blx04 paused and at load 33-43: no quiet-box seconds batch started.
 - Next: read rows.json (flash-authorlen pic rows, bg), write /home/smarton/fasth3/private/sol-vs-flash/TABLE.txt, ROWS note,
   obligation receipt, result.json with the table as `message`; follow-up `continue:` for the quiet-box seconds batch.
+
+## 02:20 EST 12-09 (run 6067, after the 6th compaction)
+- `measure1605b` ended rc 0 (36 rows, 12 background rows in /home/smarton/fasth3/data/t1605/rows.json). `psnr1605`
+  (psnr1605.py) ended rc 0: /home/smarton/fasth3/data/t1605/psnr.json. `vb1605` at 8 of 12 clips at 02:18 EST.
+- Background against the 8-step as served (ratio, line 1.10), start picture seed 44, mask 72%: low-res 1.03, Sol 1.29,
+  Flash served 1.07, Flash 75776 1.09. Text clip: weak (mask 4% and 1.3%); Flash against the 8-step does not fit there
+  (no_fit 58/58, a different scene from the same noise).
+- PSNR / PCC against the 8-step as served: start picture s44 low-res 25.8 dB / 0.949, Sol 27.6 dB / 0.969; text s42
+  low-res 13.0 / 0.28, Sol 21.3 / 0.885; text s43 low-res 14.1 / 0.33, Sol 20.4 / 0.843.
+- Flash at 75776 (job 351, tree 14036f3c9c2f) seed 43 cuts to a close-up of the rabbit after about frame 144; its flicker
+  4.46 / 3.94 measures that cut. Flash served (76800) seed 43 keeps the framing. Length or old tree: not known.
+- Pair frames at frame 120 viewed (tmp/sheet/pair-*.png): Sol's difference panel shows speckle in the still area (flowers,
+  sign); Flash's still area is clean.
+- Next: VBench lines into the table once `vb1605.rc` exists, write TABLE.txt in the private folder, ROWS note, obligation
+  receipt o639, result.json (`message` = table + three sentences); follow-up `continue:` for the quiet-box seconds batch.
