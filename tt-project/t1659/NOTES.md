@@ -205,3 +205,8 @@ Next step at the wake (rc file exists):
    tt-project/t1659/bean/go1659.sh` under `ttp detach ... --idle-ok ...`; then the read (rule within 2
    levels at frames 0, 8, 24), undo ledger #8728.
 5. The per-block compare of forward 1 does not start before the coordinator's written go.
+
+Erratum found 16:58 EST 12-09 (rule text untouched): RULE-BF16.md names its side pools "frames 0-11 and
+43-71" with the device at 0.9873 and 0.9985. Those two numbers are CMP-1663b.txt's pools of frames 0-3 and
+68-71. The device's true pools are 0.9042 (frames 0-11) and 0.9386 (43-71). The rule's own measure (frames
+12-42, 0.7363) is not affected. `bf16/rowbf16.py` reports both sets; its `--self-check` reproduces 0.7363.
