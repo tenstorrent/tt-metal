@@ -28,24 +28,30 @@ namespace llk::llk_lib
 //   softplus(t) = t + f(t)   for t >= 0
 //   softplus(t) = f(-t)      for t < 0
 //
-// FP32: degree-8 polynomial for f(a) on [0, 5] + inline exp + 3-term Taylor tail
+// FP32: degree-8 polynomial for f(a) on [0, 2] + inline exp + 7-term Taylor tail (relative error ~1e-6)
 // BF16: degree-6 polynomial (bf16-accurate, <0.28 ULP) + tail clamped to 0
 //       (residual < exp(-5) = 0.0067 for a > 5, below bf16 rounding vs the t>0 term,
 //        so the expensive exp tail is unnecessary at bf16 precision)
 // ======================================================================
 
-constexpr float vec_softplus_poly_boundary = 5.0f;
+constexpr float vec_softplus_poly_boundary = 5.0f; ///< BF16: residual polynomial on [0, 5], 0 above
+constexpr float vec_softplus_fp32_boundary = 2.0f; ///< FP32: residual polynomial on [0, 2], exp tail above
+constexpr int vec_softplus_inf_bits        = 0x7F800000; ///< +inf's bit pattern: a non-negative datum above it is a NaN
+constexpr float vec_softplus_exp_min_arg   = -127.0f; ///< FP32 exp tail: its argument is clamped here (exp underflows to 0 well before)
 
-// FP32 residual polynomial: f(a) = ln(1+exp(-a)) on [0, 5], degree 8
-constexpr float vec_softplus_poly_c0 = 6.9310557842e-01f;
-constexpr float vec_softplus_poly_c1 = -4.9926245213e-01f;
-constexpr float vec_softplus_poly_c2 = 1.2186349183e-01f;
-constexpr float vec_softplus_poly_c3 = 5.6753782555e-03f;
-constexpr float vec_softplus_poly_c4 = -1.0528374463e-02f;
-constexpr float vec_softplus_poly_c5 = 2.7290175203e-03f;
-constexpr float vec_softplus_poly_c6 = -3.4358495031e-04f;
-constexpr float vec_softplus_poly_c7 = 2.1285692128e-05f;
-constexpr float vec_softplus_poly_c8 = -4.8245715334e-07f;
+// FP32 residual polynomial: f(a) = ln(1+exp(-a)) on [0, 2], degree 8 (relative-error minimax by Lawson iteration;
+// max relative error 1.0e-6 in fp32 Horner). llk-regen U09: the previous degree-8 fit on [0, 5] was off by up to
+// 3.2e-4 relative near a = 5 (where f(a) ~ 0.007 is the whole result for t < 0), above the frozen sfpu.softplus
+// tolerance of 2^-12 vs fp64 (tests/ops/U09/softplus_tile).
+constexpr float vec_softplus_poly_c0 = 6.931471824645996e-01f;
+constexpr float vec_softplus_poly_c1 = -5.000010728836060e-01f;
+constexpr float vec_softplus_poly_c2 = 1.250142753124237e-01f;
+constexpr float vec_softplus_poly_c3 = -7.352554530370980e-05f;
+constexpr float vec_softplus_poly_c4 = -5.013780668377876e-03f;
+constexpr float vec_softplus_poly_c5 = -2.960464044008404e-04f;
+constexpr float vec_softplus_poly_c6 = 6.171607528813183e-04f;
+constexpr float vec_softplus_poly_c7 = -1.439655461581424e-04f;
+constexpr float vec_softplus_poly_c8 = 1.147418606706196e-05f;
 
 // BF16 residual polynomial: f(a) = ln(1+exp(-a)) on [0, 5], degree 6
 // (ULP-weighted minimax fit; max error < 0.28 bf16 ULP over the domain)
@@ -144,7 +150,7 @@ inline void vec_softplus_row(B beta, BR beta_reciprocal, T threshold, C0 c0, C1 
         sfpi::vFloat residual;
         if constexpr (Fp32)
         {
-            // FP32: f(a) via degree-8 Horner on [0, 5]
+            // FP32: f(a) via degree-8 Horner on [0, 2]
             residual = vec_polynomial::eval(
                 a,
                 c0,
@@ -157,13 +163,22 @@ inline void vec_softplus_row(B beta, BR beta_reciprocal, T threshold, C0 c0, C1 
                 vec_softplus_poly_c7,
                 vec_softplus_poly_c8);
 
-            // Tail: f(a) ≈ exp(-a) for a > 5, via inline Cody-Waite exp +
-            // 3-term Taylor ln(1+e) = e*(1 + e*(-1/2 + e/3))
-            sfpi::vFloat neg_a = sfpi::setsgn(a, 1);
-            v_if (a > vec_softplus_poly_boundary)
+            // Tail: f(a) = ln(1 + e), e = exp(-a) <= exp(-2) for a > 2, via inline Cody-Waite exp +
+            // 7-term Taylor ln(1+e) = e*(1 - e/2 + e^2/3 - ... + e^6/7) (truncation < 1e-7 relative)
+            //
+            // The argument is clamped at -127 first: vec_softplus_exp_negative's range reduction
+            // (vec_round_to_nearest_int) is valid only for |x / ln2| < 2^22, and from about x = -8.72e6 on its int32
+            // k wraps (llk-regen U09 verification F1: x in [-1.744e7, -8.72e6] gave garbage, +inf among it).
+            // exp(-127) is already below the smallest normal fp32, so the clamp changes no result: every a > ~87.34
+            // (exp(-a) < 2^-126) takes the FTZ path and returns a residual of exactly 0.
+            //
+            // So the fp32 arm flushes to 0 below about x = -87.34 (beta = 1): softplus(x) ~ exp(x) is a denormal or 0
+            // there and is returned as +0.0 (LLK 1.0's softplus returns 0 there as well).
+            sfpi::vFloat neg_a = sfpi::max(sfpi::setsgn(a, 1), vec_softplus_exp_min_arg);
+            v_if (a > vec_softplus_fp32_boundary)
             {
                 sfpi::vFloat e = vec_softplus_exp_negative<Fp32>(neg_a);
-                residual       = e * (1.0f + e * (-0.5f + e * 0.333333343f));
+                residual       = e * vec_polynomial::eval(e, 1.0f, -0.5f, 0.333333343f, -0.25f, 0.2f, -0.166666672f, 0.142857149f);
             }
             v_endif;
         }
@@ -195,6 +210,19 @@ inline void vec_softplus_row(B beta, BR beta_reciprocal, T threshold, C0 c0, C1 
         {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
+        // NaN in, NaN out (llk-regen U09 TI-7). A -NaN ranks below every value in the SFPU's sign-magnitude order, so
+        // it takes this branch (t <= threshold) and the clamps above (max(t, 0), max(-a, -127)) turn it into 0.
+        // The input is read again from Dest (not yet written): keeping a = |t| live to here does not fit the fp32
+        // body's LRegs ("too few lregs"). |x| of a NaN has bits above +inf's, a plain integer compare since its sign
+        // is clear. The result is |x| itself: the input's payload with the sign cleared (0xffc00000 -> 0x7fc00000, the
+        // +qNaN LLK 1.0 returns). A +NaN never gets here (it ranks above the threshold) and keeps its Dest bits.
+        sfpi::vFloat input     = sfpi::dst_reg[0];
+        sfpi::vFloat magnitude = sfpi::setsgn(input, 0);
+        v_if (sfpi::as<sfpi::vInt>(magnitude) > vec_softplus_inf_bits)
+        {
+            result = magnitude;
+        }
+        v_endif;
         sfpi::dst_reg[0] = result;
     }
     v_endif;

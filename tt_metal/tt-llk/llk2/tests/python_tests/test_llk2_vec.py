@@ -6,7 +6,7 @@ One kernel (llk2_vec_compute_api_test.cpp) picks the activation from a compile-t
 changes per activation. Stimuli domains, goldens and tolerances are the ones test_eltwise_unary_sfpu.py uses.
 
 test_llk2_vec_exp_recip covers vec_exp and vec_recip in their forms (Exact, Fast, Polynomial) and regions (All,
-LeftFaces, LeftFacesEvenColumns)
+LeftFaces, LeftFacesEvenColumns, TopFaces)
 with torch goldens and per-path tolerances in the style of test_sfpu_sdpa.py, and checks which datums each one writes.
 """
 
@@ -67,7 +67,7 @@ class LLK2_VEC(TemplateParameter):
     rows: int
     cols: int
     scale: int = 0x3F800000  # exp's input scale, an FP32 bit pattern
-    region: str = "All"  # llk::VecRegion: All, LeftFaces or LeftFacesEvenColumns
+    region: str = "All"  # llk::VecRegion: All, LeftFaces, LeftFacesEvenColumns or TopFaces
 
     def convert_to_cpp(self) -> str:
         return (
@@ -225,6 +225,7 @@ def _tile_masks():
         "all": torch.ones(TILE_DATUMS, dtype=torch.bool),
         "left": left,  # 1.0's VectorMode::C
         "left_even": left & (col % 2 == 0),  # VecRegion::LeftFacesEvenColumns
+        "top": face < 2,  # faces 0 and 1: tile rows 0..15, VecRegion::TopFaces (1.0's VectorMode::R)
     }
 
 
@@ -241,6 +242,8 @@ SDPA_FUNCTIONS = {
     ),
     "recip": ("Reciprocal", "All", "all", ("Exact", "Fast")),
     "recip_left_faces": ("Reciprocal", "LeftFaces", "left", ("Exact", "Fast")),
+    "exp_top_faces": ("Exp", "TopFaces", "top", ("Exact",)),  # ext.vec_region_top_faces (llk-regen U09)
+    "recip_top_faces": ("Reciprocal", "TopFaces", "top", ("Exact",)),
 }
 
 # (atol, rtol), bf16 out. The fast exp is Schraudolph: up to 3.1% off by construction (modelled), plus the bf16 store
@@ -256,6 +259,8 @@ SDPA_TOLERANCES = {
     ("recip", "Exact"): (1e-12, 1.6e-2),
     ("recip_left_faces", "Fast"): (1e-12, 1.6e-2),
     ("recip_left_faces", "Exact"): (1e-12, 1.6e-2),
+    ("exp_top_faces", "Exact"): (1e-12, 1.6e-2),
+    ("recip_top_faces", "Exact"): (1e-12, 1.6e-2),
 }
 
 
@@ -272,6 +277,8 @@ SDPA_FP32_RTOL = {
     ("recip", "Exact"): 5e-7,
     ("recip_left_faces", "Fast"): 8e-3,
     ("recip_left_faces", "Exact"): 5e-7,
+    ("exp_top_faces", "Exact"): 5e-7,
+    ("recip_top_faces", "Exact"): 5e-7,
 }
 
 
@@ -448,3 +455,66 @@ def run_vec_exp_recip(
     assert passed_test(
         golden, res_tensor, formats.output_format, custom_atol=atol, custom_rtol=rtol
     ), f"Assert against golden failed (atol={atol:g}, rtol={rtol:g})"
+
+
+# ---- relu (llk-regen U09 TI-3): 1.0's relu_tile, bit for bit ----
+
+RELU_SPECIALS_FP32 = [0.0, -0.0, float("inf"), float("-inf"), float("nan"), -float("nan"), 1e-40, -1e-40, 1e-30, -1e-30,
+                      3.0e38, -3.0e38, 1.0, -1.0, 2.5, -2.5]
+
+
+def _relu_golden_bits(x):
+    """relu_tile: lanes below +0.0 (negatives, -0.0, -inf, negative denormals, -NaN) become +0.0; every other
+    datum keeps its bits. Computed on the bit patterns so NaN payloads and denormals are compared exactly."""
+    bits = x.view(torch.int32) if x.dtype == torch.float32 else x.view(torch.int16)
+    return torch.where(bits < 0, torch.zeros_like(x), x)
+
+
+@parametrize(
+    format_and_dest=FORMATS_AND_DEST,
+    thread=list(VEC_THREADS),
+    input_dimensions=[[32, 32], [64, 64]],
+)
+def test_llk2_vec_relu(format_and_dest, thread, input_dimensions):
+    formats, dest_acc = format_and_dest
+    data_format = formats.input_format
+    tiles = input_dimensions[0] * input_dimensions[1] // TILE_DATUMS
+    n = tiles * TILE_DATUMS
+    torch.manual_seed(0)
+    x = torch.empty(n).normal_(0.0, 3.0)
+    if data_format == DataFormat.Float32:
+        # fp32 straight to a 32-bit Dest: the specials (denormals, NaNs) reach the SFPU unchanged.
+        x[: len(RELU_SPECIALS_FP32)] = torch.tensor(RELU_SPECIALS_FP32)
+    src_A = x.to(format_dict[data_format])
+    src_B = torch.zeros_like(src_A)
+    golden = _relu_golden_bits(src_A)
+
+    configuration = TestConfig(
+        cpp_source("llk2_vec_compute_api_test.cpp"),
+        formats,
+        templates=[
+            DEST_SYNC(),
+            LLK2_VEC("Relu", "Exact", VEC_THREADS[thread], input_dimensions[0], input_dimensions[1]),
+        ],
+        runtimes=[],
+        variant_stimuli=StimuliConfig(
+            src_A,
+            formats.input_format,
+            src_B,
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tiles,
+            tile_count_B=tiles,
+            tile_count_res=tiles,
+        ),
+        dest_acc=dest_acc,
+        unpack_to_dest=data_format.is_32_bit() and dest_acc == DestAccumulation.Yes,
+        compile_time_formats=True,
+        include_dirs=include_dirs(),
+    )
+    res = configuration.run().result
+    assert len(res) == len(golden), "Result tensor and golden tensor are not of the same length"
+    res_tensor = torch.tensor(res, dtype=format_dict[formats.output_format])
+    view = torch.int32 if data_format == DataFormat.Float32 else torch.int16
+    diff = res_tensor.view(view) != golden.view(view)
+    assert not diff.any(), f"relu: {int(diff.sum())} datums differ in bits, first at {int(diff.nonzero()[0])}"

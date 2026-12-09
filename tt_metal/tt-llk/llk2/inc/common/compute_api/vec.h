@@ -13,6 +13,7 @@
 // The calls, with their scalars:
 //   vec_silu(acc)                vec_tanh(acc)               vec_gelu(acc)              vec_gelu_tanh(acc)
 //   vec_sigmoid(acc)             vec_hardsigmoid(acc)        vec_relu_max(acc, max)     vec_hardtanh(acc, min, max)
+//   vec_relu(acc)
 //   vec_selu(acc, scale, alpha)  vec_softplus(acc, beta, beta_reciprocal, threshold)
 //   vec_exp(acc)                 vec_recip(acc)
 //   vec_rsqrt(acc)               vec_square(acc)             vec_mul_scalar(acc, s)     vec_add_scalar(acc, s)
@@ -24,7 +25,8 @@
 //   .region       the datums of each tile the function rewrites; the others keep their values.
 //                 All (the default); LeftFaces: faces 0 and 2, tile columns 0..15 (1.0's VectorMode::C), so column
 //                 0, where a reduce leaves its values; LeftFacesEvenColumns: their even columns, half the iterations
-//                 (exp only: 1.0's exp_tile_first_column)
+//                 (exp only: 1.0's exp_tile_first_column); TopFaces: faces 0 and 1, tile rows 0..15 (1.0's
+//                 VectorMode::R), Exact forms only
 //   .clamp_input  true (the default): the result is right for every input. The fast exp has only false: Schraudolph's
 //                 approximation with no input clamping (1.0's InputClamping::None), right for input_scale x in
 //                 [-88, 0.72], so for values with their maximum subtracted; below -88 it returns negative values, so
@@ -46,6 +48,8 @@
 //   vec_recip(y)                     recip_tile(i): 1 / x on every datum; Fast is 1.0's approximate (7-bit) form
 //   vec_recip<vec_modifiers{.region = VecRegion::LeftFaces}>(y)
 //                                    recip_tile(i, VectorMode::C)
+//   vec_exp<vec_modifiers{.region = VecRegion::TopFaces}>(y), vec_recip<vec_modifiers{.region = VecRegion::TopFaces}>(y)
+//                                    exp_tile(i, VectorMode::R), recip_tile(i, VectorMode::R)
 //   vec_rsqrt(y)                     rsqrt_tile(i) (RsqrtMode::Default): the exact form only
 //   vec_square(y)                    square_tile(i)
 //   vec_mul_scalar(y, s)             mul_unary_tile(i, s); vec_add_scalar(y, s): add_unary_tile(i, s). s is the FP32
@@ -107,7 +111,7 @@ inline __attribute__((always_inline)) auto vec(const Tensor<Dst, RD>& acc, Scala
         ok.modifiers,
         "the SFPU functions (the vec_ calls) are driven from the math or the pack thread, in a form the function has (Fast: tanh, gelu, gelu_tanh, "
         "sigmoid, exp, recip; Polynomial: exp on LeftFacesEvenColumns), on a region that form runs on (the fast exp: All only; LeftFacesEvenColumns: "
-        "exp's Exact and Polynomial), with .clamp_input = false for the fast exp and for nothing else, and .input_scale for exp only");
+        "exp's Exact and Polynomial; TopFaces: Exact forms), with .clamp_input = false for the fast exp and for nothing else, and .input_scale for exp only");
     static_assert(ok.runtime, "the SFPU functions (the vec_ calls) take a run-time size as tile rows, or as the tile columns of one tile row");
 
     constexpr const Resolved& r = resolved<vec_op, Dst, Dst, Call>;
@@ -152,6 +156,15 @@ template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
 inline __attribute__((always_inline)) auto vec_relu_max(const Tensor<Dst, RD>& acc, std::uint32_t max)
 {
     return detail::vec<vec_call {VecFunction::ReluMax, Mods}>(acc, max);
+}
+
+/// max(x, 0) as 1.0's relu_tile: only the negative lanes (and -0.0) are written, with +0.0; every other datum keeps
+/// its bits (positive denormals, NaNs), in place; returns acc as the SFPU's. Not vec_relu_max(acc, +inf), which
+/// rewrites every lane (flushing denormals, +NaN -> +inf).
+template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
+inline __attribute__((always_inline)) auto vec_relu(const Tensor<D, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::Relu, Mods}>(acc);
 }
 
 /// sigmoid(x), in place; returns acc as the SFPU's.

@@ -19,7 +19,7 @@
 //
 // Not ported: tiles other than 32x32, Dest formats other than the kernel's (dest_format_for: FP16 and the integers);
 // the fast exp with input clamping and on a region; the Polynomial form of exp on All or LeftFaces, and of any other
-// function; LeftFacesEvenColumns for a function other than exp; TopFaces (ext.vec_region_top_faces) for any function.
+// function; LeftFacesEvenColumns for a function other than exp; TopFaces for a form other than Exact.
 
 #pragma once
 
@@ -54,13 +54,15 @@ constexpr bool vec_has_form(VecFunction f, VecForm form)
 /// Whether the form of function f runs on the region. All and LeftFaces are llk-lib's walk over a tile's faces
 /// (llk_lib/vec.h), the same for every function whose body is one face's iterations: every form but the fast exp,
 /// which walks the whole tile in one call, and exp's Polynomial, whose body is a half face. LeftFacesEvenColumns is
-/// that half-face body: exp's Exact and Polynomial forms have one.
+/// that half-face body: exp's Exact and Polynomial forms have one. TopFaces (faces 0 and 1, LLK 1.0's VectorMode::R)
+/// is the same face walk on the top two faces, for the Exact forms (ext.vec_region_top_faces; the model runs the
+/// exact exp and reciprocal there).
 constexpr bool vec_has_region(VecFunction f, VecForm form, VecRegion region)
 {
     const bool whole_tile_body = f == VecFunction::Exp && form == VecForm::Fast;
     if (region == VecRegion::TopFaces)
     {
-        return false; // not ported yet (ext.vec_region_top_faces)
+        return form == VecForm::Exact;
     }
     if (region == VecRegion::LeftFacesEvenColumns)
     {
