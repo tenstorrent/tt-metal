@@ -42,3 +42,34 @@ input error |Xd-Xc|/|Xc|; total |Yd-Yc|/|Yc|; device's own |Yd-Yf|/|Yc|; given e
   tensors in parallel streams, `dev/bNN.done` markers), probe on f201, start with `ttp detach --remote f201`, Quad note,
   o639 progress, `table1609.py` on blx04 after the results are back.
 - `copyenv1609` (site-packages, then src, to f201) still running at 02:32 EST.
+
+## 02:42 EST 12-09: both jobs run; what the next wake does
+
+Done so far:
+- Probe on f201 passed (rc 0): the model loads (50 blocks, 47 kept after the authors' 6, 21, 22 are dropped), the
+  by-hand halves equal the authors' block call exactly in float32 and in bf16 (max abs diff 0.0).
+- `copy1609.sh small` done at 02:35 EST (drivers, layout, both forward-0 input files, the device's entry and meta).
+- Job `replay1609` on f201 (pid 2017671, started 02:36:55 EST, `run1609.sh` with no argument: fwd32, halves, fwd16,
+  halves, curve). Log `/home/smarton/fasth3-f201/t1609/replay1609.log`, rc file beside it. At 02:41 EST the float32
+  forward had finished 5 of 47 blocks (under a minute a block).
+- Job `copydev1609` on blx04 (`copy1609.sh dev`): the device's tensors of blocks 00, 24, 30, 38 to f201; log and rc
+  in the run folder 6076. If its rc is not 0, run `copy1609.sh dev` again (it skips finished blocks).
+- Ledger entries on f201: #8502 (the task folder) and #8504 (the run). The one note to Quad is sent.
+- `table1609.py` (JSON to markdown, and the bf16 curve into task 1577's table) and `fetch1609.sh` (fetch `out/*.json`
+  from f201, then the tables) are written and compile; the fetch was tried at 02:41 EST (4 progress files came).
+
+Wake check (one line, model-free):
+`/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check --host f201 --mirror /home/smarton/fasth3/tt-metal/tt-project/state/runs/6076 /home/smarton/fasth3-f201/t1609/replay1609`
+
+Exact next step, once it passes:
+1. `tt-project/t1609/fetch1609.sh tt-project/t1577/blocks-table.md`: prints the log's last lines and the rc, fetches
+   the JSON, writes `halves-table.md` and puts the curve section into task 1577's table.
+2. rc not 0: read the log's last 20 lines and its first error line. A missing `dev/bNN.done`: `copy1609.sh dev`, then
+   start `run1609.sh` again with `ttp detach --remote f201 --dir /home/smarton/fasth3-f201/t1609 replay1609b -- ./run1609.sh`
+   (every stage resumes from what is on disk).
+3. Judge the numbers, write `reading.md` (which half and which blocks make error of their own above the bf16 run's,
+   what is not known), run `table1609.py --curve tt-project/t1577/blocks-table.md` again so the reading is in the table.
+4. tp-commit `tt-project/t1609/` and `tt-project/t1577/blocks-table.md`; `tp-commit --check`.
+5. f201 clean-up: remove `site-ref`, `src`, `dev`, `cpu`, `f32` from `/home/smarton/fasth3-f201/t1609`; keep `bf16`
+   (the per-block dump the spec orders) and `out`; close #8504, and bring #8502 to the kept folder.
+6. `ttp obligation receipt o639`, the final result.json with cells block0, block24, block30, block38, bf16-curve.
