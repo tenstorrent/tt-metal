@@ -36,6 +36,7 @@ namespace llk::llk_lib
 
 constexpr float vec_softplus_poly_boundary = 5.0f; ///< BF16: residual polynomial on [0, 5], 0 above
 constexpr float vec_softplus_fp32_boundary = 2.0f; ///< FP32: residual polynomial on [0, 2], exp tail above
+constexpr float vec_softplus_exp_min_arg   = -127.0f; ///< FP32 exp tail: its argument is clamped here (exp underflows to 0 well before)
 
 // FP32 residual polynomial: f(a) = ln(1+exp(-a)) on [0, 2], degree 8 (relative-error minimax by Lawson iteration;
 // max relative error 1.0e-6 in fp32 Horner). llk-regen U09: the previous degree-8 fit on [0, 5] was off by up to
@@ -163,7 +164,16 @@ inline void vec_softplus_row(B beta, BR beta_reciprocal, T threshold, C0 c0, C1 
 
             // Tail: f(a) = ln(1 + e), e = exp(-a) <= exp(-2) for a > 2, via inline Cody-Waite exp +
             // 7-term Taylor ln(1+e) = e*(1 - e/2 + e^2/3 - ... + e^6/7) (truncation < 1e-7 relative)
-            sfpi::vFloat neg_a = sfpi::setsgn(a, 1);
+            //
+            // The argument is clamped at -127 first: vec_softplus_exp_negative's range reduction
+            // (vec_round_to_nearest_int) is valid only for |x / ln2| < 2^22, and from about x = -8.72e6 on its int32
+            // k wraps (llk-regen U09 verification F1: x in [-1.744e7, -8.72e6] gave garbage, +inf among it).
+            // exp(-127) is already below the smallest normal fp32, so the clamp changes no result: every a > ~87.34
+            // (exp(-a) < 2^-126) takes the FTZ path and returns a residual of exactly 0.
+            //
+            // So the fp32 arm flushes to 0 below about x = -87.34 (beta = 1): softplus(x) ~ exp(x) is a denormal or 0
+            // there and is returned as +0.0 (LLK 1.0's softplus returns 0 there as well).
+            sfpi::vFloat neg_a = sfpi::max(sfpi::setsgn(a, 1), vec_softplus_exp_min_arg);
             v_if (a > vec_softplus_fp32_boundary)
             {
                 sfpi::vFloat e = vec_softplus_exp_negative<Fp32>(neg_a);
