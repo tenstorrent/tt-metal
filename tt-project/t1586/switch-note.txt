@@ -1,0 +1,13 @@
+No action asked: this is FastH3's answer, from code only (ltx-rt https://github.com/tenstorrent/tt-metal/commit/632e733c6260, no device job), on whether the first clip after a model switch can be made cheaper on the tree's side (task #1586).
+
+What a weights switch drops in the tree (models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py): release_traces() (line 4076) releases the denoise traces and, with them, the audio vocoder's trace, its tpad masks and CCL buffers; every clip shape is marked not warm; the old transformer's weights leave the device and its AdaLN tables go with it. The program cache is not cleared.
+
+What the first clip then pays that a warm clip does not: (1) its whole denoise runs without a trace, and the trace is captured on the next clip of that shape, so the second clip pays too; (2) the audio decode runs eager once and captures its trace again; (3) the new transformer's AdaLN tables and time embedders are written. The vision tower for the start picture is never dropped by the tree (it is rebuilt only if serving drops it), and the VAE keyframe encoder is reloaded on every job, switch or not.
+
+Can it be cheaper on our side?
+- Denoise traces kept per model: no. A trace holds the device addresses of the weights it was captured with, a model is 62 GB, and the tree has no reload of weights in place. Only the host-side weight cache is kept per model.
+- The audio trace: yes, it does not depend on the transformer and is rebuilt only because release_traces() drops it. The switch could release only the denoise traces (_release_denoise_traces(), line 4083). One thing stands in the way: while any trace is live, the new transformer's AdaLN tables are not allocated and the precompute is turned off (lines 4022-4027), so the change must also give the new model its tables safely (allocate them before the audio trace, or write the new values into the old tables). That is a tree change with a device test, not a switch.
+- Moving the cost off the user's clip: warmup() (line 3450) already builds the audio trace and both image encoders, but it walks every clip shape; there is no short form for one shape after a switch. A switch-time warm of the one shape the next job uses would take the rest (eager denoise, trace capture, AdaLN tables) off the first user clip without making it smaller.
+
+I have no seconds per part: this task ran no device job for the switch. Your queued fix (the switch load building the audio trace and image encoders) and a one-shape warm at switch time together cover what the first clip pays; the audio-trace keep is the only part the tree could remove outright. If you want either tree change, say which and FastH3 will open a task for it.
+[Authored by AI]
