@@ -837,6 +837,41 @@
   team: models
   budget_type: unit
 
+# Kimi-K3.1 prefill image splice: the host tests plus the 1x1 embed + splice, eager and traced, on bh_p150.
+# 2 minutes: the host tests take seconds and each device file runs one test on a (1, 1) mesh. With it the
+# Models bh_p150 tier-1 unit legs use 27 of the 27-minute budget.
+# Stub embeddings only; the encoder service is not started.
+# The paths below are named so that verify-changed-tests reruns this leg when they change.
+- name: Kimi-K3.1 media splice unit tests (1-card)
+  cmd: |
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/media_splice.py
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/media_stub_reader.py
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/transformer.py
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/runtime.py
+    # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3.py
+    # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py
+    # models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_packed.json
+    # models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_media.json
+    # models/demos/deepseek_v3_d_p/reference/kimi_k3_config.py
+    # models/demos/deepseek_v3_d_p/tests/kimi_k3/media_helpers.py
+    # models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_4x4.py
+    # models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_traced.py
+    # models/demos/common/prefill/media/plan.py
+    # models/demos/common/prefill/media/splice.py
+    # models/demos/common/prefill/media/stub_keys.py
+    # models/experimental/kimi_k3_moonvit_v2/service/format.py
+    # models/experimental/kimi_k3_moonvit_v2/service/media.py
+    pytest --timeout 90 models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_host.py models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice.py models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_traced.py::test_traced_splice_1x1_matches_torch
+  model: kimi-k3.1
+  model_family: Kimi
+  skus:
+    bh_p150:
+      timeout: 2
+      tier: 1
+  owner_id: U0C6T5R03FD # Bogdan Burlacu
+  team: models
+  budget_type: unit
+
 # MiniMax-M3 unit tests — random-weight module PCC only (no HF_MODEL / M3_CKPT).
 # test_msa_layer_vs_ref is real-weights and opt-in locally; excluded from CI so Tier-1
 # does not silently skip. Synthetic MSA prefill coverage: test_msa_prefill_vs_ref.

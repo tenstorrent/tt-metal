@@ -14,6 +14,7 @@
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 
 #include <algorithm>
 #include <numeric>
@@ -880,6 +881,11 @@ void for_each_core_runtime_args(
         const bool int_fill = value_dtype == DataType::INT32 || value_dtype == DataType::UINT32;
         compute_scalar_value = pack_scalar_runtime_arg(
             operation_attributes.scalar.value(), int_fill ? value_dtype : DataType::FLOAT32, false);
+        // A 16-bit DST truncates the fill, so round a bf16 value's scalar to nearest even on the host.
+        if (value_dtype == DataType::BFLOAT16) {
+            compute_scalar_value =
+                std::bit_cast<uint32_t>(static_cast<float>(bfloat16(std::bit_cast<float>(compute_scalar_value))));
+        }
     }
     // Scalar operand (no b): goes to the writer (tile path) or reader (row-major path); 0 when b is a tensor.
     // An 8-bit sub packs its scalar as INT32 and reads the 8-bit tensor as a zero-extended byte since the
