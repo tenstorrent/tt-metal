@@ -13,6 +13,9 @@
 
 namespace ckernel::sfpu {
 
+// The Wormhole and Blackhole kernel, unchanged, so that api/compute/hypot.h builds for Quasar. Quasar's binary_ng still
+// lowers HYPOT to the SQUARE chain and never calls hypot_binary_tile, and this copy has not run on Quasar.
+
 // hypot(a, b) = sqrt(a^2 + b^2) without forming a^2 or b^2 at a's and b's own scale. a^2 alone flushes to zero below
 // 2^-63 and overflows from 2^64, although hypot is a normal value over the whole float range up to its own overflow.
 //
@@ -21,26 +24,29 @@ namespace ckernel::sfpu {
 // ulp). r = sqrt(m'^2 + n'^2) is in [2, 4 * sqrt(2)), and r / 2 times 2^(e - 127), again a normal value, scales it
 // back; past the top of the range that multiply saturates to inf.
 sfpi_inline sfpi::vFloat _sfpu_hypot_(sfpi::vFloat a, sfpi::vFloat b) {
-    const auto [n, m] = sfpi::min_max(sfpi::abs(a), sfpi::abs(b));
+    // setsgn rather than abs, which keeps a -NaN's sign and would sort it below every magnitude.
+    const auto [n, m] = sfpi::min_max(sfpi::setsgn(a, 0), sfpi::setsgn(b, 0));
     const sfpi::vInt e = sfpi::exexp(m, sfpi::ExponentMode::Biased);
     const sfpi::vFloat scale = sfpi::setexp(sfpi::vFloat(1.0f), sfpi::vInt(255) - e);
     const sfpi::vFloat ms = m * scale;
     const sfpi::vFloat ns = n * scale;
     const sfpi::vFloat s = ms * ms + ns * ns;
 
-    // sqrt(s) for s in [4, 32), by ckernel_sfpu_sqrt.h's algorithms without their zero, inf and negative cases: an
-    // initial reciprocal root from the bit pattern and one polynomial step, then for an fp32 result a Newton step on
-    // the root for 23 bits.
+    // sqrt(s) for s in [4, 32), the 23-bit algorithm of the Wormhole and Blackhole ckernel_sfpu_sqrt.h without its
+    // zero, inf and negative cases: an initial reciprocal root from the bit pattern, one polynomial step and a final
+    // Newton step on the root. A bfloat16 result needs all 23 bits too: hypot(max bfloat16, 2.1e37) is within 2^-17 of
+    // the midpoint to inf.
     sfpi::vFloat y = sfpi::as<sfpi::vFloat>(sfpi::vConstIntPrgm0 - sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(s) >> 1));
     sfpi::vFloat sy = s * y;
     const sfpi::vFloat c = -y * sy;
     y = y * (sfpi::vConstFloatPrgm1 + c * (sfpi::vConstFloatPrgm2 + c));
     sy = s * y;
-    const sfpi::vFloat r = (1.0f - y * sy) * (0.5f * sy) + sy;
+    const sfpi::vFloat r = (1.0f - y * sy) * sfpi::addexp(sy, -1 /*delta*/) + sy;
 
-    sfpi::vFloat result = sfpi::addexp(r, -1) * sfpi::setexp(sfpi::vFloat(1.0f), e);
+    sfpi::vFloat result = sfpi::addexp(r, -1 /*delta*/) * sfpi::setexp(sfpi::vFloat(1.0f), e);
     // A zero or flushed m makes both operands zero. An inf or NaN m: hypot(±inf, x) is inf even for a NaN x, and a
-    // NaN otherwise gives NaN; SFPSWAP orders the magnitudes as integers, so a NaN is the larger one.
+    // NaN otherwise gives NaN; with both signs clear SFPSWAP orders the magnitudes as integers, so a NaN is the larger
+    // one.
     v_if(e == 0) { result = 0.0f; }
     v_elseif(e == 255) {
         result = m;
@@ -62,7 +68,7 @@ inline void calculate_sfpu_hypot(
         const sfpi::vFloat b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
         sfpi::vFloat result = _sfpu_hypot_(a, b);
         if constexpr (!is_fp32_dest_acc_en) {
-            // SFPSTORE truncates to bfloat16; round to nearest even instead.
+            // SFPSTORE truncates to bfloat16; round to nearest instead, ties away from zero.
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
@@ -70,7 +76,7 @@ inline void calculate_sfpu_hypot(
     }
 }
 
-// The 23-bit sqrt's constants, as sqrt_init loads them.
+// The 23-bit sqrt's constants, as the Wormhole and Blackhole sqrt_init load them.
 inline void calculate_sfpu_hypot_init() {
     sfpi::vConstIntPrgm0 = 0x5f1110a0;
     sfpi::vConstFloatPrgm1 = 2.2825186f;

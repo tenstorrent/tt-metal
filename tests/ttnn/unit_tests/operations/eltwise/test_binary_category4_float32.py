@@ -446,14 +446,34 @@ def test_hypot(device):
 
 
 def test_hypot_special_values(device):
-    """hypot(±inf, x) is +inf even for a NaN x, a NaN otherwise gives NaN, and hypot(0, 0) is 0."""
+    """hypot(±inf, x) is +inf even for a NaN x, a NaN otherwise gives NaN, and hypot(0, 0) is 0. -NaN (0xFFC00000,
+    the x86 default NaN) is included: its sign must not sort it below the other operand's magnitude."""
     inf, nan = float("inf"), float("nan")
-    values = torch.tensor([0.0, -0.0, 1.0, -3.0, FLOAT32_TINY, 3.0e38, inf, -inf, nan])
+    negative_nan = torch.tensor([0xFFC00000 - 2**32], dtype=torch.int32).view(torch.float32)
+    values = torch.cat([torch.tensor([0.0, -0.0, 1.0, -3.0, FLOAT32_TINY, 3.0e38, inf, -inf, nan]), negative_nan])
     input_a, input_b = pairwise_from_values(values)
     golden, _, result = _run_f64(device, ttnn.hypot, torch.hypot, input_a, input_b)
     assert torch.equal(torch.isnan(result), torch.isnan(golden)), "hypot: NaN positions differ"
     kept = ~torch.isnan(golden)
     assert_with_ulp(expected_result=golden[kept], actual_result=result[kept], ulp_threshold=1, allow_nonfinite=True)
+
+
+def test_hypot_full_mantissa(device):
+    """Random float32 operands with full mantissas over the whole exponent range, plus pairs near the overflow
+    boundary and near the smallest normal: within 1 ULP of float64 hypot, inf exactly where it overflows."""
+    generator = torch.Generator().manual_seed(0)
+    shape = (256, 256)
+
+    def operands(low_exponent, high_exponent):
+        exponent = torch.rand(shape, generator=generator, dtype=torch.float64) * (high_exponent - low_exponent)
+        sign = torch.where(torch.rand(shape, generator=generator) < 0.5, -1.0, 1.0).double()
+        return (sign * torch.exp2(exponent + low_exponent)).to(torch.float32)
+
+    for low, high in ((-126.0, 128.0), (126.0, 128.0), (-126.0, -120.0)):
+        input_a, input_b = operands(low, high), operands(low, high)
+        golden, _, result = _run_f64(device, ttnn.hypot, torch.hypot, input_a, input_b)
+        assert torch.equal(torch.isfinite(result), torch.isfinite(golden)), f"hypot [2^{low}, 2^{high}): finiteness"
+        assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1, allow_nonfinite=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
