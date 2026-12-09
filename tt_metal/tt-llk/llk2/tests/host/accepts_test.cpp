@@ -121,6 +121,9 @@ ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::MulScalar, vec_modifiers {}});
 ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::AddScalar, vec_modifiers {.region = VecRegion::LeftFaces}});
 REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::Rsqrt, vec_modifiers {.form = VecForm::Fast}}); // no fast rsqrt
 REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::MulScalar, vec_modifiers {.input_scale = 0x40000000u}});
+// VecFunction::Relu (llk-regen U09 TI-3): one Exact form, every face-walk region
+ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::Relu, vec_modifiers {}});
+REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::Relu, vec_modifiers {.form = VecForm::Fast}});
 // ext.vec_region_top_faces (llk-regen U09): faces 0 and 1 (1.0's VectorMode::R), for the Exact forms only
 ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::Square, vec_modifiers {.region = VecRegion::TopFaces}});
 ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::Exp, vec_modifiers {.region = VecRegion::TopFaces}});

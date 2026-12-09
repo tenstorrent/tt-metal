@@ -74,6 +74,10 @@ inline auto apply(const llk::Tensor<Acc, R>& acc)
     {
         return llk::vec_relu_max<mods>(acc, relu_max_max);
     }
+    else if constexpr (f == VecFunction::Relu)
+    {
+        return llk::vec_relu<mods>(acc);
+    }
     else if constexpr (f == VecFunction::Sigmoid)
     {
         return llk::vec_sigmoid<mods>(acc);

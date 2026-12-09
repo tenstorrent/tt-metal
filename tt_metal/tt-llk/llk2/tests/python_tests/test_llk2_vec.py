@@ -41,6 +41,7 @@ VEC_FUNCTIONS = {
     "gelu": ("Gelu", MathOperation.Gelu),
     "gelu_tanh": ("GeluTanh", MathOperation.GeluTanh),
     "relu_max": ("ReluMax", MathOperation.ReluMax),
+    "relu": ("Relu", MathOperation.Relu),  # llk-regen U09 TI-3
     "sigmoid": ("Sigmoid", MathOperation.Sigmoid),
     "hardsigmoid": ("Hardsigmoid", MathOperation.Hardsigmoid),
     "hardtanh": ("Hardtanh", MathOperation.Hardtanh),
