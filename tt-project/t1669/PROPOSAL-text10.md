@@ -84,7 +84,9 @@ clip: 13.54 s.
 Leave text on the dense weights (the default, MINIMAX_H3_FLASH_FACTORED off), and end the factored weights line
 here. The switch is read once at load and text shares its weights with first + last, which misses a fur line
 (PROPOSAL-firstlast10.md), so a default flip would factor both. The gain is 0.09 to 0.15 s of a 13.9 s clip,
-about 1%, against a gap of 5.9 s to the target. The switch stays in the tree as an option, off.
+about 1%, against a gap of 5.9 s to the target. The switch is not on ltx-rt: its code (the option in
+linear.py, the fold at load, the switch and their tests; 3 commits on ltx-rt 29a433ebbce3, 346 added lines)
+is kept as the local tag `archive/t1669-flash-factored-qkv-ee99b3368114` on the project host, not pushed.
 
 If the user wants it anyway for text alone: the luma lines for text would have to be judged on the six-seed
 means or on scatter between two base renders of other seeds (a rule change, the user's call), the seconds

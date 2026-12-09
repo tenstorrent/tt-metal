@@ -200,3 +200,5 @@ tt-project/t1669/PROPOSAL-firstlast10.md; no a2. Every line holds on the three s
   rule; acked.
 - Next step: `ttp checks` on the head, `tp-commit --check`, write result.json (status done, no_push, the chat
   message with both proposals). No follow-up task: the factored line ends without the user's word.
+- 18:00 EST: PROPOSAL-text10.md said the switch stays in the tree; it is not on ltx-rt (grep of origin/ltx-rt: no
+  MINIMAX_H3_FLASH_FACTORED). Fixed: the code is only on the local tag archive/t1669-flash-factored-qkv-ee99b3368114.
