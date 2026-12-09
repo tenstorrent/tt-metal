@@ -390,6 +390,10 @@ class TtPi07:
             pad = lambda t: torch.cat([t, t[:, :, -1:].expand(-1, -1, P - S, -1)], 2)
             ropes.append([self._shard_rows(pad(cos)), self._shard_rows(pad(sin))])
         out["prefix_rope"] = ropes
+        if self.fused_qk:  # signed-sin tables for the fused q/k norm + RoPE kernel
+            out["prefix_rope_fused"] = [
+                [r[0], self._shard_rows(signed_sin(pad(sin)))] for r, (_, sin) in zip(ropes, h["prefix_rope"])
+            ]
         return out
 
     def prepare_inputs(self, images, tokens, token_mask, state, noise):
@@ -631,6 +635,21 @@ class TtPi07:
             if not fill:
                 k = ttnn.concat([kv_prefix[0], k], dim=2, memory_config=mc)
                 v = ttnn.concat([kv_prefix[1], v], dim=2, memory_config=mc)
+        elif self.sp and self.fused_qk:  # sequence-parallel prefix: same kernel on 160 rows (16 heads x 5 tile rows)
+            q, k, v = fused_qk_norm_rope(
+                qkv,
+                L["q_norm"],
+                L["k_norm"],
+                *rope,
+                n_q=cfg.num_heads,
+                n_kv=cfg.num_kv_heads,
+                head_dim=cfg.head_dim,
+                eps=cfg.eps,
+            )
+            kv = self._gather_kv(k, v)
+            if kv_only:
+                return None, kv
+            k, v = kv
         else:
             q, k, v = ttnn.experimental.nlp_create_qkv_heads(
                 qkv,
@@ -715,7 +734,7 @@ class TtPi07:
 
     def backbone_layer(self, x, i, inp, kv_only=False):
         L, rd = self.lm[i], self.resid_dtype
-        rope = inp["prefix_rope"][self.cfg.is_global(i)]
+        rope = inp["prefix_rope_fused" if self.sp and self.fused_qk else "prefix_rope"][self.cfg.is_global(i)]
         g = self.cfg.is_global(i)
         a, kv = self._attention(self._norm(x, L["in_norm"]), L, rope, inp["prefix_mask"][g], kv_only=kv_only)
         if kv_only:
