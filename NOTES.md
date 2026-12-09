@@ -306,3 +306,21 @@ Checks on 2b2e9aef9905 running (state/runs/6130/checks.out). Next: `ttp push --d
   five comment lines; the rest (magic numbers, two globals, one long function, all in tt-project/t1592) is answered in the
   hand-off. Coordinator update of 04:03 EST: no further note to sulphur; the device check of the landed head is the
   yyz2-d30u08 lane task's, so the follow-up holds only the stream clip.
+
+## Landing route (04:45 EST 12-09, after the 6th compaction)
+
+- Land head: `ttp/t1626-land` e6b750851e27 (base ltx-rt 2b2e9aef9905, 2 code commits, +21 lines). `ttp checks --target
+  origin/ltx-rt`: 4 of 4 passed on it (run 6152 `checks.out`). Independent review: pass, no finding left (`ponytail.json`).
+- `ttp push --detach` from the land worktree was refused: "task #1626's spec does not ask it to land on origin/ltx-rt"
+  (the spec names `ttp push` mid-sentence; the guard reads only a line that starts with it, a `pr_branch:ltx-rt` label
+  or an Update line). `ttp push --land --detach` was refused: "`--land` needs a passed review of this exact commit ...
+  Commit, run `ttp checks` and hand off; the review lands the change". Nothing was pushed.
+- 04:43 EST: `ttp note "missing-entry: task #1626 landing step ..."` sent (it wakes the coordinator). If an update
+  allows the landing in this run: `ttp push --detach` from the worktree that has `ttp/t1626-land`, then the landed
+  note, `bin/fasth3-gap-row` (the stream decode gains about 0.10 s, so the saved seconds are negative; check the row
+  name first), one note to sulphur, `ttp obligation receipt o569`.
+- Else (the harness's own route): `git worktree remove` of `worktrees/t1626-land`, check out `ttp/t1626-land` in
+  `worktrees/t1626` (daemon.py `_external_change`: the worktree's `ttp/t1626-*` branch is the change the review
+  takes), hand off `done` without `no_push`; the review lands e6b750851e27; the post-landing steps go in a follow-up.
+  The notes stay on branch `ttp/t1626-continue-h3-vae-decoder-attention-only-h` (and a copy of NOTES.md in
+  `/home/smarton/fasth3/data/t1626/NOTES.md`).
