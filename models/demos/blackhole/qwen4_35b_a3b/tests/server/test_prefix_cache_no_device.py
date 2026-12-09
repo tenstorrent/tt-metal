@@ -291,6 +291,55 @@ def test_evicting_a_node_drops_its_record_and_the_lookup_falls_back_to_the_next_
     c.check()
 
 
+def test_an_adopted_node_keeps_the_record_the_adopting_lane_did_not_snapshot():
+    """B-2 adoption moves a node onto the committing lane's page; the node's record link must survive when that lane does not snapshot the position itself (AUDIT_P3H 7.3 survivor B6: a prompt above the
+    ladder threshold snapshots every k-th grid point only, so the link is not re-made by ``RecordArena.bind`` in the same commit).
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.record_arena import record_positions
+
+    c, store = make(
+        arena=8, ladder=((14000, 2),)
+    )  # the shape of the real LADDER above 65,536 tokens, at this file's context
+    prefill(c, store, 0, A)  # n = 12338 <= 14000: a record at every grid point 4096 / 8192 / 12288
+    c.kv.release(0)  # the donor's pages are mapped by no lane: a recompute adopts them
+    L = toks((1, 128), tail=50)  # n = 16434: its first 96 pages are A's; snapshots only at 8192 and 16384
+    assert record_positions(len(L), 0, 4096, c.ladder, False) == [8192, 16384]
+    idx = c.idx[c.kv.where(1)[0]]
+    held = {k: n for k, n in idx.nodes.items() if n.record is not None}
+    assert len(held) == 3, "the donor left three records"
+    old_pages, adopted = {k: n.page for k, n in held.items()}, idx.adopted
+    prefill(
+        c, store, 1, L, start_pos=0
+    )  # cold on another lane (the scheduler's start_pos 0): every node of A is adopted
+    assert idx.adopted > adopted
+    assert any(n.page != old_pages[k] for k, n in held.items()), "adoption must have moved a record-bearing node"
+    for k, n in held.items():
+        assert idx.nodes[k] is n and n.record is not None, "adoption dropped a node's record link"
+    c.check()  # the arena's bound keys == the nodes that carry a record
+
+
+def test_route_info_counts_a_chain_a_live_lane_maps_as_shared_not_as_a_loss_of_evictable_pages():
+    """AUDIT_P3H 7.3 survivor C3: the hit chain's own pages leave the evictable set only if they WERE in it.  A chain a live lane still maps is not evictable already, so the other chain's unreferenced pages all count
+    (subtracting the whole hit chain would under-report availability by the chain's length whenever another lane maps it: a router that sends fewer requests to the pair).
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import pages_needed
+
+    c, store = make(
+        arena=8, pages_per_pair=6 + 130
+    )  # 130 data pages on pair 0: lane 0 maps 65 (chain A), lane 1 maps 65 and keeps 64 held pages (chain B) when it is released
+    A8, B8 = toks((1, 64), tail=50), toks((2, 64), tail=50)
+    prefill(c, store, 0, A8)  # A stays LIVE
+    prefill(c, store, 1, B8)
+    c.kv.release(1)
+    pool = c.kv.pools[0]
+    assert len(pool.free) == 1 and pool.evictable() == 64
+    reserve = (
+        len(A8) + 64 + 3 * PAGE
+    )  # 68 pages: A's resume 8192 shares 64, 4 are fresh against 1 free + B's 64 evictable
+    assert pages_needed(reserve + pk.EXTRA) == 68
+    assert c.route_info(A8, None, reserve)[0] == (8192, True)
+
+
 def test_two_concurrent_cold_prefills_of_one_prefix_keep_one_record_per_key():
     c, st = make()
     keys = page_keys(A, SALT)
