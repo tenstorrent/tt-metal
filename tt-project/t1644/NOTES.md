@@ -201,3 +201,29 @@ Exact next steps:
    count repaints per arm by `RULE-fl10-768x1344-wide.txt`, send `ROWS fl10-768x1344-wide:`, add part F to TABLE.txt.
 3. Close-out: ledger 8643 is Quad's box now: no ssh of ours there until the hand-back (leave the entry open,
    say so); ledger 8699 after the chain; delete `/tmp/t1644-flash.py`; `tp-commit --check`; result.json.
+
+## Run 6286, 09:52 EST 12-09: state after the 7th compaction
+
+- Three-seed work: done and reported (TABLE.txt section 2, ROWS note sent 09:45 EST, o569 progress recorded).
+- Nine-seed look (update of 08:20 EST), moved to yyz2-d30u08 (update of 09:43 EST; yyz2-c21u08 is Quad's until its hand-back):
+  - wide1644d (default step `test`) never started: it waited at blx04's occupancy gate. Stopped by name
+    (`ttp detach --stop wide1644d`); it had started nothing.
+  - wide1644e (09:47 EST): render + fetch only (`WIDE1644_QUICK=0`), `ttp detach --step none --idle-ok ... wide1644e -- ...`
+    (options go BEFORE the job name). Got the lane hold about 09:47 EST: ON arm seeds 45-50 ended 09:50 EST after 173 s, rc 0;
+    OFF arm started 09:50 EST in the same hold.
+  - wide1644q (09:49 EST): `wideq1644.sh <wide1644e.rc>`: waits for that rc file, then for blx04's stream gate
+    (`ttp occupancy blx04 --step test`, at most 45 min), then runs the quick read through fasth3-cpu to
+    `/home/smarton/fasth3/data/t1644/post/wide/QUICK.txt` (+ quick.log, sheet-s<seed>.png). Last line `WIDEQ1644 DONE rc=<n>`.
+  - Wait check for the hand-off: `tt-project/t1644/probe1644.sh` (commit 5f47cd432d86).
+- Hand-off writer: `python3 -I /home/smarton/fasth3/data/t1644/tmp/mkresult.py <waiting|done> [wide.json]` writes
+  `tt-project/state/runs/6286/result.json` (all ten cells, the chat message, folders, pid 4033705 line).
+- Next steps, in order:
+  1. wide1644q.rc 0: read `post/wide/QUICK.txt` (small) and the nine sheets (a subagent: per seed and arm, is the background
+     another one than the start?); check rung 77824 on / 82688 off and equal noise sha256 per seed; count repaints per arm by
+     `RULE-fl10-768x1344-wide.txt`; send `ROWS fl10-768x1344-wide:` (per-seed table with the box each seed ran on: 44, 42, 43 on
+     yyz2-c21u08, 45-50 on yyz2-d30u08; the two counts; the verdict; queue nothing); fill part F of TABLE.txt and
+     `TABLE-1644.txt` (tp-commit); undo and close ledger 8699; `ttp obligation receipt o569`; result.json `done`.
+  2. wide1644q.rc 75: blx04's stream gate ran out: run `bash tt-project/t1644/wide1644.sh` (quick read only) when
+     `ttp occupancy blx04 --step test` passes.
+  3. Another rc: quote the first error line and the last 20 lines of wide1644e.log before naming a cause.
+- Ledger: 8643 (yyz2-c21u08) stays open while Quad holds the box; 8699 (yyz2-d30u08) closes after the fetch.
