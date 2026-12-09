@@ -32,27 +32,59 @@ Quad and us), 600 s at most each; builds and copies at nice 19; a chip that does
   (job 343, tree 14036f3c9c2f): latent_sha256 9e4ba95f7a2ecf18..., frames_sha256 0b9816e082610250...,
   noise video 66c38c4a09d8..., audio 71125d391cae.... No blx04 Flash clip on ba296b215de6 itself.
 
-## Results so far (00:36 EST 12-09)
-- Scripts committed (18c33c5e5579): stage1588.sh (blx04 side: small|build), box1588.sh (box side: venv|check|sha),
-  job1588.sh (box side: one device job as a direct run; caller holds `ttp lock yyz2-d30u08`).
-- On the box: DONE-small (tree of the tip, driver, cases, frames, lists, bin/), DONE-venv (torch 2.11.0+cpu).
-- build-f1d42f712847: PARTIAL (252 MB of about 2.8 G; the foreground copy was cut by the tool's 2 min limit). No DONE-build.
-- models/flash/fl2va_bf16/diffusion_pytorch_model-00001-of-00006.safetensors: PARTIAL (about 90 MB from a 30 s rate test).
-- Rate blx04 -> yyz2-d30u08 by rsync over ssh: 3.8 MB/s on one stream. 26 G of Flash = about 2 h, the cache
-  leaves (36 + 47 + 5 G for the proof) many hours. So: weights fetched on the box from public Hugging Face with no
-  token (the route of t1452/setup1452.sh: `hf download MiniMaxAI/MiniMax-H3 ...`, `hf download
-  VideoRebirthAI/hyperflow-h3-flash --include "fl2va_bf16/*"`, own HF_HOME, HF_HUB_DISABLE_IMPLICIT_TOKEN=1) and
-  checked against blx04's sha256 lists with `box1588.sh sha`. Only the build files and the two adapters come from blx04.
-- dit cache leaves: built on the box inside device jobs (the 1467 lane's driver had T1467_BUILD=1; our driver
-  in/drive_flash.py is t1526's: look up its build switch before the first job), or copied if the rate allows.
+## State (00:55 EST 12-09) — replaces the earlier "Results so far" and "Next step"
+Scripts (all committed; last a0d7111efb44), the only box-specific values in them are the box name, the folder
+and the hostname guard, so tasks 1593 (yyz2-c21u08) and 1594 (yyz2-d26u08) copy them and change those three:
+- stage1588.sh (blx04 side) `small | build | tree <commit> | weights | more`
+- box1588.sh (box side, CPU only) `venv | check | fetch flash|base|transformer | sha <list> <folder> <marker> [base|transformer|regex]`
+- job1588.sh (box side) one device job as a direct run, 150..570 s; the caller holds `ttp lock yyz2-d30u08`
+- drive_flash1588.py = t1526's driver + the resumable leaf writer (switch T1588_BUILD=1, from tasks/build.env)
+- chain1588.sh (blx04 side, detached) markers -> import check -> build jobs (label flashon-d30b) -> proof job
+  (label flashon-d30) -> /home/smarton/fasth3/data/t1588/ROWS.txt
+- LIST.txt: what is staged, from where, checked how.
 
-## Next step
-1. Build copy detached: `ttp detach build1588 --idle-ok "copies to yyz2-d30u08" -- tt-project/t1588/stage1588.sh build`;
-   then `ssh yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/bin/box1588.sh check` (IMPORT_OK -> DONE-check).
-2. On the box, detached at nice 19: Flash from Hugging Face -> models/flash, `box1588.sh sha SHA256SUMS.flash models/flash flash`;
-   base parts -> models/minimax-h3, `box1588.sh sha SHA256SUMS.minimax-h3 models/minimax-h3 base '<regex without transformer_ref>'`;
-   adapters by rsync from blx04 -> models/lightx2v-h3-turbo, `box1588.sh sha SHA256SUMS.adapters models/lightx2v-h3-turbo adapters`.
-3. Read-only checks (lock probe, change list, occupancy, `job1588.sh holders`), then the proof job:
-   `ttp lock yyz2-d30u08 -- ssh -o BatchMode=yes yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/bin/job1588.sh flash <tag> 570 flashon-d30 wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44`
-   (exit 7 = stopped on time, send again with a new tag). Compare the record's latent/frames/noise sha256 with the twin's.
-4. READY file in tt-project/t1588/, note `READY: yyz2-d30u08`, result.json (no_push, cells state/set-up/proof-clip/ready).
+What was learned:
+- blx04 -> box by rsync: 3.8 MB/s. Hugging Face -> box: 26 G in under 30 s, 73 G in about 2 min. So weights are
+  fetched on the box from public Hugging Face with no token and checked against blx04's sha256 lists.
+- `hf download` on the box ends a complete download with rc 1 ("click.exceptions.Exit: 0"): its exit code is not
+  the judge, the sha256 check is.
+- A regex with brackets does not survive the ssh command line: `sha` takes the list part by name (base, transformer).
+- chain bug fixed in a0d7111efb44: the env file landed in the plan's place for build jobs.
+- The cache leaves are not copied (88 G at 3.8 MB/s): built on the box inside the <=570 s jobs (exit 7 = stopped on
+  time, the chain sends the job again, at most 14).
+
+On the box at 00:55 EST: DONE-small DONE-venv DONE-flash (SHA_OK flash: 9 files equal blx04's list) DONE-build
+(2.8 G, 10,984 files); models/minimax-h3 73 G fetched, its sha check runs in detached `weights1588c`
+(then the base transformer 62 G from Hugging Face and the two adapters 4 G from blx04, about 18 min).
+Ledger entry 8450 covers the folder until 2026-12-15.
+
+Coordinator updates (they win over the spec):
+- 00:37 EST: READY marker is the file /mnt/raid/smarton/fasth3-d30u08/READY (commit, weights list, exact command
+  line); post `READY: yyz2-d30u08` with the same text. After the proof clip: `WEIGHTS: hyperflow-8step, lightx2v on
+  yyz2-d30u08` once the transformer and adapters are checked; READY does not wait for it. ROWS says whether the
+  bytes match blx04's. No blx04 twin job unless no clip on record serves.
+- 00:47 EST: no CPU reference render on this box; the 1-minute host load beside every seconds row, the row taken
+  again if the load was over 16; scripts stay committed for tasks 1593 and 1594.
+
+Detached jobs of run 6014: `chain1588` (rc file tt-project/state/runs/6014/chain1588.rc, log chain1588.log, per-job
+logs /home/smarton/fasth3/data/t1588/chain/*.log), `weights1588c` (rc file weights1588c.rc).
+Obligation o634: progress recorded 00:47 EST; the chain reports each job (`ttp progress report result --key d30-<tag>`).
+
+## Next step (a wake after the chain ends)
+1. `cat tt-project/state/runs/6014/chain1588.rc; tail -n 5 tt-project/state/runs/6014/chain1588.log`.
+   rc 0: read /home/smarton/fasth3/data/t1588/ROWS.txt. rc 3: markers or import check (tmp/check.out on the box).
+   rc 4 or 5: read the last /home/smarton/fasth3/data/t1588/chain/<tag>.log (first error line + last 20 lines).
+2. ROWS: twin is blx04 job 343 on tree 14036f3c9c2f (two commits before the tip; look once under
+   /home/smarton/fasth3/data/t1526/out/ for a record of ex4s-n243-f6-e-s44 with tree ba296b215de6 and the as-served
+   env). BYTES_EQUAL -> `ttp note "ROWS: ..."`. BYTES_DIFFER -> the picture rows of the Flash rule file
+   (look in tt-project/t1445/) beside the twin's. The proof clip's call_s only with the box's 1-minute load from the
+   job's start line (`load a b c`); over 16: one more proof job. Never beside blx04 seconds.
+3. READY: write the text (commit ba296b215de6, tree + build f1d42f712847, weights and markers, leaves built, proof
+   row, the command line below, exit codes 0/7/75/6, out/<label>/, jobs/<tag>/flash.log, tasks/<file> with KEY=VALUE
+   lines, `T1588_TREE=tree-<12 hex>` after `stage1588.sh tree <commit>`, the box rules) to tt-project/t1588/READY
+   (tp-commit) and scp it to /mnt/raid/smarton/fasth3-d30u08/READY; `ttp note "READY: yyz2-d30u08 ..."`;
+   `ttp obligation receipt o634 "<evidence>"`.
+   Command line: `ttp lock yyz2-d30u08 -- ssh -o BatchMode=yes yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/bin/job1588.sh flash <tag> <150..570> <label> <plan> [<env file under tasks/>]`
+4. `weights1588c.rc` 0 (DONE-transformer DONE-adapters on the box): `ttp note "WEIGHTS: hyperflow-8step, lightx2v on
+   yyz2-d30u08"` (their cache leaves are built on the box by the first jobs that load them, with T1588_BUILD=1).
+5. result.json: `message` with the whole chat answer, no_push "set-up and notes only", cells state/set-up/proof-clip/ready.
