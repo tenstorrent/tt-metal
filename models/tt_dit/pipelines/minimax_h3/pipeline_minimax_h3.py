@@ -2088,6 +2088,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """Whether a request at `rung` on the latent `canvas` (height, width) runs `_balanced_pin_rows`' pins."""
         return True
 
+    def _table_key_request(self, rung: int, request: dict) -> dict | None:
+        """`request` on a canvas `_balanced_pins_at` turns down at `rung`, for warmup to compile that rung's other
+        programs; None for a rung every canvas runs alike."""
+        return None
+
     def _own_ladder_rungs(self) -> tuple[int, ...]:
         """The rungs this model adds to the ladder it is given: its table-floor rungs."""
         return self._table_floor_rungs()
@@ -3574,6 +3579,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 if shrink:
                     shrunk = request
             fitted[rung] = request
+            table = self._table_key_request(rung, request)
+            if table is not None and not self._buckets[rung].warm_table:
+                self._run_forced_fit(rung, prompt, table, shrink=True)
         return fitted
 
     def _warm_denoise_envelope(

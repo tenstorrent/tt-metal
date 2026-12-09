@@ -51,6 +51,9 @@ FLASH_TEXT_RUNG_MIN_TOKENS = {73728: 73386}
 # the same rung: 1536x672 missed flicker on its one pair and 768x1344 was not rendered, so those keep the table.
 FLASH_BALANCED_RUNGS = {("t2va", 4, 8): (77824,)}
 FLASH_BALANCED_CANVAS = (768, 1344)
+# The other served canvas whose 10 s first + last request packs to that rung, where it reads the table: warmup runs the
+# rung on it as well, so its first request finds those programs made.
+FLASH_TABLE_CANVAS = (672, 1536)
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
@@ -275,6 +278,12 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         ratio = self.vae_config.spatial_compression_ratio
         pixels = (canvas[0] * ratio, canvas[1] * ratio)
         return rung // self.sp_factor not in self._balanced_pin_rows() or pixels == FLASH_BALANCED_CANVAS
+
+    def _table_key_request(self, rung: int, request: dict) -> dict | None:
+        if rung // self.sp_factor not in self._balanced_pin_rows():
+            return None
+        height, width = FLASH_TABLE_CANVAS
+        return dict(request, height=height, width=width)
 
     def _own_ladder_rungs(self) -> tuple[int, ...]:
         return self._table_floor_rungs() + _own_rungs(self, FLASH_TEXT_RUNGS)

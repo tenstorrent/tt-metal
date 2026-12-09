@@ -477,6 +477,37 @@ def test_flash_s_balanced_pins_run_at_the_10_s_first_last_rung_on_the_measured_c
     assert (ff1_pin := block._ff1_pins[9728].matmul_config).M_block_size == 8 and ff1_pin.N_block_size == 16
 
 
+def test_warmup_runs_a_balanced_pins_rung_on_the_table_canvas_too(monkeypatch):
+    monkeypatch.setattr(pf, "is_blackhole", lambda: True)
+    monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+    monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
+    pipeline = _built_base_pipeline()
+    pipeline.agmm_mode, pipeline.vae_config = None, SimpleNamespace(spatial_compression_ratio=16)
+    pipeline.bucket_ladder = (73728, 77824, 82688)
+    ran = []
+
+    def run_forced(rung, prompt, request):
+        """What `_denoise` leaves: the bucket warm for the request's pins."""
+        pins = pipeline._balanced_pins_at(rung, (request["height"] // 16, request["width"] // 16))
+        state = pipeline._buckets.setdefault(rung, pm._BucketState())
+        state.warm, state.warm_table = state.warm or pins, state.warm_table or not pins
+        ran.append((rung, request["width"], request["height"]))
+
+    monkeypatch.setattr(pipeline, "_run_forced", run_forced)
+    monkeypatch.setattr(pm, "_is_host_rank", lambda: False)
+    request = dict(num_frames=124, height=768, width=1344)
+    # Every model but Flash walks the ladder once. Flash runs its pinned rung a second time, at 1536x672: the gate
+    # turns that canvas down, so its first request would compile the table's programs there.
+    for cls, table in ((MiniMaxH3Pipeline, []), (MiniMaxH3FlashPipeline, [(77824, 1536, 672)])):
+        pipeline.__class__, pipeline._buckets = cls, {}
+        ran.clear()
+        for _ in range(2):  # the second warmup finds every program made
+            pipeline._warm_denoise_buckets("prompt", request, {})
+        assert ran == [(82688, 1344, 768), (77824, 1344, 768), *table, (73728, 1344, 768)]
+    monkeypatch.setenv("MINIMAX_H3_AGMM_MODE", "accurate")
+    assert pipeline._table_key_request(77824, request) is None, "the off value leaves the rung one key"
+
+
 @pytest.mark.parametrize(
     ("cls", "task", "mesh", "blackhole", "flag", "rungs"),
     [
