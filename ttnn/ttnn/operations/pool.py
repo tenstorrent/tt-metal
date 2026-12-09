@@ -25,6 +25,13 @@ def golden_maxpool2d(
     import torch
     from tests.sweep_framework.sweep_utils.pool2d_common import prepare_torch_pool_input, pool_output_to_flat_nhwc
 
+    explicit_padding = isinstance(padding, (list, tuple)) and len(padding) == 4
+    if explicit_padding:
+        pad_t, pad_b, pad_l, pad_r = padding
+        if (pad_t, pad_l) == (pad_b, pad_r) and all(p <= k // 2 for p, k in zip((pad_t, pad_l), kernel_size)):
+            padding = (pad_t, pad_l)
+            explicit_padding = False
+
     input_nchw, torch_padding = prepare_torch_pool_input(
         input_tensor, batch_size, input_h, input_w, channels, padding, pad_fill_value=float("-inf")
     )
@@ -40,19 +47,25 @@ def golden_maxpool2d(
     )
 
     output_tensor = golden_to_output_dtype(pool_output_to_flat_nhwc(output_tensor), dtype)
-    indices = pool_output_to_flat_nhwc(indices)
-
-    if isinstance(padding, (list, tuple)) and len(padding) == 4:
-        # The 4-element padding was applied with F.pad, so torch returned flat indices into the padded
-        # (H + pad_t + pad_b) x (W + pad_l + pad_r) grid. Convert them to flat indices into the unpadded H x W input,
-        # which is what torch.nn.functional.max_pool2d returns for a 2-element padding and what the device returns.
-        pad_t, _, pad_l, pad_r = padding
-        padded_w = input_w + pad_l + pad_r
-        indices = (indices // padded_w - pad_t) * input_w + (indices % padded_w - pad_l)
-
     if return_indices:
-        return output_tensor, indices
-
+        if explicit_padding:
+            padded_w = input_w + pad_l + pad_r
+            row = indices // padded_w - pad_t
+            col = indices % padded_w - pad_l
+            valid = (row >= 0) & (row < input_h) & (col >= 0) & (col < input_w)
+            # A padded cell can win a tie with real -inf. Choose the first sampled input cell in
+            # that window, accounting for dilation so the fallback is an actual candidate.
+            out_h, out_w = indices.shape[-2:]
+            row_start = torch.arange(out_h, device=indices.device)[:, None] * stride[0] - pad_t
+            col_start = torch.arange(out_w, device=indices.device) * stride[1] - pad_l
+            row_step = ((-row_start + dilation[0] - 1) // dilation[0]).clamp_min(0)
+            col_step = ((-col_start + dilation[1] - 1) // dilation[1]).clamp_min(0)
+            first_row = row_start + row_step * dilation[0]
+            first_col = col_start + col_step * dilation[1]
+            has_sample = (row_step < kernel_size[0]) & (col_step < kernel_size[1])
+            has_sample = has_sample & (first_row < input_h) & (first_col < input_w)
+            indices = torch.where(~valid & has_sample, first_row * input_w + first_col, row * input_w + col)
+        return output_tensor, pool_output_to_flat_nhwc(indices)
     return output_tensor
 
 
