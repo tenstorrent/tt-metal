@@ -16,8 +16,9 @@
 - name: ttnn ops fast unit tests (ccl, DRAM prefetcher)
   cmd: |
     pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/box/all_post_commit
+    bash tests/pipeline_reorg/run_deepseek_v3_b1_ccl_tests.sh
     # Disabled due to issue https://github.com/tenstorrent/tt-metal/issues/41040
-    # pytest tests/ttnn/unit_tests/operations/transformers/test_prefetcher_BH.py
+    # pytest tests/ttnn/integration_tests/prefetcher/test_prefetcher_BH.py
     # GDN decode on a 1x2 mesh: every device runs its own batch rows.
     pytest tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gdn_mesh.py
   skus:
