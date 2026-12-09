@@ -127,7 +127,7 @@ class TtPi07:
         # PI07_EX_MM_FIDELITY: the expert's 64-row matmuls (weights, QK^T, PV). LoFi: denoise step 8.96 -> 8.80 ms,
         # velocity PCC 0.9961 -> 0.9956 (these matmuls are per-core compute-bound, not DRAM-bound)
         self.ex_mm_cfg = _matmul_cfg(getattr(ttnn.MathFidelity, os.environ.get("PI07_EX_MM_FIDELITY", "LoFi")), True)
-        self.norm_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi4, True)
+        self.norm_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi2, True)
         self.norm_ex_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi2, True)
         self.sdpa_cfg = _matmul_cfg(getattr(ttnn.MathFidelity, os.environ.get("PI07_SDPA_FIDELITY", "HiFi4")), True)
         # PI07_MLP_FIDELITY: backbone gate/up matmuls (compute-bound at 160 rows); down keeps PI07_MM_FIDELITY
