@@ -203,6 +203,7 @@ target_include_directories(
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/src/device
+        ${PROJECT_SOURCE_DIR}/tt_metal/hw/inc # hostdev/fabric_msgs.h: the routing table the pinned input holds
 )
 target_link_libraries(
     x280_runtime_host_tests
