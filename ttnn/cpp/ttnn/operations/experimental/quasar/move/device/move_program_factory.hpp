@@ -20,7 +20,8 @@ struct MoveProgramFactory {
     static constexpr uint32_t num_staging_entries = 2;  // double-buffered, like the legacy copy program's input CB
 
     // Size of one staging DFB entry: a page, aligned to the stricter of the L1, src and dst alignments.
-    static uint32_t staging_entry_size(uint32_t page_size, uint32_t input_alignment, uint32_t output_alignment);
+    static uint32_t staging_entry_size(
+        uint32_t page_size, uint32_t l1_alignment, uint32_t input_alignment, uint32_t output_alignment);
 
     // If an L1 interleaved input sits where this program's staging DFB would go, returns the staging range
     // [start, end). ttnn.move frees the input before building the program, so the DFB allocator cannot see it; call
