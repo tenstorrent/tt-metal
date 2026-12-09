@@ -345,7 +345,8 @@ def build_stream(
                     runtime_args=cp_rt[own],
                     defines=prof_defs
                     + [("STREAM_MM", str(sc.matmul))]
-                    + ([("STREAM_OVERLAP", "1")] if sc.overlap else []),
+                    + ([("STREAM_OVERLAP", "1")] if sc.overlap else [])
+                    + ([("STREAM_XSTAMP", "1")] if os.environ.get("WS_XSTAMP") == "1" else []),
                     config=ccfg,
                 )
             )
@@ -415,6 +416,15 @@ def build_stream(
     io = [x_t, idx_t, counts_t, ws_t, tab_t, wring, warr, cred, freew, hring, hflags, hcolf, hcred, xring, xflags]
     io += [xcred, land, lflags, lcred, pring, scr, counts_l1, idx_l1, table_l1, st, out_t, hcons, ysh, dest_t]
     return mpd, io, st
+
+
+def stream_expert_starts(st, ci):
+    """WS_XSTAMP: on chip ci, [cores, 256] the cycles from the chip's earliest compute start to the time each core's n-th
+    expert's gate/up weights were in (stamp word 256 + n; cores in group order, 25 a group)."""
+    s = ttnn.to_torch(ttnn.get_device_tensors(st)[ci]).to(torch.int64) & 0xFFFFFFFF
+    s = s.reshape(-1, 8 * s.shape[-1])
+    rel = lambda v: ((v - int(s[0, 0]) + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
+    return rel(s[:, 256:512]) - int(rel(s[:, 0]).min())
 
 
 def stream_span_us(st, ci, clk):
