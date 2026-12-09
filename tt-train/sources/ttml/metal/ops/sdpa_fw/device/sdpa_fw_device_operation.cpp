@@ -13,6 +13,16 @@
 
 namespace ttml::metal::ops::sdpa_fw::device {
 
+namespace {
+
+// High-precision mode writes the output in FP32 for the backward's u = rowsum(dO * O), except with a gate (see
+// fp32_output in sdpa_fw_config.hpp).
+bool fp32_output(const operation_attributes_t& args) {
+    return args.high_precision && !args.has_gate;
+}
+
+}  // namespace
+
 void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& query = tensor_args.query;
@@ -159,7 +169,7 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
             preallocated_output.value(),
             "Preallocated Output",
             tt::tt_metal::Layout::TILE,
-            tt::tt_metal::DataType::BFLOAT16);
+            fp32_output(args) ? tt::tt_metal::DataType::FLOAT32 : tt::tt_metal::DataType::BFLOAT16);
 
         const auto output_shape = preallocated_output->padded_shape();
         // Output shape (B, H, S, vE) - heads NOT fused, inner dim matches V
@@ -212,7 +222,7 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
     // by the program factory on a cache miss (this validator also runs on cache hits).
     check_chunks(
         args.program_config,
-        shape_of(query, key, value, args.mask_type, args.has_gate, args.return_intermediates),
+        shape_of(query, key, value, args.mask_type, args.has_gate, args.return_intermediates, args.high_precision),
         available_l1_bytes(*query.device()));
 }
 
@@ -230,7 +240,9 @@ spec_return_value_t SDPAForwardDeviceOperation::compute_output_specs(
         output_specs.emplace_back(
             shape,
             tt::tt_metal::TensorLayout(
-                tensor_args.query.dtype(), tt::tt_metal::Layout::TILE, tensor_args.query.memory_config()));
+                fp32_output(args) ? tt::tt_metal::DataType::FLOAT32 : tensor_args.query.dtype(),
+                tt::tt_metal::Layout::TILE,
+                tensor_args.query.memory_config()));
     }
 
     if (args.return_intermediates) {
@@ -289,7 +301,8 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
     const ttml::metal::SDPAForwardProgramConfig& program_config,
     const std::optional<ttnn::Tensor>& preallocated_intermediate,
     const std::optional<ttnn::Tensor>& preallocated_output,
-    const std::optional<ttnn::Tensor>& gate) {
+    const std::optional<ttnn::Tensor>& gate,
+    const bool high_precision) {
     using OperationType = ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
@@ -297,7 +310,8 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
         .mask_type = mask_type,
         .dropout_probability = dropout_probability,
         .has_gate = gate.has_value(),
-        .program_config = program_config};
+        .program_config = program_config,
+        .high_precision = high_precision};
     auto tensor_args = OperationType::tensor_args_t{
         .query = query_tensor,
         .key = key_tensor,

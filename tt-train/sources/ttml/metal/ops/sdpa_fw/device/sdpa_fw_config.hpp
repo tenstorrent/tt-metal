@@ -28,6 +28,7 @@ struct SDPAForwardShape {
     AttentionMaskType mask_type;
     bool has_gate;
     bool return_intermediates;
+    bool high_precision{false};  // see SDPAForwardParams::high_precision
 };
 
 // The shape as the kernels see it (padded dims). The L1 the circular buffers may use on a core is
@@ -38,7 +39,14 @@ SDPAForwardShape shape_of(
     const ttnn::Tensor& value,
     AttentionMaskType mask_type,
     bool has_gate,
-    bool return_intermediates);
+    bool return_intermediates,
+    bool high_precision = false);
+
+// High-precision mode writes the output in FP32 for the backward's u = rowsum(dO * O), except with a gate: the gated
+// backward reuses the output's buffer for grad_gate, so it stays in the query's dtype.
+inline bool fp32_output(const SDPAForwardShape& shape) {
+    return shape.high_precision && !shape.has_gate;
+}
 
 // Reader runtime args: the buffer addresses first, then the work list.
 constexpr uint32_t kReaderArgQuery = 0U;
@@ -81,7 +89,11 @@ constexpr auto kGateCbIndex = tt::CBIndex::c_16;
 // Default-mode copy of the running sums for their row reduce: the sum CBs are UnpackToDestFp32, which the row-reduce
 // matmul cannot read.
 constexpr auto kSumReduceCbIndex = tt::CBIndex::c_17;
-constexpr uint32_t kNumSDPAForwardCbs = 18U;
+// High-precision mode only: a second FP32 copy of one step's masked scores, UnpackToDestFp32, which the exp step copies
+// into DST at full FP32 for the score - max subtraction. The score CB itself must stay in the default unpack mode,
+// since the FPU row-max reduce and the P @ V matmul read it.
+constexpr auto kExactScoresCbIndex = tt::CBIndex::c_18;
+constexpr uint32_t kNumSDPAForwardCbs = 19U;
 
 // Circular-buffer depths in tiles; 0 = the CB is not created.
 struct SDPAForwardCbTiles {
@@ -98,6 +110,8 @@ struct SDPAForwardCbTiles {
     uint32_t reduction_scaler;
     uint32_t matmul_reduce;
     uint32_t sum_reduce;
+    uint32_t exact_scores;  // high-precision mode only
+    bool fp32_output;       // the output CB's format: FP32 in high-precision mode without a gate, bf16 otherwise
 };
 
 SDPAForwardCbTiles cb_tiles(const SDPAForwardShape& shape, const SDPAForwardChunks& chunks);

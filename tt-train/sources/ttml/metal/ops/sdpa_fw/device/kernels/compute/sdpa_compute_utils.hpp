@@ -189,6 +189,73 @@ void init_unary_bcast_col(uint32_t cb_col_vec) {
         cb_col_vec)));
 }
 
+#ifdef SDPA_HIGH_PRECISION
+// The exp step of high-precision mode (large attention scores): P = exp(scale * (score - max)) with score - max on the
+// SFPU in FP32 and the accurate FP32 exp, written over the score block like apply_exp_inplace_and_find_exp_sum, with
+// the row sums built the same way. The scores come from their FP32 copy cb_exact_scores (UnpackToDestFp32, so they
+// reach DST exactly) and the row max is column-broadcast into the pass's last DST slot, so a pass holds up to
+// pass_tiles - 1 score tiles of one row. The default path's FPU subtract reads the scores at TF32, which for raw scores
+// of magnitude ~3e4 is off by up to ~16 before the scale; the backward recomputes P = exp(scale * score - lse) from
+// FP32 scores with the accurate exp, so the forward's P (and through O, u = rowsum(dO * O)) must match it or the row
+// sums of dS = P (dP - u) stop being zero and dominate dQ.
+template <uint32_t scaler_fp32, uint32_t rows, uint32_t Sk_chunk_t, uint32_t pass_tiles>
+void apply_exact_exp_inplace_and_find_exp_sum(
+    uint32_t cb_attention_weights, uint32_t cb_exact_scores, uint32_t cb_cur_max, uint32_t cb_cur_exp_sum) {
+    static_assert(pass_tiles >= 2U, "a pass needs a score slot and the broadcast max");
+    constexpr uint32_t per_pass = pass_tiles - 1U;
+    constexpr uint32_t max_reg = per_pass;
+
+    cb_wait_front(cb_exact_scores, rows * Sk_chunk_t);
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c0 = 0; c0 < Sk_chunk_t; c0 += per_pass) {
+            const uint32_t n = (Sk_chunk_t - c0 < per_pass) ? (Sk_chunk_t - c0) : per_pass;
+            tile_regs_acquire();
+            reconfig_data_format(cb_exact_scores, cb_exact_scores);
+            copy_init(cb_exact_scores);
+            for (uint32_t i = 0; i < n; ++i) {
+                copy_tile(cb_exact_scores, /* tile_idx */ r * Sk_chunk_t + c0 + i, i);
+            }
+            init_unary_bcast_col(cb_cur_max);
+            unary_bcast<BroadcastType::COL>(cb_cur_max, /* tile_idx */ r, max_reg);
+            sub_binary_tile_init();
+            for (uint32_t i = 0; i < n; ++i) {
+                sub_binary_tile(i, max_reg, i);
+            }
+            binop_with_scalar_tile_init();
+            for (uint32_t i = 0; i < n; ++i) {
+                mul_unary_tile(i, scaler_fp32);
+            }
+            exp_tile_init</* approx */ false>();
+            for (uint32_t i = 0; i < n; ++i) {
+                exp_tile</* approx */ false>(i);
+            }
+            tile_regs_commit();
+
+            tile_regs_wait();
+            pack_to(cb_attention_weights);
+            for (uint32_t i = 0; i < n; ++i) {
+                pack_tile</* out_of_order */ true>(i, cb_attention_weights, /* offset */ r * Sk_chunk_t + c0 + i);
+            }
+            // row sum: the row's first tile overwrites its slot, the rest add onto it
+            pack_to(cb_cur_exp_sum);
+            bool accumulate = false;
+            for (uint32_t i = 0; i < n; ++i) {
+                const bool first_of_row = (c0 + i == 0U);
+                if (first_of_row == accumulate) {
+                    accumulate = !first_of_row;
+                    pack_reconfig_l1_acc(accumulate);
+                }
+                pack_tile</* out_of_order */ true>(i, cb_cur_exp_sum, /* offset */ r);
+            }
+            if (accumulate) {
+                pack_reconfig_l1_acc(false);
+            }
+            tile_regs_release();
+        }
+    }
+}
+#endif
+
 // O_cur = P @ V (+ O_prev * alpha) for the whole item. P is rows x Sk_chunk_t tiles (row-major), V is
 // Sk_chunk_t x Wt tiles (row-major, as read from DRAM). P @ V goes first, one block_h x block_w rectangle of
 // output tiles per DST pass (the whole DST), packed to cb_cur_mm_out. With `rescale`, O_prev * alpha is then

@@ -21,6 +21,10 @@ std::vector<std::optional<ttnn::Tensor>> sdpa_fw(
     // Gate tensor for gated attention mechanism (optional). It contains pre-sigmoid values.
     // out = sdpa(Q, K, V) * sigmoid(gate); gate shape (B, Hq, S, Dv)
     const std::optional<ttnn::Tensor>& gate = std::nullopt,
-    const SDPAForwardProgramConfig& program_config = {});
+    const SDPAForwardProgramConfig& program_config = {},
+    // High-precision mode for very large attention scores (raw scores ~1e4, as in a peaked softmax): score - max in
+    // FP32 on the SFPU and the accurate exp, and, without a gate, the output in FP32 for the backward's
+    // u = rowsum(dO * O). Costs step time and L1; see the description of the PR that added it.
+    const bool high_precision = false);
 
 }  // namespace ttml::metal
