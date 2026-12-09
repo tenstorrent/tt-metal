@@ -11,8 +11,10 @@ the device code reads at construction.
 It does not subclass ``GLM53Adapter``: that class's defaults name GLM's checkpoint, weight cache, golden
 trace, PCC bars and checkpoint key layout, and every one of them would apply here without an error.
 
-``check_binding`` accepts the 4x4 tray-half stage with SP on axis 0 only and validates its chunk and KV window, its
-layer range against the KV-sharing schedule, and its DRAM footprint against the chips' banks. ``allocate_kv_cache`` is the shared DSA one (one KVPE slot per layer, KV-sharing consumers included).
+``check_binding`` accepts the 4x4 tray-half stage with SP on axis 0 only, and only the layers of one of ``STAGES``:
+the model runs as two 36-layer stages on one Galaxy, [0, 36) and [36, 72). It validates the stage's chunk and KV
+window, the KV-sharing schedule, and its DRAM footprint against the chips' banks. ``allocate_kv_cache`` is the shared
+DSA one (one KVPE slot per layer, KV-sharing consumers included).
 
 Select it with ``PREFILL_MODEL=mistral_large_4``.
 """
@@ -74,8 +76,6 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     # Single expert group with a device gate: the routing all-gather's semaphores go to L1_SMALL.
     routing_use_l1_small_for_semaphores = True
 
-    # A stage that starts on a "shared" indexer layer takes the top-k indices from the stage before it.
-    passes_indexer_indices = True
     # Sparse (DSA) MLA always TP-dedups its KVPE and index caches.
     supports_tp_shard_kv = True
     tp_shard_kv_default = True

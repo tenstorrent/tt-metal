@@ -130,7 +130,6 @@ def test_a_descriptor_places_its_stages_and_each_binds(monkeypatch, mgd, split, 
 
     indexer_types = MistralLarge4Config.indexer_types()
     assert [first for first, _ in split if indexer_types[first] == "shared"] == index_takers
-    assert adapter.passes_indexer_indices
     roles = [
         (kv_sharing.kv_record_crosses(ML4, first), kv_sharing.kv_record_crosses(ML4, first + count))
         for first, count in split

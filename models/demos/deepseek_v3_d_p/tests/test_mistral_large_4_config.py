@@ -184,7 +184,7 @@ def test_adapter_defaults_are_its_own(monkeypatch):
     assert adapter.default_gate_mode == "GPT_DEVICE"
     assert adapter.default_sparse_kv_cache_format is MlaKvCacheFormat.SCALED_FP8
     assert adapter.l1_small_size == 5696 and adapter.routing_use_l1_small_for_semaphores
-    assert adapter.passes_indexer_indices and adapter.supports_tp_shard_kv and adapter.tp_shard_kv_default
+    assert adapter.supports_tp_shard_kv and adapter.tp_shard_kv_default
     # Not taken from GLM-5.3: MTP, packed forwards, the D2D relay, and its accuracy bars.
     assert not (adapter.supports_mtp or adapter.supports_packed_forward or adapter.d2d_relay_default)
     assert adapter.mla_pcc_threshold == PrefillModelAdapter.mla_pcc_threshold
