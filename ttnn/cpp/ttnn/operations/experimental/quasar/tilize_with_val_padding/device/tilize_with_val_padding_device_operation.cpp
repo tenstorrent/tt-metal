@@ -5,9 +5,11 @@
 #include "ttnn/operations/experimental/quasar/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::tt_metal;
 using namespace tt::constants;
@@ -99,6 +101,13 @@ void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
             input_tensor.dtype() == DataType::UINT32 or input_tensor.dtype() == DataType::FLOAT32 or
             input_tensor.dtype() == DataType::UINT16 or input_tensor.dtype() == DataType::FP8_E4M3,
         "Can only tilize bfloat16/float32 or int32/uint32/uint16 or fp8_e4m3 tensors");
+    // Datacopy via unpack/pack cannot convert int<->float or uint16<->{int32,uint32}.
+    TT_FATAL(
+        ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(
+            input_tensor.dtype(), operation_attributes.output_dtype),
+        "tilize_with_val_padding (quasar): datacopy cannot convert {} -> {} (reinterprets bits); use ttnn.typecast.",
+        input_tensor.dtype(),
+        operation_attributes.output_dtype);
     // fp8 tile INPUT unpacks to fp32 in DEST and packs to any float TILE format. Reject non-float outputs:
     // fp8 itself is ROW_MAJOR-only, and integer outputs are meaningless for a float input.
     if (input_tensor.dtype() == DataType::FP8_E4M3) {
@@ -108,6 +117,15 @@ void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
             is_floating_point(out_dt) && out_dt != DataType::FP8_E4M3,
             "FP8_E4M3 input to tilize requires a float TILE output (FLOAT32, BFLOAT16, BFLOAT8_B, or BFLOAT4_B)");
     }
+
+    // An MX output is written by the packer from a Float16_b / Float32 DEST; the pad value is packed in the input's
+    // format before the tilize, so padding never meets the MX block layout. Integer / fp8 inputs have no MX pack path.
+    TT_FATAL(
+        !is_mx(operation_attributes.output_dtype) ||
+            (input_tensor.dtype() == DataType::BFLOAT16 || input_tensor.dtype() == DataType::FLOAT32),
+        "tilize_with_val_padding to MX output dtype {} needs a bfloat16 or float32 row-major input, got {}",
+        operation_attributes.output_dtype,
+        input_tensor.dtype());
 
     if (input_shape.rank() == 1) {
         // Special case: if input tensor is 1D row-major, output tiled tensor will have 1D logical shape
@@ -140,7 +158,8 @@ void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
         TILE_WIDTH,
         TILE_HEIGHT);
 
-    const uint32_t alignment_requirement = hal::get_l1_alignment();
+    const uint32_t alignment_requirement =
+        tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
     if (input_tensor.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED ||
         input_tensor.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED) {
         uint32_t l1_address_increment_size =
@@ -192,7 +211,7 @@ tt::tt_metal::TensorSpec TilizeWithValPaddingDeviceOperation::compute_output_spe
                           // factory, the output has the same shard spec as the input.
         return tt::tt_metal::TensorSpec(
             input_shape,
-            TensorLayout::fromPaddedShape(
+            tt::tt_metal::experimental::tensor_layout_from_padded_shape(
                 operation_attributes.output_dtype,
                 PageConfig(Layout::TILE),
                 mem_config,
@@ -202,7 +221,7 @@ tt::tt_metal::TensorSpec TilizeWithValPaddingDeviceOperation::compute_output_spe
 
     return tt::tt_metal::TensorSpec(
         input_shape,
-        TensorLayout::fromPaddedShape(
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
             operation_attributes.output_dtype,
             PageConfig(Layout::TILE),
             operation_attributes.output_mem_config,
@@ -222,7 +241,6 @@ Tensor tilize_with_val_padding(
     const std::optional<MemoryConfig>& output_mem_config,
     const std::optional<DataType>& output_dtype,
     bool use_multicore,
-    bool enough_space_width,
     bool enough_space_height,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     return ttnn::device_operation::launch<TilizeWithValPaddingDeviceOperation>(
@@ -232,7 +250,6 @@ Tensor tilize_with_val_padding(
             .output_mem_config = output_mem_config.value_or(input_tensor.memory_config()),
             .output_dtype = output_dtype.value_or(input_tensor.dtype()),
             .use_multicore = use_multicore,
-            .enough_space_width = enough_space_width,
             .enough_space_height = enough_space_height,
             .sub_core_grids = sub_core_grids,
         },
