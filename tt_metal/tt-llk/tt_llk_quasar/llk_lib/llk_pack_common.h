@@ -294,19 +294,11 @@ inline void _llk_packer_set_math_semaphore_()
  * @note Call @ref _llk_tile_regs_return_ first if this section is on loan.
  */
 template <std::uint32_t PACK_SEL, DstSync DST, bool EN_32BIT_DEST>
-inline void _llk_pack_dest_semaphore_section_done_()
+inline __attribute__((noinline)) void _llk_pack_dest_semaphore_section_done_()
 {
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::NOTHING, p_stall::PACK); // wait for pack to finish
 
-    // TODO: (RT) Addrmod here is dangerous, can be overwritten by other pack operations
-    //  Need to pick a addrmod, and assert no other math uses it
-    addr_mod_t {
-        .srca = {.incr = 0},
-        .srcb = {.incr = 0},
-        .dest = {.incr = 0},
-    }
-        .set(ADDR_MOD_7);
-
+    // ZEROACC with CLR_ALL or CLR_HALF ignores addr_mod so ADDR_MOD_7 is just a placeholder
     if constexpr (DST == DstSync::SyncFull)
     {
         TTI_ZEROACC(p_zeroacc::CLR_ALL, EN_32BIT_DEST, 0, ADDR_MOD_7, 0);
