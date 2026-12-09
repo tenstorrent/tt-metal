@@ -1,6 +1,6 @@
 #!/bin/bash
 # chain1586.sh
-# Task 1586's split jobs on blx04, one at a time, each 600 s and preemptable, at most 4 in all, on the ltx-rt tip
+# Task 1586's split jobs on blx04, one at a time, each 600 s and preemptable, at most 5 in all, on the ltx-rt tip
 # 632e733c6260 only (coordinator updates 00:13-00:55 EST 12-09). Arms are request keys of drive1586.py (ARMS), each a
 # block: warm-up clip, text or first + last seed 42, the hedgehog ex4 flicker clip (seed 44), then one more seed.
 #   a  splithf1  HyperFlow 8-step text: as served (S), low-res first stage alone (L)
@@ -8,19 +8,22 @@
 #   c  splitlx   LightX2V first + last, HiFi2 load: as served (S), Sol-Attn 1 dense (A), the tip's preset 2 dense (P)
 #   d  splitlf   LightX2V first + last, LoFi ring matmuls at load: LoFi alone (S), LoFi + Sol 1 dense (A, the 12-01
 #                default), LoFi + preset (P)
+#   e  splitlx2  LightX2V first + last, HiFi2 load: as served (S), low-res first stage alone (L). Added by the update
+#                of 01:50 EST 12-09 (the one row no job had); a-d ran 01:10-01:44 EST, so ARMS is e alone, the cap is 5
+#                and a refused submit is tried again every 10 minutes (Flash jobs take FastH3's blx04 turns first).
 # After each job rows1586.sh <label> (when present) writes the rows and posts them. One job per arm, no second one.
 # It ends by writing /home/smarton/fasth3/data/t1586/RESULT.txt, last line `CHAIN1586 DONE`.
 #   ttp detach chain1586 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1586/chain1586.sh
 set -o pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1586; P=/home/smarton/fasth3/tt-metal/tt-project
-N=chain1586; MAXJOBS=4; OPT=-
+N=chain1586; MAXJOBS=5; OPT=-
 SHA_A=48f9f6a47a132eb8f95c11758282dfad0ab946db; SHA_B=632e733c626087492d717b6d6af0542bfe0d98a1
-export FASTH3_BLX04_REASON="the HyperFlow 8-step and LightX2V weights and warm drivers are on blx04 only; exabox takes no FastH3 job tonight and no yyz2 lane is READY; one FastH3 job at a time, in turn after tasks 1577 and 1584."
+export FASTH3_BLX04_REASON="one 600 s job for the LightX2V first + last low-res row the 01:50 EST update names; the warm driver of task 1586 runs on blx04 only and no yyz2 lane is READY; one FastH3 job at a time, after the users queued jobs and after Flash jobs (order o639), a refused submit tried again every 10 minutes."
 hf() {  # <arm letter>: HyperFlow 8-step text block, the start-picture flicker clip second
   echo "whmos-n243-f8-t-s42-arm$1,hmos-n243-f8-t-s42-arm$1,hex4s-n243-f8-a-s44-arm$1,hmos-n243-f8-t-s43-arm$1"; }
 lx() {  # <arm letter>: LightX2V first + last block; the seed 44 clip is the flicker clip
   echo "wlex4s-n243-f4-e-s44-arm$1,lex4s-n243-f4-e-s44-arm$1,lex4s-n243-f4-e-s42-arm$1,lex4s-n243-f4-e-s43-arm$1"; }
-ARMS="a b c d"
+ARMS="e"
 for f in $R/tree-${SHA_A:0:12}/COMMIT $R/tree-${SHA_B:0:12}/COMMIT $R/jit-a.copied $R/jit-b.copied; do
   [ -e $f ] || { echo "chain1586: $f is missing: run prep1586.sh first"; exit 3; }
 done
@@ -35,7 +38,7 @@ echo $$ > $PIDF
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true
 rm -f $R/RESULT.txt
-CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=1000; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=6
+CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=1000; CHAIN_SUBMIT_WAIT=600; CHAIN_PLAN=6
 FAIL=0; WORST=0; nostart=0; STOP=0; FAULTS='fell off the PCIe bus|did NOT come back|did NOT verify healthy|power.cycl'
 # A driver ended from outside (a reboot, a kill) before its last line leaves 75, never a clean 0.
 ENDED=0; trap 'rc=$?; [ $rc = 0 ] && rc=$WORST; [ $rc != 0 ] || [ $ENDED = 1 ] || rc=75; echo $rc > "$M"' EXIT
@@ -64,7 +67,7 @@ submit() {  # the submit script, and a note the moment the broker has the job
     why=$(printf '%s\n' "$out" | grep -v '^$' | tail -3 | tr '\n' ' ' | cut -c1-500)
     if [ "$why" != "$(cat $D/$N.refused 2>/dev/null)" ]; then
       printf '%s' "$why" > $D/$N.refused
-      ttp note "task #1586: submit of the $LABEL job refused or waiting $(now) (rc $rc): $why; the chain retries every 60 s" >> $D/$N.log 2>&1 || true
+      ttp note "task #1586: submit of the $LABEL job refused or waiting $(now) (rc $rc): $why; the chain retries every 10 minutes" >> $D/$N.log 2>&1 || true
     fi
   fi
   return $rc
@@ -77,6 +80,7 @@ arm() {  # <arm letter> <jobs left for the later arms>
   b) SHA=$SHA_B; LABEL=splithf2; PLAN="$(hf A),$(hf B)" ;;
   c) SHA=$SHA_B; LABEL=splitlx; PLAN="$(lx S),$(lx A),$(lx P)" ;;
   d) SHA=$SHA_B; LABEL=splitlf; PLAN="$(lx S),$(lx A),$(lx P)" ;;
+  e) SHA=$SHA_B; LABEL=splitlx2; PLAN="$(lx S),$(lx L)" ;;
   esac
   FAIL=0
   printf 'ID=h3warm-t1586-%s\nTASK=t1586\nCONFIG=h3warm-t1586-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run1586.sh %s %s 570 %s %s\n# blx04 reason: %s\n' \

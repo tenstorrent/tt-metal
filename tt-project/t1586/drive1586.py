@@ -143,6 +143,8 @@ ARMS = {
         "S": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"},
         "A": {"H3_SOL_ATTN": "1", "H3_SOL_DENSE_STEPS_JOB": "1", "MINIMAX_H3_LOWRES_STEPS": "0"},  # 12-01: 1 dense + 3 sparse
         "P": {"H3_SOL_ATTN": "1", "MINIMAX_H3_LOWRES_STEPS": "0"},  # the tip's preset: 2 dense + 2 sparse
+        # low-res first stage alone (update of 01:50 EST 12-09): a frame job runs it only when the request names it
+        "L": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "2", "MINIMAX_H3_LOWRES_SCALE": "2/3"},
     },
 }
 ARM_KEYS = ("H3_SOL_ATTN", "H3_SOL_DENSE_STEPS_JOB", "H3_SOL_DENSE_JOB", "MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE")

@@ -46,6 +46,13 @@ MODELS = {
               ("splitlx", "P", "Sol-Attn preset (2 dense forwards) alone"), ("splitlf", "S", "LoFi ring matmuls alone"),
               ("splitlf", "A", "both on (the 12-01 default: LoFi + Sol-Attn 1 dense)"), ("splitlf", "P", "LoFi + Sol-Attn preset")],
         expect={"S": "dddd", "A": "dsss", "P": "ddss"}),
+    # the update of 01:50 EST 12-09: low-res alone on LightX2V first + last, as served in the same job. Low-res was no
+    # part of the 12-01 LightX2V default, so no "carries" line (gap None) and no second copy of the encode paragraph.
+    "lightx2v-lowres": dict(
+        name="LightX2V first + last", timed="lex4s-n243-f4-e", seeds=[44, 42, 43], flick="lex4s-n243-f4-e-s44",
+        flick_what="the seed 44 clip", then=10.0, now="12.5-12.7", gap=None, why=False,
+        arms=[("splitlx2", "S", "as served"), ("splitlx2", "L", "low-res first stage alone (2 forwards at 2/3)")],
+        expect={"S": "dddd", "L": "LLdd"}),
 }
 FIXED = ("set-up", "forwards", "denoise other", "decode device", "decode joining", "decode other", "other")
 
@@ -232,10 +239,10 @@ def main(label):
     out += [arm_text(m, k, r, ref) for k, r in mine] or ["No clip of this job was kept."]
     if ref and ref["call"]:
         for k, r in mine:
-            if r is not ref and r["call"]:
+            if r is not ref and r["call"] and d["gap"]:
                 out.append("%s carries %.2f s of the %.1f s between sulphur's 12-07 and 12-01 rows (%s s and %.1f s)." % (
                     r["what"].split(" (")[0].capitalize(), ref["call"] - r["call"], d["gap"], d["now"], d["then"]))
-    if ref and ref.get("flick") and ref.get("flick17"):
+    if ref and ref.get("flick") and ref.get("flick17") and d.get("why", True):
         why = ("Why as served reads %.2f on the sign text against 0.13-0.15 for tt-metal main: the encode, not the model. The same frames read "
                "%.2f / %.2f encoded as those records were (lossless frames, x264 veryfast crf 17) and %.2f / %.2f in the tree's default export "
                "(x264 ultrafast crf 20, tonight's clips); same scene and seed, same decoder default (HiFi2 attention, no decoder fidelity "

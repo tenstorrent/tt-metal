@@ -209,7 +209,7 @@ sulphur's 12-07 rows (20.0 s; 12.5-12.7 s) by over 0.5 s.
   stage split, the gap line), write result.json `done` with the message, cells, `no_push`. If job d has not run by
   02:15 EST: stop the chain by its pid (`tt-project/t1586/chain1586.pid`), say so, and name the LoFi job as a follow-up.
 
-## State at 02:05 EST 12-09 (final run, hand-off `done`)
+## State at 01:50 EST 12-09 (run 6059, first hand-off written as `done`; the heading first said 02:05 by mistake)
 
 - Job d = blx04 job 375 done at 01:44 EST (`/home/smarton/fasth3/data/t1586/rows-splitlf.txt`, posted 01:44 EST): LightX2V
   first + last with LoFi ring matmuls loaded: LoFi alone `dddd` 10.65 s (flicker 0.62 / 0.59 = 2.58x / 3.28x as served:
@@ -221,3 +221,40 @@ sulphur's 12-07 rows (20.0 s; 12.5-12.7 s) by over 0.5 s.
   receipt was recorded at 01:10 EST (`rows.receipt`).
 - The final chat message is `tt-project/t1586/message-final.md` (the draft with the LoFi rows in). No default changed; the
   fix is task 1591's.
+
+## State at 02:03 EST 12-09 (run 6059, after its 3rd compaction; hand-off `waiting` on job e)
+
+What changed since the section above:
+- Coordinator update of 01:50 EST: blx04's device is left to users' queued jobs until 02:20 EST (FastH3's blx04
+  resource is paused); Flash jobs take FastH3's blx04 turns first after that (order o639, user msg 4406); the one
+  row still wanted is LightX2V first + last, as served and low-res alone; the 8-step's last 2 s is parked.
+- Order o639 (verbatim): "urgent: is sol/sparse attention as good as flash? maybe you should refocus on flash to
+  extract more perf. And you can pass everything without my word!" What it changes here: no further HyperFlow job;
+  one LightX2V job added that yields to Flash jobs (submit retried every 10 minutes); low-res alone lands on the
+  HyperFlow 8-step by the order (task #1591's change, not this task's). This task has no Flash clip from the same
+  noise, so the Sol-against-Flash table is not its to give; its rows say every Sol-Attn arm fails the 1.05x line.
+- Job e prepared and its chain launched at 01:58 EST: label `splitlx2`, tip 632e733c6260, plan = arm S (as served)
+  + arm L (`MINIMAX_H3_LOWRES_STEPS=2`, `MINIMAX_H3_LOWRES_SCALE=2/3`, `H3_SOL_ATTN=0`), 4 clips each (first
+  untimed; seeds 44, 42, 43), TIMEOUT 600, preemptable. Edits: drive1586.py (arm L), chain1586.sh (ARMS="e",
+  MAXJOBS=5, submit retry every 600 s), rows1586.py (model `lightx2v-lowres`, expected patterns S dddd, L LLdd).
+  CPU check `run1586.sh <tip> splitlx2 check "<plan>" -` passed.
+- Detached: `chain1586e`, pid 3713819, log and rc in `tt-project/state/runs/6059/chain1586e.{log,rc}`.
+  retry_when: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6059/chain1586e.rc`
+- Route evidence at 01:58 EST: lanes yyz2-d30u08, yyz2-c21u08, yyz2-d26u08 had no READY file (1-minute loads 7.33,
+  33.29, 13.01) and none has this driver's runner; blx04: box-health "known outage (FastH3's blx04 resource is
+  paused): broker up, device not held". The chain waits in its health loop, then submits one job.
+
+What the result will mean:
+- `/home/smarton/fasth3/data/t1586/rows-splitlx2.txt` (written by rows1586.sh after the job; also posted once as a
+  ROWS note) has one line per arm. Arm L passes when both flicker ratios against the same job's as served are at
+  most 1.05x in the default export. L must show forwards `LLdd` and 3 timed clips; else the row is not a row.
+- Low-res on a first + last job keeps the frames in the prompt on LightX2V (policy.prompt_keyframes: only ErosMax
+  cells are listed text-only), from code.
+
+Exact next step (the later wake):
+1. `python finish1586.py` (in this folder): reads rows-splitlx2.txt, writes `message-final-out.md` and
+   `result-final.json` (status done, the full message). Exit 0 = both written; exit 3 = no row or a row that needs a
+   reader (it says why on stdout).
+2. Copy `result-final.json` to `$TTP_RUN_DIR/result.json` (new run dir), `tp-commit` the two files, hand off.
+3. If the job failed: quote its last 20 log lines and first error line (`ttp devq` log of the id in
+   chain1586.state key e.1), keep the message's "no row" block, hand off done with that said.
