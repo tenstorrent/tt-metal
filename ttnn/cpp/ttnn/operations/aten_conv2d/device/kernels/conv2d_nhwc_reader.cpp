@@ -1435,11 +1435,11 @@ void kernel_main() {
             noc_async_read(master_sem, poll, 4);
             noc_async_read_barrier();
         } while (*poll_word < 2 * nchw_cores);
-        // ys sits YS_OFFSET bytes into the scratch tensor (the host's ADDR_OUT is the scratch base).
+        // ys sits ys_offset bytes into the scratch tensor (the host's ADDR_OUT is the scratch base).
         const auto ys_acc = TensorAccessor(
             ys_args,
             get_common_arg_val<uint32_t>(aten_conv2d::common_arg::ADDR_OUT) +
-                get_common_arg_val<uint32_t>(aten_conv2d::common_arg::YS_OFFSET),
+                get_named_compile_time_arg_val("ys_offset"),
             in_tile_bytes);
         // Per unit (taken from the phase-C counter): its 16 * k output rows' scratch tiles (pixel x channel; rows past
         // H_out a zero tile, pixels past W_out zeroed after the read lands), one push, then its token to compute and

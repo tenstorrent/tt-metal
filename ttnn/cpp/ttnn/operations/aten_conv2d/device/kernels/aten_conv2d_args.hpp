@@ -52,10 +52,11 @@ enum : uint32_t { READER, WRITER, COMPUTE, COUNT };
 // Common runtime args of the reader and the writer (one layout for both, the same values): every buffer address
 // (formerly conv2d_nhwc_common.hpp ADDR_*), then the per-core values the Python gave every core alike.
 //   ADDR_IN     the NHWC input scratch xs (= the scratch tensor's base)
-//   ADDR_OUT    the NHWC output scratch ys: the scratch tensor's base; the kernels add YS_OFFSET to it
-//   YS_OFFSET   byte offset of ys inside the scratch tensor (plan-fixed, a multiple of the bank page stride)
+//   ADDR_OUT    the NHWC output scratch ys: the scratch tensor's base; the kernels add the named compile-time arg
+//               ys_offset (ys's byte offset inside the scratch tensor, plan-fixed) to it
 //   ADDR_BIAS   torch's [O] bias, 0 when absent; ADDR_NCHW_X / ADDR_NCHW_OUT torch's x / output
-//   NUM_CORES   cores of the assignment; MASTER_X / MASTER_Y the grid-barrier core's virtual NoC coordinates
+//   NUM_CORES   cores of the assignment (the first slot past the addresses); MASTER_X / MASTER_Y the grid-barrier
+//               core's virtual NoC coordinates
 namespace common_arg {
 enum : uint32_t {
     ADDR_IN,
@@ -64,7 +65,6 @@ enum : uint32_t {
     ADDR_OUT,
     ADDR_NCHW_X,
     ADDR_NCHW_OUT,
-    YS_OFFSET,
     NUM_CORES,
     MASTER_X,
     MASTER_Y,

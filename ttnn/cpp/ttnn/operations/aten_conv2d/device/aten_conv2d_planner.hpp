@@ -19,6 +19,18 @@
 // every flag that feeds a named compile-time arg). Integers in, integers out; no tensor, no device.
 namespace ttnn::operations::aten_conv2d::planner {
 
+// Knobs of the Python descriptor builder that both the solve (CB layout, cost model, L1 budget) and the program
+// factory / device operation (named compile-time args, token CBs, plan inputs) read: one copy each.
+inline constexpr uint32_t NCHW_IN_PAGES = 32;       // phase A / C input ring, pages (nchw_in_ring)
+inline constexpr uint32_t NCHW_RING_TILES = 32;     // phase A / C output ring, tiles (nchw_out_ring)
+inline constexpr uint32_t NCHW_RM_PAGES = 32;       // phase row-major block, pages (nchw_rm_pages)
+inline constexpr uint32_t NCHW_G_TILES = 8;         // phase A tilize -> transpose, tiles (nchw_g_tiles)
+inline constexpr uint32_t TOKEN_PAGE_BYTES = 16;    // 16-byte token pages (unit indices, go / wl / stage tokens)
+inline constexpr uint32_t WL_TOKEN_PAGES = 32;      // cb_wl_token pages
+inline constexpr uint32_t WINDOW_STAGE_PAGES = 2;   // cb_window_stage pages
+inline constexpr uint32_t SFPU_MAX_Q = 4;           // SFPU matmul: output tiles per DEST pass (sfpu_max_q)
+inline constexpr double L1_BUDGET_FRACTION = 0.85;  // share of the unreserved worker L1 a plan may take
+
 // conv2d_nhwc.ConvGeometry for the NCHW entry (nchw = tiled = true, sharded = false, gather_align = L1 alignment).
 struct ConvGeometry {
     uint32_t N, H, W, C_in, C_out;

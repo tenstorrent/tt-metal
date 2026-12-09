@@ -18,6 +18,7 @@
 #include <tt-metalium/tensor_accessor_args.hpp>
 #include <tt-metalium/work_split.hpp>
 
+#include "aten_conv2d_device_operation.hpp"
 #include "aten_conv2d_planner.hpp"
 #include "kernels/aten_conv2d_args.hpp"
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
@@ -40,59 +41,14 @@ constexpr uint32_t kWindowStagingDepth = 2;          // WINDOW_STAGING_DEPTH
 constexpr uint32_t kStagingTargetBytes = 16 * 1024;  // WINDOW_STAGING_TARGET_BYTES, per staging half
 constexpr uint32_t kStagingMaxRun = 8;               // WINDOW_STAGING_MAX_RUN, pages per bank run
 constexpr uint32_t kBankRunPieceBytes = 8 * 1024;    // BANK_RUN_PIECE_BYTES
-constexpr uint32_t kNchwInPages = 32;                // NCHW_IN_PAGES
-constexpr uint32_t kNchwRingTiles = 32;              // NCHW_RING_TILES
-constexpr uint32_t kNchwRmPages = 32;                // NCHW_RM_PAGES
-constexpr uint32_t kNchwGTiles = 8;                  // NCHW_G_TILES
 constexpr uint32_t kNchwOutGroup = 32;               // NCHW_OUT_GROUP
-constexpr uint32_t kSfpuMaxQ = 4;                    // SFPU_MAX_Q
-constexpr uint32_t kTokenPageBytes = 16;             // one 16 B token page
-constexpr uint32_t kWlTokenPages = 32;               // cb_wl_token pages
-constexpr uint32_t kWindowStagePages = 2;            // cb_window_stage pages
 constexpr uint32_t kSplitTokenPages = 32;            // SPLIT_TOKEN_PAGES
-constexpr double kFactoryL1BudgetFraction = 0.85;    // L1_BUDGET_FRACTION
-
-// The plan inputs of a call: the scalars the solve reads, device values included.
-planner::ConvPlanInputs conv_plan_inputs(const AtenConv2dParams& attrs, const AtenConv2dInputs& t) {
-    auto* device = t.x.device();
-    const auto& shape = t.x.logical_shape();
-    const DataType dtype = t.x.dtype();
-    const CoreCoord grid = device->compute_with_storage_grid_size();
-    const CoreCoord dram = device->dram_grid_size();
-    const uint32_t tile = tt::tt_metal::tile_size(dtype);
-    planner::ConvPlanInputs in{};
-    in.x_shape = {shape[0], shape[1], shape[2], shape[3]};
-    in.out_channels = attrs.out_channels;
-    in.kernel_size = attrs.kernel_size;
-    in.stride = attrs.stride;
-    in.padding = attrs.padding;
-    in.dilation = attrs.dilation;
-    in.groups = attrs.groups;
-    in.dtype = dtype;
-    in.has_bias = t.bias.has_value();
-    in.fp32_sfpu = attrs.fp32_sfpu;
-    in.win_fallback = attrs.win_fallback;
-    in.win_fallback_chunk = attrs.win_fallback_chunk;
-    in.grid_x = static_cast<uint32_t>(grid.x);
-    in.grid_y = static_cast<uint32_t>(grid.y);
-    in.num_banks = static_cast<uint32_t>(dram.x * dram.y);
-    in.budget_bytes =
-        static_cast<uint32_t>(static_cast<double>(hal::get_max_worker_l1_unreserved_size()) * kFactoryL1BudgetFraction);
-    in.l1_alignment = hal::get_l1_alignment();
-    in.t_act = tile;
-    in.t_w = tile;
-    in.t_p = tt::tt_metal::tile_size(DataType::FLOAT32);  // fp32 DEST: float32 partials
-    in.t_out = tile;
-    in.t_in = tile;
-    in.math_fidelity = dtype == DataType::BFLOAT16 ? MathFidelity::HiFi2 : MathFidelity::HiFi4;
-    in.fp32_dest_acc_en = true;
-    return in;
-}
+// The ring and token sizes the solve also reads (NCHW_*, *_TOKEN_*, SFPU_MAX_Q) are planner:: constants.
 
 // The data format of each convolution CB (cb_dtype of the Python builder, NCHW entry).
 tt::DataFormat conv_cb_format(uint32_t id, DataType dtype) {
     switch (id) {
-        case args::cb::MATMUL_PARTIALS: return tt::DataFormat::Float32;
+        case args::cb::MATMUL_PARTIALS:  // fp32 DEST: float32 partials
         case args::cb::PHASE_TOK_C:
         case args::cb::PHASE_TOK_W:
         case args::cb::PHASE_GO: return tt::DataFormat::Float32;
@@ -135,7 +91,8 @@ ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
         hal::get_num_dataflow_buffers());
     TT_FATAL(t.scratch.has_value(), "aten_conv2d: the scratch tensor must be resolved before the program is built");
 
-    const planner::ConvPlanInputs in = conv_plan_inputs(attrs, t);
+    // The same inputs (hence the same memoized plan) as the scratch allocation and validate_on_program_cache_miss.
+    const planner::ConvPlanInputs in = conv_plan_inputs(attrs, t.x, t.bias.has_value());
     const planner::ConvPlan& plan = planner::solve_conv_plan(in);
     const planner::ConvGeometry& g = plan.g;
     auto* device = t.x.device();
@@ -180,17 +137,17 @@ ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
     auto token_cb = [&](bool wanted, uint32_t id, uint32_t pages) {
         if (wanted && plan.cbs[id].num_pages == 0) {
             desc.cbs.push_back(CBDescriptor{
-                .total_size = pages * kTokenPageBytes,
+                .total_size = pages * planner::TOKEN_PAGE_BYTES,
                 .core_ranges = all_cores,
                 .format_descriptors = {CBFormatDescriptor{
                     .buffer_index = static_cast<uint8_t>(id),
                     .data_format = conv_cb_format(id, dtype),
-                    .page_size = kTokenPageBytes}},
+                    .page_size = planner::TOKEN_PAGE_BYTES}},
             });
         }
     };
-    token_cb(plan.weight_wl, args::cb::WL_TOKEN, kWlTokenPages);
-    token_cb(plan.uiw_progressive, args::cb::WINDOW_STAGE, kWindowStagePages);
+    token_cb(plan.weight_wl, args::cb::WL_TOKEN, planner::WL_TOKEN_PAGES);
+    token_cb(plan.uiw_progressive, args::cb::WINDOW_STAGE, planner::WINDOW_STAGE_PAGES);
     token_cb(plan.fill_split, args::cb::SPLIT_TOKEN, kSplitTokenPages);
 
     // ---- named compile-time args (the Python's `common` dict, same names and values) ----
@@ -336,21 +293,23 @@ ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
     add("alias_off_out", plan.alias_off[1]);
     add("alias_off_rm", plan.alias_off[2]);
     add("alias_off_g", plan.alias_off[3]);
-    add("nchw_rm_pages", kNchwRmPages);
-    add("nchw_in_ring", kNchwInPages);
-    add("nchw_out_ring", kNchwRingTiles);
+    add("nchw_rm_pages", planner::NCHW_RM_PAGES);
+    add("nchw_in_ring", planner::NCHW_IN_PAGES);
+    add("nchw_out_ring", planner::NCHW_RING_TILES);
     add("nchw_out_group", kNchwOutGroup);
-    add("nchw_g_tiles", kNchwGTiles);
+    add("nchw_g_tiles", planner::NCHW_G_TILES);
     add("nchw_k_in", plan.nchw_k_in);
     add("nchw_k_out", plan.nchw_k_out);
     add("nchw_scratch_bytes", 0);  // the poll words sit at the start of cb_phase_scratch
+    // ys's byte offset inside the scratch tensor (plan-fixed, so a compile-time arg rather than a runtime arg)
+    add("ys_offset", plan.ys_offset_bytes);
     add("nchw_sem", nchw_sem);
     add("in_ht", tt::div_up(g.H, tile_w));
     add("out_ht", tt::div_up(g.H_out, tile_w));
     add("bias_tiles", tt::div_up(g.C_out, tile_w));
     add("fp32_sfpu", plan.sfpu ? 1 : 0);
     add("sfpu_tap_used", max_lead + g.band_cin);
-    add("sfpu_max_q", kSfpuMaxQ);
+    add("sfpu_max_q", planner::SFPU_MAX_Q);
     // The semaphore ids that follow the multicast's are appended below, once those exist.
 
     // ---- kernels ----
@@ -404,10 +363,9 @@ ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
         list.push_back(scratch);                          // ADDR_IN
         list.push_back(t.weight.buffer());                // ADDR_WEIGHT
         list.push_back(bias);                             // ADDR_BIAS
-        list.push_back(scratch);                          // ADDR_OUT (the kernels add YS_OFFSET)
+        list.push_back(scratch);                          // ADDR_OUT (the kernels add the named CT arg ys_offset)
         list.push_back(t.x.buffer());                     // ADDR_NCHW_X
         list.push_back(output.buffer());                  // ADDR_NCHW_OUT
-        list.push_back(plan.ys_offset_bytes);             // YS_OFFSET
         list.push_back(num_cores);                        // NUM_CORES
         list.push_back(static_cast<uint32_t>(master.x));  // MASTER_X
         list.push_back(static_cast<uint32_t>(master.y));  // MASTER_Y
@@ -521,10 +479,10 @@ void AtenConv2dProgramFactory::override_runtime_arguments(
     const AtenConv2dInputs& t,
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // The key pins every per-core arg, YS_OFFSET, NUM_CORES and the barrier core; a hit rewrites only the buffer
-    // addresses of the reader's and the writer's common args, and only a slot whose address moved.
+    // The key pins every per-core arg, NUM_CORES and the barrier core; a hit rewrites only the buffer addresses (the
+    // slots before NUM_CORES) of the reader's and the writer's common args, and only a slot whose address moved.
     const uint32_t scratch = t.scratch->buffer()->address();
-    const std::array<uint32_t, args::common_arg::YS_OFFSET> addrs{
+    const std::array<uint32_t, args::common_arg::NUM_CORES> addrs{
         scratch,
         t.weight.buffer()->address(),
         t.bias.has_value() ? t.bias->buffer()->address() : 0u,

@@ -57,17 +57,11 @@ constexpr uint32_t NGROUP_MAX_WHOLE_N_BM = 1;
 constexpr uint32_t TFW_WINDOW_DEPTH = 2;
 constexpr uint32_t UIW_ORIGIN = 31;  // untilize_into_window: a partial tile-column spills up to TILE - 1 slots
 constexpr uint32_t NCHW_WHOLE_TILE_MIN_UNITS_PER_CORE = 4;
-constexpr uint32_t NCHW_IN_PAGES = 32;
-constexpr uint32_t NCHW_RING_TILES = 32;
-constexpr uint32_t NCHW_RM_PAGES = 32;
-constexpr uint32_t NCHW_G_TILES = 8;
+// NCHW_IN_PAGES, NCHW_RING_TILES, NCHW_RM_PAGES, NCHW_G_TILES, TOKEN_PAGE_BYTES, WL_TOKEN_PAGES, WINDOW_STAGE_PAGES,
+// SFPU_MAX_Q and L1_BUDGET_FRACTION: aten_conv2d_planner.hpp (the factory reads them too).
 constexpr uint32_t NCHW_POLL_BYTES = 64;
 constexpr uint32_t NCHW_TOKEN_PAGES = 8;
-constexpr uint32_t TOKEN_PAGE_BYTES = 16;  // 16-byte token pages (unit indices, go / wl / stage tokens)
-constexpr uint32_t WL_TOKEN_PAGES = 32;
-constexpr uint32_t WINDOW_STAGE_PAGES = 2;
 constexpr uint32_t NCHW_BIAS_ROW_BYTES = 128;  // one caller bias tile's row 0: faces 0 and 1 at the DRAM congruence
-constexpr double L1_BUDGET_FRACTION = 0.85;
 // The cost model (relative units: one LoFi 32x32x32 tile-matmul).
 constexpr double TILIZE_COST = 2.0;
 constexpr double SPILL_COST = 1.0;
@@ -84,7 +78,6 @@ constexpr double OUT_TAIL_BYTES_PER_UNIT = 2048.0;
 constexpr double CHUNK_FILL_COST = 0.0;
 constexpr uint32_t PLAN_FIDELITY_PHASES = 4;  // the solve prices the matmul at HiFi4 (PLAN_MATH_FIDELITY)
 constexpr uint32_t SFPU_MAC_COST = 256;
-constexpr uint32_t SFPU_MAX_Q = 4;
 constexpr std::array<double, SFPU_MAX_Q + 1> SFPU_Q_COST{0.0, 2.25, 1.31, 1.17, 1.0};
 constexpr uint32_t WP_TARGET_STEPS = 4;
 constexpr uint64_t WP_MIN_CHUNKED_BYTES = 256 * 1024;
