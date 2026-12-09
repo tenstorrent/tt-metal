@@ -88,3 +88,38 @@ not landed are sparse-kernel rows paused by msg 1371 (plan cache <= 0.53 s, memb
 0.08-0.16, even deal 0.10-0.31, K/Q wait 0.37, first stage of each step <= 0.72 blocked on
 L1, skip unused K/V <= 0.10). Dense kernel: no cut on record for Q.K matmul 518, V matmul
 504, softmax 116, max 105 ms a forward.
+
+## Result (run 6189, 2026-12-09 06:00 EST)
+
+Deliverable: /home/smarton/fasth3/private/flash-cuts/FLASH-BEYOND.txt (time tables 1a-1d, ranked rows, the
+author's branch and vendors, floor, low-res verdict, follow-ups, not on record). No device job, render or scoring ran.
+
+Code finding of this run (origin/ltx-rt e6b750851e27): Flash has no AdaLN curve, so the block counts it as not
+pruned (transformer_block_minimax_h3.py:106-107) and resolve_agmm_mode (agmm_config.py:104-114) gives ACCURATE
+pins on Blackhole unless MINIMAX_H3_AGMM_MODE is set. The author's branch defaults to balanced
+(SETTINGS-port-1474.txt:43, BENCH-author.txt:36). No job script on record sets balanced for the port.
+
+Ranked new rows, seconds a 10 s clip (estimates unless marked):
+1. low-rank weights kept factored (densify_lowrank today): 0.3-0.6 likely, 1.1 upper
+2. LoFi attention matmul on chosen forwards: 0.35 a forward (measured basis: all six -2.06 s, task 1491, miss)
+3. balanced matmul pins: 0.2-0.6
+4. outside the forwards (text encoder overlap, decoder blocking, audio beside video, tail): 0.3-0.5, 0.9 upper
+5. fused ff2 matmul + reduce-scatter pin: 0.05-0.3
+6. prologue and epilogue on own rows: 0.1-0.3
+7. softmax without its own max pass: ceiling 0.63, no design
+8. norm fusion: ceiling 0.30
+9. to_out chip-load skew: up to 0.19
+10. bf8 K/V on the ring: up to 0.2
+11. skip clean rows as queries: up to 0.7 on first + last, approximate, not proposed
+12. per-step host items: at most 0.04
+
+Floor at 6 dense forwards: 10 s text 12.9 s likely, 11.3 s best (now 14.15); 10 s first + last 14.2 s likely,
+12.4 s best (now 15.5-15.6). Parshwa's 10 s rows reachable; 8.0 s not (4.4 s short at best).
+
+fasth3-reconcile bucket checks (each flagged, reconciled in section 1d of the file): ff1 230.8 ms a forward
+against 38 saved by LoFi (task 1620); to_qkv 171.1 against 32 (task 1620); attention multiplier passes 690
+against 345 (task 1491).
+
+Follow-ups handed off (result.json): A linear pins (rows 3, 5), B factored low-rank (row 1), C LoFi on chosen
+forwards (row 2), D outside the forwards (row 4), E zones profile + prologue/epilogue (rows 6, 8, 9).
+Next step: none in this task.
