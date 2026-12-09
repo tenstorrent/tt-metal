@@ -72,3 +72,19 @@ See the end of this file (updated at each checkpoint).
 - Next step (the `continue:` follow-up): the quiet-box batch on a READY lane, both models in one chain on one tree:
   text-clip seconds of the five rows at host load 16 or less (seeds 42, 44), the 8-step arms on start-picture seeds 42
   and 43, Flash at 75776 on the head with seed 43 (does the cut repeat), 3-4 jobs of at most 600 s.
+
+## 02:35 EST 12-09: coordinator's 02:27 EST update: luma row in, device batch handed on
+
+- Update (turn 6083.3): one more row from records only (Flash under the authors' code on CPU beside our device clip, luma fit of
+  dark.py), then the missing cells on the first READY lane.
+- Row done, from task 1446's recorded `dark.txt` (`/home/smarton/fasth3/data/t1446/post-yyz2-d30u08-s44/dark.txt`; no rerun, no
+  render): seed 44, 107 frames, 1344x768, 6 forwards, same noise. Authors' code on CPU (float32, yyz2-d30u08 host CPUs, 12-07):
+  mean luma f0/f8/f24/f96 123.9/121.3/120.2/119.3, still pixels bright end -4.2/-4.6/-4.8. Device twin (blx04 job 638, tree
+  4bf18ea1f153): 123.1/121.5/120.2/119.3, bright end -2.6/-3.1/-3.2. Dark end -1.0 to -1.3 in both. The darkening is the model's own.
+- Written into `/home/smarton/fasth3/private/sol-vs-flash/TABLE.txt` (section FLASH'S DARKENING), posted as a ROWS note at 02:33 EST,
+  added to result.json (`message` sentence 3, not-known list, summary, metrics, artifacts).
+- Device batch not started in this run: at 02:30 EST no lane folder had a READY file (checked by ssh on each lane host), locks
+  yyz2-d30u08 (Quad task 15399), yyz2-c21u08 and yyz2-d26u08 (ttproject) all held, blx04 at load 29; the run was at its 8th
+  compaction. It is follow-up 1 of result.json (`continue: quiet-box seconds, 8-step start-picture seeds 42 and 43 ...`), which
+  carries the update's wording.
+- Exact next step for whoever continues: that follow-up; nothing is running detached, nothing else is open here.
