@@ -133,7 +133,7 @@ void bind_unary_clip(nb::module_& mod) {
                 const Tensor&,
                 std::optional<std::variant<float, std::int32_t>>,
                 std::optional<std::variant<float, std::int32_t>>,
-                const std::optional<MemoryConfig>&>(&ttnn::clip),
+                const std::optional<MemoryConfig>&>(&ttnn::clip_with_scalar_bounds),
             nb::arg("input_tensor"),
             nb::arg("min") = nb::none(),
             nb::arg("max") = nb::none(),

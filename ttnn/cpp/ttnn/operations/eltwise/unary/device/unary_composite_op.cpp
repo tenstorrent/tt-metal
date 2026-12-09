@@ -226,7 +226,7 @@ Tensor normalize_hw(const Tensor& y, const std::optional<MemoryConfig>& output_m
 // Function Clip
 // use clip y = min( max( x, min_value), max_value) by broadcast
 // Ref: https://pytorch.org/docs/stable/generated/torch.clamp.html#torch.clamp
-Tensor clip(
+Tensor clip_with_scalar_bounds(
     const Tensor& input_a,
     std::optional<std::variant<float, std::int32_t>> min,
     std::optional<std::variant<float, std::int32_t>> max,
@@ -250,6 +250,14 @@ Tensor clip(
         return std::visit([](auto v) { return static_cast<float>(v); }, *b);
     };
     return clamp(input_a, as_float(min), as_float(max), output_mem_config);
+}
+
+Tensor clip(
+    const Tensor& input_a,
+    std::optional<float> min,
+    std::optional<float> max,
+    const std::optional<MemoryConfig>& output_mem_config) {
+    return clip_with_scalar_bounds(input_a, min, max, output_mem_config);
 }
 
 Tensor clip(

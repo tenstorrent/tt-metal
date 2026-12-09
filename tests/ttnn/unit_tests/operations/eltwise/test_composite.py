@@ -65,8 +65,8 @@ def test_unary_composite_clamp_ttnn(input_shapes, min_val, max_val, device, expe
         with expect_error(RuntimeError, "Only one of 'min' or 'max' can be None. Please provide one value"):
             ttnn.clamp(input_tensor1, min_tensor, max_tensor)
     else:
-        output_tensor = ttnn.clip(input_tensor1, min_tensor, max_tensor)
-        golden_function = ttnn.get_golden_function(ttnn.clip)
+        output_tensor = ttnn.clamp(input_tensor1, min_tensor, max_tensor)
+        golden_function = ttnn.get_golden_function(ttnn.clamp)
         golden_tensor = golden_function(in_data1, min, max)
         comp_pass = compare_pcc([output_tensor], [golden_tensor])
         assert comp_pass
@@ -322,8 +322,8 @@ def test_unary_composite_clamp_int_ttnn(input_shapes, min_val, max_val, device, 
         with expect_error(RuntimeError, "Only one of 'min' or 'max' can be None. Please provide one value"):
             ttnn.clamp(input_tensor1, min_tensor, max_tensor)
     else:
-        output_tensor = ttnn.clip(input_tensor1, min_tensor, max_tensor)
-        golden_function = ttnn.get_golden_function(ttnn.clip)
+        output_tensor = ttnn.clamp(input_tensor1, min_tensor, max_tensor)
+        golden_function = ttnn.get_golden_function(ttnn.clamp)
         golden_tensor = golden_function(in_data1, min, max)
         comp_pass = compare_pcc([output_tensor], [golden_tensor])
         assert comp_pass
