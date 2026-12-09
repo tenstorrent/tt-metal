@@ -1,4 +1,4 @@
-VERDICT (task 1526, cell floor-15s-text), written 20:35 EST 12-08 by run 5912, by the rule written first
+VERDICT (task 1526, cell floor-15s-text), written 20:25 EST 12-08 by run 5912, by the rule written first
 (/home/smarton/fasth3/private/flash/RULE-port-add-1526.txt, 11:45 EST 12-08, not rewritten).
 
 NOT PUSHED. Head f56c19aae289 (branch ttp/t1526-continue-flash-table-floor-for-the-15-s--land, on c7a9095bf2e8)
