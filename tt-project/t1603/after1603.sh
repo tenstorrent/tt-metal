@@ -1,30 +1,31 @@
 #!/bin/bash
-# after1603.sh: waits for chain1603r's end, then (CPU only, through fasth3-cpu, one process at a time) the rows of
-# both label pairs, one pair clip and first-pass numbers per shape (pair1603.sh) and stills for the look.
-# Writes /home/smarton/fasth3/private/flash/text-rung-shapes/{rows-<15|14>.txt,pair-*.mp4,pair-*.txt,stills/}; last line AFTER1603 DONE.
-#   ttp detach after1603 --idle-ok "waits on the blx04 chain, then encodes" -- bash tt-project/t1603/after1603.sh
+# after1603.sh: waits for chain1603's end, then for each label pair (15, 14) whose clips are there: the seconds rows
+# (rows1603.py, stdlib, seconds), the look rows, pairs and by-eye sheets of seeds 42 and 43 on yyz2-c31u02 from each
+# clip's own mp4 (cpu1603.sh, CPU1603_SRC=mp4; no CPU work on blx04), then the three-seed means (means1603.py).
+# Writes only /home/smarton/fasth3/private/flash/text-rung-shapes/t1603-mp4/ (never task 1584's files).
+# Last line: AFTER1603 DONE rc=<n>.
+#   ttp detach after1603 --idle-ok "waits on the render chain, then on the CPU host" -- bash tt-project/t1603/after1603.sh
 set -u
-T=/home/smarton/fasth3/tt-metal/tt-project; D=$T/t1603; RC=${AFTER1603_RC:-$T/state/runs/6003/chain1603r.rc}
-OUT=/home/smarton/fasth3/private/flash/text-rung-shapes; R=/home/smarton/fasth3/data/t1526/out; CPU=$T/harness/bin/fasth3-cpu
-mkdir -p $OUT/stills
-LS=${AFTER1603_L:-15 14}   # AFTER1603_L=15 with AFTER1603_WAIT=<file>: only the 15 s labels, once that file is there
-W=${AFTER1603_WAIT:-$RC}
-while [ ! -e $W ] && [ ! -e $RC ]; do sleep 20; done   # the chain's end also ends the wait
-echo "wait over ($W) at $(date -u +%H:%M:%S) UTC"
+T=/home/smarton/fasth3/tt-metal/tt-project; D=$T/t1603; RC=${AFTER1603_RC:-$T/state/runs/6055/chain1603.rc}
+OUT=/home/smarton/fasth3/private/flash/text-rung-shapes/t1603-mp4; R=/home/smarton/fasth3/data/t1526/out
+export CPU1603_SRC=mp4 CPU1603_RES=res-mp4 CPU1603_DST=$OUT
+mkdir -p $OUT || exit 3
+while [ ! -e $RC ]; do sleep 30; done
+echo "chain ended ($(cat $RC 2>/dev/null)) at $(date -u +%H:%M:%S) UTC"
 cd $D || exit 2
-for L in $LS; do python3 -I rows1603.py flashon-t1603-$L flashoff-t1603-$L > $OUT/rows-$L.txt 2>&1; done
-ttp note "task #1603 seconds per clip, on minus off (look pending): $(cat $OUT/rows-*.txt | grep ' on - off' | cut -d'(' -f1 | paste -sd';' - | cut -c1-700)" || true
-for L in $LS; do
-  for j in $R/flashon-t1603-$L/flashon-t1603-$L-mos-*.json; do
+rc=0
+for L in ${AFTER1603_L:-15 14}; do
+  on=flashon-t1603-$L; off=flashoff-t1603-$L; toks=
+  for j in $R/$on/$on-mos-*.json; do
     [ -e "$j" ] || continue
-    tok=$(basename $j .json); tok=${tok#flashon-t1603-$L-}
-    [ -e $R/flashoff-t1603-$L/flashoff-t1603-$L-$tok.json ] || { echo "$tok: off arm missing, no pair"; continue; }
-    bash pair1603.sh flashon-t1603-$L flashoff-t1603-$L $tok $OUT; echo "pair $tok rc $?"
-    P=$OUT/pair-$tok.mp4; [ -e $P ] || continue
-    n=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 $P); last=$((n-1))
-    $CPU ffmpeg -v error -y -i $P -vf "select='eq(n,0)+eq(n,8)+eq(n,24)+eq(n,120)+eq(n,$last)',scale=1600:-2" -vsync 0 -q:v 3 $OUT/stills/still-$tok-%d.jpg
-    $CPU ffmpeg -v error -y -i $P -filter_complex "[0:v]select='eq(n,120)',split[a][b];[a]crop=640:360:(iw/2-640)/2:(ih/2-360)/2[c1];[b]crop=640:360:iw/2+(iw/2-640)/2:(ih/2-360)/2[c2];[c1][c2]hstack" -vsync 0 -frames:v 1 -q:v 2 $OUT/stills/crop-$tok-f120.jpg
-    echo "stills $tok rc $?"
+    tok=$(basename $j .json); tok=${tok#$on-}
+    [ -s $R/$on/$on-$tok.mp4 ] && [ -s $R/$off/$off-$tok.json ] && [ -s $R/$off/$off-$tok.mp4 ] || { echo "$L $tok: an arm is missing, left out"; rc=1; continue; }
+    toks="$toks $tok"
   done
+  [ -n "$toks" ] || { echo "$L: no clip pair on record"; rc=1; continue; }
+  python3 -I rows1603.py $on $off > $OUT/rows-$L.txt 2>&1 || rc=1
+  bash $D/cpu1603.sh $on $off $toks || rc=1
+  ttp progress report result --key t1603-look-$L "look rows of seeds 42 and 43, ${L} s shapes: $OUT (tokens:$toks)" > /dev/null 2>&1 || true
 done
-echo "AFTER1603 DONE"
+python3 -I means1603.py $OUT > $OUT/means.txt 2>&1 || rc=1
+echo "AFTER1603 DONE rc=$rc"; exit $rc

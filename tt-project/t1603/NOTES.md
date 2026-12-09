@@ -85,3 +85,20 @@ ltx-rt 632e733c6260. Seed 44 is task 1584's (blx04). Verdict per shape by the fi
   the tools on yyz2-c31u02 give blx04's rows; stop it by its own pids if it starves the mp4 transfers.
 - Chain: on15 done (job 378), off15 waits on blx04's broker since 01:57.
 - Follow-up if a verdict row sits inside the basis shift: the same rows on the frames before the encode, on a lane box.
+
+## State 02:19 EST
+- blx04 is PAUSED for FastH3 since about 01:57 (`ttp lock --probe blx04`: safety, users first; the serving project's
+  ask of 01:35, note e7ea897db0b48140). The chain (pid in `chain1603.pid`) sits in `hold_wait` before off15 and submits
+  when the pause ends. No lane READY at 02:14. Exabox has no Flash set-up on record (not tried).
+- `after1603.sh` rewritten and launched detached (rc `tt-project/state/runs/6055/after1603.rc`): waits for the chain's
+  end, then per label pair `rows1603.py` -> `t1603-mp4/rows-<15|14>.txt`, `cpu1603.sh` in mp4 mode for seeds 42, 43,
+  then `means1603.py` -> `t1603-mp4/means.txt`. Never writes task 1584's files.
+- `wake1603.sh`: the hand-off's `retry_when` (0 when after1603 ended, or a lane is READY while the chain has not ended).
+- `tmp/m44.sh` launched detached 02:13 (`cpu1603-m44`): seed 44's eight clips on the mp4 basis (15 pair, then 14 pair).
+- If a lane is READY before the chain's end: stop the chain and after1603 by their own pids (`chain1603.pid`, the
+  detach pid), render all four jobs on the lane under `ttp lock <lock name>` (600 s each; on15 again there, so on and
+  off share a box; seed 44 again there unless the lane's proof clip matched blx04 byte for byte), and measure on the
+  lane host's CPUs from the frames before the encode (cpu1603.sh with CPU1603_HOST=<lane>, default yuv mode, needs the
+  venv and ffmpeg paths of that host in `cpu/job1603.sh`).
+- Seconds rows: blx04's host load was 34-68 on every row (over 16). Forwards are device time and repeat to 0.01 s over
+  seeds; a retake at load under 16 needs a lane box.
