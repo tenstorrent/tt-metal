@@ -790,8 +790,10 @@ class TtPi07:
             elif kv_prefix is not None:
                 k = ttnn.concat([kv_prefix[0], k], dim=2, memory_config=mc)
                 v = ttnn.concat([kv_prefix[1], v], dim=2, memory_config=mc)
-        if kv_prefix is not None and self.fused_attn and k.shape[2] % (12 * 32) == 0:  # 12 key chunks of whole tiles
-            a = fused_ex_attn(q, k, v, mask, scale=cfg.query_pre_attn_scalar**-0.5, memory_config=mc)
+        if kv_prefix is not None and self.fused_attn and k.shape[2] % (9 * 32) == 0:  # 9 key chunks of whole tiles
+            # 9 chunks (72 cores, 4 key tiles each for 1152 keys) and 4 output tiles per combiner: 27.2 -> 21.1 us vs
+            # 12 chunks / 2 tiles (traced micro-benchmark, same PCC)
+            a = fused_ex_attn(q, k, v, mask, scale=cfg.query_pre_attn_scalar**-0.5, C=9, nj=4, memory_config=mc)
             return self._linear(a, L["o"], ex_mm=True), kv
         if kv_prefix is not None:
             # expert: 64 query rows can't spread SDPA over cores; stack each KV head's 2 query heads as 128 rows and

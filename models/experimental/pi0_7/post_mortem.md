@@ -1388,3 +1388,29 @@ Follow-up: the prefix o and down matmuls now write the width-sharded stream dire
 one output column per core, in0 block 16. o: 25.0 -> 22.8 µs and down: 99.1 -> 93.7 µs (1 chip, against
 80 / 40 cores interleaved + the layout conversion), bit-identical. In0 blocks 8 / 4 are slower (down 105 / 137 µs).
 16-chip **50.0 -> 49.7 ms** (row 0 30.2 -> 30.0), PCC unchanged.
+
+### 2026-12-09: Expert attention on 9 key chunks (16-chip 49.7 -> 49.0 ms, denoise 19.7 -> 19.0)
+
+Sweep of `fused_ex_attn`'s shape at the denoise size: q [1, 8, 64, 256], bf8 K / V [1, 4, 1152, 256] in L1. Traced,
+1 chip, PCC vs torch 0.99944 for every shape:
+
+| key chunks C, split, output tiles per combiner nj | cores | µs |
+|---|---|---|
+| 12, 2, 2 (before) | 96 | 27.2 |
+| 12, 2, 4 / 8 | 96 | 26.5 / 28.3 |
+| 12, 1, 4 | 48 | 29.7 |
+| 18, 1, 2 / 4 | 72 | 36.4 / 34.7 |
+| 9, 2, 2 | 72 | 22.1 |
+| **9, 2, 4** | **72** | **21.1** |
+| 9, 1, 4 | 36 | 25.3 |
+| 6, 2, 4 | 48 | 25.8 |
+| 4, 2, 4 / 8 | 32 | 32.1 / 32.5 |
+| 3, 2, 8 | 24 | 41.1 |
+
+Fewer, bigger key chunks (4 tiles per core instead of 3) beat more cores: fewer partials go to the combiners, and
+the K / V reads are no worse. The expert now uses C = 9, nj = 4.
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip | 49.7 ms (denoise 19.7) | **49.0 ms** (denoise 19.0) | 0.99924 (new noise 0.99937), unchanged |
+| 16-chip throughput mode | 30.7 ms | 30.3 ms | |
