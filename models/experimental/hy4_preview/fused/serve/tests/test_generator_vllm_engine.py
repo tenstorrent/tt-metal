@@ -575,3 +575,103 @@ def test_the_output_budgets_reach_the_deal_and_cut_a_block():
     m._dealt = None
     step(with_budgets=False)
     assert m.deals["young"] == 1
+
+
+@pytest.mark.parametrize("prompt_len", [1, 5000, FRAME, FRAME + 1, 20000])
+def test_decode_side_one_token_tail_prefill_bypasses_prefill_stack(prompt_len):
+    """D-side disaggregated prefill arrives with start == end - 1 at arbitrary N - 1 after RDMA loaded [0, N - 1)."""
+    m, blocks = make()
+    rng = random.Random(100 + prompt_len)
+    prompt = rand(rng, prompt_len)
+    frames = frames_for(blocks, len(prompt))
+    # Simulate P's RDMA transfer having populated [0, prompt_len - 1) in D's pool frames.
+    for pos, tok in enumerate(prompt[:-1]):
+        m.model.pool[frames[pos // FRAME]][pos % FRAME] = tok
+    m.note_kv_blocks_loaded(frames)
+
+    first = chunk(m, prompt, frames, slot=0, start=prompt_len - 1, end=prompt_len)
+    out = generate(m, {0: (frames, prompt, first)}, 6)[0]
+    assert out == expected(prompt, 6)
+    assert m.count["prefill_passes"] == 0 and m.count["copy_in"] == 0 and m.count["copy_out"] == 0
+    assert m.count["first_token_passes"] == 1
+
+
+def test_note_kv_blocks_loaded_invalidates_workbench_after_failed_load_and_rdma_reuse():
+    """Failed load -> local prefill caches frame f in _bench -> RDMA overwrites f -> later local prefill copies in f."""
+    m, blocks = make()
+    rng = random.Random(202)
+    prompt_a = rand(rng, 9000)
+    prompt_b = rand(rng, 12000)
+    frames = frames_for(blocks, len(prompt_b))
+
+    # 1. Local prefill of prompt A (e.g. after a failed load on D): caches frame frames[0] in _bench[0].
+    prefill(m, prompt_a, frames, slot=0)
+    assert m._bench[0] == (frames[0], m._version[frames[0]])
+
+    # 2. vLLM frees frames[0] and RDMA loads prompt B's first 8,192 tokens directly into frames[0].
+    for pos in range(FRAME):
+        m.model.pool[frames[0]][pos] = prompt_b[pos]
+    m.note_kv_blocks_loaded([frames[0]])
+
+    # 3. A subsequent local prefill starting at FRAME must copy_in frames[0] instead of reading prompt A from _bench[0].
+    copy_in_before = m.count["copy_in"]
+    first_b = prefill(m, prompt_b, frames, slot=1, start=FRAME)
+    assert m.count["copy_in"] == copy_in_before + 1
+    out_b = generate(m, {1: (frames, prompt_b, first_b)}, 6)[1]
+    assert out_b == expected(prompt_b, 6)
+
+
+def test_allocate_kv_cache_and_get_kv_transfer_layout_with_frame_major_pool():
+    """Option A: one logical layer carrying frame-major latent (78L) and index (21L) pool tensors across 32 chips."""
+    from types import SimpleNamespace
+
+    from models.experimental.hy4_preview.fused.kv_store import frames as kv_frames
+
+    class FakeTensor:
+        def __init__(self, chips=32):
+            self._chips = chips
+
+        def device(self):
+            return SimpleNamespace(get_num_devices=lambda: self._chips)
+
+    pool_frames = 16
+    lat_store = kv_frames.Store(kv_frames.LATENT, pool_frames, 1)
+    idx_store = kv_frames.Store(kv_frames.INDEX, pool_frames, 1)
+    lat_tensor, idx_tensor = FakeTensor(32), FakeTensor(32)
+    model = ScriptedPoolModel(max_positions=WIDTH * FRAME, pool_frames=pool_frames)
+    model.pool = [(lat_tensor, lat_store), (idx_tensor, idx_store)]
+    engine = HYV4EngineForCausalLM(model, 8, WIDTH * FRAME, pool_frames)
+
+    allocated = engine.allocate_kv_cache((pool_frames, 1, FRAME, 576), torch.bfloat16, 78)
+    assert allocated == (lat_tensor, idx_tensor)
+
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(layer_names=["model.hy4.kv_pool"])]
+    )
+    layout = engine.get_kv_transfer_layout(allocated, kv_cache_config)
+    assert list(layout) == ["model.hy4.kv_pool"]
+    (lat_part, idx_part) = layout["model.hy4.kv_pool"]
+    assert lat_part == (lat_tensor, 14_057_472, tuple((i,) for i in range(32)))
+    assert idx_part == (idx_tensor, 731_136, tuple((i,) for i in range(32)))
+
+    # Slot-major index store (cap > 1) must be refused loudly.
+    slot_major_idx = kv_frames.Store(kv_frames.INDEX, 2, 8)
+    model.pool = [(lat_tensor, lat_store), (idx_tensor, slot_major_idx)]
+    with pytest.raises(ValueError, match="frame-major index pool"):
+        engine.get_kv_transfer_layout(allocated, kv_cache_config)
+
+
+def test_get_kv_cache_spec_declares_single_mla_logical_layer():
+    """Option A: one logical MLAAttentionSpec layer for the packed frame-major pool."""
+    from types import SimpleNamespace
+
+    vllm_kv = pytest.importorskip("vllm.v1.kv_cache_interface")
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=FRAME, cache_dtype="auto"),
+        model_config=SimpleNamespace(dtype=torch.bfloat16, get_head_size=lambda: 576),
+    )
+    spec_map = HYV4EngineForCausalLM.get_kv_cache_spec(vllm_config)
+    assert list(spec_map) == ["model.hy4.kv_pool"]
+    spec = spec_map["model.hy4.kv_pool"]
+    assert isinstance(spec, vllm_kv.MLAAttentionSpec)
+    assert spec.block_size == FRAME and spec.num_kv_heads == 1 and spec.head_size == 576

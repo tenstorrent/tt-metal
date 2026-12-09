@@ -312,6 +312,28 @@ class HYV4EngineForCausalLM:
             supports_narrow_decode=True,
         )
 
+    @classmethod
+    def get_kv_cache_spec(cls, vllm_config):
+        """One logical MLA KV layer for the packed frame-major latent + index pool (Option A)."""
+        from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+        from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+        cache_config = vllm_config.cache_config
+        model_config = vllm_config.model_config
+        dtype = (
+            model_config.dtype
+            if cache_config.cache_dtype == "auto"
+            else STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
+        )
+        return {
+            "model.hy4.kv_pool": MLAAttentionSpec(
+                block_size=cache_config.block_size,
+                num_kv_heads=1,
+                head_size=model_config.get_head_size(),
+                dtype=dtype,
+            )
+        }
+
     def allocate_kv_cache(self, shape, dtype, num_layers):
         """shape = (num_blocks, heads, block_size, head_size): the blocks are the pool's frames, already allocated
         by the model. Checked here: the block size is a frame and every block id is a frame of the pool."""
@@ -321,7 +343,49 @@ class HYV4EngineForCausalLM:
         logger.info(
             f"HY4_VLLM engine class: {num_blocks} KV blocks of {block_size} positions on a pool of {self.pool_frames} frames"
         )
+        pool = getattr(self.model, "pool", None)
+        if isinstance(pool, (list, tuple)) and len(pool) == 2 and isinstance(pool[0], tuple):
+            return (pool[0][0], pool[1][0])
         return [None] * int(num_layers)
+
+    def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
+        """Describe the packed frame-major latent and index-key pool tensors for KV connectors (Option A)."""
+        pool = getattr(self.model, "pool", None)
+        if not (isinstance(pool, (list, tuple)) and len(pool) == 2 and isinstance(pool[0], tuple)):
+            raise ValueError("HYV4EngineForCausalLM.get_kv_transfer_layout requires PrefillDecodeModel.pool")
+        (lat_tensor, lat_store), (idx_tensor, idx_store) = pool
+        for label, store in (("latent", lat_store), ("index", idx_store)):
+            if store.geometry.slot_stride != 1:
+                raise ValueError(
+                    f"HYV4EngineForCausalLM.get_kv_transfer_layout requires a frame-major {label} pool "
+                    f"(slot_stride == 1), got slot_stride={store.geometry.slot_stride} "
+                    f"(slots={store.slots}, cap={store.cap})."
+                )
+        layer_names = [name for g in kv_cache_config.kv_cache_groups for name in g.layer_names]
+        if len(layer_names) != 1:
+            raise ValueError(
+                f"HYV4EngineForCausalLM.get_kv_transfer_layout expects 1 logical KV layer, got {layer_names}."
+            )
+        chips = int(lat_tensor.device().get_num_devices())
+        if int(idx_tensor.device().get_num_devices()) != chips:
+            raise ValueError(
+                f"Latent pool has {chips} devices, index pool has {idx_tensor.device().get_num_devices()}."
+            )
+        shards = tuple((i,) for i in range(chips))
+        return {
+            layer_names[0]: [
+                (lat_tensor, lat_store.kind.frame_bytes_per_chip, shards),
+                (idx_tensor, idx_store.kind.frame_bytes_per_chip, shards),
+            ]
+        }
+
+    def note_kv_blocks_loaded(self, block_ids) -> None:
+        """External KV connector wrote into local pool frames: bump each frame's version so any subsequent local
+        prefill copies it from the pool instead of reusing stale workbench rows."""
+        for block in block_ids:
+            frame = int(block)
+            if 0 < frame < self.pool_frames:
+                self._version[frame] += 1
 
     # ---- warmup and shutdown -----------------------------------------------------------------------------------
     def warmup_model_prefill(self, kv_cache=None, enable_trace=False, can_sample_on_device=False, **kwargs):
@@ -682,16 +746,21 @@ class HYV4EngineForCausalLM:
         for i in range(B):
             start, end = starts[i], ends[i]
             assert 0 <= start < end <= self.max_positions, f"row {i}: chunk [{start}, {end}) of {self.max_positions}"
-            assert start % self.grid == 0, (
-                f"row {i}: a chunk from {start}: the prefill stack starts at multiples of {self.grid} "
-                f"(--block-size {FRAME}, tt.prefill_chunk_alignment {self.grid})"
-            )
+            # D-side disaggregated prefill resumes at the last prompt token (start == end - 1, arbitrary N - 1) and
+            # runs only the decode pass below without invoking the prefill stack.
+            if not (final[i] and start == end - 1):
+                assert start % self.grid == 0, (
+                    f"row {i}: a chunk from {start}: the prefill stack starts at multiples of {self.grid} "
+                    f"(--block-size {FRAME}, tt.prefill_chunk_alignment {self.grid})"
+                )
             frames = self._frames(page_table[i], -(-end // FRAME))
-            ids = tokens[i, :end].tolist()
+            ids = None
             position = start
             while position < end:
                 if final[i] and position == end - 1:
                     break  # only the last prompt token is left: the decode pass below runs it
+                if ids is None:
+                    ids = tokens[i, :end].tolist()
                 stop = min(position + self.chunk, end)
                 self._prefill_pass(frames, ids, position, stop)
                 position = stop
