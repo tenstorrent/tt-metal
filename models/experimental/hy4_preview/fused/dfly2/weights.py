@@ -603,11 +603,13 @@ def _mapped_names(source: Source, slot: int, i: int):
 
 
 def prepare_dense(out, source: Source, i: int) -> dict:
-    """Draft layer i's dense FFN as fused/moe's tp32 container of layer DRAFT_SLOTS[i] under ``dense_root(out)``."""
+    """Draft layer i's dense FFN as fused/moe's tp32 container of layer DRAFT_SLOTS[i] under ``dense_root(out)``.
+    No model record (model=None): the tensors are the drafter's, read through ``source``, not the backbone's, and the
+    drafter's stamp (stamp.json, ``check``) names both checkpoints."""
     from models.experimental.hy4_preview.fused.moe import prepare as MP
 
     with _mapped_names(source, DRAFT_SLOTS[i], i):
-        return MP.prepare_layer(str(dense_root(out)), DRAFT_SLOTS[i], SPLIT, dense=True)
+        return MP.prepare_layer(str(dense_root(out)), DRAFT_SLOTS[i], SPLIT, dense=True, model=None)
 
 
 def prepare_halves(out, parts: Parts, chips=range(CHIPS)) -> int:
@@ -755,11 +757,11 @@ def load_halves(mesh_device, out, want: dict) -> dict:
 
 def load_dense(mesh_device, out, i: int, want: dict):
     """[gate | up stream, down stream] of draft layer i (fused/layer_mlp program.load_streams: fused/moe's own stamp is
-    checked there too)."""
+    checked there too; no model record: ``check`` of the drafter's stamp covers the files, model=None)."""
     from models.experimental.hy4_preview.fused.layer_mlp import program as M
 
     check(out, want, "dense")
-    return M.load_streams(mesh_device, DRAFT_SLOTS[i], split=SPLIT, root=str(dense_root(out)), dense=True)
+    return M.load_streams(mesh_device, DRAFT_SLOTS[i], split=SPLIT, root=str(dense_root(out)), dense=True, model=None)
 
 
 def backbone_root(root=None) -> Path | None:

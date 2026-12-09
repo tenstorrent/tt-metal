@@ -579,7 +579,8 @@ def test_dense_container_read_back(tmp_path):
     seconds = time.time() - t0
     slot = WT.DRAFT_SLOTS[i]
     root = WT.dense_root(tmp_path)
-    MP.check_stamp(str(root), slot, WT.SPLIT, dense=True)
+    MP.check_stamp(str(root), slot, WT.SPLIT, dense=True, model=None)  # (the drafter's stamp covers the files)
+    assert MP.RECORD not in info and MP.read_model(str(root), slot, WT.SPLIT) is None
     assert info["stamp"] == {k: v for k, v in WT.layout_stamp(D.Dfly2Config())["dense"].items() if k != "slots"}
     gate, up, down = (w[f"{i}.mlp.{n}_proj.weight"].float() for n in ("gate", "up", "down"))
     stored = {"gate": C.two_terms(gate), "up": C.two_terms(up), "down": C.two_terms(down)}
@@ -728,7 +729,7 @@ def test_convert_full_dims(tmp_path):
     WT.check(out, want, "dense")
     WT.check(out, want, "halves")
     for i, slot in enumerate(WT.DRAFT_SLOTS):
-        MP.check_stamp(str(WT.dense_root(out)), slot, WT.SPLIT, dense=True)
+        MP.check_stamp(str(WT.dense_root(out)), slot, WT.SPLIT, dense=True, model=None)
     assert len(list((out / "halves").rglob("*.tensorbin"))) == 4 * WT.CHIPS
     s = WT.sizes(cfg)
     assert 0 <= rec["bytes_written"]["halves"] - 4 * s["fusion hidden half H''"]["mesh"] < 4 * WT.CHIPS * 4096

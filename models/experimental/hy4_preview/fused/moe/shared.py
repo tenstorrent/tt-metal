@@ -17,7 +17,10 @@ What a layer of the list holds on a chip: ONE gate | up tensor [1, 1, 66 * 12288
 HY4_GATE_UP_SHARED and, with HY4_DOWN_SHARED, the down tensor too; without that define decode loads its own format-1
 down stream and the down tensor here is the stack's alone. The defines are the program's: with one layer shared,
 EVERY MoE layer's stream of that kind has to be in the shared order: ``own_stream(mesh_device, layer, kind)`` loads
-a layer that is not shared from the same files (the decode side's own copy)."""
+a layer that is not shared from the same files (the decode side's own copy).
+
+Every load checks the files' stamp and model record (prepare.py load_shared): by default the record must name the
+run's checkpoint ($HY4_HF_MODEL); ``model=`` takes another record (prepare.py's docstring)."""
 
 from __future__ import annotations
 
@@ -33,21 +36,21 @@ KINDS = ("gate_up", "down")
 DEFINES = {"gate_up": ("HY4_GATE_UP_SHARED", "1"), "down": ("HY4_DOWN_SHARED", "1")}
 
 
-def own_stream(mesh_device, layer, kind="gate_up", root=None, split=SPLIT):
+def own_stream(mesh_device, layer, kind="gate_up", root=None, split=SPLIT, model="backbone"):
     """A layer's stream of ``kind`` in the shared order as a mesh tensor of the caller's own (a layer the prefill
     stack does not share, in a program built with the kind's define)."""
-    return prepare.load_shared(mesh_device, root or ROOT, layer, split, kinds=(kind,))[kind]
+    return prepare.load_shared(mesh_device, root or ROOT, layer, split, kinds=(kind,), model=model)[kind]
 
 
 class SharedLayers:
     """The shared tensors of ``layers`` (checkpoint layer numbers = the stack's global layer indices), loaded once."""
 
-    def __init__(self, mesh_device, layers, root=None, split=SPLIT, kinds=KINDS):
+    def __init__(self, mesh_device, layers, root=None, split=SPLIT, kinds=KINDS, model="backbone"):
         self.mesh_device, self.split, self.root = mesh_device, split, root or ROOT
         self.layers = sorted({int(layer) for layer in layers})
         self.routed = prepare.container_stamp(split)["routed_entries"]
         self.tensors = {
-            layer: prepare.load_shared(mesh_device, self.root, layer, split, kinds=tuple(kinds))
+            layer: prepare.load_shared(mesh_device, self.root, layer, split, kinds=tuple(kinds), model=model)
             for layer in self.layers
         }
         self._registered = False
