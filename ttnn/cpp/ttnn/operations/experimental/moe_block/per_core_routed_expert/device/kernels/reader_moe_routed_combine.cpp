@@ -165,29 +165,49 @@ void kernel_main() {
         for (uint32_t p = 0; p < last_pairs[half_w]; ++p) {
             w_tiles[pair_at[p]] = 0;
         }
+        // the tile's routed pairs, token after token (the index and weights of a token read once; the routing tile of
+        // each token and its row in it followed incrementally: the token rows span at most two routing tiles)
         uint32_t npairs = 0;
+        uint32_t rh = W_TILED ? t0 % W_T : 0;  // the token's row in its head's routing rows
+        uint32_t w_slot = 0;                    // 0: routing tile w_page0, else the second one
         for (uint32_t i = 0; i < tokens; ++i) {
-            const uint32_t* index = reinterpret_cast<const uint32_t*>(base + O_INDEX + i * ROW_STRIDE);
-            const auto weight = [&](uint32_t j) -> uint32_t {
-                if constexpr (W_TILED) {
-                    const uint32_t row = t0 + i, r = row % W_T % 32;
-                    const uint32_t slot =
-                        (((row / W_T) * W_T_TILES + (row % W_T) / 32) * W_COLUMN_TILES == w_page0) ? 0 : W_COLUMN_TILES;
-                    const auto half = [&](uint32_t c) -> uint32_t {
-                        const uint16_t* tile =
-                            reinterpret_cast<const uint16_t*>(base + O_WEIGHT + (slot + c / 32) * 2048);
-                        return tile[((r >> 4) * 2 + ((c % 32) >> 4)) * 256 + (r & 15) * 16 + (c & 15)];
-                    };
-                    return (half(K + j) << 16) | half(2 * K + j);
+            if constexpr (W_TILED) {
+                if (i > 0) {
+                    if (++rh == W_T) {
+                        rh = 0;
+                        w_slot = W_COLUMN_TILES;
+                    } else if ((rh & 31) == 0) {
+                        w_slot = W_COLUMN_TILES;
+                    }
                 }
-                return reinterpret_cast<const uint32_t*>(base + O_WEIGHT + i * W_STRIDE)[j];
-            };
+            }
+            const uint32_t* index_row = reinterpret_cast<const uint32_t*>(base + O_INDEX + i * ROW_STRIDE);
+            uint32_t index[K];
+#pragma GCC unroll 32
+            for (uint32_t j = 0; j < K; ++j) {
+                index[j] = index_row[j];
+            }
+            const uint32_t r = rh & 31;
+            const uint16_t* w_row = reinterpret_cast<const uint16_t*>(base + O_WEIGHT + w_slot * 2048) +
+                                    (r >> 4) * 512 + (r & 15) * 16;  // row r of the routing tile (faces 0 / 2)
+            const uint32_t* w_flat = reinterpret_cast<const uint32_t*>(base + O_WEIGHT + i * W_STRIDE);
+            const uint32_t token_at = (i >> 4) * 512 + (i & 15) * 16;
+#pragma GCC unroll 32
             for (uint32_t j = 0; j < K; ++j) {
                 if (index[j] < Y_ROWS) {  // else not routed to an expert here
+                    uint32_t weight;
+                    if constexpr (W_TILED) {
+                        // column c of the token's routing row: the fp32 weight's upper half at K + j, lower at 2 K + j
+                        const auto at_column = [](uint32_t c) {
+                            return (c / 32) * 1024 + ((c % 32) >> 4) * 256 + (c & 15);
+                        };
+                        weight = (static_cast<uint32_t>(w_row[at_column(K + j)]) << 16) | w_row[at_column(2 * K + j)];
+                    } else {
+                        weight = w_flat[j];
+                    }
                     const uint32_t c = npairs % 32;
-                    const uint32_t at =
-                        (npairs / 32) * 1024 + ((i >> 4) * 2 + (c >> 4)) * 256 + (i & 15) * 16 + (c & 15);
-                    w_tiles[at] = weight(j);
+                    const uint32_t at = (npairs / 32) * 1024 + token_at + (c >> 4) * 256 + (c & 15);
+                    w_tiles[at] = weight;
                     pair_row[npairs] = index[j];
                     pair_at[npairs] = at;
                     ++npairs;
