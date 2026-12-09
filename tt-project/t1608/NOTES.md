@@ -25,3 +25,12 @@
    `FASTH3_CPU_THREAD_CAP=8 tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t1577/cmp1577.py --cpu /home/smarton/fasth3/data/t1577/f32-f0 --dev /home/smarton/fasth3/data/t1608/dev/flashofp32refp/blocks --out tt-project/t1608/blocks-table.md --json tt-project/t1608/blocks-rows.json`
    then the arm beside the base (`tt-project/t1577/blocks-rows.json`), the verdict against the pass line, `ttp note "FIRST: ..."`.
 3. Pass: the three-seed camera job (t1577 PASSLINE.md). Fail: the read of the 1517 job's 'configs set' line only.
+
+## 02:19 EST: state before the launch
+- Done: job files committed (043c6b3b3a60); `table1608.py` written and tried on the base file against itself (prints the
+  arm-beside-base table and the PASS LINE verdict).
+- blx04 at 02:18 EST: device lock free, no live stream, host load 45.
+- Next step (at or after 02:20 EST): launch from the project root
+  `FASTH3_BLX04_REASON="the per-block dump driver, its tree and the base arm's dumps (about 100 GB) are staged only on blx04" ttp detach chain1608 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1608/chain1608.sh fp32a flashofp32refp none`
+  then: read `T1608` lines in `/home/smarton/fasth3/data/t1608/dev/flashofp32refp/run.last.log`, run the compare (command
+  above), `python3 tt-project/t1608/table1608.py tt-project/t1577/blocks-rows.json tt-project/t1608/blocks-rows.json <arm meta.json>`.
