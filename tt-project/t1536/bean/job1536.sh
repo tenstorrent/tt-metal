@@ -75,7 +75,8 @@ avail=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
 echo $$ > $OUT/pid; hostname -s > $OUT/node
 [ -e $T/stop ] && [ ! -s $T/stop ] && { say "an empty stop file is here (an owner's pause): not starting"; exit 75; }
 rm -f $T/stop  # the guard's own stop file (it has a line of text)
-setsid nohup bash $T/bin/guard1536.sh $$ > $T/guard.log 2>&1 < /dev/null &
+echo "task 1536 (FastH3): CPU-only render, CPUs $CPUS, $THREADS threads, nice 19, pid $$, since $(date -u +%FT%TZ)" > $T/CLAIM.txt
+setsid nohup env CHIP_STOP=${CHIP_STOP:-1} bash $T/bin/guard1536.sh $$ > $T/guard.log 2>&1 < /dev/null &
 say "render: bf16, 6 forwards, CPUs $CPUS, $THREADS threads, nice 19, ${avail} GB available; saved forwards: $(ls $OUT/forward??.pt 2>/dev/null | wc -l)"
 exec nice -n 19 taskset -c $CPUS env -i PATH=/usr/bin:/bin HOME=$T/home LANG=C.UTF-8 OMP_NUM_THREADS=$THREADS MKL_NUM_THREADS=$THREADS \
   $T/venv/bin/python -I $T/bin/ref1517.py flash --out $OUT \

@@ -17,7 +17,11 @@ T=/mnt/raid/smarton/fasth3-t1536
 CAND=${CAND:-"yyz2-c31u02 yyz2-d30u08"}  # the two hosts left after user msg 4245 (18:06 EST 12-08); task 1542's chain tries yyz2-d30u08 first
 # user msg 4245: these ten boxes go to a customer; nothing of ours starts on them, whatever CAND or a marker says
 GONE="yyz2-b20u08 yyz2-c28u02 yyz2-c31u08 yyz2-d27u08 yyz2-c21u02 yyz2-d30u20 yyz2-b20u20 yyz2-d35u08 yyz2-d26u02 yyz2-c28u08"
+# coordinator update of 19:15 EST 12-08: yyz2-c31u02 counts as usable for CPU-only work while Quad's row reads no for the
+# tray repair: there the row is not read and a chip held by others only goes to the guard's log (CHIP_STOP=0)
+NOROW=${NOROW-"yyz2-c31u02"}
 CPUS=${CPUS:-16-31}; THREADS=${THREADS:-16}
+norow() { case " $NOROW " in *" $1 "*) return 0 ;; esac; return 1; }
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
 mkdir -p "$M" "$F"
 say() { echo "[$(date -u +%FT%TZ)] $*" >> "$LOG"; }
@@ -52,7 +56,7 @@ free() {  # $1 alias: 0 when every free rule holds now; the reason is left in $w
   case " $GONE " in *" $a "*) why="$a: withdrawn (user msg 4245)"; return 1 ;; esac
   claimed "$a" && return 1
   "$TTP" config FastH3 machines.allowed 2> /dev/null | grep -q "\"$a\"" || { why="$a: not in machines.allowed"; return 1; }
-  l=$(python3 -I "$R/tt-project/t1446/boxok1446.py" "$a" 2>&1 | tail -n 1 | cut -c1-200) ; case $l in ok:*) ;; *) why="$a: box rows: $l"; return 1 ;; esac
+  norow "$a" || { l=$(python3 -I "$R/tt-project/t1446/boxok1446.py" "$a" 2>&1 | tail -n 1 | cut -c1-200) ; case $l in ok:*) ;; *) why="$a: box rows: $l"; return 1 ;; esac; }
   l=$(look "$a") || { why="$a: no route (ssh failed)"; return 1; }
   why="$a: $l"
   echo "$l" | grep -q -- "host=[a-z0-9-]*-${a#yyz2-} " || return 1
@@ -67,7 +71,7 @@ free() {  # $1 alias: 0 when every free rule holds now; the reason is left in $w
 if [ "${1:-}" = --probe ]; then  # the task's wake check (coordinator update of 18:26 EST 12-08): one look at each host, starts nothing
   LOOK_S=25  # the whole check stays under a minute when a host hangs
   for a in $CAND; do free "$a" && { echo "task 1536: $a reads free now: relaunch the chain to stage the render there"; exit 0; }; echo "$why" > "$D/go1536.probe.$a"; done
-  echo "task 1536: waits for yyz2-c31u02 or yyz2-d30u08 to read free (Quad's row, memory, disk, no other task's render or claim)"; exit 1
+  echo "task 1536: waits for yyz2-c31u02 or yyz2-d30u08 to read free (memory, disk, no other task's render or claim; Quad's row too on yyz2-d30u08)"; exit 1
 fi
 waitfree() {  # $1 the aliases to try: two free looks in a row on one of them; the alias is left in $A
   local a n last=
@@ -91,7 +95,7 @@ unclaim() {  # ends that process by its own pid, only while the pid is still the
   timeout 60 $SSH "$A" "p=\$(cat $T/claim.pid 2> /dev/null); [ -n \"\$p\" ] && grep -qa 'claim of fasth3-t1536' /proc/\$p/cmdline 2> /dev/null && { kill -- -\$p 2> /dev/null || kill \$p; }; rm -f $T/claim.pid" < /dev/null
 }
 launch() {  # the job shell's command line names ref1517.py from its first second, so other chains' looks see the set-up too
-  timeout 60 $SSH "$A" "mkdir -p $T/detach && cd $T/detach && rm -f bean-bf16.rc && { setsid nohup bash -c ': ref1517.py of fasth3-t1536; env CPUS=$CPUS THREADS=$THREADS bash $T/bin/job1536.sh >> bean-bf16.log 2>&1; echo \$? > bean-bf16.rc' > /dev/null 2>&1 < /dev/null & }" < /dev/null
+  timeout 60 $SSH "$A" "mkdir -p $T/detach && cd $T/detach && rm -f bean-bf16.rc && { setsid nohup bash -c ': ref1517.py of fasth3-t1536; env CPUS=$CPUS THREADS=$THREADS CHIP_STOP=$(norow "$A" && echo 0 || echo 1) bash $T/bin/job1536.sh >> bean-bf16.log 2>&1; echo \$? > bean-bf16.rc' > /dev/null 2>&1 < /dev/null & }" < /dev/null
 }
 
 [ -e "$M/fetched" ] && { say "already fetched"; exit 0; }
@@ -107,12 +111,12 @@ if [ -s "$M/host" ]; then A=$(head -c 40 "$M/host"); else
     if claimed "$A"; then :; elif l=$(look "$A") && echo "$l" | grep -q 'otherref=0 '; then break; else why="$A: after the claim: ${l:-no route}"; fi
     say "claim on $A given back ($why)"; unclaim; sleep 150
   done
-  echo "$A" > "$M/host"; say "host: $A ($h)"
+  echo "$A" > "$M/host"; echo "$CPUS" > "$M/cores"; say "host: $A, CPUs $CPUS ($h)"
 fi
 case " $GONE " in *" $A "*) fail "the host marker names $A, a box withdrawn by user msg 4245: move $M aside first" ;; esac
 BOX=$(echo "$A" | sed 's/^yyz2-/bh-glx-803-/')
 if [ ! -e "$M/told" ]; then
-  txt="FYI, no action needed: FastH3 task 1536 starts one host-CPU-only render on $A ($BOX) at $(est): the authors' HyperFlow Flash code in bf16, one 4 s clip, $THREADS threads on CPUs $CPUS at nice 19, up to 100 GB of memory, no chip access and no reset, files only under $T. It ends by itself and its folder is removed after the fetch. To pause it between two forwards: touch $T/stop. It also writes that stop file itself when a process that is not FastH3's holds a chip. Tell FastH3 if it is in your way. [Authored by AI]"
+  txt="FYI, no action needed: FastH3 task 1536 starts one host-CPU-only render on $A ($BOX) at $(est): the authors' HyperFlow Flash code in bf16, one 4 s clip, $THREADS threads on CPUs $CPUS at nice 19, up to 100 GB of memory, no chip access and no reset, files only under $T. It ends by itself and its folder is removed after the fetch. To pause it between two forwards: touch $T/stop. $(norow "$A" && echo "It leaves CPUs 0-15 and 32-63 alone." || echo "It also writes that stop file itself when a process that is not FastH3's holds a chip.") Tell FastH3 if it is in your way. [Authored by AI]"
   for p in Quad tt-buddy sulphur; do "$TTP" note --to "$p" "$txt" >> "$LOG" 2>&1 || say "note to $p not filed (rc $?)"; done
   : > "$M/told"
 fi
@@ -154,7 +158,9 @@ while :; do
   if [ "$alive" = 1 ]; then sleep 240; continue; fi
   if [ -z "$rc" ]; then
     if [ ! -e "$M/launched" ]; then launch || { say "launch: ssh failed"; sleep 120; continue; }
-      : > "$M/launched"; say "launched on $A"; unclaim || say "unclaim: ssh failed (the claim ends by itself)"; sleep 120; continue; fi
+      : > "$M/launched"; say "launched on $A"
+      tell "flash-bf16-s42-launch" "FIRST: render on $A since $(est), cores $CPUS ($THREADS threads, nice 19; weka's CPUs 1, 2, 33, 34 and CPUs 0, 3-15, 32, 35-63 left alone), ETA $(TZ=America/Toronto date -d '+270 min' '+%H:%M %Z %m-%d') (set-up first: its venv and the weights go into $T; then forwards 2 to 6 of the bf16 clip and the decode)"
+      unclaim || say "unclaim: ssh failed (the claim ends by itself)"; sleep 120; continue; fi
     # launched, not alive, no exit code yet: the set-up runs under the job shell, whose pid is written only before the render
     if echo "$s" | grep -q 'setup=0'; then sleep 240; continue; fi
     n=$(( $(cat "$D/go1536.gone" 2> /dev/null || echo 0) + 1 )); echo $n > "$D/go1536.gone"
