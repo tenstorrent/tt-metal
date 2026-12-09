@@ -99,12 +99,14 @@ void ChunkGatedDeltaRuleBackwardDeviceOperation::validate_on_program_cache_miss(
           std::pair{&tensor_args.g, "g"},
           std::pair{&tensor_args.beta, "beta"},
           std::pair{&tensor_args.d_out, "d_out"}}) {
+        check_default_tile(*tensor, kOp, name);
         check_tile_padding(*tensor, kOp, name);
     }
     for (const auto& [optional_tensor, name] :
          {std::pair{&tensor_args.initial_state, "initial_state"},
           std::pair{&tensor_args.d_final_state, "d_final_state"}}) {
         if (optional_tensor->has_value()) {
+            check_default_tile(**optional_tensor, kOp, name);
             check_tile_padding(**optional_tensor, kOp, name);
         }
     }
@@ -190,6 +192,7 @@ void ChunkGatedDeltaRuleBackwardDeviceOperation::validate_on_program_cache_miss(
           std::tuple{&tensor_args.v_new, "v_new", &v_new_shape},
           std::tuple{&tensor_args.a, "a", &a_shape}}) {
         check_device_tensor(*tensor, kOp, name, dram_tile({tt::tt_metal::DataType::FLOAT32}));
+        check_default_tile(*tensor, kOp, name);
         check_shape(*tensor, kOp, name, *shape);
     }
 }
