@@ -123,3 +123,18 @@ against 345 (task 1491).
 Follow-ups handed off (result.json): A linear pins (rows 3, 5), B factored low-rank (row 1), C LoFi on chosen
 forwards (row 2), D outside the forwards (row 4), E zones profile + prologue/epilogue (rows 6, 8, 9).
 Next step: none in this task.
+
+## Addendum (run 6189, 2026-12-09 06:25 EST): after the coordinator's facts of 05:31 EST
+
+- Lazy rescale (task #1619): 4 ms a forward in the Float32 one-slot layout (0.027 s a 15 s clip); bf16 slots saved
+  80 ms a forward and flickered 2.9 times. No cut. The rescale bucket (0.65 s a first + last clip) stays in the floor.
+- K-wait relay: ranked as row 6a, 0.1-0.2 s a 10 s clip (estimate, never built); under 0.3 s, no task of its own.
+- Low-res first forward (task #1617): not ranked. 10 s text at 2/3: 13.99 to 12.81 s, head dip 2.4-3.4 grey levels
+  over frames 1-8 (a new task traces it). On first + last the arm changes the camera take on seeds 42 and 43.
+- Exact exp in the streaming kernel: about +2 s a clip (1-3 s), estimate of tt-project/t1623/NOTES.md line 275; not
+  measured. The fast exp is 0.42-0.53 % of the op's 2.2-2.5 % error (same file, lines 288-299).
+- Floor at 6 dense forwards, corrected: 10 s text 13.2 s likely, 11.7 s best; 10 s first + last 14.5 s likely,
+  12.9 s best. Against 8.0 s: 4.9 s short at best, 6.5 s likely. Parshwa's 10 s text (13.54 s) needs 0.61 s: two or
+  three of rows 1, 3, 4, 5 at their likely values.
+- FLASH-BEYOND.txt updated to these numbers (header, sections 0, 1a, 1d, 2 row 6a, 4, 5, acceptance, conclusion).
+- Next step: none in this task; follow-ups A-E are in result.json.
