@@ -2,7 +2,8 @@
 # t1599, box side (f302 = OM-F3-GBH02, a TYO2 serving box): one FastH3 device job. It runs only as the command of a
 # broker job that bin/submit1599.sh queued (preemptable, -t at most 600 s), never by hand and never as a direct run:
 #   job1599.sh flash <tag> <budget s, 150..570> <label> <plan> [<file under tasks/ with more KEY=VALUE lines>]
-# Users first: it gives the chips back at once on SIGTERM (the broker's preempt) and when the stop file that sulphur's
+# Users first: it gives the chips back at once on SIGTERM (the broker's preempt; passed to the driver as its own stop
+# file, never as a SIGKILL: the driver closes the chips and this body waits for that) and when the stop file that sulphur's
 # guard names in TTP_YIELD_FILE appears; the driver also stops at its own deadline. Each of those is a clean end:
 # exit 0, the clips done and the caches stay, and jobs/<tag>/RESULT says DONE, STOPPED (send it again) or FAILED.
 # No reset, no chip write, no sudo; only this job's own child pid is ever signalled.
@@ -48,9 +49,13 @@ cd $O || end "FAILED no out folder" 3
 rm -f $ROOT/stopped $ROOT/done
 left=$((DL - $(date +%s)))
 say "start $JOB: label $LABEL, plan $PLAN, $left s to the deadline, tree $(cut -c1-12 $W/COMMIT), load $(cut -d' ' -f1 /proc/loadavg)"
-PID=
-WHY=
-stop() { WHY=$1; [ -n "$PID" ] && kill -TERM $PID 2> /dev/null; return 0; }
+# Stop path (after job 526 on f202; task 1598's fix, commit 0d5b8ccc61fb): a stop goes to the driver as a stop file,
+# which it takes without a kernel signal; SIGTERM follows after 4 s, a stack dump (SIGUSR1) after 8 s. This body never
+# sends SIGKILL and wraps the driver in no timeout(1): the driver closes the chips itself and this body waits for that
+# close. A driver that takes no stop is the broker's to end.
+PID=; WHY=; SENT=0; TERMSENT=; DUMPED=
+STOPF=$J/stop; rm -f $STOPF
+stop() { [ -n "$WHY" ] && return 0; WHY=$1; SENT=$(date +%s); echo "$WHY" > $STOPF; say "stopping the driver by its stop file: $WHY"; return 0; }
 trap 'stop "signal from the broker or the guard"' TERM HUP INT
 env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
   LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B TT_METAL_KERNEL_PATH=$W PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
@@ -59,23 +64,30 @@ env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp/
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 MINIMAX_H3_FLASH_PATH=$T/models/flash MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 \
   T1205_ROOT=$ROOT T1205_LABEL=$LABEL T1205_CASES=$T/in/cases.json T1205_FRAME=$T/in/frames/ex4-first.png \
   T1205_END=$T/in/frames/ex4-last.png T1205_PLAN=$PLAN T1205_OPT= T1205_SHA=$(cat $W/COMMIT) T1205_DEADLINE=$DL \
-  T1205_JOB=$JOB T1205_FIRST=flash \
+  T1205_JOB=$JOB T1205_FIRST=flash T1205_STOP_FILE=$STOPF \
   T1205_LIGHTX2V=$T/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors \
   T1205_ADAPTER=$T/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors "${EXTRA[@]}" \
-  nice -n 5 timeout -s TERM -k 15 $((left + 25)) \
-  $T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider --timeout=$((left + 20)) \
+  nice -n 5 $T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider --timeout=$((left + 20)) \
   "$DRV" -k test_t1205 > $J/flash.log 2>&1 &
-PID=$!
+PID=$!   # env execs nice, nice execs python: $! is the driver itself
 rc=0
 # Users first while the job holds the chips: the hold check sulphur named for this box (ROUTE's hold= line; a keyless,
 # read-only read of the box's own /health) is read every 2 s. Two busy reads in a row (a user job runs or waits, a
-# stream wants the box, or the other F3 box is not serving) and the driver gets SIGTERM now, long before the broker's
+# stream wants the box, or the other F3 box is not serving) and the driver gets its stop file now, long before the broker's
 # limit: it closes the chips itself and the job ends 0.
 HOLD=(); HL=$(sed -n 's/^hold=//p' $T/ROUTE 2> /dev/null | head -n 1)
 [ -n "$HL" ] && [ "$HL" != guard ] && read -r -a HOLD <<< "$HL"
 tick=0; busyn=0; lastv=
 while kill -0 $PID 2> /dev/null; do
-  # the stop file of sulphur's guard: serving wants the chips, so the driver gets SIGTERM now (its own pid only)
+  now=$(date +%s)
+  # the job's own time limit, 25 s past the driver's deadline (the driver had started a clip it could not end in time)
+  if [ -z "$WHY" ] && [ $now -ge $((DL + 25)) ]; then stop "the time limit of the job itself"; fi
+  if [ -n "$WHY" ] && [ -z "$TERMSENT" ] && [ $((now - SENT)) -ge 4 ]; then
+    say "the driver still runs 4 s after the stop file: SIGTERM to pid $PID"; kill -TERM $PID 2> /dev/null; TERMSENT=1
+  elif [ -n "$WHY" ] && [ -z "$DUMPED" ] && [ $((now - SENT)) -ge 8 ]; then
+    say "the driver still runs 8 s after the stop: SIGUSR1 for a stack dump, no SIGKILL from here"; kill -USR1 $PID 2> /dev/null; DUMPED=1
+  fi
+  # the stop file of sulphur's guard: serving wants the chips, so the driver gets its stop file now
   if [ -z "$WHY" ] && [ -n "$YF" ] && [ -e "$YF" ]; then say "stop file $YF: giving the chips back"; stop "stop file of sulphur's guard"; fi
   if [ -z "$WHY" ] && [ ${#HOLD[@]} -gt 0 ] && [ $((tick % 4)) = 0 ]; then
     timeout 20 "${HOLD[@]}" > $J/hold.out 2>&1; hr=$?
@@ -88,11 +100,9 @@ while kill -0 $PID 2> /dev/null; do
   sleep 0.5   # a signal's trap runs when this tick ends: at most half a second later
 done
 wait $PID; rc=$?
-# rc 124: timeout(1) ended the driver with SIGTERM 25 s past the deadline, because the driver had started a clip it could
-# not end in time (job 702: 35 s left, the warm clip began, the stop came in a kernel build). The driver closes the chips
-# on that signal, so it is a stop on time and a clean end (exit 0), never a failure for the broker. A kill after the
-# 15 s grace gives 137 and stays FAILED.
-[ $rc = 124 ] && [ -z "$WHY" ] && WHY="the time limit of the job itself"
+# A stop (the broker's signal, the guard's file, the hold check, the job's own time limit as with job 702) is a clean
+# end for the broker (exit 0) once the driver has closed the chips itself; this body waited for that above.
+[ -z "$WHY" ] || say "the driver ended $(($(date +%s) - SENT)) s after the stop, rc $rc: it closed the chips itself"
 rm -f $DRV
 cat $J/flash.log >> $ROOT/run.log
 passed=$(grep -acE '^=+ 1 passed' $J/flash.log)
@@ -104,7 +114,7 @@ if [ $rc = 0 ] && [ "$passed" -ge 1 ] && [ -e $ROOT/done ]; then
   end "DONE flash: $(cd $ROOT && ls $LABEL-*.json 2> /dev/null | tr '\n' ' ')" 0
 fi
 if [ $rc = 0 ] && [ "$passed" -ge 1 ]; then
-  end "STOPPED ${WHY:+by $WHY}${WHY:-on time}, send it again: $(head -c 300 $ROOT/stopped 2> /dev/null | tr '\n' ' ')" 0
+  end "STOPPED ${WHY:+by $WHY}$([ -n "$WHY" ] || echo "on time"), send it again: $(head -c 300 $ROOT/stopped 2> /dev/null | tr '\n' ' ')" 0
 fi
 if [ -n "$WHY" ]; then
   # a yield is a clean end for the broker (exit 0: no check, no reset); the clips done and the caches stay

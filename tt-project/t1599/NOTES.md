@@ -205,13 +205,45 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
 - `/READY`: never written; it exists neither on blx04 nor on f302. The READY text was only tested into
   `/home/smarton/fasth3/data/t1599/test/rows/READY`; send1599.sh writes `<lane>/READY`.
 
+## Run 6222 (06:15-06:50 EST 12-09): the stop path of task 1598 ported, the lane still shut
+
+- Woken by a false pass of the probe: sulphur's note b72fb8c1f33e17a6 (message 17291) has the word "Resume", but it and
+  7972095bbe1be582 (message 17281) free f202 only. f302 gets one more update of sulphur's first (its tasks 9870 and 9990
+  were queued at 06:45 EST). No free note for f302. Nothing was sent to f302, no ssh to it, no note to sulphur.
+- Coordinator updates (05:31, safety, 06:33 EST): no submit on f302 until all three hold: (1) sulphur's hold for f302's
+  rollout is over, by its free note (never a clock alone); (2) task 1639 (the continuation of 1598) has written
+  `STOPPATH: ok <commit>` in its progress notes and our job body uses that stop path and closes the device before it
+  exits, also when stopped; (3) right before each submit the idle check and a ready-and-idle read of the worker.
+  Broker only, preemptable, one job, 600 s at most.
+- Why: our old job body was a copy of the one killed on f202 (job 526) with the device open (a `timeout -k` wrapper
+  SIGKILLed the driver).
+- Done here, off the box:
+  - `job1599.sh`: the stop loop of `tt-project/t1598/job1598.sh` at 0d5b8ccc61fb. A stop (broker signal, users-first
+    hold check, own time limit) writes the stop file `$J/stop` (`T1205_STOP_FILE`); SIGTERM to the driver after 4 s;
+    SIGUSR1 (stack dump) after 8 s; never SIGKILL; no `timeout` wrapper. The driver closes the chips itself.
+  - `stoptest1599.sh`: stub test in `/home/smarton/fasth3/data/t1599/test/stoplane` (no device, no box). Cases `term`,
+    `deaf`, `hold`: 3 of 3 end with the driver's own close and body rc 0; `deaf` shows TERM 4 s and USR1 8 s after the stop.
+  - `stage1599.sh`: `driver()` takes `tt-project/t1598/drive_flash1598.py` from the commit in `tt-project/t1599/STOPPATH`;
+    mode `body` stages job1599.sh and that driver alone to the box (refuses a body with SIGKILL or `timeout -s`), prints
+    `BODY_OK <commit> <shas>`.
+  - `open1599.sh`: `stoppath()` reads the `STOPPATH: ok <hex>` line from task 1639's or 1598's record, then the runs'
+    progress notes of the last two days, then t1598/NOTES.md. `probe` passes only when a sulphur note newer than the
+    last one read has a word of release and f302 in one sentence AND that line exists (or the late time is over).
+    `open <note id>`: exit 4 without the line, exit 5 when job1598.sh at that commit differs from 0d5b8ccc61fb (port
+    again first), exit 3 when the body did not stage; else it stages the body under `ttp lock`, opens the lane and
+    files the receipts.
+- Never write a line `STOPPATH: ok <hex>` in a note of this task: the probe would take it for the proof.
+
 ## Exact next step (a light wake after the probe passes)
 
-1. `tt-project/harness/bin/ttp said --notes --days 1 -n 8 f302`: read sulphur's notes newer than the last one read.
-2. One says f302 is free for FastH3: `tt-project/t1599/open1599.sh open <that note's id>`. It writes READY onto the box
+1. `tt-project/harness/bin/ttp said --notes --days 1 -n 8 f302`: read sulphur's notes newer than message 17291.
+2. One says f302 is free for FastH3 (its hold for f302's rollout is over): `tt-project/t1599/open1599.sh open <that
+   note's id>`. It checks the STOPPATH line, stages the fixed job body and driver to the box, writes READY
    (send1599.sh ready), moves HOLD and READY.held aside, reads the gate once, sends the READY note, files the receipts
    on o634 and o639 and writes the done hand-off to $TTP_RUN_DIR/result.json. Then `tp-commit --check`.
-3. None does: `tt-project/t1599/open1599.sh rewait <id of the newest note read> 90` (progress on o634 and o639, a new
-   late time, the waiting hand-off). Past 10:30 EST with sulphur's tasks 9942, 9941 and 9870 all done and no note: ask
-   sulphur once, as a reply to its newest note, whether f302 is free (`ttp note --reply <id> "... [Authored by AI]"`).
-4. Send no job and no proof clip: the proof is done and byte-equal.
+3. None does, or `open` exits 4 or 3: `tt-project/t1599/open1599.sh rewait <id of the newest note read> 120` (progress
+   on o634 and o639, a new late time, the waiting hand-off). Exit 5: `rewait <id> 30` and ask for `wake_tier` standard
+   (the body must be ported again from the proven commit, then `stoptest1599.sh`).
+   Past 10:30 EST with sulphur's tasks 9870 and 9990 done and no note: ask sulphur once, as a reply to its newest
+   note, whether f302 is free (`ttp note --reply <id> "... [Authored by AI]"`).
+4. Send no job and no proof clip: the proof is done and byte-equal (f302 job 704 against blx04 job 366).

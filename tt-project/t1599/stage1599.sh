@@ -12,6 +12,16 @@ P=/home/smarton/fasth3/tt-metal/tt-project; G=/home/smarton/fasth3/tt-metal
 S=/home/smarton/fasth3/data/t1599/stage; SHA=ba296b215de653fbed0076d0a75e3e1915e176db
 B0=/home/smarton/fasth3/data/builds/f1d42f712847
 BOX=om-f3-gbh02; H3=/home/smarton/models/minimax-h3
+driver() {  # the driver at the commit of task 1598's proven stop path (tt-project/t1599/STOPPATH, written by open1599.sh)
+  local c; c=$(cut -d' ' -f1 $P/t1599/STOPPATH 2> /dev/null || true)
+  case $c in ''|*[!0-9a-f]*) echo "stage1599: no STOPPATH commit (task 1598's stop path is not proven yet): no driver is staged"; exit 2 ;; esac
+  mkdir -p $S/in
+  git -C $G show $c:tt-project/t1598/drive_flash1598.py > $S/in/drive_flash.py.new
+  grep -q T1205_STOP_FILE $S/in/drive_flash.py.new
+  grep -q '# READY1205' $S/in/drive_flash.py.new
+  python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' $S/in/drive_flash.py.new
+  mv $S/in/drive_flash.py.new $S/in/drive_flash.py
+}
 prep_small() {  # the small stage on blx04's disk only (no ssh, no LANE needed): the tip's tree, driver, lists, scripts
   mkdir -p $S/in/frames $S/bin $S/tasks
   W=$S/tree-${SHA:0:12}
@@ -21,7 +31,7 @@ prep_small() {  # the small stage on blx04's disk only (no ssh, no LANE needed):
     echo $SHA > $W.new/COMMIT; mv $W.new $W
   fi
   git -C $B0 diff --quiet $SHA -- ttnn tt_metal   # the build's sources are the tip's
-  cp $P/t1593/drive_flash1593.py $S/in/drive_flash.py   # t1526's driver plus the leaf writer; nothing in it names a box
+  driver   # t1593's driver (t1526's plus the leaf writer) plus task 1598's stop path; nothing in its code names a box
   echo T1588_BUILD=1 > $S/tasks/build.env
   cp $P/t1526/cases1526.json $S/in/cases.json
   cp /home/smarton/fasth3/data/t1444/frames/ex4-first.png /home/smarton/fasth3/data/t1444/frames/ex4-last.png $S/in/frames/
@@ -145,5 +155,20 @@ wrapper)
   $SSH $BOX "cd $T/bin && bash -n submit1599.sh.new && chmod +x submit1599.sh.new && mv submit1599.sh.new submit1599.sh && sha256sum submit1599.sh | cut -c1-16"
   sha256sum $P/t1599/submit1599.sh | cut -c1-16
   ;;
-*) echo "lane, small, build, tree, box, weights-fetch, more-fetch, adapters, cache, route or wrapper"; exit 2 ;;
+body)
+  # the job body and the driver alone, after the stop-path fix (job 526 on f202): temporary names beside them, then
+  # renamed over them. No job of ours runs on the box then: the lane's HOLD file is shut until open1599.sh open.
+  driver
+  bash -n $P/t1599/job1599.sh
+  grep -q 'T1205_STOP_FILE=\$STOPF' $P/t1599/job1599.sh
+  if grep -qE 'kill -(KILL|9)|timeout -s' $P/t1599/job1599.sh; then echo "body: job1599.sh still has a SIGKILL or a timeout(1)"; exit 3; fi
+  $SSH $BOX "[ \"\$(cat $T/LANE)\" = $T ]"
+  scp -q -o BatchMode=yes -o ConnectTimeout=15 $P/t1599/job1599.sh $BOX:$T/bin/job1599.sh.new
+  scp -q -o BatchMode=yes -o ConnectTimeout=15 $S/in/drive_flash.py $BOX:$T/in/drive_flash.py.new
+  a=$($SSH $BOX "cd $T && bash -n bin/job1599.sh.new && chmod +x bin/job1599.sh.new && mv bin/job1599.sh.new bin/job1599.sh && mv in/drive_flash.py.new in/drive_flash.py && sha256sum bin/job1599.sh in/drive_flash.py | cut -c1-16 | tr '\n' ' '")
+  b=$(sha256sum $P/t1599/job1599.sh $S/in/drive_flash.py | cut -c1-16 | tr '\n' ' ')
+  [ "$a" = "$b" ] || { echo "body: the box's copies differ from ours: $a / $b"; exit 3; }
+  echo "BODY_OK $(cut -d' ' -f1 $P/t1599/STOPPATH) $b"
+  ;;
+*) echo "lane, small, build, tree, box, weights-fetch, more-fetch, adapters, cache, route, wrapper or body"; exit 2 ;;
 esac

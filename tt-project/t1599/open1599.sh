@@ -5,12 +5,14 @@
 # shut on the box by its HOLD file and has no READY (READY.held is the finished text of 03:51 EST 12-09).
 #   open1599.sh probe      a retry_when: 0 once a note of sulphur newer than the last one read names f302 with a word of
 #                          release, or the late time is over (a run then reads the notes and judges); else one line, 1
-#   open1599.sh rewait <id of the newest note read> <minutes, 30..180>
+#   open1599.sh rewait <id of the newest note read> <minutes, 30..480>
 #                          not free yet: progress on o634 and o639, a new late time, the waiting hand-off
 #   open1599.sh open <id of sulphur's free note>
 #                          READY onto the box, HOLD and READY.held aside, the gate read once, the READY note, the receipts
 #                          and the done hand-off. Safe to run twice.
 # Only a run that has read sulphur's note as saying f302 is free calls open: no text match decides it. No job is sent here.
+# open also wants task 1598's stop path proven (note line `STOPPATH: ok <commit>` of task 1639) and stages our job body and
+# the driver of that commit before READY (exit 4: no line yet; 5: job1598.sh changed after BASE, port it first; 3: staging).
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; BOX=om-f3-gbh02; D=/home/smarton/fasth3/data/t1599
 TTP=$P/harness/bin/ttp
@@ -31,6 +33,20 @@ except Exception:
   done
   echo "$o"
 }
+G=/home/smarton/fasth3/tt-metal
+BASE=0d5b8ccc61fb   # task 1598's commit whose stop loop job1599.sh carries (checked by stoptest1599.sh on a stub driver)
+stoppath() {  # the commit of the note line `STOPPATH: ok <commit>` of task 1639 (the continuation of 1598), or nothing
+  local i c
+  for i in 1639 1598; do
+    c=$(timeout 15 $TTP task FastH3 show $i 2> /dev/null | grep -aoE 'STOPPATH: ok [0-9a-f]{7,40}' | tail -n 1 | cut -d' ' -f3)
+    [ -n "$c" ] && { echo "$c"; return 0; }
+  done
+  # the progress notes of the runs of the last two days (update of 06:33 EST 12-09); no note of task 1599 writes such a line
+  c=$(find $P/state/runs -mindepth 2 -maxdepth 2 -name progress.md -mmin -2880 2> /dev/null | sort -t/ -k1,1 -V \
+      | xargs -r grep -ahoE 'STOPPATH: ok [0-9a-f]{7,40}' 2> /dev/null | tail -n 1 | cut -d' ' -f3)
+  [ -n "$c" ] && { echo "$c"; return 0; }
+  grep -aoE 'STOPPATH: ok [0-9a-f]{7,40}' $P/t1598/NOTES.md 2> /dev/null | tail -n 1 | cut -d' ' -f3
+}
 case ${1:?probe, rewait or open} in
 probe)
   SEEN=17200; LATE=1796820300  # message 17200: sulphur's note d5b42ce215252d3b; 07:45 EST 12-09
@@ -42,17 +58,24 @@ try:
     d = json.load(sys.stdin)
     items = d if isinstance(d, list) else d.get("items", d.get("results", []))
     pat = re.compile(r"\bfree[sd]?\b|go ahead|\bopen\b|\bclear\b|released|\bresume|may (submit|send|use)", re.I)
+    box = re.compile(r"f302|both boxes|all boxes|f3 boxes|tyo2 boxes", re.I)
+    hit = lambda t: any(pat.search(s) and box.search(s) for s in re.split(r"(?<=[.!?])\s+", t))  # one sentence has both
     print(sum(1 for it in items if it.get("sender") == "sulphur" and str(it.get("id", "")).isdigit()
-              and int(it["id"]) > int(sys.argv[1]) and pat.search(it.get("text") or "")))
+              and int(it["id"]) > int(sys.argv[1]) and hit(it.get("text") or "")))
 except Exception:
     print(0)' "$SEEN" 2> /dev/null)
-  case ${n:-0} in 0|*[!0-9]*) echo "f302 lane: waiting for sulphur's note that f302 is free"; exit 1 ;; esac
-  echo "f302 lane: a newer note of sulphur names f302 with a word of release: read it"
+  # both must be there before a run is worth its money: sulphur's word, and the proven stop path (after job 526 on f202)
+  NY="f302 lane: waiting for sulphur's note that f302 is free and for the STOPPATH line of task 1639"
+  case ${n:-0} in 0|*[!0-9]*) echo "$(now): no newer note with a word of release" > $D/probe.last; echo "$NY"; exit 1 ;; esac
+  C=$(stoppath)
+  echo "$(now): $n newer note(s) with a word of release, STOPPATH commit ${C:-none}" > $D/probe.last
+  [ -n "$C" ] || { echo "$NY"; exit 1; }
+  echo "f302 lane: a newer note of sulphur names f302 with a word of release and the STOPPATH line is there ($C): read the note"
   ;;
 rewait)
   S=${2:?the id of the newest note read}; M=${3:?minutes}
   case "$S$M" in *[!0-9]*) echo "rewait: a message id and minutes"; exit 2 ;; esac
-  [ "$M" -ge 30 ] && [ "$M" -le 180 ] || { echo "rewait: 30..180 minutes"; exit 2; }
+  [ "$M" -ge 30 ] && [ "$M" -le 480 ] || { echo "rewait: 30..480 minutes"; exit 2; }
   R=$(out) || exit 2
   LATE=$(( $(date +%s) + M * 60 ))
   echo "$S $LATE" > $D/open.state.new && mv $D/open.state.new $D/open.state
@@ -66,10 +89,22 @@ open)
   NOTE=${2:?the id of the note that says f302 is free}
   case $NOTE in *[!A-Za-z0-9]*) echo "open: a note id"; exit 2 ;; esac
   R=$(out) || exit 2
+  # The three conditions of the coordinator's update of 12-09 (after job 526 on f202): (a) task 1598's stop path is proven
+  # (its note line) and our job body and driver are that fixed one, staged here; (b) sulphur's free note, read by the run
+  # that calls this; (c) the worker ready and idle right before each submit: submit1599.sh reads ROUTE's hold= and ready=.
+  C=$(stoppath); [ -n "$C" ] || { echo "open: no STOPPATH line of task 1639 or 1598 yet: the lane stays shut (open1599.sh rewait)"; exit 4; }
+  git -C $G cat-file -e "$C^{commit}" 2> /dev/null || { echo "open: commit $C of the STOPPATH line is not in this checkout"; exit 4; }
+  git -C $G diff --quiet $BASE $C -- tt-project/t1598/job1598.sh || { echo "open: job1598.sh changed between $BASE and $C: port that change into job1599.sh's stop loop, run stoptest1599.sh, set BASE, then open again"; exit 5; }
+  if [ "$(cut -d' ' -f1 $P/t1599/STOPPATH 2> /dev/null)" != "$C" ]; then
+    echo "$C task 1598's stop path, proven (note line STOPPATH: ok $C); job1599.sh carries its stop loop, the driver is its drive_flash1598.py" > $P/t1599/STOPPATH.new && mv $P/t1599/STOPPATH.new $P/t1599/STOPPATH
+    (cd $G && $P/harness/bin/tp-commit "tt-project: t1599 STOPPATH $C (the proven stop path our job body and driver carry)" tt-project/t1599/STOPPATH) 2>&1 | tail -n 1 | cut -c1-160
+  fi
+  $TTP lock $BOX -- $P/t1599/stage1599.sh body | tail -n 1 | grep '^BODY_OK ' || { echo "open: the fixed job body and driver were not staged on the box"; exit 3; }
   $P/t1599/send1599.sh ready | tail -n 1 | grep '^READY_OK ' || { echo "open: READY was not written"; exit 3; }
   SHA=$($TTP lock $BOX -- $SSH $BOX "cd $T && [ \"\$(cat LANE)\" = $T ] && { [ ! -e HOLD ] || mv -f HOLD HOLD.last; } && { [ ! -e READY.held ] || mv -f READY.held READY.held.last; } && [ ! -e HOLD ] && sha256sum READY | cut -c1-16") || { echo "open: the HOLD file was not moved aside"; exit 4; }
   SHA=$(printf '%s\n' "$SHA" | tail -n 1)
   LINE=$($P/t1599/send1599.sh check 2>&1 | tail -n 1 | cut -c1-200)
+  LINE="$LINE; the job body and driver on the box carry task 1598's proven stop path $C (stop file, no SIGKILL)"
   ST=$(states)
   if [ ! -e $D/opened ]; then
     $TTP note "READY: f302 $T/READY bytes equal: yes; opened $(now) after sulphur's note $NOTE; the gate reads now: $LINE" | tail -n 1 | cut -c1-160
