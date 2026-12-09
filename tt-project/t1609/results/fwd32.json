@@ -1,0 +1,8 @@
+{
+ "stage": "fwd32",
+ "note": {},
+ "torch": "2.14.0+cpu",
+ "threads": 16,
+ "v_vs_same_run_on_blx04": 7.674183930631423e-06,
+ "va_vs_same_run_on_blx04": 4.84925822770432e-06
+}
