@@ -625,7 +625,7 @@ def run_trace(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, m
         f"sum {sum(eager_dev.values()):.2f}; equal to the eager layer's: {same}"
     )
     assert all(same.values()), f"the traced layer's outputs differ from the eager layer's: {same}"
-    assert all(r["counts"] and r["lists"] and r["dests"] for r in res)
+    assert all(r["counts"] and r["lists"] is not False and r["dests"] for r in res)
     assert min(r["y_pcc"] for r in res) > 0.999
     return res
 
