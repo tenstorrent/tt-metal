@@ -5801,9 +5801,56 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   receivers' credit atomics landing at the sender during its responses (N15 `busy`, up to 64 x ATOM_TGT = 660 cycles),
   which the zones do not show on the path; its issue is 34 cycles per page against 44. Removing the credit term alone
   moves the price by -14.5..+7.5 % against G: not one term (§4 DRM-2).
-- **Status.** Recorded, not priced: `CH_MED` stays the il price until the drift is priced (r alone lowers every il price
+- **Status.** Superseded by §2.30 (NTP prices the read with the request-merge rule and the coupling). Before it:
+  recorded, not priced: `CH_MED` stayed the il price until the drift was priced (r alone lowers every il price
   but moves the picks deeper, which measure slower: die 0 m32 would pick pcn 3 ibw 8 at 1.029 of tt; experiment
   `fp_model/drm/ilsim/ilprice.py --mode fluid`).
+
+### 2.30 The il read priced by row groups and the measured request-merge rule (NTP, 2026-12-09)
+
+- **Why (release-blocking).** il_q27_inproj picked deep blocks that measure slower than tt-metal's best (p01t06 d0
+  m128: pcn 2 ibw 16 tt 69.2 us vs tt 67.3; m32: pcn 5 ibw 8 63.0 vs 59.1), while shallow configurations beat tt
+  (m32 pcn 3 ibw 5 58.3, m128 pcn 2 ibw 5 amm 61.8; four-die sweeps C / E). The CH_MED price was flat-to-falling with
+  depth where the measurement rises (§2.29, §4 DRM-1).
+- **The request-merge rule** [M] (exabox 266622, p01t06 d0 / d1, window probe on one door with readers in 1-6 rows of
+  the il box; `fp_model/ntp/`, NTP_REPORT §2-3): a merge whose output is backed up serves its waiting (input port,
+  request-VC class) streams in round robin, one request each. A row turning into the door column is one input, the
+  column from the north the other; at column 0 a row is one class (1 : 1), at column 9 a row's readers west of x 9 and
+  those that wrapped round the torus are two (2 : 1), so shares compound per merge from the door: 1/2, 1/4, ... at
+  (0, 11); 2/3, 2/9, ... at (9, 11). Inside a stream every reader gets the same share. Not strict: a stream that cannot
+  keep a request waiting gets its closed-loop rate behind the 72 requests queued below row 7 (8 door reads + 4 x 16
+  flits). Nothing backs up when everything in flight fits below the first merge: the door serves in arrival order.
+  Predicts 274 held-out row rates on both dies: median 2.2 %, 90th 4.6 %. VC number irrelevant; per-door VCs (bank & 3)
+  flatten the row order (the earlier "bank & 3 is worse", 33.0 vs 37.7, was the probe's per-request VC register write
+  in issue-bound cases, not the network).
+- **The depth mechanism** [M] (exabox 266831 / 266847 / 266863, the coupled replay with the op's compute and in0
+  rebuilt around the reads): the deep-block loss is the compute on the late (northern) rows gating the in0 window: +4.5
+  to +6.2 us at M128 ibw 16 (as the op over its replay, +4.5 to +4.9), while the in0 multicast data into the same
+  cores costs nothing (+0.0 to +0.6 us, with and without the sender's prefetch). Cross-column head-of-line blocking
+  (each row's requests to one door column only, same per-column load) does not change the throughput (76.6 vs 76.8 k
+  cycles at ibw 5, 79.0 vs 77.7 at 16); it weakens the row order, which with both columns is the product of two
+  columns' geometric shares.
+- **The price** (C++ `cost1d::simulate` / _pyref `_mode1d.simulate`, branch `il_applies`: an in-place DRAM-interleaved
+  weight, page k Nt + n, one device, die geometry known): the readers' row groups (physical row, side of x 9) through
+  the two door columns' request queues (request VC 1 for every door: a column's four doors are one queue of 4 r, C =
+  32 + 16 x hops requests below its first merge, filled by the rule), r = min(door 60.2 GB/s, link payload / f_L) per
+  bank (§2.29); issue 108 + 40.5 per request (HRV job G), round trip 437 (DRM); a time-stepped fluid (8 cycles). Each
+  group's block starts once its own block k - nslot1 is computed; every group computes block k once its in1 and the in0
+  flag have landed and its block k - 1 is done; the in0 sender is simulate's own chain (credits, DRAM read with the
+  3-slot prefetch, multicast, flag, its own core's slots). Output phase as before. Lower bound: the bytes per bank at
+  r(F_MAX). Nothing fitted; constants are measured hardware properties or counts.
+- **The clock** [M] (266863: the op's own RISC-V wall clock over host time in a 600-call traced burst, `ntp_clk.py`):
+  M32 p3 1.346-1.347 GHz (no throttle), M128 p2 amm ibw 5 / 8 / 16 1.326 / 1.329 / 1.335 GHz (d0), 1.325 / 1.333 /
+  1.340 (d1). The default (p03t08) contour prices them at 1.242 / 1.260 / 1.283; the dies' own calibrated contours
+  (HRV job I) at 1.303 / 1.312 / 1.323 with the old activity form. The il read's TDP activity now counts its cycles by
+  FPU duty with ACT's measured points below the 2D range (`DUTY_K_IL`, §2.28): 1.312 / 1.309 / 1.322 calibrated. The
+  1D activity of other weights is unchanged (ACT's 1D form stays unlanded, §2.28). The remaining ~1 % is §4 NTP-2.
+- **Against the sweeps** (60 blind amm configurations per M, four dies, `fp_model/ntp/scripts/ntp_eval.py`): the
+  planner's pick, old -> new, measured: d0 m32 60.7 -> 58.3 (the measured best; tt 59.1), m128 69.2 -> 63.8 (tt 67.3);
+  d1 m32 63.2 -> 63.2 (tt 63.6), m128 70.9 -> 68.5 (tt 70.7). Rank correlation m128 0.87-0.92 -> 0.94-0.95.
+- **Parity** (sandbox, `fp_model/ntp/sb/ntp_parity.sh`): il cost replay (`cost_trace.py --il`, 7 problems on d0 / d1 /
+  Galaxy geometries: 3495 calls) bit-exact; programs + call path QB2 grid GREEN; the rest of the sets unchanged.
+- **Debug hook** `1D_ILQ=0` (C++ + _pyref): the CH_MED price (A / B only).
 
 ## 3. Rejected or removed: do not retry
 
@@ -6652,7 +6699,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **ACT-1: power per cycle beyond the FPU duty (§2.28).** At equal duty, LoFi sub 4x1 runs at k 0.95-0.96 and the il128
   shape at 0.89 (d 0.70); DUTY_K has one curve per precision. A second activity term (pack / unpack per output tile?)
   is unmeasured.
-- **DRM-1: the il read's coupled drift (§2.29).** The rate is the row-11 response link (fluid, no constant); the depth
+- **DRM-1: the il read's coupled drift (§2.29); priced by NTP (§2.30), residual NTP-1.** The rate is the row-11 response link (fluid, no constant); the depth
   penalty is the readers' drift under the 2-slot in0 window with unfair service at the binding links (coupled replay W
   2 = the op within 1.5-3.8 k cycles). A price needs each reader's share at the binding links under the routers' round
   robin (the fluid's coupled rate is the upper bound; ISR-6's cycle model with ttsim's rules reproduces the depth
@@ -6678,6 +6725,16 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     (1.05-1.11). Door acceptance depth (8 / 16 / 64) and the low-throughput credit rule do not move it.
   - So the drift needs a link-level flow-control model (blocked 18-flit packets on finite buffers) that matches both
     the merge probe and the 8-bank probe; none of the three does. Not priced.
+- **NTP-1: the il price's residual depth penalty (§2.30).** Priced with the request-merge rule, the coupled read, the
+  in0 chain and every row group's compute, the il configurations still come out short at deep blocks: -5 to -14 % at
+  ibw 10-20 (M128 pcn 2 amm ibw 5 / 8 / 16 on d0: +2.8 / -5.4 / -9.4 %; about 2 x t_blk missing), and the free
+  replay's far rows land up to 2x later than the model. The base rate is the fluid bound (60.44 / f_L), 3-6 % above the
+  replays' main phase. Measured, not yet priced: the coupled replay with the op's compute reproduces the loss (+4.5 to
+  +6.2 us at M128 ibw 16) where the model gives +2 to +5. The picks it makes beat tt-metal on the measured sweeps; the
+  measured best (pcn 2 ibw 4-5 amm at M128, pcn 5 ibw 5 at M32 on d1-d3) is not yet the pick.
+- **NTP-2: the il clock (§2.30).** On the dies' own contours the il read's activity (duty form, DUTY_K_IL) prices M128
+  ibw 5-16 at 1.309-1.324 GHz against 1.325-1.340 measured (~1 % low); on the default contour 1.25-1.28. A power
+  term beyond duty for these shapes (ACT-1) or the contour; unmeasured.
 - **DRM-2: the m128 tt in0 chain (§2.29).** Zone data per stage on dies 0 / 1; the price's credit-landing term and the
   per-page issue (34 vs 44 cycles) disagree with it, in opposite directions.
 - **TRC-4 (for MAIN): the contract's model-like number.** Add the 40-call timing to `vs_strong.py` (P = (40 u40 - 10

@@ -1050,7 +1050,7 @@ double in0_door_wait(const Cfg& cfg, int64_t Nt, int64_t pcn, int64_t w_tb, cons
 // Python reference (parity).
 namespace {
 
-constexpr double IL_DOOR_GBPS = 60.2, IL_RT = 437.0, IL_ISS0 = 108.0, IL_ISS = 40.5, IL_DT = 8.0;
+constexpr double IL_DOOR_GBPS = 60.2, IL_RT = 437.0, IL_ISS0 = 108.0, IL_ISS = 40.5, IL_DT = 8.0, IL_T_REF = 100000.0;
 constexpr int IL_DOOR_RD = 8, IL_BUF = 16, IL_GX = 17, IL_GY = 12;
 
 bool il_enabled() { return debug::get_or("1D_ILQ", "") != "0"; }
@@ -1194,11 +1194,12 @@ double il_sum(const std::vector<double>& v) {
 
 // il_coupled: the read's fluid. gate(g, k, land) -> the earliest start of group g's block k (nullopt: not known yet)
 template <class Gate>
-std::vector<std::vector<std::optional<double>>> il_coupled(const IlGroups& G, int64_t nb, int64_t w_tb, double R,
-                                                           Gate&& gate) {
+std::vector<std::vector<std::optional<double>>> il_coupled(const IlGroups& G, int64_t Kt, int64_t Nt, int64_t nb,
+                                                           int64_t w_tb, double R, Gate&& gate) {
     const int64_t ng = int64_t(G.keys.size());
     const double Rs = 4.0 * R;
-    const double dt = IL_DT;
+    // _mode1d: IL_DT x ceil(read bound / IL_T_REF) (numerics only)
+    const double dt = IL_DT * double(std::max<int64_t>(1, int64_t(std::ceil(double(Kt * Nt * w_tb) / 8.0 / R / IL_T_REF))));
     std::vector<int64_t> blk(ng, 0), ptr(ng, 0);
     std::vector<double> start(ng, 0.0), left(ng, 0.0), wait(ng, 0.0);
     std::vector<bool> started(ng, true), done(ng, false);
@@ -1533,7 +1534,7 @@ IlOut simulate_il(int64_t Kt, int64_t Nt, int64_t w_tb, const Cfg& cfg, double f
         }
         return Ce[g][k - nslot1];
     };
-    const auto land = il_coupled(G, nb, w_tb, R, gate);
+    const auto land = il_coupled(G, Kt, Nt, nb, w_tb, R, gate);
     advance(land);
     IlOut o;
     double C_last = NEG, last = NEG, B0 = NEG;

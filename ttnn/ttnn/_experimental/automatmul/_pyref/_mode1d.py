@@ -928,7 +928,9 @@ IL_RT = 437.0         # unloaded request round trip, cycles [M] DRM 263451
 IL_ISS0, IL_ISS = 108.0, 40.5  # the il reader's issue: per block, per request (cycles) [M] HRV job G
 IL_DOOR_RD = 8        # reads a door accepts (the light-stream latency below row 7: 72 = 8 + 4 x 16 queued) [M] NTP 266622
 IL_BUF = 16           # flits per router input VC buffer (one request = one flit) [B] ttsim / NTP 266622
-IL_DT = 8.0           # time step of the read's fluid (cycles)
+IL_DT = 8.0           # time step of the read's fluid (cycles), for reads up to IL_T_REF cycles; longer reads step
+IL_T_REF = 100000.0   # IL_DT x ceil(read bound / IL_T_REF) (numerics only: il_q27's read keeps 8; the 62080-column
+#                       head's ~1.1 M-cycle read steps 96, its plan 190 s -> ~15 s on the device)
 IL_GX, IL_GY = 17, 12
 
 
@@ -1041,7 +1043,7 @@ def il_coupled(geo, Nt, pcn, w_tb, Kt, ibw, R, gate_fn):
     G = len(keys)
     nb = Kt // ibw
     Rs = 4.0 * R
-    dt = IL_DT
+    dt = IL_DT * max(1, math.ceil(Kt * Nt * w_tb / 8.0 / R / IL_T_REF))
     blk = [0] * G
     start = [0.0] * G
     ptr = [0] * G
