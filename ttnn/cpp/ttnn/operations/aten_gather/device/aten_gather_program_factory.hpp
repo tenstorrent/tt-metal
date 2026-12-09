@@ -19,8 +19,8 @@ constexpr const char* kKernelDir = "ttnn/cpp/ttnn/operations/aten_gather/device/
 
 // One factory per realization (planner::Realization). Each create_descriptor reads planner::solve_plan (const&) and
 // builds the Python descriptor of that realization; each override_runtime_arguments writes only the tensor
-// addresses (common-arg address slots, and per-core address slots where the args header keeps them per core),
-// skipping the writes when they repeat the last hit. The kernel indices are those of the args header.
+// addresses (common-arg address slots), skipping the writes when they repeat the last hit. The kernel indices are
+// those of the args header.
 #define ATEN_GATHER_DECLARE_FACTORY(Name)                                                        \
     struct Name {                                                                                \
         static tt::tt_metal::ProgramDescriptor create_descriptor(                                \
@@ -39,17 +39,21 @@ ATEN_GATHER_DECLARE_FACTORY(TileGatherProgramFactory);
 ATEN_GATHER_DECLARE_FACTORY(ColSelectProgramFactory);
 ATEN_GATHER_DECLARE_FACTORY(GatherStagedProgramFactory);
 ATEN_GATHER_DECLARE_FACTORY(GatherDirectProgramFactory);
+// The span realization with the NoC read split (the east reader / writer pair after the west one). The same descriptor
+// as RowGatherSpanProgramFactory; the alternative records the split, so a hit knows the kernels without the planner.
+ATEN_GATHER_DECLARE_FACTORY(RowGatherSpanSplitProgramFactory);
 
 #undef ATEN_GATHER_DECLARE_FACTORY
 
-// The device operation's program_factory_t, in planner::Realization order (select_program_factory maps
-// solve_plan(...).realization to the alternative of the same index).
+// The device operation's program_factory_t: planner::Realization order, then the span realization's split form
+// (select_program_factory maps solve_plan(...).realization, and for the span realization its split_read_nocs).
 using AtenGatherProgramFactories = std::variant<
     RowGatherSpanProgramFactory,
     RowGatherColumnProgramFactory,
     TileGatherProgramFactory,
     ColSelectProgramFactory,
     GatherStagedProgramFactory,
-    GatherDirectProgramFactory>;
+    GatherDirectProgramFactory,
+    RowGatherSpanSplitProgramFactory>;
 
 }  // namespace ttnn::operations::aten_gather

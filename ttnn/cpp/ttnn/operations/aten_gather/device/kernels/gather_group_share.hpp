@@ -22,10 +22,11 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "aten_gather_args.hpp"
 
 struct GsBlock {
-    static constexpr uint32_t MASK_WORDS = 4;  // groups of <= 128 participants
-    static constexpr uint32_t WORDS = 7 + MASK_WORDS;
+    static constexpr uint32_t MASK_WORDS = ::aten_gather::GS_MASK_WORDS;  // groups of <= 128 participants
+    static constexpr uint32_t WORDS = ::aten_gather::GS_BLOCK_WORDS;      // the 7 scalars below, then the mask
     uint32_t p0, p1, first_slot, u0, nu, off, bytes;
     uint32_t mask[MASK_WORDS];
 

@@ -32,8 +32,6 @@ constexpr uint32_t kFaceH = tt::constants::FACE_HEIGHT;
 constexpr uint32_t kFaceW = tt::constants::FACE_WIDTH;
 
 // row_gather span realization
-constexpr uint32_t kHeaderBytes =
-    ((STAGING_ROWS * sizeof(uint32_t) + LANDING_ALIGN_BYTES - 1) / LANDING_ALIGN_BYTES) * LANDING_ALIGN_BYTES;
 constexpr uint32_t kReaderMoveRows = STAGING_ROWS / 2;  // the reader moves half of a full staging page's rows
 constexpr uint32_t kNocSplitMinSpans = 1280;            // span reads per call: the NoC read split's break-even
 constexpr uint32_t kNocSplitMinRows = 16;               // mean valid rows per output tile for the NoC read split
@@ -43,20 +41,17 @@ constexpr uint32_t kPlacementNarrowCentred = 2;  // the sparse_write programs' r
 // row_gather column-resident realization
 constexpr uint32_t kColMinReuse = 2;
 constexpr uint32_t kColMinReuse4B = 4;
-constexpr uint32_t kColBudgetBytes = 640 * 1024;  // resident column bytes per core
-constexpr double kColLoaderNcFrac = 0.4;          // a loading core's NCRISC share of its tiles
-// tile_gather
-constexpr uint32_t kTgHeaderBytes = LANDING_ALIGN_BYTES;
+constexpr double kColLoaderNcFrac = 0.4;  // a loading core's NCRISC share of its tiles
 // col_select
 constexpr uint32_t kCsRowBudget = 768 * 1024;  // row stage: CS_STAGE_DEPTH x row bytes of L1 at most
 constexpr uint32_t kCsGroupMax = 16;           // row stage: participants per group at most
-constexpr uint32_t kCsMaskWords = ::aten_gather::CS_BLOCK_WORDS - 6;
+constexpr uint32_t kCsMaskWords = ::aten_gather::CS_MASK_WORDS;
 // gather
-constexpr uint32_t kGsMaskWords = ::aten_gather::GS_BLOCK_WORDS - 7;
+constexpr uint32_t kGsMaskWords = ::aten_gather::GS_MASK_WORDS;
 constexpr uint32_t kGsMinRereadBytes = 8 * 1024;
 constexpr uint64_t kSharedRowMinRereadBytes = 1ULL << 20U;
 constexpr double kDirectMaxRatio = 1.5;
-constexpr uint32_t kDirectLane = 64;  // landing bytes per element (gather_direct.hpp LANE)
+constexpr uint32_t kDirectLane = ::aten_gather::DIRECT_LANE_BYTES;  // landing bytes per element (gather_direct LANE)
 constexpr uint32_t kSparseWritesMaxRows = kFaceH;
 constexpr uint32_t kTriscMinOutRows = 2;
 constexpr std::array<uint32_t, 5> kPickCumTrisc{51, 102, 154, 205, 256};
@@ -440,7 +435,7 @@ std::optional<std::array<uint32_t, 3>> grouped_plan(const RowGatherGeometry& g, 
 
 bool span_rows(const RowGatherGeometry& g, CoreCoord grid) {
     const double reuse = static_cast<double>(g.mpk) * g.tensor_rows / g.x_tile_rows;
-    return reuse < (g.elem_bytes == 2 ? kColMinReuse : kColMinReuse4B) || g.col_bytes > kColBudgetBytes ||
+    return reuse < (g.elem_bytes == 2 ? kColMinReuse : kColMinReuse4B) || g.col_bytes > COL_BUDGET_BYTES ||
            g.x_tile_rows > NOC_MAX_TRANSACTION_ID_COUNT || !grouped_plan(g, grid).has_value();
 }
 
@@ -492,8 +487,7 @@ void plan_row_gather_span(const Ctx& c, const RowGatherGeometry& g, AtenGatherPl
     const auto x0 = static_cast<uint32_t>(box.start_coord.x);
     const auto gx = static_cast<uint32_t>(box.end_coord.x - box.start_coord.x + 1);
     sp.split_read_nocs = split_read_nocs(c, g, plan.assignment, gx, x0);
-    sp.ids_keys = 0;
-    sp.staging_page_bytes = kHeaderBytes + (STAGING_ROWS * g.slot_bytes);
+    sp.staging_page_bytes = HEADER_BYTES + (STAGING_ROWS * g.slot_bytes);
     const uint32_t first_page_rows = std::min({kTileH, g.tensor_rows, STAGING_ROWS});
     sp.reader_move_rows = (first_page_rows * kReaderMoveRows / STAGING_ROWS >= 1) ? kReaderMoveRows : 0U;
     if (sp.direct || sp.sparse_write) {
@@ -514,7 +508,7 @@ void plan_row_gather_span(const Ctx& c, const RowGatherGeometry& g, AtenGatherPl
 
 void plan_row_gather_column(const Ctx& c, const RowGatherGeometry& g, AtenGatherPlan& plan) {
     TT_FATAL(
-        g.col_bytes <= kColBudgetBytes && g.x_tile_rows <= NOC_MAX_TRANSACTION_ID_COUNT,
+        g.col_bytes <= COL_BUDGET_BYTES && g.x_tile_rows <= NOC_MAX_TRANSACTION_ID_COUNT,
         "row_gather: the column cannot be resident");
     const auto [gw, gh, nx] = *grouped_plan(g, c.grid);
     RowGatherColumnPlan cp;
@@ -620,7 +614,7 @@ void plan_tile_gather(const Ctx& c, AtenGatherPlan& plan) {
     TT_FATAL(output_pages(c) == tp.num_tiles, "tile_gather: {} pages vs {}", output_pages(c), tp.num_tiles);
     tp.tile_bytes = output_page_bytes(c);
     TT_FATAL(tp.tile_bytes == dg.x_page_bytes, "whole x tiles are output tiles");
-    tp.page_bytes = kTgHeaderBytes + tp.tile_bytes;
+    tp.page_bytes = TG_HEADER_BYTES + tp.tile_bytes;
     TT_FATAL(tp.page_bytes % LANDING_ALIGN_BYTES == 0, "tile_gather: page bytes {}", tp.page_bytes);
     tp.mat_col_tiles = from_end(c.x_padded, 1) / kTileW;
     tp.last_rows = last_valid(from_end(xs, 2), kTileH);
@@ -635,7 +629,7 @@ void plan_tile_gather(const Ctx& c, AtenGatherPlan& plan) {
     plan.rect = CoreRangeSet(place_rectangle(tp.num_tiles, c.grid, kPlacementOrigin));
     plan.assignment = work_assignment(plan.rect, tp.num_tiles);
     plan.realization = Realization::TileGather;
-    plan.detail = std::move(tp);
+    plan.detail = tp;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1032,7 +1026,7 @@ void plan_gather_direct(const Ctx& c, const DtypeGeo& dg, const GatherGeometry& 
     plan.rect = CoreRangeSet(place_rectangle(g.num_tiles, c.grid, kPlacementOrigin));
     plan.assignment = work_assignment(plan.rect, g.num_tiles);
     plan.realization = Realization::GatherDirect;
-    plan.detail = std::move(dp);
+    plan.detail = dp;
 }
 
 void plan_gather(const Ctx& c, Regime regime, AtenGatherPlan& plan) {

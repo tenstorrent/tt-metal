@@ -68,6 +68,7 @@ using namespace row_gather;
 
 void kernel_main() {
     namespace ct = ::aten_gather::row_gather_column::ct;
+    namespace common = ::aten_gather::row_gather_column::common;
     namespace rt = ::aten_gather::row_gather_column::rt;
     constexpr bool loader = get_compile_time_arg_val(ct::LOADER) != 0;
     constexpr uint32_t cb_ids = get_compile_time_arg_val(ct::CB_IDS);
@@ -102,23 +103,23 @@ void kernel_main() {
     static_assert(face_row_bytes % NOC_L1_READ_ALIGNMENT_BYTES == 0);
     static_assert(out_depth >= 2 && tile_bytes <= NOC_MAX_BURST_SIZE);
 
-    const uint32_t x_addr = get_arg_val<uint32_t>(rt::X_ADDR);
-    const uint32_t index_addr = get_arg_val<uint32_t>(rt::INDEX_ADDR);
-    const uint32_t out_addr = get_arg_val<uint32_t>(rt::OUT_ADDR);
-    const uint32_t table_rows = get_arg_val<uint32_t>(rt::TABLE_ROWS);
-    const uint32_t tensor_rows = get_arg_val<uint32_t>(rt::TENSOR_ROWS);
-    const uint32_t tensor_row_tiles = get_arg_val<uint32_t>(rt::TENSOR_ROW_TILES);
-    const uint32_t tensor_col_tiles = get_arg_val<uint32_t>(rt::TENSOR_COL_TILES);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
+    const uint32_t index_addr = get_common_arg_val<uint32_t>(common::INDEX_ADDR);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(common::OUT_ADDR);
+    const uint32_t table_rows = get_common_arg_val<uint32_t>(common::TABLE_ROWS);
+    const uint32_t tensor_rows = get_common_arg_val<uint32_t>(common::TENSOR_ROWS);
+    const uint32_t tensor_row_tiles = get_common_arg_val<uint32_t>(common::TENSOR_ROW_TILES);
+    const uint32_t tensor_col_tiles = get_common_arg_val<uint32_t>(common::TENSOR_COL_TILES);
     const uint32_t first_unit = get_arg_val<uint32_t>(rt::FIRST_UNIT);
     const uint32_t num_units = get_arg_val<uint32_t>(rt::NUM_UNITS);
-    const uint32_t x_matrix_pages = get_arg_val<uint32_t>(rt::X_MATRIX_PAGES);
-    const uint32_t ids_rows = get_arg_val<uint32_t>(rt::IDS_ROWS);
-    const uint32_t ids_b = get_arg_val<uint32_t>(rt::IDS_B);
-    const uint32_t ids_row_tiles = get_arg_val<uint32_t>(rt::IDS_ROW_TILES);
-    const uint32_t ids_col_tiles = get_arg_val<uint32_t>(rt::IDS_COL_TILES);
-    const uint32_t x_tile_rows = get_arg_val<uint32_t>(rt::X_TILE_ROWS);
-    const uint32_t units_per_key = get_arg_val<uint32_t>(rt::UNITS_PER_KEY);
-    const uint32_t mpk = get_arg_val<uint32_t>(rt::MPK);
+    const uint32_t x_matrix_pages = get_common_arg_val<uint32_t>(common::X_MATRIX_PAGES);
+    const uint32_t ids_rows = get_common_arg_val<uint32_t>(common::IDS_ROWS);
+    const uint32_t ids_b = get_common_arg_val<uint32_t>(common::IDS_B);
+    const uint32_t ids_row_tiles = get_common_arg_val<uint32_t>(common::IDS_ROW_TILES);
+    const uint32_t ids_col_tiles = get_common_arg_val<uint32_t>(common::IDS_COL_TILES);
+    const uint32_t x_tile_rows = get_common_arg_val<uint32_t>(common::X_TILE_ROWS);
+    const uint32_t units_per_key = get_common_arg_val<uint32_t>(common::UNITS_PER_KEY);
+    const uint32_t mpk = get_common_arg_val<uint32_t>(common::MPK);
     const uint32_t share_role = get_arg_val<uint32_t>(rt::SHARE_ROLE);
     const uint32_t mc_x0 = get_arg_val<uint32_t>(rt::MC_X0);
     const uint32_t mc_y0 = get_arg_val<uint32_t>(rt::MC_Y0);
@@ -126,7 +127,7 @@ void kernel_main() {
     const uint32_t mc_y1 = get_arg_val<uint32_t>(rt::MC_Y1);
     const uint32_t mc_dests = get_arg_val<uint32_t>(rt::MC_DESTS);
     const uint32_t mc_loopback = get_arg_val<uint32_t>(rt::MC_LOOPBACK);
-    const uint32_t sem_id = get_arg_val<uint32_t>(rt::SEM_ID);
+    const uint32_t sem_id = get_common_arg_val<uint32_t>(common::SEM_ID);
     const uint32_t my_first = get_arg_val<uint32_t>(rt::MY_FIRST);  // this RISC's units: [my_first, my_first + my_n)
     const uint32_t my_n = get_arg_val<uint32_t>(rt::MY_N);
 

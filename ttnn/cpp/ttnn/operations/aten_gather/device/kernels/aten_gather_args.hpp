@@ -18,14 +18,17 @@ namespace aten_gather {
 // ---------------------------------------------------------------------------------------------------------------
 // Shared device geometry (gather_pick.hpp)
 // ---------------------------------------------------------------------------------------------------------------
-constexpr uint32_t MAX_MAP_DIMS = 6;                          // gather::MAX_MAP_DIMS
-constexpr uint32_t GEOMETRY_WORDS = 12 + (4 * MAX_MAP_DIMS);  // gather::Geometry::WORDS
+constexpr uint32_t MAX_MAP_DIMS = 6;                          // gather::MAX_MAP_DIMS: rank <= 8, <= 6 leading dims
+constexpr uint32_t GEOMETRY_WORDS = 12 + (4 * MAX_MAP_DIMS);  // gather::Geometry::WORDS: 12 scalars, two maps
 constexpr uint32_t GEOMETRY_HEAD_WORDS = 2;                   // core_first, core_num
 constexpr uint32_t GEOMETRY_SHARED_WORDS = GEOMETRY_WORDS - GEOMETRY_HEAD_WORDS;
-constexpr uint32_t CS_BLOCK_WORDS = 6 + 4;  // CsBlock::WORDS (col_select_share.hpp)
-constexpr uint32_t GS_BLOCK_WORDS = 7 + 4;  // GsBlock::WORDS (gather_group_share.hpp)
-constexpr uint32_t CS_STAGE_DEPTH = 2;      // col_select row stage: CsBlock entries per core
-constexpr uint32_t GS_BLOCKS = 2;           // gather group share: GsBlock entries per core
+constexpr uint32_t CS_MASK_WORDS = 4;                   // CsBlock::MASK_WORDS: groups of <= 128 participants
+constexpr uint32_t CS_BLOCK_WORDS = 6 + CS_MASK_WORDS;  // CsBlock::WORDS (col_select_share.hpp)
+constexpr uint32_t GS_MASK_WORDS = 4;                   // GsBlock::MASK_WORDS: groups of <= 128 participants
+constexpr uint32_t GS_BLOCK_WORDS = 7 + GS_MASK_WORDS;  // GsBlock::WORDS (gather_group_share.hpp)
+constexpr uint32_t CS_STAGE_DEPTH = 2;                  // col_select row stage: CsBlock entries per core
+constexpr uint32_t GS_BLOCKS = 2;                       // gather group share: GsBlock entries per core
+constexpr uint32_t DIRECT_LANE_BYTES = 64;              // gather_direct::LANE: landing bytes per element
 
 // gather_pick.hpp regimes (CT arg REGIME)
 namespace regime {
@@ -142,7 +145,7 @@ enum : uint32_t { FIRST_TILE, NUM_TILES, COUNT };
 }  // namespace row_gather
 
 // ===============================================================================================================
-// row_gather, column-resident realization (row_gather_column.cpp on both RISCs); no common args
+// row_gather, column-resident realization (row_gather_column.cpp on both RISCs)
 // ===============================================================================================================
 namespace row_gather_column {
 namespace cb {
@@ -178,8 +181,8 @@ enum : uint32_t {
     COUNT
 };
 }  // namespace ct
-// Per-core (the same layout on both kernels; addresses as Buffer*).
-namespace rt {
+// Common (the same layout and values on both kernels; addresses as Buffer*).
+namespace common {
 enum : uint32_t {
     X_ADDR,
     INDEX_ADDR,
@@ -188,8 +191,6 @@ enum : uint32_t {
     TENSOR_ROWS,
     TENSOR_ROW_TILES,
     TENSOR_COL_TILES,
-    FIRST_UNIT,
-    NUM_UNITS,
     X_MATRIX_PAGES,
     IDS_ROWS,
     IDS_B,
@@ -198,6 +199,15 @@ enum : uint32_t {
     X_TILE_ROWS,
     UNITS_PER_KEY,
     MPK,
+    SEM_ID,
+    COUNT
+};
+}  // namespace common
+// Per-core (the same layout on both kernels).
+namespace rt {
+enum : uint32_t {
+    FIRST_UNIT,
+    NUM_UNITS,
     SHARE_ROLE,
     MC_X0,
     MC_Y0,
@@ -205,7 +215,6 @@ enum : uint32_t {
     MC_Y1,
     MC_DESTS,
     MC_LOOPBACK,
-    SEM_ID,
     MY_FIRST,
     MY_N,
     COUNT
@@ -446,19 +455,26 @@ enum : uint32_t {
     COUNT
 };
 }  // namespace reader_ct
-// Common: addresses, then (group share) the NoC table from NOC_TABLE.
+// Common: addresses, the shared row's root core (NoC coordinates), the Geometry's shared words
+// (GEOMETRY_SHARED_WORDS) from GEOMETRY_SHARED, then (group share) the NoC table from NOC_TABLE.
 namespace reader_common {
-enum : uint32_t { X_ADDR, INDEX_ADDR, NOC_TABLE, COUNT = NOC_TABLE };
+enum : uint32_t {
+    X_ADDR,
+    INDEX_ADDR,
+    ROOT_X,
+    ROOT_Y,
+    GEOMETRY_SHARED,
+    NOC_TABLE = GEOMETRY_SHARED + GEOMETRY_SHARED_WORDS,
+    COUNT = NOC_TABLE
+};
 }  // namespace reader_common
-// Per-core: Geometry (GEOMETRY_WORDS) from GEOMETRY, the shared-row slots, then (group share) GS_ME and GS_BLOCKS
-// GsBlocks of GS_BLOCK_WORDS; the stage_mcast channel (when attached) appends after them.
+// Per-core: the Geometry's head (GEOMETRY_HEAD_WORDS) from GEOMETRY, the shared-row slots, then (group share) GS_ME
+// and GS_BLOCKS GsBlocks of GS_BLOCK_WORDS; the stage_mcast channel (when attached) appends after them.
 namespace reader_rt {
 enum : uint32_t {
     GEOMETRY,
-    SLICE_FIRST = GEOMETRY + GEOMETRY_WORDS,
+    SLICE_FIRST = GEOMETRY + GEOMETRY_HEAD_WORDS,
     SLICE_UNITS,
-    ROOT_X,
-    ROOT_Y,
     GATHERED,
     GS_ME,
     GS_BLOCK0,
@@ -493,11 +509,12 @@ enum : uint32_t {
     COUNT
 };
 }  // namespace writer_ct
+// Common: as the reader's (OUT_ADDR in place of the inputs' addresses).
 namespace writer_common {
-enum : uint32_t { OUT_ADDR, NOC_TABLE, COUNT = NOC_TABLE };
+enum : uint32_t { OUT_ADDR, GEOMETRY_SHARED, NOC_TABLE = GEOMETRY_SHARED + GEOMETRY_SHARED_WORDS, COUNT = NOC_TABLE };
 }  // namespace writer_common
 namespace writer_rt {
-enum : uint32_t { GEOMETRY, GS_ME = GEOMETRY + GEOMETRY_WORDS, GS_BLOCK0, COUNT = GS_ME };
+enum : uint32_t { GEOMETRY, GS_ME = GEOMETRY + GEOMETRY_HEAD_WORDS, GS_BLOCK0, COUNT = GS_ME };
 }  // namespace writer_rt
 namespace trisc_ct {
 enum : uint32_t {
@@ -578,11 +595,13 @@ enum : uint32_t {
     COUNT
 };
 }  // namespace reader_ct
+// Common: addresses, then the Geometry's shared words (GEOMETRY_SHARED_WORDS) from GEOMETRY_SHARED.
 namespace reader_common {
-enum : uint32_t { X_ADDR, INDEX_ADDR, COUNT };
+enum : uint32_t { X_ADDR, INDEX_ADDR, GEOMETRY_SHARED, COUNT = GEOMETRY_SHARED + GEOMETRY_SHARED_WORDS };
 }  // namespace reader_common
+// Per-core: the Geometry's head (GEOMETRY_HEAD_WORDS).
 namespace reader_rt {
-enum : uint32_t { GEOMETRY, COUNT = GEOMETRY_WORDS };
+enum : uint32_t { GEOMETRY, COUNT = GEOMETRY_HEAD_WORDS };
 }  // namespace reader_rt
 // Writer CT args; then TensorAccessorArgs of output, x.
 namespace writer_ct {
@@ -609,11 +628,13 @@ enum : uint32_t {
     COUNT
 };
 }  // namespace writer_ct
+// Common: addresses, then the Geometry's shared words from GEOMETRY_SHARED.
 namespace writer_common {
-enum : uint32_t { OUT_ADDR, X_ADDR, COUNT };
+enum : uint32_t { OUT_ADDR, X_ADDR, GEOMETRY_SHARED, COUNT = GEOMETRY_SHARED + GEOMETRY_SHARED_WORDS };
 }  // namespace writer_common
+// Per-core: the Geometry's head (GEOMETRY_HEAD_WORDS).
 namespace writer_rt {
-enum : uint32_t { GEOMETRY, COUNT = GEOMETRY_WORDS };
+enum : uint32_t { GEOMETRY, COUNT = GEOMETRY_HEAD_WORDS };
 }  // namespace writer_rt
 }  // namespace gather_direct
 

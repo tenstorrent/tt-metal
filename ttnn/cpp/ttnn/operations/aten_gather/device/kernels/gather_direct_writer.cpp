@@ -60,7 +60,7 @@ void kernel_main() {
     // ---- runtime args ----
     const uint32_t out_addr = get_common_arg_val<uint32_t>(common::OUT_ADDR);
     const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
-    const Geometry g = Geometry::load(rt::GEOMETRY);
+    const Geometry g = Geometry::load_split(rt::GEOMETRY, common::GEOMETRY_SHARED);
     if (g.core_num == 0) {
         return;
     }

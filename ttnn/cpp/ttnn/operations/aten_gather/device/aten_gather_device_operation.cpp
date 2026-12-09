@@ -4,6 +4,7 @@
 #include "aten_gather_device_operation.hpp"
 
 #include <stdexcept>
+#include <variant>
 
 #include <fmt/format.h>
 
@@ -141,7 +142,11 @@ AtenGatherDeviceOperation::program_factory_t AtenGatherDeviceOperation::select_p
     TT_FATAL(t.output.has_value(), "aten_gather: the output tensor is resolved by the public entry");
     const auto& plan = planner::solve_plan(attrs, t.x, t.index, *t.output);
     switch (plan.realization) {
-        case planner::Realization::RowGatherSpan: return RowGatherSpanProgramFactory{};
+        case planner::Realization::RowGatherSpan:
+            if (std::get<planner::RowGatherSpanPlan>(plan.detail).split_read_nocs) {
+                return RowGatherSpanSplitProgramFactory{};
+            }
+            return RowGatherSpanProgramFactory{};
         case planner::Realization::RowGatherColumn: return RowGatherColumnProgramFactory{};
         case planner::Realization::TileGather: return TileGatherProgramFactory{};
         case planner::Realization::ColSelect: return ColSelectProgramFactory{};

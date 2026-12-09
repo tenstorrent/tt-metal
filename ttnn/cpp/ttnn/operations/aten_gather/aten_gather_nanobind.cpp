@@ -3,7 +3,11 @@
 
 #include "aten_gather_nanobind.hpp"
 
+#include <cstdint>
 #include <exception>
+#include <optional>
+#include <stdexcept>
+#include <string>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
@@ -32,6 +36,23 @@ void translate_support_refusal(const std::exception_ptr& exception, void* /*payl
     } catch (...) {
         throw;  // not a refusal: the next translator takes it
     }
+}
+
+// The fallback overload: reached only when x or index is not a ttnn.Tensor (every other parameter is typed as in
+// the tensor overload). The contract makes that a ValueError naming the argument, as the Python op raised it.
+Tensor refuse_non_tensor(
+    nb::handle x,
+    int32_t /*dim*/,
+    nb::handle index,
+    const std::string& /*mode*/,
+    const std::optional<MemoryConfig>& /*memory_config*/,
+    const std::optional<Tensor>& /*output_tensor*/) {
+    const nb::gil_scoped_acquire acquire;  // bind_function releases the GIL; inspecting Python objects needs it
+    const bool x_is_tensor = nb::isinstance<Tensor>(x);
+    const nb::handle offender = x_is_tensor ? index : x;
+    throw std::invalid_argument(
+        std::string("aten_gather: ") + (x_is_tensor ? "index" : "x") + " must be a ttnn.Tensor, got " +
+        nb::cast<std::string>(offender.type().attr("__name__")));
 }
 
 }  // namespace
@@ -65,14 +86,24 @@ void bind_aten_gather_operation(nb::module_& mod) {
             UnsupportedAxisValue: an axis outside SUPPORTED (e.g. a ROW_MAJOR layout).
             SupportRefusal: a gather stage over the resident L1 budget.
         )doc",
-        &ttnn::aten_gather,
-        nb::arg("x"),
-        nb::arg("dim"),
-        nb::arg("index"),
-        nb::kw_only(),
-        nb::arg("mode"),
-        nb::arg("memory_config") = nb::none(),
-        nb::arg("output_tensor") = nb::none());
+        ttnn::overload_t(
+            &ttnn::aten_gather,
+            nb::arg("x"),
+            nb::arg("dim").noconvert(),
+            nb::arg("index"),
+            nb::kw_only(),
+            nb::arg("mode"),
+            nb::arg("memory_config") = nb::none(),
+            nb::arg("output_tensor") = nb::none()),
+        ttnn::overload_t(
+            &refuse_non_tensor,
+            nb::arg("x"),
+            nb::arg("dim").noconvert(),
+            nb::arg("index"),
+            nb::kw_only(),
+            nb::arg("mode"),
+            nb::arg("memory_config") = nb::none(),
+            nb::arg("output_tensor") = nb::none()));
 }
 
 }  // namespace ttnn::operations::aten_gather

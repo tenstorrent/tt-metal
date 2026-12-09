@@ -34,6 +34,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "gather_common.hpp"
+#include "aten_gather_args.hpp"
 
 namespace gather_direct {
 
@@ -41,7 +42,8 @@ using gather::FACE_HEIGHT;
 using gather::FACE_WIDTH;
 using gather::TILE_WIDTH;
 
-constexpr uint32_t LANE = 64;  // landing bytes per element (the DRAM read congruence)
+// LANE: landing bytes per element (the DRAM read congruence), named once in the args header.
+constexpr uint32_t LANE = ::aten_gather::DIRECT_LANE_BYTES;
 constexpr uint32_t WORD = 16;  // bytes read per element: the NoC word holding it
 
 // Source NoC address of (x page, byte offset): through the accessor (any memory / layout)...

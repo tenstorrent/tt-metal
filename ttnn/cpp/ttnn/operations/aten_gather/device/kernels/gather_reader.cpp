@@ -198,18 +198,17 @@ void kernel_main() {
     // ---- runtime args ----
     const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
     const uint32_t index_addr = get_common_arg_val<uint32_t>(common::INDEX_ADDR);
-    const Geometry g = Geometry::load(rt::GEOMETRY);
+    const Geometry g = Geometry::load_split(rt::GEOMETRY, common::GEOMETRY_SHARED);
     // shared stage: this core's slice [slice_first, slice_first + slice_units) of the row's units u = h * X + s
     // (tile half h, x tile s; a unit is 2 * face_stride bytes at u * 2 * face_stride of the row buffer)
     const uint32_t slice_first = get_arg_val<uint32_t>(rt::SLICE_FIRST);
     const uint32_t slice_units = get_arg_val<uint32_t>(rt::SLICE_UNITS);
-    const uint32_t root_x = get_arg_val<uint32_t>(rt::ROOT_X);  // the root core (NoC coordinates)
-    const uint32_t root_y = get_arg_val<uint32_t>(rt::ROOT_Y);
+    const uint32_t root_x = get_common_arg_val<uint32_t>(common::ROOT_X);  // the root core (NoC coordinates)
+    const uint32_t root_y = get_common_arg_val<uint32_t>(common::ROOT_Y);
     const uint32_t gathered = get_arg_val<uint32_t>(rt::GATHERED);  // root: P - 1 slices to wait for; else 0
     // I6: per block ordinal j < 2 (its fresh cb_stage slot j): the group's participants [p0, p1) (walk positions; the
     // common RT args hold their NoC coordinates), the first participant's slot for the key (the rest use slot 0), and
     // this core's slice [u0, u0 + nu) of the stage's units. p1 - p0 >= 2: shared.
-    static_assert(rt::GEOMETRY + Geometry::WORDS == rt::SLICE_FIRST, "the args header's Geometry block");
     uint32_t gs_me = 0;
     GsBlock gsb[::aten_gather::GS_BLOCKS] = {};
     if constexpr (gs_share) {  // a program with no group loads none of these words

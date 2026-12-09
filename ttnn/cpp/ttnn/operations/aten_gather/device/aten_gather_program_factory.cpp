@@ -30,8 +30,6 @@ namespace pl = planner;
 namespace {
 
 // Knobs of the descriptor builder (aten_gather_program_descriptor.py) that only the factory reads.
-constexpr uint32_t kHeaderBytes = ((pl::STAGING_ROWS * sizeof(uint32_t)) + pl::LANDING_ALIGN_BYTES - 1) /
-                                  pl::LANDING_ALIGN_BYTES * pl::LANDING_ALIGN_BYTES;
 constexpr uint32_t kStagingPagesPerTile = (tt::constants::TILE_HEIGHT + pl::STAGING_ROWS - 1) / pl::STAGING_ROWS;
 constexpr uint32_t kStagingDepth = std::min(2 * kStagingPagesPerTile, pl::NOC_MAX_TRANSACTION_ID - pl::IDS_DEPTH - 1);
 constexpr uint32_t kIdsSplitRead = 1;
@@ -42,7 +40,6 @@ constexpr uint32_t kColMcChunks = 4;
 constexpr uint32_t kColMaxKeys = 1;  // one key per group
 // tile_gather
 constexpr uint32_t kTgDepth = 8;
-constexpr uint32_t kTgHeaderBytes = pl::LANDING_ALIGN_BYTES;
 // col_select
 constexpr uint32_t kCsReadAhead = 1;
 constexpr uint32_t kCsBlockSlots = 32;
@@ -128,12 +125,16 @@ std::array<uint32_t, args::GEOMETRY_SHARED_WORDS> fx_geometry_shared(const pl::G
     return w;
 }
 
-void fx_put_geometry(
-    ArgVec& a, uint32_t at, const pl::CoreWork& work, const std::array<uint32_t, args::GEOMETRY_SHARED_WORDS>& shared) {
+// The Geometry's per-core head (core_first, core_num) at `at` of a core's list.
+void fx_put_geometry_head(ArgVec& a, uint32_t at, const pl::CoreWork& work) {
     a.at(at) = work.first;
     a.at(at + 1) = work.count;
+}
+
+// The Geometry's shared words (inner .. map_b) at `at` of a kernel's common args.
+void fx_put_geometry_shared(ArgVec& a, uint32_t at, const std::array<uint32_t, args::GEOMETRY_SHARED_WORDS>& shared) {
     for (size_t i = 0; i < shared.size(); ++i) {
-        a.at(at + args::GEOMETRY_HEAD_WORDS + i) = shared[i];
+        a.at(at + i) = shared[i];
     }
 }
 
@@ -148,20 +149,6 @@ void fx_patch_common(Program& program, uint32_t kernel, std::initializer_list<st
     auto& common = GetCommonRuntimeArgs(program, kernel);
     for (const auto& [slot, value] : slots) {
         fx_set(common, slot, value);
-    }
-}
-
-void fx_patch_cores(Program& program, uint32_t kernel, std::initializer_list<std::pair<uint32_t, uint32_t>> slots) {
-    auto& grid = GetRuntimeArgs(program, kernel);
-    for (auto& column : grid) {
-        for (auto& core_args : column) {
-            if (core_args.size() == 0) {
-                continue;
-            }
-            for (const auto& [slot, value] : slots) {
-                fx_set(core_args, slot, value);
-            }
-        }
     }
 }
 
@@ -203,7 +190,7 @@ ProgramDescriptor RowGatherSpanProgramFactory::create_descriptor(
     reader_ct[rg::reader_ct::FACE_BYTES] = g.face_bytes;
     reader_ct[rg::reader_ct::SPAN_BYTES] = g.span_bytes;
     reader_ct[rg::reader_ct::SLOT_BYTES] = g.slot_bytes;
-    reader_ct[rg::reader_ct::HEADER_BYTES] = kHeaderBytes;
+    reader_ct[rg::reader_ct::HEADER_BYTES] = pl::HEADER_BYTES;
     reader_ct[rg::reader_ct::LANDING_ALIGN] = pl::LANDING_ALIGN_BYTES;
     reader_ct[rg::reader_ct::IDS_FACE_ROW_BYTES] = g.ids_face_row_bytes;
     reader_ct[rg::reader_ct::IDS_FACE_BYTES] = g.ids_face_bytes;
@@ -232,7 +219,7 @@ ProgramDescriptor RowGatherSpanProgramFactory::create_descriptor(
     writer_ct[rg::writer_ct::FACE_ROW_BYTES] = g.face_row_bytes;
     writer_ct[rg::writer_ct::FACE_BYTES] = g.face_bytes;
     writer_ct[rg::writer_ct::SLOT_BYTES] = g.slot_bytes;
-    writer_ct[rg::writer_ct::HEADER_BYTES] = kHeaderBytes;
+    writer_ct[rg::writer_ct::HEADER_BYTES] = pl::HEADER_BYTES;
     writer_ct[rg::writer_ct::TILE_BYTES] = g.tile_bytes;
     writer_ct[rg::writer_ct::READER_MOVE_ROWS] = p.reader_move_rows;
     writer_ct[rg::writer_ct::LAST_COLS] = g.last_cols;
@@ -253,7 +240,7 @@ ProgramDescriptor RowGatherSpanProgramFactory::create_descriptor(
     reader_common[rg::reader_common::IDS_B] = g.ids_b;
     reader_common[rg::reader_common::IDS_ROW_TILES] = g.ids_row_tiles;
     reader_common[rg::reader_common::IDS_COL_TILES] = g.ids_col_tiles;
-    reader_common[rg::reader_common::IDS_KEYS] = p.ids_keys;
+    reader_common[rg::reader_common::IDS_KEYS] = uint32_t{0};  // IDS_BROADCAST is off in the source: no key broadcast
     reader_common[rg::reader_common::OUT_ADDR] = output.buffer();
 
     ArgVec writer_common(rg::writer_common::COUNT, 0u);
@@ -302,31 +289,59 @@ ProgramDescriptor RowGatherSpanProgramFactory::create_descriptor(
     return desc;
 }
 
+namespace {
+
+// One reader / writer pair of the span realization: the tensor addresses are common args of both kernels.
+void fx_patch_row_gather_span_pair(
+    Program& program, uint32_t reader, uint32_t writer, uint32_t x_addr, uint32_t index_addr, uint32_t out_addr) {
+    namespace rg = args::row_gather;
+    fx_patch_common(
+        program,
+        reader,
+        {{rg::reader_common::X_ADDR, x_addr},
+         {rg::reader_common::INDEX_ADDR, index_addr},
+         {rg::reader_common::OUT_ADDR, out_addr}});
+    fx_patch_common(program, writer, {{rg::writer_common::OUT_ADDR, out_addr}});
+}
+
+}  // namespace
+
 void RowGatherSpanProgramFactory::override_runtime_arguments(
     Program& program,
-    const AtenGatherParams& attrs,
+    const AtenGatherParams& /*attrs*/,
     const AtenGatherInputs& t,
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     namespace rg = args::row_gather;
     // The key pins every geometry slot and the per-core ranges; only the tensor addresses are written here.
+    fx_patch_row_gather_span_pair(
+        program,
+        rg::kernel::READER,
+        rg::kernel::WRITER,
+        t.x.buffer()->address(),
+        t.index.buffer()->address(),
+        output.buffer()->address());
+}
+
+ProgramDescriptor RowGatherSpanSplitProgramFactory::create_descriptor(
+    const AtenGatherParams& attrs, const AtenGatherInputs& t, Tensor& output) {
+    return RowGatherSpanProgramFactory::create_descriptor(attrs, t, output);
+}
+
+void RowGatherSpanSplitProgramFactory::override_runtime_arguments(
+    Program& program,
+    const AtenGatherParams& /*attrs*/,
+    const AtenGatherInputs& t,
+    Tensor& output,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    namespace rg = args::row_gather;
+    // As the unsplit form, for the west pair and the east pair.
     const uint32_t x_addr = t.x.buffer()->address();
     const uint32_t index_addr = t.index.buffer()->address();
     const uint32_t out_addr = output.buffer()->address();
-    const auto& plan = pl::solve_plan(attrs, t.x, t.index, output);
-    const bool split = std::get<pl::RowGatherSpanPlan>(plan.detail).split_read_nocs;
-    for (const uint32_t reader : {uint32_t{rg::kernel::READER}, uint32_t{rg::kernel::READER_EAST}}) {
-        if (reader == rg::kernel::READER_EAST && !split) {
-            break;
-        }
-        fx_patch_common(
-            program,
-            reader,
-            {{rg::reader_common::X_ADDR, x_addr},
-             {rg::reader_common::INDEX_ADDR, index_addr},
-             {rg::reader_common::OUT_ADDR, out_addr}});
-        fx_patch_common(program, reader + 1, {{rg::writer_common::OUT_ADDR, out_addr}});
-    }
+    fx_patch_row_gather_span_pair(program, rg::kernel::READER, rg::kernel::WRITER, x_addr, index_addr, out_addr);
+    fx_patch_row_gather_span_pair(
+        program, rg::kernel::READER_EAST, rg::kernel::WRITER_EAST, x_addr, index_addr, out_addr);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -342,7 +357,7 @@ ProgramDescriptor RowGatherColumnProgramFactory::create_descriptor(
     const CoreRangeSet& rect = plan.rect;
     fx_check_cb(rc::cb::SRC);
     TT_FATAL(
-        g.col_bytes <= 640U * 1024U && g.x_tile_rows <= pl::NOC_MAX_TRANSACTION_ID_COUNT,
+        g.col_bytes <= pl::COL_BUDGET_BYTES && g.x_tile_rows <= pl::NOC_MAX_TRANSACTION_ID_COUNT,
         "aten_gather: the resident column does not fit");
 
     ProgramDescriptor desc;
@@ -392,25 +407,31 @@ ProgramDescriptor RowGatherColumnProgramFactory::create_descriptor(
     writer.compile_time_args = ct_args(false);
     writer.config = WriterConfigDescriptor{};
 
+    // The values every core shares are one common-arg row of each kernel (the same row on both).
+    ArgVec shared_args(rc::common::COUNT, 0u);
+    shared_args[rc::common::X_ADDR] = t.x.buffer();
+    shared_args[rc::common::INDEX_ADDR] = t.index.buffer();
+    shared_args[rc::common::OUT_ADDR] = output.buffer();
+    shared_args[rc::common::TABLE_ROWS] = g.table_rows;
+    shared_args[rc::common::TENSOR_ROWS] = g.tensor_rows;
+    shared_args[rc::common::TENSOR_ROW_TILES] = g.tensor_row_tiles;
+    shared_args[rc::common::TENSOR_COL_TILES] = g.tensor_col_tiles;
+    shared_args[rc::common::X_MATRIX_PAGES] = g.x_matrix_pages;
+    shared_args[rc::common::IDS_ROWS] = g.ids_rows;
+    shared_args[rc::common::IDS_B] = g.ids_b;
+    shared_args[rc::common::IDS_ROW_TILES] = g.ids_row_tiles;
+    shared_args[rc::common::IDS_COL_TILES] = g.ids_col_tiles;
+    shared_args[rc::common::X_TILE_ROWS] = g.x_tile_rows;
+    shared_args[rc::common::UNITS_PER_KEY] = g.units_per_key;
+    shared_args[rc::common::MPK] = g.mpk;
+    shared_args[rc::common::SEM_ID] = sem_col;
+    reader.emplace_common_runtime_args(fx_list(shared_args));
+    writer.emplace_common_runtime_args(fx_list(shared_args));
+
     for (const auto& c : p.cores) {
         ArgVec a(rc::rt::COUNT, 0u);
-        a[rc::rt::X_ADDR] = t.x.buffer();
-        a[rc::rt::INDEX_ADDR] = t.index.buffer();
-        a[rc::rt::OUT_ADDR] = output.buffer();
-        a[rc::rt::TABLE_ROWS] = g.table_rows;
-        a[rc::rt::TENSOR_ROWS] = g.tensor_rows;
-        a[rc::rt::TENSOR_ROW_TILES] = g.tensor_row_tiles;
-        a[rc::rt::TENSOR_COL_TILES] = g.tensor_col_tiles;
         a[rc::rt::FIRST_UNIT] = c.work.first;
         a[rc::rt::NUM_UNITS] = c.work.count;
-        a[rc::rt::X_MATRIX_PAGES] = g.x_matrix_pages;
-        a[rc::rt::IDS_ROWS] = g.ids_rows;
-        a[rc::rt::IDS_B] = g.ids_b;
-        a[rc::rt::IDS_ROW_TILES] = g.ids_row_tiles;
-        a[rc::rt::IDS_COL_TILES] = g.ids_col_tiles;
-        a[rc::rt::X_TILE_ROWS] = g.x_tile_rows;
-        a[rc::rt::UNITS_PER_KEY] = g.units_per_key;
-        a[rc::rt::MPK] = g.mpk;
         a[rc::rt::SHARE_ROLE] = c.share_role;
         a[rc::rt::MC_X0] = c.mc[0];
         a[rc::rt::MC_Y0] = c.mc[1];
@@ -418,7 +439,6 @@ ProgramDescriptor RowGatherColumnProgramFactory::create_descriptor(
         a[rc::rt::MC_Y1] = c.mc[3];
         a[rc::rt::MC_DESTS] = c.mc[4];
         a[rc::rt::MC_LOOPBACK] = c.mc[5];
-        a[rc::rt::SEM_ID] = sem_col;
         // the BRISC takes local units [0, nb), the NCRISC [nb, n)
         a[rc::rt::MY_FIRST] = c.brisc_units;
         a[rc::rt::MY_N] = c.work.count - c.brisc_units;
@@ -439,15 +459,15 @@ void RowGatherColumnProgramFactory::override_runtime_arguments(
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     namespace rc = args::row_gather_column;
-    // The addresses are per-core slots of both kernels; the key pins every other slot.
+    // The addresses are common args of both kernels; the key pins every other slot.
     const uint32_t x_addr = t.x.buffer()->address();
     const uint32_t index_addr = t.index.buffer()->address();
     const uint32_t out_addr = output.buffer()->address();
     for (const uint32_t kernel : {uint32_t{rc::kernel::READER}, uint32_t{rc::kernel::WRITER}}) {
-        fx_patch_cores(
+        fx_patch_common(
             program,
             kernel,
-            {{rc::rt::X_ADDR, x_addr}, {rc::rt::INDEX_ADDR, index_addr}, {rc::rt::OUT_ADDR, out_addr}});
+            {{rc::common::X_ADDR, x_addr}, {rc::common::INDEX_ADDR, index_addr}, {rc::common::OUT_ADDR, out_addr}});
     }
 }
 
@@ -463,7 +483,7 @@ ProgramDescriptor TileGatherProgramFactory::create_descriptor(
     const CoreRangeSet& rect = plan.rect;
     fx_check_cb(tg::cb::TILES);
     TT_FATAL(p.tile_bytes == p.x_page_bytes, "aten_gather: whole x tiles are output tiles");
-    const uint32_t page_bytes = kTgHeaderBytes + p.tile_bytes;
+    const uint32_t page_bytes = pl::TG_HEADER_BYTES + p.tile_bytes;
     TT_FATAL(page_bytes % pl::LANDING_ALIGN_BYTES == 0, "aten_gather: tile_gather pages must stay aligned");
 
     ProgramDescriptor desc;
@@ -479,7 +499,7 @@ ProgramDescriptor TileGatherProgramFactory::create_descriptor(
     rct[tg::reader_ct::CB_TILES] = tg::cb::TILES;
     rct[tg::reader_ct::IDS_DEPTH] = pl::IDS_DEPTH;
     rct[tg::reader_ct::TILES_DEPTH] = kTgDepth;
-    rct[tg::reader_ct::HEADER_BYTES] = kTgHeaderBytes;
+    rct[tg::reader_ct::HEADER_BYTES] = pl::TG_HEADER_BYTES;
     rct[tg::reader_ct::TILE_BYTES] = p.tile_bytes;
     rct[tg::reader_ct::IDS_FACE_ROW_BYTES] = p.ids_face_row_bytes;
     rct[tg::reader_ct::IDS_FACE_BYTES] = p.ids_face_bytes;
@@ -503,7 +523,7 @@ ProgramDescriptor TileGatherProgramFactory::create_descriptor(
     writer.compile_time_args.resize(tg::writer_ct::COUNT);
     auto& wct = writer.compile_time_args;
     wct[tg::writer_ct::CB_TILES] = tg::cb::TILES;
-    wct[tg::writer_ct::HEADER_BYTES] = kTgHeaderBytes;
+    wct[tg::writer_ct::HEADER_BYTES] = pl::TG_HEADER_BYTES;
     wct[tg::writer_ct::TILE_BYTES] = p.tile_bytes;
     wct[tg::writer_ct::PARTIAL] = p.partial;
     wct[tg::writer_ct::ELEM_BYTES] = p.elem_bytes;
@@ -874,8 +894,12 @@ ProgramDescriptor GatherStagedProgramFactory::create_descriptor(
     ArgVec rc(gs::reader_common::COUNT, 0u);
     rc[gs::reader_common::X_ADDR] = t.x.buffer();
     rc[gs::reader_common::INDEX_ADDR] = t.index.buffer();
+    rc[gs::reader_common::ROOT_X] = static_cast<uint32_t>(p.root_noc.x);
+    rc[gs::reader_common::ROOT_Y] = static_cast<uint32_t>(p.root_noc.y);
+    fx_put_geometry_shared(rc, gs::reader_common::GEOMETRY_SHARED, shared);
     ArgVec wc(gs::writer_common::COUNT, 0u);
     wc[gs::writer_common::OUT_ADDR] = output.buffer();
+    fx_put_geometry_shared(wc, gs::writer_common::GEOMETRY_SHARED, shared);
     if (p.gs_on) {
         for (const uint32_t xy : p.noc_table) {
             rc.emplace_back(xy);
@@ -889,16 +913,14 @@ ProgramDescriptor GatherStagedProgramFactory::create_descriptor(
     for (uint32_t k = 0; k < num_cores; ++k) {
         const pl::CoreWork& w = plan.assignment[k];
         ArgVec r(gs::reader_rt::COUNT, 0u);
-        fx_put_geometry(r, gs::reader_rt::GEOMETRY, w, shared);
+        fx_put_geometry_head(r, gs::reader_rt::GEOMETRY, w);
         if (shared_row) {
             r[gs::reader_rt::SLICE_FIRST] = p.slices.at(k)[0];
             r[gs::reader_rt::SLICE_UNITS] = p.slices.at(k)[1];
         }
-        r[gs::reader_rt::ROOT_X] = static_cast<uint32_t>(p.root_noc.x);
-        r[gs::reader_rt::ROOT_Y] = static_cast<uint32_t>(p.root_noc.y);
         r[gs::reader_rt::GATHERED] = shared_row && w.core == kSharedRowRoot ? num_cores - 1 : 0u;
         ArgVec wr(gs::writer_rt::COUNT, 0u);
-        fx_put_geometry(wr, gs::writer_rt::GEOMETRY, w, shared);
+        fx_put_geometry_head(wr, gs::writer_rt::GEOMETRY, w);
         if (p.gs_on) {
             TT_FATAL(
                 p.gs_blocks.at(k).size() == args::GS_BLOCKS * args::GS_BLOCK_WORDS,
@@ -1043,9 +1065,11 @@ ProgramDescriptor GatherDirectProgramFactory::create_descriptor(
     rct[gd::reader_ct::IDX_FACE_ROWS_MAX] = kGaIdxFaceRowsMax;
     TensorAccessorArgs(t.x.buffer()).append_to(rct);
     TensorAccessorArgs(t.index.buffer()).append_to(rct);
+    const auto shared = fx_geometry_shared(g);
     ArgVec rc(gd::reader_common::COUNT, 0u);
     rc[gd::reader_common::X_ADDR] = t.x.buffer();
     rc[gd::reader_common::INDEX_ADDR] = t.index.buffer();
+    fx_put_geometry_shared(rc, gd::reader_common::GEOMETRY_SHARED, shared);
     reader.emplace_common_runtime_args(fx_list(rc));
     reader.config = ReaderConfigDescriptor{};
 
@@ -1078,16 +1102,16 @@ ProgramDescriptor GatherDirectProgramFactory::create_descriptor(
     ArgVec wc(gd::writer_common::COUNT, 0u);
     wc[gd::writer_common::OUT_ADDR] = output.buffer();
     wc[gd::writer_common::X_ADDR] = t.x.buffer();
+    fx_put_geometry_shared(wc, gd::writer_common::GEOMETRY_SHARED, shared);
     writer.emplace_common_runtime_args(fx_list(wc));
     writer.config = WriterConfigDescriptor{};
 
-    const auto shared = fx_geometry_shared(g);
     for (const pl::CoreWork& w : plan.assignment) {
         ArgVec r(gd::reader_rt::COUNT, 0u);
-        fx_put_geometry(r, gd::reader_rt::GEOMETRY, w, shared);
+        fx_put_geometry_head(r, gd::reader_rt::GEOMETRY, w);
         reader.emplace_runtime_args(w.core, r);
         ArgVec wr(gd::writer_rt::COUNT, 0u);
-        fx_put_geometry(wr, gd::writer_rt::GEOMETRY, w, shared);
+        fx_put_geometry_head(wr, gd::writer_rt::GEOMETRY, w);
         writer.emplace_runtime_args(w.core, wr);
     }
     desc.kernels.push_back(std::move(reader));
