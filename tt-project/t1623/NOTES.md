@@ -236,3 +236,12 @@ Exact next step (a later run):
   (HiFi2, approx on), `models/tt_dit/blocks/transformer_block_opt.py:189`. If op e or op a is named, the test arm is a
   driver-side patch of that table or of those configs to HiFi4 with approx off (no model code change), in one job
   with the base arm.
+
+## 04:48 EST addendum (after the 9th compaction)
+
+- `fake1623.py` (commit 958d34e70df0) writes random tensors with the dump's shapes as a block of a side root. With it the
+  per-block part of `ops1623.py` (`run_block`, stride 64) ran to the end on f201: rc 0, table and JSON written (numbers
+  meaningless on random data). The side root on f201 is removed again.
+- 04:46 EST: block 00's full files on f201 at 381 MB of 388-517 MB each; `copy1623ops` and `pipe1623ops` still running
+  detached. The pipe starts the block-0 replay by itself once `copy-b00.done` exists, then block 24.
+- Next step is unchanged: "Exact next step" 1-5 of the 04:40 EST section.
