@@ -1128,6 +1128,7 @@ struct SenderRound {
     RoundCounters counters;
     bool send_yielded = false;
     uint32_t sent_at_round_start = 0;
+    uint32_t split_at_round_start = 0;  // split_count then: split packets left over the NoC, not this router's link
 };
 
 // The sender's work before a round's passes: nothing yielded yet, the packets sent so far (for the idle context switch
@@ -1136,6 +1137,7 @@ template <typename LoopCopy>
 FORCE_INLINE void before_round(SenderRound& round, LoopCopy& loop_copy, SenderChannelStates& states) {
     round.send_yielded = false;
     round.sent_at_round_start = total_sent(loop_copy, states);
+    round.split_at_round_start = split_count;
     if constexpr (telemetry::any_option) {
         telemetry::round_start</*SENDER=*/true>();
     }
@@ -1151,10 +1153,11 @@ FORCE_INLINE void after_round(
         round.counters,
         !IDLE_CONTEXT_SWITCHING || round.send_yielded || total_sent(loop_copy, states) != round.sent_at_round_start);
     if constexpr (telemetry::any_option) {
+        // telemetry counts what crossed this router's link: not split packets (the aux router counts them as it sends)
         telemetry::round_end</*SENDER=*/true, RECEIVER>(
             [] { return any_channel_holds_packet(); },
             rx_register_empty,
-            total_sent(loop_copy, states) - round.sent_at_round_start);
+            total_sent(loop_copy, states) - round.sent_at_round_start - (split_count - round.split_at_round_start));
     }
     if (firmware_ran) {
         restore_worker_credit_presets(loop_copy, states);

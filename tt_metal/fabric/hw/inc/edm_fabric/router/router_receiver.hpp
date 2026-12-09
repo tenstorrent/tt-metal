@@ -289,11 +289,13 @@ FORCE_INLINE void retire(ReceiverChannelProgress& progress, SlotSourcesOf<VC>& s
     advance<VC>(progress);
 }
 
-// Channel-trimming capture and telemetry: a packet of `size` bytes (header included) taken on VC's channel.
+// Channel-trimming capture and telemetry: a packet of `size` bytes (header included) taken on VC's channel. Telemetry
+// counts what crossed this router's link: not the receive relay's arrivals, which the aux router counted as it
+// received them over its own link.
 template <size_t VC>
 FORCE_INLINE void note_received(uint32_t size) {
     channel_trimming_usage_recorder.set_receiver_channel_data_forwarded(ReceiverChannel<VC>::rx);
-    if constexpr (telemetry::counts_received) {
+    if constexpr (telemetry::counts_received && VC != kReceiveRelayKey) {
         telemetry::note_received(size);
     }
 }
