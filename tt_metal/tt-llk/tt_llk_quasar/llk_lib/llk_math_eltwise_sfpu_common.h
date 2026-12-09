@@ -127,14 +127,12 @@ inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_apply_vector_m
  * @brief Replays a recorded SFPU row body over the faces selected by @p vector_mode, for a kernel that records its
  *        body once per call and advances Dest with an ADDR_MOD auto-increment of 2 rows per replay.
  *
- * A face is 16 Dest rows, so with ITERATIONS == 8 consecutive faces are consecutive replays and RC (all 4 faces) or
- * R (faces 0-1) is one run of replays with no face advance. C (faces 0 and 2) and any other ITERATIONS advance per
- * face with the same carriage-return SETRWC as @ref _llk_math_eltwise_sfpu_apply_vector_mode_. Any other mode
- * replays one face. The per-face RC/R path is reached only when ITERATIONS < 8; no caller uses it today.
+ * With ITERATIONS == 8 a face is exactly 8 replays, so RC and R are one run of replays with no face advance. C and
+ * ITERATIONS < 8 advance per face with the carriage-return SETRWC used by
+ * @ref _llk_math_eltwise_sfpu_apply_vector_mode_. Any other mode replays one face.
  *
- * @note The caller's init must program the ADDR_MOD that the recorded SFPSTORE uses with an auto-increment of
- *       SFP_ROWS (2) Dest rows. This helper cannot check it, and a kernel with a different stride mis-addresses every
- *       face after face 0.
+ * @note The caller's init must program the ADDR_MOD used by the recorded SFPSTORE with dest.incr == SFP_ROWS; this
+ *       helper cannot check it.
  *
  * @tparam ITERATIONS: Replays (2-row groups) per face.
  * @tparam REPLAY_START: Replay buffer slot of the recorded body.
