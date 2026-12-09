@@ -16,6 +16,9 @@ Results:
 - Never rendered on against off: text 10 s 1536x672; text 10 s 768x1344 (pair queued in task 1603); text 9 s
   large sizes with 2879+ token prompts; first + last 10 s and 15 s at 1536x672 and 768x1344.
 
-Next (in order): `ttp note "ROWS ..."`; one `ttp note --reply cfd3a8f842054801` to sulphur (table path, summary,
-the warm-up question of the 02:38 EST update, `[Authored by AI]`, under 4,000 characters); `ttp obligation
-progress/receipt o569`; `tp-commit --check`; result.json (cells tokens72, rendered, note; no_push).
+Sent (03:12 EST): the ROWS note (scratch/rows-note.txt) and the one reply to sulphur's note cfd3a8f842054801
+(scratch/sulphur-note.txt, 3279 characters, queued as dc3e3b6b3c3bd317 behind the outbox limit), with the warm-up
+question of the 02:38 EST update. Obligation o569: progress and receipt recorded.
+
+Open after this task (hand-off follow-ups): sulphur's answer on the warm-up (an unwarmed rung goes to the
+coordinator with the log lines); the 10 s 1536x672 pair; the lower bound for rung 73728; the four first + last pairs.
