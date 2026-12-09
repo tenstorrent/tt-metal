@@ -412,9 +412,15 @@ void kernel_main() {
                 if constexpr (fuse_op) {
                     // The fused producer releases batches in order and every unit is first touched in step
                     // 0. The wait is a wait_min, so repeating it for each unit of a batch costs nothing.
+#ifdef RS_FUSED_STEP_SIGNALS
+                    // This producer signals each batch in ring_size / 2 + 1 parts, part i holding the slices step i
+                    // reads (my_chip_id + ring_size / 2 -+ i), so step i waits only for its own slices.
+                    matmul_receiver.wait_for_matmul_batch(b * (ring_size / 2 + 1) + i);
+#else
                     if (i == 0) {
                         matmul_receiver.wait_for_matmul_batch(b);
                     }
+#endif
                 }
                 // reset addr counters
                 input_tile_id_start = slice_base + b * input_batch_num_pages + c * input_channel_num_pages;

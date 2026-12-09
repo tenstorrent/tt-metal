@@ -97,6 +97,10 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         kernels.reader_kernel_index,
         kernels.writer_kernel_index);
 
+    // The reduce-scatter's reader waits per ring step (step i of batch b: signal b * (ring / 2 + 1) + i), and the
+    // combine writes each batch in the ring's step order, signalling the slices of each step as they land: the
+    // reduce-scatter starts a batch once the combine has its first slice, not the whole batch.
+    rs_desc.kernels[kReduceScatterKernels.reader_kernel_index].defines.emplace_back("RS_FUSED_STEP_SIGNALS", "1");
     const auto combine_desc = routed_combine_descriptor(
         op.combine,
         t,
@@ -105,7 +109,9 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         op.num_batches,
         CombineSignal{
             .cores = signaler->fused_op_receiver_cores_noc,
-            .semaphore = signaler->fused_op_receiver_signal_semaphores.at(0)});
+            .semaphore = signaler->fused_op_receiver_signal_semaphores.at(0),
+            .segments = rs.ring_size,
+            .first_segment = (ring_index + rs.ring_size / 2) % rs.ring_size});
     return tt::tt_metal::merge_program_descriptors({rs_desc, combine_desc});
 }
 

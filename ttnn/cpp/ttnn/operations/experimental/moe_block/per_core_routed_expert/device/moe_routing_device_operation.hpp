@@ -164,12 +164,17 @@ struct MoePackRowsDeviceOperation {
         const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
 };
 
-// A consumer of the combine's output in the same program (e.g. a reduce-scatter): after each batch of rows is written
-// (and its writes have landed), the semaphore `semaphore` (a program semaphore id) on each of `cores` (NoC
-// coordinates) is incremented once.
+// A consumer of the combine's output in the same program (e.g. a reduce-scatter): after each part of a batch of rows
+// is written (and its writes have landed), the semaphore `semaphore` (a program semaphore id) on each of `cores` (NoC
+// coordinates) is incremented once. segments = 1: a part is the batch. segments > 1 (even): each batch's rows in
+// `segments` equal segments, done in the order first_segment, first_segment -+ 1, -+ 2, ... and signalled in
+// segments / 2 + 1 parts (kernels/combine_segments.hpp): with segments = the ring size and first_segment = the ring
+// position + ring / 2, part i is what step i of the ring reduce-scatter reads.
 struct CombineSignal {
     std::vector<CoreCoord> cores;
     uint32_t semaphore = 0;
+    uint32_t segments = 1;
+    uint32_t first_segment = 0;
 };
 
 // The combine's program on the cores [0, grid_size.x) x [0, grid_size.y), its rows in num_batches equal batches of

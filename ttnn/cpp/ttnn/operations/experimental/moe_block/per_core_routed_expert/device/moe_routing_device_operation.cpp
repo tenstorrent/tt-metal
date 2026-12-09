@@ -805,6 +805,16 @@ ProgramDescriptor routed_combine_descriptor(
         "moe_routed_combine: {} rows do not split into {} batches of whole tiles",
         rows,
         num_batches);
+    const uint32_t num_segments = signal.has_value() ? signal->segments : 1;
+    TT_FATAL(
+        num_segments == 1 ||
+            (num_segments % 2 == 0 && signal->first_segment < num_segments &&
+             rows % (num_batches * num_segments * TILE_DIM) == 0),
+        "moe_routed_combine: {} rows do not split into {} batches of {} segments of whole tiles (first {})",
+        rows,
+        num_batches,
+        num_segments,
+        signal.has_value() ? signal->first_segment : 0);
     // the signal's count on the combine cores: each core's "batch written" lands on core 0's
     const uint32_t sem_done =
         signal.has_value() ? ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores) : 0;
@@ -812,6 +822,7 @@ ProgramDescriptor routed_combine_descriptor(
         signal.has_value() ? ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores) : 0;
     const KernelDescriptor::NamedCompileTimeArgs named = {
         {"num_batches", num_batches},
+        {"num_segments", num_segments},
         {"signal", signal.has_value() ? 1u : 0u},
         {"sem_done", sem_done},
         {"sem_release", sem_release},
@@ -857,6 +868,9 @@ ProgramDescriptor routed_combine_descriptor(
     for (const auto& y : t.expert_outputs) {
         reader_args.push_back(y.buffer());
     }
+    if (num_segments > 1) {
+        reader_args.push_back(signal->first_segment);
+    }
     reader.emplace_common_runtime_args(reader_args);
 
     auto writer = kernel("writer_moe_routed_combine.cpp", grid, named, WriterConfigDescriptor{});
@@ -874,6 +888,9 @@ ProgramDescriptor routed_combine_descriptor(
             for (const auto& core : grid_to_cores(range.start_coord, range.end_coord, true)) {
                 writer_args.push_back(noc_xy(t.combine_row_index.device()->worker_core_from_logical_core(core)));
             }
+        }
+        if (num_segments > 1) {
+            writer_args.push_back(signal->first_segment);
         }
     }
     writer.emplace_common_runtime_args(writer_args);
