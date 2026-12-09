@@ -392,9 +392,19 @@ def audio(name, t, r, signed):
     return q
 
 
+def off_project_host():
+    """Coordinator update of 13:20 EST 12-09: no CPU step of this task on the project host; chain1663c.sh runs the
+    compare on the lane host under its lock."""
+    import socket
+
+    if socket.gethostname().split(".")[0] == "g15blx04" and os.environ.get("T1663_CMP_ON_PROJECT_HOST") != "1":
+        sys.exit("cmp1663: not on the project host (update of 13:20 EST 12-09): chain1663c.sh runs it on the lane host")
+
+
 def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
+    off_project_host()
     O, R = sys.argv[1].rstrip("/"), sys.argv[2].rstrip("/")
     out_json = os.path.join(os.path.dirname(os.path.abspath(O)), "cmp1663.json")
     say("ours: %s\nreference: %s" % (O, R))

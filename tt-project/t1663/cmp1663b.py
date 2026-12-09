@@ -14,6 +14,7 @@ import cmp1663 as C  # noqa: E402
 
 ARMS = ("lxr-fl", "lxr-fl-b", "lxr-fl-refenc", "lxr-fl-ref4")
 ROWS = (34, 58, 62, 64)
+C.off_project_host()
 D, R = sys.argv[1].rstrip("/"), sys.argv[2].rstrip("/")
 f4 = lambda v: "n/a" if v is None or v != v else "%.4f" % v
 
