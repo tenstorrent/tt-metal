@@ -37,6 +37,7 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "ckernel.h"
 
+#include "aten_sort_args.hpp"
 #include "aten_sort_common.h"
 #include "aten_sort_dataflow_common.h"
 #include "aten_sort_perf_zones.h"
@@ -55,9 +56,9 @@ constexpr uint32_t cb_x_tiles = get_compile_time_arg_val(8);
 constexpr uint32_t cb_run_keys = get_compile_time_arg_val(9);
 constexpr uint32_t cb_run_pos = get_compile_time_arg_val(10);
 constexpr uint32_t cb_scratch = get_compile_time_arg_val(11);
-constexpr uint32_t LAND_OFF = get_compile_time_arg_val(12);   // byte offsets in cb_scratch (same on every core)
-constexpr uint32_t STAGE_OFF = get_compile_time_arg_val(13);  // 2 staging runs (ping-pong)
-constexpr uint32_t TAGS_OFF = get_compile_time_arg_val(14);   // 2 x GROUP_SIZE arrival tag words (the collector's)
+constexpr uint32_t LAND_OFF = get_compile_time_arg_val(12);     // byte offsets in cb_scratch (same on every core)
+constexpr uint32_t STAGE_OFF = get_compile_time_arg_val(13);    // 2 staging runs (ping-pong)
+constexpr uint32_t TAGS_OFF = get_compile_time_arg_val(14);     // 2 x GROUP_SIZE arrival tag words (the collector's)
 constexpr uint32_t TICKETS_OFF = get_compile_time_arg_val(15);  // 2 ticket counters (the collector's), one per parity
 constexpr uint32_t RET_OFF = get_compile_time_arg_val(16);      // this core's atomic return word (its ticket)
 constexpr uint32_t SEM_FREE = get_compile_time_arg_val(17);
@@ -67,7 +68,7 @@ constexpr uint32_t cb_half_done = get_compile_time_arg_val(20);  // writer -> th
 // x's dtype (Refinement 7, aten_sort_common.h KIND_*): a bfloat16 x's rows land as 32-B face rows and are widened to
 // float32 words on this RISC before compute gets the dense tile (aten_sort_dataflow_common.h read_dense_rows)
 constexpr uint32_t VALUE_KIND = get_compile_time_arg_val(21);
-constexpr auto x_args = TensorAccessorArgs<22>();
+constexpr auto x_args = TensorAccessorArgs<aten_sort_args::topk_reader_ct::COUNT>();
 
 using aten_sort::TILE_DIM;
 constexpr uint32_t TILE_BYTES = 4096;
@@ -349,14 +350,15 @@ inline void select_first_raw_skip(
 }  // namespace
 
 void kernel_main() {
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    // arg 1: the rank (the slot a run lands in is its ticket, not its rank)
-    const uint32_t rounds = get_arg_val<uint32_t>(2);
-    const uint32_t first_line = get_arg_val<uint32_t>(3);
-    const uint32_t line_stride = get_arg_val<uint32_t>(4);
-    const uint32_t t0 = get_arg_val<uint32_t>(5);
-    const uint32_t t1 = get_arg_val<uint32_t>(6);
-    const uint32_t coord_xy = get_arg_val<uint32_t>(7);  // NoC x | y << 16 of the collector (rank 0)
+    namespace rt = aten_sort_args::topk_reader_rt;
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(aten_sort_args::topk_reader_common::X_ADDR);
+    // rt::RANK: the rank (the slot a run lands in is its ticket, not its rank)
+    const uint32_t rounds = get_arg_val<uint32_t>(rt::ROUNDS);
+    const uint32_t first_line = get_arg_val<uint32_t>(rt::FIRST_LINE);
+    const uint32_t line_stride = get_common_arg_val<uint32_t>(aten_sort_args::topk_reader_common::LINE_STRIDE);
+    const uint32_t t0 = get_arg_val<uint32_t>(rt::T0);
+    const uint32_t t1 = get_arg_val<uint32_t>(rt::T1);
+    const uint32_t coord_xy = get_arg_val<uint32_t>(rt::COORD_XY);  // NoC x | y << 16 of the collector (rank 0)
 
     const auto x_acc = TensorAccessor(x_args, x_addr, X_TILE_BYTES);
     Noc noc;
@@ -476,9 +478,9 @@ void kernel_main() {
     };
 #endif
 #ifdef TK_COLLECTOR_CORE
-    // TK_COLLECTOR_CORE (Perf 2, hftopk_tail): rank 0 is the group's dedicated collector core (no slice): this RISC takes the odd tickets
-    // of every round from the first arrival on, the writer's RISC the even ones
-    if (get_arg_val<uint32_t>(1) == 0) {
+    // TK_COLLECTOR_CORE (Perf 2, hftopk_tail): rank 0 is the group's dedicated collector core (no slice): this RISC
+    // takes the odd tickets of every round from the first arrival on, the writer's RISC the even ones
+    if (get_arg_val<uint32_t>(rt::RANK) == 0) {
         {
             MaybeDeviceZoneScope("R-cozero");  // the writer zeroed the tags (stale tags of an earlier program)
             freed.wait_min(1);
@@ -535,8 +537,9 @@ void kernel_main() {
                         freed.wait_min(round < 2 ? 1 : round);
                     }
                     {
-                        // Perf 2 (hftopk_tail): the ticket once the last slab is sorted (the select's duration is about the same
-                        // on every core, the sort's start is not): tickets follow the landing order more closely
+                        // Perf 2 (hftopk_tail): the ticket once the last slab is sorted (the select's duration is about
+                        // the same on every core, the sort's start is not): tickets follow the landing order more
+                        // closely
                         MaybeDeviceZoneScope("R-sortwait");
                         cb_wait_front(cb_run_keys, SLAB_DENSE_TILES);
                         cb_wait_front(cb_run_pos, SLAB_DENSE_TILES);

@@ -53,6 +53,7 @@
 #include "ckernel.h"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 
+#include "aten_sort_args.hpp"
 #include "aten_sort_common.h"
 #include "aten_sort_dataflow_common.h"
 #include "aten_sort_perf_zones.h"
@@ -148,7 +149,7 @@ constexpr uint32_t ZBACK_OFF = GATE_OFF + 32;
 constexpr bool INDEX_ROWS = get_compile_time_arg_val(50) != 0;
 constexpr uint32_t cb_wtask = get_compile_time_arg_val(51);
 constexpr uint32_t cb_wtask_done = get_compile_time_arg_val(52);
-constexpr auto x_args = TensorAccessorArgs<53>();
+constexpr auto x_args = TensorAccessorArgs<aten_sort_args::long_reader_ct::COUNT>();
 constexpr auto values_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
 constexpr auto indices_args = TensorAccessorArgs<values_args.next_compile_time_args_offset()>();
 static_assert(POOL_SORTERS == 1 || POOL_SORTERS == 2, "one or two sample sorters");
@@ -160,8 +161,8 @@ constexpr uint32_t TILE_BYTES = 4096;
 constexpr uint32_t X_ELEM_BYTES = aten_sort::value_bytes(VALUE_KIND);
 constexpr uint32_t X_TILE_BYTES = aten_sort::TILE_DIM * aten_sort::TILE_DIM * X_ELEM_BYTES;
 constexpr uint32_t TILE_WORDS = 1024;
-constexpr uint32_t POOL_HALF_WORDS = T_S * TILE_WORDS;       // slots of one sorted half (sentinel-padded)
-constexpr uint32_t GRANULE = 4;                              // words per 16-B NoC granule
+constexpr uint32_t POOL_HALF_WORDS = T_S * TILE_WORDS;  // slots of one sorted half (sentinel-padded)
+constexpr uint32_t GRANULE = 4;                         // words per 16-B NoC granule
 
 // The network's total order on canonical pairs (aten_sort_common.h).
 inline bool pair_less(uint32_t ka, uint32_t pa, uint32_t kb, uint32_t pb) {
@@ -235,18 +236,21 @@ uint32_t row_index[T_A * 64];  // the linear run copy's face-row index (local me
 }  // namespace
 
 void kernel_main() {
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t rank = get_arg_val<uint32_t>(1);
-    const uint32_t rounds = get_arg_val<uint32_t>(2);
-    const uint32_t first_line = get_arg_val<uint32_t>(3);
-    const uint32_t line_stride = get_arg_val<uint32_t>(4);
-    const uint32_t t0 = get_arg_val<uint32_t>(5);
-    const uint32_t t1 = get_arg_val<uint32_t>(6);
-    const uint32_t values_addr = get_arg_val<uint32_t>(7);
-    const uint32_t indices_addr = get_arg_val<uint32_t>(8);
-    const uint32_t zero_begin = get_arg_val<uint32_t>(9);  // the core's pages of the partial tile rows (shared)
-    const uint32_t zero_end = get_arg_val<uint32_t>(10);
-    constexpr uint32_t PEERS_ARG = 11;  // GROUP_SIZE words: NoC x | y << 16 of the group's cores; [0] = coordinator
+    namespace rt = aten_sort_args::long_reader_rt;
+    namespace common = aten_sort_args::long_reader_common;
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
+    const uint32_t rank = get_arg_val<uint32_t>(rt::RANK);
+    const uint32_t rounds = get_arg_val<uint32_t>(rt::ROUNDS);
+    const uint32_t first_line = get_arg_val<uint32_t>(rt::FIRST_LINE);
+    const uint32_t line_stride = get_common_arg_val<uint32_t>(common::LINE_STRIDE);
+    const uint32_t t0 = get_arg_val<uint32_t>(rt::T0);
+    const uint32_t t1 = get_arg_val<uint32_t>(rt::T1);
+    const uint32_t values_addr = get_common_arg_val<uint32_t>(common::VALUES_ADDR);
+    const uint32_t indices_addr = get_common_arg_val<uint32_t>(common::INDICES_ADDR);
+    const uint32_t zero_begin = get_arg_val<uint32_t>(rt::ZERO_BEGIN);  // the core's pages of the partial tile rows
+    const uint32_t zero_end = get_arg_val<uint32_t>(rt::ZERO_END);
+    constexpr uint32_t PEERS_ARG =
+        rt::PEERS;  // GROUP_SIZE words: NoC x | y << 16 of the group's cores; [0] = coordinator
     const uint32_t coord_xy = get_arg_val<uint32_t>(PEERS_ARG);
     const bool coordinator = rank == 0;
 
@@ -638,10 +642,10 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* pieces_l1 = words(plan_l1);
         volatile tt_l1_ptr uint32_t* claim = words(scratch + PULL_OFF);
         volatile tt_l1_ptr uint32_t* pub = words(scratch + PULL_OFF + 16);
-#define PULL_PIECE_Q(q)                                                                                       \
-    do {                                                                                                      \
-        volatile tt_l1_ptr uint32_t* qe = pieces_l1 + aten_sort::PIECE_WORDS * (q);                           \
-        aten_sort::pull_pair_lin(qe[0], qe[1], qe[2], qe[3], lin_keys, lin_pos, land_keys, land_pos);         \
+#define PULL_PIECE_Q(q)                                                                               \
+    do {                                                                                              \
+        volatile tt_l1_ptr uint32_t* qe = pieces_l1 + aten_sort::PIECE_WORDS * (q);                   \
+        aten_sort::pull_pair_lin(qe[0], qe[1], qe[2], qe[3], lin_keys, lin_pos, land_keys, land_pos); \
     } while (0)
         bool pull_both = false;
         // the column read as the placement needs it (the next slot's class queue empty: read on), so the
@@ -667,70 +671,69 @@ void kernel_main() {
                 wstate[0] = 0;
                 wclosed[0] = 0;
                 stores_landed(scratch + LS_CHECKIN_OFF + 16);
-                post_task(
-                    {aten_sort::TASK_PULLQ, srch_keys, srch_pos, land_keys, land_pos, plan_l1, both ? 1u : 0u});
+                post_task({aten_sort::TASK_PULLQ, srch_keys, srch_pos, land_keys, land_pos, plan_l1, both ? 1u : 0u});
             }
             plan.n[0] = plan.n[1] = plan.n[2] = plan.n[3] = 0;
             uint32_t taken[GRANULE] = {0, 0, 0, 0};
             uint32_t next_c = 0;
             volatile tt_l1_ptr uint32_t* col = words(table) + rank;
             {
-            for (;;) {
-                const uint32_t need = used % GRANULE;
-                while (taken[need] == plan.n[need] && next_c < GROUP_SIZE) {
-                    const uint32_t lo = col[0];
-                    const uint32_t hi = col[1];
-                    col += TABLE_STRIDE;
-                    plan.lo[next_c] = lo;
-                    plan.hi[next_c] = hi;
-                    first_rank += lo;
-                    count += hi - lo;
-                    if (hi > lo) {
-                        const uint32_t cls = lo % GRANULE;
-                        plan.by_class[cls][plan.n[cls]++] = next_c;
+                for (;;) {
+                    const uint32_t need = used % GRANULE;
+                    while (taken[need] == plan.n[need] && next_c < GROUP_SIZE) {
+                        const uint32_t lo = col[0];
+                        const uint32_t hi = col[1];
+                        col += TABLE_STRIDE;
+                        plan.lo[next_c] = lo;
+                        plan.hi[next_c] = hi;
+                        first_rank += lo;
+                        count += hi - lo;
+                        if (hi > lo) {
+                            const uint32_t cls = lo % GRANULE;
+                            plan.by_class[cls][plan.n[cls]++] = next_c;
+                        }
+                        ++next_c;
                     }
-                    ++next_c;
-                }
-                uint32_t cls = GRANULE;
-                for (uint32_t gap = 0; gap < GRANULE; ++gap) {
-                    if (taken[(used + gap) % GRANULE] < plan.n[(used + gap) % GRANULE]) {
-                        cls = (used + gap) % GRANULE;
+                    uint32_t cls = GRANULE;
+                    for (uint32_t gap = 0; gap < GRANULE; ++gap) {
+                        if (taken[(used + gap) % GRANULE] < plan.n[(used + gap) % GRANULE]) {
+                            cls = (used + gap) % GRANULE;
+                            break;
+                        }
+                    }
+                    if (cls == GRANULE) {
                         break;
                     }
-                }
-                if (cls == GRANULE) {
-                    break;
-                }
-                const uint32_t c = plan.by_class[cls][taken[cls]++];
-                const uint32_t lo = plan.lo[c];
-                const uint32_t hi = plan.hi[c];
-                const uint32_t xy = plan.peer_xy[c];
-                for (const uint32_t at = used + (cls - used) % GRANULE; used < at; ++used) {
-                    land_kw[used] = aten_sort::sent_key(DESCENDING);
-                    land_pw[used] = aten_sort::SENT_POS;
-                }
-                volatile tt_l1_ptr uint32_t* e = pieces_l1 + aten_sort::PIECE_WORDS * pieces;
-                e[0] = xy;
-                e[1] = lo;
-                e[2] = hi;
-                e[3] = used;
-                const uint32_t dst = used;
-                used += hi - lo;
-                ++pieces;
-                asm volatile("fence" ::: "memory");  // the entry before its publication (in-order L1 stores)
-                pub[0] = pieces;
-                if (both) {
-                    // help only while the writer lags PULL_HELP_AHEAD pieces behind the placement
-                    invalidate_l1_cache();
-                    const uint32_t q = claim[0];
-                    if (q + PULL_HELP_AHEAD <= pieces) {
-                        claim[0] = q + 1;
-                        PULL_PIECE_Q(q);
+                    const uint32_t c = plan.by_class[cls][taken[cls]++];
+                    const uint32_t lo = plan.lo[c];
+                    const uint32_t hi = plan.hi[c];
+                    const uint32_t xy = plan.peer_xy[c];
+                    for (const uint32_t at = used + (cls - used) % GRANULE; used < at; ++used) {
+                        land_kw[used] = aten_sort::sent_key(DESCENDING);
+                        land_pw[used] = aten_sort::SENT_POS;
                     }
-                } else {
-                    aten_sort::pull_one_lin(xy, lo, hi, dst, lin_keys, land_keys);
+                    volatile tt_l1_ptr uint32_t* e = pieces_l1 + aten_sort::PIECE_WORDS * pieces;
+                    e[0] = xy;
+                    e[1] = lo;
+                    e[2] = hi;
+                    e[3] = used;
+                    const uint32_t dst = used;
+                    used += hi - lo;
+                    ++pieces;
+                    asm volatile("fence" ::: "memory");  // the entry before its publication (in-order L1 stores)
+                    pub[0] = pieces;
+                    if (both) {
+                        // help only while the writer lags PULL_HELP_AHEAD pieces behind the placement
+                        invalidate_l1_cache();
+                        const uint32_t q = claim[0];
+                        if (q + PULL_HELP_AHEAD <= pieces) {
+                            claim[0] = q + 1;
+                            PULL_PIECE_Q(q);
+                        }
+                    } else {
+                        aten_sort::pull_one_lin(xy, lo, hi, dst, lin_keys, land_keys);
+                    }
                 }
-            }
             }
             pub[0] = pieces | aten_sort::PUB_DONE;
             lead = first_rank % aten_sort::TILE_DIM;

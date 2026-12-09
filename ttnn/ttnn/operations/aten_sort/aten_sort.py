@@ -4,8 +4,8 @@
 """aten_sort — torch.sort(stable=True) / torch.topk on device tensors as one fused program per call.
 
 Registry model (eval/op_template.py): INPUT_TAGGERS, SUPPORTED, EXCLUSIONS and validate() below are the single source
-of truth for what the op accepts today; the entry point calls validate() first, allocates both outputs and dispatches
-exactly one ttnn.generic_op. Design: op_design.md (Blocking Model), L1 plan: l1_ledger.md.
+of truth for what the op accepts today; validate() checks a call without dispatching it. The entry point is the native
+C++ operation ttnn.aten_sort, which checks the same contract and dispatches one device program per call.
 """
 
 from __future__ import annotations
@@ -13,8 +13,6 @@ from __future__ import annotations
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
-
-from .aten_sort_program_descriptor import create_program_descriptor
 
 # ---------------------------------------------------------------------------
 # 1. INPUT_TAGGERS (verbatim from the task: feature_spec.py's expected tags come from this code)
@@ -186,38 +184,7 @@ def validate(x, *, mode, dim=-1, k=None, descending=False, largest=True, sorted=
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
-def aten_sort(x, *, mode, dim=-1, k=None, descending=False, largest=True, sorted=True, memory_config=None):
-    """(values, indices) = torch.sort(x, dim, descending, stable=True) for mode "sort", torch.topk(x, k, dim, largest,
-    sorted) for mode "topk". values: x's dtype, bit-exact copies of x's elements; indices: int32. TILE, interleaved
-    (memory_config, default DRAM), new buffers with zeros in their tile padding. One device program per call."""
-    axes = validate(
-        x,
-        mode=mode,
-        dim=dim,
-        k=k,
-        descending=descending,
-        largest=largest,
-        sorted=sorted,
-        memory_config=memory_config,
-    )
-    shape = [int(s) for s in x.shape]
-    d = dim % len(shape)
-    out_memory_config = memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
-    out_shape = list(shape)
-    if mode == "topk":
-        out_shape[d] = k
-    device = x.device()
-
-    # allocate_tensor_on_device takes positional args only.
-    values = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape), x.dtype, ttnn.TILE_LAYOUT, device, out_memory_config)
-    indices = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(out_shape), ttnn.int32, ttnn.TILE_LAYOUT, device, out_memory_config
-    )
-
-    # topk: k is a compile-time argument; sorted=False takes the sorted program (a sorted result is a valid answer
-    # to an unsorted topk), so it compiles nothing of its own.
-    program_descriptor = create_program_descriptor(
-        x, values, indices, dim=d, descending=(axes["order"] == "descending"), k=(k if mode == "topk" else None)
-    )
-    ttnn.generic_op([x, values, indices], program_descriptor)
-    return values, indices
+# (values, indices) = torch.sort(x, dim, descending, stable=True) for mode "sort", torch.topk(x, k, dim, largest,
+# sorted) for mode "topk": the registered C++ operation ttnn.aten_sort (ttnn/cpp/ttnn/operations/aten_sort), which
+# checks the contract above and raises the same exceptions.
+aten_sort = ttnn.aten_sort

@@ -32,6 +32,7 @@
 #include "api/dataflow/noc.h"
 #include "api/core_local_mem.h"
 
+#include "aten_sort_args.hpp"
 #include "aten_sort_common.h"
 #include "aten_sort_dataflow_common.h"
 #include "aten_sort_perf_zones.h"
@@ -47,8 +48,8 @@ constexpr uint32_t NAN_FETCH_SLOTS = get_compile_time_arg_val(5);
 constexpr uint32_t cb_values_out = get_compile_time_arg_val(6);
 constexpr uint32_t cb_indices_out = get_compile_time_arg_val(7);
 constexpr uint32_t cb_nan_fetch = get_compile_time_arg_val(8);
-constexpr uint32_t SLAB_TILES = get_compile_time_arg_val(9);  // pop quantum of the output CBs (host single source)
-constexpr uint32_t DIM_KIND = get_compile_time_arg_val(10);   // 0 last, 1 second_last, 2 outer (host DIM_KINDS)
+constexpr uint32_t SLAB_TILES = get_compile_time_arg_val(9);    // pop quantum of the output CBs (host single source)
+constexpr uint32_t DIM_KIND = get_compile_time_arg_val(10);     // 0 last, 1 second_last, 2 outer (host DIM_KINDS)
 constexpr uint32_t UNIT_STRIDE = get_compile_time_arg_val(11);  // pages between consecutive line tiles of a unit
 constexpr uint32_t MATRIX_TILE_COLS = get_compile_time_arg_val(12);
 constexpr uint32_t LAST_TILE_COLS = get_compile_time_arg_val(13);  // valid columns of a matrix's last tile column
@@ -56,7 +57,7 @@ constexpr uint32_t LOCAL_TILES = get_compile_time_arg_val(14);     // line tiles
 constexpr bool SPLIT = get_compile_time_arg_val(15) != 0;          // long_merge_split
 constexpr uint32_t VALUE_KIND = get_compile_time_arg_val(16);      // x's dtype (aten_sort_common.h KIND_*)
 constexpr uint32_t X_PAGE_BYTES = get_compile_time_arg_val(17);    // x's tile bytes (nan_patch fetches)
-constexpr auto values_args = TensorAccessorArgs<18>();
+constexpr auto values_args = TensorAccessorArgs<aten_sort_args::writer_ct::COUNT>();
 constexpr auto indices_args = TensorAccessorArgs<values_args.next_compile_time_args_offset()>();
 constexpr auto x_args = TensorAccessorArgs<indices_args.next_compile_time_args_offset()>();
 
@@ -243,13 +244,14 @@ struct AcrossNanWalk {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t values_addr = get_arg_val<uint32_t>(0);
-    const uint32_t indices_addr = get_arg_val<uint32_t>(1);
-    const uint32_t x_addr = get_arg_val<uint32_t>(2);
-    const uint32_t first_unit = get_arg_val<uint32_t>(3);
-    const uint32_t core_units = get_arg_val<uint32_t>(4);
-    const uint32_t unit_step = get_arg_val<uint32_t>(5);
-    const uint32_t tile_base = get_arg_val<uint32_t>(6);  // long_merge_split: this core's first line tile
+    const uint32_t values_addr = get_common_arg_val<uint32_t>(aten_sort_args::writer_common::VALUES_ADDR);
+    const uint32_t indices_addr = get_common_arg_val<uint32_t>(aten_sort_args::writer_common::INDICES_ADDR);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(aten_sort_args::writer_common::X_ADDR);
+    const uint32_t first_unit = get_arg_val<uint32_t>(aten_sort_args::writer_rt::FIRST_UNIT);
+    const uint32_t core_units = get_arg_val<uint32_t>(aten_sort_args::writer_rt::CORE_UNITS);
+    const uint32_t unit_step = get_arg_val<uint32_t>(aten_sort_args::writer_rt::UNIT_STEP);
+    const uint32_t tile_base =
+        get_arg_val<uint32_t>(aten_sort_args::writer_rt::TILE_BASE);  // long_merge_split: this core's first line tile
     // this core's slabs of a unit's line that hold output tiles
     const uint32_t slab_begin = tile_base / SLAB_TILES;
     const uint32_t slab_end =
@@ -269,10 +271,10 @@ void kernel_main() {
 
 #ifdef FACE_SPLIT
     // topk_select (Perf 2, moe_face_split; host defines of every topk_select program): unit u = half h = u % 2 of tile
-    // row u / 2; compute packed the half's 16 lines into rows 0..15 (faces 0-1) of the output pages. The half's faces go
-    // to bytes [h HALF, (h + 1) HALF) of the output page; rows past the tile row's valid lines zeroed first. A matrix's
-    // last tile row of <= 16 rows has no half 1: its half 0 writes the whole pages (rows >= hv zeroed: faces 2-3
-    // entirely).
+    // row u / 2; compute packed the half's 16 lines into rows 0..15 (faces 0-1) of the output pages. The half's faces
+    // go to bytes [h HALF, (h + 1) HALF) of the output page; rows past the tile row's valid lines zeroed first. A
+    // matrix's last tile row of <= 16 rows has no half 1: its half 0 writes the whole pages (rows >= hv zeroed: faces
+    // 2-3 entirely).
     static_assert((DIM_LAST || DIM_DOWN) && OUT_LINE_TILES == 1 && !SPLIT, "FACE_SPLIT: topk_select only");
     if constexpr (DIM_DOWN) {
         // second_last: unit u = half h of tile column u / 2 (lines = columns 16 h .. + 15). No transpose: acc's face 0

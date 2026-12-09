@@ -31,6 +31,7 @@
 #include "api/core_local_mem.h"
 #include "ckernel.h"
 
+#include "aten_sort_args.hpp"
 #include "aten_sort_common.h"
 #include "aten_sort_dataflow_common.h"
 #include "aten_sort_perf_zones.h"
@@ -48,8 +49,8 @@ constexpr uint32_t RUN_STRIDE = get_compile_time_arg_val(7);  // words per array
 constexpr uint32_t NAN_FETCH_SLOTS = get_compile_time_arg_val(8);
 constexpr uint32_t cb_nan_fetch = get_compile_time_arg_val(9);
 constexpr uint32_t cb_scratch = get_compile_time_arg_val(10);
-constexpr uint32_t LAND_OFF = get_compile_time_arg_val(11);  // byte offsets in cb_scratch (same on every core)
-constexpr uint32_t TAGS_OFF = get_compile_time_arg_val(12);  // 2 x GROUP_SIZE arrival tag words
+constexpr uint32_t LAND_OFF = get_compile_time_arg_val(11);     // byte offsets in cb_scratch (same on every core)
+constexpr uint32_t TAGS_OFF = get_compile_time_arg_val(12);     // 2 x GROUP_SIZE arrival tag words
 constexpr uint32_t TICKETS_OFF = get_compile_time_arg_val(13);  // 2 ticket counters, one per round parity
 constexpr uint32_t OUT_OFF = get_compile_time_arg_val(14);      // the line's output row: values, then indices (64-B)
 constexpr uint32_t ZERO_OFF = get_compile_time_arg_val(15);     // one zeroed tile (64-B aligned)
@@ -58,7 +59,7 @@ constexpr bool SPLIT_READS = get_compile_time_arg_val(17) != 0;  // this RISC re
 constexpr uint32_t cb_half_go = get_compile_time_arg_val(18);    // reader -> this RISC: a slab's L1 address
 constexpr uint32_t cb_half_done = get_compile_time_arg_val(19);  // this RISC -> reader: half 1 of the slab landed
 constexpr uint32_t VALUE_KIND = get_compile_time_arg_val(20);    // x's dtype (aten_sort_common.h KIND_*)
-constexpr auto values_args = TensorAccessorArgs<21>();
+constexpr auto values_args = TensorAccessorArgs<aten_sort_args::topk_writer_ct::COUNT>();
 constexpr auto indices_args = TensorAccessorArgs<values_args.next_compile_time_args_offset()>();
 constexpr auto x_args = TensorAccessorArgs<indices_args.next_compile_time_args_offset()>();
 
@@ -72,7 +73,8 @@ constexpr uint32_t OUT_RANKS = OUT_LINE_TILES * TILE_DIM;  // the output row inc
 constexpr uint32_t LAST_TILE_ROW_ROWS = MATRIX_ROWS - TILE_DIM * (MATRIX_TILE_ROWS - 1);
 constexpr uint32_t SLOT_BYTES = 2 * RUN_STRIDE * sizeof(uint32_t);
 constexpr uint32_t SLAB_SOURCE_TILES = 2 * TILE_DIM;  // source tiles (dense rows) per slab (the reader's)
-constexpr uint32_t PEERS_ARG = 11;                    // GROUP_SIZE runtime args: NoC x | y << 16 of the group's cores
+constexpr uint32_t PEERS_ARG =
+    aten_sort_args::topk_writer_rt::PEERS;  // GROUP_SIZE runtime args: NoC x | y << 16 of the group's cores
 constexpr bool PATCH_NANS = aten_sort::patches_nans(VALUE_KIND);
 constexpr bool INT_KEYS = VALUE_KIND == aten_sort::KIND_INT32;
 constexpr uint32_t VALUE_BYTES = aten_sort::value_bytes(VALUE_KIND);  // x's and the values' element bytes
@@ -100,11 +102,11 @@ struct LandedRuns {
 
 static_assert(GROUP_SIZE <= 256, "HeadHeap: uint8_t run indices");
 #ifdef TK_WALK
-// TK_WALK (Perf 2, hftopk_tail): the k best run heads kept SORTED (order words, positions, run; insertion from the bottom) as
-// the runs land; after the last, a threshold walk: every kept head's run offers its next pairs while they beat the
-// k-th kept pair (a run's pairs are sorted: its first loser ends its walk; a run whose head was not kept cannot place
-// any pair). The kept k are then the line's first k, already in order: no final merge. A run that would place more
-// than WALK_INSERT_MAX pairs is 2-way merged into the other buffer instead (bounded cost on sorted inputs).
+// TK_WALK (Perf 2, hftopk_tail): the k best run heads kept SORTED (order words, positions, run; insertion from the
+// bottom) as the runs land; after the last, a threshold walk: every kept head's run offers its next pairs while they
+// beat the k-th kept pair (a run's pairs are sorted: its first loser ends its walk; a run whose head was not kept
+// cannot place any pair). The kept k are then the line's first k, already in order: no final merge. A run that would
+// place more than WALK_INSERT_MAX pairs is 2-way merged into the other buffer instead (bounded cost on sorted inputs).
 struct SortedFirstK {
     uint32_t u[2][OUT_N];
     uint32_t p[2][OUT_N];
@@ -121,17 +123,19 @@ aten_sort::SelectTree<OUT_N> merge_tree;  // local memory: the candidate runs' m
 }  // namespace
 
 void kernel_main() {
-    const uint32_t values_addr = get_arg_val<uint32_t>(0);
-    const uint32_t indices_addr = get_arg_val<uint32_t>(1);
-    const uint32_t x_addr = get_arg_val<uint32_t>(2);
-    const uint32_t rank = get_arg_val<uint32_t>(3);
-    const uint32_t rounds = get_arg_val<uint32_t>(4);
-    const uint32_t first_line = get_arg_val<uint32_t>(5);
-    const uint32_t line_stride = get_arg_val<uint32_t>(6);
-    const uint32_t zero_begin = get_arg_val<uint32_t>(7);  // this core's share of the partial tile rows' pages
-    const uint32_t zero_end = get_arg_val<uint32_t>(8);
-    const uint32_t t0 = get_arg_val<uint32_t>(9);  // this core's slice of source tiles (split reads)
-    const uint32_t t1 = get_arg_val<uint32_t>(10);
+    namespace rt = aten_sort_args::topk_writer_rt;
+    namespace common = aten_sort_args::topk_writer_common;
+    const uint32_t values_addr = get_common_arg_val<uint32_t>(common::VALUES_ADDR);
+    const uint32_t indices_addr = get_common_arg_val<uint32_t>(common::INDICES_ADDR);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
+    const uint32_t rank = get_arg_val<uint32_t>(rt::RANK);
+    const uint32_t rounds = get_arg_val<uint32_t>(rt::ROUNDS);
+    const uint32_t first_line = get_arg_val<uint32_t>(rt::FIRST_LINE);
+    const uint32_t line_stride = get_common_arg_val<uint32_t>(common::LINE_STRIDE);
+    const uint32_t zero_begin = get_arg_val<uint32_t>(rt::ZERO_BEGIN);  // this core's share of the partial rows' pages
+    const uint32_t zero_end = get_arg_val<uint32_t>(rt::ZERO_END);
+    const uint32_t t0 = get_arg_val<uint32_t>(rt::T0);  // this core's slice of source tiles (split reads)
+    const uint32_t t1 = get_arg_val<uint32_t>(rt::T1);
 
     const auto values_acc = TensorAccessor(values_args, values_addr, VALUE_TILE_BYTES);
     const auto indices_acc = TensorAccessor(indices_args, indices_addr, TILE_BYTES);
@@ -254,8 +258,8 @@ void kernel_main() {
                     using aten_sort::key_from_order;
                     using aten_sort::key_order;
                     constexpr uint32_t DONE = 0xFFFFFFFFu;
-                    uint32_t m = 0;    // pairs kept
-                    uint32_t cur = 0;  // the buffer holding them
+                    uint32_t m = 0;      // pairs kept
+                    uint32_t cur = 0;    // the buffer holding them
                     uint32_t tu = DONE;  // the k-th kept pair (once m == k)
                     uint32_t tp = DONE;
                     {
@@ -264,9 +268,9 @@ void kernel_main() {
                         uint32_t* bp = best.p[0];
                         uint8_t* br = best.run;
 #ifdef TK_COLLECTOR_CORE
-                        // the k-th kept head keys of both collector RISCs ([0] co-collector, [1] this RISC), one pair per
-                        // round parity: reset here for round + 2 (its pair is not read before round + 2's tickets land,
-                        // which follow this round's merge)
+                        // the k-th kept head keys of both collector RISCs ([0] co-collector, [1] this RISC), one pair
+                        // per round parity: reset here for round + 2 (its pair is not read before round + 2's tickets
+                        // land, which follow this round's merge)
                         volatile tt_l1_ptr uint32_t* co_tau = words(scratch + TK_CO_OFF) + TK_CO_TAU + 2 * (round % 2);
                         constexpr uint32_t HALF_K = (OUT_N + 1) / 2;
                         uint32_t h_own = 0xFFFFFFFFu;  // this RISC's H-th kept head key (none yet)

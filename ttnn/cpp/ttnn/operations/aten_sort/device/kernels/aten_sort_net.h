@@ -337,23 +337,22 @@ struct Net {
     }
 
     // The top-32 reduction levels (k <= 32; raw keys, float / bfloat16: the sentinel is strictly the smallest word).
-    // In: tile 0's columns 32-sorted in the network order, tile 1's against it. Each level keeps, per lane, the larger of two runs
-    // sorted in opposite directions (a bitonic sequence holding the first 32 of both) and merges it (steps q4..q0):
-    // tiles (q5) -> one 32-run per column in tile 0 (direction by par); par (column bit 0) -> 16 runs (par 0, direction
-    // by fc); fc (column bit 4) -> 8 runs: columns 0, 2, .., 14 of tile 0, rows 0..31, in the network order, each the
-    // first 32 of 4 source columns (2li, 2li + 1, 16 + 2li, 17 + 2li). Every level is register-to-register (the
-    // reduced column bits are DEST address bits): no transposes. reduce_top32_one runs them, then the lane levels.
+    // In: tile 0's columns 32-sorted in the network order, tile 1's against it. Each level keeps, per lane, the larger
+    // of two runs sorted in opposite directions (a bitonic sequence holding the first 32 of both) and merges it (steps
+    // q4..q0): tiles (q5) -> one 32-run per column in tile 0 (direction by par); par (column bit 0) -> 16 runs (par 0,
+    // direction by fc); fc (column bit 4) -> 8 runs: columns 0, 2, .., 14 of tile 0, rows 0..31, in the network order,
+    // each the first 32 of 4 source columns (2li, 2li + 1, 16 + 2li, 17 + 2li). Every level is register-to-register
+    // (the reduced column bits are DEST address bits): no transposes. reduce_top32_one runs them, then the lane levels.
 
     // ---- Perf 2, hftopk_tail: the lane-column levels of the top-32 reduction -> ONE run per slab ----
-    // The 8 surviving columns of the top-32 levels are the 8 lane columns (li) of the (tile 0, par 0, fc 0) vectors. A lane
-    // column cannot be addressed, but SFPSHFT2 SUBVEC_SHFLROR1 rotates every vector right by one lane column (lane li
-    // takes lane li - 1's value, per lane row group), and a per-lane run direction is a sign flip: raw keys order as
+    // The 8 surviving columns of the top-32 levels are the 8 lane columns (li) of the (tile 0, par 0, fc 0) vectors. A
+    // lane column cannot be addressed, but SFPSHFT2 SUBVEC_SHFLROR1 rotates every vector right by one lane column (lane
+    // li takes lane li - 1's value, per lane row group), and a per-lane run direction is a sign flip: raw keys order as
     // sign-magnitude words, so a column whose keys are negated before a descending merge comes out ascending in its
     // true keys. Level d (lane distance 1, 2, 4): the columns with li bit d clear are stored negated (ascending); every
     // vector meets its copy rotated by d, un-negated, and keeps the larger (lanes with bit d set: a descending and an
     // ascending 32-run -> a bitonic sequence holding their first 32); then the next level's ascending lanes are negated
     // and the 32-runs merged (q4..q0). After d = 4: lane column 7 (tile column 14) holds the slab's first 32.
-
 
     // Negate (sign bit) the keys of the lanes whose lane column has bit B clear (index tracking off: positions stay).
     template <uint32_t B>
@@ -404,8 +403,8 @@ struct Net {
             TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG5, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
             TTI_SFPNOP;
         }
-        TTI_SFPXOR(0, p_sfpu::LREG2, p_sfpu::LREG1, 0);  // the rotated column was stored negated
-        TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG3, 0);  // the vector's own key
+        TTI_SFPXOR(0, p_sfpu::LREG2, p_sfpu::LREG1, 0);     // the rotated column was stored negated
+        TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG3, 0);     // the vector's own key
         TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG1, ALL);  // the larger key to LREG0
         TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG6, 0);
         TTI_SFPXOR(0, p_sfpu::LREG3, p_sfpu::LREG6, 0);  // 0 where the key is the vector's own

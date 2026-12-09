@@ -289,7 +289,7 @@ sfpi_inline void zero_columns_face() {
     constexpr uint32_t FACE_COL = aten_sort::FACE_DIM * (FACE & 1);
     constexpr uint32_t KEY = 8 * FACE;                                   // dst_reg offset of the face in the value tile
     constexpr uint32_t POS = INDEX_TILE_OFF * DST_TILE_SFPI + 8 * FACE;  // ... and in its index tile
-    if constexpr (COL0 <= FACE_COL) {                       // the whole face lies past the kept columns
+    if constexpr (COL0 <= FACE_COL) {                                    // the whole face lies past the kept columns
 #pragma GCC unroll 8
         for (uint32_t v = 0; v < FACE_VECTORS; ++v) {
             sfpi::dst_reg[KEY + v].mode<U32>() = sfpi::vUInt(0u);
@@ -612,16 +612,16 @@ inline void load_key() {
 }
 
 // Perf 2 (moe_face_split): the work unit is HALF a tile row (16 lines). The reader lands x tile t's half (faces 0-1 =
-// rows 0..15, or faces 2-3 = rows 16..31: 2 contiguous faces) in faces 2 (t % 2) .. + 1 of DEST tile t / 2 of the chunk.
-// After the copy + transpose_dest, DEST tile j holds, in column c < 16 (face column 0), line c at chunk positions
-// 64 j + row; in column 16 + c (face column 1) the same line at positions 64 j + 32 + row. Stage S = 4 j + 2 fc + fr
-// covers chunk positions 16 S .. 16 S + 15 at DEST address 64 j + 32 fr + 16 fc from the parity base; every stage of
-// parity par chains into the one acc of that parity (acc's face column 0, rows 0..7: the half's 16 lines), so a half
-// runs 2 x 8 stages per 4 x tiles where a whole tile row ran 4 bundles x 8 groups (and half the copies / transposes).
-// Measured (perf_experiments/moe_face_split, p150b): moe_routing_1024 6727 -> 4821 ns; grid-filling (4096, 2048) k 8
-// 144287 -> 125128 ns. Stage S: its top 8 sorted decreasing (the line's first stage: it seeds acc) or increasing, merged
-// into acc otherwise, stored back to acc (keys at offset ACC, positions one tile above). Every DEST address is a
-// compile-time constant; only the position immediate is runtime.
+// rows 0..15, or faces 2-3 = rows 16..31: 2 contiguous faces) in faces 2 (t % 2) .. + 1 of DEST tile t / 2 of the
+// chunk. After the copy + transpose_dest, DEST tile j holds, in column c < 16 (face column 0), line c at chunk
+// positions 64 j + row; in column 16 + c (face column 1) the same line at positions 64 j + 32 + row. Stage S = 4 j + 2
+// fc + fr covers chunk positions 16 S .. 16 S + 15 at DEST address 64 j + 32 fr + 16 fc from the parity base; every
+// stage of parity par chains into the one acc of that parity (acc's face column 0, rows 0..7: the half's 16 lines), so
+// a half runs 2 x 8 stages per 4 x tiles where a whole tile row ran 4 bundles x 8 groups (and half the copies /
+// transposes). Measured (perf_experiments/moe_face_split, p150b): moe_routing_1024 6727 -> 4821 ns; grid-filling (4096,
+// 2048) k 8 144287 -> 125128 ns. Stage S: its top 8 sorted decreasing (the line's first stage: it seeds acc) or
+// increasing, merged into acc otherwise, stored back to acc (keys at offset ACC, positions one tile above). Every DEST
+// address is a compile-time constant; only the position immediate is runtime.
 template <bool DESCENDING, uint32_t LINE_N, bool FIRST, uint32_t POS0, uint32_t OFF, bool RAW16>
 inline void half_stage(uint32_t pos_base) {
     if constexpr (POS0 < LINE_N) {
@@ -665,13 +665,12 @@ inline void half_stage(uint32_t pos_base) {
 
 template <bool DESCENDING, uint32_t LINE_N, bool SEED, bool RAW16, uint32_t... S>
 inline void half_stages(uint32_t pos_base, std::integer_sequence<uint32_t, S...>) {
-    (half_stage<
-         DESCENDING,
-         LINE_N,
-         SEED && S == 0,
-         16 * S,
-         64 * (S / 4) + 32 * (S % 2) + 16 * ((S / 2) % 2),
-         RAW16>(pos_base),
+    (half_stage < DESCENDING,
+     LINE_N,
+     SEED && S == 0,
+     16 * S,
+     64 * (S / 4) + 32 * (S % 2) + 16 * ((S / 2) % 2),
+     RAW16 > (pos_base),
      ...);
 }
 

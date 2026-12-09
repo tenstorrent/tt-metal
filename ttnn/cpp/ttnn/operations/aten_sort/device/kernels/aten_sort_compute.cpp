@@ -61,6 +61,7 @@
 #include "api/compute/topk.h"
 #include "api/compute/transpose_dest.h"
 
+#include "aten_sort_args.hpp"
 #include "aten_sort_common.h"
 #include "aten_sort_sfpu.h"
 #include "aten_sort_net.h"
@@ -852,7 +853,7 @@ void tournament_block(uint32_t block_rows, WorkArea& src, WorkArea& dst) {
 #ifndef FS_LAST_VALID
 #define FS_LAST_VALID 32
 #endif
-constexpr uint32_t SEL_OUT_TILE = 4;  // aten_sort_sfpu.h sel::ACC_TILE: acc keys, positions one tile above
+constexpr uint32_t SEL_OUT_TILE = 4;    // aten_sort_sfpu.h sel::ACC_TILE: acc keys, positions one tile above
 constexpr uint32_t SEL_X_PER_TILE = 2;  // x tiles' halves per DEST tile / cb_x_tiles page
 constexpr bool FS_HALF1_EMPTY_LAST = FS_LAST_VALID <= 16;
 ALWI bool fs_unit_empty(uint32_t u) {
@@ -1373,10 +1374,17 @@ void make_sentinel_tiles() {
 // half, Refinement 8) sort the gathered samples; phase C sorts the bucket
 // the reader assembled (its block size T_C arrives through cb_ctrl) and restores it for the writer.
 void long_line_sort() {
-    const uint32_t rounds = get_arg_val<uint32_t>(0);
-    const bool sorts_samples = get_arg_val<uint32_t>(1) != 0;
-    const uint32_t slot_pos2 = get_arg_val<uint32_t>(2);
-    const uint32_t pos2_end = get_arg_val<uint32_t>(3);
+#ifdef DENSE_ROW
+    const uint32_t rounds = get_arg_val<uint32_t>(aten_sort_args::compute_dense_rt::ROUNDS);
+    const bool sorts_samples = get_arg_val<uint32_t>(aten_sort_args::compute_dense_rt::SORTS) != 0;
+    const uint32_t slot_pos2 = get_arg_val<uint32_t>(aten_sort_args::compute_dense_rt::TILE_POS2);
+    const uint32_t pos2_end = get_common_arg_val<uint32_t>(aten_sort_args::compute_dense_common::POS2_END);
+#else
+    const uint32_t rounds = get_arg_val<uint32_t>(aten_sort_args::compute_long_rt::ROUNDS);
+    const bool sorts_samples = get_arg_val<uint32_t>(aten_sort_args::compute_long_rt::SORTS) != 0;
+    const uint32_t slot_pos2 = get_arg_val<uint32_t>(aten_sort_args::compute_long_rt::TILE_POS2);
+    const uint32_t pos2_end = get_arg_val<uint32_t>(aten_sort_args::compute_long_rt::POS2_END);
+#endif
     make_sentinel_tiles();
 #ifdef DENSE_ROW
     // dense_row (Perf 2, short_lines_split; the host's define): one core per line (<= one slab of dense tiles), phase
@@ -1385,8 +1393,7 @@ void long_line_sort() {
     for (uint32_t round = 0; round < rounds; ++round) {
         MaybeDeviceZoneScope("C-dense-row");
         block_sort(
-            LONG_T_A,
-            BlockIo{true, true, 0, 0, 0, slot_pos2, pos2_end, cb_values_out, cb_indices_out, LAND_CAP});
+            LONG_T_A, BlockIo{true, true, 0, 0, 0, slot_pos2, pos2_end, cb_values_out, cb_indices_out, LAND_CAP});
     }
     return;
 #endif
@@ -1431,10 +1438,10 @@ void long_line_sort() {
 // No transposes and no cross-column merge: the reader selects the slice's first k from the 32 runs on its RISC (a
 // k-way merge touches k of the 2048 pairs, where a cross-column merge network would touch them all, log 32 times).
 void long_line_topk() {
-    const uint32_t rounds = get_arg_val<uint32_t>(0);
-    const uint32_t slot_pos2 = get_arg_val<uint32_t>(2);
-    const uint32_t pos2_end = get_arg_val<uint32_t>(3);
-    const uint32_t slabs = get_arg_val<uint32_t>(4);
+    const uint32_t rounds = get_arg_val<uint32_t>(aten_sort_args::compute_topk_rt::ROUNDS);
+    const uint32_t slot_pos2 = get_arg_val<uint32_t>(aten_sort_args::compute_topk_rt::TILE_POS2);
+    const uint32_t pos2_end = get_arg_val<uint32_t>(aten_sort_args::compute_topk_rt::POS2_END);
+    const uint32_t slabs = get_arg_val<uint32_t>(aten_sort_args::compute_topk_rt::SLABS);
     const BlockIo io{true, false, 0, 0, 0, slot_pos2, pos2_end, cb_run_keys, cb_run_pos, SLAB_TILES};
     for (uint32_t round = 0; round < rounds; ++round) {
         for (uint32_t s = 0; s < slabs; ++s) {
@@ -1499,10 +1506,10 @@ void kernel_main() {
             long_line_sort();
         }
     } else {
-        const uint32_t core_units = get_arg_val<uint32_t>(0);
-        const uint32_t first_unit = get_arg_val<uint32_t>(1);
-        const uint32_t unit_step = get_arg_val<uint32_t>(2);
-        split_tile_base = get_arg_val<uint32_t>(3);
+        const uint32_t core_units = get_arg_val<uint32_t>(aten_sort_args::compute_rt::CORE_UNITS);
+        const uint32_t first_unit = get_arg_val<uint32_t>(aten_sort_args::compute_rt::FIRST_UNIT);
+        const uint32_t unit_step = get_arg_val<uint32_t>(aten_sort_args::compute_rt::UNIT_STEP);
+        split_tile_base = get_arg_val<uint32_t>(aten_sort_args::compute_rt::TILE_BASE);
         if constexpr (TOPK_SELECT && IO16) {
             compute_kernel_hw_startup(cb_word, cb_word, cb_word);  // Int32 outside the x copies / value packs
             topk_select(core_units, first_unit);
