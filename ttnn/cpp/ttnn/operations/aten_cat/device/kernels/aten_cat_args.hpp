@@ -95,7 +95,7 @@ enum : uint32_t {
 }  // namespace writer_ct
 
 // Common runtime args of the reader (base 0). The writer's are [OUT_ADDR] followed by the reader's whole list
-// (base WRITER_READER_BASE).
+// (base writer_arg::READER_BASE).
 namespace common_arg {
 enum : uint32_t {
     N_INPUTS,

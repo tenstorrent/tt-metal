@@ -190,8 +190,9 @@ ttsl::hash::hash_t AtenCatDeviceOperation::compute_program_hash(
     // page counts and every address, all common runtime args the factory's override_runtime_arguments rewrites, so a
     // decode step one row longer, or the same whole-tile output built along another dim, hits.
     const Tensor& first = tensor_args.inputs.front();
-    const AtenCatPlan plan =
-        solve_aten_cat(tensor_args.inputs, attrs.dim, attrs.output_memory_config.buffer_type());
+    // The plan is memoized: the hit or the miss of this call reads the same solve, and a call that repeats the last
+    // one's shapes solves nothing.
+    const AtenCatPlan& plan = solve_aten_cat(tensor_args.inputs, attrs.dim, attrs.output_memory_config.buffer_type());
     auto hash = tt::tt_metal::operation::hash_operation<AtenCatDeviceOperation>(
         attrs.output_memory_config,
         first.dtype(),

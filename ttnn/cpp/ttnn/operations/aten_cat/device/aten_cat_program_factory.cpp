@@ -39,7 +39,7 @@ ProgramDescriptor AtenCatProgramFactory::create_descriptor(
     const AtenCatParams& attrs, const AtenCatInputs& tensor_args, Tensor& output) {
     const std::vector<Tensor>& inputs = tensor_args.inputs;
     TT_FATAL(!inputs.empty(), "aten_cat: no input has elements");
-    const AtenCatPlan plan = solve_aten_cat(inputs, attrs.dim, output.memory_config().buffer_type());
+    const AtenCatPlan& plan = solve_aten_cat(inputs, attrs.dim, output.memory_config().buffer_type());
     TT_FATAL(
         plan.total_tiles == output.buffer()->num_pages(),
         "aten_cat: {} output pages planned, the output holds {}",
@@ -120,7 +120,7 @@ ProgramDescriptor AtenCatProgramFactory::create_descriptor(
 
     // Common runtime args only: the reader's [geometry, core split, (bank classes,) per-input table], the writer's
     // [OUT_ADDR] followed by the reader's. Every address is a declared Buffer* binding.
-    const std::vector<uint32_t> values = reader_common_values(plan);
+    const std::vector<uint32_t>& values = plan.reader_values;
     std::vector<Buffer*> address_at(values.size(), nullptr);
     for (size_t k = 0; k < inputs.size(); ++k) {
         address_at[input_address_slot(plan, k)] = inputs[k].buffer();
@@ -176,15 +176,13 @@ void AtenCatProgramFactory::override_runtime_arguments(
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     // The key (AtenCatDeviceOperation::compute_program_hash) fixes the regime, the CT flags, the core set and the
     // number of inputs, so every slot below exists at the same index as on the miss. It leaves out the sizes along
-    // dim and the other sizes (a decode step, one row longer, hits): their values are the plan's arithmetic, rebuilt
-    // here with the same solve the miss used, never the core set or a CB. Each slot is compared with what the program
-    // holds, which is exactly what the miss or the last completed hit wrote, and written only when it differs.
+    // dim and the other sizes (a decode step, one row longer, hits): their values are the plan's reader_values, which
+    // the key's memoized solve of this call already holds (solve_aten_cat returns it, it does not re-plan), and every
+    // address. Each slot is compared with what the program holds, which is exactly what the miss or the last
+    // completed hit wrote, and written only when it differs: a hit that repeats the last one writes nothing.
     const std::vector<Tensor>& inputs = tensor_args.inputs;
-    const AtenCatPlan plan = solve_aten_cat(inputs, attrs.dim, output.memory_config().buffer_type());
-    std::vector<uint32_t> values = reader_common_values(plan);
-    for (size_t k = 0; k < inputs.size(); ++k) {
-        values[input_address_slot(plan, k)] = static_cast<uint32_t>(inputs[k].buffer()->address());
-    }
+    const AtenCatPlan& plan = solve_aten_cat(inputs, attrs.dim, output.memory_config().buffer_type());
+    const std::vector<uint32_t>& values = plan.reader_values;
 
     auto& reader = GetCommonRuntimeArgs(program, ::aten_cat::kernel_index::READER);
     auto& writer = GetCommonRuntimeArgs(program, ::aten_cat::kernel_index::WRITER);
@@ -196,9 +194,18 @@ void AtenCatProgramFactory::override_runtime_arguments(
         values.size(),
         ::aten_cat::writer_arg::READER_BASE + values.size());
     refresh_slot(writer, ::aten_cat::writer_arg::OUT_ADDR, static_cast<uint32_t>(output.buffer()->address()));
+    // The plan's values, input k's address in its record's address slot (input_address_slot ascends with k).
+    size_t k = 0;
+    size_t address_slot = inputs.empty() ? values.size() : input_address_slot(plan, 0);
     for (size_t slot = 0; slot < values.size(); ++slot) {
-        refresh_slot(reader, slot, values[slot]);
-        refresh_slot(writer, ::aten_cat::writer_arg::READER_BASE + slot, values[slot]);
+        uint32_t value = values[slot];
+        if (slot == address_slot) {
+            value = static_cast<uint32_t>(inputs[k].buffer()->address());
+            ++k;
+            address_slot = k < inputs.size() ? input_address_slot(plan, k) : values.size();
+        }
+        refresh_slot(reader, slot, value);
+        refresh_slot(writer, ::aten_cat::writer_arg::READER_BASE + slot, value);
     }
 }
 
