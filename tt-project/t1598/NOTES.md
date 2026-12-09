@@ -2,6 +2,62 @@
 
 Order o634, user msgs 4379 / 4386. Users always come first on this box. Nothing of sulphur's is changed.
 
+## State (05:55 EST 12-09, run 6205): INCIDENT, lane closed. No proof clip, no READY. HOLD = 9999999999
+
+Nothing of ours runs on f202. `tt-project/t1598/HOLD` is closed on purpose (`submit1598.sh check` prints BUSY).
+Do not lower it by the clock: three conditions below.
+
+## Incident (05:33-05:42 EST 12-09, job 526 on f202's broker)
+
+Times EST, from `/var/log/tt-device-broker/2026-12-09_103253_526.log`, `..._103800_527.log`,
+`/var/lib/tt-device-broker/health/incidents/20261209T103759Z_unhealthy_526` and
+`/srv/ltx/smarton/fasth3-f202/jobs/p1/{RESULT,flash.log}` on f202.
+
+- 05:31 the coordinator's update (sulphur: no submit during its rollouts, f202 rolls 05:05-06:45 EST; ltx-idle-check
+  reads idle while the worker starts or reloads). Run 6201's chain had not seen it.
+- 05:33:01 sulphur's worker (broker job 525, preemptable) gave up the device; 05:33:04 our job 526 (p1) started.
+- Run 6205 stopped the chain by its pgid and withdrew job 526 with the broker's `kill` (it delivers SIGINT).
+- 05:37:03 `job1598 ... stopping the driver: TERMED the broker's SIGTERM`. The driver was converting the text encoder
+  (no conversion cache on the box yet): flash.log went on from `215/452 tensors (48%), 48s` (05:37:05) to
+  `350/452 tensors (77%), 75s` (05:37:32). No `T1205 stopped` line: the driver's SIGTERM handler never ran.
+- 05:37:33 first error line, our own guard: `the driver did not end after SIGTERM: SIGKILL to pid 2141173`.
+  05:37:35 `RESULT KILLED TERMED the broker's SIGTERM`. Broker: `STATUS: killed`, `SIGNAL: SIGINT (from exit code 130)`,
+  272.3 s on the device, no clip.
+- 05:38:00 broker: `32 chip(s) still at the busy AI clock after job 526 ended killed (max 1350 MHz, idle ceiling 800
+  MHz; 32 chip(s) busy at job end): the job did not close the device`; job 527 `device HELD, refused to tenants: device
+  unverified: gate/post-job: eth-core heartbeat frozen - held, not reset`.
+- 05:40:21 the broker's own ladder: job 528 `tt-smi -glx_reset` (32.7 s, exit 0), 05:41:26 job 529 fabric check
+  (72.7 s, exit 0), 05:42:44 job 531 `device RECOVERED, hold ended: ready for tenants`; sulphur's worker back as job 530.
+- Cost to serving: f202's device away from sulphur 05:33:01-05:42:44 EST (9 min 43 s) plus its reload, inside its
+  rollout window. We did no reset, power cycle or chip write.
+- Told: sulphur notes 1fb2197ab2e246ed (first word) and e55531c3776291e2 (account with the outcome), one
+  `ttp notify --severity high`. HOLD commits 5b064d179649 and d9b5c09d33de.
+
+### Cause, as far as read
+
+- The broker's contract (`tt-device-mcp run-bg --help`): on preemption a job gets SIGTERM and 10 s later SIGKILL;
+  `a SIGKILL means a device reset and the full check before the next job`; ending 0 on SIGTERM means no check.
+  Its `kill` sends SIGINT. Wrapper: `trap 'exit 143' TERM`, `trap 'exit 130' INT`, `set -e`.
+- job1598.sh (lines 62-90) forwards the stop as SIGTERM to the driver, waits 30 s, then SIGKILLs it. 30 s is longer
+  than the broker's 10 s, and our own SIGKILL leaves the device open either way.
+- The driver (`in/drive_flash.py`: `_term` raises KeyboardInterrupt, installed at the top of `test_t1205`, caught at
+  line 577) did not react for 30 s during `load_torch_state_dict`. Not found by reading: no loader thread, nothing in
+  `models/tt_dit/layers/module.py` swallows KeyboardInterrupt, no other Python SIGTERM handler (conftest, pytest.ini),
+  the C handler in `tt_metal/distributed/shm_resource_tracker.cpp` (67-111) chains to the previous one, no
+  sigprocmask in tt_metal/ttnn/UMD, broker jobs start with SIGTERM neither blocked nor ignored. OPEN: needs a
+  reproduction (SIGTERM mid-convert, stack dump with py-spy or faulthandler) on a box of our own.
+- The same job body is copied in t1588, t1593, t1594 and t1599: every lane has this stop path.
+
+### HOLD comes down only when all three hold
+
+1. A stop at any point (load, convert, denoise, decode) closes the device and ends the job inside the broker's 10 s,
+   proven on a box of our own with a broker `kill` and a preemption. Candidates: the handler installed at import time;
+   a stop flag checked per tensor and per step that closes the mesh device; the text-encoder conversion cache built on
+   blx04 and copied, so no long convert runs on a serving box; the job body's grace under 10 s and no SIGKILL of its
+   own before the broker's; exit 0 on a clean stop.
+2. sulphur says go (asked in e55531c3776291e2).
+3. Its rollout on f202 has ended and its worker is loaded (its note, or /health device_ready), not before 06:45 EST.
+
 ## State (05:35 EST 12-09, run 6201): set-up whole, proof chain running, job 526 (p1) on f202's broker
 
 - Set-up ended `SETUP_OK 742 s` at 04:01 EST (rc 0; log `tt-project/state/runs/6139/setup1598.log`): tree, build, venv,
@@ -131,6 +187,9 @@ Order o634, user msgs 4379 / 4386. Users always come first on this box. Nothing 
 
 ## Next step
 
+0. (run 6205) FIRST the stop-path fix and its proof on a box of our own (follow-up of run 6205), then sulphur's go,
+   then steps 3-6 below with the fixed job body copied to `$T/in/`. Then `tt-project/t1598/HOLD` gets a real epoch
+   (tp-commit). Steps 1-2 are done.
 1. Not before 05:30 EST 12-09 (epoch 1796812200). Read sulphur's newer notes first (`ttp steer`; `ttp task sulphur
    list` / its notes to FastH3): a longer hold of theirs = new epoch in `tt-project/t1598/HOLD` and wait again.
 2. Read the set-up's end: `ttp detach --check tt-project/state/runs/6139/setup1598.rc`,
