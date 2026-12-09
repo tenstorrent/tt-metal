@@ -12,6 +12,73 @@
 #include <tt-logger/tt-logger.hpp>
 #include "impl/context/metal_context.hpp"
 #include "tests/tt_metal/tt_fabric/test_infra/tt_fabric_test_constants.hpp"
+#include <cmath>
+
+namespace {
+
+// Summary of a stream sender's lap-time histogram (LapHistogram in kernels/tt_fabric_test_kernels_utils.hpp), in
+// cycles. Percentiles interpolate linearly inside a bin; underflow and overflow laps count at the range edges.
+struct LapTimeStats {
+    uint32_t laps = 0;
+    uint32_t min = 0;
+    uint32_t max = 0;
+    double mean = 0;
+    double p50 = 0;
+    double p90 = 0;
+    double p99 = 0;
+    double p999 = 0;
+    uint32_t underflow = 0;
+    uint32_t overflow = 0;
+};
+
+LapTimeStats lap_time_stats(const std::vector<uint32_t>& words) {
+    namespace ft = tt::tt_fabric::fabric_tests;
+    LapTimeStats stats;
+    const size_t base = ft::LAP_HIST_BASE_WORD_INDEX;
+    if (words.size() < base + ft::LAP_HIST_HEADER_WORDS + ft::LAP_HIST_BINS || words[base] == 0) {
+        return stats;
+    }
+    stats.laps = words[base];
+    stats.min = words[base + 1];
+    stats.max = words[base + 2];
+    const uint64_t sum = static_cast<uint64_t>(words[base + 4]) << 32 | words[base + 3];
+    stats.mean = static_cast<double>(sum) / stats.laps;
+    stats.underflow = words[base + 5];
+    stats.overflow = words[base + 6];
+    const uint32_t* bins = words.data() + base + ft::LAP_HIST_HEADER_WORDS;
+    const auto bin_low = [](uint32_t bin) {
+        const uint32_t exponent = ft::LAP_HIST_MIN_EXP + (bin >> ft::LAP_HIST_MANTISSA_BITS);
+        const uint32_t mantissa = bin & ((1u << ft::LAP_HIST_MANTISSA_BITS) - 1);
+        return std::ldexp(1.0 + static_cast<double>(mantissa) / (1u << ft::LAP_HIST_MANTISSA_BITS), exponent);
+    };
+    const auto percentile = [&](double q) {
+        const double target = q * stats.laps;
+        double seen = stats.underflow;
+        if (target <= seen) {
+            return static_cast<double>(stats.min);
+        }
+        for (uint32_t bin = 0; bin < ft::LAP_HIST_BINS; bin++) {
+            if (bins[bin] == 0) {
+                continue;
+            }
+            if (target <= seen + bins[bin]) {
+                const double low = bin_low(bin);
+                const double high = bin + 1 < ft::LAP_HIST_BINS ? bin_low(bin + 1) : 2 * low;
+                const double value = low + (high - low) * (target - seen) / bins[bin];
+                return std::clamp(value, static_cast<double>(stats.min), static_cast<double>(stats.max));
+            }
+            seen += bins[bin];
+        }
+        return static_cast<double>(stats.max);
+    };
+    stats.p50 = percentile(0.50);
+    stats.p90 = percentile(0.90);
+    stats.p99 = percentile(0.99);
+    stats.p999 = percentile(0.999);
+    return stats;
+}
+
+}  // namespace
 
 BandwidthProfiler::BandwidthProfiler(
     IDeviceInfoProvider& device_info, IRouteManager& route_manager, TestFixture& fixture) :
@@ -304,6 +371,29 @@ void BandwidthProfiler::read_performance_results(
                     packets == 0 ? 0.0 : static_cast<double>(busy_cycles) / static_cast<double>(packets));
                 if (sender.stream_.has_value()) {
                     log_info(tt::LogTest, "{}", counters);
+                    // One grep-able line per stream sender: lap = one pass through the stream (open loop).
+                    const LapTimeStats lap = lap_time_stats(core_data);
+                    if (lap.laps > 0) {
+                        const double mhz = device_info_.get_device_frequency_mhz(device.device_node_id);
+                        const auto us = [&](double cycles) { return cycles / mhz; };
+                        log_info(
+                            tt::LogTest,
+                            "LAPHIST device={} core={} laps={} mhz={:.0f} min_us={:.3f} p50_us={:.3f} p90_us={:.3f} "
+                            "p99_us={:.3f} p999_us={:.3f} max_us={:.3f} mean_us={:.3f} underflow={} overflow={}",
+                            device.device_node_id,
+                            core,
+                            lap.laps,
+                            mhz,
+                            us(lap.min),
+                            us(lap.p50),
+                            us(lap.p90),
+                            us(lap.p99),
+                            us(lap.p999),
+                            us(lap.max),
+                            us(lap.mean),
+                            lap.underflow,
+                            lap.overflow);
+                    }
                 } else {
                     log_debug(tt::LogTest, "{}", counters);
                 }

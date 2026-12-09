@@ -28,6 +28,15 @@ static constexpr uint32_t STREAM_HEADER_COPIES_WORD_INDEX = 8;
 static constexpr uint32_t STREAM_SLOT_WAITS_WORD_INDEX = 10;
 static constexpr uint32_t STREAM_BUSY_CYCLES_WORD_INDEX = 12;  // two words
 
+// A benchmark stream sender's lap-time histogram (see LapHistogram in kernels/tt_fabric_test_kernels_utils.hpp, which
+// these must match): header words laps, min, max, sum lo/hi, underflow, overflow, reserved; then HDR-style bins.
+static constexpr uint32_t LAP_HIST_BASE_WORD_INDEX = 1024;
+static constexpr uint32_t LAP_HIST_HEADER_WORDS = 8;
+static constexpr uint32_t LAP_HIST_MANTISSA_BITS = 5;
+static constexpr uint32_t LAP_HIST_MIN_EXP = 8;
+static constexpr uint32_t LAP_HIST_OCTAVES = 16;
+static constexpr uint32_t LAP_HIST_BINS = LAP_HIST_OCTAVES << LAP_HIST_MANTISSA_BITS;
+
 static_assert(sizeof(PerConfigResult) == 8, "PerConfigResult must be 8 bytes (2 words)");
 
 struct BaseMemoryRegion {
@@ -86,7 +95,10 @@ struct DynamicMemoryRegion {
  */
 struct CommonMemoryMap {
     // Constants for memory region sizes
-    static constexpr uint32_t RESULT_BUFFER_SIZE = 0x1000;  // 4KB
+    static constexpr uint32_t RESULT_BUFFER_SIZE = 0x2000;  // 8KB: words 1024+ hold a stream sender's lap histogram
+    static_assert(
+        (LAP_HIST_BASE_WORD_INDEX + LAP_HIST_HEADER_WORDS + LAP_HIST_BINS) * sizeof(uint32_t) <= RESULT_BUFFER_SIZE,
+        "The lap histogram must fit in the result buffer");
     static constexpr uint32_t LOCAL_ARGS_BUFFER_SIZE = 0x8000;      // 32KB
     static constexpr uint32_t KERNEL_CONFIG_BUFFER_SIZE = 0x10000;  // 64KB (to accommodate big meshes)
     static constexpr uint32_t MUX_LOCAL_ADDRESSES_SIZE = 0x400;     // 1KB

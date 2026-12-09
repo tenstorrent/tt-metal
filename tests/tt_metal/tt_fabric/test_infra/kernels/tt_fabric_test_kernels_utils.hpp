@@ -94,6 +94,67 @@ inline void write_stream_counters(
     result_buffer[STREAM_BUSY_CYCLES_WORD_INDEX + 1] = static_cast<uint32_t>(busy_cycles >> 32);
 }
 
+// Lap-time histogram of a benchmark stream sender, from word LAP_HIST_BASE_WORD_INDEX of the result buffer. A lap is
+// one pass through the stream's segments, idle segments included, so with a stream shaped like one token of a
+// model's traffic, the lap time is that token's communication time on this sender (open loop: a lap ends when its
+// last packet is handed to the router). Header words: laps, min, max, sum (u64), underflow, overflow, reserved; then
+// LAP_HIST_BINS counts. Bins are HDR style: octave [2^e, 2^(e+1)) for e in [LAP_HIST_MIN_EXP, +LAP_HIST_OCTAVES),
+// split into 2^LAP_HIST_MANTISSA_BITS equal bins (~2% wide). Must match tt_fabric_test_memory_map.hpp.
+static constexpr uint32_t LAP_HIST_BASE_WORD_INDEX = 1024;
+static constexpr uint32_t LAP_HIST_HEADER_WORDS = 8;
+static constexpr uint32_t LAP_HIST_MANTISSA_BITS = 5;
+static constexpr uint32_t LAP_HIST_MIN_EXP = 8;   // 256 cycles
+static constexpr uint32_t LAP_HIST_OCTAVES = 16;  // up to 2^24 cycles
+static constexpr uint32_t LAP_HIST_BINS = LAP_HIST_OCTAVES << LAP_HIST_MANTISSA_BITS;
+
+// Counts land in the result buffer (cleared by clear_test_results); min, max and sum stay local until finish().
+struct LapHistogram {
+    tt_l1_ptr uint32_t* words;
+    uint64_t lap_start = 0;
+    uint64_t sum = 0;
+    uint32_t laps = 0;
+    uint32_t min = 0xFFFFFFFF;
+    uint32_t max = 0;
+    uint32_t underflow = 0;
+    uint32_t overflow = 0;
+
+    explicit LapHistogram(uint32_t result_buffer_base) :
+        words(reinterpret_cast<tt_l1_ptr uint32_t*>(result_buffer_base) + LAP_HIST_BASE_WORD_INDEX) {}
+
+    FORCE_INLINE void start(uint64_t now) { lap_start = now; }
+
+    FORCE_INLINE void lap_done() {
+        const uint64_t now = get_timestamp();
+        const uint64_t elapsed = now - lap_start;
+        lap_start = now;
+        const uint32_t cycles = elapsed > 0xFFFFFFFFull ? 0xFFFFFFFF : static_cast<uint32_t>(elapsed);
+        laps++;
+        sum += cycles;
+        min = cycles < min ? cycles : min;
+        max = cycles > max ? cycles : max;
+        if (cycles < (1u << LAP_HIST_MIN_EXP)) {
+            underflow++;
+        } else if (cycles >= (1u << (LAP_HIST_MIN_EXP + LAP_HIST_OCTAVES))) {
+            overflow++;
+        } else {
+            const uint32_t exponent = 31 - __builtin_clz(cycles);
+            const uint32_t mantissa =
+                (cycles >> (exponent - LAP_HIST_MANTISSA_BITS)) & ((1u << LAP_HIST_MANTISSA_BITS) - 1);
+            words[LAP_HIST_HEADER_WORDS + (((exponent - LAP_HIST_MIN_EXP) << LAP_HIST_MANTISSA_BITS) | mantissa)]++;
+        }
+    }
+
+    void finish() {
+        words[0] = laps;
+        words[1] = laps == 0 ? 0 : min;
+        words[2] = max;
+        words[3] = static_cast<uint32_t>(sum);
+        words[4] = static_cast<uint32_t>(sum >> 32);
+        words[5] = underflow;
+        words[6] = overflow;
+    }
+};
+
 inline void clear_test_results(uint32_t result_buffer_base, uint32_t result_buffer_size) {
     auto* result_buffer = reinterpret_cast<tt_l1_ptr uint32_t*>(result_buffer_base);
     uint32_t num_words = result_buffer_size / sizeof(uint32_t);

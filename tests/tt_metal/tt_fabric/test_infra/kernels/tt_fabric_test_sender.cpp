@@ -235,6 +235,7 @@ void kernel_main() {
             lap_length += stream_counts[segment];
         }
 
+        LapHistogram lap_hist(sender_config->get_result_buffer_address());
         const uint64_t loop_start = get_timestamp();
         if (lap_length <= MAX_FLAT_LAP) {
             // One lap's packets in order, so each packet is one local-memory lookup.
@@ -253,6 +254,7 @@ void kernel_main() {
             // The host keeps repeat x lap length within 32 bits.
             const uint32_t total_packets = stream_repeat * lap_length;
             position = 0;
+            lap_hist.start(loop_start);
             for (uint32_t packet = 0; packet < total_packets; packet++) {
                 send_packet(stream_lap_segment[position], stream_lap_header[position]);
                 if constexpr (STREAM_IDLE) {
@@ -260,9 +262,15 @@ void kernel_main() {
                         idle_cycles += stream_idle_wait(stream_lap_idle[position]);
                     }
                 }
-                position = position + 1 == lap_length ? 0 : position + 1;
+                if (position + 1 == lap_length) {
+                    position = 0;
+                    lap_hist.lap_done();
+                } else {
+                    position++;
+                }
             }
         } else {
+            lap_hist.start(loop_start);
             for (uint32_t lap = 0; lap < stream_repeat; lap++) {
                 for (uint8_t segment = 0; segment < NUM_TRAFFIC_CONFIGS; segment++) {
                     const uint32_t header_address =
@@ -276,8 +284,10 @@ void kernel_main() {
                         }
                     }
                 }
+                lap_hist.lap_done();
             }
         }
+        lap_hist.finish();
         uint64_t busy_cycles = get_timestamp() - loop_start - wait_cycles;
         if constexpr (STREAM_IDLE) {
             busy_cycles -= idle_cycles;
