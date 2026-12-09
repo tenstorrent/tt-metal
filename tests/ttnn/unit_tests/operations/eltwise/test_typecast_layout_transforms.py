@@ -337,16 +337,21 @@ def test_typecast_output_layout_and_output_tensor_mismatch_rejected(device, expe
 
 
 _FULL_RANGE_TORCH_DTYPE = {**_TORCH_SOURCE_DTYPE, ttnn.int8: torch.int8}
+FLOAT_DTYPES = (ttnn.float32, ttnn.bfloat16)
 
 
-def _full_range_values(dtype, shape, seed=0):
+def _full_range_values(dtype, shape, seed=0, with_specials=False):
     generator = torch.Generator().manual_seed(seed)
-    if dtype == ttnn.float32:
+    if dtype in FLOAT_DTYPES:
         values = torch.randn(shape, generator=generator) * 1000
-        values.view(-1)[::7] = 1 + 2**-20  # needs more mantissa than bfloat16 / tf32 hold
+        if dtype == ttnn.float32:
+            values.view(-1)[::7] = 1 + 2**-20  # needs more mantissa than bfloat16 / tf32 hold
+        values = values.to(_FULL_RANGE_TORCH_DTYPE[dtype])
+        if with_specials:
+            flat = values.view(-1)
+            for offset, special in enumerate((float("nan"), float("inf"), float("-inf"), -0.0)):
+                flat[offset::11] = special
         return values
-    if dtype == ttnn.bfloat16:
-        return (torch.randn(shape, generator=generator) * 100).to(torch.bfloat16)
     low, high = {
         ttnn.int32: (-(2**31), 2**31 - 1),
         ttnn.uint32: (0, 2**31 - 1),
@@ -354,17 +359,22 @@ def _full_range_values(dtype, shape, seed=0):
         ttnn.uint8: (0, 2**8),
         ttnn.int8: (-(2**7), 2**7),
     }[dtype]
-    return torch.randint(low, high, shape, generator=generator, dtype=torch.int64).to(_FULL_RANGE_TORCH_DTYPE[dtype])
+    values = torch.randint(low, high, shape, generator=generator, dtype=torch.int64).to(_FULL_RANGE_TORCH_DTYPE[dtype])
+    if dtype == ttnn.int8:
+        values.view(-1)[::13] = -128  # device untilize of INT8 turns -128 into 0
+        values.view(-1)[1::13] = 127
+    return values
 
 
-# Full-range values (large and negative integers, fp32 beyond bfloat16 precision) must come out exactly
-# as from the same-layout typecast, so 32-bit Dest and unpack modes are exercised.
+# Full-range values (large and negative integers, fp32 beyond bfloat16 precision, -128 for INT8) must come out
+# bit-exact as from the same-layout typecast, so 32-bit Dest and unpack modes are exercised. NaN, infinities and
+# -0.0 go through the layout step only for float outputs: a float -> integer cast of them is undefined.
 @pytest.mark.parametrize("shape", [(1, 1, 64, 128), (1, 2, 45, 70)], ids=["aligned", "unaligned"])
 @pytest.mark.parametrize("input_layout, output_layout", LAYOUT_DIRECTIONS, ids=LAYOUT_DIRECTION_IDS)
 @pytest.mark.parametrize("output_dtype", DTYPES + [ttnn.int8], ids=str)
 @pytest.mark.parametrize("input_dtype", DTYPES + [ttnn.int8], ids=str)
 def test_typecast_layout_change_full_range(device, input_dtype, output_dtype, input_layout, output_layout, shape):
-    values = _full_range_values(input_dtype, shape)
+    values = _full_range_values(input_dtype, shape, with_specials=output_dtype in FLOAT_DTYPES)
     input_tensor = ttnn.from_torch(
         values, dtype=input_dtype, layout=input_layout, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
@@ -372,13 +382,42 @@ def test_typecast_layout_change_full_range(device, input_dtype, output_dtype, in
     output = ttnn.typecast(input_tensor, output_dtype, output_layout=output_layout)
     assert output.dtype == output_dtype and output.layout == output_layout
     result = ttnn.to_torch(output)
-    if output_dtype in (ttnn.float32, ttnn.bfloat16):
-        assert torch.equal(
-            result.view(torch.int32 if output_dtype == ttnn.float32 else torch.int16),
-            expected.view(torch.int32 if output_dtype == ttnn.float32 else torch.int16),
-        )
+    if output_dtype in FLOAT_DTYPES:
+        bits = torch.int32 if output_dtype == ttnn.float32 else torch.int16
+        assert torch.equal(result.view(bits), expected.view(bits))
     else:
         assert torch.equal(result.to(torch.int64), expected.to(torch.int64))
+
+
+# INT8 holds -128..127; the values are exact in every dtype below, so the casts must be exact.
+@pytest.mark.parametrize("shape", [(1, 1, 64, 128), (1, 2, 45, 70)], ids=["aligned", "unaligned"])
+@pytest.mark.parametrize("input_layout, output_layout", LAYOUT_DIRECTIONS, ids=LAYOUT_DIRECTION_IDS)
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype",
+    [
+        (ttnn.int8, ttnn.int8),
+        (ttnn.int8, ttnn.int32),
+        (ttnn.int8, ttnn.float32),
+        (ttnn.int8, ttnn.bfloat16),
+        (ttnn.int32, ttnn.int8),
+        (ttnn.float32, ttnn.int8),
+        (ttnn.bfloat16, ttnn.int8),
+    ],
+    ids=str,
+)
+def test_typecast_layout_change_int8(device, input_dtype, output_dtype, input_layout, output_layout, shape):
+    values = _full_range_values(ttnn.int8, shape)
+    assert (values == -128).any()
+    input_tensor = ttnn.from_torch(
+        values.to(_FULL_RANGE_TORCH_DTYPE.get(input_dtype, torch.int8)),
+        dtype=input_dtype,
+        layout=input_layout,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    output = ttnn.typecast(input_tensor, output_dtype, output_layout=output_layout)
+    assert output.dtype == output_dtype and output.layout == output_layout
+    assert torch.equal(ttnn.to_torch(output).to(torch.int64), values.to(torch.int64))
 
 
 # Same layout, preallocated output in a different memory config.
