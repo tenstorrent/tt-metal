@@ -1,0 +1,45 @@
+Task 1558: the reading rule for the Flash pan step. Written 23:05 EST 2026-12-08, before I ran step1553.py or
+fold1553.py on any authors'-code pan clip and before any clip of mine exists. It is never rewritten; a later
+change goes in NOTES.md as a dated addendum that names what it changes and why.
+
+What I had seen when I wrote it (so the rule is not blind to it):
+- task 1553's tables (device clips; step1553 long steps at 60, 84, 108 on the 124-frame "mo" seed 44 Flash clip,
+  2.0-2.3 times the median on the 10 s clips);
+- task 1536's hand-off (seed 42 pair: motion too small on both clips, does not tell);
+- task 1446's rows of 12-07 for an existing authors'-code clip of the same request (float32, CPUs of yyz2-c28u02,
+  "mo" prompt, seed 44, 124 frames, 1344x768, text alone, 6 forwards, the device twin's start noise): by a
+  frame-difference measure (not a shift measure) 1.63 / 1.40 / 1.45 times the median at frames 60 / 84 / 108 against
+  1.49 / 1.44 / 1.40 on the device twin. That measure is not the one below, so its numbers decide nothing here.
+
+Clips
+- A = authors' Flash code (github Video-Rebirth/hyperflow-h3-flash at dc67ea77de77, weights fl2va_bf16) on host
+  CPUs, "mo" prompt (sha256 30290e69f342cc43...), seed 44, 124 frames, 1344x768, text alone, 6 forwards.
+  First the float32 clip that exists (t1446, ref-yyz2-c28u02-s44-124f-track); a bf16 clip only if the rule
+  below says the float32 one does not tell.
+- D = our device's clip of the same request (t1526 flashon-b5, the FLmo124 row of task 1553; and task 1445's
+  arm A 124-frame twin where it exists), read by the same two scripts in the same run.
+
+Measures (task 1553's scripts, unchanged, through fasth3-cpu on blx04)
+- step1553.py: the frame-to-frame global shift by phase correlation (pc) and by centre-patch template matching
+  (tm). Ratio of a step = step / median of the 12 steps each side. "Long" = ratio over 1.6.
+- fold1553.py: mean |Y[t]-Y[t-1]| over its 12-neighbour median, folded by 24: top phase, its median r, how many
+  of its frames are over 1.25.
+
+'Has the step' (for a 124-frame clip)
+- median step at least 1.0 px a frame (else: 'motion too small', the clip does not tell), and
+- long by pc and by tm alike at 2 or more of the frames 60, 84, 108 (or, at another phase, 2 or more long steps
+  exactly 24 frames apart, by pc and tm alike).
+'Clean': median step at least 1.0 px, ratio under 1.3 by pc and by tm at each of 60, 84, 108, no pair of long
+  steps 24 apart, and fold1553's top-phase median r under 1.15.
+'Weaker step': anything between (e.g. ratios 1.3-1.6 at those frames).
+The numbers count only where the frames agree: a sheet of frames 59, 60, 61 and 83, 84, 85 of A and D with the
+shift written on it is looked at, and a disagreement between sheet and number is said, not averaged away.
+
+Verdict
+- 'weights': D has the step and A has the step at the same frames, with A's mean ratio over those frames at
+  least 0.75 of D's. With A in float32 this already holds as the verdict (the step then needs neither bf16 nor
+  our port); the authors' own bf16 on a GPU stays named as not known, and no bf16 render is made for it.
+- 'port': D has the step and A in bf16 is clean. A clean float32 A alone does not tell (precision or port):
+  then the bf16 clip is rendered and read by this same rule.
+- 'not known': motion too small, or a weaker step on A in bf16. A weaker step on the float32 A: the bf16 clip
+  is rendered and read by this same rule.
