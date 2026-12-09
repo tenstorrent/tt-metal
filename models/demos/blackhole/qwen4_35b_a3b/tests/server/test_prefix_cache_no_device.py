@@ -521,3 +521,22 @@ def test_random_replay_keeps_every_book_and_the_ledger_identity(seed):
         and stats["rec_evicted"] > 2
         and S["records_skipped"] + c.arena.evicted > 0
     ), (stats, S)
+
+
+def test_every_request_emits_one_machine_readable_probe_line(caplog):
+    """D-627 probe: `APC req {json}` per request, the parts sum to n, the hit equals what the prefill resumed from."""
+    import json
+
+    caplog.set_level(logging.INFO, logger="vllm.qwen4.prefix")
+    c, st = make()
+    prefill(c, st, 0, A, req="cold")
+    c.kv.release(0)
+    h, _ = prefill(c, st, 0, A, req="warm")
+    c.kv.release(0)
+    rows = [
+        json.loads(r.getMessage()[len("APC req ") :]) for r in caplog.records if r.getMessage().startswith("APC req ")
+    ]
+    assert [r["req"] for r in rows] == ["cold", "warm"]
+    for r in rows:
+        assert sum(r[k] for k in ("hit", "unseen", "cap", "evict", "wrong_pair", "stride", "rec")) == r["n"]
+    assert rows[0]["hit"] == 0 and rows[1]["hit"] == h.start > 0 and rows[1]["resume"] == h.start

@@ -17,7 +17,9 @@ was evicted (the next lower one is used).  Seen / ever-recorded keys live in bou
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 
@@ -361,6 +363,26 @@ class PrefixCache:
         S["prompt"] += led["n"]
         for k in kinds:
             S[k] += led[k]
+        # PROBE (D-627): ONE machine-readable line per request: where the prompt's tokens went (hit / unseen / cap / evict / wrong_pair / stride / rec / slab),
+        # plus a cumulative line every 16 requests; tools/apc_probe_report.py aggregates them (hit rate, loss by reason, per request).
+        log.info(
+            "APC req %s",
+            json.dumps(
+                dict(
+                    t=round(time.time(), 3),
+                    req=h.req,
+                    pair=h.pair,
+                    lane=h.lane,
+                    resume=h.start,
+                    state=h.state,
+                    resident_hit=led["resident_hit"],
+                    **{k: led[k] for k in ("n",) + kinds},
+                ),
+                separators=(",", ":"),
+            ),
+        )
+        if S["requests"] % 16 == 0:
+            log.info("APC totals %s", json.dumps(dict(S), separators=(",", ":")))
         for why, key in (
             ("evicted", "evict"),
             ("wrong_pair", "wrong_pair"),
