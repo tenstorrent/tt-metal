@@ -58,17 +58,15 @@
 #include "api/core_local_mem.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "ttnn/ttnn/operations/aten_cat/kernels/aten_cat_common.hpp"
-#include "ttnn/ttnn/operations/aten_cat/kernels/aten_cat_w_compose.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_cat/device/kernels/aten_cat_args.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_cat/device/kernels/aten_cat_common.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_cat/device/kernels/aten_cat_w_compose.hpp"
 
 namespace {
 
 using namespace aten_cat;
 
-constexpr uint32_t READER_ARGS = 1;  // the reader's common args follow out_addr
-constexpr uint32_t REGIME_TILE_RUNS = 0;  // the reader's regimes (aten_cat_reader.cpp)
-constexpr uint32_t REGIME_ASSEMBLE_H = 1;
-constexpr uint32_t REGIME_ASSEMBLE_W = 2;
+constexpr uint32_t READER_ARGS = writer_arg::READER_BASE;  // the reader's common args follow out_addr
 using WriterAssembleWalker = AssembleWalker<READER_ARGS>;
 
 // store_block: the block's `extent` slots from l1_slot to the core's next `extent` output pages (`pages`: consecutive,
@@ -275,40 +273,42 @@ FORCE_INLINE void advance_block(MaskWalker& mask, Pages& pages, uint32_t extent)
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t elem_bytes = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(writer_ct::CB_OUTPUT_TILES);
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(writer_ct::BLOCK_TILES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(writer_ct::TILE_BYTES);
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(writer_ct::ELEM_BYTES);
     // the writer zeroes the block's whole-face-row padding before it waits (tile_runs with the mask on: the reader
     // reads masked tiles' valid rows only; assemble_h: ASSEMBLE_ZEROS_ON_WRITER)
-    constexpr bool zero_padding = get_compile_time_arg_val(4) != 0;
+    constexpr bool zero_padding = get_compile_time_arg_val(writer_ct::ZERO_PADDING) != 0;
     // assemble, every core holding one block: the writer shares each tile's assembly (assemble_h: the odd
     // contributions' reads; assemble_w: tile rows 16..31, each tile written as soon as it is done)
-    constexpr bool writer_shares = get_compile_time_arg_val(5) != 0;
-    constexpr uint32_t handshake_tiles = get_compile_time_arg_val(6);  // pages per reader push (tile_runs: "Overlap")
+    constexpr bool writer_shares = get_compile_time_arg_val(writer_ct::WRITER_SHARES) != 0;
+    // pages per reader push (tile_runs: "Overlap")
+    constexpr uint32_t handshake_tiles = get_compile_time_arg_val(writer_ct::HANDSHAKE_TILES);
     // tile_runs with a DRAM output (perf lamp "Core placement", aten_cat_common.hpp COMMON_ARG_CLASS): bank_split, the
     // pages follow the bank-affine split; bank_nocs (parked), each page is written on the NoC with the short route to
     // its bank (dynamic NoC mode)
-    constexpr bool bank_split = get_compile_time_arg_val(7) != 0;
-    constexpr bool bank_nocs = get_compile_time_arg_val(8) != 0;
-    constexpr uint32_t regime = get_compile_time_arg_val(9);             // the reader's regime (0 / 1 / 2)
-    constexpr uint32_t cb_staging_tiles = get_compile_time_arg_val(10);  // assemble_w share: the staging region
-    constexpr uint32_t staging_tiles = get_compile_time_arg_val(11);
-    constexpr bool split_reads = writer_shares && regime == REGIME_ASSEMBLE_H;
-    constexpr bool w_split = writer_shares && regime == REGIME_ASSEMBLE_W;
+    constexpr bool bank_split = get_compile_time_arg_val(writer_ct::BANK_SPLIT) != 0;
+    constexpr bool bank_nocs = get_compile_time_arg_val(writer_ct::BANK_NOCS) != 0;
+    constexpr uint32_t variant = get_compile_time_arg_val(writer_ct::REGIME);  // the reader's regime
+    // assemble_w share: the staging region
+    constexpr uint32_t cb_staging_tiles = get_compile_time_arg_val(writer_ct::CB_STAGING_TILES);
+    constexpr uint32_t staging_tiles = get_compile_time_arg_val(writer_ct::STAGING_TILES);
+    constexpr bool split_reads = writer_shares && variant == regime::ASSEMBLE_H;
+    constexpr bool w_split = writer_shares && variant == regime::ASSEMBLE_W;
     static_assert(handshake_tiles >= 1 && handshake_tiles <= block_tiles, "aten_cat: a sub-block lies in one block");
     static_assert(
         handshake_tiles == block_tiles || !(writer_shares || zero_padding),
         "aten_cat: the writer shares waits only with whole-block pushes");
     static_assert(!((bank_split || bank_nocs) && writer_shares), "aten_cat: the DRAM bank classes serve tile_runs");
-    static_assert(!writer_shares || regime != REGIME_TILE_RUNS, "aten_cat: writer_shares serves assemble");
+    static_assert(!writer_shares || variant != regime::TILE_RUNS, "aten_cat: writer_shares serves assemble");
     static_assert(
         !w_split || block_tiles <= wcompose::MAX_BLOCK_TILES,
         "aten_cat: assemble_w gives each tile of a block its own read transaction id");
-    constexpr auto out_args = TensorAccessorArgs<12>();
+    constexpr auto out_args = TensorAccessorArgs<writer_ct::COUNT>();
     [[maybe_unused]] constexpr auto in_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 
-    const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(writer_arg::OUT_ADDR);
     // No per-core runtime args: the core's pages derive from its logical index (contiguous or bank-affine split).
     auto pages = out_pages<READER_ARGS, bank_split, bank_split || bank_nocs>();
     const uint32_t core_tiles = pages.tiles;

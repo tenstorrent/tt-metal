@@ -25,6 +25,7 @@
 #include "api/dataflow/noc.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"  // MaybeDeviceZoneScope: PERMANENT stage zones (Perf 1)
+#include "ttnn/cpp/ttnn/operations/aten_cat/device/kernels/aten_cat_args.hpp"
 
 namespace aten_cat {
 
@@ -48,16 +49,8 @@ constexpr bool keep(uint32_t stage) { return (ATEN_CAT_ABLATE & stage) == 0; }
 // Common runtime args of the reader (base 0); the writer's are [out_addr] + the reader's (base 1). There are no
 // per-core runtime args: every core derives its record (output-page range, mask coordinate, walker state) from its
 // logical index and these (core_assignment, MaskWalker / AssembleWalker / RunWalker ::from_start) — a dispatch
-// writes only the multicast common args, never one record per core (perf: trace time per call).
-constexpr uint32_t COMMON_ARG_N_INPUTS = 0;
-constexpr uint32_t COMMON_ARG_HT = 1;
-constexpr uint32_t COMMON_ARG_WT = 2;
-constexpr uint32_t COMMON_ARG_VALID_ROWS_LAST = 3;
-constexpr uint32_t COMMON_ARG_VALID_COLS_LAST = 4;
-constexpr uint32_t COMMON_ARG_GRID_X = 5;       // the core split: core idx = y·grid_x + x (row-wise) ...
-constexpr uint32_t COMMON_ARG_BASE_TILES = 6;   // ... holds base_tiles + (idx < extra_tiles) output pages,
-constexpr uint32_t COMMON_ARG_EXTRA_TILES = 7;  // starting at idx·base_tiles + min(idx, extra_tiles)
-constexpr uint32_t COMMON_ARG_RUN_OUT = 8;      // tile_runs: sum of run_k, then the DRAM bank classes, then the table
+// writes only the multicast common args, never one record per core (perf: trace time per call). The slots are
+// aten_cat_args.hpp's common_arg / tile_runs_arg / assemble_arg.
 // tile_runs, op_design.md perf lamp "Core placement" (DRAM-interleaved output on a device with two DRAM columns).
 // Page p sits in bank p mod `banks`. Class h = the banks of one DRAM column (`mask`, `count` of them) and the logical
 // worker columns [x0, x0 + cols) just east of it, whose NoC1 writes reach those banks a few hops west. With the
@@ -67,17 +60,6 @@ constexpr uint32_t COMMON_ARG_RUN_OUT = 8;      // tile_runs: sum of run_k, then
 // row-wise split (COMMON_ARG_GRID_X / BASE_TILES / EXTRA_TILES) applies; with CT bank_nocs (parked, measured slower)
 // the writer then writes each page on the NoC with the short route to its bank (NoC1 west into its own column, NoC0
 // east into the other; dynamic NoC mode).
-constexpr uint32_t COMMON_ARG_BANKS = 9;
-constexpr uint32_t COMMON_ARG_CLASS = 10;  // (x0, cols, base, extra, mask, count) × MAX_BANK_CLASSES; unused: cols = 0
-constexpr uint32_t CLASS_STRIDE = 6;
-constexpr uint32_t MAX_BANK_CLASSES = 2;  // DRAM columns (Wormhole and Blackhole: 2); host MAX_BANK_CLASSES
-constexpr uint32_t COMMON_ARG_TABLE = COMMON_ARG_CLASS + CLASS_STRIDE * MAX_BANK_CLASSES;
-constexpr uint32_t TABLE_STRIDE = 2;                  // (addr_k, run_k) × n_inputs
-constexpr uint32_t ASSEMBLE_ARG_OUT_ALONG_TILES = 8;  // assemble: geometry, then (addr_k, along_k, off_k) × n_inputs
-constexpr uint32_t ASSEMBLE_ARG_INNER = 9;
-constexpr uint32_t ASSEMBLE_ARG_TOTAL_ALONG = 10;
-constexpr uint32_t ASSEMBLE_ARG_TABLE = 11;
-constexpr uint32_t ASSEMBLE_TABLE_STRIDE = 3;
 
 // This core's contiguous range of output pages [start, start + tiles) (the host's row-wise, balanced ±1 split).
 struct CoreAssignment {
@@ -99,9 +81,9 @@ FORCE_INLINE DivMod divmod(uint32_t x, uint32_t d) {
 template <uint32_t base>
 FORCE_INLINE CoreAssignment core_assignment() {
     const uint32_t idx =
-        get_relative_logical_y() * get_common_arg_val<uint32_t>(base + COMMON_ARG_GRID_X) + get_relative_logical_x();
-    const uint32_t per = get_common_arg_val<uint32_t>(base + COMMON_ARG_BASE_TILES);
-    const uint32_t extra = get_common_arg_val<uint32_t>(base + COMMON_ARG_EXTRA_TILES);
+        get_relative_logical_y() * get_common_arg_val<uint32_t>(base + common_arg::GRID_X) + get_relative_logical_x();
+    const uint32_t per = get_common_arg_val<uint32_t>(base + common_arg::BASE_TILES);
+    const uint32_t extra = get_common_arg_val<uint32_t>(base + common_arg::EXTRA_TILES);
     return CoreAssignment{idx * per + (idx < extra ? idx : extra), per + (idx < extra ? 1u : 0u)};
 }
 
@@ -146,14 +128,14 @@ FORCE_INLINE OutPages<split, track> out_pages() {
         return OutPages<split, track>{a.start, a.tiles, 1, 0, 0};
     } else {
         const uint32_t x = get_relative_logical_x();
-        uint32_t c = base + COMMON_ARG_CLASS;
+        uint32_t c = base + tile_runs_arg::CLASS;
         for (uint32_t h = 0; h + 1 < MAX_BANK_CLASSES; ++h, c += CLASS_STRIDE) {
             const uint32_t x0 = get_common_arg_val<uint32_t>(c);
             if (x >= x0 && x < x0 + get_common_arg_val<uint32_t>(c + 1)) {
                 break;
             }
         }  // else the last class (the host's classes cover every grid column)
-        const uint32_t banks = get_common_arg_val<uint32_t>(base + COMMON_ARG_BANKS);
+        const uint32_t banks = get_common_arg_val<uint32_t>(base + tile_runs_arg::BANKS);
         const uint32_t near = get_common_arg_val<uint32_t>(c + 4);
         if constexpr (!split) {
             const CoreAssignment a = core_assignment<base>();
@@ -193,14 +175,14 @@ struct MaskWalker {
     // From the common args at `base`, positioned at output page `start` (page p is tile (p / Wt mod Ht, p mod Wt)).
     template <uint32_t base>
     static MaskWalker from_start(uint32_t start) {
-        const uint32_t ht_count = get_common_arg_val<uint32_t>(base + COMMON_ARG_HT);
-        const uint32_t wt_count = get_common_arg_val<uint32_t>(base + COMMON_ARG_WT);
+        const uint32_t ht_count = get_common_arg_val<uint32_t>(base + common_arg::HT);
+        const uint32_t wt_count = get_common_arg_val<uint32_t>(base + common_arg::WT);
         const DivMod row = divmod(start, wt_count);  // (page / Wt, page mod Wt)
         return MaskWalker{
             ht_count,
             wt_count,
-            get_common_arg_val<uint32_t>(base + COMMON_ARG_VALID_ROWS_LAST),
-            get_common_arg_val<uint32_t>(base + COMMON_ARG_VALID_COLS_LAST),
+            get_common_arg_val<uint32_t>(base + common_arg::VALID_ROWS_LAST),
+            get_common_arg_val<uint32_t>(base + common_arg::VALID_COLS_LAST),
             divmod(row.q, ht_count).r,
             row.r};
     }
@@ -315,10 +297,10 @@ struct AssembleWalker {
     // input overlapping output tile t along dim.
     static AssembleWalker from_start(uint32_t start) {
         AssembleWalker w{
-            get_common_arg_val<uint32_t>(base + COMMON_ARG_N_INPUTS),
-            get_common_arg_val<uint32_t>(base + ASSEMBLE_ARG_OUT_ALONG_TILES),
-            get_common_arg_val<uint32_t>(base + ASSEMBLE_ARG_INNER),
-            get_common_arg_val<uint32_t>(base + ASSEMBLE_ARG_TOTAL_ALONG),
+            get_common_arg_val<uint32_t>(base + common_arg::N_INPUTS),
+            get_common_arg_val<uint32_t>(base + assemble_arg::OUT_ALONG_TILES),
+            get_common_arg_val<uint32_t>(base + assemble_arg::INNER),
+            get_common_arg_val<uint32_t>(base + assemble_arg::TOTAL_ALONG),
             0,
             0,
             0,
@@ -340,13 +322,13 @@ struct AssembleWalker {
     }
 
     static uint32_t addr(uint32_t kk) {
-        return get_common_arg_val<uint32_t>(base + ASSEMBLE_ARG_TABLE + ASSEMBLE_TABLE_STRIDE * kk);
+        return get_common_arg_val<uint32_t>(base + assemble_arg::TABLE + ASSEMBLE_TABLE_STRIDE * kk);
     }
     static uint32_t along(uint32_t kk) {
-        return get_common_arg_val<uint32_t>(base + ASSEMBLE_ARG_TABLE + ASSEMBLE_TABLE_STRIDE * kk + 1);
+        return get_common_arg_val<uint32_t>(base + assemble_arg::TABLE + ASSEMBLE_TABLE_STRIDE * kk + 1);
     }
     static uint32_t off(uint32_t kk) {
-        return get_common_arg_val<uint32_t>(base + ASSEMBLE_ARG_TABLE + ASSEMBLE_TABLE_STRIDE * kk + 2);
+        return get_common_arg_val<uint32_t>(base + assemble_arg::TABLE + ASSEMBLE_TABLE_STRIDE * kk + 2);
     }
 
     // Visit the source segments of the current output tile: for each contributing input k (c: its index among the
