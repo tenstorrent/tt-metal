@@ -31,6 +31,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "ttnn/cpp/ttnn/kernel_lib/index_tile_dataflow.hpp"
+#include "aten_sort_args.hpp"
 #include "aten_sort_perf_zones.h"
 
 void kernel_main() {
@@ -50,17 +51,18 @@ void kernel_main() {
     constexpr uint32_t cb_work_pos = get_compile_time_arg_val(13);
     constexpr uint32_t SEM_PARTNER_BASE = get_compile_time_arg_val(14);
     constexpr uint32_t SPLIT_TOPK_TILES = get_compile_time_arg_val(15);  // topk tournament run tiles (0: the sort)
-    constexpr auto x_args = TensorAccessorArgs<16>();
+    constexpr auto x_args = TensorAccessorArgs<aten_sort_args::reader_ct::COUNT>();
     constexpr uint32_t SLAB_LOG2 = 6;  // the network's first cross-tile phase (64-position slab runs)
     constexpr uint32_t TILE_LOG2 = 5;
     constexpr uint32_t MAX_PARTNERS = 16;  // rank bits (groups of up to 2^16 cores)
 
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t first_unit = get_arg_val<uint32_t>(1);
-    const uint32_t core_units = get_arg_val<uint32_t>(2);
-    const uint32_t unit_step = get_arg_val<uint32_t>(3);
-    const uint32_t tile_base = get_arg_val<uint32_t>(4);
-    constexpr uint32_t PARTNERS_ARG = 5;  // long_merge_split: NoC x | y << 16 of the partner rank ^ (1 << b)
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(aten_sort_args::reader_common::X_ADDR);
+    const uint32_t first_unit = get_arg_val<uint32_t>(aten_sort_args::reader_rt::FIRST_UNIT);
+    const uint32_t core_units = get_arg_val<uint32_t>(aten_sort_args::reader_rt::CORE_UNITS);
+    const uint32_t unit_step = get_arg_val<uint32_t>(aten_sort_args::reader_rt::UNIT_STEP);
+    const uint32_t tile_base = get_arg_val<uint32_t>(aten_sort_args::reader_rt::TILE_BASE);
+    constexpr uint32_t PARTNERS_ARG =
+        aten_sort_args::reader_rt::PARTNERS;  // long_merge_split: NoC x | y << 16 of the partner rank ^ (1 << b)
 
     const uint32_t x_page_bytes = get_tile_size(cb_x_tiles);
     const auto x_acc = TensorAccessor(x_args, x_addr, x_page_bytes);
@@ -75,8 +77,8 @@ void kernel_main() {
 #ifdef FACE_SPLIT
     // topk_select (Perf 2, moe_face_split; FACE_SPLIT / FS_PERIOD / FS_LAST_VALID / FS_DOWN: host defines of every
     // topk_select program): unit u = half h = u % 2 of tile row u / 2 (lines 16 h .. 16 h + 15 = rows of x faces 2 h,
-    // 2 h + 1: one contiguous half page). X_PUSH_TILES counts cb_x_tiles pages, each holding two x tiles' halves (x tile
-    // t of the chunk at byte HALF * t of the chunk's pages). A matrix's last tile row of <= 16 rows has no half 1
+    // 2 h + 1: one contiguous half page). X_PUSH_TILES counts cb_x_tiles pages, each holding two x tiles' halves (x
+    // tile t of the chunk at byte HALF * t of the chunk's pages). A matrix's last tile row of <= 16 rows has no half 1
     // (skipped; its half 0 writes the whole output page). Measured: moe_routing_1024 6727 -> 4821 ns.
     {
         constexpr uint32_t X_PER_CHUNK = 2 * X_PUSH_TILES;

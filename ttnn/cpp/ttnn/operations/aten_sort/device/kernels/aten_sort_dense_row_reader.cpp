@@ -8,18 +8,19 @@
 // unit regime (resident_sort / topk_via_sort) would leave most of the grid idle (aten_sort_program_descriptor.py
 // route_short_lines: measured per-round costs). Measured (perf_experiments/short_lines_split, p150b): golden
 // sort_one_row (1, 2048) 922 -> 33 us, sort_2048 (64, 2048) 922 -> 38 us, topk_large_k (4, 2048) k 1000 870 -> 31 us.
-// Per round (one line, lines first_line + i line_stride): the line's valid row (row r of each of its source tiles), packed
-// densely into cb_x_tiles exactly as aten_sort_long_reader.cpp's phase-A load (split reads: half 0 here on NoC 0, half 1
-// by the writer's RISC on NoC 1; bfloat16 widened here), then the writer's geometry page (cb_wctrl, the long writer's
-// layout: line, owned ranks [0, round_up(n, 32)), no lead / tail, block tiles T_A). The last round's indices rows are
-// written here (NoC 0) while the writer's RISC writes the values rows (NoC 1).
-// Helper bypass: none new — the dense valid-row reads are the op's own aten_sort_dataflow_common.h helpers.
+// Per round (one line, lines first_line + i line_stride): the line's valid row (row r of each of its source tiles),
+// packed densely into cb_x_tiles exactly as aten_sort_long_reader.cpp's phase-A load (split reads: half 0 here on NoC
+// 0, half 1 by the writer's RISC on NoC 1; bfloat16 widened here), then the writer's geometry page (cb_wctrl, the long
+// writer's layout: line, owned ranks [0, round_up(n, 32)), no lead / tail, block tiles T_A). The last round's indices
+// rows are written here (NoC 0) while the writer's RISC writes the values rows (NoC 1). Helper bypass: none new — the
+// dense valid-row reads are the op's own aten_sort_dataflow_common.h helpers.
 
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
 #include "ckernel.h"
 
+#include "aten_sort_args.hpp"
 #include "aten_sort_common.h"
 #include "aten_sort_dataflow_common.h"
 #include "aten_sort_perf_zones.h"
@@ -42,22 +43,24 @@ constexpr uint32_t cb_half_done = get_compile_time_arg_val(10);
 constexpr bool INDEX_ROWS = get_compile_time_arg_val(11) != 0;
 constexpr uint32_t cb_wtask = get_compile_time_arg_val(12);
 constexpr uint32_t cb_wtask_done = get_compile_time_arg_val(13);
-constexpr auto x_args = TensorAccessorArgs<14>();
+constexpr auto x_args = TensorAccessorArgs<aten_sort_args::dense_reader_ct::COUNT>();
 constexpr auto indices_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
 constexpr uint32_t X_ELEM_BYTES = aten_sort::value_bytes(VALUE_KIND);
 constexpr uint32_t X_TILE_BYTES = aten_sort::TILE_DIM * aten_sort::TILE_DIM * X_ELEM_BYTES;
 static_assert(T_A == 2, "dense_row: the whole line in one slab");
 
-inline volatile tt_l1_ptr uint32_t* words(uint32_t addr) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr); }
+inline volatile tt_l1_ptr uint32_t* words(uint32_t addr) {
+    return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
+}
 inline void stores_landed(uint32_t addr) { (void)ckernel::load_blocking(words(addr)); }
 }  // namespace
 
 void kernel_main() {
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t rounds = get_arg_val<uint32_t>(1);
-    const uint32_t first_line = get_arg_val<uint32_t>(2);
-    const uint32_t line_stride = get_arg_val<uint32_t>(3);
-    const uint32_t indices_addr = get_arg_val<uint32_t>(4);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(aten_sort_args::dense_reader_common::X_ADDR);
+    const uint32_t rounds = get_arg_val<uint32_t>(aten_sort_args::dense_reader_rt::ROUNDS);
+    const uint32_t first_line = get_arg_val<uint32_t>(aten_sort_args::dense_reader_rt::FIRST_LINE);
+    const uint32_t line_stride = get_common_arg_val<uint32_t>(aten_sort_args::dense_reader_common::LINE_STRIDE);
+    const uint32_t indices_addr = get_common_arg_val<uint32_t>(aten_sort_args::dense_reader_common::INDICES_ADDR);
     constexpr uint32_t t0 = 0;
     constexpr uint32_t t1 = TENSOR_LINE_TILES;
     const auto x_acc = TensorAccessor(x_args, x_addr, X_TILE_BYTES);
@@ -99,11 +102,11 @@ void kernel_main() {
         cb_reserve_back(cb_wctrl, 1);
         volatile tt_l1_ptr uint32_t* info = words(get_write_ptr(cb_wctrl));
         info[0] = line;
-        info[1] = 0;                                                                     // F_b
-        info[2] = (LINE_N + aten_sort::TILE_DIM - 1) & ~(aten_sort::TILE_DIM - 1);       // owned_end
-        info[3] = 0;                                                                     // lead
-        info[4] = 0;                                                                     // tail
-        info[5] = T_A;                                                                   // block tiles
+        info[1] = 0;                                                                // F_b
+        info[2] = (LINE_N + aten_sort::TILE_DIM - 1) & ~(aten_sort::TILE_DIM - 1);  // owned_end
+        info[3] = 0;                                                                // lead
+        info[4] = 0;                                                                // tail
+        info[5] = T_A;                                                              // block tiles
         stores_landed(get_write_ptr(cb_wctrl) + 5 * sizeof(uint32_t));
         cb_push_back(cb_wctrl, 1);
     }

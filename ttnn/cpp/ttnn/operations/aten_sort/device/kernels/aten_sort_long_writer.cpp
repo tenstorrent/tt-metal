@@ -25,8 +25,8 @@
 //     later wait for an output and finish after the last round (W-zero2). A page's row 0 and its rows >= h_valid are
 //     disjoint bytes: any order is correct;
 //   - in a both-arrays bucket pull this RISC claims pieces only once its own zero rows are finished (else it neither
-//     checks in nor claims and the reader pulls every piece on NoC 0): behind zero-row writes its NoC-1 reads stalled up
-//     to 36 us, delaying the bucket's block sort on the congested cores.
+//     checks in nor claims and the reader pulls every piece on NoC 0): behind zero-row writes its NoC-1 reads stalled
+//     up to 36 us, delaying the bucket's block sort on the congested cores.
 // dtypes (Refinement 7): compute's blocks are 32-bit for every dtype (bfloat16 values as float32 words); a bfloat16
 // chunk is narrowed in place to 32 16-bit words and written as two 32-B face rows of the 2048-B value page. nan_patch
 // runs for float32 values only.
@@ -39,6 +39,7 @@
 #include "api/core_local_mem.h"
 #include "ckernel.h"
 
+#include "aten_sort_args.hpp"
 #include "aten_sort_common.h"
 #include "aten_sort_dataflow_common.h"
 #include "aten_sort_perf_zones.h"
@@ -61,8 +62,8 @@ constexpr uint32_t cb_scratch = get_compile_time_arg_val(12);
 constexpr uint32_t INBOX_OFF = get_compile_time_arg_val(13);  // byte offsets in cb_scratch
 constexpr uint32_t ZERO_OFF = get_compile_time_arg_val(14);   // one zeroed tile (64-B aligned)
 constexpr uint32_t SEM_TAIL = get_compile_time_arg_val(15);
-constexpr uint32_t OUT_N = get_compile_time_arg_val(16);  // output line length: n (sort) or k (topk, k > 64)
-constexpr uint32_t VALUE_KIND = get_compile_time_arg_val(17);  // x's dtype (aten_sort_common.h KIND_*)
+constexpr uint32_t OUT_N = get_compile_time_arg_val(16);         // output line length: n (sort) or k (topk, k > 64)
+constexpr uint32_t VALUE_KIND = get_compile_time_arg_val(17);    // x's dtype (aten_sort_common.h KIND_*)
 constexpr bool SPLIT_READS = get_compile_time_arg_val(18) != 0;  // this RISC reads half 1 of every valid row
 constexpr uint32_t cb_half_go = get_compile_time_arg_val(19);    // reader -> this RISC: a slab's L1 address
 constexpr uint32_t cb_half_done = get_compile_time_arg_val(20);  // this RISC -> reader: a dense tile's half 1 landed
@@ -89,7 +90,7 @@ constexpr uint32_t cb_wtask_done = get_compile_time_arg_val(30);
 // The bucket's published plan (Perf 2, TASK_PULLQ): the claim word (CLAIM: the next unclaimed piece) and the
 // publication word (PUB, +16: pieces placed so far | PUB_DONE) in cb_scratch.
 constexpr uint32_t PULL_OFF = get_compile_time_arg_val(31);
-constexpr auto values_args = TensorAccessorArgs<32>();
+constexpr auto values_args = TensorAccessorArgs<aten_sort_args::long_writer_ct::COUNT>();
 constexpr auto indices_args = TensorAccessorArgs<values_args.next_compile_time_args_offset()>();
 constexpr auto x_args = TensorAccessorArgs<indices_args.next_compile_time_args_offset()>();
 
@@ -123,18 +124,27 @@ uint32_t row_index[T_A * 64];  // the linear run copy's face-row index (local me
 }  // namespace
 
 void kernel_main() {
-    const uint32_t values_addr = get_arg_val<uint32_t>(0);
-    const uint32_t indices_addr = get_arg_val<uint32_t>(1);
-    const uint32_t x_addr = get_arg_val<uint32_t>(2);
-    const uint32_t rank = get_arg_val<uint32_t>(3);
-    const uint32_t rounds = get_arg_val<uint32_t>(4);
-    const uint32_t zero_begin = get_arg_val<uint32_t>(5);  // this core's share of the partial tile rows' pages
-    const uint32_t zero_end = get_arg_val<uint32_t>(6);
-    const uint32_t right_xy = get_arg_val<uint32_t>(7);  // NoC x | y << 16 of rank + 1 (unused on the last rank)
-    const uint32_t first_line = get_arg_val<uint32_t>(8);  // split reads: this core's lines and slice
-    const uint32_t line_stride = get_arg_val<uint32_t>(9);
-    const uint32_t t0 = get_arg_val<uint32_t>(10);
-    const uint32_t t1 = get_arg_val<uint32_t>(11);
+#ifdef DENSE_ROW
+    // dense_row: the slice is the whole line, every core's T1 the same (common)
+    namespace rt = aten_sort_args::dense_writer_rt;
+    namespace common = aten_sort_args::dense_writer_common;
+    const uint32_t t1 = get_common_arg_val<uint32_t>(common::T1);
+#else
+    namespace rt = aten_sort_args::long_writer_rt;
+    namespace common = aten_sort_args::long_writer_common;
+    const uint32_t t1 = get_arg_val<uint32_t>(rt::T1);
+#endif
+    const uint32_t values_addr = get_common_arg_val<uint32_t>(common::VALUES_ADDR);
+    const uint32_t indices_addr = get_common_arg_val<uint32_t>(common::INDICES_ADDR);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
+    const uint32_t rank = get_arg_val<uint32_t>(rt::RANK);
+    const uint32_t rounds = get_arg_val<uint32_t>(rt::ROUNDS);
+    const uint32_t zero_begin = get_arg_val<uint32_t>(rt::ZERO_BEGIN);  // this core's share of the partial rows' pages
+    const uint32_t zero_end = get_arg_val<uint32_t>(rt::ZERO_END);
+    const uint32_t right_xy = get_arg_val<uint32_t>(rt::RIGHT_XY);  // NoC x | y << 16 of rank + 1 (unused on the last)
+    const uint32_t first_line = get_arg_val<uint32_t>(rt::FIRST_LINE);  // split reads: this core's lines and slice
+    const uint32_t line_stride = get_common_arg_val<uint32_t>(common::LINE_STRIDE);
+    const uint32_t t0 = get_arg_val<uint32_t>(rt::T0);
 
     const auto values_acc = TensorAccessor(values_args, values_addr, VALUE_TILE_BYTES);
     const auto indices_acc = TensorAccessor(indices_args, indices_addr, TILE_BYTES);
@@ -189,11 +199,11 @@ void kernel_main() {
             aten_sort::splitter_bounds_lin<DESCENDING>(t[1], t[2], t[3], t[6], t[7], t[4], b_end, row, row_index);
             (void)ckernel::load_blocking(words(row) + b_end - 1);  // the row's stores landed
         } else if (t[0] == aten_sort::TASK_PULLQ) {
-            // Perf 2 (hftopp_exchange): pull the pieces as the reader publishes them (claims shared with the reader while
-            // zero rows are pending, both arrays each; else every piece's positions). Check-in: this RISC stores WSTATE,
-            // reads it back (landed), then reads CLOSED: a task the reader closed before this RISC checked in is skipped
-            // (the reader did not wait for it). Gate: a piece is claimed only once every NoC-1 write of this RISC left
-            // the NIU (behind its zero-row writes its reads would land late: the slowest cores' tail).
+            // Perf 2 (hftopp_exchange): pull the pieces as the reader publishes them (claims shared with the reader
+            // while zero rows are pending, both arrays each; else every piece's positions). Check-in: this RISC stores
+            // WSTATE, reads it back (landed), then reads CLOSED: a task the reader closed before this RISC checked in
+            // is skipped (the reader did not wait for it). Gate: a piece is claimed only once every NoC-1 write of this
+            // RISC left the NIU (behind its zero-row writes its reads would land late: the slowest cores' tail).
             volatile tt_l1_ptr uint32_t* claim = words(scratch + PULL_OFF);
             volatile tt_l1_ptr uint32_t* pub = words(scratch + PULL_OFF + 16);
             const uint32_t plan_l1 = t[5];

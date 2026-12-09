@@ -86,6 +86,7 @@
 #include "ttnn/operations/randn/randn_nanobind.hpp"
 #include "ttnn/operations/experimental/test/hang_device/hang_device_operation_nanobind.hpp"
 #include "ttnn/operations/aten_strided_copy/aten_strided_copy_nanobind.hpp"
+#include "ttnn/operations/aten_sort/aten_sort_nanobind.hpp"
 
 namespace nb = nanobind;
 
@@ -233,6 +234,9 @@ void py_module(nb::module_& mod) {
 
     auto m_aten_strided_copy = mod.def_submodule("aten_strided_copy", "aten_strided_copy operation");
     aten_strided_copy::bind_aten_strided_copy_operation(m_aten_strided_copy);
+
+    auto m_aten_sort = mod.def_submodule("aten_sort", "aten_sort operation");
+    aten_sort::bind_aten_sort_operation(m_aten_sort);
 }
 }  // namespace ttnn::operations
 

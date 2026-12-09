@@ -228,10 +228,10 @@ inline uint32_t key_order_bl(uint32_t key) {
     return DESCENDING ? ~u : u;
 }
 
-// Perf 2 (hftopp_exchange): the run restaged rank-linear (rank j at word j of a keys / positions copy) by local NoC reads
-// of its face rows while the reader waits for the sample pool (idle ~20 us), so the search addresses ranks directly
-// and every bucket piece is ONE read per array (the block layout splits a piece at every 16-rank face row: ~1.7 reads
-// per piece per array). Issued without a barrier on the calling RISC's NoC; ranks [0, 16 ceil(m / 16)).
+// Perf 2 (hftopp_exchange): the run restaged rank-linear (rank j at word j of a keys / positions copy) by local NoC
+// reads of its face rows while the reader waits for the sample pool (idle ~20 us), so the search addresses ranks
+// directly and every bucket piece is ONE read per array (the block layout splits a piece at every 16-rank face row:
+// ~1.7 reads per piece per array). Issued without a barrier on the calling RISC's NoC; ranks [0, 16 ceil(m / 16)).
 template <uint32_t T>
 inline void linearize_run(uint32_t run_l1, uint32_t lin_l1, uint32_t m) {
     const uint32_t rows = (m + FACE_DIM - 1) / FACE_DIM;
@@ -324,9 +324,9 @@ inline void pull_one_lin(uint32_t xy, uint32_t lo, uint32_t hi, uint32_t dst, ui
 constexpr uint32_t PIECE_WORDS = 4;
 
 // Perf 2 (hftopp_exchange): the plan is published piece by piece (word PUB: pieces placed so far, | PUB_DONE once the
-// placement ended) and pulled while it is being placed: TASK_PULLQ = run keys, run pos, land keys, land pos, plan, both. both = 1: the
-// two RISCs claim published pieces from one claim word (both arrays each; a piece both claim in a race is pulled twice,
-// the same bytes to the same slots); both = 0: this RISC pulls every published piece's positions.
+// placement ended) and pulled while it is being placed: TASK_PULLQ = run keys, run pos, land keys, land pos, plan,
+// both. both = 1: the two RISCs claim published pieces from one claim word (both arrays each; a piece both claim in a
+// race is pulled twice, the same bytes to the same slots); both = 0: this RISC pulls every published piece's positions.
 constexpr uint32_t TASK_PULLQ = 5;
 constexpr uint32_t PUB_DONE = 0x80000000u;
 
