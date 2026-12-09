@@ -5,6 +5,8 @@ list(
     TTNN_OP_EXPERIMENTAL_MOE_BLOCK_API_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/moe_routing.hpp
     ${CMAKE_CURRENT_LIST_DIR}/per_core_routed_expert_ffn.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/device/per_core_routed_expert_ffn_types.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/../../deepseek_prefill/unified_routed_expert_ffn/device/unified_routed_expert_ffn_types.hpp
 )
 list(
     APPEND
