@@ -356,8 +356,8 @@
           }
         },
         "8kw": {
-          "throughput_tok_s": 28376,
-          "ttft_s": 29.51
+          "throughput_tok_s": 28868,
+          "ttft_s": 26.73
         }
       }
     },
