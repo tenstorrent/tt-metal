@@ -72,7 +72,7 @@ PCC is against `reference/torch_pi07.py` with the same weights (real Gemma3-4B, 
 
 | | 1 chip | 1×8 mesh | 16-chip socket pipeline |
 |---|---|---|---|
-| Full forward | 180.3 ms | 64.5 ms | 50.0 ms |
+| Full forward | 180.3 ms | 64.5 ms | 49.7 ms |
 | Actions PCC vs reference | 0.99952 | 0.99949 | 0.99924 (new noise 0.99937) |
 
 On a mesh the language-model prefix is **sequence parallel**: every chip holds the full Gemma3-4B weights and 160 of
@@ -95,9 +95,9 @@ tensor parallel; details in `post_mortem.md`).
 
 | Stage | Time | How it runs |
 |---|---|---|
-| Row 0: vision + prefix + K/V send | 30.2 ms | as above on the 1×8 row, with the residual stream width-sharded and each post norm + add + pre norm one kernel (`tt/fused_res_norm.py`), plus the MLP's gate \| up + GELU as one kernel streaming both weights (`tt/fused_pmlp.py`), its first weight pair prefetched by the attention kernel; per-layer bf8 K/V socket sends over 2 fabric links (4 tiles per packet) |
+| Row 0: vision + prefix + K/V send | 30.0 ms | as above on the 1×8 row, with the residual stream width-sharded and each post norm + add + pre norm one kernel (`tt/fused_res_norm.py`), plus the MLP's gate \| up + GELU as one kernel streaming both weights (`tt/fused_pmlp.py`), its first weight pair prefetched by the attention kernel; per-layer bf8 K/V socket sends over 2 fabric links (4 tiles per packet) |
 | Row 1: 5 denoise steps | ≈19.7 ms (end to end minus row 0) | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 4.0 ms/step); up\|gate matmul + geglu is one kernel on per-core L1 weight shards, which also prefetches the down weights for a split-K down kernel and part of the next layer's qkv weights (the norm after it reads the rest); K/V in bf8 |
-| End to end | 50.0 ms | |
+| End to end | 49.7 ms | |
 | Throughput mode (`Pi07Pipeline16.stream`) | 30.7 ms per inference (32.6/s) | row 0 runs inference N+1 while row 1 denoises N; printed by the 16-chip test |
 
 **Reading it:** the denoise step is a 34-layer chain whatever the chip count, and its ops are kernel-bound at 64 rows, so

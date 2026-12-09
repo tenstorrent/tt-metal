@@ -549,12 +549,12 @@ class TtPi07:
             )
         return self._pc_cache[key]
 
-    def _pc1d(self, m, k, n, pcn, ibw, act=None):
-        key = ("1d", m, k, n, pcn, ibw, act)
+    def _pc1d(self, m, k, n, pcn, ibw, act=None, grid=None):
+        key = ("1d", m, k, n, pcn, ibw, act, grid)
         if key not in self._pc_cache:
             g = self.device.compute_with_storage_grid_size()
             self._pc_cache[key] = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-                compute_with_storage_grid_size=(g.x, g.y),
+                compute_with_storage_grid_size=grid or (g.x, g.y),
                 in0_block_w=ibw,
                 out_subblock_h=1,
                 out_subblock_w=max(d for d in (1, 2, 4) if pcn % d == 0),
@@ -576,6 +576,10 @@ class TtPi07:
         elif ex_mm and b is None:  # weights read from L1 like more cores (48 vs 40)
             l1 = w.memory_config().buffer_type == ttnn.BufferType.L1
             pc = self._pc64(w.shape[-2], w.shape[-1], 48 if l1 else 40)
+        elif self.sp_resnorm and x.shape[-2] == self.sp_rows and b is None and kn in ((2048, 2560), (10240, 2560)):
+            # o / down into the width-sharded residual stream: 80 cores (10 x 8), one output column each (o 25.0 ->
+            # 22.8 us, down 99.1 -> 93.7 us vs 80 / 40 cores interleaved + the layout conversion; identical output)
+            pc, mc = self._pc1d(self.sp_rows, *kn, 1, 16, grid=(10, 8)), self._sp_ws()[0]
         elif self.sp and x.shape[-2] == self.sp_rows and b is None and kn in _SP_MM:
             pc, act = self._pc1d(self.sp_rows, *kn, *_SP_MM[kn], act=act), None
         y = ttnn.linear(
@@ -902,20 +906,24 @@ class TtPi07:
             kvs.append(kv)
         return kvs, x
 
-    def _prefix_forward_rn(self, x, inp, need_x):
-        """prefix_forward with the residual stream width-sharded (one tile column per core) so each post norm +
-        residual add + next pre norm is one fused_res_norm (its h output is interleaved L1 for the next matmul)."""
-        cfg, n, mc0 = self.cfg, self.cfg.depth, x.memory_config()
+    def _sp_ws(self):
+        """(width-sharded [160, 32]-per-core memory config on 10 x 8, zero norm bias) for the prefix residual stream"""
         if "ws" not in self._pc_cache:
             g = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(9, 7))])
-            assert cfg.width == 80 * 32
+            assert self.cfg.width == 80 * 32
             ws = ttnn.MemoryConfig(
                 ttnn.TensorMemoryLayout.WIDTH_SHARDED,
                 ttnn.BufferType.L1,
                 ttnn.ShardSpec(g, [self.sp_rows, 32], ttnn.ShardOrientation.ROW_MAJOR),
             )
-            self._pc_cache["ws"] = (ws, self._vec(torch.zeros(cfg.width)))
-        ws, zero = self._pc_cache["ws"]
+            self._pc_cache["ws"] = (ws, self._vec(torch.zeros(self.cfg.width)))
+        return self._pc_cache["ws"]
+
+    def _prefix_forward_rn(self, x, inp, need_x):
+        """prefix_forward with the residual stream width-sharded (one tile column per core) so each post norm +
+        residual add + next pre norm is one fused_res_norm (its h output is interleaved L1 for the next matmul)."""
+        cfg, n, mc0 = self.cfg, self.cfg.depth, x.memory_config()
+        ws, zero = self._sp_ws()
         kvs = []
         h = self._norm(x, self.lm[0]["in_norm"])
         x = ttnn.to_memory_config(x, ws)
@@ -928,10 +936,10 @@ class TtPi07:
             kvs.append(kv)
             if kv_only:
                 return kvs, None
-            x, h = fused_res_norm(x, ttnn.to_memory_config(a, ws), L["post_attn"], L["pre_ffw"], zero, eps=cfg.eps)
+            x, h = fused_res_norm(x, a, L["post_attn"], L["pre_ffw"], zero, eps=cfg.eps)  # a: o's sharded output
             m = self._mlp(h, L)
             nxt = (self.lm[i + 1]["in_norm"], zero) if i + 1 < n else ()
-            x, h = fused_res_norm(x, ttnn.to_memory_config(m, ws), L["post_ffw"], *nxt, eps=cfg.eps)
+            x, h = fused_res_norm(x, m, L["post_ffw"], *nxt, eps=cfg.eps)
         return kvs, ttnn.to_memory_config(x, mc0)
 
     def _dedup_heads(self, t):

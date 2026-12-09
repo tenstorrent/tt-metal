@@ -1383,3 +1383,8 @@ Outputs are identical: same PCC vs torch, 0.99999.
 |---|---|---|---|
 | 16-chip | 50.7 ms (row 0 30.8, denoise 19.9) | **50.0 ms** (row 0 30.2, denoise 19.7) | 0.99920 -> **0.99924** (new noise 0.99937) |
 | 16-chip throughput mode | 31.6-32.4 ms | 30.7 ms | |
+
+Follow-up: the prefix o and down matmuls now write the width-sharded stream directly: 1D multicast on a 10 × 8 grid,
+one output column per core, in0 block 16. o: 25.0 -> 22.8 µs and down: 99.1 -> 93.7 µs (1 chip, against
+80 / 40 cores interleaved + the layout conversion), bit-identical. In0 blocks 8 / 4 are slower (down 105 / 137 µs).
+16-chip **50.0 -> 49.7 ms** (row 0 30.2 -> 30.0), PCC unchanged.
