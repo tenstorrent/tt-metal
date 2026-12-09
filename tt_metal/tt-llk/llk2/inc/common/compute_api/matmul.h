@@ -34,10 +34,10 @@ namespace llk
 
 /// acc + in0 * in1, every K step, written to acc and returned as the FPU's. in0 [M, K] and in1 [K, N] in L1, acc [M, N]
 /// in Dest.
-template <matmul_modifiers Mods = matmul_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& D, class RD>
-inline __attribute__((always_inline)) auto matmul(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Tensor<D, RD>& acc)
+template <matmul_modifiers Mods = matmul_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto matmul(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Tensor<Dst, RD>& acc)
 {
-    static_assert(D.storage == Storage::Dest, "matmul writes Dest");
+    static_assert(Dst.storage == Storage::Dest, "matmul writes Dest");
     constexpr const Accepts& ok = accepted_parts<matmul_op, A, B, Mods>;
     static_assert(ok.storage, "matmul reads in0 and in1 from L1");
     static_assert(ok.tiles, "matmul takes 32x32 tiles. Not ported: other tile sizes");
@@ -52,12 +52,12 @@ inline __attribute__((always_inline)) auto matmul(const Tensor<A, RA>& in0, cons
 
     constexpr const Resolved& r = resolved<matmul_op, A, B, Mods>;
     static_assert(
-        equal(r.config.result.shape.sizes, D.shape.sizes) && r.config.result.format == D.format,
+        equal(r.config.result.shape.sizes, Dst.shape.sizes) && r.config.result.format == Dst.format,
         "acc must have matmul's output shape [M, N] and the kernel's Dest format");
 
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, A>();
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, B>();
-    llk_lib::acquire<Thread::Math, Exu::Fpu, D>();
+    llk_lib::acquire<Thread::Math, Exu::Fpu, Dst>();
     LLK_ASSERT(same_runtime_count(in0, in1), "in0 and in1 hold different run-time K");
     const auto counts = work_counts<r.work>(in0, in1); // the Work's run-time counts; empty when every size is compile time
     llk_lib::unpack<Thread::Unpack, r.plan>(counts, in0.address, in1.address);

@@ -10,7 +10,7 @@
 //                                               implied SrcA format, Src bank release and the Src zero flag
 //   counter_step, counter_stay / _clear / _to_cr / _next_fpu_op
 //                                              how one row counter moves under an address modifier
-//   set_addr_mod<Slot, A, B, D, Fidelity>()    programs one address modifier (ADDR_MOD) slot
+//   set_addr_mod<Slot, A, B, DestStep, Fidelity>()    programs one address modifier (ADDR_MOD) slot
 //   reset_math_counters()                      every row counter (and its CR register) and the fidelity phase to 0
 //   dest_rows_per_tile(params)                 Dest rows one tile of an op takes
 //   dest_half_first_row(row)                   the first row of the Dest half a row is in: where ZEROACC counts faces from
@@ -139,7 +139,7 @@ inline __attribute__((always_inline)) void set_math_dest_tile(std::uint32_t dest
 /// Programs address modifier SlotNumber: the number an instruction names the slot by, 0 to 7 (an op's slot constants).
 /// Fields this does not name are written 0, as addr_mod_t does. FidelityClear 1: the fidelity phase goes back to 0
 /// (FidelityIncr is then 0).
-template <std::uint8_t SlotNumber, counter_step A, counter_step B, counter_step D, std::uint32_t FidelityIncr = 0, std::uint32_t FidelityClear = 0>
+template <std::uint8_t SlotNumber, counter_step A, counter_step B, counter_step DestStep, std::uint32_t FidelityIncr = 0, std::uint32_t FidelityClear = 0>
 inline __attribute__((always_inline)) void set_addr_mod()
 {
     namespace cfg = hal::cfg;
@@ -154,9 +154,9 @@ inline __attribute__((always_inline)) void set_addr_mod()
         cfg::set<AddrMod[cfg::SrcB].Clear, Slot, B.clr>(),
         cfg::set<AddrMod[cfg::SrcB].CR, Slot, B.cr>());
     cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<AddrMod[cfg::Dest].Incr, Slot, D.incr>(),
-        cfg::set<AddrMod[cfg::Dest].Clear, Slot, D.clr>(),
-        cfg::set<AddrMod[cfg::Dest].CR, Slot, D.cr>(),
+        cfg::set<AddrMod[cfg::Dest].Incr, Slot, DestStep.incr>(),
+        cfg::set<AddrMod[cfg::Dest].Clear, Slot, DestStep.clr>(),
+        cfg::set<AddrMod[cfg::Dest].CR, Slot, DestStep.cr>(),
         // The fidelity phase moves on (HiFi), stays, or goes back to 0.
         cfg::set<AddrMod[cfg::Fidelity].Incr, Slot, FidelityIncr>(),
         cfg::set<AddrMod[cfg::Fidelity].Clear, Slot, FidelityClear>());

@@ -36,8 +36,21 @@
 #endif
 #endif
 
+// The Dest ring's sections follow the ComputeConfig's dst_full_sync_en in a tt-metal build: tt-metal's generated
+// chlkc_descriptors.h (included by api/compute/common.h before any llk2 header) defines DST_SYNC_MODE as
+// DstSync::SyncFull or DstSync::SyncHalf. LLK2_JIT_DEST_SECTIONS is the define form, for a build that passes it.
+// Otherwise (tt-llk tests) 2, SyncHalf. A kernel's own LLK2_DEST_SECTIONS is checked against the build's below.
+#if defined(LLK2_JIT_DEST_SECTIONS)
+#define LLK2_BUILD_DEST_SECTIONS (LLK2_JIT_DEST_SECTIONS)
+#elif defined(DST_SYNC_MODE)
+#define LLK2_BUILD_DEST_SECTIONS (static_cast<int>(ckernel::DST_SYNC_MODE) == 1 /* SyncFull */ ? 1 : 2)
+#endif
 #ifndef LLK2_DEST_SECTIONS
+#ifdef LLK2_BUILD_DEST_SECTIONS
+#define LLK2_DEST_SECTIONS LLK2_BUILD_DEST_SECTIONS
+#else
 #define LLK2_DEST_SECTIONS 2
+#endif
 #endif
 
 namespace llk
@@ -90,5 +103,8 @@ inline constexpr DataFormat kernel_dest_format = dest_format_for(kernel_settings
 /// Sections of the kernel's one Dest ring (LLK2_DEST_SECTIONS): every DestRing of the kernel is a view of that ring.
 inline constexpr std::uint32_t kernel_dest_sections = LLK2_DEST_SECTIONS;
 static_assert(kernel_dest_sections == 1 || kernel_dest_sections == 2, "LLK2_DEST_SECTIONS is 1 or 2");
+#ifdef LLK2_BUILD_DEST_SECTIONS
+static_assert(kernel_dest_sections == LLK2_BUILD_DEST_SECTIONS, "LLK2_DEST_SECTIONS disagrees with the ComputeConfig's dst_full_sync_en (1 section: full sync, 2: half)");
+#endif
 
 } // namespace llk

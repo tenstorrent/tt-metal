@@ -54,10 +54,10 @@ namespace llk
 
 /// The Mods.kind reduction of every row of in (over all its tile row's tiles) into column 0 of acc, returned as the
 /// FPU's. With Mods.accumulate, folded into the seed acc already holds (see the top of this file).
-template <reduce_modifiers Mods = reduce_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& D, class RD>
-inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const Tensor<B, RB>& scaler, const Tensor<D, RD>& acc)
+template <reduce_modifiers Mods = reduce_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const Tensor<B, RB>& scaler, const Tensor<Dst, RD>& acc)
 {
-    static_assert(D.storage == Storage::Dest, "reduce writes Dest");
+    static_assert(Dst.storage == Storage::Dest, "reduce writes Dest");
     constexpr const Accepts& ok = accepted_parts<reduce_op, A, B, Mods>;
     static_assert(ok.storage, "reduce reads in and the scaler from L1");
     static_assert(ok.tiles, "reduce takes 32x32 tiles. Not ported: other tile sizes");
@@ -69,12 +69,12 @@ inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const
 
     constexpr const Resolved& r = resolved<reduce_op, A, B, Mods>;
     static_assert(
-        equal(r.config.result.shape.sizes, D.shape.sizes) && r.config.result.format == D.format,
+        equal(r.config.result.shape.sizes, Dst.shape.sizes) && r.config.result.format == Dst.format,
         "acc must be one tile per tile row of in ([32 R, 32]) in the kernel's Dest format");
 
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, A>();
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, B>();
-    llk_lib::acquire<Thread::Math, Exu::Fpu, D>();
+    llk_lib::acquire<Thread::Math, Exu::Fpu, Dst>();
     const auto counts = work_counts<r.work>(in, scaler); // the Work's run-time counts; empty when every size is compile time
     llk_lib::unpack<Thread::Unpack, r.plan>(counts, in.address, scaler.address);
     llk_lib::reduce<Thread::Math, r.plan>(counts, acc.address);
@@ -83,11 +83,11 @@ inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const
 
 /// Seeded: the Mods.kind reduction of every row of in folded into seed's column 0 (a previous result), written to acc
 /// and returned as the FPU's. seed is copied into acc transposed first, then reduced with .accumulate = true.
-template <reduce_modifiers Mods = reduce_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& C, class RC, const auto& D, class RD>
-inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const Tensor<B, RB>& scaler, const Tensor<C, RC>& seed, const Tensor<D, RD>& acc)
+template <reduce_modifiers Mods = reduce_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& C, class RC, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const Tensor<B, RB>& scaler, const Tensor<C, RC>& seed, const Tensor<Dst, RD>& acc)
 {
     // The shape only: copy checks that seed is in L1.
-    static_assert(equal(C.shape.sizes, D.shape.sizes), "seed must have acc's shape (it is a previous result)");
+    static_assert(equal(C.shape.sizes, Dst.shape.sizes), "seed must have acc's shape (it is a previous result)");
     // This form folds into the seed whatever Mods.accumulate says.
     constexpr reduce_modifiers seeded {.kind = Mods.kind, .dim = Mods.dim, .accumulate = true};
     // Where the reduction folds into: the pooled rows (the seed transposed), or for a sum by product column 0 itself.

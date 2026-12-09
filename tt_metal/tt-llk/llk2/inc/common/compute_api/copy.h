@@ -33,10 +33,10 @@ namespace llk
 {
 
 /// src, tile i to tile i, each tile transposed when Mods.transpose is set, written to acc and returned as math's.
-template <copy_modifiers Mods = copy_modifiers {}, const auto& A, class RA, const auto& D, class RD>
-inline __attribute__((always_inline)) auto copy(const Tensor<A, RA>& src, const Tensor<D, RD>& acc)
+template <copy_modifiers Mods = copy_modifiers {}, const auto& A, class RA, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto copy(const Tensor<A, RA>& src, const Tensor<Dst, RD>& acc)
 {
-    static_assert(D.storage == Storage::Dest, "copy writes Dest");
+    static_assert(Dst.storage == Storage::Dest, "copy writes Dest");
     constexpr const Accepts& ok = accepted_parts<copy_op, A, A, Mods>;
     static_assert(ok.storage, "copy reads src from L1");
     static_assert(ok.tiles, "copy takes 32x32 tiles. Not ported: other tile sizes");
@@ -46,11 +46,11 @@ inline __attribute__((always_inline)) auto copy(const Tensor<A, RA>& src, const 
 
     constexpr const Resolved& r = resolved<copy_op, A, A, Mods>;
     static_assert(
-        equal(r.config.result.shape.sizes, D.shape.sizes) && r.config.result.format == D.format,
+        equal(r.config.result.shape.sizes, Dst.shape.sizes) && r.config.result.format == Dst.format,
         "acc must have src's shape and the format copy writes to Dest (FP32 with a 32-bit Dest, else BF16 or FP16)");
 
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, A>();
-    llk_lib::acquire<Thread::Math, Exu::Fpu, D>();
+    llk_lib::acquire<Thread::Math, Exu::Fpu, Dst>();
     const auto counts = work_counts<r.work>(src, src); // the Work's run-time counts; empty: copy takes no run-time size
     llk_lib::unpack<Thread::Unpack, r.plan>(counts, src.address);
     llk_lib::copy<Thread::Math, r.plan>(counts, acc.address);

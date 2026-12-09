@@ -93,11 +93,11 @@ namespace detail
 {
 /// The body every vec_ call shares: the SFPU function Call names (the function and its modifiers) on the region of
 /// every tile of acc, in place, returned as the SFPU's.
-template <vec_call Call, const auto& D, class RD, class... Scalars>
-inline __attribute__((always_inline)) auto vec(const Tensor<D, RD>& acc, Scalars... scalars)
+template <vec_call Call, const auto& Dst, class RD, class... Scalars>
+inline __attribute__((always_inline)) auto vec(const Tensor<Dst, RD>& acc, Scalars... scalars)
 {
     constexpr vec_modifiers Mods = Call.mods;
-    constexpr const Accepts& ok = accepted_parts<vec_op, D, D, Call>;
+    constexpr const Accepts& ok = accepted_parts<vec_op, Dst, Dst, Call>;
     static_assert(ok.storage, "the SFPU functions (the vec_ calls) take a Dest tensor and write it");
     static_assert(ok.tiles, "the SFPU functions (the vec_ calls) take 32x32 tiles. Not ported: other tile sizes");
     static_assert(
@@ -110,8 +110,8 @@ inline __attribute__((always_inline)) auto vec(const Tensor<D, RD>& acc, Scalars
         "exp's Exact and Polynomial), with .clamp_input = false for the fast exp and for nothing else, and .input_scale for exp only");
     static_assert(ok.runtime, "the SFPU functions (the vec_ calls) take a run-time size as tile rows, or as the tile columns of one tile row");
 
-    constexpr const Resolved& r = resolved<vec_op, D, D, Call>;
-    llk_lib::acquire<Mods.thread, Exu::Sfpu, D>();
+    constexpr const Resolved& r = resolved<vec_op, Dst, Dst, Call>;
+    llk_lib::acquire<Mods.thread, Exu::Sfpu, Dst>();
     const auto counts = work_counts<r.work>(acc, acc); // the Work's run-time counts; empty when every size is compile time
     llk_lib::vec<Mods.thread, r.plan>(counts, acc.address, scalars...);
     return as_owned<Mods.thread, Exu::Sfpu>(acc); // in place: acc already holds the count the function ran on
@@ -120,86 +120,86 @@ inline __attribute__((always_inline)) auto vec(const Tensor<D, RD>& acc, Scalars
 } // namespace detail
 
 /// x * sigmoid(x), in place; returns acc as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_silu(const Tensor<D, RD>& acc)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_silu(const Tensor<Dst, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Silu, Mods}>(acc);
 }
 
 /// tanh(x), in place; returns acc as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_tanh(const Tensor<D, RD>& acc)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_tanh(const Tensor<Dst, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Tanh, Mods}>(acc);
 }
 
 /// gelu(x), the erf form, in place; returns acc as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_gelu(const Tensor<D, RD>& acc)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_gelu(const Tensor<Dst, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Gelu, Mods}>(acc);
 }
 
 /// gelu(x), the tanh form, in place; returns acc as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_gelu_tanh(const Tensor<D, RD>& acc)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_gelu_tanh(const Tensor<Dst, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::GeluTanh, Mods}>(acc);
 }
 
 /// min(max(x, 0), max). max is an FP32 bit pattern (relu6: 0x40c00000, 6.0), in place; returns acc as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_relu_max(const Tensor<D, RD>& acc, std::uint32_t max)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_relu_max(const Tensor<Dst, RD>& acc, std::uint32_t max)
 {
     return detail::vec<vec_call {VecFunction::ReluMax, Mods}>(acc, max);
 }
 
 /// sigmoid(x), in place; returns acc as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_sigmoid(const Tensor<D, RD>& acc)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_sigmoid(const Tensor<Dst, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Sigmoid, Mods}>(acc);
 }
 
 /// min(max(x / 6 + 1 / 2, 0), 1), in place; returns acc as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_hardsigmoid(const Tensor<D, RD>& acc)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_hardsigmoid(const Tensor<Dst, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Hardsigmoid, Mods}>(acc);
 }
 
 /// min(max(x, min), max). min and max are FP32 bit patterns, in place; returns acc as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_hardtanh(const Tensor<D, RD>& acc, std::uint32_t min, std::uint32_t max)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_hardtanh(const Tensor<Dst, RD>& acc, std::uint32_t min, std::uint32_t max)
 {
     return detail::vec<vec_call {VecFunction::Hardtanh, Mods}>(acc, min, max);
 }
 
 /// scale * (x > 0 ? x : alpha * (exp(x) - 1)). scale and alpha are FP32 bit patterns, in place; returns acc as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_selu(const Tensor<D, RD>& acc, std::uint32_t scale, std::uint32_t alpha)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_selu(const Tensor<Dst, RD>& acc, std::uint32_t scale, std::uint32_t alpha)
 {
     return detail::vec<vec_call {VecFunction::Selu, Mods}>(acc, scale, alpha);
 }
 
 /// log(1 + exp(beta x)) / beta, and x above threshold. beta, 1 / beta and threshold are FP32 bit patterns, in place; returns acc as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_softplus(const Tensor<D, RD>& acc, std::uint32_t beta, std::uint32_t beta_reciprocal, std::uint32_t threshold)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_softplus(const Tensor<Dst, RD>& acc, std::uint32_t beta, std::uint32_t beta_reciprocal, std::uint32_t threshold)
 {
     return detail::vec<vec_call {VecFunction::Softplus, Mods}>(acc, beta, beta_reciprocal, threshold);
 }
 
 /// exp(Mods.input_scale x), in place; returns acc as the SFPU's. Its forms, and the input range of the fast one: the
 /// file comment.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_exp(const Tensor<D, RD>& acc)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_exp(const Tensor<Dst, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Exp, Mods}>(acc);
 }
 
 /// 1 / x, in place; returns acc as the SFPU's.
-template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
-inline __attribute__((always_inline)) auto vec_recip(const Tensor<D, RD>& acc)
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_recip(const Tensor<Dst, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Reciprocal, Mods}>(acc);
 }
