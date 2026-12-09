@@ -50,7 +50,7 @@ jobs:
     name: 🐍 Build wheel (Python ${{ inputs.python-version }})
     timeout-minutes: 45
     runs-on: ${{ inputs.runs-on }}
-    environment: ${{ github.ref == 'refs/heads/main' && 'mainline' || '' }}
+    environment: ${{ github.ref == 'refs/heads/main' && 'mainline' || startsWith(github.ref, 'refs/heads/ci-only/') && 'CI-testing' || '' }}
     outputs:
       artifact_name: ${{ steps.set_artifact_name.outputs.artifact_name }}
     env:
