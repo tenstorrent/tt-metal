@@ -17,6 +17,11 @@ struct PerCoreRoutedExpertFfnProgramFactory {
         const PerCoreRoutedExpertFfnParams& operation_attributes,
         const PerCoreRoutedExpertFfnInputs& tensor_args,
         ttnn::Tensor& tensor_return_value);
+
+    // L1 bytes free for the circular buffers: from the allocator's base up to the lowest L1 buffer alive now (the
+    // model keeps L1 tensors across the call), or the whole L1. The unit size follows it, so it is part of the
+    // program hash.
+    static uint32_t l1_free_bytes(const PerCoreRoutedExpertFfnInputs& tensor_args);
 };
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert

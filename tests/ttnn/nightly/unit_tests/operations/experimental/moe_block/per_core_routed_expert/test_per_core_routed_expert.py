@@ -234,6 +234,26 @@ def test_per_core_routed_expert_program_cache(mesh_device, device_params):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
+@pytest.mark.parametrize("weight_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bf16", "bf8"])
+@pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
+def test_per_core_routed_expert_l1_tensor_alive(mesh_device, device_params, weight_dtype):
+    """An L1 tensor alive across the call (as in the model): the op's circular buffers fit below it, before and
+    after it is freed (the unit size follows the free L1, so each gets its own program)."""
+    bars = (PCC_BAR, RMSE_BAR) if weight_dtype == ttnn.bfloat16 else (0.999, 0.05)
+    case = dict(experts=96, d=256, hidden=1280, tokens=4096, top_k=6, zipf=1.2, global_stride=2)
+    act = ttnn.RoutedExpertActivation.SwiGluOai
+    # about 600 KB per L1 bank, at the top of L1
+    tiles = 300 * mesh_device.compute_with_storage_grid_size().x * mesh_device.compute_with_storage_grid_size().y
+    held = ttnn.empty([1, 1, 32, 32 * tiles], ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, ttnn.L1_MEMORY_CONFIG)
+    for _ in range(2):
+        pcc, rmse, untouched = run_case(mesh_device, activation=act, weight_dtype=weight_dtype, **case)
+        assert untouched and pcc >= bars[0] and rmse <= bars[1], (pcc, rmse, untouched)
+    ttnn.deallocate(held)
+    pcc, rmse, untouched = run_case(mesh_device, activation=act, weight_dtype=weight_dtype, **case)
+    assert untouched and pcc >= bars[0] and rmse <= bars[1], (pcc, rmse, untouched)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_per_core_routed_expert_hidden_slices(mesh_device, device_params):
     """Hidden slices [0, 384) and [384, 640) give partial rows that sum to the whole-hidden output."""

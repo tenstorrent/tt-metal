@@ -5,6 +5,7 @@
 #include "per_core_routed_expert_ffn_program_factory.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -17,7 +18,6 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/math.hpp>
 
-#include "ttnn/operations/data_movement/common/common.hpp"
 
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
@@ -28,9 +28,9 @@ namespace {
 constexpr uint32_t TILE = tt::constants::TILE_HEIGHT;
 constexpr uint32_t BF16_TILE_BYTES = TILE * TILE * 2;
 constexpr uint32_t FP32_TILE_BYTES = TILE * TILE * 4;
-// Row tiles a core runs per weight pass, at most: past ~12 the weight reads are amortized and the L1 is better spent
-// on fewer, larger units elsewhere.
-constexpr uint32_t MAX_UNIT_TILES = 12;
+// Row tiles a core runs per weight pass, at most (the L1 sets the actual count): every unit reads its expert's weights
+// once, so the larger the units the fewer weight bytes per call (the DRAM reads pace the op).
+constexpr uint32_t MAX_UNIT_TILES = 32;
 constexpr uint32_t L1_MARGIN = 16 * 1024;
 
 constexpr uint32_t CB_X_RM = tt::CBIndex::c_0;
@@ -67,6 +67,14 @@ uint32_t plan_page_bytes(uint32_t capacity) { return tt::round_up(4 * (1 + PLAN_
 uint32_t row_ids_bytes(uint32_t unit_tiles) { return tt::round_up(unit_tiles * TILE * 4 + 128, 64); }
 
 }  // namespace
+
+uint32_t PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(const PerCoreRoutedExpertFfnInputs& t) {
+    auto* device = t.x.device();
+    const uint32_t base = device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    const std::optional<tt::tt_metal::DeviceAddr> lowest = device->lowest_occupied_compute_l1_address();
+    const uint32_t ceiling = lowest.has_value() ? static_cast<uint32_t>(*lowest) : device->l1_size_per_core();
+    return ceiling > base ? ceiling - base : 0;
+}
 
 tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_descriptor(
     const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedExpertFfnInputs& t, ttnn::Tensor& output) {
@@ -119,7 +127,8 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
                + 2ull * d_tiles * BF16_TILE_BYTES                      // output rows
                + plan_bytes + routing_bytes + row_ids_bytes(unit_tiles);
     };
-    const uint64_t l1_budget = ttnn::operations::data_movement::get_static_l1_space(t.x) - L1_MARGIN;
+    const uint32_t l1_free = l1_free_bytes(t);
+    const uint64_t l1_budget = l1_free > L1_MARGIN ? l1_free - L1_MARGIN : 0;
     uint32_t unit_tiles = MAX_UNIT_TILES;
     while (unit_tiles > 0 && footprint(unit_tiles) > l1_budget) {
         --unit_tiles;
