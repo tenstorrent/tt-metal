@@ -86,6 +86,6 @@ tensor parallel; details in `post_mortem.md`).
 | Throughput mode (`Pi07Pipeline16.stream`) | 41.7 ms per inference (24/s) | row 0 runs inference N+1 while row 1 denoises N; printed by the 16-chip test |
 
 **Reading it:** the denoise step is a 34-layer chain whatever the chip count, and its ops are kernel-bound at 64 rows, so
-moving the expert to its own row gives ~6 ms over the 1×8 mesh today. The 16-chip layout pays off for throughput
-(row 0 can start the next inference while row 1 denoises). Row 0 (39 ms) and the denoise (38 ms) are now balanced; see
+moving the expert to its own row gives ~6 ms over the 1×8 mesh today. The 16-chip layout pays off for throughput:
+`stream()` starts the next inference on row 0 while row 1 denoises (41.7 ms per inference). Row 0 (39 ms) and the denoise (38 ms) are now balanced; see
 `post_mortem.md` for the per-op profiles.
