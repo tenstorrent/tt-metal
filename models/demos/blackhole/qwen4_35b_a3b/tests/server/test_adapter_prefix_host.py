@@ -627,9 +627,12 @@ def test_a_failing_commit_releases_the_lane_and_the_driver_tag(expect_error):
     books(a, pg)
 
 
-def test_a_chain_on_the_other_pair_is_confirmed_but_not_served_until_routing_exists(caplog):
-    """ADM-1 gap, stated: ``confirm`` answers with the best pair, the plugin's slot may be a lane of the other one.  The hit is then NOT taken (the pages live on the other pair's chips) and it is counted as phantom + wrong_pair."""
+def test_without_routing_a_chain_on_the_other_pair_is_confirmed_but_not_served_and_counted(caplog):
+    """The cache stays honest when routing cannot help (``test_routing_no_device``: no idle lane on the holder pair): ``confirm`` answers with the best pair, the slot's lane is on the other one, the hit is NOT taken (the
+    pages live on the other pair's chips) and it is counted as phantom + wrong_pair.  ``_route`` is switched off here to pin that path in isolation.
+    """
     a, model, drv, pg = make()
+    a._route = lambda *args: None
     A = prompt(25, 1000)
     call(a, [A], slots=[0])  # lane 0 = pair 0
     a.release_request(0)
