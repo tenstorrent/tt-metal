@@ -28,18 +28,20 @@
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "aten_typecast_page_io.hpp"
 #include "aten_typecast_page_walk.hpp"
+#include "aten_typecast_args.hpp"
 
 void kernel_main() {
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t out_page_bytes = get_compile_time_arg_val(1);
-    constexpr auto out_args = TensorAccessorArgs<2>();
+    using namespace aten_typecast;
+    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(writer_ct::CB_OUTPUT);
+    constexpr uint32_t out_page_bytes = get_compile_time_arg_val(writer_ct::OUT_PAGE_BYTES);
+    constexpr auto out_args = TensorAccessorArgs<writer_ct::COUNT>();
 
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t num_blocks = get_arg_val<uint32_t>(1);
-    const uint32_t block_tiles = get_arg_val<uint32_t>(2);
-    constexpr uint32_t walk_group = get_named_compile_time_arg_val("walk_group");
-    constexpr uint32_t walk_skip = get_named_compile_time_arg_val("walk_skip");
-    aten_typecast::PageWalk<walk_group, walk_skip> walk(3);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(writer_common::OUT_ADDR);
+    const uint32_t num_blocks = get_arg_val<uint32_t>(writer_rt::NUM_BLOCKS);
+    const uint32_t block_tiles = get_common_arg_val<uint32_t>(writer_common::BLOCK_TILES);
+    constexpr uint32_t walk_group = get_named_compile_time_arg_val(WALK_GROUP_NAME);
+    constexpr uint32_t walk_skip = get_named_compile_time_arg_val(WALK_SKIP_NAME);
+    aten_typecast::PageWalk<walk_group, walk_skip> walk(writer_rt::WALK);
 
     const auto out_accessor = TensorAccessor(out_args, out_addr, out_page_bytes);
     auto write_page = [&](uint32_t page, uint64_t dst_noc_addr, uint32_t l1_addr) {
