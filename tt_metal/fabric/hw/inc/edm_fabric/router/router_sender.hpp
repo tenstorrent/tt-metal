@@ -677,9 +677,14 @@ __attribute__((noinline)) Split split_relay(uint32_t slot) {
 
 // A splitting router (scenario 3): channel CH's next packet goes to the aux router instead of over the link when its
 // destination chip's low bit is set (the design's dest_device & 0x1; one path per destination keeps its order). Returns
-// whether the packet is the aux router's (relayed, or waiting for room there).
+// whether the packet is the aux router's (relayed, or waiting for room there). Only worker channels split (VC0's, and
+// VC1's with VC1): forwarded traffic always takes the router's own link (splitting it is deferred), whichever visit
+// path its VC takes.
 template <size_t CH>
 FORCE_INLINE bool split_packet(SenderChannelState<CH>& state) {
+    if constexpr (((SenderChannels::worker_channels >> CH) & 1u) == 0 || vc_of_sender_channel(CH) == 2) {
+        return false;
+    }
     const uint32_t slot = state.progress.next_slot_addr;
     const Split split = split_relay(slot);
     if (split == Split::RELAYED) {

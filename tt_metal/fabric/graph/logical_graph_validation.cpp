@@ -178,6 +178,9 @@ std::vector<std::string> find_problems(
             receive_relay_feeds[c] = 0;
         }
     }
+    // splits (scenario 3) pair owners and aux routers one to one: owner -> the aux routers it splits into, and back
+    std::map<RouterIndex, std::set<RouterIndex>> split_aux_of;
+    std::map<RouterIndex, std::set<RouterIndex>> split_owners_of;
 
     for (const auto& e : g.edges) {
         if (e.transport != Transport::Noc) {
@@ -203,17 +206,25 @@ std::vector<std::string> find_problems(
             continue;
         }
         if (from.kind == ChannelKind::Sender && !up.relay_plane) {
-            // a split: from a live perimeter router owning a plane into the relay sender of a same-side aux router
-            // (a live one whose plane has no domain router)
-            bool aux = down.capability == EdgeCapability::INTERDOMAIN && !down.relay_plane;
-            for (const auto& r : g.routers) {
-                aux = aux && !(r.port.node == down.node && r.port.plane == down.plane &&
-                               r.port.capability != EdgeCapability::INTERDOMAIN);
-            }
-            if (up.capability != EdgeCapability::INTERDOMAIN || !aux || up.node != down.node ||
-                up.direction != down.direction || up.plane == down.plane || to.vc != 0 || to.injection ||
-                !is_relay_sender(g, to)) {
+            // a split (scenario 3): from a worker channel (VC0/VC1) of a live perimeter router owning a plane into the
+            // relay sender of a same-side aux router (a live one whose plane has no domain router). Only worker
+            // channels split: the kernel does not split forwarded traffic (deferred).
+            const bool aux = down.capability == EdgeCapability::INTERDOMAIN && !down.relay_plane &&
+                             !plane_has_domain_router(down);
+            const bool owner = up.capability == EdgeCapability::INTERDOMAIN && plane_has_domain_router(up);
+            const bool worker = from.vc != 2 && !from.from.has_value();
+            if (up.capability != EdgeCapability::INTERDOMAIN) {
                 problems.push_back(what + ": noc edge must run receiver -> sender (or be a relay or split)");
+            } else if (
+                !owner || !worker || !aux || up.node != down.node || up.direction != down.direction ||
+                up.plane == down.plane || to.vc != 0 || to.injection || !is_relay_sender(g, to)) {
+                problems.push_back(
+                    what + ": a split runs only from a VC0/VC1 worker channel of a router owning a plane, into a "
+                           "same-side aux router's relay sender");
+            }
+            if (up.capability == EdgeCapability::INTERDOMAIN) {
+                split_aux_of[from.router].insert(to.router);
+                split_owners_of[to.router].insert(from.router);
             }
             continue;
         }
@@ -246,6 +257,19 @@ std::vector<std::string> find_problems(
             problems.push_back(what + ": noc edge changes VC");
         } else if (!rules.wires(up, down, from.vc) && !is_folded_corner_turn(g, rules, from.router, to.router, from.vc)) {
             problems.push_back(what + ": the wiring rules don't wire this");
+        }
+    }
+
+    for (const auto& [owner, aux] : split_aux_of) {
+        if (aux.size() != 1) {
+            problems.push_back(
+                g.routers[owner].id + ": a router splits onto one aux router, found " + std::to_string(aux.size()));
+        }
+    }
+    for (const auto& [aux, owners] : split_owners_of) {
+        if (owners.size() != 1) {
+            problems.push_back(
+                g.routers[aux].id + ": an aux router takes one router's split, found " + std::to_string(owners.size()));
         }
     }
 

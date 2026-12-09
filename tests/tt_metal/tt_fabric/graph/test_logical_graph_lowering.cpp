@@ -1579,7 +1579,13 @@ TEST(FabricGraphSplit, OwnerSplitsOntoAuxAndAuxRelaysIntoTheOwner) {
             ++splits;
         }
     }
-    EXPECT_EQ(splits, g.channels_of(owner, ChannelKind::Sender).size());
+    // one per worker channel: forwarded traffic does not split (deferred)
+    size_t workers = 0;
+    for (ChannelIndex c : g.channels_of(owner, ChannelKind::Sender)) {
+        workers += g.channels[c].vc != 2 && !g.channels[c].from.has_value();
+    }
+    EXPECT_GT(workers, 0u);
+    EXPECT_EQ(splits, workers);
     EXPECT_TRUE(sends_on_its_link(g, "m0.c0.N.p0")) << "the owner still sends over its own link";
     // scenario 4: the aux router's VC2 receiver turns into no domain router; it hands everything to the owner's receive
     // relay, which lands it on plane 0
@@ -1682,7 +1688,9 @@ TEST(FabricGraphReceiveRelay, ValidationRejectsAReceiveRelayAcrossSides) {
 }
 
 // With VC1, the owner splits its VC1 senders too, onto the aux router's relay sender (VC0)
-TEST(FabricGraphSplit, WithVc1BothVcsSplitOntoTheAux) {
+TEST(FabricGraphSplit, WithVc1OnlyTheWorkerChannelSplits) {
+    // with VC1 the owner has VC1 senders too, but only forwarding ones: only its worker channel (VC0) splits, as
+    // forwarded traffic does not split (deferred)
     const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true}), /*with_vc1=*/true);
     const auto aux = *g.find_router("m0.c0.N.p2");
     const auto owner = *g.find_router("m0.c0.N.p0");
@@ -1695,7 +1703,7 @@ TEST(FabricGraphSplit, WithVc1BothVcsSplitOntoTheAux) {
             split_vcs.insert(g.channels[e.from].vc);
         }
     }
-    EXPECT_EQ(split_vcs, (std::set<uint32_t>{0, 1}));
+    EXPECT_EQ(split_vcs, (std::set<uint32_t>{0}));
     EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
 }
 
@@ -1729,6 +1737,63 @@ TEST(FabricGraphSplit, ADownLinkPastTheChipsPlanesHasNoRouter) {
     ASSERT_TRUE(g.find_router("m0.c0.N.p2").has_value());
     EXPECT_EQ(splits_of(g).size(), 1u);
     EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
+// The split edge of chip 0's N side (three live links on planes 0 and 1: plane 0 owns, plane 2 is the aux router)
+LogicalEdge& the_split(LogicalGraph& g) {
+    for (auto& e : g.edges) {
+        const auto& from = g.channels[e.from];
+        if (e.transport == Transport::Noc && from.kind == ChannelKind::Sender &&
+            !g.routers[from.router].port.relay_plane) {
+            return e;
+        }
+    }
+    throw std::runtime_error("no split edge");
+}
+
+TEST(FabricGraphSplit, ValidationRejectsASplitFromAnAuxRouter) {
+    auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true, true}));
+    // planes 2 and 3 are aux routers: move a split's source to plane 3's worker channel (aux -> aux)
+    const auto aux3 = *g.find_router("m0.c0.N.p3");
+    for (ChannelIndex c : g.channels_of(aux3, ChannelKind::Sender)) {
+        if (g.channels[c].vc == 0 && !g.channels[c].from.has_value()) {
+            the_split(g).from = c;
+        }
+    }
+    EXPECT_TRUE(mentions(find_problems(g, *rules, ValidationLimits{}), "a split runs only from"));
+}
+
+TEST(FabricGraphSplit, ValidationRejectsASplitFromAForwardingChannel) {
+    auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true}));
+    // the owner's forwarding traffic does not split (deferred): a split edge off a forwarding channel is refused
+    auto& split = the_split(g);
+    for (ChannelIndex c : g.channels_of(g.channels[split.from].router, ChannelKind::Sender)) {
+        if (g.channels[c].vc == 0 && g.channels[c].from.has_value()) {
+            split.from = c;
+            break;
+        }
+    }
+    EXPECT_TRUE(mentions(find_problems(g, *rules, ValidationLimits{}), "a split runs only from"));
+}
+
+TEST(FabricGraphSplit, ValidationRejectsAnOwnerSplittingOntoTwoAuxRouters) {
+    auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true, true}));
+    // plane 0 splits onto plane 2; add a second split from plane 0 onto plane 3's relay sender
+    const auto owner = *g.find_router("m0.c0.N.p0");
+    const auto aux3 = *g.find_router("m0.c0.N.p3");
+    ChannelIndex relay_sender = 0;
+    for (ChannelIndex c : g.channels_of(aux3, ChannelKind::Sender)) {
+        if (is_relay_sender(g, g.channels[c])) {
+            relay_sender = c;
+        }
+    }
+    for (ChannelIndex c : g.channels_of(owner, ChannelKind::Sender)) {
+        if (g.channels[c].vc == 0 && !g.channels[c].from.has_value()) {
+            g.edges.push_back(LogicalEdge{.from = c, .to = relay_sender, .transport = Transport::Noc});
+        }
+    }
+    const auto problems = find_problems(g, *rules, ValidationLimits{});
+    EXPECT_TRUE(mentions(problems, "splits onto one aux router")) << (problems.empty() ? "" : problems.front());
 }
 
 TEST(FabricGraphSplit, AuxWithNoFreeOwnerTakesNoSplit) {

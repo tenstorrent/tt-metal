@@ -205,7 +205,8 @@ private:
     // The send side of more live links than the domain has planes: a live perimeter router whose plane has no domain
     // router (an aux router) takes, on its relay sender, what a same-side router owning a plane splits off to it (by
     // destination chip, in the kernel). Owners and aux routers pair in plane order; an aux router already taking a
-    // relay takes no split. With VC1, its senders split too: both VCs onto the aux router's relay sender (VC0).
+    // relay takes no split. Only the owner's worker channels split (VC0's, and VC1's with VC1), onto the aux router's
+    // relay sender (VC0): splitting forwarded traffic is deferred.
     void add_splits() {
         auto plane_has_domain_router = [&](RouterIndex r) {
             const auto& p = g_.routers[r].port;
@@ -267,7 +268,9 @@ private:
                 slot->second = add_channel(
                     LogicalChannel{.router = aux[k], .vc = 0, .kind = ChannelKind::Sender, .from = side.second});
                 for (ChannelIndex c : g_.channels_of(owners[k], ChannelKind::Sender)) {
-                    if (g_.channels[c].vc != 2) {  // VC0/VC1 traffic leaving the domain only
+                    // VC0/VC1 traffic leaving the domain, from the worker channels only: the kernel does not split
+                    // forwarded traffic (deferred), so only they get split edges
+                    if (g_.channels[c].vc != 2 && !g_.channels[c].from.has_value()) {
                         g_.edges.push_back(LogicalEdge{.from = c, .to = slot->second, .transport = Transport::Noc});
                     }
                 }
