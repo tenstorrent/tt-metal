@@ -136,11 +136,11 @@ def test_host_results_are_independent(no_default_device):
     assert torch.equal(ttnn.to_torch(x), before)
 
 
-def test_host_rank_gate(no_default_device, expect_error):
-    """The rank-4 input contract (golden test_rank3_raises) holds for host inputs too."""
+def test_host_rank3(no_default_device):
+    """Refinement 4: a rank-3 host input gives a host tensor of its spec (was the rank-4 refusal)."""
     x = ttnn.from_torch(torch.ones((1, 32, 32), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
-    with expect_error(ValueError, "rank"):
-        gen_empty_like(x)
+    y = gen_empty_like(x)
+    assert y.storage_type() == ttnn.StorageType.HOST and y.spec == x.spec
 
 
 def test_host_input_with_device_matches_stock(device):

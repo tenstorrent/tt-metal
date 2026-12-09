@@ -125,7 +125,7 @@ No legitimate discriminator separates the two contracts:
 
 Fix: update or retire `test_host_tensor_raises` (and the matching rule in the golden brief) to the stock contract "host in, host out". No follow-up refinement is filed, because an agent cannot do that edit.
 
-### [ ] Refinement 4 — ttnn.empty_like: every rank
+### [x] Refinement 4 — ttnn.empty_like: every rank
 
 **Type**: bug fix
 
@@ -136,3 +136,5 @@ Fix: update or retire `test_host_tensor_raises` (and the matching rule in the go
 **Done when**:
 - The grid passes; the golden suite (with the replaced rank test) and the unit tests pass; the op still launches no program.
 - How to run ttnn's tests with the op swapped in: tests of the tracker's tt-metal commit are in /localdev/pmilojevic/rec13/pin/tests; run from /localdev/pmilojevic/rec13/pin with `PYTHONPATH=/localdev/pmilojevic/rec13/pin:/localdev/pmilojevic/rec13/shim13:<slot>/ttnn:<slot>:<slot>/tools G6_SHIM=1 G6_SHIM_NOFB=1 G6_SHIM_STRICT=1 G6_SHIM_OPS=empty_like G6_TESTS_OUT=<file>.jsonl python -m pytest -p g6_ttnn_tests_plugin -c /localdev/pmilojevic/rec13/pin/pytest.ini --rootdir /localdev/pmilojevic/rec13/pin <test ids>` (a refused call fails the test).
+
+**Outcome**: the rank-4 gate is removed from `validate()` (no tagger reads the shape, so the verdict cache and the last-spec fast path were already rank-free). Every rank 0-8, zero-volume dims, 9 dtypes x 2 layouts, DRAM/L1 interleaved + height/width/block sharded, the dtype/layout/memory_config/device overrides, host inputs (with and without `device=`) and replicated / mesh-sharded inputs give the same spec, padded shape, tile, memory config, storage and topology as `ttnn.empty_like`, or the same error class where stock refuses (new `test_gen_empty_like_ranks.py`: 209 failed before, all pass after). Golden `test_rank3_raises` replaced by `test_rank3_answered` (stock contract), golden 24/24; unit dir 361 passed / 18 skipped; ttnn tests with the op swapped in (no fallback): 14 passed / 2 skipped (multi-device), 0 refusals, incl. the rank-2 `docs_examples::test_empty_like`. Still zero device programs. Only a 1x1 mesh exists on this board, so the multi-chip topology is checked on the 1x1 mesh only.

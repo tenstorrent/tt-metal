@@ -118,8 +118,8 @@ def test_gen_empty_like_host_tensor_returns_host_tensor():
     assert y.spec == x.spec
 
 
-def test_gen_empty_like_rejects_rank_3(device, expect_error):
-    """Rank-4 input contract, pinned by the golden suite's test_rank3_raises (Refinement 2b)."""
+def test_gen_empty_like_answers_rank_3(device):
+    """Refinement 4: a rank-3 input is answered like ttnn.empty_like (was the rank-4 refusal)."""
     x = ttnn.from_torch(
         torch.randn(1, 1, 5120, dtype=torch.bfloat16),
         dtype=DTYPE,
@@ -127,5 +127,7 @@ def test_gen_empty_like_rejects_rank_3(device, expect_error):
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    with expect_error((ValueError, RuntimeError), "rank"):
-        gen_empty_like(x)
+    y = gen_empty_like(x)
+    assert y.spec == x.spec
+    assert y.storage_type() == ttnn.StorageType.DEVICE
+    assert y.buffer_address() != x.buffer_address()
