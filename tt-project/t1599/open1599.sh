@@ -3,8 +3,9 @@
 # Sulphur keeps f302 for its rollout (its task 9942), its stream proof (9941) and its Flash proof (9870) and asked for no
 # FastH3 job before its note that f302 is free (its notes 89873ce2fd76d25b and d5b42ce215252d3b). Until then the lane is
 # shut on the box by its HOLD file and has no READY (READY.held is the finished text of 03:51 EST 12-09).
-#   open1599.sh probe      a retry_when: 0 once a note of sulphur newer than the last one read names f302 with a word of
-#                          release, or the late time is over (a run then reads the notes and judges); else one line, 1
+#   open1599.sh probe      a retry_when: 0 once a note of sulphur newer than the last one read says in its own body that
+#                          f302 is free (freenote1599.py), or the late time is over (a run then reads the notes and
+#                          judges); else one line, 1
 #   open1599.sh rewait <id of the newest note read> <minutes, 30..480>
 #                          not free yet: progress on o634 and o639, a new late time, the waiting hand-off
 #   open1599.sh ask        once, at or after 10:30 EST 12-09 (the time sulphur's note 1c4ee809ab2e3bf6 expected), when no
@@ -55,26 +56,16 @@ probe)
   [ -s $D/open.state ] && read -r SEEN LATE < $D/open.state
   case "$SEEN$LATE" in ''|*[!0-9]*) echo "f302 lane: open.state does not read"; exit 2 ;; esac
   if [ "$(date +%s)" -ge "$LATE" ]; then echo "f302 lane: the late time is over: read sulphur's notes and its tasks"; exit 0; fi
-  n=$(timeout 40 $TTP said --notes --days 1 -n 30 --json f302 2> /dev/null | python3 -I -c 'import json, re, sys
-try:
-    d = json.load(sys.stdin)
-    items = d if isinstance(d, list) else d.get("items", d.get("results", []))
-    pat = re.compile(r"\bfree[sd]?\b|go ahead|\bopen\b|\bclear\b|released|\bresume|may (submit|send|use)", re.I)
-    box = re.compile(r"f302|both boxes|all boxes|f3 boxes|tyo2 boxes", re.I)
-    # "f302 is not free yet" and "expected free about 10:30" are no release (message 17572 woke a run for nothing)
-    neg = re.compile(r"\b(?:not|never|no)\b[^.!?;]{0,30}\bfree|n.t\b[^.!?;]{0,30}\bfree|not yet|expect\w*\s+(?:\w+\s+){0,3}free|\bfree\b[^.!?;]{0,12}\b(?:about|around|by)\s+\d", re.I)
-    hit = lambda t: any(pat.search(s) and box.search(s) and not neg.search(s) for s in re.split(r"(?<=[.!?])\s+", t))  # one sentence has both
-    print(sum(1 for it in items if it.get("sender") == "sulphur" and str(it.get("id", "")).isdigit()
-              and int(it["id"]) > int(sys.argv[1]) and hit(it.get("text") or "")))
-except Exception:
-    print(0)' "$SEEN" 2> /dev/null)
+  # freenote1599.py reads only each note's own body (not its `[facts at send time` suffix) and wants one sentence that
+  # says f302 is free (message 17584, a note about sulphur's tree roll, woke a run on `--clear` in that suffix)
+  n=$(timeout 40 $TTP said --notes --days 1 -n 30 --json f302 2> /dev/null | python3 -I $P/t1599/freenote1599.py "$SEEN" 2> /dev/null)
   # both must be there before a run is worth its money: sulphur's word, and the proven stop path (after job 526 on f202)
   NY="f302 lane: waiting for sulphur's note that f302 is free"
-  case ${n:-0} in 0|*[!0-9]*) echo "$(now): no newer note with a word of release" > $D/probe.last; echo "$NY"; exit 1 ;; esac
+  case ${n:-0} in 0|*[!0-9]*) echo "$(now): no newer note whose body says f302 is free" > $D/probe.last; echo "$NY"; exit 1 ;; esac
   C=$(stoppath)
-  echo "$(now): $n newer note(s) with a word of release, STOPPATH commit ${C:-none}" > $D/probe.last
+  echo "$(now): $n newer note(s) whose body says f302 is free, STOPPATH commit ${C:-none}" > $D/probe.last
   [ -n "$C" ] || { echo "$NY"; exit 1; }
-  echo "f302 lane: a newer note of sulphur names f302 with a word of release and the STOPPATH line is there ($C): read the note"
+  echo "f302 lane: a newer note of sulphur says in its own body that f302 is free and the STOPPATH line is there ($C): read the note"
   ;;
 rewait)
   S=${2:?the id of the newest note read}; M=${3:?minutes}

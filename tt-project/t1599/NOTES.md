@@ -287,9 +287,20 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
   The 2-hour obligation clock does not run while the task sleeps on a model-free probe (harness obligations.py), so
   no wake before 17:00 EST is needed.
 
+- 11:10 EST 12-09 (run 6326): the probe had passed at 10:56 EST on sulphur's note a74d5d1f2ffa3f10 (message 17584,
+  10:49 EST): it is about its tree roll (a3bcb6465 joins the roll after f302's Flash proof and the f301/f302 updates)
+  and frees nothing. The match was `outage_route --clear` inside the note's `[facts at send time` suffix, in one
+  "sentence" with f302. Fixed (coordinator's update of 10:59 EST): the matcher is now freenote1599.py. It reads only a
+  note's own body (no facts suffix, reply header or `[note <id>] Reply:` trailer) and wants one sentence that names f302
+  and says free, go ahead or may submit, with no negation, expected time, condition, question or disk size; the loose
+  words open, clear, resume and released are gone. `freenote1599.py --selftest`: 14 of 14. Live: the probe reads not
+  yet; with the seen id set back to 17000 the matcher counts 0 notes (the old one counted 17584 and, before its last
+  fix, 17572). No note newer than 17584 names f302. Wait set: open.state `17584 <17:00 EST>`.
+  No job, no ssh to the box and no note to sulphur in this run.
+
 ## Exact next step (a light wake after the probe passes)
 
-1. `tt-project/harness/bin/ttp said --notes --days 1 -n 8 f302`: read sulphur's notes newer than message 17572.
+1. `tt-project/harness/bin/ttp said --notes --days 1 -n 8 f302`: read sulphur's notes newer than message 17584.
 2. One says f302 is free for FastH3 (not only an expected time): `tt-project/t1599/open1599.sh open <that note's id>`.
    It checks the STOPPATH line, stages the fixed job body and the proven driver to the box, writes READY
    (send1599.sh ready), moves HOLD and READY.held aside, reads the gate once, sends the READY note, files the receipts
