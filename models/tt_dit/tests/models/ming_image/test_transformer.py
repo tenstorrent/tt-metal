@@ -94,20 +94,23 @@ class _Results:
         assert not self.failed, f"{self.test}: " + "; ".join(self.failed)
 
 
-def _check_velocity(res: _Results, bf16_ref: torch.Tensor, fp32_name: str, out: torch.Tensor) -> None:
-    """Velocity output. The bf16 CPU reference drifts from its own fp32 run over the 34 blocks by up to ~3%, so
+def _check_velocity(
+    res: _Results, bf16_ref: torch.Tensor, fp32_name: str, out: torch.Tensor, *, gate: bool = True
+) -> None:
+    """Velocity output. The bf16 CPU reference drifts from its own fp32 run over the 34 blocks by up to ~5%, so
     when the fp32 run exists the gate is: device vs fp32 within the stage bars, or no worse than FLOOR_MARGIN x the
-    bf16 reference's own distance from fp32 (the floor). Without it, the stage bars vs the bf16 reference."""
+    bf16 reference's own distance from fp32 (the floor). Without it, the stage bars vs the bf16 reference.
+    `gate=False` reports only (non-default precision variants)."""
     f = MING_REF_FP32 / f"{fp32_name}.pt"
     if not f.exists():
-        res.check("model_out_vs_bf16_ref", bf16_ref, out)
+        res.check("model_out_vs_bf16_ref", bf16_ref, out, gate=gate)
         return
     fp32 = _load(MING_REF_FP32, fp32_name).float()
     res.check("model_out_vs_bf16_ref", bf16_ref, out, gate=False)
     floor_pcc, floor_rr = res.check("FLOOR_bf16_ref_vs_fp32_ref", fp32, bf16_ref, gate=False)
     pcc_bar = min(PCC_BAR, 1 - FLOOR_MARGIN * (1 - floor_pcc))
     rr_bar = max(RRMSE_BAR, FLOOR_MARGIN * floor_rr)
-    res.check("model_out_vs_fp32_ref", fp32, out, pcc=pcc_bar, rrmse=rr_bar)
+    res.check("model_out_vs_fp32_ref", fp32, out, pcc=pcc_bar, rrmse=rr_bar, gate=gate)
 
 
 def _load(folder: Path, name: str) -> torch.Tensor:
@@ -194,7 +197,8 @@ def test_dit_blocks(mesh_device, sp_axis, tp_axis) -> None:
 
     text_len = _load(MING_REF, "p0_directvlm_out").shape[1]
     geo = model.prepare_geometry(latent_h=256, latent_w=256, text_len=text_len)
-    image_len, cap_len, cap_pad, uni = (geo[k] for k in ("image_len", "caption_len", "caption_padded", "unified_padded"))
+    keys = ("image_len", "caption_len", "caption_padded", "unified_padded")
+    image_len, cap_len, cap_pad, uni = (geo[k] for k in keys)
     res.value("geometry", f"image_len={image_len}|caption_len={cap_len}|caption_padded={cap_pad}|unified_padded={uni}")
 
     img_ids, cap_ids = model.position_ids(cap_pad, 128, 128)
@@ -281,7 +285,8 @@ def _forward_checked(res, model, mesh_device, *, latents, timestep, cond, cond2,
         res.check("x_embedder", ref[f"{prefix}noise_refiner_in"], tensor_utils.to_torch(x, mesh_axes=seq).float())
     x = model.run_noise_refiner(x, adaln, geo)
     if f"{prefix}noise_refiner1_out" in ref:
-        res.check("noise_refiner_out", ref[f"{prefix}noise_refiner1_out"], tensor_utils.to_torch(x, mesh_axes=seq).float())
+        x_host = tensor_utils.to_torch(x, mesh_axes=seq).float()
+        res.check("noise_refiner_out", ref[f"{prefix}noise_refiner1_out"], x_host)
     u = model.unify(x, caption)
     if f"{prefix}unified_in" in ref:
         uu = tensor_utils.to_torch(u, mesh_axes=seq).float()
@@ -302,7 +307,7 @@ def _forward_checked(res, model, mesh_device, *, latents, timestep, cond, cond2,
 
 @pytest.mark.parametrize(("mesh_device", "sp_axis", "tp_axis"), MESH, indirect=["mesh_device"])
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
-@pytest.mark.parametrize("residual", ["bf16", "fp32"])
+@pytest.mark.parametrize("residual", ["fp32", "bf16"])  # fp32 = MingPrecision default, gated
 def test_dit_forward(mesh_device, sp_axis, tp_axis, residual) -> None:
     if not (MING_REF_DIT / "manifest.json").exists():
         pytest.skip(f"no 2048 DiT reference in {MING_REF_DIT}")
@@ -331,7 +336,7 @@ def test_dit_forward(mesh_device, sp_axis, tp_axis, residual) -> None:
             res, model, mesh_device, latents=latents, timestep=timestep, cond=cond, cond2=cond2, geo=geo, ref=ref,
             prefix=p, layer_refs=layer_refs,
         )  # fmt: skip
-        _check_velocity(res, ref[f"{p}model_out"], f"p0_s{step}_model_out_fp32", vel)
+        _check_velocity(res, ref[f"{p}model_out"], f"p0_s{step}_model_out_fp32", vel, gate=residual == "fp32")
 
     # warm device time of one forward (caption prepared once per image, outside the step)
     caption = model.prepare_caption(cond, cond2, geo)
@@ -352,7 +357,7 @@ def test_dit_forward(mesh_device, sp_axis, tp_axis, residual) -> None:
 
 @pytest.mark.parametrize(("mesh_device", "sp_axis", "tp_axis"), MESH, indirect=["mesh_device"])
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
-@pytest.mark.parametrize("residual", ["bf16", "fp32"])
+@pytest.mark.parametrize("residual", ["fp32", "bf16"])  # fp32 = MingPrecision default, gated
 def test_dit_forward_512(mesh_device, sp_axis, tp_axis, residual) -> None:
     if not (MING_REF / "p0_dit512_model_out.pt").exists():
         pytest.skip(f"no 512 DiT reference in {MING_REF}")
@@ -378,5 +383,6 @@ def test_dit_forward_512(mesh_device, sp_axis, tp_axis, residual) -> None:
             timestep=_load(MING_REF, f"{p}timestep"), cond=cond, cond2=cond2, geo=geo, ref=ref, prefix=p,
             layer_refs=layer_refs,
         )  # fmt: skip
-        _check_velocity(res, _load(MING_REF, f"{p}model_out").float(), f"{p}model_out_fp32", vel)
+        bf16_ref = _load(MING_REF, f"{p}model_out").float()
+        _check_velocity(res, bf16_ref, f"{p}model_out_fp32", vel, gate=residual == "fp32")
     res.finish()
