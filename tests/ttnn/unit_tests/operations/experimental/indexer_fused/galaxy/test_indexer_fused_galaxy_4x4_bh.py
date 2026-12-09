@@ -28,11 +28,11 @@ import pytest
 from loguru import logger
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
     FABRIC_WRAP_AXES,
     IndexerCase,
     tp_axis_of,
+    model_fabric_payload,
 )
 from tests.ttnn.unit_tests.operations.experimental.indexer_fused.test_indexer_fused_perf_bh import (
     REPLAYS,

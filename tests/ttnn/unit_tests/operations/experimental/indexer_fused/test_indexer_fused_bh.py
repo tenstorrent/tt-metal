@@ -36,7 +36,6 @@ import pytest
 import torch
 import ttnn
 
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
     FABRIC_WRAP_AXES,
     NUM_LAYERS,
@@ -50,6 +49,7 @@ from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_t
     ring_mock_meshes,
     run_indexer_fused,
     sp_tp_of,
+    model_fabric_payload,
 )
 
 pytestmark = pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="indexer_fused is Blackhole-only")
