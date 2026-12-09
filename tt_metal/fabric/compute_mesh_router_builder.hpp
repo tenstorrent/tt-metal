@@ -64,6 +64,8 @@ public:
 
     void configure_for_dispatch() override;
 
+    MasterRouterCandidate describe_master_router_candidate() const override;
+
     void compile_ancillary_kernels(tt::tt_metal::Program& program) override;
 
     void create_kernel(tt::tt_metal::Program& program, const KernelCreationContext& ctx) override;
@@ -87,6 +89,18 @@ public:
      * wire routers itself.
      */
     void connect_to_downstream_channel(ComputeMeshRouterBuilder& downstream, uint32_t vc, uint32_t channel);
+
+    /**
+     * This inter-domain router's link is down: relay everything it sends into `target`'s VC0 sender
+     * channel `channel` (a same-side router on another plane) over the NoC.
+     */
+    void connect_inter_domain_relay(ComputeMeshRouterBuilder& target, uint32_t channel);
+
+    /**
+     * This inter-domain router's VC2 receiver also lands traffic on its scatter partner's plane: connect it to
+     * `downstream`'s VC2 sender channel `channel` (a router on the partner plane), as its scatter bank.
+     */
+    void connect_inter_domain_scatter(ComputeMeshRouterBuilder& downstream, uint32_t channel);
 
     /**
      * Settings two routers on one chip share for their link pairing: the NoC VC both use, and the

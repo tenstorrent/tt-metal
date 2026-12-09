@@ -20,6 +20,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_add.cpp
     test_scalar_lhs_binary.cpp
     test_add_int.cpp
+    test_bitwise_scalar_overloads.cpp
     test_broadcast_to.cpp
     test_command_list.cpp
     test_command_list_tensor_prefetcher.cpp
@@ -33,10 +34,10 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_generic_op_program_spec.cpp
     test_per_device_program_merge.cpp
     test_spec_per_device_run_args.cpp
+    test_spec_global_semaphores.cpp
     test_graph_add.cpp
     test_graph_basic.cpp
     test_levelized_graph.cpp
-    test_graph_capture_arguments_morehdot.cpp
     test_graph_capture_arguments_transpose.cpp
     test_graph_capture_arguments_untilize_with_unpadding.cpp
     test_graph_query_op_constraints.cpp
@@ -47,6 +48,10 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_moreh_sum_backward.cpp
     test_matmul.cpp
     test_matmul_dram_sharded_placement.cpp
+    test_gbdt_model.cpp
+    test_matmul_model_candidates.cpp
+    test_matmul_model_features.cpp
+    test_matmul_model_selector.cpp
     test_sparse_matmul_fp32.cpp
     test_normalization.cpp
     test_noc_bw_perf_model.cpp
@@ -56,6 +61,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_relational_int.cpp
     test_relational_uint.cpp
     test_rsub_int.cpp
+    test_interleaved_to_sharded_partial_dram_output.cpp
     test_sort_prim_validation.cpp
     test_codegen_gates_unallocated.cpp
     test_sub_int.cpp
@@ -135,4 +141,7 @@ set(TEST_CCL_MULTI_CQ_MULTI_DEVICE_SOURCES multi_thread/test_ccl_multi_cq_multi_
 
 set(UNIT_TESTS_TTNN_EMITC_SOURCES emitc/test_sanity.cpp)
 
-set(UNIT_TESTS_TTNN_MOCK_ALLOCATOR_SOURCES test_query_op_constraints_mock_device.cpp)
+set(UNIT_TESTS_TTNN_MOCK_ALLOCATOR_SOURCES
+    test_query_op_constraints_mock_device.cpp
+    test_matmul_model_mock_device.cpp
+)

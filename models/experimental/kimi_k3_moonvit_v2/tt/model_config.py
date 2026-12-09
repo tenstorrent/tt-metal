@@ -27,11 +27,19 @@ if TYPE_CHECKING:
 
 # The processor's `in_patch_limit` (`preprocessor_config.json`).
 IN_PATCH_LIMIT = 65536
+# The largest grid the processor can produce for any image size: 510x132, from a 1889x7377 image.
+# `in_patch_limit` is not a hard cap on it: the processor applies the limit to the image's whole
+# patches before the resize, which rounds them down, and pads to 28 px after it.
+MAX_PROCESSOR_PATCHES = 67320
 # The layout the model targets: the padded sequence, RING_MAX_PATCHES rows, split over a ring of
-# RING_SIZE chips. The padded length is the processor's patch limit. One device without the split
-# runs at most one ring chip's share of it, ONE_DEVICE_MAX_PATCHES rows (`resolve_parallel`).
+# RING_SIZE chips. The padded length is MAX_PROCESSOR_PATCHES rounded up to what `resolve_parallel`
+# accepts (a multiple of RING_SIZE * merge area * 32), so every image the processor makes fits. One
+# device without the split runs at most one ring chip's share of it, ONE_DEVICE_MAX_PATCHES rows.
 RING_SIZE = 4
-RING_MAX_PATCHES = IN_PATCH_LIMIT
+# Default `MoonViTConfig.merge_kernel_size`, defined here so the row multiple can use it.
+MERGE_KERNEL_SIZE = (2, 2)
+_ROW_MULTIPLE = RING_SIZE * MERGE_KERNEL_SIZE[0] * MERGE_KERNEL_SIZE[1] * 32
+RING_MAX_PATCHES = -(-MAX_PROCESSOR_PATCHES // _ROW_MULTIPLE) * _ROW_MULTIPLE  # 67,584
 ONE_DEVICE_MAX_PATCHES = RING_MAX_PATCHES // RING_SIZE
 
 
@@ -56,10 +64,10 @@ class MoonViTConfig:
     max_side_patches: int = 512
     in_patch_limit: int = IN_PATCH_LIMIT
     # Device row count: every image is padded to `max_patches` rows, and ring attention masks the
-    # padding. Images whose grid exceeds it are rejected, never shrunk to fit.
+    # padding. The default holds every grid the processor makes; a grid over it is rejected.
     max_patches: int = RING_MAX_PATCHES
     # Patch merger (`sd2_tpool`): each 2x2 window of patches becomes one token.
-    merge_kernel_size: tuple[int, int] = (2, 2)
+    merge_kernel_size: tuple[int, int] = MERGE_KERNEL_SIZE
     # Projector (`patchmergerv2`): merged token -> language-model width, then RMSNorm.
     text_hidden_size: int = 7168
     projector_norm_eps: float = 1e-5
@@ -202,14 +210,81 @@ def resolve_parallel(
     return VisionParallel(sp_axis=sp.mesh_axis, sp_factor=sp.factor, ccl=ccl)
 
 
-def compute_kernel_config(mesh_device: ttnn.MeshDevice):
-    """HiFi4 with fp32 accumulation for every matmul: highest fidelity, no quantization."""
+class MatmulBlocks(NamedTuple):
+    """Block and subblock sizes, in tiles, of a `Linear`'s `ttnn.experimental.minimal_matmul`, or of its
+    `ttnn.experimental.minimal_matmul_split` when the `Linear` splits its output (`output_chunks`)."""
+
+    m: int
+    k: int
+    n: int
+    subblock_h: int
+    subblock_w: int
+
+
+class Matmul2DBlocks(NamedTuple):
+    """A `Linear`'s `ttnn.linear` with a 2D multicast program config
+    (`MatmulMultiCoreReuseMultiCastProgramConfig`), sizes in tiles. Rows are split over the grid's
+    `grid_y` rows and output columns over its `grid_x` columns; `Linear` derives the per-core
+    block from the input's row count."""
+
+    grid_x: int
+    grid_y: int
+    in0_block_w: int
+    subblock_h: int
+    subblock_w: int
+    out_block_h: int
+    out_block_w: int
+
+
+# Picked by sweeping block sizes on one Blackhole chip (12x10 worker grid) at each layer's
+# production shape: one ring chip's share of `RING_MAX_PATCHES` rows (a quarter of that for the
+# projector), with each layer's kernel config and with its input and output in DRAM or L1 as in the
+# model (`vision_block.py`): wqkv and fc0 read their norm's output from L1, and wo and fc1 write theirs to
+# L1. An L1 tensor and the matmul's circular buffers share each core's L1, which caps the block sizes
+# those four can use. Subblocks hold at most 4 tiles: fp32 accumulation halves the destination
+# register. Patch embed uses `ttnn.linear` with a 2D program config, which
+# was faster than `minimal_matmul` in that sweep.
+PATCH_EMBED_BLOCKS = Matmul2DBlocks(
+    grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+)
+# wqkv runs `minimal_matmul_split` (q, k and v as three outputs, all in DRAM), swept on its own in the same way.
+WQKV_SPLIT_BLOCKS = MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1)
+WO_BLOCKS = MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1)
+MLP_FC0_BLOCKS = MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1)
+MLP_FC1_BLOCKS = MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1)
+PROJECTOR_FC0_BLOCKS = MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1)
+PROJECTOR_FC1_BLOCKS = MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1)
+
+
+def _kernel_config(mesh_device: ttnn.MeshDevice, fidelity: ttnn.MathFidelity, *, packer_l1_acc: bool = False):
     import ttnn
 
     return ttnn.init_device_compute_kernel_config(
         mesh_device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_fidelity=fidelity,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
-        packer_l1_acc=False,
+        packer_l1_acc=packer_l1_acc,
     )
+
+
+def compute_kernel_config(mesh_device: ttnn.MeshDevice):
+    """HiFi4 with fp32 accumulation: the norms, patch embed and projector."""
+    import ttnn
+
+    return _kernel_config(mesh_device, ttnn.MathFidelity.HiFi4)
+
+
+def linear_kernel_config(mesh_device: ttnn.MeshDevice):
+    """HiFi3 with fp32 accumulation and packer L1 accumulation: the encoder's wqkv, wo, fc0 and fc1."""
+    import ttnn
+
+    return _kernel_config(mesh_device, ttnn.MathFidelity.HiFi3, packer_l1_acc=True)
+
+
+def sdpa_kernel_config(mesh_device: ttnn.MeshDevice):
+    """HiFi3 with fp32 accumulation: the ring attention op, which also uses its approximate exp
+    (`vision_attention.py`)."""
+    import ttnn
+
+    return _kernel_config(mesh_device, ttnn.MathFidelity.HiFi3)
