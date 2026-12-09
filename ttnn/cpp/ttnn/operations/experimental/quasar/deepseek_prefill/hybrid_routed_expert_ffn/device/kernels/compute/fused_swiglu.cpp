@@ -115,6 +115,12 @@
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/unified_routed_expert_ffn/device/kernels/compute/fast_silu_glu_sfpu.h"
 #endif  // !FUSED_BINARY_ACT
 
+// Under HYB_NS this body is one pass of the hybrid op's merged kernel
+// (hybrid_routed_expert_ffn/device/kernels/hybrid_*.cpp); the namespace keeps the two passes apart.
+#ifdef HYB_NS
+namespace HYB_NS {
+#endif
+
 namespace {
 
 // Packer-completion barrier for the K-block boundary of a PACKER_L1_ACC phase.
@@ -1034,7 +1040,13 @@ void kernel_main() {
     // config of MATH/PACK/UNPACK and needs those units idle. Nothing below it depends on the count
     // handshake, and the SFPU init that follows must not run before it (SiTU-GLU's tanh_init loads
     // the vConstFloatPrgm registers the activation reads back on every tile).
+#ifdef HYB_NS
+    // The merged kernel started the hardware once, before the first pass: point it at this pass's operands.
+    reconfig_data_format(cb_in0_x, cb_in1_gate);
+    pack_reconfig_data_format(cb_partials_gu);
+#else
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0_x, cb_in1_gate, cb_partials_gu);
+#endif
 
     DataflowBuffer counts_scratch_cb(dfb::counts_scratch);
     DataflowBuffer idx_scratch_cb(dfb::idx_scratch);
@@ -1228,3 +1240,7 @@ void kernel_main() {
 #endif
     }  // end per-local-expert loop
 }
+
+#ifdef HYB_NS
+}  // namespace HYB_NS
+#endif

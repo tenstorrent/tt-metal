@@ -35,6 +35,12 @@
 #include "../adaptive_chunk.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/unified_routed_expert_ffn/device/kernels/weight_runs.hpp"
 
+// Under HYB_NS this body is one pass of the hybrid op's merged kernel
+// (hybrid_routed_expert_ffn/device/kernels/hybrid_*.cpp); the namespace keeps the two passes apart.
+#ifdef HYB_NS
+namespace HYB_NS {
+#endif
+
 void kernel_main() {
     // -------------------------- runtime args ------------------------------
     const uint32_t my_mt = get_arg(args::my_mt);
@@ -1094,3 +1100,7 @@ void kernel_main() {
     // barrier never completes.
     noc.async_full_barrier();
 }
+
+#ifdef HYB_NS
+}  // namespace HYB_NS
+#endif
