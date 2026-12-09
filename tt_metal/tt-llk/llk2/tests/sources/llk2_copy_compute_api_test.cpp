@@ -30,10 +30,12 @@ constexpr DataFormat src_format = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
 constexpr llk::copy_modifiers mods {.transpose = TRANSPOSE};
 
-// The harness configures the input buffer to unpack to Dest (its unpack_to_dest rule picks it for 32-bit input with
-// a 32-bit Dest): LLK 2.0 takes that from the spec (an L1Format), and copies a 32-bit buffer that is not through SrcA.
+// The harness configures the input buffer to unpack to Dest by its unpack_to_dest rule (32-bit input, a 32-bit Dest,
+// no transpose; emitted as the constant unpack_to_dest): LLK 2.0 takes that from the spec (an L1Format). A buffer
+// that unpacks to Dest goes straight to Dest, transposed too (in Dest, llk2.ext.copy_transpose32); a 32-bit buffer
+// that does not goes through SrcA.
 inline constexpr auto& src_spec =
-    llk::l1_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, llk::L1Format {.format = src_format, .unpack_to_dest = true}>;
+    llk::l1_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, llk::L1Format {.format = src_format, .unpack_to_dest = unpack_to_dest}>;
 inline constexpr auto& out_spec = llk::l1_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, out_format>;
 inline constexpr auto& acc_spec =
     llk::dst_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, llk::kernel_dest_format>; // every format here is a B format

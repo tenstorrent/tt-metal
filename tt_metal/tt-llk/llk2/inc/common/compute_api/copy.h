@@ -7,6 +7,15 @@
 //
 //   y = copy(src, acc);                                        // y = src; src: [M, N] in L1, acc: [M, N] in Dest
 //   y = copy<copy_modifiers{.transpose = true}>(src, acc);     // y = each tile of src transposed (width <-> height)
+//   y = copy<copy_modifiers{.tilize = true}>(src, acc);        // src stored row-major in L1: y = its tiles
+//
+// Tilize (extension llk2.ext.tilize; replaces 1.0's tilize_block + tilize_init). src is one tile row, [1, N], stored
+// row-major: 32 rows of N * 32 datums. A row-major block wider than Dest holds is copied in windows of its tile
+// columns, row_major_cols<N>(block, c0) (tensor/tensor.h), whose spec carries the block's width as the row pitch:
+//   const auto raw = llk::wait_front<raw_spec>(in);                        // [1, Ct] row-major, Ct pages
+//   const auto x = llk::copy<copy_modifiers{.tilize = true}>(llk::row_major_cols<8>(raw, c), acc);
+// .row_pitch_tiles is an optional check: 0, or src's pitch. A row_major_cols window goes to copy<.tilize> only.
+// Float16_b only (resolver/copy.h).
 //
 // Tile i of src goes to tile i of acc. Replaces 1.0's copy_tile / copy_block (+ copy_init) and transpose_wh_tile
 // (+ transpose_wh_init).
@@ -19,7 +28,9 @@
 // whether the tiles go through SrcA (math moves them to Dest) or straight to Dest (32-bit data with a 32-bit Dest, from
 // a buffer configured to unpack to Dest: src's spec says so, l1_spec of an L1Format with unpack_to_dest; in tt-metal
 // LLK2_CB_ID_FORMAT carries the CB's UnpackToDestFp32). FP32 from any other buffer goes through SrcA as TF32, as in
-// LLK 1.0. Both threads follow the Plan. copy has one input: the Resolver's second operand is src again, and is not read.
+// LLK 1.0. A transposed copy follows the same rule, as LLK 1.0's transpose_tile does per CB: through SrcA the unpacker
+// transposes (TF32 for FP32), straight to Dest math transposes each tile in Dest afterwards and keeps all 32 bits
+// (extension llk2.ext.copy_transpose32). Both threads follow the Plan. copy has one input: the Resolver's second operand is src again, and is not read.
 // copy takes no run-time size: its counts are always empty.
 
 #pragma once
@@ -35,24 +46,31 @@ namespace llk
 {
 
 /// src, tile i to tile i, each tile transposed when Mods.transpose is set, written to acc and returned as math's.
-template <copy_modifiers Mods = copy_modifiers {}, const auto& A, class RA, const auto& Dst, class RD>
-inline __attribute__((always_inline)) auto copy(const Tensor<A, RA>& src, const Tensor<Dst, RD>& acc)
+template <copy_modifiers Mods = copy_modifiers {}, const auto& SrcSpec, class RA, const auto& AccSpec, class RD>
+inline __attribute__((always_inline)) auto copy(const Tensor<SrcSpec, RA>& src, const Tensor<AccSpec, RD>& acc)
 {
-    static_assert(Dst.storage == Storage::Dest, "copy writes Dest");
-    constexpr const Accepts& ok = accepted_parts<copy_op, A, A, Mods>;
+    static_assert(AccSpec.storage == Storage::Dest, "copy writes Dest");
+    constexpr const Accepts& ok = accepted_parts<copy_op, SrcSpec, SrcSpec, Mods>;
     static_assert(ok.storage, "copy reads src from L1");
     static_assert(ok.tiles, "copy takes 32x32 tiles. Not ported: other tile sizes");
-    static_assert(ok.layout, "copy takes a contiguous tensor. Not ported: a window of a wider tensor");
+    static_assert(
+        ok.layout || !Mods.tilize,
+        "copy<.tilize> takes one tile row in Float16_b, not transposed, with row_pitch_tiles 0 or src's row pitch (a row_major_cols window's "
+        "block width, else src's width)");
+    static_assert(
+        ok.layout || Mods.tilize,
+        "copy takes a contiguous tensor in tiles (a row_major_cols window only with .tilize; row_pitch_tiles only with tilize). Not ported: a window of "
+        "a wider tensor");
     static_assert(ok.formats, "copy takes a float format the unpacker can write to Src or Dest. Not ported: integer formats");
     static_assert(ok.runtime, "copy takes no run-time size (not ported)");
 
-    constexpr const Resolved& r = resolved<copy_op, A, A, Mods>;
+    constexpr const Resolved& r = resolved<copy_op, SrcSpec, SrcSpec, Mods>;
     static_assert(
-        equal(r.config.result.shape.sizes, Dst.shape.sizes) && r.config.result.format == Dst.format,
+        equal(r.config.result.shape.sizes, AccSpec.shape.sizes) && r.config.result.format == AccSpec.format,
         "acc must have src's shape and the format copy writes to Dest (FP32 with a 32-bit Dest, else BF16 or FP16)");
 
-    llk_lib::acquire<Thread::Unpack, Exu::Unpacker, A>();
-    llk_lib::acquire<Thread::Math, Exu::Fpu, Dst>();
+    llk_lib::acquire<Thread::Unpack, Exu::Unpacker, SrcSpec>();
+    llk_lib::acquire<Thread::Math, Exu::Fpu, AccSpec>();
     const auto counts = work_counts<r.work>(src, src); // the Work's run-time counts; empty: copy takes no run-time size
     llk_lib::unpack<Thread::Unpack, r.plan>(counts, src.address);
     llk_lib::copy<Thread::Math, r.plan>(counts, acc.address);

@@ -52,8 +52,13 @@ inline constexpr auto& src_spec =
 inline constexpr auto& out_spec = llk::l1_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, out_format>;
 inline constexpr auto& acc_spec = llk::dst_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, llk::kernel_dest_format>;
 
+// Round 0's transposed copy reads the same tiles as a buffer that does not unpack to Dest (a plain format), so it goes
+// through SrcA and leaves the math address modifier slots stepping; from a buffer that unpacks to Dest, a transposed
+// copy goes straight to Dest too (llk2.ext.copy_transpose32).
+inline constexpr auto& src_srca_spec = llk::l1_spec<TILES_Y * llk::default_tile_dim, TILES_X * llk::default_tile_dim, src_format>;
+using SrcThroughSrcA = llk::Tensor<src_srca_spec>; // named here: a reference spec is no template argument in a template body
 constexpr llk::copy_modifiers transposed {.transpose = true};
-static_assert(llk::resolved<llk::copy_op, src_spec, src_spec, transposed>.plan.in0.to == llk::Where::SrcA, "round 0 goes through SrcA");
+static_assert(llk::resolved<llk::copy_op, src_srca_spec, src_srca_spec, transposed>.plan.in0.to == llk::Where::SrcA, "round 0 goes through SrcA");
 static_assert(!FIRST_IS_MATMUL || TILES_Y == TILES_X, "the matmul of src with itself needs a square tile grid");
 static_assert(
     llk::resolved<llk::copy_op, src_spec, src_spec, llk::copy_modifiers {}>.plan.in0.to == llk::Where::Dest, "the other rounds go straight to Dest");
@@ -69,7 +74,7 @@ inline __attribute__((always_inline)) auto first_op(const Src& src, const Acc& a
     }
     else
     {
-        return llk::copy<transposed>(src, acc);
+        return llk::copy<transposed>(SrcThroughSrcA(src.address), acc);
     }
 }
 
