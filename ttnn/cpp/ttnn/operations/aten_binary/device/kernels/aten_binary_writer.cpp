@@ -27,31 +27,36 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_binary/device/kernels/aten_binary_args.hpp"
 
 void kernel_main() {
+    namespace wct = ::aten_binary::writer_ct;
+    namespace wcm = ::aten_binary::writer_common;
+    namespace wrt = ::aten_binary::writer_rt;
     // ---- Compile-time args ----
-    constexpr uint32_t cb_out_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t subblock_tiles = get_compile_time_arg_val(2);  // compute->writer handoff (HANDOFF_TILES_CAP)
+    constexpr uint32_t cb_out_tiles = get_compile_time_arg_val(wct::CB_OUT);
+    constexpr uint32_t block_tiles = get_compile_time_arg_val(wct::BLOCK_TILES);
+    // compute->writer handoff (HANDOFF_TILES_CAP)
+    constexpr uint32_t subblock_tiles = get_compile_time_arg_val(wct::SUBBLOCK_TILES);
     static_assert(
         subblock_tiles >= 1 && subblock_tiles <= block_tiles, "aten_binary: 1 <= subblock_tiles <= block_tiles");
     // Column walk (host ROW_COL_WALK, the reader's twin): out's pages follow (image, tile_col, tile_row), r fastest.
-    constexpr bool col_walk = get_compile_time_arg_val(3) != 0;
-    constexpr bool noc_split = get_compile_time_arg_val(4) != 0;  // host NOC_SPLIT (the reader's twin flag)
-    constexpr auto out_args = TensorAccessorArgs<5>();
+    constexpr bool col_walk = get_compile_time_arg_val(wct::COL_WALK) != 0;
+    constexpr bool noc_split = get_compile_time_arg_val(wct::NOC_SPLIT) != 0;  // host NOC_SPLIT (the reader's twin)
+    constexpr auto out_args = TensorAccessorArgs<wct::COUNT>();
 
     // ---- Runtime args ----
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t core_start_tile = get_arg_val<uint32_t>(1);
-    const uint32_t core_flat_tiles = get_arg_val<uint32_t>(2);
-    // Column walk: RT args 3.. tile_cols, tile_rows, r0, c0, the core's first out page.
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(wcm::OUT_ADDR);
+    const uint32_t core_start_tile = get_arg_val<uint32_t>(wrt::CORE_START_TILE);
+    const uint32_t core_flat_tiles = get_arg_val<uint32_t>(wrt::CORE_FLAT_TILES);
+    // Column walk: tile_cols, tile_rows (common), r0, c0, the core's first out page (per core).
     [[maybe_unused]] uint32_t cols = 0, rows = 0, r = 0, c = 0, page = 0;
     if constexpr (col_walk) {
-        cols = get_arg_val<uint32_t>(3);
-        rows = get_arg_val<uint32_t>(4);
-        r = get_arg_val<uint32_t>(5);
-        c = get_arg_val<uint32_t>(6);
-        page = get_arg_val<uint32_t>(7);
+        cols = get_common_arg_val<uint32_t>(wcm::TILE_COLS);
+        rows = get_common_arg_val<uint32_t>(wcm::TILE_ROWS);
+        r = get_arg_val<uint32_t>(wrt::R0);
+        c = get_arg_val<uint32_t>(wrt::C0);
+        page = get_arg_val<uint32_t>(wrt::A_PAGE0);
     }
 
     const uint32_t page_bytes = get_tile_size(cb_out_tiles);

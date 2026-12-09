@@ -6,9 +6,10 @@
     out = a + alpha * b   (add)        out = a * b   (mul)
     out = a - alpha * b   (sub)        out = a / b   (div)
 
-`b` is a tensor right-aligned broadcastable to a's shape, or a Python number. The whole op is ONE device
-program (reader + compute + writer, see aten_binary_program_descriptor.py) dispatched once through
-ttnn.generic_op: no ttnn op is called from Python and a broadcast operand is never expanded in DRAM.
+`b` is a tensor right-aligned broadcastable to a's shape, or a Python number. The operation is the native C++
+ttnn.aten_binary (ttnn/cpp/ttnn/operations/aten_binary): ONE device program (reader + compute + writer), which
+checks this support contract itself and refuses with the same exceptions; a broadcast operand is never expanded
+in DRAM. This file keeps the contract tables, validate() for checking a call without dispatching, and the entry.
 
 Registry model (eval/op_template.py): INPUT_TAGGERS, SUPPORTED, EXCLUSIONS and validate() below are the single
 source of truth for both the runtime gate and the golden harness's xfail decisions. INVALID lives in
@@ -24,13 +25,32 @@ import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .aten_binary_program_descriptor import (
-    MAX_B_LEAD_GROUPS,
-    TILE_DIM,
-    create_program_descriptor,
-    merged_lead_groups,
-    pad_b_shape,
-)
+TILE_DIM = 32
+MAX_B_LEAD_GROUPS = 4  # the reader's broadcast-walker lead groups (device/kernels/aten_binary_args.hpp)
+
+
+def pad_b_shape(a_shape, b_shape):
+    """b's shape padded with leading 1s to a's rank (torch's right-aligned broadcast)."""
+    a_shape, b_shape = tuple(a_shape), tuple(b_shape)
+    return (1,) * (len(a_shape) - len(b_shape)) + b_shape
+
+
+def merged_lead_groups(a_shape, b_shape):
+    """a's leading dims merged into [a_extent, b_broadcast] groups (extent-1 dims dropped)."""
+    a_shape = tuple(a_shape)
+    a_leads = a_shape[:-2] if len(a_shape) >= 2 else ()
+    b_leads = pad_b_shape(a_shape, b_shape)[: len(a_leads)]
+    groups = []
+    for ad, bd in zip(a_leads, b_leads):
+        if ad == 1:
+            continue
+        bcast = bd == 1
+        if groups and groups[-1][1] == bcast:
+            groups[-1][0] *= ad
+        else:
+            groups.append([ad, bcast])
+    return groups
+
 
 OPS = ("add", "sub", "mul", "div")
 
@@ -206,33 +226,7 @@ def validate(a, b, *, op, alpha=1, memory_config=None):
 
 
 # ---------------------------------------------------------------------------
-# Public entry point
+# Public entry point: the registered C++ operation
 # ---------------------------------------------------------------------------
 
-
-def aten_binary(
-    a: ttnn.Tensor,
-    b,
-    *,
-    op: str,
-    alpha=1,
-    memory_config: ttnn.MemoryConfig = None,
-) -> ttnn.Tensor:
-    validate(a, b, op=op, alpha=alpha, memory_config=memory_config)
-
-    device = a.device()
-    output_memory_config = memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
-    # allocate_tensor_on_device takes positional args only.
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(list(a.shape)),
-        a.dtype,
-        ttnn.TILE_LAYOUT,
-        device,
-        output_memory_config,
-    )
-
-    program_descriptor = create_program_descriptor(a, b, out, op=op, alpha=alpha)
-
-    # One dispatch. Output tensor last; a Python-number b travels as a runtime word, not an IO tensor.
-    io_tensors = [a, b, out] if isinstance(b, ttnn.Tensor) else [a, out]
-    return ttnn.generic_op(io_tensors, program_descriptor)
+aten_binary = ttnn.aten_binary
