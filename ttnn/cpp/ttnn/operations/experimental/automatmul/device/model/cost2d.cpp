@@ -1432,6 +1432,33 @@ std::vector<Cfg> candidates(
             }
         }
     }
+    // CMO debug hook (C++ only, DESIGN.md 2.32): AMM_2D_FORCE="pcm:pcn:ibw:sh:sw:gx:gy:in0:rem" keeps only the 2D
+    // configurations that match ("-" = any field; in0 amm | tt) - to time a given 2D pick on hardware
+    if (const char* e = std::getenv("AMM_2D_FORCE"); e != nullptr && *e) {
+        std::vector<std::string> fs;
+        std::string cur;
+        for (const char* p = e;; ++p) {
+            if (*p == ':' || *p == '\0') {
+                fs.push_back(cur);
+                cur.clear();
+                if (*p == '\0') {
+                    break;
+                }
+            } else {
+                cur.push_back(*p);
+            }
+        }
+        fs.resize(9, "-");
+        auto ok = [&](size_t i, uint32_t v) { return fs[i] == "-" || uint32_t(std::stoul(fs[i])) == v; };
+        std::vector<Cfg> kept;
+        for (const auto& c : out) {
+            if (ok(0, c.pcm) && ok(1, c.pcn) && ok(2, c.ibw) && ok(3, c.sh) && ok(4, c.sw) && ok(5, c.grid_x) &&
+                ok(6, c.grid_y) && (fs[7] == "-" || (fs[7] == "amm") == c.in0_amm) && ok(8, c.rem)) {
+                kept.push_back(c);
+            }
+        }
+        out.swap(kept);
+    }
     return out;
 }
 
