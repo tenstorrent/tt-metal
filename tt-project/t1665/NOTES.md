@@ -117,7 +117,9 @@ beside the estimates are serving's own warm and cold clips above. Nothing to rec
 | the per-token gather's cost a step | an A/B with `MINIMAX_H3_ADALN_MIXED_TILES=32`, same noise |
 | whether the audio encoder fits beside the transformer at 30,080 rows a chip | the `bank_free_mb` fields of `PERF|h3_audio_enc` at that length |
 
-Asked of sulphur in one note (the first two rows; they change the size of cuts A and C).
+Asked of sulphur in one note, id 9db81ed101ffd777, sent 14:00 EST (the first two rows; they change the size of
+cuts A and C); no answer yet. `ttp note --status 9db81ed101ffd777` shows whether it was read.
+"30,080 rows a chip" in this file is the log's `rows/device` (240,640 / 8).
 
 ## The measuring job (written, not run)
 
