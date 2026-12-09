@@ -423,9 +423,9 @@ TEST_F(MeshDispatchFixture, TensixMatmulMultiCoreMultiDRAM) {
     if (this->arch_ == tt::ARCH::BLACKHOLE) {
         GTEST_SKIP() << "This test is disabled on Blackhole";
     }
-    for (unsigned int id = 0; id < devices_.size(); id++) {
-        ASSERT_TRUE(unit_tests_common::matmul::test_matmul_multi_core_X_dram::matmul_multi_core_multi_dram(
-            this, devices_.at(id)));
+    for (const auto& device : devices_) {
+        ASSERT_TRUE(
+            unit_tests_common::matmul::test_matmul_multi_core_X_dram::matmul_multi_core_multi_dram(this, device));
     }
 }
 

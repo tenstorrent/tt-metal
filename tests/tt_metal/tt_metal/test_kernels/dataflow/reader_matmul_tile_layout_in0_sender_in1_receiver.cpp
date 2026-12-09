@@ -142,4 +142,7 @@ void kernel_main() {
 
         dfb_in1.push_back(in1_block_num_tiles);
     }
+
+    // The semaphore increments above are NOC atomics: wait for their acknowledgements before returning.
+    noc.async_atomic_barrier();
 }
