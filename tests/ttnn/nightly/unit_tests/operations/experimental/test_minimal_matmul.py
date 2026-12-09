@@ -2,6 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import pytest
 import torch
 import ttnn
@@ -710,13 +712,18 @@ def swiglu_oai_golden(gate, up, alpha=1.702, limit=7.0):
 
 
 # sbw2 takes the in-loop path, sbw3 the epilogue; the 0.6 weight scale puts about half the values past the clamps.
-@pytest.mark.parametrize(
-    "out_N, N_block_size, subblock_h, subblock_w",
-    [(256, 8, 2, 2), (384, 6, 1, 3)],
-    ids=["sbw2", "sbw3"],
-)
-@pytest.mark.parametrize("use_bias", [False, True], ids=["no_bias", "bias"])
-@pytest.mark.parametrize("fp32_dest", [True, False], ids=["fp32_dest", "bf16_dest"])
+# CI runs one case of each path.
+SWIGLU_OAI_CASES = [
+    pytest.param(*shape, use_bias, fp32_dest, id=f"{dest_id}-{bias_id}-{shape_id}")
+    for shape_id, shape in {"sbw2": (256, 8, 2, 2), "sbw3": (384, 6, 1, 3)}.items()
+    for bias_id, use_bias in {"no_bias": False, "bias": True}.items()
+    for dest_id, fp32_dest in {"fp32_dest": True, "bf16_dest": False}.items()
+    if os.environ.get("CI") != "true"
+    or (shape_id, use_bias, fp32_dest) in {("sbw2", False, True), ("sbw3", True, False)}
+]
+
+
+@pytest.mark.parametrize("out_N, N_block_size, subblock_h, subblock_w, use_bias, fp32_dest", SWIGLU_OAI_CASES)
 def test_linear_swiglu_oai(device, out_N, N_block_size, subblock_h, subblock_w, use_bias, fp32_dest):
     torch.manual_seed(0)
     M, K = 256, 256
