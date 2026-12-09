@@ -11,6 +11,7 @@ source and executed with a recording optimizer; the real ``LambdaScheduler`` is 
 
 import ast
 import os
+import pickle
 import time
 import types
 
@@ -150,3 +151,62 @@ def test_resume_offsets_schedule(example_ns):
     _run_step(example_ns, optimizer, scheduler)
     # step 21 of the decay: 1 - 0.99 * 11 / 90
     assert optimizer.get_group_lrs() == pytest.approx([BASE_LR * (1.0 - 0.99 * 11.0 / 90.0)])
+
+
+def test_periodic_checkpoint_resumes_at_next_optimizer_step(example_ns, tmp_path):
+    with open(EXAMPLE, encoding="utf-8") as source:
+        module = ast.parse(source.read(), filename=EXAMPLE)
+    loop = next(
+        node
+        for node in ast.walk(module)
+        if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and node.target.id == "epoch"
+    )
+    save = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "save_checkpoint")
+    harness = ast.Module(body=[save, loop], type_ignores=[])
+    _strip_annotations(harness)
+
+    optimizer = RecordingOptimizer()
+    scheduler, _, _ = example_ns["create_warmup_linear_scheduler"](optimizer, 20)
+
+    def train_step(*args, **kwargs):
+        optimizer.step()
+        scheduler.step()
+        return 0.0, 0.0, True
+
+    ns = dict(
+        training_config=types.SimpleNamespace(
+            num_epochs=1,
+            use_clip_grad_norm=False,
+            clip_grad_norm_max_norm=1.0,
+            model_save_interval=2,
+            max_steps=3,
+        ),
+        np=types.SimpleNamespace(random=types.SimpleNamespace(shuffle=lambda data: None)),
+        dataset=[None] * 5,
+        batch_size=1,
+        sequence_length=1,
+        collate_fn=lambda *args: (None, None),
+        train_step=train_step,
+        model=types.SimpleNamespace(parameters=dict),
+        optimizer=optimizer,
+        scheduler=scheduler,
+        mask=None,
+        gradient_accumulator=types.SimpleNamespace(average_loss=lambda: 0.0, reset=lambda: None),
+        loss_meter=types.SimpleNamespace(update=lambda loss: None),
+        checkpoint_save_path=str(tmp_path / "checkpoint"),
+        global_step=0,
+        tokenizer=None,
+        model_config=None,
+        pickle=pickle,
+    )
+    exec(compile(harness, EXAMPLE, "exec"), ns)
+
+    assert ns["global_step"] == len(optimizer.lr_after_step) == 3
+    (checkpoint_path,) = sorted(tmp_path.glob("*.pkl"))
+    with checkpoint_path.open("rb") as checkpoint:
+        completed_steps = pickle.load(checkpoint)["step"]
+    assert completed_steps == 2
+
+    resumed_optimizer = RecordingOptimizer()
+    example_ns["create_warmup_linear_scheduler"](resumed_optimizer, 20, completed_steps)
+    assert resumed_optimizer.lr == pytest.approx(optimizer.lr_after_step[2])

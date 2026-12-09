@@ -1081,6 +1081,8 @@ def main():
 
         start_time = time.time()
         for epoch in range(training_config.num_epochs):
+            if global_step >= training_config.max_steps:
+                break
             np.random.shuffle(dataset)
             dataset_len = len(dataset)
             for batch_start in range(0, dataset_len, batch_size):
@@ -1108,6 +1110,7 @@ def main():
                 )
 
                 if should_step:
+                    global_step += 1
                     avg_loss = gradient_accumulator.average_loss()
                     loss_meter.update(avg_loss)
                     print(f"Step: {global_step}, Loss: {avg_loss:.6f}, Time: {step_time:.2f} ms")
@@ -1129,10 +1132,6 @@ def main():
                         break
 
                     gradient_accumulator.reset()
-                    global_step += 1
-
-            if global_step >= training_config.max_steps:
-                break
 
         if checkpoint_save_path:
             final_checkpoint_path = f"{checkpoint_save_path}_final.pkl"
