@@ -8,7 +8,6 @@
 // address). The cross-process tests re-run this binary as DriscServiceChild.Run.
 
 #include <gtest/gtest.h>
-#include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -17,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <climits>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -27,6 +27,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -84,6 +85,9 @@ constexpr std::chrono::milliseconds reply_timeout{2000};
 // Long enough for the kernel to run many slot scans.
 constexpr std::chrono::milliseconds scan_wait{200};
 constexpr std::chrono::seconds child_timeout{180};
+constexpr std::chrono::milliseconds child_poll_interval{20};
+// Lets a client child get into a copy before it is killed.
+constexpr std::chrono::milliseconds mid_copy_wait{200};
 
 enum class Op : uint32_t { h2d, d2h, d2d, local };
 constexpr std::array<Op, 4> all_ops = {Op::h2d, Op::d2h, Op::d2d, Op::local};
@@ -423,31 +427,31 @@ void launch(Device& device, const Seat& seat, abi::L1CommandBlock block) {
 class Child {
 public:
     Child(const std::string& role, std::vector<std::string> env) {
+        constexpr int read_end = 0;
+        constexpr int write_end = 1;
         std::array<int, 2> fds{};
         TT_FATAL(::pipe(fds.data()) == 0, "pipe failed ({})", std::strerror(errno));
-        read_fd_ = fds[0];
-        ::fcntl(read_fd_, F_SETFD, FD_CLOEXEC);
+        read_fd_ = fds[read_end];
         env.push_back("DRISC_SERVICE_CHILD_ROLE=" + role);
-        env.push_back(fmt::format("DRISC_SERVICE_CHILD_FD={}", fds[1]));
+        env.push_back(fmt::format("DRISC_SERVICE_CHILD_FD={}", fds[write_end]));
         for (char** var = environ; *var != nullptr; var++) {
             const std::string_view entry(*var);
             // The parent's gtest output, filter and sharding settings would clobber its XML report or skip Run.
-            if (entry.starts_with("GTEST_") || entry.starts_with("XML_OUTPUT_FILE=")) {
+            if (entry.starts_with("GTEST_")) {
                 continue;
             }
             env.emplace_back(entry);
         }
         std::vector<char*> envp;
-        envp.reserve(env.size() + 1);
         for (auto& var : env) {
             envp.push_back(var.data());
         }
         envp.push_back(nullptr);
         std::string exe = std::filesystem::read_symlink("/proc/self/exe").string();
         std::string filter = "--gtest_filter=DriscServiceChild.Run";
-        std::array<char*, 3> argv = {exe.data(), filter.data(), nullptr};
+        std::array argv{exe.data(), filter.data(), static_cast<char*>(nullptr)};
         const int rc = ::posix_spawn(&pid_, exe.c_str(), nullptr, nullptr, argv.data(), envp.data());
-        ::close(fds[1]);
+        ::close(fds[write_end]);
         TT_FATAL(rc == 0, "posix_spawn {} failed ({})", exe, std::strerror(rc));
     }
     ~Child() {
@@ -462,24 +466,19 @@ public:
     Child(Child&&) = delete;
     Child& operator=(Child&&) = delete;
 
-    // The child's report, or empty when it exits without one or `timeout` passes first.
-    std::string report(std::chrono::milliseconds timeout) {
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
-        while (!line_.ends_with('\n')) {
-            const auto left =
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-            pollfd fd{read_fd_, POLLIN, 0};
-            if (::poll(&fd, 1, static_cast<int>(std::max<int64_t>(left.count(), 0))) <= 0) {
-                return {};
-            }
-            std::array<char, 4096> buffer{};
-            const ssize_t got = ::read(read_fd_, buffer.data(), buffer.size());
-            if (got <= 0) {
-                return {};
-            }
-            line_.append(buffer.data(), got);
+    // The child's next report, or empty when it exits without one or `timeout` passes first.
+    std::string report(std::chrono::milliseconds timeout) const {
+        pollfd fd{read_fd_, POLLIN, 0};
+        if (::poll(&fd, 1, static_cast<int>(timeout.count())) <= 0) {
+            return {};
         }
-        return line_.substr(0, line_.size() - 1);
+        // send_report keeps a report to one write under PIPE_BUF, which the pipe hands over whole.
+        std::array<char, PIPE_BUF> buffer{};
+        const ssize_t got = ::read(read_fd_, buffer.data(), buffer.size());
+        if (got <= 0) {
+            return {};
+        }
+        return std::string(buffer.data(), got - 1);
     }
 
     void kill() const { ::kill(pid_, SIGKILL); }
@@ -497,7 +496,7 @@ public:
             if (std::chrono::steady_clock::now() >= deadline) {
                 TT_THROW("child {} ran past {} s and was killed", pid_, child_timeout.count());
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            std::this_thread::sleep_for(child_poll_interval);
         }
         reaped_ = true;
         return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
@@ -507,7 +506,6 @@ private:
     pid_t pid_ = 0;
     int read_fd_ = -1;
     bool reaped_ = false;
-    std::string line_;
 };
 
 // Writes the child's report, on one line.
@@ -515,6 +513,7 @@ void send_report(std::string text) {
     const char* fd = std::getenv("DRISC_SERVICE_CHILD_FD");
     TT_FATAL(fd != nullptr, "the child needs DRISC_SERVICE_CHILD_FD");
     std::replace(text.begin(), text.end(), '\n', ' ');
+    text.resize(std::min<size_t>(text.size(), PIPE_BUF - 1));
     text += '\n';
     TT_FATAL(
         ::write(std::atoi(fd), text.data(), text.size()) == static_cast<ssize_t>(text.size()),
@@ -532,8 +531,7 @@ void run_client_child() {
         while (true) {
             const std::string mismatch = exerciser.random_round();
             if (!mismatch.empty()) {
-                send_report("error: " + mismatch);
-                std::_Exit(1);
+                throw std::runtime_error(mismatch);
             }
         }
     } catch (const std::exception& e) {
@@ -1048,7 +1046,7 @@ TEST_F(DriscService, DeadClientIsDetached) {
         for (uint32_t noc = 0; noc < num_nocs; noc++) {
             ASSERT_EQ(others(noc), 1u) << "NoC" << noc;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::this_thread::sleep_for(mid_copy_wait);
         child.kill();
         EXPECT_EQ(child.wait(), -SIGKILL) << "the child ended before it was killed: " << child.report({});
         for (uint32_t noc = 0; noc < num_nocs; noc++) {
