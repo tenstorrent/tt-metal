@@ -4,7 +4,7 @@
 # Exit 0: chain started, running or done. 3: ltx-rt moved (a rebase is owed: wake at standard tier).
 # 75: the build or the box is not ready yet. Run it from a worker run (ttp detach needs its run folder).
 P=/home/smarton/fasth3/tt-metal/tt-project; D=$P/t1560; W=$P/worktrees/t1560
-H=${1:-dc7702ded9e98b504519a13959680aa81a5067d8}
+H=${1:-$(git -C $W rev-parse ttp/t1560-land-flash-15-s-from-text-on-its-own-run-land)}
 cd $P/.. || exit 2
 pid=$(cat $D/chain1560.pid 2>/dev/null || true)
 if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo "GO1560 chain already runs (pid $pid)"; exit 0; fi
