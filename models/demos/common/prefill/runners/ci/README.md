@@ -54,6 +54,10 @@ as described here; untraced RING,RING needs the runner change that gives eager r
 Each launch reloads the weights: the split, tracing, packing and slot count are fixed when the runner starts. A launch
 takes about 3.5 minutes of setup (about 5 cold) and about 30 s of measured request.
 
+CI's hosts are exclusive and reset before each job, so the launcher takes no device lock. On a single-Galaxy host
+shared with other agents, launch through `scripts/run_safe_multirank_pcc.sh <launcher args>` instead: it holds
+`scripts/run_safe_pytest.sh`'s device lock, resets the board before the launch and keeps its dirty-flag protocol.
+
 ## Example: one traced split on SC4 [RING,RING]
 
 On four exclusive Galaxy hosts with the SC4 [RING,RING] mesh graph descriptor
