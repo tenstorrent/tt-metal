@@ -221,6 +221,7 @@ class TtLfm2ShortConv(LightweightModule):
         return ttnn.to_torch(ttnn.get_device_tensors(t)[0])
 
     def _update_state_from_prefill(self, Bx: ttnn.Tensor, user_id: int) -> None:
+        valid_len = self._prefill_valid_len.pop(user_id % self.max_batch_size, None)
         K = self.L_cache
         if K <= 1:
             return
@@ -229,7 +230,6 @@ class TtLfm2ShortConv(LightweightModule):
         # prefill call as belonging to a single logical sequence (batch=1 prefill, the common case
         # for this bring-up demo/tests).
         Bx_host = Bx_host.reshape(-1, Bx_host.shape[-2], Bx_host.shape[-1])[-1]  # [S, H]
-        valid_len = self._prefill_valid_len.get(user_id % self.max_batch_size)
         if valid_len is not None and valid_len < Bx_host.shape[0]:
             Bx_host = Bx_host[:valid_len]  # drop the padding rows after the real prompt
         seq_len = Bx_host.shape[0]
