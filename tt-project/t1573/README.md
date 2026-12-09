@@ -28,3 +28,14 @@ Byte check: one extra head job, label `flashon-h1573` (`run1573.sh <head> flasho
 `mos-n362-f6-t-s44,ex4s-n362-f6-e-s44,ex4s-n243-f6-a-s44,ex4s-n243-f6-e-s44,mos-n243-f6-t-s44,mos-n124-f6-t-s44`; a
 short job on the head's parent, label `flashon-p1573`, plan `ex4s-n243-f6-a-s44` (no kept clip of that cell); then
 `fasth3-cpu python -I tt-project/t1573/bytes1573.py`. Its header lists the kept reference clips.
+
+## Round 2 (00:30 EST 12-09): arms 1a, 1c, 1d on the rebased head
+
+ltx-rt moved to ba296b215de6 (the video decoder at HiFi4 except on first + last jobs), which changes this cell's
+decode, so the landing comparison runs again on the rebased head 7e66a95317ac: 1a, 1c and the spread arm 1d. 1b is not
+run again: on head fdc8e7f34cea (jobs 342 and 349) its forwards were +0.07 s against 1a, no gain, as the CPU read of the
+blocks said. Round 1 is kept: chain state in `r1-fdc8/`, clips in `out/fdc8-flashoff-f1a` and `out/fdc8-flashld-f1b`,
+picture rows of 1b against 1a in `out/pairs-1573-fdc8/`, timing records in `post-1573/ab-1573-fdc8.jsonl`
+(all under /home/smarton/fasth3/data/t1526). `chain1573.sh` sets `T1573_ARMS` to the three arms; the FIRST line is
+1c against 1a on seed 44. Start: `bash tt-project/t1573/go1573.sh` from a worker run, once
+`tt-project/harness/bin/fasth3-blx04-turn` exists (one FastH3 job in the blx04 broker at a time).
