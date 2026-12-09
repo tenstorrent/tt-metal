@@ -1,6 +1,6 @@
 # Task 1642 notes (Flash 15 s first keyframe: 1c against the author's own clip)
 
-State on 2026-12-09 07:35 EST. Run folder of the first run: tt-project/state/runs/6241.
+State on 2026-12-09 07:40 EST. Run folder of the first run: tt-project/state/runs/6241.
 
 ## Done
 - RULE-1c-vs-author.txt (commit e529d1388b6a, sha256 in the .sha256 file beside it). Never rewrite it.
@@ -58,22 +58,32 @@ main build was restaged there in minutes; a lane would need several 570 s jobs o
   like with task 1573's table. Per-clip measures of 1a/1c (pairs-1573/m) are reused through a reflink copy.
 - post1642.sh (this folder) does it detached after the chain: see its head.
 
-## Next step (exact), for the wake after the chain ends
-1. Read a1.log's last lines; if the chain failed, quote the job log's last 20 lines and first error line.
-2. Valid base: each author clip json's noise_sha256 equals 1c's of the same seed (1c seed 44: video 90d32643...,
-   audio f8dff8c3...), frames_shape [362, 1152, 1344], same prompt.
-3. Same take per seed BEFORE rows: stills at frames 0, 120, 240, last of author / 1c, and frames PCC of 1c vs author
-   >= 0.70 (RULE-1c-vs-author.txt).
-4. Rows: tt-project/t1573/qual1573.sh <ARM> <BASE> with T1526_ROOT = a root whose out/ holds flasha-r1,
-   flashon-f1c-r2 and flashoff-f1a-r2 (links): ARM flashon-f1c-r2 / BASE flasha-r1, then ARM flashoff-f1a-r2 /
-   BASE flasha-r1. CPU on yyz2-c31u02 as task 1624 did (tt-project/t1624/cpu1624.sh, cpu/job1624.sh, cpu/cpu19;
-   change-ledger entry opened and closed), never on blx04 beyond fasth3-cpu.
-5. VBench of the three author clips: `ttp detach --idle-ok "waits on the scoring host" vb1642 --
-   tt-project/harness/bin/fasth3-score --list <file>` (1a/1c scores:
-   /home/smarton/fasth3/data/t1573/lane-yyz2-c21u08/out/post-1573/VBENCH-1573.txt).
-6. Pairs (author left / 1c right; 1a left / 1c right; per seed; difference video below each colour video; about
-   1280 px wide; labelled; one encode) + TABLE.txt in /home/smarton/fasth3/private/flash/kf15-1c-vs-author/.
-7. Camera read: task 1623's sign-shift script copied unchanged into this folder; rows author / 1a / 1c per seed;
-   `ttp note "ROWS camera: ..."`; say plainly whether the author's branch holds the camera where ours slides.
-8. `ttp note "FIRST: ..."` per line; stills and 2x crops (sign, leaves, fur) read; hand-off with background:,
-   verdict:, gap:, conclusion: lines, cells, no_push, the corrected blx04 reason; `ttp obligation receipt o569`.
+## Post steps (post1642.sh, launched detached at 07:40 EST 12-09, run 6241)
+- Job 466 (a1.1) ended by the clock (exit 7) with the warm clip and seeds 44, 42 kept (seed 44: same noise sha256 as
+  1c, call 30.945 s at host load1 31.6); the chain went on to a1.2 for seed 43.
+- `ttp detach --idle-ok "..." post1642 -- bash tt-project/t1642/post1642.sh <run folder>` waits for chain1642.rc, then:
+  valid base -> /home/smarton/fasth3/data/t1642/post/valid.txt; stills -> <private>/stills-s<seed>.png; camera
+  (measure1642.sh -> sway-flasha-r1.txt, xc-flasha-r1.txt here: tp-commit them); rows (qual1573.sh twice, tables
+  copied to post/QUAL-1573-*.txt, pairs root /home/smarton/fasth3/data/t1642/qroot/out/pairs-1573); VBench list
+  through fasth3-score (post/vb.rc, post/vb-author.txt; rc 75 = no route took it: run
+  `tt-project/harness/bin/fasth3-score --list /home/smarton/fasth3/data/t1642/post/vb1642.list` again detached);
+  pairs -> <private>/s<seed>-author-left-1c-right.mp4, s<seed>-1a-left-1c-right.mp4 (1280x732), crops pngs, full pages.
+  <private> = /home/smarton/fasth3/private/flash/kf15-1c-vs-author. Log: post/post.log (one "step <name> rc" line each).
+- End check: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6241/post1642.rc`
+  (0 all steps; 20 chain failed or under 3 clips; 21 base not valid; 1 a step failed, see post.log).
+- The filter graphs of the stills sheet and the pair were tried on the existing clips (1920x1464 png, 1280x732 mp4).
+
+## Next step (exact), for the wake after post1642 ends
+1. post.log's step lines; if the chain failed (rc 20), a1.log's last lines, the job log's last 20 lines and first error.
+2. valid.txt. Then same take per seed BEFORE the other rows: stills-s<seed>.png and the FIRST PASS frames PCC row of
+   post/QUAL-1573-flashon-f1c-r2-vs-flasha-r1.txt (>= 0.70), as RULE-1c-vs-author.txt says.
+3. Rows: decide lines 1-9 of the rule from the two tables (+ the 1c-vs-1a table of task 1573), VBench from
+   post/vb-author.txt against /home/smarton/fasth3/data/t1573/lane-yyz2-c21u08/out/post-1573/VBENCH-1573.txt.
+4. Line 10: read the crops pngs (sign, leaves, fur) and stills of the difference videos; say what was not watched in motion.
+5. `ttp note "FIRST: ..."` per line; camera: `ttp note "ROWS camera: ..."` (author / 1a / 1c per seed; seed 44's
+   300+ px is a lost peak, read stills at 4-9 s; say plainly whether the author's branch holds the camera).
+6. TABLE.txt in <private> (per-seed rows of all three arms, the rule, render date, box and commit of each clip,
+   camera rows, same-take note; job seconds only with the host load); copy into this folder and tp-commit.
+7. Hand-off: background:, verdict:, gap: (author 30.9 s call here under load against Parshwa's 25.17 s row; 1c 27.7-28.0 s),
+   conclusion:, cells, no_push, the corrected blx04 reason, the rows route; close ledger 8595 or leave it with its
+   probe; `ttp obligation receipt o569`.
