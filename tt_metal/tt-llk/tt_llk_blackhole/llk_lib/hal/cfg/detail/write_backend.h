@@ -212,6 +212,13 @@ inline __attribute__((always_inline)) void write_word()
     }
 }
 
+template <std::uint32_t Addr, std::size_t ArrayCount, std::size_t... I>
+inline __attribute__((always_inline)) void write_words_mmio(
+    volatile std::uint32_t* tt_reg_ptr cfg, const std::array<std::uint32_t, ArrayCount>& values, std::index_sequence<I...>)
+{
+    ((cfg[Addr + I] = values[I]), ...);
+}
+
 /**
  * @brief Copy complete words from an array to consecutive state-CFG locations through MMIO.
  *
@@ -238,9 +245,19 @@ inline __attribute__((always_inline)) void write_array_mmio(volatile std::uint32
     static_assert(Count <= StateCfgWordCount - addr, "CFG array write crosses the end of the state bank");
     static_assert(Count <= anchor_word_limit(F, S), "CFG array write extends past its anchor field");
 
-    for (std::uint32_t i = 0; i < Count; ++i)
+    // Up to this many words GCC fully unrolls the copy anyway; doing it here keeps it from being unrolled only after
+    // inlining, where the leftover loop skews the caller's register allocation. Larger copies stay a loop.
+    constexpr std::uint32_t StraightLineWordLimit = 16;
+    if constexpr (Count <= StraightLineWordLimit)
     {
-        cfg[addr + i] = values[i];
+        write_words_mmio<addr>(cfg, values, std::make_index_sequence<Count> {});
+    }
+    else
+    {
+        for (std::uint32_t i = 0; i < Count; ++i)
+        {
+            cfg[addr + i] = values[i];
+        }
     }
 }
 
