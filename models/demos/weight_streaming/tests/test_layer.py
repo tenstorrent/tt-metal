@@ -321,6 +321,50 @@ def test_layer_galaxy_sweep(mesh_device):
         _assert_ok(res)
 
 
+def _hot():
+    """WS_HOT "name:chip/expert/rows+chip/expert/rows|name:..." (layer.hot_routing; an empty list: the uniform
+    routing) as [(name, ((chip, expert, rows), ...))]."""
+    out = []
+    for item in filter(None, os.environ.get("WS_HOT", "").split("|")):
+        name, _, spec = item.partition(":")
+        out.append((name, tuple(tuple(int(v) for v in h.split("/")) for h in filter(None, spec.split("+")))))
+    assert out, "WS_HOT is empty"
+    return out
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [GALAXY], indirect=True)
+def test_layer_galaxy_hot(mesh_device):
+    """Uneven experts: the Galaxy layer eagerly (as test_layer_galaxy_sweep: timing only unless WS_CHIPS) for every
+    WS_HOT routing - chosen experts given many rows on chosen chips, in one device open - with device times on every
+    chip. WS_HOT_OUT: a directory that gets a file a routing (its measured layers' per-chip stream ms, the routed rows
+    a chip and expert, and with WS_XSTAMP=1 the last layer's expert start stamps)."""
+    import torch
+
+    from models.demos.weight_streaming.layer import hot_routing, make_layer, set_routing
+
+    lc = _layer()
+    sc = _weights(torus_stream((8, 4)))
+    prepared = make_layer(mesh_device, lc, sc)
+    st, host = prepared
+    x0, wr0 = host["x"], host["wr"]
+    warm, meas = int(os.environ.get("WS_WARM", "2")), int(os.environ.get("WS_MEAS", "3"))
+    chips = _chips("0,31") if os.environ.get("WS_CHIPS") else []
+    out = os.environ.get("WS_HOT_OUT")
+    for name, hot in _hot():
+        set_routing(mesh_device, st, host, *hot_routing(lc, x0, wr0, hot))
+        st.pop("xstarts", None)
+        res = run_layer(
+            mesh_device, lc, sc, f"galaxy hot {name}", chips, TOKENS, warm, meas, prepared=prepared, span_all=True
+        )
+        _assert_ok(res)
+        if out:
+            os.makedirs(out, exist_ok=True)
+            rec = dict(hot=hot, clk=st["clk"], counts=st["counts_M"], xstarts=st.get("xstarts"))
+            rec["dev"] = [r[1] for r in st["span_rows"]]
+            torch.save(rec, os.path.join(out, f"{name}.pt"))
+
+
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
 @pytest.mark.parametrize("device_params", [dict(GALAXY, trace_region_size=TRACE_REGION)], indirect=True)
 def test_layer_trace_galaxy_sweep(mesh_device):

@@ -19,7 +19,8 @@
 //     hub's multicast) x this core's down columns (CB 3) -> the row tile pack-untilized into CB 17 (32 rows x DCOLS x
 //     32 columns, row after row) for the NCRISC's row writes; DEST's untilize remap is on for the whole kernel.
 // CT: 0 KSL, 1 KTD (h tiles a row), 2 DCOLS, 3 DB (down block width), 4 counts (L1), 5 NW, 6 FL, 7 TL, 8 OWN, 9 the
-//     compute order (L1), 10 DN_LAG. RT: 0 stamps (word 0 start, 63 end), 1 j, 2 the lane's experts.
+//     compute order (L1), 10 DN_LAG. RT: 0 stamps (word 0 start, 63 end; STREAM_XSTAMP: word 256 + n the time expert
+//     n's gate/up weights are in), 1 j, 2 the lane's experts.
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -279,6 +280,9 @@ void kernel_main() {
         const uint32_t R = rows_of(n);
         use_slot(w_cb, order[n] >> 16, WGU);
         ZW(0, cb_wait_front(w_cb, WGU));
+#ifdef STREAM_XSTAMP
+        UNPACK(if (n < 256) { stamps[256 + n] = wall(); });
+#endif
         const uint32_t e_start = xq;
         for (uint32_t r = 0; r < R; ++r) {
             tilize_ahead(xq);

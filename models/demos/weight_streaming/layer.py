@@ -40,7 +40,13 @@ from models.demos.weight_streaming.head import (
     top_from_lists,
 )
 from models.demos.weight_streaming.schedule import make_tables, tables_tensor
-from models.demos.weight_streaming.stream import build_stream, east_lanes, lane_placement, stream_span_us
+from models.demos.weight_streaming.stream import (
+    build_stream,
+    east_lanes,
+    lane_placement,
+    stream_expert_starts,
+    stream_span_us,
+)
 from models.demos.weight_streaming.weights import chunk_base, slice_packets
 
 PHASES = ("head", "stream", "fold")
@@ -156,6 +162,38 @@ def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
     return st, dict(x=x, wr=wr, w1=w1, w3=w3, w2=w2, pools=pools, owner=owner)
 
 
+def hot_routing(lc: LayerConfig, x, wr, hot):
+    """(x, wr) copies with each (chip, expert, rows) of hot forced: token feature d (the entry's index) zeroed on every
+    chip but 1 in the chip's first `rows` tokens, router row d only on the expert, so those tokens pick it (their other
+    picks as before). Every chip still routes T K rows: one expert's rows grow, the others' shrink a little."""
+    x, wr = x.clone(), wr.clone()
+    for d, (c, e, n) in enumerate(hot):
+        assert n <= lc.T
+        x[:, : lc.T, d] = 0
+        x[c, :n, d] = 1
+        wr[d] = 0
+        wr[d, e] = 64
+    return x, wr
+
+
+def set_routing(mesh, st, host, x, wr):
+    """The layer's tokens and router weights replaced in place (the device tensors keep their addresses), the host's
+    view with them."""
+    H = x.shape[-1]
+    xh = ttnn.from_torch(
+        x.reshape(-1, H), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(mesh, 0)
+    )
+    ttnn.copy_host_to_device_tensor(xh, st["x_rm"])
+    wh = ttnn.from_torch(
+        wr.t().contiguous().to(torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+    ttnn.copy_host_to_device_tensor(wh, st["wrT_t"])
+    host.update(x=x, wr=wr)
+
+
 def head_program(mesh, lc, st):
     east = None
     if lc.side_rows:  # (the stream's lane placement: each chip's east-half lanes)
@@ -245,6 +283,8 @@ def layer_step(mesh, lc: LayerConfig, st, clk, span_chips=(), trace=False):
         ph[name] = (time.perf_counter() - t0) * 1e3
         if span_chips:
             dev[name] = [spans[name](stamps, ci) / 1e3 for ci in span_chips]
+            if name == "stream" and os.environ.get("WS_XSTAMP") == "1":  # (each chip's expert start times)
+                st["xstarts"] = torch.stack([stream_expert_starts(stamps, ci) for ci in span_chips]).to(torch.int32)
             if name == "fold" and os.environ.get("WS_FOLDPROF") == "1":  # (scratch: the fold's breakdown, us)
                 get = lambda t: (
                     ttnn.to_torch(ttnn.get_device_tensors(t)[span_chips[0]]).to(torch.int64) & 0xFFFFFFFF
@@ -502,19 +542,32 @@ def hash_outputs(lc, st, hd, tag, full=False):
 
 
 def run_layer(
-    mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, meas, hashes=False, full=False, prepared=None
+    mesh,
+    lc: LayerConfig,
+    sc: StreamConfig,
+    tag,
+    chips,
+    ntok,
+    warm,
+    meas,
+    hashes=False,
+    full=False,
+    prepared=None,
+    span_all=False,
 ):
     """warm + meas eager layers: wall and device ms per phase (device: max over the first and last chip), the checks on
     `chips` (none: timing only); hashes: the outputs' hashes logged (hash_outputs); full: the checks' and hashes' full
     versions (every list entry, every output row). prepared: (st, host) of an earlier make_layer, its stream config
-    replaced by sc (a sweep over stream variants that keep the tables)."""
+    replaced by sc (a sweep over stream variants that keep the tables). span_all: device times on every chip (the
+    summary's per-chip stream ms; st["span_rows"] the measured layers', st["counts_M"] the routed rows a chip and
+    expert)."""
     N = mesh.get_num_devices()
     st, host = prepared or make_layer(mesh, lc, sc)
     st["rlc"] = sc
     clk_dev = first_visible()
     clk = aiclk_mhz(clk_dev)
     logger.info(f"WSY {tag}: {N} chips, {lc}, stream {sc}, aiclk {clk} MHz")
-    span_chips = sorted({0, N - 1})
+    span_chips = list(range(N)) if span_all else sorted({0, N - 1})
     rows = []
     for i in range(warm + meas):
         hd, ph, dev = layer_step(mesh, lc, st, clk, span_chips if i >= warm else (), trace=i < 2)
@@ -530,6 +583,10 @@ def run_layer(
         f"WSY {tag} routed M over {N} chip(s) x {lc.nexp} experts: min {int(M.min())}, median "
         f"{float(M.float().median()):.0f}, max {int(M.max())}, mean {float(M.float().mean()):.1f}"
     )
+    st["span_rows"], st["counts_M"], st["clk"] = rows, M, clk
+    if span_all and meas:
+        per = [statistics.median(r[1]["stream"][c] for r in rows) for c in range(N)]
+        logger.info(f"WSY {tag} stream ms a chip (median): {' '.join(f'{v:.2f}' for v in per)}")
     if meas:
         med = {k: statistics.median(r[0][k] for r in rows) for k in rows[0][0]}
         devm = {k: statistics.median(max(r[1][k]) for r in rows) for k in rows[0][1]}
