@@ -1,7 +1,7 @@
 # Task 1642 notes (Flash 15 s first keyframe: 1c against the author's own clip)
 
-State on 2026-12-09 09:06 EST. Runs: 6241 (first), 6259 (second), 6283 (third: camera10 done, first + last job 476
-submitted 09:02 EST).
+State on 2026-12-09 09:12 EST. Runs: 6241 (first), 6259 (second), 6283 (third: camera10 and first + last done; the
+task is finished, hand-off `done`).
 
 ## Done (the spec's own part is finished)
 - RULE-1c-vs-author.txt (commit e529d1388b6a), RULE-camera.txt (758992d8b884). Never rewrite them.
@@ -37,11 +37,22 @@ submitted 09:02 EST).
   sheets and pairs in /home/smarton/fasth3/private/flash/kf15-1c-vs-author/camera10/. Note `ROWS camera10:` sent;
   o569 progress recorded.
 
-## Open in run 6283: first + last (update 2)
-- Chain fl1: two submits refused under the broker-update hold, then `fl1.1` = blx04 broker job 476 submitted
-  09:02 EST. When /home/smarton/fasth3/data/t1642/chain/fl1.rc exists: `bash tt-project/t1642/flpost1642.sh`
-  (through `ttp detach flpost --cores 4 -- ...`), read stills-<size>.png, tp-commit rows-fl15.txt, send
-  `ROWS 15s-firstlast-author:`, then the final hand-off below.
+## Done in run 6283: first + last (update 2)
+- Chain fl1 rc 0: blx04 broker job 476 (09:02-09:06 EST), label flasha-fl15, both shapes. `flpost1642.sh` rc 0;
+  both shapes VALID (video noise sha256 equal to task 1622's, 6 forwards, 362 frames). Stills read: same take.
+- (a) 1536x672 mean Y at 0 / 60 / 120 / 240 / last: author 130.3 / 98.1 / 98.7 / 96.6 / 128.5; ours off 130.8 / 93.3 /
+  94.0 / 92.3 / 128.9; on 130.8 / 92.7 / 93.4 / 91.5 / 128.9. kept_min author 0.766, ours 0.748 / 0.745. The fall is
+  in the author's clip too, 4-5 grey levels shallower.
+- (b) 768x1344: the author's clip cuts to the hose-reel scene too (largest step 12.6 at frame 70; ours 18.3 at 197
+  off, 10.4 at 70 on); mean Y author 124.2 / 123.0 / 111.1 / 115.8 / 124.0; kept_min author 0.128, ours 0.040 off /
+  0.132 on.
+- rows-fl15.txt (local commit b2eaf1614a57), pairs and stills in
+  /home/smarton/fasth3/private/flash/kf15-1c-vs-author/firstlast15/. Note `ROWS 15s-firstlast-author:` sent
+  (09:10 EST). No verdict on the rung.
+- Sequence seq1642 ended rc 0; nothing of this task runs or waits on the blx04 broker.
+- Ledger 8595 left open on purpose (the staged build of main 87a83b29395d with the author's tree and kernel cache,
+  about 12 G under /home/smarton/fasth3/data/t1642, is what every author's-branch render on blx04 needs; three were
+  ordered on 12-09). Its undo and its end (2026-12-16 07:25 EST at the latest) are in the entry.
 
 ## Open: two jobs with the author's tree, staged as one detached sequence (launched 08:27 EST)
 - `ttp detach seq1642 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1642/seq1642.sh` (run 6259):
