@@ -34,7 +34,7 @@ void bind_interleaved_to_sharded_partial(nb::module_& mod) {
 
         Example:
 
-            >>> sharded_tensor = ttnn.interleaved_to_sharded_partial(tensor, ttnn.CoreGrid(3,3), [32, 32], 2, 2, ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.ShardOrientation.ROW_MAJOR)
+            >>> sharded_tensor = ttnn.interleaved_to_sharded_partial(tensor, ttnn.CoreCoord(3, 3), [32, 32], 2, 1, ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.ShardOrientation.ROW_MAJOR)
 
         )doc";
 
