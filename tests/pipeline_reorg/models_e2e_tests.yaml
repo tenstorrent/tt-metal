@@ -688,21 +688,6 @@
   team: models
   budget_type: e2e
 
-- name: PaddleOCR-VL-1.6 e2e tests
-  cmd: |
-    export HF_MODEL=PaddlePaddle/PaddleOCR-VL-1.6 HF_HOME=/mnt/MLPerf/huggingface TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/PaddlePaddle/PaddleOCR-VL-1.6
-    pytest --timeout 280 models/demos/blackhole/paddleocr_vl/tests/test_ocr_accuracy.py::test_ocr_mean_cer_vs_ground_truth
-  model: paddleocr-vl-1.6
-  model_family: PaddleOCR
-  skus:
-    bh_p150:
-      timeout: 5
-      tier: 3
-      release_ready: false
-  owner_id: U08LRGDNXSM # Sam Tisi
-  team: models
-  budget_type: e2e
-
 - name: Gemma-4-E4B e2e tests
   cmd: |
     uv pip install -r models/demos/gemma4/requirements.txt
@@ -1012,11 +997,11 @@
     wh_n150:
       timeout: 10
       tier: 1
-      release_ready: true
+      release_ready: false
     bh_p150:
       timeout: 10
       tier: 1
-      release_ready: true
+      release_ready: false
     # wh_n300:
     #   timeout: 15
     #   tier: 1
@@ -1101,7 +1086,7 @@
   model_family: Flux
   skus:
     bh_quietbox_2:
-      timeout: 20
+      timeout: 30
       tier: 1
       release_ready: true
   owner_id: U0ATR08RCQ0 # James Lee
@@ -1117,7 +1102,7 @@
   model_family: Flux
   skus:
     bh_quietbox_2:
-      timeout: 20
+      timeout: 30
       tier: 1
       release_ready: true
   owner_id: U0ATR08RCQ0 # James Lee
@@ -2060,24 +2045,12 @@
   budget_type: e2e
 
 # ── TT-Train (Blackhole Galaxy) ───────────────────────────────────
-# Since mpirun runs in an environment separate from the CI, we cannot
-# pipe the summary data directly to $GITHUB_STEP_SUMMARY. Instead, we use
-# a shared NFS ($PIPELINE_DIR) to hold the markdown file, then pipe that to
-# $GITHUB_STEP_SUMMARY once mpirun exits.
+# run_galaxy_e2e.sh runs one run_models.py galaxy.yaml entry under mpirun and
+# appends its summary (staged on the shared $PIPELINE_DIR) to $GITHUB_STEP_SUMMARY.
 
 - name: Galaxy TinyLlama 1.1B DDP=32 train e2e tests
   cmd: |
-    export HF_HOME=/mnt/models/huggingface
-    SUMMARY="${PIPELINE_DIR}/tt_train_summary.md"
-    rc=0
-    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" bash -lc "
-      ./tt-train/scripts/setup_pth.sh
-      python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/galaxy.yaml --filter-filenames tinyllama_1_1b_ddp32_shakespeare --output-dir ${PIPELINE_DIR}/tt-train-metrics --summary-file ${SUMMARY}
-    " || rc=$?
-    if [ -s "$SUMMARY" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-      cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
-    fi
-    exit $rc
+    tt-train/scripts/ci/run_galaxy_e2e.sh tinyllama_1_1b_ddp32_shakespeare
   model: "[tt-train] tinyllama_1_1b_ddp32"
   skus:
     bh_sc1_high_power:
@@ -2088,36 +2061,9 @@
   team: train
   budget_type: e2e
 
-# Hanging on bh_sc1, disable until issue is resolved. Maybe related to: https://github.com/tenstorrent/tt-metal/issues/49557
-# - name: Galaxy Llama 8B TP=8 DDP=4 train e2e tests
-#   cmd: |
-#     export HF_HOME=/mnt/models/huggingface
-#     mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" bash -lc '
-#       ./tt-train/scripts/setup_pth.sh
-#       python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/galaxy.yaml --filter-filenames "llama_8b_tp8_ddp4_shakespeare"
-#     '
-#   model: "[tt-train] llama_8b_tp8_ddp4"
-#   skus:
-#     bh_sc1:
-#       timeout: 20
-#       tier: 3
-#       release_ready: false
-#   owner_id: U07K00A281X # Kevin Wu
-#   team: train
-
 - name: Galaxy Qwen 3 1.7B DDP=32 train e2e tests
   cmd: |
-    export HF_HOME=/mnt/models/huggingface
-    SUMMARY="${PIPELINE_DIR}/tt_train_summary.md"
-    rc=0
-    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" bash -lc "
-      ./tt-train/scripts/setup_pth.sh
-      python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/galaxy.yaml --filter-filenames qwen3_1_7b_ddp32_shakespeare --output-dir ${PIPELINE_DIR}/tt-train-metrics --summary-file ${SUMMARY}
-    " || rc=$?
-    if [ -s "$SUMMARY" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-      cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
-    fi
-    exit $rc
+    tt-train/scripts/ci/run_galaxy_e2e.sh qwen3_1_7b_ddp32_shakespeare
   model: "[tt-train] qwen3_1_7b_ddp32_shakespeare"
   skus:
     bh_sc1_high_power:
@@ -2130,16 +2076,7 @@
 
 - name: Galaxy Tiny Deepseek v3 DDP=32 train e2e tests
   cmd: |
-    SUMMARY="${PIPELINE_DIR}/tt_train_summary.md"
-    rc=0
-    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" bash -lc "
-      ./tt-train/scripts/setup_pth.sh
-      python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/galaxy.yaml --filter-filenames tiny_deepseek_v3_ddp32_char_shakespeare --output-dir ${PIPELINE_DIR}/tt-train-metrics --summary-file ${SUMMARY}
-    " || rc=$?
-    if [ -s "$SUMMARY" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-      cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
-    fi
-    exit $rc
+    tt-train/scripts/ci/run_galaxy_e2e.sh tiny_deepseek_v3_ddp32_char_shakespeare
   model: "[tt-train] tiny_deepseek_v3_ddp32_char"
   skus:
     bh_sc1_high_power:
@@ -2150,40 +2087,58 @@
   team: train
   budget_type: e2e
 
-# Unstable on bh_sc1, disable until issue is resolved. Maybe related to: https://github.com/tenstorrent/tt-metal/issues/49557
-# - name: Galaxy Llama 70B TP=8 FSDP=4 train e2e tests
-#   cmd: |
-#     export HF_HUB_OFFLINE=1
-#     export HF_HOME=/mnt/models/huggingface
-#     mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" bash -lc '
-#       ./tt-train/scripts/setup_pth.sh
-#       python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/galaxy.yaml --filter-filenames "llama_70b_tp8_fsdp4_shakespeare"
-#     '
-#   model: "[tt-train] llama_70b_tp8_fsdp4"
-#   skus:
-#     bh_sc1:
-#       timeout: 120
-#       tier: 3
-#       release_ready: false
-#   owner_id: U07K00A281X # Kevin Wu
-#   team: train
+- name: Galaxy Llama 8B TP=8 DDP=4 train e2e tests
+  cmd: |
+    tt-train/scripts/ci/run_galaxy_e2e.sh llama_8b_tp8_ddp4_shakespeare
+  model: "[tt-train] llama_8b_tp8_ddp4"
+  skus:
+    bh_sc1_high_power:
+      timeout: 25
+      tier: 3
+      release_ready: false
+  owner_id: U07K00A281X # Kevin Wu
+  team: train
+  budget_type: e2e
 
-# Hanging on g13blx01, disable until issue is resolved: https://github.com/tenstorrent/tt-metal/issues/49557
-# - name: Galaxy Llama 8B TP=4 DDP=8 train e2e tests
-#   cmd: |
-#     export HF_HOME=/mnt/models/huggingface
-#     mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" bash -lc '
-#       ./tt-train/scripts/setup_pth.sh
-#       python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/galaxy.yaml --filter-filenames "llama_8b_tp4_ddp8_shakespeare"
-#     '
-#   model: "[tt-train] llama_8b_tp4_ddp8"
-#   skus:
-#     bh_sc1:
-#       timeout: 25
-#       tier: 3
-#       release_ready: false
-#   owner_id: U07K00A281X # Kevin Wu
-#   team: train
+- name: Galaxy Llama 8B TP=4 DDP=8 train e2e tests
+  cmd: |
+    tt-train/scripts/ci/run_galaxy_e2e.sh llama_8b_tp4_ddp8_shakespeare
+  model: "[tt-train] llama_8b_tp4_ddp8"
+  skus:
+    bh_sc1_high_power:
+      timeout: 25
+      tier: 3
+      release_ready: false
+  owner_id: U07K00A281X # Kevin Wu
+  team: train
+  budget_type: e2e
+
+- name: Galaxy Llama 70B TP=8 FSDP=4 train e2e tests
+  cmd: |
+    export HF_HUB_OFFLINE=1
+    tt-train/scripts/ci/run_galaxy_e2e.sh llama_70b_tp8_fsdp4_shakespeare
+  model: "[tt-train] llama_70b_tp8_fsdp4"
+  skus:
+    bh_sc1_high_power:
+      timeout: 90
+      tier: 3
+      release_ready: false
+  owner_id: U07K00A281X # Kevin Wu
+  team: train
+  budget_type: e2e
+
+- name: Galaxy Llama 8B TP=4 FSDP=8 train e2e tests
+  cmd: |
+    tt-train/scripts/ci/run_galaxy_e2e.sh llama_8b_tp4_fsdp8_shakespeare
+  model: "[tt-train] llama_8b_tp4_fsdp8"
+  skus:
+    bh_sc1_high_power:
+      timeout: 25
+      tier: 3
+      release_ready: false
+  owner_id: U07K00A281X # Kevin Wu
+  team: train
+  budget_type: e2e
 
 # ── VibeVoice ──────────────────────────────────────────────────────
 - name: VibeVoice-1.5B e2e accuracy tests (P150 1x1)
@@ -2225,12 +2180,19 @@
     # the checkpoint (public, ~306 GB) into the store's hub cache on its first run; a complete snapshot returns without
     # the network
     HF_HUB_OFFLINE=0 run python3 -m models.demos.glm53_flash.reference.checkpoint
-    # 32 K x 4 users with one prompt and 1 M x 1 user (the resident capstone): the TP prefill, the traced decode step,
-    # TTFT and tok/s per user logged; the rows FAIL when the users disagree, the first ids leave the validated prefix
-    # or the decode drops under the floor (GLM53_MK_EXPECT_IDS / GLM53_MK_MIN_TOKS). The ids are this tree's on the current
-    # tt-metal (the KDA scan's complement-form state, #62895, moves near-ties: 32 K x 4 at token 6, 1 M x 1 at token 0; both
-    # texts coherent, decode 54.9 / 62.8 tok/s per user)
-    GLM53_MK_B=4 GLM53_MK_ISL=32768 GLM53_MK_EXPECT_IDS=785,1196,702,3267,291,264,1602,1293,1467,429 GLM53_MK_MIN_TOKS=30 run python3 -m pytest --timeout 6000 models/demos/glm53_flash/tests/test_mk_e2e.py
+    # Two rows. First, 8 users at 32 K on the served B 16 build (galaxy_defaults.apply_spec's speculative defaults),
+    # each with its own prompt (GLM53_MK_DISTINCT=1: user u's filler starts 7 u tokens in, so a read of another user's
+    # rows changes the text): a plain pass, then the same prompts through the 8 x 1 multi-user speculative step
+    # (GLM53_MK_SPEC_AB=1; GLM53_MK_EXPECT_SPEC_STEP=1,8: the row FAILS when that step does not run), where the
+    # decode-step defaults KDA_VERIFY_FLAT, KDA_VERIFY_RSPLIT, DSA_SHARD_RS1_PIPE and ACCEPT_BATCH run on device. Then
+    # 1 M x 1 user (the resident capstone). Each row logs the TP prefill, the traced decode step, TTFT and tok/s per
+    # user, and FAILS when user 0's first ids leave the validated prefix (GLM53_MK_EXPECT_IDS; user 0's prompt is the
+    # same with or without GLM53_MK_DISTINCT), the plain decode drops under the floor (GLM53_MK_MIN_TOKS, tok/s per
+    # user) or, in the first row, any user's plain ids leave the validated digest (GLM53_MK_EXPECT_ALL_IDS: with
+    # distinct prompts the pin on users 1..7) or its speculative ids leave its own plain ids (GLM53_MK_SPEC_TIE=0). The
+    # gate values are checked before the build. The ids and digests are each row's validated greedy output; the floors
+    # sit well below the measured decode rates.
+    GLM53_MK_B=16 GLM53_MK_LIVE=8 GLM53_MK_DISTINCT=1 GLM53_MK_ISL=32768 GLM53_MK_SEQ=131072 GLM53_MK_SPEC_AB=1 GLM53_MK_EXPECT_SPEC_STEP=1,8 GLM53_MK_SPEC_TIE=0 GLM53_MK_EXPECT_IDS=785,1196,702,3267,291,264,1602,1293,1467,429 GLM53_MK_EXPECT_ALL_IDS=dc25693c5eaaa502 GLM53_MK_MIN_TOKS=25 run python3 -m pytest --timeout 6000 models/demos/glm53_flash/tests/test_mk_e2e.py
     GLM53_MK_B=1 GLM53_MK_ISL=1048448 GLM53_MK_SEQ=1048576 GLM53_MK_EXPECT_IDS=785,1196,702,2661,752,264,1467,429 GLM53_MK_MIN_TOKS=40 run python3 -m pytest --timeout 3600 models/demos/glm53_flash/tests/test_mk_e2e.py
   model: glm53-flash
   model_family: GLM

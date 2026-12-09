@@ -57,6 +57,9 @@ _TYPECAST_PERF_CASES = [
 # The plain-loop 8/16-bit-output typecasts, one row per calculate_typecast_* input, at dest_acc=Yes:
 # ttnn.typecast forces a 32-bit Dest for 32-bit and UInt8 endpoints (preserve_fp32_precision).
 _TYPECAST_PLAIN_LOOP_PERF_CASES = [
+    # Float32 -> Float16_b: the production setting is dest_acc=Yes (a Float32 input
+    # forces a 32-bit Dest in ttnn.typecast), so it is measured there, not at No. A plain loop, no SFPLOADMACRO.
+    (DataFormat.Float32, DataFormat.Float16_b, DestAccumulation.Yes),
     (DataFormat.Float32, DataFormat.UInt8, DestAccumulation.Yes),
     (DataFormat.Int32, DataFormat.UInt8, DestAccumulation.Yes),
     (DataFormat.UInt32, DataFormat.UInt8, DestAccumulation.Yes),
@@ -85,7 +88,9 @@ _TYPECAST_PLAIN_LOOP_PERF_CASES = [
         8,
     ],  # SFPU iteration count; the typecast dispatch hardcodes 8 ITERATIONS internally
     input_dimensions=[
-        [128, 64],  # tile_cnt: 8
+        # tile_cnt: 8 (WH/BH) and 4 (a 32-bit Dest holds 4 tiles per section, as on Quasar)
+        [128, 64],
+        [64, 64],
     ],
 )
 def test_perf_eltwise_unary_typecast(

@@ -38,7 +38,6 @@ from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
     DEST_SYNC,
-    INPUT_TILE_CNT,
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATH_OP,
@@ -68,9 +67,16 @@ _BINARY_BROADCAST_EXPLICIT_FORMATS = [
     InputOutputFormat(DataFormat.Int8, DataFormat.Int32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
 ]
+# Mixed 16-bit/32-bit pairs that WH/BH sweeps; the Quasar packer writes a 32-bit
+# output from a 32-bit Dest.
+_BINARY_BROADCAST_MIXED_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+]
 BINARY_BROADCAST_FORMATS = (
     input_output_formats(_BINARY_BROADCAST_BASE_FORMATS)
     + _BINARY_BROADCAST_EXPLICIT_FORMATS
+    + _BINARY_BROADCAST_MIXED_FORMATS
     + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
 )
 BINARY_BROADCAST_PERF_FORMATS = (
@@ -79,6 +85,7 @@ BINARY_BROADCAST_PERF_FORMATS = (
         same=True,
     )
     + _BINARY_BROADCAST_EXPLICIT_FORMATS
+    + _BINARY_BROADCAST_MIXED_FORMATS
     + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
 )
 
@@ -258,11 +265,13 @@ def test_eltwise_binary_broadcast_quasar(
                 tile_dimensions=tile_dimensions,
             ),
             TILE_COUNT(tile_cnt_A),
-            INPUT_TILE_CNT(tile_cnt_A),
             OUTPUT_TILE_CNT(tile_cnt_res),
             NUM_BLOCKS(num_blocks),
+            # The unsuffixed value is output-based, as on WH/BH; the kernel reads the
+            # input_/output_ pair.
             NUM_TILES_IN_BLOCK(
-                input_tiles_in_block,
+                output_tiles_in_block,
+                input_num_tiles_in_block=input_tiles_in_block,
                 output_num_tiles_in_block=output_tiles_in_block,
             ),
             NUM_FACES(num_faces),

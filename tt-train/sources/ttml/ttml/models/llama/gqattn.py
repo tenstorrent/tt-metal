@@ -10,8 +10,11 @@ from typing import Callable, Optional
 
 import ttnn
 import ttml
+from ttml._mesh import context_parallel_axis
 from ttml.common.utils import scaled_dot_product_attention_auto
 from ttml.modules import AbstractModuleBase, LinearLayer, ColumnParallelLinear, RowParallelLinear, RunMode
+
+from ttml.parallel import TPStrategy
 
 
 class GroupedQueryAttention(AbstractModuleBase):
@@ -19,12 +22,14 @@ class GroupedQueryAttention(AbstractModuleBase):
 
     Under tensor parallelism the fused QKV projection uses ``ColumnParallelLinear``
     (output features sharded) with ``gather_output=False``, and the output projection
-    uses ``RowParallelLinear`` with ``input_is_parallel=True``. This avoids redundant
-    communication between the two matmuls.
+    uses ``RowParallelLinear``, which takes the heads sharded as they are. This avoids
+    redundant communication between the two matmuls.
 
     ``use_composite_sdpa`` selects ``scaled_dot_product_attention_composite`` for the
     forward without a KV cache; it also accepts non-broadcast masks such as ``(B, 1, S, S)``.
     The KV-cache forward picks the fused SDPA for a ``[1, 1, S, S]`` mask and the composite otherwise.
+    When the parallelism context has CP at construction, the forward without a KV cache runs ``ring_attention_sdpa``
+    over the context-parallel axis, as the RoPE tables built then hold the CP positions.
     """
 
     def __init__(
@@ -35,7 +40,7 @@ class GroupedQueryAttention(AbstractModuleBase):
         dropout: float,
         rope_params: ttml.ops.rope.RotaryEmbeddingParams,
         bias_linears: bool = False,
-        use_tp: bool = False,
+        tp_strategy: TPStrategy = TPStrategy.NONE,
         out_proj_init: Optional[Callable] = None,
         use_composite_sdpa: bool = False,
     ) -> None:
@@ -47,14 +52,20 @@ class GroupedQueryAttention(AbstractModuleBase):
                 f"Provided embedding_size={embedding_size}, num_heads={num_heads}"
             )
 
+        use_tp = tp_strategy.tensor_parallel
+        sequence_parallel = tp_strategy.sequence_parallel
+
         self.embedding_size = embedding_size
         self.dropout_prob = dropout
         self.rope_params = rope_params
-        self.sdpa_op = (
-            ttml.ops.attention.scaled_dot_product_attention_composite
-            if use_composite_sdpa
-            else ttml.ops.attention.scaled_dot_product_attention
-        )
+        if context_parallel_axis() is not None:
+            if use_composite_sdpa:
+                raise ValueError("use_composite_sdpa is not supported under context parallelism")
+            self.sdpa_op = ttml.ops.distributed.ring_attention_sdpa
+        elif use_composite_sdpa:
+            self.sdpa_op = ttml.ops.attention.scaled_dot_product_attention_composite
+        else:
+            self.sdpa_op = ttml.ops.attention.scaled_dot_product_attention
 
         head_dim = embedding_size // num_heads
         # Fused Q+K+V: on one device the rows are [Q | K | V]. Under TP, device d takes a contiguous
@@ -86,6 +97,7 @@ class GroupedQueryAttention(AbstractModuleBase):
                 has_bias=bias_linears,
                 bias_init=ttml.init.zeros(),
                 gather_output=False,
+                sequence_parallel=sequence_parallel,
                 axis_name="tp",
                 # Global segment sizes of the fused [Q | K | V] weight, so checkpoints can reshard it across TP sizes.
                 fused_segments=(num_heads * head_dim, num_groups * head_dim, num_groups * head_dim),
@@ -96,7 +108,7 @@ class GroupedQueryAttention(AbstractModuleBase):
                 has_bias=bias_linears,
                 weight_init=out_proj_init,
                 bias_init=ttml.init.zeros(),
-                input_is_parallel=True,
+                sequence_parallel=sequence_parallel,
                 axis_name="tp",
             )
         else:
@@ -134,7 +146,6 @@ class GroupedQueryAttention(AbstractModuleBase):
 
         out = self.out_linear(attention)
 
-        # Apply dropout if in training mode (using RunMode from AbstractModuleBase)
         if self.get_run_mode() == RunMode.TRAIN and self.dropout_prob > 0.0:
             out = ttml.ops.dropout.dropout(out, self.dropout_prob)
 
@@ -182,7 +193,6 @@ class GroupedQueryAttention(AbstractModuleBase):
 
         out = self.out_linear(attention)
 
-        # Apply dropout if in training mode (using RunMode from AbstractModuleBase)
         if self.get_run_mode() == RunMode.TRAIN and self.dropout_prob > 0.0:
             out = ttml.ops.dropout.dropout(out, self.dropout_prob)
 
