@@ -54,4 +54,13 @@ enum class VecRegion : std::uint32_t
     TopFaces              ///< faces 0 and 1: tile rows 0..15, every column (LLK 1.0's VectorMode::R)
 };
 
+/// The accuracy a function's result is computed to (ext.vec_accuracy_modifier). It picks an arithmetic, not a form:
+/// the function keeps its algorithm, only how many bits its steps carry changes.
+enum class VecAccuracy : std::uint32_t
+{
+    DestFormat, ///< as accurate as the Dest format holds: the bf16 arithmetic in a 16-bit Dest, the fp32 one in a 32-bit Dest
+    Bf16        ///< the 16-bit Dest's arithmetic (exp_21f, one Newton step) in a 32-bit Dest, the fp32 result stored
+                ///< unrounded: bf16-accurate, faster. exp and silu, Exact form, on a Float32 Dest only
+};
+
 } // namespace llk

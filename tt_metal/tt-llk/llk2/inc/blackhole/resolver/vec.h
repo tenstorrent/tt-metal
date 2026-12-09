@@ -9,10 +9,10 @@
 //
 //   accepts   acc in Dest, in BF16 or, with a 32-bit Dest, FP32 (dest_format_for), in 32x32 tiles; a function, in a
 //             form and on a region it has (vec_has_form, vec_has_region), with the input clamping that form has and
-//             a scale only for exp; driven from math or pack
+//             a scale only for exp; Bf16 accuracy only for exp and silu, Exact, on a 32-bit Dest; driven from math or pack
 //   options   the SFPU reads and writes Dest in the Dest format; the result is acc itself
 //   work      the tile grid and the tile geometry
-//   plan      the function, its form and region, the scale, the Dest mode
+//   plan      the function, its form and region, the scale, the accuracy, the Dest mode
 //
 // A vec_ call has one tensor; the Resolver's second operand is the same tensor and is not read. The calls share this
 // one OpApi, so what they hand it is a vec_call (resolver/modifiers.h) in place of a modifier struct.
@@ -82,6 +82,20 @@ constexpr bool vec_has_clamping(VecFunction f, VecForm form, bool clamp_input)
     return clamp_input != (f == VecFunction::Exp && form == VecForm::Fast);
 }
 
+/// Whether function f in the form and on the region takes the accuracy asked for on a Dest of the format
+/// (ext.vec_accuracy_modifier). DestFormat: every function. Bf16: the 16-bit Dest's body run on a 32-bit Dest, which
+/// exp (the replayed exp_21f) and silu (exp_21f and one Newton step) have in their exact form, on the regions their
+/// per-face body walks (not exp's half-face body).
+constexpr bool vec_has_accuracy(VecFunction f, VecForm form, VecRegion region, VecAccuracy accuracy, DataFormat dest_format)
+{
+    if (accuracy == VecAccuracy::DestFormat)
+    {
+        return true;
+    }
+    return (f == VecFunction::Exp || f == VecFunction::Silu) && form == VecForm::Exact && region != VecRegion::LeftFacesEvenColumns &&
+           is_32bit_format(dest_format);
+}
+
 /// accepts: see the file comment.
 constexpr Accepts vec_accepts(const Spec& acc, const Spec&, const vec_call& call, const KernelSettings& settings)
 {
@@ -90,7 +104,8 @@ constexpr Accepts vec_accepts(const Spec& acc, const Spec&, const vec_call& call
     const bool tiles          = has_default_tiles(acc.shape);
     const bool formats        = acc.format == dest_format_for(settings); // the other Dest formats of the mode: not ported
     const bool form           = vec_has_form(call.function, mods.form) && vec_has_region(call.function, mods.form, mods.region) &&
-                      vec_has_clamping(call.function, mods.form, mods.clamp_input);
+                      vec_has_clamping(call.function, mods.form, mods.clamp_input) &&
+                      vec_has_accuracy(call.function, mods.form, mods.region, mods.accuracy, acc.format);
     const bool scale     = mods.input_scale == vec_fp32_one || call.function == VecFunction::Exp;
     const bool modifiers = form && scale && (mods.thread == Thread::Math || mods.thread == Thread::Pack);
     // A run-time size (resolver/work_counts.h): tile rows, or the tile columns of one tile row (the tiles follow each other).
@@ -127,6 +142,7 @@ constexpr Plan vec_plan(const Spec&, const Spec&, const vec_call& call, const Op
         .vec_form        = call.mods.form,
         .vec_region      = call.mods.region,
         .scale           = call.mods.input_scale,
+        .vec_accuracy    = call.mods.accuracy,
     };
     return {.in0 = {}, .in1 = {}, .walk = {}, .math = math, .pack = {}, .work = work};
 }

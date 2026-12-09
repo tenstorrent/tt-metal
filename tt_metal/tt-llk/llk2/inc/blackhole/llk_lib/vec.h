@@ -104,6 +104,7 @@
 #include "llk_lib/vec/softplus.h"
 #include "llk_lib/vec/square.h"
 #include "llk_lib/vec/tanh.h"
+#include "llk_lib/vec/bf16_accuracy.h" // VecAccuracy::Bf16 of exp and silu
 
 namespace llk::llk_lib
 {
@@ -120,6 +121,7 @@ struct vec_params
     VecFunction function;     ///< which function
     VecForm form;             ///< which of its algorithms
     VecRegion region;         ///< the datums of each tile it rewrites
+    VecAccuracy accuracy;     ///< Bf16: the 16-bit Dest's body on a 32-bit Dest (llk_lib/vec/bf16_accuracy.h)
     std::uint32_t scale;      ///< exp's input scale, an FP32 bit pattern
     bool dest_fp32;           ///< 32-bit Dest mode
     std::uint32_t tiles;      ///< tiles of the tensor, row-major in Dest
@@ -134,6 +136,7 @@ constexpr vec_params vec_params_from(const Plan& plan)
         .function   = plan.math.vec,
         .form       = plan.math.vec_form,
         .region     = plan.math.vec_region,
+        .accuracy   = plan.math.vec_accuracy,
         .scale      = plan.math.scale,
         .dest_fp32  = plan.math.dest_fp32,
         .tiles      = plan.work.tile_rows * plan.work.tile_cols,
@@ -197,7 +200,11 @@ inline __attribute__((always_inline, flatten)) void vec_function_init()
 #ifdef LLK2_SFPU_THREAD
     constexpr bool fast = P.form == VecForm::Fast;
     constexpr bool fp32 = P.dest_fp32;
-    if constexpr (P.function == VecFunction::Silu)
+    if constexpr (P.accuracy == VecAccuracy::Bf16)
+    {
+        vec_bf16_accuracy_init<P.function>();
+    }
+    else if constexpr (P.function == VecFunction::Silu)
     {
         vec_silu_init<fast, fp32>();
     }
@@ -313,7 +320,12 @@ inline __attribute__((always_inline)) void vec_function_face([[maybe_unused]] Sc
     constexpr bool fast = P.form == VecForm::Fast;
     constexpr bool fp32 = P.dest_fp32;
     constexpr int n     = vec_iterations_per_face; // the SFPI functions take their iteration count as int
-    if constexpr (P.function == VecFunction::Silu)
+    if constexpr (P.accuracy == VecAccuracy::Bf16)
+    {
+        static_assert(P.dest_fp32 && !fast, "Bf16 accuracy: the exact form on a 32-bit Dest");
+        vec_bf16_accuracy_face<P.function, P.scale != vec_fp32_one, n>(vec_bf16_of(P.scale));
+    }
+    else if constexpr (P.function == VecFunction::Silu)
     {
         vec_silu_iterations<fast, fp32, n>();
     }
