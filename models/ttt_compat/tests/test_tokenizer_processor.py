@@ -4,6 +4,7 @@
 
 import json
 
+import pytest
 import transformers
 
 from models.ttt_compat.tt.tokenizer_utils import load_processor
@@ -53,3 +54,18 @@ def test_processor_class_in_tokenizer_config_gets_a_processor(tmp_path, monkeypa
 
     assert load_processor(str(tmp_path), tokenizer) is processor
     assert loaded_paths == [str(tmp_path)]
+
+
+@pytest.mark.parametrize("config", [None, [], {"auto_map": 1}])
+def test_malformed_tokenizer_metadata_uses_processor_fallback(tmp_path, monkeypatch, config):
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(config), encoding="utf-8")
+    calls = []
+
+    def fail(path, **kwargs):
+        calls.append(path)
+        raise ValueError("Malformed processor metadata")
+
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", fail)
+
+    assert load_processor(str(tmp_path), object()) is None
+    assert calls == [str(tmp_path)]

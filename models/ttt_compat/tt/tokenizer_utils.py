@@ -21,7 +21,12 @@ def has_processor_config(tokenizer_path):
             tokenizer_config = json.load(tokenizer_config_file)
     except (OSError, ValueError):
         return True
-    return bool(tokenizer_config.get("processor_class") or "AutoProcessor" in (tokenizer_config.get("auto_map") or {}))
+    if not isinstance(tokenizer_config, dict):
+        return True
+    auto_map = tokenizer_config.get("auto_map")
+    if auto_map is not None and not isinstance(auto_map, dict):
+        return True
+    return bool(tokenizer_config.get("processor_class") or "AutoProcessor" in (auto_map or {}))
 
 
 def load_processor(tokenizer_path, tokenizer):
