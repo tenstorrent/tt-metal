@@ -7,6 +7,7 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include "impl/buffers/buffer_impl.hpp"
 #include <algorithm>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stack>
@@ -284,12 +285,12 @@ private:
     std::vector<uint32_t> curr_full_pages_curr_addresses;
 
     bool were_full_pages_written_in_last_write_transaction() const {
-        const int32_t page_size = this->address - this->curr_full_pages_start_address;
+        const uint32_t page_size = this->address - this->curr_full_pages_start_address;
         return page_size == this->buffer.aligned_page_size();
     }
 
     bool will_full_pages_be_written_in_next_write_transaction() const {
-        const int32_t page_size = this->address + this->page_size_to_write - this->curr_full_pages_start_address;
+        const uint32_t page_size = this->address + this->page_size_to_write - this->curr_full_pages_start_address;
         return page_size == (this->num_partial_pages_in_single_full_page * this->page_size_to_write);
     }
 
@@ -1177,11 +1178,14 @@ bool write_to_device_buffer(
     // Determine whether pinned direct read is feasible, and derive src noc params
     const bool is_unpadded = (buffer.page_size() == buffer.aligned_page_size());
     const bool has_pinned_inputs = (src != nullptr && pinned_memory != nullptr);
+    // The pinned interleaved path sends the whole buffer in one write_paged command, whose byte length the dispatcher
+    // computes in 32 bits.
+    const bool fits_in_one_paged_write = buffer.size() <= std::numeric_limits<uint32_t>::max();
     uint32_t pinned_src_noc_xy = 0;
     uint64_t pinned_src_addr = 0;
     bool use_pinned_transfer = false;
     bool remote_chip = false;
-    if (has_pinned_inputs && is_unpadded && !is_sharded(buffer.buffer_layout())) {
+    if (has_pinned_inputs && is_unpadded && fits_in_one_paged_write && !is_sharded(buffer.buffer_layout())) {
         auto device_id = buffer.device()->id();
         auto noc_addr_pair_opt = pinned_memory->get_noc_addr(device_id);
         if (noc_addr_pair_opt.has_value()) {
