@@ -197,6 +197,7 @@ set(HW_JIT_API_HEADERS
     inc/api/compute/mul_int_sfpu.h
     inc/api/compute/nextafter.h
     inc/api/compute/pack.h
+    inc/api/compute/llk2_kernel_args.h
     inc/api/compute/pack_untilize.h
     inc/api/compute/quantization.h
     inc/api/compute/reconfig_data_format.h

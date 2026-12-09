@@ -15,4 +15,6 @@
 
 #include "tensix_types.h" // DataFormat
 
+#ifndef LLK2_CB_FORMAT
 #define LLK2_CB_FORMAT(name) static_cast<DataFormat>(get_named_compile_time_arg_val(name "_format"))
+#endif

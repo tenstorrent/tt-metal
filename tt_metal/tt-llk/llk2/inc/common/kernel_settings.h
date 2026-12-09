@@ -17,12 +17,23 @@
 
 #include "tensix_types.h" // DataFormat
 
+// tt-metal passes the ComputeConfig's values as LLK2_JIT_DEST_FP32 / LLK2_JIT_MATH_FIDELITY to every compute kernel
+// (llk-regen unit.U01_core: ComputeKernel::process_defines). They are the defaults here, and a kernel that sets its
+// own must agree with them (checked below): the Dest mode and fidelity tt-metal configured are the ones the kernel runs.
 #ifndef LLK2_DEST_FP32
+#ifdef LLK2_JIT_DEST_FP32
+#define LLK2_DEST_FP32 LLK2_JIT_DEST_FP32
+#else
 #define LLK2_DEST_FP32 0
+#endif
 #endif
 
 #ifndef LLK2_MATH_FIDELITY
+#ifdef LLK2_JIT_MATH_FIDELITY
+#define LLK2_MATH_FIDELITY LLK2_JIT_MATH_FIDELITY
+#else
 #define LLK2_MATH_FIDELITY 0
+#endif
 #endif
 
 #ifndef LLK2_DEST_SECTIONS
@@ -45,6 +56,12 @@ inline constexpr std::uint32_t math_fidelity_lofi = 0;
 
 /// The kernel's settings, from LLK2_DEST_FP32 and LLK2_MATH_FIDELITY.
 inline constexpr KernelSettings kernel_settings {LLK2_DEST_FP32 != 0, LLK2_MATH_FIDELITY};
+#ifdef LLK2_JIT_DEST_FP32
+static_assert((LLK2_DEST_FP32 != 0) == (LLK2_JIT_DEST_FP32 != 0), "LLK2_DEST_FP32 disagrees with the ComputeConfig's fp32_dest_acc_en");
+#endif
+#ifdef LLK2_JIT_MATH_FIDELITY
+static_assert(LLK2_MATH_FIDELITY == LLK2_JIT_MATH_FIDELITY, "LLK2_MATH_FIDELITY disagrees with the ComputeConfig's math_fidelity");
+#endif
 static_assert(
     kernel_settings.math_fidelity == math_fidelity_lofi || (kernel_settings.math_fidelity >= 2 && kernel_settings.math_fidelity <= 4),
     "LLK2_MATH_FIDELITY is 0 (LoFi), 2, 3 or 4 (HiFi2, HiFi3, HiFi4)");

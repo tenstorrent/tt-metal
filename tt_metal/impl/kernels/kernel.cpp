@@ -284,6 +284,11 @@ void ComputeKernel::process_defines(
     }
     // pass default noc mode as compute does not need it, just for compile to pass
     callback("NOC_MODE", std::to_string(NOC_MODE::DM_DEDICATED_NOC));
+    // LLK 2.0 (tt-llk/llk2/inc/common/kernel_settings.h): the kernel's Dest mode and math fidelity, from this
+    // ComputeConfig, on all three TRISCs. kernel_settings.h takes them when the kernel sets no LLK2_DEST_FP32 /
+    // LLK2_MATH_FIDELITY of its own, and checks one it does set against them. LLK 1.0 kernels never read them.
+    callback("LLK2_JIT_DEST_FP32", this->config_.fp32_dest_acc_en ? "1" : "0");
+    callback("LLK2_JIT_MATH_FIDELITY", std::to_string(static_cast<std::uint32_t>(this->config_.math_fidelity)));
 }
 
 bool ComputeKernel::get_sfpu_replay_optimization_disabled() const {
