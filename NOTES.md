@@ -1,0 +1,22 @@
+# Task 1669: Flash factored weights, six seeds of to_qkv only
+
+State (run 6375, 2026-12-09 EST):
+- COST of the line so far: $151.21 (tasks 1629, 1634, 1656).
+- Land branch: `ttp/t1669-flash-factored-weights-six-seeds-of-to-q-land`, worktree `/home/smarton/fasth3/data/t1669/land`,
+  head ee99b3368114 on origin/ltx-rt 29a433ebbce3: 3 of task 1656's 4 commits (no WIDE key), 346 added lines.
+- Drivers: `tt-project/t1669/` = task 1656's set with 1656 -> 1669 in names, labels and folders; PICTURE-RULE.txt and
+  ALLOW-rule.json are byte-equal copies (sha256 a2491448deff..., a64a45120a91...).
+- Task 1656's review (run 6373): pass. Finding 1: to_qkv on first + last, seed 43, frame 24 fur gap +0.09 against the
+  0.03 seed line in the three-seed table, so that cell is expected to miss again. Not moot: the text cell was never
+  measured, and ltx-rt has since changed the first + last cell itself (BALANCED pins, decoder HiFi4), so its renders
+  are new on this base.
+- Coordinator update 14:43 EST: text clips first (stage a1), one job per lock hold, never two back to back while
+  another FastH3 task waits; a miss ends as a proposal.
+
+Chain (project host, detached, one stage per launch):
+  BOX1669=yyz2-d30u08 ARM1669=qkv INPLACE1669=1 X1669=/home/smarton/fasth3/data/t1669/land SHA1669=<land head> \
+    ttp detach chain1669-<stage> --idle-ok "waits on the lane lock" -- tt-project/t1669/chain1669.sh <stage>
+  stages: a1 (text 44 42 43), e1 (first + last 44 42 43), a2 (text 46 47 48), e2 (first + last 46 47 48), then pic.
+  Records: /home/smarton/fasth3/data/t1669/chain/yyz2-d30u08/state, post/SEC-<stage>.txt, post/QUAL-*.txt.
+
+Next step: see the last lines of this file.

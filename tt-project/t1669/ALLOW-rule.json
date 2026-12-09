@@ -1,0 +1,174 @@
+{
+ "fl10": {
+  "first pass: PCC frames (steps1429)": {
+   "seed_max": 0.0351,
+   "mean_max": 0.0323
+  },
+  "1 FLICKER static_text (method)": {
+   "seed_max": 0.008,
+   "mean_max": 0.00367
+  },
+  "1 FLICKER static_leaves (method)": {
+   "seed_max": 0.007,
+   "mean_max": 0.00067
+  },
+  "2 PULSE still amp (pulse1432)": {
+   "seed_max": 0.0454,
+   "mean_max": 0.01393
+  },
+  "3 HELD FRAMES % (cadence)": {
+   "seed_max": 2.0,
+   "mean_max": 1.0
+  },
+  "4 FUR DETAIL frame 8 (perframe)": {
+   "seed_max": 0.11,
+   "mean_max": 0.05
+  },
+  "4 FUR DETAIL frame 24 (perframe)": {
+   "seed_max": 0.03,
+   "mean_max": 0.02
+  },
+  "4 FUR DETAIL frame 120 (perframe)": {
+   "seed_max": 0.17,
+   "mean_max": 0.09
+  },
+  "4 beside: hair scale (bands finest) f8": {
+   "seed_max": 0.02,
+   "mean_max": 0.0033
+  },
+  "4 beside: hair scale (bands finest) f24": {
+   "seed_max": 0.02,
+   "mean_max": 0.0033
+  },
+  "4 beside: hair scale (bands finest) f120": {
+   "seed_max": 0.02,
+   "mean_max": 0.0
+  },
+  "4 beside: edge scale (bands mid) f8": {
+   "seed_max": 0.01,
+   "mean_max": 0.0
+  },
+  "4 beside: edge scale (bands mid) f24": {
+   "seed_max": 0.02,
+   "mean_max": 0.0033
+  },
+  "4 beside: edge scale (bands mid) f120": {
+   "seed_max": 0.01,
+   "mean_max": 0.0
+  },
+  "5 THIN LINES eyes (crisp c, all)": {
+   "seed_max": 0.051,
+   "mean_max": 0.025
+  },
+  "5 beside: quill (crisp c, all)": {
+   "seed_max": 0.029,
+   "mean_max": 0.00667
+  },
+  "5 beside: head (crisp c, all)": {
+   "seed_max": 0.027,
+   "mean_max": 0.005
+  },
+  "6 LUMA mean Y frame 0 (dark)": {
+   "seed_max": 0.1,
+   "mean_max": 0.1
+  },
+  "6 LUMA mean Y frame 8 (dark)": {
+   "seed_max": 0.3,
+   "mean_max": 0.27
+  },
+  "6 LUMA mean Y frame 24 (dark)": {
+   "seed_max": 0.2,
+   "mean_max": 0.2
+  },
+  "6 LUMA mean Y frame 120 (dark)": {
+   "seed_max": 0.4,
+   "mean_max": 0.3
+  },
+  "7 LAST FRAME vs last picture dB": {
+   "seed_max": 0.27,
+   "mean_max": 0.2167
+  },
+  "7 frame 0 vs start picture dB": {
+   "seed_max": 0.09,
+   "mean_max": 0.0333
+  },
+  "BACKGROUND ratio_own (bgstab)": {
+   "seed_max": 0.1,
+   "mean_max": 0.1
+  },
+  "swim px a frame (own mask)": {
+   "seed_max": 0.005,
+   "mean_max": 0.004
+  },
+  "camera px a frame": {
+   "seed_max": 0.01,
+   "mean_max": 0.0033
+  },
+  "KD camera slide: max shift px (sway)": {
+   "seed_max": 0.0,
+   "mean_max": 0.0
+  },
+  "KD luma f8 vs start picture (dark)": {
+   "seed_max": 0.3,
+   "mean_max": 0.27
+  },
+  "KD luma f24 vs start picture (dark)": {
+   "seed_max": 0.2,
+   "mean_max": 0.2
+  },
+  "KD luma f120 vs start picture (dark)": {
+   "seed_max": 0.4,
+   "mean_max": 0.3
+  }
+ },
+ "tx10": {
+  "first pass: PCC frames (steps1429)": {
+   "seed_max": 0.2202,
+   "mean_max": 0.16313
+  },
+  "1 FLICKER still area, own (flicker1634c)": {
+   "seed_max": 1.4118,
+   "mean_max": 0.43913
+  },
+  "1 beside: flicker on B's still area": {
+   "seed_max": 1.6697,
+   "mean_max": 0.72823
+  },
+  "2 PULSE whole frame amp (pulse1634c)": {
+   "seed_max": 0.159,
+   "mean_max": 0.059
+  },
+  "3 HELD FRAMES % (cadence)": {
+   "seed_max": 0.0,
+   "mean_max": 0.0
+  },
+  "6 LUMA mean Y frame 0 (dark)": {
+   "seed_max": 0.1,
+   "mean_max": 0.1
+  },
+  "6 LUMA mean Y frame 8 (dark)": {
+   "seed_max": 0.3,
+   "mean_max": 0.1
+  },
+  "6 LUMA mean Y frame 24 (dark)": {
+   "seed_max": 0.8,
+   "mean_max": 0.1
+  },
+  "6 LUMA mean Y frame 120 (dark)": {
+   "seed_max": 4.0,
+   "mean_max": 2.7
+  },
+  "BACKGROUND ratio_own (bgstab)": {
+   "seed_max": 0.1,
+   "mean_max": 0.1
+  },
+  "swim px a frame (own mask)": {
+   "seed_max": 0.112,
+   "mean_max": 0.00533
+  },
+  "camera px a frame": {
+   "seed_max": 0.44,
+   "mean_max": 0.18
+  }
+ }
+}
