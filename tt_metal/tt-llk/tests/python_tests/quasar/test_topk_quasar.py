@@ -291,6 +291,9 @@ def run_topk_quasar_case(
     is_perf: bool = False,
     perf_report=None,
 ):
+    if is_perf and perf_report is None:
+        raise ValueError("perf_report must be provided when is_perf=True")
+
     sfpu_false_spec = StimuliSpec.uniform(low=value_range[0], high=value_range[1])
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
         stimuli_format_A=formats.input_format,
@@ -314,9 +317,6 @@ def run_topk_quasar_case(
     )
 
     src_A = prepare_input_tensor_for_topk(src_A, formats, input_dimensions)
-
-    if is_perf and perf_report is None:
-        raise ValueError("perf_report must be provided when is_perf=True")
 
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
@@ -381,24 +381,33 @@ def run_topk_quasar_case(
     )
 
 
+# The sweep axes, shared with perf_topk_quasar.py so a change here cannot silently leave perf
+# behind. perf narrows them explicitly rather than re-typing its own copies.
+TOPK_FORMATS = input_output_formats(
+    [
+        DataFormat.Float16_b,
+    ]
+)
+TOPK_INPUT_DIMENSIONS = [
+    [32, 128],
+    [64, 128],
+    [256, 128],
+    [32, 256],
+    [32, 512],
+    [32, 1024],
+]
+TOPK_K = [32]
+TOPK_SORT_DIRECTIONS = [TopKSortDirection.Descending, TopKSortDirection.Ascending]
+TOPK_STABLE_SORT = [False, True]
+
+
 @pytest.mark.quasar
 @parametrize(
-    formats=input_output_formats(
-        [
-            DataFormat.Float16_b,
-        ]
-    ),
-    input_dimensions=[
-        [32, 128],
-        [64, 128],
-        [256, 128],
-        [32, 256],
-        [32, 512],
-        [32, 1024],
-    ],
-    K=[32],
-    sort_direction=[TopKSortDirection.Descending, TopKSortDirection.Ascending],
-    stable_sort=[False, True],
+    formats=TOPK_FORMATS,
+    input_dimensions=TOPK_INPUT_DIMENSIONS,
+    K=TOPK_K,
+    sort_direction=TOPK_SORT_DIRECTIONS,
+    stable_sort=TOPK_STABLE_SORT,
 )
 def test_topk_quasar(
     formats: InputOutputFormat,

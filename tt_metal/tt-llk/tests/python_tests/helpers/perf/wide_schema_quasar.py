@@ -110,23 +110,6 @@ DB_SCHEMA = [
     Column("output_tile_cnt", "int64", True, "configuration"),
     Column("overlapped_workload", "bool", True, "configuration"),
     Column("pool_type", "string", True, "configuration"),
-    # TopK (perf_topk_quasar): K and the matrix width drive the merge pipeline; the rest are the
-    # mode flags the TOPK template parameter emits, which the Quasar bitonic path asserts off.
-    Column("topk_fused_stable", "bool", True, "configuration"),
-    Column("topk_k", "int64", True, "configuration"),
-    Column("topk_matrix_width", "int64", True, "configuration"),
-    # Only test_topk_merge_subtile sets these, and it is a Wormhole/Blackhole test, so
-    # on Quasar they carry the TOPK defaults; they are columns here because TOPK emits
-    # them for every test that uses it.
-    Column("topk_merge_m_iter", "int64", True, "configuration"),
-    Column("topk_merge_only", "bool", True, "configuration"),
-    Column("topk_rank_stamped", "bool", True, "configuration"),
-    Column("topk_sort_direction", "string", True, "configuration"),
-    Column("topk_split_phase", "int64", True, "configuration"),
-    Column("topk_split_phase2", "int64", True, "configuration"),
-    Column("topk_split_reinit", "bool", True, "configuration"),
-    Column("topk_stable_sort", "bool", True, "configuration"),
-    Column("topk_tag_bits", "int64", True, "configuration"),
     Column("r_dimm", "int64", True, "configuration"),
     Column("quasar_variant", "string", True, "configuration"),
     Column("relu_config", "int64", True, "configuration"),
@@ -136,6 +119,22 @@ DB_SCHEMA = [
     Column("sign_magnitude", "bool", True, "configuration"),
     Column("src0_tile_idx", "int64", True, "configuration"),
     Column("src1_tile_idx", "int64", True, "configuration"),
+    # TopK (perf_topk_quasar): K and the matrix width drive the merge pipeline. The rest are
+    # columns here because TOPK emits them for every test that uses it; the Quasar kernel reads
+    # only topk_k, topk_matrix_width, topk_sort_direction and topk_stable_sort, so on Quasar the
+    # others carry the TOPK defaults.
+    Column("topk_fused_stable", "bool", True, "configuration"),
+    Column("topk_k", "int64", True, "configuration"),
+    Column("topk_matrix_width", "int64", True, "configuration"),
+    Column("topk_merge_m_iter", "int64", True, "configuration"),
+    Column("topk_merge_only", "bool", True, "configuration"),
+    Column("topk_rank_stamped", "bool", True, "configuration"),
+    Column("topk_sort_direction", "string", True, "configuration"),
+    Column("topk_split_phase", "int64", True, "configuration"),
+    Column("topk_split_phase2", "int64", True, "configuration"),
+    Column("topk_split_reinit", "bool", True, "configuration"),
+    Column("topk_stable_sort", "bool", True, "configuration"),
+    Column("topk_tag_bits", "int64", True, "configuration"),
     Column("unpack_transpose_faces", "string", True, "configuration"),
     Column("unpack_transpose_within_face", "string", True, "configuration"),
     Column("unpacker_engine_sel", "string", True, "configuration"),

@@ -30,12 +30,11 @@ constexpr int NUM_STAGES                  = 2;
 constexpr int NUM_TILES_PER_STAGE         = 2;
 constexpr std::uint32_t TOPK_INDEX_FORMAT = ckernel::to_underlying(DataFormat::Int16);
 
-// PACK -> UNPACK L1 write-back semaphore (free t6 semaphore; MATH_PACK uses index 1).
 // In iterations >= 1 the unpacker re-reads tiles from buffer_A that the packer wrote
-// back during the previous iteration. The math<->pack dest semaphore does not order
-// pack's L1 writes against unpack's L1 reads, so without this semaphore the unpack
-// thread runs ahead and reads stale tiles (the same race as tt-llk issue #1344 on BH).
-constexpr std::uint8_t TOPK_L1_WB_SEM = 2;
+// back during the previous iteration. The math<->pack dest semaphore orders Dest, not
+// L1, so without a second semaphore the unpack thread runs ahead and reads stale tiles
+// (the same race as tt-llk issue #1344 on BH). trisc::semaphore::PACK_UNPACK_L1 is the
+// semaphore reserved for exactly this; see llk_sync.h for the _llk_sync_* wrappers.
 
 // ============================================================================
 // UNPACK TRISC
@@ -45,6 +44,7 @@ constexpr std::uint8_t TOPK_L1_WB_SEM = 2;
 
 #include "ckernel_buf_desc.h"
 #include "llk_math_common.h"
+#include "llk_sync.h"
 #include "llk_unpack_common.h"
 #include "llk_unpack_unary_operand.h"
 #include "params.h"
@@ -96,17 +96,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     if (!first_iteration)
                     {
                         // Each source tile of this pair was packed back to buffer_A by one
-                        // pair of the previous iteration; pack posts TOPK_L1_WB_SEM once per
+                        // pair of the previous iteration; pack posts PACK_UNPACK_L1 once per
                         // pair. Consume two posts before issuing any UNPACR for this pair.
                         // STALL_SYNC holds the SEMGET, STALL_UNPACK/TDMA hold the unpackers.
                         for (int t = 0; t < NUM_TILES_PER_STAGE; ++t)
                         {
-                            TTI_SEMWAIT(
+                            _llk_sync_wait_<
                                 ckernel::p_stall::STALL_SYNC | ckernel::p_stall::STALL_UNPACK | ckernel::p_stall::STALL_TDMA,
-                                ckernel::p_stall::STALL_ON_ZERO,
-                                0,
-                                ckernel::trisc::semaphore::t6_sem(TOPK_L1_WB_SEM));
-                            TTI_SEMGET(0, ckernel::trisc::semaphore::t6_sem(TOPK_L1_WB_SEM));
+                                ckernel::p_stall::STALL_ON_ZERO>(ckernel::trisc::semaphore::PACK_UNPACK_L1);
+                            _llk_sync_get_(ckernel::trisc::semaphore::PACK_UNPACK_L1);
                         }
                     }
 
@@ -166,6 +164,11 @@ using namespace ckernel;
 using namespace ckernel::math;
 using namespace ckernel::sfpu;
 
+// The pipeline feeds back through L1: pack posts PACK_UNPACK_L1 and unpack waits on it, so an
+// isolate that drops one of those threads deadlocks instead of measuring. The math ELF is built
+// for every run type, so asserting here fails the build of any variant that asks for one.
+static_assert(PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "the Quasar TopK test only implements L1_TO_L1");
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -183,7 +186,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr std::uint32_t dst_index = 0;
     const int end_phase               = TOPK_LOGK - 1;
 
-    // Declared outside the INIT scope: the measured loop below reads both.
     const std::uint32_t math_data_types[NUM_STAGES] = {formats.math, TOPK_INDEX_FORMAT};
     // The index datacopy intentionally leaves ALU_FORMAT_SPEC_REG set to Int16.
     // Restore the value format before the SFPU network; the TopK value
@@ -323,6 +325,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "ckernel_buf_desc.h"
 #include "llk_pack.h"
 #include "llk_pack_common.h"
+#include "llk_sync.h"
 #include "params.h"
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -346,14 +349,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // Dest dvalid sync chain: FPU (datacopy) -> SFPU (topk) -> PACK.
         set_up_dest_dvalid_per_thread<dest_dvalid_client::PACK>({dest_dvalid_client::FPU, dest_dvalid_client::SFPU, dest_dvalid_client::PACK});
 
-        // Init the PACK -> UNPACK L1 write-back semaphore (see TOPK_L1_WB_SEM).
         // Max pending posts = pairs in one iteration (<= 8 for [32,1024]); 15 is the HW max.
-        TTI_SEMINIT(15, 0, 0, ckernel::trisc::semaphore::t6_sem(TOPK_L1_WB_SEM));
+        _llk_sync_init_(ckernel::trisc::semaphore::PACK_UNPACK_L1, 15 /*max*/, 0 /*init*/);
 
         PROFILER_SYNC();
     }
 
-    // Declared outside the INIT scope: the measured loop below reads both.
     const std::uint32_t pack_src_data_types[NUM_STAGES] = {formats.pack_src, TOPK_INDEX_FORMAT};
     const std::uint32_t pack_dst_data_types[NUM_STAGES] = {formats.pack_dst, TOPK_INDEX_FORMAT};
 
@@ -410,7 +411,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         // Both tiles of this pair (value + index) are now committed to L1
                         // (section_done stalls on PACK). Release the unpack thread to re-read them.
-                        ckernel::trisc::t6_semaphore_post<p_stall::PACK>(TOPK_L1_WB_SEM);
+                        _llk_sync_post_<p_stall::PACK>(ckernel::trisc::semaphore::PACK_UNPACK_L1);
                     }
                 } // Pipeline loop.
             } // Iteration loop.
