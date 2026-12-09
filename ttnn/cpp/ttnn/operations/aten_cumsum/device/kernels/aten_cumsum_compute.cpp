@@ -143,17 +143,17 @@ constexpr uint32_t kTileExtent = 32;  // rows / columns of a tile; an edge tail 
 // row_split_exchange: 256 B (hi, lo) bands per fp32 gather tile; slot j at SFPU address 4j (bytes [256j, 256j + 256)).
 constexpr uint32_t kBandsPerTile = 16;
 
-// Regime ids (compile-time arg `regime`; the program descriptor's REGIME_* constants).
-constexpr uint32_t kRegimeRows = 0;
-constexpr uint32_t kRegimeColumns = 1;
-constexpr uint32_t kRegimeOuter = 2;
-constexpr uint32_t kRegimeRowSplit = 3;
+// Regime ids (compile-time arg `regime`; aten_cumsum_args.hpp, shared with the program factory).
+constexpr uint32_t kRegimeRows = aten_cumsum::regime::ROWS;
+constexpr uint32_t kRegimeColumns = aten_cumsum::regime::COLUMNS;
+constexpr uint32_t kRegimeOuter = aten_cumsum::regime::OUTER;
+constexpr uint32_t kRegimeRowSplit = aten_cumsum::regime::ROW_SPLIT;
 
-// Narrow integer results (compile-time arg `narrow`; the program descriptor's NARROW_OF_RESULT, Refinement 5).
-constexpr uint32_t kNarrowNone = 0;
-constexpr uint32_t kNarrowInt16 = 1;
-constexpr uint32_t kNarrowInt8 = 2;
-constexpr uint32_t kNarrowUint8 = 3;
+// Narrow integer results (compile-time arg `narrow`; aten_cumsum_args.hpp, Refinement 5).
+constexpr uint32_t kNarrowNone = aten_cumsum::narrow::NONE;
+constexpr uint32_t kNarrowInt16 = aten_cumsum::narrow::INT16;
+constexpr uint32_t kNarrowInt8 = aten_cumsum::narrow::INT8;
+constexpr uint32_t kNarrowUint8 = aten_cumsum::narrow::UINT8;
 
 #ifdef TRISC_MATH
 namespace aten_cumsum_sfpu {
@@ -1669,7 +1669,7 @@ ALWI void scan_lines(DataflowBuffer& in_buf, DataflowBuffer& out_buf, const bool
     const uint32_t core_units = get_arg_val<uint32_t>(aten_cumsum::compute_rt::CORE_UNITS);
     const uint32_t core_scan_tiles = get_arg_val<uint32_t>(aten_cumsum::compute_rt::CORE_S);
     const uint32_t s_edge_pos = get_arg_val<uint32_t>(aten_cumsum::compute_rt::S_EDGE_POS);
-    const uint32_t unit_period = get_arg_val<uint32_t>(aten_cumsum::compute_rt::UNIT_PERIOD);
+    const uint32_t unit_period = get_common_arg_val<uint32_t>(aten_cumsum::compute_common::UNIT_PERIOD);
     const uint32_t first_unit_phase = get_arg_val<uint32_t>(aten_cumsum::compute_rt::UNIT_PHASE0);
 
     copy_init(cb_in, 0, ScanElement::kCopyTransposes ? 1 : 0);  // bfloat16 x of a row stage: transposed on the copy
@@ -1972,9 +1972,9 @@ template <
 ALWI void scan_outer(DataflowBuffer& in_buf, DataflowBuffer& out_buf) {
     constexpr uint32_t block_tiles = block_units * block_scan;
     const uint32_t core_units = get_arg_val<uint32_t>(aten_cumsum::compute_outer_rt::CORE_UNITS);
-    const uint32_t scan_tiles = get_arg_val<uint32_t>(aten_cumsum::compute_outer_rt::SCAN_TILES);  // D
-    const uint32_t w_tiles = get_arg_val<uint32_t>(aten_cumsum::compute_outer_rt::W_TILES);
-    const uint32_t h_tiles = get_arg_val<uint32_t>(aten_cumsum::compute_outer_rt::H_TILES);
+    const uint32_t scan_tiles = get_common_arg_val<uint32_t>(aten_cumsum::compute_outer_common::SCAN_TILES);  // D
+    const uint32_t w_tiles = get_common_arg_val<uint32_t>(aten_cumsum::compute_outer_common::W_TILES);
+    const uint32_t h_tiles = get_common_arg_val<uint32_t>(aten_cumsum::compute_outer_common::H_TILES);
     const uint32_t first_matrix_tile = get_arg_val<uint32_t>(
         aten_cumsum::compute_outer_rt::FIRST_MATRIX_TILE);  // first position's tile index in its matrix
 
@@ -2018,42 +2018,43 @@ ALWI void scan_outer(DataflowBuffer& in_buf, DataflowBuffer& out_buf) {
 }
 
 void kernel_main() {
-    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t block_units = get_compile_time_arg_val(2);  // scan lines / tile positions per block
-    constexpr uint32_t block_scan = get_compile_time_arg_val(3);   // tiles per block along the scan
-    constexpr uint32_t w_tail = get_compile_time_arg_val(4);       // valid columns of x's last W tile (32: aligned)
+    namespace ct = aten_cumsum::compute_ct;
+    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(ct::CB_IN);
+    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(ct::CB_OUT);
+    constexpr uint32_t block_units = get_compile_time_arg_val(ct::BLOCK_UNITS);  // scan lines / positions per block
+    constexpr uint32_t block_scan = get_compile_time_arg_val(ct::BLOCK_SCAN);    // tiles per block along the scan
+    constexpr uint32_t w_tail = get_compile_time_arg_val(ct::W_TAIL);  // valid columns of x's last W tile (32: aligned)
     constexpr uint32_t h_tail =
-        get_compile_time_arg_val(5);  // valid rows of a matrix's last row of tiles (32: aligned)
-    constexpr uint32_t regime = get_compile_time_arg_val(6);
-    constexpr uint32_t cb_carry_hi = get_compile_time_arg_val(7);        // stream_outer only
-    constexpr uint32_t cb_carry_lo = get_compile_time_arg_val(8);        // stream_outer only
-    constexpr uint32_t cb_local_prefix = get_compile_time_arg_val(9);    // row split only
-    constexpr uint32_t cb_state_band = get_compile_time_arg_val(10);     // row split only
-    constexpr uint32_t cb_totals_gather = get_compile_time_arg_val(11);  // row split only
-    constexpr uint32_t bands_per_tile = get_compile_time_arg_val(12);    // row split: 256 B bands per gather tile
+        get_compile_time_arg_val(ct::H_TAIL);  // valid rows of a matrix's last row of tiles (32: aligned)
+    constexpr uint32_t regime = get_compile_time_arg_val(ct::REGIME);
+    constexpr uint32_t cb_carry_hi = get_compile_time_arg_val(ct::CB_CARRY_HI);            // stream_outer only
+    constexpr uint32_t cb_carry_lo = get_compile_time_arg_val(ct::CB_CARRY_LO);            // stream_outer only
+    constexpr uint32_t cb_local_prefix = get_compile_time_arg_val(ct::CB_LOCAL_PREFIX);    // row split only
+    constexpr uint32_t cb_state_band = get_compile_time_arg_val(ct::CB_STATE_BAND);        // row split only
+    constexpr uint32_t cb_totals_gather = get_compile_time_arg_val(ct::CB_TOTALS_GATHER);  // row split only
+    constexpr uint32_t bands_per_tile = get_compile_time_arg_val(ct::BANDS_PER_TILE);      // row split: bands per tile
     // Numeric variant (Refinement 4; see Numerics): bfloat16 x through srcA, float32 x rounded to a bfloat16 result
     // first, a bfloat16 result rounded once before the pack.
-    constexpr bool x_via_srca = get_compile_time_arg_val(13) != 0;
-    constexpr bool round_input = get_compile_time_arg_val(14) != 0;
-    constexpr bool round_output = get_compile_time_arg_val(15) != 0;
+    constexpr bool x_via_srca = get_compile_time_arg_val(ct::X_VIA_SRCA) != 0;
+    constexpr bool round_input = get_compile_time_arg_val(ct::ROUND_INPUT) != 0;
+    constexpr bool round_output = get_compile_time_arg_val(ct::ROUND_OUTPUT) != 0;
     // Refinement 5 (see Numerics): an integer result (wrapping int32 scans), x converted int -> float or float -> int
     // first, a narrow result (int16 / int8 / uint8) wrapped at the output.
-    constexpr bool int_scan = get_compile_time_arg_val(16) != 0;
-    constexpr bool x_int_to_float = get_compile_time_arg_val(17) != 0;
-    constexpr bool x_float_to_int = get_compile_time_arg_val(18) != 0;
-    constexpr uint32_t narrow = get_compile_time_arg_val(19);
+    constexpr bool int_scan = get_compile_time_arg_val(ct::INT_SCAN) != 0;
+    constexpr bool x_int_to_float = get_compile_time_arg_val(ct::X_INT_TO_FLOAT) != 0;
+    constexpr bool x_float_to_int = get_compile_time_arg_val(ct::X_FLOAT_TO_INT) != 0;
+    constexpr uint32_t narrow = get_compile_time_arg_val(ct::NARROW);
     // Refinement 6: row0_compact (the row split over compacted pages of row-0 segments), its segment-offset band CB.
-    constexpr bool row0_compact = get_compile_time_arg_val(20) != 0;
-    constexpr uint32_t cb_lane_offsets = get_compile_time_arg_val(21);
+    constexpr bool row0_compact = get_compile_time_arg_val(ct::ROW0_COMPACT_ON) != 0;
+    constexpr uint32_t cb_lane_offsets = get_compile_time_arg_val(ct::CB_LANE_OFFSETS);
     // Refinement 7: op "prod" (cumulative products; see Numerics).
-    constexpr bool op_prod = get_compile_time_arg_val(22) != 0;
+    constexpr bool op_prod = get_compile_time_arg_val(ct::OP_PROD) != 0;
     // Refinement 8: the whole-tile row split's both-NoC dataflow (aten_cumsum_alt_noc.hpp): x blocks read by the writer
     // into cb_input_alt (every alt_read_period-th), result blocks written by the reader from cb_output_alt.
-    constexpr uint32_t cb_input_alt = get_compile_time_arg_val(23);
-    constexpr uint32_t alt_read_period = get_compile_time_arg_val(24);
-    constexpr uint32_t cb_output_alt = get_compile_time_arg_val(25);
-    constexpr uint32_t alt_write_period = get_compile_time_arg_val(26);
+    constexpr uint32_t cb_input_alt = get_compile_time_arg_val(ct::CB_INPUT_ALT);
+    constexpr uint32_t alt_read_period = get_compile_time_arg_val(ct::ALT_READ_PERIOD);
+    constexpr uint32_t cb_output_alt = get_compile_time_arg_val(ct::CB_OUTPUT_ALT);
+    constexpr uint32_t alt_write_period = get_compile_time_arg_val(ct::ALT_WRITE_PERIOD);
     using NUM = Numerics<
         cb_input_tiles,
         x_via_srca,

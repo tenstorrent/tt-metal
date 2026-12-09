@@ -51,12 +51,6 @@
 #include "api/dataflow/noc.h"
 #endif
 
-#ifdef ISSUE_ROTATION
-constexpr bool kIssueRotation = true;
-#else
-constexpr bool kIssueRotation = false;
-#endif
-
 void kernel_main() {
     using namespace aten_cumsum;
     constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(dm_ct::CB);
@@ -76,22 +70,19 @@ void kernel_main() {
     [[maybe_unused]] const uint32_t core_units = get_arg_val<uint32_t>(writer_rt::CORE_UNITS);  // 1 under ROW0_COMPACT
     const uint32_t start_s = get_arg_val<uint32_t>(writer_rt::START_S);
     const uint32_t core_s = get_arg_val<uint32_t>(writer_rt::CORE_S);
-    // Bank stagger (catalog bank_stagger; compiled in by ISSUE_ROTATION): each line's tiles are issued from position
-    // issue_rot (mod the block's valid tiles), wrapping, so cores whose lines start on the same DRAM bank start on
-    // different banks. Without the define the walk is the plain in-order one.
-    [[maybe_unused]] const uint32_t issue_rot = get_arg_val<uint32_t>(writer_rt::ISSUE_ROT);
 
     const auto out_accessor = TensorAccessor(out_args, out_addr, page_size);
 #ifdef ALT_NOC_DATAFLOW
     constexpr uint32_t alt_args = out_args.next_compile_time_args_offset();
-    constexpr uint32_t alt_read_period = get_compile_time_arg_val(alt_args + 0);
-    constexpr uint32_t alt_write_period = get_compile_time_arg_val(alt_args + 1);
+    constexpr uint32_t alt_read_period = get_compile_time_arg_val(alt_args + writer_alt_ct::ALT_READ_PERIOD);
+    constexpr uint32_t alt_write_period = get_compile_time_arg_val(alt_args + writer_alt_ct::ALT_WRITE_PERIOD);
     if constexpr (alt_read_period != 0) {
         // The chunk's alt read blocks (one unit, unit_stride 1: the row split's walk), on this RISC's NoC1.
-        constexpr uint32_t cb_input_alt = get_compile_time_arg_val(alt_args + 2);
-        constexpr uint32_t in_page_size = get_compile_time_arg_val(alt_args + 3);
-        constexpr auto x_args = TensorAccessorArgs<alt_args + 4>();
-        const auto x_accessor = TensorAccessor(x_args, get_arg_val<uint32_t>(writer_rt::TAIL_X_ADDR), in_page_size);
+        constexpr uint32_t cb_input_alt = get_compile_time_arg_val(alt_args + writer_alt_ct::CB_INPUT_ALT);
+        constexpr uint32_t in_page_size = get_compile_time_arg_val(alt_args + writer_alt_ct::IN_PAGE_SIZE);
+        constexpr auto x_args = TensorAccessorArgs<alt_args + writer_alt_ct::COUNT>();
+        const auto x_accessor =
+            TensorAccessor(x_args, get_common_arg_val<uint32_t>(writer_common::X_ADDR), in_page_size);
         const uint32_t page_base = start_unit * scan_tiles + start_s;
         uint32_t b = 0;
         MaybeDeviceZoneScope("wr_alt_read");
@@ -125,16 +116,19 @@ void kernel_main() {
 #ifdef ROW0_COMPACT
     {
         constexpr uint32_t cp_args = out_args.next_compile_time_args_offset();
-        constexpr uint32_t cb_zero_page = get_compile_time_arg_val(cp_args + 0);
-        constexpr uint32_t sem_reserved = get_compile_time_arg_val(cp_args + 1);  // read split flags, see above
-        constexpr uint32_t sem_landed = get_compile_time_arg_val(cp_args + 2);
-        constexpr uint32_t sem_exch_done = get_compile_time_arg_val(cp_args + 3);
-        constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(cp_args + 4);
-        constexpr uint32_t cb_depth_blocks = get_compile_time_arg_val(cp_args + 5);  // blocks in cb_input_tiles' ring
+        constexpr uint32_t cb_zero_page = get_compile_time_arg_val(cp_args + writer_compact_ct::CB_ZERO_PAGE);
+        // read split flags, see above
+        constexpr uint32_t sem_reserved = get_compile_time_arg_val(cp_args + writer_compact_ct::SEM_RESERVED);
+        constexpr uint32_t sem_landed = get_compile_time_arg_val(cp_args + writer_compact_ct::SEM_LANDED);
+        constexpr uint32_t sem_exch_done = get_compile_time_arg_val(cp_args + writer_compact_ct::SEM_EXCH_DONE);
+        constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(cp_args + writer_compact_ct::CB_INPUT_TILES);
+        // blocks in cb_input_tiles' ring
+        constexpr uint32_t cb_depth_blocks = get_compile_time_arg_val(cp_args + writer_compact_ct::CB_DEPTH_BLOCKS);
         // 0 for an L1 output (carve-out, measured): no DRAM queue to keep the reads out of, so the padding goes out at
         // once (the exchange wait cost (1, 151936) 21.8 -> 34.2 us there).
-        constexpr bool pad_after_exchange = get_compile_time_arg_val(cp_args + 6) != 0;
-        constexpr auto x_args = TensorAccessorArgs<cp_args + 7>();
+        constexpr bool pad_after_exchange =
+            get_compile_time_arg_val(cp_args + writer_compact_ct::PAD_AFTER_EXCHANGE) != 0;
+        constexpr auto x_args = TensorAccessorArgs<cp_args + writer_compact_ct::COUNT>();
         constexpr uint32_t face_bytes = page_size / 4;   // a tile is 4 faces
         constexpr uint32_t row_bytes = face_bytes / 16;  // a face is 16 rows
         constexpr uint32_t lanes = 32;                   // x rows of a compacted page
@@ -142,8 +136,8 @@ void kernel_main() {
         const uint32_t n = core_s;
         const uint32_t pages = (n + lanes - 1) / lanes;
         const uint32_t page_base = start_unit * scan_tiles + start_s;  // the chunk's first tile (unit_stride 1)
-        const auto x_accessor =
-            TensorAccessor(x_args, get_arg_val<uint32_t>(writer_rt::TAIL_X_ADDR), page_size);  // x: 32-bit, same page
+        const auto x_accessor = TensorAccessor(
+            x_args, get_common_arg_val<uint32_t>(writer_common::X_ADDR), page_size);  // x: 32-bit, same page
         const uint32_t pad_first = get_arg_val<uint32_t>(writer_rt::PAD_FIRST);
         const uint32_t pad_stride = get_arg_val<uint32_t>(writer_rt::PAD_STRIDE);
         const uint32_t pad_count = get_arg_val<uint32_t>(writer_rt::PAD_COUNT);
@@ -236,33 +230,13 @@ void kernel_main() {
                     const uint32_t slot_step_bytes = step_major ? units_valid * page_size : page_size;
                     for (uint32_t r = 0; r < units_valid; ++r) {
                         const uint32_t u = start_unit + u0 + r;
-                        const uint32_t page0 =
+                        uint32_t page =
                             (u / unit_stride) * group_pages + (u % unit_stride) + (start_s + s0) * unit_stride;
-                        const uint32_t l1_addr0 = block_addr + (step_major ? r : r * s_valid) * page_size;
-                        uint32_t page = page0;
-                        uint32_t l1_addr = l1_addr0;
-                        if constexpr (kIssueRotation) {
-                            // Issue order: the line's s_valid tiles starting at issue_rot (mod s_valid), wrapping.
-                            const uint32_t rot = issue_rot < s_valid ? issue_rot : issue_rot % s_valid;
-                            page += rot * unit_stride;
-                            l1_addr += rot * slot_step_bytes;
-                            for (uint32_t s = rot, n = 0; n < s_valid; ++n) {
-                                noc_async_write_page(page, out_accessor, l1_addr);
-                                if (++s == s_valid) {
-                                    s = 0;
-                                    page = page0;
-                                    l1_addr = l1_addr0;
-                                } else {
-                                    page += unit_stride;
-                                    l1_addr += slot_step_bytes;
-                                }
-                            }
-                        } else {
-                            for (uint32_t s = 0; s < s_valid; ++s) {
-                                noc_async_write_page(page, out_accessor, l1_addr);
-                                page += unit_stride;
-                                l1_addr += slot_step_bytes;
-                            }
+                        uint32_t l1_addr = block_addr + (step_major ? r : r * s_valid) * page_size;
+                        for (uint32_t s = 0; s < s_valid; ++s) {
+                            noc_async_write_page(page, out_accessor, l1_addr);
+                            page += unit_stride;
+                            l1_addr += slot_step_bytes;
                         }
                     }
                     noc_async_writes_flushed();

@@ -13,10 +13,9 @@ using namespace tt::tt_metal;
 
 namespace {
 
-// A given output matches the spec the op would allocate, field by field, and never shares x's buffer: the
-// row0_compact writer pads output pages other cores still read x's row 0 from (an L1 output from t = 0), so no
-// read-before-write order holds across cores.
-void check_output(const AtenCumsumParams& attrs, const AtenCumsumInputs& t) {
+// A given output matches the spec the op would allocate, field by field. Miss only: the program hash covers the
+// output's tensor_spec, so a hit already has the spec this check accepted.
+void check_output_spec(const AtenCumsumParams& attrs, const AtenCumsumInputs& t) {
     if (!t.output.has_value()) {
         return;
     }
@@ -47,6 +46,16 @@ void check_output(const AtenCumsumParams& attrs, const AtenCumsumInputs& t) {
         "aten_cumsum: output_tensor spec {} does not match {}",
         out.tensor_spec(),
         expected);
+}
+
+// A given output is on x's device and never shares x's buffer: the row0_compact writer pads output pages other cores
+// still read x's row 0 from (an L1 output from t = 0), so no read-before-write order holds across cores. Neither the
+// device nor the address is in the program hash, so this runs on a hit too.
+void check_output_placement(const AtenCumsumInputs& t) {
+    if (!t.output.has_value()) {
+        return;
+    }
+    const Tensor& out = *t.output;
     TT_FATAL(out.device() == t.x.device(), "aten_cumsum: output_tensor must be on x's device");
     const bool same_memory =
         out.buffer()->buffer_type() == t.x.buffer()->buffer_type() &&
@@ -76,12 +85,13 @@ AtenCumsumDeviceOperation::program_factory_t AtenCumsumDeviceOperation::select_p
 void AtenCumsumDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     check_support(attrs, t);
-    check_output(attrs, t);
+    check_output_spec(attrs, t);
+    check_output_placement(t);
 }
 
 void AtenCumsumDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t& attrs, const tensor_args_t& t) {
-    check_output(attrs, t);
+    const operation_attributes_t& /*attrs*/, const tensor_args_t& t) {
+    check_output_placement(t);
 }
 
 AtenCumsumDeviceOperation::spec_return_value_t AtenCumsumDeviceOperation::compute_output_specs(

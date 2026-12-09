@@ -58,10 +58,11 @@
 #include "sfpi.h"
 #endif
 
-constexpr uint32_t kNarrowNone = 0;
-constexpr uint32_t kNarrowInt16 = 1;
-constexpr uint32_t kNarrowInt8 = 2;
-constexpr uint32_t kNarrowUint8 = 3;
+// Compile-time arg `narrow` (aten_cumsum_args.hpp, shared with the program factory).
+constexpr uint32_t kNarrowNone = aten_cumsum::narrow::NONE;
+constexpr uint32_t kNarrowInt16 = aten_cumsum::narrow::INT16;
+constexpr uint32_t kNarrowInt8 = aten_cumsum::narrow::INT8;
+constexpr uint32_t kNarrowUint8 = aten_cumsum::narrow::UINT8;
 
 constexpr uint32_t kTileAddr = 64;                          // SFPU address units (DEST rows) per 32-bit tile
 constexpr uint32_t kCarrySlot = 3;                          // carry mode: DEST slot of the carry tile
@@ -517,27 +518,29 @@ ALWI void reserve_out_zoned(DataflowBuffer& buf, const uint32_t tiles) {
 }
 
 void kernel_main() {
-    constexpr uint32_t cb_in = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_out = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_carry = get_compile_time_arg_val(2);
-    constexpr uint32_t D = get_compile_time_arg_val(3);
-    constexpr uint32_t T = get_compile_time_arg_val(4);       // face-tiles per unit (carry-free)
-    constexpr uint32_t UPW = get_compile_time_arg_val(5);     // units per window (carry-free)
-    constexpr bool CARRY = get_compile_time_arg_val(6) != 0;  // D > 16: windows of WSTEPS steps + a carry tile
-    constexpr uint32_t WSTEPS = get_compile_time_arg_val(7);
-    constexpr uint32_t BLOCK_TILES = get_compile_time_arg_val(8);
-    constexpr bool HAS_EDGES = get_compile_time_arg_val(9) != 0;
+    namespace ct = aten_cumsum::slab_compute_ct;
+    constexpr uint32_t cb_in = get_compile_time_arg_val(ct::CB_IN);
+    constexpr uint32_t cb_out = get_compile_time_arg_val(ct::CB_OUT);
+    constexpr uint32_t cb_carry = get_compile_time_arg_val(ct::CB_CARRY);
+    constexpr uint32_t D = get_compile_time_arg_val(ct::D);
+    constexpr uint32_t T = get_compile_time_arg_val(ct::T);           // face-tiles per unit (carry-free)
+    constexpr uint32_t UPW = get_compile_time_arg_val(ct::UPW);       // units per window (carry-free)
+    constexpr bool CARRY = get_compile_time_arg_val(ct::CARRY) != 0;  // D > 16: windows of WSTEPS steps + a carry tile
+    constexpr uint32_t WSTEPS = get_compile_time_arg_val(ct::WSTEPS);
+    constexpr uint32_t BLOCK_TILES = get_compile_time_arg_val(ct::BLOCK_TILES);
+    constexpr bool HAS_EDGES = get_compile_time_arg_val(ct::HAS_EDGES) != 0;
     using NUM = Numerics<
-        get_compile_time_arg_val(10) != 0,
-        get_compile_time_arg_val(11) != 0,
-        get_compile_time_arg_val(12) != 0,
-        get_compile_time_arg_val(13) != 0,
-        get_compile_time_arg_val(14) != 0,
-        get_compile_time_arg_val(15) != 0,
-        get_compile_time_arg_val(16),
-        get_compile_time_arg_val(17) != 0>;
-    constexpr bool kPackDiffers = get_compile_time_arg_val(18) != 0;  // out format != the carry's (acc) format
-    constexpr uint32_t R = get_compile_time_arg_val(19);              // slab rows (64 / 16 / 8 / 4)
+        get_compile_time_arg_val(ct::X_VIA_SRCA) != 0,
+        get_compile_time_arg_val(ct::ROUND_INPUT) != 0,
+        get_compile_time_arg_val(ct::ROUND_OUTPUT) != 0,
+        get_compile_time_arg_val(ct::INT_SCAN) != 0,
+        get_compile_time_arg_val(ct::X_INT_TO_FLOAT) != 0,
+        get_compile_time_arg_val(ct::X_FLOAT_TO_INT) != 0,
+        get_compile_time_arg_val(ct::NARROW),
+        get_compile_time_arg_val(ct::OP_PROD) != 0>;
+    // out format != the carry's (acc) format
+    constexpr bool kPackDiffers = get_compile_time_arg_val(ct::PACK_DIFFERS) != 0;
+    constexpr uint32_t R = get_compile_time_arg_val(ct::R);  // slab rows (64 / 16 / 8 / 4)
     static_assert(R == 64 || R == 16 || R == 8 || R == 4, "slab rows");
     static_assert(!CARRY || R <= 16, "carry mode: R <= 16");
 

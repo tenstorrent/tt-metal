@@ -135,7 +135,7 @@ enum : uint32_t {
     X_INT_TO_FLOAT,
     X_FLOAT_TO_INT,
     NARROW,
-    ROW0_COMPACT,
+    ROW0_COMPACT_ON,  // not ROW0_COMPACT: the DM kernels' -DROW0_COMPACT=1 would replace it in their includes
     CB_LANE_OFFSETS,
     OP_PROD,
     CB_INPUT_ALT,
@@ -146,25 +146,25 @@ enum : uint32_t {
 };
 }  // namespace compute_ct
 
-// Reader common runtime args (the same on every core).
+// Reader common runtime args (the same on every core): x's address; the row split (both-NoC and row0_compact
+// dataflows, where the reader also writes result rows / blocks) appends the output's.
 namespace reader_common {
-enum : uint32_t { X_ADDR, COUNT };
+enum : uint32_t { X_ADDR, BASE_COUNT, OUT_ADDR = BASE_COUNT, ROW_SPLIT_COUNT };
 }  // namespace reader_common
 
-// Writer common runtime args.
+// Writer common runtime args: the output's address; the row split (where the writer also reads x) appends x's.
 namespace writer_common {
-enum : uint32_t { OUT_ADDR, COUNT };
+enum : uint32_t { OUT_ADDR, BASE_COUNT, X_ADDR = BASE_COUNT, ROW_SPLIT_COUNT };
 }  // namespace writer_common
 
-// Reader per-core runtime args. BASE_COUNT on every regime; the row split appends the EXCHANGE block; then
-// either the alt tail (OUT_ADDR) or the compact tail (OUT_ADDR + the reader's padding run).
+// Reader per-core runtime args. BASE_COUNT on every regime; the row split appends the EXCHANGE block; row0_compact
+// then the reader's padding run.
 namespace reader_rt {
 enum : uint32_t {
     START_UNIT,
     CORE_UNITS,
     START_S,
     CORE_S,
-    ISSUE_ROT,
     BASE_COUNT,
     CHUNK_INDEX = BASE_COUNT,
     GATHER_TILES,
@@ -172,28 +172,22 @@ enum : uint32_t {
     ROOT_Y,
     EXPORTS_BAND,
     EXCHANGE_COUNT,
-    TAIL_OUT_ADDR = EXCHANGE_COUNT,  // alt / compact: the output buffer
-    ALT_COUNT,
-    PAD_FIRST = ALT_COUNT,  // compact only: the reader's padding run
+    PAD_FIRST = EXCHANGE_COUNT,  // compact only: the reader's padding run
     PAD_STRIDE,
     PAD_COUNT,
     COMPACT_COUNT
 };
 }  // namespace reader_rt
 
-// Writer per-core runtime args. BASE_COUNT on every regime; the row split appends either the alt tail (X_ADDR) or
-// the compact tail (X_ADDR + the writer's padding run).
+// Writer per-core runtime args. BASE_COUNT on every regime; row0_compact appends the writer's padding run.
 namespace writer_rt {
 enum : uint32_t {
     START_UNIT,
     CORE_UNITS,
     START_S,
     CORE_S,
-    ISSUE_ROT,
     BASE_COUNT,
-    TAIL_X_ADDR = BASE_COUNT,  // alt / compact: x's buffer
-    ALT_COUNT,
-    PAD_FIRST = ALT_COUNT,  // compact only
+    PAD_FIRST = BASE_COUNT,  // compact only
     PAD_STRIDE,
     PAD_COUNT,
     COMPACT_COUNT
@@ -206,7 +200,6 @@ enum : uint32_t {
     CORE_UNITS,
     CORE_S,
     S_EDGE_POS,
-    UNIT_PERIOD,
     UNIT_PHASE0,
     BASE_COUNT,
     CHUNK_INDEX = BASE_COUNT,
@@ -216,10 +209,21 @@ enum : uint32_t {
 };
 }  // namespace compute_rt
 
+// Compute common runtime args, line regimes: the period of the unit edge (rows of tiles per matrix for rows, tiles
+// per row of tiles for columns).
+namespace compute_common {
+enum : uint32_t { UNIT_PERIOD, COUNT };
+}  // namespace compute_common
+
 // Compute per-core runtime args, stream_outer.
 namespace compute_outer_rt {
-enum : uint32_t { CORE_UNITS, SCAN_TILES, W_TILES, H_TILES, FIRST_MATRIX_TILE, COUNT };
+enum : uint32_t { CORE_UNITS, FIRST_MATRIX_TILE, COUNT };
 }  // namespace compute_outer_rt
+
+// Compute common runtime args, stream_outer.
+namespace compute_outer_common {
+enum : uint32_t { SCAN_TILES, W_TILES, H_TILES, COUNT };
+}  // namespace compute_outer_common
 
 // compute RT S_EDGE_POS sentinel: x's last scan tile is not in this core's range.
 constexpr uint32_t NO_EDGE = 0xFFFFFFFFu;

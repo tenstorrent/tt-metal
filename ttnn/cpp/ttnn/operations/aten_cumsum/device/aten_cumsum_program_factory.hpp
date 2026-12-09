@@ -14,15 +14,14 @@
 
 namespace ttnn::operations::aten_cumsum {
 
-// Builds the PlanInputs of a call (x's shape, dims, dtypes, the device grid); shared by the factory, the hook and
-// the device operation.
+// Builds the PlanInputs of a call (x's shape, dims, dtypes, the device grid); a cache miss solves the plan from it.
 PlanInputs plan_inputs(const AtenCumsumParams& attrs, const Tensor& x);
 
 // One factory: the plan's regime picks the stream program (reader / writer / compute of aten_cumsum_*.cpp) or the
 // outer-slab program (aten_cumsum_outer_slab_*.cpp); kernels pushed in aten_cumsum::kernel order.
 //   create_descriptor          a miss: plans (solve_plan), CBs, semaphores, the Mcast, every argument;
-//   override_runtime_arguments a hit: the common address slots, the row split's per-core tail address slots
-//                              (alt / compact), nothing else (the key fixes the plan).
+//   override_runtime_arguments a hit: the DM kernels' common address slots (the row split's carry both tensors),
+//                              nothing else (the key fixes the plan; the hit never solves it).
 struct AtenCumsumProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const AtenCumsumParams& attrs, const AtenCumsumInputs& t, Tensor& output);

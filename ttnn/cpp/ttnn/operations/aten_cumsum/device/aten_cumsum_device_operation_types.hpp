@@ -33,7 +33,7 @@ struct AtenCumsumParams {
 
 struct AtenCumsumInputs {
     const Tensor& x;
-    // Preallocated output; must match the spec the op would allocate. May share x's buffer (in place).
+    // Preallocated output; must match the spec the op would allocate and must not share x's buffer (no in place).
     const std::optional<Tensor>& output;
 };
 
