@@ -46,6 +46,16 @@ STAGE_BATCH = 4
 # groups of this many consecutive walk positions; only the group's last core (the leader) gets the flushed increment,
 # and its writer forwards one local increment to the others. 1 = a flushed fused packet per core (no forwarding).
 ARRIVAL_FLUSH_GROUP = 8
+# Port cells on the strip column (Refinement 3). "split": fwd ports in rows [0, L), bwd ports in rows
+# [half_h, half_h + L) (the Phase 0 layout); "top": all 2L ports in rows [0, 2L), next to the Ethernet row
+# (references/blackhole-fabric.md rule 6: senders close to their Ethernet core).
+PORT_ROWS = "top"
+# Line item order (Refinement 3, OVERLAP). "slot": slot ascending, farthest owner first (Phase 0: a middle chip runs
+# every fwd block before any bwd block, so the bwd block its upstream-end neighbour needs last is computed late).
+# "arrival": owners by estimated arrival (hops + queue rank of the owner in the upstream sender's farthest-first
+# stream), ties to the item whose outgoing link carries less, then farthest first. Within a direction both orders
+# are farthest first and the own block is last, so every receiver's arrival ordinals follow its sender's order.
+LINE_ORDER = "arrival"
 SB_LIMIT = 4  # output subblock tiles: fp32 DEST, half sync
 # Operand-line sender placement (Refinement 2). "Uniform": the first core of every line sends (all W-line senders
 # of an M_ON_X plan stack in logical column 0 and share one NoC0 link: est. 110 us for the W read on the flagged
@@ -90,7 +100,8 @@ M_ON_Y, M_ON_X = "M_ON_Y", "M_ON_X"
 RING, LINE = "RING", "LINE"
 
 # Private knob pins for perf work: keys "C", "kb", "orientation", "a_mode", "w_mode", "sender_placement",
-# "round_tiles", "async_mcast", "d_stage", "port_read_depth", "stage_batch", "flush_group".
+# "round_tiles", "async_mcast", "d_stage", "port_read_depth", "stage_batch", "flush_group", "port_rows",
+# "line_order".
 _PLAN_OVERRIDES: dict = {}
 
 
@@ -450,13 +461,24 @@ def make_plan(mesh, a_shape, w_shape, *, G, scatter_dim, schedule, fidelity, a_d
 
 
 def _line_owner_order(G, p):
-    """Line slot order: slot ascending, ties farthest owner first, own block last."""
+    """Line owner order of chip p (LINE_ORDER), own block last."""
     others = [b for b in range(G) if b != p]
+    if _PLAN_OVERRIDES.get("line_order", LINE_ORDER) == "slot":
 
-    def slot(b):
-        return p if b > p else G - 1 - p
+        def slot(b):
+            return p if b > p else G - 1 - p
 
-    return sorted(others, key=lambda b: (slot(b), -abs(b - p))) + [p]
+        return sorted(others, key=lambda b: (slot(b), -abs(b - p))) + [p]
+
+    def arrival(b):  # hops travelled + rank in the upstream farthest-first stream; 0 = no arrival (an end chip)
+        if b > p:
+            return 0 if p == 0 else p + (G - 1 - b)
+        return 0 if p == G - 1 else (G - 1 - p) + b
+
+    def out_load(b):  # owners this chip sends on the item's link
+        return G - 1 - p if b > p else p
+
+    return sorted(others, key=lambda b: (arrival(b), out_load(b), -abs(b - p))) + [p]
 
 
 def chip_items(G, p, C, schedule):
@@ -505,23 +527,30 @@ def _crs_rect(x0, y0, x1, y1):
     return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))])
 
 
-def _strip_cells(plan, L):
+def _port_rows():
+    return _PLAN_OVERRIDES.get("port_rows", PORT_ROWS)
+
+
+def _port_cell(plan, L, d, l):
+    """Strip cell of port (direction d, link l) under PORT_ROWS (the single definition)."""
     sx = plan.gx - 1
-    return [(sx, l) for l in range(L)] + [(sx, plan.half_h + l) for l in range(L)]
+    if _port_rows() == "top":
+        return (sx, d * L + l)
+    return (sx, l) if d == FWD else (sx, plan.half_h + l)
 
 
 def _strip_crs(plan, L):
-    sx = plan.gx - 1
     return ttnn.CoreRangeSet(
         [
-            ttnn.CoreRange(ttnn.CoreCoord(sx, 0), ttnn.CoreCoord(sx, L - 1)),
-            ttnn.CoreRange(ttnn.CoreCoord(sx, plan.half_h), ttnn.CoreCoord(sx, plan.half_h + L - 1)),
+            ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c))
+            for d in (FWD, BWD)
+            for c in (_port_cell(plan, L, d, l) for l in range(L))
         ]
-    )
+    ).merge(ttnn.CoreRangeSet([]))
 
 
 def _semaphores(mesh, plan, L):
-    key = (id(mesh), plan.gx, plan.gy, L)
+    key = (id(mesh), plan.gx, plan.gy, L, _port_rows())
     if key not in _SEM_CACHE:
         rect = _crs_rect(0, 0, plan.rect_w - 1, plan.gy - 1)
         strip = _strip_crs(plan, L)
@@ -539,7 +568,7 @@ def _mailbox(mesh, plan, L, mbox_words):
     """Port mailboxes: one word per served matmul core on each port core. Persistent per (mesh, rect, L) -- its size
     depends on the grid and the link count only, never on the plan -- zeroed once at creation and re-armed to 0 by
     the port reader at the end of every call (trace-safe: no host write per call)."""
-    key = (id(mesh), plan.gx, plan.gy, L)
+    key = (id(mesh), plan.gx, plan.gy, L, _port_rows())
     if key not in _MBOX_CACHE:
         import torch  # host-side only
 
@@ -703,7 +732,7 @@ def create_mesh_program_descriptor(
             cores.append(dict(x=x, y=y, h=h, m=m_idx, n=n_idx, k=y * rect_w + x))
 
     def port_cell(d, l):
-        return (sx, l) if d == FWD else (sx, half_h + l)
+        return _port_cell(plan, L, d, l)
 
     def served_halves(d):
         return (0,) if (schedule == RING and d == FWD) else (1,) if schedule == RING else (0, 1)
@@ -818,6 +847,8 @@ def create_mesh_program_descriptor(
                 plan.a_mode,
                 plan.w_mode,
                 placement_name,
+                _port_rows(),
+                _PLAN_OVERRIDES.get("line_order", LINE_ORDER),
                 plan.a_round_tiles,
                 plan.w_round_rows,
                 async_mcast,
