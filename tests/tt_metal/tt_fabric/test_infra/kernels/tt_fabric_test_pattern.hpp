@@ -41,6 +41,15 @@ inline uint32_t prng_next(uint32_t n) {
     return x;
 }
 
+// Host RDMA stimulus kernel (tt_fabric_test_rdma_stimulus.cpp). Each of its flows takes this many local-arg words:
+// {num requests, seed, request bytes, ring base, ring bytes, wrptr address, rdptr address}. The kernel publishes at
+// wrptr how many requests of the flow are ready in its ring; the host publishes at rdptr how many have completed, which
+// frees their slots, or STIMULUS_ABORT to make the kernel stop.
+inline constexpr uint32_t STIMULUS_FLOW_ARG_WORDS = 7;
+inline constexpr uint32_t STIMULUS_MAX_FLOWS = 64;
+inline constexpr uint32_t STIMULUS_POINTER_STRIDE_BYTES = 16;
+inline constexpr uint32_t STIMULUS_ABORT = 0xFFFFFFFF;
+
 // Payloads on the compute engine are split into Int32 tiles (word w of a payload is word w % 1024 of tile w / 1024), at
 // most SFPU_PAYLOAD_MAX_TILES of them, as many as half of dest holds in 32-bit mode. That covers every fabric packet
 // (15232 B at most on Blackhole).

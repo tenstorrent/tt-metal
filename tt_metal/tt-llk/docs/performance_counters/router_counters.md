@@ -38,6 +38,8 @@ So the default, every channel added up per port, is the safe choice. Keeping cha
 
 The tables are in tt-llk `tools/include/perf_counters/` (namespace `llk::perf::router`), described in its [README](../../tools/include/perf_counters/README.md). The python reader is `tools/python/tt_llk_perf/`, see its [README](../../tools/python/tt_llk_perf/README.md). The metal consumer is `tt_metal/hw/inc/internal/profiler/router_counters.hpp`, hooked in the BRISC kernel entry (through `tile_counters.hpp`) and the Quasar DM0 firmware.
 
+Harness: `--perf-router-counters`, see [performance_counters.md](performance_counters.md#other-counter-families).
+
 ## 4. Using it in tt-metal
 
 ```bash
