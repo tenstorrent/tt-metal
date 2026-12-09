@@ -151,6 +151,8 @@ public:
     // - drive_host_traffic: call between launch_programs and wait_for_programs. The host issues the requests while
     //   the kernels run, and returns once every request has completed.
     void start_host_traffic_services();
+    // exp 09: services on a Tensix core run in the test's own program; set them up before the programs are built.
+    void prepare_in_program_host_rdma_services();
     void drive_host_traffic() { host_rdma_driver_.drive(); }
 
     void wait_for_programs() { fixture_->wait_for_programs(); }

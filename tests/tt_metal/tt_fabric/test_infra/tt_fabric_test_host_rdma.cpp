@@ -308,6 +308,24 @@ void HostRdmaDriver::drive_scheduled() {
     stop_services();
 }
 
+uint32_t HostRdmaDriver::create_in_program_service(
+    tt_metal::distributed::MeshDevice& mesh_device,
+    ChipId src_chip,
+    const tt_metal::distributed::MeshCoordinate& src_coord,
+    tt_metal::CoreCoord logical_core) {
+    if (const auto it = services_.find(src_chip); it != services_.end()) {
+        return it->second.service->layout_address();
+    }
+    Service entry;
+    entry.submesh = mesh_device.create_submesh(tt_metal::distributed::MeshShape(1, 1), src_coord);
+    entry.service =
+        host_rdma::HostRdmaService::create(entry.submesh, logical_core, host_rdma::ServiceCore::TensixInCallerProgram);
+    log_info(tt::LogTest, "host_rdma: set up {} (kernel in the test's program)", entry.service->describe());
+    const uint32_t layout = entry.service->layout_address();
+    services_.emplace(src_chip, std::move(entry));
+    return layout;
+}
+
 void HostRdmaDriver::stop_services() {
     for (auto& [chip, entry] : services_) {
         // The service goes before the submesh it runs on.

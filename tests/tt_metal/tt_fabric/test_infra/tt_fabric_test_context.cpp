@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "tt_metal/fabric/host_rdma/host_rdma.hpp"
 #include <tt_stl/reflection.hpp>
 #include "tests/tt_metal/tt_fabric/test_infra/tt_fabric_test_context.hpp"
 
@@ -592,9 +593,37 @@ void TestContext::initialize_bandwidth_results_csv_file() {
     bandwidth_results_manager_->initialize_results_csv_file(this->telemetry_enabled_);
 }
 
+void TestContext::prepare_in_program_host_rdma_services() {
+    std::map<tt::ChipId, std::pair<uint32_t, uint32_t>> chosen;
+    for (const PendingHostRdmaFlow& pending : pending_host_rdma_flows_) {
+        const auto& schedule = pending.flow.schedule;
+        if (!schedule.has_value() || !schedule->service_core.has_value()) {
+            continue;
+        }
+        const auto xy = schedule->service_core.value();
+        const auto [it, inserted] = chosen.emplace(pending.flow.src_chip, xy);
+        TT_FATAL(it->second == xy, "Chip {}: its host_rdma flows name different service cores", pending.flow.src_chip);
+        if (!inserted) {
+            continue;
+        }
+        const CoreCoord core{xy.first, xy.second};
+        auto& device = test_devices_.at(pending.flow.src_coord);
+        TT_FATAL(
+            !device.get_senders().contains(core) && !device.get_receivers().contains(core) &&
+                !device.get_stimuli().contains(core),
+            "Chip {}: host_rdma service core {} is already a test worker",
+            pending.flow.src_chip,
+            core.str());
+        const uint32_t layout = host_rdma_driver_.create_in_program_service(
+            fixture_->get_mesh_device(), pending.flow.src_chip, pending.flow.src_coord, core);
+        device.add_shared_kernel_core({.src = tt::tt_fabric::host_rdma::kServiceKernelSource}, core, {layout});
+    }
+}
+
 void TestContext::compile_programs() {
     namespace perf_bd = tt::tt_fabric::fabric_tests::perf_breakdown;
     fixture_->setup_workload();
+    prepare_in_program_host_rdma_services();
     const bool latency_mode = performance_test_mode_ == PerformanceTestMode::LATENCY;
     const bool enable_kernel_benchmark =
         skip_packet_validation_ || (performance_test_mode_ == PerformanceTestMode::BANDWIDTH);

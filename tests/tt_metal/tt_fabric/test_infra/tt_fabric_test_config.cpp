@@ -192,6 +192,10 @@ ParsedTrafficPatternConfig YamlConfigParser::parse_traffic_pattern_config(const 
                 schedule.burst_period = parse_scalar<uint32_t>(field.second);
             } else if (key == "gate_block") {
                 schedule.gate_block = parse_scalar<uint32_t>(field.second);
+            } else if (key == "service_core") {
+                const auto xy = field.second.as<std::vector<uint32_t>>();
+                TT_FATAL(xy.size() == 2, "'schedule.service_core' is a Tensix logical core [x, y]");
+                schedule.service_core = std::make_pair(xy[0], xy[1]);
             } else {
                 TT_THROW("Unsupported 'schedule' field '{}'", key);
             }

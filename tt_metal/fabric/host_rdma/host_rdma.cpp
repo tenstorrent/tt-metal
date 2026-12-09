@@ -55,7 +55,7 @@ std::unique_ptr<tt_metal::distributed::MeshWorkload> launch_on_tensix(
     tt_metal::Program program = tt_metal::CreateProgram();
     const auto kernel = tt_metal::CreateKernel(
         program,
-        "tt_metal/fabric/impl/kernels/host_rdma_service.cpp",
+        kServiceKernelSource,
         logical_core,
         tt_metal::DataMovementConfig{
             .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
@@ -75,7 +75,7 @@ std::unique_ptr<tt_metal::Program> launch_on_dram(
     // A DRAM-core kernel is not given the fabric defines (the packet header's routing mode) by its build.
     const auto kernel = tt_metal::CreateKernel(
         *program,
-        "tt_metal/fabric/impl/kernels/host_rdma_service.cpp",
+        kServiceKernelSource,
         logical_core,
         tt_metal::DramConfig{
             .noc = noc,
@@ -99,14 +99,17 @@ std::unique_ptr<ServiceKernel> launch_service_kernel(
     kernel->core = core;
     if (core == ServiceCore::Dram) {
         kernel->program = launch_on_dram(mesh_device, logical_core, dram_noc, layout_addr);
-    } else {
+    } else if (core == ServiceCore::Tensix) {
         kernel->workload = launch_on_tensix(mesh_device, logical_core, layout_addr);
-    }
+    }  // TensixInCallerProgram: the caller launches the kernel in its own program.
     return kernel;
 }
 
 // Waits for the service kernel to exit. The caller has told it to terminate.
 void finish_service_kernel(tt_metal::distributed::MeshDevice& mesh_device, const ServiceKernel& kernel) {
+    if (kernel.core == ServiceCore::TensixInCallerProgram) {
+        return;  // The caller waits for its own program.
+    }
     if (kernel.core == ServiceCore::Dram) {
         tt_metal::slow_dispatch::WaitProgramDone(*mesh_device.get_devices().front(), *kernel.program);
     } else {

@@ -99,6 +99,14 @@ public:
     // Starts the host_rdma service on every chip a flow sends from, each on a one-chip submesh of `mesh_device`. Call
     // with the fabric up and before the test's programs are launched. Does nothing without flows.
     void start_services(tt_metal::distributed::MeshDevice& mesh_device);
+    // exp 09: sets up a service on Tensix `logical_core` of the flow's source chip whose kernel the test adds to its
+    // own program (host_rdma::ServiceCore::TensixInCallerProgram). Returns the kernel's runtime arg (layout address).
+    // Call before the test's programs are built; start_services then keeps it.
+    uint32_t create_in_program_service(
+        tt_metal::distributed::MeshDevice& mesh_device,
+        ChipId src_chip,
+        const tt_metal::distributed::MeshCoordinate& src_coord,
+        tt_metal::CoreCoord logical_core);
 
     // Returns once every request of every flow has completed, then stops the services. Does nothing without flows.
     void drive();

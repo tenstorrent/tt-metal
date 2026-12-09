@@ -36,7 +36,14 @@ class MeshDevice;
 namespace tt::tt_fabric::host_rdma {
 
 // Where the request service runs. For Dram, `logical_core` is a DRAM-logical coordinate (x = bank, y = endpoint).
-enum class ServiceCore { Tensix, Dram };
+// TensixInCallerProgram: a Tensix core whose service kernel the caller adds to its own program (kKernelSource, runtime
+// args {layout_address()}, one data-movement RISC) instead of the service launching it. The destructor still tells it
+// to terminate; the caller's own wait for its program then ends it. For callers whose fast-dispatch programs use the
+// device while the service runs: a separately enqueued persistent workload (Tensix) would sit ahead of them on the
+// same command queue, and slow dispatch beside fast dispatch is allowed for DRAM-only programs only
+// (slow_dispatch.cpp, program_targets_only_dram_cores).
+enum class ServiceCore { Tensix, Dram, TensixInCallerProgram };
+inline constexpr const char* kServiceKernelSource = "tt_metal/fabric/impl/kernels/host_rdma_service.cpp";
 
 // The running service kernel, as launched on either kind of core.
 struct ServiceKernel;
@@ -86,6 +93,8 @@ public:
 
     FabricNodeId node() const { return node_; }
     std::string describe() const;
+    // The service layout's L1 address: the runtime arg of a TensixInCallerProgram service kernel.
+    uint32_t layout_address() const { return layout_addr_; }
 
 private:
     struct Channel {
