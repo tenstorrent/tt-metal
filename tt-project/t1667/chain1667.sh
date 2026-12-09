@@ -65,7 +65,10 @@ say "chain1667: commit ${C:0:12}${FSDP:+, sharded DiT weights pinned to $FSDP}; 
 wait_free() {  # the lock is free and nobody queues, and the box may run a test step: once a minute, 10 hours at most
   local what=$1 n=0 odd=0 rc
   while :; do
-    $TTP lock --probe $LOCK > $D/chain/probe.out 2>&1; rc=$?
+    # queue order (coordinator, 17:10 EST 12-09): task 1672's jobs go first. While it runs, the lock is taken only when
+    # it is free and nobody queues; else this chain queues in arrival order (QUEUE=1: the lock call waits its turn)
+    QUEUE=; case $($TTP task FastH3 show 1672 2>/dev/null | grep -m 1 -o 'status: [a-z_]*') in ''|'status: running') ;; *) QUEUE=1 ;; esac
+    if [ -n "$QUEUE" ]; then rc=0; else $TTP lock --probe $LOCK > $D/chain/probe.out 2>&1; rc=$?; fi
     if [ $rc = 0 ]; then
       $TTP occupancy $BOX --step test > $D/chain/occupancy.out 2>&1; rc=$?
       [ $rc = 0 ] && return 0
@@ -85,8 +88,8 @@ locked() {  # locked <name> <command...>: under the box's lock after a fresh wai
   while :; do
     wait_free $name || return $?
     echo "--- $name: $(date -u '+%F %T') UTC" >> $D/chain/$name.log
-    # --timeout: when another job took the lock since the probe, give up (75) and wait again, never queue ahead of others
-    $TTP lock --timeout 20 $LOCK -- "$@" >> $D/chain/$name.log 2>&1; rc=$?
+    # --timeout 20: when another job took the lock since the probe, give up (75) and wait again; 1520 when it queues
+    $TTP lock --timeout ${QUEUE:+15}20 $LOCK -- "$@" >> $D/chain/$name.log 2>&1; rc=$?
     [ $rc = 75 ] || return $rc
     n=$((n + 1)); [ $n -ge 120 ] && return 75
     say "$name: busy or asked to yield (75), round $n of 120: $(grep -a . $D/chain/$name.log | tail -n 1 | cut -c1-200); again in 60 s"
