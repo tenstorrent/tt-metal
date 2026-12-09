@@ -267,12 +267,20 @@ def replicated(mesh_device, data, dtype, layout=ttnn.ROW_MAJOR_LAYOUT):
 
 
 def load_streams(
-    mesh_device, layer, split="tp32", root=prepare.DEFAULT_OUT, dense=False, shared_group=prepare.GROUP_SHARED
+    mesh_device,
+    layer,
+    split="tp32",
+    root=prepare.DEFAULT_OUT,
+    dense=False,
+    shared_group=prepare.GROUP_SHARED,
+    model="backbone",
 ):
     """The layer's two weight streams as mesh tensors with one shard per chip (fused/moe/prepare.py's files).
     The files' stamp is compared first with what this half is about to run (prepare.check_stamp: the split, the
-    entries, the shared expert's group, the format): files of another container are refused, not read."""
-    prepare.check_stamp(root, layer, split, dense=dense, shared_group=shared_group)
+    entries, the shared expert's group, the format): files of another container are refused, not read. So are files
+    whose model record is not the checkpoint ``model`` names (prepare.py's docstring: "backbone", the run's
+    checkpoint, by default; a record; None where the caller's own stamp covers the files)."""
+    prepare.check_stamp(root, layer, split, dense=dense, shared_group=shared_group, model=model)
     chips = mesh_device.get_num_devices()
     out = []
     for which in (0, 1):
