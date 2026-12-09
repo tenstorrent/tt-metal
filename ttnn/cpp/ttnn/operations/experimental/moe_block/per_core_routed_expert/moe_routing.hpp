@@ -31,6 +31,11 @@ namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 // per_core_routed_expert_moe reads rows from such a tensor directly: no untilize of the transported rows.
 ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x);
 
+// moe_pack_rows of x [..., H, rows, d] (dims before the heads 1) into two tensors in one program: heads
+// [0, split_heads) and [split_heads, H) (0 < split_heads < H), e.g. to move them by separate transports.
+// per_core_routed_expert_moe reads the two (gathered) parts as dispatched_buffer and dispatched_buffer_tail.
+std::tuple<ttnn::Tensor, ttnn::Tensor> moe_pack_rows_split(const ttnn::Tensor& x, uint32_t split_heads);
+
 // The gate [d, E] or [H, d, E] (host, FLOAT32) split into bf16 pieces for moe_router: a host TILE BFLOAT16 tensor
 // [H, kGatePieces * d, E] (kGatePieces = 7) to move to the device (or shard like the gate). Once per gate.
 ttnn::Tensor prepare_moe_router_gate(const ttnn::Tensor& gate);
@@ -63,6 +68,29 @@ ttnn::Tensor moe_router_packed(
     uint32_t n_activated_experts,
     float route_scale = 1.0f,
     const std::string& score_func = "sigmoid");
+
+// moe_router_packed and an all-gather of `rows` (e.g. a part of the packed x) in one program for the router scores
+// (Blackhole): the all-gather (all_gather_async's minimal default, on its worker and mux cores in the last rows of the
+// grid) moves the rows while the router scores run on the other cores; the top-k and the weights follow as in
+// moe_router_packed. The routing is moe_router_packed's exactly. The all-gather takes all_gather_async's arguments.
+// Returns (routing, gathered rows).
+std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_packed_all_gather(
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& gate,
+    const ttnn::Tensor& bias,
+    uint32_t n_activated_experts,
+    const ttnn::Tensor& rows,
+    int32_t dim,
+    uint32_t cluster_axis,
+    const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
+    const std::optional<GlobalSemaphore>& barrier_semaphore = std::nullopt,
+    uint32_t num_links = 1,
+    ttnn::ccl::Topology topology = ttnn::ccl::Topology::Ring,
+    float route_scale = 1.0f,
+    const std::string& score_func = "sigmoid",
+    std::optional<uint32_t> chunks_per_sync = std::nullopt,
+    std::optional<uint32_t> num_workers_per_link = std::nullopt,
+    std::optional<uint32_t> num_buffers_per_channel = std::nullopt);
 
 // Routing index (Blackhole): indices [..., k] uint32 ROW_MAJOR (row r = token row r of the expert input x; an id >=
 // num_experts is not routed), global_expert_idx_table [L] (local expert -> global expert, as for
@@ -123,9 +151,11 @@ ttnn::Tensor moe_routed_combine(
 
 namespace ttnn {
 using operations::experimental::moe_block::per_core_routed_expert::moe_pack_rows;
+using operations::experimental::moe_block::per_core_routed_expert::moe_pack_rows_split;
 using operations::experimental::moe_block::per_core_routed_expert::moe_routed_combine;
 using operations::experimental::moe_block::per_core_routed_expert::moe_router;
 using operations::experimental::moe_block::per_core_routed_expert::moe_router_packed;
+using operations::experimental::moe_block::per_core_routed_expert::moe_router_packed_all_gather;
 using operations::experimental::moe_block::per_core_routed_expert::moe_routing_index;
 using operations::experimental::moe_block::per_core_routed_expert::moe_routing_index_all_gather;
 using operations::experimental::moe_block::per_core_routed_expert::prepare_moe_router_gate;

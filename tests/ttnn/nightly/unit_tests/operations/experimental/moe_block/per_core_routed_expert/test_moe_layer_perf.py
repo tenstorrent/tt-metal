@@ -138,7 +138,7 @@ class Layer:
     def untilize(self, x_all):
         return ttnn.to_layout(ttnn.reshape(x_all, [HEADS_PER_DEVICE * self.n, D]), ttnn.ROW_MAJOR_LAYOUT)
 
-    def experts(self, x_rows, index):
+    def experts(self, x_rows, index, x_tail=None):
         counts, offsets, x_row_index, _ = index
         return ops.per_core_routed_expert_moe(
             x_rows,
@@ -152,6 +152,7 @@ class Layer:
             compute_kernel_config=self.compute,
             activation=ttnn.RoutedExpertActivation.SwiGluOai,
             x_row_index=x_row_index,
+            dispatched_buffer_tail=x_tail,
         )
 
     def combine(self, y, index, w_all):
@@ -160,6 +161,28 @@ class Layer:
     def reduce_scatter(self, combined):
         return self.ccl.reduce_scatter(
             ttnn.reshape(combined, [1, HEADS_PER_DEVICE, self.n, D]), dim=2, mesh_axis=RING_AXIS
+        )
+
+    def router_gather_rows(self, x, rows, num_workers_per_link=None):
+        """The packed router while `rows` (a part of the packed x) is all-gathered over the ring (one program for the
+        router scores and the all-gather)."""
+        hyper = self.ccl.get_ag_hyperparams(rows.shape)
+        if num_workers_per_link is not None:
+            hyper["num_workers_per_link"] = num_workers_per_link
+        return ops.moe_router_packed_all_gather(
+            ttnn.reshape(x, [HEADS_PER_DEVICE, self.rows, D]),
+            self.gate,
+            self.bias,
+            TOP_K,
+            rows,
+            2,
+            RING_AXIS,
+            self.ccl.get_ag_ping_pong_semaphore(RING_AXIS),
+            barrier_semaphore=self.ccl.get_barrier_semaphore(RING_AXIS),
+            num_links=self.ccl.num_links,
+            topology=self.ccl.topology,
+            route_scale=ROUTE_SCALE,
+            **hyper,
         )
 
     def index_gather_rows(self, ids_all, x):
@@ -202,6 +225,19 @@ class Layer:
             index = self.index(ids_all)
         y = self.experts(x_all if pack_x else self.untilize(x_all), index)
         return self.reduce_scatter(self.combine(y, index, w_all))
+
+    def layer_split_front(self, x, split=1, num_workers_per_link=2):
+        """The "all" layer with x's all-gather split by heads: heads [0, split) travel during the router scores
+        (moe_router_packed_all_gather), heads [split, H) during the routing index (moe_routing_index_all_gather);
+        the experts read the two gathered parts. split 0 or H: the "all" layer."""
+        if split in (0, HEADS_PER_DEVICE):
+            return self.layer(x, pack_x=True, pack_routing=True, overlap=True)
+        x_first, x_rest = ops.moe_pack_rows_split(x, split)
+        routing, x_first_all = self.router_gather_rows(x, x_first, num_workers_per_link)
+        routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
+        index, x_rest_all = self.index_gather_rows(routing_all, x_rest)
+        y = self.experts(x_first_all, index, x_tail=x_rest_all)
+        return self.reduce_scatter(self.combine(y, index, routing_all))
 
     def stage_times(self):
         """Each baseline stage alone, traced, on the outputs of the stages before it."""
@@ -252,6 +288,30 @@ class Layer:
             "combine, then reduce-scatter": t(lambda: self.reduce_scatter(self.combine(y, index, routing_all))),
         }
 
+    def split_stage_times(self, split=1, num_workers_per_link=None):
+        """The split front's stages, each alone, traced."""
+        x = self.x
+        x_first, x_rest = ops.moe_pack_rows_split(x, split)
+        routing, x_first_all = self.router_gather_rows(x, x_first, num_workers_per_link)
+        routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
+        index, x_rest_all = self.index_gather_rows(routing_all, x_rest)
+        t = lambda fn: traced_ms(self.mesh, fn)  # noqa: E731
+        w = "" if num_workers_per_link is None else f", {num_workers_per_link} workers a link"
+        return {
+            f"pack x split ({split})": t(lambda: ops.moe_pack_rows_split(x, split)),
+            f"x[:{split}] all-gather alone{w}": t(
+                lambda: self.ccl.all_gather(
+                    x_first, dim=2, mesh_axis=RING_AXIS, use_hyperparams=True, num_workers_per_link=num_workers_per_link
+                )
+            ),
+            f"packed router + x[:{split}] all-gather{w}": t(
+                lambda: self.router_gather_rows(x, x_first, num_workers_per_link)
+            ),
+            f"x[{split}:] all-gather alone": t(lambda: self.gather_rows(x_rest)),
+            f"index + x[{split}:] all-gather": t(lambda: self.index_gather_rows(routing_all, x_rest)),
+            f"experts (two x parts)": t(lambda: self.experts(x_first_all, index, x_tail=x_rest_all)),
+        }
+
     def to_host(self, out):
         dims = [None, None]
         dims[HEAD_AXIS], dims[RING_AXIS] = 1, 2
@@ -266,7 +326,14 @@ VARIANTS = {
     "overlap": lambda layer, x: layer.layer(x, pack_x=True, overlap=True),
     "pack_routing": lambda layer, x: layer.layer(x, pack_x=True, pack_routing=True),
     "all": lambda layer, x: layer.layer(x, pack_x=True, pack_routing=True, overlap=True),
+    # the chosen split: 1 of 3 heads with the router scores, its all-gather on 2 workers a link (one grid row)
+    "split_front": lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2),
+    "split_front_w3": lambda layer, x: layer.layer_split_front(x, split=1),
+    "split_front2": lambda layer, x: layer.layer_split_front(x, split=2),
+    "split_front2_w2": lambda layer, x: layer.layer_split_front(x, split=2, num_workers_per_link=2),
 }
+# the split stages timed with each split variant: (split, num_workers_per_link)
+SPLIT_STAGES = {"split_front": (1, 2), "split_front_w3": (1, None), "split_front2": (2, None), "split_front2_w2": (2, 2)}
 
 
 def pcc_rmse(got, want):
@@ -281,9 +348,10 @@ def pcc_rmse(got, want):
     [
         "base",
         "base,pack_x,overlap,pack_routing,all",
-        "base,all",
+        "base,all,split_front",
+        "all,split_front,split_front_w3,split_front2,split_front2_w2",
     ],
-    ids=["baseline_stages", "variants", "opt"],
+    ids=["baseline_stages", "variants", "opt", "split_sweep"],
 )
 # (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)
 @pytest.mark.parametrize("rows", [7264, 14528], ids=["rows7264", "rows14528"])
@@ -316,6 +384,46 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
         ms = traced_ms(mesh_device, lambda: fn(layer, layer.x))
         logger.info(f"MOE LAYER {name}: {ms:.3f} ms per layer ({msg})")
     stages = layer.stage_times() if variants == "base" else layer.opt_stage_times()
+    for name in names:
+        if name in SPLIT_STAGES:
+            stages.update(layer.split_stage_times(*SPLIT_STAGES[name]))
     if stages:
         for k, v in stages.items():
             logger.info(f"MOE STAGE {k}: {v if isinstance(v, str) else f'{v:.3f} ms'}")
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param((4, 8), ring_params_8k_req_exact_devices, id="4x8")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(900)
+def test_moe_split_front(mesh_device, device_params):
+    """The split front's ops: moe_router_packed_all_gather's routing is moe_router_packed's and its gathered rows the
+    all-gather's; moe_pack_rows_split's parts are moe_pack_rows's heads; the layer with x's all-gather split at every
+    head (and with fewer all-gather workers) is the "all" layer bit for bit."""
+    layer = Layer(mesh_device, 1024)
+    x = layer.x
+
+    def per_device(t):  # [devices, ...]
+        return ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+
+    packed = ops.moe_pack_rows(x)
+    x3 = ttnn.reshape(x, [HEADS_PER_DEVICE, layer.rows, D])
+    want_routing = per_device(ops.moe_router_packed(x3, layer.gate, layer.bias, TOP_K, route_scale=ROUTE_SCALE))
+    want_all = per_device(layer.gather_rows(packed))  # [devices, H, n * d / 32, 32]
+    want_packed = per_device(packed)
+    for split in range(1, HEADS_PER_DEVICE):
+        first, rest = ops.moe_pack_rows_split(x, split)
+        got = torch.cat([per_device(first), per_device(rest)], dim=1)
+        assert torch.equal(got, want_packed), f"moe_pack_rows_split {split}"
+        for workers in (None, 2):
+            routing, first_all = layer.router_gather_rows(x, first, workers)
+            assert torch.equal(per_device(routing), want_routing), f"routing, split {split}"
+            assert torch.equal(per_device(first_all), want_all[:, :split]), f"gathered rows, split {split}"
+    ref = layer.to_host(VARIANTS["all"](layer, x)).float()
+    for split in range(HEADS_PER_DEVICE + 1):
+        for workers in (None, 2):
+            out = layer.to_host(layer.layer_split_front(x, split, workers)).float()
+            assert torch.equal(out, ref), f"layer, split {split}, {workers} workers a link"

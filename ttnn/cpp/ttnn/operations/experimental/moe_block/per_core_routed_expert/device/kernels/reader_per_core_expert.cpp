@@ -38,6 +38,7 @@ void kernel_main() {
     constexpr uint32_t plan_capacity = get_named_compile_time_arg_val("plan_capacity");
     constexpr uint32_t max_rows = get_named_compile_time_arg_val("max_rows");
     constexpr uint32_t x_rows = get_named_compile_time_arg_val("x_rows");
+    constexpr uint32_t x_head_rows = get_named_compile_time_arg_val("x_head_rows");  // rows in x; the rest: x_tail
     constexpr uint32_t x_page_rows = get_named_compile_time_arg_val("x_page_rows");  // rows per page of x
     constexpr bool x_indexed = get_named_compile_time_arg_val("x_indexed") != 0;
     constexpr uint32_t row_index_bytes = get_named_compile_time_arg_val("row_index_bytes");
@@ -52,6 +53,7 @@ void kernel_main() {
     constexpr auto gate_args = TensorAccessorArgs<offsets_args.next_compile_time_args_offset()>();
     constexpr auto up_args = TensorAccessorArgs<gate_args.next_compile_time_args_offset()>();
     constexpr auto row_index_args = TensorAccessorArgs<up_args.next_compile_time_args_offset()>();
+    constexpr auto x_tail_args = TensorAccessorArgs<row_index_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t ROW_BYTES = d_tiles * 32 * 2;  // one bf16 row of x
     constexpr uint32_t GU_WIDTH = 2 * block_tiles;
@@ -66,6 +68,7 @@ void kernel_main() {
     const auto gate_acc = TensorAccessor(gate_args, get_common_arg_val<uint32_t>(4), weight_tile_bytes);
     const auto up_acc = TensorAccessor(up_args, get_common_arg_val<uint32_t>(5), weight_tile_bytes);
     const auto row_index_acc = TensorAccessor(row_index_args, get_common_arg_val<uint32_t>(6), row_index_bytes);
+    const auto x_tail_acc = TensorAccessor(x_tail_args, get_common_arg_val<uint32_t>(7), x_page_rows * ROW_BYTES);
 
     Noc noc;
     CircularBuffer cbx(cb_x_rm), cbgu(cb_gate_up), cbplan(cb_plan), cbrouting(cb_routing), cbids(cb_row_ids);
@@ -161,12 +164,22 @@ void kernel_main() {
                 if (id >= x_rows) {  // out-of-range row id: not read (its output row is garbage)
                     continue;
                 }
-                noc.async_read(
-                    x_acc,
-                    CoreLocalMem<uint32_t>(l1 + r * ROW_BYTES),
-                    ROW_BYTES,
-                    {.page_id = id / x_page_rows, .offset_bytes = (id % x_page_rows) * ROW_BYTES},
-                    {});
+                if (x_head_rows >= x_rows || id < x_head_rows) {
+                    noc.async_read(
+                        x_acc,
+                        CoreLocalMem<uint32_t>(l1 + r * ROW_BYTES),
+                        ROW_BYTES,
+                        {.page_id = id / x_page_rows, .offset_bytes = (id % x_page_rows) * ROW_BYTES},
+                        {});
+                } else {
+                    const uint32_t tail_id = id - x_head_rows;
+                    noc.async_read(
+                        x_tail_acc,
+                        CoreLocalMem<uint32_t>(l1 + r * ROW_BYTES),
+                        ROW_BYTES,
+                        {.page_id = tail_id / x_page_rows, .offset_bytes = (tail_id % x_page_rows) * ROW_BYTES},
+                        {});
+                }
             }
             noc.async_read_barrier();
             cbx.push_back(d_tiles);

@@ -11,13 +11,20 @@
 
 #include "device/kernels/moe_router_split.hpp"
 #include "device/moe_routing_device_operation.hpp"
+#include "device/moe_router_scores_all_gather_device_operation.hpp"
 #include "device/moe_routing_index_all_gather_device_operation.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/reduction/topk/topk.hpp"
 
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
-ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x) { return ttnn::prim::moe_pack_rows(x); }
+ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x) { return ttnn::prim::moe_pack_rows(x).front(); }
+
+std::tuple<ttnn::Tensor, ttnn::Tensor> moe_pack_rows_split(const ttnn::Tensor& x, uint32_t split_heads) {
+    TT_FATAL(split_heads > 0, "moe_pack_rows_split: split_heads must be > 0 (use moe_pack_rows)");
+    auto out = ttnn::prim::moe_pack_rows(x, split_heads);
+    return {out[0], out[1]};
+}
 
 ttnn::Tensor prepare_moe_router_gate(const ttnn::Tensor& gate) {
     using namespace tt::tt_metal;
@@ -71,6 +78,8 @@ namespace {
 // The router: scores, ttnn.topk of the biased scores (top k + 1; the weights op puts ties in expert order and
 // selects a row with a tie across the cut again), then the weights of the selected experts: [weights, indices] or,
 // packed, [routing].
+// scores_fn(x3, bias3, apply_sigmoid) -> (scores, biased scores) [H, T, E]
+template <typename ScoresFn>
 std::vector<ttnn::Tensor> route(
     const ttnn::Tensor& x,
     const ttnn::Tensor& gate,
@@ -78,7 +87,8 @@ std::vector<ttnn::Tensor> route(
     uint32_t n_activated_experts,
     float route_scale,
     const std::string& score_func,
-    bool packed) {
+    bool packed,
+    ScoresFn&& scores_fn) {
     TT_FATAL(
         score_func == "sigmoid" || score_func == "softmax",
         "score_func must be \"sigmoid\" or \"softmax\", got \"{}\"",
@@ -90,7 +100,7 @@ std::vector<ttnn::Tensor> route(
     const ttnn::Tensor x3 = xs.rank() == 2 ? ttnn::reshape(x, ttnn::Shape({1, tokens, xs[-1]})) : x;
     const ttnn::Tensor bias3 =
         bias.logical_shape().rank() == 2 ? ttnn::reshape(bias, ttnn::Shape({1, 1, experts})) : bias;
-    auto [scores, biased] = ttnn::prim::moe_router_scores(x3, gate, bias3, score_func == "sigmoid");
+    auto [scores, biased] = scores_fn(x3, bias3, score_func == "sigmoid");
     // top_k + 1 (not stable): the weights op restores the tie rule (a tie across the cut shows as equal k-th and
     // (k + 1)-th values)
     auto top = ttnn::topk(biased, n_activated_experts + 1, -1, /*largest=*/true, /*sorted=*/true);
@@ -101,6 +111,27 @@ std::vector<ttnn::Tensor> route(
     scores.deallocate();
     top[1].deallocate();
     return out;
+}
+
+std::vector<ttnn::Tensor> route(
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& gate,
+    const ttnn::Tensor& bias,
+    uint32_t n_activated_experts,
+    float route_scale,
+    const std::string& score_func,
+    bool packed) {
+    return route(
+        x,
+        gate,
+        bias,
+        n_activated_experts,
+        route_scale,
+        score_func,
+        packed,
+        [&](const ttnn::Tensor& x3, const ttnn::Tensor& bias3, bool apply_sigmoid) {
+            return ttnn::prim::moe_router_scores(x3, gate, bias3, apply_sigmoid);
+        });
 }
 
 }  // namespace
@@ -132,6 +163,57 @@ ttnn::Tensor moe_router_packed(
         return ttnn::reshape(out[0], ttnn::Shape({x.logical_shape()[-2], 3 * n_activated_experts}));
     }
     return out[0];
+}
+
+std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_packed_all_gather(
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& gate,
+    const ttnn::Tensor& bias,
+    uint32_t n_activated_experts,
+    const ttnn::Tensor& rows,
+    int32_t dim,
+    uint32_t cluster_axis,
+    const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
+    const std::optional<GlobalSemaphore>& barrier_semaphore,
+    uint32_t num_links,
+    ttnn::ccl::Topology topology,
+    float route_scale,
+    const std::string& score_func,
+    std::optional<uint32_t> chunks_per_sync,
+    std::optional<uint32_t> num_workers_per_link,
+    std::optional<uint32_t> num_buffers_per_channel) {
+    std::optional<ttnn::Tensor> gathered;
+    auto out = route(
+        x,
+        gate,
+        bias,
+        n_activated_experts,
+        route_scale,
+        score_func,
+        true,
+        [&](const ttnn::Tensor& x3, const ttnn::Tensor& bias3, bool apply_sigmoid) {
+            auto r = ttnn::prim::moe_router_scores_all_gather(
+                x3,
+                gate,
+                bias3,
+                apply_sigmoid,
+                rows,
+                dim,
+                cluster_axis,
+                multi_device_global_semaphore,
+                barrier_semaphore,
+                num_links,
+                topology,
+                chunks_per_sync,
+                num_workers_per_link,
+                num_buffers_per_channel);
+            gathered = r[2];
+            return std::tuple<ttnn::Tensor, ttnn::Tensor>{r[0], r[1]};
+        });
+    ttnn::Tensor routing = x.logical_shape().rank() == 2
+                               ? ttnn::reshape(out[0], ttnn::Shape({x.logical_shape()[-2], 3 * n_activated_experts}))
+                               : out[0];
+    return {routing, *gathered};
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> moe_routing_index(

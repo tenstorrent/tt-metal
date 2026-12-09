@@ -545,6 +545,8 @@ def test_deepseek_prefill_names():
         "moe_router_packed",
         "moe_routing_index",
         "moe_routing_index_all_gather",
+        "moe_pack_rows_split",
+        "moe_router_packed_all_gather",
         "moe_routed_combine",
     ):
         assert callable(getattr(ttnn.experimental.moe_block, name)), name

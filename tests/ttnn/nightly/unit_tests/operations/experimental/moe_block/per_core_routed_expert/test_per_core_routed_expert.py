@@ -296,6 +296,20 @@ def test_moe_pack_rows(mesh_device, device_params, d):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
+@pytest.mark.parametrize("shape, split", [((1, 3, 96, 256), 1), ((1, 3, 96, 256), 2), ((5, 64, 128), 3)])
+@pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
+def test_moe_pack_rows_split(mesh_device, device_params, shape, split):
+    """moe_pack_rows_split: moe_pack_rows's heads [0, split) and [split, H), as two tensors."""
+    x = torch.randn(*shape, generator=torch.Generator().manual_seed(3)).bfloat16()
+    x_tt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    want = ttnn.to_torch(ttnn.experimental.moe_block.moe_pack_rows(x_tt))
+    first, rest = ttnn.experimental.moe_block.moe_pack_rows_split(x_tt, split)
+    assert first.shape[-3] == split and rest.shape[-3] == shape[-3] - split
+    assert torch.equal(ttnn.to_torch(first), want[..., :split, :, :])
+    assert torch.equal(ttnn.to_torch(rest), want[..., split:, :, :])
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_per_core_routed_expert_packed_x(mesh_device, device_params):
     """x as moe_pack_rows's packed rows gives the same output as row-major x, bit for bit."""
@@ -330,7 +344,20 @@ def test_per_core_routed_expert_packed_x(mesh_device, device_params):
         ttnn.to_torch(ttnn.experimental.moe_block.per_core_routed_expert_moe(x_in, *rest, **kw))
         for x_in in (dev(x, ttnn.bfloat16), packed)
     ]
+    # x in two parts (dispatched_buffer_tail): row-major at an odd row, packed at a head split ([2, 160, d] heads)
+    first, second = ttnn.experimental.moe_block.moe_pack_rows_split(
+        dev(x.reshape(2, tokens // 2, d), ttnn.bfloat16, ttnn.TILE_LAYOUT), 1
+    )
+    for x_in, x_tail in ((dev(x[:101], ttnn.bfloat16), dev(x[101:], ttnn.bfloat16)), (first, second)):
+        outs.append(
+            ttnn.to_torch(
+                ttnn.experimental.moe_block.per_core_routed_expert_moe(
+                    x_in, *rest, **kw, dispatched_buffer_tail=x_tail
+                )
+            )
+        )
     valid = torch.zeros(experts * cap, dtype=torch.bool)
     for e in range(experts):
         valid[e * cap : e * cap + counts[e]] = True
-    assert torch.equal(outs[0][valid], outs[1][valid])
+    for i in range(1, len(outs)):
+        assert torch.equal(outs[0][valid], outs[i][valid]), i

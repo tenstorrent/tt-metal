@@ -43,6 +43,13 @@ struct MoeRouterScoresDeviceOperation {
         const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
 };
 
+// The router scores' program on the cores [0, grid_size.x) x [0, grid_size.y) (the rest stay free, e.g. for a CCL).
+tt::tt_metal::ProgramDescriptor router_scores_descriptor(
+    const MoeRouterScoresDeviceOperation::operation_attributes_t& op,
+    const MoeRouterScoresDeviceOperation::tensor_args_t& t,
+    MoeRouterScoresDeviceOperation::tensor_return_value_t& out,
+    CoreCoord grid_size);
+
 // (scores [H, T, E] fp32 TILE, selected / selected_values: ttnn.topk's ids / values of the biased scores
 // [H, T, top_k + 1] UINT32 / fp32 TILE (not stable: ties are resolved here), biased scores [H, T, E] fp32 TILE) ->
 // (weights fp32, indices uint32) [H, rows_per_head, top_k] ROW_MAJOR, or packed: (routing) [H, rows_per_head,
@@ -136,16 +143,19 @@ struct MoeRoutedCombineDeviceOperation {
 };
 
 // x [..., rows, d] bf16 TILE -> [..., rows * d / 32, 32] bf16 TILE whose 2 KB pages hold x's rows row-major.
+// split_heads > 0 (x [..., H, rows, d] with leading dims 1): two outputs, heads [0, split_heads) and
+// [split_heads, H) ([..., split_heads, rows * d / 32, 32] and [..., H - split_heads, ...]), in one program.
 struct MoePackRowsDeviceOperation {
     struct operation_attributes_t {
-        static constexpr auto attribute_names = std::forward_as_tuple();
-        auto attribute_values() const { return std::forward_as_tuple(); }
+        uint32_t split_heads = 0;
+        static constexpr auto attribute_names = std::forward_as_tuple("split_heads");
+        auto attribute_values() const { return std::forward_as_tuple(split_heads); }
     };
     struct tensor_args_t {
         Tensor x;
     };
-    using spec_return_value_t = tt::tt_metal::TensorSpec;
-    using tensor_return_value_t = Tensor;
+    using spec_return_value_t = std::vector<tt::tt_metal::TensorSpec>;
+    using tensor_return_value_t = std::vector<Tensor>;
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
@@ -193,6 +203,6 @@ ttnn::Tensor moe_routed_combine(
     tt::tt_metal::DataType output_dtype,
     const tt::tt_metal::MemoryConfig& output_memory_config);
 
-ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x);
+std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_heads = 0);
 
 }  // namespace ttnn::prim

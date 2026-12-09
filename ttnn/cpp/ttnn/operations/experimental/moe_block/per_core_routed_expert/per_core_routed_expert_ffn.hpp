@@ -41,6 +41,8 @@ namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 // DRAM tensor.
 // compute_kernel_config: its math_fidelity is used (default HiFi2); fp32_dest_acc_en must not be false.
 // activation: Silu or SwiGluOai.
+// dispatched_buffer_tail: more rows of x, after dispatched_buffer's (same layout; e.g. a second part of x moved by
+// a separate transport): x row r >= R (R = dispatched_buffer's rows) is row r - R of the tail.
 // hidden_offset / hidden_size: run only hidden columns [offset, offset + size) of every expert (multiples of 64; size
 // 0: to the end). Each routed row is then a partial row; the slices' outputs sum to the full output.
 ttnn::Tensor per_core_routed_expert_moe(
@@ -57,7 +59,8 @@ ttnn::Tensor per_core_routed_expert_moe(
     const std::optional<ttnn::Tensor>& x_row_index = std::nullopt,
     const std::optional<ttnn::Tensor>& output = std::nullopt,
     uint32_t hidden_offset = 0,
-    uint32_t hidden_size = 0);
+    uint32_t hidden_size = 0,
+    const std::optional<ttnn::Tensor>& dispatched_buffer_tail = std::nullopt);
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
 
