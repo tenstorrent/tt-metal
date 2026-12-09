@@ -105,3 +105,18 @@ dropped blocks folded in as their mean K/V (pooled), mask rebuilt every forward,
 2. `ttp note "FIRST: ..."` with seconds and background ratio. Apply the per-seed stop rule. No second job.
 3. Look at pairs (line 9). VBench only through `fasth3-score --list` (never on blx04).
 4. result.json with the required lines; `ttp obligation receipt o569`.
+
+## Final state (run 5981, 2026-12-09 about 00:00 EST): all read, stop rule MET, nothing left
+
+- Picture rows (qual1581.sh, rc 0): `/home/smarton/fasth3/private/flash/sol-tau125/QUAL-flashsol125-vs-flashq256_10.txt`.
+  Sol / dense three-seed means: flicker sign text 0.182 / 0.166 (1.10 x, MISS), leaves 0.199 / 0.164 (1.21 x, MISS),
+  pulse 0.0609 / 0.0356 (MISS), fur frame 8 1.86 / 1.97 (MISS, -0.11), fur frames 24 and 120 hold, held frames 4.7 / 9.7 hold,
+  eyes 1.720 / 1.768 hold, luma within 0.5 grey level, last frame 34.85 / 34.24 dB, frame 0 37.13 / 36.64 dB,
+  background ratio_own 1.045 / 0.991 / 0.947, mean 0.994 (line 1.100, HOLD).
+  Per seed: flicker line missed on 3 of 3, background line on 0 of 3. STOP RULE MET: no second job, no further Sol job on Flash.
+- First pass: luma PSNR 30.12 dB (min 24.1), PCC latent 0.9927, PCC frames 0.9812, audio cosine 0.8171.
+- VBench (vb1581.sh, wrapper around t1573/vb1573.py; 6 of 6 clips on yyz2-c31u02 through fasth3-score, rc 0), Sol / dense means:
+  subject 0.9743 / 0.9745, background 0.9843 / 0.9847, imaging 0.7855 / 0.7847. Logs: `/home/smarton/fasth3/data/t1581/post/vb1581/vb/`.
+- Pairs checked (1280x732, 24 fps, 243 frames, dense left, arm right, difference x8 below): `sol-tau125/pair-ex4s-n243-f6-e-s{44,42,43}.mp4`.
+- Trees: the Sol arm ran on 2cb1d70adf65; the dense clips used are job 135 (tree 59c3debd2a7d), frames sha256-equal to job 147's on 2cb1d70adf65.
+- Hand-off: done, outcome rejected, no follow-up. Next step: none.
