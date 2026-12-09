@@ -120,6 +120,21 @@ def test_verdict_advance_level_2_is_fine_when_paging_is_off(monkeypatch):
     assert M.ModelOptions(live=8, context=16000, mtp_lanes=True, mesh_chips=(0, 1, 2, 3)).paged is None
 
 
+def test_an_explicit_paged_pool_with_verdict_advance_level_2_is_refused_at_option_time(monkeypatch, expect_error):
+    """Audit R2 C3, the other entry: ``ModelOptions(paged=<PagedKV>)`` (a caller that builds the pool itself) skips ``from_options``; level 2 (the lever default) must still be refused when the options are built."""
+    monkeypatch.setenv(pk.ENV, "0")
+    monkeypatch.setenv(va_mod.ENV, "2")
+    with expect_error(ValueError, "VERDICT_ADVANCE=0 or 1"):
+        M.ModelOptions(live=8, context=16000, mtp_lanes=True, mesh_chips=(0, 1, 2, 3), paged=pk.PagedKV(4, 8, 16128))
+    monkeypatch.setenv(va_mod.ENV, "1")
+    assert (
+        M.ModelOptions(
+            live=8, context=16000, mtp_lanes=True, mesh_chips=(0, 1, 2, 3), paged=pk.PagedKV(4, 8, 16128)
+        ).paged
+        is not None
+    )
+
+
 def test_verdict_advance_levels_0_and_1_build_a_paged_pool(monkeypatch):
     monkeypatch.delenv(pk.MASK_ENV, raising=False)
     monkeypatch.setenv(pk.ENV, "1")

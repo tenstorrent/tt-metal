@@ -9,6 +9,7 @@
 (The window's version of these rungs, plus the 16000 / 1M-tier remaps and the program-cache rung, is ``b5-model/p1/g0/g0_rungs_v1.py``.)
 
 Run (sim): cd /home/ttuser/ssinghal/main/tt-metal && PYTHONPATH=<paged tree> ~/ssinghal/qwen4_program/bin/sim.sh run paged -t 1500 -- python_env/bin/python <this file> [R1 R2 R3]
+(The main checkout's python_env no longer JITs ``ttnn.gather`` on the simulator (its headers do not match its build): use the built tree's runtime, ``bin/sim.sh run paged -t 1500 -- bash -c 'SIM=$TT_METAL_SIMULATOR; . b5-model/p0/p0_tree_env_v1.sh <paged tree> <built tree>; export TT_METAL_SIMULATOR=$SIM; cd <paged tree> && python <this file>'``; the env script unsets the simulator variable, so it must be re-exported.)
 (cwd = the tree whose build is in use: stock-op kernels JIT from cwd; the paged tree is python-only and only supplies ``models.*``.)  Exit code 0 = every selected rung passed bit-exact.
 """
 import sys
@@ -76,6 +77,7 @@ def r2(dev):
     pool_t = up(dev, kv, ttnn.bfloat16)
     qp = object.__new__(qpf.QsaPrefill)
     qp.rm, qp.dev, qp.kv_cols = rm, dev, WD
+    qp.s = SimpleNamespace(rm=rm)  # the C1 guard (_check_rm) compares qp.rm with the chain's pool layout
     h = ttnn.to_torch(qp._read_history(SimpleNamespace(kv=pool_t), 2, 1024)).reshape(1024, WD)
     return bool(torch.equal(h[:700], rows) and not h[700:].any())
 
@@ -89,6 +91,7 @@ def r3(dev):
     pool_t = up(dev, kv0, ttnn.bfloat16)
     qp = object.__new__(qpf.QsaPrefill)
     qp.rm, qp.write_mask, qp.dev, qp.kv_cols = rm, None, dev, WD
+    qp.s = SimpleNamespace(rm=rm)
     exp = kv0.clone()
     for p0, t, sd in (
         (0, 512, 1),
