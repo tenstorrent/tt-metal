@@ -483,7 +483,8 @@ def vae_tile_overlap_32_jobs(env: Mapping[str, str], weights: str | None) -> lis
 
 
 #: `H3_VAE_DECODER_MM_FIDELITY=<LoFi|HiFi2|HiFi3|HiFi4>`: math fidelity of the video decoder blocks' matmuls and
-#: attention for every job; `off`: each op's own config for every job. Unset, `vae_decoder_own_fidelity` picks per job.
+#: attention for every job; `attn`: HiFi4 on the attention (to_qkv, to_out and the SDPA), ff1 and ff2 at their own, for
+#: every job; `off`: each op's own config for every job. Unset, `vae_decoder_own_fidelity` picks per job.
 VAE_DECODER_FIDELITY_ENV = "H3_VAE_DECODER_MM_FIDELITY"
 
 

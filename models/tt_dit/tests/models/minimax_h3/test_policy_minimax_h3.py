@@ -15,6 +15,7 @@ from PIL import Image
 import ttnn
 
 from ....encoders.qwen3vl.model_qwen3vl import dynamic_length_warm_rows, prompt_warm_walk
+from ....models.vae.minimax_h3.decoder_minimax_h3 import ATTENTION_HIFI4
 from ....models.vae.minimax_h3.vae_minimax_h3 import (
     DEFAULT_TILE_OVERLAP,
     DEFAULT_TILE_SIZE,
@@ -854,7 +855,8 @@ def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_swit
 
 def test_the_video_decoder_runs_at_hifi4_except_on_first_last_jobs_unless_the_switch_says(monkeypatch):
     """Unset, a first+last-frame job keeps each decoder op's own math fidelity and every other job decodes at HiFi4;
-    `off` gives every job each op's own, and the warm decode runs once at each fidelity a job can ask for."""
+    `off` gives every job each op's own and `attn` HiFi4 on the attention only, and the warm decode runs once at each
+    fidelity a job can ask for."""
     key, hifi4 = policy.VAE_DECODER_FIDELITY_ENV, ttnn.MathFidelity.HiFi4
     stream, jobs = ("first", "first_hold", "last"), ((), ("first",), ("last",))
     assert policy.vae_decoder_own_fidelity({}, stream)
@@ -873,6 +875,9 @@ def test_the_video_decoder_runs_at_hifi4_except_on_first_last_jobs_unless_the_sw
     monkeypatch.setenv(key, "off")
     pipeline._warm_decode(None)
     assert fidelities == [None, hifi4, None]
+    monkeypatch.setenv(key, "attn")  # every job, the first+last ones too, at HiFi4 on the attention only
+    pipeline._warm_decode(None)
+    assert fidelities == [None, hifi4, None, ATTENTION_HIFI4]
 
 
 def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():

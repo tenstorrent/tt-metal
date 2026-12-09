@@ -203,5 +203,7 @@ def test_vae_decoder_matmul_fidelity(monkeypatch, fidelity, sdpa):
     assert fidelities() == ([fidelity] * 4, sdpa)
     block.set_matmul_fidelity(HIFI4)
     assert fidelities() == ([HIFI4] * 4, HIFI4)
+    block.set_matmul_fidelity(dm.ATTENTION_HIFI4)  # to_qkv, to_out and the SDPA at HiFi4, ff1 and ff2 at their own
+    assert fidelities() == ([HIFI4, HIFI4, None, None], HIFI4)
     block.set_matmul_fidelity(None)
     assert fidelities() == ([None] * 4, HIFI2)
