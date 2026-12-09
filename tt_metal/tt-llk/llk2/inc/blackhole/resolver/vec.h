@@ -19,7 +19,7 @@
 //
 // Not ported: tiles other than 32x32, Dest formats other than the kernel's (dest_format_for: FP16 and the integers);
 // the fast exp with input clamping and on a region; the Polynomial form of exp on All or LeftFaces, and of any other
-// function; LeftFacesEvenColumns for a function other than exp.
+// function; LeftFacesEvenColumns for a function other than exp; TopFaces (ext.vec_region_top_faces) for any function.
 
 #pragma once
 
@@ -58,6 +58,10 @@ constexpr bool vec_has_form(VecFunction f, VecForm form)
 constexpr bool vec_has_region(VecFunction f, VecForm form, VecRegion region)
 {
     const bool whole_tile_body = f == VecFunction::Exp && form == VecForm::Fast;
+    if (region == VecRegion::TopFaces)
+    {
+        return false; // not ported yet (ext.vec_region_top_faces)
+    }
     if (region == VecRegion::LeftFacesEvenColumns)
     {
         return f == VecFunction::Exp && (form == VecForm::Exact || form == VecForm::Polynomial);

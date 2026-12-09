@@ -15,6 +15,7 @@
 //   vec_sigmoid(acc)             vec_hardsigmoid(acc)        vec_relu_max(acc, max)     vec_hardtanh(acc, min, max)
 //   vec_selu(acc, scale, alpha)  vec_softplus(acc, beta, beta_reciprocal, threshold)
 //   vec_exp(acc)                 vec_recip(acc)
+//   vec_rsqrt(acc)               vec_square(acc)             vec_mul_scalar(acc, s)     vec_add_scalar(acc, s)
 //
 // Modifiers: vec_modifiers (resolver/modifiers.h), the same struct for every call. What a function does not have is
 // refused at compile time (resolver/vec.h: vec_has_form, vec_has_region, vec_has_clamping).
@@ -45,6 +46,11 @@
 //   vec_recip(y)                     recip_tile(i): 1 / x on every datum; Fast is 1.0's approximate (7-bit) form
 //   vec_recip<vec_modifiers{.region = VecRegion::LeftFaces}>(y)
 //                                    recip_tile(i, VectorMode::C)
+//   vec_rsqrt(y)                     rsqrt_tile(i) (RsqrtMode::Default): the exact form only
+//   vec_square(y)                    square_tile(i)
+//   vec_mul_scalar(y, s)             mul_unary_tile(i, s); vec_add_scalar(y, s): add_unary_tile(i, s). s is the FP32
+//                                    bit pattern 1.0 takes. x / N + eps stays two calls (no fused multiply-add: its
+//                                    one rounding would differ from 1.0's two)
 //
 // Result and owners. y is a Dest tensor (compute_api/dest.h); the result z is y's rows and release, now the SFPU's on
 // the thread that drove it. vec_modifiers::thread picks that thread: Thread::Math (the default) or Thread::Pack. The
@@ -196,6 +202,34 @@ template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
 inline __attribute__((always_inline)) auto vec_recip(const Tensor<D, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Reciprocal, Mods}>(acc);
+}
+
+/// 1 / sqrt(x), in place; returns acc as the SFPU's. +-0 -> +-inf, +inf -> 0, x < 0 -> NaN.
+template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
+inline __attribute__((always_inline)) auto vec_rsqrt(const Tensor<D, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::Rsqrt, Mods}>(acc);
+}
+
+/// x * x, in place; returns acc as the SFPU's.
+template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
+inline __attribute__((always_inline)) auto vec_square(const Tensor<D, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::Square, Mods}>(acc);
+}
+
+/// x * scalar. scalar is an FP32 bit pattern (1 / N: 0x394ccccd for N = 5120), in place; returns acc as the SFPU's.
+template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
+inline __attribute__((always_inline)) auto vec_mul_scalar(const Tensor<D, RD>& acc, std::uint32_t scalar)
+{
+    return detail::vec<vec_call {VecFunction::MulScalar, Mods}>(acc, scalar);
+}
+
+/// x + scalar. scalar is an FP32 bit pattern (eps: 0x358637bd for 1e-6), in place; returns acc as the SFPU's.
+template <vec_modifiers Mods = vec_modifiers {}, const auto& D, class RD>
+inline __attribute__((always_inline)) auto vec_add_scalar(const Tensor<D, RD>& acc, std::uint32_t scalar)
+{
+    return detail::vec<vec_call {VecFunction::AddScalar, Mods}>(acc, scalar);
 }
 
 } // namespace llk

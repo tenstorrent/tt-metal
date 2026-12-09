@@ -114,6 +114,14 @@ REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::Exp, vec_modifiers {
 ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::Exp, vec_modifiers {.input_scale = 0x40000000u}});
 REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::Silu, vec_modifiers {.input_scale = 0x40000000u}});
 REFUSED(runtime, vec_op, cols_d24, cols_d24, vec_call {VecFunction::Silu, vec_modifiers {}}); // two tile rows
+// ext.vec_new_unary_functions (llk-regen U08): one Exact form, every region of a face walk; TopFaces not ported yet
+ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::Rsqrt, vec_modifiers {}});
+ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::Square, vec_modifiers {}});
+ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::MulScalar, vec_modifiers {}});
+ACCEPTED(vec_op, d24, d24, vec_call {VecFunction::AddScalar, vec_modifiers {.region = VecRegion::LeftFaces}});
+REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::Rsqrt, vec_modifiers {.form = VecForm::Fast}}); // no fast rsqrt
+REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::MulScalar, vec_modifiers {.input_scale = 0x40000000u}});
+REFUSED(modifiers, vec_op, d24, d24, vec_call {VecFunction::Square, vec_modifiers {.region = VecRegion::TopFaces}});
 
 // pack
 ACCEPTED(pack_op, d24, a24, pack_modifiers {});

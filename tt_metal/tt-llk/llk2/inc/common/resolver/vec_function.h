@@ -29,7 +29,11 @@ enum class VecFunction : std::uint32_t
     Selu,        ///< scale * (x > 0 ? x : alpha * (exp(x) - 1))
     Softplus,    ///< log(1 + exp(beta x)) / beta, and x itself above threshold
     Exp,         ///< exp(input_scale x)
-    Reciprocal   ///< 1 / x
+    Reciprocal,  ///< 1 / x
+    Rsqrt,       ///< 1 / sqrt(x)
+    Square,      ///< x * x
+    MulScalar,   ///< x * scalar, the scalar an FP32 bit pattern given at run time
+    AddScalar    ///< x + scalar, the scalar an FP32 bit pattern given at run time
 };
 
 /// Which of a function's algorithms runs. Every function has Exact; the Resolver says which others it has.
@@ -45,7 +49,9 @@ enum class VecRegion : std::uint32_t
 {
     All,                 ///< every datum
     LeftFaces,           ///< faces 0 and 2: tile columns 0..15, every row (LLK 1.0's VectorMode::C)
-    LeftFacesEvenColumns ///< the even columns of faces 0 and 2: half the iterations of LeftFaces
+    LeftFacesEvenColumns, ///< the even columns of faces 0 and 2: half the iterations of LeftFaces
+    TopFaces              ///< faces 0 and 1: tile rows 0..15 (LLK 1.0's VectorMode::R). Named, not ported yet
+                          ///< (ext.vec_region_top_faces): every Resolver refuses it
 };
 
 } // namespace llk

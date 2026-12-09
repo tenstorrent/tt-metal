@@ -86,15 +86,19 @@
 #include "llk_lib/vec/common.h"
 #include "llk_lib/vec/exp.h"
 #include "llk_lib/vec/fast_exp.h"
+#include "llk_lib/vec/add_scalar.h"
 #include "llk_lib/vec/gelu.h"
 #include "llk_lib/vec/hardsigmoid.h"
 #include "llk_lib/vec/hardtanh.h"
+#include "llk_lib/vec/mul_scalar.h"
 #include "llk_lib/vec/recip.h"
 #include "llk_lib/vec/relu_max.h"
+#include "llk_lib/vec/rsqrt.h"
 #include "llk_lib/vec/selu.h"
 #include "llk_lib/vec/sigmoid.h"
 #include "llk_lib/vec/silu.h"
 #include "llk_lib/vec/softplus.h"
+#include "llk_lib/vec/square.h"
 #include "llk_lib/vec/tanh.h"
 
 namespace llk::llk_lib
@@ -228,6 +232,22 @@ inline __attribute__((always_inline, flatten)) void vec_function_init()
     {
         vec_recip_init<fast, fp32>();
     }
+    else if constexpr (P.function == VecFunction::Rsqrt)
+    {
+        vec_rsqrt_init<fast, fp32>();
+    }
+    else if constexpr (P.function == VecFunction::Square)
+    {
+        vec_square_init<fast, fp32>();
+    }
+    else if constexpr (P.function == VecFunction::MulScalar)
+    {
+        vec_mul_scalar_init<fast, fp32>();
+    }
+    else if constexpr (P.function == VecFunction::AddScalar)
+    {
+        vec_add_scalar_init<fast, fp32>();
+    }
     else if constexpr (P.function == VecFunction::Exp)
     {
         // The exp's bodies are separate programs: the fast one folds the scale into its constants.
@@ -323,6 +343,22 @@ inline __attribute__((always_inline)) void vec_function_face([[maybe_unused]] Sc
     else if constexpr (P.function == VecFunction::Reciprocal)
     {
         vec_recip_iterations<fast, fp32, n>();
+    }
+    else if constexpr (P.function == VecFunction::Rsqrt)
+    {
+        vec_rsqrt_iterations<fast, fp32, n>();
+    }
+    else if constexpr (P.function == VecFunction::Square)
+    {
+        vec_square_iterations<fast, fp32, n>();
+    }
+    else if constexpr (P.function == VecFunction::MulScalar)
+    {
+        vec_mul_scalar_iterations<fast, fp32, n>(scalars...);
+    }
+    else if constexpr (P.function == VecFunction::AddScalar)
+    {
+        vec_add_scalar_iterations<fast, fp32, n>(scalars...);
     }
     else if constexpr (P.function == VecFunction::Exp)
     {
