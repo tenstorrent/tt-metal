@@ -68,8 +68,9 @@ ttnn::Tensor prepare_moe_router_gate(const ttnn::Tensor& gate) {
 
 namespace {
 
-// The router: scores, ttnn.topk of the biased scores (stable: ties go to the lower expert), then the weights of the
-// selected experts: [weights, indices] or, packed, [routing].
+// The router: scores, ttnn.topk of the biased scores (top k + 1; the weights op puts ties in expert order and
+// selects a row with a tie across the cut again), then the weights of the selected experts: [weights, indices] or,
+// packed, [routing].
 std::vector<ttnn::Tensor> route(
     const ttnn::Tensor& x,
     const ttnn::Tensor& gate,
@@ -90,21 +91,13 @@ std::vector<ttnn::Tensor> route(
     const ttnn::Tensor bias3 =
         bias.logical_shape().rank() == 2 ? ttnn::reshape(bias, ttnn::Shape({1, 1, experts})) : bias;
     auto [scores, biased] = ttnn::prim::moe_router_scores(x3, gate, bias3, score_func == "sigmoid");
-    auto top = ttnn::topk(
-        biased,
-        n_activated_experts,
-        -1,
-        /*largest=*/true,
-        /*sorted=*/true,
-        std::nullopt,
-        std::nullopt,
-        std::nullopt,
-        std::nullopt,
-        /*stable=*/true);
+    // top_k + 1 (not stable): the weights op restores the tie rule (a tie across the cut shows as equal k-th and
+    // (k + 1)-th values)
+    auto top = ttnn::topk(biased, n_activated_experts + 1, -1, /*largest=*/true, /*sorted=*/true);
+    auto out = ttnn::prim::moe_router_topk(
+        scores, top[1], top[0], biased, n_activated_experts, tokens, route_scale, score_func == "softmax", packed);
     biased.deallocate();
     top[0].deallocate();
-    auto out = ttnn::prim::moe_router_topk(
-        scores, top[1], n_activated_experts, tokens, route_scale, score_func == "softmax", packed);
     scores.deallocate();
     top[1].deallocate();
     return out;

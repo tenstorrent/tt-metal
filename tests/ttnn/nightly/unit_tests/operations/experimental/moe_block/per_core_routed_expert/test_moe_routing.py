@@ -321,7 +321,8 @@ def test_moe_routed_combine(mesh_device, device_params, case, dtype):
     size = sum((r * w).abs() for r in rows_of).sum(1).clamp_min(1e-30)  # relative to the summed terms' magnitude
     err = ((got - ref).abs() / size).max().item()
     logger.info(f"{case} {dtype}: max error {err:.3g} of the terms' magnitude")
-    assert err < (3e-6 if dtype == ttnn.float32 else 8e-3), err
+    # the matrix unit holds the weights as tf32 (10 mantissa bits): ~1e-3 of the terms' magnitude
+    assert err < (3e-3 if dtype == ttnn.float32 else 8e-3), err
 
 
 # ---- end to end

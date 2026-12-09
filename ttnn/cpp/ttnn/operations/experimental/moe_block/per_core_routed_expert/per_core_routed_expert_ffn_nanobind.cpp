@@ -254,8 +254,7 @@ void bind_ops(::nanobind::module_& mod) {
         R"doc(
         MoE combine (Blackhole): per token row r, sum_j weights[r, j] * sum_s expert_outputs[s][combine_row_index[r, j]]
         over the pairs whose row index lies inside the expert outputs (others are not read). Reads the routed
-        rows only; on the matrix unit (W @ Y per 32 rows; the weights to ~21 bits, full products, fp32
-        accumulation).
+        rows only; on the matrix unit (W @ Y per 32 rows; the weights as tf32, fp32 accumulation).
 
         Args:
             expert_outputs (List[ttnn.Tensor]): BFLOAT16 ROW_MAJOR (rows, d): one expert output, or the partial

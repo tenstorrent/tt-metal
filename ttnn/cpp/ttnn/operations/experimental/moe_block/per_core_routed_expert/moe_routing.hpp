@@ -110,7 +110,7 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor>
 // [rows, d] partial outputs with the same rows (hidden slices of the experts: each pair's partial rows get its
 // weight), or one full output. combine_row_index / weights [..., k] uint32 / fp32 ROW_MAJOR (or moe_routing_index's
 // tiled combine_row_index, moe_router_packed's routing as the weights). On the matrix unit: per 32 rows W @ Y over
-// their routed rows, the weights to ~21 bits (two 10-bit-mantissa parts), full products, fp32 accumulation. Returns
+// their routed rows (the weights to the source register's 10 mantissa bits, as tf32), fp32 accumulation. Returns
 // [N, d] TILE (N = rows of combine_row_index), bf16 or fp32.
 ttnn::Tensor moe_routed_combine(
     const std::vector<ttnn::Tensor>& expert_outputs,
