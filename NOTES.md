@@ -1,6 +1,27 @@
-# Task 1656 notes (state of 2026-12-09 13:45 EST, run 6357). Read this first.
+# Task 1656 notes (state of 2026-12-09 14:30 EST, run 6365). Read this first.
 
-## STATE 13:45 EST, run 6357 (this section wins over every older one below)
+## STATE 14:30 EST, run 6365 (this section wins over every older one below)
+- ENDED BY THE STOP CONDITION OF STEP 2: neither the wide intermediate nor ff1 alone keeps the hard lines. Nothing
+  landed, no six-seed arms, no sulphur note, no gap row, no serve-file change. The deliverable is the proposal:
+  tt-project/t1656/PROPOSAL.md (tables, seconds with load, pairs in tt-project/t1656/pairs/, tables in tables/).
+- Verdicts (seeds 44/42/43, first + last 10 s, against fl1656c-base, rule PICTURE-RULE.txt):
+  fac (both, bf16 between): MISS, fur f8 +0.11 +0.19 +0.06, f24 +0.10 +0.10 +0.13.
+  wide (both, float32 between): MISS, fur f24 seed 43 +0.06, luma f24 +0.3 on seeds 44 and 42, luma f0 seed 43.
+  ff1 only: MISS, seed 42 fur f8 +0.13 and f24 +0.07; seed 43 luma f0 +0.2 and f120 +0.6. Seed 44 alone passes.
+  to_qkv only: MISS, seed 43 fur f24 +0.09 (line 0.03); everything else within the hard lines. Closest arm.
+- Which layer: no single one. Mean fur gaps f8/f24: fac +0.12/+0.11, wide +0.05/+0.033, ff1 +0.037/+0.027,
+  qkv +0.033/+0.013. ff1 costs more than to_qkv.
+- Seconds (mixed jobs, loads differ): base 14.84, fac 14.39, wide 14.38, ff1 14.52, qkv 14.66 (post/SEC-c1..c3.txt).
+- Eye reads (EYE-cheap.txt): first reads said softer at f24 on every seed for all four arms; the second look
+  (14:17 EST) did not confirm them for qkv seed 42. The reads over-call; verdicts rest on the numbers.
+- Code kept, not landed: local tags archive/t1656-flash-factored-exp-6cee4bafa804 and
+  archive/t1656-flash-factored-fold-9bde64099fa8 (worktrees /home/smarton/fasth3/data/t1656/exp and fold).
+- Cleanup: yyz2-c31u02 folder removed, ledger 8738 closed. yyz2-d30u08: see the hand-off of run 6365.
+  yyz2-c21u08 (task 1634's files, ledger 8583; undo1634c.sh, undo1656.sh) is OUT until the coordinator says it is
+  back: left as a follow-up.
+- Next step if anyone resumes: only the follow-up of the hand-off (six seeds of to_qkv only), as a new task.
+
+## STATE 13:45 EST, run 6357 (older)
 - FIRST note sent 13:38 EST (fac numbers + c1 seconds). Obligation progress o569 recorded 13:40 EST.
 - fac (both layers) against base, seeds 44/42/43, post/QUAL-fl1656c-fac-vs-fl1656c-base.txt, eye read in
   tt-project/t1656/EYE-cheap.txt (written before the numbers): MISS. fur f8 gaps +0.11 +0.19 +0.06 (rule 0.11 a seed),

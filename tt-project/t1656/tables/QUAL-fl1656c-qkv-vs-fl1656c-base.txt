@@ -1,0 +1,106 @@
+QUAL rows, task 1656: arm fl1656c-qkv (fl1656c-qkv:f6) against base fl1656c-base (fl1656c-base:f6) from the same start noise, n243, cell fl10: first + last picture. Written 2026-12-09 14:07 EST by tt-project/t1656/qual1656.sh (task 1634's qual1634c.sh: same tools, export and rows).
+Seeds: 44 42 43.
+TASK 1656: the thresholds, the '*' marks, the HOLD/MISS words, the LINES block and the ARM line below follow task 1634's old rule and DECIDE NOTHING here.
+Task 1656 reads the raw arm/base value of every seed (tt-project/t1656/scatter1656.py) by its own rule file.
+arm  fl1656c-qkv: job k1656c31-185742-qkv, tree 6cee4bafa804, MINIMAX_H3_AGMM_MODE None, sol_schedule None, vsa None, dynamic_length False, forwards 6, decode_tile_overlap 64 (H3_VAE_TILE_OVERLAP None), MINIMAX_H3_QKV_MM_FIDELITY None, MINIMAX_H3_FF_UP_MM_FIDELITY None
+base fl1656c-base: job k1656c11-172001-base, tree 6cee4bafa804, MINIMAX_H3_AGMM_MODE None, sol_schedule None, vsa None, dynamic_length False, forwards 6, decode_tile_overlap 64 (H3_VAE_TILE_OVERLAP None), MINIMAX_H3_QKV_MM_FIDELITY None, MINIMAX_H3_FF_UP_MM_FIDELITY None
+Thresholds: task 1634's old rule tt-project/t1634/PICTURE-RULE.txt (lines 1-7 of RULE.txt with B = the base arm in the place of served, the background line, the known defects KD; line 9 is by eye).
+Cells are arm/base (B = the base arm). Every line is read per seed: '*' = that seed breaks the threshold against B's value of the same seed. The last column is the row's verdict
+(MISS = any seed breaks it; OPEN = too few seeds measured to say) and its three seeds. A rule line is all its rows: the LINES block under the rows has the per-seed read and the verdict of each line, and the arm's.
+n/a = not computed, the reason at the end of its row ('pair not measured' = the case is missing in an arm or its first pass failed: the log).
+First-pass rows decide nothing. The crops and difference videos are opened first.
+Tool outputs and log: /home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/ (log/qual.log)
+
+== STREAM REQUEST (hedgehog ex4, first + last picture, 10 s): ex4s-n243-fx-e-s44/42/43
+row (tool)                                          seed 44          seed 42          seed 43      3-seed mean  threshold                                HOLD/MISS            per seed
+first pass: start noise sha256                        equal            equal            equal                   equal, else the pair is no row           HOLD
+first pass: latent sha256 (records)                 DIFFERS          DIFFERS          DIFFERS                   posted, decides nothing                  -
+first pass: luma PSNR dB (min)                 30.93 (23.7)     29.07 (22.7)     29.50 (23.4)            29.83  posted, decides nothing                  -
+first pass: PCC denoised latent                      0.9920           0.9898           0.9917           0.9912  posted, decides nothing                  -
+first pass: PCC frames (steps1429)            0.9784/1.0000    0.9696/1.0000    0.9744/1.0000    0.9741/1.0000  posted (arm / B against itself)          -
+first pass: audio cosine                             0.6635           0.4867           0.5029           0.5510  posted, decides nothing                  -
+1 FLICKER static_text (method)                  0.169/0.174      0.166/0.168      0.169/0.173      0.168/0.172  seed <= 1.03 x B                         HOLD                 44 HOLD  42 HOLD  43 HOLD
+1 FLICKER static_leaves (method)                0.169/0.176      0.139/0.139      0.180/0.186      0.163/0.167  seed <= 1.03 x B                         HOLD                 44 HOLD  42 HOLD  43 HOLD
+2 PULSE still amp (pulse1432)                 0.0475/0.0715    0.0290/0.0401   0.0493/0.0458*    0.0419/0.0525  seed not higher than B's                 MISS                 44 HOLD  42 HOLD  43 MISS
+3 HELD FRAMES % (cadence)                           8.0/8.0         9.0/10.0          7.0/8.0          8.0/8.7  seed not higher than B's                 HOLD                 44 HOLD  42 HOLD  43 HOLD
+4 FUR DETAIL frame 8 (perframe)                   1.85/1.81       1.98/2.08*        1.99/2.03        1.94/1.97  seed not lower than B by 0.10 or more    MISS                 44 HOLD  42 MISS  43 HOLD
+4 FUR DETAIL frame 24 (perframe)                  1.83/1.85        2.01/1.94        1.86/1.95        1.90/1.91  seed not lower than B by 0.10 or more    HOLD                 44 HOLD  42 HOLD  43 HOLD
+4 FUR DETAIL frame 120 (perframe)                 2.67/2.72        2.89/2.64       2.01/2.13*        2.52/2.50  seed not lower than B by 0.10 or more    MISS                 44 HOLD  42 HOLD  43 MISS
+4 beside: hair scale (bands finest) f8            1.13/1.13        1.14/1.15        1.14/1.15        1.14/1.14  posted: whole frame, 1.00 = start picture -
+4 beside: hair scale (bands finest) f24           1.16/1.16        1.12/1.12        1.13/1.15        1.14/1.14  posted: whole frame, 1.00 = start picture -
+4 beside: hair scale (bands finest) f120          1.21/1.20        1.20/1.19        1.13/1.16        1.18/1.18  posted: whole frame, 1.00 = start picture -
+4 beside: edge scale (bands mid) f8               1.08/1.08        1.09/1.09        1.08/1.09        1.08/1.09  posted: whole frame, 1.00 = start picture -
+4 beside: edge scale (bands mid) f24              1.10/1.11        1.06/1.06        1.08/1.09        1.08/1.09  posted: whole frame, 1.00 = start picture -
+4 beside: edge scale (bands mid) f120             1.14/1.14        1.13/1.13        1.10/1.12        1.12/1.13  posted: whole frame, 1.00 = start picture -
+5 THIN LINES eyes (crisp c, all)                1.767/1.763      1.750/1.808      1.756/1.769      1.757/1.780  seed not lower than B by 0.10 or more    HOLD                 44 HOLD  42 HOLD  43 HOLD
+5 beside: quill (crisp c, all)                  1.198/1.195      1.177/1.186      1.239/1.250      1.205/1.211  posted, no threshold                     -
+5 beside: head (crisp c, all)                   1.505/1.510      1.516/1.519      1.535/1.553      1.519/1.527  posted, no threshold                     -
+6 LUMA mean Y frame 0 (dark)                    123.3/123.3      123.5/123.5      123.5/123.5      123.4/123.4  seed within 1.0 grey level of B          HOLD                 44 HOLD  42 HOLD  43 HOLD
+6 LUMA mean Y frame 8 (dark)                    122.0/122.0      122.0/122.0      122.0/122.0      122.0/122.0  seed within 1.0 grey level of B          HOLD                 44 HOLD  42 HOLD  43 HOLD
+6 LUMA mean Y frame 24 (dark)                   121.2/121.2      121.8/121.8      121.5/121.6      121.5/121.5  seed within 1.0 grey level of B          HOLD                 44 HOLD  42 HOLD  43 HOLD
+6 LUMA mean Y frame 120 (dark)                  120.8/120.8      119.8/120.1      120.4/120.5      120.3/120.5  seed within 1.0 grey level of B          HOLD                 44 HOLD  42 HOLD  43 HOLD
+7 LAST FRAME vs last picture dB                 33.99/33.97      33.89/33.94      34.00/34.00      33.96/33.97  seed not over 1.0 dB under B             HOLD                 44 HOLD  42 HOLD  43 HOLD
+7 frame 0 vs start picture dB                   36.46/36.46      36.67/36.71      36.71/36.73      36.61/36.63  seed not over 1.0 dB under B             HOLD                 44 HOLD  42 HOLD  43 HOLD
+9 NO NEW ARTIFACT BY EYE: n/a [by eye: the pairs, the absdiff and difference videos and the crops named at the end; no number]
+BACKGROUND ratio_own (bgstab)                         0.993            1.013            0.943           0.9830  every seed and the mean <= 1.100 (* = over) HOLD
+  swim px a frame (own mask)                    0.070/0.071      0.070/0.069      0.068/0.072      0.070/0.071  posted, no threshold                     -
+  camera px a frame                               0.00/0.00        0.00/0.00        0.00/0.00        0.00/0.00  posted, no threshold                     -
+  static_frac                                   0.714/0.710      0.694/0.702      0.709/0.715      0.706/0.709  posted, no line of PICTURE-RULE.txt      -
+KD camera slide: max shift px (sway)                    0/0              0/0              0/0              0/0  worse = seed over B's by more than 2 px  HOLD                 44 ok  42 ok  43 ok
+KD luma f8 vs start picture (dark)              122.0/122.0      122.0/122.0      122.0/122.0      122.0/122.0  worse = seed over 1.0 grey darker than B HOLD                 44 ok  42 ok  43 ok
+KD luma f24 vs start picture (dark)             121.2/121.2      121.8/121.8      121.5/121.6      121.5/121.5  worse = seed over 1.0 grey darker than B HOLD                 44 ok  42 ok  43 ok
+KD luma f120 vs start picture (dark)            120.8/120.8      119.8/120.1      120.4/120.5      120.3/120.5  worse = seed over 1.0 grey darker than B HOLD                 44 ok  42 ok  43 ok
+
+LINES of PICTURE-RULE.txt. A seed misses a line when one of the line's values breaks its threshold against B's value of that seed (n/a: a row of the line has no value
+for that seed and no other row of it misses). A line missed on any seed ends the arm. A known defect worse on any seed = MISS. The background line: every seed's ratio and the mean of the seeds.
+  line                                     seed 44   seed 42   seed 43   verdict
+  1 FLICKER                                   HOLD      HOLD      HOLD   HOLD
+  2 PULSE                                     HOLD      HOLD      MISS   MISS
+  3 HELD FRAMES                               HOLD      HOLD      HOLD   HOLD
+  4 FUR DETAIL f8/f24/f120                    HOLD      MISS      MISS   MISS
+  5 THIN LINES eyes                           HOLD      HOLD      HOLD   HOLD
+  6 LUMA f0/f8/f24/f120                       HOLD      HOLD      HOLD   HOLD
+  7 LAST FRAME and frame 0                    HOLD      HOLD      HOLD   HOLD
+  KD camera slide                               ok        ok        ok   HOLD
+  KD luma f8/f24/f120                           ok        ok        ok   HOLD
+  BACKGROUND ratio_own <= 1.100 a seed          ok        ok        ok   HOLD
+  9 NO NEW ARTIFACT BY EYE                  by eye    by eye    by eye   not in this table
+ARM fl1656c-qkv: ENDED by 2 PULSE; 4 FUR DETAIL f8/f24/f120. It does not land; its rows and pairs are reported.
+rows missed, per seed:
+  seed 44: none of the measured rows
+  seed 42: 4 FUR DETAIL frame 8 (perframe)
+  seed 43: 2 PULSE still amp (pulse1432); 4 FUR DETAIL frame 120 (perframe)
+
+Not in this table: VBench (fasth3-score only), the audio's own quality, the TT Console row, the gain line.
+
+For looking, each seed (pair = base left, arm right; absdiff = |arm - base| x8 of the same frame; page = the pair over its frame-to-frame difference videos; crop sheets 2x, rows start picture / base / arm):
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s44-pair.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s44-absdiff.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s44-page.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/fl1656c-base-ex4s-n243-fx-e-s44-diff.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/fl1656c-qkv-ex4s-n243-fx-e-s44-diff.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s44-chest.png
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s44-eyes.png
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s44-quills.png
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/bgviz/ex4s-n243-fx-e-s44.mask.jpg
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/bgviz/ex4s-n243-fx-e-s44.swim.jpg
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s42-pair.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s42-absdiff.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s42-page.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/fl1656c-base-ex4s-n243-fx-e-s42-diff.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/fl1656c-qkv-ex4s-n243-fx-e-s42-diff.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s42-chest.png
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s42-eyes.png
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s42-quills.png
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/bgviz/ex4s-n243-fx-e-s42.mask.jpg
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/bgviz/ex4s-n243-fx-e-s42.swim.jpg
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s43-pair.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s43-absdiff.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s43-page.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/fl1656c-base-ex4s-n243-fx-e-s43-diff.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/fl1656c-qkv-ex4s-n243-fx-e-s43-diff.mp4
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s43-chest.png
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s43-eyes.png
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/look/ex4s-n243-fx-e-s43-quills.png
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/bgviz/ex4s-n243-fx-e-s43.mask.jpg
+/home/smarton/fasth3/data/t1656/post/fl1656c-qkv-vs-fl1656c-base/bgviz/ex4s-n243-fx-e-s43.swim.jpg

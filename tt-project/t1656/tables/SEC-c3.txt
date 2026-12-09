@@ -1,0 +1,34 @@
+clip rows (seconds; dec y = past the first two decodes of its process)
+arm    seed warm    call     text  picture   set-up forwards    after    audio   decode     rest  forward  dec  dev   join   rb-join  ovl  load  job
+B        44 w     37.177    4.375    1.079    1.545   12.685    0.026   15.101    2.263    0.103   2.1130  n    1.521  0.011  0.473  64    44.9  k1656c11-172001-base
+B        44       14.958    0.386    0.161    0.077   12.805    0.016    0.057    1.385    0.071   2.1330  n    0.718  0.011  0.523  64    36.2  k1656c11-172001-base
+B        42       14.732    0.021    0.163    0.060   12.908    0.016    0.063    1.400    0.101   2.1520  y    0.792  0.017  0.398  64    41.9  k1656c11-172001-base
+B        43       14.822    0.021    0.179    0.115   12.952    0.014    0.057    1.393    0.091   2.1580  y    0.747  0.013  0.458  64    44.2  k1656c11-172001-base
+QKV      44 w     29.733    4.240    1.357    1.658   12.579    0.026    7.736    2.072    0.065   2.0970  n    1.245  0.013  0.565  64    14.6  k1656c31-185742-qkv
+QKV      44       14.819    0.391    0.161    0.071   12.677    0.013    0.058    1.385    0.063   2.1120  n    0.703  0.012  0.554  64    12.6  k1656c31-185742-qkv
+QKV      42       14.553    0.017    0.160    0.077   12.769    0.015    0.059    1.392    0.064   2.1280  y    0.690  0.012  0.560  64    11.0  k1656c31-185742-qkv
+QKV      43       14.610    0.018    0.162    0.087   12.815    0.014    0.060    1.386    0.068   2.1360  y    0.713  0.011  0.541  64     9.5  k1656c31-185742-qkv
+
+jobs of the timed clips: k1656c11-172001, k1656c31-185742: MIXED: the arms did not all run in one job, the deltas are not a clean comparison
+per seed, the arms' jobs: s44 MIXED k1656c11-172001,k1656c31-185742; s42 MIXED k1656c11-172001,k1656c31-185742; s43 MIXED k1656c11-172001,k1656c31-185742
+
+means over the timed clips (decode device, joining and readback-join over `dec y` clips only)
+B      n=3 call 14.837 (spread 0.226) forward 2.1477 text 0.143 picture 0.168 set-up 0.084 forwards 12.888 after 0.015 audio 0.059 decode 1.393 rest 0.088 | decode(dec y, n=2)  1.396 device  0.769 joining  0.015 readback-join  0.428 | load 40.8
+QKV    n=3 call 14.661 (spread 0.266) forward 2.1253 text 0.142 picture 0.161 set-up 0.078 forwards 12.754 after 0.014 audio 0.059 decode 1.388 rest 0.065 | decode(dec y, n=2)  1.389 device  0.701 joining  0.012 readback-join  0.551 | load 11.1
+DELTA QKV - B: call -0.177 forward -0.022 text -0.001 picture -0.007 set-up -0.006 forwards -0.135 after -0.001 audio +0.000 decode -0.005 rest -0.023 | decode(dec y) -0.008 device -0.068 joining -0.003 readback-join +0.123
+
+per seed (arm - base, call and decode; base = mean of its clips of that seed)
+  QKV s44: call 14.819 vs 14.958 (-0.139); decode 1.385 vs 1.385 (+0.000); forward 2.1120 vs 2.1330; load 13 / 36
+  QKV s42: call 14.553 vs 14.732 (-0.179); decode 1.392 vs 1.400 (-0.008); forward 2.1280 vs 2.1520; load 11 / 42
+  QKV s43: call 14.610 vs 14.822 (-0.212); decode 1.386 vs 1.393 (-0.007); forward 2.1360 vs 2.1580; load 10 / 44
+
+hashes per seed
+  s44: noise equal True
+     B      fl1656c-base-ex4s-n243-f6-e-s44              latent 4f8fb198efee2097 frames 1130b80fcce284ad audio e72f3fe53ece761c ovl 64 env ov=None qkv=None ff=None factored=None wide=None agmm=None overlay=6cee4bafa804
+     QKV    fl1656c-qkv-ex4s-n243-f6-e-s44               latent ef2a6cca8f0a7bdd frames 119512031b1f9ea3 audio aba48491bca8985f ovl 64 env ov=None qkv=None ff=None factored=to_qkv wide=None agmm=None overlay=6cee4bafa804
+  s42: noise equal True
+     B      fl1656c-base-ex4s-n243-f6-e-s42              latent 35ffd87b5c8e8ffa frames 6cb321512a8f40c8 audio 5faee5abc71d9745 ovl 64 env ov=None qkv=None ff=None factored=None wide=None agmm=None overlay=6cee4bafa804
+     QKV    fl1656c-qkv-ex4s-n243-f6-e-s42               latent b3ae90d8b0575224 frames 9598dc52c515861f audio d02f69bbfc9caf04 ovl 64 env ov=None qkv=None ff=None factored=to_qkv wide=None agmm=None overlay=6cee4bafa804
+  s43: noise equal True
+     B      fl1656c-base-ex4s-n243-f6-e-s43              latent 802eb46a8f749d9a frames bad81857969ce32f audio b17e3d5b630480f4 ovl 64 env ov=None qkv=None ff=None factored=None wide=None agmm=None overlay=6cee4bafa804
+     QKV    fl1656c-qkv-ex4s-n243-f6-e-s43               latent c827efebcae46a89 frames 4c3afe83ec41a2af audio 10967dfe851c1c88 ovl 64 env ov=None qkv=None ff=None factored=to_qkv wide=None agmm=None overlay=6cee4bafa804

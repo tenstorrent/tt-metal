@@ -1,0 +1,24 @@
+TWIN: stage t on yyz2-c21u08: the twin lane's base, seed 44, against stage c1's base
+
+How a lane twin match was defined when the lanes were set up (tt-project/t1603/NOTES.md, the lines on parity:
+"seed 44 again there unless the lane's proof clip matched blx04 byte for byte"; "READY file of task 1593, proof clip
+equal to blx04 byte for byte"; the compare was tt-project/t1593/cmp1593.py):
+  the same request on the same code gives the same bytes: equal noise sha256 (video and audio), equal latent sha256,
+  equal frames sha256 and equal audio sha256. MATCH = all five equal. The latent PCC and max |d| are posted beside
+  for a clip that is not equal; they are not the criterion.
+
+A = /home/smarton/fasth3/data/t1656/out/fl1656t-base/fl1656t-base-ex4s-n243-f6-e-s44
+    job=k1656t1-172823-base, tree=6cee4bafa804d89aeeded9406641efdc8b1bcf9f, overlay_commit=6cee4bafa804d89aeeded9406641efdc8b1bcf9f, factored_env=None, factored_wide_env=None, agmm_mode_env=None
+    pins: {"agmm attn K5376 N5376 rows5120": {"class_pin": false, "compute_kernel_config": {"math_fidelity": "MathFidelity.HiFi2", "fp32_dest_acc_en": "True", "packer_l1_acc": "True", "math_approx_mode": "True"}, "default_block_size": "(4, 6, 16)"}, "agmm attn K7168 N1344 rows5120": {"class_pin": false, "compute_kernel_config": {"math_fidelity": "MathFidelity.HiFi2", "fp32_dest_acc_en": "True", "packer_l1_a
+
+B = /home/smarton/fasth3/data/t1656/out/fl1656c-base/fl1656c-base-ex4s-n243-f6-e-s44
+    job=k1656c11-172001-base, tree=6cee4bafa804d89aeeded9406641efdc8b1bcf9f, overlay_commit=6cee4bafa804d89aeeded9406641efdc8b1bcf9f, factored_env=None, factored_wide_env=None, agmm_mode_env=None
+    pins: {"agmm attn K5376 N5376 rows5120": {"class_pin": false, "compute_kernel_config": {"math_fidelity": "MathFidelity.HiFi2", "fp32_dest_acc_en": "True", "packer_l1_acc": "True", "math_approx_mode": "True"}, "default_block_size": "(4, 6, 16)"}, "agmm attn K7168 N1344 rows5120": {"class_pin": false, "compute_kernel_config": {"math_fidelity": "MathFidelity.HiFi2", "fp32_dest_acc_en": "True", "packer_l1_a
+    request fields equal
+    noise video  equal   A 66c38c4a09d805db  B 66c38c4a09d805db
+    noise audio  equal   A 71125d391cae036e  B 71125d391cae036e
+    latent       equal   A 4f8fb198efee2097  B 4f8fb198efee2097
+    frames       equal   A 1130b80fcce284ad  B 1130b80fcce284ad
+    audio        equal   A e72f3fe53ece761c  B e72f3fe53ece761c
+    latent PCC 1.00000000  max |d| 0  (7160832 values)
+    => MATCH: the five sha256 are equal

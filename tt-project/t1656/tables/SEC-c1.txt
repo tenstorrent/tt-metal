@@ -1,0 +1,34 @@
+clip rows (seconds; dec y = past the first two decodes of its process)
+arm    seed warm    call     text  picture   set-up forwards    after    audio   decode     rest  forward  dec  dev   join   rb-join  ovl  load  job
+B        44 w     37.177    4.375    1.079    1.545   12.685    0.026   15.101    2.263    0.103   2.1130  n    1.521  0.011  0.473  64    44.9  k1656c11-172001-base
+B        44       14.958    0.386    0.161    0.077   12.805    0.016    0.057    1.385    0.071   2.1330  n    0.718  0.011  0.523  64    36.2  k1656c11-172001-base
+B        42       14.732    0.021    0.163    0.060   12.908    0.016    0.063    1.400    0.101   2.1520  y    0.792  0.017  0.398  64    41.9  k1656c11-172001-base
+B        43       14.822    0.021    0.179    0.115   12.952    0.014    0.057    1.393    0.091   2.1580  y    0.747  0.013  0.458  64    44.2  k1656c11-172001-base
+FAC      44 w     67.479    4.336    1.372   39.291   12.315    0.024    8.081    1.987    0.073   2.0520  n    1.251  0.012  0.473  64    13.4  k1656c11-172001-fac
+FAC      44       14.551    0.377    0.162    0.072   12.413    0.013    0.057    1.392    0.065   2.0690  n    0.684  0.012  0.573  64    17.0  k1656c11-172001-fac
+FAC      42       14.292    0.017    0.164    0.053   12.501    0.014    0.058    1.381    0.104   2.0840  y    0.706  0.012  0.543  64    18.1  k1656c11-172001-fac
+FAC      43       14.316    0.016    0.160    0.077   12.519    0.014    0.058    1.387    0.085   2.0860  y    0.689  0.011  0.560  64    17.8  k1656c11-172001-fac
+
+jobs of the timed clips: k1656c11-172001: one job
+per seed, the arms' jobs: s44 one job; s42 one job; s43 one job
+
+means over the timed clips (decode device, joining and readback-join over `dec y` clips only)
+B      n=3 call 14.837 (spread 0.226) forward 2.1477 text 0.143 picture 0.168 set-up 0.084 forwards 12.888 after 0.015 audio 0.059 decode 1.393 rest 0.088 | decode(dec y, n=2)  1.396 device  0.769 joining  0.015 readback-join  0.428 | load 40.8
+FAC    n=3 call 14.386 (spread 0.259) forward 2.0797 text 0.137 picture 0.162 set-up 0.067 forwards 12.478 after 0.014 audio 0.058 decode 1.387 rest 0.085 | decode(dec y, n=2)  1.384 device  0.697 joining  0.012 readback-join  0.552 | load 17.6
+DELTA FAC - B: call -0.451 forward -0.068 text -0.006 picture -0.006 set-up -0.017 forwards -0.411 after -0.002 audio -0.001 decode -0.006 rest -0.003 | decode(dec y) -0.012 device -0.072 joining -0.003 readback-join +0.124
+
+per seed (arm - base, call and decode; base = mean of its clips of that seed)
+  FAC s44: call 14.551 vs 14.958 (-0.407); decode 1.392 vs 1.385 (+0.007); forward 2.0690 vs 2.1330; load 17 / 36
+  FAC s42: call 14.292 vs 14.732 (-0.440); decode 1.381 vs 1.400 (-0.019); forward 2.0840 vs 2.1520; load 18 / 42
+  FAC s43: call 14.316 vs 14.822 (-0.506); decode 1.387 vs 1.393 (-0.006); forward 2.0860 vs 2.1580; load 18 / 44
+
+hashes per seed
+  s44: noise equal True
+     B      fl1656c-base-ex4s-n243-f6-e-s44              latent 4f8fb198efee2097 frames 1130b80fcce284ad audio e72f3fe53ece761c ovl 64 env ov=None qkv=None ff=None factored=None wide=None agmm=None overlay=6cee4bafa804
+     FAC    fl1656c-fac-ex4s-n243-f6-e-s44               latent d37b4a91ffdc8231 frames 0dbba84a15dc4b1e audio 96771e27886b64e8 ovl 64 env ov=None qkv=None ff=None factored=1 wide=None agmm=None overlay=6cee4bafa804
+  s42: noise equal True
+     B      fl1656c-base-ex4s-n243-f6-e-s42              latent 35ffd87b5c8e8ffa frames 6cb321512a8f40c8 audio 5faee5abc71d9745 ovl 64 env ov=None qkv=None ff=None factored=None wide=None agmm=None overlay=6cee4bafa804
+     FAC    fl1656c-fac-ex4s-n243-f6-e-s42               latent 7bc1305d72849bdd frames b930922e448d3782 audio 95b50f4d70be6d82 ovl 64 env ov=None qkv=None ff=None factored=1 wide=None agmm=None overlay=6cee4bafa804
+  s43: noise equal True
+     B      fl1656c-base-ex4s-n243-f6-e-s43              latent 802eb46a8f749d9a frames bad81857969ce32f audio b17e3d5b630480f4 ovl 64 env ov=None qkv=None ff=None factored=None wide=None agmm=None overlay=6cee4bafa804
+     FAC    fl1656c-fac-ex4s-n243-f6-e-s43               latent 222271bb47e53747 frames e42ab691bc42afed audio a1292e0ac079662c ovl 64 env ov=None qkv=None ff=None factored=1 wide=None agmm=None overlay=6cee4bafa804

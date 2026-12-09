@@ -26,3 +26,13 @@ fl1656c-qkv (to_qkv only factored) against fl1656c-base, read 14:14 EST 12-09, b
   seed 43: f8 slightly softer                               f24 softer (base clumps defined, arm smoothed)
   -> softer at f24 on every seed, and at f8 on seeds 44 and 42: a miss of 3b. By eye the softest of the three
      single-change arms (wide, ff1, qkv): closest to the both-layers bf16 arm.
+
+second look, 14:17 EST 12-09, after the numbers, on the 1280 px pair sheets (base left, arm right):
+  fl1656c-qkv seed 42 (number: f8 +0.10, f24 -0.07, arm sharper at f24; first read: softer at both):
+    f8 and f24: I cannot tell the arm from the base at this size. The first read is not confirmed.
+  fl1656c-fac seed 42 (number: f8 +0.19, f24 +0.10; first read: softer):
+    f8 slightly smoother strands on the arm, f24 about the same. The first read is confirmed only at f8, weakly.
+  -> my first reads ("softer at f24 on every seed", all four arms) were made on the look sheets knowing which
+     side was the arm, and they over-call: they do not separate the arms and do not follow the numbers.
+     They stay on record as written. The verdicts below rest on the numbers; the pairs go to the user as the look
+     that counts.
