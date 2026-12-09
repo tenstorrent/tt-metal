@@ -10,8 +10,15 @@
 #
 # tt_device_lock_setup   sets TT_DEVICE_LOCK_FILE, TT_DEVICE_LOCK_MODE (-x | -s), DIRTY flag TT_DEVICE_DIRTY_FLAG,
 #                        TT_SMI_RESET_TARGETS (empty = every board) and TT_DEVICE_CHIPS
-# tt_device_lock_chips   after the caller holds fd 9 on TT_DEVICE_LOCK_FILE: takes the per-chip locks (fds 20+);
-#                        no-op without TT_VISIBLE_DEVICES. Prints what it waits for; returns non-zero on failure.
+# tt_device_lock_open    opens TT_DEVICE_LOCK_FILE on fd 9 (lock it with flock "$TT_DEVICE_LOCK_MODE" 9)
+# tt_device_lock_chips [timeout_s]
+#                        after the caller holds fd 9 on TT_DEVICE_LOCK_FILE: takes the per-chip locks (fds 20+);
+#                        no-op without TT_VISIBLE_DEVICES. Waits at most timeout_s seconds in all (default: no limit).
+#                        Prints what it waits for; returns non-zero on failure or timeout.
+#
+# Several users can share a node, and /tmp is sticky with fs.protected_regular set, so opening another user's file
+# there with O_CREAT (exec 9>file) fails even when the file is world-writable. Every lock file is created
+# world-writable only when missing and opened read-only (flock needs no write access).
 # tt_device_reset        tt-smi -r of this run's boards
 
 tt_device_lock_setup() {
@@ -30,17 +37,33 @@ tt_device_lock_setup() {
     fi
 }
 
+# Opens lock file $2 read-only on fd $1, creating it world-writable when missing (see the note at the top).
+_tt_device_lock_open_fd() {
+    [[ -e "$2" ]] || (umask 000 && : >> "$2") 2>/dev/null
+    eval "exec $1<\"\$2\""
+}
+
+tt_device_lock_open() {
+    _tt_device_lock_open_fd 9 "$TT_DEVICE_LOCK_FILE"
+}
+
 tt_device_lock_chips() {
-    local chip fd=20 path
+    local chip fd=20 path left
+    local deadline=$(( ${1:+SECONDS + $1} ))
     for chip in "${TT_DEVICE_CHIPS[@]}"; do
         path="/tmp/tt-device.lock.chip${chip}"
-        # Several users can share a node: create the file world-writable and open it read-only (flock needs no
-        # write access), so a file another user created still works.
-        [[ -e "$path" ]] || (umask 000 && : >> "$path") 2>/dev/null
-        eval "exec ${fd}<\"\$path\"" || return 1
+        _tt_device_lock_open_fd "$fd" "$path" || return 1
         if ! flock -n "$fd"; then
             echo "tt-device-lock: waiting for chip ${chip} (${path})" >&2
-            flock "$fd" || return 1
+            if [[ -n "${1:-}" ]]; then
+                left=$(( deadline - SECONDS ))
+                (( left > 0 )) && flock -w "$left" "$fd" || {
+                    echo "tt-device-lock: timed out after ${1}s waiting for chip ${chip}" >&2
+                    return 1
+                }
+            else
+                flock "$fd" || return 1
+            fi
         fi
         fd=$((fd + 1))
     done
