@@ -109,8 +109,21 @@ cache)
   [ "$(stat -c %U $SRC)" = smarton ] || { echo "cache: $SRC is not ours"; exit 3; }
   n=$(find $SRC -type f | wc -l); b=$(find $SRC -type f -printf '%s\n' | awk '{s += $1} END {print s}')
   $SSH $BOX "[ \"\$(cat $T/LANE)\" = $T ] && mkdir -p $DP && if [ -e $DP/$DN ]; then echo 'CACHE_THERE $DP/$DN'; exit 9; fi" || { r=$?; [ $r = 9 ] && exit 0; exit $r; }
-  # at most 50 MB/s: the box serves users over the same line
-  "${RS[@]}" --bwlimit=50000 $SRC/ $BOX:$DP/.copy-$DN/
+  # One ssh stream from blx04 to this box carries about 2 MB/s (measured 03:23 EST 12-09), so the leaf goes in 8 streams,
+  # each at most 6 MB/s: under 50 MB/s together, the box serves users over the same line. A second run goes on where the
+  # first stopped (files already whole are skipped).
+  find $SRC -type f -printf '%s %P\n' | sort -rn | cut -d' ' -f2- > $S/cache.files
+  rm -f $S/cache.part.*; split -n r/8 -d $S/cache.files $S/cache.part.
+  # Each stream is a connection of its own (ControlPath=none): through the harness's one shared ssh connection to the
+  # box 8 streams still got 2 MB/s together and used up its sessions (03:27 EST). On connections of their own they got
+  # 2.5 MB/s together: the line is the limit, not the stream count. Run 6116 dropped this copy (36 G = 4 h) and lets the
+  # job build the leaf on the box (tasks/build.env). Do not run this mode once a job has started to build the leaf.
+  pids=(); for f in $S/cache.part.*; do
+    nice -n 19 rsync -a --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH -o ControlPath=none -o ControlMaster=no" \
+      --bwlimit=6000 --files-from=$f $SRC/ $BOX:$DP/.copy-$DN/ & pids+=($!)
+  done
+  rc=0; for p in "${pids[@]}"; do wait $p || rc=$?; done
+  [ $rc = 0 ] || { echo "cache: a stream ended rc $rc; run it again, it goes on where it stopped"; exit $rc; }
   $SSH $BOX "cd $DP && [ \"\$(find .copy-$DN -type f | wc -l)\" = $n ] && [ \"\$(find .copy-$DN -type f -printf '%s\n' | awk '{s += \$1} END {print s}')\" = $b ] \
     && mv .copy-$DN $DN && touch $T/DONE-cache-flash && echo \"CACHE_OK $DP/$DN: $n files, $b bytes\""
   ;;

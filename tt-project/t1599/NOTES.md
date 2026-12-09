@@ -153,16 +153,19 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
 
 ## Exact next step
 
-1. If `setup1599b` has not ended: `ttp detach --check tt-project/state/runs/6116/setup1599b.rc`; its log must show SHA_OK
-   base, the ROUTE lines and SETUP_PROOF_READY (SHA_OK transformer and SETUP_OK are for the lane's other clips).
-2. Cache: `ttp detach --lock om-f3-gbh02 --idle-ok "rsync to f302" cache1599 -- tt-project/t1599/stage1599.sh cache`
-   (CACHE_OK or CACHE_THERE; marker DONE-cache-flash on the box).
-3. Only in an idle window (on the box `python3 /home/sulphur/ltx-server/deploy/host/ltx-idle-check` rc 0,
-   `ttp occupancy om-f3-gbh02 --step test` free, `send1599.sh check` GO), after `ttp note --to sulphur` (the text must also
-   own up to the 3-minute Hugging Face fetch of 03:09 EST): `send1599.sh submit p1 570 flashon-f302 build.env` (the job
-   may end STOPPED while leaves build or when a user arrives: send it again in the next idle window with a new tag), hand
-   off waiting on `send1599.sh wait`, then `send1599.sh after` (tell sulphur the job ended; WORKER_NOT_BACK: tell sulphur
-   at once), `send1599.sh rows flashon-f302`, `send1599.sh ready`,
-   `ttp note "READY: f302 /mnt/sulphur/fasth3/READY <bytes equal or not>"`, `ttp obligation receipt o634`.
-4. First job: read `jobs/<tag>/hold.out` and the `hold check` lines of the broker log: if sulphur's idle check reads busy
-   only because our own job runs, the watch stops the job early for nothing; then tell sulphur and narrow the watch.
+State at 03:35 EST 12-09: set-up is whole (SETUP_OK 03:21:48 EST, `setup1599b.log`). The copy of the Flash transformer
+leaf from blx04 is DROPPED: the line blx04 -> f302 carries about 2.5 MB/s whatever the stream count (1 stream 2.2 MB/s,
+8 streams on the shared ssh connection 2 MB/s, 8 streams on connections of their own 2.5 MB/s), so 36 G would take 4 h.
+The job builds the leaf on the box instead (`tasks/build.env`, T1588_BUILD=1; the writer goes on where it stopped).
+A part copy (about 1 G) sits in `cache/dit/minimax-h3/transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9/.copy-TP4_0_SP8_1_mesh4x8_bf16`:
+remove it once the built leaf is there (`stage1599.sh cache` must not run again: its last step would move `.copy-*` into the built leaf).
+
+1. Job 702 (tag p1, sent 03:30:37 EST after note a1e3398d2905587f to sulphur; `send1599.sh check` read GO) builds leaves.
+   `send1599.sh wait` says when it left the broker; then on the box `cat /mnt/sulphur/fasth3/jobs/p1/RESULT`.
+2. RESULT STOPPED (on time, or users first): in the next idle window (`send1599.sh check` GO) send the next tag
+   (`send1599.sh submit p2 570 flashon-f302 build.env`, then p3 ...), until RESULT reads DONE. Never while the check is busy.
+   RESULT FAILED: last 20 lines and first error line of `jobs/<tag>/flash.log` before any cause is named.
+3. After the batch: `send1599.sh after` (WORKER_NOT_BACK: tell sulphur at once), `ttp note --to sulphur` that the batch
+   ended, `send1599.sh rows flashon-f302`, `send1599.sh ready`,
+   `ttp note "READY: f302 /mnt/sulphur/fasth3/READY <bytes equal or not>"`, `ttp obligation receipt o634 "<evidence>"`,
+   `ttp obligation progress o639 "<evidence>"` (this task's part of o639 is the box, not the table).
