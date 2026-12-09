@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "groupnorm_device_operation.hpp"
+#include <algorithm>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include "ttnn/tensor/tensor_ops.hpp"
@@ -76,7 +77,8 @@ GroupNormInterleavedPlan GroupNormDeviceOperation::select_interleaved_plan(
     }
 
     std::uint32_t num_out_blocks = config.num_out_blocks;
-    if (num_out_blocks == static_cast<std::uint32_t>(-1)) {
+    const bool auto_num_out_blocks = num_out_blocks == static_cast<std::uint32_t>(-1);
+    if (auto_num_out_blocks) {
         num_out_blocks = groupnorm_heuristic_num_out_blocks(
             shape[1] * shape[2] * shape[3], geometry.num_virtual_cols * geometry.num_virtual_rows);
     }
@@ -121,11 +123,11 @@ GroupNormInterleavedPlan GroupNormDeviceOperation::select_interleaved_plan(
             ? 2 * geometry.per_core_width_tiles * intermediate_tile_size
             : 0;
 
-    const auto fits_group = [&](std::uint32_t block_height) {
+    const auto fits_group = [&](std::uint32_t block_height, std::uint32_t blocks) {
         if (block_height == 0) {
             return false;
         }
-        const std::uint32_t block_tiles = block_height / num_out_blocks * geometry.block_width_tiles;
+        const std::uint32_t block_tiles = block_height / blocks * geometry.block_width_tiles;
         const std::uint32_t input_staging_size = block_tiles * input_tile_size;
         const GroupNormInterleavedCbFootprint footprint{
             .output = block_tiles * output_tile_size,
@@ -150,9 +152,24 @@ GroupNormInterleavedPlan GroupNormDeviceOperation::select_interleaved_plan(
                ttnn::operations::core::usable_program_l1_capacity(input.device());
     };
 
+    const std::uint32_t block_height_1 = geometry.block_height_tiles_group_1;
+    const std::uint32_t block_height_2 = geometry.block_height_tiles_group_2;
+    // Smaller blocks can leave room for a core's whole input in L1, which is then read from DRAM once
+    // instead of three times. An auto count takes the first doubling that fits; if none does, it stays.
+    if (auto_num_out_blocks) {
+        const std::uint32_t max_blocks = block_height_2 > 0 ? std::min(block_height_1, block_height_2) : block_height_1;
+        for (std::uint32_t blocks = num_out_blocks; blocks <= max_blocks; blocks *= 2) {
+            if (fits_group(block_height_1, blocks) && (block_height_2 == 0 || fits_group(block_height_2, blocks))) {
+                num_out_blocks = blocks;
+                break;
+            }
+        }
+    }
+
     return {
-        .replay_group_1 = fits_group(geometry.block_height_tiles_group_1),
-        .replay_group_2 = fits_group(geometry.block_height_tiles_group_2),
+        .replay_group_1 = fits_group(block_height_1, num_out_blocks),
+        .replay_group_2 = fits_group(block_height_2, num_out_blocks),
+        .num_out_blocks = num_out_blocks,
     };
 }
 
@@ -168,7 +185,8 @@ ttsl::hash::hash_t GroupNormDeviceOperation::compute_program_hash(
         operation_attributes,
         tensor_args,
         plan.replay_group_1,
-        plan.replay_group_2);
+        plan.replay_group_2,
+        plan.num_out_blocks);
 }
 
 void GroupNormDeviceOperation::validate_on_program_cache_miss(

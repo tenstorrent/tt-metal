@@ -242,6 +242,21 @@ def test_group_norm_DRAM_sender_only_rectangle(device, statistics_mode, n, c, h,
     run_group_norm_DRAM(device, n, c, h, w, groups, 1, grid_y, grid_x, statistics_mode, use_input_mask=True)
 
 
+# The heuristic num_out_blocks leaves no L1 for a core's whole input here; the auto count is raised until it fits.
+@pytest.mark.requires_grid_size((2, 2))
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+@pytest.mark.parametrize(
+    "n,c,h,w",
+    [
+        pytest.param(1, 128, 128, 128, id="mcast"),
+        pytest.param(2, 64, 128, 128, id="no_mcast"),
+        pytest.param(3, 64, 128, 128, id="no_mcast_uneven_batches"),
+    ],
+)
+def test_group_norm_DRAM_auto_num_out_blocks_fits_l1(device, n, c, h, w):
+    run_group_norm_DRAM(device, n, c, h, w, 32, -1, 2, 2, "two_pass", use_input_mask=True)
+
+
 # Post-commit smoke coverage for the ROW_MAJOR path; the full sweep over GROUP_NORM_ROW_MAJOR_SHAPES
 # lives in nightly. Tests across all three layout combinations that involve ROW_MAJOR.
 @skip_for_blackhole("interleaved ROW_MAJOR group_norm is Wormhole-only, see #52279")
