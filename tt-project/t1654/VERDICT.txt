@@ -1,0 +1,7 @@
+t1654-a-base: tree a3bcb6465a02 job t1654-a-base-154836 rung 82688 frames 56f7448572d6f8e7 audio fd4b87a59fdb72d5 latent e13c261918ce70e8 call 17.55 s load1 3.7255859375
+t1654-a-head: tree c1c2bd5c8ad3 job t1654-a-head-154836 rung 82688 frames 56f7448572d6f8e7 audio fd4b87a59fdb72d5 latent e13c261918ce70e8 call 17.61 s load1 4.06396484375
+pair a (768x1344): frames and audio equal, rung 82688 yes
+t1654-b-base: tree a3bcb6465a02 job t1654-b-base-154836 rung 77824 frames 1130b80fcce284ad audio e72f3fe53ece761c latent 4f8fb198efee2097 call 15.09 s load1 9.6171875
+t1654-b-head: tree c1c2bd5c8ad3 job t1654-b-head-154836 rung 77824 frames 1130b80fcce284ad audio e72f3fe53ece761c latent 4f8fb198efee2097 call 15.06 s load1 55.55810546875
+pair b (1344x768): frames and audio equal, rung 77824 yes
+VERDICT pass
