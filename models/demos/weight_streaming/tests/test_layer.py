@@ -11,7 +11,8 @@ Eager runs check every phase against torch and report per-phase device times; tr
 compare it bit for bit with the eager one; soaks replay it WS_SOAK_ITERS times; test_layer_qb_perf times both QuietBox
 lane kinds in one device open. Environment: WS_WDT=bfp8 (bfp8 routed weights: config.bfp8_stream, one-way lanes only),
 WS_FID=lofi / hifi2 / hifi4 (the stream's math fidelity; default LoFi for bfp4, HiFi2 for bfp8), WS_SIDE=1
-(LayerConfig.side_rows: result rows on the DRAM banks of their lane's chip half), WS_PERF=1 (timing only), WS_WARM / WS_MEAS (layers
+(LayerConfig.side_rows: result rows on the DRAM banks of their lane's chip half), WS_MM=0 / 1 / 2 (StreamConfig.matmul:
+matmul_block a K step / matmul_block_k / with the row MOP), WS_OVERLAP=1 (StreamConfig.overlap), WS_PERF=1 (timing only), WS_WARM / WS_MEAS (layers
 or replays), WS_TOKENS (tokens a chip checked), WS_CHIPS (chips checked), WS_T (tokens a chip), WS_HASH=1 (the outputs'
 hashes logged), WS_CHECK=0 / full (eager runs: timing only / every list entry and output row), WS_CAPTURE=<path> (every kernel's build and
 every program's runtime args, CBs and semaphores appended to <path>.kernels / <path>.programs as JSON lines: the
@@ -19,6 +20,7 @@ cleanup's no-change check). On this repo's device tests use ./scripts/run_safe_p
 
 import json
 import os
+from dataclasses import replace
 
 import pytest
 
@@ -33,6 +35,7 @@ from models.demos.weight_streaming.config import (
 )
 from models.demos.weight_streaming.layer import run_layer, run_soak, run_trace
 from models.demos.weight_streaming.schedule import make_tables, replay, slot_packets, slot_types
+from models.demos.weight_streaming.tests.queue_model import overlap_rule, table_replay
 
 WARM = int(os.environ.get("WS_WARM", "20"))
 MEAS = int(os.environ.get("WS_MEAS", "5"))
@@ -78,8 +81,22 @@ def _layer(G=4):
 
 
 def _weights(sc):
-    """sc for the run's weights (WS_WDT=bfp8: bfp8_stream)."""
-    return bfp8_stream(sc) if W8 else sc
+    """sc for the run's weights (WS_WDT=bfp8: bfp8_stream) and stream knobs (WS_MM, WS_OVERLAP)."""
+    sc = bfp8_stream(sc) if W8 else sc
+    mm = int(os.environ.get("WS_MM", sc.matmul))
+    ovl = os.environ.get("WS_OVERLAP", "1" if sc.overlap else "0") == "1"
+    return replace(sc, matmul=mm, overlap=ovl)
+
+
+def _sweep():
+    """WS_SWEEP "name:k=v,k=v|name:..." (StreamConfig fields that keep the tables: matmul, overlap, ...) as
+    [(name, {field: int})]; WS_SWEEP_REPS repeats the list."""
+    out = []
+    for item in filter(None, os.environ.get("WS_SWEEP", "").split("|")):
+        name, _, kv = item.partition(":")
+        out.append((name, {k: int(v) for k, v in (x.split("=", 1) for x in filter(None, kv.split(",")))}))
+    assert out, "WS_SWEEP is empty"
+    return out * int(os.environ.get("WS_SWEEP_REPS", "1"))
 
 
 def _qb():
@@ -167,6 +184,29 @@ def test_schedule(shape, w8):
         assert ok, f"schedule replay {seed} deadlocked"
 
 
+@pytest.mark.parametrize(
+    "shape, oneway, w8",
+    [((8, 4), False, False), ((1, 4), True, False), ((1, 4), False, False), ((1, 4), True, True)],
+    ids=["galaxy", "qb", "qb-bidir", "qb-bfp8"],
+)
+def test_schedule_overlap(shape, oneway, w8):
+    """The tables driven by the queue model (tests/queue_model.py) with random step costs and fabric delays, with and
+    without StreamConfig.overlap's rule, every group: every chip computes every expert (no deadlock)."""
+    lc = torus_stream(shape) if shape[0] >= 3 else ring_stream(shape[1], oneway=oneway)
+    lc = bfp8_stream(lc) if w8 else lc
+    G = 4 if shape[0] >= 3 or oneway else 2
+    cfg = group_config(640, G, 31250, ttnn.bfloat8_b if w8 else ttnn.bfloat4_b)
+    T = make_tables(shape, cfg, lc)
+    GU, P = slot_packets(cfg, lc)
+    N = len(T["sch"]["order"])
+    for g in range(G):
+        for rule in (None, overlap_rule(T, g)):
+            for seed in range(3):
+                for prob, delay in ((0.5, 6), (0.3, 12)):
+                    ok = table_replay(T, N, GU, P, seed=seed, prob=prob, delay=delay, overlap=rule, g=g)
+                    assert ok, f"group {g} overlap {rule is not None} seed {seed} ({prob}, {delay}) deadlocked"
+
+
 # ---------------------------------------------------------------- the QuietBox (1 x 4 ring)
 
 
@@ -190,6 +230,31 @@ def test_layer_qb_perf(mesh_device):
         sc = _weights(ring_stream(4, oneway=not bidir))
         tag = f"perf qb G {lc.G} e{lc.nexp} T {lc.T}" + (" bfp8" if W8 else "")
         run_layer(mesh_device, lc, sc, tag, [], 0, warm, meas)
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [QB_RING], indirect=True)
+def test_layer_qb_sweep(mesh_device):
+    """The QuietBox layer (eager: the stream's 12 x 10 grid needs slow dispatch on p300c, so no traces) for every
+    WS_SWEEP variant of the stream in one device open; timing only unless WS_CHIPS / WS_CHECK ask for checks."""
+    from models.demos.weight_streaming.layer import make_layer
+
+    lc, base = _qb()
+    prepared = make_layer(mesh_device, lc, base)
+    warm, meas = int(os.environ.get("WS_WARM", "2")), int(os.environ.get("WS_MEAS", "3"))
+    for name, kv in _sweep():
+        sc = replace(base, **kv)
+        run_layer(
+            mesh_device,
+            lc,
+            sc,
+            f"qb sweep {name} G {lc.G}",
+            _chips("") if os.environ.get("WS_CHIPS") else [],
+            TOKENS,
+            warm,
+            meas,
+            prepared=prepared,
+        )
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
@@ -226,6 +291,39 @@ def test_layer_trace_galaxy(mesh_device):
         WARM,
         MEAS,
     )
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [dict(GALAXY, trace_region_size=TRACE_REGION)], indirect=True)
+def test_layer_trace_galaxy_sweep(mesh_device):
+    """test_layer_trace_galaxy for every WS_SWEEP variant of the stream in one device open: the layer (weights, tokens,
+    tables) built once, the stream's config swapped a variant. A variant whose checks fail is logged and the sweep goes
+    on; the test fails at the end if any did."""
+    from loguru import logger
+
+    from models.demos.weight_streaming.layer import make_layer
+
+    lc = _layer()
+    base = _weights(torus_stream((8, 4)))
+    prepared = make_layer(mesh_device, lc, base)
+    failed = []
+    for name, kv in _sweep():
+        try:
+            run_trace(
+                mesh_device,
+                lc,
+                replace(base, **kv),
+                f"trace galaxy sweep {name}",
+                _chips("0,31"),
+                TOKENS,
+                WARM,
+                MEAS,
+                prepared=prepared,
+            )
+        except AssertionError as e:
+            logger.error(f"WSY sweep {name}: {e}")
+            failed.append(name)
+    assert not failed, failed
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)

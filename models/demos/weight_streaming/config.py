@@ -131,6 +131,12 @@ class StreamConfig:
     fold_lag: int = 2  # rows a fold runs behind its gate/up
     tilize_ahead: int = 9  # x rows tilized ahead (a core's own rows are 1 in 5)
     y_ring: int = 1  # result-row ring (CB 17) in down row tiles of 8 tiles (owners hold 2 a ring row, row 4 one)
+    # the matmul blocks (STREAM_MM): 0 one matmul_block a K step, 1 matmul_block_k (an output block's K steps in one
+    # call), 2 matmul_block_k with the row MOP (one DEST offset write for the steps, one MOP a step)
+    matmul: int = 0
+    # the next expert's gate/up beside this expert's folds and downs, when the two sit in different weight slots
+    # (STREAM_OVERLAP); the slot then frees a few rows later
+    overlap: bool = False
     # lanes onto the group rectangles a chip by the chip's ethernet cores (stream.place_lanes), so the muxes' paths to
     # their routers share as few ethernet-row links as the chip allows; False: lane g on rectangle g everywhere
     place: bool = True

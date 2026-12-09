@@ -6,7 +6,9 @@
 // in the chip's compute order (order entry n: expert | weight slot s << 16, in the slot table the NCRISC loads), each
 // expert's weights read from slot s of the K-slot weight CBs (use_slot); every expert is finished on its own (its
 // remaining folds and downs drained before the next expert's weights are waited for), so its slot frees without the
-// next expert (the schedule's rule). Per row tile of an expert:
+// next expert (the schedule's rule) - unless STREAM_OVERLAP: then the next expert's gate/up starts beside the drain
+// when it sits in another weight slot (tests/queue_model.py replays the tables with it for deadlock). Per row tile of
+// an expert:
 //   tilize: this core's x rows (q % 5 == c; CB 7 row-major from the NCRISC's gather -> CB 8, which the BRISC sends to
 //     the row) are tilized up to TL rows ahead of the row being computed.
 //   gate/up: the row's x K slice (CB 0) x this core's gate/up tiles (CB 1: its K slice x its column's 4 pairs,
@@ -94,11 +96,18 @@ FORCE_INLINE void use_slot(uint32_t cb, uint32_t s, uint32_t tiles) {
     });
 }
 
+// the matmul blocks (StreamConfig.matmul): 0 one matmul_block a K step, 1 matmul_block_k (an output block's K steps in
+// one call), 2 matmul_block_k with the row MOP (the DEST offset written once for the steps, one MOP a step)
+#ifndef STREAM_MM
+#define STREAM_MM 0
+#endif
+constexpr bool MM_ROW = STREAM_MM == 2;
+
 uint32_t mst = 2;  // the matmul configured for: 0 gate/up, 1 down, 2 neither (needs a full init)
 FORCE_INLINE void to_gu() {
     if (mst == 2) {
         reconfig_data_format(w_cb, xr_cb);
-        matmul_block_init(xr_cb, w_cb, false, GB, 1, KSL);
+        matmul_block_init<MM_ROW>(xr_cb, w_cb, false, GB, 1, KSL);
     } else if (mst == 1) {
         reconfig_data_format_srcb(hr_cb, xr_cb);
     }
@@ -107,7 +116,7 @@ FORCE_INLINE void to_gu() {
 FORCE_INLINE void to_dn() {
     if (mst == 2) {
         reconfig_data_format(wd_cb, hr_cb);
-        matmul_block_init(hr_cb, wd_cb, false, DB, 1, ktd);
+        matmul_block_init<MM_ROW>(hr_cb, wd_cb, false, DB, 1, ktd);
     } else if (mst == 0) {
         reconfig_data_format_srcb(xr_cb, hr_cb);
     }
@@ -143,8 +152,12 @@ FORCE_INLINE void down_row() {
         8, for (uint32_t b = 0; b < dcols / DB; ++b) {
             tile_regs_acquire();
             if constexpr (!(ABL & 2)) {
-                for (uint32_t k = 0; k < ktd; ++k) {
-                    matmul_block(hr_cb, wd_cb, k, k * dcols + b * DB, 0, false, DB, 1, ktd);
+                if constexpr (STREAM_MM == 0) {
+                    for (uint32_t k = 0; k < ktd; ++k) {
+                        matmul_block(hr_cb, wd_cb, k, k * dcols + b * DB, 0, false, DB, 1, ktd);
+                    }
+                } else {
+                    matmul_block_k<MM_ROW>(hr_cb, wd_cb, 0, b * DB, 0, false, DB, 1, ktd, ktd, dcols);
                 }
             }
             tile_regs_commit();
@@ -276,8 +289,12 @@ void kernel_main() {
                 7, for (uint32_t b = 0; b < NW / GB; ++b) {
                     tile_regs_acquire();
                     if constexpr (!(ABL & 4)) {
-                        for (uint32_t k = 0; k < KSL; ++k) {
-                            matmul_block(xr_cb, w_cb, k, k * NW + b * GB, 0, false, GB, 1, KSL);
+                        if constexpr (STREAM_MM == 0) {
+                            for (uint32_t k = 0; k < KSL; ++k) {
+                                matmul_block(xr_cb, w_cb, k, k * NW + b * GB, 0, false, GB, 1, KSL);
+                            }
+                        } else {
+                            matmul_block_k<MM_ROW>(xr_cb, w_cb, 0, b * GB, 0, false, GB, 1, KSL, KSL, NW);
                         }
                     }
                     tile_regs_commit();
@@ -296,16 +313,27 @@ void kernel_main() {
             down_step(n, e_start);
         }
         cb_pop_front(w_cb, WGU);
-        // finish this expert on its own: its slot frees without the next expert's weights
-        while (folded < xq) {
-            fold_row();
-        }
-        while (consumed < xq) {
+#ifdef STREAM_OVERLAP
+        // the next expert in another weight slot: its gate/up starts now and this expert's remaining folds and downs
+        // run one a row beside it (down_step's rows before e_start), so its slot frees a few rows later and the next
+        // expert's weights never wait on it. At most one expert drains beside a gate/up: the earlier experts' rows are
+        // all down (an expert shorter than the drain finishes the previous one first)
+        const bool overlap = n + 1 < nexp_g && (order[n] >> 16) != (order[n + 1] >> 16) && consumed >= e_start;
+#else
+        constexpr bool overlap = false;
+#endif
+        if (!overlap) {
+            // finish this expert on its own: its slot frees without the next expert's weights
+            while (folded < xq) {
+                fold_row();
+            }
+            while (consumed < xq) {
+                pop_finished_down(n + 1);
+                down_row();
+                pop_finished_down(n + 1);
+            }
             pop_finished_down(n + 1);
-            down_row();
-            pop_finished_down(n + 1);
         }
-        pop_finished_down(n + 1);
     }
     while (folded < total_rows) {
         fold_row();
