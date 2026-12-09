@@ -384,3 +384,64 @@ Coordinator update: the driver of run 5699 submitted a pre-check about every 6 m
    `ttp detach wait1516 --idle-ok "waits on its own exabox run" -- bash tt-project/t1516/wait1516.sh`
    and hand off waiting on the retry_when it prints (the judging wake is standard tier; its steps are in the section
    of run 5938 above).
+
+## Run 6010 (task 1557, 12-09 00:03-00:30 EST): mark on b05u08 lifted, driver ran once: rc 8, its chips do not answer
+- Woken by the coordinator: after user msg #4346 FastH3's device jobs leave blx04 for bh_wan_machines nodes and this
+  byte match goes first tonight.
+- One read of the cluster at 00:06 EST (tmp/t1516/step8.out): b02u02, b02u08, b03u02, b03u08, b05u02 drained; b04u02
+  held by another user's 7-day job; b04u08 running another user's 6 h job (and its last fabric health job 263787 is
+  PREEMPTED); b05u08 exactly idle since 23:56:56 EST 12-08. No FastH3 job pending or running. The pending wan jobs
+  of others ask for other nodes or are held; none waits for b05u08.
+- b05u08 after our four failed pre-checks of 11:31-11:59 EST 12-08: jobs of others failed through the afternoon, then
+  five jobs of one user COMPLETED 21:29-23:56 EST 12-08 (266719, 266726, 266768, 266769, and 266772 of 37 min 55 s).
+  No fabric health job since 257867 (12-07, 32 of 32). No proof the 8 chips read again; the pre-check is the proof.
+- Decision: our own 24 h mark on b05u08 (of 12:21 EST 12-08, run 5904's setting) lifted 12 h early, by rename to
+  state/lifted-1209T0010.bad.bh-glx-120-b05u08. Why: the only idle node; the charter's rule is "left out until a later
+  pre-check passes"; the toolkit's own skip after an unfit record is 12 h and was over at 23:59 EST; the evidence
+  above. A failed pre-check marks the node again (the driver does it), Quad is told, no reset.
+- 00:10:21 EST probe-idle.sh exit 0 (b05u08). state/end not over (cap 12-09 13:09 EST), kept.
+- 00:10:27 EST launched once: `ttp detach wait1516 ...`, pid 2686786, log and rc in tt-project/state/runs/6010/
+  (wait1516.log, wait1516.rc). Pre-check run stage-check-b05u08-1209T051030 submitted (rc 0).
+- 00:10:57-00:10:59 EST pre-check job 266829 on b05u08 COMPLETED and wrote a pass. THE PASS WAS FALSE: the node file
+  of that job reads `chips=33 aiclk_as_found=` (empty) and `fw=` (empty): no chip answered a clock or firmware read.
+  The check only counted chips that read all ones (fh_allones), and an empty read is not all ones. (My 00:14 EST
+  note "every chip read" was wrong; corrected by note at 00:27 EST.) Task 1573's pre-check 266833 passed the same way.
+- 00:12:26-00:13:53 EST staging job 266835 on b05u08 FAILED, exit 77, after 87 s; the driver ended rc 8 at 00:16:04 EST
+  (tt-project/state/runs/6010/wait1516.log, wait1516.rc). Log: /home/smarton/fasth3/data/exabox/stage-b05u08-1209T051212/
+  job-266835.out. First error line (line 67):
+  `E       RuntimeError: Query mappings failed on device 0 (0000:01:00.0): No such device`
+  Last lines: `1 error in 3.15s`, `T1451X_PYTEST_FAIL rc=1`, `[t1451x] phase render failed rc=6: one more try`,
+  `[t1451x] job 266835 ran out of time and added no clip, forward, leaf or kernel (clips, forwards, files: 0 0 28707):
+  exit 77, no repeat`, `T1451X_EXIT=77`. Cause by these lines and the node file: the chips of b05u08 do not answer.
+  No clip, no match. No reset by us.
+- Fix of the hole, commit 6230cbd28059 (fasth3-opt): fh_reads in exabox/remote/fh-lib.sh counts the chips whose clock
+  file reads as a positive number that is not all ones; fh-job.sbatch and jobs/node-check.sh fail a node (exit 30,
+  unfit record) with under 32; cases in exabox/test_allones.sh (29 lines ok, PASS; the other exabox tests 0 FAIL).
+  Synced to /data/smarton/fasth3/bin at 00:20 EST (md5 equal both sides; ledger 8455).
+- Remote at 00:22 EST (tmp/t1516/step10.out): nodes/bh-glx-120-b05u08.fit removed (it was written by task 1573's job
+  266833; its ledger entry 8443 names it), a record of the failure appended to nodes/bh-glx-120-b05u08.bad (ledger
+  8454; fh-submit.sh skips the node for 12 h, until about 12:22 EST 12-09, for all but pre-check and repair jobs).
+  Ledger 8441 (the .fit of our job) closed. Run folders: ledger 8440, 8442.
+- Local marks (state/): bad.bh-glx-120-b05u08 set again 00:19 EST 12-09 (holds to 00:19 EST 12-10), fit.b05u08 removed;
+  bad.bh-glx-120-b04u08 of 21:13 EST 12-08 kept (holds to 21:13 EST 12-09); stage.1.done (the driver stops after 3
+  stage runs with no clip pair); end = cap 12-09 13:09 EST.
+- Quad told (note 46d491fb151d248e). Slurm jobs noted (266829, 266835). AUTOMOVE-FIRST: clean (tmp/t1516/
+  submit-sacct.txt: on b05u08 only 266829, 266833, 266835, all the FastH3 toolkit's; nobody PREEMPTED).
+- The coordinator's 00:13 EST order (queue the pre-check and staging batch behind others as a pending sbatch): NOT
+  done, nothing queued. Reads at 00:23-00:27 EST (tmp/t1516/step11.out, step13.out): the one node left, b04u08, runs
+  job 266786 of another user in partition bh_sc5_B2B9_D12 (started 23:57:46 EST 12-08, 6 h limit, so until 05:58 EST
+  at the latest). A bh_wan_machines job on such a node does not pend behind it: Slurm's --test-only answered "would
+  preempt job(s) 265200" in the same case on 12-08 11:55 EST, and the guard refuses that. Its last fabric health
+  check (263787, 12-08 10:00 EST) still reads PREEMPTED, which fh-submit.sh refuses for every job. The other six
+  nodes: five drained, b04u02 held by job 261394 of another user (7-day limit). probe-idle.sh exit 1 at 00:26 EST.
+
+### Next step (light wake on `/home/smarton/fasth3/tt-metal/tt-project/t1516/probe-idle.sh`)
+- Probe exit 0 names an exactly idle node without a local mark. Then once per wake:
+  `ttp detach wait1516 --idle-ok "waits on its own exabox run" -- bash tt-project/t1516/wait1516.sh`
+  (first `rm -f tt-project/t1516/state/end` if the cap of 12-09 13:09 EST is over), and judge wait1516.rc as in the
+  section of run 5938 above. rc 8 again: quote the job log's last 20 lines and first error line.
+- b05u08 comes back only after the cluster's admins repaired it: the pre-check now fails it while its chips are
+  silent. b04u08 comes back when it is idle AND a newer fabric health check of it passed (`sacct -a -X -n -P --name
+  fabric-health-bh-glx-120-b04u08 -S now-4days -o jobid,state,start,end`); its local mark then may be lifted by
+  rename, as was done for b05u08, with the reason written here.
+- Never submit on a node that runs a job of the other partition (bh_sc5_B2B9_D12): that is a preempt, not a queue.
