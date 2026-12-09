@@ -79,6 +79,9 @@ head*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; PASSES="flash hyperflow" 
 served*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; PASSES="hyperflow lightx2v" ;;
 # switch*: task 1586's switch job: one process built as HyperFlow 8-step that renders the whole plan, swaps included.
 switch*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; PASSES=hyperflow ;;
+splithf*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; PASSES=hyperflow ;;
+splitlx*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; PASSES=lightx2v ;;
+splitlf*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_SDPA_MM_FIDELITY=lofi; PASSES=lightx2v ;;
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 # The plan's tokens by the model that renders them: h... the HyperFlow adapter, l... LightX2V, the rest Flash.

@@ -127,7 +127,25 @@ ATTRS = (
 )
 
 
-TOKEN = re.compile(r"(w)?(h|l)?(ex4|mo|cam)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44)")
+TOKEN = re.compile(r"(w)?(h|l)?(ex4|mo|cam)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44)(?:-arm([A-Z]))?")
+# Task 1586's split: a clip's arm is a set of request keys, put in the environment for that request alone (the load
+# stays as served). HyperFlow 10 s text had two shortcuts on by default on 12-01 (Sol-Attn, and a low-res first stage
+# of 2 forwards at 2/3 size; removed by 81d383b479ef); LightX2V first + last had Sol-Attn with one dense step and LoFi
+# ring matmuls (removed by e1d48ddcc360). LoFi is a load key (MINIMAX_H3_SDPA_MM_FIDELITY=lofi): a job of its own.
+ARMS = {
+    "hyperflow": {
+        "S": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"},
+        "B": {"H3_SOL_ATTN": "1", "MINIMAX_H3_LOWRES_STEPS": "2", "MINIMAX_H3_LOWRES_SCALE": "2/3"},
+        "A": {"H3_SOL_ATTN": "1", "MINIMAX_H3_LOWRES_STEPS": "0"},
+        "L": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "2", "MINIMAX_H3_LOWRES_SCALE": "2/3"},
+    },
+    "lightx2v": {
+        "S": {"H3_SOL_ATTN": "0", "MINIMAX_H3_LOWRES_STEPS": "0"},
+        "A": {"H3_SOL_ATTN": "1", "H3_SOL_DENSE_STEPS_JOB": "1", "MINIMAX_H3_LOWRES_STEPS": "0"},  # 12-01: 1 dense + 3 sparse
+        "P": {"H3_SOL_ATTN": "1", "MINIMAX_H3_LOWRES_STEPS": "0"},  # the tip's preset: 2 dense + 2 sparse
+    },
+}
+ARM_KEYS = ("H3_SOL_ATTN", "H3_SOL_DENSE_STEPS_JOB", "H3_SOL_DENSE_JOB", "MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE")
 COLD_S = {107: 60.0, 124: 70.0, 243: 110.0, 362: 170.0}  # time a first clip of its kind must still have
 WARM_S = {107: 14.0, 124: 16.0, 243: 30.0, 362: 50.0}
 
@@ -152,8 +170,10 @@ def _plan():
             forwards=int(m.group(5)),
             mode=m.group(6),
             seed=int(m.group(7)),
+            arm=m.group(8),
             name=f"{MODEL}-{tok}",
         )
+        assert c["arm"] is None or c["arm"] in ARMS.get(c["model"], {}), f"{tok}: {c['model']} has no arm {c['arm']}"
         ok = {
             "hyperflow": c["forwards"] == 8,
             "lightx2v": c["forwards"] == 4,
@@ -368,7 +388,20 @@ def _render(pipeline, c, req, image, first, last):
 
     pics = {} if mode == "t" else {"image": image} if mode == "a" else {"image": image, "last_image": last}
     steps_kw = {} if c["hyper"] else {"num_inference_steps": forwards + 1}  # the adapter runs its own grid
-    out = pipeline(CASES[scene]["video_prompt"], seed=seed, on_event=on_event, **steps_kw, **pics, **REQUEST)
+    arm_env = ARMS[c["model"]][c["arm"]] if c["arm"] else None
+    before = {k: os.environ.get(k) for k in ARM_KEYS}
+    if arm_env is not None:  # the arm's keys for this request alone; the keys it leaves out are unset
+        for k in ARM_KEYS:
+            os.environ.pop(k, None)
+        os.environ.update(arm_env)
+    try:
+        out = pipeline(CASES[scene]["video_prompt"], seed=seed, on_event=on_event, **steps_kw, **pics, **REQUEST)
+    finally:
+        if arm_env is not None:
+            for k, v in before.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
     call_s = time.perf_counter() - t
     video = out.video
     video = video.result() if hasattr(video, "result") else video
@@ -390,6 +423,10 @@ def _render(pipeline, c, req, image, first, last):
         "adapter": {"hyperflow": ADAPTER, "lightx2v": LIGHT, "flash": None}[c["model"]],
         "rendered_by": type(pipeline).__name__,
         "sol_schedule": repr(getattr(pipeline, "_sol_schedule", None)),
+        "arm": c["arm"],
+        "arm_env": arm_env,
+        "sdpa_mm_fidelity_load": os.environ.get("MINIMAX_H3_SDPA_MM_FIDELITY"),
+        "pattern": "".join(req.get("pattern", [])),  # per forward: L low-res stage, d full attention, s sparse
         "sol_dense_blocks": dict(SOL_DENSE) or None,
         "vsa_sparsity": VSA or None,
         "extra_rungs": LADDER or None,
@@ -538,6 +575,16 @@ def _run(mesh_device):
             vae_, rows, num_latent_frames, latent_height, latent_width, num_condition_video_rows, *args, **kw
         )
 
+    dense0 = pipeline._is_sol_dense_step
+
+    def dense_step(step, first_stage=False, **kw):
+        out = dense0(step, first_stage, **kw)
+        if not getattr(pipeline, "_warming", False):
+            full = out or getattr(pipeline, "_sol_schedule", None) is None
+            req.setdefault("pattern", []).append("L" if first_stage else "d" if full else "s")
+        return out
+
+    pipeline._is_sol_dense_step = dense_step
     pipeline._decode_video = decode
     pm.draw_request_latents = draw
     rendered = 0
@@ -556,7 +603,7 @@ def _run(mesh_device):
                 seen.clear()  # the traces went with the old transformer
                 grids.clear()
                 continue
-            frames, kind = c["frames"], (c["model"], c["scene"], c["mode"], c["frames"], c["forwards"])
+            frames, kind = c["frames"], (c["model"], c["scene"], c["mode"], c["frames"], c["forwards"], c["arm"])
             assert c["model"] == live, f"{name}: the live model is {live}"
             if c["warm"]:
                 # rendered again in every process, before the first row clip of its kind that is still to make
@@ -564,14 +611,14 @@ def _run(mesh_device):
                 for x in todo[i + 1 :]:
                     if x["swap"]:
                         break
-                    if not x["warm"] and (x["model"], x["scene"], x["mode"], x["frames"], x["forwards"]) == kind:
+                    if not x["warm"] and (x["model"], x["scene"], x["mode"], x["frames"], x["forwards"], x["arm"]) == kind:
                         later.append(x)
                 if kind in seen or all((ROOT / f"{x['name']}.mp4").exists() for x in later):
                     continue
             elif (ROOT / f"{name}.mp4").exists():
                 continue
             REQUEST["num_frames"] = frames
-            key = f"clip_s_{SHORT[c['model']]}n{frames}_f{c['forwards']}_{c['mode']}"
+            key = f"clip_s_{SHORT[c['model']]}n{frames}_f{c['forwards']}_{c['mode']}{c['arm'] or ''}"
             # the first clip of a process compiles or loads every program: it starts with whatever time is left
             need = (
                 40.0
@@ -592,6 +639,7 @@ def _run(mesh_device):
     finally:
         pm.draw_request_latents = draw0
         pipeline._decode_video = decode0
+        pipeline._is_sol_dense_step = dense0
         cache.load_model = _orig_load_model
     (ROOT / "done").write_text("all clips exist\n")
 

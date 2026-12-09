@@ -1,27 +1,26 @@
 #!/bin/bash
 # chain1586.sh
-# Task 1586's jobs on blx04, one at a time, each 600 s and preemptable (coordinator update 00:13 EST 12-09: the
-# measurement runs on blx04; at most 6 jobs; nothing is submitted before harness/bin/fasth3-blx04-turn exists):
-#   a  48f9f6a47a13  serveda-hf  HyperFlow 8-step: text, first picture, first + last (warm-up clip + seeds 42, 43, 44)
-#   b  48f9f6a47a13  serveda-lx  H3 LightX2V 4-step: the same three cells
-#   c  632e733c6260  servedb-hf  as a on the ltx-rt tip
-#   d  632e733c6260  servedb-lx  as b on the ltx-rt tip
-#   e  48f9f6a47a13  switch-a    HyperFlow warm, switch to Flash, switch back: the first clip after each switch
-# One job per arm; a second one (after a preempt, a kill or a plan kept in part, exit 7) only while a job is left
-# for every later arm. It ends by writing /home/smarton/fasth3/data/t1586/RESULT.txt, last line `CHAIN1586 DONE`.
+# Task 1586's split jobs on blx04, one at a time, each 600 s and preemptable, at most 4 in all, on the ltx-rt tip
+# 632e733c6260 only (coordinator updates 00:13-00:55 EST 12-09). Arms are request keys of drive1586.py (ARMS), each a
+# block: warm-up clip, text or first + last seed 42, the hedgehog ex4 flicker clip (seed 44), then one more seed.
+#   a  splithf1  HyperFlow 8-step text: as served (S), low-res first stage alone (L)
+#   b  splithf2  HyperFlow 8-step text: Sol-Attn alone (A), both on (B, the 12-01 default)
+#   c  splitlx   LightX2V first + last, HiFi2 load: as served (S), Sol-Attn 1 dense (A), the tip's preset 2 dense (P)
+#   d  splitlf   LightX2V first + last, LoFi ring matmuls at load: LoFi alone (S), LoFi + Sol 1 dense (A, the 12-01
+#                default), LoFi + preset (P)
+# After each job rows1586.sh <label> (when present) writes the rows and posts them. One job per arm, no second one.
+# It ends by writing /home/smarton/fasth3/data/t1586/RESULT.txt, last line `CHAIN1586 DONE`.
 #   ttp detach chain1586 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1586/chain1586.sh
 set -o pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1586; P=/home/smarton/fasth3/tt-metal/tt-project
-N=chain1586; MAXJOBS=6; OPT=-
+N=chain1586; MAXJOBS=4; OPT=-
 SHA_A=48f9f6a47a132eb8f95c11758282dfad0ab946db; SHA_B=632e733c626087492d717b6d6af0542bfe0d98a1
-GATE=$P/harness/bin/fasth3-blx04-turn
-export FASTH3_BLX04_REASON="task 1586, coordinator update 00:13 EST 12-09: exabox has no free node tonight, so the two-tree warm measurement runs on blx04 (one FastH3 job at a time, 600 s preemptable, at most 6 jobs)"
-cell() {  # <model letter> <scene> <forwards> <kind letter>: a warm-up clip, then seeds 42, 43, 44
-  echo "w$1$2s-n243-f$3-$4-s44,$1$2s-n243-f$3-$4-s42,$1$2s-n243-f$3-$4-s43,$1$2s-n243-f$3-$4-s44"; }
-HF="$(cell h mo 8 t),$(cell h ex4 8 a),$(cell h ex4 8 e)"
-LX="$(cell l mo 4 t),$(cell l ex4 4 a),$(cell l ex4 4 e)"
-SW=whex4s-n243-f8-a-s44,hex4s-n243-f8-a-s42,swapf,ex4s-n243-f6-a-s42,ex4s-n243-f6-a-s43,swaph,hex4s-n243-f8-a-s43,hex4s-n243-f8-a-s44
-ARMS="a b c d e"
+export FASTH3_BLX04_REASON="the HyperFlow 8-step and LightX2V weights and warm drivers are on blx04 only; exabox takes no FastH3 job tonight and no yyz2 lane is READY; one FastH3 job at a time, in turn after tasks 1577 and 1584."
+hf() {  # <arm letter>: HyperFlow 8-step text block, the start-picture flicker clip second
+  echo "whmos-n243-f8-t-s42-arm$1,hmos-n243-f8-t-s42-arm$1,hex4s-n243-f8-a-s44-arm$1,hmos-n243-f8-t-s43-arm$1"; }
+lx() {  # <arm letter>: LightX2V first + last block; the seed 44 clip is the flicker clip
+  echo "wlex4s-n243-f4-e-s44-arm$1,lex4s-n243-f4-e-s44-arm$1,lex4s-n243-f4-e-s42-arm$1,lex4s-n243-f4-e-s43-arm$1"; }
+ARMS="a b c d"
 for f in $R/tree-${SHA_A:0:12}/COMMIT $R/tree-${SHA_B:0:12}/COMMIT $R/jit-a.copied $R/jit-b.copied; do
   [ -e $f ] || { echo "chain1586: $f is missing: run prep1586.sh first"; exit 3; }
 done
@@ -52,17 +51,8 @@ device_fault_after() {
 }
 running_id() { tt-device-mcp status 2>/dev/null | awk '/^RUNNING/ { r = 1; next } /^QUEUED/ { r = 0 } r && $1 ~ /^[0-9]+$/ { print $1; exit }'; }
 place() { tt-device-mcp status 2>/dev/null | awk -v id="$1" '/^QUEUED/ { q = 1; next } /^RECENT/ { q = 0 } q && $2 == id { print $1; f = 1; exit } END { if (!f) print "0 (running or ended)" }'; }
-gate() {  # nothing is submitted before the turn tool exists; looked at once a minute
-  local n=0
-  until [ -x $GATE ]; do
-    [ $n != 0 ] || echo "$N: waits for $GATE $(now)" >> $D/$N.log
-    n=$((n + 1)); [ $n -le 720 ] || return 1
-    sleep 60
-  done
-}
 submit() {  # the submit script, and a note the moment the broker has the job
   local out rc=0 id why
-  gate || { echo "the turn tool $GATE is still absent after 12 h"; return 75; }
   out=$($D/blx04-submit.sh "$1" 2>&1) || rc=$?
   printf '%s\n' "$out"
   id=$(printf '%s\n' "$out" | sed -n 's/^job=\([0-9][0-9]*\).*/\1/p' | head -1)
@@ -83,11 +73,10 @@ submit() {  # the submit script, and a note the moment the broker has the job
 arm() {  # <arm letter> <jobs left for the later arms>
   local A=$1 later=$2 k=0 spec=$D/spec-$1.txt t started rc L hold n new ev why mine=0
   case $A in
-  a) SHA=$SHA_A; LABEL=serveda-hf; PLAN=$HF ;;
-  b) SHA=$SHA_A; LABEL=serveda-lx; PLAN=$LX ;;
-  c) SHA=$SHA_B; LABEL=servedb-hf; PLAN=$HF ;;
-  d) SHA=$SHA_B; LABEL=servedb-lx; PLAN=$LX ;;
-  e) SHA=$SHA_A; LABEL=switch-a; PLAN=$SW ;;
+  a) SHA=$SHA_B; LABEL=splithf1; PLAN="$(hf S),$(hf L)" ;;
+  b) SHA=$SHA_B; LABEL=splithf2; PLAN="$(hf A),$(hf B)" ;;
+  c) SHA=$SHA_B; LABEL=splitlx; PLAN="$(lx S),$(lx A),$(lx P)" ;;
+  d) SHA=$SHA_B; LABEL=splitlf; PLAN="$(lx S),$(lx A),$(lx P)" ;;
   esac
   FAIL=0
   printf 'ID=h3warm-t1586-%s\nTASK=t1586\nCONFIG=h3warm-t1586-%s\nTIMEOUT=600\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run1586.sh %s %s 570 %s %s\n# blx04 reason: %s\n' \
@@ -140,6 +129,7 @@ arm() {  # <arm letter> <jobs left for the later arms>
     FAIL=1; say "job $CHAIN_JOB_ID ended ${CHAIN_JOB_EXIT:-unsubmitted}: the arm stops, no retry"; break
   done
   say "arm $A done fail=$FAIL jobs=$(ran) of $MAXJOBS: $(state)"
+  [ ! -f $D/rows1586.sh ] || [ $mine = 0 ] || bash $D/rows1586.sh $LABEL >> $D/$N.log 2>&1 || say "rows1586.sh $LABEL failed: see $N.log"
 }
 
 n=0; HELD=0; until $P/harness/bin/fasth3-box-health blx04 > /dev/null 2>&1; do
@@ -154,7 +144,7 @@ if [ $HELD = 0 ]; then
   done
 fi
 T=$R/RESULT.txt.tmp
-{ echo "CHAIN 1586 (trees $SHA_A and $SHA_B, arms $ARMS)"; cat $D/$N.results 2>/dev/null
+{ echo "CHAIN 1586 (tree $SHA_B, arms $ARMS)"; cat $D/$N.results 2>/dev/null
   echo "chain fail=$WORST (0 = every plan is kept) $(now)"; echo "CHAIN1586 DONE"; } > $T
 mv $T $R/RESULT.txt
 ENDED=1
