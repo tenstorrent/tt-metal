@@ -13,6 +13,7 @@ latent cache. c_kv (cols 0-511) is checked before k_pe (512-575): c_kv never tou
 c_kv-passes-while-k_pe-fails points at the rope table or pairing, not at the FC / taps / norm.
 """
 
+import math
 import os
 import time
 from pathlib import Path
@@ -22,6 +23,8 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.common.prefill.runners.kv_bank_alignment import bank_aligned_seq_len_quantum
+from models.demos.common.prefill.runners.migration import get_num_dram_banks
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.reference.dflash_prefill.mla_latent import (
     context_latents,
@@ -48,6 +51,14 @@ CHUNK_GLOBAL = PREFILL_CHUNK_TOKENS
 CHUNK_GLOBAL_4X4 = 2560
 K31_DFLASH2_DEFAULT = "/mnt/weka/model-cache/scratch/aling/moonshotai/Kimi-K3.1-Dflash2-Preview"
 TRACE_REGION_SIZE = 64 * 1024 * 1024
+
+
+def _bank_aligned_cache_seq(mesh_device, ctx_len: int, chunk_global: int, *, tp_shard_kv: bool) -> int:
+    """Smallest cache depth >= ctx_len that is both a whole number of chunks and DRAM bank-aligned (production layout)."""
+    sp, tp = tuple(mesh_device.shape)
+    stripes = sp * (tp if tp_shard_kv else 1)
+    quantum = math.lcm(chunk_global, bank_aligned_seq_len_quantum(stripes, get_num_dram_banks(mesh_device)))
+    return ((ctx_len + quantum - 1) // quantum) * quantum
 
 
 def _tap_chunk(mesh_device, drafter, cfg, taps, lo, chunk_global):
@@ -116,6 +127,7 @@ def test_dflash_mla_latent_pcc(
     cfg = kimi_k3_dflash2_mla_config()
     sd = synthetic_prefill_state_dict(cfg)
     ctx_len = n_chunks * CHUNK_GLOBAL
+    cache_seq = _bank_aligned_cache_seq(mesh_device, ctx_len, CHUNK_GLOBAL, tp_shard_kv=tp_shard_kv)
 
     gen = torch.Generator().manual_seed(0)
     taps = [torch.randn(ctx_len, cfg.hidden_size, generator=gen) for _ in cfg.target_layer_ids]
@@ -127,14 +139,14 @@ def test_dflash_mla_latent_pcc(
         state_dict=sd,
         sp_axis=0,
         tp_axis=1,
-        max_seq_len=ctx_len,
+        max_seq_len=cache_seq,
         chunk_size=CHUNK_GLOBAL,
         num_links=num_links,
         topology=topology,
         tp_shard_kv=tp_shard_kv,
     )
     cache = allocate_dflash_mla_kv_cache(
-        mesh_device, cfg, ctx_len, num_users=num_users, tp_shard_kv=tp_shard_kv, bank_aligned=False
+        mesh_device, cfg, cache_seq, num_users=num_users, tp_shard_kv=tp_shard_kv, bank_aligned=True
     )
     for c in range(first_chunk, n_chunks):
         lo = c * CHUNK_GLOBAL
@@ -199,6 +211,7 @@ def test_dflash_mla_k31_real_weights_4x4_pcc(mesh_device, device_params, num_lin
     topology = per_axis_topology(device_params["fabric_config"])[1]
     n_chunks = 2
     ctx_len = n_chunks * CHUNK_GLOBAL_4X4
+    cache_seq = _bank_aligned_cache_seq(mesh_device, ctx_len, CHUNK_GLOBAL_4X4, tp_shard_kv=True)
 
     gen = torch.Generator().manual_seed(0)
     taps = [torch.randn(ctx_len, cfg.hidden_size, generator=gen) for _ in cfg.target_layer_ids]
@@ -210,13 +223,13 @@ def test_dflash_mla_k31_real_weights_4x4_pcc(mesh_device, device_params, num_lin
         state_dict=sd,
         sp_axis=0,
         tp_axis=1,
-        max_seq_len=ctx_len,
+        max_seq_len=cache_seq,
         chunk_size=CHUNK_GLOBAL_4X4,
         num_links=num_links,
         topology=topology,
         tp_shard_kv=True,
     )
-    cache = allocate_dflash_mla_kv_cache(mesh_device, cfg, ctx_len, num_users=1, tp_shard_kv=True, bank_aligned=False)
+    cache = allocate_dflash_mla_kv_cache(mesh_device, cfg, cache_seq, num_users=1, tp_shard_kv=True, bank_aligned=True)
     for c in range(n_chunks):
         lo = c * CHUNK_GLOBAL_4X4
         _tap_chunk(mesh_device, drafter, cfg, taps, lo, CHUNK_GLOBAL_4X4)
@@ -255,7 +268,7 @@ def test_dflash_mla_k31_4x4_perf(mesh_device, device_params, num_links):
     """Traced 4x4 (SP=4, TP=4, chunk=2560) perf of K3.1 DFlash2: single-tap FC matmul and Stage-7 2-tap + 5L tail."""
     cfg, sd, is_real = _load_k31_dflash2(require_real=False)
     topology = per_axis_topology(device_params["fabric_config"])[1]
-    ctx_len = 2 * CHUNK_GLOBAL_4X4
+    ctx_len = _bank_aligned_cache_seq(mesh_device, 2 * CHUNK_GLOBAL_4X4, CHUNK_GLOBAL_4X4, tp_shard_kv=True)
     mesh_shape = tuple(mesh_device.shape)
     mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_shape, dims=(2, 3))
 
@@ -327,7 +340,7 @@ def test_dflash_mla_k31_4x4_perf(mesh_device, device_params, num_links):
         build_kv_tail=True,
         tp_shard_kv=True,
     )
-    cache = allocate_dflash_mla_kv_cache(mesh_device, cfg, ctx_len, num_users=1, tp_shard_kv=True, bank_aligned=False)
+    cache = allocate_dflash_mla_kv_cache(mesh_device, cfg, ctx_len, num_users=1, tp_shard_kv=True, bank_aligned=True)
 
     def _step_tail():
         tail_drafter.reset()
