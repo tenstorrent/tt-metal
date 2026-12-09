@@ -364,3 +364,20 @@ If the user hands one of the ten back: remove its `hold-<box>` file and take it 
 case line in stage1495.sh, then launch the chains again.
 Budget: the task had about $17 left at the start of this run; the reading run after a clip (rows, look, outcome) needs
 most of that, so a second arm's reading may need more budget from the coordinator.
+
+## Run 5923 (12-08, 17:46-17:52 PST = 20:46-20:52 EST): blx04 rebooted, chains launched again
+- blx04 rebooted at 17:43 PST (20:43 EST; a power cycle its device broker announced). Both chains of run 5866 died
+  with it (W/EXIT and N/EXIT read 143; `ttp detach --list`: go1495wj and go1495nd lost). The daemon did not start
+  them again itself (relaunches 0), it woke the task.
+- Nothing was lost: 0 clips and 0 saved forwards before the reboot, no box taken, no process of ours on any host.
+- Launched again from run 5923 with the launch lines above: go1495wk (arm W, FIND_S=172800 = 48 h from 17:47 PST)
+  and go1495ne (arm N, FIND_S=259200 WAITW_S=172800). Host list unchanged: yyz2-d30u08, yyz2-c31u02 (the ten boxes
+  of message id 4245 stay out through their hold files and NEVER).
+- First read at 17:47:41 PST: yyz2-d30u08 Quad's row free (the first of two reads 3 minutes apart), yyz2-c31u02 busy.
+- Open machine change: #8178 (yyz2-d30u08, staged folder /mnt/raid/smarton/fasth3-t1495, no process).
+
+Exact next step: unchanged. Wait probe `bash tt-project/t1495/bean/wake1495.sh`; by marker under
+/home/smarton/fasth3/data/t1495/W: P1-FRAMES -> interim rows, CLIP -> rows and look, outcome by Addendum 18,
+`clean1495.sh W`, end notes to Quad. EXIT 7 -> launch again; EXIT 8 -> tail of W/go.log; EXIT 143 or a chain gone
+after a reboot -> launch both again with the lines above (a new detach name each time).
+Budget: about $15 of the task's $70 is left at the end of this run; the reading run after a clip needs most of it.
