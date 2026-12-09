@@ -156,24 +156,33 @@ inline void _llk_math_transpose_dest_mop_config_()
     }
     else if constexpr (EN_32BIT_DEST)
     {
-        constexpr std::uint32_t replay_buf_len = 3 * face_replay_len;
-        load_replay_buf<0, replay_buf_len>(
+        // One 32-bit face read or write is face_group_len instructions; the paired layout holds 7 of them.
+        constexpr std::uint32_t face_group_len   = face_replay_len / 2;
+        constexpr std::uint32_t paired_len       = 7 * face_group_len;
+        constexpr std::uint32_t bank0_free_slots = 31; // slot 31 is the bank-1 switch slot
+
+        static_assert(paired_len <= bank0_free_slots, "the 4-row arch takes the issue-from-risc branch above, so the paired layout fits bank 0 here");
+
+        load_replay_buf<0, paired_len>(
             []
             {
-                // F0 face transpose, also replayed for F3.
+                // Shared read group: F0 at dest RWC 0, F1 at dest RWC 16.
                 _llk_math_transpose_dest_emit_face_read_<true>(0, 0);
-                _llk_math_transpose_dest_emit_face_write_<true>(0, 0, ADDR_MOD_0);
 
-                // Read F1/F2, then write them back swapped.
-                _llk_math_transpose_dest_emit_face_read_<true>(0, 0, ADDR_MOD_0);
-                _llk_math_transpose_dest_emit_face_read_<true>(32, 0, ADDR_MOD_2);
-                _llk_math_transpose_dest_emit_face_write_<true>(32, 0, ADDR_MOD_0);
-                _llk_math_transpose_dest_emit_face_write_<true>(0, 0, ADDR_MOD_0);
+                // Pair A {F0, F3}: identity write-back, the last write moves the dest RWC to 16.
+                _llk_math_transpose_dest_emit_face_read_<true>(32, 48);
+                _llk_math_transpose_dest_emit_face_write_<true>(0, 0);
+                _llk_math_transpose_dest_emit_face_write_<true>(32, 48, ADDR_MOD_0);
+
+                // Pair B {F1, F2}: read F2, write the faces back swapped.
+                _llk_math_transpose_dest_emit_face_read_<true>(32, 16);
+                _llk_math_transpose_dest_emit_face_write_<true>(32, 0);
+                _llk_math_transpose_dest_emit_face_write_<true>(0, 16);
             });
 
-        ckernel_template temp(1, 1, TT_OP_REPLAY(face_replay_len, replay_buf_len - face_replay_len, 0, 0, 0, 0));
-        temp.set_start_op(TT_OP_REPLAY(0, face_replay_len, 0, 0, 0, 0));
-        temp.set_end_ops(TT_OP_REPLAY(0, face_replay_len, 0, 0, 0, 0), TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
+        ckernel_template temp(1, 1, TT_OP_REPLAY(face_group_len, 3 * face_group_len, 0, 0, 0, 0), TT_OP_REPLAY(0, face_group_len, 0, 0, 0, 0));
+        temp.set_start_op(TT_OP_REPLAY(0, face_group_len, 0, 0, 0, 0));
+        temp.set_end_ops(TT_OP_REPLAY(4 * face_group_len, 3 * face_group_len, 0, 0, 0, 0), TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
         temp.program_bank0_sw_cntl(instrn_buffer);
     }
     else
