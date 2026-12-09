@@ -2,8 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "api/core_local_mem.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/endpoints.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
 // Shared metadata read invalidates the reused L1 address before loading the next value.
@@ -73,23 +75,36 @@ FORCE_INLINE void two_level_announce(uint32_t code, uint32_t row, bool shared = 
     header.push_back(1);
 }
 
-// One read from the source set by noc_async_read_set_state: this core's L1 for the gather's staged copies, a row's DRAM
-// bank for a block's maxima. Out of line: each inlined NoC read is a few hundred bytes of a tight kernel config buffer.
-__attribute__((noinline)) void gather_read(uint32_t src, uint32_t dst, uint32_t bytes, uint8_t noc_id) {
-    noc_async_read_with_state(src, dst, bytes, noc_id);
+// The NoC source of this core's L1 at `addr`.
+FORCE_INLINE noc_traits_t<UnicastEndpoint>::src_args_type local_src(const Noc& noc, uint32_t addr) {
+    const uint8_t noc_id = noc.get_noc_id();
+    return {.noc_x = static_cast<uint32_t>(my_x[noc_id]), .noc_y = static_cast<uint32_t>(my_y[noc_id]), .addr = addr};
+}
+
+// One copy within this core's L1, from the source set by set_async_read_state: a gather's staged blocks into their
+// slots. Out of line: each inlined NoC read is a few hundred bytes of a tight kernel config buffer.
+__attribute__((noinline)) void local_copy(const Noc& noc, uint32_t src, uint32_t dst, uint32_t bytes) {
+    noc.async_read_with_state(UnicastEndpoint{}, CoreLocalMem<uint32_t>(dst), bytes, local_src(noc, src), {});
+}
+
+// One read of `bytes` (at most a burst) from a row's DRAM bank at `src`. Out of line, as local_copy.
+__attribute__((noinline)) void dram_read(const Noc& noc, uint64_t src, uint32_t dst, uint32_t bytes) {
+    noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+        PrecomposedUnicastEndpoint{}, CoreLocalMem<uint32_t>(dst), bytes, {.noc_addr = src}, {});
 }
 
 // At most gather_ring of the gather's DRAM reads in flight: read i takes transaction id i % gather_ring + 1 once read
-// i - gather_ring, its id's last, has landed.
+// i - gather_ring, its id's last, has landed. Out of line, as local_copy.
 constexpr uint32_t gather_ring = 4;
+static_assert(chunk_bytes <= NOC_MAX_BURST_SIZE);
 __attribute__((noinline)) void gather_dram_read(
-    uint32_t src, uint32_t dst, uint32_t bytes, uint8_t noc_id, uint32_t i) {
-    const uint32_t trid = i % gather_ring + 1;
+    const Noc& noc, uint64_t src, uint32_t dst, uint32_t bytes, uint32_t i) {
+    const NocOptVals trid{.trid = i % gather_ring + 1};
     if (i >= gather_ring) {
-        noc_async_read_barrier_with_trid(trid, noc_id);
+        noc.async_read_barrier<NocOptions::TXN_ID>(trid);
     }
-    noc_async_read_set_trid(trid, noc_id);
-    noc_async_read_with_state(src, dst, bytes, noc_id);
+    noc.async_read<NocOptions::TXN_ID, NOC_MAX_BURST_SIZE>(
+        PrecomposedUnicastEndpoint{}, CoreLocalMem<uint32_t>(dst), bytes, {.noc_addr = src}, {}, trid);
 }
 
 // Stage 3's gather: the selected blocks table[0 .. 64 * num_chunks) of `row` into num_chunks 2048-key candidate
@@ -124,11 +139,11 @@ __attribute__((noinline)) void two_level_gather(
     // the wider range reads measured slower than the reads they save.
     static_assert(1u << 5 == gather_span_blocks);
     const uint32_t span_shift = num_blocks > 8 * selected_blocks ? 4 : 5;
-    const uint8_t noc_id = noc.get_noc_id();
-    const uint64_t row_noc_addr = input.get_noc_addr(row, 0, noc_id);
+    const uint64_t row_noc_addr = input.get_noc_addr(row, 0, noc.get_noc_id());
     // The row is one page in one DRAM bank: its reads differ only in the low address word.
-    const uint32_t row_addr = static_cast<uint32_t>(row_noc_addr);
-    ASSERT(num_blocks == 0 || row_addr + num_blocks * block_bytes - 1 >= row_addr);
+    ASSERT(
+        num_blocks == 0 ||
+        static_cast<uint32_t>(row_noc_addr) + num_blocks * block_bytes - 1 >= static_cast<uint32_t>(row_noc_addr));
     // A slot's staged source address, with bit 31 set; 0 for a slot read in place. Zeroed by a loop, not an
     // initialiser, which would pull in memset.
     uint32_t copy_from[blocks_per_chunk];
@@ -151,7 +166,6 @@ __attribute__((noinline)) void two_level_gather(
         for (uint32_t i = 0; i < blocks_per_chunk; ++i) {
             chunk_table[i] = page[i];
         }
-        noc_async_read_set_state(row_noc_addr, noc_id);
         uint32_t partial_slot = blocks_per_chunk;
         // The last -inf stored into the chunk, if any.
         uint32_t last_fill = 0;
@@ -183,16 +197,16 @@ __attribute__((noinline)) void two_level_gather(
                     partial_slot = slot + (last_block - block);
                 }
                 gather_dram_read(
-                    row_addr + block * block_bytes,
+                    noc,
+                    row_noc_addr + block * block_bytes,
                     chunk_base + slot * block_bytes,
                     run * block_bytes,
-                    noc_id,
                     reads++);
                 slot += run;
                 continue;
             }
             const uint32_t span_bytes = (chunk_table[slot + group - 1] - block + 1) * block_bytes;
-            gather_dram_read(row_addr + block * block_bytes, staged, span_bytes, noc_id, reads++);
+            gather_dram_read(noc, row_noc_addr + block * block_bytes, staged, span_bytes, reads++);
             for (uint32_t i = 0; i < group; ++i) {
                 const uint32_t member = chunk_table[slot + i];
                 if (member == last_block) {
@@ -205,10 +219,10 @@ __attribute__((noinline)) void two_level_gather(
             slot += group;
         }
         noc.async_read_barrier();
-        noc_async_read_set_trid(0, noc_id);
+        // The staged copies' source, this core's L1; transaction id 0 again for every later read, in this kernel and
+        // the next on this RISC.
+        noc.set_async_read_state<NocOptions::TXN_ID>(UnicastEndpoint{}, 0, local_src(noc, 0), {.trid = 0});
         if (copies) {
-            // This core's own L1.
-            noc_async_read_set_state(get_noc_addr(0, noc_id), noc_id);
             for (slot = 0; slot < blocks_per_chunk;) {
                 const uint32_t from = copy_from[slot];
                 if (!(from >> 31)) {
@@ -222,7 +236,7 @@ __attribute__((noinline)) void two_level_gather(
                     ++count;
                 }
                 copy_from[slot] = 0;
-                gather_read(from & 0x7FFFFFFFu, chunk_base + slot * block_bytes, count * block_bytes, noc_id);
+                local_copy(noc, from & 0x7FFFFFFFu, chunk_base + slot * block_bytes, count * block_bytes);
                 slot += count;
             }
             noc.async_read_barrier();
@@ -250,12 +264,12 @@ __attribute__((noinline)) void two_level_block_maxima(
     using namespace topk_two_level;
     const uint32_t staging = CircularBuffer(tl_args::cb_staging).get_write_ptr();
     const uint32_t blocks = div_up(live, block_keys);
-    const uint8_t noc_id = noc.get_noc_id();
-    const uint64_t row_noc_addr = input.get_noc_addr(row, 0, noc_id);
-    noc_async_read_set_state(row_noc_addr, noc_id);
-    gather_read(
-        static_cast<uint32_t>(row_noc_addr) + first_key * sizeof(uint16_t), staging, blocks * block_bytes, noc_id);
-    noc_async_read_barrier(noc_id);
+    dram_read(
+        noc,
+        input.get_noc_addr(row, 0, noc.get_noc_id()) + first_key * sizeof(uint16_t),
+        staging,
+        blocks * block_bytes);
+    noc.async_read_barrier();
     // Keys as integers in value order: a negative one with every bit flipped, a non-negative one with its sign set.
     // The maximum of the keys is the maximum of these; -0 and subnormals read as +0 after it, which is the maximum of
     // the flushed keys exactly when one of them is the maximum.
@@ -487,6 +501,11 @@ void kernel_main() {
     }
     const bool two_level_mode = tl_args::two_level && topk_two_level::two_level_mode_for(search_len, two_level_cutover);
     if constexpr (metadata_mode || tl_args::two_level) {
+        // The mailbox's last word stored below.
+        constexpr uint32_t last_mailbox_word = tl_args::two_level ? topk_two_level::mailbox_search_length_word
+                                               : row_split
+                                                   ? topk_metadata_split_word_offset + topk_metadata_tail_elements_word
+                                                   : topk_metadata_tail_elements_word;
         if constexpr (!metadata_mode) {
             meta_cb_obj.reserve_back(1);
         }
@@ -500,11 +519,8 @@ void kernel_main() {
         if constexpr (tl_args::two_level) {
             words[topk_two_level::mailbox_mode_word] = two_level_mode ? 1u : 0u;
             words[topk_two_level::mailbox_search_length_word] = search_len;
-            topk_two_level::wait_l1_store(
-                reinterpret_cast<uint32_t>(&words[topk_two_level::mailbox_search_length_word]));
-        } else {
-            clobber_all_memory();
         }
+        topk_two_level::wait_l1_store(reinterpret_cast<uint32_t>(&words[last_mailbox_word]));
         meta_cb_obj.push_back(1);
     }
 
@@ -552,13 +568,8 @@ void kernel_main() {
             for (uint32_t word = 0; word < tiles_per_chunk * tile_bytes / sizeof(uint32_t); ++word) {
                 chunk_words[word] = neginf_bf16_pair;
             }
-            // Order the fill ahead of the push, as the metadata mailbox above does.
-            if constexpr (tl_args::two_level) {
-                topk_two_level::wait_l1_store(
-                    reinterpret_cast<uint32_t>(&chunk_words[tiles_per_chunk * tile_bytes / sizeof(uint32_t) - 1]));
-            } else {
-                clobber_all_memory();
-            }
+            topk_two_level::wait_l1_store(
+                reinterpret_cast<uint32_t>(&chunk_words[tiles_per_chunk * tile_bytes / sizeof(uint32_t) - 1]));
             input_cb.push_back(tiles_per_chunk);
             continue;
         }
