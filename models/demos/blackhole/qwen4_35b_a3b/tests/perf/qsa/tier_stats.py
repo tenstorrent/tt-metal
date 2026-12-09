@@ -22,14 +22,14 @@ def slot_cap(tier):
 
 
 def tier_plans(tier):
-    """[plan of user 0, plan of user 1] covering ``tier - 1`` tokens (the longest admissible prompt): user 0 chunks at multiples of 4096; user 1 starts with a 1024 dense chunk and then
-    a 3072 chunk that begins in the dense regime, so every later chunk start sits 1024 off user 0's (different chunk boundaries over the same tokens).
+    """[plan of user 0, plan of user 1] covering ``tier - 1`` tokens (the longest admissible prompt): user 0 chunks at multiples of 4096; user 1 is a 1024 dense chunk, then 4096
+    chunks, then a last chunk of 3071: its chunk starts (1024 + 4096 k) are ALL off user 0's grid, at every depth of the prompt (different chunk boundaries over the same tokens).
     """
     if tier % CHUNK or tier < 4 * CHUNK:
         raise ValueError(f"tier {tier}: a multiple of {CHUNK}, at least {4 * CHUNK}")
     n, m = tier - 1, tier // CHUNK
     last = n - CHUNK * (m - 1)
-    return [[CHUNK] * (m - 1) + [last], [1024, 3072] + [CHUNK] * (m - 2) + [last]]
+    return [[CHUNK] * (m - 1) + [last], [1024] + [CHUNK] * (m - 1) + [n - 1024 - CHUNK * (m - 1)]]
 
 
 def expected_rows(plan):

@@ -48,9 +48,14 @@ def test_tier_plans_are_admissible_for_the_rows_path(tier, sdpa_chunk):
     assert [p for p in np.cumsum([0] + a[:-1])] == [
         4096 * i for i in range(len(a))
     ]  # user 0: chunk starts at multiples of 4096
-    assert (
-        b[:2] == [1024, 3072] and len(b) == len(a) + 1
-    )  # user 1: a dense chunk, then a chunk that starts in the dense regime
+    assert b == [1024] + [4096] * (len(a) - 1) + [3071]  # user 1: a dense chunk, 4096 chunks, a last chunk of 3071
+    starts_a, starts_b = list(np.cumsum([0] + a[:-1])), list(np.cumsum([0] + b[:-1]))
+    assert starts_b[0] == 0 and not set(starts_b[1:]) & set(
+        starts_a
+    )  # every chunk start of user 1 after the first is off user 0's grid ...
+    assert len(starts_b) - 1 == tier // 4096 and all(
+        s % 4096 == 1024 for s in starts_b[1:]
+    )  # ... at every depth: tier / 4096 of them, none on a multiple of 4096
 
 
 def test_tier_plans_refuse_a_tier_that_pads_past_the_slot(expect_error):
