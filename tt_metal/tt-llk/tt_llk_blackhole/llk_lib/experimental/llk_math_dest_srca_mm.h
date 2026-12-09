@@ -120,21 +120,19 @@ inline void _llk_math_dest_srca_mm_unpack_wait_(const std::uint32_t dst_index, c
  * @tparam in0_rows: Must match the init.
  * @param src_index: DEST tile of in1, Float32.
  * @param dst_index: DEST tile of the output.
- * @param src_rows: DEST rows past tile src_index where in1 starts (a tile at a row offset, as the GGUF decoder writes
- *                  for several pages in one tile).
  * @note The MVMUL sequence is recorded into the replay buffer on every call: SFPU code run since the last call may
  *       have recorded over it (the sfpi compiler turns unrolled loops into replays). At LoFi it runs as it is
  *       recorded (the MOP would replay it once); at higher fidelity the MOP replays it per phase.
  * @note On the unpack thread, pair with @ref _llk_unpack_dest_srca_mm_, which hands the SrcA bank to this thread.
  */
 template <ckernel::MathFidelity math_fidelity, std::uint32_t in0_rows>
-inline void _llk_math_dest_srca_mm_(const std::uint32_t src_index, const std::uint32_t dst_index, const std::uint32_t src_rows = 0)
+inline void _llk_math_dest_srca_mm_(const std::uint32_t src_index, const std::uint32_t dst_index)
 {
     // The SrcA bank from the unpacker, and in1 written by the SFPU or math before it.
     TTI_STALLWAIT(ckernel::p_stall::STALL_MATH, ckernel::p_stall::WAIT_SFPU | ckernel::p_stall::MATH | ckernel::p_stall::SRCA_VLD);
     TT_SETC16(
         DEST_TARGET_REG_CFG_MATH_Offset_ADDR32,
-        (src_index << ckernel::DstTileSizeLog2[ckernel::to_underlying(ckernel::DstTileShape::Tile32x32)]) + src_rows + ckernel::get_dest_buffer_base());
+        (src_index << ckernel::DstTileSizeLog2[ckernel::to_underlying(ckernel::DstTileShape::Tile32x32)]) + ckernel::get_dest_buffer_base());
     ckernel::math::reset_counters(ckernel::p_setrwc::SET_ABD_F);
 #pragma GCC unroll 16
     for (std::uint32_t r = 0; r < 4 * ckernel::FACE_R_DIM; r += 4)
