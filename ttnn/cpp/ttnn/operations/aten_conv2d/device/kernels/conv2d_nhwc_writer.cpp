@@ -171,9 +171,9 @@ void kernel_main() {
     // Buffer addresses: common runtime args (conv2d_nhwc_common.hpp ADDR_*). Per-core RT: 0 first unit, 1 unit count,
     // 2 / 3 own shard row / slice, 4 multicast-injector flag, 5 / 6 core index / count (NCHW entry), 7 / 8 the
     // grid-barrier core (NCHW entry).
-    // ys sits YS_OFFSET bytes into the scratch tensor (the host's ADDR_OUT is the scratch base).
+    // ys sits ys_offset bytes into the scratch tensor (the host's ADDR_OUT is the scratch base).
     const uint32_t out_addr = get_common_arg_val<uint32_t>(aten_conv2d::common_arg::ADDR_OUT) +
-                              get_common_arg_val<uint32_t>(aten_conv2d::common_arg::YS_OFFSET);
+                              get_named_compile_time_arg_val("ys_offset");
     const uint32_t first_unit = get_arg_val<uint32_t>(aten_conv2d::writer_rt::FIRST_UNIT);
     const uint32_t num_units = get_arg_val<uint32_t>(aten_conv2d::writer_rt::NUM_UNITS);
 

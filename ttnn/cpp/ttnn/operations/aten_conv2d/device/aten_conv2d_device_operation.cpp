@@ -18,8 +18,6 @@ namespace {
 // The Python's bf16 matmul fidelity (aten_conv2d_device.BF16_MATH_FIDELITY); float32 keeps the core's HiFi4.
 constexpr MathFidelity kBf16MathFidelity = MathFidelity::HiFi2;
 constexpr MathFidelity kDefaultMathFidelity = MathFidelity::HiFi4;
-// Share of the allocatable worker L1 the circular buffers may use (L1_BUDGET_FRACTION).
-constexpr double kL1BudgetFraction = 0.85;
 
 // torch's output extent of one spatial dim (Python floor division; the entry has checked it is >= 1).
 uint32_t conv_extent(uint32_t size, uint32_t k, uint32_t s, uint32_t p, uint32_t d) {
@@ -92,7 +90,8 @@ planner::ConvPlanInputs conv_plan_inputs(const AtenConv2dParams& attrs, const Te
         .grid_y = static_cast<uint32_t>(grid.y),
         .num_banks = static_cast<uint32_t>(dram.x * dram.y),
         .budget_bytes = static_cast<uint32_t>(
-            static_cast<double>(tt::tt_metal::hal::get_max_worker_l1_unreserved_size()) * kL1BudgetFraction),
+            static_cast<double>(tt::tt_metal::hal::get_max_worker_l1_unreserved_size()) *
+            planner::L1_BUDGET_FRACTION),
         .l1_alignment = static_cast<uint32_t>(tt::tt_metal::hal::get_l1_alignment()),
         .t_act = tile,
         .t_w = tile,

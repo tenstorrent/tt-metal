@@ -4,6 +4,7 @@
 #include "aten_conv2d.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -97,7 +98,17 @@ void read_plan_env(AtenConv2dParams& params) {
     if (fallback == nullptr) {
         return;
     }
-    const std::string_view mode(fallback);
+    // _win_fallback_forced(): stripped and lower-cased; empty = unset; anything else but the three forms is an error.
+    constexpr std::string_view kSpace = " \t\n\r\f\v";
+    const std::string_view raw(fallback);
+    const size_t first = raw.find_first_not_of(kSpace);
+    if (first == std::string_view::npos) {
+        return;
+    }
+    std::string mode(raw.substr(first, raw.find_last_not_of(kSpace) - first + 1));
+    for (char& c : mode) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
     constexpr std::string_view kChunkEq = "chunk=";
     if (mode == "sparse") {
         params.win_fallback = WinFallback::SPARSE;
@@ -105,7 +116,10 @@ void read_plan_env(AtenConv2dParams& params) {
         params.win_fallback = WinFallback::CHUNK;
     } else if (mode.starts_with(kChunkEq)) {
         params.win_fallback = WinFallback::CHUNK;
-        params.win_fallback_chunk = static_cast<uint32_t>(std::stoul(std::string(mode.substr(kChunkEq.size()))));
+        params.win_fallback_chunk = static_cast<uint32_t>(std::stoul(mode.substr(kChunkEq.size())));
+    } else {
+        throw std::invalid_argument(
+            fmt::format("TT_CONV2D_NHWC_WIN_FALLBACK='{}': expected sparse, chunk or chunk=N", mode));
     }
 }
 
