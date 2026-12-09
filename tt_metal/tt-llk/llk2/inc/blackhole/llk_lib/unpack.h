@@ -152,6 +152,7 @@ struct unpack_stream
     std::uint32_t per_run;    ///< address step from one run to the next
     std::uint32_t per_step;   ///< address step from one walk step to the next
     bool to_dest;             ///< write Dest instead of SrcA (unpacker 0 only, 32-bit formats)
+    bool first_row_only;      ///< row 0 of each face only, into a cleared bank (unpacker 0 to SrcA only; see unpack_tile)
 };
 
 /// Parameters of one unpack operation, for any op. configure and execute take the same struct.
@@ -180,6 +181,7 @@ constexpr unpack_stream unpack_stream_from(const UnpackPlan& u)
         .per_run    = u.per_run * tile_words,
         .per_step   = u.per_step * tile_words,
         .to_dest    = u.to == Where::Dest,
+        .first_row_only = u.first_row_only,
     };
 }
 
@@ -301,7 +303,18 @@ constexpr std::uint32_t unpack_faces(const unpack_stream& s)
 /// datums per row. 0 for an unused unpacker.
 constexpr std::uint32_t unpack_x_end(const unpack_stream& s)
 {
+    if (s.first_row_only)
+    {
+        return face_cols - 1; // one face row per UNPACR (unpack_tile_first_rows)
+    }
     return s.active ? unpack_faces(s) * s.face_r_dim * face_cols - 1 : 0;
+}
+
+/// Bytes one face takes in Src: the output Z stride of a first-row-only stream, whose UNPACRs move channel 1's Z on
+/// by one face each (unpack_tile_first_rows).
+constexpr std::uint32_t unpack_src_face_stride(const unpack_stream& s)
+{
+    return s.face_r_dim * face_cols * platform::format::datum_bytes(s.reg_format);
 }
 
 // Dest streams.
@@ -448,10 +461,17 @@ inline __attribute__((always_inline)) void unpack_tile_to_dest()
 ///   Scalar one UNPACR covers face 0 only (unpack_x_end stops after it): Src row 0 holds datum [0, 0].
 /// Either way the bank is handed to math with the last datum.
 template <unpacker Un, unpack_stream St>
+inline __attribute__((always_inline)) void unpack_tile_first_rows();
+
+template <unpacker Un, unpack_stream St>
 inline __attribute__((always_inline)) void unpack_tile()
 {
     static_assert(!(St.to_dest && St.broadcast != Broadcast::None), "unpack to Dest takes whole tiles: no broadcast");
-    if constexpr (St.to_dest)
+    if constexpr (St.first_row_only)
+    {
+        unpack_tile_first_rows<Un, St>();
+    }
+    else if constexpr (St.to_dest)
     {
         unpack_tile_to_dest<Un, St>();
     }
@@ -463,12 +483,42 @@ inline __attribute__((always_inline)) void unpack_tile()
     }
 }
 
+/// Unpacks row 0 of every face of one tile, into a SrcA bank cleared to 0 first (ported from tt-llk's
+/// llk_unpack_AB_reduce.h, the "scaler row only" path of a swapped SUM REDUCE_ROW). The X counter covers one face row
+/// (unpack_x_end); each UNPACR moves channel 0's Z (input: the next face) and channel 1's Z (output: the next Src face,
+/// unpack_src_face_stride) on by one, and the last hands the bank to math. With Haloize_mode, the row lands in column 0
+/// of its Src face. Both Z counters go back to 0 behind it, so the next tile (and the next op) starts at the base.
+/// Not in a replay body (it takes more than its slots): only for a held stream or one that does not move.
+template <unpacker Un, unpack_stream St>
+inline __attribute__((always_inline)) void unpack_tile_first_rows()
+{
+    static_assert(Un.index == 0 && !St.to_dest, "a first-row-only stream is unpacker 0 to SrcA");
+    static_assert(St.per_tile == 0, "a first-row-only stream does not move between streamed tiles");
+    static_assert(St.num_faces >= 1 && St.num_faces <= 4, "one UNPACR per face, Z on by one each");
+    using namespace hal::unpack;
+    Unpacker {Un.engine}.clear<Clear {.value = ClearValue::Zero, .handoff = SrcHandoff::Keep, .wait = ClearWait::UnpackerBank}>();
+    for (std::uint32_t face = 0; face + 1 < St.num_faces; face++)
+    {
+        Unpacker {Un.engine}.transfer<Transfer {.increments = {.channel0 = {.z = 1}, .channel1 = {.z = 1}}, .handoff = SrcHandoff::Keep}>();
+    }
+    Unpacker {Un.engine}.transfer<Transfer {.handoff = SrcHandoff::FlipAndSetDataValid}>();
+    using namespace hal::counters::adc;
+    hal::counters::set<AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<unpacker0.counters>()>();
+}
+
 /// Unpacks one tile of a counter-stepped stream and moves its input counters to the next tile.
 template <unpacker Un, unpack_stream St>
 inline __attribute__((always_inline)) void unpack_tile_and_step()
 {
-    hal::unpack::Unpacker {Un.engine}
-        .transfer<hal::unpack::Transfer {.increments = unpack_tile_post_increments(St), .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
+    if constexpr (St.first_row_only)
+    {
+        unpack_tile_first_rows<Un, St>(); // does not move (per_tile 0): nothing to step
+    }
+    else
+    {
+        hal::unpack::Unpacker {Un.engine}
+            .transfer<hal::unpack::Transfer {.increments = unpack_tile_post_increments(St), .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
+    }
 }
 
 // ---- configure ------------------------------------------------------------------------------------------------------
@@ -502,6 +552,7 @@ inline __attribute__((always_inline)) void unpack_tile_and_step()
 template <unpacker Un, unpack_stream St, const cfg::Field& Base>
 inline __attribute__((always_inline)) void unpack_record_streamed_tile()
 {
+    static_assert(!St.first_row_only, "a first-row-only tile does not fit a replay body (unpack_tile_first_rows)");
     unpack_tile<Un, St>();
     cfg::read<cfg::Access::TensixCfgUnit, Base, Un.section>(hal::gpr<platform::gpr_map::unpack::scratch0>());
     hal::scalar::add(hal::gpr<platform::gpr_map::unpack::scratch0>(), hal::gpr<Un.per_tile_gpr>(), hal::gpr<platform::gpr_map::unpack::scratch0>());
@@ -636,6 +687,13 @@ inline __attribute__((always_inline)) void unpack_configure_formats()
     {
         cfg::write<cfg::Access::TensixCfgUnit>(
             cfg::set<cfg::Unpacker[0].AddrCtrl[UnpackerReg::Reg1].Zstride, cfg::Sec::S0, unpack_dest_tile_stride(P.src_a)>(),
+            cfg::set<cfg::Unpacker[0].AddrCtrl[UnpackerReg::Reg1].Wstride, cfg::Sec::S0, 0>());
+    }
+    else if constexpr (P.src_a.first_row_only)
+    {
+        // A first-row-only stream moves channel 1's Z on by one Src face per UNPACR (unpack_tile_first_rows).
+        cfg::write<cfg::Access::TensixCfgUnit>(
+            cfg::set<cfg::Unpacker[0].AddrCtrl[UnpackerReg::Reg1].Zstride, cfg::Sec::S0, unpack_src_face_stride(P.src_a)>(),
             cfg::set<cfg::Unpacker[0].AddrCtrl[UnpackerReg::Reg1].Wstride, cfg::Sec::S0, 0>());
     }
 

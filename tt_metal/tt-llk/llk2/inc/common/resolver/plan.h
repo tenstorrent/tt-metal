@@ -175,6 +175,9 @@ struct UnpackPlan
     std::uint32_t per_tile;   ///< tiles the address moves after each streamed tile (inside a run)
     std::uint32_t per_run;    ///< tiles the address moves from one run to the next
     std::uint32_t per_step;   ///< tiles the address moves from one step to the next
+    /// Only row 0 of each face, into a Src bank cleared to 0 first (unpacker 0 to SrcA only): a reduce scaler of
+    /// which only row 0 counts, whatever its other rows hold (resolver/reduce.h, a sum by product).
+    bool first_row_only = false;
 };
 
 /// The order the unpackers walk their operands, for every op:

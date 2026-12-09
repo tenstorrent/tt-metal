@@ -110,6 +110,9 @@ constexpr Plan reduce_product_plan(const Spec& in, const Spec& scaler, const red
     plan.in1.per_tile    = 0;
     plan.in1.per_run     = 0;
     plan.in1.per_step    = 0;
+    // Only the scaler's row 0 counts (as for the pools): unpack row 0 of each face into a cleared SrcA bank, so a
+    // scaler whose other rows are not 0 (a ones tile) still leaves only column 0 (and 16, cleared after) of the product.
+    plan.in1.first_row_only = true;
     plan.math.reduce     = mods.kind;
     plan.math.accumulate = mods.accumulate;
     plan.math.by_product = true;
