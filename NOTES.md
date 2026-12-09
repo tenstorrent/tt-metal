@@ -283,3 +283,36 @@ Wake when `ttp detach --check tt-project/state/runs/6062/land1561b.rc` passes.
   head as arg 1, dda3df31bb44 as arg 3 and the new tip as arg 4.
 - rc 4: `ttp push --result $(cat /home/smarton/fasth3/data/t1561/land1561.marker)`. rc 7: start it again once
   `tt-project/harness/bin/fasth3-checks-spill-pre <host>` passes. rc 5 or 6: finish the notes by hand.
+
+## Run 6078 (02:11-02:30 EST 12-09): the hand-off sent back by the new-test check
+
+The commit is on ltx-rt as a29b7b89691c78f625dd18c3b71074ef6ae9e077 (pushed 02:11 EST 12-09, parent 6922546cce57).
+land1561.sh made the landed note, the note to sulphur, the supersede of task 1540 and the o569 receipt. The
+coordinator's update of 02:16 EST: the chat line, the serve name and a note to sulphur on the C++ rebuild are done.
+
+New tests on the base (what the check asked for). Worktree at base 6922546cce57 with the two test files of
+a29b7b89691c on top (removed again), build f1d42f712847 (the base's key):
+
+    TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools LD_LIBRARY_PATH=$B/build_Release/lib TTP_NO_DEVICE=1 \
+      tt-project/harness/bin/fasth3-cpu timeout 250 /home/smarton/fasth3/tt-metal/python_env/bin/python -m pytest \
+      --rootdir=. --confcutdir=. -p no:cacheprovider -q models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py \
+      -k "test_only_a_floor_rung_takes_the_sdpa_chunk_pair_measured_there or test_every_floor_rung_sdpa_chunk_pair_sits_at_a_flash_floor_rung"
+
+- base 6922546cce57: `6 failed, 33 deselected in 1.66s`; first error `AttributeError: module
+  'models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3' has no attribute
+  'FLOOR_RUNG_SDPA_EXTRA_CORES_FLAG'` (test_flash_minimax_h3.py:482).
+- landed a29b7b89691c (worktree t1561-land, build 31b1be538848 of the tested head, same C++): `6 passed, 33 deselected
+  in 1.53s`.
+- test_ring_joint_sdpa_extra_cores (device) was not run on the base: no device job was submitted for it. By reading it
+  would pass there: no line of ring_joint_sdpa* on the base reads sub_core_grids, so the op runs Q 256 / K 512 on 110
+  cores and the PCC rows still match torch. It is the correctness test of the new path (rows the two extra cores
+  compute, PCC >= 0.999; review task 1570's model of a missing K chunk reads 0.9964 there).
+
+De-slop (`ttp slop`): the landed commit alone adds nothing the scan counts. Every finding of the branch scan is in the
+drivers under tt-project/t1561/, which are off the push branch and stay as they ran (the record of jobs 365-376):
+blx04-submit.sh is the harness template copied with only the names changed, its comments are the template's;
+chain1561.sh and drive_flash1561.py name the tasks and jobs whose rows they compare against; the duplicate names
+(_run, fail, get, load, now, say, state) are short helpers of one-shot scripts that share only a name with other files.
+
+Gap table: fasth3-gap-row takes only its 10 row keys (seconds on the 10 s 10Eros-Max clip); none is this cut, which
+saves nothing on that clip. No row recorded; recording under another key would overwrite that task's row.
