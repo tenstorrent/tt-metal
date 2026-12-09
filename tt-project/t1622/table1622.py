@@ -289,6 +289,8 @@ def main(out):
     w("7. FILES (all in " + PAIRS + ")")
     w("   <shape>-off-on.mp4        OFF left, ON right, labelled, the frame-difference strip under each")
     w("                             (1536x672: 1280 px wide; 768x1344: 768 px wide, two 384 px halves)")
+    w("   <shape>-off-on-1280.mp4   the 768x1344 pairs once more at 1280 px wide (OFF left, ON right, labelled,")
+    w("                             640x1120 each, no difference strip)")
     w("   <shape>-on-minus-off.mp4  |ON - OFF| x 8")
     w("   <shape>-crops-{quills,eyes,chest}.png, QUAL-<shape>.txt (every row with its line; times there are PST)")
     w("   flash{on,off}-t1622-<shape>-<clip>-raw.mp4, -raw-over-diff.mp4, -raw.txt (render date, box, commit)")

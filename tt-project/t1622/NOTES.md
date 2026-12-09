@@ -109,3 +109,14 @@ Exact next step: (1) tt-project/t1622/table1622.py -> /home/smarton/fasth3/priva
 (2) the four RENDERED entries and the NEVER RENDERED line of tt-project/t1611/table1611.py, rebuild SHAPES-72.txt;
 (3) one `ttp note --to sulphur`; (4) `ttp obligation receipt o569`; (5) change ledger 8521 (close or say why open);
 (6) tp-commit, `tp-commit --check`, result.json (cells, message, no_push, followups: canvas key / seeds 42, 43).
+
+## Run 6243, state after the table (2026-12-09 about 07:45 EST)
+Done: per-shape table /home/smarton/fasth3/private/flash/firstlast-rung-shapes/TABLE.txt (builder tt-project/t1622/table1622.py,
+copy tt-project/t1622/TABLE-1622.txt; commits c3e858970a54, 386550b2a833). Portrait pairs also at 1280 px wide:
+<cell>-off-on-1280.mp4 (tt-project/t1622/tools/sbs1280.sh, through fasth3-cpu).
+Verdicts (seed 44, yyz2-c21u08, build a29b7b89691c): fl10-1536x672 1 MISS on the written line (bgstab ratio 1.223), nothing by eye;
+fl10-768x1344 MISS (7 rows; background repainted mid-clip with the rung on, not off); fl15-1536x672 2 MISS (flicker rows by
+thousandths), same picture, both arms darken ~37 levels; fl15-768x1344 3 MISS, both arms cut scene mid-clip.
+Left, in order: (a) section 7 of table1622.py names the 1280 pairs, rebuild, re-copy, tp-commit; (b) `ttp note ROWS`;
+(c) tt-project/t1611/table1611.py: four RENDERED entries + NEVER RENDERED line, rebuild SHAPES-72.txt, tp-commit;
+(d) one `ttp note --to sulphur`; (e) `ttp obligation receipt o569`; (f) ledger 8521; (g) tp-commit --check, result.json.

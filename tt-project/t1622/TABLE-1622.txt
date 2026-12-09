@@ -1,5 +1,5 @@
 FLASH FIRST + LAST, TABLE-FLOOR RUNGS 77824 (10 s) AND 113664 (15 s) AT 1536x672 AND 768x1344: ON AGAINST OFF, SEED 44
-Task 1622, order o569. Written 2026-12-09 07:23 EST by tt-project/t1622/table1622.py.
+Task 1622, order o569. Written 2026-12-09 07:26 EST by tt-project/t1622/table1622.py.
 Box: lane yyz2-c21u08 (bh-glx-803-c21u08), build of serve commit a29b7b89691c, tree b3c81d4fdda52ec29f97bebd3bb3917bc2047051 (the serve
 commit plus test-only changes). Rendered 2026-12-09 04:32-06:38 EST, one hold of the box per shape, both arms in it.
 ON  = as served: the first + last rung taken by token count (10 s: 77824, 15 s: 113664).
@@ -150,6 +150,8 @@ ONE SEED: the lines were written for three-seed means (task 1488); here each row
 7. FILES (all in /home/smarton/fasth3/private/flash/firstlast-rung-shapes)
    <shape>-off-on.mp4        OFF left, ON right, labelled, the frame-difference strip under each
                              (1536x672: 1280 px wide; 768x1344: 768 px wide, two 384 px halves)
+   <shape>-off-on-1280.mp4   the 768x1344 pairs once more at 1280 px wide (OFF left, ON right, labelled,
+                             640x1120 each, no difference strip)
    <shape>-on-minus-off.mp4  |ON - OFF| x 8
    <shape>-crops-{quills,eyes,chest}.png, QUAL-<shape>.txt (every row with its line; times there are PST)
    flash{on,off}-t1622-<shape>-<clip>-raw.mp4, -raw-over-diff.mp4, -raw.txt (render date, box, commit)
