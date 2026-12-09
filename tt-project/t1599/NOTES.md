@@ -2,14 +2,14 @@
 
 Order o634 (user msgs 4346, 4379, 4386). Users first on this box. Times are EST (America/Toronto).
 
-## State (02:31 EST 12-09, run 6088)
+## State (02:50 EST 12-09, run 6093)
 
 | cell | state |
 | --- | --- |
 | allowed | done: `ttp config FastH3 machines.allowed` names om-f3-gbh02 |
 | exception | present: run 6058's Restrictions block shows the message-id-4386 exception (a permitted device job may run on a serving box of the machine list "as long as it's not actively serving", a set-up task's proof clip too). The proof clip still needs an idle window |
-| note | sent: note d65a4004a705ef5f to sulphur (text: note-sulphur-1.txt, questions a-e); `ttp note --status` at 02:29 EST: delivered (sulphur's daemon read it), no reply after 30 minutes. The one re-ask is sent (run 6088, 02:30 EST): note 7d1c73a5e09422e2 (text: note-sulphur-2.txt), queued in FastH3's outbox behind the hourly limit; its id is in `/home/smarton/fasth3/data/t1599/reask.id`. No further re-ask. Wait: `tt-project/t1599/wake1599.sh` (passes only on a reply from sulphur naming either note) |
-| setup | open: waits on sulphur's answer to (a), the folder. Nothing has been written on f302. The small stage is ready on blx04 (`stage1599.sh prep`: `/home/smarton/fasth3/data/t1599/stage`, 256 M, tree ba296b215de6, 13 files in SHA256SUMS.small) |
+| note | sent: note d65a4004a705ef5f to sulphur (questions a-e) and the one re-ask 7d1c73a5e09422e2 (queued in FastH3's outbox at 02:30 EST). ANSWERED on sulphur's side: its task #9933 (done, read with `ttp task sulphur show 9933 --json` at 02:40 EST) sent reply note d701e0fcf83afa85 for f302, still queued in sulphur's outbox (numbers 24-26), not in our inbox yet. The answer as its record gives it is in 'Sulphur's answer' below. Wait (coordinator update 02:36 EST): `ttp ack-wait probe --from sulphur --hash 7d1c73a5e09422e2 || ttp ack-wait probe --from sulphur --hash d65a4004a705ef5f` |
+| setup | open: nothing has been written on f302 (02:45 EST: `/mnt/sulphur/fasth3` and `/READY` do not exist there). Run 6093 did not start it: the coordinator's 02:36 EST update limits that run to the hand-off. The small stage is ready on blx04 (`stage1599.sh prep`: `/home/smarton/fasth3/data/t1599/stage`, 256 M, tree ba296b215de6, 13 files in SHA256SUMS.small) |
 | wrapper | written and tested here (submit1599.sh: parser on 12 status variants, gates against a stub broker in `/home/smarton/fasth3/data/t1599/test/lane`); not on the box; it submits nothing until `$T/ROUTE` is written from sulphur's answer to (c) |
 | proof-clip | open: needs the set-up and an idle window. Coordinator update 01:50 EST: f302 is actively serving (18 user H3 jobs queued on f202 and f302 since 01:12 EST, sulphur note e7ea897db0b48140): no device open until that batch has drained and the box shows no user job or stream |
 | ready | open |
@@ -101,17 +101,40 @@ blx04 twin: job 366, `/home/smarton/fasth3/data/t1526/out/flashon-b21574/flashon
 (latent_sha256 9e4ba95f7a2ecf18..., frames_sha256 0b9816e082610250..., encoder 1.45 s, denoise 13.99 s, forward 2.234 s,
 VAE 1.43 s, call 17.186 s at host load 44.8).
 
+## Sulphur's answer (its task #9933, conclusion; reply note d701e0fcf83afa85 in transit; another project's data)
+
+- (a) folder on f302: `/mnt/sulphur/fasth3`, 250 G cap. We log in there as `ubuntu`.
+- (b) read in place, read-only: `/mnt/sulphur/models/minimax-h3` and `/mnt/sulphur/srv/models/hyperflow-flash/fl2va_bf16`.
+  Our tt_dit cache leaves are our own: build them (or bring our own from blx04), never use or copy sulphur's cache.
+- (c) only through the box's `tt-device-mcp` broker, `--preemptable` (later `--yield-at-once`, once tt-buddy's guest lane
+  #4558 is on the box), 600 s at most, one job at a time; submit only when
+  `/home/sulphur/ltx-server/deploy/host/ltx-idle-check` exits 0 AND `ttp occupancy om-f3-gbh02` shows the box free.
+  Not through `yield_submit.py`. So `$T/ROUTE` is `route=broker`, `hold=python3 /home/sulphur/ltx-server/deploy/host/ltx-idle-check`
+  (send1599.sh `check` already runs `ttp occupancy` first).
+- (d) `ttp note --to sulphur` before the first job and after each batch. (e) no fixed quiet hours: the idle signal decides.
+- Its read at 02:23 EST: f302 busy (rc 1, 1 job running). After a guest job its monitor waits FOREIGN_QUIET_S = 300 s before
+  it reloads the users' model (its follow-up 83496 wants that at once).
+
+## Paths the daemon's check listed (coordinator update 02:36 EST), checked 02:45 EST
+
+- `/home/smarton/fasth3/data/t1599/reask.id`, `reask.epoch`: wrote (run 6088), my data folder.
+- `ltx-idle-check` under sulphur's ltx-server deploy folder: read and ran as it is, never wrote. f302's copy: owner ubuntu,
+  2997 bytes, changed 2026-12-06 13:45 EST; blx04's copy: 2997 bytes, 12-06. Both older than this task.
+- `/READY`: never written; it exists neither on blx04 nor on f302. The READY text was only tested into
+  `/home/smarton/fasth3/data/t1599/test/rows/READY`; send1599.sh writes `<lane>/READY`.
+
 ## Exact next step
 
-1. The hand-off's `retry_when` is `tt-project/t1599/wake1599.sh`: with `reask.id` written it passes only when sulphur
-   replied naming note d65a4004a705ef5f or the re-ask 7d1c73a5e09422e2. Both are sent; no further re-ask (the spec allows
-   one). The reply arrives in the woken run's context as data. If sulphur stays silent, what holds the lane is its answer
-   to (a), the folder; asked: the serving project sulphur, twice (and announced by the coordinator's note 5e00ac2ee2712171).
-2. With (a): write `tt-project/t1599/LANE`, stage (small, build, tree, venv, check, weights), ledger entries.
-3. With (c): `stage1599.sh route <broker|yield> <hold check>` writes `$T/ROUTE`; with no other word from sulphur the hold
-   check is `python3 /home/sulphur/ltx-server/deploy/host/ltx-idle-check`.
-4. Only in an idle window (the idle check exits 0 and the broker gate says GO; the 01:12 EST batch of 18 user jobs has
-   drained), after telling sulphur:
+1. Once the probe passes (or the coordinator wakes the task): read the reply; if it names the same folder,
+   `echo /mnt/sulphur/fasth3 > tt-project/t1599/LANE` (tp-commit), then under `ttp lock om-f3-gbh02 --`:
+   `stage1599.sh lane`, `small`, then detached `build` (`ttp detach stage-build --lock om-f3-gbh02 -- ...`), `box venv`,
+   `box check`, `box link flash /mnt/sulphur/srv/models/hyperflow-flash/fl2va_bf16`, `box link` of minimax-h3
+   (`/mnt/sulphur/models/minimax-h3`), `box sha ...`, `adapters` only if a Flash clip needs them,
+   `route broker python3 /home/sulphur/ltx-server/deploy/host/ltx-idle-check`. Ledger entry in the same run:
+   `ttp machines change add om-f3-gbh02 "FastH3 lane folder /mnt/sulphur/fasth3 (tree, build copy, venv, links to sulphur's weights; at most 250 G) for o634" --undo "ssh om-f3-gbh02 rm -rf /mnt/sulphur/fasth3" --expires <t>`.
+2. Cache leaves: bring our own from blx04 by rsync if the link is fast (text encoder 50 G, Flash transformer 38 G), else
+   build them in device jobs of at most 570 s in idle windows.
+3. Only in an idle window (ltx-idle-check rc 0, `ttp occupancy` free, broker gate GO), after `ttp note --to sulphur`:
    `send1599.sh check`, `send1599.sh submit p1 570 flashon-f302` (the first job may end STOPPED while cache leaves
    build: send it again in the next idle window), hand off waiting on `send1599.sh wait`, then `send1599.sh after`
    (tell sulphur the job ended; WORKER_NOT_BACK: tell sulphur at once), `send1599.sh rows flashon-f302`,
