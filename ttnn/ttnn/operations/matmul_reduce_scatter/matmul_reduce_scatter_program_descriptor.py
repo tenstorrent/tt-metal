@@ -1,0 +1,854 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""matmul_reduce_scatter — host plan and the one MeshProgramDescriptor (op_design.md is the specification).
+
+One generic_op dispatch per call. Per chip, one program:
+  matmul rectangle (gx-1) x gy, cut into two halves H_0 (rows [0, gy/2)) and H_1 (rows [gy/2, gy)), one per ring
+  direction; each half computes, item by item in transport order, its piece of every block with a 2D-multicast
+  matmul (A along A-lines, W along W-lines), adds the arrival(s) in fp32 DEST, and hands the bf16 piece to a port
+  (or stores it when the block is this chip's);
+  strip (column gx-1): 2 * num_links port cores (direction, link) pulling finished pieces and sending them over the
+  fabric into the neighbour's same-core landing slots.
+
+Every knob of the Blocking Model is derived ONCE here, in make_plan(): C (chunks per half), orientation, kb,
+residency modes, depths, pkt_tiles, links, grid and port cells. Every CB size, loop bound and table is computed from
+the plan. _PLAN_OVERRIDES pins any knob per case for the perf rounds.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import ttnn
+
+KERNEL_DIR = Path(__file__).parent / "kernels"
+
+TILE = 32
+BF16_TILE_BYTES = 2048
+FP32_TILE_BYTES = 4096
+HALVES = 2  # one half per ring direction (R7 one-direction ring = 1, rejected)
+D_STREAM = 2  # streamed operand windows in flight
+D_FIN = 2  # cb_finished piece slots
+D_STAGE = 8  # cb_port_stage packets
+STAGE_BATCH = 4  # packets per port reservation / header set (<= D_STAGE / 2)
+SB_LIMIT = 4  # output subblock tiles: fp32 DEST, half sync
+L1_HEADROOM = 64 * 1024
+CHUNK_CANDIDATES = (1, 2, 4)
+CHUNK_TIE = 0.03
+# ranking constants for choose_chunks (Blackhole p150; the rule only ranks C, it is not a perf claim)
+_CLK_HZ = 1.35e9
+_TILE_K_CYCLES = {  # cycles per 32x32x32 tile-multiply step per fidelity
+    "LoFi": 16,
+    "HiFi2": 32,
+    "HiFi3": 48,
+    "HiFi4": 64,
+}
+_DRAM_BYTES_PER_S = 400e9
+
+# command bits of the item word (twins of mrs::item in kernels/matmul_reduce_scatter_common.hpp)
+LOAD_A, LOAD_W = 1 << 24, 1 << 25
+ARR_FWD, ARR_BWD = 1 << 26, 1 << 27
+OUT_FWD, OUT_BWD = 1 << 28, 1 << 29
+FINAL = 1 << 30
+FWD, BWD = 0, 1
+# CB ids (twins of mrs::cb)
+CB_ACT, CB_WEIGHT, CB_SPILL, CB_FINISHED, CB_LAND_FWD, CB_LAND_BWD, CB_ZERO, CB_PORT_STAGE = 0, 1, 2, 3, 4, 5, 6, 8
+SEM_CONSUMED_FWD, SEM_CONSUMED_BWD, SEM_COUNT = 0, 1, 2
+MBOX_STRIDE = 16
+
+CALL, STEP, STREAM = "CALL", "STEP", "STREAM"
+M_ON_Y, M_ON_X = "M_ON_Y", "M_ON_X"
+RING, LINE = "RING", "LINE"
+
+# Private knob pins for perf work: keys "C", "kb", "orientation", "a_mode", "w_mode".
+_PLAN_OVERRIDES: dict = {}
+
+
+def _split(n, k):
+    """n tiles into k contiguous strips, the first n % k one tile longer."""
+    base, rem = divmod(n, k)
+    return [base + (1 if i < rem else 0) for i in range(k)]
+
+
+def _line_extent(extent, lines, idx):
+    """Twin of mrs::line_extent: tiles of line idx under the ceil split (0 when the split runs out)."""
+    per = -(-extent // lines)
+    off = idx * per
+    return 0 if off >= extent else min(per, extent - off)
+
+
+def _fidelity_name(fid):
+    return str(fid).split(".")[-1]
+
+
+@dataclass
+class Plan:
+    G: int
+    Mt: int
+    Kt: int
+    Nt: int
+    scatter_rows: bool
+    blk_rows: int
+    blk_cols: int
+    along_cols: bool
+    C: int
+    pieces: list  # [h][ch] = (pr, pc, r0, c0) inside the block
+    orientation: str
+    lines_m: int
+    lines_n: int
+    nom_m: int
+    nom_n: int
+    P: int  # slot tiles: nom_m * nom_n (P_fin = P_land)
+    kb: int
+    a_mode: str
+    w_mode: str
+    a_slabs: int
+    w_slabs: int
+    gx: int
+    gy: int
+    rect_w: int
+    half_h: int
+    a_tile_bytes: int
+    w_tile_bytes: int
+    footprint: int = 0
+    budget: int = 0
+    extra: dict = field(default_factory=dict)
+
+    @property
+    def nkb(self):
+        return self.Kt // self.kb
+
+    def cap_pages(self, which):
+        mode, nom, slabs = (
+            (self.a_mode, self.nom_m, self.a_slabs) if which == "A" else (self.w_mode, self.nom_n, self.w_slabs)
+        )
+        if mode == STREAM:
+            return D_STREAM * nom * self.kb
+        if mode == STEP:
+            return nom * self.Kt
+        return slabs * nom * self.Kt
+
+
+def _pieces(blk_rows, blk_cols, C):
+    along_cols = blk_cols >= blk_rows
+    long = blk_cols if along_cols else blk_rows
+    strips = _split(long, HALVES * C)
+    pieces = [[None] * C for _ in range(HALVES)]
+    off = 0
+    for s, ln in enumerate(strips):
+        h, ch = divmod(s, C)
+        pieces[h][ch] = (blk_rows, ln, 0, off) if along_cols else (ln, blk_cols, off, 0)
+        off += ln
+    return along_cols, pieces
+
+
+def _orient(pieces, rect_w, half_h, orientation):
+    lm, ln = (half_h, rect_w) if orientation == M_ON_Y else (rect_w, half_h)
+    cost = max(sum(-(-pr // lm) * -(-pc // ln) for pr, pc, _, _ in half) for half in pieces)
+    nom_m = max(-(-pr // lm) for half in pieces for pr, _, _, _ in half)
+    nom_n = max(-(-pc // ln) for half in pieces for _, pc, _, _ in half)
+    return cost, lm, ln, nom_m, nom_n
+
+
+def _landing_pages_per_dir(G, C, schedule):
+    """Arrivals per core per direction, worst chip (the landing scratch is one mesh-wide allocation)."""
+    if schedule == RING:
+        return (G - 1) * C, (G - 1) * C
+    fwd = max(((G - p) * C if p > 0 else 0) for p in range(G))
+    bwd = max(((p + 1) * C if p < G - 1 else 0) for p in range(G))
+    return fwd, bwd
+
+
+def _l1_budget(mesh):
+    try:
+        size = int(mesh.l1_size_per_core())
+    except Exception:  # noqa: BLE001
+        size = 1572864 if "BLACKHOLE" in str(mesh.arch()).upper() else 1499136
+    base = int(ttnn._ttnn.device.GetAllocatorBaseAddress(mesh, ttnn.BufferType.L1))
+    return size - base - L1_HEADROOM
+
+
+def _footprint(plan, schedule):
+    P = plan.P
+    a = plan.cap_pages("A") * plan.a_tile_bytes
+    w = plan.cap_pages("W") * plan.w_tile_bytes
+    spill = P * FP32_TILE_BYTES if plan.nkb > 1 else 0
+    fwd, bwd = _landing_pages_per_dir(plan.G, plan.C, schedule)
+    land = (max(fwd, bwd) if schedule == RING else fwd + bwd) * P
+    return a + w + spill + (D_FIN * P + land) * BF16_TILE_BYTES + BF16_TILE_BYTES
+
+
+def _divisors_desc(n):
+    return [d for d in range(n, 0, -1) if n % d == 0]
+
+
+def _with_modes(plan, schedule, a_mode, w_mode, kb):
+    plan.a_mode, plan.w_mode, plan.kb = a_mode, w_mode, kb
+    plan.footprint = _footprint(plan, schedule)
+    return plan.footprint <= plan.budget
+
+
+def _choose_residency(plan, schedule):
+    """Regime selection (op_design "Regime selection"): owner-invariant operand residency first."""
+    inv, var = ("A", "W") if not plan.scatter_rows else ("W", "A")
+    # chunks cut the block's long side: the invariant operand's slab varies with the chunk iff that side is its own
+    inv_varies = (not plan.along_cols) if inv == "A" else plan.along_cols
+    var_chunk_invariant = (not plan.along_cols) if var == "W" else plan.along_cols
+    plan.a_slabs = plan.C if (inv == "A" and inv_varies) else 1
+    plan.w_slabs = plan.C if (inv == "W" and inv_varies) else 1
+    kb0 = min(plan.Kt, 8)
+
+    def modes(inv_m, var_m):
+        return (inv_m, var_m) if inv == "A" else (var_m, inv_m)
+
+    inv_mode = CALL if _with_modes(plan, schedule, *modes(CALL, STREAM), kb0) else STREAM
+    var_mode = STREAM
+    if var_chunk_invariant and plan.C > 1 and _with_modes(plan, schedule, *modes(inv_mode, STEP), kb0):
+        var_mode = STEP
+    for im, vm in ((inv_mode, var_mode), (inv_mode, STREAM), (STREAM, STREAM)):
+        for kb in _divisors_desc(plan.Kt):
+            if _with_modes(plan, schedule, *modes(im, vm), kb):
+                return True
+    return False
+
+
+def _apply_overrides(plan, schedule):
+    ov = _PLAN_OVERRIDES
+    if "a_mode" in ov or "w_mode" in ov or "kb" in ov:
+        _with_modes(plan, schedule, ov.get("a_mode", plan.a_mode), ov.get("w_mode", plan.w_mode), ov.get("kb", plan.kb))
+
+
+def _plan_for_C(base, C, schedule, budget):
+    along_cols, pieces = _pieces(base["blk_rows"], base["blk_cols"], C)
+    rect_w, half_h = base["rect_w"], base["half_h"]
+    orient = _PLAN_OVERRIDES.get("orientation")
+    cands = [orient] if orient else [M_ON_Y, M_ON_X]
+    best = None
+    for o in cands:
+        cost, lm, ln, nom_m, nom_n = _orient(pieces, rect_w, half_h, o)
+        key = (cost, nom_m * nom_n)
+        if best is None or key < best[0]:
+            best = (key, o, lm, ln, nom_m, nom_n)
+    (_, cost_p), o, lm, ln, nom_m, nom_n = best[0], best[1], best[2], best[3], best[4], best[5]
+    plan = Plan(
+        G=base["G"],
+        Mt=base["Mt"],
+        Kt=base["Kt"],
+        Nt=base["Nt"],
+        scatter_rows=base["scatter_rows"],
+        blk_rows=base["blk_rows"],
+        blk_cols=base["blk_cols"],
+        along_cols=along_cols,
+        C=C,
+        pieces=pieces,
+        orientation=o,
+        lines_m=lm,
+        lines_n=ln,
+        nom_m=nom_m,
+        nom_n=nom_n,
+        P=nom_m * nom_n,
+        kb=1,
+        a_mode=STREAM,
+        w_mode=STREAM,
+        a_slabs=1,
+        w_slabs=1,
+        gx=base["gx"],
+        gy=base["gy"],
+        rect_w=rect_w,
+        half_h=half_h,
+        a_tile_bytes=base["a_tile_bytes"],
+        w_tile_bytes=base["w_tile_bytes"],
+        budget=budget,
+    )
+    plan.extra["tiles_per_core"] = best[0][0]
+    fits = _choose_residency(plan, schedule)
+    return plan, fits
+
+
+def _dram_bytes(plan):
+    """Bytes the line senders read per chip per call under the plan's residency (one half's items x 2)."""
+    total = 0
+    NI = plan.G * plan.C
+    for h in range(HALVES):
+        for i in range(NI):
+            ch = i % plan.C
+            pr, pc, _, _ = plan.pieces[h][ch]
+            if _loads(plan, "A", i):
+                total += pr * plan.Kt * plan.a_tile_bytes
+            if _loads(plan, "W", i):
+                total += pc * plan.Kt * plan.w_tile_bytes
+    return total + plan.blk_rows * plan.blk_cols * BF16_TILE_BYTES
+
+
+def _loads(plan, which, i):
+    """LOAD (new data) vs credit-only REUSE of item i's windows. Items come in groups of C chunks per owner."""
+    mode, slabs = (plan.a_mode, plan.a_slabs) if which == "A" else (plan.w_mode, plan.w_slabs)
+    if mode == STREAM:
+        return True
+    if mode == STEP:
+        return i % plan.C == 0
+    return i < slabs
+
+
+def make_plan(mesh, a_shape, w_shape, *, G, scatter_dim, schedule, fidelity, a_dtype, w_dtype):
+    """plan = make_plan(...): every knob once (op_design "Every knob is a parameter")."""
+    Mt, Kt, Nt = a_shape[-2] // TILE, a_shape[-1] // TILE, w_shape[-1] // TILE
+    grid = mesh.compute_with_storage_grid_size()
+    gx, gy = int(grid.x), int(grid.y)
+    if gy % 2:
+        raise ValueError(f"matmul_reduce_scatter: the worker grid height {gy} must be even (two halves)")
+    scatter_rows = scatter_dim == -2
+    base = dict(
+        G=G,
+        Mt=Mt,
+        Kt=Kt,
+        Nt=Nt,
+        scatter_rows=scatter_rows,
+        blk_rows=Mt // G if scatter_rows else Mt,
+        blk_cols=Nt if scatter_rows else Nt // G,
+        gx=gx,
+        gy=gy,
+        rect_w=gx - 1,
+        half_h=gy // 2,
+        a_tile_bytes=ttnn.tile_size(a_dtype),
+        w_tile_bytes=ttnn.tile_size(w_dtype),
+    )
+    budget = _l1_budget(mesh)
+    long = max(base["blk_rows"], base["blk_cols"])
+    cyc = _TILE_K_CYCLES.get(_fidelity_name(fidelity), 32)
+
+    if "C" in _PLAN_OVERRIDES:
+        plan, fits = _plan_for_C(base, int(_PLAN_OVERRIDES["C"]), schedule, budget)
+    else:
+        scored = []
+        for C in CHUNK_CANDIDATES:
+            if HALVES * C > long:
+                continue
+            plan, fits = _plan_for_C(base, C, schedule, budget)
+            t_mm = G * plan.extra["tiles_per_core"] * Kt * cyc / _CLK_HZ
+            t_dram = _dram_bytes(plan) / _DRAM_BYTES_PER_S
+            scored.append((max(t_mm, t_dram), C, plan, fits))
+        if not scored:
+            scored = [(0.0, 1, *_plan_for_C(base, 1, schedule, budget))]
+        best_t = min(s[0] for s in scored)
+        # ties (within CHUNK_TIE) go to the larger C: the first send starts earlier
+        _, C, plan, fits = max((s for s in scored if s[0] <= best_t * (1 + CHUNK_TIE)), key=lambda s: s[1])
+        # clamp up: the smallest C >= C* whose per-core footprint fits L1 (C_L1)
+        while not fits and HALVES * (C + 1) <= long:
+            C += 1
+            plan, fits = _plan_for_C(base, C, schedule, budget)
+    if not fits:
+        raise ValueError(
+            f"matmul_reduce_scatter: no chunk count fits L1 for A{tuple(a_shape)} W{tuple(w_shape)} "
+            f"(footprint {plan.footprint} > budget {plan.budget}; the short-side cut C_short is not built)"
+        )
+    _apply_overrides(plan, schedule)
+    return plan
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Schedules
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _line_owner_order(G, p):
+    """Line slot order: slot ascending, ties farthest owner first, own block last."""
+    others = [b for b in range(G) if b != p]
+
+    def slot(b):
+        return p if b > p else G - 1 - p
+
+    return sorted(others, key=lambda b: (slot(b), -abs(b - p))) + [p]
+
+
+def chip_items(G, p, C, schedule):
+    """Per half: [(owner, ch, flags)] in transport order (flags: ARR_*, OUT_*, FINAL; LOAD_* added later)."""
+    halves = []
+    for h in range(HALVES):
+        items = []
+        if schedule == RING:
+            sign = 1 if h == 0 else -1
+            arr, out = (ARR_FWD, OUT_FWD) if h == 0 else (ARR_BWD, OUT_BWD)
+            for t in range(G):
+                o = (p - sign * (1 + t)) % G
+                f = (arr if t > 0 else 0) | (out if t < G - 1 else FINAL)
+                items += [(o, ch, f) for ch in range(C)]
+        else:
+            for b in _line_owner_order(G, p):
+                if b > p:
+                    f = (ARR_FWD if p > 0 else 0) | OUT_FWD
+                elif b < p:
+                    f = (ARR_BWD if p < G - 1 else 0) | OUT_BWD
+                else:
+                    f = FINAL | (ARR_FWD if p > 0 else 0) | (ARR_BWD if p < G - 1 else 0)
+                items += [(b, ch, f) for ch in range(C)]
+        halves.append(items)
+    return halves
+
+
+def arrival_ordinals(items, arr_bit):
+    """{(owner, ch): ordinal} of the items carrying arr_bit, in item order."""
+    out = {}
+    for o, ch, f in items:
+        if f & arr_bit:
+            out[(o, ch)] = len(out)
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Cached per-mesh resources (global semaphores, scratch): created once, a later call only patches addresses
+# ---------------------------------------------------------------------------------------------------------------
+
+_SEM_CACHE: dict = {}
+_SCRATCH_CACHE: dict = {}
+
+
+def _crs_rect(x0, y0, x1, y1):
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))])
+
+
+def _strip_cells(plan, L):
+    sx = plan.gx - 1
+    return [(sx, l) for l in range(L)] + [(sx, plan.half_h + l) for l in range(L)]
+
+
+def _strip_crs(plan, L):
+    sx = plan.gx - 1
+    return ttnn.CoreRangeSet(
+        [
+            ttnn.CoreRange(ttnn.CoreCoord(sx, 0), ttnn.CoreCoord(sx, L - 1)),
+            ttnn.CoreRange(ttnn.CoreCoord(sx, plan.half_h), ttnn.CoreCoord(sx, plan.half_h + L - 1)),
+        ]
+    )
+
+
+def _semaphores(mesh, plan, L):
+    key = (id(mesh), plan.gx, plan.gy, L)
+    if key not in _SEM_CACHE:
+        rect = _crs_rect(0, 0, plan.rect_w - 1, plan.gy - 1)
+        strip = _strip_crs(plan, L)
+        sems = (
+            ttnn.create_global_semaphore(mesh, rect, 0),  # arrivals travelling fwd
+            ttnn.create_global_semaphore(mesh, rect, 0),  # arrivals travelling bwd
+            ttnn.create_global_semaphore(mesh, strip, 0),  # ready (ports)
+        )
+        ttnn.synchronize_device(mesh)  # every counter is zero before any chip's first call
+        _SEM_CACHE[key] = (mesh, sems)
+    return tuple(int(ttnn.get_global_semaphore_address(s)) for s in _SEM_CACHE[key][1])
+
+
+def _scratch(mesh, plan, L, land_fwd_pages, land_bwd_pages, alias_landing, mbox_words):
+    """Landing + finished slots on the rectangle (one bf16 sharded tensor, CBs at offsets) and the port mailboxes."""
+    fin_pages = D_FIN * plan.P
+    land_pages = land_fwd_pages if alias_landing else land_fwd_pages + land_bwd_pages
+    pages = fin_pages + land_pages
+    key = (id(mesh), plan.gx, plan.gy, L, pages, mbox_words)
+    if key not in _SCRATCH_CACHE:
+        import torch  # host-side only
+
+        rect = _crs_rect(0, 0, plan.rect_w - 1, plan.gy - 1)
+        n_cores = plan.rect_w * plan.gy
+        mm = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(rect, (pages * TILE, TILE), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        slots = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([n_cores * pages * TILE, TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, mm
+        )
+        strip = _strip_crs(plan, L)
+        n_ports = 2 * L
+        mc = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(strip, (1, mbox_words), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        mbox = ttnn.from_torch(
+            torch.zeros((n_ports, mbox_words), dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=mc,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        ttnn.synchronize_device(mesh)
+        _SCRATCH_CACHE[key] = (mesh, slots, mbox)
+    _, slots, mbox = _SCRATCH_CACHE[key]
+    return slots, mbox
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The mesh program
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _group_coords(mesh, cluster_axis):
+    rows, cols = tuple(mesh.shape)
+    if cluster_axis == 1:
+        return [[(r, c) for c in range(cols)] for r in range(rows)]
+    return [[(r, c) for r in range(rows)] for c in range(cols)]
+
+
+def _node(mesh, coord):
+    return mesh.get_fabric_node_id(ttnn.MeshCoordinate(*coord))
+
+
+def links_per_hop(mesh, cluster_axis, schedule):
+    """Usable links on every hop the schedule uses (both directions; the wrap for a ring)."""
+    counts = []
+    for grp in _group_coords(mesh, cluster_axis):
+        G = len(grp)
+        for s in range(G):
+            for t in ((s + 1) % G, (s - 1) % G):
+                if schedule == LINE and abs(t - s) != 1:
+                    continue
+                counts.append(len(ttnn.get_forwarding_link_indices(mesh, _node(mesh, grp[s]), _node(mesh, grp[t]))))
+    return min(counts) if counts else 0
+
+
+def create_mesh_program_descriptor(
+    mesh, a, w, out, plan, *, cluster_axis, schedule, num_links, fidelity, payload_bytes
+):
+    L = num_links
+    G = plan.G
+    C = plan.C
+    NI = G * C
+    P = plan.P
+    rect_w, gy, half_h = plan.rect_w, plan.gy, plan.half_h
+    sx = plan.gx - 1
+    if 2 * L > gy:
+        raise ValueError(f"matmul_reduce_scatter: {2 * L} port cores do not fit the strip of {gy} cells")
+    pkt_tiles = max(1, min(payload_bytes // BF16_TILE_BYTES, P))
+    batch = min(STAGE_BATCH, D_STAGE // 2)
+
+    arr_fwd_sem, arr_bwd_sem, ready_sem = _semaphores(mesh, plan, L)
+    arr_fwd_max, arr_bwd_max = _landing_pages_per_dir(G, C, schedule)
+    alias = schedule == RING  # a ring core receives one direction only: both landing CBs share one region
+    # D_land: landing slots per direction = every arrival of the call (no upstream credits needed)
+    D_land = max(1, arr_fwd_max, arr_bwd_max)
+    D_land_fwd = D_land_bwd = D_land
+    max_served = rect_w * gy  # a port serves at most the whole rectangle (Line, L = 1)
+    mbox_words = max_served * (MBOX_STRIDE // 4)
+    slots, mbox = _scratch(mesh, plan, L, D_land_fwd * P, D_land_bwd * P, alias, mbox_words)
+    slots_addr = int(slots.buffer_address())
+    fin_bytes = D_FIN * P * BF16_TILE_BYTES
+    land_fwd_off = fin_bytes
+    land_bwd_off = fin_bytes if alias else fin_bytes + D_land_fwd * P * BF16_TILE_BYTES
+    mbox_addr = int(mbox.buffer_address())
+
+    rect = _crs_rect(0, 0, rect_w - 1, gy - 1)
+    virt = lambda c: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c))
+    groups = _group_coords(mesh, cluster_axis)
+    chip_pos = {coord: (gi, p) for gi, grp in enumerate(groups) for p, coord in enumerate(grp)}
+    items_by_pos = {p: chip_items(G, p, C, schedule) for p in range(G)}
+
+    # LOAD flags per item index (same on every chip and half: they depend on the chunk / owner grouping only)
+    def load_bits(i):
+        return (LOAD_A if _loads(plan, "A", i) else 0) | (LOAD_W if _loads(plan, "W", i) else 0)
+
+    def item_words(p):
+        return [[o | (ch << 8) | f | load_bits(i) for i, (o, ch, f) in enumerate(items)] for items in items_by_pos[p]]
+
+    piece_words = []
+    for h in range(HALVES):
+        for ch in range(C):
+            pr, pc, r0, c0 = plan.pieces[h][ch]
+            piece_words += [pr | (pc << 16), r0 | (c0 << 16)]
+
+    # matmul cores: index k (row-major in the rectangle) -> link k % L; (m_idx, n_idx) by orientation
+    cores = []
+    for y in range(gy):
+        for x in range(rect_w):
+            h = 0 if y < half_h else 1
+            yl = y - h * half_h
+            m_idx, n_idx = (yl, x) if plan.orientation == M_ON_Y else (x, yl)
+            cores.append(dict(x=x, y=y, h=h, m=m_idx, n=n_idx, k=y * rect_w + x))
+
+    def port_cell(d, l):
+        return (sx, l) if d == FWD else (sx, half_h + l)
+
+    def served_halves(d):
+        return (0,) if (schedule == RING and d == FWD) else (1,) if schedule == RING else (0, 1)
+
+    def neighbour(p, d):
+        q = p + 1 if d == FWD else p - 1
+        if schedule == RING:
+            return q % G
+        return q if 0 <= q < G else None
+
+    def units(p, d):
+        """Items of the served half that leave chip p in direction d: (item index, ch, ordinal downstream)."""
+        out_bit, arr_bit = (OUT_FWD, ARR_FWD) if d == FWD else (OUT_BWD, ARR_BWD)
+        h = served_halves(d)[0]
+        q = neighbour(p, d)
+        if q is None:
+            return []
+        down = arrival_ordinals(items_by_pos[q][h], arr_bit)
+        return [(i, ch, down[(o, ch)]) for i, (o, ch, f) in enumerate(items_by_pos[p][h]) if f & out_bit]
+
+    served = {}
+    for d in (FWD, BWD):
+        for l in range(L):
+            served[(d, l)] = [c for c in cores if c["k"] % L == l and c["h"] in served_halves(d)]
+    slot_of = {(d, l, c["k"]): j for (d, l), lst in served.items() for j, c in enumerate(lst)}
+
+    a_ct = list(ttnn.TensorAccessorArgs(a).get_compile_time_args())
+    w_ct = list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
+    o_ct = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    a_dtype, w_dtype = a.dtype, w.dtype
+    reader_ct = [
+        plan.Kt,
+        plan.kb,
+        plan.nkb,
+        plan.nom_m,
+        plan.nom_n,
+        plan.lines_m,
+        plan.lines_n,
+        plan.blk_rows,
+        plan.blk_cols,
+        plan.Nt,
+        int(plan.scatter_rows),
+        C,
+        NI,
+        plan.a_tile_bytes,
+        plan.w_tile_bytes,
+        *a_ct,
+        *w_ct,
+    ]
+    compute_ct = [plan.kb, plan.nkb, plan.nom_m, plan.nom_n, plan.lines_m, plan.lines_n, C, NI, P, P, SB_LIMIT]
+    writer_ct = [C, NI, P, P, D_FIN, plan.lines_m, plan.lines_n, plan.blk_cols, BF16_TILE_BYTES, SB_LIMIT, *o_ct]
+    port_reader_ct = [C, P, D_FIN, pkt_tiles, D_STAGE, plan.lines_m, plan.lines_n, BF16_TILE_BYTES, batch]
+
+    a_lines_rows = plan.orientation == M_ON_Y  # A-lines are rows of a half (W-lines its columns), else swapped
+    mc_cfg = ttnn.McastConfig(noc=ttnn.NOC.NOC_0, handshake=True)
+
+    mesh_desc = ttnn.MeshProgramDescriptor()
+    for coord, (gi, p) in chip_pos.items():
+        program = ttnn.ProgramDescriptor()
+        key = "|".join(
+            str(v)
+            for v in (
+                "mrs",
+                coord,
+                schedule,
+                L,
+                G,
+                plan.Mt,
+                plan.Kt,
+                plan.Nt,
+                plan.scatter_rows,
+                C,
+                plan.orientation,
+                plan.kb,
+                plan.a_mode,
+                plan.w_mode,
+                a_dtype,
+                w_dtype,
+                _fidelity_name(fidelity),
+                pkt_tiles,
+                out.memory_config().buffer_type,
+            )
+        )
+        program.custom_program_hash = int.from_bytes(hashlib.sha1(key.encode()).digest()[:8], "little") >> 1
+
+        # ---- CBs ----
+        cbs = [
+            ttnn.CBDescriptor(
+                total_size=plan.cap_pages("A") * plan.a_tile_bytes,
+                core_ranges=rect,
+                format_descriptors=[ttnn.CBFormatDescriptor(CB_ACT, a_dtype, plan.a_tile_bytes)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=plan.cap_pages("W") * plan.w_tile_bytes,
+                core_ranges=rect,
+                format_descriptors=[ttnn.CBFormatDescriptor(CB_WEIGHT, w_dtype, plan.w_tile_bytes)],
+            ),
+            ttnn.cb_descriptor_from_sharded_tensor(CB_FINISHED, slots, 0, fin_bytes),
+            ttnn.cb_descriptor_from_sharded_tensor(CB_LAND_FWD, slots, land_fwd_off, D_land_fwd * P * BF16_TILE_BYTES),
+            ttnn.cb_descriptor_from_sharded_tensor(CB_LAND_BWD, slots, land_bwd_off, D_land_bwd * P * BF16_TILE_BYTES),
+            ttnn.CBDescriptor(
+                total_size=BF16_TILE_BYTES,
+                core_ranges=rect,
+                format_descriptors=[ttnn.CBFormatDescriptor(CB_ZERO, ttnn.bfloat16, BF16_TILE_BYTES)],
+            ),
+        ]
+        if plan.nkb > 1:
+            cbs.append(
+                ttnn.CBDescriptor(
+                    total_size=P * FP32_TILE_BYTES,
+                    core_ranges=rect,
+                    format_descriptors=[ttnn.CBFormatDescriptor(CB_SPILL, ttnn.float32, FP32_TILE_BYTES)],
+                )
+            )
+
+        # ---- matmul kernels ----
+        words = item_words(p)
+        common = [
+            int(a.buffer_address()),
+            int(w.buffer_address()),
+            int(out.buffer_address()),
+            mbox_addr,
+            arr_fwd_sem,
+            arr_bwd_sem,
+            *piece_words,
+            *words[0],
+            *words[1],
+        ]
+        mm_rts = [ttnn.RuntimeArgs() for _ in range(3)]
+        for c in cores:
+            pf = virt(port_cell(FWD, c["k"] % L))
+            pb = virt(port_cell(BWD, c["k"] % L))
+            args = [
+                c["m"],
+                c["n"],
+                c["h"],
+                pf.x | (pf.y << 16),
+                pb.x | (pb.y << 16),
+                slot_of.get((FWD, c["k"] % L, c["k"]), 0) * MBOX_STRIDE,
+                slot_of.get((BWD, c["k"] % L, c["k"]), 0) * MBOX_STRIDE,
+            ]
+            for rt in mm_rts:
+                rt[c["x"]][c["y"]] = list(args)
+        reader = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_reader.cpp"),
+            core_ranges=rect,
+            compile_time_args=reader_ct,
+            runtime_args=mm_rts[0],
+            common_runtime_args=common,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        compute = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_compute.cpp"),
+            core_ranges=rect,
+            compile_time_args=compute_ct,
+            runtime_args=mm_rts[1],
+            common_runtime_args=common,
+            config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=fidelity,
+                fp32_dest_acc_en=True,  # a floor: the cross-chip adds run in the matmul's DEST
+                math_approx_mode=False,
+            ),
+        )
+        writer = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_writer.cpp"),
+            core_ranges=rect,
+            compile_time_args=writer_ct,
+            runtime_args=mm_rts[2],
+            common_runtime_args=common,
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        program.semaphores = [
+            ttnn.SemaphoreDescriptor(id=s, core_ranges=rect, initial_value=0)
+            for s in (SEM_CONSUMED_FWD, SEM_CONSUMED_BWD)
+        ]
+        # A-lines and W-lines (fixed sender = the first core of each line); W attaches after A
+        a_group, a_order = (
+            (rect_w, ttnn.McastCoreOrder.RowMajor) if a_lines_rows else (half_h, ttnn.McastCoreOrder.ColumnMajor)
+        )
+        w_group, w_order = (
+            (half_h, ttnn.McastCoreOrder.ColumnMajor) if a_lines_rows else (rect_w, ttnn.McastCoreOrder.RowMajor)
+        )
+        mc_a = ttnn.Mcast(mesh, mc_cfg, rect, a_group, ttnn.McastFixedSenderConfig(), a_order)
+        mc_w = ttnn.Mcast(mesh, mc_cfg, rect, w_group, ttnn.McastFixedSenderConfig(), w_order)
+        mc_a.attach(program, "a", [reader], SEM_COUNT)
+        mc_w.attach(program, "w", [reader], mc_a.next_semaphore_id())
+        kernels = [reader, compute, writer]
+
+        # ---- ports ----
+        pr_rt, ps_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        port_cells = []
+        for d in (FWD, BWD):
+            q = neighbour(p, d)
+            if q is None:
+                continue
+            opp = BWD if d == FWD else FWD
+            my_units = units(p, d)
+            peer_units = units(q, opp)
+            send_ready = len(peer_units) > 0
+            if not my_units and not send_ready:
+                continue
+            land_off = land_fwd_off if d == FWD else land_bwd_off
+            assert all(od < D_land for _, _, od in my_units), "an arrival ordinal exceeds the landing slots"
+            src_node, dst_node = _node(mesh, coord), _node(mesh, groups[gi][q])
+            link_ids = ttnn.get_forwarding_link_indices(mesh, src_node, dst_node)
+            for l in range(L):
+                cell = port_cell(d, l)
+                core = ttnn.CoreCoord(*cell)
+                port_cells.append(cell)
+                core_words = []
+                for c in served[(d, l)]:
+                    v = virt((c["x"], c["y"]))
+                    core_words.append(v.x | (v.y << 8) | (c["m"] << 16) | (c["n"] << 21) | (c["h"] << 26))
+                unit_words = []
+                for i, ch, od in my_units:
+                    unit_words += [i, ch | (od << 16)]
+                pr_rt[cell[0]][cell[1]] = [
+                    len(core_words),
+                    len(my_units),
+                    SEM_CONSUMED_FWD if d == FWD else SEM_CONSUMED_BWD,
+                    *core_words,
+                    *unit_words,
+                ]
+                rv = virt(port_cell(opp, l))
+                dn = dst_node
+                ps_args = [
+                    len(core_words),
+                    len(my_units),
+                    slots_addr + land_off,
+                    arr_fwd_sem if d == FWD else arr_bwd_sem,
+                    ready_sem,
+                    int(send_ready),
+                    rv.x,
+                    rv.y,
+                    int(dn.chip_id),
+                    int(dn.mesh_id),
+                    *core_words,
+                    *unit_words,
+                ]
+                ps_args += list(ttnn.setup_fabric_connection(mesh, src_node, dst_node, link_ids[l], program, core))
+                ps_rt[cell[0]][cell[1]] = ps_args
+        if port_cells:
+            port_sender_ct = [C, P, D_land, pkt_tiles, D_STAGE, plan.lines_m, plan.lines_n, BF16_TILE_BYTES, batch]
+            port_crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in port_cells])
+            cbs.append(
+                ttnn.CBDescriptor(
+                    total_size=D_STAGE * pkt_tiles * BF16_TILE_BYTES,
+                    core_ranges=port_crs,
+                    format_descriptors=[
+                        ttnn.CBFormatDescriptor(CB_PORT_STAGE, ttnn.bfloat16, pkt_tiles * BF16_TILE_BYTES)
+                    ],
+                )
+            )
+            kernels.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_port_reader.cpp"),
+                    core_ranges=port_crs,
+                    compile_time_args=port_reader_ct,
+                    runtime_args=pr_rt,
+                    common_runtime_args=[slots_addr, mbox_addr, *piece_words],
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
+                    ),
+                )
+            )
+            kernels.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_port_sender.cpp"),
+                    core_ranges=port_crs,
+                    compile_time_args=port_sender_ct,
+                    runtime_args=ps_rt,
+                    common_runtime_args=list(piece_words),
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
+                    ),
+                )
+            )
+        program.cbs = cbs
+        program.kernels = kernels
+        r, cc = coord
+        mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(r, cc), ttnn.MeshCoordinate(r, cc))] = program
+    return mesh_desc, [slots, mbox]
