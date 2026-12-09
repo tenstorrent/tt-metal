@@ -45,7 +45,7 @@ def git_show(repo, rev, path):
     return subprocess.check_output(["git", "-C", repo, "show", f"{rev}:{path}"], text=True)
 
 
-def _names(node):
+def assigned_names(node):
     return [t.id for t in node.targets if isinstance(t, ast.Name)] if isinstance(node, ast.Assign) else []
 
 
@@ -56,7 +56,7 @@ def tree_trim(rev):
     sys.modules[package.__name__] = package
     policy = types.ModuleType(f"{package.__name__}.policy")
     for node in ast.parse(git_show(TREE, rev, POLICY)).body:
-        for name in _names(node):
+        for name in assigned_names(node):
             if name.startswith("CHROMA_"):
                 try:
                     setattr(policy, name, ast.literal_eval(node.value))
@@ -81,7 +81,7 @@ def server_export():
     keep = [
         n
         for n in ast.parse(git_show(SERVER, SERVER_REV, "ltx_server/ref_fl_colour.py")).body
-        if set(_names(n)) & {"_M", "_O"} or isinstance(n, ast.FunctionDef) and n.name == "rgb_to_yuv601"
+        if set(assigned_names(n)) & {"_M", "_O"} or isinstance(n, ast.FunctionDef) and n.name == "rgb_to_yuv601"
     ]
     exec(compile(ast.Module(keep, type_ignores=[]), "ref_fl_colour", "exec"), colour.__dict__)
     sys.modules[colour.__name__] = colour
@@ -93,7 +93,7 @@ def server_export():
         for n in ast.parse(git_show(SERVER, SERVER_REV, "ltx_server/h3.py")).body
         if isinstance(n, (ast.FunctionDef, ast.ClassDef))
         and n.name in SERVER_NAMES
-        or any(name.startswith(SERVER_CONSTANTS) for name in _names(n))
+        or any(name.startswith(SERVER_CONSTANTS) for name in assigned_names(n))
     ]
     for node in keep:
         try:
