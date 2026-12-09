@@ -267,3 +267,22 @@ of chroma magnitude over the picture's on those blocks, and the share of blocks 
   `tt-project/harness/bin/tp-commit --check`. Not 0: read `landall3.log`, `<prefix>.checks`, `<prefix>.push`,
   `<prefix>.pushout`; fix; rerun `landall.sh` detached under a new name and point finish1520.sh's `LANDALL_RC`
   default at its rc file (it skips what has landed).
+
+## Run 5893 (12-08 19:27-19:40 EST): both landings settled, final hand-off
+
+- Woken because `landall3` ended rc=0. Read on origin/ltx-rt: `f1871db08677` (5 s 1344x768) and tip
+  `84df873aec96` (4, 6, 8 s 1344x768), each policy.py and its test only. `landed:` notes are in
+  (`5s.noted`, `x.noted`).
+- Notes to sulphur: 5 s note 085218be946a0af6 delivered and read; 4/6/8 s note 125c6d44ca4e0df3 queued
+  in this project's outbox (limit of 10 notes an hour), the daemon files it.
+- 13:03 EST update (bgstab `--yplane`): run on the 12 landed pairs from the raw I420 frames
+  (`BGSTAB-yplane.jsonl`, `BGSTAB-yplane2.jsonl` beside ROWS.txt; pair lists `bgstab-yplane*.pairs`).
+  Trims on and trims off give the same row on 12 of 12 (ratio_mean 1.0, mask_iou 1.0): gap 0. No device job.
+- 19:00 EST update: the HiFi4 block folded from #1546 is not this task's; no work done on it.
+- o569 milestone receipt filed (`receipt.out`, `receipt.done`); the call is
+  `ttp obligation --milestone t1520 receipt o569 "<evidence>"` (options before `receipt`; the form in
+  finish1520.sh had them after and failed with a usage error, now fixed there).
+- Final hand-off: `tt-project/t1520/final1520.py > $TTP_RUN_DIR/result.json` (status done, outcome landed,
+  no_push: both code commits reached ltx-rt through this task's own `ttp push` from land branches).
+- Nothing is left for this task. Open work is in the three follow-ups of the hand-off (15 s hold past
+  frame 8; the decision on line 1 for scenes that leave the picture; portrait).

@@ -31,6 +31,27 @@ def sha(p):
     return open(f"{T}/{p}.landed").read().strip()
 
 
+def note_state(fp):
+    import json as _j, subprocess as _s
+
+    try:
+        return _j.loads(
+            _s.run(["ttp", "upstream", "--note-state", fp], capture_output=True, text=True, timeout=30).stdout
+        )
+    except Exception:
+        return {}
+
+
+_nx = note_state("125c6d44ca4e0df3")
+note_x = (
+    "sulphur has read it"
+    if _nx.get("read")
+    else "is in sulphur's inbox"
+    if _nx.get("inbox")
+    else "is still queued behind this project's limit of 10 notes an hour (the daemon sends it; nothing is left to do by hand)"
+)
+
+
 def at(p):
     return datetime.datetime.fromtimestamp(os.path.getmtime(f"{T}/{p}"), TZ).strftime("%H:%M %Z")
 
@@ -56,7 +77,7 @@ Every shape needs the trims: with them off, every clip starts 4-6 % more saturat
 | 768x768 at 4, 8, 10 s | yes (off 1.04-1.06 at frames 0-8) | miss on 9 of 9 at frame 24 or later (on 0.91-1.09) | no |
 | 768x768 at 15 s | yes (off 1.05-1.08 at frames 0-8) | miss on 3 of 3 at frames 120 and last (on 0.94-1.09) | no |
 
-Lines 2-4 hold on every pair, by construction: the luma planes of trims on and trims off are byte-equal on all 39 pairs (the control from [task #1519]({TASKS}t1519)), so the luma difference is 0.000, luma flicker 1.0000 of the twin and frame-0 sharpness 1.0000; chroma flicker is 0.90-0.96 of the twin. A luma stability measure (bgstab `--yplane`) would give the same number for both arms, so I did not run it.
+Lines 2-4 hold on every pair, by construction: the luma planes of trims on and trims off are byte-equal on all 39 pairs (the control from [task #1519]({TASKS}t1519)), so the luma difference is 0.000, luma flicker 1.0000 of the twin and frame-0 sharpness 1.0000; chroma flicker is 0.90-0.96 of the twin. The lossless-luma background reading (bgstab `--yplane` on the raw I420 frames) confirms it on the 12 landed pairs (4, 5, 6, 8 s on seeds 42/43/44): trims on and trims off give the same row on every pair (ratio 1.0, mask overlap 1.0), a gap of exactly 0 (`BGSTAB-yplane.jsonl`, `BGSTAB-yplane2.jsonl` beside the rows).
 
 Why the three shapes miss, from a second control that counts only the 16x16 blocks whose luma still shows the start picture (STILL.txt):
 - 15 s 1344x768: a real rise the trims do not take out. On unmoved content the colour keeps rising after frame 8: trims on 1.02-1.06 by frames 120 and last, trims off 1.11-1.15. The trims hold frames 0-8 and keep frame 8's gain after it. Fixing it needs a hold that follows the rise past frame 8: a change of the trim itself, outside this task.
@@ -73,7 +94,7 @@ Files on blx04: `{DST}/ROWS.txt` (5 s: lines 1-3; 15 s: 4-6; portrait: 7-18; squ
 
 Not landed, tested on CPU and on the device and kept on the task branch `ttp/t1520-erosmax-colour-trims-the-other-served-le` on blx04 (local commits, not on GitHub): 15 s 1344x768 (efafebb710b7), portrait (5c671da4a344), square (0d2c591fb8a3). Also on ltx-rt from this task: [f2edeb8e48a6]({GH}f2edeb8e48a60c440a9aa7e715b98c9263a8d512) (the cleanup the coordinator asked for in place of the yuv420-gate test).
 
-Keys: `MINIMAX_H3_CHROMA_RAMP_TRIM=0` turns both trims off, `MINIMAX_H3_CHROMA_PICTURE_REF=0` only the picture gain. Notes sent to sulphur: 5 s at {at('5s.sulphur')}, 4/6/8 s at {at('x.sulphur')}.
+Keys: `MINIMAX_H3_CHROMA_RAMP_TRIM=0` turns both trims off, `MINIMAX_H3_CHROMA_PICTURE_REF=0` only the picture gain. Notes to sulphur: the 5 s note went at {at('5s.sulphur')} and sulphur has read it; the 4/6/8 s note was written at {at('x.sulphur')} and {note_x}.
 
 Follow-ups filed: a hold past frame 8 for 15 s (16:9 and square); the decision on a line read on unmoved content for square 4/8/10 s; a different trim or none for portrait."""
 
@@ -162,13 +183,15 @@ result = {
         "rebased land head before its ttp push; device rows are from head 62f80d88bdf5, which holds every entry; the ponytail lane "
         "(opus helper) read the code stack bb3645e89ac9..62f80d88bdf5, verdict ship, no finding; controls: luma byte-equal "
         "on 39 of 39 pairs (CONTROL.txt), colour on blocks that still show the picture (STILL.txt); the sheet and the "
-        "difference video of 6 s seed 42 were looked at. Not checked: no clip was rendered on the landed heads themselves "
+        "difference video of 6 s seed 42 were looked at; bgstab --yplane on the 12 landed pairs reads the same row for both arms; run 5893 read both landed commits on origin/ltx-rt (tip 84df873aec96, f1871db08677 its parent line) and their diffs (policy.py and its test only). Not checked: no clip was rendered on the landed heads themselves "
         "(each is a subset of the tested head's entries on the ltx-rt tip)."
     ),
     "artifacts": [
         f"{DST}/ROWS.txt",
         f"{DST}/CONTROL.txt",
         f"{DST}/STILL.txt",
+        f"{DST}/BGSTAB-yplane.jsonl",
+        f"{DST}/BGSTAB-yplane2.jsonl",
         "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1520/NOTES.md",
         f"{GH}{s5}",
         f"{GH}{sx}",
@@ -215,6 +238,8 @@ result = {
         "host for every project, so the rule had nowhere to send the run and each landing waited at blx04's load gate",
         "`ttp push` lands only a head that `ttp checks` passed on in that worktree, so a land branch rebased onto a "
         "moved ltx-rt needs its checks run again before the push; the spec's landing step did not say so",
+        "task links in the chat message use the form other tasks use (tree/fasth3-opt/tt-project/tN), but origin's "
+        "fasth3-opt was last pushed on 10-07, so they do not open on GitHub; no rule says what a task link should point at",
     ],
     "followups": followups,
 }
