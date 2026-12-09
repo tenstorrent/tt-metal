@@ -15,6 +15,7 @@ import torch.nn.functional as F
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata
+from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 
 from .attention import ErgoAttention
@@ -41,6 +42,7 @@ class ErgoDecoderLayer:
         mesh_config,
         seq_len_per_chip,
         cache_path,
+        trace_controller: SubDeviceTraceController,
         expert_dtype=ttnn.bfloat4_b,
     ):
         self.config = config
@@ -98,6 +100,7 @@ class ErgoDecoderLayer:
                 mesh_config,
                 seq_len_per_chip,
                 get_cache_file_name(cache_path, "moe"),
+                trace_controller,
                 expert_dtype=expert_dtype,
             )
         self.norm_compute = ttnn.init_device_compute_kernel_config(

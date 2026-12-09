@@ -7,7 +7,9 @@ The 4x8 mesh runs TP=8 on the columns, SP=4 on the rows and EP=32 for the routed
 is sharded on hidden over TP. A prompt is prefilled in chunks; each chunk is split evenly over the SP rows, every
 layer writes its K/V into the block-cyclic SP cache, and the chunk attends to the cached prefix through the ring
 SDPA. The chunk's slot and real-token range live in persistent device scalars (``ChunkMetadata``) the forward reads
-on device, so the same forward runs eagerly or as one captured trace replayed for every chunk.
+on device, so the same forward runs eagerly or as one captured trace replayed for every chunk. Capture and replay go
+through ``trace_controller``, which splits the trace wherever a MoE layer loads or clears its sub-devices: that
+cannot happen inside a capture.
 
 Weights convert once into a tensor cache keyed on the checkpoint fingerprint, the mesh, the expert dtype
 and ``CACHE_VERSION``; a layer whose cache is complete is built from the cache alone, without reading the
@@ -133,6 +135,7 @@ class ErgoModel:
                     self.mesh_config,
                     self.seq_len_per_chip,
                     self.cache_dir / name,
+                    self.trace_controller,
                     expert_dtype=expert_dtype,
                 )
             )
