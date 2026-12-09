@@ -105,3 +105,33 @@ Next steps:
 - Last 20 log lines of the failed job b1-060759: tt-project/t1594/b1-060759-tail.txt.
 - Still open at the wake: `adapters1594.rc` and DONE-adapters; ROWS, PROOF.txt, `ready1594.sh put`, the READY
   post, `ttp obligation receipt o634`. First job after READY: task 1561's checks (coordinator, 01:10 EST).
+
+## Run 6071, state at 02:13 EST 12-09 (woken by the update "qwait-1594-own")
+
+- `chain1594e` (rc file tt-project/state/runs/6024/chain1594e.rc) was still running at the wake: chips 32 of 32 since
+  01:55 EST; leaf-build job b1-065526 stopped on time at 02:04 EST (rc 7, as designed), job b2-070437 ended rc 0 at
+  02:12 EST (label flashon-d26b: the leaves are built); the proof job (label flashon-d26) runs next, then the chain
+  writes /home/smarton/fasth3/data/t1594/ROWS.txt and ends.
+- Follower, detached in run 6071 as `finish1594` (pid 446361; log and rc: tt-project/state/runs/6071/finish1594.log
+  and .rc): `finish1594.sh <chain rc file>`. No device job, no model run. On a clean chain with `BYTES_EQUAL` in
+  ROWS.txt it writes PROOF.txt (`finish1594.py proof`), posts the ROWS note, runs `ready1594.sh put` (READY on the
+  box), posts the READY note, commits tt-project/t1594/READY, records `ttp obligation receipt o634` and writes the
+  `done` hand-off to /home/smarton/fasth3/data/t1594/RESULT.json (`finish1594.py result`).
+  Its exits: 0 done; 3 no chain rc after 3 h; 4 the chain failed (first error line and last 20 log lines are in its
+  log); 5 bytes differ or no row; 6 proof or hand-off text failed; 7 READY not written; 8 READY written, the seconds
+  row is to be taken again (1-minute host load over 16).
+- The wait: `retry_when` = `ttp detach --check tt-project/state/runs/6071/finish1594.rc`, `on_pass_cmd` =
+  tt-project/t1594/pass1594.sh (hands RESULT.json over as the task's result when the follower's log has FINISH_OK;
+  else prints the follower's log tail and wakes a worker).
+- Quad was told a third time at 02:12 EST (note 4c959d09eefb09c3): all 32 chips answer since 01:55 EST, the reset
+  ask of 01:45 EST is dropped, FastH3 jobs run under the lock yyz2-d26u08, at most 600 s each.
+- Next step by the follower's exit:
+  - 0: nothing; pass1594.sh ends the task.
+  - 4: read the first error line in finish1594.log, fix, restage once (`chain1594.sh` again, detached). A chip that
+    does not answer: one note to Quad with the count, then stop; no reset from our side.
+  - 5: report PSNR (the `PSNR_FRAMES` line of ROWS.txt) and the first stage that differs (noise, latent, frames,
+    audio, in that order, from the rows' `equal_to_twin`); READY is then a judgment for the worker.
+  - 8: take the seconds row again under a new label:
+    `ttp occupancy yyz2-d26u08 --step test && ttp lock --timeout 1500 yyz2-d26u08 -- tt-project/t1594/chain1594.sh _job p2 570 flashon-d26r`,
+    copy its record as the chain does, then `finish1594.py proof` with that record, `ready1594.sh put`,
+    `finish1594.py result`, and hand off done.

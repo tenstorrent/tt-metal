@@ -13,7 +13,7 @@ s() { echo "$F" | awk -v k="$1" '$1=="S" && $2==k {print $3}'; }
 ok() { echo "$F" | grep -q "^M $1 yes"; }
 for k in venv src build check flash base; do ok $k || { echo "ready1594: DONE-$k is missing on $BOX: not ready"; exit 3; }; done
 TXT=$(cat <<EOT
-READY yyz2-d26u08 (host bh-glx-803-d26u08): FastH3 device lane, written $(TZ=America/Toronto date '+%H:%M EST %m-%d') by FastH3 task 1594
+READY yyz2-d26u08 (host bh-glx-803-d26u08): FastH3 device lane, written $(TZ=America/Toronto date '+%H:%M EST %m-%d') by FastH3 task #1594
 lane folder: $T (on the root disk: the box has no /mnt/raid; $(echo "$F" | awk '$1=="A"{print $2}') free)
 marker file: $T/READY
 tree: ltx-rt $(echo "$F" | awk '$1=="C"{print $2}'), checked out and built on the box at $T/tt-metal ($(s tt-metal)); Python at $T/venv
@@ -35,7 +35,7 @@ a device job, from blx04 in the FastH3 project root (the job script takes no loc
 rules on this box: every device command under ttp lock $BOX (Quad takes the same lock; its tray test gives way at a step boundary);
   a device run lasts at most 600 s; never kill a job that is not yours; never reset, power-cycle or write to a chip; no sudo; no login,
   key or token on the box; touch only FastH3's processes and $T; builds and copies at nice 19; a chip that does not read goes to Quad by a note.
-  CPUs 40-63 are task 1495's (CPU reference render in $T/cpu1495); write the box's 1-minute load beside every seconds row.
+  CPUs 40-63 are task #1495's (CPU reference render in $T/cpu1495); write the box's 1-minute load beside every seconds row.
 proof:
 $(sed 's/^/  /' $D/PROOF.txt 2>/dev/null || echo "  (not written yet)")
 EOT
