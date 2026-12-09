@@ -242,10 +242,31 @@ class CoreMultiHeadMoE(Module):
         )  # fmt: skip
         for t in (x_all, counts, offsets, x_row_index, *((x_tail,) if x_tail is not None else ())):
             ttnn.deallocate(t)
-        combined = moe_ops.moe_routed_combine([y], combine_row_index, routing_all, dtype=ttnn.bfloat16)
+        if r % 32 == 0 and lay.sp % 2 == 0:
+            # the combine and the reduce-scatter in one program, a head at a time (job 266846: -0.43 ms a layer at
+            # 14528 rows), on semaphores no other op uses
+            out = moe_ops.moe_routed_combine_reduce_scatter(
+                [y], combine_row_index, routing_all, sa, *self._fused_semaphores(), num_links=ccl.num_links,
+                topology=ccl.reduce_scatter_topology, num_batches=hl, dtype=ttnn.bfloat16,
+            )  # fmt: skip
+            out = ttnn.reshape(out, [1, hl, r, d])
+        else:
+            combined = moe_ops.moe_routed_combine([y], combine_row_index, routing_all, dtype=ttnn.bfloat16)
+            out = reduce_scatter(ccl, ttnn.reshape(combined, [1, hl, r * lay.sp, d]), dim=2, mesh_axis=sa)
         for t in (y, combine_row_index, routing_all):
             ttnn.deallocate(t)
-        return reduce_scatter(ccl, ttnn.reshape(combined, [1, hl, r * lay.sp, d]), dim=2, mesh_axis=sa)
+        return out
+
+    def _fused_semaphores(self):
+        """moe_routed_combine_reduce_scatter's own semaphores (3 for the reduce-scatter, 1 barrier), made once and
+        used by this layer's calls of that op only."""
+        if getattr(self, "_fused_sems", None) is None:
+            dev = self.layout.mesh_device
+            g = dev.compute_with_storage_grid_size()
+            cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
+            sems = [ttnn.create_global_semaphore(dev, cores, 0) for _ in range(4)]
+            self._fused_sems = (sems[:3], sems[3])
+        return self._fused_sems
 
 
 class MultiHeadMoELayer(Module):
