@@ -123,7 +123,7 @@ def unpack_topk(rows, K):
 
 
 # ------------------------------------------------------------------------------------------------- dispatch (B)
-mb = ttnn.experimental.moe_block
+mb = ttnn._ttnn.operations.experimental.moe_block  # (the block's model dims, resources, plans and sparse_dispatch_2d)
 
 
 def dispatch_resources(mesh, lc: EP4Cfg):
