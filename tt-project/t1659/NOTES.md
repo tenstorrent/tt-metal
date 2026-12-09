@@ -234,3 +234,16 @@ Line for the hand-off: "our device clip shows no picture defect against the refe
 motion: ours pushes in to a close two-shot in the middle of the clip (frames 47 and 120 on the sheet) and
 moves 3.2 times as much, the reference stays wide; ours is 3-4 levels darker at frames 8-24 and 5 brighter
 at 47-144".
+
+## Run 6408, 17:07 EST 12-09: the chain relaunched after the project host's reboot
+
+- The project host (blx04) rebooted at 17:02 EST 12-09 and killed the local chain driver `bf16c31-1659`
+  of run 6398 (no rc file). The job on yyz2-c31u02 was not touched: it ran on through the reboot.
+- 17:06 EST relaunched with the same command (`ttp detach bf16c31-1659 --idle-ok "waits on the CPU host
+  yyz2-c31u02" -- bash tt-project/t1659/c31/gobf16c31.sh`, pid 94925). Its markers made it repeat nothing
+  (no new stage, no new launch). rc: `tt-project/state/runs/6408/bf16c31-1659.rc`.
+- Status at 17:06 EST (`/home/smarton/fasth3/data/t1659/gobf16c31.last`): weights fetched (135 GB), the
+  forward started at 16:58 EST as bfloat16 (rows 1 x 77690 x 5376), block 3 of 50 done, about 116 s a block
+  on 24 threads at host load 30. Forward 1 is expected about 18:35 EST, by 20:30 EST if the host is loaded.
+- Nothing lost by the reboot. Next step at the wake: as in section 'Run 6398' (steps 1-5), with the rc of
+  run 6408.
