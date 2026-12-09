@@ -17,6 +17,7 @@ from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     interleaved_memory_config,
 )
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_dram_sharded_on_banks,
     assert_exact,
     block_shards,
     contiguous_1d_shards,
@@ -354,6 +355,33 @@ def test_slice_rm(device, n, c, h, w):
     activation_pyt_padded_out = ttnn.from_device(activation_pyt_padded_out)
     activation_pyt_padded_out = ttnn.to_torch(activation_pyt_padded_out)
     assert_equal(torch_output_tensor, activation_pyt_padded_out)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+@pytest.mark.parametrize(
+    "shape, begin, end",
+    [
+        # The exact case from the issue: output row = 1024*4 = 4096 B, a multiple of 2*align (fp32).
+        ((5, 65, 1025), (0, 0, 1), (5, 64, 1025)),
+        ((3, 129, 2049), (0, 0, 1), (3, 128, 2049)),
+        # Minimal 16-elem row to hit the no-headroom boundary directly (fp32 = 64 B = 2*align).
+        ((5, 65, 17), (0, 0, 1), (5, 64, 17)),
+        # Larger misaligned begin (fp32 = 20 B) so `unpadded + misalignment` crosses an align boundary.
+        ((5, 65, 1029), (0, 0, 5), (5, 64, 1029)),
+    ],
+)
+def test_slice_rm_misaligned_begin_truncated_dim(device, dtype, layout, shape, begin, end):
+    """#57382: a nonzero (misaligned) innermost begin plus a truncated non-innermost dim made the
+    row-major reader spill a stick into the next DFB ring entry, so a discarded padded input row
+    surfaced at batch boundaries. A non-tile-aligned begin downgrades TILE input to ROW_MAJOR, so the
+    TILE cases exercise the same factory. Bit-exact because PCC masked the thin corruption."""
+    torch_input = random_torch_tensor(dtype, shape)
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=layout, device=device)
+    tt_output = ttnn.slice(tt_input, list(begin), list(end), [1, 1, 1])
+    got = ttnn.to_torch(ttnn.from_device(tt_output))
+    want = torch_input[begin[0] : end[0], begin[1] : end[1], begin[2] : end[2]]
+    assert_exact(want, got)
 
 
 def slice_test(
@@ -3172,6 +3200,70 @@ def test_slice_rm_into_one_row_block_shard_on_one_shard_column(device, rows, dty
     )
 
     assert_exact(x[:, :, 1 : 1 + rows, :], ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize(
+    "grid_x, grid_y, orientation, shard_shape",
+    [
+        (2, 8, ttnn.ShardOrientation.ROW_MAJOR, (32, 128)),
+        (2, 8, ttnn.ShardOrientation.COL_MAJOR, (128, 32)),
+        (8, 2, ttnn.ShardOrientation.ROW_MAJOR, (128, 32)),
+        (8, 2, ttnn.ShardOrientation.COL_MAJOR, (32, 128)),
+    ],
+)
+@pytest.mark.parametrize(
+    "layout, slice_end",
+    [
+        (ttnn.TILE_LAYOUT, (1, 1, 256, 224)),
+        (ttnn.TILE_LAYOUT, (1, 1, 224, 256)),
+        (ttnn.ROW_MAJOR_LAYOUT, (1, 1, 256, 192)),
+        (ttnn.ROW_MAJOR_LAYOUT, (1, 1, 192, 256)),
+    ],
+)
+def test_slice_block_sharded_non_square_grid_default_memory_config(
+    device, grid_x, grid_y, orientation, shard_shape, layout, slice_end
+):
+    """A BLOCK_SHARDED input on a non-square grid, sliced without a memory_config, keeps its shard orientation."""
+    compute_grid = device.compute_with_storage_grid_size()
+    if grid_x > compute_grid.x or grid_y > compute_grid.y:
+        pytest.skip(f"needs a {grid_x}x{grid_y} core grid")
+    torch.manual_seed(0)
+    torch_input = torch.rand((1, 1, 256, 256), dtype=torch.bfloat16)
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(shard_grid, shard_shape, orientation),
+    )
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=layout, device=device, memory_config=memory_config
+    )
+
+    tt_output = ttnn.slice(tt_input, (0, 0, 0, 0), slice_end, (1, 1, 1, 1))
+
+    assert tt_output.memory_config().memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED
+    assert tt_output.memory_config().shard_spec.orientation == orientation
+    expected = torch_input[:, :, : slice_end[2], : slice_end[3]]
+    assert_exact(expected, ttnn.to_torch(tt_output))
+
+
+# A specless DRAM-sharded slice output synthesizes its shard grid via generate_transpose_shard_spec;
+# it must land on DRAM banks (row 0), not compute cores.
+def test_slice_rm_into_specless_dram_height_shards(device):
+    shape = [1, 1, 256, 64]
+    x = ((torch.arange(torch.Size(shape).numel()) % 97 - 48) / 8).reshape(shape).to(torch.bfloat16)
+    t = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    out = ttnn.slice(
+        t,
+        [0, 0, 0, 0],
+        shape,
+        [1, 1, 1, 1],
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM),
+    )
+
+    assert_dram_sharded_on_banks(out, device)
+    assert_exact(x, ttnn.to_torch(out))
 
 
 @pytest.mark.parametrize("width, dtype", [(80, torch.float32), (160, torch.bfloat16)])

@@ -27,6 +27,7 @@ RECORD_BYTES = 12  # {slot_id, pos_start, pos_end}
 FIRST_RECORD = 3  # second rank of a hybrid stack with three KV-writing layers per rank
 RECORD_COUNT = 3
 LAYER_IDS = [15, 19, 23]
+INVALID_SLOT = 0xFFFFFFFF  # an empty packed position's record
 
 
 def _unlink(shm_name: str) -> None:
@@ -106,8 +107,41 @@ def test_messages_carry_the_record_identity_and_the_mapped_layer(mesh_device):
         ring.shutdown()
 
 
+def test_empty_position_records_are_skipped(mesh_device):
+    """Packed chunks interleave a layer at a time, with an empty position's record (slot INVALID_SLOT) on every
+    layer: those records never reach the ring and do not shift the layer labels."""
+    ring_name = f"/tt_lcq_ack_empty_{os.getpid()}"
+    _unlink(ring_name)
+    ring = LayerCompletionQueue.create(ring_name, RECORD_COUNT)
+    d2h = _d2h_service(mesh_device)
+    service = ttnn.LayerAckService(
+        d2h, ring_name, first_record=FIRST_RECORD, record_count=RECORD_COUNT, layer_ids=LAYER_IDS, open_chunks=3
+    )
+    service.start()
+    try:
+        chunks = [(0, 0, 128), (1, 0, 64)]
+        records = [_record(mesh_device, *c) for c in chunks] + [_record(mesh_device, INVALID_SLOT, 0, 0)]
+        ttnn.synchronize_device(mesh_device)
+        for _ in range(RECORD_COUNT):
+            for rec in records:
+                _fire(d2h, rec, 1)
+        msgs = _pop(ring, len(chunks) * RECORD_COUNT)
+        for j in range(RECORD_COUNT):
+            for i, chunk in enumerate(chunks):
+                slot_id, pos_start, pos_end, layer_start, layer_end, _ = msgs[j * len(chunks) + i]
+                assert (slot_id, pos_start, pos_end) == chunk
+                assert (layer_start, layer_end) == (LAYER_IDS[j], LAYER_IDS[j] + 1)
+        ttnn.synchronize_device(mesh_device)
+        time.sleep(0.2)
+        assert ring.try_pop() is None
+        service.check()
+    finally:
+        service.stop()
+        ring.shutdown()
+
+
 def test_a_lost_record_is_reported_and_the_fifo_keeps_draining(mesh_device):
-    """Chunk A sends two of its three records (one 'lost'); chunk B's identity then appears at slice 2,
+    """Chunk A sends two of its three records (one 'lost'); chunk B then starts while A is short,
     which the service reports through check() and stop() while still draining the D2H FIFO."""
     ring_name = f"/tt_lcq_ack_desync_{os.getpid()}"
     _unlink(ring_name)
@@ -129,7 +163,7 @@ def test_a_lost_record_is_reported_and_the_fifo_keeps_draining(mesh_device):
         while time.monotonic() < deadline and any(s.has_data() for s in d2h.get_sockets()):
             time.sleep(0.01)
         assert not any(s.has_data() for s in d2h.get_sockets()), "the service stopped draining the D2H FIFO"
-        with pytest.raises(RuntimeError, match="saw a new chunk"):  # allow-pytest.raises: host-side error
+        with pytest.raises(RuntimeError, match="a D2H ack record was lost"):  # allow-pytest.raises: host-side error
             service.check()
         assert len(_pop(ring, RECORD_COUNT - 1)) == RECORD_COUNT - 1  # chunk A's records went out
         assert ring.try_pop() is None  # nothing after the desync
