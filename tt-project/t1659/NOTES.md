@@ -60,3 +60,9 @@ See the bottom section; it is rewritten at each step.
   `cmp1659.py /home/smarton/fasth3/data/t1659/ref-hfr-fl-s44 /home/smarton/fasth3/data/t1524/hfr-fl
   /home/smarton/fasth3/data/t1542/layout/layout-tree-<N>.pt` (N = the text rows the box's layout.pt
   shows), then the ledger's undo on the box folder and its close, o569 progress, the hand-off.
+- 11:14 EST 12-09: the chain took yyz2-c21u08 after two free looks, queued the note to Quad
+  (52c4d963be21f8aa), recorded ledger entry 8728 (undo: remove `/mnt/raid/smarton/fasth3-c21u08/cpu1659`),
+  staged and launched. 11:16 EST: the job on the box is fetching the 60 weight files (tokenless).
+  Run 6325 handed off `waiting` on the chain's rc file, standard tier for the read.
+- At the wake: if `started/fetched` exists, do the "After the fetch" step above; if `started/FAILED` or
+  `DEADLINE` exists, read the last lines of `go1659.log` and of the job log in `go1659.status` first.
