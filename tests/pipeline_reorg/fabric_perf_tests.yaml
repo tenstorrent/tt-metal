@@ -31,7 +31,7 @@
   cmd: TT_METAL_CLEAR_L1=1 TT_METAL_DEVICE_PROFILER=0 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config ./tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_ubench_at_least_2x2_mesh.yaml
   skus:
     wh_llmbox_perf:
-      timeout: 5  # test step 125-147s on 7 main runs
+      timeout: 10  # floor 10; test step 125-147s on 7 main runs
   team: scaleout
   budget_type: perf
   owner_id: U06US5C7M7X # Sean Nijjar
@@ -43,9 +43,9 @@
   cmd: TT_METAL_CLEAR_L1=1 TT_METAL_DEVICE_PROFILER=0 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config ./tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_ubench_at_least_2x2_mesh.yaml
   skus:
     bh_quietbox_2:
-      timeout: 4  # test step ~2m05s on 4 runs
+      timeout: 10  # floor 10; test step ~2m05s on 4 runs
     bh_loudbox:
-      timeout: 5
+      timeout: 10  # floor 10; test step ~3m on LB runs
   team: scaleout
   budget_type: perf
   owner_id: U08FXFFH7L0 # Abhishek Agarwal
@@ -57,7 +57,7 @@
   cmd: TT_METAL_DEVICE_PROFILER=0 pytest -svv tests/tt_metal/microbenchmarks/ethernet/test_fabric_mux_bandwidth.py
   skus:
     wh_llmbox_perf:
-      timeout: 6  # test step 191-212s on 7 main runs
+      timeout: 10  # floor 10; test step 191-212s on 7 main runs
   team: scaleout
   budget_type: perf
   owner_id: U08FXFFH7L0 # Abhishek Agarwal
@@ -66,9 +66,9 @@
   cmd: TT_METAL_DEVICE_PROFILER=0 pytest -svv tests/tt_metal/microbenchmarks/ethernet/test_fabric_mux_v2_throughput.py
   skus:
     wh_llmbox_perf:
-      timeout: 2  # test step 45-56s on 4 main runs
+      timeout: 10  # floor 10; test step 45-56s on 4 main runs
     bh_quietbox_2:
-      timeout: 2  # test step 15-26s on 5 main runs
+      timeout: 10  # floor 10; test step 15-26s on 5 main runs
   team: scaleout
   budget_type: perf
   owner_id: U08FXFFH7L0 # Abhishek Agarwal
@@ -77,7 +77,7 @@
   cmd: tests/tt_metal/tt_fabric/benchmark/collectives/unicast/ci_run_unicast.sh
   skus:
     wh_llmbox_perf:
-      timeout: 2  # test step 20-23s on 7 main runs
+      timeout: 10  # floor 10; test step 20-23s on 7 main runs
   team: scaleout
   budget_type: perf
   owner_id: U06US5C7M7X # Sean Nijjar

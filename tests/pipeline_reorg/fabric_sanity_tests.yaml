@@ -39,7 +39,7 @@
     TT_METAL_DISABLE_MULTI_AERISC=1 ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="Fabric1D*Fixture.*"
   skus:
     bh_quietbox_2:
-      timeout: 4  # test step 49-112s on 6 nightly main runs
+      timeout: 10  # floor 10; test step 49-112s on 6 nightly main runs
     # bh_p300:
     #   timeout: 15
   team: scaleout
@@ -52,7 +52,7 @@
   cmd: TT_METAL_CLEAR_L1=1 TT_METAL_DEVICE_PROFILER=0 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config ./tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_ubench_at_least_2x2_mesh.yaml
   skus:
     bh_quietbox_2:
-      timeout: 4  # test step ~2m05s on 4 runs
+      timeout: 5  # floor 5 (QB2 sanity budget 15 is shared with fast unit tests); test step ~2m05s on 4 runs
   team: scaleout
   budget_type: sanity
   owner_id: U08FXFFH7L0 # Abhishek Agarwal
@@ -66,9 +66,9 @@
   cmd: TT_METAL_DEVICE_PROFILER=1 TRACY_NO_INVARIANT_CHECK=1 ./tests/scripts/run_moreh_microbenchmark.sh
   skus:
     wh_n300_perf:
-      timeout: 2  # test step 30-38s on 6 nightly main runs
+      timeout: 5  # floor 5 (budget 5); test step 30-38s on 6 nightly main runs
     bh_p150_perf:
-      timeout: 2  # test step 58-60s on 7 nightly main runs
+      timeout: 5  # floor 5 (budget 5); test step 58-60s on 7 nightly main runs
   team: scaleout
   budget_type: sanity
   owner_id: U06MJ6CVCGZ # Yu Gao
