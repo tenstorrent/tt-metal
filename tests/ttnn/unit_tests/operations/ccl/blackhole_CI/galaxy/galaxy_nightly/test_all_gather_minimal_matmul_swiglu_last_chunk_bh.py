@@ -14,9 +14,8 @@ use_mcast and Linear are refused.
 import pytest
 import torch
 import ttnn
-from tt_py_test_utils_common.utility_functions import is_wormhole_b0
+from tt_py_test_utils_common.utility_functions import comp_pcc, is_wormhole_b0
 
-from models.common.utility_functions import comp_pcc
 from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
 
 TILE = 32
