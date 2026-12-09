@@ -1151,7 +1151,7 @@ TEST(InterDomain, RelayingPlanes) {
         SetRuntimeArgs(program, kernel, core, args);
         distributed::MeshWorkload workload;
         workload.add_program(distributed::MeshCoordinateRange(coord_of.at(pr.from_asic)), std::move(program));
-        distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, true);
+        distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, true);
     };
     auto check_probe = [&](const Probe& pr, uint32_t slot, uint32_t probe_round, const auto& before) {
         // its bytes land first: then the landing chip has forwarded every packet
@@ -1374,7 +1374,7 @@ TEST(InterDomain, RelayingPlanes) {
                 node_of.at(asic));
             distributed::MeshWorkload workload;
             workload.add_program(distributed::MeshCoordinateRange(coord_of.at(asic)), std::move(program));
-            distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, true);
+            distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, true);
         }
         step("sent");
 
