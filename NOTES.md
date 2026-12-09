@@ -71,3 +71,13 @@ Left (in order):
   submit1597.sh sends only the Flash body (`job1597.sh flash`), so a ref2va timing job needs a body and a submit of its own.
 - Landing order unchanged: resize alone (0fb9fdc8bf9c) from a land branch off origin/ltx-rt (29a433ebbce3); rung
   (f70f9cc2bc0e) only after the pair passes RULE-1667.txt.
+
+### Run 6381, 15:20 EST: f201 timing job (coordinator's order of 14:53 EST), state
+- `transformer_ref` (62 G, 16 files) is on f201 from Hugging Face by `tt-project/t1667/box1667.sh` (root commit after 1b2a1d23ac6b);
+  the sha256 check against blx04's list runs there; marker `/home/smarton/fasth3-f201/DONE-transformer-ref`, log
+  `/home/smarton/fasth3-f201/tmp/box1667.log` (`SHA_OK transformer_ref: 16 files ...`, `BOX1667_END rc 0`). Ledger #8760.
+- Reference clip made: `/home/smarton/fasth3/data/t1667/in/ref.mp4` (1920x1080, 24 fps, aac, 14.5 s). Prompt not yet fitted.
+- Left for the timing job: driver timing mode (both arms in one process, a few denoise steps each), an f201 body
+  (job1667.sh with f201 paths, hostname om-f2-gbh01, the stop path of 610bb9728a6a as job1597.sh has it), a submit (same gate
+  and broker call as tt-project/t1597/submit1597.sh), the rung head's tree on f201 (`stage1597.sh tree <commit>`), `in/t1667/`.
+- Nothing sent to a device yet. No land branch yet.
