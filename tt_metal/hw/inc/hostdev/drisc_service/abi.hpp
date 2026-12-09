@@ -131,6 +131,9 @@ inline constexpr uint32_t BANK_ENDPOINTS = 3;  // NoC endpoints of one GDDR bank
 
 inline constexpr uint32_t NOC_ALIGNMENT = std::max(PCIE_ALIGNMENT, DRAM_ALIGNMENT);  // kernel NoC transfers go to both
 
+// Most bytes the kernel moves in one transaction, and a client's turn while clients share a seat.
+inline constexpr uint32_t CHUNK_SIZE = 24 * 1024;
+
 constexpr KernelCommand make_batch_command(NocEndpoint batch_slot, uint32_t command_count) {
     return KernelCommand{
         .src_addr = batch_slot.local_addr,

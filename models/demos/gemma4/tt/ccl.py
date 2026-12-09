@@ -851,22 +851,29 @@ def ccl_lane_scatter_rows(tensor, mesh_config, memory_config=None, ccl_manager=N
     return reduced
 
 
-# GEMMA4_PREFILL_SEQ_PARALLEL (on in the dense fused builds, mesh_orientation.DENSE_DECODE_FUSION_ON): a dense
-# single-user prefill keeps the residual stream row-sharded over the
-# TP axis (each chip holds S / tp rows). The row-parallel o_proj / down_proj partial sums are reduce-scattered over
-# rows instead of all-reduced, the norms and residual adds between them run on the chip's own rows only, and the
-# next normed input is all-gathered over rows: the same reduce-scatter + all-gather bytes as the all-reduce composite,
-# 1 / tp of the norm and add work (every chip normed all S replicated rows before). Model side: model.py
+# GEMMA4_PREFILL_SEQ_PARALLEL (on in the dense fused builds, mesh_orientation.DENSE_DECODE_FUSION_ON, and in the
+# 4-chip Blackhole MoE build, DECODE_FUSION_ON): a single-user prefill keeps the residual stream row-sharded over the
+# TP axis (each chip holds S / tp rows). The row-parallel o_proj / down_proj partial sums (and a MoE layer's expert
+# partial sums) are reduce-scattered over rows, the norms and residual adds between them run on the chip's own rows,
+# and the next normed input is all-gathered over rows: the same reduce-scatter + all-gather bytes as the all-reduce
+# composite, 1 / tp of the norm and add work. A MoE layer gathers its residual once and runs its pre-norms on the
+# gathered rows, since the router and the experts read every row. Model side: model.py
 # (_prefill_seq_parallel_applies, mesh_partition before the layers, the row all-gather after) and layer.py.
 _DEFER_TP_REDUCE = contextvars.ContextVar("gemma4_defer_tp_reduce", default=False)
 
 
 def prefill_seq_parallel_enabled() -> bool:
-    """``GEMMA4_PREFILL_SEQ_PARALLEL``: the row-sharded residual for dense single-user prefill (the env when set, else
-    the build profile: on in the dense fused builds, the dense Blackhole (1,4) / (1,8) meshes; off elsewhere)."""
+    """``GEMMA4_PREFILL_SEQ_PARALLEL``: the row-sharded residual for single-user prefill (the env when set, else the
+    build profile: on in the dense fused builds, the dense Blackhole (1,4) / (1,8) meshes, and in the 4-chip Blackhole
+    MoE build; off elsewhere)."""
     from models.demos.gemma4.tt.mesh_orientation import PREFILL_SEQ_PARALLEL_ENV, decode_flag
 
     return decode_flag(PREFILL_SEQ_PARALLEL_ENV) == "1"
+
+
+def tp_reduce_deferred() -> bool:
+    """Whether the caller runs inside ``deferred_tp_reduce`` (the TP partial sums are the caller's to reduce)."""
+    return _DEFER_TP_REDUCE.get()
 
 
 @contextlib.contextmanager
@@ -922,8 +929,8 @@ def ccl_reduce_scatter_rows(tensor, mesh_config, ccl_manager, memory_config=None
     return rows
 
 
-def ccl_allgather(tensor, mesh_config, ccl_manager, dim=3, memory_config=None):
-    """All-gather across TP devices."""
+def ccl_allgather(tensor, mesh_config, ccl_manager, dim=3, memory_config=None, consume=True):
+    """All-gather across TP devices. ``consume`` (default) frees ``tensor``; False leaves it to the caller."""
     if mesh_config is None or mesh_config.tp <= 1:
         return tensor
 
@@ -951,7 +958,8 @@ def ccl_allgather(tensor, mesh_config, ccl_manager, dim=3, memory_config=None):
             num_workers_per_link=workers,
             num_buffers_per_channel=nbuf,
         )
-        tensor.deallocate(True)
+        if consume:
+            tensor.deallocate(True)
         return gathered
 
     # Sync all_gather: do not pass deprecated num_links/topology/chunks_* —
@@ -962,5 +970,6 @@ def ccl_allgather(tensor, mesh_config, ccl_manager, dim=3, memory_config=None):
         cluster_axis=tp_axis,
         memory_config=memory_config,
     )
-    tensor.deallocate(True)
+    if consume:
+        tensor.deallocate(True)
     return gathered
