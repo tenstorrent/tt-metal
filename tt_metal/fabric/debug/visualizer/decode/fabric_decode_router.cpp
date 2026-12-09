@@ -141,6 +141,9 @@ DecodedRouter decode_router(const RouterCapture& capture, const RankContext& ran
         decoded.analysis.activity = judge_router_activity(capture, facts.arch);
     }
     decoded.analysis.directions = find_router_directions(router);
+    for (const auto& channels : router.channels.senders) {
+        decoded.sender_channel_analyses.emplace_back(channels.size());
+    }
     decoded.handshakes = analyze_handshakes(capture);
     decoded.code_profiling_timers = find_enabled_code_profiling_timers(router);
     decoded.telemetry = {.written = find_written_telemetry_statistics(router)};

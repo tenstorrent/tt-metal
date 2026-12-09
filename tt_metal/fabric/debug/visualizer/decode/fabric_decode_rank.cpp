@@ -8,6 +8,7 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -88,7 +89,19 @@ void place_region_analysis(const DecodedRouter& router, std::string_view region_
     node[region_pointer]["analysis"] = std::move(analysis);
 }
 
-// Puts the router's `decoded` values, its l1_areas and its analysis on its node.
+// Puts `analysis`, a channel's analysis, on the node of the channel `where` below the router's `node`.
+void place_channel_analysis(
+    const DecodedRouter& router, const manifest::RegionPathChannel& where, json analysis, json& node) {
+    const json::json_pointer channel_pointer("/" + manifest::format_channel_region_path(where));
+    TT_FATAL(
+        node.contains(channel_pointer),
+        "Fabric decode: {} has no channel node at {}",
+        router.path,
+        channel_pointer.to_string());
+    node[channel_pointer]["analysis"] = std::move(analysis);
+}
+
+// Puts the router's `decoded` values, its l1_areas, its analysis and its channels' analyses on its node.
 void place_router(const DecodedRouter& router, const json& arch_areas, json& manifest_json) {
     const json::json_pointer router_pointer(manifest::router_node_pointer(router.ref));
     TT_FATAL(
@@ -133,22 +146,14 @@ void place_router(const DecodedRouter& router, const json& arch_areas, json& man
     place_region_analysis(
         router, make_arch_area_path("fabric_telemetry"), visualizer::write_json(router.telemetry), node);
     node["analysis"] = visualizer::write_json(router.analysis);
-}
-
-// Puts each sender channel's uncredited_at_peer on its channel's node, as its analysis.uncredited_at_peer.
-void place_uncredited_at_peer(std::span<const SenderChannelUncredited> channels, json& manifest_json) {
-    for (const SenderChannelUncredited& entry : channels) {
-        const json::json_pointer channel_pointer(fmt::format(
-            "{}/{}",
-            manifest::router_node_pointer(entry.channel.router),
-            manifest::format_channel_region_path(
-                {.is_receiver = false, .vc = entry.channel.vc, .channel = entry.channel.channel})));
-        TT_FATAL(
-            manifest_json.contains(channel_pointer),
-            "Fabric decode: the manifest's JSON has no sender channel node at {}",
-            channel_pointer.to_string());
-        manifest_json[channel_pointer]["analysis"]["uncredited_at_peer"] =
-            visualizer::write_json(entry.uncredited_at_peer);
+    for (uint32_t vc = 0; vc < router.sender_channel_analyses.size(); ++vc) {
+        for (uint32_t channel = 0; channel < router.sender_channel_analyses[vc].size(); ++channel) {
+            place_channel_analysis(
+                router,
+                {.is_receiver = false, .vc = vc, .channel = channel},
+                visualizer::write_json(router.sender_channel_analyses[vc][channel]),
+                node);
+        }
     }
 }
 
@@ -210,14 +215,19 @@ DecodedRank decode_rank(const DecodeRequest& request, const DecodeInputs& inputs
         std::ranges::move(router.findings, std::back_inserter(rank.findings));
         router.findings.clear();
     }
-    rank.routing = analyze_routing_tables(rank_capture, inputs.manifest.facts, rank.findings);
+    std::map<std::string, DecodedRouter*, std::less<>> routers_by_path;
     for (DecodedRouter& router : rank.routers) {
-        const auto copy = rank.routing.copy_by_router.find(router.path);
-        if (copy != rank.routing.copy_by_router.end()) {
-            router.analysis.routing_table = RouterRoutingTable{.copy = copy->second};
-        }
+        routers_by_path.emplace(router.path, &router);
     }
-    rank.uncredited_at_peer = analyze_uncredited_at_peer(rank_capture, rank.findings);
+    rank.routing = analyze_routing_tables(rank_capture, inputs.manifest.facts, rank.findings);
+    for (const auto& [path, copy] : rank.routing.copy_by_router) {
+        routers_by_path.at(path)->analysis.routing_table = RouterRoutingTable{.copy = copy};
+    }
+    for (const SenderChannelUncredited& entry : analyze_uncredited_at_peer(rank_capture, rank.findings)) {
+        DecodedRouter& router = *routers_by_path.at(manifest::router_path(entry.channel.router));
+        router.sender_channel_analyses.at(entry.channel.vc).at(entry.channel.channel).uncredited_at_peer =
+            entry.uncredited_at_peer;
+    }
     return rank;
 }
 
@@ -229,7 +239,6 @@ json make_decoded_json(const DecodedRank& rank, const manifest::ManifestFacts& f
     for (const DecodedRouter& router : rank.routers) {
         place_router(router, arch_areas, manifest_json);
     }
-    place_uncredited_at_peer(rank.uncredited_at_peer, manifest_json);
     for (const ChipRouting& routing : rank.routing.chips) {
         const json::json_pointer chip_pointer(manifest::chip_node_pointer(routing.chip));
         TT_FATAL(

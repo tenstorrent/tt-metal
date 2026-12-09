@@ -20,6 +20,7 @@
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_uncredited_at_peer.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -53,6 +54,13 @@ struct RouterAnalysis {
     std::optional<RouterRoutingTable> routing_table;
 };
 
+// A sender channel's analysis. Each member is a block of its node's analysis, under the member's name.
+struct SenderChannelAnalysis {
+    // From the rank's uncredited at peer analysis. Null where the channel isn't fed by a sibling of this rank, or it
+    // has none.
+    std::optional<UncreditedAtPeer> uncredited_at_peer;
+};
+
 struct DecodedRouter {
     manifest::RouterRef ref;
     // Such as "M0/C7/E0".
@@ -65,6 +73,9 @@ struct DecodedRouter {
     std::vector<DecodedArchArea> arch_areas;
     // decode_router fills all but routing_table, which decode_rank fills once the rank's routing analysis has run.
     RouterAnalysis analysis;
+    // Each sender channel's analysis, by VC, then channel, as the router's manifest entry has them. decode_rank fills
+    // each uncredited_at_peer once the rank's analysis has run.
+    std::vector<std::vector<SenderChannelAnalysis>> sender_channel_analyses;
     // Each ERISC's handshake whose region capture read in full.
     std::vector<EriscHandshake> handshakes;
     // Each ERISC's code profiling timers that are on, where it has a code_profiling region.
