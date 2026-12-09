@@ -456,15 +456,32 @@ ttnn::Tensor transpose(
     float pad_value,
     bool output_mem_config_is_explicit) {
     using OperationType = ttnn::prim::TransposeDeviceOperation;
-    return ttnn::device_operation::launch<OperationType>(
-        OperationType::operation_attributes_t{
-            .dim = dim,
-            .output_mem_config = output_mem_config,
-            .pad_value = pad_value,
-            .output_mem_config_is_explicit = output_mem_config_is_explicit,
-        },
-        TransposeInputs{
-            .input = input_tensor,
-        });
+    OperationType::operation_attributes_t attributes{
+        .dim = dim,
+        .output_mem_config = output_mem_config,
+        .pad_value = pad_value,
+        .output_mem_config_is_explicit = output_mem_config_is_explicit,
+    };
+    const TransposeInputs args{.input = input_tensor};
+    if (dim == TransposeOpDim::HC && input_tensor.layout() == Layout::TILE &&
+        input_tensor.dtype() == DataType::FLOAT32 && input_tensor.padded_shape().rank() == 4 &&
+        input_tensor.logical_shape()[1] >= TILE_WIDTH) {
+        auto* device = input_tensor.device();
+        const auto& allocator = device->allocator();
+        const auto lowest_address = device->lowest_occupied_compute_l1_address();
+        const uint64_t top = lowest_address.has_value() ? lowest_address.value() : device->l1_size_per_core();
+        const uint64_t base = allocator->get_base_allocator_addr(HalMemType::L1);
+        const uint64_t free = top > base ? top - base : 0;
+        uint64_t required = transpose_hc_tiled_block_scratch_tiles * tt::tile_size(tt::DataFormat::Float32);
+        const auto output_spec = OperationType::compute_output_specs(attributes, args);
+        if (output_spec.memory_config().buffer_type() == BufferType::L1) {
+            const auto alignment =
+                std::max(allocator->get_alignment(BufferType::L1), allocator->get_alignment(BufferType::DRAM));
+            required +=
+                output_spec.compute_consumed_memory_bytes_per_bank(alignment, allocator->get_num_banks(BufferType::L1));
+        }
+        attributes.allow_hc_tiled_blocks = required <= free;
+    }
+    return ttnn::device_operation::launch<OperationType>(attributes, args);
 }
 }  // namespace ttnn::prim

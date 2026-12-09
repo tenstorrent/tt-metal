@@ -905,12 +905,12 @@ def test_permute_nchw_to_nhwc_tiled_exact(device, shape, dtype):
     assert torch.equal(ttnn.to_torch(tt_output), torch_output)
 
 
-# NCHW -> NHWC on interleaved TILE with C >= 32 runs as transpose(1, 2) + transpose(-2, -1) (two programs) instead
-# of the generic tiled permute kernel; below one channel tile it stays on prim::permute (one program).
-@pytest.mark.parametrize("channels, expected_programs", [(64, 2), (16, 1)])
-def test_permute_nchw_to_nhwc_tiled_route(device, isolate_program_cache, channels, expected_programs):
+@pytest.mark.parametrize(
+    "channels, dtype, expected_programs", [(64, ttnn.float32, 2), (16, ttnn.float32, 1), (64, ttnn.bfloat16, 1)]
+)
+def test_permute_nchw_to_nhwc_tiled_route(device, isolate_program_cache, channels, dtype, expected_programs):
     shape = (1, channels, 64, 64)
-    ref, out = run_permute(device, shape, (0, 2, 3, 1))
+    ref, out = run_permute(device, shape, (0, 2, 3, 1), dtype=dtype)
     assert torch.equal(out, ref)
     assert device.cache_entries_counter.total == expected_programs
 
@@ -977,3 +977,46 @@ def test_permute_docstring_supported_inputs(dtype, layout, buffer_type, device):
     output = ttnn.permute(input_tensor, (0, 1, 3, 2), memory_config=memory_config)
     expected = ttnn.to_torch(input_tensor).permute(0, 1, 3, 2)
     assert_exact(expected, ttnn.to_torch(output), signed_zeros=dtype != ttnn.bfloat16)
+
+
+def test_permute_nchw_to_nhwc_replaces_input_width_padding(device):
+    x = torch.zeros((1, 32, 32, 33))
+    tt_x = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    result = ttnn.permute(tt_x, (0, 2, 3, 1), pad_value=7.0)
+    padded = ttnn.from_device(result).to_torch_with_padded_shape()
+    assert torch.all(padded[:, :, 33:, :] == 7.0)
+
+
+def test_transpose_hc_tiled_preserves_bfloat16_nans(device):
+    x = torch.zeros((1, 33, 32, 32), dtype=torch.bfloat16)
+    x[0, 0, 0, 0] = float("nan")
+    tt_x = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    result = ttnn.transpose(tt_x, 1, 2, pad_value=float("nan"))
+    torch.testing.assert_close(ttnn.to_torch(result), x.transpose(1, 2), equal_nan=True)
+    padded = ttnn.from_device(result).to_torch_with_padded_shape()
+    assert torch.isnan(padded[:, :, 33:, :]).all()
+
+
+def test_transpose_hc_tiled_replans_when_l1_fills(device, isolate_program_cache):
+    x = torch.arange(32 * 32 * 32, dtype=torch.float32).reshape(1, 32, 32, 32)
+    tt_x = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    torch.testing.assert_close(ttnn.to_torch(ttnn.transpose(tt_x, 1, 2)), x.transpose(1, 2))
+    entries_before = device.num_program_cache_entries()
+
+    # Reserve L1 evenly so the generic path still fits and the cached 320 KiB block path does not.
+    grid = device.compute_with_storage_grid_size()
+    cb_limit = ttnn._ttnn.reports.get_device_info(device).cb_limit
+    tile_bytes = 4096
+    tiles_per_core = (cb_limit - 128 * 1024) // tile_bytes
+    resident = ttnn.empty(
+        (1, 1, 32, 32 * grid.x * grid.y * tiles_per_core),
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    try:
+        torch.testing.assert_close(ttnn.to_torch(ttnn.transpose(tt_x, 1, 2)), x.transpose(1, 2))
+        assert device.num_program_cache_entries() > entries_before
+    finally:
+        ttnn.deallocate(resident)

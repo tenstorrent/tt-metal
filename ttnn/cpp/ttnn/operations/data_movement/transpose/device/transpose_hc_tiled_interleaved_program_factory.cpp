@@ -121,34 +121,32 @@ ttnn::device_operation::ProgramArtifacts TransposeHCTiledInterleavedProgramFacto
     // one row (row h of every tile lands in one [c][w] line) and tilizes each line back into one output tile, so the
     // data moves as whole tiles instead of the 64 face-row NoC writes per tile of the generic path below.
     // Below one full channel tile most of every block would be pad fill, and the generic path is cheaper.
-    const bool block_path = tile_shape[0] == 32 && tile_shape[1] == 32 && face_shape[0] == 16 && face_shape[1] == 16 &&
-                            (input_tensor.dtype() == DataType::BFLOAT16 || input_tensor.dtype() == DataType::FLOAT32) &&
-                            input_tensor.padded_shape().rank() == 4 && input_tensor.physical_volume() > 0 &&
-                            C >= tile_shape[1];
+    // BFLOAT16 uses the copy-only path because the Wormhole 16-bit DEST pack changes NaNs.
+    const bool block_path = operation_attributes.allow_hc_tiled_blocks && tile_shape[0] == 32 && tile_shape[1] == 32 &&
+                            face_shape[0] == 16 && face_shape[1] == 16 && input_tensor.padded_shape().rank() == 4 &&
+                            input_tensor.physical_volume() > 0 && C >= tile_shape[1];
     if (block_path) {
         const DFBSpecName SRC{"src"};
         const DFBSpecName MID{"mid"};
         const DFBSpecName OUT{"out"};
         const KernelSpecName COMPUTE{"compute"};
-        const bool fp32 = input_tensor.dtype() == DataType::FLOAT32;
         const uint32_t N = input_tensor.padded_shape()[0];
         const uint32_t H = input_tensor.logical_shape()[2];
         const uint32_t Ht = input_tensor.padded_shape()[2] / tile_shape[0];
         const uint32_t Wt = input_tensor.padded_shape()[3] / tile_shape[1];
         const uint32_t num_blocks = N * tt::div_up(C, tile_shape[1]) * Ht * Wt;
         // Channels past C in the last channel tile become output rows that hold the pad value.
-        const uint32_t pad_packed = fp32 ? std::bit_cast<uint32_t>(pad_value)
-                                         : pack_two_bfloat16_into_uint32({bfloat16(pad_value), bfloat16(pad_value)});
+        const uint32_t pad_packed = std::bit_cast<uint32_t>(pad_value);
         auto [b_num_cores, b_all_cores, b_group_1, b_group_2, b_per_core_1, b_per_core_2] =
             split_work_to_cores(compute_with_storage_grid_size, num_blocks);
 
-        constexpr uint32_t block_tiles = 32;
         // One input block, its row-major image and a 16-tile output ring (the writer drains groups of 8): 80 tiles
         // per core. The reader refills the input block while compute tilizes the previous one.
-        constexpr uint32_t out_entries = 16;
         ProgramSpec spec{.name = "transpose_hc_tiled_blocks"};
         const std::array<std::pair<DFBSpecName, uint32_t>, 3> dfbs = {
-            {{SRC, block_tiles}, {MID, block_tiles}, {OUT, out_entries}}};
+            {{SRC, transpose_hc_tiled_block_tiles},
+             {MID, transpose_hc_tiled_block_tiles},
+             {OUT, transpose_hc_tiled_block_out_entries}}};
         for (const auto& [name, entries] : dfbs) {
             spec.dataflow_buffers.push_back(DataflowBufferSpec{
                 .unique_id = name,
@@ -192,11 +190,9 @@ ttnn::device_operation::ProgramArtifacts TransposeHCTiledInterleavedProgramFacto
         };
         // FP32 passes through DEST unchanged only with 32-bit DEST and unpack-to-DEST on both unpacked buffers.
         ComputeHardwareConfig compute_hw;
-        compute_hw.enable_32_bit_dest = fp32;
-        if (fp32) {
-            compute_hw.unpack_modes.emplace(SRC, UnpackMode::UnpackToDest);
-            compute_hw.unpack_modes.emplace(MID, UnpackMode::UnpackToDest);
-        }
+        compute_hw.enable_32_bit_dest = true;
+        compute_hw.unpack_modes.emplace(SRC, UnpackMode::UnpackToDest);
+        compute_hw.unpack_modes.emplace(MID, UnpackMode::UnpackToDest);
         KernelSpec compute{
             .unique_id = COMPUTE,
             .source =
