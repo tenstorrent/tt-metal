@@ -10,7 +10,7 @@ from collections.abc import Callable
 
 import numpy as np
 
-from .policy import CHROMA_PICTURE_REF_GAINS, CHROMA_RAMP_TRIM_GAINS
+from .policy import CHROMA_PICTURE_MATCH_GAINS, CHROMA_PICTURE_REF_GAINS, CHROMA_RAMP_TRIM_GAINS
 
 _RAMP = 8  # the ramp is measured over frames 1 to this one; later frames take this one's gain
 _BORDER = 8  # chroma px left out of the measure at each edge
@@ -46,7 +46,10 @@ class ChromaRampTrim:
     With `picture`, the start picture at clip size (RGB, uint8), every frame's gain, frame 0's too, is times the
     picture's chroma magnitude over decoded frame 0's, which holds the clip at the picture's colour rather than at
     its own frame 0's. A clip whose picture gain is outside `CHROMA_PICTURE_REF_GAINS` goes without it, with one log
-    line. Without `picture` frame 0 stays as decoded.
+    line. Without `picture` frame 0 stays as decoded. A clip whose picture gain is within `CHROMA_PICTURE_MATCH_GAINS`
+    stays as decoded, with one log line: its frame 0 is the picture's colour already. From a picture gain of 0.90 up
+    each of frames 1-8 takes at least the gain that leaves it at the picture's chroma magnitude, or as decoded if it
+    has less: a rise that falls back before frame 8 never takes frame 8 and the frames after it below the picture.
 
     The frames are views of the clip the decode returns and are final once handed out, so they are scaled in place:
     the request's `on_frames` and the returned clip get the same bytes, with no copy of the clip."""
@@ -96,12 +99,20 @@ class ChromaRampTrim:
             self._log(f"chroma ramp trim: gain {gains[-1]:.4f} at frame {_RAMP} is outside {low} to {high}; ramp kept")
             gains = [1.0] * len(gains)
         if self._picture is not None:
-            picture_gain = _picture_magnitude(self._picture) / magnitudes[0]
+            picture = _picture_magnitude(self._picture)
+            picture_gain = picture / magnitudes[0]
+            low, high = CHROMA_PICTURE_MATCH_GAINS
+            if low <= picture_gain <= high:
+                self._log(f"chroma ramp trim: picture gain {picture_gain:.4f} is within {low} to {high}; as decoded")
+                return []
             low, high = CHROMA_PICTURE_REF_GAINS
             if low <= picture_gain < high:
                 gains = [picture_gain * gain for gain in gains]
             else:
                 self._log(f"chroma ramp trim: picture gain {picture_gain:.4f} is outside {low} to {high}; left out")
+            if picture_gain >= low:
+                floors = [min(1.0, picture / magnitude) for magnitude in magnitudes[1:]]
+                gains = [gains[0], *(max(gain, floor) for gain, floor in zip(gains[1:], floors))]
         if all(gain == 1 for gain in gains):
             return []
         bayer = np.array([[0, 2], [3, 1]])

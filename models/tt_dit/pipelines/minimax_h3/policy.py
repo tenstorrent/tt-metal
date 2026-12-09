@@ -517,6 +517,10 @@ CHROMA_PICTURE_REF_ENV = "MINIMAX_H3_CHROMA_PICTURE_REF"
 #: is the picture. From 0.990 up there is no step to take out, and the gain never adds colour; under 0.90 frame 0
 #: is not the picture's content.
 CHROMA_PICTURE_REF_GAINS = (0.90, 0.990)
+#: The chroma gains of the start picture over decoded frame 0, lowest and highest, at which a `CHROMA_RAMP_TRIM`
+#: job's clip stays as decoded: its frame 0 already has the picture's colour, so a rise after it is the scene's,
+#: and a trim took the clip below the picture (#9705's f301 hedgehog clips, 0.966 of the picture from frame 8 on).
+CHROMA_PICTURE_MATCH_GAINS = (0.990, 1.010)
 
 
 def chroma_ramp_trim(

@@ -214,11 +214,16 @@ def test_a_listed_job_asked_as_grid_points_decodes_at_32(monkeypatch):
 
 def _ramp_clip(rise: float, num_frames: int = 20, height: int = 768, width: int = 1344) -> np.ndarray:
     """A planar yuv420 clip whose chroma about 128 grows over frames 1-8 to `rise` times frame 0's and stays there."""
+    return _profile_clip([1 + (rise - 1) * min(at, 8) / 8 for at in range(num_frames)], height, width)
+
+
+def _profile_clip(scales: list[float], height: int = 768, width: int = 1344) -> np.ndarray:
+    """A planar yuv420 clip whose chroma about 128 is `scales[at]` times frame 0's in frame `at`."""
     rng = np.random.default_rng(0)
-    clip = rng.integers(0, 256, (num_frames, height * 3 // 2, width), dtype=np.uint8)
+    clip = rng.integers(0, 256, (len(scales), height * 3 // 2, width), dtype=np.uint8)
     chroma = rng.integers(-60, 61, (height // 2, width)).astype(np.float32)
-    for at in range(num_frames):
-        clip[at, height:] = np.rint(128 + (1 + (rise - 1) * min(at, 8) / 8) * chroma)
+    for at, scale in enumerate(scales):
+        clip[at, height:] = np.rint(128 + scale / scales[0] * chroma)
     return clip
 
 
@@ -242,8 +247,9 @@ def test_a_listed_two_pass_start_picture_clip_is_held_at_the_colour_of_its_first
 
     Decoded frame 0 has more colour than the start picture too. With the picture every frame, frame 0 as well,
     takes the picture's chroma magnitude over frame 0's on top, when that is 0.90 to under 0.990: the clip is held
-    at the picture's colour. `MINIMAX_H3_CHROMA_PICTURE_REF=0` and a picture gain outside the band leave the clip
-    held at its own frame 0, and no other job reads the picture or that key."""
+    at the picture's colour, and no frame of 1-8 is taken below it. A picture gain of 0.990 to 1.010 leaves the
+    clip as decoded. `MINIMAX_H3_CHROMA_PICTURE_REF=0` and a picture gain under 0.90 leave the clip held at its own
+    frame 0, and no other job reads the picture or that key."""
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the refine pass frees its stand-in prompt
     monkeypatch.setenv(LOWRES_UPSCALE_ENV, "learned")
     monkeypatch.setenv(REFINE_STEPS_ENV, "3")
@@ -315,9 +321,39 @@ def test_a_listed_two_pass_start_picture_clip_is_held_at_the_colour_of_its_first
     assert np.array_equal(handed, video) and np.array_equal(video[:, :768], flat[:, :768]) and len(logs) == 1
     held = _chroma_magnitudes(video) / _chroma_magnitudes(flat)
     assert np.abs(held - picture_gain).max() < 0.005, held
-    for scale in (1.0, 0.85):  # nothing to take out; not the picture's content
-        video, handed, own, logs = render(rising, picture=_picture_of(rising[0], scale))
-        assert np.array_equal(video, held_at_frame_0) and np.array_equal(handed, video) and len(logs) == 1
+    # not the picture's content: held at its own frame 0
+    video, handed, own, logs = render(rising, picture=_picture_of(rising[0], 0.85))
+    assert np.array_equal(video, held_at_frame_0) and np.array_equal(handed, video) and len(logs) == 1
+
+    def picture_gain_of(clip, picture):
+        return chroma_ramp._picture_magnitude(np.asarray(picture)) / chroma_ramp._magnitude(clip[0], 768)
+
+    # Frame 0 within 1% of the picture: a rise after it is the scene's, and the clip stays as decoded.
+    for scale, rise in ((1.0, 1.05), (1 / 0.995, 1.03)):
+        clip = _ramp_clip(rise)
+        matched = _picture_of(clip[0], scale)
+        assert 0.990 <= picture_gain_of(clip, matched) <= 1.010, picture_gain_of(clip, matched)
+        video, handed, own, logs = render(clip, picture=matched)
+        assert np.array_equal(video, clip) and np.array_equal(handed, clip) and len(logs) == 1, logs
+        assert "within" in logs[0], logs
+
+    # Frame 0 at 1.05 of the picture with a rise: every frame is trimmed to the picture.
+    clip = _ramp_clip(1.04)
+    above = _picture_of(clip[0], 1 / 1.05)
+    video, handed, own, logs = render(clip, picture=above)
+    assert not logs and np.array_equal(handed, video) and np.array_equal(video[:, :768], clip[:, :768])
+    held = _chroma_magnitudes(video) / _chroma_magnitudes(clip)[0] / picture_gain_of(clip, above)
+    assert np.abs(held - 1).max() < 0.005, held
+
+    # A rise that falls back by frame 8 (to 1.05 at frame 4, 1.005 at frame 8): the running peak's gain would take
+    # frame 8 on to 0.96 of the picture; the floor keeps frames 1-8 and those after at the picture or above.
+    hump = _profile_clip([1, 1.02, 1.035, 1.045, 1.05, 1.04, 1.025, 1.012, 1.005] + [1.005] * 11)
+    above = _picture_of(hump[0], 1 / 1.03)
+    video, handed, own, logs = render(hump, picture=above)
+    assert not logs and np.array_equal(handed, video)
+    held = _chroma_magnitudes(video) / _chroma_magnitudes(hump)[0] / picture_gain_of(hump, above)
+    assert held.min() > 0.995 and abs(held[0] - 1) < 0.005, held
+    assert np.all(_chroma_magnitudes(video) <= _chroma_magnitudes(hump) + 0.01)  # never more colour than decoded
     monkeypatch.setenv(CHROMA_PICTURE_REF_ENV, "0")
     video, handed, own, logs = render(rising, picture=picture)
     assert not own and not logs and np.array_equal(video, held_at_frame_0) and np.array_equal(handed, video)
