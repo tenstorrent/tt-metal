@@ -39,7 +39,7 @@ branch (4bf18ea1f153 over main 87a83b29395d), both on one box inside one lock ho
   75 no lock in 3 h; 7 stop asked.
 
 ## Next (the run after the chain ends)
-1. `tail -n 20 tt-project/state/runs/6392/chain1672.log`; `cat /home/smarton/fasth3/data/t1672/chain/job-*.result`.
+1. `tail -n 20 tt-project/state/runs/6392/chain1672b.log`; `cat /home/smarton/fasth3/data/t1672/chain/job-*.result`.
    A failed job: quote the last 20 lines and the first error line of its jobs-<tag>.log and flash-<a>.log.
    Job 1 cut at its budget (rc 7) is fine: the kernels stay and jobs 2 and 3 still run.
 2. `python_env/bin/python tt-project/t1672/table1672.py --first` -> `ttp note "FIRST: ..."`.
