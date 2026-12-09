@@ -4,7 +4,7 @@
 """aten_compare — torch's eq / ne / lt / le / gt / ge / logical_and / logical_or / logical_xor on device tensors.
 
 The result is torch's bool held as BFLOAT16 (1.0 = 0x3f80, 0.0 = 0x0000), bit for bit, in exactly one device program
-per call (`ttnn.generic_op`). The comparison is done on the operands' 32-bit patterns with integer SFPU operations only
+per call (the native C++ operation ttnn.aten_compare). The comparison is done on the operands' 32-bit patterns with integer SFPU operations only
 (no float arithmetic on values: subnormals stay numbers, +0 == -0, NaN unordered).
 
 Registry model (eval/op_template.py): INPUT_TAGGERS, SUPPORTED, EXCLUSIONS, validate(); the entry point calls
@@ -30,7 +30,6 @@ import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .aten_compare_program_descriptor import create_program_descriptor
 
 # ---------------------------------------------------------------------------
 # Verbatim tagging code (op_design.md, Host contract)
@@ -291,30 +290,8 @@ def number_operand(b, dtype):
 
 
 # ---------------------------------------------------------------------------
-# Public entry point
+# Public entry point: the registered C++ operation (ttnn/cpp/ttnn/operations/aten_compare), which checks the same
+# contract, converts a number b the same way and dispatches one device program per call.
 # ---------------------------------------------------------------------------
 
-
-def aten_compare(a, b, *, op, memory_config=None):
-    """torch.<op>(a, b) as torch.bool held in BFLOAT16 (1.0 / 0.0), the broadcast shape, TILE.
-
-    One device program per call: validate, allocate the output, build one descriptor, dispatch once.
-    """
-    axes = validate(a, b, op=op, memory_config=memory_config)
-
-    out_shape = broadcast_shape(tuple(a.shape), None if is_number(b) else tuple(b.shape))
-    output = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(list(out_shape)),
-        ttnn.bfloat16,
-        ttnn.TILE_LAYOUT,
-        a.device(),
-        memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG,
-    )
-    if is_number(b):
-        number = number_operand(b, axes["dtype"])
-        descriptor = create_program_descriptor(a, None, output, op=op, dtype=axes["dtype"], number=number)
-        # No b tensor: the output tensor is last in the list.
-        return ttnn.generic_op([a, output], descriptor)
-    descriptor = create_program_descriptor(a, b, output, op=op, dtype=axes["dtype"])
-    # The output tensor is last in the list.
-    return ttnn.generic_op([a, b, output], descriptor)
+aten_compare = ttnn.aten_compare
