@@ -137,3 +137,15 @@ job 290 rendered tree 73465035f199; the new heads differ from it only in the tes
 
 Exact next step: `ttp push --detach` in the land worktree, landed notes, sulphur notes, fill `LANDING-LINES` in the page README,
 o569 progress and receipt, result.json.
+
+## State at 20:23 EST (12-08)
+
+- `land1552.sh` runs detached (log and rc in the run folder of run 5900). It rebased the land branch onto
+  origin/ltx-rt 891bd27dc747: square commit 6dc7eb2719db, 15 s commit 7a06b31c9dfe (head).
+- `ttp checks --target origin/ltx-rt` passed on 7a06b31c9dfe (`tt-project/t1552/land.checks`); `ttp push --detach`
+  started 20:20 EST (`land.pushout`, marker in `land.marker`).
+- blx04 device hold from 20:12 EST (coordinator update 20:16 EST): no device job after broker job 290; none is needed.
+- Steps 3-5: the stop check fails for every shape; nothing is built (rows and proposal on the page).
+- Exact next step: when `tt-project/t1552/land.shas` and `land1552.done` exist, check both hashes are on
+  origin/ltx-rt, the four notes went out and the page README's landing lines are filled; commit the `land.*`
+  files as notes; o569 progress and receipt; `bin/fasth3-notes-paths-check`; `tp-commit --check`; result.json.
