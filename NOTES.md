@@ -2,7 +2,7 @@
 
 All times EST (America/Toronto). Task 1592's notes follow below, unchanged.
 
-## State (04:35 12-09)
+## State (04:17 12-09)
 - Drivers in `tt-project/t1626/` (copies of task 1592's, changed): `drive_t1626.py` (condition rows, keyframe anchors
   and forwards per latent, so the stream latent decodes as its job does: full rows with 2016 condition rows,
   `_set_decode_tile_overlap(None, ("first","last"), 72, 48, 84, 4)`, fidelity through `_decoder_fidelity(anchors)`
@@ -17,6 +17,19 @@ All times EST (America/Toronto). Task 1592's notes follow below, unchanged.
 - Plan of the one job: `st:off:1,st:attn:1,st:off:4:a,st:attn:4:a,st:attn:4:b,st:off:4:b,m10:off:4:x,m10:attn:4:x`
   (untagged arms keep the yuv; blocks a and b give the seconds, first decode of each block dropped; the m10 pair is
   the same-job cross-check against task 1592's +0.09-0.10 s).
+
+## State (04:24 12-09, after the 4th compaction)
+- Chain `chain1626` (detached, pid 2147295; log and rc file `tt-project/state/runs/6152/chain1626.{log,rc}`) waits on
+  the `yyz2-d30u08` lock (FastH3 task 1612 held it from 04:12). No device result yet.
+- Step 3 is prepared, uncommitted at first, in the land worktree `tt-project/worktrees/t1626-land` (branch
+  `ttp/t1626-land` from origin/ltx-rt 2b2e9aef9905): `policy.vae_decoder_own_fidelity` and its test deleted,
+  `_decoder_fidelity()` takes no anchors (unset, empty or `attn` -> attention-only HiFi4; `off` -> each op's own; a
+  fidelity name -> every matmul), `_warm_decode(latents)` decodes once, and
+  `test_a_listed_job_asked_as_grid_points_decodes_at_32` expects `ATTENTION_HIFI4` for the first + last jobs.
+  It is pushed only if the stream rows hold and attn adds at most 0.15 s to the stream decode; else it is deleted.
+- Next: tests on the land branch (the changed test fails on base), code commit there; then read the chain's records
+  (`/home/smarton/fasth3/data/t1626/d30u08/out/dec1626/*.json`, `chain/rows.log`,
+  `/home/smarton/fasth3/private/mystic-ref/decode-1626/d30u08/rows/stream-clip.json`).
 
 ## Rows design, fixed before any measure was read
 - Scene (gridded keyframes in `/home/smarton/fasth3/data/t1626/look/`): plant shelves left, hedgehog, hose reel,
