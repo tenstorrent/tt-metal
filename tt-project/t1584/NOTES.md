@@ -249,12 +249,12 @@ tp-commit, result.json (done, no_push, follow-up: seeds 42 and 43 of the four sh
 lane other than blx04, with seconds at a quiet host).
 o634: no blx04 job after 00:54 EST; no retake of the seconds on blx04.
 
-## Final state 2026-12-09 01:47 EST (run 6027): deliverables written, hand-off `done`
+## Final state 2026-12-09 01:34 EST (run 6027): deliverables written, hand-off `done`
 
-- Five `ROWS` notes posted at 01:35 EST (one per shape: seconds on and off, the look's rows).
+- Five `ROWS` notes posted at 01:33 EST (one per shape: seconds on and off, the look's rows).
 - Table: /home/smarton/fasth3/private/flash/text-rung-shapes/TABLE.txt (shapes, seconds with the split, rule rows,
   verdict per shape, what was not checked). Pairs and look files beside it.
-- Note to sulphur queued 01:45 EST as 9fdb3b53a628aac7 (text: tt-project/t1584/NOTE-sulphur-final.txt); earlier notes
+- Note to sulphur queued 01:34 EST as 9fdb3b53a628aac7 (text: tt-project/t1584/NOTE-sulphur-final.txt); earlier notes
   2b332d860f0aa2d8 and a8e78dfbf7cf6e75 (delivered).
 - Verdict: nothing new in the picture with the rung on in any shape; 15 s 1344x768 (task 1526, three seeds) and
   14 s 1536x672 (one seed) have every row inside; four shapes have a three-seed-mean row outside on this one seed
