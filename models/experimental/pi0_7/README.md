@@ -90,9 +90,9 @@ tensor parallel; details in `post_mortem.md`).
 | Row 0: vision + prefix + K/V send | 32.1 ms | as above on the 1×8 row; per-layer bf8 K/V socket sends over 2 fabric links (4 tiles per packet) |
 | Row 1: 5 denoise steps | ≈23.4 ms (end to end minus row 0) | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 4.7 ms/step); up\|gate matmul + geglu is one kernel on per-core L1 weight shards, K/V in bf8 |
 | End to end | 55.5 ms | |
-| Throughput mode (`Pi07Pipeline16.stream`) | 33.7 ms per inference (29.6/s) | row 0 runs inference N+1 while row 1 denoises N; printed by the 16-chip test |
+| Throughput mode (`Pi07Pipeline16.stream`) | 32.5 ms per inference (30.8/s) | row 0 runs inference N+1 while row 1 denoises N; printed by the 16-chip test |
 
 **Reading it:** the denoise step is a 34-layer chain whatever the chip count, and its ops are kernel-bound at 64 rows, so
 moving the expert to its own row gives ~8.9 ms over the 1×8 mesh today. The 16-chip layout pays off for throughput:
-`stream()` starts the next inference on row 0 while row 1 denoises (33.7 ms per inference). Row 0 (32.1 ms) is the slower row; see
+`stream()` starts the next inference on row 0 while row 1 denoises (32.5 ms per inference). Row 0 (32.1 ms) is the slower row; see
 `post_mortem.md` for the per-op profiles.

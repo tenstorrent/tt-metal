@@ -66,6 +66,7 @@ class Pi07Pipeline16:
         # bf8 needs the fused q/k kernel, which writes the suffix K/V rows in the buffer's dtype
         self.kv_dtype = ttnn.bfloat8_b if (KV_BF8 and l1_kv and KV_FILL and self.stages[0].fused_qk) else ttnn.bfloat16
         self._built = False
+        self._px_staging = None
 
     # ------------------------------------------------------------ inputs
     def set_inputs(self, images, tokens, token_mask, state, noise):
@@ -92,17 +93,23 @@ class Pi07Pipeline16:
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(x0, ttnn.float32, layout=ttnn.TILE_LAYOUT), self.x_t)
 
     def _prefix_inputs(self, images, tokens, state):
-        """Row 0's per-inference inputs only (masks / RoPE stay: same prompt padding as at build)."""
-        p = self.prefix
-        new = {
-            "pixels": p._pixels(images[0].float()),
-            "tokens": ttnn.from_torch(
-                tokens.to(torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.pmesh
-            ),
-            "state": TtPi07.upload(state.float()[:, None, None], self.pmesh),
-        }
-        for k, t in new.items():
-            ttnn.copy(t, self.inp[k])
+        """Row 0's per-inference inputs only (masks / RoPE stay: same prompt padding as at build). Written straight into
+        the buffers the trace reads; the pixels go up row-major and are tilized on the device (host tilizing 8
+        cameras' patches costs ~18 ms of CPU; through from_torch(device=...) this was ~1.3 ms slower per inference
+        in throughput mode)."""
+        p, m = self.prefix, self.pmesh
+        rep = ttnn.ReplicateTensorToMesh(m)
+        px = p._pixels(images[0].float(), host=True)
+        if self._px_staging is None:
+            self._px_staging = ttnn.allocate_tensor_on_device(px.spec, m)
+        ttnn.copy_host_to_device_tensor(px, self._px_staging)
+        t = ttnn.tilize(self._px_staging, memory_config=self.inp["pixels"].memory_config())
+        ttnn.copy(t, self.inp["pixels"])
+        ttnn.deallocate(t)
+        tok = ttnn.from_torch(tokens.to(torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+        ttnn.copy_host_to_device_tensor(tok, self.inp["tokens"])
+        st = ttnn.from_torch(state.float()[:, None, None], ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+        ttnn.copy_host_to_device_tensor(st, self.inp["state"])
 
     def _noise(self, noise):
         x0 = torch.zeros(1, 1, SUFFIX_ROWS, self.cfg.action_dim)

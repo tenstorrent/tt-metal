@@ -1133,3 +1133,22 @@ Checked and dropped this round:
 the row-0 chips run 31.4 ms of kernels in a 32.3 ms span (kernel-bound); denoise stage 0 waits 32.3 ms for its first
 K/V, then takes 8 more receives of ~70 us + `fill_cache` 10.5 us each (0.65 ms) before step 0; one expert layer is
 ~118 us of kernels; a hop between stages is ~80 us all in.
+
+### 2026-12-09: Throughput mode: row 0's input upload off the critical path (33.7 -> 32.5 ms per inference)
+
+Throughput mode stayed at 33.7 ms when row 0 dropped to 32.1 ms. Skipping the per-inference row-0 upload (pixels,
+tokens, state) gave 32.0 ms: the upload sits in row 0's queue behind the running trace, so it is serial with it every
+cycle. The pixel path was `from_torch(..., device=pmesh)` of the [8, 1024, 608] patches (padding cameras included)
+plus a device copy. Now the patches go up row-major (`copy_host_to_device_tensor` into a preallocated buffer) and are
+tilized on the device into the buffer the trace reads; tokens and state are written straight into theirs.
+
+| Throughput mode (`stream`, 20 inferences) | ms per inference |
+|---|---|
+| before | 33.2-33.8 |
+| no row-0 upload at all (bound) | 32.0 |
+| upload on a second command queue (`num_command_queues=2`, events) | 32.9: the CQ1 write does not overlap the CQ0 trace |
+| ... with only the 4 real cameras' shards | 32.9: not size-bound |
+| **row-major write + device tilize, one queue** | **32.5** (16-chip test: 33.7 -> 32.5, 30.8/s; stream actions PCC 0.99918 unchanged) |
+
+Host tilizing in `from_torch` (no device) is the trap here: 17.6 ms for the 8 sharded cameras (8.1 ms from bf16),
+0.04 ms row-major.

@@ -446,20 +446,18 @@ class TtPi07:
         )
         return out
 
-    def _pixels(self, px):
-        """Images -> patches unfolded on the host ([N, 1024, 608]); the tower then skips its device permutes."""
+    def _pixels(self, px, host=False):
+        """Images -> patches unfolded on the host ([N, 1024, 608]); the tower then skips its device permutes.
+        host=True: a row-major host tensor only (host tilizing is ~18 ms for 8 cameras; tilize it on the device)."""
         pe = self.tower.patch_embed
         px = pe.host_patches(px, self.cfg.patch_size, pe.in_features_padded)
+        kw = {"layout": ttnn.ROW_MAJOR_LAYOUT} if host else {"layout": ttnn.TILE_LAYOUT, "device": self.device}
+        if host:
+            px = px.bfloat16()
         if self.tp == 1:
-            return ttnn.from_torch(px, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
+            return ttnn.from_torch(px, ttnn.bfloat16, **kw)
         px = torch.cat([px, px[:1].expand(self.tp - px.shape[0], -1, -1)])  # pad cameras to one per chip
-        return ttnn.from_torch(
-            px,
-            ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.device,
-            mesh_mapper=ttnn.ShardTensorToMesh(self.device, dim=0),
-        )
+        return ttnn.from_torch(px, ttnn.bfloat16, mesh_mapper=ttnn.ShardTensorToMesh(self.device, dim=0), **kw)
 
     def to_host(self, t):
         """First chip's copy as a float torch tensor (all outputs are replicated)."""
