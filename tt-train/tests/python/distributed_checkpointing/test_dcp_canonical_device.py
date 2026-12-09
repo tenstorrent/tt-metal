@@ -238,3 +238,41 @@ def test_canonical_and_assign_reshard_gathered_fsdp_module(fsdp_mesh):
     after = {name: _as_float(arr) for name, arr in dcp.canonical_parameters(model)}
     for name in updated:
         np.testing.assert_array_equal(after[name], updated[name], err_msg=name)
+
+
+def test_canonical_apis_refuse_undeclared_tp_fused_weight(tp_mesh, tmp_path, expect_error):
+    class _UndeclaredFused(AbstractModuleBase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.kv_linear = ColumnParallelLinear(DIM, DIM * 2, has_bias=False)
+            self.inp = LinearLayer(DIM, DIM)
+
+    model = _UndeclaredFused()
+    params = model.parameters()
+    kv = next(n for n in params if n.endswith("kv_linear/weight"))
+    inp = next(n for n in params if n.endswith("inp/weight"))
+    inp_before = _shards(params[inp])[0].copy()
+
+    with expect_error(dcp.LayoutError, "fused_segments"):
+        list(dcp.canonical_parameters(model))
+    # Selecting only the non-fused parameter succeeds.
+    ((got_name, got_inp),) = dcp.canonical_parameters(model, names=[inp])
+    assert got_name == inp
+    np.testing.assert_array_equal(_as_float(got_inp), inp_before)
+
+    # assign_canonical refuses before writing any parameter.
+    with expect_error(dcp.LayoutError, "fused_segments"):
+        dcp.assign_canonical(
+            model,
+            {
+                inp: np.zeros((1, 1, DIM, DIM), np.float32),
+                kv: np.zeros((1, 1, DIM * 2, DIM), np.float32),
+            },
+        )
+    np.testing.assert_array_equal(_shards(params[inp])[0], inp_before)
+
+    # A checkpoint of the same model is also refused by iter_canonical.
+    ckpt = str(tmp_path / "undeclared")
+    dcp.save(ckpt, model=model)
+    with expect_error(dcp.LayoutError, "fused_segments"):
+        list(dcp.iter_canonical(ckpt))

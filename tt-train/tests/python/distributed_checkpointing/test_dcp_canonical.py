@@ -223,3 +223,68 @@ def test_only_trainable_keeps_trained_parameters_and_every_buffer():
     # A rank with no trainable parameters (e.g. a frozen pipeline stage) still keeps its buffers; the merged plan
     # checks that at least one rank has a trainable parameter.
     assert only_trainable([frozen, buffer]) == [buffer]
+
+
+def test_iter_canonical_refuses_undeclared_tp_fused_weight(tmp_path, expect_error, monkeypatch):
+    kv = arange((1, 1, 64, 32))
+    other = arange((1, 1, 32, 32)) + 1
+    path = _write(
+        tmp_path,
+        {
+            "model/layer/kv_linear/weight": (kv, TP2_ROWS, Identity(), kv.shape),
+            "model/layer/other/weight": (other, TP2_ROWS, Identity(), other.shape),
+        },
+    )
+    opened = []
+    real_open = canonical_module.open_data_file
+    monkeypatch.setattr(canonical_module, "open_data_file", lambda *a: (opened.append(a), real_open(*a))[1])
+    with expect_error(LayoutError, "fused_segments"):
+        list(dcp.iter_canonical(path))
+    assert not opened  # refused before any data file is opened
+
+    # Selecting only the non-fused weight succeeds.
+    ((name, got),) = dcp.iter_canonical(path, names=["layer/other/weight"])
+    assert name == "layer/other/weight"
+    np.testing.assert_array_equal(got, other)
+
+    # A declared fused weight or a non-TP (replicated / FSDP-only) fused weight passes.
+    declared_dir = tmp_path / "declared"
+    declared_dir.mkdir()
+    declared_path = _write(
+        declared_dir,
+        {"model/layer/kv_linear/weight": (kv, TP2_ROWS, fused_segments(2, (32, 32), 2), kv.shape)},
+    )
+    np.testing.assert_array_equal(_read(declared_path, "layer/kv_linear/weight"), kv)
+
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    single_path = _write(
+        single_dir,
+        {"model/layer/kv_linear/weight": (kv, world([R(), R()], (1, 2)), Identity(), kv.shape)},
+    )
+    np.testing.assert_array_equal(_read(single_path, "layer/kv_linear/weight"), kv)
+
+
+def test_live_canonical_apis_refuse_undeclared_tp_fused_weight(expect_error, monkeypatch):
+    """``canonical_parameters`` and ``assign_canonical`` refuse undeclared TP-sharded fused weights before reading or
+    writing any tensor."""
+    info = SimpleNamespace(
+        key="model/layer/kv_linear/weight",
+        role="param",
+        transform=Identity(),
+        tp_split=(1, 1, 2, 1),
+        canonical_shape=(1, 1, 64, 32),
+        global_shape=(1, 1, 64, 32),
+    )
+    live = SimpleNamespace(key=info.key, tensor=None, info=info, fused_name=True)
+    monkeypatch.setattr(canonical_module, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(canonical_module, "collect_model", lambda model: [live])
+    monkeypatch.setattr(
+        canonical_module,
+        "local_coords",
+        lambda: (_ for _ in ()).throw(AssertionError("should fail before reading device coords")),
+    )
+    with expect_error(LayoutError, "fused_segments"):
+        list(dcp.canonical_parameters(object()))
+    with expect_error(LayoutError, "fused_segments"):
+        dcp.assign_canonical(object(), {"layer/kv_linear/weight": np.zeros((1, 1, 64, 32), np.float32)})

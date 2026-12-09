@@ -47,7 +47,9 @@ from ._state_dict import (
     NATIVE,
     NUMPY_CARRIERS,
     LiveTensor,
+    check_canonical_fusion,
     collect_model,
+    is_fused_name,
     local_coords,
     reshard_fsdp_modules,
 )
@@ -142,6 +144,8 @@ def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[
         if missing:
             raise MissingKeyError(f"the model has no parameters named {sorted(missing)}")
         params = [live for live in params if live.key[len(MODEL_PREFIX) :] in wanted]
+    for live in params:
+        check_canonical_fusion(live.key, live.info.transform, live.info.tp_split, fused_name=live.fused_name)
     local = set(local_coords())
     for live in params:
         yield live.key[len(MODEL_PREFIX) :], to_canonical(
@@ -188,6 +192,7 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
     for name, array in arrays.items():
         lt = live[name]
         info = lt.info
+        check_canonical_fusion(lt.key, info.transform, info.tp_split, fused_name=lt.fused_name)
         dtype = lt.tensor.dtype()
         if dtype not in _ASSIGN_DTYPES:
             supported = ", ".join(sorted(str(d) for d in _ASSIGN_DTYPES))
@@ -269,6 +274,11 @@ def iter_canonical(
         if missing := sorted(wanted - {key[len(prefix) :] for key in keys}):
             raise MissingKeyError(f"the checkpoint has no {prefix!r} entries named {missing}")
         keys = [key for key in keys if key[len(prefix) :] in wanted]
+    for key in keys:
+        entry = index.entries[key]
+        check_canonical_fusion(
+            key, entry.transform, entry.tp_split, fused_name=entry.role != "buffer" and is_fused_name(key)
+        )
     files: dict[int, tuple[int, int, str]] = {}
     try:
         for key in keys:
