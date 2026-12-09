@@ -440,7 +440,7 @@ class Qwen4MTPForCausalLM:
         """
         if self.prefix is None or mm_items:
             return 0
-        return min(int(num_computed_tokens), self.prefix.confirm(token_ids))
+        return self.prefix.confirm(token_ids, int(num_computed_tokens))
 
     def _occupied_lanes(self):
         """Lanes with pages mapped (a live request or a prefill under way): what the admission gate counts as taken (read from the pool, so a concurrent bind is never invisible)."""

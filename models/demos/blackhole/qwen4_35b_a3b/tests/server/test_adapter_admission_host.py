@@ -344,10 +344,70 @@ def test_image_rows_are_gated_too_and_reserve_their_hold(monkeypatch):
     idle(a, pg)
 
 
-# ------------------------------------------------------------------------------------------------------------------------ a plugin-like replay
+# ------------------------------------------------------------------------------------------------------------------------ audit B-3 / A-1 / A-11, a plugin-like replay
+SEEDS = 60  # A-9: 8 seeds sat below the first counterexample of the audit
+
+
+def test_a_pinned_hit_is_served_whatever_start_pos_the_scheduler_gives_vllm_stage_a_starts_at_zero(monkeypatch):
+    a, model, drv, pg = gated(monkeypatch, pages=reserved_pages(8) + 50)
+    base = prompt(1, 1000)
+    go(a, "donor", base, 0)
+    a.release_request(0)
+    p = base + prompt(2, 300)
+    adm = a.admit_request("r1", p, 64, ())
+    assert adm.verdict == ADMIT and adm.hit_tokens == 768
+    drv.events.clear()
+    res = call(a, [p], starts=[0], slots=[1], request_ids=["r1"])  # the scheduler's own count is 0
+    assert first(res) == [cold_first(p)] and drv.events[0][2] == 768 and a.prefix.S["phantom"] == 0
+    assert mapped(a, 1) == pages_needed(len(p) + 64 + 2) and not a.gate.holds
+    a.release_request(1)
+    idle(a, pg)
+
+
+def test_confirm_answers_the_record_at_or_below_the_schedulers_count_not_the_count(monkeypatch):
+    """A-1: vLLM's own block hit is 448, records are at 256 and 512: the model will serve 256, so it says 256 (it said 448 and `phantom` counted 192)."""
+    a, model, drv, pg = make(arena=8)
+    p = prompt(1, 700)
+    call(a, [p], slots=[0])
+    a.release_request(0)
+    assert (
+        a.confirm_prefix_cache_hit(p, (), 704) == 512
+        and a.confirm_prefix_cache_hit(p, (), 448) == 256
+        and a.confirm_prefix_cache_hit(p, (), 255) == 0
+    )
+    call(a, [p], starts=[a.confirm_prefix_cache_hit(p, (), 448)], slots=[1])
+    assert a.prefix.S["phantom"] == 0
+
+
+def test_a_held_chain_is_not_evicted_for_an_earlier_row_of_the_same_call(monkeypatch):
+    """A-11: two rows in one call, the cold row first (both start at 0): its reservation evicts the oldest evictable chain.  The held row's chain is older than another cached one: only its hold (pin) keeps it alive until its own ``begin``."""
+    a, model, drv, pg = gated(monkeypatch, pages=reserved_pages(8) + 20)
+    for lane in range(
+        4, 8
+    ):  # pair 1 has no idle lane (one page each: the gate counts a lane taken when the pool maps anything): everything goes to pair 0
+        pg.reserve(lane, 1)
+    x, y, z = prompt(1, 1000), prompt(2, 1000), prompt(3, 1000)
+    for rid, p in (("x", x), ("y", y)):  # X cached first (older), then Y
+        go(a, rid, p, 0)
+        a.release_request(0)
+    ah = a.admit_request("h", x + prompt(4, 30), 64, ())  # pins X (768 tokens, 6 pages), promises 3 fresh pages
+    ac = a.admit_request("c", z, 64, ())  # cold, 9 pages: needs 4 of Y's pages on top of the free ones
+    assert ah.verdict == ac.verdict == ADMIT and ah.pair == ac.pair == 0 and ah.hit_tokens == 768
+    ph = x + prompt(4, 30)
+    drv.events.clear()
+    res = call(a, [z, ph], starts=[0, 0], slots=[0, 1], request_ids=["c", "h"])
+    assert first(res) == [cold_first(z), cold_first(ph)]
+    assert [e[2] for e in drv.events] == [0, 768], "the held row lost its chain to the cold row before it began"
+    for s in (0, 1):
+        a.release_request(s)
+    for lane in range(4, 8):
+        pg.release(lane)
+    idle(a, pg)
+
+
 def test_seeded_plugin_replay_every_admitted_request_runs_with_its_told_hit_and_the_books_balance(monkeypatch):
     done = waits = hits = 0
-    for seed in range(8):
+    for seed in range(SEEDS):
         rng = random.Random(seed)
         data = rng.choice([30, 50, 80])
         a, model, drv, pg = gated(monkeypatch, pages=reserved_pages(8) + data, arena=rng.choice([4, 16]))
@@ -375,8 +435,10 @@ def test_seeded_plugin_replay_every_admitted_request_runs_with_its_told_hit_and_
                 p, told = ready.pop(rid)
                 slot = rng.choice([s for s in range(8) if s not in live])
                 drv.events.clear()
-                res = call(a, [p], starts=[told], slots=[slot], request_ids=[rid])
-                assert first(res) == [cold_first(p)] and drv.events[0][2] == told, "the told hit is not the served hit"
+                res = call(
+                    a, [p], starts=[rng.choice([told, 0])], slots=[slot], request_ids=[rid]
+                )  # B-3: stage A starts every request at 0
+                assert first(res) == [cold_first(p)] and drv.events[0][2] >= told, "the told hit is not the served hit"
                 live[slot] = rid
                 done += 1
                 hits += told > 0

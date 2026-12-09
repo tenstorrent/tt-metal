@@ -51,11 +51,16 @@ class PrefixIndex:
         self.page_node: dict[int, Node] = {}
         self.heap: list = []  # (last_use, seq, key) of leaf nodes; lazily validated at pop
         self.tick = self.seq = 0
-        self.n_unref = 0  # held pages no lane maps: evictable once the lanes under them (a race can leave a referenced child under an unreferenced parent) are done
-        self.evicted = self.inserted = 0
+        self.n_unref = 0  # held pages no lane maps (a superset of what eviction can free: a node under a referenced child is stuck until that child's lane is done)
+        self.evicted = self.inserted = self.adopted = 0
+        self.ver, self._free_ver, self._free = (
+            0,
+            -1,
+            set(),
+        )  # ``ver``: bumped by every change of structure or references; ``_free`` = evictable_keys(), valid for ``_free_ver``
         pool.reclaim, pool.evictable, pool.on_ref, pool.on_unref = (
             self.evict,
-            lambda: self.n_unref,
+            lambda: len(self.evictable_keys()),
             self._on_ref,
             self._on_unref,
         )
@@ -81,9 +86,30 @@ class PrefixIndex:
                 if n.children == 0 and self.pool.lane_refs[n.page] == 0:
                     self._push(n)  # the old heap entry is stale now
 
+    def evictable_keys(self) -> set:
+        """B-2: the nodes eviction can really free = unreferenced AND with no referenced descendant (it frees leaves, so a node under a referenced child is stuck until that child's lane is done).  Exact; recomputed after
+        any change (``ver``), so the admission gate's promise ``free + evictable`` is a number the pool can keep.  A node's ancestors are mapped by every lane that maps it (a hit maps the whole chain, a commit
+        indexes a lane's own pages under parents on pages the lane maps, or moves the parent onto them: ``insert``), so a tail only gets stuck under a parent another lane still maps, never under a free one.
+        """
+        with self.pool.lock:
+            if self._free_ver != self.ver:
+                refs, stuck = self.pool.lane_refs, set()
+                for n in self.nodes.values():
+                    if refs[n.page] > 0:
+                        k = n.parent
+                        while k is not None and k not in stuck:
+                            a = self.nodes[k]
+                            if refs[a.page] > 0:
+                                break  # its own walk (it is a node too) covers the ancestors above
+                            stuck.add(k)
+                            k = a.parent
+                self._free = {k for k, n in self.nodes.items() if refs[n.page] == 0 and k not in stuck}
+                self._free_ver = self.ver
+            return self._free
+
     @property
     def evictable(self) -> int:
-        return self.n_unref
+        return len(self.evictable_keys())
 
     def __len__(self) -> int:
         return len(self.nodes)
@@ -98,9 +124,15 @@ class PrefixIndex:
         new = []
         with self.pool.lock:
             self.tick += 1
+            self.ver += 1
             for j in range(lo, hi):
                 k = keys[j]
                 if k in self.nodes:
+                    node = self.nodes[k]
+                    if node.page != pages[j] and self.pool.lane_refs[node.page] == 0:
+                        self._adopt(
+                            node, pages[j]
+                        )  # B-2: nobody maps the node's page, the lane maps its own copy: the node moves to the lane's page
                     continue
                 parent = keys[j - 1] if j else None
                 if parent is not None and parent not in self.nodes:
@@ -115,6 +147,19 @@ class PrefixIndex:
                 new.append(n)
             self.inserted += len(new)
         return new
+
+    def _adopt(self, node: Node, page: int) -> None:
+        """The lane that computed ``node``'s prefix again maps ``page``; the node's old page is mapped by no lane (a twin that finished first, or a chain that was truncated and is being rebuilt): the node takes the lane's page
+        and the old one goes back to the free list.  Content is the same by hit == cold; what changes is that every parent of a tail the lane commits is on a page the lane maps.
+        """
+        old = node.page
+        del self.page_node[old]
+        self.n_unref -= 1  # the old page was an unreferenced held page; the new one is mapped by the lane
+        self.pool.drop(old)
+        self.pool.hold(page)
+        node.page = int(page)
+        self.page_node[node.page] = node
+        self.adopted += 1
 
     def evict(self, k: int) -> int:
         """Free up to ``k`` pages: unreferenced leaves, least recently used first (a freed leaf may expose its parent).  Returns how many pages went back to the pool."""
@@ -132,6 +177,7 @@ class PrefixIndex:
         del self.nodes[n.key], self.page_node[n.page]
         self.n_unref -= 1
         self.evicted += 1
+        self.ver += 1
         if n.parent is not None:
             p = self.nodes[n.parent]
             p.children -= 1
@@ -168,12 +214,14 @@ class PrefixIndex:
 
     def _on_ref(self, page: int) -> None:
         self.n_unref -= 1  # a held page that no lane mapped is mapped now
+        self.ver += 1
 
     def _on_unref(self, page: int) -> None:
         n = self.page_node.get(page)
         if n is None:
             raise RuntimeError(f"page {page} is held but has no node")
         self.n_unref += 1
+        self.ver += 1
         self.tick += 1
         n.last_use = (
             self.tick
@@ -198,4 +246,14 @@ class PrefixIndex:
         assert self.n_unref == sum(
             1 for n in self.nodes.values() if pool.lane_refs[n.page] == 0
         ), "unreferenced counter"
+        busy = (
+            set()
+        )  # a node is free iff neither it nor any descendant is referenced: from scratch, every referenced node marks itself and all its ancestors
+        for n in self.nodes.values():
+            if pool.lane_refs[n.page] > 0:
+                k = n.key
+                while k is not None and k not in busy:
+                    busy.add(k)
+                    k = self.nodes[k].parent
+        assert self.evictable_keys() == set(self.nodes) - busy, "evictable set"
         pool.check()

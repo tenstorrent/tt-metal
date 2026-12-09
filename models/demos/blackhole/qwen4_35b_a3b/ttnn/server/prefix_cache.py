@@ -125,15 +125,16 @@ class PrefixCache:
             j -= 1
         return Hit(pair, j * PAGE, m[:j], (pair, m[j - 1].key) if j else None, len(m))
 
-    def confirm(self, tokens) -> int:
-        """The scheduler-side prediction (``confirm_prefix_cache_hit``): the best resume over the pairs.  Pure: no pin, no LRU touch, no counter."""
+    def confirm(self, tokens, cap=None) -> int:
+        """The scheduler-side prediction (``confirm_prefix_cache_hit``): the best resume over the pairs, at most ``cap`` (vLLM's own hit count) deep and floored to a record, i.e. what ``begin(start_pos=cap)`` would serve (A-1).
+        Pure: no pin, no LRU touch, no counter."""
         keys, n = page_keys(tokens, self.salt), len(tokens)
-        return max(self._lookup(p, keys, n, None).resume for p in range(len(self.idx)))
+        return max(self._lookup(p, keys, n, cap).resume for p in range(len(self.idx)))
 
     def route_info(self, tokens, cap, reserve_tokens: int, promised=None) -> list:
         """Per DP pair ``(resume, fits)`` for the router (``server/routing.py``): the resume ``begin`` would serve there (capped at ``cap``, the scheduler's ``start_pos``) and whether a reservation of ``reserve_tokens`` would
-        succeed (free pages + evictable ones, the hit chain's own unreferenced pages not counted as evictable: ``reserve_shared`` references them first, minus ``promised[p]`` pages already promised to admission holds of the pair).  Pure: no pin, no LRU touch, no counter.  ``evictable`` is an upper
-        bound (class docstring of the pool), so ``fits`` can be optimistic: ``begin`` then raises ``PoolFull`` like before.
+        succeed (free pages + evictable ones, the hit chain's own unreferenced pages not counted as evictable: ``reserve_shared`` references them first, minus ``promised[p]`` pages already promised to admission holds of the pair).  Pure: no pin, no LRU touch, no counter.  ``evictable`` is exact
+        (``PrefixIndex.evictable_keys``: unreferenced with no referenced descendant), so a reservation that ``fits`` here binds unless another request takes the pages first (the gate's ``promised``).
         """
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.paged_kv import EXTRA
 
@@ -142,9 +143,12 @@ class PrefixCache:
         with self.kv._lock:
             for p, pool in enumerate(self.kv.pools):
                 hit = self._lookup(p, keys, n, cap)
-                unref = sum(1 for nd in hit.nodes if pool.lane_refs[nd.page] == 0)
                 with pool.lock:
-                    avail = len(pool.free) + max(0, pool.evictable() - unref) - (0 if promised is None else promised[p])
+                    free_keys = self.idx[p].evictable_keys()
+                    unref = sum(
+                        1 for nd in hit.nodes if nd.key in free_keys
+                    )  # the chain's own pages leave the evictable set when this request maps them
+                    avail = len(pool.free) + max(0, len(free_keys) - unref) - (0 if promised is None else promised[p])
                 out.append((hit.resume, total - len(hit.nodes) <= avail))
         return out
 
@@ -172,11 +176,14 @@ class PrefixCache:
     def begin(
         self, lane: int, tokens, start_pos: int, reserve_tokens: int, req: str = "?", pin: Pin | None = None
     ) -> Handle:
-        """Open a prefill on ``lane``: serve ``min(start_pos, own lookup)``, map the cached pages + fresh pages for ``reserve_tokens`` (``PoolFull`` = nothing changed), pin the record.  The lane must be unmapped."""
+        """Open a prefill on ``lane``: serve ``min(start_pos, own lookup)``, map the cached pages + fresh pages for ``reserve_tokens`` (``PoolFull`` = nothing changed), pin the record.  The lane must be unmapped.
+        ``pin`` (an admission hold's chain, B-3): the hold promised pages for a request that maps the pinned chain, so the request serves at least what it pinned whatever the scheduler's ``start_pos`` (vLLM stage A:
+        always 0): the pinned pages and record cannot have been evicted, and the model skipping more than the scheduler counted costs nothing (no phantom).
+        """
         pair, user = self.kv.where(lane)
         n, keys = len(tokens), page_keys(tokens, self.salt)
         with self.kv._lock:  # PagedKV's lock first, the pool's second: the order every PagedKV method takes
-            hit = self._lookup(pair, keys, n, start_pos)
+            hit = self._lookup(pair, keys, n, start_pos if pin is None else max(int(start_pos), pin.resume))
             led = self._ledger(pair, keys, n, hit)
             self.kv.reserve_shared(lane, [nd.page for nd in hit.nodes], reserve_tokens)
             # the lane owns its references now: the hold's pin is given back (a refused reservation keeps it: the caller releases the hold)

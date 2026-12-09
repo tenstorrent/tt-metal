@@ -69,13 +69,15 @@ class Rig:
         self.kv.release(lane)
         return h
 
-    def bind(self, rid):
-        """The adapter's bind: take the hold, an idle lane of its pair, ``begin(pin=)`` with the hit the gate told, the cold plan's chunks from ``h.start``, commit."""
+    def bind(self, rid, start_pos=None):
+        """The adapter's bind: take the hold, an idle lane of its pair, ``begin(pin=)`` with the scheduler's ``start_pos`` (default: the hit the gate told; vLLM stage A: 0), the cold plan's chunks from ``h.start``, commit."""
         a, t = self.adm.pop(rid)
         hold = self.gate.take(rid)
         lane = next(l for l in range(2 * hold.pair, 2 * hold.pair + 2) if l not in self.bound)
         keys = page_keys(t, SALT)
-        h = self.cache.begin(lane, t, a.hit_tokens, hold.tokens, req=rid, pin=hold.pin)
+        h = self.cache.begin(
+            lane, t, a.hit_tokens if start_pos is None else start_pos, hold.tokens, req=rid, pin=hold.pin
+        )
         self.bound[
             lane
         ] = rid  # the lane has its own pages now: the hold is over (the adapter's ``finally`` after ``_begin_rows``)
@@ -462,6 +464,60 @@ def test_max_tokens_none_and_oversized_max_tokens_reserve_the_room_left():
     assert r.gate.holds["a"].tokens == r.gate.holds["b"].tokens == CONTEXT and a.verdict == b.verdict == ADMIT
 
 
+# ---------------------------------------------------------------------------------------------------------------------- audit B-2 / B-3
+def test_the_hold_serves_its_pinned_chain_when_the_scheduler_starts_the_request_at_zero():
+    """B-3: the hold promised ``need - pinned chain`` pages; vLLM stage A starts every request at 0.  The pinned chain is served anyway (and the books balance)."""
+    r = Rig(data_pages=72, arena=8)
+    r.bound[2], r.bound[3] = "x", "y"  # pair 1 is busy: everything goes to pair 0
+    r.cached(P(1))  # 32 pages stay cached, 40 free
+    D2 = toks((1, 32), (2, 32), tail=50)
+    a = r.ask("d2", D2)
+    hold = r.gate.holds["d2"]
+    assert (
+        a.verdict == ADMIT
+        and a.hit_tokens == 4096
+        and hold.pages == pages_needed(len(D2) + 64 + pk.EXTRA) - 32
+        and hold.pages > 32
+    )
+    h, lane = r.bind("d2", 0)  # no PoolFull: it needs exactly what it was promised
+    assert h.start == 4096 and r.cache.S["phantom"] == 0 and h.ledger["hit"] == 4096
+    r.audit()
+    r.finish(lane)
+    r.audit()
+
+
+def test_overlapping_cold_twins_leave_the_gate_no_pages_it_cannot_get():
+    """B-2: two cold prefills of one prefix at once, the longer one commits under the shorter one's pages; when the short one is done its 32 pages are unreferenced but stuck under the long one's tail.  The gate must not
+    count them: a request that needs them WAITs and is admitted (and binds) when the long one is done."""
+    r = Rig(data_pages=118, arena=8)
+    r.bound[2], r.bound[3] = "x", "y"
+    short, long_ = P(1, tail=50), toks((1, 32), (2, 32), tail=50)
+    hs = []
+    for lane, t in ((0, short), (1, long_)):
+        keys = page_keys(t, SALT)
+        hs.append((lane, keys, r.cache.begin(lane, t, 0, len(t) + 64, req=f"t{lane}")))
+        r.bound[lane] = f"t{lane}"
+    for lane, keys, h in hs:
+        for end in range(4096, len(P(1)) if lane == 0 else len(long_), 4096):
+            r.store.cur[lane] = (keys, end)
+            r.cache.on_chunk(h, end, lane)
+        r.cache.commit(h)
+    r.finish(0)  # the short twin is done: the shared prefix is unreferenced but the long twin's tail hangs under it
+    pool, idx = r.kv.pools[0], r.cache.idx[0]
+    assert idx.n_unref == 32 and idx.evictable == 0 and pool.evictable() == 0
+    E = toks((7, 32), tail=50)  # 33 pages: free (21) + the 32 "unreferenced" ones would cover it, free alone does not
+    assert len(pool.free) < 33
+    r.gate.begin_pass()
+    a = r.ask("e", E)
+    assert a.verdict == WAIT
+    r.audit()
+    r.finish(1)  # the long twin is done: everything is evictable
+    r.gate.begin_pass()
+    assert r.ask("e", E).verdict == ADMIT
+    h, lane = r.bind("e", 0)  # binds (evicts what it needs)
+    r.audit()
+
+
 # ---------------------------------------------------------------------------------------------------------------------- the point of it
 def request_for(rng, data_pages):
     """(tokens, max_tokens) of a random request that can fit a pair's pool at all."""
@@ -473,10 +529,13 @@ def request_for(rng, data_pages):
     return t, (mt if pages_needed(len(t) + mt + pk.EXTRA) <= data_pages else 1)
 
 
+SEEDS = 400  # A-9: the first counterexample of the audit was seed 24 (27 s on a loaded box)
+
+
 def test_seeded_replay_every_admitted_request_binds_with_the_hit_it_was_told_and_never_meets_poolfull():
     admitted = waited = hits = evicted = 0
     why = collections.Counter()
-    for seed in range(24):
+    for seed in range(SEEDS):
         rng = random.Random(seed)
         data = rng.choice([40, 70, 80, 100])
         r = Rig(data_pages=data, arena=rng.choice([2, 4, 8]))
@@ -500,8 +559,13 @@ def test_seeded_replay_every_admitted_request_binds_with_the_hit_it_was_told_and
             elif op == "bind" and ready:
                 rid = ready.pop(rng.randrange(len(ready)))
                 told = r.adm[rid][0].hit_tokens
-                h, lane = r.bind(rid)  # a PoolFull here is the failure the gate exists to prevent
-                assert h.start == told, "the hit the scheduler was told is not the hit the prefill served"
+                sp = rng.choice(
+                    [None, 0, told // 2 // PAGE * PAGE]
+                )  # B-3: the scheduler's own start (vLLM stage A: always 0; stage B: whatever its hash hit gives, never above told)
+                h, lane = r.bind(rid, sp)  # a PoolFull here is the failure the gate exists to prevent
+                assert (
+                    h.start >= told
+                ), "the hold's pinned chain was not served: the hit the scheduler was told is not the hit the prefill served"
                 hits += told > 0
             elif op == "finish" and r.bound:
                 r.finish(rng.choice(sorted(r.bound)))

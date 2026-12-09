@@ -357,6 +357,89 @@ def test_insert_keeps_the_existing_node_and_a_raced_longer_chain_hangs_under_it(
     s.audit()
 
 
+def test_a_node_moves_to_the_lane_that_recomputed_its_page_when_nobody_maps_the_old_one():
+    """B-2: a truncated chain that is rebuilt (or a twin that finished first): the lane's tail hangs under pages the LANE maps, the old pages go back to the pool."""
+    s = Sim()
+    full = prompt([1, 2, 3, 4])
+    s.start(0, full)
+    s.finish(0)
+    s.release(0)  # cached, unreferenced
+    assert s.idx.evict(1) == 1 and len(s.idx) == 3  # the leaf is gone: the chain is truncated at 3 pages
+    old = [n.page for n in s.idx.match(page_keys(full, SALT))]
+    s.pool.reserve(1, len(full))  # a lane that computed the whole prompt itself (the resume was below the chain's end)
+    keys = page_keys(full, SALT)
+    pages = s.pool.table[1, :4].tolist()
+    for j, p in enumerate(pages):
+        s.content[p] = keys[j]
+    s.lane[1] = dict(keys=keys, hit=0, done=False)
+    free0 = len(s.pool.free)
+    new = s.idx.insert(keys, pages, 0, 4)
+    assert [n.key for n in new] == keys[3:] and [
+        s.idx.nodes[k].page for k in keys
+    ] == pages  # the whole chain is on the lane's pages
+    assert s.idx.adopted == 3 and all(p in s.pool.free for p in old) and len(s.pool.free) == free0 + 3
+    assert s.idx.nodes[keys[3]].parent == keys[2] and s.idx.nodes[keys[2]].children == 1
+    s.audit()
+    assert s.idx.evictable == 0  # the lane maps all of it
+    s.release(1)
+    assert s.idx.evictable == 4 and s.idx.evict(10) == 4
+    s.audit()
+
+
+def test_a_page_another_lane_still_maps_is_not_taken_and_the_tail_under_it_is_stuck_until_that_lane_is_done():
+    """B-2: two cold twins, the second one longer.  Its tail hangs under the first one's page; when the first lane is done its pages are unreferenced but NOT evictable (a referenced child sits under them): ``evictable`` says so."""
+    s = Sim()
+    short, long_ = prompt([1, 2]), prompt([1, 2, 3, 4])
+    s.start(0, long_)
+    s.start(1, short)  # both cold at once
+    s.finish(1)
+    new = s.finish(0)
+    assert (
+        s.idx.adopted == 0 and [n.key for n in new] == page_keys(long_, SALT)[2:]
+    )  # lane 1's pages are mapped: no adoption, the tail hangs under them
+    assert s.idx.evictable == 0
+    s.release(1)
+    assert (
+        s.idx.n_unref == 2 and s.idx.evictable == 0 and s.pool.evictable() == 0
+    )  # unreferenced, but stuck under lane 0's child
+    s.audit()
+    assert s.idx.evict(10) == 0
+    s.release(0)
+    assert s.idx.evictable == 4 and s.pool.evictable() == 4
+    s.audit()
+
+
+def test_the_evictable_count_is_exactly_what_eviction_frees_under_a_seeded_replay():
+    import random
+
+    for seed in range(40):
+        rng = random.Random(seed)
+        s = Sim(n_pages=RES + 30, lanes=4, max_pages=8)
+        for _ in range(150):
+            lane = rng.randrange(4)
+            op = rng.choice(["start", "finish", "release", "evict"])
+            if op == "start" and lane not in s.lane:
+                try:
+                    s.start(
+                        lane,
+                        prompt([rng.choice([1, 2]), rng.choice([3, 4]), rng.choice([5, 6, 7])][: rng.randint(1, 3)]),
+                        extra=rng.choice([0, 130]),
+                    )
+                except PoolFull:
+                    pass
+            elif op == "finish" and lane in s.lane and not s.lane[lane]["done"]:
+                s.finish(lane)
+            elif op == "release" and lane in s.lane:
+                s.release(lane)
+            elif op == "evict":
+                want = s.idx.evictable
+                before = len(s.idx)
+                assert (
+                    s.idx.evict(10**6) == want and len(s.idx) == before - want
+                )  # exact: evict everything that can go, the count said how many
+            s.audit()
+
+
 def test_insert_validates_its_arguments_and_the_parent_chain(expect_error):
     s = Sim()
     s.start(0, prompt([1, 2, 3]))
