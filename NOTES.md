@@ -66,3 +66,26 @@ RULE addendum /home/smarton/fasth3/private/flash/RULE-port-add-1574.txt; write t
 root (sed copies of t1560's), check modes + killscan + device-lint, tp-commit; ttp note job count; box health; if paused
 hand off waiting (retry_when fasth3-box-health blx04; next_step bash tt-project/t1574/go1574.sh from a worker run, then
 wait on tt-project/t1574/chain1574.done).
+
+## Drivers ready (2026-12-08 23:05 EST, after compaction 6; nothing submitted yet)
+- RULE addendum written before any clip: /home/smarton/fasth3/private/flash/RULE-port-add-1574.txt (+ .sha256).
+  Gain line: mean of 3 timed calls under OFF by >= 0.30 s (text) / 0.10 s (first keyframe) and more than OFF's own
+  max - min. DENSE2 = flag 0 + rungs 74752 / 76288. Prediction: 2c = 2b and 2f = 2e byte for byte.
+- Project root tt-project/t1574/ (tp-commit bbefa6df9f7a): blx04-submit.sh, run1574.sh (check mode ok for every arm),
+  mktree1574.sh (trees of 14036f3c9c2f, 874dfa315fee, 6e2c4d83a5d3 made under /home/smarton/fasth3/data/t1526),
+  chain1574.sh <B> <H1> <H2>, first1574.py (FIRST note after arm ld), bytes1574.py (BYTES-1574.txt), go1574.sh.
+- Changed from the design above: a 5 s clip after a 10 s one in a process is refused by the vocoder (chain1526b.sh),
+  so the 5 s unchanged cells run in jobs of their own; and b, h1, h2 run the same plan (same process history).
+  Arms in order: b flashon-b1574 (B: TX, KF, e-s44), ld flashld-t1574 (B: TX, KF), h1 flashon-h1574t (H1: TX, KF,
+  e-s44), h2 flashon-h1574k (H2: TX, KF, e-s44), b5 flashon-b1574s, h15 flashon-h11574s, h25 flashon-h21574s
+  (5 s text + 5 s first keyframe, seed 44), s flashld-s1574 (B: TX, KF at 74752 / 76288).
+  8 jobs expected, about 31 box-minutes; chain cap 12 jobs of at most 600 s.
+- device-lint on the b job: lint passes, then rc 75 "FastH3's blx04 resource is paused".
+
+## Exact next step
+`tt-project/harness/bin/fasth3-box-health blx04` passes -> from a worker run: `bash tt-project/t1574/go1574.sh`
+(rebases the land branch if ltx-rt moved, tree copies, starts chain1574 detached). Then wait on
+`test -e tt-project/t1574/chain1574.done`; read /home/smarton/fasth3/data/t1526/RESULT-1574.txt, BYTES-1574.txt and
+out/<label>/*.json; timing table (fasth3_ab.py), picture rows (t1526/qual1526.sh, verdict1526.py as models),
+VBench via fasth3-score, verdict by the RULE, landing per cell (ttp checks --target origin/ltx-rt, ponytail review,
+ttp push), landed notes, fasth3-gap-row, notes to sulphur, ttp obligation receipt o569.
