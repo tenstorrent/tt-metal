@@ -128,3 +128,49 @@ noise-check.txt, pairs1577.log and one pair per seed; then write the answer: 'no
 likely lever, the named fix and its test, what is not known; result.json with message, cells and no_push.
 Follow-up to name: replay single authors' blocks in float32 on the device's own block input (existing dumps) on a
 yyz2 CPU host, to split the device's own error per block and op from what the model amplifies.
+
+## Run 6021, 01:05 EST: where the growth starts is where Flash's low-rank blocks end
+
+- cpu1577 ended rc 0 at 01:03 EST (forward00.pt on disk; the run stepped aside before forward 2). post1577 started
+  its compare (cmp1577.py) at 01:03 EST; local1577 waits on the lock behind it.
+- Flash's config (/home/smarton/fasth3/data/flash/fl2va_bf16/config.json, `lowrank_ranks`, 102 entries; `dropped_blocks`
+  [6, 21, 22]): the low-rank linears sit in the authors' blocks 1, 2, 4, 7-18, 20 and 23 (to_q, to_k, to_v, to_out and
+  the two feed-forward linears, ranks 70-3137 of 5376; block 2 has no low-rank ff.net.2) and in block 49 (ff.net.2 only,
+  rank 2932). Blocks 0, 3, 5, 19 and 24-48 are full rank.
+  So the device error is flat (2-3 %) up to device block 20 = the authors' block 23, the LAST low-rank block, and grows
+  from device block 21 = the authors' block 24, the FIRST of 25 full-rank blocks in a row. Block 0 (0.58 -> 2.14 %) is
+  full rank too. To check in blocks-table.md: steps up at device blocks 3, 5 and 18 (the authors' full-rank 3, 5, 19),
+  and what device blocks 39-46 and the final v / va rows read (velocity about 11 % in task 1517, stream 39 % at block 38).
+- Reading (not proven; the dumps cannot split it): a full-rank block reads every direction of the stream, so it both
+  passes on more of its own kernel rounding and amplifies the error it is given; a low-rank block does neither much.
+  The authors' own bf16 run meets the same 25 blocks and ends 4.13 % off (task 1517), so the model amplifies there too.
+- Device code at 632e733c6260 (read in tt-project/worktrees/t1560-land, by a read-only subagent; lines 262-264 and
+  336-341 of attention_minimax_h3.py read by me), models/tt_dit/...:
+  - attention kernel: `sdpa_compute_kernel_config` HiFi2, approx off, `fp32_dest_acc_en=False`, hard-coded
+    (models/transformers/minimax_h3/attention_minimax_h3.py:336-341); `MINIMAX_H3_SDPA_MM_FIDELITY` is honoured only
+    by the ring joint SDPA path, "the exp ring path does not pass it" (same file :262-264).
+  - norm1 / norm2: fused RMS norm at HiFi4 with fp32 accumulation, eps 1e-5 (layers/normalization.py:205-211;
+    transformer_block_minimax_h3.py:80); (1 + scale) x weight is a bf16 table (transformer_block_minimax_h3.py:357-361).
+  - gated residual adds write bf16 (attention_minimax_h3.py:944-956; transformer_block_minimax_h3.py:545-578); gate and
+    shift tables bf16 (transformer_minimax_h3.py:908-919).
+  - Flash build: each low-rank pair is multiplied out in fp32 and rounded to one dense bf16 weight
+    (pipelines/minimax_h3/pipeline_minimax_h3_flash.py:129-139); the authors run two matmuls
+    (hyperflow_h3_flash/transformer.py:48-58 of their src); dropped blocks removed and renumbered (flash:142-151).
+  - Nothing in the device code is chosen by block index (transformer_minimax_h3.py:415-443, 855-873).
+  (The subagent's lines other than the two ranges I read are not re-checked.)
+- Authors' block: nn.RMSNorm, x (1 + scale) + shift, attention, residual + gate x attention, the same for the
+  feed-forward (diffusers transformer_minimax_h3.py:336-374, /home/smarton/fasth3/data/t1124/venv-ref).
+
+Draft of the answer (fill from blocks-table.md and local-table.md):
+1. No single block or op. Curve as above; growth starts at the first full-rank block after Flash's low-rank range.
+2. Likely lever: the precision of what the 25 full-rank late blocks compute and carry. Candidates in order (set by
+   local-table.md: which half adds more in blocks 24-38, and the norm kernels' own part): the attention kernel
+   (HiFi2, no fp32 accumulation, no switch on the exp ring path), the bf16 stream between ops (gated residual adds),
+   the bf16 AdaLN scale table. Task 1517's HiFi4 arm covered the linears' matmul configs, not this kernel.
+3. Named fix: (to decide after local-table.md) e.g. the attention kernel at HiFi4 with fp32 accumulation in the
+   full-rank blocks, behind a switch. Test that fails without it: the per-block parity read of this task as a test
+   (device hidden stream against the float32 dump at device blocks 20, 30, 38 and the forward-0 velocity; today 3.1,
+   20.7, 39.2 % and about 11 %), pass line from the authors' own bf16 run (4.13 % at the velocity).
+4. Cost in seconds per clip: not known (no record of this kernel at HiFi4 on this request).
+5. Not known: one seed, one request; own error against amplification per block needs the replay (follow-up, on a
+   yyz2 CPU host): the authors' single blocks in float32 on the device's own block input from the existing dumps.
