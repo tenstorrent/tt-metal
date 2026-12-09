@@ -94,3 +94,23 @@ def test_first_feed_carries_the_paged_index_inputs():
     for k in ref:  # the reference tables are untouched
         assert torch.equal(d[k][0], ref[k][0]), k
     assert d["valid_rows"][0].flatten()[:4].tolist() == [1, 1, 175, 175]
+
+
+def test_round_start_refreshes_the_index_table_after_the_block_table_and_only_with_the_flag():
+    """``MtpV2Model._paged_round_start`` (outside any trace): freeze + refresh the block table, then the index table; nothing extra without the flag."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import MtpV2Model
+
+    log = []
+    pg = SimpleNamespace(
+        freeze=lambda: log.append("pg.freeze"),
+        table=SimpleNamespace(refresh=lambda: log.append("pg.table.refresh")),
+        snapshot=lambda: 0,
+    )
+    m = object.__new__(MtpV2Model)
+    m.paged, m.pidx = pg, None
+    m._paged_round_start(None)
+    assert log == ["pg.freeze", "pg.table.refresh"]
+    log.clear()
+    m.pidx = SimpleNamespace(freeze=lambda: log.append("pidx.freeze"), refresh=lambda: log.append("pidx.refresh"))
+    m._paged_round_start(None)
+    assert log == ["pg.freeze", "pg.table.refresh", "pidx.freeze", "pidx.refresh"]

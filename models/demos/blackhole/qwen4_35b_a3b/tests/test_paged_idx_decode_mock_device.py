@@ -11,11 +11,13 @@ steps through op validation (no kernel EXECUTES on a mock device: values are the
 Run through the built tree's runtime (stock-op JIT): ``$CLAUDE_JOB_DIR/tmp/runwire_mock.sh tests/test_paged_idx_decode_mock_device.py`` (p1/run_mock_built.sh with TB = this tree).
 """
 
+import contextlib
 import inspect
 import json
 import os
 import re
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 os.environ.pop("TT_VISIBLE_DEVICES", None)
@@ -169,21 +171,59 @@ def test_paged_idx_chain_builds_and_runs_through_op_validation(mesh, weights):
     assert [n for n in names if n not in skip] == [n for n in off if n not in skip]
 
 
-def test_no_host_write_inside_the_round_body(mesh, weights):
-    """A host write between begin_trace_capture / end_trace_capture is fatal: the steps must not upload (the feeds and the table refresh happen before the round)."""
+def test_the_top_k_goes_through_the_seam_with_the_padded_rows(mesh, weights):
     rig = Rig(mesh, weights, paged_idx=True)
     rig.feed(LP)
-    writes = []
-    with mock.patch.object(
-        ttnn, "copy_host_to_device_tensor", lambda *a, **k: writes.append("copy")
-    ), mock.patch.object(
-        ttnn,
-        "from_torch",
-        lambda *a, **k: writes.append("from_torch")
-        or (_ for _ in ()).throw(AssertionError("host upload in the round body")),
-    ):
+    seen = []
+    real = pi.topk
+
+    def spy(sc, k, **kw):
+        seen.append((tuple(sc.shape), k, kw))
+        return real(sc, k, **kw)
+
+    with mock.patch.object(pi, "topk", spy):
         rig.run()
-    assert writes == []
+    assert seen == [
+        ((1, 1, 32, pi.s1_width(rig.shape.block_rows)), rig.shape.topk, {})
+    ]  # all 32 rows (dead rows padded), no valid_length in decode
+
+
+def test_attach_refuses_a_chain_whose_pool_is_not_ours(mesh, weights):
+    rig = Rig(mesh, weights, paged_idx=True)
+    fake = SimpleNamespace(idx=object())
+    with expect(RuntimeError, "not a pool of this PagedIdx"):
+        rig.px.attach(fake)
+    with expect(RuntimeError, "wiring is fixed"):
+        rig.px.freeze()  # one chain of one layer attached: freeze works ...
+        rig.px.attach(rig.chain)  # ... and nothing may attach afterwards
+
+
+def test_no_host_io_inside_the_round_body(mesh, weights):
+    """A host write OR read between begin_trace_capture / end_trace_capture is fatal: after one warm-up round (programs built, as the model's first eager round) the steps must not touch the host at all
+    (the feeds and the table refresh happen before the round)."""
+    rig = Rig(mesh, weights, paged_idx=True)
+    rig.feed(LP)
+    rig.run()  # warm-up (eager): the descriptor builds of the fused programs happen here
+    rig.chain.free_all()
+    rig.feed(LP)
+    seen = []
+    host_io = ("from_torch", "to_device", "copy_host_to_device_tensor", "to_torch", "from_device")
+
+    def guard(name):
+        real = getattr(ttnn, name)
+
+        def f(*a, **k):
+            if name != "from_torch" or k.get("device") is not None:
+                seen.append(name)
+            return real(*a, **k)
+
+        return f
+
+    with contextlib.ExitStack() as st:
+        for name in host_io:
+            st.enter_context(mock.patch.object(ttnn, name, guard(name)))
+        rig.run()
+    assert seen == [], seen
 
 
 def test_table_refreshes_in_place_only_when_a_page_moved(mesh, weights):

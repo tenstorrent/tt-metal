@@ -193,3 +193,16 @@ def test_model_options_flag_off_and_on(monkeypatch):
     monkeypatch.setenv(pi.V2_ENV, "1")
     with expect(ValueError, "needs QWEN4_PAGED_IDX"):
         ModelOptions()
+
+
+def test_topk_seam_forwards_valid_length_only_when_given(monkeypatch):
+    import ttnn
+
+    calls = []
+    monkeypatch.setattr(ttnn.experimental, "topk_large_indices", lambda sc, **kw: calls.append((sc, kw)) or "ids")
+    assert pi.topk("sc", 512) == "ids" and calls[-1] == ("sc", dict(k=512))  # decode: no valid_length argument at all
+    assert pi.topk("sc", 512, valid_length=900) == "ids" and calls[-1] == ("sc", dict(k=512, valid_length=900))
+    assert pi.topk("sc", 512, tier="stock") == "ids"
+    with expect(ValueError, "TK2"):
+        pi.topk("sc", 512, tier="tk2")
+    assert len(calls) == 3  # the refusal called nothing
