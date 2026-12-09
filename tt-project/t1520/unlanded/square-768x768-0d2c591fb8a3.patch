@@ -1,0 +1,48 @@
+From 0d2c591fb8a326b11f4de1f82b41ba79c756c4e7 Mon Sep 17 00:00:00 2001
+From: Steve Marton <smarton@tenstorrent.com>
+Date: Tue, 8 Dec 2026 16:35:29 +0000
+Subject: [PATCH] minimax_h3: ErosMax's colour trims cover the 4, 8, 10 and 15
+ s 768x768 two-pass start-picture clips
+
+CHROMA_RAMP_TRIM lists the square size at those four lengths, with its own first pass: 8 forwards at 512x512,
+the learned upscaler, 3 refine forwards. Square at 5 s stays unlisted. No trim logic changes.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ models/tt_dit/pipelines/minimax_h3/policy.py                  | 4 ++++
+ .../tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py  | 4 ++++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/models/tt_dit/pipelines/minimax_h3/policy.py b/models/tt_dit/pipelines/minimax_h3/policy.py
+index ad0a937062a3..bcc2e534ad30 100644
+--- a/models/tt_dit/pipelines/minimax_h3/policy.py
++++ b/models/tt_dit/pipelines/minimax_h3/policy.py
+@@ -498,6 +498,10 @@ CHROMA_RAMP_TRIM: Mapping[str, tuple[tuple[int, int, int, int, int, int, int], .
+         (5, 768, 1344, 8, 512, 896, 3),
+         (6, 768, 1344, 8, 512, 896, 3),
+         (8, 768, 1344, 8, 512, 896, 3),
++        (4, 768, 768, 8, 512, 512, 3),
++        (8, 768, 768, 8, 512, 512, 3),
++        (10, 768, 768, 8, 512, 512, 3),
++        (15, 768, 768, 8, 512, 512, 3),
+     ),
+ }
+ #: The chroma gains at frame 8, lowest and the bound above, that `CHROMA_RAMP_TRIM` jobs are trimmed at. A clip that
+diff --git a/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py b/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+index 4daa661858b9..5019bb2accd2 100644
+--- a/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
++++ b/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+@@ -867,6 +867,10 @@ def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():
+         (5, 768, 1344, 512, 896),
+         (6, 768, 1344, 512, 896),
+         (8, 768, 1344, 512, 896),
++        (4, 768, 768, 512, 512),
++        (8, 768, 768, 512, 512),
++        (10, 768, 768, 512, 512),
++        (15, 768, 768, 512, 512),
+     ):
+         job = (learned, eros, "image", frames[seconds], width, height, (8, low_width, low_height, 3))
+         assert policy.chroma_ramp_trim(*job), job
+-- 
+2.34.1
+

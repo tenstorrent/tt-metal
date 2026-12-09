@@ -1,0 +1,42 @@
+From efafebb710b7964720e911fe93316bf7aab4f9db Mon Sep 17 00:00:00 2001
+From: Steve Marton <smarton@tenstorrent.com>
+Date: Tue, 8 Dec 2026 16:34:19 +0000
+Subject: [PATCH] minimax_h3: ErosMax's colour trims cover the 15 s 1344x768
+ two-pass start-picture clip
+
+CHROMA_RAMP_TRIM lists the 15 s length beside the 5 s and 10 s ones, same recipe: 8 forwards at 896x512, the
+learned upscaler, 3 refine forwards. No trim logic changes.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ models/tt_dit/pipelines/minimax_h3/policy.py                    | 1 +
+ models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py | 1 +
+ 2 files changed, 2 insertions(+)
+
+diff --git a/models/tt_dit/pipelines/minimax_h3/policy.py b/models/tt_dit/pipelines/minimax_h3/policy.py
+index 531285b69522..336164a16dcc 100644
+--- a/models/tt_dit/pipelines/minimax_h3/policy.py
++++ b/models/tt_dit/pipelines/minimax_h3/policy.py
+@@ -493,6 +493,7 @@ CHROMA_RAMP_TRIM: Mapping[str, tuple[tuple[int, int, int, int, int, int, int], .
+     EROS_MAX_V1_TURBO: (
+         (10, 1344, 768, 8, 896, 512, 3),
+         (5, 1344, 768, 8, 896, 512, 3),
++        (15, 1344, 768, 8, 896, 512, 3),
+     ),
+ }
+ #: The chroma gains at frame 8, lowest and the bound above, that `CHROMA_RAMP_TRIM` jobs are trimmed at. A clip that
+diff --git a/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py b/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+index 9a4e94d4f6c3..f3841fdbdb08 100644
+--- a/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
++++ b/models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+@@ -862,6 +862,7 @@ def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():
+     for seconds, width, height, low_width, low_height in (
+         (10, 1344, 768, 896, 512),
+         (5, 1344, 768, 896, 512),
++        (15, 1344, 768, 896, 512),
+     ):
+         job = (learned, eros, "image", frames[seconds], width, height, (8, low_width, low_height, 3))
+         assert policy.chroma_ramp_trim(*job), job
+-- 
+2.34.1
+
