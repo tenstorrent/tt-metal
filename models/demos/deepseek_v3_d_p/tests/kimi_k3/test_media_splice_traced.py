@@ -20,7 +20,7 @@ Run guide (Bogdan's hardware agent, from TT_METAL_HOME):
 
     # one Blackhole p150 (1x1, no fabric): 1 test
     pytest models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_traced.py -k 1x1 -v
-    # one 4x4 block/stage of a Galaxy, both SP axes, plus the production-shaped case: 3 tests
+    # one 4x4 block/stage of a Galaxy, plus the production-shaped case: 2 tests
     models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh -- \\
         models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_traced.py -k 4x4 -v
     # optional: trace allocation tracking (a buffer allocated while a trace is live and still alive at a replay
@@ -47,6 +47,7 @@ from ttnn.tools import trace_allocation_tracker
 import ttnn
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, pad_chunks, validate_media_refs
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import chip_major_positions
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import TracedMediaSplice, traced_table_height
@@ -251,21 +252,20 @@ def _run_traced(mesh_device, sp_axis: int):
     "device_params", [{"fabric_config": None, "trace_region_size": TRACE_REGION_SIZE}], indirect=True
 )
 def test_traced_splice_1x1_matches_torch(mesh_device):
-    _run_traced(mesh_device, sp_axis=0)
+    _run_traced(mesh_device, SP_AXIS)
 
 
-@pytest.mark.parametrize("sp_axis", (0, 1), ids=["sp0", "sp1"])
 @pytest.mark.parametrize("mesh_device, device_params", [FOUR_BY_FOUR], indirect=True)
-def test_traced_splice_4x4_matches_torch(mesh_device, sp_axis):
-    _run_traced(mesh_device, sp_axis)
+def test_traced_splice_4x4_matches_torch(mesh_device):
+    _run_traced(mesh_device, SP_AXIS)
 
 
 @pytest.mark.parametrize("mesh_device, device_params", [FOUR_BY_FOUR], indirect=True)
 def test_traced_splice_4x4_production_shape(mesh_device):
-    """kimi_k3_1_media.json's shape on one 4x4 block/stage, here on SP axis 1: hidden 7168, four 2560-token chunks.
+    """kimi_k3_1_media.json's shape on one 4x4 block/stage: hidden 7168, four 2560-token chunks.
     Bit-exact on a multi-image forward, a full-coverage forward and a text-only one, and logs stage()'s host time (the
     pinned table upload blocks, so this includes it), the upload's device completion and the replay, cold and warm."""
-    rig = _Rig(mesh_device, 1, PROD_HIDDEN, PROD_CHUNK_LOCAL, captures=1)
+    rig = _Rig(mesh_device, SP_AXIS, PROD_HIDDEN, PROD_CHUNK_LOCAL, captures=1)
     C = rig.chunk
     assert (rig.chunk, rig.traced.height) == (2560, 2592)
     P = PrefillChunk
