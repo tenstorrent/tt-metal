@@ -501,12 +501,16 @@ def hash_outputs(lc, st, hd, tag, full=False):
 # ---------------------------------------------------------------- runs
 
 
-def run_layer(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, meas, hashes=False, full=False):
+def run_layer(
+    mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, meas, hashes=False, full=False, prepared=None
+):
     """warm + meas eager layers: wall and device ms per phase (device: max over the first and last chip), the checks on
     `chips` (none: timing only); hashes: the outputs' hashes logged (hash_outputs); full: the checks' and hashes' full
-    versions (every list entry, every output row)."""
+    versions (every list entry, every output row). prepared: (st, host) of an earlier make_layer, its stream config
+    replaced by sc (a sweep over stream variants that keep the tables)."""
     N = mesh.get_num_devices()
-    st, host = make_layer(mesh, lc, sc)
+    st, host = prepared or make_layer(mesh, lc, sc)
+    st["rlc"] = sc
     clk_dev = first_visible()
     clk = aiclk_mhz(clk_dev)
     logger.info(f"WSY {tag}: {N} chips, {lc}, stream {sc}, aiclk {clk} MHz")
@@ -548,13 +552,14 @@ def run_layer(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, m
     return res
 
 
-def run_trace(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, meas):
+def run_trace(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, meas, prepared=None):
     """The layer eagerly (the reference: checks, per-phase wall and device ms), then the traced layer (TRACED_PHASES,
     one trace, DRAM clocks between its programs) replayed warm + meas times: wall per layer (replay to synchronize, and
     replays back to back) against the eager device sum, the head's outputs and y against the eager layer's
-    (bit-exact), the checks again."""
+    (bit-exact), the checks again. prepared: as run_layer's."""
     N = mesh.get_num_devices()
-    st, host = make_layer(mesh, lc, sc)
+    st, host = prepared or make_layer(mesh, lc, sc)
+    st["rlc"] = sc
     cprogs, cio, cdram = dram_clocks(mesh, len(PHASES) + 1)  # (first: its L1 scratch stays at the top)
     clk_dev = first_visible()
     clk = aiclk_mhz(clk_dev)

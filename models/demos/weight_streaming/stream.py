@@ -343,7 +343,9 @@ def build_stream(
                     + [tab_base + 64, cfg.dn_lag],
                     named_compile_time_args=activation_named_args(),
                     runtime_args=cp_rt[own],
-                    defines=prof_defs,
+                    defines=prof_defs
+                    + [("STREAM_MM", str(sc.matmul))]
+                    + ([("STREAM_OVERLAP", "1")] if sc.overlap else []),
                     config=ccfg,
                 )
             )
