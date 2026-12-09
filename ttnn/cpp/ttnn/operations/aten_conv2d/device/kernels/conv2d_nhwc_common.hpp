@@ -26,17 +26,8 @@
 
 namespace conv2d_nhwc {
 
-// The reader's and the writer's common runtime args (one list, the same on every core): every buffer address the
-// program touches, and nothing else. They are the only values that differ between two calls with one signature, so
-// the host re-dispatches a cached program by patching this one list (Refinement 3, host plan caching;
-// conv2d_nhwc_program_descriptor.buffer_addresses is the host side of this layout). Per-core runtime args carry only
-// plan-derived values (unit ranges, shard / core indices, the barrier core).
-constexpr uint32_t ADDR_IN = 0;        // the core's activation (aten_conv2d: the NHWC input scratch)
-constexpr uint32_t ADDR_WEIGHT = 1;    // the prepared weight
-constexpr uint32_t ADDR_BIAS = 2;      // the prepared bias / torch's [O] bias (0: none)
-constexpr uint32_t ADDR_OUT = 3;       // the core's output (aten_conv2d: the NHWC output scratch)
-constexpr uint32_t ADDR_NCHW_X = 4;    // NCHW entry: torch's x (0 otherwise)
-constexpr uint32_t ADDR_NCHW_OUT = 5;  // NCHW entry: torch's output (0 otherwise)
+// The reader's and the writer's common runtime args (the buffer addresses) are aten_conv2d::common_arg in
+// aten_conv2d_args.hpp, shared with the program factory.
 
 constexpr uint32_t c_img_h = get_named_compile_time_arg_val("img_h");
 constexpr uint32_t c_img_w = get_named_compile_time_arg_val("img_w");

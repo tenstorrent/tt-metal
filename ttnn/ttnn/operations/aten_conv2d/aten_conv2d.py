@@ -32,9 +32,8 @@ aten_conv2d_prepare_weight). NotImplementedError (ttnn.operations._op_contract.U
 for a well-formed call outside SUPPORTED / EXCLUSIONS, and a SupportRefusal from the plan solve when no window fits L1
 (float32 at C_in ~2560 with a tall kernel): torch-tt on ttnn then keeps its composite for that call.
 
-The convolution engine is conv2d_nhwc (adopted at Phase 0 from origin/ipotkonjak/conv2d-opgen-op 9cb3da9589e, tag
-conv2d-eval/after-perf-round-3), this package's internal NHWC core (conv2d_nhwc.py, conv2d_nhwc_program_descriptor.py,
-kernels/). Refinement 1 (op_design.md "aten_conv2d NCHW entry") built the ATen entry on it (aten_conv2d_device.py):
+Both entry points are native C++ operations (ttnn/cpp/ttnn/operations/aten_conv2d: the planner, the program
+factories and the kernels in device/kernels/). The convolution engine is conv2d_nhwc, run in its NCHW mode:
 - aten_conv2d_prepare_weight: one device program (kernels/aten_conv2d_prepare_weight.cpp) writes the core's banded,
   tap-strided K layout from either weight form.
 - aten_conv2d: one device program in three phases separated by grid barriers: A converts x's NCHW tiles into an NHWC
@@ -42,9 +41,8 @@ kernels/). Refinement 1 (op_design.md "aten_conv2d NCHW entry") built the ATen e
   core on that scratch (TILE in / out), C converts the core's NHWC tile output back into NCHW tiles (transposed by
   compute, rows gathered, zeros in the tile padding). The [O] bias's row 0 becomes the core's bias K-tile on the
   device.
-Refinement 3 (host plan caching): the built program is cached per call signature (call_signature); a repeated call
-allocates its output / scratch, patches the buffer addresses (the kernels' only per-call values, kept in their common
-runtime args) and dispatches, about 0.1 ms of host time instead of the 3 - 100 ms plan solve.
+The program is cached in ttnn's program cache; a hit allocates the output / scratch, patches the buffer addresses
+(the kernels' only per-call values, kept in their common runtime args) and dispatches.
 
 Registry model (eval/op_template.py): INPUT_TAGGERS, SUPPORTED, EXCLUSIONS, validate(). INVALID lives in
 eval/golden_tests/aten_conv2d/feature_spec.py (empty), never here.
@@ -55,9 +53,6 @@ from __future__ import annotations
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
-
-from .aten_conv2d_device import build_nchw_program, prepare_weight_device
-from .conv2d_nhwc_program_descriptor import plan_env
 
 OP = "aten_conv2d"
 TILE = 32
@@ -253,39 +248,9 @@ PROPERTIES = {
 # ---------------------------------------------------------------------------
 
 
-class Conv2dWeight:
-    """A weight prepared by aten_conv2d_prepare_weight for aten_conv2d. Opaque to callers: torch-tt caches it per weight
-    and passes it back unchanged. `shape` is torch's logical weight shape (O, I/G, kh, kw).
-
-    `tensor` is the op-owned device tensor in the core's prepared layout [1, 1, num_bands * K_band_tiles * 32,
-    N_band_tiles * 32] (aten_conv2d_device.weight_geometry), written on the device by aten_conv2d_prepare_weight. It
-    depends only on the weight, its dtype and groups."""
-
-    __slots__ = ("tensor", "out_channels", "in_channels_per_group", "kernel_size", "groups", "dtype")
-
-    def __init__(self, tensor, *, out_channels, in_channels_per_group, kernel_size, groups, dtype):
-        self.tensor = tensor
-        self.out_channels = int(out_channels)
-        self.in_channels_per_group = int(in_channels_per_group)
-        self.kernel_size = (int(kernel_size[0]), int(kernel_size[1]))
-        self.groups = int(groups)
-        self.dtype = dtype
-
-    @property
-    def shape(self):
-        return (self.out_channels, self.in_channels_per_group, *self.kernel_size)
-
-    def deallocate(self):
-        """Free the op-owned device tensor (the caller's source weight is never touched)."""
-        if self.tensor is not None:
-            ttnn.deallocate(self.tensor)
-            self.tensor = None
-
-    def __repr__(self):
-        return (
-            f"Conv2dWeight(shape={self.shape}, groups={self.groups}, dtype={self.dtype}, "
-            f"prepared={self.tensor is not None})"
-        )
+# The C++ class (ttnn/cpp/ttnn/operations/aten_conv2d): a weight prepared by aten_conv2d_prepare_weight. Opaque to
+# callers; `shape` is torch's logical weight shape (O, I/G, kh, kw), `tensor` the op-owned prepared device tensor.
+Conv2dWeight = ttnn._ttnn.operations.aten_conv2d.Conv2dWeight
 
 
 # ---------------------------------------------------------------------------
@@ -371,146 +336,16 @@ def validate(x, weight, bias=None, *, stride=1, padding=0, dilation=1, groups=1,
 
 
 # ---------------------------------------------------------------------------
-# Host plan cache (Refinement 3). torch-tt on ttnn runs eagerly: without it every call re-solves the plan and rebuilds
-# the descriptor (3 - 100 ms of host time). A call signature maps to its built NchwProgram; a repeated call skips
-# validate() (its outcome is a function of the signature, and only valid calls are ever stored), the geometry and the
-# solve, and only allocates, patches the buffer addresses and dispatches.
+# Public entry points: the registered C++ operations (ttnn/cpp/ttnn/operations/aten_conv2d). They check this
+# contract themselves (ValueError / UnsupportedAxisValue / SupportRefusal), plan once per program-cache entry and
+# patch only the buffer addresses on a hit.
+#   aten_conv2d_prepare_weight(weight, *, groups=1, kernel_size=None) -> Conv2dWeight
+#   aten_conv2d(x, weight, bias=None, *, stride=1, padding=0, dilation=1, groups=1, memory_config=None,
+#               output_tensor=None, scratch_tensor=None) -> ttnn.Tensor
+#   aten_conv2d_scratch_tensor(x, weight, bias=None, *, stride=1, padding=0, dilation=1, groups=1,
+#               memory_config=None) -> the scratch tensor a call with these arguments uses
 # ---------------------------------------------------------------------------
 
-PLAN_CACHE_SIZE = 256  # signatures kept per process; beyond it the oldest is dropped (rebuilt if seen again)
-_PLAN_CACHE = {}
-
-
-def _placement(t):
-    mc = t.memory_config()
-    return (mc.memory_layout, mc.buffer_type)
-
-
-def _tensor_signature(t):
-    return (tuple(t.shape), t.dtype, t.layout, t.storage_type(), _placement(t))
-
-
-def call_signature(x, weight, bias, stride, padding, dilation, groups, memory_config):
-    """The plan-cache key of a call: everything validate() and the plan read — x's shape / dtype / layout / storage /
-    placement, the prepared weight's layout parameters (shape, groups, dtype: the prepared tensor is op-owned and
-    determined by them), the bias's presence and properties, the canonical stride / padding / dilation and groups, the
-    output placement, the device (id, worker grid) and the plan's environment knobs — and nothing that changes per
-    call (buffer addresses, tensor values). None when the call is not even well-typed: validate() then raises the
-    contract error. Cheap: no tensor read, no geometry."""
-    if not isinstance(x, ttnn.Tensor) or not isinstance(weight, Conv2dWeight) or not _is_int(groups):
-        return None
-    if bias is not None and not isinstance(bias, ttnn.Tensor):
-        return None
-    try:
-        device = x.device()
-        grid = device.compute_with_storage_grid_size()
-        return (
-            _tensor_signature(x),
-            weight.out_channels,
-            weight.in_channels_per_group,
-            weight.kernel_size,
-            weight.groups,
-            weight.dtype,
-            None if bias is None else _tensor_signature(bias),
-            as_pair(stride, "stride"),
-            as_pair(padding, "padding"),
-            as_pair(dilation, "dilation"),
-            int(groups),
-            None if memory_config is None else (memory_config.memory_layout, memory_config.buffer_type),
-            device.id(),
-            grid.x,
-            grid.y,
-            plan_env(),
-        )
-    except Exception:  # noqa: BLE001 — anything malformed takes the full validate() path, which reports it
-        return None
-
-
-def clear_plan_cache():
-    """Drop every cached program (the next call of each signature re-solves). For experiments that change a plan
-    knob in-process."""
-    _PLAN_CACHE.clear()
-
-
-def plan_cache_entries():
-    return len(_PLAN_CACHE)
-
-
-# ---------------------------------------------------------------------------
-# Public entry points
-# ---------------------------------------------------------------------------
-
-
-def aten_conv2d_prepare_weight(weight, *, groups=1, kernel_size=None):
-    """torch's weight [O, I/G, kh, kw] (4-D) or its row-major storage [O, I/G*kh*kw] (2-D, with kernel_size=(kh, kw))
-    -> a Conv2dWeight for aten_conv2d. TILE, DRAM interleaved, bfloat16 | float32 (the activations' dtype). Once per
-    weight; valid for every call with this weight and groups.
-
-    ONE device program writes the core's weight layout from the caller's tensor (aten_conv2d_device.
-    prepare_weight_device; never a host round trip; the tile padding of the caller's tensor may hold anything)."""
-    _check_device_tensor(weight, "weight")
-    if not _is_int(groups) or groups < 1:
-        raise ValueError(f"{OP}: non-positive groups is not supported (groups={groups!r})")
-    shape = tuple(int(d) for d in weight.shape)
-    if len(shape) == 4:
-        O, Ig, kh, kw = shape
-        if kernel_size is not None and as_pair(kernel_size, "kernel_size") != (kh, kw):
-            raise ValueError(f"{OP}: kernel_size={kernel_size!r} does not match the weight shape {shape}")
-    elif len(shape) == 2:
-        if kernel_size is None:
-            raise ValueError(f"{OP}: a 2-D weight [O, I/groups*kh*kw] needs kernel_size=(kh, kw)")
-        kh, kw = as_pair(kernel_size, "kernel_size")
-        if min(kh, kw) < 1 or shape[1] % (kh * kw):
-            raise ValueError(f"{OP}: a 2-D weight of shape {shape} is not [O, I/groups*{kh}*{kw}]")
-        O, Ig = shape[0], shape[1] // (kh * kw)
-    else:
-        raise ValueError(f"{OP}: the weight must be [O, I/groups, kh, kw] or [O, I/groups*kh*kw], got shape {shape}")
-    if min(O, Ig, kh, kw) < 1:
-        raise ValueError(f"{OP}: zero-size weight {shape}")
-    if O % groups:
-        raise ValueError(
-            f"{OP}: given groups={groups}, expected the weight to be divisible by {groups} at dimension 0 "
-            f"(weight {shape})"
-        )
-    if weight.dtype not in _FLOAT_DTYPES:
-        raise UnsupportedAxisValue(f"{OP}: weight dtype {weight.dtype} (bfloat16 and float32 only)")
-    if weight.layout != ttnn.TILE_LAYOUT or not _is_dram_interleaved(weight.memory_config()):
-        raise UnsupportedAxisValue(f"{OP}: the weight must be TILE, DRAM interleaved")
-    tensor = prepare_weight_device(
-        weight, out_channels=O, in_channels_per_group=Ig, kernel_size=(kh, kw), groups=groups
-    )
-    return Conv2dWeight(
-        tensor, out_channels=O, in_channels_per_group=Ig, kernel_size=(kh, kw), groups=groups, dtype=weight.dtype
-    )
-
-
-def aten_conv2d(x, weight, bias=None, *, stride=1, padding=0, dilation=1, groups=1, memory_config=None):
-    """torch.nn.functional.conv2d(x, w, bias, stride, padding, dilation, groups) on the device, NCHW in and out (see the
-    module docstring). One device program per call.
-
-    The first call of a signature (call_signature) runs validate() and solves the plan; a repeated one finds the
-    program in the host plan cache and only allocates, patches the buffer addresses and dispatches."""
-    key = call_signature(x, weight, bias, stride, padding, dilation, groups, memory_config)
-    program = _PLAN_CACHE.get(key) if key is not None else None
-    if program is None:
-        _, inputs = validate(
-            x,
-            weight,
-            bias,
-            stride=stride,
-            padding=padding,
-            dilation=dilation,
-            groups=groups,
-            memory_config=memory_config,
-        )
-        if weight.tensor is None:
-            raise ValueError(f"{OP}: the prepared weight was deallocated")
-        program, output = build_nchw_program(x, weight.tensor, bias, inputs, memory_config)
-        if key is not None:
-            if len(_PLAN_CACHE) >= PLAN_CACHE_SIZE:
-                del _PLAN_CACHE[next(iter(_PLAN_CACHE))]  # the oldest signature
-            _PLAN_CACHE[key] = program
-        return output
-    if weight.tensor is None:
-        raise ValueError(f"{OP}: the prepared weight was deallocated")
-    return program(x, weight.tensor, bias, memory_config)
+aten_conv2d_prepare_weight = ttnn.aten_conv2d_prepare_weight
+aten_conv2d_scratch_tensor = ttnn.aten_conv2d_scratch_tensor
+aten_conv2d = ttnn.aten_conv2d
