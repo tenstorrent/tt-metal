@@ -940,3 +940,8 @@ the tip, `fasth3-build --tree <head>`, CPU tests of test_flash_minimax_h3.py, `t
 ponytail lane on the new head, one blx04 block `ron` with the byte compare against
 `/home/smarton/fasth3/data/t1526/out` (chain1526c.sh / bytes1526c.py), `ttp push`, `ttp note "landed: ..."`, the
 sulphur note (draft above, VBench row from the verdict file), then `scratch/nits-f56c19aae289.patch`.
+
+Run 5912, clean-up after the hand-off check: the spent one-shot generators scratch/mk1526b.py and
+scratch/mk1526c.py are removed from the branch (their outputs are the tracked `tt-project/t1526/chain1526b.sh`,
+`chain1526c.sh` and `bytes1526c.py`, which ran; their inputs have since changed, so they cannot run again).
+They stay readable in history: `git show 5f1e9d2cb264:scratch/mk1526c.py`.

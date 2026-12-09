@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Task 1526: the VBench line of RULE-port-add-1526.txt read from post/VB.txt (per-seed table, means, misses)."""
+"""VBench line: per scene and dimension ON's three-seed mean must not be below OFF's. A miss inside
+|OFF - DENSE2| is tolerated, one within 3 times it may be pushed, one beyond 3 times it blocks the push.
+Input: the VB.txt that fasth3-score wrote (argv 1)."""
 import re
 import sys
 
