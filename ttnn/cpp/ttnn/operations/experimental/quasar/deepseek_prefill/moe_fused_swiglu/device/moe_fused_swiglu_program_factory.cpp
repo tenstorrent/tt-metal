@@ -321,8 +321,9 @@ ttnn::device_operation::ProgramArtifacts MoeFusedSwiGluProgramFactory::create_pr
     auto* device = tensor_arguments.activations.device();
     const uint32_t hgroups = operation_arguments.grid_x;
     const uint32_t kgroups = operation_arguments.grid_y;
+    const uint32_t origin_y = operation_arguments.origin_y;
     const uint32_t num_cores = hgroups * kgroups;
-    const CoreRangeSet all_cores{CoreRange({0, 0}, {hgroups - 1, kgroups - 1})};
+    const CoreRangeSet all_cores{CoreRange({0, origin_y}, {hgroups - 1, origin_y + kgroups - 1})};
 
     const uint32_t emb = tensor_arguments.activations.logical_shape()[-1];
     const uint32_t hidden = tensor_arguments.w_gates[0].logical_shape()[-1];
@@ -437,7 +438,8 @@ ttnn::device_operation::ProgramArtifacts MoeFusedSwiGluProgramFactory::create_pr
         semaphore_bindings.push_back(SemaphoreBinding{.semaphore_spec_name = name, .accessor_name = accessor});
     }
 
-    const auto h_mcast_noc1_args = mcast_rect_args(*device, NOC::NOC_1, 0, 0, hgroups - 1, kgroups - 1);
+    const auto h_mcast_noc1_args =
+        mcast_rect_args(*device, NOC::NOC_1, 0, origin_y, hgroups - 1, origin_y + kgroups - 1);
 
     std::vector<std::array<uint32_t, 4>> h_group_rect_args(
         (kgroups + blocking.mgroup_rows - 1) / blocking.mgroup_rows, {0, 0, 0, 0});
@@ -445,7 +447,12 @@ ttnn::device_operation::ProgramArtifacts MoeFusedSwiGluProgramFactory::create_pr
         for (uint32_t group = 0; group < h_group_rect_args.size(); ++group) {
             const uint32_t y0 = group * blocking.mgroup_rows;
             h_group_rect_args[group] = mcast_rect_args(
-                *device, NOC::NOC_0, 0, y0, hgroups - 1, std::min(y0 + blocking.mgroup_rows - 1, kgroups - 1));
+                *device,
+                NOC::NOC_0,
+                0,
+                origin_y + y0,
+                hgroups - 1,
+                origin_y + std::min(y0 + blocking.mgroup_rows - 1, kgroups - 1));
         }
     }
 
@@ -561,7 +568,8 @@ ttnn::device_operation::ProgramArtifacts MoeFusedSwiGluProgramFactory::create_pr
     reader_ct.emplace("XMCAST_CONSUMERS", hgroups - 1);
     reader_ct.emplace("HMCAST_ACTIVE", num_cores - 1 == 0 ? 0u : 1u);
 
-    const auto h_mcast_args = rotating_mcast_args(*device, NOC::NOC_0, 0, 0, hgroups - 1, kgroups - 1);
+    const auto h_mcast_args =
+        rotating_mcast_args(*device, NOC::NOC_0, 0, origin_y, hgroups - 1, origin_y + kgroups - 1);
     const uint32_t x_mcast_size = 4 + 2 * hgroups;
 
     Group<DFBBinding> reader_dfbs = {
@@ -754,13 +762,13 @@ ttnn::device_operation::ProgramArtifacts MoeFusedSwiGluProgramFactory::create_pr
 
     for (uint32_t y = 0; y < kgroups; ++y) {
         for (uint32_t x = 0; x < hgroups; ++x) {
-            const CoreCoord core{x, y};
+            const CoreCoord core{x, origin_y + y};
             const uint32_t index = y * hgroups + x;
             const uint32_t group_index = (y % blocking.mgroup_rows) * hgroups + x;
             std::vector<uint32_t> peers;
             peers.reserve(2 * kgroups);
             for (uint32_t row = 0; row < kgroups; ++row) {
-                const auto [vx, vy] = virtual_core(*device, x, row);
+                const auto [vx, vy] = virtual_core(*device, x, origin_y + row);
                 peers.push_back(vx);
                 peers.push_back(vy);
             }
@@ -781,12 +789,12 @@ ttnn::device_operation::ProgramArtifacts MoeFusedSwiGluProgramFactory::create_pr
                 });
             reader_run_args.runtime_array_arg_values["peers"][core] = peers;
             reader_run_args.runtime_array_arg_values["x_mcast"][core] =
-                rotating_mcast_args(*device, NOC::NOC_0, 0, y, hgroups - 1, y);
+                rotating_mcast_args(*device, NOC::NOC_0, 0, origin_y + y, hgroups - 1, origin_y + y);
             const auto& group_rect = h_group_rect_args[y / blocking.mgroup_rows];
             reader_run_args.runtime_array_arg_values["h_group_rect"][core] =
                 std::vector<uint32_t>(group_rect.begin(), group_rect.end());
 
-            const auto [diag_x, diag_y] = virtual_core(*device, y, y);
+            const auto [diag_x, diag_y] = virtual_core(*device, y, origin_y + y);
             AddRuntimeArgsForNode(
                 writer_run_args.runtime_arg_values,
                 core,
