@@ -1,0 +1,21 @@
+/home/smarton/fasth3/data/t1669/post/QUAL-fl1669a-qkv-vs-fl1669a-base.txt
+cell tx10: arm fl1669a-qkv against base fl1669a-base, seeds 44 42 43. Per seed: arm/base gap; gap > 0 = arm worse. Against the allowance: ok / OVER.
+line                                      worse   seed 44                   seed 42                   seed 43                     largest       mean  allowance (seed / mean)
+first pass: luma PSNR dB (min)            -       18.49                     21.55                     20.96                             -          -
+first pass: PCC denoised latent           -       0.8604                    0.9165                    0.9213                            -          -
+first pass: PCC frames (steps1429)        lower   0.7901/1.0000 +0.2099 ok  0.9135/1.0000 +0.0865 ok  0.9021/1.0000 +0.0979 ok    +0.2099   +0.13143  +0.2202 / +0.16313 ok
+first pass: audio cosine                  -       0.9477                    0.9711                    0.9865                            -          -
+1 FLICKER still area, own (flicker1634c)  higher  9.9995/10.2821 -0.2826 ok  5.1449/5.5454 -0.4005 ok  3.3131/3.1680 +0.1451 ok    +0.1451   -0.17933  +1.4118 / +0.43913 ok
+1 beside: flicker on B's still area       higher  10.5336/10.2821 +0.2515 ok  5.2162/5.5454 -0.3292 ok  3.3793/3.1680 +0.2113 ok    +0.2515   +0.04453  +1.6697 / +0.72823 ok
+2 PULSE whole frame amp (pulse1634c)      higher  0.6812/0.6350 +0.0462 ok  0.7369/0.6596 +0.0773 ok  0.5604/0.5482 +0.0122 ok    +0.0773   +0.04523  +0.1590 / +0.05900 ok
+2 beside: still amp (pulse1432)           -       n/a                       n/a                       n/a                               -          -
+3 HELD FRAMES % (cadence)                 higher  0.0/0.0 +0.0 ok           0.0/0.0 +0.0 ok           0.0/0.0 +0.0 ok                +0.0      +0.00  +0.0 / +0.00 ok
+6 LUMA mean Y frame 0 (dark)              lower   70.6/70.9 +0.3 OVER       64.9/64.3 -0.6 ok         113.8/112.1 -1.7 ok            +0.3      -0.67  +0.1 / +0.10 ok
+6 LUMA mean Y frame 8 (dark)              lower   71.4/72.1 +0.7 OVER       68.3/69.0 +0.7 OVER       114.6/113.1 -1.5 ok            +0.7      -0.03  +0.3 / +0.10 ok
+6 LUMA mean Y frame 24 (dark)             lower   69.1/65.1 -4.0 ok         76.1/75.8 -0.3 ok         116.3/115.3 -1.0 ok            -0.3      -1.77  +0.8 / +0.10 ok
+6 LUMA mean Y frame 120 (dark)            lower   105.3/104.9 -0.4 ok       84.0/84.3 +0.3 ok         107.3/108.4 +1.1 ok            +1.1      +0.33  +4.0 / +2.70 ok
+BACKGROUND ratio_own (bgstab)             higher  0.968 -0.032 ok           0.972 -0.028 ok           0.975 -0.025 ok              -0.025    -0.0283  +0.100 / +0.1000 ok
+swim px a frame (own mask)                higher  0.622/0.642 -0.020 ok     0.539/0.554 -0.015 ok     0.206/0.211 -0.005 ok        -0.005    -0.0133  +0.112 / +0.0053 ok
+camera px a frame                         higher  18.17/18.60 -0.43 ok      19.34/19.28 +0.06 ok      8.54/8.47 +0.07 ok            +0.07     -0.100  +0.44 / +0.180 ok
+static_frac                               signed  0.209/0.181 +0.028        0.311/0.283 +0.028        0.678/0.677 +0.001           +0.028    +0.0190  none
+OVER the allowance: 3 seed reads, 0 means

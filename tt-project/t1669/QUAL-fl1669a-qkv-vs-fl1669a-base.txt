@@ -1,0 +1,87 @@
+QUAL rows, task 1669: arm fl1669a-qkv (fl1669a-qkv:f6) against base fl1669a-base (fl1669a-base:f6) from the same start noise, n243, cell tx10: text only, no start picture. Written 2026-12-09 17:18 EST by tt-project/t1669/qual1669.sh (task 1634's qual1634c.sh: same tools, export and rows).
+Seeds: 44 42 43.
+TASK 1669: the thresholds, the '*' marks, the HOLD/MISS words, the LINES block and the ARM line below follow task 1634's old rule and DECIDE NOTHING here.
+Task 1669 reads the raw arm/base value of every seed (tt-project/t1669/scatter1669.py) by its own rule file.
+arm  fl1669a-qkv: job k1669a11-203336-qkv, tree ee99b3368114, MINIMAX_H3_AGMM_MODE None, sol_schedule None, vsa None, dynamic_length False, forwards 6, decode_tile_overlap 64 (H3_VAE_TILE_OVERLAP None), MINIMAX_H3_QKV_MM_FIDELITY None, MINIMAX_H3_FF_UP_MM_FIDELITY None
+base fl1669a-base: job k1669a11-203336-base, tree ee99b3368114, MINIMAX_H3_AGMM_MODE None, sol_schedule None, vsa None, dynamic_length False, forwards 6, decode_tile_overlap 64 (H3_VAE_TILE_OVERLAP None), MINIMAX_H3_QKV_MM_FIDELITY None, MINIMAX_H3_FF_UP_MM_FIDELITY None
+Thresholds: task 1634's old rule tt-project/t1634/PICTURE-RULE.txt (its tx10 lines with B = the base arm: still-area flicker of each clip on its own still area, pulse on the whole frame, held frames, frame mean luma; the background line; line 9 is by eye).
+Cells are arm/base (B = the base arm). Every line is read per seed: '*' = that seed breaks the threshold against B's value of the same seed. The last column is the row's verdict
+(MISS = any seed breaks it; OPEN = too few seeds measured to say) and its three seeds. A rule line is all its rows: the LINES block under the rows has the per-seed read and the verdict of each line, and the arm's.
+n/a = not computed, the reason at the end of its row ('pair not measured' = the case is missing in an arm or its first pass failed: the log).
+First-pass rows decide nothing. The crops and difference videos are opened first.
+Tool outputs and log: /home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/ (log/qual.log)
+
+== TEXT REQUEST (scene mo, text only, no start picture, 10 s): mos-n243-fx-t-s44/42/43
+row (tool)                                          seed 44          seed 42          seed 43      3-seed mean  threshold                                HOLD/MISS            per seed
+first pass: start noise sha256                        equal            equal            equal                   equal, else the pair is no row           HOLD
+first pass: latent sha256 (records)                 DIFFERS          DIFFERS          DIFFERS                   posted, decides nothing                  -
+first pass: luma PSNR dB (min)                 18.49 (15.9)     21.55 (19.5)     20.96 (19.3)            20.33  posted, decides nothing                  -
+first pass: PCC denoised latent                      0.8604           0.9165           0.9213           0.8994  posted, decides nothing                  -
+first pass: PCC frames (steps1429)            0.7901/1.0000    0.9135/1.0000    0.9021/1.0000    0.8686/1.0000  posted (arm / B against itself)          -
+first pass: audio cosine                             0.9477           0.9711           0.9865           0.9684  posted, decides nothing                  -
+1 FLICKER still area, own (flicker1634c)     9.9995/10.2821    5.1449/5.5454   3.3131/3.1680*    6.1525/6.3318  seed <= 1.03 x B                         MISS                 44 HOLD  42 HOLD  43 MISS
+1 beside: flicker on B's still area         10.5336/10.2821    5.2162/5.5454    3.3793/3.1680    6.3764/6.3318  posted: both on B's stillest 10%         -
+2 PULSE whole frame amp (pulse1634c)         0.6812/0.6350*   0.7369/0.6596*   0.5604/0.5482*    0.6595/0.6143  seed not higher than B's                 MISS                 44 MISS  42 MISS  43 MISS
+2 beside: still amp (pulse1432)                         n/a              n/a              n/a              n/a  posted: n/a where no pixel stays put     -   [n/a: s44: pulse1432: under 2000 still pixels in this clip]
+3 HELD FRAMES % (cadence)                           0.0/0.0          0.0/0.0          0.0/0.0          0.0/0.0  seed not higher than B's                 HOLD                 44 HOLD  42 HOLD  43 HOLD
+6 LUMA mean Y frame 0 (dark)                      70.6/70.9        64.9/64.3     113.8/112.1*        83.1/82.4  seed within 1.0 grey level of B          MISS                 44 HOLD  42 HOLD  43 MISS
+6 LUMA mean Y frame 8 (dark)                      71.4/72.1        68.3/69.0     114.6/113.1*        84.8/84.7  seed within 1.0 grey level of B          MISS                 44 HOLD  42 HOLD  43 MISS
+6 LUMA mean Y frame 24 (dark)                    69.1/65.1*        76.1/75.8      116.3/115.3        87.2/85.4  seed within 1.0 grey level of B          MISS                 44 MISS  42 HOLD  43 HOLD
+6 LUMA mean Y frame 120 (dark)                  105.3/104.9        84.0/84.3     107.3/108.4*        98.9/99.2  seed within 1.0 grey level of B          MISS                 44 HOLD  42 HOLD  43 MISS
+BACKGROUND ratio_own (bgstab)                         0.968            0.972            0.975           0.9717  every seed and the mean <= 1.100 (* = over) HOLD
+  swim px a frame (own mask)                    0.622/0.642      0.539/0.554      0.206/0.211      0.456/0.469  posted, no threshold                     -
+  camera px a frame                             18.17/18.60      19.34/19.28        8.54/8.47      15.35/15.45  posted, no threshold                     -
+  static_frac                                   0.209/0.181      0.311/0.283      0.678/0.677      0.399/0.380  posted, no line of PICTURE-RULE.txt      -
+9 NO NEW ARTIFACT BY EYE: n/a [by eye: the pairs, the absdiff and difference videos and the crops named at the end; no number]
+
+LINES of PICTURE-RULE.txt. A seed misses a line when one of the line's values breaks its threshold against B's value of that seed (n/a: a row of the line has no value
+for that seed and no other row of it misses). A line missed on any seed ends the arm. A known defect worse on any seed = MISS. The background line: every seed's ratio and the mean of the seeds.
+  line                                     seed 44   seed 42   seed 43   verdict
+  1 FLICKER still area                        HOLD      HOLD      MISS   MISS
+  2 PULSE whole frame                         MISS      MISS      MISS   MISS
+  3 HELD FRAMES                               HOLD      HOLD      HOLD   HOLD
+  6 LUMA f0/f8/f24/f120                       MISS      HOLD      MISS   MISS
+  BACKGROUND ratio_own <= 1.100 a seed          ok        ok        ok   HOLD
+  9 NO NEW ARTIFACT BY EYE                  by eye    by eye    by eye   not in this table
+ARM fl1669a-qkv: ENDED by 1 FLICKER still area; 2 PULSE whole frame; 6 LUMA f0/f8/f24/f120. It does not land; its rows and pairs are reported.
+rows missed, per seed:
+  seed 44: 2 PULSE whole frame amp (pulse1634c); 6 LUMA mean Y frame 24 (dark)
+  seed 42: 2 PULSE whole frame amp (pulse1634c)
+  seed 43: 1 FLICKER still area, own (flicker1634c); 2 PULSE whole frame amp (pulse1634c); 6 LUMA mean Y frame 0 (dark); 6 LUMA mean Y frame 8 (dark); 6 LUMA mean Y frame 120 (dark)
+
+Not in this table: VBench (fasth3-score only), the audio's own quality, the TT Console row, the gain line.
+
+For looking, each seed (pair = base left, arm right; absdiff = |arm - base| x8 of the same frame; page = the pair over its frame-to-frame difference videos; crop sheets 2x, rows base / arm):
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s44-pair.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s44-absdiff.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s44-page.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/fl1669a-base-mos-n243-fx-t-s44-diff.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/fl1669a-qkv-mos-n243-fx-t-s44-diff.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s44-centre.png
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s44-ground.png
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s44-left.png
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s44-right.png
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/bgviz/mos-n243-fx-t-s44.mask.jpg
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/bgviz/mos-n243-fx-t-s44.swim.jpg
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s42-pair.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s42-absdiff.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s42-page.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/fl1669a-base-mos-n243-fx-t-s42-diff.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/fl1669a-qkv-mos-n243-fx-t-s42-diff.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s42-centre.png
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s42-ground.png
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s42-left.png
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s42-right.png
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/bgviz/mos-n243-fx-t-s42.mask.jpg
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/bgviz/mos-n243-fx-t-s42.swim.jpg
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s43-pair.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s43-absdiff.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s43-page.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/fl1669a-base-mos-n243-fx-t-s43-diff.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/fl1669a-qkv-mos-n243-fx-t-s43-diff.mp4
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s43-centre.png
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s43-ground.png
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s43-left.png
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/look/mos-n243-fx-t-s43-right.png
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/bgviz/mos-n243-fx-t-s43.mask.jpg
+/home/smarton/fasth3/data/t1669/post/fl1669a-qkv-vs-fl1669a-base/bgviz/mos-n243-fx-t-s43.swim.jpg

@@ -165,3 +165,24 @@ tt-project/t1669/PROPOSAL-firstlast10.md; no a2. Every line holds on the three s
   load, and say the loads were unequal.
 - Next step: unchanged from 'Run 6403', with the `pic:` line read from
   tt-project/state/runs/6412/chain1669-pic.log.
+
+## Run 6421 (2026-12-09, 17:30-18:00 EST, wake on chain1669-pic rc 0): verdict, proposal, clean-up
+
+- Picture rows of text seeds 44, 42, 43 (job 203336's clips) done 17:29:47 EST. Verdict by the rule as written
+  (tt-project/t1669/RULE-tx10-qkv-1669.txt): text 10 s MISSES hard line 3d (luma) on 3 seed reads: seed 44 frame 0
+  +0.3 against 0.1, seed 44 frame 8 +0.7 against 0.3, seed 42 frame 8 +0.7 against 0.3. Every other line ok on each
+  seed; three-seed means all ok. By eye (before the numbers): arm as sharp as base, no darkening, seams or
+  artifacts; the arm paints a different scene from the same noise (PCC frames 0.79 to 0.91).
+- Decision: no job for seeds 46, 47, 48 (the rule is per seed, renders repeat exactly: the cell is settled), no
+  landing. Device jobs used: 3 of 4 (195754 opened nothing, 202653 lost the arm at device open, 203336 counted).
+  The seconds stay one job at unequal loads: 0.150 s whole call, 0.100 s forwards alone.
+- Written: tt-project/t1669/PROPOSAL-text10.md (per-seed table, seconds, recommendation), pair sheets
+  tt-project/t1669/pairs/PAIR-fl1669a-qkv-vs-fl1669a-base-text-s{44,42,43}.jpg (pairtext1669.py from the look
+  pages' frames), QUAL and SEC tables copied into the task folder. First + last: PROPOSAL-firstlast10.md (as before).
+- Land work kept without a push: tag archive/t1669-flash-factored-qkv-ee99b3368114 (local; 3 commits on ltx-rt
+  29a433ebbce3, 346 added lines, lean tests passed in run 6375); land worktree and -land branch removed.
+- Lane clean-up done 17:35-17:38 EST: clean1669.sh (threshold 6 mp4, removes the factored leaf
+  *_factored_204a9518 too) as detached job clean1669 under the lane lock, rc 0, `CLEAN1669 DONE`: the lane's
+  t1669 folder, /mnt/raid/smarton/fasth3-t1669 and the leaf are gone (/mnt/raid 6% used); clips are on blx04
+  under /home/smarton/fasth3/data/t1669/{out,vid}. Ledger entry 8755 closed.
+- Nothing else is open. No follow-up task: the factored weights line ends here unless the user says otherwise.
