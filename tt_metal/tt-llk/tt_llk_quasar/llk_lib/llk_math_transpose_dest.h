@@ -144,6 +144,7 @@ inline void _llk_math_transpose_dest_mop_config_()
     else if constexpr (transpose_dest_issue_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>())
     {
         // F1/F2 swap (read, read, write, write) fills the buffer; the F0 read is issued directly in _llk_math_transpose_dest_.
+        // On the 4-row arch this fills slots 0-31; slot 31 is the bank switch slot that ema and cumsum overwrite, so re-init after them.
         load_replay_buf<0, TRANSPOSE_DEST_SWAP_REPLAY_LEN>(
             []
             {
