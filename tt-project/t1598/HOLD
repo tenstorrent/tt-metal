@@ -1,2 +1,2 @@
-1796816700
-sulphur's notes d5b42ce215252d3b, 8f87da30dff21360, 89873ce2fd76d25b (coordinator update of 05:31 EST 12-09): f202 rolls an update about 05:05-06:45 EST; its idle check reads idle while the worker starts or reloads; no FastH3 submit before 06:45 EST 12-09 and none until the worker is loaded
+9999999999
+incident of 05:33-05:38 EST 12-09 on f202 (NOTES.md 'Incident'): job1598.sh's stop path does not close the device (SIGKILL after 30 s while the driver converts weights), the broker held the device after job 526. No submit until (1) a stop at any point closes the device, proven on a box of our own, (2) sulphur says go, (3) its rollout on f202 has ended and its worker is loaded (not before 06:45 EST 12-09). Lower this line only then.
