@@ -37,20 +37,13 @@ jobs:
           content-type: application/junit+xml
           when: always
     env:
-      - name: ASAN_OPTIONS
-        value: color=always
-      - name: TSAN_OPTIONS
-        value: color=always
-      - name: UBSAN_OPTIONS
-        value: color=always:print_stacktrace=1:halt_on_error=1
-      - name: GTEST_COLOR
-        value: 'yes'
-      - name: TT_METAL_WATCHER_TEST_MODE
-        value: '1'
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: LSAN_OPTIONS
-        value: suppressions=/usr/share/tt-metalium/lsan.supp
+      ASAN_OPTIONS: color=always
+      TSAN_OPTIONS: color=always
+      UBSAN_OPTIONS: color=always:print_stacktrace=1:halt_on_error=1
+      GTEST_COLOR: 'yes'
+      TT_METAL_WATCHER_TEST_MODE: '1'
+      TT_LOGGER_LEVEL: warn
+      LSAN_OPTIONS: suppressions=/usr/share/tt-metalium/lsan.supp
     steps:
       - id: smoke-cpu
         kind: shell
