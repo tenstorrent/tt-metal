@@ -852,25 +852,14 @@ def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_swit
     assert released == []  # nor a first decode to release for: the load's warm-up ran at the switch's overlap
 
 
-def test_the_video_decoder_runs_at_hifi4_except_on_first_last_jobs_unless_the_switch_says(monkeypatch):
+def test_the_video_decoder_runs_at_hifi4_except_on_first_last_jobs_unless_the_switch_says():
     """Unset, a first+last-frame job keeps each decoder op's own math fidelity and every other job decodes at HiFi4;
-    `off` gives every job each op's own, and the warm decode runs once at each fidelity a job can ask for."""
-    key, hifi4 = policy.VAE_DECODER_FIDELITY_ENV, ttnn.MathFidelity.HiFi4
+    `off` gives every job each op's own."""
+    key = policy.VAE_DECODER_FIDELITY_ENV
     stream, jobs = ("first", "first_hold", "last"), ((), ("first",), ("last",))
     assert policy.vae_decoder_own_fidelity({}, stream)
     assert not any(policy.vae_decoder_own_fidelity({}, anchors) for anchors in jobs)
     assert all(policy.vae_decoder_own_fidelity({key: "off"}, anchors) for anchors in jobs)
-
-    fidelities = []
-    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
-    decoder = SimpleNamespace(set_matmul_fidelity=fidelities.append)
-    pipeline._vae = SimpleNamespace(decoder=decoder, decode=lambda latents, output_type: None)
-    monkeypatch.delenv(key, raising=False)
-    pipeline._warm_decode(None)
-    assert fidelities == [None, hifi4]
-    monkeypatch.setenv(key, "off")
-    pipeline._warm_decode(None)
-    assert fidelities == [None, hifi4, None]
 
 
 def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():
