@@ -593,7 +593,7 @@ class TtPi07:
             x = ttnn.matmul(self.sel, x, compute_kernel_config=self.norm_cfg, memory_config=self._mc(self.sel))
         return x
 
-    def _attention(self, x, L, rope, mask, kv_prefix=None):
+    def _attention(self, x, L, rope, mask, kv_prefix=None, kv_only=False):
         cfg = self.cfg
         qkv = self._linear(x, L["qkv"])
         mc = self._mc(x)
@@ -615,6 +615,8 @@ class TtPi07:
         if self.sp and kv_prefix is None:
             k, v = self._gather_kv(k, v)  # every chip's keys and values, in token order
         kv = (k, v)
+        if kv_only:
+            return None, kv
         if kv_prefix is not None:
             k = ttnn.concat([kv_prefix[0], k], dim=2, memory_config=mc)
             v = ttnn.concat([kv_prefix[1], v], dim=2, memory_config=mc)
@@ -665,20 +667,25 @@ class TtPi07:
         d = self._linear(ttnn.multiply(g, self._linear(x, L["up"], ck=self.mlp_cfg), memory_config=mc), L["down"])
         return self._all_reduce(d) if L["tp"] > 1 else d
 
-    def backbone_layer(self, x, i, inp):
+    def backbone_layer(self, x, i, inp, kv_only=False):
         L, rd = self.lm[i], self.resid_dtype
         rope = inp["prefix_rope"][self.cfg.is_global(i)]
-        a, kv = self._attention(self._norm(x, L["in_norm"]), L, rope, inp["prefix_mask"][self.cfg.is_global(i)])
+        g = self.cfg.is_global(i)
+        a, kv = self._attention(self._norm(x, L["in_norm"]), L, rope, inp["prefix_mask"][g], kv_only=kv_only)
+        if kv_only:
+            return None, kv
         x = ttnn.add(x, self._norm(a, L["post_attn"]), dtype=rd, memory_config=self._mc(x))
         m = self._mlp(self._norm(x, L["pre_ffw"]), L)
         return ttnn.add(x, self._norm(m, L["post_ffw"]), dtype=rd, memory_config=self._mc(x)), kv
 
-    def prefix_forward(self, x, inp):
+    def prefix_forward(self, x, inp, need_x=True):
+        """need_x=False: the caller only wants the K/V (the 16-chip pipeline), so the last layer stops after its K/V
+        projection (its attention, o, norms and MLP only feed the unused output x, which is then None)."""
         kvs = []
         if self.resid_dtype != ttnn.bfloat16:
             x = ttnn.typecast(x, self.resid_dtype)
         for i in range(self.cfg.depth):
-            x, kv = self.backbone_layer(x, i, inp)
+            x, kv = self.backbone_layer(x, i, inp, kv_only=not need_x and i == self.cfg.depth - 1)
             if self.tp > 1 and not self.sp:  # the replicated expert needs every KV head
                 kv = tuple(self._dedup_heads(ttnn.all_gather(t, 1, **_ccl_kwargs())) for t in kv)
             kvs.append(kv)

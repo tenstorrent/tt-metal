@@ -79,7 +79,7 @@ class Pi07Pipeline16:
     # ------------------------------------------------------------ prefix row
     def _prefix_and_send(self):
         p = self.prefix
-        kvs, _ = p.prefix_forward(p.embed_prefix(self.inp), self.inp)
+        kvs, _ = p.prefix_forward(p.embed_prefix(self.inp), self.inp, need_x=False)  # only the K/V are sent
         # one send per layer straight from the prefix's per-layer K/V (DRAM interleaved): concatenating every stage's
         # layers first cost 0.9 ms on all 8 chips (each chip copied all 34 layers' K/V) for nothing
         for c, (a, b) in enumerate(self.bounds):
