@@ -8,7 +8,7 @@ set -euo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; G=/home/smarton/fasth3/tt-metal
 SHA=a29b7b89691c78f625dd18c3b71074ef6ae9e077; K=${SHA:0:12}
 S=/home/smarton/fasth3/data/t1612/stage; B0=/home/smarton/fasth3/data/builds/$K
-BOX=yyz2-c21u08; T=/mnt/raid/smarton/fasth3-c21u08
+BOX=${BOX1612:-yyz2-c21u08}; T=${T1612:-/mnt/raid/smarton/fasth3-c21u08}  # the lane: yyz2-c21u08, or yyz2-d30u08 by these two
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 RS=(nice -n 19 rsync -a --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH")
 say() { echo "stage1612 $(TZ=America/Toronto date '+%H:%M:%S EST'): $*"; }
@@ -40,10 +40,16 @@ fi
 # blx04, or compiled on the box by build1593.sh under jobs/build-$K/lock). A build compiled on the box is never
 # written over and a running compile is never written into; a copy of blx04's build is the same files, sent again.
 HOW=$($SSH $BOX "if [ -e $T/jobs/build-$K/lock ] && ! flock -n $T/jobs/build-$K/lock true; then echo compiling; \
-  elif grep -qs 'compiled on' $T/DONE-build-$K; then echo compiled; else echo copy; fi")
+  elif grep -qs 'compiled on' $T/DONE-build-$K; then echo compiled; \
+  elif [ -e $T/DONE-build-$K ] && [ -s $T/build-$K/ttnn/ttnn/_ttnn.so ]; then echo present; else echo copy; fi")
 case $HOW in
 compiling) say "build: a compile runs in $T/build-$K on the box (task 1593); nothing sent, run this again when it has ended"; exit 1 ;;
 compiled) say "build: $T/build-$K was compiled on the box (DONE-build-$K); it is kept as it is" ;;
+present)  # another task's finished copy of blx04's build (task 1588 on yyz2-d30u08): never sent or built a second time
+  [ "$($SSH $BOX "sha256sum < $T/build-$K/ttnn/ttnn/_ttnn.so")" = "$(sha256sum < $B0/ttnn/ttnn/_ttnn.so)" ] \
+    || { say "build: $T/build-$K is there (DONE-build-$K) but its _ttnn.so is not blx04's; nothing written"; exit 1; }
+  say "build: $T/build-$K is there with DONE-build-$K and blx04's _ttnn.so; it is kept as it is"
+  ;;
 copy)
   # the receiver at best-effort io, not idle class; CMake's object folders stay on blx04 (stage1593.sh's options)
   nice -n 19 rsync -a --partial -z --compress-choice=zstd --rsync-path="nice -n 19 ionice -c2 -n7 rsync" -e "$SSH" \

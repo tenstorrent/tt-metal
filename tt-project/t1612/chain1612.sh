@@ -6,8 +6,11 @@
 # made stay. Records, clips, logs and the lossless frames come back to $D/out/<label>. It judges nothing.
 # Usage: ttp detach chain1612 --idle-ok "waits on yyz2-c21u08 jobs" -- tt-project/t1612/chain1612.sh
 set -uo pipefail
-P=/home/smarton/fasth3/tt-metal/tt-project; BOX=yyz2-c21u08; T=/mnt/raid/smarton/fasth3-c21u08
-D=/home/smarton/fasth3/data/t1612; B0=/home/smarton/fasth3/data/builds/a29b7b89691c
+P=/home/smarton/fasth3/tt-metal/tt-project
+# the lane (yyz2-c21u08 unless BOX1612, T1612 and D1612 name another: yyz2-d30u08 with its own state folder on blx04)
+BOX=${BOX1612:-yyz2-c21u08}; T=${T1612:-/mnt/raid/smarton/fasth3-c21u08}; KEY=${BOX#yyz2-}; KEY=${KEY%u08}
+export BOX1612=$BOX T1612=$T
+D=${D1612:-/home/smarton/fasth3/data/t1612}; B0=/home/smarton/fasth3/data/builds/a29b7b89691c
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 RS=(nice -n 19 rsync -a --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH")
 FL=t1612-flash; HL=t1612-hf
@@ -15,6 +18,7 @@ FL=t1612-flash; HL=t1612-hf
 # [h = 8-step HyperFlow] <scene>s-n<frames>-f<forwards>-<t text | a start picture>-s<seed>[-<arm: d l a r, none = served>]
 PLAN_FLASH=wmos-n243-f6-t-s43,wmos-n243-f6-t-s45,mos-n243-f6-t-s42,mos-n243-f6-t-s44,wmos-n243-f6-t-s43-d,mos-n243-f6-t-s42-d,mos-n243-f6-t-s44-d,mos-n243-f6-t-s43,mos-n243-f6-t-s43-d,mos-n243-f6-t-s45,mos-n243-f6-t-s45-d,wmos-n243-f6-t-s43-r,mos-n243-f6-t-s42-r,mos-n243-f6-t-s44-r,wex4s-n243-f6-a-s45,ex4s-n243-f6-a-s42,ex4s-n243-f6-a-s43,ex4s-n243-f6-a-s44,wmos-n243-f6-t-s43-l,mos-n243-f6-t-s44-l,wex4s-n243-f6-a-s45-l,ex4s-n243-f6-a-s44-l
 PLAN_HF=whmos-n243-f8-t-s43,hmos-n243-f8-t-s42,hmos-n243-f8-t-s44,whmos-n243-f8-t-s43-l,hmos-n243-f8-t-s42-l,hmos-n243-f8-t-s44-l,whmos-n243-f8-t-s43-a,hmos-n243-f8-t-s42-a,hmos-n243-f8-t-s44-a,whex4s-n243-f8-a-s45,hex4s-n243-f8-a-s42,hex4s-n243-f8-a-s43,whex4s-n243-f8-a-s45-l,hex4s-n243-f8-a-s42-l,hex4s-n243-f8-a-s43-l,whex4s-n243-f8-a-s45-a,hex4s-n243-f8-a-s42-a,hex4s-n243-f8-a-s43-a
+[ -z "${PLANF1612:-}" ] || PLAN_FLASH=$PLANF1612  # another Flash plan for this lane (the seconds rows of the quiet lane)
 say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
 
 if [ "${1:-}" = _job ]; then
@@ -56,7 +60,7 @@ job() {  # job <tag> <label> <plan> [env file under tasks/]: 0 done, 7 stopped o
     say "$tag: the box or its lock is busy (75), try $n; again in 5 min"; sleep 300
   done
   say "$tag rc=$rc: $(grep -a . $D/chain/$tag.log | tail -n 1 | cut -c1-220)"
-  $P/harness/bin/ttp progress report result --key "c21-$tag" "yyz2-c21u08 job $tag rc=$rc: $(grep -a . $D/chain/$tag.log | tail -n 1 | cut -c1-160)" > /dev/null 2>&1 || true
+  $P/harness/bin/ttp progress report result --key "$KEY-$tag" "$BOX job $tag rc=$rc: $(grep -a . $D/chain/$tag.log | tail -n 1 | cut -c1-160)" > /dev/null 2>&1 || true
   return $rc
 }
 
@@ -117,7 +121,7 @@ fi
 # 4. its records back, then the lossless frames of the row clips of both labels
 [ "${HF1612:-1}" = 0 ] || fetch $HL
 say "HF_ROWS_READY"
-frames $FL
+[ "${FRAMESF1612:-1}" = 0 ] || frames $FL
 [ "${HF1612:-1}" = 0 ] || frames $HL
 say "FRAMES_READY"
 if [ $F = 0 ] && [ $H = 0 ]; then say "CHAIN_DONE"; exit 0; fi

@@ -10,10 +10,14 @@
 # the clips done and the caches stay), `timeout` ends it 25 s later, and only this job's own pid is ever signalled.
 set -uo pipefail
 MODE=${1:?flash or holders}; JOB=${2:-x}; BUDGET=${3:-570}; LABEL=${4:-t1612-flash}; PLAN=${5:-wmos-n243-f6-t-s43,mos-n243-f6-t-s42}; MORE=${6:-}
-T=/mnt/raid/smarton/fasth3-c21u08; B=$T/build-a29b7b89691c; W=$T/tree-a29b7b89691c; O=$T/out
+case $(hostname -s) in  # the lane folder of the box this runs on (the two lanes task 1612 uses)
+bh-glx-803-c21u08) T=/mnt/raid/smarton/fasth3-c21u08 ;;
+bh-glx-803-d30u08) T=/mnt/raid/smarton/fasth3-d30u08 ;;
+*) echo "job1612: this is $(hostname -s), not yyz2-c21u08 or yyz2-d30u08"; exit 2 ;;
+esac
+B=$T/build-a29b7b89691c; W=$T/tree-a29b7b89691c; O=$T/out
 START=$(date +%s)
 say() { echo "job1612 $(TZ=America/Toronto date '+%H:%M:%S EST'): $*"; }
-[ "$(hostname -s)" = bh-glx-803-c21u08 ] || { echo "job1612: this is $(hostname -s), not yyz2-c21u08"; exit 2; }
 holders() {  # read only: a process with a chip open (same account: by open file), or a chip tool by its name
   local d p c
   for d in /proc/[0-9]*; do
