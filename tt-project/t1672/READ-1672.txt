@@ -1,73 +1,103 @@
 
-7. READ OF THE TABLE (written by hand, task 1672, 2026-12-09 18:10 EST; sections 1-6 are table1672.py's output)
+7. READ OF THE TABLE (written by hand, task 1672, 2026-12-09 18:45 EST; sections 1-6 are table1672.py's output)
 Trees: ours = ltx-rt tip f45ee407c95d (build key a29b7b89691c); his = pshah/hyperflow-flash 4bf18ea1f153 over main 87a83b29395d.
 Box: yyz2-d30u08 (lane lock yyz2-d30u08), 32 chips. Clip: Flash text, 1344x768, 243 frames (10.12 s), 6 forwards, seeds 42/43/44.
-Jobs (all three the spec allows are used; no further job by this task):
+Jobs (each one lock hold, preemptable, 570 s of budget; no further job by this task):
   job 1 t1672-j1 17:18-17:19 EST: his tree, no clip (a weight-cache file missing on the lane; mended, see NOTES.md)
-  job 2 t1672-j2 17:41-17:50 EST: his tree first (6 clips), then ours (5 clips), one lock hold
-  job 3 t1672-j3 17:50-17:56 EST: ours first (6 clips), then his (6 clips), one lock hold
-Load (1-minute, Quad's tray-test soak ran on the box): job 2 his 49.8 -> 44.2, ours 41.2 -> 76.4; job 3 ours 64.2 -> 17.9, his 16.8 -> 109.7.
+  job 2 t1672-j2 17:41-17:50 EST: his tree first (6 clips), then ours (5 clips)                    = repetition n2
+  job 3 t1672-j3 17:50-17:56 EST: ours first (6 clips), then his (6 clips)                         = repetition n3
+  job 4 t1672-j4 18:20-18:26 EST: his tree first (6 clips), then ours (6 clips), 320 s; the one more job the coordinator
+        ordered at 18:01 EST, sent once the box read no run of Quad's (18:06 EST) and a 1-minute load of 4.18 (18:09 EST)  = repetition n4
+Load (1-minute, on the lane, at each tree's start -> end):
+  job 2 his 49.8 -> 44.2, ours 41.2 -> 76.4;  job 3 ours 64.2 -> 17.9, his 16.8 -> 109.7  (Quad's run on the box, no lock)
+  job 4 his 4.80 -> 5.01, ours 4.92 -> 5.58   (no run of Quad's; mean over the clip rows: his 4.60, ours 6.20)
 
-verdict: by RULE-1672.md NO STAGE IS RULED. The mean loads of the two trees were 13 apart in n2 and 55 apart in n3 (the rule
-  allows 5), so every row is "measured, not ruled" and is to be repeated under level load, not reported as a stage difference.
-  No row here is a level to set beside an earlier row.
-
-What the rows show all the same (seconds per clip, d = ours - his, n2 / n3):
-  forwards   his faster in both repetitions and in every forward: +30 / +14 ms a forward, +0.18 / +0.08 s a clip.
-             Ours stayed at 2061-2063 ms at loads 19-82; his ran 2012-2065 ms. In n3 his was the loaded tree and still ahead.
-  audio      ours faster: -0.42 / -0.59 s (ours 0.06 s, his 0.39-0.73 s; his quietest clips 0.39-0.41 s).
-  set-up     ours faster: -0.15 / -0.38 s (ours 0.11-0.22 s, his 0.20-0.68 s; his quietest clips 0.20-0.21 s).
-  video dec  mixed: -0.08 / -0.42 s on the means, but his quietest clips read 1.33-1.35 s against ours 1.38-1.44 s; his
-             grows to 1.5-2.2 s when the host is loaded, ours does not.
-  text enc   mixed: +0.14 / -0.05 s; quietest clips his 0.16 s, ours 0.19-0.20 s.
-  whole clip ours faster on the means: 14.385 / 14.711 (n2), 14.150 / 15.509 (n3). Quietest clips: ours 14.12-14.18 s,
-             his 14.23-14.40 s.
+verdict by RULE-1672.md (not rewritten):
+  The rule's load test (mean 1-minute loads of the two trees within 5) passes in n4 only (1.6 apart). n2 (13 apart) and n3
+  (55 apart) fail it. By the rule's letter (d over 0.05 s "in every repetition and, in each repetition", loads within 5) no
+  stage is ruled for either tree: section 4 prints "level (load apart in a repetition)" on every row. n4 is the one
+  repetition the rule's load test accepts; the reversed order (ours first) under level load was not measured.
+  n4, the row that counts (seconds a clip, ours / his, d = ours - his):
+    all six forwards   12.349 / 12.249   +0.099   HIS AHEAD by more than 0.05 s: the only such stage
+       forward 2..6    2061.0/2040.5, 2060.2/2040.0, 2057.7/2046.0, 2057.2/2042.3, 2054.5/2038.8 ms: +12 to +21 ms each
+                       (mean +16.6 ms); no single forward reaches the rule's 50 ms
+    text encode         0.202 /  0.159   +0.042   level (under 0.05 s; his 0.158-0.160 and ours 0.196-0.212 on every clip)
+    set-up before f1    0.115 /  0.205   -0.090   OURS AHEAD
+    after the forwards  0.013 /  0.014   -0.001   level
+    audio decode        0.057 /  0.433   -0.376   OURS AHEAD
+    video decode        1.383 /  1.405   -0.022   level
+    rest                0.003 /  0.001   +0.001   level
+    whole clip         14.122 / 14.468   -0.346   OURS AHEAD (ours 14.072-14.173, his 14.406-14.539: no clip of his under ours)
+    export (outside the clip, the drivers' own; his bench has none): ours 0.21-0.25 s, his 0.61-0.73 s
+  The three differences over 0.05 s have the same sign and are over 0.05 s in all three repetitions (n2 / n3 / n4):
+    forwards +0.181 / +0.082 / +0.099;  audio -0.415 / -0.589 / -0.376;  set-up -0.150 / -0.375 / -0.090.
+  Only the load test of n2 and n3 keeps the rule from ruling them. No row of n2 or n3 is a level to set beside another row.
+  What n2 and n3 showed and n4 does not: his video decode 0.08-0.42 s behind ours and his whole clip up to 1.36 s behind.
+  That was the loaded host (his decode joins its chunks on the host after the device work); on the quiet box it is 0.02 s.
 
 padded rows and paths (section 5): both trees ran 73,728 padded rows (9,216 a device; packed 73,642, 0 condition rows).
   Task 1474's gap of 76,800 rows (ours) against 73,728 (his) is gone at today's tip.
-  ours: bucketed path (MINIMAX_H3_DYNAMIC_LENGTH=0, bucket_denoise), traced audio decode, H3_SOL_ATTN=0.
-  his : dynamic-length path (dynamic_length=True), eager audio decode ("the dynamic-length path takes no traces").
+  ours: bucketed path (MINIMAX_H3_DYNAMIC_LENGTH=0, bucket_denoise), traced forwards, traced audio decode, H3_SOL_ATTN=0.
+  his : dynamic-length path (dynamic_length=True), eager forwards, eager audio decode ("the dynamic-length path takes no traces").
 block sizes: self-attention is the same code at this length in both trees (chunks (256, 512), exact exp, HiFi2;
   attention_minimax_h3.py:133, 316-352). His dynamic path runs with the matmul pins of agmm_config.py:124 (ours has the same
   pins at :134, on its dynamic path only). Ours on the bucketed path in its default ACCURATE mode (agmm_config.py:104) has no
   pins and picks the matmul block sizes by row count (:54). The logs print no block sizes; this is from the code.
 
 differences read in the code (PIPE = models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py, ours / his line):
-  forwards (his ahead by 0.08-0.18 s a clip, not ruled). Candidates, none sized here:
-    a) the matmul pins above: his dynamic path has them, ours bucketed ACCURATE has none;
-    b) ours softmax shift, which task 1652 measured at 15-27 ms a forward for text: the same size as this gap;
+  forwards (his ahead: 16.6 ms a forward, 0.099 s a clip on the quiet box; 0.08-0.18 s under load). What his code does
+    differently there, none of it sized apart (this task builds no arm):
+    a) matmul settings: his dynamic path runs the pins above in AGMM "balanced"; ours bucketed ACCURATE has no pins;
+    b) path: his forwards run eager on the dynamic-length path, ours replay a trace on the bucketed path;
     c) ours gathers AdaLN rows from resident tables and uploads a selector each step when coresident (PIPE:4043, 5037).
     Same in both: padding code (PIPE:2272/1772, 2259/1761), host time embedding, one AdaLN projection a clip (PIPE:5059/3410),
-    scheduler step (PIPE:5164/3489). Nothing in his forward was found that ours lacks and could be ported as it stands;
-    a port is "run ours with his path's matmul settings at this bucket" and needs a picture check first.
-  audio decode (ours ahead): same decoder code; ours replays a trace on the bucketed path, his runs eager on the dynamic
-    path (PIPE:1107/820).
-  video decode: ours blends each chunk on the host beside the later chunks' device work (vae_minimax_h3.py:1739) and reuses
-    host read-back buffers (:341, 1696); his blends after all chunks (his :1716), which is the part that grows with host load.
-    Ours runs the decoder's attention at HiFi4 (PIPE:4620), his at HiFi2: a candidate for the 0.05 s his quietest clips are ahead.
-  set-up: not read to a cause. His first forward carries 0.2-0.7 s over a steady one, ours 0.1-0.2 s; his tree also
-    clones temb in every forward (transformer_minimax_h3.py:641). Text encode was not read.
+    scheduler step (PIPE:5164/3489). Nothing in his forward was found that ours lacks and could be ported as it stands.
+    A port is "ours with his path's matmul settings at this bucket"; it needs the arms on our tip in one job first
+    (as served; MINIMAX_H3_DYNAMIC_LENGTH=1) and a picture check before any default.
+    Correction of the 18:10 EST read: the softmax shift of task 1652 is NOT on our tip (nothing of it is on ltx-rt), so it is
+    no cause of this gap. It is an unlanded saving of the same size (20-27 ms a forward on text, its review's numbers).
+  text encode (his 0.04 s ahead on every quiet clip, under the rule's line): not read to a cause. Serving keeps a repeated
+    prompt (MINIMAX_H3_PROMPT_REUSE, off in these rows the way his table counts): 0.004-0.005 s then (task 1652's rows).
+  audio decode (ours 0.38 s ahead): same decoder code; ours replays a trace on the bucketed path, his runs eager on the
+    dynamic path (PIPE:1107/820).
+  set-up (ours 0.09 s ahead): not read to a cause. His first forward carries 0.20-0.21 s over a steady one, ours 0.11-0.13 s;
+    his tree also clones temb in every forward (transformer_minimax_h3.py:641).
+  video decode (level on the quiet box): ours blends each chunk on the host beside the later chunks' device work
+    (vae_minimax_h3.py:1739) and reuses host read-back buffers (:341, 1696); his blends after all chunks (his :1716), the
+    part that grows with host load. Ours runs the decoder's attention at HiFi4 (PIPE:4620), his at HiFi2. The 0.05 s that
+    his quietest clips of n3 seemed ahead is not there in n4 (his 1.374-1.431 s, ours 1.378-1.388 s): no cut in this stage.
 
-against his table: ours on this box with text encode 14.257 s (mean of 11 clips; 14.150 s in the quieter repetition);
-  his branch on this box 15.110 s (mean of 12 clips; 14.23 s its quietest clip); his table 13.54 s. His own branch does not
-  reach his table's number on this box (+0.69 s at its best). Unknown: the box and host load behind his table, and whether
-  its total counts text encode, audio decode and export the way these rows do.
+against his table: ours on this box with the text encode 14.122 s (n4, 6 clips; 14.209 s over all 17 clips); his branch on
+  this box 14.468 s (n4, 6 clips; 14.896 s over all 18); his table 13.54 s (dense attention, median of 3 warm calls of the
+  whole pipeline call: text encode + denoise + video decode + audio decode, no export: the same span as our rows). His own
+  branch does not reach his table's number on this box: +0.93 s on the quiet box. Not known about his table (BENCH-author.txt,
+  from his branch; nothing was asked of him): his box, its clock and firmware, the host load, his prompts and seeds.
 
-gap: ours 14.257 s a clip (14.150 s in n3) against 13.54 s: +0.72 s (+0.61 s); against the 8.0 s target: +6.26 s (+6.15 s).
-  Open cuts from this table, seconds per clip as measured here, none ruled: forwards 0.08-0.18 s (his path); video decode
-  about 0.05 s (his quietest clips). Both together are under 0.25 s: this table finds no stage that holds the 0.6-0.7 s
-  to his 13.54 s. Gap left after both: about 0.4-0.5 s to 13.54 s, about 5.9 s to 8.0 s.
-reconcile: every column sums to its clip (section 3, "reconcile O/H": residue 0.000 ms; "rest" is 1-3 ms and named).
+gap: ours 14.122 s a clip against 13.54 s: +0.58 s; against the 8.0 s target: +6.12 s (the six forwards are 12.35 s of it).
+  Open cuts from this table, seconds per clip as measured in n4: his forwards 0.099 s; his text encode 0.042 s (under the
+  rule's line). Both together 0.14 s. Gap left after both: 0.44 s to 13.54 s, 5.98 s to 8.0 s. This table finds no stage
+  that holds the 0.58 s to his 13.54 s: his branch is 0.93 s over it on the same box, so that gap is the box behind his
+  table, not a stage of our port.
+reconcile: every column sums to its clip (section 3, "reconcile O/H": n4 ours 0.115 + 12.349 + 0.202 + 0.013 + 0.057 +
+  1.383 + 0.003 = 14.122 s; his 0.205 + 12.249 + 0.159 + 0.014 + 0.433 + 1.405 + 0.001 = 14.468 s (the printed terms give
+  14.466: the 2 ms are their rounding); residue 0.000 ms, "rest" is 1-3 ms and named).
   Forward 1 is counted as one steady forward and its excess as set-up; export is outside the clip time.
-ab-check (earlier records of the same stages):
-  forwards: task 1474 (blx04) ours 12.86 s at 76,800 rows, here 12.37-12.38 s at 73,728 rows: the 4 % fewer rows about account
-    for it (12.86 x 0.96 = 12.35). His 12.52 s there, 12.19-12.30 s here: another box; named, not reconciled.
-  task 1652 base (ours, this box, load 3.9-4.4): steady forward 2049.8 ms, clip 13.935 / 14.012 s. Here 2061-2063 ms and
-    14.150 / 14.385 s at loads 19-82: +11-13 ms a forward and +0.14-0.45 s a clip are the loaded host; these rows are not a level.
-  decode: task 1474 ours 1.29 s, his 3.54 s (blx04). Here ours 1.38-1.42 s video + 0.06 s audio; his 1.51-1.80 s video +
-    0.48-0.65 s audio. His decode differs most (3.54 s against 2.0-2.5 s with audio): it is the host-side joining, which moves
-    with host memory and load (task 851's note); named, not reconciled.
+ab-check (earlier records of the same stages; no profiler ran here, so there is no profiler bucket):
+  forwards: task 1474 (blx04) ours 12.86 s at 76,800 rows, here 12.35 s at 73,728 rows: the 4 % fewer rows about account
+    for it (12.86 x 0.96 = 12.35). His 12.52 s there, 12.25 s here: another box; named, not reconciled. His lead in the
+    forwards was 0.34 s there and is 0.10 s here: the padded rows were the larger part of it.
+  task 1652 base (ours, this box, load 3.9-4.4): steady forward 2049.8 ms, clip 13.935 / 14.012 s with the prompt kept
+    (encode 0.004-0.005 s). Here in n4: 2058.1 ms and 14.122 s with a 0.202 s text encode, so 13.925 s on task 1652's count:
+    the clips agree. The forward is 8 ms (0.05 s a clip) over task 1652's and the rest of the clip as much under: another
+    process and job; named, not reconciled.
+  decode: task 1474 ours 1.29 s, his 3.54 s (blx04, hours apart). Here ours 1.383 s video + 0.057 s audio; his 1.405 s video
+    + 0.433 s audio. His 3.54 s there was the host-side joining under load (task 851's note); n3 here shows the same growth
+    (1.7-2.0 s at load 42-112), n4 does not.
   task 1474's "audio + rest" 0.14 / 0.47 s held other parts than this table's audio row; not comparable row by row.
-conclusion: on one box in one lock hold our tip is not slower than the author's branch on the whole clip; his forwards are
-  14-30 ms each ahead and ours wins more than that back in audio decode and set-up. Nothing is ruled, because Quad's soak
-  kept the two trees' loads 13 and 55 apart; the repeat under level load is the next step (follow-up).
+conclusion, per stage, his branch against our tip on the same box under the same load (n4; by the rule's letter not ruled,
+  because n2 and n3 failed its load test):
+  forwards: his faster by 0.099 s a clip (16.6 ms a forward): his dynamic-length path with its matmul pins against our
+    bucketed traced path; which of a) to c) holds it is not measured.
+  text encode: his 0.042 s faster, under the rule's line. Video decode, after the forwards, rest: level.
+  set-up: ours faster by 0.090 s. Audio decode: ours faster by 0.376 s (traced against eager).
+  whole clip: ours faster by 0.346 s (14.122 against 14.468 s). No stage holds a gap to the author's branch on this box.

@@ -152,3 +152,19 @@ branch (4bf18ea1f153 over main 87a83b29395d), both on one box inside one lock ho
      (under 800 characters) and follow-ups titled with measured seconds (forwards: his 14-30 ms a
      forward ahead at equal 73,728 rows = 0.08-0.18 s a clip; arms on our tip only: bucketed as served,
      MINIMAX_H3_DYNAMIC_LENGTH=1, softmax shift off; picture check before any default).
+
+## Run 6433 (2026-12-09, 18:28-18:55 EST): job 4 read, table final, hand-off done
+- Job 4 (t1672-j4, yyz2-d30u08, 18:20:45-18:26:05 EST, 320 s, rc 0, his tree first): 6 timed clips a tree. 1-minute load at
+  each tree's start -> end: his 4.80 -> 5.01, ours 4.92 -> 5.58 (clip-row means his 4.60, ours 6.20: within the rule's 5).
+- n4, ours / his: whole clip 14.122 / 14.468 s; six forwards 12.349 / 12.249 s (+0.099 s, 16.6 ms a forward, his ahead);
+  text encode 0.202 / 0.159; set-up 0.115 / 0.205; audio decode 0.057 / 0.433; video decode 1.383 / 1.405.
+- Verdict: by the rule's letter no stage is ruled (n2 and n3 fail its load test; one repetition passes it). In the one
+  repetition the rule's load test accepts, his code is ahead by more than 0.05 s a clip only in the six forwards together.
+- Table: /home/smarton/fasth3/private/flash/timings/GAP-1672-d30u08.txt (320 lines; sections 1-6 by table1672.py, section 7
+  is READ-1672.txt appended; rerunning table1672.py overwrites the file, so append READ-1672.txt again after it).
+- Correction in the read: the softmax shift of task 1652 is not on our tip; it is an unlanded saving, not a cause.
+- Kept on the lane for the profile task (coordinator's order of 18:21 EST): /mnt/raid/smarton/fasth3-d30u08/t1672/
+  with tree-4bf18ea1f153 (his tree), main-87a83b29395d (his prebuilt main), jit/ (his kernel cache), dit/ (links to the
+  lane's weight leaves), in/ (the two drivers); and /mnt/raid/smarton/fasth3-d30u08/tree-f45ee407c95d (ours).
+  Ledger #8768 stays open, ends 2026-12-16 18:31 EST. Nothing of this task runs on the box; chain1672e ended rc 0.
+- No fifth job. A second quiet repetition with ours first (about 330 s) would let the rule rule; only on the coordinator's word.
