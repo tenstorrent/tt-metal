@@ -603,7 +603,10 @@ class QsaPrefill:
             for v in self._prep.pop(key).values():
                 if isinstance(v, ttnn.Tensor):
                     ttnn.deallocate(v)
-        self.free_rows()
+        if (
+            self.rows
+        ):  # the rows path's tables exist only with rows=True (a bare instance of the vision tests has no store)
+            self.free_rows()
         if not vision_only:
             for v in self._expm.values():
                 ttnn.deallocate(v)
