@@ -98,5 +98,6 @@ void kernel_main() {
         }
 #endif
     }  // h loop
-    physical_core_lookup_table_dfb.push_back(one_tile);
+    physical_core_lookup_table_dfb.wait_front(one_tile);
+    physical_core_lookup_table_dfb.pop_front(one_tile);
 }

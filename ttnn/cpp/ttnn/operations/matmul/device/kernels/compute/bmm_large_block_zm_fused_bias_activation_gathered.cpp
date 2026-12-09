@@ -223,12 +223,6 @@ void kernel_main() {
     constexpr uint32_t activation_param2 = get_named_compile_time_arg_val("activation_param2");
 #endif
 
-    DataflowBuffer in0_dfb(in0_dfb_id);
-    DataflowBuffer in1_dfb(in1_dfb_id);
-    DataflowBuffer in2_dfb(in2_dfb_id);
-    DataflowBuffer sync_buf(sync_dfb);
-    DataflowBuffer sync2_buf(sync_dfb2);
-
     constexpr std::array<uint32_t, batch> mm_out_dfb_ids = fill_named_cb_array<batch>(mm_out_dfb_names);
     constexpr std::array<uint32_t, batch> mm_partials_dfb_ids = fill_named_cb_array<batch>(mm_partials_dfb_names);
 
@@ -250,13 +244,6 @@ void kernel_main() {
     // to the unpacker drain, so it is neither needed nor safe as the recycle gate.
     constexpr bool consume_in1_cb = in1_is_dram || streaming_in1;
 
-#ifdef STREAMING_IN1
-    // Streaming consumes in1 through the standard in1_dfb API, so the batched-only sync2 channel and
-    // the manual block-stride bytes are unused on this path.
-    (void)sync2_buf;
-    (void)in1_block_size_bytes;
-#endif
-
     // Runtime args
     uint32_t rt_args_idx = 0;
     const uint32_t core_type = get_arg_val<uint32_t>(static_cast<int>(rt_args_idx++));
@@ -264,6 +251,19 @@ void kernel_main() {
         core_type == static_cast<uint32_t>(CORE_TYPE::HOP_CORE)) {
         return;
     }
+
+    DataflowBuffer in0_dfb(in0_dfb_id);
+    DataflowBuffer in1_dfb(in1_dfb_id);
+    DataflowBuffer in2_dfb(in2_dfb_id);
+    DataflowBuffer sync_buf(sync_dfb);
+    DataflowBuffer sync2_buf(sync_dfb2);
+
+#ifdef STREAMING_IN1
+    // Streaming consumes in1 through the standard in1_dfb API, so the batched-only sync2 channel and
+    // the manual block-stride bytes are unused on this path.
+    (void)sync2_buf;
+    (void)in1_block_size_bytes;
+#endif
     const uint32_t ring_idx = get_arg_val<uint32_t>(static_cast<int>(rt_args_idx++));
     const uint32_t* unpadded_in0_shard_widths_in_tiles =
         reinterpret_cast<uint32_t*>(get_arg_addr(static_cast<int>(rt_args_idx)));
@@ -511,6 +511,13 @@ void kernel_main() {
             curr_in1_block_index = next_in1_block_index;
             UNPACK((update_local_cb_rd_ptr(in1_dfb_id, next_in1_rd_ptr_addr)));
 #endif
+        }
+
+        // Output is L1-sharded with no writer consumer; drain mm_out_dfb locally so
+        // tiles_acked catches up to tiles_received before ~DataflowBuffer() runs.
+        if constexpr (num_blocks > 0) {
+            mm_out_dfb.wait_front(out_block_num_tiles);
+            mm_out_dfb.pop_front(out_block_num_tiles);
         }
 
 #if defined(ENABLE_GLOBAL_CB) && !defined(STREAMING_IN1)
