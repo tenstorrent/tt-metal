@@ -36,7 +36,11 @@ def test_unified_config_rejects_a_batch_broadcast(device, expect_error):
     b = torch.randn(1, 4, 512, 1024).bfloat16()
     with expect_error(RuntimeError, "broadcasting A's batch"):
         ttnn.experimental.quasar.matmul(
-            _dram(a, device), _dram(b, device), program_config=qsr.MatmulUnifiedProgramConfig()
+            _dram(a, device),
+            _dram(b, device),
+            program_config=qsr.MatmulUnifiedProgramConfig(
+                cores=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))})
+            ),
         )
 
 
