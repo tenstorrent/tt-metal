@@ -233,3 +233,17 @@ Next step (the wake once post1612.rc exists):
    0.49/0.29; background against dense; PSNR/PCC; VBench), NOT KNOWN, FILES, JOBS; say what changed at the top.
 4. `ttp note "ROWS: ..."` for the picture rows; `ttp obligation receipt o639 "<evidence>"` once the table is whole.
 5. Remove the lane `ll` and `tmp/m1612` folders and the local `ll` folders.
+
+## 04:47 EST 12-09 (run 6165, after the 4th compaction)
+
+- TABLE.txt: the seconds parts were rewritten at 04:45 EST (header, clips paragraph, THE TABLE's three seconds
+  columns, SECONDS WITH THE STAGE SPLIT, ONE TREE ONE BOX tail, OPEN CUTS AND THE GAP, NOT KNOWN, JOBS). Text before
+  this run: `/home/smarton/fasth3/data/t1612/TABLE.before-run6165.txt`. `ttp obligation progress o639` sent 04:45 EST
+  (next due 06:45 EST).
+- Still task 1605's in TABLE.txt (to replace at the wake): the picture columns of THE TABLE, "How to read the columns"
+  (VBench note), FLASH BY SEED twins, VBENCH BY SEED, WHAT THE PAIRS SHOW, FILES, header line.
+- `tt-project/t1612/table1612.py` prints the picture rows (one line a clip, one MEAN line per arm and kind) from
+  `measure/rows.json`, `measure/psnr.json` and the `VB` lines of `measure/vb/*.log`: run it first at the wake
+  (`python_env/bin/python -I tt-project/t1612/table1612.py`). Background column = `bg[0].ratio_mean` (line 1.10).
+- post1612 (detached, pid 325962) at 04:45 EST: both lanes `PACK_DONE bad=0`, rsync of the packed clips running.
+  Wake when `tt-project/state/runs/6165/post1612.rc` exists; then the steps of the 04:42 state block above.
