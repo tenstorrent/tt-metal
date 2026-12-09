@@ -286,6 +286,16 @@ assert (
     not TP_SHARD_KV or ADAPTER.supports_tp_shard_kv
 ), f"PREFILL_TP_SHARD_KV=1: model {ADAPTER.name!r} does not support a TP-deduped KV cache"
 CHUNK_TIMEOUT_SECONDS = float(os.environ.get("TT_PREFILL_CHUNK_TIMEOUT_SECONDS", 0))
+# Floor on Metal's operation timeout through model build, compile/warm-up and trace capture (_with_warmup_timeout). On a
+# mesh two processes co-own (SC4 seam stages), one can wait in a collective while its peer is still building or
+# JIT-compiling the same ops, so CI's per-op value (120 s) would kill a healthy job. 0 keeps the armed value.
+WARMUP_TIMEOUT_SECONDS = float(os.environ.get("TT_PREFILL_WARMUP_TIMEOUT_SECONDS", 600))
+_armed_op_timeout_seconds = 0.0  # Metal's operation timeout at mesh open (main()); 0 = off
+# CI's dispatch-timeout hook writes its tt-triage report to TRIAGE_OUTPUT_DIR. tt-run does not forward that name to the
+# ranks, so the launcher passes it as TT_TRIAGE_OUTPUT_DIR (run_multirank_pcc.sh); restore it here, before anything can
+# time out, so the hook (a child of this process) writes where the job uploads instead of to this rank's /tmp.
+if os.environ.get("TT_TRIAGE_OUTPUT_DIR") and not os.environ.get("TRIAGE_OUTPUT_DIR"):
+    os.environ["TRIAGE_OUTPUT_DIR"] = os.environ["TT_TRIAGE_OUTPUT_DIR"]
 # Env-overridable so re-bisecting does not need a rebuild. #54834's fix removed the AttnRes floor
 # that used to make this a narrow band; what is left is MLA's chunked-attention ceiling.
 _L1_SMALL_SIZE = int(os.environ.get("PREFILL_L1_SMALL_SIZE", ADAPTER.l1_small_size))
@@ -1058,6 +1068,19 @@ def _with_hang_timeout(mesh_device):
         ttnn.device.SetOperationTimeoutSeconds(mesh_device, saved)
 
 
+@contextlib.contextmanager
+def _with_warmup_timeout(mesh_device):
+    """Metal's operation timeout as armed at mesh open, raised to WARMUP_TIMEOUT_SECONDS, for the scope; never arms
+    one that was off."""
+    saved = ttnn.device.GetOperationTimeoutSeconds(mesh_device)
+    armed = _armed_op_timeout_seconds
+    ttnn.device.SetOperationTimeoutSeconds(mesh_device, max(armed, WARMUP_TIMEOUT_SECONDS) if armed else 0)
+    try:
+        yield
+    finally:
+        ttnn.device.SetOperationTimeoutSeconds(mesh_device, saved)
+
+
 def _chunk_rows(inp: ttnn.Tensor, k: int, rows: int) -> ttnn.Tensor:
     """Chunk k's rows; dim 2 is the sequence for both token rows and activations."""
     start = [0] * len(inp.shape)
@@ -1603,9 +1626,6 @@ def main() -> None:
         trace_region_size=_TRACE_REGION_SIZE,
     )
 
-    if CHUNK_TIMEOUT_SECONDS:
-        ttnn.device.SetOperationTimeoutSeconds(mesh_device, 0)
-
     hf_config = ADAPTER.load_hf_config()
     hf_config.max_seq_len = MAX_SEQ_LEN
 
@@ -1638,25 +1658,30 @@ def main() -> None:
         overlap_shared_expert_with_dispatch=os.environ.get("PREFILL_OVERLAP_SHARED_EXPERT", "1") == "1",
     )
 
-    runtime = ADAPTER.build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
-    if USE_TRACE and getattr(runtime, "capture_trace", None) is None:
-        raise RuntimeError(
-            f"PREFILL_USE_TRACE=1 but runtime {type(runtime).__name__} does not implement "
-            "capture_trace(kv_caches); run with PREFILL_USE_TRACE=0."
-        )
-    if FORWARD_CHUNKS > 1 and hasattr(runtime, "prefill_forward") != ADAPTER.supports_packed_forward:
-        raise RuntimeError(
-            f"PREFILL_FORWARD_TOKENS_BUDGET of {FORWARD_CHUNKS} chunks: adapter {ADAPTER.name!r} sets "
-            f"supports_packed_forward={ADAPTER.supports_packed_forward}, but runtime {type(runtime).__name__} "
-            f"{'implements' if hasattr(runtime, 'prefill_forward') else 'does not implement'} prefill_forward."
-        )
-    kv_caches = ADAPTER.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
-    # Every rank has built its model, and with it the cross-chip state its modules make at construction (global
-    # semaphores, exchange buffers peers write by address, e.g. AttnRes's), each reset or filled by a blocking write on
-    # this rank's own chips only. On a mesh several ranks drive, nothing else orders one rank's construction before
-    # another rank's first op that writes into it; a late rank's reset would erase what an early one already sent.
-    ttnn.distributed_context_barrier()
-    runtime.compile(kv_caches)
+    # Model build and compile/warm-up run under the warm-up timeout: see WARMUP_TIMEOUT_SECONDS.
+    global _armed_op_timeout_seconds
+    _armed_op_timeout_seconds = ttnn.device.GetOperationTimeoutSeconds(mesh_device)
+    with _with_warmup_timeout(mesh_device):
+        runtime = ADAPTER.build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
+        if USE_TRACE and getattr(runtime, "capture_trace", None) is None:
+            raise RuntimeError(
+                f"PREFILL_USE_TRACE=1 but runtime {type(runtime).__name__} does not implement "
+                "capture_trace(kv_caches); run with PREFILL_USE_TRACE=0."
+            )
+        if FORWARD_CHUNKS > 1 and hasattr(runtime, "prefill_forward") != ADAPTER.supports_packed_forward:
+            raise RuntimeError(
+                f"PREFILL_FORWARD_TOKENS_BUDGET of {FORWARD_CHUNKS} chunks: adapter {ADAPTER.name!r} sets "
+                f"supports_packed_forward={ADAPTER.supports_packed_forward}, but runtime {type(runtime).__name__} "
+                f"{'implements' if hasattr(runtime, 'prefill_forward') else 'does not implement'} prefill_forward."
+            )
+        kv_caches = ADAPTER.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
+        # Every rank has built its model, and with it the cross-chip state its modules make at construction
+        # (global semaphores, exchange buffers peers write by address, e.g. AttnRes's), each reset or filled by a
+        # blocking write on this rank's own chips only. On a mesh several ranks drive, nothing else orders one
+        # rank's construction before another rank's first op that writes into it; a late rank's reset would erase
+        # what an early one already sent.
+        ttnn.distributed_context_barrier()
+        runtime.compile(kv_caches)
 
     _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
 
@@ -1703,6 +1728,14 @@ def _serve_request(
     )
 
     ttnn.distributed_context_barrier()
+
+    # Metal's operation timeout (CI arms it, with tt-triage as the hook) stays on through model build and
+    # compile/warm-up (raised to the warm-up timeout), where nothing waits on a request. Turn it off only now: from
+    # here a rank can sit in a device op waiting for input (the stream services' socket ops), which that timer would
+    # take for a hang. A chunk's compute re-arms it as TT_PREFILL_CHUNK_TIMEOUT_SECONDS (_with_hang_timeout), and the
+    # deferred trace capture before the first chunk as the warm-up timeout (_capture_trace).
+    if CHUNK_TIMEOUT_SECONDS:
+        ttnn.device.SetOperationTimeoutSeconds(mesh_device, 0)
 
     h2d_service = None
     if is_first_rank:
@@ -1975,7 +2008,10 @@ def _serve_request(
         # send_warmup_inputs() tensors. The writers are _prepare_trace(), back in compile(), and prefill_chunk().
         if outbound.activation is not None:
             _forward_send_warmup(runtime, outbound, rank, send_indices)
-        runtime.capture_trace(kv_caches)
+        # The capture's warm forwards and collectives are device work like compile()'s, so they run under the warm-up
+        # timeout; the send warm-up above and the socket-op captures below wait on peer stages and stay outside it.
+        with _with_warmup_timeout(mesh_device):
+            runtime.capture_trace(kv_caches)
         # DRAM headroom per bank once caches, weights and the trace are resident: compared across ranks at the
         # same num_users, it shows which stage limits the slot count. print, as the ranks may log at ERROR.
         dram = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
