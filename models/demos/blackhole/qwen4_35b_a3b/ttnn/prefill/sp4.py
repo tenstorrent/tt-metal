@@ -342,8 +342,8 @@ class Sp4Backend:
                 v.trace_mark(what)
 
     # ---- driver.Backend
-    def begin(self, binding: Binding) -> None:
-        """New request: fresh carries only.  No lane reset is needed: the hand-off overwrites the lane's complete decode state (GDN state + the 3 live ring rows,
+    def begin(self, binding: Binding, tail=None) -> None:
+        """New request: fresh carries only (``tail`` = the n-gram history of a prompt resumed from the prefix cache: the 2 tokens before the resume point, passed to ``begin_request``).  No lane reset is needed: the hand-off overwrites the lane's complete decode state (GDN state + the 3 live ring rows,
         PLE ring, QSA rows [0, n) + index blocks + ring); rows >= n are never read.  A failed request leaves a lane nobody reads.
         """
         self._mark("begin: start (everything since the previous finish_request mark is before this)")
@@ -356,7 +356,7 @@ class Sp4Backend:
             self._mark("begin: PLE zero state allocated")
             self.states.append(st)
             if hasattr(v, "begin_request"):  # model-level per-request host state (the n-gram tail)
-                v.begin_request(binding)
+                v.begin_request(binding) if tail is None else v.begin_request(binding, tail=tail)
         self._n = 0
 
     def run_chunk(self, binding: Binding, inputs: ChunkInputs) -> None:

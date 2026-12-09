@@ -89,6 +89,9 @@ def width_buckets() -> tuple:
     return b
 
 
+NGRAM_TAIL = 2  # PLE n-gram history: the previous two raw tokens (ple_rows.initial_tail: len(multipliers) - 1)
+
+
 def grid_chunk(chunk: int = 4096) -> int:
     """Width of every FULL chunk of the cold plan = the record grid of the prefix cache (the widest bucket <= ``chunk`` when ``QWEN4_PF_WIDTH_BUCKETS`` is set, else ``chunk``)."""
     buckets = width_buckets()
@@ -347,7 +350,8 @@ class ChunkInputs:
 
 class Backend(Protocol):
     def begin(self, binding: Binding) -> None:
-        """Zero the lane's decode state (GDN S + ring, QSA slot bookkeeping, PLE ring) and allocate the chunk carries."""
+        """Zero the lane's decode state (GDN S + ring, QSA slot bookkeeping, PLE ring) and allocate the chunk carries.  A RESUMED prefill (``start`` > 0) calls ``begin(binding, tail=prompt[start - 2 : start])``:
+        the same, with the host n-gram history seeded from the prompt instead of EOS."""
 
     def run_chunk(self, binding: Binding, inputs: ChunkInputs) -> None:
         """40 layers over the chunk, storage-first (writes the lane's state as it goes); the carries stay inside the backend."""
@@ -431,13 +435,23 @@ class PrefillDriver:
         max_new_tokens: int = 0,
         user: int | None = None,
         vision=None,
+        start: int = 0,
+        restore: Callable | None = None,
+        on_chunk: Callable | None = None,
     ) -> PrefillResult:
-        """``vision`` = ``vision.VisionPrompt`` of an image request (its ``n`` must be the prompt length); the PLE rows are looked up on the RAW ids, placeholders included."""
+        """``vision`` = ``vision.VisionPrompt`` of an image request (its ``n`` must be the prompt length); the PLE rows are looked up on the RAW ids, placeholders included.
+
+        Prefix cache (P3): ``start`` = resume position (a multiple of ``ALIGN``, < n; tokens [0, start) are served by the lane's cached pages and a record): the plan is the cold plan's tail from ``start``, the PLE n-gram
+        history (host rows and the backend's) is seeded from ``prompt[start - 2 : start]``, ``restore(binding)`` runs right after ``backend.begin`` (it copies the record into the fresh carries) and
+        ``on_chunk(binding, chunk_end)`` after every chunk (the cache snapshots the carries at record positions).  An image request cannot resume.  ``start == 0`` is the call as it was before the cache.
+        """
         prompt = np.asarray(prompt_ids, dtype=np.int64)
         if vision is not None and vision.n != prompt.size:
             raise ValueError(f"vision prompt covers {vision.n} tokens, the prompt has {prompt.size}")
+        if start and vision is not None:
+            raise ValueError("an image request cannot resume from the prefix cache")
         self.slots.fit(prompt.size, max_new_tokens)
-        plan = plan_chunks(prompt.size, self.chunk, self.slots.slot_rows)
+        plan = plan_chunks(prompt.size, self.chunk, self.slots.slot_rows, start=start)  # validates ``start``
         binding = self.slots.bind(request_id, user)
         if self.pages is not None:
             try:
@@ -450,8 +464,15 @@ class PrefillDriver:
         self.state[request_id] = State.PREFILLING
         t_start, timings = time.perf_counter(), {}
         try:
-            self.backend.begin(binding)
+            if start:
+                self.backend.begin(binding, tail=prompt[start - NGRAM_TAIL : start].copy())
+            else:
+                self.backend.begin(binding)
+            if restore is not None:
+                restore(binding)
             tail = self.ple.initial_tail() if self.ple else None
+            if tail is not None and start:
+                tail = prompt[start - tail.size : start].copy()
             nxt = self.ple.submit(prompt[plan[0].start : plan[0].end], tail) if self.ple else None
             for c in plan:
                 if request_id in self._cancel:
@@ -466,6 +487,8 @@ class PrefillDriver:
                 self.backend.run_chunk(binding, self._inputs(c, prompt, rows, vision))
                 self.hooks.sync()
                 timings[f"chunk{c.index}_s"] = time.perf_counter() - t0
+                if on_chunk is not None:
+                    on_chunk(binding, c.end)
             token, report = self.backend.finish(binding, prompt.size)
             missing = sorted(set(handoff_names(self.layer_types)) - set(report) - {"position", "lane_live"})
             if missing:
