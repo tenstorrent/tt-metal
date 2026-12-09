@@ -121,3 +121,14 @@ Left (in order):
   (a dated addendum if the head's tip differs from 1eb139608025), then tests by id on yyz2-c31u02, `ttp checks`,
   opus ponytail review, `ttp push --detach` from the land-rung branch, `landed:` note, sulphur note (one more warm-up
   shape), LTX-RT-SERVE.txt line 1.
+
+## State at the hand-off of run 6381 (15:42 EST, 2026-12-09)
+
+- Resize cell: landed, f45ee407c95dc6400ca714e15b36277108b3f2db on ltx-rt; landed note, sulphur note cd734e5052ff4256 and LTX-RT-SERVE.txt line 1 done.
+- Rung cell: land head 88aa69b23bb02b1d58d4e553064782b46ffa4a54 (f45ee407c95d + f70f9cc2bc0e), 21 policy tests pass on yyz2-c31u02; no `ttp checks`, no review, no push yet.
+- f201 timing chain (`ttp detach t1667-f201`, pid 1807908) runs: job 604 (tag t1667-tm-a1) submitted 15:36 EST; at 15:40 EST the device was open and the reference read, no result file yet, f201 load 20.8.
+  The chain prints its last line (`CHAIN1667F DONE|FAILED|HELD`) into tt-project/state/runs/6381/t1667-f201.log only when it ends; per-job lines are in /home/smarton/fasth3/data/t1667/f201/<tag>.log.
+- Next step on wake: `tail -n 3 /home/smarton/fasth3/tt-metal/tt-project/state/runs/6381/t1667-f201.log`, then `cat /home/smarton/fasth3/data/t1667/f201/done`.
+  DONE: `ttp note "FIRST: ..."`, stop rule (saving under 1.5 s a step: nothing lands, undo and close ledger #8761 and #8760).
+  At or over 1.5 s: picture pair on a Beanfield box by chain1667.sh with head 88aa69b23bb0 (dated addendum to RULE-1667.txt for the tip f45ee407c95d), then the rung landing.
+  FAILED: read the job's flash.log on f201, fix drive1667.py, rsync to f201 in/t1667/, tp-commit, relaunch with T1667_GEN=b.
