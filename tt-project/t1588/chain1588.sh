@@ -28,6 +28,9 @@ mkdir -p $D/chain $D/out
 for i in $(seq 90); do
   M=$($SSH $BOX "cd $T && ls DONE-small DONE-build DONE-venv DONE-check DONE-flash DONE-base 2> /dev/null | wc -l") || M=no-ssh
   [ "$M" = 6 ] && break
+  # the import check of the copied build, once the copy has ended (CPU only, no device)
+  C=$($SSH $BOX "cd $T && if [ -e DONE-build ] && [ ! -e DONE-check ]; then bin/box1588.sh check > tmp/check.out 2>&1 || echo CHECK_BAD; fi")
+  [ "$C" = CHECK_BAD ] && { say "CHAIN_FAIL import check: $($SSH $BOX "tail -n 3 $T/tmp/check.out" | cut -c1-300)"; exit 3; }
   [ $i = 90 ] && { say "CHAIN_FAIL set-up markers: $M of 6 after 90 min"; exit 3; }
   sleep 60
 done
@@ -39,7 +42,7 @@ job() {  # job <tag> <label> [env file under tasks/]: 0 done, 7 stopped on time,
     $P/harness/bin/ttp occupancy $BOX --step test > $D/chain/$tag.occ 2>&1; rc=$?
     [ $rc = 0 ] || [ $rc = 75 ] || { say "$tag: occupancy check rc=$rc: $(tail -n 1 $D/chain/$tag.occ | cut -c1-200)"; return 90; }
     if [ $rc = 0 ]; then
-      $P/harness/bin/ttp lock $BOX -- $P/t1588/chain1588.sh _job $tag 570 "$@" > $D/chain/$tag.log 2>&1; rc=$?
+      $P/harness/bin/ttp lock $BOX -- $P/t1588/chain1588.sh _job $tag 570 $1 $PLAN "${@:2}" > $D/chain/$tag.log 2>&1; rc=$?
     fi
     [ $rc = 75 ] || break
     n=$((n + 1)); [ $n -ge 24 ] && break

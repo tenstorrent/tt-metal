@@ -50,7 +50,12 @@ sha)
   L=$T/in/${2:?list}; D=$T/${3:?folder}; M=$T/DONE-${4:?marker}
   [ -e $M ] && { echo "sha $4: already done"; exit 0; }
   cd $D || exit 3
-  F=$T/tmp/sha-$4.list; grep -E -- "${5:-.}" $L > $F; n=$(grep -c . $F)
+  case ${5:-.} in   # a part of the list by name: a regex with brackets does not survive the ssh command line
+  base) R='  \./(text_encoder|vae|audio_vae|processor|tokenizer|scheduler|audio_scheduler)/|  \./(model_index|modular_model_index)\.json$' ;;
+  transformer) R='  \./transformer/' ;;
+  *) R=${5:-.} ;;
+  esac
+  F=$T/tmp/sha-$4.list; grep -E -- "$R" $L > $F; n=$(grep -c . $F)
   [ "$n" -ge 1 ] || { echo "sha $4: no line of $2 matches"; exit 3; }
   if $LOW sha256sum -c --quiet $F; then echo "SHA_OK $4: $n files equal blx04's list"; touch $M; else echo "SHA_BAD $4"; exit 5; fi
   ;;

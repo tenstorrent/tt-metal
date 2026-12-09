@@ -58,12 +58,12 @@ weights)
   $X fetch flash; $X sha SHA256SUMS.flash models/flash flash
   $X fetch base
   "${RS[@]}" $H3/model_index.json $H3/modular_model_index.json $BOX:$T/models/minimax-h3/
-  $X sha SHA256SUMS.minimax-h3 models/minimax-h3 base '  \./(text_encoder|vae|audio_vae|processor|tokenizer|scheduler|audio_scheduler)/|  \./(model_index|modular_model_index)\.json$'
+  $X sha SHA256SUMS.minimax-h3 models/minimax-h3 base base
   ;;
 more)
   # what HyperFlow 8-step and H3 LightX2V load beside those: the base transformer (Hugging Face) and the two adapters (blx04)
   X="$SSH -o ServerAliveInterval=30 $BOX $T/bin/box1588.sh"
-  $X fetch transformer; $X sha SHA256SUMS.minimax-h3 models/minimax-h3 transformer '  \./transformer/'
+  $X fetch transformer; $X sha SHA256SUMS.minimax-h3 models/minimax-h3 transformer transformer
   $SSH $BOX "mkdir -p $T/models/lightx2v-h3-turbo"
   "${RS[@]}" /home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors \
     /home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors $BOX:$T/models/lightx2v-h3-turbo/
