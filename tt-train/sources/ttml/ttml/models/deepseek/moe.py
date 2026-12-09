@@ -36,7 +36,6 @@ from ttml.modules import AbstractModuleBase, Buffer, LinearLayer, ModuleList, Pa
 
 from .transformer import DeepSeekMLP
 from .autograd_ops import (
-    autograd_slice,
     autograd_sigmoid,
     autograd_softmax,
     moe_routing_normalize,
@@ -403,17 +402,13 @@ class MoE(AbstractModuleBase):
             if self.score_func == "sigmoid":
                 # routing_weights is already mask-zero'd for unselected
                 # experts, so no separate mask multiply needed.
-                rw_i = autograd_slice(
-                    routing_weights,
-                    [0, 0, 0, expert_idx],
-                    [B, 1, S, expert_idx + 1],
-                )
+                rw_i = ttml.ops.reshape.slice(routing_weights, 3, expert_idx, expert_idx + 1)
                 weighted = ttml.ops.binary.mul(expert_out, rw_i)
             else:
                 mask_narrow = ttnn.slice(expert_mask_all, [0, 0, 0, expert_idx], [B, 1, S, expert_idx + 1])
                 expert_mask = ttnn.repeat(mask_narrow, ttnn.Shape([1, 1, 1, dim]))
                 mask_tt = ttml.autograd.Tensor(expert_mask, False)
-                routing_weight = autograd_slice(routing_weights, [0, 0, 0, expert_idx], [B, 1, S, expert_idx + 1])
+                routing_weight = ttml.ops.reshape.slice(routing_weights, 3, expert_idx, expert_idx + 1)
                 weighted = ttml.ops.binary.mul(expert_out, routing_weight)
                 weighted = ttml.ops.binary.mul(weighted, mask_tt)
 

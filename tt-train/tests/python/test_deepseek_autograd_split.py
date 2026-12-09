@@ -2,12 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Parity tests for ``autograd_split`` against the ``autograd_slice`` it replaces.
+"""Parity tests for ``autograd_split`` against the slices it replaces.
 
 ``autograd_split`` is the efficient drop-in for splitting one tensor into
 contiguous chunks (used by the MLA kv_down path). It must be value- and
-gradient-identical to calling ``autograd_slice`` once per chunk, which is the
-reference these tests pin it to.
+gradient-identical to calling ``ttml.ops.reshape.slice`` once per chunk, which
+is the reference these tests pin it to.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import pytest
 
 import ttnn
 import ttml
-from ttml.models.deepseek.autograd_ops import autograd_slice, autograd_split
+from ttml.models.deepseek.autograd_ops import autograd_split
 
 
 # (shape, chunk sizes along dim, dim) -- chunks tile the whole axis.
@@ -72,11 +72,7 @@ def test_split_matches_slice(shape, sizes, dim):
         chunks = []
         offset = 0
         for size in sizes:
-            start = [0] * len(shape)
-            end = list(shape)
-            start[dim] = offset
-            end[dim] = offset + size
-            chunks.append(autograd_slice(leaf, start, end))
+            chunks.append(ttml.ops.reshape.slice(leaf, dim, offset, offset + size))
             offset += size
         return chunks
 
