@@ -15,6 +15,7 @@ from helpers.llk_params import (
 )
 from helpers.tile_constants import MAX_FACE_R_DIM, MAX_NUM_FACES
 
+from ...data_transfer_blocks.storage import flush_output_subnormals
 from ..chain import Chain, Reg, Registers, StageRecord
 from ..golden import OpConfig, check_source_layout, is_l1_image
 from .eltwise import EltwiseBinaryGolden
@@ -217,4 +218,6 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
             packed.extend(finished[Reg.OUT])
             if dest_out is not None:
                 dest_out.append(finished[Reg.DEST].flatten().float())
-        return self.blocks.unpack_from_l1(packed, out_format, **geometry)
+        return flush_output_subnormals(
+            self.blocks.unpack_from_l1(packed, out_format, **geometry), out_format
+        )

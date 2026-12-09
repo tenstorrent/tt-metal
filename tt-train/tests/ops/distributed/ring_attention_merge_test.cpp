@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Single-device tests for the online-softmax merge that ring attention runs after every ring
-// step (ttml::ops::distributed::detail::online_softmax_merge), against a float64 host reference.
+// step (ttml::ops::distributed::online_softmax_merge), against a float64 host reference.
 // Covers the "no contribution" lse of -inf on either side, lse values large enough that a naive
-// log(exp(a) + exp(b)) overflows FP32, large gaps between the two lse values, and a full ring of
-// merges compared with the direct softmax-weighted combination.
+// log(exp(a) + exp(b)) overflows FP32, large gaps between the two lse values, outputs large enough
+// that O_i - O overflows FP32, and a full ring of merges compared with the direct softmax-weighted
+// combination.
 
 #include <fmt/format.h>
 #include <gtest/gtest.h>
@@ -22,7 +23,7 @@
 
 #include "autograd/auto_context.hpp"
 #include "core/tt_tensor_utils.hpp"
-#include "ops/distributed/ring_attention_sdpa.hpp"
+#include "ops/distributed/ring_attention_utils.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
 
@@ -212,8 +213,8 @@ ErrorStats compare(const xt::xarray<float>& actual, const xt::xarray<double>& ex
 
 // Largest |actual - expected| / bound over the accumulator. The merge weight exp(l_i - L') inherits
 // the absolute FP32 rounding of the lse values, which grows with their magnitude (ulp(200) ~ 1.5e-5),
-// so the bound for a row is a few FP32 ulps of O plus a few ulps of that row's lse.
-double accum_error_over_bound(const xt::xarray<float>& actual, const MergeResult& ref) {
+// so the bound for a row is a few FP32 ulps of O plus a few ulps of that row's lse, for |O| <= scale.
+double accum_error_over_bound(const xt::xarray<float>& actual, const MergeResult& ref, double scale = 1.0) {
     const auto& shape = ref.accum.shape();
     const size_t B = shape[0], H = shape[1], S = shape[2], D = shape[3];
     double worst = 0.0;
@@ -221,7 +222,8 @@ double accum_error_over_bound(const xt::xarray<float>& actual, const MergeResult
         for (size_t h = 0; h < H; ++h) {
             for (size_t s = 0; s < S; ++s) {
                 const double bound =
-                    1.0e-6 + 4.0 * std::numeric_limits<float>::epsilon() * std::max(1.0, std::abs(ref.lse(b, h, s, 0)));
+                    scale * (1.0e-6 + 4.0 * std::numeric_limits<float>::epsilon() *
+                                          std::max(1.0, std::abs(ref.lse(b, h, s, 0))));
                 for (size_t d = 0; d < D; ++d) {
                     worst = std::max(worst, std::abs(actual(b, h, s, d) - ref.accum(b, h, s, d)) / bound);
                 }
@@ -229,6 +231,24 @@ double accum_error_over_bound(const xt::xarray<float>& actual, const MergeResult
         }
     }
     return worst;
+}
+
+// Rows whose step has no contribution (lse = -inf) must keep O and L bit for bit.
+void expect_skipped_rows_unchanged(
+    const xt::xarray<float>& accum, const xt::xarray<float>& lse, const MergeInputs& in) {
+    const auto& shape = in.accum.shape();
+    const size_t B = shape[0], H = shape[1], S = shape[2], D = shape[3];
+    for (size_t b = 0; b < B; ++b) {
+        for (size_t h = 0; h < H; ++h) {
+            for (size_t s = kSkippedStep; s < S; s += kRowKindCycle) {
+                ASSERT_EQ(lse(b, h, s, 0), in.running_lse(b, h, s, 0)) << "b " << b << " h " << h << " s " << s;
+                for (size_t d = 0; d < D; ++d) {
+                    ASSERT_EQ(accum(b, h, s, d), in.accum(b, h, s, d))
+                        << "b " << b << " h " << h << " s " << s << " d " << d;
+                }
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -274,8 +294,7 @@ TEST_P(RingAttentionMergeTest, SingleMergeMatchesReference) {
     DeviceMergeInputs dev = upload(in);
     const MergeResult ref = reference_merge(in);
 
-    ttml::ops::distributed::detail::online_softmax_merge(
-        dev.accum, dev.running_lse, dev.step_output, dev.intermediates);
+    ttml::ops::distributed::online_softmax_merge(dev.accum, dev.running_lse, dev.step_output, dev.intermediates);
     ASSERT_EQ(dev.accum.dtype(), ttnn::DataType::FLOAT32);
     ASSERT_EQ(dev.running_lse.dtype(), ttnn::DataType::FLOAT32);
     ASSERT_EQ(dev.accum.logical_shape(), ttnn::Shape({B, H, S, D}));
@@ -296,14 +315,82 @@ TEST_P(RingAttentionMergeTest, SingleMergeMatchesReference) {
     // lse up to ~200 here: both errors are measured relative to its magnitude.
     EXPECT_LE(accum_over_bound, 1.0);
     EXPECT_LT(lse_err.max_rel, 1.0e-6);
+    expect_skipped_rows_unchanged(accum, lse, in);
+}
 
-    // "No contribution" rows must be passed through untouched, bit for bit.
+// O and O_i of opposite signs with magnitudes in [2^127, 1.9 * 2^127]: O_i - O overflows FP32,
+// the merged result does not. Rows of every kind, so w = 0 and w = 1 are covered too.
+TEST_P(RingAttentionMergeTest, LargeOppositeSignOutputsStayFinite) {
+    if (ttml::autograd::ctx().get_device().arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "lerp fast_interpolate is implemented on Blackhole only";
+    }
+    using ttml::test_utils::make_uniform_xarray;
+    constexpr float kTwoPow127 = 0x1p127F;
+    const auto [B, H, S_param, D] = GetParam();
+    const uint32_t S = resolve_seq_len(S_param);
+    const std::array<size_t, 4> full_shape{B, H, S, D};
+    MergeInputs in = make_inputs(B, H, S, D, /*seed=*/11U);
+    const auto accum_mag = make_uniform_xarray<float>(full_shape, 1.0F, 1.9F, /*seed=*/21U);
+    const auto step_mag = make_uniform_xarray<float>(full_shape, 1.0F, 1.9F, /*seed=*/22U);
+    for (size_t i = 0; i < in.accum.size(); ++i) {
+        const float sign = in.accum.flat(i) < 0.0F ? -1.0F : 1.0F;
+        in.accum.flat(i) = sign * accum_mag.flat(i) * kTwoPow127;
+        in.step_output.flat(i) = -sign * step_mag.flat(i) * kTwoPow127;
+    }
+    DeviceMergeInputs dev = upload(in);
+    const MergeResult ref = reference_merge(in);
+
+    ttml::ops::distributed::online_softmax_merge(dev.accum, dev.running_lse, dev.step_output, dev.intermediates);
+
+    const auto accum = ttml::core::to_xtensor<float>(dev.accum);
+    const auto lse = ttml::core::to_xtensor<float>(dev.running_lse);
+    compare(accum, ref.accum);
+    const double accum_over_bound = accum_error_over_bound(accum, ref, /*scale=*/2.0 * kTwoPow127);
+    fmt::print("[large opposite-sign merge] accum error/bound {:.2f}\n", accum_over_bound);
+    EXPECT_LE(accum_over_bound, 1.0);
+    expect_skipped_rows_unchanged(accum, lse, in);
+}
+
+// Endpoints the default Blackhole lerp does not keep bit-exact: a skipped step (w = 0) over an
+// accumulator in [FLT_MIN, 2 * FLT_MIN), which it flushes to zero, and a first merge (w = 1) over a
+// nonzero accumulator much larger than the step output.
+TEST_P(RingAttentionMergeTest, SkippedAndFirstStepsAreBitExact) {
+    if (ttml::autograd::ctx().get_device().arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "lerp fast_interpolate is implemented on Blackhole only";
+    }
+    using ttml::test_utils::make_uniform_xarray;
+    constexpr float kFltMin = std::numeric_limits<float>::min();
+    const auto [B, H, S_param, D] = GetParam();
+    const uint32_t S = resolve_seq_len(S_param);
+    MergeInputs in = make_inputs(B, H, S, D, /*seed=*/13U);
+    const auto mag = make_uniform_xarray<float>(std::array<size_t, 4>{B, H, S, D}, 1.0F, 1.9F, /*seed=*/23U);
     for (uint32_t b = 0; b < B; ++b) {
         for (uint32_t h = 0; h < H; ++h) {
-            for (uint32_t s = kSkippedStep; s < S; s += kRowKindCycle) {
-                ASSERT_EQ(lse(b, h, s, 0), in.running_lse(b, h, s, 0)) << "b " << b << " h " << h << " s " << s;
+            for (uint32_t s = 0; s < S; ++s) {
                 for (uint32_t d = 0; d < D; ++d) {
-                    ASSERT_EQ(accum(b, h, s, d), in.accum(b, h, s, d))
+                    float& accum = in.accum(b, h, s, d);
+                    if (s % kRowKindCycle == kSkippedStep) {
+                        accum = (accum < 0.0F ? -kFltMin : kFltMin) * mag(b, h, s, d);
+                    } else if (s % kRowKindCycle == kFirstMerge) {
+                        accum = (in.step_output(b, h, s, d) < 0.0F ? 1.0e4F : -1.0e4F) * mag(b, h, s, d);
+                    }
+                }
+            }
+        }
+    }
+    DeviceMergeInputs dev = upload(in);
+
+    ttml::ops::distributed::online_softmax_merge(dev.accum, dev.running_lse, dev.step_output, dev.intermediates);
+
+    const auto accum = ttml::core::to_xtensor<float>(dev.accum);
+    const auto lse = ttml::core::to_xtensor<float>(dev.running_lse);
+    expect_skipped_rows_unchanged(accum, lse, in);
+    for (uint32_t b = 0; b < B; ++b) {
+        for (uint32_t h = 0; h < H; ++h) {
+            for (uint32_t s = kFirstMerge; s < S; s += kRowKindCycle) {
+                ASSERT_EQ(lse(b, h, s, 0), in.intermediates(b, h, s, 0)) << "b " << b << " h " << h << " s " << s;
+                for (uint32_t d = 0; d < D; ++d) {
+                    ASSERT_EQ(accum(b, h, s, d), in.step_output(b, h, s, d))
                         << "b " << b << " h " << h << " s " << s << " d " << d;
                 }
             }
@@ -338,8 +425,7 @@ TEST_P(RingAttentionMergeTest, RingOfMergesMatchesDirectCombination) {
         const RingStepInputs in = make_ring_step_inputs(step_lse, D, /*seed=*/102U + 10U * step);
         step_outputs.push_back(in.step_output);
         step_lses.push_back(step_lse);
-        ttml::ops::distributed::detail::online_softmax_merge(
-            accum, running_lse, in.dev_step_output, in.dev_intermediates);
+        ttml::ops::distributed::online_softmax_merge(accum, running_lse, in.dev_step_output, in.dev_intermediates);
     }
 
     xt::xarray<double> ref_accum = xt::zeros<double>(full_shape);

@@ -371,10 +371,22 @@ def _perf_metrics(spans, chunk_size, pipeline_ranks, probe_chunks=None, chunks_p
         # against the time of a 2-chunk tail forward. One chunk per forward leaves lo and hi as they are.
         lo = max((i for i in forward_ends if i <= lo), default=forward_ends[0])
         hi = min((i for i in forward_ends if i >= hi), default=forward_ends[-1])
-        if hi <= lo:  # both ends on one forward end (the first probe, cpf > window): take a neighbour
-            later = [i for i in forward_ends if i > lo]
+        # Every window must hold at least min_fwds retire intervals. Unpacked, one interval is a chunk and a
+        # window clipped at the request's edge still holds four. Packed, a clipped window can hold a single
+        # forward (the first probe: chunks 3 -> 7; the last: 403 -> 407 at 4 a forward), so one slow
+        # interval, such as the first forward after pipeline fill, sets the probe. Widen it away from the
+        # edge to two forwards, as many as an interior window holds at up to 4 chunks a forward (wider packing
+        # can widen interior windows too). A request of two forwards has one interval, and reports it.
+        min_fwds = 2 if cpf > 1 else 1
+        while sum(1 for i in forward_ends if lo < i <= hi) < min_fwds:
+            later = [i for i in forward_ends if i > hi]
             earlier = [i for i in forward_ends if i < lo]
-            lo, hi = (lo, later[0]) if later else ((earlier[-1], lo) if earlier else (lo, hi))
+            if later:
+                hi = later[0]
+            elif earlier:
+                lo = earlier[-1]
+            else:
+                break
         if hi - lo < 1 or end[hi] <= end[lo]:
             out.append(f"  throughput {lbl:>14} (chunk {d:>3}): {'-':>12}")
             continue
