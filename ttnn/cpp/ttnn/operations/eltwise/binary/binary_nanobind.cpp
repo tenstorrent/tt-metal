@@ -275,9 +275,9 @@ void bind_binary_inplace_operation(
             input_tensor_b (ttnn.Tensor or Number): the input tensor.
 
         Keyword args:
-            activations (List[str], optional): list of activation functions to apply to the output tensor. Defaults to `None`.
-            input_tensor_a_activations (List[str], optional): list of activation functions to apply to input_a. Defaults to `None`.
-            input_tensor_b_activations (List[str], optional): list of activation functions to apply to input_b. Defaults to `None`.
+            activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to the output tensor. Defaults to `[]`.
+            input_tensor_a_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_a. Defaults to `[]`.
+            input_tensor_b_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_b. Defaults to `[]`.
             sub_core_grids (CoreRangeSet, optional): sub core grids. Defaults to `None`.
             sub_device_id (ttnn.SubDeviceId, optional): sub device ID for core resolution. Mutually exclusive with sub_core_grids. Defaults to `None`.
 
@@ -356,9 +356,9 @@ void bind_binary_operation(
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
             dtype (ttnn.DataType, optional): data type for the output tensor. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
-            activations (List[str], optional): list of activation functions to apply to the output tensor. Defaults to `None`.
-            input_tensor_a_activations (List[str], optional): list of activation functions to apply to input_a. Defaults to `None`.
-            input_tensor_b_activations (List[str], optional): list of activation functions to apply to input_b. Defaults to `None`.
+            activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to the output tensor. Defaults to `[]`.
+            input_tensor_a_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_a. Defaults to `[]`.
+            input_tensor_b_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_b. Defaults to `[]`.
             sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
             sub_device_id (ttnn.SubDeviceId, optional): sub device ID for core resolution. Mutually exclusive with sub_core_grids. Defaults to `None`.
 
@@ -446,9 +446,9 @@ void bind_binary_gcd_lcm_operation(
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
             dtype (ttnn.DataType, optional): data type for the output tensor. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
-            activations (List[str], optional): list of activation functions to apply to the output tensor. Defaults to `None`.
-            input_tensor_a_activations (List[str], optional): list of activation functions to apply to input_a. Defaults to `None`.
-            input_tensor_b_activations (List[str], optional): list of activation functions to apply to input_b. Defaults to `None`.
+            activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to the output tensor. Defaults to `[]`.
+            input_tensor_a_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_a. Defaults to `[]`.
+            input_tensor_b_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_b. Defaults to `[]`.
 
 
         Returns:
@@ -515,9 +515,9 @@ void bind_binary_unary_max_operation(
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
             dtype (ttnn.DataType, optional): data type for the output tensor. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
-            activations (List[str], optional): list of activation functions to apply to the output tensor. Defaults to `None`.
-            input_tensor_a_activations (List[str], optional): list of activation functions to apply to input_a. Defaults to `None`.
-            input_tensor_b_activations (List[str], optional): list of activation functions to apply to input_b. Defaults to `None`.
+            activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to the output tensor. Defaults to `[]`.
+            input_tensor_a_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_a. Ignored when input_b is a scalar. Defaults to `[]`.
+            input_tensor_b_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_b. Ignored when input_b is a scalar. Defaults to `[]`.
 
 
         Returns:
@@ -599,9 +599,9 @@ void bind_binary_unary_operation(
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
             dtype (ttnn.DataType, optional): data type for the output tensor. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
-            activations (List[str], optional): list of activation functions to apply to the output tensor. Defaults to `None`.
-            input_tensor_a_activations (List[str], optional): list of activation functions to apply to input_a. Defaults to `None`.
-            input_tensor_b_activations (List[str], optional): list of activation functions to apply to input_b. Defaults to `None`.
+            activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to the output tensor. Defaults to `[]`.
+            input_tensor_a_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_a. Ignored when input_b is a scalar. Defaults to `[]`.
+            input_tensor_b_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_b. Ignored when input_b is a scalar. Defaults to `[]`.
             fast_and_approximate_mode (bool, optional): Use the fast and approximate mode. Defaults to `{9}`.
 
 
@@ -756,9 +756,9 @@ void bind_bitwise_binary_ops_operation(
         Keyword args:
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
-            activations (List[str], optional): list of activation functions to apply to the output tensor. Defaults to `None`.
-            input_tensor_a_activations (List[str], optional): list of activation functions to apply to input_a. Defaults to `None`.
-            input_tensor_b_activations (List[str], optional): list of activation functions to apply to input_b. Defaults to `None`.
+            activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to the output tensor. Defaults to `[]`.
+            input_tensor_a_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_a. Defaults to `[]`.
+            input_tensor_b_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_b. Defaults to `[]`.
             sub_core_grids (ttnn.CoreRangeSet, optional): restrict execution to a subset of cores (e.g. for subdevice use). Defaults to `None`.
             sub_device_id (ttnn.SubDeviceId, optional): sub device ID — the op resolves cores internally. Mutually exclusive with sub_core_grids. Defaults to `None`.
 
@@ -1908,9 +1908,9 @@ void bind_inplace_operation(
             input_tensor_b (ttnn.Tensor or Number): the input tensor, passed as `input_b`.
 
         Keyword Args:
-            activations (List[str], optional): list of activation functions to apply to the output tensor. Defaults to `None`.
-            input_tensor_a_activations (List[str], optional): list of activation functions to apply to input_a. Defaults to `None`.
-            input_tensor_b_activations (List[str], optional): list of activation functions to apply to input_b. Defaults to `None`.
+            activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to the output tensor. Defaults to `[]`.
+            input_tensor_a_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_a. Defaults to `[]`.
+            input_tensor_b_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_b. Defaults to `[]`.
             sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
             sub_device_id (ttnn.SubDeviceId, optional): sub device ID for core resolution. Mutually exclusive with sub_core_grids. Defaults to ``None``.
 
@@ -1995,9 +1995,9 @@ void bind_inplace_operation_with_fast_approx(
 
         Keyword args:
             fast_and_approximate_mode (bool, optional): Use the fast and approximate mode. Defaults to `{8}`.
-            activations (List[str], optional): list of activation functions to apply to the output tensor. Defaults to `None`.
-            input_tensor_a_activations (List[str], optional): list of activation functions to apply to input_a. Defaults to `None`.
-            input_tensor_b_activations (List[str], optional): list of activation functions to apply to input_b. Defaults to `None`.
+            activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to the output tensor. Defaults to `[]`.
+            input_tensor_a_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_a. Defaults to `[]`.
+            input_tensor_b_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_b. Defaults to `[]`.
             sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
             sub_device_id (ttnn.SubDeviceId, optional): sub device ID for core resolution. Mutually exclusive with sub_core_grids. Defaults to ``None``.
 
