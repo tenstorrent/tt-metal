@@ -182,8 +182,6 @@ class Magi2Pipeline:
         self.audio_decoder = None
         self.timings: dict[str, float] = {}
 
-    # ------------------------------------------------------------ text
-
     def _tokenizer(self):
         from tokenizers import Regex, pre_tokenizers
         from transformers import AutoTokenizer
@@ -231,8 +229,6 @@ class Magi2Pipeline:
         gc.collect()
         row.quiesce_devices()
         return out
-
-    # ------------------------------------------------------------ preview
 
     def load_transformer(self, cache_dir: str | None = None) -> None:
         """From `cache_dir` (tensorbin files, Magi2PreviewTransformer.save_cache) when it holds a complete cache, else
@@ -297,8 +293,6 @@ class Magi2Pipeline:
         self.timings["preview_s_per_step"] = self.timings["preview_denoise_s"] / steps
         return latent, audio
 
-    # ------------------------------------------------------------ refiner
-
     def load_refiner(self, cache_dir: str | None = None) -> None:
         """The refiner DiT from `cache_dir` (Magi2RefinerTransformer.save_cache) when complete, else from
         `<checkpoint>/refiner` (writing the cache when `cache_dir` is given)."""
@@ -355,8 +349,6 @@ class Magi2Pipeline:
         self.timings["refiner_denoise_s"] = time.time() - t0
         self.timings["refiner_s_per_step"] = self.timings["refiner_denoise_s"] / steps
         return x
-
-    # ------------------------------------------------------------ decoders
 
     def load_vae(self) -> None:
         """TurboVAED on the whole mesh: frame height over axis 0, width over axis 1."""
@@ -456,8 +448,6 @@ class Magi2Pipeline:
         audio = wave[0].T.numpy()
         self.timings["audio_decode_s"] = time.time() - t0
         return resample(audio, int(audio.shape[0] * 441 / 512)).astype(np.float32)
-
-    # ------------------------------------------------------------ end to end
 
     def __call__(self, prompt: str, *, seed: int = 42, refine: bool = True, decode_audio: bool = True) -> dict:
         """prompt -> {"video": uint8 (T, H, W, 3) at "fps", "video_latent", "audio_latent"[, "preview_latent"]

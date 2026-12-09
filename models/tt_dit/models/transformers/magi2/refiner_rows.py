@@ -46,9 +46,6 @@ def _matmul(x: ttnn.Tensor, w: ttnn.Tensor, compute) -> ttnn.Tensor:
     return matmul(x, w, compute=compute, dtype=ttnn.bfloat16)
 
 
-# ---------------------------------------------------------------- row-split tensors
-
-
 def rs_axes(layout) -> list:
     axes = [None, None, None, None]
     axes[0], axes[2] = layout.tp_axis, layout.sp_axis
@@ -84,9 +81,6 @@ def all_to_all(layout, x: ttnn.Tensor, *, in_dim: int, out_dim: int) -> ttnn.Ten
         x, in_dim=in_dim, out_dim=out_dim, num_links=ccl.num_links, memory_config=ttnn.DRAM_MEMORY_CONFIG,
         topology=ccl.topology, cluster_axis=layout.tp_axis,
     )  # fmt: skip
-
-
-# ---------------------------------------------------------------- full weights from the TP shards
 
 
 def _gather(layout, w: ttnn.Tensor, dim: int) -> ttnn.Tensor:

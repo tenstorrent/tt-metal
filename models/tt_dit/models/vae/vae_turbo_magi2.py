@@ -33,8 +33,7 @@ from ...utils.substate import rename_substate
 from .vae_ltx import LTXCausalConv3d
 
 # bf16 conv3d blockings (C_in_block, C_out_block, T_out_block, H_out_block, W_out_block) by aligned (C_in, C_out,
-# kernel). Conservative, not swept: utils/conv3d.py has no entry for most of these channel pairs, and its hardcoded
-# default (C_in_block = C_in) overflows L1 at 512 inputs. C_in_block 256 at 512 x 3x3x3 is the LTX fallback's choice.
+# kernel): utils/conv3d.py's default (C_in_block = C_in) overflows L1 at 512 inputs.
 _BLOCKINGS = {
     (64, 512, (3, 3, 3)): (64, 128, 1, 2, 2),  # conv_in
     (512, 512, (3, 3, 3)): (256, 32, 1, 1, 1),  # mid block, up block 0
@@ -56,8 +55,7 @@ _BLOCKINGS = {
 }
 
 
-# Per-shape blockings at the production size (refined 1088x1920 on the 4x8 mesh), from a one-chip HiFi4 conv3d sweep at
-# the middle-chunk shapes: ((C_in, C_out, kernel), per-device input height (0: any)) -> blocking.
+# Per-shape blockings at the production size: ((C_in, C_out, kernel), per-device input height (0: any)) -> blocking.
 _SHAPE_BLOCKINGS: dict = {
     ((512, 512, (3, 3, 3)), 17): (128, 64, 3, 4, 8),  # mid block
     ((512, 512, (3, 3, 3)), 34): (128, 64, 6, 4, 8),  # up block 0

@@ -2,13 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MAGI-2 end to end on a 4x8 Blackhole Galaxy at the test size (1 s clip): prompt -> Qwen3.5 text encoder -> preview
-DiT (UniPC, 100 steps, CFG) -> TurboVAED video (896x512) and Oobleck audio; the refined variant adds the refiner DiT
-(1920x1088). Ball-park correctness as in test_pipeline_wan.py: the mean CLIP score over 8 evenly spaced frames clears
-a floor. Frames, video and audio are written to MAGI2_OUTPUT (default: the test's tmp dir).
-
-The DiTs load from tensorbin caches (MAGI2_DIT_CACHE, MAGI2_REFINER_CACHE), built once by test_build_dit_cache /
-test_build_refiner_cache from the checkpoint.
+"""MAGI-2 end to end at the test size (1 s clip): the mean CLIP score over 8 frames must clear a floor.
 
 Run: MAGI2_CKPT=<sand-ai/MAGI-2-preview dir> MAGI2_TEXT_ENCODER=<Qwen3.5-27B dir> MAGI2_DIT_CACHE=<dir>
      [MAGI2_REFINER_CACHE=<dir>] [MAGI2_OUTPUT=<dir>] pytest models/tt_dit/tests/models/magi2/test_pipeline_magi2.py
@@ -77,7 +71,6 @@ def _output_dir(tmp_path, name: str) -> str:
 @MESH
 @pytest.mark.timeout(3600)
 def test_build_dit_cache(mesh_device):
-    """Converts the preview checkpoint once and writes the tensorbin cache (~14 min)."""
     cache = os.environ.get("MAGI2_DIT_CACHE")
     if not cache:
         pytest.skip("set MAGI2_DIT_CACHE")
@@ -89,7 +82,6 @@ def test_build_dit_cache(mesh_device):
 @MESH
 @pytest.mark.timeout(2700)
 def test_build_refiner_cache(mesh_device):
-    """Converts the refiner checkpoint (`refiner/`, 13 GB) once and writes its tensorbin cache."""
     cache = os.environ.get("MAGI2_REFINER_CACHE")
     if not cache:
         pytest.skip("set MAGI2_REFINER_CACHE")
@@ -134,7 +126,6 @@ def _write_video(frames: np.ndarray, fps: float, out_dir: str, audio: np.ndarray
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize("low_precision", [False, True], ids=["lossless", "low_precision"])
 def test_pipeline_magi2(mesh_device, low_precision, tmp_path):
-    """Preview pipeline at the test size: text encoder, 100 preview steps, video and audio decode."""
     out_dir = _output_dir(tmp_path, "low_precision" if low_precision else "lossless")
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), config=Magi2Config(seconds=TEST_SECONDS),
                          text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"), low_precision=low_precision)  # fmt: skip
@@ -160,8 +151,6 @@ def test_pipeline_magi2(mesh_device, low_precision, tmp_path):
 @MESH
 @pytest.mark.timeout(3600)
 def test_pipeline_magi2_refined(mesh_device, tmp_path):
-    """Refined pipeline at the test size: preview latent -> refiner (1920x1088, 5 steps, CFG 2) -> TurboVAED at
-    25 fps (7 refined latent frames, 25 frames)."""
     refiner_cache = os.environ.get("MAGI2_REFINER_CACHE")
     if not refiner_cache:
         pytest.skip("set MAGI2_REFINER_CACHE (test_build_refiner_cache writes it)")
@@ -203,8 +192,6 @@ def _reference_scheduler_class():
 
 
 def test_scheduler_matches_reference():
-    """flow_unipc_scheduler + set_flow_timesteps against the reference `sampler.FlowUniPCMultistepScheduler` (shift
-    7, 100 steps): timesteps, sigmas and a 100-step trajectory with a deterministic stand-in model. No device."""
     ref = _reference_scheduler_class()()
     ref.set_timesteps(100, device="cpu", shift=7.0)
     ours = flow_unipc_scheduler(7.0)

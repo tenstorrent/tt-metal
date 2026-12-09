@@ -2,10 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MAGI-2 preview MoE (moe_magi2.py) on a 4x8 Blackhole Galaxy vs torch: the MoE layer (layer 2, seeded random
-weights at trained-model scale) against the reference module on CPU (`reference_shim_magi2.py`; MAGI2_CODE = the
-SandAI-org/MAGI-2-preview clone), at the 1 s test size. The router, routing index, experts and combine ops have their
-own tests (tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/).
+"""MAGI-2 preview MoE layer on a 4x8 Blackhole Galaxy vs the CPU reference.
 
 Run: MAGI2_CODE=<clone> pytest models/tt_dit/tests/models/magi2/test_moe_magi2.py
 """
@@ -31,8 +28,7 @@ GALAXY = pytest.mark.parametrize(
     indirect=True,
 )
 SP_AXIS, TP_AXIS, NUM_LINKS = 1, 0, 2
-# The routed experts at HiFi2 (the lossless default) put the MoE layer's RMSE/std at ~1.1 % (0.6 % with HiFi4
-# experts): the layer's bar is 1.5 % instead of the bf16 modules' 1 %.
+# The routed experts at HiFi2 put the MoE layer's error above the bf16 modules' 1 % bar.
 MOE_RMSE = 0.015
 VIDEO_TOKENS, AUDIO_TOKENS, TEXT_TOKENS = 8 * 16 * 28, 250, 98  # the 1 s test size
 
@@ -102,12 +98,8 @@ class PreviewRows:
 @GALAXY
 @pytest.mark.timeout(1800)
 def test_moe_layer(mesh_device):
-    """MoE layer 2: 12 heads x 256 experts, top-6, with the shared and per-modality shared experts.
-
-    The router input is the split linear's bf16 output, whose rounding differs between device and CPU, so near-tied
-    6th / 7th experts flip for a fraction of (head, token). Asserted: top-6 agreement >= 99 %, and the output against
-    the reference fed the device's expert choice (its own probabilities). The independent comparison is recorded.
-    Then the low-precision configuration of the routed experts (LoFi, bfloat8_b weights) on the same routing."""
+    """Near-tied 6th / 7th experts can flip (the router input's bf16 rounding differs from CPU), so the output is
+    checked against the reference fed the device's expert choice."""
     P, _ = shim.load()
     gen = torch.Generator().manual_seed(30)
     torch_moe = P.TransformerLayer(shim.preview_config(), 2).mlp.eval()

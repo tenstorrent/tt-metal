@@ -2,14 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""unified_routed_expert_moe's precise mode, single chip.
-
-A compute_kernel_config with fp32_dest_acc_en=True (HiFi2 or HiFi4) runs the experts with fp32 DEST and fp32 K-loop
-partials, bf16 tilized x and bf16 intermediates: the bf16-in / fp32-accumulate numerics of a reference expert. Each
-case runs bf16 weights over ragged per-expert token counts (row-major x read through x_row_index, row-major bf16
-output) and checks every expert's rows against an fp32 torch reference, with the default LoFi mode alongside for
-comparison.
-"""
+"""unified_routed_expert_moe's precise mode (fp32_dest_acc_en=True) against an fp32 torch reference, single chip."""
 
 import pytest
 import torch

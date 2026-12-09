@@ -207,9 +207,6 @@ class RefinerLayer(Module):
         return out, ss
 
 
-# ---------------------------------------------------------------- whole model
-
-
 def _coords(shape, ref_shape, offset_thw=(0, 0, 0)) -> torch.Tensor:
     """`refiner_data_proxy.get_coords`: rows (t, h, w, T, H, W, ref_T, ref_H, ref_W) over a (T, H, W) grid, fp32."""
     rng = [torch.arange(n, dtype=torch.float32) + o for n, o in zip(shape, offset_thw)]

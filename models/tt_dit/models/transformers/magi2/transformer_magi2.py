@@ -476,9 +476,6 @@ class PreviewBlock(Module):
         return s
 
 
-# ---------------------------------------------------------------- whole model
-
-
 def get_coords(shape, ref_shape, offset_thw=(0, 0, 0)) -> torch.Tensor:
     """`magi2_preview.get_coords`: rows (t, h, w, T, H, W, ref_T, ref_H, ref_W) over a (T, H, W) grid, fp32."""
     rng = [torch.arange(n, dtype=torch.float32) + o for n, o in zip(shape, offset_thw)]
@@ -591,8 +588,6 @@ class Magi2PreviewTransformer(Module):
     def cfg_sequences(self, video_thw: tuple[int, int, int], n_audio: int, n_texts) -> list[PreviewSequence]:
         """The CFG pair's sequences (one per text length)."""
         return [self.sequence(video_thw, n_audio, n) for n in n_texts]
-
-    # ------------------------------------------------------------ loading
 
     @staticmethod
     def remap_router_bias(state: dict[str, torch.Tensor]) -> None:
@@ -709,8 +704,6 @@ class Magi2PreviewTransformer(Module):
                 mod._sdpa_configs = {}
         self.low_precision = True
         logger.info("preview DiT: low-precision configuration")
-
-    # ------------------------------------------------------------ forward
 
     def prepare_text(self, seq: PreviewSequence, text_feat: torch.Tensor) -> ttnn.Tensor:
         """Text rows of the PreAdapter output (fp32 [1, 1, padded, 12288], zero on other rows), once per prompt."""

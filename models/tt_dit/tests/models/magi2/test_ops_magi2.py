@@ -2,10 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MAGI-2 operations on device vs the CPU references of `reference_magi2.py`: the mHC Sinkhorn and the ring attention
-with sinks. Inputs are synthetic at the model's scale; preview-size cases need MAGI2_FULL_SIZE=1.
-
-Run: pytest models/tt_dit/tests/models/magi2/test_ops_magi2.py (Sinkhorn on one chip, attention on a 4x8 Galaxy).
+"""MAGI-2 mHC Sinkhorn and ring attention with sinks vs `reference_magi2.py`. Preview-size cases need MAGI2_FULL_SIZE=1.
 """
 
 from __future__ import annotations
@@ -28,11 +25,10 @@ from models.tt_dit.utils.padding import get_padded_vision_seq_len
 from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
 FP32_PCC, FP32_RMSE = 0.99999, 0.005
-# Long-sequence bf16 attention on structured inputs: ttnn SDPA's measured floor (PCC 0.99984-0.99988, RMSE/std
-# 1.7-1.8 %, the same at HiFi2 and HiFi4: the bf16 scores).
+# Long-sequence bf16 attention on structured inputs: the bf16 scores' floor, the same at HiFi2 and HiFi4.
 ATTN_PCC, ATTN_RMSE = 0.9998, 0.02
-# i.i.d. inputs and sinks that take most of the softmax mass: the output is an average of unrelated vectors close to
-# zero, so bf16 rounding is a larger share of it (measured PCC >= 0.99956, RMSE/std <= 3.4 %).
+# i.i.d. inputs and sinks that take most of the softmax mass: the output is close to zero, so bf16 rounding is a
+# larger share of it.
 LOOSE_PCC, LOOSE_RMSE = 0.999, 0.04
 
 PREVIEW_TOKENS = 57344 + 250 + 512  # video (32 x 32 x 56) + audio + text
@@ -64,7 +60,6 @@ SP_AXIS, TP_AXIS, NUM_LINKS = 1, 0, 2
     ],
 )
 def test_mhc_sinkhorn(mesh_device, tokens, spread):
-    """20 Sinkhorn iterations on per-token 4x4 matrices; `spread` is the std of the affine logits."""
     gen = torch.Generator().manual_seed(1)
     alpha, matmul_scale = 0.8, 12288**-0.5
     x = torch.randn(tokens, 4, 4, generator=gen) * spread / (alpha * matmul_scale)
@@ -113,11 +108,7 @@ def _reference_lse_attention(q, k, v, scale, chunk=256):
 @pytest.mark.parametrize("kv_dtype", ["bf16", "bf8"])
 @pytest.mark.parametrize("extra", [False, True], ids=["grid", "extra_cores"])
 def test_ring_attention_sink(mesh_device, tokens, inputs, softmax, kv_dtype, extra):
-    """The preview attention: 24 heads x 128, non-causal ring attention over SP 8, heads over TP 4, one sink logit per
-    head, HiFi2. Softmax: online, or the fixed offset of the inputs' score bound (as the model's from its q / k norm
-    weights). K / V in bf16 or bf8 (the reference then gets the same bf8 values). extra: the CCL row's free cores
-    also run attention. Sinks: the checkpoint's, and stress sinks around each head's log-sum-exp (5 % to 95 % of the
-    softmax mass, so a wrong sink correction cannot hide). Compared on 2048 sampled rows."""
+    """Stress sinks hold 5 % to 95 % of the softmax mass, so a wrong sink correction cannot hide."""
     heads = 24
     sp = tuple(mesh_device.shape)[SP_AXIS]
     scale = HEAD_DIM**-0.5

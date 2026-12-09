@@ -2,15 +2,9 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MAGI-2 preview DiT on a 4x8 Blackhole Galaxy (SP 8 on axis 1, TP 4 on axis 0): the modules vs the reference's own
-torch modules on CPU (`reference_shim_magi2.py`, MAGI2_CODE = a SandAI-org/MAGI-2-preview clone at f68a0f9), and the
-fused kernels vs the ttnn op chains they replace (bitwise) or torch.
-
-Test geometry: video (8, 16, 28) = 3,584 tokens + 250 audio + 98 text (512 rows per device), the production token
-order at 1/15 of the full size. Weights are seeded random at trained-model scale (`shim.randomize_`); attention
-inputs are structured (low-rank token features, k projection = q projection + 15 % noise) so attention is peaked as
-in a trained model. Bars: bf16 PCC 0.9999 / RMSE/std 1 %, fp32 0.99999 / 0.5 %, modules with attention the bf16 SDPA
-floor 0.9998 / 2 %. Real-weight tests need MAGI2_CKPT; the full step also MAGI2_FULL_SIZE=1.
+"""MAGI-2 preview DiT on a 4x8 Blackhole Galaxy vs the reference's torch modules (MAGI2_CODE), and the fused kernels
+vs the ttnn op chains they replace. Attention inputs are structured so attention is peaked as in a trained model.
+Real-weight tests need MAGI2_CKPT; the full step also MAGI2_FULL_SIZE=1.
 """
 
 from __future__ import annotations
@@ -78,9 +72,6 @@ FP32 = dict(pcc=0.99999, relative_rmse=0.005)
 ATTN = dict(pcc=0.9998, relative_rmse=0.02)
 PREVIEW_VIDEO, PREVIEW_AUDIO, PREVIEW_TEXT = (8, 16, 28), 250, 98
 REAL_LAYERS = (0, 2, 39)  # multi-modality dense, MoE, last
-
-
-# ---------------------------------------------------------------- helpers
 
 
 def _layout(mesh_device) -> lm.MeshLayout:
@@ -253,16 +244,11 @@ class RefSequence:
         return v[self.video_idx, :48], v[self.audio_idx, :64]
 
 
-# ---------------------------------------------------------------- modules
-
-
 @GALAXY
 @pytest.mark.timeout(1500)
 @pytest.mark.parametrize("layer_idx", [pytest.param(0, id="mm"), pytest.param(2, id="single")])
 @pytest.mark.parametrize("softmax", ["fixed_max", "online"])
 def test_preview_attention(mesh_device, layer_idx, softmax):
-    """Attention of a multi-modality (0) and a one-modality (2) layer, pre-norm included; ring attention with the
-    fixed softmax offset from the q / k norm weights, or the online softmax."""
     P, _ = shim.load()
     gen = torch.Generator().manual_seed(10 + layer_idx)
     nm = 3 if layer_idx in tm.MM_LAYERS else 1
@@ -288,7 +274,6 @@ def test_preview_attention(mesh_device, layer_idx, softmax):
 @GALAXY
 @pytest.mark.timeout(1200)
 def test_preview_mlp(mesh_device):
-    """Dense swiglu7 MLP of a multi-modality layer (0), pre-norm included."""
     P, _ = shim.load()
     gen = torch.Generator().manual_seed(20)
     torch_mlp = P.TransformerLayer(shim.preview_config(), 0).mlp.eval()
@@ -307,8 +292,7 @@ def test_preview_mlp(mesh_device):
 @pytest.mark.timeout(2400)
 @pytest.mark.parametrize("layer_idx", [pytest.param(0, id="mm-dense"), pytest.param(2, id="moe")])
 def test_preview_layer(mesh_device, layer_idx):
-    """One layer with the mHC residual (4 streams x 3072). MoE layer: vs the reference fed the device's expert choice
-    (a near-tie can route a token differently; the MoE's own tests cover routing)."""
+    """MoE: vs the reference fed the device's expert choice (a near-tie can route a token differently)."""
     P, _ = shim.load()
     gen = torch.Generator().manual_seed(40 + layer_idx)
     torch_layer = _ref_layer(P, layer_idx, gen)
@@ -330,8 +314,7 @@ def test_preview_layer(mesh_device, layer_idx):
 @GALAXY
 @pytest.mark.timeout(2400)
 def test_preview_block(mesh_device):
-    """A multi-modality dense layer (1) then a MoE layer (2): the next layer's mHC statistics made by the post mix and
-    finished inside its coefficient pass. MoE: vs the reference fed the device's expert choice."""
+    """MoE: vs the reference fed the device's expert choice."""
     P, _ = shim.load()
     gen = torch.Generator().manual_seed(72)
     layout = _layout(mesh_device)
@@ -346,14 +329,13 @@ def test_preview_block(mesh_device):
     s1 = tok.call_layer(ref_layers[0], s).bfloat16()
     expected, _ = _run_with_routing(ref_layers[1].mlp.moe_mlp, lambda: tok.call_layer(ref_layers[1], s1),
                                     dev_idx[:, tok.perm])  # fmt: skip
-    # two layers carry two attention floors: measured PCC 0.99980, RMSE/std 2.1 %
+    # two layers carry two attention floors
     assert_quality(expected, out, pcc=0.9997, relative_rmse=0.025)
 
 
 @GALAXY
 @pytest.mark.timeout(900)
 def test_preview_adapters(mesh_device):
-    """PreAdapter (per-modality fp32 linears 48 / 64 / 5120 -> 12288), the RoPE table and the PostAdapter."""
     P, _ = shim.load()
     gen = torch.Generator().manual_seed(50)
     torch_pre, torch_post = P.PreAdapter(_adapter_config(P)).eval(), P.PostAdapter(_adapter_config(P)).eval()
@@ -382,9 +364,6 @@ def test_preview_adapters(mesh_device):
 @GALAXY_TRACE
 @pytest.mark.timeout(2400)
 def test_preview_model(mesh_device):
-    """Magi2PreviewTransformer with two multi-modality dense layers: forward (PreAdapter, time channels, layers,
-    PostAdapter) vs the reference; the CFG pair in one pass (forward_cfg) vs one sequence at a time; traced vs
-    untraced."""
     P, _ = shim.load()
     gen = torch.Generator().manual_seed(60)
     layout = _layout(mesh_device)
@@ -437,16 +416,9 @@ def test_preview_model(mesh_device):
         assert_quality(a, b, **BF16)
 
 
-# ---------------------------------------------------------------- mHC kernels
-
-
 @GALAXY
 @pytest.mark.timeout(900)
 def test_mhc_stats(mesh_device):
-    """mhc_stats (row sum of squares + the mHC projection in one pass) and mhc_post_stats (the post mix and the new
-    streams' statistics) vs fp64, one modality (phi [12288, 24]) and three ([12288, 96]): sums of squares within 1e-6,
-    the projection's error (relative to sum |s| |phi|) at most twice the plain matmul's; the new streams bitwise equal
-    to mhc_mix."""
     gen = torch.Generator().manual_seed(82)
     n, k = tm.MHC_STREAMS, tm.HIDDEN * tm.MHC_STREAMS
     compute = lm.hifi4(mesh_device)
@@ -481,9 +453,6 @@ def test_mhc_stats(mesh_device):
 @GALAXY
 @pytest.mark.timeout(900)
 def test_mhc_coef(mesh_device):
-    """mhc_coef (h, h_pre / h_post, Sinkhorn logits) vs the ttnn op chain, bitwise, one modality and three (the
-    per-row selection of the projection blocks in the kernel); mhc_fincoef (deferred post-mix statistics finished in
-    the coefficient pass) vs the finish op + mhc_coef, bitwise."""
     gen = torch.Generator().manual_seed(84)
     n, dim, eps, w = tm.MHC_STREAMS, tm.HIDDEN * tm.MHC_STREAMS, 1e-6, 24
     put = lambda a: _rep(mesh_device, a, ttnn.float32)  # noqa: E731
@@ -529,8 +498,7 @@ def test_mhc_coef(mesh_device):
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("post", [pytest.param(False, id="pre"), pytest.param(True, id="post")])
 def test_mhc_mix(mesh_device, post):
-    """The stream mix vs the fp64 mix of the same bf16 operands rounded to bf16 once: equal up to the fp32 summation
-    order (at most 1 bf16 ulp on < 0.1 % of values)."""
+    """Equal to the fp64 mix rounded once, up to the fp32 summation order."""
     gen = torch.Generator().manual_seed(77)
     t, c, n = 928, tm.HIDDEN, tm.MHC_STREAMS
     x = torch.randn(t, n * c, generator=gen).bfloat16()
@@ -559,8 +527,6 @@ def test_mhc_mix(mesh_device, post):
 @GALAXY
 @pytest.mark.timeout(900)
 def test_mhc_mix_sk(mesh_device):
-    """The pre mix and the Sinkhorn normalisation of h_res in one op: the mix bitwise equal to mhc_mix, h_res bitwise
-    equal to MHCSinkhorn's ttnn ops on the same logits and close to the fp64 Sinkhorn (doubly stochastic)."""
     gen = torch.Generator().manual_seed(42)
     n, c = tm.MHC_STREAMS, tm.HIDDEN
     sk_id = MHCSinkhorn(mesh_device, 1.0, torch.zeros(n * n), 1.0)  # logits taken as they are
@@ -589,8 +555,6 @@ def test_mhc_mix_sk(mesh_device):
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("rows", [960, 1888])
 def test_mhc_determinism(mesh_device, rows):
-    """The mixes and the Sinkhorn give bitwise the same output on every call and every device (same replicated input),
-    with other ops churning the allocator in between."""
     gen = torch.Generator().manual_seed(79)
     t, c, n = rows, tm.HIDDEN, tm.MHC_STREAMS
     dev = lambda a, dtype=ttnn.bfloat16: _rep(mesh_device, a, dtype)  # noqa: E731
@@ -623,13 +587,9 @@ def test_mhc_determinism(mesh_device, rows):
         del junk
 
 
-# ---------------------------------------------------------------- elementwise kernels
-
-
 @GALAXY
 @pytest.mark.timeout(900)
 def test_row_sumsq(mesh_device):
-    """row_sumsq vs fp64, at the mHC norm's width, the hidden width and per head: within 1e-6 of the sum."""
     gen = torch.Generator().manual_seed(33)
     for shape in ((1, 1, 930, 12288), (1, 1, 930, 3072), (1, 4, 930, 128)):
         x = (torch.randn(*shape, generator=gen) * torch.rand(*shape[:-1], 1, generator=gen) * 3).bfloat16()
@@ -652,9 +612,6 @@ def _norm_ttnn(x: ttnn.Tensor, norm: lm.MultiModalityRMSNorm, masks, dtype) -> t
 @GALAXY
 @pytest.mark.timeout(900)
 def test_norm_rope_kernels(mesh_device):
-    """MultiModalityRMSNorm.exact (norm_apply) vs the ttnn ops, 3 modalities and 1, bf16 and fp32 out, hidden width
-    and per head; PartialRope.apply (rope_apply, rotation in the reader) vs the ttnn ops on the exact rotation: equal
-    values on the test geometry. MultiModalityRMSNorm.fused (low precision) vs exact at the bf16 bars."""
     gen = torch.Generator().manual_seed(34)
     layout = _layout(mesh_device)
     tok = PreviewTokens(layout)
@@ -695,9 +652,6 @@ def test_norm_rope_kernels(mesh_device):
 @GALAXY
 @pytest.mark.timeout(900)
 def test_kcat_kernels(mesh_device):
-    """The multi-modality linears' input kernels vs torch / ttnn, equal values: mask_kcat (all rows and a row-tile
-    selection), patch_rows, moe_kcat; MagiLinear's K-concatenated matmul bitwise vs the same matmul on the ttnn
-    concatenation, and at the bf16 bars vs the three per-modality outputs selected per row."""
     gen = torch.Generator().manual_seed(35)
     r, c = 1024, 320
     modality = torch.randint(-1, 3, (r,), generator=gen)
@@ -759,9 +713,6 @@ def _swiglu7_ttnn(h: ttnn.Tensor) -> ttnn.Tensor:
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("rows", [928, 1888])
 def test_layer_kernels(mesh_device, rows):
-    """The fused layer kernels vs the ttnn chains they replace, bitwise: swiglu7 (also vs torch), the attention gate
-    (full, per-head expanded, per-segment), q / k norm + RoPE (also with the head split and two segments), the
-    PreAdapter tail."""
     gen = torch.Generator().manual_seed(36)
     dev = lambda a, dtype=ttnn.bfloat16: _rep(mesh_device, a, dtype)  # noqa: E731
     sig = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
@@ -829,9 +780,6 @@ def test_layer_kernels(mesh_device, rows):
     tt = ttnn.add(ttnn.multiply(noisy, e_t), ttnn.multiply(m[2], e_0))
     _bitwise(embed_rows(v, a, text, m[0], m[1], m[2], noisy, keep, e_t, e_0),
              lm.to_bf16(ttnn.add(ttnn.multiply(hh, keep), tt)))  # fmt: skip
-
-
-# ---------------------------------------------------------------- real checkpoint weights
 
 
 def _ref_load(ref_module: torch.nn.Module, state: dict[str, torch.Tensor]) -> None:
@@ -917,9 +865,6 @@ class _RealModel:
 @GALAXY
 @pytest.mark.timeout(3600)
 def test_preview_real_weights(mesh_device):
-    """The preview checkpoint (MAGI2_CKPT) at the test size, one denoising step at t = 999 with random text features:
-    the RoPE table and first layer input (PreAdapter + time channels), layers 0, 2 and 39 each fed the reference's
-    input, and the PostAdapter."""
     real = _RealModel(mesh_device)
     model, P = real.model, real.P
     gen = torch.Generator().manual_seed(90)
@@ -947,10 +892,7 @@ def test_preview_real_weights(mesh_device):
 @FULL_SIZE
 @pytest.mark.timeout(7200)
 def test_preview_real_step(mesh_device):
-    """One full denoising step of the preview checkpoint (all 40 layers) at the pipeline test's geometry (1 s at
-    896x512), seed-42 noise at the first timestep of the 100-step schedule, random text features: every layer fed the
-    reference's input (MoE: the device's expert choice), and the velocity of the device's own chain vs the
-    reference's."""
+    """Every layer fed the reference's input (MoE: the device's expert choice)."""
     from models.tt_dit.pipelines.magi2.pipeline_magi2 import (
         Magi2Config,
         Magi2Pipeline,

@@ -38,9 +38,6 @@ def _replicated(x: torch.Tensor, device, dtype, layout=ttnn.TILE_LAYOUT) -> ttnn
     )
 
 
-# ---------------------------------------------------------------- mHC Sinkhorn
-
-
 class MHCSinkhorn:
     """h_res = Sinkhorn(alpha * matmul_scale * x + bias) for x [..., T, n*n] fp32 (the res slice of the mHC
     projection, flattened row-major), output [..., T, n*n] fp32."""
@@ -79,9 +76,6 @@ class MHCSinkhorn:
             m = self._normalize(m, self.col_sum)
             m = self._normalize(m, self.row_sum)
         return ttnn.slice(m, [0] * len(shape), shape[:-1] + [nn_])
-
-
-# ---------------------------------------------------------------- attention sink
 
 
 def sink_tensor(sink: torch.Tensor, scale: float, mesh_device, tp_axis: int | None) -> ttnn.Tensor:

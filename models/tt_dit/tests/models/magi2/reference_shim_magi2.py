@@ -130,9 +130,6 @@ def swiglu7_ref(x: torch.Tensor) -> torch.Tensor:
     return _PREVIEW.swiglu7(x)
 
 
-# ---------------------------------------------------------------- replaced GPU kernels
-
-
 def attention_bf16_inputs(q, k, v, scale, mask=None, sink=None):
     """q [Hq, Sq, D], k / v [Hkv, Sk, D] (GQA by repetition), fp32 math on the bf16-rounded inputs, as FA3 reads
     them. `sink` [Hq]: out * sigmoid(lse - sink). Returns fp32 [Hq, Sq, D]."""
@@ -214,9 +211,6 @@ def _flex_flash_attn_with_cp(q, k, v, q_ranges, k_ranges, attn_type_map, max_seq
     out = attention_bf16_inputs(q[0].transpose(0, 1), k[0].transpose(0, 1), v[0].transpose(0, 1),
                                 q.shape[-1] ** -0.5, mask=mask)  # fmt: skip
     return out.transpose(0, 1).bfloat16()
-
-
-# ---------------------------------------------------------------- import
 
 
 _PREVIEW = None

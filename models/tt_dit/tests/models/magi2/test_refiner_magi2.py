@@ -2,16 +2,10 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MAGI-2 refiner DiT parts on a 4x8 Blackhole Galaxy (sequence-parallel 8 on axis 1, tensor-parallel 4 on axis 0)
-against torch: the window attention against dense attention over each window's keys, the attention / MLP / one layer
-against the model's own torch modules on CPU (`reference_shim_magi2.py` imports SandAI-org/MAGI-2-preview @ f68a0f9;
-set MAGI2_CODE to that clone), and the refiner's kernels.
+"""MAGI-2 refiner DiT parts on a 4x8 Blackhole Galaxy vs torch (MAGI2_CODE = the reference clone).
 
-Test size: latent (16, 16, 24) = 6,144 video tokens in 48 windows of 8x4x4 (radius 2) + 100 text tokens. Weights are
-seeded random at trained-model scale, attention inputs "structured" (k projection = q projection + 15 % noise: peaked
-attention as in a trained model). Bars: bf16 modules PCC >= 0.9999, RMSE/std <= 1 %; modules containing attention
-the lowered PCC >= 0.9998, RMSE/std <= 2 % (ttnn SDPA's bf16 floor on these inputs: 1.5-1.8 %).
-MAGI2_FULL_SIZE=1 adds the window attention at the production size (1920x1088, 10 s).
+Attention inputs are structured (k projection = q projection + 15 % noise) so attention is peaked as in a trained
+model. MAGI2_FULL_SIZE=1 adds the window attention at the production size.
 """
 
 from __future__ import annotations
@@ -102,9 +96,6 @@ def _device0(t: ttnn.Tensor) -> torch.Tensor:
     return ttnn.to_torch(ttnn.get_device_tensors(t)[0]).double()
 
 
-# ---------------------------------------------------------------- window attention
-
-
 @GALAXY
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("inputs", ["structured", "random"])
@@ -116,10 +107,7 @@ def _device0(t: ttnn.Tensor) -> torch.Tensor:
     ],
 )
 def test_window_attention(mesh_device, latent, n_text, inputs):
-    """The refiner's window attention (GQA 8 q : 2 kv heads per device, as the model's 32:8 over TP 4; the text
-    queries as side queries) vs dense attention over each window's key set, on sampled windows (corners, edges,
-    random) and every text query. Run twice: the second call (the other pair of gather buffers, the side buffer
-    reused) must give the same output."""
+    """Run twice: the second call (the other gather buffers, the side buffer reused) must match."""
     hq, hkv = tr.Q_HEADS // 4, tr.KV_HEADS // 4
     sp = tuple(mesh_device.shape)[SP_AXIS]
     scale = HEAD_DIM**-0.5
@@ -159,9 +147,6 @@ def test_window_attention(mesh_device, latent, n_text, inputs):
 
 
 def test_window_layout():
-    """Host-side: every token on exactly one row, text blocks on one shard at the same local block of each TP part,
-    and the mask: a window block keeps its neighbour windows and the text blocks; side rows keep their shard's blocks.
-    """
     sp, parts = 8, 4
     for latent, n_text in ((LATENT, N_TEXT), (LATENT, 429), ((8, 16, 24), 18)):
         g = ref.RefinerWindowGeometry(latent, tr.BLOCK_SIZES, tr.RADIUS, n_text)
@@ -192,9 +177,6 @@ def test_window_layout():
             own = {col(c) for c in range(s * lay.bps, (s + 1) * lay.bps) if int(blocks[c]) >= 0}
             for j in range(len(lay.side_local)):
                 assert set(torch.nonzero(lay.mask[s, 0, lay.bps + j]).squeeze(1).tolist()) == own
-
-
-# ---------------------------------------------------------------- attention / MLP / layer vs the torch modules
 
 
 class Reference:
@@ -259,13 +241,11 @@ def test_refiner_attention(mesh_device, layer_idx):
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("layer_idx", [pytest.param(1, id="mm"), pytest.param(2, id="single")])
 def test_refiner_mlp(mesh_device, layer_idx):
-    """swiglu7 MLP, intermediate 10920: multi-modality layers by modality products, single-modality layers with the
-    fused swiglu matmul."""
     torch_layer, layer, rf, gen = _layers(mesh_device, layer_idx, 70 + layer_idx)
     x = torch.randn(rf.n, tr.HIDDEN, generator=gen)
     expected = rf(torch_layer.mlp, x)
     out = rf.seq.download(layer.mlp_out(rf.seq.upload(x), None, rf.seq))
-    # the fused swiglu keeps gate / up in fp32 where the bf16 reference rounds them: measured 1.04 % vs 0.95 %
+    # the fused swiglu keeps gate / up in fp32 where the bf16 reference rounds them
     rmse = BF16_RMSE if layer_idx in tr.MM_LAYERS else 0.0125
     check(f"refiner_mlp[{layer_idx}]", out, expected, pcc=BF16_PCC, rmse=rmse, tokens=rf.n)
 
@@ -288,14 +268,10 @@ def test_refiner_layer(mesh_device, layer_idx):
     check(f"refiner_layer[{layer_idx}]", out, expected, pcc=ATTN_PCC, rmse=ATTN_RMSE, tokens=rf.n, lowered=True)
 
 
-# ---------------------------------------------------------------- kernels
-
-
 @GALAXY
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("ts", [128, 512])
 def test_side_merge(mesh_device, ts):
-    """rf_kernels.side_merge vs the fp64 merge, with partials that keep no key (max 0, sum 0) on one device."""
     sp, H, D = 8, 8, HEAD_DIM
     scale = D**-0.5
     gen = torch.Generator().manual_seed(66)
@@ -321,7 +297,6 @@ def test_side_merge(mesh_device, ts):
 @GALAXY
 @pytest.mark.timeout(600)
 def test_add_sumsq(mesh_device):
-    """rf_kernels.add_sumsq: h = x + d exactly in fp32, ss = sum of h^2 per row (fp32 sums vs fp64)."""
     gen = torch.Generator().manual_seed(45)
     rows, c = 2048, tr.HIDDEN
     x = torch.randn(1, 1, rows, c, generator=gen) * 3
@@ -338,9 +313,7 @@ def test_add_sumsq(mesh_device):
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("rows,n", [(1024, 11008), (256, 1024)])
 def test_up_gate_swiglu(mesh_device, rows, n):
-    """The MLP's up / gate linear with the clamped swiglu fused (minimal_matmul fuse_swiglu + swiglu_oai) on the
-    tile-pair-interleaved weight, vs fp64 torch and vs the matmul + swiglu7 path. The fused op does not round gate /
-    up to bf16 before the activation: within a bf16 ulp of the largest value of the unfused path."""
+    """The fused op does not round gate / up to bf16 first: within a bf16 ulp of the unfused path."""
     k = tr.HIDDEN
     gen = torch.Generator().manual_seed(67)
     x = torch.randn(1, 1, rows, k, generator=gen).bfloat16()

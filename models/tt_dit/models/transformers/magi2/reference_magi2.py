@@ -22,8 +22,6 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-# ---------------------------------------------------------------- mHC Sinkhorn
-
 
 def sinkhorn_knopp_affine(
     x: torch.Tensor, alpha: float, bias: torch.Tensor, matmul_scale: float, num_iters: int = 20, eps: float = 1e-12
@@ -37,17 +35,11 @@ def sinkhorn_knopp_affine(
     return m
 
 
-# ---------------------------------------------------------------- activation
-
-
 def swiglu7_split(gate: torch.Tensor, up: torch.Tensor, alpha: float = 1.702, limit: float = 7.0) -> torch.Tensor:
     """GPT-OSS clamped SwiGLU on separate gate / linear halves (the model interleaves them: gate = x[..., ::2])."""
     g = gate.float().clamp(max=limit)
     u = up.float().clamp(min=-limit, max=limit)
     return g * torch.sigmoid(alpha * g) * (u + 1)
-
-
-# ---------------------------------------------------------------- multi-head MoE
 
 
 def mh_moe_route(
@@ -93,9 +85,6 @@ def mh_moe_experts(
     return out
 
 
-# ---------------------------------------------------------------- attention sink
-
-
 def attention_with_sink(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sink: torch.Tensor, scale: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -106,9 +95,6 @@ def attention_with_sink(
     out = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(logits, dim=-1), v.float())
     factor = torch.sigmoid(lse - sink.float().view(1, -1, 1))
     return out * factor.unsqueeze(-1), lse
-
-
-# ---------------------------------------------------------------- refiner 3D block-window attention
 
 
 @dataclass

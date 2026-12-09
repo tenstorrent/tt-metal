@@ -2,10 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MAGI-2 times at the production size (10 s clip; preview 896x512, refiner and video decode 1920x1088) on the 4x8
-Galaxy, with the real weights and random inputs (the times do not depend on the values): the preview CFG step, the
-refiner CFG pass, the text encoder, TurboVAED and the Oobleck audio decoder. Opt-in (MAGI2_FULL_SIZE=1); each test
-well under 15 minutes. Measure at 160 W (TT_METAL_TDP_LIMIT_WATTS=160).
+"""MAGI-2 times at the production size (10 s clip) with the real weights. Opt-in: MAGI2_FULL_SIZE=1; measure at 160 W.
 
 Run: MAGI2_FULL_SIZE=1 MAGI2_CKPT=<dir> MAGI2_TEXT_ENCODER=<dir> MAGI2_DIT_CACHE=<dir> MAGI2_REFINER_CACHE=<dir>
      pytest models/tt_dit/tests/models/magi2/test_performance_magi2.py
@@ -40,8 +37,6 @@ def _text_features(gen: torch.Generator) -> list[torch.Tensor]:
 @MESH
 @pytest.mark.timeout(900)
 def test_preview_step_time(mesh_device):
-    """One preview CFG step (conditional + unconditional in one forward) at 10 s: untraced and traced after a warm-up,
-    lossless, then low precision. Traced and untraced outputs must be identical."""
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir())
     pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
     model, cfg = pipe.transformer, pipe.config
@@ -93,8 +88,6 @@ def test_preview_step_time(mesh_device):
 @MESH_REFINER
 @pytest.mark.timeout(1200)
 def test_refiner_pass_time(mesh_device):
-    """One refiner CFG pass (conditional and unconditional forward) at 10 s (514,080 video tokens): a warm-up pass,
-    then two timed passes, lossless, then low precision."""
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir())
     pipe.load_refiner(os.environ.get("MAGI2_REFINER_CACHE"))
     model, cfg = pipe.refiner, pipe.config
@@ -133,7 +126,6 @@ def test_refiner_pass_time(mesh_device):
 @MESH
 @pytest.mark.timeout(900)
 def test_text_encode_time(mesh_device):
-    """Prompt + negative prompt: encoder load (weight cache), first encode, fastest of 3 warm encodes."""
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"))
     text, null_text = pipe.encode_prompts([PROMPT, NEGATIVE_PROMPT], warm_runs=3)
     logger.info(f"DECODERS TIME text {json.dumps({**pipe.timings, 'tokens': [text.shape[0], null_text.shape[0]]})}")
@@ -143,8 +135,6 @@ def test_text_encode_time(mesh_device):
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("low_precision", [False, True], ids=["lossless", "low_precision"])
 def test_vae_decode_time(mesh_device, low_precision):
-    """TurboVAED on the latent of a refined 10 s clip as decode_video runs it (sliding window, pipelined reads):
-    load, first call, warm call."""
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), low_precision=low_precision)
     pipe.load_vae()
     latent = torch.randn(VAE_LATENT, generator=torch.Generator().manual_seed(0))
@@ -162,7 +152,6 @@ def test_vae_decode_time(mesh_device, low_precision):
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("low_precision", [False, True], ids=["lossless", "low_precision"])
 def test_audio_decode_time(mesh_device, low_precision):
-    """Oobleck on 10 s of audio latent (250 frames), split over the mesh: load, first call, warm call."""
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), low_precision=low_precision)
     t0 = time.time()
     pipe.load_audio_decoder()

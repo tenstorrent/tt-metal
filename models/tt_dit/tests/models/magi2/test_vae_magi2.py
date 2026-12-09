@@ -2,23 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MAGI-2 VAE modules on device vs the MAGI-2 reference modules, imported unmodified from $MAGI2_CODE
-(SandAI-org/MAGI-2-preview @ f68a0f9; stubs listed in reference_shim_vae_magi2.py).
-
-- TurboVAED video decoder (`turbo_vaed.TurboVAEDDecoder3d`, config TurboV3-Wan22-TinyShallow_7_7): two up blocks and
-  the whole decoder on small latents with the real chunk lengths (8 latent frames first chunk, 9 middle chunk), bf16;
-  the pipeline's output path (uint8 on device, pipelined reads of the kept frames, shards written on host) against
-  the decoder's float output on the 4x8 mesh, bit-identical.
-- Stable Audio Open Oobleck decoder (`sa_audio_vae.OobleckDecoder`): whole decoder, 16 and 33 latent frames on one
-  chip, and split over the 4x8 mesh in time as the pipeline runs it; fp32 as upstream, asserted at the bf16 bars
-  (ttnn's fp32 conv3d is not fp32-exact).
-- Wan2.2 VAE encoder on one frame (`vae2_2.WanVAE_.encode`, i2v reference image): reuse check of tt_dit's
-  `WanVaeEncoder2D(is_residual=True)` with a MAGI -> diffusers state-dict adapter, on the mesh, image size and device
-  parameters of FIBO's in-tree test of that encoder (4x8 Galaxy, VAE submesh, 1024x1024). bf16-only encoder, lowered
-  bars PCC 0.9998 / RMSE 2 %.
-
-Weights are random and seeded, scaled like trained weights (std 1 / sqrt(fan_in)); the same state dict goes to both
-sides.
+"""MAGI-2 VAE modules on device vs the MAGI-2 reference modules (stubs in reference_shim_vae_magi2.py).
 
 Run: MAGI2_CODE=<magi2-code> pytest models/tt_dit/tests/models/magi2/test_vae_magi2.py (Blackhole Galaxy).
 """
@@ -140,9 +124,6 @@ def _bthwc_mesh_axes(parallel_config: VaeHWParallelConfig) -> list[int | None]:
     return [None, None, parallel_config.height_parallel.mesh_axis, parallel_config.width_parallel.mesh_axis, None]
 
 
-# ---------------------------------------------------------------- TurboVAED video decoder
-
-
 @functools.cache
 def _turbo_reference() -> torch.nn.Module:
     turbo_vaed = import_reference("turbo_vaed")
@@ -193,7 +174,6 @@ def _turbo_up_block_args(index: int) -> dict:
 )
 @pytest.mark.timeout(300)
 def test_turbo_vaed_up_block(mesh_device, block, frames_h_w, is_first_chunk):
-    """One up block: channel-changing ResNet block (RMSNorm shortcut), upsampler, ResNet blocks with ReLU."""
     args = _turbo_up_block_args(block)
     ref = _turbo_reference().up_blocks[block]
     parallel = _vae_parallel(mesh_device)
@@ -232,8 +212,6 @@ def test_turbo_vaed_up_block(mesh_device, block, frames_h_w, is_first_chunk):
 )
 @pytest.mark.timeout(600)
 def test_turbo_vaed_decoder(mesh_device, latent_t_h_w, is_first_chunk):
-    """Whole decoder, every stage: conv_in, 3 mid ResNet blocks, up blocks with upsample3d, upsample3d, upsample2d and
-    none, RMSNorm + SiLU, conv_out, unpatchify 2. bf16."""
     ref = _turbo_reference()
     tt_decoder = TurboVAEDDecoder.from_config(TURBO_VAE_CONFIG, **_vae_parallel(mesh_device))
     tt_decoder.load_torch_state_dict(ref.state_dict())
@@ -248,8 +226,7 @@ def test_turbo_vaed_decoder(mesh_device, latent_t_h_w, is_first_chunk):
 
     out = tt_decoder(z, is_first_chunk=is_first_chunk)
 
-    # The floor: ~30 bf16 convs in a chain. Each up block alone is 0.99998 / 0.7 %; the whole decoder measured
-    # 0.99990 / 1.43 % at all three shapes.
+    # The floor: ~30 bf16 convs in a chain.
     assert out.shape == expected.shape
     assert_quality(expected, out, pcc=FLOOR_PCC, relative_rmse=FLOOR_RMSE)
 
@@ -257,9 +234,6 @@ def test_turbo_vaed_decoder(mesh_device, latent_t_h_w, is_first_chunk):
 @GALAXY
 @pytest.mark.timeout(600)
 def test_turbo_vaed_async_frames(mesh_device):
-    """The pipeline's output path (start_async: uint8 on device, non-blocking read of the kept frames, each device's
-    shard unpatchified into the frames on host threads) against the decoder's float output turned into uint8 on host,
-    on the 4x8 mesh at the test clip's latent (4 x 32 x 56, the 896x512 preview of 1 s): bit-identical."""
     from concurrent.futures import ThreadPoolExecutor
 
     tt_decoder = TurboVAEDDecoder.from_config(TURBO_VAE_CONFIG, **_vae_parallel(mesh_device))
@@ -280,10 +254,7 @@ def test_turbo_vaed_async_frames(mesh_device):
 )
 @pytest.mark.timeout(300)
 def test_frames_uint8_device_exhaustive(mesh_device):
-    """frames_uint8_device on every finite bf16 value (and both zeros, subnormals) against the host conversion
-    ((y * 0.5 + 0.5).clamp(0, 1) * 255 in fp32, truncated): bit-identical on each of the decoder's 32 chips (input
-    replicated). The conversion is elementwise, so this covers any decoder output. Then shard_frames_into (unpatchify
-    of a uint8 shard) against the host unpatchify of a random raw output."""
+    """Every finite bf16 value: the conversion is elementwise, so this covers any decoder output."""
     from models.tt_dit.models.vae.vae_turbo_magi2 import _unpatchify, frames_uint8_device, shard_frames_into
 
     bits = torch.arange(65536, dtype=torch.int32).to(torch.int16)
@@ -321,9 +292,6 @@ def test_frames_uint8_device_exhaustive(mesh_device):
     assert torch.equal(got, ref)
 
 
-# ---------------------------------------------------------------- Stable Audio Open (Oobleck) decoder
-
-
 @pytest.mark.parametrize(
     ("mesh_device", "device_params", "frames"),
     [
@@ -335,8 +303,7 @@ def test_frames_uint8_device_exhaustive(mesh_device):
 )
 @pytest.mark.timeout(600)
 def test_oobleck_decoder(mesh_device, frames):
-    """(1, 64, frames) latent -> (1, 2, 2048 frames) waveform, fp32 (upstream decodes in fp32); on the mesh also the
-    time-split decode the pipeline runs (forward_chunked)."""
+    """fp32 as upstream; asserted at the bf16 bars (ttnn's fp32 conv3d is not fp32-exact)."""
     sa_audio_vae = import_reference("sa_audio_vae")
     ref = sa_audio_vae.OobleckDecoder(use_snake=True, **OOBLECK_CONFIG).eval()
     _init_weights(ref, seed=21)
@@ -366,9 +333,6 @@ def test_oobleck_decoder(mesh_device, frames):
         chunked = tt_decoder.forward_chunked(latent)
         assert chunked.shape == expected.shape
         assert_quality(expected, chunked, pcc=BF16_PCC, relative_rmse=BF16_RMSE)
-
-
-# ---------------------------------------------------------------- Wan2.2 VAE encoder, one frame (i2v)
 
 
 def _wan_encoder_state_to_diffusers(state: dict[str, torch.Tensor], *, num_res_blocks: int) -> dict[str, torch.Tensor]:
@@ -420,7 +384,6 @@ def _wan_encoder_state_to_diffusers(state: dict[str, torch.Tensor], *, num_res_b
 # method="thread": a signal cannot interrupt a device wait; the thread method ends the process on a hang.
 @pytest.mark.timeout(600, method="thread")
 def test_wan22_encoder_single_frame(mesh_device, height, width):
-    """i2v reference image -> latent mean (1, 48, h/16, w/16), before MAGI's mean/std normalisation."""
     vae2_2 = import_reference("vae2_2")
     # The decoder is unused by encode(); dec_dim 32 keeps it small.
     ref = vae2_2.WanVAE_(
@@ -463,7 +426,6 @@ def test_wan22_encoder_single_frame(mesh_device, height, width):
     )
     out = tensor.to_torch(tt_encoder.forward(x_tt), mesh_axes=mesh_axes).float().permute(0, 3, 1, 2)
 
-    # The floor: the in-tree encoder is bf16-only (bf16 norm and conv islands); measured PCC 0.999854 / RMSE 1.71 %
-    # at 1024x1024 against the fp32 reference.
+    # The floor: the in-tree encoder is bf16-only (bf16 norm and conv islands).
     assert out.shape == expected.shape
     assert_quality(expected, out, pcc=FLOOR_PCC, relative_rmse=FLOOR_RMSE)

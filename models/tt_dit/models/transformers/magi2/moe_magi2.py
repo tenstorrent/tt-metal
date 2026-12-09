@@ -205,8 +205,7 @@ class CoreMultiHeadMoE(Module):
         self.prepare()
         x_heads = ttnn.experimental.nlp_create_qkv_heads(x, num_heads=hl, num_kv_heads=0, transpose_k_heads=False)[0]
         r = x_heads.shape[2]
-        # x's all-gather split by heads: the first third of the heads travel while the router scores run (in one
-        # program), the rest while the routing index is built (job 266827: -0.38 ms a layer at 14528 rows).
+        # x's all-gather split by heads: a third travel with the router scores, the rest with the routing index.
         split = hl // 3
         x3 = ttnn.reshape(x_heads, [hl, r, d])
         if split > 0:
@@ -243,8 +242,7 @@ class CoreMultiHeadMoE(Module):
         for t in (x_all, counts, offsets, x_row_index, *((x_tail,) if x_tail is not None else ())):
             ttnn.deallocate(t)
         if r % 32 == 0 and lay.sp % 2 == 0:
-            # the combine and the reduce-scatter in one program, a head at a time (job 266846: -0.43 ms a layer at
-            # 14528 rows), on semaphores no other op uses
+            # the fused combine + reduce-scatter needs semaphores no other op uses
             out = moe_ops.moe_routed_combine_reduce_scatter(
                 [y], combine_row_index, routing_all, sa, *self._fused_semaphores(), num_links=ccl.num_links,
                 topology=ccl.reduce_scatter_topology, num_batches=hl, dtype=ttnn.bfloat16,

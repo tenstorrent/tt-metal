@@ -35,7 +35,6 @@ ROW_PAD_TP = 4
 # linears; below it the fused low-precision pre-norms.
 BIG_ROWS = 4096
 
-# ---------------------------------------------------------------- matmuls
 
 _TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}
 _NARROW_L1 = 640 << 10  # CB budget per core of a narrow config
@@ -193,9 +192,6 @@ def norm_compute(device) -> ttnn.DeviceComputeKernelConfig:
     )  # fmt: skip
 
 
-# ---------------------------------------------------------------- collectives
-
-
 def reduce_scatter(ccl, x: ttnn.Tensor, *, dim: int, mesh_axis: int) -> ttnn.Tensor:
     """Sum of x over `mesh_axis`, scattered along `dim` (bf16 partial sums in the ring's device order)."""
     return ttnn.reduce_scatter(x, dim, cluster_axis=mesh_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -346,9 +342,6 @@ def padded_len(n: int, sp: int) -> int:
     return math.ceil(n / q) * q
 
 
-# ---------------------------------------------------------------- modality masks
-
-
 class ModalityMasks(list):
     """The per-modality row masks [1, 1, R, 1] fp32 (a list) and, built by `modality_masks(extras=True)`:
     `bf16`: the same masks in bf16 (MagiLinear's K-concatenated inputs); `onehot`: [1, 1, R, 32] bf16, column
@@ -399,9 +392,6 @@ def select_rows(parts: list[ttnn.Tensor], masks: list[ttnn.Tensor]) -> ttnn.Tens
         term = ttnn.multiply(to_f32(part), mask)
         out = term if out is None else ttnn.add(out, term)
     return out
-
-
-# ---------------------------------------------------------------- norms
 
 
 def rms(x: ttnn.Tensor, eps: float) -> ttnn.Tensor:
@@ -492,9 +482,6 @@ class MultiModalityRMSNorm(Module):
             per_head_norm=False, weight=self._fused_weight(masks), dtype=dtype,
             compute_kernel_config=norm_compute(self.mesh_device),
         )  # fmt: skip
-
-
-# ---------------------------------------------------------------- linears
 
 
 class MagiLinear(Module):
@@ -648,9 +635,6 @@ class MagiLinear(Module):
         return out if dtype == ttnn.float32 else ttnn.typecast(out, dtype)
 
 
-# ---------------------------------------------------------------- activations and heads
-
-
 def swiglu7(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit: float = 7.0) -> ttnn.Tensor:
     """MAGI's swiglu7 on de-interleaved halves, fp32 ttnn ops: clamp(g, max=7) * sigmoid(1.702 g) * (clamp(u, +-7) + 1)."""
     g = ttnn.clamp(to_f32(gate), min=-3.0e38, max=limit)
@@ -678,9 +662,6 @@ def merge_heads(x: ttnn.Tensor) -> ttnn.Tensor:
     """[1, heads, R, head_dim] -> [1, 1, R, heads * head_dim]."""
     _, h, r, d = x.shape
     return ttnn.reshape(ttnn.permute(x, (0, 2, 1, 3)), [1, 1, r, h * d])
-
-
-# ---------------------------------------------------------------- RoPE
 
 
 def fourier_rope_table(coords: torch.Tensor, head_dim: int, bands: torch.Tensor | None = None) -> torch.Tensor:
@@ -740,9 +721,6 @@ class PartialRope:
             setattr(out, name, ttnn.concat([getattr(first, name), getattr(second, name)], dim=2))
         out.rot, out.compute, out.half = first.rot, first.compute, first.half
         return out
-
-
-# ---------------------------------------------------------------- ring SDPA program configs
 
 
 def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=None, extra: bool = False,

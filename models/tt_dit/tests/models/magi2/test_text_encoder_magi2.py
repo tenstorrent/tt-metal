@@ -2,17 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MAGI-2 text encoder (Qwen3.5-27B, MAGI's hidden_states[-3]) against HF Qwen3_5TextModel.
-
-test_text_encoder_magi2: real config widths, random seeded weights, 6 layers instead of 64: the encoder keeps layers
-0-3 (3 DeltaNet + 1 full attention) and skips the last 2, as MAGI keeps 0-61 of 64. Its output is compared with the
-reference's hidden_states[-3].
-
-test_text_encoder_real_weights (opt-in, MAGI2_FULL_SIZE=1: loads the 27B model on the host): the pipeline's prompt
-and negative-prompt features against the reference `qwen35.Qwen35TextEncoder.encode` path run with HF on CPU in bf16.
-
-Galaxy: opens the (4, 8) mesh with FABRIC_1D_RING and runs on a (1, 8) submesh:
-  pytest models/tt_dit/tests/models/magi2/test_text_encoder_magi2.py
+"""MAGI-2 text encoder (Qwen3.5-27B, MAGI's hidden_states[-3]) against HF Qwen3_5TextModel. The real-weight test is
+opt-in (MAGI2_FULL_SIZE=1).
 """
 
 import os
@@ -30,8 +21,7 @@ from models.tt_dit.utils.check import assert_quality
 NUM_LAYERS = 6
 SKIP_LAYER = 2
 SEQ_LEN = 512
-# Person-approved bar, vs the fp32 HF reference: the error compounds through the DeltaNet layers, and HF's own bf16
-# run is 0.99974 / 2.27 % from fp32 at this test's 4 layers.
+# vs the fp32 HF reference: the error compounds through the DeltaNet layers (HF's own bf16 run is as far off).
 ENCODER_PCC = 0.9995
 ENCODER_RMSE = 0.03
 
