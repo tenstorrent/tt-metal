@@ -57,9 +57,13 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     # scripts/prepare_mistral_large_4_cache.py (tt/runners/mistral_large_4_weights.py), which the start-up check
     # (TtPrefillBlock.check_cache_complete) agrees with.
     builds_missing_weight_cache = False
-    # No serving golden: the vLLM debug trace below holds 60 prompt token_ids but KV for prompt + 8133 decode rows, so
-    # the producer's repeated-prompt pool would not match its KV. Serving takes an explicit PREFILL_TRACE_DIR.
-    prefill_trace_default = None
+    # The serving golden (the producer's prompt pool + the KV PCC gate's reference): the trace below with token_ids =
+    # its 60 prompt ids + the first 8132 completion ids, the 8192 tokens its KV rows hold (the trace's own token_ids are
+    # the prompt only). Streams are links into the trace; its derive.py and metadata `derived_from` hold the
+    # provenance. KV-sharing consumers are scored against their source's KV (prefill_kv_validation.golden_kvpe_layer).
+    prefill_trace_default = (
+        "/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/golden_traces/vllm-97854ebb-8192tok-serving"
+    )
     # The tests' golden: the vLLM debug trace (bit_sculpt, 8xH200 TP8, bf16 streams, 8193 rows, the coherent prompt of
     # the two), read with its own ChunkedTraceReader (tests/test_mistral_large_4_trace.py); PREFILL_TRACE_DIR overrides.
     test_prefill_trace_default = (

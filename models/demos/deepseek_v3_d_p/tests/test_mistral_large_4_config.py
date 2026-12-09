@@ -11,6 +11,7 @@ config's rules.
 
 import json
 import os
+import re
 import types
 from pathlib import Path
 
@@ -172,8 +173,8 @@ def test_adapter_defaults_are_its_own(monkeypatch):
     adapter = get_adapter("mistral_large_4")
     assert adapter.hf_model_default == "/mnt/models/mistralai/Mistral-Large-4-1T-A52B"
     assert adapter.hf_repo_id == "mistralai/Mistral-Large-4-1T-A52B"
-    # Tests read the vLLM debug trace; serving has no default golden (its token_ids are the prompt alone).
-    assert adapter.prefill_trace_default is None
+    # Tests read the vLLM debug trace; serving reads the golden derived from it (token_ids over every KV row).
+    assert adapter.prefill_trace_default.endswith("/Mistral-Large-4-Cache/golden_traces/vllm-97854ebb-8192tok-serving")
     assert adapter.test_prefill_trace_default.endswith("/debug_traces/mistral_large_4/vllm-97854ebb-8193tok")
     assert adapter.prefill_trace_layout == "chunked_group_a_v1"
     # No weight cache directory is named, so none is created under another model's cache root.
@@ -497,3 +498,63 @@ def test_direct_q_weight_names():
     direct = ttMLA.weight_names(direct_q=True)
     assert "q_proj" in direct and not set(direct) & set(ttMLA.Q_LORA_WEIGHT_NAMES)
     assert set(direct) - {"q_proj"} == set(ttMLA.MLA_WEIGHT_NAMES) - set(ttMLA.Q_LORA_WEIGHT_NAMES)
+
+
+def test_golden_kvpe_layer_maps_kv_sharing_consumers_to_their_source():
+    """The KV gate's golden for a layer's slot: a KV-sharing consumer's slot holds its source's record, so its golden is
+    the source's; every other layer, and every layer of a model without a KV-sharing schedule, is its own."""
+    from models.demos.deepseek_v3_d_p.tt.runners.prefill_kv_validation import golden_kvpe_layer
+
+    consumers = [39, 43, 47, 51, 55, 59, 63, 67, 71]
+    mapped = {layer: golden_kvpe_layer(MistralLarge4Config, layer) for layer in range(72)}
+    assert mapped == {layer: 35 if layer in consumers else layer for layer in range(72)}
+    assert golden_kvpe_layer(types.SimpleNamespace(), 39) == 39
+
+
+def test_serving_golden_covers_every_kv_slot(expect_error):
+    """The serving golden names exactly the tokens whose KV it holds (the producer replays its token_ids, the KV gate
+    reads its rows over the span load_trace_golden_span gives), and every layer's KV slot has a golden: a KV-sharing
+    consumer's is its source's, since its slot holds that record and the trace writes no stream for it."""
+    import torch
+    from safetensors import safe_open
+
+    from models.demos.common.prefill.runners.runner_utils import load_trace_golden_span, load_trace_token_ids
+    from models.demos.deepseek_v3_d_p.tt.runners.prefill_kv_validation import (
+        _load_golden_kv_post,
+        golden_kvpe_layer,
+        kvpe_golden_present,
+    )
+
+    adapter = get_adapter("mistral_large_4")
+    golden = Path(adapter.prefill_trace_default)
+    if not (golden / "metadata.json").is_file():
+        pytest.skip(f"no serving golden at {golden}")
+    token_ids = load_trace_token_ids(golden)
+    rows = 8192  # 60 prompt tokens + 8132 of the 8133 completion tokens: the last one is never fed back
+    assert len(token_ids) == rows and load_trace_golden_span(golden) == (0, rows)
+    assert _load_golden_kv_post(golden, 0, rows).shape == (rows, 576)
+    with expect_error(FileNotFoundError, re.escape(f"shards cover only {rows} of rows [0,{rows + 1})")):
+        _load_golden_kv_post(golden, 0, rows + 1)
+    consumers = [39, 43, 47, 51, 55, 59, 63, 67, 71]
+    assert [layer for layer in range(72) if not kvpe_golden_present(golden, layer)] == consumers
+    assert all(kvpe_golden_present(golden, golden_kvpe_layer(MistralLarge4Config, layer)) for layer in range(72))
+
+    # The token_ids are the tokens of the KV rows: the checkpoint's embedding of token_ids[r] is the trace's layer-0
+    # input row r, bit for bit, on the prompt/completion seam (59|60), the trace's shard seam (4095|4096) and the end.
+    checkpoint = Path(adapter.hf_model_default)
+    index = checkpoint / "consolidated.safetensors.index.json"
+    if not index.is_file():
+        pytest.skip(f"no checkpoint index at {index}")
+    shard = json.loads(index.read_text())["weight_map"]["tok_embeddings.weight"]
+    with safe_open(checkpoint / shard, "pt") as f:
+        table = f.get_slice("tok_embeddings.weight")
+        embedded = {
+            r: table[token_ids[r] : token_ids[r] + 1][0] for r in (0, 58, 59, 60, 61, 62, 4095, 4096, 8190, 8191)
+        }
+    for start in (0, 4096):
+        stream = golden / "decoder_io" / "decoder_input_layer_0" / f"rows_{start:08d}_{start + 4096:08d}.safetensors"
+        with safe_open(stream, "pt") as f:
+            (key,) = f.keys()
+            trace_rows = f.get_slice(key)
+            for r in [r for r in embedded if start <= r < start + 4096]:
+                assert torch.equal(trace_rows[r - start : r - start + 1][0], embedded[r]), f"row {r}"
