@@ -82,10 +82,12 @@ def test_send_recv_direct_bit_exact(mesh_device, case):
 
     send_socket, recv_socket = _make_socket_pair(sender, receiver, num_connections)
     args = (sender, receiver, send_socket, recv_socket, shape, dtype, layout, memory_config)
+    send_cache_entries = sender.num_program_cache_entries() + 1
+    recv_cache_entries = receiver.num_program_cache_entries() + 1
     # Earlier tensors stay allocated, so each cached run gets new input and output addresses.
     kept = [_send_recv_and_compare(*args)]
-    send_cache_entries = sender.num_program_cache_entries()
-    recv_cache_entries = receiver.num_program_cache_entries()
+    assert sender.num_program_cache_entries() == send_cache_entries
+    assert receiver.num_program_cache_entries() == recv_cache_entries
     for _ in range(2):
         kept.append(_send_recv_and_compare(*args))
         assert sender.num_program_cache_entries() == send_cache_entries
