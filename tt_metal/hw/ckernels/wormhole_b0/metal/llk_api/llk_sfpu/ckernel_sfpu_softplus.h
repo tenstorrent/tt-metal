@@ -170,6 +170,7 @@ sfpi_inline sfpi::vFloat softplus_exp2_bf16(sfpi::vFloat yh) {
 // that sequence, and the odd columns stored -inf. A predicated move only reads
 // the constant. Do not switch back to sfpi::max on a newer sfpi unless it
 // inserts the SFPNOP. Blackhole keeps sfpi::max.
+// See tenstorrent/tt-metal#67142.
 sfpi_inline sfpi::vFloat softplus_clamp_nonneg(sfpi::vFloat v) {
     v_if(v < 0.0f) { v = 0.0f; }
     v_endif;
