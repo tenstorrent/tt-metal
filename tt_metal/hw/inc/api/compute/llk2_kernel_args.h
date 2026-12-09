@@ -15,6 +15,9 @@
 //                           need no define: tt-metal passes the ComputeConfig's fp32_dest_acc_en and math_fidelity as
 //                           LLK2_JIT_DEST_FP32 / LLK2_JIT_MATH_FIDELITY, and llk2's kernel_settings.h defaults to them
 //                           (a define that disagrees fails to compile)
+//   LLK2_DEST_SECTIONS      needs no define either: 1 when the ComputeConfig sets dst_full_sync_en, else 2, from
+//                           tt-metal's generated DST_SYNC_MODE (llk-regen unit.U08: the 8 fp32 tiles of square's
+//                           call sites fit one Dest section only with full sync). A kernel's own define wins
 
 #pragma once
 
@@ -24,6 +27,14 @@
 #include "chlkc_descriptors.h"
 #endif
 #include "tensix_types.h"  // DataFormat
+
+#if defined(DST_SYNC_MODE) && !defined(LLK2_DEST_SECTIONS)
+#include "llk_defs.h"  // ckernel::DstSync, which DST_SYNC_MODE names
+namespace llk2_jit {
+inline constexpr std::uint32_t dest_sections = (::ckernel::DST_SYNC_MODE == ::ckernel::DstSync::SyncFull) ? 1u : 2u;
+}  // namespace llk2_jit
+#define LLK2_DEST_SECTIONS (::llk2_jit::dest_sections)
+#endif
 
 #define LLK2_CB_ID_FORMAT(cb) static_cast<DataFormat>(unpack_src_format[static_cast<std::uint32_t>(cb)])
 
