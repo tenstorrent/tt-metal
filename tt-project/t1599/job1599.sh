@@ -88,6 +88,11 @@ while kill -0 $PID 2> /dev/null; do
   sleep 0.5   # a signal's trap runs when this tick ends: at most half a second later
 done
 wait $PID; rc=$?
+# rc 124: timeout(1) ended the driver with SIGTERM 25 s past the deadline, because the driver had started a clip it could
+# not end in time (job 702: 35 s left, the warm clip began, the stop came in a kernel build). The driver closes the chips
+# on that signal, so it is a stop on time and a clean end (exit 0), never a failure for the broker. A kill after the
+# 15 s grace gives 137 and stays FAILED.
+[ $rc = 124 ] && [ -z "$WHY" ] && WHY="the time limit of the job itself"
 rm -f $DRV
 cat $J/flash.log >> $ROOT/run.log
 passed=$(grep -acE '^=+ 1 passed' $J/flash.log)

@@ -153,19 +153,32 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
 
 ## Exact next step
 
-State at 03:35 EST 12-09: set-up is whole (SETUP_OK 03:21:48 EST, `setup1599b.log`). The copy of the Flash transformer
-leaf from blx04 is DROPPED: the line blx04 -> f302 carries about 2.5 MB/s whatever the stream count (1 stream 2.2 MB/s,
-8 streams on the shared ssh connection 2 MB/s, 8 streams on connections of their own 2.5 MB/s), so 36 G would take 4 h.
-The job builds the leaf on the box instead (`tasks/build.env`, T1588_BUILD=1; the writer goes on where it stopped).
-A part copy (about 1 G) sits in `cache/dit/minimax-h3/transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9/.copy-TP4_0_SP8_1_mesh4x8_bf16`:
-remove it once the built leaf is there (`stage1599.sh cache` must not run again: its last step would move `.copy-*` into the built leaf).
+State at 03:45 EST 12-09 (run 6116): set-up whole (SETUP_OK 03:21:48 EST, `setup1599b.log`), cache leaves BUILT on the box
+by job 702, proof clip still open, chain `chain1599` running detached.
 
-1. Job 702 (tag p1, sent 03:30:37 EST after note a1e3398d2905587f to sulphur; `send1599.sh check` read GO) builds leaves.
-   `send1599.sh wait` says when it left the broker; then on the box `cat /mnt/sulphur/fasth3/jobs/p1/RESULT`.
-2. RESULT STOPPED (on time, or users first): in the next idle window (`send1599.sh check` GO) send the next tag
-   (`send1599.sh submit p2 570 flashon-f302 build.env`, then p3 ...), until RESULT reads DONE. Never while the check is busy.
-   RESULT FAILED: last 20 lines and first error line of `jobs/<tag>/flash.log` before any cause is named.
-3. After the batch: `send1599.sh after` (WORKER_NOT_BACK: tell sulphur at once), `ttp note --to sulphur` that the batch
-   ended, `send1599.sh rows flashon-f302`, `send1599.sh ready`,
+- Copy of the Flash transformer leaf from blx04: DROPPED. The line blx04 -> f302 carries about 2.5 MB/s whatever the
+  stream count (1 stream 2.2, 8 streams on the shared ssh connection 2.0, 8 on connections of their own 2.5 MB/s): 36 G = 4 h.
+  The part copy on the box was removed. Never run `stage1599.sh cache` again (it would move a `.copy-*` into the built leaf).
+- Job 702 (tag p1, 03:30:37-03:40:12 EST, note a1e3398d2905587f to sulphur before it): built the transformer leaf (500
+  tensors, 38.5 G, written in 75.5 s; load 174.2 s), text encoder (452 tensors, 50.4 G, 36.7 s; load 114.7 s), VAE decoder
+  (load 68.3 s), vision tower (9.8 s), VAE encoder t1_h256_w256 (14.2 s), audio decoder; model loaded in 409.3 s; JIT cache
+  was cold (0/1321 hits; 2.0 G now in `cache/jit`). With 35 s left the driver began the warm clip; timeout(1) sent SIGTERM
+  25 s past the deadline, the stop came inside a kernel build (log line 1760 `TT_THROW: ncrisc build failed`, the first
+  error line; pytest still `1 passed in 558.92s`, the chips closed cleanly). job1599.sh classed rc 124 as FAILED and left
+  exit 6 in the broker (`702 ubuntu 570.4s failed 6`). FIXED: rc 124 is now a stop on time, exit 0 (commit below);
+  re-staged. Sulphur's worker was back 6 s later (job 703, 03:40:18 EST), 32 of 32 chips there.
+  The hold check read `idle` at every read while our job held the chips: the users-first watch does not trip on our own job.
+- Sulphur told of that end in note e5778c29ce403637 (`note-sulphur-5.txt`).
+- Lane folder is 97 G now (cap 250 G): text encoder leaf 47 G, transformer leaf 36 G.
+
+1. `chain1599.sh 2 4` runs detached (run folder 6116: `chain1599.log`, `chain1599.rc`): per tag it waits for
+   `send1599.sh check` GO, submits one job, waits, reads RESULT; DONE -> `after` + `rows`; rc 0 DONE, 3 tags used up,
+   5 no RESULT, 6 submit refused, 7 FAILED, 75 no window in 3 h. Wake when
+   `ttp detach --check tt-project/state/runs/6116/chain1599.rc` passes; read `chain1599.log`.
+2. rc 0: read `/home/smarton/fasth3/data/t1599/ROWS.txt` (ROW, RECONCILE, GAP, CMP, BYTES_EQUAL or BYTES_DIFFER),
+   `ttp note --to sulphur` that the batch ended (job ids, RESULT, worker back), `send1599.sh ready`, add the line
+   `om-f3-gbh02 om-f3-gbh02 /mnt/sulphur/fasth3` to `tt-project/harness/bin/fasth3-lanes.txt` (tp-commit),
    `ttp note "READY: f302 /mnt/sulphur/fasth3/READY <bytes equal or not>"`, `ttp obligation receipt o634 "<evidence>"`,
    `ttp obligation progress o639 "<evidence>"` (this task's part of o639 is the box, not the table).
+3. rc 7 (FAILED): on the box the last 20 lines and the first error line of `jobs/<tag>/flash.log` before any cause is
+   named; tell sulphur. rc 75 or 3: start the chain again with the next free tags (`chain1599.sh <n> <n+2>`), hand off waiting.
