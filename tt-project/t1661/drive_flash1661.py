@@ -704,6 +704,9 @@ def _run_plan(mesh_device):
         full = pipeline.bucket_ladder
         assert set(WARM_RUNGS) <= set(full), f"T1661: {WARM_RUNGS} not all in the ladder {full}"
         pipeline.bucket_ladder = type(full)(r for r in full if r in WARM_RUNGS)
+        # the audio decode warm (12 lengths, about 60 s each: it ate job fl1661w) is left out: with the job's
+        # MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 warmup runs it only for the audio trace; clips decode audio untraced
+        pipeline.trace_audio = False
         w0 = time.perf_counter()
         try:
             pipeline._warmup_on_init()
