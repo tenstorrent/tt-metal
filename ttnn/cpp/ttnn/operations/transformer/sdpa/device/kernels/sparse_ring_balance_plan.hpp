@@ -25,11 +25,8 @@ inline void flush_stores(Ptr p, uint32_t i) {
     (void)p[i];
 }
 
-// GQA with side queries (static unit order, no balancing). A K/V head's group holds group * nqc units in (Q block,
-// query head) order; side blocks (chunks side_first .. nqc - 1) usually attend far more keys than the others, so in
-// that order a side block's query heads would be consecutive units on one core, which then sets the op's pace.
-// Instead each side unit (side block, query head) takes its own evenly spread position of the group, and the other
-// positions hold the local blocks in (Q block, query head) order. Returns flat unit idx's query head and Q chunk.
+// GQA with side queries: side blocks attend far more keys than the others, so each (side block, query head) unit
+// takes its own evenly spread position in the group instead of sitting on one core, which would set the pace.
 struct SideSpreadUnit {
     uint32_t nq;
     uint32_t q_chunk;

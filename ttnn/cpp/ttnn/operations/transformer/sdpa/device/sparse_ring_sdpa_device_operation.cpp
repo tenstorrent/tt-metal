@@ -341,7 +341,6 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
         n_blocks_pad);
     TT_FATAL(nb_pad >= tt::div_up(N_local_kv, block_size), "mask blocks per shard {} < blocks in the K shard", nb_pad);
     const uint32_t nqb = tt::div_up(N_local_q, block_size);
-    // Side queries (see SparseRingSDPAInputs).
     const bool side = tensor_args.side_q.has_value();
     TT_FATAL(side == tensor_args.side_out.has_value(), "side_q and side_out must be passed together");
     TT_FATAL(side || !tensor_args.side_stats.has_value(), "side_stats needs side_q and side_out");

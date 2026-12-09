@@ -819,9 +819,7 @@ def test_gqa_passes(runtime):
 
 
 def side_mask_rows(geo, S, H, n_side, *, density, seed):
-    """[S, H, n_side, S * nb_pad] side-block mask rows: on device s, side block j keeps random full blocks of shard s
-    only (so the devices' partials cover disjoint keys). Side block 1 keeps nothing on device 0, side block 2 every
-    full block of the shard."""
+    """Device s keeps only shard s's blocks (disjoint partials); block 1 keeps nothing on device 0, block 2 everything."""
     g = torch.Generator().manual_seed(seed)
     nb_pad = geo.nb_pad()
     full = (_block_lengths(geo, S) == geo.block).to(torch.int64)  # [S, nb_pad]
@@ -835,8 +833,7 @@ def side_mask_rows(geo, S, H, n_side, *, density, seed):
 
 
 def side_reference(xs, k, v, rows, geo, S, scale):
-    """fp64 partials of the side queries xs [1, H, Ts, D] on each device s over the blocks rows[s] keeps: outputs
-    [S, H, Ts, D] (0 where nothing is kept) and log-sum-exp of the scaled scores [S, H, Ts] (-inf there)."""
+    """fp64 per-device partials: outputs [S, H, Ts, D] and log-sum-exp of the scaled scores [S, H, Ts]."""
     nb_pad = geo.nb_pad()
     lens = _block_lengths(geo, S).reshape(-1)
     tok = torch.arange(S * geo.rows)
@@ -862,9 +859,6 @@ def side_reference(xs, k, v, rows, geo, S, scale):
 )
 @pytest.mark.parametrize("block", [64, 128])
 def test_side_queries(runtime, block, geom, heads, kv_heads, kv_chains, inline):
-    """Side queries: every device computes the same 3 side blocks per head over its own shard's kept blocks; each
-    device's partial (output, max, sum) is checked against its fp64 partial, and the partials merged as documented
-    against attention over all of them. The local queries' output is checked as usual."""
     geo = replace(GEOMETRIES[geom], block=block)
     case = Case(runtime, geo, heads_per_device=heads, kv_heads_per_device=kv_heads)
     S, H, n_side = case.S, case.H, 3

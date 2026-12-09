@@ -309,7 +309,6 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
     const uint32_t q_tiles = tt::div_up(tensor_args.input_q.logical_shape()[2], tt::constants::TILE_HEIGHT);
     const uint32_t mask_row_bytes = mask_blocks * sizeof(uint32_t);
     const CoreCoord grid = args.program_config.compute_with_storage_grid_size;
-    // Side blocks are extra units of every head, after its local Q blocks (never swapped across devices).
     c.q_blocks = tt::div_up(q_tiles, args.block_tiles()) + tensor_args.side_blocks(args.block_size);
     c.cores = grid.x * grid.y;
     c.units = tensor_args.input_q.logical_shape()[1] * c.q_blocks;
@@ -510,7 +509,6 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     const uint32_t compile_time_logical_nt = has_logical_n_tensor ? 0u : logical_nt;
     const uint32_t compile_time_global_n_partial_col = compile_time_logical_n % tt::constants::TILE_HEIGHT;
 
-    // Side blocks (side_q) follow the local Q blocks as chunks num_main_q_chunks ... of every head.
     const uint32_t num_main_q_chunks = tt::div_up(q_local_padded_N, q_chunk_size);
     const uint32_t num_side_q_chunks = tensor_args.side_blocks(args.block_size);
     const bool side = num_side_q_chunks > 0;
@@ -1567,9 +1565,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         {"balance_sem_costs", balance_sems.costs},
         {"balance_sem_outputs", balance_sems.outputs},
         {"cb_balance", balance ? cbs.balance : cbs.q_in},
-        // Side queries: chunks >= side_first of every head are side blocks (side_Nt rows of tiles in side_q,
-        // side_out and side_stats); cb_side_stats carries their (max, sum) tiles from compute to the writer.
-        // side_inline: the stats tiles are side_out's last two tile columns (no side_stats tensor).
+        // Side blocks are chunks >= side_first; side_inline puts their stats in side_out's last two tile columns.
         {"side_on", side ? 1u : 0u},
         {"side_first", num_main_q_chunks},
         {"side_Nt", side ? num_side_q_chunks * Sq_chunk_t : 1u},
@@ -1790,7 +1786,6 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
             writer_args.push_back(static_cast<uint32_t>(balance_core_noc.x));
             writer_args.push_back(static_cast<uint32_t>(balance_core_noc.y));
         }
-        // Side outputs: side_out, then side_stats unless inline (each buffer bound once).
         if (side) {
             writer_args.push_back(tensor_args.side_out->buffer());
             if (!side_inline) {

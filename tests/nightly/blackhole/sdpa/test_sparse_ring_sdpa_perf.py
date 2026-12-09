@@ -432,7 +432,7 @@ class LocalBench:
         self.side_q = case._upload(q[:, :, n - GLOBAL_TOKENS :], case.dims(None, 1))
 
     def mask(self, block, glob):
-        """[S, H, rows, S * nb_pad] window mask with the global queries as `glob` says (see LOCAL_VARIANTS)."""
+        """[S, H, rows, S * nb_pad] window mask."""
         side = glob == "side"
         geo, S, H = self.geo[block], MESH_CONFIG.sp_size, self.case.H
         nb, nb_pad = geo.nb(), geo.nb_pad()
@@ -503,9 +503,6 @@ def local_bench(runtime):
 
 @pytest.mark.parametrize("variant", list(LOCAL_VARIANTS))
 def test_local_window_perf(local_bench, results_file, variant):
-    """Local-window attention, with or without global queries: MHA with K/V chains against no chains, 128-token
-    blocks, GQA, smaller K pieces, and the global queries split over the devices as side queries (their merge is not
-    timed)."""
     fn, tensors = local_bench.call(variant)
     try:
         times = traced_ms(local_bench.rt.mesh_device, fn)

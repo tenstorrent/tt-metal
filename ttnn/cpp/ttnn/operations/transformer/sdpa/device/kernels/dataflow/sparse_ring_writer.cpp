@@ -136,9 +136,7 @@ void kernel_main() {
     // Swapped-in units' outputs go to the export buffer, laid out as the output, from where they go home.
     const auto export_generator = PaddedAddrGenerator(
         TensorAccessor(out_args, balance_remote ? get_arg_val<uint32_t>(balance_base) : 0u), output_tile_logical);
-    // Side blocks (chunks >= side_first) write their partial output to side_out and their (max, sum) tiles to
-    // side_stats ([1, NH, side rows, 64]: two tiles per row of tiles), or with side_inline to side_out's last two tile
-    // columns; both interleaved DRAM like the output.
+    // With side_inline the (max, sum) tiles go to side_out's last two tile columns instead of side_stats.
     constexpr bool side_on = get_named_compile_time_arg_val("side_on") == 1;
     constexpr uint32_t side_first = get_named_compile_time_arg_val("side_first");
     constexpr uint32_t side_Nt = get_named_compile_time_arg_val("side_Nt");
