@@ -2519,6 +2519,15 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (args.program_config.has_value() && args.program_config->min_blocked_pack_tiles.has_value()) {
         defines["SDPA_MIN_BLOCKED_PACK_TILES"] = std::to_string(*args.program_config->min_blocked_pack_tiles);
     }
+    if (args.program_config.has_value() && args.program_config->debug_skip_max) {
+        // The arm copies the identity scale tile where the row max goes, with the unpacker set up for the bf16 max
+        // CBs: the scale tile is bf16 unless Q is Float32.
+        TT_FATAL(
+            use_streaming_compute && input_tensor_q.dtype() != DataType::FLOAT32,
+            "debug_skip_max needs the streaming compute path (fp32_dest_acc_en=false) and a Q that is not Float32");
+        log_warning(tt::LogOp, "ring joint SDPA: debug_skip_max is on, the output is not to be used");
+        defines["SDPA_DEBUG_SKIP_MAX"] = "1";
+    }
     // MATH_FIDELITY is not defined on the unpack TRISC, and all three must agree on how P.V is set up.
     if (math_fidelity == MathFidelity::LoFi) {
         defines["SDPA_COMPUTE_LOFI"] = "1";

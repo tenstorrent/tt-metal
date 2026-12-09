@@ -59,6 +59,10 @@ FLOOR_RUNG_SDPA_CHUNKS_FLAG = "MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS"
 FLOOR_RUNG_SDPA_EXTRA_CORES = {14208: (256, 512, 2)}
 FLOOR_RUNG_SDPA_EXTRA_CORES_FLAG = "MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES"
 
+# Debug, timing only, never set in serving: "1" makes the ring SDPA compute kernel skip its row max pass (1.0 stands
+# in for every row max), to time what that pass costs a forward. The output is not to be used.
+SDPA_DEBUG_SKIP_MAX_FLAG = "MINIMAX_H3_SDPA_DEBUG_SKIP_MAX"
+
 # The sparse op's smallest K piece. The piece grows with the rung so a shard never holds more than the 64 pieces the
 # op tracks.
 VSA_K_CHUNK = 256
@@ -317,6 +321,7 @@ class MiniMaxH3Attention(Module):
                     exp_approx_mode=False,
                     min_blocked_pack_tiles=2,
                     matmul_math_fidelity=self.sdpa_matmul_fidelity,
+                    debug_skip_max=os.environ.get(SDPA_DEBUG_SKIP_MAX_FLAG) == "1",
                 )
                 for cls in LENGTH_CLASSES
             }
@@ -554,6 +559,7 @@ class MiniMaxH3Attention(Module):
                 exp_approx_mode=False,  # NOTE: False is more correct
                 min_blocked_pack_tiles=2,
                 matmul_math_fidelity=self.sdpa_matmul_fidelity if ring else None,
+                debug_skip_max=ring and os.environ.get(SDPA_DEBUG_SKIP_MAX_FLAG) == "1",
             )
         return self._sdpa_program_configs[key]
 

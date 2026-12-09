@@ -29,8 +29,9 @@ namespace ring_joint = ttnn::operations::transformer::sdpa::ring_joint;
 
 // reduce_trigger uses a packer->unpacker semaphore handshake to start the reduce early and skip the
 // input CB wait. Quasar has no such handshake, so it stays disabled there and the normal CB
-// synchronization is kept (see can_reduce_trigger below).
-#ifdef ARCH_QUASAR
+// synchronization is kept (see can_reduce_trigger below). The timing-only arm SDPA_DEBUG_SKIP_MAX runs no
+// reduce, so nothing would take the tokens: it keeps the CB synchronization too.
+#if defined(ARCH_QUASAR) || defined(SDPA_DEBUG_SKIP_MAX)
 constexpr bool reduce_trigger_supported = false;
 #else
 constexpr bool reduce_trigger_supported = true;
@@ -291,6 +292,23 @@ void reduce_c_row_group(
 
     tile_regs_acquire();
 
+#ifdef SDPA_DEBUG_SKIP_MAX
+    // Timing-only arm: no max pass. The identity scale tile (1.0) stands in for every row max, so the
+    // exp runs unshifted and the output is not to be used. The wait stays: the in-place sub_exp that
+    // follows relies on it for the packer's Q@KT writes.
+    (void)prev_cb;
+    (void)do_eltwise_max;
+    (void)reduce_cols;
+    (void)respect_trigger;
+    (void)overlap_first_half;
+    (void)row_start;
+    (void)cumulative_prev_tiles;
+    CircularBuffer(in0_cb).wait_front(cumulative_input_tiles);
+    sdpa_reduce_copy_tile_to_dst_init_short(scale_cb);
+    for (uint32_t i = 0; i < group_size; i++) {
+        copy_tile(scale_cb, 0, i);
+    }
+#else
     if (do_eltwise_max) {
         CircularBuffer(prev_cb).wait_front(cumulative_prev_tiles);
         sdpa_reduce_copy_tile_to_dst_init_short(prev_cb);
@@ -314,6 +332,7 @@ void reduce_c_row_group(
         reduce_block_max_row_runtime(in0_cb, scale_cb, input_tile_start, i, respect_trigger, overlap_first_half);
     }
     reduce_block_max_row_uninit_runtime(in0_cb, respect_trigger, overlap_first_half);
+#endif
 
     tile_regs_commit();
     tile_regs_wait();
