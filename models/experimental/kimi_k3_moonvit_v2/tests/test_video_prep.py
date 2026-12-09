@@ -128,6 +128,58 @@ def test_video_chunks_last_chunk_is_shorter(config):
     assert timestamps == ["00:00:00.000", "00:00:00.500"]
 
 
+def _numbered_frames(count: int, height: int, width: int) -> np.ndarray:
+    """Frames that differ: frame i is filled with i (mod 251) and carries i in its first two pixels."""
+    frames = np.empty((count, height, width, 3), np.uint8)
+    for i in range(count):
+        frames[i] = i % 251
+        frames[i, 0, 0] = (i >> 8, i & 255, 7)
+    return frames
+
+
+def test_video_chunks_of_the_sampled_frames_and_their_plan_match_every_frame(config):
+    """A 10 s 640x360 clip at 30 fps: 80 of its 300 frames are sampled. The 80 frames with the clip's plan give the
+    chunks, timestamps and plan of all 300. Without the plan the 80 frames are a clip of their own: it is planned
+    again, to 21 frames with other timestamps."""
+    frames = _numbered_frames(300, 360, 640)
+    plan = video_prep.plan_video(300, 30.0, 640, 360, config)
+    assert len(plan.indices) == 80
+    chunks, timestamps, same_plan = video_prep.video_chunks(frames, 30.0, config)
+    assert same_plan == plan
+    kept = frames[list(plan.indices)]
+    got_chunks, got_timestamps, got_plan = video_prep.video_chunks(kept, 30.0, config, plan=plan)
+    assert got_plan == plan and got_timestamps == timestamps
+    assert timestamps[:3] == ["00:00:00.000", "00:00:00.500", "00:00:01.000"]
+    assert len(got_chunks) == len(chunks) == 20
+    assert all(np.array_equal(a, b) for a, b in zip(got_chunks, chunks))
+
+    _, replanned_timestamps, replanned = video_prep.video_chunks(kept, 30.0, config)
+    assert len(replanned.indices) == 21 and replanned_timestamps[1] == "00:00:00.533"
+
+
+def test_video_chunks_of_a_plan_keep_the_shorter_last_chunk(config):
+    frames = _numbered_frames(7, 168, 224)
+    plan = video_prep.plan_video(7, 7.0, 224, 168, config)
+    chunks, timestamps, _ = video_prep.video_chunks(frames, 7.0, config)
+    got, got_timestamps, _ = video_prep.video_chunks(frames[list(plan.indices)], 7.0, config, plan=plan)
+    assert [c.shape[0] for c in got] == [4, 3] and got_timestamps == timestamps
+    assert all(np.array_equal(a, b) for a, b in zip(got, chunks))
+
+
+def test_video_chunks_refuses_frames_that_are_not_the_plans(config, expect_error):
+    frames = _numbered_frames(300, 360, 640)
+    plan = video_prep.plan_video(300, 30.0, 640, 360, config)
+    kept = frames[list(plan.indices)]
+    with expect_error(ValueError, "the plan samples 80 frames, got 300"):
+        video_prep.video_chunks(frames, 30.0, config, plan=plan)
+    with expect_error(ValueError, "the plan samples 80 frames, got 79"):
+        video_prep.video_chunks(kept[:79], 30.0, config, plan=plan)
+    with expect_error(ValueError, "320x180 frames are not the size the plan was made for"):
+        video_prep.video_chunks(kept[:, ::2, ::2], 30.0, config, plan=plan)
+    with expect_error(ValueError, "positive frame rate"):
+        video_prep.video_chunks(kept, 0.0, config, plan=plan)
+
+
 def test_frames_resize_to_a_quarter_of_an_image(config):
     """The same 4K picture: as an image it keeps 156x276 patches, as a video frame it shrinks to 98x172."""
     picture = np.zeros((2160, 3840, 3), np.uint8)

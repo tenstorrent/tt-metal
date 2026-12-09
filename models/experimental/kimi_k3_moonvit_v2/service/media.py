@@ -55,7 +55,7 @@ from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import CHECKPOI
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import resize_array, resize_image
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import RING_SIZE, MoonViTConfig
-from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import video_chunks
+from models.experimental.kimi_k3_moonvit_v2.tt.video_prep import VideoPlan, chunk_timestamps, plan_video, video_chunks
 
 if TYPE_CHECKING:
     from models.experimental.kimi_k3_moonvit_v2.tt.trace import ModelTraces
@@ -264,7 +264,18 @@ class KimiK3Media:
         self._traces: ModelTraces | None = None
         self._stub = False
 
-    def prepare(self, kind: str, media: np.ndarray, fps: float | None = None) -> K3Item:
+    def video_plan(self, num_frames: int, fps: float, width: int, height: int) -> VideoPlan:
+        """Which of a video's `num_frames` source frames of width x height at `fps` frames a second prepare samples
+        (`plan.indices`), and how each is resized (`tt/video_prep.py:plan_video`). A caller that decodes the video
+        keeps only those frames and gives them to prepare with the plan. ValueError as prepare raises it for such a
+        video."""
+        return plan_video(num_frames, fps, width, height, self.config)
+
+    def video_plan_expansion(self, plan: VideoPlan, fps: float, width: int, height: int) -> list[tuple[int, int]]:
+        """`expansion` of the video `plan` was made for, from the plan alone: no frame is decoded or resized."""
+        return self._video_expansion(chunk_timestamps(plan, fps), plan.chunk_tokens, width, height)
+
+    def prepare(self, kind: str, media: np.ndarray, fps: float | None = None, plan: VideoPlan | None = None) -> K3Item:
         """Resize and pad one image or one video's frames on the CPU; encode does the rest (normalize, patchify), so
         the item stays uint8 and pickles small.
 
@@ -276,19 +287,22 @@ class KimiK3Media:
         kind "video": media is the video's decoded frames, non-empty uint8 RGB [N, height, width, 3], and fps their
         frame rate. The frames are sampled at up to 8 a second, each resized to 16,384 patches (fewer frames if the
         video is over 655,360 patches) and grouped in chunks of up to 4 (`tt/video_prep.py:video_chunks`); each chunk
-        fits the device's rows as one grid.
+        fits the device's rows as one grid. With `plan`, the video's `video_plan`, media is only the frames the plan
+        samples, in order, and the item is the same as for every frame without it.
         """
         if kind not in self.placeholder_token_ids:
             raise ValueError(f"Kimi-K3 does not accept {kind}")
         if kind == "video":
             if fps is None:
                 raise ValueError("a video needs its frame rate, fps")
-            chunks, timestamps, plan = video_chunks(media, fps, self.config)
+            chunks, timestamps, plan = video_chunks(media, fps, self.config, plan)
             height, width = media.shape[1:3]
             grid_h, grid_w = plan.frame.grid_h // 2, plan.frame.grid_w // 2
             return K3Video(tuple(chunks), tuple(timestamps), grid_h, grid_w, width, height)
         if fps is not None:
             raise ValueError(f"fps is for a video, got fps={fps} for an image")
+        if plan is not None:
+            raise ValueError("plan is for a video, got one for an image")
         pixels = resize_array(media, self.config)  # raises for anything but a non-empty uint8 RGB array
         height, width = media.shape[:2]
         return self._item(pixels, width, height)
@@ -315,7 +329,7 @@ class KimiK3Media:
         layout SGLang matches to Moonshot's hosted K3 (`_k3_video_prompt_ids`). Moonshot has published no K3 video
         prompt of its own."""
         if isinstance(item, K3Video):
-            return self._video_expansion(item)
+            return self._video_expansion(item.timestamps, item.chunk_tokens, item.width, item.height)
         from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision_processing import KimiK3VisionProcessor
 
         pad = self.placeholder_token_ids["image"]
@@ -325,7 +339,7 @@ class KimiK3Media:
         at = ids.index(pad)
         return [*((t, 1) for t in ids[:at]), (pad, item.n_tokens), *((t, 1) for t in ids[at + 1 :])]
 
-    def _video_expansion(self, item: K3Video) -> list[tuple[int, int]]:
+    def _video_expansion(self, timestamps, chunk_tokens: int, width: int, height: int) -> list[tuple[int, int]]:
         pad = self.placeholder_token_ids["video"]
 
         def tokens(text: str) -> list[tuple[int, int]]:
@@ -334,9 +348,9 @@ class KimiK3Media:
                 raise ValueError(f"{text!r} tokenizes to a <|media_pad|>: {ids}")
             return [(t, 1) for t in ids]
 
-        out = tokens(f"<|media_begin|>video {item.width}x{item.height}<|media_content|>")
-        for timestamp in item.timestamps:
-            out += [*tokens(timestamp), (pad, item.chunk_tokens)]
+        out = tokens(f"<|media_begin|>video {width}x{height}<|media_content|>")
+        for timestamp in timestamps:
+            out += [*tokens(timestamp), (pad, chunk_tokens)]
         return out + tokens("<|media_end|>")
 
     def stored_nbytes(self, item: K3Item) -> int:
