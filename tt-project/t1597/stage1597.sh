@@ -53,7 +53,7 @@ build)
   # blx04's build of the tip's ttnn and tt_metal (key f1d42f712847), without what a run does not read
   has build && { echo "build: already done"; exit 0; }
   git -C $B0 diff --quiet $TIP -- ttnn tt_metal 2> /dev/null || echo "build: note, $B0 is not a checkout of the tip's ttnn and tt_metal by git's read"
-  "${RS[@]}" --exclude=/.git --exclude=/.cpmcache --exclude=/tech_reports --exclude=/docs --exclude=/tt-train \
+  "${RS[@]}" -z --exclude=/.git --exclude=/.cpmcache --exclude=/tech_reports --exclude=/docs --exclude=/tt-train \
     --exclude=/models --exclude=/tests --exclude=/tt-project --exclude=/build_Release/_deps \
     --exclude=/build_Release/CMakeFiles --exclude='__pycache__' $B0/ $BOX:$T/build-f1d42f712847/
   $SSH $BOX "cd $T/build-f1d42f712847 && ls ttnn/ttnn/_ttnn.so build_Release/lib | head -n 3 && du -sh . | cut -f1 && touch $T/DONE-build"
@@ -85,7 +85,7 @@ all)
   say "upscaler: $($ME upscaler 2>&1 | tail -n 1 | cut -c1-200)"
   say "venv: $($SSH $BOX $T/bin/box1597.sh venv 2>&1 | tail -n 1 | cut -c1-200)"
   # the weights come from Hugging Face on the box, beside the copies from blx04
-  ( $SSH $BOX $T/bin/box1597.sh weights > $D/weights.log 2>&1; echo "weights rc $?" >> $D/weights.log ) &
+  ( $SSH $BOX "mkdir -p $T/tmp && flock -n $T/tmp/weights.lock $T/bin/box1597.sh weights" > $D/weights.log 2>&1; echo "weights rc $?" >> $D/weights.log ) &
   say "tree: $($ME tree 2>&1 | tail -n 1 | cut -c1-200)"
   say "build: $($ME build 2>&1 | tail -n 1 | cut -c1-200)"
   say "check: $($SSH $BOX $T/bin/box1597.sh check 2>&1 | tail -n 3 | cut -c1-200 | tr '\n' ' ')"

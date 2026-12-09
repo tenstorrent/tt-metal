@@ -35,5 +35,44 @@ ends 2026-12-23 01:14 EST; its undo is in the ledger entry). Touch only that fol
   (log and rc in the run folder of the run that launched it; weights log /home/smarton/fasth3/data/t1597/weights.log).
 - Obligation o634: `ttp obligation progress o634 "<evidence>"` every 2 h; receipt once READY is checked.
 
-## Next step
-See the last lines of this file (kept current).
+## State at 01:47 EST 12-09 (run 6035, hand-off `waiting`)
+- Set-up `setup1597` started 01:28 EST and ended rc 1 at 01:37:58 EST: the ssh route to f201 (both names go to
+  127.0.0.1:2223 on blx04, a loopback forward that is not ours) dropped at 01:37:51 EST. First error line:
+  `01:37:51 EST tree: rsync error: error in socket IO (code 10) at io.c(883)`. The route was back by 01:44 EST and
+  `uptime -s` on the box read 06:41:47 UTC = 01:41:47 EST: f201 restarted between 01:37 and 01:42 EST. Not by us (we
+  hold no sudo there and sent no device job); Quad's health run #15458 held the box at the time. The lane folder kept
+  its files.
+- On the box so far: DONE-small, DONE-upscaler (sha256 equal), DONE-venv (torch 2.11.0+cpu); Flash fetched (26 G), its
+  sha256 check not yet run. Still to do: tree, build copy, import check, Flash sha, base H3, transformer, adapters.
+- The copy to f201 runs at about 1 MB/s: the build copy now uses rsync -z; the adapters (4.2 G) are the slow part and
+  the proof clip does not need them.
+- Other work seen on f201: ttproject task #11432's build since 01:28 EST (load 33-87 around 01:30 EST); sulphur's
+  serving set-up. The proof clip needs a 1-minute load of 16 or less, else a retake.
+- f201's broker: `tt-device-mcp run-bg -w DIR -t 600 --preemptable '<one quoted command>'`.
+- Launched detached in run 6035 (logs and rc files in tt-project/state/runs/6035/):
+  - `resetup1597` = resetup1597.sh: waits for the route, then runs `stage1597.sh all` until all 10 markers exist
+    (8 tries; the weights step runs under `flock -n $T/tmp/weights.lock`, so two never overlap).
+  - `chain1597` = chain1597.sh: waits for the 8 markers a job needs, reads the chip count under `ttp lock f201`
+    (sysfs only; under 32 twice: no device job, one note to Quad, a `CPU_ONLY` row), then the leaf-build jobs
+    (label flashon-f201b, tasks/build.env) and the proof job (label flashon-f201), each a broker job of at most 600 s,
+    preemptable, under `ttp occupancy f201 --step test` and `ttp lock f201`; then
+    /home/smarton/fasth3/data/t1597/ROWS.txt (records beside the twin, `BYTES_EQUAL` or `BYTES_DIFFER`, LOAD lines,
+    PSNR when bytes differ). State file tt-project/t1597/chain1597.state (chainlib); a relaunch adopts its jobs;
+    after a fix set T1597_GEN=<letter>. Job logs: /home/smarton/fasth3/data/t1597/chain/.
+
+## Next step (the wake)
+1. `ttp detach --check tt-project/state/runs/6035/chain1597.rc`; read the tail of chain1597.log and resetup1597.log.
+2. Chain ended 0: judge ROWS.txt (bytes equal or not; seconds with the stage split; forwards beside blx04's 2.22 s;
+   the load at the proof job's start, retake with T1597_GEN if over 16; the reconcile line per-step x steps + stages =
+   whole clip; the gap line: Flash 10 s first+last stands at 15.13 s against 8.0 s, no cut measured here).
+3. Write READY in the lane folder and tt-project/t1597/READY (templates t1594/ready1594.sh, t1588/READY.tmpl): folder,
+   tree ba296b215de6, build f1d42f712847, what is staged, bytes equal yes or no, the box's state (Quad's tray test and
+   sulphur's set-up now; serving later) and how to submit in each: a broker job, preemptable, at most 600 s, under
+   `ttp occupancy f201 --step test` and `ttp lock f201`; once it serves, only while no user job or stream is on it,
+   sulphur told before the first one. First job on the lane: task 1591's HyperFlow and LightX2V arms.
+4. `ttp note "READY: f201 <marker path> <bytes equal or not>"`; add `f201 f201 /home/smarton/fasth3-f201` to
+   harness/bin/fasth3-lanes.txt and f201 to the box list of the coordinator rule 'Device submit script (FastH3,
+   #1359)', commit both by file name (follow-up 16673; test_lanes_file); `ttp obligation receipt o634 "<evidence>"`.
+5. Chain ended non-zero: quote the last 20 lines of the failed job's log and its first error line before naming a
+   cause. A route that stays down past its grace: one note each to sulphur (recovery owner) and Quad with the evidence.
+6. Check the answers to notes 933288ef24b29c0b (Quad) and 77fbef8301b8df52 (sulphur); confirm DONE-adapters.
