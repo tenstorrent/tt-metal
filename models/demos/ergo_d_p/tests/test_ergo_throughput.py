@@ -54,7 +54,7 @@ def test_prefill_throughput(mesh_device, device_params):
     x = model.embed(prefill.shard_tokens(ids, 0))
     model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata, prefill.slot_start).deallocate(True)
     # Kept alive: every replay writes it.
-    trace_id, trace_output = capture_chunk_trace(model, prefill)
+    trace_output = capture_chunk_trace(model, prefill)
     trace_mb = trace_region_mb(mesh_device)
 
     def run(isl, sync_each_chunk):
@@ -64,7 +64,7 @@ def test_prefill_throughput(mesh_device, device_params):
             chunk_start = time.perf_counter()
             prefill.shard_tokens(ids, start)
             prefill.write_metadata(start, end)
-            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+            model.trace_controller.replay(sync=False)
             enqueue_ms.append((time.perf_counter() - chunk_start) * 1000)
             if sync_each_chunk:
                 ttnn.synchronize_device(mesh_device)
@@ -95,4 +95,4 @@ def test_prefill_throughput(mesh_device, device_params):
                 with open(os.path.join(os.environ["ERGO_RESULTS_DIR"], "throughput.jsonl"), "a") as fh:
                     fh.write(json.dumps(row) + "\n")
     finally:
-        ttnn.release_trace(mesh_device, trace_id)
+        model.trace_controller.release()

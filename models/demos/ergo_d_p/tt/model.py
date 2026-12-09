@@ -21,6 +21,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata
+from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 from models.demos.gpt_oss_d_p.tt.config import MeshConfig
 from models.demos.gpt_oss_d_p.tt.rope import build_transformation_mat
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
@@ -75,6 +76,7 @@ class ErgoModel:
         self.transformation_mat = build_transformation_mat(mesh_device)
         self.layer_ids = list(range(config.num_hidden_layers)) if layer_ids is None else list(layer_ids)
         self.cache_hits = []
+        self.trace_controller = SubDeviceTraceController(mesh_device)
 
         if with_embedding:
             state = self._state("embedding", lambda: checkpoint.tensors(["tok_embeddings.weight"]))

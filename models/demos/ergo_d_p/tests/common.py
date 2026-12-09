@@ -174,21 +174,23 @@ class Prefill:
         return torch.cat(rows)
 
 
-def capture_chunk_trace(model: ErgoModel, prefill: Prefill) -> tuple[ttnn.MeshTraceId, ttnn.Tensor]:
-    """Capture embed + forward of one chunk from ``prefill``'s token and metadata buffers; returns (trace, output)."""
+def capture_chunk_trace(model: ErgoModel, prefill: Prefill) -> ttnn.Tensor:
+    """Capture embed + forward of one chunk from ``prefill``'s token and metadata buffers into
+    ``model.trace_controller``, which replays it; returns the output the replays write."""
     mesh_device = prefill.mesh_device
     programs = mesh_device.num_program_cache_entries()
-    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    model.trace_controller.begin_capture()
     out = model.prefill_forward(
         model.embed(prefill.tokens), prefill.rope, prefill.kv, prefill.metadata, prefill.slot_start
     )
-    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    model.trace_controller.end_capture()
     ttnn.synchronize_device(mesh_device)
     logger.info(
-        f"[ergo-pf] captured {len(model.layers)}-layer chunk trace: {trace_region_mb(mesh_device):.1f} of "
-        f"{TRACE_REGION_SIZE / 2**20:.0f} MB, {mesh_device.num_program_cache_entries() - programs} programs compiled"
+        f"[ergo-pf] captured {len(model.layers)}-layer chunk trace in {model.trace_controller.num_segments} segments: "
+        f"{trace_region_mb(mesh_device):.1f} of {TRACE_REGION_SIZE / 2**20:.0f} MB, "
+        f"{mesh_device.num_program_cache_entries() - programs} programs compiled"
     )
-    return trace_id, out
+    return out
 
 
 def trace_region_mb(mesh_device) -> float:

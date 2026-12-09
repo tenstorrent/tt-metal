@@ -16,7 +16,6 @@ import json
 import pytest
 import torch
 
-import ttnn
 from models.demos.ergo_d_p.tests.common import (
     CACHE_ROOT,
     CHUNK_SIZE,
@@ -67,17 +66,16 @@ def test_traced_matches_eager(mesh_device, device_params):
         eager.append(prefill.gather_rows(out, tp_sharded=True))
         out.deallocate(True)
 
-    trace_id, trace_output = capture_chunk_trace(model, prefill)
+    trace_output = capture_chunk_trace(model, prefill)
     traced = []
     try:
         for start, end in chunks:
             prefill.write_metadata(start, end, slot=TRACED_SLOT)
             prefill.shard_tokens(ids, start)
-            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
-            ttnn.synchronize_device(mesh_device)
+            model.trace_controller.replay()
             traced.append(prefill.gather_rows(trace_output, tp_sharded=True))
     finally:
-        ttnn.release_trace(mesh_device, trace_id)
+        model.trace_controller.release()
 
     pairs = [("output", torch.cat(eager)[:N_TOKENS], torch.cat(traced)[:N_TOKENS])]
     for cache_layer, layer_idx in enumerate(LAYER_IDS):
