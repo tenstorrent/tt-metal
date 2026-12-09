@@ -237,7 +237,7 @@ class MingImageTransformerBlock(Module):
             scale_msa = ttnn.add(scale_msa, 1.0)
             scale_mlp = ttnn.add(scale_mlp, 1.0)
         else:
-            scale_msa = scale_mlp = None
+            scale_msa = scale_mlp = gate_msa = gate_mlp = None
 
         h = self._norm(self.attention_norm1, self._bf16(x), scale_msa)
         h = self._attention(h, cos=cos, sin=sin, logical_n=logical_n, attn_bias=attn_bias)
