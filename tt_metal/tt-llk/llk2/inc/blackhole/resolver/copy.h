@@ -26,6 +26,14 @@
 // LLK 1.0's transpose_tile on the same CB: a CB that unpacks to Dest is transposed in Dest (exact), any other
 // 32-bit CB goes through SrcA as TF32 (llk-regen TI-5, U04 verification F1).
 //
+// Tilize (copy_modifiers::tilize, extension llk2.ext.tilize): src is one tile row stored row-major in L1 (32 rows,
+// each row_pitch_tiles tiles wide; a window starts at its first column). Unpacker 0 makes each tile in tileize mode
+// (Tileize_mode, one UNPACR for the whole tile, the row pitch as its shift), through SrcA, from an L1 address one tile
+// width (32 datums) further on per tile; math moves the rows into face order through a SrcB bank that unpacker 1
+// hands over with each tile (llk_lib/copy.h). Pack is unchanged.
+// LLK 1.0's tilize_block (llk_unpack_tilize.h, the whole-tile Blackhole path) on the same data. Float16_b only
+// (pr_tilize, attn2), not transposed, not straight to Dest.
+//
 // Not ported: integer formats (through SrcA they need the integer datapath; to Dest only INT32 / UINT32 work),
 // broadcasts, tiles other than 32x32, a window of a wider tile grid as src.
 
@@ -42,9 +50,25 @@ namespace llk
 
 /// True when copy unpacks src straight to Dest instead of through SrcA: src's buffer is configured so, its format is
 /// 32-bit and Dest is 32-bit. With transpose, math then transposes in Dest.
-constexpr bool copy_unpacks_to_dest(const Spec& src, const copy_modifiers&, const KernelSettings& settings)
+constexpr bool copy_unpacks_to_dest(const Spec& src, const copy_modifiers& mods, const KernelSettings& settings)
 {
-    return src.unpack_to_dest && is_32bit_format(src.format) && settings.dest_fp32;
+    return src.unpack_to_dest && is_32bit_format(src.format) && settings.dest_fp32 && !mods.tilize;
+}
+
+/// Tilize: the L1 bytes from one row of src to the next (row_pitch_tiles tile widths, or src's own width).
+constexpr std::uint32_t copy_row_pitch_bytes(const Spec& src, const copy_modifiers& mods)
+{
+    const std::uint32_t tiles = mods.row_pitch_tiles != 0 ? mods.row_pitch_tiles : src.shape.sizes[TileX];
+    return tiles * default_tile_dim * datum_bits(src.format) / bits_per_byte;
+}
+
+/// Tilize: what copy takes row-major (see the file comment): one tile row, Float16_b, the row pitch at
+/// least src's width and a whole number of L1 words, no transpose.
+constexpr bool copy_tilize_accepts(const Spec& src, const copy_modifiers& mods)
+{
+    const bool format = src.format == DataFormat::Float16_b; // the moves through SrcB carry BF16 (llk_lib/copy.h)
+    const bool pitch  = (mods.row_pitch_tiles == 0 || mods.row_pitch_tiles >= src.shape.sizes[TileX]) && copy_row_pitch_bytes(src, mods) % l1_word_bytes == 0;
+    return format && pitch && src.shape.sizes[TileY] == 1 && !mods.transpose;
 }
 
 /// The Dest format a copy of src produces.
@@ -67,7 +91,8 @@ constexpr Accepts copy_accepts(const Spec& src, const Spec&, const copy_modifier
 {
     const bool storage = src.storage == Storage::L1;
     const bool tiles   = has_default_tiles(src.shape);
-    const bool layout  = is_contiguous(src.shape); // steps come from sizes, not strides
+    // steps come from sizes, not strides; tilize: see copy_tilize_accepts
+    const bool layout = is_contiguous(src.shape) && (!mods.tilize || copy_tilize_accepts(src, mods)) && (mods.tilize || mods.row_pitch_tiles == 0);
     // Integers: not ported.
     const bool formats = !is_integer_format(src.format) &&
                          (copy_unpacks_to_dest(src, mods, settings) || src_register_format(src.format, settings.dest_fp32) != DataFormat::Invalid);
@@ -105,8 +130,9 @@ constexpr Plan copy_plan(const Spec& src, const Spec&, const copy_modifiers& mod
         .writes          = config.in0.format,
         .face_r_dim      = work.face_r_dim,
         .num_faces       = work.num_faces,
-        .tile_bytes      = tile_bytes(src),
-        .layout          = Layout::Tilized,
+        // Tilize: tile i starts one tile width of row 0 further on in L1 (32 datums), and its rows are row_pitch_bytes apart.
+        .tile_bytes      = mods.tilize ? default_tile_dim * datum_bits(src.format) / bits_per_byte : tile_bytes(src),
+        .layout          = mods.tilize ? Layout::RowMajor : Layout::Tilized,
         .broadcast       = Broadcast::None,
         .transpose_faces = mods.transpose && config.in0.where != Where::Dest, // to Dest: math transposes in Dest
         .per_tile        = next_tile,
@@ -115,6 +141,9 @@ constexpr Plan copy_plan(const Spec& src, const Spec&, const copy_modifiers& mod
         // Transposed straight to Dest: math's in-Dest transpose moves data through SrcA and SrcB, so the unpackers
         // hand it a cleared bank of each per tile once the tiles are in Dest.
         .src_banks_per_dest_tile = config.in0.where == Where::Dest && mods.transpose,
+        .row_pitch_bytes         = mods.tilize ? copy_row_pitch_bytes(src, mods) : 0,
+        // Tilize: math reorders each tile's rows through a SrcB bank (llk_lib/copy.h).
+        .src_b_bank_per_tile     = mods.tilize,
     };
     const UnpackWalk walk {.steps = 1, .runs = 1, .tiles_per_run = work.tile_rows * work.tile_cols, .held = Where::None};
     const MathPlan math {

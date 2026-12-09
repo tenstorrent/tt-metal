@@ -33,8 +33,17 @@
 //            with an optional held stream unpacked once per run
 //
 // Three 1.0 unpack families are this as data: unpack_A is one stream, unpack_AB two streams with nothing held,
-// unpack_AB_matmul two streams with the reused operand held. The fourth, tilize, would be a row-major stream
-// (Layout::RowMajor): not ported, configure refuses it.
+// unpack_AB_matmul two streams with the reused operand held. The fourth, tilize, is a row-major stream
+// (Layout::RowMajor, unpacker 0 to SrcA): see "Row-major streams" below.
+//
+// Row-major streams (copy's tilize; ported from llk_unpack_tilize.h, the whole-tile path Blackhole takes for formats
+// wider than 8 bits). The unpacker makes a tile from 32 rows of plain row-major data: Tileize_mode 1, the X dim (per
+// context Tile_x_dim and the descriptor's) one whole tile of datums, Z dim 1, and the row pitch in L1 words as the
+// shift amount (16 bits, across the four Shift_amount_cntx fields, as 1.0's unpack_config_u.shift_amount). One UNPACR
+// writes the whole tile; the next tile is one tile width of a row further on (the stream's tile_words), stepped by the
+// base-address rewrite. In SrcA the rows come out interleaved: SrcA row 2k holds the left half (face 0 or 2) of tile
+// row k of the top or bottom face row, row 2k + 1 its right half; math puts them in face order (llk_lib/copy.h). 1.0
+// leaves them so and has the packer undo it (PackMode::Tilize).
 //
 // Unpack to Dest. A stream whose Plan says Where::Dest goes through unpacker 0 to Dest instead of SrcA (32-bit
 // formats with a 32-bit Dest; see unpack_tile_to_dest and unpack_dest_write_begin below). Its tiles land one after another
@@ -154,6 +163,8 @@ struct unpack_stream
     bool to_dest;             ///< write Dest instead of SrcA (unpacker 0 only, 32-bit formats)
     bool first_row_only;      ///< row 0 of each face only, into a cleared bank (unpacker 0 to SrcA only; see unpack_tile)
     bool src_banks_per_dest_tile; ///< a Dest stream: a cleared SrcA and SrcB bank per tile to math after it (unpack_dest_give_banks)
+    std::uint32_t row_pitch_words; ///< Layout::RowMajor: L1 words from one row to the next (the tileize shift amount)
+    bool src_b_bank_per_tile;      ///< a SrcA stream: unpacker 1 hands math a cleared SrcB bank after each tile (unpack_give_src_b_bank)
 };
 
 /// Parameters of one unpack operation, for any op. configure and execute take the same struct.
@@ -184,6 +195,8 @@ constexpr unpack_stream unpack_stream_from(const UnpackPlan& u)
         .to_dest    = u.to == Where::Dest,
         .first_row_only = u.first_row_only,
         .src_banks_per_dest_tile = u.src_banks_per_dest_tile,
+        .row_pitch_words = u.row_pitch_bytes / l1_word_bytes,
+        .src_b_bank_per_tile = u.src_b_bank_per_tile,
     };
 }
 
@@ -637,7 +650,15 @@ template <unpacker Un, unpack_stream St, std::uint32_t XDim>
 inline __attribute__((always_inline)) void unpack_write_descriptor_and_config()
 {
     constexpr cfg::Sec S = Un.section;
-    static_assert(St.layout == Layout::Tilized, "row-major (tilize) streams are not ported yet");
+    constexpr bool row_major = St.layout == Layout::RowMajor;
+    static_assert(
+        !row_major || (Un.index == 0 && !St.to_dest && !St.transpose && St.broadcast == Broadcast::None && !St.first_row_only),
+        "a row-major (tilize) stream is unpacker 0 to SrcA, whole tiles, not transposed");
+    static_assert(!row_major || (St.row_pitch_words > 0 && St.row_pitch_words <= 0xffff), "the tileize shift amount is 16 bits of L1 words");
+    // Row-major: the whole tile is one X run (Z dim 1); the shift amount, 16 bits across the four context fields.
+    constexpr std::uint32_t x_dim = row_major ? St.num_faces * St.face_r_dim * face_cols : XDim;
+    constexpr std::uint32_t z_dim = row_major ? 1 : St.num_faces;
+    constexpr std::uint32_t shift = row_major ? St.row_pitch_words : 0;
     static_assert(!St.to_dest || Un.index == 0, "only unpacker 0 writes Dest");
     static_assert(!(St.to_dest && St.transpose), "the unpacker cannot transpose on the way to Dest (ISA: undefined)");
     static_assert(!St.to_dest || datum_bits(St.reg_format) == 32, "only 32-bit formats are unpacked to Dest (unpack_dest_tile_stride assumes them)");
@@ -646,9 +667,9 @@ inline __attribute__((always_inline)) void unpack_write_descriptor_and_config()
         cfg::set<td.InDataFormat, S, format_id(St.l1_format)>(),
         cfg::set<td.Uncompressed, S, 1>(),     // tiles in L1 are not zero-compressed
         cfg::set<td.BlobsPerXyPlane, S, 0>(),  // no blobs: compression is off
-        cfg::set<td.XDim, S, XDim>(),          // datums per face; unpacker 0 takes it per context instead (Tile_x_dim)
+        cfg::set<td.XDim, S, x_dim>(),         // datums per face; unpacker 0 takes it per context instead (Tile_x_dim)
         cfg::set<td.YDim, S, 1>(),             // one face row of XDim datums per Y
-        cfg::set<td.ZDim, S, St.num_faces>()); // faces per tile
+        cfg::set<td.ZDim, S, z_dim>());        // faces per tile (row-major: 1)
 
     using r2 = cfg::ThconReg2Fields;
     cfg::write<cfg::Access::TensixCfgUnit>(
@@ -656,7 +677,7 @@ inline __attribute__((always_inline)) void unpack_write_descriptor_and_config()
         cfg::set<r2::Throttle_mode, S, unpack_throttle_mode>(),
         cfg::set<r2::Context_count, S, 0>(), // contexts are selected explicitly (unpack_set_context), not auto-incremented
         cfg::set<r2::Haloize_mode, S, St.transpose ? 1u : 0u>(),
-        cfg::set<r2::Tileize_mode, S, 0>(),            // tilized input: no row-major tile making
+        cfg::set<r2::Tileize_mode, S, row_major ? 1u : 0u>(), // row-major input: the unpacker makes the tile
         cfg::set<r2::Unpack_Src_Reg_Set_Upd, S, 0>(),  // an UNPACR that keeps the bank does not move the Src row on
         cfg::set<r2::Unpack_If_Sel, S, 0>(),           // unused: Unpack_if_sel_cntx* select Src or Dest per context
         cfg::set<r2::Upsample_rate, S, 0>(),           // no upsampling
@@ -664,8 +685,11 @@ inline __attribute__((always_inline)) void unpack_write_descriptor_and_config()
         cfg::set<r2::Upsample_and_interleave, S, 0>(), // no upsampling, so nothing to interleave
         // The per-context fields: the unpackers only ever work from contexts 0 and 1 (unpack_set_context,
         // Context_count 0), so those two are programmed and no UNPACR reads the fields of contexts 2..7.
-        cfg::set<r2::Shift_amount_cntx0, S, 0>(), // no left shift into Src
-        cfg::set<r2::Shift_amount_cntx1, S, 0>(),
+        // Tilized: no left shift into Src. Row-major: the row pitch, 16 bits over the four fields (bits 16..31).
+        cfg::set<r2::Shift_amount_cntx0, S, shift & 0xf>(),
+        cfg::set<r2::Shift_amount_cntx1, S, (shift >> 4) & 0xf>(),
+        cfg::set<r2::Shift_amount_cntx2, S, (shift >> 8) & 0xf>(),
+        cfg::set<r2::Shift_amount_cntx3, S, (shift >> 12) & 0xf>(),
         cfg::set<r2::Disable_zero_compress_cntx0, S, 1>(), // zero compression off
         cfg::set<r2::Disable_zero_compress_cntx1, S, 1>(),
         cfg::set<r2::Unpack_if_sel_cntx0, S, St.to_dest ? 1u : 0u>(), // write Dest (1) or Src (0), contexts 0 and 1
@@ -700,7 +724,9 @@ inline __attribute__((always_inline)) void unpack_configure_formats()
     }
 
     // Descriptors and configs. Unpacker 0 takes its X dim from the per-context Tile_x_dim below, so 0 here.
-    constexpr std::uint32_t src_a_face_datums = P.src_a.face_r_dim * face_cols;
+    // Row-major: one X run is the whole tile.
+    constexpr std::uint32_t src_a_face_datums =
+        P.src_a.layout == Layout::RowMajor ? P.src_a.num_faces * P.src_a.face_r_dim * face_cols : P.src_a.face_r_dim * face_cols;
     constexpr std::uint32_t src_b_face_datums = P.src_b.face_r_dim * face_cols;
     unpack_write_descriptor_and_config<unpacker0, P.src_a, 0>();
     unpack_write_descriptor_and_config<unpacker1, P.src_b, src_b_face_datums>();
@@ -814,13 +840,28 @@ inline __attribute__((always_inline)) void unpack_configure()
 
 // ---- execute --------------------------------------------------------------------------------------------------------
 
+/// Unpacker 1 hands math a cleared SrcB bank (data valid set), as scratch for math's work on the SrcA tile just
+/// unpacked (unpack_stream::src_b_bank_per_tile). LLK 1.0's tilize does the same per tile (UNPACR_NOP SrcB, set data
+/// valid, zero Src).
+inline __attribute__((always_inline)) void unpack_give_src_b_bank()
+{
+    using namespace hal::unpack;
+    constexpr Clear give {.value = ClearValue::Zero, .handoff = SrcHandoff::FlipAndSetDataValid, .wait = ClearWait::UnpackerBank};
+    Unpacker {unpacker1.engine}.clear<give>();
+}
+
 /// One run's streamed tiles from the replay: context Context's per-tile slots, once per tile.
 template <unpack_params P, std::uint32_t Context, class Tiles>
 inline __attribute__((always_inline)) void unpack_replay_streamed_tiles(const Tiles& tiles_per_run)
 {
+    static_assert(!P.src_a.src_b_bank_per_tile || !P.src_b.active, "a SrcB bank per tile needs unpacker 1 idle");
     for (std::uint32_t tile = 0; tile < wrapper::value(tiles_per_run); tile++)
     {
         hal::replay::run<unpack_tile_slots(P, Context)>();
+        if constexpr (P.src_a.src_b_bank_per_tile)
+        {
+            unpack_give_src_b_bank();
+        }
     }
 }
 

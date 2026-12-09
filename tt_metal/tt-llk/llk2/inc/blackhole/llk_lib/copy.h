@@ -27,6 +27,18 @@
 // the unpacker has already transposed inside each face; math moves Src face f to Dest face copy_dest_face(f), which
 // swaps faces 1 and 2.
 //
+// Tilize (copy_modifiers::tilize, extension llk2.ext.tilize). The unpacker makes each tile from row-major L1 in
+// tileize mode, through SrcA, where its rows come out interleaved (unpack.h, "Row-major streams"): SrcA row 2k is
+// the left half of tile row k (face 0), row 2k + 1 its right half (face 1), and rows 32 + 2k, 33 + 2k the same for
+// tile row 16 + k (faces 2 and 3). Math puts them in face order, so that Dest holds an ordinary tile and pack is
+// unchanged: MOVA2D moves the 64 rows as they are (eight rows per instruction, the only MOVA2D Blackhole's
+// simulator models), then MOVD2B one row at a time into SrcB in face order (Dest rows 2k, 2k + 1, 32 + 2k, 33 + 2k
+// to SrcB rows k, 16 + k, 32 + k, 48 + k), then MOVB2D the 64 rows back over the tile, four rows per instruction.
+// The SrcB bank comes from unpacker 1, handed over cleared with each tile (unpack.h, src_b_bank_per_tile); the moves
+// convert by SrcA's configured format (BF16, the implied format off), which keeps every BF16 datum, in a 16-bit Dest
+// and in a 32-bit one. LLK 1.0 moves the interleaved rows as they are (MOVA2D, or ELWADD with a 32-bit Dest) and has the packer
+// undo the interleave (PackMode::Tilize).
+//
 // Straight to Dest (unpack.h, "Unpack to Dest"). Math tells the unpacker where to write and waits until it has:
 //   1. wait until math's own earlier Dest writes are done (semaphore MATH_DONE, math_done_sync: posted from the math
 //      pipe once it is idle, then taken back by the RISC-V)
@@ -107,6 +119,7 @@ struct copy_params
                               ///< face). Straight to Dest: transpose each tile in Dest after the unpack
     bool dest_fp32;           ///< 32-bit Dest mode
     DataFormat src_a_format;  ///< the format in SrcA, which MOVA2D reads
+    bool tilize;              ///< through SrcA, rows interleaved by the unpacker's tileize mode: move them into face order
 };
 
 /// The Plan of a copy as math parameters.
@@ -120,6 +133,7 @@ constexpr copy_params copy_params_from(const Plan& plan)
         .transpose    = plan.math.transpose_faces,
         .dest_fp32    = plan.math.dest_fp32,
         .src_a_format = plan.math.format,
+        .tilize       = plan.in0.layout == Layout::RowMajor,
     };
 }
 
@@ -149,6 +163,62 @@ template <copy_params P, std::uint32_t F>
 inline __attribute__((always_inline)) void copy_move_face()
 {
     copy_move_rows<F * P.face_r_dim, copy_dest_face(P, F) * P.face_r_dim, hal::move::rows::Face>();
+}
+
+template <DataFormat Fmt>
+inline __attribute__((always_inline)) void copy_tr_src_a_format();
+
+inline constexpr std::uint8_t copy_tilize_next_row = 2; ///< address modifier slot: SrcB counter on by one row, Dest by two
+
+/// Tilize: MOVD2B, one row: Dest row DestRow (from the Dest offset and counter) into SrcB row SrcBRow (from the SrcB
+/// counter), then address modifier Slot.
+template <std::uint32_t DestRow, std::uint32_t SrcBRow, std::uint8_t Slot>
+inline __attribute__((always_inline)) void copy_tilize_dest_row_to_srcb()
+{
+    hal::move::run<hal::move::Transfer<hal::move::Dst, hal::move::SrcB> {
+        .source_row = DestRow, .destination_row = SrcBRow, .address_mode = Slot, .number_of_rows = hal::move::rows::One}>();
+}
+
+/// Tilize: MOVB2D, four rows (its most without a broadcast): SrcB rows Row.. to Dest rows Row.. (from the Dest
+/// offset), for every Row in Rows.
+template <std::uint32_t... Rows>
+inline __attribute__((always_inline)) void copy_tilize_srcb_to_dest()
+{
+    (hal::move::run<hal::move::Transfer<hal::move::SrcB, hal::move::Dst> {
+         .source_row = Rows, .destination_row = Rows, .address_mode = addr_mod_hold, .number_of_rows = hal::move::rows::Four}>(),
+     ...);
+}
+
+/// Tilize: one tile from the current SrcA bank (rows interleaved, see the file comment) into face order at the Dest
+/// offset, through the SrcB bank the unpacker handed over with it. Both banks go back to the unpackers.
+template <copy_params P>
+inline __attribute__((always_inline)) void copy_tilize_tile()
+{
+    using namespace hal::counters::rwc;
+    // 1. The interleaved rows as they are, then SrcA back to the unpacker.
+    copy_move_rows<0, 0, hal::move::rows::faces<P.num_faces>()>();
+    set<MathCounter {.src_a = Set(0), .dest = Set(0), .flip = Src::A}>();
+    // 2. MOVD2B does not wait for its bank or for the MOVA2Ds' Dest writes. The implied format off: the moves convert
+    //    by SrcA's configured format (BF16), not the SrcB bank's (cleared by the unpacker: none).
+    hal::sync::wait::stall<StallTarget::Math, StallCondition::MathIdle | StallCondition::SrcBValid>();
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::DisableImpliedFmt[cfg::SrcA], cfg::Sec::S0, 1>();
+    copy_tr_src_a_format<DataFormat::Float16_b>();
+    // 3. Each Dest row to its face-order row of SrcB: Dest rows 2k, 2k + 1, 32 + 2k, 33 + 2k to SrcB rows k, 16 + k,
+    //    32 + k, 48 + k; the last of the four moves the Dest counter on by two and SrcB's by one.
+    for (std::uint32_t k = 0; k < P.face_r_dim; k++)
+    {
+        copy_tilize_dest_row_to_srcb<0, 0, addr_mod_hold>();
+        copy_tilize_dest_row_to_srcb<1, max_face_rows, addr_mod_hold>();
+        copy_tilize_dest_row_to_srcb<2 * max_face_rows, 2 * max_face_rows, addr_mod_hold>();
+        copy_tilize_dest_row_to_srcb<2 * max_face_rows + 1, 3 * max_face_rows, copy_tilize_next_row>();
+    }
+    set<MathCounter {.src_b = Set(0), .dest = Set(0)}>();
+    // 4. The tile in face order back over the interleaved one.
+    copy_tilize_srcb_to_dest<0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60>();
+    // Back to the configured state (configure_math_formats), and SrcB back to the unpacker.
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::DisableImpliedFmt[cfg::SrcA], cfg::Sec::S0, 0>();
+    copy_tr_src_a_format<P.src_a_format>();
+    set<MathCounter {.src_b = Set(0), .dest = Set(0), .flip = Src::B}>();
 }
 
 // In-Dest transpose (32-bit Dest; see the file comment). Address modifier slots, as tt-llk's
@@ -321,14 +391,21 @@ inline __attribute__((always_inline)) void copy_configure()
 {
     static_assert(P.num_faces == faces_per_full_tile && P.face_r_dim == max_face_rows, "32x32 tiles only, for now");
     static_assert(!(P.to_dest && P.transpose) || P.dest_fp32, "the in-Dest transpose is for 32-bit Dest tiles");
+    static_assert(!P.tilize || (!P.to_dest && !P.transpose), "tilize goes through SrcA, not transposed");
     // Dest mode, ALU format baseline, implied SrcA format, Src bank release and Src zero flag (the math side of
-    // hw_configure). SrcB is unused.
+    // hw_configure). SrcB is unused, but as tilize's scratch (copy_tilize_tile).
     configure_math_formats<P.dest_fp32, P.src_a_format, P.src_a_format>();
     if constexpr (!P.to_dest)
     {
         // Address modifiers: on by eight rows between a transfer's MOVA2Ds, back to 0 after its last.
         set_addr_mod<copy_next_rows, counter_next_fpu_op, counter_stay, counter_next_fpu_op>();
         set_addr_mod<copy_rows_done, counter_clear, counter_stay, counter_clear>();
+        if constexpr (P.tilize)
+        {
+            // The interleaved rows (copy_tilize_tile): SrcB on by one row, Dest by two; and the slot that moves nothing.
+            set_addr_mod<copy_tilize_next_row, counter_stay, counter_step {1, 0, 0}, counter_step {2, 0, 0}>();
+            set_hold_addr_mod();
+        }
         reset_math_counters();
     }
     else
@@ -358,10 +435,15 @@ inline __attribute__((always_inline)) void copy_through_src(std::uint32_t dest_r
     for (std::uint32_t tile = 0; tile < P.tiles; tile++)
     {
         set_math_dest_tile<P>(dest_row, tile);
-        if constexpr (!P.transpose)
+        if constexpr (P.tilize)
+        {
+            copy_tilize_tile<P>(); // gives SrcA and SrcB back itself
+        }
+        else if constexpr (!P.transpose)
         {
             // The whole tile in one transfer: 64 rows, eight MOVA2Ds of eight rows.
             copy_move_rows<0, 0, hal::move::rows::faces<P.num_faces>()>();
+            set<release_src_a>();
         }
         else
         {
@@ -369,8 +451,8 @@ inline __attribute__((always_inline)) void copy_through_src(std::uint32_t dest_r
             copy_move_face<P, 1>();
             copy_move_face<P, 2>();
             copy_move_face<P, 3>();
+            set<release_src_a>();
         }
-        set<release_src_a>();
     }
 }
 

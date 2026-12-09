@@ -57,7 +57,8 @@ enum class Toggle : std::uint8_t
 enum class Layout : std::uint8_t
 {
     Tilized, ///< tiles, each tile face by face
-    RowMajor ///< plain rows, tilized by the unpacker on the way in. Not ported: no Resolver plans it, llk-lib's unpack refuses it
+    RowMajor ///< plain rows, tilized by the unpacker on the way in (copy's tilize, resolver/copy.h): UnpackPlan::tile_bytes is then
+             ///< one tile's width of one row (from tile to tile), row_pitch_bytes the step from row to row
 };
 
 /// No K: one input tile (or tile pair) per output tile. Work::k_tiles of every op but matmul and reduce.
@@ -181,6 +182,11 @@ struct UnpackPlan
     /// A Dest stream only (unpacker 0 to Dest): once its tiles are in Dest, both unpackers hand math one cleared bank
     /// per tile, SrcA and SrcB, as scratch for math's work on those tiles in Dest (copy's in-Dest transpose).
     bool src_banks_per_dest_tile = false;
+    /// Layout::RowMajor only: L1 bytes from one row of the operand to the next (the unpacker's tileize shift).
+    std::uint32_t row_pitch_bytes = 0;
+    /// A SrcA stream only, with unpacker 1 idle: after each streamed tile unpacker 1 hands math a cleared SrcB bank, as
+    /// scratch for math's work on that tile (copy's tilize, which reorders the tile's rows through SrcB).
+    bool src_b_bank_per_tile = false;
 };
 
 /// The order the unpackers walk their operands, for every op:
