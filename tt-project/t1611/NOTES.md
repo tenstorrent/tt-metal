@@ -26,3 +26,13 @@ coordinator with the log lines); the 10 s 1536x672 pair; the lower bound for run
 Clock: this run's commit titles 'notes of 03:05 EST' and 'notes of 03:15 EST', the first table's header (03:00 EST)
 and the first o569 progress line (03:10 EST) carried guessed times; the clock read 02:48 EST when the notes were
 sent and committed. The table was rebuilt with the right times (02:50 EST) and o569 got a corrected receipt.
+
+## 02:52 EST: table brought up to task 1603's finished chain
+- Task 1603's chain ended at 02:48 EST: seeds 42 and 43 rendered on and off for 15 s and 14 s (jobs 378, 389, 393,
+  395), verdict not out. Its 10 s 768x1344 seed-44 pair was NOT submitted on blx04: its chain left it for lane box
+  yyz2-c21u08, READY at 02:48 EST (tt-project/t1603/chain1603p.results).
+- SHAPES-72.txt rebuilt with that (210 lines, 19295 bytes, sha256 d2830b8fcef41110...). The counts did not change.
+  The note to sulphur (queued as dc3e3b6b3c3bd317) still says the 14 s off arm was queued: the table is the newer.
+- Recommendations in the hand-off name lane box yyz2-c21u08 first (READY), blx04 through its broker second.
+- Next step: none in this task after result.json. Open: the follow-ups in result.json (the 10 s 1536x672 pair, the
+  lower bound for rung 73728, the four first + last pairs, reading sulphur's answer on the Flash warm-up).

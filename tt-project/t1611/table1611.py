@@ -1,5 +1,5 @@
 """Task 1611: SHAPES-72.txt from shapes72.json (tokens1611.py) and the renders on record (RENDERED below, read
-from tasks 1488, 1526, 1560, 1574, 1584 and 1603 at 02:46 EST 12-09). Run: python3 -I table1611.py <out file>"""
+from tasks 1488, 1526, 1560, 1574, 1584 and 1603 at 02:51 EST 12-09). Run: python3 -I table1611.py <out file>"""
 import json
 import sys
 from pathlib import Path
@@ -14,11 +14,11 @@ RENDERED = {
     ("text", 15, "1344x768"): "YES seeds 44, 42, 43 (tasks 1526, 1560): landed on these",
     ("text", 15, "1536x672"): ONE.format("not decided on one seed", "rendered (jobs 378, 389), verdict not out"),
     ("text", 15, "768x1344"): ONE.format("not decided on one seed", "rendered (jobs 378, 389), verdict not out"),
-    ("text", 14, "1344x768"): ONE.format("not decided on one seed", "on rendered (job 393), off queued (job 395)"),
-    ("text", 14, "768x1344"): ONE.format("not decided on one seed", "on rendered (job 393), off queued (job 395)"),
+    ("text", 14, "1344x768"): ONE.format("not decided on one seed", "rendered (jobs 393, 395), verdict not out"),
+    ("text", 14, "768x1344"): ONE.format("not decided on one seed", "rendered (jobs 393, 395), verdict not out"),
     ("text", 14, "1536x672"): "seed 44 only (task 1584): every row inside; no further seed planned",
     ("text", 10, "1344x768"): "YES seeds 44, 42, 43 (task 1574): landed on these",
-    ("text", 10, "768x1344"): "NO; one seed-44 pair is queued at the end of task 1603's chain",
+    ("text", 10, "768x1344"): "NO; task 1603 holds one seed-44 pair for lane box yyz2-c21u08, not yet submitted",
     ("text", 10, "1536x672"): "NO, never rendered, none queued",
     ("text", 9, "1344x768"): "NO, never rendered (rung only with a 2879-3008-token prompt)",
     ("text", 9, "1536x672"): "NO, never rendered (rung only with a 2879-3008-token prompt)",
@@ -79,7 +79,7 @@ for size in ("1024x768", "768x1024"):
 L = []
 L += [
     "HyperFlow Flash on ltx-rt: the 72 served shapes against Flash's own ladder rungs (block-table floor rungs)",
-    "Task 1611, 2026-12-09 02:48 EST. CPU only: no device, no model load, no clip rendered here.",
+    "Task 1611, 2026-12-09 02:51 EST. CPU only: no device, no model load, no clip rendered here.",
     "",
     "Code: ltx-rt a29b7b89691c78f625dd18c3b71074ef6ae9e077; the tip moved to b3c81d4fdda5 at 02:32 EST with no change in",
     "the five files read here (policy.py, packing.py, packing_ref2va.py, pipeline_minimax_h3.py,",
@@ -122,11 +122,11 @@ L += [
     "",
     "NEVER RENDERED ON AGAINST OFF, yet taking a rung at the tip:",
     "   text        10 s 1536x672 (rung 73728, any prompt to 342 tokens): no pair, none queued.",
-    "   text        10 s 768x1344 (rung 73728): no pair yet; one seed-44 pair is queued at the end of task 1603's chain.",
+    "   text        10 s 768x1344 (rung 73728): no pair yet; task 1603 holds one seed-44 pair for lane box yyz2-c21u08 (READY 02:48 EST), not submitted.",
     "   text         9 s 1344x768, 1536x672, 768x1344 (rung 73728) only with a prompt of 2879-3008 tokens: no pair.",
     "   first+last  10 s and 15 s at 1536x672 and 768x1344 (rungs 77824, 113664): no pair found on record.",
     "ONE SEED ONLY (rung 109568): 15 s 1536x672, 15 s 768x1344, 14 s 1344x768, 14 s 768x1344 were not decided on seed 44",
-    "   (task 1584); task 1603 is rendering seeds 42 and 43 (15 s both arms done, 14 s off arm queued at 02:41 EST).",
+    "   (task 1584); task 1603 rendered seeds 42 and 43 for all four (both arms done 02:48 EST); its verdict is not out.",
     "   14 s 1536x672: seed 44 only, every row inside.",
     "THREE SEEDS, landed on them: text 15 s 1344x768 (109568), text 10 s 1344x768 (73728), first + last 10 s and 15 s",
     "   1344x768 (77824, 113664).",
@@ -142,7 +142,7 @@ L += [
     "",
     "Renders on record were read from: task 1488 (first + last rungs), tasks 1526 and 1560 (109568 at 15 s 1344x768),",
     "task 1574 (73728 at 10 s 1344x768), task 1584 (/home/smarton/fasth3/private/flash/text-rung-shapes/TABLE.txt),",
-    "task 1603 (tt-project/t1603/chain1603.results at 02:46 EST).",
+    "task 1603 (tt-project/t1603/chain1603.results and chain1603p.results at 02:51 EST).",
 ]
 assert used == set(RENDERED), set(RENDERED) ^ used
 out = Path(sys.argv[1])
