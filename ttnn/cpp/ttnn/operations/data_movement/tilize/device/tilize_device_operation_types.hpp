@@ -10,6 +10,10 @@
 
 namespace ttnn::prim {
 
+inline uint32_t tilize_shard_width(const Tensor& tensor) {
+    return tensor.shard_spec().has_value() ? tensor.shard_spec()->shape[1] : tensor.nd_shard_spec()->shard_shape[-1];
+}
+
 struct TilizeParams {
     tt::tt_metal::MemoryConfig output_mem_config;
     tt::tt_metal::DataType output_dtype;

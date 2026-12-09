@@ -31,7 +31,9 @@ def make_input(shape, dtype):
     return values.to(torch.bfloat16)
 
 
-def run_tilize(device, shape, dtype, memory_layout, shard_grid, shard_shape, sub_core_grid, sharded_output):
+def run_tilize(
+    device, shape, dtype, memory_layout, shard_grid, shard_shape, sub_core_grid, sharded_output, use_multicore=True
+):
     torch_input = make_input(shape, dtype)
     input_memory_config = sharded_memory_config(memory_layout, shard_grid, shard_shape)
     tt_input = ttnn.from_torch(
@@ -43,7 +45,7 @@ def run_tilize(device, shape, dtype, memory_layout, shard_grid, shard_shape, sub
     )
     output_memory_config = input_memory_config if sharded_output else ttnn.L1_MEMORY_CONFIG
     tt_output = ttnn.tilize(
-        tt_input, memory_config=output_memory_config, use_multicore=True, sub_core_grids=sub_core_grid
+        tt_input, memory_config=output_memory_config, use_multicore=use_multicore, sub_core_grids=sub_core_grid
     )
     assert tt_output.layout == ttnn.TILE_LAYOUT
     assert_equal(torch_input, ttnn.to_torch(tt_output))
@@ -171,3 +173,18 @@ def test_tilize_interleaved_one_core_sub_grid(device):
     )
     assert tt_output.layout == ttnn.TILE_LAYOUT
     assert_equal(torch_input, ttnn.to_torch(tt_output))
+
+
+def test_tilize_width_sharded_rejects_disabled_multicore(device, expect_error):
+    with expect_error(RuntimeError, "Multicore must be enabled for sharded input"):
+        run_tilize(
+            device,
+            [1, 1, 32, 64],
+            ttnn.bfloat16,
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            core_range_set((0, 0), (1, 0)),
+            [32, 32],
+            None,
+            sharded_output=True,
+            use_multicore=False,
+        )

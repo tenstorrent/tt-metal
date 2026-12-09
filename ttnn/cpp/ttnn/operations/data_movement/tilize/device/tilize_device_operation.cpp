@@ -233,9 +233,7 @@ void TilizeDeviceOperation::validate_on_program_cache_miss(
     if (input_tensor_a.memory_config().is_sharded()) {
         TT_FATAL(operation_attributes.use_multicore == true, "Multicore must be enabled for sharded input");
 
-        const uint32_t shard_width =
-            (input_tensor_a.shard_spec().has_value() ? input_tensor_a.shard_spec().value().shape[1]
-                                                     : input_tensor_a.nd_shard_spec().value().shard_shape[-1]);
+        const uint32_t shard_width = tilize_shard_width(input_tensor_a);
         const uint32_t page_size_bytes = input_tensor_a.mesh_buffer().page_size();
         const uint32_t alignment_requirement = hal::get_l1_alignment();
         TT_FATAL(
@@ -327,9 +325,7 @@ TilizeDeviceOperation::program_factory_t TilizeDeviceOperation::select_program_f
     bool row_spans_shards = false;
     if (input_tensor_a.memory_config().is_sharded()) {
         const uint32_t logical_width = input_tensor_a.logical_shape()[-1];
-        const uint32_t shard_width = input_tensor_a.shard_spec().has_value()
-                                         ? input_tensor_a.shard_spec().value().shape[1]
-                                         : input_tensor_a.nd_shard_spec().value().shard_shape[-1];
+        const uint32_t shard_width = tilize_shard_width(input_tensor_a);
         row_spans_shards = shard_width < logical_width;
     }
     bool use_single_core = !row_spans_shards &&
