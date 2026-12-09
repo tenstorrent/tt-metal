@@ -102,7 +102,7 @@
     fi
   skus:
     bh_sc4:
-      timeout: 40
+      timeout: 11  # floor 10 / ~2x; test step 292-307s on 2 main runs
   owner_id: U0845EV7A5U # Umair Cheema
   team: scaleout
   budget_type: e2e
@@ -136,7 +136,7 @@
       --test_config "${FABRIC_CFG}"
   skus:
     bh_sc4:
-      timeout: 15
+      timeout: 10  # floor 10 / ~2x; test step 163-170s on 3 main runs
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
   team: scaleout
   budget_type: e2e
@@ -164,7 +164,7 @@
       --gtest_filter='FabricExpress2DTorusXYFixture.TestMeshMulticastSourceInjectApis'
   skus:
     bh_sc4:
-      timeout: 10
+      timeout: 10  # floor 10 / ~2x; test step 88-91s on 2 main runs
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
   team: scaleout
   budget_type: e2e
@@ -196,7 +196,7 @@
       --test_config "${FABRIC_CFG}"
   skus:
     bh_sc4:
-      timeout: 15
+      timeout: 10  # floor 10 / ~2x; test step 172-178s on 3 main runs
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
   team: scaleout
   budget_type: e2e
@@ -224,7 +224,7 @@
       --gtest_filter='FabricExpress2DTorusXYFixture.TestMeshMulticastSourceInjectApis'
   skus:
     bh_sc4:
-      timeout: 10
+      timeout: 10  # floor 10 / ~2x; test step 87-88s on 2 main runs
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
   team: scaleout
   budget_type: e2e
@@ -264,7 +264,7 @@
       --filter name.MeshMulticastAllToAllIntra
   skus:
     bh_sc4:
-      timeout: 15
+      timeout: 10  # floor 10 / ~2x; test step 159-194s on 3 main runs
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
   team: scaleout
   budget_type: e2e
@@ -292,7 +292,7 @@
       --gtest_filter='FabricExpress2DTorusXFixture.TestMeshMulticastSourceInjectApis'
   skus:
     bh_sc4:
-      timeout: 10
+      timeout: 10  # floor 10 / ~2x; test step 84-96s on 4 main runs
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
   team: scaleout
   budget_type: e2e
@@ -332,7 +332,7 @@
       --filter name.MeshMulticastAllToAllIntra
   skus:
     bh_sc4:
-      timeout: 15
+      timeout: 10  # floor 10 / ~2x; test step 167-170s on 2 main runs
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
   team: scaleout
   budget_type: e2e
@@ -360,7 +360,7 @@
       --gtest_filter='FabricExpress2DTorusXFixture.TestMeshMulticastSourceInjectApis'
   skus:
     bh_sc4:
-      timeout: 10
+      timeout: 10  # floor 10 / ~2x; test step 84-90s on 2 main runs
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
   team: scaleout
   budget_type: e2e
@@ -400,7 +400,7 @@
       --filter name.MeshMulticastAllToAllIntra
   skus:
     bh_sc4:
-      timeout: 15
+      timeout: 10  # floor 10 / ~2x; test step 162-173s on 3 main runs
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
   team: scaleout
   budget_type: e2e
@@ -428,7 +428,7 @@
       --gtest_filter='FabricExpress2DTorusXFixture.TestMeshMulticastSourceInjectApis'
   skus:
     bh_sc4:
-      timeout: 10
+      timeout: 10  # floor 10 / ~2x; test step 89-91s on 2 main runs
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
   team: scaleout
   budget_type: e2e
@@ -483,7 +483,7 @@
     fi
   skus:
     bh_sc4:
-      timeout: 20
+      timeout: 10  # floor 10 / ~2x; test step 101-104s on 3 main runs
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
   team: scaleout
   budget_type: e2e
@@ -515,7 +515,7 @@
       | tee "${PIPELINE_DIR}/teardown_multihost.log"
   skus:
     bh_sc4:
-      timeout: 15  # 6 cross-host cases (one in Phase 1); ~2 min of work plus SC4 setup/network overhead
+      timeout: 10  # floor 10 / ~2x; test step 61-66s on 2 main runs. 6 cross-host cases (one in Phase 1)
   owner_id: U08RRAU5E15 # Ridvan Song
   team: scaleout
   budget_type: e2e
