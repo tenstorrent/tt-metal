@@ -437,9 +437,9 @@ TEST_F(MultiHostHeldWorkloadReclaimTest, CachedHotPathDoesNotRunCrossHostCollect
     EXPECT_EQ(num_pending(), 0u);
 }
 
-// On a submesh where a rank has no local devices (DummyMeshCommandQueue), uncached dispatches must still reclaim
-// previously held workloads without requiring Finish(), and direct EnqueueMeshWorkload / release_completed_workloads()
-// must drain held workloads on that inactive rank.
+// On a submesh where a rank has no local devices (DummyMeshCommandQueue), ttnn::device_operation::launch
+// short-circuits on is_remote_only() without holding workloads, while direct release_completed_workloads() and
+// EnqueueMeshWorkload() drain workloads held on that inactive queue without requiring Finish().
 TEST_F(MultiHostHeldWorkloadReclaimTest, InactiveRankReclaimsUncachedWorkloadsWithoutFinish) {
     auto submesh = mesh_device_->create_submesh(tt::tt_metal::distributed::MeshShape(1, 1));
     ASSERT_NE(submesh, nullptr);
@@ -461,23 +461,29 @@ TEST_F(MultiHostHeldWorkloadReclaimTest, InactiveRankReclaimsUncachedWorkloadsWi
     }
 
     if (submesh->get_device_ids().empty()) {
-        // Every earlier uncached workload is reclaimed before/on the next dispatch, leaving only the last one held.
-        EXPECT_EQ(submesh_pending(), 1u);
+        // launch_operation() returns early on is_remote_only() before launch_operation_with_adapter or
+        // hold_until_complete runs, so no workloads are held on the inactive rank after the launch loop.
+        EXPECT_EQ(submesh_pending(), 0u);
 
+        struct DummySharedVars {};
+        tt::tt_metal::distributed::MeshWorkload empty_workload;
+        const auto hold_dummy_workload = [&] {
+            tt::tt_metal::program_cache::detail::CachedProgramFactory owner(
+                tt::tt_metal::program_cache::detail::CachedMeshWorkload<DummySharedVars>(
+                    tt::tt_metal::distributed::MeshWorkload{}, DummySharedVars{}),
+                /*program_factory_index=*/0);
+            tt::tt_metal::internal::hold_until_complete(*submesh, cq, empty_workload, std::move(owner));
+            EXPECT_EQ(submesh_pending(), 1u);
+        };
+
+        // Direct release_completed_workloads() must drain held workloads on DummyMeshCommandQueue.
+        hold_dummy_workload();
         tt::tt_metal::internal::release_completed_workloads(*submesh, cq);
         EXPECT_EQ(submesh_pending(), 0u);
 
         // A subsequent distributed::EnqueueMeshWorkload also releases any workload held on the inactive queue without
         // requiring Finish() or release_completed_workloads().
-        struct DummySharedVars {};
-        tt::tt_metal::distributed::MeshWorkload empty_workload;
-        tt::tt_metal::program_cache::detail::CachedProgramFactory owner(
-            tt::tt_metal::program_cache::detail::CachedMeshWorkload<DummySharedVars>(
-                tt::tt_metal::distributed::MeshWorkload{}, DummySharedVars{}),
-            /*program_factory_index=*/0);
-        tt::tt_metal::internal::hold_until_complete(*submesh, cq, empty_workload, std::move(owner));
-        EXPECT_EQ(submesh_pending(), 1u);
-
+        hold_dummy_workload();
         tt::tt_metal::distributed::EnqueueMeshWorkload(cq, empty_workload, /*blocking=*/false);
         EXPECT_EQ(submesh_pending(), 0u);
     } else {
