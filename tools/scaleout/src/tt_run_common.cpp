@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -84,7 +85,7 @@ std::string host_name() {
     const std::string name = host;
     const char* runner = std::getenv("RUNNER_NAME");
     const bool generic = name == "?" || name == "localhost" || name == "localhost.localdomain" || name == "mpirun-host";
-    return generic && runner && *runner ? runner : name;
+    return generic && runner && *runner && !std::strpbrk(runner, " \t\r\n\v\f") ? runner : name;
 }
 
 }  // namespace tt::scaleout
