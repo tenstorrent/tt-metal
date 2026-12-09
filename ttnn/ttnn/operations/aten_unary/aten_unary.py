@@ -6,8 +6,8 @@
     aten_unary(x, *, op, memory_config=None) -> ttnn.Tensor
 
 y = f_op(x) per element with torch's results (float32 math, one round-to-nearest-even into bfloat16), x's shape and
-dtype, TILE, zeros in the output's tile padding. One native dispatch per call: reader -> compute -> writer, the op's
-SFPU function selected at compile time (one compute variant per op).
+dtype, TILE, zeros in the output's tile padding. The operation is the native C++ ttnn.aten_unary: one dispatch per
+call, reader -> compute -> writer, the op's SFPU function selected at compile time (one compute variant per op).
 
 Registry model (eval/op_template.py): INPUT_TAGGERS, SUPPORTED, EXCLUSIONS and validate() below drive both the
 runtime gate and the golden harness's xfail decisions. INVALID lives in eval/golden_tests/aten_unary/feature_spec.py.
@@ -19,7 +19,7 @@ import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .aten_unary_program_descriptor import TILE_DIM, create_program_descriptor
+TILE_DIM = 32  # tile edge (32x32 tiles, validate() row 5)
 
 # The op's contract (validate rows 1-3): every op name, the dtypes, and the ops torch defines on int32.
 OPS = (
@@ -158,22 +158,6 @@ def validate(x, *, op, memory_config=None):
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
-
-
-def aten_unary(x: ttnn.Tensor, *, op: str, memory_config: ttnn.MemoryConfig = None) -> ttnn.Tensor:
-    """torch's elementwise unary `op` on x: x's shape and dtype, TILE, zeros in the output's tile padding."""
-    validate(x, op=op, memory_config=memory_config)
-
-    output_memory_config = memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
-    # Always a fresh buffer. allocate_tensor_on_device takes positional args only.
-    output = ttnn.allocate_tensor_on_device(
-        x.shape,
-        x.dtype,
-        ttnn.TILE_LAYOUT,
-        x.device(),
-        output_memory_config,
-    )
-
-    program_descriptor = create_program_descriptor(x, output, op)
-    # Output tensor last.
-    return ttnn.generic_op([x, output], program_descriptor)
+# The registered C++ operation (ttnn/cpp/ttnn/operations/aten_unary), which checks this contract itself and refuses
+# with the same exceptions; it also takes a keyword-only preallocated output_tensor.
+aten_unary = ttnn.aten_unary
