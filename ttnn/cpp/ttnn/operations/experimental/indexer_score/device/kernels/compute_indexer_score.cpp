@@ -74,7 +74,7 @@ inline void set_matmul_mode() {
     // guarded: no-op in bf16; only the fp32-dest fallback reconfigs.
     pack_reconfig_data_format(cb_out_strip, qk_cb);
     pack_reconfig_l1_acc(0);  // cb_qk packs overwrite
-    matmul_block_init(
+    matmul_block_init<true /*row_mop*/>(
         q_cb, k_cb, 1 /*transpose k*/, 1 /*ct_dim*/, heads_per_dest_pass /*rt_dim*/, head_dim_tiles /*kt_dim*/);
     // relu(q.kT) in the packer when apply_relu; else linear, so the raw dot flows to the gate-mul.
     if constexpr (apply_relu) {
@@ -85,23 +85,25 @@ inline void set_matmul_mode() {
 }
 
 /** One DEST pass of q.kT (relu'd in the packer when apply_relu): HP head-rows of q_row vs k_col, left in
- *  DEST (caller packs). q blocks are [QC][HG][Dt] so head rows stride head_dim_tiles. Assumes set_matmul_mode(). */
+ *  DEST (caller packs). q blocks are [QC][HG][Dt] so head rows stride head_dim_tiles. Assumes set_matmul_mode().
+ *  All head-dim k-steps go in one matmul_block_k call on the row MOP (its init is matmul_block_init<true>). */
 template <uint32_t q_cb, uint32_t k_cb>
 inline void emit_qk_matmul_block(uint32_t head_in_group, uint32_t q_row, uint32_t k_col) {
     tile_regs_acquire();
     const uint32_t q_base = (q_row * heads_per_group + head_in_group) * head_dim_tiles;
-    for (uint32_t dim_tile = 0; dim_tile < head_dim_tiles; ++dim_tile) {
-        matmul_block(
-            q_cb,
-            k_cb,
-            q_base + dim_tile,
-            k_col * head_dim_tiles + dim_tile,
-            0,
-            1 /*transpose k*/,
-            1,
-            heads_per_dest_pass,
-            head_dim_tiles);
-    }
+    // k-step d: q tiles q_base + d (+ head * head_dim_tiles), k tile k_col * head_dim_tiles + d.
+    matmul_block_k<true /*row_mop*/>(
+        q_cb,
+        k_cb,
+        q_base,
+        k_col * head_dim_tiles,
+        0,
+        1 /*transpose k*/,
+        1,
+        heads_per_dest_pass,
+        head_dim_tiles,
+        head_dim_tiles /*k_steps*/,
+        1 /*in1_k_stride*/);
     tile_regs_commit();
 }
 
@@ -478,7 +480,6 @@ void kernel_main() {
     constexpr uint32_t schedule_group_rows = get_named_compile_time_arg_val("schedule_group_rows");
     constexpr uint32_t schedule_max_bands = get_named_compile_time_arg_val("schedule_max_bands");
     constexpr uint32_t schedule_ring_size = get_named_compile_time_arg_val("schedule_ring_size");
-    constexpr uint32_t schedule_rotate = get_named_compile_time_arg_val("schedule_rotate");
     constexpr uint32_t schedule_units = get_named_compile_time_arg_val("schedule_units");
     // Banded schedule: this core owns a (group-phase x band) rectangle. groups stream in num_groups phases
     // (group = row_group0 + p*group_stride); each walks num_bands k-bands (band = band0 + j). One cell ==
@@ -487,9 +488,7 @@ void kernel_main() {
     constexpr uint32_t group_stride = schedule_group_rows;
     constexpr uint32_t num_groups = schedule_groups;
     const auto schedule = indexer_schedule::for_core<fused_ring_enabled>(
-        core_id,
-        group_stride,
-        {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols, schedule_rotate});
+        core_id, group_stride, {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols});
     const uint32_t row_group0 = schedule.row_group;
     const uint32_t band0 = schedule.band_start;
     const uint32_t num_bands = schedule.band_count;
@@ -520,7 +519,7 @@ void kernel_main() {
         return;
     }
 
-    matmul_block_init(
+    matmul_block_init<true /*row_mop*/>(
         cb_q, cb_k, 1 /*transpose k*/, 1 /*ct_dim*/, heads_per_dest_pass /*rt_dim*/, head_dim_tiles /*kt_dim*/);
     CircularBuffer(cb_mask).wait_front(num_mask_tiles);  // never popped
     if constexpr (block_pool) {
@@ -546,8 +545,7 @@ void kernel_main() {
     const uint32_t band_iters = stream_heads ? max_bands : num_bands;
     for (uint32_t phase = 0; phase < num_groups; ++phase) {
         auto ring_schedule = indexer_ring_schedule::
-            for_lane<shard_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols, schedule_rotate>(
-                band0);
+            for_lane<shard_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols>(band0);
         const uint32_t group = row_group0 + phase * group_stride;
         for (uint32_t band_i = 0; band_i < band_iters; ++band_i) {
             uint32_t band = band_i;

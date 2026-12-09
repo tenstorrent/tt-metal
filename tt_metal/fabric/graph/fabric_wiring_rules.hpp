@@ -38,10 +38,24 @@ struct WiringOptions {
     IntermeshVCConfig vc_config;
     std::map<MeshId, ExpressAxis> express_axis;
     std::set<MeshId> wrap_around_meshes;
+    // where VC2 forwards: each port on a domain edge, by its direction in the domain
+    std::map<std::pair<FabricNodeId, RoutingDirection>, RoutingDirection> vc2_directions;
 };
 
-inline EdgeCapability stock_capability(EdgeCapability c) {
-    return c == EdgeCapability::INTERDOMAIN ? EdgeCapability::INTRAMESH_CARDINAL : c;
+// The stock builder's view of an edge: an inter-domain one is a cardinal, or on Z the chip's boundary (a cardinal Z is
+// an express chord's).
+inline EdgeCapability stock_capability(EdgeCapability c, RoutingDirection direction) {
+    if (c == EdgeCapability::INTERDOMAIN || c == EdgeCapability::INTRADOMAIN) {
+        return direction == RoutingDirection::Z ? EdgeCapability::INTERMESH : EdgeCapability::INTRAMESH_CARDINAL;
+    }
+    return c;
+}
+
+// An inter-domain router on a Z port reuses the stock inter-mesh boundary router (stock_capability above). That router
+// needs VC1 for traffic arriving from another mesh, or intermesh_vc_disabled to carry it on VC0 (router_vc_shape). A
+// fabric with neither (one mesh per domain) can't build it.
+inline bool stock_z_boundary_router_fits(const IntermeshVCConfig& vc_config) {
+    return vc_config.requires_vc1 || vc_config.intermesh_vc_disabled;
 }
 
 // Same routers, VCs and turns as the stock builder: the turn sets come from turn_set_for_router.

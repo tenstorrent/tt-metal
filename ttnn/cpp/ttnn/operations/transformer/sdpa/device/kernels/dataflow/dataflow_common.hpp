@@ -1019,6 +1019,7 @@ void generate_causal_sliding_window_mask(
                 case MaskType::PARTIAL_MASK:
                     fill_custom_diagonal_tile_bfp4<tile_bytes>(
                         noc, cb_mask_in, in_mask_tile_id, leading_diagonal_offset, trailing_diagonal_offset);
+                    break;
             }
         }
     }

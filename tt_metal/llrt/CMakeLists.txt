@@ -30,6 +30,8 @@ target_link_libraries(
         Metalium::Metal::Hardware
 )
 target_include_directories(llrt PUBLIC .)
+# rtoptions.cpp reads the router counter option layout from the shared tt-llk header
+target_include_directories(llrt PRIVATE ${PROJECT_SOURCE_DIR}/tt_metal/tt-llk/tools/include)
 target_compile_options(llrt PRIVATE -Wno-int-to-pointer-cast)
 
 include(GNUInstallDirs)

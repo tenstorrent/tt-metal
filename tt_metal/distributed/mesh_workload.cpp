@@ -1226,17 +1226,17 @@ void compile(distributed::MeshDevice& mesh_device, distributed::MeshWorkload& wo
     // Slow dispatch launches each program on its own (slow_dispatch::LaunchProgramAsync), compiling and laying it out
     // on the first device it runs on and reusing that on the others. Do the same on the first local device.
     for (auto& [device_range, program] : workload.get_programs()) {
-        IDevice* first_device = nullptr;
         for (const auto& coord : device_range) {
             if (mesh_device.is_local(coord)) {
-                first_device = mesh_device.impl().get_device(coord);
+                mesh_device.enqueue_to_thread_pool(
+                    [device = mesh_device.impl().get_device(coord), program = &program]() {
+                        slow_dispatch::PrepareProgram(*device, *program);
+                    });
                 break;
             }
         }
-        if (first_device != nullptr) {
-            slow_dispatch::PrepareProgram(*first_device, program);
-        }
     }
+    mesh_device.wait_for_thread_pool();
 }
 
 }  // namespace tt::tt_metal::experimental::program_preparation
