@@ -190,7 +190,7 @@ Left (in order):
    ponytail review, `ttp push --detach`, `landed:` note, note to sulphur, LTX-RT-SERVE.txt line 1 (backup .bak-1209p).
 4. `CHAIN1667 FAILED: <step>`: quote the job's last 20 lines and first error line (`$D/chain/<tag>.log`), fix, relaunch.
 
-## Run 6411 (17:07-17:35 EST, 12-09): host reboot, chain started again on a new land head
+## Run 6411 (17:07-17:35 EST, 12-09): host reboot, chain started again on a new land head (chain4 is the live one, see the end of this section)
 
 - The project host rebooted at 17:02 EST (its device broker's power cycle): run 6404 was cut and its chain died before
   any job. Its scratch files (`done`, `g.sh` in the root's tt-project/t1667, /tmp/t1667gate) are gone; `tp-commit --check` clean.
@@ -215,7 +215,17 @@ Left (in order):
 - Steps left in the chain: stage, timing-1 (builds the HyperFlow leaf, about 457 s, exits 7), timing-2 (the row), then
   old, new, streams to yyz2-c31u02, measure. `CHAIN1667 DONE: timing only (...)` when the saving is under 0.5 s a step.
 
-### Next step (a wake, when `ttp detach --check tt-project/state/runs/6411/t1667-chain3.rc` passes)
+- 17:23-17:26 EST: the ssh route to yyz2-d30u08 and yyz2-c31u02 (tt-project access bridge, loopback
+  127.0.0.1:2251) refuses connections since the host reboot. chain3 held the box lock in its staging step on the
+  dead route for about 3 minutes: stopped by name (`ttp detach --stop t1667-chain3`). chain1667.sh now checks both
+  ssh routes before it takes the lock (tp-commit 855f8ebf4728) and waits off the lock while one is down.
+  Live chain: **t1667-chain4**, log `tt-project/state/runs/6411/t1667-chain4.log`, rc `t1667-chain4.rc`; in every
+  line below read chain4 for chain3.
+- Coordinator update 17:26 EST: yyz2-c21u08 is back and the pair may go there. Kept on yyz2-d30u08: the tree is
+  staged there, the transformer_ref leaf is built there by the first timing job, and a move would add staging
+  and a twin job. Never hold one box's lock while queueing on the other.
+
+### Next step (a wake, when `ttp detach --check tt-project/state/runs/6411/t1667-chain4.rc` passes)
 1. `tail -n 30 tt-project/state/runs/6411/t1667-chain3.log`; `cat /home/smarton/fasth3/data/t1667/out/timing/done`.
    `ttp note "FIRST: OLD <s> / NEW <s> a step (steps 2-4), saving <s>, load <l>, job <tag>"`.
    Under 1.5 s a step: nothing lands (stop rule b); hand off the rows as a proposal (with the pair if it ran).
