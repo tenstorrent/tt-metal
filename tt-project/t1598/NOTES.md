@@ -2,6 +2,36 @@
 
 Order o634, user msgs 4379 / 4386. Users always come first on this box. Nothing of sulphur's is changed.
 
+## State (04:20 EST 12-09, run 6139): set-up chain running, HOLD until 05:30 EST, no device job yet
+
+- Sulphur answered (a)-(e) in its task 9933 record (reply note ca7717b46be2a521; permission note c2cd9d8bcfab41ac):
+  folder `/srv/ltx/smarton/fasth3-f202` (300 G cap); weights read in place, read-only, from
+  `/home/sulphur/models/minimax-h3` and `/home/sulphur/models/hyperflow-flash/fl2va_bf16`; our own tt_dit leaves (its
+  caches neither copied nor linked); jobs only through the box's tt-device-mcp broker, `--preemptable`, 600 s at most,
+  one at a time, only while `/home/sulphur/ltx-server/deploy/host/ltx-idle-check` exits 0 and `ttp occupancy f202` is
+  free; never yield_submit.py; `ttp note --to sulphur` before the first job and after each batch; no fixed quiet hours.
+- `lane1598.env` holds T, IDLE, SHA, BUILD (commit 0364435550ce). Lane folder made; ledger change 8524 (undo
+  `ssh f202 rm -rf /srv/ltx/smarton/fasth3-f202`, ends 2027-01-09).
+- Set-up chain `setup1598.sh` (detached under `ttp lock f202`, started 03:48 EST; log
+  `tt-project/state/runs/6139/setup1598.log`, rc `tt-project/state/runs/6139/setup1598.rc`): small stage 78 s, build
+  copy + venv done at 232 s, IMPORT_OK (ttnn from the copied build), links 9 of 9 Flash files and 80 of 80 base files
+  (0 of the lists missing), `SHA_OK flash: 9 files`. At 04:20 EST it was on the base sha256 (text encoder, nice 19, idle
+  io class); then ROUTE, `SETUP_PROOF_READY`, the base transformer's sha256, `SETUP_OK`. Each step has its DONE marker
+  on the box: a second start resumes. Exit codes: 2 small, 3 build or venv, 4 import, 5 link, 6 sha, 7 route, 8
+  transformer sha.
+- HOLD (coordinator update 03:51 EST, sulphur's note 67fc3142407c9bc7): no broker submit on f202 or f302 before
+  05:30 EST 12-09 (its boxes hold ErosMax warm for the owner's stream fix and proof). `tt-project/t1598/HOLD` (line 1
+  epoch 1796812200, line 2 why) makes `submit1598.sh check` and `submit` read BUSY until then. At 04:05 EST f202's
+  broker held no FastH3 job (none was ever submitted); its only row was ltx-host's worker 525.
+- New this run: `setup1598.sh`, `chain1598.sh` (the proof batch as one detached chain, modelled on t1599's; `bash -n`
+  and `ttp killscan` clean), the HOLD check in `submit1598.sh`, sulphur's rules in `READY.tmpl`.
+- `ltx-idle-check` reads only the edge's /health on the host loopback (stream_held, jobs_running, queue_depth; a 503
+  body counts): it should stay idle while our job holds the chips and go busy when a user job arrives. Unproven until
+  the first job: if job p1 reads `YIELDED before the start` with no user on the box, the idle signal is busy merely
+  because the worker is down: ask sulphur which signal to read then, do not work around it.
+- Lessons of t1599 (f302): the first cold 570 s job only builds leaves (transformer leaf about 36 G, text encoder
+  about 47 G, model load 409 s) and ends STOPPED; the proof clip comes in a later job; the worker was back 6 s after.
+
 ## State (01:58 EST 12-09, run 6060)
 
 - exception: run 6060's Restrictions block shows the 4386 exception (a device job on a serving box FastH3's machine
@@ -87,14 +117,24 @@ Order o634, user msgs 4379 / 4386. Users always come first on this box. Nothing 
 
 ## Next step
 
-1. Wait: see the state of run 6060 above. `reask1598.sh` sends the re-ask and writes
-   `/home/smarton/fasth3/data/t1598/reask.id` (line 1 the id, line 2 when). No second re-ask. A wake reads the answer:
-   `ttp ack-wait probe --from sulphur --hash d7746a026831224b` (or `--hash 2db7b8ab820d0e2e`) prints the reply's id.
-2. With (a) answered: set `T=` in lane1598.env; `ttp lock f202 -- tt-project/t1598/stage1598.sh lane`, then `small`;
-   `ttp detach stage1598-build --lock f202 -- tt-project/t1598/stage1598.sh build`; `stage1598.sh box venv`,
-   `box check`; weights: `box link ...` where (b) names folders, else `weights-fetch`;
-   `ttp machines change add f202 "<what and why>" --undo "<cmd>" --expires <t>`; `stage1598.sh route <...>` per (c).
-3. After the user batch has drained and after telling sulphur (the 4386 exception is shown since run 6060), when
-   `tt-project/t1598/submit1598.sh check` says GO: `submit lb1 570 flashon-f202 wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44
-   build.env` (leaf builds; STOPPED = send again), then `submit p1 570`; `collect1598.sh rows`; read that the serving
-   worker is back (`submit1598.sh status`); tell sulphur it ended; `collect1598.sh ready`; the two notes.
+1. Not before 05:30 EST 12-09 (epoch 1796812200). Read sulphur's newer notes first (`ttp steer`; `ttp task sulphur
+   list` / its notes to FastH3): a longer hold of theirs = new epoch in `tt-project/t1598/HOLD` and wait again.
+2. Read the set-up's end: `ttp detach --check tt-project/state/runs/6139/setup1598.rc`,
+   `tail tt-project/state/runs/6139/setup1598.log` (want `SETUP_PROOF_READY`, then `SETUP_OK`). Not rc 0: fix, then
+   `ttp detach --lock f202 --idle-ok "copies a build to f202 over the link to Tokyo" setup1598 -- tt-project/t1598/setup1598.sh`.
+3. `tt-project/t1598/submit1598.sh check`. Then `ttp note --to sulphur` before the first job (lane folder, through the
+   broker `--preemptable`, at most 590 s each, one at a time, only while ltx-idle-check exits 0 and occupancy is free;
+   first job builds our cache leaves, a later one renders the proof clip; a note follows after the batch).
+4. `ttp detach --idle-ok "waits on the f202 broker and its idle window" --step none chain1598 -- tt-project/t1598/chain1598.sh 1 5`
+   and hand off `waiting` on its rc (`ttp detach --check <rc>`), wake_tier standard. Chain rc: 0 DONE, 3 tags used up,
+   4 a job stuck in the broker, 5 no RESULT, 6 submit refused, 7 FAILED/KILLED/NOTSTARTED, 75 no window in 3 h.
+5. rc 0: `/home/smarton/fasth3/data/t1598/CMP.txt` (CMP, two ROW lines, BYTES_EQUAL or BYTES_DIFFER); the chain log's
+   `after:` line shows the serving worker (ltx-host) running again; `ttp note --to sulphur` that the batch ended (job
+   ids, times in EST, box given back); on BYTES_EQUAL `tt-project/t1598/collect1598.sh ready`, then
+   `ttp note "$(cat /home/smarton/fasth3/data/t1598/ROWS.note)"`,
+   `ttp note "READY: f202 /srv/ltx/smarton/fasth3-f202/READY <bytes equal or not>"`,
+   `ttp obligation receipt o634 "<evidence>"` and `o639`. BYTES_DIFFER: no READY; say what differs.
+6. Hand-off lines: reconcile (per-step x steps + stages = whole clip, residue named), gap (proof seconds beside the
+   twin's 17.186 s call; 15.13 s against the 8.0 s target; no cut measured here), no_push, conclusion; cells allowed,
+   exception, note, setup, wrapper, proof-clip, ready; note ids d7746a026831224b (asked), ca7717b46be2a521 (answer),
+   c2cd9d8bcfab41ac (permission), 67fc3142407c9bc7 (hold); machine change 8524.

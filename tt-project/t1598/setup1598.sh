@@ -3,7 +3,7 @@
 # (tree, driver, lists, our scripts: slow over the link to Tokyo, so not in a foreground call), build copy and venv side by side, the import check, links to the weights sulphur lets us read in place (its task
 # 9933: /home/sulphur/models/minimax-h3 and /home/sulphur/models/hyperflow-flash/fl2va_bf16), their sha256 against
 # blx04's lists, the route file. Opens no device, submits nothing, writes only inside the lane folder.
-# Run: ttp detach setup1598 --lock f202 --step none -- tt-project/t1598/setup1598.sh
+# Run: ttp detach --lock f202 --idle-ok "copies a build to f202 over the link to Tokyo" setup1598 -- tt-project/t1598/setup1598.sh
 # Each step has its own DONE marker on the box, so a second run goes on where the first ended.
 set -uo pipefail
 S=/home/smarton/fasth3/tt-metal/tt-project/t1598/stage1598.sh

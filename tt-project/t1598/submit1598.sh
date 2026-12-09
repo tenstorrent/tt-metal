@@ -5,7 +5,7 @@
 # Usage: submit1598.sh check                                   read only: would a job be sent now (GO, or BUSY and why)
 #        submit1598.sh status                                  read only: our last job, who runs or waits, the idle signal
 #        submit1598.sh submit <tag> <budget s, 150..570> [<label> [<plan> [<file under tasks/>]]]
-# The checks, in this order, each one a refusal:
+# The checks, in this order, each one a refusal (before them: a hold of the serving project's on file, HOLD):
 #   1. the charter carries the exception of message id 4386 (a device job on a serving box "as long as it's not
 #      actively serving"); the worker that calls this also sees it in its own Restrictions block
 #   2. `ttp occupancy f202 --step test --fresh` says no live stream holds the box
@@ -19,6 +19,14 @@ P=/home/smarton/fasth3/tt-metal/tt-project; TTP=$P/harness/bin/ttp
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 MODE=${1:?check, status or submit}
 [ -n "$T" ] || { echo "BUSY the lane folder is not set yet (T= in lane1598.env, from sulphur's answer): nothing is submitted"; exit 75; }
+# A hold the serving project asked for (HOLD beside this script: line 1 an epoch, line 2 who asked and why): nothing
+# is sent and `check` reads BUSY before that time. `status` stays readable.
+H=$P/t1598/HOLD
+if [ "$MODE" != status ] && [ -s $H ]; then
+  U=$(sed -n 1p $H | tr -cd 0-9)
+  [ -n "$U" ] || { echo "BUSY $H is unreadable: nothing is submitted"; exit 75; }
+  [ "$(date +%s)" -ge "$U" ] || { echo "BUSY hold until $(TZ=America/Toronto date -d @$U '+%H:%M EST'): $(sed -n 2p $H | cut -c1-160)"; exit 75; }
+fi
 case $MODE in
 check|status) $TTP lock --shared $BOX -- $SSH $BOX $T/bin/gate1598.sh $MODE; exit $? ;;
 submit) shift ;;
