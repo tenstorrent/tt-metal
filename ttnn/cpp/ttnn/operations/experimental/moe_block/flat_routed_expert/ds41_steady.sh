@@ -3,7 +3,7 @@
 D=ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert
 cd "$(dirname "$0")/../../../../../../.."
 for cfg in "$@"; do
-  env $cfg DS_STEADY=1 DS_ROWS=64,128,256 PYTHONPATH=$D:. timeout 900 scripts/run_safe_pytest.sh --run-all $D/ds41_util.py -q > st_tmp.log 2>&1
+  env $cfg DS_STEADY=1 DS_VARIANTS="${DSV:-base:pin=1}" DS_ROWS=64,128,256 PYTHONPATH=$D:. timeout 900 scripts/run_safe_pytest.sh --run-all $D/ds41_util.py -q > st_tmp.log 2>&1
   python3 - "$cfg" <<'P'
 import re,sys
 s={}
