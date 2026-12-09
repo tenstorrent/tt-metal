@@ -184,3 +184,17 @@ land worktree, `ttp note "landed: ..."`, `bin/fasth3-gap-row`, note to sulphur, 
 Stream clip: task 1549 saved no first+last latent. Task 1066's are at
 /home/smarton/fasth3/data/t1066/out/8f79ff9811f4-b/fl4-ctl-10s-c4-s42.lat.npy ((74592, 96): 2016 condition
 rows + 72x1008); the driver would need a per-latent condition-row count. First+last stream jobs stay `off`.
+
+## State at 04:05 EST 12-09 (run 6130)
+
+Coordinator update 03:45 EST: the retake at load <= 16 is no condition for the landing any more.
+Retake on yyz2-d30u08 came in anyway (job a1-081550, tree 4d95a9387816, 03:48 EST, load 16-29), bytes and
+rule rows identical to c21u08:
+- 10 s decode (two blocks of 4, first dropped): off 1.100 s, hifi4 1.488 (+0.389), attn 1.188 (+0.088).
+  readback_join (the wait on the device) 0.435 / 0.822 / 0.526; device 0.529 / 0.534 / 0.529; host parts same.
+- 4 s rule clip single decodes: off 0.517 (20 programs compiled), hifi4 0.686, attn 0.551.
+Land head now 2b2e9aef9905 (reviewer's three small points applied: the attention's constructor takes no
+fidelity, the VAE comment names `attn`, the policy test asserts explicit `attn` for a stream job).
+Review: opus, tt-ponytail-review, PASS on 2b2e9aef9905 (state/runs/6130/ponytail.json). CPU tests 210 passed.
+Checks on 2b2e9aef9905 running (state/runs/6130/checks.out). Next: `ttp push --detach` from the land worktree,
+`landed:` note, `fasth3-gap-row vae-decode 0.30 <sha> 1592`, note to sulphur, obligation receipt o569.
