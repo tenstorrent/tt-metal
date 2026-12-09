@@ -408,6 +408,20 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             attributes.lhs_activations.empty() && attributes.rhs_activations.empty(),
             "Input activations are not supported for 8-bit subtract and multiply (including subalpha)");
+
+        std::optional<DataType> lane_dtype;
+        for (const auto& activation : attributes.post_activations) {
+            if (activation.type() == unary::UnaryOpType::TYPECAST) {
+                if (const auto target_dtype = unary::utils::typecast_target_dtype(activation)) {
+                    lane_dtype = target_dtype;
+                }
+            }
+        }
+        TT_FATAL(
+            !lane_dtype.has_value() || !tt::tt_metal::is_floating_point(*lane_dtype),
+            "Post activations of 8-bit subtract and multiply must end in an integer dtype, but they end in {}. A cast "
+            "to a floating-point dtype is accepted only when a later cast brings the value back to an integer dtype.",
+            lane_dtype.value_or(DataType::INT32));
     }
 
     // These pairs have no conversion into a UINT8 output yet, so the packer would write DEST's raw bits.

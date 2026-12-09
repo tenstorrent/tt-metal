@@ -547,14 +547,12 @@ ComputeActivations get_compute_activations(
         post_activations.insert(post_activations.begin(), *op_config.postprocess);
     }
 
-    // Subtract and multiply run in an int32 lane.
-    // The UInt8 packer clamps a lane outside 0..255 to 255 and does not keep its low byte.
-    // A difference of two bytes can be negative and a product of two bytes can reach 65025.
-    // Torch wraps these results modulo 256 instead.
-    // We mask the lane to its low byte before the pack to get the same result.
-    // A caller's post activations must see the wrapped result and not the raw difference or product.
-    // So we wrap the lane before the first activation and after every activation except the last.
-    // The mask after the last activation is the wrap for the pack.
+    // Subtract and multiply run in an int32 lane. The UInt8 packer clamps a lane outside 0..255 to 255
+    // and does not keep its low byte. Since Torch wraps these results modulo 256, we mask the lane to its
+    // low byte before the pack. Post activations should see this wrapped result. So we wrap the lane before
+    // the first activation and after every activation except the last. The mask after the last activation is the wrap
+    // for the pack. After a cast to a floating-point dtype the lane holds float bits. We skip the wrap until a later
+    // cast brings the lane back to an integer dtype.
     //   uint8: (d & 0xFF)
     //   int8:  ((d + 128) & 0xFF) - 128, which also sign-extends the byte for relu, abs and other such ops.
     if (int8_wrapping) {
@@ -571,9 +569,16 @@ ComputeActivations get_compute_activations(
         if (!post_activations.empty()) {
             append_wrap(wrapped_chain);
         }
+        bool lane_is_float = false;
         for (size_t i = 0; i < post_activations.size(); ++i) {
-            wrapped_chain.push_back(post_activations[i]);
-            if (i + 1 < post_activations.size()) {
+            const auto& activation = post_activations[i];
+            wrapped_chain.push_back(activation);
+            if (activation.type() == unary::UnaryOpType::TYPECAST) {
+                if (const auto target_dtype = unary::utils::typecast_target_dtype(activation)) {
+                    lane_is_float = tt::tt_metal::is_floating_point(*target_dtype);
+                }
+            }
+            if (i + 1 < post_activations.size() && !lane_is_float) {
                 append_wrap(wrapped_chain);
             }
         }
