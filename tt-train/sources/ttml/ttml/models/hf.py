@@ -24,7 +24,7 @@ import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import ml_dtypes
 import numpy as np
@@ -96,6 +96,43 @@ def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray
     if held.inverse is not None:
         blocks = held.inverse(*blocks)
     return {tensor.name: block.reshape(tensor.shape).copy() for tensor, block in zip(held.tensors, blocks)}
+
+
+def check_fused_layout(name: str, held: HfTensors, transform: Any, tp_split: Sequence[int]) -> None:
+    """Refuse a parameter whose row order in dcp disagrees with the HF tensors an export cuts it into.
+
+    dcp puts a fused parameter's rows back in canonical order with the segment sizes its layer declares
+    (``fused_segments``), recorded as the parameter's *transform* for the TP split *tp_split* of each of its dims. The
+    export then cuts the canonical rows at the sizes of the HF tensors *held* names. The layer and the model's HF layout
+    set those sizes separately, and if they disagreed the rows would be cut in the wrong places without an error, since
+    the total still adds up. So the transform the HF sizes imply for this TP split must be the one dcp has. A parameter
+    of one HF tensor, or one not split over TP along its fused dim, has nothing to reorder and passes.
+
+    Raises:
+        ValueError: the transform is not the one the HF sizes imply, or those sizes cannot split over the TP shards.
+    """
+    if len(held.tensors) < 2:
+        return
+    from ttml.distributed_checkpointing import LayoutError
+    from ttml.distributed_checkpointing._layouts import fused_segments
+
+    ndim = len(tp_split)
+    if held.is_row_vector:  # side by side in the parameter's one row
+        dim, sizes = ndim - 1, tuple(int(tensor.shape[0]) for tensor in held.tensors)
+    else:
+        dim, sizes = ndim - 2, tuple(int(tensor.rows) for tensor in held.tensors)
+    shards = int(tp_split[dim])
+    names = ", ".join(tensor.name for tensor in held.tensors)
+    try:
+        expected = fused_segments(dim, sizes, shards)
+    except LayoutError as err:
+        raise ValueError(f"{name}: its HF tensors ({names}) cannot split over {shards} TP shards: {err}") from None
+    if transform != expected:
+        raise ValueError(
+            f"{name}: dcp orders its rows as {transform.to_json()}, but the HF layout cuts them into {names} of "
+            f"{list(sizes)} rows, which over {shards} TP shards is {expected.to_json()}; the layer's fused_segments "
+            f"and the model's HF layout disagree"
+        )
 
 
 # What a model directory needs besides the weights to load with AutoModelForCausalLM / AutoTokenizer.
@@ -240,12 +277,18 @@ def export_hf(
     Raises, before anything is written:
         NotImplementedError: the model has a parameter *layout* does not map: the export would drop it.
         ValueError: *dtype* is not float32, float16, or bfloat16; or it was left unset and the parameters are
-            stored as more than one dtype, or as a dtype this export cannot write.
+            stored as more than one dtype, or as a dtype this export cannot write; or a fused parameter's declared
+            segments disagree with the HF tensors *layout* cuts it into (``check_fused_layout``).
     """
     from ttml.distributed_checkpointing import canonical_parameters
+    from ttml.distributed_checkpointing._state_dict import collect_model
 
     parameters = model.parameters()
     _refuse_unmapped(parameters, layout)
+    infos = {live.key[len("model/") :]: live.info for live in collect_model(model) if live.info.role == "param"}
+    for name in parameters:
+        if name in layout:
+            check_fused_layout(name, layout[name], infos[name].transform, infos[name].tp_split)
     stored: set[np.dtype] = set()
     if dtype is None:
         for name in layout:
@@ -273,7 +316,8 @@ def export_hf_from_checkpoint(
 ) -> Path:
     """Write the model parameters of the dcp checkpoint at *ckpt_dir* as a HuggingFace model directory, on the host
     with no device: the offline counterpart of ``export_hf``, for a run sharded over many devices or hosts. *layout*
-    is the model's, built from its config. By default the weights keep the dtype they were saved in."""
+    is the model's, built from its config. By default the weights keep the dtype they were saved in. A fused
+    parameter's segments, as the checkpoint recorded them, must agree with *layout* (``check_fused_layout``)."""
     from ttml.distributed_checkpointing import iter_canonical, read_index
 
     prefix = "model/"
@@ -285,6 +329,8 @@ def export_hf_from_checkpoint(
     _refuse_unmapped(params, layout)
     if missing := sorted(set(layout) - set(params)):
         raise RuntimeError(f"the checkpoint has no parameters {missing}")
+    for name, held in layout.items():
+        check_fused_layout(name, held, params[name].transform, params[name].tp_split)
     stored: set[np.dtype] = set()
     if dtype is None:
         for name in layout:
