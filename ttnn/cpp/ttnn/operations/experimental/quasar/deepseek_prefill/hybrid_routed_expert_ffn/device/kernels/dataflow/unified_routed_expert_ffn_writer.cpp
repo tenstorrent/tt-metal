@@ -155,14 +155,7 @@ void kernel_main() {
     // Per-expert `up` weights; DOWN_SPLIT: per-expert down weights. One binding per local expert
     // in each sequence; the per-expert accessor is built from expert 0's layout and the expert's
     // binding address, as in the reader.
-    const auto binding_addresses = [](const auto& sequence) {
-        return std::apply(
-            [](auto... binding) {
-                return std::array<uint32_t, sizeof...(binding)>{
-                    get_common_arg_val<uint32_t>(decltype(binding)::addr_crta_offset / sizeof(uint32_t))...};
-            },
-            sequence);
-    };
+    using unified_routed_expert_ffn::binding_addresses;
     constexpr auto up_args = std::tuple_element_t<0, std::remove_cv_t<decltype(tensor::up_projs)>>::args;
     constexpr auto down_args = std::tuple_element_t<0, std::remove_cv_t<decltype(tensor::down_projs)>>::args;
     const auto up_addrs = binding_addresses(tensor::up_projs);

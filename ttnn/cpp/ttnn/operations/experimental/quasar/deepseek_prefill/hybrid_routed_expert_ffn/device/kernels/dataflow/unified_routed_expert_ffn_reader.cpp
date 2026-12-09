@@ -167,14 +167,7 @@ void kernel_main() {
     // Per-expert gate/up/down weights: one binding per local expert in each sequence. Every expert
     // has expert 0's layout (the device operation checks it), so the per-expert accessor is built
     // inside the expert loop from that layout and the expert's binding address.
-    const auto binding_addresses = [](const auto& sequence) {
-        return std::apply(
-            [](auto... binding) {
-                return std::array<uint32_t, sizeof...(binding)>{
-                    get_common_arg_val<uint32_t>(decltype(binding)::addr_crta_offset / sizeof(uint32_t))...};
-            },
-            sequence);
-    };
+    using unified_routed_expert_ffn::binding_addresses;
     constexpr auto gate_args = std::tuple_element_t<0, std::remove_cv_t<decltype(tensor::gate_projs)>>::args;
     constexpr auto up_args = std::tuple_element_t<0, std::remove_cv_t<decltype(tensor::up_projs)>>::args;
     constexpr auto down_args = std::tuple_element_t<0, std::remove_cv_t<decltype(tensor::down_projs)>>::args;
