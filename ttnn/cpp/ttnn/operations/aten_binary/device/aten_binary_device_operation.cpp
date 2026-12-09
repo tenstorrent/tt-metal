@@ -15,31 +15,25 @@ using namespace tt::tt_metal;
 
 namespace {
 
-bool is_sharded_layout(const MemoryConfig& memory_config) {
-    return memory_config.memory_layout() != TensorMemoryLayout::INTERLEAVED;
-}
-
-planner::Dims shape_dims(const ttnn::Shape& shape) {
-    planner::Dims dims;
-    dims.reserve(shape.rank());
-    for (size_t i = 0; i < shape.rank(); ++i) {
-        dims.push_back(shape[static_cast<int32_t>(i)]);
-    }
-    return dims;
-}
-
 bool is_32x32(const Tensor& t) {
     const auto tile = t.tensor_spec().tile().get_tile_shape();
     return tile[0] == tt::constants::TILE_HEIGHT && tile[1] == tt::constants::TILE_WIDTH;
 }
 
+// The program runs on a's device with the output's address in it. Not in the key: checked on every call.
+void validate_output_device(const AtenBinaryInputs& t) {
+    TT_FATAL(
+        !t.output.has_value() || t.output->device() == t.a.device(),
+        "aten_binary: output_tensor must be on a's device");
+}
+
 void validate_output(const AtenBinaryParams& attrs, const AtenBinaryInputs& t) {
+    validate_output_device(t);
     if (!t.output.has_value()) {
         return;
     }
     const Tensor& out = *t.output;
     const TensorSpec expected = AtenBinaryDeviceOperation::compute_output_specs(attrs, t);
-    TT_FATAL(out.device() == t.a.device(), "aten_binary: output_tensor must be on a's device");
     TT_FATAL(
         out.logical_shape() == expected.logical_shape(),
         "aten_binary: output_tensor shape {} does not match {}",
@@ -81,10 +75,10 @@ void check_support(const AtenBinaryParams& attrs, const AtenBinaryInputs& t) {
         throw UnsupportedAxisValue(fmt::format("aten_binary: layout={} not in SUPPORTED [TILE]", t.a.layout()));
     }
     // broadcast and alignment: every tag value is SUPPORTED.
-    if (is_sharded_layout(t.a.memory_config()) || (t.b.has_value() && is_sharded_layout(t.b->memory_config()))) {
+    if (t.a.memory_config().is_sharded() || (t.b.has_value() && t.b->memory_config().is_sharded())) {
         throw UnsupportedAxisValue("aten_binary: sharded inputs are not supported (interleaved only)");
     }
-    if (is_sharded_layout(attrs.output_memory_config)) {
+    if (attrs.output_memory_config.is_sharded()) {
         throw UnsupportedAxisValue("aten_binary: a sharded output memory_config is not supported");
     }
     if (!is_32x32(t.a) || (t.b.has_value() && !is_32x32(*t.b))) {
@@ -94,8 +88,10 @@ void check_support(const AtenBinaryParams& attrs, const AtenBinaryInputs& t) {
             fmt::format("aten_binary: only 32x32 tiles are supported, got ({}, {})", tile[0], tile[1]));
     }
     if (t.b.has_value()) {
-        const auto groups =
-            planner::merged_lead_groups(shape_dims(t.a.logical_shape()), shape_dims(t.b->logical_shape()));
+        const auto& a_shape = t.a.logical_shape();
+        const auto& b_shape = t.b->logical_shape();
+        const auto groups = planner::merged_lead_groups(
+            planner::Dims(a_shape.cbegin(), a_shape.cend()), planner::Dims(b_shape.cbegin(), b_shape.cend()));
         if (groups.size() > ::aten_binary::MAX_B_LEAD_GROUPS) {
             throw UnsupportedAxisValue(fmt::format(
                 "aten_binary: more than {} merged leading broadcast groups for a{} and b{}",
@@ -118,7 +114,9 @@ void AtenBinaryDeviceOperation::validate_on_program_cache_miss(
 }
 
 void AtenBinaryDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t& /*attrs*/, const tensor_args_t& /*tensor_args*/) {}
+    const operation_attributes_t& /*attrs*/, const tensor_args_t& t) {
+    validate_output_device(t);
+}
 
 ttsl::hash::hash_t AtenBinaryDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& t) {

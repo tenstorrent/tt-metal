@@ -24,14 +24,6 @@ constexpr const char* kAtenBinaryKernelDir = "ttnn/cpp/ttnn/operations/aten_bina
 
 std::string aten_binary_kernel_path(const char* name) { return std::string(kAtenBinaryKernelDir) + name; }
 
-planner::Dims factory_shape_dims(const ttnn::Shape& shape) {
-    planner::Dims dims(shape.rank());
-    for (size_t i = 0; i < dims.size(); ++i) {
-        dims[i] = shape[static_cast<int32_t>(i)];
-    }
-    return dims;
-}
-
 Buffer* b_buffer(const AtenBinaryInputs& t) { return t.b.has_value() ? t.b->buffer() : nullptr; }
 
 // Writes a slot only when its value changed: a hit that repeats the last one writes nothing.
@@ -45,9 +37,11 @@ void write_if_changed(RuntimeArgsData& args, uint32_t slot, uint32_t value) {
 
 planner::PlanInputs plan_inputs(const AtenBinaryParams& attrs, const AtenBinaryInputs& t) {
     planner::PlanInputs in;
-    in.a_shape = factory_shape_dims(t.a.logical_shape());
+    const auto& a_shape = t.a.logical_shape();
+    in.a_shape = planner::Dims(a_shape.cbegin(), a_shape.cend());
     if (t.b.has_value()) {
-        in.b_shape = factory_shape_dims(t.b->logical_shape());
+        const auto& b_shape = t.b->logical_shape();
+        in.b_shape = planner::Dims(b_shape.cbegin(), b_shape.cend());
         in.b_num_pages = static_cast<uint32_t>(t.b->buffer()->num_pages());
     }
     in.a_num_pages = static_cast<uint32_t>(t.a.buffer()->num_pages());
@@ -117,7 +111,6 @@ ProgramDescriptor AtenBinaryProgramFactory::create_descriptor(
     reader.compile_time_args[reader_ct::CB_A] = cb::A_TILES;
     reader.compile_time_args[reader_ct::CB_B] = cb::B_TILES;
     reader.compile_time_args[reader_ct::BLOCK_TILES] = plan.block_tiles;
-    reader.compile_time_args[reader_ct::MAX_LEAD_GROUPS] = MAX_B_LEAD_GROUPS;
     reader.compile_time_args[reader_ct::B_SOURCE] = plan.b_source;
     reader.compile_time_args[reader_ct::B_BCAST] = expand_mode;
     reader.compile_time_args[reader_ct::ELEM_BYTES] = plan.elem_bytes;
@@ -131,8 +124,9 @@ ProgramDescriptor AtenBinaryProgramFactory::create_descriptor(
     TensorAccessorArgs(plan.b_is_tensor ? *t.b->buffer() : *t.a.buffer()).append_to(reader.compile_time_args);
     {
         // Pushed in reader_common slot order (A_ADDR, B_ADDR, TILE_COLS, TILE_ROWS, B_COL_STEP, B_ROW_STEP,
-        // B_TILE_COLS); the size check below ties it to the header.
+        // B_TILE_COLS, LEAD_EXT[], LEAD_STRIDE[], RUN_LEN); the size check below ties it to the header.
         KernelDescriptor::RTArgList common;
+        common.reserve(reader_common::COUNT);
         common.push_back(t.a.buffer());
         common.push_back(b_buffer(t));
         common.push_back(plan.tile_cols);
@@ -140,6 +134,13 @@ ProgramDescriptor AtenBinaryProgramFactory::create_descriptor(
         common.push_back(plan.b_col_step);
         common.push_back(plan.b_row_step);
         common.push_back(plan.b_tile_cols);
+        for (const uint32_t ext : plan.lead_ext) {
+            common.push_back(ext);
+        }
+        for (const uint32_t stride : plan.lead_stride) {
+            common.push_back(stride);
+        }
+        common.push_back(plan.run_len);
         reader.emplace_common_runtime_args(common);
         TT_FATAL(
             reader.common_runtime_args.size() == reader_common::COUNT,
@@ -186,7 +187,6 @@ ProgramDescriptor AtenBinaryProgramFactory::create_descriptor(
     compute.compile_time_args[compute_ct::SYNC_QUANTUM] = plan.sync_quantum;
     compute.compile_time_args[compute_ct::HAS_ALPHA] = static_cast<uint32_t>(attrs.has_alpha);
     compute.compile_time_args[compute_ct::B_IS_SCALAR] = static_cast<uint32_t>(!plan.b_is_tensor);
-    compute.compile_time_args[compute_ct::USE_FPU] = 0u;
     compute.compile_time_args[compute_ct::FUSED_RNE] = static_cast<uint32_t>(plan.use_fused_rne);
     compute.compile_time_args[compute_ct::B_BCAST] = expand_mode;
     compute.compile_time_args[compute_ct::B_HELD] = static_cast<uint32_t>(plan.b_held);
@@ -196,6 +196,7 @@ ProgramDescriptor AtenBinaryProgramFactory::create_descriptor(
         // Per-call words: left out of the key, rewritten by override_runtime_arguments.
         common[compute_common::ALPHA_BITS] = attrs.alpha_word;
         common[compute_common::B_SCALAR_BITS] = attrs.b_word;
+        common[compute_common::RUN_LEN] = plan.run_len;
         compute.common_runtime_args = std::move(common);
     }
     ComputeConfigDescriptor compute_cfg{
@@ -230,12 +231,9 @@ ProgramDescriptor AtenBinaryProgramFactory::create_descriptor(
         r[reader_rt::R0] = cs.r0;
         r[reader_rt::B_PAGE0] = cs.b_page0;
         for (uint32_t k = 0; k < MAX_B_LEAD_GROUPS; ++k) {
-            r[reader_rt::LEADS + (3 * k)] = plan.lead_ext[k];
-            r[reader_rt::LEADS + (3 * k) + 1] = plan.lead_stride[k];
-            r[reader_rt::LEADS + (3 * k) + 2] = cs.lead_idx0[k];
+            r[reader_rt::LEAD_IDX0 + k] = cs.lead_idx0[k];
         }
         r[reader_rt::RUN_POS0] = cs.run_pos0;
-        r[reader_rt::RUN_LEN] = cs.run_len;
         r[reader_rt::A_PAGE0] = cs.a_page0;
         reader.runtime_args.emplace_back(core, std::move(r));
 
@@ -250,7 +248,6 @@ ProgramDescriptor AtenBinaryProgramFactory::create_descriptor(
         std::vector<uint32_t> c(compute_rt::COUNT, 0u);
         c[compute_rt::CORE_FLAT_TILES] = per_core;
         c[compute_rt::RUN_POS0] = cs.run_pos0;
-        c[compute_rt::RUN_LEN] = cs.run_len;
         compute.runtime_args.emplace_back(core, std::move(c));
 
         start_tile += per_core;

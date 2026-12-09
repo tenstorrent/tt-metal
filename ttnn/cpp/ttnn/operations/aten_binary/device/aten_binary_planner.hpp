@@ -30,6 +30,12 @@ constexpr uint32_t kNocSplit32BitPagedMaxTilesPerCore = 16;
 // COMPUTE_SYNC_QUANTUM per chain ("fpu" is never selected: BF16_FPU_BINARY is off).
 constexpr uint32_t kSyncQuantumBinary = 2;
 constexpr uint32_t kSyncQuantumAlpha = 1;
+static_assert(
+    kHandoffTilesCap >= kBlockTilesCap || kBlockTilesCap % kHandoffTilesCap == 0,
+    "aten_binary: kHandoffTilesCap must divide kBlockTilesCap (sub-blocks tile a full block)");
+static_assert(
+    kBlockTilesCap % kSyncQuantumBinary == 0 && kBlockTilesCap % kSyncQuantumAlpha == 0,
+    "aten_binary: kBlockTilesCap must be a multiple of every chain variant's compute quantum");
 
 enum class Regime : uint8_t { STREAM_NONE, STREAM_BCAST_INDEX, STREAM_BCAST_EXPANDED, SCALAR_ARG };
 
@@ -79,6 +85,9 @@ struct Plan {
     uint32_t sync_quantum = 0;
     bool col_walk = false;
     bool noc_split = false;
+    // Held b's run: flat tiles sharing one b page (_held_run; the column walk's tile column), the same on every core;
+    // 0 unless b is held.
+    uint32_t run_len = 0;
     uint32_t elem_bytes = 0;
     uint32_t page_size = 0;
     uint32_t block_tiles = 0, subblock_tiles = 0, cb_pages = 0;
@@ -97,7 +106,7 @@ const Plan& solve_plan(const PlanInputs& inputs);
 struct CoreStart {
     uint32_t c0 = 0, r0 = 0, b_page0 = 0, a_page0 = 0;
     std::array<uint32_t, MAX_B_LEAD_GROUPS> lead_idx0{};
-    uint32_t run_pos0 = 0, run_len = 0;
+    uint32_t run_pos0 = 0;
 };
 CoreStart core_start(const Plan& plan, uint32_t start_tile);
 

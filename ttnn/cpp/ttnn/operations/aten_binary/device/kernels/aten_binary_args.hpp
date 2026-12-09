@@ -59,7 +59,6 @@ enum : uint32_t {
     CB_A,
     CB_B,
     BLOCK_TILES,
-    MAX_LEAD_GROUPS,
     B_SOURCE,
     B_BCAST,
     ELEM_BYTES,
@@ -72,11 +71,24 @@ enum : uint32_t {
 };
 }  // namespace reader_ct
 
+// Common: the walker geometry, then the MAX_B_LEAD_GROUPS lead-group extents and strides, then held b's run length.
 namespace reader_common {
-enum : uint32_t { A_ADDR, B_ADDR, TILE_COLS, TILE_ROWS, B_COL_STEP, B_ROW_STEP, B_TILE_COLS, COUNT };
+enum : uint32_t {
+    A_ADDR,
+    B_ADDR,
+    TILE_COLS,
+    TILE_ROWS,
+    B_COL_STEP,
+    B_ROW_STEP,
+    B_TILE_COLS,
+    LEAD_EXT,
+    LEAD_STRIDE = LEAD_EXT + MAX_B_LEAD_GROUPS,
+    RUN_LEN = LEAD_STRIDE + MAX_B_LEAD_GROUPS,
+    COUNT
+};
 }  // namespace reader_common
 
-// Per-core: LEADS starts MAX_B_LEAD_GROUPS (ext, stride, idx) triples.
+// Per-core: LEAD_IDX0 starts the core's MAX_B_LEAD_GROUPS lead-group start indices.
 namespace reader_rt {
 enum : uint32_t {
     CORE_START_TILE,
@@ -84,9 +96,8 @@ enum : uint32_t {
     C0,
     R0,
     B_PAGE0,
-    LEADS,
-    RUN_POS0 = LEADS + (3 * MAX_B_LEAD_GROUPS),
-    RUN_LEN,
+    LEAD_IDX0,
+    RUN_POS0 = LEAD_IDX0 + MAX_B_LEAD_GROUPS,
     A_PAGE0,
     COUNT
 };
@@ -117,7 +128,6 @@ enum : uint32_t {
     SYNC_QUANTUM,
     HAS_ALPHA,
     B_IS_SCALAR,
-    USE_FPU,  // always 0 (the parked FPU variant)
     FUSED_RNE,
     B_BCAST,
     B_HELD,
@@ -127,11 +137,11 @@ enum : uint32_t {
 }  // namespace compute_ct
 
 namespace compute_common {
-enum : uint32_t { ALPHA_BITS, B_SCALAR_BITS, COUNT };
+enum : uint32_t { ALPHA_BITS, B_SCALAR_BITS, RUN_LEN, COUNT };
 }  // namespace compute_common
 
 namespace compute_rt {
-enum : uint32_t { CORE_FLAT_TILES, RUN_POS0, RUN_LEN, COUNT };
+enum : uint32_t { CORE_FLAT_TILES, RUN_POS0, COUNT };
 }  // namespace compute_rt
 
 }  // namespace aten_binary

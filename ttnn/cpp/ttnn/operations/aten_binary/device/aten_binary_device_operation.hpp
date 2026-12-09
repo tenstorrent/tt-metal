@@ -29,7 +29,7 @@ struct AtenBinaryDeviceOperation {
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
-    // The key fixes every spec and the entry re-checks the contract per call: nothing left to check.
+    // The key fixes every spec and the entry re-checks the contract per call: only the output's device is left.
     static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
 
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
