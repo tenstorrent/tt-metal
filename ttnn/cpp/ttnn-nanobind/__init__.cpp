@@ -97,6 +97,7 @@
 #include "ttnn/operations/aten_layer_norm/aten_layer_norm_nanobind.hpp"
 #include "ttnn/operations/aten_mm/aten_mm_nanobind.hpp"
 #include "ttnn/operations/aten_pool/aten_pool_nanobind.hpp"
+#include "ttnn/operations/aten_reduce/aten_reduce_nanobind.hpp"
 
 namespace nb = nanobind;
 
@@ -270,6 +271,8 @@ void py_module(nb::module_& mod) {
 
     auto m_aten_pool = mod.def_submodule("aten_pool", "aten_pool operation");
     aten_pool::bind_aten_pool_operation(m_aten_pool);
+    auto m_aten_reduce = mod.def_submodule("aten_reduce", "aten_reduce operation");
+    aten_reduce::bind_aten_reduce_operation(m_aten_reduce);
 }
 }  // namespace ttnn::operations
 

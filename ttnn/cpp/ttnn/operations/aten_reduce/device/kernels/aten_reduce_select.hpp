@@ -72,7 +72,7 @@ constexpr int NIDX = 3 * TILE_V;
 constexpr int SIGN = static_cast<int>(0x80000000u);
 constexpr int INF_BITS = 0x7F800000;
 constexpr int NAN_KEY = 0x7FFFFFFF;
-constexpr int IDENTITY = -1;  // 0xFFFFFFFF
+constexpr int IDENTITY = -1;          // 0xFFFFFFFF
 constexpr int NO_INDEX = 0x7FFFFFFF;  // R8 point gather: an uncovered lane's index (loses every tie)
 
 #define ARS_LD(addr) vInt(dst_reg[(addr)].mode<DataLayout::I32>())

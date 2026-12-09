@@ -58,6 +58,7 @@ add_subdirectory(aten_mm)
 add_subdirectory(aten_layer_norm)
 add_subdirectory(aten_mm)
 add_subdirectory(aten_pool)
+add_subdirectory(aten_reduce)
 
 # Umbrella target for everything migrated into this file: ttnncpp links this
 # one target instead of enumerating these op libraries itself. Add/remove
@@ -106,6 +107,7 @@ target_link_libraries(
         TTNN::Ops::AtenLayerNorm
         TTNN::Ops::AtenMm
         TTNN::Ops::AtenPool
+        TTNN::Ops::AtenReduce
 )
 
 # target_link_libraries() alone is not enough: per the CMake docs, an OBJECT
@@ -160,4 +162,5 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::AtenLayerNorm>
         $<TARGET_OBJECTS:TTNN::Ops::AtenMm>
         $<TARGET_OBJECTS:TTNN::Ops::AtenPool>
+        $<TARGET_OBJECTS:TTNN::Ops::AtenReduce>
 )

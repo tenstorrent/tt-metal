@@ -68,7 +68,8 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
-#include "ttnn/ttnn/operations/aten_reduce/kernels/aten_reduce_sum_fold.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_reduce/device/kernels/aten_reduce_args.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_reduce/device/kernels/aten_reduce_sum_fold.hpp"
 
 namespace ckl = compute_kernel_lib;
 
@@ -141,10 +142,10 @@ sfpi_inline void round_vector_to_bf16(const uint32_t a) {
 //   vector-mode / lane-scoped float32 -> bfloat16 RNE (typecast_tile with a VectorMode), or a packer RNE mode.
 // =====================================================================================================================
 
-constexpr uint32_t COLLAPSE_NONE = 0;  // aten_reduce_program_descriptor.COLLAPSE_*
-constexpr uint32_t COLLAPSE_ROW = 1;
-constexpr uint32_t COLLAPSE_COL = 2;
-constexpr uint32_t COLLAPSE_SCALAR = 3;
+constexpr uint32_t COLLAPSE_NONE = aten_reduce::collapse::NONE;
+constexpr uint32_t COLLAPSE_ROW = aten_reduce::collapse::ROW;
+constexpr uint32_t COLLAPSE_COL = aten_reduce::collapse::COL;
+constexpr uint32_t COLLAPSE_SCALAR = aten_reduce::collapse::SCALAR;
 
 // R5: round the result lanes of a `collapse` result tile (the lanes the writer reads: column 0 after ROW, row 0 after
 // COL, (0, 0) after both, all of it for NONE or an assembled output tile) to bfloat16, to nearest even, in place.
@@ -593,13 +594,14 @@ template <
     uint32_t mask_w_cols,
     uint32_t mask_h_rows>
 ALWI void general_dims_kernel() {
-    const uint32_t s0 = get_arg_val<uint32_t>(0);            // stream offset inside the first unit
-    const uint32_t stream_tiles = get_arg_val<uint32_t>(1);  // L: tiles this core folds
-    const uint32_t unit_stream = get_arg_val<uint32_t>(2);   // S: tiles per unit
-    const uint32_t is_root = get_arg_val<uint32_t>(3);
-    const uint32_t gather_count = get_arg_val<uint32_t>(4);  // the root's group size (partials to combine)
-    const uint32_t inv_n_bits = get_arg_val<uint32_t>(5);
-    const uint32_t root_valid_rows = get_arg_val<uint32_t>(6);  // R5: the root's OT's valid rows (<= 32)
+    using namespace aten_reduce;
+    const uint32_t s0 = get_arg_val<uint32_t>(compute_general_rt::S0);  // stream offset inside the first unit
+    const uint32_t stream_tiles = get_arg_val<uint32_t>(compute_general_rt::STREAM_TILES);  // L
+    const uint32_t unit_stream = get_arg_val<uint32_t>(compute_general_rt::UNIT_STREAM);    // S: tiles per unit
+    const uint32_t is_root = get_arg_val<uint32_t>(compute_general_rt::IS_ROOT);
+    const uint32_t gather_count = get_arg_val<uint32_t>(compute_general_rt::GATHER_COUNT);  // the root's group size
+    const uint32_t inv_n_bits = get_arg_val<uint32_t>(compute_general_rt::INV_N_BITS);
+    const uint32_t root_valid_rows = get_arg_val<uint32_t>(compute_sum_rt::ROOT_VALID_ROWS);  // <= 32
     constexpr bool grouped = cores_per_row > 1;
 
     compute_kernel_hw_startup(cb_input_tiles, cb_reduce_scaler, cb_unit_results);
@@ -625,7 +627,7 @@ ALWI void general_dims_kernel() {
     {
         MaybeDeviceZoneScope("compute_units");
         PadCursor pad;
-        pad.init(7);  // RT 7..11 (host _pad_mask_args)
+        pad.init(compute_sum_rt::W_MOD);  // the host's PadCursor counters
         if (lead > 0) {
             fold_units_block<
                 collapse,
@@ -780,9 +782,9 @@ ALWI void general_dims_kernel() {
 // with a second (index) tile. What would close it: an index-carrying select element (value + index DEST tiles,
 // comparison policy) in the eltwise chain / reduce helper.
 // =====================================================================================================================
-#include "ttnn/ttnn/operations/aten_reduce/kernels/aten_reduce_fold.hpp"
-#include "ttnn/ttnn/operations/aten_reduce/kernels/aten_reduce_select.hpp"
-#include "ttnn/ttnn/operations/aten_reduce/kernels/aten_reduce_value_select.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_reduce/device/kernels/aten_reduce_fold.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_reduce/device/kernels/aten_reduce_select.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_reduce/device/kernels/aten_reduce_value_select.hpp"
 
 #if defined(REDUCE_SELECT_MIN)
 constexpr bool SELECT_IS_MIN = true;
@@ -793,7 +795,7 @@ constexpr uint32_t D_KEY = 0;  // aten_reduce_select.hpp KEY / IDX / NEW / NIDX
 constexpr uint32_t D_IDX = 1;
 constexpr uint32_t D_NEW = 2;
 constexpr uint32_t D_NIDX = 3;
-constexpr uint32_t SELECT_MAX_AXES = 8;  // aten_reduce_program_descriptor.MAX_STREAM_AXES
+constexpr uint32_t SELECT_MAX_AXES = aten_reduce::MAX_STREAM_AXES;
 
 // The reduction stream's mixed radix on the compute side (the reader walks the same digits): which tiles carry
 // padding along a reduced dim, and each tile's index base sum(digit * index stride).
@@ -969,15 +971,16 @@ template <
     bool POINT_GATHER,
     bool VALUE_DIRECT>
 ALWI void select_dims_kernel() {
-    const uint32_t s0 = get_arg_val<uint32_t>(0);
-    const uint32_t stream_tiles = get_arg_val<uint32_t>(1);
-    const uint32_t unit_stream = get_arg_val<uint32_t>(2);
-    const uint32_t is_root = get_arg_val<uint32_t>(3);
-    const uint32_t gather_count = get_arg_val<uint32_t>(4);
-    const uint32_t lane_s_h = get_arg_val<uint32_t>(6);
-    const uint32_t lane_s_w = get_arg_val<uint32_t>(7);
+    using namespace aten_reduce;
+    const uint32_t s0 = get_arg_val<uint32_t>(compute_general_rt::S0);
+    const uint32_t stream_tiles = get_arg_val<uint32_t>(compute_general_rt::STREAM_TILES);
+    const uint32_t unit_stream = get_arg_val<uint32_t>(compute_general_rt::UNIT_STREAM);
+    const uint32_t is_root = get_arg_val<uint32_t>(compute_general_rt::IS_ROOT);
+    const uint32_t gather_count = get_arg_val<uint32_t>(compute_general_rt::GATHER_COUNT);
+    const uint32_t lane_s_h = get_arg_val<uint32_t>(compute_select_rt::LANE_S_H);
+    const uint32_t lane_s_w = get_arg_val<uint32_t>(compute_select_rt::LANE_S_W);
     SelectCursor cursor;
-    cursor.init(8, s0);
+    cursor.init(compute_select_rt::N_AXES, s0);
     constexpr bool grouped = cores_per_row > 1;
     // A member hands its keys to the root (which needs them for argmax too); a row split packs values only if output.
     constexpr bool pack_vals = grouped || emit_values;
@@ -1305,13 +1308,14 @@ template <
     uint32_t ONE,
     bool round_bf16>
 ALWI void fold_dims_kernel() {
-    const uint32_t s0 = get_arg_val<uint32_t>(0);
-    const uint32_t stream_tiles = get_arg_val<uint32_t>(1);
-    const uint32_t unit_stream = get_arg_val<uint32_t>(2);
-    const uint32_t is_root = get_arg_val<uint32_t>(3);
-    const uint32_t gather_count = get_arg_val<uint32_t>(4);
+    using namespace aten_reduce;
+    const uint32_t s0 = get_arg_val<uint32_t>(compute_general_rt::S0);
+    const uint32_t stream_tiles = get_arg_val<uint32_t>(compute_general_rt::STREAM_TILES);
+    const uint32_t unit_stream = get_arg_val<uint32_t>(compute_general_rt::UNIT_STREAM);
+    const uint32_t is_root = get_arg_val<uint32_t>(compute_general_rt::IS_ROOT);
+    const uint32_t gather_count = get_arg_val<uint32_t>(compute_general_rt::GATHER_COUNT);
     SelectCursor cursor;  // the stream digits (which tiles carry padding along a reduced dim)
-    cursor.init(8, s0);
+    cursor.init(compute_select_rt::N_AXES, s0);
     constexpr bool grouped = cores_per_row > 1;
     uint32_t pack_cb = cb_unit_results;
 
@@ -1573,7 +1577,7 @@ inline void fold_page_body(const uint32_t n) {
 }  // namespace aten_reduce_last_dim
 #endif
 
-constexpr uint32_t LAST_DIM_MEMBERS_PER_PAGE = 4;  // aten_reduce_program_descriptor.LAST_DIM_PARTIALS_PER_PAGE
+constexpr uint32_t LAST_DIM_MEMBERS_PER_PAGE = aten_reduce::LAST_DIM_PARTIALS_PER_PAGE;
 
 template <bool COMPACT, bool POST, bool SCALE, bool ROUND>
 ALWI void last_dim_finalize(uint32_t inv_n_bits) {
@@ -1633,17 +1637,18 @@ ALWI void pack_partial() {
 }
 
 void kernel_main() {
-    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_gathered_partials = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t read_batch_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t cores_per_row = get_compile_time_arg_val(5);
-    constexpr uint32_t general_dims = get_compile_time_arg_val(6);  // 1: the GENERAL DIMS variant
-    constexpr uint32_t collapse = get_compile_time_arg_val(7);      // COLLAPSE_* (general dims)
-    constexpr uint32_t cb_unit_results = get_compile_time_arg_val(8);
-    constexpr uint32_t cb_slice_accumulator = get_compile_time_arg_val(9);
-    constexpr uint32_t cb_collapsed_partial = get_compile_time_arg_val(10);  // Perf 2: a W-split member's
+    using namespace aten_reduce;
+    constexpr uint32_t cb_input_tiles = get_compile_time_arg_val(compute_ct::CB_INPUT_TILES);
+    constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(compute_ct::CB_REDUCE_SCALER);
+    constexpr uint32_t cb_gathered_partials = get_compile_time_arg_val(compute_ct::CB_GATHERED_PARTIALS);
+    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(compute_ct::CB_OUTPUT_TILES);
+    constexpr uint32_t read_batch_tiles = get_compile_time_arg_val(compute_ct::READ_BATCH_TILES);
+    constexpr uint32_t cores_per_row = get_compile_time_arg_val(compute_ct::CORES_PER_ROW);
+    constexpr uint32_t general_dims = get_compile_time_arg_val(compute_ct::GENERAL_DIMS);  // 1: GENERAL DIMS
+    constexpr uint32_t collapse_kind = get_compile_time_arg_val(compute_ct::COLLAPSE);     // COLLAPSE_*
+    constexpr uint32_t cb_unit_results = get_compile_time_arg_val(compute_ct::CB_UNIT_RESULTS);
+    constexpr uint32_t cb_slice_accumulator = get_compile_time_arg_val(compute_ct::CB_SLICE_ACCUMULATOR);
+    constexpr uint32_t cb_collapsed_partial = get_compile_time_arg_val(compute_ct::CB_COLLAPSED_PARTIAL);
 #if defined(REDUCE_OP_SELECT)
     // Index-carrying select (R4): always the general stream.
     select_dims_kernel<
@@ -1652,21 +1657,21 @@ void kernel_main() {
         cb_gathered_partials,
         cb_output_tiles,
         cb_unit_results,
-        get_compile_time_arg_val(11),  // cb_unit_indices
-        get_compile_time_arg_val(12),  // cb_gathered_indices
-        get_compile_time_arg_val(13),  // cb_output_indices
+        get_compile_time_arg_val(compute_ct::CB_UNIT_INDICES),
+        get_compile_time_arg_val(compute_ct::CB_GATHERED_INDICES),
+        get_compile_time_arg_val(compute_ct::CB_OUTPUT_INDICES),
         read_batch_tiles,
         cores_per_row,
-        collapse,
-        get_compile_time_arg_val(14) != 0,     // with indices (max / min / argmax / argmin)
-        get_compile_time_arg_val(15) != 0,     // values are an output (amax / amin / max / min)
-        get_compile_time_arg_val(16),          // W mod 32 when W is reduced (masked in compute), else 0
-        get_compile_time_arg_val(17),          // H mod 32 when H is reduced, else 0
-        get_compile_time_arg_val(18),          // reduction-axis index of H
-        get_compile_time_arg_val(21) != 0,     // R7: an int32 x (int keys)
-        get_compile_time_arg_val(26) != 0,     // R8: row_packed_read
-        get_compile_time_arg_val(27) != 0,     // R8: point_gather
-        get_compile_time_arg_val(30) != 0>();  // Perf 1: value-only COL_TO_COL writer twin (direct store)
+        collapse_kind,
+        get_compile_time_arg_val(compute_ct::WITH_INDICES) != 0,     // max / min / argmax / argmin
+        get_compile_time_arg_val(compute_ct::EMIT_VALUES) != 0,      // amax / amin / max / min
+        get_compile_time_arg_val(compute_ct::MASK_W_COLS),           // W mod 32 when W is reduced, else 0
+        get_compile_time_arg_val(compute_ct::MASK_H_ROWS),           // H mod 32 when H is reduced, else 0
+        get_compile_time_arg_val(compute_ct::H_AXIS),                // reduction-axis index of H
+        get_compile_time_arg_val(compute_ct::INT_X) != 0,            // R7: int keys
+        get_compile_time_arg_val(compute_ct::ROW_PACKED) != 0,       // R8: row_packed_read
+        get_compile_time_arg_val(compute_ct::POINT_GATHER) != 0,     // R8: point_gather
+        get_compile_time_arg_val(compute_ct::VALUE_DIRECT) != 0>();  // Perf 1: writer twin
 #elif defined(REDUCE_OP_FOLD)
     // Elementwise fold (R7: prod, all, any, the bool sum): always the general stream.
     fold_dims_kernel<
@@ -1677,16 +1682,16 @@ void kernel_main() {
         cb_unit_results,
         read_batch_tiles,
         cores_per_row,
-        collapse,
-        get_compile_time_arg_val(16),          // W mod 32 when W is reduced (masked in compute), else 0
-        get_compile_time_arg_val(17),          // H mod 32 when H is reduced, else 0
-        get_compile_time_arg_val(18),          // reduction-axis index of H
-        get_compile_time_arg_val(22),          // transform (aten_reduce_fold.hpp XF_*)
-        get_compile_time_arg_val(21) == 0,     // a float (or bool) x: nonzero ignores the sign bit
-        get_compile_time_arg_val(23),          // combine (C_*)
-        get_compile_time_arg_val(24),          // post (P_*)
-        get_compile_time_arg_val(25),          // the post's `one` (1.0f's bits, or 1)
-        get_compile_time_arg_val(20) != 0>();  // a bfloat16 prod: round to nearest even
+        collapse_kind,
+        get_compile_time_arg_val(compute_ct::MASK_W_COLS),         // W mod 32 when W is reduced, else 0
+        get_compile_time_arg_val(compute_ct::MASK_H_ROWS),         // H mod 32 when H is reduced, else 0
+        get_compile_time_arg_val(compute_ct::H_AXIS),              // reduction-axis index of H
+        get_compile_time_arg_val(compute_ct::FOLD_TRANSFORM),      // transform (fold::XF_*)
+        get_compile_time_arg_val(compute_ct::INT_X) == 0,          // a float (or bool) x: nonzero ignores the sign bit
+        get_compile_time_arg_val(compute_ct::FOLD_COMBINE),        // combine (fold::C_*)
+        get_compile_time_arg_val(compute_ct::FOLD_POST),           // post (fold::P_*)
+        get_compile_time_arg_val(compute_ct::FOLD_ONE),            // the post's `one` (1.0f's bits, or 1)
+        get_compile_time_arg_val(compute_ct::ROUND_BF16) != 0>();  // a bfloat16 prod: round to nearest even
 #else
     if constexpr (general_dims) {
         general_dims_kernel<
@@ -1697,22 +1702,22 @@ void kernel_main() {
             cb_unit_results,
             read_batch_tiles,
             cores_per_row,
-            collapse,
-            get_compile_time_arg_val(20) != 0,  // bf16 sum / mean output (R5): round to nearest even
-            get_compile_time_arg_val(21) != 0 ? DataFormat::Int32 : DataFormat::Float32,  // R7: int32 sum
-            get_compile_time_arg_val(28),     // Perf 1: rows [0, R) a member ships (group combine)
-            get_compile_time_arg_val(29),     // Perf 1: members per gather page (compacted when > 1)
-            get_compile_time_arg_val(16),     // Perf 1: W mod 32 when W is reduced (padding masked in compute)
-            get_compile_time_arg_val(17)>();  // Perf 1: H mod 32 when H is reduced
+            collapse_kind,
+            get_compile_time_arg_val(compute_ct::ROUND_BF16) != 0,  // bf16 sum / mean output: RNE
+            get_compile_time_arg_val(compute_ct::INT_X) != 0 ? DataFormat::Int32 : DataFormat::Float32,
+            get_compile_time_arg_val(compute_ct::SUM_ROWS),        // rows [0, R) a member ships (group combine)
+            get_compile_time_arg_val(compute_ct::SUM_PER_PAGE),    // members per gather page (compacted when > 1)
+            get_compile_time_arg_val(compute_ct::MASK_W_COLS),     // W mod 32 when W is reduced
+            get_compile_time_arg_val(compute_ct::MASK_H_ROWS)>();  // H mod 32 when H is reduced
         return;
     }
 
-    const uint32_t core_rows = get_arg_val<uint32_t>(0);
-    const uint32_t core_w_tiles = get_arg_val<uint32_t>(1);
-    const uint32_t is_root = get_arg_val<uint32_t>(2);
-    const uint32_t inv_n_bits = get_arg_val<uint32_t>(3);
-    const uint32_t pad_pos =
-        get_arg_val<uint32_t>(4);  // Perf 1: walk position of the slice's padded W tile (none: >= cols)
+    const uint32_t core_rows = get_arg_val<uint32_t>(compute_last_dim_rt::N_UNITS);
+    const uint32_t core_w_tiles = get_arg_val<uint32_t>(compute_last_dim_rt::CORE_W_TILES);
+    const uint32_t is_root = get_arg_val<uint32_t>(compute_last_dim_rt::IS_ROOT);
+    const uint32_t inv_n_bits = get_arg_val<uint32_t>(compute_last_dim_rt::INV_N_BITS);
+    // Perf 1: walk position of the slice's padded W tile (none: >= cols)
+    const uint32_t pad_pos = get_arg_val<uint32_t>(compute_last_dim_rt::PAD_POS);
 
     constexpr bool w_split = cores_per_row > 1;
     compute_kernel_hw_startup(cb_input_tiles, cb_reduce_scaler, cb_slice_accumulator);
@@ -1724,8 +1729,8 @@ void kernel_main() {
 #else
     constexpr bool scale_by_inv_n = false;
 #endif
-    constexpr bool round_bf16 = get_compile_time_arg_val(20) != 0;  // bf16 output (R5): round to nearest even
-    constexpr uint32_t MW = get_compile_time_arg_val(16);           // W mod 32 (the padded tile masked in DEST)
+    constexpr bool round_bf16 = get_compile_time_arg_val(compute_ct::ROUND_BF16) != 0;  // bf16 output: RNE
+    constexpr uint32_t MW = get_compile_time_arg_val(compute_ct::MASK_W_COLS);          // W mod 32 (masked in DEST)
 
     {
         MaybeDeviceZoneScope("compute_first_wait");
