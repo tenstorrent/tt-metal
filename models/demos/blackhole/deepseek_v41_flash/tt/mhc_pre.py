@@ -68,10 +68,11 @@ def mhc_front_wbank(plan):
 
 
 def mhc_front_wbf16():
-    """DSV41_MHC_WBF16=1 (call time, FRONT_FAST + XFIRST path; NOT bit-exact, default off): the projection weights (fn^T, fp32 today, used
-    at tf32 precision by the fp32 matmul) are read as bf16 tiles, half the bytes of the front's weight stream (2.62 -> 1.31 MB per call).
-    The caller passes the bf16 copy (mhc.DSV41MHC._wt / _wt_bank with bf16=True)."""
-    return mhc_front_xfirst() and os.environ.get("DSV41_MHC_WBF16", "0") == "1"
+    """DSV41_MHC_WBF16=1 (call time, FRONT_FAST path, stock or XFIRST reader; NOT bit-exact, default off): the projection weights (fn^T, fp32
+    today, used at tf32 precision by the fp32 matmul) are read as bf16 tiles, half the bytes of the front's weight stream (2.62 -> 1.31 MB
+    per call). The caller passes the bf16 copy (mhc.DSV41MHC._wt / _wt_bank with bf16=True)."""
+    ff = os.environ.get("DSV41_MHC_FRONT_FAST", "0") == "1" or os.environ.get("DSV41_MHC_LANEPAR", "0") == "1"
+    return ff and os.environ.get("DSV41_MHC_WBF16", "0") == "1"
 
 
 def mhc_mixes_cn(
@@ -129,7 +130,7 @@ def mhc_mixes_cn(
     ff = os.environ.get("DSV41_MHC_FRONT_FAST", "0") == "1" or lp
     xf = ff and mhc_front_xfirst()  # DSV41_MHC_XFIRST: x rows before the weights (proj5 reader)
     assert not wbank or xf, "DSV41_MHC_WBANK needs the FRONT_FAST + XFIRST reader"
-    assert not wbf16 or xf, "DSV41_MHC_WBF16 needs the FRONT_FAST + XFIRST reader"
+    assert not wbf16 or ff, "DSV41_MHC_WBF16 needs the FRONT_FAST reader (mhc_proj5)"
     assert (wt.dtype == ttnn.bfloat16) == bool(wbf16), "projection weights not in the format the reader expects"
     TILE = 4096
     WTILE = 2048 if wbf16 else TILE
@@ -220,10 +221,10 @@ def mhc_mixes_cn(
         ttnn.ReaderConfigDescriptor(),
         common=[x.buffer_address(), wt.buffer_address()],
     )
-    if xf:
-        proj_reader.defines = (
-            [("MHC_XFIRST", "1")] + ([("MHC_WBANK", "1")] if wbank else []) + ([("MHC_WBF16", "1")] if wbf16 else [])
-        )
+    rdef = ([("MHC_XFIRST", "1")] + ([("MHC_WBANK", "1")] if wbank else [])) if xf else []
+    rdef += [("MHC_WBF16", "1")] if wbf16 else []
+    if rdef:
+        proj_reader.defines = rdef
     proj_compute = _kernel(
         "mhc_proj5_compute.cpp" if ff else "mhc_proj3_compute.cpp",
         p_set,

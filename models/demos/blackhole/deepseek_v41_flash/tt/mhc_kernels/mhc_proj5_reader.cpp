@@ -36,7 +36,7 @@ void kernel_main() {
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr uint32_t TILE = 4096;
 #if defined(MHC_WBF16)
-    constexpr uint32_t WTILE = 2048;  // DSV41_MHC_WBF16: bf16 weight tiles (not bit-exact; XFIRST path only)
+    constexpr uint32_t WTILE = 2048;  // DSV41_MHC_WBF16: bf16 weight tiles (not bit-exact)
 #else
     constexpr uint32_t WTILE = TILE;
 #endif
@@ -190,7 +190,12 @@ void kernel_main() {
     // starts when its rows have landed, not when all groups have
     for (uint32_t n = 0; n < 4 * TPJ; ++n) {
         noc.async_read<NocOptions::TXN_ID>(
-            w_acc, cbw, TILE, {.page_id = r * 4 * TPJ + n, .offset_bytes = 0}, {.offset_bytes = n * TILE}, {.trid = 1});
+            w_acc,
+            cbw,
+            WTILE,
+            {.page_id = r * 4 * TPJ + n, .offset_bytes = 0},
+            {.offset_bytes = n * WTILE},
+            {.trid = 1});
     }
     {
         DeviceZoneScopedN("PR_Wissued");
