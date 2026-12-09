@@ -115,7 +115,7 @@ static constexpr uint32_t LAP_LOG_CAPACITY = 2048;
 struct LapHistogram {
     tt_l1_ptr uint32_t* words;
     tt_l1_ptr uint32_t* log;
-    uint64_t lap_start = 0;
+    uint32_t lap_start = 0;  // wall clock low word: laps are timed with wrap-safe 32-bit deltas (< 2^32 cycles)
     uint64_t sum = 0;
     uint32_t laps = 0;
     uint32_t min = 0xFFFFFFFF;
@@ -127,13 +127,13 @@ struct LapHistogram {
         words(reinterpret_cast<tt_l1_ptr uint32_t*>(result_buffer_base) + LAP_HIST_BASE_WORD_INDEX),
         log(reinterpret_cast<tt_l1_ptr uint32_t*>(result_buffer_base) + LAP_LOG_BASE_WORD_INDEX) {}
 
-    FORCE_INLINE void start(uint64_t now) { lap_start = now; }
+    FORCE_INLINE void start(uint32_t now) { lap_start = now; }
 
+    // The low word alone: a 64-bit get_timestamp() read can tear at the low-word wrap (see stream_idle_wait).
     FORCE_INLINE void lap_done() {
-        const uint64_t now = get_timestamp();
-        const uint64_t elapsed = now - lap_start;
+        const uint32_t now = get_timestamp_32b();
+        const uint32_t cycles = now - lap_start;
         lap_start = now;
-        const uint32_t cycles = elapsed > 0xFFFFFFFFull ? 0xFFFFFFFF : static_cast<uint32_t>(elapsed);
         if (laps < LAP_LOG_CAPACITY) {
             log[laps] = cycles;
         }

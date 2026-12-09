@@ -67,12 +67,14 @@ uint32_t stream_segment_idle[STREAM_IDLE ? NUM_TRAFFIC_CONFIGS : 1];
 uint32_t stream_lap_idle[STREAM_IDLE ? MAX_FLAT_LAP : 1];
 
 // An idle segment: the worker sends nothing for `cycles` cycles on the clock the run is timed with, so the wait
-// counts in the run's elapsed time. Returns the cycles actually waited.
-FORCE_INLINE uint64_t stream_idle_wait(uint32_t cycles) {
-    const uint64_t start = get_timestamp();
-    uint64_t now = start;
+// counts in the run's elapsed time. Returns the cycles actually waited. Timed on the wall clock's low word with
+// wrap-safe unsigned deltas: a 64-bit get_timestamp() read can tear at the low-word wrap (high word one ahead,
+// +2^32), which ended a wait early and broke the idle sum in experiment 04; one 32-bit register read cannot tear.
+FORCE_INLINE uint32_t stream_idle_wait(uint32_t cycles) {
+    const uint32_t start = get_timestamp_32b();
+    uint32_t now = start;
     while (now - start < cycles) {
-        now = get_timestamp();
+        now = get_timestamp_32b();
     }
     return now - start;
 }
@@ -254,7 +256,7 @@ void kernel_main() {
             // The host keeps repeat x lap length within 32 bits.
             const uint32_t total_packets = stream_repeat * lap_length;
             position = 0;
-            lap_hist.start(loop_start);
+            lap_hist.start(static_cast<uint32_t>(loop_start));
             for (uint32_t packet = 0; packet < total_packets; packet++) {
                 send_packet(stream_lap_segment[position], stream_lap_header[position]);
                 if constexpr (STREAM_IDLE) {
@@ -270,7 +272,7 @@ void kernel_main() {
                 }
             }
         } else {
-            lap_hist.start(loop_start);
+            lap_hist.start(static_cast<uint32_t>(loop_start));
             for (uint32_t lap = 0; lap < stream_repeat; lap++) {
                 for (uint8_t segment = 0; segment < NUM_TRAFFIC_CONFIGS; segment++) {
                     const uint32_t header_address =
