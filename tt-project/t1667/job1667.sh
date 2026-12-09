@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# job1667.sh run <tag> <budget 150..570> <old|new> | stop <tag> | holders
-# FastH3 task 1667, box side (yyz2-d30u08): ONE arm of the same-noise pair in one preemptable job, from job1663.sh.
+# job1667.sh run <tag> <budget 150..570> <old|new|timing> | stop <tag> | holders
+# FastH3 task 1667, box side (yyz2-d30u08): ONE arm of the same-noise pair in one preemptable job, from job1663.sh;
+# arm timing is the timing row instead: both rungs in that one job, 4 denoise steps each, nothing decoded.
 #   run      one pytest process, one clip of the arm (drive1667.py). Exits: 0 the arm is done, 7 stopped on time
 #            (send it again), 75 busy (nothing opened), 3 something is missing (nothing opened), 6 failed, 2 usage.
 #   stop     SIGTERM to that job's body: it writes the stop file, the driver closes the device itself.
@@ -49,11 +50,11 @@ fi
 case $JOB in ''|*[!A-Za-z0-9_-]*) echo "job tag: letters, digits, _ and - only"; exit 2 ;; esac
 case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; exit 2 ;; esac
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; exit 2; }
-case $ARM in old|new) ;; *) echo "arm: old or new"; exit 2 ;; esac
+case $ARM in old|new|timing) ;; *) echo "arm: old, new or timing"; exit 2 ;; esac
 
 # an arm that is done ends here: nothing is locked, nothing is opened
 if [ -e $ROOT/$ARM/done ]; then
-  for f in arm.json frames.raw audio.f32; do [ -s $ROOT/$ARM/$f ] || say "note: $ARM has its done file but no $f"; done
+  [ $ARM = timing ] || for f in arm.json frames.raw audio.f32; do [ -s $ROOT/$ARM/$f ] || say "note: $ARM has its done file but no $f"; done
   say "DONE already: arm $ARM, $(head -c 300 $ROOT/$ARM/done | tr '\n' ' '); nothing opened"; exit 0
 fi
 

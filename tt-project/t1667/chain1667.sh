@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # chain1667.sh <commit> [0|1]
-# FastH3 task 1667, blx04 side: the same-noise pair on yyz2-d30u08, one arm a job, from chain1663.sh. Launched
-# detached (see README-pair.md). The optional 0|1 goes to stage1667.sh (sharded DiT weights off/on for both arms).
-#   wait for the box's lock (free, nobody queues) and its occupancy check; stage under the lock; arm old, then arm
-#   new, each job under the lock after a fresh wait; small files home; frames and sound to the CPU host; measure.
+# FastH3 task 1667, blx04 side: the timing row, then the same-noise pair on yyz2-d30u08, from chain1663.sh. Launched
+# detached (see README-pair.md). The optional 0|1 goes to stage1667.sh (sharded DiT weights off/on for all jobs).
+#   wait for the box's lock (free, nobody queues) and its occupancy check; stage under the lock; the timing job
+#   (both rungs in one job, drive1667.py's T1667_ARM=timing), then arm old, then arm new, each job under the lock
+#   after a fresh wait; small files home; frames and sound to the CPU host; measure.
+#   A timing saving under $MINSAVE s a step ends the chain before the pair ("CHAIN1667 DONE: timing only").
 # State: $D/chain/state. A relaunch resumes: a step in the state is never sent again. Last line of the output:
 # "CHAIN1667 DONE" or "CHAIN1667 FAILED: <step>". Every wait is a plain sleep; nothing is signalled from here
 # but, on a stop of this chain or a yield of the lock, the box job through its own `job1667.sh stop <tag>`.
@@ -12,6 +14,7 @@ P=/home/smarton/fasth3/tt-metal/tt-project; H=$P/t1667; G=$P/worktrees/t1667; TT
 BOX=yyz2-d30u08; LOCK=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08
 CPUH=yyz2-c31u02; CT=/mnt/raid/smarton/fasth3-t1667
 D=/home/smarton/fasth3/data/t1667; ST=$D/chain/state; DONE=$D/chain/done
+MINSAVE=0.5   # s a step; the landing needs 1.5 (the spec's stop rule), a pair for a proposal needs this much
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 RS=(nice -n 19 rsync -a --partial --timeout=120 --max-size=20m --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH")
 say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
@@ -104,14 +107,14 @@ fetch() {  # fetch <arm>: the arm's small files and the log lines of its jobs
   local a=$1
   mkdir -p $D/out/$a || return 1
   $SSH $BOX "test -d $T/out/t1667/$a"; case $? in 1) say "fetch $a: no folder out/t1667/$a on the box"; return 1 ;; esac
-  rs "arm $a" --include=arm.json --include=arm.earlier.json --include=done --include=stopped --include=setup.jsonl --exclude='*' \
+  rs "arm $a" --include=arm.json --include=arm.earlier.json --include=done --include=stopped --include=setup.jsonl --include=rows.jsonl --exclude='*' \
     $BOX:$T/out/t1667/$a/ $D/out/$a/ || return 1
   $SSH $BOX "nice -n 19 grep -ahE 'T1667 |job1667 |packed sequence|denoise breakdown|reference prepare|program cache misses|ref2va [0-9]' $T/jobs/1667-$a-*/run.log | cut -c1-400 | tail -n 400" \
     > $D/out/$a/log-lines.txt 2>> $D/chain/fetch.log
   return 0
 }
 
-arm() {  # arm <old|new>: jobs until the arm's done file; at most 4 jobs that started
+arm() {  # arm <timing|old|new>: jobs until the arm's done file; at most 4 jobs that started
   local a=$1 n tag rc last
   if grep -q "^$a-[0-9]* rc=0\$" $ST; then say "arm $a: done in an earlier launch"; return 0; fi
   n=$(grep -c "^$a-[0-9]* rc=" $ST)
@@ -166,9 +169,9 @@ if ! step_done stage; then
   echo "stage rc=0" >> $ST; say "stage: $(tail -n 1 $D/chain/stage.log)"
 fi
 
-# --- (d), (e), (f) the two arms, old first; each arm's small files come home when its jobs end
+# --- (d), (e), (f) the timing job, then the two arms, old first; each one's small files come home when its jobs end
 LASTLOG=
-for a in old new; do
+for a in timing old new; do
   STEP="job $a"
   arm $a; rc=$?
   if ! step_done fetch-$a || [ $rc != 0 ]; then
@@ -178,6 +181,22 @@ for a in old new; do
     say "arm $a rc=$rc; the last lines of its last job:"; tail_log $LASTLOG; fail "job $a rc=$rc"
   fi
   say "arm $a: $(head -c 300 $D/out/$a/done 2> /dev/null | tr '\n' ' ')"
+  if [ $a = timing ]; then
+    # the timing row decides whether the pair runs at all: one line, "<saving> <same request> <old> <new> <go|stop>"
+    ROW=$(python3 - $D/out/timing/done $MINSAVE << 'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); s = d.get("saving_s_a_step"); same = d.get("same_request")
+ok = isinstance(s, (int, float)) and same is True and s >= float(sys.argv[2])
+print(s, same, d.get("old", {}).get("steady_mean_s"), d.get("new", {}).get("steady_mean_s"), "go" if ok else "stop")
+PY
+    ) || fail "the timing job's done file $D/out/timing/done was not read"
+    say "timing: saving, same request, old and new s a step (steady mean): $ROW"
+    $TTP progress report result --key timing "saving same old new: $ROW" > /dev/null 2>&1 || true
+    case $ROW in
+      *" go") ;;
+      *) SAID=1; echo "CHAIN1667 DONE: timing only ($ROW): the saving is under $MINSAVE s a step or the two arms did not run the same request, the pair is not run"; exit 0 ;;
+    esac
+  fi
 done
 
 $SSH $BOX "nice -n 19 grep -ahE 'T1667 |job1667 |packed sequence|denoise breakdown|reference prepare|program cache misses' $T/out/t1667/run.log | cut -c1-400 | tail -n 800" \
