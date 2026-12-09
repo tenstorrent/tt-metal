@@ -247,3 +247,22 @@ Next step (the wake once post1612.rc exists):
   (`python_env/bin/python -I tt-project/t1612/table1612.py`). Background column = `bg[0].ratio_mean` (line 1.10).
 - post1612 (detached, pid 325962) at 04:45 EST: both lanes `PACK_DONE bad=0`, rsync of the packed clips running.
   Wake when `tt-project/state/runs/6165/post1612.rc` exists; then the steps of the 04:42 state block above.
+
+## State after run 6192 (05:50 EST 12-09): the table is whole
+
+- `/home/smarton/fasth3/private/sol-vs-flash/TABLE.txt` (298 lines) holds the tip's picture rows: THE TABLE by three start-picture
+  seeds, new PICTURE BY SEED, VBENCH BY SEED (tip clips, seeds 42 and 44), FLASH BY SEED twins, WHAT THE PAIRS SHOW, OPEN CUTS,
+  NOT KNOWN, FILES, JOBS. The file before this run: `/home/smarton/fasth3/data/t1612/TABLE.before-run6192.txt`.
+- Rows (start-picture clip, seeds 42 / 43 / 44; 8-step as served flicker text 0.14 / 0.13 / 0.14, still camera):
+  - Sol: flicker 0.48 / 0.45 / 0.50, background 1.32 / 1.42 / 1.29 (line 1.10): misses on all three; 27.6-28.4 dB, PCC 0.97.
+  - low-res on the 8-step: background 2.88 / 10.85 / 1.03, flicker 1.13 / 3.42 / 0.14, PSNR 19.0 / 13.7 / 25.8 dB: holds on 44,
+    misses on 42 and 43 (camera pushes in, back wall repainted; `look/sheet-hf8-pic-s43.png`, pair `hf8-served-left-hf8-lowres-right-pic-s43.mp4`).
+  - Flash 75776 against its 8-step twin: background 2.44 / 19.33 / 1.09, flicker 1.55 / 4.44 / 0.09: Flash's own on 42 and 43.
+  - Flash decoder fidelity off against default: 54.3-54.5 dB, PCC 1.000.
+  - Flash + low-res, seed 44 only: flicker 0.11 / 0.10, 22.2 dB / 0.889 against Flash, sharp f8 1.91, luma f120 -6.4; one seed, no verdict.
+- New scripts: `look1612.sh` (still sheets, frame-to-frame luma jumps), `pairs43-1612.sh` (seed-43 pairs, Flash low-res sheet).
+- Clean-up done: lane folders `tmp/m1612` and `out/t1612-*/ll` removed on yyz2-d30u08 and yyz2-c21u08, the packed `ll` copies on
+  blx04 removed (decoded frames and the crf 17 clips stay under `/home/smarton/fasth3/data/t1612*`). No change-ledger entry of
+  this task was open on either lane.
+- Not done here, handed on as follow-ups: the folded task 1603 row (Flash text 10 s 1536x672 rung 73728 on scene sc1); why low-res
+  moves the camera on start-picture seeds 42 and 43; Flash + low-res on seeds 42 and 43.
