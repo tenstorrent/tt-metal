@@ -252,3 +252,9 @@ Settled meanwhile (tree 632e733c6260; lines read by `git show`, this run):
 
 Next run: step 1-4 of the section above ("what the next run does") unchanged; in the answer, point (3) and
 the first lever come from this section, picked by which half local-table.md blames.
+- Added 01:30 EST: our H3 call (attention_minimax_h3.py:875-900) passes no kv_stripe_split, attention sink or
+  kv_actual_isl and has separate K and V buffers (grep: no hit for any of them in the file), so the op's fp32
+  path may take it as it is: `fp32_dest_acc_en=True` in `sdpa_compute_kernel_config` together with the SDPA
+  fidelity flag unset (the flag needs the streaming path). Not run: whether it fits L1 at our chunk sizes
+  and handles `logical_n` padding (34892 of 36096) is not known.
+- Run 6041 handed off `waiting` on both rc files at 01:30 EST; no result table read yet in this run.
