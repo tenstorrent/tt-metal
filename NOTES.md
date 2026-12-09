@@ -217,3 +217,11 @@ Cell kernel-split-15s: picture verdict by the lines written at 20:25 (before any
 Closing steps: stop build1540l (feeds no landing), chain1540h never launched and is dropped (blx04 hold; cell missed), write
 result.json status done, no_push, follow-up with the decision on the 15 s cell (re-judge on more seeds with lines first, or close).
 Code stays on this branch: 16490d010193 (land head 141f1387e2f1 on ttp/t1540-...--land, not pushed).
+
+## 2026-12-08 20:35 EST, run 5910, hand-off written
+- result.json: status done, outcome shelved, no_push; one follow-up (re-judge on six seeds, lines first; land only if they hold).
+- Ponytail lane (opus) on 891bd27dc747..141f1387e2f1: fail, one block: no op test of the extra-core path against torch in
+  test_ring_joint_sdpa.py::test_ring_joint_sdpa_shapes (needs a device; step 3 of the follow-up). Notes: four test cases for lengths
+  that never reach the change; 10 s gets no even share. Caller path at 14208 rows and the off value confirmed.
+- By eye (crop sheets quills, chest, seed 44): same scene, no seam or new artifact. Videos not played.
+- build1540l stopped, /home/smarton/fasth3/data/builds/141f1387e2f1 (partial, 1.4 G) removed. chain1540h never launched; dropped.
