@@ -1042,6 +1042,10 @@ class QsaPrefill:
             rp = self._rows_tables(p0, t, user, tp)
             plan = rp["plan"]
             outs = []
+            stage = None
+            if self.pidx is not None and not all(b.dense for b in plan):
+                # IDX: ONE staging slab of the lane's index rows per chunk (index_state wrote the chunk's blocks above), long enough for the longest sub-block; each sub-block scores over it with its own runtime kv_len
+                stage = self._idx_stage(user, max(rw.score_rows(p0 + b.a, b.n, s.ctx) for b in plan if not b.dense))
             for blk in plan:
                 qb = (
                     q8
@@ -1051,7 +1055,7 @@ class QsaPrefill:
                 sq = self._rows_query(qb, rp["q_zero", blk.n])
                 if qb is not q8:
                     ttnn.deallocate(qb)
-                idx, owned = self._rows_index(T["iqr"], blk, p0, user, rp)
+                idx, owned = self._rows_index(T["iqr"], blk, p0, user, rp, stage)
                 if "rows" in self.tap:
                     self.dbg.setdefault("rows", []).append((blk, ttnn.to_torch(idx)))
                 att = ttnn.transformer.sparse_sdpa(
@@ -1071,6 +1075,8 @@ class QsaPrefill:
                 ttnn.deallocate(att)
                 outs.append(ttnn.to_layout(a8, tile, memory_config=DRAM))
                 ttnn.deallocate(a8)
+            if stage is not None:
+                ttnn.deallocate(stage)
             T["att"] = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2, memory_config=DRAM)
             if len(outs) > 1:
                 for x in outs:
@@ -1174,9 +1180,10 @@ class QsaPrefill:
         ttnn.deallocate(r)
         return out
 
-    def _rows_index(self, iqr, blk, p0: int, user: int, rp: dict):
+    def _rows_index(self, iqr, blk, p0: int, user: int, rp: dict, stage=None):
         """-> (index rows u32 RM [1,1,n,2112], owned).  Dense block: the chunk table (not owned).  Sparse block: score the n index queries over the lane's blocks, top-512 block ids -> physical token rows
         (``_rows_body``) + the tail rows.  ``chunk_start`` / ``kv_len`` are runtime arguments: sub-blocks of equal height share one program.
+        IDX (``stage`` = the chunk's ``_idx_stage`` slab, owned by the caller): the score reads the slab with no slot index and the top-k is the seam ``paged_idx.topk``; the block ids are logical either way, so ``_rows_body`` is unchanged.
         """
         s, ch = self.s, self.chain
         if blk.dense:
@@ -1188,22 +1195,26 @@ class QsaPrefill:
             if whole
             else ttnn.slice(iqr, (0, 0, blk.a, 0), (1, s.idx_heads, blk.a + blk.n, s.idx_dim), memory_config=DRAM)
         )
+        key, slot = (ch.idx, user) if stage is None else (stage, None)
         sc = ttnn.experimental.indexer_score_dsa(
             iq,
-            ch.idx,
+            key,
             rp["gate", blk.n],
             chunk_start_idx=start,
             key_compression_ratio=s.ratio,
             kv_len=kvl,
-            cache_batch_idx=user,
+            cache_batch_idx=slot,
             compute_kernel_config=self.ckc_idx,
             **self.idx_kw,
-        )  # [1,1,n,block_rows] bf16 RM, only [0, kvl) written
+        )  # [1,1,n,block_rows] bf16 RM, only [0, kvl) written (paged: [1,1,n,stage rows])
         if iq is not iqr:
             ttnn.deallocate(iq)
-        ids = ttnn.experimental.topk_large_indices(
-            sc, k=s.topk, valid_length=kvl
-        )  # u32 RM [1,1,n,512]: >= 512 complete blocks, every pick is real
+        if self.pidx is not None:
+            ids = paged_idx.topk(sc, s.topk, valid_length=kvl)
+        else:
+            ids = ttnn.experimental.topk_large_indices(
+                sc, k=s.topk, valid_length=kvl
+            )  # u32 RM [1,1,n,512]: >= 512 complete blocks, every pick is real
         ttnn.deallocate(sc)
         body = self._rows_body(ids, blk.n, rp)
         ttnn.deallocate(ids)

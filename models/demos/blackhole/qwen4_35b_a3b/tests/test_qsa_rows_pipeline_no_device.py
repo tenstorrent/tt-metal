@@ -20,9 +20,12 @@ import torch
 os.environ.pop("TT_VISIBLE_DEVICES", None)
 
 import ttnn  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_idx  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_prefill as qp_mod  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_rows as rw  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import qsa_q4  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.kv_rows import PagedRows  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.paged_kv import PagedKV  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import sp4_dev  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_prefill import PrepStore, QsaPrefill  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, PairPool, reserved_pages  # noqa: E402
@@ -57,6 +60,10 @@ class Fake:
 
     def __init__(self, scores, trap=1e6):
         self.reg, self.scores, self.trap, self.calls = [], scores, trap, []
+        self.stage_ref, self.gathers = (
+            None,
+            [],
+        )  # IDX: the lane's index rows the staging slab must equal / the G1 gather calls
 
     @property
     def live(self):
@@ -153,6 +160,20 @@ class Fake:
         assert x.dtype == F32 and dtype == U32 and bool((x.x == x.x.round()).all()) and bool((x.x >= 0).all())
         return self.mk(x.x.to(torch.int64), U32, x.layout)
 
+    def zeros(self, shape, dtype=None, layout=None, device=None, memory_config=None):
+        return self.mk(torch.zeros(*shape), dtype, layout)
+
+    def idx_page_gather(self, pool, tab, out):
+        """``qsa_q4.idx_page_gather``: out page j = pool page tab[j] (the host rule ``idx_pool.gather_stage``)."""
+        self.use(pool, tab, out)
+        assert tab.dtype == U32 and tab.layout == RMX and tab.shape[:3] == (1, 1, 1) and tab.shape[3] % 16 == 0
+        assert out.dtype == BF16 and out.layout == TLX and out.shape[:2] == (1, 1) and out.shape[2] % 32 == 0
+        npg = out.shape[2] // 32
+        assert tab.shape[3] >= npg
+        self.gathers.append((npg, tab.x[0, 0, 0, :npg].tolist()))
+        for j in range(npg):
+            out.x[0, 0, 32 * j : 32 * j + 32] = pool.x[int(tab.x[0, 0, 0, j]), 0]
+
     # ---- ttnn.experimental.* ----
     def indexer_score_dsa(
         self,
@@ -168,7 +189,17 @@ class Fake:
         **_,
     ):
         self.use(iq, gate)
-        ih, n, w = iq.shape[1], iq.shape[2], idx_cache.block_rows
+        ih, n = iq.shape[1], iq.shape[2]
+        if isinstance(idx_cache, FT):  # IDX: the dense staging slab [1,1,W,128] of the lane's pages, no slot index
+            self.use(idx_cache)
+            assert cache_batch_idx is None and idx_cache.layout == TLX and idx_cache.dtype == BF16
+            assert idx_cache.shape[:2] == (1, 1) and idx_cache.shape[3] == IDM and idx_cache.shape[2] % 32 == 0
+            w = idx_cache.shape[2]
+            assert torch.equal(
+                idx_cache.x[0, 0, :kv_len], self.stage_ref[:kv_len]
+            ), "the staging slab is not the lane's index rows"
+        else:
+            w = idx_cache.block_rows
         tag = iq.x[
             0, :, :, 0
         ]  # the test tags every index-query row with its absolute position (``Setup.run``): the rows handed to the op must be the ones it scores
@@ -179,10 +210,11 @@ class Fake:
         assert gate.shape == (1, 1, n, IH) and gate.layout == TLX
         assert chunk_start_idx % 32 == 0 and kv_len % 32 == 0 and 0 < kv_len <= w, (chunk_start_idx, kv_len, w)
         assert chunk_start_idx < kv_len * key_compression_ratio, "nothing would be scored"
-        assert 0 <= cache_batch_idx < idx_cache.users
+        if not isinstance(idx_cache, FT):
+            assert 0 <= cache_batch_idx < idx_cache.users
         self.calls.append(("score", chunk_start_idx, n, kv_len, cache_batch_idx))
         pos = chunk_start_idx + torch.arange(n)
-        s = self.scores[pos]  # [n, w] fixed random
+        s = self.scores[pos][:, :w]  # [n, w] fixed random
         blk = torch.arange(w).reshape(1, -1)
         out = torch.where(
             blk < ((pos + 1) // key_compression_ratio).reshape(-1, 1), s, torch.tensor(float("-inf"))
@@ -238,7 +270,7 @@ def make_pool(lanes, pages, seed):
 
 
 class Setup:
-    def __init__(self, monkeypatch, *, paged, ksplit, sub, seed=0, store=None, rows=True, user=1):
+    def __init__(self, monkeypatch, *, paged, ksplit, sub, seed=0, store=None, rows=True, user=1, pk=None, pidx=False):
         g = torch.Generator().manual_seed(seed)
         self.block_rows = CTX // 4 + 32
         self.scores = torch.randn(CTX + 256, self.block_rows, generator=g)
@@ -266,7 +298,11 @@ class Setup:
         monkeypatch.delenv(qp_mod.ROWS_SUB_ENV, raising=False)
         self.paged, self.user, self.users = paged, user, 2
         self.kv_cols = 2 * HD + (32 if ksplit else 0)
-        if paged:
+        self.pk = pk
+        if paged and pk is not None:  # a model-level PagedKV (IDX tests): the lane's pages are pair 0's
+            self.pool, self.rm = pk.pools[0], pk.rowmaps[0]
+            pool_rows = self.pool.n_pages * PAGE
+        elif paged:
             self.pool = make_pool(self.users, CTX // PAGE, seed + 1)
             self.rm = PagedRows(self.pool, CTX)
             pool_rows = self.pool.n_pages * PAGE
@@ -290,6 +326,21 @@ class Setup:
         q._store.claim(q._sig(), q.cos, q.sin)
         q.rm, q.rowmaps, q.tap, q.dbg, q.t, q.idx_kw, q.ckc_idx = self.rm, None, (), {}, {}, {}, None
         self.q = q
+        if (
+            pidx
+        ):  # IDX: ``chain.idx`` is the page pool; the lane's rows sit on ITS pages (every other page holds other rows)
+            assert pk is not None
+            self.px = paged_idx.PagedIdx(pk)
+            self.px.table = None  # one device: pair 0
+            q.rowmaps = pk.rowmaps
+            keys = torch.randn(CTX // 4, IDM, generator=g).bfloat16().float()
+            pool_x = torch.randn(pk.n_pages, 1, 32, IDM, generator=g).bfloat16().float()
+            for j, page in enumerate(self.px.lane_pages(0, user)):
+                pool_x[int(page), 0] = keys[32 * j : 32 * j + 32]
+            f.stage_ref = keys
+            q.chain.idx, q.chain.idx_flat, q.chain.pidx = f.mk(pool_x, BF16, TLX), None, self.px
+            monkeypatch.setattr(ttnn, "zeros", f.zeros)
+            monkeypatch.setattr(qsa_q4, "idx_page_gather", f.idx_page_gather)
 
     def row_of(self, pos):
         pos = np.asarray(pos)
@@ -556,3 +607,60 @@ def test_admission_plans_the_engines_sdpa_chunk(monkeypatch):
     assert qp_mod.engine_sdpa_chunk() == 64
     qp_mod.chunk_violation(4096, 70, 8320, rows=True)
     assert seen == [96, 128]  # 70 rows pad to a tile (chunk 256) / to the 64-row SDPA chunk
+
+
+# ---------------------------------------------------------------------------------------------------------------------------- IDX (QWEN4_PAGED_IDX): the rows path through the paged index pool
+def mk_pk(seed):
+    pk = PagedKV(2, 2, CTX, shuffle_seeds=(seed, seed + 1))
+    for lane in range(4):
+        pk.reserve(lane, CTX)
+    return pk
+
+
+@pytest.mark.parametrize("user", [0, 1])
+@pytest.mark.parametrize("p0,t,sub", CASES)
+def test_paged_idx_rows_equal_the_static_idx_rows(monkeypatch, p0, t, sub, user):
+    """The same chunk through the static index slab and through the paged pool + staging slab (paged KV both times, same pages): identical attention, the composite token-set oracle holds, the scorer ran
+    over the lane's own rows (the fake asserts the slab equals them), ONE gather per chunk (not per sub-block), no slot index, no leak.
+    """
+    seed, pk = p0 + t, mk_pk(p0 + t)
+    off = Setup(monkeypatch, paged=True, ksplit=False, sub=sub, seed=seed, pk=pk, user=user)
+    att0, q8, tp = off.run(p0, t)
+    calls0, got0 = list(off.f.calls), att0.x.clone()
+    on = Setup(monkeypatch, paged=True, ksplit=False, sub=sub, seed=seed, pk=pk, pidx=True, user=user)
+    baseline = list(on.f.live)
+    att1, q8b, tpb = on.run(p0, t)
+    assert torch.equal(q8, q8b) and tp == tpb
+    assert torch.equal(got0, att1.x), float((got0 - att1.x).abs().max())  # bit-equal attention
+    assert torch.allclose(att1.x[0], on.expected(q8b, p0, tp), atol=1e-4, rtol=1e-4)
+    assert [c[:4] for c in calls0 if c[0] == "score"] == [c[:4] for c in on.f.calls if c[0] == "score"]
+    assert all(c[4] == user for c in calls0 if c[0] == "score")
+    assert all(c[4] is None for c in on.f.calls if c[0] == "score")  # no slot index over the slab
+    assert [c for c in calls0 if c[0] == "sdpa"] == [c for c in on.f.calls if c[0] == "sdpa"]
+    sparse = [
+        b for b in rw.plan_blocks(p0, tp, sub) if not b.dense
+    ]  # a rows chunk always has sparse rows (the dense ones end below 2048)
+    w = max(rw.score_rows(p0 + b.a, b.n, CTX) for b in sparse)
+    assert len(on.f.gathers) == 1 and on.f.gathers[0][0] == -(-w // 32)
+    assert on.f.gathers[0][1] == on.px.lane_pages(0, user)[: -(-w // 32)].tolist()  # the lane's pages in logical order
+    on.q.free_rows()
+    on.q.free_prepared()
+    assert [id(x) for x in on.f.live if x is not att1] == [id(x) for x in baseline]  # the slab and the tables are gone
+    on.f.deallocate(att1)
+
+
+def test_paged_idx_topk_goes_through_the_seam(monkeypatch):
+    seen = []
+    orig = paged_idx.topk
+    on = Setup(monkeypatch, paged=True, ksplit=False, sub=512, seed=4, pk=mk_pk(4), pidx=True)
+    monkeypatch.setattr(paged_idx, "topk", lambda sc, k, **kw: (seen.append((k, kw)), orig(sc, k, **kw))[1])
+    on.run(2048, 500)
+    assert seen == [(512, {"valid_length": rw.score_rows(2048, 512, CTX)})]
+
+
+def test_flag_off_rows_path_never_touches_the_paged_ops(monkeypatch):
+    off = Setup(monkeypatch, paged=True, ksplit=False, sub=512, seed=4, pk=mk_pk(4))
+    monkeypatch.setattr(paged_idx, "topk", lambda *a, **k: pytest.fail("seam on the static path"))
+    monkeypatch.setattr(qsa_q4, "idx_page_gather", lambda *a, **k: pytest.fail("G1 on the static path"))
+    off.run(2048, 500)
+    assert off.q.pidx is None and all(c[4] == off.user for c in off.f.calls if c[0] == "score")

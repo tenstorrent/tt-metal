@@ -46,7 +46,12 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import qsa_q4
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.paged_kv import PagedKV
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import QsaChipStock, QsaShape
 
-GOLDEN = Path(__file__).with_name("idx_3a_prefill_ops.golden.json")
+GOLDEN = Path(__file__).with_name(
+    "idx_3a_prefill_ops.golden.json"
+)  # the composite path, recorded at the slice-1a commit 7703f0daad6
+GOLDEN_ROWS = Path(__file__).with_name(
+    "idx_3a_rows_ops.golden.json"
+)  # the P4 rows path, recorded at the commit under the 3a rows wiring (P4 rows base on top of 3a part 1)
 H, CTX, USER = 4, 4224, 1  # 4 pool users, 33 pages per lane (ctx 4224 = max_model_len 4096 + the 128-row decode window)
 PLAN = [
     1024,
@@ -54,6 +59,7 @@ PLAN = [
     1000,
 ]  # dense chunk | sparse chunk (kvl 768) | sparse partial last page (kvl 1024); every start a multiple of 128
 SCENARIOS = ("static_kv", "paged_kv")  # flag off
+ROWS_SCENARIOS = ("static_kv_rows", "paged_kv_rows")  # flag off, ``QsaPrefill(rows=True)``
 
 
 class Rec:
@@ -140,6 +146,8 @@ def build(world, scenario, pidx_on=False):
     """-> (prefill, paged_kv | None, pidx | None) on a fresh chain."""
     pk = pidx = None
     rowmap = None
+    rows = scenario.endswith("_rows")
+    scenario = scenario.removesuffix("_rows")
     if scenario != "static_kv":
         pk = PagedKV(H, H, CTX, shuffle_seeds=(3, 4))
         for lane in range(2 * H):
@@ -156,7 +164,9 @@ def build(world, scenario, pidx_on=False):
             None,
             pidx,
         )  # what ``QsaChipStock(pidx=)`` / ``attach`` do (slice 2)
-    pre = qpf.QsaPrefill(world.dev, chain, world.ws, world.cos, world.sin, sparse=True, expand="repeat", glue="nlp")
+    pre = qpf.QsaPrefill(
+        world.dev, chain, world.ws, world.cos, world.sin, sparse=True, expand="repeat", glue="nlp", rows=rows
+    )
     if pk is not None:
         pre.rowmaps, pre.rm = pk.rowmaps, pk.rowmaps[0]
     return pre, pk, pidx
@@ -208,6 +218,17 @@ def stage_frees(on, off, gathers):
     return sum((count(on) - count(off)).values())
 
 
+@pytest.mark.parametrize("scenario", ROWS_SCENARIOS)
+def test_flag_off_rows_trace_equals_the_golden(world, monkeypatch, scenario):
+    if not GOLDEN_ROWS.exists():
+        pytest.skip("no rows golden (recorded below the rows wiring with --dump-rows)")
+    calls, *_ = trace(world, monkeypatch, scenario)
+    want = json.loads(GOLDEN_ROWS.read_text())[scenario]
+    assert len(calls) == len(want), (len(calls), len(want))
+    for i, (g, w_) in enumerate(zip(json.loads(json.dumps(calls)), want)):
+        assert g == w_, (i, g, w_)
+
+
 def names(calls):
     return [c[0] for c in calls]
 
@@ -234,6 +255,27 @@ def test_flag_on_runs_the_paged_ops_through_op_validation(world, monkeypatch):
     gathers = [c for c in calls if c[0] == "qsa_q4.idx_page_gather"]
     off, *_ = trace(world, monkeypatch, "paged_kv")
     assert stage_frees(calls, off, gathers) == len(gathers) == 2  # every staging slab is freed (once)
+
+
+def test_flag_on_rows_path_scores_over_one_stage_per_chunk(world, monkeypatch):
+    calls, pre, pk, pidx = trace(world, monkeypatch, "paged_kv_rows", pidx_on=True)
+    n = names(calls)
+    scores = [c for c in calls if c[0] == "ttnn.experimental.indexer_score_dsa"]
+    gathers = [c for c in calls if c[0] == "qsa_q4.idx_page_gather"]
+    seam = [c for c in calls if c[0] == "paged_idx.topk"]
+    assert n.count("ttnn.experimental.paged_fill_cache") == len(PLAN)  # index_state is the same function
+    assert (
+        len(gathers) == 2 and len(scores) >= 2 and len(seam) == len(scores)
+    )  # ONE gather per sparse chunk, one score + one seam top-k per sub-block
+    assert n.count("ttnn.experimental.topk_large_indices") == len(seam)  # the seam calls the stock op
+    assert all(c[2]["cache_batch_idx"] is None for c in scores)
+    assert all(c[1][1][1][:2] == [1, 1] and c[1][1][1][3] == 128 for c in scores)  # the key is a [1,1,W,128] stage
+    kv = [c[2]["kv_len"] for c in scores]
+    assert all(k <= c[1][1][1][2] for k, c in zip(kv, scores))  # every sub-block's kv_len fits the chunk's slab
+    assert all(c[2]["valid_length"] == k for c, k in zip(seam, kv))
+    assert "ttnn.experimental.deepseek_prefill.update_padded_kv_cache" in n  # the ring stays per-user
+    off, *_ = trace(world, monkeypatch, "paged_kv_rows")
+    assert stage_frees(calls, off, gathers) == len(gathers)  # every staging slab is freed (once)
 
 
 def uploads(calls, dtype):
@@ -270,7 +312,7 @@ def test_flag_on_chain_pool_is_the_page_pool(world, monkeypatch):
     ]  # the blk rows of the three chunks: 256 / 512 / 250 blocks, padded to whole pages
 
 
-def dump(path):
+def dump(path, scenarios=SCENARIOS):
     """Record the flag-off golden (run in the BASE tree) into ``path`` (stdout carries the runtime's log lines)."""
     ttnn_mod = ttnn
     out = {}
@@ -285,7 +327,7 @@ def dump(path):
         hidden=ws.dims.hidden_size,
     )
     mp = pytest.MonkeyPatch()
-    for sc in SCENARIOS:
+    for sc in scenarios:
         calls, *_ = trace(world_, mp, sc)
         out[sc] = json.loads(json.dumps(calls))
     ttnn_mod.close_mesh_device(world_.dev)
@@ -293,6 +335,6 @@ def dump(path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] != "--dump":
-        sys.exit("usage: --dump <golden.json> (record in the base tree), or run under pytest")
-    dump(sys.argv[2])
+    if len(sys.argv) != 3 or sys.argv[1] not in ("--dump", "--dump-rows"):
+        sys.exit("usage: --dump | --dump-rows <golden.json> (record in the base tree), or run under pytest")
+    dump(sys.argv[2], SCENARIOS if sys.argv[1] == "--dump" else ROWS_SCENARIOS)
