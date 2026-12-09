@@ -5,20 +5,17 @@
 # Mistral Large 4 in Mode C on one Blackhole Galaxy: the prefill runner under tt-run discovery on the 2x4x4
 # intragalaxy descriptor (two 4x4 tray-half stages, 36 layers each by compute_layer_split) with the model's one
 # manifest, mistral_large_4_4x4.json, and no layout overrides (no PREFILL_SP_AXIS, PREFILL_PP_LAYER_COUNTS, window or
-# chunk); then mistral_large_4_mode_c_prompt.py pushes the prompt, reads every layer's KVPE rows through the runner's
-# KV chunk table, compares them with a Mode R record and shuts the runner down.
+# chunk); then mistral_large_4_mode_c_prompt.py pushes the prompt, waits for every layer, reads every layer's KVPE rows
+# through the runner's KV chunk table and shuts the runner down.
 #
-# usage: run_mistral_large_4_mode_c.sh <out dir> [<Mode R record>]
+# usage: run_mistral_large_4_mode_c.sh <out dir>
 #   Needs TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE (the prepared cache root, read through symlinks) and the whole Galaxy: it holds the host's
 #   device lock (/tmp/tt-device.lock, scripts/run_safe_pytest.sh's) from start to shutdown.
-#   MODE_C_GENERATE=<n>: also generate n tokens by repeated prefill (the runner's last stage writes its hidden rows to
-#   <out dir>/last_hidden, PREFILL_LAST_HIDDEN_DIR; the client applies the host tail) and pass only if they hold "Paris".
 # Exits 0 only when the client passed and tt-run exited 0 after SHUTDOWN: a failing client keeps its code, and an
 # unclean runner (non-zero tt-run, or no exit within the 300 s drain) after a passing client exits 4.
 set -euo pipefail
 
-OUT="$(realpath -m "${1:?usage: run_mistral_large_4_mode_c.sh <out dir> [<Mode R record>]}")"
-MODE_R="${2:+$(realpath "$2")}"
+OUT="$(realpath -m "${1:?usage: run_mistral_large_4_mode_c.sh <out dir>}")"
 : "${TT_METAL_HOME:?TT_METAL_HOME must be set}"
 : "${TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE:?set it to the prepared Mistral Large 4 cache root}"
 PY="${PYTHON:-${TT_METAL_HOME}/python_env/bin/python}"
@@ -27,15 +24,6 @@ MANIFEST="${TT_METAL_HOME}/models/demos/deepseek_v3_d_p/tt/runners/manifests/mis
 TCP_INTERFACE="${PREFILL_TCP_INTERFACE:-ens5f0np0}"
 SERVICE_ID="ml4-mode-c-$$"
 TABLE="${OUT}/kv_chunk_table.pb"
-GENERATE="${MODE_C_GENERATE:-0}"
-HIDDEN_DIR=""
-if [ "${GENERATE}" != 0 ]; then
-  HIDDEN_DIR="${OUT}/last_hidden"
-  # Emptied first: the client waits for forward_<k>.pt, so a file left by an earlier run in this out dir would be
-  # read as this run's hidden row.
-  rm -rf "${HIDDEN_DIR}"
-  mkdir -p "${HIDDEN_DIR}"
-fi
 mkdir -p "${OUT}/ranks" "${OUT}/ttrun-cwd"
 stamp() { echo "[$(date -u +%FT%TZ)] $*"; }
 
@@ -85,7 +73,6 @@ setsid "${PY}" "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" \
     export PREFILL_MIGRATION_TABLE_PATH='${TABLE}'; \
     export PREFILL_MIGRATION_DEVICE_MAP_PATH='${OUT}/device_map.json'; \
     export LOGURU_LEVEL=INFO; \
-    export PREFILL_LAST_HIDDEN_DIR='${HIDDEN_DIR}'; \
     exec '${PY}' -m models.demos.common.prefill.runners.prefill_runner" > "${OUT}/ttrun.log" 2>&1 &
 RUNNER_PID=$!
 cd "${TT_METAL_HOME}"
@@ -115,8 +102,7 @@ set +e
 PYTHONPATH="${TT_METAL_HOME}" PREFILL_H2D_SERVICE_ID="${SERVICE_ID}" PREFILL_MIGRATION_TABLE_PATH="${TABLE}" \
   PREFILL_MIGRATION_DEVICE_MAP_PATH="${OUT}/device_map.json" HF_HUB_OFFLINE=1 \
   "${PY}" "${TT_METAL_HOME}/models/demos/deepseek_v3_d_p/scripts/mistral_large_4_mode_c_prompt.py" \
-  --out "${OUT}/mode_c_kvpe.pt" ${MODE_R:+--mode-r "${MODE_R}"} \
-  ${HIDDEN_DIR:+--generate "${GENERATE}" --hidden-dir "${HIDDEN_DIR}"} 2>&1 | tee "${OUT}/client.log"
+  --out "${OUT}/mode_c_kvpe.pt" 2>&1 | tee "${OUT}/client.log"
 RC=${PIPESTATUS[0]}
 set -e
 stamp "client exit ${RC}; waiting for the runner to drain"

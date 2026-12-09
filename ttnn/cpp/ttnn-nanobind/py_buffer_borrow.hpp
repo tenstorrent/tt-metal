@@ -15,7 +15,6 @@
 #include <nanobind/ndarray.h>
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/data_formats/float8.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/memory/utils/memory_pin.hpp>
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
@@ -26,9 +25,8 @@
 // host_tensor_from_bytes (tensor.cpp) so that the pin, the GIL rule and the data type table live in one place.
 namespace ttnn::tensor::py_buffer {
 
-// The element size of a data type a Python buffer can be borrowed as, or nullopt: block-float and MX formats are
-// sized by the device runtime and cannot be reinterpreted from fixed-width bytes. FP8_E4M3 is one byte per element
-// and ROW_MAJOR only, so its bytes are its storage, every pattern included (subnormals, both NaNs).
+// The element size of a data type a Python buffer can be borrowed as, or nullopt: block-float, fp8 and MX formats
+// are sized by the device runtime and cannot be reinterpreted from fixed-width bytes.
 inline std::optional<size_t> borrowable_element_size(tt::tt_metal::DataType dtype) {
     using tt::tt_metal::DataType;
     switch (dtype) {
@@ -39,7 +37,6 @@ inline std::optional<size_t> borrowable_element_size(tt::tt_metal::DataType dtyp
         case DataType::UINT16: return sizeof(uint16_t);
         case DataType::UINT8: return sizeof(uint8_t);
         case DataType::INT8: return sizeof(int8_t);
-        case DataType::FP8_E4M3: return sizeof(float8_e4m3);
         default: return std::nullopt;
     }
 }
@@ -95,7 +92,6 @@ tt::tt_metal::HostBuffer borrow_py_buffer(
         case DataType::UINT16: return borrow.template operator()<uint16_t>();
         case DataType::UINT8: return borrow.template operator()<uint8_t>();
         case DataType::INT8: return borrow.template operator()<int8_t>();
-        case DataType::FP8_E4M3: return borrow.template operator()<float8_e4m3>();
         default: TT_THROW("Cannot borrow a Python buffer as {}: only fixed-width data types can be borrowed", dtype);
     }
 }

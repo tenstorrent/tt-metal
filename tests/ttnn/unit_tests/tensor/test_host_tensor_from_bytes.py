@@ -123,39 +123,3 @@ def test_host_tensor_from_bytes_float32_round_trips_through_a_device(device):
     torch.testing.assert_close(ttnn.to_torch(tensor), expected, rtol=0, atol=0)
     on_device = tensor.to(device)
     torch.testing.assert_close(ttnn.to_torch(on_device.cpu()), expected, rtol=0, atol=0)
-
-
-def _all_fp8_bytes():
-    """Every fp8_e4m3 byte pattern once, as a [1, 1, 8, 32] uint8 tensor: subnormals (0x01-0x07, 0x81-0x87), both
-    zeros and both NaNs (0x7F, 0xFF) included. from_torch cannot make these from float32 values: its conversion
-    flushes subnormals to zero and writes every NaN as 0x7F."""
-    return torch.arange(256, dtype=torch.int32).to(torch.uint8).reshape(1, 1, 8, 32)
-
-
-def _host_bytes(tensor):
-    """A single-device host tensor's storage bytes, read through DLPack without any value conversion."""
-    return torch.from_dlpack(tensor.host_buffer().get_shard(ttnn.MeshCoordinate(0, 0))).view(torch.uint8).flatten()
-
-
-def test_host_tensor_from_bytes_keeps_every_fp8_e4m3_byte():
-    expected = _all_fp8_bytes()
-    raw = expected.numpy().reshape(-1)
-
-    tensor = ttnn.host_tensor_from_bytes(raw, _spec(expected.shape, dtype=ttnn.fp8_e4m3))
-
-    assert tensor.dtype == ttnn.fp8_e4m3 and tensor.layout == ttnn.ROW_MAJOR_LAYOUT
-    assert list(tensor.shape) == list(expected.shape)
-    assert torch.equal(_host_bytes(tensor), expected.flatten())
-    view = np.from_dlpack(tensor.host_buffer().get_shard(ttnn.MeshCoordinate(0, 0)))
-    assert view.ctypes.data == raw.ctypes.data, "the tensor borrows the buffer rather than copying it"
-
-
-def test_host_tensor_from_bytes_fp8_e4m3_round_trips_through_a_device(device):
-    """All 256 fp8_e4m3 byte patterns reach the device and come back unchanged."""
-    expected = _all_fp8_bytes()
-    tensor = ttnn.host_tensor_from_bytes(expected.numpy().reshape(-1), _spec(expected.shape, dtype=ttnn.fp8_e4m3))
-
-    on_device = tensor.to(device)
-    assert on_device.dtype == ttnn.fp8_e4m3
-
-    assert torch.equal(_host_bytes(on_device.cpu()), expected.flatten())
