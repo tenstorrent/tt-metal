@@ -51,3 +51,39 @@ land `ttp/t1661-flash-balanced-pins-on-the-other-first-l-land` (one commit, head
 - Next: (c) on a new land branch off origin/ltx-rt (design in the section above: _table_key_request, one more forced
   request per pinned rung in _warm_denoise_buckets, one more capture in _capture_denoise), CPU test, device job on a lane
   with a t1661 copy of the driver (warmup on, repeat token allowed), then checks, ponytail, push.
+
+## State at 11:52 EST (run 6329, after the 6th compaction)
+
+Done: landing 1 = 1eb1396080251feec45323cae691683bd68bbffd on ltx-rt (test cell + lean tests). Serving answer settled
+(sulphur note 656c1f82d69b4c04: 10 s first + last served at 768x1344 and 1536x672).
+
+Updates in force: 11:18 (cold-once-warmup, freeze), 11:38 (two pins cells, rule first, per-seed lines, lanes only
+yyz2-d30u08 / yyz2-c21u08 / f201 after its reads), 11:48 (follow-up 17657: three lean cuts in my next landing that
+touches the Flash file; no second note for 1eb139608025; move the serve line at my next landing, backup .bak-1209l).
+
+Finding: trace_denoise is a quad-only preset (P:354, P:581-592). FLASH_BALANCED_RUNGS is keyed ("t2va", 4, 8) only,
+so by default no denoise trace exists where the gate is live; 1633's 20.98 s first 1536x672 call against 15.69 s is
+compile time (table-pin programs at rung 77824 + that canvas's first VAE encode/decode), not a trace release.
+
+Design for cold-once-warmup (B), not yet written when this was saved:
+- P: `_table_key_request(rung, request) -> dict | None` (base: None). `_warm_denoise_buckets`: after
+  `fitted[rung] = request`, if the table request is not None and not `self._buckets[rung].warm_table`:
+  `_run_forced_fit(rung, prompt, table, shrink=True)`. `_capture_denoise`: after the rung's own capture, the same
+  request again when `not self._rung_captured(rung, rows_pins=False)`. `_rung_captured(rung, rows_pins=True)` adds
+  `key[-1] == rows_pins`.
+- F: `FLASH_TABLE_CANVAS = (672, 1536)`; override returns `dict(request, height=672, width=1536)` unless
+  `_balanced_pins_at(rung, latent canvas)`.
+- Second commit: the three lean cuts of follow-up 17657.
+
+Device proof plan (lanes, <= 570 s a job, under `ttp lock <lane>`): t1661 copy of 1633's driver with pipeline warm-up
+on; job A: 1536x672 f+l, 1344x768 f+l, 1536x672 again, text (hashes 342f5af56f2cd30f / 1130b80fcce284ad /
+342f5af56f2cd30f / c126f1c4565da800 from /home/smarton/fasth3/data/t1633/post/PROOF-land2.txt); job B: 768x1344 f+l
+twice at rung 82688 (is the first one slower in denoise?).
+
+Pins cells: rule file first (tp-commit before any clip), arms MINIMAX_H3_AGMM_MODE=balanced against accurate, seeds
+44, 42, 43, both arms in one job on one box, load on each seconds row; 1633's recipe: canvaschain1633.sh,
+proof1633.sh, qual1633.sh (its picture rows run on blx04: under the freeze they need a lane host or yyz2-c31u02).
+1536x672 seed 44 already misses (flicker 0.146 / 0.137, background 1.184) in
+/home/smarton/fasth3/data/t1633/post/QUAL-fl1633c-vs-fl1633co-c1536x672.txt.
+
+Next step: write (B) + its CPU test on the land branch (worktree t1661, at 1eb139608025), then the lean cuts.
