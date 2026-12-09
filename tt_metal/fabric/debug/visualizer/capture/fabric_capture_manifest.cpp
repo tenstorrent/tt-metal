@@ -96,7 +96,7 @@ std::vector<PlannedChip> collect_planned_chips(const manifest::ManifestFacts& fa
             const FabricNodeId node = manifest::get_fabric_node_id(mesh, chip);
             PlannedChip planned_chip{
                 .path = manifest::chip_path(node),
-                .asic_id = chip.local->asic_id.value,
+                .asic_id = chip.local->asic_id,
             };
             for (const manifest::Router& router : chip.local->routers) {
                 planned_chip.routers.push_back(collect_planned_router(node, router));

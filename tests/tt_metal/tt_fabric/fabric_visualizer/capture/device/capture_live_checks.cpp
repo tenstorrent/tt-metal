@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -158,7 +157,7 @@ capture::CaptureRequest make_capture_request(
     return capture::CaptureRequest{
         .manifest_path = fixture_manifest.path,
         .capture_id = capture_id,
-        .round_options = {.num_rounds = num_rounds, .interval = std::chrono::milliseconds(1)},
+        .round_options = {.num_rounds = num_rounds, .interval_ms = 1},
         .capture_git_sha = "0123456789abcdef0123456789abcdef01234567",
     };
 }
@@ -223,7 +222,7 @@ void expect_reads_give_back_their_bytes(
 }
 
 // Whether the plan has a chip with `asic_id`.
-bool is_planned_chip(const capture::CapturePlan& plan, uint64_t asic_id) {
+bool is_planned_chip(const capture::CapturePlan& plan, manifest::HexU64 asic_id) {
     return std::ranges::any_of(plan.chips, [&](const capture::PlannedChip& chip) { return chip.asic_id == asic_id; });
 }
 
@@ -298,7 +297,7 @@ void check_plan(const FixtureManifest& fixture_manifest) {
             EXPECT_EQ(router.eth_chan, entry->eth_chan);
             const manifest::Chip* manifest_chip = manifest::find_chip(fixture_manifest.facts, entry->node);
             ASSERT_TRUE(manifest_chip != nullptr && manifest_chip->local.has_value());
-            EXPECT_EQ(chip.asic_id, unique_chip_ids.at(manifest_chip->local->physical_chip_id));
+            EXPECT_EQ(chip.asic_id.value, unique_chip_ids.at(manifest_chip->local->physical_chip_id));
             EXPECT_EQ(router.stream_register_addresses, collect_stream_register_addresses(*entry->router));
             EXPECT_TRUE(router.multi_sampled_regions.empty());
         }
@@ -334,8 +333,8 @@ void check_end_to_end(const FixtureManifest& fixture_manifest) {
     const capture::LoadedCapture loaded = capture::load_capture(result.paths.record_path);
     const capture::CaptureRecord& record = loaded.get_record();
     EXPECT_EQ(record.manifest.run_id, fixture_manifest.facts.run.run_id);
-    EXPECT_EQ(record.capture_id, "complete");
-    EXPECT_EQ(record.round_options.num_rounds, 2u);
+    EXPECT_EQ(record.capture.capture_id, "complete");
+    EXPECT_EQ(record.capture.rounds.num_rounds, 2u);
     expect_record_round_trips(result.paths.record_path);
 
     size_t num_routers = 0;
@@ -394,7 +393,7 @@ void check_records_what_it_could_not_read(const FixtureManifest& fixture_manifes
         return is_planned_chip(plan, chip.asic_id);
     });
     ASSERT_NE(missing, facts.chips.rend()) << "the reader found no planned chip";
-    const uint64_t missing_asic_id = missing->asic_id;
+    const manifest::HexU64 missing_asic_id = missing->asic_id;
     facts.chips.erase(std::next(missing).base());
     // The first router of the planned chips the reader still finds fails its full L1 read.
     const auto [failing_chip, failing_core] = find_first_planned_router(plan, facts);

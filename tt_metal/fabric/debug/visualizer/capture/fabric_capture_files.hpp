@@ -34,12 +34,6 @@ CaptureFilePaths make_capture_file_paths(
 // captures several ranks at once makes one and gives it to all of them, so their files share a folder.
 std::string make_capture_id();
 
-// The .bin a CaptureBinWriter finished: its size and hash, which the record names it by.
-struct FinishedBin {
-    uint64_t size_bytes = 0;
-    std::string blake3;
-};
-
 // Writes a capture's .bin one router core at a time. A core's bytes go to disk as soon as it's read, and only where
 // they went is kept, so memory holds one core's L1 at most, besides the rounds' few words. The bytes go to a temporary
 // file that finish() moves to the .bin's name, so a .bin under that name is always a complete one. A writer that isn't
@@ -58,7 +52,7 @@ public:
         const RouterTarget& target, const std::vector<CapturedRound>& rounds, const CapturedCore& core);
 
     // Closes the .bin and moves it to its name, failing rather than replacing a file already there.
-    FinishedBin finish();
+    visualizer::FileDigest finish();
 
 private:
     // Appends one read's bytes, when it worked, and returns its record.

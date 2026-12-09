@@ -7,7 +7,6 @@
 
 #include <gtest/gtest.h>
 
-#include <chrono>
 #include <exception>
 #include <string>
 #include <string_view>
@@ -81,28 +80,27 @@ CaptureRecord make_record_with_every_part() {
              .world_size = 2,
              .host_name = "bh-glx-120-c02u14",
              .git_sha = "0123456789abcdef0123456789abcdef01234567"},
-        .capture_id = "20261105T223000Z",
-        .capture_git_sha = "0123456789abcdef0123456789abcdef01234567",
-        .cluster_id = "bh-glx-120-c02u14",
-        .started_at = "2026-11-05T22:30:00Z",
-        .finished_at = "2026-11-05T22:30:09Z",
-        .round_options = {.num_rounds = 2, .interval = std::chrono::milliseconds(500)},
-        .bin_file = "fabric_capture_rank_1_of_2.bin",
-        .bin_size_bytes = 262312,
-        .bin_blake3 = std::string(64, 'b'),
-        .discovery_skipped_cores = {{.asic_id = 0xa, .core = {20, 25}, .reason = "heartbeat stalled"}},
+        .capture =
+            {.capture_id = "20261105T223000Z",
+             .git_sha = "0123456789abcdef0123456789abcdef01234567",
+             .cluster_id = "bh-glx-120-c02u14",
+             .started_at = "2026-11-05T22:30:00Z",
+             .finished_at = "2026-11-05T22:30:09Z",
+             .rounds = {.num_rounds = 2, .interval_ms = 500},
+             .discovery_skipped_cores = {{.asic_id = {0xa}, .core = {20, 25}, .reason = "heartbeat stalled"}}},
+        .bin = {.file = "fabric_capture_rank_1_of_2.bin", .size_bytes = 262312, .blake3 = std::string(64, 'b')},
         .chips =
             {{.path = "M0/C1",
-              .asic_id = 0xa,
+              .asic_id = {0xa},
               .chip = 0,
               .location = ChipLocation::FOUND,
               .routers = {read_router, moved_router, unread_router}},
              {.path = "M0/C2",
-              .asic_id = 0xb,
+              .asic_id = {0xb},
               .location = ChipLocation::MISSING,
               .routers = {make_unlocated_router("M0/C2/E0")}},
              {.path = "M0/C3",
-              .asic_id = 0xc,
+              .asic_id = {0xc},
               .chip = 1,
               .location = ChipLocation::ARCH_MISMATCH,
               .routers = {make_unlocated_router("M0/C3/E0")}}},

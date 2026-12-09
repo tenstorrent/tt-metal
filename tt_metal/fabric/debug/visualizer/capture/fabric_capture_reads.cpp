@@ -177,7 +177,7 @@ std::vector<std::vector<std::vector<CapturedRound>>> collect_rounds(
     }
     for (uint32_t round = 0; round < options.num_rounds; ++round) {
         if (round > 0) {
-            clock.sleep_for(options.interval);
+            clock.sleep_for(std::chrono::milliseconds(options.interval_ms));
         }
         for (size_t chip_index = 0; chip_index < targets.size(); ++chip_index) {
             const ChipTarget& chip = targets[chip_index];

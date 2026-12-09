@@ -110,12 +110,13 @@ RouterRecord CaptureBinWriter::append_router(
     return record;
 }
 
-FinishedBin CaptureBinWriter::finish() {
+visualizer::FileDigest CaptureBinWriter::finish() {
     TT_FATAL(!finished_, "Fabric capture: {} is already finished", bin_path_.string());
     out_.close();
     move_without_replacing(temporary_path_, bin_path_);
     finished_ = true;
-    return FinishedBin{.size_bytes = size_bytes_, .blake3 = hasher_.get_hex()};
+    return visualizer::FileDigest{
+        .file = bin_path_.filename().string(), .size_bytes = size_bytes_, .blake3 = hasher_.get_hex()};
 }
 
 void write_capture_record(const std::filesystem::path& record_path, const CaptureRecord& record) {

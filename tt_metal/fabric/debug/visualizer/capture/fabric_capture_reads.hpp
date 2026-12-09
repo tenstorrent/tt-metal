@@ -88,7 +88,7 @@ CapturedCore read_router_core(
 // How many rounds to take, and how far apart. Zero rounds is the full read alone.
 struct RoundOptions {
     uint32_t num_rounds = 3;
-    std::chrono::milliseconds interval{1000};
+    uint32_t interval_ms = 1000;
 
     bool operator==(const RoundOptions&) const = default;
 };

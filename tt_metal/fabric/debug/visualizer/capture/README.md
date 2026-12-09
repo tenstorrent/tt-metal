@@ -147,10 +147,10 @@ flowchart LR
    `CaptureBinWriter::append_router` writes the router's bytes to the `.bin` straight away, its rounds' and then its full
     read's, and keeps only where they went: a `RouterRecord` with its `RoundRecord`s and `ReadRecord`s, each read with
     its `.bin` offset. So memory holds one core's L1 at a time, and the rounds' few words, never a rank's L1.
-6. **Write the files.** `CaptureBinWriter::finish` moves the finished `.bin` into place. Then `write_capture_record`
-
-   writes the `CaptureRecord`: the `ManifestIdentity`, the capture's id, commit and times, the `.bin`'s size and hash,
-    and each chip (`ChipRecord`) with each router's `RouterRecord`.
+6. **Write the files.** `CaptureBinWriter::finish` moves the finished `.bin` into place and gives its `FileDigest`: its
+   name, size and hash. Then `write_capture_record` writes the `CaptureRecord`: the `ManifestIdentity`, the
+   `CaptureMetadata` (the capture's id, commit, times, rounds and the cores discovery skipped), the `.bin`'s
+   `FileDigest`, and each chip (`ChipRecord`) with each router's `RouterRecord`.
 
 `capture_rank` is steps 1 and 3 to 6, given a reader and its facts, and returns a `CaptureResult`: the files'
 paths and a `CaptureOutcome`, which the tool turns into its exit status. `fabric_capture_main.cpp` does step 2 and
@@ -212,9 +212,8 @@ The record is JSON, with chips keyed by path and routers by key, as in the manif
                 "mpi_rank": 0, "world_size": 4, "host_name": "…", "git_sha": "…" },
   "capture": { "capture_id": "20261105T223000Z", "git_sha": "…", "cluster_id": "…",
                "started_at": "2026-11-05T22:30:00Z", "finished_at": "2026-11-05T22:30:09Z",
-               "rounds": { "num_rounds": 3, "interval_ms": 1000 } },
+               "rounds": { "num_rounds": 3, "interval_ms": 1000 }, "discovery_skipped_cores": [] },
   "bin": { "file": "fabric_capture_rank_1_of_4.bin", "size_bytes": 201326592, "blake3": "…" },
-  "discovery_skipped_cores": [],
   "chips": {
     "M0/C7": {
       "asic_id": "0x…", "reader_chip_id": 3, "location": "found",
