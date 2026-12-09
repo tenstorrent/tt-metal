@@ -101,7 +101,6 @@ def describe_rank_failure(launcher_stderr: str, rc: int) -> Tuple[str, str]:
     if DAEMON_LOST_BANNER in t:
         h = re.search(r"Remote daemon: \S+ on node (\S+)", t)
         where = h.group(1) if h else "a remote host"
-        # Only a host-prefixed diagnostic naming the PRRTE daemon identifies a remote startup failure.
         daemon = re.compile(rf"^{re.escape(where)}:\s+(?:bash:\s+)?(?:\S*/)?prted:\s+")
         start_error = next(
             (
@@ -111,6 +110,12 @@ def describe_rank_failure(launcher_stderr: str, rc: int) -> Tuple[str, str]:
             ),
             None,
         )
+        if h and not start_error and rc == 127:
+            # SSH can forward the loader error without a host prefix, immediately before PRRTE's banner.
+            before_banner = launcher_stderr.partition(DAEMON_LOST_BANNER)[0].rstrip("\r\n- \t")
+            last_line = before_banner.rsplit("\n", 1)[-1]
+            if last_line.startswith("prted: error while loading shared libraries:"):
+                start_error = last_line
         if start_error:
             return (
                 f"host {where} cannot take part: its MPI daemon could not start ({start_error!r}). No rank ran. "
