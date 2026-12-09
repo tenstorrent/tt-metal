@@ -101,6 +101,34 @@ jobs:
             added="$(jq -r --arg r "$ref" \
                        'map(select(.ref == $r and .activity_type == "branch_creation")) | .[0].timestamp // ""' "$events")"
             if [ -z "$added" ] || [ "$last_type" = branch_deletion ] || [ "$last_sha" != "$sha" ]; then
+              # Re-read before deleting: a /ci-test update between the ref list and the activity read, or an
+              # activity feed that lags the move, would otherwise make a good branch look unrecognized.
+              if ! now_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${branch}" --jq .object.sha 2>"$err")"; then
+                if grep -q "HTTP 404" "$err"; then
+                  echo "${branch} was deleted during the sweep"
+                else
+                  cat "$err" >&2
+                  echo "::error::Could not re-read ${branch}; left in place"
+                  status=1
+                fi
+                continue
+              fi
+              if [ "$now_sha" != "$sha" ]; then
+                echo "${branch} moved during the sweep; the next sweep checks it"
+                continue
+              fi
+              ref_q="$(jq -rn --arg r "$ref" '$r | @uri')"
+              if ! now_last="$(gh api "repos/${GITHUB_REPOSITORY}/activity?ref=${ref_q}&actor=${login_q}&per_page=1" \
+                                 --jq '.[0] // {} | "\(.activity_type // "none") \(.after // "none")"' 2>"$err")"; then
+                cat "$err" >&2
+                echo "::error::Could not re-read the activity for ${branch}; left in place"
+                status=1
+                continue
+              fi
+              if [ -n "$added" ] && [ "${now_last#* }" = "$sha" ]; then
+                echo "${branch}: the activity caught up; the next sweep checks its age"
+                continue
+              fi
               bash "$teardown" "$branch" "$pr" "it was not set up by /ci-test" || status=1
             elif jq -en --arg t "$added" '($t | fromdateiso8601) <= now - 7 * 86400' >/dev/null; then
               bash "$teardown" "$branch" "$pr" "it expired 7 days after it was added" || status=1
