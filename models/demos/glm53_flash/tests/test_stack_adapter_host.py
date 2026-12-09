@@ -33,6 +33,7 @@ import json
 import os
 import subprocess
 import sys
+import textwrap
 import threading
 import types
 from dataclasses import dataclass, field
@@ -2387,12 +2388,15 @@ def test_vllm_multimodal_api_takes_the_031_module_then_the_030_one(monkeypatch):
 STOP = VOCAB - 1  # the mock tokenizer's stop token (a failed image request ends on it)
 
 
-def _mm_adapter(encoder=None, backend=None):
-    """the multimodal class over the CPU mock (plain declaration: no vLLM here), warmed, with a recording encoder"""
+def _mm_adapter(encoder=None, backend=None, warm_encoder=None):
+    """the multimodal class over the CPU mock (plain declaration: no vLLM here), warmed, with a recording encoder
+    (``warm_encoder``: the encoder the warm-up runs with, the class default None otherwise)"""
     cls = declare_multimodal_class(None)
     backend = backend or _MockStackBackend(B)
     gen = Glm53Generator(backend, tokenizer=SimpleNamespace(stop_token_ids=(STOP,)), max_batch=B, max_seq_len=SEQ)
     ad = cls(gen, B, SEQ)
+    if warm_encoder is not None:
+        ad.mm_encoder = warm_encoder
     kv = ad.allocate_kv_cache((NUM_BLOCKS, 1, BLOCK_SIZE, LATENT_DIM), torch.bfloat16, 45)
     ad.warmup_model_prefill(kv_cache=kv, enable_trace=True)
     ad.warmup_model_decode(kv_cache=kv, enable_trace=True, max_batch_size=B)
@@ -2651,7 +2655,11 @@ def test_failed_image_request_does_not_stop_the_batch_or_the_engine():
 def test_identical_images_encode_once_across_requests(monkeypatch):
     """The feature cache is keyed by content (``mm_content_key``: the processed pixels + grid): 16 requests showing the
     same image under 16 identifiers (vLLM's per-request uuids without its processor cache) encode it ONCE; a request's
-    later chunk finds the item by its identifier alone (an alias of the key: no re-hash); other pixels encode anew."""
+    later chunk finds the item by its identifier alone (an alias of the key: no re-hash); other pixels encode anew.
+    The new images of all rows of one prefill call go to the encoder in ONE call (``_mm_prefetch``: the device tower
+    runs one image per chip in a replay), hashed once each and counted as the per-row pass counts them; an encoder that
+    refuses the batch leaves each row to encode its own, and an image the encoder cannot take fails only its own
+    request."""
     ad, backend, gen, kv, encoded = _mm_adapter()
     hashed = []
     real = gvs.mm_content_key
@@ -2682,6 +2690,59 @@ def test_identical_images_encode_once_across_requests(monkeypatch):
                        start_pos=[0], empty_slots=[1], sampling_params=_greedy(1),
                        **_items(lo, n_img, ident="req17-mm-0", fill=0.25))  # fmt: skip
     assert encoded == [[32], [32]] and ad.mm_stats["items_encoded"] == 2 and len(ad._feat_cache) == 2
+    # two requests with two new images in ONE prefill call: one encoder call for both, each row stages its own
+    a_img, b_img = _mm_prompt(120, 20, 52, 3), _mm_prompt(120, 20, 52, 5)
+
+    def two(fa: float, fb: float, ia: str, ib: str) -> dict:
+        x, y = _items(20, 32, ident=ia, fill=fa), _items(20, 32, ident=ib, fill=fb)
+        return {k: x[k] + y[k] for k in x}
+
+    hits, h0 = ad.mm_stats["cache_hits"], len(hashed)
+    ids, _ = ad.prefill_forward(_history([a_img, b_img]), page_table=_table([_blocks(2, 120), _blocks(3, 120)], 2),
+                                kv_cache=kv, prompt_lens=[120, 120], start_pos=[0, 0], empty_slots=[2, 3],
+                                sampling_params=_greedy(2), **two(0.75, 0.125, "x0", "x1"))  # fmt: skip
+    assert encoded[2:] == [[32, 32]] and ad.mm_stats["batched_calls"] == 1 and ad.mm_stats["items_encoded"] == 4
+    assert len(hashed) == h0 + 2 and ad._batch == {} and ad._call_keys == {}  # (the rows reuse the call's keys)
+    assert ad.mm_stats["cache_hits"] == hits and len(ad._feat_cache) == 4
+    assert [int(t) for t in ids[:, 0]] == [(a_img[-1] + 1) % VOCAB, (b_img[-1] + 1) % VOCAB]
+    assert kv.state[ad._alias[2]] == _ledger(a_img, 20, 52) and kv.state[ad._alias[3]] == _ledger(b_img, 20, 52)
+    for slot in (2, 3):
+        ad.release_request(slot)
+    # an encoder that refuses a batch: each row encodes its own item (the batch is only a speed-up)
+    sizes = []
+
+    def single_only(items):
+        sizes.append(len(items))
+        if len(items) > 1:
+            raise RuntimeError("one item per call")
+        return [_img_rows(torch.arange(it.offset, it.offset + it.n_tokens)) for it in items]
+
+    ad.mm_encoder = single_only
+    ids, _ = ad.prefill_forward(_history([a_img, b_img]), page_table=_table([_blocks(2, 120), _blocks(3, 120)], 2),
+                                kv_cache=kv, prompt_lens=[120, 120], start_pos=[0, 0], empty_slots=[2, 3],
+                                sampling_params=_greedy(2), **two(0.375, 0.625, "y0", "y1"))  # fmt: skip
+    assert sizes == [2, 1, 1] and ad.mm_stats["batched_calls"] == 1 and ad.mm_stats["items_encoded"] == 6
+    assert ad.mm_stats["failed"] == 0 and ad.mm_stats["cache_hits"] == hits and len(hashed) == h0 + 4
+    assert kv.state[ad._alias[2]] == _ledger(a_img, 20, 52) and kv.state[ad._alias[3]] == _ledger(b_img, 20, 52)
+    for slot in (2, 3):
+        ad.release_request(slot)
+    # an image the encoder cannot take, batched with a good one: the batch is refused, the good row is served alone and
+    # only the bad row's request fails (its head on the stop token)
+    sizes.clear()
+
+    def flaky(items):
+        sizes.append(len(items))
+        if any(float(it.pixel_values[0, 0]) == 0.875 for it in items):
+            raise RuntimeError("bad image")
+        return [_img_rows(torch.arange(it.offset, it.offset + it.n_tokens)) for it in items]
+
+    ad.mm_encoder = flaky
+    ids, _ = ad.prefill_forward(_history([a_img, b_img]), page_table=_table([_blocks(2, 120), _blocks(3, 120)], 2),
+                                kv_cache=kv, prompt_lens=[120, 120], start_pos=[0, 0], empty_slots=[2, 3],
+                                sampling_params=_greedy(2), **two(0.875, 0.0625, "z0", "z1"))  # fmt: skip
+    assert sizes == [2, 1, 1] and int(ids[0, 0]) == STOP and int(ids[1, 0]) == (b_img[-1] + 1) % VOCAB
+    assert ad.mm_stats["failed"] == 1 and ad._mm_failed == {ad._alias[2]} and len(hashed) == h0 + 6
+    assert kv.state[ad._alias[3]] == _ledger(b_img, 20, 52)
 
 
 def test_feature_cache_is_bounded_in_bytes(monkeypatch):
@@ -2704,10 +2765,19 @@ def test_feature_cache_is_bounded_in_bytes(monkeypatch):
     assert len(encoded) == 4 and list(ad._feat_cache) == [gvs.mm_content_key(x) for x in (c, b)]
     assert ad.mm_stats["evicted"] == 2 and ad._feat_bytes == 2 * item_bytes
     monkeypatch.setenv(gvs.MM_CACHE_ENV, "0")
-    tiny, *_, tiny_encoded = _mm_adapter()
+    tiny, _, _, tkv, tiny_encoded = _mm_adapter()
     for _ in range(2):
         tiny._mm_features(a, None)
     assert len(tiny_encoded) == 1 and len(tiny._feat_cache) == 1 and tiny.mm_stats["content_hits"] == 1
+    # two new images in one prefill call under the 0 MB bound: ONE encoder call, and each row's features reach the
+    # cache when that row asks for them (all put first, the second would evict the first before its row ran)
+    pa, pb = _mm_prompt(120, 20, 52, 3), _mm_prompt(120, 20, 52, 5)
+    xa, xb = _items(20, 32, ident="ta", fill=0.75), _items(20, 32, ident="tb", fill=0.125)
+    tiny.prefill_forward(_history([pa, pb]), page_table=_table([_blocks(0, 120), _blocks(1, 120)], 2), kv_cache=tkv,
+                         prompt_lens=[120, 120], start_pos=[0, 0], empty_slots=[0, 1], sampling_params=_greedy(2),
+                         **{k: xa[k] + xb[k] for k in xa})  # fmt: skip
+    assert tiny_encoded[1:] == [[32, 32]] and tiny.mm_stats["items_encoded"] == 3 and len(tiny._feat_cache) == 1
+    assert tkv.state[tiny._alias[0]] == _ledger(pa, 20, 52) and tkv.state[tiny._alias[1]] == _ledger(pb, 20, 52)
     monkeypatch.setenv(gvs.MM_CACHE_ENV, "-1")
     with expect_error(ValueError, "must be >= 0 MB"):
         _mm_adapter()
@@ -3255,10 +3325,16 @@ def test_device_tower_l1_plan_fits_beside_the_stack():
         MP.tower_mm_plan(12, 10, 9, 128, 640, in0=4096, in1=2048, out=4096, bias=0, budget=budget)
 
 
-def test_mm_encoder_selection():
+def test_mm_encoder_selection(monkeypatch):
     """GLM53_STACK_MM_ENCODER: device (the default with a backend) registers the tower's build + warm-up as the
     backend's pre-capture hook and refuses a call before it ran; hf_cpu is the default without one; none disables
-    image input; another value is refused. The device encoder's tower kwargs follow the GLM53_STACK_MM_TOWER_* knobs."""
+    image input; another value is refused. The device encoder's tower kwargs follow the GLM53_STACK_MM_TOWER_* knobs
+    (TRACE: its replays, on by default). The multimodal class captures the device encoder's traces after every traced
+    warm-up call (never after an untraced one) and releases them at teardown. The encoder (a child with a stub ttnn):
+    a call replays only while the mesh holds no more memory per bank and no smaller largest free block than after the
+    capture, else eager; the capture runs again only when the memory changed, is skipped without trace room, and a
+    failed one is released (eager) -- except one left open, which is raised; TowerTraces.capture ends and releases a
+    capture whose forward or end fails."""
     backend = SimpleNamespace(mesh=object(), pre_capture_hooks=[])
     enc = gvs.make_mm_encoder(Path("/nonexistent"), env={}, backend=backend)
     assert isinstance(enc, gvs.DeviceVisionEncoder) and backend.pre_capture_hooks == [enc.attach]
@@ -3276,6 +3352,23 @@ def test_mm_encoder_selection():
         gvs.make_mm_encoder(Path("/nonexistent"), env={"GLM53_STACK_MM_ENCODER": "device"})
     with expect_error(ValueError, "device \\| hf_cpu \\| none"):
         gvs.make_mm_encoder(Path("/nonexistent"), env={"GLM53_STACK_MM_ENCODER": "gpu"}, backend=backend)
+    no_trace = gvs.make_mm_encoder(Path("/nonexistent"), env={"GLM53_STACK_MM_TOWER_TRACE": "0"}, backend=backend)
+    assert enc.trace and not no_trace.trace and enc.mem0 is None
+    calls = []
+    monkeypatch.setattr(gvs.DeviceVisionEncoder, "capture", lambda self: calls.append(("capture", self)))
+    monkeypatch.setattr(gvs.DeviceVisionEncoder, "release_traces", lambda self: calls.append(("release", self)))
+    dev = object.__new__(gvs.DeviceVisionEncoder)
+    ad, _, _, kv, _ = _mm_adapter(warm_encoder=dev)  # (its warm-up: prefill then decode, both traced)
+    assert calls == [("capture", dev)] * 2
+    ad.mm_encoder = dev
+    ad.warmup_model_prefill(kv_cache=kv, enable_trace=False)
+    ad.warmup_model_decode(kv_cache=kv, enable_trace=False, max_batch_size=B)
+    assert len(calls) == 2
+    ad.warmup_model_decode(kv_cache=kv, enable_trace=True, max_batch_size=B)
+    ad.release_persistent_capture()
+    assert calls[2:] == [("capture", dev), ("release", dev)]
+    monkeypatch.undo()
+    _stub_child_fn(_vision_encoder_child, "VISION_ENCODER_OK")
     assert "ttnn" not in sys.modules
 
 
@@ -5167,50 +5260,53 @@ def test_served_spec_with_the_prefix_cache(monkeypatch):
     assert sc.get("aborts") == 1 and "ttnn" not in sys.modules
 
 
-_MM_BACKEND_CHILD = r"""
-import os
-import sys
-from types import SimpleNamespace
-from unittest import mock
+def _mm_backend_child():
+    """(runs in a child with a stub ttnn: ``_stub_child_fn``; imports what it uses) StackBackend.mtp_armed_ids per
+    fill mode, and the continuation grid prepare_prefill sets (the pooled-key page with sparse_dsa)"""
+    import os
+    import sys
+    from types import SimpleNamespace
+    from unittest import mock
 
-import torch
+    import torch
 
-sys.modules["ttnn"] = mock.MagicMock()  # stack_model / prefill_tp import ttnn at module level: nothing below calls it
-from models.autoports.zai_org_glm_5_3_flash.tt import prefill_tp as PT
-from models.autoports.zai_org_glm_5_3_flash.tt import stack_model as SM
+    sys.modules["ttnn"] = mock.MagicMock()  # stack_model / prefill_tp import ttnn at module level; unused below
+    from models.autoports.zai_org_glm_5_3_flash.tt import prefill_tp as PT
+    from models.autoports.zai_org_glm_5_3_flash.tt import stack_model as SM
 
-# StackBackend.mtp_armed_ids: the armed fill's own (mutable) ids per mode
-be = object.__new__(SM.StackBackend)
-t0, t4, t2 = torch.arange(5), torch.arange(6), torch.arange(7)
-be.tpp, be._mtp_pf = SimpleNamespace(mtp_req=dict(slots={0: dict(slot=0, ids=t0, rows=0),
-                                                         4: dict(slot=4, ids=t4, rows=0)})), None
-assert be.mtp_armed_ids(0) is t0 and be.mtp_armed_ids(4) is t4 and be.mtp_armed_ids(2) is None  # GLM53_SPEC_MULTI
-be.mtp_armed_ids(4)[1] = 99
-assert int(be.tpp.mtp_req["slots"][4]["ids"][1]) == 99  # (a write through the returned tensor reaches the fill)
-be.tpp.mtp_req = dict(slot=0, ids=t0, rows=0)  # one armed request (trace mode)
-assert be.mtp_armed_ids(0) is t0 and be.mtp_armed_ids(1) is None
-be.tpp.mtp_req, be._mtp_pf = None, dict(slot=2, ids=t2, rows=0)  # GLM53_SPEC_MTP_PREFILL=launch (M0)
-assert be.mtp_armed_ids(2) is t2 and be.mtp_armed_ids(0) is None
-del be.tpp
-be._mtp_pf = None
-assert be.mtp_armed_ids(0) is None  # (no TP prefill, nothing armed)
-
-# StackBackend.prepare_prefill's continuation grid: the TP prefill's start alignment (its SDPA q tile), and the
-# pooled-key page (128) with sparse_dsa layers -- a 64-aligned start would fail TPPrefill.write_inputs
-assert PT.KPOOL * PT.POOL_PAGE == 128
-os.environ["GLM53_STACK_PREFILL"] = "tp"
-for dsa, q, want in ((True, 64, 128), (False, 64, 64), (True, 256, 256)):
-    fake = mock.MagicMock(start_align=q, sio=None, layers=[])
-    fake.has_dsa.return_value = dsa
+    # StackBackend.mtp_armed_ids: the armed fill's own (mutable) ids per mode
     be = object.__new__(SM.StackBackend)
-    be.tpp, be.counters = None, {}  # (kda_checkpoint_in_replay: a property on the env knob, off here)
-    be._prep_dram = lambda stage: None
-    be._compile_groups = lambda: None
-    with mock.patch.object(PT, "TPPrefill", lambda backend, kv, buckets: fake):
-        be.prepare_prefill(SimpleNamespace())
-    assert be.continuation_align == want, (dsa, q, be.continuation_align)
-print("MM_BACKEND_OK")
-"""
+    t0, t4, t2 = torch.arange(5), torch.arange(6), torch.arange(7)
+    be.tpp, be._mtp_pf = (
+        SimpleNamespace(mtp_req=dict(slots={0: dict(slot=0, ids=t0, rows=0), 4: dict(slot=4, ids=t4, rows=0)})),
+        None,
+    )
+    assert be.mtp_armed_ids(0) is t0 and be.mtp_armed_ids(4) is t4 and be.mtp_armed_ids(2) is None  # GLM53_SPEC_MULTI
+    be.mtp_armed_ids(4)[1] = 99
+    assert int(be.tpp.mtp_req["slots"][4]["ids"][1]) == 99  # (a write through the returned tensor reaches the fill)
+    be.tpp.mtp_req = dict(slot=0, ids=t0, rows=0)  # one armed request (trace mode)
+    assert be.mtp_armed_ids(0) is t0 and be.mtp_armed_ids(1) is None
+    be.tpp.mtp_req, be._mtp_pf = None, dict(slot=2, ids=t2, rows=0)  # GLM53_SPEC_MTP_PREFILL=launch (M0)
+    assert be.mtp_armed_ids(2) is t2 and be.mtp_armed_ids(0) is None
+    del be.tpp
+    be._mtp_pf = None
+    assert be.mtp_armed_ids(0) is None  # (no TP prefill, nothing armed)
+
+    # StackBackend.prepare_prefill's continuation grid: the TP prefill's start alignment (its SDPA q tile), and the
+    # pooled-key page (128) with sparse_dsa layers -- a 64-aligned start would fail TPPrefill.write_inputs
+    assert PT.KPOOL * PT.POOL_PAGE == 128
+    os.environ["GLM53_STACK_PREFILL"] = "tp"
+    for dsa, q, want in ((True, 64, 128), (False, 64, 64), (True, 256, 256)):
+        fake = mock.MagicMock(start_align=q, sio=None, layers=[])
+        fake.has_dsa.return_value = dsa
+        be = object.__new__(SM.StackBackend)
+        be.tpp, be.counters = None, {}  # (kda_checkpoint_in_replay: a property on the env knob, off here)
+        be._prep_dram = lambda stage: None
+        be._compile_groups = lambda: None
+        with mock.patch.object(PT, "TPPrefill", lambda backend, kv, buckets: fake):
+            be.prepare_prefill(SimpleNamespace())
+        assert be.continuation_align == want, (dsa, q, be.continuation_align)
+    print("MM_BACKEND_OK")
 
 
 def test_served_spec_image_requests_speculate():
@@ -5289,7 +5385,7 @@ def test_served_spec_image_requests_speculate():
     ad.release_request(0)
     # the real backend's side (a child with a stub ttnn): StackBackend.mtp_armed_ids per fill mode, and the continuation
     # grid prepare_prefill sets (the pooled-key page with sparse_dsa)
-    _stub_child(_MM_BACKEND_CHILD, "MM_BACKEND_OK")
+    _stub_child_fn(_mm_backend_child, "MM_BACKEND_OK")
     assert "ttnn" not in sys.modules
     assert "ttnn" not in sys.modules and "vllm" not in sys.modules
 
@@ -6020,6 +6116,146 @@ def _stub_child(code: str, ok: str):
                        timeout=300)  # fmt: skip
     assert r.returncode == 0 and ok in r.stdout, (r.returncode, r.stdout[-2000:], r.stderr[-4000:])
     return r
+
+
+def _vision_encoder_child():
+    """(runs in a child with a stub ttnn: ``_stub_child_fn``) DeviceVisionEncoder's replay guard, its capture rules and
+    fallbacks, and TowerTraces' capture error path"""
+    import importlib.abc
+    import importlib.machinery
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import torch
+
+    from models.demos.glm53_flash.tt import generator_vllm_stack as gvs  # (ttnn-free, as in the parent)
+
+    class StubTtnn(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+        """ttnn and every ttnn.* module as a mock package (multimodal's imports reach several)"""
+
+        def find_spec(self, name, path, target=None):
+            if name == "ttnn" or name.startswith("ttnn."):
+                return importlib.machinery.ModuleSpec(name, self, is_package=True)
+
+        def create_module(self, spec):
+            m = mock.MagicMock()
+            m.__path__, m.__spec__, m.__name__ = [], spec, spec.name
+            return m
+
+        def exec_module(self, module):
+            pass
+
+    sys.meta_path.insert(0, StubTtnn())
+    import ttnn as tt
+    from models.demos.glm53_flash.tt import multimodal as mm
+
+    room = SimpleNamespace(
+        total_bytes_allocated_per_bank=0, largest_contiguous_bytes_free_per_bank=1 << 40, num_banks=1
+    )
+    tt.get_memory_view.return_value = room
+    mesh = mock.MagicMock()
+    mesh.num_program_cache_entries.return_value = 0
+    backend = SimpleNamespace(mesh=mesh, pre_capture_hooks=[])
+    enc = gvs.DeviceVisionEncoder(backend, Path("/nonexistent"), env={"GLM53_STACK_MM_TOWER_FENCE": "0"})
+    traces = SimpleNamespace(captured=False, rows=[1056, 2080], n_dev=32, last_ms=(1.0, 2.0, 50.0, 1.0))
+    log = []
+    traces.release = lambda: log.append("release")
+
+    def capture_traces():
+        log.append("capture")
+        traces.captured = True
+        return 0.1
+
+    def encode(items, traced=True):
+        log.append(("encode", traced))
+        return [torch.zeros(2, 4) for _ in items]
+
+    enc.runtime = SimpleNamespace(traces=traces, encode=encode, capture_traces=capture_traces)
+    mem = [(100, 10, 500, 50)]  # (DRAM, L1) bytes allocated per bank, (DRAM, L1) largest free block
+    enc._mem = lambda: mem[0]
+    item = SimpleNamespace(kind="image")
+    enc([item])  # before any capture: eager
+    enc.capture()  # once after the backend's captures; again only when the memory changed since
+    enc.capture()
+    mem[0] = (120, 10, 500, 50)
+    enc.capture()
+    assert log == [("encode", False), "capture", "capture"] and enc.mem0 == (120, 10, 500, 50), log
+    # the guard: no more bytes allocated and no smaller largest free block than right after the capture
+    enc.mem0, log[:] = (100, 10, 500, 50), []
+    for now, ok in (((100, 10, 500, 50), True), ((90, 10, 600, 60), True), ((101, 10, 500, 50), False),
+                    ((100, 11, 500, 50), False), ((100, 10, 499, 50), False), ((100, 10, 500, 49), False)):  # fmt: skip
+        mem[0] = now
+        enc([item])
+    assert log == [("encode", ok) for ok in (True, True, False, False, False, False)], log
+    assert enc.unsafe_calls == 4 and enc.replay_calls == 2 and enc.eager_calls == 5
+    assert enc.last_run_ms is None  # (the last call ran eager: no replay timing)
+    mem[0] = (100, 10, 500, 50)
+    enc([item])
+    assert enc.last_run_ms == (1.0, 2.0, 50.0, 1.0)
+    # no trace room: no capture (eager); a capture that fails: released, eager; one left open: raised
+    tt.get_memory_view.return_value = SimpleNamespace(total_bytes_allocated_per_bank=0, num_banks=1,
+                                                      largest_contiguous_bytes_free_per_bank=8 << 20)  # fmt: skip
+    traces.captured, log[:] = False, []
+    mem[0] = (130, 10, 500, 50)
+    enc.capture()
+    assert log == [] and not traces.captured
+    tt.get_memory_view.return_value = room
+
+    def fails():
+        raise RuntimeError("no DRAM room")
+
+    enc.runtime.capture_traces = fails
+    enc.capture()
+    assert log == ["release"] and enc.mem0 is None
+
+    def left_open():
+        raise mm.TowerCaptureLeftOpen("the 1056-row tower trace capture could not be ended")
+
+    enc.runtime.capture_traces = left_open
+    try:
+        enc.capture()
+        raise AssertionError("TowerCaptureLeftOpen was swallowed")
+    except mm.TowerCaptureLeftOpen:
+        pass
+    # TowerTraces.capture: a forward error ends and releases the open capture, then raises it
+    tr = object.__new__(mm.TowerTraces)
+    tr.device, tr.rows, tr.inputs, tr.out, tr.tid = mesh, [1056], {}, {}, {}
+    tr._alloc = lambda S: {}
+    tr._forward = mock.MagicMock(side_effect=RuntimeError("op failed"))
+    tt.begin_trace_capture.return_value = 7
+    try:
+        tr.capture()
+        raise AssertionError("the forward's error was swallowed")
+    except RuntimeError as e:
+        assert "op failed" in str(e)
+    tt.end_trace_capture.assert_called_with(mesh, 7, cq_id=0)
+    tt.release_trace.assert_called_with(mesh, 7)
+    assert tr.tid == {} and not tr.captured
+    # an end that fails but whose trace is released: raised as is (the encoder falls back); not released: left open
+    tr._forward = lambda dev, S: mock.MagicMock()
+    tt.end_trace_capture.side_effect = RuntimeError("trace region full")
+    try:
+        tr.capture()
+        raise AssertionError("the end's error was swallowed")
+    except mm.TowerCaptureLeftOpen:
+        raise AssertionError("a released capture reported as left open")
+    except RuntimeError as e:
+        assert "trace region full" in str(e)
+    tt.release_trace.side_effect = RuntimeError("busy")
+    try:
+        tr.capture()
+        raise AssertionError("the end's error was swallowed")
+    except mm.TowerCaptureLeftOpen:
+        pass
+    print("VISION_ENCODER_OK")
+
+
+def _stub_child_fn(fn, ok: str):
+    """``_stub_child`` of a module-level function's source (checked code, not a string): the child runs its body, which
+    imports what it uses"""
+    return _stub_child(textwrap.dedent(inspect.getsource(fn)) + f"\n{fn.__name__}()\n", ok)
 
 
 def test_f27_prefill_planning_never_starts_a_piece_past_resume_max():

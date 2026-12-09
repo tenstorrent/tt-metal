@@ -2227,9 +2227,10 @@ class GLM53StackForCausalLM:
                     if isinstance(v, (list, tuple)) and len(v) == B
                 },
             )
-        full = torch.zeros(B, 1, int(out.shape[-1]) if out is not None else int(self.vocab_size))
-        if out is not None:
-            full[keep] = out
+        if out is None:
+            return torch.zeros(B, 1, int(self.vocab_size))
+        full = torch.zeros(B, 1, int(out.shape[-1]), dtype=out.dtype, device=out.device)
+        full[keep] = out
         return full
 
     def _hit_rows(self, tokens, start_pos, empty_slots, kv_cache, kwargs=None) -> dict:
@@ -2489,12 +2490,13 @@ class GLM53StackForCausalLM:
             for i in keep:
                 self._unwritten.difference_update(_full_blocks(rows[i], gen_starts[i], ends[i]))
         if drop:  # (the dropped rows' heads: zeros here, the stop token below)
+            dev = None if out is None else out.device
             if params is not None:
-                full = torch.zeros(B, 1, dtype=torch.int32)
+                full = torch.zeros(B, 1, dtype=torch.int32, device=dev)
                 if out is not None:
                     full[keep] = out.reshape(len(keep), 1).to(torch.int32)
             else:
-                full = torch.zeros(B, 1, int(out.shape[-1]) if out is not None else int(self.vocab_size))
+                full = torch.zeros(B, 1, int(out.shape[-1]) if out is not None else int(self.vocab_size), device=dev)
                 if out is not None:
                     full[keep] = out.reshape(len(keep), 1, -1).float()
             out = full
@@ -3612,6 +3614,9 @@ class HostVisionEncoder:
         return out
 
 
+TOWER_TRACE_MIB_PER_BUCKET = 10  # a tower trace's command buffer per chip (7.4 MiB per bucket measured on the 8x4)
+
+
 class DeviceVisionEncoder:
     """The image encoder on the stack's own mesh (GLM53_STACK_MM_ENCODER=device): ``multimodal.VisionRuntime`` -- the
     resident ``tt/vision.py`` tower, weights replicated on every chip (~1.1 GB each) -- with the L1-bounded programs the
@@ -3619,13 +3624,27 @@ class DeviceVisionEncoder:
     per-core matmul CBs, default 512; GLM53_STACK_MM_TOWER_SDPA "q,k", default "32,1024"). Construction registers
     ``attach`` as a pre-capture hook of the backend (``StackBackend.pre_capture_hooks``): the tower is built and every
     patch bucket's programs (1024 .. GLM53_STACK_MM_TOWER_PATCHES, default 4096, in steps of 1024) are compiled and run
-    once right before the first trace capture, after every other allocation, so no tower buffer or program sits in a
-    trace's transients and the text programs and buffers are the text build's. A call (after the captures) settles the
-    device, then runs the tower with a host sync before every op launch (GLM53_STACK_MM_TOWER_FENCE=1: a trace replay can
-    leave the dispatcher's expected worker count short of the device's, so eager programs right after replays could
-    otherwise overlap; ``TPPrefill.quiesce``) and with program-cache misses forbidden (GLM53_STACK_MM_TOWER_SEAL=1: a
+    once right before the first trace capture, after every other allocation, so neither the tower's weights nor its
+    programs sit in a trace's transients and the text programs and buffers are the text build's. A call (after the
+    captures) settles the device, then runs the tower with a host sync before every op launch
+    (GLM53_STACK_MM_TOWER_FENCE=1: a trace replay can leave the dispatcher's expected worker count short of the
+    device's, so eager programs right after replays could otherwise overlap; ``TPPrefill.quiesce``) and with program-cache misses forbidden (GLM53_STACK_MM_TOWER_SEAL=1: a
     tower program first built after the captures would put its binaries under live traces -- the call fails naming the
-    op instead) -> per item ``[n_tokens, 4096]`` bf16 rows (chip 0's; HF's cast)."""
+    op instead) -> per item ``[n_tokens, 4096]`` bf16 rows (chip 0's; HF's cast).
+    GLM53_STACK_MM_TOWER_TRACE=1 (default): the tower runs as trace replays instead (``multimodal.TowerTraces``: one
+    per patch bucket, one image window per chip, the same features; no host sync between ops). The hook also compiles
+    their programs; ``capture`` (the adapter calls it after the warm-up's captures) captures them after the backend's
+    captures, so their transients lie in memory no buffer held then uses. The traces' own inputs and outputs are
+    allocated then too and may lie in a text trace's transients: a call writes every input right before its replay
+    and reads the output right after it (``TowerTraces.run``). What keeps a replay from writing over a live buffer is
+    the stack's rule that nothing allocated after the captures outlives a call. ``_mem`` only checks it coarsely: a
+    call replays while the mesh's DRAM / L1 hold no more bytes per bank and no smaller largest free block than right
+    after the tower capture, otherwise (or before the capture) it runs eager as above; a buffer freed since and
+    another of the same or smaller size allocated outside the largest free block pass this check. The counts of
+    replayed and eager calls are in the adapter's encoder log lines and mm_stats; ``release_traces`` frees the traces
+    (teardown). The four buckets took 72 MiB of DRAM and 29 MiB of trace region per chip on the 1M profile (the
+    capture's log line), after the text build's plan: a capture without that trace room is skipped, and one that
+    fails is released; the tower then runs eager."""
 
     def __init__(self, backend, snapshot: Path, env=os.environ):
         self.backend, self.mesh, self.snapshot = backend, backend.mesh, Path(snapshot)
@@ -3635,8 +3654,34 @@ class DeviceVisionEncoder:
                              split_swiglu=True)  # fmt: skip
         self.fence = env.get("GLM53_STACK_MM_TOWER_FENCE", "1") == "1"
         self.seal = env.get("GLM53_STACK_MM_TOWER_SEAL", "1") == "1"
+        self.trace = env.get("GLM53_STACK_MM_TOWER_TRACE", "1") == "1"
         self.runtime, self.warm_s, self.calls, self.encode_s, self.fenced = None, None, 0, 0.0, 0
+        self.mem0 = None  # _mem() right after the tower captures
+        self.replay_calls, self.eager_calls, self.unsafe_calls, self._unsafe_seen = 0, 0, 0, None
+        self.last_ms = None  # the last call's (settle, guard, tower, sync, gc) ms
+        self.last_run_ms = None  # its last replay's TowerTraces.last_ms (None: an eager call)
         backend.pre_capture_hooks.append(self.attach)
+
+    def _mem(self) -> tuple:
+        """(DRAM, L1) x (bytes allocated per bank, largest free block per bank)"""
+        import ttnn
+
+        views = [ttnn.get_memory_view(self.mesh, bt) for bt in (ttnn.BufferType.DRAM, ttnn.BufferType.L1)]
+        return tuple(int(v.total_bytes_allocated_per_bank) for v in views) + tuple(
+            int(v.largest_contiguous_bytes_free_per_bank) for v in views
+        )
+
+    def _mem_safe(self, now: tuple) -> bool:
+        """no more bytes allocated and no smaller largest free block than right after the tower capture"""
+        return all(a <= b for a, b in zip(now[:2], self.mem0[:2])) and all(
+            a >= b for a, b in zip(now[2:], self.mem0[2:])
+        )
+
+    def release_traces(self) -> None:
+        """free the tower traces and their inputs / outputs (teardown; the tower runs eager afterwards)"""
+        if self.runtime is not None and self.runtime.traces is not None:
+            self.runtime.traces.release()
+        self.mem0 = None
 
     def _l1(self) -> dict:
         import ttnn
@@ -3661,6 +3706,7 @@ class DeviceVisionEncoder:
         built = time.perf_counter() - t0
         l1 = self._l1()
         self.warm_s = self.runtime.warmup()
+        prep = self.runtime.prepare_traces() if self.trace else None
         if int(getattr(self.backend, "mm_extra_rows", 0) or 0) > 0:  # the image warm-up's staging half: M1's host write
             self.backend.stage_mm_rows(
                 torch.zeros(1, 4096, dtype=torch.bfloat16)
@@ -3673,7 +3719,55 @@ class DeviceVisionEncoder:
             f"GLM53 stack vision: tower built in {built:.1f} s, every patch bucket up to {self.max_patches} warmed in "
             f"{self.warm_s:.1f} s before the first capture ({self.tower_kw}); L1 {l1}; matmul plans "
             f"{len(plans)}, largest {max([p_['l1_bytes'] for p_ in plans.values()] or [0])} B per core; "
-            f"{self.programs} programs cached"
+            f"{self.programs} programs cached; "
+            + (
+                f"trace programs compiled in {prep:.1f} s"
+                if prep is not None
+                else "eager only (GLM53_STACK_MM_TOWER_TRACE=0)"
+            )
+        )
+
+    def capture(self) -> None:
+        """After the backend's trace captures (the adapter's warm-up): capture the tower's replays (``TowerTraces``),
+        again when anything was allocated since the last capture. A capture that fails (no trace or DRAM room) is
+        released and the encoder stays eager."""
+        tr = self.runtime.traces if self.runtime is not None else None
+        if not self.trace or tr is None or (tr.captured and self._mem() == self.mem0):
+            return
+        import ttnn
+        from models.autoports.zai_org_glm_5_3_flash.tt.prefill_tp import trace_view
+        from models.demos.glm53_flash.tt.multimodal import TowerCaptureLeftOpen
+
+        before = trace_view(self.mesh)
+        if "TRACE" in before:  # (region mode: GLM53_TRACE_REGION; the dynamic mode puts trace buffers in DRAM)
+            alloc, largest, banks = before["TRACE"]
+            need = TOWER_TRACE_MIB_PER_BUCKET * len(tr.rows) * 2**20
+            if largest * banks < need:
+                logger.error(f"GLM53 stack vision: the trace region has {largest * banks / 2**20:.0f} MiB free per chip "
+                             f"in one block, the tower traces need ~{need / 2**20:.0f} MiB: the tower runs eager")  # fmt: skip
+                return
+        try:
+            with self._sealed():
+                dt = self.runtime.capture_traces()
+        except TowerCaptureLeftOpen:
+            raise  # (the command queue may still be capturing: no eager fallback)
+        except Exception as e:  # noqa: BLE001  (the encoder stays eager; the server serves)
+            try:
+                tr.release()
+            except Exception as e2:  # noqa: BLE001
+                logger.error(f"GLM53 stack vision: releasing the failed tower traces: {type(e2).__name__}: {e2}")
+            self.mem0 = None
+            logger.error(
+                f"GLM53 stack vision: tower trace capture failed ({type(e).__name__}: {e}); the tower runs eager"
+            )
+            return
+        ttnn.synchronize_device(self.mesh)
+        self.mem0 = self._mem()
+        after = trace_view(self.mesh)
+        grow = {k: round((after[k][0] - before.get(k, after[k])[0]) * after[k][2] / 2**20, 1) for k in after}
+        logger.info(
+            f"GLM53 stack vision: tower traces at {tr.rows} rows ({tr.n_dev} windows per replay) captured in {dt:.2f} s "
+            f"after the backend's captures; MiB per chip {grow}; DRAM / L1 per bank {self.mem0}"
         )
 
     @contextlib.contextmanager
@@ -3735,16 +3829,41 @@ class DeviceVisionEncoder:
 
         t0 = time.perf_counter()
         ttnn.synchronize_device(self.mesh)  # an in-flight step (a head-less prefill, an async decode) settles first
-        before = int(self.mesh.num_program_cache_entries())
-        with self._fenced(), self._sealed():
-            feats = self.runtime.encode(items)
+        t1 = time.perf_counter()
+        before = None if self.seal else int(self.mesh.num_program_cache_entries())  # (sealed: a build raises instead)
+        traced = self.mem0 is not None and self.runtime.traces is not None and self.runtime.traces.captured
+        if traced:
+            now = self._mem()
+            if not self._mem_safe(now):
+                traced = False
+                self.unsafe_calls += 1
+                if now != self._unsafe_seen:  # (once per memory state)
+                    self._unsafe_seen = now
+                    logger.warning(
+                        f"GLM53 stack vision: the mesh's memory differs from the tower capture's (DRAM / L1: bytes per "
+                        f"bank, largest free block {now} vs {self.mem0}): eager tower calls ({self.unsafe_calls} so far)"
+                    )
+        t2 = time.perf_counter()
+        with contextlib.nullcontext() if traced else self._fenced(), self._sealed():
+            feats = self.runtime.encode(items, traced=traced)
+        t3 = time.perf_counter()
+        if traced:
+            self.replay_calls += 1
+        else:
+            self.eager_calls += 1
+        self.last_run_ms = self.runtime.traces.last_ms if traced else None
         ttnn.synchronize_device(self.mesh)
-        after = int(self.mesh.num_program_cache_entries())
-        if after != before:  # (only reachable with GLM53_STACK_MM_TOWER_SEAL=0)
-            logger.error(f"GLM53 stack vision: {after - before} tower program(s) built after the captures")
-        gc.collect()
+        if before is not None:
+            after = int(self.mesh.num_program_cache_entries())
+            if after != before:
+                logger.error(f"GLM53 stack vision: {after - before} tower program(s) built after the captures")
+        t4 = time.perf_counter()
+        if not traced:
+            gc.collect()  # (the eager tower's device temporaries; a replay leaves none)
+        t5 = time.perf_counter()
+        self.last_ms = tuple(round(1e3 * d, 1) for d in (t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4))
         self.calls += 1
-        self.encode_s += time.perf_counter() - t0
+        self.encode_s += t5 - t0
         return [torch.as_tensor(f).float().to(torch.bfloat16) for f in feats]
 
 
@@ -3872,6 +3991,10 @@ def declare_multimodal_class(api=None):
             # plugin slot -> (that start, the start their longest snapshot gives) (_hit_rows: held by the call;
             # _mm_plan resumes there)
             self._resume_at: dict = {}
+            # the current _mm_plan's batched encode (_mm_prefetch): content key -> features not yet asked for, and
+            # identifier -> content key of the call's items (cleared when _mm_plan returns)
+            self._batch: dict = {}
+            self._call_keys: dict = {}
             self.mm_stats = dict(items_encoded=0, cache_hits=0, content_hits=0, evicted=0, rows_staged=0, restarts=0,
                                  held=0, idle=0, resumes=0, failed=0, encode_s=0.0)  # fmt: skip
 
@@ -3904,6 +4027,30 @@ def declare_multimodal_class(api=None):
                 _snapshot_dir(hf_config, default_snapshot_dir), backend=model.gen.backend
             )
             return model
+
+        def warmup_model_prefill(self, kv_cache=None, enable_trace: bool = True, *a, **kw):
+            """+ the image encoder's trace capture after the backend's (``DeviceVisionEncoder.capture``)"""
+            out = super().warmup_model_prefill(kv_cache, enable_trace, *a, **kw)
+            self._mm_capture(enable_trace)
+            return out
+
+        def warmup_model_decode(self, kv_cache=None, enable_trace: bool = True, *a, **kw):
+            """+ the image encoder's trace capture after the backend's (``DeviceVisionEncoder.capture``)"""
+            out = super().warmup_model_decode(kv_cache, enable_trace, *a, **kw)
+            self._mm_capture(enable_trace)
+            return out
+
+        def release_persistent_capture(self) -> None:
+            """+ the image encoder's tower traces (before the text ones, which are released even when that fails)"""
+            try:
+                if isinstance(self.mm_encoder, DeviceVisionEncoder):
+                    self.mm_encoder.release_traces()
+            finally:
+                super().release_persistent_capture()
+
+        def _mm_capture(self, enable_trace: bool) -> None:
+            if enable_trace and isinstance(self.mm_encoder, DeviceVisionEncoder):
+                self.mm_encoder.capture()
 
         def _mask_dead_rows(self, start_pos, slot_remap):
             """the decode rows of requests whose failed image chunk was dropped (``_dead_g``) -> -1, idle rows: vLLM
@@ -3995,7 +4142,7 @@ def declare_multimodal_class(api=None):
             vision = self._image_rows(tokens, ends, kwargs)  # (a text batch arrives with pixel_values=[None] * B)
             keys = {i: self._mm_keys(kwargs, i) or None for i in vision}  # (an image row without items: no keys)
             gen_starts, gen_ends, held, idle, hold_ends = list(starts), list(ends), {}, set(), {}
-            out, failed = {}, set()
+            out, failed, todo = {}, set(), []  # todo: (row, start, end, next token) of the image rows to stage
             for i in range(int(tokens.shape[0])):
                 s, e = starts[i], ends[i]
                 g = self._alias[slots[i]]
@@ -4039,20 +4186,26 @@ def declare_multimodal_class(api=None):
                     continue
                 if i not in vision:
                     continue
-                try:
-                    rows_i = self._mm_row(tokens, i, gen_starts[i], e, kwargs, (feature_rows, items_in_range, mm_items),
-                                          nxt=held.get(i, None if next_ids is None else int(next_ids[i])))  # fmt: skip
-                except Exception as exc:  # noqa: BLE001  (this request fails; the engine and the other rows go on)
-                    failed.add(i)
-                    self.mm_stats["failed"] += 1
-                    logger.error(
-                        f"GLM53 stack MM: plugin slot {slots[i]}, chunk [{s}, {e}): image input failed "
-                        f"({type(exc).__name__}: {exc}); the request ends with a stop token"
-                    )
-                    continue
-                if rows_i is not None:
-                    out[i] = rows_i
-                    self.mm_stats["rows_staged"] += int(rows_i[0].numel())
+                todo.append((i, gen_starts[i], e, held.get(i, None if next_ids is None else int(next_ids[i]))))
+            fns = (feature_rows, items_in_range, mm_items)
+            try:
+                self._mm_prefetch(tokens, todo, kwargs, fns)
+                for i, s_i, e, nxt in todo:
+                    try:
+                        rows_i = self._mm_row(tokens, i, s_i, e, kwargs, fns, nxt=nxt)
+                    except Exception as exc:  # noqa: BLE001  (this request fails; the engine and the other rows go on)
+                        failed.add(i)
+                        self.mm_stats["failed"] += 1
+                        logger.error(
+                            f"GLM53 stack MM: plugin slot {slots[i]}, chunk [{starts[i]}, {e}): image input failed "
+                            f"({type(exc).__name__}: {exc}); the request ends with a stop token"
+                        )
+                        continue
+                    if rows_i is not None:
+                        out[i] = rows_i
+                        self.mm_stats["rows_staged"] += int(rows_i[0].numel())
+            finally:
+                self._batch, self._call_keys = {}, {}
             return dict(starts=gen_starts, ends=gen_ends, held=held, hold_ends=hold_ends, idle=idle, rows=out,
                         failed=failed, vision=vision | failed,
                         keys={i: k for i, k in keys.items() if k is not None and i not in failed},
@@ -4128,9 +4281,7 @@ def declare_multimodal_class(api=None):
                 raise NotImplementedError(f"{kinds} items: the stack adapter serves images only")
             if int(getattr(self.gen.backend, "mm_extra_rows", 0) or 0) <= 0:
                 raise NotImplementedError(f"image input needs the stack's extra embedding rows ({MM_ENV}=1)")
-            hist = tokens[i, : int(end) + 1]
-            if int(hist.numel()) == int(end) and nxt is not None and int(nxt) >= 0:
-                hist = torch.cat([hist, torch.tensor([int(nxt)], dtype=hist.dtype)])
+            hist = self._mm_hist(tokens, i, end, nxt)
             hi = int(hist.numel())
             rows = feature_rows(hist, items) if items else []
             need = items_in_range(rows, start, hi)
@@ -4149,6 +4300,92 @@ def declare_multimodal_class(api=None):
             order = torch.argsort(p_)
             return p_[order], v_[order]
 
+        def _mm_hist(self, tokens, i: int, end: int, nxt):
+            """row i's history up to the row at ``end`` (``nxt``, the plugin's next token, when the history stops there)"""
+            hist = tokens[i, : int(end) + 1]
+            if int(hist.numel()) == int(end) and nxt is not None and int(nxt) >= 0:
+                hist = torch.cat([hist, torch.tensor([int(nxt)], dtype=hist.dtype, device=hist.device)])
+            return hist
+
+        def _mm_prefetch(self, tokens, todo: list, kwargs: dict, fns) -> None:
+            """The image items that ``_mm_row`` would encode for this call's rows (``todo``), in ONE encoder call (the
+            traced device tower runs one image per chip in a replay). The features wait in ``_batch`` (by content key)
+            until each row's own pass asks ``_mm_features`` for them, which caches them as a single call would: the
+            feature cache's order, evictions, aliases and counts stay the per-row pass's. Distinct items not in the
+            cache only; ``_call_keys`` keeps each identifier's content key for the call (one hash per item). A row whose
+            items cannot be listed, or a batch the encoder refuses, is left to the row's own pass, which encodes alone
+            and fails only its own request. ``_mm_plan`` clears both maps when it returns."""
+            feature_rows, items_in_range, mm_items = fns
+            self._batch, self._call_keys = {}, {}
+            if self.mm_encoder is None:
+                return
+            cand = []  # (item, alias) not found by its identifier
+            for i, start, end, nxt in todo:
+                try:
+                    items = mm_items(kwargs, i)
+                    if not items or any(it.kind != "image" for it in items):
+                        continue
+                    hist = self._mm_hist(tokens, i, end, nxt)
+                    need = items_in_range(feature_rows(hist, items), start, int(hist.numel()))
+                except Exception:  # noqa: BLE001  (the row's own pass reports it)
+                    continue
+                for k in need:
+                    it = items[k]
+                    alias = str(it.identifier) if it.identifier else None
+                    hit = self._feat_cache.get(self._feat_alias.get(alias)) if alias is not None else None
+                    if hit is None or int(hit.shape[0]) != it.n_tokens:
+                        cand.append((it, alias))
+            if len(cand) < 2:  # one item: the row's own pass makes the same single call (and the only hash)
+                return
+            batch, keys, mixed = [], [], set()
+            for it, alias in cand:
+                key = mm_content_key(it)
+                if alias is not None:
+                    if self._call_keys.setdefault(alias, key) != key:
+                        mixed.add(alias)  # (one identifier, two contents: each row hashes its own item)
+                if key not in self._feat_cache and key not in keys:
+                    batch.append(it)
+                    keys.append(key)
+            for alias in mixed:
+                self._call_keys.pop(alias)
+            if len(batch) < 2:
+                return
+            t0 = time.perf_counter()
+            try:
+                feats = self.mm_encoder(batch)
+                if len(feats) != len(batch):
+                    raise ValueError(f"{len(feats)} feature tensors for {len(batch)} items")
+                out = {}
+                for it, key, f in zip(batch, keys, feats):
+                    f = torch.as_tensor(f).to(torch.bfloat16)
+                    if f.dim() == 2 and int(f.shape[0]) == it.n_tokens:  # (else the row's pass encodes it again)
+                        out[key] = f
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"GLM53 stack MM: one encoder call for {len(batch)} image items failed "
+                               f"({type(exc).__name__}: {exc}); each row encodes its own")  # fmt: skip
+                return
+            dt = time.perf_counter() - t0
+            self._batch = out
+            self.mm_stats["encode_s"] += dt
+            self.mm_stats["batched_calls"] = self.mm_stats.get("batched_calls", 0) + 1
+            logger.info(
+                f"GLM53 stack MM: {len(batch)} image items (grids {[it.grid_thw.reshape(-1).tolist() for it in batch]}) "
+                f"encoded in ONE call, {dt * 1e3:.0f} ms ({self._enc_desc()})"
+            )
+
+        def _enc_desc(self) -> str:
+            """the encoder for the log lines; a device encoder's replay / eager call counts also go to mm_stats"""
+            enc = self.mm_encoder
+            if isinstance(enc, DeviceVisionEncoder):
+                self.mm_stats["encoder_replay_calls"], self.mm_stats["encoder_eager_calls"] = (
+                    enc.replay_calls,
+                    enc.eager_calls,
+                )
+                run = f"; last replay host / upload / replay / read ms {enc.last_run_ms}" if enc.last_run_ms else ""
+                return (f"DeviceVisionEncoder, {enc.replay_calls} replay / {enc.eager_calls} eager calls; settle / guard / "
+                        f"tower / sync / gc ms {enc.last_ms}{run}")  # fmt: skip
+            return type(enc).__name__
+
         def _mm_features(self, item, identifier) -> torch.Tensor:
             """one image item's [n_tokens, 4096] bf16 rows: from the feature cache, else ONE encoder call. The cache
             is keyed by content (``mm_content_key``), so identical images of different requests encode once; vLLM's
@@ -4161,7 +4398,7 @@ def declare_multimodal_class(api=None):
                 self._feat_cache.move_to_end(key)
                 self.mm_stats["cache_hits"] += 1
                 return hit
-            key = mm_content_key(item)
+            key = (self._call_keys.get(alias) if alias is not None else None) or mm_content_key(item)
             if alias is not None:
                 self._feat_alias[alias] = key
                 self._feat_alias.move_to_end(alias)
@@ -4178,18 +4415,23 @@ def declare_multimodal_class(api=None):
                     f"of an earlier item, {key[:12]})"
                 )
                 return hit
-            t0 = time.perf_counter()
-            (feats,) = self.mm_encoder([item])
-            dt = time.perf_counter() - t0
-            feats = torch.as_tensor(feats).to(torch.bfloat16)
-            if feats.dim() != 2 or int(feats.shape[0]) != item.n_tokens:
-                raise ValueError(f"{tuple(feats.shape)} features for an item of {item.n_tokens} tokens")
+            feats = self._batch.pop(key, None)
+            if feats is not None:  # encoded by this call's batch (_mm_prefetch: its time is counted there)
+                logger.info(f"GLM53 stack MM: image item grid {grid} -> {item.n_tokens} rows from this call's batched "
+                            f"encoder call ({key[:12]})")  # fmt: skip
+            else:
+                t0 = time.perf_counter()
+                (feats,) = self.mm_encoder([item])
+                dt = time.perf_counter() - t0
+                feats = torch.as_tensor(feats).to(torch.bfloat16)
+                if feats.dim() != 2 or int(feats.shape[0]) != item.n_tokens:
+                    raise ValueError(f"{tuple(feats.shape)} features for an item of {item.n_tokens} tokens")
+                self.mm_stats["encode_s"] += dt
+                logger.info(
+                    f"GLM53 stack MM: image item grid {grid} -> {item.n_tokens} rows encoded in {dt * 1e3:.0f} ms "
+                    f"({self._enc_desc()}, {key[:12]})"
+                )
             self.mm_stats["items_encoded"] += 1
-            self.mm_stats["encode_s"] += dt
-            logger.info(
-                f"GLM53 stack MM: image item grid {grid} -> {item.n_tokens} rows encoded in {dt * 1e3:.0f} ms "
-                f"({type(self.mm_encoder).__name__}, {key[:12]})"
-            )
             self._feat_put(key, feats)
             return feats
 
