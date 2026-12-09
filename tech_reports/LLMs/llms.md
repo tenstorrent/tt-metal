@@ -98,14 +98,15 @@ from models.ttt_compat.tt.rope import RotarySetup
 
 # Step 1: Create the setup object
 rope_setup_decode = RotarySetup(
-    mesh_device,
-    head_dim,
-    max_seq_len,
-    rope_theta,
-    use_scaled_rope
+    device=mesh_device,
+    batch_size=batch,
+    head_dim=head_dim,
+    max_seq_len=max_seq_len,
+    rope_theta=rope_theta,
+    rope_scaling=rope_scaling,  # Model-specific RopeScaling, or None for unscaled RoPE.
 )
 
-transformation_mats_decode = rope_setup_decode.get_trans_mats()
+transformation_mats_decode = rope_setup_decode.get_both_trans_mats()["decode"]
 
 
 # Step 2: Get user position ids
@@ -121,7 +122,7 @@ cos_matrix, sin_matrix = cos_sin_matrices
 # Step 4: Perform the RoPE operation
 out = ttnn.experimental.rotary_embedding_llama(
     x,  # example input
-    cos_matrix
+    cos_matrix,
     sin_matrix,
     transformation_mats_decode,
     is_decode_mode=True
