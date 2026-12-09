@@ -7,3 +7,15 @@ fl1656c-fac (both layers factored) against fl1656c-base, read 13:36 EST 12-09, b
   seed 42: f8 slightly softer                             f24 slightly softer
   seed 43: f8 same                                        f24 slightly softer
   -> softer on every seed at f24: a miss of 3b for the both-layers arm (as task 1634 read it).
+
+fl1656c-wide (both layers, float32 between down and up) against fl1656c-base, read 14:02 EST 12-09, before the numbers:
+  seed 44: f8 slightly softer (centre strands smoother)   f24 softer (base clumps defined, arm smoothed)
+  seed 42: f8 slightly softer                             f24 slightly softer
+  seed 43: f8 same                                        f24 slightly softer
+  -> softer at f24 on every seed: a miss of 3b. By eye not told apart from the both-layers bf16 arm.
+
+fl1656c-ff1 (ff1 only factored) against fl1656c-base, read 14:03 EST 12-09, before the numbers:
+  seed 44: f8 slightly softer                             f24 softer (lower chest smoothed)
+  seed 42: f8 slightly softer                             f24 slightly softer
+  seed 43: f8 same                                        f24 slightly softer
+  -> softer at f24 on every seed: a miss of 3b. By eye not told apart from the both-layers arm either.
