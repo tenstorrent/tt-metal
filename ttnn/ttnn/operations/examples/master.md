@@ -421,3 +421,36 @@ plus **512 extra `SEMAPHORE_INC`** for push (`G*W`/group), the handshake pull ne
 the immutable input. Pull is faster wherever it behaves, but goes erratic above ~24 tiles/core (36 t/c
 1.46× slower than 48) where push stays monotone ≤1.5%. Prefer pull; compare only at `--kernel-iters 1`
 (push has no back-pressure, so in-kernel repeats inflate it).
+
+## ⭐⭐⭐ T3 — [`fabric_all_gather`](fabric_all_gather/README.md)
+**Concepts:** relaying a stream with arrival counters (increment interval, batch depth); balancing a ring's two
+directions; one port core per link and direction next to its Ethernet core.
+**Situation:** an op moves each chip's shard to every other chip of a line or ring (DRAM → fabric → DRAM, no
+compute), or a fused CCL op needs the transport half of an all-gather.
+**Measured result:** on a Blackhole QuietBox 2 (1×4 ring, `FABRIC_2D_TORUS_XY`, 1 link, 14,336 B payload), a call
+costs **8.4 µs + bytes received / 77.2 GB/s per chip**: latency-bound below ~100 tiles per chip, **73–79%** of the
+link from ~1,000. Ring beats line at every size (1.25–1.83×); balancing the ring's far shard pays from ~64 tiles
+(1.26–1.28× at size); 2 links 0.53× at size. The router payload matters most and is fixed when the fabric opens: at
+the default 4,352 B the call is **2× slower** at size.
+
+## ⭐⭐⭐ T3 — [`fabric_reduce_scatter`](fabric_reduce_scatter/README.md)
+**Concepts:** a ring reduce-scatter where every hop adds its partial and forwards it; balancing the ring for a
+reduction; spreading the relay's DRAM reads over cores (workers sharing a link through a fabric mux, final cores
+per link).
+**Situation:** an op sums full-size partials across chips and leaves each chip one block of the sum, or a fused CCL
+op (a matmul followed by a reduce-scatter) needs the transport half.
+**Measured result:** on a Blackhole QuietBox 2 (1×4 ring, `FABRIC_2D_TORUS_XY`, 1 link, 14,336 B payload), about
+**12–16 µs** fixed cost per call, equal to the transfer near 600 tiles per chip; at 16 MiB the busiest link runs at
+**53%**, held back by the relay's two DRAM reads per chunk. Ring beats line 1.2–1.4×; 2 links 0.56× at size;
+2 workers per link 1.27–1.30× faster from 4,096 tiles but 27% slower at 4 tiles.
+
+## ⭐⭐⭐ T3 — [`fabric_ring_exchange`](fabric_ring_exchange/README.md)
+**Concepts:** the fixed cost of a fabric exchange, shown by an all-gather from L1 to L1 with a very small
+payload (no DRAM, unlike `fabric_all_gather`); direct multi-hop sends vs store-and-forward.
+**Situation:** a fused CCL op all-gathers a few KiB per chip around a 4-chip ring inside one program, and
+its perf rounds stubbed the payloads and treated what was left as a fixed floor.
+**Measured result:** on a Blackhole QuietBox 2 (1×4 ring, `FABRIC_2D_TORUS_XY`), traced, slowest chip: the
+minimal correct exchange (ready fence + header-only items) costs **~5.0 µs**, and the 128 B relay exchange
+**5.38 µs**, 3× the roofline's 1.6 µs. Direct multi-hop sends are **1.1–1.7 µs slower** than relay at every size (128 B–32 KiB, 1 or 2 links), entirely
+because their fence waits for a ready from the 2-hop destination (`fence_direct` 6.35 vs `fence` 5.09 µs);
+the data path costs the same either way. A second link does not help payloads this small.
