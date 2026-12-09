@@ -39,6 +39,14 @@ for tok in "$@"; do
     $CPU ffmpeg -v error -y -i $P -filter_complex "[0:v]select='eq(n,120)',split[a][b];[a]crop=640:360:(iw/2-640)/2:(ih/2-360)/2[c1];[b]crop=640:360:iw/2+(iw/2-640)/2:(ih/2-360)/2[c2];[c1][c2]hstack" -vsync 0 -frames:v 1 -q:v 2 $O/stills/crop-$tok-f120.jpg </dev/null
     echo "stills $tok rc $?"
   fi
+  # CROP2X=1 (the Update's 10 s pair): 2x crops of the colour row, OFF left | ON right, at frames 8, 24 and 120: a
+  # 384x384 window at the centre of each clip and one a third of the way down, pixels doubled (no filtering).
+  if [ "${CROP2X:-0}" = 1 ] && [ -s $P ] && [ ! -s $O/stills/crop2x-$tok-f120.png ]; then
+    for fr in 8 24 120; do
+      $CPU ffmpeg -v error -y -i $P -filter_complex "[0:v]select='eq(n,$fr)',split=4[a][b][c][d];[a]crop=384:384:(iw/2-384)/2:(ih/2-384)/2[c1];[b]crop=384:384:iw/2+(iw/2-384)/2:(ih/2-384)/2[c2];[c]crop=384:384:(iw/2-384)/2:ih/6-192[c3];[d]crop=384:384:iw/2+(iw/2-384)/2:ih/6-192[c4];[c3][c4]hstack[t];[c1][c2]hstack[m];[t][m]vstack,scale=iw*2:ih*2:flags=neighbor" -vsync 0 -frames:v 1 $O/stills/crop2x-$tok-f$fr.png </dev/null
+      echo "crop2x $tok f$fr rc $?"
+    done
+  fi
   $CPU $PY -I eye1603.py $RD/$OUTD $ON $OFF $tok $O/look/eye-1603; r=$?; echo "eye $tok rc $r"; [ $r = 0 ] || rc=1
 done
 echo "JOB1603 DONE rc=$rc $(date -u '+%F %T') UTC, load $(cut -d' ' -f1-3 /proc/loadavg)"

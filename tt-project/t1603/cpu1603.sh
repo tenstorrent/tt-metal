@@ -8,6 +8,7 @@
 #   pair-<tok>.{mp4,txt,log}, stills/; the job's own logs go to look/log-1603/ (task 1584's look/log is not touched).
 #   CPU1603_RES=<name>: the results folder on the host (res), for a run whose files must not mix (the parity pair).
 #   CPU1603_KEEP=1: leave the staged frames there.
+#   CPU1603_CROP2X=1: the job also writes stills/crop2x-<tok>-f<8|24|120>.png (2x crops, OFF left | ON right).
 #   CPU1603_SRC=mp4: the link to the host passes about 0.6 MB a second (read 02:07 EST 12-09), so the 0.5 GB frame file
 #     of a clip is not sent: the job decodes the clip's own mp4 (the driver's export) to frames there, in out-mp4/.
 #     Rows read that way are on the exported clip, not on the frames before the encode: give them a folder of their own.
@@ -49,8 +50,9 @@ for L in $ON $OFF; do
     say "staged $L $tok"
   done
 done
-# start the job unless its log already ends (a rerun after a dropped wait) or it still runs (its pid file)
-st=$(try 6 rsh "if grep -q '^JOB1603 DONE' $RLOG 2>/dev/null; then echo done; elif [ -e $RLOG.pid ] && kill -0 \$(cat $RLOG.pid) 2>/dev/null; then echo runs; else RD=$RD RES=$RES OUTD=$OUTD nohup setsid bash $RD/tt-project/t1603/cpu/job1603.sh $ON $OFF $* > $RLOG 2>&1 < /dev/null & echo \$! > $RLOG.pid; echo started; fi" | tail -n 1)
+# start the job unless its log already ends with rc=0 (a rerun after a dropped wait) or it still runs (its pid file);
+# a log that ended with another rc is overwritten: the job runs again
+st=$(try 6 rsh "if grep -q '^JOB1603 DONE rc=0' $RLOG 2>/dev/null; then echo done; elif [ -e $RLOG.pid ] && kill -0 \$(cat $RLOG.pid) 2>/dev/null; then echo runs; else RD=$RD RES=$RES OUTD=$OUTD CROP2X=${CPU1603_CROP2X:-0} nohup setsid bash $RD/tt-project/t1603/cpu/job1603.sh $ON $OFF $* > $RLOG 2>&1 < /dev/null & echo \$! > $RLOG.pid; echo started; fi" | tail -n 1)
 say "job on $H: $st (log $RLOG)"
 [ -n "$st" ] || { echo "CPU1603 DONE rc=75"; exit 75; }
 t0=$SECONDS; line=
