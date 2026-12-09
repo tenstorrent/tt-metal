@@ -737,7 +737,7 @@ class ttMLA:
         # layer's KV record (forward's kv_record) into its own slot. A layer other layers attend to packs its chunk's
         # record once, writes its own slot from it and leaves it in last_kv_record for the caller to hand on.
         self._owns_kv = kv_sharing.owns_kv(model_config, layer_idx)
-        self.is_kv_source = layer_idx in kv_sharing.kv_record_sources(model_config)
+        self.is_kv_source = layer_idx == kv_sharing.kv_shared_source(model_config)
         self.last_kv_record = None
         if not self._owns_kv:
             assert is_chunked or self._has_indexer, (

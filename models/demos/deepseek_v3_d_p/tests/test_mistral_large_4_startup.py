@@ -16,7 +16,7 @@ loading placeholders. These host tests pin that check against hand-written file 
 * a first stage needs the embedding table;
 * every one of those files is needed: one missing makes the cache incomplete.
 
-Plus the adapter's start-up: LeRoPE alpha from the checkpoint, and no pending entry for this item. One device test
+Plus the adapter's start-up: LeRoPE alpha from the checkpoint. One device test
 runs adapter.build_runtime on the prepared cache (complete stages and an incomplete one) and checks it writes nothing.
 """
 
@@ -44,8 +44,8 @@ BF16_RM, BF8_TILE, BF16_TILE = (
     "_dtype_BFLOAT16_layout_TILE",
 )
 EMBEDDING = "embed_weight_dtype_BFLOAT16_layout_ROW_MAJOR.tensorbin"
-SHARED_INDEXER_LAYERS = {17, 18, 21, 22, 69, 70}  # "F" * 17 + "SSFF" * 13 + "SSF"
-KV_SHARING_LAYERS = set(range(39, 72, 4))
+SHARED_INDEXER_LAYERS = {i for i, t in enumerate(CONFIG.indexer_types) if t == "shared"}
+KV_SHARING_LAYERS = {i for i, s in enumerate(CONFIG.kv_source_layers) if s != i}
 
 
 def _build_files(layer: int) -> set[str]:
@@ -101,11 +101,6 @@ def _start_up_check(cache: Path, first_layer: int, num_layers: int = 1, *, hf_co
         model_cfg=MistralLarge4Config,
         hf_config=hf_config,
     )
-
-
-def test_the_schedules_the_test_names_by_hand_are_the_configs():
-    assert {i for i, t in enumerate(CONFIG.indexer_types) if t == "shared"} >= SHARED_INDEXER_LAYERS
-    assert {i for i, s in enumerate(CONFIG.kv_source_layers) if s != i} == KV_SHARING_LAYERS
 
 
 # 0 dense + embedding, 1 MoE, 3 NoPE, 17 shared indexer, 35 KV source, 39 and 71 attend to layer 35's KV.
@@ -198,10 +193,6 @@ def test_moe_block_only_is_the_only_moe_difference(tmp_path, indexer_cache):
 # ---------------------------------------------------------------------------------------------------------------
 # The adapter's start-up
 # ---------------------------------------------------------------------------------------------------------------
-
-
-def test_no_pending_entry_for_runtime_start_up():
-    assert not [item for item, _ in mistral_large_4.PENDING_FEATURES if item.endswith("5nmd.2.21")]
 
 
 def test_start_up_is_cache_only():
@@ -324,13 +315,13 @@ def test_runtime_start_up_from_the_prepared_cache(
     monkeypatch, expect_error, mesh_device, device_params, linked_cache, first_layer, num_layers, refused
 ):
     """adapter.build_runtime for a stage of the prepared cache builds the runtime from the cache alone (the MoE block's
-    router and shared expert from the checkpoint), or refuses an incomplete cache, writing nothing either way. The
-    pending KV-sharing entry (.2.7) is lifted: none of these layers attends to another layer's KV."""
+    router and shared expert from the checkpoint), or refuses an incomplete cache, writing nothing either way."""
     import os
 
     if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
         pytest.skip("device test")
-    monkeypatch.setattr(mistral_large_4, "PENDING_FEATURES", ())
+    # A short stage of the prepared cache's layers: check_binding admits only the two 36-layer stages of one Galaxy.
+    monkeypatch.setattr(mistral_large_4, "STAGES", ((first_layer, num_layers),))
     cache, _ = linked_cache
     adapter = MistralLarge4Adapter()
     hf_config = adapter.load_hf_config()

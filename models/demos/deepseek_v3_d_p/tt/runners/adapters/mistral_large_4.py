@@ -12,9 +12,7 @@ It does not subclass ``GLM53Adapter``: that class's defaults name GLM's checkpoi
 trace, PCC bars and checkpoint key layout, and every one of them would apply here without an error.
 
 ``check_binding`` accepts the 4x4 tray-half stage with SP on axis 0 only and validates its chunk and KV window, its
-layer range against the KV-sharing schedule, and its DRAM footprint against the chips' banks; after it,
-``build_runtime`` refuses to build while a feature in ``PENDING_FEATURES`` is missing from the shared device path (none
-is). ``allocate_kv_cache`` is the shared DSA one (one KVPE slot per layer, KV-sharing consumers included).
+layer range against the KV-sharing schedule, and its DRAM footprint against the chips' banks. ``allocate_kv_cache`` is the shared DSA one (one KVPE slot per layer, KV-sharing consumers included).
 
 Select it with ``PREFILL_MODEL=mistral_large_4``.
 """
@@ -35,15 +33,12 @@ from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import Mistra
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
 from models.demos.deepseek_v3_d_p.tt.runners.mistral_large_4_capacity import DramBanks, stage_dram
 
-# What the shared device path lacks for this model, each with the work item that adds it. The item that
-# lands a feature removes its entry; build_runtime builds once the tuple is empty.
-PENDING_FEATURES = ()
-
 # The one stage layout this model runs (manifests/mistral_large_4_4x4.json): a 4x4 Galaxy tray half, [LINE, RING], SP
-# on the line (axis 0) and TP on the ring (axis 1); two stages a Galaxy. Eight stages of nine layers on SC4, or two of
-# 36 on one Galaxy, by the run's stage count (compute_layer_split).
+# on the line (axis 0) and TP on the ring (axis 1); two stages on one Galaxy, one a tray half, layers [0, 36) and
+# [36, 72) as (first layer, layer count).
 STAGE_MESH_SHAPE = (4, 4)
 STAGE_SP_AXIS = 0
+STAGES = ((0, 36), (36, 36))
 
 
 class MistralLarge4Adapter(MLAPrefillAdapter):
@@ -79,12 +74,8 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     # Single expert group with a device gate: the routing all-gather's semaphores go to L1_SMALL.
     routing_use_l1_small_for_semaphores = True
 
-    # A stage that starts on a "shared" indexer layer takes the top-k indices from the stage before it
-    # (the default 9-layer stages start on shared layers 18, 45 and 54).
+    # A stage that starts on a "shared" indexer layer takes the top-k indices from the stage before it.
     passes_indexer_indices = True
-    # Its runtime's packed forward carries the KV-sharing record across a boundary (layers 39, 43, ..., 71 attend to
-    # layer 35's KV); that serves F > 1 once the adapter declares supports_packed_forward.
-    supports_packed_forward_kv_record = True
     # Sparse (DSA) MLA always TP-dedups its KVPE and index caches.
     supports_tp_shard_kv = True
     tp_shard_kv_default = True
@@ -114,16 +105,13 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     def check_binding(self, params: PrefillRunParams, dram: DramBanks, hf_config=None) -> None:
         """Reject a stage this model does not run: any mesh but the 4x4 tray-half stage with SP on axis 0 and TP on the
         ring (``STAGE_MESH_SHAPE``, ``STAGE_SP_AXIS``: the layout its weight cache is built for and its DRAM measured
-        on); a chunk or KV window the cache layout cannot stripe; a KV-sharing schedule (``hf_config``'s, default the
-        model's) prefill cannot relay (one source layer, so every stage boundary carries at most one KV record); and a
-        stage whose weights, KV slots and forward buffers do not fit ``dram`` (mistral_large_4_capacity.py). The layer
-        split is otherwise free: a consumer on a later stage than its source takes the source's record across every
-        boundary in between (tt/mla/kv_sharing.py), and a stage starting on a shared-indexer layer takes the top-k
-        indices of the stage before it."""
+        on); any layers but one of ``STAGES``, the two stages of one Galaxy; a chunk or KV window the cache layout
+        cannot stripe; a KV-sharing schedule (``hf_config``'s, default the model's) prefill cannot relay (one source
+        layer, so the stage boundary carries at most one KV record); and a stage whose weights, KV slots and forward
+        buffers do not fit ``dram`` (mistral_large_4_capacity.py)."""
         from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
         from models.demos.deepseek_v3_d_p.tt.moe_impl import BLOCK, moe_impl_of
 
-        cfg = self.model_config
         what = f"{self.name}: mesh {tuple(params.mesh_shape)} sp_axis={params.sp_axis} tp_axis={params.tp_axis}"
 
         if tuple(params.mesh_shape) != STAGE_MESH_SHAPE or (params.sp_axis, params.tp_axis) != (
@@ -141,10 +129,12 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
             raise ValueError(f"{what}: this model runs on the MoE block only (MOE_IMPL={moe_impl_of(self)!r})")
 
         last_layer = params.first_layer_idx + params.num_layers
-        if params.first_layer_idx < 0 or params.num_layers < 1 or last_layer > cfg.NUM_LAYERS:
+        if (params.first_layer_idx, params.num_layers) not in STAGES:
+            stages = " and ".join(f"[{first}, {first + count})" for first, count in STAGES)
             raise ValueError(
-                f"{what}: layers [{params.first_layer_idx}, {last_layer}) are not inside the model's "
-                f"{cfg.NUM_LAYERS} layers"
+                f"{what}: layers [{params.first_layer_idx}, {last_layer}) are not a stage this model runs: it runs as "
+                f"two {STAGE_MESH_SHAPE[0]}x{STAGE_MESH_SHAPE[1]} stages on one Galaxy, layers {stages}, one a tray "
+                "half, the KV record of layer 35 crossing the cut at 36"
             )
 
         # A chip's KV rows of one chunk are whole DRAM-bank runs: chunk / sp / tp tokens, in 32-token blocks.
@@ -199,9 +189,6 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
 
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
         self.check_binding(params, DramBanks.of(mesh_device), hf_config)
-        if PENDING_FEATURES:
-            missing = "; ".join(f"{feature} ({item})" for item, feature in PENDING_FEATURES)
-            raise NotImplementedError(f"{self.name}: the device path does not support this model yet: {missing}")
         self.set_lerope_alpha(hf_config)
         return super().build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
 

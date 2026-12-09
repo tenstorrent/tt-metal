@@ -272,9 +272,9 @@ takes and hands on as `inbound_tails` / `outbound_tails` (names, in segment orde
 `(shape, dtype, layout)` from `tail_spec(name)`; `prefill_chunk` and `prefill_forward` take the upstream rank's as
 `tails=[...]` in that order, and `outbound_tail_tensors` holds the rank's own after the call (its persistent buffers
 when traced). The runner sends and receives them as D2D segments after the activation, one per name, so a new tail
-needs no runner change. At F > 1 a split that passes a tail is refused unless the adapter's `prefill_forward` carries
-it for every chunk: `supports_packed_forward_indexer_indices = True` / `supports_packed_forward_kv_record = True`; the
-tail's spec then covers all F chunks (stacked chunk-major along rows), so the runner still sends one tensor per tail
+needs no runner change. At F > 1 a split that passes a KV-sharing record is refused, and one that passes indexer
+indices is refused unless the adapter's `prefill_forward` carries them for every chunk
+(`supports_packed_forward_indexer_indices = True`); the tail's spec then covers all F chunks (stacked chunk-major along rows), so the runner still sends one tensor per tail
 per forward. On any rank but the first, `prefill_forward` takes the upstream rank's packed activation (every chunk's
 rows back to back on each chip) and a non-last rank returns its own.
 

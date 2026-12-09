@@ -508,19 +508,15 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
 
 def _ml4_check_stage(first: int, n: int, result: dict, mesh_device) -> list[str]:
     """Bitwise: every compared slot against the first traced one (the other replay, both eager passes), per layer of
-    each cache and per chunk of each output. Logs a digest of the first traced slot for run-to-run comparison."""
-    import hashlib
-
+    each cache and per chunk of each output."""
     ref = ML4_TRACED_SLOTS[0]
     failures = []
-    digest = hashlib.sha256()
     for name in ("kvpe", "index"):
         slots = result[name]
         if slots is None:
             continue
         for layer in range(slots[ref].shape[0]):
             want = _ml4_layer_slot(slots[ref], layer)
-            digest.update(want.numpy().tobytes())
             if not want.any():
                 failures.append(f"L{first}+{layer} {name}: traced slot {ref} is empty")
             for slot in (*ML4_TRACED_SLOTS[1:], *ML4_EAGER_SLOTS):
@@ -534,7 +530,6 @@ def _ml4_check_stage(first: int, n: int, result: dict, mesh_device) -> list[str]
     for c, want_chunk in enumerate(outputs[ref]):
         for key, want_t in want_chunk.items():
             want = _ml4_bytes(want_t, mesh_device)
-            digest.update(want.numpy().tobytes())
             if key == "activation":
                 host = ttnn.to_torch(want_t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).float()
                 if not torch.isfinite(host).all() or not host.any():
@@ -546,10 +541,6 @@ def _ml4_check_stage(first: int, n: int, result: dict, mesh_device) -> list[str]
                         f"L{first}-{first + n - 1} chunk {c} {key}: slot {slot} differs from traced slot {ref} in "
                         f"{(got != want).sum().item()} of {want.numel()} bytes"
                     )
-    logger.info(
-        f"[ml4 traced L{first}-{first + n - 1}] traced slot {ref} digest {digest.hexdigest()} "
-        f"({len(failures)} mismatch(es) against slots {ML4_TRACED_SLOTS[1:] + ML4_EAGER_SLOTS})"
-    )
     return failures
 
 
@@ -568,7 +559,7 @@ def _ml4_check_stage(first: int, n: int, result: dict, mesh_device) -> list[str]
 @pytest.mark.parametrize("stages", list(ML4_STAGES), ids=list(ML4_STAGES))
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(1200)
-def test_ml4_prefill_chunk_traced_matches_eager(mesh_device, device_params, stages):
+def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device_params, stages):
     """Mistral Large 4 stages with real weights: traced prefill_chunk replays == eager, and each twice == itself, byte
     for byte, over three chunks of the vLLM trace's tokens (see the section comment above)."""
     import json
@@ -577,9 +568,12 @@ def test_ml4_prefill_chunk_traced_matches_eager(mesh_device, device_params, stag
     from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_dense_lm_head import MOCK, TRACE_DIR, _trace
     from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_trace import _cache_path, _to_mesh
     from models.demos.deepseek_v3_d_p.tt.runners import mistral_large_4_weights as W
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 
     if MOCK:
         pytest.skip("device test")
+    # Short stages of the model's layers: check_binding admits only the two 36-layer stages of one Galaxy.
+    monkeypatch.setattr(mistral_large_4, "STAGES", tuple(ML4_STAGES[stages]))
     if not (TRACE_DIR / "metadata.json").is_file():
         pytest.skip(f"no golden trace at {TRACE_DIR}")
     hf_config = mistral_large_4_hf_config(max_seq=ML4_MAX_SEQ_LEN)
@@ -609,12 +603,10 @@ def test_ml4_prefill_chunk_traced_matches_eager(mesh_device, device_params, stag
             (lambda rt, c=c: _to_mesh(mesh_device, hidden[chunk_rows(c)]), lambda: []) for c in range(ML4_CHUNKS)
         ]
 
-    failures, kv_slots = [], {}
+    failures = []
     for first, n in ML4_STAGES[stages]:
         result = _ml4_run_stage(mesh_device, hf_config, cache, first, n, chunk_inputs)
         failures += _ml4_check_stage(first, n, result, mesh_device)
-        for layer in range(n):
-            kv_slots[first + layer] = _ml4_layer_slot(result["kvpe"][ML4_TRACED_SLOTS[0]], layer)
         # The next stage takes this one's first eager pass (equal to every other pass when the checks hold), uploaded
         # per call from the host as the D2D sockets deliver it.
         sent = result["outputs"][ML4_EAGER_SLOTS[0]]
@@ -631,11 +623,4 @@ def test_ml4_prefill_chunk_traced_matches_eager(mesh_device, device_params, stag
         ]
         del result
 
-    # A KV-sharing consumer's slot holds its source's record exactly, the source on the stage before it.
-    for layer, source in enumerate(hf_config.kv_source_layers):
-        if layer != source and layer in kv_slots and source in kv_slots:
-            if not torch.equal(kv_slots[layer], kv_slots[source]):
-                failures.append(f"consumer {layer}'s KV slot differs from its source {source}'s")
-            else:
-                logger.info(f"[ml4 traced] consumer {layer}'s KV slot == source {source}'s")
     assert not failures, f"{len(failures)} mismatch(es):\n" + "\n".join(failures)

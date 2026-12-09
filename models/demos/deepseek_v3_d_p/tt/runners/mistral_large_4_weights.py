@@ -26,8 +26,8 @@ What is cached is what the model's device path reads from a cache today:
 
 It differs from ``TtPrefillBlock.build_ttnn_cache`` in two ways, each because of what the model is:
 
-* ttMLA's weights are converted without ``ttMLA.check_supported``. That check refuses layers whose forward is not
-  implemented yet (the hidden-state indexer query, KV sharing); the weights it converts do not depend on them.
+* ttMLA's weights are converted without ``ttMLA.check_supported``, which refuses only layer configurations the forward
+  cannot run (it accepts every layer of this model's config); the weights it converts do not depend on them.
 * No TtMoe gate or shared-expert tensorbins: the MoE block takes the router and the shared expert from the checkpoint
   (``MistralLarge4Adapter.moe_block_nonrouted_weights``), as GLM-5.3's does, and the TtMoe gate cache needs a score
   correction bias this router does not have.
