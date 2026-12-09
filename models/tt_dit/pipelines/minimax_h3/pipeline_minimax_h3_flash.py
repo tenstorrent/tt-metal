@@ -31,7 +31,7 @@ FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
 # 77824 serves the 10 s first + last request at 1344x768, 113664 the 15 s one.
 FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 113664)}
 # The floor rungs a first + last request does not take, by its canvas in pixels (height, width): it packs to the next
-# rung it has. At 768x1344 the 10 s clip repainted its background under 77824 (seed 44) where 82688 held it; the 15 s
+# rung it has. At 768x1344 the 10 s clip repainted its background under 77824 where 82688 held it; the 15 s
 # clip there keeps 113664. FLOOR_EVERY_CANVAS_FLAG=1 takes this table away.
 FLASH_NO_FLOOR_RUNGS = {(1344, 768): (77824,)}
 FLOOR_EVERY_CANVAS_FLAG = "MINIMAX_H3_FLASH_FLOOR_EVERY_CANVAS"
@@ -267,6 +267,11 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def _table_floor_rungs(self) -> tuple[int, ...]:
         return _own_rungs(self, FLASH_TABLE_FLOOR_RUNGS)
 
+    def _pixels(self, canvas: tuple[int, int]) -> tuple[int, int]:
+        """A latent canvas (height, width) in pixels."""
+        ratio = self.vae_config.spatial_compression_ratio
+        return canvas[0] * ratio, canvas[1] * ratio
+
     def _balanced_pin_rows(self) -> frozenset[int]:
         if self.agmm_mode is not None or os.environ.get("MINIMAX_H3_AGMM_MODE"):
             return frozenset()
@@ -275,9 +280,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def _balanced_pins_at(self, rung: int, canvas: tuple[int, int]) -> bool:
         """Off only at a rung of `FLASH_BALANCED_RUNGS` on another canvas than the measured one, so a rung without
         these pins keeps one trace for every canvas."""
-        ratio = self.vae_config.spatial_compression_ratio
-        pixels = (canvas[0] * ratio, canvas[1] * ratio)
-        return rung // self.sp_factor not in self._balanced_pin_rows() or pixels == FLASH_BALANCED_CANVAS
+        return rung // self.sp_factor not in self._balanced_pin_rows() or self._pixels(canvas) == FLASH_BALANCED_CANVAS
 
     def _table_key_request(self, rung: int, request: dict) -> dict | None:
         if rung // self.sp_factor not in self._balanced_pin_rows():
@@ -298,8 +301,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         floor, text = self._table_floor_rungs(), _own_rungs(self, FLASH_TEXT_RUNGS)
         own = floor if {"first", "last"} <= set(keyframe_anchors) else () if keyframe_anchors else text
         if canvas is not None and os.environ.get(FLOOR_EVERY_CANVAS_FLAG) != "1":
-            ratio = self.vae_config.spatial_compression_ratio
-            no_floor = FLASH_NO_FLOOR_RUNGS.get((canvas[0] * ratio, canvas[1] * ratio), ())
+            no_floor = FLASH_NO_FLOOR_RUNGS.get(self._pixels(canvas), ())
             own = tuple(rung for rung in own if rung not in no_floor)
         skipped = set(floor + text) - {rung for rung in own if seq_len >= FLASH_TEXT_RUNG_MIN_TOKENS.get(rung, 0)}
         return tuple(rung for rung in self.bucket_ladder[:-1] if rung not in skipped) + self.bucket_ladder[-1:]
