@@ -429,3 +429,22 @@ Next step: write the three files and the fixture, `bash -n`, py_compile, `ttp ki
   lines 80-110). submit1598.sh: refuse without a `STOPPATH: ok` record and without sulphur task 9912 done. Then
   `ttp lock f202 -- tt-project/t1598/stage1598.sh small`, a dry test of job1598.sh's new stop loop with stubs, HOLD
   opened only with conditions 1 and 2 met, the proof clip (`chain1598.sh 1 5 flashon-f202 <plan> ""`), READY, one note.
+
+## Route finding: the leaves copy is the long pole (task 1639, run 6245, 07:50 EST 12-09)
+
+- The leaves copy (`leaves1598.sh all`, detached as `leaves1598` in run 6245, c21u08 -> blx04 -> f202) moves about
+  1 MB a second: vae_encoder (237 M) took 07:40:34 to 07:44:05 EST. All three ssh routes from blx04 are tunnel ports on
+  127.0.0.1 (f202 2224, yyz2-c21u08 2244, f201 2223). The 54 G still missing would take 8 to 15 hours at that rate.
+- TYO2 lanes that hold all six leaves as own folders (no links): f201 `/home/smarton/fasth3-f201/cache/dit/minimax-h3`
+  and om-f3-gbh02 `/mnt/sulphur/fasth3/cache/dit/minimax-h3`. f201 has no working ssh to om-f2-gbh02 (host key check
+  fails, no login of ours between the boxes); a direct copy there needs a route someone must set up. Not done silently.
+- Sulphur's answer lets us link to its weights on f202; nothing says the same for its converted cache. Not assumed.
+- Changed, not yet staged to f202 (`ttp lock f202 -- tt-project/t1598/stage1598.sh small`): gate1598.sh reads
+  /health (device_ready, worker_up true, no `preparing`) after the idle check; submit1598.sh refuses without
+  `STOPPATH: ok <commit>` in `t1598/STOPPATH` and without sulphur's task 9912 reading done; chain1598.sh passes no
+  build file by default (a job on f202 never converts).
+- sp2 = blx04 broker job 469, submitted 07:38:16 EST. Read `/home/smarton/fasth3/data/t1598/sp2.result`; if every test
+  is ok and the job ended 0 with "device healthy": `ttp note "STOPPATH: ok 8382d9212763 ..."` and write
+  `t1598/STOPPATH` with that line.
+- Next: read sp2; rework the copy into short lock batches or a faster route; stage small; proof clip only with
+  STOPPATH ok, task 9912 done, /health ok, all six leaves on f202, HOLD opened, fresh tags.

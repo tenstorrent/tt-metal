@@ -27,6 +27,16 @@ if [ "$MODE" != status ] && [ -s $H ]; then
   [ -n "$U" ] || { echo "BUSY $H is unreadable: nothing is submitted"; exit 75; }
   [ "$(date +%s)" -ge "$U" ] || { echo "BUSY hold until $(TZ=America/Toronto date -d @$U '+%H:%M EST'): $(sed -n 2p $H | cut -c1-160)"; exit 75; }
 fi
+# The two conditions of sulphur's hold of 12-09 (job 526): our stop path closes the device on a stop at any point,
+# shown on a box of our own (STOPPATH beside this script: one line `STOPPATH: ok <commit>`, written only from a passed
+# proof job), and sulphur's task 9912 is done. A clock alone is never a go. The third, the worker's /health, is read
+# on the box by gate1598.sh right before the submit.
+if [ "$MODE" != status ]; then
+  grep -qE '^STOPPATH: ok [0-9a-f]{12}' $P/t1598/STOPPATH 2> /dev/null \
+    || { echo "BUSY no proof yet that our stop path closes the device (no 'STOPPATH: ok <commit>' in $P/t1598/STOPPATH): nothing is submitted"; exit 75; }
+  timeout 60 $TTP task sulphur show 9912 2> /dev/null | grep -qE '(^| )status: *done( |$)' \
+    || { echo "BUSY sulphur's task 9912 does not read done: nothing is submitted"; exit 75; }
+fi
 case $MODE in
 check|status) $TTP lock --shared $BOX -- $SSH $BOX $T/bin/gate1598.sh $MODE; exit $? ;;
 submit) shift ;;

@@ -15,7 +15,7 @@ P=/home/smarton/fasth3/tt-metal/tt-project; S=$P/t1598/submit1598.sh; C=$P/t1598
 . $P/t1598/lane1598.env
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 FIRST=${1:?first tag number}; LAST=${2:?last tag number}; LABEL=${3:-flashon-f202}
-PLAN=${4:-wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44}; MORE=${5:-build.env}
+PLAN=${4:-wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44}; MORE=${5:-}   # no build file: a job on f202 never converts weights (leaves1598.sh brings the leaves)
 END=$(($(date +%s) + ${CHAIN_MAX_S:-10800}))
 say() { echo "chain1598 $(TZ=America/Toronto date '+%H:%M:%S EST'): $*"; }
 result() { $P/harness/bin/ttp lock --shared $BOX -- $SSH $BOX "cat $T/jobs/$1/RESULT 2> /dev/null" 2> /dev/null | head -n 1 | cut -c1-300; }

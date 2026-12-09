@@ -2,6 +2,8 @@
 # t1598, box side (f202 = OM-F2-GBH02, a TYO2 serving box of sulphur's): the only way a FastH3 device job gets into
 # this box's broker. Users first. It submits only when all of this holds, and exits 75 (nothing submitted) otherwise:
 #   - sulphur's idle signal ($IDLE of lane.env) exits 0: no stream hold, no user job running or pending;
+#   - the serving worker's own /health reads device_ready and worker_up true and nothing in `preparing` (it is not
+#     starting, loading or reloading a model: job 526 of 12-09 went in while the worker was still coming up);
 #   - the broker's status reads whole, shows nothing QUEUED, and nothing RUNNING but the serving worker as ltx-host's own
 #     preemptable job, already past its own time limit (inside it, a job sent now would wait and take the box later);
 #   - no FastH3 job of this lane runs or waits (submit.state, job.lock), and no other submit is under way;
@@ -94,12 +96,26 @@ route() {  # sets ROUTE from $T/ROUTE, or exit 75
 }
 
 idle() { timeout 20 "$IDLE" > $T/tmp/idle.out 2>&1; }
+HEALTH=${HEALTH:-http://127.0.0.1:19090/health}
+health() {  # one line: ok, or what /health shows instead (the ready= check of t1599/submit1599.sh, plus `preparing`)
+  timeout 10 curl -s -m 5 "$HEALTH" 2> /dev/null | python3 -I -c 'import json, sys
+try:
+    d = json.load(sys.stdin)
+    bad = ["%s %s" % (k, d.get(k)) for k in ("device_ready", "worker_up") if d.get(k) is not True]
+    if d.get("preparing"):
+        bad.append("preparing: %s" % str(d["preparing"])[:80])
+    print(", ".join(bad) or "ok")
+except Exception:
+    print("unreadable")' 2> /dev/null
+}
 
 gate() {  # sulphur's idle signal first, the broker's queue last (the freshest read before a submit)
   local s v rc
   [ -x "$IDLE" ] || busy "no idle signal at $IDLE"
   idle; rc=$?
   [ $rc = 0 ] || busy "sulphur's idle signal says stay off (rc $rc): $(tail -n 1 $T/tmp/idle.out | cut -c1-160)"
+  v=$(health); echo "${v:-unreadable}" > $T/tmp/health.out
+  [ "$v" = ok ] || busy "the serving worker is starting, loading or preparing a model (/health: ${v:-unreadable}): stay off"
   s=$(timeout 20 $BR status 2>&1) || busy "the broker status is unreadable"
   v=$(printf '%s\n' "$s" | parse)
   case $v in GO*) GATE=$v ;; *) echo "${v:-BUSY status unreadable}"; exit 75 ;; esac
@@ -109,7 +125,7 @@ mkdir -p $T/tmp
 case $MODE in
 check)
   own; route; gate
-  echo "$GATE; idle: $(tail -n 1 $T/tmp/idle.out | cut -c1-100); route $ROUTE; load $(cut -d' ' -f1 /proc/loadavg)"
+  echo "$GATE; idle: $(tail -n 1 $T/tmp/idle.out | cut -c1-100); health $(cat $T/tmp/health.out); route $ROUTE; load $(cut -d' ' -f1 /proc/loadavg)"
   ;;
 submit)
   TAG=${2:-}; BUDGET=${3:-}; LABEL=${4:-}; PLAN=${5:-}; MORE=${6:-}
@@ -160,6 +176,7 @@ status)
     echo "no job of this lane yet"
   fi
   echo "box: $(timeout 20 $BR status 2>&1 | clean | awk '/^RUNNING/ { r = 1; next } /^QUEUED/ { r = 2; next } /^RECENT/ { r = 0 } r && $1 ~ /^[0-9]+$/ { printf "%s %s; ", (r == 1 ? "runs" : "waits"), substr($0, 1, 70) }')"
+  echo "health: $(health)"
   idle; echo "idle signal rc $?: $(tail -n 1 $T/tmp/idle.out | cut -c1-160); load $(cut -d' ' -f1 /proc/loadavg)"
   ;;
 *) echo "parse, check, submit or status"; exit 2 ;;
