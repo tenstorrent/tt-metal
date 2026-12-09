@@ -1,39 +1,26 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 
-#include "distributed_termination.hpp"
-#include "tt_run/mpi_rank_control.hpp"
+#include "rank_process.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <sys/wait.h>
 #include <unistd.h>
 
-namespace tt::tt_metal::distributed::multihost {
-namespace {
-std::atomic<int> job_rank{-1};
-std::once_flag teardown_once;
-}  // namespace
-
-// Teardown plan P24: a helper this rank forked (a compile worker, a profiler capture) must not outlive the rank. The
-// launcher kills a rank's whole process group on an abort but only reaps the rank on a clean exit, so a helper that
-// ignores SIGTERM lived on; tt-run's session sweep found it on the launch host only, and turned the clean job into a
-// failure. So the rank ends its own group itself, on the clean exit path and the abort path alike: every process in
-// the group this rank leads (PRRTE gives each rank its own) and every descendant gets SIGTERM, a short grace, then
-// SIGKILL. Only for a launched rank (g_launched); a plain pytest never runs it. The simulators (TT_METAL_SIMULATOR)
-// load in-process, so there is no simulator child to end.
-// What this rank left behind: every process in the group it leads (PRRTE gives each rank its own) and every
-// descendant (a helper forked through a wrapper that did not join the group, or when the rank itself sits inside a
-// wrapper's group). Read from /proc; the rank itself is never in the list.
+namespace tt::tt_metal::distributed::multihost::rank_process {
+// Include the group when this rank leads it and descendants even if they changed groups.
 static std::vector<pid_t> own_leftover_processes() {
     const pid_t self = ::getpid();
     std::vector<std::pair<pid_t, pid_t>> parent_of;  // (pid, ppid)
@@ -82,9 +69,7 @@ static std::vector<pid_t> own_leftover_processes() {
     return out;
 }
 
-// TODO(teardown P24, CI): on two CI heads the helper outlived the rank and tt-run's backstop ended it, while both
-// P24 rows pass on the sandbox; the log line below is the first diagnostic from a CI rank (run 44219417923).
-void cleanup_rank_children() {
+void cleanup_children() {
     static std::mutex mutex;
     std::lock_guard lock(mutex);
     auto leftovers = own_leftover_processes();
@@ -143,30 +128,4 @@ void cleanup_rank_children() {
     }
 }
 
-void initialize_rank_teardown(int rank) {
-    job_rank.store(rank);
-    install_termination_handler();
-}
-
-void install_termination_handler() {
-    if (std::getenv("TT_METAL_SIMULATOR") == nullptr) {
-        rank_control::install_stop_handler([] { teardown_rank("SIGTERM"); });
-    }
-}
-
-void teardown_rank(const std::string& reason) {
-    std::call_once(teardown_once, [&] {
-        const auto failure = job_stop::rank_failure();
-        const int code = failure ? failure->code : 128 + SIGTERM;
-        const auto line = "[rank " + std::to_string(job_rank.load()) +
-                          "] teardown initiated: " + (failure ? failure->reason : reason) + "; exiting with code " +
-                          std::to_string(code) + "\n";
-        // Use the cached launcher rank and a direct write. MPI and stdio can be busy on another thread.
-        (void)!::write(STDERR_FILENO, line.data(), line.size());
-        cleanup_rank_children();
-        ::_exit(code);
-    });
-    std::terminate();  // The teardown owner exits the process inside call_once.
-}
-
-}  // namespace tt::tt_metal::distributed::multihost
+}  // namespace tt::tt_metal::distributed::multihost::rank_process

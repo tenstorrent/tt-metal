@@ -705,12 +705,6 @@ def close_mesh_device(mesh_device):
 _rank_pid = None  # the process that installed the rank hooks; a forked child inherits them and must not act
 
 
-def _teardown(reason):
-    """The one place a Python rank goes to leave a job that is stopping or that it failed. For now: say so on
-    stderr and exit (143, or this rank's own failure code); closing the mesh comes later."""
-    ttnn._ttnn.multi_device.teardown(reason)
-
-
 def _fail(exc):
     """This rank failed in Python (an exception unwinding into the mesh close, a KeyboardInterrupt, a sys.exit(n),
     or an uncaught exception): tell its tt-run-rank wrapper why, so it stops the job, then go to teardown."""
@@ -723,7 +717,7 @@ def _fail(exc):
     text = " ".join(str(exc).split("backtrace:")[0].split())[:400]  # the wrapper reads one line
     reason = f"Python exception {type(exc).__name__}{': ' + text if text else ''}"
     ttnn._ttnn.multi_device.fail_rank(code, reason)
-    _teardown(reason)
+    ttnn._ttnn.multi_device.teardown(reason)
 
 
 def _install_rank_hooks():

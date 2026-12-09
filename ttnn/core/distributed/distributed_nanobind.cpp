@@ -46,7 +46,7 @@
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/distributed/tensor_topology.hpp"
 #include "distribution_mode.hpp"
-#include "distributed_termination.hpp"
+#include "rank_process.hpp"
 #include "tt_run/mpi_rank_control.hpp"
 
 #include "ttnn/tensor/types.hpp"
@@ -1193,8 +1193,6 @@ void py_module(nb::module_& mod) {
     // Distributed context bindings (moved from distributed_context.cpp)
     using namespace tt::tt_metal::distributed::multihost;
 
-    // The rank side of a job stop (tt_metal/distributed/multihost/distributed_termination.cpp); the Python signal
-    // handlers that use these live in ttnn/distributed/distributed.py (_install_rank_hooks).
     nb::exception<PeerExitError>(mod, "PeerExitError", PyExc_RuntimeError);
     mod.def(
         "peer_exits",
@@ -1228,9 +1226,9 @@ void py_module(nb::module_& mod) {
         "becomes ``exit_code``. False when the job has no peers or the rank already failed.");
     mod.def(
         "teardown",
-        &teardown_rank,
+        &rank_process::teardown,
         nb::arg("reason"),
-        "Leave a job that is stopping: for now say so on stderr and exit (128 + SIGTERM, or this rank's own code).");
+        "Clean up rank children and exit with the recorded failure code or 128 + SIGTERM.");
     mod.def(
         "revoke_and_shrink",
         []() {
@@ -1247,8 +1245,8 @@ void py_module(nb::module_& mod) {
         )doc");
     mod.def(
         "install_termination_handler",
-        &install_termination_handler,
-        "Install native rank handlers after Python configures its peer-exit hook.");
+        &rank_process::install_termination_handler,
+        "Reattach existing native rank handlers after Python configures its peer-exit hook.");
 
     // Initialize the distributed context
     mod.def(

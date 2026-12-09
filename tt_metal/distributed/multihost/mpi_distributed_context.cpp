@@ -4,7 +4,7 @@
 
 #include "mpi_distributed_context.hpp"
 #include "tt_run/mpi_rank_control.hpp"
-#include "distributed_termination.hpp"
+#include "rank_process.hpp"
 #include "dtype_size.hpp"
 #include <mpi.h>
 #include <mpi-ext.h>
@@ -375,7 +375,7 @@ static void check_wait_interrupted(
         return;
     }
     if (job_stop::stop_signal_seen()) {
-        teardown_rank("SIGTERM");
+        rank_process::teardown("SIGTERM");
     }
     if (cancellable && *cancellable != MPI_REQUEST_NULL) {
         MPI_Cancel(cancellable);
@@ -593,18 +593,18 @@ inline void init_env(int& argc, char**& argv) {
                     if (status != 0 && !job_stop::is_terminating()) {
                         const std::string reason = "exited with code " + std::to_string(status);
                         rank_control::fail(status, reason);
-                        teardown_rank(reason);
+                        rank_process::teardown(reason);
                     }
                     if (job_stop::is_terminating()) {
-                        teardown_rank(job_stop::stop_signal_seen() ? "SIGTERM" : "exited after a failure");
+                        rank_process::teardown(job_stop::stop_signal_seen() ? "SIGTERM" : "exited after a failure");
                     }
                 }
                 if (g_launched) {
-                    cleanup_rank_children();
+                    rank_process::cleanup_children();
                 }
                 MPI_Finalize();
                 if (job_stop::stop_signal_seen()) {
-                    teardown_rank("SIGTERM");
+                    rank_process::teardown("SIGTERM");
                 }
             },
             nullptr);
@@ -639,9 +639,9 @@ inline void init_env(int& argc, char**& argv) {
                         rank_control::fail(1, reason);
                     }
                     if (job_stop::in_rank_wrapper()) {
-                        teardown_rank(stopping ? "SIGTERM" : reason);
+                        rank_process::teardown(stopping ? "SIGTERM" : reason);
                     }
-                    cleanup_rank_children();
+                    rank_process::cleanup_children();
                 }
                 MPI_Abort(MPI_COMM_WORLD, 1);
             }
@@ -673,11 +673,11 @@ void MPIContext::create(int argc, char** argv) {
     if (current_world_) {
         return;
     }
-    // A rank may already be blocked inside MPI_Init_thread when the launch guard stops the job.
+    // Arm STOP before MPI_Init_thread if Open MPI already identifies this as a multi-rank job.
     const char* launch_size = std::getenv("OMPI_COMM_WORLD_SIZE");
-    const char* launch_rank = std::getenv("OMPI_COMM_WORLD_RANK");
-    if (launch_size && launch_rank && std::atoi(launch_size) > 1) {
-        initialize_rank_teardown(std::atoi(launch_rank));
+    const bool multi_rank_launch = launch_size && std::atoi(launch_size) > 1;
+    if (multi_rank_launch) {
+        rank_process::install_termination_handler();
     }
     init_env(argc, argv);
 
@@ -687,7 +687,10 @@ void MPIContext::create(int argc, char** argv) {
     if (job_world_size > 1) {
         int job_rank = 0;
         MPI_CHECK(MPI_Comm_rank(MPI_COMM_WORLD, &job_rank));
-        initialize_rank_teardown(job_rank);
+        rank_process::world_rank.store(job_rank);
+        if (!multi_rank_launch) {
+            rank_process::install_termination_handler();
+        }
     }
     ContextPtr parent = std::make_shared<MPIContext>(MPI_COMM_WORLD)->duplicate();
 
@@ -1189,7 +1192,7 @@ void MPIContext::translate_ranks_to_other_ctx(
 
 void MPIContext::abort(int error_code) const {
     if (g_launched) {
-        cleanup_rank_children();  // P24: the abort path ends this rank's helpers too
+        rank_process::cleanup_children();  // P24: the abort path ends this rank's helpers too
     }
     if (size_ <= 1) {
         // Teardown plan P31: a singleton has no peers to end; an MPI_Abort here would only skip the atexit that removes
@@ -1202,7 +1205,7 @@ void MPIContext::abort(int error_code) const {
         const std::string reason = "abort(" + std::to_string(error_code) + ")";
         rank_control::fail(error_code, reason);
         if (job_stop::in_rank_wrapper()) {
-            teardown_rank(reason);
+            rank_process::teardown(reason);
         }
     }
     MPI_Abort(comm_, error_code);
