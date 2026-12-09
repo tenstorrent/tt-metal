@@ -153,3 +153,55 @@ Rule, written first: `RULE-BF16.md` (commit a6e5f65dda83). Driver: `bf16/bf16ref
      goes: `cpu1659` stays until the HyperFlow fetch (ledger entry 8728), the lane folder stays (entry 8470).
   5. Hand off `waiting` on `hf1659.rc` for the HyperFlow read (rule and steps in the sections above).
 - The per-block compare does not start here: it waits for the coordinator's written go (named as a follow-up).
+
+## Run 6398, 16:50 EST 12-09: the bf16 forward moved to yyz2-c31u02
+
+Order: the coordinator's correction of 16:34 EST 12-09 wins over its 16:28 EST word: start NO work on
+yyz2-c21u08 (no CPU or file work, no ssh look) until the coordinator passes Quad's word that the box is
+back at 32 chips; run the bf16 forward on yyz2-c31u02 if no other FastH3 render runs there.
+
+Done (all EST 12-09):
+- 16:35 both old chains stopped before anything started on yyz2-c21u08: `hf1659` (HyperFlow twin) and
+  `bf16-1659` (the bf16 forward on that box). Quad told in reply note b636d0be7932346a.
+  `/home/smarton/fasth3/data/t1659/gobf16.free` is stale: remove it before any relaunch of
+  `bf16/gobf16.sh`.
+- 16:41 look at yyz2-c31u02 (host bh-glx-803-c31u02): 64 CPUs, load 119 (Quad's check bursts at nice
+  19), 496 GB memory free, 745 GB free on /mnt/raid, no other FastH3 render; occupancy free.
+- 16:45 note to Quad 0f9206399e9e680c (what runs, CPUs 40-63 at nice 19, up to 200 GB, the pause file).
+  Change ledger entry #8772 on yyz2-c31u02 (undo: `ssh yyz2-c31u02 rm -rf /mnt/raid/smarton/fasth3-t1659`).
+- 16:47 chain `bf16c31-1659` launched (`ttp detach`, run 6398): `c31/gobf16c31.sh` on blx04 stages
+  `/home/smarton/fasth3/data/t1659/stage/fasth3-bf16c31/` to
+  `yyz2-c31u02:/mnt/raid/smarton/fasth3-t1659/cpubf16`, starts `bin/jobbf16c31.sh` there (venv by uv,
+  tokenless fetch of the H3 parts and the LightX2V adapter with sha256 checks, a load gate of at most
+  45 min, then the forward at nice 19 on CPUs 40-63, 24 threads, a saved state every 5 blocks), polls
+  every 300 s and fetches `forward00.pt` + `DONE` into `/home/smarton/fasth3/data/t1659/bf16-lxr-fl-s44/`.
+  16:49: staged, launch 1, venv built, 79 GB of about 140 GB fetched, job alive.
+- Scripts: commit c539df7aaac5 (`c31/gobf16c31.sh`, `c31/jobbf16c31.sh`, `c31/statusbf16c31.sh`).
+  If the job script changes, rebuild the stage copy and its `MANIFEST.sha256`.
+
+Where to look:
+- chain log `/home/smarton/fasth3/data/t1659/gobf16c31.log`, last status `.../gobf16c31.last`,
+  markers `.../bf16c31-started/` (`told ledger staged launches launched`, at the end `fetched`, or
+  `FAILED` / `DEADLINE`); detach rc `tt-project/state/runs/6398/bf16c31-1659.rc`.
+- on the box: `$T/detach/bf16.log`, `$T/bf16-lxr-fl-s44/{run.log,progress.jsonl}`; an owner pauses the
+  job with `touch $T/stop` (the job leaves with 75 after its next saved state; the chain waits while the
+  file is there).
+- one status read: `ttp lock --shared yyz2-c31u02 -- timeout 100 ssh yyz2-c31u02 bash
+  /mnt/raid/smarton/fasth3-t1659/cpubf16/bin/statusbf16c31.sh`.
+
+Next step at the wake (rc file exists):
+1. rc 0 and marker `fetched`: `tt-project/harness/bin/fasth3-cpu
+   /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t1659/bf16/rowbf16.py` (the row by
+   RULE-BF16.md: bf16 against fp32 over latent frames 12-42 beside the device's 0.7363, device against
+   bf16, the 0-11 and 43-71 pools). Write the `FIRST:` line and the one line on a visible defect of the
+   device clip `/home/smarton/fasth3/data/t1524/lxr-fl/` against the reference's frames
+   `/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/frames/` (frames, what, crops).
+2. Then remove the box folder (undo of ledger #8772, under `ttp lock --shared yyz2-c31u02 --`) and
+   `ttp machines change close 8772`.
+3. rc 3 (`DEADLINE`) or 4 (`FAILED`): read the chain log and the last status, quote the job log's last
+   20 lines and its first error line, fix or move.
+4. HyperFlow twin render: only on yyz2-c21u08, after the coordinator passes Quad's word that it is back
+   at 32 chips: `env YIELD_TOLD=1 LOOK_GAP_S=600 DISK_GB=20 HOST_WAIT_S=172800 bash
+   tt-project/t1659/bean/go1659.sh` under `ttp detach ... --idle-ok ...`; then the read (rule within 2
+   levels at frames 0, 8, 24), undo ledger #8728.
+5. The per-block compare of forward 1 does not start before the coordinator's written go.
