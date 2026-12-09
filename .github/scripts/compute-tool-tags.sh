@@ -49,9 +49,19 @@ OPENMPI_HASH=$(cat dockerfile/scripts/install-openmpi.sh .github/scripts/install
 # digest plus the LABELs its Dockerfile.tools stage adds. Hash that stage
 # text and the digest ARG, so changing either gives a new tag instead of
 # leaving the old image in place under the same one.
+# The stage runs from its FROM line to the next FROM or EOF; an empty match
+# (header renamed or reformatted) is an error, not a hash of the ARG alone.
+DOCKERFILE_FRONTEND_STAGE=$(awk '
+    /^FROM / { if (s) exit; if (/ AS dockerfile-frontend$/) s = 1 }
+    s
+' dockerfile/Dockerfile.tools)
+if [ -z "$DOCKERFILE_FRONTEND_STAGE" ]; then
+    echo "::error file=dockerfile/Dockerfile.tools::no 'FROM ... AS dockerfile-frontend' stage found" >&2
+    exit 1
+fi
 DOCKERFILE_FRONTEND_HASH=$({
     grep -E "^ARG DOCKERFILE_FRONTEND_DIGEST=" dockerfile/Dockerfile.tools
-    awk '/^FROM .* AS dockerfile-frontend$/ {s=1} s && /^$/ {exit} s' dockerfile/Dockerfile.tools
+    printf '%s\n' "$DOCKERFILE_FRONTEND_STAGE"
 } | sha1sum | cut -d' ' -f1 | head -c 12)
 
 # Generate canonical tags: ghcr.io/<repo>/tt-metalium/tools/<tool>:<version>-<hash>
