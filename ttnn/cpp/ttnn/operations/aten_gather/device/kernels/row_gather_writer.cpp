@@ -51,30 +51,34 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "row_gather_common.hpp"
+#include "aten_gather_args.hpp"
 
 using namespace row_gather;
 
 void kernel_main() {
+    namespace ct = ::aten_gather::row_gather::writer_ct;
+    namespace common = ::aten_gather::row_gather::writer_common;
+    namespace rt = ::aten_gather::row_gather::writer_rt;
     // ---- compile-time args ----
-    constexpr uint32_t cb_staging = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t out_depth = get_compile_time_arg_val(2);     // cb_output_tiles slots (knob)
-    constexpr uint32_t staging_rows = get_compile_time_arg_val(3);  // rows per cb_staging page (knob)
-    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(4);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t slot_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t header_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(8);
+    constexpr uint32_t cb_staging = get_compile_time_arg_val(ct::CB_STAGING);
+    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(ct::CB_OUTPUT_TILES);
+    constexpr uint32_t out_depth = get_compile_time_arg_val(ct::OUT_DEPTH);        // cb_output_tiles slots (knob)
+    constexpr uint32_t staging_rows = get_compile_time_arg_val(ct::STAGING_ROWS);  // rows per cb_staging page (knob)
+    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(ct::FACE_ROW_BYTES);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(ct::FACE_BYTES);
+    constexpr uint32_t slot_bytes = get_compile_time_arg_val(ct::SLOT_BYTES);
+    constexpr uint32_t header_bytes = get_compile_time_arg_val(ct::HEADER_BYTES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
     // reader's rows of a full page (knob; 0: the writer moves every row and cb_output_tiles stays writer-private)
-    constexpr uint32_t reader_move_rows = get_compile_time_arg_val(9);
+    constexpr uint32_t reader_move_rows = get_compile_time_arg_val(ct::READER_MOVE_ROWS);
     // valid columns of the last tile column (TILE_WIDTH: aligned; see row_gather_common.hpp, non-aligned widths)
-    constexpr uint32_t last_cols = get_compile_time_arg_val(10);
-    constexpr uint32_t elem_bytes = get_compile_time_arg_val(11);
+    constexpr uint32_t last_cols = get_compile_time_arg_val(ct::LAST_COLS);
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(ct::ELEM_BYTES);
     // direct: the reader reads every row straight into the slot (no staging pages, no moves here)
-    constexpr bool direct = get_compile_time_arg_val(12) != 0;
+    constexpr bool direct = get_compile_time_arg_val(ct::DIRECT) != 0;
     // sparse_write (R7): this kernel writes only the padding rows; the reader writes the valid rows (see above)
-    constexpr bool sparse_write = get_compile_time_arg_val(13) != 0;
-    constexpr auto out_args = TensorAccessorArgs<14>();
+    constexpr bool sparse_write = get_compile_time_arg_val(ct::SPARSE_WRITE) != 0;
+    constexpr auto out_args = TensorAccessorArgs<ct::COUNT>();
     constexpr bool split_moves = reader_move_rows > 0;
     constexpr bool handshake = split_moves || direct;  // cb_output_tiles is a reader -> writer CB
 
@@ -89,12 +93,12 @@ void kernel_main() {
     static_assert(!sparse_write || (!handshake && last_cols == TILE_WIDTH), "sparse_write: staged, aligned, no moves");
 
     // ---- runtime args ----
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t tensor_rows = get_arg_val<uint32_t>(1);
-    const uint32_t tensor_row_tiles = get_arg_val<uint32_t>(2);
-    const uint32_t tensor_col_tiles = get_arg_val<uint32_t>(3);
-    const uint32_t core_first_tile = get_arg_val<uint32_t>(4);
-    const uint32_t core_num_tiles = get_arg_val<uint32_t>(5);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(common::OUT_ADDR);
+    const uint32_t tensor_rows = get_common_arg_val<uint32_t>(common::TENSOR_ROWS);
+    const uint32_t tensor_row_tiles = get_common_arg_val<uint32_t>(common::TENSOR_ROW_TILES);
+    const uint32_t tensor_col_tiles = get_common_arg_val<uint32_t>(common::TENSOR_COL_TILES);
+    const uint32_t core_first_tile = get_arg_val<uint32_t>(rt::FIRST_TILE);
+    const uint32_t core_num_tiles = get_arg_val<uint32_t>(rt::NUM_TILES);
 
     if (core_num_tiles == 0) {
         return;
@@ -180,7 +184,7 @@ void kernel_main() {
             }
             if constexpr (direct) {
                 MaybeDeviceZoneScope("rg_w_place");  // direct: only the zeros' barrier (the reader fills the rows)
-                noc.write_zeros_l1_barrier();  // the padding zeros (the reader's reads fill the other bytes)
+                noc.write_zeros_l1_barrier();        // the padding zeros (the reader's reads fill the other bytes)
             } else {
                 MaybeDeviceZoneScope("rg_w_place");  // per staging page: wait for its spans, this RISC's moves
                 for (uint32_t t0 = 0; t0 < seg.block_rows; t0 += staging_rows) {

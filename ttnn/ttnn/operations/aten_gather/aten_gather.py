@@ -3,8 +3,10 @@
 
 """aten_gather — torch.gather / torch.index_select / F.embedding on ttnn device tensors, as one fused program.
 
-Registry model (eval/op_template.py): INPUT_TAGGERS, SUPPORTED, EXCLUSIONS and validate() are declared inline below;
-the public entry point calls validate() first. INVALID is not declared here (it lives in the golden feature_spec.py).
+The operation is the native C++ ttnn.aten_gather (ttnn/cpp/ttnn/operations/aten_gather), which checks this support
+contract and refuses inputs outside it with the same exceptions (ValueError, UnsupportedAxisValue, SupportRefusal).
+Registry model (eval/op_template.py): INPUT_TAGGERS, SUPPORTED, EXCLUSIONS and validate() are declared inline below
+for checking the contract without dispatching. INVALID is not declared here (it lives in the golden feature_spec.py).
 
 Built regimes (bfloat16 / float32 / int32, tile-aligned and non-aligned widths), one compile-time variant each, chosen
 by select_variant from the tags:
@@ -36,9 +38,7 @@ import math
 
 import ttnn
 
-from ttnn.operations._op_contract import ExcludedCell, SupportRefusal, UnsupportedAxisValue
-
-from .aten_gather_program_descriptor import RESIDENT_BUDGET_BYTES, create_program_descriptor, gather_geometry
+from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
 
 # ---------------------------------------------------------------------------
@@ -227,62 +227,8 @@ def validate(x, dim, index, *, mode, memory_config=None):
 
 
 # ---------------------------------------------------------------------------
-# Regime selection (host, compile time; reads tags and shapes only — never the grid, never index values)
+# Public entry point: the registered C++ operation (regime selection and the resident-budget SupportRefusal live in
+# its planner)
 # ---------------------------------------------------------------------------
 
-_GATHER_REGIMES = {"cols": "gather_cols_staged_row", "rows": "gather_rows", "outer": "gather_outer"}
-
-
-def select_variant(axes, inputs, elem_bytes):
-    """The regime of a SUPPORTED cell. gather: the staged regime of its dim kind, admitted only when the block it
-    stages (x's tile row / tile column / the x.size(d) tiles at one tile position) is resident in L1 — the resident
-    predicate, from shapes (the streamed regimes, e.g. gather_cols_streamed_row, are deferred: a support refusal)."""
-    if axes["mode"] == "gather":
-        regime = _GATHER_REGIMES[axes["dim_kind"]]
-        _, x_shape, dim, index_shape = inputs
-        stage = gather_geometry(regime, x_shape, index_shape, dim, elem_bytes)["stage_bytes"]
-        if stage > RESIDENT_BUDGET_BYTES:
-            raise SupportRefusal(
-                f"aten_gather: {regime} stages {stage} B per block, over the {RESIDENT_BUDGET_BYTES}-B resident budget "
-                "(the streamed regime is deferred)"
-            )
-        return regime
-    if axes["dim_kind"] == "rows" and axes["mode"] in ("embedding", "index_select"):
-        return "row_gather"  # rows of x's matrices (the table) move
-    if axes["mode"] == "index_select" and axes["dim_kind"] == "outer":
-        return "tile_gather"  # whole tiles move
-    if axes["mode"] == "index_select" and axes["dim_kind"] == "cols":
-        return "col_select"  # single columns move
-    raise AssertionError(f"aten_gather: unreachable: validate() refused the cell {axes}")
-
-
-# ---------------------------------------------------------------------------
-# Public entry point
-# ---------------------------------------------------------------------------
-
-
-def aten_gather(
-    x: ttnn.Tensor,
-    dim: int,
-    index: ttnn.Tensor,
-    *,
-    mode: str,
-    memory_config: ttnn.MemoryConfig = None,
-) -> ttnn.Tensor:
-    """torch.gather / torch.index_select / F.embedding (mode) on device tensors, bit for bit, as one program."""
-    axes = validate(x, dim, index, mode=mode, memory_config=memory_config)
-
-    device = x.device()
-    out_shape = output_shape(_inputs(x, dim, index, mode))
-    output = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(list(out_shape)),
-        x.dtype,
-        ttnn.TILE_LAYOUT,
-        device,
-        memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG,
-    )
-
-    variant = select_variant(axes, _inputs(x, dim, index, mode), x.element_size())
-    descriptor = create_program_descriptor(variant, x, int(dim), index, output, mode)
-    # Output tensor last.
-    return ttnn.generic_op([x, index, output], descriptor)
+aten_gather = ttnn.aten_gather

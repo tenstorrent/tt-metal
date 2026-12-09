@@ -85,6 +85,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "gather_common.hpp"
 #include "gather_group_share.hpp"
+#include "aten_gather_args.hpp"
 
 using namespace gather;
 
@@ -126,40 +127,43 @@ FORCE_INLINE void share_stage_row(
 }
 
 void kernel_main() {
+    namespace ct = ::aten_gather::gather_staged::reader_ct;
+    namespace common = ::aten_gather::gather_staged::reader_common;
+    namespace rt = ::aten_gather::gather_staged::reader_rt;
     // ---- compile-time args ----
-    constexpr uint32_t regime = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_idx = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_stage = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_out = get_compile_time_arg_val(3);
-    constexpr uint32_t idx_depth = get_compile_time_arg_val(4);    // cb_idx pages (knob)
-    constexpr uint32_t stage_depth = get_compile_time_arg_val(5);  // cb_stage pages (knob, 1 or 2)
-    constexpr bool writer_picks = get_compile_time_arg_val(6) != 0;
-    constexpr uint32_t elem_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(8);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(9);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(10);
-    constexpr uint32_t ids_face_row_bytes = get_compile_time_arg_val(11);
-    constexpr uint32_t ids_face_bytes = get_compile_time_arg_val(12);
-    constexpr uint32_t idx_page_bytes = get_compile_time_arg_val(13);  // one index tile
-    constexpr uint32_t stage_page_bytes = get_compile_time_arg_val(14);
-    constexpr uint32_t landing_align = get_compile_time_arg_val(15);
-    constexpr bool compact = get_compile_time_arg_val(16) != 0;
-    constexpr uint32_t max_reads_per_trid = get_compile_time_arg_val(17);
-    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(18);
-    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(19);
-    constexpr uint32_t pick_batch = get_compile_time_arg_val(20);  // elements per pick batch (knob)
-    constexpr uint32_t last_cols = get_compile_time_arg_val(21);   // valid columns of the last output tile column
-    constexpr uint32_t gather_sem_id = get_compile_time_arg_val(22);  // shared stage: the root's slice counter
+    constexpr uint32_t regime = get_compile_time_arg_val(ct::REGIME);
+    constexpr uint32_t cb_idx = get_compile_time_arg_val(ct::CB_IDX);
+    constexpr uint32_t cb_stage = get_compile_time_arg_val(ct::CB_STAGE);
+    constexpr uint32_t cb_out = get_compile_time_arg_val(ct::CB_OUT);
+    constexpr uint32_t idx_depth = get_compile_time_arg_val(ct::IDX_DEPTH);      // cb_idx pages (knob)
+    constexpr uint32_t stage_depth = get_compile_time_arg_val(ct::STAGE_DEPTH);  // cb_stage pages (knob, 1 or 2)
+    constexpr bool writer_picks = get_compile_time_arg_val(ct::WRITER_PICKS) != 0;
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(ct::ELEM_BYTES);
+    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(ct::FACE_ROW_BYTES);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(ct::FACE_BYTES);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
+    constexpr uint32_t ids_face_row_bytes = get_compile_time_arg_val(ct::IDS_FACE_ROW_BYTES);
+    constexpr uint32_t ids_face_bytes = get_compile_time_arg_val(ct::IDS_FACE_BYTES);
+    constexpr uint32_t idx_page_bytes = get_compile_time_arg_val(ct::IDX_PAGE_BYTES);  // one index tile
+    constexpr uint32_t stage_page_bytes = get_compile_time_arg_val(ct::STAGE_PAGE_BYTES);
+    constexpr uint32_t landing_align = get_compile_time_arg_val(ct::LANDING_ALIGN);
+    constexpr bool compact = get_compile_time_arg_val(ct::COMPACT) != 0;
+    constexpr uint32_t max_reads_per_trid = get_compile_time_arg_val(ct::MAX_READS_PER_TRID);
+    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(ct::X_PAGE_BYTES);
+    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(ct::INDEX_PAGE_BYTES);
+    constexpr uint32_t pick_batch = get_compile_time_arg_val(ct::PICK_BATCH);  // elements per pick batch (knob)
+    constexpr uint32_t last_cols = get_compile_time_arg_val(ct::LAST_COLS);    // valid columns of the last tile col
+    constexpr uint32_t gather_sem_id = get_compile_time_arg_val(ct::GATHER_SEM_ID);  // shared stage: root counter
     // index tiles with at most this many valid rows read only their valid face rows (two runs) instead of one span
-    constexpr uint32_t idx_face_rows_max = get_compile_time_arg_val(23);
+    constexpr uint32_t idx_face_rows_max = get_compile_time_arg_val(ct::IDX_FACE_ROWS_MAX);
     // sparse writes (Perf 1 I3): open the writer's padding gate once this core's first-stage reads have landed
-    constexpr bool pad_gate = get_compile_time_arg_val(24) != 0;
-    constexpr uint32_t gate_sem_id = get_compile_time_arg_val(25);
+    constexpr bool pad_gate = get_compile_time_arg_val(ct::PAD_GATE) != 0;
+    constexpr uint32_t gate_sem_id = get_compile_time_arg_val(ct::GATE_SEM_ID);
     // Perf 1 / I4 (pick_loop): more pickers
-    constexpr uint32_t cum1 = get_compile_time_arg_val(26);       // this RISC picks face rows [0, cum1 * 2vr / 256)
-    constexpr uint32_t num_trisc = get_compile_time_arg_val(27);  // TRISC pickers (0: none)
-    constexpr uint32_t cb_ready = get_compile_time_arg_val(28);   // its tiles_received = tiles ready for the TRISCs
-    constexpr auto x_args = TensorAccessorArgs<29>();
+    constexpr uint32_t cum1 = get_compile_time_arg_val(ct::CUM1);            // this RISC: face rows [0, cum1 2vr/256)
+    constexpr uint32_t num_trisc = get_compile_time_arg_val(ct::NUM_TRISC);  // TRISC pickers (0: none)
+    constexpr uint32_t cb_ready = get_compile_time_arg_val(ct::CB_READY);    // tiles ready for the TRISCs
+    constexpr auto x_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto index_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     // stage_row_block's shared realization (R5): present only when the host attached the channel
     constexpr auto stage_mcast = dataflow_kernel_lib::McastArgs<
@@ -192,26 +196,26 @@ void kernel_main() {
     static_assert(idx_face_rows_max <= FACE_HEIGHT, "the two face-row runs cover faces 0 / 1 only");
 
     // ---- runtime args ----
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t index_addr = get_arg_val<uint32_t>(1);
-    const Geometry g = Geometry::load(2);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
+    const uint32_t index_addr = get_common_arg_val<uint32_t>(common::INDEX_ADDR);
+    const Geometry g = Geometry::load(rt::GEOMETRY);
     // shared stage: this core's slice [slice_first, slice_first + slice_units) of the row's units u = h * X + s
     // (tile half h, x tile s; a unit is 2 * face_stride bytes at u * 2 * face_stride of the row buffer)
-    const uint32_t slice_first = get_arg_val<uint32_t>(2 + Geometry::WORDS);
-    const uint32_t slice_units = get_arg_val<uint32_t>(3 + Geometry::WORDS);
-    const uint32_t root_x = get_arg_val<uint32_t>(4 + Geometry::WORDS);  // the root core (NoC coordinates)
-    const uint32_t root_y = get_arg_val<uint32_t>(5 + Geometry::WORDS);
-    const uint32_t gathered = get_arg_val<uint32_t>(6 + Geometry::WORDS);  // root: P - 1 slices to wait for; else 0
+    const uint32_t slice_first = get_arg_val<uint32_t>(rt::SLICE_FIRST);
+    const uint32_t slice_units = get_arg_val<uint32_t>(rt::SLICE_UNITS);
+    const uint32_t root_x = get_arg_val<uint32_t>(rt::ROOT_X);  // the root core (NoC coordinates)
+    const uint32_t root_y = get_arg_val<uint32_t>(rt::ROOT_Y);
+    const uint32_t gathered = get_arg_val<uint32_t>(rt::GATHERED);  // root: P - 1 slices to wait for; else 0
     // I6: per block ordinal j < 2 (its fresh cb_stage slot j): the group's participants [p0, p1) (walk positions; the
     // common RT args hold their NoC coordinates), the first participant's slot for the key (the rest use slot 0), and
     // this core's slice [u0, u0 + nu) of the stage's units. p1 - p0 >= 2: shared.
-    constexpr uint32_t GS_BASE = 7 + Geometry::WORDS;
+    static_assert(rt::GEOMETRY + Geometry::WORDS == rt::SLICE_FIRST, "the args header's Geometry block");
     uint32_t gs_me = 0;
-    GsBlock gsb[2] = {};
+    GsBlock gsb[::aten_gather::GS_BLOCKS] = {};
     if constexpr (gs_share) {  // a program with no group loads none of these words
-        gs_me = get_arg_val<uint32_t>(GS_BASE);
-        for (uint32_t j = 0; j < 2; ++j) {
-            gsb[j] = GsBlock::load(GS_BASE + 1 + GsBlock::WORDS * j);
+        gs_me = get_arg_val<uint32_t>(rt::GS_ME);
+        for (uint32_t j = 0; j < ::aten_gather::GS_BLOCKS; ++j) {
+            gsb[j] = GsBlock::load(rt::GS_BLOCK0 + GsBlock::WORDS * j);
         }
     }
     auto gs_shared = [&](uint32_t n) -> bool { return gs_share && n < 2 && gsb[n].p1 - gsb[n].p0 >= 2; };
@@ -386,7 +390,7 @@ void kernel_main() {
         // the writer pushes its (NoC1) peers' copies from the landed slice (a local flag)
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(gs_landed0 + n)) = 1;
         MaybeDeviceZoneScope("gs_push");  // the slice's writes to this RISC's (NoC0) peers, their acks, the counts
-        gs_push_slice<0u>(noc, gsb[n], gs_me, stage_slot(n), stage_base, stage_page_bytes, gs_sem0);
+        gs_push_slice<0u>(noc, gsb[n], gs_me, stage_slot(n), stage_base, stage_page_bytes, gs_sem0, common::NOC_TABLE);
     };
 
     // ---- schedule ----

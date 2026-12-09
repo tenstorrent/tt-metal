@@ -72,6 +72,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "row_gather_common.hpp"
+#include "aten_gather_args.hpp"
 
 using namespace row_gather;
 
@@ -102,43 +103,46 @@ FORCE_INLINE void broadcast_ids(
 }
 
 void kernel_main() {
+    namespace ct = ::aten_gather::row_gather::reader_ct;
+    namespace common = ::aten_gather::row_gather::reader_common;
+    namespace rt = ::aten_gather::row_gather::reader_rt;
     // ---- compile-time args ----
-    constexpr uint32_t cb_ids = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_staging = get_compile_time_arg_val(1);
-    constexpr uint32_t ids_depth = get_compile_time_arg_val(2);      // cb_ids pages (knob)
-    constexpr uint32_t staging_depth = get_compile_time_arg_val(3);  // cb_staging pages (knob)
-    constexpr uint32_t staging_rows = get_compile_time_arg_val(4);   // rows per cb_staging page (knob)
-    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t face_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t span_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t slot_bytes = get_compile_time_arg_val(8);
-    constexpr uint32_t header_bytes = get_compile_time_arg_val(9);
-    constexpr uint32_t landing_align = get_compile_time_arg_val(10);
-    constexpr uint32_t ids_face_row_bytes = get_compile_time_arg_val(11);
-    constexpr uint32_t ids_face_bytes = get_compile_time_arg_val(12);
-    constexpr uint32_t ids_span_bytes = get_compile_time_arg_val(13);  // also the cb_ids page size
-    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(14);
-    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(15);
-    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(16);
+    constexpr uint32_t cb_ids = get_compile_time_arg_val(ct::CB_IDS);
+    constexpr uint32_t cb_staging = get_compile_time_arg_val(ct::CB_STAGING);
+    constexpr uint32_t ids_depth = get_compile_time_arg_val(ct::IDS_DEPTH);          // cb_ids pages (knob)
+    constexpr uint32_t staging_depth = get_compile_time_arg_val(ct::STAGING_DEPTH);  // cb_staging pages (knob)
+    constexpr uint32_t staging_rows = get_compile_time_arg_val(ct::STAGING_ROWS);    // rows per cb_staging page
+    constexpr uint32_t face_row_bytes = get_compile_time_arg_val(ct::FACE_ROW_BYTES);
+    constexpr uint32_t face_bytes = get_compile_time_arg_val(ct::FACE_BYTES);
+    constexpr uint32_t span_bytes = get_compile_time_arg_val(ct::SPAN_BYTES);
+    constexpr uint32_t slot_bytes = get_compile_time_arg_val(ct::SLOT_BYTES);
+    constexpr uint32_t header_bytes = get_compile_time_arg_val(ct::HEADER_BYTES);
+    constexpr uint32_t landing_align = get_compile_time_arg_val(ct::LANDING_ALIGN);
+    constexpr uint32_t ids_face_row_bytes = get_compile_time_arg_val(ct::IDS_FACE_ROW_BYTES);
+    constexpr uint32_t ids_face_bytes = get_compile_time_arg_val(ct::IDS_FACE_BYTES);
+    constexpr uint32_t ids_span_bytes = get_compile_time_arg_val(ct::IDS_SPAN_BYTES);  // also the cb_ids page size
+    constexpr uint32_t x_page_bytes = get_compile_time_arg_val(ct::X_PAGE_BYTES);
+    constexpr uint32_t index_page_bytes = get_compile_time_arg_val(ct::INDEX_PAGE_BYTES);
+    constexpr uint32_t cb_output_tiles = get_compile_time_arg_val(ct::CB_OUTPUT_TILES);
     // reader's rows of a full page (knob; the host passes 0 when no page of the shape splits: no handshake at all)
-    constexpr uint32_t reader_move_rows = get_compile_time_arg_val(17);
-    constexpr uint32_t ids_split_read = get_compile_time_arg_val(18);  // ids of > 16 rows: two face-row reads (knob)
+    constexpr uint32_t reader_move_rows = get_compile_time_arg_val(ct::READER_MOVE_ROWS);
+    constexpr uint32_t ids_split_read = get_compile_time_arg_val(ct::IDS_SPLIT_READ);  // ids of > 16 rows: 2 reads
     // valid columns of the last tile column (TILE_WIDTH: x's width is tile-aligned; else only those columns' bytes move
     // and the padding columns are zeroed, see row_gather_common.hpp)
-    constexpr uint32_t last_cols = get_compile_time_arg_val(19);
-    constexpr uint32_t elem_bytes = get_compile_time_arg_val(20);
+    constexpr uint32_t last_cols = get_compile_time_arg_val(ct::LAST_COLS);
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(ct::ELEM_BYTES);
     // direct: no staging — each row's face-row parts are read straight into the output slot (cb_output_tiles, a ring
     // of out_depth slots of tile_bytes): legal when the source is congruent with the slot row — 4-byte dtypes from
     // DRAM (a 64-B face row is always 64-B congruent)
-    constexpr bool direct = get_compile_time_arg_val(21) != 0;
-    constexpr uint32_t out_depth = get_compile_time_arg_val(22);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(23);
+    constexpr bool direct = get_compile_time_arg_val(ct::DIRECT) != 0;
+    constexpr uint32_t out_depth = get_compile_time_arg_val(ct::OUT_DEPTH);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(ct::TILE_BYTES);
     // ids_broadcast: bytes per key in the broadcast slot (one ids face row of a tile row's face 0 / 2 half + its
     // face 1 / 3 row: the split-read layout)
-    constexpr uint32_t ids_key_bytes = get_compile_time_arg_val(24);
+    constexpr uint32_t ids_key_bytes = get_compile_time_arg_val(ct::IDS_KEY_BYTES);
     // sparse_write (R7): this kernel writes the valid rows to the output itself (see above)
-    constexpr bool sparse_write = get_compile_time_arg_val(25) != 0;
-    constexpr auto x_args = TensorAccessorArgs<26>();
+    constexpr bool sparse_write = get_compile_time_arg_val(ct::SPARSE_WRITE) != 0;
+    constexpr auto x_args = TensorAccessorArgs<ct::COUNT>();
     constexpr bool split_moves = reader_move_rows > 0;
     constexpr auto index_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();  // sparse_write only
@@ -180,22 +184,24 @@ void kernel_main() {
     static_assert(face_row_bytes % NOC_DRAM_WRITE_ALIGNMENT_BYTES == 0, "sparse face-row writes keep 16-B congruence");
 
     // ---- runtime args ----
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t index_addr = get_arg_val<uint32_t>(1);
-    const uint32_t table_rows = get_arg_val<uint32_t>(2);  // V: clamp bound
-    const uint32_t tensor_rows = get_arg_val<uint32_t>(3);
-    const uint32_t tensor_row_tiles = get_arg_val<uint32_t>(4);
-    const uint32_t tensor_col_tiles = get_arg_val<uint32_t>(5);
-    const uint32_t core_first_tile = get_arg_val<uint32_t>(6);
-    const uint32_t core_num_tiles = get_arg_val<uint32_t>(7);
-    const uint32_t x_matrix_pages = get_arg_val<uint32_t>(8);  // x pages per output matrix's source (0: one table)
-    const uint32_t ids_rows = get_arg_val<uint32_t>(9);        // distinct ids rows (output matrix m uses m % ids_rows)
-    const uint32_t ids_b = get_arg_val<uint32_t>(10);          // ids rows per ids matrix (the index's dim -2)
-    const uint32_t ids_row_tiles = get_arg_val<uint32_t>(11);  // ceil(ids_b / 32)
-    const uint32_t ids_col_tiles = get_arg_val<uint32_t>(12);  // ceil(T / 32)
-    const uint32_t ids_keys = get_arg_val<uint32_t>(13);       // ids_broadcast: leading row tiles the root reads
-    const uint32_t out_addr = get_arg_val<uint32_t>(14);       // sparse_write: the output (else unused)
-    const bool ids_bcast = decltype(ids_mcast)::active && ids_keys > 0;  // once per call, never per tile
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
+    const uint32_t index_addr = get_common_arg_val<uint32_t>(common::INDEX_ADDR);
+    const uint32_t table_rows = get_common_arg_val<uint32_t>(common::TABLE_ROWS);  // V: clamp bound
+    const uint32_t tensor_rows = get_common_arg_val<uint32_t>(common::TENSOR_ROWS);
+    const uint32_t tensor_row_tiles = get_common_arg_val<uint32_t>(common::TENSOR_ROW_TILES);
+    const uint32_t tensor_col_tiles = get_common_arg_val<uint32_t>(common::TENSOR_COL_TILES);
+    const uint32_t core_first_tile = get_arg_val<uint32_t>(rt::FIRST_TILE);
+    const uint32_t core_num_tiles = get_arg_val<uint32_t>(rt::NUM_TILES);
+    // x pages per output matrix's source (0: one table)
+    const uint32_t x_matrix_pages = get_common_arg_val<uint32_t>(common::X_MATRIX_PAGES);
+    // distinct ids rows (output matrix m uses m % ids_rows)
+    const uint32_t ids_rows = get_common_arg_val<uint32_t>(common::IDS_ROWS);
+    const uint32_t ids_b = get_common_arg_val<uint32_t>(common::IDS_B);                  // ids rows per ids matrix
+    const uint32_t ids_row_tiles = get_common_arg_val<uint32_t>(common::IDS_ROW_TILES);  // ceil(ids_b / 32)
+    const uint32_t ids_col_tiles = get_common_arg_val<uint32_t>(common::IDS_COL_TILES);  // ceil(T / 32)
+    const uint32_t ids_keys = get_common_arg_val<uint32_t>(common::IDS_KEYS);  // ids_broadcast: leading row tiles
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(common::OUT_ADDR);  // sparse_write: the output
+    const bool ids_bcast = decltype(ids_mcast)::active && ids_keys > 0;        // once per call, never per tile
 
     if (core_num_tiles == 0) {
         return;
@@ -215,33 +221,29 @@ void kernel_main() {
     // The block_rows ids of output tile row R whose ids row is (l, b) of the index viewed as (L, ids_b, T) into L1 at
     // dst (the caller tags the reads): split = the face 0 / 2 row and (> 16 rows) the face 1 / 3 row landed right after
     // it, else the 1088-B span.
-    auto issue_ids_read = [&](uint32_t l,
-                              uint32_t b,
-                              uint32_t tile_row,
-                              uint32_t block_rows,
-                              uint32_t dst,
-                              bool split) {
-        // Only the segment's block_rows ids are ever read as indices (the ids' tile padding holds a valid entry).
-        const bool one_face_row = block_rows <= ids_per_face_row;
-        const uint32_t ids_page = (l * ids_row_tiles + b / TILE_HEIGHT) * ids_col_tiles + tile_row;
-        // face row (b % 32) of the face 0 / 2 half: 64-B aligned, so the read lands congruent in its 64-B slot
-        const uint32_t ids_off = ids_entry_offset<ids_face_row_bytes, ids_face_bytes>(b & (TILE_HEIGHT - 1), 0);
-        const uint64_t src = index_acc.get_noc_addr(ids_page, ids_off);
-        if (one_face_row || split) {
-            // ids 0..15 (the face 0 / 2 row); with > 16 rows also ids 16..31 (the face 1 / 3 row, ids_face_bytes
-            // further), landed right after it: two 64-B requests instead of one 1088-B span (the ids pages share
-            // DRAM banks with the x spans, which bound the read phase)
-            noc_async_read<ids_face_row_bytes>(src, dst, ids_face_row_bytes);
-            if (!one_face_row) {
-                noc_async_read<ids_face_row_bytes>(
-                    index_acc.get_noc_addr(ids_page, ids_off + ids_face_bytes),
-                    dst + ids_face_row_bytes,
-                    ids_face_row_bytes);
+    auto issue_ids_read =
+        [&](uint32_t l, uint32_t b, uint32_t tile_row, uint32_t block_rows, uint32_t dst, bool split) {
+            // Only the segment's block_rows ids are ever read as indices (the ids' tile padding holds a valid entry).
+            const bool one_face_row = block_rows <= ids_per_face_row;
+            const uint32_t ids_page = (l * ids_row_tiles + b / TILE_HEIGHT) * ids_col_tiles + tile_row;
+            // face row (b % 32) of the face 0 / 2 half: 64-B aligned, so the read lands congruent in its 64-B slot
+            const uint32_t ids_off = ids_entry_offset<ids_face_row_bytes, ids_face_bytes>(b & (TILE_HEIGHT - 1), 0);
+            const uint64_t src = index_acc.get_noc_addr(ids_page, ids_off);
+            if (one_face_row || split) {
+                // ids 0..15 (the face 0 / 2 row); with > 16 rows also ids 16..31 (the face 1 / 3 row, ids_face_bytes
+                // further), landed right after it: two 64-B requests instead of one 1088-B span (the ids pages share
+                // DRAM banks with the x spans, which bound the read phase)
+                noc_async_read<ids_face_row_bytes>(src, dst, ids_face_row_bytes);
+                if (!one_face_row) {
+                    noc_async_read<ids_face_row_bytes>(
+                        index_acc.get_noc_addr(ids_page, ids_off + ids_face_bytes),
+                        dst + ids_face_row_bytes,
+                        ids_face_row_bytes);
+                }
+            } else {
+                noc_async_read<ids_span_bytes>(src, dst, ids_span_bytes);
             }
-        } else {
-            noc_async_read<ids_span_bytes>(src, dst, ids_span_bytes);
-        }
-    };
+        };
     auto fetch_ids_block = [&](uint32_t slot, const Segment& seg) {
         // the segment's ids row r = m % ids_rows = (l, b) (embedding: m-th row of the index; index_select: one row)
         const uint32_t r = ids_rows == 1 ? 0 : seg.matrix % ids_rows;
@@ -456,8 +458,8 @@ void kernel_main() {
     static_assert(window >= 1 && window <= out_depth);
     // before any push: the CB start (cb_output_tiles is not allocated for sparse_write)
     [[maybe_unused]] const uint32_t out_ring = direct ? get_write_ptr(cb_output_tiles) : 0;
-    uint32_t d_issued = 0;                                                      // tiles whose reads are issued
-    uint32_t d_retired = 0;                                                     // tiles pushed to the writer
+    uint32_t d_issued = 0;   // tiles whose reads are issued
+    uint32_t d_retired = 0;  // tiles pushed to the writer
     [[maybe_unused]] uint32_t d_rows[out_depth];
     [[maybe_unused]] uint32_t d_cols[out_depth];
     auto direct_trid = [](uint32_t i) { return ids_depth + 1 + (i % out_depth); };
@@ -567,7 +569,7 @@ void kernel_main() {
     while (d_retired < d_issued) {
         retire_direct();
     }
-    noc_async_read_barrier();                    // everything is already retired; belt and braces
+    noc_async_read_barrier();  // everything is already retired; belt and braces
     if constexpr (sparse_write) {
         noc_async_write_barrier();  // the valid rows' writes have landed
     }

@@ -62,7 +62,8 @@ FORCE_INLINE void push_slice(
     uint32_t stride,
     uint32_t read_bytes,
     uint32_t sem0,
-    uint8_t noc_id) {
+    uint8_t noc_id,
+    uint32_t noc_table) {  // common-arg slot of walk position 0's NoC xy
     if (b.t1 == b.t0 || read_bytes == 0) {
         return;
     }
@@ -72,7 +73,7 @@ FORCE_INLINE void push_slice(
         if (p == me || b.noc_of(p) != which) {
             continue;
         }
-        const uint32_t xy = get_common_arg_val<uint32_t>(p);
+        const uint32_t xy = get_common_arg_val<uint32_t>(noc_table + p);
         const uint32_t dst_base = stage_base + (p == b.p0 ? b.first_slot : 0) * row_bytes;
         if (read_bytes == stride) {
             const uint32_t off = b.t0 * stride;
@@ -98,7 +99,7 @@ FORCE_INLINE void push_slice(
         if (p == me || b.noc_of(p) != which) {
             continue;
         }
-        const uint32_t xy = get_common_arg_val<uint32_t>(p);
+        const uint32_t xy = get_common_arg_val<uint32_t>(noc_table + p);
         const uint32_t dst_slot = p == b.p0 ? b.first_slot : 0;
         noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, get_semaphore(sem0 + dst_slot), noc_id), 1, noc_id);
     }

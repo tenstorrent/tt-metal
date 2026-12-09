@@ -64,7 +64,8 @@ FORCE_INLINE void gs_push_slice(
     uint32_t src_slot,
     uint32_t stage_base,
     uint32_t stage_page_bytes,
-    uint32_t sem0) {
+    uint32_t sem0,
+    uint32_t noc_table) {  // common-arg slot of walk position 0's NoC xy
     const uint32_t noc_id = noc.get_noc_id();
     bool any = false;
     if (gb.bytes != 0) {
@@ -72,7 +73,7 @@ FORCE_INLINE void gs_push_slice(
             if (p == me || !gb.mine(p, which)) {
                 continue;
             }
-            const uint32_t xy = get_common_arg_val<uint32_t>(p);
+            const uint32_t xy = get_common_arg_val<uint32_t>(noc_table + p);
             const uint32_t dst_slot = p == gb.p0 ? gb.first_slot : 0;
             noc_async_write(
                 src_slot + gb.off,
@@ -89,7 +90,7 @@ FORCE_INLINE void gs_push_slice(
         if (p == me || !gb.mine(p, which)) {
             continue;
         }
-        const uint32_t xy = get_common_arg_val<uint32_t>(p);
+        const uint32_t xy = get_common_arg_val<uint32_t>(noc_table + p);
         const uint32_t dst_slot = p == gb.p0 ? gb.first_slot : 0;
         noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, get_semaphore(sem0 + dst_slot), noc_id), 1, noc_id);
     }
