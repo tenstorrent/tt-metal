@@ -42,6 +42,13 @@ compares it with what it is about to read (``check_stamp``) and refuses another 
             experts: fused/moe runs them as always-on plain slots (no clamp, weight 1). A reader that keeps its
             own shared expert reads the routed entries only and skips the entries from ``routed_entries`` on.
 
+Checkpoint stamp (#68944): both manifests also carry ``"checkpoint"``, the stamp of the checkpoint the values were
+converted from ($HY4_HF_MODEL: repo id, revision, model type, the index's total size, its low-rank norm eps;
+models/demos/deepseek_v3_d_p/reference/hy4_identity.py). Tencent/Hy4 and tencent/Hy4-preview have the same tensor names
+and shapes, so the container stamp cannot tell their files apart; ``check_stamp`` and ``load_shared`` refuse a layer
+converted from another checkpoint than the run's (HY4_HF_MODEL / PREFILL_HF_MODEL), and an unstamped one (converted
+before the field existed: from the preview) for Hy4.
+
 Container format 2 (``--order shared``; tp<N>g<G> with N = 8 only): the same entries and values in the SHARED order
 (layout.py order "shared"), the form a second reader takes per-expert views of (the prefill stack's routed-expert op,
 models/demos/deepseek_v3_d_p/tt/hy4/shared_experts.py). Files ``chip<cc>.gate_up.shared`` ([1, 1, entries * 12288,
@@ -68,6 +75,26 @@ import ttnn
 from . import layout as L
 
 DEFAULT_OUT = os.environ.get("HY4_MOE_STREAMS", "generated/hy4_preview/moe_streams")
+
+
+def source_stamp() -> dict:
+    """The stamp of the checkpoint in $HY4_HF_MODEL, the one every file here is converted from."""
+    from models.demos.deepseek_v3_d_p.reference.hy4_identity import checkpoint_stamp
+
+    return checkpoint_stamp(os.environ["HY4_HF_MODEL"])
+
+
+def check_checkpoint(manifest: dict, where) -> None:
+    """Refuse a layer's files converted from another checkpoint than the run's (the module docstring)."""
+    from models.demos.deepseek_v3_d_p.reference import hy4_identity as hid
+
+    have = manifest.get(hid.STAMP_KEY)
+    want = hid.run_checkpoint_stamp()
+    if want is None:  # (the run names no checkpoint: the preview's files, as before; refuse Hy4's)
+        if hid.family_of_stamp(have) == hid.FAMILY_HY4:
+            raise hid.CheckpointMismatch(f"{where} holds Hy4's experts; set HY4_HF_MODEL to the Hy4 checkpoint")
+        return
+    hid.check_checkpoint_stamp(have, want, where)
 
 
 def checkpoint_tensors(names):
@@ -235,6 +262,7 @@ def prepare_shared_layer(out, layer, split="tp8g4", kinds=("gate_up",)):
     """A MoE layer's files in the shared order (format 2), next to its format-1 files."""
     share = split_share(split)
     t0 = time.time()
+    source = source_stamp()
     gate_up, down = layer_experts(layer, shared=True)
     nbytes = 0
     for chip in range(split_chips(split)):
@@ -257,6 +285,7 @@ def prepare_shared_layer(out, layer, split="tp8g4", kinds=("gate_up",)):
         "bytes": nbytes,
         "bytes_per_chip": nbytes // split_chips(split),
         "stamp": shared_stamp(split, kinds=kinds),
+        "checkpoint": source,
     }
     shared_manifest_path(out, layer, split).write_text(json.dumps(info, indent=1))
     return info
@@ -267,10 +296,12 @@ def load_shared(mesh_device, out, layer, split="tp8g4", kinds=("gate_up",), shar
     checked first). The gate_up tensor is what both readers take: fused/moe as its gate | up stream (define
     HY4_GATE_UP_SHARED), the prefill stack through per-expert views."""
     path = shared_manifest_path(out, layer, split)
-    have = json.loads(path.read_text()).get("stamp") if path.is_file() else None
+    manifest = json.loads(path.read_text()) if path.is_file() else {}
+    have = manifest.get("stamp")
     want = shared_stamp(split, kinds=kinds, shared_group=shared_group)
     diff = stamp_difference(have, {k: v for k, v in want.items() if k != "kinds"})
     assert not diff, f"{path.parent} holds another shared-order container than this run reads: {diff}"
+    check_checkpoint(manifest, path.parent)
     assert set(kinds) <= set(have["kinds"]), (kinds, have["kinds"])
     chips = mesh_device.get_num_devices()
     tensors = {}
@@ -352,6 +383,7 @@ def check_stamp(out, layer, split, dense=False, shared_group=GROUP_SHARED, sourc
     )
     diff = stamp_difference(have, want)
     assert not diff, f"{where.parent} holds another expert container than this run reads, (on disk, wanted): {diff}"
+    check_checkpoint(json.loads(where.read_text()), where.parent)
     return have
 
 
@@ -380,6 +412,7 @@ def prepare_layer(out, layer, split, dense=False):
     share = split_share(split)
     assert not (dense and split_groups(split)), "the dense FFN of layer 0 is stored as tp32 (layer_mlp/PLAN.md 15.3)"
     t0 = time.time()
+    source = source_stamp()
     gate_up, down = dense_experts(layer) if dense else layer_experts(layer, shared=split != "ep")
     t_load = time.time() - t0
     nbytes = 0
@@ -404,6 +437,7 @@ def prepare_layer(out, layer, split, dense=False):
         info["shared_group"] = GROUP_SHARED
         info["entries"] = int(gate.shape[0])  # per chip: the group's experts and the shared expert's two terms
     info["stamp"] = container_stamp(split, dense=dense)
+    info["checkpoint"] = source
     assert info["stamp"]["entries"] == int(gate.shape[0]), (info["stamp"]["entries"], gate.shape)
     manifest_path(out, layer, split).write_text(json.dumps(info, indent=1))
     return info
