@@ -1,4 +1,3 @@
-
 # Convolution + SiLU activation, as used in architectures such as
 # EfficientNet where SiLU (Swish) replaces ReLU.
 

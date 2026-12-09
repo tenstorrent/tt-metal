@@ -1,4 +1,3 @@
-
 # Convolution + bias with packer-side ReLU (ZERO_RELU).
 # Tests the hardware relu in the packer rather than an SFPU relu stage.
 
