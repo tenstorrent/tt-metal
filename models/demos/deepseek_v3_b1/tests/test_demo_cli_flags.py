@@ -46,7 +46,7 @@ def test_num_mtp_levels_still_honoured_when_enabled(monkeypatch):
     assert captured["num_mtp_levels"] == 3
 
 
-def test_model_pipeline_rejects_speculative_flag_that_is_ignored(monkeypatch):
+def test_disable_speculative_decode_overrides_explicit_mtp_levels(monkeypatch):
     captured = _run_main(monkeypatch, BASE_ARGV + ["--num-mtp-levels", "2", "--no-enable-speculative-decode"])
     assert captured["num_mtp_levels"] == 0
 
