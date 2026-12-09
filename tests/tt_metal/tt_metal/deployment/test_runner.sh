@@ -16,7 +16,9 @@ Usage: $0 [--output <logdir>] [--iterations <n>] [--skip-reset] [--continue-on-f
 
 Run the deployment test suite (Ethernet, DRAM, DRAM ACT, PCIe read/write on every chip, NOC data integrity, DIDT).
 Must be run from the repository root with the tests already built.
-Everything printed to the console is also written to a single log file per run.
+Everything printed to the console is also written to a single log file per run. The raw gtest output of the Ethernet
+and DRAM tests goes to eth_gtest_iteration<n>.log and dram_gtest_iteration<n>.log, the PCIe link and AER tables to
+pcie_links_<label>.txt and pcie_aer_<label>.txt, all in <logdir>.
 
 An iteration is a board reset followed by one run of the Ethernet, DRAM, DRAM ACT and PCIe tests.
 The DRAM ACT test takes about 10.3 minutes per iteration.
@@ -199,14 +201,14 @@ emit_setup() {
 	emit "$(printf '%-24s %s' 'Mesh graph descriptor:' "${MGD:-<auto>}")"
 }
 
-# emit_status <text> <passed|failed>: print a line ending in a pass/fail verdict.
+# emit_status <text> <passed|failed> [detail]: print a line ending in a pass/fail verdict, then the detail if given.
 emit_status() {
 	case "$2" in
 	passed) colored="$PASS" ;;
 	*) colored="$FAIL" ;;
 	esac
-	printf '%s %s\n' "$1" "$colored"
-	printf '%s %s\n' "$1" "$2" >> "$RUN_LOG"
+	printf '%s %s%s\n' "$1" "$colored" "${3:+ $3}"
+	printf '%s %s%s\n' "$1" "$2" "${3:+ $3}" >> "$RUN_LOG"
 }
 
 # run_logged: run a command and set $rc to its exit status.
@@ -220,7 +222,11 @@ run_logged() {
 run_benchmark() {
 	results="$WORKDIR/benchmark.json"
 	rm -f "$results"
-	"$@" --benchmark_out="$results" --benchmark_out_format=json || return $?
+	console="$WORKDIR/benchmark.txt"
+	"$@" --benchmark_out="$results" --benchmark_out_format=json > "$console" 2>&1 || { bench_rc=$?; cat "$console"; return "$bench_rc"; }
+	# Google Benchmark's context header (timestamp, CPU caches, load average) and the per-device open lines say nothing
+	# about the result; the table rows and the PCIE_BW line do. grep -v exits 1 when nothing is left to print.
+	grep -v -E '^(Running |Run on \(|CPU Caches:|  L[0-9] |Load Average:|Using Device: |perf\.metric\.|[0-9]{4}-[0-9]{2}-[0-9]{2}T)' "$console" || true
 	$PYTHON - "$results" << 'PY'
 import json, os, sys
 
@@ -263,10 +269,9 @@ aer_total() {
 
 # pcie_links <label>: one PCIE_LINK line per Tenstorrent chip with its current PCIe link width and speed, and one
 # PCIE_AER line with the AER totals (correctable / nonfatal / fatal) of the chip and of its root port, all read from
-# sysfs (no device open, no root), echoed to the log and saved as $LOGDIR/pcie_links_<label>.txt and
-# pcie_aer_<label>.txt. A PCIE_KLOG line counts the AER lines in dmesg when it is readable.
+# sysfs (no device open, no root), saved as $LOGDIR/pcie_links_<label>.txt and pcie_aer_<label>.txt. The log gets one
+# line with the chip count per width/speed, and a PCIE_KLOG line that counts the AER lines in dmesg when it is readable.
 pcie_links() {
-	emit "PCIe link state ($1)"
 	pcie_links_file="$LOGDIR/pcie_links_$1.txt"
 	pcie_aer_file="$LOGDIR/pcie_aer_$1.txt"
 	: > "$pcie_links_file"
@@ -278,14 +283,12 @@ pcie_links() {
 		ps="$(cat "$pdev/current_link_speed" 2>/dev/null | cut -d' ' -f1)"
 		pmw="$(cat "$pdev/max_link_width" 2>/dev/null)"
 		pms="$(cat "$pdev/max_link_speed" 2>/dev/null | cut -d' ' -f1)"
-		pline="PCIE_LINK bdf=$(basename "$pdev") width=x$pw speed=${ps}GT/s max=x$pmw/${pms}GT/s"
-		emit "$pline"
-		printf '%s\n' "$pline" >> "$pcie_links_file"
+		printf '%s\n' "PCIE_LINK bdf=$(basename "$pdev") width=x$pw speed=${ps}GT/s max=x$pmw/${pms}GT/s" >> "$pcie_links_file"
 		prp="$(basename "$(readlink -f "$pdev/..")")"
 		aline="PCIE_AER $(basename "$pdev") cor=$(aer_total "$pdev/aer_dev_correctable") nonfatal=$(aer_total "$pdev/aer_dev_nonfatal") fatal=$(aer_total "$pdev/aer_dev_fatal") rp=$prp rp_cor=$(aer_total "$pdev/../aer_dev_correctable") rp_nonfatal=$(aer_total "$pdev/../aer_dev_nonfatal") rp_fatal=$(aer_total "$pdev/../aer_dev_fatal")"
-		emit "$aline"
 		printf '%s\n' "$aline" >> "$pcie_aer_file"
 	done
+	emit "PCIe link state ($1): $(wc -l < "$pcie_links_file" | tr -d ' ') chips$(cut -d' ' -f3,4 "$pcie_links_file" | sed -e 's/width=//' -e 's| speed=|/|' | sort | uniq -c | awk '{ printf ", %d at %s", $1, $2 }'), tables in $(basename "$pcie_links_file") and $(basename "$pcie_aer_file")"
 	if klog="$(dmesg 2>/dev/null)"
 	then
 		# grep -c exits 1 on a zero count; keep set -e out of it
@@ -366,15 +369,18 @@ run_test() {
 	label="$1"
 	shift
 	emit_section "$label"
+	step_start_timestamp="$(date +%s)"
 	run_logged "$@"
+	step_elapsed_s=$(( $(date +%s) - step_start_timestamp ))
+	step_elapsed="in $(printf '%d:%02d' $((step_elapsed_s / 60)) $((step_elapsed_s % 60)))"
 	if [ "$rc" -ne 0 ]
 	then
 		failures=$((failures + 1))
-		emit_status "$label:" failed
+		emit_status "$label:" failed "$step_elapsed"
 		return 1
 	fi
 	passes=$((passes + 1))
-	emit_status "$label:" passed
+	emit_status "$label:" passed "$step_elapsed"
 	return 0
 }
 
@@ -385,19 +391,21 @@ run_tests() {
 	failures=0
 	passes=0
 
-	run_test 'Ethernet tests' $PYTHON tests/tt_metal/tt_metal/deployment/eth/test_runner.py &&
+	# -q keeps the gtest output off the console; -f / -l keep all of it in a file per iteration.
+	run_test 'Ethernet tests' $PYTHON tests/tt_metal/tt_metal/deployment/eth/test_runner.py -q -f "$LOGDIR/eth_gtest_iteration$iteration.log" &&
 		last_eth_ok=1 || last_eth_ok=0
 
-	run_test 'DRAM tests' $PYTHON tests/tt_metal/tt_metal/deployment/dram/test_runner.py &&
+	run_test 'DRAM tests' $PYTHON tests/tt_metal/tt_metal/deployment/dram/test_runner.py -q -l "$LOGDIR/dram_gtest_iteration$iteration.log" &&
 		last_dram_ok=1 || last_dram_ok=0
 
-	# Boot-dependent fault: run every iteration.
-	run_test 'DRAM ACT test' env STRESS_OUT_DIR="$LOGDIR" $PYTHON -m pytest tests/dram/test_dram_act_patterns.py::test_dram_act_c3_screen -s -q -p no:randomly &&
+	# Boot-dependent fault: run every iteration. TT_LOGGER_LEVEL / LOGURU_LEVEL keep the UMD topology and ttnn config
+	# dumps that every pytest start prints out of the log; the tests report at INFO and above.
+	run_test 'DRAM ACT test' env STRESS_OUT_DIR="$LOGDIR" TT_LOGGER_LEVEL=warn LOGURU_LEVEL=INFO $PYTHON -m pytest tests/dram/test_dram_act_patterns.py::test_dram_act_c3_screen -s -q -p no:randomly &&
 		last_dram_act_ok=1 || last_dram_act_ok=0
 
 	# The DRAM tests read each chunk straight back; this one writes nearly all of DRAM, then reads it 2, 4 and 6 s later.
 	# Without --skip-reset every iteration starts from a reset, so each run sees a fresh GDDR training.
-	run_test 'DRAM retention test' env RETENTION_OUT_DIR="$LOGDIR/dram_retention" PYTHONUNBUFFERED=1 \
+	run_test 'DRAM retention test' env RETENTION_OUT_DIR="$LOGDIR/dram_retention" PYTHONUNBUFFERED=1 TT_LOGGER_LEVEL=warn LOGURU_LEVEL=INFO \
 		$PYTHON -m pytest tests/dram/test_dram_retention.py::test_gddr_retention -s &&
 		last_retention_ok=1 || last_retention_ok=0
 
