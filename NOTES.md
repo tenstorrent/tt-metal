@@ -2,6 +2,45 @@
 
 All times EST (America/Toronto). Task 1592's notes follow below, unchanged.
 
+## Results (04:33 12-09, after the 5th compaction): steps 1 and 2 done, rows hold, step 3 ready to push
+
+Device job a1-091904 on yyz2-d30u08 (one send, rc=0, ended 04:24:32), tree 2b2e9aef9905, task 1066's stream latent
+`fl4-ctl-10s-c4-s42.lat.npy` (Mystic, case 4, seed 42, 10 s 1344x768, 243 frames), `H3_VAE_TILE_OVERLAP=32`.
+Records: `/home/smarton/fasth3/data/t1626/d30u08/out/dec1626/` (`st-*.json`, `m10-*.json`, `arms.jsonl`).
+
+- Fidelities of block 0: off = every op HiFi2 (its own); attn = sdpa, to_qkv, to_out HiFi4, ff1 and ff2 HiFi2.
+- Bytes: stream off crc32 64f714c2 on all 9 decodes, attn 21f5892f on all 9 (repeats equal, the arms differ).
+  Text clip (m10) off d85c31bf, attn 6d1f16c8. No program added in any block decode.
+- Seconds per decode (wall, block of 4, first dropped, mean of 3; 1-minute host load):
+
+  | block | s | load |
+  |---|---|---|
+  | st-off-a | 1.096 | 9.5 |
+  | st-attn-a | 1.194 | 14.2-16.0 |
+  | st-attn-b | 1.191 | 15.2-16.0 |
+  | st-off-b | 1.097 | 15.2-17.0 |
+  | m10-off-x | 1.100 | 15.9-17.0 |
+  | m10-attn-x | 1.200 | 15.9-18.3 |
+
+  Stream decode: off 1.097 s, attn 1.192 s, **+0.096 s** (pair a +0.098, pair b +0.093): inside the 0.15 s limit.
+  Text clip pair +0.100 s: agrees with task 1592's +0.09-0.10 s. In the record's split `device` moves 0.519 to 0.527 s and
+  `readback_join` 0.449 to 0.536 s (the readback waits on the device's queued work, so the add shows there).
+- Rows (`rows1626.py`, frames 24-242; `/home/smarton/fasth3/private/mystic-ref/decode-1626/d30u08/rows/stream-clip.json`),
+  off / attn:
+  flicker fur 5.3934 / 5.3738, hose 5.7075 / 5.6903, leaves 2.9422 / 2.9312, bg 5.0963 / 5.0833 (all x 0.996-0.998);
+  sharpness fur 218.29 / 215.80 (x 0.989), hose 126.32 / 125.89 (x 0.997); luma 99.763 / 99.723;
+  last frame against the last picture: mean abs 9.172 / 9.194 (x 1.0024), PSNR 27.15 / 27.14 dB;
+  step into the last frame 1.955 / 1.966 (the body's mean step 2.70 / 2.69: no jump at the join in either arm);
+  first frame against the start picture: mean abs 10.34 / 10.28. attn against off: PSNR 41.8 dB mean, 41.2 min.
+  Verdict: fine_fur, fine_hose, back_leaves, back_bg, luma, last_frame all true: **holds**.
+  Stack video: `.../decode-1626/d30u08/diff/t1626-st-attn-stack.mp4` (98 MB), clips `.../clips/t1626-st-{off,attn}.mp4`.
+- Land branch `ttp/t1626-land` (worktree `tt-project/worktrees/t1626-land`), base 2b2e9aef9905, head
+  e6b750851e27 (a13bd8d408b1 the change, e6b750851e27 the reviewer's empty-switch test case). The changed test fails on
+  the base (`assert [(None, False)] == [('attn', False)]`). `ttp checks --target origin/ltx-rt`: 4 checks passed on
+  e6b750851e27. Opus review: pass on e6b750851e27, no finding left (`runs/6152/ponytail.json`).
+- Next: `ttp push --detach` from the land worktree, `ttp note "landed: ..."`, `fasth3-gap-row vae-decode`, one note to
+  sulphur, `ttp obligation receipt o569`, hand-off with `no_push` (the task branch holds notes and drivers only).
+
 ## State (04:17 12-09)
 - Drivers in `tt-project/t1626/` (copies of task 1592's, changed): `drive_t1626.py` (condition rows, keyframe anchors
   and forwards per latent, so the stream latent decodes as its job does: full rows with 2016 condition rows,
