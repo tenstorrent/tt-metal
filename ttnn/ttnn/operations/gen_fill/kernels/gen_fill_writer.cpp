@@ -11,6 +11,9 @@
 //   tile_bytes / segment_bytes writes of the same run.
 // - R2 (ROW_MAJOR): a unit is chunk k of a row page, at offset k * rm_chunk_bytes. Writes are
 //   clamped to the row's logical bytes, so only the last chunk of every row is short.
+// - R4 (L1 sharded): cb_fill_row is backed on this core's own shard bank (zero-copy), and
+//   segment_bytes is the whole bank. Building the run IS the fill: seed, then double in place
+//   with core-local NoC writes. No scatter, no TensorAccessor access, no write off this core.
 // Unit u is chunk u % units_per_page of page u / units_per_page (units_per_page = 1 for tiles).
 // The source run is either built in cb_fill_row or, with fill_row_in_common_args (R1 only),
 // read in place from the common runtime args, where the host put one copy of e per word.
@@ -96,13 +99,16 @@ void kernel_main() {
     // Sign bit(s) of e (host-owned). e already carries them; OR-ing is idempotent. It is a CT
     // arg so that values of opposite sign are distinct cached programs, as ttnn.fill's are.
     constexpr uint32_t sign_bits = get_compile_time_arg_val(12);
-    constexpr auto dst_args = TensorAccessorArgs<13>();
+    // R4: the run is the shard itself; the scatter stage does not exist.
+    constexpr bool shard_local = get_compile_time_arg_val(13) != 0;
+    constexpr auto dst_args = TensorAccessorArgs<14>();
 
     constexpr uint32_t segment_words = segment_bytes / sizeof(uint32_t);
 
     static_assert(segment_bytes % 16 == 0, "segment must be a whole number of 16-B NoC words");
     static_assert(seed_bytes % 16 == 0 && seed_bytes <= segment_bytes, "seed must be 16-B granular");
-    static_assert(segment_bytes <= NOC_MAX_BURST_SIZE, "a one-packet write cannot exceed one burst");
+    static_assert(shard_local || segment_bytes <= NOC_MAX_BURST_SIZE, "a one-packet write cannot exceed one burst");
+    static_assert(!shard_local || !fill_row_in_common_args, "a shard is filled in its own CB");
     static_assert(units_per_page > 0, "units_per_page must be positive");
     // Blackhole DRAM writes need source and destination congruent mod 16: the run starts at an
     // L1-aligned base, so every write must start 16-B aligned in its page.
@@ -121,6 +127,10 @@ void kernel_main() {
         row_addr = build_fill_row<segment_bytes, seed_bytes>(cb_fill_row, get_common_arg_val<uint32_t>(0) | sign_bits);
     }
     ASSERT((row_addr & 0xF) == 0);
+
+    if constexpr (shard_local) {
+        return;  // build_fill_row barriered every in-place doubling write.
+    }
 
     {
         DeviceZoneScopedN("G6FILL-ISSUE");

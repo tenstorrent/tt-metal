@@ -105,6 +105,8 @@ Selection predicate (host, exact): `regime = "R1_tile_row0_segments" if input_te
 | R5 host-built upload / read-modify-write | **rejected**: forbidden by the contract | — | — | uploads `4N` from the host, or reads the output/input; both are MUST NOTs | — |
 | R6 injector + multicast of the fill row | **rejected**, superseded by R1's common-RT-arg broadcast | — | — | adds `64 * (num_cores - 1)` B of NoC payload plus a semaphore round trip, to deliver a value the dispatcher already places on every core in the common RT args | — |
 
+**Refinement 3 addendum.** The built code names its regimes `R1_tile_row0_segments`, `R2_rm_chunks`, `R3_tile_full` and `R4_shard_local`. These labels are separate from the rejected-alternative rows R3–R6 above. The selection order is: `is_sharded()` gives R4; else ROW_MAJOR gives R2; else a tile-plane height of 1 gives R1; else R3. **R4 shard-local fill** (L1 height / width / block / ND shards): the shard is the per-core block. `cb_fill_row` is backed zero-copy on the output shard, and each shard core seeds 64 B and doubles them in place over its bank (`aligned_size_per_bank`) with core-local NoC writes. Data movement is one local write of the bank and 0 NoC bytes off the core. Tiles of every regime are the tensor's own (`tile_h × tile_w`, not necessarily 32x32).
+
 Regime-pinned tests: R1 is pinned by every float32 TILE case of the acceptance test. R2 is pinned by the int32 ROW_MAJOR `[1]` cases, which xfail on a support refusal in Phase 0 and must pass after the refinement. Selection does not depend on the grid, so no regime triggers on only some devices.
 
 ### Traffic ranking

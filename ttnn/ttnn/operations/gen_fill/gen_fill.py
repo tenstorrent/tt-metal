@@ -83,7 +83,16 @@ SUPPORTED = {
 
 # Output placement (buffer type + memory layout). Not a golden axis (see INPUT_TAGGERS); checked by
 # validate() with the same UnsupportedAxisValue refusal as a SUPPORTED axis.
-SUPPORTED_PLACEMENTS = ["dram_interleaved", "l1_interleaved"]
+# L1 shards (height, width, block, ND) are filled in
+# place by the cores that hold them (regime R4). DRAM shards stay refused.
+SUPPORTED_PLACEMENTS = [
+    "dram_interleaved",
+    "l1_interleaved",
+    "l1_height_sharded",
+    "l1_width_sharded",
+    "l1_block_sharded",
+    "l1_nd_sharded",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -117,6 +126,19 @@ def _placement(memory_config) -> str:
     buffer = {ttnn.BufferType.DRAM: "dram", ttnn.BufferType.L1: "l1"}.get(memory_config.buffer_type, "other")
     layout = str(memory_config.memory_layout).rsplit(".", 1)[-1].rsplit(":", 1)[-1].lower()
     return f"{buffer}_{layout}"
+
+
+# Integer dtypes ttnn.fill itself refuses, with this message (a RuntimeError; UnsupportedAxisValue is
+# one, via NotImplementedError), so a caller matching ttnn.fill's error text matches gen_fill's.
+_REFUSED_INT_DTYPES = (ttnn.int8, ttnn.uint8)
+
+
+def _check_integer_dtype(dtype):
+    if dtype in _REFUSED_INT_DTYPES:
+        raise UnsupportedAxisValue(
+            f"gen_fill: Unary: UnaryOpType::FILL does not support integer input dtype {dtype} "
+            f"(dtype not in SUPPORTED {SUPPORTED['dtype']})"
+        )
 
 
 def _check_input_tensor(input_tensor):
@@ -198,6 +220,7 @@ def validate(input_tensor, fill_value, output_tensor=None, memory_config=None):
     if memory_config is not None and not isinstance(memory_config, ttnn.MemoryConfig):
         raise ValueError(f"gen_fill: memory_config must be a ttnn.MemoryConfig, got {type(memory_config).__name__}")
 
+    _check_integer_dtype(input_tensor.dtype)
     axes = {"dtype": input_tensor.dtype, "layout": input_tensor.layout}
     inputs = _scenario(input_tensor, fill_value, _output_memory_config(input_tensor, output_tensor, memory_config))
     for axis, tagger in INPUT_TAGGERS.items():
@@ -312,7 +335,9 @@ def gen_fill_plan(input_tensor) -> dict:
         "segment_bytes": plan.geometry.segment_bytes,
         "roles": {(core.x, core.y): "fill_writer" for core, _, _ in assignment},
     }
-    if plan.regime != _pd.REGIME_RM_CHUNKS:
+    if plan.regime == _pd.REGIME_SHARD_LOCAL:
+        report.update(shard_bank_bytes=plan.geometry.segment_bytes)
+    elif plan.regime != _pd.REGIME_RM_CHUNKS:
         report.update(
             tiles_per_core=units_per_core,
             block_w_tiles=plan.block_units,
@@ -337,6 +362,9 @@ def _cache_key(tensor, sign_bits):
         tuple(tensor.shape),
         tensor.dtype,
         tensor.layout,
+        # The tile sizes every page (two tensors differing only in tile need distinct programs).
+        tuple(tensor.tile.tile_shape),
+        tuple(tensor.tile.face_shape),
         str(tensor.memory_config()),
         _pd.current_knobs(),
     )
@@ -372,6 +400,6 @@ def gen_fill(input_tensor, fill_value, *, memory_config=None, output_tensor=None
         output_tensor.update_tensor_topology(input_tensor.tensor_topology())
     word = fill_bits(output_tensor.dtype, fill_value)
     descriptor, writer, plan = _cached_descriptor(output_tensor, _sign_bits(output_tensor.element_size(), word))
-    _pd.set_call_args(descriptor, writer, plan, output_tensor.buffer_address(), word)
+    _pd.set_call_args(descriptor, writer, plan, output_tensor, word)
     ttnn.generic_op([output_tensor], descriptor)
     return output_tensor

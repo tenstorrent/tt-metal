@@ -12,6 +12,10 @@ on device. The regime only changes the scatter geometry the writer gets as CT ar
 - R2 (ROW_MAJOR): the unit is a chunk of one row page at offset `k * rm_chunk_bytes`; the last
   chunk of every row is ragged. Units are page-major: unit u is chunk u % units_per_page of
   page u // units_per_page.
+- R4 (L1 sharded: height, width, block or ND): the unit is one core's whole L1 bank of the
+  shard. cb_fill_row is backed on the shard itself (zero-copy); the writer seeds its first
+  bytes and doubles them over the bank with core-local NoC writes. No page is addressed through
+  the TensorAccessor and no core writes outside its own bank.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ KERNEL_DIR = Path(__file__).parent / "kernels"
 REGIME_TILE_ROW0 = "R1_tile_row0_segments"
 REGIME_RM_CHUNKS = "R2_rm_chunks"
 REGIME_TILE_FULL = "R3_tile_full"
+REGIME_SHARD_LOCAL = "R4_shard_local"
 
 # Block-model knobs (op_design.md, Blocking Model). current_knobs() is their only reader, and
 # both the plan and the descriptor cache key take its result.
@@ -61,8 +66,6 @@ CB_FILL_ROW = 0
 # Common runtime args of the writer, patched on every call: fill_words copies of e from
 # index 0, whose address is L1-aligned, then dst_addr at index fill_words.
 
-_TILE_SHAPE = (32, 32)
-_FACE_SHAPE = (16, 16)
 _ELEMENT_BYTES = (2, 4)
 # Blackhole NOC_DRAM_WRITE_ALIGNMENT_BYTES: L1 source and DRAM destination congruent mod 16.
 _DRAM_WRITE_ALIGNMENT_BYTES = 16
@@ -129,21 +132,29 @@ def _plane_height(tensor) -> int:
 
 
 def regime_of(tensor) -> str:
+    if tensor.is_sharded():
+        return REGIME_SHARD_LOCAL
     if tensor.layout != ttnn.TILE_LAYOUT:
         return REGIME_RM_CHUNKS
     return REGIME_TILE_ROW0 if _plane_height(tensor) == 1 else REGIME_TILE_FULL
 
 
-def _check_tile(output_tensor):
+def _check_tile(output_tensor, element_bytes: int):
+    """The tensor's own tile and face shapes (any tile ttnn allocates, 32x32 or smaller). A tile
+    page is exactly tile_h * tile_w elements: sizing a write by a 32x32 tile instead overruns the
+    page of a smaller tile into the next page and past the buffer (into a neighbouring tensor)."""
     tile_shape = tuple(output_tensor.tile.tile_shape)
     face_shape = tuple(output_tensor.tile.face_shape)
-    assert tile_shape == _TILE_SHAPE, f"gen_fill: tile shape {tile_shape}, expected {_TILE_SHAPE}"
-    assert face_shape == _FACE_SHAPE, f"gen_fill: face shape {face_shape}, expected {_FACE_SHAPE}"
+    tile_h, tile_w = tile_shape
+    face_h, face_w = face_shape
+    assert tile_h % face_h == 0 and tile_w % face_w == 0, f"gen_fill: tile {tile_shape} / face {face_shape}"
+    page_bytes = output_tensor.buffer_page_size()
+    assert tile_h * tile_w * element_bytes == page_bytes, f"gen_fill: tile {tile_shape} in a {page_bytes}-B page"
     return tile_shape, face_shape
 
 
 def _tile_row0_geometry(output_tensor, element_bytes: int, page_bytes: int) -> ScatterGeometry:
-    tile_shape, face_shape = _check_tile(output_tensor)
+    tile_shape, face_shape = _check_tile(output_tensor, element_bytes)
     face_h, face_w = face_shape
     tile_w = tile_shape[1]
     num_tiles = output_tensor.buffer_num_pages()
@@ -161,10 +172,12 @@ def _tile_row0_geometry(output_tensor, element_bytes: int, page_bytes: int) -> S
 
 
 def _tile_full_geometry(output_tensor, element_bytes: int, page_bytes: int, run_cap_bytes) -> ScatterGeometry:
-    tile_shape, _ = _check_tile(output_tensor)
+    tile_shape, _ = _check_tile(output_tensor, element_bytes)
     tile_bytes = tile_shape[0] * tile_shape[1] * element_bytes
     run_bytes = tile_bytes if run_cap_bytes is None else min(tile_bytes, int(run_cap_bytes))
-    assert run_bytes >= 64 and tile_bytes % run_bytes == 0, f"gen_fill: tile run {run_bytes} B for a {tile_bytes}-B tile"
+    assert (
+        run_bytes >= 16 and tile_bytes % run_bytes == 0
+    ), f"gen_fill: tile run {run_bytes} B for a {tile_bytes}-B tile"
     num_tiles = output_tensor.buffer_num_pages()
     assert num_tiles < 2**32
     return ScatterGeometry(
@@ -205,6 +218,54 @@ def _rm_chunk_geometry(output_tensor, element_bytes: int, chunk_cap_bytes: int) 
     )
 
 
+def shard_cb_descriptor(output_tensor):
+    """cb_fill_row backed on the output's own L1 shard (zero-copy): one per-core bank.
+
+    The grid is passed explicitly: the binding's default reads the legacy shard_spec, which a
+    tensor created from an ND shard spec does not have.
+    """
+    memory_config = output_tensor.memory_config()
+    spec = memory_config.shard_spec if memory_config.shard_spec is not None else memory_config.nd_shard_spec
+    return ttnn.cb_descriptor_from_sharded_tensor(CB_FILL_ROW, output_tensor, core_ranges=spec.grid)
+
+
+def _shard_local_geometry(output_tensor, bank_bytes: int, num_cores: int) -> ScatterGeometry:
+    # One unit per shard core: the core's whole bank, filled in place. Nothing is scattered.
+    return ScatterGeometry(
+        num_units=num_cores,
+        segment_bytes=bank_bytes,
+        segments_per_unit=1,
+        segment_stride_bytes=0,
+        units_per_page=1,
+        unit_byte_stride=0,
+        extent_bytes=bank_bytes,
+    )
+
+
+def _shard_local_plan(output_tensor, knobs: Knobs, page_bytes: int) -> FillPlan:
+    """R4: every core of the shard grid fills its own L1 bank in place; the shard is the block."""
+    assert output_tensor.memory_config().buffer_type == ttnn.BufferType.L1, "gen_fill: only L1 shards are local"
+    shard_cb = shard_cb_descriptor(output_tensor)
+    bank_bytes = int(shard_cb.total_size)
+    assert bank_bytes > 0 and bank_bytes % _DRAM_WRITE_ALIGNMENT_BYTES == 0, f"gen_fill: shard bank {bank_bytes} B"
+    all_cores = shard_cb.core_ranges
+    num_cores = all_cores.num_cores()
+    geometry = _shard_local_geometry(output_tensor, bank_bytes, num_cores)
+    return FillPlan(
+        regime=REGIME_SHARD_LOCAL,
+        geometry=geometry,
+        num_cores=num_cores,
+        all_cores=all_cores,
+        core_groups=((all_cores, 1),),
+        block_units=1,
+        fill_row_source="cb",
+        fill_row_depth=1,
+        fill_words=1,
+        seed_bytes=min(bank_bytes, knobs.fill_seed_bytes),
+        page_bytes=page_bytes,
+    )
+
+
 def make_plan(output_tensor, knobs: Knobs) -> FillPlan:
     """The core plan of one call; the descriptor build and gen_fill_plan both read it."""
     regime = regime_of(output_tensor)
@@ -218,6 +279,8 @@ def make_plan(output_tensor, knobs: Knobs) -> FillPlan:
     assert element_bytes in _ELEMENT_BYTES, f"gen_fill: element size {element_bytes}, expected one of {_ELEMENT_BYTES}"
 
     page_bytes = output_tensor.buffer_aligned_page_size()
+    if regime == REGIME_SHARD_LOCAL:
+        return _shard_local_plan(output_tensor, knobs, page_bytes)
     fill_row_source = "cb"
     if regime == REGIME_TILE_ROW0:
         geometry = _tile_row0_geometry(output_tensor, element_bytes, page_bytes)
@@ -285,7 +348,9 @@ def create_program_descriptor(output_tensor, plan: FillPlan, sign_bits: int = 0)
     fill_row_in_common_args = plan.fill_row_source == "common_args"
     geometry = plan.geometry
     cbs = []
-    if not fill_row_in_common_args:
+    if plan.regime == REGIME_SHARD_LOCAL:
+        cbs.append(shard_cb_descriptor(output_tensor))
+    elif not fill_row_in_common_args:
         cbs.append(
             ttnn.CBDescriptor(
                 total_size=plan.fill_row_depth * geometry.segment_bytes,
@@ -314,6 +379,7 @@ def create_program_descriptor(output_tensor, plan: FillPlan, sign_bits: int = 0)
         plan.fill_words,
         plan.seed_bytes,
         sign_bits,
+        int(plan.regime == REGIME_SHARD_LOCAL),
     ]
     writer_ct_args.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
@@ -334,11 +400,14 @@ def create_program_descriptor(output_tensor, plan: FillPlan, sign_bits: int = 0)
     return descriptor, writer
 
 
-def set_call_args(descriptor, writer, plan: FillPlan, dst_addr: int, fill_bits: int) -> None:
+def set_call_args(descriptor, writer, plan: FillPlan, output_tensor, fill_bits: int) -> None:
     """Patch the per-call values into the cached descriptor.
 
     ProgramDescriptor.kernels is a by-value property, so the patched KernelDescriptor has to be
-    assigned back; mutating descriptor.kernels[0] would edit a temporary copy.
+    assigned back; mutating descriptor.kernels[0] would edit a temporary copy. In R4 the shard CB
+    is rebound to this call's tensor (a cache hit moves the CB to the new buffer's address).
     """
-    writer.common_runtime_args = common_args(plan, dst_addr, fill_bits)
+    writer.common_runtime_args = common_args(plan, output_tensor.buffer_address(), fill_bits)
     descriptor.kernels = [writer]
+    if plan.regime == REGIME_SHARD_LOCAL:
+        descriptor.cbs = [shard_cb_descriptor(output_tensor)]

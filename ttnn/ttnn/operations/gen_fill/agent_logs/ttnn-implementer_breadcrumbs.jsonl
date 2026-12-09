@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","tests":"test_gen_fill_pinned_failures.py 86/86; unit dir 261 passed; golden 19/19; shim test_fill+int8 54/60 (6 zeros_like fail with stock too)","ts":"2026-12-09T17:17:00+01:00"}

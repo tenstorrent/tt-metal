@@ -90,7 +90,7 @@ Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (respons
 
 **Outcome**: root cause was the new `placement` INPUT_TAGGERS axis. It appended `-placement=dram_interleaved` to every golden test id, so the golden conftest's `_NO_EVAL_CAPTURE_TESTS` entry for `loose6` (keyed by the old id) stopped matching. Under the harness's `EVAL_CAPTURE_L1=1`, the program cache was then cleared and the test's trace capture hit `Cannot load new binaries during trace capture`. Placement is not a TARGET axis, so it is now gated in `validate()` against `SUPPORTED_PLACEMENTS` (same UnsupportedAxisValue refusal) instead of being a tagger axis. Golden ids are back to the phase-0 form. Full golden suite 19/19 under plain pytest with `EVAL_CAPTURE_L1=1` + `eval.metrics_plugin`; unit dir 175 passed.
 
-### [ ] Refinement 3 — ttnn.fill: sub-tile shapes, neighbouring data, int8 error text and L1 height-sharded placement
+### [x] Refinement 3 — ttnn.fill: sub-tile shapes, neighbouring data, int8 error text and L1 height-sharded placement
 
 **Type**: bug fix
 
