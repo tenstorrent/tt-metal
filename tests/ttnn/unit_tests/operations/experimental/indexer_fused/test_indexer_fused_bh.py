@@ -651,6 +651,19 @@ def _refusals():
         kv, valid = case.schedule[0]
         return {"positions": (case.slot, kv + 16, valid)}
 
+    def slot_int_out_of_range(case):
+        kv, valid = case.schedule[0]
+        return {"positions": (NUM_USERS, kv, valid)}
+
+    def hidden_on_host(case):
+        case.tt_hidden = ttnn.from_device(case.tt_hidden)
+        return {}
+
+    def cache_dim1_two(case):
+        u_l, _, t, d = case.tt_cache.shape
+        case.tt_cache = ttnn.reshape(case.tt_cache, (u_l // 2, 2, t, d))
+        return {}
+
     return [
         pytest.param(fp32_dest_off, NotImplementedError, "fp32_dest_acc_en", id="fp32_dest_off"),
         pytest.param(lofi, NotImplementedError, "math_fidelity", id="lofi"),
@@ -665,6 +678,9 @@ def _refusals():
         pytest.param(row_blocks_not_dividing, ValueError, "row_blocks=3 must divide", id="row_blocks"),
         pytest.param(positions_mixed, ValueError, "must all be tensors or all ints", id="positions_mixed"),
         pytest.param(kv_int_unaligned, ValueError, "must be a multiple of 32", id="kv_int_unaligned"),
+        pytest.param(slot_int_out_of_range, ValueError, "must be below the index cache", id="slot_int_out_of_range"),
+        pytest.param(hidden_on_host, ValueError, "hidden_states must be an allocated device", id="hidden_on_host"),
+        pytest.param(cache_dim1_two, ValueError, "index_kv_cache must be \\(U\\*L, 1", id="cache_dim1_two"),
     ]
 
 
@@ -686,6 +702,15 @@ def test_refusal_nope_wide_heads(sp_axis, mesh_device, expect_error):
     inputs = ((1, 1, 256, 1792), (1536, 96 * 128))
     with expect_error(NotImplementedError, "H \\(NoPE\\)"):
         IndexerCase(inputs, mesh_device=mesh_device, sp_axis=sp_axis, **_REGRESSION_AXES).call()
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+def test_refusal_rope_wide_head_weights(sp_axis, mesh_device, expect_error):
+    """160 heads give a row 5 head-weight tiles, past one fp32 DEST subblock: refused, not a device assert."""
+    inputs = ((1, 1, 256, 1536), (2048, 160 * 128))
+    axes = {**_REGRESSION_AXES, "variant": "rope_hadamard"}
+    with expect_error(NotImplementedError, "H \\(head weights\\)"):
+        IndexerCase(inputs, mesh_device=mesh_device, sp_axis=sp_axis, **axes).call()
 
 
 @pytest.mark.trace_region

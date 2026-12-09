@@ -121,7 +121,7 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
 void bind_indexer_fused_operation(nb::module_& mod) {
     nb::register_exception_translator(&translate_support_refusal);
 
-    nb::class_<ttnn::experimental::IndexerFusedResources>(
+    nb::class_<ttnn::experimental::IndexerFusedResources> resources_class(
         mod,
         "IndexerFusedResources",
         R"doc(

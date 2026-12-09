@@ -229,6 +229,10 @@ Resolved resolve(
     }
     const bool rope = rope_tensors.has_value();
 
+    // device() is null for a host or deallocated tensor.
+    if (hidden_states.device() == nullptr) {
+        value_error("indexer_fused: hidden_states must be an allocated device tensor");
+    }
     auto* mesh = hidden_states.device();
     refuse_unless(mesh->arch() == tt::ARCH::BLACKHOLE, "arch", mesh->arch(), "[BLACKHOLE]");
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
@@ -309,6 +313,12 @@ Resolved resolve(
             fmt::format("indexer_fused: wq_b must be (Q, H*128) with H % 32 == 0, got {}", shape_list(wqb_shape)));
     }
     const uint32_t H = HD / planner::kHeadDim;
+    // The head-weight projection computes a row's H / 32 tiles as one fp32 DEST subblock.
+    refuse_unless(
+        H / 32 <= planner::kQSubblockDestLimit,
+        "H (head weights)",
+        H,
+        "H <= 128: a row's H / 32 head-weight tiles in one fp32 DEST subblock");
     constexpr uint32_t D = planner::kHeadDim;
     const uint32_t Rb = S / (32 * G);
     if (row_blocks.has_value() && (*row_blocks < 1 || Rb % static_cast<uint32_t>(*row_blocks) != 0)) {
@@ -368,8 +378,8 @@ Resolved resolve(
     }
     const auto& cs = index_kv_cache.logical_shape();
     const bool cache_bad_before_div = index_kv_cache.dtype() != DataType::BFLOAT8_B ||
-                                      index_kv_cache.layout() != Layout::TILE || cs.rank() != 4 || cs[3] != D ||
-                                      cs[2] % 32 != 0;
+                                      index_kv_cache.layout() != Layout::TILE || cs.rank() != 4 || cs[1] != 1 ||
+                                      cs[3] != D || cs[2] % 32 != 0;
     if (num_layers <= 0) {
         value_error(fmt::format("indexer_fused: num_layers must be positive, got {}", num_layers));
     }
@@ -531,6 +541,14 @@ std::tuple<Tensor, Tensor> indexer_fused(
         weights_output = (*output_tensors)[1];
     }
     const Positions positions = resolve_positions(r.mesh, slot_idx, kv_actual_global, valid_global);
+    // A host-int slot is checked here; a position tensor is read on device, like the chain's metadata.
+    if (positions.scalar) {
+        const uint32_t users = index_kv_cache.logical_shape()[0] / static_cast<uint32_t>(num_layers);
+        if (positions.slot_value >= users) {
+            value_error(fmt::format(
+                "indexer_fused: slot_idx={} must be below the index cache's {} users", positions.slot_value, users));
+        }
+    }
     IndexerFusedParams params = r.params;
     params.pos_scalar = positions.scalar;
     params.slot_value = positions.slot_value;

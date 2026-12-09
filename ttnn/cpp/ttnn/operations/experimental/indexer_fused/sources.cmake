@@ -1,7 +1,10 @@
 # Source files for ttnn_op_experimental_indexer_fused.
 # Module owners should update this file when adding/removing/renaming source files.
 
-set(TTNN_OP_EXPERIMENTAL_INDEXER_FUSED_API_HEADERS indexer_fused.hpp)
+set(TTNN_OP_EXPERIMENTAL_INDEXER_FUSED_API_HEADERS
+    indexer_fused.hpp
+    device/indexer_fused_device_operation_types.hpp
+)
 
 set(TTNN_OP_EXPERIMENTAL_INDEXER_FUSED_SRCS
     indexer_fused.cpp
