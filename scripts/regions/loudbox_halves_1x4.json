@@ -1,0 +1,9 @@
+{
+  "description": "Blackhole LoudBox (8x p150): chips 0-3 and 4-7, each opened as a 1x4 ring",
+  "mesh_graph_desc": "bh_1x4_ring.textproto",
+  "reset": "boards",
+  "regions": [
+    {"name": "lb0", "devices": [0, 1, 2, 3], "mesh_shape": [1, 4]},
+    {"name": "lb1", "devices": [4, 5, 6, 7], "mesh_shape": [1, 4]}
+  ]
+}
