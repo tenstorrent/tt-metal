@@ -32,6 +32,27 @@ Quad and us), 600 s at most each; builds and copies at nice 19; a chip that does
   (job 343, tree 14036f3c9c2f): latent_sha256 9e4ba95f7a2ecf18..., frames_sha256 0b9816e082610250...,
   noise video 66c38c4a09d8..., audio 71125d391cae.... No blx04 Flash clip on ba296b215de6 itself.
 
+## Results so far (00:36 EST 12-09)
+- Scripts committed (18c33c5e5579): stage1588.sh (blx04 side: small|build), box1588.sh (box side: venv|check|sha),
+  job1588.sh (box side: one device job as a direct run; caller holds `ttp lock yyz2-d30u08`).
+- On the box: DONE-small (tree of the tip, driver, cases, frames, lists, bin/), DONE-venv (torch 2.11.0+cpu).
+- build-f1d42f712847: PARTIAL (252 MB of about 2.8 G; the foreground copy was cut by the tool's 2 min limit). No DONE-build.
+- models/flash/fl2va_bf16/diffusion_pytorch_model-00001-of-00006.safetensors: PARTIAL (about 90 MB from a 30 s rate test).
+- Rate blx04 -> yyz2-d30u08 by rsync over ssh: 3.8 MB/s on one stream. 26 G of Flash = about 2 h, the cache
+  leaves (36 + 47 + 5 G for the proof) many hours. So: weights fetched on the box from public Hugging Face with no
+  token (the route of t1452/setup1452.sh: `hf download MiniMaxAI/MiniMax-H3 ...`, `hf download
+  VideoRebirthAI/hyperflow-h3-flash --include "fl2va_bf16/*"`, own HF_HOME, HF_HUB_DISABLE_IMPLICIT_TOKEN=1) and
+  checked against blx04's sha256 lists with `box1588.sh sha`. Only the build files and the two adapters come from blx04.
+- dit cache leaves: built on the box inside device jobs (the 1467 lane's driver had T1467_BUILD=1; our driver
+  in/drive_flash.py is t1526's: look up its build switch before the first job), or copied if the rate allows.
+
 ## Next step
-Write stage1588.sh (blx04 side), send the small stage and the build files (read the transfer rate), then
-the Flash-first copy chain detached; venv + import check on the box; job script; proof clip under the lock.
+1. Build copy detached: `ttp detach build1588 --idle-ok "copies to yyz2-d30u08" -- tt-project/t1588/stage1588.sh build`;
+   then `ssh yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/bin/box1588.sh check` (IMPORT_OK -> DONE-check).
+2. On the box, detached at nice 19: Flash from Hugging Face -> models/flash, `box1588.sh sha SHA256SUMS.flash models/flash flash`;
+   base parts -> models/minimax-h3, `box1588.sh sha SHA256SUMS.minimax-h3 models/minimax-h3 base '<regex without transformer_ref>'`;
+   adapters by rsync from blx04 -> models/lightx2v-h3-turbo, `box1588.sh sha SHA256SUMS.adapters models/lightx2v-h3-turbo adapters`.
+3. Read-only checks (lock probe, change list, occupancy, `job1588.sh holders`), then the proof job:
+   `ttp lock yyz2-d30u08 -- ssh -o BatchMode=yes yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/bin/job1588.sh flash <tag> 570 flashon-d30 wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44`
+   (exit 7 = stopped on time, send again with a new tag). Compare the record's latent/frames/noise sha256 with the twin's.
+4. READY file in tt-project/t1588/, note `READY: yyz2-d30u08`, result.json (no_push, cells state/set-up/proof-clip/ready).
