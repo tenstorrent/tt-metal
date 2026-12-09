@@ -130,22 +130,22 @@ FORCE_INLINE OutPages<split, track> out_pages() {
         const uint32_t x = get_relative_logical_x();
         uint32_t c = base + tile_runs_arg::CLASS;
         for (uint32_t h = 0; h + 1 < MAX_BANK_CLASSES; ++h, c += CLASS_STRIDE) {
-            const uint32_t x0 = get_common_arg_val<uint32_t>(c);
-            if (x >= x0 && x < x0 + get_common_arg_val<uint32_t>(c + 1)) {
+            const uint32_t x0 = get_common_arg_val<uint32_t>(c + class_field::FIRST_COLUMN);
+            if (x >= x0 && x < x0 + get_common_arg_val<uint32_t>(c + class_field::COLUMNS)) {
                 break;
             }
         }  // else the last class (the host's classes cover every grid column)
         const uint32_t banks = get_common_arg_val<uint32_t>(base + tile_runs_arg::BANKS);
-        const uint32_t near = get_common_arg_val<uint32_t>(c + 4);
+        const uint32_t near = get_common_arg_val<uint32_t>(c + class_field::BANK_MASK);
         if constexpr (!split) {
             const CoreAssignment a = core_assignment<base>();
             return OutPages<split, track>{a.start, a.tiles, banks, near, divmod(a.start, banks).r};
         } else {
-            const uint32_t x0 = get_common_arg_val<uint32_t>(c);
-            const uint32_t cols = get_common_arg_val<uint32_t>(c + 1);
-            const uint32_t per = get_common_arg_val<uint32_t>(c + 2);
-            const uint32_t extra = get_common_arg_val<uint32_t>(c + 3);
-            const uint32_t count = get_common_arg_val<uint32_t>(c + 5);
+            const uint32_t x0 = get_common_arg_val<uint32_t>(c + class_field::FIRST_COLUMN);
+            const uint32_t cols = get_common_arg_val<uint32_t>(c + class_field::COLUMNS);
+            const uint32_t per = get_common_arg_val<uint32_t>(c + class_field::PAGES_PER_CORE);
+            const uint32_t extra = get_common_arg_val<uint32_t>(c + class_field::CORES_WITH_EXTRA);
+            const uint32_t count = get_common_arg_val<uint32_t>(c + class_field::BANK_COUNT);
             const uint32_t idx = get_relative_logical_y() * cols + (x - x0);
             const DivMod first = divmod(idx * per + (idx < extra ? idx : extra), count);  // (bank cycle, class rank)
             uint32_t residue = 0;
@@ -322,13 +322,16 @@ struct AssembleWalker {
     }
 
     static uint32_t addr(uint32_t kk) {
-        return get_common_arg_val<uint32_t>(base + assemble_arg::TABLE + ASSEMBLE_TABLE_STRIDE * kk);
+        return get_common_arg_val<uint32_t>(
+            base + assemble_arg::TABLE + ASSEMBLE_TABLE_STRIDE * kk + assemble_record::INPUT_ADDR);
     }
     static uint32_t along(uint32_t kk) {
-        return get_common_arg_val<uint32_t>(base + assemble_arg::TABLE + ASSEMBLE_TABLE_STRIDE * kk + 1);
+        return get_common_arg_val<uint32_t>(
+            base + assemble_arg::TABLE + ASSEMBLE_TABLE_STRIDE * kk + assemble_record::ALONG_DIM);
     }
     static uint32_t off(uint32_t kk) {
-        return get_common_arg_val<uint32_t>(base + assemble_arg::TABLE + ASSEMBLE_TABLE_STRIDE * kk + 2);
+        return get_common_arg_val<uint32_t>(
+            base + assemble_arg::TABLE + ASSEMBLE_TABLE_STRIDE * kk + assemble_record::DIM_OFFSET);
     }
 
     // Visit the source segments of the current output tile: for each contributing input k (c: its index among the

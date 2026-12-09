@@ -3,12 +3,15 @@
 
 #include "aten_cat_device_operation.hpp"
 
+#include <algorithm>
 #include <set>
 #include <stdexcept>
 #include <string>
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+
+#include "aten_cat_planner.hpp"
 
 namespace ttnn::operations::aten_cat {
 
@@ -20,6 +23,7 @@ constexpr size_t kAtenCatMaxInputs = 64;
 
 std::string cat_shape_str(const ttnn::Shape& shape) {
     std::vector<uint32_t> dims;
+    dims.reserve(shape.rank());
     for (size_t i = 0; i < shape.rank(); ++i) {
         dims.push_back(shape[static_cast<int32_t>(i)]);
     }
@@ -30,16 +34,10 @@ bool cat_has_elements(const Tensor& t) { return t.logical_shape().volume() > 0; 
 
 }  // namespace
 
-uint32_t check_support(
-    const std::vector<Tensor>& tensors, int64_t dim, const std::optional<MemoryConfig>& memory_config) {
+uint32_t check_inputs_fit(const std::vector<Tensor>& tensors) {
     // 2. at least one input with elements
-    std::vector<const Tensor*> kept;
-    for (const Tensor& t : tensors) {
-        if (cat_has_elements(t)) {
-            kept.push_back(&t);
-        }
-    }
-    if (kept.empty()) {
+    const auto first_kept = std::find_if(tensors.begin(), tensors.end(), cat_has_elements);
+    if (first_kept == tensors.end()) {
         throw std::invalid_argument("aten_cat: no input has elements");
     }
     // 3. one dtype over every input, empty ones included
@@ -50,8 +48,21 @@ uint32_t check_support(
     if (dtypes.size() != 1) {
         throw std::invalid_argument(fmt::format("aten_cat: inputs have different dtypes {}", fmt::join(dtypes, ", ")));
     }
+    return static_cast<uint32_t>(first_kept->logical_shape().rank());
+}
+
+uint32_t check_support(
+    const std::vector<Tensor>& tensors, int64_t dim, const std::optional<MemoryConfig>& memory_config) {
+    // 2. and 3.
+    const auto rank = static_cast<int64_t>(check_inputs_fit(tensors));
+    std::vector<const Tensor*> kept;
+    kept.reserve(tensors.size());
+    for (const Tensor& t : tensors) {
+        if (cat_has_elements(t)) {
+            kept.push_back(&t);
+        }
+    }
     // 4. dim within [-rank, rank)
-    const auto rank = static_cast<int64_t>(kept[0]->logical_shape().rank());
     if (dim < -rank || dim >= rank) {
         throw std::invalid_argument(
             fmt::format("aten_cat: dim={} outside [{}, {}) for rank {}", dim, -rank, rank, rank));
@@ -169,6 +180,36 @@ void AtenCatDeviceOperation::validate_on_program_cache_miss(
             in_hi <= out_lo || out_hi <= in_lo,
             "aten_cat: output_tensor may not share memory with an input (in place)");
     }
+}
+
+ttsl::hash::hash_t AtenCatDeviceOperation::compute_program_hash(
+    const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
+    // The source's key is the program descriptor's structure: the compile-time args (the dtype's page and element
+    // size, the regime and the plan's flags, the inputs' and the output's buffer types), the CBs and the core set (the
+    // split's core count, or each bank class's used cores). Left out: dim, the sizes along and across it, the split's
+    // page counts and every address, all common runtime args the factory's override_runtime_arguments rewrites, so a
+    // decode step one row longer, or the same whole-tile output built along another dim, hits.
+    const Tensor& first = tensor_args.inputs.front();
+    const AtenCatPlan plan =
+        solve_aten_cat(tensor_args.inputs, attrs.dim, attrs.output_memory_config.buffer_type());
+    auto hash = tt::tt_metal::operation::hash_operation<AtenCatDeviceOperation>(
+        attrs.output_memory_config,
+        first.dtype(),
+        first.memory_config(),
+        tensor_args.inputs.size(),
+        plan.regime,
+        plan.mask_padding,
+        plan.writer_zeros,
+        plan.writer_shares,
+        plan.bank_split,
+        plan.bank_split ? 0u : plan.num_cores);
+    if (plan.bank_split) {
+        for (uint32_t h = 0; h < plan.num_classes; ++h) {
+            const BankClass& c = plan.classes[h];
+            hash = ttsl::hash::hash_objects(hash, c.x0, c.cols, c.used);
+        }
+    }
+    return hash;
 }
 
 AtenCatDeviceOperation::spec_return_value_t AtenCatDeviceOperation::compute_output_specs(

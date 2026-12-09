@@ -29,9 +29,30 @@ constexpr uint32_t BLOCK_TILES = 8;      // output pages per CB handshake / read
 constexpr uint32_t CB_DEPTH_BLOCKS = 2;  // cb::OUTPUT_TILES depth in blocks (assemble_h writer staging needs 2)
 constexpr uint32_t STAGING_SOURCES_PER_TILE = 2;  // cb::STAGING_TILES holds this x BLOCK_TILES staged source tiles
 constexpr uint32_t MAX_BANK_CLASSES = 2;          // DRAM columns the class records hold
-constexpr uint32_t CLASS_STRIDE = 6;              // (x0, cols, base, extra, bank mask, bank count) per class
-constexpr uint32_t TABLE_STRIDE = 2;              // tile_runs per-input table: (addr_k, run_k)
-constexpr uint32_t ASSEMBLE_TABLE_STRIDE = 3;     // assemble per-input table: (addr_k, along_k, off_k)
+
+// tile_runs: one DRAM bank class record, class h at tile_runs_arg::CLASS + CLASS_STRIDE * h (an unused class: all 0).
+namespace class_field {
+enum : uint32_t {
+    FIRST_COLUMN,      // x0: the class's logical worker columns are [x0, x0 + cols)
+    COLUMNS,           // cols
+    PAGES_PER_CORE,    // bank-affine split: class pages per core ...
+    CORES_WITH_EXTRA,  // ... and how many of the class's cores hold one more (both 0 without the split)
+    BANK_MASK,         // bit b: bank b belongs to the class
+    BANK_COUNT,        // banks in the class
+    WORDS
+};
+}  // namespace class_field
+constexpr uint32_t CLASS_STRIDE = class_field::WORDS;
+
+// The per-input tables: input k's record at TABLE + STRIDE * k (tile_runs_arg::TABLE / assemble_arg::TABLE).
+namespace run_record {
+enum : uint32_t { INPUT_ADDR, RUN_PAGES, WORDS };  // tile_runs: (addr_k, run_k)
+}  // namespace run_record
+namespace assemble_record {
+enum : uint32_t { INPUT_ADDR, ALONG_DIM, DIM_OFFSET, WORDS };  // assemble: (addr_k, along_k, off_k)
+}  // namespace assemble_record
+constexpr uint32_t TABLE_STRIDE = run_record::WORDS;
+constexpr uint32_t ASSEMBLE_TABLE_STRIDE = assemble_record::WORDS;
 
 // Reader (NCRISC) compile-time args; TensorAccessorArgs of the inputs' shared spec (kept[0]) start at COUNT.
 namespace reader_ct {

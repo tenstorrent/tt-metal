@@ -4,11 +4,16 @@
 #include "aten_cat_nanobind.hpp"
 
 #include <exception>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
+#include <fmt/format.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/vector.h>
 
+#include "device/aten_cat_device_operation.hpp"
 #include "device/aten_cat_device_operation_types.hpp"
 #include "aten_cat.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
@@ -16,6 +21,44 @@
 namespace ttnn::operations::aten_cat {
 
 namespace {
+
+// type(obj).__name__ (the GIL held).
+std::string short_type_name(nb::handle obj) { return nb::str(nb::getattr(obj.type(), "__name__")).c_str(); }
+
+// The type checks of aten_cat.py _check_contract, which the typed overload's casters would turn into TypeError (or let
+// through: any sequence binds to the tensor list, True to the int dim). Bound first, it sees every call: a refusal is
+// the source's ValueError, in the source's order (1. a list or tuple of ttnn.Tensor, 2. and 3., then 4. an int dim
+// in range); a call that passes them goes on to the typed overload (nb::next_overload).
+Tensor check_call_types(nb::handle tensors, nb::handle dim, nb::handle /*memory_config*/, nb::handle /*output_tensor*/) {
+    const nb::gil_scoped_acquire acquire;  // bind_function releases the GIL around every overload
+    if (!PyList_Check(tensors.ptr()) && !PyTuple_Check(tensors.ptr())) {
+        const std::string message = fmt::format(
+            "aten_cat: tensors must be a list or tuple of ttnn.Tensor, got {}", short_type_name(tensors));
+        throw std::invalid_argument(message);
+    }
+    size_t k = 0;
+    for (const nb::handle t : tensors) {
+        if (!nb::isinstance<Tensor>(t)) {
+            const std::string message =
+                fmt::format("aten_cat: tensors[{}] is a {}, not a ttnn.Tensor", k, short_type_name(t));
+            throw std::invalid_argument(message);
+        }
+        ++k;
+    }
+    bool dim_fits = PyLong_Check(dim.ptr()) && !PyBool_Check(dim.ptr());
+    if (dim_fits) {  // an int beyond int64 is outside every rank's range
+        int overflow = 0;
+        PyLong_AsLongLongAndOverflow(dim.ptr(), &overflow);
+        dim_fits = overflow == 0;
+    }
+    if (!dim_fits) {
+        const auto rank = static_cast<int64_t>(check_inputs_fit(nb::cast<std::vector<Tensor>>(tensors)));
+        const std::string message = fmt::format(
+            "aten_cat: dim={} outside [{}, {}) for rank {}", nb::repr(dim).c_str(), -rank, rank, rank);
+        throw std::invalid_argument(message);
+    }
+    throw nb::next_overload();
+}
 
 // A support refusal reaches Python as the ttnn.operations._op_contract exception of the same name, the
 // NotImplementedError subclasses the eval harness recognizes as a deliberate refusal. Any other exception
@@ -60,12 +103,20 @@ void bind_aten_cat_operation(nb::module_& mod) {
             UnsupportedAxisValue: an input outside the support contract (dtype, layout, more than 64 inputs,
                 different buffer types).
         )doc",
-        &ttnn::aten_cat,
-        nb::arg("tensors"),
-        nb::arg("dim"),
-        nb::kw_only(),
-        nb::arg("memory_config") = nb::none(),
-        nb::arg("output_tensor") = nb::none());
+        ttnn::overload_t(
+            &check_call_types,
+            nb::arg("tensors"),
+            nb::arg("dim"),
+            nb::kw_only(),
+            nb::arg("memory_config") = nb::none(),
+            nb::arg("output_tensor") = nb::none()),
+        ttnn::overload_t(
+            &ttnn::aten_cat,
+            nb::arg("tensors"),
+            nb::arg("dim"),
+            nb::kw_only(),
+            nb::arg("memory_config") = nb::none(),
+            nb::arg("output_tensor") = nb::none()));
 }
 
 }  // namespace ttnn::operations::aten_cat
