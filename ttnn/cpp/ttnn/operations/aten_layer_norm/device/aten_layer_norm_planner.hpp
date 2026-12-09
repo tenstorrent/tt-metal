@@ -93,9 +93,9 @@ struct KernelVariant {
     CoreRangeSet ranges;                 // merged
 };
 
-// One kernel of the descriptor, in descriptor order (its index is its handle in the cached Program), grouped by
-// role: the compute of each variant, then a reader per variant and NoC subset (unswapped first, swapped second),
-// then the writers in the readers' order (one per reader).
+// One kernel of the descriptor, in descriptor order (its index is its handle in the cached Program), the Python's
+// order: per variant, a reader per NoC subset (unswapped first, swapped second), then the writers in the readers'
+// order (one per reader), then the variant's compute.
 struct KernelSlot {
     KernelRole role = KernelRole::READER;
     uint32_t variant = 0;

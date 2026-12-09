@@ -16,13 +16,13 @@
 namespace ttnn::operations::aten_layer_norm {
 
 // On every launch: create_output_tensors, compute_program_hash, then on a hit validate_on_program_cache_hit and
-// override_runtime_arguments, on a miss validate_on_program_cache_miss and create_descriptor.
+// override_runtime_arguments, on a miss validate_on_program_cache_miss and create_mesh_workload (create_descriptor).
 struct AtenLayerNormDeviceOperation {
     using operation_attributes_t = AtenLayerNormParams;
     using tensor_args_t = AtenLayerNormInputs;
     using spec_return_value_t = std::vector<std::optional<tt::tt_metal::TensorSpec>>;
     using tensor_return_value_t = std::vector<std::optional<Tensor>>;
-    using program_factory_t = std::variant<AtenLayerNormProgramFactory>;
+    using program_factory_t = std::variant<AtenLayerNormMeshWorkloadFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 

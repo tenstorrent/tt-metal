@@ -58,7 +58,7 @@ void check_support(const AtenLayerNormParams& attrs, const AtenLayerNormInputs& 
 
 AtenLayerNormDeviceOperation::program_factory_t AtenLayerNormDeviceOperation::select_program_factory(
     const operation_attributes_t& /*attrs*/, const tensor_args_t& /*tensor_args*/) {
-    return AtenLayerNormProgramFactory{};
+    return AtenLayerNormMeshWorkloadFactory{};
 }
 
 void AtenLayerNormDeviceOperation::validate_outputs(const operation_attributes_t& attrs, const tensor_args_t& t) {
