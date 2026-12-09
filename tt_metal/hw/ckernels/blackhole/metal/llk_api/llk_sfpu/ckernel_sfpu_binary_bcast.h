@@ -917,28 +917,28 @@ inline void _calculate_sfpu_bcast_col_fill_(
     std::uint32_t dst_index_col,
     [[maybe_unused]] std::uint32_t unused_in1,
     [[maybe_unused]] std::uint32_t unused_out) {
-    constexpr InstrModLoadStore IM = InstrModLoadStore::DEFAULT;
-    const std::uint32_t base = dst_index_col * DEST_TILE_SIZE_RAW;
+    constexpr InstrModLoadStore kLoadStoreMode = InstrModLoadStore::DEFAULT;
+    const std::uint32_t col_tile_base = dst_index_col * DEST_TILE_SIZE_RAW;
 
-    auto fill_half = [&](std::uint32_t left_face, std::uint32_t right_face) {
+    auto fill_half = [&](std::uint32_t left_face_base, std::uint32_t right_face_base) {
         for (std::uint32_t band = 0; band < NUM_ROW_BANDS_PER_FACE_HALF; ++band) {
-            const std::uint32_t band_off = band * ROW_BAND_STRIDE;
-            const std::uint32_t slot0 = base + left_face + band_off;
+            const std::uint32_t band_offset = band * ROW_BAND_STRIDE;
+            const std::uint32_t slot0 = col_tile_base + left_face_base + band_offset;
             const std::uint32_t slot1 = slot0 + ODD_COLS_OFFSET;
-            const std::uint32_t slot2 = base + right_face + band_off;
+            const std::uint32_t slot2 = col_tile_base + right_face_base + band_offset;
             const std::uint32_t slot3 = slot2 + ODD_COLS_OFFSET;
 
-            TT_SFPLOAD(LREG_BCAST, IM, ADDR_MOD_7, slot0);
+            TT_SFPLOAD(LREG_BCAST, kLoadStoreMode, ADDR_MOD_7, slot0);
             TTI_REPLAY(REPLAY_SLOT_BROADCAST, REPLAY_LEN_BROADCAST, 0, 0);
             _broadcast_stage3_preserve_data_();
             if constexpr (NEGATE) {
                 TTI_SFPMOV(0, LREG_BCAST, LREG_BCAST, 1 /* SFPMOV_MOD1_NEGATE */);
                 TTI_SFPNOP;
             }
-            TT_SFPSTORE(LREG_BCAST, IM, ADDR_MOD_7, slot0);
-            TT_SFPSTORE(LREG_BCAST, IM, ADDR_MOD_7, slot1);
-            TT_SFPSTORE(LREG_BCAST, IM, ADDR_MOD_7, slot2);
-            TT_SFPSTORE(LREG_BCAST, IM, ADDR_MOD_7, slot3);
+            TT_SFPSTORE(LREG_BCAST, kLoadStoreMode, ADDR_MOD_7, slot0);
+            TT_SFPSTORE(LREG_BCAST, kLoadStoreMode, ADDR_MOD_7, slot1);
+            TT_SFPSTORE(LREG_BCAST, kLoadStoreMode, ADDR_MOD_7, slot2);
+            TT_SFPSTORE(LREG_BCAST, kLoadStoreMode, ADDR_MOD_7, slot3);
         }
     };
 
@@ -948,16 +948,16 @@ inline void _calculate_sfpu_bcast_col_fill_(
 
 sfpi_inline void _apply_prebcast_col_normalize_tile_band_(
     std::uint32_t data_base, std::uint32_t left_face_addr, std::uint32_t right_face_addr) {
-    constexpr InstrModLoadStore IM = InstrModLoadStore::DEFAULT;
-    const std::uint32_t s0 = data_base + left_face_addr;
-    const std::uint32_t s1 = s0 + ODD_COLS_OFFSET;
-    const std::uint32_t s2 = data_base + right_face_addr;
-    const std::uint32_t s3 = s2 + ODD_COLS_OFFSET;
+    constexpr InstrModLoadStore kLoadStoreMode = InstrModLoadStore::DEFAULT;
+    const std::uint32_t slot0 = data_base + left_face_addr;
+    const std::uint32_t slot1 = slot0 + ODD_COLS_OFFSET;
+    const std::uint32_t slot2 = data_base + right_face_addr;
+    const std::uint32_t slot3 = slot2 + ODD_COLS_OFFSET;
 
-    TT_SFPLOAD(LREG_DATA0, IM, ADDR_MOD_7, s0);
-    TT_SFPLOAD(LREG_DATA1, IM, ADDR_MOD_7, s1);
-    TT_SFPLOAD(LREG_DATA2, IM, ADDR_MOD_7, s2);
-    TT_SFPLOAD(LREG_DATA3, IM, ADDR_MOD_7, s3);
+    TT_SFPLOAD(LREG_DATA0, kLoadStoreMode, ADDR_MOD_7, slot0);
+    TT_SFPLOAD(LREG_DATA1, kLoadStoreMode, ADDR_MOD_7, slot1);
+    TT_SFPLOAD(LREG_DATA2, kLoadStoreMode, ADDR_MOD_7, slot2);
+    TT_SFPLOAD(LREG_DATA3, kLoadStoreMode, ADDR_MOD_7, slot3);
 
     TTI_SFPADD(LREG_DATA0, p_sfpu::LCONST_1, LREG_BCAST, LREG_DATA0, 0);
     TTI_SFPADD(LREG_DATA1, p_sfpu::LCONST_1, LREG_BCAST, LREG_DATA1, 0);
@@ -969,10 +969,10 @@ sfpi_inline void _apply_prebcast_col_normalize_tile_band_(
     TTI_SFPMUL(LREG_DATA2, LREG_TMP, p_sfpu::LCONST_0, LREG_DATA2, 0);
     TTI_SFPMUL(LREG_DATA3, LREG_TMP, p_sfpu::LCONST_0, LREG_DATA3, 0);
 
-    TT_SFPSTORE(LREG_DATA0, IM, ADDR_MOD_7, s0);
-    TT_SFPSTORE(LREG_DATA1, IM, ADDR_MOD_7, s1);
-    TT_SFPSTORE(LREG_DATA2, IM, ADDR_MOD_7, s2);
-    TT_SFPSTORE(LREG_DATA3, IM, ADDR_MOD_7, s3);
+    TT_SFPSTORE(LREG_DATA0, kLoadStoreMode, ADDR_MOD_7, slot0);
+    TT_SFPSTORE(LREG_DATA1, kLoadStoreMode, ADDR_MOD_7, slot1);
+    TT_SFPSTORE(LREG_DATA2, kLoadStoreMode, ADDR_MOD_7, slot2);
+    TT_SFPSTORE(LREG_DATA3, kLoadStoreMode, ADDR_MOD_7, slot3);
 }
 
 inline void _calculate_sfpu_normalize_prebcast_col_full_tile_(
@@ -980,17 +980,17 @@ inline void _calculate_sfpu_normalize_prebcast_col_full_tile_(
     std::uint32_t dst_index_neg_mean,
     std::uint32_t /*dst_index_out*/,
     std::uint32_t dst_index_inv_std) {
-    constexpr InstrModLoadStore IM = InstrModLoadStore::DEFAULT;
+    constexpr InstrModLoadStore kLoadStoreMode = InstrModLoadStore::DEFAULT;
     const std::uint32_t data_base = dst_index_data * DEST_TILE_SIZE_RAW;
     const std::uint32_t neg_mean_base = dst_index_neg_mean * DEST_TILE_SIZE_RAW;
     const std::uint32_t inv_std_base = dst_index_inv_std * DEST_TILE_SIZE_RAW;
 
-    auto run_half = [&](std::uint32_t left_face, std::uint32_t right_face) {
+    auto run_half = [&](std::uint32_t left_face_base, std::uint32_t right_face_base) {
         for (std::uint32_t band = 0; band < NUM_ROW_BANDS_PER_FACE_HALF; ++band) {
-            const std::uint32_t left_addr = left_face + band * ROW_BAND_STRIDE;
-            const std::uint32_t right_addr = right_face + band * ROW_BAND_STRIDE;
-            TT_SFPLOAD(LREG_BCAST, IM, ADDR_MOD_7, neg_mean_base + left_addr);
-            TT_SFPLOAD(LREG_TMP, IM, ADDR_MOD_7, inv_std_base + left_addr);
+            const std::uint32_t left_addr = left_face_base + band * ROW_BAND_STRIDE;
+            const std::uint32_t right_addr = right_face_base + band * ROW_BAND_STRIDE;
+            TT_SFPLOAD(LREG_BCAST, kLoadStoreMode, ADDR_MOD_7, neg_mean_base + left_addr);
+            TT_SFPLOAD(LREG_TMP, kLoadStoreMode, ADDR_MOD_7, inv_std_base + left_addr);
             _apply_prebcast_col_normalize_tile_band_(data_base, left_addr, right_addr);
         }
     };
@@ -1004,18 +1004,18 @@ inline void _calculate_sfpu_normalize_prebcast_col_two_tiles_(
     std::uint32_t /*dst_index_out*/,
     std::uint32_t dst_index_neg_mean,
     std::uint32_t dst_index_inv_std) {
-    constexpr InstrModLoadStore IM = InstrModLoadStore::DEFAULT;
+    constexpr InstrModLoadStore kLoadStoreMode = InstrModLoadStore::DEFAULT;
     const std::uint32_t first_base = dst_index_data * DEST_TILE_SIZE_RAW;
     const std::uint32_t second_base = dst_index_second_data * DEST_TILE_SIZE_RAW;
     const std::uint32_t neg_mean_base = dst_index_neg_mean * DEST_TILE_SIZE_RAW;
     const std::uint32_t inv_std_base = dst_index_inv_std * DEST_TILE_SIZE_RAW;
 
-    auto run_half = [&](std::uint32_t left_face, std::uint32_t right_face) {
+    auto run_half = [&](std::uint32_t left_face_base, std::uint32_t right_face_base) {
         for (std::uint32_t band = 0; band < NUM_ROW_BANDS_PER_FACE_HALF; ++band) {
-            const std::uint32_t left_addr = left_face + band * ROW_BAND_STRIDE;
-            const std::uint32_t right_addr = right_face + band * ROW_BAND_STRIDE;
-            TT_SFPLOAD(LREG_BCAST, IM, ADDR_MOD_7, neg_mean_base + left_addr);
-            TT_SFPLOAD(LREG_TMP, IM, ADDR_MOD_7, inv_std_base + left_addr);
+            const std::uint32_t left_addr = left_face_base + band * ROW_BAND_STRIDE;
+            const std::uint32_t right_addr = right_face_base + band * ROW_BAND_STRIDE;
+            TT_SFPLOAD(LREG_BCAST, kLoadStoreMode, ADDR_MOD_7, neg_mean_base + left_addr);
+            TT_SFPLOAD(LREG_TMP, kLoadStoreMode, ADDR_MOD_7, inv_std_base + left_addr);
             _apply_prebcast_col_normalize_tile_band_(first_base, left_addr, right_addr);
             _apply_prebcast_col_normalize_tile_band_(second_base, left_addr, right_addr);
         }
@@ -1030,38 +1030,38 @@ inline void _calculate_sfpu_residual_normalize_prebcast_col_full_tile_(
     std::uint32_t dst_index_out,
     std::uint32_t dst_index_neg_mean,
     std::uint32_t dst_index_inv_std) {
-    constexpr InstrModLoadStore IM = InstrModLoadStore::DEFAULT;
+    constexpr InstrModLoadStore kLoadStoreMode = InstrModLoadStore::DEFAULT;
     const std::uint32_t data_base = dst_index_data * DEST_TILE_SIZE_RAW;
     const std::uint32_t residual_base = dst_index_residual * DEST_TILE_SIZE_RAW;
     const std::uint32_t out_base = dst_index_out * DEST_TILE_SIZE_RAW;
     const std::uint32_t neg_mean_base = dst_index_neg_mean * DEST_TILE_SIZE_RAW;
     const std::uint32_t inv_std_base = dst_index_inv_std * DEST_TILE_SIZE_RAW;
 
-    auto run_half = [&](std::uint32_t left_face, std::uint32_t right_face) {
+    auto run_half = [&](std::uint32_t left_face_base, std::uint32_t right_face_base) {
         for (std::uint32_t band = 0; band < NUM_ROW_BANDS_PER_FACE_HALF; ++band) {
-            const std::uint32_t left_addr = left_face + band * ROW_BAND_STRIDE;
-            const std::uint32_t right_addr = right_face + band * ROW_BAND_STRIDE;
+            const std::uint32_t left_addr = left_face_base + band * ROW_BAND_STRIDE;
+            const std::uint32_t right_addr = right_face_base + band * ROW_BAND_STRIDE;
             const std::uint32_t slot0 = left_addr;
             const std::uint32_t slot1 = left_addr + ODD_COLS_OFFSET;
             const std::uint32_t slot2 = right_addr;
             const std::uint32_t slot3 = right_addr + ODD_COLS_OFFSET;
 
-            TT_SFPLOAD(LREG_DATA0, IM, ADDR_MOD_7, data_base + slot0);
-            TT_SFPLOAD(LREG_DATA1, IM, ADDR_MOD_7, data_base + slot1);
-            TT_SFPLOAD(LREG_DATA2, IM, ADDR_MOD_7, data_base + slot2);
-            TT_SFPLOAD(LREG_DATA3, IM, ADDR_MOD_7, data_base + slot3);
+            TT_SFPLOAD(LREG_DATA0, kLoadStoreMode, ADDR_MOD_7, data_base + slot0);
+            TT_SFPLOAD(LREG_DATA1, kLoadStoreMode, ADDR_MOD_7, data_base + slot1);
+            TT_SFPLOAD(LREG_DATA2, kLoadStoreMode, ADDR_MOD_7, data_base + slot2);
+            TT_SFPLOAD(LREG_DATA3, kLoadStoreMode, ADDR_MOD_7, data_base + slot3);
 
-            TT_SFPLOAD(LREG_BCAST, IM, ADDR_MOD_7, residual_base + slot0);
-            TT_SFPLOAD(LREG_TMP, IM, ADDR_MOD_7, residual_base + slot1);
-            TT_SFPLOAD(p_sfpu::LREG7, IM, ADDR_MOD_7, residual_base + slot2);
+            TT_SFPLOAD(LREG_BCAST, kLoadStoreMode, ADDR_MOD_7, residual_base + slot0);
+            TT_SFPLOAD(LREG_TMP, kLoadStoreMode, ADDR_MOD_7, residual_base + slot1);
+            TT_SFPLOAD(p_sfpu::LREG7, kLoadStoreMode, ADDR_MOD_7, residual_base + slot2);
             TTI_SFPADD(LREG_DATA0, p_sfpu::LCONST_1, LREG_BCAST, LREG_DATA0, 0);
-            TT_SFPLOAD(LREG_BCAST, IM, ADDR_MOD_7, residual_base + slot3);
+            TT_SFPLOAD(LREG_BCAST, kLoadStoreMode, ADDR_MOD_7, residual_base + slot3);
             TTI_SFPADD(LREG_DATA1, p_sfpu::LCONST_1, LREG_TMP, LREG_DATA1, 0);
             TTI_SFPADD(LREG_DATA2, p_sfpu::LCONST_1, p_sfpu::LREG7, LREG_DATA2, 0);
             TTI_SFPADD(LREG_DATA3, p_sfpu::LCONST_1, LREG_BCAST, LREG_DATA3, 0);
 
-            TT_SFPLOAD(LREG_BCAST, IM, ADDR_MOD_7, neg_mean_base + left_addr);
-            TT_SFPLOAD(LREG_TMP, IM, ADDR_MOD_7, inv_std_base + left_addr);
+            TT_SFPLOAD(LREG_BCAST, kLoadStoreMode, ADDR_MOD_7, neg_mean_base + left_addr);
+            TT_SFPLOAD(LREG_TMP, kLoadStoreMode, ADDR_MOD_7, inv_std_base + left_addr);
 
             TTI_SFPADD(LREG_DATA0, p_sfpu::LCONST_1, LREG_BCAST, LREG_DATA0, 0);
             TTI_SFPADD(LREG_DATA1, p_sfpu::LCONST_1, LREG_BCAST, LREG_DATA1, 0);
@@ -1073,10 +1073,10 @@ inline void _calculate_sfpu_residual_normalize_prebcast_col_full_tile_(
             TTI_SFPMUL(LREG_DATA2, LREG_TMP, p_sfpu::LCONST_0, LREG_DATA2, 0);
             TTI_SFPMUL(LREG_DATA3, LREG_TMP, p_sfpu::LCONST_0, LREG_DATA3, 0);
 
-            TT_SFPSTORE(LREG_DATA0, IM, ADDR_MOD_7, out_base + slot0);
-            TT_SFPSTORE(LREG_DATA1, IM, ADDR_MOD_7, out_base + slot1);
-            TT_SFPSTORE(LREG_DATA2, IM, ADDR_MOD_7, out_base + slot2);
-            TT_SFPSTORE(LREG_DATA3, IM, ADDR_MOD_7, out_base + slot3);
+            TT_SFPSTORE(LREG_DATA0, kLoadStoreMode, ADDR_MOD_7, out_base + slot0);
+            TT_SFPSTORE(LREG_DATA1, kLoadStoreMode, ADDR_MOD_7, out_base + slot1);
+            TT_SFPSTORE(LREG_DATA2, kLoadStoreMode, ADDR_MOD_7, out_base + slot2);
+            TT_SFPSTORE(LREG_DATA3, kLoadStoreMode, ADDR_MOD_7, out_base + slot3);
         }
     };
     run_half(FACE0_BASE, FACE1_BASE);

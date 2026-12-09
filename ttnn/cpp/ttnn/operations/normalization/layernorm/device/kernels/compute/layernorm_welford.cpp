@@ -45,11 +45,6 @@ void kernel_main() {
 #else
     constexpr bool compact_fp32_finalizer = false;
 #endif
-#ifdef FP32_SFPU_AFFINE
-    constexpr bool fp32_sfpu_affine = true;
-#else
-    constexpr bool fp32_sfpu_affine = false;
-#endif
 
     constexpr uint32_t onetile = 1;
 
@@ -527,80 +522,91 @@ void kernel_main() {
                 dfb_fusion_obj.wait_front(static_cast<uint16_t>(block.full_block_size()));
                 dfb_out_obj.reserve_back(static_cast<uint16_t>(block.full_block_size()));
 #if defined(FUSE_GAMMA) && defined(FUSE_BETA)
-                for (auto i : block.local()) {
+                constexpr uint32_t data_dst = 0;
+                constexpr uint32_t gamma_dst = 1;
+                constexpr uint32_t beta_dst = 2;
+                for (auto tile_in_block : block.local()) {
                     tile_regs_acquire();
                     reconfig_data_format_srca(dfb_fusion);
                     copy_init(dfb_fusion);
-                    copy_tile(dfb_fusion, i, 0);
+                    copy_tile(dfb_fusion, tile_in_block, data_dst);
                     reconfig_data_format_srca(dfb_fusion, dfb_gamma);
                     copy_init(dfb_gamma);
-                    copy_tile(dfb_gamma, block.to_global(i), 1);
+                    copy_tile(dfb_gamma, block.to_global(tile_in_block), gamma_dst);
                     reconfig_data_format_srca(dfb_gamma, dfb_beta);
                     copy_init(dfb_beta);
-                    copy_tile(dfb_beta, block.to_global(i), 2);
+                    copy_tile(dfb_beta, block.to_global(tile_in_block), beta_dst);
                     sfpu_mul_bcast_row_init();
-                    sfpu_mul_bcast_row(0, 1);
-                    sfpu_add_bcast_row(0, 2);
+                    sfpu_mul_bcast_row(data_dst, gamma_dst);
+                    sfpu_add_bcast_row(data_dst, beta_dst);
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_tile(0, dfb_out);
+                    pack_tile(data_dst, dfb_out);
                     tile_regs_release();
                 }
 #elif defined(FUSE_GAMMA)
-                for (uint32_t i = 0; i < block.size(); i += 2) {
-                    const bool has_second_tile = i + 1 < block.size();
+                constexpr uint32_t data0_dst = 0;
+                constexpr uint32_t data1_dst = 1;
+                constexpr uint32_t gamma0_dst = 2;
+                constexpr uint32_t gamma1_dst = 3;
+                for (uint32_t tile_in_block = 0; tile_in_block < block.size(); tile_in_block += 2) {
+                    const bool has_second_tile = tile_in_block + 1 < block.size();
                     tile_regs_acquire();
                     reconfig_data_format_srca(dfb_fusion);
                     copy_init(dfb_fusion);
-                    copy_tile(dfb_fusion, i, 0);
+                    copy_tile(dfb_fusion, tile_in_block, data0_dst);
                     if (has_second_tile) {
-                        copy_tile(dfb_fusion, i + 1, 1);
+                        copy_tile(dfb_fusion, tile_in_block + 1, data1_dst);
                     }
                     reconfig_data_format_srca(dfb_fusion, dfb_gamma);
                     copy_init(dfb_gamma);
-                    copy_tile(dfb_gamma, block.to_global(i), 2);
+                    copy_tile(dfb_gamma, block.to_global(tile_in_block), gamma0_dst);
                     if (has_second_tile) {
-                        copy_tile(dfb_gamma, block.to_global(i + 1), 3);
+                        copy_tile(dfb_gamma, block.to_global(tile_in_block + 1), gamma1_dst);
                     }
                     sfpu_mul_bcast_row_init();
-                    sfpu_mul_bcast_row(0, 2);
+                    sfpu_mul_bcast_row(data0_dst, gamma0_dst);
                     if (has_second_tile) {
-                        sfpu_mul_bcast_row(1, 3);
+                        sfpu_mul_bcast_row(data1_dst, gamma1_dst);
                     }
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_tile(0, dfb_out);
+                    pack_tile(data0_dst, dfb_out);
                     if (has_second_tile) {
-                        pack_tile(1, dfb_out);
+                        pack_tile(data1_dst, dfb_out);
                     }
                     tile_regs_release();
                 }
 #else
-                for (uint32_t i = 0; i < block.size(); i += 2) {
-                    const bool has_second_tile = i + 1 < block.size();
+                constexpr uint32_t data0_dst = 0;
+                constexpr uint32_t data1_dst = 1;
+                constexpr uint32_t beta0_dst = 2;
+                constexpr uint32_t beta1_dst = 3;
+                for (uint32_t tile_in_block = 0; tile_in_block < block.size(); tile_in_block += 2) {
+                    const bool has_second_tile = tile_in_block + 1 < block.size();
                     tile_regs_acquire();
                     reconfig_data_format_srca(dfb_fusion);
                     copy_init(dfb_fusion);
-                    copy_tile(dfb_fusion, i, 0);
+                    copy_tile(dfb_fusion, tile_in_block, data0_dst);
                     if (has_second_tile) {
-                        copy_tile(dfb_fusion, i + 1, 1);
+                        copy_tile(dfb_fusion, tile_in_block + 1, data1_dst);
                     }
                     reconfig_data_format_srca(dfb_fusion, dfb_beta);
                     copy_init(dfb_beta);
-                    copy_tile(dfb_beta, block.to_global(i), 2);
+                    copy_tile(dfb_beta, block.to_global(tile_in_block), beta0_dst);
                     if (has_second_tile) {
-                        copy_tile(dfb_beta, block.to_global(i + 1), 3);
+                        copy_tile(dfb_beta, block.to_global(tile_in_block + 1), beta1_dst);
                     }
                     sfpu_add_bcast_row_init();
-                    sfpu_add_bcast_row(0, 2);
+                    sfpu_add_bcast_row(data0_dst, beta0_dst);
                     if (has_second_tile) {
-                        sfpu_add_bcast_row(1, 3);
+                        sfpu_add_bcast_row(data1_dst, beta1_dst);
                     }
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_tile(0, dfb_out);
+                    pack_tile(data0_dst, dfb_out);
                     if (has_second_tile) {
-                        pack_tile(1, dfb_out);
+                        pack_tile(data1_dst, dfb_out);
                     }
                     tile_regs_release();
                 }
