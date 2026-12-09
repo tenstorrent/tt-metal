@@ -221,6 +221,7 @@ struct MathPlan
     ReduceKind reduce     = ReduceKind::Max;      ///< reduce: max or sum; read by reduce only
     bool by_product       = false;                ///< reduce: the sum as a product with the scaler (a 32-bit Dest), not by pooling
     bool accumulate       = false;                ///< matmul, mul, reduce: fold the result into what Dest holds instead of overwriting it
+    VecAccuracy vec_accuracy = VecAccuracy::DestFormat; ///< the SFPU functions: Bf16 runs the 16-bit Dest's arithmetic on a 32-bit Dest
 };
 
 /// What the packer does.

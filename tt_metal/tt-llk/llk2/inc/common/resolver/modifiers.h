@@ -85,6 +85,8 @@ struct vec_modifiers
                                               ///< One thread for all of a kernel's vec_ calls that may overlap (compute_api/vec.h)
     std::uint32_t input_scale = vec_fp32_one; ///< exp only: y = exp(input_scale x), an FP32 bit pattern known at compile time (the
                                               ///< fast exp folds it into its constants; the other forms round it to bf16)
+    VecAccuracy accuracy = VecAccuracy::DestFormat; ///< Bf16: the 16-bit Dest's arithmetic on a 32-bit Dest (exp, silu: Exact,
+                                                    ///< not on LeftFacesEvenColumns), the fp32 result unrounded; ext.vec_accuracy_modifier
 };
 
 /// What a vec_ call hands the Resolver: the function it names and the caller's modifiers.

@@ -33,6 +33,10 @@
 //   .input_scale  exp only: y = exp(input_scale x), an FP32 bit pattern (default 1.0). A modifier and not a run-time
 //                 argument because the fast exp folds it into its constants when the SFPU is configured, so it has
 //                 to be known at compile time. The other forms round it to bf16 (the top 16 bits), as 1.0 does
+//   .accuracy     DestFormat (the default): the function's arithmetic for the Dest format. Bf16: on a Float32 Dest
+//                 tensor, the 16-bit Dest's arithmetic with the fp32 result stored unrounded: bf16-accurate (max 1
+//                 bf16 ULP) and faster. vec_exp (Exact, not on LeftFacesEvenColumns: the replayed exp_21f) and
+//                 vec_silu (Exact: exp_21f and one Newton step) only (ext.vec_accuracy_modifier)
 //
 // The exp and reciprocal calls against 1.0's:
 //   vec_exp<vec_modifiers{.form = VecForm::Fast, .clamp_input = false, .thread = Thread::Pack, .input_scale = s}>(y)
@@ -40,6 +44,12 @@
 //                                    exp_packthread_tile_init: the whole tile in one pass
 //   vec_exp<vec_modifiers{.input_scale = s}>(y)
 //                                    exp_tile<false, true>(i, RC, s >> 16): the exact exp, face by face
+//   vec_exp<vec_modifiers{.accuracy = VecAccuracy::Bf16}>(y), y Float32
+//                                    _sfpu_exp_21f_bf16_tti_<false, true, true, 8> with ps_sdpa3's raw-TTI init
+//                                    (L12 = 1/ln2, L13 = c2): the call programs them itself
+//   vec_silu<vec_modifiers{.accuracy = VecAccuracy::Bf16}>(y), y Float32
+//                                    pg_sfpu_fast.h fast_silu_tile after silu_tile_init: the call programs
+//                                    Prgm0 / Prgm1 itself, so no other op's init can come between
 //   vec_exp<vec_modifiers{.form = VecForm::Polynomial, .region = VecRegion::LeftFacesEvenColumns, .input_scale = s}>(y)
 //                                    exp_tile_first_column<true, s >> 16>: range reduction and a polynomial;
 //                                    with .form = VecForm::Exact, exp_tile_first_column<false, s >> 16>
@@ -103,6 +113,9 @@ inline __attribute__((always_inline)) auto vec(const Tensor<D, RD>& acc, Scalars
     static_assert(
         ok.formats,
         "the SFPU functions (the vec_ calls) take a Dest tensor in Float16_b, or in Float32 with a 32-bit Dest. Not ported: FP16 and integer Dest tensors");
+    static_assert(
+        vec_has_accuracy(Call.function, Mods.form, Mods.region, Mods.accuracy, D.format),
+        "VecAccuracy::Bf16 is for vec_exp and vec_silu in their Exact form, not on LeftFacesEvenColumns, on a Float32 Dest tensor (a 32-bit Dest)");
     static_assert(
         ok.modifiers,
         "the SFPU functions (the vec_ calls) are driven from the math or the pack thread, in a form the function has (Fast: tanh, gelu, gelu_tanh, "
