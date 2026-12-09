@@ -63,7 +63,7 @@ def checkpoint_dir() -> str:
 
 
 def _output_dir(tmp_path, name: str) -> str:
-    out = os.path.join(os.environ.get("MAGI2_OUTPUT") or str(tmp_path), name)
+    out = os.path.abspath(os.path.join(os.environ.get("MAGI2_OUTPUT") or str(tmp_path), name))
     os.makedirs(out, exist_ok=True)
     return out
 
