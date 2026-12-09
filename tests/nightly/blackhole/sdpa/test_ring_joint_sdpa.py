@@ -7979,14 +7979,16 @@ def score_bound(q, k):
 
 
 @pytest.mark.parametrize(
-    "local_seq, pad_rows, q_chunk_size, k_chunk_size", NON_CAUSAL_SHAPES, ids=["aligned", "padded"]
+    "slack, kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases(
+        [
+            {"tight": (0.0,), "loose": (30.0,)},
+            {"bf16": (ttnn.bfloat16, False), "bf16_sink": (ttnn.bfloat16, True), "bf8_kv_sink": (ttnn.bfloat8_b, True)},
+            NON_CAUSAL_SHAPE_AXIS,
+        ],
+        {"tight-bf16-aligned", "tight-bf8_kv_sink-padded"},
+    ),
 )
-@pytest.mark.parametrize(
-    "kv_dtype, use_attention_sink",
-    [(ttnn.bfloat16, False), (ttnn.bfloat16, True), (ttnn.bfloat8_b, True)],
-    ids=["bf16", "bf16_sink", "bf8_kv_sink"],
-)
-@pytest.mark.parametrize("slack", [0.0, 30.0], ids=["tight", "loose"])
 def test_ring_joint_attention_fixed_max_accuracy(
     local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype, use_attention_sink, slack, expect_error
 ):
