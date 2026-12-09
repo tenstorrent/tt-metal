@@ -195,7 +195,7 @@ void kernel_main() {
             out_acc,
             get_arg_val<uint32_t>(core_rt::UNIT_START),
             get_arg_val<uint32_t>(core_rt::NUM_UNITS),
-            get_arg_val<uint32_t>(core_rt::UNIT_STRIDE));
+            get_common_arg_val<uint32_t>(writer_common::UNIT_STRIDE));
         return;
     }
 
@@ -203,7 +203,7 @@ void kernel_main() {
     const uint32_t unit_start = get_arg_val<uint32_t>(core_rt::UNIT_START);
     const uint32_t num_blocks = get_arg_val<uint32_t>(core_rt::NUM_UNITS);
     [[maybe_unused]] const uint32_t idx_addr = get_common_arg_val<uint32_t>(writer_common::IDX_ADDR);
-    const uint32_t unit_stride = get_arg_val<uint32_t>(core_rt::UNIT_STRIDE);  // units between this core's blocks
+    const uint32_t unit_stride = get_common_arg_val<uint32_t>(writer_common::UNIT_STRIDE);  // units between blocks
 
     const auto out_acc = TensorAccessor(out_args, out_addr, out_page_bytes);
     [[maybe_unused]] const auto idx_acc = TensorAccessor(idx_args, idx_addr, idx_page_bytes);

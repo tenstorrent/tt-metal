@@ -118,10 +118,12 @@ ProgramDescriptor AtenPoolProgramFactory::create_descriptor(
     TensorAccessorArgs(*x.buffer()).append_to(reader.compile_time_args);
     TensorAccessorArgs(*out.buffer()).append_to(reader.compile_time_args);
     {
-        static_assert(ap::reader_common::X_ADDR == 0 && ap::reader_common::OUT_ADDR == 1);
+        static_assert(
+            ap::reader_common::X_ADDR == 0 && ap::reader_common::OUT_ADDR == 1 && ap::reader_common::UNIT_STRIDE == 2);
         KernelDescriptor::RTArgList common;
         common.push_back(x.buffer());
         common.push_back(out.buffer());
+        common.push_back(num_cores);
         reader.emplace_common_runtime_args(common);
         TT_FATAL(reader.common_runtime_args.size() == ap::reader_common::COUNT, "aten_pool: reader common args");
     }
@@ -134,10 +136,13 @@ ProgramDescriptor AtenPoolProgramFactory::create_descriptor(
     TensorAccessorArgs(*out.buffer()).append_to(writer.compile_time_args);
     TensorAccessorArgs(out_idx != nullptr ? *out_idx->buffer() : *out.buffer()).append_to(writer.compile_time_args);
     {
-        static_assert(ap::writer_common::OUT_ADDR == 0 && ap::writer_common::IDX_ADDR == 1);
+        static_assert(
+            ap::writer_common::OUT_ADDR == 0 && ap::writer_common::IDX_ADDR == 1 &&
+            ap::writer_common::UNIT_STRIDE == 2);
         KernelDescriptor::RTArgList common;
         common.push_back(out.buffer());
         common.push_back(out_idx != nullptr ? out_idx->buffer() : static_cast<Buffer*>(nullptr));
+        common.push_back(num_cores);
         writer.emplace_common_runtime_args(common);
         TT_FATAL(writer.common_runtime_args.size() == ap::writer_common::COUNT, "aten_pool: writer common args");
     }
@@ -147,6 +152,8 @@ ProgramDescriptor AtenPoolProgramFactory::create_descriptor(
     compute.kernel_source = aten_pool_kernel_path("aten_pool_compute.cpp");
     compute.core_ranges = all_cores;
     compute.compile_time_args = shared;
+    compute.common_runtime_args.resize(ap::compute_common::COUNT);
+    compute.common_runtime_args[ap::compute_common::UNIT_STRIDE] = num_cores;
     ComputeConfigDescriptor compute_config{.fp32_dest_acc_en = plan.dest_32bit, .math_approx_mode = false};
     if (plan.dest_32bit) {
         compute_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
@@ -169,7 +176,6 @@ ProgramDescriptor AtenPoolProgramFactory::create_descriptor(
             std::vector<uint32_t> args(ap::core_rt::COUNT);
             args[ap::core_rt::UNIT_START] = assigned;
             args[ap::core_rt::NUM_UNITS] = per_core;
-            args[ap::core_rt::UNIT_STRIDE] = num_cores;
             TT_FATAL(
                 per_core == 0 || assigned + ((per_core - 1) * num_cores) < plan.num_units,
                 "aten_pool: core {} owns a unit past {}",
@@ -204,26 +210,25 @@ void AtenPoolProgramFactory::override_runtime_arguments(
     std::vector<Tensor>& outputs,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     namespace ap = ::aten_pool;
-    // The key pins every per-core slot (UNIT_START / NUM_UNITS / UNIT_STRIDE) and every compile-time arg; a hit
-    // writes only the tensor addresses, each only when it moved.
+    // The key pins every per-core slot (UNIT_START / NUM_UNITS), the common UNIT_STRIDE and every compile-time arg; a
+    // hit writes only the four address slots.
     const uint32_t x_addr = tensor_args.input.buffer()->address();
     const uint32_t out_addr = outputs.at(0).buffer()->address();
     const uint32_t idx_addr = outputs.size() > 1 ? outputs[1].buffer()->address() : 0u;
 
     auto& reader = GetCommonRuntimeArgs(program, ap::kernel_index::READER);
-    if (reader[ap::reader_common::X_ADDR] != x_addr) {
-        reader[ap::reader_common::X_ADDR] = x_addr;
-    }
-    if (reader[ap::reader_common::OUT_ADDR] != out_addr) {
-        reader[ap::reader_common::OUT_ADDR] = out_addr;
-    }
     auto& writer = GetCommonRuntimeArgs(program, ap::kernel_index::WRITER);
-    if (writer[ap::writer_common::OUT_ADDR] != out_addr) {
-        writer[ap::writer_common::OUT_ADDR] = out_addr;
+    // The record of what the last call wrote is the program's own common args (every write lands there, so it is
+    // never stale): a hit that repeats all four addresses (a steady loop) returns before the first write; any other
+    // hit writes every address slot.
+    if (reader[ap::reader_common::X_ADDR] == x_addr && reader[ap::reader_common::OUT_ADDR] == out_addr &&
+        writer[ap::writer_common::OUT_ADDR] == out_addr && writer[ap::writer_common::IDX_ADDR] == idx_addr) {
+        return;
     }
-    if (writer[ap::writer_common::IDX_ADDR] != idx_addr) {
-        writer[ap::writer_common::IDX_ADDR] = idx_addr;
-    }
+    reader[ap::reader_common::X_ADDR] = x_addr;
+    reader[ap::reader_common::OUT_ADDR] = out_addr;
+    writer[ap::writer_common::OUT_ADDR] = out_addr;
+    writer[ap::writer_common::IDX_ADDR] = idx_addr;
 }
 
 }  // namespace ttnn::operations::aten_pool

@@ -16,6 +16,7 @@
 
 #include <tt-metalium/constants.hpp>
 #include <tt-metalium/math.hpp>
+#include <tt-metalium/tensor/tensor_types.hpp>
 #include <tt_stl/indestructible.hpp>
 
 // The Python planner of aten_pool_program_descriptor.py, branch for branch, in int64 arithmetic with Python's
@@ -25,24 +26,41 @@ namespace ttnn::operations::aten_pool {
 namespace planner_detail {
 
 using tt::tt_metal::DataType;
+using tt::tt_metal::tile_size;  // bytes of one 32 x 32 tile of a DataType (Python _tile_bytes)
 
 constexpr int64_t kTile = tt::constants::TILE_HEIGHT;
 constexpr int64_t kTileHw = tt::constants::TILE_HW;
 constexpr int64_t kGwFace = tt::constants::FACE_HEIGHT;  // a plane slot lives in one tile face
 
-// Knobs of the Python module (each the one value it selects).
+// Knobs of the Python module (each the one value it selects): scheduling choices, measured, not hardware facts.
+// 2-D planes per block (lamp L3: more than 1 amortizes the four pass inits on tiny planes). A 3-D block is one output
+// plane whose sections are its kD depth taps, so the knob is 2-D only.
 constexpr int64_t kBlockPlanes = 1;
+// Input tiles per reader barrier the reader aims for (whole input tile rows, a divisor of the footprint's), issued in
+// row-major page order so a batch spreads over consecutive DRAM banks (lamps L1, L6); a batch below the footprint is
+// also the compute step (streaming).
 constexpr int64_t kReadBatchTiles = 8;
+// cb_in_tiles depth, in read batches: the ring of landed and in-flight batches.
 constexpr int64_t kInBatchesInFlight = 2;
+// Read batches issued but not landed (one transaction id each, at most kInBatchesInFlight). 1 (measured, Refinement
+// 3): batch k + 1 is issued as batch k lands, so the first batch lands about half-way through the read.
 constexpr int64_t kReadBatchesOnWire = 1;
+// cb_out_tiles (and cb_out_idx_tiles) depth, in tiles: P3 packs tile t + 1 while tile t drains.
 constexpr int64_t kOutTilesInFlight = 2;
+// avg (Refinement 6): taps gathered into DEST slots per SFPU sum pass, clamped to [2, kDestSlots32Bit]; a 32-bit tap's
+// unpack waits for the SFPU to go idle, so per-tap passes serialize it.
 constexpr int64_t kAvgTapsPerPass = 4;
+// Tiles in one half of a 32-bit DEST (half-sync): avg's fold and the packed-index P2 pass read at most this many slots.
 constexpr int64_t kDestSlots32Bit = 4;
+// global_window (Refinement 8): face rows of a plane slot at least (the slot is the smallest of 4, 8, 16 rows >= H).
 constexpr int64_t kGwMinSlotRows = 4;
+// global_window: cb_gw_plane_slots depth, in packed tiles (blocks).
 constexpr int64_t kGwInTilesInFlight = 4;
+// global_window: blocks whose reads are issued and not landed (one transaction id each, at most the depth above).
 constexpr int64_t kGwReadTilesOnWire = 2;
+// global_window: zeroed output tiles the writer stages, a ring flushed per lap; capped at a core's plane count.
 constexpr int64_t kGwOutSlots = 32;
-constexpr int64_t kL1CbBudget = int64_t{1} << 20;        // bytes of CB L1 a block may use
+constexpr int64_t kL1CbBudget = int64_t{1} << 20;        // bytes of CB L1 a block may use (Work Distribution step B)
 constexpr int64_t kGatherPitchLimit = int64_t{1} << 20;  // the unpacker's 16-bit tilize row pitch, in 16-B units
 constexpr int64_t kReadsPerTransactionId = 255;          // NOC_MAX_TRANSACTION_ID_COUNT
 constexpr int64_t kPackedIndexLimit = int64_t{1} << 16;
@@ -74,8 +92,6 @@ struct Variant {
     DataType wpool_format() const { return dest_32bit() ? DataType::INT32 : DataType::BFLOAT16; }
     DataType out_format() const { return value_32bit ? DataType::INT32 : DataType::BFLOAT16; }
 };
-
-int64_t tile_bytes(DataType fmt) { return kTileHw * (fmt == DataType::INT32 ? 4 : 2); }
 
 struct AxisGeom {
     int64_t n, o, k, s, p, d;
@@ -322,9 +338,9 @@ BlockPlan make_plan(
     const int64_t block_wpool_rm_tile_rows = fh.pre_tile_rows + fh.block_in_tiles + fh.post_tile_rows;
     const int64_t cols_rm_pages = sections * block_cols_rm_tile_rows * fh.block_in_tiles;
     const int64_t wpool_rm_pages = sections * block_wpool_rm_tile_rows * bw;
-    const int64_t tb_cols = tile_bytes(variant.cols_format());
-    const int64_t tb_wpool = tile_bytes(variant.wpool_format());
-    const int64_t tb_idx = tile_bytes(DataType::INT32);
+    const int64_t tb_cols = tile_size(variant.cols_format());
+    const int64_t tb_wpool = tile_size(variant.wpool_format());
+    const int64_t tb_idx = tile_size(DataType::INT32);
     int64_t total = 0;
     if (identity_rows_once) {
         plan.alias_pages = cols_rm_pages;
@@ -350,9 +366,9 @@ BlockPlan make_plan(
     plan.in_tiles_pages = plan.in_rows_in_flight * fw.block_in_tiles;
     plan.wpool_tiles_pages = sections * bw * fh.block_in_tiles;
     plan.out_tiles_pages = kOutTilesInFlight;
-    total += plan.in_tiles_pages * tile_bytes(variant.in_format());
+    total += plan.in_tiles_pages * tile_size(variant.in_format());
     total += plan.wpool_tiles_pages * tb_wpool;
-    total += kOutTilesInFlight * tile_bytes(variant.out_format());
+    total += kOutTilesInFlight * tile_size(variant.out_format());
     if (geom_w.ragged) {
         plan.cols_rs_pages = sections * fw.restride_tile_rows * fh.block_in_tiles;
         total += plan.cols_rs_pages * tb_cols;
@@ -380,8 +396,8 @@ BlockPlan make_plan(
 }
 
 bool fits(const BlockPlan& plan, const Variant& variant, int64_t s_h, int64_t s_w) {
-    const int64_t p2_pitch = s_w * plan.h.block_in_tiles * kTile * (tile_bytes(variant.cols_format()) / kTileHw);
-    const int64_t p3_pitch = s_h * plan.block_out_w_tiles * kTile * (tile_bytes(variant.wpool_format()) / kTileHw);
+    const int64_t p2_pitch = s_w * plan.h.block_in_tiles * kTile * (tile_size(variant.cols_format()) / kTileHw);
+    const int64_t p3_pitch = s_h * plan.block_out_w_tiles * kTile * (tile_size(variant.wpool_format()) / kTileHw);
     return plan.total_bytes <= kL1CbBudget && p2_pitch < kGatherPitchLimit && p3_pitch < kGatherPitchLimit &&
            plan.in_rows_per_batch * (plan.w.block_in_tiles + 1) <= kReadsPerTransactionId;
 }
@@ -537,11 +553,11 @@ AtenPoolPlan solve(const PlanKey& key) {
         gw_units *= key.x_shape[i];
     }
     const int64_t num_units = gw_applies ? gw_units : chosen.num_units;
-    const int64_t tb_in = tile_bytes(variant.in_format());
-    const int64_t tb_out = tile_bytes(variant.out_format());
-    const int64_t tb_cols = tile_bytes(variant.cols_format());
-    const int64_t tb_wpool = tile_bytes(variant.wpool_format());
-    const int64_t tb_idx = tile_bytes(DataType::INT32);
+    const int64_t tb_in = tile_size(variant.in_format());
+    const int64_t tb_out = tile_size(variant.out_format());
+    const int64_t tb_cols = tile_size(variant.cols_format());
+    const int64_t tb_wpool = tile_size(variant.wpool_format());
+    const int64_t tb_idx = tile_size(DataType::INT32);
     int64_t gw_slot_rows = 0;
     int64_t gw_out_slots = 0;
     int64_t gw_staged = 0;
@@ -559,7 +575,9 @@ AtenPoolPlan solve(const PlanKey& key) {
         // The most planes a core owns under split_work_to_cores (group 1's count).
         const int64_t per_core_max = tt::div_up(num_units, std::min(num_units, num_grid_cores));
         gw_out_slots = std::max(int64_t{1}, std::min(kGwOutSlots, per_core_max));
-        const int64_t head_bytes = tt::round_up(kTile / 2 * tb_out / kTileHw, int64_t{64});
+        // An output tile's head: its first face row rounded up to the kernels' write quantum (gw_head_bytes).
+        const int64_t head_bytes = tt::round_up(
+            int64_t{tt::constants::FACE_WIDTH} * tb_out / kTileHw, int64_t{::aten_pool::GW_HEAD_QUANTUM_BYTES});
         gw_staged = 1 + tt::div_up(gw_out_slots * head_bytes, tb_out);  // GW_ZERO_FIRST
         gw_zero_body = gw_reader_body_stride(tb_out) > 0;
     }
