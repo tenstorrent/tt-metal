@@ -11,6 +11,8 @@
 
 #include <cstdint>
 
+#include "aten_pool_args.hpp"
+
 namespace aten_pool {
 
 constexpr uint32_t TILE = 32;
@@ -136,9 +138,9 @@ constexpr bool global_window = get_compile_time_arg_val(70) != 0;
 // (Elsewhere the divisors below are 1 / 16, not the host's 0s: the global_window code is compiled in every program.)
 constexpr uint32_t gw_slot_rows = global_window ? get_compile_time_arg_val(71) : 16;  // face rows per slot: 4, 8, 16
 constexpr uint32_t gw_planes_per_tile = global_window ? get_compile_time_arg_val(72) : 4;  // 4 * 16 / gw_slot_rows
-constexpr uint32_t cb_gw_plane_slots = get_compile_time_arg_val(73);   // reader -> compute: packed plane slots
-constexpr uint32_t cb_gw_values = get_compile_time_arg_val(74);        // compute -> writer: one values tile per block
-constexpr uint32_t cb_gw_out_staging = get_compile_time_arg_val(75);   // writer only: zeroed output tiles
+constexpr uint32_t cb_gw_plane_slots = get_compile_time_arg_val(73);  // reader -> compute: packed plane slots
+constexpr uint32_t cb_gw_values = get_compile_time_arg_val(74);       // compute -> writer: one values tile per block
+constexpr uint32_t cb_gw_out_staging = get_compile_time_arg_val(75);  // writer only: zeroed output tiles
 constexpr uint32_t gw_in_tiles_in_flight = get_compile_time_arg_val(76);  // cb_gw_plane_slots depth, in blocks
 constexpr uint32_t gw_read_tiles_on_wire = get_compile_time_arg_val(77);  // blocks issued, not landed (<= the depth)
 constexpr uint32_t gw_out_slots = global_window ? get_compile_time_arg_val(78) : 1;  // zeroed output tiles (a ring)
@@ -157,7 +159,7 @@ constexpr bool packed_index = get_compile_time_arg_val(82) != 0;
 // planes' tiles at the same moment spread over the banks: unrotated, every core's q-th tile of a 4-page plane is page
 // 4 plane + q, in 2 of 8 banks.
 constexpr uint32_t out_rot_banks = get_compile_time_arg_val(83);
-constexpr uint32_t num_shared_ct_args = 84;
+constexpr uint32_t num_shared_ct_args = shared_ct::COUNT;
 constexpr uint32_t gw_face_dim = 16;  // a plane slot lives in one tile face
 constexpr uint32_t gw_slots_per_face = global_window ? gw_face_dim / gw_slot_rows : 1;
 static_assert(

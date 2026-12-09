@@ -188,17 +188,22 @@ void kernel_main() {
     constexpr auto out_args = TensorAccessorArgs<num_shared_ct_args>();
     [[maybe_unused]] constexpr auto idx_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     if constexpr (global_window) {
-        const auto out_acc = TensorAccessor(out_args, get_arg_val<uint32_t>(0), out_page_bytes);
+        const auto out_acc =
+            TensorAccessor(out_args, get_common_arg_val<uint32_t>(writer_common::OUT_ADDR), out_page_bytes);
         MaybeDeviceZoneScope("GW_writer");
-        store_plane_outputs(out_acc, get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), get_arg_val<uint32_t>(4));
+        store_plane_outputs(
+            out_acc,
+            get_arg_val<uint32_t>(core_rt::UNIT_START),
+            get_arg_val<uint32_t>(core_rt::NUM_UNITS),
+            get_arg_val<uint32_t>(core_rt::UNIT_STRIDE));
         return;
     }
 
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t unit_start = get_arg_val<uint32_t>(1);
-    const uint32_t num_blocks = get_arg_val<uint32_t>(2);
-    [[maybe_unused]] const uint32_t idx_addr = get_arg_val<uint32_t>(3);
-    const uint32_t unit_stride = get_arg_val<uint32_t>(4);  // units between this core's blocks (Refinement 6)
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(writer_common::OUT_ADDR);
+    const uint32_t unit_start = get_arg_val<uint32_t>(core_rt::UNIT_START);
+    const uint32_t num_blocks = get_arg_val<uint32_t>(core_rt::NUM_UNITS);
+    [[maybe_unused]] const uint32_t idx_addr = get_common_arg_val<uint32_t>(writer_common::IDX_ADDR);
+    const uint32_t unit_stride = get_arg_val<uint32_t>(core_rt::UNIT_STRIDE);  // units between this core's blocks
 
     const auto out_acc = TensorAccessor(out_args, out_addr, out_page_bytes);
     [[maybe_unused]] const auto idx_acc = TensorAccessor(idx_args, idx_addr, idx_page_bytes);

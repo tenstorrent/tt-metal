@@ -2376,10 +2376,11 @@ ALWI void global_window_main(uint32_t num_planes) {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t unit_start = get_arg_val<uint32_t>(0);
-    const uint32_t num_blocks = get_arg_val<uint32_t>(1);
-    const uint32_t unit_stride = get_arg_val<uint32_t>(2);  // units between this core's blocks (Refinement 6)
-    if constexpr (global_window) {                          // Refinement 8: units are planes
+    const uint32_t unit_start = get_arg_val<uint32_t>(core_rt::UNIT_START);
+    const uint32_t num_blocks = get_arg_val<uint32_t>(core_rt::NUM_UNITS);
+    const uint32_t unit_stride =
+        get_arg_val<uint32_t>(core_rt::UNIT_STRIDE);  // units between this core's blocks (Refinement 6)
+    if constexpr (global_window) {                    // Refinement 8: units are planes
         global_window_main(num_blocks);
         return;
     }
