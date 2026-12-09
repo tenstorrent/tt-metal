@@ -117,6 +117,9 @@ class PagedIdx:
         self.chains: list = []
         self.table = None  # ``IdxTable`` (device), built by ``mtp_v2._wire_paged``
         self._score = None  # the ONE shared S1 score buffer [lanes, 1, 1, W] bf16 RM (layers run in sequence; consumed by the next op)
+        self._replay: dict = (
+            {}
+        )  # pass -> the allocation events of that pass of ``mesh_slices.built_unit`` (``_event``; compared by ``check_replay``)
         self.frozen = False
 
     # ---- geometry -------------------------------------------------------------------------------------------------------------------
@@ -205,13 +208,45 @@ class PagedIdx:
         return idx_pool.stage_table(lanes, row0=row0, n=width)
 
     # ---- device half --------------------------------------------------------------------------------------------------------------------
+    # ---- the 4-slice build (``mesh_slices.MeshSlices.built_unit``): every layer unit is built once per slice (K - 1 throw-away COLLECT passes, then the REAL pass) and this object is SHARED by all of them.
+    # The device uploads must be the same call for call in every pass (``UploadMismatch`` otherwise), so a collect pass uploads exactly what the real pass does but never registers a pool / memoizes the score
+    # buffer; the real pass keeps the registry and the memo, so a collect pass sees the memo as the real pass of the same unit will (a unit's collect passes run after the real pass of every earlier unit).
+    @staticmethod
+    def _pass():
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices
+
+        return mesh_slices.current_pass()
+
+    def _event(self, *ev) -> None:
+        p = self._pass()
+        if p is not None:
+            self._replay.setdefault(p, []).append(ev)
+
+    def check_replay(self) -> None:
+        """End of the build: every collect pass must have issued the same allocations as the real pass, call for call (a no-op without a replay: one device, host tests)."""
+        real = self._replay.get(("build",))
+        if real is None:
+            return
+        for p, log in sorted(self._replay.items()):
+            if p == ("build",) or log == real:
+                continue
+            i = next((i for i, (a, b) in enumerate(zip(log, real)) if a != b), min(len(log), len(real)))
+            layer = max(0, sum(1 for e in real[: i + 1] if e[0] == "pool") - 1)
+            raise RuntimeError(
+                f"paged index: replay pass {p} made {len(log)} allocations, the real pass {len(real)}; first difference at allocation #{i} (QSA layer {layer}): "
+                f"{log[i] if i < len(log) else None} vs {real[i] if i < len(real) else None}; a shared PagedIdx must issue the same allocations in every pass of mesh_slices.built_unit"
+            )
+
     def alloc_pool(self, dev, *, memory_config=None):
         """One layer's pool ``[n_pages, 1, 32, 128]`` bf16 TILE, zero filled (the pool starts finite: a NaN under a scorer mask must not exist), constant address.  Called once per QSA chain at build
-        (before any trace capture); the chain keeps it as ``chain.idx`` (``chain.idx_flat`` is None)."""
-        if len(self.pools) >= self.layers:
+        (before any trace capture); the chain keeps it as ``chain.idx`` (``chain.idx_flat`` is None).  A collect pass of the 4-slice build uploads the same pool but registers nothing.
+        """
+        collect = (self._pass() or ("",))[0] == "collect"
+        if not collect and len(self.pools) >= self.layers:
             raise RuntimeError(
                 f"paged index: {len(self.pools) + 1} pools requested, the model has {self.layers} QSA layers"
             )
+        self._event("pool", int(self.n_pages))
         t = ttnn.from_torch(
             torch.zeros(self.n_pages, 1, TILE, DIM).bfloat16(),
             dtype=ttnn.bfloat16,
@@ -219,12 +254,17 @@ class PagedIdx:
             device=dev,
             memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG,
         )
-        self.pools.append(t)
+        if not collect:
+            self.pools.append(t)
         return t
 
     def score_buf(self, dev, lanes: int, width: int):
-        """The shared persistent S1 output ``[lanes, 1, 1, width]`` bf16 RM (zero filled: finite), allocated by the first chain at build (before any capture) and reused by every layer."""
+        """The shared persistent S1 output ``[lanes, 1, 1, width]`` bf16 RM (zero filled: finite), allocated by the first chain at build (before any capture) and reused by every layer.  A collect pass of the
+        4-slice build uploads it when the real pass has not yet (and then drops it), reuses the memo otherwise: the same upload sequence as the real pass of that unit.
+        """
         key = (int(lanes), int(width))
+        collect = (self._pass() or ("",))[0] == "collect"
+        self._event("score", key, "memo" if self._score is not None else "upload")
         if self._score is None:
             t = ttnn.from_torch(
                 torch.zeros(key[0], 1, 1, key[1]).bfloat16(),
@@ -233,6 +273,8 @@ class PagedIdx:
                 device=dev,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
+            if collect:
+                return t
             self._score = (key, t)
         if self._score[0] != key:
             raise RuntimeError(f"paged index: score buffer is {self._score[0]}, a chain asked for {key}")
@@ -252,6 +294,7 @@ class PagedIdx:
     def freeze(self) -> None:
         if self.frozen:
             return
+        self.check_replay()  # the 4-slice build: every pass issued the same allocations (raises with the layer / index)
         if self.table is None or len(self.chains) != self.layers or len(self.pools) != self.layers:
             raise RuntimeError(
                 f"paged index: freeze needs {self.layers} chains with a pool and the table, got {len(self.chains)} chains / {len(self.pools)} pools"

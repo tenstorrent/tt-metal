@@ -33,6 +33,18 @@ import torch
 
 import ttnn
 
+ACTIVE = None  # the installed ``MeshSlices`` (set by ``install``, cleared by ``uninstall``): objects SHARED by every pass of ``built_unit`` (QWEN4_PAGED_IDX's ``PagedIdx``) ask it which pass is running
+
+
+def current_pass():
+    """``("collect", k)`` during the throw-away collect pass of slice k, ``("build",)`` during the real build, None when no replay is installed / between passes.  A shared per-build object (registry, memo) may
+    be mutated only by the real pass, but its device uploads must be the same call for call in every pass (``UploadMismatch``).
+    """
+    ms = ACTIVE
+    if ms is None or ms.mode is None:
+        return None
+    return ("collect", ms.k) if ms.mode == "collect" else ("build",)
+
 
 def layer_impl():
     """The module whose ``FileExperts`` builds the experts (ttnn/layer.py, via the model factory's loader)."""
@@ -82,8 +94,10 @@ class MeshSlices:
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gr_read, qsa_gr_read
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG
 
+        global ACTIVE
         self._o_from_torch, self._o_to_device = ttnn.from_torch, ttnn.to_device
         ttnn.from_torch, ttnn.to_device = self._from_torch, self._to_device
+        ACTIVE = self
         if len(self.chips) > 1:
             los = [es.Geo.from_config(CFG, ep=4, chip=c).local_lo for c in self.chips]
             et.PER_DEVICE_LOCAL_LO = los
@@ -107,9 +121,12 @@ class MeshSlices:
 
     def uninstall(self):
         """Restore ttnn.from_torch / to_device. The per-device experts_tail programs stay (they are built at CALL time): ``reset_programs``."""
+        global ACTIVE
         if self._o_from_torch is not None:
             ttnn.from_torch, ttnn.to_device = self._o_from_torch, self._o_to_device
             self._o_from_torch = self._o_to_device = None
+        if ACTIVE is self:
+            ACTIVE = None
 
     @staticmethod
     def reset_programs():
