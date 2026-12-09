@@ -166,3 +166,23 @@ Left for the wake: only Step B's read (steps 1-3 and 5 of "Next step"); step 4 (
   launch detached on blx04 (`FASTH3_BLX04_REASON`), 2. write ops1623.py + subset + transfer scripts, f201 folder
   `/home/smarton/fasth3-f201/t1623` with a ledger entry, 3. obligation progress o639/o569 before 05:40 EST,
   4. table, stop-condition check, hand-off.
+
+## Run 6143, 04:21 EST (after the 5th compaction): Step C device-job files written, blx04's broker in recovery
+
+- New, checked (`run1623c.sh <sha> flashorefpops check 0,24 -` ok; `T1577_COLLECT=1` collects 1 test; `ttp killscan` clean):
+  - `drive_ops1623.py`: the block driver plus hooks that save, for each block of `T1623_OPS`, the attention half's op
+    inputs and outputs: `blockNN-x.pt` (norm1 input), `-n1w.pt`/`-n1b.pt` (fused modulation weight and bias), `-n1.pt`,
+    `-q.pt`/`-k.pt`/`-v.pt` (to_qkv outputs), `-qn.pt`/`-kn.pt` (QK norm + RoPE outputs, per head), `-att.pt` (to_out
+    input = SDPA output with heads joined), `-gate.pt`, `-ares.pt` (the half's output), `-n2.pt`, `-mod.pt`, `blockNN.pt`.
+    `meta.json` key `t1623_ops`: device and host shapes of each read, the kwargs present at norm1 / attn / to_out, the
+    SDPA program configs asked for (which SDPA branch ran) and the attention flags. The run ends after the last ops block.
+  - `run1623c.sh <sha> flashorefpops <budget<=550>|check <blocks> -`: base arm only; empties
+    `/home/smarton/fasth3/data/t1623/dev/flashorefpops/blocks` first.
+  - `chain1623c.sh <name> flashorefpops <blocks> - <max jobs>`: state file under `/home/smarton/fasth3/data/t1623/`.
+- 04:16 EST: blx04's broker went into recovery (`fsm.json`: recovering / eth_frozen, escalated, "held, not reset");
+  `blx04-submit.sh` refuses until `fasth3-box-health blx04` passes. Lanes: yyz2-d30u08 READY (held by task 1612, 1
+  waiting), yyz2-c21u08 READY (held by task 1573, 4 waiting), yyz2-d26u08 no READY. The dump driver's tree
+  (632e733c6260), its kernel cache and inputs are staged only on blx04: the job waits for blx04 (launcher below);
+  a lane port is the fallback if blx04 stays down.
+- Next: `wait1623c.sh` (detached: waits for blx04's health, then the chain, one job, blocks 0,24), then on f201's CPUs
+  the replay `ops1623.py` (per op: device error on its own input, bf16 error, ratio; block 0 first).
