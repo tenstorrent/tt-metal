@@ -75,12 +75,12 @@ PY
 
 for a in $ARMS; do
   if grep -q "^$a .* ok$" $ST 2> /dev/null; then say "$a: done before ($(grep "^$a .* ok$" $ST | tail -n 1))"; continue; fi
-  k=$(grep -c "^$a " $ST 2> /dev/null); busy=0; ok=
-  while [ "$k" -lt 3 ]; do
+  k=$(grep -c "^$a " $ST 2> /dev/null); k=${k:-0}; busy=0; ok=
+  while [ "$k" -lt 5 ]; do
     k=$((k + 1)); lb=$(base $a); [ $k = 1 ] || lb=$lb-r$k
     tag=t1573-$a-$k-$(date +%H%M%S)
-    w=0; while ld=$("${SSH[@]}" $A "cut -d' ' -f1 /proc/loadavg" < /dev/null); awk -v l="$ld" 'BEGIN { exit !(l > 16) }' && [ $w -lt 20 ]; do
-      [ $w = 0 ] && say "$a: lane load $ld over 16: waiting up to 20 min for it to fall"; w=$((w + 1)); sleep 60
+    w=0; while ld=$("${SSH[@]}" $A "cut -d' ' -f1 /proc/loadavg" < /dev/null); awk -v l="$ld" 'BEGIN { exit !(l > 16) }' && [ $w -lt 3 ]; do
+      [ $w = 0 ] && say "$a: lane load $ld over 16: waiting up to 3 min for it to fall"; w=$((w + 1)); sleep 60
     done
     say "$a try $k: label $lb, tag $tag, lane load $ld"
     ttp lock $LK -- "${SSH[@]}" $A $JS flash $tag 570 $lb $PLAN t1573-$a.env < /dev/null > $D/lane/$tag.out 2>&1; rc=$?
@@ -104,7 +104,7 @@ for a in $ARMS; do
     *) echo "$a $lb $tag failed-$rc" >> $ST; say "$a: job failed, rc $rc: $D/lane/$tag.out"; exit 6 ;;
     esac
   done
-  [ -n "$ok" ] || { say "$a: no valid block in 3 tries (see $ST)"; exit 6; }
+  [ -n "$ok" ] || { say "$a: no valid block in 5 tries (see $ST)"; exit 6; }
   ttp progress report result --key lane-$A-$a "arm $a on lane $A: $(grep "^$a .* ok$" $ST | tail -n 1)" > /dev/null 2>&1 || true
 done
 
