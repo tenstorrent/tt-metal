@@ -28,22 +28,23 @@ ordered list of rules, and reads it back by the same rules. So a member added to
 serde edit, as long as its type is one a rule covers.
 
 **The manifest's serializers** (`fabric_manifest_serialize.hpp`) are the walker's `Serializer`s for the manifest's own
-shapes. Every member of such a type gets its shape, and the walker never names the struct that holds it.
+shapes. Every member of such a type gets its shape, and the walker never names the struct that holds it. Each converts
+its type to a wire type the walker already writes, reads and describes, so none is described by hand.
 `ByEnum<E, T>`, which a router's `credit_counters` uses, holds a `T` per enumerator of `E` in an array, which rule 5
-would write as an array. Its
-serializer keys each entry by its enumerator's name instead:
+would write as an array. Its serializer converts it to a `NamedMembers<T, E>`, keyed by each enumerator's name:
 
 ```cpp
 template <typename E, typename T>
 struct Serializer<manifest::ByEnum<E, T>> {
-    static SerializedJson to_json(const manifest::ByEnum<E, T>& by_enum) {
-        SerializedJson out = SerializedJson::object();
+    using Wire = NamedMembers<T, E>;
+    static Wire to_wire(const manifest::ByEnum<E, T>& by_enum) {
+        Wire out;
         for (const E key : enchantum::values<E>) {
-            out[lower_enum_name(key)] = write_json(by_enum.get(key));
+            out.members.emplace_back(lower_enum_name(key), by_enum.get(key));
         }
         return out;
     }
-    static manifest::ByEnum<E, T> from_json(const JsonValueReader& value);  // the inverse
+    static manifest::ByEnum<E, T> from_wire(const Wire& wire, const JsonValueReader& value);  // the inverse
 };
 ```
 
@@ -53,19 +54,19 @@ struct Serializer<manifest::ByEnum<E, T>> {
 
 The serializers:
 
-| Type | JSON |
-| --- | --- |
-| `ByEnum<E, T>` | `{"<lower_enum_name>": T, ...}`, every enumerator in `E`'s order |
-| `ByErisc<T>` | `{"erisc0": T, "erisc1": T, ...}`, in ERISC id order, and read in that order |
-| `ByVc<T>` | `{"vc0": T, "vc1": T, ...}`, every VC it has, in VC order, and read in that order |
-| `ByChannel<T>` | `{"ch0": T, "ch1": T, ...}`, in channel order, and read in that order |
-| `KeyedList<T>` | `{"<key>": {...members but the key}, ...}`, in list order, each element keyed by its one `Key` member, which reading puts back. The serializer sets `is_written_by_list_v` for `Key`, so the element's object leaves it out. `KeySpelling<T>` spells the key: a `Key<std::string>` is its own text, a `DownstreamEdge`'s number is `edge<n>`, a `Mesh`'s id is `M<mesh_id>`, a `Chip`'s id is `C<chip_id>`, a `Router`'s key is `<direction><routing_plane>`, such as `E0`, and a `VcCreditTransport`'s VC is `vc<v>`. Two elements with one key fail the writer |
-| `RouterRef` | Its path, `"M0/C7/E0"` |
-| `SenderChannelRef` | Its path, `"M0/C7/E0/channels/senders/vc0/ch1"` |
-| `BuildIdentity` | Its members; reading checks each is this build's |
-| `HexU64` | `"0x"` and 16 hex digits (`make_asic_id_text`), such as a local chip's `asic_id` |
-| `L1At<T>`, `StreamReg<T>` | A typed field's region or register, as its `content::L1` or `content::StreamReg`; reading fails on a `type` other than `T`'s registered name |
-| `RingBuffer` | A channel's ring buffer, as its `content::L1`; reading fails on a `type` that isn't a packet header type |
+| Type | Wire type | JSON |
+| --- | --- | --- |
+| `ByEnum<E, T>` | `NamedMembers<T, E>` | `{"<lower_enum_name>": T, ...}`, every enumerator in `E`'s order |
+| `ByErisc<T>` | `NamedMembers<T>` | `{"erisc0": T, "erisc1": T, ...}`, in ERISC id order, and read in that order |
+| `ByVc<T>` | `NamedMembers<T>` | `{"vc0": T, "vc1": T, ...}`, every VC it has, in VC order, and read in that order |
+| `ByChannel<T>` | `NamedMembers<T>` | `{"ch0": T, "ch1": T, ...}`, in channel order, and read in that order |
+| `KeyedList<T>` | `NamedMembers<T>` | `{"<key>": {...members but the key}, ...}`, in list order, each element keyed by its one `Key` member, which reading puts back. The serializer sets `is_written_by_list_v` for `Key`, so the element's object leaves it out. `KeySpelling<T>` spells the key: a `Key<std::string>` is its own text, a `DownstreamEdge`'s number is `edge<n>`, a `Mesh`'s id is `M<mesh_id>`, a `Chip`'s id is `C<chip_id>`, a `Router`'s key is `<direction><routing_plane>`, such as `E0`, and a `VcCreditTransport`'s VC is `vc<v>`. Two elements with one key fail the writer |
+| `RouterRef` | `std::string` | Its path, `"M0/C7/E0"` |
+| `SenderChannelRef` | `std::string` | Its path, `"M0/C7/E0/channels/senders/vc0/ch1"` |
+| `HexU64` | `std::string` | `"0x"` and 16 hex digits (`make_asic_id_text`), such as a local chip's `asic_id` |
+| `L1At<T>`, `StreamReg<T>` | `content::L1`, `content::StreamReg` | A typed field's region or register, as its content; reading fails on a `type` other than `T`'s registered name |
+| `RingBuffer` | `content::L1` | A channel's ring buffer, as its content; reading fails on a `type` that isn't a packet header type |
+| `BuildIdentity` | None: its members are views of this build's strings | Its members (`write_struct_members`, described by `describe_struct_definition`); reading checks each is this build's |
 
 The two refs write and read through `fabric_manifest_paths.hpp`. Reading a string that isn't a path of the right kind
 fails naming it: `/meshes/M0/chips/C7/local/routers/E0/link/peer is "M0/C7", which is not a router path, such as M0/C7/E0`.
@@ -216,6 +217,9 @@ fills them, whatever size a hand-built model gave them.
 writes it again in the `SHARED` layout, then writes the facts, reads them back and writes them again in each layout,
 and checks both layouts read into the same facts. On a mismatch it prints the first operations of `json::diff`, each
 naming the pointer that differs.
+- Each round trip, on the device fixtures' manifests and the hand-built ones, also checks what's written for the facts
+against `describe_type<ManifestFacts>()` ([common/docs/DESCRIBE.md](../../common/docs/DESCRIBE.md)), so every
+serializer is checked against its description on a whole manifest.
 - In `fabric_manifest_unit_tests`, with no device: `ManifestRoundTrip.*` runs the same round trip on hand-built facts
 with every optional part, `ManifestReader.*` each kind of failure above, `ManifestFieldSets.*` the fields layouts, and
 `ManifestSerialize.*` each of the manifest's serializers, written and read back. The walker's rules are tested with it
@@ -224,7 +228,7 @@ with every optional part, `ManifestReader.*` each kind of failure above, `Manife
 ## Changing the format
 
 1. A new model member needs nothing here when a rule covers its type. A shape no rule gives is a new wrapper type
-with a `Serializer` in `fabric_manifest_serialize.hpp` (writing and its inverse reading), and a
+with a `Serializer` in `fabric_manifest_serialize.hpp`, converting to a wire type and back, and a
 `ManifestSerialize` test that writes and reads it back. A key's spelling is in `fabric_manifest_names.hpp`.
 2. Update [FORMAT.md](FORMAT.md).
 3. If readers can't take the new shape as it is, bump `k_manifest_version` in `common/fabric_visualizer_files.hpp`.

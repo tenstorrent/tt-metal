@@ -94,6 +94,15 @@ JsonObjectReader::JsonObjectReader(const JsonValueReader& object) : object_(obje
     object_.require_type(object_.value_->is_object(), "an object");
 }
 
+JsonValueReader JsonValueReader::find_member(std::string_view key) const {
+    require_type(value_->is_object(), "an object");
+    const auto it = value_->find(std::string(key));
+    if (it == value_->end()) {
+        JsonValueReader(*value_, pointer_ / std::string(key), document_name_).fail("is missing");
+    }
+    return JsonValueReader(*it, pointer_ / std::string(key), document_name_);
+}
+
 JsonValueReader JsonObjectReader::make_key_reader(const json& value, std::string_view key) const {
     return JsonValueReader(value, pointer() / std::string(key), object_.document_name_);
 }

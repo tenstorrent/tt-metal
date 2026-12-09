@@ -44,6 +44,8 @@ struct TypeDescription {
         ARRAY,
         // An object of exactly `members`, every one required.
         OBJECT,
+        // An object under any keys, each value `elements[0]`.
+        MAP,
         // null, or `elements[0]`.
         NULLABLE,
         // Any one of `elements`.
@@ -66,6 +68,7 @@ struct TypeDescription {
     static TypeDescription make_names(std::vector<std::string> names, bool include_numbers = false);
     static TypeDescription make_array(TypeDescription element, std::optional<size_t> size = std::nullopt);
     static TypeDescription make_object(std::vector<MemberDescription> members);
+    static TypeDescription make_map(TypeDescription value);
     static TypeDescription make_nullable(TypeDescription value);
     static TypeDescription make_one_of(std::vector<TypeDescription> alternatives);
     static TypeDescription make_definition(std::string name);
@@ -89,6 +92,9 @@ inline TypeDescription TypeDescription::make_array(TypeDescription element, std:
 }
 inline TypeDescription TypeDescription::make_object(std::vector<MemberDescription> members) {
     return {.kind = Kind::OBJECT, .members = std::move(members)};
+}
+inline TypeDescription TypeDescription::make_map(TypeDescription value) {
+    return {.kind = Kind::MAP, .elements = {std::move(value)}};
 }
 inline TypeDescription TypeDescription::make_nullable(TypeDescription value) {
     return {.kind = Kind::NULLABLE, .elements = {std::move(value)}};

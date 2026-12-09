@@ -100,6 +100,7 @@ std::string describe_expected(const TypeDescription& description) {
             return description.size.has_value() ? fmt::format("an array of {} elements", *description.size)
                                                 : std::string("an array");
         case Kind::OBJECT: return "an object";
+        case Kind::MAP: return "an object";
         case Kind::NULLABLE: return "null or " + describe_expected(description.elements.at(0));
         case Kind::ONE_OF: return fmt::format("one of {} alternatives", description.elements.size());
         case Kind::DEFINITION: return description.definition;
@@ -181,6 +182,16 @@ void find_mismatches(
             }
             return;
         }
+        case Kind::MAP:
+            if (!json.is_object()) {
+                add_mismatch();
+                return;
+            }
+            for (const auto& item : json.items()) {
+                find_mismatches(
+                    item.value(), description.elements.at(0), definitions, pointer + "/" + item.key(), mismatches);
+            }
+            return;
         case Kind::NULLABLE:
             if (!json.is_null()) {
                 find_mismatches(json, description.elements.at(0), definitions, pointer, mismatches);
@@ -237,6 +248,8 @@ SerializedJson make_schema_json(const TypeDescription& description) {
                 {"required", std::move(required)},
                 {"additionalProperties", false}};
         }
+        case Kind::MAP:
+            return {{"type", "object"}, {"additionalProperties", make_schema_json(description.elements.at(0))}};
         case Kind::NULLABLE:
             return {
                 {"anyOf", SerializedJson::array({make_schema_json(description.elements.at(0)), {{"type", "null"}}})}};
@@ -293,6 +306,7 @@ std::string make_typescript_type(const TypeDescription& description) {
         }
         case Kind::ARRAY: return make_typescript_element_type(description.elements.at(0)) + "[]";
         case Kind::OBJECT: return make_typescript_object(description.members, /*multiline=*/false);
+        case Kind::MAP: return fmt::format("Record<string, {}>", make_typescript_type(description.elements.at(0)));
         case Kind::NULLABLE: return make_typescript_type(description.elements.at(0)) + " | null";
         case Kind::ONE_OF: {
             std::vector<std::string> alternatives;
