@@ -19,7 +19,6 @@
 
 #include <fmt/format.h>
 #include "ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp"
-#include "ttnn/operations/experimental/moe_block/common/moe_block_config.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
@@ -254,7 +253,6 @@ FlatRoutedExpertPlan make_plan(
     p.x_tile_bytes = cfg.layout.x_tile();  // (x after the tilize: bfp8, or bf16 with layout.x_bf16)
     p.h_tile_bytes = cfg.layout.h_tile();  // (h after gate/up: bfp8, or bf16 with layout.h_bf16)
     p.dram_banks = device->dram_grid_size().x;
-    p.ungated = cfg.activation == expert_activation_code(ExpertActivationKind::ReluSquared);
     const auto phys = [device](const Core& c) { return device->worker_core_from_logical_core(c); };
 
     const auto grid = device->compute_with_storage_grid_size();
@@ -303,20 +301,19 @@ FlatRoutedExpertPlan make_plan(
     // and serves the same share of each expert's gate/up weights); whole gate / up tile pairs (NP = tiles / 2) where
     // they give the same tiles a core, else 16-column units. GLM-5.3 / -Flash, K2.7: 64 cores x 2 (pairs); K3, M3
     // (I 3072): 64 x 3 units; V4.1-Flash (I 2304): 48 x 3 units (64 cores would leave the slowest with 3 as well);
-    // I 640: 40 x 1 unit. Ungated: the It up tiles of a K row, whole tiles (Ergo, I 4096: 64 x 2)
+    // I 640: 40 x 1 unit
     bool found = false;
-    const uint32_t tiles = (p.ungated ? 1 : 2) * p.intermediate_tiles, slots = p.dram_banks;
+    const uint32_t tiles = 2 * p.intermediate_tiles, slots = p.dram_banks;
     TT_FATAL(slots >= 1, "flat_routed_expert: no DRAM banks");
     for (uint32_t per = (tiles + 63) / 64; per <= 8 && !found; ++per) {
         if (tiles % per != 0 || (tiles / per) % slots != 0) {
             continue;
         }
-        const uint32_t np = p.ungated ? per : per / 2;
-        const bool pairs =
-            p.ungated || (per % 2 == 0 && p.intermediate_tiles % np == 0 && (p.intermediate_tiles / np) % slots == 0);
+        const uint32_t np = per / 2;
+        const bool pairs = per % 2 == 0 && p.intermediate_tiles % np == 0 && (p.intermediate_tiles / np) % slots == 0;
         for (uint32_t xs : {24u, 16u, 12u}) {
-            // (width in pairs: row tiles / 2, rounded up)
-            const uint32_t dst = gu_dst((per + 1) / 2, p.hidden_tiles, xs, !pairs).first;
+            const uint32_t dst =
+                pairs ? gu_dst(np, p.hidden_tiles, xs).first : gu_dst((per + 1) / 2, p.hidden_tiles, xs, true).first;
             const uint32_t mt_ = std::min(dst / per, mt_max);
             // (a gate/up core's arena: the weight ring and the x ring)
             if (mt_ >= 1 &&
@@ -335,10 +332,9 @@ FlatRoutedExpertPlan make_plan(
         "flat_routed_expert: no even gate/up split for I {} ({} weight tiles a K row over at most 64 cores, a multiple "
         "of the {} DRAM banks)",
         p.intermediate,
-        tiles,
+        2 * p.intermediate_tiles,
         slots);
-    p.gate_up_weight_tiles_per_row =
-        p.units_per_core ? p.units_per_core : (p.ungated ? 1 : 2) * p.gate_up_pairs_per_core;
+    p.gate_up_weight_tiles_per_row = p.units_per_core ? p.units_per_core : 2 * p.gate_up_pairs_per_core;
     p.h_tiles_per_core = p.units_per_core ? (p.units_per_core + 1) / 2 : p.gate_up_pairs_per_core;
     p.column_groups = p.units_per_core ? 2 * p.intermediate_tiles / p.units_per_core
                                        : p.intermediate_tiles / p.gate_up_pairs_per_core;
@@ -749,20 +745,9 @@ FlatRoutedExpertPlan make_flat_routed_expert_plan(
 }
 std::shared_ptr<const FlatRoutedExpertPlan> flat_routed_expert_plan(
     tt::tt_metal::distributed::MeshDevice& mesh_device, const FlatRoutedExpertConfig& c) {
-    // (the plan ignores the program-only fields: y formats, fidelity, the combine overlap; of the activation only
-    // whether it is ungated)
-    using Key = std::tuple<
-        int,
-        uint32_t,
-        uint32_t,
-        uint32_t,
-        uint32_t,
-        uint32_t,
-        uint32_t,
-        bool,
-        uint32_t,
-        bool,
-        std::vector<uint32_t>>;
+    // (the plan ignores the program-only fields: activation, y formats, fidelity, the combine overlap)
+    using Key = std::
+        tuple<int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, uint32_t, std::vector<uint32_t>>;
     static std::mutex mu;
     static std::map<Key, std::shared_ptr<const FlatRoutedExpertPlan>> cache;
     const Key key{
@@ -775,7 +760,6 @@ std::shared_ptr<const FlatRoutedExpertPlan> flat_routed_expert_plan(
         c.max_tokens,
         c.weights_bf8,
         c.pin,
-        c.activation == expert_activation_code(ExpertActivationKind::ReluSquared),
         c.layout.key()};
     std::lock_guard<std::mutex> lock(mu);
     auto it = cache.find(key);

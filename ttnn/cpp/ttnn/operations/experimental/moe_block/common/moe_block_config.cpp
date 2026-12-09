@@ -65,10 +65,6 @@ void MoEModelDims::check() const {
             emb_dim);
     }
     routed_expert_activation.check();
-    TT_FATAL(
-        routed_expert_activation.kind != ExpertActivationKind::ReluSquared &&
-            (!shared_expert_activation || shared_expert_activation->kind != ExpertActivationKind::ReluSquared),
-        "moe_block: the block's experts are GLUs; ReLU^2 runs on flat_routed_expert alone");
     router.check();
 }
 
@@ -92,7 +88,6 @@ uint32_t expert_activation_code(ExpertActivationKind kind) {
         case ExpertActivationKind::SwigluOai: return 1;
         case ExpertActivationKind::Situ: return 2;
         case ExpertActivationKind::ClampedSilu: return 3;
-        case ExpertActivationKind::ReluSquared: return 4;
     }
     TT_THROW("moe_block: unknown expert activation");
 }
@@ -103,10 +98,7 @@ ExpertActivation default_expert_activation(uint32_t code) {
         case 1: return ExpertActivation{.kind = ExpertActivationKind::SwigluOai, .limit = 7.0f, .alpha = 1.702f};
         case 2: return ExpertActivation{.kind = ExpertActivationKind::Situ, .beta = 4.0f, .linear_beta = 25.0f};
         case 3: return ExpertActivation{.kind = ExpertActivationKind::ClampedSilu, .limit = 10.0f};
-        case 4: return ExpertActivation{.kind = ExpertActivationKind::ReluSquared};
-        default:
-            TT_THROW(
-                "moe_block: expert activation code {}: 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU, 4 ReLU^2", code);
+        default: TT_THROW("moe_block: expert activation code {}: 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU", code);
     }
 }
 
@@ -129,8 +121,7 @@ uint32_t routed_activation_code(const ExpertActivation& act) {
         return v.has_value() && std::fabs(*v - want) <= 1e-6f * want;
     };
     switch (act.kind) {
-        case ExpertActivationKind::Silu:
-        case ExpertActivationKind::ReluSquared: break;
+        case ExpertActivationKind::Silu: break;
         case ExpertActivationKind::SwigluOai:
             TT_FATAL(
                 is(act.limit, 7.0f) && is(act.alpha, 1.702f),

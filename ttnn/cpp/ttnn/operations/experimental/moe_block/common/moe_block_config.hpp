@@ -23,7 +23,7 @@
 
 namespace ttnn::operations::experimental::moe_block {
 
-enum class ExpertActivationKind : uint8_t { Silu, ClampedSilu, Situ, SwigluOai, ReluSquared };
+enum class ExpertActivationKind : uint8_t { Silu, ClampedSilu, Situ, SwigluOai };
 enum class RouterScoreFunc : uint8_t { Sigmoid, SqrtSoftplus };
 
 struct ExpertActivation {
@@ -140,8 +140,8 @@ uint32_t snap_step_bits(float q);  // q: 0 (off) or a power of two in [2^-126, 2
 
 // The experts' GLU activation as the device kernels take it (common/kernels/expert_activation.hpp, the shared and the
 // routed experts alike): its kind as the named compile-time arg kExpertActivationArgName (expert_activation_code: 0
-// SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU, 4 ReLU^2) and its constants as named compile-time args holding fp32 bit
-// patterns (expert_activation_constant_args; a constant the model leaves unset: default_expert_activation's).
+// SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU) and its constants as named compile-time args holding fp32 bit patterns
+// (expert_activation_constant_args; a constant the model leaves unset: default_expert_activation's).
 inline constexpr const char* kExpertActivationArgName = moe_block_expert_activation_names::kKind;
 uint32_t expert_activation_code(ExpertActivationKind kind);
 std::vector<std::pair<std::string, uint32_t>> expert_activation_constant_args(const ExpertActivation& activation);

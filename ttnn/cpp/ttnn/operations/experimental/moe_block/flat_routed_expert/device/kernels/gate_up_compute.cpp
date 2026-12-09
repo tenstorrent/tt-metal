@@ -21,16 +21,13 @@
 // cores as gate/up tile pairs, but their 192 units do (3 a core, flat_options::gate_up_units), which spreads the
 // gate/up work over every gate/up core.
 //
-// Ungated (expert_activation::is_ungated, ReLU^2): no gate projection. A weight block row holds this core's up tiles
-// only, and the activation runs on each up tile in place, which is then the h tile.
-//
 // The schedule (CB 6, schedule_meta.hpp) gives each entry's sub-blocks and its gate/up weight load; a load's weight
 // blocks are freed right after its last use.
 //
 // Named compile-time args (flat_options.hpp): x_block_k_tiles (K tiles per x block), row_tiles_per_sub_block,
 // gate_up_blocks_per_expert (weight blocks per load = x blocks per sub-block), gate_up_block_tiles (tiles per weight
-// block), gate_up_tile_pairs (gate/up tile pairs of this core; ungated: up tiles), gate_up_weight_ring_blocks (the
-// weight ring's blocks; 0: one load)
+// block), gate_up_tile_pairs (gate/up tile pairs of this core), gate_up_weight_ring_blocks (the weight ring's
+// blocks; 0: one load)
 // Runtime args: 0 with 16-column units, 1 when this core's first unit is the right half of an h tile
 #include <cstdint>
 
@@ -68,10 +65,8 @@ constexpr uint32_t ring_blocks =
     flat_options::gate_up_weight_ring_blocks ? flat_options::gate_up_weight_ring_blocks : blocks_per_load;
 constexpr bool half_width = flat_options::half_width_gate_up;
 constexpr bool units = flat_options::gate_up_units != 0;
-constexpr bool ungated = expert_activation::is_ungated(activation);
-static_assert(!(ungated && half_width), "ungated: whole up tiles only");
 // a row of a weight block (and of DST): this core's gate/up tiles
-constexpr uint32_t row_width = units ? flat_options::gate_up_units : (ungated ? 1 : 2) * tile_pairs;
+constexpr uint32_t row_width = units ? flat_options::gate_up_units : 2 * tile_pairs;
 // the h tiles this core produces per row tile
 constexpr uint32_t h_row_tiles = units ? flat_options::gate_up_units_h_tiles : tile_pairs;
 // row tiles in DST at once: the whole sub-block, or with row passes row_pass_rows
@@ -83,13 +78,8 @@ static_assert(pass_row_tiles * row_width <= compute_kernel_lib::DEST_AUTO_LIMIT,
 uint32_t first_unit_offset = 0;
 
 // The DST tile (within a row tile's row_width) that ends up holding this core's h tile `h_tile`: the gate tile of its
-// pair, with half-width units the tile of its first unit; ungated, its up tile.
-FORCE_INLINE uint32_t h_tile_dest(uint32_t h_tile) {
-    if constexpr (ungated) {
-        return h_tile;
-    }
-    return h_tile == 0 ? 0 : 2 * h_tile - first_unit_offset;
-}
+// pair, with half-width units the tile of its first unit.
+FORCE_INLINE uint32_t h_tile_dest(uint32_t h_tile) { return h_tile == 0 ? 0 : 2 * h_tile - first_unit_offset; }
 
 uint32_t matmul_rows = row_tiles;  // the row tiles the matmul is set up for
 
@@ -139,10 +129,6 @@ FORCE_INLINE void activate(uint32_t tiles) {
                 h_dest,
                 VectorMode::C,
                 unit & 1u)));
-        }
-    } else if constexpr (ungated) {
-        for (uint32_t tile = 0; tile < tiles; ++tile) {  // each up tile -> its h tile
-            expert_activation::ungated_tile<activation>(tile);
         }
     } else {
         for (uint32_t tile = 0; tile < tiles; tile += 2) {  // the (gate tile, up tile + 1) pair -> tile

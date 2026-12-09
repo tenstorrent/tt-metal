@@ -118,9 +118,7 @@ ttnn::Tensor flat_routed_expert(
     const std::optional<ttnn::Tensor>& output) {
     using namespace tt::tt_metal;
     TT_FATAL(
-        activation <= 4,
-        "flat_routed_expert: activation {}: 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU, 4 ReLU^2 (ungated)",
-        activation);
+        activation <= 3, "flat_routed_expert: activation {}: 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU", activation);
     auto* device = dispatched_buffer.device();
     FlatRoutedExpertConfig cfg = make_flat_routed_expert_config(
         dispatched_buffer.logical_shape()[-1] * x_pages_per_row,
