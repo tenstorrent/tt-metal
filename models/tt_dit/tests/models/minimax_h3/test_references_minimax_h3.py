@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 import torch
 from loguru import logger
+from PIL import Image
 
 from ....pipelines.minimax_h3 import packing as p
 from ....pipelines.minimax_h3 import packing_ref2va as rp
@@ -467,6 +468,39 @@ def test_prepare_reference_frames_uses_its_own_aspect_canvas_outside_match():
     prepared = rp.prepare_reference_frames(frames, TARGET_FRAMES, mode="diffusers")
     assert prepared.shape[1:3] == p.resolve_canvas_size(480, 480) == (768, 768)
     assert np.array_equal(prepared, reference_packing.prepare_reference_frames(frames, TARGET_FRAMES))
+
+
+@pytest.mark.parametrize("threads", [None, "1"], ids=["default_threads", "one_thread"])
+@pytest.mark.parametrize(
+    ("source_width", "source_height"), [(1920, 1080), (640, 360), (720, 1280), (TARGET_WIDTH, TARGET_HEIGHT)]
+)
+def test_prepare_reference_frames_resize_gives_the_one_thread_loop_array(
+    source_width, source_height, threads, monkeypatch
+):
+    """The threaded resize is the plain per-frame LANCZOS loop, frame for frame and in order."""
+    if threads is None:
+        monkeypatch.delenv("MINIMAX_H3_REFERENCE_RESIZE_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("MINIMAX_H3_REFERENCE_RESIZE_THREADS", threads)
+    rng = np.random.default_rng(source_width)
+    num_frames = int(rng.integers(5, 10))
+    frames = rng.integers(0, 256, (num_frames, source_height, source_width, 3), dtype=np.uint8)
+    prepared = rp.prepare_reference_frames(
+        frames, TARGET_FRAMES, target_width=TARGET_WIDTH, target_height=TARGET_HEIGHT
+    )
+
+    height, width = rp.resolve_reference_image_size(
+        source_width, source_height, mode="match", target_width=TARGET_WIDTH, target_height=TARGET_HEIGHT
+    )
+    if (source_height, source_width) == (height, width):
+        assert np.shares_memory(prepared, frames) and np.array_equal(prepared, frames)
+        return
+    one_thread = np.stack(
+        [np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.LANCZOS)) for frame in frames]
+    )
+    assert prepared.dtype == one_thread.dtype == np.uint8
+    assert prepared.shape == one_thread.shape == (num_frames, height, width, 3)
+    assert np.array_equal(prepared, one_thread)
 
 
 @pytest.mark.parametrize("num_frames", [1, 5, 12, 24, 25, 124, 192])

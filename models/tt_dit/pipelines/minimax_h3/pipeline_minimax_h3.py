@@ -3020,6 +3020,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             height, width = resolve_canvas_size(*aspect_ratio)
         ratio = self.vae_config.spatial_compression_ratio
 
+        prepare_start = time.perf_counter()
         prepared, num_frames = prepare_references(
             references,
             num_frames,
@@ -3028,6 +3029,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             target_height=height,
             target_width=width,
         )
+        prepare_seconds = time.perf_counter() - prepare_start
         latent_height, latent_width = height // ratio, width // ratio
         num_audio_latents = audio_latent_num_frames(num_frames)
         num_latent_frames = video_latent_num_frames(num_frames)
@@ -3038,6 +3040,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             f"{num_inference_steps} steps, reference_resize_mode={reference_resize_mode}, "
             f"references=[{kinds}]"
         )
+        self._log(f"ref2va: reference prepare {prepare_seconds:.2f} s")
 
         # 2. Text, plus one vision block per image reference and one per merged frame pair of a video.
         with self._track_cache_misses(on_event, "encoder"):

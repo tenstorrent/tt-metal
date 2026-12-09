@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -489,6 +490,20 @@ def resample_reference_frames(frames: np.ndarray, fps: float) -> np.ndarray:
     return np.repeat(frames, np.diff(slots, append=math.floor(frames.shape[0] * scale + 0.5)), axis=0)
 
 
+REFERENCE_RESIZE_THREADS_ENV = "MINIMAX_H3_REFERENCE_RESIZE_THREADS"
+
+
+def _reference_resize_threads(num_frames: int) -> int:
+    """MINIMAX_H3_REFERENCE_RESIZE_THREADS: the most threads a reference video's resize runs on. Unset takes 8,
+    and never more than this process's CPUs or the frames; 1 keeps the plain loop."""
+    raw = os.environ.get(REFERENCE_RESIZE_THREADS_ENV, "").strip() or "8"
+    try:
+        cap = max(1, int(raw))
+    except ValueError:
+        raise ValueError(f"{REFERENCE_RESIZE_THREADS_ENV}={raw!r} must be an integer thread count") from None
+    return max(1, min(cap, len(os.sched_getaffinity(0)), num_frames))
+
+
 def prepare_reference_frames(
     frames: np.ndarray,
     num_frames: int,
@@ -505,7 +520,7 @@ def prepare_reference_frames(
     untouched, with no resampling pass and no copy, and that is the parity-exact
     route: the reference rescaled with ``ffmpeg``'s own LANCZOS scaler while
     decoding, so only frames decoded at the canvas reproduce its pixels bit for bit.
-    Any other size is resized frame by frame with PIL.
+    Any other size is resized frame by frame with PIL, on a few threads.
     """
     if frames.ndim != 4 or frames.shape[3] != 3:
         raise ValueError(f"a reference video must be (num_frames, height, width, 3) RGB, got {tuple(frames.shape)}")
@@ -518,9 +533,16 @@ def prepare_reference_frames(
         height, width = resolve_canvas_size(frames.shape[2], frames.shape[1])
     if frames.shape[1:3] == (height, width):
         return frames
-    return np.stack(
-        [np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.LANCZOS)) for frame in frames]
-    )
+
+    def resize(frame: np.ndarray) -> np.ndarray:
+        return np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.LANCZOS))
+
+    threads = _reference_resize_threads(len(frames))
+    if threads == 1:
+        return np.stack([resize(frame) for frame in frames])
+    # PIL releases the GIL inside resize, and `map` keeps the frames in order.
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        return np.stack(list(pool.map(resize, frames)))
 
 
 def sample_reference_video_frames(frames: np.ndarray) -> tuple[list[np.ndarray], list[float]]:
