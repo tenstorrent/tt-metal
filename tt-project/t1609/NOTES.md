@@ -106,3 +106,17 @@ Exact next step:
    out, undo `ssh f201 rm -rf /home/smarton/fasth3-f201/t1609`, expires 2026-12-16).
 5. `ttp obligation receipt o639 "<commit, table path>"`; result.json `done`, `no_push`, cells block0, block24, block30,
    block38, bf16-curve.
+
+## 04:15 EST 12-09 (run 6149): the bf16 curve is in; the task is done
+
+- Job `replay1609` on f201 ended rc 0 (03:59 EST). `fetch1609.sh` fetched `curve-rows.json` and `fwd16.json`; the
+  curve is in `../t1577/blocks-table.md` (section "The authors' bf16 forward 0 beside the device"), the reading in
+  `reading.md` (section "The bf16 curve"), rows in `results/`. Commits 930f89e660fd and the one after it.
+- Curve, video rows, % off float32, device / bf16: block 0 2.14 / 0.67, 16 1.99 / 0.82, 24 5.09 / 1.50, 30 20.74 / 6.90,
+  38 39.24 / 18.49, 46 20.06 / 8.93; final velocity 9.60 / 4.16. The f201 bf16 run equals blx04's bf16 run of task
+  1517 exactly. Expectation: held at blocks 24 and 30, not at 38 (the device is 3.0-3.5x bf16 at blocks 24-30, 2.0-2.3x
+  from block 36 on).
+- f201: `clean1609.sh` ran (site-ref, src, dev, cpu, f32 removed; bf16 dump 17 G and out kept; no process left).
+  Ledger: #8502 and #8504 closed; #8530 holds the kept folder (undo `ssh f201 rm -rf /home/smarton/fasth3-f201/t1609`,
+  ends 2026-12-16).
+- Nothing is left to do in this task. No device job, no speed number.

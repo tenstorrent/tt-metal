@@ -152,6 +152,11 @@ The run gives blx04's bf16 run of task 1517 exactly (difference 0), so it is the
 - For the fix: a device attention half at plain bf16's level gives at best this curve, 9.6 % to about 4.2 % on the
   final velocity (2.3 times less), not the 3-4 times of the single blocks. Under 4.2 % needs more than bf16 in the
   model itself, in both halves.
+- Beside task 1608's device test (fp32 accumulation in the ring SDPA of all 47 blocks, blx04 job 397): it
+  moved the device from 20.74 to 13.58 % at block 30, from 39.24 to 31.52 % at block 38 and from 9.60 to 6.25 % on the
+  final velocity, which is 52 %, 37 % and 62 % of the way to this bf16 curve (6.90, 18.49, 4.16 %; task 1608's pass
+  line names 4.13 %). The rest of the gap is still in the attention half, by the halves table; which operation is not
+  known.
 - Not known: why the two curves close in late. From block 30 to 38 the device's error grows 1.9 times and the bf16
   run's 2.7 times, which fits a gain that falls as the error gets large; that is a guess, no run here tests it.
 
