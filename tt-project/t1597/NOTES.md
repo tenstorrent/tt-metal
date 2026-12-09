@@ -93,28 +93,59 @@ ends 2026-12-23 01:14 EST; its undo is in the ledger entry). Touch only that fol
   for: BUSY Quad's tray test has the box until about 02:45 EST". Run 6061 handed off `waiting` on wake1597.sh at 02:10 EST;
   milestone note and `ttp obligation progress o634` sent at 02:08 EST.
 
+## State at 03:05 EST 12-09 (run 6108, hand-off `waiting`)
+- Coordinator's updates of 02:45 and 02:52 EST: the proof clip does not wait for sulphur's answer (message id 4386),
+  but Quad's hold on f201 is honoured first (Quad's note d46f1bdbf0d3f173: its tray-test full run holds the box from
+  02:00 to about 04:30 EST; nothing is queued on f201's broker until Quad posts the result). No clock, no marker file.
+- f201 at 03:00 EST: Quad's broker job 447 (`bash /home/ubuntu/traytest-full-44861/job.sh`, PREEMPTABLE 25min, started
+  02:19:43 EST) runs, nothing queued; `ttp machines activity f201` shows `holds f201: task #15477 (run 44861), detached
+  jobs since 02:14 EST`; 1-minute load 19 on 64 CPUs (task 1609's replay1609, 16 threads at nice 19, machine change
+  8504, plus Quad's run). A new broker submit would preempt job 447 (it is past its 25 min): never send one while it shows.
+- gate1597.sh rewritten (renamed over; the running chain calls it fresh each read): no clock; BUSY on any `holds f201:`
+  line of another task, on a Quad process (traytest, run.sh --mode), on any job of another owner in the broker's
+  RUNNING or QUEUED rows, and on the broker's own recovery hold (newest `hold` row of RECENT reads `started`). Each of
+  those lines carries "Quad's" or "another task holds", the words chain1597b's first loop waits on with no lock asked.
+  Serving side: only the serving worker on the broker (preemptable, past its limit) + idle check rc 0 + sulphur told
+  (a note id in data/t1597/chain/route-asked, which the chain's `ask_route` writes when the gate says "no route";
+  or `route=broker` in ROUTE) is GO. note-sulphur-route.txt is now the tell-before-the-first-job note (977 chars).
+- chain1597b (run 6061) is alive and holds: log line of 03:00:31 EST reads `BUSY another task holds the box: holds
+  f201: task #15477 ...`. Nothing of ours is on f201's broker, no f201 lock is held by us.
+- wake1597.sh rewritten: passes when the chain is over (`ttp detach --check`, live job record, any exit code), or alive
+  but silent 45 min, or silent 15 min while the gate reads the box free. It no longer tests for sulphur's answer.
+- Notes: reply to Quad's d46f1bdbf0d3f173 queued as c5da07bca37ce41d (does task 1609's CPU replay disturb the tray
+  test? FastH3 moves it if so). If Quad says it disturbs: a progress line starting `FIRST:` for the coordinator and a
+  note to task 1609. sulphur has not answered 77fbef8301b8df52; nothing waits on it.
+- Load: with replay1609 on the box the 1-minute load stays over 16 (64 CPUs there, 32 on blx04). The proof job's
+  start line carries the load; judge the seconds with it, and retake (T1597_GEN) after replay1609 ends if the
+  forwards read slower than blx04's 2.22 s.
+
 ## Next step (the wake)
-1. `tt-project/t1597/wake1597.sh` says why the run woke. Chain ended: `ttp detach --check
-   tt-project/state/runs/6061/chain1597b.rc`, then the tail of chain1597b.log (run 6061) and resetup1597.log (run 6035).
-   sulphur answered: read its note, write tt-project/t1597/ROUTE (`route=broker`, or build the yield path), `touch
-   /home/smarton/fasth3/data/t1597/seen-<note id>`; if the chain ended CHAIN_HELD (10) relaunch it:
-   `ttp detach chain1597 --idle-ok "waits on Quad's run and the f201 broker" -- tt-project/t1597/chain1597.sh`,
-   and set RC in wake1597.sh to the rc file that prints.
-2. Chain ended 0: judge ROWS.txt (bytes equal or not; seconds with the stage split; forwards beside blx04's 2.22 s;
-   the load at the proof job's start, retake with T1597_GEN if over 16; the reconcile line per-step x steps + stages =
-   whole clip; the gap line: Flash 10 s first+last stands at 15.13 s against 8.0 s, no cut measured here).
+1. `tt-project/t1597/wake1597.sh` says why the run woke; then `ttp detach --check
+   tt-project/state/runs/6061/chain1597b.rc` and the tail of chain1597b.log (run 6061). Read Quad's answer to
+   c5da07bca37ce41d and its result note. Chain ended CHAIN_HELD (10): if Quad's hold is still on, relaunch
+   `ttp detach chain1597 --idle-ok "waits on Quad's run and the f201 broker" -- tt-project/t1597/chain1597.sh`
+   and set R and RC in wake1597.sh to the run folder and rc file that prints. Alive but silent: find where it hangs
+   (its own pid only), stop that and relaunch the same way.
+2. Chain ended 0: judge /home/smarton/fasth3/data/t1597/ROWS.txt (bytes equal or not; seconds with the stage split;
+   forwards beside blx04's 2.22 s; the load at the proof job's start, retake with T1597_GEN if over 16 and slower;
+   the reconcile line per-step x steps + stages = whole clip, residue named; the gap line: Flash 10 s first+last
+   stands at 15.13 s against 8.0 s, no cut measured here).
 3. Write /home/smarton/fasth3/data/t1597/PROOF.txt (the judged rows), then `tt-project/t1597/ready1597.sh put`: READY in
-   the lane folder and tt-project/t1597/READY: folder,
-   tree ba296b215de6, build f1d42f712847, what is staged, bytes equal yes or no, the box's state (Quad's tray test and
-   sulphur's set-up now; serving later) and how to submit in each: a broker job, preemptable, at most 600 s, under
-   `ttp occupancy f201 --step test` and `ttp lock f201`; once it serves, only while no user job or stream is on it,
-   sulphur told before the first one. First job on the lane: task 1591's HyperFlow and LightX2V arms.
+   the lane folder and tt-project/t1597/READY: folder, tree ba296b215de6, build f1d42f712847 (say the commit: update
+   of 02:18 EST), what is staged, bytes equal yes or no, host load, the box's state (Quad's tray test and sulphur's
+   set-up now; serving later) and how to submit in each: a broker job, preemptable, at most 600 s, under
+   `ttp occupancy f201 --step test` and `ttp lock f201` (tt-project/t1597/submit1597.sh); once it serves, only while
+   no user job or stream is on it, sulphur told before the first one. First job on the lane: task 1591's HyperFlow
+   and LightX2V arms. Until the tip build is there a Flash 15 s first+last job sets
+   MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES=0.
 4. `ttp note "READY: f201 <marker path> <bytes equal or not>"`; add `f201 f201 /home/smarton/fasth3-f201` to
    harness/bin/fasth3-lanes.txt and f201 to the box list of the coordinator rule 'Device submit script (FastH3,
-   #1359)', commit both by file name (follow-up 16673; test_lanes_file); `ttp obligation receipt o634 "<evidence>"`.
-5. Chain ended non-zero: quote the last 20 lines of the failed job's log and its first error line before naming a
+   #1359)', commit both by file name in the harness repo (follow-up 16673; test_lanes_file);
+   `ttp obligation receipt o634 "<evidence>"`; one note to sulphur with what ran on f201 and when ([Authored by AI]).
+5. Then the ltx-rt tip build (update of 02:18 EST): check /home/smarton/fasth3/data/builds/a29b7b89691c is complete
+   (`fasth3-build --key b3c81d4fdda5`), copy it and the tree of the tip to f201 at nice 19 the way stage1597.sh does
+   (new folders build-a29b7b89691c and tree-<tip>), import check, then update READY with the new commit.
+6. Chain ended non-zero: quote the last 20 lines of the failed job's log and its first error line before naming a
    cause. A route that stays down past its grace: one note each to sulphur (recovery owner) and Quad with the evidence.
-6. Check sulphur's answer to 77fbef8301b8df52 and to the route question; confirm DONE-adapters. Before the first job
-   on a serving f201, sulphur is told (one note) and the gate must say GO.
 7. Exit codes of the chain: 3 set-up or markers, 4 a leaf-build job, 5 the proof job, 6 chips under 32 after 5 h,
-   10 CHAIN_HELD (the gate said BUSY for 4 h: nothing was sent; the reason is in the log's last lines).
+   10 CHAIN_HELD (the gate said BUSY for 4 h from 02:07 EST: nothing was sent; the reason is in the log's last lines).
