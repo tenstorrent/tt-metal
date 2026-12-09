@@ -302,3 +302,12 @@ Exact next step (a light wake, the gate passed):
 3. Start no device job by hand, send Quad nothing, no per-chip job, no reset.
 After READY only: rebuild the lane's tree at the ltx-rt tip (2b2e9aef9905 on 12-09 04:20 EST) at nice 19, low job
 count; until then a Flash 15 s first+last job on the older build sets `MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES=0`.
+
+## Run 6177 (04:43-04:50 EST 12-09): light wake, ledger entry 8544 is no pass; waiting again
+
+- The gate passed on change-ledger entry 8544: Quad's run dir for its task 15490 (up to 4 `run.sh --auto-workaround`
+  runs for chip 05:00.0). It names no result and does not say the NOC tests pass. No update in the prompt said so either.
+- So case (b): `D/gate.ledger` now holds 8544 (the gate reads `waiting` again, exit 1), hand-off by
+  `wait1594.py wait` with a short chat message (the long one went out at 04:30 EST). No device job, no note to Quad,
+  no lock held.
+- Exact next step: unchanged (section 'Run 6153', steps 1-3); the ledger id to read above is 8544.
