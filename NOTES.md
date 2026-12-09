@@ -1,5 +1,35 @@
 # Task 1540 notes (dense ring SDPA: same Q tile rows on each of the 110 cores)
 
+## State 2026-12-08 20:25 EST, run 5910 (read this first)
+
+### Stop check (spec step 2): PASS
+/home/smarton/fasth3/data/t1540/AB112.txt, same build 16490d010193, blx04 jobs 277 (off) and 283 (on), seeds 44/42/43:
+later forwards 4.216 s (on, 112 cores at Q 256) against 4.355 s (off, Q 192 on 110 cores) = 139 ms a forward gained
+(line: 60 ms). Calls: on 28.627, 27.813, 27.697 s (mean 28.046); off 30.424, 28.537, 28.570 s (mean 29.177; its first
+timed clip is 1.9 s over the other two, so the steady pair is 27.76 s against 28.55 s, about 0.8 s a call = 6 x 139 ms).
+Author's table 27.77 s. Decode differs between the jobs (2.053 against 2.428 s) and is not this change.
+Switch off is byte-equal to task 1510's tested head: flashx0_15 frames_sha256 76a6c9fdf316e21f (s44),
+9d13beba5a0b32c6 (s42), f2454415371f6f58 (s43) = the hashes in t1510's verdict1510e.py. Start noise equal per seed.
+10 s first + last cell: no job. Its whole idle time is 45.5 ms a forward (task 1501), under the 60 ms line, and no
+core count up to 112 deals its chunks evenly (Q 256: 532 chunks = 4 x 133 cores; Q 192: 714 = 6 x 119 or 7 x 102).
+
+### Picture lines for the 15 s first + last cell (written 20:25 EST, before any clip, crop, table or picture row of
+### the two arms was opened; only step times and frames_sha256 were read; not to be rewritten)
+Rule: /home/smarton/fasth3/private/flash/RULE-add-1510.txt as written, with OFF = flashx0_15 (job 277) and
+ON = flashon112_15 (job 283). Order of reading (task 1511's lesson): flicker rows and pulse first, then the rest.
+- PASS (the cell goes on by default and lands): gain line holds (ON mean call 0.1 s or more under OFF: 28.046 against
+  29.177, read above); picture lines 1-7 each hold as written or miss by no more than the rule's tolerated miss
+  (task 1488's dense arm-to-arm spread for that measure); background row holds (bgkept ON at most 0.01 under OFF,
+  three-seed mean); the 2x fur crops at frames 8/24/120 and the ON-minus-OFF difference video show the same scene and
+  motion, no new artifact, no tile seam; VBench (fasth3-score) not worse than OFF beyond the same spread, or said
+  where its rows are not in; audio own-quality rows of ON no worse than OFF's.
+- MISS: a flicker, pulse, held-frames or fur line beyond the tolerated miss, a background row more than 0.01 under,
+  or a visible new artifact or seam: the cell stays off, nothing lands, the rows and the playable pair are reported.
+- Tools: tt-project/t1540/qual1540.sh (copy of t1510's qual1510.sh, paths changed) -> table
+  /home/smarton/fasth3/private/flash/timings/QUAL-flashon112_15-vs-flashx0_15-n362.txt, outputs
+  /home/smarton/fasth3/data/t1540/post/flashon112_15-vs-flashx0_15/; audio1540.sh -> AUDIO-1540.txt; VBench list
+  /home/smarton/fasth3/data/t1540/vb/list.txt.
+
 ## State 2026-12-08 18:40 EST, run 5854 (read this first; the sections below are the earlier probe plan, unchanged)
 
 ### Probe result (two kernel variants, Q 608): MISS
