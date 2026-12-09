@@ -19,8 +19,9 @@ Position-dependent inputs are tiny device tensors (``StepInputs``) that the call
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+import numpy as np
 import torch
 
 import ttnn
@@ -30,6 +31,8 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import (  # dm = main's 
     DTYPES,
     dm,
 )
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.kv_rows import StaticRows
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE
 
 SENT = 0xFFFFFFFF
 NEG = -3.3895313892515355e38  # most negative finite bf16 (main INDEXER_MASK_VALUE)
@@ -116,9 +119,18 @@ class QsaShape:
     users: int  # 16 live users on this chip
     ctx: int  # allocated KV capacity per user (rows), multiple of 128
     pad_to: int = 0  # sparse row width override (>= sel_width; e.g. 2112 / 2176 for sparse_sdpa k_chunk sweeps)
+    rowmap: object = field(
+        default=None, compare=False, repr=False
+    )  # ``kv_rows`` KV row addressing; None = the static slab (``user * ctx + pos``)
+
+    @property
+    def rm(self):
+        if self.rowmap is None:
+            self.rowmap = StaticRows(self.ctx)
+        return self.rowmap
 
     @classmethod
-    def from_dims(cls, d, users=16, ctx=8320, pad_to=0):
+    def from_dims(cls, d, users=16, ctx=8320, pad_to=0, rowmap=None):
         return cls(
             d.hidden_size,
             d.query_heads,
@@ -132,6 +144,7 @@ class QsaShape:
             users,
             ctx,
             pad_to,
+            rowmap,
         )
 
     @property
@@ -171,10 +184,11 @@ class QsaShape:
 
 def block_offsets_host(s: QsaShape, row0: int, rpu: int = 1) -> torch.Tensor:
     """[32, budget] int64: row row0 + k (lane k = user k // rpu, row k % rpu) holds that user's KV region start (u * ctx) + the 4 token offsets of every
-    block; dead rows 0. ``rpu`` = rows (lanes) per user: 1 plain, 2 MTP k=1 (a user's two lanes share its KV region)."""
+    block; dead rows 0. ``rpu`` = rows (lanes) per user: 1 plain, 2 MTP k=1 (a user's two lanes share its KV region). Paged KV (``s.rm.paged``): the ids are remapped to physical blocks before the
+    selection, so the base is 0 (``kv_rows``)."""
     offs = torch.zeros(TILE, s.budget, dtype=torch.int64)
     for lane in range(s.users * rpu):
-        offs[row0 + lane] = (lane // rpu) * s.ctx + torch.arange(s.ratio).repeat(s.topk)
+        offs[row0 + lane] = int(s.rm.block_base(lane // rpu)) + torch.arange(s.ratio).repeat(s.topk)
     return offs
 
 
@@ -224,6 +238,7 @@ class StepInputs:
         if self.rpu != 1:  # MTP: every user's row 0 at pos, row 1 at pos + 1
             return self.host_lanes([pos + k % self.rpu for k in range(self.live * self.rpu)])
         s, r0, u, live = self.s, self.row0, self.s.users, self.live
+        rm = s.rm
         length = pos + 1
         cb = length // s.ratio  # complete blocks
         sel_blocks = min(cb, s.topk)
@@ -250,13 +265,15 @@ class StepInputs:
             r = r0 + lane
             keep[r, :done_tok] = SENT
             fill[r, :done_tok] = 0
-            fill[r, done_tok:valid] = torch.arange(length - tail_start) + tail_start + lane * s.ctx
+            fill[r, done_tok:valid] = torch.from_numpy(rm.rows(lane, tail_start + np.arange(length - tail_start)))
         for r in list(range(r0)) + list(
             range(r0 + live, TILE)
         ):  # dead lanes attend to ONE all-zero KV row: V = 0 -> attention, gated output and out-proj rows are exactly 0
-            fill[r, 0] = (
-                s.ctx - 1
-            )  # row ctx - 1 of user 0 is never written (the caller keeps pos < ctx - 1) and is zero from the pool's init
+            fill[
+                r, 0
+            ] = (
+                rm.zero
+            )  # static: row ctx - 1 of user 0, never written (the caller keeps pos < ctx - 1) and zero from the pool's init; paged: the zero page
         ring_slot = torch.zeros(TILE, dtype=torch.int64)
         ring_slot[r0 : r0 + u] = pos % s.ratio
         rowmask = torch.zeros(TILE)
@@ -264,14 +281,13 @@ class StepInputs:
         # main's main_tail kernels (fused path): lane r = tile row r. kv_block_start[r] = absolute cache row of lane r's 32-row slab (main_tail is
         # called with lane_rows=0, so the kernel's lane*lane_rows term vanishes and this vector carries the whole address); the dead lanes (rows
         # outside row0..row0+U-1) write their garbage slab into the last 32 rows of user 0's region, which no index ever reaches (ctx >= pos + 33).
-        starts = torch.full((TILE,), s.ctx - TILE, dtype=torch.int64)
-        for lane in range(u):
-            starts[r0 + lane] = lane * s.ctx + (pos & ~31)
+        starts = torch.full((TILE,), rm.slab_park, dtype=torch.int64)
         rows_abs = torch.zeros(
             TILE, dtype=torch.int64
-        )  # kv_mode "row": the lane's own cache row (user u: u * ctx + pos)
-        for lane in range(u):
-            rows_abs[r0 + lane] = lane * s.ctx + pos
+        )  # kv_mode "row": the lane's own cache row (user u: u * ctx + pos; dead pool lanes: their park row)
+        pool, is_live = np.arange(u), np.arange(u) < live
+        starts[r0 : r0 + u] = torch.from_numpy(rm.write_rows(pool, pos & ~31, is_live))
+        rows_abs[r0 : r0 + u] = torch.from_numpy(rm.write_rows(pool, pos, is_live))
         hit_lanes = torch.zeros(1, TILE, TILE, 1)
         hit_lanes[0, :, pos % TILE, 0] = 1
         return {
@@ -311,6 +327,7 @@ class StepInputs:
         as they are. ``broken_index_state`` (mutation sanity only): ``it_pos`` = q, for a chain that DOES run the row programs (writes real index state at q).
         """
         s, r0, rpu = self.s, self.row0, self.rpu
+        rm = s.rm
         lane_pos = [int(p) for p in lane_pos]
         if d < 1 or d * rpu > SCRATCH_ROWS:
             raise ValueError(
@@ -331,15 +348,15 @@ class StepInputs:
         P = h["it_pos"][0].reshape(TILE).to(torch.int64).clone()
         rows_abs = h["mt_row"][0].reshape(TILE).to(torch.int64).clone()
         for r in list(range(r0)) + list(range(r0 + nlive, TILE)):  # dead rows: as host_lanes (the one all-zero KV row)
-            fill[r, 0] = s.ctx - 1
+            fill[r, 0] = rm.zero
         for k in range(nlive):
             r, user, j, p = r0 + k, k // rpu, k % rpu, lane_pos[k]
             cb = (p + 1) // s.ratio  # TRUE complete blocks (written by pass 1 / earlier rounds)
             done_tok = s.ratio * min(cb, s.topk)
             tail_start = s.ratio * cb
-            tail = [user * s.ctx + t for t in range(tail_start, p + 1)]  # true tokens of the incomplete block (<= p)
+            tail = rm.rows(user, np.arange(tail_start, p + 1)).tolist()  # true tokens of the incomplete block (<= p)
             tail += [
-                user * s.ctx + scratch_row(s, rpu, dd, j) for dd in range(1, d + 1)
+                int(rm.scratch(user, scratch_row(s, rpu, dd, j))) for dd in range(1, d + 1)
             ]  # this row's scratch entries, own last
             if done_tok + len(tail) > s.sel_width:
                 raise ValueError(f"draft selection needs {done_tok + len(tail)} columns > {s.sel_width}")
@@ -348,7 +365,7 @@ class StepInputs:
             fill[r, done_tok : done_tok + len(tail)] = torch.tensor(tail)
             neg[0, 0, r, cb:] = NEG
             P[r] = p + d if broken_index_state else p
-            rows_abs[r] = user * s.ctx + scratch_row(s, rpu, d, j)
+            rows_abs[r] = int(rm.scratch(user, scratch_row(s, rpu, d, j)))
         u32 = ttnn.uint32
         h["keep_bits"] = (_u32(keep.reshape(1, 1, TILE, -1)), u32, ttnn.ROW_MAJOR_LAYOUT)
         h["fill"] = (_u32(fill.reshape(1, 1, TILE, -1)), u32, ttnn.ROW_MAJOR_LAYOUT)
@@ -369,6 +386,7 @@ class StepInputs:
         block start ``(P & ~3) - S`` (``vision.py``); every other table stays on P (KV rows, masks, block index, ring slots are structural).
         """
         s, r0, rpu = self.s, self.row0, self.rpu
+        rm = s.rm
         nl, nlive = s.users * rpu, self.live * rpu
         lane_pos = [int(p) for p in lane_pos]
         if len(lane_pos) != nlive:
@@ -393,19 +411,23 @@ class StepInputs:
             valid = done_tok + (length - tail_start)
             keep[r, :done_tok] = SENT
             fill[r, :done_tok] = 0
-            fill[r, done_tok:valid] = torch.arange(length - tail_start) + tail_start + user * s.ctx
+            fill[r, done_tok:valid] = torch.from_numpy(rm.rows(user, tail_start + np.arange(length - tail_start)))
             neg[0, 0, r, cb:] = NEG
         dead = list(range(r0)) + list(range(r0 + nlive, TILE))
         neg[0, 0, dead, :] = NEG  # dead rows: everything masked (their selection is the zero row)
         for r in dead:
-            fill[r, 0] = s.ctx - 1  # the one all-zero KV row (see ``host``)
+            fill[r, 0] = rm.zero  # the one all-zero KV row (see ``host``)
         rows_abs = torch.zeros(TILE, dtype=torch.int64)
         ring_slot = torch.zeros(TILE, dtype=torch.int64)
-        starts = torch.full((TILE,), s.ctx - TILE, dtype=torch.int64)
-        for k in range(nl):  # pool lanes: dead pool lanes (P = 0) write their own private pool slots
-            rows_abs[r0 + k] = (k // rpu) * s.ctx + P[r0 + k]
-            ring_slot[r0 + k] = P[r0 + k] % s.ratio
-            starts[r0 + k] = (k // rpu) * s.ctx + (P[r0 + k] & ~31)
+        starts = torch.full((TILE,), rm.slab_park, dtype=torch.int64)
+        pool, is_live = (
+            np.arange(nl) // rpu,
+            np.arange(nl) < nlive,
+        )  # pool lanes: dead pool lanes (P = 0) write their park row
+        Pp = P[r0 : r0 + nl].numpy()
+        rows_abs[r0 : r0 + nl] = torch.from_numpy(rm.write_rows(pool, Pp, is_live))
+        starts[r0 : r0 + nl] = torch.from_numpy(rm.write_rows(pool, Pp & ~31, is_live))
+        ring_slot[r0 : r0 + nl] = P[r0 : r0 + nl] % s.ratio
         rowmask = torch.zeros(TILE)
         rowmask[r0 : r0 + nlive] = 1
         p0 = int(P[r0])
@@ -647,16 +669,21 @@ class QsaChipStock:
         self.hidden = ttnn.from_torch(torch.zeros(1, 1, TILE, s.hidden).bfloat16(), **tile_bf)
         self.inp: dict = {}
         # ---- state
-        kv0 = torch.zeros(1, s.users, s.ctx, self.kv_cols).bfloat16()
+        if s.rm.paged and kv_mode != "row":
+            raise ValueError("paged KV needs kv_mode 'row' (the 32-row slab writer addresses a static slab)")
+        kv_shape = (
+            (1, 1, s.rm.pool.n_pages * PAGE, self.kv_cols) if s.rm.paged else (1, s.users, s.ctx, self.kv_cols)
+        )  # paged: one flat pool of the pair
+        kv0 = torch.zeros(kv_shape).bfloat16()
         if self.ks:
             kv0[
                 ..., s.head_dim : ksp.K_COL
             ] = 1.0  # the constant-1 value columns (the writers never touch them... kv_row_writer_ks rewrites the same 1.0)
-            kv0[
-                0, 0, s.ctx - 1, s.head_dim : ksp.K_COL
+            kv0.view(-1, self.kv_cols)[
+                s.rm.zero, s.head_dim : ksp.K_COL
             ] = 0.0  # F-1: the dummy-key row (all-zero, ones too) of the empty virtual rows
         self.kv = ttnn.from_torch(kv0, dtype=ttnn.bfloat16, layout=rm, device=dev, memory_config=DRAM)
-        self.kv_flat = ttnn.experimental.view(self.kv, (1, 1, s.users * s.ctx, self.kv_cols))
+        self.kv_flat = ttnn.experimental.view(self.kv, (1, 1, kv_shape[1] * kv_shape[2], self.kv_cols))
         if self.ks:
             self._init_ksplit(dev, w_scale=s.head_dim**-0.5)
         self.idx = ttnn.from_torch(torch.zeros(s.users, 1, s.block_rows, s.idx_dim).bfloat16(), **tile_bf)
@@ -670,7 +697,7 @@ class QsaChipStock:
         """Constant device tensors of the K-split chain: per-row offsets, the sink, the post_attention merge constants."""
         s, ks, u32, rm = self.s, self.ks, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT
         user_of = [lane // self.rpu for lane in range(ks.lanes)]
-        offs = ksp.split_offsets(s.ctx, user_of, ks)
+        offs = ksp.split_offsets(s.ctx, user_of, ks, rm=s.rm)
         self.ks_offsets = ttnn.from_torch(
             _u32(offs.reshape(1, 1, ks.rows, -1)), dtype=u32, layout=rm, device=dev, memory_config=DRAM
         )
@@ -700,7 +727,7 @@ class QsaChipStock:
             return host
         out = dict(host)
         keep, fill = (host[n][0].reshape(TILE, -1).to(torch.int64) for n in ("keep_bits", "fill"))
-        kv, fv = ksp.split_tables(keep, fill, self.row0, self.ks, self.s.ctx)
+        kv, fv = ksp.split_tables(keep, fill, self.row0, self.ks, self.s.ctx, zero=self.s.rm.zero)
         for name, t in (("keep_bits", kv), ("fill", fv)):
             out[name] = (_u32(t.reshape(1, 1, self.ks.rows, -1)), host[name][1], host[name][2])
         return out
@@ -728,15 +755,22 @@ class QsaChipStock:
         hist = keys.shape[2]
         if hist > s.ctx - 1:  # audit 2 F2-2: rows [0, hist) must stay below the all-zero dummy row ctx - 1 of user 0
             raise ValueError(f"history {hist} > ctx - 1 = {s.ctx - 1}: it would overwrite the all-zero dummy row")
-        kv = torch.zeros(1, s.users, s.ctx, self.kv_cols, dtype=torch.bfloat16)
+        paged = s.rm.paged
+        kv = torch.zeros(
+            (1, 1, s.rm.pool.n_pages * PAGE, self.kv_cols) if paged else (1, s.users, s.ctx, self.kv_cols),
+            dtype=torch.bfloat16,
+        )
         if self.ks:
             kv[..., s.head_dim : ksp.K_COL] = 1.0
-            kv[
-                0, 0, s.ctx - 1, s.head_dim : ksp.K_COL
+            kv.view(-1, self.kv_cols)[
+                s.rm.zero, s.head_dim : ksp.K_COL
             ] = 0.0  # F-1: the dummy-key row stays all-zero (the model's reset zeroes the ones too)
-            kv[0, :, :hist] = ksp.kv_rows(values[:, 0], keys[:, 0])
+        rows = ksp.kv_rows(values[:, 0], keys[:, 0]) if self.ks else torch.cat([values[:, 0], keys[:, 0]], dim=-1)
+        if paged:  # user u's history goes to its pages (the pair's table must map ``hist`` rows of every user)
+            for u in range(s.users):
+                kv[0, 0, torch.from_numpy(s.rm.rows(u, np.arange(hist)))] = rows[u]
         else:
-            kv[0, :, :hist] = torch.cat([values[:, 0], keys[:, 0]], dim=-1)
+            kv[0, :, :hist] = rows
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(kv, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT), self.kv)
         idx = torch.zeros(s.users, 1, s.block_rows, s.idx_dim, dtype=torch.bfloat16)
         idx[:, 0, : raw_blocks.shape[1]] = raw_blocks
@@ -747,12 +781,11 @@ class QsaChipStock:
         Outside a trace; call it at the start and the end of a run (a stray writer corrupts every later step silently until ``reset()``).
         """
         s = self.s
-        row = ttnn.to_torch(ttnn.slice(self.kv, (0, 0, s.ctx - 1, 0), (1, 1, s.ctx, self.kv_cols)))
+        z = s.rm.zero if s.rm.paged else s.ctx - 1  # the zero row of the flat pool (paged) / row ctx - 1 of user 0
+        row = ttnn.to_torch(ttnn.slice(self.kv, (0, 0, z, 0), (1, 1, z + 1, self.kv_cols)))
         bad = float(row.float().abs().max())
         if bad != 0.0:
-            raise AssertionError(
-                f"dummy row (user 0, row {s.ctx - 1}) is not all zero{' ' + where if where else ''}: absmax {bad}"
-            )
+            raise AssertionError(f"dummy row (row {z}) is not all zero{' ' + where if where else ''}: absmax {bad}")
 
     def ks_tripwire(self):
         """K-split merge tripwire (audit 2 F2-1; outside a trace, after ``run()`` with ``"att"`` in ``tap``): reads the sparse_sdpa output back once and raises when the
@@ -772,6 +805,14 @@ class QsaChipStock:
         False  # mutation sanity ONLY: the draft pass runs the normal row programs (writes real index state)
     )
     tap: tuple = ()  # names whose value is copied to host (self.dbg) before they are freed (PCC debugging; never in a trace)
+
+    paged = None  # ``paged_kv.BlockMapTable`` (paged KV: the top-k ids are logical blocks, remapped to physical ones before the selection); None = static slab
+
+    def _remap_ids(self):
+        if self.paged is not None:
+            old = self.t["ids"]
+            self.t["ids"] = self.paged.remap(old)
+            ttnn.deallocate(old)
 
     def _free(self, *names):
         for n in names:
@@ -906,6 +947,7 @@ class QsaChipStock:
             self._free("sel")
 
         def select_row():
+            self._remap_ids()
             ids = T["ids"]
             starts = ttnn.bitwise_left_shift(ids, 2, memory_config=DRAM)
             rep = ttnn.repeat_interleave(starts, repeats=s.ratio, dim=3, memory_config=DRAM)
@@ -1134,6 +1176,7 @@ class QsaChipStock:
                 self._free("scores")
 
             def f_select_row():
+                self._remap_ids()
                 if self.ks:
                     T["sparse"] = qsa_q4.selection_row_ks(
                         T["ids"], self.ks_offsets, I["keep_bits"], I["fill"], row0=self.row0, ks=self.ks

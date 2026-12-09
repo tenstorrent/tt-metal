@@ -1160,6 +1160,10 @@ class MtpV2Model(Qwen4Model):
         owner = self._va_owner
         chain, rpu = owner.mix.chain, owner.mix.rpu
         s = chain.s
+        if s.rm.paged:  # tables.cpp builds fill / mt_row on device as user * ctx + pos: no page-table path yet
+            raise ValueError(
+                f"{va_mod.ENV}=2 builds the QSA lane tables on device with static user * ctx rows; paged KV needs {va_mod.ENV} 0 or 1"
+            )
         self.va_p2 = va_mod.TablesP2(
             self.mesh, B=self.B, h=self.h, rpu=rpu, pool_lanes=s.users * rpu, ratio=s.ratio, topk=s.topk, ctx=s.ctx, pos_dev=self.va_p1.pos_dev,
             cfg=self.va_cfg, masks=self._va_masks(), inp=chain.inp, rope=self.va_rope, ks=chain.ks,

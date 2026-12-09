@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import time
 
+import numpy as np
 import torch
 
 import ttnn
@@ -303,6 +304,8 @@ class QsaPrefill:
             )
         )
         self.ckc_idx = chain.ckc_idx
+        self.rowmaps = None  # None | [``kv_rows.PagedRows`` per DP pair] of a paged pool
+        self.rm = None  # ``kv_rows.PagedRows`` of the OWNER pair for this request (``Sp4Ops.mixer`` sets it around ``forward``): the pool is paged (flat [1,1,rows,kv_cols]); None = the static slab [1,U,ctx,kv_cols]
         self.write_mask = None  # None (default: every device writes) | {row width: (own, keep)} per-device 0/1 [1,1,1,width] TILE rows: pool writes of devices with own = 0 are no-ops
         self.op_times = None  # dict -> block_mask per-op us (bench only)
         self.tap: tuple = ()  # names copied to host (self.dbg) before they are freed: "smask" (sparse additive mask)
@@ -436,6 +439,60 @@ class QsaPrefill:
     def kv_rows(self, p0: int, t: int) -> int:
         """History rows read back for the chunk's attention: through the last chunk row, rounded to the SDPA chunk (capped at the pool slot)."""
         return min(_ceil(p0 + t, self.sdpa_chunk), self.s.ctx)
+
+    def _write_kv(self, r, ch, user, p0, t, wd):
+        """Write the ``t`` RM rows ``r`` [1,1,t,wd] of positions p0.. to the pool; returns the tensor the caller frees (the static blend replaces ``r``).
+        Static slab: one ``slice_write`` at (user, p0).  Paged (``self.rm``): one ``slice_write`` per 128-row page piece at the physical row (``kv_rows.PagedRows.segments``; chunks start on page boundaries, only the
+        last piece of a prompt is partial); the owner-flag blend, when set, runs per piece on the pool rows the piece goes to (a non-owner pair's chips read back the rows they hold and write them again).
+        """
+        tile, rm, mc = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, DRAM
+        if self.rm is None:
+            if self.write_mask is not None:
+                old = ttnn.slice(ch.kv, (0, user, p0, 0), (1, user + 1, p0 + t, wd), memory_config=mc)
+                new_t = blend_rows(
+                    ttnn.to_layout(r, tile, memory_config=mc),
+                    ttnn.to_layout(old, tile, memory_config=mc),
+                    self.write_mask[wd],
+                )
+                ttnn.deallocate(old)
+                ttnn.deallocate(r)
+                r = ttnn.to_layout(new_t, rm, memory_config=mc)
+                ttnn.deallocate(new_t)
+            ttnn.experimental.slice_write(r, ch.kv, [0, user, p0, 0], [1, user + 1, p0 + t, wd], [1, 1, 1, 1])
+            return r
+        for j, n, row in self.rm.segments(user, p0, t):
+            piece = r if n == t else ttnn.slice(r, (0, 0, j, 0), (1, 1, j + n, wd), memory_config=mc)
+            if self.write_mask is not None:
+                old = ttnn.slice(ch.kv, (0, 0, row, 0), (1, 1, row + n, wd), memory_config=mc)
+                new_t = blend_rows(
+                    ttnn.to_layout(piece, tile, memory_config=mc),
+                    ttnn.to_layout(old, tile, memory_config=mc),
+                    self.write_mask[wd],
+                )
+                ttnn.deallocate(old)
+                if piece is not r:
+                    ttnn.deallocate(piece)
+                piece = ttnn.to_layout(new_t, rm, memory_config=mc)
+                ttnn.deallocate(new_t)
+            ttnn.experimental.slice_write(piece, ch.kv, [0, 0, row, 0], [1, 1, row + n, wd], [1, 1, 1, 1])
+            if piece is not r:
+                ttnn.deallocate(piece)
+        return r
+
+    def _read_history(self, ch, user, lk):
+        """The first ``lk`` pool rows of the lane as [1,1,lk,kv_cols] RM: a slice of the slab, or (paged) a row gather of the flat pool (``ttnn.embedding``: ids = ``PagedRows.read_rows``, bf16 weights = the pool)."""
+        if self.rm is None:
+            return ttnn.slice(ch.kv, (0, user, 0, 0), (1, user + 1, lk, self.kv_cols), memory_config=DRAM)
+        ids = ttnn.from_torch(
+            torch.from_numpy(self.rm.read_rows(user, np.arange(lk)).astype(np.int64)).reshape(1, lk),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.dev,
+            memory_config=DRAM,
+        )
+        kv = ttnn.embedding(ids, ch.kv, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)
+        ttnn.deallocate(ids)
+        return ttnn.reshape(kv, (1, 1, lk, self.kv_cols))
 
     def free_prepared(self, vision_only: bool = False):
         """Free the lazily created per-(p0, t) tables and the per-key expander matrices (both are persistent device tensors created at the first use of a new chunk shape).
@@ -606,18 +663,7 @@ class QsaPrefill:
             r = ttnn.to_layout(packed, rm, memory_config=DRAM)
             if tp != t:
                 r = ttnn.slice(r, (0, 0, 0, 0), (1, 1, t, wd), memory_config=DRAM)
-            if self.write_mask is not None:
-                old = ttnn.slice(ch.kv, (0, user, p0, 0), (1, user + 1, p0 + t, wd), memory_config=DRAM)
-                new_t = blend_rows(
-                    ttnn.to_layout(r, tile, memory_config=DRAM),
-                    ttnn.to_layout(old, tile, memory_config=DRAM),
-                    self.write_mask[wd],
-                )
-                ttnn.deallocate(old)
-                ttnn.deallocate(r)
-                r = ttnn.to_layout(new_t, rm, memory_config=DRAM)
-                ttnn.deallocate(new_t)
-            ttnn.experimental.slice_write(r, ch.kv, [0, user, p0, 0], [1, user + 1, p0 + t, wd], [1, 1, 1, 1])
+            r = self._write_kv(r, ch, user, p0, t, wd)
             ttnn.deallocate(packed)
             ttnn.deallocate(r)
 
@@ -643,7 +689,7 @@ class QsaPrefill:
                 )
             else:
                 lk = pr["lk"]
-                kv = ttnn.slice(ch.kv, (0, user, 0, 0), (1, user + 1, lk, self.kv_cols), memory_config=DRAM)
+                kv = self._read_history(ch, user, lk)
                 kv = ttnn.to_layout(kv, tile, memory_config=DRAM)
                 v = ttnn.slice(kv, (0, 0, 0, 0), (1, 1, lk, hd), memory_config=DRAM)
                 k = ttnn.slice(kv, (0, 0, 0, self.kv_cols - hd), (1, 1, lk, self.kv_cols), memory_config=DRAM)

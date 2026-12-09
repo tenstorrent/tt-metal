@@ -374,6 +374,8 @@ class LayerPF:
             mask_rows is not None
         ):  # the pool of the lane lives on ONE pair: the other pair's chips must leave slot lane % 16 of their pool alone
             qp.write_mask = mask_rows
+        if qp.rowmaps is not None:  # paged pool: this request's rows go through the OWNER pair's page table
+            qp.rm = qp.rowmaps[ctx.binding.dp_pair]
         try:
             kw = (
                 {} if getattr(ctx, "vision", None) is None else {"vision": ctx.vision}
@@ -381,6 +383,7 @@ class LayerPF:
             out = qp.forward(x, ctx.binding.qslot, ctx.pos0, t, **kw)  # [1,1,tp,2048], the chip's head half
         finally:
             qp.write_mask = None
+            qp.rm = None
         if tp > n_pad:
             out = ttnn.slice(out, (0, 0, 0, 0), (1, 1, n_pad, HID), memory_config=DRAM)
         elif tp < n_pad:

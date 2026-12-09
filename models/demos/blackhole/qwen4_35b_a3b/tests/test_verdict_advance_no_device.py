@@ -26,6 +26,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import verdict_advance as va
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.gdn_commit import GdnCommit
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.kv_rows import StaticRows
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import RoundOut
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import ChipMismatch, MtpV2Model, PleLaneRing
 
@@ -695,7 +696,7 @@ def test_p2_constants_follow_the_host_builders():
 def _chain(**kw):
     base = dict(
         fused=True, idx_tail=True, idx_fast=True, kv_mode="row", seg_mask=True, mask_out=False, ks=None,
-        s=SimpleNamespace(users=4, ratio=4, topk=512, ctx=8320, sel_width=2112), inp={},
+        s=SimpleNamespace(users=4, ratio=4, topk=512, ctx=8320, sel_width=2112, rm=StaticRows(8320)), inp={},
     )  # fmt: skip
     return SimpleNamespace(**{**base, **kw})
 
@@ -759,6 +760,18 @@ def test_p2_setup_refusals(what, tweak, monkeypatch):
     m.v2 = SimpleNamespace(mutate_ring=False, pd="pd")
     tweak(m, layer, chain)
     assert any(what in w for w in m._va_p2_setup()), what
+
+
+def test_prepare_p2_refuses_a_paged_pool(monkeypatch, expect_error):
+    """``tables.cpp`` builds ``fill`` / ``mt_row`` as ``user * ctx + pos`` on device: with a paged row map the level-2 setup must raise, not run with static rows."""
+    monkeypatch.setattr(va, "TablesP2", lambda *a, **k: pytest.fail("built"))
+    m, layer, chain = _p2_model(8, mesh="mesh")
+    chain.s.rm = SimpleNamespace(paged=True)
+    chain.inp = {n: object() for n in va.P2_NAMES}
+    m._va_owner, m.va_rope, m.va_cfg = layer, ("c", "s"), "cfg"
+    m.va_p1 = SimpleNamespace(pos_dev="pos_dev")
+    with expect_error(ValueError, "paged KV needs QWEN4_VERDICT_ADVANCE 0 or 1"):
+        m._va_prepare_p2()
 
 
 def test_prepare_p2_builds_once_from_the_owner_chain(monkeypatch):

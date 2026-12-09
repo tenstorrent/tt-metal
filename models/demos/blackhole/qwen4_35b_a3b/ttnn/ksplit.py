@@ -164,14 +164,16 @@ def gain_event(off_us: list, on_us: list, programs_removed: int, est_us: float |
 # selection tables
 # --------------------------------------------------------------------------------------------------------------------------------------------
 def split_tables(
-    keep: torch.Tensor, fill: torch.Tensor, row0: int, ks: KSplit, ctx: int
+    keep: torch.Tensor, fill: torch.Tensor, row0: int, ks: KSplit, ctx: int, zero: int | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The K=1 selection tables ``keep`` / ``fill`` [TILE, BODY + TAIL] (row ``row0 + l`` = lane l) -> [rows, cols] tables of the virtual rows.
 
     F-1 (audit): a virtual row whose split holds no valid token (every entry SENT: positions below (s / K) * 2048) would give ``sparse_sdpa`` an all-sentinel row;
     the op forces one valid key (sparse_sdpa_reader.cpp) and gathers pool page 0xFFFFFFFF (garbage, state dependent). Every such EMPTY row gets ONE dummy key
     ``fill[v, 0] = ctx - 1``, the all-zero pool row (V = K = 0 and ones = 0, see ``QsaChipStock`` pool init): N and D contribute exactly 0 to the merge.
+    ``zero`` = that row when it is not ``ctx - 1`` (paged KV: ``kv_rows.PagedRows.zero``).
     """
+    zero = ctx - 1 if zero is None else zero
     if keep.shape[-1] != BODY + TAIL or fill.shape != keep.shape:
         raise ValueError(f"tables must be [*, {BODY + TAIL}], got {tuple(keep.shape)} / {tuple(fill.shape)}")
     bc, k = ks.body_cols, ks.k
@@ -187,25 +189,26 @@ def split_tables(
                 fv[v, bc:] = fill[row0 + lane, BODY:]
     empty = (fv == SENT).all(dim=1)
     kv[empty, 0] = 0
-    fv[empty, 0] = ctx - 1
+    fv[empty, 0] = zero
     return kv, fv
 
 
-def strip_dummy(sel: torch.Tensor, ctx: int) -> torch.Tensor:
-    """``sel`` [R, cols] token rows -> the same with the F-1 dummy key (the only valid entry of a row, column 0 = ctx - 1) turned back into SENT."""
+def strip_dummy(sel: torch.Tensor, ctx: int, zero: int | None = None) -> torch.Tensor:
+    """``sel`` [R, cols] token rows -> the same with the F-1 dummy key (the only valid entry of a row, column 0 = ctx - 1 or ``zero``) turned back into SENT."""
     out = sel.clone()
-    only = ((sel != SENT).sum(dim=1) == 1) & (sel[:, 0] == ctx - 1)
+    only = ((sel != SENT).sum(dim=1) == 1) & (sel[:, 0] == (ctx - 1 if zero is None else zero))
     out[only, 0] = SENT
     return out
 
 
-def split_offsets(ctx: int, user_of: list[int], ks: KSplit) -> torch.Tensor:
-    """[rows, body_cols] int64 token offsets: virtual row of lane l = KV region start of its user + (column % 4)."""
+def split_offsets(ctx: int, user_of: list[int], ks: KSplit, rm=None) -> torch.Tensor:
+    """[rows, body_cols] int64 token offsets: virtual row of lane l = KV region start of its user + (column % 4); ``rm`` (``kv_rows``): the base is ``rm.block_base(user)`` (paged: 0)."""
     if len(user_of) != ks.lanes:
         raise ValueError(f"one user per lane: {len(user_of)} vs {ks.lanes}")
     offs = torch.zeros(ks.rows, ks.body_cols, dtype=torch.int64)
     for lane, user in enumerate(user_of):
-        offs[lane * ks.k : (lane + 1) * ks.k] = user * ctx + torch.arange(4).repeat(ks.body_cols // 4)
+        base = user * ctx if rm is None else int(rm.block_base(user))
+        offs[lane * ks.k : (lane + 1) * ks.k] = base + torch.arange(4).repeat(ks.body_cols // 4)
     return offs
 
 

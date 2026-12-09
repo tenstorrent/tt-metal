@@ -44,7 +44,9 @@ def fake_io(captured=lambda: False):
 def fake_layer(io, chips=(0, 1, 2, 3)):
     L = object.__new__(sp4_dev.LayerPF)
     L.kind, L.chips, L.io_getter = "qsa", tuple(chips), lambda: io
-    L.qp = SimpleNamespace(chain=SimpleNamespace(kv_cols=512), s=SimpleNamespace(idx_dim=128), write_mask=None)
+    L.qp = SimpleNamespace(
+        chain=SimpleNamespace(kv_cols=512), s=SimpleNamespace(idx_dim=128), write_mask=None, rowmaps=None, rm=None
+    )
     return L
 
 

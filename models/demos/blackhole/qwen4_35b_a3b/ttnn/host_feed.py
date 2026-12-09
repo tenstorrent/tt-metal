@@ -85,6 +85,7 @@ class LaneTables:
         self.r0, self.rpu = si.row0, si.rpu
         self.nl, self.nlive = s.users * si.rpu, si.live * si.rpu
         self.ratio, self.topk, self.ctx, self.width = s.ratio, s.topk, s.ctx, s.sel_width
+        self.rm = s.rm  # KV row addressing (``kv_rows``): static slab or paged
         self.cos16, self.sin16 = si.cos.bfloat16(), si.sin.bfloat16()
         self.rows = np.arange(self.r0, self.r0 + self.nlive)
         self.user = np.arange(self.nlive) // self.rpu  # the user of every live lane
@@ -99,7 +100,7 @@ class LaneTables:
                 np.uint32
             )  # row topk + 1 = dead row (= row 0)
             dead = np.full((1, self.width), SENT)
-            dead[0, 0] = self.ctx - 1  # the one all-zero KV row
+            dead[0, 0] = self.rm.zero  # the one all-zero KV row
             self.fill_t = np.vstack([np.where(below, 0, SENT), dead]).astype(np.uint32)
 
     def __call__(self, lane_pos, rope_shift=None) -> dict:
@@ -168,11 +169,13 @@ class LaneTables:
                     ratio - 1
                 ):  # the tokens of the incomplete block: fill[r, done + j] = KV row of (user, tail_start + j)
                     m = tail > j
-                    fill[self.rows[m], done[m] + j] = tail_start[m] + j + self.user[m] * ctx
+                    fill[self.rows[m], done[m] + j] = self.rm.rows(self.user[m], tail_start[m] + j)
                 out["fill"] = (torch.from_numpy(fill).reshape(1, 1, TILE, -1), u32, ttnn.ROW_MAJOR_LAYOUT)
         if "mt_row" in names:
             rows_abs = np.zeros(TILE, dtype=np.int64)
-            rows_abs[r0 : r0 + self.nl] = self.pool_user * ctx + P[r0 : r0 + self.nl]
+            rows_abs[r0 : r0 + self.nl] = self.rm.write_rows(
+                self.pool_user, P[r0 : r0 + self.nl], np.arange(self.nl) < nlive
+            )
             out["mt_row"] = (
                 torch.from_numpy(rows_abs.astype(np.uint32)).reshape(1, 1, 1, TILE),
                 u32,
@@ -210,8 +213,8 @@ class LaneTables:
             body = g < ksp.BODY
             v = lane[m] * k + np.where(body, g // bc, k - 1)
             c = np.where(body, g % bc, bc + g - ksp.BODY)
-            fill_v[v, c] = tail_start[m] + j + self.user[m] * ctx
+            fill_v[v, c] = self.rm.rows(self.user[m], tail_start[m] + j)
         empty = (fill_v == SENT).all(axis=1)
         keep_v[empty, 0] = 0
-        fill_v[empty, 0] = ctx - 1
+        fill_v[empty, 0] = self.rm.zero
         return keep_v, fill_v

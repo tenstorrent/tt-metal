@@ -15,7 +15,18 @@ import numpy as np
 
 PAGE = 128
 BLOCKS = PAGE // 4  # compressed blocks (ratio 4) per page
-SCRATCH = 0
+SCRATCH = 0  # park page: every idle / parked lane and padded row writes here (rows are never read as KV)
+ZERO = 1  # the all-zero dead-lane key row lives here; nothing ever writes it (the scratch page is written by parked lanes, so it cannot hold it)
+
+
+def draft_page(lane: int) -> int:
+    """MTP draft scratch page of a pair-local lane (``kv_rows.PagedRows``): the draft passes' own KV entries, distinct per lane so two lanes never share a scratch row."""
+    return 2 + lane
+
+
+def reserved_pages(lanes: int) -> int:
+    """Pages [0, 2 + lanes) of a paged-decode pair: scratch, zero, one draft page per lane; data pages start after them."""
+    return 2 + lanes
 
 
 class PoolFull(ValueError):
@@ -27,11 +38,17 @@ def pages_needed(n_tokens: int) -> int:
 
 
 class PairPool:
-    def __init__(self, n_pages: int, lanes: int, max_pages: int):
-        if n_pages < 2:
-            raise ValueError("a pool needs the scratch page and at least one data page")
-        self.n_pages, self.lanes, self.max_pages = int(n_pages), int(lanes), int(max_pages)
-        self.free = list(range(self.n_pages - 1, 0, -1))  # pop() gives 1, 2, ...; page 0 is never handed out
+    def __init__(self, n_pages: int, lanes: int, max_pages: int, reserved: int = 1):
+        """``reserved`` = pages [0, reserved) are never handed out: 1 = the scratch page only (the bookkeeping gates), ``reserved_pages(lanes)`` = what ``kv_rows.PagedRows`` needs."""
+        if reserved < 1 or n_pages < reserved + 1:
+            raise ValueError(f"a pool needs the {reserved} reserved pages and at least one data page, got {n_pages}")
+        self.n_pages, self.lanes, self.max_pages, self.reserved = (
+            int(n_pages),
+            int(lanes),
+            int(max_pages),
+            int(reserved),
+        )
+        self.free = list(range(self.n_pages - 1, self.reserved - 1, -1))  # pop() gives the first data page first
         self.table = np.full((self.lanes, self.max_pages), SCRATCH, dtype=np.int32)
         self.mapped = [0] * self.lanes  # logical pages [0, mapped) of the lane hold real pages
         self.dirty = True
@@ -77,13 +94,20 @@ class PairPool:
         phys = self.table[lane][np.minimum(pg, self.max_pages - 1)].astype(np.int64) * PAGE + pos % PAGE
         return np.where(pg < self.max_pages, phys, SCRATCH * PAGE + pos % PAGE)
 
-    def block_map(self, lane: int) -> np.ndarray:
-        """int32 [max_pages * 32]: physical compressed block of every logical block (the weight of the per-layer ``ttnn.embedding`` that turns top-k logical ids into physical ids)."""
-        return (
+    def block_map(self, lane: int, width: int | None = None) -> np.ndarray:
+        """int32 [max_pages * 32] (padded with scratch-page blocks to ``width``): physical compressed block of every logical block = the row of the persistent table that the per-layer ``ttnn.gather``
+        turns top-k logical ids into physical ids with (ids of the never-written window tile past the table, masked by ``keep_bits``, read the scratch page).
+        """
+        bm = (
             (self.table[lane][:, None].astype(np.int64) * BLOCKS + np.arange(BLOCKS)[None, :])
             .reshape(-1)
             .astype(np.int32)
         )
+        if width is not None:
+            if width < len(bm):
+                raise ValueError(f"block map width {width} < {len(bm)} logical blocks")
+            bm = np.concatenate([bm, np.arange(width - len(bm), dtype=np.int32) % BLOCKS + SCRATCH * BLOCKS])
+        return bm
 
     def take_dirty(self) -> bool:
         d, self.dirty = self.dirty, False
@@ -93,10 +117,10 @@ class PairPool:
 class PagePools:
     """The two DP pairs of the mesh: lane l belongs to pair ``l // lanes_per_pair`` (``bconfig.pair_users``: B // 2), pool and table are per pair."""
 
-    def __init__(self, lanes: int, pages_per_pair: int, max_pages: int, pairs: int = 2):
+    def __init__(self, lanes: int, pages_per_pair: int, max_pages: int, pairs: int = 2, reserved: int = 1):
         self.lanes, self.pairs = int(lanes), int(pairs)
         self.lpp = self.lanes // self.pairs
-        self.pool = [PairPool(pages_per_pair, self.lpp, max_pages) for _ in range(self.pairs)]
+        self.pool = [PairPool(pages_per_pair, self.lpp, max_pages, reserved) for _ in range(self.pairs)]
 
     def pair_of(self, lane: int) -> int:
         return lane // self.lpp
@@ -110,8 +134,8 @@ class PagePools:
     def rows(self, lane: int, pos):
         return self.pool[self.pair_of(lane)].rows(lane % self.lpp, pos)
 
-    def block_map(self, lane: int) -> np.ndarray:
-        return self.pool[self.pair_of(lane)].block_map(lane % self.lpp)
+    def block_map(self, lane: int, width: int | None = None) -> np.ndarray:
+        return self.pool[self.pair_of(lane)].block_map(lane % self.lpp, width)
 
     def free_pages(self, pair: int) -> int:
         return self.pool[pair].free_pages
