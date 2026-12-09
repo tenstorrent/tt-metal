@@ -45,6 +45,7 @@ constexpr double Q_RD = 48, MC_RESP_SLOW = 1.0, C_ISS0_BLK = 106.0, C_LOOP0 = 20
 constexpr double MC_RX_S = 0.13, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0, MC_COL_A = 265.0, MC_COL_PKT = 270.0;
 constexpr double C_BLK_1 = 150.0, C_BLK_2 = 330.0, C_BLK_4 = 390.0, C_BLK_FB_1 = 60.0, C_BLK_FB_2 = 130.0;
 constexpr double C_BLK_FB_4 = 75.0, C_NOCW = 100.0, C_REM_SWITCH = 60.0;
+constexpr double C_POP = 20.5;  // CMO (_cost2d C_POP): one partials handshake on the unpack thread [M] exabox 267377 / 267397
 constexpr uint32_t IN0_PFCAP = 32, IN0_PFMIN = 48;
 constexpr double DRAM_CYC_PER_B = 0.022, NOC_CYC_PER_B = 0.011, MC_COL_RX = 18.0;
 constexpr double RTT_W_DRAM_CYC = 389.0, C_WPG = 48.0, WR_DOOR_CYC = 45.8;  // ISR-7 (_cost2d C)
@@ -141,14 +142,47 @@ double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::
     return mm_pair_cycles(sh, sw, fid, w_tb, kdepth);
 }
 
+// CMO (DESIGN.md 2.32, _cost2d PACK_SUB_D32 / PACK_SUB_D16): the pack thread's cycles per Dst section (one subblock) by
+// tiles: the empty section handoff plus the packer per tile, fp32 / bf16 partials [M] exabox 267377 (AMM_SKIP_MM)
+double pack_sub_cycles(int64_t tiles, bool dst16) {
+    static constexpr std::array<double, 4> D32{86.0, 111.0, 151.0, 192.0};
+    static constexpr std::array<double, 8> D16{86.0, 103.0, 126.0, 143.0, 163.0, 183.0, 207.5, 232.0};
+    if (dst16) {
+        return D16[size_t(std::max<int64_t>(1, std::min<int64_t>(8, tiles)) - 1)];
+    }
+    return D32[size_t(std::max<int64_t>(1, std::min<int64_t>(4, tiles)) - 1)];
+}
+
+// CMO: one subblock's steady-state period: the slower of the math (pair_cycles per pair) and the pack thread
+double sub_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth,
+                  bool dst16) {
+    return std::max(double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth),
+                    pack_sub_cycles(sh * sw, dst16));
+}
+
+double eff_pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
+                       int64_t kdepth, bool dst16) {
+    return sub_cycles(dtype, sh, sw, fid, w_tb, kdepth, dst16) / double(sh * sw * kdepth);
+}
+
+// CMO: without AMM_FASTBLK and with L1 accumulation, the unpack thread's partials pops (C_POP each) beyond the window
+// of the subblocks still in flight (2 periods math-bound, 4 pack-bound) delay the next block
+double handshake_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
+                        int64_t kdepth, int64_t nsub, bool dst16) {
+    const double M = double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth);
+    const double P = pack_sub_cycles(sh * sw, dst16);
+    const double T = std::max(M, P);
+    return std::max(0.0, double(nsub - 1) * C::C_POP - (P > M ? 4.0 : 2.0) * T);
+}
+
 double cfg_pair_cycles(const std::string& dtype, const Cfg& cfg, const std::string& fid, uint32_t w_tb, int64_t kdepth) {
-    const double cyc = pair_cycles(dtype, cfg.sh, cfg.sw, fid, w_tb, kdepth);
+    const double cyc = eff_pair_cycles(dtype, cfg.sh, cfg.sw, fid, w_tb, kdepth, cfg.dst16);  // CMO: the pack bound
     const int64_t r = cfg.rem;
     if (!r) {
         return cyc;
     }
     const int64_t pcm = cfg.pcm, pcn = cfg.pcn;
-    const double cyc_r = pair_cycles(dtype, cfg.sh, r, fid, w_tb, kdepth);
+    const double cyc_r = eff_pair_cycles(dtype, cfg.sh, r, fid, w_tb, kdepth, cfg.dst16);
     return (double(pcn - r) * cyc + double(r) * cyc_r) / double(pcn) +
            C::C_REM_SWITCH * double(pcm / cfg.sh) / double(pcm * pcn * kdepth);
 }
@@ -1691,7 +1725,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     const double in0_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1,
                                                              double(Mt * ibw) * atb / C::LINK_B_CLK)
                                                   : C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1) / fk;
-                    const double cyc = internal::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
+                    const double cyc = internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16);  // CMO
                     const double comp_us = (double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false)) / fk;
                     const double blk = std::max({in1_us, in0_us, comp_us});
                     const double act_us = double(Mt * pcn) * act_cyc / fk;

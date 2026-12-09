@@ -743,7 +743,8 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
     # the request's channel, u0 from the in0 sender's DRAM rate (at most one block per compute block)
     req1 = None
     if NOC1D and C.get("IN1_CH_SHARE"):
-        tb_ = (Mt * pcn * ibw * C2.pair_cycles(dtype, sh, sw, fid, w_tb, ibw) + C2.c_blk(sh * sw)) / fk
+        tb_ = (Mt * pcn * ibw * C2.eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, bool(cfg.get("dst16"))) +
+               blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg)) / fk
         req1 = C2.in1_req_us(f, min(r0, B0 / (tb_ * 1e3)) if din else 0.0, atb)
     rd1c, rd1ch, nreq1 = in1_block_us(cfg, pcn, n, Nt, ibw, w_tb, segs, f, act_b, req1)
     if "geo" in cfg and not cfg.get("w_interleaved"):  # L1: request head-of-line wait on the slowest reader's path
@@ -763,9 +764,11 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
     iss1 = (C.get("C_ISS1_BLK", 0.0) + nreq1 * C.get("C_ISS1_REQ", 0.0)) / fk
     w_in0 = in0_door_wait(cfg, Nt, pcn, w_tb, segs, f) / fk if din else 0.0
 
-    # ---- compute (mm2d_compute.cpp without AMM_FASTBLK)
-    cyc = C2.pair_cycles(dtype, sh, sw, fid, w_tb, ibw)
-    t_blk = (Mt * pcn * ibw * cyc + C2.c_blk(sh * sw) + C["C_NOCW"]) / fk
+    # ---- compute (mm2d_compute.cpp without AMM_FASTBLK; CMO, DESIGN.md 2.32: per subblock the slower of math and the
+    # pack thread, per block c_blk plus the partials handshake's exposed pops)
+    cyc = C2.eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, bool(cfg.get("dst16")))
+    cblk = blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg)
+    t_blk = (Mt * pcn * ibw * cyc + cblk + C["C_NOCW"]) / fk
     rl_cyc = C2.reload_cycles(Mt * pcn, bool(cfg.get("dst16"))) if nb >= 2 else 0.0
     reload = rl_cyc / fk
     nsub = (Mt // sh) * (pcn // sw)
@@ -896,10 +899,10 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
         # p01t06 d0 / d1, the op's own RISC-V wall clock over host time) M128 pcn 2 amm ibw 5 / 8 / 16 1.326 / 1.329 /
         # 1.335 GHz (d0), priced 1.242 / 1.260 / 1.283 with the old form; the per-block cycles (c_blk + C_NOCW, 22 % of
         # the busy cycles at ibw 5) counted at the FPU's power made the shallow blocks the most throttled
-        per_core = Mt * pcn * Kt * cyc + nb * (C2.c_blk(sh * sw) + C["C_NOCW"]) + rl_cyc
+        per_core = Mt * pcn * Kt * cyc + nb * (cblk + C["C_NOCW"]) + rl_cyc
         busy = n * per_core * C2.duty_k(dtype, fid, 16 * C2.PHASES[fid] * Mt * pcn * Kt / per_core, il=True)
     else:
-        busy = n * (Mt * pcn * Kt * cyc + nb * (C2.c_blk(sh * sw) + C["C_NOCW"]) + rl_cyc)
+        busy = n * (Mt * pcn * Kt * cyc + nb * (cblk + C["C_NOCW"]) + rl_cyc)
         busy *= C2.power_ratio(dtype, fid, sh, sw)
     A_b, W_b, O_b = Mt * Kt * atb, Kt * Nt * w_tb, Mt * Nt * 2048 * osc
     busy += C["DRAM_CYC_PER_B"] * (W_b + (A_b if din else 0) + (O_b if dout else 0))
@@ -1403,6 +1406,14 @@ def estimate(Mt, Kt, Nt, dtype, fid, cfg, io="dram", w_tb=None, segs=None, f_lo=
     return T, tm
 
 
+def blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg):
+    """CMO (DESIGN.md 2.32): the 1D compute's cycles per K block beyond its subblocks: c_blk (the drain and restart) and,
+    with L1 accumulation (nb > 2; 1D runs without AMM_FASTBLK), the partials handshake's pops beyond the drain window."""
+    hs = C2.handshake_cycles(dtype, sh, sw, fid, w_tb, ibw, (Mt // sh) * (pcn // sw), bool(cfg.get("dst16"))) if nb > 2 \
+        else 0.0
+    return C2.c_blk(sh * sw) + hs
+
+
 def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype, segs):
     """A valid lower bound on estimate() (at F_MAX, the highest clock): the compute chain; the in0 stream (with 2 slots
     every block pays first response + read + multicast in turn) + one block; the in1 stream + one block; the writer
@@ -1415,8 +1426,8 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype, segs):
     din, dout = C2._io(io)
     f = C["F_MAX"]
     fk = f * 1e3
-    cyc = C2.pair_cycles(dtype, sh, sw, fid, w_tb, ibw)
-    blk = (Mt * pcn * ibw * cyc + C2.c_blk(sh * sw) + C["C_NOCW"]) / fk
+    cyc = C2.eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, bool(cfg.get("dst16")))  # CMO (DESIGN.md 2.32)
+    blk = (Mt * pcn * ibw * cyc + blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg) + C["C_NOCW"]) / fk
     comp = nb * blk + (C2.reload_cycles(Mt * pcn, bool(cfg.get("dst16"))) / fk if nb >= 2 else 0.0)
     atb = cfg.get("atb", 2048)
     B0 = Mt * ibw * atb

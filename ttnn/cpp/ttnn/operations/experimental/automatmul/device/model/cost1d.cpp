@@ -1550,6 +1550,16 @@ IlOut simulate_il(int64_t Kt, int64_t Nt, int64_t w_tb, const Cfg& cfg, double f
     return o;
 }
 
+// CMO (DESIGN.md 2.32, _mode1d.blk_fixed_cycles): the 1D compute's cycles per K block beyond its subblocks: c_blk (the
+// drain and restart) and, with L1 accumulation (nb > 2; 1D runs without AMM_FASTBLK), the partials handshake's pops
+// beyond the drain window
+double blk_fixed_cycles(const std::string& dtype, int64_t Mt, int64_t pcn, int64_t sh, int64_t sw, const std::string& fid,
+                        int64_t w_tb, int64_t ibw, int64_t nb, bool dst16) {
+    const double hs = nb > 2 ? c2::handshake_cycles(dtype, sh, sw, fid, uint32_t(w_tb), ibw, (Mt / sh) * (pcn / sw), dst16)
+                             : 0.0;
+    return c2::c_blk(sh * sw, 0, false) + hs;
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------------- simulate
@@ -1595,8 +1605,8 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double act_b = din ? double(Mt * ibw * atb) / (8 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) : 0.0;
     std::optional<double> req1;
     if (NOC1D && C::IN1_CH_SHARE) {
-        const double tb_ = (double(Mt * pcn * ibw) * c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw) +
-                            c2::c_blk(sh * sw, 0, false)) /
+        const double tb_ = (double(Mt * pcn * ibw) * c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16) +
+                            blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16)) /
                            fk;
         req1 = c2::in1_req_us(f, din ? std::min(r0, double(B0) / (tb_ * 1e3)) : 0.0, double(atb));
     }
@@ -1613,9 +1623,11 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double iss1 = (C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ) / fk;
     const double w_in0 = din ? in0_door_wait(cfg, Nt, pcn, w_tb, segs, f) / fk : 0.0;
 
-    // ---- compute
-    const double cyc = c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
-    const double t_blk = (double(Mt * pcn * ibw) * cyc + c2::c_blk(sh * sw, 0, false) + C::C_NOCW +
+    // ---- compute (CMO, DESIGN.md 2.32: per subblock the slower of math and the pack thread; per block c_blk plus the
+    // partials handshake's exposed pops)
+    const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16);
+    const double cblk = blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16);
+    const double t_blk = (double(Mt * pcn * ibw) * cyc + cblk + C::C_NOCW +
                           (cfg.tra ? cost2d::tra_pass_cycles(double(Mt * ibw)) : 0.0)) / fk;  // NAT-4: transpose_a
     const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;
     const double reload = rl_cyc / fk;
@@ -1775,12 +1787,10 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // ---- TDP activity: compute busy cycles + DRAM bytes + NoC-only bytes
     double busy;
     if (ilq) {  // NTP: power per busy cycle by FPU duty, with ACT's points below the 2D range (_mode1d)
-        const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (c2::c_blk(sh * sw, 0, false) + C::C_NOCW) +
-                                rl_cyc;
+        const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
         busy = double(n) * per_core * clk::duty_k(dtype, fid, double(16 * c2::phases(fid) * Mt * pcn * Kt) / per_core, true);
     } else {
-        busy = double(n) * (double(Mt * pcn * Kt) * cyc + double(nb) * (c2::c_blk(sh * sw, 0, false) + C::C_NOCW) +
-                            rl_cyc);
+        busy = double(n) * (double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc);
         busy *= power_ratio(dtype, fid, sh, sw);
     }
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
@@ -1830,8 +1840,9 @@ double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, c
     const bool din = io.din, dout = io.dout;
     const double f = C::F_MAX;
     const double fk = f * 1e3;
-    const double cyc = c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
-    const double blk = (double(Mt * pcn * ibw) * cyc + c2::c_blk(sh * sw, 0, false) + C::C_NOCW +
+    const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16);  // CMO (DESIGN.md 2.32)
+    const double blk = (double(Mt * pcn * ibw) * cyc +
+                        blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16) + C::C_NOCW +
                         (cfg.tra ? cost2d::tra_pass_cycles(double(Mt * ibw)) : 0.0)) / fk;  // NAT-4: transpose_a
     const double comp = double(nb) * blk + (nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) / fk : 0.0) +
                         (cfg.bias ? double((Mt / sh) * (pcn / sw)) * cost2d::bias_sub_cycles(double(sh * sw)) / fk

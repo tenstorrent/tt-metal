@@ -212,6 +212,10 @@ CONST = {
     "C_BLK_FB_2": (130.0, "cycles per K block, 2-tile subblocks, AMM_FASTBLK [M] MEAS_cp s10 (127-141; baseline 435-439)"),
     "C_BLK_FB_4": (75.0, "cycles per K block, 4-tile subblocks, AMM_FASTBLK [M] MEAS_cp s10 (63-86; baseline 450-462)"),
     "C_NOCW": (100.0, "cycles per K block per core while NoC writes land in its L1 [M] MEAS_cp s4"),
+    "C_POP": (20.5, "CMO (DESIGN.md 2.32): cycles of one partials handshake on the unpack thread (cb_wait_front + "
+                    "cb_pop_front of one subblock) at the end of a K block without AMM_FASTBLK [M] exabox 267377 / 267397: "
+                    "the slope of the block period over subblocks per block where the pops are exposed (1x1 kd 1 / 2: "
+                    "20.5 / 20.8)"),
     "PR_LOFI_1x1": ({"bf8": 0.75, "bf4": 0.91}, "power per busy cycle of LoFi 1x1 vs 1x4 subblocks [M] MEAS_cp s2"),
     "PR_SUB_ON": (0, "1: power per busy cycle by subblock size and precision (PR_SUB, MEAS_cp s9); 0 (default) = v3, LoFi 1x1 only (the "
                      "HiFi / 1x2 values, 0.94-0.98, are within the 4 % session-to-session clock shift measured on the same die)"),
@@ -544,17 +548,59 @@ def pair_cycles(dtype, sh, sw, fid, w_tb, kdepth):
     return mm_pair_cycles(sh, sw, fid, w_tb, kdepth)
 
 
+# CMO (DESIGN.md 2.32): the pack thread's time per Dst section (one subblock) in the matmul kernel, by tiles per
+# subblock: the empty section handoff (acquire / commit / wait / release / CB push, 67 cycles) plus the packer per
+# tile; fp32 partials (FP32_DEST_ACC_EN, L1 accumulation on or off within 2 cycles) and bf16 partials (a bf16 Dst)
+# [M] exabox 267377 (one core, operands resident, no unpack / math: AMM_SKIP_MM; 1 tile 86 both formats, then ~40
+# cycles per fp32 tile, ~20 per bf16 tile)
+PACK_SUB_D32 = {1: 86.0, 2: 111.0, 3: 151.0, 4: 192.0}
+PACK_SUB_D16 = {1: 86.0, 2: 103.0, 3: 126.0, 4: 143.0, 5: 163.0, 6: 183.0, 7: 207.5, 8: 232.0}
+
+
+def pack_sub_cycles(tiles, dst16=False):
+    """CMO: the pack thread's cycles per subblock (PACK_SUB_D32 / PACK_SUB_D16); 7 bf16 tiles midway 6 / 8."""
+    tab = PACK_SUB_D16 if dst16 else PACK_SUB_D32
+    return tab[max(1, min(max(tab), tiles))]
+
+
+def sub_cycles(dtype, sh, sw, fid, w_tb, kdepth, dst16=False):
+    """CMO (DESIGN.md 2.32): one subblock's period in the kernel's steady state. Math and pack overlap through the two
+    Dst halves (half sync), so the period is the slower of the math (sh sw kdepth pairs at pair_cycles: unpack or
+    MVMUL bound, plus its per-call cost) and the pack thread (pack_sub_cycles). At few K tiles per block the pack
+    binds: 1x2 at 1 K tile 111 vs 80 math, 1x3 151 vs 112, 1x4 192 vs 144."""
+    return max(sh * sw * kdepth * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth), pack_sub_cycles(sh * sw, dst16))
+
+
+def eff_pair_cycles(dtype, sh, sw, fid, w_tb, kdepth, dst16=False):
+    """CMO: sub_cycles per tile pair (what pair_cycles was in the block prices)."""
+    return sub_cycles(dtype, sh, sw, fid, w_tb, kdepth, dst16) / (sh * sw * kdepth)
+
+
+def handshake_cycles(dtype, sh, sw, fid, w_tb, kdepth, nsub, dst16=False):
+    """CMO (DESIGN.md 2.32): without AMM_FASTBLK (1D) and with L1 accumulation (nb > 2), the unpack thread waits for and
+    pops each of the block's nsub partial subblocks after it issued the block's last unpack (C_POP each), then starts
+    the next block. The pops run while the subblocks still in flight drain: 2 periods when the math binds (the math's
+    current subblock and the unpacker's queued one), 4 when the pack binds (also the two committed Dst halves);
+    only the pops beyond that window delay the next block. c_blk keeps the drain-and-restart itself."""
+    M = sh * sw * kdepth * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth)
+    P = pack_sub_cycles(sh * sw, dst16)
+    T = max(M, P)
+    return max(0.0, (nsub - 1) * C["C_POP"] - (4 if P > M else 2) * T)
+
+
 def cfg_pair_cycles(dtype, cfg, fid, w_tb, kdepth):
-    """Cycles per tile pair of a 2D config, averaged over the core's block: pair_cycles of its subblock, or with a
+    """Cycles per tile pair of a 2D config, averaged over the core's block: eff_pair_cycles of its subblock (CMO: the
+    slower of math and pack per subblock), or with a
     remainder subblock (cfg["rem"] = r, F2): (pcn - r) columns at the sw-wide subblock's cost, r at the r-wide one's,
     plus the two row-MOP re-programs per subblock row (C_REM_SWITCH) spread over the block's pairs."""
     sh, sw = cfg["sub"]
     r = cfg.get("rem", 0) or 0
-    cyc = pair_cycles(dtype, sh, sw, fid, w_tb, kdepth)
+    d16 = bool(cfg.get("dst16"))
+    cyc = eff_pair_cycles(dtype, sh, sw, fid, w_tb, kdepth, d16)  # CMO: the pack thread's bound per subblock
     if not r:
         return cyc
     pcm, pcn = cfg["pcm"], cfg["pcn"]
-    cyc_r = pair_cycles(dtype, sh, r, fid, w_tb, kdepth)
+    cyc_r = eff_pair_cycles(dtype, sh, r, fid, w_tb, kdepth, d16)
     return ((pcn - r) * cyc + r * cyc_r) / pcn + C["C_REM_SWITCH"] * (pcm // sh) / (pcm * pcn * kdepth)
 
 

@@ -5986,6 +5986,89 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   b87056f refuses il_q27 and il_head in place (N tiles % 8 != 0); on its prepared strips it is faster (QB2 49.8 /
   58.5-59.8 / 724-731 us): a different weight contract.
 
+### 2.32 The compute pipeline per subblock and per block: the pack thread's bound and the 1D partials handshake (CMO, 2026-12-09)
+
+- **Why.** NTQ-2 (§4) saw il_head_m32's pcn 122 ibw 2 (1 x 2 subblocks, 2 K tiles a block) compute 61 subblocks x 214
+  cycles + ~0.4 k a block in the op's zones against the price's 9.25 k, and read it as the pack overlapping the math
+  only partly at few K tiles. Measured here without the profiler, that shape is math-bound (the price per subblock
+  was right); what the price missed is (a) the pack thread binding at 1 K tile (and LoFi / short-K shapes generally)
+  and (b) the 1D block's per-subblock partials handshake. Both are priced now; il_head on d1 is not fixed by them.
+- **Probe** [M] (`fp_model/cmo/`, exabox **267264** (repeated as **267367**: 280 shared cases within 0.8 %, median
+  0.0 %), **267377**, **267397**; QB2 qb2-120-p01t06 die 0, one core, start / end resets rc 0, no hang): `cmo_mm.cpp` =
+  `mm2d_compute.cpp` reduced to the paths 1D / 2D run without an epilogue (row loop or matmul_block, PACKER_L1_ACC,
+  AMM_FASTBLK, reload, the last block's output pack), the op's compute config (half-sync Dst, fp32 or bf16 Dst, the
+  partials CB in the Dst format), operands resident (`cmo_feed.cpp` fills the two slots once, then only reserves /
+  pushes), an outer pass loop and per-thread RISC-V wall-clock stamps (every block start, every subblock start in a
+  window of blocks, block end, after the block's pops). Ablations: AMM_SKIP_MM (no unpack / math), CMO_NOPACK (wait and
+  release only), CMO_NOZERO (release without the packer's ZEROACC), CMO_NOACC (no L1 accumulation). 667 configurations:
+  K tiles per block 1-16, subblocks 1 x 1-8, 2 x 1-4, 4 x 1-2, LoFi / HiFi2 / HiFi3 / HiFi4, bf8 / bf4 / bf16 weights,
+  fp32 / bf16 Dst, 1D (no FASTBLK) and 2D (FASTBLK), 2-96 subblocks a block, the il_head / il_q27 / tra shapes.
+- **The pipeline, measured piece by piece** (cycles at 1.35 GHz, one core):
+  - math per subblock = sh sw kd pairs at pair_cycles (unpack or MVMUL bound) plus the call's ~16 (commit's math-idle
+    stall, Dst flip, acquire, Dst address): e.g. HiFi2 1 x 4 kd 16 2064 = 2048 + 16, 1 x 1 kd 16 528-530. The existing
+    pair_cycles reproduces this (math-bound subblocks within 0-2 %).
+  - the empty Dst section (acquire / commit / wait / release / CB push, no unpack, math or pack) is **67** cycles per
+    subblock (64 without the ZEROACC: the clear costs 3-4, and 0-4 in full runs, not a term);
+  - the pack thread per subblock (no math): fp32 partials 86 / 111 / 151 / 192 cycles for 1 / 2 / 3 / 4 tiles (L1
+    accumulation off: 83 / 110 / 150 / 190), bf16 partials 86 / 103 / 126 / 143 / 163 / 183 / 232 for 1-6, 8 tiles:
+    the handoff plus ~40 cycles per fp32 tile, ~20 per bf16 tile (`PACK_SUB_D32` / `PACK_SUB_D16`);
+  - **the two Dst halves let math and pack overlap fully**: the subblock period is max(math, pack thread) when the math
+    binds (il_head's 1 x 2 kd 2: 144 = 4 x 32 + 16 math vs 111 pack, the price's 36.1 x 4 = 144.4; 1 x 4 kd 2 272; 1 x 2
+    kd 2 with 61 subblocks 144) and the pack binds when the math is short: 1 x 2 kd 1 122-126 vs math 80, 1 x 3 kd 1
+    160-162 vs 112, 1 x 4 kd 1 200 vs 144, 2 x 2 kd 1 208 vs 160, 1 x 1 kd 1 84-93 vs 47 (the old price was 28-49 %
+    low there);
+  - **the 1D partials handshake**: without AMM_FASTBLK the unpack thread, after it issues the block's last unpack,
+    waits for and pops each of the block's nsub partial subblocks (cb_wait_front + cb_pop_front: an L1 poll, a
+    STALLWAIT on the unpacker and a STOREREG each) before it starts the next block. Its stamps: the pop loop grows
+    20.5-22 cycles per subblock where it is exposed (1 x 1 kd 1 / 2 slopes 20.5 / 20.8, 1 x 2 kd 2 21.9: `C_POP` 20.5)
+    and is hidden while the subblocks still in flight drain, two periods when the math binds (its current subblock and
+    the unpacker's queued one) and four when the pack binds (also the two committed Dst halves). il_head's block: 61 x
+    144 = 8784 + 1281 measured (c_blk 330 + 951 of pops) where the price had 330. 2D (AMM_FASTBLK) has no such loop:
+    its block period is nsub x period within 0-40 cycles.
+- **The price** (both: _pyref `_cost2d.pack_sub_cycles` / `sub_cycles` / `eff_pair_cycles` / `handshake_cycles`,
+  `_mode1d.blk_fixed_cycles`; C++ `cost2d::internal::` same names, `cost1d.cpp` `blk_fixed_cycles`):
+  - per subblock max(sh sw kd pair_cycles, pack_sub_cycles(sh sw, dst16)); 1D and 2D price per pair with
+    eff_pair_cycles (2D through `cfg_pair_cycles`, remainder subblocks with their own width; the C++-only batched mode
+    too); the TDP activity uses the same cycles;
+  - 1D, nb > 2: per block c_blk (the drain and restart, unchanged) + max(0, (nsub - 1) C_POP - D), D = 4 or 2
+    periods as above; nb <= 2 (no L1 accumulation) and 2D unchanged.
+  - Constants: PACK_SUB_D32 / D16 and C_POP [M] (267377 / 267397); the window counts are buffer counts.
+- **Held out** (267397 family V, 33 shapes not used for any constant: 1 x 2-4 at kd 2-3, LoFi / HiFi3 / HiFi4, bf4 /
+  bf16 weights, 2 x 2 / 4 x 1 / 2 x 1 at Mt 2-4, bf16 Dst 1 x 3-6, the il_head / il_q27 / tra shapes, FASTBLK):
+  subblock period |error| median 3.3 %, 90th 9.0 %; block period median 2.3 %, 90th 7.8 %, max 17.1 % (old price 9.5 /
+  33.8 / 54.4 %). All 313 full-kernel configurations: block median 2.5 %, 90th 10.2 % (old 4.6 / 32.9 %).
+- **Not priced, identified** (§4 CMO-1): when the pack binds, the period is the pack thread plus 4-33 cycles (median
+  10; at most 15 % of it). With L1 accumulation off (CMO_NOACC) the full kernel runs at the pack thread's own time
+  (1 x 4 kd 1 bf8 190 vs 200; bf4 193 vs 221; LoFi 1 x 4 kd 2 192 vs 220): it is the packer's accumulation reads
+  contending with the unpacker's reads of L1, larger for bf4 weights than for bf16 although bf4 reads fewer bytes, so
+  not a byte count; the request pattern is not modelled.
+- **Pick diff** (sandbox `/tmp/tcheda_cmo`, `cmo_pickdiff.sh`, `refdiff.py`): the C++ planner, ntp ecb6195 vs this
+  branch, on the 70 NAT cells of each recorded die (true columns): one cell moves, il_head_m32, on p01t06 d0 (pcn 45 ibw
+  1 1 x 3, priced 811.6 -> pcn 59 ibw 2 1 x 1, 816.2 us) and on p04t04 (pcn 39 ibw 1 1 x 3, 794.1 -> pcn 81 ibw 1 1 x 3,
+  792.6); p01t06 d1-d3 do not move (pcn 122 ibw 2, 805.3). _pyref on the 1434 parity signatures: QB2 grid 3 picks move,
+  the same 3 on each recorded die's columns (p01t06 d0-d3, p04t04), all ff1_8b (K 4096, N 14336, bf8 LoFi) 2D with L1
+  I/O: M 4096 bf16 (pcm 5 pcn 12 ibw 2 1 x 4 on 10 x 9 -> pcm 4 pcn 12 ibw 4 1 x 4 on 11 x 10; 2096 -> 2122 us), M 512
+  fp32 in / out (pcm 2 pcn 41 ibw 2 1 x 4 rem 1 -> pcm 2 pcn 21 ibw 4 1 x 3; 293.5 -> 295.3), M 2048 fp32 in / out
+  (pcm 4 pcn 11 ibw 2 1 x 4 rem 3 -> pcm 3 pcn 15 ibw 2 1 x 3; 1233 -> 1378): LoFi at 2 K tiles, where the pack binds.
+  Galaxy grid (75 W record): 10 move, all 2D LoFi / bf16 HiFi2 at M 512-4096 (ibw 2 -> 4 mostly; nat_dt ff1_8b M 2048
+  fp32 L1 in0 amm -> tt, 1523 -> 1858).
+- **Validation** (§4 CMO-3): exabox 267495 (p01t06, il_head_m32 d0: the new pick forced on the ntp tree, the tree's own
+  (old) pick, tt's best, ABBA; and the profiler-zone probe) was queued behind a job without a time limit on p01t06 and
+  had not run when this was written. The 2D moves are not measured: two of the three need L1 I/O that does not fit
+  (M 4096 bf16: 32 + 117 MB; M 2048 fp32: 32 + 117 MB), the third (M 512 fp32 L1) needs a 2D config force or a build
+  of this branch; the Galaxy moves need the coordinator's OK.
+- **il_head_m32 on d1-d3 is not fixed by this** (pick unchanged: pcn 122 ibw 2, priced 804.7 -> 805.3 us; measured 1021.7
+  vs old 907.2 and tt 929.1, §2.30): the op's compute there is 10.07 k cycles a block measured in isolation (80 blocks
+  = 597 us at 1.35 GHz), against ~17 k a block in the op. NTQ-2's 13.5 k (61 x 214 + 0.4 k) was taken under the device
+  profiler with the kernel's C_MM / C_PACK zones on every subblock (the profiled call took 1334 us against 1022
+  untraced); how much of the 70 cycles a subblock are the zones and how much the op's L1 traffic is not separated here
+  (the zone probe is staged in 267495). Either way the op's block is not compute-bound there: what remains is NTQ-2's
+  read side, the paced binding door and the head-of-line lockstep at the column-9 turn (§4 NTQ-2), not taken on here.
+- **Parity** (sandbox, `cmo_parity.sh` = ntp_parity.sh on this tree; traces regenerated from _pyref): il cost replay
+  3495 / 3495 bit-exact; programs + call path QB2 grid GREEN (1340 identical; 960 + 350 + 24); call path Galaxy grid
+  GREEN (1434); cost replay 25665 / 25665 GREEN (25660 at ntp: choose's branch and bound visits 5 more calls); die p01t06
+  programs + call path GREEN.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -6913,6 +6996,26 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     door 44.6 and the measured 2 : 1 through priority: not a validated rule.
   - Next probe: the routers' per-VC output flit counters (BH, 0xFFB2_0500) along row 3 and columns 0 / 9 during the
     pcn 122 replay, to see where the west group's requests wait and whether response VCs starve.
+- **CMO-1: the pack-bound period's contention term (§2.32); identified, NOT priced.** When the pack thread binds, the
+  subblock period is the pack thread plus 4-33 cycles (median 10, at most 15 %; 108 pack-bound configurations of exabox
+  267264 / 267377 / 267397). With the packer's L1 accumulation off (CMO_NOACC) it is the pack thread alone (1 x 4 kd 1
+  bf8 190 vs 200, bf4 193 vs 221, bf16 190 vs 194; LoFi 1 x 4 kd 2 bf8 192 vs 220), and it is 2 cycles with bf16
+  partials: the accumulation's L1 reads contend with the unpacker's. It grows from bf16 to bf8 to bf4 weights although
+  bf4 reads the fewest bytes, so it is the unpacker's request pattern (exponent sections), not its bytes. Probe: the
+  unpacker's L1 request count per tile by format, and the packer's read / write interleave, against these deltas.
+- **CMO-2: subblocks per block <= 3 (§2.32).** il_q27_inproj_m32's d0 pick (pcn 3 ibw 5 1 x 1, 3 subblocks a block)
+  measures 866 cycles a block in the compute probe against 718 priced (-17 %, the same before and after CMO): with 3
+  subblocks the block's drain and restart are most of it and the steady-state period does not apply. Its op timing is at
+  or below tt's best (§2.30), so the pick is not at risk; a block-start term (the first subblock's unpack -> math -> pack
+  latency) would close it.
+- **CMO-3: validation of the CMO picks (§2.32) pending.** il_head_m32 p01t06 d0 (new pcn 59 ibw 2 1 x 1 vs old pcn 45
+  ibw 1 1 x 3 vs tt) is staged as exabox 267495 (`fp_model/cmo/scripts/cmo_val_qb2.sh`); p04t04's move (pcn 39 -> 81,
+  ibw 1) needs that host. The 2D moves on the parity signatures (ff1_8b LoFi L1 I/O, §2.32) are not measured; the
+  Galaxy-grid moves (10) need the coordinator's OK for a Galaxy.
+- **CMO-4: 1D without AMM_FASTBLK pays the partials handshake (§2.32).** il_head's pcn 122 ibw 2 block spends 951 cycles
+  (9.4 %) popping 61 partial subblocks; 2D's AMM_FASTBLK (one reserve / push per block, MEAS_cp s8) removes that loop
+  (the probe's FASTBLK variant of the same block: 8783 vs 10065 cycles). Enabling it in mode1d_program (and in the 1D
+  price: c_blk FB and no handshake) is a kernel-protocol change that needs its correctness run; not done here.
 - **NTQ-2: il_head_m32 on p01t06 d1, router counters and op zones (2026-12-09); NOT priced.** Data `fp_model/ntq/`
   (exabox 267094 router counters, 267128 op zones; QB2 p01t06 d1 with d0 as control; start / end / trap resets rc 0).
   Probe: `il_probe.cpp` mode 9 (each reader reads its own router's per-VC output packet counters and status words by
@@ -7384,6 +7487,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 | C41 | Unpack rate vs ISA | ISA UNPACR_Regular.md § Performance: x4 = 64 B/cycle (Wormhole text, not conditionalized for BH) | BH measured 64 datums/cycle (16 cycles per weight tile any format; FASTBLK c = 16.00). The model follows the measurement (SRC_AUDIT W-8; see C13) |
 | C42 | 1D write phase (G33) cause | §2.18 N11: 146.7 cycles per 2 KB per door, "mechanism open" | **Resolved (CLK, §2.18):** NoC0 column / NoC1 row links paced at the door's ingest (W1 replica on p03t08: NoC0 140.9, NoC1 80.5, one door 45.8 cycles per page; exabox W1 236954 on p01t01: 135.6 / 78.1 / 45.7) |
 | C43 | The door's per-response floor | §2.25 T_RESP_MIN: more than 4 readers per bank hold each 1088-1152 B response >= 32 cycles (in situ, BANDS column splits) | DRM probe (one bank, 8-32 readers, 1088 B, no other traffic): 24.4 cycles per response (44.6 B/clk). The 32 is not a door property alone; T_RESP_MIN stays where it was measured (BANDS), the il read does not use it (§2.29) |
+| C44 | il_head pcn 122 ibw 2 compute per block | §4 NTQ-2: 61 subblocks x 214 + ~0.4 k = 13.5 k (op zones), "the pack overlaps the 4-pair math only partly at kdepth 2" | **Math-bound at 144 a subblock, 10.07 k a block** without the profiler on resident operands (§2.32 CMO, exabox 267264 / 267377 / 267397); the price's per-subblock 144.4 was right, its per-block 330 missed 951 cycles of partials pops (now priced). The 214 was measured with the C_MM / C_PACK zones on every subblock; the part the zones and the op's L1 traffic each add is not separated |
 
 The hardware-doc audit of every cost-model constant (class: derived / consistent / unexplained / fitted, with citations
 to tt-isa-documentation, tt-regen-spec, ttsim-private and firmware) is `qwen38-mm-bw/fp_model/SRC_AUDIT.md` (SRC,
