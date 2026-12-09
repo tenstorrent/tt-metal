@@ -743,6 +743,39 @@ def test_concat_sub_core_grids_tile_padding_on_concat_dim(device, input_shapes, 
     assert_equal(torch.concat(torch_inputs, dim=dim), ttnn.to_torch(output))
 
 
+@pytest.mark.parametrize("dtype", [ttnn.uint8, ttnn.bfloat8_b])
+def test_concat_sub_core_grids_preserves_padded_tile_dtype(device, dtype):
+    a = torch.ones((1, 1, 7, 64))
+    b = torch.full((1, 1, 40, 64), 2.0)
+    tt_inputs = [ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device) for t in [a, b]]
+
+    output = ttnn.concat(tt_inputs, dim=2, sub_core_grids=ONE_CORE)
+
+    assert output.dtype == dtype
+    assert_equal(torch.cat([a, b], dim=2), ttnn.to_torch(output).float())
+
+
+def test_concat_sub_core_grids_strips_explicit_tile_padding(device):
+    inputs = [torch.full((1, 1, 32, 64), value, dtype=torch.bfloat16) for value in [1.0, 2.0]]
+    row_major = [ttnn.from_torch(t, device=device) for t in inputs]
+    tiled = [ttnn.tilize_with_val_padding(t, [1, 1, 64, 64], 0.0) for t in row_major]
+
+    output = ttnn.concat(tiled, dim=2, sub_core_grids=ONE_CORE)
+
+    assert_equal(torch.cat(inputs, dim=2), ttnn.to_torch(output))
+
+
+def test_concat_sub_core_grids_mixed_layouts(device):
+    a = torch.ones((1, 1, 32, 64), dtype=torch.bfloat16)
+    b = torch.full((1, 1, 1, 64), 2.0, dtype=torch.bfloat16)
+    tile = ttnn.from_torch(a, layout=ttnn.TILE_LAYOUT, device=device)
+    row_major = ttnn.from_torch(b, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    output = ttnn.concat([tile, row_major], dim=2, sub_core_grids=ONE_CORE)
+
+    assert_equal(torch.cat([a, b], dim=2), ttnn.to_torch(output))
+
+
 def test_concat_sub_core_grids_replicated_rows(device):
     """32 copies of one row stacked along dim -2 on a sub-grid, the way a batch is built from a single row."""
     row = torch.randn(1, 1, 1, 4096, dtype=torch.bfloat16)
