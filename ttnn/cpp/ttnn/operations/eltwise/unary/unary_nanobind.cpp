@@ -1845,9 +1845,11 @@ void py_module(nb::module_& mod) {
         mod,
         "exponent",
         "the scalar value, which is the base of the power: output = scalar ** input_tensor, so the input tensor is the "
-        "exponent. A zero or negative scalar follows pow semantics: a negative "
-        "base with a non-integer exponent gives NaN",
-        "Raises the scalar (passed as `exponent`) to the power of each element of :attr:`input_tensor`.",
+        "exponent.",
+
+        "Raises the scalar (passed as `exponent`) to the power of each element of :attr:`input_tensor`. "
+        "Some BFLOAT16 cases that would produce NaN can read back as infinity. A zero base with a negative-zero "
+        "tensor exponent can produce a non-finite result.",
         "BFLOAT16",
         "",
         R"doc(\mathrm{output\_tensor}_i = \mathrm{scalar}^{\mathrm{input\_tensor}_i})doc");
