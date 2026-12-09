@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "0 5 * * *" # Runs every day at 5:00 AM UTC
   workflow_dispatch:
+    inputs:
+      sp-config:
+        description: "Supercluster config(s) to run"
+        type: choice
+        default: all
+        options: [all, sc4, sc1]
 
 permissions:
   id-token: write
@@ -37,6 +43,7 @@ jobs:
   fabric-sc4-tests:
     name: "SC4 Fabric Tests"
     needs: build-artifact
+    if: ${{ !cancelled() && needs.build-artifact.result == 'success' && contains(fromJSON('["", "all", "sc4"]'), inputs.sp-config || '') }}
     secrets: inherit
     uses: ./.github/workflows/fabric-multihost-exabox-impl.yaml
     with:
@@ -44,3 +51,16 @@ jobs:
       wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
       build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
       sp-config: sc4
+
+  # Single BH Galaxy (SC1): fabric ubench perf vs golden_*_summary_blackhole_galaxy.csv.
+  fabric-sc1-tests:
+    name: "SC1 Fabric Tests"
+    needs: build-artifact
+    if: ${{ !cancelled() && needs.build-artifact.result == 'success' && contains(fromJSON('["", "all", "sc1"]'), inputs.sp-config || '') }}
+    secrets: inherit
+    uses: ./.github/workflows/fabric-multihost-exabox-impl.yaml
+    with:
+      docker-image: ${{ needs.build-artifact.outputs.dev-docker-image }}
+      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
+      build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
+      sp-config: sc1
