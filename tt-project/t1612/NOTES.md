@@ -50,3 +50,48 @@ State of 02:47 EST 12-09 (run 6090, 3rd compaction).
 - Next: write tt-project/t1612/{drive1612.py,job1612.sh,stage1612.sh,chain1612.sh} from tt-project/t1593's lane files
   (drive_flash1593.py, job1593.sh, stage1593.sh, chain1593.sh); commit; when build rc is 0 stage to c21u08 and launch
   `ttp detach chain1612 --idle-ok "waits on yyz2-c21u08 jobs" -- tt-project/t1612/chain1612.sh`; hand off waiting.
+
+## State at 03:30 EST 12-09 (end of run 6090) — read this first
+
+Done in run 6090
+- blx04 build of ltx-rt a29b7b89691c: /home/smarton/fasth3/data/builds/a29b7b89691c (fasth3-build, rc 0, .fh-build-ok).
+- Scripts, commit 9f53bfdf078d: drive1612.py (lane driver with the arm suffix: -l low-res first 2 forwards, -a Sol,
+  -d H3_VAE_DECODER_MM_FIDELITY=off, -r Flash text at 76800 by leaving rungs 73728/75776/109568 out; decode fields
+  decode_n, decode_device_s, decode_blend_s, decode_s in each record), job1612.sh (box side), stage1612.sh (tree, build,
+  small files, CPU import check -> DONE-stage1612), chain1612.sh (blx04 side; HF1612=0 leaves the 8-step label out),
+  decode1612.py (the decode on/off line from the records).
+- Chain started 03:26 EST, detached as chain1612 with HF1612=0: Flash clips on yyz2-c21u08 (load about 40, not quiet).
+  Plan (label t1612-flash, env t1612-flash.env = T1488_LADDER=75776): text clip default rung seeds 42 44 43 45 with the
+  decoder-fidelity-off twin of each (the decode pair), text at 76800 seeds 42 44, start picture at 75776 seeds 42 43 44,
+  low-res first 2 forwards on Flash text and start picture seed 44.
+  Log: tt-project/state/runs/6090/chain1612.log, rc file chain1612.rc beside it; per job /home/smarton/fasth3/data/t1612/chain/<tag>.log;
+  records fetched to /home/smarton/fasth3/data/t1612/out/t1612-flash/ (json, results.jsonl, mp4, frames/*.yuv).
+  The chain itself sends `ROWS: <decode line>` when the pair exists (decode1612.py). Nothing had run on a box before this
+  chain: stage and chain are untested end to end; read stage.log and the first job log before trusting a row.
+
+Not started: everything on yyz2-d30u08 (coordinator update 03:22 EST: the quiet READY lane for the seconds rows)
+- Lane: lock `yyz2-d30u08`, folder T=/mnt/raid/smarton/fasth3-d30u08, host name bh-glx-803-d30u08, load 7.6 at 03:25 EST.
+  At 03:15 EST the lock was held by Quad task 15399: queue behind it under `ttp lock yyz2-d30u08`, never preempt, do
+  not ask Quad again. Do not build the tip a second time on that box.
+- On the box at 03:25 EST: build-a29b7b89691c (no DONE-build-a29b7b89691c marker: task 1588 was copying a tip build at
+  03:15-03:18 EST; check task 1588's progress and the folder before use), build-f1d42f712847, tree-4d95a9387816,
+  tree-ba296b215de6 (no tree-a29b7b89691c), DONE-{adapters,base,build,check,flash,small,transformer,venv}, READY,
+  bin/job1588.sh, weights flash, minimax-h3, lightx2v-h3-turbo (HyperFlow 8-step adapter), Flash cache leaves; no 8-step leaf.
+- What the scripts need for it (they hardcode c21u08): job1612.sh lines 13 and 16 (T and the host name: pick by
+  `hostname -s`); stage1612.sh line 11 (BOX, T) and its build step (it copies blx04's build by rsync unless
+  DONE-build-a29b7b89691c says 'compiled on': on d30u08 first see whether task 1588's copy of that folder is complete
+  and not running); chain1612.sh lines 9-10 (BOX, T, D: use another state folder, e.g. /home/smarton/fasth3/data/t1612-d30,
+  and another progress key and detach name). job1588.sh differs from job1593.sh (the template of job1612.sh) only in
+  the T1593_BUILD line and the 32-chip check.
+- Plan for d30u08 (seconds rows, arms as blocks, first clip of each dropped, load beside each row):
+  Flash label: wmos-n243-f6-t-s43,wmos-n243-f6-t-s45,mos-n243-f6-t-s42,mos-n243-f6-t-s44,wmos-n243-f6-t-s43-d,mos-n243-f6-t-s42-d,mos-n243-f6-t-s44-d,wmos-n243-f6-t-s43-r,mos-n243-f6-t-s42-r,mos-n243-f6-t-s44-r
+  8-step label (env t1612-hfbuild.env, the first jobs write the leaf and stop on time with rc 7): PLAN_HF of chain1612.sh
+  as it is (text arms s, l, a seeds 42 44; start picture arms s, l, a seeds 42 43).
+  Launch: `ttp detach chain1612d --idle-ok "waits on the yyz2-d30u08 lock" -- <the d30u08 chain>`.
+
+After the chains
+- ROWS notes (decode pair first), measures with tt-project/t1605/measure1605.py and psnr1605.py through fasth3-cpu or
+  a lane's CPUs, VBench through fasth3-score, pairs with a difference video under each colour video, then
+  /home/smarton/fasth3/private/sol-vs-flash/TABLE.txt in place (say what changed), obligation o639 receipt.
+- Rows at load over 16 (all of yyz2-c21u08) are picture rows only; their seconds are marked "at load <n>".
+- Not mine, left alone: a folder `/home/smarton/fasth3/data/builds/a29b7b89691c ` with a trailing space (made 02:19 EST).
