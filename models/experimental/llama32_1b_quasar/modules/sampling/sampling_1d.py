@@ -419,7 +419,11 @@ class Sampling1D(LightweightModule):
         # disabled case incurs zero extra ops. The calculator itself returns None unless the mesh
         # is multi-device with num_devices ∈ {8, 32} (T3K 1×8).
         if self._log_probs_calculator.enable_log_probs:
-            log_probs = self._log_probs_calculator.calculate_log_probs(logits, tt_out_tok)
+            # The calculator normalises over every column it is given, so it takes the logits
+            # masked to the real vocabulary (the same tensor top-k selected from): passing the
+            # raw logits would put the padded vocab columns into the softmax denominator.
+            # x_bf16 keeps the unpadded shard width the calculator derives token offsets from.
+            log_probs = self._log_probs_calculator.calculate_log_probs(x_bf16, tt_out_tok)
         else:
             log_probs = None
         return tt_out_tok, log_probs
