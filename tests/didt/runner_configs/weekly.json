@@ -347,7 +347,7 @@
       "fallbacks": [
         "vf_sweep"
       ],
-      "note": "NOC data integrity, multicast: every Tensix core to its next core in each NOC's direction (a chain over every router hop, through harvested and non-worker columns: SYS-5241), the four corners to the grid, their own row and column and the opposite ones; all 16 multicast transaction types (VC 4 and 5, linked or not, 2048 B and 64 B, with and without loopback), burst 1, every receiver read back. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept. No diagnostic reruns: every type and every Tensix core already run"
+      "note": "NOC data integrity, multicast: every Tensix core to its next core in each NOC's direction (a chain over every router hop, through harvested and non-worker columns: SYS-5241), the four corners to the grid, their own row and column and the opposite ones; no two multicasts of a launch share a router (Blackhole path-reservation bug: the hop chains in router-disjoint launches, then each corner alone); all 16 multicast transaction types (VC 4 and 5, linked or not, 2048 B and 64 B, with and without loopback), burst 1, every receiver read back. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept. No diagnostic reruns: every type and every Tensix core already run"
     }
   ]
 }

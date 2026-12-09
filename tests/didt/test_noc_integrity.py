@@ -49,6 +49,12 @@ on NOC1, so it spans the non-worker and harvested columns between them, which ne
 acks, so a lost ack is a write timeout on the multicast. The sender's own slot and a core next to each row and column
 rectangle are poisoned first and must keep the poison (unless loopback writes the sender's): delivery outside the
 rectangle fails too. The cores are read back with unicast reads on VC 1, one record each, like any destination.
+No two multicasts of a launch pass through the same router of its NOC. On Blackhole a multicast with path reservation
+(the dataflow API's, and this test's) can lose a flit and hang the NOC when another multicast holds the virtual
+channel its reservation needs (tt-isa-documentation BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERVE). So the hop
+chains run in launches whose senders share no router (5 per NOC on a 13-column chip), then each corner's fan-out
+runs alone, in batches (noc_mcast_schedule.py; its unit tests need no device). No multicast is to its sender alone,
+which never completes with path reservation.
 
     TT_METAL_SLOW_DISPATCH_MODE=1 pytest -sv tests/didt/test_noc_integrity.py -k "galaxy and eth" \\
       --didt-workload-iterations 20 --determinism-check-interval 5
@@ -83,6 +89,7 @@ every source has finished (NOC_TEST_WAIT_S, default the kernel's worst case plus
 (DEBUG) "NOC integrity: waiting on chip <metal id> (<where>) pass <p> NOC<n> batch <b>", and if the wait times out
 or a read fails (a hung NOC fails the read with an MMIO timeout) it logs (ERROR) "NOC integrity: chip <metal id>
 (<where>) timed out|failed pass <p> NOC<n> batch <b>: ...", then where each unfinished source stopped, and re-raises.
+tensix_mcast names its launch after the batch: "(hops 2 of 5)", "(corner 12-9, 1 of 3)".
 
 Output. Every line names a chip as "chip <metal id> (UBB<tray> ASIC<n> /dev/tenstorrent/<N> <PCI BDF>)" (just
 "(pci <N>)" if the cluster descriptor cannot be read).
@@ -128,6 +135,8 @@ from loguru import logger
 
 import ttnn
 from tt_py_test_utils_common.op_test_base import OpParameter, OpTestBase
+
+from tests.didt.noc_mcast_schedule import Window, fanout_groups, hop_targets, mcast_windows
 
 KERNEL = "tests/tt_metal/tt_metal/deployment/kernels/noc_integrity_kernel.cpp"
 
@@ -551,7 +560,16 @@ class NocIntegrityTest(OpTestBase):
                 + len(dram_dests)
                 + max(len(c["eth_dests"]) + len(c["extra"]) for c in self.chips.values())
             )
-        self.num_batches = math.ceil(self.max_dests / MAX_DESTS)
+        # Kernel launches per NOC: batches of MAX_DESTS destinations; tensix_mcast's are its schedule (_mcast_windows)
+        self.windows = [
+            (
+                self._mcast_windows(grid, rows, noc)
+                if self.mcast
+                else [Window(b * MAX_DESTS, MAX_DESTS, None, "") for b in range(math.ceil(self.max_dests / MAX_DESTS))]
+            )
+            for noc in (0, 1)
+        ]
+        self.num_batches = len(self.windows[0])
         slice_size = self.p["slice_size"]
 
         # Each source owns a slot in every destination. When they do not all fit in Ethernet L1 (the smallest
@@ -618,12 +636,16 @@ class NocIntegrityTest(OpTestBase):
         n_eth = sum(1 for s in first if s.kind == "eth")
         types = f"transaction types: {txns_str(self.txn_mask, self.txn_mask, self.p['packet_size'])}"
         if self.mcast:
-            fans = sum(1 for s in first if len(s.mcast[0]) > 2)
+            fans = len({c for w in self.windows[0] if w.senders and not w.label.startswith("hops") for c in w.senders})
+            hop_counts = [sum(1 for w in ws if w.label.startswith("hops")) for ws in self.windows]
             logger.info(
                 f"NOC integrity: case {self.case}, every Tensix core ({len(first)} per chip) multicasts a hop chain to "
                 f"its next core in each NOC's direction, and {fans} corners fan out to the grid, their own row and "
                 f"column and the opposite ones; up to {self.max_dests} cores read back per source and NOC, "
-                f"{self.num_slots} slots, {self.num_batches} batch(es) x 2 NOCs per pass, slice {slice_size} B, "
+                f"{self.num_slots} slots; per pass {len(self.windows[0])} launches on NOC0 and "
+                f"{len(self.windows[1])} on NOC1: the hop chains in {hop_counts[0]} and {hop_counts[1]} whose senders "
+                f"share no router, then each corner alone, so no two multicasts of a launch pass through one router; "
+                f"slice {slice_size} B, "
                 f"packets {self.p['packet_size']} and {SMALL_PACKET} B, burst {self.p['burst']}, {types}, "
                 f"{self.p['iterations']} pattern pass(es) per pair"
             )
@@ -640,7 +662,7 @@ class NocIntegrityTest(OpTestBase):
         # programs[noc][wave][batch]: None where no source of the wave has a destination in that batch
         self.programs = [
             [
-                [self._mesh_program(noc, wave, batch) for batch in range(self.num_batches)]
+                [self._mesh_program(noc, wave, batch) for batch in range(len(self.windows[noc]))]
                 for wave in range(self.num_waves)
             ]
             for noc in (0, 1)
@@ -648,11 +670,10 @@ class NocIntegrityTest(OpTestBase):
 
     def _mcast_entries(self, grid, rows, s, noc, virt):
         """The cores source s reads back after its multicasts on noc (tensix_mcast), group by group: a hop chain to its
-        next core in the NOC's direction (NOC0 east and south, NOC1 west and north, around the grid's edge), and, from
-        the four corners, the grid, its own row and column (it is inside: its own slot, and a core next to the row or
-        column that must keep its poison) and the opposite row and column (outside). virt: logical -> virtual."""
+        next core in each of the NOC's directions, then, from a corner, its fan-out to the grid, its own row and column
+        (it is inside: its own slot, and a core next to the row or column that must keep its poison) and the opposite
+        row and column (outside); noc_mcast_schedule.py defines both. virt: logical -> virtual."""
         lx, ly, gx = s.logical.x, s.logical.y, grid.x
-        step = 1 if noc == 0 else -1
         entries = []
 
         def group(shape, cores, leak=None):
@@ -670,20 +691,25 @@ class NocIntegrityTest(OpTestBase):
                 first = MCAST_FIRST if k == 0 else 0
                 entries.append(McastEntry(v.x, v.y, label, rect, acks, flags | role | first, name))
 
-        hop_x, hop_y = ((lx + step) % gx, ly), (lx, (ly + step) % rows)
-        for name, c in ((("hop east", "hop west")[noc], hop_x), (("hop south", "hop north")[noc], hop_y)):
-            if c != (lx, ly):  # never a rectangle of the sender alone
-                group(name, {c})
-        if (lx, ly) in {(0, 0), (gx - 1, 0), (0, rows - 1), (gx - 1, rows - 1)}:
-            group("grid", {(x, y) for x in range(gx) for y in range(rows)})
-            near_y, near_x = ly + 1 if ly + 1 < rows else ly - 1, lx + 1 if lx + 1 < gx else lx - 1
-            group("row", {(x, ly) for x in range(gx)}, (lx, near_y) if rows > 1 else None)
-            group("column", {(lx, y) for y in range(rows)}, (near_x, ly) if gx > 1 else None)
-            if rows - 1 - ly != ly:
-                group("opposite row", {(x, rows - 1 - ly) for x in range(gx)})
-            if gx - 1 - lx != lx:
-                group("opposite column", {(gx - 1 - lx, y) for y in range(rows)})
+        for shape, c in hop_targets(lx, ly, gx, rows, noc):
+            group(shape, {c})
+        for shape, cores, leak in fanout_groups(lx, ly, gx, rows):
+            group(shape, cores, leak)
         return entries
+
+    def _mcast_windows(self, grid, rows, noc):
+        """tensix_mcast's launches on noc (noc_mcast_schedule.mcast_windows). Every source's entries are its hops first,
+        as many for every core, then a corner's fan-out: each launch reads the same offset of every sender's list."""
+        hops = len(hop_targets(0, 0, grid.x, rows, noc))
+        fanout = {}
+        for chip in self.chips.values():
+            for s in chip["sources"]:
+                is_hop = [e.shape.startswith("hop ") for e in s.mcast[noc]]
+                assert is_hop == [True] * hops + [False] * (len(is_hop) - hops), f"{s}: not its hops first"
+                if len(is_hop) > hops:
+                    n = fanout.setdefault((s.logical.x, s.logical.y), len(is_hop) - hops)
+                    assert n == len(is_hop) - hops, f"{s}: its fan-out differs between chips"
+        return mcast_windows(grid.x, rows, noc, fanout, MAX_DESTS)
 
     def _extra_dests(self, coord, region_bytes):
         """What NOC_TEST_DRAM_ALL_NIUS / _PCIE / _ARC / _X280 add for the chip at coord, as (Dest, targeted per NOC,
@@ -727,7 +753,7 @@ class NocIntegrityTest(OpTestBase):
         )
 
     def _compile_args(self, layout, noc, batch, device_id):
-        results = layout["results"] + (noc * self.max_dests + batch * MAX_DESTS) * RESULT_WORDS * 4
+        results = layout["results"] + (noc * self.max_dests + self.windows[noc][batch].offset) * RESULT_WORDS * 4
         p = self.p
         inject = self.inject_txn != INJECT_ANY and self.inject_chip in (-1, device_id)
         return [
@@ -778,12 +804,25 @@ class NocIntegrityTest(OpTestBase):
         )
 
     def _batch_sources(self, chip, noc, wave, batch):
-        """(source, its destination count in this batch) for the sources of a wave with work in this batch."""
+        """(source, its destination count in this batch) for the sources of a wave with work in this batch: the
+        batch's window of their destinations, for the senders it names (all where it names none)."""
+        w = self.windows[noc][batch]
         return [
             (s, n)
             for s in chip["sources"]
-            if s.wave == wave and (n := len(s.noc_dests(noc)[batch * MAX_DESTS : (batch + 1) * MAX_DESTS]))
+            if s.wave == wave
+            and (w.senders is None or (s.logical.x, s.logical.y) in w.senders)
+            and (n := len(self._batch_dests(s, noc, batch)))
         ]
+
+    def _batch_dests(self, s, noc, batch):
+        w = self.windows[noc][batch]
+        return s.noc_dests(noc)[w.offset : w.offset + w.size]
+
+    def _batch_str(self, noc, batch):
+        """The batch as "batch <b>/<n>", and the launch's name where it has one (tensix_mcast: "hops 2 of 5")."""
+        label = self.windows[noc][batch].label
+        return f"batch {batch + 1}/{len(self.windows[noc])}" + (f" ({label})" if label else "")
 
     def _mesh_program(self, noc, wave, batch):
         mesh_program = ttnn.MeshProgramDescriptor()
@@ -799,7 +838,7 @@ class NocIntegrityTest(OpTestBase):
             for (kind, active), sources in groups.items():
                 rt_args = ttnn.RuntimeArgs()
                 for s in sources:
-                    batch_dests = s.noc_dests(noc)[batch * MAX_DESTS : (batch + 1) * MAX_DESTS]
+                    batch_dests = self._batch_dests(s, noc, batch)
                     seed = (0x9E3779B9 ^ (device_id << 24) ^ (s.slot << 8) ^ noc) & 0xFFFFFFFF
                     args = [seed, len(batch_dests)]
                     for d, addr in batch_dests:
@@ -854,7 +893,7 @@ class NocIntegrityTest(OpTestBase):
         self.passes += 1
         for noc in (0, 1):
             for wave in range(self.num_waves):
-                for batch in range(self.num_batches):
+                for batch in range(len(self.windows[noc])):
                     if self.programs[noc][wave][batch] is None:
                         continue
                     logger.debug(f"NOC integrity: launch pass {self.passes} noc {noc} wave {wave} batch {batch}")
@@ -879,7 +918,7 @@ class NocIntegrityTest(OpTestBase):
             unreadable = False
             for device_id in [] if stuck is not None else self.device_ids:
                 chip = self.chips[device_id]
-                offset = (noc * self.max_dests + batch * MAX_DESTS) * RESULT_WORDS * 4
+                offset = (noc * self.max_dests + self.windows[noc][batch].offset) * RESULT_WORDS * 4
                 try:
                     for s, n in self._batch_sources(chip, noc, wave, batch)[:1]:
                         if self._read_l1(chip, s, self._layout(s)["results"] + offset, 4)[0] == STATUS_STALE:
@@ -909,7 +948,7 @@ class NocIntegrityTest(OpTestBase):
             logger.error(
                 f"NOC FAILURE SUMMARY: wedged chips: {self._chip(stuck)} noc {noc} "
                 + (f"wave {wave + 1}/{self.num_waves} " if self.num_waves > 1 else "")
-                + f"batch {batch + 1}/{self.num_batches} (pass {self.passes}): the launch never reached it"
+                + f"{self._batch_str(noc, batch)} (pass {self.passes}): the launch never reached it"
                 + l1_ecc_halt_note(halts)
             )
             self._exit_wedged(stuck, force=True)
@@ -923,7 +962,8 @@ class NocIntegrityTest(OpTestBase):
 
     def _where(self, noc, wave, batch):
         waves = f" wave {wave + 1}/{self.num_waves}" if self.num_waves > 1 else ""
-        return f"pass {self.passes} NOC{noc}{waves} batch {batch}"
+        label = self.windows[noc][batch].label
+        return f"pass {self.passes} NOC{noc}{waves} batch {batch}" + (f" ({label})" if label else "")
 
     def _wait_launch(self, noc, wave, batch):
         """Wait for one launch device by device, so a chip that hangs is named (see the module docstring): each
@@ -931,7 +971,7 @@ class NocIntegrityTest(OpTestBase):
         none not run (the kernel marks each record not run first, then done or timed out), or a barrier timeout (the
         kernel then aborts, leaving its later records not run). The finished records are latched (_latch)."""
         where = self._where(noc, wave, batch)
-        offset = (noc * self.max_dests + batch * MAX_DESTS) * RESULT_WORDS * 4
+        offset = (noc * self.max_dests + self.windows[noc][batch].offset) * RESULT_WORDS * 4
         for device_id in self.device_ids:
             chip = self.chips[device_id]
             pending = self._batch_sources(chip, noc, wave, batch)
@@ -974,7 +1014,7 @@ class NocIntegrityTest(OpTestBase):
                 logger.error(
                     f"NOC FAILURE SUMMARY: wedged chips: {self._chip(device_id)} noc {noc} "
                     + (f"wave {wave + 1}/{self.num_waves} " if self.num_waves > 1 else "")
-                    + f"batch {batch + 1}/{self.num_batches} (pass {self.passes}): {len(pending)} source(s) did not "
+                    + f"{self._batch_str(noc, batch)} (pass {self.passes}): {len(pending)} source(s) did not "
                     "finish"
                     + (f"; host read of src {reading} failed" if reading is not None else "")
                     + l1_ecc_halt_note(halts)
@@ -1024,7 +1064,7 @@ class NocIntegrityTest(OpTestBase):
         for k in range(n):
             record = list(words[k * RESULT_WORDS : (k + 1) * RESULT_WORDS])
             if record[0] in STATUS_TIMEOUTS:
-                d, addr = s.noc_dests(noc)[batch * MAX_DESTS + k]
+                d, addr = s.noc_dests(noc)[self.windows[noc][batch].offset + k]
                 logger.error(
                     f"NOC failure: {self._chip(device_id)} src {s} -> dst {d}{d.via} @{addr:#x} "
                     f"{self._noc_label(s, noc)}: {self._describe(record)}"
@@ -1037,7 +1077,7 @@ class NocIntegrityTest(OpTestBase):
         is kept over later clean ones, so a pass that is not a check cannot hide a failure."""
         i = self.chips[device_id]["sources"].index(s)
         for k in range(n):
-            key = (device_id, i, noc, batch * MAX_DESTS + k)
+            key = (device_id, i, noc, self.windows[noc][batch].offset + k)
             record = list(words[k * RESULT_WORDS : (k + 1) * RESULT_WORDS])
             kept = self.latched.get(key)
             if kept is None or is_clean(kept):
@@ -1064,7 +1104,7 @@ class NocIntegrityTest(OpTestBase):
         chip = self.chips[device_id]
         halts = {} if failed_read is not None else self._l1_ecc_halts(device_id, sources)
         for s in sources:
-            head = f"NOC hang: {self._chip(device_id)} src {s} noc {noc} batch {batch + 1}/{self.num_batches}"
+            head = f"NOC hang: {self._chip(device_id)} src {s} noc {noc} {self._batch_str(noc, batch)}"
             halted = f"; its BRISC is {halts[s]}" if s in halts else ""
             if s is failed_read:
                 logger.error(f"{head}: its host read failed, progress unknown")
@@ -1079,9 +1119,9 @@ class NocIntegrityTest(OpTestBase):
             except Exception as e:
                 logger.error(f"{head}: progress unreadable: {(str(e).splitlines() or [repr(e)])[0]}")
                 return halts
-            d_idx = batch * MAX_DESTS + d
+            d_idx = self.windows[noc][batch].offset + d
             dests = s.noc_dests(noc)
-            if d < MAX_DESTS and d_idx < len(dests):
+            if d < self.windows[noc][batch].size and d_idx < len(dests):
                 dest = f"dst {dests[d_idx][0]} @{dests[d_idx][1]:#x}"
             else:
                 dest = f"destination {d} of the batch (out of range)"
