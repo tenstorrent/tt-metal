@@ -42,21 +42,38 @@ Answer: no stretch. Both arms move as rigid layers with a step at a recess, not 
 - Not checked: one seed, one scene; landmarks picked by hand from the numbered sheets; no depth map, so "set back"
   rests on the step being clean, each side rigid and the gate behind being slower again.
 
-- TABLE.txt: part 1 (the track) appended at the end of section 6 at 05:47 EST; the copy before it is t1630-sc1/TABLE.before-1630.txt. Part 2 (sc1 rows) and table1611.py are still to do.
+- TABLE.txt: part 1 (the track) appended at the end of section 6 at 05:47 EST; the copy before it is t1630-sc1/TABLE.before-1630.txt. Part 2 (sc1 rows) and table1611.py: done at 06:45 EST, see below.
 - Other lanes at 05:46 EST: yyz2-d30u08 held by Quad, yyz2-d26u08 has no READY file, f201 and f302 have no leaves for this shape: stay on yyz2-c21u08.
 
+## Step 1 and 2 result: the background row holds on sc1 (06:50 EST 12-09)
+- Chain lane1630 of run 6199 ended `AFTER1630 DONE rc=0`. It got the yyz2-c21u08 lock after 38.3 min; ON job
+  `t1630-on-111033` 06:10:40-06:13:01 EST rc 0, OFF job `t1630-off-111033` from 06:13:07 EST in the same hold. The ssh
+  that drove hold try 1 ended rc 255 at 06:15:15 EST (282 s in) while OFF ran; the job on the box finished (OFF
+  run.log: 4 clips, buckets_seen [76800]); try 2 found both arms complete and rendered nothing. Fetched 06:20 EST, rows
+  on yyz2-c31u02 done 06:29 EST. Noise sha256 equal on and off per seed; ON buckets_seen [73728].
+- Rows (OUT/means-sc1.txt; ON/OFF, seeds 42, 43, 44, mean): bgstab ratio_own 0.992, 1.000, 1.003, mean 0.998 (line
+  1.10), three valid seeds, none outside: HOLD. Static share 0.862/0.863, 0.923/0.923, 0.869/0.866; swim 0.053/0.053 px
+  a frame. Held frames 0.0/0.0 on all. Pulse n/a on all three (under 2000 still pixels; cadence 1.04/1.04, 1.06/1.07,
+  1.05/1.05); task 1603 had no pulse read on the tracking shot either. Beside: flicker text x1.020 (seed 42 alone
+  x1.094), leaves x1.010, hitch x1.005, kept_min +0.016. First pass 17.88/18.34/18.18 dB, PCC 0.704/0.733/0.686.
+- By eye (read in run 6224: stills s42-1,3,5, s43-3,5, s44-3,5; 2x crops s42-f120, s43-f8, s43-f120, s44-f120; frame-step
+  sheet s44): no new artifact with the rung on; both arms sharp, lines straight; the arms are different samples
+  (other posters and window places). Frame-step max over median ON/OFF 1.41/1.44, 1.10/1.10, 1.43/1.37. Clips not
+  watched in motion. The look-<token>.txt headers carry task 1603's template words ("one seed (44) ... tracking shot
+  (prompt key mo)"): stale wording only; token, jobs, buckets, tree and noise in them are right.
+- Seconds (OUT/rows-sc1.txt, load1 35-40, OFF second in the hold): ON 14.531, 14.443, 14.366 (mean 14.447); OFF
+  15.044, 14.837, 14.816 (mean 14.899); ON 0.452 s faster; forward 2.035 against 2.100; each row adds up to its call.
+  Author's 10 s text 13.54 s: ON 0.91 s over (OFF 1.36). Tracking shot in task 1603: 14.582 / 14.929. Open cuts on
+  record (task 1612, 10 s 1344x768, same rung): decoder fidelity off -0.48 s measured; low-res first 2 forwards
+  -2.35 s on one seed, picture verdict open.
+- Verdict: holds on every line that reads; rung 73728 stays on at 10 s 1536x672; the fallback decision is not needed.
+- Written: TABLE.txt section 6 "TASK 1630, PART 2" (copy before it: t1630-sc1/TABLE.before-1630-part2.txt);
+  table1611.py entry and its NEVER RENDERED lines (commit 372f86e66d94); shapes-72/SHAPES-72.txt rebuilt (215 lines,
+  copy before: SHAPES-72.before-1630.txt); ROWS note; note to sulphur (queued, sha256 71aa8c2ca288, files as
+  86388fc07cf418e3); `ttp obligation progress o569` and the receipt.
+- Not checked: one sc1 prompt; the rule's seed 45; no VBench or sound verdict; pairs not watched in motion; pulse
+  unread; seconds under load on one box; open cuts not measured at 1536x672.
+- Ledger: entries 8550 (yyz2-c21u08) and 8552 (yyz2-c31u02) cover the files on the boxes; they expire in 7 days.
+
 ## Next step
-1. `tail -1 tt-project/state/runs/6199/lane1630.log` (the chain of run 6199; its rc file is lane1630.rc beside it).
-   `AFTER1630 DONE rc=0`: go to 2. Still "ttp lock: waiting for yyz2-c21u08": the holder was ttproject's post-land
-   check group (pid 3899164, shared, since 05:14 EST); if that pid is gone and the chain is not running any more
-   (`ttp detach --check` on the rc file), start it again: `ttp detach lane1630 --idle-ok "waits on the yyz2-c21u08 lock"
-   -- bash tt-project/t1630/lane1630.sh` (it skips what is fetched: marker tt-project/t1630/lane1630.fetched).
-2. Valid arms: run.log of each label under /home/smarton/fasth3/data/t1526/out/flash{on,off}-t1630-sc1/ shows bucket
-   73728 (ON) and 76800 (OFF), and the noise sha of each seed is the same in both.
-3. Read OUT=/home/smarton/fasth3/private/flash/text-rung-shapes/t1630-sc1: means-sc1.txt (background line: mean of
-   valid seeds at most 1.10, no seed outside, two valid seeds or more), rows-sc1.txt (seconds, load1; 6 x forward +
-   stages = call), look-<token>.txt per seed, pair-<token>.txt (PSNR, PCC), then stills/ and the pairs by eye.
-4. TABLE.txt: part 2 of the task-1630 block (sc1 rows) after part 1; tt-project/t1611/table1611.py entry
-   ("text", 10, "1536x672") and SHAPES-72.txt again; one ROWS note; the note to sulphur; `ttp obligation receipt o569`.
-5. A miss: change no code; the one decision is to key rung 73728 to 1344x768 and 768x1344 only (about 0.35 s a call
-   at 10 s 1536x672).
+None: the task is complete. Hand-off written in run 6224.
