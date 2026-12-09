@@ -53,6 +53,16 @@ constexpr auto max_fp32_mode = ReduceFp32Mode::Accurate;
 #else
 constexpr auto max_fp32_mode = ReduceFp32Mode::Fast;
 #endif
+#ifdef FP32_SFPU_PRE_EXP
+// exp of x - max(x), which is <= 0 or NaN: exp_nonpositive_tile gives exp_tile<false>'s result there, faster.
+ALWI void exp_sub_max_tile(std::uint32_t idst) {
+    if constexpr (EXP_APPROX) {
+        exp_tile<true>(idst);
+    } else {
+        exp_nonpositive_tile(idst);
+    }
+}
+#endif
 #ifdef FP32_SFPU_POST_EXP
 constexpr auto sum_fp32_mode = ReduceFp32Mode::Accurate;
 #else
@@ -131,7 +141,7 @@ void calc_numeric_stable(
         }
         exp_tile_init<EXP_APPROX>();
         for (std::uint32_t i = 0; i < n; ++i) {
-            exp_tile<EXP_APPROX>(i);
+            exp_sub_max_tile(i);
         }
 #ifdef FP32_SFPU_POST_EXP
         // Running row sum in the max slot (free after the subtract): 0 + e0 + e1 + ... in tile order, the order

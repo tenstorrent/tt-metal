@@ -39,6 +39,14 @@ constexpr auto sum_fp32_mode = ReduceFp32Mode::Accurate;
 #else
 constexpr auto sum_fp32_mode = ReduceFp32Mode::Fast;
 #endif
+// exp of x - max(x), which is <= 0 or NaN: exp_nonpositive_tile gives exp_tile<false>'s result there, faster.
+ALWI void exp_sub_max_tile(std::uint32_t idst) {
+    if constexpr (EXP_APPROX) {
+        exp_tile<true>(idst);
+    } else {
+        exp_nonpositive_tile(idst);
+    }
+}
 
 template <typename DFB>
 ALWI void copy_to_aux(DFB& dfb_obj, std::uint32_t tile) {
@@ -127,7 +135,7 @@ void exp_sum_row_pass(
         }
         exp_tile_init<EXP_APPROX>();
         for (std::uint32_t i = 0; i < n; ++i) {
-            exp_tile<EXP_APPROX>(i);
+            exp_sub_max_tile(i);
         }
         // aux_dst is free once the max is subtracted: it holds the running sum.
         if (t == 0) {
@@ -555,7 +563,7 @@ void kernel_main() {
             }
             exp_tile_init<EXP_APPROX>();
             for (std::uint32_t j = 0; j < n; ++j) {
-                exp_tile<EXP_APPROX>(j);
+                exp_sub_max_tile(j);
             }
         });
         dfb_src_obj.pop_front(block_w);

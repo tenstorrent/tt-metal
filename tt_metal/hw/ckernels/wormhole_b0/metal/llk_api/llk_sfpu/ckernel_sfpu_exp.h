@@ -226,12 +226,35 @@ constexpr auto EXP_FP32_LOG2E_LREG = sfpi::vConstFloatPrgm0;       // LREG12
 constexpr auto EXP_FP32_NEG_LN2_HI_LREG = sfpi::vConstFloatPrgm1;  // LREG13
 constexpr auto EXP_FP32_NEG_LN2_LO_LREG = sfpi::vConstFloatPrgm2;  // LREG14
 
-template <bool unsafe = false, bool base_two = false, typename K0 = float, typename K1 = float, typename K2 = float>
+// Coefficients of the polynomial for exp(f) on [-ln2/2, ln2/2], after the leading 1.37805939e-3f. Typed arguments, so a
+// row loop can keep them in LRegs: each costs two SFPLOADIs per row as a literal.
+constexpr float EXP_FP32_C5 = 8.37312452e-3f;  // 0x1.125edcp-7
+constexpr float EXP_FP32_C4 = 4.16695364e-2f;  // 0x1.555b5ap-5
+constexpr float EXP_FP32_C3 = 1.66664720e-1f;  // 0x1.555450p-3
+constexpr float EXP_FP32_C2 = 4.99999851e-1f;  // 0x1.fffff6p-2
+
+// nonpositive = true requires a <= 0, -inf or NaN: such a cannot overflow (e < 255 unless a is NaN, and then the
+// underflow result is already NaN), so the infinity is not added.
+template <
+    bool unsafe = false,
+    bool base_two = false,
+    bool nonpositive = false,
+    typename K0 = float,
+    typename K1 = float,
+    typename K2 = float,
+    typename C5 = float,
+    typename C4 = float,
+    typename C3 = float,
+    typename C2 = float>
 sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(
     sfpi::vFloat a,
     K0 k_log2e = EXP_FP32_LOG2E,
     K1 k_neg_ln2_hi = EXP_FP32_NEG_LN2_HI,
-    K2 k_neg_ln2_lo = EXP_FP32_NEG_LN2_LO) {
+    K2 k_neg_ln2_lo = EXP_FP32_NEG_LN2_LO,
+    C5 c5 = EXP_FP32_C5,
+    C4 c4 = EXP_FP32_C4,
+    C3 c3 = EXP_FP32_C3,
+    C2 c2 = EXP_FP32_C2) {
     sfpi::vInt i, e;
     sfpi::vFloat f, r, j, y;
     sfpi::vSMag16 sm;
@@ -257,10 +280,10 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(
 
     // approximate r = exp(f) on [-ln2/2, ln2/2]
     // interleaved with conversion of i from sign-mag to two's complement via abs and copysgn
-    r = r * f + 8.37312452e-3f;  // 0x1.125edcp-7
-    r = r * f + 4.16695364e-2f;  // 0x1.555b5ap-5
-    r = r * f + 1.66664720e-1f;  // 0x1.555450p-3
-    r = r * f + 4.99999851e-1f;  // 0x1.fffff6p-2
+    r = r * f + c5;
+    r = r * f + c4;
+    r = r * f + c3;
+    r = r * f + c2;
     i = sfpi::abs(sfpi::as<sfpi::vInt>(sm));
     y = r * f + 1.0f;
     i = sfpi::as<sfpi::vInt>(sfpi::copysgn(sfpi::as<sfpi::vFloat>(i), j));
@@ -285,10 +308,12 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(
         y *= 0.0f;
         e = sfpi::exexp(r, sfpi::ExponentMode::Biased) + i;
         v_if(e >= 1) {
-            // Overflow: y = infinity or NaN
-            // We add infinity to our underflow result to get the overflow result.
-            // If underflow was NaN, then NaN+inf = NaN.  Otherwise 0+inf = inf.
-            y += std::numeric_limits<float>::infinity();
+            if constexpr (!nonpositive) {
+                // Overflow: y = infinity or NaN
+                // We add infinity to our underflow result to get the overflow result.
+                // If underflow was NaN, then NaN+inf = NaN.  Otherwise 0+inf = inf.
+                y += std::numeric_limits<float>::infinity();
+            }
             v_if(e < 255) {
                 // y = 2**i * r
                 y = sfpi::setexp(r, e);
@@ -724,6 +749,34 @@ void calculate_exponential(const std::uint32_t exp_base_scale_factor = p_sfpu::k
             ITERATIONS == 8 || ITERATIONS == 32, "This version of exponential only supports 8 or 32 iterations.");
     }
 #endif
+}
+
+// Accurate exp for inputs <= 0, -inf or NaN, such as x - max(x): equal to calculate_exponential<false, ...> on those
+// inputs. With an fp32 DEST it skips the overflow infinity and loads the polynomial coefficients once, not on every row.
+template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+void calculate_exponential_nonpositive() {
+    if constexpr (!is_fp32_dest_acc_en) {
+        calculate_exponential<false, false, false, ITERATIONS>();
+    } else {
+        const sfpi::vFloat c5 = EXP_FP32_C5;
+        const sfpi::vFloat c4 = EXP_FP32_C4;
+        const sfpi::vFloat c3 = EXP_FP32_C3;
+        const sfpi::vFloat c2 = EXP_FP32_C2;
+#pragma GCC unroll 0
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat val = sfpi::dst_reg[0];
+            sfpi::dst_reg[0] = _sfpu_exp_fp32_accurate_<false, false, true>(
+                val,
+                EXP_FP32_LOG2E_LREG,
+                EXP_FP32_NEG_LN2_HI_LREG,
+                EXP_FP32_NEG_LN2_LO_LREG,
+                c5,
+                c4,
+                c3,
+                c2);
+            sfpi::dst_reg++;
+        }
+    }
 }
 
 // Inlined into the init, which would otherwise call this cold callee off its straight path.
