@@ -718,6 +718,7 @@ void ElfFile::Impl::Elf<Is64>::XIPify() {
     // the data segment (so putting .rodata in text is
     // problematic). If that proves insufficient here are some
     // ideas:
+    // See tenstorrent/tt-metal#67154.
 
     // * Insert fn boundaries from symbols of FNtype -- you'll
     //   need to tweak the fn address to not cause collisions in

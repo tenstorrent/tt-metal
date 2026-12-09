@@ -183,6 +183,7 @@ _ROW_BCAST_SHAPES = [
     ((2, 3, 64, 1), (1, 1, 1, 96)),
     ((1, 1, 1, 96), (2, 3, 64, 1)),
     ((2, 3, 64, 96), (1, 1, 1, 1)),
+    ((1, 1, 1, 1), (2, 3, 64, 96)),
     ((2, 3, 64, 96), (1, 1, 64, 1)),
 ]
 
@@ -207,3 +208,14 @@ def test_row_bcast_low_precision_inputs_fp32_output(device, in_dtype, op_name, a
     exact = op_name == "multiply" or in_dtype == ttnn.float32
     atol = 1e-5 if exact else 2**-8
     assert torch.allclose(out, ref, atol=atol, rtol=1e-5), f"max abs err {(out - ref).abs().max()}"
+
+
+def test_row_bcast_bf16_to_fp32_with_fused_relu(device):
+    a_host = torch.arange(-32, 32, dtype=torch.bfloat16).reshape(1, 1, 64, 1).expand(1, 1, 64, 32).contiguous()
+    b_host = torch.arange(-16, 16, dtype=torch.bfloat16).reshape(1, 1, 1, 32)
+    a = ttnn.from_torch(a_host, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    b = ttnn.from_torch(b_host, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    out = ttnn.add(a, b, dtype=ttnn.float32, activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)])
+
+    torch.testing.assert_close(ttnn.to_torch(out), torch.relu(a_host.float() + b_host.float()), atol=0, rtol=0)

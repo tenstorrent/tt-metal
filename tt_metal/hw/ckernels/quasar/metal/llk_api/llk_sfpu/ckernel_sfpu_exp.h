@@ -11,6 +11,7 @@
 
 #include "ckernel.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
@@ -213,10 +214,7 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_(sfpi::vFloat val) {
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 // Non-finite behaviour of this path:
-//   +NaN -> NaN    -NaN -> 0    +Inf -> +Inf    -Inf -> 0
-// -NaN diverges from Blackhole, which returns NaN for either sign: a negative-signed NaN drives i
-// negative, so the lane lands in the underflow arm. Derived from simulation of this routine, NOT
-// silicon-verified -- no Quasar target available.
+//   +-NaN -> NaN    +Inf -> +Inf    -Inf -> 0
 // unsafe = true drops the overflow/underflow guards, as the Blackhole template of the same name does;
 // only for callers that already bound the argument inside exp's finite range.
 //
@@ -285,8 +283,8 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a) {
 
 sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_unsafe_(sfpi::vFloat x) { return _sfpu_exp_fp32_accurate_<true>(x); }
 
-// 2^x with the overflow/underflow guards of the base-e form, for x that is not NaN. As in base e
-// above, -NaN lands in the underflow arm (0). The only caller, logaddexp2, zeroes NaN gaps first.
+// 2^x with the overflow/underflow guards of the base-e form, for x that is not NaN. The only caller,
+// logaddexp2, zeroes NaN gaps first.
 sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_base2_(sfpi::vFloat x) {
     return _sfpu_exp_fp32_accurate_</*unsafe=*/false, /*base_two=*/true>(x);
 }
@@ -316,14 +314,17 @@ struct ExpFp32Accurate {
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) { return _sfpu_exp_fp32_accurate_(x); }
 };
 
+// The fp32-accurate path runs only for a 32-bit result without APPROXIMATION_MODE; everything else is the LUT.
 template <bool APPROXIMATION_MODE, bool FP32_RESULT>
 using ExpAlgo = std::conditional_t<(!FP32_RESULT || APPROXIMATION_MODE), ExpHwLut, ExpFp32Accurate>;
 
-/**
- * @brief EXP over a Dest span.
- *
- * The fp32 accurate path runs only for a 32-bit Dest without APPROXIMATION_MODE; otherwise the HW LUT.
- */
+/** @brief Math of op::Exp on Dest and SrcS: a 32-bit result is an F32 layout. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Exp<APPROXIMATION_MODE>, LAYOUT> {
+    using type = ExpAlgo<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
+};
+
+/** @brief EXP over a Dest span; macro-path entry, HW-implied layout. */
 template <
     bool APPROXIMATION_MODE,
     bool EN_32BIT_DEST,
@@ -336,13 +337,7 @@ void calculate_exponential([[maybe_unused]] const std::uint32_t exp_base_scale_f
     LLK_ASSERT(
         exp_base_scale_factor == p_sfpu::kCONST_1_FP16B,
         "Scaling is not supported in the current version of exp on Quasar.");
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
-    using Algo = ExpAlgo<APPROXIMATION_MODE, EN_32BIT_DEST>;
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_unary_operands<Algo, 1 /*ITERATIONS*/>(Operand{}, Operand{});
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<ExpAlgo<APPROXIMATION_MODE, EN_32BIT_DEST>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 template <
@@ -413,8 +408,8 @@ inline void _exp_init_loadmacro_(
  * @note Owns EXP_LOADMACRO_REPLAY_SLOT and macro sequence 0.
  */
 template <sfpi::DataLayout LAYOUT>
-struct SrcsUnary<ExpHwLut, LAYOUT, SfpuImpl::LoadMacro>
-    : SfpuSrcsUnaryOp<SrcsUnary<ExpHwLut, LAYOUT, SfpuImpl::LoadMacro>> {
+struct SfpuSrcsOp<ExpHwLut, LAYOUT, SfpuImpl::LoadMacro>
+    : SfpuSrcsOpBase<SfpuSrcsOp<ExpHwLut, LAYOUT, SfpuImpl::LoadMacro>, 1 /*L1_INPUTS*/> {
     using Layout = SrcsLayout<LAYOUT>;
     static_assert(Layout::ops <= 4, "Replay cycles LREG0-3 (d & 3); >4 in-flight macros would reuse a live LREG");
 
@@ -422,11 +417,11 @@ struct SrcsUnary<ExpHwLut, LAYOUT, SfpuImpl::LoadMacro>
     static constexpr bool hw_clears_valids = true;
 
     static void init_op() {
-        // The folded store lands in the out slot: STORE_OFFSET is the in0 -> out distance in rows.
+        // The folded store lands in the out slot: STORE_OFFSET is the input -> out distance in rows.
         constexpr std::uint32_t store_offset =
-            static_cast<std::uint32_t>((Layout::out - Layout::in0) * ckernel::math::SFP_ROWS);
+            static_cast<std::uint32_t>((Layout::out - Layout::input(0)) * ckernel::math::SFP_ROWS);
         _exp_init_loadmacro_<store_offset>(
-            ckernel::math::SFPU_SRCS_BASE_ADDR + Layout::in0 * ckernel::math::SFP_ROWS,
+            ckernel::math::SFPU_SRCS_BASE_ADDR + Layout::input(0) * ckernel::math::SFP_ROWS,
             Layout::ops,
             Layout::sfpmem,
             Layout::sfpmem);
@@ -445,19 +440,10 @@ struct SrcsUnary<ExpHwLut, LAYOUT, SfpuImpl::LoadMacro>
 
 #endif
 
-template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE>
-using ExpSrcsAlgo = ExpAlgo<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
-
-/**
- * @brief SrcS EXP op type.
- *
- * @tparam IMPL: Sfpi or LoadMacro; LoadMacro needs the LUT path (APPROXIMATION_MODE or a 16-bit layout).
- */
-template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using ExpSrcs = SrcsUnary<
-    ExpSrcsAlgo<LAYOUT, APPROXIMATION_MODE>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, std::is_same_v<ExpSrcsAlgo<LAYOUT, APPROXIMATION_MODE>, ExpHwLut>>()>;
+// The LUT is the only exp math with a LoadMacro version: requesting LoadMacro needs APPROXIMATION_MODE or a
+// 16-bit layout. Declared outside the guard so a request still compiles to Sfpi under DISABLE_SFPLOADMACRO.
+template <>
+inline constexpr bool srcs_has_loadmacro<ExpHwLut> = true;
 
 }  // namespace sfpu
 }  // namespace ckernel
