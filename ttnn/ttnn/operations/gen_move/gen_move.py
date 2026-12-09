@@ -210,17 +210,36 @@ def _out_spec(input_tensor, out_mc):
 # ---------------------------------------------------------------------------
 # Host fast path (Perf 1): one lookup per call
 # ---------------------------------------------------------------------------
-# key -> [_Entry, ...]. The key holds only values that hash by value (MemoryConfig, page count, the
-# knob tuple); ttnn's TensorSpec / Shape / Tile hash by object id, so the entries under one key are told
-# apart by full TensorSpec equality (one C++ compare). An entry exists only for a (spec,
-# memory_config) pair that passed validate(), and holds everything the call needs: out spec, region,
-# plan, the program(s). The dynamic checks (type, device storage, allocated) run on every call.
+# memory_config -> [_Entry, ...], most recently used first. The key hashes by value (None or a
+# MemoryConfig); ttnn's TensorSpec / Shape / Tile hash by object id, so the entries
+# under one key are told apart by full TensorSpec equality (one C++ compare). An entry exists only for
+# a (spec, memory_config) pair that passed validate(), and holds everything the call needs: out spec,
+# region, plan, the program(s). The dynamic checks (type, device storage, allocated) run on every call.
 _FAST = {}
+
+
+class _KnobWatch(type(_pd)):
+    """The program-descriptor module's class: setting (or deleting) any of its attributes, which is
+    how tests and sweeps change a knob, empties _FAST, so a hit never reads the knobs."""
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        _FAST.clear()
+
+    def __delattr__(self, name):
+        super().__delattr__(name)
+        _FAST.clear()
+
+
+_pd.__class__ = _KnobWatch
 
 _raw_deallocate = ttnn._ttnn.operations.core.deallocate
 _raw_allocate = ttnn._ttnn.operations.core.allocate_tensor_on_device
 _raw_generic_op = ttnn._ttnn.operations.generic.generic_op
-_DEVICE_STORAGE = ttnn.StorageType.DEVICE
+_Tensor = ttnn.Tensor
+_MemoryConfig = ttnn.MemoryConfig
+# last_plan() of a program-free call (one shared dict; last_plan() callers only read it)
+_NO_PROGRAM_PLAN = {"plan": "no_program", "d": 0, "regime": None}
 
 
 class _Entry:
@@ -276,20 +295,14 @@ def _build_entry(input_tensor, memory_config):
     return e
 
 
-def _entry(input_tensor, memory_config):
-    # dynamic part of validate(): anything that would raise takes validate()'s own error
-    if not (
-        isinstance(input_tensor, ttnn.Tensor)
-        and (memory_config is None or isinstance(memory_config, ttnn.MemoryConfig))
-        and input_tensor.storage_type() == _DEVICE_STORAGE
-        and input_tensor.is_allocated()
-    ):
-        validate(input_tensor, memory_config)
-    spec = input_tensor.spec
-    key = (memory_config, input_tensor.buffer_num_pages(), _knobs(_pd))
+def _entry(input_tensor, memory_config, spec):
+    # The caller has checked the types and that input_tensor is an allocated device tensor, and
+    # inlines the common hit (the most recent entry of the bucket, registry unchanged).
+    key = memory_config  # the knobs: _FAST is emptied whenever one is set (_KnobWatch)
     bucket = _FAST.get(key)
     if bucket is not None:
-        for e in bucket:
+        # most recently used first: a repeated spec is one compare
+        for i, e in enumerate(bucket):
             if e.spec == spec:
                 # the registry may change between calls (tests narrow it): re-check the claim
                 if (
@@ -299,10 +312,12 @@ def _entry(input_tensor, memory_config):
                     or e.layout not in SUPPORTED["layout"]
                 ):
                     validate(input_tensor, memory_config)
+                if i:
+                    bucket.insert(0, bucket.pop(i))
                 return e
     validate(input_tensor, memory_config)
     e = _build_entry(input_tensor, memory_config)
-    _FAST.setdefault(key, []).append(e)
+    _FAST.setdefault(key, []).insert(0, e)
     return e
 
 
@@ -318,27 +333,47 @@ def _dispatch(out, topology, descriptor):
 # ---------------------------------------------------------------------------
 def gen_move(input_tensor: ttnn.Tensor, *, memory_config: ttnn.MemoryConfig | None = None) -> ttnn.Tensor:
     global _LAST_PLAN
-    e = _entry(input_tensor, memory_config)  # validates (fully on a miss)
+    # Dynamic part of validate(), merged into the source-address snapshot: buffer_address() raises
+    # RuntimeError (TT_FATAL) on a host or a released tensor; validate() then raises its own error
+    # of the same kind (RuntimeError), and wrong argument types take validate()'s TypeError.
+    if isinstance(input_tensor, _Tensor) and (memory_config is None or isinstance(memory_config, _MemoryConfig)):
+        try:
+            src_addr = input_tensor.buffer_address()
+        except RuntimeError:
+            validate(input_tensor, memory_config)
+            raise
+    else:
+        validate(input_tensor, memory_config)
+    spec = input_tensor.spec
+    bucket = _FAST.get(memory_config)
+    e = bucket[0] if bucket else None
+    if (
+        e is None
+        or not e.spec == spec
+        or INPUT_TAGGERS
+        or EXCLUSIONS
+        or e.dtype not in SUPPORTED["dtype"]
+        or e.layout not in SUPPORTED["layout"]
+    ):
+        e = _entry(input_tensor, memory_config, spec)  # validates (fully on a miss)
 
     # Snapshot (before the release; nothing is allocated here).
     device = input_tensor.device()
-    src_addr = input_tensor.buffer_address()
 
-    # Release, then allocate immediately (nothing in between).
+    # Release, then allocate immediately (nothing in between). force=True always releases a device
+    # tensor (Tensor::deallocate tombstones the storage), so no is_allocated() re-check.
     _raw_deallocate(input_tensor, True)
-    if input_tensor.is_allocated():
-        raise RuntimeError("gen_move: input_tensor storage could not be released")
     out = _raw_allocate(e.out_spec, device)
 
     if e.no_program:
-        _LAST_PLAN = {"plan": "no_program", "d": 0, "regime": None}
+        _LAST_PLAN = _NO_PROGRAM_PLAN
         return out
 
     dst_addr = out.buffer_address()
     d = dst_addr - src_addr
     if not e.relayout:
         if d == 0:
-            _LAST_PLAN = {"plan": "no_program", "d": 0, "regime": None}
+            _LAST_PLAN = _NO_PROGRAM_PLAN
             return out
         if e.dram_sharded and not DRAM_SHARDED_MOVES:
             # Stock refuses a DRAM-sharded move that has to copy (after the release, as here).
