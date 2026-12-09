@@ -24,8 +24,7 @@
 // Uncached only on DM cores. A TRISC caches reads through it, so it must call invalidate_l1_cache() before reading
 // another core's write.
 FORCE_INLINE volatile uint8_t* dfb_l1_uncached_byte_ptr(uintptr_t cached_l1_addr) {
-    return reinterpret_cast<volatile uint8_t*>(
-        static_cast<uintptr_t>(MEM_L1_UNCACHED_BASE) + (cached_l1_addr - static_cast<uintptr_t>(MEM_L1_BASE)));
+    return reinterpret_cast<volatile uint8_t*>(cached_l1_addr + MEM_L1_UNCACHED_OFFSET);
 }
 
 FORCE_INLINE volatile uint32_t* dfb_l1_uncached_u32_ptr(uintptr_t cached_l1_addr) {

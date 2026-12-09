@@ -150,6 +150,29 @@ void SetKernelTextOffsets(
     }
 }
 
+void ShiftKernelTextOffsetsToEthCce(
+    dev_msgs::launch_msg_t& launch_msg,
+    const Hal& hal,
+    const tt::Cluster& cluster,
+    uint32_t programmable_core_type_index,
+    ChipId device_id,
+    const CoreCoord& virtual_core) {
+    const HalProgrammableCoreType programmable_core_type = hal.get_programmable_core_type(programmable_core_type_index);
+    if (programmable_core_type != HalProgrammableCoreType::IDLE_ETH) {
+        return;
+    }
+    const uint32_t eth_cce = cluster.get_eth_cce(device_id, virtual_core);
+    if (eth_cce == 0) {
+        return;
+    }
+    const uint32_t cce_base = eth_cce * hal.get_dev_size(programmable_core_type, HalL1MemAddrType::BASE);
+    for (uint32_t& kernel_text_offset : launch_msg.view().kernel_config().kernel_text_offset()) {
+        if (kernel_text_offset != 0) {
+            kernel_text_offset += cce_base;
+        }
+    }
+}
+
 void PrepareProgram(IDevice& device, Program& program) {
 #ifdef TT_METAL_USE_EMULE
     if (MetalContext::instance(extract_context_id(&device)).get_cluster().get_target_device_type() !=
@@ -539,6 +562,8 @@ void LaunchProgramAsync(
                 tt::llrt::send_reset_go_signal(MetalEnvAccessor(metal_ctx.get_env()).impl(), device_id, physical_core);
             }
 
+            ShiftKernelTextOffsetsToEthCce(
+                launch_msg, hal, metal_ctx.get_cluster(), programmable_core_type_index, device_id, physical_core);
             WriteLaunchMsgToCore(
                 device,
                 physical_core,

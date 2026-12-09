@@ -35,7 +35,7 @@ struct CachedSemaphore {
 // kernels/threads works.
 __attribute__((always_inline)) inline std::uint32_t* cached_pool_row(std::uint32_t id) {
     return reinterpret_cast<std::uint32_t*>(
-        static_cast<std::uintptr_t>(MEM_SEM_CACHED_POOL_BASE) + id * MEM_SEM_CACHED_POOL_ROW);
+        static_cast<std::uintptr_t>(ETH_CCE_LOCAL_BASE) + MEM_SEM_CACHED_POOL_BASE + id * MEM_SEM_CACHED_POOL_ROW);
 }
 
 template <ProgrammableCoreType core_type>

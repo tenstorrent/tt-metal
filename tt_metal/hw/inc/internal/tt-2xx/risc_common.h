@@ -423,6 +423,8 @@ inline __attribute__((interrupt, hot)) void synchronous_exception_handler() {
 constexpr uint32_t INTERRUPT_TABLE_BASE = MEM_DISPATCH_INTERRUPT_TABLE_BASE;
 #elif defined(COMPILE_FOR_DRISC)
 constexpr uint32_t INTERRUPT_TABLE_BASE = MEM_DRISC_INTERRUPT_TABLE_BASE;
+#elif defined(COMPILE_FOR_IDLE_ERISC)
+constexpr uint32_t INTERRUPT_TABLE_BASE = ETH_CCE_LOCAL_BASE + MEM_IERISC_INTERRUPT_TABLE_BASE;
 #else
 constexpr uint32_t INTERRUPT_TABLE_BASE = MEM_INTERRUPT_TABLE_BASE;
 #endif
@@ -466,7 +468,7 @@ inline __attribute__((always_inline)) void setup_isr_csrs() {
     // Register handlers for interrupts in the interrupt table
     register_handler_for_interrupt(SYNC_INTERRUPT_INDEX, synchronous_exception_handler);
     // A CCE has no tile counters, and its firmware defines no g_txn_dfb_descriptor for this handler.
-#if !defined(COMPILE_FOR_DRISC)
+#if !defined(COMPILE_FOR_DRISC) && !defined(COMPILE_FOR_IDLE_ERISC)
     register_handler_for_interrupt(ROCC_INTERRUPT_INDEX, dfb_implicit_sync_handler);
 #endif
     // point mtvec to the interrupt table and verify it
