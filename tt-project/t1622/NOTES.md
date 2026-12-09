@@ -120,3 +120,9 @@ thousandths), same picture, both arms darken ~37 levels; fl15-768x1344 3 MISS, b
 Left, in order: (a) section 7 of table1622.py names the 1280 pairs, rebuild, re-copy, tp-commit; (b) `ttp note ROWS`;
 (c) tt-project/t1611/table1611.py: four RENDERED entries + NEVER RENDERED line, rebuild SHAPES-72.txt, tp-commit;
 (d) one `ttp note --to sulphur`; (e) `ttp obligation receipt o569`; (f) ledger 8521; (g) tp-commit --check, result.json.
+
+## Run 6243, end state (2026-12-09 about 08:05 EST)
+All done: TABLE.txt rebuilt (158 lines, names the 1280 px portrait pairs); ROWS note sent; tt-project/t1611/table1611.py carries the
+four rows (865566d7a8b2) and SHAPES-72.txt is rebuilt; note to sulphur 04cbb8a361aea2d4 (text: scratch/sulphur-note.txt);
+receipt on o569 filed; lane files on yyz2-c21u08 removed and ledger 8521 closed (blx04 keeps /home/smarton/fasth3/data/t1622/out).
+Nothing is left for this task. Next, the coordinator's to queue: canvas key on rung 77824 for 768x1344 or seeds 42, 43 first.
