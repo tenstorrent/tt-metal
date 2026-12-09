@@ -6,9 +6,11 @@
 CPU reference (bf16, the public reference code):
 
 - test_dit_blocks: single blocks at 2048x2048 (16384 image tokens + caption) — noise refiner, context refiner, main
-  layers — from the reference's own block inputs; matmuls at HiFi2 and HiFi4.
+  layers — from the reference's own block inputs; matmuls at HiFi2 and HiFi4 (MING_DIT_MATMUL, default hifi4, is gated).
 - test_dit_forward: the whole DiT forward at 2048x2048 (step 0 and step 6), checked stage by stage and at the
-  velocity output, with the warm device time of one forward.
+  velocity output, with the warm device time of one forward. The velocity is gated against the same DiT run in fp32
+  (MING_REF_FP32) with the bf16 reference's own distance from it as the floor; fp32 and bf16 residual variants, only
+  the default (fp32) gated.
 - test_dit_forward_512: the whole forward at 512x512 for both spec prompts (caption lengths 324 and 319), checked
   after every main layer (error growth) and at the output.
 
@@ -39,12 +41,12 @@ from models.tt_dit.utils import tensor as tensor_utils
 from models.tt_dit.utils.substate import substate
 from models.tt_dit.utils.test import line_params_req_exact_devices
 
-RUN = Path("/data/losullivan/dit-runs/ming-image/ming-image-20261207-222550")
-MING_WEIGHTS = Path(os.environ.get("MING_WEIGHTS", RUN / "weights/Ming-Image-0.2-Design"))
-MING_REF = Path(os.environ.get("MING_REF", RUN / "reference/cpu"))
-MING_REF_DIT = Path(os.environ.get("MING_REF_DIT", RUN / "reference/cpu-dit2048"))
+MING_WEIGHTS = Path(os.environ.get("MING_WEIGHTS", "Ming-Image-0.2-Design"))
+_REFERENCE = MING_WEIGHTS.parent.parent / "reference"  # <root>/weights/<checkpoint> -> <root>/reference
+MING_REF = Path(os.environ.get("MING_REF", _REFERENCE / "cpu"))
+MING_REF_DIT = Path(os.environ.get("MING_REF_DIT", _REFERENCE / "cpu-dit2048"))
 # the same forwards with the DiT in fp32 (reference/ming_dit_fp32_reference.py): the bf16 floor
-MING_REF_FP32 = Path(os.environ.get("MING_REF_FP32", RUN / "reference/cpu-dit-fp32"))
+MING_REF_FP32 = Path(os.environ.get("MING_REF_FP32", _REFERENCE / "cpu-dit-fp32"))
 FLOOR_MARGIN = 1.1
 
 PCC_BAR = 0.9999
