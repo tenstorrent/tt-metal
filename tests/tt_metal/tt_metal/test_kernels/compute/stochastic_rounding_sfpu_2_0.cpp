@@ -29,7 +29,9 @@ void kernel_main() {
         dfb_out.reserve_back(1);
         tile_regs_acquire();
         dfb_in.wait_front(1);
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
         copy_tile(in_id, 0, 0);
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
         stochastic_round_tile(0);
         tile_regs_commit();
         tile_regs_wait();
