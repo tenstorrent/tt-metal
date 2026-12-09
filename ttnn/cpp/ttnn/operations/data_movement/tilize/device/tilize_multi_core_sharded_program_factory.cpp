@@ -144,6 +144,11 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreShardedProgramFactory::c
             compute_cfg_gen2.enable_32_bit_dest = true;
             compute_cfg_gen2.unpack_modes.insert({INPUT_DFB, UnpackMode::UnpackToDest});
         }
+        // Quasar's packer can't write a 16-bit Dest into a Float32 tile, so a FLOAT32 output needs a
+        // 32-bit Dest (#68925).
+        if (output.dtype() == DataType::FLOAT32) {
+            compute_cfg_gen2.enable_32_bit_dest = true;
+        }
         compute_hw = compute_cfg_gen2;
     }
     KernelSpec compute{
