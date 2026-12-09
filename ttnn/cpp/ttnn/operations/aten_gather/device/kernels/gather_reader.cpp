@@ -217,7 +217,9 @@ void kernel_main() {
             gsb[j] = GsBlock::load(rt::GS_BLOCK0 + GsBlock::WORDS * j);
         }
     }
-    auto gs_shared = [&](uint32_t n) -> bool { return gs_share && n < 2 && gsb[n].p1 - gsb[n].p0 >= 2; };
+    auto gs_shared = [&](uint32_t n) -> bool {
+        return gs_share && n < ::aten_gather::GS_BLOCKS && gsb[n].p1 - gsb[n].p0 >= 2;
+    };
     if (g.core_num == 0) {
         return;  // the host never leaves a core of a shared stage without output tiles
     }

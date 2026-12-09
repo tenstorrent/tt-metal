@@ -26,21 +26,23 @@
 
 struct GsBlock {
     static constexpr uint32_t MASK_WORDS = ::aten_gather::GS_MASK_WORDS;  // groups of <= 128 participants
-    static constexpr uint32_t WORDS = ::aten_gather::GS_BLOCK_WORDS;      // the 7 scalars below, then the mask
+    static constexpr uint32_t WORDS = ::aten_gather::GS_BLOCK_WORDS;      // the scalars below, then the mask
     uint32_t p0, p1, first_slot, u0, nu, off, bytes;
     uint32_t mask[MASK_WORDS];
 
+    // The block whose words start at per-core arg `a` (word offsets: aten_gather_args.hpp gs_block).
     static GsBlock load(uint32_t a) {
+        namespace word = ::aten_gather::gs_block;
         GsBlock b;
-        b.p0 = get_arg_val<uint32_t>(a++);
-        b.p1 = get_arg_val<uint32_t>(a++);
-        b.first_slot = get_arg_val<uint32_t>(a++);
-        b.u0 = get_arg_val<uint32_t>(a++);
-        b.nu = get_arg_val<uint32_t>(a++);
-        b.off = get_arg_val<uint32_t>(a++);
-        b.bytes = get_arg_val<uint32_t>(a++);
-        for (uint32_t w = 0; w < MASK_WORDS; ++w) {
-            b.mask[w] = get_arg_val<uint32_t>(a++);
+        b.p0 = get_arg_val<uint32_t>(a + word::P0);
+        b.p1 = get_arg_val<uint32_t>(a + word::P1);
+        b.first_slot = get_arg_val<uint32_t>(a + word::FIRST_SLOT);
+        b.u0 = get_arg_val<uint32_t>(a + word::U0);
+        b.nu = get_arg_val<uint32_t>(a + word::NU);
+        b.off = get_arg_val<uint32_t>(a + word::OFF);
+        b.bytes = get_arg_val<uint32_t>(a + word::BYTES);
+        for (uint32_t m = 0; m < MASK_WORDS; ++m) {
+            b.mask[m] = get_arg_val<uint32_t>(a + word::MASK + m);
         }
         return b;
     }

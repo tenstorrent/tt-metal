@@ -151,8 +151,21 @@ GatherGeometry gather_geometry(
 Regime select_variant(
     GatherMode mode, const ttnn::Shape& x_shape, const ttnn::Shape& index_shape, uint32_t dim, uint32_t elem_bytes);
 
+// Which factory a call takes: the realization and, for the span realization, its NoC read split.
+struct RealizationChoice {
+    Realization realization = Realization::RowGatherSpan;
+    bool split_read_nocs = false;
+};
+
+// The realization of a call from integers alone (mode, dim, shapes, x's dtype, page size and buffer type,
+// the device's fixed grid and DRAM banks): no rectangles, assignments, CB sizing or memo.
+// select_program_factory runs it on every call, a program-cache hit included; the planner decides the
+// realization with the same predicates.
+RealizationChoice choose_realization(const AtenGatherParams& attrs, const Tensor& x, const Tensor& index);
+
 // The whole plan of a call (the regime's descriptor inputs), memoized on what it reads (mode, dim, shapes, padded
 // shapes, dtypes, x's buffer type, output page count / size, the device). `output` is the tensor the op writes.
+// Only a program-cache miss reaches it (the factories' create_descriptor).
 const AtenGatherPlan& solve_plan(
     const AtenGatherParams& attrs, const Tensor& x, const Tensor& index, const Tensor& output);
 

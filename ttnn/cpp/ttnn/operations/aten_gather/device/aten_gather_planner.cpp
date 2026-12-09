@@ -79,6 +79,14 @@ uint64_t prod_range(const Dims& d, size_t begin, size_t end) {
     return p;
 }
 
+uint64_t shape_prod(const ttnn::Shape& s, size_t begin, size_t end) {
+    uint64_t p = 1;
+    for (size_t i = begin; i < end; ++i) {
+        p *= s[static_cast<int32_t>(i)];
+    }
+    return p;
+}
+
 uint32_t lead_dims(const Dims& d) { return d.size() >= 2 ? static_cast<uint32_t>(d.size() - 2) : 0U; }
 
 uint32_t tiles_along(uint32_t n, uint32_t tile) { return tt::div_up(n, tile); }
@@ -128,6 +136,20 @@ std::array<uint32_t, 2 * ::aten_gather::MAX_MAP_DIMS> map_args(const std::vector
     return out;
 }
 
+// gather_cols: whether the staged row keeps compact faces (whole faces would pass the resident budget).
+bool cols_compact(uint32_t out_rows, uint32_t x_col_tiles, uint32_t face_bytes) {
+    const uint32_t halves = std::min(kTileH, out_rows) > kFaceH ? 2 : 1;
+    return uint64_t{halves} * x_col_tiles * 2 * face_bytes > RESIDENT_BUDGET_BYTES;
+}
+
+// _dense_picks: whether a gather_cols block is sparse in picks, so the call takes the direct realization.
+bool gather_cols_direct(uint32_t out_rows, uint32_t x_col_tiles, bool compact, uint32_t index_cols) {
+    const uint32_t vr = std::min(kTileH, out_rows);
+    const uint32_t halves = vr > kFaceH ? 2 : 1;
+    const uint32_t stage_reads = halves * x_col_tiles * (compact ? 2U : 1U);
+    return !(static_cast<double>(vr) * index_cols > kDirectMaxRatio * stage_reads);
+}
+
 // gather_geometry on dims; the stage bytes also as 64-bit (the budget comparison never wraps).
 std::pair<GatherGeometry, uint64_t> geometry_of(
     Regime regime, const Dims& x_shape, const Dims& index_shape, uint32_t d, uint32_t elem_bytes) {
@@ -170,7 +192,7 @@ std::pair<GatherGeometry, uint64_t> geometry_of(
         const uint32_t vr_max = std::min(kTileH, out_rows);
         const uint32_t halves = vr_max > kFaceH ? 2 : 1;
         uint64_t face_stride = face_bytes;
-        if (uint64_t{halves} * x_col_tiles * 2 * face_stride > RESIDENT_BUDGET_BYTES) {
+        if (cols_compact(out_rows, x_col_tiles, face_bytes)) {
             g.compact = 1;
             face_stride = std::max(LANDING_ALIGN_BYTES, pow2_at_least(std::min(vr_max, kFaceH) * face_row_bytes));
         }
@@ -208,22 +230,12 @@ std::pair<GatherGeometry, uint64_t> geometry_of(
     return {g, stage};
 }
 
-Regime select_regime(GatherMode mode, const Dims& x_shape, const Dims& index_shape, uint32_t d, uint32_t elem_bytes) {
-    const auto rank = static_cast<uint32_t>(x_shape.size());
+// select_variant's regime from the indexed dim alone (select_regime adds the resident budget).
+Regime regime_of(GatherMode mode, uint32_t rank, uint32_t d) {
     const bool cols = d + 1 == rank;
     const bool rows = d + 2 == rank;
     if (mode == GatherMode::Gather) {
-        const Regime regime = cols ? Regime::GatherCols : rows ? Regime::GatherRows : Regime::GatherOuter;
-        const uint64_t stage = geometry_of(regime, x_shape, index_shape, d, elem_bytes).second;
-        if (stage > RESIDENT_BUDGET_BYTES) {
-            throw SupportRefusal(fmt::format(
-                "aten_gather: {} stages {} B per block, over the {}-B resident budget (the streamed regime is "
-                "deferred)",
-                regime_name(regime),
-                stage,
-                RESIDENT_BUDGET_BYTES));
-        }
-        return regime;
+        return cols ? Regime::GatherCols : rows ? Regime::GatherRows : Regime::GatherOuter;
     }
     if (rows) {
         return Regime::RowGather;
@@ -235,6 +247,22 @@ Regime select_regime(GatherMode mode, const Dims& x_shape, const Dims& index_sha
         return Regime::ColSelect;
     }
     TT_THROW("aten_gather: unreachable: validate() refused the cell");
+}
+
+Regime select_regime(GatherMode mode, const Dims& x_shape, const Dims& index_shape, uint32_t d, uint32_t elem_bytes) {
+    const Regime regime = regime_of(mode, static_cast<uint32_t>(x_shape.size()), d);
+    if (mode == GatherMode::Gather) {
+        const uint64_t stage = geometry_of(regime, x_shape, index_shape, d, elem_bytes).second;
+        if (stage > RESIDENT_BUDGET_BYTES) {
+            throw SupportRefusal(fmt::format(
+                "aten_gather: {} stages {} B per block, over the {}-B resident budget (the streamed regime is "
+                "deferred)",
+                regime_name(regime),
+                stage,
+                RESIDENT_BUDGET_BYTES));
+        }
+    }
+    return regime;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -296,6 +324,18 @@ std::vector<CoreWork> work_assignment(const CoreRangeSet& rect, uint32_t num_til
     return out;
 }
 
+// Walk position k of work_assignment in closed form, over a rectangle of gx columns and num_cores <= num_tiles
+// cores: its rectangle column and its units (num_tiles / num_cores each, the first num_tiles % num_cores one more).
+struct WalkSlot {
+    uint32_t column, first, count;
+};
+
+WalkSlot walk_slot(uint32_t k, uint32_t gx, uint32_t num_cores, uint32_t num_tiles) {
+    const uint32_t per = num_tiles / num_cores;
+    const uint32_t rem = num_tiles % num_cores;
+    return WalkSlot{k % gx, (k * per) + std::min(k, rem), per + (k < rem ? 1U : 0U)};
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The call's inputs
 // ---------------------------------------------------------------------------------------------------------------
@@ -343,45 +383,61 @@ std::pair<uint32_t, uint32_t> noc_xy(const Ctx& c, const CoreCoord& logical) {
 // row_gather
 // ---------------------------------------------------------------------------------------------------------------
 
+// The fields of _row_gather_geometry and _column_geometry that come from the shapes, x's dtype and page size,
+// integers only. choose_realization reads them on every call; row_gather_geometry completes them on a miss
+// (and checks num_tiles, here the product, against the output's page count).
+RowGatherGeometry row_gather_counts(GatherMode mode, const Tensor& x, const Tensor& index) {
+    const ttnn::Shape& xs = x.logical_shape();
+    const ttnn::Shape& is = index.logical_shape();
+    RowGatherGeometry g;
+    g.elem_bytes = x.element_size();
+    g.face_row_bytes = kFaceW * g.elem_bytes;
+    g.face_bytes = kFaceH * kFaceW * g.elem_bytes;
+    g.x_page_bytes = static_cast<uint32_t>(x.buffer()->aligned_page_size());
+    g.table_rows = xs[-2];
+    g.tensor_rows = is[-1];
+    g.tensor_row_tiles = tiles_along(g.tensor_rows, kTileH);
+    g.tensor_col_tiles = x.padded_shape()[-1] / kTileW;
+    g.last_cols = last_valid(xs[-1], kTileW);
+    if (mode == GatherMode::Embedding) {
+        g.num_matrices = static_cast<uint32_t>(shape_prod(is, 0, is.rank() - 1));
+        g.ids_rows = g.num_matrices;
+        g.x_matrix_pages = 0;
+    } else {
+        g.num_matrices = static_cast<uint32_t>(shape_prod(xs, 0, xs.rank() - 2));
+        g.ids_rows = 1;
+        g.x_matrix_pages = tiles_along(xs[-2], kTileH) * g.tensor_col_tiles;
+    }
+    g.num_tiles = g.num_matrices * g.tensor_row_tiles * g.tensor_col_tiles;
+    // _column_geometry
+    g.x_tile_rows = tiles_along(g.table_rows, kTileH);
+    g.n_x_mats = mode == GatherMode::Embedding ? 1U : g.num_matrices;
+    g.mpk = g.num_matrices / g.n_x_mats;
+    g.keys = g.n_x_mats * g.tensor_col_tiles;
+    g.units_per_key = g.mpk * g.tensor_row_tiles;
+    g.col_bytes = g.x_tile_rows * g.x_page_bytes;
+    return g;
+}
+
 RowGatherGeometry row_gather_geometry(const Ctx& c) {
     const DtypeGeo dg = dtype_geometry(c);
-    RowGatherGeometry g;
-    g.elem_bytes = dg.elem_bytes;
-    g.face_row_bytes = dg.face_row_bytes;
-    g.face_bytes = dg.face_bytes;
-    g.x_page_bytes = dg.x_page_bytes;
+    RowGatherGeometry g = row_gather_counts(c.attrs.mode, c.x, c.index);
     g.ids_face_row_bytes = dg.ids_face_row_bytes;
     g.ids_face_bytes = dg.ids_face_bytes;
     g.ids_span_bytes = dg.ids_span_bytes;
     g.ids_key_bytes = dg.ids_key_bytes;
     g.index_page_bytes = dg.index_page_bytes;
-    const Dims& xs = c.x_shape;
     const Dims& is = c.index_shape;
-    g.table_rows = from_end(xs, 2);
-    g.tensor_rows = from_end(is, 1);
-    g.tensor_row_tiles = tiles_along(g.tensor_rows, kTileH);
-    g.tensor_col_tiles = from_end(c.out_padded, 1) / kTileW;
-    TT_FATAL(from_end(c.x_padded, 1) / kTileW == g.tensor_col_tiles, "x and output share the tile columns");
-    g.last_cols = last_valid(from_end(xs, 1), kTileW);
-    if (c.attrs.mode == GatherMode::Embedding) {
-        g.num_matrices = static_cast<uint32_t>(prod_range(is, 0, is.size() - 1));
-        g.ids_rows = g.num_matrices;
-        g.x_matrix_pages = 0;
-    } else {
-        g.num_matrices = static_cast<uint32_t>(prod_range(xs, 0, xs.size() - 2));
-        g.ids_rows = 1;
-        g.x_matrix_pages = tiles_along(from_end(xs, 2), kTileH) * g.tensor_col_tiles;
-    }
+    TT_FATAL(from_end(c.out_padded, 1) / kTileW == g.tensor_col_tiles, "x and output share the tile columns");
     g.ids_b = is.size() >= 2 ? from_end(is, 2) : 1U;
     g.ids_row_tiles = from_end(c.index_padded, 2) / kTileH;
     g.ids_col_tiles = from_end(c.index_padded, 1) / kTileW;
     TT_FATAL(g.ids_row_tiles == tiles_along(g.ids_b, kTileH), "index padded shape {}", c.index.padded_shape());
     TT_FATAL(g.ids_col_tiles == g.tensor_row_tiles, "index padded shape {}", c.index.padded_shape());
-    g.num_tiles = output_pages(c);
     TT_FATAL(
-        g.num_tiles == g.num_matrices * g.tensor_row_tiles * g.tensor_col_tiles,
+        output_pages(c) == g.num_tiles,
         "row_gather: {} output pages vs {} matrices x {} x {} tiles",
-        g.num_tiles,
+        output_pages(c),
         g.num_matrices,
         g.tensor_row_tiles,
         g.tensor_col_tiles);
@@ -395,13 +451,6 @@ RowGatherGeometry row_gather_geometry(const Ctx& c) {
     }
     g.slot_bytes = tt::round_up(g.span_bytes + max_landing_shift, LANDING_ALIGN_BYTES);
     g.tile_bytes = output_page_bytes(c);
-    // _column_geometry
-    g.x_tile_rows = tiles_along(g.table_rows, kTileH);
-    g.n_x_mats = c.attrs.mode == GatherMode::Embedding ? 1U : g.num_matrices;
-    g.mpk = g.num_matrices / g.n_x_mats;
-    g.keys = g.n_x_mats * g.tensor_col_tiles;
-    g.units_per_key = g.mpk * g.tensor_row_tiles;
-    g.col_bytes = g.x_tile_rows * g.x_page_bytes;
     TT_FATAL(g.keys * g.units_per_key == g.num_tiles, "row_gather: keys x units per key != output tiles");
     return g;
 }
@@ -439,29 +488,38 @@ bool span_rows(const RowGatherGeometry& g, CoreCoord grid) {
            g.x_tile_rows > NOC_MAX_TRANSACTION_ID_COUNT || !grouped_plan(g, grid).has_value();
 }
 
-bool split_read_nocs(
-    const Ctx& c, const RowGatherGeometry& g, const std::vector<CoreWork>& assignment, uint32_t gx, uint32_t x0) {
+// The banks x's pages interleave over: the DRAM banks, or one per worker core for an L1 x.
+uint32_t read_banks(const tt::tt_metal::IDevice& device, tt::tt_metal::BufferType x_buffer_type, CoreCoord grid) {
+    if (x_buffer_type == tt::tt_metal::BufferType::DRAM) {
+        const CoreCoord dram = device.dram_grid_size();
+        return static_cast<uint32_t>(dram.x * dram.y);
+    }
+    return static_cast<uint32_t>(grid.x * grid.y);
+}
+
+// _split_read_nocs over the walk of a gx x gy rectangle in closed form (walk_slot); the west half is its first
+// gx / 2 columns.
+bool split_read_nocs(const RowGatherGeometry& g, uint32_t gx, uint32_t gy, uint32_t num_banks) {
     const uint64_t spans = uint64_t{g.num_matrices} * g.tensor_rows * g.tensor_col_tiles;
     const double rows_per_tile = static_cast<double>(g.tensor_rows) / g.tensor_row_tiles;
     if (gx < 2 || spans < kNocSplitMinSpans || rows_per_tile < kNocSplitMinRows) {
         return false;
     }
-    uint32_t num_banks = 0;
-    if (c.x.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM) {
-        const CoreCoord dram = c.device->dram_grid_size();
-        num_banks = static_cast<uint32_t>(dram.x * dram.y);
-    } else {
-        num_banks = static_cast<uint32_t>(c.grid.x * c.grid.y);
-    }
     if (g.tensor_col_tiles % num_banks != 0) {
         return true;  // a span's bank depends on its id: every bank is read through both NoCs
     }
+    // num_banks divides tensor_col_tiles, so unit u reads bank u % tensor_col_tiles % num_banks = u % num_banks
+    const uint32_t num_cores = gx * gy;
+    if (g.num_tiles / num_cores >= num_banks) {
+        return true;  // every core reads every bank, and both halves hold cores
+    }
     std::vector<bool> west(num_banks, false);
     std::vector<bool> east(num_banks, false);
-    for (const CoreWork& w : assignment) {
-        auto& side = (w.core.x - x0 < gx / 2) ? west : east;
-        for (uint32_t u = w.first; u < w.first + w.count; ++u) {
-            side[u % g.tensor_col_tiles % num_banks] = true;
+    for (uint32_t k = 0; k < num_cores; ++k) {
+        const WalkSlot s = walk_slot(k, gx, num_cores, g.num_tiles);
+        auto& side = (s.column < gx / 2) ? west : east;
+        for (uint32_t u = s.first; u < s.first + s.count; ++u) {
+            side[u % num_banks] = true;
         }
     }
     for (uint32_t b = 0; b < num_banks; ++b) {
@@ -472,13 +530,26 @@ bool split_read_nocs(
     return false;
 }
 
+// The span realization's DIRECT_READS_4B and _sparse_write predicates.
+bool span_direct(const RowGatherGeometry& g) { return g.face_row_bytes % LANDING_ALIGN_BYTES == 0; }
+
+bool span_sparse_write(const RowGatherGeometry& g) {
+    return !span_direct(g) && g.last_cols == kTileW && g.tensor_rows <= kSparseWriteMaxRows;
+}
+
+// The span realization's NoC read split on its rectangle (the narrow one of the sparse writes).
+bool span_split(const RowGatherGeometry& g, CoreCoord grid, uint32_t num_banks) {
+    const auto [gx, gy] = core_rectangle(g.num_tiles, grid, span_sparse_write(g));
+    return split_read_nocs(g, gx, gy, num_banks);
+}
+
 void plan_row_gather_span(const Ctx& c, const RowGatherGeometry& g, AtenGatherPlan& plan) {
     RowGatherSpanPlan sp;
     sp.g = g;
     const auto [rx, ry] = core_rectangle(g.num_tiles, c.grid, false);
     const uint32_t num_cores = rx * ry;
-    sp.direct = g.face_row_bytes % LANDING_ALIGN_BYTES == 0;
-    sp.sparse_write = !sp.direct && g.last_cols == kTileW && g.tensor_rows <= kSparseWriteMaxRows;
+    sp.direct = span_direct(g);
+    sp.sparse_write = span_sparse_write(g);
     const CoreRange box =
         place_rectangle(g.num_tiles, c.grid, sp.sparse_write ? kPlacementNarrowCentred : kPlacementOrigin);
     plan.rect = CoreRangeSet(box);
@@ -486,7 +557,16 @@ void plan_row_gather_span(const Ctx& c, const RowGatherGeometry& g, AtenGatherPl
     TT_FATAL(plan.assignment.size() == num_cores, "row_gather: {} cores vs {}", plan.assignment.size(), num_cores);
     const auto x0 = static_cast<uint32_t>(box.start_coord.x);
     const auto gx = static_cast<uint32_t>(box.end_coord.x - box.start_coord.x + 1);
-    sp.split_read_nocs = split_read_nocs(c, g, plan.assignment, gx, x0);
+    // span_split (choose_realization's too) reads this walk in closed form
+    for (uint32_t k = 0; k < num_cores; ++k) {
+        const CoreWork& w = plan.assignment[k];
+        const WalkSlot s = walk_slot(k, gx, num_cores, g.num_tiles);
+        TT_FATAL(
+            w.core.x - x0 == s.column && w.first == s.first && w.count == s.count,
+            "row_gather: walk position {} differs from its closed form",
+            k);
+    }
+    sp.split_read_nocs = span_split(g, c.grid, read_banks(*c.device, c.x.memory_config().buffer_type(), c.grid));
     sp.staging_page_bytes = HEADER_BYTES + (STAGING_ROWS * g.slot_bytes);
     const uint32_t first_page_rows = std::min({kTileH, g.tensor_rows, STAGING_ROWS});
     sp.reader_move_rows = (first_page_rows * kReaderMoveRows / STAGING_ROWS >= 1) ? kReaderMoveRows : 0U;
@@ -740,16 +820,17 @@ void cs_group_plan(
                     }
                 }
                 const uint32_t expect = nonempty - ((t1 > t0) ? 1U : 0U);
+                namespace csb = ::aten_gather::cs_block;
                 auto& w = cp.blocks[k];
                 const uint32_t o = b * words_per;
-                w[o + 0] = p0;
-                w[o + 1] = p1;
-                w[o + 2] = first_slot;
-                w[o + 3] = t0;
-                w[o + 4] = t1;
-                w[o + 5] = expect;
+                w[o + csb::P0] = p0;
+                w[o + csb::P1] = p1;
+                w[o + csb::FIRST_SLOT] = first_slot;
+                w[o + csb::T0] = t0;
+                w[o + csb::T1] = t1;
+                w[o + csb::EXPECT] = expect;
                 for (uint32_t m = 0; m < kCsMaskWords; ++m) {
-                    w[o + 6 + m] = mask[m];
+                    w[o + csb::MASK + m] = mask[m];
                 }
             }
         }
@@ -944,7 +1025,7 @@ bool group_plan(
         }
         const uint32_t k0 = w.first / g.inner;
         const uint32_t k1 = (w.first + w.count - 1) / g.inner;
-        for (uint32_t j = 0; k0 + j <= k1 && j < sp.stage_depth && j < 2; ++j) {
+        for (uint32_t j = 0; k0 + j <= k1 && j < sp.stage_depth && j < ::aten_gather::GS_BLOCKS; ++j) {
             members[k0 + j].emplace_back(k, j);
         }
     }
@@ -986,17 +1067,18 @@ bool group_plan(
                 }
                 ties += (h1 == h0) ? 1U : 0U;
             }
+            namespace gsb = ::aten_gather::gs_block;
             auto& w = sp.gs_blocks[k];
             const uint32_t o = j * words_per;
-            w[o + 0] = p0;
-            w[o + 1] = p1;
-            w[o + 2] = first_slot;
-            w[o + 3] = u0;
-            w[o + 4] = split;
-            w[o + 5] = u0 * su.unit_bytes;
-            w[o + 6] = split * su.unit_bytes;
+            w[o + gsb::P0] = p0;
+            w[o + gsb::P1] = p1;
+            w[o + gsb::FIRST_SLOT] = first_slot;
+            w[o + gsb::U0] = u0;
+            w[o + gsb::NU] = split;
+            w[o + gsb::OFF] = u0 * su.unit_bytes;
+            w[o + gsb::BYTES] = split * su.unit_bytes;
             for (uint32_t m = 0; m < kGsMaskWords; ++m) {
-                w[o + 7 + m] = mask[m];
+                w[o + gsb::MASK + m] = mask[m];
             }
             u0 += split;
         }
@@ -1033,14 +1115,10 @@ void plan_gather(const Ctx& c, Regime regime, AtenGatherPlan& plan) {
     const DtypeGeo dg = dtype_geometry(c);
     const GatherGeometry g = geometry_of(regime, c.x_shape, c.index_shape, c.attrs.dim, dg.elem_bytes).first;
     // _dense_picks: gather_cols blocks sparse in picks take the direct realization
-    if (g.regime == ::aten_gather::regime::COLS) {
-        const uint32_t vr = std::min(kTileH, g.out_rows);
-        const uint32_t halves = vr > kFaceH ? 2 : 1;
-        const uint32_t stage_reads = halves * g.x_col_tiles * (g.compact != 0 ? 2U : 1U);
-        if (!(static_cast<double>(vr) * from_end(c.index_shape, 1) > kDirectMaxRatio * stage_reads)) {
-            plan_gather_direct(c, dg, g, plan);
-            return;
-        }
+    if (g.regime == ::aten_gather::regime::COLS &&
+        gather_cols_direct(g.out_rows, g.x_col_tiles, g.compact != 0, from_end(c.index_shape, 1))) {
+        plan_gather_direct(c, dg, g, plan);
+        return;
     }
     TT_FATAL(g.stage_bytes <= RESIDENT_BUDGET_BYTES, "select_variant admits resident stages only");
     TT_FATAL(c.index_padded == c.out_padded, "the index tile of an output tile shares its page");
@@ -1140,6 +1218,41 @@ GatherGeometry gather_geometry(
 Regime select_variant(
     GatherMode mode, const ttnn::Shape& x_shape, const ttnn::Shape& index_shape, uint32_t dim, uint32_t elem_bytes) {
     return select_regime(mode, dims_of(x_shape), dims_of(index_shape), dim, elem_bytes);
+}
+
+RealizationChoice choose_realization(const AtenGatherParams& attrs, const Tensor& x, const Tensor& index) {
+    const ttnn::Shape& xs = x.logical_shape();
+    const ttnn::Shape& is = index.logical_shape();
+    const auto rank = static_cast<uint32_t>(xs.rank());
+    RealizationChoice choice;
+    switch (regime_of(attrs.mode, rank, attrs.dim)) {
+        case Regime::RowGather: {
+            const tt::tt_metal::IDevice& device = *x.device();
+            const CoreCoord grid = device.compute_with_storage_grid_size();
+            const RowGatherGeometry g = row_gather_counts(attrs.mode, x, index);
+            if (span_rows(g, grid)) {
+                const uint32_t banks = read_banks(device, x.memory_config().buffer_type(), grid);
+                choice.realization = Realization::RowGatherSpan;
+                choice.split_read_nocs = span_split(g, grid, banks);
+            } else {
+                choice.realization = Realization::RowGatherColumn;
+            }
+            break;
+        }
+        case Regime::TileGather: choice.realization = Realization::TileGather; break;
+        case Regime::ColSelect: choice.realization = Realization::ColSelect; break;
+        case Regime::GatherCols: {
+            // geometry_of's gather_cols out_rows, x_col_tiles and compact
+            const uint32_t out_rows = rank >= 2 ? is[-2] : 1U;
+            const uint32_t x_col_tiles = tiles_along(xs[-1], kTileW);
+            const bool compact = cols_compact(out_rows, x_col_tiles, kFaceH * kFaceW * x.element_size());
+            const bool direct = gather_cols_direct(out_rows, x_col_tiles, compact, is[-1]);
+            choice.realization = direct ? Realization::GatherDirect : Realization::GatherStaged;
+            break;
+        }
+        default: choice.realization = Realization::GatherStaged; break;
+    }
+    return choice;
 }
 
 const AtenGatherPlan& solve_plan(

@@ -22,13 +22,22 @@ constexpr uint32_t MAX_MAP_DIMS = 6;                          // gather::MAX_MAP
 constexpr uint32_t GEOMETRY_WORDS = 12 + (4 * MAX_MAP_DIMS);  // gather::Geometry::WORDS: 12 scalars, two maps
 constexpr uint32_t GEOMETRY_HEAD_WORDS = 2;                   // core_first, core_num
 constexpr uint32_t GEOMETRY_SHARED_WORDS = GEOMETRY_WORDS - GEOMETRY_HEAD_WORDS;
-constexpr uint32_t CS_MASK_WORDS = 4;                   // CsBlock::MASK_WORDS: groups of <= 128 participants
-constexpr uint32_t CS_BLOCK_WORDS = 6 + CS_MASK_WORDS;  // CsBlock::WORDS (col_select_share.hpp)
-constexpr uint32_t GS_MASK_WORDS = 4;                   // GsBlock::MASK_WORDS: groups of <= 128 participants
-constexpr uint32_t GS_BLOCK_WORDS = 7 + GS_MASK_WORDS;  // GsBlock::WORDS (gather_group_share.hpp)
-constexpr uint32_t CS_STAGE_DEPTH = 2;                  // col_select row stage: CsBlock entries per core
-constexpr uint32_t GS_BLOCKS = 2;                       // gather group share: GsBlock entries per core
-constexpr uint32_t DIRECT_LANE_BYTES = 64;              // gather_direct::LANE: landing bytes per element
+constexpr uint32_t CS_MASK_WORDS = 4;       // CsBlock::MASK_WORDS: groups of <= 128 participants
+constexpr uint32_t GS_MASK_WORDS = 4;       // GsBlock::MASK_WORDS: groups of <= 128 participants
+constexpr uint32_t CS_STAGE_DEPTH = 2;      // col_select row stage: CsBlock entries per core
+constexpr uint32_t GS_BLOCKS = 2;           // gather group share: GsBlock entries per core
+constexpr uint32_t DIRECT_LANE_BYTES = 64;  // gather_direct::LANE: landing bytes per element
+
+// The words of one CsBlock (col_select_share.hpp): the planner writes them at these offsets, CsBlock::load reads.
+namespace cs_block {
+enum : uint32_t { P0, P1, FIRST_SLOT, T0, T1, EXPECT, MASK, WORDS = MASK + CS_MASK_WORDS };
+}  // namespace cs_block
+// The words of one GsBlock (gather_group_share.hpp): the planner writes them at these offsets, GsBlock::load reads.
+namespace gs_block {
+enum : uint32_t { P0, P1, FIRST_SLOT, U0, NU, OFF, BYTES, MASK, WORDS = MASK + GS_MASK_WORDS };
+}  // namespace gs_block
+constexpr uint32_t CS_BLOCK_WORDS = cs_block::WORDS;  // CsBlock::WORDS
+constexpr uint32_t GS_BLOCK_WORDS = gs_block::WORDS;  // GsBlock::WORDS
 
 // gather_pick.hpp regimes (CT arg REGIME)
 namespace regime {
