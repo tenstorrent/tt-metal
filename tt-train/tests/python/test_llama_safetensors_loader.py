@@ -50,7 +50,8 @@ from ttml.models.llama.safetensors_loader import (
     _sharded_dim,
     _tp_axis,
 )
-from ttml.models.hf import HF_CONFIG_FILES, _export_dtype, split_hf_tensors
+from ttml.distributed_checkpointing._layouts import Identity, fused_segments
+from ttml.models.hf import HF_CONFIG_FILES, _export_dtype, check_fused_layout, split_hf_tensors
 from ttml.parallel import TPStrategy
 
 HEAD_DIM = 8  # even: RoPE splits each head into two halves
@@ -618,19 +619,28 @@ def e2e_config(tp_strategy: TPStrategy, placement: EmbeddingPlacement, tying=Wei
     return coverage_config(tp_strategy=tp_strategy, embedding_placement=placement, weight_tying=tying, **overrides)
 
 
-def hf_tensors(vocab: int = VOCAB, dtype=np.float32, tied: bool = False) -> dict[str, np.ndarray]:
-    """A synthetic HF Llama checkpoint; real ones are bf16, so *dtype* covers that read path."""
+def hf_tensors(
+    vocab: int = VOCAB,
+    dtype=np.float32,
+    tied: bool = False,
+    hidden: int = MODEL_HIDDEN,
+    heads: int = N_HEADS,
+    kv_heads: int = N_KV_HEADS,
+) -> dict[str, np.ndarray]:
+    """A synthetic HF Llama checkpoint; real ones are bf16, so *dtype* covers that read path. *hidden*, *heads* and
+    *kv_heads* size the attention (the defaults are the coverage config's)."""
     rng = np.random.default_rng(99)
+    head_dim = hidden // heads
 
     def w(rows, cols):
         return rng.standard_normal((rows, cols)).astype(dtype)
 
     def gamma():
-        return rng.standard_normal(MODEL_HIDDEN).astype(dtype)
+        return rng.standard_normal(hidden).astype(dtype)
 
     tensors = {
-        "model.embed_tokens.weight": w(vocab, MODEL_HIDDEN),
-        "lm_head.weight": w(vocab, MODEL_HIDDEN),
+        "model.embed_tokens.weight": w(vocab, hidden),
+        "lm_head.weight": w(vocab, hidden),
         "model.norm.weight": gamma(),
     }
     if tied:
@@ -641,13 +651,13 @@ def hf_tensors(vocab: int = VOCAB, dtype=np.float32, tied: bool = False) -> dict
             {
                 f"{pfx}.input_layernorm.weight": gamma(),
                 f"{pfx}.post_attention_layernorm.weight": gamma(),
-                f"{pfx}.self_attn.q_proj.weight": w(N_HEADS * MODEL_HEAD_DIM, MODEL_HIDDEN),
-                f"{pfx}.self_attn.k_proj.weight": w(N_KV_HEADS * MODEL_HEAD_DIM, MODEL_HIDDEN),
-                f"{pfx}.self_attn.v_proj.weight": w(N_KV_HEADS * MODEL_HEAD_DIM, MODEL_HIDDEN),
-                f"{pfx}.self_attn.o_proj.weight": w(MODEL_HIDDEN, MODEL_HIDDEN),
-                f"{pfx}.mlp.gate_proj.weight": w(INTERMEDIATE, MODEL_HIDDEN),
-                f"{pfx}.mlp.up_proj.weight": w(INTERMEDIATE, MODEL_HIDDEN),
-                f"{pfx}.mlp.down_proj.weight": w(MODEL_HIDDEN, INTERMEDIATE),
+                f"{pfx}.self_attn.q_proj.weight": w(heads * head_dim, hidden),
+                f"{pfx}.self_attn.k_proj.weight": w(kv_heads * head_dim, hidden),
+                f"{pfx}.self_attn.v_proj.weight": w(kv_heads * head_dim, hidden),
+                f"{pfx}.self_attn.o_proj.weight": w(hidden, hidden),
+                f"{pfx}.mlp.gate_proj.weight": w(INTERMEDIATE, hidden),
+                f"{pfx}.mlp.up_proj.weight": w(INTERMEDIATE, hidden),
+                f"{pfx}.mlp.down_proj.weight": w(hidden, INTERMEDIATE),
             }
         )
     return tensors
@@ -1088,6 +1098,42 @@ class TestSplitHfTensors:
             split_hf_tensors(np.zeros((rows - 1, MODEL_HIDDEN), np.float32), held)
 
 
+class TestCheckFusedLayout:
+    """Device-free: dcp's row order for a fused parameter must be the one the HF tensors an export cuts it into imply,
+    or the export would cut q, k and v in the wrong places while the row total still adds up."""
+
+    QKV = HfTensors((HfTensor("q", (128, 32)), HfTensor("k", (64, 32)), HfTensor("v", (64, 32))))
+    TP2_ROWS = (1, 1, 2, 1)  # the tp_split of a column-parallel weight over two shards
+
+    def test_the_declared_segments_pass(self):
+        check_fused_layout("qkv", self.QKV, fused_segments(2, (128, 64, 64), 2), self.TP2_ROWS)
+
+    def test_a_weight_not_split_over_tp_has_nothing_to_reorder(self):
+        check_fused_layout("qkv", self.QKV, Identity(), (1, 1, 1, 1))
+
+    def test_segments_that_disagree_with_the_hf_tensors_are_refused(self, expect_error):
+        # The same 256 rows declared as [k; q; v]: the total agrees, the blocks do not.
+        with expect_error(ValueError, "disagree"):
+            check_fused_layout("qkv", self.QKV, fused_segments(2, (64, 128, 64), 2), self.TP2_ROWS)
+
+    def test_a_fused_weight_split_over_tp_without_a_declaration_is_refused(self, expect_error):
+        with expect_error(ValueError, "disagree"):
+            check_fused_layout("qkv", self.QKV, Identity(), self.TP2_ROWS)
+
+    def test_hf_tensors_that_do_not_split_over_the_shards_are_refused(self, expect_error):
+        with expect_error(ValueError, "cannot split over 3 TP shards"):
+            check_fused_layout("qkv", self.QKV, Identity(), (1, 1, 3, 1))
+
+    def test_1d_tensors_are_checked_along_the_one_row(self, expect_error):
+        kv_bias = HfTensors((HfTensor("k", (64,)), HfTensor("v", (64,))))
+        check_fused_layout("kv_bias", kv_bias, fused_segments(3, (64, 64), 2), (1, 1, 1, 2))
+        with expect_error(ValueError, "disagree"):
+            check_fused_layout("kv_bias", kv_bias, Identity(), (1, 1, 1, 2))
+
+    def test_a_parameter_of_one_tensor_is_not_checked(self):
+        check_fused_layout("o", HfTensors((HfTensor("o", (32, 32)),)), Identity(), self.TP2_ROWS)
+
+
 class TestHfLayout:
     """Device-free: the layout is built from the config, as for a checkpoint with no model."""
 
@@ -1281,6 +1327,24 @@ class TestExportTensorParallelModel:
         dcp.save(str(tmp_path / "ckpt"), model=model)
         export = export_hf_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "export")
         assert_same_tensors(read_safetensors_dir(export), hf)
+
+    def test_segments_the_layer_declares_wrong_are_refused_before_anything_is_written(self, tmp_path, expect_error):
+        source = tmp_path / "source"
+        source.mkdir()
+        write_hf_checkpoint(source, hf_tensors(dtype=ml_dtypes.bfloat16))
+        model = Llama(e2e_config(TPStrategy.TENSOR, EmbeddingPlacement.Replicated))
+        load_from_safetensors(model, source)
+        q_rows, kv_rows = N_HEADS * MODEL_HEAD_DIM, N_KV_HEADS * MODEL_HEAD_DIM
+        # The fused rows declared as [k; q; v]: dcp would reorder them that way, and the export would then cut q, k
+        # and v out of the wrong rows.
+        model.blocks[0].attention.qkv_linear.weight.checkpoint_layout = {"fused": (2, (kv_rows, q_rows, kv_rows))}
+        with expect_error(ValueError, "disagree"):
+            export_hf_model(model, tmp_path / "export")
+        assert not (tmp_path / "export").exists()
+        dcp.save(str(tmp_path / "ckpt"), model=model)  # the checkpoint records the declaration as well
+        with expect_error(ValueError, "disagree"):
+            export_hf_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
+        assert not (tmp_path / "offline").exists()
 
 
 if __name__ == "__main__":
