@@ -89,6 +89,14 @@ if [ -n "$MORE" ]; then
   [ -f $T/tasks/$MORE ] || { say "missing: tasks/$MORE"; fin "REFUSED missing tasks/$MORE" 0; }
   while IFS= read -r l; do case $l in [A-Z]*=*) EXTRA+=("$l") ;; esac; done < $T/tasks/$MORE
 fi
+# another task's driver of the same family (the same T1205_ switches, stop file and marks; task 1668's knows the
+# canvas token and seeds to 53): a line T1597_DRIVER=drive_flash<digits>.py in the tasks/ file, the file under in/
+SRC=$T/in/drive_flash.py
+for l in "${EXTRA[@]}"; do case $l in T1597_DRIVER=*)
+  v=${l#T1597_DRIVER=}
+  case $v in *[!a-z0-9_.]*) say "driver name: $v"; fin "REFUSED driver name" 0 ;; drive_flash[0-9]*.py) SRC=$T/in/$v ;; *) say "driver name: $v"; fin "REFUSED driver name" 0 ;; esac ;;
+esac; done
+grep -q '# READY1205' $SRC 2> /dev/null || { say "the driver ${SRC##*/} is missing or not whole"; fin "REFUSED driver ${SRC##*/}" 0; }
 # another commit's Python tree on the same build (stage1597.sh tree <commit>): a line T1597_TREE=tree-<12 hex> in the tasks/ file
 for l in "${EXTRA[@]}"; do case $l in T1597_TREE=tree-[0-9a-f]*) W=$T/${l#T1597_TREE=} ;; esac; done
 [ -s $W/COMMIT ] || { say "no checkout $W"; fin "REFUSED no tree $W" 0; }
@@ -102,7 +110,7 @@ H=$(holders)
 if [ -n "$H" ]; then say "not started, the chips are held:"; echo "$H" | head -n 8; fin "REFUSED busy chips held" 0; fi
 DL=$((START + BUDGET - 30))
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1205_${LABEL//-/_}_${JOB//-/_}.py
-cp $T/in/drive_flash.py $DRV || fin "REFUSED no driver copy" 0
+cp $SRC $DRV || fin "REFUSED no driver copy" 0
 cd $O || fin "REFUSED no out folder" 0
 rm -f $ROOT/stopped $ROOT/done
 left=$((DL - $(date +%s)))
