@@ -1572,6 +1572,10 @@ def _host_tile_input(shape, dtype):
         torch_input = torch.randint(0, 2**31 - 1, shape, dtype=torch.int32)
     elif dtype == ttnn.int32:
         torch_input = torch.randint(-(2**31), 2**31 - 1, shape, dtype=torch.int32)
+    elif dtype == ttnn.uint16:
+        torch_input = torch.randint(0, 2**16, shape, dtype=torch.int32)
+    elif dtype == ttnn.uint8:
+        torch_input = torch.randint(0, 2**8, shape, dtype=torch.int32)
     else:
         torch_input = torch.randn(shape, dtype=torch.float32)
     return ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT)
@@ -1579,7 +1583,9 @@ def _host_tile_input(shape, dtype):
 
 @pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
 @pytest.mark.parametrize(
-    "dtype", [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.uint32, ttnn.int32], ids=str
+    "dtype",
+    [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.uint32, ttnn.int32, ttnn.uint16, ttnn.uint8],
+    ids=str,
 )
 @pytest.mark.parametrize(
     "input_shape, output_shape",
