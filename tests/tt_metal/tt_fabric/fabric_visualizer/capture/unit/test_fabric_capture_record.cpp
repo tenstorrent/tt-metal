@@ -136,22 +136,7 @@ TEST(CaptureRecord, RoundTrips) {
     }
 }
 
-// A key the writer wrote that the reader doesn't read fails, whatever its value.
-TEST(CaptureRecord, FailsOnAKeyItDoesNotRead) {
-    json record_json = make_capture_record_json(make_record_with_every_part());
-    record_json["capture"]["pid"] = 0;
-    expect_parse_fails_with(
-        record_json, "Fabric capture record: /capture has keys this reader doesn't read: /capture/pid");
-}
-
-// A key the reader reads that the writer didn't write fails, named by its pointer. A chip's path is its key, so its "/"
-// is escaped in the pointer.
-TEST(CaptureRecord, FailsOnAMissingKey) {
-    json record_json = make_capture_record_json(make_record_with_every_part());
-    record_json["chips"]["M0/C1"]["routers"]["E0"].erase("eth_chan");
-    expect_parse_fails_with(record_json, "Fabric capture record: /chips/M0~1C1/routers/E0/eth_chan is missing");
-}
-
+// The record checks its own kind and version; its members are read by the serializer's rules, tested once in common.
 TEST(CaptureRecord, FailsOnAnotherFileKindOrVersion) {
     json record_json = make_capture_record_json(make_record_with_every_part());
     record_json["file_kind"] = "fabric_manifest";
@@ -160,32 +145,6 @@ TEST(CaptureRecord, FailsOnAnotherFileKindOrVersion) {
     record_json = make_capture_record_json(make_record_with_every_part());
     record_json["capture_version"] = 2;
     expect_parse_fails_with(record_json, "/capture_version is 2, not 1");
-}
-
-// Enums and ASIC ids are spelled as the manifest spells them, and nothing else reads as one.
-// A round's reads are read as strictly as the full read's.
-TEST(CaptureRecord, FailsOnARoundReadItCannotRead) {
-    json record_json = make_capture_record_json(make_record_with_every_part());
-    record_json["chips"]["M0/C1"]["routers"]["E0"]["rounds"][0]["reads"][0].erase("t_ns");
-    expect_parse_fails_with(
-        record_json, "Fabric capture record: /chips/M0~1C1/routers/E0/rounds/0/reads/0/t_ns is missing");
-}
-
-TEST(CaptureRecord, FailsOnASpellingTheWriterWouldNotWrite) {
-    json record_json = make_capture_record_json(make_record_with_every_part());
-    record_json["chips"]["M0/C1"]["location"] = "lost";
-    expect_parse_fails_with(record_json, "/chips/M0~1C1/location is \"lost\", which names no value this reader knows");
-
-    record_json = make_capture_record_json(make_record_with_every_part());
-    record_json["chips"]["M0/C1"]["routers"]["E0"]["multi_sampled_regions"][0]["kind"] = "dram";
-    expect_parse_fails_with(
-        record_json,
-        "/chips/M0~1C1/routers/E0/multi_sampled_regions/0/kind is \"dram\", which names no value this reader knows");
-
-    record_json = make_capture_record_json(make_record_with_every_part());
-    record_json["chips"]["M0/C1"]["asic_id"] = "0xa";
-    expect_parse_fails_with(
-        record_json, "/chips/M0~1C1/asic_id is \"0xa\", not an ASIC id written as 0x and 16 hex digits");
 }
 
 }  // namespace

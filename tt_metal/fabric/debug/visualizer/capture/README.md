@@ -202,7 +202,9 @@ so a later step can gather one capture from every host by those two names.
 
 ### The record
 
-The record is JSON, with chips keyed by path and routers by key, as in the manifest:
+The record is JSON: a `CaptureRecord` as the visualizer's serializer writes it
+([common/docs/SERIALIZE.md](../common/docs/SERIALIZE.md)), after its version and kind. Each struct is its members by
+name, in declaration order; chips and routers are lists, each named by its path:
 
 ```json
 {
@@ -214,13 +216,13 @@ The record is JSON, with chips keyed by path and routers by key, as in the manif
                "started_at": "2026-11-05T22:30:00Z", "finished_at": "2026-11-05T22:30:09Z",
                "rounds": { "num_rounds": 3, "interval_ms": 1000 }, "discovery_skipped_cores": [] },
   "bin": { "file": "fabric_capture_rank_1_of_4.bin", "size_bytes": 201326592, "blake3": "…" },
-  "chips": {
-    "M0/C7": {
-      "asic_id": "0x…", "reader_chip_id": 3, "location": "found",
-      "routers": {
-        "E0": {
-          "eth_chan": 0, "manifest_core": [20, 25], "stream_register_addresses": [ … ], "multi_sampled_regions": [],
-          "reader_core": [20, 25], "location": "found", "discovery_skipped": false,
+  "chips": [
+    { "path": "M0/C7", "asic_id": "0x…", "reader_chip_id": 3, "location": "found",
+      "routers": [
+        { "target": {
+            "router": { "path": "M0/C7/E0", "eth_chan": 0, "virtual_core": { "x": 20, "y": 25 },
+                        "stream_register_addresses": [ … ], "multi_sampled_regions": [] },
+            "reader_core": { "x": 20, "y": 25 }, "location": "found", "discovery_skipped": false },
           "rounds": [
             { "round": 0, "t_ns": …, "reads": [
                 { "address": …, "size_bytes": 4, "t_ns": …, "bin_offset": 0, "error": null },
@@ -233,14 +235,14 @@ The record is JSON, with chips keyed by path and routers by key, as in the manif
             …,
             { "address": 0, "size_bytes": 524288, "t_ns": …, "bin_offset": …, "error": null },
             …
-          ]
-        }
-      }
-    }
-  }
+          ] }
+      ] }
+  ]
 }
 ```
 
+- A router's `target` is what capture planned from the manifest (`router`, with the manifest's `virtual_core`) and where
+the reader found its core (`reader_core` and `location`).
 - A round's `reads` are the core registers, in the manifest's order, then each multi-sampled region (the arch areas',
 then the router's `multi_sampled_regions`). The full read's `reads` are the core registers, the whole L1, then each of
 `stream_register_addresses`. A read is only an address and a size: which pass it belongs to is where it sits, and decode
