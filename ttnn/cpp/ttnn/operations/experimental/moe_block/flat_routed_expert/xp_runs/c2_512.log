@@ -1,0 +1,225 @@
+SAFE_PYTEST: Waiting for device lock...
+SAFE_PYTEST: Device lock acquired
+SAFE_PYTEST: dispatch_timeout=5s
+SAFE_PYTEST: pytest ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/xp_ml.py -q -s
+========================================
+2026-12-09 14:09:14.374 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/mstaletovic/.cache/ttnn,model_cache_path=/home/mstaletovic/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false,matmul_model_path=,std::nullopt}
+============================= test session starts ==============================
+platform linux -- Python 3.10.18, pytest-9.0.3, pluggy-1.7.0 -- /localdev/mstaletovic/tt-metal/python_env/bin/python
+cachedir: .pytest_cache
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /localdev/mstaletovic/tt-metal
+configfile: pytest.ini
+plugins: cov-7.0.0, anyio-4.16.0, dash-2.15.0, benchmark-5.2.3, timeout-2.4.0, split-0.11.0, repeat-0.9.4, github-actions-annotate-failures-0.3.0
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... collected 1 item
+
+ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/xp_ml.py::test_xp[device_params0] 2026-12-09 14:09:14.462 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:239)
+2026-12-09 14:09:14.462 | info     |             UMD | Cluster constructor started. (cluster.cpp:446)
+2026-12-09 14:09:14.462 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:145)
+2026-12-09 14:09:14.462 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:162)
+2026-12-09 14:09:14.465 | info     |             UMD | Established firmware bundle version: 19.16.0 (topology_discovery.cpp:686)
+2026-12-09 14:09:14.465 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:167)
+2026-12-09 14:09:14.465 | info     |             UMD | Opening local chip ids/PCIe ids: {0}/[0] and remote chip ids {} (cluster.cpp:186)
+2026-12-09 14:09:14.465 | info     |             UMD | IOMMU: enabled (cluster.cpp:160)
+2026-12-09 14:09:14.465 | info     |             UMD | KMD version: 2.12.0 (cluster.cpp:163)
+2026-12-09 14:09:14.465 | info     |             UMD | Cluster constructor completed. (cluster.cpp:908)
+2026-12-09 14:09:14.466 | info     |             UMD | Starting devices in cluster (cluster.cpp:1557)
+2026-12-09 14:09:14.551 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1566)
+2026-12-09 14:09:14.551 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:679)
+2026-12-09 14:09:14.551 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:732)
+2026-12-09 14:09:14.552 | warning  |          Always | Unknown motherboard 'X870E Taichi Lite' for chip_id=0 (bus_id=0x1) — falling back to bus_id as tray_id. Add this motherboard and its bus IDs to mobo_to_bus_ids in physical_system_discovery.cpp. (physical_system_discovery.cpp:159)
+2026-12-09 14:09:14.613 | info     |           Metal | Profiler started on device 0 (profiler_initializer.cpp:48)
+2026-12-09 14:09:17.450 | info     |              Op | flat_routed_expert: x read once (helpers), unicast snakes: 4 pieces a block, 6 in flight for schedule entries of 6+ row tiles, else 3 (flat_routed_expert_program_factory.cpp:226)
+Building trisc0, compile step:
+ccache sloppiness=pch_defines,time_macros /localdev/mstaletovic/tt-metal/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O3 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh-tensix -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/localdev/mstaletovic/tt-metal/ -I/localdev/mstaletovic/tt-metal/ttnn -I/localdev/mstaletovic/tt-metal/ttnn/cpp -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/common -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/tools/include -I/localdev/mstaletovic/tt-metal/tt_metal/hostdevcommon/api -I/localdev/mstaletovic/tt-metal/tt_metal/api/ -I/localdev/mstaletovic/tt-metal/runtime/sfpi/include -I/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/common -I/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/internal/tt-1xx -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_api -I/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu -I/localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx -I/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels -include /localdev/mstaletovic/tt-metal/built/tt-metal-cache/pch/6fa34c10bc06fe6a/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=110 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROFILE_KERNEL=1 -DPROFILER_FULL_HOST_BUFFER_SIZE_PER_RISC=48000 -DL1_ECC_HALT -DPROCESSOR_INDEX=2 -DUCK_CHLKC_UNPACK -DCOMPILE_FOR_TRISC=0 -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFULL_KERNEL_NAME="gate_up_compute/7408995103129604646/" -include named_ct_arg_map_generated.h -c -o /localdev/mstaletovic/tt-metal/built/tt-metal-cache18362511114925113439/kernels/gate_up_compute/7408995103129604646/trisc0/trisck.15548760806289768865_4103134.o /localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc -MF /localdev/mstaletovic/tt-metal/built/tt-metal-cache18362511114925113439/kernels/gate_up_compute/7408995103129604646/trisc0/trisck.15548760806289768865_4103134.d
+In file included from /localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_unpack.h:13,
+                 from /localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/compute/compute_kernel_api.h:119,
+                 from /localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp:34,
+                 from ../chlkc_unpack.cpp:5,
+                 from /localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/common/chlkc_list.h:26,
+                 from /localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:16:
+/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_unpack.h: In function 'void llk_wait_tiles(int, int32_t)':
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:33:22: note: '#pragma message: CB-COMPUTE-WAIT-FRONT,/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_unpack.h,19,KERNEL_PROFILER'
+   33 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1113:5: note: in expansion of macro 'DO_PRAGMA'
+ 1113 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_unpack.h:19:5: note: in expansion of macro 'DeviceZoneScopedSumN1'
+   19 |     DeviceZoneScopedSumN1("CB-COMPUTE-WAIT-FRONT");
+      |     ^~~~~~~~~~~~~~~~~~~~~
+In file included from /localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/compute/compute_kernel_hw_startup.h:7,
+                 from /localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp:35:
+/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp: In function 'void kernel_main()':
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:33:22: note: '#pragma message: GU-U-T,/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp,348,KERNEL_PROFILER'
+   33 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/compute/common_globals.h:31:21: note: in definition of macro 'UNPACK'
+   31 | #define UNPACK(...) __VA_ARGS__
+      |                     ^~~~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1047:9: note: in expansion of macro 'DO_PRAGMA'
+ 1047 |         DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |         ^~~~~~~~~
+/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/probe_acct.hpp:27:17: note: in expansion of macro 'DeviceTimestampedData'
+   27 |         UNPACK((DeviceTimestampedData(P "-U-T", pacct_total)));   \
+      |                 ^~~~~~~~~~~~~~~~~~~~~
+/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp:348:5: note: in expansion of macro 'PACCT_EMIT'
+  348 |     PACCT_EMIT("GU");  // PROBE
+      |     ^~~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:33:22: note: '#pragma message: GU-U-IN,/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp,348,KERNEL_PROFILER'
+   33 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/compute/common_globals.h:31:21: note: in definition of macro 'UNPACK'
+   31 | #define UNPACK(...) __VA_ARGS__
+      |                     ^~~~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1047:9: note: in expansion of macro 'DO_PRAGMA'
+ 1047 |         DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |         ^~~~~~~~~
+/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/probe_acct.hpp:28:17: note: in expansion of macro 'DeviceTimestampedData'
+   28 |         UNPACK((DeviceTimestampedData(P "-U-IN", pacct::acc[0]))); \
+      |                 ^~~~~~~~~~~~~~~~~~~~~
+/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp:348:5: note: in expansion of macro 'PACCT_EMIT'
+  348 |     PACCT_EMIT("GU");  // PROBE
+      |     ^~~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:33:22: note: '#pragma message: GU-U-W,/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp,348,KERNEL_PROFILER'
+   33 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/compute/common_globals.h:31:21: note: in definition of macro 'UNPACK'
+   31 | #define UNPACK(...) __VA_ARGS__
+      |                     ^~~~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1047:9: note: in expansion of macro 'DO_PRAGMA'
+ 1047 |         DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |         ^~~~~~~~~
+/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/probe_acct.hpp:29:17: note: in expansion of macro 'DeviceTimestampedData'
+   29 |         UNPACK((DeviceTimestampedData(P "-U-W", pacct::acc[1])));  \
+      |                 ^~~~~~~~~~~~~~~~~~~~~
+/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp:348:5: note: in expansion of macro 'PACCT_EMIT'
+  348 |     PACCT_EMIT("GU");  // PROBE
+      |     ^~~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:33:22: note: '#pragma message: GU-U-MM,/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp,348,KERNEL_PROFILER'
+   33 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/compute/common_globals.h:31:21: note: in definition of macro 'UNPACK'
+   31 | #define UNPACK(...) __VA_ARGS__
+      |                     ^~~~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1047:9: note: in expansion of macro 'DO_PRAGMA'
+ 1047 |         DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |         ^~~~~~~~~
+/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/probe_acct.hpp:30:17: note: in expansion of macro 'DeviceTimestampedData'
+   30 |         UNPACK((DeviceTimestampedData(P "-U-MM", pacct::acc[2]))); \
+      |                 ^~~~~~~~~~~~~~~~~~~~~
+/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp:348:5: note: in expansion of macro 'PACCT_EMIT'
+  348 |     PACCT_EMIT("GU");  // PROBE
+      |     ^~~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc: In function 'uint32_t _start()':
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:33:22: note: '#pragma message: TRISC-KERNEL,/localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc,92,KERNEL_PROFILER'
+   33 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1108:5: note: in expansion of macro 'DO_PRAGMA'
+ 1108 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:92:5: note: in expansion of macro 'DeviceZoneScopedMainChildN'
+   92 |     DeviceZoneScopedMainChildN("TRISC-KERNEL");
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~
+Building trisc2, compile step:
+ccache sloppiness=pch_defines,time_macros /localdev/mstaletovic/tt-metal/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O3 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh-tensix -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/localdev/mstaletovic/tt-metal/ -I/localdev/mstaletovic/tt-metal/ttnn -I/localdev/mstaletovic/tt-metal/ttnn/cpp -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/common -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/tools/include -I/localdev/mstaletovic/tt-metal/tt_metal/hostdevcommon/api -I/localdev/mstaletovic/tt-metal/tt_metal/api/ -I/localdev/mstaletovic/tt-metal/runtime/sfpi/include -I/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/common -I/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/internal/tt-1xx -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_api -I/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu -I/localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx -I/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels -include /localdev/mstaletovic/tt-metal/built/tt-metal-cache/pch/6fa34c10bc06fe6a/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=110 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROFILE_KERNEL=1 -DPROFILER_FULL_HOST_BUFFER_SIZE_PER_RISC=48000 -DL1_ECC_HALT -DPROCESSOR_INDEX=4 -DUCK_CHLKC_PACK -DCOMPILE_FOR_TRISC=2 -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFULL_KERNEL_NAME="gate_up_compute/7408995103129604646/" -include named_ct_arg_map_generated.h -c -o /localdev/mstaletovic/tt-metal/built/tt-metal-cache18362511114925113439/kernels/gate_up_compute/7408995103129604646/trisc2/trisck.15548760806289768865_4103134.o /localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc -MF /localdev/mstaletovic/tt-metal/built/tt-metal-cache18362511114925113439/kernels/gate_up_compute/7408995103129604646/trisc2/trisck.15548760806289768865_4103134.d
+In file included from /localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_pack.h:14,
+                 from /localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/compute/compute_kernel_api.h:89,
+                 from /localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp:34,
+                 from ../chlkc_pack.cpp:5,
+                 from /localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/common/chlkc_list.h:21,
+                 from /localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:16:
+/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_pack.h: In function 'void llk_wait_for_free_tiles(int32_t, int32_t)':
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:33:22: note: '#pragma message: CB-COMPUTE-RESERVE-BACK,/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_pack.h,21,KERNEL_PROFILER'
+   33 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1118:5: note: in expansion of macro 'DO_PRAGMA'
+ 1118 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_pack.h:21:5: note: in expansion of macro 'DeviceZoneScopedSumN2'
+   21 |     DeviceZoneScopedSumN2("CB-COMPUTE-RESERVE-BACK");
+      |     ^~~~~~~~~~~~~~~~~~~~~
+In file included from /localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/compute/compute_kernel_hw_startup.h:7,
+                 from /localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp:35:
+/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp: In function 'void kernel_main()':
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:33:22: note: '#pragma message: GU-P-T,/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp,348,KERNEL_PROFILER'
+   33 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/compute/common_globals.h:23:19: note: in definition of macro 'PACK'
+   23 | #define PACK(...) __VA_ARGS__
+      |                   ^~~~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1047:9: note: in expansion of macro 'DO_PRAGMA'
+ 1047 |         DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |         ^~~~~~~~~
+/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/probe_acct.hpp:31:15: note: in expansion of macro 'DeviceTimestampedData'
+   31 |         PACK((DeviceTimestampedData(P "-P-T", pacct_total)));      \
+      |               ^~~~~~~~~~~~~~~~~~~~~
+/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp:348:5: note: in expansion of macro 'PACCT_EMIT'
+  348 |     PACCT_EMIT("GU");  // PROBE
+      |     ^~~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:33:22: note: '#pragma message: GU-P-OUT,/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp,348,KERNEL_PROFILER'
+   33 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/compute/common_globals.h:23:19: note: in definition of macro 'PACK'
+   23 | #define PACK(...) __VA_ARGS__
+      |                   ^~~~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1047:9: note: in expansion of macro 'DO_PRAGMA'
+ 1047 |         DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |         ^~~~~~~~~
+/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/probe_acct.hpp:32:15: note: in expansion of macro 'DeviceTimestampedData'
+   32 |         PACK((DeviceTimestampedData(P "-P-OUT", pacct::acc[3])));  \
+      |               ^~~~~~~~~~~~~~~~~~~~~
+/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp:348:5: note: in expansion of macro 'PACCT_EMIT'
+  348 |     PACCT_EMIT("GU");  // PROBE
+      |     ^~~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc: In function 'uint32_t _start()':
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:33:22: note: '#pragma message: TRISC-KERNEL,/localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc,92,KERNEL_PROFILER'
+   33 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1108:5: note: in expansion of macro 'DO_PRAGMA'
+ 1108 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:92:5: note: in expansion of macro 'DeviceZoneScopedMainChildN'
+   92 |     DeviceZoneScopedMainChildN("TRISC-KERNEL");
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~
+Building trisc1, compile step:
+ccache sloppiness=pch_defines,time_macros /localdev/mstaletovic/tt-metal/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O3 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh-tensix -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/localdev/mstaletovic/tt-metal/ -I/localdev/mstaletovic/tt-metal/ttnn -I/localdev/mstaletovic/tt-metal/ttnn/cpp -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/common -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/tools/include -I/localdev/mstaletovic/tt-metal/tt_metal/hostdevcommon/api -I/localdev/mstaletovic/tt-metal/tt_metal/api/ -I/localdev/mstaletovic/tt-metal/runtime/sfpi/include -I/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/common -I/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/internal/tt-1xx -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/localdev/mstaletovic/tt-metal/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_api -I/localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu -I/localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx -I/localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels -include /localdev/mstaletovic/tt-metal/built/tt-metal-cache/pch/6fa34c10bc06fe6a/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=110 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROFILE_KERNEL=1 -DPROFILER_FULL_HOST_BUFFER_SIZE_PER_RISC=48000 -DL1_ECC_HALT -DPROCESSOR_INDEX=3 -DUCK_CHLKC_MATH -DCOMPILE_FOR_TRISC=1 -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFULL_KERNEL_NAME="gate_up_compute/7408995103129604646/" -include named_ct_arg_map_generated.h -c -o /localdev/mstaletovic/tt-metal/built/tt-metal-cache18362511114925113439/kernels/gate_up_compute/7408995103129604646/trisc1/trisck.15548760806289768865_4103134.o /localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc -MF /localdev/mstaletovic/tt-metal/built/tt-metal-cache18362511114925113439/kernels/gate_up_compute/7408995103129604646/trisc1/trisck.15548760806289768865_4103134.d
+In file included from /localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/probe_acct.hpp:10,
+                 from /localdev/mstaletovic/tt-metal/ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp:41,
+                 from ../chlkc_math.cpp:5,
+                 from /localdev/mstaletovic/tt-metal/tt_metal/hw/ckernels/blackhole/metal/common/chlkc_list.h:16,
+                 from /localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:16:
+/localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc: In function 'uint32_t _start()':
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:33:22: note: '#pragma message: TRISC-KERNEL,/localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc,92,KERNEL_PROFILER'
+   33 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1108:5: note: in expansion of macro 'DO_PRAGMA'
+ 1108 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/localdev/mstaletovic/tt-metal/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:92:5: note: in expansion of macro 'DeviceZoneScopedMainChildN'
+   92 |     DeviceZoneScopedMainChildN("TRISC-KERNEL");
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~
+PASSED
+
+==================================== PASSES ====================================
+- generated xml file: /localdev/mstaletovic/tt-metal/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+3.08s call     ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/xp_ml.py::test_xp[device_params0]
+0.81s setup    ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/xp_ml.py::test_xp[device_params0]
+0.03s teardown ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/xp_ml.py::test_xp[device_params0]
+=========================== short test summary info ============================
+PASSED ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/xp_ml.py::test_xp[device_params0]
+============================== 1 passed in 3.95s ===============================
+2026-12-09 14:09:19.112 | info     |    BuildKernels | JIT cache stats: 34/37 hits (91.9%) [34 cached, 0 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)
+2026-12-09 14:09:19.112 | info     |    BuildKernels | JIT telemetry: 44 registered TelemetryTokens (build_cache_telemetry.cpp:599)
+2026-12-09 14:09:19.114 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:601)
+2026-12-09 14:09:19.114 | info     |             UMD | Closing devices in cluster (cluster.cpp:1571)
+2026-12-09 14:09:19.153 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1581)
+2026-12-09 14:09:19.153 | info     |             UMD | Cluster destructor started. (cluster.cpp:1244)
+2026-12-09 14:09:19.153 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1257)
+========================================
+SAFE_PYTEST_RESULT: PASS

@@ -1,0 +1,56 @@
+SAFE_PYTEST: Waiting for device lock...
+SAFE_PYTEST: Device lock acquired
+SAFE_PYTEST: dispatch_timeout=5s
+SAFE_PYTEST: pytest ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/xp_ml.py -q -s
+========================================
+2026-12-09 14:06:17.538 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/mstaletovic/.cache/ttnn,model_cache_path=/home/mstaletovic/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false,matmul_model_path=,std::nullopt}
+============================= test session starts ==============================
+platform linux -- Python 3.10.18, pytest-9.0.3, pluggy-1.7.0 -- /localdev/mstaletovic/tt-metal/python_env/bin/python
+cachedir: .pytest_cache
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /localdev/mstaletovic/tt-metal
+configfile: pytest.ini
+plugins: cov-7.0.0, anyio-4.16.0, dash-2.15.0, benchmark-5.2.3, timeout-2.4.0, split-0.11.0, repeat-0.9.4, github-actions-annotate-failures-0.3.0
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... collected 1 item
+
+ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/xp_ml.py::test_xp[device_params0] 2026-12-09 14:06:17.624 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:239)
+2026-12-09 14:06:17.624 | info     |             UMD | Cluster constructor started. (cluster.cpp:446)
+2026-12-09 14:06:17.624 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:145)
+2026-12-09 14:06:17.624 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:162)
+2026-12-09 14:06:17.626 | info     |             UMD | Established firmware bundle version: 19.16.0 (topology_discovery.cpp:686)
+2026-12-09 14:06:17.627 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:167)
+2026-12-09 14:06:17.627 | info     |             UMD | Opening local chip ids/PCIe ids: {0}/[0] and remote chip ids {} (cluster.cpp:186)
+2026-12-09 14:06:17.628 | info     |             UMD | IOMMU: enabled (cluster.cpp:160)
+2026-12-09 14:06:17.628 | info     |             UMD | KMD version: 2.12.0 (cluster.cpp:163)
+2026-12-09 14:06:17.628 | info     |             UMD | Cluster constructor completed. (cluster.cpp:908)
+2026-12-09 14:06:17.628 | info     |             UMD | Starting devices in cluster (cluster.cpp:1557)
+2026-12-09 14:06:17.719 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1566)
+2026-12-09 14:06:17.720 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:679)
+2026-12-09 14:06:17.720 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:732)
+2026-12-09 14:06:17.720 | warning  |          Always | Unknown motherboard 'X870E Taichi Lite' for chip_id=0 (bus_id=0x1) — falling back to bus_id as tray_id. Add this motherboard and its bus IDs to mobo_to_bus_ids in physical_system_discovery.cpp. (physical_system_discovery.cpp:159)
+2026-12-09 14:06:17.779 | info     |           Metal | Profiler started on device 0 (profiler_initializer.cpp:48)
+2026-12-09 14:06:20.525 | info     |              Op | flat_routed_expert: x read once (helpers), unicast snakes: 4 pieces a block, 6 in flight for schedule entries of 6+ row tiles, else 3 (flat_routed_expert_program_factory.cpp:226)
+PASSED
+
+==================================== PASSES ====================================
+- generated xml file: /localdev/mstaletovic/tt-metal/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+2.14s call     ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/xp_ml.py::test_xp[device_params0]
+0.82s setup    ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/xp_ml.py::test_xp[device_params0]
+0.03s teardown ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/xp_ml.py::test_xp[device_params0]
+=========================== short test summary info ============================
+PASSED ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/xp_ml.py::test_xp[device_params0]
+============================== 1 passed in 3.02s ===============================
+2026-12-09 14:06:21.320 | info     |    BuildKernels | JIT cache stats: 37/37 hits (100.0%) [37 cached, 0 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)
+2026-12-09 14:06:21.320 | info     |    BuildKernels | JIT telemetry: 38 registered TelemetryTokens (build_cache_telemetry.cpp:599)
+2026-12-09 14:06:21.322 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:601)
+2026-12-09 14:06:21.322 | info     |             UMD | Closing devices in cluster (cluster.cpp:1571)
+2026-12-09 14:06:21.421 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1581)
+2026-12-09 14:06:21.421 | info     |             UMD | Cluster destructor started. (cluster.cpp:1244)
+2026-12-09 14:06:21.421 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1257)
+========================================
+SAFE_PYTEST_RESULT: PASS
