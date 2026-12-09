@@ -36,6 +36,10 @@ FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 113664)}
 # 73728 serves the 10 s one in place of 76800 while its prompt has 342 tokens or fewer (the request packs to 73386
 # tokens and the prompt's); a longer prompt keeps 76800. The gain is the 3072 tokens of padding it leaves out.
 FLASH_TEXT_RUNGS = {("t2va", 4, 8): (73728, 109568)}
+# The rungs only a Flash request with a first keyframe alone reads, by the same key, measured on such clips:
+# 75776 serves the 10 s one at 1344x768 in place of 76800 while its prompt has 366 tokens or fewer (the keyframe adds
+# 2024 tokens to the 73386); a longer prompt keeps 76800. No floor here either, and the flag turns it off as well.
+FLASH_FIRST_RUNGS = {("t2va", 4, 8): (75776,)}
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
@@ -243,22 +247,23 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         # Flash builds from its folder: a single-file model's file, time table and step heads do not carry over.
         pipeline.transformer_file, pipeline.transformer_layout = None, "diffusers"
         pipeline._adaln_t_table = pipeline._pdd = pipeline._pdd_active = None
-        # Flash's ladder has its table-floor and text rungs: without one served there, none of its requests reads it.
+        # Flash's ladder has its own rungs: without one served there, none of its requests reads it.
         pipeline.bucket_ladder = pipeline._ladder_with_floor_rungs(pipeline.bucket_ladder)
 
     def _table_floor_rungs(self) -> tuple[int, ...]:
         return _own_rungs(self, FLASH_TABLE_FLOOR_RUNGS)
 
     def _own_ladder_rungs(self) -> tuple[int, ...]:
-        return self._table_floor_rungs() + _own_rungs(self, FLASH_TEXT_RUNGS)
+        return self._table_floor_rungs() + _own_rungs(self, FLASH_TEXT_RUNGS) + _own_rungs(self, FLASH_FIRST_RUNGS)
 
     def _request_ladder(self, keyframe_anchors: Sequence[str]) -> tuple[int, ...]:
         """The served rungs and, under the top one, the rungs of this request's kind alone: the table-floor rungs for
-        first + last, the text rungs for a request without a keyframe. Each was measured on clips of its kind only,
-        so any other request keeps the rung it had."""
-        floor, text = self._table_floor_rungs(), _own_rungs(self, FLASH_TEXT_RUNGS)
-        own = floor if {"first", "last"} <= set(keyframe_anchors) else () if keyframe_anchors else text
-        skipped = set(floor + text) - set(own)
+        first + last, the text rungs for a request without a keyframe, the first rungs for one with a first keyframe
+        alone. Each was measured on clips of its kind only, so any other request keeps the rung it had."""
+        both = {"first", "last"} <= set(keyframe_anchors)
+        table = {(): FLASH_TEXT_RUNGS, ("first",): FLASH_FIRST_RUNGS}.get(tuple(keyframe_anchors), {})
+        own = self._table_floor_rungs() if both else _own_rungs(self, table)
+        skipped = set(self._own_ladder_rungs()) - set(own)
         return tuple(rung for rung in self.bucket_ladder[:-1] if rung not in skipped) + self.bucket_ladder[-1:]
 
     @classmethod
