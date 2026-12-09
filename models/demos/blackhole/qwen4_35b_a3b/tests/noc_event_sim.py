@@ -11,9 +11,12 @@ Op vocabulary (tuples):
   ("write_out", slot, j, row)                   async write (R1): ring ``slot`` row ``j`` (sampled when the write COMPLETES) -> out row ``row``
   ("quant", slot, first_row, nrows)             compute (W2, program order): quantize src ``slot`` rows 0..nrows-1 into staging rows 0..nrows-1; rows ``first_row + j < t_real`` add their NaN count
   ("write_pool", j, buf, idx)                   async write (W2): staging row ``j`` (sampled at completion) -> pool row ``L1.ids[buf][idx]`` (id read AT ISSUE)
-  ("flag_write_if_nan", lane)                   W2: if the core's NaN count is non-zero stage a 64 B page ``[count, 0 x 15]`` and issue its async write to flag page ``lane``
+  ("own_latch", buf, idx)                       W2 flag build: ``owner = L1.ids[buf][idx] >= OWN_MIN_ID`` (the first row id of the core is read from L1 AT ISSUE; an id on the scratch page 0 means the core owns no
+                                                request row: the per-device flag gate of design v3 s4, audit F-11)
+  ("flag_write_if_nan", lane)                   W2: if the core is ``owner`` and its NaN count is non-zero stage a 64 B page ``[count, 0 x 15]`` and issue its async write to flag page ``lane``
   ("rbar",) / ("wbar",)                         complete ALL outstanding reads / writes of the core (the NoC barriers are global per kind)
-L1 cells are ``("ids", buf)``, ``("ring", slot, j)``, ``("src", slot, j)``, ``("stag", j)``.  An L1 cell nobody has written holds POISON; a read of poison bytes into DRAM shows up as a wrong byte.
+L1 cells are ``("ids", buf)``, ``("ring", slot, j)``, ``("src", slot, j)``, ``("stag", j)``.  An L1 cell nobody has written holds POISON; a read of poison bytes into DRAM shows up as a wrong byte.  The POISON of a
+SOURCE row is a bf16 NaN (``SRC_POISON_BITS``): a quantizer run (or a NaN count) over rows that never landed is seen as a wrong pool byte and a false flag (audit F-13).
 """
 
 from __future__ import annotations
@@ -21,7 +24,9 @@ from __future__ import annotations
 import numpy as np
 
 POISON = 0xDD
+SRC_POISON_BITS = 0xFFFF  # a bf16 NaN: never-landed source rows must not be quantizable into anything plausible
 ID_PAGE = 256
+OWN_MIN_ID = 128  # one pool page (PAGE rows): ids below it are scratch page 0, where every non-owner device and every padded row writes
 
 
 # ----------------------------------------------------------------------------------------------------------------------- static hazard checker
@@ -40,6 +45,8 @@ def _cells(op):
         return [], [], [("src", op[1], j) for j in range(op[3])], [("stag", j) for j in range(op[3])]
     if k == "write_pool":
         return [], [("stag", op[1])], [("ids", op[2])], []
+    if k == "own_latch":
+        return [], [], [("ids", op[1])], []
     if k in ("rbar", "wbar", "flag_write_if_nan"):
         return [], [], [], []
     raise ValueError(f"unknown op {op!r}")
@@ -103,6 +110,7 @@ class Core:
         self.src: dict = {}
         self.stag: dict = {}
         self.nan = 0
+        self.owner = False
         self.pend: list = []  # [kind, apply_fn]
         self.pool_reads = 0
         self.writes: dict = {}
@@ -167,7 +175,7 @@ class Core:
                 for j in range(n):
                     s = self.src.get((slot, j))
                     if s is None:
-                        s = np.full(512, POISON | (POISON << 8), dtype=np.uint16)
+                        s = np.full(512, SRC_POISON_BITS, dtype=np.uint16)
                     self.stag[j] = self.quant(s)
                     if first + j < self.t_real:
                         self.nan += nan_count(s)
@@ -183,8 +191,11 @@ class Core:
                     self.writes[("pool", rid)] = self.writes.get(("pool", rid), 0) + 1
 
                 self._issue("w", land)
+            elif k == "own_latch":
+                page = self.ids[op[1]]
+                self.owner = page is not None and int(page[op[2]]) >= OWN_MIN_ID
             elif k == "flag_write_if_nan":
-                if self.nan:
+                if self.nan and self.owner:
                     page = np.zeros(16, dtype=np.uint32)
                     page[0] = self.nan
                     self._issue("w", lambda lane=op[1], page=page: self.dram["flag"].__setitem__(lane, page))

@@ -147,6 +147,28 @@ def test_n_rows_is_required_by_both_builders(expect_error):
         ki.write_ids(rm, OWN[0], 0, 0, 32, 32)
     with expect_error(TypeError, "n_rows"):
         ki.read_ids(rm, OWN[0], 0, 128)
+    good = ki.write_ids(rm, OWN[0], 0, 0, 32, 32, n_rows=rm.pool.n_pages * PAGE)
+    with expect_error(TypeError, "n_rows"):  # the checkers too (audit F-15e): no default that skips the bound
+        ki.check_write_ids(good, OWN[0], rm, 0, 0, 32, 32)
+    with expect_error(TypeError, "n_rows"):
+        ki.check_read_ids(ki.read_ids(rm, OWN[0], 0, 128, n_rows=rm.pool.n_pages * PAGE), OWN[0], rm, 0, 128)
+
+
+def test_the_w2_flag_gate_can_tell_owner_from_non_owner_by_the_first_id_of_a_core():
+    """Design v3 s4 (audit F-11): the W2 flag build writes the flag page only on a core whose FIRST row id is not on the scratch page 0 (``noc_event_sim.OWN_MIN_ID`` = PAGE).  That is sound only if, in the ids the real
+    builder feeds, every REAL row of an owner device is on a request page (>= the reserved pages) and every id of a non-owner device is on page 0, for every user, chunk start and chunk width.
+    """
+    for pair in (0, 1):
+        rm = pair_rm(9 + pair)
+        for own in (OWN[pair], [1, 0], [1, 1]):
+            for user, p0, t, tp in CHUNKS:
+                ids = ki.write_ids(rm, own, user, p0, t, tp, n_rows=rm.pool.n_pages * PAGE)
+                for v, o in zip(ids, own):
+                    if o:
+                        assert (v[:t] >= PAGE * rm.pool.reserved).all(), "an owner real row on a reserved page"
+                        assert (v[t:] < PAGE).all(), "an owner padded row off the scratch page"
+                    else:
+                        assert (v < PAGE).all(), "a non-owner id off the scratch page: the flag gate would open"
 
 
 def test_the_ids_agree_with_the_l1_model_of_the_pool_ops():
@@ -247,14 +269,14 @@ def test_the_invariant_checks_fail_for_corrupted_ids(expect_error):
     }
     for name, ids in cases.items():
         with expect_error(ValueError, "row ids"):
-            ki.check_write_ids(ids, OWN[0], rm, user, p0, t, tp)
+            ki.check_write_ids(ids, OWN[0], rm, user, p0, t, tp, rm.pool.n_pages * PAGE)
     r_good = ki.read_ids(rm, OWN[0], 0, 512, n_rows=rm.pool.n_pages * PAGE)
     r_bad_page0 = [r_good[0], r_good[1], ki.scratch_rows(512).astype(np.uint32), r_good[3]]
     with expect_error(ValueError, "non-owner"):
-        ki.check_read_ids(r_bad_page0, OWN[0], rm, 0, 512)
+        ki.check_read_ids(r_bad_page0, OWN[0], rm, 0, 512, rm.pool.n_pages * PAGE)
     r_bad_owner = [r_good[0] + np.uint32(1), r_good[1], r_good[2], r_good[3]]
     with expect_error(ValueError, "owner"):
-        ki.check_read_ids(r_bad_owner, OWN[0], rm, 0, 512)
+        ki.check_read_ids(r_bad_owner, OWN[0], rm, 0, 512, rm.pool.n_pages * PAGE)
 
 
 MUTANTS = {
@@ -283,7 +305,7 @@ MUTANTS = {
         "SCRATCH * PAGE + (int(start) + np.arange(n, dtype=np.int64)) % PAGE",
         "SCRATCH * PAGE + (int(start) + np.arange(n, dtype=np.int64))",
     ),
-    "pool_bound_not_checked": ("if n_rows is not None and int(v.max()) >= n_rows:", "if False:"),
+    "pool_bound_not_checked": ("if int(v.max()) >= n_rows:", "if False:"),
     "t_above_tp_accepted": ("    if not 0 < t <= tp:\n", "    if False:\n"),
     "no_devices_accepted": (
         '    if not flags:\n        raise ValueError("no devices")\n',

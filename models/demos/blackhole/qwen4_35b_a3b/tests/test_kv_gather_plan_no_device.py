@@ -158,6 +158,18 @@ TRACE_CASES = [
 ]  # (700, 1), (1000, 2): one core over THREE ids blocks
 
 
+def assert_budget(m, traces):
+    """The trace uses no more ring slots / ids buffers than ``l1_bytes`` pays for (audit F-13b: a ring of three slots passed every other test)."""
+    for t in traces:
+        for op in t:
+            if op[0] in ("read_pool", "write_out"):
+                assert op[1] < m.SLOTS, f"{op}: ring slot >= SLOTS {m.SLOTS}"
+            if op[0] == "ids_read":
+                assert op[1] < m.ID_BUFFERS, f"{op}: ids buffer >= ID_BUFFERS {m.ID_BUFFERS}"
+            if op[0] == "read_pool":
+                assert op[3] < m.ID_BUFFERS and op[2] < m.BATCH, f"{op}: ids buffer / ring row out of budget"
+
+
 def trace_case(m, lk, cores, rng, orders, c=576, rows=700):
     """Build one case (a random byte pool with NaN bytes, ids with a VALID stale tail of row 0), check every core's trace statically and run ``orders`` random completion orders; returns ``(wrong_orders, traces)``."""
     pool = rng.integers(0, 256, size=(rows, c), dtype=np.uint8)
@@ -171,6 +183,7 @@ def trace_case(m, lk, cores, rng, orders, c=576, rows=700):
     ids_dram.reshape(-1)[:lk] = ids
     ranges = m.core_ranges(lk, cores)
     traces = [m.core_trace(lo, hi, n_pages) for lo, hi in ranges]
+    assert_budget(m, traces)
     for (lo, hi), t in zip(ranges, traces):
         bad = sim.check_trace(t)
         assert not bad, bad[:2]
@@ -214,6 +227,9 @@ def trace_battery(m, orders=12, cases=TRACE_CASES, seed=7):
     for c in (512, 320):
         wrong, _ = trace_case(m, 300, 4, rng, orders, c=c)
         assert wrong == 0
+    long_tr = m.core_trace(0, 700, 3)  # a long run uses exactly the budgeted ring slots / ids buffers
+    assert max(op[1] for op in long_tr if op[0] == "read_pool") + 1 == m.SLOTS
+    assert max(op[1] for op in long_tr if op[0] == "ids_read") + 1 == m.ID_BUFFERS
     assert m.core_trace(5, 5, 1) == [] and m.core_trace(9, 3, 1) == []  # an empty core does nothing, not even a barrier
     try:
         m.core_trace(0, 300, 1)  # ids pages needed: 2 > n_id_pages 1
@@ -343,18 +359,25 @@ TRACE_MUTANTS = {
         "            if False and first[nbi] == k + 1 and nbi + 1 < len(bl):",
     ),
     "step_bound_removed_and_stuck": ("        r = end\n    return out", "        r = lo\n    return out"),
+    "ring_of_three_slots": [
+        ('("read_pool", k & 1, j, bi & 1,', '("read_pool", k % 3, j, bi & 1,'),
+        ('("write_out", k & 1, j, a + j)', '("write_out", k % 3, j, a + j)'),
+    ],
 }
 
 
 @pytest.mark.parametrize("name", sorted(TRACE_MUTANTS))
 def test_every_mutant_of_the_trace_is_caught(name, tmp_path, expect_error):
-    old, new = TRACE_MUTANTS[name]
+    pairs = TRACE_MUTANTS[name]
+    pairs = pairs if isinstance(pairs, list) else [pairs]
     text = SRC.read_text()
-    assert (
-        text.count(old) == 1
-    ), f"mutation anchor of {name} found {text.count(old)} times: kv_gather_plan.py changed, update TRACE_MUTANTS"
+    for old, new in pairs:
+        assert (
+            text.count(old) == 1
+        ), f"mutation anchor of {name} found {text.count(old)} times: kv_gather_plan.py changed, update TRACE_MUTANTS"
+        text = text.replace(old, new)
     path = tmp_path / "kv_gather_plan_tmut.py"
-    path.write_text(text.replace(old, new))
+    path.write_text(text)
     m = load(path, f"kv_gather_plan_tmut_{name}")
     with expect_error((AssertionError, ValueError, IndexError, RuntimeError), "."):
         trace_battery(m)

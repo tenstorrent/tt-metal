@@ -8,7 +8,7 @@ Why a module of its own: every op that would create, zero or read the pool in on
 Bytes 0x7F / 0xFF are never produced here (zero is 0x00, the ones column 0x38).
 
 ``READY`` is False per side until that side's writers exist: a chain that would run bf16 writers into an FP8 pool corrupts it silently, so ``check_ready`` refuses the construction.  ``decode`` is True since P2 M2 (the W1 row writer
-``kv_row_writer_q.cpp`` over THE quantizer ``kv_quant.h``: CPU-exhaustive, ttsim-exact, audited with no blocking finding; silicon: W1 window v2 PASS, 2026-12-09, one chip, one attempt: G1 bytes, G2 all 65,536 patterns, G3 race 2 x 200 steps, G4, see ``p2/P2_W1_RESULT.md``.  Caveat V2-3 of that result: G3's ability to SEE the stale-K-tile residue fault is shown on a CPU fake only, so a G3 PASS means no fault seen by an instrument whose sensitivity is not established on silicon); ``prefill`` stays False until W2 ``kv_quant_rows`` and the history reader R1 exist (M3).  Tests flip a side explicitly.
+``kv_row_writer_q.cpp`` over THE quantizer ``kv_quant.h``: CPU-exhaustive, ttsim-exact, audited with no blocking finding; silicon: W1 window v2 PASS, 2026-12-09, one chip, one attempt: G1 bytes, G2 all 65,536 patterns, G3 race 2 x 200 steps, G4, see ``p2/P2_W1_RESULT.md``.  Caveat V2-3 of that result: G3's ability to SEE the stale-K-tile residue fault is shown on a CPU fake only, so a G3 PASS means no fault seen by an instrument whose sensitivity is not established on silicon); ``prefill`` stays False until W2 ``kv_quant_rows`` exists (M3; plus the history reader R1 if it is ever built: it is deferred, ``p2/P2_M3_R1_DESIGN_v3.md``) AND the arm-I owner / non-owner SPMD gate has passed on silicon.  Tests flip a side explicitly.
 The bf16 path of every caller is untouched (bit for bit as before).
 """
 
@@ -25,14 +25,14 @@ BLK = 4096  # rows per host block: 4096 x 576 float32 = 9.4 MB
 READY = {
     "decode": True,
     "prefill": False,
-}  # decode: W1 exists (P2 M2); prefill: the writer + history reader W2 / R1 do not (P2 M3)
+}  # decode: W1 exists (P2 M2); prefill: W2 (+ R1 if it is built) and the arm-I SPMD gate do not yet (P2 M3)
 
 
 def check_ready(layout: kl.KvLayout, what: str = "decode") -> None:
     if layout.fmt != "e4m3" or READY[what]:
         return
     raise NotImplementedError(
-        f"{kl.ENV_FMT}=e4m3: the fp8_e4m3 KV pool has no {what} writer yet (W1 kv_quant row writer: P2 M2; W2 kv_quant_rows / R1 kv_gather_rows: M3); a bf16 writer into an FP8 pool would corrupt it silently"
+        f"{kl.ENV_FMT}=e4m3: the fp8_e4m3 KV pool has no {what} writer yet (W1 kv_quant row writer: P2 M2; W2 kv_quant_rows (+ R1 kv_gather_rows if it is built) and the arm-I SPMD gate: M3); a bf16 writer into an FP8 pool would corrupt it silently"
     )
 
 

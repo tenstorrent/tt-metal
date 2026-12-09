@@ -83,9 +83,9 @@ def _fail(msg: str):
     raise ValueError(f"row ids: {msg}")
 
 
-def check_write_ids(ids, own, rm, user, p0, t, tp, n_rows=None) -> None:
+def check_write_ids(ids, own, rm, user, p0, t, tp, n_rows) -> None:
     """(i) no W2 id of any device is on the zero page or on a draft page (only pages 0 and >= the reserved count); (ii) non-owner ids only on page 0; (iv-owner) the real rows are exactly ``rm.rows``, the pad rows page 0, all distinct
-    within the real rows; every id < ``n_rows`` (the pool's rows) when given."""
+    within the real rows; every id < ``n_rows`` (the pool's rows, REQUIRED: audit F-15e)."""
     flags = _flags(own)
     want = rm.rows(user, p0 + np.arange(t))
     for d, (v, o) in enumerate(zip(ids, flags)):
@@ -93,7 +93,7 @@ def check_write_ids(ids, own, rm, user, p0, t, tp, n_rows=None) -> None:
         if v.dtype != np.uint32 or v.shape != (tp,):
             _fail(f"device {d}: dtype {v.dtype} shape {v.shape}, want uint32 ({tp},)")
         pg = page_of(v)
-        if n_rows is not None and int(v.max()) >= n_rows:
+        if int(v.max()) >= n_rows:
             _fail(f"device {d}: id {int(v.max())} >= pool rows {n_rows}")
         if (
             (pg > SCRATCH) & (pg < rm.pool.reserved)
@@ -110,15 +110,15 @@ def check_write_ids(ids, own, rm, user, p0, t, tp, n_rows=None) -> None:
             _fail(f"device {d} (non-owner): a write id outside page 0")
 
 
-def check_read_ids(ids, own, rm, user, lk, n_rows=None) -> None:
-    """(iii) non-owner R1 ids only on page 1; owner ids are ``rm.read_rows``; every id < ``n_rows`` when given."""
+def check_read_ids(ids, own, rm, user, lk, n_rows) -> None:
+    """(iii) non-owner R1 ids only on page 1; owner ids are ``rm.read_rows``; every id < ``n_rows`` (REQUIRED: audit F-15e)."""
     flags = _flags(own)
     want = rm.read_rows(user, np.arange(lk))
     for d, (v, o) in enumerate(zip(ids, flags)):
         v = np.asarray(v)
         if v.dtype != np.uint32 or v.shape != (lk,):
             _fail(f"device {d}: dtype {v.dtype} shape {v.shape}, want uint32 ({lk},)")
-        if n_rows is not None and int(v.max()) >= n_rows:
+        if int(v.max()) >= n_rows:
             _fail(f"device {d}: id {int(v.max())} >= pool rows {n_rows}")
         if o:
             if not np.array_equal(v.astype(np.int64), want):

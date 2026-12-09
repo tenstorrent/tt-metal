@@ -4,6 +4,9 @@
 coordinator's decision (a)) as a numpy MODEL of the kernel's loops.  ``gather_model`` is the untimed data flow; ``core_trace`` is the per-core op list WITH its NoC barriers (design v2 s2), checked by
 ``tests/noc_event_sim.py`` (static hazards + random completion order).  numpy only.
 
+**This file is kept whatever happens to R1 (audit F-16)**: ``core_ranges`` / ``blocks`` / ``slots`` / ``cores_for`` / ``check_row_bytes`` / ``check_ids_shape`` and the ``ID_PAGE`` / ``BATCH`` / ``ID_BUFFERS`` constants are the shared
+primitives of the unconditional W2 plan (``kv_quant_rows_plan.py`` imports them); only ``gather_model``, ``core_trace``, ``l1_bytes``, ``out_bytes``, ``check_lk``, ``MAX_LK`` and ``SLOTS`` are R1's.
+
 R1 is a byte copy: ``out[i] = pool[ids[i]]`` for i in [0, lk), FP8 row-major pool rows of 512 / 576 B (one page each) into a fresh ``[1, 1, lk, cols]`` FP8 tensor.  The ids are a uint32 row-major tensor
 ``[1, 1, n_id_pages, ID_PAGE]`` (1 KB pages, ``kv_ids.read_ids`` zero-padded at the end to a whole page).  Cores get contiguous row ranges (``core_ranges``); a core walks its range one ids page at a time
 (``blocks``: one NoC read of 1 KB, never a read past the ids of its range) and moves the rows of that page in ring slots of ``BATCH`` rows (``slots``): read the slot's pool rows (page ``ids[i]``), barrier, write the slot to
@@ -59,6 +62,18 @@ def check_lk(lk) -> int:
 
 def id_pages(lk: int) -> int:
     return -(-lk // ID_PAGE)
+
+
+def check_ids_shape(shape, rows: int) -> tuple:
+    """Layout guard of the per-device ids tensor of BOTH kernels (audit F-15c): uint32 ROW_MAJOR ``[1, 1, ceil(rows / ID_PAGE), ID_PAGE]``, i.e. one 1 KB page per 256 ids, the tail of the last page filled with a VALID id (row 0).
+    The kernels read whole 1 KB pages; a row-major ``[rows]`` tensor is ONE page of ``4 * rows`` bytes and would be read as garbage.
+    """
+    want = (1, 1, id_pages(rows), ID_PAGE)
+    if tuple(shape) != want:
+        raise ValueError(
+            f"ids tensor shape {tuple(shape)}: want {want} (1 KB pages of {ID_PAGE} uint32 ids for {rows} rows)"
+        )
+    return want
 
 
 def core_ranges(lk: int, cores: int) -> list[tuple[int, int]]:
