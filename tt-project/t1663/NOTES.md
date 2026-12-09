@@ -166,3 +166,57 @@ Stop condition count: 2 device jobs of the diagnosis (j2, j3) and no CPU check s
   chain1663c.sh is safe (it only restages and reruns the compare).
 - Stop-condition count: 2 device jobs (j2, j3), 0 CPU checks. The swap job stands in for the spec's 2 h CPU check
   (same question the other way round: the reference's encoder output into our device forward).
+
+## 13:55 EST: the stage is named (device forward 1); hand-on (run 6359)
+
+Tables: `/home/smarton/fasth3/data/t1663/lane-cmp/CMP-1663b.txt` (stage table), `CMP-lxr-fl-b.txt`, `CMP-lxr-fl-refenc.txt`,
+`CMP-lxr-fl-ref4.txt` (per forward). Reference: the authors' code on CPU, fp32, seed 44 only, 243 frames, 1344x768
+(task #1542, `/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/`).
+
+- **Stage: our device forward 1** (the references transformer on the device). Not the encoder output, the noise, x, the
+  sigmas or run-to-run variation.
+  - v PCC against the reference, latent frames 12-42, forwards 1-4: 0.7363, 0.7729, 0.7827, 0.7818; clean prediction
+    0.4755, 0.5280, 0.5430, 0.5488; final latent 0.5488. x of forward 1: 1.0000 (same noise by sha).
+  - Forward 1 v by latent frame: 0: 0.9998, 4: 0.9502, 8: 0.8246, 12: 0.7746, 24: 0.7346, 36: 0.7412, 42: 0.7799,
+    54: 0.9675, 71: 0.9995. Pooled 0-11 / 12-42 / 43-71: 0.9873 / 0.7363 / 0.9985; all rows 0.8459.
+  - Second run from the same noise (lxr-fl-b): bit-equal (largest difference 0.0000).
+  - The reference's encoder output put into our forward (lxr-fl-refenc; the swap took: 0.999999 against the reference's
+    rows): forward 1 v 0.7385, final latent 0.5504. Only its 4 very large rows (lxr-fl-ref4): 0.7390, 0.5522. So the
+    encoder output moves 0.002-0.003 of a gap of 0.26.
+  - Audio rows: va PCC 0.9725 / 0.8726 / 0.8419 / 0.8866.
+- `_call_ref2va` (origin/ltx-rt c1c2bd5c8ad3, pipeline_minimax_h3.py lines 2979-3140) read in full: draw order, picture
+  rows at t 0.999, layout, the common denoise path. Nothing in it differs from how the reference was run.
+- The project's records on the same forward (other tasks; not measured here):
+  - #1296, #1305, #1306: plain-reference arm of the same adapter, 158 frames. Forward 1 video rows PCC 0.775 as served;
+    with the CPU's text rows and picture latents in: 0.762 / 0.751 (moved, not toward the CPU). Per block (#1306, blx04
+    job 675 against one CPU fp32 forward): inputs entering block 0 agree (0.005 relative), B00 0.032, B01-B17
+    0.014-0.020, B30 0.107, B38 0.334, B49 0.602; the authors' own fp32 block on the device's input lands where the
+    device's block lands (the growth is the model's own response to a difference already there). No single block.
+  - #1196 (LightX2V forward 1, 448x256): the device's per-block error is up to 5.06 times the authors' bf16 error as
+    served, 2.82 with fp32 accumulation in attention, 2.20 with that and to_out at HiFi4.
+  - Flash: #1517, #1536, #1577, #1609, #1608, #1623, #1638: no single block or op; attention's ring SDPA op holds most
+    of the attention half's extra error; fp32 accumulation closed 62 % of the gap to the authors' bf16 and costs time;
+    the kernel route was answered no; the choice is with the user as a proposal.
+  - #1337 (the authors' forward 1 in bf16 on the host): queued behind the study pause; not run.
+- So: the anchored arm's figure (0.736 mid-clip, 0.846 all rows) matches the plain arm's (0.775): the anchored layout
+  adds no fault that these rows show. Is it ours: yes, it arises inside our device forward with equal inputs. Which
+  block or op: not found on this arm.
+- Not known: the per-block curve of this arm (243 frames, anchored); whether the authors' own bf16 leaves fp32 as far
+  (#1337); whether fp32 accumulation in attention moves this arm's forward 1 or removes the push-in and the 3-4 levels
+  at frames 8-24; which timestep-table row each token reads is in no save; one seed, one case.
+- Coordinator update 13:50 EST: the next check (which block or op of forward 1 first differs) is a follow-up of the
+  hand-off, not started here. What it needs:
+  - Held now: ours per forward only (x00-x03, v00-v03, rows.pt, text-state.pt, arm.json of four arms; here under
+    `/home/smarton/fasth3/data/t1663/<arm>/`, on the lane under `/mnt/raid/smarton/fasth3-d30u08/out/t1663/<arm>/`);
+    the reference per forward only (forward00-03.pt, layout.pt, noise, text-state.pt; a copy of forward00-03.pt,
+    final-latent-video.pt, text-state.pt, record.json on the lane in `in/t1663/ref/`). `block-ckpt.pt` of the reference
+    is one state inside forward 4 (the resume file), not forward 1. No per-block state of forward 1 on either side.
+  - CPU: one forward 1 of the authors' code with a save after each block: about 2.1 h (task #1542: 126 min to the end
+    of forward 1 with the load, 24 threads, peak 166 GB) on yyz2-c21u08's host CPUs, where #1542's weights and inputs
+    were staged (`/mnt/raid/smarton/fasth3-c21u08/cpu1542/`), or on yyz2-c31u02 after a copy. Another 2.1 h if each
+    block is also run on the device's input (#1306's rule). Full fp32 saves: about 90 GB (#1306: 57 GB at 158 frames).
+  - Device: one job of at most 600 s on yyz2-d30u08 under its lock gives ours, by the records (#1306's job 675 saved
+    the rows entering block 0 and 50 block outputs of the 158-frame clip in 2 min; this task's three-arm dump job at
+    243 frames took 94 s). Not measured with block saves at 243 frames. The saver of `tt-project/t1306/drive_t1306.py`
+    must be ported into `drive1663.py` for tip c1c2bd5c8ad3. Staged files of ledger #8731 are reused.
+- Stop-condition count at the end: 2 device jobs, 0 CPU checks; the stage is named.
