@@ -108,3 +108,34 @@ def test_mixed_sampling_params():
     # Seed is 7 on every lane
     assert len(formatted.seed) == B
     assert all(s == 7 for s in formatted.seed)
+
+
+def test_sampling1d_updates_parameters_without_replacing_trace_buffers(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from models.experimental.llama32_1b_quasar.models import executor
+
+    monkeypatch.setattr(executor.ttnn, "ReplicateTensorToMesh", lambda mesh: None)
+    monkeypatch.setattr(executor.ttnn, "from_torch", lambda tensor, **kwargs: tensor)
+    monkeypatch.setattr(executor.ttnn, "copy_host_to_device_tensor", lambda src, dst: dst.copy_(src))
+    model = SimpleNamespace(
+        sampling=SimpleNamespace(config=SimpleNamespace(max_batch_size=32, allow_force_argmax=True))
+    )
+    eager = executor.EagerLLMExecutor.__new__(executor.EagerLLMExecutor)
+    eager.model = model
+    eager.mesh_device = None
+
+    initial = SamplingParams(temperature=0.5, top_k=8, top_p=0.75)
+    buffers = eager._get_decode_sampling_kpt(initial)
+    assert buffers[2].tolist() == [2.0] * 32
+
+    updated = SamplingParams(temperature=[0.25, 0.5], top_k=[4, 2], top_p=[0.5, 0.75])
+    reused = eager._get_decode_sampling_kpt(updated)
+    assert all(old is new for old, new in zip(buffers, reused))
+    torch.testing.assert_close(reused[2][:2], torch.tensor([4.0, 2.0]))
+    assert reused[0][:2].tolist() == [4, 2]
+
+    assert eager._get_decode_sampling_kpt(SamplingParams(temperature=0.0, top_k=1, top_p=0.0)) is None
+    assert eager._get_decode_sampling_kpt(updated) is buffers
