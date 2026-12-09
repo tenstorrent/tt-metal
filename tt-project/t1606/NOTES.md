@@ -24,3 +24,18 @@ Result in short
 Next step
 - Write /home/smarton/fasth3/private/flash-cuts/FLASH-CUTS-1606.txt (the table), the follow-up specs, the note to
   sulphur, result.json in the run folder; `tp-commit --check` before the hand-off.
+
+## State at 02:14 EST 12-09 (after the 4th compaction)
+- Times in the block above read 02:25 / 02:27 EST by mistake: the sweep ended at about 02:10 EST.
+- Lanes at about 02:10 EST: yyz2-d30u08, yyz2-c21u08, yyz2-d26u08 all without READY (ssh said no for each).
+  Specs therefore say: first READY lane of bin/fasth3-lanes.txt, f201 once task 1597 reports READY, blx04 last.
+- Task 1561's switch (land head dda3df31bb44, not on ltx-rt): FLOOR_RUNG_SDPA_EXTRA_CORES = {14208: (256, 512, 2)},
+  key MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES. Row F (other 15 s rungs: 13696 and 13952 rows a device) needs it.
+- Fidelity keys on ltx-rt: MINIMAX_H3_SDPA_MM_FIDELITY, MINIMAX_H3_QKV_MM_FIDELITY, MINIMAX_H3_FF_UP_MM_FIDELITY.
+- Low-res stage: MINIMAX_H3_LOWRES_STEPS (scale MINIMAX_H3_LOWRES_SCALE, default 1/2); table LOWRES_DEFAULTS keyed on
+  (weights digest, latent frames, latent h, latent w, forwards). Overlap: H3_VAE_TILE_OVERLAP, table VAE_TILE_OVERLAP_32.
+- Chat link format: commits as GitHub links, tasks as `task #N`, private files by path.
+- Not written yet: the table (/home/smarton/fasth3/private/flash-cuts/FLASH-CUTS-1606.txt), the follow-up specs
+  (rows A low-res first forward, B 4-forward grid = 16440 go, D overlap 32, E lazy rescale paper first, F extra SDPA
+  cores at the other 15 s rungs; C = 16439 a no-go row), the note to sulphur (row G: off keys), result.json.
+- Next step: write them in that order, then `tp-commit --check`.
