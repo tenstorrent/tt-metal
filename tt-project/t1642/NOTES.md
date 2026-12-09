@@ -1,6 +1,6 @@
 # Task 1642 notes (Flash 15 s first keyframe: 1c against the author's own clip)
 
-State on 2026-12-09 07:45 EST. Run folder of the first run: tt-project/state/runs/6241.
+State on 2026-12-09 07:35 EST. Run folder of the first run: tt-project/state/runs/6241.
 
 ## Done
 - RULE-1c-vs-author.txt (commit e529d1388b6a, sha256 in the .sha256 file beside it). Never rewrite it.
@@ -40,6 +40,23 @@ main build was restaged there in minutes; a lane would need several 570 s jobs o
   frames/<name>.yuv, frames/<name>.audio.npy. A chain that ended 1 or 7-like can be started again the same way with a
   new name (a2): kept clips are not redone.
 - Notes sent: launch note with the corrected blx04 reason; obligation o569 progress recorded.
+
+## Camera read so far (commit 96cedad7e115; measure1642.sh, sway-*.txt, xc-*.txt in this folder)
+- 1a (flashoff-f1a-r2): seed 44 sway max 310 px (at 1s/4s/9s: (0,0), (-21,-8), (59,0); largest 4-frame step 494 px),
+  xc max 324 px; seed 42 sway 2 px, xc 3 px; seed 43 0 px both.
+- 1c (flashon-f1c-r2): seed 44 sway max 301 px (at 1s/4s/9s: (0,0), (-20,-7), (-293,0); largest step 495 px), xc max
+  325 px; seed 42 4 px both; seed 43 0 px both.
+- Seed 44: a 494 px step in 4 frames is no camera move; the peak jumps after about 4 s (both measures agree on about
+  22 px of slide up to there). Read stills there (camera move, cut or repaint) and say in the table that 300+ px is
+  not a slide length. Author's clips: `tt-project/harness/bin/fasth3-cpu bash tt-project/t1642/measure1642.sh
+  flasha-r1=/home/smarton/fasth3/data/t1642/out` once they exist.
+
+## Rows route (decided 07:35 EST)
+- qual1573.sh has blx04 paths built in; task 1573 ran it there through fasth3-cpu (lanepost1573c.sh), 7 minutes per
+  pair at 4 threads, nice 19. The author's clips and the copies of 1a/1c are on the project host. So: the same script
+  on the same host through fasth3-cpu (a metric and encode batch, one process at a time), so the rows are like for
+  like with task 1573's table. Per-clip measures of 1a/1c (pairs-1573/m) are reused through a reflink copy.
+- post1642.sh (this folder) does it detached after the chain: see its head.
 
 ## Next step (exact), for the wake after the chain ends
 1. Read a1.log's last lines; if the chain failed, quote the job log's last 20 lines and first error line.
