@@ -1284,14 +1284,15 @@
   cmd: |
     # Scores a committed Wan2.2 clip with VBench on the CPU and with models/tt_dit/vbench_tt on the
     # device, and checks each ported model against its torch model. See models/tt_dit/vbench_tt/README.md.
-    # The first run in a fresh container downloads the scorer weights (about 900 MB) and compiles kernels.
-    pytest --timeout 1200 models/tt_dit/tests/unit/test_vbench_tt_parity.py
+    # Each run starts with an empty kernel cache and compiles about 5300 kernels (8.6 min on 16 cores
+    # locally), and downloads the scorer weights (about 900 MB), so most of the time goes there.
+    pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py
   model: dit-common
   skus:
     # TODO: move to bh_quietbox_2, where Wan2.2's VBench gate scores on four chips, once the
     # bh_quietbox_2 runners have capacity for it. bh_p150 is the same Blackhole chip on one card.
     bh_p150:
-      timeout: 15
+      timeout: 35
       tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
