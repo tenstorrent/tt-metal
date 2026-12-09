@@ -210,3 +210,27 @@ Erratum found 16:58 EST 12-09 (rule text untouched): RULE-BF16.md names its side
 43-71" with the device at 0.9873 and 0.9985. Those two numbers are CMP-1663b.txt's pools of frames 0-3 and
 68-71. The device's true pools are 0.9042 (frames 0-11) and 0.9386 (43-71). The rule's own measure (frames
 12-42, 0.7363) is not affected. `bf16/rowbf16.py` reports both sets; its `--self-check` reproduces 0.7363.
+
+## Run 6398, 16:55 EST 12-09: the device clip beside the reference's frames (the "visible defect" line)
+
+Done ahead of the bf16 row, it does not depend on it. Scripts `bf16/defect1659.py` and `bf16/flick1659.py`
+(run through `fasth3-cpu`), results in `/home/smarton/fasth3/data/t1659/defect/` (`ROWS-defect.txt`,
+`ROWS-flicker.txt`, `sheet-ref-ours-lxr-fl.png`: frames 8, 24, 47, 120, whole frame and a 1:1 centre crop,
+reference | ours). Device clip `/home/smarton/fasth3/data/t1524/lxr-fl/frames.yuv`, reference frames
+`/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/frames/`.
+- Sharpness: hair-scale detail of ours is 102-104% of the reference's at frames 0-24 and 200-242, 87-95% at
+  frames 47-144 (64: 87%, 120: 92%); edge-scale 94-102% everywhere. No blur seen in the crops.
+- Brightness: ours 2-4.5 levels darker at frames 4-24 (8: 112.4 against 115.7; 24: 87.0 against 90.9), 4.5-5.5
+  levels brighter at frames 47-144 (120: 87.3 against 82.5). Both fall from 124 to the 80s: the recipe's own.
+- Flicker: none by measure. Second difference of the frame's mean luma over frames 24-144: 0.118 ours against
+  0.092 (largest 0.45 against 0.84). The pixel second difference is 3.48 against 1.38, but the frame
+  difference is 5.41 against 1.71: ours moves 3.2 times as much, and its second difference is a smaller share
+  of its motion (64% against 81%). No phase of frame number modulo 8 stands out (3.23 to 3.69).
+- What is visible: content, not an artifact. Ours pushes in to a close two-shot (seen at frames 47 and 120,
+  back to the wide framing by 200); the reference keeps the pictures' wide framing all through. Same finding
+  as task #1542's sheet. No tearing, grid, colour error or smear seen in frames 8, 24, 47, 120.
+Line for the hand-off: "our device clip shows no picture defect against the reference's frames (sharpness
+87-104% of the reference's, no flicker, no artifact in frames 8, 24, 47, 120); the visible difference is the
+motion: ours pushes in to a close two-shot in the middle of the clip (frames 47 and 120 on the sheet) and
+moves 3.2 times as much, the reference stays wide; ours is 3-4 levels darker at frames 8-24 and 5 brighter
+at 47-144".
