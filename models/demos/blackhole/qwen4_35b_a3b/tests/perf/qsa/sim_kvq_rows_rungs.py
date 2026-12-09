@@ -6,17 +6,21 @@ One ``SUMMARY`` line per case.  b5-model ``p2/P2_M3_R1_DESIGN_v3.md`` s2b / s3 /
 
   R1 w2_bytes    source rows -> pool rows through per-device ids: every pool row of a page >= 1 is byte-equal to ``kv_quant_ref.quant_row`` of its source row for rows < t_real (plain 512 B and K-split 576 B:
                  ones 0x38, pad 0), every OTHER row of those pages keeps its 0xA5 poison (nothing written outside the ids); the cases cover mid-page starts (several cores), one core over THREE ids blocks
-                 (700 rows), a partial last batch, more cores than rows, t_real < tp (padded rows go to page 0), the largest chunk (tp 4096)
-  R2 w2_all      every one of the 65,536 bf16 patterns through the real kernel (128 rows x 512 elements, K-split and plain): pool bytes == the table; the flag build's count per core is the NaN count of its rows
+                 (700 rows), FIVE ids blocks on one core (1,200), page-aligned core ends (256, 512), a partial last batch, MORE CORES THAN ROWS (empty cores), t_real < tp (padded rows go to page 0), the largest chunk
+                 (tp 4096) on 16 cores AND on the production default (``cores=None``: 110 cores)
+  R2 w2_all      every one of the 65,536 bf16 patterns through the real kernel (128 rows x 512 elements, K-split and plain): pool bytes == the table; the flag build's count per core is the NaN count of its rows;
+                 R2b = the same with the two 256-column halves swapped (the NaN / inf patterns then land in V, not only in K)
   R3 w2_flag     the flag build (``KQ_NAN_FLAG=1``, diagnostic): clean input leaves every flag page zero; a NaN in V, in K, on two cores sets the flag of page ``lane`` only (word 0 non-zero, words 1..15 zero);
-                 a NaN in a PADDED row (>= t_real) sets nothing; the SAME program with NON-OWNER ids (every id on the scratch page 0) and a NaN input leaves the whole flag tensor zero (audit F-11)
+                 a NaN at the LAST real row sets it, a NaN at row ``t_real`` or in a padded row sets nothing, one real row with the largest lane (31); the SAME program with NON-OWNER ids (every id on the scratch page 0) and a NaN input leaves the whole flag tensor zero (audit F-11)
   R4 w2_repeat   the same program twice (program-cache hit) with a different ``t_real`` / ``lane`` / ids: the second result is right (runtime args are refreshed)
   R5 w2_junk     a junk-predecessor program fills the scratch L1 with bf16 NaN patterns first: a clean input then leaves the flag zero (no quantizer / NaN count over rows that never landed) and a NaN input leaves flag
                  words 1..15 zero (the whole 64 B page is written, never a stale buffer)
 
 The mutants (``--broken NAME``) are one-line damages of ``kv_quant_rows.cpp`` written next to it and removed afterwards; the committed kernel is never touched.  Each must make the rung named in BROKEN fail.
-Mutants of the NoC ORDER (the staging ``wbar`` dropped, the ids prefetch placed before the write) are NOT visible on one deterministic schedule (the M2 precedent): they are killed at plan level
-(``tests/test_kv_quant_rows_plan_no_device.py``, ``tests/test_noc_event_sim_no_device.py``) and by the silicon arms C' / F'.
+ttsim's NoC is INSTANTANEOUS (a read lands and a write samples its source at issue): hazards created by an EARLY landing are visible (one source slot; the R1-rule ids prefetch, from three ids blocks on a
+core: BROKEN ids_prefetch_after_first_read), hazards that need a LATE completion are not (a dropped staging / source / final barrier, the owner latch before its barrier, the flag aliased on staging).  Those are killed
+by the host-compiled trace test of the kernel text (``tests/test_kv_quant_rows_host_trace_no_device.py``), the plan models (``tests/test_kv_quant_rows_plan_no_device.py``,
+``tests/test_noc_event_sim_no_device.py``) and the silicon arms C' / F'.
 """
 
 import argparse
@@ -184,10 +188,12 @@ def r1(mesh, tp, t_real, cores, ks, seed=1):
 
 
 # ------------------------------------------------------------------------------------------------------------------------------------ R2
-def r2(mesh, ks, flag_build=False):
-    """All 65,536 bf16 patterns: 128 rows x 512 elements, two cores (64 rows each)."""
+def r2(mesh, ks, flag_build=False, swap=False):
+    """All 65,536 bf16 patterns: 128 rows x 512 elements, two cores (64 rows each); ``swap``: the two 256-column halves exchanged."""
     rng = np.random.default_rng(2)
     src = np.arange(65536, dtype=np.uint32).astype(np.uint16).reshape(128, 512)
+    if swap:
+        src = np.ascontiguousarray(np.roll(src, 256, axis=1))
     out, _, ids, fw = run(mesh, 128, 128, 2, ks, rng, src_bits=src, flag_build=flag_build)
     ok, bad = pool_ok(out, expect_pool(src, ids, 128, ks, True, out.shape[1]))
     extra = {}
@@ -204,6 +210,7 @@ def r2(mesh, ks, flag_build=False):
         patterns=65536,
         ksplit=int(ks),
         flag_build=int(flag_build),
+        swap=int(swap),
         bad_rows=list(map(int, bad)),
         **extra,
     )
@@ -211,13 +218,16 @@ def r2(mesh, ks, flag_build=False):
 
 # ------------------------------------------------------------------------------------------------------------------------------------ R3
 def r3(mesh, case):
-    """case = (name, tp, t_real, cores, ks, nan_cells, owner, want_flag): the flag build on one launch."""
-    name, tp, t_real, cores, ks, nan_cells, owner, want = case
+    """case = (name, tp, t_real, cores, ks, nan_cells, owner, want_flag[, lane]): the flag build on one launch."""
+    name, tp, t_real, cores, ks, nan_cells, owner, want, *lane = case
+    lane = lane[0] if lane else LANE
     rng = np.random.default_rng(3)
-    out, src, ids, fw = run(mesh, tp, t_real, cores, ks, rng, nan_cells=nan_cells, flag_build=True, owner=owner)
-    set_lane = fw[LANE, 0] != 0
-    others_zero = bool((np.delete(fw, LANE, axis=0) == 0).all())
-    words_zero = bool((fw[LANE, 1:] == 0).all())
+    out, src, ids, fw = run(
+        mesh, tp, t_real, cores, ks, rng, nan_cells=nan_cells, flag_build=True, owner=owner, lane=lane
+    )
+    set_lane = fw[lane, 0] != 0
+    others_zero = bool((np.delete(fw, lane, axis=0) == 0).all())
+    words_zero = bool((fw[lane, 1:] == 0).all())
     ok_pool, bad = pool_ok(out, expect_pool(src, ids, t_real, ks, owner, out.shape[1]))
     ok = bool(set_lane) == want and others_zero and words_zero and ok_pool
     return summary(
@@ -252,6 +262,11 @@ R3_CASES = [
     ("nan_in_a_padded_row", 48, 40, 4, False, [(41, 5)], True, False),
     ("non_owner_with_nan", 48, 40, 4, False, [(3, 5), (41, 5)], False, False),
     ("non_owner_nan_ksplit", 700, 700, 3, True, [(650, 300)], False, False),
+    # audit F-20: the t_real boundary, more cores than rows, the largest lane
+    ("nan_at_the_last_real_row", 48, 40, 4, False, [(39, 5)], True, True),
+    ("nan_at_row_t_real", 48, 40, 4, False, [(40, 5)], True, False),
+    ("more_cores_than_rows_flag", 3, 3, 5, False, [(1, 5)], True, True),
+    ("one_real_row_lane_31", 8, 1, 1, False, [(0, 5)], True, True, 31),
 ]
 
 
@@ -339,8 +354,12 @@ CASES = {
     "R1": [(r1, dict(tp=tp, t_real=t, cores=cs, ks=ks)) for tp, t, cs, ks in [
         (1, 1, 1, False), (8, 5, 1, False), (7, 7, 4, True), (33, 33, 2, True), (130, 130, 64, False),
         (300, 290, 3, False), (700, 690, 1, True), (1000, 1000, 2, False), (4096, 4000, 16, True),
+        # audit F-20 (append only: BROKEN picks cases by index): more cores than rows, the production default core count, page-aligned core ends, five ids blocks on one core
+        (3, 3, 5, False), (1, 1, 4, True), (40, 40, 64, True), (4096, 4000, None, False), (4096, 4096, None, True),
+        (256, 256, 1, False), (512, 512, 2, True), (1200, 1200, 1, False),
     ]],
-    "R2": [(r2, dict(ks=False)), (r2, dict(ks=True)), (r2, dict(ks=True, flag_build=True))],
+    "R2": [(r2, dict(ks=False)), (r2, dict(ks=True)), (r2, dict(ks=True, flag_build=True)),
+           (r2, dict(ks=False, swap=True)), (r2, dict(ks=True, swap=True)), (r2, dict(ks=True, flag_build=True, swap=True))],
     "R3": [(r3, dict(case=c)) for c in R3_CASES],
     "R4": [(r4, dict(ks=True))],
     "R5": [(r5, dict(ks=True)), (r5, dict(ks=False))],
@@ -364,6 +383,20 @@ BROKEN = {
     "quant_over_unlanded_rows": ("for (uint32_t j = 0; j < b - a; ++j) {\n            const CoreLocalMem<const volatile uint32_t> row_src", "for (uint32_t j = 0; j < BATCH; ++j) {\n            const CoreLocalMem<const volatile uint32_t> row_src", "R5"),
     "runtime_lane_ignored": ("const uint32_t lane = get_arg_val<uint32_t>(8);", "const uint32_t lane = 0;", "R4"),
     "t_real_ignored": ("const uint32_t t_real = get_arg_val<uint32_t>(7);", "const uint32_t t_real = 0xFFFFFFFFu;", "R3"),
+    "flag_counts_row_t_real": ("if (a + j < t_real) {", "if (a + j <= t_real) {", "R3"),
+    "ids_prefetch_after_first_read": (
+        [
+            "        if ((a == lo || (a & (ID_PAGE - 1)) == 0) && ((p + 1) << 8) < hi) {\n            issue_ids(p + 1);\n        }\n",
+            "    issue_src(a, b, 0);\n",
+            "issue_src(b, nb, (k + 1) & 1);",
+        ],
+        [
+            "",
+            "    issue_src(a, b, 0);\n    if (((p_lo + 1) << 8) < hi) {\n        issue_ids(p_lo + 1);\n    }\n",
+            "issue_src(b, nb, (k + 1) & 1);\n            if ((b & (ID_PAGE - 1)) == 0 && (((b >> 8) + 1) << 8) < hi) {\n                issue_ids((b >> 8) + 1);\n            }\n           ",
+        ],
+        "R1",
+    ),  # the R1 rule (ids prefetch right after the first READ of a block, incl. the prologue) in W2: hazardous from 3 ids blocks on a core
     # NoC-ORDER mutants: ttsim has ONE deterministic NoC schedule, so these are expected to SURVIVE here (rung_passed=1); the CPU simulator (tests/test_noc_event_sim_no_device.py) and silicon arms C' / F'b carry them.
     "staging_wbar_dropped": ("            noc.async_write_barrier();  // W(k-1) acked: the staging slot is free", "            ;", "R1"),
     "source_rbar_dropped": ("            noc.async_read_barrier();  // S(k) (and any ids prefetch) landed", "            ;", "R1"),
@@ -375,11 +408,12 @@ def with_broken(name, run_fn):
     old, new, _ = BROKEN[name]
     src = REPO / host.KERNEL
     text = src.read_text()
-    if old is not None:
-        assert (
-            text.count(old) == 1
-        ), f"mutation anchor of {name} found {text.count(old)} times in {src.name}: the kernel changed, update BROKEN"
-        text = text.replace(old, new, 1)
+    for o, n in zip(old if isinstance(old, list) else [old], new if isinstance(new, list) else [new]):
+        if o is not None:
+            assert (
+                text.count(o) == 1
+            ), f"mutation anchor of {name} found {text.count(o)} times in {src.name}: the kernel changed, update BROKEN"
+            text = text.replace(o, n, 1)
     tmp = src.with_name(f"_sim_broken_{src.name}")
     tmp.write_text(text)
     saved = host.KERNEL
@@ -411,10 +445,12 @@ def main():
         if a.broken:
             rung = BROKEN[a.broken][2]
             cases = CASES[rung] if a.broken != "none" else CASES["R1"][:3]
-            if rung == "R1":  # the cases that reach the mutated line: several ids blocks, several cores
-                cases = [CASES["R1"][i] for i in (2, 5, 6)]
-            if rung == "R3":
-                cases = [CASES["R3"][i] for i in (1, 5, 6)]
+            pick = {"R1": (2, 5, 6), "R3": (1, 5, 6)}.get(
+                rung
+            )  # the cases that reach the mutated line: several ids blocks, several cores
+            pick = {"flag_counts_row_t_real": (8, 9), "ids_prefetch_after_first_read": (6, 16)}.get(a.broken, pick)
+            if pick:
+                cases = [CASES[rung][i] for i in pick]
             allok = True
             for fn, kw in cases:
                 try:
