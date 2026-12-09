@@ -30,11 +30,15 @@ void kernel_main() {
 
     constexpr auto scores_args = TensorAccessorArgs<0>();
     constexpr auto topk_ids_args = TensorAccessorArgs<scores_args.next_compile_time_args_offset()>();
+    constexpr auto topk_values_args = TensorAccessorArgs<topk_ids_args.next_compile_time_args_offset()>();
+    constexpr auto biased_args = TensorAccessorArgs<topk_values_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t ET = num_experts / 32;
     constexpr uint32_t TILE_BYTES = 32 * 32 * 4;
     const auto scores_acc = TensorAccessor(scores_args, get_common_arg_val<uint32_t>(0), TILE_BYTES);
     const auto topk_ids_acc = TensorAccessor(topk_ids_args, get_common_arg_val<uint32_t>(1), TILE_BYTES);
+    const auto topk_values_acc = TensorAccessor(topk_values_args, get_common_arg_val<uint32_t>(2), TILE_BYTES);
+    const auto biased_acc = TensorAccessor(biased_args, get_common_arg_val<uint32_t>(3), TILE_BYTES);
 
     Noc noc;
     CircularBuffer cbt(cb_tiles), cbsel(cb_selected), cbids(cb_ids);
@@ -48,10 +52,13 @@ void kernel_main() {
     for (uint32_t p = 0; p < count; p += 2) {
         const auto unit = moe_topk::unit_of<row_tiles>(start + p);
         moe_topk::read_unit<ET>(
-            noc, scores_acc, topk_ids_acc, unit.head * row_tiles + unit.row_tile, unit.half, tiles_l1);
+            noc, scores_acc, topk_ids_acc, topk_values_acc, unit.head * row_tiles + unit.row_tile, unit.half, tiles_l1);
         cbsel.reserve_back(top_k);
         cbids.reserve_back(1);
         moe_topk::select_unit<ET, top_k>(
+            noc,
+            biased_acc,
+            unit.head * row_tiles + unit.row_tile,
             tiles_l1,
             unit.half,
             unit.head * num_experts,

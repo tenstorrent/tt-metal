@@ -283,12 +283,23 @@ void MoeRouterTopkDeviceOperation::validate_on_program_cache_miss(
     const auto& is = t.selected.padded_shape();
     TT_FATAL(
         t.selected.layout() == Layout::TILE && t.selected.dtype() == DataType::UINT32 && is.rank() == 3 &&
-            is[0] == ss[0] && is[1] == ss[1] && is[2] == TILE_DIM && t.selected.logical_shape()[-1] == op.top_k,
-        "selected must be ttnn.topk's UINT32 TILE ids [heads, tokens, top_k], got {} {} {}",
+            is[0] == ss[0] && is[1] == ss[1] && is[2] == TILE_DIM && t.selected.logical_shape()[-1] == op.top_k + 1,
+        "selected must be ttnn.topk's UINT32 TILE ids [heads, tokens, top_k + 1], got {} {} {}",
         t.selected.layout(),
         t.selected.dtype(),
         t.selected.logical_shape());
+    TT_FATAL(
+        t.selected_values.layout() == Layout::TILE && t.selected_values.dtype() == DataType::FLOAT32 &&
+            t.selected_values.padded_shape() == is,
+        "selected_values must be ttnn.topk's FLOAT32 TILE values, the shape of the ids");
+    validate_device("biased_scores", t.biased_scores);
+    TT_FATAL(
+        t.biased_scores.dtype() == DataType::FLOAT32 && t.biased_scores.layout() == Layout::TILE &&
+            t.biased_scores.padded_shape() == ss,
+        "biased_scores must be FLOAT32 TILE, the shape of the scores");
     const uint32_t experts = t.scores.logical_shape()[-1];
+    TT_FATAL(
+        op.top_k < experts, "n_activated_experts ({}) must be below the number of experts ({})", op.top_k, experts);
     TT_FATAL(
         !op.packed || t.scores.logical_shape()[0] * experts < 0xFFFF,
         "packed routing holds 16-bit ids: heads x experts ({} x {}) must be below 65535",
@@ -344,7 +355,8 @@ ProgramDescriptor MoeRouterTopkDeviceOperation::create_descriptor(
     enum : uint32_t { CB_TILES, CB_SELECTED, CB_IDS, CB_EXP, CB_SCALE, CB_ROWS, CB_SELECTED_ODD, CB_WEIGHTS = 16 };
     const uint32_t ids_bytes = TILE_DIM / 2 * ROW_STRIDE;
     // per data-movement RISC: a unit's half tiles of scores and biased scores (2 x 2 KB per expert tile)
-    add_cb(desc, grid.cores, CB_TILES, 2 * experts / TILE_DIM, tt::DataFormat::Float32, FP32_TILE);
+    // per RISC: scores, ttnn.topk's ids and values, biased scores (moe_router_topk_select.hpp)
+    add_cb(desc, grid.cores, CB_TILES, 2 * experts / TILE_DIM + 1, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_SELECTED, 2 * op.top_k, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_SELECTED_ODD, op.top_k, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_IDS, 2, tt::DataFormat::UInt32, ids_bytes);
@@ -378,18 +390,27 @@ ProgramDescriptor MoeRouterTopkDeviceOperation::create_descriptor(
     };
 
     auto reader = kernel("reader_moe_router_topk.cpp", grid, named, ReaderConfigDescriptor{});
-    for (auto* b : {t.scores.buffer(), t.selected.buffer()}) {
+    for (auto* b : {t.scores.buffer(), t.selected.buffer(), t.selected_values.buffer(), t.biased_scores.buffer()}) {
         TensorAccessorArgs(b).append_to(reader.compile_time_args);
     }
-    reader.emplace_common_runtime_args({t.scores.buffer(), t.selected.buffer()});
+    reader.emplace_common_runtime_args(
+        {t.scores.buffer(), t.selected.buffer(), t.selected_values.buffer(), t.biased_scores.buffer()});
 
     auto writer = kernel("writer_moe_router_topk.cpp", grid, named, WriterConfigDescriptor{});
-    for (auto* b : {t.scores.buffer(), t.selected.buffer(), weights.buffer(), indices.buffer()}) {
+    for (auto* b :
+         {t.scores.buffer(),
+          t.selected.buffer(),
+          t.selected_values.buffer(),
+          t.biased_scores.buffer(),
+          weights.buffer(),
+          indices.buffer()}) {
         TensorAccessorArgs(b).append_to(writer.compile_time_args);
     }
     KernelDescriptor::RTArgList writer_args;
     writer_args.push_back(t.scores.buffer());
     writer_args.push_back(t.selected.buffer());
+    writer_args.push_back(t.selected_values.buffer());
+    writer_args.push_back(t.biased_scores.buffer());
     writer_args.push_back(weights.buffer());
     if (op.packed) {
         writer_args.push_back(0u);  // no separate indices
@@ -910,6 +931,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_scores(
 std::vector<ttnn::Tensor> moe_router_topk(
     const ttnn::Tensor& scores,
     const ttnn::Tensor& selected,
+    const ttnn::Tensor& selected_values,
+    const ttnn::Tensor& biased_scores,
     uint32_t top_k,
     uint32_t rows_per_head,
     float route_scale,
@@ -923,7 +946,11 @@ std::vector<ttnn::Tensor> moe_router_topk(
             .route_scale = route_scale,
             .softmax = softmax,
             .packed = packed},
-        Op::tensor_args_t{.scores = scores, .selected = selected});
+        Op::tensor_args_t{
+            .scores = scores,
+            .selected = selected,
+            .selected_values = selected_values,
+            .biased_scores = biased_scores});
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> moe_routing_index(

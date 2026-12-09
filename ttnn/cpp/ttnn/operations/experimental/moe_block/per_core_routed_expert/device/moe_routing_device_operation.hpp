@@ -43,7 +43,8 @@ struct MoeRouterScoresDeviceOperation {
         const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
 };
 
-// (scores [H, T, E] fp32 TILE, selected: ttnn.topk's ids of the biased scores [H, T, top_k] UINT32 TILE) ->
+// (scores [H, T, E] fp32 TILE, selected / selected_values: ttnn.topk's ids / values of the biased scores
+// [H, T, top_k + 1] UINT32 / fp32 TILE (not stable: ties are resolved here), biased scores [H, T, E] fp32 TILE) ->
 // (weights fp32, indices uint32) [H, rows_per_head, top_k] ROW_MAJOR, or packed: (routing) [H, rows_per_head,
 // 3 top_k] UINT16 TILE, the ids, then the weights' upper and lower fp32 halves.
 struct MoeRouterTopkDeviceOperation {
@@ -63,6 +64,8 @@ struct MoeRouterTopkDeviceOperation {
     struct tensor_args_t {
         Tensor scores;
         Tensor selected;
+        Tensor selected_values;
+        Tensor biased_scores;
     };
     using spec_return_value_t = std::vector<tt::tt_metal::TensorSpec>;
     using tensor_return_value_t = std::vector<Tensor>;
@@ -168,6 +171,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_scores(
 std::vector<ttnn::Tensor> moe_router_topk(
     const ttnn::Tensor& scores,
     const ttnn::Tensor& selected,
+    const ttnn::Tensor& selected_values,
+    const ttnn::Tensor& biased_scores,
     uint32_t top_k,
     uint32_t rows_per_head,
     float route_scale,

@@ -37,7 +37,9 @@ void kernel_main() {
 
     constexpr auto scores_args = TensorAccessorArgs<0>();
     constexpr auto topk_ids_args = TensorAccessorArgs<scores_args.next_compile_time_args_offset()>();
-    constexpr auto weights_args = TensorAccessorArgs<topk_ids_args.next_compile_time_args_offset()>();
+    constexpr auto topk_values_args = TensorAccessorArgs<topk_ids_args.next_compile_time_args_offset()>();
+    constexpr auto biased_args = TensorAccessorArgs<topk_values_args.next_compile_time_args_offset()>();
+    constexpr auto weights_args = TensorAccessorArgs<biased_args.next_compile_time_args_offset()>();
     constexpr auto indices_args = TensorAccessorArgs<weights_args.next_compile_time_args_offset()>();
     constexpr uint32_t ET = num_experts / 32;
     constexpr uint32_t ROW_BYTES = top_k * 4;
@@ -47,14 +49,16 @@ void kernel_main() {
     constexpr uint32_t PACKED_COLUMN_TILES = (3 * top_k + 31) / 32;
     const auto scores_acc = TensorAccessor(scores_args, get_common_arg_val<uint32_t>(0), TILE_BYTES);
     const auto topk_ids_acc = TensorAccessor(topk_ids_args, get_common_arg_val<uint32_t>(1), TILE_BYTES);
+    const auto topk_values_acc = TensorAccessor(topk_values_args, get_common_arg_val<uint32_t>(2), TILE_BYTES);
+    const auto biased_acc = TensorAccessor(biased_args, get_common_arg_val<uint32_t>(3), TILE_BYTES);
     const auto weights_acc =
-        TensorAccessor(weights_args, get_common_arg_val<uint32_t>(2), packed ? PACKED_TILE_BYTES : PAGE_BYTES);
-    const auto indices_acc = TensorAccessor(indices_args, get_common_arg_val<uint32_t>(3), PAGE_BYTES);
+        TensorAccessor(weights_args, get_common_arg_val<uint32_t>(4), packed ? PACKED_TILE_BYTES : PAGE_BYTES);
+    const auto indices_acc = TensorAccessor(indices_args, get_common_arg_val<uint32_t>(5), PAGE_BYTES);
 
     Noc noc;
     CircularBuffer cbt(cb_tiles), cbsel(cb_selected_odd), cbids(cb_ids), cbw(cb_weights), cbrows(cb_rows);
     // this RISC's half of cb_tiles; cb_rows (this kernel's own): the output staging, then its own units' ids
-    const uint32_t tiles_l1 = cbt.get_write_ptr() + 2 * ET * moe_topk::HALF_TILE_BYTES;
+    const uint32_t tiles_l1 = cbt.get_write_ptr() + moe_topk::unit_bytes(ET);
     const uint32_t rows_l1 = cbrows.get_write_ptr();
     const uint32_t own_ids_l1 = rows_l1 + moe_topk::HALF_TILE_BYTES;
     volatile tt_l1_ptr uint32_t* rows = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rows_l1);
@@ -136,9 +140,18 @@ void kernel_main() {
         if (own) {
             const auto unit = moe_topk::unit_of<row_tiles>(start + p + 1);
             moe_topk::read_unit<ET>(
-                noc, scores_acc, topk_ids_acc, unit.head * row_tiles + unit.row_tile, unit.half, tiles_l1);
+                noc,
+                scores_acc,
+                topk_ids_acc,
+                topk_values_acc,
+                unit.head * row_tiles + unit.row_tile,
+                unit.half,
+                tiles_l1);
             cbsel.reserve_back(top_k);
             moe_topk::select_unit<ET, top_k>(
+                noc,
+                biased_acc,
+                unit.head * row_tiles + unit.row_tile,
                 tiles_l1,
                 unit.half,
                 unit.head * num_experts,
