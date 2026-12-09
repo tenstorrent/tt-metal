@@ -401,7 +401,7 @@ print(f"QUAL rows, task 1644 (task 1622's measures on another seed), cell {CELL}
 print(armline("ON", ON)); print(armline("OFF", OFF))
 print(f"Box {BOXNAME}, build serve commit {COMMIT} (rule A2). Render date of each arm: {PRIV}/<clip>-raw.txt.")
 print(f"Rule: {RULE} (A4: lines 1-7 and 9 of part B with OFF in the place of 'served', on seed {TOK.rsplit('-s', 1)[1]} alone; A6: the background rows).")
-print("Columns: OFF, ON, ON minus OFF, the rule's line, verdict. Every judged row is ONE SEED (44), where task 1488 judged a three-seed mean (rule A4).")
+print(f"Columns: OFF, ON, ON minus OFF, the rule's line, verdict. Every judged row is ONE SEED ({TOK.rsplit('-s', 1)[1]}), where task 1488 judged a three-seed mean (rule A4).")
 print("TOLERATED MISS = outside its line by no more than the spread of rule A7 (measured at 1344x768 on three-seed means, carried over, not measured at this canvas); told with its numbers, never a hold.")
 print("n/a = not computed, the reason at the end of its row. First-pass rows decide nothing alone (rule A11): their value stands in the ON column (ON against OFF).")
 print("Pictures (rule A3): the fitted PNGs ex4-first-z%s.png / ex4-last-z%s.png. %s" % (SIZE, SIZE, ("Windows (rule A5, canvas pixels):" + wl[-1].split(" windows ", 1)[1].split(":", 1)[1]) if wl else ""))
