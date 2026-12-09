@@ -112,6 +112,14 @@ DramCceSpaRoutes dram_cce_spa_routes_for_channel(const metal_SocDescriptor& soc,
     for (uint32_t dest = 0; dest < DRAM_CCE_SPA_ROUTES_MAX_INSTANCES; ++dest) {
         routes.gddr_d2d[dest] = gddr_cce_port(soc, channel, sender, dest);
     }
+    // A DRAM chiplet CCE reaches Peripheral I/O chiplet HSIO SRAM through the package address the Peripheral I/O
+    // chiplet CCEs use for it.
+    const auto& arch = soc.get_arch_descriptor();
+    if (!arch.get_ether_chiplet().cores.empty()) {
+        routes.ether_chiplet_sram_base = kEtherChipletHsioSramSpaBase;
+        routes.ether_chiplet_tile_stride = arch.get_ether_chiplet().tile_stride.value_or(0);
+        routes.eth_cce_sram_size = arch.get_eth_l1_size();
+    }
     return routes;
 }
 

@@ -52,6 +52,26 @@ inline __attribute__((always_inline)) uint64_t dram_cce_sram_address(uint32_t dr
     return routes->sram_spa_base + static_cast<uint64_t>(dram_cce_index) * routes->sram_tile_stride + offset;
 }
 
+// Peripheral I/O chiplet HSIO tile `hsio`, CCE `eth_cce` SRAM at `offset` (a CCE-relative offset, as the Peripheral I/O
+// chiplet host and HAL use). DRAM chiplet 1 reaches it over its D2D link and DRAM chiplet 0 through DRAM chiplet 1.
+// Valid only on a package with a Peripheral I/O chiplet.
+inline __attribute__((always_inline)) uint64_t
+ether_chiplet_hsio_sram_address(uint32_t hsio, uint32_t eth_cce, uint64_t offset) {
+    volatile tt_l1_ptr DramCceSpaRoutes* routes = dram_cce_spa_routes();
+    return routes->ether_chiplet_sram_base + static_cast<uint64_t>(hsio) * routes->ether_chiplet_tile_stride +
+           static_cast<uint64_t>(eth_cce) * routes->eth_cce_sram_size + offset;
+}
+
+inline __attribute__((always_inline)) void ether_chiplet_hsio_sram_write_uint32(
+    uint32_t hsio, uint32_t eth_cce, uint64_t offset, uint32_t value) {
+    *reinterpret_cast<volatile uint32_t*>(ether_chiplet_hsio_sram_address(hsio, eth_cce, offset)) = value;
+}
+
+inline __attribute__((always_inline)) uint32_t
+ether_chiplet_hsio_sram_read_uint32(uint32_t hsio, uint32_t eth_cce, uint64_t offset) {
+    return *reinterpret_cast<volatile uint32_t*>(ether_chiplet_hsio_sram_address(hsio, eth_cce, offset));
+}
+
 inline __attribute__((always_inline)) void dram_cce_sram_write_uint32(
     uint32_t dram_cce_index, uint64_t offset, uint32_t value) {
     *reinterpret_cast<volatile uint32_t*>(dram_cce_sram_address(dram_cce_index, offset)) = value;
