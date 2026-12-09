@@ -12,6 +12,7 @@ top-p filter (OpenAI defaults). It must:
 * draw independently for identical rows, and fresh noise on every trace replay without host writes;
 * give the same tokens on every device;
 * route mixed / seeded / log-prob batches back to the top-k path.
+* select the path for the constructor's parameters too, and reject tensors the kernels cannot read or write.
 Thresholds: |z| < Z_FAIL for every z-score (Wilson-Hilferty for chi-square, binomial otherwise). The noise seed
 is fixed, so a run is reproducible.
 
@@ -496,6 +497,56 @@ def test_full_vocab_routing(mesh_device):
     assert off.tt_sampling.full_vocab_sampler is None and not off.tt_sampling.full_vocab_enabled
     reset(off, openai_params())
     assert not off.tt_sampling.full_vocab_sampling
+
+
+@BLACKHOLE_ONLY
+@pytest.mark.parametrize("mesh_device", [_mesh(1)], indirect=True)
+def test_full_vocab_constructor_params_and_tensor_checks(mesh_device, expect_error):
+    """The constructor's k / p / temp select the path like reset_params does; logits and token tensors the kernels
+    cannot read or write raise before any program runs."""
+    vocab_size = 32000
+    args = make_args(mesh_device, vocab_size)
+    ones = torch.ones(BATCH_SIZE)
+
+    def built(k):
+        return TTSampling(
+            mesh_device=mesh_device, tt_ccl=None, args=args, k=torch.full((BATCH_SIZE,), k), p=ones, temp=ones
+        )
+
+    assert not TTSampling(mesh_device=mesh_device, tt_ccl=None, args=args).full_vocab_sampling  # default: greedy
+    assert not built(50).full_vocab_sampling
+    tts = built(NO_TOP_K)
+    assert tts.full_vocab_sampling
+
+    sampler = tts.full_vocab_sampler
+    logits = torch.zeros(BATCH_SIZE, args.padded_vocab_size)
+    logits[:, 123] = 40.0
+    tt_logits = to_device_logits(logits.to(torch.bfloat16), mesh_device, args)
+    for lead in ((2, 1), (1, 2)):
+        stacked = ttnn.from_torch(
+            torch.zeros(*lead, BATCH_SIZE, args.padded_vocab_size),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+        )
+        with expect_error(ValueError, "tile logits"):
+            sampler(stacked)
+
+    def tokens(dtype):
+        return ttnn.from_torch(
+            torch.zeros(1, 1, 1, BATCH_SIZE),
+            device=mesh_device,
+            dtype=dtype,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    with expect_error(ValueError, "uint32 / int32"):
+        sampler(tt_logits, tokens(ttnn.bfloat16))
+    for dtype in (ttnn.uint32, ttnn.int32):
+        out = tokens(dtype)
+        sampler(tt_logits, out)
+        assert device_tokens(out) == [123] * BATCH_SIZE, f"{dtype}: tokens not written into the given tensor"
 
 
 @BLACKHOLE_ONLY

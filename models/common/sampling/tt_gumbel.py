@@ -182,7 +182,7 @@ class GumbelSampler:
 
     def _check_logits(self, logits):
         shape = list(logits.shape)  # per device
-        if len(shape) != 4 or shape[-2] != TILE or logits.layout != ttnn.TILE_LAYOUT:
+        if len(shape) != 4 or shape[:2] != [1, 1] or shape[2] != TILE or logits.layout != ttnn.TILE_LAYOUT:
             raise ValueError(f"full-vocab sampling needs [1, 1, 32, local vocab] tile logits, got {shape}")
         if shape[-1] != self.shard_width:
             raise ValueError(f"logits width {shape[-1]} per device, expected the vocab shard width {self.shard_width}")
@@ -322,8 +322,16 @@ class GumbelSampler:
             tt_out_tok = self.allocate_tokens()
         else:
             shape = list(tt_out_tok.shape)
-            if shape[-1] != TILE or tt_out_tok.layout != ttnn.ROW_MAJOR_LAYOUT or any(d != 1 for d in shape[:-1]):
-                raise ValueError(f"full-vocab sampling writes 32 row-major tokens ([1, 1, 1, 32]), got {shape}")
+            if (
+                shape[-1] != TILE
+                or tt_out_tok.layout != ttnn.ROW_MAJOR_LAYOUT
+                or any(d != 1 for d in shape[:-1])
+                or tt_out_tok.dtype not in (ttnn.uint32, ttnn.int32)
+            ):
+                raise ValueError(
+                    "full-vocab sampling writes 32 row-major uint32 / int32 tokens ([1, 1, 1, 32]), "
+                    f"got {shape} {tt_out_tok.dtype}"
+                )
         ttnn.generic_op([logits, self.weights, self.state, self.cand], self._noise_program)
         if self.num_shards == 1:
             return self._pick(self.cand, 1, tt_out_tok)

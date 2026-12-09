@@ -396,6 +396,7 @@ class TTSampling(LightweightModule):
         if temp is None:
             temp = torch.ones(total_param_size)
 
+        raw_k = k
         k, temp = self._normalize_device_params(k, temp)
         self._force_argmax_sampling = self._is_force_argmax_sampling(k, p, temp)
 
@@ -496,11 +497,14 @@ class TTSampling(LightweightModule):
         # Constant [0...31] shift vector used to unpack every int32 word in parallel.
         self.grammar_bitmask_arange = None
 
-        # Exact full-vocabulary sampling (Gumbel-max), opt-in. reset_params selects it per batch.
-        self._full_vocab_sampling = False
+        # Exact full-vocabulary sampling (Gumbel-max), opt-in. Selected per batch, here for the constructor's k / p /
+        # temp and then by reset_params.
         self._full_vocab_fallback_warned = False
         self.full_vocab_sampler = (
             self._create_full_vocab_sampler(args) if getattr(args, "full_vocab_device_sampling", False) else None
+        )
+        self._full_vocab_sampling = not self._force_argmax_sampling and self._select_full_vocab(
+            raw_k, k, p, temp, request_seeded=False
         )
 
     def _create_full_vocab_sampler(self, args):
