@@ -12,7 +12,7 @@
 
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
-#include <experimental/fabric/physical_system_descriptor.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 
 namespace tt::tt_fabric::fabric_tests {
 
