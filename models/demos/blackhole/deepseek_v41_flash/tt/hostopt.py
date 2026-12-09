@@ -11,6 +11,9 @@ Every switch is an environment variable, default OFF (the shipped path is untouc
     DSV41_HOSTOPT_READBACK=1  the read-back is enqueued right behind the trace (hidden under the device time): one synchronize instead of two
     DSV41_HOSTOPT_POST=1      vectorised post-process loop of AdaptiveSpec.run / SpecRunner.run
     DSV41_HOSTOPT_WARM=1      keep the round thread's core out of the deep idle state (idle-priority busy loop pinned to the same core)
+    DSV41_HOSTOPT_ROWS_NT=N   (with ENGRAM) the Engram dequant while torch runs one intra-op thread (vLLM sets 1 before serving: ``set_torch_threads_for_runtime``): the block sizes above
+                              LUT16_MAX_T[_WARM] take the torch path, which only beats the LUT through its thread pool. N=1: the LUT path at every block size; N>1: the torch path with N
+                              threads for that call only (CPU bench, B=16: 2.9 / 4.2 ms on one thread -> LUT 1.2 / 1.7-1.9, N=16 1.0 / 1.1 at k=3 / k=5)
     DSV41_HOSTOPT_PREFETCH=1  (with ENGRAM + PACK; server path) the host half of the NEXT round's feed (n-gram hash without cache writes + Engram table gather / fp8 dequant, the ~2 ms of ``r_prep``) runs on a
                               helper thread from the end of ``propose_draft_tokens`` (the block the plugin will offer is known there) while the engine does its scheduling / input build; ``_feed`` takes the
                               result when the block (tokens, positions, live-set epoch) is identical to the prediction, else computes as before (a miss costs nothing but helper CPU). Bit-identical inputs.
@@ -440,6 +443,9 @@ LUT16_MAX_T = int(
 LUT16_MAX_T_WARM = int(
     os.environ.get("DSV41_HOSTOPT_LUT16_MAX_T_WARM", "48")
 )  # ... and with DSV41_HOSTOPT_WARM on (a warm core favours the LUT: 0.49 vs 0.81 ms at T=24, 0.71 vs 0.88 ms at T=32)
+ROWS_NT = int(
+    os.environ.get("DSV41_HOSTOPT_ROWS_NT", "0")
+)  # the two thresholds assume torch's multi-threaded pool (see the switch list)
 
 
 def _lut16():
@@ -458,19 +464,23 @@ def _lut16():
 class FastRows:
     """Rows of every Engram layer straight into one preallocated bf16 buffer [T, sum(Kin)] (layer-id order = the order ``prepare_packed_inputs`` concatenates).
     Needs the tables in RAM (``in_ram``): the NFS / memmap paths keep the shipped code. Two dequant paths (both bit-identical to the shipped one, checked by bench_rows.py / the round-by-round dumps):
-    small T (see LUT16_MAX_T): gather the fp8 rows + scales (numpy take into reused buffers), one 16-bit LUT lookup per element; larger T: torch index_select + float conversion into reused buffers (multi-threaded).
+    small T (see LUT16_MAX_T; any T with DSV41_HOSTOPT_ROWS_NT=1 while torch has one thread): gather the fp8 rows + scales (numpy take into reused buffers), one 16-bit LUT lookup per element;
+    larger T: torch index_select + float conversion into reused buffers (multi-threaded).
     """
 
     def __init__(self, host_rows, layer_ids):
         self.hr = host_rows
         self.order = sorted(layer_ids)
         self._bufs = {}
+        self._pool = False
 
     def usable(self):
         return all(t.in_ram for t in self.hr.tables.values())
 
     def _buf(self, T, nh):
-        lut = T <= (LUT16_MAX_T_WARM if ACTIVE["WARM"] else LUT16_MAX_T)
+        lut = T <= (LUT16_MAX_T_WARM if ACTIVE["WARM"] else LUT16_MAX_T) or (
+            ROWS_NT == 1 and torch.get_num_threads() == 1
+        )
         b = self._bufs.get((T, lut))
         if b is None:
             R = T * nh
@@ -504,6 +514,33 @@ class FastRows:
         T = B * L
         nh = hashes.shape[-1]
         bf = self._buf(T, nh)
+        if not bf["lut"] and ROWS_NT > 1 and torch.get_num_threads() == 1:
+            return self._fill_threads(bf, hashes, T)
+        return self._fill(bf, hashes, T)
+
+    def _fill_threads(self, bf, hashes, T):
+        """DSV41_HOSTOPT_ROWS_NT=N > 1 in a one-thread process: the torch path with N intra-op threads for this call only. The first call runs with the round thread's full mask: a pool
+        thread OpenMP starts for it would otherwise inherit the DSV41_HOSTOPT_WARM one-core pin (later calls reuse the pool's threads).
+        """
+        unpin = (
+            not self._pool
+            and _WARM["cpu"] is not None
+            and not _WARM["stopped"]
+            and threading.get_ident() in _WARM["tids"]
+        )
+        if unpin:
+            os.sched_setaffinity(0, _WARM["mask"])
+        torch.set_num_threads(ROWS_NT)
+        try:
+            return self._fill(bf, hashes, T)
+        finally:
+            torch.set_num_threads(1)
+            if unpin:
+                os.sched_setaffinity(0, {_WARM["cpu"]})
+            self._pool = True
+
+    def _fill(self, bf, hashes, T):
+        nh = hashes.shape[-1]
         for j, lid in enumerate(self.order):
             e = self.hr.engram.mods[lid]
             flat = np.ascontiguousarray(hashes[:, :, e.layer_hash_index, :]).reshape(-1)

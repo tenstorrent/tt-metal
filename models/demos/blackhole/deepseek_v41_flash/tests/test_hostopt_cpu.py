@@ -222,3 +222,52 @@ def test_fast_hash_verify_mode(monkeypatch):
         a, b = old(ids, st, rows=torch.tensor([0, 2, 3])), new(ids, st, rows=torch.tensor([0, 2, 3]))
         assert torch.equal(a, b)
     assert new._vstat == [5, 0] and torch.equal(sa.cache[:, :140], sb.cache[:, :140])
+
+
+def _rows_tables(n_rows, seed):
+    import types
+
+    g = torch.Generator().manual_seed(seed)
+    tabs, mods = {}, {}
+    for j, lid in enumerate((1, 14)):
+        w = torch.randint(0, 256, (n_rows, 256), dtype=torch.uint8, generator=g)
+        s = torch.randint(100, 150, (n_rows, 8), dtype=torch.uint8, generator=g)
+        w[0] = torch.arange(256, dtype=torch.uint8)  # every fp8 byte: zeros, subnormals, NaN (0x7f / 0xff), the max
+        s[1] = torch.tensor([0, 1, 127, 254, 255, 200, 60, 128], dtype=torch.uint8)  # e8m0 extremes, 255 = NaN
+        w[1] = torch.arange(256, dtype=torch.uint8).flip(0)
+        tabs[lid] = types.SimpleNamespace(w=w.view(torch.float8_e4m3fn), s=s.view(torch.float8_e8m0fnu), in_ram=True)
+        mods[lid] = types.SimpleNamespace(layer_hash_index=j)
+    return types.SimpleNamespace(tables=tabs, engram=types.SimpleNamespace(mods=mods))
+
+
+def test_fast_rows_paths_bit_identical(monkeypatch):
+    """Both FastRows dequant paths, and the path / thread choice of DSV41_HOSTOPT_ROWS_NT, against the shipped (w.float() * s.float()).to(bfloat16)."""
+    import numpy as np
+
+    hr = _rows_tables(512, 3)
+    rng = np.random.default_rng(3)
+    threads = torch.get_num_threads()
+    try:
+        for T in (16, 48, 64, 96):
+            hashes = rng.integers(0, 512, (T // 4, 4, 2, 24), dtype=np.int64)
+            hashes[0, 0, :, :2] = [0, 1]  # the special rows
+            ref = []
+            for j, lid in enumerate((1, 14)):
+                flat = torch.from_numpy(np.ascontiguousarray(hashes[:, :, j, :]).reshape(-1))
+                t = hr.tables[lid]
+                v = t.w[flat].float().unflatten(-1, (-1, 32)) * t.s[flat].float().unsqueeze(-1)
+                ref.append(v.flatten(-2).to(torch.bfloat16).reshape(T, -1))
+            ref = torch.cat(ref, dim=-1).view(torch.int16)
+            small = T <= hostopt.LUT16_MAX_T
+            for rows_nt, nthr, want_lut in ((0, 1, small), (1, 1, True), (1, 2, small), (4, 1, small), (4, 2, small)):
+                monkeypatch.setitem(hostopt.ACTIVE, "WARM", False)
+                monkeypatch.setattr(hostopt, "ROWS_NT", rows_nt)
+                torch.set_num_threads(nthr)
+                fr = hostopt.FastRows(hr, (1, 14))
+                out = fr(hashes).reshape(T, -1).view(torch.int16)
+                assert fr._buf(T, 24)["lut"] == want_lut, (T, rows_nt, nthr)
+                assert torch.get_num_threads() == nthr, (T, rows_nt, nthr)  # a scoped thread bump is undone
+                assert fr._pool == (rows_nt > 1 and nthr == 1 and not want_lut), (T, rows_nt, nthr)
+                assert torch.equal(out, ref), (T, rows_nt, nthr)
+    finally:
+        torch.set_num_threads(threads)
