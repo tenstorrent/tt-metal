@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -92,16 +93,10 @@ PlannerGeometry planner_geometry(const std::vector<uint32_t>& shape, uint32_t no
 
 bool planner_exact_input(DataType dtype) { return dtype == DataType::FLOAT32; }
 
-PlannerKnobs planner_tile_knobs(DataType dtype, bool exact, uint32_t exact_depth) {
-    PlannerKnobs knobs{kInputDepthBlocks, kOutputDepth, kWriteBatchTiles};
-    if (planner_exact_input(dtype)) {
-        knobs.output_depth = kOutputDepthFloat32;
-        knobs.write_batch = kWriteBatchTilesFloat32;
-    }
-    if (exact) {
-        knobs.output_depth = exact_depth;
-    }
-    return knobs;
+// The output ring depth is the candidate's: every call the entry plans has x's dtype on w / b (exact).
+PlannerKnobs planner_tile_knobs(DataType dtype, uint32_t depth) {
+    return PlannerKnobs{
+        kInputDepthBlocks, depth, planner_exact_input(dtype) ? kWriteBatchTilesFloat32 : kWriteBatchTiles};
 }
 
 uint32_t planner_statistics_out_pages() { return kStatisticsOutTiles * std::max<uint32_t>(1, kExactStatisticsOutRows); }
@@ -365,6 +360,11 @@ void planner_kernels(Plan& plan) {
         }
         return planner_ranges(cores);
     };
+    // Grouped by role (every compute, then every reader, then the writers in the readers' order): a cache hit finds
+    // each kernel's role from that layout alone.
+    std::vector<KernelSlot> computes;
+    std::vector<KernelSlot> readers;
+    std::vector<KernelSlot> writers;
     for (uint32_t v = 0; v < plan.variants.size(); ++v) {
         KernelVariant& variant = plan.variants[v];
         variant.ranges = plan.variants.size() == 1 ? plan.all_cores : ranges_of(variant.core_indices);
@@ -381,7 +381,6 @@ void planner_kernels(Plan& plan) {
             subsets.emplace_back(swapped, true);
         }
         const bool one_subset = subsets.size() == 1;
-        std::vector<KernelSlot> writers;
         for (const auto& [subset, swap] : subsets) {
             if (subset.empty()) {
                 continue;
@@ -392,19 +391,20 @@ void planner_kernels(Plan& plan) {
             slot.core_indices = subset;
             slot.ranges = one_subset ? variant.ranges : ranges_of(subset);
             slot.role = KernelRole::READER;
-            plan.kernels.push_back(slot);
+            readers.push_back(slot);
             slot.role = KernelRole::WRITER;
             writers.push_back(std::move(slot));
-        }
-        for (KernelSlot& writer : writers) {
-            plan.kernels.push_back(std::move(writer));
         }
         KernelSlot compute;
         compute.role = KernelRole::COMPUTE;
         compute.variant = v;
         compute.core_indices = variant.core_indices;
         compute.ranges = variant.ranges;
-        plan.kernels.push_back(std::move(compute));
+        computes.push_back(std::move(compute));
+    }
+    plan.kernels.reserve(computes.size() + readers.size() + writers.size());
+    for (std::vector<KernelSlot>* role : {&computes, &readers, &writers}) {
+        std::move(role->begin(), role->end(), std::back_inserter(plan.kernels));
     }
 }
 
@@ -443,7 +443,7 @@ Plan solve_uncached(const PlanInputs& in) {
     PlannerKnobs knobs;
     int64_t max_resident_tile_rows = 0;
     for (const uint32_t depth : depths) {
-        knobs = planner_tile_knobs(in.dtype, exact, depth);
+        knobs = planner_tile_knobs(in.dtype, depth);
         const PlannerFootprint f = planner_exact_footprint(
             block_width_tiles, in_tile, mid_tile, aff_tile, in.n_affine, mask_tile, knobs, in.statistics, !matrices);
         max_resident_tile_rows = planner_resident_rows(f);
@@ -478,8 +478,8 @@ Plan solve_uncached(const PlanInputs& in) {
         std::vector<std::pair<uint32_t, PlannerKnobs>> candidates;
         if (wide_exact) {
             for (const uint32_t group : planner_wide_groups(geometry.tile_rows, geometry.width_tiles, grid_cores)) {
-                candidates.emplace_back(group, planner_tile_knobs(in.dtype, true, kExactOutputDepth));
-                candidates.emplace_back(group, planner_tile_knobs(in.dtype, true, kOutputDepth));
+                candidates.emplace_back(group, planner_tile_knobs(in.dtype, kExactOutputDepth));
+                candidates.emplace_back(group, planner_tile_knobs(in.dtype, kOutputDepth));
             }
         } else {
             candidates.emplace_back(planner_split_group(geometry.tile_rows, geometry.width_tiles, grid_cores), knobs);

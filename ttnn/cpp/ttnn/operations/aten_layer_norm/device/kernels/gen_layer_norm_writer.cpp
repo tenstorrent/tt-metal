@@ -56,39 +56,43 @@
 
 namespace {
 
+namespace ct = aten_layer_norm::writer_ct;
+
 constexpr uint32_t cb_output_tiles = aten_layer_norm::cb::OUTPUT_TILES;
 constexpr uint32_t cb_statistics_out =
     aten_layer_norm::cb::STATISTICS_OUT;  // emit_statistics: mean, rstd of a tile-row (float32 tiles)
-constexpr uint32_t statistics_out_tiles = 2;
+constexpr uint32_t statistics_out_tiles = aten_layer_norm::STATISTICS_OUT_TILES;
 
-constexpr uint32_t block_width_tiles = get_compile_time_arg_val(0);
-constexpr uint32_t write_batch_tiles = get_compile_time_arg_val(1);
-constexpr bool has_weight = get_compile_time_arg_val(2) != 0;  // operands THIS kernel loads (broadcast)
-constexpr bool has_bias = get_compile_time_arg_val(3) != 0;
-constexpr bool row_major = get_compile_time_arg_val(4) != 0;          // the output tensor is ROW_MAJOR
-constexpr uint32_t image_height = get_compile_time_arg_val(5);        // H: rows per image
-constexpr bool affine_sticks = get_compile_time_arg_val(6) != 0;      // weight / bias are ROW_MAJOR sticks
-constexpr uint32_t bias_valid_columns = get_compile_time_arg_val(7);  // != 0: zero the bias lanes past them
-constexpr bool emit_statistics = get_compile_time_arg_val(8) != 0;    // the mean / rstd outputs (TILE only)
+constexpr uint32_t block_width_tiles = get_compile_time_arg_val(ct::BLOCK_WIDTH_TILES);
+constexpr uint32_t write_batch_tiles = get_compile_time_arg_val(ct::WRITE_BATCH_TILES);
+constexpr bool has_weight = get_compile_time_arg_val(ct::HAS_WEIGHT) != 0;  // operands THIS kernel loads (broadcast)
+constexpr bool has_bias = get_compile_time_arg_val(ct::HAS_BIAS) != 0;
+constexpr bool row_major = get_compile_time_arg_val(ct::ROW_MAJOR) != 0;          // the output tensor is ROW_MAJOR
+constexpr uint32_t image_height = get_compile_time_arg_val(ct::IMAGE_HEIGHT);     // H: rows per image
+constexpr bool affine_sticks = get_compile_time_arg_val(ct::AFFINE_STICKS) != 0;  // weight / bias are ROW_MAJOR sticks
+// != 0: zero the bias lanes past them
+constexpr uint32_t bias_valid_columns = get_compile_time_arg_val(ct::BIAS_VALID_COLUMNS);
+// the mean / rstd outputs (TILE only)
+constexpr bool emit_statistics = get_compile_time_arg_val(ct::EMIT_STATISTICS) != 0;
 static_assert(!emit_statistics || !row_major);
 // weight / bias have the shape of a group of k >= 2 dims (aten_layer_norm Refinement 5): whole tiles (load_affine).
 // A group's mean / rstd: one tile per group, page g for group g -- the same indexing as tile-row r -> page r.
-constexpr bool affine_whole_tiles = get_compile_time_arg_val(9) != 0;
+constexpr bool affine_whole_tiles = get_compile_time_arg_val(ct::AFFINE_WHOLE_TILES) != 0;
 // The exact width split (aten_layer_norm Refinement 6): cores per group (<= 1: whole rows), the row sets of
 // cb_gather, the exchange counter's semaphore id, the tensor's width in tiles (the page pitch of a tile-row).
-constexpr uint32_t split_group = get_compile_time_arg_val(10);
+constexpr uint32_t split_group = get_compile_time_arg_val(ct::SPLIT_GROUP);
 constexpr bool split_rows = split_group > 1;
-constexpr uint32_t split_depth = get_compile_time_arg_val(11);
-constexpr uint32_t split_semaphore_id = get_compile_time_arg_val(12);
-constexpr uint32_t tensor_width_tiles = get_compile_time_arg_val(13);
+constexpr uint32_t split_depth = get_compile_time_arg_val(ct::SPLIT_DEPTH);
+constexpr uint32_t split_semaphore_id = get_compile_time_arg_val(ct::SPLIT_SEMAPHORE_ID);
+constexpr uint32_t tensor_width_tiles = get_compile_time_arg_val(ct::TENSOR_WIDTH_TILES);
 // The mean / rstd pair of a row is released behind the flush of the write batch it precedes, instead of behind a flush
 // of its own (aten_layer_norm Refinement 6, Plan knob DEFERRED_STATISTICS_POP): the batch's writes are issued straight
 // behind the pair's. At most one pair is held (an earlier row start of the same batch is released before the next pair
 // is waited for), so one pair of pages stays deadlock-free.
-constexpr bool deferred_statistics_pop = get_compile_time_arg_val(14) != 0;
+constexpr bool deferred_statistics_pop = get_compile_time_arg_val(ct::DEFERRED_STATISTICS_POP) != 0;
 // The packed affine broadcast (aten_layer_norm Perf 1; gen_layer_norm_affine.hpp, load_affine_packed): the injector's
 // compute packs the affine, its writer multicasts the packed tiles into every core's cb_affine_packed.
-constexpr bool packed_affine_broadcast = get_compile_time_arg_val(15) != 0;
+constexpr bool packed_affine_broadcast = get_compile_time_arg_val(ct::PACKED_AFFINE_BROADCAST) != 0;
 static_assert(!packed_affine_broadcast || (!affine_whole_tiles && !affine_sticks), "k = 1 TILE affine only");
 static_assert(!split_rows || (!row_major && split_depth >= 2));
 constexpr uint32_t cb_partial = aten_layer_norm::cb::PARTIAL;  // split: this slice's partial (compute -> this RISC)
@@ -96,7 +100,7 @@ constexpr uint32_t cb_gather =
     aten_layer_norm::cb::GATHER;  // split: the group's partials of a row (every member -> compute)
 constexpr uint32_t split_pages_per_row = (split_group + 1) / 2;
 constexpr uint32_t cb_output = row_major ? gen_layer_norm::cb_output_sticks : cb_output_tiles;
-constexpr auto output_args = TensorAccessorArgs<16>();
+constexpr auto output_args = TensorAccessorArgs<ct::COUNT>();
 [[maybe_unused]] constexpr auto weight_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
 [[maybe_unused]] constexpr auto bias_args = TensorAccessorArgs<weight_args.next_compile_time_args_offset()>();
 // mean and rstd: one placement (the host allocates both alike), so one set of accessor arguments.

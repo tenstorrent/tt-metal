@@ -70,6 +70,7 @@
 #include "api/compute/tile_move_copy.h"
 
 #include "gen_layer_norm_streamed_mean.hpp"
+#include "aten_layer_norm_args.hpp"
 
 // Profiling ablations (development defines through the plan override "kernel_defines"; never set by the op).
 // Payload only -- every copy into DEST, pack and CB handshake stays, so trip counts are unchanged:
@@ -797,10 +798,11 @@ constexpr uint32_t one_pass_operand_slot = 3;
 // The mean / rstd output tiles (emit_statistics), behind rstd: the squared-deviation sum and its operands are dead.
 constexpr uint32_t mean_out_slot = 1;
 constexpr uint32_t rstd_out_slot = 2;
-constexpr uint32_t statistics_out_tiles = 2;  // pages of cb_statistics_out per tile-row: mean, then rstd
+// pages of cb_statistics_out per tile-row: mean, then rstd
+constexpr uint32_t statistics_out_tiles = ::aten_layer_norm::STATISTICS_OUT_TILES;
 // Normalize: x tiles in 0 .. window - 1, then the stats tile, then the packed affine tile.
 // Packed affine: w / b of affine_tiles_per_packed consecutive column tiles per tile (bands 2k / 2k + 1).
-constexpr uint32_t affine_tiles_per_packed = 2;
+constexpr uint32_t affine_tiles_per_packed = ::aten_layer_norm::AFFINE_TILES_PER_PACKED;
 constexpr uint32_t packed_affine_tiles(uint32_t width_tiles) {
     return (width_tiles + affine_tiles_per_packed - 1) / affine_tiles_per_packed;
 }

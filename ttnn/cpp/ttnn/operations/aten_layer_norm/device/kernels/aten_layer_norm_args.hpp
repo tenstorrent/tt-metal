@@ -49,6 +49,11 @@ constexpr uint32_t STATISTICS_OUT = 26;  // stats=True: mean / rstd tiles on the
 constexpr uint32_t LAST = STATISTICS_OUT;
 }  // namespace cb
 
+// Pages of cb::STATISTICS_OUT per tile-row (mean, then rstd), and the column tiles of w / b one packed affine tile of
+// cb::AFFINE_PACKED holds: the kernels' quanta, which the factory sizes those CBs (and the planner its footprint) by.
+constexpr uint32_t STATISTICS_OUT_TILES = 2;
+constexpr uint32_t AFFINE_TILES_PER_PACKED = 2;
+
 // ---- reader (gen_layer_norm_reader.cpp, RISCV_1) ----
 // Compile-time args; four TensorAccessorArgs follow from COUNT: input, weight, bias, residual (a null Buffer*
 // placeholder for an absent one, so the offsets never move).

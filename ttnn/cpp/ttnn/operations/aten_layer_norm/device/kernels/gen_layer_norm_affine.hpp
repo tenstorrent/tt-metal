@@ -46,11 +46,12 @@
 #include "api/dataflow/noc.h"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "aten_layer_norm_args.hpp"
 
 namespace gen_layer_norm {
 
-constexpr uint32_t cb_weight = 2;
-constexpr uint32_t cb_bias = 3;
+constexpr uint32_t cb_weight = ::aten_layer_norm::cb::WEIGHT;
+constexpr uint32_t cb_bias = ::aten_layer_norm::cb::BIAS;
 
 constexpr uint32_t affine_tile_rows = 32;    // rows of a tile = sticks' worth of bytes per page
 constexpr uint32_t affine_face_values = 16;  // values of a tile row held by one face
@@ -292,7 +293,7 @@ FORCE_INLINE void load_affine(
 // -- and multicasts them into cb_affine_packed of every receiver (same allocation, same address).
 // Receivers: the writer is the producer of cb_affine_packed (reserve, receive, push); compute never runs pack_affine
 // and never sees cb_weight / cb_bias. Bytes on the multicast: ceil(Wt / 2) packed tiles instead of 2 x Wt whole pages.
-constexpr uint32_t cb_affine_packed = 25;
+constexpr uint32_t cb_affine_packed = ::aten_layer_norm::cb::AFFINE_PACKED;
 
 template <
     bool has_weight,

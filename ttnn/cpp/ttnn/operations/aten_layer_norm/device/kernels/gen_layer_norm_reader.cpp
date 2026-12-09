@@ -68,34 +68,41 @@
 
 namespace {
 
-constexpr uint32_t cb_input_tiles = 0;
-constexpr uint32_t cb_reduce_mask = 1;
-constexpr uint32_t cb_input_stream = 19;     // residual pre-add: x on its way to the add
-constexpr uint32_t cb_residual_stream = 20;  // residual pre-add: r on its way to the add
+namespace ct = aten_layer_norm::reader_ct;
 
-constexpr uint32_t block_height = get_compile_time_arg_val(0);
-constexpr uint32_t block_width_tiles = get_compile_time_arg_val(1);
-constexpr uint32_t read_batch_tiles = get_compile_time_arg_val(2);
-constexpr bool has_weight = get_compile_time_arg_val(3) != 0;  // operands THIS kernel loads
-constexpr bool has_bias = get_compile_time_arg_val(4) != 0;
-constexpr uint32_t reduce_mask_valid = get_compile_time_arg_val(5);
-constexpr bool shard_input = get_compile_time_arg_val(6) != 0;
-constexpr uint32_t input_row_stride = get_compile_time_arg_val(7);     // tile pitch of a tile-row in cb_input_tiles
-constexpr bool row_major = get_compile_time_arg_val(8) != 0;           // the input tensor is ROW_MAJOR
-constexpr uint32_t image_height = get_compile_time_arg_val(9);         // H: rows per image
-constexpr bool affine_sticks = get_compile_time_arg_val(10) != 0;      // weight / bias are ROW_MAJOR sticks
-constexpr uint32_t bias_valid_columns = get_compile_time_arg_val(11);  // != 0: zero the bias lanes past them
-constexpr uint32_t tensor_width_tiles = get_compile_time_arg_val(12);  // page pitch of a tile-row in the tensor
-constexpr bool has_residual = get_compile_time_arg_val(13) != 0;
-constexpr uint32_t residual_batch_tiles = get_compile_time_arg_val(14);  // tiles of x and of r per barrier
+constexpr uint32_t cb_input_tiles = aten_layer_norm::cb::INPUT_TILES;
+constexpr uint32_t cb_reduce_mask = aten_layer_norm::cb::REDUCE_MASK;
+constexpr uint32_t cb_input_stream = aten_layer_norm::cb::INPUT_STREAM;  // residual pre-add: x on its way to the add
+// residual pre-add: r on its way to the add
+constexpr uint32_t cb_residual_stream = aten_layer_norm::cb::RESIDUAL_STREAM;
+
+constexpr uint32_t block_height = get_compile_time_arg_val(ct::BLOCK_HEIGHT);
+constexpr uint32_t block_width_tiles = get_compile_time_arg_val(ct::BLOCK_WIDTH_TILES);
+constexpr uint32_t read_batch_tiles = get_compile_time_arg_val(ct::READ_BATCH_TILES);
+constexpr bool has_weight = get_compile_time_arg_val(ct::HAS_WEIGHT) != 0;  // operands THIS kernel loads
+constexpr bool has_bias = get_compile_time_arg_val(ct::HAS_BIAS) != 0;
+constexpr uint32_t reduce_mask_valid = get_compile_time_arg_val(ct::REDUCE_MASK_VALID);
+constexpr bool shard_input = get_compile_time_arg_val(ct::SHARD_INPUT) != 0;
+// tile pitch of a tile-row in cb_input_tiles
+constexpr uint32_t input_row_stride = get_compile_time_arg_val(ct::INPUT_ROW_STRIDE);
+constexpr bool row_major = get_compile_time_arg_val(ct::ROW_MAJOR) != 0;          // the input tensor is ROW_MAJOR
+constexpr uint32_t image_height = get_compile_time_arg_val(ct::IMAGE_HEIGHT);     // H: rows per image
+constexpr bool affine_sticks = get_compile_time_arg_val(ct::AFFINE_STICKS) != 0;  // weight / bias are ROW_MAJOR sticks
+// != 0: zero the bias lanes past them
+constexpr uint32_t bias_valid_columns = get_compile_time_arg_val(ct::BIAS_VALID_COLUMNS);
+// page pitch of a tile-row in the tensor
+constexpr uint32_t tensor_width_tiles = get_compile_time_arg_val(ct::TENSOR_WIDTH_TILES);
+constexpr bool has_residual = get_compile_time_arg_val(ct::HAS_RESIDUAL) != 0;
+// tiles of x and of r per barrier
+constexpr uint32_t residual_batch_tiles = get_compile_time_arg_val(ct::RESIDUAL_BATCH_TILES);
 // load_block, TILE input: tile-rows of a block kept on the wire at once (rolling transaction ids). 1 = one
 // drain-everything barrier per tile-row.
-constexpr uint32_t read_trid_depth = get_compile_time_arg_val(15);
+constexpr uint32_t read_trid_depth = get_compile_time_arg_val(ct::READ_TRID_DEPTH);
 // load_block, TILE input (Plan.input_push_tiles): a tile-row's reads are still issued back to back, but tagged
 // in batches of this many tiles (one transaction id per batch) and each batch is pushed as soon as it has
 // landed, so compute's row_mean_block runs under the read instead of behind it. 0 = one barrier and one push
 // per tile-row. The host keeps the batches of a row within the transaction ids there are.
-constexpr uint32_t input_push_tiles = get_compile_time_arg_val(16);
+constexpr uint32_t input_push_tiles = get_compile_time_arg_val(ct::INPUT_PUSH_TILES);
 static_assert(input_push_tiles == 0 || read_trid_depth == 1, "one use of the transaction ids at a time");
 static_assert(
     input_push_tiles == 0 || (block_width_tiles + input_push_tiles - 1) / input_push_tiles <= NOC_MAX_TRANSACTION_ID,
@@ -106,26 +113,26 @@ static_assert(input_push_tiles == 0 || input_row_stride == block_width_tiles, "b
 // work split) raises when its own block 0 has landed. The memory serves the same bytes in the same total time,
 // but wave after wave, so the waves compute and write one behind the other instead of landing their writes on
 // it all together. Self-timed: no delay constant. Wave 0 starts at once.
-constexpr bool read_waves = get_compile_time_arg_val(17) != 0;
-constexpr uint32_t read_wave_sem_id = get_compile_time_arg_val(18);
+constexpr bool read_waves = get_compile_time_arg_val(ct::READ_WAVES) != 0;
+constexpr uint32_t read_wave_sem_id = get_compile_time_arg_val(ct::READ_WAVE_SEM_ID);
 // Tiles of block 0 that have landed when the turn is handed on (Plan knob WAVE_RELEASE_TILES; streamed pushes
 // only): the next wave's reads then overlap the tail of this one's instead of starting behind it. 0 = the whole
 // block (the turn is handed on behind it).
-constexpr uint32_t wave_release_tiles = get_compile_time_arg_val(19);
+constexpr uint32_t wave_release_tiles = get_compile_time_arg_val(ct::WAVE_RELEASE_TILES);
 
 // Valid columns of the last width tile of this core's slice when the padding columns behind them are zeroed as
 // the tiles land (Plan knob SANITIZE_PADDING, gen_layer_norm_padding.hpp; 0 = nothing to zero: an aligned
 // width, a slice without the tensor's last width tile, or the exact path, which selects around the padding in DEST
 // itself: aten_layer_norm Refinement 3). On a resident shard the combine kernel zeroes them
 // in the shard and hands the shard to compute (its RISC is idle while this one prepares the mask).
-constexpr uint32_t sanitize_columns = get_compile_time_arg_val(20);
+constexpr uint32_t sanitize_columns = get_compile_time_arg_val(ct::SANITIZE_COLUMNS);
 static_assert(sanitize_columns == 0 || reduce_mask_valid != 0, "a partial width has a mask tile");
 
 // weight / bias have the shape of a group of k >= 2 dims (aten_layer_norm Refinement 5): load_affine reads whole
 // tiles instead of row 0 of each page.
-constexpr bool affine_whole_tiles = get_compile_time_arg_val(21) != 0;
+constexpr bool affine_whole_tiles = get_compile_time_arg_val(ct::AFFINE_WHOLE_TILES) != 0;
 
-constexpr auto input_args = TensorAccessorArgs<22>();
+constexpr auto input_args = TensorAccessorArgs<ct::COUNT>();
 [[maybe_unused]] constexpr auto weight_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
 [[maybe_unused]] constexpr auto bias_args = TensorAccessorArgs<weight_args.next_compile_time_args_offset()>();
 [[maybe_unused]] constexpr auto residual_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();

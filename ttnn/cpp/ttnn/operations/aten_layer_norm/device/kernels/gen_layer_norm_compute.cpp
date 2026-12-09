@@ -122,98 +122,121 @@ namespace ckl = compute_kernel_lib;
 
 namespace {
 
-constexpr uint32_t cb_input_tiles = 0;
-constexpr uint32_t cb_reduce_mask = 1;
-constexpr uint32_t cb_weight = 2;
-constexpr uint32_t cb_bias = 3;
-constexpr uint32_t cb_row_stat = 4;
-constexpr uint32_t cb_row_scratch = 5;
-constexpr uint32_t cb_centered = 6;
-constexpr uint32_t cb_row_mean = 7;        // exact row mean, unpack-to-DEST (fp32 DEST only)
-constexpr uint32_t cb_row_mean_lo = 8;     // mean - mean_hi, expanded to full tiles (fp32 DEST only)
-constexpr uint32_t cb_row_tail = 9;        // masked last width tile per tile-row (float32 input, partial width)
-constexpr uint32_t cb_row_sum = 10;        // row sum of the full width tiles (float32 input, partial width)
-constexpr uint32_t cb_rstd_in = 11;        // width_split_combine: group rstd from the root's multicast
-constexpr uint32_t cb_partial = 12;        // width_split_combine: this core's share of a statistic
-constexpr uint32_t cb_partial_exact = 13;  // width_split_combine, fp32 DEST: exact mean share, unpack-to-DEST
-constexpr uint32_t cb_gather = 14;         // width_split_combine: the group's shares (read by the root only)
-constexpr uint32_t cb_combined = 15;       // width_split_combine: the group statistic the root broadcasts
-constexpr uint32_t cb_output_tiles = 16;
-constexpr uint32_t cb_input_sticks = 17;       // ROW_MAJOR input: sticks from the reader (tile-sized pages)
-constexpr uint32_t cb_output_sticks = 18;      // ROW_MAJOR output: sticks for the writer (tile-sized pages)
-constexpr uint32_t cb_input_stream = 19;       // residual pre-add: x (stream window, or the input shard)
-constexpr uint32_t cb_residual_stream = 20;    // residual pre-add: r (stream window, or the residual shard)
-constexpr uint32_t cb_bias_expanded = 21;      // affine_fused: the bias as full tiles (held for the whole kernel)
-constexpr uint32_t cb_normalize_window = 22;   // normalize sub-blocks: one sub-block on its round trips
-constexpr uint32_t cb_row_mean_fpu = 23;       // stat_views: cb_row_mean's memory as an FPU operand
-constexpr uint32_t cb_partial_exact_fpu = 24;  // stat_views: cb_partial_exact's memory as an FPU operand
-constexpr uint32_t cb_affine_packed = 25;      // exact_statistics: w / b of two column tiles per tile (pack_affine)
-constexpr uint32_t cb_statistics_out = 26;     // exact_statistics, emit_statistics: mean / rstd tiles -> writer
+namespace ct = aten_layer_norm::compute_ct;
 
-constexpr uint32_t block_height = get_compile_time_arg_val(0);
-constexpr uint32_t block_width_tiles = get_compile_time_arg_val(1);
-constexpr bool has_weight = get_compile_time_arg_val(2) != 0;
-constexpr bool has_bias = get_compile_time_arg_val(3) != 0;
-constexpr uint32_t partial_width = get_compile_time_arg_val(4);
-constexpr uint32_t logical_width = get_compile_time_arg_val(5);  // W: the divisor of mean and variance
-constexpr bool exact_input = get_compile_time_arg_val(6) != 0;   // cb_input_tiles is unpack-to-DEST (float32)
-constexpr bool has_mask_tile = get_compile_time_arg_val(7) != 0;
-constexpr bool width_split = get_compile_time_arg_val(8) != 0;      // regime `width_split_combine`
-constexpr uint32_t input_row_stride = get_compile_time_arg_val(9);  // tile pitch of a tile-row in the input CB
-constexpr uint32_t group_size = get_compile_time_arg_val(10);       // cores sharing this core's tile-rows
-constexpr bool row_major = get_compile_time_arg_val(11) != 0;       // ROW_MAJOR input and output
-constexpr bool has_residual = get_compile_time_arg_val(12) != 0;    // s = x + r is the resident block
-constexpr bool resident_shard = get_compile_time_arg_val(13) != 0;  // input / output are this core's shards
+constexpr uint32_t cb_input_tiles = aten_layer_norm::cb::INPUT_TILES;
+constexpr uint32_t cb_reduce_mask = aten_layer_norm::cb::REDUCE_MASK;
+constexpr uint32_t cb_weight = aten_layer_norm::cb::WEIGHT;
+constexpr uint32_t cb_bias = aten_layer_norm::cb::BIAS;
+constexpr uint32_t cb_row_stat = aten_layer_norm::cb::ROW_STAT;
+constexpr uint32_t cb_row_scratch = aten_layer_norm::cb::ROW_SCRATCH;
+constexpr uint32_t cb_centered = aten_layer_norm::cb::CENTERED;
+constexpr uint32_t cb_row_mean = aten_layer_norm::cb::ROW_MEAN;  // exact row mean, unpack-to-DEST (fp32 DEST only)
+// mean - mean_hi, expanded to full tiles (fp32 DEST only)
+constexpr uint32_t cb_row_mean_lo = aten_layer_norm::cb::ROW_MEAN_LO;
+// masked last width tile per tile-row (float32 input, partial width)
+constexpr uint32_t cb_row_tail = aten_layer_norm::cb::ROW_TAIL;
+// row sum of the full width tiles (float32 input, partial width)
+constexpr uint32_t cb_row_sum = aten_layer_norm::cb::ROW_SUM;
+// width_split_combine: group rstd from the root's multicast
+constexpr uint32_t cb_rstd_in = aten_layer_norm::cb::RSTD_IN;
+constexpr uint32_t cb_partial = aten_layer_norm::cb::PARTIAL;  // width_split_combine: this core's share of a statistic
+// width_split_combine, fp32 DEST: exact mean share, unpack-to-DEST
+constexpr uint32_t cb_partial_exact = aten_layer_norm::cb::PARTIAL_EXACT;
+// width_split_combine: the group's shares (read by the root only)
+constexpr uint32_t cb_gather = aten_layer_norm::cb::GATHER;
+// width_split_combine: the group statistic the root broadcasts
+constexpr uint32_t cb_combined = aten_layer_norm::cb::COMBINED;
+constexpr uint32_t cb_output_tiles = aten_layer_norm::cb::OUTPUT_TILES;
+// ROW_MAJOR input: sticks from the reader (tile-sized pages)
+constexpr uint32_t cb_input_sticks = aten_layer_norm::cb::INPUT_STICKS;
+// ROW_MAJOR output: sticks for the writer (tile-sized pages)
+constexpr uint32_t cb_output_sticks = aten_layer_norm::cb::OUTPUT_STICKS;
+// residual pre-add: x (stream window, or the input shard)
+constexpr uint32_t cb_input_stream = aten_layer_norm::cb::INPUT_STREAM;
+// residual pre-add: r (stream window, or the residual shard)
+constexpr uint32_t cb_residual_stream = aten_layer_norm::cb::RESIDUAL_STREAM;
+// affine_fused: the bias as full tiles (held for the whole kernel)
+constexpr uint32_t cb_bias_expanded = aten_layer_norm::cb::BIAS_EXPANDED;
+// normalize sub-blocks: one sub-block on its round trips
+constexpr uint32_t cb_normalize_window = aten_layer_norm::cb::NORMALIZE_WINDOW;
+// stat_views: cb_row_mean's memory as an FPU operand
+constexpr uint32_t cb_row_mean_fpu = aten_layer_norm::cb::ROW_MEAN_FPU;
+// stat_views: cb_partial_exact's memory as an FPU operand
+constexpr uint32_t cb_partial_exact_fpu = aten_layer_norm::cb::PARTIAL_EXACT_FPU;
+// exact_statistics: w / b of two column tiles per tile (pack_affine)
+constexpr uint32_t cb_affine_packed = aten_layer_norm::cb::AFFINE_PACKED;
+// exact_statistics, emit_statistics: mean / rstd tiles -> writer
+constexpr uint32_t cb_statistics_out = aten_layer_norm::cb::STATISTICS_OUT;
+
+constexpr uint32_t block_height = get_compile_time_arg_val(ct::BLOCK_HEIGHT);
+constexpr uint32_t block_width_tiles = get_compile_time_arg_val(ct::BLOCK_WIDTH_TILES);
+constexpr bool has_weight = get_compile_time_arg_val(ct::HAS_WEIGHT) != 0;
+constexpr bool has_bias = get_compile_time_arg_val(ct::HAS_BIAS) != 0;
+constexpr uint32_t partial_width = get_compile_time_arg_val(ct::PARTIAL_WIDTH);
+constexpr uint32_t logical_width = get_compile_time_arg_val(ct::LOGICAL_WIDTH);  // W: the divisor of mean and variance
+// cb_input_tiles is unpack-to-DEST (float32)
+constexpr bool exact_input = get_compile_time_arg_val(ct::EXACT_INPUT) != 0;
+constexpr bool has_mask_tile = get_compile_time_arg_val(ct::HAS_MASK_TILE) != 0;
+constexpr bool width_split = get_compile_time_arg_val(ct::WIDTH_SPLIT) != 0;  // regime `width_split_combine`
+// tile pitch of a tile-row in the input CB
+constexpr uint32_t input_row_stride = get_compile_time_arg_val(ct::INPUT_ROW_STRIDE);
+constexpr uint32_t group_size = get_compile_time_arg_val(ct::GROUP_SIZE);       // cores sharing this core's tile-rows
+constexpr bool row_major = get_compile_time_arg_val(ct::ROW_MAJOR) != 0;        // ROW_MAJOR input and output
+constexpr bool has_residual = get_compile_time_arg_val(ct::HAS_RESIDUAL) != 0;  // s = x + r is the resident block
+// input / output are this core's shards
+constexpr bool resident_shard = get_compile_time_arg_val(ct::RESIDENT_SHARD) != 0;
 // normalize_block as FPU passes through L1 (Plan.affine_round_trip): every affine step is one plain FPU binary
 // whose result is packed back into cb_centered, instead of one chain fused through DEST.
-constexpr bool affine_round_trip = get_compile_time_arg_val(14) != 0;
+constexpr bool affine_round_trip = get_compile_time_arg_val(ct::AFFINE_ROUND_TRIP) != 0;
 // SFPU scope of the variance post-op (Plan.stat_column_scope): the statistic is column 0 of its tile and every
 // consumer reads it by a column broadcast, so the post-op only has to run on the two faces that hold column 0.
-constexpr VectorMode stat_vector_mode = get_compile_time_arg_val(15) != 0 ? VectorMode::C : VectorMode::RC;
+constexpr VectorMode stat_vector_mode =
+    get_compile_time_arg_val(ct::STAT_COLUMN_SCOPE) != 0 ? VectorMode::C : VectorMode::RC;
 // cb_weight / cb_bias hold the whole row of pages (a group core under affine_broadcast: it received the
 // injector's copy) instead of this core's width slice: the pages in front of / behind the slice are skipped.
-constexpr bool affine_full_row = get_compile_time_arg_val(16) != 0;
+constexpr bool affine_full_row = get_compile_time_arg_val(ct::AFFINE_FULL_ROW) != 0;
 // normalize_block as one pass fused through DEST with an FPU bias add (Plan.affine_fused): the operations of the
 // round trip, bit for bit -- a DEST-reuse operand enters srcA exactly as the same value read back from L1 does.
-constexpr bool affine_fused = get_compile_time_arg_val(17) != 0;
+constexpr bool affine_fused = get_compile_time_arg_val(ct::AFFINE_FUSED) != 0;
 // expand_bias_block runs before the first block (the operands are resident by then: Plan.affine_early).
-constexpr bool bias_expand_early = get_compile_time_arg_val(18) != 0;
+constexpr bool bias_expand_early = get_compile_time_arg_val(ct::BIAS_EXPAND_EARLY) != 0;
 // The block passes of the round trip actually run (affine_fused replaces them).
 constexpr bool round_trip_passes = affine_round_trip && !affine_fused;
 // Round trip in sub-blocks (Plan.normalize_subblock_tiles): the three passes run over this many width tiles of a
 // tile-row at a time (through cb_normalize_window), so finished tiles reach the writer while the rest of the
 // block is still being scaled. 0 = each pass covers the whole block, in place in cb_centered.
-constexpr uint32_t normalize_subblock_tiles = get_compile_time_arg_val(19);
+constexpr uint32_t normalize_subblock_tiles = get_compile_time_arg_val(ct::NORMALIZE_SUBBLOCK_TILES);
 // Tiles per DEST window of the streamed passes of normalize_subblocks (Plan.chain_block_tiles): CB waits, pops,
 // reserves and pushes and the DEST hand-over are paid once per this many tiles instead of per tile. The chain
 // clamps it to what DEST holds; 1 = per tile.
-constexpr uint32_t chain_block_tiles = get_compile_time_arg_val(20);
+constexpr uint32_t chain_block_tiles = get_compile_time_arg_val(ct::CHAIN_BLOCK_TILES);
 constexpr bool chain_blocked = chain_block_tiles > 1;
 // The last pass (into the output CB) uses the DEST window too. A window of several tiles is reserved, packed and
 // read as one linear run, so it must never straddle the end of a ring: the host sets this only when every
 // window of the output is whole and aligned (row width and output ring both multiples of chain_block_tiles).
 // The window CB and cb_centered are aligned by construction (see normalize_subblocks).
-constexpr bool output_blocked = get_compile_time_arg_val(21) != 0;
+constexpr bool output_blocked = get_compile_time_arg_val(ct::OUTPUT_BLOCKED) != 0;
 // row_mean_block runs under the reader's stream (Plan.input_push_tiles): the reader pushes a tile-row in batches
 // as its reads land and the reduce waits for each tile when it reaches it, instead of for the whole block.
-constexpr bool mean_streamed = get_compile_time_arg_val(22) != 0;
+constexpr bool mean_streamed = get_compile_time_arg_val(ct::MEAN_STREAMED) != 0;
 // Operand tiles the streamed SFPU sum of a float32 input adds per pass (Plan.mean_accumulate_tiles); 1 = one
 // add_binary_tile per tile.
-constexpr uint32_t mean_accumulate_tiles = get_compile_time_arg_val(23);
+constexpr uint32_t mean_accumulate_tiles = get_compile_time_arg_val(ct::MEAN_ACCUMULATE_TILES);
 // width_split_combine, compact gather of a block of several tile-rows (Plan: gather_mode == GATHER_PACKED): the
 // shares of ALL tile-rows of the block sit in one tile per member and operand (tile-row r in lanes
 // [32 r, 32 r + 32)), so combine_block sums one row of tiles and finishes the statistic once per block.
-constexpr bool packed_gather = get_compile_time_arg_val(24) != 0;
+constexpr bool packed_gather = get_compile_time_arg_val(ct::PACKED_GATHER) != 0;
 // split_block of a mean share: lo = share - hi is packed straight into cb_partial (Plan knob SHARE_LO_DIRECT)
 // instead of through cb_row_scratch and an expanding pass.
-constexpr bool share_lo_direct = get_compile_time_arg_val(25) != 0;
+constexpr bool share_lo_direct = get_compile_time_arg_val(ct::SHARE_LO_DIRECT) != 0;
 // (the streamed reduces are the op's own: gen_layer_norm_streamed_mean.hpp; otherwise the library helper waits
 // for the whole block and leaves it resident.)
 // Block operations compiled as functions of their own instead of inlined into kernel_main (Plan knob
 // BLOCK_OPS_OUTLINED, bit BlockOp per operation). Same statements, same order: the compiler's code for a chain
 // that re-issues its inits per tile is much shorter in a small function than inside the whole schedule
 // (center_block on 4-tile rows: 245 -> 145 ns per tile; changelog.md, Refinement 12).
-constexpr uint32_t outlined_block_ops = get_compile_time_arg_val(26);
+constexpr uint32_t outlined_block_ops = get_compile_time_arg_val(ct::OUTLINED_BLOCK_OPS);
 // center_block as two passes (Plan knob CENTER_ROUND_TRIP; fp32 DEST only): c = s - mean_hi packed into
 // cb_centered, then a plain FPU subtract of mean_lo in place, instead of one chain with a DEST-reuse subtract.
 // Bit-identical only when s - mean_hi is an SFPU result (float32 input): an FPU result handed to srcA inside
@@ -224,7 +247,7 @@ constexpr uint32_t outlined_block_ops = get_compile_time_arg_val(26);
 // centred value to its own precision, which is the row's spread only while mean_lo is small against it: a row
 // near 2e6 with a spread of 100 came out 0.015 sigma off (Refinement 19). mean_lo is read by a column
 // broadcast, as in mode 1's variant: split_block packs it as subtracted.
-constexpr uint32_t center_mode = get_compile_time_arg_val(27);
+constexpr uint32_t center_mode = get_compile_time_arg_val(ct::CENTER_MODE);
 constexpr bool center_round_trip = center_mode == 1;
 constexpr bool center_exact = center_mode == 2;
 constexpr bool mean_lo_broadcast = center_exact;
@@ -233,13 +256,13 @@ constexpr bool mean_lo_broadcast = center_exact;
 // paid once per window instead of once per tile. The chain clamps it to what DEST holds; 1 = per tile. A window
 // is one linear run of tiles: the input block and cb_centered both start a block at their ring base and a window
 // never crosses a tile-row.
-constexpr uint32_t center_window_tiles = get_compile_time_arg_val(28);
+constexpr uint32_t center_window_tiles = get_compile_time_arg_val(ct::CENTER_WINDOW_TILES);
 constexpr bool center_windowed = center_window_tiles > 1;
 static_assert(center_window_tiles >= 1);
 // Tiles per DEST window of the chains of split_block (Plan knob STAT_WINDOW_TILES), one tile per tile-row each:
 // as above. A statistic's tiles of a block are one linear run in every CB they pass through (their readers index
 // them), so a window of them is too.
-constexpr uint32_t stat_window_tiles = get_compile_time_arg_val(29);
+constexpr uint32_t stat_window_tiles = get_compile_time_arg_val(ct::STAT_WINDOW_TILES);
 constexpr bool stat_windowed = stat_window_tiles > 1;
 static_assert(stat_window_tiles >= 1);
 // Tiles per DEST window of the whole-block passes of normalize_block and of weight_block (Plan knob
@@ -247,8 +270,8 @@ static_assert(stat_window_tiles >= 1);
 // window (inside a tile-row) is one linear run. The pass that packs the output uses output_window_tiles instead
 // when the output streams through a ring: the host sets it above 1 only when every window of that ring is whole
 // and aligned; a resident output shard is reserved as a whole (pass_window_tiles applies).
-constexpr uint32_t pass_window_tiles = get_compile_time_arg_val(30);
-constexpr uint32_t output_window_tiles = get_compile_time_arg_val(31);
+constexpr uint32_t pass_window_tiles = get_compile_time_arg_val(ct::PASS_WINDOW_TILES);
+constexpr uint32_t output_window_tiles = get_compile_time_arg_val(ct::OUTPUT_WINDOW_TILES);
 constexpr bool pass_windowed = pass_window_tiles > 1;
 static_assert(pass_window_tiles >= 1 && output_window_tiles >= 1);
 constexpr uint32_t final_window_tiles = resident_shard ? pass_window_tiles : output_window_tiles;
@@ -258,10 +281,10 @@ constexpr bool final_windowed = final_window_tiles > 1;
 // split_block then needs no copy of the statistic in cb_row_stat (one pass less per split), and center_block
 // reads mean_hi through the mean's view. The producer of the statistic hands the same pages to both indices
 // (the pack of a tile is complete before its page is pushed to the view); the two rings stay in step.
-constexpr bool stat_views = get_compile_time_arg_val(32) != 0;
+constexpr bool stat_views = get_compile_time_arg_val(ct::STAT_VIEWS) != 0;
 // float32 tiles the SFPU reads reach DEST several per unpack-to-DEST hand-over (Plan knob BLOCK_UNPACK;
 // gen_layer_norm::copy_tiles_to_dest) instead of one hand-over per tile.
-constexpr bool block_unpack = get_compile_time_arg_val(33) != 0;
+constexpr bool block_unpack = get_compile_time_arg_val(ct::BLOCK_UNPACK) != 0;
 // A streamed operand of a windowed pass: synchronized once per window (per tile when not windowed).
 constexpr auto windowed_input(uint32_t cb, bool windowed) {
     return windowed ? ckl::input(
@@ -351,7 +374,8 @@ constexpr uint32_t intake_rounding_bits = __builtin_bit_cast(uint32_t, 1.0f + in
 // was 0.018 off). rstd carries the opposite factor, through the divisor of the variance (rstd = (var + eps)^-1/2,
 // so the divisor takes the factor squared): no operation is added. Operands with 11 bits or fewer (a 16-bit
 // weight, a 16-bit block) lose nothing and are not counted.
-constexpr uint32_t truncated_intakes = get_compile_time_arg_val(34);  // the host counts them (weight format)
+// the host counts them (weight format)
+constexpr uint32_t truncated_intakes = get_compile_time_arg_val(ct::TRUNCATED_INTAKES);
 constexpr float intake_gain = 1.0f + static_cast<float>(truncated_intakes) * intake_loss;
 // The exact-statistics path (gen_layer_norm_exact.hpp; aten_layer_norm Refinement 1): every operation on a float32
 // value runs on the SFPU at fp32 in DEST, per tile-row: statistics, then the output. It replaces the whole block
@@ -359,23 +383,23 @@ constexpr float intake_gain = 1.0f + static_cast<float>(truncated_intakes) * int
 // fp32 DEST in `row_resident` without a residual (gen_layer_norm_program_descriptor.exact_statistics). A float32
 // input (exact_input; aten_layer_norm Refinement 4) reaches DEST through unpack-to-DEST: x and the packed affine
 // tiles by a copy, weight / bias by the unpack-to-DEST row broadcast -- the same schedule, every value 32 bits.
-constexpr bool exact_statistics = get_compile_time_arg_val(35) != 0;
+constexpr bool exact_statistics = get_compile_time_arg_val(ct::EXACT_STATISTICS) != 0;
 static_assert(!exact_statistics || (DST_ACCUM_MODE && !width_split && !row_major && !has_residual));
 constexpr uint32_t inv_width_bits = __builtin_bit_cast(uint32_t, inv_logical_width);
 // Output tiles per DEST window of the exact normalize (Plan knob EXACT_NORMALIZE_WINDOW, clamped by the host to the
 // DEST slots left by the stats tile and the packed affine tile): the stats tile and the packed affine tile are
 // loaded once per window instead of once per tile.
-constexpr uint32_t exact_normalize_window = get_compile_time_arg_val(36);
+constexpr uint32_t exact_normalize_window = get_compile_time_arg_val(ct::EXACT_NORMALIZE_WINDOW);
 // The mean / rstd outputs (aten_layer_norm Refinement 2): the exact statistics also pack, per tile-row, a float32
 // mean tile and rstd tile (column 0; zeros in the padding columns) into cb_statistics_out for the writer. Compile-time:
 // without it (stats=False) the program has no such CB and no extra pack.
-constexpr bool emit_statistics = get_compile_time_arg_val(37) != 0;
+constexpr bool emit_statistics = get_compile_time_arg_val(ct::EMIT_STATISTICS) != 0;
 static_assert(!emit_statistics || exact_statistics, "the mean / rstd outputs are the exact path's statistics");
 // Tile padding of the exact path (aten_layer_norm Refinement 3): H, rows per image, sets the images' last tile-rows
 // (the tensor's tile-rows are image after image, each image padded to whole tiles); their rows from
 // exact_last_tile_rows on are padding, as are the columns from partial_width of the last width tile. Zeros in the
 // padding of every output (gen_layer_norm_exact.hpp, zero_tile_padding); 0 = aligned, compiled out.
-constexpr uint32_t image_height = get_compile_time_arg_val(38);
+constexpr uint32_t image_height = get_compile_time_arg_val(ct::IMAGE_HEIGHT);
 constexpr uint32_t image_tile_rows =
     (image_height + gen_layer_norm::exact::tile_height - 1) / gen_layer_norm::exact::tile_height;
 constexpr uint32_t exact_last_tile_rows = image_height % gen_layer_norm::exact::tile_height;
@@ -385,7 +409,7 @@ constexpr uint32_t exact_last_tile_rows = image_height % gen_layer_norm::exact::
 // columns of every matrix are selected out of the group's sums and zeroed in the outputs (gen_layer_norm_exact.hpp,
 // GroupTiles), the statistics are one value per group, and weight / bias are a tile per output tile (the group's
 // shape). 0 = k = 1: a group is one row of the last dim.
-constexpr uint32_t group_width_tiles = get_compile_time_arg_val(39);
+constexpr uint32_t group_width_tiles = get_compile_time_arg_val(ct::GROUP_WIDTH_TILES);
 constexpr bool group_matrices = group_width_tiles != 0;
 static_assert(!group_matrices || exact_statistics, "a group of k >= 2 dims is built on the exact path only");
 // The exact width split (aten_layer_norm Refinement 6; exact path, k = 1, `row_resident`): a tile-row's width is cut
@@ -395,11 +419,11 @@ static_assert(!group_matrices || exact_statistics, "a group of k >= 2 dims is bu
 // partials into the row's stats tile (gen_layer_norm_exact.hpp). split_count: the row's W (rstd's divisor);
 // split_body_count / split_last_count: the valid elements of every member's slice but the last / of the last one
 // (the merge weights). 0 or 1 = whole rows on one core.
-constexpr uint32_t exact_split = get_compile_time_arg_val(40);
+constexpr uint32_t exact_split = get_compile_time_arg_val(ct::EXACT_SPLIT);
 constexpr bool exact_split_rows = exact_split > 1;
-constexpr uint32_t split_count = get_compile_time_arg_val(41);
-constexpr uint32_t split_body_count = get_compile_time_arg_val(42);
-constexpr uint32_t split_last_count = get_compile_time_arg_val(43);
+constexpr uint32_t split_count = get_compile_time_arg_val(ct::SPLIT_COUNT);
+constexpr uint32_t split_body_count = get_compile_time_arg_val(ct::SPLIT_BODY_COUNT);
+constexpr uint32_t split_last_count = get_compile_time_arg_val(ct::SPLIT_LAST_COUNT);
 static_assert(!exact_split_rows || (exact_statistics && !group_matrices));
 constexpr uint32_t inv_split_count_bits =
     __builtin_bit_cast(uint32_t, 1.0f / static_cast<float>(exact_split_rows ? split_count : 1));
@@ -410,11 +434,11 @@ constexpr gen_layer_norm::exact::MergeWeights<exact_split> split_merge_weights =
 // lane shifted by its first element (gen_layer_norm_exact.hpp, shifted_accumulate), so the variance needs no second
 // pass over the row once it has landed. The lanes' counts: block_width_tiles elements each.
 constexpr bool one_pass_statistics =
-    get_compile_time_arg_val(44) != 0 && exact_statistics && partial_width == 0 && !group_matrices;
+    get_compile_time_arg_val(ct::ONE_PASS_STATISTICS) != 0 && exact_statistics && partial_width == 0 && !group_matrices;
 // The packed affine broadcast (aten_layer_norm Perf 1; host: packed_affine_broadcast()): only the broadcast's injector
 // (runtime argument 5) packs the affine, ahead of its first statistics; its writer multicasts the packed tiles into
 // every core's cb_affine_packed, so the other cores never run pack_affine and never see cb_weight / cb_bias.
-constexpr bool packed_affine_broadcast = get_compile_time_arg_val(45) != 0;
+constexpr bool packed_affine_broadcast = get_compile_time_arg_val(ct::PACKED_AFFINE_BROADCAST) != 0;
 static_assert(
     !packed_affine_broadcast || (exact_statistics && !group_matrices), "the exact path's packed affine (k = 1)");
 constexpr uint32_t lane_count_bits = __builtin_bit_cast(uint32_t, static_cast<float>(block_width_tiles));

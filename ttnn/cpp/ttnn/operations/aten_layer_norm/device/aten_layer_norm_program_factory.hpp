@@ -23,10 +23,11 @@ constexpr bool kFp32DestAccEn = true;
 constexpr bool kDstFullSyncEn = false;
 
 // create_descriptor plans once (detail::solve_plan, by const&) and emits the kernels in Plan::kernels order, so
-// kernel index i of the cached Program is Plan::kernels[i]. override_runtime_arguments looks the same Plan up
-// (no re-plan) and writes, per kernel by role, the common args the key leaves out: reader input / weight / bias
-// addresses, writer output / weight / bias / mean / rstd addresses, compute epsilon bits. Per-core args (work
-// split, wave chain, peers' NoC coordinates) are fixed by the key and never rewritten.
+// kernel index i of the cached Program is Plan::kernels[i]: the computes, then the readers, then one writer per
+// reader. override_runtime_arguments calls no planner: it walks that layout in the cached Program (a kernel's role
+// is its common-arg count) and writes the common args the key leaves out: reader input / weight / bias addresses,
+// writer output / weight / bias / mean / rstd addresses, compute epsilon bits. Per-core args (work split, wave
+// chain, peers' NoC coordinates) are fixed by the key and never rewritten.
 struct AtenLayerNormProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const AtenLayerNormParams& attrs,

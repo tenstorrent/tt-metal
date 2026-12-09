@@ -42,9 +42,8 @@ void check_support(const AtenLayerNormParams& attrs, const AtenLayerNormInputs& 
     if (x.layout() != Layout::TILE) {
         throw UnsupportedAxisValue(fmt::format("aten_layer_norm: layout={} not in SUPPORTED [TILE]", x.layout()));
     }
-    if (x.logical_shape().volume() == 0) {
-        return;  // no rows: nothing is planned or launched
-    }
+    // A zero-volume x is planned like any other (select_plan ran for it): the plan refuses it, stops it where the
+    // Python's arithmetic failed (the exact split of no tile-rows), or places no core and the entry launches nothing.
     const detail::Plan& plan =
         detail::solve_plan(detail::plan_inputs(x, t.weight, t.bias, attrs.stats, attrs.normalized_dims));
     if (!plan.exact_statistics || plan.emit_statistics != attrs.stats) {
@@ -179,6 +178,12 @@ AtenLayerNormDeviceOperation::spec_return_value_t AtenLayerNormDeviceOperation::
 
 AtenLayerNormDeviceOperation::tensor_return_value_t AtenLayerNormDeviceOperation::create_output_tensors(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
+    // The framework allocates before it validates: the list's size is checked before it is indexed.
+    TT_FATAL(
+        t.output_tensors.empty() || t.output_tensors.size() == output_index::COUNT,
+        "aten_layer_norm: output_tensor: expected {} entries (out, mean, rstd), got {}",
+        static_cast<uint32_t>(output_index::COUNT),
+        t.output_tensors.size());
     const spec_return_value_t specs = compute_output_specs(attrs, t);
     tensor_return_value_t outputs(output_index::COUNT);
     // mean / rstd first, then out: the Python's allocation order.
