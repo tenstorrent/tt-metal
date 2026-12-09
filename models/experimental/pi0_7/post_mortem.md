@@ -1499,3 +1499,5 @@ Tried and dropped after this (1 chip, traced):
 
 Per-layer weight bytes from DRAM on the denoise chips (qkv 5.6 + o 2.8 + down 6.3 MB, bf8) are now the floor for most
 of the expert layer (~39 µs at ~380 GB/s of ~104 µs); the rest is attention and the norms.
+| Denoise splits with a 1-layer first stage (1,4,4,5,5,5,5,5 / 1,3,5,5,5,5,5,5) | 47.6 / 47.5 ms vs 47.4: no better than 2,3,5,5,5,5,5,4 |
+| Prefix K/V sent as one [K \| V] tensor per layer (one trim slice, send, receive and fill instead of two) into merged [K \| V] buffers on the denoise chips | 16-chip unchanged (47.4 ms) and actions PCC 0.99924 -> 0.99895 (not chased, since nothing to gain) |
