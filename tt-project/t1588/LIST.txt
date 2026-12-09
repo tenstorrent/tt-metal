@@ -1,9 +1,9 @@
 # t1588: what a FastH3 device lane on a Beanfield galaxy holds (yyz2-d30u08: /mnt/raid/smarton/fasth3-d30u08)
 # part | size | from | check | marker
-tree-ba296b215de6 (models tests tt_py_test_utils_common conftest.py pytest.ini of ltx-rt ba296b215de6) | 60 M | blx04 git archive, rsync | SHA256SUMS.small, COMMIT | DONE-small
+tree-ba296b215de6 (models tests tt_py_test_utils_common conftest.py pytest.ini of ltx-rt ba296b215de6) | 256 M | blx04 git archive, rsync | SHA256SUMS.small, COMMIT | DONE-small
 in/ (drive_flash.py, cases.json, frames/ex4-first.png ex4-last.png, req.txt, three sha256 lists), bin/ (box1588.sh job1588.sh imp.py), tasks/build.env | 5 M | blx04 rsync | SHA256SUMS.small | DONE-small
-venv (python3.10, uv, req.txt with CPU torch 2.11.0, hf 1.16.1) | 1.5 G | PyPI on the box | import | DONE-venv
-build-f1d42f712847 (ttnn, tt_metal, build_Release/lib, runtime; its ttnn and tt_metal equal the tip's) | 2.8 G | blx04 /home/smarton/fasth3/data/builds/f1d42f712847, rsync | box1588.sh check (IMPORT_OK) | DONE-build, DONE-check
+venv (python3.10, uv, req.txt with CPU torch 2.11.0, hf 1.16.1) | 3.0 G | PyPI on the box | import | DONE-venv
+build-f1d42f712847 (ttnn, tt_metal, build_Release/lib, runtime; its ttnn and tt_metal equal the tip's) | 2.7 G | blx04 /home/smarton/fasth3/data/builds/f1d42f712847, rsync | box1588.sh check (IMPORT_OK) | DONE-build, DONE-check
 models/flash (VideoRebirthAI/hyperflow-h3-flash, the 9 files of fl2va_bf16) | 26 G | Hugging Face, no token | sha256 = blx04 /home/smarton/fasth3/data/flash/SHA256SUMS.fl2va_bf16 | DONE-flash
 models/minimax-h3 text_encoder vae audio_vae processor tokenizer scheduler audio_scheduler + 2 index files | 73 G | Hugging Face, no token (modular_model_index.json and model_index.json from blx04) | sha256 = blx04 ~/models/minimax-h3/SHA256SUMS | DONE-base
 models/minimax-h3/transformer (base H3, for HyperFlow 8-step and LightX2V) | 62 G | Hugging Face, no token | same list | DONE-transformer

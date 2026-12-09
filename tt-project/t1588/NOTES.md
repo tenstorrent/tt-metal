@@ -70,7 +70,29 @@ Detached jobs of run 6014: `chain1588` (rc file tt-project/state/runs/6014/chain
 logs /home/smarton/fasth3/data/t1588/chain/*.log), `weights1588c` (rc file weights1588c.rc).
 Obligation o634: progress recorded 00:47 EST; the chain reports each job (`ttp progress report result --key d30-<tag>`).
 
-## Next step (a wake after the chain ends)
+## State (01:02 EST 12-09)
+- 00:58 EST: set-up markers 6 of 6 (import check of the copied build passed on the box: DONE-check; SHA_OK base:
+  45 files equal blx04's list). Sizes read on the box: tree 256 M, venv 3.0 G, build 2.7 G, models/flash 26 G,
+  models/minimax-h3 base parts 73 G.
+- 00:58 EST: first device job on the box, b1-055813 (label flashon-d30b, leaf build), under the shared lock; it was
+  converting weights to the device at 00:59 EST. The lock is shared with Quad's and ttproject's short runs: jobs wait
+  their turn (the chain retries a 75 every 5 min).
+- Twin: blx04 has the clip ex4s-n243-f6-e-s44 as Flash as served on four trees (f2edeb8e48a6 job 236, 4c8f8bd1563f
+  job 231, f56c19aae289 job 264, 14036f3c9c2f job 343), all with latent_sha256 9e4ba95f7a2ecf18 and frames_sha256
+  0b9816e08261...; none on ba296b215de6. The chain compares against job 343. No blx04 twin job is planned.
+- The Flash rule (picture rows when bytes differ): tt-project/t1584/NOTES.md line 52 on, correction at line 143; rows
+  by adapting tt-project/t1526/qual1526.sh, through fasth3-cpu (never on the box: it takes no CPU reference work).
+- Detached follower `ready1588` (tt-project/t1588/ready1588.sh, rc file tt-project/state/runs/6014/ready1588.rc): waits
+  for chain1588.rc. Chain rc 0 and ROWS.txt ending BYTES_EQUAL: it fills READY.tmpl with the proof row (seconds only
+  when the record's host.load1 is 16 or under), writes /home/smarton/fasth3/data/t1588/READY and
+  /mnt/raid/smarton/fasth3-d30u08/READY and posts the READY note; prints READY_OK. Anything else: READY_NO and a
+  non-zero rc (4 chain failed, 5 bytes differ, 7 the file did not reach the box) for a worker to judge.
+
+## Next step (a wake after `ready1588` ends)
+0. `cat tt-project/state/runs/6014/ready1588.rc; tail -n 2 tt-project/state/runs/6014/ready1588.log`.
+   READY_OK: copy /home/smarton/fasth3/data/t1588/READY to tt-project/t1588/READY (tp-commit), post
+   `ttp note "ROWS: ..."` from ROWS.txt, `ttp obligation receipt o634 "<evidence>"`, then steps 4 and 5 below.
+   READY_NO: steps 1 to 3 below by hand.
 1. `cat tt-project/state/runs/6014/chain1588.rc; tail -n 5 tt-project/state/runs/6014/chain1588.log`.
    rc 0: read /home/smarton/fasth3/data/t1588/ROWS.txt. rc 3: markers or import check (tmp/check.out on the box).
    rc 4 or 5: read the last /home/smarton/fasth3/data/t1588/chain/<tag>.log (first error line + last 20 lines).
