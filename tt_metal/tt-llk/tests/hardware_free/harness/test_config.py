@@ -649,7 +649,7 @@ def build_trisc(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(TestConfig, "TESTS_WORKING_DIR", tmp_path, raising=False)
 
-    def build(variant, build_h, prelude="", use="0", files=(), flags=(), part=False):
+    def build(variant, build_h, prelude="", use="0", files=(), flags=(), coverage=None):
         (tmp_path / "prelude.h").write_text(prelude)
         (tmp_path / "unit.cpp").write_text(
             '#include "prelude.h"\n#include "build.h"\n'
@@ -665,8 +665,8 @@ def build_trisc(tmp_path, monkeypatch):
         command += ["-c", "-x", "c++", "-", "-o", str(elf)]
         config = TestConfig.__new__(TestConfig)
         config.test_name, config.variant_id = "test", variant
-        config.coverage_build = CoverageBuild.No
-        if part:
+        config.coverage_build = coverage or CoverageBuild.No
+        if coverage:
             config._compile_kernel_part("trisc", command, '#include "unit.cpp"\n')
         else:
             config._compile_kernel_part_once(command, '#include "unit.cpp"\n')
@@ -769,6 +769,27 @@ def build_trisc(tmp_path, monkeypatch):
             "constexpr int B = {v};\n);",
             "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
             id="multi-line-macro-call",
+        ),
+        pytest.param(
+            "constexpr int here(int line = __builtin_LINE()) { return line; }",
+            lambda v: "constexpr int B = (1 +\n" + "\n" * v + "2);\n"
+            "constexpr int A = here();",
+            "A",
+            id="line-through-a-default-argument",
+        ),
+        pytest.param(
+            "constexpr int here(int line = __builtin_LINE()) { return line; }",
+            lambda v: "constexpr int B = 1 +" + (" \\\n", "  ")[v - 1] + "2;\n"
+            "constexpr int A = here();",
+            "A",
+            id="line-through-a-default-argument-after-continuation",
+        ),
+        pytest.param(
+            "#define STR(...) #__VA_ARGS__\n#define CALL STR(",
+            "constexpr const char* T = CALL\nconstexpr int Q = 0;\n"
+            "constexpr int B = {v};\n);",
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="macro-opens-a-call",
         ),
         pytest.param(
             "",
@@ -881,23 +902,24 @@ def test_a_constant_no_trisc_uses_reuses_the_trisc(build_trisc, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "mode, options, reuse, reused",
+    "mode, options, reuse, coverage, reused",
     [
-        (BuildMode.PRODUCE, "", "1", True),
-        (BuildMode.DEFAULT, "", "1", True),
-        (BuildMode.CONSUME, "", "1", False),
-        (BuildMode.PRODUCE, "-save-temps=obj", "1", False),
-        (BuildMode.PRODUCE, "", "0", False),
+        (BuildMode.PRODUCE, "", "1", CoverageBuild.No, True),
+        (BuildMode.DEFAULT, "", "1", CoverageBuild.No, True),
+        (BuildMode.CONSUME, "", "1", CoverageBuild.No, False),
+        (BuildMode.PRODUCE, "-save-temps=obj", "1", CoverageBuild.No, False),
+        (BuildMode.PRODUCE, "", "0", CoverageBuild.No, False),
+        (BuildMode.PRODUCE, "", "1", CoverageBuild.Yes, False),
     ],
 )
 def test_reuse_runs_only_where_it_is_on(
-    build_trisc, tmp_path, monkeypatch, mode, options, reuse, reused
+    build_trisc, tmp_path, monkeypatch, mode, options, reuse, coverage, reused
 ):
     monkeypatch.delenv("LLK_OBJ_CACHE", raising=False)
     monkeypatch.setattr(TestConfig, "BUILD_MODE", mode)
     monkeypatch.setattr(TestConfig, "OPTIONS_ALL", options)
     monkeypatch.setenv("LLK_TRISC_REUSE", reuse)
-    build_trisc("first", "constexpr int A = 1;", "", "A", part=True)
+    build_trisc("first", "constexpr int A = 1;", "", "A", coverage=coverage)
     assert any((tmp_path / "artefacts" / "trisc").glob("*.elf")) == reused
 
 
@@ -907,4 +929,4 @@ def test_an_unknown_reuse_value_fails(build_trisc, monkeypatch):
     with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
         ValueError, match="LLK_TRISC_REUSE"
     ):
-        build_trisc("first", "constexpr int A = 1;", "", "A", part=True)
+        build_trisc("first", "constexpr int A = 1;", "", "A", coverage=CoverageBuild.No)

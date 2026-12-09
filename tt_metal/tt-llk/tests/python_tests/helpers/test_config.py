@@ -2075,6 +2075,8 @@ class TestConfig:
                     elif line.startswith("#define "):
                         name, body = re.match(r"#define (\w+)(.*)", line).groups()
                         words = re.findall(r"\w+|##", body)
+                        if sum(map(body.count, "([{")) != sum(map(body.count, ")]}")):
+                            words.append("##")
                         macros[name] = " ".join([macros.get(name, ""), *words])
                     elif in_build_h:
                         visible = len(macros)
@@ -2109,7 +2111,7 @@ class TestConfig:
             if not text.lstrip().startswith(("#", "%:"))
         )
         lines = {"__LINE__", "__COUNTER__", "__builtin_LINE"} & seen.union(*words)
-        if 'R"' in header or literal or lines:
+        if 'R"' in header or "\\\n" in header or literal or lines:
             fixed += header
         fixed += "".join(
             t if not n or i in kept else "\n" * t.count("\n")

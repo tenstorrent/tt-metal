@@ -1,28 +1,22 @@
 diff --git a/tt_metal/tt-llk/tests/python_tests/helpers/test_config.py b/tt_metal/tt-llk/tests/python_tests/helpers/test_config.py
-index c79c8e79be1..a75dd93b85d 100644
+index a75dd93b85d..f43ae8224bb 100644
 --- a/tt_metal/tt-llk/tests/python_tests/helpers/test_config.py
 +++ b/tt_metal/tt-llk/tests/python_tests/helpers/test_config.py
-@@ -1938,6 +1938,8 @@ class TestConfig:
-     def _compile_kernel_part(self, name, compile_command, source):
-         cache = os.environ.get("LLK_OBJ_CACHE")
-         if not cache:
-+            if os.environ.get("LLK_TRISC_REUSE", "1") not in ("0", "1", "check"):
-+                raise ValueError("LLK_TRISC_REUSE must be 0, 1 or check")
-             if (
-                 TestConfig.BUILD_MODE in (BuildMode.PRODUCE, BuildMode.DEFAULT)
-                 and self.coverage_build == CoverageBuild.No
-@@ -2101,7 +2103,13 @@ class TestConfig:
-                     if name in names or words[i] & macros.keys():
-                         kept.add(i)
-                         todo.append(words[i])
--        if 'R"' in header or {"__LINE__", "__COUNTER__"} & seen.union(*words):
-+        literal = any(
-+            re.search(r"""["']|/\*|\*/""", text)
-+            for _, text in constants
-+            if not text.lstrip().startswith(("#", "%:"))
-+        )
-+        lines = {"__LINE__", "__COUNTER__", "__builtin_LINE"} & seen.union(*words)
-+        if 'R"' in header or literal or lines:
+@@ -2075,6 +2075,8 @@ class TestConfig:
+                     elif line.startswith("#define "):
+                         name, body = re.match(r"#define (\w+)(.*)", line).groups()
+                         words = re.findall(r"\w+|##", body)
++                        if sum(map(body.count, "([{")) != sum(map(body.count, ")]}")):
++                            words.append("##")
+                         macros[name] = " ".join([macros.get(name, ""), *words])
+                     elif in_build_h:
+                         visible = len(macros)
+@@ -2109,7 +2111,7 @@ class TestConfig:
+             if not text.lstrip().startswith(("#", "%:"))
+         )
+         lines = {"__LINE__", "__COUNTER__", "__builtin_LINE"} & seen.union(*words)
+-        if 'R"' in header or literal or lines:
++        if 'R"' in header or "\\\n" in header or literal or lines:
              fixed += header
          fixed += "".join(
              t if not n or i in kept else "\n" * t.count("\n")
