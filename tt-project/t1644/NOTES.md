@@ -84,6 +84,17 @@ last recorded 08:02 EST). no_push: renders, rows and notes only.
 - yyz2-c21u08: `/mnt/raid/smarton/fasth3-c21u08/{in,bin,tasks}` (the files above) and
   `out/flash{on,off}-t1644-fl1?-*`.
 
+- 08:20 EST: fl15-768x1344 rendered (hold rc 0, 08:18 EST, small files here); fl10-768x1344 frames here
+  08:15 EST, seed 42 lossless rows done 08:18 EST: 18 judged, 16 in, 1 tolerated, 1 OUT (bg swim ratio_own
+  1.124 against the 1.10 line; kept_min 0.736 off / 0.747 on holds; held frames 21 % off / 23 % on in both
+  arms). Seed 44 for comparison: 9 in, 2 tolerated, 7 OUT. To judge at the wake with seed 43 and by eye.
+- Table for three seeds: `python_env/bin/python -I tt-project/t1644/table1644.py --out <file>` (commit
+  6658cfdf6442): per shape validity, every rule line per seed (marks read from each seed's QUAL file, as
+  table1622.py does; no mean judged), seconds with host load, kept and luma rows, VBench; prints
+  `not there yet` for missing inputs; its seed-44 column matches `tt-project/t1622/TABLE-1622.txt` (120
+  values and marks, 0 differ). Test outputs in `/home/smarton/fasth3/data/t1644/tmp/` (TABLE-test.txt,
+  TABLE-now.txt, check1644.py, TABLE-fake3.txt, fake/).
+
 ## Next step
 Handed off `waiting` on post1644's end (`ttp detach --check tt-project/state/runs/6254/post1644.rc`).
 On the wake:
