@@ -90,7 +90,7 @@ struct StreamDesc {
     uint16_t recv_noc_xy[STREAM_MAX_RECV];  // TP/MoE: (y << 6) | x | Pipe streaming: rotation[r]
     uint16_t per_e;                         // MoE: chunks per expert load (0 = non-MoE)
     uint16_t n_load;                        // MoE: number of loads in loads[] (0 = non-MoE, 1..STREAM_MAX_LOADS)
-    uint8_t scatter_fan;                    // MoE: contiguous scatter factor (0/1=single, 2=pairs, 4=quad)
+    uint8_t scatter_fan;                    // MoE: contiguous scatter factor (0=auto floor(CHUNK_SIZE/block_bytes), 1..4=explicit)
     uint8_t pipe_flags;                     // 0 = legacy TP/MoE; non-zero = STREAM_PIPE_* flags
     uint8_t stream_opts;                    // STREAM_OPT_* flags (0 = use seat's noc_index)
     uint8_t dma_read_cap;                   // max in-flight DMA reads for this stream (0 = default 4, clamped to 1..4)

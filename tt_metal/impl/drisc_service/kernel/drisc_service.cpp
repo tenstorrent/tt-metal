@@ -386,7 +386,15 @@ __attribute__((noinline)) void load_stream_desc(StreamState& st, uint32_t slot, 
     st.stream_mode = 1u;
     uint32_t fan = st.desc.scatter_fan;
     if (fan == 0u) {
-        fan = 1u;
+        const uint32_t blk = st.desc.block_bytes;
+        if (blk > 0u && blk <= abi::CHUNK_SIZE) {
+            for (uint32_t rem = abi::CHUNK_SIZE; rem >= blk && fan < 4u; rem -= blk) {
+                ++fan;
+            }
+        }
+        if (fan == 0u) {
+            fan = 1u;
+        }
     }
     if (fan > 4u) {
         fan = 4u;
