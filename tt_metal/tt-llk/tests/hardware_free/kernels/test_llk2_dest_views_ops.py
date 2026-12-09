@@ -76,7 +76,18 @@ _MUST_NOT_COMPILE = {
     3: "rejoin: the last part is one an op wrote",
     4: "rejoin(t, parts...): name at least the last part an op wrote",
     5: "rejoin joins the views of a Dest tensor",
-    6: "an op of a compile-time size writes a Dest tensor of that size",
+    6: "an op of a compile-time size writes a Dest tensor of that size",  # copy
+    7: "an op of a compile-time size writes a Dest tensor of that size",  # add
+    8: "an op of a compile-time size writes a Dest tensor of that size",  # matmul
+    9: "reduce writes one tile per tile row of in, a compile-time count",
+}
+
+_OBJDUMP = _TESTS / "sfpi/compiler/bin/riscv-tt-elf-objdump"
+# What rejoin emits per thread build: {function: [STALLWAIT operands]}. 511: every target (StallTarget::All);
+# 2064: FPU and SFPU idle (math); 2056: SFPU and packer idle (pack). The other thread's rejoin emits nothing.
+_REJOIN_CODE = {
+    "MATH": {"rejoin_on_math": ["511,2064"], "rejoin_on_pack": []},
+    "PACK": {"rejoin_on_math": [], "rejoin_on_pack": ["511,2056"]},
 }
 
 
@@ -105,3 +116,40 @@ def test_dest_views_ops_refuse(case):
     built = subprocess.run(_command(0, case), capture_output=True, text=True)
     assert built.returncode != 0, f"EXPECT_FAIL={case} compiled"
     assert _MUST_NOT_COMPILE[case] in built.stderr, built.stderr
+
+
+def _stallwaits(disassembly, function):
+    """The operands of every ttstallwait in `function` of an objdump -d listing, in order."""
+    found, inside = [], False
+    for line in disassembly.splitlines():
+        if line.endswith(">:"):
+            inside = line.split("<", 1)[1].startswith(function + ">")
+            continue
+        if inside and "ttstallwait" in line:
+            found.append(line.split("ttstallwait", 1)[1].strip())
+    return found
+
+
+@needs_device_compiler
+@pytest.mark.parametrize("thread", sorted(_REJOIN_CODE))
+def test_rejoin_waits_for_the_threads_units(tmp_path, thread):
+    """rejoin's synchronisation, observed in the code it emits (functional ttsim cannot show the race it prevents)."""
+    obj = tmp_path / "rejoin.o"
+    build = [
+        str(_DEVICE_COMPILER),
+        *_FLAGS,
+        "-DLLK2_DEST_FP32=0",
+        "-DEMIT_REJOIN",
+        f"-DLLK_TRISC_{thread}",
+        *_INCLUDES,
+        "-O2",
+        "-c",
+        "-o",
+        str(obj),
+        str(_SOURCE),
+    ]
+    built = subprocess.run(build, capture_output=True, text=True)
+    assert built.returncode == 0, built.stderr
+    listing = subprocess.run([str(_OBJDUMP), "-d", str(obj)], capture_output=True, text=True, check=True).stdout
+    for function, expected in _REJOIN_CODE[thread].items():
+        assert _stallwaits(listing, function) == expected, f"{thread} build, {function}:\n{listing}"

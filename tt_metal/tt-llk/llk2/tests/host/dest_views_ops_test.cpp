@@ -21,7 +21,9 @@ extern std::uint32_t unp_cfg_context;
 
 #include "compute_api/copy.h"
 #include "compute_api/eltwise_binary.h"
+#include "compute_api/matmul.h"
 #include "compute_api/pack.h"
+#include "compute_api/reduce.h"
 #include "compute_api/sync.h"
 #include "compute_api/vec.h"
 
@@ -106,6 +108,22 @@ using LastTile = decltype(tile(v<ExpY>(), 0));
 static_assert(&LastTile::spec == &owned_by<one_spec, Thread::Math, Exu::Sfpu>);
 static_assert(std::is_same_v<decltype(pack(v<LastTile>(), v<Tensor<l1_spec<32, 32, bf16>>>())), Tensor<owned_by<l1_spec<32, 32, bf16>, Thread::Pack, Exu::Packer>>>);
 
+#if defined(EMIT_REJOIN)
+// rejoin's wait, as code: built for one thread (-DLLK_TRISC_MATH or -DLLK_TRISC_PACK, -O2 -c), each function is
+// exactly what rejoin emits there. The driver disassembles them: on its own thread a rejoin is one STALLWAIT on every
+// target until the units that thread drives are idle (math: FPU and SFPU; pack: SFPU and packer), on the other
+// thread nothing. A rejoin that only re-owns (no wait) fails it.
+extern "C" void rejoin_on_math(const AccMath& acc, const TileSfpu& e)
+{
+    (void)rejoin(acc, e);
+}
+
+extern "C" void rejoin_on_pack(const AccNobody& acc, const TilePackS& e)
+{
+    (void)rejoin(acc, e);
+}
+#endif
+
 #if defined(EXPECT_FAIL)
 #if EXPECT_FAIL == 1
 using F = decltype(rejoin(v<AccMath>(), v<TilePackS>())); // acc is math's, the part pack's: two threads
@@ -119,6 +137,16 @@ using F = decltype(rejoin(v<AccMath>())); // no part
 using F = decltype(rejoin(v<AccMath>(), v<Tensor<in_spec>>())); // an L1 part
 #elif EXPECT_FAIL == 6
 using F = decltype(copy(v<Tensor<in_spec>>(), v<AccV>())); // a fixed-size op into a view holding a run-time count
+#elif EXPECT_FAIL == 7
+using F = decltype(add(v<Tensor<in_spec>>(), v<Tensor<in_spec>>(), v<AccV>())); // fixed-size add into a run-time view
+#elif EXPECT_FAIL == 8
+using F = decltype(matmul(v<Tensor<l1_spec<32, 2 * 32, bf16>>>(), v<Tensor<l1_spec<2 * 32, 4 * 32, bf16>>>(), v<AccV>())); // fixed-size matmul
+#elif EXPECT_FAIL == 9
+// reduce of [2 x 4] tiles writes 2 tiles (one per tile row): not into a view holding a run-time number of tile rows
+using F = decltype(reduce(
+    v<Tensor<l1_spec<2 * 32, 4 * 32, bf16>>>(),
+    v<Tensor<l1_spec<32, 32, bf16>>>(),
+    rows_up_to<2>(v<Owned<dst_spec<2 * 32, 32, kernel_dest_format>, Thread::Math, Exu::Fpu>>(), 0, 1)));
 #else
 #error "EXPECT_FAIL: no such case"
 #endif
