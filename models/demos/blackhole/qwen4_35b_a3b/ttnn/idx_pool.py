@@ -94,6 +94,34 @@ def score_paged(pool: IdxPool, table_row, q, gate, live: int, width: int, *, min
     return out[:width]
 
 
+def stage_table(lane_pages, *, row0: int, n: int, rows: int = BLOCKS):
+    """The host-staged S1 table ``[rows, n]`` int64 (uploaded as uint32): lane ``b`` of the launch (iqr tile row ``row0 + b``) has ITS page list in ``table[row0 + b]``, every other row is scratch.
+    S1 reads ``table[row0 + lane]`` (IDX S1 audit A-2): a pair-local table (row ``b``, e.g. a pool's ``page_row(b)``) used with ``row0 > 0`` silently reads scratch pages.
+    """
+    if row0 < 0 or row0 + len(lane_pages) > rows:
+        raise ValueError(f"lanes {len(lane_pages)} from tile row {row0} exceed the {rows} table rows")
+    t = np.full((rows, n), SCRATCH, dtype=np.int64)
+    for b, pages in enumerate(lane_pages):
+        if len(pages) > n:
+            raise ValueError(f"lane {b} has {len(pages)} pages, the table row holds {n}")
+        t[row0 + b, : len(pages)] = np.asarray(pages, dtype=np.int64)
+    return t
+
+
+def check_table_rows(table, lane_pages, *, row0: int):
+    """The S1 wiring contract: ``table[row0 + b][: len(pages_b)] == pages_b`` for every lane (audit A-2); raises ValueError, naming the pair-local mistake when the pages sit at row ``b`` instead."""
+    t = np.asarray(table, dtype=np.int64)
+    for b, pages in enumerate(lane_pages):
+        want = np.asarray(pages, dtype=np.int64)
+        if not np.array_equal(t[row0 + b, : len(want)], want):
+            hint = (
+                " (the lane's pages are at row b: a pair-local table with row0 > 0)"
+                if row0 and np.array_equal(t[b, : len(want)], want)
+                else ""
+            )
+            raise ValueError(f"lane {b}: table row {row0 + b} does not hold its pages{hint}")
+
+
 def topk_ref(row, valid: int, k: int):
     v = min(max(int(valid), k), len(row))
     cols = np.arange(v)

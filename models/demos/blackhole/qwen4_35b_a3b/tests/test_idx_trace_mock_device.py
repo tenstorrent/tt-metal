@@ -137,7 +137,8 @@ def test_tr_cell_has_no_host_io_inside_the_capture(mesh, trace):
     live = {id(t) for t in trace.captured + trace.out}
     assert len(live) >= 10  # the nine staged inputs (+ pos's two), the ring, the pool, the tile vector and the output
     rel = names.index("release")
-    early = [d for n, d in trace.events[:rel] if n == "deallocate" and d in live]
+    # only the window from the capture's begin to the release: an eager-phase tensor freed earlier can leave its id() to a later live tensor (audit V2-A1, a false positive of the first version)
+    early = [d for n, d in trace.events[b:rel] if n == "deallocate" and d in live]
     assert not early, "a tensor of the captured launch was deallocated before the trace was released"
 
 
