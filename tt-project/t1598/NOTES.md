@@ -2,6 +2,28 @@
 
 Order o634, user msgs 4379 / 4386. Users always come first on this box. Nothing of sulphur's is changed.
 
+## Orders of 05:54 EST 12-09 (coordinator turn 6207.11), state at 06:00 EST
+
+1. Account of job 526 to sulphur: no send-first option in `ttp note`; sent once at 05:54:58 EST as
+   `ttp note --reply d5b42ce215252d3b` = note fe2492b1999c3059 (queued; it says it duplicates 1fb2197ab2e246ed and
+   e55531c3776291e2). NEVER send it again.
+2. f202's device hold: ended 05:42:44 EST by the broker's own health gate (jobs 527-531: hold, its own
+   `tt-smi -glx_reset`, fabric check, release); read again 05:52:56 EST: worker job 530 running, queue empty,
+   nothing of ours. `ROWS f202 device hold: ended ...` note written.
+3. Stop path of the job body (OPEN): convert the weights before the device is opened, catch the stop signal
+   (the broker's kill is SIGINT, its preemption SIGTERM then SIGKILL after 10 s) and close the device, the
+   wrapper waits for that close (today: `kill -TERM`, SIGKILL after 30 s = device left open). Prove on
+   yyz2-d30u08 (no broker: `ttp lock yyz2-d30u08 -- ssh yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/bin/job1588.sh
+   flash <tag> <budget> <label> <plan> [tasks file]`; NEVER a reset there, so never SIGKILL a driver that has the
+   device open): stop one job during the conversion, one right after the device open, then the next job
+   renders the proof clip byte-equal (latent 9e4ba95f7a2ecf18, frames 0b9816e082610250, audio b0a8bb3af139fae6).
+   tp-commit the fixed body, then note line `STOPPATH: ok <commit>` (task 1599 copies it).
+4. f202 hold from now on: no submit until (a) sulphur's own note says f202 is free, (b) the STOPPATH line
+   exists, (c) f202's worker reads ready and idle on its health endpoint (take t1599's worker-ready check into
+   submit1598.sh). The idle check alone and a clock are never enough.
+5. HOLD and every tracked t1598 file: tp-commit at each change.
+
+
 ## State (05:55 EST 12-09, run 6205): INCIDENT, lane closed. No proof clip, no READY. HOLD = 9999999999
 
 Nothing of ours runs on f202. `tt-project/t1598/HOLD` is closed on purpose (`submit1598.sh check` prints BUSY).
