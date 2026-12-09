@@ -171,6 +171,12 @@ class VisionTransformer(LightweightModule):
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.args.mesh_device),
             )
         self.args.vision_attn_mask = attn_mask
+        # The mergers run on the padded rows and their outputs are sliced after: a merge takes groups of
+        # spatial_merge_size**2 consecutive rows and the padding sits after the last whole group, so the valid rows are
+        # unchanged, and every image in a seq_len bucket reuses the same merger programs (no compile per image size).
+        merge = self.args.hf_config.vision_config.spatial_merge_size**2
+        assert unpadded_seq_len % merge == 0, (unpadded_seq_len, merge)
+        rows = unpadded_seq_len // merge
         # Forward through each block
         deepstack_feature_list = []
         for i, block in enumerate(self.blocks):
@@ -181,14 +187,12 @@ class VisionTransformer(LightweightModule):
             )
             if i in self.deepstack_visual_indices:
                 idx = self.deepstack_visual_indices.index(i)
-                deepstack_feature_list.append(self.deepstack_merger_list[idx](x[:, :, :unpadded_seq_len, :]))
+                deepstack_feature_list.append(self.deepstack_merger_list[idx](x)[:, :, :rows, :])
 
         if attn_mask is not None:
             ttnn.deallocate(attn_mask)
         self.args.vision_attn_mask = None
-        # Merge patches - first remove any sequence length padding
-        x = x[:, :, :unpadded_seq_len, :]
-        x = self.patch_merger(x)
+        x = self.patch_merger(x)[:, :, :rows, :]
         return x, deepstack_feature_list
 
 
