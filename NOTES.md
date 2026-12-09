@@ -73,3 +73,13 @@ See the end of this file ("State now").
   yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/in/t1592/job1592.sh run <tag> 570 dec1592 t1592.env`.
   Plan: `warmvae,ref:off:1,ref:hifi4:1,ref:attn:1,m10:off:4:a,m10:hifi4:4:a,m10:attn:4:a,m10:attn:4:b,m10:hifi4:4:b,m10:off:4:b`.
   Then copy `out/dec1592/ref-*.yuv` and the json files back, rows by partialclip1549's conventions through fasth3-cpu.
+
+## State now (01:37 EST 12-09, after the 7th compaction)
+- Staged on yyz2-d30u08 (both detached jobs rc 0, remote sha256 prefixes equal the local ones): tree-4d95a9387816,
+  in/t1592/{drive_t1592.py, job1592.sh, ref.npy, m10.npy}, tasks/t1592.env.
+- tt-project/t1592/rows1592.py: rows + stack videos by task 1549's conventions, from a folder with ref-off.yuv,
+  ref-hifi4.yuv, ref-attn.yuv. Not yet run on real arms.
+- Next: when /mnt/raid/smarton/fasth3-d30u08/READY exists: `ttp occupancy yyz2-d30u08 --step test`, then
+  `ttp detach dec1592 --idle-ok "waits on the yyz2-d30u08 lock" -- ttp lock yyz2-d30u08 -- ssh -o BatchMode=yes
+  yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/in/t1592/job1592.sh run a1 570 dec1592 t1592.env`
+  (exit 7: send again with tag a2, a3...; exit 0: copy out/dec1592 back, run rows1592.py).
