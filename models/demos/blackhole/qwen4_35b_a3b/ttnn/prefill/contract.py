@@ -8,7 +8,7 @@ decode ``Qwen4Model`` (any mesh: ``read(tensor, device) -> torch`` returns one d
     gdn_state[i]@d       fp32 [8,128,128]  recurrent state of the lane after token n-1
     gdn_conv_ring[i]@d   bf16 [3,2048]     raw qkv rows of tokens n-3..n-1 (ring slot t % 4: rotation-agnostic; the slot decode writes next is stale)
     qsa_kv_rows[i]@d     bf16 [n,2hd]      pool rows [0,n) of the user's slot            (chips of the user's pair only)
-    qsa_index_keys[i]@d  bf16 [n//4,128]   compressed index keys of the complete blocks
+    qsa_index_keys[i]@d  bf16 [n//4,128]   compressed index keys of the complete blocks (QWEN4_PAGED_IDX: read through the lane's page row, ``PagedIdx.read_keys``)
     qsa_index_ring[i]@d  bf16 [32,128]     raw-key ring of the user's slot
     ple_ring@d           bf16 [9,4,2048]   normalized conv rows of tokens n-9..n-1 (slot t % 9)
     r_head_tap@d         bf16 [4,2048]     residual after the last layer of token n-1 (before the final mixer)
@@ -163,9 +163,13 @@ def snapshot(
                     rows = torch.from_numpy(paged.rowmaps[d // 2].rows(qslot, np.arange(n)))
                     snap[f"qsa_kv_rows[{li}]@{d}"] = kv.reshape(-1, kv.shape[-1])[rows].float()
                 idx = read(ch.idx, d)  # [pool users, 1, blocks, 128]
-                snap[f"qsa_index_keys[{li}]@{d}"] = idx.reshape(pu, -1, idx.shape[-1])[
-                    qslot, : n // INDEX_RATIO
-                ].float()
+                pidx = getattr(ch, "pidx", None)
+                if pidx is None:
+                    snap[f"qsa_index_keys[{li}]@{d}"] = idx.reshape(pu, -1, idx.shape[-1])[
+                        qslot, : n // INDEX_RATIO
+                    ].float()
+                else:  # QWEN4_PAGED_IDX: ``ch.idx`` is the pool [pages, 1, 32, 128] addressed by the KV page id; the lane's keys are read through the owner pair's page row (strict: an unmapped block raises)
+                    snap[f"qsa_index_keys[{li}]@{d}"] = pidx.read_keys(idx, d // 2, qslot, n // INDEX_RATIO)
                 ring = read(ch.ring, d)  # [1, pool users, 32, 128]
                 snap[f"qsa_index_ring[{li}]@{d}"] = ring.reshape(pu, -1, ring.shape[-1])[qslot].float()
     ple = getattr(model.parts, "ple", None)

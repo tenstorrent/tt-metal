@@ -7,6 +7,11 @@ chain transient, the prefix record arena (``QWEN4_PREFIX_RECORD_SLOTS`` x 16,244
 transients, reserve: 4.165 GiB).  The sum must stay at or under ``QWEN4_DRAM_BUDGET_BYTES``: the free DRAM per chip of the shipped decode build before any QSA KV / index slab (W0 table 6.1: 24.425 / 24.543 / 20.381
 GiB at B = 16 / 8 / 4; the 0.177 GiB QSA constant is already deducted there), set by the catalog entry next to ``QWEN4_PAGED_KV_PAGES``.  On by default when ``QWEN4_PREFIX_CACHE=1`` (the arena exists only then);
 only ``QWEN4_DRAM_CHECK=0`` skips it (any other value keeps it on).  A missing budget is a refusal (a catalog entry that forgot it would boot a pool nobody sized), like a stale lever table.
+
+``QWEN4_PAGED_IDX=1`` (``o.pidx`` set; ``ttnn/PAGED_IDX_INTERFACE.md``): the per-lane index slab is gone (``slab`` = 0) and the paged index pool takes its place, ``pages x paged_idx.page_bytes()`` (90,112 B per page: 11 layers x 8,192 B,
+the SAME page count as the KV pool, so every page costs ``page_bytes + idx_page_bytes`` and the ``QWEN4_PAGED_KV_PAGES`` the message suggests is computed with both), plus the persistent S1 table (``paged_idx.table_bytes``), the shared S1
+score buffer (``lanes x s1_width x 2`` B, lanes <= 32) and the transients of the pool path (the ``[1,1,32,W]`` pad of the stock top-k input and the prefill staging slab ``paged_idx.stage_bytes``, one lane / layer at a time).  The static
+``transient`` term is kept as it was (conservative: it over-counts the static scores tensor until a window measures the paged chain).  Flag off, ``usage`` / ``check`` are byte for byte what they were.
 """
 
 from __future__ import annotations
@@ -53,7 +58,7 @@ def usage(o) -> dict:
     row = int(os.environ.get(ROW_ENV) or (KSPLIT_ROW if qsa_flag.ksplit_on() else PLAIN_ROW))
     w = ctx // 4 + TILE  # block map width = index rows per lane
     page_bytes = LAYERS * PAGE * row
-    return dict(
+    u = dict(
         pages=pages,
         page_bytes=page_bytes,
         pool=pages * page_bytes,
@@ -63,6 +68,21 @@ def usage(o) -> dict:
         arena=slots() * RECORD_BYTES,
         other=int(os.environ.get(OTHER_ENV) or OTHER_BYTES),
     )
+    if (
+        getattr(o, "pidx", None) is not None
+    ):  # QWEN4_PAGED_IDX: the pool replaces the slab (A-2 slice 3b); the helpers are the allocating code's own (paged_idx)
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_idx as pi
+
+        width = pi.s1_width(w)
+        u.update(
+            slab=0,
+            idx_page_bytes=pi.page_bytes(LAYERS),
+            idx_pool=pi.pool_bytes(pages, LAYERS),
+            idx_table=pi.table_bytes(w),
+            idx_score=TILE * width * 2,
+            idx_transient=TILE * width * 2 + pi.stage_bytes(w),
+        )
+    return u
 
 
 def check(o) -> dict:
@@ -74,14 +94,18 @@ def check(o) -> dict:
         )
     budget, u = int(raw), usage(o)
     items = ("pool", "slab", "block_map", "transient", "arena", "other")
+    if "idx_pool" in u:
+        items += ("idx_pool", "idx_table", "idx_score", "idx_transient")
     total = sum(u[k] for k in items)
     if total > budget:
-        fit = (budget - total + u["pool"]) // u["page_bytes"]
+        fit = (budget - total + u["pool"] + u.get("idx_pool", 0)) // (u["page_bytes"] + u.get("idx_page_bytes", 0))
         gib = lambda n: f"{n / GIB:.3f}"  # noqa: E731
         raise ValueError(
             f"{ENV}={budget} ({gib(budget)} GiB) is exceeded by {gib(total - budget)} GiB per chip: "
             + " + ".join(f"{k} {gib(u[k])}" for k in items)
-            + f" = {gib(total)} GiB (pool = {u['pages']} pages x {u['page_bytes'] // 1024} KiB, arena = {slots()} records); "
+            + f" = {gib(total)} GiB (pool = {u['pages']} pages x {u['page_bytes'] // 1024} KiB"
+            + (f" + {u['idx_page_bytes'] // 1024} KiB of paged index" if "idx_pool" in u else "")
+            + f", arena = {slots()} records); "
             + (f"set QWEN4_PAGED_KV_PAGES <= {fit}" if fit > 0 else "no pool fits")
             + f", lower {SLOTS_ENV}, or fix the budget; {CHECK_ENV}=0 skips this check"
         )
