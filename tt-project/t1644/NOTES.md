@@ -179,3 +179,25 @@ last recorded 08:02 EST). no_push: renders, rows and notes only.
   by `RULE-fl10-768x1344-wide.txt`, send `ROWS fl10-768x1344-wide:`. Queue nothing.
 - Wait check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/6286/wide1644d.rc`.
 - Meanwhile: three-seed verdicts, TABLE.txt section, tracked copy `TABLE-1644.txt`, final ROWS note (Next step 2 above).
+
+## Run 6286, 09:46 EST 12-09: state after the 6th compaction
+
+Done and on disk:
+- Three-seed section of TABLE.txt (in place, 665 lines; tracked copy `TABLE-1644.txt`): verdict per shape, the
+  named code change with its seconds, both-arm defects, seconds split, the look, the rows.
+- Seconds split: `/home/smarton/fasth3/data/t1644/tmp/RECONCILE.txt`.
+- Coordinator update of 09:43 EST taken: yyz2-c21u08 is Quad's until its hand-back note (no job of ours there);
+  the nine-seed look stays on yyz2-d30u08; past a 30-minute wait (10:10 EST) it moves to blx04's broker with an
+  own copy of `tt-project/harness/templates/blx04-submit.sh` (FASTH3_BLX04_REASON set, one job, preemptable,
+  at most 600 s), never holding one lane's lock while queueing on another.
+
+Waiting:
+- Chain `wide1644d` (run folder 6286) has not started its command: `ttp detach` waits at blx04's occupancy gate
+  (a live stream of sulphur's holds blx04), then on yyz2-d30u08's lock (tasks #1648, #1633, #1649 queue there).
+
+Exact next steps:
+1. Final three-seed `ROWS` note with the per-shape verdicts; `ttp obligation progress o569`.
+2. One look at `tt-project/state/runs/6286/wide1644d.log`; rc 0: read `post/wide/QUICK.txt` and the sheets,
+   count repaints per arm by `RULE-fl10-768x1344-wide.txt`, send `ROWS fl10-768x1344-wide:`, add part F to TABLE.txt.
+3. Close-out: ledger 8643 is Quad's box now: no ssh of ours there until the hand-back (leave the entry open,
+   say so); ledger 8699 after the chain; delete `/tmp/t1644-flash.py`; `tp-commit --check`; result.json.
