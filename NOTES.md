@@ -221,3 +221,14 @@ Split arm BALF (yyz2-c21u08, loads 35-42): text 13.917 -> 13.665 s (0.252 s), fi
 15.312 -> 15.081 s (0.230 s). Lands on neither cell: text misses line 2 pulse and line 6 luma on
 seeds 44, 42, 43; first + last misses line 2 on seeds 44 and 42. Pairs `fl1633b-*` / `fl1633b0-*`
 and `fl1633f-*` / `fl1633f0-*` under `data/t1633/out/`.
+
+### 08:47 EST: canvas chain started detached (run 6252)
+
+`ttp detach canvas1633 -- tt-project/t1633/afterproof1633.sh <proof1633.rc>`: waits for the proof job, writes
+`data/t1633/post/PROOF-land.txt` (hash check), and on `PROOF pass` runs `canvaschain1633.sh`: driver rsync to both
+lanes, then a job a canvas (tag c: 1536x672, labels fl1633c / fl1633co; tag d: 768x1344, labels fl1633d / fl1633do),
+the fetch and `qual1633.sh` -> `data/t1633/post/QUAL-fl1633c-vs-fl1633co-c1536x672.txt`,
+`QUAL-fl1633d-vs-fl1633do-c768x1344.txt`. Logs: `state/runs/6252/canvas1633.log`, `data/t1633/chain/{c,d}<try>-*.log`,
+`canvas-fetch-*.log`, `canvas-qual-*.log`. rc file `state/runs/6252/canvas1633.rc`.
+Next wake: read PROOF-land.txt and the two QUAL files (per-seed lines; "OPEN (1 of 3 seeds)" is expected), then step 3
+of the list above (checks, push, landed note, gap row, sulphur note).
