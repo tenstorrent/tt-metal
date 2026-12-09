@@ -2515,7 +2515,6 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (args.program_config.has_value() && args.program_config->min_blocked_pack_tiles.has_value()) {
         defines["SDPA_MIN_BLOCKED_PACK_TILES"] = std::to_string(*args.program_config->min_blocked_pack_tiles);
     }
-    // Fixed-offset softmax (compute_streaming.hpp, SDPA_FIXED_MAX): exp(scale * s - c) with no running max.
     if (args.program_config.has_value() && args.program_config->fixed_max.has_value()) {
         const float c = *args.program_config->fixed_max;
         TT_FATAL(
