@@ -188,7 +188,8 @@ private:
     // finish() releases them, and Synchronize() may finish another thread's command queue.
     struct HeldWorkload;
     std::vector<HeldWorkload> held_workloads_;
-    std::uint64_t dispatch_seq_ = 0;
+    std::uint64_t held_seq_ = 0;
+    std::uint64_t uncached_dispatches_since_reclaim_ = 0;
     std::size_t next_pressure_warning_count_ = 0;
 
 public:
@@ -283,10 +284,9 @@ public:
     // Rethrows an exception stored by the completion-queue reader thread, if any.
     virtual void throw_if_reader_failed() {}
 
-    // See tt::tt_metal::internal::hold_until_complete and on_workload_dispatched.
-    void hold_until_complete(
-        SubDeviceId sub_device_id, std::uint64_t dispatch_seq, program_cache::detail::CachedProgramFactory&& owner);
-    std::uint64_t on_workload_dispatched();
+    // See tt::tt_metal::internal::hold_until_complete and release_completed_workloads.
+    void hold_until_complete(SubDeviceId sub_device_id, program_cache::detail::CachedProgramFactory&& owner);
+    void release_completed_workloads();
     std::size_t num_held_workloads() const;
     // Returns true if this queue currently holds any uncached workloads. Must be called with lock_api_function_() held.
     bool has_held_workloads_nolock() const { return !held_workloads_.empty(); }
@@ -311,11 +311,12 @@ protected:
     // any whose recorded completion has passed) into `released`, to be destroyed after unlocking.
     void release_held_workloads_nolock(
         ReleasedWorkloads& released, ttsl::Span<const SubDeviceId> finished_sub_device_ids = {});
-    // Called with lock_api_function_() held, on a mesh that spans hosts, every k_cross_host_reclaim_interval
-    // dispatches. Computes a single uint64_t local completion watermark (at most `max_reclaimable_seq`), runs
-    // all_reduce(MIN) across hosts, and detaches entries with seq <= global_watermark into `released`. Does not wait
-    // for the device.
-    void release_completed_across_hosts_nolock(ReleasedWorkloads& released, std::uint64_t max_reclaimable_seq);
+    // Called with lock_api_function_() held. Fills `local_watermarks` (indexed by SubDeviceId) with each sub-device's
+    // highest locally completed held-workload sequence number, bounded above by `held_seq_`.
+    void compute_local_watermarks_nolock(ttsl::Span<std::uint64_t> local_watermarks);
+    // Called with lock_api_function_() held. Detaches held workloads whose sequence number is at or below their
+    // sub-device's entry in `global_watermarks` into `released`, to be destroyed after unlocking.
+    void detach_up_to_watermarks_nolock(ReleasedWorkloads& released, ttsl::Span<const std::uint64_t> global_watermarks);
     // Called with lock_api_function_() held after a reclamation pass. Emits a rate-limited warning if held workloads
     // remain at or above the warning threshold.
     void maybe_warn_held_workload_pressure_nolock();

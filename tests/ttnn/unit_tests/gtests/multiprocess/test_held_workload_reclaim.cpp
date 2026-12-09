@@ -4,13 +4,15 @@
 
 // Multi-host verification for uncached-workload retention:
 // On a mesh spanning multiple hosts (which allocate in lockstep), completed held workloads are reclaimed periodically
-// via a single-uint64 watermark all_reduce(MIN), while still-running workloads remain alive across hosts until their
-// gate opens and completion is agreed upon.
+// via a fixed-size per-sub-device watermark all_reduce(MIN) outside api_mutex_, while still-running workloads remain
+// alive across hosts until their gate opens and completion is agreed upon.
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <variant>
 #include <vector>
 
@@ -19,8 +21,12 @@
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/utils/program_cache.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <internal/mesh_device.hpp>
 
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
@@ -40,9 +46,16 @@ using tt::tt_metal::GlobalSemaphore;
 using ttnn::Tensor;
 
 const CoreCoord kCore{0, 0};
+const CoreCoord kOtherCore{1, 0};
+
+// Local L1 allocator reservation per sub-device manager: large enough for a small sub-device-local allocation.
+constexpr tt::tt_metal::DeviceAddr kSubDeviceLocalL1Size = 3200;
 
 // Exceeds k_cross_host_reclaim_interval (64) so at least one periodic watermark all_reduce runs during the loop.
 constexpr std::size_t kSustainedLoopIterations = 72;
+
+// Thread-local sink bound by the test fixture so gated factory calls can report their owned semaphore address.
+thread_local tt::tt_metal::DeviceAddr* t_owned_semaphore_address = nullptr;
 
 constexpr const char* kEmptySource = R"(
 #include "api/dataflow/dataflow_api.h"
@@ -67,25 +80,54 @@ struct Args {
     Tensor input;
 };
 
+tt::tt_metal::WorkloadDescriptor make_empty_workload(
+    const ttnn::MeshCoordinateRangeSet& tensor_coords, const CoreCoord& core) {
+    tt::tt_metal::WorkloadDescriptor workload;
+    for (const auto& range : tensor_coords.ranges()) {
+        tt::tt_metal::ProgramDescriptor desc;
+        tt::tt_metal::KernelDescriptor kernel;
+        kernel.kernel_source = kEmptySource;
+        kernel.source_type = tt::tt_metal::KernelDescriptor::SourceType::SOURCE_CODE;
+        kernel.core_ranges = CoreRangeSet(CoreRange(core));
+        kernel.config = tt::tt_metal::ReaderConfigDescriptor{};
+        desc.kernels.push_back(std::move(kernel));
+        workload.programs.push_back({range, std::move(desc)});
+    }
+    return workload;
+}
+
+struct EmptyNoAllocFactory {
+    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+        const Attrs& /*attrs*/,
+        const Args& /*args*/,
+        Tensor& /*output*/,
+        const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+        return make_empty_workload(tensor_coords, kCore);
+    }
+};
+
 struct EmptyParkedSemaphoreFactory {
     static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
         const Attrs& /*attrs*/,
         const Args& args,
         Tensor& /*output*/,
         const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-        tt::tt_metal::WorkloadDescriptor workload;
+        auto workload = make_empty_workload(tensor_coords, kCore);
         workload.semaphores.push_back(
             ttnn::global_semaphore::create_global_semaphore(args.input.device(), CoreRangeSet(CoreRange(kCore)), 0));
-        for (const auto& range : tensor_coords.ranges()) {
-            tt::tt_metal::ProgramDescriptor desc;
-            tt::tt_metal::KernelDescriptor kernel;
-            kernel.kernel_source = kEmptySource;
-            kernel.source_type = tt::tt_metal::KernelDescriptor::SourceType::SOURCE_CODE;
-            kernel.core_ranges = CoreRangeSet(CoreRange(kCore));
-            kernel.config = tt::tt_metal::ReaderConfigDescriptor{};
-            desc.kernels.push_back(std::move(kernel));
-            workload.programs.push_back({range, std::move(desc)});
-        }
+        return workload;
+    }
+};
+
+struct EmptyParkedSemaphoreOnOtherCoreFactory {
+    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+        const Attrs& /*attrs*/,
+        const Args& args,
+        Tensor& /*output*/,
+        const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+        auto workload = make_empty_workload(tensor_coords, kOtherCore);
+        workload.semaphores.push_back(ttnn::global_semaphore::create_global_semaphore(
+            args.input.device(), CoreRangeSet(CoreRange(kOtherCore)), 0));
         return workload;
     }
 };
@@ -97,9 +139,12 @@ struct GatedParkedSemaphoreFactory {
         tt::tt_metal::WorkloadDescriptor workload;
         workload.semaphores.push_back(
             ttnn::global_semaphore::create_global_semaphore(args.input.device(), CoreRangeSet(CoreRange(kCore)), 0));
+        const auto owned_addr = workload.semaphores.front().address();
+        if (t_owned_semaphore_address != nullptr) {
+            *t_owned_semaphore_address = owned_addr;
+        }
         const std::vector<uint32_t> runtime_args = {
-            static_cast<uint32_t>(attrs.global_semaphores[0].address()),
-            static_cast<uint32_t>(workload.semaphores.front().address())};
+            static_cast<uint32_t>(attrs.global_semaphores[0].address()), static_cast<uint32_t>(owned_addr)};
         for (const auto& range : tensor_coords.ranges()) {
             tt::tt_metal::ProgramDescriptor desc;
             tt::tt_metal::KernelDescriptor kernel;
@@ -136,8 +181,71 @@ struct TestOp {
     }
 };
 
+// Reuses the input tensor as its output so cache hits perform zero device allocations and can run asymmetrically on
+// one rank without diverging lockstep mesh allocators.
+template <typename Factory>
+struct ZeroAllocTestOp {
+    using operation_attributes_t = Attrs;
+    using tensor_args_t = Args;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
+    using tensor_return_value_t = Tensor;
+    using program_factory_t = std::variant<Factory>;
+
+    static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&) {}
+    static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t& tensor_args) {
+        return tensor_args.input.tensor_spec();
+    }
+    static tensor_return_value_t create_output_tensors(
+        const operation_attributes_t& /*attrs*/, const tensor_args_t& tensor_args) {
+        return tensor_args.input;
+    }
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&) {
+        return ttsl::hash::hash_objects_with_default_seed(0);
+    }
+};
+
+struct ScopedSubDeviceManager {
+    tt::tt_metal::distributed::MeshDevice* device = nullptr;
+    tt::tt_metal::SubDeviceManagerId id;
+
+    ScopedSubDeviceManager(
+        tt::tt_metal::distributed::MeshDevice* mesh_device,
+        ttsl::Span<const tt::tt_metal::SubDevice> sub_devices,
+        tt::tt_metal::DeviceAddr local_l1_size) :
+        device(mesh_device), id(mesh_device->create_sub_device_manager(sub_devices, local_l1_size)) {
+        device->load_sub_device_manager(id);
+    }
+
+    ~ScopedSubDeviceManager() {
+        if (device != nullptr) {
+            device->reset_sub_device_stall_group();
+            device->clear_loaded_sub_device_manager();
+            device->remove_sub_device_manager(id);
+        }
+    }
+
+    ScopedSubDeviceManager(const ScopedSubDeviceManager&) = delete;
+    ScopedSubDeviceManager& operator=(const ScopedSubDeviceManager&) = delete;
+};
+
 class MultiHostHeldWorkloadReclaimTest : public tt::tt_metal::MeshDevice2x4Fixture {
 protected:
+    tt::tt_metal::DeviceAddr owned_semaphore_address_ = 0;
+
+    void SetUp() override {
+        tt::tt_metal::MeshDevice2x4Fixture::SetUp();
+        if (IsSkipped()) {
+            return;
+        }
+        owned_semaphore_address_ = 0;
+        t_owned_semaphore_address = &owned_semaphore_address_;
+    }
+
+    void TearDown() override {
+        t_owned_semaphore_address = nullptr;
+        tt::tt_metal::MeshDevice2x4Fixture::TearDown();
+    }
+
     Args input() const {
         const tt::tt_metal::TensorSpec spec(
             ttnn::Shape({1, 1, 1, 32}),
@@ -161,6 +269,22 @@ protected:
                 static_cast<uint32_t>(gate.address()),
                 one);
         }
+    }
+
+    std::vector<uint32_t> read_local_words(tt::tt_metal::DeviceAddr address) {
+        std::vector<uint32_t> out;
+        for (const auto chip_id : mesh_device_->get_device_ids()) {
+            std::vector<uint32_t> word;
+            tt::tt_metal::detail::ReadFromDeviceL1(
+                tt::tt_metal::internal::get_device(*mesh_device_, chip_id),
+                kCore,
+                static_cast<uint32_t>(address),
+                sizeof(uint32_t),
+                word);
+            TT_FATAL(!word.empty(), "Expected one uint32_t word from ReadFromDeviceL1 for chip {}", chip_id);
+            out.push_back(word[0]);
+        }
+        return out;
     }
 
     size_t num_pending() const {
@@ -198,6 +322,119 @@ TEST_F(MultiHostHeldWorkloadReclaimTest, GatedWorkloadStaysHeldAcrossHostsUntilG
     tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
     EXPECT_EQ(num_pending(), 0u);
     EXPECT_LT(l1_allocated(), held_l1);
+}
+
+// A gated uncached workload on SD0 must stay alive across periodic multi-host watermark all_reduce(MIN) passes, while
+// completed uncached workloads on SD1 are reclaimed without being head-of-line blocked by SD0.
+TEST_F(MultiHostHeldWorkloadReclaimTest, GatedWorkloadSurvivesPeriodicWatermarkReclaimWhileOtherSubDeviceReclaims) {
+    if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
+        GTEST_SKIP() << "Sub-device managers need fast dispatch";
+    }
+    mesh_device_->disable_and_clear_program_cache();
+    const std::array sub_devices = {
+        tt::tt_metal::SubDevice(std::array{CoreRangeSet(CoreRange(kCore))}),
+        tt::tt_metal::SubDevice(std::array{CoreRangeSet(CoreRange(kOtherCore))})};
+    ScopedSubDeviceManager manager(mesh_device_.get(), sub_devices, kSubDeviceLocalL1Size);
+
+    const GlobalSemaphore gate =
+        ttnn::global_semaphore::create_global_semaphore(mesh_device_.get(), CoreRangeSet(CoreRange(kCore)), 0);
+    const Args args = input();
+    owned_semaphore_address_ = 0;
+
+    (void)ttnn::device_operation::launch<TestOp<GatedParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
+    const auto owned_addr = owned_semaphore_address_;
+    const size_t gated_l1 = l1_allocated();
+    EXPECT_EQ(num_pending(), 1u);
+
+    // Run more than k_cross_host_reclaim_interval uncached ops on SD1 while SD0 remains gated.
+    const std::array sd1{tt::tt_metal::SubDeviceId{1}};
+    mesh_device_->set_sub_device_stall_group(sd1);
+    for (std::size_t i = 0; i < kSustainedLoopIterations; ++i) {
+        (void)ttnn::device_operation::launch<TestOp<EmptyParkedSemaphoreOnOtherCoreFactory>>(Attrs{}, args);
+    }
+
+    EXPECT_LT(num_pending(), 1u + kSustainedLoopIterations)
+        << "Completed SD1 workloads should be reclaimed across hosts without head-of-line blocking on gated SD0";
+
+    tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue(), sd1);
+    EXPECT_EQ(num_pending(), 1u) << "Gated SD0 workload must survive periodic watermark reclaim and SD1 Finish()";
+    EXPECT_GE(l1_allocated(), gated_l1);
+
+    open_local_gates(gate);
+    mesh_device_->reset_sub_device_stall_group();
+    tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
+    EXPECT_EQ(num_pending(), 0u);
+    EXPECT_LT(l1_allocated(), gated_l1);
+    EXPECT_EQ(read_local_words(owned_addr), std::vector<uint32_t>(mesh_device_->get_device_ids().size(), 1u));
+}
+
+// Even if ranks hold different local held-workload state, quiesce_devices() and sub-device manager transitions must
+// still enter the cross-host drain barrier on every active rank without deadlocking.
+TEST_F(MultiHostHeldWorkloadReclaimTest, DivergentHeldStateDoesNotDeadlockQuiesceOrSubDeviceSwitch) {
+    struct DummySharedVars {};
+    const auto hold_dummy_on_rank0 = [&] {
+        const auto& world = tt::tt_metal::distributed::multihost::DistributedContext::get_current_world();
+        if (*world->rank() == 0) {
+            tt::tt_metal::distributed::MeshWorkload empty_workload;
+            tt::tt_metal::program_cache::detail::CachedProgramFactory owner(
+                tt::tt_metal::program_cache::detail::CachedMeshWorkload<DummySharedVars>(
+                    tt::tt_metal::distributed::MeshWorkload{}, DummySharedVars{}),
+                /*program_factory_index=*/0);
+            tt::tt_metal::internal::hold_until_complete(
+                *mesh_device_, mesh_device_->mesh_command_queue(), empty_workload, std::move(owner));
+            EXPECT_EQ(num_pending(), 1u);
+        } else {
+            EXPECT_EQ(num_pending(), 0u);
+        }
+    };
+
+    hold_dummy_on_rank0();
+    mesh_device_->quiesce_devices();
+    EXPECT_EQ(num_pending(), 0u);
+
+    if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
+        return;
+    }
+
+    const std::array sub_devices = {
+        tt::tt_metal::SubDevice(std::array{CoreRangeSet(CoreRange(kCore))}),
+        tt::tt_metal::SubDevice(std::array{CoreRangeSet(CoreRange(kOtherCore))})};
+    const auto manager_id = mesh_device_->create_sub_device_manager(sub_devices, kSubDeviceLocalL1Size);
+
+    hold_dummy_on_rank0();
+    mesh_device_->load_sub_device_manager(manager_id);
+    EXPECT_EQ(num_pending(), 0u);
+
+    hold_dummy_on_rank0();
+    mesh_device_->clear_loaded_sub_device_manager();
+    EXPECT_EQ(num_pending(), 0u);
+
+    mesh_device_->remove_sub_device_manager(manager_id);
+}
+
+// With the program cache enabled, cached dispatches must not enter cross-host reclamation collectives.
+TEST_F(MultiHostHeldWorkloadReclaimTest, CachedHotPathDoesNotRunCrossHostCollective) {
+    mesh_device_->enable_program_cache();
+    mesh_device_->clear_program_cache();
+    const Args args = input();
+
+    // Populate the program cache collectively on both ranks.
+    (void)ttnn::device_operation::launch<ZeroAllocTestOp<EmptyNoAllocFactory>>(Attrs{}, args);
+    tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
+    EXPECT_EQ(num_pending(), 0u);
+    EXPECT_EQ(mesh_device_->get_program_cache().num_entries(), 1u);
+
+    // Dispatch more than k_cross_host_reclaim_interval cached hits on rank 0 only; deadlocks if the cached hot path
+    // runs an all_reduce collective.
+    const auto& world = tt::tt_metal::distributed::multihost::DistributedContext::get_current_world();
+    if (*world->rank() == 0) {
+        for (std::size_t i = 0; i < kSustainedLoopIterations; ++i) {
+            (void)ttnn::device_operation::launch<ZeroAllocTestOp<EmptyNoAllocFactory>>(Attrs{}, args);
+        }
+    }
+
+    tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
+    EXPECT_EQ(num_pending(), 0u);
 }
 
 }  // namespace

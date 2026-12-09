@@ -4,7 +4,7 @@
 
 #include <internal/mesh_device.hpp>
 
-#include <cstdint>
+#include <string>
 #include <utility>
 
 #include <tt_stl/assert.hpp>
@@ -20,7 +20,13 @@ namespace {
 
 distributed::MeshCommandQueueBase& queue_base(
     const distributed::MeshDevice& mesh_device, const distributed::MeshCommandQueue& mesh_cq) {
-    TT_FATAL(mesh_cq.device() == &mesh_device, "MeshCommandQueue belongs to a different MeshDevice");
+    const auto* cq_device = mesh_cq.device();
+    TT_FATAL(
+        cq_device == &mesh_device,
+        "MeshCommandQueue {} belongs to MeshDevice {}, expected MeshDevice {}.",
+        mesh_cq.id(),
+        cq_device != nullptr ? std::to_string(cq_device->id()) : "null",
+        mesh_device.id());
     return mesh_device.impl().mesh_command_queue_base(static_cast<uint8_t>(mesh_cq.id()));
 }
 
@@ -38,7 +44,6 @@ void hold_until_complete(
     distributed::MeshDevice& mesh_device,
     distributed::MeshCommandQueue& mesh_cq,
     distributed::MeshWorkload& workload,
-    std::uint64_t dispatch_seq,
     program_cache::detail::CachedProgramFactory&& owner) {
     // Read before `owner`, which owns `workload`, is moved. A remote-only mesh has no sub-device manager, and a
     // workload with no programs runs on no sub-device.
@@ -49,11 +54,11 @@ void hold_until_complete(
             sub_device_id = *sub_device_ids.begin();
         }
     }
-    queue_base(mesh_device, mesh_cq).hold_until_complete(sub_device_id, dispatch_seq, std::move(owner));
+    queue_base(mesh_device, mesh_cq).hold_until_complete(sub_device_id, std::move(owner));
 }
 
-std::uint64_t on_workload_dispatched(distributed::MeshDevice& mesh_device, distributed::MeshCommandQueue& mesh_cq) {
-    return queue_base(mesh_device, mesh_cq).on_workload_dispatched();
+void release_completed_workloads(distributed::MeshDevice& mesh_device, distributed::MeshCommandQueue& mesh_cq) {
+    queue_base(mesh_device, mesh_cq).release_completed_workloads();
 }
 
 std::size_t num_held_workloads(
