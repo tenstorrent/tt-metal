@@ -33,7 +33,7 @@ using namespace ckernel::math;
  * @tparam ENABLE_2X_FORMAT: When true, replays the non-DI MXFP4_2x sequence (8 MVMULs per tile instead of 16).
  * @param fidelity: Phase schedule from init, see @ref math_fidelity_schedule.
  * @param reuse_a: True when SrcA is held across the reuse dimension (ct_dim >= rt_dim), so the closing MVMUL releases SrcA; otherwise it releases SrcB.
- * @param replay_start_idx: First replay-buffer slot to issue; from @ref _llk_math_matmul_replay_window_ (0 for 32x32 and 2x).
+ * @param replay_start_idx: First replay-buffer slot to issue; from @ref _llk_math_matmul_execution_geometry_ (0 for 32x32 and 2x).
  * @param replay_len: Number of MVMULs to issue from the replay buffer before the closing MVMUL.
  * @note Call @ref _llk_math_matmul_init_no_mop_ with matching template args first this replays the buffer and addrmod slots it programmed.
  */
@@ -79,8 +79,8 @@ inline void _llk_math_matmul_run_no_mop_(
  * @param src_b_format: Effective SrcB register format (input 0).
  * @param ct_dim: Number of tiles in the column dimension for a matrix multiply
  * @param rt_dim: Number of tiles in the row dimension for a matrix multiply
- * @param src_b_shape: Input 0/SrcB tile shape; defaults to 32x32. Pass the same shapes to init and block.
- * @param src_a_shape: Input 1/SrcA tile shape; defaults to 32x32. Must be a pair @ref validate_matmul_tensor_shapes_ accepts.
+ * @param src_b_shape: Input 0/SrcB tile shape; Pass the same shapes to init and block.
+ * @param src_a_shape: Input 1/SrcA tile shape; Must be a pair @ref validate_matmul_tensor_shapes_ accepts.
  * @note On the unpack thread, pair with @ref _llk_unpack_matmul_init_ (T0); on the pack thread, with @ref _llk_pack_init_ (T2).
  * @note @ref _llk_math_matmul_block_no_mop_ runs the configured matmul with matching template args and source formats.
  * @note Pass the source register formats: init lowers the fidelity to the highest one they can use and skips phases they cannot use.
@@ -96,8 +96,8 @@ inline void _llk_math_matmul_init_no_mop_(
     const DataFormat src_b_format,
     std::uint8_t ct_dim,
     std::uint8_t rt_dim,
-    const TensorShape src_b_shape = DEFAULT_TENSOR_SHAPE,
-    const TensorShape src_a_shape = DEFAULT_TENSOR_SHAPE)
+    const TensorShape src_b_shape,
+    const TensorShape src_a_shape)
 {
     if constexpr (ENABLE_2X_FORMAT)
     {
@@ -134,8 +134,8 @@ inline void _llk_math_matmul_init_no_mop_(
  * @param src_b_format: Effective SrcB register format (input 0).
  * @param ct_dim: Number of tiles in the column dimension for a matrix multiply
  * @param rt_dim: Number of tiles in the row dimension for a matrix multiply
- * @param src_b_shape: Input 0/SrcB tile shape; defaults to 32x32. Pass the same shapes to init and block.
- * @param src_a_shape: Input 1/SrcA tile shape; defaults to 32x32. Must be a pair @ref validate_matmul_tensor_shapes_ accepts.
+ * @param src_b_shape: Input 0/SrcB tile shape; Pass the same shapes to init and block.
+ * @param src_a_shape: Input 1/SrcA tile shape; Must be a pair @ref validate_matmul_tensor_shapes_ accepts.
  * @note Call @ref _llk_math_matmul_init_no_mop_ with matching template args and source formats before this function.
  */
 template <ckernel::MathFidelity MATH_FIDELITY_TYPE, bool ENABLE_2X_FORMAT = false>
@@ -144,14 +144,22 @@ inline void _llk_math_matmul_block_no_mop_(
     const DataFormat src_b_format,
     std::uint8_t ct_dim,
     std::uint8_t rt_dim,
-    const TensorShape src_b_shape = DEFAULT_TENSOR_SHAPE,
-    const TensorShape src_a_shape = DEFAULT_TENSOR_SHAPE)
+    const TensorShape src_b_shape,
+    const TensorShape src_a_shape)
 {
     // 2x keeps its fixed full-tile image; other formats replay only the MVMULs this shape needs.
-    const _llk_math_matmul_replay_window_t window = _llk_math_matmul_replay_window_(src_b_shape, src_a_shape);
-    constexpr std::uint32_t replay_buf_len        = _llk_math_matmul_replay_buf_len_<ENABLE_2X_FORMAT>();
-    const std::uint32_t replay_start_idx          = ENABLE_2X_FORMAT ? 0 : window.start_idx;
-    const std::uint32_t replay_len                = ENABLE_2X_FORMAT ? replay_buf_len : window.len;
+    // Only the replay window is read; the rest of the inlined geometry compiles away.
+    const _llk_math_matmul_execution_geometry_t geometry = _llk_math_matmul_execution_geometry_(ct_dim, rt_dim, src_b_shape, src_a_shape);
+    constexpr std::uint32_t replay_buf_len               = _llk_math_matmul_replay_buf_len_<ENABLE_2X_FORMAT>();
+    std::uint32_t replay_start_idx                       = 0;
+    std::uint32_t replay_len                             = replay_buf_len;
+    if constexpr (!ENABLE_2X_FORMAT)
+    {
+        // Only the replay window is read; the rest of the inlined geometry compiles away.
+        const _llk_math_matmul_execution_geometry_t geometry = _llk_math_matmul_execution_geometry_(ct_dim, rt_dim, src_b_shape, src_a_shape);
+        replay_start_idx                                     = geometry.replay_start_idx;
+        replay_len                                           = geometry.replay_len;
+    }
     // Dest rows per output tile, recorded by init (_set_tile_shape_idx_gpr_).
     const std::uint32_t dst_rows_per_tile = 1U << ckernel::trisc::dest_tile_shape_idx;
     const auto fidelity = math_fidelity_schedule<MATH_FIDELITY_TYPE>(src_a_format, src_b_format);

@@ -69,12 +69,13 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     UNPACK_TRANS_FACES,
 )
-from helpers.tile_shape import TileShape, construct_tile_shape
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test, result_tensor
 from quasar.test_matmul_quasar import (
     IndependentMatmulStimuliConfig,
+    matmul_golden_tile_layout,
     matmul_stimuli_spec,
+    matmul_tile_shapes,
 )
 
 # The sweeps below use full 32x32 tiles; test_matmul_custom_no_mop_quasar_tiny covers the tiny shapes.
@@ -387,12 +388,12 @@ TINY_NO_MOP_SHAPE_CASES = [
     ((16, 16), (16, 16)),
     ((32, 16), (16, 32)),
 ]
-# (rt, ct, kt): one tile, and rt > ct >= 2, the only case that steps Dest between output tiles.
-TINY_NO_MOP_BLOCK_DIMS = [(1, 1, 1), (4, 2, 2)]
+# (rt, ct, kt): one tile; reuse_a (ct >= rt) stepping Dest along ct over 2 rows; !reuse_a stepping along rt.
+TINY_NO_MOP_BLOCK_DIMS = [(1, 1, 1), (2, 4, 2), (4, 2, 2)]
 
 
 def _run_matmul_custom_no_mop_tiny(
-    formats, dest_acc, input_tile_dimensions, block_dims
+    formats, dest_acc, math_fidelity, input_tile_dimensions, block_dims
 ):
     """Tiny-tile no-MOP matmul; stimuli, golden and layout follow test_matmul_quasar.test_matmul."""
     rt_dim, ct_dim, kt_dim = block_dims
@@ -454,7 +455,7 @@ def _run_matmul_custom_no_mop_tiny(
         src_A,
         src_B,
         formats.output_format,
-        MathFidelity.LoFi,
+        math_fidelity,
         input_A_dimensions=input_A_dimensions,
         input_B_dimensions=input_B_dimensions,
         tilize=False,
@@ -464,42 +465,18 @@ def _run_matmul_custom_no_mop_tiny(
         dest_acc=dest_acc,
     )
     golden_dimensions = (input_A_dimensions[0], input_B_dimensions[1])
-    if output_tile_dimensions[0] < 16 and output_tile_dimensions[1] == 16:
-        # A single sub-16-row face per tile: tiles are stored row-major, one after another.
-        tile_rows, tile_cols = output_tile_dimensions
-        golden_tensor = (
-            golden_tensor.reshape(
-                golden_dimensions[0] // tile_rows,
-                tile_rows,
-                golden_dimensions[1] // tile_cols,
-                tile_cols,
-            )
-            .permute(0, 2, 1, 3)
-            .flatten()
-            .to(format_dict[formats.output_format])
-        )
-    else:
-        golden_tensor = tilize_block(
-            golden_tensor,
-            dimensions=golden_dimensions,
-            stimuli_format=formats.output_format,
-            tile_dimensions=output_tile_dimensions,
-        ).flatten()
-
-    input_A_shape = construct_tile_shape(input_A_tile_dimensions)
-    input_B_shape = construct_tile_shape(input_B_tile_dimensions)
-    output_shape = TileShape(
-        face_r_dim=input_A_shape.face_r_dim,
-        face_c_dim=input_B_shape.face_c_dim,
-        num_faces_r_dim=input_A_shape.num_faces_r_dim,
-        num_faces_c_dim=input_B_shape.num_faces_c_dim,
+    golden_tensor = matmul_golden_tile_layout(
+        golden_tensor, golden_dimensions, output_tile_dimensions, formats.output_format
+    )
+    input_A_shape, input_B_shape, output_shape = matmul_tile_shapes(
+        input_A_tile_dimensions, input_B_tile_dimensions
     )
 
     configuration = TestConfig(
         test_name="sources/quasar/matmul_custom_no_mop_quasar_test.cpp",
         formats=formats,
         templates=[
-            MATH_FIDELITY(MathFidelity.LoFi),
+            MATH_FIDELITY(math_fidelity),
             ENABLE_2X_FORMAT(False),
             DEST_SYNC(DEST_SYNC_MODE),
             UNPACK_TRANS_FACES(Transpose.No),
@@ -556,11 +533,14 @@ def _run_matmul_custom_no_mop_tiny(
 @parametrize(
     formats=input_output_formats([DataFormat.Float16_b]),
     dest_acc=[DestAccumulation.No],
+    math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi4],
     input_tile_dimensions=runtime(TINY_NO_MOP_SHAPE_CASES),
     block_dims=runtime(TINY_NO_MOP_BLOCK_DIMS),
 )
 def test_matmul_custom_no_mop_quasar_tiny(
-    formats, dest_acc, input_tile_dimensions, block_dims
+    formats, dest_acc, math_fidelity, input_tile_dimensions, block_dims
 ):
     """Tiny tiles: the no-MOP replay window and Dest stride follow the operand shapes."""
-    _run_matmul_custom_no_mop_tiny(formats, dest_acc, input_tile_dimensions, block_dims)
+    _run_matmul_custom_no_mop_tiny(
+        formats, dest_acc, math_fidelity, input_tile_dimensions, block_dims
+    )
