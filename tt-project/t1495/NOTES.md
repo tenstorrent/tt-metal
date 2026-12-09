@@ -508,3 +508,29 @@ reboot -> launch both again (a new detach name each time).
 - Chains alive at 02:06 EST: W go1495wn (go1495.sh pid 3486421, FIND_S=172800, so it looks until about
   01:55 EST 12-11), N go1495ng (pid 3557948, waits for W). wake1495.sh wakes on a marker or a dead chain,
   not on a gate that keeps refusing.
+
+## Run 6409 (17:05-17:20 EST 12-09): blx04 rebooted at 17:02 EST, chains launched again; arm W renders
+
+- Arm W has rendered on yyz2-d26u08 since 08:33 EST 12-09 (job bean1495wr3, pid 2982760 there; 24 threads on cores
+  40-63, nice 19, idle I/O, folder /home/smarton/fasth3-d26u08/cpu1495; machine change #8478). The 300 GB gate passed
+  after task 1594 removed its lane cache at 08:31 EST (378 GB free). The render is detached on the box and was not
+  touched by blx04's reboot: `ttp detach --check --host yyz2-d26u08 .../detach/bean1495wr3` read "running" at 17:07 EST.
+- Forwards of pass 1 (896x512, fp32, the authors' ComfyUI code): 4669, 4642, 4503, 4894, 4815, 5060 s; 6 of 8 saved
+  by 16:40 EST; process memory 75.8 GB, peak 140.1 GB. Estimate (watch.log RATE line, not a promise): forward 8 ends
+  about 19:30 EST, the P1-FRAMES marker (frames 0-24 of pass 1) follows; the clip about 13:00 EST 12-10
+  (conservative 18:00 EST 12-10; pass 2 forwards are estimated at 3.85 times a pass-1 forward and were never run).
+- Both chains died with the reboot (W/EXIT and N/EXIT 143; go1495wn and go1495ng "lost"). Launched again from run
+  6409: `go1495wo` (arm W, FIND_S=172800; its first line: "box yyz2-d26u08, job bean1495wr3, this launch: watch")
+  and `go1495nh` (arm N, FIND_S=259200 WAITW_S=172800). rc files in tt-project/state/runs/6409/.
+- Arm N at 17:07 EST: yyz2-c31u02 busy in Quad's row; yyz2-c21u08 free on the first of two reads; yyz2-d30u08 is
+  refused as "arm W holds it" because W's staged folder of 12-08 is still there (machine change #8178; its `arm`
+  file says W, so stage1495.sh would refuse N too). Quad's row for yyz2-d30u08 reads busy anyway. If that box is the
+  only free one later: remove W's folder there (undo of #8178), append `cleaned.yyz2-d30u08=<time>` to W/go.state.
+- Quad was sent the window as a reply to its note 5ad3b21eb548f8b5 (our note 659f5cc954720db3): start, expected
+  end, cores 40-63, nice 19, no chip access, pause at the next saved forward on request.
+- Update item (1) (seven uncommitted bean scripts): `tp-commit --check` lists none; they were committed in run 6064.
+- 0 clips so far. Next step by marker, unchanged: wait probe `bash tt-project/t1495/bean/wake1495.sh`;
+  W/P1-FRAMES -> interim look at frames 0-24 and `ROWS head-dip authors-cpu interim` (add `W/P1-FRAMES` to
+  `handled`); W/CLIP -> measures, 8x difference video, the outcome by Addendum 18, clean-up, end notes to Quad;
+  EXIT 143 or a chain gone after a reboot -> launch both again with the lines of this section under new names.
+- Budget: about $13 of $85 left after this run; the interim look and the clip's rows need more than that for two arms.
