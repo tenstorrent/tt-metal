@@ -1,6 +1,20 @@
-# Task 1656 notes (state of 2026-12-09 13:17 EST, end of run 6342). Read this first.
+# Task 1656 notes (state of 2026-12-09 13:45 EST, run 6357). Read this first.
 
-## STATE 13:17 EST (this section wins over the older ones below)
+## STATE 13:45 EST, run 6357 (this section wins over every older one below)
+- FIRST note sent 13:38 EST (fac numbers + c1 seconds). Obligation progress o569 recorded 13:40 EST.
+- fac (both layers) against base, seeds 44/42/43, post/QUAL-fl1656c-fac-vs-fl1656c-base.txt, eye read in
+  tt-project/t1656/EYE-cheap.txt (written before the numbers): MISS. fur f8 gaps +0.11 +0.19 +0.06 (rule 0.11 a seed),
+  fur f24 gaps +0.10 +0.10 +0.13 (rule 0.03), chest softer at f24 on all seeds, bg 1.093/0.827/1.046 ok.
+  This is task 1634's softening again, on a second box and on the balanced-pins base.
+- Chain c1656b (run dir 6342: c1656b.log / c1656b.rc; `chain1656.sh c2 pic c3 pic`, INPLACE) started 13:35:51 EST:
+  fetches the wide/ff1 mp4s (slow tunnel), then post c2 (post/SEC-c2.txt), then rows of wide and ff1 in place on the
+  lane (chain/yyz2-d30u08/rows-<arm>.log), then the c3 qkv job and its rows.
+- /home/smarton/fasth3/data/t1656/rows1656/NOVID exists: rows1656.sh leaves the videos (part c) on the lane. Remove
+  it and run the pair's rows again to fetch them (six-seed verdict, proposal pairs).
+- Per pair when its table exists: chest sheets by eye FIRST (append to EYE-cheap.txt), then
+  `python3 tt-project/t1656/scatter1656.py --allow tt-project/t1656/ALLOW-rule.json <QUAL table>`, rule 4.
+
+## STATE 13:17 EST (older)
 Done on the device (yyz2-d30u08, tree 6cee4bafa804, first + last hedgehog ex4, 1344x768, 243 frames, seeds 44 42 43):
 - c1 job k1656c11-172001 12:20:00-12:26:43 EST rc 0: base + fac. Seconds in post/SEC-c1.txt (call, 1-min load):
   base 14.958 / 14.732 / 14.822 s (load 36-44), fac 14.551 / 14.292 / 14.316 s (load 17-18); mean 14.837 -> 14.386 =
