@@ -9,6 +9,8 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <string>
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -29,6 +31,20 @@ struct ReduceScatterDescriptorArtifacts {
     size_t writer_kernel_index = 0;
     // Set by the line builder; the ring builder leaves it unset.
     size_t reduce_kernel_index = no_kernel;
+};
+
+// Ring kernels of a caller that streams the partial sums through L1 ring buffers on the receiving workers instead
+// of the DRAM intermediate (moe_routed_combine_reduce_scatter). The ring builder then uses these kernels, gives every
+// worker an L1 receive buffer of 2 * rx_slots chunks (circular buffer rx_cb_index), and connects each reader to both
+// directions' muxes (for the credits it returns), so each mux serves 3 clients per worker of its direction. Unset,
+// the builder is unchanged.
+struct RingReduceScatterL1Stream {
+    std::string reader_kernel;
+    std::string writer_kernel;
+    std::string compute_kernel;
+    uint32_t rx_cb_index = 0;
+    uint32_t rx_slots = 0;
+    uint32_t skew = 1;
 };
 
 struct ReduceScatterMinimalAsyncParams {

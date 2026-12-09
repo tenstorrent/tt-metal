@@ -577,7 +577,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
     std::optional<uint32_t> num_workers_per_direction_opt,
     std::optional<uint32_t> num_buffers_per_channel,
     const CoreCoord core_grid_offset,
-    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
+    const std::optional<ttnn::experimental::prim::RingReduceScatterL1Stream>& l1_stream = std::nullopt) {
     auto* mesh_device = input_tensor.device();
     [[maybe_unused]] bool is_first_chip = ring_index == 0;
     [[maybe_unused]] bool is_last_chip = ring_index == ring_size - 1;
@@ -812,6 +813,41 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         writer_defines["USE_WORKER_MUX"] = "1";
     }
 
+    if (l1_stream.has_value()) {
+        TT_FATAL(
+            num_mux_cores_per_direction_per_link > 0 && normalized_dim != 0 && !use_contiguous_interm &&
+                ring_size >= 4,
+            "reduce_scatter L1 stream: needs a mux (more than 1 worker a link), dims 1-3, the tiled staging layout and "
+            "a ring of at least 4 (got {} workers, dim {}, ring {})",
+            num_workers_per_direction,
+            normalized_dim,
+            ring_size);
+        TT_FATAL(
+            l1_stream->rx_slots >= (l1_stream->skew + 1) * (ring_size / 2),
+            "reduce_scatter L1 stream: {} slots a stream cannot keep a skew of {} moving on a ring of {} (needs {})",
+            l1_stream->rx_slots,
+            l1_stream->skew,
+            ring_size,
+            (l1_stream->skew + 1) * (ring_size / 2));
+        // Receive buffers: rx_slots chunks per stream, 2 streams (by the sender's direction).
+        desc.cbs.push_back(tt::tt_metal::CBDescriptor{
+            .total_size = 2 * l1_stream->rx_slots * tile_granularity * l1_scratch_cb_page_size_bytes,
+            .core_ranges = sender_worker_core_range_set,
+            .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(l1_stream->rx_cb_index),
+                .data_format = df,
+                .page_size = tile_granularity * l1_scratch_cb_page_size_bytes,
+            }}},
+        });
+    }
+    const auto add_l1_stream_args = [&](std::unordered_map<std::string, uint32_t>& named) {
+        if (l1_stream.has_value()) {
+            named["rx_cb_id"] = l1_stream->rx_cb_index;
+            named["rx_slots"] = l1_stream->rx_slots;
+            named["rs_skew"] = l1_stream->skew;
+        }
+    };
+
     // KERNEL CREATION
     if (fuse_op) {
         fused_op_signaler->init_reduce_scatter(desc, mesh_device, sender_worker_core_range_set);
@@ -829,7 +865,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
     // L1 there, and the program's L1 validation keeps it below L1 buffers such as carried semaphores (#56769).
     tt::tt_fabric::FabricMuxV2Config mux_config(
         *mesh_device,
-        static_cast<uint8_t>(num_workers_per_direction),
+        // L1-streamed partials: each reader also takes a client channel on both directions' muxes (credits).
+        static_cast<uint8_t>(num_workers_per_direction * (l1_stream.has_value() ? 3 : 1)),
         static_cast<uint8_t>(num_buffers_full_size_channels),
         buffer_size_bytes_full_size_channel,
         /*base_l1_address=*/0);
@@ -866,6 +903,7 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         reader_named_compile_args["contiguous_interm"] = use_contiguous_interm ? 1 : 0;
         reader_named_compile_args["chunks_per_channel"] = staging.chunks_per_channel;
     }
+    add_l1_stream_args(reader_named_compile_args);
 
     // Positional args: TensorAccessorArgs
     std::vector<uint32_t> reader_compile_args;
@@ -883,8 +921,15 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
             use_contiguous_interm ? *penult_intermediate_tensor : output_tensor;
         tt::tt_metal::TensorAccessorArgs(penult_intermediate_accessor_source.buffer()).append_to(reader_compile_args);
     }
+    if (l1_stream.has_value()) {
+        // The L1-stream reader returns credits in both directions.
+        reader_compile_args.insert(reader_compile_args.end(), unicast_forward_args.begin(), unicast_forward_args.end());
+        reader_compile_args.insert(
+            reader_compile_args.end(), unicast_backward_args.begin(), unicast_backward_args.end());
+    }
 
-    std::string reader_kernel_path = normalized_dim == 0
+    std::string reader_kernel_path = l1_stream.has_value() ? l1_stream->reader_kernel
+                                     : normalized_dim == 0
                                          ? "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/"
                                            "device/kernels/dim_zero_ring_reduce_scatter_minimal_async_reader.cpp"
                                          : "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/"
@@ -930,6 +975,7 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         writer_named_compile_args["chunks_per_channel"] = staging.chunks_per_channel;
         writer_named_compile_args["interm_tiles_per_packet"] = staging.interm_tiles_per_packet;
     }
+    add_l1_stream_args(writer_named_compile_args);
 
     // Positional args: routing info, TensorAccessorArgs. The V2 fabric mux client needs no worker-side
     // compile-time args (the device-side FabricMuxV2Sender is built entirely from runtime args).
@@ -954,7 +1000,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         tt::tt_metal::TensorAccessorArgs(penult_intermediate_accessor_source.buffer()).append_to(writer_compile_args);
     }
 
-    std::string writer_kernel_path = normalized_dim == 0
+    std::string writer_kernel_path = l1_stream.has_value() ? l1_stream->writer_kernel
+                                     : normalized_dim == 0
                                          ? "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/"
                                            "device/kernels/dim_zero_ring_reduce_scatter_minimal_async_writer.cpp"
                                          : "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/"
@@ -973,7 +1020,7 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
     }
 
     // Compute kernel
-    const auto compute_named_compile_args = operations::experimental::ccl::detail::get_ring_compute_named_compile_args(
+    auto compute_named_compile_args = operations::experimental::ccl::detail::get_ring_compute_named_compile_args(
         input_cb_index,
         intermediate_cb_index,
         intermediate_2_cb_index,
@@ -985,8 +1032,10 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         slice_C,
         normalized_dim,
         fuse_op);
+    add_l1_stream_args(compute_named_compile_args);
 
-    std::string compute_kernel_path = normalized_dim == 0
+    std::string compute_kernel_path = l1_stream.has_value() ? l1_stream->compute_kernel
+                                      : normalized_dim == 0
                                           ? "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/"
                                             "device/kernels/dim_zero_ring_reduction.cpp"
                                           : "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/"
@@ -1103,6 +1152,33 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
                 }
                 if (fuse_op) {
                     fused_op_signaler->push_reduce_scatter_fused_op_rt_args(reader_rt_args);
+                }
+                if (l1_stream.has_value()) {
+                    // This core and its opposite (the twins of its senders), then a client channel on the backward
+                    // and on the forward mux of this link: channel W + dir * W + worker (the writers have 0 .. W - 1).
+                    reader_rt_args.insert(
+                        reader_rt_args.end(),
+                        {static_cast<uint32_t>(virtual_core.x),
+                         static_cast<uint32_t>(virtual_core.y),
+                         static_cast<uint32_t>(opposite_core_coord.x),
+                         static_cast<uint32_t>(opposite_core_coord.y)});
+                    for (uint32_t mux_dir = 0; mux_dir < num_directions_per_link; mux_dir++) {
+                        const auto mux_logical_core =
+                            all_cores[(link * num_cores_per_link) +
+                                      (mux_dir * (num_mux_cores_per_direction_per_link + num_workers_per_direction))];
+                        const auto flow_control_sem_id =
+                            ttnn::experimental::ccl::add_semaphore_descriptor(desc, CoreRangeSet(CoreRange(core)));
+                        const auto teardown_sem_id =
+                            ttnn::experimental::ccl::add_semaphore_descriptor(desc, CoreRangeSet(CoreRange(core)));
+                        mux_config.append_client_connection_rt_args(
+                            mesh_device->worker_core_from_logical_core(mux_logical_core),
+                            static_cast<uint8_t>(num_workers_per_direction * (1 + dir) + worker),
+                            tt::tt_fabric::FabricMuxV2Config::ClientSemaphores{
+                                .flow_control_sem_id = flow_control_sem_id,
+                                .teardown_sem_id = teardown_sem_id,
+                            },
+                            reader_rt_args);
+                    }
                 }
 
                 desc.kernels[reader_kernel_index].runtime_args.emplace_back(core, reader_rt_args);
@@ -1891,7 +1967,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
     std::optional<uint32_t> num_workers_per_direction_opt,
     std::optional<uint32_t> num_buffers_per_channel,
     CoreCoord core_grid_offset,
-    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
+    const std::optional<RingReduceScatterL1Stream>& l1_stream) {
     return ::ttnn::build_ring_reduce_scatter_minimal_async_program_descriptor(
         desc,
         input_tensor,
@@ -1915,7 +1992,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         num_workers_per_direction_opt,
         num_buffers_per_channel,
         core_grid_offset,
-        compute_kernel_config);
+        compute_kernel_config,
+        l1_stream);
 }
 
 void apply_ring_reduce_scatter_semaphore_args(
@@ -2011,8 +2089,7 @@ std::optional<Tensor> ring_penult_intermediate(const std::vector<Tensor>& tensor
     return tensor_return_value.size() > 2 ? std::optional<Tensor>(tensor_return_value.at(2)) : std::nullopt;
 }
 
-using DescriptorBuilder = decltype(&build_ring_reduce_scatter_minimal_async_program_descriptor);
-
+template <typename DescriptorBuilder>
 tt::tt_metal::WorkloadDescriptor build_workload_descriptor(
     DescriptorBuilder build_program_descriptor,
     const ReduceScatterDescriptorArtifacts& expected_kernels,
@@ -2078,7 +2155,10 @@ tt::tt_metal::WorkloadDescriptor RingReduceScatterProgramFactory::create_workloa
     std::vector<Tensor>& tensor_return_value,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
     return build_workload_descriptor(
-        build_ring_reduce_scatter_minimal_async_program_descriptor,
+        [](auto&&... args) {
+            return ttnn::experimental::prim::build_ring_reduce_scatter_minimal_async_program_descriptor(
+                std::forward<decltype(args)>(args)...);
+        },
         kRingReduceScatterKernels,
         operation_attributes,
         tensor_args,

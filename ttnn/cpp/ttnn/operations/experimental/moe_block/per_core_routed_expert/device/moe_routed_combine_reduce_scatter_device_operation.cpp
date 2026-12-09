@@ -27,6 +27,18 @@ constexpr ttnn::experimental::prim::ReduceScatterDescriptorArtifacts kReduceScat
     .reader_kernel_index = 0, .writer_kernel_index = 1};
 constexpr uint32_t RS_DIM = 2;
 
+// The reduce-scatter's partial sums go through L1 ring buffers on the receiving workers (kernels/rs_l1_*.cpp)
+// instead of a DRAM intermediate: RS_L1_SLOTS chunks per stream, ring steps skewed by RS_L1_SKEW rounds.
+constexpr uint32_t RS_L1_SLOTS = 12;
+constexpr uint32_t RS_L1_SKEW = 1;
+constexpr uint32_t RS_L1_RX_CB = tt::CBIndex::c_5;
+constexpr const char* kKernelDir = "ttnn/cpp/ttnn/operations/experimental/moe_block/per_core_routed_expert/device/kernels/";
+
+// The L1 stream needs the reduce-scatter's muxes (more than one worker a link) and a ring of 4 or more.
+bool use_l1_stream(const MoeRoutedCombineReduceScatterParams& op) {
+    return *op.reduce_scatter.num_workers_per_link > 1 && op.reduce_scatter.ring_size >= 4;
+}
+
 uint32_t combine_rows(const Tensor& combine_row_index) {
     return combine_row_index.logical_shape().volume() / combine_row_index.logical_shape()[-1];
 }
@@ -89,7 +101,16 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         rs.num_workers_per_link,
         rs.num_buffers_per_channel,
         CoreCoord(0, rows),
-        rs.compute_kernel_config);
+        rs.compute_kernel_config,
+        use_l1_stream(op) ? std::optional<ttnn::experimental::prim::RingReduceScatterL1Stream>(
+                                ttnn::experimental::prim::RingReduceScatterL1Stream{
+                                    .reader_kernel = std::string(kKernelDir) + "rs_l1_reader.cpp",
+                                    .writer_kernel = std::string(kKernelDir) + "rs_l1_writer.cpp",
+                                    .compute_kernel = std::string(kKernelDir) + "rs_l1_reduction.cpp",
+                                    .rx_cb_index = RS_L1_RX_CB,
+                                    .rx_slots = RS_L1_SLOTS,
+                                    .skew = RS_L1_SKEW})
+                          : std::nullopt);
     TT_FATAL(
         kernels.reader_kernel_index == kReduceScatterKernels.reader_kernel_index &&
             kernels.writer_kernel_index == kReduceScatterKernels.writer_kernel_index,
@@ -100,7 +121,10 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     // The reduce-scatter's reader waits per ring step (step i of batch b: signal b * (ring / 2 + 1) + i), and the
     // combine writes each batch in the ring's step order, signalling the slices of each step as they land: the
     // reduce-scatter starts a batch once the combine has its first slice, not the whole batch.
-    rs_desc.kernels[kReduceScatterKernels.reader_kernel_index].defines.emplace_back("RS_FUSED_STEP_SIGNALS", "1");
+    // (The L1-stream reader always waits per step.)
+    if (!use_l1_stream(op)) {
+        rs_desc.kernels[kReduceScatterKernels.reader_kernel_index].defines.emplace_back("RS_FUSED_STEP_SIGNALS", "1");
+    }
     const auto combine_desc = routed_combine_descriptor(
         op.combine,
         t,
