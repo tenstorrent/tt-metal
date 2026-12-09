@@ -64,6 +64,7 @@ ADMITTED_B = (
 )  # the validated MTP V2 ring batches (D-330 1): 2 rows per user in the 32-row tile, B > 16 refused
 PARK_POS = 0  # position of an idle lane's dummy round (any value in [0, context - 2])
 RING_CHIPS = (0, 1, 2, 3)
+DRAFT_ZERO_ENV = "QWEN4_DRAFT_ZERO"  # A12 (D-551): 1 = zero the draft chain's pages of a lane at admission (ttnn/draft_zero.py); default 0 = nothing changes
 DEFAULT_ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
 LANE_BOUND_ENV = "QWEN4_PREFIX_CACHE_LANE_BOUND_IDX"  # 1: the prefix cache runs on the per-lane index SLAB (no QWEN4_PAGED_IDX): a hit is valid only on the donor's lane with the slab untouched since its commit.  Set by window scripts only, never in a serving env
 A12_ENV = "QWEN4_A12_DRAFT_ZERO"  # 1: device-side zero of the draft chain's new pages at admission (needs ``model.zero_draft_pages``); default 0 = nothing changes
@@ -190,6 +191,8 @@ def _spec():
 
 
 class Qwen4MTPForCausalLM:
+    _dz = None  # A12: ``draft_zero.DraftZero`` iff QWEN4_DRAFT_ZERO=1 (class default: flag off never sets or reads anything else)
+
     # ---- vLLM inspects this protocol before selecting the TT loader; execution is through prefill_forward / decode_forward
     def embed_input_ids(self, input_ids):
         raise NotImplementedError("Use the TT plugin prefill_forward/decode_forward interface")
@@ -467,6 +470,16 @@ class Qwen4MTPForCausalLM:
             else None
         )
         self.mrope, self._ms_cls = bool(mrope), ms_cls
+        # A12: built (and its flag rows created) here, before any trace capture; flag off = this branch never runs
+        if os.environ.get(DRAFT_ZERO_ENV, "0") == "1":
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn import draft_zero
+
+            self._dz = draft_zero.DraftZero(model, io, lanes_per_pair=self.B // 2)
+            self._dz.warm()
+            if (
+                self._a12 is None
+            ):  # one admission hook (the driver's ``on_reserve``): b5's DraftZero behind it; both flags on = A's ``model.zero_draft_pages``
+                self._a12 = self._zero_fresh
         self.vision = vision  # None: a text-only entry (media is a 4xx)
         self._S_lane = np.zeros(
             self.B, dtype=np.int64
@@ -864,6 +877,16 @@ class Qwen4MTPForCausalLM:
                 raise Qwen4RequestError(f"no KV pages for lane {lane}: {e}") from e
             raise
         return pending
+
+    def _zero_fresh(self, b, fresh):
+        """The driver's ``on_reserve(binding, fresh)`` for ``QWEN4_DRAFT_ZERO=1``: ``fresh`` = ``PagedKV.take_fresh`` = the logical pages [lo, hi) newly mapped (None: none; static slab: the lane's whole slot) -> b5's
+        ``DraftZero.zero_lane(lane, page_ids)`` (those pages of the lane's pair + the lane's draft scratch page)."""
+        new = None
+        if self.paged is not None:
+            lo, hi = fresh or (0, 0)
+            pair, user = self.paged.where(b.user)
+            new = [int(p) for p in self.paged.pools[pair].table[user, lo:hi]]
+        return self._dz.zero_lane(b.user, new)
 
     def _new_tag(self):
         tag = f"s{self._seq}"
