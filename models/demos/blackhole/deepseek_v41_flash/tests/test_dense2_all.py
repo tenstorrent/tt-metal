@@ -67,8 +67,11 @@ def test_d2_j2(mesh_device):
         if name in parts:
             try:
                 fn(mesh_device)
-            except AssertionError as e:  # keep going: the next part's numbers are independent
-                err.append(f"{name}: {e}")
+            except Exception as e:  # keep going: the next part's numbers are independent
+                import traceback
+
+                traceback.print_exc()
+                err.append(f"{name}: {e!r}")
     assert not err, err
 
 

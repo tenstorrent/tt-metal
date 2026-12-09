@@ -8,7 +8,8 @@ DSV41_ROUTER_NOCSWAP (reader on NOC 0, writer on NOC 1), DSV41_ROUTER_LAYOUT wid
 combinations. T <= 16: router + shared expert as one program (tt/router_shared.run), T = 24: the router alone (chained split-K; the layout
 arms do not apply there and are skipped).
 
-test_d2_rarms      : per T, every arm's shared-expert partial (rows < T), router weights and ids of every chip compared bit for bit with the
+test_d2_rarms      : per T, FIRST the deployed program run D2A_RERUNS (6) times against its first run (D2DET line: shared partial valid rows / pad
+                     rows, router weights / ids, per chip; SkinnyShared alone too), then every arm's shared-expert partial (rows < T), router weights and ids of every chip compared bit for bit with the
                      deployed arm (plus the deployed arm against itself, full tile), then the traced wall per call, arms alternated D2A_ALT
                      times. D2A lines + FD_OUT/d2_rarms.json.
 test_d2_rarms_prof : eager calls of every arm at D2A_PT (8) under the device profiler (zones RR_ALL etc. per core), D2A_REPS each.
@@ -116,6 +117,65 @@ def _eq(a, b):
     return all(torch.equal(x.contiguous().view(torch.int16), y.contiguous().view(torch.int16)) for x, y in zip(a, b))
 
 
+def _cmp_part(a, b, T):
+    """two runs' shared-expert partials (lists of per-chip [1,1,32,5120] bf16): differing elements in the valid rows (< T) and in the pad rows
+    (>= T, never written by the program), chips with a valid-row difference, max |diff| over the valid rows"""
+    nv = npd = chips = 0
+    mx = 0.0
+    for x, y in zip(a, b):
+        xi, yi = x.contiguous().view(torch.int16), y.contiguous().view(torch.int16)
+        dv = int((xi[..., :T, :] != yi[..., :T, :]).sum())
+        nv += dv
+        npd += int((xi[..., T:, :] != yi[..., T:, :]).sum())
+        if dv:
+            chips += 1
+            mx = max(mx, float((x[..., :T, :].float() - y[..., :T, :].float()).abs().max()))
+    return dict(valid_rows_diff_elems=nv, valid_rows_diff_chips=chips, valid_rows_max_abs=mx, pad_rows_diff_elems=npd)
+
+
+def _determinism(md, gate, sk, h, T, reruns):
+    """the deployed program run ``reruns`` times (fresh output buffers, as in production), every run against the first: shared-expert partial
+    (valid rows / pad rows separately), router weights, router ids, per chip. T <= 16 also SkinnyShared alone (not merged with the router),
+    to tell the merged program from the shared expert itself. -> dict (D2DET line)."""
+    _set("prod")
+    out = dict(T=T, reruns=reruns)
+    progs = [("merged" if T <= 16 else "router_alone", lambda: _call(gate, sk, h, T))]
+    if T <= 16:
+        progs.append(("shared_alone", lambda: (sk(h, T), None, None)))
+    for name, fn in progs:
+        first, rs = None, []
+        for _ in range(reruns):
+            outs = fn()
+            ttnn.synchronize_device(md)
+            cur = [None if t is None else _chips(t) for t in outs]
+            for t in outs:
+                if t is not None:
+                    ttnn.deallocate(t)
+            if first is None:
+                first = cur
+                continue
+            r = {}
+            if cur[0] is not None:
+                r.update(_cmp_part(first[0], cur[0], T))
+            if cur[1] is not None:
+                r["weights_identical"] = _eq(first[1], cur[1])
+                r["ids_identical"] = _eq(first[2], cur[2])
+            rs.append(r)
+        agg = dict(runs_compared=len(rs))
+        if rs and "valid_rows_diff_elems" in rs[0]:
+            agg["valid_rows_repeatable"] = all(r["valid_rows_diff_elems"] == 0 for r in rs)
+            agg["valid_rows_diff_elems_max"] = max(r["valid_rows_diff_elems"] for r in rs)
+            agg["valid_rows_diff_chips_max"] = max(r["valid_rows_diff_chips"] for r in rs)
+            agg["valid_rows_max_abs"] = max(r["valid_rows_max_abs"] for r in rs)
+            agg["pad_rows_repeatable"] = all(r["pad_rows_diff_elems"] == 0 for r in rs)
+            agg["pad_rows_diff_elems_max"] = max(r["pad_rows_diff_elems"] for r in rs)
+        if rs and "weights_identical" in rs[0]:
+            agg["router_weights_repeatable"] = all(r["weights_identical"] for r in rs)
+            agg["router_ids_repeatable"] = all(r["ids_identical"] for r in rs)
+        out[name] = agg
+    return out
+
+
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384, "trace_region_size": 200_000_000}], indirect=True)
 @pytest.mark.timeout(3000)
@@ -125,9 +185,22 @@ def test_d2_rarms(mesh_device):
     os.makedirs(OUT, exist_ok=True)
     arms = _arms()
     alt = int(os.environ.get("D2A_ALT", "3"))
-    res, ok = {}, True
+    res, ok, det_ok = {}, True, True
+    reruns = int(os.environ.get("D2A_RERUNS", "6"))
     for T in [int(t) for t in os.environ.get("D2A_T", "4,6,8,12,16,24").split(",") if t]:
         sk, gate, h = _setup(md, T)
+        # FIRST: is the deployed program itself repeatable run to run? (j1: the merged shared partial, compared over the whole tile, differed
+        # at T = 6 / 8 / 12 between two runs; the pad rows are never written)
+        try:
+            det = _determinism(md, gate, sk, h, T, reruns)
+        except Exception as e:  # report and go on with the arms
+            det = dict(T=T, error=repr(e))
+            det_ok = False
+        print("D2DET " + json.dumps(det), flush=True)
+        for k in ("merged", "router_alone", "shared_alone"):
+            d = det.get(k, {})
+            det_ok &= d.get("valid_rows_repeatable", True) and d.get("router_weights_repeatable", True)
+            det_ok &= d.get("router_ids_repeatable", True)
         live = [a for a in arms if _applies(a, T)]
         ref = full0 = None
         bits = {}
@@ -158,7 +231,7 @@ def test_d2_rarms(mesh_device):
                 walls[a].append(_wall(md, loop))
         _set("prod")
         base = statistics.median(walls["prod"])
-        r = dict(T=T, merged=T <= 16, prod_us=round(base, 2), bits=bits, arms={})
+        r = dict(T=T, merged=T <= 16, prod_us=round(base, 2), determinism=det, bits=bits, arms={})
         for a in live:
             m = statistics.median(walls[a])
             r["arms"][a] = dict(us=round(m, 2), saving_us=round(base - m, 2), walls=[round(v, 2) for v in walls[a]])
@@ -166,6 +239,7 @@ def test_d2_rarms(mesh_device):
         print("D2A " + json.dumps(r), flush=True)
         ttnn.deallocate(h)
     json.dump(res, open(os.path.join(OUT, "d2_rarms.json"), "w"), indent=1)
+    print("D2DET_SUMMARY deployed_valid_outputs_repeatable=" + str(det_ok), flush=True)
     print("D2A_DONE ok=" + str(ok), flush=True)
     assert ok
 
