@@ -17,6 +17,29 @@ on. They are illustrative of the *effect*, not CI bounds.
 
 ---
 
+## ⭐ T1 — [`matmul_block_k`](matmul_block_k/README.md)
+**Concept:** a block matmul's K loop as one `matmul_block_k` call instead of one `matmul_block` call per K
+step, crossed with the Blackhole **row MOP** (`row_mop=true`: one math MOP per row of output tiles instead of
+one per tile).
+**Situation:** your matmul compute kernel loops `matmul_block` over K for each output subblock.
+**Measured win (Blackhole p300c, 1 core, sharded L1, M=N=8t K=16t, all variants bit-identical):**
+- `matmul_block_k` alone: **1.134×** for a `1×1` subblock at LoFi, where a call's 16 MVMULs are shorter than
+  the math thread's per-call bookkeeping; **1.000×** from 32 MVMULs per call up.
+- Row MOP through `matmul_block_k`: **1.059–1.081× at HiFi2, 1.030–1.041× at HiFi4, 1.006–1.027× at LoFi**
+  (1.134× at `1×1` LoFi). `matmul_block_k<true>` is the fastest variant, or within 0.01% of it, in every case
+  measured.
+- Row MOP through `matmul_block` per K step: each call sets up and restores an address modifier (3.6–4.5 ns),
+  so it **loses at LoFi (0.863–0.980×) and for 1–2-tile subblocks (0.903–0.986×)** and gains only
+  1.008–1.038× at HiFi with 4 or more tiles per call.
+
+**Gist:** replace the K loop with
+`matmul_block_k<row_mop>(in0, in1, in0_idx, in1_idx, dst, transpose, ct, rt, kt, /*k_steps=*/kt, /*in1_k_stride=*/in1_row_tiles)`
+after `matmul_block_init<row_mop>(in0, in1, transpose, ct, rt, kt)`, with `row_mop = true` under
+`#ifdef ARCH_BLACKHOLE` (it does not compile elsewhere). Use `row_mop` only with `matmul_block_k`. Every
+call must pass the init's `ct`/`rt` (a narrower last subblock needs its own init); full 32×32 tiles only;
+re-run the init after any other op between matmul calls. Gains apply where the math thread is the critical
+path.
+
 ## ⭐⭐ T2 — [`noc_placement`](noc_placement/README.md)
 **Concept:** two knobs for interleaved-DRAM NoC contention — core **placement** (column/row/diagonal)
 and **NoC selection** (which NoC a read/write stream uses) — as a switchable placement × NoC × op matrix.
