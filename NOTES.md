@@ -21,3 +21,22 @@ Chain state and fetched clips: /home/smarton/fasth3/data/t1633 (untracked).
    file, launch `ttp detach chain1633 ... chain1633.sh a` (text, base 230 s + balanced 340 s in one locked job).
 2. FIRST note from sec1633.py + fasth3_ab.py table.
 3. If balanced saves 0.1 s or more: stage e (first + last), picture rows, ROWS note, landing.
+
+## State at 06:10 EST 2026-12-09 (run 6208, after the 4th compaction)
+Done since the first notes:
+- job1633.sh adapted to the lane yyz2-d30u08 (folder /mnt/raid/smarton/fasth3-d30u08, build-a29b7b89691c, tree-e6b750851e27;
+  the job script and driver live in $T/t1633/ on the box; `T1633 pins` lines in its tail). bash -n ok.
+- Rule file written before any job: /home/smarton/fasth3/private/flash/RULE-add-1633.txt (read-only, sha256 d85437d9db4b...,
+  .sha256 beside it). Never rewrite it.
+- ff2 pin: the bucketed path already runs the v2.3 rule pick 12x8 M6 K4 N8 sb 2x2 = the pinned blocking of mmrs_config.py:
+  0 s by identity; no code change, no A/B. The stage-a job's `T1633 pins mmrs` line is the device proof.
+- Lane probe 06:12 EST: d30u08 1 waiting (behind task 1631), c21u08 3 waiting -> d30u08.
+Design of the chain (chain1633.sh a e):
+- stage a (text): one locked job = base 230 s (label fl1633a0, no env file) + balanced 340 s (label fl1633a, tasks/t1633-bal.env
+  = MINIMAX_H3_AGMM_MODE=balanced); plan wmos-n243-f6-t-s44,mos-n243-f6-t-s44,-s42,-s43. Then gate1633.py -> $D/GATE-a.txt
+  ("GATE pass" when base - arm >= 0.10 s of mean call_s over the three timed clips), post a.
+- stage e (first + last, plan wex4s-n243-f6-e-s44,ex4s...-s44,-s42,-s43, labels fl1633e0 / fl1633e) only on GATE pass; post e.
+- State: /home/smarton/fasth3/data/t1633 (untracked).
+Next step (exact): finish chain1633.sh/gate1633.py/fetch1633.sh/post1633.sh, stage tree-e6b750851e27 + $T/t1633 + tasks/t1633-bal.env
+on yyz2-d30u08 (change ledger entries), `ttp detach chain1633 --idle-ok "waits on the yyz2-d30u08 lock and jobs" --
+tt-project/t1633/chain1633.sh a e`, then the FIRST: note from $D/post/SEC-a.txt and $D/GATE-a.txt.

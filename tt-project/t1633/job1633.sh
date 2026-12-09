@@ -8,10 +8,10 @@
 # the clips done and the caches stay), `timeout` ends it 25 s later, and only this job's own pid is ever signalled.
 set -uo pipefail
 MODE=${1:?flash or holders}; JOB=${2:-x}; BUDGET=${3:-570}; LABEL=${4:-flashon-c21}; PLAN=${5:-wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44}; MORE=${6:-}
-T=/mnt/raid/smarton/fasth3-c21u08; B=$T/build-f1d42f712847; W=$T/tree-ba296b215de6; O=$T/out
+T=/mnt/raid/smarton/fasth3-d30u08; B=$T/build-a29b7b89691c; W=$T/tree-e6b750851e27; O=$T/out
 START=$(date +%s)
-job_say() { echo "job1593 $(TZ=America/Toronto date '+%H:%M:%S EST'): $*"; }
-[ "$(hostname -s)" = bh-glx-803-c21u08 ] || { echo "job1633: this is $(hostname -s), not yyz2-c21u08"; exit 2; }
+job_say() { echo "job1633 $(TZ=America/Toronto date '+%H:%M:%S EST'): $*"; }
+[ "$(hostname -s)" = bh-glx-803-d30u08 ] || { echo "job1633: this is $(hostname -s), not yyz2-d30u08"; exit 2; }
 holders() {  # read only: a process with a chip open (same account: by open file), or a chip tool by its name
   local d p c
   for d in /proc/[0-9]*; do
@@ -38,11 +38,11 @@ case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; exit 2 ;; esac
 case $LABEL in ''|*[!a-z0-9-]*) echo "label: a-z, 0-9 and -"; exit 2 ;; esac
 case $PLAN in ''|*[!a-z0-9,-]*) echo "plan: tokens of a-z, 0-9 and -, joined by commas"; exit 2 ;; esac
 case $MORE in *..*|/*|*[!A-Za-z0-9_./-]*) echo "more: a file under $T/tasks"; exit 2 ;; esac
-for f in DONE-small DONE-build DONE-venv DONE-check DONE-flash DONE-base in/drive_flash1633.py in/cases.json \
+for f in DONE-small DONE-build DONE-venv DONE-check DONE-flash DONE-base t1633/drive_flash1633.py in/cases.json \
   in/frames/ex4-first.png in/frames/ex4-last.png models/minimax-h3/model_index.json models/flash/fl2va_bf16/config.json; do
   [ -e $T/$f ] || { job_say "missing: $f; nothing opened"; exit 3; }
 done
-grep -q '# READY1205' $T/in/drive_flash1633.py || { job_say "the driver copy is not whole"; exit 3; }
+grep -q '# READY1205' $T/t1633/drive_flash1633.py || { job_say "the driver copy is not whole"; exit 3; }
 EXTRA=()
 if [ -n "$MORE" ]; then
   [ -f $T/tasks/$MORE ] || { job_say "missing: tasks/$MORE"; exit 3; }
@@ -51,7 +51,7 @@ fi
 # another staged tree of the same build (stage1593.sh tree <commit>): a line T1593_TREE=tree-<12 hex> in the tasks/ file.
 # another build on the box (build1593.sh; marker DONE-build-<key>): a line T1593_BUILD=build-<12 hex key>, with a tree
 # of a commit that build serves (stage1593.sh tree <commit> <key>)
-DB=DONE-build
+DB=DONE-build-a29b7b89691c
 for l in "${EXTRA[@]}"; do case $l in
   T1593_TREE=tree-[0-9a-f]*) W=$T/${l#T1593_TREE=} ;;
   T1593_BUILD=build-[0-9a-f]*) B=$T/${l#T1593_BUILD=}; DB=DONE-${l#T1593_BUILD=} ;;
@@ -69,7 +69,7 @@ N=$(ls /dev/tenstorrent 2> /dev/null | grep -c '^[0-9]')
 [ "$N" = 32 ] || { job_say "not started: $N of 32 chips in /dev/tenstorrent; nothing opened"; exit 4; }
 DL=$((START + BUDGET - 30))
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1205_${LABEL//-/_}_${JOB//-/_}.py
-cp $T/in/drive_flash1633.py $DRV || exit 3
+cp $T/t1633/drive_flash1633.py $DRV || exit 3
 cd $O || exit 3
 rm -f $ROOT/stopped $ROOT/done
 left=$((DL - $(date +%s)))
@@ -96,7 +96,7 @@ while kill -0 $PID 2> /dev/null; do wait $PID; rc=$?; done
 rm -f $DRV
 cat $J/flash.log >> $ROOT/run.log
 passed=$(grep -acE '^=+ 1 passed' $J/flash.log)
-grep -aE 'T1205 load|T1205 stopped|T1205 clip|T1205 warm|T1588 ' $J/flash.log | tail -n 12 | cut -c1-240
+grep -aE 'T1205 load|T1205 stopped|T1205 clip|T1205 warm|T1588 |T1633 pins' $J/flash.log | tail -n 24 | cut -c1-420
 tail -n 40 $ROOT/setup.jsonl 2> /dev/null | grep -a "\"$JOB\"" | grep -aE 'leaf built|build stopped' | cut -c1-300
 errs() { grep -anE 'Error|Traceback|FAILED|TT_FATAL|TT_THROW|refus' $J/flash.log | head -n 3 | cut -c1-300; }
 job_say "end $JOB after $(($(date +%s) - START)) s, rc $rc"
