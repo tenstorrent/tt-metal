@@ -46,18 +46,18 @@ inline void _llk_math_eltwise_ternary_sfpu_init_()
  *
  * A kernel that takes @c VectorMode for any other reason is treated as face-walking.
  *
- * @tparam TILE_SHAPE     Dest tile shape used when setting the tile-zero destination base.
- * @tparam Callable       Callable type matching one of the two kernel contracts above.
- * @tparam Args           Any extra arguments forwarded verbatim to @p sfpu_func.
+ * @tparam TILE_SHAPE: Dest tile shape used when setting the tile-zero destination base.
+ * @tparam Callable: Callable type matching one of the two kernel contracts above.
+ * @tparam Args: Any extra arguments forwarded verbatim to @p sfpu_func.
  *
- * @param sfpu_func       Ternary SFPU kernel, per-face or face-walking (e.g. @c calculate_where is face-walking).
- * @param dst_index_in0   DEST tile index for the first input operand (e.g. condition).
- * @param dst_index_in1   DEST tile index for the second input operand (e.g. true_val).
- * @param dst_index_in2   DEST tile index for the third input operand (e.g. false_val).
- * @param dst_index_out   DEST tile index that receives the result.
- * @param vector_mode     Faces to process: R (0-1), C (0,2), RC (all 4, default), or scalar (once).
- *                        Forwarded to the kernel only when it is face-walking.
- * @param args            Extra arguments forwarded to @p sfpu_func after the tile indices (and @c VectorMode).
+ * @param sfpu_func: Ternary SFPU kernel, per-face or face-walking (@c calculate_where is face-walking).
+ * @param dst_index_in0: DEST tile index for the first input operand (e.g. condition).
+ * @param dst_index_in1: DEST tile index for the second input operand (e.g. true_val).
+ * @param dst_index_in2: DEST tile index for the third input operand (e.g. false_val).
+ * @param dst_index_out: DEST tile index that receives the result.
+ * @param vector_mode: Faces to process: R (0-1), C (0,2), RC (all 4, default), or scalar (once).
+ *                     Forwarded to the kernel only when it is face-walking.
+ * @param args: Extra arguments forwarded to @p sfpu_func after the tile indices (and @c VectorMode).
  */
 template <ckernel::trisc::DstTileShape TILE_SHAPE = ckernel::trisc::DstTileShape::Tile32x32, typename Callable, typename... Args>
 inline void _llk_math_eltwise_ternary_sfpu_params_(
