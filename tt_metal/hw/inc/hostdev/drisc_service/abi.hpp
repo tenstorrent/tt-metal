@@ -93,7 +93,7 @@ struct StreamDesc {
     uint8_t scatter_fan;                    // MoE: contiguous scatter factor (0/1=single, 2=pairs, 4=quad)
     uint8_t pipe_flags;                     // 0 = legacy TP/MoE; non-zero = STREAM_PIPE_* flags
     uint8_t stream_opts;                    // STREAM_OPT_* flags (0 = use seat's noc_index)
-    uint8_t pad;
+    uint8_t dma_read_cap;                   // max in-flight DMA reads for this stream (0 = default 4, clamped to 1..4)
 };
 static_assert(sizeof(StreamDesc) == 64);
 inline constexpr uint32_t NOC_COORD_BITS = 6;
