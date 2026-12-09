@@ -1,14 +1,16 @@
-READY f201 (host om-f2-gbh01, TYO2, 32-chip Blackhole galaxy): FastH3 device lane, written 04:37 EST 12-09 by FastH3 task 1597
+READY f201 (host om-f2-gbh01, TYO2, 32-chip Blackhole galaxy): FastH3 device lane, written 04:51 EST 12-09 by FastH3 task 1597
 this is not a FastH3 dev box: it is a serving box FastH3 may use "as long as it's not actively serving" (message id 4386).
   now: out of LTX service. It failed Quad's full tray test (job 447 ended 03:42 EST 12-09) and Quad runs nothing more there
   until the data centre repairs it; free to share under ttp lock f201 (Quad's notes f77e18f509bd220f and 0c6b9d4c9b94fa3c).
-lane folder: /home/smarton/fasth3-f201 (3.9T free on its disk; nothing of ours goes on /)   marker file: /home/smarton/fasth3-f201/READY
+lane folder: /home/smarton/fasth3-f201 (3.8T free on its disk; nothing of ours goes on /)   marker file: /home/smarton/fasth3-f201/READY
 tree: ltx-rt ba296b215de653fbed0076d0a75e3e1915e176db at /home/smarton/fasth3-f201/tree-ba296b215de6 (Python only); build /home/smarton/fasth3-f201/build-f1d42f712847, copied from blx04
   (its ttnn and tt_metal equal that commit's, and every ltx-rt head's before a29b7b89691c); Python at /home/smarton/fasth3-f201/venv
   a Flash 15 s first + last job on this older build sets MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES=0.
 tip: ltx-rt 2b2e9aef9905 at /home/smarton/fasth3-f201/tree-2b2e9aef9905 with its own build /home/smarton/fasth3-f201/build-a29b7b89691c (ltx-rt a29b7b89691c changed
   C++ in ttnn; copied from blx04): on the box, import check passed 04:17 EST 12-09.
-  No device job has run on the tip build here yet: its first job compiles that build's kernels (STOPPED = send it again).
+  Device check of the tip build (judged 04:51 EST 12-09): the proof clip (Flash 10 s first + last, seed 44) ran on it through f201's broker and
+  is BYTES_EQUAL to the blx04 twin on noise, latent, frames and audio in each job: p1t 15.73 s a call, forwards 2.281 s each, load 5.67; q1t 15.72 s a call, forwards 2.286 s each, load 3.15; b1t 15.61 s a call, forwards 2.263 s each, load 6.88.
+  Rows: /home/smarton/fasth3/data/t1597/ROWS-tip.txt. The kernels of that build are compiled in cache/jit.
   A job at the tip names the tasks file tip.env (tree and build), or tipbuild.env (the same with the leaf writer on) for a
   model or shape whose leaves are not built yet.
 weights, checked by sha256 against blx04's lists:
@@ -17,7 +19,7 @@ weights, checked by sha256 against blx04's lists:
   base H3 transformer      /home/smarton/fasth3-f201/models/minimax-h3/transformer (62G): sha256 equal to blx04
   adapters LightX2V 4-step and HyperFlow 8-step   /home/smarton/fasth3-f201/models/lightx2v-h3-turbo (3.9G): sha256 equal to blx04
   learned latent upscaler  /home/smarton/fasth3-f201/models/upscaler (348M): sha256 equal to blx04
-caches: kernels /home/smarton/fasth3-f201/cache/jit (3.5G), traces and weights /home/smarton/fasth3-f201/cache/dit (90G): the leaves of Flash 10 s 1344x768
+caches: kernels /home/smarton/fasth3-f201/cache/jit (6.6G), traces and weights /home/smarton/fasth3-f201/cache/dit (90G): the leaves of Flash 10 s 1344x768
   first + last are built. Another model or shape builds its leaves in its first jobs with the tasks file build.env.
 the box's state, read when this was written: GO nothing runs, nothing queued; idle check: 0
   state 1, out of service (now): a job goes in while nothing runs or waits in the box's broker and no hold is on it.
