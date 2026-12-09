@@ -1110,7 +1110,7 @@ bool single_core_reconfig_quasar(
     const std::uint32_t num_elems = num_tiles * tt::constants::TILE_HW;
 
     const CoreCoord core = {0, 0};
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     const NodeCoord node{static_cast<std::uint32_t>(core.x), static_cast<std::uint32_t>(core.y)};
 
