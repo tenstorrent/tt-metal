@@ -765,10 +765,10 @@ ProgramDescriptor routed_combine_descriptor(
     const uint32_t scratch_bytes = bytes;
 
     // Output tiles per column block: up to 8, fewer if the K tiles' rows do not fit. The weight matrices: per pair
-    // tile (top_k at most) W_hi and W_lo, double-buffered.
+    // tile (top_k at most) one fp32 tile, double-buffered.
     const uint32_t row_chunks = std::min(max_choices, 4u);  // K tiles of rows the reader may run ahead
     const auto footprint = [&](uint64_t block_tiles) -> uint64_t {
-        return (2ull * row_chunks + max_choices) * block_tiles * BF16_TILE + 4ull * top_k * FP32_TILE +
+        return (2ull * row_chunks + max_choices) * block_tiles * BF16_TILE + 2ull * top_k * FP32_TILE +
                2ull * block_tiles * out_tile_bytes + scratch_bytes + 128;
     };
     uint32_t block_tiles = MAX_BLOCK_TILES;
@@ -783,7 +783,7 @@ ProgramDescriptor routed_combine_descriptor(
 
     enum : uint32_t { CB_ROWS, CB_WEIGHTS, CB_META, CB_SCRATCH, CB_Y, CB_OUT = 16 };
     add_cb(desc, grid.cores, CB_ROWS, 2 * row_chunks * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);
-    add_cb(desc, grid.cores, CB_WEIGHTS, 4 * top_k, tt::DataFormat::Float32, FP32_TILE);
+    add_cb(desc, grid.cores, CB_WEIGHTS, 2 * top_k, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_META, 2, tt::DataFormat::UInt32, 64);
     add_cb(desc, grid.cores, CB_SCRATCH, 1, tt::DataFormat::UInt32, scratch_bytes);
     add_cb(desc, grid.cores, CB_Y, max_choices * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);

@@ -4,9 +4,8 @@
 
 // moe_routed_combine, reader (compute_moe_routed_combine.cpp). Per token tile (32 rows of combine_row_index /
 // weights): the tile's routed pairs (row index inside the expert outputs) in token-then-choice order, packed densely
-// 32 per K tile; hands on the number of pair tiles kq, the weight matrices (per pair tile two fp32 tiles W_hi, W_lo:
-// row i = token, column c = the pair's place; the weight split so that the matrix unit's 19-bit source register
-// holds W_hi exactly and W_lo to 10 more bits) and, per output column block and per expert output s (hidden slices:
+// 32 per K tile; hands on the number of pair tiles kq, the weight matrices (per pair tile an fp32 tile: row i =
+// token, column c = the pair's place) and, per output column block and per expert output s (hidden slices:
 // each pair's partial rows get its weight), the kq K tiles' 32 rows each (row-major, zeros after the last pair).
 
 #include <cstdint>
@@ -59,23 +58,6 @@ constexpr uint32_t BLOCK_BYTES = DB * 32 * 2;  // one row's column block (bf16)
 
 }  // namespace
 
-// fp32 bits -> (W_hi, W_lo): W_hi the upper 19 bits (sign, exponent, 10 mantissa bits), W_lo = w - W_hi exactly
-// (0 when it is not a normal fp32)
-FORCE_INLINE void split_weight(uint32_t w, uint32_t& hi, uint32_t& lo) {
-    hi = w & 0xFFFFE000u;
-    lo = 0;
-    const uint32_t m = w & 0x1FFFu, e = (w >> 23) & 0xFFu;
-    if (m == 0 || e == 0 || e == 0xFFu) {
-        hi = (e == 0 || e == 0xFFu) ? w : hi;
-        return;
-    }
-    const uint32_t p = 31 - __builtin_clz(m);  // m's leading bit: value 2^(e - 150 + p)
-    if (e + p <= 23) {
-        return;  // below the normal range
-    }
-    lo = (w & 0x80000000u) | ((e + p - 23) << 23) | ((m << (23 - p)) & 0x7FFFFFu);
-}
-
 void kernel_main() {
     constexpr auto index_args = TensorAccessorArgs<0>();
     constexpr auto weight_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
@@ -93,7 +75,7 @@ void kernel_main() {
     }
     // the weight matrices, double-buffered: zero once; afterwards only the entries of the tile two before are
     // cleared (the halves alternate: every token tile reserves and pops a whole half)
-    constexpr uint32_t W_PAGES = 2 * K;
+    constexpr uint32_t W_PAGES = K;
     cbw.reserve_back(2 * W_PAGES);
     {
         volatile tt_l1_ptr uint32_t* w_all = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbw.get_write_ptr());
@@ -111,7 +93,7 @@ void kernel_main() {
     const uint32_t start = me * BASE + (me < REM ? me : REM);
 
     uint32_t* pair_row = reinterpret_cast<uint32_t*>(base + O_PAIRS);  // [32 K]
-    uint32_t* pair_at_all = pair_row + 32 * K;  // [2][32 K]: per W half, its pairs' words of W_hi
+    uint32_t* pair_at_all = pair_row + 32 * K;                         // [2][32 K]: per W half, its pairs' words
     uint32_t last_pairs[2] = {0, 0};
     for (uint32_t u = start; u < start + count; ++u) {
         const uint32_t t0 = u * 32;
@@ -178,7 +160,6 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* w_tiles = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbw.get_write_ptr());
         for (uint32_t p = 0; p < last_pairs[half_w]; ++p) {
             w_tiles[pair_at[p]] = 0;
-            w_tiles[pair_at[p] + 1024] = 0;
         }
         uint32_t npairs = 0;
         for (uint32_t i = 0; i < tokens; ++i) {
@@ -201,11 +182,8 @@ void kernel_main() {
                 if (index[j] < Y_ROWS) {  // else not routed to an expert here
                     const uint32_t c = npairs % 32;
                     const uint32_t at =
-                        (npairs / 32) * 2048 + ((i >> 4) * 2 + (c >> 4)) * 256 + (i & 15) * 16 + (c & 15);
-                    uint32_t hi, lo;
-                    split_weight(weight(j), hi, lo);
-                    w_tiles[at] = hi;
-                    w_tiles[at + 1024] = lo;
+                        (npairs / 32) * 1024 + ((i >> 4) * 2 + (c >> 4)) * 256 + (i & 15) * 16 + (c & 15);
+                    w_tiles[at] = weight(j);
                     pair_row[npairs] = index[j];
                     pair_at[npairs] = at;
                     ++npairs;

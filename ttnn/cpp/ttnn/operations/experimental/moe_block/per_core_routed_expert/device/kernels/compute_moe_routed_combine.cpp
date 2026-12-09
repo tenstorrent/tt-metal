@@ -3,12 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // moe_routed_combine, compute, on the matrix unit. Per token tile (reader_moe_routed_combine.cpp): the tile's routed
-// rows packed densely into kt K tiles of 32 rows (zero rows after the last), and the weight matrix W [32 tokens, 32 kt]
-// (each routed row's weight at (its token, its row)) as two fp32 tiles per K tile: W = W_hi + W_lo, W_hi the weights
-// cut to the source register's 10 mantissa bits (exact there), W_lo the rest (cut to 10 more bits): ~21-bit weights.
+// rows packed densely into K tiles of 32 rows (zero rows after the last), and per pair tile q the weight matrix
+// W_q [32 tokens, 32] (each routed row's fp32 weight at (its token, its row); 19 bits in the source register).
 // Per output column block the rows are tilized (per expert output s, the kq pair tiles: K tile s kq + q), then
-// out = sum over the K tiles of W_hi(q) @ Y + W_lo(q) @ Y, HiFi4 (full products of the register values), fp32 dest;
-// packed to the output format.
+// out = sum over the K tiles of W_q @ Y, HiFi4, fp32 dest; packed to the output format.
 
 #include <cstdint>
 
@@ -35,7 +33,7 @@ constexpr uint32_t num_units = get_named_compile_time_arg_val("num_units");
 constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
 constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
 constexpr uint32_t Y_PAGES = Q_MAX * DB;
-constexpr uint32_t W_PAGES = 2 * K;  // per pair tile W_hi, W_lo
+constexpr uint32_t W_PAGES = K;  // per pair tile its W
 
 }  // namespace
 
@@ -82,8 +80,7 @@ void kernel_main() {
             for (uint32_t k = 0; k < kt; ++k) {
                 const uint32_t q = k % kq;
                 for (uint32_t i = 0; i < DB; ++i) {
-                    matmul_tiles(cb_weights, cb_y, 2 * q, k * DB + i, i);
-                    matmul_tiles(cb_weights, cb_y, 2 * q + 1, k * DB + i, i);
+                    matmul_tiles(cb_weights, cb_y, q, k * DB + i, i);
                 }
             }
             tile_regs_commit();
