@@ -71,3 +71,23 @@ State log (times EST, 2026-12-09). Run 6336 started 11:18.
   The chain sends at most 6 jobs of 570 s, stops at the first with a done file, fetches out/t1663 (no frames.yuv) and runs cmp1663.py.
 - Next: review the subagents' reports, commit, `ttp detach --idle-ok "waits on the lane job" chain1663 -- bash tt-project/t1663/chain1663.sh`,
   `ttp obligation progress o569`, hand off waiting on the chain's rc file (wake tier standard).
+
+## 12:25 EST: chain1663 runs (detached from run 6336)
+- Staging ended OK 12:17 EST (`STAGE1663 OK`; REF_OK 16 files; adapter sha equal).
+- Files committed in ad7a0e73b854: patch1663.py -> drive1663.py (777 lines), job1663.sh, chain1663.sh, cmp1663.py
+  (self-test on synthetic dumps passes: gate OK, x offset 0, v offset 2016, sign -1, `FIRST: forward 1 output`).
+- chain1663: pid 2763687, log `tt-project/state/runs/6336/chain1663.log`, rc `tt-project/state/runs/6336/chain1663.rc`,
+  per-job logs `/home/smarton/fasth3/data/t1663/chain/j<N>.log`, state `/home/smarton/fasth3/data/t1663/chain/state`.
+  Ends with `CHAIN1663 DONE jobs=<n> cmp_rc=<rc>` or `CHAIN1663 FAILED: <why>`.
+- Forward hook facts (subagent read of the tip): the pipeline calls `transformer(**inputs)` at
+  pipeline_minimax_h3.py:5098; Module.__call__ reaches the instance's `forward`; in one cold clip `traced` is False
+  for all 4 forwards; the step cache is off.
+- Next step on wake: `tail -n 5` of the chain log; read `/home/smarton/fasth3/data/t1663/CMP-1663.txt` (NOISE line
+  first, then the encoder rows, the loss-per-forward table, the FIRST line); compare our arm.json (rows_sha, crc, y_mean)
+  with the twin `/home/smarton/fasth3/data/t1524/lxr-fl/arm.json`; `ttp note "FIRST: ..."`; then step 3 of the spec.
+  If the chain failed: read the last job log's first error line and last 20 lines; a relaunch of the same chain goes on
+  with the next tag (state file).
+- Count for the stop condition: jobs that only build the leaf or stop on time before the clip are not among the two
+  diagnostic device jobs; the first job with a done file is diagnostic job 1.
+- Lane files of mine beyond ledger 8731: bin/box1663.sh, bin/job1663.sh, jobs/1663-*, DONE-ref1663, tmp/box1663.*,
+  tmp/hf-ref1663.log, hf-home, models/minimax-h3/.cache (second ledger line added in this run).
