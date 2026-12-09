@@ -45,9 +45,11 @@ index heads, top-2048, 576-wide KVPE rows, the same 160 queries per chip); ML4 p
 every position, against an overlapped floor of ~8.3 ms per full layer at 1M (``depth_floor_ms``).
 
 Prediction = the central scenario; the band = the optimistic and conservative scenarios. Acceptance tolerance on the
-central value: ``ACCEPTANCE_TOLERANCE``. Every measured number here is from one 130 W host (bh-glx-120-b06u02, TDP
-limit 130 W, the "14 kW" power class); the model does not transfer to the 75 W ("8 kW") class without a curve measured
-there.
+central value: ``ACCEPTANCE_TOLERANCE``. Below ~100K the GLM-5.3 depth over-attributes stage-1 shared-layer growth
+to full layers, so measured ML4 periods there fall below the band (@50k 150.3 and @100k 173.4 ms against optimistic
+edges of 151.8 and 184.6), still within the tolerance. Every measured number here is from one 130 W host
+(bh-glx-120-b06u02, TDP limit 130 W, the "14 kW" power class); the model does not transfer to the 75 W ("8 kW") class
+without a curve measured there.
 
 Operation models (``OpBound``: one op on one chip for one 2560-token chunk, one layer) are theoretical lower bounds
 against aggregate per-chip capability: FPU matmul time, DRAM time and fabric time, assumed to overlap. Work is the
@@ -70,7 +72,11 @@ inbound transfer plus hand-off adds ~2.2 ms to layer 36 against the 0.95 ms mode
 difference.
 
 Not modelled: MTP (none for ML4 prefill); routing imbalance beyond the conservative scenario's routed-expert factor;
-the slower stage-1 tray half at short context (+0.2 ms a layer on both models, within the band).
+the slower stage-1 tray half at short context (+0.2-0.6 ms a layer at @2k: the stage-1 layer kinds against stage 0's in
+the probe tables of ``tests/test_mistral_large_4_perf_model.py``; GLM-5.3 shows it too; within the tolerance); the
+KV-only layer's fixed cost (layer 71 measures 2.5-3.0 ms per chunk against 0.07 ms modelled, its KV branch and index
+key only, with no per-layer launch, ack and sync cost; GLM-5.3's KV-only layer 77 measures 1.3-1.9 ms), under 2% of
+stage 1.
 """
 
 from __future__ import annotations
@@ -100,7 +106,8 @@ BYTES = {"bf16": 2.0, "bfp8": 1088 / 1024, "bfp4": 576 / 1024, "fp8": 1.0, "u32"
 KVPE_ROW_BYTES = capacity.kvpe_row_bytes(mistral_large_4_hf_config(), MlaKvCacheFormat.SCALED_FP8)
 INDEX_K_ROW_BYTES = capacity._row_bytes(MistralLarge4Config.INDEX_HEAD_DIM, "bfloat8_b", tile=True)
 
-# The model's 72 layers (and GLM-5.3's 78) on the runner's two stages: compute_layer_split with the adapters' boundaries.
+# The model's 72 layers (and GLM-5.3's 78) on the runner's two stages: compute_layer_split with the adapters'
+# boundaries.
 SPLIT = ((0, 36), (36, 36))
 GLM53_SPLIT = ((0, 39), (39, 39))  # GLM-5.3 sc1_4x4
 
@@ -424,20 +431,13 @@ def boundary_payload(cfg, boundary: int) -> dict:
 # (perf_gate.power_class() "14kw"), head acadf474256, 2026-12-09, traced, real weights, one slot, the 1,044,480-token
 # request (408 chunks; ML4 with PREFILL_REQUEST_LEN=1044480: its 8192-token golden prompt repeated), PCC GATE PASS 2/2,
 # one run each (tt_metal_tracker-5nmd.3.3); a second ML4 run read every probe's throughput, stage times and TTFT within
-# 2.0% of the first (@2k +2.0%, the others within 1%). Probe chunk index -> throughput tok/s (summarize_ci_run.py: up to 8 retires centred
-# on the probe) and per-stage chunk_time ms (a stage's first to last layer ack, scaled to all its layers; the inbound
-# D2D and queues excluded). Prefix of a probe = chunk index x 2560.
+# 2.0% of the first (@2k +2.0%, the others within 1%). Probe chunk index -> throughput tok/s (summarize_ci_run.py: up to
+# 8 retires centred on the probe) and, for ML4 (whose stage split the tests check), per-stage chunk_time ms (a stage's
+# first to last layer ack, scaled to all its layers; the inbound D2D and queues excluded). Prefix of a probe = chunk
+# index x 2560.
 GLM53_SC1_4X4_130W = {
     "source": "run_multirank_pcc.sh glm53 sc1_4x4, bh-glx-120-b06u02 at 130 W, head acadf474256, 2026-12-09",
     "tok_s": {0: 24_668.5, 19: 23_425.8, 39: 21_213.6, 100: 19_029.2, 203: 15_957.0, 407: 11_783.2},
-    "stage_ms": {  # stage 0 = layers [0, 39), stage 1 = [39, 78)
-        0: (100.6, 102.4),
-        19: (105.4, 109.6),
-        39: (113.2, 119.6),
-        100: (128.5, 132.9),
-        203: (156.9, 160.7),
-        407: (209.1, 196.4),
-    },
 }
 ML4_SC1_4X4_130W = {
     "source": "run_multirank_pcc.sh mistral_large_4 sc1_4x4 PREFILL_REQUEST_LEN=1044480, bh-glx-120-b06u02 at 130 W, "
@@ -486,8 +486,8 @@ class Scenario:
     (real routing against the synthetic weights it was measured with; K3 real-weight layer 1 was 1.21x synthetic,
     ``BLOCK_US`` kimi_k3-8x4-5120 vs -weka-L1). ``depth_factor``: on ML4's per-full-layer depth cost, both curves
     being one run each: 1.13 (conservative) is the CI host spread on the GLM-5.3 full layer (``test_sparse_mla_perf``
-    targets note, up to ~13%), 1 / 1.13 (optimistic) the same spread the other way. Whatever the factor, ML4's depth never goes below its overlapped floor (``depth_floor_ms``).
-    """
+    targets note, up to ~13%), 1 / 1.13 (optimistic) the same spread the other way. Whatever the factor, ML4's depth
+    never goes below its overlapped floor (``depth_floor_ms``)."""
 
     name: str
     saved_per_ideal: float

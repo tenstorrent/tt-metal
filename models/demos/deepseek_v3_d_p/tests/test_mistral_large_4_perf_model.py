@@ -173,14 +173,16 @@ def test_anchors_are_the_in_tree_tables():
 
 # --- the model against measured ML4 probes ---------------------------------------------------------------------------
 # Every measured number: bh-glx-120-b06u02 at TDP limit 130 W (14 kW class), head acadf474256, 2026-12-09, one run
-# (pm.ML4_SC1_4X4_130W). Compared with the central prediction at the same power only; the GLM-5.3 anchor is from the same
-# host and day. Held-out probes are the ones the calibration did not use.
+# (pm.ML4_SC1_4X4_130W). Compared with the central prediction at the same power only; the GLM-5.3 anchor is from the
+# same host and day. Held-out probes are the ones the calibration did not use.
 _HELD_OUT_CHUNKS = (19, 39, 100, 203)
 _PROBE_CHUNKS = tuple(pm.ML4_SC1_4X4_130W["stage_ms"])
 
 # Per-layer means (ms) of ack(i) - ack(i - 1) over each probe's 9-chunk window (5 at the request's edges), by layer
 # kind, from the run's CHUNK_RETIRE layers= field. Acks are polled at ~1.07 ms, so a kind's mean is what is compared.
-# Layer 0 (first ack) and 36 (inbound D2D and queues) are left out of every kind.
+# Layer 0 (first ack) and 36 (inbound D2D and queues) are left out of every kind, and so is the KV-only layer 71: it
+# measures 2.5-3.0 ms against 0.07 ms modelled, a fixed per-layer cost the model does not carry (module docstring,
+# Not modelled), under 2% of stage 1, which the stage test still covers.
 _LAYER_KINDS = {
     "stage 0 full rope": (1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 20, 24, 28, 32),
     "stage 0 full nope, owns KV": (3, 7, 11, 15, 19, 23, 27, 31, 35),
