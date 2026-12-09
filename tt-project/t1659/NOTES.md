@@ -330,3 +330,6 @@ Next steps (a wake):
    `started/FAILED` or `started/DEADLINE` and the job log's last 20 lines and first error line.
 3. Ledger #8772 (yyz2-c31u02) and #8728 (yyz2-c21u08) as before. No per-block compare before the coordinator's
    written go. Nothing on f201. Nothing on yyz2-c31u02 between 19:25 and about 22:00 EST.
+- Wake check after this run: `bash tt-project/t1659/wake6420.sh` (exit 0 when chain bf16c31-1659 or chain hf1659 has
+  ended, or the 19:25 EST guard set the stop file). Once a wake has read the bf16 result (row and `FIRST:` line
+  written), it runs `touch /home/smarton/fasth3/data/t1659/wake6420.bf16-read`, and the check then waits on hf1659 only.
