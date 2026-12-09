@@ -1,5 +1,5 @@
 """Task 1611: SHAPES-72.txt from shapes72.json (tokens1611.py) and the renders on record (RENDERED below, read
-from tasks 1488, 1526, 1560, 1574, 1584 and 1603 at 02:51 EST 12-09, task 1630 at 06:45 EST 12-09). Run: python3 -I table1611.py <out file>"""
+from tasks 1488, 1526, 1560, 1574, 1584 and 1603 at 02:51 EST 12-09, task 1630 at 06:45 EST 12-09, task 1622 at 07:50 EST 12-09). Run: python3 -I table1611.py <out file>"""
 import json
 import sys
 from pathlib import Path
@@ -25,10 +25,10 @@ RENDERED = {
     ("text", 9, "768x1344"): "NO, never rendered (rung only with a 2879-3008-token prompt)",
     ("firstlast", 10, "1344x768"): "YES seeds 44, 42, 43 (task 1488): landed on these",
     ("firstlast", 15, "1344x768"): "YES seeds 44, 42, 43 (task 1488): landed on these",
-    ("firstlast", 10, "1536x672"): "NO, none found on record",
-    ("firstlast", 10, "768x1344"): "NO, none found on record",
-    ("firstlast", 15, "1536x672"): "NO, none found on record",
-    ("firstlast", 15, "768x1344"): "NO, none found on record",
+    ("firstlast", 10, "1536x672"): "seed 44 only (task 1622, lane yyz2-c21u08): one MISS, not a hold (background ratio_own 1.223 against 1.10); same picture by eye",
+    ("firstlast", 10, "768x1344"): "seed 44 only (task 1622, lane yyz2-c21u08): MISS, 7 rows; the background is repainted mid-clip with the rung on, not off",
+    ("firstlast", 15, "1536x672"): "seed 44 only (task 1622, lane yyz2-c21u08): two MISS, not a hold (flicker text, leaves, by thousandths); same picture by eye",
+    ("firstlast", 15, "768x1344"): "seed 44 only (task 1622, lane yyz2-c21u08): three MISS, not a hold; both arms cut to another scene mid-clip",
 }
 used = set()
 
@@ -126,7 +126,12 @@ L += [
     "    (task 1630, seeds 42, 43, 44: ratio_own mean 0.998 against 1.10, three valid seeds, none outside).)",
     "   (text 10 s 768x1344, rung 73728, is no longer here: task 1603 rendered one seed-44 pair on lane yyz2-c21u08, every row inside.)",
     "   text         9 s 1344x768, 1536x672, 768x1344 (rung 73728) only with a prompt of 2879-3008 tokens: no pair.",
-    "   first+last  10 s and 15 s at 1536x672 and 768x1344 (rungs 77824, 113664): no pair found on record.",
+    "   (first+last 10 s and 15 s at 1536x672 and 768x1344, rungs 77824 and 113664, are no longer here: task 1622 rendered one seed-44",
+    "    pair each on lane yyz2-c21u08 (table firstlast-rung-shapes/TABLE.txt). None holds on every written line. 10 s 768x1344 is a",
+    "    visible MISS: with the rung on the background is repainted mid-clip (kept_min 0.634 off, 0.212 on), off keeps it. 10 s 1536x672:",
+    "    one row outside (background ratio_own 1.223 against 1.10), same picture by eye. 15 s 1536x672: flicker text and leaves outside by",
+    "    0.007 and 0.013, same picture by eye; both arms darken about 37 grey levels. 15 s 768x1344: three rows outside, but both arms cut",
+    "    to another scene mid-clip. Seeds 42 and 43 were not rendered at any of the four.)",
     "THREE SEEDS, by task 1603 (rung 109568; table text-rung-shapes/TABLE.txt section 6): 15 s 1536x672 holds; one miss each, none",
     "   a hold: 14 s 1344x768 (kept_min), 14 s 768x1344 (kept_min), 15 s 768x1344 (flicker leaves; beyond 3 times the dense spread when the",
     "   whole on-off difference is counted, within it when only the part past the line is). Decision of 04:02 EST 12-09: the rung stays on for all",
@@ -147,7 +152,8 @@ L += [
     "Renders on record were read from: task 1488 (first + last rungs), tasks 1526 and 1560 (109568 at 15 s 1344x768),",
     "task 1574 (73728 at 10 s 1344x768), task 1584 (/home/smarton/fasth3/private/flash/text-rung-shapes/TABLE.txt),",
     "task 1603 (tt-project/t1603/chain1603.results and chain1603p.results at 02:51 EST), task 1630 (TABLE.txt section 6, part 2:",
-    "the sc1 pairs at 10 s 1536x672, 06:45 EST 12-09).",
+    "the sc1 pairs at 10 s 1536x672, 06:45 EST 12-09), task 1622 (/home/smarton/fasth3/private/flash/firstlast-rung-shapes/TABLE.txt,",
+    "first + last rungs at 1536x672 and 768x1344, 07:50 EST 12-09).",
 ]
 assert used == set(RENDERED), set(RENDERED) ^ used
 out = Path(sys.argv[1])
