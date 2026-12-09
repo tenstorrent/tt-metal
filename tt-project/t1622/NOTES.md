@@ -29,4 +29,20 @@ VBench only through harness/bin/fasth3-score --list (detached). Outputs: /home/s
 Step 4: table (t1584/SHAPES.txt row style), t1611/table1611.py RENDERED map + rebuild SHAPES-72.txt, ROWS note, one note to sulphur,
 `ttp obligation receipt o569`.
 
-Not yet done at 03:30 EST: every file of step 2, the staging on the box, its change-ledger entry, the detached chain, obligation progress.
+## Render chain (started 03:31 EST 12-09, run 6121)
+
+- Files: drive_flash1622.py, lane/job1622.sh, lane/t1622-{on,off}.env, lanehold1622.sh, lane1622.sh (commit e868f4d52811).
+- Staged on yyz2-c21u08 (hashes match): in/drive_flash1622.py, bin/job1622.sh, tasks/t1622-{on,off}.env,
+  in/frames/ex4-{first,last}-z{1536x672,768x1344}.png. Change ledger entry 8521 (undo = rm of those files and of out/flash*-t1622-*, jobs/t1622-*).
+- Detached job `lane1622b` (started from /home/smarton/fasth3/data/t1622/out with --results '*.fetched'):
+  log tt-project/state/runs/6121/lane1622b.log, rc file tt-project/state/runs/6121/lane1622b.rc.
+  retry_when: tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6121/lane1622b.rc
+  Last line `LANE1622 DONE rc=<0 all four fetched | 1 some missing | 2,3,4,6 a job code that would repeat>`.
+  A second start resumes: cells with /home/smarton/fasth3/data/t1622/out/<cell>.fetched are skipped, kept arms are skipped on the box.
+- Per cell the clip files land in /home/smarton/fasth3/data/t1622/out/flash{on,off}-t1622-<cell>/ (json, mp4, rows.npy, frames/*.yuv, audio, noise).
+- First check on each pair when it is back: json `bucket`/`buckets_seen` = 77824 (on) / 82688 (off) at 10 s, 113664 / 120320 at 15 s,
+  and equal noise sha256 in both arms (rule A2, VALID ARM). Job seconds and the 1-minute load are in the chain log (`start` lines) and times.json.
+- If the c21u08 queue is slow: yyz2-d30u08 has DONE-build-a29b7b89691c, DONE-check-a29b7b89691c and tree-b3c81d4fdda5 since about 03:35 EST
+  (lock held by Quad task 15399's landing smoke since 01:13 EST). To use it: job1622.sh needs the other hostname and T, the staging and a
+  ledger entry; LANE1622_BOX / LANE1622_DIR switch the hold and chain scripts. A pair never splits over two boxes.
+- Obligation o569: progress sent 03:33 EST; next is due within 2 h (the chain reports each fetched cell).
