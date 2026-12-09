@@ -50,3 +50,8 @@ So the misses are in the author's branch too (text within 5 points, pulse over 2
 1. Look at one frame of a page (labels, layout). 2. `ttp obligation receipt o639`. 3. Remove
 `/mnt/raid/smarton/fasth3-t1624` on yyz2-c31u02 and close ledger 8527; remove `/home/smarton/fasth3/data/t1624/stage`.
 4. ROWS note; tp-commit; result.json (cells: author-pair, table; no_push; message with the table and the card quotes).
+
+## State at the hand-off (about 04:15 EST 12-09)
+All steps done: one page frame looked at (labels and layout right), the o639 receipt recorded, the host folder
+`/mnt/raid/smarton/fasth3-t1624` removed and ledger entry 8527 closed, the local stage removed, the ROWS note sent,
+result.json of run 6137 written (status done, cells author-pair and table, no_push). Nothing is left to do.
