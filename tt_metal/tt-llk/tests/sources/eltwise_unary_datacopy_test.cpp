@@ -153,6 +153,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
+        // hw_configure first, as in a compute kernel: it sets the Src zero flag from the operand formats, and the
+        // datacopy init must leave the flag the copy needs.
+        _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_eltwise_unary_datacopy_init_wrapper_<
             DataCopyType::A2D,
             is_fp32_dest_acc_en,
@@ -160,7 +163,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             is_int_fpu_en,
             llk_test_pack_mode_v<false, tilize_en>>(tensor_shape, formats.math);
         _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
-        _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         PROFILER_SYNC();
     }
     {
