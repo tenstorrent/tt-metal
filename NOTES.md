@@ -79,3 +79,11 @@ key MINIMAX_H3_AGMM_MODE=accurate), a CPU test that fails on the base, -land bra
 review, `ttp checks --target origin/ltx-rt`, `ttp push --detach`, `landed:` note, fasth3-gap-row, note to
 sulphur. Else: table and pairs in the hand-off, split arms (to_qkv alone / ff1 alone) as a follow-up. Then
 FLASH-BEYOND.txt rows 3 and 5, ledger #8560, `ttp obligation receipt o569`, result.json with `message`.
+
+## 06:43 EST: stage e seconds (post/GATE-e.txt)
+
+First + last 10 s (job e1-112107, both arms in one job): base 15.388 s (forward 2245.0 ms, load1 7.1-8.5),
+balanced 14.911 s (forward 2165.0 ms, load1 5.3-6.1): saved 0.477 s a clip, 80.0 ms a forward. The balanced class
+pins apply at rows9728 too (to_qkv and ff1 class_pin true, fp32 acc off); ff2 fused blocking equal in both arms.
+Device work of this task is over unless split arms are needed; hand-off `waiting` on chain1633.rc and
+qualall1633.rc (state/runs/6208).
