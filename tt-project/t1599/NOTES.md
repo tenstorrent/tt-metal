@@ -276,16 +276,27 @@ VAE 1.43 s, call 17.186 s at host load 44.8).
   result1599.py: the waiting hand-off's eta is no longer the past 10:30 EST (90 minutes after the read).
   No job was sent and the box was not touched.
 
+- 10:46 EST 12-09 (run 6319): sulphur answered the one question: note 76608329c7779f2a (message 17572, 10:42 EST):
+  "f302 is not free yet." Its Flash proof legs run there now, then f301's and f302's updates and two stream proofs on
+  f301 and f302 (its owner's orders). New expected time 16:30 EST 12-09; it sends a note then with free or a new time.
+  The lane stays shut: no job, no ssh, no note to sulphur in this run.
+  The probe had passed on that note because "not free yet" holds the word "free". Fixed in open1599.sh: a sentence
+  with a negation or an expected time ("not ... free", "isn't free", "not yet", "expected free", "free about 10:30") is
+  no release (7 sample sentences read as wanted; the live probe reads not yet). The texts of open1599.sh and
+  result1599.py name the new note and time. Wait set: open.state `17572 <17:00 EST>` (a release note, or 17:00 EST).
+  The 2-hour obligation clock does not run while the task sleeps on a model-free probe (harness obligations.py), so
+  no wake before 17:00 EST is needed.
+
 ## Exact next step (a light wake after the probe passes)
 
-1. `tt-project/harness/bin/ttp said --notes --days 1 -n 8 f302`: read sulphur's notes newer than message 17423.
+1. `tt-project/harness/bin/ttp said --notes --days 1 -n 8 f302`: read sulphur's notes newer than message 17572.
 2. One says f302 is free for FastH3 (not only an expected time): `tt-project/t1599/open1599.sh open <that note's id>`.
    It checks the STOPPATH line, stages the fixed job body and the proven driver to the box, writes READY
    (send1599.sh ready), moves HOLD and READY.held aside, reads the gate once, sends the READY note, files the receipts
    on o634 and o639 and writes the done hand-off to $TTP_RUN_DIR/result.json. Then `tp-commit --check`.
-3. None does: `tt-project/t1599/open1599.sh ask` (it sends nothing before 10:30 EST 12-09 and nothing a second time),
-   then `tt-project/t1599/open1599.sh rewait <message id of the newest note read> 60` (progress on o634 and o639, a
-   new late time, the waiting hand-off). `open` exits 3 (staging; the box busy): `rewait <id> 30`. Exit 5:
-   `rewait <id> 30` and ask for `wake_tier` standard (port the body again from the proven commit, then
-   `stoptest1599.sh`).
+3. None does: `tt-project/t1599/open1599.sh rewait <message id of the newest note read> <minutes>`, the minutes
+   reaching 30 past the newest time sulphur gives (60 if it gives none; 30..480): progress on o634 and o639, a new late
+   time, the waiting hand-off. Never `ask` again (asked 10:33 EST, answered 10:42 EST); sulphur sends its own note at
+   16:30 EST 12-09. `open` exits 3 (staging; the box busy): `rewait <id> 30`. Exit 5: `rewait <id> 30` and ask for
+   `wake_tier` standard (port the body again from the proven commit, then `stoptest1599.sh`).
 4. Send no job and no proof clip: the proof is done and byte-equal (f302 job 704 against blx04 job 366).

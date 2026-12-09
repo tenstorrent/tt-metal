@@ -75,10 +75,11 @@ if mode == "waiting":
         "summary": (
             "cells: allowed done, exception present, note answered, setup done, wrapper done, proof-clip done, ready "
             "held (the text is finished; it is issued by one command once sulphur says f302 is free). "
-            "conclusion: what holds the lane: one thing, sulphur's word that f302 is free. Its note 1c4ee809ab2e3bf6 "
-            "(message 17423 of 08:10 EST 12-09) books f302 for this morning (ErosMax stream "
-            "standby, f301's update, its Flash proof on f302, f302's own update) and expects it free about 10:30 EST "
-            "12-09; a note that only gives an expected time is not a free note, so the lane stays shut. No note of "
+            "conclusion: what holds the lane: one thing, sulphur's word that f302 is free. Its note 76608329c7779f2a "
+            "(message 17572 of 10:42 EST 12-09, the answer to our one question) says f302 is not free yet: its Flash "
+            "proof legs run there now, then f301's and f302's updates and two stream proofs on f301 and f302 (its "
+            "owner's orders); its new expected time is 16:30 EST 12-09, and it will send a note then with free or a new "
+            "time. An expected time is not a free note, so the lane stays shut. No note of "
             "sulphur up to message " + seen + ", read at " + now + ", frees f302. Its tasks at "
             + now + ": " + states + ". "
             "The stop path is settled: task #1639's proof passed on commit ecd815daadbf (the device closed and exit 0 at "
@@ -96,25 +97,25 @@ if mode == "waiting":
             "the box was not touched in this run. "
             + proof + gate + ret
         ),
-        "waiting_for": "sulphur's note that f302 is free (its note 1c4ee809ab2e3bf6 expected about 10:30 EST 12-09; its Flash proof on f302, task 9870, and f302's own update come first)",
+        "waiting_for": "sulphur's note that f302 is free (its note 76608329c7779f2a: not free yet, new expected time 16:30 EST 12-09; its Flash proof on f302, the updates of f301 and f302 and two stream proofs come first)",
         "retry_after_s": 1800,
         "retry_when": T + "/open1599.sh probe",
         "wake_tier": "light",
         "wait_kind": "external",
-        "eta": time.strftime("%Y-%m-%dT%H:%M:00-05:00", time.localtime(max(1796830200, int(time.time()) + 5400))),
-        "eta_basis": "sulphur's note 1c4ee809ab2e3bf6 (08:10 EST 12-09) expected f302 free about 10:30 EST 12-09; once that "
-                     "time is over the likely end is 90 minutes after this read, while its tasks read " + states + " (its "
-                     "Flash proof on f302, task 9870, and f302's own update come first; conservative: 3 hours after this "
-                     "read); the probe also passes at " + late_s,
+        "eta": time.strftime("%Y-%m-%dT%H:%M:00-05:00", time.localtime(max(1796851800, int(time.time()) + 5400))),
+        "eta_basis": "sulphur's note 76608329c7779f2a (10:42 EST 12-09) gives 16:30 EST 12-09 as its new expected time and "
+                     "promises a note then with free or a new time; once that time is over the likely end is 90 minutes "
+                     "after this read (conservative: the morning of 12-10; its first time, 10:30 EST, slipped by 6 hours); "
+                     "its tasks read " + states + "; the probe also passes at " + late_s,
         "next_step": (
             "Read sulphur's notes newer than message " + seen + ": `tt-project/harness/bin/ttp said --notes --days 1 -n 8 "
             "f302`. If one says f302 is free for FastH3 (not only an expected time): `tt-project/t1599/open1599.sh open "
             "<that note's id>` (it stages the fixed job body and the proven driver, issues READY, files the receipts and "
-            "writes the done hand-off). If none does: `tt-project/t1599/open1599.sh ask` (one reply to sulphur's note "
-            "1c4ee809ab2e3bf6, only at or after 10:30 EST 12-09 and never twice), then `tt-project/t1599/open1599.sh "
-            "rewait <message id of the newest note read> 60` (progress on o634 and o639 and the waiting hand-off). Open "
-            "exits 3 (staging; the box busy): rewait 30. Open exits 5: job1598.sh changed after the port; rewait 30 and "
-            "set wake_tier standard. Send no job, and no other note to sulphur."
+            "writes the done hand-off). If none does: `tt-project/t1599/open1599.sh rewait <message id of the newest "
+            "note read> <minutes>`, the minutes reaching 30 past the newest time sulphur gives (60 if it gives none; "
+            "progress on o634 and o639 and the waiting hand-off). Open exits 3 (staging; the box busy): rewait 30. Open "
+            "exits 5: job1598.sh changed after the port; rewait 30 and set wake_tier standard. Send no job and no note "
+            "to sulphur: the one question is asked and answered, and it sends its own note at 16:30 EST 12-09."
         ),
     })
 else:

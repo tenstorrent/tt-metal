@@ -61,7 +61,9 @@ try:
     items = d if isinstance(d, list) else d.get("items", d.get("results", []))
     pat = re.compile(r"\bfree[sd]?\b|go ahead|\bopen\b|\bclear\b|released|\bresume|may (submit|send|use)", re.I)
     box = re.compile(r"f302|both boxes|all boxes|f3 boxes|tyo2 boxes", re.I)
-    hit = lambda t: any(pat.search(s) and box.search(s) for s in re.split(r"(?<=[.!?])\s+", t))  # one sentence has both
+    # "f302 is not free yet" and "expected free about 10:30" are no release (message 17572 woke a run for nothing)
+    neg = re.compile(r"\b(?:not|never|no)\b[^.!?;]{0,30}\bfree|n.t\b[^.!?;]{0,30}\bfree|not yet|expect\w*\s+(?:\w+\s+){0,3}free|\bfree\b[^.!?;]{0,12}\b(?:about|around|by)\s+\d", re.I)
+    hit = lambda t: any(pat.search(s) and box.search(s) and not neg.search(s) for s in re.split(r"(?<=[.!?])\s+", t))  # one sentence has both
     print(sum(1 for it in items if it.get("sender") == "sulphur" and str(it.get("id", "")).isdigit()
               and int(it["id"]) > int(sys.argv[1]) and hit(it.get("text") or "")))
 except Exception:
@@ -82,7 +84,7 @@ rewait)
   LATE=$(( $(date +%s) + M * 60 ))
   echo "$S $LATE" > $D/open.state.new && mv $D/open.state.new $D/open.state
   ST=$(states)
-  EV="f302 lane (task 1599): set up and proven (proof clip bytes equal to blx04 job 366), its job body carries task 1598's proven stop path (stub test 7 of 7, 08:41 EST 12-09), kept shut by its HOLD file until sulphur's note that f302 is free (its note 1c4ee809ab2e3bf6 expects about 10:30 EST 12-09); sulphur's tasks at $(now): $ST"
+  EV="f302 lane (task 1599): set up and proven (proof clip bytes equal to blx04 job 366), its job body carries task 1598's proven stop path (stub test 7 of 7, 08:41 EST 12-09), kept shut by its HOLD file until sulphur's note that f302 is free (its note 76608329c7779f2a of 10:42 EST 12-09: not free yet, new expected time 16:30 EST 12-09, a note of its own then); sulphur's tasks at $(now): $ST"
   $TTP obligation progress o634 "$EV" | tail -n 1 | cut -c1-160
   $TTP obligation progress o639 "$EV; no Flash job has gone to f302 since the proof clip" | tail -n 1 | cut -c1-160
   python3 -I $P/t1599/result1599.py waiting "$R" "$ST" "$LATE" "$S"
