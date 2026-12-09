@@ -7,6 +7,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/bcast.h"
+#include "api/compute/eltwise_unary/fill.h"
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/kernel_lib/tilize_helpers.hpp"
 
@@ -100,11 +101,9 @@ void kernel_main() {
                     uint32_t chip_id = read_tile_value(cb_dispatch_table_id, 0, expert_id);
                     bool is_local = (chip_id != 0xFFFFFFFF);
 
-                    // On the last expert, if none were local, we must process it to
-                    // initialize the accumulator. Writer guarantees the weight is zero
-                    // for this case, so multiply produces zeros.
+                    // No local expert: the last one writes zeros.
                     bool is_last = (expert_idx == num_experts - 1);
-                    must_zero_init = is_last && first_active;
+                    must_zero_init = is_last && first_active && !is_local;
                     skip_expert = !is_local && !must_zero_init;
                 } else {
                     // Read weight value — if zero, skip (but always process at least one
@@ -128,8 +127,15 @@ void kernel_main() {
 
                 tile_regs_acquire();
 
-                for (uint32_t j = 0; j < emb_dim_cb_tiles; j++) {
-                    mul_tiles_bcast<BroadcastType::SCALAR>(cb_combine_input_id, cb_weights_id, j, 0, j);
+                if (must_zero_init) {
+                    fill_tile_init();
+                    for (uint32_t j = 0; j < emb_dim_cb_tiles; j++) {
+                        fill_tile(j, 0.0f);
+                    }
+                } else {
+                    for (uint32_t j = 0; j < emb_dim_cb_tiles; j++) {
+                        mul_tiles_bcast<BroadcastType::SCALAR>(cb_combine_input_id, cb_weights_id, j, 0, j);
+                    }
                 }
 
                 tile_regs_commit();

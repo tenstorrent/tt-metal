@@ -96,15 +96,12 @@ void kernel_main() {
     }
     const auto output_addrg = TensorAccessor(output_accessor_args, output_addr);
 
-    uint32_t dispatch_table_write_addr = 0;
-
     if constexpr (use_dispatch_table_skip) {
         const auto dispatch_table_addrg =
             TensorAccessor(dispatch_table_accessor_args, dispatch_table_addr, dispatch_table_page_size);
 
         // Pre-load dispatch table into CB (c_2) — read once, used by compute for all chunks
         cb_dispatch_table.reserve_back(dispatch_table_num_pages);
-        dispatch_table_write_addr = cb_dispatch_table.get_write_ptr();
         for (uint32_t i = 0; i < dispatch_table_num_pages; i++) {
             noc.async_read(
                 dispatch_table_addrg,
@@ -121,11 +118,9 @@ void kernel_main() {
 
     for (uint32_t chunk = 0; chunk < num_chunks; ++chunk) {
         // Load indices for this chunk into CB (c_3) — one chunk at a time to save L1
-        uint32_t indices_write_addr = 0;
         if constexpr (use_dispatch_table_skip) {
             const auto indices_addrg = TensorAccessor(indices_accessor_args, indices_addr, indices_page_size);
             cb_indices.reserve_back(TOKENS_PER_CHUNK);
-            indices_write_addr = cb_indices.get_write_ptr();
             for (uint32_t i = 0; i < TOKENS_PER_CHUNK; i++) {
                 noc.async_read(
                     indices_addrg,
@@ -156,21 +151,6 @@ void kernel_main() {
         for (uint32_t token_idx = 0; token_idx < TOKENS_PER_CHUNK; ++token_idx) {
             uint32_t global_token_idx = token_start_idx + token_idx;
 
-            bool has_local = true;
-            if constexpr (use_dispatch_table_skip) {
-                tt_l1_ptr int32_t* dispatch_table = reinterpret_cast<tt_l1_ptr int32_t*>(dispatch_table_write_addr);
-                // Indices stay as uint16 in the CB — no in-place expansion.
-                tt_l1_ptr uint16_t* token_indices =
-                    reinterpret_cast<tt_l1_ptr uint16_t*>(indices_write_addr + token_idx * indices_aligned_page_size);
-                has_local = false;
-                for (uint32_t k = 0; k < num_experts; ++k) {
-                    if (dispatch_table[token_indices[k]] != -1) {
-                        has_local = true;
-                        break;
-                    }
-                }
-            }
-
             // weights_per_batch weights under one barrier. With all of a token's weights per batch, c_1
             // holds two tokens so this runs ahead of compute instead of alternating with it one tile at
             // a time; with one per batch it is the original single-tile stream.
@@ -179,19 +159,6 @@ void kernel_main() {
                 for (uint32_t e = 0; e < weights_per_batch; ++e) {
                     const uint32_t expert_idx = expert_base + e;
                     const uint32_t slot_offset = e * weight_tile_size;
-                    if constexpr (use_dispatch_table_skip) {
-                        bool is_last = (expert_idx == num_experts - 1);
-                        if (!has_local && is_last) {
-                            // No local experts for this token — zero the weight tile so compute's
-                            // must_zero_init multiply produces zeros regardless of combine_output.
-                            volatile tt_l1_ptr uint32_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                                cb_weights.get_write_ptr() + slot_offset);
-                            for (uint32_t w = 0; w < weight_tile_size / sizeof(uint32_t); w++) {
-                                ptr[w] = 0;
-                            }
-                            continue;
-                        }
-                    }
                     if constexpr (weights_per_token) {
                         // The compute kernel reads element 0 (scalar broadcast; the zero test reads elements 0-1).
                         volatile tt_l1_ptr uint16_t* dst =
