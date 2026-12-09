@@ -447,3 +447,10 @@ reboot -> launch both again (a new detach name each time).
   cores_of and set_t; the host and folder cases in stage1495.sh and job1495.sh; the free-disk gate on the folder's
   disk (busy1495.sh facts reads only /); the start note to the host's owner; relaunch both chains under new names.
 - Next step: unchanged, by marker (section "Run 6029" above). Quad's answer to note 05f08e9eb222c772 is still open.
+- 01:17 EST 12-09: Quad's note 1a301fdced0801d6 (relayed): its run on yyz2-d26u08 ended 00:44 EST, the lock is free.
+  The chain read the lock free at 01:06 EST; its second read is due 01:36 EST, then it starts arm W there by itself if
+  load <= 32, memory >= 220 GB, / >= 300 GB free and cores 40-63 are quiet (watchdog on, since no quad-ok file).
+  Commit a3569f6fbbb1: a process of FastH3's own lane folder on the box (task 1594's venv python, 101 % cpu) no longer
+  counts as another owner's process, in the chain's gate (go1495.sh) and in the on-box watchdog (watchdog1495.sh).
+  Chains relaunched for it at 01:12 EST as go1495wm (W) and go1495ng (N); go1495wl and go1495nf are stopped.
+  User's words of 01:10 EST (order o634, msg #4386): f201 gets the latest ltxserver set up to serve: no render of ours there.
