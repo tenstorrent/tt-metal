@@ -29,6 +29,19 @@ State at 2026-12-08 22:40 EST (run 5966, after compaction 3).
    Text plan: wmos-n243-f6-t-s44,mos-n243-f6-t-s44,-s42,-s43. First keyframe: wex4s-n243-f6-a-s44, then 44, 42, 43.
 5. Rows, pairs, VBench (fasth3-score), verdict by RULE-port-add-1526, landing per cell (ttp push), notes to sulphur.
 
+## Code (2026-12-08 22:50 EST, after compaction 4)
+- Land worktree tt-project/worktrees/t1574-land, branch ttp/t1574-flash-10-s-text-and-first-keyframe-at-th-land,
+  base origin/ltx-rt tip 14036f3c9c2f (1560's and 1561's commits not on ltx-rt yet).
+- H1 874dfa315fee: text rung 73728 (FLASH_TEXT_RUNGS; request without a keyframe; prompt <= 342 tokens).
+  Its test fails on base: [76800, 76800, 76800, 76800] == [73728, 73728, 73728, 76800].
+- H2 6e2c4d83a5d3 (on H1): first-keyframe rung 75776 (FLASH_FIRST_RUNGS; anchors exactly ("first",); prompt <= 366).
+  Its test fails on H1: [76800, 76800, 76800] == [75776, 75776, 76800]. Flash test file: 42 passed at H2.
+- Commits made with SKIP=check-models-do-not-import-tests: that hook scans the whole tree and fails on
+  models/tt_dit/tools/diffvae_bench.py:756 (on ltx-rt since 2026-09-16, not my file). Say so in the hand-off.
+- Test run: `source /tmp/t1574-env.sh` (W = land worktree, B = builds/f1d42f712847), fasth3-cpu + pytest
+  models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py.
+
 ## Exact next step
-Edit models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py (+ base hook in pipeline_minimax_h3.py) and
-models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py; run the test file.
+ttp obligation progress o569; RULE addendum; drivers in the project root tt-project/t1574/ (from t1560's), tp-commit;
+note the job count and box-minutes; `fasth3-box-health blx04`: still paused -> hand off waiting on it
+(on_pass_cmd go1574.sh starts the chain detached).
