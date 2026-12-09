@@ -1,0 +1,773 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""matmul_reduce_scatter — MeshProgramDescriptor: one ProgramDescriptor per chip, one ttnn.generic_op dispatch.
+
+Per chip (op_design.md):
+  matmul cores, two lanes (core rectangles), lane l computes the l-th half of every owner block, piece by piece:
+    reader  (NCRISC, NoC0)  A / W DRAM reads by the line's first core + ttnn.Mcast (A resident when possible)
+    compute (TRISCs)        compute_kernel_lib::matmul_block, fp32 DEST, bf16 piece into a 2-slot handoff CB
+    writer  (BRISC,  NoC1)  publishes each finished piece to its worker (ready semaphore), waits for `done`
+  worker cores (last grid column):
+    port  (direction d, link l): gathers its link's share of each piece from the matmul cores' L1, adds the arrival
+          (relay) or copies (chain start), fabric-sends into the downstream chip's scratch (raw EDM sender)
+    final (lane l, link l'): gathers the chip's own block pieces, adds 1..2 arrivals, writes the output
+Every block / depth knob is a module constant or comes out of plan_geometry(); nothing is inlined in a kernel.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import ttnn
+
+KERNEL_DIR = Path(__file__).parent / "kernels"
+READER = str(KERNEL_DIR / "matmul_reduce_scatter_reader.cpp")
+COMPUTE = str(KERNEL_DIR / "matmul_reduce_scatter_compute.cpp")
+WRITER = str(KERNEL_DIR / "matmul_reduce_scatter_writer.cpp")
+
+# ---- knobs (single source of truth) ----
+MAX_KB = 8  # K tiles per K-block (largest divisor of Kt <= MAX_KB that fits L1)
+W_DEPTH = 2  # W K-blocks in flight
+HANDOFF_SLOTS = 2  # bf16 pieces per matmul core (fixed: the consumers' slot addressing assumes 2)
+PKT_DEPTH = 4  # packets per worker CB
+PKT_GROUP = 2  # packets per fabric flush (header ring size)
+INC_EVERY = 4  # fused write + arrival increment on every INC_EVERY-th packet of an item (and its last)
+L1_BUDGET = 1_250_000  # bytes of CBs per matmul core
+MAX_DEST_TILES = 4  # fp32 DEST, half sync
+EFFICIENCY_SLACK = 1.10  # chunks: the largest C <= the design rule whose lane matmul time is <= 1.10 x C=1's
+CHUNKS_OVERRIDE = None  # int: force C (perf experiments); None = chunks_for()
+
+# ---- CB indices (semantic) ----
+CB_ACT = 0  # matmul in0 (A K-blocks; resident: the whole mt x Kt)
+CB_WEIGHT = 1  # matmul in1 (W K-blocks)
+CB_INTERM = 2  # fp32 packer-L1-acc accumulator
+CB_HANDOFF = 3  # bf16 finished piece slots (2 x P)
+CB_OWN = 4  # worker: gathered own partial, PK tiles per packet
+CB_ARR_A = 5  # worker: arrival travelling East (port relays: its own direction)
+CB_ARR_B = 6  # worker: arrival travelling West (finals of a line / West lane)
+CB_SEND = 7  # worker: sum (or copy) to send / write
+
+# ---- program-local semaphore ids ----
+# matmul cores: 0..3 are the two Mcast channels (A, W); SEM_DONE after them
+SEM_DONE = 4
+# worker cores (disjoint from the matmul cores): ready counters [lane][parity], slot base mailbox [lane]
+SEM_READY = (0, 1, 2, 3)  # lane 0 even, lane 0 odd, lane 1 even, lane 1 odd
+SEM_BASE = (4, 5)
+
+ROLE_MM, ROLE_PORT, ROLE_FINAL = 0, 1, 2
+GROUP_PORT_E, GROUP_PORT_W, GROUP_FINAL = 0, 1, 2
+EAST, WEST = 0, 1
+TB = 2048  # bf16 tile bytes (partials, arrivals, output)
+
+
+def _cdiv(a, b):
+    return -(-a // b)
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Geometry
+# ------------------------------------------------------------------------------------------------------------------
+
+
+def design_chunks(M, K, N, G, scatter_dim):
+    """The prescribed design's chunk rule (mrs-ring-design.md): 2 for small blocks, 14 for a wide output with short
+    K, 4 otherwise."""
+    Mt, Nt = M // 32, N // 32
+    block_tiles = (Mt * Nt) // G
+    if block_tiles <= 320:
+        return 2
+    if scatter_dim == -1 and K <= 2048 and N >= 4 * K:
+        return 14
+    return 4
+
+
+def _map_piece(ph, pw, rx, ry):
+    """Tile an ph x pw piece onto an rx (cols) x ry (rows) rectangle. Orientation 0: piece rows on y; 1: on x.
+    Returns (P, cores, orient, mt, nt, gm, gn)."""
+    best = None
+    for orient, (em, en) in enumerate(((ry, rx), (rx, ry))):
+        mt = _cdiv(ph, min(em, ph))
+        nt = _cdiv(pw, min(en, pw))
+        gm, gn = _cdiv(ph, mt), _cdiv(pw, nt)
+        key = (mt * nt, gm * gn, orient)
+        if best is None or key < best[0]:
+            best = (key, (mt * nt, gm * gn, orient, mt, nt, gm, gn))
+    return best[1]
+
+
+def _split_counts(ext, c):
+    c = max(1, min(c, ext))
+    cs = _cdiv(ext, c)
+    return _cdiv(ext, cs), cs
+
+
+class Lane:
+    """One lane: its half of every owner block, its pieces, its core rectangle and per-core block."""
+
+    def __init__(self, idx, half_axis, half_off, half_ext, bh, bw):
+        self.idx = idx
+        self.half_axis = half_axis  # 0: rows, 1: cols (of the owner block)
+        self.half_off = half_off
+        hh, hw = (half_ext, bw) if half_axis == 0 else (bh, half_ext)
+        self.hh, self.hw = hh, hw
+        self.chunk_axis = 1 if hw >= hh else 0
+
+    def set_chunks(self, c, co=1):
+        ext = self.hw if self.chunk_axis == 1 else self.hh
+        oext = self.hh if self.chunk_axis == 1 else self.hw
+        self.C, self.cs = _split_counts(ext, c)
+        self.Co, self.os = _split_counts(oext, co)
+        self.npo = self.C * self.Co  # pieces per owner
+        if self.chunk_axis == 1:
+            self.ph, self.pw = self.os, self.cs
+        else:
+            self.ph, self.pw = self.cs, self.os
+
+    def piece_rect(self, q, block_r0, block_c0):
+        """Rect (r0, c0, h, w) in partial-product tile coords of chunk q of this lane's half of a block at
+        (block_r0, block_c0)."""
+        ca, oa = q % self.C, q // self.C
+        ext = self.hw if self.chunk_axis == 1 else self.hh
+        oext = self.hh if self.chunk_axis == 1 else self.hw
+        a_off, a_len = ca * self.cs, min(self.cs, ext - ca * self.cs)
+        o_off, o_len = oa * self.os, min(self.os, oext - oa * self.os)
+        if self.chunk_axis == 1:
+            r_off, h, c_off, w = o_off, o_len, a_off, a_len
+        else:
+            r_off, h, c_off, w = a_off, a_len, o_off, o_len
+        if self.half_axis == 0:
+            r_off += self.half_off
+        else:
+            c_off += self.half_off
+        return block_r0 + r_off, block_c0 + c_off, h, w
+
+
+def plan_geometry(mesh_device, M, K, N, G, scatter_dim, a_tile_bytes, w_tile_bytes, num_links, chunks=None):
+    """Lanes, chunk counts, lane rectangles and per-core blocks. Pure host arithmetic on device-read values."""
+    Mt, Kt, Nt = M // 32, K // 32, N // 32
+    if scatter_dim == -1:
+        bh, bw = Mt, Nt // G
+    else:
+        bh, bw = Mt // G, Nt
+    half_axis = 1 if bw >= bh else 0
+    hl = bw if half_axis == 1 else bh
+    e0 = _cdiv(hl, 2)
+    lanes = [Lane(0, half_axis, 0, e0, bh, bw)]
+    if hl - e0 > 0:
+        lanes.append(Lane(1, half_axis, e0, hl - e0, bh, bw))
+
+    grid = mesh_device.compute_with_storage_grid_size()
+    gx, gy = int(grid.x), int(grid.y)
+    n_workers = 2 * num_links + len(lanes) * num_links
+    wcols = _cdiv(n_workers, gy)
+    if gx - wcols < 2:
+        raise ValueError(f"matmul_reduce_scatter: grid {gx}x{gy} too small for {n_workers} worker cores")
+    worker_cells = [(gx - 1 - i // gy, i % gy) for i in range(n_workers)]
+    rx = gx - wcols  # matmul region columns [0, rx), rows [0, gy)
+
+    # lane rectangles: (x0, y0, cols, rows); vertical or horizontal cut
+    if len(lanes) == 1:
+        cuts = [[(0, 0, rx, gy)]]
+    else:
+        a, b = _cdiv(rx, 2), _cdiv(gy, 2)
+        cuts = []
+        if rx >= 2:
+            cuts.append([(0, 0, a, gy), (a, 0, rx - a, gy)])
+        if gy >= 2:
+            cuts.append([(0, 0, rx, b), (0, b, rx, gy - b)])
+
+    want = CHUNKS_OVERRIDE if CHUNKS_OVERRIDE is not None else (chunks or design_chunks(M, K, N, G, scatter_dim))
+
+    def lane_cost(lane, rect, c, co=1):
+        lane.set_chunks(c, co)
+        P, cores, orient, mt, nt, gm, gn = _map_piece(lane.ph, lane.pw, rect[2], rect[3])
+        return P * lane.npo, (P, cores, orient, mt, nt, gm, gn)
+
+    best = None
+    for cut in cuts:
+        # chunk count: the largest C <= want whose matmul time (P x pieces) stays within EFFICIENCY_SLACK of C=1's
+        cs_choice = []
+        for lane, rect in zip(lanes, cut):
+            base, _ = lane_cost(lane, rect, 1)
+            c_sel = 1
+            for c in range(want, 0, -1):
+                cost, _ = lane_cost(lane, rect, c)
+                if CHUNKS_OVERRIDE is not None or cost <= EFFICIENCY_SLACK * base:
+                    c_sel = c
+                    break
+            cs_choice.append(c_sel)
+        c_common = min(cs_choice)
+        tot = max(lane_cost(lane, rect, c_common)[0] for lane, rect in zip(lanes, cut))
+        if best is None or tot < best[0]:
+            best = (tot, cut, c_common)
+    _, cut, C = best
+
+    # L1 fit: raise the other-axis split, then shrink kb, then stream A
+    for lane, rect in zip(lanes, cut):
+        co = 1
+        while True:
+            _, (P, cores, orient, mt, nt, gm, gn) = lane_cost(lane, rect, C, co)
+            fit = _fit_l1(mt, nt, Kt, a_tile_bytes, w_tile_bytes)
+            if fit is not None:
+                break
+            oext = lane.hh if lane.chunk_axis == 1 else lane.hw
+            if co >= oext and lane.C >= (lane.hw if lane.chunk_axis == 1 else lane.hh):
+                raise ValueError("matmul_reduce_scatter: no piece size fits L1")
+            if co < oext:
+                co += 1
+            else:
+                C += 1
+        lane.rect = rect
+        lane.P, lane.cores, lane.orient, lane.mt, lane.nt, lane.gm, lane.gn = P, cores, orient, mt, nt, gm, gn
+        lane.kb, lane.resident_fit = fit
+        lane.nkb = Kt // lane.kb
+        lane.sbh, lane.sbw = _subblock(mt, nt)
+    return dict(Mt=Mt, Kt=Kt, Nt=Nt, bh=bh, bw=bw, lanes=lanes, worker_cells=worker_cells, gx=gx, gy=gy)
+
+
+def _fit_l1(mt, nt, Kt, ta, tw):
+    """(kb, A resident possible) or None."""
+    for kb in sorted((d for d in range(1, min(MAX_KB, Kt) + 1) if Kt % d == 0), reverse=True):
+        nkb = Kt // kb
+        common = W_DEPTH * kb * nt * tw + (mt * nt * 4096 if nkb > 1 else 0) + HANDOFF_SLOTS * mt * nt * TB
+        if common + mt * Kt * ta <= L1_BUDGET:
+            return kb, True
+        if common + 2 * mt * kb * ta <= L1_BUDGET:
+            return kb, False
+    return None
+
+
+def _subblock(mt, nt):
+    best = (1, 1)
+    for h in range(1, mt + 1):
+        if mt % h:
+            continue
+        for w in range(1, nt + 1):
+            if nt % w or h * w > MAX_DEST_TILES:
+                continue
+            if h * w > best[0] * best[1] or (h * w == best[0] * best[1] and w > best[1]):
+                best = (h, w)
+    return best
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Schedule
+# ------------------------------------------------------------------------------------------------------------------
+
+
+def block_origin(o, geo, scatter_dim):
+    return (0, o * geo["bw"]) if scatter_dim == -1 else (o * geo["bh"], 0)
+
+
+def lane_pieces(s, G, ring, lane):
+    """[(owner, q, group)] in compute order for chip position s. group: GROUP_PORT_E / _W / GROUP_FINAL."""
+    out = []
+    if ring:
+        sign = 1 if lane.idx == 0 else -1
+        port = GROUP_PORT_E if lane.idx == 0 else GROUP_PORT_W
+        for t in range(G):
+            o = (s - sign * (1 + t)) % G
+            for q in range(lane.npo):
+                out.append((o, q, port if t < G - 1 else GROUP_FINAL))
+        return out
+    keyed = []
+    for o in range(G):
+        if o > s:
+            key = (s, 0, -o)
+            grp = GROUP_PORT_E
+        elif o < s:
+            key = (G - 1 - s, 1, o)
+            grp = GROUP_PORT_W
+        else:
+            key = (G + 1, 2, 0)
+            grp = GROUP_FINAL
+        keyed.append((key, o, grp))
+    keyed.sort()
+    for _, o, grp in keyed:
+        for q in range(lane.npo):
+            out.append((o, q, grp))
+    return out
+
+
+def share_cores(lane, link, L):
+    return list(range(link, lane.gm * lane.gn, L))
+
+
+def share_tiles(lane, h, w, link, L):
+    """Valid tiles of a piece (h x w) in link `link`'s share (stream length)."""
+    n = 0
+    for q in share_cores(lane, link, L):
+        gi, gj = divmod(q, lane.gn)
+        hv = max(0, min(lane.mt, h - gi * lane.mt))
+        wv = max(0, min(lane.nt, w - gj * lane.nt))
+        n += hv * wv
+    return n
+
+
+def _mm_core_xy(lane, gi, gj):
+    x0, y0 = lane.rect[0], lane.rect[1]
+    return (x0 + gj, y0 + gi) if lane.orient == 0 else (x0 + gi, y0 + gj)
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Global semaphores
+# ------------------------------------------------------------------------------------------------------------------
+
+_GLOBAL_SEMS = {}
+
+
+def _global_semaphores(mesh_device, worker_set_key, worker_crs):
+    key = (mesh_device.id(), worker_set_key)
+    if key not in _GLOBAL_SEMS:
+        sems = tuple(ttnn.create_global_semaphore(mesh_device, worker_crs, 0) for _ in range(3))
+        ttnn.synchronize_device(mesh_device)  # every chip holds 0 before any peer's first increment
+        _GLOBAL_SEMS[key] = sems
+    return tuple(int(ttnn.get_global_semaphore_address(x)) for x in _GLOBAL_SEMS[key])
+
+
+def _is_2d_fabric():
+    return any(name == "FABRIC_2D" for name, _ in ttnn.get_fabric_kernel_defines("Linear"))
+
+
+def _crs(cells):
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in cells])
+
+
+def _rect_crs(x0, y0, x1, y1):
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))])
+
+
+def _cb(index, tiles, page, fmt, crs):
+    return ttnn.CBDescriptor(
+        total_size=tiles * page,
+        core_ranges=crs,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)],
+    )
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Plan of the whole call (host) and the mesh program
+# ------------------------------------------------------------------------------------------------------------------
+
+
+def build_plan(mesh_device, a, w, *, cluster_axis, scatter_dim, topology, num_links, ring, chunks=None):
+    a_shape, w_shape = list(a.shape), list(w.shape)
+    M, K, N = a_shape[-2], a_shape[-1], w_shape[-1]
+    rows, cols = tuple(mesh_device.shape)
+    G = (rows, cols)[cluster_axis]
+    geo = plan_geometry(
+        mesh_device, M, K, N, G, scatter_dim, ttnn.tile_size(a.dtype), ttnn.tile_size(w.dtype), num_links, chunks
+    )
+    geo.update(M=M, K=K, N=N, G=G, ring=ring, L=num_links, scatter_dim=scatter_dim, cluster_axis=cluster_axis)
+    return geo
+
+
+def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kernel_config, links_of):
+    mesh_device = a.device()
+    rows, cols = tuple(mesh_device.shape)
+    G, L, ring, sd, ca = geo["G"], geo["L"], geo["ring"], geo["scatter_dim"], geo["cluster_axis"]
+    Mt, Kt, Nt = geo["Mt"], geo["Kt"], geo["Nt"]
+    lanes = geo["lanes"]
+    PK = max(1, min(ttnn.get_tt_fabric_max_payload_size_bytes() // TB, 64))
+    num_banks = mesh_device.dram_grid_size().x * mesh_device.dram_grid_size().y
+    is_2d = _is_2d_fabric()
+
+    # ---- worker cells: ports (d, l), finals (lane, l)
+    cells = geo["worker_cells"]
+    port_cell, final_cell = {}, {}
+    i = 0
+    for l in range(L):
+        for d in (EAST, WEST):
+            port_cell[(d, l)] = cells[i]
+            i += 1
+    for l in range(L):
+        for lane in lanes:
+            final_cell[(lane.idx, l)] = cells[i]
+            i += 1
+    worker_cells = list(port_cell.values()) + list(final_cell.values())
+    worker_crs = _crs(worker_cells)
+    g_ready, g_arr_a, g_arr_b = _global_semaphores(mesh_device, tuple(worker_cells), worker_crs)
+    virt = lambda xy: mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(*xy))
+
+    def coord_of(r, c, pos):
+        return (r, pos) if ca == 1 else (pos, c)
+
+    # ---- per chip: schedule, items, stream sizes
+    chips = {}
+    for r in range(rows):
+        for c in range(cols):
+            s = (r, c)[ca]
+            has = {EAST: ring or s < G - 1, WEST: ring or s > 0}
+            lp = {lane.idx: lane_pieces(s, G, ring, lane) for lane in lanes}
+            tables = {}
+            for lane in lanes:
+                tab = []
+                for o, q, grp in lp[lane.idx]:
+                    br, bc = block_origin(o, geo, sd)
+                    tab.append((o, q, grp) + lane.piece_rect(q, br, bc))
+                tables[lane.idx] = tab
+            # port items: pieces of direction d, both lanes interleaved by k
+            port_items = {}
+            for d in (EAST, WEST):
+                grp = GROUP_PORT_E if d == EAST else GROUP_PORT_W
+                its = []
+                nk = max(len(t) for t in tables.values())
+                for k in range(nk):
+                    for lane in lanes:
+                        tab = tables[lane.idx]
+                        if k < len(tab) and tab[k][2] == grp:
+                            its.append((lane.idx, k))
+                port_items[d] = its
+            final_items = {
+                lane.idx: [k for k, e in enumerate(tables[lane.idx]) if e[2] == GROUP_FINAL] for lane in lanes
+            }
+            chips[(r, c)] = dict(s=s, has=has, tables=tables, port_items=port_items, final_items=final_items)
+
+    lane_by = {lane.idx: lane for lane in lanes}
+
+    def item_tiles(ch, lane_idx, k, link):
+        e = ch["tables"][lane_idx][k]
+        return share_tiles(lane_by[lane_idx], e[5], e[6], link, L)
+
+    def is_relay(ch, d, lane_idx, k):
+        """Does chip ch receive this piece from upstream (direction d)?"""
+        s, o = ch["s"], ch["tables"][lane_idx][k][0]
+        if ring:
+            return True if k >= lane_by[lane_idx].npo else False
+        # line: East pieces at s have upstream iff s > 0; West iff s < G-1
+        return s > 0 if d == EAST else s < G - 1
+
+    # Receiving streams per chip: port (d,l) relay stream; final (lane,l) arrivals from E and W.
+    # Packets per stream (in consumption order), then bases (packet slots) per chip.
+    for coord, ch in chips.items():
+        streams = {}
+        for d in (EAST, WEST):
+            for l in range(L):
+                streams[("port", d, l)] = sum(
+                    _cdiv(item_tiles(ch, li, k, l), PK) for li, k in ch["port_items"][d] if is_relay(ch, d, li, k)
+                )
+        for lane in lanes:
+            for l in range(L):
+                for d in (EAST, WEST):
+                    n = 0
+                    for k in ch["final_items"][lane.idx]:
+                        if _final_has(ch, d, G, ring, lane.idx):
+                            n += _cdiv(item_tiles(ch, lane.idx, k, l), PK)
+                    streams[("final", lane.idx, l, d)] = n
+        base, bases = 0, {}
+        for key in sorted(streams, key=str):
+            bases[key] = base
+            base += streams[key]
+        ch["stream_base"] = bases
+        ch["total_slots"] = base
+    total_slots = max(1, max(ch["total_slots"] for ch in chips.values()))
+    scratch_pages = _cdiv(total_slots, num_banks) * PK * num_banks
+    scratch = scratch_factory(scratch_pages)
+
+    a_ct = list(ttnn.TensorAccessorArgs(a).get_compile_time_args())
+    w_ct = list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
+    o_ct = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    s_ct = list(ttnn.TensorAccessorArgs(scratch).get_compile_time_args())
+    a_addr, w_addr, o_addr, s_addr = (int(t.buffer_address()) for t in (a, w, out, scratch))
+    ta, tw = ttnn.tile_size(a.dtype), ttnn.tile_size(w.dtype)
+    out_cols = Nt // G if sd == -1 else Nt
+
+    fid = compute_kernel_config.math_fidelity
+    mm_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, fp32_dest_acc_en=True)
+    add_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    dm = lambda risc, noc: ttnn.DataMovementConfigDescriptor(
+        processor=getattr(ttnn.DataMovementProcessor, risc), noc=getattr(ttnn.NOC, noc)
+    )
+    plan_key = [("MRS_PLAN", f"{Mt}_{Kt}_{Nt}_{G}_{L}_{int(ring)}_{sd}_{'_'.join(str(l.npo) for l in lanes)}")]
+
+    # lane table entry words (common runtime args): r0 | c0 << 16, h | w << 16 | group << 30
+    def table_words(tab):
+        wds = []
+        for o, q, grp, r0, c0, h, wd in tab:
+            wds += [r0 | (c0 << 16), h | (wd << 16) | (grp << 30)]
+        return wds
+
+    # lane geometry words, shared by the workers: [mt, nt, gm, gn, P, orient, npieces, noc x of cols.., noc y of rows..]
+    def lane_geo_words(lane):
+        xs = [virt((lane.rect[0] + i, lane.rect[1])).x for i in range(lane.rect[2])]
+        ys = [virt((lane.rect[0], lane.rect[1] + j)).y for j in range(lane.rect[3])]
+        return [lane.mt, lane.nt, lane.gm, lane.gn, lane.P, lane.orient, len(xs), len(ys)] + xs + ys
+
+    mesh_program = ttnn.MeshProgramDescriptor()
+    for coord, ch in chips.items():
+        r, c = coord
+        s = ch["s"]
+        kernels, cbs, sems = [], [], []
+        program = ttnn.ProgramDescriptor()
+
+        # ---------------- matmul cores, per lane
+        mcasts = []
+        for lane in lanes:
+            x0, y0, _, _ = lane.rect
+            gm, gn, mt, nt = lane.gm, lane.gn, lane.mt, lane.nt
+            if lane.orient == 0:
+                xs, ys = gn, gm
+            else:
+                xs, ys = gm, gn
+            act_crs = _rect_crs(x0, y0, x0 + xs - 1, y0 + ys - 1)
+            resident = lane.resident_fit  # A reloads only when the piece rows change (reader-side check)
+            a_tiles = mt * Kt if resident else 2 * mt * lane.kb
+            cbs += [
+                _cb(CB_ACT, a_tiles, ta, a.dtype, act_crs),
+                _cb(CB_WEIGHT, W_DEPTH * lane.kb * nt, tw, w.dtype, act_crs),
+                _cb(CB_HANDOFF, HANDOFF_SLOTS * lane.P, TB, ttnn.bfloat16, act_crs),
+            ]
+            if lane.nkb > 1:
+                cbs.append(_cb(CB_INTERM, lane.P, 4096, ttnn.float32, act_crs))
+            tab = ch["tables"][lane.idx]
+            tab_words = table_words(tab)
+            # consumers of this lane's pieces, per link: (port E, port W, final)
+            reader_ct_tail = [CB_ACT, CB_WEIGHT, mt, nt, lane.kb, lane.nkb, Kt, Nt, int(resident), ta, tw] + a_ct + w_ct
+            groups = {}
+            mm_writer_rt = ttnn.RuntimeArgs()
+            for gi in range(gm):
+                for gj in range(gn):
+                    x, y = _mm_core_xy(lane, gi, gj)
+                    q = gi * gn + gj
+                    a_send = int(gj == 0)  # first core of the A line (same gi)
+                    w_send = int(gi == 0)  # first core of the W line (same gj)
+                    groups.setdefault((a_send, w_send), []).append((x, y, gi, gj))
+                    link = q % L
+                    cons = []
+                    for key in (("p", EAST), ("p", WEST), ("f", lane.idx)):
+                        cell = port_cell[(key[1], link)] if key[0] == "p" else final_cell[(key[1], link)]
+                        v = virt(cell)
+                        cons += [v.x, v.y]
+                    base_targets = []
+                    if q == 0:
+                        tgt = list(port_cell.values()) + [final_cell[(lane.idx, l)] for l in range(L)]
+                        for cell in tgt:
+                            v = virt(cell)
+                            base_targets += [v.x, v.y]
+                    mm_writer_rt[x][y] = cons + [len(base_targets) // 2] + base_targets
+            reader_kernels = []
+            for (a_send, w_send), members in groups.items():
+                rt = ttnn.RuntimeArgs()
+                for x, y, gi, gj in members:
+                    rt[x][y] = [a_addr, w_addr, gi, gj]
+                reader_kernels.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=READER,
+                        core_ranges=_crs([(m[0], m[1]) for m in members]),
+                        compile_time_args=[ROLE_MM, a_send, w_send] + reader_ct_tail,
+                        runtime_args=rt,
+                        common_runtime_args=[len(tab)] + tab_words,
+                        defines=plan_key + [("MRS_ROLE", "0")],
+                        config=dm("RISCV_1", "NOC_0"),
+                    )
+                )
+            order_a = ttnn.McastCoreOrder.RowMajor if lane.orient == 0 else ttnn.McastCoreOrder.ColumnMajor
+            order_w = ttnn.McastCoreOrder.ColumnMajor if lane.orient == 0 else ttnn.McastCoreOrder.RowMajor
+            mc_a = ttnn.Mcast(
+                mesh_device, ttnn.McastConfig(handshake=True), act_crs, gn, ttnn.McastFixedSenderConfig(), order_a
+            )
+            mc_w = ttnn.Mcast(
+                mesh_device, ttnn.McastConfig(handshake=True), act_crs, gm, ttnn.McastFixedSenderConfig(), order_w
+            )
+            mcasts.append((mc_a, mc_w, reader_kernels))
+            kernels += reader_kernels
+            kernels.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=COMPUTE,
+                    core_ranges=act_crs,
+                    compile_time_args=[
+                        ROLE_MM,
+                        CB_ACT,
+                        CB_WEIGHT,
+                        CB_INTERM,
+                        CB_HANDOFF,
+                        mt,
+                        nt,
+                        lane.kb,
+                        lane.nkb,
+                        lane.sbh,
+                        lane.sbw,
+                        len(tab),
+                    ],
+                    runtime_args=[],
+                    defines=plan_key + [("MRS_ROLE", "0")],
+                    config=mm_cfg,
+                )
+            )
+            kernels.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=WRITER,
+                    core_ranges=act_crs,
+                    compile_time_args=[ROLE_MM, CB_HANDOFF, lane.P, SEM_DONE, lane.idx]
+                    + list(SEM_READY)
+                    + list(SEM_BASE),
+                    runtime_args=mm_writer_rt,
+                    common_runtime_args=[len(tab)] + tab_words,
+                    defines=plan_key + [("MRS_ROLE", "0")],
+                    config=dm("RISCV_0", "NOC_1"),
+                )
+            )
+            sems.append(ttnn.SemaphoreDescriptor(id=SEM_DONE, core_ranges=act_crs, initial_value=0))
+
+        # ---------------- workers
+        wk_cbs_tiles = PKT_DEPTH * PK
+        for idx_cb in (CB_OWN, CB_ARR_A, CB_ARR_B, CB_SEND):
+            cbs.append(_cb(idx_cb, wk_cbs_tiles, TB, ttnn.bfloat16, worker_crs))
+        for sid in SEM_READY + SEM_BASE:
+            sems.append(ttnn.SemaphoreDescriptor(id=sid, core_ranges=worker_crs, initial_value=0))
+
+        common = [len(lanes)]
+        for lane in lanes:
+            common += [len(ch["tables"][lane.idx])] + table_words(ch["tables"][lane.idx])
+        for lane in lanes:
+            common += lane_geo_words(lane)
+        wk_ct = [CB_OWN, CB_ARR_A, CB_ARR_B, CB_SEND, PK, L, INC_EVERY, num_banks, PKT_GROUP, SEM_DONE]
+        wk_ct += list(SEM_READY) + list(SEM_BASE)
+
+        rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        port_wr_cells, final_cells_used = [], []
+        upstream = lambda d: (s - 1) % G if d == EAST else (s + 1) % G
+        downstream = lambda d: (s + 1) % G if d == EAST else (s - 1) % G
+        for (d, l), cell in port_cell.items():
+            x, y = cell
+            if not ch["has"][d]:
+                rd_rt[x][y] = [0]
+                cp_rt[x][y] = [0]
+                wr_rt[x][y] = [0]
+                continue
+            its = ch["port_items"][d]
+            words = []
+            relay_flags = []
+            for li, k in its:
+                relay = is_relay(ch, d, li, k)
+                n = item_tiles(ch, li, k, l)
+                words += [li | (k << 1) | (int(relay) << 12), n]
+                relay_flags.append(relay)
+            # reader: [n_items, arr stream base, arr sem, scratch addr, items...]
+            rd_rt[x][y] = [len(its), ch["stream_base"][("port", d, l)], s_addr, l, g_arr_a] + words
+            cp_rt[x][y] = [len(its)] + [((1 if rl else 0) | (n << 4)) for (rl, n) in zip(relay_flags, words[1::2])]
+            # sender: destinations on the downstream chip
+            dpos = downstream(d)
+            dcoord = coord_of(r, c, dpos)
+            dch = chips[dcoord]
+            dest = []
+            vp = virt(port_cell[(d, l)])
+            dest += [vp.x, vp.y, g_arr_a, dch["stream_base"][("port", d, l)]]
+            for lane in lanes:
+                vf = virt(final_cell[(lane.idx, l)])
+                dest += [vf.x, vf.y, g_arr_a if d == EAST else g_arr_b, dch["stream_base"][("final", lane.idx, l, d)]]
+            while len(dest) < 12:
+                dest += [0, 0, 0, 0]
+            dwords = []
+            for li, k in its:
+                o = ch["tables"][li][k][0]
+                dsel = 1 + li if o == dpos else 0
+                dwords += [dsel | (item_tiles(ch, li, k, l) << 4)]
+            peer_opp = virt(port_cell[(1 - d, l)])
+            node = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
+            dnode = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*dcoord))
+            route = int(dnode.chip_id) if is_2d else 1
+            wr_rt[x][y] = (
+                [1, s_addr, g_ready, peer_opp.x, peer_opp.y, int(dnode.mesh_id), route] + dest + [len(its)] + dwords
+            )
+            port_wr_cells.append((cell, node, dnode, links_of(coord, dcoord)[l]))
+        for (li, l), cell in final_cell.items():
+            x, y = cell
+            its = ch["final_items"][li]
+            hE, hW = _final_has(ch, EAST, G, ring, li), _final_has(ch, WEST, G, ring, li)
+            words = []
+            for k in its:
+                words += [li | (k << 1), item_tiles(ch, li, k, l)]
+            rd_rt[x][y] = [
+                len(its),
+                ch["stream_base"][("final", li, l, EAST)],
+                ch["stream_base"][("final", li, l, WEST)],
+                int(hE) | (int(hW) << 1),
+                s_addr,
+                l,
+                g_arr_a,
+                g_arr_b,
+            ] + words
+            cp_rt[x][y] = [len(its)] + [(int(hE) | (int(hW) << 1) | (n << 4)) for n in words[1::2]]
+            roff, coff = (0, s * (Nt // G)) if sd == -1 else (s * (Mt // G), 0)
+            wr_rt[x][y] = [len(its), o_addr, roff, coff, out_cols, l] + words
+            final_cells_used.append(cell)
+
+        port_cells = list(port_cell.values())
+        final_cells = list(final_cell.values())
+        port_crs, final_crs = _crs(port_cells), _crs(final_cells)
+        role = lambda r_: plan_key + [("MRS_ROLE", str(r_))]
+        for cells_, crs_, r_ in ((port_cells, port_crs, ROLE_PORT), (final_cells, final_crs, ROLE_FINAL)):
+            kernels += [
+                ttnn.KernelDescriptor(
+                    kernel_source=READER,
+                    core_ranges=crs_,
+                    compile_time_args=wk_ct + s_ct,
+                    runtime_args=_subset_rt(rd_rt, cells_),
+                    common_runtime_args=common,
+                    defines=role(r_),
+                    config=dm("RISCV_1", "NOC_0"),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=COMPUTE,
+                    core_ranges=crs_,
+                    compile_time_args=[CB_OWN, CB_ARR_A, CB_ARR_B, CB_SEND, PK],
+                    runtime_args=_subset_rt(cp_rt, cells_),
+                    defines=role(r_),
+                    config=add_cfg,
+                ),
+            ]
+        port_writer_idx = len(kernels)
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=WRITER,
+                core_ranges=port_crs,
+                compile_time_args=wk_ct + s_ct,
+                runtime_args=_subset_rt(wr_rt, port_cells),
+                common_runtime_args=common,
+                defines=role(ROLE_PORT),
+                config=dm("RISCV_0", "NOC_1"),
+            )
+        )
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=WRITER,
+                core_ranges=final_crs,
+                compile_time_args=wk_ct + o_ct,
+                runtime_args=_subset_rt(wr_rt, final_cells),
+                common_runtime_args=common,
+                defines=role(ROLE_FINAL),
+                config=dm("RISCV_0", "NOC_1"),
+            )
+        )
+        program.cbs = cbs
+        program.semaphores = sems
+        # Mcast attachment (A then W per lane; lanes are disjoint so they reuse ids 0..3), before the kernels are
+        # copied into the program: attach rewrites the reader descriptors in place
+        for mc_a, mc_w, reader_kernels in mcasts:
+            mc_a.attach(program, "a", reader_kernels, 0)
+            mc_w.attach(program, "w", reader_kernels, mc_a.next_semaphore_id())
+        program.kernels = kernels
+        # fabric connections go LAST on each port writer
+        for cell, node, dnode, link in port_wr_cells:
+            args = ttnn.setup_fabric_connection(mesh_device, node, dnode, link, program, ttnn.CoreCoord(*cell))
+            program.kernels[port_writer_idx].runtime_args[cell[0]][cell[1]].extend(args)
+        mesh_program[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(r, c), ttnn.MeshCoordinate(r, c))] = program
+    return mesh_program, scratch
+
+
+def _subset_rt(rt, cells):
+    out = ttnn.RuntimeArgs()
+    for x, y in cells:
+        out[x][y] = list(rt[x][y])
+    return out
+
+
+def _final_has(ch, d, G, ring, lane_idx):
+    """Does the final (own block) of this chip receive an arrival travelling in direction d?"""
+    s = ch["s"]
+    if ring:
+        return d == (EAST if lane_idx == 0 else WEST)
+    return s > 0 if d == EAST else s < G - 1
