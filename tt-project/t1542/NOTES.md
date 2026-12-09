@@ -291,7 +291,7 @@ rebooted); one read-only look ordered. Looks at 09:56 EST (ssh, read-only: `bin/
 - Chain `bean1542d` (run dir 6030) still runs and needs no change: it looks every 4 minutes, ends with
   `started/FAILED` when the process is gone without an exit code on 4 looks, and fetches the clip otherwise.
   If the decode dies, the forwards are on disk: `ref1542.py` has a replay stage for "a run killed in its decode"
-  (see its `--stage` help) instead of a new 8 h render.
+  (option `--replay-only`) instead of a new 8 h render.
 
 Wait check (unchanged): `tt-project/harness/bin/ttp detach --check tt-project/state/runs/6030/bean1542d.rc`.
 Next step at the wake: as in the 00:54 EST section (`started/fetched`: steps 2 and 3, the framing update with
