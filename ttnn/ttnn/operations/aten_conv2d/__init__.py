@@ -9,6 +9,7 @@ from .aten_conv2d import (
     Conv2dWeight,
     aten_conv2d,
     aten_conv2d_prepare_weight,
+    aten_conv2d_scratch_tensor,
     canonical_inputs,
     output_shape,
     validate,
@@ -17,6 +18,7 @@ from .aten_conv2d import (
 __all__ = [
     "aten_conv2d",
     "aten_conv2d_prepare_weight",
+    "aten_conv2d_scratch_tensor",
     "Conv2dWeight",
     "canonical_inputs",
     "output_shape",

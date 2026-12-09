@@ -50,6 +50,9 @@ add_subdirectory(aten_binary)
 add_subdirectory(aten_cat)
 add_subdirectory(aten_compare)
 add_subdirectory(aten_batch_norm)
+add_subdirectory(aten_typecast)
+add_subdirectory(aten_softmax)
+add_subdirectory(aten_conv2d)
 
 # Umbrella target for everything migrated into this file: ttnncpp links this
 # one target instead of enumerating these op libraries itself. Add/remove
@@ -90,6 +93,9 @@ target_link_libraries(
         TTNN::Ops::AtenCat
         TTNN::Ops::AtenCompare
         TTNN::Ops::AtenBatchNorm
+        TTNN::Ops::AtenTypecast
+        TTNN::Ops::AtenSoftmax
+        TTNN::Ops::AtenConv2d
 )
 
 # target_link_libraries() alone is not enough: per the CMake docs, an OBJECT
@@ -136,4 +142,7 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::AtenCat>
         $<TARGET_OBJECTS:TTNN::Ops::AtenCompare>
         $<TARGET_OBJECTS:TTNN::Ops::AtenBatchNorm>
+        $<TARGET_OBJECTS:TTNN::Ops::AtenTypecast>
+        $<TARGET_OBJECTS:TTNN::Ops::AtenSoftmax>
+        $<TARGET_OBJECTS:TTNN::Ops::AtenConv2d>
 )
