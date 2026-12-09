@@ -136,7 +136,7 @@ Next steps:
     copy its record as the chain does, then `finish1594.py proof` with that record, `ready1594.sh put`,
     `finish1594.py result`, and hand off done.
 
-## Run 6082 (02:20-02:50 EST 12-09): the proof clip does not match, the box is not repeatable
+## Run 6082 (02:20-02:45 EST 12-09): the proof clip does not match, the box is not repeatable
 
 - The follower ended rc 5: ROWS.txt has `BYTES_DIFFER`. Proof job p1-071202 (label flashon-d26, tree ba296b215de6):
   call_s 15.078 at host load 12.2, 2.16 s a forward; noise sha equal to the twin; latent 90791a7cbb14a25e, frames
@@ -151,7 +151,7 @@ Next steps:
   the difference 0.16 against 1.03; near zero in the first 3 and last 2 latent frames (the anchored ends), largest
   where the hedgehog moves (columns 22-31, frames 30-68). So: small numeric differences that the 6 forwards amplify,
   not gross corruption. The clip looks like a clip.
-- Posted: the `ROWS:` note (02:35 EST), `ttp obligation progress o634`, and one note to Quad (queued as number 11 in
+- Posted: the `ROWS:` note (02:33 EST), `ttp obligation progress o634`, and one note to Quad (queued as number 11 in
   the outbox; id d9a4e3759e3db017 when filed): the evidence above, no reset or repair from us, and the correction
   that note 492f901c49c11f4c's "00:58 EST" chip read did not happen.
 - Diagnostic job (commit bb2238ca3ced: driver switch `T1594_DIAG=1`, task file diag.env): before the load, the same
@@ -159,7 +159,7 @@ Next steps:
   per clip, an 8-hex sha of every chip's copy of the prompt rows, the keyframe rows' sha, and every chip's shard of
   the video and audio rows after each forward. All in the clip's json as `diag`.
   Started detached in run 6082 as `diag1594` (tag in /home/smarton/fasth3/data/t1594/diag.tag, label flashon-d26x,
-  budget 400 s, under `--lock yyz2-d26u08`); at 02:40 EST it waits in the lock's queue behind ttproject's spilled
+  budget 400 s, under `--lock yyz2-d26u08`); at 02:38 EST it still waits in the lock's queue behind ttproject's spilled
   post-landing checks (shared hold since 02:21 EST) and Quad task 15473.
   Read it with `tt-project/t1594/diag1594.py flashon-d26x` (plain ssh, no device): it prints the self-test's odd
   chips and `FIRST_DIFF:` (the first stage where the two clips of the job disagree, and on which chips).
@@ -170,3 +170,33 @@ Next steps:
 - Next step: `ttp detach --check tt-project/state/runs/6082/diag1594.rc`; rc 0: run diag1594.py, add its lines to
   the hand-off and, if it names a chip, send Quad one note with the chip; rc 75 (lock busy or paused) or 7: send
   the job again once. Then hand off: not READY for picture comparisons, with the rows above.
+
+### State at 02:40 EST 12-09 (run 6082, after its 3rd compaction): hand-off `waiting` on the diagnostic job
+
+- Facts for the chat answer, all checked this run:
+  - Weights on the box, sha256 equal to blx04's lists: Flash 9 files, 26 G, from Hugging Face (`SHA_OK flash: 9
+    files`); base H3 45 files, 135 G, with the 62 G transformer (`SHA_OK base: 45 files`); adapters 2 files, 4 G,
+    from blx04 (`minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors`,
+    `minimax_h3_hyperflow_8step_v1.0.safetensors`; `SHA_OK adapters: 2 files equal blx04's list`).
+  - Lane folder /home/smarton/fasth3-d26u08: about 271 G (models 164 G, caches 93 G, tree and build 8 G, uv cache
+    4 G); 289 G free on the box's root disk at 02:32 EST. Build `BUILD_OK 1 _ttnn, 40 libs, 7.3G` at ba296b215de6.
+  - Warm seconds: yyz2-d26u08 15.08 s a call at host load 12.2 (encoder 0.41, start-picture encode 0.16, denoise
+    13.03 = 2.16 s a forward, decode 1.35); job b2's row clip 14.95 s at load 5.4. blx04: 15.42-15.43 s (jobs 348
+    and 373, load 63-70), 17.0-17.2 s (jobs 366 and 371, load 40-45), 2.22 s a forward.
+  - Latent compare, exact: correlation 0.988033, rms difference 0.1595 against rms 1.0326, max 5.75, 13% of the
+    values exactly equal; 0 of 243 frames equal.
+- The diagnostic job has not run yet: `diag1594` waits on the lock (held shared by ttproject's spilled checks, pid
+  1222780 on blx04, since 02:21 EST; Quad task 15473 ahead of it).
+- The hand-off text is in `tt-project/t1594/handoff1594.py` (`waiting` wrote run 6082's result.json; the wake runs
+  `handoff1594.py done <reading file>` with its reading of the diagnostic lines). The wait's on_pass_cmd,
+  `tt-project/t1594/diagpass1594.sh`, writes the job's rc and diag1594.py's lines to
+  /home/smarton/fasth3/data/t1594/DIAG.txt and then wakes a worker.
+- The job was started as `ttp detach diag1594 --lock yyz2-d26u08 --idle-ok "waits on the yyz2-d26u08 lock" --
+  tt-project/t1594/chain1594.sh _job x1-073331 400 flashon-d26x diag.env` (`--step` cannot go with `--lock`).
+  To send it again: `tt-project/t1594/stage1594.sh small` and `stage1594.sh task tt-project/t1594/diag.env` are
+  done already; use a new tag (x2-<HHMMSS>).
+- Next step on the wake: `ttp detach --check tt-project/state/runs/6082/diag1594.rc` has passed, so read
+  `tt-project/state/runs/6082/diag1594.rc`. 0: `python_env/bin/python tt-project/t1594/diag1594.py flashon-d26x`,
+  write the reading to a file, one note to Quad only if a chip is named, final hand-off `done` (not
+  READY). 75 or 7: send the job again once (same `ttp detach` line as in this run, a new tag) and wait again. 6:
+  quote the first error line and the last 20 lines of the job's flash.log.
