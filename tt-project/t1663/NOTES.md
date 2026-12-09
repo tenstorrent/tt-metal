@@ -54,3 +54,11 @@ State log (times EST, 2026-12-09). Run 6336 started 11:18.
 - Next: write box1663.sh + new stage1663.sh, start it detached; patch drive1663.py (BUILD switch, dump hooks, noise
   sha check, stop path, lxr-fl only), job1663.sh (from t1588/job1588.sh), cmp1663.py (from t1542/cmp1542.py),
   chain1663.sh (under `ttp lock yyz2-d30u08`); launch detached; hand off `waiting` on it.
+
+## 11:51 EST: staging by fetch on the lane runs (stage1663b)
+- `stage1663.sh` rewritten (retries; tree by `-c --copy-dest`; transformer_ref fetched on the box from public
+  Hugging Face by `box1663.sh`, judged by blx04's sha256 list; only the adapter copied). Started detached as
+  `stage1663b` at 11:46 EST: `STAGE1663 SMALL OK (14912 tree files here)` at 11:46:47; fetch + adapter copy run.
+  rc file: tt-project/state/runs/6336/stage1663b.rc; done line `STAGE1663 OK`, marker `$T/DONE-stage1663`.
+- Still to write: drive1663.py patch (dump hooks, build switch, stop path), job1663.sh, cmp1663.py, chain1663.sh.
+- Next: write those, commit, `ttp detach --idle-ok "waits on the lane job" chain1663 -- bash tt-project/t1663/chain1663.sh`.
