@@ -32,8 +32,11 @@ constexpr DataFormat y_format   = static_cast<DataFormat>(UNPACK_B_IN);
 constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
 constexpr std::uint32_t tile    = llk::default_tile_dim;
 
-inline constexpr auto& x_spec   = llk::l1_spec<tile, TILES * tile, x_format>;
-inline constexpr auto& y_spec   = llk::l1_spec<tile, TILES * tile, y_format>;
+// The harness configures a 32-bit input buffer to unpack to Dest when Dest is 32-bit (its unpack_to_dest rule): LLK 2.0
+// takes that from the spec (an L1Format; copy goes straight to Dest only for a 32-bit format with a 32-bit Dest), as
+// U04's copy tests do (llk-regen TI-5, INT-1).
+inline constexpr auto& x_spec   = llk::l1_spec<tile, TILES * tile, llk::L1Format {.format = x_format, .unpack_to_dest = true}>;
+inline constexpr auto& y_spec   = llk::l1_spec<tile, TILES * tile, llk::L1Format {.format = y_format, .unpack_to_dest = true}>;
 inline constexpr auto& out_spec = llk::l1_spec<tile, TILES * tile, out_format>;
 inline constexpr auto& acc_spec = llk::dst_spec<tile, TILES * tile, llk::kernel_dest_format>;
 constexpr llk::pack_modifiers added {.l1_acc = llk::Toggle::On};

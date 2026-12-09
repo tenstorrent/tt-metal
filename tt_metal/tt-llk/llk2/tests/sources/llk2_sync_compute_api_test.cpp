@@ -37,7 +37,10 @@ std::uint32_t math_sync_tile_dst_index = 0;
 constexpr DataFormat in_format  = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
 
-inline constexpr auto& in_spec  = llk::l1_spec<ROWS, COLS, in_format>;
+// The harness configures a 32-bit input buffer to unpack to Dest when Dest is 32-bit (its unpack_to_dest rule): LLK 2.0
+// takes that from the spec (an L1Format; copy goes straight to Dest only for a 32-bit format with a 32-bit Dest), as
+// U04's copy tests do (llk-regen TI-5, INT-1).
+inline constexpr auto& in_spec  = llk::l1_spec<ROWS, COLS, llk::L1Format {.format = in_format, .unpack_to_dest = true}>;
 inline constexpr auto& out_spec = llk::l1_spec<ROWS, COLS, out_format>;
 
 constexpr std::uint32_t row_a      = 0;                       // Dest tensor A: the first half of Dest
