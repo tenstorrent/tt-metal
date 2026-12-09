@@ -367,6 +367,11 @@ class Sp4Backend:
             drive_mesh(gens[0], self.resolve_mesh)
         else:
             drive_lockstep(gens, self.resolve_lockstep)
+        for v in self.views:
+            if hasattr(
+                v, "end_chunk"
+            ):  # P0: per-chunk tensors of the view that are dead once every layer has run the chunk (views without the hook: nothing)
+                v.end_chunk(inputs)
         self._n = inputs.chunk.end
         self.timings[f"chunk{inputs.chunk.index}_s"] = time.perf_counter() - t0
 

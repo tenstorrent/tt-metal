@@ -40,7 +40,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import ple as plem
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import ple_rows as plr
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import sp4
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill.moe import CALL, PrefillMoe, PrefillMoeOpts
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_prefill import QsaPrefill
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_prefill import PrepStore, QsaPrefill
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import Unit
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -48,6 +48,8 @@ HID = 2048
 HC_ENV, MOE_ENV = "QWEN4_PREFILL_HC", "QWEN4_PREFILL_MOE"
 EAGER_ENV = "QWEN4_SP4_EAGER_CONSTS"  # 1 (default): every ``MeshIO._const`` row is created at attach, before any trace capture; 0 = the old lazy order (A/B only: it is the aliasing bug)
 KEEP_PREP_ENV = "QWEN4_SP4_KEEP_PREP"  # 1 = keep the QSA per-(p0, n) cos/sin/mask tables across requests (the old behaviour: new tables after a capture are persistent allocations); default: freed per request
+P0_ENV = "QWEN4_PF_P0"  # 1 (default): P0 (D-441) the QSA prefill tables are ONE set per chunk shared by the 10 layers, freed when the chunk is done, block -> token expansion by repeat_interleave; 0 = the old order (per layer, kept to the request end, 0/1 matmul)
+EXPAND_ENV = "QWEN4_PF_EXPAND"  # "repeat" | "matmul": overrides the expansion choice of P0_ENV (bit-identical masks: 0 / 2**30 per token either way)
 HC_IMPLS: dict[str, Callable] = {
     "stock": hcm.HCPrefill
 }  # name -> class(mesh, host_w, wdtype=..., inject=...) with read / write
@@ -266,6 +268,12 @@ class LayerPF:
             kw = dict(sdpa_chunk=int(os.environ.get("QWEN4_PF_SDPA_CHUNK", "256")))
             if "QWEN4_PF_MASK_CHUNKS" in os.environ:
                 kw["mask_chunks"] = tuple(int(x) for x in os.environ["QWEN4_PF_MASK_CHUNKS"].split(","))
+            p0_on = os.environ.get(P0_ENV, "1") == "1"
+            kw["expand"] = os.environ.get(EXPAND_ENV, "repeat" if p0_on else "matmul")
+            if (
+                p0_on
+            ):  # the tables depend on (p0, n) and the pool shape only: one store per device view, shared by its QSA layers
+                kw["store"] = b.shared.setdefault(("pf_qsa_tables", id(mesh)), PrepStore())
             self.qp = QsaPrefill(
                 mesh, dec.mix.chain, mbd.qsa_weights_from_files(cfg, unit, chip), dec.cos, dec.sin, **kw
             )
@@ -497,6 +505,18 @@ class Sp4Ops:
             if L.qp is not None:
                 L.warm_consts()
         return len(self.io._const)
+
+    def end_chunk(self, ci):
+        """P0 (D-441): the chunk is through every layer, so its QSA position tables (keyed by (p0, n); the next chunk has other keys) are dead: free them now instead of at the request end
+        (7.0 GB/chip at a 15999 prompt, 40 GB at 32K, ``qsa_prefill.sparse_table_bytes``).  ``QWEN4_PF_P0=0`` (the old order) and ``KEEP_PREP_ENV`` = 1 (tables cached across requests) keep them.
+        """
+        free = os.environ.get(P0_ENV, "1") == "1" and os.environ.get(KEEP_PREP_ENV, "0") != "1"
+        for L in self.layers if free else ():
+            if L.qp is not None:
+                L.qp.free_prepared()
+        persist_guard.trace(
+            f"chunk{ci.chunk.index} end (QSA tables {'freed' if free else 'kept'})", self.io
+        )  # QWEN4_PERSIST_TRACE=1: the P0 window's DRAM gate
 
     def free_request(self):
         """Per-request tensors that outlive the request's chunks: the QSA position tables (``KEEP_PREP_ENV`` = 1 keeps them; an image request's tables are request-specific and never kept)."""

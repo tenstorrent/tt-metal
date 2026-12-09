@@ -146,6 +146,54 @@ def chunk_violation(p0: int, t: int, ctx: int, ratio: int = 4, topk: int = 512) 
     return None
 
 
+class PrepStore:
+    """The position-only tables of the sparse prefill (``QsaPrefill.prepare``) and the per-``lk`` expander matrices.  They depend on (p0, t) and the pool shape only, never on the layer:
+    the 10 QSA layers of one device view share ONE store (built once per chunk instead of 10 times) and ``Sp4Ops.end_chunk`` frees it when the chunk is done (P0, D-441).  A
+    ``QsaPrefill`` built without a store owns a private one (tests / benches: the old behaviour)."""
+
+    def __init__(self):
+        self.prep: dict = {}
+        self.expm: dict = {}
+        self.sig = self.cos = self.sin = None
+
+    def claim(self, sig, cos, sin):
+        """Layers may only share tables they would build identically: the first layer fixes (sig, cos, sin), later ones must match (a wrong shared table is silent corruption, so it is a hard error)."""
+        if self.sig is None:
+            self.sig, self.cos, self.sin = sig, cos, sin
+        elif (
+            sig != self.sig
+            or not (cos is self.cos or torch.equal(cos, self.cos))
+            or not (sin is self.sin or torch.equal(sin, self.sin))
+        ):
+            raise ValueError(
+                f"QsaPrefill layers sharing one PrepStore differ: {sig} vs {self.sig} (or their RoPE tables)"
+            )
+
+
+def sparse_table_bytes(p0: int, t: int, *, ctx: int, sdpa_chunk: int = 256, ratio: int = 4, topk: int = 512,
+                       blk_cols: int = BLK_COLS, expand: str = "matmul", seen_lk=()) -> dict:  # fmt: skip
+    """Bytes per chip of the device tables ``prepare`` (+ ``_expander``) keeps for the chunk (p0, t) in the SPARSE regime (p0 + t > DENSE_CTX), by name; the replicated mesh tensors are
+    counted once per chip.  ``seen_lk``: expander widths already resident (the expander is keyed by lk, built on first use; ``expand='repeat'`` has none).  Mirrors ``prepare``: tile-padded
+    bf16 (2 B) cmb [tp, lk], cos/sin rows and gate_w [sq, 4 -> 32], row-major zeros [tp, blk_cols] and src [tp, topk + 1], u32 cbcol [tp, 1], the 0/1 expander [lk/ratio, lk] bf16 (logical sizes, no DRAM page alignment: < 1 % more).
+    """
+    tp = _ceil(t, sdpa_chunk) if t > sdpa_chunk else _ceil(t, TILE)
+    lk = min(_ceil(p0 + t, sdpa_chunk), ctx)
+    rope = 64
+    sq = _ceil(p0 % TILE + tp, TILE)
+    nbp = _ceil(max((p0 % ratio + t) // ratio, 1), TILE)
+    out = {
+        "cmb": tp * _ceil(lk, TILE) * 2,
+        "zeros": tp * blk_cols * 2,
+        "src": tp * (topk + 1) * 2,
+        "cbcol": tp * 4,
+        "rope": 2 * tp * rope * 2 + 2 * sq * rope * 2 + 2 * nbp * rope * 2,
+        "gate_w": sq * TILE * 2,
+    }
+    if expand == "matmul" and lk not in seen_lk:
+        out["expander"] = _ceil(lk // ratio, TILE) * _ceil(lk, TILE) * 2
+    return out
+
+
 class QsaPrefill:
     def __init__(
         self,
@@ -167,6 +215,7 @@ class QsaPrefill:
         mm_cfg="auto",
         expand="matmul",
         glue="nlp",
+        store: PrepStore | None = None,
     ):
         """``chain`` = the QsaChipStock whose pool this prefill fills; ``w`` = the chip's QsaWeights shard (same host weights the chain was built from);
         cos_tab / sin_tab [positions, rope] bf16 (the chain's StepInputs tables)."""
@@ -219,7 +268,13 @@ class QsaPrefill:
         # slices of the chunk (that 2D config does not fit L1 at M >= 4096 for N >= 3136)
         self.mm_cfg, self.mm_rows, self._mm_pc = mm_cfg, 2048, {}
         # block -> token expansion of the selection mask: "repeat" = repeat_interleave on the row-major mask, "matmul" = bf16 matmul by a constant 0/1 matrix
-        self.expand, self._expm = expand, {}
+        self._store = (
+            store if store is not None else PrepStore()
+        )  # shared by the layers of a device view (P0) or private
+        self.expand, self._expm = expand, self._store.expm
+        self._store.claim(
+            (s.ctx, s.ratio, s.topk, s.block_rows, s.idx_heads, s.idx_dim, sdpa_chunk, expand, sparse), cos_tab, sin_tab
+        )
         self.ckc_norm = chain.ckc
         self.ckc_exp = ttnn.init_device_compute_kernel_config(
             dev.arch(),
@@ -256,7 +311,7 @@ class QsaPrefill:
         )
         self.grid = dev.compute_with_storage_grid_size()
         self.ring_flat = ttnn.experimental.view(chain.ring, (1, 1, s.users * TILE, s.idx_dim))
-        self._prep: dict = {}
+        self._prep: dict = self._store.prep
         self.t: dict = {}
 
     # ------------------------------------------------------------------ host-built per-chunk constants
