@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 """Teardown sanity, tt-metal ranks: does a job of tt-metal ranks end gracefully when one rank raises, or on a signal
 at tt-run?

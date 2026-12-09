@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for ttrun command-line utility."""
@@ -2351,6 +2351,47 @@ class TestJobOwnership:
                 job.proc.kill()
             job.proc.wait()
 
+    def test_rank_wrapper_enforces_stop_grace_during_exec(self, wrapper, tmp_path):
+        import signal
+        import subprocess
+        import time
+
+        # Hold the child inside execvp, with the close-on-exec pipe still open. No workload
+        # or wrapper test hook is needed. The marker means the child is ready for a stop.
+        shim = tmp_path / "hold_exec.so"
+        source = """
+            #include <fcntl.h>
+            #include <signal.h>
+            #include <unistd.h>
+            int execvp(const char *marker, char *const argv[]) {
+                signal(SIGTERM, SIG_IGN);
+                close(creat(marker, 0600));
+                for (;;) pause();
+            }
+        """
+        subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", shim], input=source, text=True, check=True)
+        marker = tmp_path / "before_exec"
+        proc = subprocess.Popen(
+            [wrapper, "--stop-grace", "1", "--", marker],
+            env={**os.environ, "LD_PRELOAD": str(shim)},
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not marker.exists():
+                assert proc.poll() is None and time.monotonic() < deadline, "child never entered execvp"
+                time.sleep(0.02)
+            proc.terminate()
+            _, err = proc.communicate(timeout=10)
+            assert proc.returncode == 128 + signal.SIGKILL, err
+            assert "did not exit within its stop grace" in err and "] up (" not in err, err
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+
     def test_rank_wrapper_stops_its_rank_when_its_daemon_dies(self, wrapper, monkeypatch, tmp_path):
         import signal
         import subprocess
@@ -3458,6 +3499,25 @@ class TestRankReport:
             assert report.checkpoint_id == checkpoint_id
         for invalid in (-1, 2**32, True, "17", None):
             assert m.RankReport.from_json(json.dumps(dict(frame, checkpoint_id=invalid))) is None
+
+    def test_reader_continues_after_invalid_numeric_fields(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+
+        from ttnn.distributed.tt_run.guard import LauncherGuard, ReportCode
+
+        frame = dict(version=1, code=ReportCode.PROGRAM_FAILED, rank=2, host="h", exit_code=7)
+        lines = [
+            json.dumps({**frame, key: invalid})
+            for key in ("version", "code", "rank", "exit_code", "signal", "checkpoint_state")
+            for invalid in ("1", True, 1.5, float("inf"))
+        ]
+        lines.append(json.dumps(frame))
+        guard = LauncherGuard()
+        guard._process = SimpleNamespace(stdout=BytesIO("\n".join(lines).encode()))
+        reports = []
+        guard._read_reports(reports.append)
+        assert [(r.code, r.rank, r.exit_code) for r in reports] == [(ReportCode.PROGRAM_FAILED, 2, 7)]
 
     def test_report_reads_from_the_guard_or_the_stop_line(self):
         from ttnn.distributed import ttrun as m
