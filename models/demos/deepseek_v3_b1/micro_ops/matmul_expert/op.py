@@ -120,7 +120,7 @@ def upload_lockstep_meta_tensors_multi_device(
         Each l1_addr is a single int — the same address on every (device, core).
     """
     num_cores = len(all_cores)
-    dram_alignment = ttnn._ttnn.bfp_utils.get_dram_alignment()
+    dram_alignment = ttnn._ttnn.bfp_utils.get_dram_alignment(mesh_device)
 
     offset_raw_bytes = offset_entries_per_core * 4
     offset_aligned = _align(max(offset_raw_bytes, dram_alignment), dram_alignment)
@@ -265,7 +265,7 @@ def create_expert_fmt_tensors(cts: list, mesh_device, core_grid, num_tiles_k: in
     all_cores = ttnn.corerange_to_cores(core_grid, row_wise=True)
     num_cores = len(all_cores)
     num_experts = len(cts)
-    dram_alignment = ttnn._ttnn.bfp_utils.get_dram_alignment()
+    dram_alignment = ttnn._ttnn.bfp_utils.get_dram_alignment(mesh_device)
 
     # Compute aligned per-core row sizes.  meta_words_per_expert × num_experts ×
     # 4 bytes/uint32 = fmt raw bytes per core.  num_experts × 4 = base raw.
@@ -466,7 +466,7 @@ def _build_program_for_device(
     cbs.append(cb4_desc)
 
     fmt_per_expert_bytes = dram_fmt_layout["fmt_per_expert_bytes"]
-    dram_alignment = ttnn._ttnn.bfp_utils.get_dram_alignment()
+    dram_alignment = ttnn._ttnn.bfp_utils.get_dram_alignment(a_tensor.device())
     cb_fmt_dram_page_size = _align(max(fmt_per_expert_bytes, dram_alignment), dram_alignment)
     cb_fmt_desc = ttnn.cb_descriptor_from_sharded_tensor(
         cb_fmt_dram,
@@ -1035,7 +1035,7 @@ def create_dram_expert_tensors_multi_device(
     num_subblocks_k_local = num_subblocks_k // k_parallel_per_bank
 
     # fmt double-buffer region appended after in1 region.
-    dram_alignment = ttnn._ttnn.bfp_utils.get_dram_alignment()
+    dram_alignment = ttnn._ttnn.bfp_utils.get_dram_alignment(mesh_device)
     tiles_per_block = subblock_k * subblock_n
     num_iterations_local = num_subblocks_k_local * (per_core_N // subblock_n)
     fmt_words_per_expert = num_iterations_local * _meta_words_for_tiles(tiles_per_block)

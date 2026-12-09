@@ -25,8 +25,8 @@ binary to DRAM (incompatible with trace capture); subsequent calls with
 the same args reuse the cached workload and skip that write — so the
 warmup call outside the trace is what makes capture-then-replay legal.
 
-For the worker-core path the GCB sender/receiver mapping comes from the
-production prefetcher_config.yaml, and a sub-device pins the consumer to
+For the worker-core path the GCB sender/receiver mapping comes from
+prefetcher_bh_mapping.py, and a sub-device pins the consumer to
 the receivers so it doesn't collide with dispatch cores.
 
 Page size matches what each path pushes per receiver per ring-block:
@@ -384,7 +384,7 @@ def test_bw_workercore_prefetcher(device, op_name, shape, transport):
     one warmup consumer call (drains 1 layer, primes the cached workload), then trace
     captures `trace_repeats` consumer ops (each drains one layer). Sub-device pins the
     consumer to the receivers to avoid dispatch-core collision. Sender/receiver
-    layout from `models/tt_transformers/tt/prefetcher/prefetcher_config.yaml`.
+    layout from `tests/ttnn/unit_tests/operations/transformers/prefetcher_bh_mapping.py`.
 
     `transport` delivers through a GlobalCircularBuffer or through one worker-sender PrefetcherPipe
     per sender, each one layer deep per receiver; both discard receivers wait and pop one page at a
@@ -400,9 +400,12 @@ def test_bw_workercore_prefetcher(device, op_name, shape, transport):
     page_size = _per_receiver_page_size_bytes()
     pages_per_layer = _RING_SIZE  # one page per ring position per layer per tensor
 
-    # Production sender/receiver layout (cols 0/7 senders, scattered receivers) from the
-    # YAML config. The naive row-major grid collides with dispatch cores on this hardware.
-    from models.tt_transformers.tt.prefetcher import generate_sender_receiver_mapping, ARCH_CONFIG
+    # Production sender/receiver layout (cols 0/7 senders, scattered receivers) from
+    # prefetcher_bh_mapping.py. The naive row-major grid collides with dispatch cores on this hardware.
+    from tests.ttnn.unit_tests.operations.transformers.prefetcher_bh_mapping import (
+        generate_sender_receiver_mapping,
+        ARCH_CONFIG,
+    )
 
     bh_cfg = ARCH_CONFIG["blackhole"]
     raw_mapping = generate_sender_receiver_mapping(num_receivers_per_sender=_NUM_RECV_PER_BANK)
