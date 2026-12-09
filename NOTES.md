@@ -359,3 +359,17 @@ Flash linear pins ([task 1633]): one of the two lands, for one request shape.
 Gap: text stays at 13.85 s against Parshwa's 13.54 s (0.31 s left; this landing gives text nothing). The stream
 target is 8.0 s; a first + last call is 14.91 s after the landing, 6.91 s left.
 Told sulphur: the commit to serve, the key and its off value, and that only this Flash rung changes.
+
+## Run 6316, 10:55 EST: landed, clean-up done
+
+- land3 ended rc 0 at 10:37 EST: PROOF pass on a3bcb6465a02 (post/PROOF-land2.txt: four frames hashes `same`),
+  `ttp push` landed S = a3bcb6465a025ac701ceda6d40c081f83eec21f0 (origin/ltx-rt tip, ancestor check rc 0).
+- Serve file line 1 is S (backup LTX-RT-SERVE.txt.bak-1209g), fasth3-serve-stale rc 0. `landed:` note sent; note to
+  sulphur filed as 3d9a69326d59e7ab.
+- FLASH-BEYOND.txt rows 3 and 5 carry their RESULT lines.
+- Lanes: this task's files removed from both lane folders (trees 4b4bad81c4ce and a3bcb6465a02, t1633/, env files,
+  out/fl1633*); ledger #8560, #8577, #8651, #8652, #8708, #8709 closed. The failed job's log is kept at
+  /home/smarton/fasth3/data/t1633/out/fl1633d/run.log. Data folder recorded as ledger #8714 (blx04, ends in 5 days).
+- Land worktree /home/smarton/fasth3/data/t1633/land removed (clean, landed); stage/ removed.
+- Correction to the draft above: on the text job the base ran at host load 4.3-4.4 and the balanced arm at 8.2-10.2.
+- Nothing left for this task.
