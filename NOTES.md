@@ -54,3 +54,22 @@ See the end of this file ("State now").
 - Next step: write both, compile-check, commit as notes; when READY exists: read it, `ttp occupancy yyz2-d30u08 --step
   test`, stage tree 4d95a9387816 (`stage1588.sh tree`), driver, job script and the two latents under in/t1592/, run one
   job of at most 570 s under `ttp lock yyz2-d30u08 -- ssh ...` (detached), then rows with partialclip1549's measures.
+
+## State now (01:30 EST 12-09, after the 6th compaction)
+- Landed on origin/ltx-rt: 6277c21c0798, c86b8d40dded (the two test follow-ups). On the task branch, not landed: code
+  4d95a9387816 (`H3_VAE_DECODER_MM_FIDELITY=attn`, opt-in), lands only with step 4 if the rule holds.
+- Notes commit c6b3f2c7b9d2: `tt-project/t1592/drive_t1592.py` (decode-only driver; plan tokens `warmvae` or
+  `latent:mode:n[:tag]`, modes off / hifi4 / attn by the key, qkvout / sdpa / ff hand-set) and
+  `tt-project/t1592/job1592.sh` (box side, after job1588.sh; `run <tag> <budget 150..570> <label> <tasks file>`; needs
+  the lane's READY, `in/t1592/{drive_t1592.py,ref.npy,m10.npy}`, a `tasks/<file>` with `T1592_PLAN=` and
+  `T1592_TREE=tree-4d95a9387816`; exit 0 done, 7 send again (resumes), 75 busy, 6 failed).
+- Lane yyz2-d30u08: no READY marker at 01:25 EST; task 1588's proof job ended rc 0 at 01:13 EST, its ready script
+  (run 6038, ready1588) writes the marker once its chain's compare ends.
+- Order o634 (user msg 4379): the decode job goes to the yyz2 lane, no blx04 job was submitted.
+- Next: stage (no device): `tt-project/t1588/stage1588.sh tree 4d95a9387816`; rsync driver, job script and the two
+  latents (t1437 `p2-latent-video.npy` -> `in/t1592/ref.npy`, t1125 `m025-ex4i-10-f8-t-s44.lat.npy` -> `in/t1592/m10.npy`)
+  and `tasks/t1592.env`. When READY exists: `ttp occupancy yyz2-d30u08 --step test`, then
+  `ttp detach dec1592 --idle-ok "waits on the yyz2-d30u08 lock" -- ttp lock yyz2-d30u08 -- ssh -o BatchMode=yes
+  yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/in/t1592/job1592.sh run <tag> 570 dec1592 t1592.env`.
+  Plan: `warmvae,ref:off:1,ref:hifi4:1,ref:attn:1,m10:off:4:a,m10:hifi4:4:a,m10:attn:4:a,m10:attn:4:b,m10:hifi4:4:b,m10:off:4:b`.
+  Then copy `out/dec1592/ref-*.yuv` and the json files back, rows by partialclip1549's conventions through fasth3-cpu.
