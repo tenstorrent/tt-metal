@@ -25,6 +25,7 @@ void kernel_main() {
     constexpr uint32_t staging_l1_addr = get_compile_time_arg_val(9);
     constexpr uint32_t results_l1_addr = get_compile_time_arg_val(10);
     constexpr uint32_t dma_read_cap = get_compile_time_arg_val(11);
+    constexpr uint32_t num_receivers = get_compile_time_arg_val(12);
 
     const uint32_t drisc_ack_addr = get_arg_val<uint32_t>(0);
     const uint32_t drisc_x = get_arg_val<uint32_t>(1);
@@ -92,12 +93,12 @@ void kernel_main() {
         sd[6] = blk_bytes;
         sd[7] = window_blocks;
         sd[8] = chunks_per_call;
-        sd[9] = 4u;  // num_receivers = 4, max_coalesce = 0
+        sd[9] = num_receivers;  // num_receivers (1..4), max_coalesce = 0
         volatile tt_l1_ptr uint16_t* xy16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(staging_l1_addr + 40u);
-        for (uint32_t r = 0; r < 4u; ++r) {
+        for (uint32_t r = 0; r < num_receivers; ++r) {
             xy16[r] = recv_xy[r];
         }
-        for (uint32_t r = 4u; r < 8u; ++r) {
+        for (uint32_t r = num_receivers; r < 8u; ++r) {
             xy16[r] = 0u;
         }
         sd[14] = (per_e & 0xFFFFu) | ((n_load & 0xFFFFu) << 16);

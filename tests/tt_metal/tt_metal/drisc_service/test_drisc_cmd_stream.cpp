@@ -9,7 +9,7 @@
 //   - window == 0: direct cumulative GRANT mode
 //   - window > 0:  ring-ACK mode
 //   - descriptor dma_read_cap (3 and default 0 -> 4)
-//   - scatter fan factors (1, 2, 4)
+//   - scatter fan factors: explicit (1, 2, 4) and auto (0 -> clamp(CHUNK_SIZE / blk, 1, min(4, nrecv)))
 //
 // Requires Blackhole silicon with TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0 (set automatically
 // by the fixture if unset) so Metal does not hold exclusive DRISC seat locks.
@@ -18,11 +18,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <fmt/format.h>
@@ -219,7 +221,12 @@ protected:
     }
 
     uint32_t run_verify_case(
-        const ScatterGeomSpec& m, uint32_t fan, uint32_t num_calls, bool grant_mode, uint32_t dma_read_cap) {
+        const ScatterGeomSpec& m,
+        uint32_t fan,
+        uint32_t num_calls,
+        bool grant_mode,
+        uint32_t dma_read_cap,
+        uint32_t num_receivers = 4u) {
         const uint32_t unreserved_l1 =
             static_cast<uint32_t>(mesh_->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1));
         const uint32_t sent_l1_addr = (unreserved_l1 + 0x1FFFu) & ~0xFFFu;
@@ -236,9 +243,12 @@ protected:
 
         // Zero Tensix SENT / results and DRISC ACK/GRANT slots before launch.
         const std::array<uint32_t, 4> zeros4 = {0, 0, 0, 0};
-        for (uint32_t i = 0; i < 64u; ++i) {
-            umd_cluster_->write_to_device(zeros4.data(), 16, chip_, tensix_translated_[i], sent_l1_addr);
-            umd_cluster_->write_to_device(zeros4.data(), 16, chip_, tensix_translated_[i], results_l1_addr);
+        for (uint32_t s = 0; s < 16u; ++s) {
+            for (uint32_t r = 0; r < num_receivers; ++r) {
+                const uint32_t i = s * 4u + r;
+                umd_cluster_->write_to_device(zeros4.data(), 16, chip_, tensix_translated_[i], sent_l1_addr);
+                umd_cluster_->write_to_device(zeros4.data(), 16, chip_, tensix_translated_[i], results_l1_addr);
+            }
         }
         umd_cluster_->l1_membar(chip_, {tensix_translated_.begin(), tensix_translated_.end()});
 
@@ -258,8 +268,11 @@ protected:
         }
 
         std::set<tt::tt_metal::CoreRange> ranges;
-        for (const auto& c : tensix_logical_) {
-            ranges.insert(tt::tt_metal::CoreRange(c, c));
+        for (uint32_t s = 0; s < 16u; ++s) {
+            for (uint32_t r = 0; r < num_receivers; ++r) {
+                const auto& c = tensix_logical_[s * 4u + r];
+                ranges.insert(tt::tt_metal::CoreRange(c, c));
+            }
         }
         const tt::tt_metal::CoreRangeSet core_set(ranges);
 
@@ -278,6 +291,7 @@ protected:
             staging_l1_addr,
             results_l1_addr,
             dma_read_cap,
+            num_receivers,
         };
         auto k = tt::tt_metal::CreateKernel(
             program,
@@ -299,7 +313,7 @@ protected:
                 const auto& tc = tensix_translated_[s * 4u + r];
                 xy_packed[r] = (static_cast<uint32_t>(tc.y) << 6) | static_cast<uint32_t>(tc.x);
             }
-            for (uint32_t r = 0; r < 4u; ++r) {
+            for (uint32_t r = 0; r < num_receivers; ++r) {
                 std::vector<uint32_t> rt = {
                     l1::stream_ack_addr(slot, r),
                     static_cast<uint32_t>(seat.translated.x),
@@ -344,7 +358,7 @@ protected:
         uint32_t total_errs = 0u;
         const uint32_t expected_consumed = num_calls * m.n_load * m.per_e;
         for (uint32_t s = 0; s < 16u; ++s) {
-            for (uint32_t r = 0; r < 4u; ++r) {
+            for (uint32_t r = 0; r < num_receivers; ++r) {
                 std::array<uint32_t, 4> out{};
                 umd_cluster_->read_from_device(out.data(), chip_, tensix_translated_[s * 4u + r], results_l1_addr, 16);
                 total_errs += out[2];
@@ -352,6 +366,111 @@ protected:
             }
         }
         return total_errs;
+    }
+
+    // Proves DRISC resolved scatter_fan=0 to `expected_fan` via credit coupling on seat 0:
+    //   1. Grant receivers [0, expected_fan - 1) -> receiver 0 must stay at SENT=0 (proves fan >= expected_fan).
+    //   2. Grant receiver expected_fan - 1       -> receivers [0, expected_fan) must reach SENT=1 while
+    //      [expected_fan, num_receivers) stay at SENT=0 (proves fan <= expected_fan).
+    //   3. Grant remaining receivers and confirm stream drains cleanly.
+    void verify_auto_fan_resolution(uint32_t blk_bytes, uint32_t num_receivers, uint32_t expected_fan) {
+        const auto& seat = seats_[0];
+        const uint32_t slot = dev_slots_[0];
+        const uint32_t unreserved_l1 =
+            static_cast<uint32_t>(mesh_->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1));
+        const uint32_t sent_l1_addr = (unreserved_l1 + 0x1FFFu) & ~0xFFFu;
+        const uint32_t ring_l1_base = (sent_l1_addr + 0x5FFFu) & ~0x3FFFu;
+
+        const uint32_t zero = 0u;
+        for (uint32_t r = 0; r < num_receivers; ++r) {
+            umd_cluster_->write_to_device(&zero, sizeof(zero), chip_, tensix_translated_[r], sent_l1_addr);
+            umd_cluster_->write_to_device(&zero, sizeof(zero), chip_, seat.translated, l1::stream_ack_addr(slot, r));
+        }
+        umd_cluster_->l1_membar(chip_, {tensix_translated_.begin(), tensix_translated_.begin() + num_receivers});
+
+        uint32_t seq = 0u;
+        umd_cluster_->read_from_device(
+            &seq, chip_, seat.translated, abi::L1CommandBlockLayout::doorbell_addr(slot), sizeof(seq));
+
+        const uint32_t desc_addr = l1::stream_desc_addr(slot, seq & 3u);
+        const uint32_t loads_addr = l1::stream_loads_addr(slot);
+        const uint32_t q_addr = abi::L1CommandBlockLayout::command_queue_addr(slot) + (seq & 7u) * 24u;
+
+        abi::StreamDesc sd{};
+        sd.dram_src_base = kDramSrcBase;
+        sd.dram_recv_stride = 8u * blk_bytes;
+        sd.dram_layer_blocks = loads_addr;
+        sd.recv_l1_base = ring_l1_base;
+        sd.recv_sent_l1_addr = sent_l1_addr;
+        sd.block_bytes = blk_bytes;
+        sd.window_blocks = 0u;  // GRANT mode
+        sd.total_blocks = 1u;
+        sd.num_receivers = static_cast<uint16_t>(num_receivers);
+        for (uint32_t r = 0; r < num_receivers; ++r) {
+            sd.recv_noc_xy[r] =
+                static_cast<uint16_t>((tensix_translated_[r].y << 6) | tensix_translated_[r].x);
+        }
+        sd.per_e = 1u;
+        sd.n_load = 1u;
+        sd.scatter_fan = 0u;  // auto
+        sd.dma_read_cap = 3u;
+
+        abi::KernelCommand kc{};
+        kc.src_addr = desc_addr;
+        kc.dst_addr = 0u;  // init_seq = 0
+        kc.dst_noc_xy_addr = static_cast<uint16_t>(static_cast<uint32_t>(abi::CMD_STREAM) << abi::CMD_KIND_SHIFT);
+
+        const uint32_t load0 = 0u;
+        umd_cluster_->write_to_device(&load0, sizeof(load0), chip_, seat.translated, loads_addr);
+        umd_cluster_->write_to_device(&sd, sizeof(sd), chip_, seat.translated, desc_addr);
+        umd_cluster_->write_to_device(&kc, sizeof(kc), chip_, seat.translated, q_addr);
+        umd_cluster_->l1_membar(chip_, {seat.translated});
+        const uint32_t next_seq = seq + 1u;
+        umd_cluster_->write_to_device(
+            &next_seq, sizeof(next_seq), chip_, seat.translated, abi::L1CommandBlockLayout::doorbell_addr(slot));
+
+        const uint32_t grant1 = 1u;
+        // Step 1: grant strictly fewer than expected_fan receivers -> none should fire yet.
+        for (uint32_t r = 0; r + 1u < expected_fan; ++r) {
+            umd_cluster_->write_to_device(&grant1, sizeof(grant1), chip_, seat.translated, l1::stream_ack_addr(slot, r));
+        }
+        if (expected_fan > 1u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            uint32_t sent0 = 0u;
+            umd_cluster_->read_from_device(&sent0, chip_, tensix_translated_[0], sent_l1_addr, sizeof(sent0));
+            EXPECT_EQ(sent0, 0u) << "blk=" << blk_bytes << " nrecv=" << num_receivers
+                                 << " expected_fan=" << expected_fan << " fired before full group granted";
+        }
+
+        // Step 2: grant receiver (expected_fan - 1) -> [0, expected_fan) must all fire, rest remain 0.
+        umd_cluster_->write_to_device(
+            &grant1, sizeof(grant1), chip_, seat.translated, l1::stream_ack_addr(slot, expected_fan - 1u));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        for (uint32_t r = 0; r < expected_fan; ++r) {
+            uint32_t sent = 0u;
+            do {
+                umd_cluster_->read_from_device(&sent, chip_, tensix_translated_[r], sent_l1_addr, sizeof(sent));
+            } while (sent < 1u && std::chrono::steady_clock::now() < deadline);
+            EXPECT_EQ(sent, 1u) << "blk=" << blk_bytes << " nrecv=" << num_receivers
+                                << " expected_fan=" << expected_fan << " r=" << r;
+        }
+        for (uint32_t r = expected_fan; r < num_receivers; ++r) {
+            uint32_t sent = 0u;
+            umd_cluster_->read_from_device(&sent, chip_, tensix_translated_[r], sent_l1_addr, sizeof(sent));
+            EXPECT_EQ(sent, 0u) << "blk=" << blk_bytes << " nrecv=" << num_receivers
+                                << " expected_fan=" << expected_fan << " unexpected send to r=" << r;
+        }
+
+        // Step 3: grant remaining receivers and wait for done_count to advance.
+        for (uint32_t r = expected_fan; r < num_receivers; ++r) {
+            umd_cluster_->write_to_device(&grant1, sizeof(grant1), chip_, seat.translated, l1::stream_ack_addr(slot, r));
+        }
+        uint32_t done = 0u;
+        do {
+            umd_cluster_->read_from_device(&done, chip_, seat.translated, l1::SCRATCH + 32u, sizeof(done));
+        } while (static_cast<int32_t>(done - next_seq) < 0 && std::chrono::steady_clock::now() < deadline);
+        EXPECT_GE(static_cast<int32_t>(done - next_seq), 0)
+            << "blk=" << blk_bytes << " nrecv=" << num_receivers << " failed to drain";
     }
 
     std::shared_ptr<tt::tt_metal::distributed::MeshDevice> mesh_;
@@ -386,6 +505,28 @@ TEST_F(DriscCmdStreamTest, ScatterAndCreditModesVerify) {
             const uint32_t errs = run_verify_case(m, fan, /*num_calls=*/2u, /*grant_mode=*/true, /*dma_read_cap=*/3u);
             EXPECT_EQ(errs, 0u) << m.name << " fan=" << fan;
         }
+    }
+}
+
+TEST_F(DriscCmdStreamTest, AutoScatterFanResolutionAndVerify) {
+    struct AutoCase {
+        ScatterGeomSpec geom;
+        uint32_t num_receivers;
+        uint32_t expected_fan;
+    };
+    const std::array<AutoCase, 4> cases = {{
+        {{"auto_9k", 9216u, 8u, 4u, 16u}, 4u, 2u},       // floor(24 KB / 9 KB) = 2
+        {{"auto_13k5", 13824u, 8u, 4u, 16u}, 4u, 1u},    // floor(24 KB / 13.5 KB) = 1
+        {{"auto_2k_r3", 2048u, 8u, 4u, 16u}, 3u, 3u},    // capped by num_receivers = 3
+        {{"auto_28k", 28672u, 4u, 4u, 8u}, 4u, 1u},      // block > 24 KB -> 1
+    }};
+
+    for (const auto& c : cases) {
+        init_dram_pattern(c.geom);
+        verify_auto_fan_resolution(c.geom.blk_bytes, c.num_receivers, c.expected_fan);
+        const uint32_t errs = run_verify_case(
+            c.geom, /*fan=*/0u, /*num_calls=*/2u, /*grant_mode=*/true, /*dma_read_cap=*/3u, c.num_receivers);
+        EXPECT_EQ(errs, 0u) << c.geom.name << " nrecv=" << c.num_receivers;
     }
 }
 
