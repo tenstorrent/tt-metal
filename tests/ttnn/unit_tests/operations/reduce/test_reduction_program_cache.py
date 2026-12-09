@@ -27,6 +27,7 @@ import torch
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_numeric_metrics, merge_gate_subset
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0
 
 
 @pytest.fixture
@@ -456,3 +457,17 @@ def test_welford_cache_reuse_across_scalars(device, isolate_program_cache, op, d
             )
 
     assert device.cache_entries_counter.total == 2
+
+
+@pytest.mark.merge_gate
+@pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
+def test_var_width_shard_cache_reuse_across_scalars(device, isolate_program_cache):
+    # Eight shards with eight tiles each: the leaf fits in a single accumulation block.
+    values = torch.randn((32, 2048), generator=torch.Generator().manual_seed(69121))
+    reference = values.double().var(dim=-1, keepdim=True, correction=0)
+    tensor = ttnn.from_torch(values, layout=ttnn.TILE_LAYOUT, device=device)
+    for scalar in (1.0, -2.5, 0.0):
+        with device.cache_entries_counter.measure():
+            result = ttnn.var(tensor, dim=-1, keepdim=True, correction=False, scalar=scalar)
+        torch.testing.assert_close(ttnn.to_torch(result).double(), reference * scalar**2, rtol=1e-5, atol=1e-7)
+    assert device.cache_entries_counter.total == 1
