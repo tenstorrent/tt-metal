@@ -163,7 +163,26 @@ class PagedIdx:
         if p0 // PAGE + n > len(row):
             raise ValueError(f"chunk of {n_blocks} blocks at token {p0} runs past the lane's {len(row)} logical pages")
         out = idx_pool.chunk_pages(row, int(p0), int(n_blocks), owner=owner)
+        if owner:
+            self._refuse_shared(owner_pair, out, p0)
         return out.astype(np.int32)
+
+    def _refuse_shared(self, pair: int, pages, p0: int) -> None:
+        """No copy-on-write exists: a page the prefix index holds, or that another lane maps, is shared BY ID with every mapper and the cache, so a write to it would corrupt all of them silently.  A hit lane's
+        writers start at ``resume`` (page aligned) and a cold lane's pages are indexed only at ``commit`` (after its last chunk), so a chunk write never meets one; this makes a violation loud (host side, before the upload).
+        """
+        pool = self.pair_pool(pair)
+        held, refs = getattr(pool, "held", None), getattr(pool, "lane_refs", None)
+        if held is None or refs is None:
+            return  # the P1 ``PairPool`` (no prefix cache): a page has one owner
+        ids = np.asarray(pages, dtype=np.int64)
+        ids = ids[ids >= pool.reserved]
+        with pool.lock:
+            bad = ids[held[ids] | (refs[ids] > 1)]
+        if len(bad):
+            raise ValueError(
+                f"paged index write at token {p0} targets page(s) {bad[:4].tolist()} shared with the prefix cache or another lane (a hit lane writes from its resume position on)"
+            )
 
     def chunk_tables(self, owner_pair: int, user: int, p0: int, n_blocks: int, device_pairs) -> list:
         """One torch int32 ``[1, n]`` page table per device (``device_pairs[d]`` = the DP pair of device d): the ``page_table`` argument of ``paged_fill_cache`` (``batch_idx=0``)."""
