@@ -110,3 +110,26 @@
    8e3d4329a8e59a992f540a006d961d7af454c960 from a `-land` branch, the `landed:` note, the note to sulphur.
    A line misses: no landing, the proposal with rows, seconds and pairs.
 6. `ttp obligation progress o569` before 21:40 EST 12-08; `ttp obligation receipt o569` once checked.
+
+## State 20:20 EST 12-08 (run 5907): job A read
+
+- Job A = blx04 broker job 282, ended rc 0 at 20:03 EST 12-08; records `/home/smarton/fasth3/data/t1549/out/O/`
+  (`arms.jsonl`, `setup.jsonl`, `<arm>.json`, `<arm>.yuv`, `run.log`). Tree: the code commit
+  8e3d4329a8e59a992f540a006d961d7af454c960 (task branch only, not on origin/ltx-rt). Host load 66-70 during the job.
+- L1 bytes hold: `ref-off` 02a7562c, `ref-default` d1e73dfa, `o-off` e9df60f2, `o-default` 68f6c408: task 1546's
+  bytes exactly, so its rows stand (text 0.3990, leaves 0.2515, sharpness 167.23, luma 118.65). Same again in the `:b` arms.
+- L3(a), 10 s 1344x768 (Mystic device rows of task 1430, 243 frames), profile `total`, first decode dropped:
+  served 1.093, 1.091, 1.088 s (and 1.086 in the `:b` arm); HiFi4 1.494, 1.510, 1.506 s (1.503 `:b`; first 1.495).
+  Added: +0.41 s, over L3(c)'s +0.25 s, so only L3(b) can land. ErosMax 10 s: 1.088 against 1.497 s.
+  4 s: served 0.502-0.516, HiFi4 0.682-0.699 (+0.18 s).
+  Where: the phase that waits for the device's output (`readback_join` 0.36-0.39 s to 0.72-0.80 s at 10 s; 0.18 to
+  0.31-0.37 s at 4 s); host phases (prep, upload, blend) unchanged; `device_synced` false, so the device share is
+  read from that wait, not from a synced device phase.
+- L3(b) programs: the driver's `warm` (the pipeline's `_warm_decode` on one decode unit of the 1344x768 canvas):
+  served 63 programs, HiFi4 +5 programs in 0.28 s, both again 0. Every later HiFi4 decode added 0 programs, and
+  every switch back and forth (`:b` arms) 0. `ref-off` run 0 added 20 programs: the first 4 s decode of the
+  process (multi-wave programs the one-unit warm does not make; the driver loads with `warmup=False`); the HiFi4
+  decode right after added 0, so those 20 are shared by both fidelities. Not yet shown: the pipeline's own
+  `_warm_vae_decode` on the head to be pushed (job B).
+- Other models, both decodes repeat: HyperFlow 4 s `hf` ddbfff36 / 3bc54c50; ErosMax 10 s `em` 668f4c32 / 065893dc;
+  Mystic 10 s `m10` d85c31bf / 34c70de1. Rows: next.
