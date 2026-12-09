@@ -237,3 +237,35 @@ Left (in order):
    note, the note to sulphur (one more warm-up shape, no switch), LTX-RT-SERVE.txt line 1 (backup .bak-1209p).
 4. `CHAIN1667 FAILED: <step>`: last 20 lines and first error line of `/home/smarton/fasth3/data/t1667/chain/<tag>.log`, fix,
    launch the same command again (it resumes from the state file).
+
+## Run 6422 (17:31-17:50 EST 12-09): chain4 failed at device open, soak gate added, chain5 launched
+- chain4's job timing-1 on yyz2-d30u08 (17:30:56 EST) failed 16 s in, at device open: first error line
+  `RuntimeError: Query mappings failed on device 0 (0000:01:00.0): No such device` (distributed.py:631); nothing
+  rendered, no leaf built. Its log: `/home/smarton/fasth3/data/t1667/chain/timing-1.failed-1731.log`.
+- Cause, read on the box: Quad's tray-test soak (`/mnt/raid/smarton/traytest-land-9af668cd-d30u08-1209T2031`,
+  reliability.sh pid 603993) began a step at 17:28:10 EST (chip reset first) and no Quad task has held
+  `ttp lock yyz2-d30u08` since 17:15 EST, so the lock read free. The soak yields only on a `--yield` request, which
+  Quad's side writes for the lock's holder (seen for tasks 1668, 1669, 1672: the request comes 1-2.5 min after the hold
+  starts, the soak then ends its step, resets, and writes `relwork/log/YIELDED`, about 100-130 s later).
+  The job body's holders check saw nothing: during the reset no process has a chip open.
+- Fix (tt-project commit b181bda03fbd, job1667.sh and chain1667.sh): before the device opens the job waits under the
+  lock, at most 300 s, until a live soak has written YIELDED (who has 1667, or YIELDED kept 150 s of the hold); else it
+  exits 76 with nothing opened; the chain sends the job again after 120 s, three times at most (then
+  `CHAIN1667 FAILED: job <arm> rc=76`). The job's budget runs from the gate's end.
+- I did not call Quad's `reliability.sh --yield`. Note to Quad fca59bf1bc8a1528 asks that the soak hold the lock again.
+- Not moved to yyz2-c21u08: it has no `transformer_ref` (62 G) and no leaf (63 G) with 175 G free, and task 1659's CPU
+  render keeps its load near 27; yyz2-d30u08 has everything staged.
+- State file: `stage rc=0` removed (so the new job1667.sh is staged again) and the failed tag renamed
+  `x-timing-1 rc=6 ...` (backup `state.bak-6422`), so the arm has its four tags again.
+- Chain: `ttp detach t1667-chain5 --idle-ok ... -- bash tt-project/t1667/chain1667.sh 4ffa7ad671bf...` (pid 3510530),
+  log `tt-project/state/runs/6422/t1667-chain5.log`, rc `tt-project/state/runs/6422/t1667-chain5.rc`. Launched
+  17:46 EST behind task 1672 (it held the lock since 17:41 EST). d30u08's host load was 40 at 17:43 EST (Quad's CPU
+  test shards): the timing row carries its load; a row taken at a load over 16 is said so.
+- No clip measured yet. The rung is not landed (land head 4ffa7ad671bf, checks passed in run 6411).
+
+### Next step (a wake, when `ttp detach --check tt-project/state/runs/6422/t1667-chain5.rc` passes)
+1. `tail -n 30 tt-project/state/runs/6422/t1667-chain5.log; cat /home/smarton/fasth3/data/t1667/out/timing/done`.
+2. `CHAIN1667 FAILED: job <arm> rc=76`: the soak did not yield in three holds: read `ttp note --status fca59bf1bc8a1528`
+   and the soak's log; if the soak is gone or holds the lock again, launch the same command again.
+   Any other FAILED: last 20 lines and first error line of `/home/smarton/fasth3/data/t1667/chain/<tag>.log`, fix, again.
+3. DONE: as in "Next step" of the run 6411 section (FIRST note, difference video and crops, rule, then land or proposal).
