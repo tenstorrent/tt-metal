@@ -5870,8 +5870,22 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   | d1 | il_head_m32 | pcn 122 ibw 2 | 1021.7 | 907.2 | 929.1 | **1.100** | **1.126** |
   | d1 | tra_m32 | pcn 1 ibw 8 | 14.50 | 14.63 | 15.53 | 0.934 | 0.991 |
 
-  Two moved picks regress: il_head_m32 on d1 (pcn 122 ibw 2, 16 cores: priced 805, measured 1022) and tra_m32 on d0
-  (+1.0 %). Mechanisms: §4 NTP-3 / NTP-1.
+- **Validation, one Galaxy chip** (exabox 266973, bh-glx-110-a09u14 chip 0, TDP cap 75 W (TDP_LIMIT_MAX 0x4b), columns
+  1, 3-7, 10-16; old = this tree with `1D_ILQ=0`, the old price and pick on this chip):
+
+  | case | new pick | new | old (pick) | tt best | new / tt | new / old | AICLK |
+  |---|---|---|---|---|---|---|---|
+  | il_q27_inproj_m32 | pcn 3 ibw 5 | 58.58 | 61.62 (pcn 5 ibw 8) | 60.68 | 0.965 | 0.951 | 1.348 |
+  | il_q27_inproj_m128 | pcn 2 ibw 16 | 85.05 | 87.85 (pcn 2 ibw 32) | 86.55 | 0.983 | 0.968 | 1.064 |
+  | il_head_m32 | pcn 18 ibw 20 | 890.3 | 870.1 (pcn 20 ibw 10) | 876.7 | **1.016** | **1.023** | 1.339 |
+  | tra_m32 | pcn 2 ibw 16 | 13.97 | 13.39 (pcn 2 ibw 8) | 14.20 | 0.983 | **1.043** | 1.348 |
+
+  il_q27_inproj meets the bar on every die and chip (at or below tt's best and the old pick). Moved picks that regress:
+  il_head_m32 on QB2 d1-d3 (pcn 122 ibw 2, 16 cores: priced 805, measured 1022; +12.6 % vs old) and on the Galaxy
+  chip (pcn 18 ibw 20, 360 requests per reader per block: +2.3 %), §4 NTP-3; tra_m32 on QB2 d0 (+1.0 %) and on the
+  Galaxy chip (pcn 2 ibw 16 vs ibw 8: +4.3 % vs old, still 0.983 of tt), §4 NTP-1 (the deep / short-K residual).
+  b87056f refuses il_q27 and il_head in place (N tiles % 8 != 0); on its prepared strips it is faster (QB2 49.8 /
+  58.5-59.8 / 724-731 us): a different weight contract.
 
 ## 3. Rejected or removed: do not retry
 
