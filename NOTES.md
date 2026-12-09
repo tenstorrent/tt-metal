@@ -1,6 +1,10 @@
 # Task 1560: land Flash 15 s from text on its own rung 109568 (cell floor-15s-text of task 1526)
 
-State at 21:35 EST 12-08 (run 5946; the fold-in is done, only device steps are left).
+State at 21:41 EST 12-08 (run 5952, a light wake from the under-use alarm of the detached build; nothing new to do).
+Run 5952 read: the build left the package fetch and compiles (step 2 of 1687 at 21:40 EST, pid 4118065 alive, no
+marker yet); `fasth3-box-health blx04` still reports FastH3's pause (broker up, device not held). No device job.
+The next wake is a standard run: it starts the device chain (go1560.sh), which a light run must not do.
+Before that: run 5946; the fold-in is done, only device steps are left.
 
 ## Done
 - Code commit, the only one on the land branch: 8cf1c0d104564db6f0b3999436898b28ba454e56 on origin/ltx-rt
