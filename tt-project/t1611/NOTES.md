@@ -1,0 +1,21 @@
+# Task 1611 notes (03:05 EST 12-09)
+
+Done:
+- `tokens1611.py` runs the ltx-rt tip's own packing and ladder code on CPU (tree copy of five files from
+  a29b7b89691c in /tmp/t1611_tree; tip b3c81d4fdda5 has the same five files) and wrote `shapes72.json`
+  (216 rows: 72 shapes x text / start picture / first + last). Four device log lines match.
+  Run: `HF_HUB_OFFLINE=1 FASTH3_CPU_THREADS=2 tt-project/harness/bin/fasth3-cpu python_env/bin/python tt-project/t1611/tokens1611.py /tmp/t1611_tree tt-project/t1611`
+- `table1611.py` wrote `/home/smarton/fasth3/private/flash/shapes-72/SHAPES-72.txt` (210 lines) from the JSON and
+  the renders on record (its RENDERED map, read at 02:55 EST).
+
+Results:
+- Text: 9 of 72 shapes take a Flash rung with a short prompt (10 s, 14 s, 15 s at 1344x768, 1536x672, 768x1344),
+  12 with prompts up to 3008 tokens (9 s at those sizes from 2879 tokens). 10 s 1536x672 takes 73728 (yes).
+  13 s at 1024x768 / 768x1024 does not (75590 + prompt: 76800 on and off).
+- First + last: 6 of 72 (10 s 77824, 15 s 113664 at the three large sizes). Start picture only: 0.
+- Never rendered on against off: text 10 s 1536x672; text 10 s 768x1344 (pair queued in task 1603); text 9 s
+  large sizes with 2879+ token prompts; first + last 10 s and 15 s at 1536x672 and 768x1344.
+
+Next (in order): `ttp note "ROWS ..."`; one `ttp note --reply cfd3a8f842054801` to sulphur (table path, summary,
+the warm-up question of the 02:38 EST update, `[Authored by AI]`, under 4,000 characters); `ttp obligation
+progress/receipt o569`; `tp-commit --check`; result.json (cells tokens72, rendered, note; no_push).
