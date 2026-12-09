@@ -81,8 +81,12 @@ bool send_checkpoint(
 
 }  // namespace
 
-bool rank_control::report_mpi_initialization(CheckpointState state) {
-    return send_checkpoint(RankReportCode::MPI_INITIALIZATION, state, {}, std::nullopt);
+bool rank_control::checkpoint(RuntimeCheckpoint milestone, CheckpointState state, std::string_view detail) {
+    switch (milestone) {
+        case RuntimeCheckpoint::MPI_INITIALIZATION:
+            return send_checkpoint(RankReportCode::MPI_INITIALIZATION, state, detail, std::nullopt);
+    }
+    return false;
 }
 
 bool rank_control::checkpoint(ApplicationCheckpointId id, CheckpointState state, std::string_view detail) {

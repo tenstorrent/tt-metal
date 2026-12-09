@@ -552,9 +552,10 @@ inline void init_env(int& argc, char**& argv) {
                 std::atexit(remove_singleton_session_dir);
             }
         }
-        rank_control::report_mpi_initialization(rank_control::CheckpointState::ENTERED);
+        constexpr auto init = rank_control::RuntimeCheckpoint::MPI_INITIALIZATION;
+        rank_control::checkpoint(init, rank_control::CheckpointState::ENTERED);
         const int init_rc = MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided);
-        rank_control::report_mpi_initialization(rank_control::CheckpointState::COMPLETED);
+        rank_control::checkpoint(init, rank_control::CheckpointState::COMPLETED);
         if (init_rc != MPI_SUCCESS) {
             TT_THROW("MPI_Init_thread failed");
         }
