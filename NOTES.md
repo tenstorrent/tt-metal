@@ -238,7 +238,7 @@ Left (in order):
 4. `CHAIN1667 FAILED: <step>`: last 20 lines and first error line of `/home/smarton/fasth3/data/t1667/chain/<tag>.log`, fix,
    launch the same command again (it resumes from the state file).
 
-## Run 6422 (17:31-17:50 EST 12-09): chain4 failed at device open, soak gate added, chain5 launched
+## Run 6422 (17:31-17:47 EST 12-09): chain4 failed at device open, soak gate added, chain5 launched
 - chain4's job timing-1 on yyz2-d30u08 (17:30:56 EST) failed 16 s in, at device open: first error line
   `RuntimeError: Query mappings failed on device 0 (0000:01:00.0): No such device` (distributed.py:631); nothing
   rendered, no leaf built. Its log: `/home/smarton/fasth3/data/t1667/chain/timing-1.failed-1731.log`.
@@ -259,7 +259,7 @@ Left (in order):
   `x-timing-1 rc=6 ...` (backup `state.bak-6422`), so the arm has its four tags again.
 - Chain: `ttp detach t1667-chain5 --idle-ok ... -- bash tt-project/t1667/chain1667.sh 4ffa7ad671bf...` (pid 3510530),
   log `tt-project/state/runs/6422/t1667-chain5.log`, rc `tt-project/state/runs/6422/t1667-chain5.rc`. Launched
-  17:46 EST behind task 1672 (it held the lock since 17:41 EST). d30u08's host load was 40 at 17:43 EST (Quad's CPU
+  17:44 EST behind task 1672 (it held the lock since 17:41 EST). d30u08's host load was 40 at 17:43 EST (Quad's CPU
   test shards): the timing row carries its load; a row taken at a load over 16 is said so.
 - No clip measured yet. The rung is not landed (land head 4ffa7ad671bf, checks passed in run 6411).
 
