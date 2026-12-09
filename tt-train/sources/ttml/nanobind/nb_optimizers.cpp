@@ -20,6 +20,7 @@ NB_MAKE_OPAQUE(ttml::serialization::NamedParameters)
 #include <nanobind/stl/unordered_map.h>
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <stdexcept>
 
 #include "nanobind/nb_export_enum.hpp"
@@ -230,6 +231,19 @@ void py_module(nb::module_& m) {
         nb::arg("creator"),
         "Register a custom optimizer creator function");
 
+    m.def(
+        "registered_optimizer_types",
+        [py_registry]() {
+            auto types = OptimizerRegistry::instance().types();
+            for (auto [type, creator] : py_registry) {
+                types.push_back(nb::cast<std::string>(type));
+            }
+            std::ranges::sort(types);
+            types.erase(std::unique(types.begin(), types.end()), types.end());
+            return types;
+        },
+        "The optimizer types create_optimizer accepts: the C++ ones and those registered from Python, sorted");
+
     {
         auto py_optimizer_base =
             static_cast<nb::class_<OptimizerBase, OptimizerBaseTrampoline>>(m.attr("OptimizerBase"));
@@ -238,6 +252,9 @@ void py_module(nb::module_& m) {
         py_optimizer_base.def("zero_grad", &OptimizerBase::zero_grad, "Zero out gradient");
         py_optimizer_base.def("step", &OptimizerBase::step, "Step function");
         py_optimizer_base.def("get_state_dict", &OptimizerBase::get_state_dict, "Get state dictionary");
+        py_optimizer_base.def("get_steps", &OptimizerBase::get_steps, "Number of optimizer steps taken");
+        py_optimizer_base.def(
+            "set_steps", &OptimizerBase::set_steps, nb::arg("steps"), "Set the number of optimizer steps taken");
         py_optimizer_base.def(
             "set_state_dict",
             [](OptimizerBase& self, const nb::dict& dict) { self.set_state_dict(state_dict_from_py(dict)); },

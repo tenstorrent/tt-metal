@@ -4,18 +4,19 @@
 
 #include "interleaved_to_sharded_program_factory.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 #include "ttnn/operations/math.hpp"
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/data_movement/sharded/sharded_common.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -28,12 +29,43 @@ namespace ttnn::prim {
 constexpr uint32_t num_slices = 1;
 constexpr uint32_t slice_index = 0;
 
+InterleavedToShardedScratch interleaved_to_sharded_row_major_scratch(
+    const Tensor& input,
+    uint32_t input_unit_size,
+    uint32_t num_units_per_shard_height,
+    TensorMemoryLayout shard_strategy,
+    uint32_t num_cores) {
+    constexpr uint32_t bank_runs_stage_bytes = 16 * 1024;
+    constexpr uint32_t bank_runs_max_page_bytes = 256;
+    constexpr uint32_t bank_runs_min_pages_per_bank = 8;
+    constexpr uint32_t bank_runs_min_cores = 32;
+    const uint32_t dram_alignment =
+        tt::tt_metal::experimental::get_device_properties(*input.device()).dram_alignment();
+    const auto& src_buffer = input.mesh_buffer();
+    const bool src_is_dram = src_buffer.device_local_config().buffer_type == BufferType::DRAM;
+    const uint32_t num_dram_banks = input.device()->allocator()->get_num_banks(BufferType::DRAM);
+    InterleavedToShardedScratch scratch;
+    scratch.page_stride = src_is_dram ? static_cast<uint32_t>(src_buffer.aligned_page_size()) : 0;
+    const bool unaligned_pages = input_unit_size % dram_alignment != 0;
+    scratch.bank_runs = input.device()->arch() == tt::ARCH::BLACKHOLE && src_is_dram &&
+                        shard_strategy == TensorMemoryLayout::HEIGHT_SHARDED &&
+                        input_unit_size == src_buffer.page_size() && scratch.page_stride <= bank_runs_max_page_bytes &&
+                        num_units_per_shard_height >= bank_runs_min_pages_per_bank * num_dram_banks &&
+                        (unaligned_pages || num_cores >= bank_runs_min_cores);
+    scratch.size_per_node =
+        scratch.bank_runs
+            ? std::min(bank_runs_stage_bytes, num_units_per_shard_height * scratch.page_stride)
+            : tt::align(input_unit_size + dram_alignment, dram_alignment) * interleaved_to_sharded_num_trids;
+    return scratch;
+}
+
 ttnn::device_operation::ProgramArtifacts InterleavedToShardedProgramFactory::create_program_artifacts(
     const InterleavedToShardedParams& /*operation_attributes*/,
     const InterleavedToShardedInputs& tensor_args,
     Tensor& output_tensor) {
     const auto& input = tensor_args.input_tensor;
     const auto& output = output_tensor;
+    const auto props = tt::tt_metal::experimental::get_device_properties(*input.device());
     // Keep explicit bool init to match legacy behavior which forced it true
     bool keep_l1_aligned = true;  // operation_attributes.keep_l1_aligned;
 
@@ -108,7 +140,7 @@ ttnn::device_operation::ProgramArtifacts InterleavedToShardedProgramFactory::cre
             input_unit_size - (tt::round_up(num_units_per_row, input_unit_size) - num_units_per_row);
         // Adjust accordingly to l1 alignment, do it for all archs
         if (keep_l1_aligned) {
-            padded_offset_bytes = tt::align(input_unit_size, hal::get_l1_alignment());
+            padded_offset_bytes = tt::align(input_unit_size, props.node_local_mem_alignment());
         } else {
             padded_offset_bytes = tt::align(input_unit_size, input.mesh_buffer().alignment());
         }
@@ -159,9 +191,12 @@ ttnn::device_operation::ProgramArtifacts InterleavedToShardedProgramFactory::cre
         });
     }
 
-    uint32_t dram_alignment = hal::get_dram_alignment();
-    uint32_t l1_alignment = hal::get_l1_alignment();
-    uint32_t num_trids = 4;
+    uint32_t dram_alignment = props.dram_alignment();
+    uint32_t l1_alignment = props.node_local_mem_alignment();
+    uint32_t num_trids = interleaved_to_sharded_num_trids;
+    const auto scratch = interleaved_to_sharded_row_major_scratch(
+        input, input_unit_size, num_units_per_shard_height, shard_strategy, all_cores.num_cores());
+    const bool use_bank_runs = !is_tile && scratch.bank_runs;
     // The scratchpad stages DRAM (64B) reads down to L1 (16B) alignment. See issue #34414. Only the
     // row-major reader has a use for it -- the tile reader never receives a handle to it -- so the
     // tile path declares no spec at all rather than an unbound one.
@@ -169,11 +204,9 @@ ttnn::device_operation::ProgramArtifacts InterleavedToShardedProgramFactory::cre
         (src_is_dram && (input_unit_size % dram_alignment != 0)) || (is_blackhole || is_quasar) || keep_l1_aligned;
     const bool has_scratch = !is_tile && needs_scratch;
     if (has_scratch) {
-        uint32_t scratch_page_size = tt::align(input_unit_size + dram_alignment, dram_alignment);
-        // Whole region the former DFB reserved on each node: entry_size * num_entries.
         scratchpads.push_back(ScratchpadSpec{
             .unique_id = SCRATCH,
-            .size_per_node = scratch_page_size * num_trids,
+            .size_per_node = scratch.size_per_node,
         });
     }
 
@@ -219,6 +252,10 @@ ttnn::device_operation::ProgramArtifacts InterleavedToShardedProgramFactory::cre
             "ttnn/cpp/ttnn/operations/data_movement/sharded/device/kernels/dataflow/"
             "reader_unary_stick_layout_sharded_blocks_interleaved_start_id_metal2.cpp";
         reader.compile_time_args = {{"num_trids", num_trids}};
+        if (use_bank_runs) {
+            reader.compiler_options.defines.emplace("I2S_BANK_RUNS", "1");
+            reader.compiler_options.defines.emplace("I2S_BANK_RUNS_PAGE_STRIDE", std::to_string(scratch.page_stride));
+        }
         // The kernel reads no equivalent of the legacy arg 1 (num_units_per_row), so the named schema
         // has no slot for it.
         reader.runtime_arg_schema.runtime_arg_names = {

@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 #include "ttnn/operations/experimental/moe_block/common/mesh_routing.hpp"
 #include "ttnn/operations/experimental/moe_block/common/port_placement.hpp"
@@ -67,6 +67,21 @@ inline constexpr uint32_t kManifestBatch = 16;
 // Rows a fabric packet: 2 when two rows fit the payload.
 inline uint32_t default_pack(uint32_t row_bytes, size_t max_payload_bytes) {
     return 2 * static_cast<size_t>(row_bytes) <= max_payload_bytes ? 2 : 1;
+}
+// Fabric packets a row: 1 when a row fits the payload, else the fewest equal 64 B-multiple pieces that do (split rows:
+// a mesh opened with a payload below a row, e.g. a 10240 B row at the default 4352 B payload: 4 x 2560 B, not 3). No
+// such count: ceil(row / payload), which the validation rejects.
+inline uint32_t row_pieces(uint32_t row_bytes, size_t max_payload_bytes) {
+    const auto fewest = static_cast<uint32_t>((row_bytes + max_payload_bytes - 1) / max_payload_bytes);
+    if (fewest <= 1) {
+        return 1;  // (a row fits: unchanged)
+    }
+    for (uint32_t p = fewest; p <= row_bytes / 64; ++p) {
+        if (row_bytes % p == 0 && (row_bytes / p) % 64 == 0 && row_bytes / p <= max_payload_bytes) {
+            return p;
+        }
+    }
+    return fewest;
 }
 
 // CB sizes in bytes on every port core.

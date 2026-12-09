@@ -55,12 +55,20 @@ class KimiK3Adapter(MLAPrefillAdapter):
     # from the Kimi family; inert for the MLA-only tests but correct if a runtime is ever built.
     routing_use_l1_small_for_semaphores = True
 
-    # Packed forwards (PREFILL_FORWARD_TOKENS_BUDGET > chunk size), eager: TtKimiK3Runtime.prefill_forward. No indexer,
-    # so supports_packed_forward_indexer_indices stays off. The runtime also runs packed forwards traced and acks
-    # them per chunk over D2H (test_k3_prefill_multiuser), but no runner-level run has driven those yet (the SC4
-    # packed variant), so the runner refuses them until one has: supports_packed_forward_trace and
-    # supports_packed_forward_d2h_acks stay off.
+    # Packed forwards (PREFILL_FORWARD_TOKENS_BUDGET > chunk size): TtKimiK3Runtime.prefill_forward. No indexer, so
+    # supports_packed_forward_indexer_indices stays off. Traced, with each chunk's layers acked over D2H
+    # (test_k3_prefill_multiuser), as kimi_k3_packed.json drives it through the runner on two pipeline ranks
+    # (run_multirank_pcc.sh kimi_k3 sc1 --variant packed).
     supports_packed_forward = True
+    supports_packed_forward_trace = True
+    supports_packed_forward_d2h_acks = True
+
+    # Image rows spliced into the first rank's token embeddings (kimi_k3/media_splice.py). K3.1 inherits this.
+    # The reader is the media embedding store (Mooncake), or the stub reader with PREFILL_MEDIA_STUB_EMBEDDINGS=1
+    # (_open_media_reader). The vision encoder is not started here. Traced media is K3.1's only
+    # (supports_traced_media): K3's packed trace is not runner-driven, so prefill_runner.py refuses
+    # PREFILL_MEDIA_MAX_REFS together with PREFILL_USE_TRACE for K3.
+    supports_media = True
 
     # Dedups the MLA KV cache only. PREFILL_TP_SHARD_KV=0 rolls back to the TP-replicated cache.
     supports_tp_shard_kv = True
@@ -101,10 +109,9 @@ class KimiK3Adapter(MLAPrefillAdapter):
     # aligned), the combine barrier, the dispatch semaphores and the router iteration words - 1696 B, plus 16. It sits in
     # L1_SMALL at the top of L1, above ring_mla's static CBs: every byte here is a byte less for them.
     moe_block_words_slab = 1712
-    # `weight_cache_path` appends `{name}_{arch}_{N}dev/{sp}x{tp}`, so this is the root only. The
-    # cache generator writes `<root>/kimi_k3_bh_32dev/<checkpoint-id>/mesh8x4.tpaxis1`, keyed by
-    # checkpoint so a different one cannot silently load another's tensors; `8x4` is a symlink onto
-    # that, which is what makes the layout match every other model here.
+    # `weight_cache_path` appends `{name}_{arch}_{N}dev/<checkpoint-id>/mesh{R}x{C}.tpaxis{T}`
+    # (`weight_cache_key`), so this is the root only: the cache generator keys it by checkpoint, so a
+    # different one cannot silently load another's tensors, and by TP axis, so either SP axis finds its own.
     ttnn_cache_default = "/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3-Cache/Kimi-K3-Cache-prefill"
     # The runner prints this and the producer reads it only when PCC checking is on. Kimi-K3 has no
     # full-depth golden — the 1M trace records decoder_output for layers 0..24 of 93 — so a runner
@@ -392,6 +399,20 @@ class KimiK3Adapter(MLAPrefillAdapter):
             "latent_norm": t["l.norm"].float(),
         }
 
+    def weight_cache_key(self, mesh_shape: tuple, sp_axis: int) -> Path:
+        """``<checkpoint-id>/mesh{R}x{C}.tpaxis{1 - sp_axis}``, as the cache generator writes it, for the checkpoint
+        missing pieces are built from (``hf_model_path``; run_multirank_pcc.sh exports PREFILL_HF_MODEL and keys its
+        check by it).
+        """
+        from models.demos.deepseek_v3_d_p.tt.kimi_k3.cache_layout import checkpoint_cache_key
+
+        checkpoint = Path(self.hf_model_path)
+        assert (checkpoint / "model.safetensors.index.json").is_file(), (
+            f"{self.name}: the weight cache is keyed by checkpoint, and there is none at '{checkpoint}' "
+            "(set PREFILL_HF_MODEL)"
+        )
+        return checkpoint_cache_key(checkpoint, mesh_shape, 1 - sp_axis)
+
     def moe_block_routed_cache(self, mesh_shape: tuple, sp_axis: int = 0):
         """K3's TtMoe tensorbin cache for this mesh (weights.cache_root), keyed by moe_block_checkpoint."""
         from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import cache_root
@@ -434,6 +455,11 @@ class KimiK3Adapter(MLAPrefillAdapter):
             max_seq_len=params.max_seq_len,
             mesh_shape=params.mesh_shape,
             chunk_size=params.chunk_size,
+            # As MLAPrefillAdapter.build_runtime: without it the runtime packs nothing, while the runner sizes its
+            # sockets and staging for the whole forward.
+            forward_tokens_budget=(
+                params.forward_chunks * params.chunk_size if self.packed_forward_chunks(params) > 1 else None
+            ),
             num_users=params.num_users,
             sp_axis=params.sp_axis,
             tp_axis=params.tp_axis,
@@ -455,9 +481,46 @@ class KimiK3Adapter(MLAPrefillAdapter):
             overlap_shared_expert_with_dispatch=params.overlap_shared_expert_with_dispatch,
             tp_shard_kv=True if self._dense_tp_shard_kv(params) else None,
         )
-        return TtKimiK3Runtime(
-            mesh_device=mesh_device,
-            hf_config=hf_config,
-            state_dict={},
-            config=runtime_config,
+        # Opened before the weights load, so a bad store config fails in seconds, as in MiniMax-M3's adapter.
+        media_embedding_reader = self._open_media_reader(hf_config, params)
+        try:
+            return TtKimiK3Runtime(
+                mesh_device=mesh_device,
+                hf_config=hf_config,
+                state_dict={},
+                config=runtime_config,
+                media_embedding_reader=media_embedding_reader,
+            )
+        except BaseException:
+            if media_embedding_reader is not None:
+                try:
+                    media_embedding_reader.close()
+                except Exception:
+                    logger.exception("[kimi_k3] closing the media embedding reader after a failed build")
+            raise
+
+    @staticmethod
+    def _open_media_reader(hf_config, params):
+        """The first rank's image-embedding reader, or None when this run takes no media.
+
+        The same contract as MiniMax-M3's adapter, so a deployment's settings carry over: with
+        ``params.media_max_refs`` (PREFILL_MEDIA_MAX_REFS) > 0 on the first rank, the Mooncake reader when
+        PREFILL_MEDIA_STORE_MASTER is set, else the stub reader when PREFILL_MEDIA_STUB_EMBEDDINGS=1, else refuse.
+        """
+        if not (params.is_first_rank and params.media_max_refs):
+            return None
+        from models.common.multimedia_store.config import MediaEmbeddingStoreConfig
+
+        media_store_config = MediaEmbeddingStoreConfig.from_env()
+        if media_store_config is not None:  # imports Mooncake only when the store is on
+            from models.common.multimedia_store.mooncake_store import MooncakeEmbeddingReader
+
+            return MooncakeEmbeddingReader.open(media_store_config)
+        if os.environ.get("PREFILL_MEDIA_STUB_EMBEDDINGS") == "1":
+            from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
+
+            return StubEmbeddingReader(hf_config.hidden_size)
+        raise ValueError(
+            "PREFILL_MEDIA_MAX_REFS > 0 needs the media embedding store (PREFILL_MEDIA_STORE_MASTER) "
+            "or PREFILL_MEDIA_STUB_EMBEDDINGS=1"
         )

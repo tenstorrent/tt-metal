@@ -1,0 +1,99 @@
+name: "LLK Quasar ttsim metal tests"
+
+on:
+  workflow_dispatch:
+    inputs:
+      build-type:
+        description: "Build type"
+        required: false
+        type: choice
+        default: Release
+        options:
+          - Release
+          - Debug
+          - RelWithDebInfo
+      enable-llk-asserts:
+        description: "Enable LLK asserts in the JIT-built kernels"
+        required: false
+        type: boolean
+        default: false
+      seed:
+        description: "Test order seed (1-99999) from an earlier run, to repeat its order; empty picks a new one"
+        required: false
+        type: string
+        default: ""
+  schedule:
+    # Run every night at 3AM UTC
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
+jobs:
+  check-harbor:
+    uses: ./.github/workflows/check-harbor.yaml
+
+  build-artifact:
+    needs: check-harbor
+    uses: ./.github/workflows/build-artifact.yaml
+    permissions:
+      contents: read
+      packages: write  # build-artifact.yaml pushes missing image tags
+    secrets: inherit
+    with:
+      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
+      build-type: ${{ inputs.build-type || 'Release' }}
+      build-inplace-wheel: true
+      platform: "Ubuntu 22.04"
+
+  unit-tests-llk:
+    name: "unit_tests_llk"
+    needs: build-artifact
+    uses: ./.github/workflows/llk-quasar-ttsim-metal-tests-impl.yaml
+    secrets: inherit
+    with:
+      # sim_quasar runs on GitHub-hosted runners, which need the non-Harbor image.
+      docker-image: ${{ needs.build-artifact.outputs.ci-test-docker-image }}
+      build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
+      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
+      enable-llk-asserts: ${{ inputs.enable-llk-asserts || false }}
+      seed: ${{ inputs.seed }}
+
+  report-status:
+    name: "Report status"
+    runs-on: ubuntu-slim
+    if: ${{ always() && github.event_name == 'schedule' }}
+    needs: [build-artifact, unit-tests-llk]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          sparse-checkout: .github/actions/report-failure
+          fetch-depth: 1
+      - name: Build message details
+        id: details
+        shell: bash
+        env:
+          SEED: ${{ needs.unit-tests-llk.outputs.seed }}
+          PASSED_ALONE: ${{ needs.unit-tests-llk.outputs.passed-alone }}
+        run: |
+          details="Test order seed: \`${SEED:-none}\`"
+          if [[ "${PASSED_ALONE:-0}" -gt 0 ]]; then
+            details+="\n${PASSED_ALONE} of the failures passed when rerun alone: an earlier test left state behind."
+            details+=" See PASSED ALONE in the run summary."
+          fi
+          echo "text=$details" >> "$GITHUB_OUTPUT"
+      - name: Report status
+        uses: ./.github/actions/report-failure
+        with:
+          test_name: "LLK Quasar ttsim metal tests"
+          slack_bot_token: ${{ secrets.LLK_SLACK_REPORTING_BOT_TOKEN }}
+          slack_channel_id: ${{ secrets.LLK_CI_STATUS_CHANNEL_ID }}
+          # A failed build skips the tests; report it as a failure.
+          status: ${{ needs.build-artifact.result == 'success' && needs.unit-tests-llk.result || 'failure' }}
+          details: ${{ steps.details.outputs.text }}
