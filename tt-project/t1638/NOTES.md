@@ -28,11 +28,22 @@ preemptable, at most 600 s, FASTH3_BLX04_REASON set in the chain.
   `ttp detach chain1638 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1638/chain1638.sh opsfp32 flashofp32refpops 0,24`
   log `/home/smarton/fasth3/data/t1638/opsfp32.log`, rc file `tt-project/state/runs/6213/chain1638.rc`.
 
+- 06:12 EST: blx04 job 462 ended completed, exit 0, chain ends 0 (one job, about 2 min). meta.json complete true;
+  t1608: fp32 true, 47 blocks armed, 25 SDPA calls, all 25 with fp32; the model's own (q, k) chunk pair (256, 512) was
+  refused with fp32 (TT_THROW), the op ran with (128, 512). Dump 11 G in
+  `/home/smarton/fasth3/data/t1638/dev/flashofp32refpops/blocks`. Cell dump is finished.
+- 06:15 EST: replay pipeline launched detached (ledger entry 8561 on f201, folder `/home/smarton/fasth3-f201/t1638`,
+  ends 12:14 EST; undo `ssh f201 rm -rf /home/smarton/fasth3-f201/t1638`, then `ttp machines change close 8561`):
+  `ttp detach replay1638 --idle-ok "..." -- bash tt-project/t1638/replay1638.sh`
+  log `tt-project/state/runs/6213/replay1638.log`, rc `tt-project/state/runs/6213/replay1638.rc`;
+  results land in `/home/smarton/fasth3/data/t1638/ops-out/ops-b00.md`, `ops-b24.md` (+ json, run-bNN.log/rc).
+  Expected: block 00 about 10 min after the start, block 24 about 10 min later (link to f201 about 4.4 MB/s).
+
 ## Next steps
-1. When the chain ends 0: check `dev/flashofp32refpops/blocks/meta.json` (complete true) and run.log for
-   "T1608 ring SDPA with fp32_dest_acc_en ran with (q, k) chunks" (the fp32 path really ran, which chunk pair).
-   Exit 7 twice: split by block (labels flashofp32refpops00 with inside 0, flashofp32refpops24 with inside 24).
-2. Replay: `replay1638.sh` (to write): subset on blx04 (`fasth3-cpu`, `t1623/subset1623.py`), copy to f201's host CPUs
-   (`/home/smarton/fasth3-f201/t1638`; t1623's folder there is gone, so site, src, cpu files are copied again as
-   `t1623/copy1623ops.sh` did), `t1623/ops1623.py --blocks 0` then `24`, nice 19, 24 threads; fetch out/.
-3. `ops-table-fp32.md` beside the base arm; `ttp note "FIRST: ..."`; stop condition; result.json (message = the answer).
+1. When `ops-out/ops-b00.md` and `ops-b24.md` exist: read the line "Error at each op's own output" (d att device)
+   and the q, k layout fit (about 0.166 % = right mapping). `ttp note "FIRST: ..."` with op d's own error of the fp32
+   arm at blocks 0 and 24 beside the base arm's 2.246 / 2.499 % and the authors' bf16 0.170 / 0.169 %.
+2. Stop condition: not under 0.5 % at both blocks = the kernel route is answered, say so.
+3. `tt-project/t1638/ops-table-fp32.md` = header + ops-b00.md + ops-b24.md; tp-commit with NOTES.md.
+4. Remove f201's folder, close ledger entry 8561; `ttp obligation receipt o569 "<evidence>"`; result.json
+   (message = the full answer; cells dump, replay, answer; no_push).
