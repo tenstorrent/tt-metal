@@ -13,7 +13,7 @@ Isolation needs three things, because Qwen3.5 mixes tokens in three ways:
     DeltaNet layer (``conv_keep``), so each example's conv window starts from zeros, as at a sequence start.
 
 With all three, a packed example's loss and gradients equal those of the example run alone
-(tests/python/test_qwen3_5_device.py::test_packing_matches_separate_runs).
+(tests/python/test_qwen3_5_packing.py::test_packed_loss_and_gradients_match_separate_runs).
 
     packs = pack(examples, seq=1024)                      # examples: [(prompt_ids, answer_ids), ...]
     collate = partial(packed_collate, eos_id=eos, seq=1024, num_v_heads=cfg.linear_num_value_heads, mapper=mapper)

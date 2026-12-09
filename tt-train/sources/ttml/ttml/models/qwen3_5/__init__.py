@@ -6,12 +6,12 @@
 
 Architecture: token_embed -> N decoder blocks (3 Gated DeltaNet : 1 gated attention) -> final_norm -> lm_head.
 The vision tower and the multi-token-prediction head of the HF checkpoint are not modelled: they are left out on
-load and copied through unchanged by ``export_hf_safetensors``.
+load and copied through unchanged by ``export_hf_model``.
 
     model, cfg = from_pretrained("Qwen/Qwen3.5-9B", max_sequence_length=2048, fsdp=True,
                                  precision={"master_dtype": "float32", "reduce_dtype": "float32"})
     ...train...
-    export_hf_safetensors(model, cfg, "out/hf", source_dir=<HF snapshot dir>)
+    export_hf_model(model, cfg, "out/hf", hf_source_dir=<HF snapshot dir>)
 
 Packed SFT (several examples per sequence, isolated from each other) is in ``packing.py``.
 """
@@ -29,8 +29,11 @@ from ttml.models.qwen3 import Qwen3RopeScalingConfig
 from ttml.models.qwen3.transformer import Qwen3RMSNorm
 from ttml.modules import AbstractModuleBase, Embedding, LinearLayer, ModuleList
 
-from .layers import Qwen3_5Block, Qwen3_5GatedAttention, Qwen3_5GatedDeltaNet
-from .loader import export_hf_safetensors, load_from_safetensors, resolve_checkpoint_dir
+from .attention import Qwen3_5GatedAttention
+from .flops import calculate_flops_per_token
+from .gated_deltanet import Qwen3_5GatedDeltaNet
+from .transformer import Qwen3_5Block
+from .safetensors_loader import export_hf_model, load_from_safetensors, resolve_checkpoint_dir
 
 
 @dataclass(frozen=True)
@@ -239,8 +242,9 @@ __all__ = [
     "Qwen3_5Config",
     "Qwen3_5GatedAttention",
     "Qwen3_5GatedDeltaNet",
+    "calculate_flops_per_token",
     "create_qwen3_5_config_from_hf",
-    "export_hf_safetensors",
+    "export_hf_model",
     "from_pretrained",
     "load_from_safetensors",
     "resolve_checkpoint_dir",

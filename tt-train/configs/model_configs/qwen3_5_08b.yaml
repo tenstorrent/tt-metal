@@ -1,0 +1,23 @@
+# Qwen3.5-0.8B (dense): 24 layers, a gated full-attention layer every 4th, Gated DeltaNet otherwise.
+# One sequence per device and a sequence length that is a multiple of 64 (see ttml.models.qwen3_5).
+transformer_config:
+  model_type: "qwen3_5"
+  num_heads: 8
+  num_groups: 2
+  embedding_dim: 1024
+  head_dim: 256
+  intermediate_dim: 3584
+  num_blocks: 24
+  vocab_size: 248320
+  max_sequence_length: 1024
+  dropout_prob: 0.0
+  theta: 10000000.0
+  partial_rotary_factor: 0.25
+  linear_num_key_heads: 16
+  linear_num_value_heads: 16
+  linear_key_head_dim: 128
+  linear_value_head_dim: 128
+  linear_conv_kernel_dim: 4
+  full_attention_interval: 4
+  runner_type: memory_efficient
+  weight_tying: "enabled"

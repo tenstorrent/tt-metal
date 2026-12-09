@@ -4,7 +4,7 @@
 
 """Load an HF Qwen3.5 checkpoint (``model.language_model.*``) into ``ttml.models.qwen3_5.Qwen3_5``.
 
-Vision (``model.visual.*``) and MTP (``mtp.*``) tensors are skipped. Transforms applied (see layers.py):
+Vision (``model.visual.*``) and MTP (``mtp.*``) tensors are skipped. Transforms applied (see transformer.py, attention.py and gated_deltanet.py):
   * zero-centered RMSNorm weights -> 1 + w (input/post-attention/final norms, q_norm, k_norm);
   * q_proj rows: per-head [query | gate] -> [all queries | all gates];
   * q/k rows and q_norm/k_norm: first ``rotary_dim`` dims of each head from half-split to interleaved pairs;
@@ -221,11 +221,12 @@ def _gather(param) -> np.ndarray:
     return arr.reshape(-1) if arr.ndim == 2 and arr.shape[0] == 1 else arr
 
 
-def export_hf_safetensors(model, config, out_dir, source_dir, shard_bytes: int = 4 << 30) -> Path:
+def export_hf_model(model, config, out_dir, hf_source_dir=None, shard_bytes: int = 4 << 30) -> Path:
     """Write the model as an HF Qwen3.5 checkpoint (bf16 safetensors) in ``out_dir``.
 
     Text-model weights come from the device; the vision tower and MTP head (not modelled here) are copied unchanged
-    from ``source_dir``, together with the config and tokenizer files, so the output is a drop-in replacement.
+    from ``hf_source_dir``, together with its config and tokenizer files, so the output is a drop-in replacement.
+    Without ``hf_source_dir`` only the text-model weights are written.
     """
     import json
     import shutil
@@ -234,7 +235,8 @@ def export_hf_safetensors(model, config, out_dir, source_dir, shard_bytes: int =
     from safetensors import safe_open
     from safetensors.torch import save_file
 
-    out_dir, source_dir = Path(out_dir), Path(source_dir)
+    out_dir = Path(out_dir)
+    source_dir = Path(hf_source_dir) if hf_source_dir is not None else None
     out_dir.mkdir(parents=True, exist_ok=True)
     parameters = model.parameters()
     root = next(iter(parameters)).split("/", 1)[0]
@@ -286,7 +288,7 @@ def export_hf_safetensors(model, config, out_dir, source_dir, shard_bytes: int =
             emit(p + "linear_attn.dt_bias", get(f"{la}/dt_bias"))
 
     # Untouched parts of the source checkpoint (vision tower, MTP head, and anything we did not model).
-    for shard in sorted(source_dir.glob("*.safetensors")):
+    for shard in sorted(source_dir.glob("*.safetensors")) if source_dir else []:
         with safe_open(str(shard), framework="pt") as h:
             for k in h.keys():
                 if k not in tensors and not (k.startswith(_PREFIX) or k == "lm_head.weight"):
@@ -312,7 +314,7 @@ def export_hf_safetensors(model, config, out_dir, source_dir, shard_bytes: int =
     (out_dir / "model.safetensors.index.json").write_text(
         json.dumps({"metadata": {"total_size": total}, "weight_map": weight_map}, indent=2)
     )
-    for f in source_dir.iterdir():
+    for f in source_dir.iterdir() if source_dir else []:
         if f.suffix in (".json", ".txt", ".jinja") and f.name != "model.safetensors.index.json":
             shutil.copy(f, out_dir / f.name)
     return out_dir

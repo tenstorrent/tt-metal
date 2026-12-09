@@ -24,8 +24,7 @@ from transformers import AutoTokenizer
 from ttml.common.utils import build_mesh
 from ttml.datasets import Batch, InMemoryDataloader
 from ttml.models import RunnerType
-from ttml.models.qwen3_5 import export_hf_safetensors, from_pretrained
-from ttml.models.qwen3_5.loader import resolve_checkpoint_dir
+from ttml.models.qwen3_5 import export_hf_model, from_pretrained, resolve_checkpoint_dir
 from ttml.models.qwen3_5.packing import PackedSFTTrainer, pack, packed_collate
 from ttml.trainers import SFTConfig, SFTTrainer
 
@@ -149,7 +148,7 @@ def main() -> None:
 
     def save(trainer, _path):
         out = args.out / f"hf_step_{trainer.step}"
-        export_hf_safetensors(model, cfg, out, ckpt_dir)
+        export_hf_model(model, cfg, out, hf_source_dir=ckpt_dir)
         print(f"saved {out}", flush=True)
 
     trainer = trainer_cls(
