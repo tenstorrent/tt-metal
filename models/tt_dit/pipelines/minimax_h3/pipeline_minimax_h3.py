@@ -749,10 +749,14 @@ LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
 # It was then listed with (2, "2/3"), both full-resolution forwards dense, level with dense on VBench, until 3
 # same-noise pairs showed 12-14 % more flicker on still regions and twice dense's one-frame brightness jumps at
 # decode joins: `MINIMAX_H3_LOWRES_STEPS=2` with `MINIMAX_H3_LOWRES_SCALE=2/3` runs it as it ran then.
-# HyperFlow has no cell: its card describes no low-res pass. Its 10 s cell at 8 forwards was listed with
-# (2, "2/3"): `MINIMAX_H3_LOWRES_STEPS=2` with `MINIMAX_H3_LOWRES_SCALE=2/3` runs it as it ran then.
+# HyperFlow's card describes no low-res pass. Its 10 s cell at 8 forwards was listed with (2, "2/3") beside Sol-Attn
+# until the two together flickered on still regions, and is listed again alone: with every full-resolution forward
+# dense, 3 same-noise pairs kept the still-region flicker within 1.05x of full resolution. Its 6 s clip stays at full
+# resolution: there the background moved 1.79x as much.
+HYPERFLOW_V1 = "9297f4505bfdef59c3014d11274411809c19b0abfe26161cab2b425a696df447"
 LOWRES_DEFAULTS = {
     (EROS_MAX_BETA7_FIX1, 47, 48, 84, 4): (2, "2/3"),  # 6 s
+    (HYPERFLOW_V1, 72, 48, 84, 8): (2, "2/3"),  # 10 s
 }
 #: `H3_SOL_COUNT_LOWRES=1`: the full-resolution stage counts the forwards of the low-res stage before it as steps of
 #: the Sol-Attn schedule, so its forwards past the schedule's dense steps run sparse. Unset or any other value: it
