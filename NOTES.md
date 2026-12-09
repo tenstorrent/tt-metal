@@ -171,7 +171,7 @@ tt-project/t1669/PROPOSAL-firstlast10.md; no a2. Every line holds on the three s
 - Picture rows of text seeds 44, 42, 43 (job 203336's clips) done 17:29:47 EST. Verdict by the rule as written
   (tt-project/t1669/RULE-tx10-qkv-1669.txt): text 10 s MISSES hard line 3d (luma) on 3 seed reads: seed 44 frame 0
   +0.3 against 0.1, seed 44 frame 8 +0.7 against 0.3, seed 42 frame 8 +0.7 against 0.3. Every other line ok on each
-  seed; three-seed means all ok. By eye (before the numbers): arm as sharp as base, no darkening, seams or
+  seed; three-seed means all ok. By eye (pair sheets of each seed; seeds 42 and 43 read after the numbers): arm as sharp as base, no darkening, seams or
   artifacts; the arm paints a different scene from the same noise (PCC frames 0.79 to 0.91).
 - Decision: no job for seeds 46, 47, 48 (the rule is per seed, renders repeat exactly: the cell is settled), no
   landing. Device jobs used: 3 of 4 (195754 opened nothing, 202653 lost the arm at device open, 203336 counted).
@@ -191,3 +191,12 @@ tt-project/t1669/PROPOSAL-firstlast10.md; no a2. Every line holds on the three s
   t1669 folder, /mnt/raid/smarton/fasth3-t1669 and the leaf are gone (/mnt/raid 6% used); clips are on blx04
   under /home/smarton/fasth3/data/t1669/{out,vid}. Ledger entry 8755 closed.
 - Nothing else is open. No follow-up task: the factored weights line ends here unless the user says otherwise.
+
+### Run 6421, 17:55 EST: re-check of the review folded in
+- Review re-check on head 18df7481cfca: no block left; 3 notes fixed here (first + last proposal says two of three
+  seeds; eye read worded as what was opened, pair sheets of seeds 42 and 43 now read; cross-check names task 1634's
+  0.69 s and task 1656's own 0.45 s for both layers).
+- Coordinator update 17:48 EST (Quad's soak on yyz2-d30u08, load 87): no second job is sent, the cell misses by the
+  rule; acked.
+- Next step: `ttp checks` on the head, `tp-commit --check`, write result.json (status done, no_push, the chat
+  message with both proposals). No follow-up task: the factored line ends without the user's word.

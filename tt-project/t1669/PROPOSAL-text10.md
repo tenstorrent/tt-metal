@@ -37,9 +37,10 @@ not as a steady darkening. The rule's seed lines for text are the signed largest
 only in rounding (fl1634ah2-bal against fl1634ah1-base, task 1634's clips) and are tight in the first frames; the
 rule is not rewritten after the numbers, so the cell misses.
 
-By eye, on stills of frames 0, 8, 24, 120 and 240 of each seed's pair page (1280 px wide, each arm at half
-size; the videos were not watched at full size): the arm looks as sharp as base on all three seeds, with no
-visible darkening, seams or artifacts. The background number agrees (ratio 0.97).
+By eye, on the pair sheets of each seed (frames 0, 8, 24 and 120, 1280 px wide, each arm at half size) and on
+five stills of the pair pages; the sheets of seeds 42 and 43 were read after the numbers, and the videos were
+not watched: the arm looks as sharp as base on all three seeds, with no visible darkening, seams or artifacts.
+The background number agrees (ratio 0.97).
 
 ## Seconds (SEC-a1.txt): 0.09 to 0.15 s a clip, at unequal loads
 
@@ -60,9 +61,10 @@ confirmed at equal loads. The 0.10 s line is not shown to hold.
 (Beside it, not counted: the base arm of job 202653, which lost its to_qkv arm at device open, read 13.854 s
 at load 6 to 7, 0.11 s over the arm.)
 
-Beside the earlier jobs: both layers together gave 0.54 s on text (task 1634), so to_qkv alone is about a
-quarter of it, the same share as on first + last (0.18 s of 0.69 s, task 1656; ff1 alone 0.32 s there). ff1
-alone was not measured on text. No contradiction.
+Beside the earlier jobs: both layers together gave 0.54 s on text (task 1634), so to_qkv alone (0.09 to
+0.15 s) is about a quarter of it or less. On first + last, to_qkv alone gave 0.18 s and ff1 alone 0.32 s (task
+1656), against 0.69 s for both layers in task 1634's job and 0.45 s in task 1656's own. to_qkv is the smaller
+part on both clip types. ff1 alone was not measured on text. No contradiction.
 
 These rows are not like for like with Parshwa's 13.54 s: the job body sets MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
 and the first clip of each process is left out.

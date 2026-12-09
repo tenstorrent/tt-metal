@@ -21,7 +21,7 @@ Seed reads over their seed line: 4 of 3 seeds x 30 lines.
 | BACKGROUND ratio_own (hard line 3c, at most 1.10) | 0.993 ok | 1.013 ok | 0.943 ok | 1.10 |
 | 6 LUMA frames 0, 8, 24, 120 (hard line 3d) | ok | ok | ok | 0.1 / 0.3 / 0.2 / 0.4 |
 
-The hard-line miss is one read: fur detail at frame 24 on seed 43 (+0.09 against 0.03). The three other seed
+The hard-line miss by number is one read: fur detail at frame 24 on seed 43 (+0.09 against 0.03). The three other seed
 reads over are lines of part 2 of the rule (two "beside" lines on seed 43 at frame 120, thin lines of the eyes on
 seed 42 by 0.007). The three-seed means are over on 7 lines (hair and edge scale at f8, f24, f120, and head); the
 rule's mean lines are for six seeds, so these are shown, not counted.
@@ -48,7 +48,7 @@ estimate, not a measured gain. Per seed: -0.14, -0.18, -0.21 s.
 
 ## Recommendation
 
-Leave first + last on the dense weights (the default, MINIMAX_H3_FLASH_FACTORED off). The cell misses a hard line
-on one of three seeds for at most 0.18 s of a 14.8 s clip. Three more seeds would not change that: one seed over
+Leave first + last on the dense weights (the default, MINIMAX_H3_FLASH_FACTORED off). The cell misses hard lines
+on two of three seeds (the fur number on seed 43, the chest fur by eye on seeds 44 and 43) for at most 0.18 s of a 14.8 s clip. Three more seeds would not change that: one seed over
 a seed line is a miss by the rule. This is the last task of the factored weights line for this cell; nothing
 further starts without the user's word.
