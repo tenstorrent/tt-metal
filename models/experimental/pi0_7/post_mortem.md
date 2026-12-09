@@ -1002,3 +1002,49 @@ Bugs found on the way:
 Also fixed: `fused_res_norm` at 160 rows (Mt = 5) overflowed DST and returned inf; its partial / reduce passes now run in
 blocks of 4 tiles (only the prefix trial used that shape). The fused prefix residual norm itself measured 19.9 µs +
 4.7 µs reshard vs 27.0 µs stock per call: marginal, parked.
+
+### 2026-12-09: What bounds the 160-row prefix matmuls; bf8 o / down inputs (16-chip 57.9 -> 56.9 ms, row 0 34.5 -> 33.5)
+
+Per chip on the 1×8 row, the prefix MLP is ~300 µs of a ~680 µs layer (gate + GELU 104, up 80, down 120). One chip,
+traced, the model's 1D configs:
+
+- **Not weights, not math.** bf4 weights: 0-3 µs faster; LoFi: 0-2 µs; fp32 accumulation off: ~0.
+- **Not the per-block handshake.** in0_block_w past 2 (up) / 20 (down) does not help; 32-40 cores are slower, 107 not
+  faster than 80.
+- **Two limits.** Rows M = 32 .. 160 with weights in DRAM vs L1:
+
+| µs | M 32 | 64 | 96 | 160 |
+|---|---|---|---|---|
+| up, weights DRAM | 74.1 | 74.8 | 76.1 | 79.9 |
+| up, weights L1 | 55.1 | 60.3 | 66.4 | 79.1 |
+| down, weights DRAM | 84.0 | 84.8 | 85.2 | 124.2 |
+| down, weights L1 | 41.2 | 57.9 | 81.5 | 135.1 |
+
+  With DRAM weights, gate / up sit on a weight-streaming floor (~75 µs for 28 MB, ~370 GB/s). The part that grows with
+  M has the same slope for both shapes: ~27 GB/s of in0 (M × K activations multicast to every core). down's in0 is
+  4× up's (K = 10,240), so at 160 rows it is in0-bound.
+- Taller output subblocks (5×1 with `dst_full_sync_en`, 8 fp32 DST tiles) to reuse in1 across the 5 row tiles: no
+  faster, and the stock matmul returns wrong results with it (PCC ~0.7).
+
+So the in0 bytes matter: bf8 in0 (outlier-channel test input, PCC vs torch fp32):
+
+| Matmul | bf16 in0 | bf8 in0 |
+|---|---|---|
+| down | 119.8 µs, 0.999968 | **98.5 µs**, 0.999922 |
+| o | 28.6 µs, 0.999969 | **23.4 µs**, 0.999899 |
+| qkv | 40.5 | 38.7 |
+| up / gate + GELU | 79.9 / 104.3 | 80.8 / 105.8 (weight-bound) |
+
+The producers now write bf8 directly (`PI07_SP_BF8_ACT`, default on, sequence-parallel prefix only): the prefix
+attention kernel got an `out_dtype` (attention + o 96.5 -> 91.1 µs; attention PCC 0.999941 -> 0.999914), and the
+gate · up multiply outputs bf8 for down.
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 1×8 | 66.8 ms | **65.8 ms** | 0.99954 -> 0.99949 (prefix K/V PCC within 0.004) |
+| 16-chip | 57.9 ms (row 0 34.5) | **56.9 ms** (row 0 33.5) | 0.99920 -> 0.99918 (new noise 0.99930) |
+| throughput mode | 35.6 ms | **34.6 ms** (28.9/s) | |
+
+What is left in the prefix MLP: gate / up at the DRAM floor plus the 25 µs tanh GELU fused into gate (it runs after
+the matmul, not under the weight stream). A fused gate|up kernel that streams both weights and applies the GELU while
+the next weights arrive could reach ~150 µs for the pair (56 MB at ~370 GB/s) vs 184 µs + the multiply today.

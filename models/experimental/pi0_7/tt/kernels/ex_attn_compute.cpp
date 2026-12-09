@@ -242,6 +242,7 @@ FORCE_INLINE void combine() {
     cb_wait_front(cb_rl, 1);
     reconfig_data_format(cb_t, cb_rl);
     mul_bcast_cols_init_short(cb_t, cb_rl);
+    pack_reconfig_data_format(cb_out);  // bf16, or bf8 for the next matmul
     for (uint32_t j = 0; j < NJ; ++j) {
         tile_regs_acquire();
         mul_tiles_bcast_cols(cb_t, cb_rl, j, 0, 0);

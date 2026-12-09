@@ -130,7 +130,7 @@ void kernel_main() {
         const auto acc_o = TensorAccessor(ta_o, o_addr, get_tile_size(cb_out));
         for (uint32_t j = 0; j < NJ; ++j) {
             cb_wait_front(cb_out, 1);
-            noc_async_write_page(out_tile0 + j, acc_o, get_read_ptr(cb_out));  // cb_out: bf16
+            noc_async_write_page(out_tile0 + j, acc_o, get_read_ptr(cb_out));  // cb_out: the output format
             noc_async_writes_flushed();
             cb_pop_front(cb_out, 1);
         }

@@ -101,15 +101,16 @@ def fused_ex_attn(
     C=12,
     kt=None,
     o_dtype=ttnn.bfloat8_b,
+    out_dtype=ttnn.bfloat16,
     fidelity=ttnn.MathFidelity.HiFi2,
     exp_approx=True,
     memory_config=None,
 ):
     """q [1, n_q, M, Dh], k / v [1, n_kv, S, Dh] (bf16 or bf8), mask [1, 1, (n_q/n_kv)*M or M, S] additive (rows of the
     stacked query heads, or one copy shared by them). Returns softmax(scale * q k^T + mask) v as [1, 1, M, n_q*Dh]
-    (tile, bf16). C: key chunks (cores per block); split: core blocks per kv head (each takes 1 / split of the head's
+    (tile, out_dtype). C: key chunks (cores per block); split: core blocks per kv head (each takes 1 / split of the head's
     stacked query tile rows); nj: output tiles per combiner; o_dtype: format of the partial O tiles sent to the
-    combiners; kt: key tiles attended (the first kt of S / 32: keys past them are skipped, e.g. padding);
+    combiners; out_dtype: the result's format; kt: key tiles attended (the first kt of S / 32: keys past them are skipped, e.g. padding);
     fidelity / exp_approx: matmul fidelity and fast approximate exp (a bool, or (partials, combine)). The mask may be bf4 (0 / -1e9 survive
     block floats).
     """
@@ -127,7 +128,7 @@ def fused_ex_attn(
     mr = int(mask.shape[2]) // 32
     kc = kt // C
     mc = memory_config or ttnn.L1_MEMORY_CONFIG
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, M, n_q * D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, M, n_q * D]), out_dtype, ttnn.TILE_LAYOUT, dev, mc)
     blocks = _blocks(dev, C, n_kv * split)
     cset = ttnn.CoreRangeSet(
         [ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x0 + w - 1, y0 + hh - 1)) for x0, y0, w, hh in blocks]
@@ -196,7 +197,7 @@ def fused_ex_attn(
             _cb(16, 4, cset, o_dtype),
             _cb(17, 2, cset),
             _cb(18, 2, cset),
-            _cb(19, 2, cset),
+            _cb(19, 2, cset, out_dtype),
             _cb(24, kc, cset),
             _cb(25, 1, cset),
             _cb(26, kc, cset),

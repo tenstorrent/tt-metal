@@ -139,6 +139,10 @@ class TtPi07:
         # tt/fused_upgate_geglu.py: [up | gate] matmul + geglu in one kernel on core-local weight shards (L1 only)
         self.fused_ugg = expert_l1_mlp and os.environ.get("PI07_FUSED_UGG", "1") == "1"
         self.fused_resnorm = os.environ.get("PI07_FUSED_RESNORM", "1") == "1"  # tt/fused_res_norm.py
+        # bf8 inputs to the 160-row prefix o / down matmuls (their in0 multicast, not the weights, bounds them)
+        self.sp_act_dtype = (
+            ttnn.bfloat8_b if self.sp and os.environ.get("PI07_SP_BF8_ACT", "1") == "1" else ttnn.bfloat16
+        )
         # expert QK^T + softmax + PV + head concat in one key-split kernel (tt/fused_ex_attn.py; 58 -> ~34 us per layer)
         self.fused_attn = os.environ.get("PI07_FUSED_ATTN", "1") == "1"
         # sequence-parallel prefix attention with the same kernel on the gathered (untrimmed) K/V, exact exp
@@ -691,6 +695,7 @@ class TtPi07:
                     split=2,
                     nj=4,
                     exp_approx=False,
+                    out_dtype=self.sp_act_dtype,
                     memory_config=mc,
                 )
                 return self._linear(a, L["o"]), kv
@@ -786,7 +791,8 @@ class TtPi07:
         if L["upgate"] is not None:
             return self._linear(self._geglu(self._linear(x, L["upgate"], ex_mm=True), mc), L["down"], ex_mm=True)
         g = self._linear(x, L["gate"], act=ttnn.UnaryOpType.GELU_TANH, ck=self.mlp_cfg)  # Gemma3: gelu_pytorch_tanh
-        d = self._linear(ttnn.multiply(g, self._linear(x, L["up"], ck=self.mlp_cfg), memory_config=mc), L["down"])
+        h = ttnn.multiply(g, self._linear(x, L["up"], ck=self.mlp_cfg), memory_config=mc, dtype=self.sp_act_dtype)
+        d = self._linear(h, L["down"])
         return self._all_reduce(d) if L["tp"] > 1 else d
 
     def backbone_layer(self, x, i, inp, kv_only=False):
