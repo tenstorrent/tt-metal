@@ -301,11 +301,14 @@ def write_hf(
             seen.add(name)
             for hf_name, value in split_hf_tensors(array, layout[name]).items():
                 pending[hf_name] = value.astype(written, copy=False)
+                del value
+            del array
             # A shard is complete once all of its tensors are in.
             while shard is not None and all(tensor in pending for tensor in shard[1]):
                 filename, names = shard
                 tensors = {tensor: pending.pop(tensor) for tensor in names}
                 save_file(tensors, str(staging_path / filename), metadata={"format": "pt"})
+                del tensors
                 shard = next(shards, None)
         if missing := sorted(set(layout) - seen):
             raise RuntimeError(f"no values were given for {missing}")
@@ -330,12 +333,37 @@ def write_hf(
         staged_files = list(staging_path.iterdir())
         new_names = {staged_file.name for staged_file in staged_files}
         # A previous export's shards would be loaded alongside these.
-        stale = [out_path / WEIGHTS_NAME, out_path / WEIGHTS_INDEX_NAME, *out_path.glob("model-*-of-*.safetensors")]
-        for staged_file in staged_files:
-            os.replace(staged_file, out_path / staged_file.name)
-        for path in stale:
-            if path.name not in new_names:
-                path.unlink(missing_ok=True)
+        stale = list(
+            dict.fromkeys(
+                [out_path / WEIGHTS_NAME, out_path / WEIGHTS_INDEX_NAME, *out_path.glob("model-*-of-*.safetensors")]
+            )
+        )
+        backup_path = staging_path / ".backup"
+        backup_path.mkdir()
+        backed_up: list[tuple[Path, Path]] = []
+        installed: list[Path] = []
+        try:
+            for staged_file in staged_files:
+                target = out_path / staged_file.name
+                existed = target.exists() or target.is_symlink()
+                if existed:
+                    backup = backup_path / staged_file.name
+                    os.replace(target, backup)
+                    backed_up.append((backup, target))
+                os.replace(staged_file, target)
+                if not existed:
+                    installed.append(target)
+            for path in stale:
+                if path.name not in new_names and (path.exists() or path.is_symlink()):
+                    backup = backup_path / path.name
+                    os.replace(path, backup)
+                    backed_up.append((backup, path))
+        except BaseException:
+            for target in reversed(installed):
+                target.unlink(missing_ok=True)
+            for backup, target in reversed(backed_up):
+                os.replace(backup, target)
+            raise
     return out_path
 
 
