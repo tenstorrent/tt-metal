@@ -45,8 +45,9 @@
 #include "api/debug/assert.h"
 #include "hostdevcommon/common_values.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
-#include "ttnn/ttnn/operations/aten_conv2d/kernels/conv2d_nhwc_common.hpp"
-#include "ttnn/ttnn/operations/aten_conv2d/kernels/l1_alias.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_conv2d/device/kernels/aten_conv2d_args.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_conv2d/device/kernels/conv2d_nhwc_common.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_conv2d/device/kernels/l1_alias.hpp"
 
 namespace {
 
@@ -401,10 +402,12 @@ void kernel_main() {
     const uint32_t in_addr = get_common_arg_val<uint32_t>(conv2d_nhwc::ADDR_IN);
     const uint32_t w_addr = get_common_arg_val<uint32_t>(conv2d_nhwc::ADDR_WEIGHT);
     const uint32_t b_addr = get_common_arg_val<uint32_t>(conv2d_nhwc::ADDR_BIAS);
-    const uint32_t first_unit = get_arg_val<uint32_t>(0);
-    const uint32_t num_units = get_arg_val<uint32_t>(1);
-    [[maybe_unused]] const uint32_t own_shard_row = get_arg_val<uint32_t>(2);  // 0xFFFFFFFF: no shard
-    [[maybe_unused]] const uint32_t own_slice = get_arg_val<uint32_t>(3);
+    // Per-core: aten_conv2d_args::reader_rt; the core count and the grid-barrier core: aten_conv2d_args::common_arg.
+    const uint32_t first_unit = get_arg_val<uint32_t>(aten_conv2d_args::reader_rt::FIRST_UNIT);
+    const uint32_t num_units = get_arg_val<uint32_t>(aten_conv2d_args::reader_rt::NUM_UNITS);
+    [[maybe_unused]] const uint32_t own_shard_row =
+        get_arg_val<uint32_t>(aten_conv2d_args::reader_rt::OWN_SHARD_ROW);  // 0xFFFFFFFF: no shard
+    [[maybe_unused]] const uint32_t own_slice = get_arg_val<uint32_t>(aten_conv2d_args::reader_rt::OWN_SLICE);
     if constexpr (nchw) {
         l1_alias::maybe_rebase<alias_off_in>(cb_phase_in, nchw_in_ring, in_tile_bytes);
     }
@@ -636,9 +639,9 @@ void kernel_main() {
     // NCHW output left stale). It showed as rare nondeterminism in whole models (SDXL VAE about 1 decode in 10 to 20,
     // ResNet-50 1-3 replays of 27), never in a conv repeated alone (the stale tile then held the previous call's equal
     // output). A private return word with a pending value hung, so the return does not reliably land where the take's
-    // command buffer points. Static units: 160 of 160 VAE decodes and every ResNet-50 determinism check identical; device
-    // kernel time -3.8 % .. +3.6 % per SDXL conv, -0.4 % weighted per image (repro/conv_devtime_ab.py). The dispenser
-    // stays behind CONV_TAKE_DYNAMIC (debug; TT_CONV2D_NHWC_DEFINES) to reproduce the race.
+    // command buffer points. Static units: 160 of 160 VAE decodes and every ResNet-50 determinism check identical;
+    // device kernel time -3.8 % .. +3.6 % per SDXL conv, -0.4 % weighted per image (repro/conv_devtime_ab.py). The
+    // dispenser stays behind CONV_TAKE_DYNAMIC (debug; TT_CONV2D_NHWC_DEFINES) to reproduce the race.
 #if !defined(CONV_TAKE_DYNAMIC)
     [[maybe_unused]] uint32_t static_next = 0;  // reset to nchw_core at each phase's first take
     [[maybe_unused]] auto take_issue = [&](uint64_t) {};
@@ -671,8 +674,8 @@ void kernel_main() {
         cb_push_back(cb, 1);
     };
     if constexpr (nchw) {
-        nchw_core = get_arg_val<uint32_t>(4);
-        nchw_cores = get_arg_val<uint32_t>(5);
+        nchw_core = get_arg_val<uint32_t>(aten_conv2d_args::reader_rt::CORE_INDEX);
+        nchw_cores = get_common_arg_val<uint32_t>(aten_conv2d_args::common_arg::CORE_COUNT);
 #if !defined(CONV_TAKE_DYNAMIC)
         static_next = nchw_core;
 #endif
@@ -680,8 +683,8 @@ void kernel_main() {
         const auto x_acc =
             TensorAccessor(x_args, get_common_arg_val<uint32_t>(conv2d_nhwc::ADDR_NCHW_X), in_tile_bytes);
         const uint64_t counter = get_noc_addr(
-            get_arg_val<uint32_t>(6),
-            get_arg_val<uint32_t>(7),
+            get_common_arg_val<uint32_t>(aten_conv2d_args::common_arg::MASTER_X),
+            get_common_arg_val<uint32_t>(aten_conv2d_args::common_arg::MASTER_Y),
             get_semaphore(get_named_compile_time_arg_val("nchw_take_a_sem")));
         constexpr uint32_t half_tile = 2 * face_bytes;
         constexpr uint32_t slice = nchw_k_in * half_tile;  // one channel's rows of the unit
@@ -1425,8 +1428,8 @@ void kernel_main() {
     if constexpr (nchw) {
         MaybeDeviceZoneScope("reader_nchw_out");
         const uint64_t master_sem = get_noc_addr(
-            get_arg_val<uint32_t>(6),
-            get_arg_val<uint32_t>(7),
+            get_common_arg_val<uint32_t>(aten_conv2d_args::common_arg::MASTER_X),
+            get_common_arg_val<uint32_t>(aten_conv2d_args::common_arg::MASTER_Y),
             get_semaphore(get_named_compile_time_arg_val("nchw_sem")));
         const uint32_t poll = phase_scratch + get_named_compile_time_arg_val("nchw_scratch_bytes");
         volatile tt_l1_ptr uint32_t* poll_word = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(poll);
@@ -1441,8 +1444,8 @@ void kernel_main() {
         // untilizes the tiles and tilizes the output channels' tiles (no RISC gather).
         constexpr uint32_t unit_rows = 16 * nchw_k_out;
         const uint64_t counter = get_noc_addr(
-            get_arg_val<uint32_t>(6),
-            get_arg_val<uint32_t>(7),
+            get_common_arg_val<uint32_t>(aten_conv2d_args::common_arg::MASTER_X),
+            get_common_arg_val<uint32_t>(aten_conv2d_args::common_arg::MASTER_Y),
             get_semaphore(get_named_compile_time_arg_val("nchw_take_c_sem")));
         const uint32_t units = conv2d_nhwc::nchw_units(img_n, out_ht, out_wt, out_ct, nchw_k_out);
 #if !defined(CONV_TAKE_DYNAMIC)

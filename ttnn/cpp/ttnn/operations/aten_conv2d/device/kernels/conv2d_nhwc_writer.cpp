@@ -49,8 +49,9 @@
 #include "hostdevcommon/common_values.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers_dataflow.hpp"
-#include "ttnn/ttnn/operations/aten_conv2d/kernels/conv2d_nhwc_common.hpp"
-#include "ttnn/ttnn/operations/aten_conv2d/kernels/l1_alias.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_conv2d/device/kernels/aten_conv2d_args.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_conv2d/device/kernels/conv2d_nhwc_common.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_conv2d/device/kernels/l1_alias.hpp"
 
 namespace {
 
@@ -171,8 +172,8 @@ void kernel_main() {
     // 2 / 3 own shard row / slice, 4 multicast-injector flag, 5 / 6 core index / count (NCHW entry), 7 / 8 the
     // grid-barrier core (NCHW entry).
     const uint32_t out_addr = get_common_arg_val<uint32_t>(conv2d_nhwc::ADDR_OUT);
-    const uint32_t first_unit = get_arg_val<uint32_t>(0);
-    const uint32_t num_units = get_arg_val<uint32_t>(1);
+    const uint32_t first_unit = get_arg_val<uint32_t>(aten_conv2d_args::writer_rt::FIRST_UNIT);
+    const uint32_t num_units = get_arg_val<uint32_t>(aten_conv2d_args::writer_rt::NUM_UNITS);
 
     constexpr auto out_args = TensorAccessorArgs<0>();
     const auto out_acc = TensorAccessor(out_args, out_addr);
@@ -184,8 +185,8 @@ void kernel_main() {
     [[maybe_unused]] uint32_t in_addr = 0, own_shard_row = 0, own_slice = 0, shard_base = 0, tiles_base = 0;
     if constexpr (fill_reads) {
         in_addr = get_common_arg_val<uint32_t>(conv2d_nhwc::ADDR_IN);
-        own_shard_row = get_arg_val<uint32_t>(2);  // 0xFFFFFFFF: no shard
-        own_slice = get_arg_val<uint32_t>(3);
+        own_shard_row = get_arg_val<uint32_t>(aten_conv2d_args::writer_rt::OWN_SHARD_ROW);  // 0xFFFFFFFF: no shard
+        own_slice = get_arg_val<uint32_t>(aten_conv2d_args::writer_rt::OWN_SLICE);
         tiles_base = get_write_ptr(cb_input_tiles);
         if constexpr (is_sharded) {
             if (own_shard_row != 0xFFFFFFFFu) {
@@ -451,7 +452,8 @@ void kernel_main() {
         if constexpr (weight_wl) {
             constexpr auto w_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
             const uint32_t w_addr = get_common_arg_val<uint32_t>(conv2d_nhwc::ADDR_WEIGHT);
-            const uint32_t wl_injector = get_arg_val<uint32_t>(4);  // 1 on the multicast injector
+            const uint32_t wl_injector =
+                get_arg_val<uint32_t>(aten_conv2d_args::writer_rt::WL_INJECTOR);  // 1 on the injector
             if (wl_injector != 0) {
                 MaybeDeviceZoneScope("writer_wl_reads");
                 const auto w_acc = TensorAccessor(w_args, w_addr, wl_w_tile_bytes);
@@ -520,11 +522,11 @@ void kernel_main() {
         return k;
     };
     if constexpr (nchw) {
-        nchw_core = get_arg_val<uint32_t>(5);
-        nchw_cores = get_arg_val<uint32_t>(6);
+        nchw_core = get_arg_val<uint32_t>(aten_conv2d_args::writer_rt::CORE_INDEX);
+        nchw_cores = get_common_arg_val<uint32_t>(aten_conv2d_args::common_arg::CORE_COUNT);
         master_sem = get_noc_addr(
-            get_arg_val<uint32_t>(7),
-            get_arg_val<uint32_t>(8),
+            get_common_arg_val<uint32_t>(aten_conv2d_args::common_arg::MASTER_X),
+            get_common_arg_val<uint32_t>(aten_conv2d_args::common_arg::MASTER_Y),
             get_semaphore(get_named_compile_time_arg_val("nchw_sem")));
         {
             // One unit's tiles (up to 16) written together, one flush per unit (cb_phase_out read at a tracked index).

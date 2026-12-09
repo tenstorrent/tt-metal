@@ -25,6 +25,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/assert.h"
 #include "hostdevcommon/common_values.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_conv2d/device/kernels/aten_conv2d_args.hpp"
 
 namespace {
 
@@ -90,10 +91,11 @@ FORCE_INLINE void zero_l1(uint32_t dst, uint32_t bytes) {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t src_addr = get_arg_val<uint32_t>(0);
-    const uint32_t dst_addr = get_arg_val<uint32_t>(1);
-    const uint32_t first_unit = get_arg_val<uint32_t>(2);
-    const uint32_t num_units = get_arg_val<uint32_t>(3);
+    using namespace aten_conv2d_args;
+    const uint32_t src_addr = get_common_arg_val<uint32_t>(prep_common::SRC_ADDR);
+    const uint32_t dst_addr = get_common_arg_val<uint32_t>(prep_common::DST_ADDR);
+    const uint32_t first_unit = get_arg_val<uint32_t>(prep_rt::FIRST_UNIT);
+    const uint32_t num_units = get_arg_val<uint32_t>(prep_rt::NUM_UNITS);
 
     constexpr auto src_args = TensorAccessorArgs<0>();
     constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();

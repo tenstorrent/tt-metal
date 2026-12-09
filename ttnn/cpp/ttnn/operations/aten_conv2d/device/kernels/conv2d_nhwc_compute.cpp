@@ -40,9 +40,10 @@
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reblock_untilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
-#include "ttnn/ttnn/operations/aten_conv2d/kernels/conv2d_nhwc_common.hpp"
-#include "ttnn/ttnn/operations/aten_conv2d/kernels/conv2d_nhwc_sfpu_matmul.h"
-#include "ttnn/ttnn/operations/aten_conv2d/kernels/l1_alias.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_conv2d/device/kernels/aten_conv2d_args.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_conv2d/device/kernels/conv2d_nhwc_common.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_conv2d/device/kernels/conv2d_nhwc_sfpu_matmul.h"
+#include "ttnn/cpp/ttnn/operations/aten_conv2d/device/kernels/l1_alias.hpp"
 
 namespace {
 
@@ -1099,8 +1100,8 @@ ALWI void nchw_phase_c() {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t num_units = get_arg_val<uint32_t>(0);
-    [[maybe_unused]] const uint32_t first_unit = get_arg_val<uint32_t>(1);
+    const uint32_t num_units = get_arg_val<uint32_t>(aten_conv2d_args::compute_rt::NUM_UNITS);
+    [[maybe_unused]] const uint32_t first_unit = get_arg_val<uint32_t>(aten_conv2d_args::compute_rt::FIRST_UNIT);
     if constexpr (nchw) {
         UNPACK((l1_alias_rebase_phase_cbs()));
         PACK((l1_alias_rebase_phase_cbs()));
@@ -1117,8 +1118,9 @@ void kernel_main() {
     constexpr auto shape = MatmulBlockShape::of(
         in0_num_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, block_k_tiles, num_k_blocks);
 
-    [[maybe_unused]] const uint32_t nchw_core = get_arg_val<uint32_t>(2);
-    [[maybe_unused]] const uint32_t nchw_cores = get_arg_val<uint32_t>(3);
+    [[maybe_unused]] const uint32_t nchw_core = get_arg_val<uint32_t>(aten_conv2d_args::compute_rt::CORE_INDEX);
+    [[maybe_unused]] const uint32_t nchw_cores =
+        get_common_arg_val<uint32_t>(aten_conv2d_args::compute_common::CORE_COUNT);
     if constexpr (nchw) {
         MaybeDeviceZoneScope("compute_nchw_in");
         nchw_phase_a();
@@ -1130,7 +1132,7 @@ void kernel_main() {
         }
     };
 
-    uint32_t uiw_fills = 0;  // fills untilized so far: fill f lands in window page f % depth
+    uint32_t uiw_fills = 0;                   // fills untilized so far: fill f lands in window page f % depth
     [[maybe_unused]] uint32_t uiw_page0 = 0;  // window page of the current unit's first fill (chunk-major)
     if constexpr (rowstream != 0) {
         for (uint32_t u = 0; u < num_units; ++u) {
