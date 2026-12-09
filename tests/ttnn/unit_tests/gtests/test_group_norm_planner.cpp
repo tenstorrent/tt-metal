@@ -5,15 +5,27 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 #include "ttnn/operations/normalization/groupnorm/device/groupnorm_planner.hpp"
 
 namespace {
 
 namespace planner = ttnn::operations::normalization::group_norm::planner;
+using tt::tt_metal::CoreCoord;
 using tt::tt_metal::DataType;
 using ttnn::operations::normalization::group_norm::PlanNotImplemented;
+
+constexpr uint64_t KiB = 1024;
+constexpr uint64_t MiB = 1024 * KiB;
 
 planner::Formats formats(DataType in_dtype) {
     const bool f32 = in_dtype == DataType::FLOAT32;
@@ -47,25 +59,218 @@ planner::PlanInputs interleaved(uint64_t l1_budget, DataType in_dtype = DataType
     return in;
 }
 
-constexpr uint64_t KiB = 1024;
-constexpr uint64_t MiB = 1024 * KiB;
+// An L1 sharded input on an 8x8 grid: `bw` x `bh` cores from (0, 0), each holding a shard_h x shard_w shard.
+planner::PlanInputs sharded(
+    uint32_t N,
+    uint32_t HW,
+    uint32_t C,
+    uint32_t G,
+    bool height,
+    uint32_t shard_h,
+    uint32_t shard_w,
+    uint32_t bw,
+    uint32_t bh,
+    uint64_t l1_budget) {
+    planner::PlanInputs in;
+    in.N = N;
+    in.HW = HW;
+    in.C = C;
+    in.G = G;
+    in.has_gamma = true;
+    in.has_beta = true;
+    in.fmt = formats(DataType::BFLOAT16);
+    in.grid_x = 8;
+    in.grid_y = 8;
+    in.l1_budget = l1_budget;
+    in.sharded = true;
+    in.height_sharded = height;
+    in.shard_in_l1 = true;
+    in.shard_h = shard_h;
+    in.shard_w = shard_w;
+    in.shard_bw = bw;
+    in.shard_bh = bh;
+    in.shard_num_cores = bw * bh;
+    return in;
+}
 
-TEST(GroupNormPlanner, InterleavedPlansFitTheirBudget) {
-    int solved = 0;
-    for (const uint64_t budget : {128 * KiB, 256 * KiB, 512 * KiB, 1 * MiB, 1536 * KiB}) {
-        const auto plan = planner::try_solve_plan(interleaved(budget));
-        if (!plan.has_value()) {
-            continue;
-        }
-        ++solved;
-        SCOPED_TRACE(budget);
-        EXPECT_LE(plan->footprint, plan->l1_budget);
-        EXPECT_LE(plan->K_alloc, plan->B_max);
-        EXPECT_EQ(plan->stream, plan->K_alloc < plan->B_max);
-        EXPECT_LE(plan->G_core, planner::MAX_GROUP_LANES);
-        EXPECT_EQ(plan->Cg, 320u / 32u);
+struct Shape {
+    std::string name;
+    planner::PlanInputs in;
+};
+
+// One case per layout the planner solves differently; each plans at 1.5 MiB.
+std::vector<Shape> shapes() {
+    std::vector<Shape> out;
+    out.push_back({"tile_interleaved", interleaved(0)});
+    {
+        planner::PlanInputs in = interleaved(0);
+        in.N = 2;  // U = N * gx, so two images take the U >= P split sooner
+        out.push_back({"tile_interleaved_n2", in});
     }
-    EXPECT_GT(solved, 0);
+    {
+        planner::PlanInputs in = interleaved(0);
+        in.is_rm = true;
+        out.push_back({"rm_interleaved", in});
+    }
+    out.push_back({"tile_interleaved_f32", interleaved(0, DataType::FLOAT32)});
+    {
+        // A wide slice (G = 2: one 55-tile span), the shape that needs the single-chunk input stream.
+        planner::PlanInputs in = interleaved(0);
+        in.C = 1760;
+        in.G = 2;
+        out.push_back({"tile_interleaved_wide", in});
+    }
+    // 4096 rows over 32 cores, 128 rows (4 tile rows) each, all 320 channels.
+    out.push_back({"tile_height_sharded", sharded(1, 4096, 320, 32, true, 128, 320, 8, 4, 0)});
+    // 256 channels over 8 shard columns of 32, 4096 rows over 8 shard rows of 512.
+    out.push_back({"tile_block_sharded", sharded(1, 4096, 256, 32, false, 512, 32, 8, 8, 0)});
+    {
+        planner::PlanInputs in = sharded(1, 4096, 320, 32, true, 128, 320, 8, 4, 0);
+        in.is_rm = true;
+        out.push_back({"rm_height_sharded", in});
+    }
+    // Two 1024-row images over 16 cores of 128 rows: each core holds one image segment.
+    out.push_back({"tile_height_sharded_n2", sharded(2, 1024, 320, 32, true, 128, 320, 8, 2, 0)});
+    return out;
+}
+
+planner::PlanInputs with_budget(planner::PlanInputs in, uint64_t budget) {
+    in.l1_budget = budget;
+    return in;
+}
+
+// The smallest budget that plans, by bisection between a refused `lo` and a planned `hi`. Feasibility is monotone in
+// the budget: every footprint test is `footprint <= budget`.
+uint64_t min_feasible_budget(const planner::PlanInputs& in, uint64_t lo, uint64_t hi) {
+    EXPECT_FALSE(planner::try_solve_plan(with_budget(in, lo)).has_value());
+    EXPECT_TRUE(planner::try_solve_plan(with_budget(in, hi)).has_value());
+    while (hi - lo > 1) {
+        const uint64_t mid = lo + ((hi - lo) / 2);
+        if (planner::try_solve_plan(with_budget(in, mid)).has_value()) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    return hi;
+}
+
+// Invariants every plan and its work list hold: the footprint fits, every row of every statistic unit is owned by
+// exactly one core, and used_cores is exactly the set of cores with work.
+void check_plan(const planner::PlanInputs& in, const planner::Plan& plan) {
+    EXPECT_LE(plan.footprint, plan.l1_budget);
+    EXPECT_LE(plan.l1_budget, in.l1_budget);
+    EXPECT_LE(plan.K_alloc, plan.B_max);
+    EXPECT_EQ(plan.stream, plan.K_alloc < plan.B_max);
+    EXPECT_LE(plan.G_core, planner::MAX_GROUP_LANES);
+    EXPECT_EQ(plan.Cg, in.C / in.G);
+
+    const std::vector<planner::CoreWork> work = planner::distribute_work(plan, in);
+    ASSERT_FALSE(work.empty());
+    std::set<std::pair<size_t, size_t>> cores;
+    for (const auto& w : work) {
+        EXPECT_TRUE(cores.insert({w.core.x, w.core.y}).second) << "core " << w.core.str() << " listed twice";
+        EXPECT_LT(w.unit_start, plan.U);
+    }
+    std::set<std::pair<size_t, size_t>> used;
+    const tt::tt_metal::CoreRangeSet used_set = planner::used_cores(plan, in, work.size());
+    for (const auto& range : used_set.ranges()) {
+        for (const CoreCoord& c : range) {
+            used.insert({c.x, c.y});
+        }
+    }
+    EXPECT_EQ(cores, used);
+
+    if (!plan.sharded) {
+        // Interleaved: count every (unit, tile row) the cores claim.
+        std::vector<std::vector<uint32_t>> claimed(plan.U, std::vector<uint32_t>(plan.Ht, 0));
+        for (const auto& w : work) {
+            EXPECT_GE(w.num_blocks, 1u);
+            for (uint32_t u = w.unit_start; u < w.unit_start + w.num_blocks; ++u) {
+                ASSERT_LT(u, plan.U);
+                for (uint32_t r = w.row_start; r < w.row_start + w.rows_core; ++r) {
+                    ASSERT_LT(r, plan.Ht);
+                    ++claimed[u][r];
+                }
+            }
+            EXPECT_LE(w.rows_core, plan.rows_core_max);
+        }
+        for (uint32_t u = 0; u < plan.U; ++u) {
+            for (uint32_t r = 0; r < plan.Ht; ++r) {
+                EXPECT_EQ(claimed[u][r], 1u) << "unit " << u << " tile row " << r;
+            }
+        }
+    } else {
+        // Sharded: the shard grid, one core per shard. TILE: each shard column's segments cover every image's tile
+        // rows once (the shapes here have no partial last shard).
+        EXPECT_EQ(work.size(), static_cast<size_t>(in.shard_bw) * in.shard_bh);
+        std::map<uint32_t, uint32_t> rows_per_column;
+        for (const auto& w : work) {
+            for (const uint32_t op : w.ops) {
+                rows_per_column[w.xs] += op & groupnorm_kernel_args::OP_ROWS;
+            }
+            if (!plan.is_rm) {
+                EXPECT_EQ(w.ops.size(), w.n_seg);  // one op word per image segment
+            }
+            EXPECT_LE(w.n_seg, plan.NSEG);
+            EXPECT_LE(w.n_img, plan.NU);
+        }
+        if (!plan.is_rm) {
+            EXPECT_EQ(rows_per_column.size(), plan.gx);
+            for (const auto& [xs, rows] : rows_per_column) {
+                EXPECT_EQ(rows, plan.N * plan.Ht) << "shard column at channel " << xs;
+            }
+        }
+    }
+}
+
+TEST(GroupNormPlanner, EveryShapePlansAndHoldsItsInvariants) {
+    for (const auto& s : shapes()) {
+        SCOPED_TRACE(s.name);
+        const planner::PlanInputs in = with_budget(s.in, 1536 * KiB);
+        const auto plan = planner::try_solve_plan(in);
+        ASSERT_TRUE(plan.has_value());
+        EXPECT_EQ(plan->sharded, in.sharded);
+        EXPECT_EQ(plan->is_rm, in.is_rm);
+        check_plan(in, *plan);
+    }
+}
+
+// Below the smallest feasible budget the shape is refused, at it the plan fits exactly the budget's bytes or fewer,
+// and every budget above it (sampled) plans too, each holding the invariants.
+TEST(GroupNormPlanner, RefusalStartsJustBelowTheSmallestFeasibleBudget) {
+    for (const auto& s : shapes()) {
+        SCOPED_TRACE(s.name);
+        const uint64_t min_budget = min_feasible_budget(s.in, 0, 1536 * KiB);
+        SCOPED_TRACE(min_budget);
+        EXPECT_THROW(planner::solve_plan(with_budget(s.in, min_budget - 1)), PlanNotImplemented);
+        for (uint64_t budget = min_budget; budget <= 1536 * KiB; budget += 8 * KiB + 1) {
+            SCOPED_TRACE(budget);
+            const planner::PlanInputs in = with_budget(s.in, budget);
+            const auto plan = planner::try_solve_plan(in);
+            ASSERT_TRUE(plan.has_value());
+            check_plan(in, *plan);
+        }
+    }
+}
+
+// Ample L1 keeps the whole input resident; the smallest budget that plans streams it.
+TEST(GroupNormPlanner, TightL1StreamsTheInput) {
+    for (const auto& name : {"tile_interleaved", "rm_interleaved", "tile_interleaved_f32"}) {
+        SCOPED_TRACE(name);
+        planner::PlanInputs base;
+        for (const auto& s : shapes()) {
+            if (s.name == name) {
+                base = s.in;
+            }
+        }
+        const planner::Plan ample = planner::solve_plan(with_budget(base, 64 * MiB));
+        EXPECT_FALSE(ample.stream);
+        EXPECT_EQ(ample.K_alloc, ample.B_max);
+        const planner::Plan tight = planner::solve_plan(with_budget(base, min_feasible_budget(base, 0, 64 * MiB)));
+        EXPECT_TRUE(tight.stream);
+        EXPECT_LT(tight.K_alloc, tight.B_max);
+    }
 }
 
 TEST(GroupNormPlanner, AmpleL1KeepsTheFirstChoices) {
@@ -83,18 +288,93 @@ TEST(GroupNormPlanner, Float32TakesTheSfpuShiftWhenItFits) {
     EXPECT_TRUE(planner::solve_plan(interleaved(64 * MiB, DataType::FLOAT32)).sfpu_shift);
 }
 
+// Where a plan sits on the fallback ladder solve_plan walks: (group map aliased, FPU shift for a Float32 input,
+// single-chunk input stream, one gathered row). The tuple order must match solve_uncached's loop nesting (aliases,
+// shifts, depths, gather choices, outermost first) for the lexicographic comparison to be the order it tries them.
+std::tuple<int, int, int, int> ladder(const planner::PlanInputs& in, const planner::Plan& p) {
+    const bool fpu = in.fmt.in_dtype == DataType::FLOAT32 && !p.sfpu_shift;
+    return {p.map_aliased ? 1 : 0, fpu ? 1 : 0, p.in_depth == planner::D_IN_MIN ? 1 : 0, p.gather_rows == 1 ? 1 : 0};
+}
+
+// Each fallback is taken only once every choice before it stops fitting: walking the budget down from ample L1 to the
+// smallest that plans, the ladder position never moves back.
+TEST(GroupNormPlanner, FallbacksAreTakenInOrderAsL1Shrinks) {
+    for (const auto& s : shapes()) {
+        SCOPED_TRACE(s.name);
+        const uint64_t min_budget = min_feasible_budget(s.in, 0, 64 * MiB);
+        std::tuple<int, int, int, int> prev{0, 0, 0, 0};
+        std::tuple<int, int, int, int> reached{0, 0, 0, 0};
+        for (uint64_t budget = std::max(4 * MiB, min_budget);; budget -= std::min(budget - min_budget, 1 * KiB)) {
+            SCOPED_TRACE(budget);
+            const auto pos = ladder(s.in, planner::solve_plan(with_budget(s.in, budget)));
+            EXPECT_GE(pos, prev);
+            prev = pos;
+            reached = {
+                std::max(std::get<0>(reached), std::get<0>(pos)),
+                std::max(std::get<1>(reached), std::get<1>(pos)),
+                std::max(std::get<2>(reached), std::get<2>(pos)),
+                std::max(std::get<3>(reached), std::get<3>(pos))};
+            if (budget == min_budget) {
+                break;
+            }
+        }
+        if (s.name == "tile_interleaved") {
+            EXPECT_EQ(std::get<2>(reached), 1) << "never fell back to the single-chunk input stream";
+            EXPECT_EQ(std::get<3>(reached), 1) << "never fell back to one gathered row";
+        }
+        if (s.name == "tile_interleaved_f32") {
+            EXPECT_EQ(std::get<1>(reached), 1) << "never fell back to the FPU shift";
+        }
+        if (s.name == "tile_height_sharded") {
+            EXPECT_EQ(std::get<0>(reached), 1) << "never aliased the group map";
+        }
+    }
+}
+
 TEST(GroupNormPlanner, NoL1IsRefused) {
     EXPECT_THROW(planner::solve_plan(interleaved(0)), PlanNotImplemented);
     EXPECT_FALSE(planner::try_solve_plan(interleaved(0)).has_value());
 }
 
-TEST(GroupNormPlanner, EqualInputsGiveTheSamePlan) {
-    const planner::Plan a = planner::solve_plan(interleaved(1 * MiB));
-    const planner::Plan b = planner::solve_plan(interleaved(1 * MiB));
-    EXPECT_EQ(a.gx, b.gx);
-    EXPECT_EQ(a.h, b.h);
-    EXPECT_EQ(a.K_alloc, b.K_alloc);
-    EXPECT_EQ(a.footprint, b.footprint);
+TEST(GroupNormPlanner, BrokenInputsAreFatalNotRefused) {
+    planner::PlanInputs zero_groups = interleaved(1 * MiB);
+    zero_groups.G = 0;
+    EXPECT_ANY_THROW(planner::solve_plan(zero_groups));
+    planner::PlanInputs uneven = interleaved(1 * MiB);
+    uneven.G = 30;  // 320 % 30 != 0
+    EXPECT_ANY_THROW(planner::solve_plan(uneven));
+    planner::PlanInputs no_grid = interleaved(1 * MiB);
+    no_grid.grid_x = 0;
+    EXPECT_ANY_THROW(planner::solve_plan(no_grid));
+    planner::PlanInputs no_tile = interleaved(1 * MiB);
+    no_tile.fmt.in_tile = 0;
+    EXPECT_ANY_THROW(planner::solve_plan(no_tile));
+    for (const auto& broken : {zero_groups, uneven}) {
+        bool refused = false;
+        try {
+            planner::solve_plan(broken);
+        } catch (const PlanNotImplemented&) {
+            refused = true;
+        } catch (...) {
+        }
+        EXPECT_FALSE(refused) << "a broken input must not read as an L1 refusal";
+    }
+    planner::PlanInputs sharded_uneven = sharded(1, 4096, 320, 30, true, 128, 320, 8, 4, 1 * MiB);
+    EXPECT_ANY_THROW(planner::sharded_lanes_exceed(sharded_uneven));
+}
+
+// solve_plan's memo holds 64 plans and does not keep refusals, so solving 64 other inputs that plan evicts the first
+// and the second solve recomputes it.
+TEST(GroupNormPlanner, ARecomputedPlanEqualsTheMemoizedOne) {
+    for (const auto& s : shapes()) {
+        SCOPED_TRACE(s.name);
+        const planner::PlanInputs in = with_budget(s.in, 1536 * KiB);
+        const planner::Plan first = planner::solve_plan(in);
+        for (uint64_t i = 1; i <= 64; ++i) {
+            ASSERT_TRUE(planner::try_solve_plan(with_budget(s.in, (1536 * KiB) + i)).has_value());
+        }
+        EXPECT_TRUE(planner::solve_plan(in) == first);
+    }
 }
 
 }  // namespace
