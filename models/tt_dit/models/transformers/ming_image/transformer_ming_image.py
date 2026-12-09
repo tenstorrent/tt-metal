@@ -68,12 +68,13 @@ def _ckc(mesh_device, fidelity: ttnn.MathFidelity, fp32_acc: bool = True, packer
 @dataclass(frozen=True)
 class MingPrecision:
     """Math fidelity of the block matmuls and the SDPA (1b: SDPA HiFi4 + fp32 accumulation); `residual_fp32` keeps
-    the residual stream between blocks in fp32 (the block's own ops still read bf16)."""
+    the residual stream between blocks in fp32 (the block's own ops still read bf16). At 2048x2048 the fp32
+    residual is closer to the fp32 model (step 0 0.99% vs 1.00%, step 6 3.3% vs 4.0%) for +10 ms per forward."""
 
     matmul: ttnn.MathFidelity = ttnn.MathFidelity.HiFi2
     sdpa: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
     sdpa_fp32_acc: bool = True
-    residual_fp32: bool = False
+    residual_fp32: bool = True
 
 
 class MingImageTransformerBlock(Module):
