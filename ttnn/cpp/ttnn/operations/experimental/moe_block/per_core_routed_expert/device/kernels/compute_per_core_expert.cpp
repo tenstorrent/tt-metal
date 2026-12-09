@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Per-core routed experts, compute. Each core runs its own units (expert, up to unit_tiles row tiles) start to end.
+// Per-core routed experts, compute. Each core runs the units its reader takes from the work queue (expert, up to
+// unit_tiles row tiles) start to end.
 // Per unit:
 //   tilize the unit's x tile-rows (bf16) into cb_x;
 //   per hidden block j (block_tiles hidden tiles): for each row tile and pair of hidden tiles one matmul over the d
@@ -88,20 +89,19 @@ void kernel_main() {
 
     CircularBuffer cbxrm(cb_x_rm), cbgu(cb_gate_up), cbdn(cb_down), cbx(cb_x), cbh(cb_hidden), cbpart(cb_partial),
         cbout(cb_out), cbplan(cb_plan);
-    cbplan.wait_front(1);
-    uint32_t plan_l1 = 0;
-    uint32_t units = 0;
-    UNPACK(({
-        asm volatile("fence" ::: "memory");  // Blackhole: drop stale L1 cache lines of the plan page
-        plan_l1 = get_local_cb_interface(cb_plan).fifo_rd_ptr << 4;
-        units = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(plan_l1)[0];
-    }));
-    units = share(units);
-
-    for (uint32_t u = 0; u < units; ++u) {
+    // units one page each from the reader (the work queue), up to a page with no row tiles
+    while (true) {
+        cbplan.wait_front(1);
         uint32_t mt = 0;
-        UNPACK(({ mt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(plan_l1)[1 + u * 4 + 2]; }));
+        UNPACK(({
+            asm volatile("fence" ::: "memory");  // Blackhole: drop stale L1 cache lines of the unit page
+            mt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_local_cb_interface(cb_plan).fifo_rd_ptr << 4)[2];
+        }));
         mt = share(mt);
+        cbplan.pop_front(1);
+        if (mt == 0) {
+            break;
+        }
 
         // x rows (bf16) -> tiles
         reconfig_data_format_srca(cb_x_rm);

@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Per-core routed experts, writer. Per unit of this core's plan (written by the reader): the down weight blocks of
-// its expert (down_proj [E, H, d], block_tiles hidden rows each, read here so the two weight streams use both NoCs),
-// then each output tile-row (32 untilized bf16 rows) to output rows first + 32 m + r, valid rows only.
+// Per-core routed experts, writer. Per unit the reader took (one page each, up to one with no row tiles): the down
+// weight blocks of its expert (down_proj [E, H, d], block_tiles hidden rows each, read here so the two weight streams
+// use both NoCs), then each output tile-row (32 untilized bf16 rows) to output rows first + 32 m + r, valid rows only.
 
 #include <cstdint>
 
@@ -13,12 +13,11 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
-#include "expert_plan.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_down = get_named_compile_time_arg_val("cb_down");
     constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
-    constexpr uint32_t cb_plan = get_named_compile_time_arg_val("cb_plan");
+    constexpr uint32_t cb_plan = get_named_compile_time_arg_val("cb_plan_writer");
     constexpr uint32_t d_tiles = get_named_compile_time_arg_val("d_tiles");
     constexpr uint32_t hidden_tiles = get_named_compile_time_arg_val("hidden_tiles");
     constexpr uint32_t block_tiles = get_named_compile_time_arg_val("block_tiles");
@@ -37,14 +36,15 @@ void kernel_main() {
 
     Noc noc;
     CircularBuffer cbdn(cb_down), cbo(cb_out), cbplan(cb_plan);
-    cbplan.wait_front(1);
-    invalidate_l1_cache();  // the plan page was written by the reader (another RISC)
-    volatile tt_l1_ptr uint32_t* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_read_ptr());
-    const uint32_t units = plan[0];
-
-    for (uint32_t u = 0; u < units; ++u) {
-        volatile tt_l1_ptr uint32_t* unit = plan + 1 + u * expert_plan::kUnitWords;
+    while (true) {
+        cbplan.wait_front(1);
+        invalidate_l1_cache();  // the unit page was written by the reader (another RISC)
+        volatile tt_l1_ptr uint32_t* unit = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_read_ptr());
         const uint32_t e = unit[0], first = unit[1], mt = unit[2], rows = unit[3];
+        cbplan.pop_front(1);
+        if (mt == 0) {
+            break;
+        }
         for (uint32_t j = 0; j < NUM_BLOCKS; ++j) {
             cbdn.reserve_back(DN_TILES);
             const uint32_t page = (e * hidden_tiles + (FIRST_BLOCK + j) * block_tiles) * d_tiles;

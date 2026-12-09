@@ -42,26 +42,17 @@ constexpr uint32_t CB_PARTIAL = tt::CBIndex::c_5;
 constexpr uint32_t CB_PLAN = tt::CBIndex::c_6;
 constexpr uint32_t CB_ROUTING = tt::CBIndex::c_7;
 constexpr uint32_t CB_ROW_IDS = tt::CBIndex::c_8;
+constexpr uint32_t CB_PLAN_WRITER = tt::CBIndex::c_9;
+constexpr uint32_t CB_QUEUE = tt::CBIndex::c_10;
 constexpr uint32_t CB_OUT = tt::CBIndex::c_16;
 
-constexpr uint32_t PLAN_UNIT_WORDS = 4;  // expert_plan::kUnitWords
-// The deal's cost of one weight pass (a unit), in row tiles (expert_plan.hpp): the per-unit time beyond its row tiles'
-// matmuls (the first weight block's latency, x's tilize, the output's untilize), measured on Blackhole at HiFi2.
-constexpr uint32_t PLAN_WEIGHT_COST = 3;
-
-// Units one core can get, at most (the plan page's capacity). The deal's budget B is at most the cost of all row tiles
-// and weight passes (one more per split, ncores at most) over the cores plus one piece's cost; a core holds at most
-// min(E, B / (w + 1)) pieces and B row tiles, so at most min(E, B / (w + 1)) + B / unit_tiles + 1 units.
-uint32_t plan_capacity(uint32_t experts, uint32_t max_tiles_per_expert, uint32_t unit_tiles, uint32_t ncores) {
-    const uint64_t w = PLAN_WEIGHT_COST;
-    const uint64_t tiles = static_cast<uint64_t>(experts) * max_tiles_per_expert;
-    const uint64_t passes = experts + (tiles + unit_tiles - 1) / unit_tiles + ncores;
-    const uint64_t budget = (tiles + w * passes + ncores - 1) / ncores + 2 * (w + 1) + unit_tiles;
-    return static_cast<uint32_t>(
-        std::min<uint64_t>(experts, budget / (w + 1)) + (budget + unit_tiles - 1) / unit_tiles + 1);
-}
-
-uint32_t plan_page_bytes(uint32_t capacity) { return tt::round_up(4 * (1 + PLAN_UNIT_WORDS * capacity), 64); }
+// The reader's unit pages for the compute and writer kernels (work_queue.hpp): local expert, first row, row tiles,
+// valid rows.
+constexpr uint32_t UNIT_PAGE_BYTES = 64;
+constexpr uint32_t UNIT_PAGES = 4;
+// The work queue's records (work_queue.hpp): the dealer's slots (a request and a reply per core) and each core's box.
+constexpr uint32_t QUEUE_RECORD_BYTES = 16;
+uint32_t queue_bytes(uint32_t num_cores) { return tt::round_up(2 * num_cores * QUEUE_RECORD_BYTES, 64); }
 
 // The reader reads a unit's row ids from a 64-byte aligned start.
 uint32_t row_ids_bytes(uint32_t unit_tiles) { return tt::round_up(unit_tiles * TILE * 4 + 128, 64); }
@@ -106,26 +97,25 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const tt::DataFormat weight_format = tt::tt_metal::datatype_to_dataformat_converter(t.gate_proj.dtype());
     const uint32_t weight_tile_bytes = tt::tile_size(weight_format);
 
-    // Routing scratch: counts [G], offsets [G], ids [E], then per local expert rows, first row, row tiles.
+    // Routing scratch: counts [G], offsets [G], ids [E], then per local expert rows, first row, row tiles; then the
+    // core's work queue box (2 records).
     const uint32_t routing_stride = tt::round_up(std::max(num_global_experts, num_experts) * 4, 64);
-    const uint32_t routing_bytes = 6 * routing_stride;
+    const uint32_t routing_bytes = 6 * routing_stride + 64;
 
     const auto grid = device->compute_with_storage_grid_size();
     const uint32_t num_cores = grid.x * grid.y;
-    const uint32_t max_tiles_per_expert = (op.max_rows_per_expert + TILE - 1) / TILE;
 
     // Row tiles per unit: the most (up to MAX_UNIT_TILES) whose circular buffers fit in L1.
     const auto footprint = [&](uint32_t unit_tiles) -> uint64_t {
-        const uint32_t plan_bytes =
-            plan_page_bytes(plan_capacity(num_experts, max_tiles_per_expert, unit_tiles, num_cores));
-        return 2ull * d_tiles * BF16_TILE_BYTES                        // x rows, two tile-rows
+        const uint32_t plan_bytes = 2 * UNIT_PAGES * UNIT_PAGE_BYTES;
+        return std::max(2u, unit_tiles) * uint64_t{d_tiles} * BF16_TILE_BYTES  // x rows, a whole unit
                + 2ull * 2 * block_tiles * d_tiles * weight_tile_bytes  // gate / up, two blocks
                + 2ull * block_tiles * d_tiles * weight_tile_bytes      // down, two blocks
                + 1ull * unit_tiles * d_tiles * BF16_TILE_BYTES         // x tiles
                + 1ull * unit_tiles * block_tiles * BF16_TILE_BYTES     // hidden
                + 1ull * unit_tiles * d_tiles * FP32_TILE_BYTES         // partials
                + 2ull * d_tiles * BF16_TILE_BYTES                      // output rows
-               + plan_bytes + routing_bytes + row_ids_bytes(unit_tiles);
+               + plan_bytes + routing_bytes + row_ids_bytes(unit_tiles) + queue_bytes(num_cores);
     };
     const uint32_t l1_free = l1_free_bytes(t);
     const uint64_t l1_budget = l1_free > L1_MARGIN ? l1_free - L1_MARGIN : 0;
@@ -141,7 +131,6 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         d,
         block_tiles,
         l1_budget);
-    const uint32_t capacity = plan_capacity(num_experts, max_tiles_per_expert, unit_tiles, num_cores);
 
     const CoreRangeSet cores(CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, grid.y - 1)));
     const auto add_cb = [&](uint32_t index, uint32_t pages, tt::DataFormat format, uint32_t page_size) {
@@ -152,14 +141,18 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
                 .buffer_index = static_cast<uint8_t>(index), .data_format = format, .page_size = page_size}}},
         });
     };
-    add_cb(CB_X_RM, 2 * d_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
+    // x rows for a whole unit: the reader reads the next unit's rows (gathered, latency-bound) while this unit computes
+    add_cb(CB_X_RM, std::max(2u, unit_tiles) * d_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
     add_cb(CB_GATE_UP, 2 * 2 * block_tiles * d_tiles, weight_format, weight_tile_bytes);
     add_cb(CB_DOWN, 2 * block_tiles * d_tiles, weight_format, weight_tile_bytes);
     add_cb(CB_X, unit_tiles * d_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
     add_cb(CB_HIDDEN, unit_tiles * block_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
     add_cb(CB_PARTIAL, unit_tiles * d_tiles, tt::DataFormat::Float32, FP32_TILE_BYTES);
     add_cb(CB_OUT, 2 * d_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
-    add_cb(CB_PLAN, 1, tt::DataFormat::UInt32, plan_page_bytes(capacity));
+    add_cb(CB_PLAN, UNIT_PAGES, tt::DataFormat::UInt32, UNIT_PAGE_BYTES);
+    add_cb(CB_PLAN_WRITER, UNIT_PAGES, tt::DataFormat::UInt32, UNIT_PAGE_BYTES);
+    add_cb(CB_QUEUE, 1, tt::DataFormat::UInt32, queue_bytes(num_cores));
+    const CoreCoord dealer_core = device->worker_core_from_logical_core(CoreCoord(0, 0));
     add_cb(CB_ROUTING, 1, tt::DataFormat::UInt32, routing_bytes);
     add_cb(CB_ROW_IDS, 1, tt::DataFormat::UInt32, row_ids_bytes(unit_tiles));
 
@@ -172,6 +165,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"cb_partial", CB_PARTIAL},
         {"cb_out", CB_OUT},
         {"cb_plan", CB_PLAN},
+        {"cb_plan_writer", CB_PLAN_WRITER},
         {"cb_routing", CB_ROUTING},
         {"cb_row_ids", CB_ROW_IDS},
         {"num_experts", num_experts},
@@ -184,9 +178,11 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"num_blocks", slice_tiles / block_tiles},
         {"unit_tiles", unit_tiles},
         {"down_pack_tiles", down_pack_tiles},
+        {"cb_queue", CB_QUEUE},
+        {"dealer_x", static_cast<uint32_t>(dealer_core.x)},
+        {"dealer_y", static_cast<uint32_t>(dealer_core.y)},
+        {"grid_x", static_cast<uint32_t>(grid.x)},
         {"num_cores", num_cores},
-        {"grid_y", static_cast<uint32_t>(grid.y)},
-        {"plan_capacity", capacity},
         {"max_rows", op.max_rows_per_expert},
         {"x_rows", x_rows},
         {"x_head_rows", x_head_rows},
@@ -195,7 +191,6 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"row_index_bytes", row_index_bytes},
         {"weight_tile_bytes", weight_tile_bytes},
         {"routing_stride", routing_stride},
-        {"weight_cost", PLAN_WEIGHT_COST},
         {"swiglu_oai", op.activation == RoutedExpertActivation::SwiGluOai ? 1u : 0u},
     };
 

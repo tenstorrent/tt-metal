@@ -2,9 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Per-core routed experts, reader. Reads the routing (counts, local -> global expert ids, region offsets), deals the
-// row tiles over the cores (expert_plan.hpp) and writes this core's units into the plan page the compute and writer
-// kernels read. Then per unit (local expert e, output rows first ... first + rows - 1): the first gate / up block, the
+// Per-core routed experts, reader. Reads the routing (counts, local -> global expert ids, region offsets) and takes
+// units (an expert's row tiles, up to unit_tiles) from the work queue (work_queue.hpp) while the compute and writer
+// kernels have room, one unit page each for them. Per unit (local expert e, output rows first ... first + rows - 1):
+// the first gate / up block, the
 // unit's x rows (one tile-row of 32 rows per push; row r of the unit is x row x_row_index[first + r], or x row
 // first + r; each page of x holds x_page_rows rows), then the other gate / up blocks of the hidden slice. A gate / up
 // block is block_tiles hidden tiles: per k tile [gate h0, up h0, gate h1, up h1, ...], read from gate_proj / up_proj
@@ -18,12 +19,13 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "api/debug/assert.h"
-#include "expert_plan.hpp"
+#include "work_queue.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_x_rm = get_named_compile_time_arg_val("cb_x_rm");
     constexpr uint32_t cb_gate_up = get_named_compile_time_arg_val("cb_gate_up");
     constexpr uint32_t cb_plan = get_named_compile_time_arg_val("cb_plan");
+    constexpr uint32_t cb_plan_writer = get_named_compile_time_arg_val("cb_plan_writer");
     constexpr uint32_t cb_routing = get_named_compile_time_arg_val("cb_routing");
     constexpr uint32_t cb_row_ids = get_named_compile_time_arg_val("cb_row_ids");
     constexpr uint32_t num_experts = get_named_compile_time_arg_val("num_experts");
@@ -33,9 +35,12 @@ void kernel_main() {
     constexpr uint32_t block_tiles = get_named_compile_time_arg_val("block_tiles");
     constexpr bool blocked_gate_up = get_named_compile_time_arg_val("blocked_gate_up") != 0;
     constexpr uint32_t unit_tiles = get_named_compile_time_arg_val("unit_tiles");
+    // the work queue (work_queue.hpp): the dealer core, its slots, the cores (row-major logical index)
+    constexpr uint32_t dealer_x = get_named_compile_time_arg_val("dealer_x");
+    constexpr uint32_t dealer_y = get_named_compile_time_arg_val("dealer_y");
+    constexpr uint32_t cb_queue = get_named_compile_time_arg_val("cb_queue");
+    constexpr uint32_t grid_x = get_named_compile_time_arg_val("grid_x");
     constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
-    constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
-    constexpr uint32_t plan_capacity = get_named_compile_time_arg_val("plan_capacity");
     constexpr uint32_t max_rows = get_named_compile_time_arg_val("max_rows");
     constexpr uint32_t x_rows = get_named_compile_time_arg_val("x_rows");
     constexpr uint32_t x_head_rows = get_named_compile_time_arg_val("x_head_rows");  // rows in x; the rest: x_tail
@@ -44,7 +49,6 @@ void kernel_main() {
     constexpr uint32_t row_index_bytes = get_named_compile_time_arg_val("row_index_bytes");
     constexpr uint32_t weight_tile_bytes = get_named_compile_time_arg_val("weight_tile_bytes");
     constexpr uint32_t routing_stride = get_named_compile_time_arg_val("routing_stride");  // bytes per table
-    constexpr uint32_t weight_cost = get_named_compile_time_arg_val("weight_cost");        // expert_plan.hpp
 
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto counts_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
@@ -71,11 +75,25 @@ void kernel_main() {
     const auto x_tail_acc = TensorAccessor(x_tail_args, get_common_arg_val<uint32_t>(7), x_page_rows * ROW_BYTES);
 
     Noc noc;
-    CircularBuffer cbx(cb_x_rm), cbgu(cb_gate_up), cbplan(cb_plan), cbrouting(cb_routing), cbids(cb_row_ids);
+    CircularBuffer cbx(cb_x_rm), cbgu(cb_gate_up), cbplan(cb_plan), cbplanw(cb_plan_writer), cbrouting(cb_routing),
+        cbids(cb_row_ids);
 
-    // routing tables: counts [G], offsets [G], local -> global ids [E]; then per local expert rows, first row, tiles
+    // the work queue: core 0 deals (computes no units); its slots are cleared first thing
+    const uint32_t me = get_absolute_logical_y() * grid_x + get_absolute_logical_x();
+    const bool dealer = num_cores > 1 && me == 0;
+    CircularBuffer cbqueue(cb_queue);
+    cbqueue.reserve_back(1);
+    const uint32_t slots_l1 = cbqueue.get_write_ptr();
+    if (dealer) {
+        work_queue::clear_slots(slots_l1, num_cores);
+    }
+
+    // routing tables: counts [G], offsets [G], local -> global ids [E]; then per local expert rows, first row, tiles;
+    // then this core's work queue box (2 records)
     cbrouting.reserve_back(1);
     const uint32_t routing_l1 = cbrouting.get_write_ptr();
+    const uint32_t box_l1 = routing_l1 + 6 * routing_stride;
+    work_queue::Client client(get_noc_addr(dealer_x, dealer_y, slots_l1), me, box_l1);
     const auto table = [&](uint32_t i) {
         return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(routing_l1 + i * routing_stride);
     };
@@ -101,18 +119,24 @@ void kernel_main() {
         expert_first[e] = g < num_global_experts ? offsets[g] : 0;
         expert_tiles[e] = (rows + 31) >> 5;
     }
-    const expert_plan::Experts experts{
-        .rows = expert_rows, .first = expert_first, .tiles = expert_tiles, .count = num_experts};
-
-    const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
-    cbplan.reserve_back(1);
-    volatile tt_l1_ptr uint32_t* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr());
-    const uint32_t units = expert_plan::make_plan<unit_tiles>(experts, weight_cost, num_cores, me, plan + 1);
-    ASSERT(units <= plan_capacity);
-    plan[0] = units;
-    asm volatile("fence" ::: "memory");  // the plan's stores reach L1 before the page is handed on
-    cbplan.push_back(1);
-
+    work_queue::Units<unit_tiles> queue(expert_tiles, num_experts);
+    // one unit page each for the compute and writer kernels: local expert, first output row, row tiles, valid rows
+    const auto hand_on = [&](uint32_t e, uint32_t first, uint32_t mt, uint32_t rows) {
+        cbplan.reserve_back(1);
+        cbplanw.reserve_back(1);
+        volatile tt_l1_ptr uint32_t* pages[2] = {
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr()),
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplanw.get_write_ptr())};
+        for (auto* page : pages) {
+            page[0] = e;
+            page[1] = first;
+            page[2] = mt;
+            page[3] = rows;
+        }
+        asm volatile("fence" ::: "memory");  // the page's stores reach L1 before it is handed on
+        cbplan.push_back(1);
+        cbplanw.push_back(1);
+    };
     cbids.reserve_back(1);
     const uint32_t ids_l1 = cbids.get_write_ptr();
 
@@ -137,9 +161,23 @@ void kernel_main() {
         cbgu.push_back(GU_TILES);
     };
 
-    for (uint32_t u = 0; u < units; ++u) {
-        volatile tt_l1_ptr uint32_t* unit = plan + 1 + u * expert_plan::kUnitWords;
-        const uint32_t e = unit[0], first = unit[1], mt = unit[2], rows = unit[3];
+    if (dealer) {
+        hand_on(0, 0, 0, 0);  // no units here
+        work_queue::deal(slots_l1, num_cores, box_l1, work_queue::count_units<unit_tiles>(expert_tiles, num_experts));
+        return;
+    }
+    uint32_t local_next = 0;  // one core: no dealer, it takes every unit
+    while (true) {
+        // a unit is taken when its first weight block has room (the compute is near the end of its previous unit)
+        cbgu.reserve_back(GU_TILES);
+        uint32_t e = 0, off = 0, mt = 0;
+        if (!queue.at(num_cores > 1 ? client.take() : local_next++, e, off, mt)) {
+            break;
+        }
+        const uint32_t row0 = off * 32;
+        const uint32_t rows = expert_rows[e] - row0 < mt * 32 ? expert_rows[e] - row0 : mt * 32;
+        const uint32_t first = expert_first[e] + row0;
+        hand_on(e, first, mt, rows);
         read_gate_up(e, FIRST_BLOCK);
         volatile tt_l1_ptr uint32_t* ids = nullptr;
         if constexpr (x_indexed) {
@@ -188,4 +226,6 @@ void kernel_main() {
             read_gate_up(e, FIRST_BLOCK + j);
         }
     }
+    hand_on(0, 0, 0, 0);  // no more units
+    client.finish();
 }
