@@ -505,7 +505,8 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         self, scheduler: MiniMaxH3Scheduler, audio_scheduler: MiniMaxH3Scheduler
     ) -> tuple[torch.Tensor, torch.Tensor]:
         hyperflow = self.contract(FLASH_DEFAULT_FORWARDS)  # the endpoint rule is the same on every grid
-        return hyperflow.endpoints(scheduler.sigmas), hyperflow.endpoints(audio_scheduler.sigmas)
+        # The video's last low-res forward is asked for its own interval of the grid: only its step lands on clean.
+        return hyperflow.endpoints(scheduler.grid_sigmas), hyperflow.endpoints(audio_scheduler.sigmas)
 
 
 __all__ = [

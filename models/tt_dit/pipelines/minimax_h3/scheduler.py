@@ -60,6 +60,7 @@ class MiniMaxH3Scheduler:
             raise ValueError(f"shift must be positive, got {shift}")
         self._shift = float(shift)
         self.sigmas: torch.Tensor | None = None
+        self.grid_sigmas: torch.Tensor | None = None  # ``sigmas``, but for the last of a ``to_clean`` window
         self.timesteps: torch.Tensor | None = None
         self.num_inference_steps: int | None = None
         self._step_index: int | None = None
@@ -109,7 +110,7 @@ class MiniMaxH3Scheduler:
             if sigmas.numel() < 2 or not bool((sigmas[1:] < sigmas[:-1]).all()) or sigmas[-1].item() != 0.0:
                 raise ValueError("sigmas must hold at least two strictly decreasing values ending at 0.0")
 
-        self.sigmas = sigmas.to(device=device)
+        self.sigmas = self.grid_sigmas = sigmas.to(device=device)
         self.timesteps = (1.0 - sigmas[:-1]).to(device=device)
         self.num_inference_steps = int(self.timesteps.numel())
         self._step_index = None
@@ -204,10 +205,12 @@ class MiniMaxH3Scheduler:
 
     def window(self, start: int, stop: int, *, to_clean: bool = False) -> "MiniMaxH3Scheduler":
         """Steps ``[start, stop)`` of this schedule as a schedule of their own. ``to_clean`` makes the last
-        of them land on sigma 0, the model's clean estimate, instead of on the next step's sigma.
+        of them land on sigma 0, the model's clean estimate, instead of on the next step's sigma, which
+        ``grid_sigmas`` keeps.
         """
         part = MiniMaxH3Scheduler(shift=self._shift)
         part.sigmas = self.sigmas[start : stop + 1].clone()
+        part.grid_sigmas = self.grid_sigmas[start : stop + 1]
         if to_clean:
             part.sigmas[-1] = 0.0
         part.timesteps = self.timesteps[start:stop]

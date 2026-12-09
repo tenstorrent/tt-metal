@@ -49,6 +49,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     lowres_handoff_rows,
     lowres_noise_rows,
 )
+from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import MiniMaxH3FlashPipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
 from ....pipelines.minimax_h3.policy import (
     EROS_MAX_BETA7_FIX1,
@@ -1019,6 +1020,28 @@ def test_a_refine_pass_is_refused_for_step_endpoints(monkeypatch, expect_error):
         two_time._refine_schedulers()
     two_time.hyperflow = None  # a Turbo adapter is single-time
     assert two_time._refine_schedulers() is not None
+
+
+@pytest.mark.parametrize("steps", [1, 2])
+def test_flash_asks_its_last_lowres_forward_for_the_grids_endpoint(monkeypatch, steps):
+    monkeypatch.setenv(LOWRES_STEPS_ENV, str(steps))
+    calls = []
+    flash = _refine_pipeline(calls, cls=MiniMaxH3FlashPipeline)
+    flash._warming, flash.flash_layout = False, SimpleNamespace(gate=0.25)
+    scheduler, audio_scheduler = flash._build_schedulers(7)  # the vendor's 6-forward grid, under shifts 12 and 3
+    _run_lowres(flash, scheduler, audio_scheduler)
+    first, audio_first = calls[0][3:5]
+
+    # Each low-res forward is asked for its own interval of the grid, as at full resolution, and the last one not
+    # for a jump to clean (1.0): the grid's 0.825217 and 0.471725 are sigma 0.982656 and 0.914643 under shift 12.
+    video, audio = flash._step_endpoints(first, audio_first)
+    assert torch.equal(video, 1.0 - scheduler.sigmas[1 : steps + 1])
+    assert video.tolist() == pytest.approx([0.017344, 0.085357][:steps], abs=1e-6)
+    assert torch.equal(audio, 1.0 - audio_scheduler.sigmas[1 : steps + 1])
+    # The video's last step still lands on clean, and a model that takes no endpoints is asked for none.
+    assert torch.equal(first.sigmas, torch.cat([scheduler.sigmas[:steps], torch.zeros(1)]))
+    assert torch.equal(first.timesteps, scheduler.timesteps[:steps])
+    assert _stage_pipeline([])._step_endpoints(first, audio_first) is None
 
 
 def test_the_refine_pass_of_a_file_with_pdd_heads_steps_through_its_own_nodes(monkeypatch, expect_error):
