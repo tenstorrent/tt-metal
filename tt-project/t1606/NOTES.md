@@ -39,3 +39,17 @@ Next step
   (rows A low-res first forward, B 4-forward grid = 16440 go, D overlap 32, E lazy rescale paper first, F extra SDPA
   cores at the other 15 s rungs; C = 16439 a no-go row), the note to sulphur (row G: off keys), result.json.
 - Next step: write them in that order, then `tp-commit --check`.
+
+## 02:20 EST: table written, specs and result.json left
+- Done: the table /home/smarton/fasth3/private/flash-cuts/FLASH-CUTS-1606.txt (172 lines: where each shape stands, 13
+  ranked rows, the gap left, reconcile, buckets beside A/Bs, left out, sources, boxes).
+- Done: the question to sulphur on the eight off keys (row 1 of the table), note f16c88bfd549e1d1, 794 characters.
+- Lane job facts for the specs: `<lane folder>/bin/job1588.sh flash <tag> <budget 150..570> <label> <plan> [tasks file]`
+  under `ttp lock <lane>`; KEY=VALUE lines of the tasks file come after the job's defaults
+  (MINIMAX_H3_LOWRES_STEPS=0, H3_SOL_ATTN=0), so they win; one pytest process a job; plan tokens
+  `[w](h|l)?(ex4|mo|sc1)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42..45)`.
+- Follow-ups to write into result.json: A (low-res first forward at 6 forwards), B (4-forward grid = 16440, dense and
+  with 1 or 2 low-res forwards), D (overlap 32 and LoFi on QKV / FF as no-code key arms), E (lazy rescale, paper
+  first = 16366), F (extra SDPA cores at 13696 and 13952 rows, depends on task 1561). Row C = 16439: no-go, no task.
+- Next step: write $TTP_RUN_DIR/result.json (message, findings, the five specs), validate with `python3 -m json.tool`,
+  `tp-commit --check`, a last `ttp note`.
