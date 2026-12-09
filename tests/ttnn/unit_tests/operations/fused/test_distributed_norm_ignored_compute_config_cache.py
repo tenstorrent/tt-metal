@@ -9,12 +9,17 @@ in one of them builds an identical program. It must therefore reuse the cached p
 second program cache entry, and must produce bit-identical output. Settings the factories do consume (here
 fp32_dest_acc_en and math_fidelity) must still key the cache.
 
+The cache assertions also run on a mock device (set TT_METAL_MOCK_CLUSTER_DESC_PATH to a Wormhole or Blackhole
+cluster descriptor), so no hardware is needed for them. The output checks need a real device.
+
 The ops run on a single device: the stats tensor produced by the pre-all-gather op is passed straight to
 the post-all-gather op, which is the one-device case of the all-gather in between.
 
 Each test exercises exactly one op (stage "pre" or "post"). For "post" the stats are computed once, up front,
 with a fixed config, so only the post op's program cache entry can change between the two calls.
 """
+
+import os
 
 import pytest
 import torch
@@ -23,6 +28,10 @@ import ttnn
 from tests.ttnn.utils_for_testing import assert_with_pcc
 
 pytestmark = pytest.mark.use_module_device
+
+# A mock device (TT_METAL_MOCK_CLUSTER_DESC_PATH) builds and caches programs but does not execute them, so no real
+# outputs exist. The program cache assertions hold on a mock device; value checks only run on real hardware.
+MOCK_DEVICE = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
 
 H, W = 64, 256
 EPS = 1e-5
@@ -63,6 +72,11 @@ def _config(device, fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi
         fp32_dest_acc_en=fp32_dest_acc_en,
         **ignored_fields,
     )
+
+
+def _assert_same_output(first, second, message):
+    if not MOCK_DEVICE:
+        assert torch.equal(first, second), message
 
 
 def _reference(torch_input, torch_weight, is_rms):
@@ -120,6 +134,8 @@ def _make_runner(device, norm, variant, stage):
             return meaningful_stats(stats)
 
         def check(output):
+            if MOCK_DEVICE:
+                return
             output = output.float()
             assert torch.isfinite(output).all()
             if variant == "welford":
@@ -148,6 +164,8 @@ def _make_runner(device, norm, variant, stage):
         return ttnn.to_torch(out)
 
     def check(output):
+        if MOCK_DEVICE:
+            return
         assert_with_pcc(_reference(torch_input, torch_weight, is_rms), output.float(), 0.99)
 
     return run, check
@@ -170,7 +188,7 @@ def test_ignored_field_does_not_change_program_cache(
 
     out_other = run(_config(device, fp32_dest_acc_en=fp32_dest_acc_en, **{field: other_value}))
     assert device.num_program_cache_entries() == entries, f"{field} must not create a new program cache entry"
-    assert torch.equal(out_default, out_other), f"{field} must not change the output"
+    _assert_same_output(out_default, out_other, f"{field} must not change the output")
 
 
 @pytest.mark.parametrize("field, default_value, other_value", IGNORED_FIELDS, ids=IGNORED_FIELD_IDS)
@@ -189,7 +207,7 @@ def test_ignored_field_non_default_first_does_not_change_program_cache(
 
     out_default = run(_config(device, **{field: default_value}))
     assert device.num_program_cache_entries() == entries, f"{field} must not create a new program cache entry"
-    assert torch.equal(out_other, out_default), f"{field} must not change the output"
+    _assert_same_output(out_other, out_default, f"{field} must not change the output")
 
 
 @pytest.mark.parametrize(
