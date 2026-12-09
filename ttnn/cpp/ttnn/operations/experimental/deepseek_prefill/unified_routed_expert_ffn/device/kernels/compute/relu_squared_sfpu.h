@@ -4,12 +4,13 @@
 #pragma once
 
 #include "api/compute/compute_kernel_api.h"
-#ifdef TRISC_MATH
+#if defined(TRISC_MATH) || defined(TRISC_PACK)
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
 
 // relu(x)^2 as one unary SFPU op on a DEST tile: the ungated ReLU^2 expert (Amazon Ergo).
-#ifdef TRISC_MATH
+// (MATH here; the flat expert runs it on PACK)
+#if defined(TRISC_MATH) || defined(TRISC_PACK)
 namespace ckernel::sfpu {
 template <int ITERATIONS = 8>
 inline void calculate_relu_squared() {
@@ -23,7 +24,7 @@ inline void calculate_relu_squared() {
     }
 }
 }  // namespace ckernel::sfpu
-#endif  // TRISC_MATH
+#endif  // TRISC_MATH || TRISC_PACK
 
 namespace ckernel {
 ALWI void relu_squared_tile_init() { MATH((SFPU_UNARY_INIT(unused))); }

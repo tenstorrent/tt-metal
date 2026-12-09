@@ -87,6 +87,7 @@ constexpr uint32_t gate_up_data_sem = get_named_compile_time_arg_val("gate_up_da
 
 // ---- gate/up compute and the h exchange ----
 // gate/up cores (every one writes a slice of h to the down chain heads), and the gate/up tile pairs of a core
+// (ungated: its up tiles)
 constexpr uint32_t gate_up_core_count = get_named_compile_time_arg_val("gate_up_core_count");
 constexpr uint32_t gate_up_tile_pairs = get_named_compile_time_arg_val("gate_up_tile_pairs");
 // the h buffers of a down core (h(v) lives in buffer v % h_buffers) and the semaphores counting the gate/up slices that

@@ -48,6 +48,7 @@ nb::list cores(const std::vector<CoreCoord>& cs) {
 nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     nb::dict d;
     d["gate_up_weight_slots"] = p.gate_up_weight_slots;
+    d["ungated"] = p.ungated;
     d["gate_up_pairs_per_core"] = p.gate_up_pairs_per_core;
     d["row_tiles_per_sub_block"] = p.row_tiles_per_sub_block;
     d["column_groups_per_weight_slot"] = p.column_groups_per_weight_slot;
@@ -117,18 +118,19 @@ void bind_flat_routed_expert(nb::module_& mod) {
            uint32_t max_tokens_per_expert,
            bool weights_bf8,
            uint32_t pin,
-           const FlatLayoutOptions& layout) {
-            return PlanHandle{flat_routed_expert_plan(
-                mesh_device,
-                make_flat_routed_expert_config(
-                    hidden,
-                    intermediate,
-                    experts_per_chip,
-                    num_global_experts,
-                    max_tokens_per_expert,
-                    weights_bf8,
-                    pin,
-                    layout))};
+           const FlatLayoutOptions& layout,
+           uint32_t activation) {
+            auto cfg = make_flat_routed_expert_config(
+                hidden,
+                intermediate,
+                experts_per_chip,
+                num_global_experts,
+                max_tokens_per_expert,
+                weights_bf8,
+                pin,
+                layout);
+            cfg.activation = activation;
+            return PlanHandle{flat_routed_expert_plan(mesh_device, cfg)};
         },
         nb::arg("mesh_device"),
         nb::arg("hidden"),
@@ -140,9 +142,11 @@ void bind_flat_routed_expert(nb::module_& mod) {
         nb::arg("weights_bf8") = false,
         nb::arg("pin") = 1,
         nb::arg("layout") = FlatLayoutOptions{},
+        nb::arg("activation") = 0,
         R"doc(
         The flat routed expert's plan (cached per mesh device and shape) for hidden H, intermediate I (per device),
-        experts_per_chip local experts, num_global_experts (the counts' length) and the per-expert capacity.
+        experts_per_chip local experts, num_global_experts (the counts' length) and the per-expert capacity. The
+        activation (the op's code) matters only when ungated (4 ReLU^2: up weights only).
         )doc");
 
     mod.def(
@@ -169,6 +173,7 @@ void bind_flat_routed_expert(nb::module_& mod) {
         program serves every routing.
 
             y_e = act(x_e @ Wg_e, x_e @ Wu_e) @ Wd_e   for every local expert e
+            y_e = relu(x_e @ Wu_e)^2 @ Wd_e           ungated (activation 4: no gate weights)
 
         Args:
             dispatched_buffer (ttnn.Tensor): [rows * P, H / P] bf16 ROW_MAJOR, DRAM interleaved (P: x_pages_per_row).
@@ -182,7 +187,8 @@ void bind_flat_routed_expert(nb::module_& mod) {
             max_tokens_per_expert (int): the dispatch capacity per expert (>= 256).
 
         Keyword Args:
-            activation (int): 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU.
+            activation (int): 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU, 4 ReLU^2 (ungated: the plan's
+                gate/up weights hold up only).
             pin (int): pin the largest expert's weights in chunks of >= pin sub-blocks (0: off).
             token_index (ttnn.Tensor, optional): [1, rows] uint32 ROW_MAJOR DRAM; flat row r reads x row
                 token_index[r] (x is then e.g. the all-gathered tokens); y has token_index's rows.

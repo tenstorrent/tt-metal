@@ -5,6 +5,7 @@ each expert's weights streamed once through a spatial pipeline. Per-expert token
 device, so one cached program serves every routing.
 
     y_e = act(x_e @ Wg_e, x_e @ Wu_e) @ Wd_e      for every local expert e
+    y_e = relu(x_e @ Wu_e)^2 @ Wd_e                ungated ReLU^2 (activation 4): no gate weights
 
 ## Entry points
 

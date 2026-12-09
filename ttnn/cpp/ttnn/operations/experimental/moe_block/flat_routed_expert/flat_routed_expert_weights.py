@@ -23,12 +23,12 @@ import ttnn
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
 W_DTYPES = {"bf8": ttnn.bfloat8_b, "bf4": ttnn.bfloat4_b}
-ACTS = {"silu": 0, "swigluoai": 1, "situ": 2, "clamped_silu": 3}
+ACTS = {"silu": 0, "swigluoai": 1, "situ": 2, "clamped_silu": 3, "relu2": 4}
 KBLK = 8  # K tiles per gate/up weight block (the plan's kblk)
 
 
 def act_ref(g, u, act="silu"):
-    """Reference gate/up activation (the compute kernel's variants)."""
+    """Reference gate/up activation (the compute kernel's variants); relu2 is ungated and ignores g."""
     F = torch.nn.functional
     if act == "silu":
         return F.silu(g) * u
@@ -39,6 +39,8 @@ def act_ref(g, u, act="silu"):
         return 4 * torch.tanh(g / 4) * torch.sigmoid(g) * 25 * torch.tanh(u / 25)
     if act == "clamped_silu":  # DeepSeek V4: limit 10
         return F.silu(g.clamp(max=10.0)) * u.clamp(-10.0, 10.0)
+    if act == "relu2":  # Amazon Ergo
+        return F.relu(u).square()
     raise ValueError(act)
 
 
@@ -55,12 +57,12 @@ def _hg_units(Wg, Wu):
 
 def flat_weight_regions(W_l, lay):
     """One device's weights in the plan's per-core bank regions. W_l: per local expert (Wg [H, I], Wu [H, I],
-    Wd [I, H]); lay: the plan's as_dict(). Returns (gate/up regions per weight slot, down regions per bank and down
-    core), each a list of equal-size [tiles, 32, 32]:
+    Wd [I, H]; Wg unused, may be None, when the plan is ungated); lay: the plan's as_dict(). Returns (gate/up regions
+    per weight slot, down regions per bank and down core), each a list of equal-size [tiles, 32, 32]:
     * weight slot r (one a DRAM bank: bank_sharded puts it in bank r): per expert, per K-block of KBLK tiles, its
       column_groups_per_weight_slot column groups' blocks (group r * column_groups_per_weight_slot + group):
-      [KBLK x (gate, up) x gate_up_pairs_per_core] tile pairs, or with 16-column units units_per_core unit tiles
-      [gate | up] of 16 columns each;
+      [KBLK x (gate, up) x gate_up_pairs_per_core] tile pairs (ungated: [KBLK x gate_up_pairs_per_core] up tiles), or
+      with 16-column units units_per_core unit tiles [gate | up] of 16 columns each;
     * down core d: per expert, per K-block of down_k_block_tiles(down_columns_per_core[d]) tiles, its
       [K-block x down_columns_per_core[d]] columns from down_first_columns[d], rotated over the dram_banks (block k in
       bank (d + k) % dram_banks) and zero-padded to the widest core's region (down_weight_region_tiles)."""
@@ -68,8 +70,8 @@ def flat_weight_regions(W_l, lay):
     nu = lay.get("units_per_core") or 0
     if nu:  # 16-column units: unit u's tile = [gate | up] of columns 16 u..; a column group's NU units in order
         U_l = [tiles(_hg_units(a, b)) for a, b, _ in W_l]
-    T_l = [(tiles(a), tiles(b), tiles(c)) for a, b, c in W_l]
-    it = W_l[0][0].shape[1] // 32
+    T_l = [(None if lay["ungated"] else tiles(a), tiles(b), tiles(c)) for a, b, c in W_l]
+    it = W_l[0][1].shape[1] // 32
     RG, NP = lay["column_groups_per_weight_slot"], lay["gate_up_pairs_per_core"]
     regions = []
     for r in range(lay["gate_up_weight_slots"]):
@@ -85,9 +87,8 @@ def flat_weight_regions(W_l, lay):
                         blocks.append(torch.stack([Ut[ks, u_] for u_ in units], dim=1).reshape(-1, 32, 32))
                         continue
                     cols = [(p0 + pl) * NP + p_ for p_ in range(NP)]
-                    blocks.append(
-                        torch.stack([w_[ks, c_] for c_ in cols for w_ in (Wg_t, Wu_t)], dim=1).reshape(-1, 32, 32)
-                    )
+                    gate_up = (Wu_t,) if lay["ungated"] else (Wg_t, Wu_t)
+                    blocks.append(torch.stack([w_[ks, c_] for c_ in cols for w_ in gate_up], dim=1).reshape(-1, 32, 32))
         regions.append(torch.cat(blocks))
     pcds, col0s = lay["down_columns_per_core"], lay["down_first_columns"]
 
@@ -246,7 +247,16 @@ class FlatRoutedExpert:
         self.act = ACTS[act]
         self.layout = flat_layout(layout)
         self.plan = moe_block_utils.flat_routed_expert_plan(
-            mesh_device, H, I, E, n_global, m, weights_bf8=wdtype == "bf8", pin=pin, layout=self.layout
+            mesh_device,
+            H,
+            I,
+            E,
+            n_global,
+            m,
+            weights_bf8=wdtype == "bf8",
+            pin=pin,
+            layout=self.layout,
+            activation=self.act,
         )
         lay = self.plan.as_dict()
         self.lay = lay
