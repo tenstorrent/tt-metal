@@ -263,6 +263,15 @@ RULES = [
         r"output_tensor must not share initial_state's buffer",
     ),
     (
+        "inplace_final_state into v",  # T = HV = K: v has the state's shape
+        lambda d, x: (
+            lambda s: dict(
+                repl=_inputs(t=32, hv=32, k=32, v=32), dev_repl={"v": s}, initial_state=s, inplace_final_state=True
+            )
+        )(_dev(d, _inputs(t=32, hv=32, k=32, v=32)["v"])),
+        r"with inplace_final_state, initial_state must not share v's buffer",
+    ),
+    (
         "output_tensor in a view of initial_state",
         lambda d, x: (lambda s: dict(repl=_inputs(t=32, hv=32, k=32, v=32), initial_state=s, output_tensor=_view(s)))(
             _dev(d, _inputs(t=32, hv=32, k=32, v=32)["initial_state"])
