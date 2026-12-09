@@ -53,7 +53,7 @@ typedef struct {
     uint8_t scatter_fan;
     uint8_t pipe_flags;
     uint8_t stream_opts;
-    uint8_t pad;
+    uint8_t dma_read_cap;
 } x280_tp_stream_desc_t;
 _Static_assert(sizeof(x280_tp_stream_desc_t) == 64, "StreamDesc must be 64 B");
 
@@ -264,7 +264,7 @@ int main(uint64_t hartid) {
                 sd.n_load = 0u;
                 sd.scatter_fan = 0u;
                 sd.stream_opts = ls->stream_opts;
-                sd.pad = 0u;
+                sd.dma_read_cap = 0u; /* 0 = DRISC default cap (4) */
                 sd.num_receivers = 0u;
                 sd.max_coalesce = 0u;
 
