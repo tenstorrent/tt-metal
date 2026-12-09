@@ -17,8 +17,8 @@ namespace tt::tt_fabric {
 // ============ Injection-flag policies ============
 //
 // The per-slot decision that selects a sender's flow-control guard. What differs between families
-// is the decision, not the walk: one slot walk serves both. The VC gate also exposes the open VC2
-// question -- non-express excludes VC1 but not VC2, express excludes both.
+// is the decision, not the walk: one slot walk serves both. Both gate on the VCs that run bubble
+// flow control (VC0 and VC1); VC2 carries no guard.
 class InjectionPolicy {
 public:
     virtual ~InjectionPolicy() = default;
@@ -32,8 +32,7 @@ public:
 
 // The frozen axis-turn heuristic, named so it can be driven from a host test: the worker channel
 // is always an injection channel, and on Torus a "turn channel" (a producer whose axis differs
-// from this router's) is one too; Linear/Mesh and VC1 carry no guard at all. Byte-identical
-// preservation of the standing decision is the whole point of this class.
+// from this router's) is one too, on VC0 and VC1; Linear/Mesh carry no guard at all.
 class NonExpressInjectionPolicy : public InjectionPolicy {
 public:
     NonExpressInjectionPolicy(Topology topology, eth_chan_directions facing);

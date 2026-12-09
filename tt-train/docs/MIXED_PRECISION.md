@@ -93,17 +93,14 @@ optimizer state follows. It is applied once per run, where the optimizer is buil
   model, and under FSDP shards it, before the weights or a trainer checkpoint load. `None` means no block everywhere,
   as a config without one: the parameters keep their dtype and no reduce dtype is stored, clearing one stored earlier
   in the process.
-- **C++.** The `nano_gpt` runner applies it.
 - **Checking.** `ttml.core.validate_precision_config()` (C++ `core::validate_precision_config()`) checks the block
   without applying it. Python's `ttml.common.config.TrainingConfig`, which also exposes the block as `.precision`,
-  `GRPOConfig` (through `ttml.common.utils.validate_precision()`) and the C++ `nano_gpt`
-  `parse_config()` call it, so a typo stops the run before the model is built.
+  and `GRPOConfig` (through `ttml.common.utils.validate_precision()`) call it, so a typo stops the run before the
+  model is built.
 
 The load order is: build the model, convert, load weights, create the optimizer, then load a training checkpoint,
 which restores the optimizer state too. Every loader writes the dtype a tensor is stored in, so values loaded after
-the conversion keep their fp32 bits; loaded before it, they are rounded to bf16 first. `train.py` and the `nano_gpt`
-runner keep this order; `nano_gpt`'s save-and-exit path skips the conversion, so it exports the weights in the dtype
-the model builds.
+the conversion keep their fp32 bits; loaded before it, they are rounded to bf16 first. `train.py` keeps this order.
 In the Python hierarchical example the workers keep bf16 parameters for `RemoteOptimizer`; the rank that runs the
 optimizer holds the fp32 master weights.
 The fp32 parameter is the master weight: fused `AdamW` updates it in place with fp32 moments, and forward and backward
@@ -130,8 +127,10 @@ gradient.
   or after building `SFTTrainer` or `GRPOTrainer`: they apply the block the same way, so they clear a value set
   before.
   C++ `synchronize_gradients()` and Python `ttml.sync_gradients()` sum in the `reduce_dtype` they are given, else in
-  the stored one. `core::distributed::synchronize_tensor()`, the average they call, takes `reduce_dtype` only as an
-  argument.
+  the stored one. For `ttml.sync_gradients()` that covers both of its sums: the average over `dp` and `fsdp`, and the
+  sum of `ttml.parallel.mark_partial` gradients over the axes they are partial on. A marked gradient stays in fp32
+  between the two sums, so it is rounded back to bf16 only once.
+  `core::distributed::synchronize_tensor()`, the average they call, takes `reduce_dtype` only as an argument.
 - **FSDP.** `backward_post` reduce-scatters in the `reduce_dtype` given to `ttml.fsdp.fully_shard()`, else in the
   stored one, which it reads when it runs, as the DDP sync does. It first runs in the first backward, after the
   optimizer is created, so a script that shards before `create_optimizer()`, as `train.py` does, needs nothing else. A

@@ -6,6 +6,8 @@
 import ttnn
 from models.experimental.ops.quasar.gpt_oss.config import Mode
 
+from models.experimental.ops.quasar.gpt_oss.tt import prefetch
+
 from .config import ExpertConfig, ProgramConfig
 from .operations import (
     apply_expert_parallel_allreduce,
@@ -82,13 +84,15 @@ def _process_prefill_chunk(
 
     # Prepare sparsity
     # Note: prefill_sparsity is cached and reused, don't deallocate it
-    sparsity_repeated = ttnn.repeat(prefill_sparsity, (1, 1, group_size, 1))
+    # The repeated mask also lives in L1, for the reason given in Experts._create_prefill_sparsity. It holds one row
+    # of num_experts bfloat16 values per 32 tokens of this chunk (at most sequence_chunk_size tokens: 8 KiB at 4k).
+    sparsity_repeated = ttnn.repeat(prefill_sparsity, (1, 1, group_size, 1), memory_config=ttnn.L1_MEMORY_CONFIG)
     sparsity_layout = sparsity_repeated
 
     num_experts_per_tok = (config.num_experts // ep) * group_size
     output_tile = ttnn.Tile([32, 32])
     # Gate projection
-    gate = ttnn.sparse_matmul(
+    gate = prefetch.sparse_matmul(
         hidden_states_4D,
         weights.gate_proj,
         sparsity=sparsity_layout,
@@ -117,7 +121,7 @@ def _process_prefill_chunk(
     gate_sigmoid.deallocate(True)
 
     # Up projection
-    up = ttnn.sparse_matmul(
+    up = prefetch.sparse_matmul(
         hidden_states_4D,
         weights.up_proj,
         sparsity=sparsity_layout,
@@ -180,7 +184,7 @@ def _process_prefill_chunk(
     # Process each split and stream-concatenate to avoid holding all split outputs.
     next_states_reduced_acc = None
     for i, down_input_split in enumerate(down_input_list):
-        down = ttnn.sparse_matmul(
+        down = prefetch.sparse_matmul(
             down_input_split,
             weights.down_proj,
             sparsity=prefill_sparsity,

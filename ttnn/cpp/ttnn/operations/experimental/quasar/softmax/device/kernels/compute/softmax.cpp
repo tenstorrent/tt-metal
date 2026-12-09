@@ -20,11 +20,19 @@
 // used by reduce and every *_bcast_* op) indexes entries, not strides, so every binary op reads tile index 0
 // with a wait(1) / op / pop(1) rhythm. Packing a batch is stride-aware.
 //
-// Reader contract (dfb::in):     per row, tiles 0..Wt-1, repeated once per pass (3 passes, 2 if not stable).
-// Reader contract (dfb::scaler): one bf16 reduce-scaler tile (row 0 of every face = 1.0) per NEO, once.
-// Writer contract (dfb::out):    per row, tiles 0..Wt-1 in order.
+// MASK_PADDED_DATA (last dim not tile-aligned): each pass first masks the row's padded tile, which the reader
+// streams first: masked = in + pad_mask (row broadcast; -inf on the padded columns) -> dfb::inm. The pass then
+// starts from dfb::inm in place of its first dfb::in tile. Padded columns never win the max and exp() turns
+// them into 0, so they add nothing to the row-sum and come out as 0.
 //
-// Compile-time args: Wt, block_size, compute_threads   Runtime args: NCHt   Defines: NUMERIC_STABLE
+// Reader contract (dfb::in):     per row, tiles 0..Wt-1, repeated once per pass (3 passes, 2 if not stable);
+//                                with MASK_PADDED_DATA the padded tile Wt-1 comes first in each pass.
+// Reader contract (dfb::mask):   one bf16 pad-mask tile (row 0) per NEO, once (MASK_PADDED_DATA only).
+// Reader contract (dfb::scaler): one bf16 reduce-scaler tile (row 0 of every face = 1.0) per NEO, once.
+// Writer contract (dfb::out):    per row, tiles in the reader's order.
+//
+// Compile-time args: Wt, block_size, compute_threads   Runtime args: NCHt
+// Defines: NUMERIC_STABLE, MASK_PADDED_DATA
 //
 // The pack destination is baked at pack_init; every pack-target switch re-inits.
 
@@ -54,6 +62,11 @@ void kernel_main() {
 #else
     constexpr bool stable = false;
 #endif
+#ifdef MASK_PADDED_DATA
+    constexpr bool masked = true;
+#else
+    constexpr bool masked = false;
+#endif
 
     static_assert(Wt > 0 && blk > 0 && C > 0, "bad geometry");
     static_assert(blk <= 4, "block is limited by DST capacity (fp32 acc)");
@@ -66,6 +79,10 @@ void kernel_main() {
     constexpr auto dfb_rowsum = dfb::rowsum;
     constexpr auto dfb_rsum = dfb::rsum;
     constexpr auto dfb_out = dfb::out;
+#ifdef MASK_PADDED_DATA
+    constexpr auto dfb_mask = dfb::mask;
+    constexpr auto dfb_inm = dfb::inm;
+#endif
 
     // One object per buffer for the whole kernel (the drains run in ~DataflowBuffer, so no locals).
     DataflowBuffer in(dfb_in);
@@ -76,12 +93,19 @@ void kernel_main() {
     DataflowBuffer rowsum(dfb_rowsum);
     DataflowBuffer rsum(dfb_rsum);
     DataflowBuffer out(dfb_out);
+#ifdef MASK_PADDED_DATA
+    DataflowBuffer mask(dfb_mask);
+    DataflowBuffer inm(dfb_inm);
+#endif
 
     constexpr uint32_t dst0 = 0;
     const uint32_t rounds = (NCHt + C - 1) / C;
 
     compute_kernel_hw_startup(dfb_in, dfb_scaler, dfb_out);
     scaler.wait_front(1);  // pushed once by the reader, popped after its last use
+#ifdef MASK_PADDED_DATA
+    mask.wait_front(1);  // likewise
+#endif
 
     // Pack `nb` DST tiles (0..nb-1) into `dst_dfb` as one batch.
     // `auto&`: DataflowBuffer is a class template (one type per access-pattern pair).
@@ -98,13 +122,47 @@ void kernel_main() {
         dst_obj.push_back(nb16);
     };
 
-    // exps[0..nb) = exp(in - rowmax) (or exp(in) when not stable), consuming nb tiles of dfb::in.
-    auto exp_block = [&](uint32_t nb) __attribute__((always_inline)) {
+#ifdef MASK_PADDED_DATA
+    // inm = in + mask (row broadcast), consuming the pass's first dfb::in tile (the row's padded tile).
+    auto mask_first = [&]() __attribute__((always_inline)) {
         tile_regs_acquire();
+        reconfig_data_format(dfb_in, dfb_mask);
+        add_bcast_rows_init(dfb_in, dfb_mask);
+        in.wait_front(1);
+        add_tiles_bcast_rows(dfb_in, dfb_mask, 0, 0, dst0);
+        in.pop_front(1);
+        tile_regs_commit();
+        pack_batch(dfb_inm, inm, 1);
+    };
+#endif
+
+    // exps[0..nb) = exp(in - rowmax) (or exp(in) when not stable), consuming nb tiles of dfb::in. With
+    // `from_inm`, tile 0 comes from dfb::inm (the masked padded tile) and only nb - 1 from dfb::in.
+    auto exp_block = [&](uint32_t nb, bool from_inm) __attribute__((always_inline)) {
+        tile_regs_acquire();
+        uint32_t i0 = 0;
+#ifdef MASK_PADDED_DATA
+        if (from_inm) {
+            if constexpr (stable) {
+                reconfig_data_format(dfb_inm, dfb_rowmax);
+                sub_bcast_cols_init(dfb_inm, dfb_rowmax);
+                inm.wait_front(1);
+                sub_tiles_bcast_cols(dfb_inm, dfb_rowmax, 0, 0, 0);
+                inm.pop_front(1);
+            } else {
+                reconfig_data_format_srca(dfb_inm);
+                copy_init(dfb_inm);
+                inm.wait_front(1);
+                copy_tile(dfb_inm, 0, 0);
+                inm.pop_front(1);
+            }
+            i0 = 1;
+        }
+#endif
         if constexpr (stable) {
             reconfig_data_format(dfb_in, dfb_rowmax);
             sub_bcast_cols_init(dfb_in, dfb_rowmax);
-            for (uint32_t i = 0; i < nb; ++i) {
+            for (uint32_t i = i0; i < nb; ++i) {
                 in.wait_front(1);
                 sub_tiles_bcast_cols(dfb_in, dfb_rowmax, 0, 0, i);
                 in.pop_front(1);
@@ -112,7 +170,7 @@ void kernel_main() {
         } else {
             reconfig_data_format_srca(dfb_in);
             copy_init(dfb_in);
-            for (uint32_t i = 0; i < nb; ++i) {
+            for (uint32_t i = i0; i < nb; ++i) {
                 in.wait_front(1);
                 copy_tile(dfb_in, 0, i);
                 in.pop_front(1);
@@ -129,13 +187,26 @@ void kernel_main() {
     for (uint32_t round = 0; round < rounds; ++round) {
         // ------------------------------------------------------------------ pass 1: row max
         if constexpr (stable) {
+            uint32_t wt0 = 0;
+#ifdef MASK_PADDED_DATA
+            mask_first();
+#endif
             tile_regs_acquire();
-            reconfig_data_format(dfb_in, dfb_scaler);
             rowmax.reserve_back(1);
             pack_reconfig_data_format(dfb_rowmax);
             pack_init(dfb_rowmax);
+#ifdef MASK_PADDED_DATA
+            reconfig_data_format(dfb_inm, dfb_scaler);
+            reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(dfb_inm, dfb_scaler, dfb_rowmax);
+            inm.wait_front(1);
+            reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(dfb_inm, dfb_scaler, 0, 0, dst0);
+            inm.pop_front(1);
+            reduce_uninit(dfb_inm);
+            wt0 = 1;
+#endif
+            reconfig_data_format(dfb_in, dfb_scaler);
             reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(dfb_in, dfb_scaler, dfb_rowmax);
-            for (uint32_t wt = 0; wt < Wt; ++wt) {
+            for (uint32_t wt = wt0; wt < Wt; ++wt) {
                 in.wait_front(1);
                 reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(dfb_in, dfb_scaler, 0, 0, dst0);
                 in.pop_front(1);
@@ -152,7 +223,12 @@ void kernel_main() {
         // ------------------------------------------------------------------ pass 2: row sum
         for (uint32_t p = 0; p < Wt; p += blk) {
             const uint32_t nb = (Wt - p) < blk ? (Wt - p) : blk;
-            exp_block(nb);
+#ifdef MASK_PADDED_DATA
+            if (p == 0) {
+                mask_first();
+            }
+#endif
+            exp_block(nb, masked && p == 0);
 
             // Block row-sums -> rowsum for the first block, else -> psum and rowsum += psum.
             const bool first = (p == 0);
@@ -215,7 +291,12 @@ void kernel_main() {
         // ------------------------------------------------------------------ pass 3: normalise
         for (uint32_t p = 0; p < Wt; p += blk) {
             const uint32_t nb = (Wt - p) < blk ? (Wt - p) : blk;
-            exp_block(nb);
+#ifdef MASK_PADDED_DATA
+            if (p == 0) {
+                mask_first();
+            }
+#endif
+            exp_block(nb, masked && p == 0);
 
             tile_regs_acquire();
             reconfig_data_format(dfb_exps, dfb_rsum);
@@ -234,4 +315,7 @@ void kernel_main() {
             rowmax.pop_front(1);
         }
     }
+#ifdef MASK_PADDED_DATA
+    mask.pop_front(1);  // release it so the reader's drain of that ring can finish
+#endif
 }
