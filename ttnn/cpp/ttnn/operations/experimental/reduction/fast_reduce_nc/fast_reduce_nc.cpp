@@ -19,7 +19,9 @@ ttnn::Tensor fast_reduce_nc(
     std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     const std::optional<tt::tt_metal::DataType>& output_dtype,
-    bool fp32_intermediate_stages) {
+    bool fp32_intermediate_stages,
+    bool fast_and_approximate_mode,
+    float post_mul_scaler) {
     TT_FATAL(
         input.storage_type() == StorageType::DEVICE,
         "Input tensor storage type must be DEVICE but got {}",
@@ -27,19 +29,34 @@ ttnn::Tensor fast_reduce_nc(
 
     TT_FATAL(!dims.empty(), "fast_reduce_nc dims should not be empty");
 
-    auto kernel_config_val = init_device_compute_kernel_config(
-        input.device()->arch(),
+    const auto arch = input.device()->arch();
+    const auto kernel_config_val = init_device_compute_kernel_config(
+        arch,
         compute_kernel_config,
         tt::tt_metal::MathFidelity::HiFi4,
         /*default_approx_mode=*/true,
-        /*default_fp32_acc=*/input.dtype() == tt::tt_metal::DataType::FLOAT32);
+        /*default_fp32_acc=*/input.dtype() == tt::tt_metal::DataType::FLOAT32 ||
+            input.dtype() == tt::tt_metal::DataType::INT32);
 
     ttsl::SmallVector<int32_t> sorted_dims(dims.begin(), dims.end());
     std::sort(sorted_dims.begin(), sorted_dims.end());
 
-    const std::optional<tt::tt_metal::DataType> intermediate_dtype =
-        fp32_intermediate_stages ? std::optional<tt::tt_metal::DataType>{tt::tt_metal::DataType::FLOAT32}
-                                 : std::nullopt;
+    // A BFLOAT8_B tile shares one exponent per 16 lanes, which would round away cancellation between partial sums.
+    const bool bf16_intermediate_stages =
+        !fp32_intermediate_stages && input.dtype() == tt::tt_metal::DataType::BFLOAT8_B;
+    std::optional<tt::tt_metal::DataType> intermediate_dtype;
+    if (fp32_intermediate_stages) {
+        intermediate_dtype = tt::tt_metal::DataType::FLOAT32;
+    } else if (bf16_intermediate_stages) {
+        intermediate_dtype = tt::tt_metal::DataType::BFLOAT16;
+    }
+    const std::optional<tt::tt_metal::DataType> final_dtype =
+        bf16_intermediate_stages ? output_dtype.value_or(input.dtype()) : output_dtype;
+    // Accurate fp32 sums on the SFPU (the FPU truncates fp32 to tf32); falls back to the FPU like reduce_op.
+    const auto use_sfpu_reduce = [&](const Tensor& stage_input) {
+        return !fast_and_approximate_mode && stage_input.dtype() == tt::tt_metal::DataType::FLOAT32 &&
+               arch != tt::ARCH::QUASAR && kernel_config_val.fp32_dest_acc_en;
+    };
     auto temp_input = input;
     for (uint32_t i = dims.size() - 1; i > 0; i--) {
         auto temp_output = ttnn::prim::fast_reduce_nc(
@@ -49,11 +66,20 @@ ttnn::Tensor fast_reduce_nc(
             memory_config,
             kernel_config_val,
             sub_core_grids,
-            intermediate_dtype);
+            intermediate_dtype,
+            use_sfpu_reduce(temp_input));
         temp_input = temp_output;
     }
     return ttnn::prim::fast_reduce_nc(
-        temp_input, sorted_dims.front(), output, memory_config, kernel_config_val, sub_core_grids, output_dtype);
+        temp_input,
+        sorted_dims.front(),
+        output,
+        memory_config,
+        kernel_config_val,
+        sub_core_grids,
+        final_dtype,
+        use_sfpu_reduce(temp_input),
+        post_mul_scaler);
 }
 
 std::tuple<Tensor, Tensor> fast_reduce_nc_split(

@@ -131,17 +131,18 @@ void Mcast::attach(
     tt::tt_metal::ProgramDescriptor& descriptor,
     std::string_view prefix,
     std::span<const std::reference_wrapper<tt::tt_metal::KernelDescriptor>> kernels,
-    uint32_t first_semaphore_id) const {
-    impl_->attach(descriptor, prefix, kernels, first_semaphore_id);
+    uint32_t first_semaphore_id,
+    std::span<const std::reference_wrapper<tt::tt_metal::KernelDescriptor>> observers) const {
+    impl_->attach(descriptor, prefix, kernels, first_semaphore_id, observers);
 }
 
 uint32_t Mcast::next_semaphore_id() const { return impl_->next_semaphore_id(); }
 
 void Mcast::attach(
-    tt::tt_metal::experimental::ProgramSpec& spec,
-    tt::tt_metal::experimental::ProgramRunArgs& args,
+    tt::tt_metal::ProgramSpec& spec,
+    tt::tt_metal::ProgramRunArgs& args,
     std::string_view prefix,
-    std::span<const tt::tt_metal::experimental::KernelSpecName> kernels) const {
+    std::span<const tt::tt_metal::KernelSpecName> kernels) const {
     impl_->attach(spec, args, prefix, kernels);
 }
 
