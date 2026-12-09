@@ -23,7 +23,7 @@ void bind_indexed_fill(nb::module_& mod) {
 
             Args:
                 batch_id (ttnn.Tensor): the indices, as a ROW_MAJOR UINT32 or INT32 tensor on device, interleaved in DRAM or L1. The indices run along its last dimension, and every other dimension must have size 1.
-                input_tensor_a (ttnn.Tensor): the tensor to fill, on device. Must have rank 4. A host tensor crashes the process instead of raising an error (https://github.com/tenstorrent/tt-metal/issues/67721).
+                input_tensor_a (ttnn.Tensor): the tensor to fill. Must have rank 4 and be on device; a host tensor raises an error.
                 input_tensor_b (ttnn.Tensor): the replacement slices, on device, with the same rank, dtype and layout as ``input_tensor_a``. Its size along ``dim`` must equal the number of indices, and every other dimension must match ``input_tensor_a``. Dims 0 and 1 of a TILE input, and dims 0, 1 and 2 of a ROW_MAJOR input, are filled without a permute, and then every dimension other than ``dim`` must also match in the padded shape.
 
             Keyword Args:
@@ -50,10 +50,10 @@ void bind_indexed_fill(nb::module_& mod) {
                 and is skipped. If an index appears more than once, the slice of ``input_tensor_b`` listed last wins.
 
                 Filling along the last dim of a ROW_MAJOR input, or one of the last two dims of a TILE input, permutes
-                both inputs so that ``dim`` comes first, and permutes the result back. On the last dim, this turns NaN
-                into infinity and ``-0.0`` into ``0.0`` for ``BFLOAT16``
-                (https://github.com/tenstorrent/tt-metal/issues/67719), and rounds ``BFLOAT8_B`` and ``BFLOAT4_B``
-                values again into new blocks, so they can differ from the input's.
+                both inputs so that ``dim`` comes first, and permutes the result back. On the last dim, this rounds
+                ``BFLOAT8_B`` and ``BFLOAT4_B`` values again into new blocks, so they can differ from the input's. On
+                Quasar, ``BFLOAT16`` values must also not be NaN there, and ``-0.0`` can come out as ``0.0``
+                (https://github.com/tenstorrent/tt-metal/issues/67719).
 
             Memory Support:
                 - Interleaved: DRAM and L1. ``input_tensor_a``, ``input_tensor_b`` and the output can each use a different buffer type

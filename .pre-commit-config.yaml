@@ -112,6 +112,15 @@ repos:
       files: ^models/.*\.py$
 - repo: local
   hooks:
+    - id: check-unit-tests-do-not-import-models
+      name: Forbid ttnn unit tests from importing demo and transformer model packages
+      entry: python3 scripts/check_unit_tests_do_not_import_models.py
+      language: system
+      pass_filenames: false
+      # Editing the script rescans every unit test.
+      files: ^(tests/ttnn/unit_tests/.*\.py|scripts/check_unit_tests_do_not_import_models\.py)$
+- repo: local
+  hooks:
     - id: check-kernel-cb-ptrs
       name: Forbid get_read_ptr on cb_reserve_back'd CBs (issue #39432)
       entry: python3 scripts/check_kernel_cb_ptrs.py

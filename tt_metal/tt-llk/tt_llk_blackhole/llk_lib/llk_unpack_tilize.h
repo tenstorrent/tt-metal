@@ -32,11 +32,11 @@ inline void _llk_unpack_tilize_mop_config_(const bool unpack_to_dest = false)
     // SrcB SET_DVALID + UNP_ZEROSRC: math's ELWADD branch (FP32 dest-accumulate) reads SrcB,
     // so it must be both dvalid and zeroed. MOVA2D branch ignores it (harmless handshake).
     static constexpr std::uint32_t unpack_srca =
-        TT_OP_UNPACR(SrcA, 0b1 /*Z inc*/, 0, 0, 0, 1 /* Set OvrdThreadId*/, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TT_OP_UNPACR(p_srcs::SrcA, 0b1 /*Z inc*/, 0, 0, 0, 1 /* Set OvrdThreadId*/, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     static constexpr std::uint32_t unpack_srca_to_dest =
         TT_OP_UNPACR(0, 0b00010001 /*Z inc*/, 0, 0, 0, 1 /* Set OvrdThreadId*/, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     static constexpr std::uint32_t unpack_srcb_set_dvalid =
-        TT_OP_UNPACR_NOP(SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
+        TT_OP_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
 
     ckernel_template tmp(1 /*outerloop*/, 1 /*innerloop*/, unpack_to_dest ? unpack_srca_to_dest : unpack_srcb_set_dvalid);
 
@@ -259,9 +259,9 @@ inline void _llk_unpack_tilize_(
         if (num_faces == 4)
         {
             // Face 0: Ch0.Z=0, Ch1.Z=0 -> SrcA rows 0..15
-            TTI_UNPACR(SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 0 /*no Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            TTI_UNPACR(p_srcs::SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 0 /*no Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
             // Face 1: Ch0.Z=1, Ch1.Z=1 -> SrcA rows 16..31
-            TTI_UNPACR(SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 0 /*no Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            TTI_UNPACR(p_srcs::SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 0 /*no Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
 
             // Shift the active context's Base_address by SCRATCH_SEC0_val (= bot_face_offset - 2
             // in 16B words) so face 2/3 read correctly at Z=2/3 on the L1 side. CFGSHIFTMASK's
@@ -277,23 +277,23 @@ inline void _llk_unpack_tilize_(
             TTI_NOP;
 
             // Face 2: Ch0.Z=2, Ch1.Z=2 -> SrcA rows 32..47
-            TTI_UNPACR(SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 0 /*no Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            TTI_UNPACR(p_srcs::SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 0 /*no Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
             // Face 3: Ch0.Z=3, Ch1.Z=3 -> SrcA rows 48..63. SetDvalid flips the SrcA bank,
             // handing the full 64-row tile to math.
-            TTI_UNPACR(SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            TTI_UNPACR(p_srcs::SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
         }
         else // num_faces == 2: top face pair only, no CFGSHIFTMASK
         {
             // Face 0: Ch0.Z=0, Ch1.Z=0 -> SrcA rows 0..15
-            TTI_UNPACR(SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 0 /*no Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            TTI_UNPACR(p_srcs::SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 0 /*no Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
             // Face 1: Ch0.Z=1, Ch1.Z=1 -> SrcA rows 16..31. SetDvalid flips the SrcA bank.
-            TTI_UNPACR(SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            TTI_UNPACR(p_srcs::SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
         }
 
         // SrcB DVALID + UNP_ZEROSRC. Required so math's ELWADD branch (dest_acc=Yes,
         // is_int_fpu_en, or dst==UInt8) sees a zero SrcB; for the MOVA2D branch it's
         // a no-op handshake but kept uniform across formats.
-        TTI_UNPACR_NOP(SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
+        TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
 
         // T6::SEMGET for context release
         t6_semaphore_get(semaphore::UNPACK_SYNC);
@@ -425,14 +425,14 @@ inline void _llk_unpack_tilizeA_B_mop_config_(const std::uint32_t num_faces = 4)
         []
         {
             // Unpacks 1x16 row of datums to SrcA
-            TTI_UNPACR(SrcA, 0b01000000 /*CH1_Y+=1*/, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            TTI_UNPACR(p_srcs::SrcA, 0b01000000 /*CH1_Y+=1*/, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
 
             // THCON_SEC0_REG3_Base_address_ADDR32 =  THCON_SEC0_REG3_Base_address_ADDR32 +  SCRATCH_SEC0_val_ADDR32
             TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_address_ADDR32);
             TTI_NOP;
 
             // Unpacks 1x16 row of datums to SrcA
-            TTI_UNPACR(SrcA, 0b01000000 /*CH1_Y+=1*/, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            TTI_UNPACR(p_srcs::SrcA, 0b01000000 /*CH1_Y+=1*/, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
 
             // THCON_SEC0_REG3_Base_cntx1_address_ADDR32 =  THCON_SEC0_REG3_Base_cntx1_address_ADDR32 +  SCRATCH_SEC0_val_ADDR32
             TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_cntx1_address_ADDR32);
@@ -506,11 +506,14 @@ inline void _llk_unpack_tilizeA_B_init_(
 }
 
 /**
- * @brief Tilize operand A and unpack operand B, face by face, into SrcA and SrcB.
+ * @brief Tilize operand A and unpack operand B into SrcA and SrcB, one data-valid per tile.
  *
- * Loops over the faces, computing each face's SrcA L1 address, optionally clearing SrcA to
- * neginf/zero, unpacking the SrcB face, then unpacking the face's rows into SrcA (row by row via
- * the MOP) and setting data-valid, synchronizing through the unpack semaphore each iteration.
+ * Optionally clears the whole SrcA bank to neginf/zero once, then loops over the faces: each face's
+ * rows are unpacked (row by row via the MOP) into SrcA rows [16n, 16n + face_r_dim) so the full tile
+ * sits contiguously in one bank, and data-valid is set only after the last face. SrcB is unpacked on every
+ * face (face 0 repeated into each 16-row slot when @p reload_srcB, every face at its own 16-row offset otherwise).
+ * This matches @ref _llk_math_reduce_, which clears SrcA/SrcB data-valid once per tile. The tile-level handoff
+ * trades some unpack/math overlap on 4-face tiles for far fewer bank handoffs.
  *
  * @tparam neginf_srcA: Clear SrcA to negative infinity before unpacking (e.g. for max-reduce).
  * @tparam reload_srcB: Reload SrcB once rather than incrementing its face each step.
@@ -548,7 +551,18 @@ inline void _llk_unpack_tilizeA_B_(
     // Clear z/w start counters for SrcA/B
     TTI_SETADCZW(p_setadc::UNP_AB, 0, 0, 0, 0, 0b1111);
 
-    for (std::uint32_t n = 0; n < num_faces; n++)
+    // Pre-fill the whole SrcA bank once per tile. All faces land in this bank (dvalid is set once, after
+    // the last face), so rows past face_r_dim in every face carry the pool identity (-inf for MAX, 0 otherwise).
+    if constexpr (neginf_srcA)
+    {
+        TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, p_unpacr::UNP_CLRSRC_NEGINF, p_unpacr::UNP_CLRSRC);
+    }
+    else if constexpr (zero_srcA_reduce)
+    {
+        TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
+    }
+
+    const auto unpack_face = [&](const std::uint32_t n, auto last_face)
     {
         /*
         Face 0: address = base_address
@@ -562,15 +576,6 @@ inline void _llk_unpack_tilizeA_B_(
         // Wait for free context
         wait_for_next_context(2);
 
-        if constexpr (neginf_srcA)
-        {
-            TTI_UNPACR_NOP(SrcA, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, p_unpacr::UNP_CLRSRC_NEGINF, p_unpacr::UNP_CLRSRC);
-        }
-        else if constexpr (zero_srcA_reduce)
-        {
-            TTI_UNPACR_NOP(SrcA, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
-        }
-
         // Validate and configure addresses
         _llk_unpack_configure_addresses_(address_face_a, address_b, cfg);
 
@@ -580,12 +585,11 @@ inline void _llk_unpack_tilizeA_B_(
         // Stall unpacker until pending CFG writes from Trisc have completed
         TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
 
-        // Reset Y counters for SrcA
+        // Reset Y counters for SrcA (the face slot is selected by CH1_Z, stepped on each face's last row)
         TTI_SETADCXY(p_setadc::UNP_A, 0, 0, 0, 0, 0b1010);
-        // Unpack SrcB 16x16 face & Set Data Valid
 
-        // If reload_srcB, only first face needs to be loaded, otherwise CH0_Z+=1
-        TTI_UNPACR(SrcB, reload_srcB ? 0b0 : 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        constexpr std::uint32_t srcB_incr = reload_srcB ? 0b00010000 /*CH1_Z+=1*/ : 0b00010001 /*CH0_Z+=1, CH1_Z+=1*/;
+        TTI_UNPACR(p_srcs::SrcB, srcB_incr, 0, 0, 0, 1, last_face ? 1 : 0 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
 
         // Unpacks face_r_dim-1 rows of 1x16 datums to SrcA
         if (run_r_dim_loop)
@@ -593,22 +597,30 @@ inline void _llk_unpack_tilizeA_B_(
             ckernel_unpack_template::run(face_r_dim - 1, unp_cfg_context == 0 ? 0 : 0xffff);
         }
 
-        // Unpack last SrcA row of a 16x16 face and SetDvalid
-        TTI_UNPACR(SrcA, 0b0, 0, 0, 0, 1, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        // Unpack the last SrcA row of this face. Non-final faces step CH1_Z to the next 16-row face slot;
+        // SetDvalid only once the whole tile is in the bank.
+        TTI_UNPACR(
+            p_srcs::SrcA, last_face ? 0b0 : 0b00010000 /*CH1_Z+=1*/, 0, 0, 0, 1, last_face ? 1 : 0 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
 
         // T6::SEMGET for context release
         t6_semaphore_get(semaphore::UNPACK_SYNC);
 
         // Switch unpacker config context
         switch_config_context(unp_cfg_context);
+    };
+
+    for (std::uint32_t n = 0; n + 1 < num_faces; n++)
+    {
+        unpack_face(n, std::false_type {});
     }
+    unpack_face(num_faces - 1, std::true_type {});
 }
 
 /**
  * @brief Restore unpacker state after a tilize-A-with-unpack-B operation.
  *
- * Re-asserts the canonical SrcA Ch1 Y stride @ref _llk_unpack_tilizeA_B_init_ also wrote, and zeroes the Ch0/Ch1 Y
- * counters on both unpackers, which belong to the execute path rather than to init. The unpack
+ * Re-asserts the canonical SrcA Ch1 Y stride @ref _llk_unpack_tilizeA_B_init_ also wrote, and zeroes the Ch0/Ch1 Y and
+ * Z/W counters on both unpackers, which belong to the execute path rather than to init. The unpack
  * config word-0 write is wider than init's: init only clears haloize_mode, while this is a
  * full-word write that also forces out_data_format and throttle_mode and zeroes context_count,
  * tileize_mode, unpack_src_reg_set_update and shift_amount. x-start/x-end and the MOP are
@@ -621,8 +633,9 @@ inline void _llk_unpack_tilizeA_B_uninit_(const std::uint32_t unpack_dst_format)
 {
     TTI_STALLWAIT(p_stall::STALL_THCON, p_stall::UNPACK);
 
-    // _llk_unpack_tilizeA_B uses y-stride and updates y counter
+    // _llk_unpack_tilizeA_B uses y-stride and updates y counter; the execute path also steps CH1_Z per face
     TTI_SETADCXY(0b011, 0, 0, 0, 0, 0b1010);
+    TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
 
     unpack_config_u config = {0};
 
