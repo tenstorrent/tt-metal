@@ -69,7 +69,10 @@ class Pi07Pipeline16:
         x0 = h["noise"].float()
         if not self._built:
             self.inp = self.prefix.prepare_inputs(images, tokens, token_mask, state, noise)
-            self.sinp = [{k: TtPi07.upload(h[k], m) for k in ("suffix_mask", "suffix_rope")} for m in self.dmeshes]
+            self.sinp = [
+                {k: TtPi07.upload(h[k], m) for k in ("suffix_mask", "suffix_rope", "suffix_rope_fused")}
+                for m in self.dmeshes
+            ]
             self.x_t = ttnn.from_torch(
                 x0, ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.dmeshes[0], memory_config=ttnn.L1_MEMORY_CONFIG
             )

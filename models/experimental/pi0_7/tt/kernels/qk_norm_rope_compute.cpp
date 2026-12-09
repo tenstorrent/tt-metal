@@ -1,0 +1,156 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Fused head split + q/k RMSNorm + RoPE: compute. One (head, tile row) unit of Ht tiles per core.
+//   q / k (mode 0 / 1): xn = x * rsqrt(mean(x^2) + eps) * w ;  out_j = xn_j * cos_j + xn_{(j + Ht/2) % Ht} * sin'_j
+//     (split-half RoPE; sin' is sin with its first half negated on the host, so rotate_half becomes a tile swap)
+//   v (mode 2): copy
+// Compile-time args: Ht, inv_d bits (1 / head_dim), eps bits. Runtime args: mode
+#include <cstdint>
+
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/bcast.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/reduce.h"
+#include "api/compute/tile_move_copy.h"
+
+template <EltwiseBinaryType op>
+FORCE_INLINE void row_bcast_reuse_init(uint32_t cb) {
+    UNPACK((llk_unpack_A_init<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false, false, cb)));
+    MATH((llk_math_eltwise_binary_init<op, BroadcastType::ROW, MATH_FIDELITY, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+        cb, cb, false)));
+}
+
+template <EltwiseBinaryType op>
+FORCE_INLINE void row_bcast_reuse_tile(uint32_t cb, uint32_t itile, uint32_t idst) {
+    UNPACK((llk_unpack_A<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb, itile)));
+    MATH((llk_math_eltwise_binary<
+          op,
+          BroadcastType::ROW,
+          DST_ACCUM_MODE,
+          MATH_FIDELITY,
+          EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb, cb, idst, true)));
+}
+
+void kernel_main() {
+    constexpr uint32_t Ht = get_compile_time_arg_val(0);
+    constexpr uint32_t inv_d_bits = get_compile_time_arg_val(1);
+    constexpr uint32_t eps_bits = get_compile_time_arg_val(2);
+    constexpr uint32_t BLK = 4;  // fp32 DST holds 4 tiles
+    constexpr uint32_t HALF = Ht / 2;
+    const uint32_t mode = get_arg_val<uint32_t>(0);
+
+    constexpr uint32_t cb_x = 0, cb_w = 1, cb_cos = 2, cb_sin = 3, cb_scaler = 4;
+    constexpr uint32_t cb_out = 16, cb_sq = 24, cb_rstd = 25, cb_xn = 26;
+
+    compute_kernel_hw_startup(cb_x, cb_x, cb_out);
+    cb_wait_front(cb_x, Ht);
+
+    if (mode == 2) {
+        copy_tile_init(cb_x);
+        for (uint32_t j = 0; j < Ht; ++j) {
+            tile_regs_acquire();
+            copy_tile(cb_x, j, 0);
+            tile_regs_commit();
+            cb_reserve_back(cb_out, 1);
+            tile_regs_wait();
+            pack_tile(0, cb_out);
+            tile_regs_release();
+            cb_push_back(cb_out, 1);
+        }
+        cb_pop_front(cb_x, Ht);
+        return;
+    }
+
+    // x^2
+    cb_reserve_back(cb_sq, Ht);
+    mul_tiles_init(cb_x, cb_x);
+    for (uint32_t k = 0; k < Ht; k += BLK) {
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < BLK; ++j) {
+            mul_tiles(cb_x, cb_x, k + j, k + j, j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < BLK; ++j) {
+            pack_tile(j, cb_sq);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(cb_sq, Ht);
+    cb_wait_front(cb_sq, Ht);
+
+    // rstd = (sum(x^2) / d + eps)^-1/2, one column per row
+    cb_wait_front(cb_scaler, 1);
+    tile_regs_acquire();
+    reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_sq, cb_scaler, cb_rstd);
+    for (uint32_t k = 0; k < Ht; ++k) {
+        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_sq, cb_scaler, k, 0, 0);
+    }
+    reduce_uninit();
+    binop_with_scalar_tile_init();
+    mul_unary_tile(0, inv_d_bits);
+    add_unary_tile(0, eps_bits);
+    rsqrt_tile_init();
+    rsqrt_tile(0);
+    tile_regs_commit();
+    cb_pop_front(cb_sq, Ht);
+    cb_reserve_back(cb_rstd, 1);
+    tile_regs_wait();
+    pack_tile(0, cb_rstd);
+    tile_regs_release();
+    cb_push_back(cb_rstd, 1);
+    cb_wait_front(cb_rstd, 1);
+
+    // xn = x * rstd (column broadcast) * w (row broadcast)
+    cb_wait_front(cb_w, Ht);
+    cb_reserve_back(cb_xn, Ht);
+    for (uint32_t k = 0; k < Ht; k += BLK) {
+        tile_regs_acquire();
+        mul_bcast_cols_init_short(cb_x, cb_rstd);
+        for (uint32_t j = 0; j < BLK; ++j) {
+            mul_tiles_bcast_cols(cb_x, cb_rstd, k + j, 0, j);
+        }
+        row_bcast_reuse_init<EltwiseBinaryType::ELWMUL>(cb_w);
+        for (uint32_t j = 0; j < BLK; ++j) {
+            row_bcast_reuse_tile<EltwiseBinaryType::ELWMUL>(cb_w, k + j, j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < BLK; ++j) {
+            pack_tile(j, cb_xn);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(cb_xn, Ht);
+    cb_wait_front(cb_xn, Ht);
+    cb_pop_front(cb_x, Ht);
+    cb_pop_front(cb_rstd, 1);
+    cb_pop_front(cb_w, Ht);
+
+    // RoPE: out_j = xn_j * cos_j + xn_{(j + HALF) % Ht} * sin'_j
+    cb_wait_front(cb_cos, Ht);
+    cb_wait_front(cb_sin, Ht);
+    for (uint32_t j = 0; j < Ht; ++j) {
+        tile_regs_acquire();
+        mul_tiles_init(cb_xn, cb_cos);
+        mul_tiles(cb_xn, cb_cos, j, j, 0);
+        mul_tiles_init(cb_xn, cb_sin);
+        mul_tiles(cb_xn, cb_sin, (j + HALF) % Ht, j, 1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        tile_regs_commit();
+        cb_reserve_back(cb_out, 1);
+        tile_regs_wait();
+        pack_tile(0, cb_out);
+        tile_regs_release();
+        cb_push_back(cb_out, 1);
+    }
+    cb_pop_front(cb_xn, Ht);
+    cb_pop_front(cb_cos, Ht);
+    cb_pop_front(cb_sin, Ht);
+}

@@ -23,6 +23,8 @@ import os
 import torch
 import ttnn
 
+from models.experimental.pi0_7.tt.fused_qk_norm_rope import fused_qk_norm_rope, signed_sin
+
 from models.experimental.pi0_7.reference.torch_pi07 import (
     Pi07Config,
     Pi07Reference,
@@ -126,6 +128,9 @@ class TtPi07:
         self.mm_cfg = _matmul_cfg(fid, os.environ.get("PI07_MM_FP32ACC", "1") == "1")
         # PI07_EX_MM_FIDELITY: the expert's 64-row matmuls (weights, QK^T, PV). LoFi: denoise step 8.96 -> 8.80 ms,
         # velocity PCC 0.9961 -> 0.9956 (these matmuls are per-core compute-bound, not DRAM-bound)
+        # PI07_FUSED_QK: expert head split + q/k RMSNorm + RoPE (+ K/V suffix write) in one generic_op kernel
+        # (tt/fused_qk_norm_rope.py; 71.7 -> 15.5 us per layer in a traced micro-benchmark, PCC 0.99999 vs torch)
+        self.fused_qk = os.environ.get("PI07_FUSED_QK", "1") == "1"
         self.ex_mm_cfg = _matmul_cfg(getattr(ttnn.MathFidelity, os.environ.get("PI07_EX_MM_FIDELITY", "LoFi")), True)
         self.norm_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi2, True)
         self.norm_ex_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi2, True)
@@ -348,6 +353,7 @@ class TtPi07:
             "suffix_mask": [additive(suffix(m)) for m in sfx_masks],
             "prefix_rope": ropes(pre_pos),
             "suffix_rope": ropes(sfx_pos),
+            "suffix_rope_fused": [(c, signed_sin(s)) for c, s in ropes(sfx_pos)],  # fused q/k norm + RoPE kernel
         }
 
     @staticmethod
@@ -607,35 +613,54 @@ class TtPi07:
         is_ex = kv_prefix is not None
         qkv = self._linear(x, L["qkv"], ex_mm=is_ex)
         mc = self._mc(x)
-        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-            qkv,
-            num_heads=cfg.num_heads // L["tp"],
-            num_kv_heads=max(1, cfg.num_kv_heads // L["tp"]),
-            transpose_k_heads=False,
-            memory_config=mc,
-        )
-        q, k = self._norm(q, L["q_norm"]), self._norm(k, L["k_norm"])
-        g = self.device.compute_with_storage_grid_size()
-        if (q.shape[1] + k.shape[1]) * (q.shape[-2] // 32) <= g.x * g.y:  # one core per head tile row
-            # q and k RoPE in one program (expert: 26.4 -> 15.3 us per layer, bit-identical)
-            q, k = ttnn.experimental.rotary_embedding_fused_qk(q, k, *rope, memory_config=mc)
+        if is_ex and self.fused_qk:  # one kernel: head split + q/k norm + RoPE, K/V suffix rows written in place
+            fill = kv_prefix[0].shape[2] == self.prefix_len + qkv.shape[-2]
+            out = dict(k_out=kv_prefix[0], v_out=kv_prefix[1], row_off=self.prefix_len) if fill else {}
+            q, k, v = fused_qk_norm_rope(
+                qkv,
+                L["q_norm"],
+                L["k_norm"],
+                *rope,
+                n_q=cfg.num_heads,
+                n_kv=cfg.num_kv_heads,
+                head_dim=cfg.head_dim,
+                eps=cfg.eps,
+                **out,
+            )
+            kv = (k, v)
+            if not fill:
+                k = ttnn.concat([kv_prefix[0], k], dim=2, memory_config=mc)
+                v = ttnn.concat([kv_prefix[1], v], dim=2, memory_config=mc)
         else:
-            q = ttnn.experimental.rotary_embedding(q, *rope)
-            k = ttnn.experimental.rotary_embedding(k, *rope)
-        if self.sp and kv_prefix is None:
-            k, v = self._gather_kv(k, v)  # every chip's keys and values, in token order
-        kv = (k, v)
-        if kv_only:
-            return None, kv
-        if kv_prefix is not None and kv_prefix[0].shape[2] == self.prefix_len + k.shape[2]:
-            # [prefix | suffix] K/V buffers (16-chip pipeline, PI07_KV_FILL): write this step's suffix rows in place
-            # instead of concatenating the prefix K/V every step (2 x 3.8 vs 2 x 6.2 us per layer)
-            for buf, t in zip(kv_prefix, (k, v)):
-                ttnn.fill_cache(buf, t, 0, update_idx=self.prefix_len)
-            k, v = kv_prefix
-        elif kv_prefix is not None:
-            k = ttnn.concat([kv_prefix[0], k], dim=2, memory_config=mc)
-            v = ttnn.concat([kv_prefix[1], v], dim=2, memory_config=mc)
+            q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+                qkv,
+                num_heads=cfg.num_heads // L["tp"],
+                num_kv_heads=max(1, cfg.num_kv_heads // L["tp"]),
+                transpose_k_heads=False,
+                memory_config=mc,
+            )
+            q, k = self._norm(q, L["q_norm"]), self._norm(k, L["k_norm"])
+            g = self.device.compute_with_storage_grid_size()
+            if (q.shape[1] + k.shape[1]) * (q.shape[-2] // 32) <= g.x * g.y:  # one core per head tile row
+                # q and k RoPE in one program (expert: 26.4 -> 15.3 us per layer, bit-identical)
+                q, k = ttnn.experimental.rotary_embedding_fused_qk(q, k, *rope, memory_config=mc)
+            else:
+                q = ttnn.experimental.rotary_embedding(q, *rope)
+                k = ttnn.experimental.rotary_embedding(k, *rope)
+            if self.sp and kv_prefix is None:
+                k, v = self._gather_kv(k, v)  # every chip's keys and values, in token order
+            kv = (k, v)
+            if kv_only:
+                return None, kv
+            if kv_prefix is not None and kv_prefix[0].shape[2] == self.prefix_len + k.shape[2]:
+                # [prefix | suffix] K/V buffers (16-chip pipeline, PI07_KV_FILL): write this step's suffix rows in place
+                # instead of concatenating the prefix K/V every step (2 x 3.8 vs 2 x 6.2 us per layer)
+                for buf, t in zip(kv_prefix, (k, v)):
+                    ttnn.fill_cache(buf, t, 0, update_idx=self.prefix_len)
+                k, v = kv_prefix
+            elif kv_prefix is not None:
+                k = ttnn.concat([kv_prefix[0], k], dim=2, memory_config=mc)
+                v = ttnn.concat([kv_prefix[1], v], dim=2, memory_config=mc)
         if kv_prefix is not None:
             # expert: 64 query rows can't spread SDPA over cores; stack each KV head's 2 query heads as 128 rows and
             # run QK^T -> fused scale+mask softmax -> PV as batched matmuls (80 vs 114 us, same PCC)
@@ -732,7 +757,7 @@ class TtPi07:
             x = ttnn.to_memory_config(x, xm)
         for j, (i, L) in enumerate(zip(self.ex_layers, self.ex)):
             m = self.mods[step][j]
-            rope = inp["suffix_rope"][cfg.is_global(i)]
+            rope = inp["suffix_rope_fused" if self.fused_qk else "suffix_rope"][cfg.is_global(i)]
             sc, sh, g = m["input_layernorm"]
             mask = inp["suffix_mask"][cfg.is_global(i)]
             a, _ = self._attention(self._ex_norm(x, sc, sh), L, rope, mask, kv_prefix=kvs[j])
