@@ -107,6 +107,9 @@ FORCE_INLINE void to_noc_unicast_write(
     to_noc_unicast_write(page_size, pkt_hdr, id, d, offset);
 }
 
+// Sparse multicast is a 1D LowLatency-header op. Saturn's PACKET_HEADER_TYPE (SaturnPacketHeader) has no routing
+// fields and no sparse multicast, so the helper does not exist on Saturn builds.
+#if !(defined(ARCH_QUASAR) && defined(IP_VARIANT_SATURN))
 // Resolves num_dests page ids through the shared addrgen into a flat, hop-ordered address list; counts[]
 // groups those pages per writing chip (num_chips chips, sum(counts) == num_dests). Valid because the
 // destination tensor is replicated with identical layout on every chip, so page id -> noc address is the
@@ -133,6 +136,7 @@ FORCE_INLINE void to_noc_sparse_mcast_write(
     cmd.num_chips = num_chips;
     pkt_hdr->to_noc_sparse_mcast_write(cmd, packet_payload_size);
 }
+#endif  // !(ARCH_QUASAR && IP_VARIANT_SATURN)
 
 template <typename AddrGenType>
 FORCE_INLINE void to_noc_fused_unicast_write_atomic_inc(

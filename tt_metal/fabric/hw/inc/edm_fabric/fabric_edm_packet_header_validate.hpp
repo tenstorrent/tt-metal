@@ -38,4 +38,11 @@ FORCE_INLINE bool is_valid(const AllToAllPacketHeader& packet_header) {
     return (packet_header.noc_send_type <= NOC_SEND_TYPE_LAST);
 }
 
+#if defined(ARCH_QUASAR) && defined(IP_VARIANT_SATURN)
+// Saturn has no EDM channels: a SaturnPacketHeader is published to the DE router, never sent through an EDM / mux
+// sender. Those senders still compile on Saturn (PACKET_HEADER_TYPE is SaturnPacketHeader there), so their header
+// checks resolve here and fail if one is ever reached.
+FORCE_INLINE bool is_valid(const SaturnPacketHeader&) { return false; }
+#endif
+
 }  // namespace tt::tt_fabric
