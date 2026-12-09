@@ -91,3 +91,27 @@ State log (times EST, 2026-12-09). Run 6336 started 11:18.
   diagnostic device jobs; the first job with a done file is diagnostic job 1.
 - Lane files of mine beyond ledger 8731: bin/box1663.sh, bin/job1663.sh, jobs/1663-*, DONE-ref1663, tmp/box1663.*,
   tmp/hf-ref1663.log, hf-home, models/minimax-h3/.cache (second ledger line added in this run).
+
+## 13:20 EST: compare rows are in (run 6352); stage check is next
+
+- chain1663 ended `CHAIN1663 DONE jobs=2 cmp_rc=1`: its compare call used `python3 -I` (no torch there). Rerun by hand:
+  `harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I t1663/cmp1663.py $D/lxr-fl /home/smarton/fasth3/data/t1542/ref-lxr-fl-s44 > $D/CMP-1663.txt`
+  (D=/home/smarton/fasth3/data/t1663), rc 0. Rows: `$D/CMP-1663.txt`, numbers `$D/cmp1663.json`.
+- Diagnostic device job 1 = j2 on lane yyz2-d30u08 (12:35-12:36 EST, tree c1c2bd5c8ad3). Noise gate OK; x00 against the
+  reference's forward00 x: PCC 0.999999.
+- Reference: the authors' code on CPU in fp32, seed 44 only, 243 frames, 1344x768 (task 1542).
+- Loss per forward, pooled rows of latent frames 12-42 (x, v, clean prediction; ours against the reference):
+  forward 1: 1.0000, 0.7363, 0.4755; forward 2: 0.9996, 0.7729, 0.5280; forward 3: 0.9972, 0.7827, 0.5430;
+  forward 4: 0.9768, 0.7818, 0.5488; final latent 0.5488 (frames 0-3: 0.9834, 68-71: 0.9958).
+  The split is in forward 1 with an equal x: each forward loses about the same, so it is the conditioning or the forward.
+- Encoder output (ours: device, bf16, 4096 rows; reference fp32, 2288 rows; tags equal), `enc1663.py`, `enc1663b.py`:
+  text rows match (0.9997-1.0000). Picture 1 tokens (rows 6-1015) pooled PCC 0.7338; picture 2 tokens (1022-2031) 0.9765.
+  The reference has four huge-norm tokens in picture 1 (rows 58, 34, 64, 62: 21631, 21448, 16209, 15870); ours has two
+  (58: 24899, 64: 18790); rows 34 and 62 are ordinary in ours (283, 250). 337 of 2020 picture tokens are under PCC 0.98.
+- Code read at origin/ltx-rt: the encoder (Qwen3-VL, 50 layers, output hidden_states[50]) and its vision tower run on the
+  device in bf16 (HiFi4), no clamp, no fp32 option; ids are padded with id 0 to 4096 rows, those rows are kept out of the
+  refiner's windows and out of the packed sequence. `loader_minimax_h3.py:158-163` notes HiFi4 was needed for
+  "massive-activation rows" in fl2va.
+- Next (stage check): diagnostic device job 2 = the same arm with the reference's encoder output (text-state.pt, first
+  2288 rows) put in place of ours before forward 1. v00 PCC in frames 12-42 near 1: the encoder output is the stage.
+  Still about 0.74: the device forward is. This is the mirror of the spec's CPU check and needs no 140 GB staging.
