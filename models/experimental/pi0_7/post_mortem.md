@@ -1357,3 +1357,29 @@ with the writer's partial sends.
 |---|---|---|---|
 | 16-chip | 51.4 ms (row 0 31.6) | **50.7 ms** (row 0 30.8, denoise 19.9) | 0.99920 (new noise 0.99932), unchanged |
 | 16-chip throughput mode | 32.0 ms | 31.6-32.4 ms (run to run) | |
+
+### 2026-12-09: Prefix post norm + residual + pre norm fused, one reducer per tile row (16-chip 50.7 -> 50.0 ms)
+
+**Prefix.** The sequence-parallel prefix ran each norm as interleaved -> block-sharded -> LayerNorm -> interleaved,
+4 per layer plus 2 adds: ~52 µs per layer on row 0. With `PI07_SP_RESNORM` (default on, bf16 residual),
+`_prefix_forward_rn` keeps the residual stream width-sharded ([160, 32] per core on 10 × 8). Each post norm +
+residual add + next pre norm is now one `fused_res_norm`, the expert's kernel (zero bias for the pre norm). Its h comes
+out interleaved for qkv / fused_pmlp. The o / down outputs are converted to the shard layout (~2-5 µs each).
+
+**Reduction.** At 160 rows that kernel took 20 µs vs 10 at 64. Zone profile: each norm phase waited ~3 µs for the
+reducer (core 0) to receive 80 cores × 5 tile rows × 2 32-byte writes, then ~3 µs for it to reduce 5 tile rows one
+after another. Now core r reduces tile row r. Each reducer writes its rsqrt tile into core 0's slot, and core 0
+multicasts all of them once. Letting the 5 reducers multicast themselves was 30.8 µs: concurrent multicasts into
+the same rectangles serialize.
+
+| fused_res_norm, 1 chip, traced | before | after |
+|---|---|---|
+| [160, 2560] (prefix) | 20.0 µs | **14.6 µs** |
+| [64, 1280] (expert) | 10.2 µs | **9.8 µs** |
+
+Outputs are identical: same PCC vs torch, 0.99999.
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip | 50.7 ms (row 0 30.8, denoise 19.9) | **50.0 ms** (row 0 30.2, denoise 19.7) | 0.99920 -> **0.99924** (new noise 0.99937) |
+| 16-chip throughput mode | 31.6-32.4 ms | 30.7 ms | |

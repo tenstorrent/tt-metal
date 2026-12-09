@@ -8,7 +8,8 @@
 // p = J @ (t^2)^T (J: ones in row 0, so row 0 of p holds the 32 row sums), the writer gathers row 0 of every core's p
 // into the reducer's gather tiles G (row c = core c; one spare row holds eps * W), and the reducer computes Jw @ G (Jw
 // = 1 / W: mean + eps over the cores, again as rows), transposes it to a column and applies rsqrt to the column faces
-// only. Consumers broadcast column 0. Compile-time args: Mt, NC, HAS2. Runtime args: is_reducer
+// only (one reducer core per tile row). Consumers broadcast column 0. Compile-time args: Mt, NC, HAS2. Runtime args:
+// the tile row this core reduces (>= Mt: none)
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
@@ -88,61 +89,41 @@ FORCE_INLINE void partial(uint32_t cb_t) {
     cb_pop_front(cb_sq, Mt);
 }
 
-// reducer: rr = rsqrt(transpose(Jw @ G)) = rsqrt(mean + eps) in column 0
-FORCE_INLINE void reduce(uint32_t cb_g) {
+// reducer of tile row rr_row: rr = rsqrt(transpose(Jw @ G)) = rsqrt(mean + eps) in column 0
+FORCE_INLINE void reduce(uint32_t cb_g, uint32_t rr_row) {
     cb_wait_front(cb_g, Mt * NT);
-    cb_reserve_back(cb_s, Mt);
+    cb_reserve_back(cb_s, 1);
     matmul_init(cb_jw, cb_g, 0);
-    for (uint32_t r0 = 0; r0 < Mt; r0 += DB) {
-        const uint32_t n = Mt - r0 < DB ? Mt - r0 : DB;
-        tile_regs_acquire();
-        for (uint32_t i = 0; i < n; ++i) {
-            for (uint32_t t = 0; t < NT; ++t) {
-                matmul_tiles(cb_jw, cb_g, 0, (r0 + i) * NT + t, i);
-            }
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t i = 0; i < n; ++i) {
-            pack_tile(i, cb_s);
-        }
-        tile_regs_release();
+    tile_regs_acquire();
+    for (uint32_t t = 0; t < NT; ++t) {
+        matmul_tiles(cb_jw, cb_g, 0, rr_row * NT + t, 0);
     }
-    cb_push_back(cb_s, Mt);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, cb_s);
+    tile_regs_release();
+    cb_push_back(cb_s, 1);
     cb_pop_front(cb_g, Mt * NT);
-    cb_wait_front(cb_s, Mt);
+    cb_wait_front(cb_s, 1);
 
-    cb_reserve_back(cb_rr, Mt);
-    for (uint32_t r0 = 0; r0 < Mt; r0 += DB) {
-        const uint32_t n = Mt - r0 < DB ? Mt - r0 : DB;
-        transpose_init(cb_s);
-        tile_regs_acquire();
-        for (uint32_t i = 0; i < n; ++i) {
-            transpose_tile(cb_s, r0 + i, i);
-        }
-        rsqrt_tile_init();
-        for (uint32_t i = 0; i < n; ++i) {  // faces 0 and 2 (columns 0-15) only
-            MATH(SFPU_UNARY_CALL(
-                DST_SYNC_MODE,
-                DST_ACCUM_MODE,
-                calculate_rsqrt,
-                (APPROX, 8, DST_ACCUM_MODE, false, false),
-                i,
-                VectorMode::C));
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t i = 0; i < n; ++i) {
-            pack_tile(i, cb_rr);
-        }
-        tile_regs_release();
-    }
-    cb_push_back(cb_rr, Mt);
-    cb_pop_front(cb_s, Mt);
+    cb_reserve_back(cb_rr, 1);
+    transpose_init(cb_s);
+    tile_regs_acquire();
+    transpose_tile(cb_s, 0, 0);
+    rsqrt_tile_init();
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_rsqrt, (APPROX, 8, DST_ACCUM_MODE, false, false), 0, VectorMode::C));
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, cb_rr);
+    tile_regs_release();
+    cb_push_back(cb_rr, 1);
+    cb_pop_front(cb_s, 1);
 }
 
 void kernel_main() {
-    const bool red = get_arg_val<uint32_t>(0) == 1;
+    const uint32_t rr_row = get_arg_val<uint32_t>(0);  // tile row this core reduces, or >= Mt
+    const bool red = rr_row < Mt;
     compute_kernel_hw_startup(cb_a, cb_a, cb_sq);
     cb_wait_front(cb_j, 1);
     if (red) {
@@ -155,7 +136,7 @@ void kernel_main() {
     // x' = x + a * r1 * w1
     partial(cb_a);
     if (red) {
-        reduce(cb_g1);
+        reduce(cb_g1, rr_row);
     }
     cb_wait_front(cb_r1, Mt);
     cb_reserve_back(cb_xo, Mt);
@@ -182,7 +163,7 @@ void kernel_main() {
     cb_wait_front(cb_xo, Mt);
     partial(cb_xo);
     if (red) {
-        reduce(cb_g2);
+        reduce(cb_g2, rr_row);
     }
     cb_wait_front(cb_w2, 1);
     cb_wait_front(cb_b2, 1);

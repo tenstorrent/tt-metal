@@ -3,8 +3,8 @@
 //
 // Fused residual RMSNorm pair: reader (NOC1). a, x and the x' output are width-sharded (one tile column per core, the
 // CBs sit on the shards); this core's tile of the norm weight vectors comes from interleaved tensors. J (ones) and, on
-// the reducer, Jw (1 / W) only need row 0 (only row 0 of their products is used): zero-filled tiles + 16 stores.
-// Runtime args: w1_addr, w2_addr, b2_addr, c (core index = weight tile; c = 0: reducer)
+// the reducers, Jw (1 / W) only need row 0 (only row 0 of their products is used): zero-filled tiles + 16 stores.
+// Runtime args: w1_addr, w2_addr, b2_addr, c (core index = weight tile; c < Mt: reducer of tile row c)
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc.h"
@@ -33,13 +33,13 @@ void kernel_main() {
         noc_async_read_page(c, TensorAccessor(ta_w, b2_addr, tb), get_write_ptr(cb_b2));
     }
     cb_reserve_back(cb_j, 1);
-    if (c == 0) {
+    if (c < Mt) {
         cb_reserve_back(cb_jw, 1);
     }
     {
         Noc noc;
         noc.async_write_zeros(CircularBuffer(cb_j), tb);
-        if (c == 0) {
+        if (c < Mt) {
             noc.async_write_zeros(CircularBuffer(cb_jw), tb);
         }
         noc.write_zeros_l1_barrier();
@@ -49,7 +49,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < 8; ++i) {
             j[i] = 0x3f803f80u;
         }
-        if (c == 0) {
+        if (c < Mt) {
             volatile tt_l1_ptr uint32_t* w =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_jw) + f * 512);
             for (uint32_t i = 0; i < 8; ++i) {
@@ -58,7 +58,7 @@ void kernel_main() {
         }
     }
     cb_push_back(cb_j, 1);
-    if (c == 0) {
+    if (c < Mt) {
         cb_push_back(cb_jw, 1);
     }
     // a, x: already in place

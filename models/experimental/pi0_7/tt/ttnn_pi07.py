@@ -156,6 +156,11 @@ class TtPi07:
         # prefix attention kernel before it, while attention leaves DRAM idle (0 = off)
         self.pmlp_pf = int(os.environ.get("PI07_PMLP_PF", "10")) if self.fused_pmlp else 0
         self._pmlp_landed = None  # (chunks, dummy CB bytes) prefetched for the next fused_gate_up_geglu
+        # sequence-parallel prefix: residual stream width-sharded ([160, 32] per core on 10 x 8) and each post norm +
+        # residual add + next pre norm one fused_res_norm (2 x 26 us of norms / layout conversions / adds per layer)
+        self.sp_resnorm = (
+            self.sp and self.resid_dtype == ttnn.bfloat16 and os.environ.get("PI07_SP_RESNORM", "1") == "1"
+        )
         # tt/fused_mm64.py: expert qkv of layers 1.. with its weights read into L1 by the fused_down and norm programs
         # before it; PI07_QKV_PF_FRAC of each core's tiles by fused_down, the rest by the norm
         self.fused_qkv = self.fused_down and self.fused_resnorm and os.environ.get("PI07_FUSED_QKV", "1") == "1"
@@ -885,6 +890,8 @@ class TtPi07:
     def prefix_forward(self, x, inp, need_x=True):
         """need_x=False: the caller only wants the K/V (the 16-chip pipeline), so the last layer stops after its K/V
         projection (its attention, o, norms and MLP only feed the unused output x, which is then None)."""
+        if self.sp_resnorm and x.shape[-2] == self.sp_rows:
+            return self._prefix_forward_rn(x, inp, need_x)
         kvs = []
         if self.resid_dtype != ttnn.bfloat16:
             x = ttnn.typecast(x, self.resid_dtype)
@@ -894,6 +901,38 @@ class TtPi07:
                 kv = tuple(self._dedup_heads(ttnn.all_gather(t, 1, **_ccl_kwargs())) for t in kv)
             kvs.append(kv)
         return kvs, x
+
+    def _prefix_forward_rn(self, x, inp, need_x):
+        """prefix_forward with the residual stream width-sharded (one tile column per core) so each post norm +
+        residual add + next pre norm is one fused_res_norm (its h output is interleaved L1 for the next matmul)."""
+        cfg, n, mc0 = self.cfg, self.cfg.depth, x.memory_config()
+        if "ws" not in self._pc_cache:
+            g = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(9, 7))])
+            assert cfg.width == 80 * 32
+            ws = ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(g, [self.sp_rows, 32], ttnn.ShardOrientation.ROW_MAJOR),
+            )
+            self._pc_cache["ws"] = (ws, self._vec(torch.zeros(cfg.width)))
+        ws, zero = self._pc_cache["ws"]
+        kvs = []
+        h = self._norm(x, self.lm[0]["in_norm"])
+        x = ttnn.to_memory_config(x, ws)
+        for i in range(n):
+            L, g = self.lm[i], cfg.is_global(i)
+            rope = inp["prefix_rope_fused" if self.fused_qk else "prefix_rope"][g]
+            mask = inp["prefix_mask_fa" if "prefix_mask_fa" in inp else "prefix_mask"][g]
+            kv_only = not need_x and i == n - 1
+            a, kv = self._attention(h, L, rope, mask, kv_only=kv_only)
+            kvs.append(kv)
+            if kv_only:
+                return kvs, None
+            x, h = fused_res_norm(x, ttnn.to_memory_config(a, ws), L["post_attn"], L["pre_ffw"], zero, eps=cfg.eps)
+            m = self._mlp(h, L)
+            nxt = (self.lm[i + 1]["in_norm"], zero) if i + 1 < n else ()
+            x, h = fused_res_norm(x, ttnn.to_memory_config(m, ws), L["post_ffw"], *nxt, eps=cfg.eps)
+        return kvs, ttnn.to_memory_config(x, mc0)
 
     def _dedup_heads(self, t):
         """[1, tp, S, d] gathered with each KV head on 2 chips -> [1, kv_heads, S, d] (keep heads 0, 2, 4, ...)"""

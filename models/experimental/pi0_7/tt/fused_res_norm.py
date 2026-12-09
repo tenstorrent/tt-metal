@@ -58,8 +58,10 @@ def fused_res_norm(x, a, w1, w2=None, b2=None, *, eps, h_dtype=ttnn.bfloat16, pr
     rects = []
     for i, (lx0, lx1) in enumerate(runs):
         a0, a1 = noc(lx0, 0), noc(lx1, gy - 1)
-        rects += [a0.x, a0.y, a1.x, a1.y, (lx1 - lx0 + 1) * gy, int(i == 0)]  # the reducer (0, 0) is in run 0
-    red = noc(0, 0)
+        rects += [a0.x, a0.y, a1.x, a1.y, (lx1 - lx0 + 1) * gy, int(i == 0)]  # the reducers are in run 0
+    # tile row r is reduced by core r
+    assert Mt <= NC and all(r % gx <= runs[0][1] for r in range(Mt)), (Mt, gx, runs)
+    reds = [v for r in range(Mt) for v in (noc(r % gx, r // gx).x, noc(r % gx, r // gx).y)]
 
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     w2a = w2.buffer_address() if has2 else 0
@@ -67,8 +69,8 @@ def fused_res_norm(x, a, w1, w2=None, b2=None, *, eps, h_dtype=ttnn.bfloat16, pr
     for c in range(NC):
         lx, ly = c % gx, c // gx
         rd[lx][ly] = [w1.buffer_address(), w2a, b2a, c]
-        wr[lx][ly] = [h.buffer_address() if has2 else 0, c, red.x, red.y, len(runs), *rects]
-        cp[lx][ly] = [int(c == 0)]
+        wr[lx][ly] = [h.buffer_address() if has2 else 0, c, len(runs), *rects, *reds]
+        cp[lx][ly] = [c if c < Mt else 0xFF]
 
     tb = 2048
 
