@@ -12,7 +12,7 @@ What is new:
   * pass R writes the bf16 outputs of both users to disk (``<out>.rout<u>.bin``, deleted at the end; the stream is ``<out>.x.bin``) and writes ``<out>.dig.npz`` (digests, coverage, and a 64-bit hash of every output row): the evaluator ties the prefix of this cell to the 128K control cell of the
     same window (same stream and plan prefix: addressing and width independence across tiers);
   * ``init`` carries ``max_flat_row``; every ``pass`` event carries the peak host RSS.
-Events (JSON lines): init (driver "w4v1"), chunk, pass, sel_check (``ref_checked`` rows ran the CPU reference: every row of R, in the other passes the rows that differ from R), sel_cmp (Rs_vs_R, Rr_vs_R per user; U1_vs_U0 of R), compare (Rs_vs_R, Rr_vs_R, U1_vs_U0 of R), done.
+Events (JSON lines): init (driver "w4v1"), chunk, timing_wait / timing_go (only with --hold_ack: the window's quiet-hold handshake before pass Rr; ``t`` = wall seconds, ``ack`` = the window's answer), pass (``t`` = wall seconds at its end), sel_check (``ref_checked`` rows ran the CPU reference: every row of R, in the other passes the rows that differ from R), sel_cmp (Rs_vs_R, Rr_vs_R per user; U1_vs_U0 of R), compare (Rs_vs_R, Rr_vs_R, U1_vs_U0 of R), done.
 Run:  chips.sh run <task> -- python tests/perf/qsa/run_rows_tier_w4_v1.py --out F.jsonl --tier 262144 --ksplit 0 --users 8   (cwd = the tree whose build is in use; see b-p4/p4_window_w4_v1.sh)."""
 import argparse
 import json
@@ -51,6 +51,12 @@ ap.add_argument(
 )  # the shipped launch: QWEN4_PF_SDPA_CHUNK=64, QWEN4_PF_MASK_CHUNKS=64,64
 ap.add_argument("--seed", type=int, default=7)
 ap.add_argument("--layer", type=int, default=3)
+ap.add_argument(
+    "--hold_ack", default=""
+)  # the window's timing handshake: before the timed pass Rr write the event timing_wait and wait for this file (the window's quiet hold is up); "" = no window, no wait
+ap.add_argument(
+    "--hold_wait", type=int, default=1500
+)  # seconds to wait for the ack (then the pass runs unheld: the evaluator invalidates its timing)
 a = ap.parse_args()
 assert a.out.endswith(".jsonl") and not os.path.exists(
     a.out
@@ -215,6 +221,7 @@ def run_pass(name, ref_out, ref_rec):
             event="pass",
             name=name,
             secs=round(time.time() - t0, 1),
+            t=round(time.time(), 2),
             nan=nan,
             peak_delta_bytes_per_bank=mem.peak,
             marks={k: v for k, v in sorted(mem.at.items())},
@@ -235,6 +242,19 @@ def run_pass(name, ref_out, ref_rec):
 
 res = {}
 for name in a.passes.split(","):
+    if (
+        name == "Rr" and a.hold_ack
+    ):  # the timed pass: the window brings up its quiet hold first (one hold <= 15 min, only for this pass)
+        rec(dict(event="timing_wait", t=round(time.time(), 2), load1=float(open("/proc/loadavg").read().split()[0])))
+        ack = tw.wait_ack(a.hold_ack, a.hold_wait)
+        rec(
+            dict(
+                event="timing_go",
+                t=round(time.time(), 2),
+                ack=ack,
+                load1=float(open("/proc/loadavg").read().split()[0]),
+            )
+        )
     outs, rc, acc = run_pass(name, res["R"][0] if "R" in res else None, res["R"][1] if "R" in res else None)
     if name == "R":
         res["R"] = (outs, rc)

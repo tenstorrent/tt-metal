@@ -299,3 +299,25 @@ def test_row_file_appends_and_reads_back_bit_exactly(tmp_path, expect_error):
         f.append(torch.zeros(3, 40))  # float32 is refused
     f.remove()
     assert not (tmp_path / "x.bin").exists()
+
+
+def test_wait_ack_returns_the_windows_answer_or_times_out(tmp_path):
+    ack, now = tmp_path / "x.hold_ok", [0.0]
+
+    def clock():
+        return now[0]
+
+    def sleep(dt):
+        now[0] += dt
+        if now[0] >= 6:  # the window writes its answer 6 s in
+            ack.write_text("ok 2.31\n")
+
+    assert tw.wait_ack("", 10) == "none"  # no window: nothing to wait for
+    assert tw.wait_ack(str(ack), 100, sleep=sleep, clock=clock) == "ok 2.31" and 6 <= now[0] < 9
+    ack.unlink()
+    now[0] = 0.0
+    assert tw.wait_ack(str(ack), 5, sleep=lambda dt: now.__setitem__(0, now[0] + dt), clock=clock) == "timeout"
+    ack.write_text("")
+    assert tw.wait_ack(str(ack), 5) == "empty"
+    ack.write_text("fail 9.9")
+    assert tw.wait_ack(str(ack), 5) == "fail 9.9"

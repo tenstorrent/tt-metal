@@ -12,6 +12,7 @@ W3 (``tier_stats``) kept the token set of every real row of every pass in host m
 """
 import os
 import resource
+import time
 
 import numpy as np
 import torch
@@ -286,3 +287,17 @@ class RowFile:
 def host_peak_bytes():
     """Peak resident set of this process so far (ru_maxrss is in KiB on Linux)."""
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+
+
+def wait_ack(path, timeout, poll=2.0, sleep=time.sleep, clock=time.time):
+    """The timing handshake of the W4 window: wait until the window has written ``path`` ("ok <load1>" = its quiet hold is up, "fail <load1>" = it could not get one) and return the file's text, or "timeout" after ``timeout`` seconds, or "none" when
+    ``path`` is empty (no window: a CPU run, nothing to wait for).  The driver records the answer; it never decides anything on it (the evaluator does).
+    """
+    if not path:
+        return "none"
+    t0 = clock()
+    while not os.path.exists(path):
+        if clock() - t0 >= timeout:
+            return "timeout"
+        sleep(poll)
+    return open(path).read().strip() or "empty"
