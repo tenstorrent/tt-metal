@@ -1,6 +1,23 @@
-# Task 1656 notes (state of 2026-12-09 about 12:05 EST, end of run 6312). Read this first.
+# Task 1656 notes (state of 2026-12-09 12:15 EST, run 6342). Read this first.
 
-Nothing has run on a device yet. No new clip is rendered or read. Order o569 is open.
+## RUNNING NOW (launched 12:11 EST, run 6342)
+- Cheap checks chain on yyz2-d30u08 (yyz2-c21u08 was held by task 1660): detached `c1656`,
+  `BOX1656=yyz2-d30u08 chain1656.sh c1 c2 pic c3 pic`; log/rc: tt-project/state/runs/6342/c1656.{log,rc}.
+  Code staged: X head 6cee4bafa804 (C1 948557e8ae3b, C2 9ce075bf998a, C3 6cee4bafa804 on ltx-rt 1eb139608025; 101 CPU tests pass).
+- Twin: detached `t1656` = `twinwait1656.sh <c1656.rc> yyz2-c21u08` (waits for fl1656c-base seed 44 on blx04, then stage t
+  on yyz2-c21u08); rc: tt-project/state/runs/6342/t1656.rc. A later run's rc files are in that run's folder: relaunch the
+  same lines to adopt (the chain resumes: done labels are skipped).
+- Stop path ported (commit 8e5a9d6ede8c; job1656.sh sha256 303fc49420b0...; dry1656.sh 7 of 7 ok); note sent.
+- DO NOT leave X dirty or move its HEAD while a chain may still launch (the chain refuses a dirty X). Review fold-in work
+  (step 6 below) goes in a second worktree on top of 6cee4bafa804.
+
+## ON WAKE
+1. `grep -E 'stage|CHAIN|FAILED' <c1656.log> | tail`; post/SEC-c1.txt, SEC-c2.txt, TWIN.txt (D=/home/smarton/fasth3/data/t1656).
+2. Chest crops by eye first (post/<pair>/ look pages, per seed softer/same/sharper), then
+   `scatter1656.py --allow tt-project/t1656/ALLOW-rule.json post/QUAL-<arm>-vs-fl1656c-base.txt`, rule 4.
+3. One `ttp note "FIRST: ..."`: fur f8/f24 per arm against the rule, seconds per arm with the 1-minute host load.
+4. Arm that holds -> six seeds: `BOX1656=<lane> ARM1656=<arm> ttp detach e1656 --idle-ok "waits on the lane lock" --
+   tt-project/t1656/chain1656.sh e1 e2 a1 a2 pic`. Neither wide nor ff1 holds -> stop condition (proposal with pairs).
 
 ## Done
 - Picture rule: `tt-project/t1656/PICTURE-RULE.txt`, commit c63d0f9bd5b3 (never rewritten). Numbers also in
@@ -29,7 +46,7 @@ Nothing has run on a device yet. No new clip is rendered or read. Order o569 is 
   Outputs: /home/smarton/fasth3/data/t1656/{out,post,chain}; post/SEC-<stage>.txt, post/TWIN.txt, post/SPIKE.txt.
   1634's two-arm job took 305 to 308 s; jobs are capped at 570 s (never 1200).
 
-## Next steps, in order
+## Next steps, in order (1 and 2 are DONE in run 6342)
 1. BEFORE ANY DEVICE JOB (coordinator 11:47 EST): port the proven stop path into `job1656.sh` per `PORT-STOPPATH.md` in the
    t1658 folder (stop file first, SIGTERM at 4 s, no SIGKILL, device closed before the body exits), run `dry1649.sh` of the
    t1649 folder with the body's name (7 of 7), restage, `ttp note "update: stop path ported <sha256>"`.
