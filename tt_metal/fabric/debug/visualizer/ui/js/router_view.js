@@ -118,7 +118,7 @@ function renderActivity(router) {
     const activity = router.activity ?? {};
     const verdict = router.verdict;
     const heartbeats = [];
-    if (activity.loop_heartbeat) heartbeats.push({ label: "Loop heartbeat", reads: activity.loop_heartbeat.reads ?? [], value: (read) => read.count, moved: activity.loop_heartbeat.moved, written: true });
+    if (activity.loop_heartbeat) heartbeats.push({ label: "Loop heartbeat", reads: activity.loop_heartbeat.reads ?? [], value: (read) => read.count ?? "not the router's", moved: activity.loop_heartbeat.moved, written: true });
     for (const heartbeat of activity.telemetry_heartbeats ?? []) {
         heartbeats.push({ label: `erisc${heartbeat.erisc} ${heartbeat.side} telemetry`, reads: heartbeat.reads ?? [], value: (read) => read.value, moved: heartbeat.moved, written: heartbeat.written });
     }
