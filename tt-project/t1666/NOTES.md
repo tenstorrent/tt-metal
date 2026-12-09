@@ -70,17 +70,25 @@ Next, in this order:
 - Both lane runs (`box1666-c21u08`, `box1666-d30u08`) still wait on the lanes' locks at 18:41 EST. Committed head: 8000305f69a1 plus this note.
 - Exact next step for the wake: `tail -n 15 tt-project/state/runs/6431/box1666-<alias>.log | cut -c1-240` and `cat t1666/scratch/stage-yyz2-<alias>/RESULT`; a run that ended 75 (job.lock held) is started again the same way (`ttp detach box1666-<alias>-2 --lock yyz2-<alias> --idle-ok "waits on the lane's lock" -- bash tt-project/t1666/box1666.sh yyz2-<alias>`). When c21u08's log shows both undo scripts rc 0, `FACTOR left in cache (4 levels): 0` and an empty `LEFT of 1634/1656`: `ttp note` what was removed (tree-941295c29c7f, t1634c, tasks/t1634c-*.env, out/fl1634*, jobs/k1634*, tmp/stage1634c, t1656, in/test_t1634_spike.py, the one `_factored_ec86e9a3` cache folder with its size; the spec expected two factored folders, one was there) and `ttp machines change close 8583`. If the clean-up could not run: ledger entry for task 1656's files with undo `bash tt-project/t1666/scratch/undo/undo1656.sh yyz2-c21u08`, 7 d. Then read `tail -n 6 tt-project/state/runs/6431/dry1666b.log`, and write the hand-off (conclusion lines are in the section "State at 18:33 EST" and in this one).
 
-## State at 18:58 EST (run 6439, the wake after the lane runs)
+## State at 18:50 EST (run 6439, the wake after the lane runs; this section first carried clock times 7 min ahead, corrected at 18:55 EST)
 - Both lane runs of run 6431 ended rc 4 with NOTHING changed on either box: `another base: bin/job1634.sh` (c21u08) and
   `bin/job1648.sh` (d30u08). Cause: a bug of box1666.sh, not the boxes: ssh joins its words and the far shell splits
   them again, so the aside list ("a b") arrived as two words and its second name was read as a file to replace. Fixed
   (the list goes as one word with commas; commit 69b157f3c6d0). Left on the boxes by the first run: the temporary
   copies `bin/.job<n>.sh.t1666` and `in/.drive*.py.t1666` (hidden names, no job reads them; the second run renames them).
-- Second lane runs started detached at 18:57 EST: `box1666-c21u08-2`, `box1666-d30u08-2` (logs and rc in
+- Second lane runs started detached at 18:50 EST: `box1666-c21u08-2`, `box1666-d30u08-2` (logs and rc in
   state/runs/6439/; RESULT in t1666/scratch/stage-<alias>/). No open task's drivers name the bodies they touch
   (grep of the folders of tasks 1677, 1675, 1673, 1667, 1659, 1657, 1668: none).
 - Dry rerun b: 1622 and 1633 all ok (8 ok, 0 miss each). 1644, 1654, 1660 missed on the harness's plan again (their
   bodies want `-z<w>x<h>-` inside a token, and 1654 takes z768x1344 or z1344x768 only): plans fixed in dry1649.sh,
-  rerun `dry1666c` (1644 1654 1660) started 18:57 EST, rc file state/runs/6439/dry1666c.rc.
+  rerun `dry1666c` (1644 1654 1660) started 18:50 EST, rc file state/runs/6439/dry1666c.rc.
 - Next: as in the section above (read both box logs and RESULT files; c21u08 clean: `ttp note` what was removed and
   `ttp machines change close 8583`; then the hand-off).
+
+## State at 18:55 EST (run 6439, after its 1st compaction)
+- Dry rerun c: 1644 all ok (8 ok, 0 miss); 1654 and 1660 still run.
+- arm1526d.sh: its own dry script `t1666/dry1526d.sh` (the body is no job<n>.sh: no stop call, its stop is a signal to the
+  body or 25 s past T1467_DEADLINE; it runs unchanged against a throw-away folder /home/smarton/fasth3/data/t1666/dry-1526d,
+  with task 1649's stand-in driver). Started detached 18:53 EST as `dry1526d` (rc file state/runs/6439/dry1526d.rc).
+- Both second lane runs still wait on the lanes' locks (c21u08: a ttproject holder since 18:46 EST; d30u08: Quad task 15554's
+  job b6smoke3 since 18:47 EST).
