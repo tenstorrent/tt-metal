@@ -92,7 +92,7 @@ class CoreMultiHeadMoE(Module):
         self._experts: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor] | None = None
         self._gate_pieces: ttnn.Tensor | None = None
         self._expert_table: ttnn.Tensor | None = None
-        self.last_routing: ttnn.Tensor | None = None  # the last call's routing [hl, R, 2k] uint32 (tests)
+        self.last_routing: ttnn.Tensor | None = None  # the last call's routing [hl, R, 3k] uint16 (tests)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
@@ -210,7 +210,7 @@ class CoreMultiHeadMoE(Module):
         self.last_routing = routing
         x_packed = moe_ops.moe_pack_rows(x_heads)
         ttnn.deallocate(x_heads)
-        routing_all = all_gather(ccl, ttnn.reshape(routing, [1, hl, r, 2 * k]), dim=2, mesh_axis=sa,
+        routing_all = all_gather(ccl, ttnn.reshape(routing, [1, hl, r, routing.shape[-1]]), dim=2, mesh_axis=sa,
                                  use_hyperparams=True)  # fmt: skip
         counts, offsets, x_row_index, combine_row_index, x_all = moe_ops.moe_routing_index_all_gather(
             routing_all, self._expert_table, hl * self.num_experts, x_packed, 2, sa,
