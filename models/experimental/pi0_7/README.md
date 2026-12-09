@@ -26,6 +26,8 @@ export TT_METAL_HOME=$PWD PYTHONPATH=$PWD ARCH_NAME=blackhole HF_MODEL=/path/to/
 
 `HF_MODEL` is a Gemma3-4B checkpoint (the official repo is gated; `unsloth/gemma-3-4b-it` is a mirror with matching files).
 On a Galaxy, run `tt-smi -glx_reset` after any killed or hung run before starting the next one.
+The branch changes one tt-metal op on the host side (`send_direct_async` packs 4 bf8 tiles per fabric packet), so
+build it (`./build_metal.sh`) rather than reusing an older build.
 
 | To get | Command | Prints |
 |---|---|---|
@@ -62,7 +64,7 @@ PCC is against `reference/torch_pi07.py` with the same weights (real Gemma3-4B, 
 
 | | 1 chip | 1×8 mesh | 16-chip socket pipeline |
 |---|---|---|---|
-| Full forward | 180.3 ms | 66.8 ms | 59.3 ms |
+| Full forward | 180.3 ms | 66.8 ms | 59.1 ms |
 | Actions PCC vs reference | 0.99952 | 0.99954 | 0.99921 (new noise 0.99932) |
 
 On a mesh the language-model prefix is **sequence parallel**: every chip holds the full Gemma3-4B weights and 160 of
@@ -85,12 +87,12 @@ tensor parallel; details in `post_mortem.md`).
 
 | Stage | Time | How it runs |
 |---|---|---|
-| Row 0: vision + prefix + K/V send | 34.8 ms | as above on the 1×8 row; per-layer bf8 K/V socket sends over 2 fabric links |
-| Row 1: 5 denoise steps | ≈24.5 ms (end to end minus row 0) | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 4.9 ms/step); qkv and up\|gate weights in L1, K/V in bf8 |
-| End to end | 59.3 ms | |
-| Throughput mode (`Pi07Pipeline16.stream`) | 35.9 ms per inference (27.9/s) | row 0 runs inference N+1 while row 1 denoises N; printed by the 16-chip test |
+| Row 0: vision + prefix + K/V send | 34.5 ms | as above on the 1×8 row; per-layer bf8 K/V socket sends over 2 fabric links (4 tiles per packet) |
+| Row 1: 5 denoise steps | ≈24.6 ms (end to end minus row 0) | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 4.9 ms/step); qkv and up\|gate weights in L1, K/V in bf8 |
+| End to end | 59.1 ms | |
+| Throughput mode (`Pi07Pipeline16.stream`) | 35.6 ms per inference (28.1/s) | row 0 runs inference N+1 while row 1 denoises N; printed by the 16-chip test |
 
 **Reading it:** the denoise step is a 34-layer chain whatever the chip count, and its ops are kernel-bound at 64 rows, so
 moving the expert to its own row gives ~8.8 ms over the 1×8 mesh today. The 16-chip layout pays off for throughput:
-`stream()` starts the next inference on row 0 while row 1 denoises (35.9 ms per inference). Row 0 (34.8 ms) is the slower row; see
+`stream()` starts the next inference on row 0 while row 1 denoises (35.6 ms per inference). Row 0 (34.5 ms) is the slower row; see
 `post_mortem.md` for the per-op profiles.

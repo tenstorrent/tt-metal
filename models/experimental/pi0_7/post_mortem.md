@@ -938,4 +938,20 @@ SigLIP per layer at 1,024 tokens (tracy, one camera): FC1 + tanh GELU 121.5 µs,
 O 21.5 µs, 2 layer norms 33 µs, head split 17.5 µs / merge 7.2 µs (the model's head-split knobs on); ≈ 12.4 ms per
 camera. The SDPA chunk sizes and HiFi2 were swept before (post_mortem 2026-12-08).
 
+Follow-up: **bank-grouped socket packets** (tt-metal change, `send_direct_async`). The sender sent one fabric packet
+per tile page (1,088 B in bf8, each with a blocking header flush), although a packet holds 4,352 B: consecutive pages of
+an interleaved tensor land in different DRAM banks, so they could not share a packet. Pages p, p + 8, p + 16, p + 24 do
+sit back to back in one bank, so a new reader (`sender_direct_reader.cpp`) fills each CB entry in that order and the
+writer sends the entry as one packet (4 bf8 / 2 bf16 tiles). The host only turns it on for interleaved tensors whose
+per-core page ranges are whole groups; anything else takes the old path. Bit-exact on bf8 / bf16 DRAM, a shape that
+falls back, and L1 interleaved, with 1 and 2 connections (prefix chip (0,0) -> denoise chip (1,0)).
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip | 59.3 ms (row 0 34.8) | **59.1 ms** (row 0 34.5) | 0.99921 (new noise 0.99932) |
+| throughput mode | 35.9 ms | **35.6 ms** (28.1/s) | |
+
+The K/V sends are now link-bound (~18 GB/s over the 2 links between the rows): early per-stage sends with grouped packets
+still stall row 0 by ~0.56 ms per stage (row 0 39.0 ms, end to end 59.4 ms, throughput mode 46.4 ms), so they stay off.
+
 Remaining audit gaps: bf8 prefix matmul outputs, fp32 accumulation off on expert norms, RoPE tables in L1.

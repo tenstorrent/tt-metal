@@ -22,7 +22,10 @@ constexpr uint32_t num_pages_per_packet = get_compile_time_arg_val(6);
 constexpr uint32_t num_whole_packets_per_page = get_compile_time_arg_val(7);
 constexpr uint32_t partial_packet_size = get_compile_time_arg_val(8);
 constexpr uint32_t whole_packet_size = get_compile_time_arg_val(9);
-constexpr uint32_t output_args_cta_idx = 10;
+// bank_stride > 0: each CB entry holds pages first, first + bank_stride, ... (see sender_direct_reader.cpp), back to
+// back in one bank of the receiver's interleaved tensor, so the entry goes out as one fabric packet
+constexpr uint32_t bank_stride = get_compile_time_arg_val(10);
+constexpr uint32_t output_args_cta_idx = 11;
 constexpr uint32_t output_args_crta_idx = 0;
 
 // direct_dest_info layout (must match recv_direct_async/device/kernels/receiver_direct.cpp).
@@ -125,6 +128,18 @@ void kernel_main() {
         for (uint32_t i = 0; i < num_whole_packets; ++i) {
             cb_wait_front(data_cb_id, 1);
             uint32_t l1_read_addr = get_read_ptr(data_cb_id);
+            if constexpr (bank_stride > 0) {
+                uint32_t first =
+                    page_start_offset + (i / bank_stride) * (bank_stride * num_pages_per_packet) + (i % bank_stride);
+                fabric_write_page(
+                    fabric_connection,
+                    data_packet_header_addr,
+                    l1_read_addr,
+                    output_addr_gen.get_noc_addr(first),
+                    num_pages_per_packet * output_page_size);
+                cb_pop_front(data_cb_id, 1);
+                continue;
+            }
             for (uint32_t j = 0; j < num_pages_per_packet; ++j) {
                 uint64_t out_noc_addr = output_addr_gen.get_noc_addr(page_index);
                 fabric_write_page(

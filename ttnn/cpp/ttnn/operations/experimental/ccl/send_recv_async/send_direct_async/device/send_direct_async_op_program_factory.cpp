@@ -164,6 +164,20 @@ SendDirectAsyncMeshWorkloadFactory::create_at(
 
     CreateCircularBuffer(program, sender_core_range_set, cb_handshake_config);
 
+    // Bank-grouped pages for interleaved tensors: pages p, p + num_banks, ... sit back to back in one bank, so a CB
+    // entry of such pages goes out as one fabric packet instead of one packet per page. Only when every core's range
+    // is whole groups of num_pages_per_packet * num_banks pages and pages need no padding.
+    uint32_t bank_stride = 0;
+    if (!input_tensor.is_sharded() && num_pages_per_packet > 1 && socket_aligned_page_size == input_page_size &&
+        num_cores > 0) {
+        const auto* buf = input_tensor.buffer();
+        uint32_t nb = buf->allocator()->get_num_banks(buf->buffer_type());
+        uint32_t chunk = nb * num_pages_per_packet;
+        if (remainder_pages == 0 && pages_per_core % chunk == 0) {
+            bank_stride = nb;
+        }
+    }
+
     const auto input_accessor_args = tt::tt_metal::TensorAccessorArgs(*input_tensor.buffer());
     auto compile_time_args = input_accessor_args.get_compile_time_args();
     std::vector<uint32_t> reader_compile_args = {
@@ -174,14 +188,15 @@ SendDirectAsyncMeshWorkloadFactory::create_at(
         num_whole_packets_per_page,  // num_whole_packets_per_page
         partial_packet_size,         // partial_packet_size
         fabric_max_payload_size,     // fabric_max_payload_size
+        bank_stride,                 // bank_stride (0: sequential pages)
     };
     reader_compile_args.insert(reader_compile_args.end(), compile_time_args.begin(), compile_time_args.end());
 
-    // Reuse the stock sender_reader: it streams input pages into the data CB regardless of how the
-    // writer drains them.
+    // send_async's sender_reader plus the bank-grouped page order
     auto reader_kernel_id = tt::tt_metal::CreateKernel(
         program,
-        "ttnn/cpp/ttnn/operations/experimental/ccl/send_recv_async/send_async/device/kernels/sender_reader.cpp",
+        "ttnn/cpp/ttnn/operations/experimental/ccl/send_recv_async/send_direct_async/device/kernels/"
+        "sender_direct_reader.cpp",
         sender_core_range_set,
         tt::tt_metal::ReaderDataMovementConfig(reader_compile_args));
 
@@ -197,6 +212,7 @@ SendDirectAsyncMeshWorkloadFactory::create_at(
         num_whole_packets_per_page,  // num_whole_packets_per_page
         partial_packet_size,         // partial_packet_size
         fabric_max_payload_size,     // whole_packet_size (fabric_max_payload_size)
+        bank_stride,                 // bank_stride (0: sequential pages)
     };
     writer_compile_args.insert(writer_compile_args.end(), compile_time_args.begin(), compile_time_args.end());
 
