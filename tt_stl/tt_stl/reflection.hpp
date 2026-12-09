@@ -2005,7 +2005,7 @@ struct from_json_t<T> {
                 // A missing optional attribute keeps its default, so JSON written before the field existed still
                 // loads. Any other missing key raises instead of reading through the const operator[].
                 if constexpr (ttsl::is_specialization_v<attribute_t, std::optional>) {
-                    if (!json_object.contains(key)) {
+                    if (json_object.is_object() && !json_object.contains(key)) {
                         return;
                     }
                 }

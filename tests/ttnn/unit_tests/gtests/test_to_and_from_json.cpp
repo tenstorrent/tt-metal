@@ -105,3 +105,9 @@ TEST(TEST_JSON_CONVERSION, TEST_UNARY_WITH_PARAM) {
     ASSERT_EQ(deserialized.op_type, op.op_type);
     ASSERT_EQ(deserialized.params, op.params);
 }
+
+TEST(TEST_JSON_CONVERSION, MATMUL_CONFIG_REJECTS_NON_OBJECT_VARIANT_VALUE) {
+    using ttnn::operations::matmul::MatmulProgramConfig;
+    const nlohmann::json malformed = {{"index", 0}, {"value", 5}};
+    EXPECT_THROW((void)ttsl::json::from_json<MatmulProgramConfig>(malformed), nlohmann::json::type_error);
+}
