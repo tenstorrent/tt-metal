@@ -36,11 +36,11 @@ struct RouterWalk {
 template <typename T>
 void count_region(const RegionValues<T>& values, CaptureCoverage& coverage) {
     if (std::holds_alternative<RegionReads<T>>(values)) {
-        ++coverage.num_decoded;
+        ++coverage.regions.decoded;
     } else if (std::holds_alternative<InactiveRegion>(values)) {
-        ++coverage.num_inactive;
+        ++coverage.regions.inactive;
     } else {
-        ++coverage.num_unread;
+        ++coverage.regions.unread;
     }
 }
 

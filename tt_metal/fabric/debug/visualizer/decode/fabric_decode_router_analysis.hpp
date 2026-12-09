@@ -20,35 +20,38 @@
 
 namespace tt::tt_fabric::decode {
 
-// What capture read of a router: its full read's status, and how many of its regions decode has values for. This is
-// coverage, which sets the exit status; a failed round read is a finding, not coverage.
+// How many of a router's regions decode has values for, has none for because the region is inactive, and couldn't
+// read.
+struct RegionCounts {
+    size_t decoded = 0;
+    size_t inactive = 0;
+    size_t unread = 0;
+};
+
+// What capture read of a router, its analysis.capture: its full read's status, and how many of its regions decode has
+// values for. This is coverage, which sets the exit status; a failed round read is a finding, not coverage.
 struct CaptureCoverage {
     RouterReadStatus status = RouterReadStatus::NOT_READ;
     // Why the router is NOT_READ or PARTIAL. Null when it's COMPLETE.
     std::optional<Unread> reason;
-    size_t num_decoded = 0;
-    size_t num_inactive = 0;
-    size_t num_unread = 0;
+    RegionCounts regions;
 };
 
-// The router's analysis.capture.
-json make_capture_json(const CaptureCoverage& coverage);
-
-// One VC's directions, one bit per eth_chan_directions, as Routing2DCodec's action bits are.
+// One VC's directions, each list in eth_chan_directions order: what the router is connected to and forwards to, and
+// the two differences, which legitimately happen (decision 20).
 struct VcDirections {
     uint32_t vc = 0;
     // The siblings the router has a downstream connection to (intra_chip_downstream_edges).
-    uint8_t connected = 0;
+    std::vector<eth_chan_directions> connected;
     // The directions the router forwards packets to (live_downstreams).
-    uint8_t live = 0;
+    std::vector<eth_chan_directions> live;
+    std::vector<eth_chan_directions> connected_not_live;
+    std::vector<eth_chan_directions> live_not_connected;
 };
 
-// Each VC with a downstream array, in VC order. Null in 1D, where the router has one downstream and no live mask.
+// The router's analysis.directions: each VC with a downstream array, in VC order. Null in 1D, where the router has one
+// downstream and no live mask.
 std::optional<std::vector<VcDirections>> find_router_directions(const manifest::Router& router);
-
-// The router's analysis.directions: each VC's connected and live directions, and the two differences, which
-// legitimately happen (decision 20). Null in 1D.
-json make_directions_json(const std::optional<std::vector<VcDirections>>& directions);
 
 // Whether the peer's handshake reached this core: its local_value is MAGIC_HANDSHAKE_VALUE, which the peer writes.
 bool is_handshake_complete(const erisc::datamover::handshake::handshake_info_t& info);

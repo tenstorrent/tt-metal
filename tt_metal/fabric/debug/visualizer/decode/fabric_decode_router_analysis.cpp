@@ -10,7 +10,6 @@
 #include <hostdevcommon/fabric_common.h>
 #include <tt_stl/assert.hpp>
 
-#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
@@ -34,32 +33,18 @@ eth_chan_directions find_edge_direction(eth_chan_directions facing, const manife
         static_cast<int>(facing));
 }
 
-// The names of the directions whose bits are set in `bits`, in eth_chan_directions order.
-json make_direction_names_json(uint8_t bits) {
-    json names = json::array();
+// The directions whose bits are set in `bits`, in eth_chan_directions order.
+std::vector<eth_chan_directions> list_directions(uint8_t bits) {
+    std::vector<eth_chan_directions> directions;
     for (uint32_t value = 0; value < eth_chan_directions::COUNT; ++value) {
         if ((bits & (1u << value)) != 0) {
-            names.push_back(visualizer::lower_enum_name(static_cast<eth_chan_directions>(value)));
+            directions.push_back(static_cast<eth_chan_directions>(value));
         }
     }
-    return names;
+    return directions;
 }
 
 }  // namespace
-
-json make_capture_json(const CaptureCoverage& coverage) {
-    json out;
-    out["status"] = visualizer::lower_enum_name(coverage.status);
-    if (coverage.reason.has_value()) {
-        out["reason"] = {
-            {"code", visualizer::lower_enum_name(coverage.reason->code)}, {"message", coverage.reason->message}};
-    } else {
-        out["reason"] = nullptr;
-    }
-    out["regions"] = {
-        {"decoded", coverage.num_decoded}, {"inactive", coverage.num_inactive}, {"unread", coverage.num_unread}};
-    return out;
-}
 
 std::optional<std::vector<VcDirections>> find_router_directions(const manifest::Router& router) {
     if (!router.live_downstreams.has_value()) {
@@ -68,36 +53,26 @@ std::optional<std::vector<VcDirections>> find_router_directions(const manifest::
     const eth_chan_directions facing = find_router_facing(router);
     std::vector<VcDirections> directions;
     for (uint32_t vc = 0; vc < manifest::k_num_vcs_with_downstream_array; ++vc) {
-        VcDirections vc_directions{.vc = vc};
+        // One bit per eth_chan_directions, as Routing2DCodec's action bits are.
+        uint8_t live = 0;
         for (const eth_chan_directions direction :
              router.live_downstreams->get(static_cast<manifest::DownstreamArrayVc>(vc))) {
-            vc_directions.live |= static_cast<uint8_t>(1u << direction);
+            live |= static_cast<uint8_t>(1u << direction);
         }
+        uint8_t connected = 0;
         if (vc < router.intra_chip_downstream_edges.size()) {
             for (const manifest::DownstreamEdge& edge : router.intra_chip_downstream_edges[vc]) {
-                vc_directions.connected |= static_cast<uint8_t>(1u << find_edge_direction(facing, edge));
+                connected |= static_cast<uint8_t>(1u << find_edge_direction(facing, edge));
             }
         }
-        directions.push_back(vc_directions);
+        directions.push_back(VcDirections{
+            .vc = vc,
+            .connected = list_directions(connected),
+            .live = list_directions(live),
+            .connected_not_live = list_directions(static_cast<uint8_t>(connected & ~live)),
+            .live_not_connected = list_directions(static_cast<uint8_t>(live & ~connected))});
     }
     return directions;
-}
-
-json make_directions_json(const std::optional<std::vector<VcDirections>>& directions) {
-    if (!directions.has_value()) {
-        return json(nullptr);
-    }
-    json out = json::array();
-    for (const VcDirections& vc : *directions) {
-        json vc_json;
-        vc_json["vc"] = vc.vc;
-        vc_json["connected"] = make_direction_names_json(vc.connected);
-        vc_json["live"] = make_direction_names_json(vc.live);
-        vc_json["connected_not_live"] = make_direction_names_json(static_cast<uint8_t>(vc.connected & ~vc.live));
-        vc_json["live_not_connected"] = make_direction_names_json(static_cast<uint8_t>(vc.live & ~vc.connected));
-        out.push_back(std::move(vc_json));
-    }
-    return out;
 }
 
 bool is_handshake_complete(const erisc::datamover::handshake::handshake_info_t& info) {
