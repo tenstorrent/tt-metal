@@ -95,3 +95,34 @@ After the chains
   /home/smarton/fasth3/private/sol-vs-flash/TABLE.txt in place (say what changed), obligation o639 receipt.
 - Rows at load over 16 (all of yyz2-c21u08) are picture rows only; their seconds are marked "at load <n>".
 - Not mine, left alone: a folder `/home/smarton/fasth3/data/builds/a29b7b89691c ` with a trailing space (made 02:19 EST).
+
+## State at 03:45 EST 12-09 (run 6132)
+
+Two chains run detached, each waits at its lane's lock and takes it itself; no device job of task 1612 has run yet.
+
+- yyz2-c21u08 (loaded box: picture rows and the decode pair): chain1612 of run 6090, pid 680707, `HF1612=0`,
+  log `tt-project/state/runs/6090/chain1612.log`, rc file `chain1612.rc` beside it. Stage passed 03:30 EST. Its first
+  job 1612f1-083034 waits at the lock (4-5 FastH3 jobs ahead). State folder `/home/smarton/fasth3/data/t1612`
+  (chain/<tag>.log, out/t1612-flash/). Plan: PLAN_FLASH of chain1612.sh (Flash text s/d/r arms, start picture at 75776
+  seeds 42-44, low-res arms on seed 44).
+- yyz2-d30u08 (quiet lane, load 8: the seconds rows): chain1612d of run 6132, pid 2038361, log
+  `tt-project/state/runs/6132/chain1612d.log`, rc file `chain1612d.rc` beside it. Started as
+  `env BOX1612=yyz2-d30u08 T1612=/mnt/raid/smarton/fasth3-d30u08 D1612=/home/smarton/fasth3/data/t1612-d30
+  PLANF1612=<Flash seconds plan: s, d, r arms on text seeds 42 and 44, warm-ups 43 and 45> FRAMESF1612=0 HF1612=1
+  tt-project/t1612/chain1612.sh`. Stage passed 03:38 EST: tree-a29b7b89691c sent; the build task 1588 put there
+  (build-a29b7b89691c, DONE-build-a29b7b89691c) is kept, its _ttnn.so has blx04's sha256; IMPORT_OK. First job
+  1612f1-083830 waits at the lock behind Quad task 15399 (2 ahead). State folder `/home/smarton/fasth3/data/t1612-d30`
+  (chain/<tag>.log, out/t1612-flash/ and out/t1612-hf/, frames only for t1612-hf). After the Flash label it posts the
+  decode `ROWS` note itself, then sends PLAN_HF with t1612-hfbuild.env (the first jobs write the 8-step leaf and stop
+  on time, rc 7, sent again; at most 12 jobs).
+- Scripts commit 4fe19bc30350: job1612.sh picks the lane folder by host name; stage1612.sh and chain1612.sh take the
+  lane from BOX1612/T1612/D1612 (default yyz2-c21u08); a build already on the box with its marker is kept (sha check).
+- Ledger: nothing new; the lane folders are entries of the lane set-up (yyz2-d30u08 entry 8450).
+
+Next step (a wake once a chain log says FLASH_ROWS_READY or a chain ended):
+1. Read `chain1612d.log` and each job log before trusting a row (a failed job: its first error line and last 20 lines).
+2. Seconds rows from `/home/smarton/fasth3/data/t1612-d30/out/<label>/results.jsonl` (drop warm-ups; load1 with each
+   row; retake over 16), `fasth3_ab.py table ... --reconcile`; post them as `ROWS` notes.
+3. Pictures: `tt-project/t1612/measure1612.py` (if written, see below) or measure1605.py's steps on the new frames;
+   VBench through fasth3-score; pairs with the difference video under each colour video.
+4. TABLE.txt in place, say what changed; o639 receipt; the chat message.
