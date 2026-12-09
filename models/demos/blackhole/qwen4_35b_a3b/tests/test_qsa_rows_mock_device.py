@@ -46,22 +46,22 @@ def up(dev, x, dtype, layout):
     return ttnn.from_torch(x, dtype=dtype, layout=layout, device=dev, memory_config=DRAM)
 
 
-def layer(dev, *, paged, ksplit, sub):
-    block_rows = CTX // 4 + 32
+def layer(dev, *, paged, ksplit, sub, ctx=CTX):
+    block_rows = ctx // 4 + 32
     kv_cols = 2 * HD + (32 if ksplit else 0)
     q = object.__new__(QsaPrefill)
     q.s = SimpleNamespace(
-        ctx=CTX, ratio=4, topk=512, block_rows=block_rows, idx_heads=IH, idx_dim=IDM, q_heads=QH, head_dim=HD,
+        ctx=ctx, ratio=4, topk=512, block_rows=block_rows, idx_heads=IH, idx_dim=IDM, q_heads=QH, head_dim=HD,
         rope=64, hidden=2048, proj_width=0, rm=SimpleNamespace(paged=paged),
     )  # fmt: skip
     if paged:
-        pool = PairPool(reserved_pages(USERS) + USERS * (CTX // PAGE) + 9, USERS, CTX // PAGE, reserved_pages(USERS))
+        pool = PairPool(reserved_pages(USERS) + USERS * (ctx // PAGE) + 9, USERS, ctx // PAGE, reserved_pages(USERS))
         np.random.default_rng(1).shuffle(pool.free)
         for lane in range(USERS):
-            pool.reserve(lane, CTX)
-        q.rm, rows = PagedRows(pool, CTX), pool.n_pages * PAGE
+            pool.reserve(lane, ctx)
+        q.rm, rows = PagedRows(pool, ctx), pool.n_pages * PAGE
     else:
-        q.rm, rows = None, USERS * CTX
+        q.rm, rows = None, USERS * ctx
     kv = up(dev, torch.randn(1, 1, rows, kv_cols).bfloat16(), ttnn.bfloat16, RM)
     idx = up(dev, torch.randn(USERS, 1, block_rows, IDM).bfloat16(), ttnn.bfloat16, TL)
     ckc = lambda **kw: ttnn.init_device_compute_kernel_config(dev.arch(), packer_l1_acc=False, **kw)  # noqa: E731
@@ -80,7 +80,7 @@ def layer(dev, *, paged, ksplit, sub):
         sub,
         kv_cols,
     )
-    q.cos = q.sin = torch.zeros(CTX + 256, 64)
+    q.cos = q.sin = torch.zeros(ctx + 256, 64)
     q._store = PrepStore()
     q._prep, q._expm = q._store.prep, q._store.expm
     q._store.claim(q._sig(), q.cos, q.sin)
@@ -93,6 +93,31 @@ def layer(dev, *, paged, ksplit, sub):
 @pytest.mark.parametrize("p0,t,sub", [(0, 2400, 512), (1024, 1344, 256), (2304, 200, 224 // 32 * 32), (0, 2400, 1024)])
 def test_rows_attention_launches_every_stock_op_with_valid_arguments(mesh, paged, ksplit, p0, t, sub):
     q = layer(mesh, paged=paged, ksplit=ksplit, sub=sub)
+    tp = q._pad_rows(t)
+    steps = dict(q.steps(None, 1, p0, t))
+    q.t.update(
+        q8r=up(mesh, torch.randn(1, QH, tp, HD).bfloat16(), ttnn.bfloat16, TL),
+        iqr=up(mesh, torch.randn(1, IH, tp, IDM).bfloat16(), ttnn.bfloat16, TL),
+        kr=up(mesh, torch.zeros(1, 1, tp, HD).bfloat16(), ttnn.bfloat16, TL),
+        v=up(mesh, torch.zeros(1, 1, tp, HD).bfloat16(), ttnn.bfloat16, TL),
+    )
+    steps["rows_attention"]()
+    att = q.t.pop("att")
+    assert tuple(att.shape) == (1, QH, tp, HD) and att.layout == TL and att.dtype == ttnn.bfloat16
+    ttnn.deallocate(att)
+    q.free_prepared()
+
+
+# W3 (b-p4/p4_window_v3.sh): the same stock ops at the tier widths (slot = tier + 128), on the last chunk of the longest prompt and on an early chunk of user 1's shifted plan.
+@pytest.mark.parametrize("paged", [False, True], ids=["static", "paged"])
+@pytest.mark.parametrize("ksplit", [False, True], ids=["plain", "ksplit"])
+@pytest.mark.parametrize(
+    "tier,p0,t",
+    [(32768, 28672, 4095), (65536, 61440, 4095), (131072, 126976, 4095), (131072, 1024, 3072), (131072, 8192, 4096)],
+)
+def test_rows_attention_launches_every_stock_op_at_the_tier_widths(mesh, paged, ksplit, tier, p0, t):
+    ctx = tier + 128
+    q = layer(mesh, paged=paged, ksplit=ksplit, sub=1024, ctx=ctx)
     tp = q._pad_rows(t)
     steps = dict(q.steps(None, 1, p0, t))
     q.t.update(
