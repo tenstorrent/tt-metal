@@ -932,6 +932,17 @@ IL_DT = 8.0           # time step of the read's fluid (cycles), for reads up to 
 IL_T_REF = 100000.0   # IL_DT x ceil(read bound / IL_T_REF) (numerics only: il_q27's read keeps 8; the 62080-column
 #                       head's ~1.1 M-cycle read steps 96, its plan 190 s -> ~15 s on the device)
 IL_GX, IL_GY = 17, 12
+# IBW (DESIGN.md 2.32): a program's cores start their kernels over IL_SKEW cycles after the go (the dispatch's launch
+# spread, fixed by the core's physical column: 725-742 cycles over 32 or 64 readers on two Galaxy chips and three QB2
+# dies, every run [M] IBW 267265, NTP 267045). The readers of a door therefore start, and keep, distinct phases: a door
+# serves one request at a time and each reader restarts on its own landing, so a door works through every reader's
+# turnover (round trip + the block's first issue) while the others' requests wait. The read's fluid shares a door
+# column between groups in proportion, which, with every group starting at t 0, ends every group's block at one instant
+# and idles every door for the turnover each block (tra_m32 ibw 8: 8 x ~570 cycles). Each row group is split into
+# IL_NPH phase classes starting at IL_SKEW p / (IL_NPH - 1) with 1 / IL_NPH of its requests (a power of two: exact
+# scaling); the in0 sender's core is the middle class; block 0's in0 waits for the last receiver's launch.
+IL_SKEW = 740.0
+IL_NPH = 4
 
 
 def il_enabled():
@@ -1031,7 +1042,18 @@ def _il_groups(geo, Nt, pcn, w_tb, Kt, ibw):
                         a1[j] += 1
                     j += 1
     sg = gi[(rd[snd][1], 1 if rd[snd][0] > 9 else 0)] if snd >= 0 else G - 1
-    return tuple(keys), tuple(nrd), tuple(nreq), arr, sg
+    # IBW: IL_NPH launch-phase classes per row group (consecutive: a stream's groups stay adjacent)
+    P_ = IL_NPH
+    sc = 1.0 / P_
+    keys2, nrd2, nreq2, arr2, ph2 = [], [], [], [], []
+    for g in range(G):
+        for p in range(P_):
+            keys2.append(keys[g])
+            nrd2.append(nrd[g])
+            nreq2.append(nreq[g])
+            arr2.append([([v * sc for v in a0], [v * sc for v in a1]) for a0, a1 in arr[g]])
+            ph2.append(IL_SKEW * p / (P_ - 1))
+    return tuple(keys2), tuple(nrd2), tuple(nreq2), arr2, sg * P_ + P_ // 2, tuple(ph2)
 
 
 def il_coupled(geo, Nt, pcn, w_tb, Kt, ibw, R, gate_fn):
@@ -1039,13 +1061,13 @@ def il_coupled(geo, Nt, pcn, w_tb, Kt, ibw, R, gate_fn):
     C = IL_DOOR_RD x 4 + IL_BUF x hops below the first merge, filled by the merge rule), landings. gate_fn(g, k, land)
     -> the earliest start of group g's block k (None: not known yet). -> land[g][k] (cycles), the group keys."""
     import collections
-    keys, nrd, nreq, arr, sg = _il_groups(geo, Nt, pcn, w_tb, Kt, ibw)
+    keys, nrd, nreq, arr, sg, ph = _il_groups(geo, Nt, pcn, w_tb, Kt, ibw)
     G = len(keys)
     nb = Kt // ibw
     Rs = 4.0 * R
     dt = IL_DT * max(1, math.ceil(Kt * Nt * w_tb / 8.0 / R / IL_T_REF))
     blk = [0] * G
-    start = [0.0] * G
+    start = list(ph)  # IBW: each phase class starts at its launch
     ptr = [0] * G
     started = [True] * G
     done = [False] * G
@@ -1204,8 +1226,11 @@ def _simulate_il(Mt, Kt, Nt, w_tb, cfg, f, nb, nslot0, nslot1, t_blk, reload, rd
     slow_mc = C["MC_RESP_SLOW"]
     R = il_rate(cfg["geo"], Nt, cfg["pcn"], w_tb, Kt, f)
     NEG = -float("inf")
-    S = dict(A={}, Aown={}, risc0=0.0, stream0=0.0, rd_end0={}, crw=[], Aprev=0.0, Cs={}, C=None, nxt=None)
-    keys, nrd, nreq, arr, sg = _il_groups(cfg["geo"], Nt, cfg["pcn"], w_tb, Kt, cfg["ibw"])
+    keys, nrd, nreq, arr, sg, ph = _il_groups(cfg["geo"], Nt, cfg["pcn"], w_tb, Kt, cfg["ibw"])
+    # IBW: the sender's core starts at its launch phase; block 0's credits come as the receivers launch: the last one
+    # leaves IL_SKEW after the first (one receiver's credit after it: cred less the other n - 2 serialized atomics)
+    S = dict(A={}, Aown={}, risc0=ph[sg], stream0=ph[sg], rd_end0={}, crw=[], Aprev=0.0, Cs={}, C=None, nxt=None)
+    cred1_c = cred_c - _noc.ATOM_TGT * max(0, n - 2)
     G = len(keys)
     C_ = [[None] * nb for _ in range(G)]
     S["C"] = C_
@@ -1235,6 +1260,8 @@ def _simulate_il(Mt, Kt, Nt, w_tb, cfg, f, nb, nslot0, nslot1, t_blk, reload, rd
         else:
             slot_free = own_free = NEG
         ready = max(S["Aprev"], slot_free) + cred_c
+        if k == 0:
+            ready = max(ready, IL_SKEW + cred1_c)
         t = max(S["risc0"], own_free)
         S["crw"].append((ready - a_cred_c, ready))
         if k not in S["rd_end0"]:

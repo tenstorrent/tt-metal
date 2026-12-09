@@ -1052,6 +1052,10 @@ namespace {
 
 constexpr double IL_DOOR_GBPS = 60.2, IL_RT = 437.0, IL_ISS0 = 108.0, IL_ISS = 40.5, IL_DT = 8.0, IL_T_REF = 100000.0;
 constexpr int IL_DOOR_RD = 8, IL_BUF = 16, IL_GX = 17, IL_GY = 12;
+// IBW (DESIGN.md 2.32, _mode1d.IL_SKEW / IL_NPH): the launch spread of a program's cores, every row group split into
+// IL_NPH launch-phase classes starting at IL_SKEW p / (IL_NPH - 1) with 1 / IL_NPH of its requests
+constexpr double IL_SKEW = 740.0;
+constexpr int64_t IL_NPH = 4;
 
 bool il_enabled() { return debug::get_or("1D_ILQ", "") != "0"; }
 
@@ -1136,6 +1140,7 @@ struct IlGroups {
     std::vector<int64_t> nrd, nreq;
     std::vector<std::vector<std::array<std::vector<double>, 2>>> arr;  // [g][k][column][j]
     int64_t sg = 0;
+    std::vector<double> ph;  // IBW: each (phase) group's launch
 };
 
 IlGroups il_groups(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, int64_t ibw) {
@@ -1181,7 +1186,28 @@ IlGroups il_groups(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_
         }
     }
     G.sg = R.snd >= 0 ? gi(R.rd[R.snd]) : int64_t(ng) - 1;
-    return G;
+    // IBW: IL_NPH launch-phase classes per row group (consecutive: a stream's groups stay adjacent)
+    IlGroups H;
+    const double sc = 1.0 / double(IL_NPH);
+    for (size_t g = 0; g < ng; ++g) {
+        for (int64_t p = 0; p < IL_NPH; ++p) {
+            H.keys.push_back(G.keys[g]);
+            H.nrd.push_back(G.nrd[g]);
+            H.nreq.push_back(G.nreq[g]);
+            auto a = G.arr[g];
+            for (auto& blk : a) {
+                for (auto& col : blk) {
+                    for (double& v : col) {
+                        v = v * sc;
+                    }
+                }
+            }
+            H.arr.push_back(std::move(a));
+            H.ph.push_back(IL_SKEW * double(p) / double(IL_NPH - 1));
+        }
+    }
+    H.sg = G.sg * IL_NPH + IL_NPH / 2;
+    return H;
 }
 
 double il_sum(const std::vector<double>& v) {
@@ -1201,7 +1227,7 @@ std::vector<std::vector<std::optional<double>>> il_coupled(const IlGroups& G, in
     // _mode1d: IL_DT x ceil(read bound / IL_T_REF) (numerics only)
     const double dt = IL_DT * double(std::max<int64_t>(1, int64_t(std::ceil(double(Kt * Nt * w_tb) / 8.0 / R / IL_T_REF))));
     std::vector<int64_t> blk(ng, 0), ptr(ng, 0);
-    std::vector<double> start(ng, 0.0), left(ng, 0.0), wait(ng, 0.0);
+    std::vector<double> start(G.ph), left(ng, 0.0), wait(ng, 0.0);  // IBW: each phase class starts at its launch
     std::vector<bool> started(ng, true), done(ng, false);
     std::vector<std::array<double, 2>> pend(ng, {0.0, 0.0});
     for (int64_t g = 0; g < ng; ++g) {
@@ -1417,7 +1443,10 @@ IlOut simulate_il(int64_t Kt, int64_t Nt, int64_t w_tb, const Cfg& cfg, double f
     std::vector<double> A, Aown;
     std::map<int64_t, double> Cs, rd_end0;
     std::vector<std::pair<double, double>> crw;
-    double risc0 = 0.0, stream0 = 0.0, Aprev = 0.0;
+    // IBW: the sender's core starts at its launch phase; block 0's credits come as the receivers launch: the last one
+    // leaves IL_SKEW after the first (one receiver's credit after it: cred less the other n - 2 serialized atomics)
+    double risc0 = G.ph[G.sg], stream0 = G.ph[G.sg], Aprev = 0.0;
+    const double cred1_c = cred_c - noc::ATOM_TGT * double(std::max<int64_t>(0, n - 2));
     std::vector<int64_t> nxt(ng, 0);
     auto in0_read = [&](double t) {
         const double done = std::max(t + L0_c, stream0) + rd0_c + w_in0_c;
@@ -1448,7 +1477,10 @@ IlOut simulate_il(int64_t Kt, int64_t Nt, int64_t w_tb, const Cfg& cfg, double f
                 own_free = slot_free;
             }
         }
-        const double ready = std::max(Aprev, slot_free) + cred_c;
+        double ready = std::max(Aprev, slot_free) + cred_c;
+        if (k == 0) {
+            ready = std::max(ready, IL_SKEW + cred1_c);
+        }
         double t = std::max(risc0, own_free);
         crw.emplace_back(ready - a_cred_c, ready);
         if (!rd_end0.contains(k)) {
