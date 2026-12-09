@@ -32,7 +32,6 @@ inline void llk_math_dest_srca_mm_page_wait(const std::uint32_t page_operand, co
 }
 
 template <std::uint32_t in0_rows>
-inline void llk_math_dest_srca_mm(
-    const std::uint32_t src_index, const std::uint32_t dst_index, const std::uint32_t src_rows) {
-    _llk_math_dest_srca_mm_<MATH_FIDELITY, in0_rows>(src_index, dst_index, src_rows);
+inline void llk_math_dest_srca_mm(const std::uint32_t src_index, const std::uint32_t dst_index) {
+    _llk_math_dest_srca_mm_<MATH_FIDELITY, in0_rows>(src_index, dst_index);
 }

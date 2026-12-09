@@ -130,23 +130,21 @@ ALWI void dest_srca_mm_unpack(const std::uint32_t in0_cb, const std::uint32_t in
     UNPACK((llk_unpack_dest_srca_mm(in0_cb, in0_tile_index)));
 }
 
-// MATH half of dest_srca_mm. src_rows: DEST rows past tile src_idst where in1 starts.
+// MATH half of dest_srca_mm.
 template <std::uint32_t in0_rows = 32>
-ALWI void dest_srca_mm_math(
-    const std::uint32_t src_idst, const std::uint32_t dst_idst, const std::uint32_t src_rows = 0) {
-    MATH((llk_math_dest_srca_mm<in0_rows>(src_idst, dst_idst, src_rows)));
+ALWI void dest_srca_mm_math(const std::uint32_t src_idst, const std::uint32_t dst_idst) {
+    MATH((llk_math_dest_srca_mm<in0_rows>(src_idst, dst_idst)));
 }
 
-// D[dst_idst] += in0 tile in0_tile_index of in0_cb * DEST tile src_idst (from src_rows rows past it).
+// D[dst_idst] += in0 tile in0_tile_index of in0_cb * DEST tile src_idst.
 template <std::uint32_t in0_rows = 32>
 ALWI void dest_srca_mm(
     const std::uint32_t in0_cb,
     const std::uint32_t in0_tile_index,
     const std::uint32_t src_idst,
-    const std::uint32_t dst_idst,
-    const std::uint32_t src_rows = 0) {
+    const std::uint32_t dst_idst) {
     dest_srca_mm_unpack(in0_cb, in0_tile_index);
-    dest_srca_mm_math<in0_rows>(src_idst, dst_idst, src_rows);
+    dest_srca_mm_math<in0_rows>(src_idst, dst_idst);
 }
 
 }  // namespace ckernel
