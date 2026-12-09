@@ -1,0 +1,7 @@
+ID=flash-t1608-fp32a
+TASK=t1608
+CONFIG=flash-t1608-flashofp32refp
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1608
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1608/run1608.sh 632e733c626087492d717b6d6af0542bfe0d98a1 flashofp32refp 550 none -

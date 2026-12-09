@@ -34,3 +34,32 @@
   `FASTH3_BLX04_REASON="the per-block dump driver, its tree and the base arm's dumps (about 100 GB) are staged only on blx04" ttp detach chain1608 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1608/chain1608.sh fp32a flashofp32refp none`
   then: read `T1608` lines in `/home/smarton/fasth3/data/t1608/dev/flashofp32refp/run.last.log`, run the compare (command
   above), `python3 tt-project/t1608/table1608.py tt-project/t1577/blocks-rows.json tt-project/t1608/blocks-rows.json <arm meta.json>`.
+
+## 02:25 EST: chain launched, waiting on the blx04 broker
+- `chain1608` (detached 02:20 EST, pid 1425201; rc `tt-project/state/runs/6072/chain1608.rc`, chain log
+  `tt-project/t1608/fp32a.log`, state `fp32a.state`, spec `spec-fp32a.txt`). Its first submit at 02:21 EST was refused:
+  another FastH3 job waits on blx04 (broker job 389 of task 1603, behind job 388); one FastH3 job at a time there. The
+  chain tries again every 120 s, up to 40 times. No job id yet.
+- `post1608` (detached 02:23 EST, pid 1643249; rc `tt-project/state/runs/6072/post1608.rc`): `post1608.sh` waits for the
+  chain's rc, then writes `fp32a-lines.txt` (the job's T1608 lines: which chunk pair ran, refusals with their first error
+  line), `same-input.txt` (noise, hidden-in, entry of the arm against the base arm's), `blocks-table.md`,
+  `blocks-rows.json`, `cmp1608.log` (cmp1577.py against the CPU f32 dump) and `fp32-vs-base.md` (table1608.py: arm
+  beside base, PASS LINE verdict). Its own log: `tt-project/t1608/post1608.log`.
+- On wake: `cut -c1-400 tt-project/t1608/post1608.log`, `cat tt-project/t1608/fp32-vs-base.md`,
+  `cut -c1-500 tt-project/t1608/fp32a-lines.txt`, `tail -3 tt-project/t1608/fp32a.log`, job id in `fp32a.state`
+  (seconds and wait: `tt-device-mcp status -j <id>`; host load: post1608.log's first line).
+  - chain rc 12 (every submit refused): launch the chain again (same command, section above) and post1608 again.
+  - chain rc 6 (the job failed): quote the last 20 lines and the first error line of
+    `/home/smarton/fasth3/data/t1608/dev/flashofp32refp/run.last.log`; if every chunk pair was refused, that is the stop
+    case: report the op's first error line, cells fp32-camera-3seeds and fp32-seconds unrunnable.
+  - dump complete: `ttp note "FIRST: ..."` with the velocity error and blocks 20, 30, 38 beside today's, tp-commit the
+    tables, `ttp obligation progress o639`.
+    - PASS: second job, the three-seed camera check of `tt-project/t1577/PASSLINE.md` (t1577's `chain1577c.sh`,
+      `run1577c.sh`, `drive_clips1577.py`, `arm1577c.sh` as the pattern; fp32 arm against arm O, seeds 42, 43, 45, same
+      noise), sway rows, seconds per clip with the stage split and host load.
+    - FAIL: only the second-lever read (task 1517's job log, 'configs set' line: fused SwiGLU approx mode, and whether
+      the kernel honours it); no job; cells fp32-camera-3seeds and fp32-seconds unrunnable.
+- Said openly in the hand-off: the one job tries the model's own chunk pair (256, 512) first and, when the op throws at
+  it, (128, 512) and (128, 256) in the same job (the spec's stop case names a non-fit; a smaller chunk pair is the same
+  arm, not a further arm). On the op's fp32 path the running output across K chunks, the ring merge and the matmul
+  inputs stay bf16 and the matmuls run HiFi2 (arm O: HiFi4): a fail does not rule out every precision lever there.
