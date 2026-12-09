@@ -319,11 +319,19 @@ void kernel_main() {
         if constexpr (stage == 1) {
             cby.wait_front(PN1 * MT);
             // test output: all 56 tiles of y go to the qr tensor (pages 0..55 of a 56-page tensor, std layout faces
-            // 0/1)
+            // 0/1; row tile m of a column is rows 8m..8m+7 of both faces)
             for (uint32_t r = 0; r < PN1; ++r) {
-                noc.async_write(cby, qr_acc, 256, {.offset_bytes = r * 512}, {.page_id = gt0 + r, .offset_bytes = 0});
-                noc.async_write(
-                    cby, qr_acc, 256, {.offset_bytes = r * 512 + 256}, {.page_id = gt0 + r, .offset_bytes = 512});
+                for (uint32_t m = 0; m < MT; ++m) {
+                    const uint32_t yo = af::out_idx(af::GRP1, MT, r, m) * 512;
+                    noc.async_write(
+                        cby, qr_acc, 256, {.offset_bytes = yo}, {.page_id = gt0 + r, .offset_bytes = m * 256});
+                    noc.async_write(
+                        cby,
+                        qr_acc,
+                        256,
+                        {.offset_bytes = yo + 256},
+                        {.page_id = gt0 + r, .offset_bytes = 512 + m * 256});
+                }
             }
             noc.async_write_barrier();
             cby.pop_front(PN1 * MT);

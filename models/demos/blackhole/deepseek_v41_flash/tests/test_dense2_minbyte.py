@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """dense2 (opt2), full 4x8 mesh: the min-byte attention front (DSV41_AF_MINBYTE, tt/af_minbyte.py) against the deployed attn_front.
 
-Per T (D2M_T): q_lora / kv / q bits (rows < T, int16 view, all 32 chips), the stage-A y tiles (rows 0..7) against the deployed program's
+Per T (D2M_T): q_lora / kv / q bits (rows < T, int16 view, all 32 chips), the stage-A y tiles (rows 0..8 MT - 1) against the deployed program's
 y (stage 1), run-to-run repeatability (D2M_RERUN calls), then the traced wall per call of both, alternated D2M_ALT times. Settings as
 deployed (ring 320, fp32 1, x split 1, DENSE_RECT 1, x in DRAM). D2M lines + FD_OUT/d2_minbyte.json.
 """
@@ -97,7 +97,7 @@ def test_d2_minbyte(mesh_device):
             gm = [_chips(t) for t in mo]
             for k, a, b in zip(("q_lora", "kv", "q"), gp, gm):
                 r[k] = _cmp(a, b, T)
-            # stage A against the deployed program's y (stage 1: rows 0..7 of all 56 tiles, std tiles)
+            # stage A against the deployed program's y (stage 1: rows 0..8 MT - 1 of all 56 tiles, std tiles)
             yq = ttnn.allocate_tensor_on_device(
                 ttnn.Shape([1, 1, 32, QL + HD]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
             )
@@ -109,22 +109,23 @@ def test_d2_minbyte(mesh_device):
             bad = badc = 0
             for i, (a, s) in enumerate(zip(yp, st)):
                 c = i % cols
-                a = a.reshape(32, QL + HD)[:8]
+                a = a.reshape(32, QL + HD)
                 s = s.reshape(-1, 256)
                 d = 0
                 for t in range(7):
                     g = 7 * c + t
-                    d += (
-                        (
-                            _tiny_rows(s[t * MT]).view(torch.int16)
-                            != a[:, g * 32 : (g + 1) * 32].contiguous().view(torch.int16)
+                    for m in range(MT):
+                        d += (
+                            (
+                                _tiny_rows(s[t * MT + m]).view(torch.int16)
+                                != a[8 * m : 8 * m + 8, g * 32 : (g + 1) * 32].contiguous().view(torch.int16)
+                            )
+                            .sum()
+                            .item()
                         )
-                        .sum()
-                        .item()
-                    )
                 bad += d
                 badc += int(d > 0)
-            r["stageA_y_rows0_7"] = dict(identical=bad == 0, diff_elems=bad, diff_chips=badc)
+            r["stageA_y"] = dict(identical=bad == 0, diff_elems=bad, diff_chips=badc)
             ttnn.deallocate(yq)
             # run to run
             rr = []
