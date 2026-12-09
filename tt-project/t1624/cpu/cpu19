@@ -1,0 +1,5 @@
+#!/bin/bash
+# cpu19 <command...>: the CPU host's stand-in for blx04's fasth3-cpu (as task 1603's): nice 19, at most 4 threads,
+# on the CPUs of CPU19_LIST (job1624.sh gives each seed's process 4 of 44-55).
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4
+exec nice -n 19 taskset -c "${CPU19_LIST:-44-47}" "$@"
