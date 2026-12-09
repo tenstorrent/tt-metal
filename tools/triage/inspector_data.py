@@ -122,6 +122,7 @@ class InspectorRpcController(InspectorData):
                 if e.description.startswith(InspectorRpcController.REMOTE_EXCEPTION_TEXT_START):
                     message = e.description[len(InspectorRpcController.REMOTE_EXCEPTION_TEXT_START) :]
                     raise InspectorRpcRemoteException(message)
+                raise InspectorException(e.description)
 
         return method
 

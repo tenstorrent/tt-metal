@@ -529,6 +529,17 @@ class TestConfig:
         ships. "1" only, like TT_METAL_DISABLE_SFPLOADMACRO."""
         return os.environ.get("TT_METAL_ENABLE_GATHERING") == "1"
 
+    def path_roots(self) -> dict:
+        """The build and checkout roots, as given and resolved, by the placeholder that stands for them."""
+        # Both spellings even when equal, so a symlinked root gives the same options as a real one.
+        return {
+            tag: (str(root), str(root.resolve()))
+            for tag, root in (
+                ("<artefacts>", self.ARTEFACTS_DIR),
+                ("<llk>", self.LLK_ROOT),
+            )
+        }
+
     @staticmethod
     def setup_paths(sources_path: Path):
         TestConfig.ARTEFACTS_DIR = TestConfig.resolve_artefacts_path()
@@ -1408,6 +1419,12 @@ class TestConfig:
             return f'#include "{source}"\n'
         return f"#include  <{source}>\n"
 
+    # Instance fields a subclass keys through _variant_hash_inputs instead of their repr.
+    VARIANT_HASH_SKIP: ClassVar[tuple] = ()
+
+    def _variant_hash_inputs(self) -> List[str]:
+        return []
+
     def generate_variant_hash(self):
         NON_COMPILATION_ARGUMENTS = [
             "run_configs",
@@ -1445,7 +1462,8 @@ class TestConfig:
             )
             for field_name, value in self.__dict__.items()
             if field_name not in NON_COMPILATION_ARGUMENTS
-        ]
+            and field_name not in self.VARIANT_HASH_SKIP
+        ] + self._variant_hash_inputs()
 
         # Header and source search dirs decide which copy of a given relative
         # include a driver compiles against, so they are compilation inputs.
@@ -1592,10 +1610,11 @@ class TestConfig:
 
         if self.profiler_build == ProfilerBuild.Yes:
             OPTIONS_COMPILE += "-DLLK_PROFILER "
-            # Marker ids hash __FILE__; strip the checkout location so they do not depend on it.
-            llk_roots = {TestConfig.LLK_ROOT, TestConfig.LLK_ROOT.resolve()}
-            for root in sorted(llk_roots):
-                OPTIONS_COMPILE += f"{shlex.quote(f'-fmacro-prefix-map={root}/=')} "
+            # Marker ids hash __FILE__; strip the checkout and build locations so they do not depend on them.
+            # The build root last: it can sit inside the checkout and the last matching map wins.
+            for tag in ("<llk>", "<artefacts>"):
+                for root in self.path_roots()[tag]:
+                    OPTIONS_COMPILE += f"{shlex.quote(f'-fmacro-prefix-map={root}/=')} "
 
         if os.environ.get("TT_METAL_DISABLE_SFPLOADMACRO") == "1":
             OPTIONS_COMPILE += "-DDISABLE_SFPLOADMACRO "

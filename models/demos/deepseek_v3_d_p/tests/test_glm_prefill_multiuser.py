@@ -37,7 +37,7 @@ but the pipeline test also run on a LoudBox.
   packed forwards handed rank to rank, must match one rank, eager and traced.
 
 Mesh and chunk: each mesh runs the chunk that gives the production per-chip shape, 640 rows per SP chip
-(2x4 -> 1,280-token chunks, 8x4 -> 5,120, a 4x4 stage -> 2,560 with SP on stage_sp_axis; the pipeline test is
+(2x4 -> 1,280-token chunks, 8x4 -> 5,120, a 4x4 stage -> 2,560, SP on mesh axis 0 everywhere; the pipeline test is
 8x4 only). On 2x4 every chip sees what a galaxy chip sees in attention
 (640 rows, 16 heads, 160 sparse_sdpa tokens) but holds 32 experts instead of 8.
 
@@ -58,7 +58,7 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_positions
 from models.demos.common.prefill.prefill_chunk import INVALID_SLOT, PrefillChunk, validate_chunks
-from models.demos.common.prefill.runners.runner_utils import stage_sp_axis
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
@@ -165,16 +165,15 @@ MESH_PARAMS = [
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
         id="torus-xy-8x4",
     ),
-    # One 4x4 stage (a galaxy tray half, GLM-5.3's serving stage) at its 2,560-token chunk: SP=4 on the axis
-    # runner_utils.stage_sp_axis gives (PREFILL_SP_AXIS when set; unset, the axis-1 ring, while the serving manifests
-    # default to axis 0), TP=4 on the other. Needs the galaxy narrowed to one tray half (TT_VISIBLE_DEVICES and the
-    # 4x4 descriptor); unnarrowed, requires_mesh_topology skips it.
+    # One 4x4 stage (a galaxy tray half, GLM-5.3's serving stage) at its 2,560-token chunk: SP=4 on axis 0, TP=4 on
+    # the axis-1 ring. Needs the galaxy narrowed to one tray half (TT_VISIBLE_DEVICES and the 4x4 descriptor);
+    # unnarrowed, requires_mesh_topology skips it.
     pytest.param(
         (4, 4),
         torus_x_device_params(fabric_payload_size=GLM_FABRIC_PAYLOAD, l1_small_size=TEST_L1_SMALL_SIZE),
         2,
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id=f"torus-x-4x4-sp{stage_sp_axis((4, 4))}",
+        id="torus-x-4x4",
     ),
 ]
 
@@ -186,12 +185,6 @@ def _release_moe_blocks(request):
     yield
     if mesh is not None:
         release_blocks(mesh)
-
-
-def _sp_axis(mesh_device):
-    """The mesh's SP axis: runner_utils.stage_sp_axis on a 4x4 stage (the SP-axis knob over its default), else 0."""
-    shape = tuple(mesh_device.shape)
-    return stage_sp_axis(shape) if shape == (4, 4) else 0
 
 
 def _traced_mesh_params(l1_small_extra: int = 0) -> list:
@@ -231,7 +224,7 @@ def _traced_mesh_params(l1_small_extra: int = 0) -> list:
             ),
             2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id=f"torus-x-4x4-sp{stage_sp_axis((4, 4))}",
+            id="torus-x-4x4",
         )
     )
     return params
@@ -250,7 +243,7 @@ TRACED_MTP_MESH_PARAMS = _traced_mesh_params(MTP_L1_SMALL_EXTRA)
 
 def _build(mesh_device, config, device_params, num_links, chunk, num_slots, forward_chunks=1, indexer_types=None):
     """Random-weight chunked transformer plus KVPE and indexer-K caches with ``num_slots`` user slots."""
-    sp_axis = _sp_axis(mesh_device)
+    sp_axis = SP_AXIS
     tp_axis = 1 - sp_axis
     mesh_shape = list(mesh_device.shape)
     seq_cache = N_CHUNKS * chunk
@@ -320,7 +313,7 @@ def _token_ids(config, num_users, length):
 def _forward_input(mesh_device, chunks, ids_by_slot, chunk, pad_ids=None):
     """A forward's tokens in the packed per-chip layout (pack_forward_tokens), SP-sharded on device. A
     partial chunk's tail and an empty chunk are padded with token 0, or with ``pad_ids`` (one id per pad row)."""
-    sp_axis = _sp_axis(mesh_device)
+    sp_axis = SP_AXIS
     sp = mesh_device.shape[sp_axis]
     chunk_tokens = []
     pads = iter(pad_ids.tolist()) if pad_ids is not None else None
@@ -387,7 +380,7 @@ def _chunk_real_rows(hidden, k, num_chunks, chunk_obj, sp, chunk_local):
 def _read_user_slots(cache, mesh_device, layers_per_user, num_slots):
     """Per-slot cache rows [layers_per_user, seq_cache, D], in device (shard-major) order. Both sides of
     every comparison are read the same way, so there is nothing to un-rotate."""
-    rows, _ = gather_cache_natural(cache, mesh_device, tp_shard_kv=True, sp_axis=_sp_axis(mesh_device))
+    rows, _ = gather_cache_natural(cache, mesh_device, tp_shard_kv=True, sp_axis=SP_AXIS)
     assert rows.shape[0] == num_slots * layers_per_user, (rows.shape, num_slots, layers_per_user)
     return [rows[s * layers_per_user : (s + 1) * layers_per_user] for s in range(num_slots)]
 
@@ -395,7 +388,7 @@ def _read_user_slots(cache, mesh_device, layers_per_user, num_slots):
 def _read_real_rows(cache, mesh_device, layers_per_user, chunk, lengths):
     """Per slot, per layer, the cache rows of positions [0, lengths[slot]) in natural order: what a later chunk reads.
     An eager forward without zero_pad leaves its pad rows' KV past actual_end, which nothing reads."""
-    rows, stripes = gather_cache_natural(cache, mesh_device, tp_shard_kv=True, sp_axis=_sp_axis(mesh_device))
+    rows, stripes = gather_cache_natural(cache, mesh_device, tp_shard_kv=True, sp_axis=SP_AXIS)
     positions = blockcyclic_positions(stripes, chunk, rows.shape[1])
     return [
         [unrotate_cache_layer(rows[s * layers_per_user + l], positions, n) for l in range(layers_per_user)]
@@ -431,7 +424,7 @@ def _compare_slots(label, kv_slots, idx_slots, pairs, threshold):
 def test_glm_multiuser_interleaved_matches_sequential(variant, config_only, mesh_device, device_params, num_links):
     """Round-robin over users (slots N..2N-1) must reproduce each user run alone (slots 0..N-1)."""
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
-    chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * mesh_device.shape[_sp_axis(mesh_device)]
+    chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * mesh_device.shape[SP_AXIS]
     num_slots = 2 * NUM_USERS
     mesh_device.enable_program_cache()
     config, transformer, kvpe_cache, index_kv_cache = _build(
@@ -505,7 +498,7 @@ def test_glm_packed_forward_matches_one_chunk_forwards(variant, config_only, mes
     the MoE sized for FORWARD_CHUNKS chunks, padding), which the first comparison cannot see.
     """
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
-    sp = mesh_device.shape[_sp_axis(mesh_device)]
+    sp = mesh_device.shape[SP_AXIS]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
     chunk_local = chunk // sp
     lengths, forwards = _packed_schedule(chunk)
@@ -657,7 +650,7 @@ def _capture_packed_counts(monkeypatch):
         assert block.splits == 1, "the routing check reads one head call per MoE call"
         head = block.last_head
         epc = self.dims.num_experts // n_chips
-        # (device i holds the block's chip chips[i]: the identity with SP on axis 0, transposed on a 4x4 sp1 stage)
+        # (device i holds the block's chip chips[i]: the identity with SP on axis 0)
         chips = to_mesh_order(list(range(n_chips)), self.mesh.shape, self.options.sp_axis)
         total = 0
         for i, d in enumerate(ttnn.get_device_tensors(head.counts)):
@@ -712,7 +705,7 @@ def test_glm_packed_pad_rows_skip_the_moe(variant, config_only, mesh_device, dev
     dropped real row changes the total. Then the same forwards run in fresh slots with random tokens in the pad rows:
     the dense layers' KV and indexer-K must be bit-exact and the rest within PAD_TOKENS_PCC."""
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
-    sp = mesh_device.shape[_sp_axis(mesh_device)]
+    sp = mesh_device.shape[SP_AXIS]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
     chunk_local = chunk // sp
     first, second = 896, chunk - 704  # A's two turns; the second starts at 896, mid-slab
@@ -843,7 +836,7 @@ def test_glm_packed_presend_matches_inline_dispatch(variant, config_only, mesh_d
     dispatch, per step): with pre-sends (slots 0..3) every shared step sends only its rest, and the KV caches and
     outputs must match the same forwards sending every row in line (pre-sends off, slots 4..7)."""
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
-    sp = mesh_device.shape[_sp_axis(mesh_device)]
+    sp = mesh_device.shape[SP_AXIS]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
     chunk_local = chunk // sp
     lengths, forwards = _packed_schedule(chunk)
@@ -976,7 +969,7 @@ def _build_mtp(mesh_device, config, device_params, num_links, chunk, num_slots, 
     from models.demos.deepseek_v3_d_p.tt.mtp_prefill.tt_mtp import TtMTPPredictor
     from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import enable_mtp_indexer_slot
 
-    sp_axis = _sp_axis(mesh_device)
+    sp_axis = SP_AXIS
     tp_axis = 1 - sp_axis
     mesh_shape = list(mesh_device.shape)
     seq_cache = N_CHUNKS * chunk
@@ -1085,7 +1078,7 @@ def _mtp_forward(transformer, kvpe_cache, index_kv_cache, mesh_device, chunks, i
     _mtp_chunk_inputs. Returns the chunks' provided levels."""
     from models.demos.deepseek_v3_d_p.tt.mtp_prefill.device_windows import MTPUnionEmbedding
 
-    sp_axis = _sp_axis(mesh_device)
+    sp_axis = SP_AXIS
     sp = mesh_device.shape[sp_axis]
 
     def upload(rows):  # [sp, n] int64 -> [sp, 1, n] uint32, one row per SP chip
@@ -1141,7 +1134,7 @@ def test_glm_packed_mtp_matches_one_chunk_forwards(
     own forward (slots 4..7), with prompt-ending chunks mid-forward, real and all-pad lookahead, and empty tails.
     Bars as test_glm_packed_forward_matches_one_chunk_forwards (the MoE sees different rows per call, #63555)."""
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
-    sp = mesh_device.shape[_sp_axis(mesh_device)]
+    sp = mesh_device.shape[SP_AXIS]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
     lengths, forwards = _packed_schedule(chunk)
     num_users = len(lengths)
@@ -1261,7 +1254,7 @@ def test_glm_packed_traced_matches_eager(variant, config_only, mesh_device, devi
     forward of the same chunks on the same model (the next num_users slots). ``packed``: _packed_schedule on the test's
     layer kinds; ``every_real_count``: _traced_schedule, two shared layers before a checked one."""
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
-    sp = mesh_device.shape[_sp_axis(mesh_device)]
+    sp = mesh_device.shape[SP_AXIS]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
     if schedule == "packed":
         (lengths, forwards), indexer_types = _packed_schedule(chunk), None
@@ -1271,7 +1264,7 @@ def test_glm_packed_traced_matches_eager(variant, config_only, mesh_device, devi
     seq_cache = N_CHUNKS * chunk
     config = _test_config(config_only, indexer_types)
     config.max_seq_len = seq_cache
-    sp_axis = _sp_axis(mesh_device)
+    sp_axis = SP_AXIS
     rt_config = TtPrefillRuntimeConfig(
         num_layers=NUM_LAYERS,
         max_seq_len=seq_cache,
@@ -1441,7 +1434,7 @@ def test_glm_packed_mtp_traced_matches_eager(variant, config_only, mesh_device, 
     from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import enable_mtp_indexer_slot
 
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
-    sp_axis = _sp_axis(mesh_device)
+    sp_axis = SP_AXIS
     sp = mesh_device.shape[sp_axis]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
     lengths, forwards = _mtp_traced_schedule(chunk)
@@ -1655,7 +1648,7 @@ def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device,
     TRACED_PCC -- only the traced models on the mesh, as in production, where each rank is its own process: an eager
     MoE model sharing the mesh's TT_CCL state and sub-device managers cannot coexist with two captures."""
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
-    sp = mesh_device.shape[_sp_axis(mesh_device)]
+    sp = mesh_device.shape[SP_AXIS]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
     lengths, forwards = _packed_schedule(chunk)
     num_users = len(lengths)
