@@ -12,7 +12,8 @@
 // E4_OEAST (EP4Cfg.oeast): O row d at page (d >> 2) 8 + 4 + (d & 3) (ws_lane5.oeast_row). E4_OSIDE (EP4Cfg.oside): at
 // (d >> 2) 8 + 4 side + (d & 3), side the bit of the pair's local expert (run record word 16 + j) in RT 5-9; E4_OSIDE 2
 // at (d / 3) 8 + 4 side + 1 + d % 3.
-// RT: 0 runs addr, 1 O addr, 2 a, 3 nt, 4 stamps (5 reads wait cycles, 6 CB space wait cycles).
+// RT: 0 runs addr, 1 O addr, 2 a, 3 nt, 4 stamps (5 reads wait cycles, 6 CB space wait cycles, 61 run table in, 60
+//     last O row landed).
 #include "api/dataflow/dataflow_api.h"
 
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
@@ -57,6 +58,7 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tab_flag) = 1;
+    const uint32_t t_tab = wall();
 
     volatile tt_l1_ptr uint32_t* tb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tab);
     uint32_t t_bar = 0, t_res = 0;
@@ -116,4 +118,6 @@ void kernel_main() {
     }
     stamps[5] = t_bar;
     stamps[6] = t_res;
+    stamps[61] = t_tab;
+    stamps[60] = wall();
 }

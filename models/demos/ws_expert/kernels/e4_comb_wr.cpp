@@ -15,7 +15,8 @@
 // CT: 0 TX, 1 row bytes, 2 tab (L1), 3 tab flag, 4 NPORT, 5 NSL, 6 SLOTB, 7 port ring (L1), 8 port flags (L1, 16 B an
 //     adder), 9 port ends (L1, 16 B an adder), 10 credits (L1 here, 16 B a port), 11 S5, 12 scratch (L1, 16 B a port
 //     + 16), then TensorAccessorArgs(P), (fence).
-// RT: 0 me, 1 a, 2 nt, 3 CS, 4 P addr, 5 fence addr, 6 stamps (7 credit wait cycles, 8 row wait cycles), 7 + 2 h + l
+// RT: 0 me, 1 a, 2 nt, 3 CS, 4 P addr, 5 fence addr, 6 stamps (7 credit wait cycles, 8 row wait cycles, 56 me + 1,
+//     57 this core's NOC0 x | y << 8 (its NoC node id), 58 end, 59 go: the ports' go and the run table in), 7 + 2 h + l
 //     the port index for home h on link l (0xFF: none), 15 + p port p's NoC x | y << 8, 23 + 2 h + l the port the
 //     other way round the ring for home h on link l (0xFF: none; the tokens with bit 1 set go there).
 #include "api/dataflow/dataflow_api.h"
@@ -60,6 +61,7 @@ void kernel_main() {
     while (w(tab_flag) == 0) {
         invalidate_l1_cache();
     }
+    const uint32_t t_go = wall();
     uint32_t seq[8] = {};
     uint32_t t_cred = 0, t_row = 0;
     for (uint32_t i = 0; i < nt; ++i) {
@@ -108,4 +110,8 @@ void kernel_main() {
     noc_async_write_barrier();
     stamps[7] = t_cred;
     stamps[8] = t_row;
+    stamps[56] = me + 1;
+    stamps[57] = my_x[0] | (my_y[0] << 8);
+    stamps[59] = t_go;
+    stamps[58] = wall();
 }
