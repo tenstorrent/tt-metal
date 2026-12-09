@@ -26,7 +26,7 @@ say "lane $A (lock $LK, folder $F, job script $JS), head $H, arms: $ARMS"
 # staging: the head's Python tree (the build f1d42f712847 serves it) and one switch file an arm
 git -C $B0 diff --quiet $H -- ttnn tt_metal || { say "$H changes ttnn or tt_metal against the build: it needs its own build"; exit 3; }
 [ "$(cat $R/$TR/COMMIT 2> /dev/null)" = "$H" ] || { say "no tree copy $R/$TR"; exit 3; }
-env() {  # the switches of an arm, as run1573.sh sets them by label
+armenv() {  # the switches of an arm, as run1573.sh sets them by label
   echo "T1588_TREE=$TR"; echo T1588_BUILD=1
   case $1 in
   1a) echo MINIMAX_H3_AGMM_TABLE_FLOOR=0 ;;
@@ -38,14 +38,14 @@ env() {  # the switches of an arm, as run1573.sh sets them by label
 }
 base() { case $1 in 1a) echo flashoff-f1a ;; 1b) echo flashld-f1b ;; 1c) echo flashon-f1c ;; 1d) echo flashld-f1d ;; esac; }
 bucket() { case $1 in 1a) echo 111616 ;; 1b|1c) echo 111360 ;; 1d) echo 111872 ;; esac; }
-for a in $ARMS; do env $a > $D/lane/t1573-$a.env || { say "unknown arm $a"; exit 2; }; done
+for a in $ARMS; do armenv $a > $D/lane/t1573-$a.env || { say "unknown arm $a"; exit 2; }; done
 if [ "$("${SSH[@]}" $A "cat $F/$TR/COMMIT 2> /dev/null" < /dev/null)" != "$H" ]; then
   nice -n 19 rsync -a --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e "${SSH[*]}" $R/$TR $A:$F/ || { say "tree rsync failed"; exit 3; }
 fi
 rsync -a -e "${SSH[*]}" $D/lane/t1573-*.env $A:$F/tasks/ || { say "tasks rsync failed"; exit 3; }
 if [ ! -e $D/lane/ledger.$A ]; then
   ttp machines change add $A "task 1573: $TR, tasks/t1573-*.env, out/flash*-f1* and jobs/t1573-* under $F (the lane's own folder; clips of the arms of order o569)" \
-    --undo "ssh $A 'cd $F && rm -rf $TR tasks/t1573-*.env out/flashoff-f1a* out/flashon-f1c* out/flashld-f1* jobs/t1573-*'" --expires 2026-12-15 > $D/lane/ledger.$A.tmp 2>&1 \
+    --undo "ssh $A 'cd $F && rm -rf $TR tasks/t1573-*.env out/flashoff-f1a* out/flashon-f1c* out/flashld-f1* jobs/t1573-*'" --expires 6d > $D/lane/ledger.$A.tmp 2>&1 \
     && mv $D/lane/ledger.$A.tmp $D/lane/ledger.$A
   say "ledger: $(tail -n 1 $D/lane/ledger.$A $D/lane/ledger.$A.tmp 2> /dev/null | tail -n 1 | cut -c1-160)"
 fi
@@ -76,7 +76,9 @@ for a in $ARMS; do
   while [ "$k" -lt 3 ]; do
     k=$((k + 1)); lb=$(base $a); [ $k = 1 ] || lb=$lb-r$k
     tag=t1573-$a-$k-$(date +%H%M%S)
-    ld=$("${SSH[@]}" $A "cut -d' ' -f1 /proc/loadavg" < /dev/null)
+    w=0; while ld=$("${SSH[@]}" $A "cut -d' ' -f1 /proc/loadavg" < /dev/null); awk -v l="$ld" 'BEGIN { exit !(l > 16) }' && [ $w -lt 20 ]; do
+      [ $w = 0 ] && say "$a: lane load $ld over 16: waiting up to 20 min for it to fall"; w=$((w + 1)); sleep 60
+    done
     say "$a try $k: label $lb, tag $tag, lane load $ld"
     ttp lock $LK -- "${SSH[@]}" $A $JS flash $tag 570 $lb $PLAN t1573-$a.env < /dev/null > $D/lane/$tag.out 2>&1; rc=$?
     tail -n 6 $D/lane/$tag.out | cut -c1-240
@@ -84,6 +86,9 @@ for a in $ARMS; do
     0)
       fetch $lb; m=$(maxload $lb)
       if awk -v m="$m" 'BEGIN { exit !(m == m + 0 && m <= 16) }'; then echo "$a $lb $tag load $m ok" >> $ST; say "$a: done, label $lb, largest load of its clips $m"; ok=1; break; fi
+      if grep -q "^$a .* load .* retake$" $ST 2> /dev/null; then
+        echo "$a $lb $tag load $m loaded ok" >> $ST; say "$a: load $m over 16 a second time: kept, the row says so"; ok=1; break
+      fi
       echo "$a $lb $tag load $m retake" >> $ST; say "$a: load $m over 16 in its clips: taken again" ;;
     7) echo "$a $lb $tag stopped-on-time retake" >> $ST; say "$a: stopped on time (kernels compiled meanwhile): taken again under a new label" ;;
     75)
