@@ -39,8 +39,8 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "dtype": [ttnn.bfloat16],
-    "weight_dtype": [ttnn.bfloat16, ttnn.bfloat8_b],
+    "dtype": [ttnn.bfloat16, ttnn.bfloat8_b],
+    "weight_dtype": [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b],
     "layout": [ttnn.TILE_LAYOUT],
     "alignment": ["tile_aligned"],
     "cluster_axis": [0, 1],
@@ -168,6 +168,16 @@ def validate(
 # ---------------------------------------------------------------------------
 
 
+def default_compute_kernel_config():
+    """The config a call without compute_kernel_config runs: HiFi2, fp32 DEST (a floor), no approx, half sync."""
+    return ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        fp32_dest_acc_en=True,
+        math_approx_mode=False,
+        dst_full_sync_en=False,
+    )
+
+
 def matmul_reduce_scatter(
     input_tensor,
     weight,
@@ -196,9 +206,11 @@ def matmul_reduce_scatter(
     mesh = input_tensor.device()
     G = tuple(mesh.shape)[cluster_axis]
     schedule = _schedule(mesh, cluster_axis, topology)
-    fidelity = ttnn.MathFidelity.HiFi2
-    if compute_kernel_config is not None and getattr(compute_kernel_config, "math_fidelity", None) is not None:
-        fidelity = compute_kernel_config.math_fidelity
+    cfg = compute_kernel_config if compute_kernel_config is not None else default_compute_kernel_config()
+    # math_fidelity as given; fp32_dest_acc_en is a floor (fp32 DEST always: the cross-chip adds accumulate in the
+    # matmul's DEST, so False is accepted and runs fp32 anyway); math_approx_mode has no effect (no SFPU op);
+    # dst_full_sync_en is passed through (the subblock limit fits either DEST mode).
+    fidelity = getattr(cfg, "math_fidelity", None) or ttnn.MathFidelity.HiFi2
     a_shape, w_shape = tuple(input_tensor.shape), tuple(weight.shape)
     out_shape = list(a_shape[:-1]) + [w_shape[-1]]
     out_shape[scatter_dim] //= G
@@ -232,5 +244,7 @@ def matmul_reduce_scatter(
         num_links=links,
         fidelity=fidelity,
         payload_bytes=int(ttnn.get_tt_fabric_max_payload_size_bytes()),
+        math_approx_mode=bool(getattr(cfg, "math_approx_mode", False)),
+        dst_full_sync_en=bool(getattr(cfg, "dst_full_sync_en", False)),
     )
     return ttnn.generic_op([input_tensor, weight, *scratch, out], mesh_desc)

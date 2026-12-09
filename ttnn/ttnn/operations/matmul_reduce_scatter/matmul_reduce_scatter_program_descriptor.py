@@ -569,7 +569,19 @@ def links_per_hop(mesh, cluster_axis, schedule):
 
 
 def create_mesh_program_descriptor(
-    mesh, a, w, out, plan, *, cluster_axis, schedule, num_links, fidelity, payload_bytes
+    mesh,
+    a,
+    w,
+    out,
+    plan,
+    *,
+    cluster_axis,
+    schedule,
+    num_links,
+    fidelity,
+    payload_bytes,
+    math_approx_mode=False,
+    dst_full_sync_en=False,
 ):
     L = num_links
     G = plan.G
@@ -724,6 +736,8 @@ def create_mesh_program_descriptor(
                 a_dtype,
                 w_dtype,
                 _fidelity_name(fidelity),
+                bool(math_approx_mode),
+                bool(dst_full_sync_en),
                 pkt_tiles,
                 out.memory_config().buffer_type,
                 slots_addr,  # the per-call slot scratch: a different address is a different landing map
@@ -803,7 +817,8 @@ def create_mesh_program_descriptor(
         compute_cfg = ttnn.ComputeConfigDescriptor(
             math_fidelity=fidelity,
             fp32_dest_acc_en=True,  # a floor: the cross-chip adds run in the matmul's DEST
-            math_approx_mode=False,
+            math_approx_mode=bool(math_approx_mode),  # no SFPU op in the kernel: accepted, has no effect
+            dst_full_sync_en=bool(dst_full_sync_en),  # SB_LIMIT (4, fp32 half sync) fits either DEST mode
         )
         if plan.nkb > 1:
             # The fp32 K-block spill is reloaded with copy_tile. Through SrcA it is truncated to TF32 on every

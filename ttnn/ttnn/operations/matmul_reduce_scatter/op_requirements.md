@@ -49,7 +49,7 @@ scatter_dim −2 W-CALL case (e.g. MiMo o_proj 2048×2048×4096 Linear) and one 
 - **Golden baseline**: 485 / 1260 cells passing (supported_pass), 769 xfail_expected, 0 supported_fail /
   xpass_drift / xfail_wrong_mode (per verifier CLI, after the verifier's fixes)
 
-### [ ] Refinement 1 — Numerical configurability: bfloat8_b activations, bfloat4_b weights
+### [x] Refinement 1 — Numerical configurability: bfloat8_b activations, bfloat4_b weights
 
 **Goal**: add `ttnn.bfloat8_b` to `SUPPORTED["dtype"]` (the activation A) and `ttnn.bfloat4_b` to
 `SUPPORTED["weight_dtype"]`, natively: dtype-driven CB page formats for `cb_act_window` (bf8b 1088 B) and

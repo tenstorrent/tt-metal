@@ -64,6 +64,7 @@ def _run_and_check(
     topology=LINE,
     num_links=1,
     weight_dtype=ttnn.bfloat16,
+    dtype=ttnn.bfloat16,
     compute_kernel_config=None,
     seed=42,
 ):
@@ -71,9 +72,10 @@ def _run_and_check(
     # 1/sqrt(K) keeps each partial (and the group sum) at unit scale.
     w = _stacked_randn(mesh_device, w_shape, seed + 1, scale=w_shape[0] ** -0.5)
     w = quantize_like_device(w, weight_dtype)
+    a = quantize_like_device(a, dtype)  # bfloat8_b activations: score the op, not the input format
     expected = pytorch_matmul_reduce_scatter(a, w, cluster_axis, scatter_dim)
 
-    ta = create_ttnn_input_tensor(a, mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    ta = create_ttnn_input_tensor(a, mesh_device, dtype=dtype, layout=ttnn.TILE_LAYOUT)
     tw = create_ttnn_input_tensor(w, mesh_device, dtype=weight_dtype, layout=ttnn.TILE_LAYOUT)
     kwargs = {}
     if compute_kernel_config is not None:
@@ -264,3 +266,36 @@ def test_invalid_requests_raise_value_error(mesh_device, expect_error):
     ta_bad = create_ttnn_input_tensor(a_bad, mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
     with expect_error(ValueError, ""):
         matmul_reduce_scatter(ta_bad, tw, cluster_axis=axis, scatter_dim=-2)
+
+
+# Refinement 1: bfloat8_b activations x {bf16, bf8b, bf4b} weights, on a multi-K-block shape (fp32 spill path) and the
+# perf-focus shape, both scatter dims. Output stays bfloat16.
+@pytest.mark.parametrize(
+    "dtype,weight_dtype",
+    [
+        (ttnn.bfloat8_b, ttnn.bfloat16),
+        (ttnn.bfloat8_b, ttnn.bfloat8_b),
+        (ttnn.bfloat8_b, ttnn.bfloat4_b),
+        (ttnn.bfloat16, ttnn.bfloat4_b),
+    ],
+    ids=["a_bf8b-w_bf16", "a_bf8b-w_bf8b", "a_bf8b-w_bf4b", "a_bf16-w_bf4b"],
+)
+@pytest.mark.parametrize("scatter_dim", [-1, -2])
+@pytest.mark.parametrize(
+    "a_shape,w_shape",
+    [
+        pytest.param((1, 1, 512, 1024), (1024, 2048), id="non_square"),
+        pytest.param((1, 1, 640, 3072), (3072, 7168), id="kimi_k3_o_proj"),
+    ],
+)
+def test_block_float_dtypes(a_shape, w_shape, scatter_dim, dtype, weight_dtype, mesh_device):
+    _skip_if_infeasible(a_shape, w_shape, 1, scatter_dim, LINE)
+    _run_and_check(
+        mesh_device,
+        a_shape,
+        w_shape,
+        cluster_axis=1,
+        scatter_dim=scatter_dim,
+        dtype=dtype,
+        weight_dtype=weight_dtype,
+    )

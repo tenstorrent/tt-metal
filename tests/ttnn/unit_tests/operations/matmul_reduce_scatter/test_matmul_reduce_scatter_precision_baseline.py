@@ -76,17 +76,20 @@ def _metrics(got, exp):
     }
 
 
-@pytest.mark.parametrize("weight_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["w_bf16", "w_bf8b"])
+@pytest.mark.parametrize(
+    "weight_dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b], ids=["w_bf16", "w_bf8b", "w_bf4b"]
+)
+@pytest.mark.parametrize("a_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["a_bf16", "a_bf8b"])
 @pytest.mark.parametrize("a_shape,w_shape,kb", SHAPES)
-def test_precision_baseline(a_shape, w_shape, kb, weight_dtype, mesh_device):
+def test_precision_baseline(a_shape, w_shape, kb, a_dtype, weight_dtype, mesh_device):
     _pd._PLAN_OVERRIDES.clear()
     try:
-        _run(a_shape, w_shape, kb, weight_dtype, mesh_device)
+        _run(a_shape, w_shape, kb, a_dtype, weight_dtype, mesh_device)
     finally:
         _pd._PLAN_OVERRIDES.clear()
 
 
-def _run(a_shape, w_shape, kb, weight_dtype, mesh_device):
+def _run(a_shape, w_shape, kb, a_dtype, weight_dtype, mesh_device):
     cluster_axis, scatter_dim = 1, -1
     why = topology_feasible(LINE, cluster_axis) or scatter_feasible(a_shape, w_shape, cluster_axis, scatter_dim)
     if why is not None:
@@ -95,13 +98,13 @@ def _run(a_shape, w_shape, kb, weight_dtype, mesh_device):
         _pd._PLAN_OVERRIDES["kb"] = kb
     torch.manual_seed(1234)
     rows, cols = tuple(mesh_device.shape)
-    a = torch.randn((rows, cols, *a_shape)).to(torch.bfloat16)
+    a = quantize_like_device(torch.randn((rows, cols, *a_shape)).to(torch.bfloat16), a_dtype)
     w = quantize_like_device(
         (torch.randn((rows, cols, *w_shape)) * w_shape[0] ** -0.5).to(torch.bfloat16), weight_dtype
     )
     expected = pytorch_matmul_reduce_scatter(a, w, cluster_axis, scatter_dim).float()
 
-    ta = create_ttnn_input_tensor(a, mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    ta = create_ttnn_input_tensor(a, mesh_device, dtype=a_dtype, layout=ttnn.TILE_LAYOUT)
     tw = create_ttnn_input_tensor(w, mesh_device, dtype=weight_dtype, layout=ttnn.TILE_LAYOUT)
     out = matmul_reduce_scatter(ta, tw, cluster_axis=cluster_axis, scatter_dim=scatter_dim, topology=LINE, num_links=2)
 
@@ -114,7 +117,7 @@ def _run(a_shape, w_shape, kb, weight_dtype, mesh_device):
         scatter_dim=scatter_dim,
         schedule=_pd.LINE,
         fidelity=ttnn.MathFidelity.HiFi2,
-        a_dtype=ttnn.bfloat16,
+        a_dtype=a_dtype,
         w_dtype=weight_dtype,
     )
     worst = None
@@ -125,7 +128,7 @@ def _run(a_shape, w_shape, kb, weight_dtype, mesh_device):
         if worst is None or m["rel_rms"] > worst["rel_rms"]:
             worst = {**m, "device": (r, c)}
     logger.info(
-        f"PRECISION {a_shape}x{w_shape} w={weight_dtype} kb={plan.kb}/{plan.Kt} (K-blocks {plan.nkb}) worst dev "
+        f"PRECISION {a_shape}x{w_shape} a={a_dtype} w={weight_dtype} kb={plan.kb}/{plan.Kt} (K-blocks {plan.nkb}) worst dev "
         f"{worst['device']}: pcc={worst['pcc']:.6f} max_abs={worst['max_abs']:.4f} mean_abs={worst['mean_abs']:.5f} "
         f"rel_rms={worst['rel_rms']:.5f} ratio p5/med/p95={worst['ratio_p5']:.4f}/{worst['ratio_med']:.4f}/"
         f"{worst['ratio_p95']:.4f} mean={worst['ratio_mean']:.5f}"
