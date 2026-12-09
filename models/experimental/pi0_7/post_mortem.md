@@ -1072,3 +1072,35 @@ In the model: 1×8 65.8 -> 65.6 ms (actions 0.99949 -> 0.99952; bf8 h: 65.9 ms),
 mode 34.6 -> 34.9 ms. Not worth three kernel files and a custom weight layout: removed. What would make it pay: a
 faster h distribution (several senders on separate paths: one sender per rectangle hung in the 16-chip pipeline, see
 the up|gate entry) or LoFi math (dropped earlier for accuracy). The stock prefix MLP is within ~25% of its DRAM floor.
+
+### 2026-12-09: K/V all-gather `chunks_per_sync=4` (16-chip 56.9 -> 56.0 ms, throughput 34.6 -> 33.7 ms)
+
+Fresh device profile of 6 prefix layers on the 1×8 row (≈625 us per layer): matmuls 332 us, the two K/V all-gathers
+143 us (23%), attention 58-68, fused q/k norm + RoPE 21, norms / reshards / adds ~50. The gathers move only
+[1,4,160,256] bf8 per chip each, so I swept `ttnn.all_gather` alone on 1×8 (traced, 50 reps):
+
+| [1,4,160,256] bf8, 2 links, Linear | us |
+|---|---|
+| default workers | 118 |
+| 2 workers per link (shipped before) | 77 |
+| 2 workers + `chunks_per_sync` 3..80 | **62.6** (1-2: 77-92) |
+| 1 / 3 / 4 workers + `chunks_per_sync=4` | 81 / 73 / 87 |
+| `num_buffers_per_channel` 2 / 4 / 8 | no change |
+| merged K\|V [1,8,160,256] | 113 (vs 2 × 62.6) |
+| `all_broadcast` | 63 (but every chip's slice comes back as a separate tensor) |
+
+With chunks_per_sync=4 the gather costs ~22 us fixed plus ~0.25 us per bf8 tile (1 tile per chip 22.7 us, 40 tiles
+35 us, 160 tiles 62.6, 320 tiles 107-113); bf16 now costs more than bf8 (88 vs 63 us), so the marginal part is the
+link: the middle of the line carries 4 of the 8 slices each way, ~14 GB/s over the 2 links. Shipped as the default
+for the K/V gather (`PI07_KV_CHUNKS`, 0 = op default).
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip end to end | 56.9 ms | **56.0 ms** | 0.99918 (new noise 0.99930), unchanged |
+| 16-chip row 0 | 33.5 ms | **32.6 ms** | |
+| 16-chip throughput mode | 34.6 ms | **33.7 ms** (29.6/s) | |
+| 1×8 | 65.8 ms | **64.9 ms** | 0.99949, unchanged |
+
+What's left in the gather: merging K and V into one gather would save ~12 us per layer (0.4 ms) but needs head
+offsets in the fused q/k/RoPE kernel and the attention kernel. The bandwidth part can only be hidden, not cut, and
+the layer's chain (qkv -> K/V -> attention -> MLP -> next layer's qkv) leaves nothing independent to overlap with.

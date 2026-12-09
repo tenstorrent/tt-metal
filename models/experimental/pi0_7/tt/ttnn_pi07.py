@@ -53,12 +53,16 @@ def _matmul_cfg(fidelity=ttnn.MathFidelity.HiFi2, fp32_acc=False):
 
 def _ccl_kwargs(kind=None):
     """kind: "rs" / "ag" / "kv" picks the per-op worker count (PI07_RS_WORKERS / PI07_AG_WORKERS / PI07_KV_WORKERS);
-    L1 output via PI07_CCL_L1. The sequence-parallel K/V gather defaults to 2 workers per link (130 -> 85 us)."""
+    L1 output via PI07_CCL_L1. The sequence-parallel K/V gather defaults to 2 workers per link (130 -> 85 us) and
+    chunks_per_sync=4 (PI07_KV_CHUNKS; 77 -> 63 us per bf8 [1,4,160,256] gather on 1x8)."""
     kw = {"num_links": int(os.environ.get("PI07_CCL_LINKS", "2")), "topology": ttnn.Topology.Linear}
     env = {"rs": "PI07_RS_WORKERS", "ag": "PI07_AG_WORKERS", "kv": "PI07_KV_WORKERS"}.get(kind, "")
     workers = os.environ.get(env, "2" if kind == "kv" else "")
     if workers:
         kw["num_workers_per_link"] = int(workers)
+    chunks = os.environ.get("PI07_KV_CHUNKS", "4") if kind == "kv" else ""
+    if chunks and chunks != "0":
+        kw["chunks_per_sync"] = int(chunks)
     if os.environ.get("PI07_CCL_BUFFERS"):
         kw["num_buffers_per_channel"] = int(os.environ["PI07_CCL_BUFFERS"])
     if kind and os.environ.get("PI07_CCL_L1") == "1":
