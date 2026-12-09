@@ -13,7 +13,7 @@ import torch.nn.functional as F
 import ttnn
 
 from ....layers.feedforward import ParallelFeedForward
-from ....layers.linear import ColParallelLinear
+from ....layers.linear import ColParallelLinear, LowRankColParallelLinear
 from ....layers.module import Module
 from ....layers.normalization import DistributedRMSNorm
 from ....parallel.config import DiTParallelConfig
@@ -92,6 +92,7 @@ class MiniMaxH3TransformerBlock(Module):
         agmm_table_floor_rows: Collection[int] = (),
         pruned_speed_defaults: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
+        factored_ranks: tuple[int, int] = (0, 0),
         vsa_config: MiniMaxH3VSAConfig | None = None,
     ) -> None:
         """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so no
@@ -99,7 +100,8 @@ class MiniMaxH3TransformerBlock(Module):
         `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`, with a pruned checkpoint's default under
         `adaln_curve`), read with the block table's floor at the `agmm_table_floor_rows`. `pruned_speed_defaults` False
         leaves a pruned checkpoint the pins and matmul fidelities of a full one, flags aside. `ff1_output_dtype` is the
-        dtype of the feed-forward's ff1 -> ff2 intermediate (None: bfloat16)."""
+        dtype of the feed-forward's ff1 -> ff2 intermediate (None: bfloat16). `factored_ranks` keeps ff1 and the
+        attention's to_qkv as the checkpoint's low-rank pairs, at those padded ranks (0: dense)."""
         super().__init__()
 
         grid = mesh_device.compute_with_storage_grid_size()
@@ -171,6 +173,7 @@ class MiniMaxH3TransformerBlock(Module):
             # unless MINIMAX_H3_SDPA_MM_FIDELITY says otherwise (slightly softer fine detail for ~16% less denoise
             # time per step). The other checkpoints keep HiFi2.
             sdpa_matmul_fidelity=ttnn.MathFidelity.LoFi if pruned else None,
+            qkv_rank=factored_ranks[1],
             vsa_config=vsa_config,
         )
         self.norm2 = DistributedRMSNorm(
@@ -234,6 +237,18 @@ class MiniMaxH3TransformerBlock(Module):
             ff2_compute_kernel_config=self.mm_compute_kernel_config,
             ff1_output_dtype=ff1_output_dtype,
         )
+        if factored_ranks[0]:
+            self.ff.ff1 = LowRankColParallelLinear(
+                hidden_size,
+                ffn_dim,
+                factored_ranks[0],
+                activation_fn="swiglu",
+                mesh_device=mesh_device,
+                mesh_axis=self.tp_mesh_axis,
+                fsdp_mesh_axis=fsdp_mesh_axis,
+                ccl_manager=ccl_manager,
+                compute_kernel_config=self.ff1_compute_kernel_config,
+            )
         self.adaln_proj = ColParallelLinear(
             time_embed_dim,
             NUM_MODULATION_PARAMS * hidden_size * MODALITY_NUM,

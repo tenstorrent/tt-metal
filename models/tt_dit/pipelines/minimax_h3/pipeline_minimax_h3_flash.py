@@ -8,7 +8,7 @@ import json
 import os
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
@@ -50,6 +50,12 @@ FLASH_SIGMA_GRIDS: dict[int, tuple[float, ...]] = {
 }
 FLASH_DEFAULT_FORWARDS = 6
 
+# Set to 1, a block's low-rank `ff.net.0.proj`, and its `to_q`, `to_k` and `to_v` as one, stay low-rank pairs on the
+# device where the rank (summed, then padded up to a multiple of 128) is within the limit below. Unset, empty or 0
+# multiplies every pair to its dense weight.
+FACTORED_FLAG = "MINIMAX_H3_FLASH_FACTORED"
+_FACTORED_LAYERS = ((("ff.net.0.proj",), 1664), (("attn.to_q", "attn.to_k", "attn.to_v"), 1024))
+
 _FLASH_CONFIG_KEYS = ("hyperflow_gate", "dropped_blocks", "lowrank_ranks", "quantization", "auto_map")
 _BLOCK_KEY = re.compile(r"^transformer_blocks\.(\d+)\.(.*)$")
 # What `adopt` overwrites on a built pipeline, and what `_load_flash` adds to one: `release` undoes both.
@@ -65,6 +71,9 @@ class MiniMaxH3FlashLayout:
     num_layers: int
     dropped_blocks: tuple[int, ...]
     time_embed_dim: int
+    # Per kept block, the padded rank its (ff1, to_qkv) are kept as a low-rank pair at, 0 for a dense one. Empty with
+    # `FACTORED_FLAG` off, no pair within the limits, or a task other than t2va.
+    factored: tuple[tuple[int, ...], ...] = ()
 
     @classmethod
     def from_config(cls, config: dict) -> MiniMaxH3FlashLayout:
@@ -74,11 +83,25 @@ class MiniMaxH3FlashLayout:
         dropped = tuple(sorted(int(b) for b in config.get("dropped_blocks") or ()))
         if any(not 0 <= b < num_layers for b in dropped):
             raise ValueError(f"dropped_blocks {list(dropped)} out of range for {num_layers} layers")
+        raw = os.environ.get(FACTORED_FLAG) or "0"
+        if raw not in ("0", "1"):
+            raise ValueError(f"{FACTORED_FLAG} must be '0' or '1'")
+        stored = config.get("lowrank_ranks") or {}
+        factored = []
+        for block in (b for b in range(num_layers) if raw == "1" and b not in dropped):
+            ranks = []
+            for names, limit in _FACTORED_LAYERS:
+                each = [stored.get(f"transformer_blocks.{block}.{name}", 0) for name in names]
+                rank = -(-sum(each) // 128) * 128
+                ranks.append(rank if all(each) and rank <= limit else 0)
+            factored.append(tuple(ranks))
         return cls(
             gate=float(config["hyperflow_gate"]),
             num_layers=num_layers,
             dropped_blocks=dropped,
             time_embed_dim=int(config["time_embed_dim"]),
+            # No pair within the limits is the dense load, under the dense load's cache name.
+            factored=tuple(factored) if any(map(any, factored)) else (),
         )
 
     @property
@@ -95,6 +118,8 @@ class MiniMaxH3FlashLayout:
         base["num_layers"] = len(self.kept_blocks)
         base["time_embed_dim"] = self.padded_time_embed_dim
         base["temb_from_host"] = True
+        if self.factored:
+            base["factored_ranks"] = self.factored
         return base
 
 
@@ -170,7 +195,17 @@ def flash_state_to_base(state: dict[str, torch.Tensor], layout: MiniMaxH3FlashLa
     for key in [key for key in state if key.startswith(HYPERFLOW_HOST_PREFIXES)]:
         del state[key]
     pad_time_embed_dim(state, layout.padded_time_embed_dim)
+    # The pairs `layout.factored` keeps step aside while the others are multiplied to dense.
+    pairs = {
+        key: state.pop(key)
+        for block, ranks in zip(layout.kept_blocks, layout.factored)
+        for rank, (names, _) in zip(ranks, _FACTORED_LAYERS)
+        if rank
+        for name in names
+        for key in (f"transformer_blocks.{block}.{name}.down.weight", f"transformer_blocks.{block}.{name}.up.weight")
+    }
     densify_lowrank(state)
+    state.update(pairs)
     compact_blocks(state, layout)
     return state
 
@@ -288,6 +323,10 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         directory = flash_dir / subfolder
         config = json.loads((directory / "config.json").read_text())
         layout = MiniMaxH3FlashLayout.from_config(config)
+        if layout.factored and task != "t2va":
+            # Measured on t2va only, and ref2va shards its weights over SP at dynamic length, which the pairs refuse.
+            logger.info(f"{FACTORED_FLAG}: {task} loads dense, only t2va keeps its pairs")
+            layout = replace(layout, factored=())
         digest = hashlib.sha256(
             b"".join(
                 (directory / name).read_bytes()
@@ -299,6 +338,9 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         self.flash_subfolder, self.flash_dir, self._flash_config = subfolder, flash_dir, config
         self.flash_layout, self._flash_digest = layout, digest
         self._flash_time_embedding: MiniMaxH3FlashTimeEmbedding | None = None
+        if layout.factored:
+            ff1, qkv = (sum(map(bool, ranks)) for ranks in zip(*layout.factored))
+            logger.info(f"Flash factored: ff1 {ff1} blocks, to_qkv {qkv} blocks")
 
     @classmethod
     def _base_partitions(cls, task: str) -> tuple[str, ...]:
@@ -343,7 +385,11 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         return flash_state_to_base(state, self.flash_layout)
 
     def _dit_weight_mode(self) -> str:
-        return f"{super()._dit_weight_mode()}_flash_{self.flash_subfolder}_{self._flash_digest[:12]}"
+        mode = f"{super()._dit_weight_mode()}_flash_{self.flash_subfolder}_{self._flash_digest[:12]}"
+        if not self.flash_layout.factored:
+            return mode
+        # Low-rank pairs are other tensors than the dense weights: they cache under their own name, by rank.
+        return f"{mode}_factored_{hashlib.sha256(repr(self.flash_layout.factored).encode()).hexdigest()[:8]}"
 
     def _lowres_weights(self) -> str:
         """Flash's own name in the tables of per-weights defaults: the plain model's rows are not Flash's."""
@@ -386,6 +432,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
 
 
 __all__ = [
+    "FACTORED_FLAG",
     "FLASH_DEFAULT_FORWARDS",
     "FLASH_PATH_ENV",
     "FLASH_SIGMA_GRIDS",

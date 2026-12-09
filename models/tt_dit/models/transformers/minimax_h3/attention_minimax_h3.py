@@ -13,7 +13,7 @@ import torch
 import ttnn
 from models.common.utility_functions import is_blackhole
 
-from ....layers.linear import ColParallelLinear
+from ....layers.linear import ColParallelLinear, LowRankColParallelLinear
 from ....layers.module import Module
 from ....layers.normalization import DistributedRMSNorm
 from ....parallel.config import DiTParallelConfig
@@ -157,12 +157,14 @@ class MiniMaxH3Attention(Module):
         agmm_table_floor_rows: Collection[int] = (),
         sdpa_matmul_fidelity: ttnn.MathFidelity | None = None,
         qkv_matmul_fidelity: ttnn.MathFidelity | None = None,
+        qkv_rank: int = 0,
         vsa_config: MiniMaxH3VSAConfig | None = None,
     ) -> None:
         """`dynamic_length` freezes every length-keyed choice at construction (one program per op for every
         length); `norm_row_capacity` (per-device rows) sizes the fused QK norms' program on that path, and
         `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`), read with the block table's floor at the
-        per-device `agmm_table_floor_rows`. `qkv_matmul_fidelity` is the to_qkv matmul's (None: HiFi2)."""
+        per-device `agmm_table_floor_rows`. `qkv_matmul_fidelity` is the to_qkv matmul's (None: HiFi2). `qkv_rank`
+        keeps to_qkv as the checkpoint's low-rank q, k and v pairs, stacked at that padded rank (0: dense)."""
         super().__init__()
         self.agmm_table_floor_rows = agmm_table_floor_rows
 
@@ -286,6 +288,18 @@ class MiniMaxH3Attention(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
+        if qkv_rank:
+            self.to_qkv = LowRankColParallelLinear(
+                hidden_size,
+                3 * self.inner_dim,
+                qkv_rank,
+                chunks=3,
+                mesh_device=mesh_device,
+                mesh_axis=self.tp_mesh_axis,
+                fsdp_mesh_axis=fsdp_mesh_axis,
+                ccl_manager=ccl_manager,
+                compute_kernel_config=self.qkv_compute_kernel_config,
+            )
         # Pins per length class, resolved once: no table scan and no orientation flip per call. The bucketed path
         # has them only where the mode pins it too (`agmm_pins`), and never for a replicated sequence (the token
         # refiner): those pins are swept at the DiT blocks' row counts.
@@ -481,7 +495,16 @@ class MiniMaxH3Attention(Module):
             # [out, in] with out == num_heads * head_dim; permute within each head.
             return weight.reshape(self.num_heads, self.head_dim, -1)[:, perm].reshape(weight.shape)
 
-        state["to_qkv.weight"] = _interleave_heads(
+        name = "to_qkv.weight"
+        if "down.weight" in q_state:
+            # Low-rank pairs as one: the `down`s stacked, and each `up` reading its own slice of the stack alone, so
+            # the `up`s take the dense weights' place below.
+            pairs = (q_state, k_state, v_state)
+            state["to_qkv.down.weight"] = torch.cat([pair["down.weight"] for pair in pairs])
+            ups = torch.block_diag(*(pair["up.weight"] for pair in pairs)).split(self.inner_dim)
+            q_state, k_state, v_state = ({"weight": up} for up in ups)
+            name = "to_qkv.up.weight"
+        state[name] = _interleave_heads(
             [_permute_rotary(q_state["weight"]), _permute_rotary(k_state["weight"]), v_state["weight"]]
         )
 

@@ -13,6 +13,7 @@ from safetensors.torch import save_file
 
 import ttnn
 
+from ....layers.module import Parameter
 from ....models.transformers.minimax_h3 import agmm_config
 from ....models.transformers.minimax_h3 import attention_minimax_h3 as ta
 from ....models.transformers.minimax_h3 import transformer_minimax_h3 as tm
@@ -386,7 +387,7 @@ def test_flash_refuses_other_step_counts(tmp_path, expect_error):
         pipeline._build_schedulers(51)
 
 
-def _one_block_transformer(monkeypatch, floor_rows):
+def _one_block_transformer(monkeypatch, floor_rows, **kwargs):
     """Built with no device: two patched names upload at construction, and the SDPA config's arguments differ between
     builds."""
     monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
@@ -404,6 +405,7 @@ def _one_block_transformer(monkeypatch, floor_rows):
         ccl_manager=SimpleNamespace(topology=ttnn.Topology.Ring, num_links=2),
         parallel_config=SimpleNamespace(tensor_parallel=tp, sequence_parallel=sp),
         agmm_table_floor_rows=frozenset(floor_rows),
+        **kwargs,
     )
 
 
@@ -430,6 +432,101 @@ def test_a_request_s_keyframes_reach_the_rung_choice_and_the_floor_rows_each_fus
         qkv, out = attn._agmm_kwargs(attn._qkv_pins, *to_qkv, x), attn._agmm_kwargs(attn._out_pins, *to_out, x)
         read = [kwargs["default_block_size"] for kwargs in (block._ff1_kwargs(x), qkv, out)]
         assert read == [(*layer, rows == floor_rows) for layer in (ff1, to_qkv, to_out)]
+
+
+@pytest.mark.parametrize(
+    ("layer", "rank"),
+    [(lambda block: block.ff.ff1, 100), (lambda block: block.attn.to_qkv, 120)],
+    ids=["ff1", "to_qkv"],
+)
+def test_a_low_rank_pair_goes_to_the_device_as_the_dense_layer_s_weight(monkeypatch, layer, rank):
+    """`down @ up`, as a load prepares the pair, is the weight the dense layer uploads: each device's shard of the
+    output (heads, rotary channels, SwiGLU halves) is the dense layer's, and the padded rank adds nothing."""
+    torch.manual_seed(0)
+    dims = dict(hidden_size=256, num_attention_heads=8, attention_head_dim=32, ffn_dim=256, rope_freq_dim=4)
+    # (out, rank) of each pair: q, k and v are 120 as one, and both layers pad to 128.
+    shapes = {"attn.to_q": (256, 40), "attn.to_k": (256, 50), "attn.to_v": (256, 30), "ff.net.0.proj": (512, 100)}
+    pairs = {name: (torch.randn(r, 256), torch.randn(out, r)) for name, (out, r) in shapes.items()}
+    dense_state = {f"{name}.weight": up @ down for name, (down, up) in pairs.items()}
+    pair_state = {f"{name}.{half}.weight": w for name, pair in pairs.items() for half, w in zip(("down", "up"), pair)}
+
+    def record(parameter, tensor):
+        assert tuple(tensor.shape) == parameter.total_shape
+        parameter.prepared = tensor
+
+    monkeypatch.setattr(Parameter, "load_torch_tensor", record)
+    layers = []
+    for state, ranks in ((dense_state, ()), (pair_state, [(128, 128)])):
+        block = _one_block_transformer(monkeypatch, (), **dims, factored_ranks=ranks).transformer_blocks[0]
+        block.load_torch_state_dict(state, strict=False)
+        layers.append(layer(block))
+    dense, (down, up) = layers[0].weight.prepared, (half.weight.prepared for half in (layers[1].down, layers[1].up))
+    assert down.shape[1] == up.shape[0] == 128 and not down[:, rank:].any() and not up[rank:].any()
+    torch.testing.assert_close(down @ up, dense, rtol=1e-4, atol=1e-3)
+
+
+def test_the_factored_switch_keeps_the_pairs_within_the_rank_limits_and_off_is_the_dense_load(
+    monkeypatch, expect_error
+):
+    block = "transformer_blocks.{}.{}".format
+    kept = [block(0, name) for name in ("ff.net.0.proj", "attn.to_q", "attn.to_k", "attn.to_v")]
+    ranks = dict(zip(kept, (1664, 300, 300, 400)))  # q, k and v: 1000 as one, 1024 padded
+    ranks[block(0, "attn.to_out.0")] = ranks[block(0, "ff.net.2")] = 64  # never kept
+    # Block 2 is past both limits, and block 3's v is dense.
+    ranks |= {block(2, "ff.net.0.proj"): 1665, block(2, "attn.to_q"): 400, block(2, "attn.to_k"): 400}
+    ranks |= {block(2, "attn.to_v"): 225, block(3, "attn.to_q"): 64, block(3, "attn.to_k"): 64}
+    config = FL2VA_CONFIG | {"num_layers": 4, "dropped_blocks": [1], "lowrank_ranks": ranks}
+    halves = {".down.weight": lambda rank: torch.randn(rank, 8), ".up.weight": lambda rank: torch.randn(8, rank)}
+    state = {name + half: make(rank) for name, rank in ranks.items() for half, make in halves.items()}
+
+    monkeypatch.delenv(pf.FACTORED_FLAG, raising=False)
+    off = MiniMaxH3FlashLayout.from_config(config)
+    assert off.factored == () and "factored_ranks" not in off.base_config(config)
+    dense, expected = flash_state_to_base(dict(state), off), dict(state)
+    densify_lowrank(expected)
+    compact_blocks(expected, off)
+    assert list(dense) == list(expected) and all(torch.equal(dense[key], expected[key]) for key in dense)
+
+    monkeypatch.setenv(pf.FACTORED_FLAG, "1")
+    on = MiniMaxH3FlashLayout.from_config(config)
+    assert on.factored == ((1664, 1024), (0, 0), (0, 0)) == on.base_config(config)["factored_ranks"]
+    factored = flash_state_to_base(dict(state), on)
+    pairs = {name + half for name in kept for half in halves}
+    assert set(factored) == set(dense) - {f"{name}.weight" for name in kept} | pairs
+    assert all(torch.equal(factored[key], state[key] if key in pairs else dense[key]) for key in factored)
+
+    # Each caches under its own name, and off under the name it has without the switch.
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_dit_weight_mode", lambda self: "bf16")
+    pipeline = object.__new__(MiniMaxH3FlashPipeline)
+    pipeline.flash_subfolder, pipeline._flash_digest, pipeline.flash_layout = "fl2va_bf16", "0" * 64, off
+    assert (name := pipeline._dit_weight_mode()) == "bf16_flash_fl2va_bf16_000000000000"
+    pipeline.flash_layout = on
+    assert pipeline._dit_weight_mode().startswith(f"{name}_factored_")
+
+    # On with no pair within the limits is the dense load, and the switch takes 0 and 1 only.
+    assert MiniMaxH3FlashLayout.from_config(FL2VA_CONFIG).factored == ()
+    monkeypatch.setenv(pf.FACTORED_FLAG, "no")
+    with expect_error(ValueError, "must be '0' or '1'"):
+        MiniMaxH3FlashLayout.from_config(config)
+
+
+def test_only_t2va_keeps_its_pairs_and_sharded_weights_refuse_them(tmp_path, monkeypatch, expect_error):
+    """ref2va, never measured and sharded over SP at dynamic length, loads dense with the switch on."""
+    names = ("ff.net.0.proj", "attn.to_q", "attn.to_k", "attn.to_v")
+    ranks = {f"transformer_blocks.0.{name}": 64 for name in names}
+    config = FL2VA_CONFIG | {"num_layers": 4, "dropped_blocks": [1], "lowrank_ranks": ranks}
+    monkeypatch.setenv(pf.FACTORED_FLAG, "1")
+    for task, subfolder in pf.FLASH_SUBFOLDERS.items():
+        folder = _toy_flash_folder(tmp_path / task)
+        (folder / "fl2va_bf16").rename(folder / subfolder)
+        (folder / subfolder / "config.json").write_text(json.dumps(config))
+        pipeline = object.__new__(MiniMaxH3FlashPipeline)
+        pipeline._load_flash(task, folder)
+        assert bool(pipeline.flash_layout.factored) == (task == "t2va")
+
+    dims = dict(hidden_size=256, num_attention_heads=8, attention_head_dim=32, ffn_dim=256, rope_freq_dim=4)
+    with expect_error(ValueError, "FSDP off"):
+        _one_block_transformer(monkeypatch, (), **dims, factored_ranks=[(128, 128)], is_fsdp=True)
 
 
 @pytest.mark.parametrize(
