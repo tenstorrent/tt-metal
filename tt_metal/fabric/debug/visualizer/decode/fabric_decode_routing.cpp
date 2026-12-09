@@ -14,6 +14,7 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing_table.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
@@ -210,22 +211,20 @@ RoutingAnalysis analyze_routing_tables(
     return analysis;
 }
 
-json make_chip_routing_json(const ChipRouting& routing, const RankContext& rank) {
-    json copies = json::array();
-    const std::string routing_table_path = make_arch_area_path("routing_table");
+ChipAnalysis make_chip_analysis(const ChipRouting& routing, const RankContext& rank) {
+    ChipAnalysis analysis;
+    const std::string routing_table_path =
+        make_arch_area_path(visualizer::get_member_name<&manifest::ArchAreas::routing_table>());
     for (const RoutingTableCopy& copy : routing.copies) {
         const ValueContext context{
             .rank = rank, .mesh = get_router_mesh(rank.facts, copy.read_router_ref), .path = routing_table_path};
-        json entry;
-        entry["routers"] = copy.routers;
-        entry["read_router"] = copy.routers.front();
-        entry["at"] = copy.read.at;
-        entry["table"] = make_chip_routing_table_json(copy.read.table, context);
-        copies.push_back(std::move(entry));
+        analysis.routing.copies.push_back(RoutingTableCopyAnalysis{
+            .routers = copy.routers,
+            .read_router = copy.routers.front(),
+            .at = copy.read.at,
+            .table = make_chip_routing_table_json(copy.read.table, context)});
     }
-    json out;
-    out["copies"] = std::move(copies);
-    return out;
+    return analysis;
 }
 
 }  // namespace tt::tt_fabric::decode

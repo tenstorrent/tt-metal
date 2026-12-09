@@ -20,6 +20,7 @@
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_load.hpp"
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_record.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_inputs.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
@@ -161,7 +162,9 @@ struct RankCapture {
 
 // The path of the arch area `name` (for_each_arch_area's name) below a router's node in the decoded file, where each
 // router core's own copy of it is: "l1_areas/<name>", such as "l1_areas/heartbeat".
-inline std::string make_arch_area_path(std::string_view name) { return fmt::format("l1_areas/{}", name); }
+inline std::string make_arch_area_path(std::string_view name) {
+    return fmt::format("{}/{}", visualizer::get_member_name<&manifest::Arch::l1_areas>(), name);
+}
 
 // Pairs each manifest router with the record's entries for it, and makes its RouterCapture. Fails on a record that
 // names a chip or router twice.

@@ -16,13 +16,25 @@
 #include <string>
 #include <vector>
 
+#include <enchantum/enchantum.hpp>
+#include <hostdevcommon/fabric_common.h>
+
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_record.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_activity.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_findings.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_inputs.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing_table.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_stream_registers.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_uncredited_at_peer.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -88,12 +100,72 @@ struct DecodedRank {
 // names for the provenance. Reads no file but the capture record, to hash it.
 DecodedRank decode_rank(const DecodeRequest& request, const DecodeInputs& inputs, DecodeIdentity identity);
 
-// The decoded file's JSON: the decoded version and kind, the provenance and coverage, then the manifest as
-// make_manifest_json writes it with FieldsLayout::PER_ROUTER, each region's `decoded` at its path below its router's
-// node, each router's l1_areas and analysis, then the top-level analysis (the vocabulary and the findings).
+// The decoded file's first keys, each under its member's name: its version and kind, the version of the manifest
+// within, where its values came from, and how much of the rank decode has values for.
+struct DecodedFileHeader {
+    uint32_t decoded_version = visualizer::k_decoded_version;
+    std::string file_kind = std::string(visualizer::k_decoded_file_kind);
+    uint32_t manifest_version = manifest::ManifestHeader{}.manifest_version;
+    DecodeInputFiles inputs;
+    capture::CaptureMetadata capture;
+    DecodeIdentity decode;
+    RankCoverage coverage;
+};
+static_assert(
+    visualizer::get_member_name<&DecodedFileHeader::manifest_version>() ==
+        visualizer::get_member_name<&manifest::ManifestHeader::manifest_version>(),
+    "The decoded file gives the manifest's version under the manifest's own key");
+
+// Every name an enum's values are written with (lower_enum_name), in the enum's order: one list of the decoded file's
+// vocabulary. It holds nothing; its Serializer, below, writes the list.
+template <typename E>
+struct EnumNames {};
+
+// The decoded file's analysis.vocabulary: each list of names a value in the file can have, under the list's name.
+struct Vocabulary {
+    EnumNames<FindingCode> finding_code;
+    EnumNames<FindingSeverity> finding_severity;
+    EnumNames<FindingOrigin> finding_origin;
+    EnumNames<RouterActivity> router_activity;
+    EnumNames<RouterReadStatus> read_status;
+    EnumNames<UnreadCode> unread_code;
+    // The routing table interpreter's names, which aren't one enum's each (fabric_decode_routing_table.hpp).
+    json direction_table_entry = make_direction_table_entry_vocabulary_json();
+    json axis_code_2d = make_2d_axis_code_vocabulary_json();
+    json hop_action_1d = make_1d_hop_action_vocabulary_json();
+    EnumNames<Routing2DCodec::ActionBit> action_2d;
+    EnumNames<PathEnd> path_end;
+    EnumNames<CreditMode> credit_mode;
+};
+
+// The decoded file's top-level analysis: the vocabulary, then the rank's findings.
+struct RankAnalysis {
+    Vocabulary vocabulary;
+    std::vector<Finding> findings;
+};
+
+// The decoded file's JSON: the DecodedFileHeader, then the manifest as make_manifest_json writes it with
+// FieldsLayout::PER_ROUTER, less its ManifestHeader, with each region's `decoded` at its path below its router's node
+// and each router's l1_areas and analysis, then the RankAnalysis as `analysis`.
 json make_decoded_json(const DecodedRank& rank, const manifest::ManifestFacts& facts);
 
 // Writes `decoded` to `path`, through a temporary file beside it. Without `replace`, fails if `path` already exists.
 void write_decoded_file(const std::filesystem::path& path, const json& decoded, bool replace);
 
 }  // namespace tt::tt_fabric::decode
+
+namespace tt::tt_fabric::visualizer {
+
+// Writes an EnumNames<E> as the list of E's names. Write only.
+template <typename E>
+struct Serializer<decode::EnumNames<E>> {
+    static SerializedJson to_json(const decode::EnumNames<E>& /*names*/) {
+        SerializedJson out = SerializedJson::array();
+        for (const E value : enchantum::values<E>) {
+            out.push_back(lower_enum_name(value));
+        }
+        return out;
+    }
+};
+
+}  // namespace tt::tt_fabric::visualizer
