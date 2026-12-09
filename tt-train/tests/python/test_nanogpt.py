@@ -19,6 +19,7 @@ import ml_dtypes
 
 import ttnn
 import ttml
+from ttml.common.model_factory import TransformerModelFactory
 from ttml.common.utils import build_causal_mask
 from ttml.models import memory_efficient_runner
 from ttml.models.nanogpt import (
@@ -777,6 +778,67 @@ def test_model_various_configs(n_layer, n_head):
     assert output.shape()[3] == config.vocab_size
 
     ttml.autograd.AutoContext.get_instance().reset_graph()
+
+
+@pytest.mark.requires_device
+def test_factory_gpt2_loads_every_parameter_from_safetensors(tmp_path):
+    """gsm8k_finetune.py builds GPT-2 through TransformerModelFactory and loads HuggingFace weights into it.
+
+    Every parameter must hold the file's value: the token embedding padded with zero rows to the model's vocabulary,
+    in fc/weight, which the token embedding shares; the Conv1D weights, stored (in, out), transposed; the rest as is.
+    """
+    save_file = pytest.importorskip("safetensors.numpy").save_file
+    vocab, padded_vocab, embd, seq = 50, 64, 64, 32
+    model = TransformerModelFactory(
+        {
+            "transformer_config": {
+                "model_type": "gpt2",
+                "num_heads": 2,
+                "embedding_dim": embd,
+                "num_blocks": 1,
+                "vocab_size": vocab,
+                "max_sequence_length": seq,
+                "dropout_prob": 0.0,
+                "weight_tying": "enabled",
+            }
+        }
+    ).create_model()
+    assert isinstance(model, NanoGPT)
+
+    rng = np.random.default_rng(0)
+    tensors, expected = {}, {}
+
+    def add(hf_name, shape, param_name, installed=lambda values: values):
+        values = rng.uniform(-1.0, 1.0, size=shape).astype(np.float32)
+        tensors[hf_name] = values
+        expected[param_name] = installed(values)
+
+    add("wte.weight", (vocab, embd), "NanoGPT/fc/weight", lambda w: np.pad(w, ((0, padded_vocab - vocab), (0, 0))))
+    add("wpe.weight", (seq, embd), "NanoGPT/pos_emb/weight")
+    add("ln_f.weight", (embd,), "NanoGPT/ln_f_gamma")
+    add("ln_f.bias", (embd,), "NanoGPT/ln_f_beta")
+    block = "NanoGPT/blocks/0/"
+    for hf_name, param_name in [("ln_1", "ln1"), ("ln_2", "ln2")]:
+        add(f"h.0.{hf_name}.weight", (embd,), f"{block}{param_name}/gamma")
+        add(f"h.0.{hf_name}.bias", (embd,), f"{block}{param_name}/beta")
+    for hf_name, param_name, (n_in, n_out) in [
+        ("attn.c_attn", "attention/qkv_linear", (embd, 3 * embd)),
+        ("attn.c_proj", "attention/out_linear", (embd, embd)),
+        ("mlp.c_fc", "mlp/fc1", (embd, 4 * embd)),
+        ("mlp.c_proj", "mlp/fc2", (4 * embd, embd)),
+    ]:
+        add(f"h.0.{hf_name}.weight", (n_in, n_out), f"{block}{param_name}/weight", np.transpose)
+        add(f"h.0.{hf_name}.bias", (n_out,), f"{block}{param_name}/bias")
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+
+    model.load_from_safetensors(str(tmp_path))
+
+    params = model.parameters()
+    assert set(params.keys()) == set(expected)
+    for name, values in expected.items():
+        loaded = params[name].to_numpy(ttnn.DataType.FLOAT32).reshape(values.shape)
+        # The parameters are bf16, so each value is the file's value rounded to bf16.
+        np.testing.assert_array_equal(loaded, values.astype(ml_dtypes.bfloat16).astype(np.float32), err_msg=name)
 
 
 if __name__ == "__main__":
