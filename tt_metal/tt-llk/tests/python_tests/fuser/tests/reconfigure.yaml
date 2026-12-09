@@ -1,4 +1,3 @@
-
 # Three stages that each use different data formats, forcing the unpack, math,
 # and pack pipelines to reconfigure between every stage. Goes from Float16_b
 # through Float16 to Float32.

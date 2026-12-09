@@ -1,4 +1,3 @@
-
 # Convolution + batch norm (inference mode): conv matmul, then channel-wise
 # scale (elwmul broadcast) and shift (elwadd broadcast) that fold BN params.
 

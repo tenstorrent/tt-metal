@@ -1,4 +1,3 @@
-
 # Full-row top-32 over 256 value columns, using the topk_test.cpp merge tree.
 # Separate L1 intermediates preserve each iteration for golden validation.
 # Each handoff carries one group: DEST values 0/1 and indices 2/3.

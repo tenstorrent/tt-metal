@@ -35,9 +35,8 @@ class UnpackerA(Unpacker):
         source_valids = self._perf_set_source_valid(compute_unit)
         if compute_unit.unpack_to_dest != UnpackToDest.Yes:
             return source_valids
-        # A 32-bit unpack to Dest posts no source dvalids: math's datacopy hands over its Dest index through the
-        # mailbox and takes the tile back through UNPACK_TO_DEST (as unpack_A_bcast_test.cpp's stand-in does).
-        # Mocking source dvalids there fills both banks, which math never clears, and both threads stall.
+        # A 32-bit unpack to Dest posts no source dvalids; math takes the tile back through the mailbox and
+        # UNPACK_TO_DEST (as unpack_A_bcast_test.cpp does). Mocked source dvalids would stall both threads.
         src_format = config.sentinel.unpack_a_src_format
         dst_format = config.sentinel.unpack_a_dst_format
         return (
@@ -78,9 +77,7 @@ class UnpackerA(Unpacker):
         source_clears = self._perf_clear_source_valid(compute_unit)
         if compute_unit.unpack_to_dest != UnpackToDest.Yes:
             return source_clears
-        # With a 32-bit unpack to Dest no source dvalid is ever posted, so clearing them would leave stalled
-        # instructions in the math thread that block the next kernel. Do the per-tile Dest handshake the
-        # datacopy does instead (the perf-test skill's Wormhole UNPACK_ISOLATE stand-in).
+        # No source dvalid is posted for a 32-bit unpack to Dest; do the datacopy's per-tile Dest handshake instead.
         math_format = config.sentinel.math_format
         return (
             f"if (ckernel::math::is_32bit_input({math_format}, {math_format}))\n"
