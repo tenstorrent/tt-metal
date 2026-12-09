@@ -52,7 +52,8 @@ void McastImpl::attach(
     ProgramDescriptor& descriptor,
     std::string_view prefix,
     std::span<const std::reference_wrapper<KernelDescriptor>> targets,
-    uint32_t first_semaphore_id) const {
+    uint32_t first_semaphore_id,
+    std::span<const std::reference_wrapper<KernelDescriptor>> observers) const {
     prepare_arguments_();
     require_unbound_();
     TT_FATAL(!targets.empty(), "Multicast attachment requires at least one kernel");
@@ -73,14 +74,33 @@ void McastImpl::attach(
         semaphores.push_back({.id = ids[role], .core_ranges = participating_, .initial_value = 0});
     }
     const bool chain = wire::transfer_mode(layout_.flags) == TransferMode::ChainUnicast;
+    // Observers read the flag in place (McastArgs::observe_signal()), so it must be one fixed sender's multicast Flag.
+    TT_FATAL(
+        observers.empty() ||
+            (!chain && !cfg_.handshake && cfg_.data_ready == dataflow_kernel_lib::DataReadySignal::Flag &&
+             std::none_of(groups_.begin(), groups_.end(), [](const auto& g) { return g.rotating(); })),
+        "Multicast observers need a fixed-sender hardware-multicast Flag channel without a handshake");
+    for (auto observer : observers) {
+        TT_FATAL(
+            participating_.contains(observer.get().core_ranges),
+            "Multicast observer kernels must be placed on the channel's cores (its flag lives there)");
+    }
     std::set<const KernelDescriptor*> selected;
     std::vector<KernelDescriptor> kernels;
-    kernels.reserve(targets.size());
-    for (auto target : targets) {
+    kernels.reserve(targets.size() + observers.size());
+    std::vector<std::reference_wrapper<KernelDescriptor>> all(targets.begin(), targets.end());
+    all.insert(all.end(), observers.begin(), observers.end());
+    for (size_t k = 0; k < all.size(); ++k) {
+        auto target = all[k];
+        const bool observer = k >= targets.size();
         TT_FATAL(selected.insert(&target.get()).second, "Duplicate multicast attachment kernel");
         auto kernel = target.get();
         const auto noc = kernel_noc(kernel, prepared_arch_);
-        const auto metadata = argument_metadata_(&kernel.core_ranges);
+        auto metadata = argument_metadata_(&kernel.core_ranges);
+        if (observer) {  // the flag's semaphore only: no pipe face, so no NoC constraint
+            metadata.kernel.capabilities = 0;
+            metadata.kernel.roles = 0;
+        }
         const auto ct = compile_time_args_(ids, metadata);
         size_t rt_offset = 0;
         std::set<CoreCoord> runtime_cores;
@@ -110,7 +130,7 @@ void McastImpl::attach(
                 const bool sender =
                     std::find(group->senders_.begin(), group->senders_.end(), core) != group->senders_.end();
                 TT_FATAL(
-                    !(sender || chain) || noc == cfg_.noc,
+                    observer || !(sender || chain) || noc == cfg_.noc,
                     "Multicast sender/forwarder NoC differs from the configured multicast NoC");
             }
             auto entry = std::find_if(
@@ -133,8 +153,8 @@ void McastImpl::attach(
         kernels.push_back(std::move(kernel));
     }
     descriptor.semaphores = std::move(semaphores);
-    for (size_t i = 0; i < targets.size(); ++i) {
-        targets[i].get() = std::move(kernels[i]);
+    for (size_t i = 0; i < all.size(); ++i) {
+        all[i].get() = std::move(kernels[i]);
     }
     descriptor_next_semaphore_id_ = first_semaphore_id + count;
 }

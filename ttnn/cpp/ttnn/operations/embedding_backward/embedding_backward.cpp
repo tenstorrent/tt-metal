@@ -6,7 +6,7 @@
 
 #include <utility>
 
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 #include "ttnn/common/constants.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
