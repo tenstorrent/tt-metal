@@ -302,12 +302,9 @@ inline void configure_pack(
 
     // Number of reads per face used for resetting tile position generator for edge masks.
     // pack_counters word: only pack_reads_per_xy_plane = 1 (disable auto last generation)
-    for (std::uint32_t i = 0; i < NUM_PACKERS; i++)
-    {
-        static_assert(NUM_PACKERS == 1, "single packer: one PACK_COUNTERS word");
-        cfg::write<cfg::Access::MMIO, cfg::PackCounters::pack_per_xy_plane, cfg::Sec::S0, 1 /*Count*/>(
-            std::array<std::uint32_t, 1> {place<cfg::PackCounters::pack_reads_per_xy_plane>(1)});
-    }
+    static_assert(NUM_PACKERS == 1, "single packer: one PACK_COUNTERS word");
+    cfg::write<cfg::Access::MMIO, cfg::PackCounters::pack_per_xy_plane, cfg::Sec::S0, 1 /*Count*/>(
+        std::array<std::uint32_t, 1> {place<cfg::PackCounters::pack_reads_per_xy_plane>(1)});
 
     cfg::write<cfg::Access::MMIO, cfg::PckEdgeOffsetSec0::mask, cfg::Sec::S0, 1 /*Count*/>(
         std::array<std::uint32_t, 1> {place<cfg::PckEdgeOffsetSec0::mask>(0xffff)});
