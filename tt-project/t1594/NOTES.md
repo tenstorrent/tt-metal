@@ -34,3 +34,32 @@ Scripts: commit 75ed4db4370b (box1594.sh, job1594.sh, stage1594.sh, chain1594.sh
    `ttp lock yyz2-d26u08 -- ssh -o BatchMode=yes yyz2-d26u08 /home/smarton/fasth3-d26u08/bin/job1594.sh flash <tag> <budget 150..570> <label> <plan> [tasks file]`),
    post `READY: yyz2-d26u08` with the lane folder and the marker's full path, then
    `ttp obligation receipt o634 "<evidence>"`.
+
+## State at 01:03 EST 12-09 (run 6024, after its 3rd compaction)
+
+- Box: `DONE-small DONE-venv DONE-src DONE-flash DONE-base`; Flash 9 files and base H3 45 files equal blx04's sha256 lists;
+  transformer fetch (62 G) running; build at [1301/1687]; 377 G free; box load 39 while the build runs.
+- Detached jobs of this run (folder `tt-project/state/runs/6024`):
+  - `box1594` on the box (`box1594.sh all`): rc `/home/smarton/fasth3-d26u08/detach/box1594.rc`, log beside it.
+  - `adapters1594` (blx04 → box rsync of the two adapters, then sha): `adapters1594.rc`.
+  - `chain1594c` (the chain; `chain1594` and `chain1594b` were my own earlier starts, stopped by me for script edits):
+    waits for the set-up markers, reads the chip count under the lock, builds the Flash cache leaves (jobs b*, label
+    `flashon-d26b`), renders the proof clip (jobs p*, label `flashon-d26`), writes `/home/smarton/fasth3/data/t1594/ROWS.txt`
+    (rows, BYTES_EQUAL or BYTES_DIFFER, LOAD lines, PSNR_FRAMES over the lossless frames when bytes differ), ends `CHAIN_DONE`.
+- Lane scripts since the first notes: `job1594.sh` takes `T1594_TREE=tree-<12 hex>` from its tasks/ file (another commit's
+  Python tree on the tip's build); `stage1594.sh tree <commit>` sends such a tree (refused when ttnn or tt_metal differ from
+  the tip), `stage1594.sh task <file>` sends a job's KEY=VALUE file into tasks/.
+- Twin: blx04 job 343's clip `/home/smarton/fasth3/data/t1526/out/flashon-b1574/flashon-b1574-ex4s-n243-f6-e-s44.json`, tree
+  14036f3c9c2f (two commits before the tip; no blx04 Flash clip of the tip itself is on record). Its call_s 42.66 s is a
+  first-of-kind clip under blx04 load 62: compare the forwards (about 2.22 s each on blx04), and say so.
+- Chip reads so far: 31 at 00:42 EST (one PCI function absent while Quad's tray test reset), 32 at 00:47 EST. The note to
+  Quad (492f901c49c11f4c) wrongly says "00:47 and 00:58 EST": say so in the hand-off, send no second note.
+
+Next step, in order:
+1. `ttp detach --check tt-project/state/runs/6024/chain1594c.rc` (and the box job's rc: not 0 means a failed build or
+   fetch: read `$T/tmp/build.log`, `$T/detach/box1594.log`; fallback for a failed build: rsync blx04's build
+   `/home/smarton/fasth3/data/builds/f1d42f712847`, whose ttnn and tt_metal equal the tip's).
+2. Read `ROWS.txt`; post `ttp note "ROWS: ..."` (bytes, PSNR, first stage that differs by `equal_to_twin`, warm seconds and
+   forwards beside blx04's, the box's load; take the row again when the load was over 16). `CPU_ONLY`: one note to Quad.
+3. Write `/home/smarton/fasth3-d26u08/READY` and `tt-project/t1594/READY` (same text), post `READY: yyz2-d26u08` naming the
+   lane folder and the marker's full path, then `ttp obligation receipt o634 "<evidence>"`.

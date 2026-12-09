@@ -1,7 +1,7 @@
 #!/bin/bash
 # t1594, blx04 side: what yyz2-d26u08 gets from blx04 (driver, cases, frames, lists, scripts; the two adapters).
 # The tree is fetched from GitHub and built on the box, the big weights come from Hugging Face on the box (box1594.sh).
-# Usage: stage1594.sh small|adapters   (CPU and disk only: no device, no lock)
+# Usage: stage1594.sh small|adapters|tree <commit>|task <file>   (CPU and disk only: no device, no lock)
 set -eo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project
 S=/home/smarton/fasth3/data/t1594/stage
@@ -26,6 +26,25 @@ small)
   (cd $S && find in bin tasks -type f | sort | xargs sha256sum > $S/SHA256SUMS.small)
   "${RS[@]}" $S/in $S/bin $S/tasks $S/SHA256SUMS.small $BOX:$T/
   $SSH $BOX "cd $T && sha256sum -c --quiet SHA256SUMS.small && touch DONE-small && echo SMALL_OK \$(wc -l < SHA256SUMS.small) files"
+  ;;
+tree)
+  # another commit's Python tree beside the tip's, for jobs with T1594_TREE=tree-<12 hex> in their tasks/ file:
+  # only when the build on the box (ltx-rt ba296b215de6) serves it, that is no change under ttnn or tt_metal
+  G=/home/smarton/fasth3/tt-metal; TIP=ba296b215de653fbed0076d0a75e3e1915e176db
+  C=$(git -C $G rev-parse --verify "${2:?commit}^{commit}"); W=/home/smarton/fasth3/data/t1594/tree-${C:0:12}
+  git -C $G diff --quiet $TIP $C -- ttnn tt_metal || { echo "tree: $C changes ttnn or tt_metal against the box's build of ${TIP:0:12}: it needs its own build"; exit 3; }
+  if [ ! -e $W/COMMIT ]; then
+    rm -rf $W.new; mkdir -p $W.new
+    git -C $G archive $C models tests tt_py_test_utils_common conftest.py pytest.ini | tar -x -C $W.new
+    echo $C > $W.new/COMMIT; mv $W.new $W
+  fi
+  "${RS[@]}" $W $BOX:$T/
+  echo "TREE_OK tree-${C:0:12} $($SSH $BOX "cat $T/tree-${C:0:12}/COMMIT")"
+  ;;
+task)
+  # a job's KEY=VALUE file (request keys, T1594_TREE=...) into tasks/ on the box, named as given
+  F=${2:?file}; [ -f "$F" ] || { echo "task: no file $F"; exit 3; }
+  "${RS[@]}" "$F" $BOX:$T/tasks/$(basename "$F") && echo "TASK_OK tasks/$(basename "$F")"
   ;;
 adapters)
   # the two step adapters (LightX2V 4-step, HyperFlow 8-step): no public source of the same bytes is on record, so from blx04

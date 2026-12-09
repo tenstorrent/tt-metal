@@ -61,6 +61,8 @@ if [ -n "$MORE" ]; then
   [ -f $T/tasks/$MORE ] || { say "missing: tasks/$MORE"; exit 3; }
   while IFS= read -r l; do case $l in [A-Z]*=*) EXTRA+=("$l") ;; esac; done < $T/tasks/$MORE
 fi
+# another commit's Python tree on the same build (stage1594.sh tree <commit>): a line T1594_TREE=tree-<12 hex> in the tasks/ file
+for l in "${EXTRA[@]}"; do case $l in T1594_TREE=tree-[0-9a-f]*) W=$T/${l#T1594_TREE=} ;; esac; done
 [ -s $W/COMMIT ] || { say "no checkout $W"; exit 3; }
 n=$(chips); [ "$n" -ge 32 ] || { say "CHIPS $n of 32: no device job (told to Quad, never reset by us); nothing opened"; exit 9; }
 J=$T/jobs/$JOB; ROOT=$O/$LABEL
