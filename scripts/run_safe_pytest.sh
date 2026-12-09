@@ -694,6 +694,12 @@ TRACY_FLAGS=(-r)
 if [[ "$TRACY_PY_ZONES" == false ]]; then
     TRACY_FLAGS=(-r -p)
 fi
+# A split run (device region / TT_VISIBLE_DEVICES) can profile beside another one on this host. tracy picks its port by
+# binding and releasing a free one, so two runs started together both get 8086 and one capture reads the other's
+# stream. Give each chip set its own port: 8200 + its lowest chip id (chip sets that run at once are disjoint).
+if [[ ${#TT_DEVICE_CHIPS[@]} -gt 0 ]]; then
+    TRACY_FLAGS+=(-t "$((8200 + TT_DEVICE_CHIPS[0]))")
+fi
 if [[ "$PROFILE_MODE" == true ]]; then
     if [[ "$WARM_MODE" == true ]]; then
         # tracy starts its workload through a shell: quote the launcher, and set it for tracy only.

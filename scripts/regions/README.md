@@ -79,7 +79,8 @@ explicit `TT_VISIBLE_DEVICES` wins over `TT_DEVICE_REGIONS` (children of a lease
 A leased run writes its outputs under `generated/region-<name>/` of the checkout: triage report (`tt-triage/`),
 inspector and watcher logs (`TT_METAL_LOGS_PATH`), profiler logs and reports (`profiler/`, `TT_METAL_PROFILER_DIR`);
 values already set in the environment win. So concurrent runs in one checkout (an eval clone's parallel agents)
-never overwrite each other's logs or read each other's `--profile` CSV. The kernel cache (`TT_METAL_CACHE`) stays
+never overwrite each other's logs or read each other's `--profile` CSV; `--profile` also gives each chip set its own
+Tracy port (8200 + lowest chip id), since tracy's own free-port pick races when two runs start together. The kernel cache (`TT_METAL_CACHE`) stays
 shared: the JIT build publishes objects by atomic rename and is safe across processes (checked: two regions
 compiling the same kernels into one cache at once).
 
