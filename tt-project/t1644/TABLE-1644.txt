@@ -107,9 +107,46 @@ E. BY EYE (stills sheets of 9 frames per arm and movement maps per quarter of th
    Movement maps: /home/smarton/fasth3/data/t1644/post/swim/<shape>-s<seed>.png.
 
 F. NINE-SEED LOOK AT 10 s 768x1344 (rule tt-project/t1644/RULE-fl10-768x1344-wide.txt, written before its clips)
-   Not finished when this section was written: see tt-project/t1644/NOTES.md and the task's ROWS notes.
-   Lane yyz2-c21u08 stopped taking jobs at about 09:25 EST (chip 0 does not open; nothing was reset); the look was
-   moved to lane yyz2-d30u08, same tree and build.
+   Written 09:56 EST 12-09. Quick read only (quick1644.py on the driver's mp4s; not a rule-file row). All nine seeds valid:
+   rung 77824 on / 82688 off and the same start-noise sha256 in both arms of each seed. Seeds 44, 42, 43: lane
+   yyz2-c21u08 (44 = task 1622's clips). Seeds 45-50: lane yyz2-d30u08, both arms in one lock hold, 09:47-09:53 EST
+   (same tree and build; on 173 s, off 179 s, rc 0). No clip rendered on yyz2-c21u08 between 09:24 and 09:46 EST is used:
+   two tries of this look there failed (a Quad CPU test shard reset the chips at 09:24-09:26 EST while the job held
+   them, Quad's note 9d2ee4870e041b6f; not host load, not a box fault) and their clips were never fetched.
+   repaint = kept_min < 0.40 AND the stills sheet shows another background than the start (sheets read by eye).
+
+   seed box          arm   rung kept_min sheet: other background repaint  call_s  load1
+   s44  yyz2-c21u08  off  82688    0.633                      no      no  17.651   43.2
+   s44  yyz2-c21u08  on   77824    0.212                     yes     yes  16.558   37.2
+   s42  yyz2-c21u08  off  82688    0.735                      no      no  17.606   35.3
+   s42  yyz2-c21u08  on   77824    0.747                      no      no  16.507   35.3
+   s43  yyz2-c21u08  off  82688    0.719                      no      no  17.324   32.3
+   s43  yyz2-c21u08  on   77824    0.741                      no      no  15.861   31.9
+   s45  yyz2-d30u08  off  82688    0.737                      no      no  17.524    9.4
+   s45  yyz2-d30u08  on   77824    0.749                      no      no  16.110    7.5
+   s46  yyz2-d30u08  off  82688    0.506                      no      no  17.253    8.5
+   s46  yyz2-d30u08  on   77824    0.495                      no      no  15.856    6.8
+   s47  yyz2-d30u08  off  82688    0.800                      no      no  17.164   10.9
+   s47  yyz2-d30u08  on   77824    0.764                      no      no  15.920    6.8
+   s48  yyz2-d30u08  off  82688    0.588                      no      no  17.173    9.6
+   s48  yyz2-d30u08  on   77824    0.569                      no      no  15.931    8.9
+   s49  yyz2-d30u08  off  82688    0.203                     yes     yes  17.157    8.4
+   s49  yyz2-d30u08  on   77824    0.095                     yes     yes  15.916    7.9
+   s50  yyz2-d30u08  off  82688    0.738                      no      no  17.192   10.1
+   s50  yyz2-d30u08  on   77824    0.741                      no      no  15.861    7.4
+   counts over 9 valid seeds: rung on repaints on 2, rung off repaints on 1
+   verdict by the rule (on >= 3 seeds and >= 2 more than off): the rung stays at 10 s 768x1344
+
+   By eye, on the sheets (OFF row above ON row, 9 frames a row):
+   s44 on : frames 3-7 show racks of potted flowers where the sign was, the sign smaller and partly hidden. off: same place.
+   s49    : BOTH arms cut to another scene in frames 2-8 (grey wall, hanging lamp, another sign). Not the rung.
+   s46    : kept_min 0.495 on / 0.506 off: the animal's close-up covers most of frames 5-8, same sign and flowers behind.
+   s42, s43, s45, s47, s48, s50: same background in both arms.
+   Seconds a call (10 s clip): on 15.86-16.56, off 17.16-17.65; the rung saves 1.1 to 1.5 s a call. load1 beside each row:
+   31.9-43.2 on yyz2-c21u08, 6.8-10.9 on yyz2-d30u08.
+   Beside part A: the rule-file read of three seeds (ratio line, flicker rows) misses on 2 of 3 at this shape; the
+   wide rule counts repaints only, and by it the rung stays. The coordinator decides the key; this task queues nothing.
+   Files: /home/smarton/fasth3/data/t1644/post/wide/QUICK.txt, quick.json, sheet-s<seed>.png; looks: tmp/looks-wide.json.
 
 G. ROWS PER SEED (table1644.py; the tables the verdicts above are read from)
 FLASH FIRST + LAST, TABLE-FLOOR RUNG ON AGAINST OFF AT FOUR SHAPES: ROWS PER SEED (44, 42, 43)
