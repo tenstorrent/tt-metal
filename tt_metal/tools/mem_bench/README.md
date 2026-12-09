@@ -41,7 +41,7 @@ benchmark [--benchmark_list_tests={true|false}]
           [--full] Run all tests
 
 Counters
-          bytes_per_second: Aggregate Host copy to hugepage bandwidth. 0 if not measured.
+          bytes_per_second: Aggregate host write bandwidth, to the hugepage or to device DRAM. 0 if not measured.
           dev_bw: Average device core PCIe pull bandwidth. 0 if not measured.
           min_dev_bw, min_dev_id: Slowest device in the multi device tests.
 ```
