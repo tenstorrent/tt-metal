@@ -127,6 +127,14 @@ POOL_MARGIN_MB = {6: 64, 78: 128}
 # streams (as any MoE layer's: 167 MiB) and projection streams, the block input's hidden half, the pages of the fill
 # and the steps (measured: 1,613 MiB). The pool's latent frames get one more layer slot (the MTP layer's cache).
 DRAFT_MB = 1700
+# drafter= (the DFly2 draft section, fused/dfly2 section.py): DRAM a chip its tensors add inside the decode range (the
+# five draft layers' attention streams and dense FFN streams, the BLOCK page, z, the drop counter's page): measured
+# on the mock, Drafter.dram_added (HY4_DF5 lines): 70 MiB for 3 draft layers (6-layer backbone), so about 117 MiB for
+# five; asked for with some room. WP6: D-in's fusion table T' (46 MiB a chip, sharded by token id) and its constants,
+# attached behind the build (Drafter.attach_in, inside PrefillDecodeModel.on_decode_built so that it lies in this
+# range; not in Drafter.dram_added): 117 + 46 = 163 MiB at five draft layers. WP7 adds its two tables (93 MiB) and
+# pages.
+DRAFTER_MB = 192
 # shard_tables=True: the embedding table and the draft form's token table held once on the mesh, by token id (46 MB a
 # chip each in place of 1,417; fused/model DecodeModel(shard_tables=True)): what the decode range then needs less,
 # MiB a chip, a table
@@ -246,6 +254,7 @@ class PrefillDecodeModel:
         key_slots=None,
         dfly=False,
         latent_eps=None,
+        drafter=None,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -326,7 +335,11 @@ class PrefillDecodeModel:
         decode range no DRAFT_MB; verify blocks of up to 7 rows through ``decode_blocks``, the walk in the DFly2 form).
         latent_eps: the decode model's latent norms' eps (DecodeModel(latent_eps=); None: the preview's 1e-6). It
         must equal the prefill stack's (prefill_latent_eps(), 1e-6 today; spec 4.3): asserted at the start, so
-        latent_eps=1e-5 is refused until the stack has Hy4's value (#68938)."""
+        latent_eps=1e-5 is refused until the stack has Hy4's value (#68938).
+        drafter (dfly only): the DFly2 draft section in the decode model (DecodeModel(drafter=); fused/dfly2
+        section.py); its draft layers' eps is the drafter's own, not checked against the stack's (spec 4.3). The
+        decode range is then DRAFTER_MB larger (with reserve_gb None or "use")."""
+        assert drafter is None or dfly, "a draft section: dfly=True"
         t0 = time.perf_counter()
         if prefill_grid is not None:  # (the class default: the stripe period)
             grid = int(prefill_grid)
@@ -447,6 +460,8 @@ class PrefillDecodeModel:
             reserve += DRAFT_MB << 20
             if reserve_gb == "use":  # (the base was measured before the pass's inputs were held on the device: the
                 reserve += 128 * int(max_positions)  # RoPE table, 128 B a position; the default range has the room)
+        if drafter is not None and (reserve_gb is None or reserve_gb == "use"):
+            reserve += DRAFTER_MB << 20
         banks = RS.dram_view(mesh_device)["banks"]
         try:
             if is_mock():
@@ -632,6 +647,7 @@ class PrefillDecodeModel:
                 mtp=self.draft_steps is not None,
                 **({"dfly": True} if self.dfly else {}),
                 **({} if latent_eps is None else {"latent_eps": float(latent_eps)}),
+                **({} if drafter is None else {"drafter": drafter}),
                 layers=self.layers,
                 max_positions=int(max_positions),
                 trace=True,
@@ -653,6 +669,11 @@ class PrefillDecodeModel:
                 ),
             )
             self.max_positions, self.supports_logits = dm.max_positions, dm.supports_logits
+            if drafter is not None:  # (the range's term for the draft section: DRAFTER_MB)
+                assert drafter.dram_added <= DRAFTER_MB << 20, (
+                    f"the draft section takes {drafter.dram_added >> 20} MiB of DRAM a chip, the decode range has "
+                    f"DRAFTER_MB = {DRAFTER_MB} for it"
+                )
             if self.on_decode_built is not None:
                 self.on_decode_built(self)
             if self.draft_steps is not None:

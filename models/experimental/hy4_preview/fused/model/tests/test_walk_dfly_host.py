@@ -222,14 +222,15 @@ class Drafter:
         return out
 
 
-def serve(wants, schedule, right, prompt=None, faults=None):
+def serve(wants, schedule, right, prompt=None, faults=None, chips=None):
     """A loop over conversations c = 0 .. (start 100 + 40 c, ``wants[c]`` tokens each) on pass layouts from
     ``schedule`` (list of (passes, widths): the conversations still running take the groups in order). prompt: {c:
     tokens fed through decode after the first block} (a prompt-forced block: every row a host token). A conversation
     drafts when it ran in the pass before (its source row: that pass's first row + accepted), else runs one row
     wide. ahead: when the next pass has the same layout and binding and no prompt-forced block. faults: {pass:
-    WalkDriver.fault}, ordered before that pass (taken by the next host-written one)."""
-    chips, drafter = DflyChips(), Drafter(right)
+    WalkDriver.fault}, ordered before that pass (taken by the next host-written one). chips: the emulated device
+    (default DflyChips(); model/tests/test_dfly_in_host.py runs the forms of a pass with a draft section on it)."""
+    chips, drafter = chips if chips is not None else DflyChips(), Drafter(right)
     wd = W.DflyWalkDriver(chips, log=lambda t: problems.append(t), drafter=drafter)
     problems = []
     convs = []

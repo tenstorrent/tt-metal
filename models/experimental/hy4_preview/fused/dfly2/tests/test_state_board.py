@@ -250,33 +250,41 @@ serving = pytest.mark.parametrize(
 )
 
 
-def build_serving(mesh_device):
+def build_serving(mesh_device, drafter=None, layers=None, split=None):
     """PrefillDecodeModel(dfly=True) in the workbench + pool form with the drafter's state attached INSIDE its build
     (PrefillDecodeModel.on_decode_built: the state's DRAM in the decode side's range, its L1 writes in the restore's
     image, the snapshot copies in the captured step). The latent eps is the prefill stack's (None: 1e-6, the
     mechanical configuration's backbone; spec 4.3 refuses another). On the mock: the workbench's two tensors handed
-    in, no stack. Returns (pdm, ds, paired, L1 a core before / after the state)."""
+    in, no stack. drafter: a fused/dfly2 section.py Drafter for the decode model (the paired layers are then its); layers,
+    split: the depth and expert split (default this file's HY4_DF3_LAYERS, HY4_DF3_SPLIT).
+    Returns (pdm, ds, paired, L1 a core before / after the state)."""
     from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
 
+    LAYERS_ = LAYERS if layers is None else int(layers)
     made = {}
 
     def attach(pdm):
         model = pdm.dm
-        paired = tuple(l for l in S.PAIRED if l < LAYERS) if LAYERS > max(S.PAIRED) else tuple(model.full[:5])
+        if model.drafter is not None:
+            paired = tuple(model.drafter.paired)
+        else:
+            paired = tuple(l for l in S.PAIRED if l < LAYERS_) if LAYERS_ > max(S.PAIRED) else tuple(model.full[:5])
         stream, _ = fusion_half(mesh_device)
         before = model.st.l1_bytes()
         ds = S.DraftState(model, stream, layers=paired)
         assert ds.attach() == list(paired), (paired, model.full)
         made.update(ds=ds, paired=paired, l1=(before, model.st.l1_bytes()))
 
-    kw = dict(layers=LAYERS, max_positions=SERVING_SEQ, dfly=True, keep_logits=True, mlp_split=SPLIT)
+    kw = dict(layers=LAYERS_, max_positions=SERVING_SEQ, dfly=True, keep_logits=True, mlp_split=split or SPLIT)
+    if drafter is not None:
+        kw["drafter"] = drafter
     if is_mock():
         from models.experimental.hy4_preview.fused.kv_store import device as kv_device
         from models.experimental.hy4_preview.fused.kv_store import frames as fr
         from models.experimental.hy4_preview.fused.projections import prepare as PP
 
-        full = sum(PP.is_full(n) for n in range(LAYERS))
-        lat = fr.Kind("latent", LAYERS, fr.LATENT.width, fr.LATENT.shard_bytes, fr.LATENT.row_stride)
+        full = sum(PP.is_full(n) for n in range(LAYERS_))
+        lat = fr.Kind("latent", LAYERS_, fr.LATENT.width, fr.LATENT.shard_bytes, fr.LATENT.row_stride)
         idx = fr.Kind("index", full, fr.INDEX.width, fr.INDEX.shard_bytes, 0)
         kw["stores"] = tuple(
             kv_device.allocate(mesh_device, fr.Store(kind, 1, SERVING_SEQ // fr.FRAME_TOKENS).geometry, 1)

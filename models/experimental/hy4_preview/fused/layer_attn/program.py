@@ -1197,9 +1197,20 @@ class AttnLayer:
         w.setdefault("pool", torch.zeros(HIDDEN, L.TILE))
         return w
 
-    def _group(self, build, units_of, lw, rect, hub, offsets, cores=None, stream=None, extra_defines=(), **kw):
+    def eps_defines(self, eps) -> list:
+        """The projections' define of the latent norms' eps (HY4P_NORM_EPS; none at the preview's 1e-6)."""
+        from models.experimental.hy4_preview.reference.attention import AttentionConfig as _AC
+
+        eps = float(eps)
+        return [("HY4P_NORM_EPS", f"{eps:.9g}f")] if eps != _AC().norm_eps else []
+
+    def _group(
+        self, build, units_of, lw, rect, hub, offsets, cores=None, stream=None, extra_defines=(), proj_kw=None, **kw
+    ):
         """A projection group for the whole mesh: its units on the first cores of ``rect`` (the hub aside), its hub
-        buffers at arena ``offsets`` on ``hub``, its stream a mesh tensor with a shard per chip."""
+        buffers at arena ``offsets`` on ``hub``, its stream a mesh tensor with a shard per chip. ``proj_kw``: the
+        group's own in place of the set's (set_weights(latent_eps=): another HY4P_NORM_EPS)."""
+        proj_kw = self.proj_kw if proj_kw is None else proj_kw
         fmt = self.fmt
         if stream is not None:  # (stream: the weight stream another program set of the layer already holds)
             weights = stream
@@ -1227,7 +1238,7 @@ class AttnLayer:
             rect=(x0, y0, x1, y1),
             hub_buffers={k: self.at(v) for k, v in offsets.items()},
             weights=weights,
-            **dict(self.proj_kw, defines=self.proj_kw["defines"] + list(extra_defines)),
+            **dict(proj_kw, defines=proj_kw["defines"] + list(extra_defines)),
             **kw,
         )
         need = prog.hub_buffer_bytes()
@@ -1264,12 +1275,19 @@ class AttnLayer:
             return lw
         return dataclasses.replace(lw, w_k=lw.w_k * self.latent_scale, w_v=lw.w_v * self.latent_scale)
 
-    def set_weights(self, lw: L.LayerWeights, free=True):
+    def set_weights(self, lw: L.LayerWeights, free=True, latent_eps=None):
         """The layer's projections (layout.layer_weights WITHOUT the input norm's weight folded in: x arrives
         normalised) as one mesh stream per group, a shard per chip, packed on the host: a stream holds
         layout.stored(w, fmt), which the tests' "exact arithmetic on the stored weights" is taken on.
-        free=False: the groups set before stay allocated (a LayerSet taken with layer_set() owns them)."""
+        free=False: the groups set before stay allocated (a LayerSet taken with layer_set() owns them).
+        latent_eps: this layer's latent norms' eps when it is not the set's (a DFly2 draft layer, spec 3.4 R5): its
+        query group's units are built with that HY4P_NORM_EPS (the other two groups as the set's), its kv norm with
+        that eps (kv_norm_eps; a P1 built for another layer needs the set's again: fused/model Stack._use)."""
         assert lw.full == self.full
+        query_kw = None
+        if latent_eps is not None and float(latent_eps) != self.latent_eps:
+            kept = [d for d in self.proj_kw["defines"] if d[0] != "HY4P_NORM_EPS"]
+            query_kw = dict(self.proj_kw, defines=kept + self.eps_defines(latent_eps))
         # A second program set (host=) reads the streams its host's groups hold ONLY when the host was given this
         # very weights object (the same layer, the same latent_scale); any other object gets streams of its own.
         # streams_from records the weights object the streams this set reads were packed from: a test compares it
@@ -1317,6 +1335,7 @@ class AttnLayer:
             dict(x=lay.q_x, out=lay.q_out, stat=lay.q_out, meta=lay.q_meta, status=lay.q_status),
             stream=held("query"),
             act_unicast=self.act_unicast,
+            proj_kw=query_kw,
             **rows_kw,
         )
         self.post = self._group(
@@ -1338,7 +1357,7 @@ class AttnLayer:
         if self.append is not None:  # the layer's kv norm weight goes where the latent row is finished
             if free and self.kv_norm is not None:
                 ttnn.deallocate(self.kv_norm)
-            self.set_kv_norm(lw.kv_norm, self.latent_eps)
+            self.set_kv_norm(lw.kv_norm, self.latent_eps if latent_eps is None else float(latent_eps))
             if self.full:  # the key LayerNorm's weight and bias go where the key row is finished
                 from models.experimental.hy4_preview.reference.indexer import IndexerConfig
 

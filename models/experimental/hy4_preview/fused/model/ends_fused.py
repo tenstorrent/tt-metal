@@ -341,7 +341,11 @@ class EndsIn:
         must then be slot 0 of a read pack with a fifth page (what the pass feeds).
         The DFly2 form (DecodeModel(dfly=True); walk.py dfly_walk): also "drafts": the draft page and "source": the
         host's source page (PageViews), "steps" empty; the read pack's slot 1 is then what the pass fed and slot 2
-        the rows' sources (HY4_IN_WALK == 2)."""
+        the rows' sources (HY4_IN_WALK == 2).
+        A DFly2 pass WITH a draft section (spec 3.6, WP6; walk.py dfly_in_walk / dfly_in_feed): "form": 3 (D-in, on
+        the drafter's fusion table: the walk, the 128-B broadcast, every chip's step page and "block": its BLOCK page
+        (a DRAM page of 16 uint32 a chip), "mask": the table id of a DRAFT row) or 4 (the verify's IN behind the
+        section: no walk, no step kernel; ``step`` None)."""
         if not self.sharded:
             assert walk is None, "the walk rides in the sharded table's gather (EndsIn(sharded=True))"
             return [self.program(ids, force, step)]
@@ -356,6 +360,8 @@ class EndsIn:
         hx, hy = mt.hub_core
         partial = a.at(st.hub_out)
         assert partial % 64 == 0
+        form = None if walk is None else int(walk.get("form", 2 if walk.get("drafts") is not None else 1))
+        assert form in (None, 1, 2, 3, 4), form
         sender_noc, staging, ready, bit = mt.x_source_args()
         ct = list(ttnn.TensorAccessorArgs(self.table).get_compile_time_args())
         ct += list(ttnn.TensorAccessorArgs(real(ids)).get_compile_time_args())
@@ -386,7 +392,9 @@ class EndsIn:
                 # (the DFly2 form, walk["drafts"] given: kernels/embed_hub.cpp HY4_IN_WALK == 2: the draft page and the
                 # host's source page in, the read pack's slots 1 (what the pass fed) and 2 (the rows' sources) out)
                 dfly = walk.get("drafts") is not None
-                assert step is not None and coord in steps and isinstance(ids, PageView) and ids.slot == 0
+                assert (step is None) == (form == 4) and isinstance(ids, PageView) and ids.slot == 0
+                assert form == 4 or coord in steps
+                assert dfly == (form >= 2), "the DFly2 forms carry the draft page and the host's source page"
                 assert (
                     ids.pack.slots >= (3 if dfly else 5) and ids.pack.page_words == ID_WORDS
                 ), "the read pack with its fed page (and, in the DFly2 form, its source page)"
@@ -395,15 +403,21 @@ class EndsIn:
                     if isinstance(t, PageView)
                     else ttnn.get_device_tensors(t)[chip].buffer_address()
                 )
-                pages = [dev(step.page)] + [dev(t) for t in walk["steps"]]
+                pages = ([] if step is None else [dev(step.page)]) + [dev(t) for t in walk["steps"]]
+                if form == 3:  # (the BLOCK page in the slot of the draft steps' first page: 0 in form 2)
+                    assert not walk["steps"] and walk.get("block") is not None
+                    pages.append(dev(walk["block"]))
                 assert len(pages) <= 3 and all(v % 64 == 0 for v in pages)
-                defines = mt.defines + [("HY4_IN_WALK", "2" if dfly else "1"), ("HY4_IN_WALK_ARGS", str(len(args)))]
+                defines = mt.defines + [("HY4_IN_WALK", str(form)), ("HY4_IN_WALK_ARGS", str(len(args)))]
                 args = args + [dev(walk["page"])] + pages + [0] * (3 - len(pages))
-                args += [mt.noc_word(step.core), mt.word_address(tp.W_GATHER)]
+                args += [0, 0] if step is None else [mt.noc_word(step.core), mt.word_address(tp.W_GATHER)]
                 if dfly:
                     assert not walk["steps"], "the DFly2 form has no draft steps' pages"
                     assert dev(walk["drafts"]) % 64 == 0 and dev(walk["source"]) % 64 == 0
                     args += [dev(walk["drafts"]), dev(walk["source"])]
+                if form == 3:
+                    assert 0 <= int(walk["mask"]) < self.vocab, (walk["mask"], self.vocab)
+                    args.append(int(walk["mask"]))
             rt[hx][hy] = args
             desc.kernels = [
                 ttnn.KernelDescriptor(
@@ -418,7 +432,8 @@ class EndsIn:
                     compiler_include_paths=mt.include_paths,
                 )
             ]
-            scratch = 320 if walk is None else 768  # (the walk: the root's pages 512 B, the three pages' images 192 B)
+            # (the walk: the root's pages 512 B, the three pages' images 192 B; form 3: 576 B and two images of 64 B)
+            scratch = 320 if walk is None else 768
             desc.cbs = [
                 ttnn.CBDescriptor(
                     total_size=scratch,
@@ -432,11 +447,13 @@ class EndsIn:
                 mt.add_reduce(desc, coord, targets if root else None, xn)
             sender = Sender(self.mesh, coord, mt.sender_core(coord), mt.word_address(tp.W_READY), mt.wait_limit)
             if root:
-                # (64 bytes, the 8 ids, into the first words of every chip's partial; the root's own by a NoC copy)
+                # (64 bytes, the 8 ids, into the first words of every chip's partial; the root's own by a NoC copy;
+                # form 3: 128 bytes, the table ids | positions | sources | starts)
+                nbytes = (8 if form == 3 else 4) * ID_WORDS
                 op = sender.op(
                     mt.staging_address,
-                    4 * ID_WORDS,
-                    4 * ID_WORDS,
+                    nbytes,
+                    nbytes,
                     mt.hub_core,
                     partial,
                     mt.word_address(tp.W_X),
@@ -461,7 +478,7 @@ class EndsIn:
         io += step.io() if step is not None else []
         if walk is not None:
             io += [real(walk["page"])] + [real(t) for t in walk["steps"]]
-            io += [real(walk[k]) for k in ("drafts", "source") if walk.get(k) is not None]
+            io += [real(walk[k]) for k in ("drafts", "source", "block") if walk.get(k) is not None]
         io = [t for n, t in enumerate(io) if isinstance(t, ttnn.Tensor) and not any(t is u for u in io[:n])]
         return io, mesh_desc
 
