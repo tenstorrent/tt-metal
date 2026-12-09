@@ -157,6 +157,20 @@ class VisionTransformer(LightweightModule):
         Returns:
             ttnn.Tensor: Output tensor
         """
+        # Key-padding mask: rows >= unpadded_seq_len are padding and must not be attended to (HF has no such rows)
+        attn_mask = None
+        if unpadded_seq_len < x.shape[-2]:
+            S = x.shape[-2]
+            m = torch.zeros(1, 1, S, S)
+            m[..., unpadded_seq_len:] = float("-inf")
+            attn_mask = ttnn.from_torch(
+                m,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.args.mesh_device,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.args.mesh_device),
+            )
+        self.args.vision_attn_mask = attn_mask
         # Forward through each block
         deepstack_feature_list = []
         for i, block in enumerate(self.blocks):
@@ -169,6 +183,9 @@ class VisionTransformer(LightweightModule):
                 idx = self.deepstack_visual_indices.index(i)
                 deepstack_feature_list.append(self.deepstack_merger_list[idx](x[:, :, :unpadded_seq_len, :]))
 
+        if attn_mask is not None:
+            ttnn.deallocate(attn_mask)
+        self.args.vision_attn_mask = None
         # Merge patches - first remove any sequence length padding
         x = x[:, :, :unpadded_seq_len, :]
         x = self.patch_merger(x)

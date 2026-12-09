@@ -175,7 +175,7 @@ class VisionAttention(LightweightModule):
                 qkv_bias,
                 device=self.mesh_device,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
-                dtype=ttnn.bfloat8_b,
+                dtype=ttnn.bfloat16,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 layout=ttnn.TILE_LAYOUT,
                 cache_file_name=cache_name("wqkv_bias_prefill_sharded"),
@@ -228,7 +228,7 @@ class VisionAttention(LightweightModule):
 
         self.wqkv = ttnn.as_tensor(
             qkv_cat,
-            dtype=ttnn.bfloat8_b,
+            dtype=self.dtype,
             layout=ttnn.TILE_LAYOUT,
             device=self.mesh_device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -324,7 +324,7 @@ class VisionAttention(LightweightModule):
                 self.state_dict[f"{wo_str}.bias"],
                 device=self.mesh_device,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
-                dtype=self.dtype,
+                dtype=ttnn.bfloat16,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 layout=ttnn.TILE_LAYOUT,
                 cache_file_name=cache_name("wo_bias_prefill_sharded"),
@@ -375,9 +375,9 @@ class VisionAttention(LightweightModule):
         xqkv_fused = ttnn.linear(
             x_11SH,
             self.wqkv,
-            dtype=self.activation_dtype,
+            dtype=ttnn.bfloat16,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            compute_kernel_config=self.li_qkv_prefill_compute_kernel_cfg,
+            compute_kernel_config=self.compute_kernel_config_hifi4,
             program_config=self.xqkv_prefill_progcfg(seq_len),
         )
 
@@ -447,20 +447,14 @@ class VisionAttention(LightweightModule):
         )
         ttnn.deallocate(k_heads_1KSD_pre_rot)
 
-        q_heads_1QSD_8b = ttnn.typecast(q_heads_1QSD, dtype=ttnn.bfloat8_b)
-        ttnn.deallocate(q_heads_1QSD)
-
-        k_heads_1KSD_8b = ttnn.typecast(k_heads_1KSD, dtype=self.kv_cache_dtype)
-        ttnn.deallocate(k_heads_1KSD)
-
-        v_heads_1VSD_8b = ttnn.typecast(v_heads_1VSD, dtype=ttnn.bfloat8_b)
-        ttnn.deallocate(v_heads_1VSD)
+        # Vision attention stays in bf16: bf8 q/k/v (shared exponents over the massive-norm patch tokens) and bf16
+        # accumulation compound over the 27 blocks (image embeds PCC 0.88 vs HF; bf16 reaches 0.989).
 
         # SDPA
         if chunk_start_idx is not None:
             # todo)) the use of chunked SDPA seem to imply the use of kv_cache (as keys_BKSD and values_BKSD are associated with kv_cache); Is this correct?
             attn_output_84SD = ttnn.transformer.chunked_scaled_dot_product_attention(
-                q_heads_1QSD_8b,
+                q_heads_1QSD,
                 keys_BKSD,
                 values_BKSD,
                 page_table,
@@ -473,19 +467,20 @@ class VisionAttention(LightweightModule):
             )
         else:
             attn_output_84SD = ttnn.transformer.scaled_dot_product_attention(
-                q_heads_1QSD_8b,
-                k_heads_1KSD_8b,
-                v_heads_1VSD_8b,
+                q_heads_1QSD,
+                k_heads_1KSD,
+                v_heads_1VSD,
                 is_causal=False,
+                attn_mask=getattr(self.configuration, "vision_attn_mask", None),
                 scale=self.scale,
-                compute_kernel_config=self.sdpa_prefill_compute_kernel_cfg,
+                compute_kernel_config=self.compute_kernel_config_hifi4,
                 program_config=self.configuration.get_attn_sdpa_program_config(Mode.PREFILL, seq_len, None, None),
             )
 
         # deallocate keys and values
-        ttnn.deallocate(q_heads_1QSD_8b)
-        ttnn.deallocate(k_heads_1KSD_8b)
-        ttnn.deallocate(v_heads_1VSD_8b)
+        ttnn.deallocate(q_heads_1QSD)
+        ttnn.deallocate(k_heads_1KSD)
+        ttnn.deallocate(v_heads_1VSD)
 
         attn_output_1QSD = ttnn.reshape(attn_output_84SD, [1, self.n_local_heads, -1, self.padded_head_dim])
 
@@ -505,8 +500,8 @@ class VisionAttention(LightweightModule):
         output_11SH = ttnn.linear(
             attn_output_11SH,
             self.wo,
-            compute_kernel_config=self.li_o_prefill_compute_kernel_cfg,
-            dtype=self.activation_dtype or ttnn.bfloat8_b,
+            compute_kernel_config=self.compute_kernel_config_hifi4,
+            dtype=ttnn.bfloat16,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             program_config=self.model_config["VISION_WO_PREFILL_PROGCFG"](seq_len),
         )

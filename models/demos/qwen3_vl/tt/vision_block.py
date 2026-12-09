@@ -52,6 +52,7 @@ class VisionBlock(LightweightModule):
             state_dict=state_dict,
             weight_cache_path=weight_cache_path,
             layer_num=layer_num,
+            dtype=dtype,
         )
         self.attention_norm = LayerNorm(
             device=mesh_device,

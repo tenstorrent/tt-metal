@@ -69,8 +69,8 @@ class PatchMerger(LightweightModule):
         self.w1 = as_weight_tensor("linear_fc1", dtype, self.mlp_size, self.mlp_size)
         # Second layer: hidden_size -> out_dim
         self.w2 = as_weight_tensor("linear_fc2", dtype, self.mlp_size, args.hf_config.vision_config.out_hidden_size)
-        self.b1 = as_bias_tensor("linear_fc1", dtype, self.mlp_size)
-        self.b2 = as_bias_tensor("linear_fc2", dtype, args.hf_config.vision_config.out_hidden_size)
+        self.b1 = as_bias_tensor("linear_fc1", ttnn.bfloat16, self.mlp_size)
+        self.b2 = as_bias_tensor("linear_fc2", ttnn.bfloat16, args.hf_config.vision_config.out_hidden_size)
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
         # Apply RMSNorm
@@ -93,17 +93,19 @@ class PatchMerger(LightweightModule):
             x,
             self.w1,
             bias=self.b1,
-            activation="gelu",
-            compute_kernel_config=self.args.compute_kernel_config_hifi2_fp16,
+            compute_kernel_config=self.args.compute_kernel_config_hifi4,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+
+        # exact GELU: the fused approximation costs accuracy
+        x = ttnn.gelu(x, fast_and_approximate_mode=False)
 
         # Second linear
         x = ttnn.linear(
             x,
             self.w2,
             bias=self.b2,
-            compute_kernel_config=self.args.compute_kernel_config_hifi2_fp16,
+            compute_kernel_config=self.args.compute_kernel_config_hifi4,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         return x
