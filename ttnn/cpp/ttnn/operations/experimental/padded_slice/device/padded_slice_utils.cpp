@@ -7,7 +7,7 @@
 #include <bit>
 #include <cstdint>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 
 using namespace tt::tt_metal;
 
