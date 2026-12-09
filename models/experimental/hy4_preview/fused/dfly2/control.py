@@ -29,8 +29,14 @@ fp32 tensor bit for bit: fused/dfly2/tests/test_weights_host.py):
                 stream), "bfp8" its BFP8 copy (EndsHead's head_stream(dtype=bfloat8_b): ttnn's host packing of the
                 BF16 values, runs of 16 consecutive ids)
 
-What it does not model: the device's arithmetic (accumulation order, the multiplier's fidelity), the BF16 of the
-sublayers' outputs between programs, our picks against the reference's (U5). Spec section 5's ownership table.
+    keys        (WP5, spec section 10) ``key_bits``: the RoPE part of every key the draft layers' attention reads (the
+                history rows and the block's own rows) cut toward zero to that many significant bits (``rope_cut``):
+                the LoFi QK^T multiply reads K as its SrcA operand with 5 bits; the FP8 latent part (<= 4 bits) passes.
+                ON (5) wherever the control stands for the device's draft section; None, the plain control (reported)
+
+What it does not model: the device's arithmetic (accumulation order; of the multiplier's fidelity only the keys' cut,
+``key_bits``: not the queries', not the other matmuls'), the BF16 of the sublayers' outputs between programs, our
+picks against the reference's (U5). Spec section 5's ownership table.
 
 WP2's proof against the fp32 reference (spec revision 3, ruling (c)) is ``tensor_bound`` / ``bound_failures``: a
 tensor bound on random inputs (z PCC, c PCC with ``prev`` forced to the reference's ids, no differing id that the
@@ -138,12 +144,39 @@ def latent_pack(mode: str = "nearest", latent_scale=None, flush: bool = True):
     return pack
 
 
-def z_control(model: D.Hy4Dfly2, x, positions, stores, indices, pack=None, count=None, record=None):
+# ---- the keys as the LoFi QK^T multiply reads them (spec section 10) -----------------------------------------------
+KEY_BITS = 5  # LoFi: SrcA (K) bits 1..5 (fused/fidelity/GUIDE.md section 1)
+
+
+def trunc_sig(x: torch.Tensor, bits: int) -> torch.Tensor:
+    """``bits`` significant bits (the leading one included), toward zero; 0, inf, nan pass."""
+    m, e = torch.frexp(x.double())
+    m = torch.trunc(m * (1 << bits)) / (1 << bits)
+    return torch.ldexp(m, e).to(x.dtype)
+
+
+def rope_cut(rows: torch.Tensor, bits: int = KEY_BITS, latent: int = LATENT) -> torch.Tensor:
+    """Store rows [.., latent + rope] (576: k_pass 512 | k_rope 64) with the BF16 RoPE part (cols latent ..) cut to
+    ``bits`` significant bits toward zero, as the LoFi QK^T reads K; the e4m3 latent part has <= 4 significant bits
+    and passes unchanged. A new tensor of ``rows``' dtype."""
+    out = rows.clone()
+    out[..., latent:] = trunc_sig(rows[..., latent:].float(), bits)
+    return out
+
+
+def z_control(model: D.Hy4Dfly2, x, positions, stores, indices, pack=None, count=None, record=None, key_bits=None):
     """z [W, hidden] of the draft layers on the device's inputs, as the device's section computes it (spec WP5 proof
     (1)): x as the host feeds it (BF16), the scratch rows through ``pack`` (latent_pack; None: as computed: the
     fp32 reference's form), the history rows ``stores`` as the store holds them (the caller's), z BF16 as the hub
     takes it. ``model``: control_model(..) (the stored formats) or the fp32 reference. ``stores`` are written into
-    (pass copies)."""
+    (pass copies). ``key_bits`` (spec section 10; None: the plain control): the RoPE part of the history rows and of
+    the block's own rows (behind ``pack``) cut toward zero to that many significant bits (``rope_cut``) -- the keys
+    as the device's LoFi QK^T reads them; ``stores`` are then cut into copies and not written."""
+    if key_bits is not None:
+        latent = model.cfg.attention.kv_lora_rank
+        stores = [rope_cut(s, key_bits, latent) for s in stores]
+        inner = pack if pack is not None else (lambda rows: rows)
+        pack = lambda rows: rope_cut(inner(rows), key_bits, latent)
     with torch.no_grad():
         z = model.forward_layers(
             bf16(x), torch.as_tensor(positions), stores, indices, latents=pack, count=count, record=record

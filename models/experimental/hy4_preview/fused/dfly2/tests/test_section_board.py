@@ -21,7 +21,9 @@ broadcast, z to DRAM), x host-fed, the BLOCK page host-written. The mechanical c
         draft taken as accepted so that the sections' source rows are 0, 0, 3 and 6; each block's z read back (the
         root's DRAM copy) against the host control (control.py:
         the stored formats, the FP8 pack of the scratch rows, the history rows as the store holds them, the draft
-        layers' eps): PCC >= 0.999 on every row, and against the fp32 reference >= 0.997; the three PCCs and the
+        layers' eps, the keys' RoPE part cut to 5 significant bits as the LoFi QK^T reads them: key_bits=5, spec
+        section 10): PCC >= 0.999 on every row; against the fp32 reference >= 0.997 at 6 layers or fewer (above,
+        reported only: spec section 10 ruling 3); the PCCs against the plain control (key_bits None) and the
         scratch rows against the control's packed rows reported; the drop counter 0 on every chip. The history and
         every device read run once BEFORE the host control's load (136 s): the latent store is read whole through the
         mesh composer (section.store_image; one read a block, behind Z), the only host read of an fp8_e4m3 tensor;
@@ -202,6 +204,11 @@ def pcc(a, b) -> float:
 
 # ---------------------------------------------------------------------------------------------------------------
 BLOCKS = (1, 4, 7, 2)  # test_section's blocks; the source rows of their sections: 0, 0, 3, 6
+# test_section's gates (spec section 10): z against the control with the keys' 5-bit cut on every row; against the
+# fp32 reference only at 6 layers or fewer (at 78 the cut alone takes it to 0.997: reported, WP9 prices the loss)
+KEY_BITS = C.KEY_BITS
+GATE_CTRL, GATE_FP32 = 0.999, 0.997
+GATE_FP32_ON = LAYERS <= 6
 # test_section's model: one frame (8,192 positions) while its positions (HISTORY + the blocks) fit in it
 SECTION_POSITIONS = 8192 if HISTORY + sum(BLOCKS) <= 8192 else MAX_POSITIONS
 
@@ -303,21 +310,25 @@ def test_section(mesh_device, count):
         positions = torch.arange(a, a + W)
         indices = D.block_indices(source.cfg, picks, a, W)  # (one list a draft layer: spec 1.4)
         rec = []
+        z_k5 = C.z_control(ctrl, x[:W], positions, stores, indices, pack, dr.n, key_bits=KEY_BITS)
         z_ctrl = C.z_control(ctrl, x[:W], positions, [s.clone() for s in stores], indices, pack, dr.n, rec)
         z_ref = C.z_control(ref, x[:W], positions, [s.clone() for s in stores], indices, None, dr.n)
+        r6 = lambda v: [round(u, 6) for u in v]
+        rows_k5 = [pcc(z_dev[r], z_k5[r]) for r in range(W)]
         rows_ctrl = [pcc(z_dev[r], z_ctrl[r]) for r in range(W)]
         rows_ref = [pcc(z_dev[r], z_ref[r]) for r in range(W)]
-        rows_cr = [pcc(z_ctrl[r], z_ref[r]) for r in range(W)]
+        rows_k5r = [pcc(z_k5[r], z_ref[r]) for r in range(W)]
         sc = [pcc(scratch[i], pack(rec[i].latent)) for i in range(dr.n)]
         logger.info(
             f"HY4_DF5 z {label} block of {W} at {a} (source row {src}, history {[len(p) for p in picks]}): PCC by row "
-            f"device / control {[round(v, 6) for v in rows_ctrl]}, device / fp32 {[round(v, 6) for v in rows_ref]}, "
-            f"control / fp32 {[round(v, 6) for v in rows_cr]}; scratch rows device / control's pack by layer "
-            f"{[round(v, 6) for v in sc]}; verify ids {ids}, accepted {acc}"
+            f"device / control+K{KEY_BITS} {r6(rows_k5)} (gate {GATE_CTRL}), device / control {r6(rows_ctrl)}, "
+            f"device / fp32 {r6(rows_ref)} ({'gate ' + str(GATE_FP32) if GATE_FP32_ON else 'reported'}), "
+            f"control+K{KEY_BITS} / fp32 {r6(rows_k5r)}; scratch rows device / control's pack by layer {r6(sc)}; "
+            f"verify ids {ids}, accepted {acc}"
         )
-        if min(rows_ctrl) < 0.999:
-            failed.append(f"W {W}: z / control {min(rows_ctrl):.6f}")
-        if min(rows_ref) < 0.997:
+        if min(rows_k5) < GATE_CTRL:
+            failed.append(f"W {W}: z / control+K{KEY_BITS} {min(rows_k5):.6f}")
+        if GATE_FP32_ON and min(rows_ref) < GATE_FP32:
             failed.append(f"W {W}: z / fp32 {min(rows_ref):.6f}")
         if a - 1 >= topk and any(len(p) != topk for p in picks):  # (a choice, not every position below a)
             failed.append(f"W {W} at {a}: the source row's picks {[len(p) for p in picks]}, not {topk} each")

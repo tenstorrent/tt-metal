@@ -10,6 +10,9 @@ pytest of this work (spec section 6).
               append's half step + cut, where host_fp8_rows rounds them to even), the reader's flush of subnormals, latent_scale on k_pass only
   hooks       reference forward_layers(latents=, count=): None is the reference as it was, the hook's rows are the
               ones the store holds and the block's later rows read, count stops behind that many layers
+  keys        control.trunc_sig / rope_cut / z_control(key_bits=) (spec section 10): the cut toward zero to 5
+              significant bits for both signs, a value of <= 5 bits unchanged; the RoPE part only; key_bits None
+              bit-equal to the control without the option, 5 equal to the plain control fed the cut rows by hand
   block       section.block_words: the BLOCK page's words (src 0 .. 7, NONE as 0xFFFFFFFF, start 8 .. 15)
   sites       Drafter.site_indices: a draft layer's attention site even, its MLP site odd, Z behind them, the
               backbone's 2 N + 1 skipped (the site chain's parity)
@@ -221,6 +224,102 @@ def test_z_control_rounds_x_and_z():
     z = C.z_control(model, x, positions, [s.clone() for s in stores], indices)
     want = model.forward_layers(C.bf16(x), positions, [s.clone() for s in stores], indices)
     assert torch.equal(z, C.bf16(want))
+
+
+# ---------------------------------------------------------------------------------------------------------- keys
+def bits_of(t: torch.Tensor) -> torch.Tensor:
+    return t.float().contiguous().view(torch.int32)
+
+
+def same(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Bit-equal (NaN rows included)."""
+    return a.shape == b.shape and torch.equal(bits_of(a), bits_of(b))
+
+
+def sig_bits(v: torch.Tensor) -> torch.Tensor:
+    """The significant bits of each normal fp32 value (0 for 0): 24 less the trailing zeros of its 24-bit mantissa."""
+    u = bits_of(v).long() & 0x7FFFFFFF
+    m = (u & 0x7FFFFF) | (1 << 23)
+    tz, alive = torch.zeros_like(m), torch.ones_like(m, dtype=torch.bool)
+    for b in range(24):
+        alive &= ((m >> b) & 1) == 0
+        tz += alive.long()
+    return torch.where(u == 0, torch.zeros_like(m), 24 - tz)
+
+
+def test_trunc_sig_toward_zero():
+    g = torch.Generator().manual_seed(4)
+    v = C.bf16(torch.randn(4096, generator=g) * torch.exp(3 * torch.randn(4096, generator=g)))
+    v[:4] = torch.tensor([0.0, -0.0, 1.0, -1.0])
+    t = C.trunc_sig(v, 5)
+    assert (sig_bits(t) <= 5).all()
+    nz = v != 0
+    assert torch.equal(torch.sign(t[nz]), torch.sign(v[nz])) and (t.abs() <= v.abs()).all(), "not toward zero"
+    # the largest 5-bit magnitude not above |v|: one step of the 5th bit more lies above |v|
+    _, e = torch.frexp(v.double())
+    step = torch.ldexp(torch.ones_like(v.double()), e - 5)
+    assert ((t.abs().double() + step)[nz] > v.abs().double()[nz]).all()
+    # toward zero for both signs: symmetric in the sign, up for negatives, down for positives
+    assert torch.equal(C.trunc_sig(-v, 5), -t)
+    neg = v < 0
+    assert neg.any() and (t[neg] >= v[neg]).all() and (t[~neg] <= v[~neg]).all()
+    assert (t[neg] > v[neg]).any() and (t[v > 0] < v[v > 0]).any()
+    # a value with <= 5 significant bits is unchanged
+    few = sig_bits(v) <= 5
+    assert few.any() and (~few).any() and torch.equal(t[few], v[few])
+    exact = torch.tensor([0.75, -0.75, 31.0, -31.0, -1.9375 * 2**-10, 2.0**-30])
+    assert torch.equal(C.trunc_sig(exact, 5), exact)
+    assert torch.equal(
+        C.trunc_sig(torch.tensor([33.0, -33.0, 1.984375, -1.984375]), 5), torch.tensor([32.0, -32.0, 1.9375, -1.9375])
+    )
+    odd = C.trunc_sig(torch.tensor([float("inf"), -float("inf"), float("nan")]), 5)
+    assert odd[0] == float("inf") and odd[1] == -float("inf") and torch.isnan(odd[2])
+
+
+def test_rope_cut_touches_the_rope_part_only():
+    r = C.latent_pack("nearest")(rows(seed=2))
+    cut = C.rope_cut(r, 5)
+    assert cut.dtype == r.dtype and same(cut[:, : C.LATENT], r[:, : C.LATENT])
+    assert same(cut[:, C.LATENT :], C.trunc_sig(r[:, C.LATENT :], 5))
+    assert not same(cut[:, C.LATENT :], r[:, C.LATENT :])
+    # (the e4m3 latent part has <= 4 significant bits: a cut over the whole row would not move it either)
+    assert same(C.trunc_sig(r[:, : C.LATENT], 5), r[:, : C.LATENT])
+    assert same(C.rope_cut(cut, 5), cut)
+
+
+def test_z_control_key_bits():
+    model = small_model()
+    x, positions, stores, indices = block_inputs(model)
+    latent = model.cfg.attention.kv_lora_rank
+    pack = C.bf16  # (the small model's rows: no FP8 pack; the RoPE part BF16 as the store holds it)
+    cut = lambda t: C.rope_cut(t, 5, latent)
+    # None: bit-equal to the control without the option; the caller's stores written as before
+    s0, s1 = [s.clone() for s in stores], [s.clone() for s in stores]
+    z0 = C.z_control(model, x, positions, s0, indices, pack)
+    z1 = C.z_control(model, x, positions, s1, indices, pack, key_bits=None)
+    assert same(z0, z1) and all(same(a, b) for a, b in zip(s0, s1))
+    assert not same(s0[0], stores[0])
+    # 5: the plain control fed the cut history rows and the pack followed by the cut; the caller's stores untouched
+    s5, rec5, rech = [s.clone() for s in stores], [], []
+    z5 = C.z_control(model, x, positions, s5, indices, pack, record=rec5, key_bits=5)
+    assert all(same(a, b) for a, b in zip(s5, stores)), "key_bits wrote the caller's stores"
+    hand = [cut(s) for s in stores]
+    zh = C.z_control(model, x, positions, hand, indices, lambda v: cut(pack(v)), record=rech)
+    assert same(z5, zh) and not same(z5, z0)
+    for i, layer in enumerate(rech):
+        assert same(hand[i][positions], cut(pack(layer.latent))), i
+    # only the RoPE part moves: the history rows' latent part reaches the attention as it was, and keys whose RoPE
+    # part already has <= 5 bits give the same z with and without the option
+    hist = int(positions[0])  # (``hand`` holds the block's rows behind it now)
+    for h, s in zip(hand, stores):
+        assert same(h[:hist, :latent], s[:hist, :latent]) and not same(h[:hist, latent:], s[:hist, latent:])
+    za = C.z_control(model, x, positions, [cut(s) for s in stores], indices, lambda v: cut(pack(v)))
+    zb = C.z_control(model, x, positions, [cut(s) for s in stores], indices, lambda v: cut(pack(v)), key_bits=5)
+    assert same(za, zb)
+    # no pack (the fp32 reference's form): the cut on the rows as computed
+    zn = C.z_control(model, x, positions, [s.clone() for s in stores], indices, None, key_bits=5)
+    zm = C.z_control(model, x, positions, [cut(s) for s in stores], indices, cut)
+    assert same(zn, zm)
 
 
 # ---------------------------------------------------------------------------------------------------------- block
