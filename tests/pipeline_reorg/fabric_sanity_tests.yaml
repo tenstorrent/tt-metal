@@ -23,7 +23,7 @@
     run_t3000_ttfabric_tests
   skus:
     wh_llmbox_civ2:
-      timeout: 30
+      timeout: 18  # test step 354-653s on 7 nightly main runs
   team: scaleout
   budget_type: sanity
   owner_id: U06US5C7M7X # Sean Nijjar
@@ -39,7 +39,7 @@
     TT_METAL_DISABLE_MULTI_AERISC=1 ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="Fabric1D*Fixture.*"
   skus:
     bh_quietbox_2:
-      timeout: 15
+      timeout: 4  # test step 49-112s on 6 nightly main runs
     # bh_p300:
     #   timeout: 15
   team: scaleout
@@ -66,9 +66,9 @@
   cmd: TT_METAL_DEVICE_PROFILER=1 TRACY_NO_INVARIANT_CHECK=1 ./tests/scripts/run_moreh_microbenchmark.sh
   skus:
     wh_n300_perf:
-      timeout: 5
+      timeout: 2  # test step 30-38s on 6 nightly main runs
     bh_p150_perf:
-      timeout: 5
+      timeout: 2  # test step 58-60s on 7 nightly main runs
   team: scaleout
   budget_type: sanity
   owner_id: U06MJ6CVCGZ # Yu Gao
