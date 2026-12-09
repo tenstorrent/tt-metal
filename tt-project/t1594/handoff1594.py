@@ -13,7 +13,7 @@ def task(n): return "[task #%d](%s/tree/fasth3-opt/tt-project/t%d)" % (n, GH, n)
 def commit(sha): return "[%s](%s/commit/%s)" % (sha[:12], GH, sha)
 TASK, T1467, T1593, T1588 = task(1594), task(1467), task(1593), task(1588)
 BUILT = commit("ba296b215de653fbed0076d0a75e3e1915e176db")
-TIP = commit("a29b7b89691c78f625dd18c3b71074ef6ae9e077")
+TIP = commit("2b2e9aef9905499cecc1064828a3476871e5bde4")
 LANE = "/home/smarton/fasth3-d26u08"
 D = "/home/smarton/fasth3/data/t1594"
 JOBLINE = ("`ttp lock yyz2-d26u08 -- ssh -o BatchMode=yes yyz2-d26u08 " + LANE +
@@ -139,7 +139,7 @@ TIP_FOLLOWUP = {
     "title": "yyz2-d26u08 lane: rebuild the tree at the ltx-rt tip, proof clip and seconds row again",
     "spec": "The yyz2-d26u08 lane (" + LANE + ", lock yyz2-d26u08, FastH3 task 1594: tt-project/t1594/NOTES.md) is "
             "READY with its build at ltx-rt commit ba296b215de653fbed0076d0a75e3e1915e176db. Rebuild its tree at the "
-            "ltx-rt tip a29b7b89691c78f625dd18c3b71074ef6ae9e077 on the box at nice 19 with a low job count (message "
+            "ltx-rt tip 2b2e9aef9905499cecc1064828a3476871e5bde4 on the box at nice 19 with a low job count (message "
             "id 3897), as task 1588's tipstage1588.sh and tip1588.sh do on yyz2-d30u08 (read them, run copies in your "
             "own folder). Then run the Flash proof clip again under `ttp lock yyz2-d26u08` (tt-project/t1594/"
             "reproof1594.sh shows the job line; new labels), require blx04's bytes (frames 0b9816e082610250), take a "
@@ -182,12 +182,13 @@ def prooftail(d):
     s = rows[2]
     print("second job %s: the same bytes again (latent %s, frames %s), %s s warm at host load %s"
           % (s["job"], s["latent_sha256"], s["frames_sha256"], sec(s.get("call_s")), load_of(s)))
-    print("history: until 03:07 EST 12-09 this box gave six different clips for this request in three jobs (luma PSNR "
-          "26.94 dB against blx04's clip, first difference in the first denoise forward on all 32 chips); Quad's task "
-          "15473 worked on chip 05:00.0 after that. Rows or pairs made on this box before %s must not be used." % now())
+    print("history: until 04:10 EST 12-09 this box gave ten different clips for this request in five jobs (luma PSNR "
+          "26.94 dB against blx04's clip, first difference in the first denoise forward on all 32 chips); Quad worked on chip "
+          "05:00.0 (NOC data fault, ticket DIIM-915) in between. Rows or pairs made on this box before %s must not be used." % now())
 
 
 def ready(d, dest):
+    import wait1594 as w   # the texts of run 6153 (ten renders, six notes to Quad)
     rows, loads, verdict = rows_of(d + "/REPROOF.txt")
     assert verdict.startswith("BYTES_EQUAL") and len(rows) >= 3, verdict
     r, s = rows[1], rows[2]
@@ -214,11 +215,10 @@ def ready(d, dest):
         "- Warm seconds a clip: " + secs + "; blx04: " + BLX_S + ".\n"
         + ("- Both jobs ran at a host load over 16, so the seconds row is retaken with the rebuild at the tip; job "
            "p1-071202 gave 15.08 s at load 12.2 earlier.\n" if high else "")
-        + "- History: until 03:07 EST the box gave six different clips for this one request in three jobs (luma PSNR "
-        "26.94 dB against blx04; first difference in the first denoise forward, on all 32 chips). Quad's task 15473 "
-        "then worked on chip 05:00.0 (tray 1, ASIC 5; NOC data fault); at our last read its status was `"
-        + st.get("quad15473", "not read") + "`, with " + st.get("ledger_above_8501", "0") + " later entries of the "
-        "box's change ledger naming vdd_min or Gen4. We did not test which change fixed it. Rows or pairs made on this "
+        + "- History: until 04:10 EST the box gave ten different clips for this one request in five jobs (luma PSNR "
+        "26.94 dB against blx04; first difference in the first denoise forward, on all 32 chips). Quad found a NOC "
+        "data fault on chip 05:00.0 (tray 1, ASIC 5; ticket DIIM-915) and worked on it. The last line of our watch: `"
+        + gate + "`. We did not test which change fixed it. Rows or pairs made on this "
         "box before " + when + " must not be used.\n"
         "- The build is at " + BUILT + ", not at the tip " + TIP + ": a follow-up rebuilds it there.\n"
         + STATE + SETUP
@@ -233,26 +233,25 @@ def ready(d, dest):
         + " at host load " + str(l2) + " | " + BLX_S + " |\n"
         + ("| seconds a forward | " + sec(fwd) + " | | 2.22 |\n" if fwd else "")
         + "\n- Seconds across boxes are relative: blx04 was under a much higher host load.\n"
-        + DIAG.replace("holds the box's lock since 03:07 EST", "took the box's lock at 03:07 EST")
-        .replace("has a NOC data fault and its tray test runs", "had a NOC data fault and its tray test ran")
+        + w.DIAG2
         + "\n**READY**: lane folder `" + LANE + "`, marker `" + LANE + "/READY` (lock `yyz2-d26u08`), build at "
         + BUILT + ". Posted as `READY: yyz2-d26u08`. The marker's text:\n\n```\n" + text + "\n```\n"
-        + QUAD)
+        + w.QUAD2)
     concl = ("yyz2-d26u08 renders the proof clip like blx04: bytes equal (frames " + r["frames_sha256"] + ") in two "
              "jobs in a row, " + secs + "; READY since " + when + ", marker " + LANE + "/READY, build at ltx-rt commit "
-             "ba296b215de6 (not the tip). Before Quad's chip work of 03:07 EST it gave six different clips for the "
+             "ba296b215de6 (not the tip). Before Quad's chip work it gave ten different clips for the "
              "request: rows made on it before " + when + " must not be used")
     m = dict(METRICS, bytes_match_blx04=True, ready=True, ready_since=when,
              proof_clip_warm_s_yyz2_d26u08=r.get("call_s"), proof_clip_host_load1=l1,
              second_job_warm_s=s.get("call_s"), second_job_host_load1=l2,
-             renders_of_one_request_distinct="6 of 6 before 03:07 EST; 2 of 2 equal to blx04 after")
+             renders_of_one_request_distinct="10 of 10 before 04:11 EST 12-09; 2 of 2 equal to blx04 after")
     if fwd: m["s_per_forward"] = fwd
     write(dest, {
         "status": "done", "outcome": "kept",
         "summary": "yyz2-d26u08 is a READY FastH3 device lane since " + when + ". Tree at ltx-rt commit ba296b215de6, "
                    "56 weight files sha256-equal to blx04's list, 93 G of caches. The Flash proof clip equals blx04's "
-                   "bytes in two jobs in a row: " + secs + "; blx04 " + BLX_S + ". Until 03:07 EST the box gave six "
-                   "different clips for the request (luma PSNR 26.94 dB); Quad's task 15473 worked on chip 05:00.0 in "
+                   "bytes in two jobs in a row: " + secs + "; blx04 " + BLX_S + ". Until 04:10 EST the box gave ten "
+                   "different clips for the request (luma PSNR 26.94 dB); Quad worked on chip 05:00.0 in "
                    "between. The marker is " + LANE + "/READY; the READY note is posted and o634's receipt recorded.",
         "message": msg, "conclusion": concl,
         "cells": {"state": "passed: 32 chips answer, lane on the root disk, shared with Quad under the lock",
@@ -271,6 +270,9 @@ def main():
     if mode == "ready" and len(sys.argv) == 4: return ready(sys.argv[2], sys.argv[3])
     if mode not in ("wait", "done") or len(sys.argv) != 2:
         sys.exit(__doc__)
+    # Since run 6153 the wait and its fallback are wait1594.py's: this wait started proof jobs by itself, which
+    # the update of 04:15 EST 12-09 forbids until Quad says its NOC tests pass on chip 05:00.0.
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "wait1594.py"), mode])
     run = os.environ["TTP_RUN_DIR"]
     body = STATE + SETUP + ROWS_BAD + DIAG + READY_NO + QUAD
     res = {

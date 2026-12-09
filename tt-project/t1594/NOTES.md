@@ -264,3 +264,41 @@ A woken worker reads the stage's `REPROOF_NO` line first:
 
 After READY: rebuild the lane's tree at ltx-rt tip a29b7b89691c at nice 19 (follow-up in the done hand-off), then the
 proof clip and a seconds row again. The finish texts were dry-run on fake equal rows (blx04's own records) in /tmp.
+
+## Run 6153 (04:05-04:30 EST 12-09): proof again after Quad's 760 mV change, still wrong; wait on Quad
+
+Done:
+- The old gate passed about 04:05 EST (Quad's task 15473 done; change-ledger entry 8532: chip 05:00.0 stored vdd_min
+  700 -> 760 mV at 03:07 EST, NOC data errors still there in Quad's same run).
+- Proof clip twice under the lock (jobs r1-090707 04:07 EST and s1-090858 04:09 EST, 109 s each, lock released
+  04:11 EST): frames 279226fdbc8171ba and f341ea00bbcfb34c, blx04's twin is 0b9816e082610250. BYTES_DIFFER, also
+  between the two. 15.441 s at load 11.46 and 15.445 s at load 11.56 (record only). Rows: `D/REPROOF-0407.txt`
+  (renamed from REPROOF.txt so the `rows` stage waits for a new file). Ten renders in five jobs so far (warm-up
+  clips counted), ten different clips.
+- Posted: the `FIRST: yyz2-d26u08 proof differs: ...` line; replies to Quad's notes dead56ae4a4aacaa (no record of
+  ours names a chip) and c5e4cc9951efabe3 (still wrong after 760 mV; we hold no lock and start no job). Both queued
+  behind the hourly limit (6637b2c4e826f0e0, 53f6efcc0bf7594b); they go out by themselves.
+- No READY marker. No picture row and no seconds row of FastH3 from this box (coordinator updates 04:13 and
+  04:15 EST; Quad's note: outputs unreliable until the chip work is done).
+
+Changed tools:
+- `gate1594.sh`: passes on a change-ledger entry for yyz2-d26u08 above the id in `D/gate.ledger` (8532 when the
+  file is absent) that names the chip work, or at 09:32 EST 12-09 (epoch 1796826730, `T1594_GATE_DEADLINE`).
+  `gate1594.sh free`: passes when the lock is free and no stream holds the box.
+- `reproof1594.sh`: labels now flashon-d26t and flashon-d26u (`T1594_LABELS`).
+- `wait1594.py wait | reproof | done` writes the hand-off (`handoff1594.py wait|done` now call it):
+  - `wait`: waiting on `gate1594.sh`, light wake, no job starts by itself.
+  - `reproof`: waiting on `gate1594.sh free`, then `reproof1594.sh jobs`, `rows`, `finish` (READY only when both
+    row clips equal blx04's bytes).
+  - `done`: lane set up and not READY, `cells_unrunnable` for ready, one `continue:` follow-up.
+
+Exact next step (a light wake, the gate passed):
+1. `tt-project/harness/bin/ttp machines change list --all yyz2-d26u08 | tail -n 6`, and any update in the prompt.
+2. (a) Quad says its NOC tests pass on 05:00.0 (or the board is swapped and they pass):
+   `python3 tt-project/t1594/wait1594.py reproof`.
+   (b) Not that, before 09:32 EST: write the newest entry's id into `D/gate.ledger`, then
+   `python3 tt-project/t1594/wait1594.py wait`.
+   (c) After 09:32 EST with no pass: `python3 tt-project/t1594/wait1594.py done`.
+3. Start no device job by hand, send Quad nothing, no per-chip job, no reset.
+After READY only: rebuild the lane's tree at the ltx-rt tip (2b2e9aef9905 on 12-09 04:20 EST) at nice 19, low job
+count; until then a Flash 15 s first+last job on the older build sets `MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES=0`.

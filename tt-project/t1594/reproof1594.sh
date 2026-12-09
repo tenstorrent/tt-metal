@@ -18,7 +18,7 @@ PLAN=wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44; CLIP=ex4s-n243-f6-e-s44
 TW=/home/smarton/fasth3/data/t1526/out
 TWIN=$TW/flashon-b1574/flashon-b1574-$CLIP.json     # blx04 job 343 (tree 14036f3c9c2f)
 TIP=$TW/flashon-b21574/flashon-b21574-$CLIP.json    # blx04 job 366 (tree ba296b215de6, the box's build); same bytes
-LABELS="flashon-d26r flashon-d26s"
+LABELS=${T1594_LABELS:-"flashon-d26t flashon-d26u"}   # round 1 (04:07 EST 12-09) used d26r and d26s: its rows are in $D/REPROOF-0407.txt
 say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
 mkdir -p $D/chain
 
@@ -73,7 +73,7 @@ for p, r in recs:
 ok = len(recs) == len(sys.argv) - 1 >= 3 and all(r.get(k) == twin.get(k) for _, r in recs[1:] for k in keys)
 print("BYTES_EQUAL" if ok else "BYTES_DIFFER", "row clips of %d job(s) against" % (len(recs) - 1), sys.argv[1])
 PY
-  grep -ahE 'job1594 .*(start|end) ' $D/chain/r1-*.log $D/chain/s1-*.log 2> /dev/null | cut -c1-200 | sed 's/^/LOAD /' >> $D/REPROOF.txt.new
+  grep -ahE 'job1594 .*(start|end) ' $(for L in $LABELS; do echo "$D/chain/${L#flashon-d26}1-*.log"; done) 2> /dev/null | cut -c1-200 | sed 's/^/LOAD /' >> $D/REPROOF.txt.new
   mv $D/REPROOF.txt.new $D/REPROOF.txt
   say "rows written: $(grep -a '^BYTES_' $D/REPROOF.txt | cut -c1-200)"
   exit 0 ;;
@@ -91,7 +91,8 @@ for l in sys.stdin:
     r = json.loads(l); print(r.get("job"), r.get("call_s"), r.get("equal_to_twin"), r.get("latent_sha256"), r.get("frames_sha256"), r.get("audio_sha256"))'
     exit 5
   fi
-  out=$(python3 $H/finish1594.py proof $D/REPROOF.txt $D/out/flashon-d26r/flashon-d26r-$CLIP.json $TIP $D 2>&1) \
+  F=${LABELS%% *}
+  out=$(python3 $H/finish1594.py proof $D/REPROOF.txt $D/out/$F/$F-$CLIP.json $TIP $D 2>&1) \
     || { say "REPROOF_NO: proof text: $(echo "$out" | tail -n 3 | cut -c1-300)"; exit 6; }
   say "$(echo "$out" | tail -n 2 | cut -c1-300)"
   python3 $H/handoff1594.py prooftail $D >> $D/PROOF.txt || { say "REPROOF_NO: the second proof line failed"; exit 6; }
