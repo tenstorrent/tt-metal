@@ -154,6 +154,25 @@ void tensor_mem_config_module_types(nb::module_& m_tensor) {
 
     // note: ndarray has several gotchas. See for more information:
     // https://github.com/wjakob/nanobind/blob/master/docs/ndarray.rst
+    // Iterates a HostBuffer without copying it into a list. The iterator holds a view of the bytes;
+    // keep_alive on HostBuffer.__iter__ keeps the buffer alive while the iterator exists.
+    struct HostBufferIterator {
+        ttsl::Span<const std::byte> bytes;
+        std::size_t index = 0;
+    };
+
+    nb::class_<HostBufferIterator>(m_tensor, "HostBufferIterator")
+        .def(
+            "__iter__",
+            [](HostBufferIterator& self) -> HostBufferIterator& { return self; },
+            nb::rv_policy::reference_internal)
+        .def("__next__", [](HostBufferIterator& self) {
+            if (self.index >= self.bytes.size()) {
+                throw nb::stop_iteration();
+            }
+            return static_cast<uint8_t>(self.bytes[self.index++]);
+        });
+
     nb::class_<tt::tt_metal::HostBuffer>(m_tensor, "HostBuffer")
         .def(nb::init<>())
         //.def(nb::init<const std::shared_ptr<std::vector<std::byte>>>()) // broke unity build
@@ -183,14 +202,7 @@ void tensor_mem_config_module_types(nb::module_& m_tensor) {
             })
         .def("__len__", [](const HostBuffer& self) { return self.view_bytes().size(); })
         .def(
-            "__iter__",
-            [](const HostBuffer& self) {
-                nb::list values;
-                for (const std::byte b : self.view_bytes()) {
-                    values.append(static_cast<uint8_t>(b));
-                }
-                return nb::iter(values);
-            })
+            "__iter__", [](HostBuffer& self) { return HostBufferIterator{self.view_bytes()}; }, nb::keep_alive<0, 1>())
         .def(
             "__array__",
             [](HostBuffer& self) {

@@ -54,3 +54,8 @@ def test_host_buffer_constructor_empty_and_full_range():
 def test_host_buffer_list_matches_raw_bytes():
     buffer, expected = make_host_buffer()
     assert list(buffer) == list(expected)
+
+
+def test_host_buffer_iterator_keeps_temporary_buffer_alive():
+    iterator = iter(ttnn._ttnn.tensor.HostBuffer(bytes([0, 128, 255])))
+    assert list(iterator) == [0, 128, 255]
