@@ -1612,7 +1612,6 @@ def _compare_zero_bit_stimulus(input_format, num_elements):
     return values.repeat(num_elements // values.numel() + 1)[:num_elements]
 
 
-@wormhole_only
 @parametrize(
     formats=[
         InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
@@ -1760,6 +1759,93 @@ def _assert_replay_below_fpu_slots(configuration):
     assert not overlapping, (
         f"replay windows (start, len) {overlapping} in {elf} reach the FPU replay slots "
         f"[{WH_REPLAY_BUF_OFFSET}, 32)"
+    )
+
+
+# Both ends of the int32 range, both signs and zero, in two's complement. INT32_MIN is the
+# word where a sign-magnitude reading (-0) and a compare that subtracts its operands go wrong.
+_COMPARE_ZERO_INT32_VALUES = [
+    -(2**31),
+    -(2**31) + 1,
+    -5,
+    -1,
+    0,
+    1,
+    5,
+    2**31 - 2,
+    2**31 - 1,
+]
+
+_COMPARE_ZERO_INT32_GOLDEN = {
+    MathOperation.EqualZero: lambda x: x == 0,
+    MathOperation.NotEqualZero: lambda x: x != 0,
+    MathOperation.LessThanZero: lambda x: x < 0,
+    MathOperation.GreaterThanZero: lambda x: x > 0,
+    MathOperation.LessThanEqualZero: lambda x: x <= 0,
+    MathOperation.GreaterThanEqualZero: lambda x: x >= 0,
+}
+
+
+# Wormhole's calculate_comp_int is a different kernel. At INT32_MIN its sign-magnitude load
+# reads the word as 0, so eqz / nez / ltz / gez are wrong there; gtz / lez are right, because
+# that and a compare overflow cancel.
+_COMPARE_ZERO_INT32_WORMHOLE_WRONG = {
+    MathOperation.EqualZero,
+    MathOperation.NotEqualZero,
+    MathOperation.LessThanZero,
+    MathOperation.GreaterThanEqualZero,
+}
+_COMPARE_ZERO_INT32_WORMHOLE_REASON = (
+    "Wormhole calculate_comp_int reads INT32_MIN as 0; fix tracked in tt-metal #60989"
+)
+
+
+@pytest.mark.parametrize(
+    "mathop", _COMPARE_ZERO_OPS, ids=lambda op: f"mathop:{op.name}"
+)
+def test_eltwise_unary_sfpu_compare_zero_int32_range_ends(
+    request, mathop: MathOperation
+):
+    """Each Int32 comparison-to-zero op, exactly, on two's-complement words that include
+    both ends of the range. The values repeat over every lane, so neighbouring rows differ.
+    """
+    if (
+        TestConfig.CHIP_ARCH == ChipArchitecture.WORMHOLE
+        and mathop in _COMPARE_ZERO_INT32_WORMHOLE_WRONG
+    ):
+        request.node.add_marker(
+            pytest.mark.xfail(reason=_COMPARE_ZERO_INT32_WORMHOLE_REASON, strict=True)
+        )
+
+    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+    input_dimensions = [64, 64]
+    num_elements = input_dimensions[0] * input_dimensions[1]
+    values = torch.tensor(_COMPARE_ZERO_INT32_VALUES, dtype=torch.int32)
+    src_A = values.repeat(num_elements // values.numel() + 1)[:num_elements]
+    golden = _COMPARE_ZERO_INT32_GOLDEN[mathop](src_A.to(torch.int64)).to(torch.int64)
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=DestAccumulation.Yes,  # a 32-bit Dest, which Int32 needs
+        approx_mode=ApproximationMode.No,
+        mathop=mathop,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        src_A=src_A,
+        src_B=src_A.clone(),
+        twos_complement=True,
+        unpack_to_dest=True,
+        check_golden=False,
+    )
+
+    res_tensor = torch.tensor(res_from_L1, dtype=torch.int64)
+    assert res_tensor.shape == golden.shape, "Result and golden differ in length"
+    mismatch = torch.nonzero(res_tensor != golden).flatten()
+    assert (
+        mismatch.numel() == 0
+    ), f"{mismatch.numel()} of {golden.numel()} words differ; first: " + ", ".join(
+        f"[{i}] in {int(src_A[i])} got {int(res_tensor[i]) & UINT32_MASK:#x} want {int(golden[i])}"
+        for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
     )
 
 
