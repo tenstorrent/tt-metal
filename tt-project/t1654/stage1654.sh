@@ -1,7 +1,6 @@
 #!/bin/bash
-# Task 1654, blx04 side: stage the landing head's tree, the job script, the driver, the env files and the fitted
-# pictures on lane yyz2-d30u08, inside FastH3's own folder only. build-a29b7b89691c is there already; the base tree
-# (tree-a3bcb6465a02, task 1633's landing, the ltx-rt tip) was taken away by its task, so it is staged here too. undo1654.sh removes what this adds.
+# Stages on the lane, inside FastH3's own folder only, the tree of each commit named, the job script, the driver,
+# the env files and the fitted pictures. The lane's build must be there already. undo1654.sh removes what this adds.
 #   stage1654.sh <commit> [<commit> ...]   (the base and the head)
 set -eu
 P=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1654; D=$P/tt-project/t1654

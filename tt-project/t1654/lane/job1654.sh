@@ -1,7 +1,6 @@
 #!/bin/bash
-# t1654 (from task 1622's job script: several canvases a job, the pictures picked per clip), box side (yyz2-c21u08 or yyz2-d30u08): one FastH3 device job as a direct run. There is no broker on this box: the caller
-# holds the shared lock, on blx04:
-#   ttp lock yyz2-c21u08 -- ssh -o BatchMode=yes yyz2-c21u08 /mnt/raid/smarton/fasth3-c21u08/bin/job1654.sh \
+# Box side of one FastH3 device job, as a direct run on a lane that has no broker. The caller holds the lane's lock:
+#   ttp lock <lane> -- ssh -o BatchMode=yes <lane> <lane folder>/bin/job1654.sh \
 #     flash <tag> <budget s, 150..570> <label> <plan> [<file under tasks/ with more KEY=VALUE lines>]
 #   ... job1654.sh holders     (read only: who has a chip open)
 # No reset, no chip write, no sudo. 570 s at most: the driver stops at its deadline (exit 7 = send it again,

@@ -1,30 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""drive_flash1526.py: task #1526 (Flash's own rung 109568 for the 15 s request from text), run1526.sh's driver.
-A copy of tt-project/t1488/drive_flash1488.py with three changes: the scene `sc1` (text alone, as `mo`) in place of
-`cam`, seed 45, and each clip's json records the rungs `_select_bucket` returned during its call (`bucket`, the last
-one, the request's padded length; `buckets_seen`, all of them) and the audio samples' sha256. The environment names stay T1205_* and T1488_*;
-run1526.sh sets T1488_LADDER=110592 for a flashld* label. What follows is task 1488's text.
-
-drive_flash1488.py: task #1488 (the Flash pipeline's own 77824 rung and block-table floor), run1488.sh's driver.
-A copy of tt-project/t1474/drive_flash1474.py with one change: the LightX2V 4-step adapter (T1205_LIGHTX2V) beside the
-8-step HyperFlow one. A plan token that starts `l` (after `w`) is a clip of the Turbo pipeline built with that adapter
-(4 forwards, num_inference_steps=5), as `h` is the HyperFlow clip; T1205_FIRST=lightx2v builds it, as
-T1205_FIRST=hyperflow builds the HyperFlow pipeline. Nothing here adds a rung or sets the floor: the tree does both by
-default and MINIMAX_H3_AGMM_TABLE_FLOOR=0 (the job's environment) turns both off. T1488_VSA and T1488_LADDER are
-task 1474's options, kept but never set by run1488.sh. What follows is task 1474's text.
-
-The timing arms D, P, X and V of HyperFlow Flash from the port's head (task 1474's run script).
-A copy of tt-project/t1444/drive_flash1444.py with three changes: the moving-camera scene `cam` (text alone, as
-`mo`), room for a first clip of a kind that captures two traces (Sol-Attn), and T1488_VSA=<sparsity>, which builds
-the pipeline with vsa_config=MiniMaxH3VSAConfig(sparsity=...) (arm V, the author's mechanism). What follows is
-task 1444's text.
-
-
-From tt-project/t1445/drive_flash1445.py (arm A, the author's branch on main), so a clip of this driver and its
-arm-A twin share the request, the start-noise record and the kept files. The tree's own MiniMaxH3FlashPipeline
-(task t2va, dit_fsdp=False, yuv420, warmup=False), weights from MINIMAX_H3_FLASH_PATH (fl2va_bf16). The arm is the
-job's load-time environment, set by run1444.sh from the label (flashs*, flasho*, flashw*).
+"""Driver of one Flash device job on a lane: one model load, then the plan's clips, one json a clip.
+It builds the tree's own MiniMaxH3FlashPipeline (task t2va, dit_fsdp=False, yuv420, warmup=False) with the weights
+from MINIMAX_H3_FLASH_PATH. The arm is the job's load-time environment; nothing here adds a rung or sets the floor.
+A clip's json records the rungs `_select_bucket` returned during its call (`bucket`, the last one, the request's
+padded length; `buckets_seen`, all of them) and the sha256 of its frames, audio samples and latent.
 Plan tokens (T1205_PLAN), in order:
   [w][h](ex4|mo)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44)   one clip; w = warm-up clip (rendered again in
       every process, no row), h = rendered by the 8-step HyperFlow adapter (f8, its own grid) instead of Flash;
@@ -119,8 +99,7 @@ WARM_S = {107: 14.0, 124: 16.0, 243: 30.0, 345: 48.0, 362: 50.0}
 
 
 def _plan():
-    """One dict per plan token: a clip (ex4s-n243-f6-e-s44, its warm-up wex4s-n243-f6-e-s44, the HyperFlow clip
-    hex4s-n243-f8-e-s44) or a swap (swaph, swapf)."""
+    """One dict per plan token, a clip or a swap; the module docstring gives the grammar."""
     todo = []
     for tok in PLAN:
         if tok in ("swaph", "swapf"):

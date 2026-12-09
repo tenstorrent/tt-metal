@@ -1,7 +1,7 @@
 #!/bin/bash
-# Task 1654 (modelled on t1644/lanehold1644.sh): ONE hold of lane yyz2-d30u08, run under `ttp lock yyz2-d30u08`.
-# Up to four jobs, each one model load with a warm-up clip and the seed-44 clip (ex4, 10 s, first + last, 6 forwards):
-#   a-base  768x1344 at the base commit, MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load (task 1644's rung-off arm)
+# One hold of the lane, run by the caller under the lane's lock.
+# Up to four jobs, each one model load with a warm-up clip and the proof clip (10 s, first + last, 6 forwards):
+#   a-base  768x1344 at the base commit, MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load (every own rung off)
 #   a-head  768x1344 at the landing head, default path
 #   b-base  1344x768 at the base commit, default path
 #   b-head  1344x768 at the landing head, default path

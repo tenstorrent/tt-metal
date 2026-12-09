@@ -1,6 +1,6 @@
 #!/bin/bash
-# Task 1654, blx04 side: the device proof chain (modelled on t1644/lane1644.sh). Start it detached:
-#   ttp detach proof1654 --idle-ok "waits on the yyz2-d30u08 lock" -- bash tt-project/t1654/proof1654.sh
+# The device proof chain, run on the project host. Start it detached, so the wait on the lane's lock holds no slot:
+#   ttp detach <name> --idle-ok "waits on the lane's lock" -- bash <this script>
 # It takes the lane's lock for one hold at a time (hold1654.sh, under 600 s), repeats a hold that ran out of time,
 # waits a minute when the lock or the box is busy, then fetches the clip records and writes the verdict.
 # The last line is `PROOF1654 DONE rc=<n>`: 0 both hash proofs hold, 5 a proof fails, 9 ltx-rt moved off the base.
