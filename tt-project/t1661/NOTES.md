@@ -102,3 +102,44 @@ Next step: write (B) + its CPU test on the land branch (worktree t1661, at 1eb13
   -c768x1344), stage 68a82269c1e7 on a free lane, job A (1536x672 f+l, 1344x768 f+l, 1536x672 again, text) and job B
   (768x1344 f+l twice), each <= 570 s under the lane lock, detached. Then checks, ponytail on the exact head, `ttp push --detach`,
   landed note, reply to sulphur 656c1f82d69b4c04, serve line. Pins cells (rule first) not started.
+
+## State at 12:12 EST (run 6329, hand-off `waiting` on the device proof)
+
+Land branch `ttp/t1661-flash-balanced-pins-on-the-other-first-l-land`, head 68a82269c1e7 (7533114d221e warm-up change + CPU
+test, 68a82269c1e7 three lean cuts of follow-up 17657), on top of ltx-rt tip 1eb139608025. Not pushed. 69 added lines.
+
+Device proof running: detached `t1661-proof` (log and rc in tt-project/state/runs/6329/t1661-proof.{log,rc}), lane
+yyz2-d30u08, tree-68a82269c1e7 staged there (cp of tree-c1c2bd5c8ad3 + the 5 changed files, sha256 checked), build a29b7b89691c.
+Driver set here: drive_flash1661.py (1633's driver + `T1661_WARM_RUNGS`: the tree's own `_warmup_on_init()` with the ladder
+narrowed to those rungs, a full 4x8 ladder warm-up does not fit 570 s; `T1661_TRACE=1`: `trace_denoise=True`; `-r2` repeat
+token; rung 82688 allowed for 768x1344; a `T1661 ...` log line after warm-up and after each clip with `warm`/`warm_table`
+per rung and each trace key), job1661.sh, proof1661.sh. Records come back to /home/smarton/fasth3/data/t1661/out/<label>/.
+- process 1, label fl1661w (default path, untraced, started 12:10:29 EST, budget 560): 1536x672 f+l, 1344x768 f+l,
+  1536x672 again (-r2), text, 768x1344 f+l, 768x1344 again (-r2); warm rungs 73728,77824,82688.
+- process 2, label fl1661t (`T1661_TRACE=1`, budget 570): the first four clips; warm rungs 73728,77824.
+
+Judge (next run):
+1. `grep -a "PROC\|PROOF_END" <log>`; `grep -a "T1661 " /home/smarton/fasth3/data/t1661/out/fl1661w/run.log | cut -c1-600`;
+   records `<out>/<label>/<label>-<token>.json`: `frames_sha256`, `bucket`, `call_s`, `tree`.
+2. Pass, process 1: frames_sha256 prefix 342f5af56f2cd30f (1536x672, both renders), 1130b80fcce284ad (1344x768),
+   c126f1c4565da800 (text) as in /home/smarton/fasth3/data/t1633/post/PROOF-land2.txt (tree a3bcb6465a02); the first
+   1536x672 call_s about equal to its -r2 (task 1633: 20.98 s cold against 15.69 s); the warm-up line shows
+   `"warm": {"77824": [true, true], ...}`. 768x1344 (rung 82688): first call against -r2; by code this rung has one key
+   for every canvas (`_balanced_pins_at` is True where the rung has no pin rows), so a slower first call there is that
+   canvas's VAE compile only (the job env skips the decode warms), not a trace or pins matter.
+   Caveat: commit 1eb139608025 (landed, mine) touched models/tt_dit/layers/feedforward.py (7 lines); if every hash differs
+   from PROOF-land2 the same way in both processes, render the 1344x768 clip on a tree at 1eb139608025 before blaming
+   the warm-up change.
+3. Process 2: rc 6 with first error "T1661: trace_denoise asked for, and off on this mesh (not coresident)" means no
+   denoise trace exists at 4x8 at all (P:354 `trace = (...) and coresident`): the update's "every clip traced" has no
+   object there, and the change's capture half matters on quad only. Else: after warm-up the keys at 77824 with last
+   element True and False are both captured, the set does not change through the clips, no trace-region error.
+4. Then: `ttp checks --target origin/ltx-rt`; ponytail lane (opus subagent, SKILL.md of tt-ponytail-review) on the exact
+   head -> $TTP_RUN_DIR/ponytail.json; `ttp push --detach` from the land branch; `ttp note "landed: <full sha> ..."`;
+   `ttp note --reply 656c1f82d69b4c04 "... [Authored by AI]"` (ask whether sulphur passes trace_denoise at 4x8); serve
+   line 1 of /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt (backup .bak-1209l) + `fasth3-serve-stale`;
+   `ttp obligation progress o569`.
+5. Pins cells (pins-1536x672, pins-768x1344): not started. Rule file first (tp-commit before any clip), 1633's lines per
+   seed 44, 42, 43, arms `MINIMAX_H3_AGMM_MODE=balanced` vs `accurate` in one job on one box. 1536x672 seed 44 already
+   misses flicker (0.146 vs 0.137) and background (1.184 > 1.100) in task 1633's pair: it goes to the coordinator as a
+   proposal, not a landing. 768x1344 needs 82688 in FLASH_BALANCED_RUNGS and a per-rung canvas in the gate.
