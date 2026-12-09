@@ -152,9 +152,11 @@ class Flux3KleinVae:
         )
         load(self._encoder, encoder_parallel, "vae_encoder")
 
-        state = state_dict()
-        self._bn_mean = state["bn.running_mean"].float()
-        self._bn_std = torch.sqrt(state["bn.running_var"].float() + torch_vae.config.batch_norm_eps)
+        # The latent normalization from the decoder's copy, so a cached load reads no torch weights
+        replicated = (None,)
+        self._bn_mean = tensor.to_torch(self._decoder.bn_running_mean.data, mesh_axes=replicated).float()
+        var = tensor.to_torch(self._decoder.bn_running_var.data, mesh_axes=replicated).float()
+        self._bn_std = torch.sqrt(var + self._decoder.bn_eps)
         # The latent normalization undone on the device, on the fp32 latent state
         self._bn_device = tuple(
             tensor.from_torch(t.reshape(1, 1, -1), device=device, dtype=ttnn.float32, mesh_axes=[None] * 3)
@@ -165,6 +167,11 @@ class Flux3KleinVae:
         """Decode the SP-sharded fp32 latent state of a size x size image, or a list of them as one batch, to
         [n, size, size, 3] images with their rows sharded over `h_axis` and their columns over `w_axis`."""
         h = w = size // (SCALE * PATCH)
+        h_factor, w_factor = (int(self._device.shape[axis]) for axis in (self.h_axis, self.w_axis))
+        if h % h_factor or w * PATCH % w_factor:
+            raise ValueError(
+                f"the {h} x {w} latent patches of {size} do not split over the {h_factor} x {w_factor} devices"
+            )
         decoder = self._decoder
         std, mean = self._bn_device
 
@@ -237,5 +244,7 @@ class Flux3KleinVae:
         return ((tokens[0] - self._bn_mean) / self._bn_std).to(torch.bfloat16).contiguous()
 
     def deallocate_weights(self) -> None:
+        for t in self._bn_device:
+            ttnn.deallocate(t)
         self._decoder.deallocate_weights()
         self._encoder.deallocate_weights()
