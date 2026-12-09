@@ -167,6 +167,10 @@ result = {
     ),
     "message": message,
     "cells": ["5s", "15s", "portrait", "square"],
+    "cells_unrunnable": {
+        "default-on": "not this task's: the cells line `default-on, off-switc` belongs to the block folded in from #1546 (HiFi4 default of the H3 VAE decoder); the coordinator's note of 19:00 EST 12-08 took that block out of this task and gave it to code task #1549, so no run of task #1520 produces it",
+        "off-switc": "not this task's: the cells line `default-on, off-switc` belongs to the block folded in from #1546 (HiFi4 default of the H3 VAE decoder); the coordinator's note of 19:00 EST 12-08 took that block out of this task and gave it to code task #1549, so no run of task #1520 produces it",
+    },
     "cell_results": {
         "5s": f"needed the trims; passes lines 1-4 on seeds 42/43/44; landed {s5[:12]}; rows ROWS.txt lines 1-3",
         "15s": "needed the trims; misses line 1 on seed 44 (last frame 1.081); not landed (efafebb710b7 on the task branch); rows ROWS.txt lines 4-6",
