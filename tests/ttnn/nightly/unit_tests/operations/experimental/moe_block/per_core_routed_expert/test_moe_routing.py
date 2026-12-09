@@ -4,6 +4,8 @@
 
 """The MoE routing ops around per_core_routed_expert_moe, against torch references."""
 
+import os
+
 import pytest
 import torch
 from loguru import logger
@@ -12,6 +14,7 @@ import ttnn
 from tt_py_test_utils_common.utility_functions import is_blackhole
 from tests.ttnn.nightly.unit_tests.operations.experimental.moe_block.per_core_routed_expert.test_per_core_routed_expert import (
     act_ref,
+    ci_subset,
     uint32_row,
     zipf_routing,
 )
@@ -86,7 +89,7 @@ ROUTER_CASES = {
 }
 
 
-@pytest.mark.parametrize("case", list(ROUTER_CASES))
+@pytest.mark.parametrize("case", ci_subset(list(ROUTER_CASES), {"sigmoid_top6"}))
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_router(mesh_device, device_params, case):
     heads, tokens, d, experts, top_k, route_scale, score_func = ROUTER_CASES[case]
@@ -231,7 +234,7 @@ INDEX_CASES = {
 }
 
 
-@pytest.mark.parametrize("case", list(INDEX_CASES))
+@pytest.mark.parametrize("case", ci_subset(list(INDEX_CASES), {"uneven_empty"}))
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_routing_index(mesh_device, device_params, case):
     tokens, top_k, experts, table, zipf = INDEX_CASES[case]
@@ -242,7 +245,9 @@ def test_moe_routing_index(mesh_device, device_params, case):
     logger.info(f"{case}: local counts {[counts[g] for g in table][:16]}...")
 
 
-@pytest.mark.parametrize("ring_size, experts_per_device, heads", [(4, 8, 1), (2, 4, 2), (8, 2, 1)])
+@pytest.mark.parametrize(
+    "ring_size, experts_per_device, heads", ci_subset([(4, 8, 1), (2, 4, 2), (8, 2, 1)], {(2, 4, 2)})
+)
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_routing_index_ring(mesh_device, device_params, ring_size, experts_per_device, heads):
     per_head = ring_size * experts_per_device
@@ -275,8 +280,17 @@ COMBINE_CASES = {
 }
 
 
-@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16], ids=["fp32", "bf16"])
-@pytest.mark.parametrize("case", list(COMBINE_CASES))
+@pytest.mark.parametrize(
+    "case, dtype",
+    ci_subset(
+        [
+            pytest.param(case, dtype, id=f"{case}-{name}")
+            for case in COMBINE_CASES
+            for name, dtype in {"fp32": ttnn.float32, "bf16": ttnn.bfloat16}.items()
+        ],
+        {"top6-fp32", "slices-bf16"},
+    ),
+)
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_routed_combine(mesh_device, device_params, case, dtype):
     tokens, top_k, rows, d, slices = COMBINE_CASES[case]
@@ -377,7 +391,13 @@ class MoeCase:
         ]
 
 
-@pytest.mark.parametrize("slices", [((0, 0),), ((0, 256), (256, 256))], ids=["whole", "hidden_slices"])
+@pytest.mark.parametrize(
+    "slices",
+    ci_subset(
+        [pytest.param(((0, 0),), id="whole"), pytest.param(((0, 256), (256, 256)), id="hidden_slices")],
+        {"hidden_slices"},
+    ),
+)
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_end_to_end(mesh_device, device_params, slices):
     case = MoeCase()
@@ -455,7 +475,10 @@ def test_moe_end_to_end_ring_mesh(mesh_device, device_params):
     assert pcc >= 0.9999 and rmse <= 0.0125, (pcc, rmse)
 
 
-@pytest.mark.parametrize("heads, tokens, top_k", [(2, 300, 6), (1, 64, 10)], ids=["top6", "top10"])
+@pytest.mark.parametrize(
+    "heads, tokens, top_k",
+    ci_subset([pytest.param(2, 300, 6, id="top6"), pytest.param(1, 64, 10, id="top10")], {"top6"}),
+)
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_router_packed(mesh_device, device_params, heads, tokens, top_k):
     case = MoeCase(heads=heads, tokens=tokens, top_k=top_k, skew=0.4)
