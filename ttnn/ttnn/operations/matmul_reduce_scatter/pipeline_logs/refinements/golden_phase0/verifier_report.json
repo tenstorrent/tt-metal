@@ -1,0 +1,1187 @@
+{
+  "summary": {
+    "total": 85,
+    "supported_pass": 82,
+    "supported_fail": 0,
+    "supported_marked_xfail": 0,
+    "supported_skipped": 0,
+    "supported_other": 0,
+    "xfail_expected": 0,
+    "xpass_drift": 0,
+    "xfail_wrong_mode": 0,
+    "xfail_other": 0,
+    "invalid_skipped": 0,
+    "invalid_unexpected": 0,
+    "infeasible_skipped": 0,
+    "no_axes_found": 3
+  },
+  "by_category": {
+    "supported_pass": [
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_ring_mock.py::test_ring_mock[1x4-FABRIC_1D_RING-1x1x640x4096_4096x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "alignment": "tile_aligned",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Ring",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_ring_mock.py::test_ring_mock[1x4-FABRIC_1D_RING-1x1x640x4096_4096x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "alignment": "tile_aligned",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_ring_mock.py::test_ring_mock[1x4-FABRIC_1D_RING-1x1x640x2048_2048x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "alignment": "tile_aligned",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Ring",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_ring_mock.py::test_ring_mock[1x4-FABRIC_1D_RING-1x1x640x2048_2048x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "alignment": "tile_aligned",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x4096_4096x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x4096_4096x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x4096_4096x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x4096_4096x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x4096_4096x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x4096_4096x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x4096_4096x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x4096_4096x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x3072_3072x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x3072_3072x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x3072_3072x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x3072_3072x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x1792_1792x1536-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x1792_1792x1536-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x1792_1792x1536-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x1792_1792x1536-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x1536_1536x2048-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x1536_1536x2048-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x1536_1536x2048-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x1536_1536x2048-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x8448_8448x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x8448_8448x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x8448_8448x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x8448_8448x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x2560x8448_8448x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x2560x8448_8448x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x2560x8448_8448x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x2560x8448_8448x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x1280x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x1280x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x1280x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x1280x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x2560x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x2560x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x2560x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x2560x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x1792_1792x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x1792_1792x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x1792_1792x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x1792_1792x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x2048_2048x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x2048_2048x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x2048_2048x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x2048_2048x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x4096_4096x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x4096_4096x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x4096_4096x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x640x4096_4096x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_ring_mock.py::test_ring_mock[1x4-FABRIC_2D_TORUS_X-1x1x640x4096_4096x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "alignment": "tile_aligned",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Ring",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_ring_mock.py::test_ring_mock[1x4-FABRIC_2D_TORUS_X-1x1x640x4096_4096x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "alignment": "tile_aligned",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_ring_mock.py::test_ring_mock[1x4-FABRIC_2D_TORUS_X-1x1x640x2048_2048x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "alignment": "tile_aligned",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Ring",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_ring_mock.py::test_ring_mock[1x4-FABRIC_2D_TORUS_X-1x1x640x2048_2048x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "alignment": "tile_aligned",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x4096_4096x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Ring",
+          "num_links": 2,
+          "scatter_dim": -1,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x4096_4096x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Ring",
+          "num_links": 2,
+          "scatter_dim": -1,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x3072_3072x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Linear",
+          "num_links": 2,
+          "scatter_dim": -1,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x3072_3072x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT8_B-layout=TILE-num_links=2-scatter_dim=-1-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT8_B",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Ring",
+          "num_links": 2,
+          "scatter_dim": -1,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x3072_3072x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Linear",
+          "num_links": 2,
+          "scatter_dim": -1,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x1792_1792x1536-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Ring",
+          "num_links": 2,
+          "scatter_dim": -1,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x1792_1792x1536-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Linear",
+          "num_links": 2,
+          "scatter_dim": -1,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x1536_1536x2048-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Ring",
+          "num_links": 2,
+          "scatter_dim": -2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x1792_1792x1536-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Ring",
+          "num_links": 2,
+          "scatter_dim": -2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x8448_8448x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Linear",
+          "num_links": 2,
+          "scatter_dim": -1,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x2560x8448_8448x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Linear",
+          "num_links": 2,
+          "scatter_dim": -1,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Ring",
+          "num_links": 2,
+          "scatter_dim": -1,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x1280x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Ring",
+          "num_links": 2,
+          "scatter_dim": -1,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x2560x3072_3072x6144-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Ring",
+          "num_links": 2,
+          "scatter_dim": -1,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x1792_1792x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Ring",
+          "num_links": 2,
+          "scatter_dim": -1,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x1792_1792x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Linear",
+          "num_links": 2,
+          "scatter_dim": -1,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x2048_2048x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Ring",
+          "num_links": 2,
+          "scatter_dim": -2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x4096_4096x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "cluster_axis": 1,
+          "topology": "Ring",
+          "num_links": 2,
+          "scatter_dim": -2,
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_ring_mock.py::test_ring_mock[1x4-FABRIC_2D_TORUS_XY-1x1x640x4096_4096x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "alignment": "tile_aligned",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Ring",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_ring_mock.py::test_ring_mock[1x4-FABRIC_2D_TORUS_XY-1x1x640x4096_4096x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "alignment": "tile_aligned",
+          "cluster_axis": 1,
+          "scatter_dim": -1,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_ring_mock.py::test_ring_mock[1x4-FABRIC_2D_TORUS_XY-1x1x640x2048_2048x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Ring-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "alignment": "tile_aligned",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Ring",
+          "num_links": 2
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_ring_mock.py::test_ring_mock[1x4-FABRIC_2D_TORUS_XY-1x1x640x2048_2048x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "weight_dtype": "BFLOAT8_B",
+          "layout": "TILE",
+          "alignment": "tile_aligned",
+          "cluster_axis": 1,
+          "scatter_dim": -2,
+          "topology": "Linear",
+          "num_links": 2
+        },
+        "status": "passed"
+      }
+    ],
+    "no_axes_found": [
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_regression.py::test_rank_identity[1]",
+        "test_name": "test_rank_identity[1]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_regression.py::test_block_placement[1]",
+        "test_name": "test_block_placement[1]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/matmul_reduce_scatter/test_regression.py::test_deterministic[1]",
+        "test_name": "test_deterministic[1]",
+        "status": "passed"
+      }
+    ]
+  }
+}
