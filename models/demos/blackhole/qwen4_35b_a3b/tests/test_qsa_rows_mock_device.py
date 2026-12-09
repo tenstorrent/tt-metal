@@ -90,7 +90,7 @@ def layer(dev, *, paged, ksplit, sub):
 
 @pytest.mark.parametrize("paged", [False, True], ids=["static", "paged"])
 @pytest.mark.parametrize("ksplit", [False, True], ids=["plain", "ksplit"])
-@pytest.mark.parametrize("p0,t,sub", [(0, 2400, 512), (1024, 1344, 256), (2304, 200, 224 // 32 * 32)])
+@pytest.mark.parametrize("p0,t,sub", [(0, 2400, 512), (1024, 1344, 256), (2304, 200, 224 // 32 * 32), (0, 2400, 1024)])
 def test_rows_attention_launches_every_stock_op_with_valid_arguments(mesh, paged, ksplit, p0, t, sub):
     q = layer(mesh, paged=paged, ksplit=ksplit, sub=sub)
     tp = q._pad_rows(t)

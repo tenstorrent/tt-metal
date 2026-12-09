@@ -350,3 +350,112 @@ def test_score_length_stays_inside_the_lane_and_the_plan_is_checked():
     )  # the same chunk in 1024-row sub-blocks: the last one starts at 15616 < ctx
     assert rw.plan_violation(12544, 3840, 256, ctx + 128) is None
     assert rw.plan_violation(0, 2048, 1024, ctx) is None  # all dense: no top-k at all
+
+
+# ---------------------------------------------------------------------------------------------------------------------------- audit follow-ups (A-1, W1 selection reference)
+def test_plan_violation_refuses_a_kv_len_that_is_not_a_tile_multiple():
+    """A-1: the cap at ctx // 4 is tile-aligned only for ctx % 128 == 0; indexer_score_dsa refuses an unaligned kv_len (a TT_FATAL = the engine dies)."""
+    assert (
+        rw.plan_violation(15872, 512, 512, 16128) is None
+    )  # the chunk runs past the pool: kv_len capped at 4032 = 126 tiles
+    assert "multiple of 32" in rw.plan_violation(15872, 512, 512, 16200)  # capped at 4050
+    assert "multiple of 32" in rw.plan_violation(16256, 256, 256, 16448)  # capped at 4112
+
+
+def _row(p, seed=0, drop=()):
+    g = np.random.default_rng(seed + p)
+    c = (p + 1) // 4
+    chosen = g.permutation(c)[: rw.TOPK] if c > rw.TOPK else np.arange(c)
+    return np.array(sorted(rw.composite_positions(p, chosen)))
+
+
+@pytest.mark.parametrize("p", [0, 3, 31, 2047, 2048, 2049, 2050, 2051, 2052, 2053, 2054, 2055, 5000, 5003, 15998])
+def test_row_set_reference_accepts_the_documented_sets(p):
+    assert rw.row_set_violation(p, _row(p)) is None
+
+
+def test_row_set_reference_names_every_kind_of_fault(expect_error):
+    p = 5001  # complete = 1250, tail = 5000, 5001
+    ok = _row(p)
+    assert (p - 1) in ok and p in ok
+    assert "tail" in rw.row_set_violation(p, ok[ok != p])  # the self token is missing
+    assert "tail" in rw.row_set_violation(p, ok[ok != p - 1])
+    body = ok[ok < 4 * ((p + 1) // 4)]
+    assert "body" in rw.row_set_violation(p, np.delete(ok, 7))  # a token of a selected block is missing
+    other = next(b for b in range(1250) if b * 4 not in body)
+    moved = np.append(np.delete(ok, 7), other * 4)
+    assert "body" in rw.row_set_violation(p, moved)  # the same count, but not whole blocks
+    assert "not causal" in rw.row_set_violation(p, np.append(ok, p + 1))
+    assert "twice" in rw.row_set_violation(p, np.append(ok, ok[3]))
+    d = _row(100)
+    assert "dense row" in rw.row_set_violation(100, d[:-1])
+    assert "not causal" in rw.row_set_violation(100, np.append(d[:-1], 101))
+    assert "tail" in rw.row_set_violation(2048, _row(2048)[:-1])  # 2048: complete 512, the tail is the self token
+
+
+# ---------------------------------------------------------------------------------------------------------------------------- the v2 PCC driver's selection analysis (W1 G1 fix)
+def _driver_selection():
+    """``expected_rows`` / ``selection_event`` of tests/perf/qsa/run_rows_pcc_v2.py (a device script: only these two pure functions are executed, with a recording ``rec``)."""
+    import ast
+    from pathlib import Path
+
+    src = (Path(__file__).parent / "perf/qsa/run_rows_pcc_v2.py").read_text()
+    keep = [
+        n
+        for n in ast.parse(src).body
+        if isinstance(n, ast.FunctionDef) and n.name in ("expected_rows", "selection_event")
+    ]
+    events = []
+    ns = {"np": np, "rw": rw, "qpf": qp, "rec": events.append}
+    exec(compile(ast.Module(body=keep, type_ignores=[]), "run_rows_pcc_v2.py", "exec"), ns)
+    return ns["expected_rows"], ns["selection_event"], events
+
+
+def test_driver_expected_rows_are_the_rows_of_the_sparse_chunks():
+    expected_rows, _, _ = _driver_selection()
+    assert expected_rows([4096, 4096, 4096, 3711]) == list(
+        range(15999)
+    )  # the first chunk already leaves the dense regime
+    assert expected_rows([1024, 3072, 4096, 4096, 3711]) == list(
+        range(1024, 15999)
+    )  # a dense chunk first: its rows are plain dense attention in both passes
+    assert expected_rows([1024, 1024]) == []  # 2048 positions: nothing sparse
+
+
+def test_driver_selection_event_flags_exactly_what_the_gates_need(monkeypatch):
+    _, selection_event, events = _driver_selection()
+    plan = [2048, 64, 64]  # rows 2048 .. 2175 are the expected ones; the first chunk is dense regime
+    exp = list(range(2048, 2176))
+    sa = {(0, p): _row(p) for p in exp}
+    sb = {(0, p): v.copy() for (u, p), v in sa.items()}
+    selection_event(0, plan, sa, sb)
+    e = events.pop()
+    assert (e["n_expected"], e["n_common"], e["missing_C"], e["missing_R"], e["extra_C"], e["extra_R"]) == (
+        128,
+        128,
+        0,
+        0,
+        0,
+        0,
+    )
+    assert e["exact_frac_sparse"] == 1.0 and e["ref_bad_C"] == e["ref_bad_R"] == 0 and e["mean_jaccard"] == 1.0
+    sb[0, 2176] = _row(2176)  # a row past the prompt in one pass only (what v1's padded row did)
+    selection_event(0, plan, sa, sb)
+    e = events.pop()
+    assert (e["extra_R"], e["extra_C"], e["missing_R"], e["n_common"]) == (1, 0, 0, 128)
+    del sb[0, 2176]
+    del sb[0, 2100]  # a row the rows pass never recorded
+    selection_event(0, plan, sa, sb)
+    e = events.pop()
+    assert (e["missing_R"], e["n_common"]) == (1, 127)
+    sb[0, 2100] = np.delete(_row(2100), -1)  # the self token of the tail is missing in R only
+    selection_event(0, plan, sa, sb)
+    e = events.pop()
+    assert (
+        e["ref_bad_R"] == 1 and "tail" in e["ref_first_bad_R"] and e["ref_bad_C"] == 0 and e["exact_frac_sparse"] < 1.0
+    )
+    sb[0, 2100] = sa[0, 2100].copy()
+    sa[0, 2101] = np.delete(sa[0, 2101], 5)  # a body token missing in C
+    selection_event(0, plan, sa, sb)
+    e = events.pop()
+    assert e["ref_bad_C"] == 1 and "body" in e["ref_first_bad_C"]

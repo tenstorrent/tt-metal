@@ -40,7 +40,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import ple as plem
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import ple_rows as plr
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import sp4
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill.moe import CALL, PrefillMoe, PrefillMoeOpts
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_prefill import PrepStore, QsaPrefill, rows_kwargs
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_prefill import PrepStore, QsaPrefill, engine_sdpa_chunk, rows_kwargs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import Unit
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -265,7 +265,7 @@ class LayerPF:
         else:
             # the decode model keeps persistent L1 tensors (~150 KB/core): the SDPA circular buffers of C2's 256-row chunks no longer fit beside them
             # (TT_THROW 'static circular buffers clash with L1 buffers'), so the chunk sizes are knobs (QWEN4_PF_SDPA_CHUNK, QWEN4_PF_MASK_CHUNKS = "q,k")
-            kw = dict(sdpa_chunk=int(os.environ.get("QWEN4_PF_SDPA_CHUNK", "256")))
+            kw = dict(sdpa_chunk=engine_sdpa_chunk())
             if "QWEN4_PF_MASK_CHUNKS" in os.environ:
                 kw["mask_chunks"] = tuple(int(x) for x in os.environ["QWEN4_PF_MASK_CHUNKS"].split(","))
             p0_on = os.environ.get(P0_ENV, "1") == "1"

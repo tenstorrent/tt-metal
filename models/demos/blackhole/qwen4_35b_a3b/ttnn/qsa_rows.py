@@ -34,8 +34,9 @@ BODY = ksp.BODY  # 2048 token rows of the selected blocks
 TAIL = ksp.TAIL  # 64 columns: the (<= ratio - 1) tail tokens + sentinels
 ROW_W = BODY + TAIL  # 2112 = QsaShape.pad_to of the fast decode chain
 SENT = ksp.SENT
-# the program's full context (LONG_CONTEXT_PLAN): the largest max_model_len of the rows path (``adapter.max_servable_context``)
-MAX_CONTEXT = 1 << 20
+# the largest max_model_len the rows path is cleared for (``adapter.max_servable_context``): the probed tier (P5.0: the score / top-k ops ran to 1M, the rows path itself is silicon-proven at 16K only):
+# raise it in the commit that lands the window of the next tier (131072 -> 262144 -> ... -> 1 << 20, the program's full context)
+PROBED_CONTEXT = 1 << 17
 DENSE_CTX = 2051  # qsa_prefill.DENSE_CTX: p + 1 <= 2051 -> dense regime (no indexer)
 DENSE_ROWS = BODY  # positions below it: every visible token selected, the row is a host table
 SUB_ROWS_MAX = (
@@ -119,8 +120,36 @@ def plan_violation(p0: int, tp: int, sub_rows: int, ctx: int) -> str | None:
         if b.dense:
             continue
         start, kvl = p0 + b.a, score_rows(p0 + b.a, b.n, ctx)
+        if (
+            kvl % TILE
+        ):  # ``score_rows`` caps at ctx // 4, which is tile-aligned only for ctx % 128 == 0 (indexer_score_dsa validate_runtime_values)
+            return f"rows path: sub-block at position {start} scores {kvl} compressed rows: kv_len must be a multiple of {TILE} (pool ctx {ctx} is not a multiple of {TILE * RATIO})"
         if kvl < TOPK or start >= kvl * RATIO:
             return f"rows path: sub-block at position {start} ({b.n} rows) scores {kvl} compressed rows (need >= {TOPK} and start < kv_len * {RATIO}): the padded chunk runs past the pool (ctx {ctx})"
+    return None
+
+
+def row_set_violation(p: int, positions) -> str | None:
+    """CPU reference check of ONE query row's attended token set, independent of any other pass (None = consistent with the documented semantics, ``qsa_selected_token_mask``): causal and duplicate-free; below
+    ``DENSE_ROWS`` exactly the tokens 0..p; above it the tail tokens ``4 * ((p + 1) // 4) .. p`` all present and the rest exactly ``TOPK`` WHOLE blocks of complete blocks (so ``BODY + (p + 1) % 4`` keys).
+    """
+    pos = np.asarray(positions, dtype=np.int64).reshape(-1)
+    if np.unique(pos).size != pos.size:
+        return "a key appears twice"
+    if pos.size and (pos.min() < 0 or pos.max() > p):
+        return f"key {int(pos.max())} is not causal for the query at {p}"
+    if p < DENSE_ROWS:
+        return None if pos.size == p + 1 else f"dense row {p} attends {pos.size} keys, expected {p + 1}"
+    complete = (p + 1) // RATIO
+    tail = np.arange(RATIO * complete, p + 1)
+    if not np.isin(tail, pos).all():
+        return f"tail tokens {tail[~np.isin(tail, pos)].tolist()} of the query at {p} are missing"
+    body = pos[pos < RATIO * complete]
+    blocks = np.unique(
+        body // RATIO
+    ).size  # distinct keys, at most RATIO per block: BODY keys in TOPK blocks = TOPK whole blocks
+    if body.size != BODY or blocks != TOPK:
+        return f"the body of the query at {p} is {body.size} keys in {blocks} blocks, expected {TOPK} whole blocks of {RATIO}"
     return None
 
 
