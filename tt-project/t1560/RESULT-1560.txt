@@ -1,0 +1,15 @@
+CHAIN1560 (landing head 632e733c626087492d717b6d6af0542bfe0d98a1): 15 s text mo ON against the clips task 1526 measured
+jobs (id, status, exit):
+on.1 job=338 status=completed exit=0 rc=0 box=blx04: 5 clips kept under flashon-t1560 23:26 EST
+arm on done fail=0 jobs=1: 5 clips kept under flashon-t1560 23:26 EST
+bytes: BYTES TOTAL: 6 of 6 SAME 23:26 EST
+arms (0 = the plan is kept): on=0; chain fail=0 23:26 EST
+BYTES-1560 (task 1560): sha256 of frames and audio, and the bucket (padded length); left | right as named
+15 s text ON seed 44: landing head against the measured head f56c19aae289 (mos-n362-f6-t-s44) flashon-t1560 vs flashon-ron: SAME (frames 3c9400f11261 | 3c9400f11261, audio e0de437a723b | e0de437a723b, bucket 109568 | 109568, call 26.359 | 26.269 s, trees 632e733c6260 | f56c19aae289, jobs 338 | 255)
+15 s text ON seed 42: landing head against the measured head f56c19aae289 (mos-n362-f6-t-s42) flashon-t1560 vs flashon-ron: SAME (frames 7c460e0f28f9 | 7c460e0f28f9, audio 1bde565da874 | 1bde565da874, bucket 109568 | 109568, call 26.134 | 26.121 s, trees 632e733c6260 | f56c19aae289, jobs 338 | 255)
+15 s text ON seed 43: landing head against the measured head f56c19aae289 (mos-n362-f6-t-s43) flashon-t1560 vs flashon-ron: SAME (frames a1acb914aa23 | a1acb914aa23, audio 97476b885c04 | 97476b885c04, bucket 109568 | 109568, call 26.195 | 26.093 s, trees 632e733c6260 | f56c19aae289, jobs 338 | 255)
+15 s text ON seed 44: landing head against the tested head 4c8f8bd1563f (mos-n362-f6-t-s44) flashon-t1560 vs flashon-mo: SAME (frames 3c9400f11261 | 3c9400f11261, audio e0de437a723b | e0de437a723b, bucket 109568 | 109568, call 26.359 | 26.18 s, trees 632e733c6260 | 4c8f8bd1563f, jobs 338 | 196)
+15 s text ON seed 42: landing head against the tested head 4c8f8bd1563f (mos-n362-f6-t-s42) flashon-t1560 vs flashon-mo: SAME (frames 7c460e0f28f9 | 7c460e0f28f9, audio 1bde565da874 | 1bde565da874, bucket 109568 | 109568, call 26.134 | 26.128 s, trees 632e733c6260 | 4c8f8bd1563f, jobs 338 | 196)
+15 s text ON seed 43: landing head against the tested head 4c8f8bd1563f (mos-n362-f6-t-s43) flashon-t1560 vs flashon-mo: SAME (frames a1acb914aa23 | a1acb914aa23, audio 97476b885c04 | 97476b885c04, bucket 109568 | 109568, call 26.195 | 26.09 s, trees 632e733c6260 | 4c8f8bd1563f, jobs 338 | 196)
+BYTES TOTAL: 6 of 6 SAME
+CHAIN1560 DONE
