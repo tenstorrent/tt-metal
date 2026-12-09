@@ -4613,14 +4613,24 @@ def test_matmul_column_wise_bfp_tilize_via_transpose_b(device, weight_dtype, pcc
 
     if weight_dtype == ttnn.bfloat4_b:
         assert_numeric_metrics(
-            golden, result_col, atol=0.065 * K, rtol=15.22 * K, frobenius_threshold=0.002 * K, pcc_threshold=0.99
+            golden,
+            result_col,
+            atol=0.065 * K,
+            rtol=15.22 * K,
+            frobenius_threshold=0.002 * K,
+            pcc_threshold=pcc_threshold,
         )
     elif weight_dtype == ttnn.bfloat8_b:
         assert_numeric_metrics(
-            golden, result_col, atol=0.004 * K, rtol=2.301 * K, frobenius_threshold=0.001 * K, pcc_threshold=0.99
+            golden,
+            result_col,
+            atol=0.004 * K,
+            rtol=2.301 * K,
+            frobenius_threshold=0.001 * K,
+            pcc_threshold=pcc_threshold,
         )
     else:
-        assert_numeric_metrics(golden, result_col, pcc_threshold=0.99)
+        assert_numeric_metrics(golden, result_col, pcc_threshold=pcc_threshold)
 
     # The two paths should match each other
     if weight_dtype == ttnn.bfloat4_b:
@@ -4630,7 +4640,7 @@ def test_matmul_column_wise_bfp_tilize_via_transpose_b(device, weight_dtype, pcc
             atol=0.065 * K,
             rtol=15.22 * K,
             frobenius_threshold=0.002 * K,
-            pcc_threshold=0.99,
+            pcc_threshold=pcc_threshold,
         )
     elif weight_dtype == ttnn.bfloat8_b:
         assert_numeric_metrics(
@@ -4639,10 +4649,10 @@ def test_matmul_column_wise_bfp_tilize_via_transpose_b(device, weight_dtype, pcc
             atol=0.004 * K,
             rtol=2.301 * K,
             frobenius_threshold=0.001 * K,
-            pcc_threshold=0.99,
+            pcc_threshold=pcc_threshold,
         )
     else:
-        assert_numeric_metrics(result_conv, result_col, pcc_threshold=0.99)
+        assert_numeric_metrics(result_conv, result_col, pcc_threshold=pcc_threshold)
 
 
 def test_from_torch_col_tilize_validation(expect_error):
