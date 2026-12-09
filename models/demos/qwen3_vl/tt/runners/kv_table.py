@@ -248,3 +248,61 @@ def build_table(
                         loc.device_group_index = g
                         table.set(layer, c * CHUNK_TOKENS, slot, loc, config_id)
     return table
+
+
+def read_slot_kv_and_check_pcc(
+    table,
+    device_map: dict,
+    slot_id: int,
+    real_len: int,
+    trace_dir,
+    num_kv_heads: int = NUM_KV_HEADS,
+    head_dim: int = 128,
+) -> dict:
+    """The producer's read-back (``ADDING_A_PREFILL_MODEL.md`` section 4): every layer's K / V heads of positions
+    ``[0, real_len)`` of ``slot_id`` through the table (configs ``00..07`` K, ``08..15`` V), each 32-token chunk read from
+    the chip ``device_map`` ({(mesh_id, chip_id): unique id}) gives for its device group, decoded from bf8 tiles and
+    compared with the golden trace ``trace_dir/kv_cache/layer_<i>.safetensors`` (``key_cache_layer_<i>`` /
+    ``value_cache_layer_<i>`` ``[1, num_kv_heads, >= real_len, head_dim]``; K in HF rotate-half order unless
+    ``metadata.json`` says the meta frame) -> {"k": min PCC, "v": min PCC} over layers and heads."""
+    import math
+    from pathlib import Path
+
+    import torch
+    from loguru import logger
+    from safetensors import safe_open
+
+    from models.demos.common.prefill.runners.prefill_producer import _decode_bfp8_chunk, _read_kv_slice
+    from models.demos.common.prefill.runners.trace_utils import golden_key_frame
+    from tt_py_test_utils_common.utils_for_testing import comp_pcc
+
+    num_layers = table.config(0).num_layers
+    half = head_dim // 2
+    hf_to_meta = torch.tensor([half * (i % 2) + i // 2 for i in range(head_dim)], dtype=torch.long)
+    hf_keys = golden_key_frame(trace_dir) == "hf"
+    end = math.ceil(real_len / CHUNK_TOKENS) * CHUNK_TOKENS
+
+    def read(config_id, layer):
+        return _read_kv_slice(table, device_map, config_id, layer, slot_id, end, head_dim, _decode_bfp8_chunk)[
+            :real_len
+        ]
+
+    mins = {"k": 1.0, "v": 1.0}
+    for layer in range(num_layers):
+        with safe_open(str(Path(trace_dir) / "kv_cache" / f"layer_{layer}.safetensors"), framework="pt") as h:
+            gk = h.get_slice(f"key_cache_layer_{layer}")[:, :, :real_len, :].float()[0]
+            gv = h.get_slice(f"value_cache_layer_{layer}")[:, :, :real_len, :].float()[0]
+        if hf_keys:
+            gk = gk[..., hf_to_meta]  # the cache holds K in the meta interleaved order
+        line = []
+        for kind, gold, first_config in (("k", gk, 0), ("v", gv, num_kv_heads)):
+            dev = torch.stack([read(first_config + head, layer) for head in range(num_kv_heads)])
+            pcc = float(comp_pcc(gold, dev, 0.0)[1])
+            mins[kind] = min(mins[kind], pcc)
+            line.append(f"{kind.upper()}={pcc:.5f}")
+        logger.info(f"  layer {layer:>2}: " + " ".join(line))
+    logger.info(
+        f"[producer] slot {slot_id} Qwen3-VL KV PCC over [0, {real_len}) across {num_layers} layers -> "
+        f"K={mins['k']:.5f} V={mins['v']:.5f}"
+    )
+    return mins

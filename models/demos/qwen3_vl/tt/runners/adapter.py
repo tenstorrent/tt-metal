@@ -80,6 +80,12 @@ class Qwen3VLPrefillAdapter(PrefillModelAdapter):
             kv_heads_per_chip=n_kv // tp,
         )
 
+    def read_slot_kv_and_check_pcc(self, table, device_map, slot_id, real_len, trace_dir):
+        """The producer's KV read-back of this layout (``kv_table.read_slot_kv_and_check_pcc``)."""
+        from models.demos.qwen3_vl.tt.runners.kv_table import read_slot_kv_and_check_pcc
+
+        return read_slot_kv_and_check_pcc(table, device_map, slot_id, real_len, trace_dir)
+
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
         from loguru import logger
 
