@@ -27,6 +27,7 @@ POLICY = "models/tt_dit/pipelines/minimax_h3/policy.py"
 SERVER = "/home/smarton/sulphur/ltx-server"
 SERVER_REV = "2940cbbdd"
 SERVER_NAMES = {"_chroma_mag", "_match_planes", "_yuv420p_frame", "pin_first_frame", "_unsharp_undo", "_to_numpy", "ToneHold"}
+TRACE = 20
 SERVER_CONSTANTS = ("TONE_HOLD_", "TONE_MATCH_", "CHROMA_", "PIN_HANDOFF_FRAMES", "LEVEL_MAX")
 
 
@@ -77,14 +78,49 @@ def server_export():
     keep = [n for n in ast.parse(git_show(SERVER, SERVER_REV, "ltx_server/h3.py")).body
             if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in SERVER_NAMES
             or any(name.startswith(SERVER_CONSTANTS) for name in _names(n))]
-    exec(compile(ast.Module(keep, type_ignores=[]), "h3", "exec"), module.__dict__)
+    for node in keep:
+        try:
+            exec(compile(ast.Module([node], type_ignores=[]), "h3", "exec"), module.__dict__)
+        except NameError:       # a constant built from the mode sets (TONE_HOLD_MODES): not used here
+            assert isinstance(node, ast.Assign), ast.dump(node)[:200]
     missing = SERVER_NAMES - set(module.__dict__)
     assert not missing, missing
     sys.modules[module.__name__] = module
     return module
 
 
-def main(name, width, height, picture_path, off_path, on_path, out_path):
+def rgb(frame, height):
+    """A yuv420p limited-range BT.601 frame as RGB uint8 (chroma repeated), for looking at."""
+    y = frame[:height].astype(np.float32) - 16
+    cb, cr = (frame[height:].reshape(2, height // 2, -1).astype(np.float32) - 128).repeat(2, 1).repeat(2, 2)
+    out = np.stack((1.164 * y + 1.596 * cr, 1.164 * y - 0.392 * cb - 0.813 * cr, 1.164 * y + 2.017 * cb), -1)
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def sheet(path, picture, arms, at, height, curves, base):
+    """Per arm (columns) and frame (row pairs): the frame, and under it where its |Cb,Cr| is above (red) or below
+    (blue) the start picture's, 12x, grey = equal. Only where the picture is still in view does the map mean colour."""
+    from PIL import ImageDraw
+    server = sys.modules["ltxs.h3"]
+    ref = server._yuv420p_frame(picture)
+    ref_mag = np.hypot(*(ref[height:].reshape(2, height // 2, -1).astype(np.float32) - 128))
+    w, h = picture.shape[1] // 3, height // 3
+    page = Image.new("RGB", (w * len(arms), (h * 2 + 14) * len(at)), "black")
+    draw = ImageDraw.Draw(page)
+    for row, t in enumerate(at):
+        for col, (arm, frames) in enumerate(arms.items()):
+            frame = np.asarray(frames[t])
+            mag = np.hypot(*(frame[height:].reshape(2, height // 2, -1).astype(np.float32) - 128))
+            delta = np.clip((mag - ref_mag) * 12, -127, 127)
+            heat = np.stack((128 + delta, 128 - np.abs(delta) / 2, 128 - delta), -1).astype(np.uint8)
+            top = row * (h * 2 + 14)
+            page.paste(Image.fromarray(rgb(frame, height)).resize((w, h)), (col * w, top + 14))
+            page.paste(Image.fromarray(heat).resize((w, h)), (col * w, top + 14 + h))
+            draw.text((col * w + 4, top + 1), f"{arm}  frame {t}  colour/picture {curves[arm][t]:.3f}", fill="white")
+    page.save(path)
+
+
+def main(name, width, height, picture_path, off_path, on_path, out_path, sheet_path=""):
     width, height = int(width), int(height)
     rows = height * 3 // 2
     off = np.memmap(off_path, np.uint8, "r")
@@ -104,10 +140,14 @@ def main(name, width, height, picture_path, off_path, on_path, out_path):
     def exported(frames, pinned):
         frames = frames.copy()
         hold = server.ToneHold(image, server.TONE_HOLD_FRAMES, match=pinned)
-        frames = hold(frames)
+        trace = []      # the hold's state after each of the first frames: chroma gain, band gain, band offsets
+        for i in range(TRACE):
+            hold(frames[i:i + 1])
+            trace.append([round(hold._cgain, 4), round(hold._mgain, 4), np.round(hold._band, 2).tolist() if pinned else None])
+        hold(frames[TRACE:])
         if pinned:
             frames = server.pin_first_frame(frames, image)
-        return frames, {"cgain": round(hold._cgain, 5), "mgain": round(hold._mgain, 5)}
+        return frames, {"cgain": round(hold._cgain, 5), "mgain": round(hold._mgain, 5), "trace": trace}
 
     record = {"name": name, "width": width, "height": height, "frames": count, "picture": picture_path,
               "off": off_path, "on": on_path, "old": OLD, "new": NEW, "server": SERVER_REV,
@@ -134,7 +174,12 @@ def main(name, width, height, picture_path, off_path, on_path, out_path):
             out, state = exported(np.asarray(frames), pinned)
             record["curves"][f"{label}+{form}"] = curve(out)
             record["export"][f"{label}+{form}"] = state
+            if sheet_path and form == "exp":
+                kept[f"{label}+exp"] = out
             del out
+    if sheet_path:
+        sheet(sheet_path, picture, {"off": off, "off+exp": kept["off+exp"], "old+exp": kept["old+exp"],
+                                    "new+exp": kept["new+exp"]}, [8, 24, 120], height, record["curves"], base)
     at = [0, 8, 24, 120, count - 1] if count > 121 else [0, 8, 24, count - 1]
     record["at"] = at
     record["rows"] = {arm: [values[i] for i in at] for arm, values in record["curves"].items()}
