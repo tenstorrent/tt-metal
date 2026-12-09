@@ -143,3 +143,42 @@ Judge (next run):
    seed 44, 42, 43, arms `MINIMAX_H3_AGMM_MODE=balanced` vs `accurate` in one job on one box. 1536x672 seed 44 already
    misses flicker (0.146 vs 0.137) and background (1.184 > 1.100) in task 1633's pair: it goes to the coordinator as a
    proposal, not a landing. 768x1344 needs 82688 in FLASH_BALANCED_RUNGS and a per-rung canvas in the gate.
+
+## State at 13:25 EST 12-09 (run 6346)
+
+Done:
+- Land branch `ttp/t1661-flash-balanced-pins-on-the-other-first-l-land`, head 29a433ebbce3405096053c245a1bf10792c8193a, on
+  ltx-rt 1eb139608025, unpushed, 57 added lines: 3a084779e890 (warm-up compiles the balanced pins rung at 1536x672 too) and
+  29a433ebbce3 (follow-up 17657's lean cuts). `ttp checks --target origin/ltx-rt`: 4 passed (run 6346 checks.log). Review lane:
+  pass on that head (run 6346 ponytail.json), one nit: the comment at pipeline_minimax_h3_flash.py:50-51 is stale since
+  c1c2bd5c8ad3 (fix in the next commit that touches the file).
+- Tree 29a433ebbce3 staged on yyz2-c21u08 (whole-tree hash ff54245a94d37ff0); the chain stages yyz2-d30u08 itself.
+- Rule files of the two pins cells, written before their jobs: RULE-1661-c768x1344.txt, RULE-1661-c1536x672.txt
+  (tp-commit f31c7899e949). Every line per seed (44, 42, 43).
+- Proof 2 (t1661-proof2, c21u08, 12:54 EST) failed for a driver reason: `_warmup_on_init`'s prompt encoder warm (355 lengths,
+  1-2 s each) ate the 570 s; no clip. Driver now leaves that warm out (a1488efb4155). The ssh route to c21u08 also dropped at
+  12:58 EST and Quad task 15537 took the lane for a whole run from 12:59 EST.
+
+Running: `t1661-chain3` (chain1661.sh c3 29a433ebbce3), detached from /home/smarton/fasth3/data/t1661, log and rc in run 6346's
+folder, state file /home/smarton/fasth3/data/t1661/chain-c3.state (a relaunch with tag c3 skips DONE jobs). Jobs, each one
+take of one lane's lock, on the lane free first (yyz2-c21u08 or yyz2-d30u08):
+- warm   570 s fl1661w3: _warmup_on_init on rungs 73728,77824, then 1536x672, 1344x768, 1536x672-r2, text (seed 44)
+- warm82 420 s fl1661p3: _warmup_on_init on rung 82688, then 768x1344 and 768x1344-r2
+- c768   285+285 s: fl1661tp (B, pins as served) and fl1661bp (BAL, MINIMAX_H3_AGMM_MODE=balanced), w44, 44, 42, 43 at 768x1344
+- c1536  285+285 s: fl1661tw (B) and fl1661bw (BAL), the same at 1536x672
+Records come to /home/smarton/fasth3/data/t1661/out/<label>/ (results.jsonl: call_s, step_t, marks, frames_sha256,
+noise_sha256, pins, host.load1); clips and frames stay on the lane under out/<label>/.
+
+Judge (next step):
+1. warm: frames_sha256 prefixes 342f5af56f2cd30f (1536x672, both renders), 1130b80fcce284ad (1344x768), c126f1c4565da800
+   (text), from /home/smarton/fasth3/data/t1633/post/PROOF-land2.txt. Cold-once: step_t of the first 1536x672 clip against its
+   -r2 (before the change: call 20.98 s then 15.69 s); call_s of the first clip also holds its prompt length's compile.
+   warm82: the same pair at 768x1344; say whether it is once-slow.
+   Pass: `ttp push --detach` from the land branch (ltx-rt still 1eb139608025?), `ttp note "landed: <sha> ..."`, reply to
+   sulphur's note 656c1f82d69b4c04, serve file line 1 (backup .bak-1209l) and fasth3-serve-stale, obligation progress.
+2. Pairs: the B seed-44 clip of each pair equals its twin (c1536: 342f5af56f2cd30f; c768: fl1661p3's clip); noise_sha256
+   equal per seed; BAL's `pins` show class_pin true at this rung's rows; seconds per seed from call_s (first clip of each
+   arm dropped) with host.load1; then the picture rows per the rule files on the lane host at nice 19 or yyz2-c31u02
+   (never on blx04; templates: t1656 rowslane1656.sh / qual1656.sh, t1633 qual1633.sh), VBench through fasth3-score, and
+   pairs (table pins left, balanced right, about 1280 px). A canvas lands only if every line holds on each seed (gate +
+   test row, device run on the landing head, checks, review lane, push); else rows and pairs go to the coordinator.
