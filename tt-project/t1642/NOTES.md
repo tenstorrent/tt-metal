@@ -1,6 +1,6 @@
 # Task 1642 notes (Flash 15 s first keyframe: 1c against the author's own clip)
 
-State on 2026-12-09 08:32 EST. Runs: 6241 (first), 6259 (second; its run folder holds result.json).
+State on 2026-12-09 08:38 EST. Runs: 6241 (first), 6259 (second; its run folder holds result.json).
 
 ## Done (the spec's own part is finished)
 - RULE-1c-vs-author.txt (commit e529d1388b6a), RULE-camera.txt (758992d8b884). Never rewrite them.
@@ -61,6 +61,27 @@ State on 2026-12-09 08:32 EST. Runs: 6241 (first), 6259 (second; its run folder 
 - Ours: /home/smarton/fasth3/private/flash/firstlast-rung-shapes/flash{on,off}-t1622-fl15-<size>-ex4s-z<size>-n362-f6-e-s44-raw.mp4,
   records /home/smarton/fasth3/data/t1622/out/flash{on,off}-t1622-fl15-<size>/ (noise sha256 in the json); measure:
   tt-project/t1622/qual1622.sh, table1622.py.
+
+### Post scripts (written and dry-tested while the jobs wait; both killscan clean)
+- Camera10: `bash tt-project/t1642/cam10post1642.sh` (commit eccd6e1649f2) once chain/cam1.rc exists. It checks the
+  author's records against task 1623's (valid.txt in /home/smarton/fasth3/data/t1642/cam10/), exports BOTH arms anew
+  from their lossless frames with task 1345's raw export (the two drivers' own mp4 differ: task 1623's is Constrained
+  Baseline about 7 Mbit/s, the author's tree High about 0.6 Mbit/s), runs sway.py and xc.py (sway-cam10.txt,
+  xc-cam10.txt in this folder: tp-commit them), writes stills-s<seed>.png, sign-s<seed>.png and
+  s<seed>-author-left-ours-right.mp4 into /home/smarton/fasth3/private/flash/kf15-1c-vs-author/camera10/.
+  Dry test with ours on both sides: ours on the common export reads sway 28 / 0 / 49 px and xc 33 / 4 / 46 px on
+  seeds 42 / 43 / 45 (task 1623's own mp4: 32 / 0 / 50 and 33 / 4 / 46). Report both in the note. Read the stills
+  and sign sheets (cut or slide) before quoting numbers.
+- First + last: `bash tt-project/t1642/flpost1642.sh` once chain/fl1.rc exists (0 both shapes, 2 only 1536x672).
+  Per shape: valid check against task 1622's records, the author's frames through task 1622's export line
+  (tools/export1622.py, CANVAS=<size>), mean Y at frames 0, 60, 120, 240, last from the lossless frames, bgkept.py
+  on the author's export beside task 1622's kept rows, stills-<size>.png and
+  <size>-author-left-ours-{off,on}-right.mp4 into /home/smarton/fasth3/private/flash/kf15-1c-vs-author/firstlast15/;
+  rows in rows-fl15.txt in this folder (tp-commit it). Dry test with ours as the stand-in reproduces our rows:
+  1536x672 mean Y 130.8 / 93.3 / 94.0 / 92.3 / 128.9 (rung off; on 130.8 / 92.7 / 93.4 / 91.5 / 128.9), kept_min
+  0.748 off / 0.745 on; 768x1344 mean Y 124.7 / 122.9 / 105.3 / 121.2 / 124.3 (off; on 124.6 / 122.6 / 113.3 /
+  120.9 / 124.0), largest step between two frames 18.3 at frame 197 (off) and 10.4 at frame 70 (on), kept_min 0.040
+  off / 0.132 on.
 
 ### If a job fails
 Quote its last 20 log lines and first error line (/var/log/tt-device-broker/*_<id>.log,
