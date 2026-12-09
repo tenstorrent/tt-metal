@@ -19,7 +19,7 @@ from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils imp
 from tests.ttnn.python_api_testing.sweep_tests.ttnn_pytorch_ops import (
     tilize_with_val_padding as pytorch_tilize_with_val_padding,
 )
-from tt_py_test_utils_common.utility_functions import is_blackhole, skip_for_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole
 
 torch.manual_seed(0)
 
@@ -899,7 +899,6 @@ def _assert_program_cache_reuse_across_new_allocations(
             ), "tilize_with_val_padding must reuse the cached program on a hit"
 
 
-@skip_for_blackhole("BH LLK Issue with tilize, #14609")
 def test_tilize_with_val_padding_program_cache_addr_change_sharded(device):
     """Sharded factory: the input and output shards back borrowed-memory dataflow buffers."""
     tensor_shape = (50, 256)
@@ -1303,3 +1302,116 @@ def test_tilize_with_val_padding_docstring_supported_inputs(
     expected[tuple(slice(0, size) for size in input_shape)] = ttnn.to_torch(input_tensor).to(torch.float64)
     actual = ttnn.from_device(output).to_torch_with_padded_shape()
     assert_exact(expected, actual, signed_zeros=dtype != ttnn.bfloat16)
+
+
+_TILIZE_VAL_MODULES = {"ttnn": ttnn, "quasar": ttnn.experimental.quasar}
+
+
+def _tilize_val_entry(module, entry, tensor):
+    shape = list(tensor.shape)
+    padded = shape[:-2] + [max(32, -(-shape[-2] // 32) * 32), max(32, -(-shape[-1] // 32) * 32)]
+    if entry == "val_padding":
+        return module.tilize_with_val_padding(tensor, ttnn.Shape(padded), 0.0)
+    return module.tilize_with_zero_padding(tensor)
+
+
+@pytest.mark.parametrize("module_name", list(_TILIZE_VAL_MODULES))
+@pytest.mark.parametrize("entry", ["val_padding", "zero_padding"])
+@pytest.mark.parametrize("input_kind", ["host", "deallocated"])
+@pytest.mark.parametrize("shape", [(1, 1, 0, 32), (1, 1, 30, 32)], ids=["empty", "non_empty"])
+def test_tilize_with_val_padding_rejects_input_not_on_device(
+    module_name, entry, input_kind, shape, device, expect_error
+):
+    """A host or deallocated ROW_MAJOR input raises the device op's error instead of crashing.
+
+    The empty-tensor branch used to build its output from input_tensor.device(), which is null for these inputs.
+    """
+    torch_input = torch.zeros(shape, dtype=torch.bfloat16)
+    if input_kind == "host":
+        tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        message = "Operands need to be on device"
+    else:
+        tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        ttnn.deallocate(tensor)
+        message = "Operands need to be allocated in buffers on device"
+    with expect_error(RuntimeError, message):
+        _tilize_val_entry(_TILIZE_VAL_MODULES[module_name], entry, tensor)
+
+
+@pytest.mark.parametrize("module_name", list(_TILIZE_VAL_MODULES))
+@pytest.mark.parametrize("entry", ["val_padding", "zero_padding"])
+def test_tilize_with_val_padding_returns_host_tile_input(module_name, entry):
+    """A TILE input is already tiled and comes back as is, so a host TILE input needs no device."""
+    torch_input = torch.randn((1, 1, 32, 32), dtype=torch.bfloat16)
+    tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    output = _tilize_val_entry(_TILIZE_VAL_MODULES[module_name], entry, tensor)
+    assert output.storage_type() == ttnn.StorageType.HOST
+    assert output.layout == ttnn.TILE_LAYOUT
+    assert torch.equal(ttnn.to_torch(output), torch_input)
+
+
+def _empty_tilize_padded(shape, requested=None):
+    """Padded shape of an empty tilized tensor; a zero H or W stays zero, other H/W take the request or round up."""
+    padded = list(shape)
+    for dim in (-2, -1):
+        if shape[dim] != 0:
+            padded[dim] = requested[dim] if requested else (shape[dim] + 31) // 32 * 32
+    return padded
+
+
+@pytest.mark.parametrize("pad_shape_type", [list, ttnn.Shape], ids=["list", "ttnn_shape"])
+@pytest.mark.parametrize(
+    "shape, requested",
+    [
+        ((2, 0, 3), (2, 32, 32)),
+        ((0, 5), (32, 32)),
+        ((0, 32, 32), (0, 32, 32)),
+        ((1, 2, 0, 33), (1, 2, 32, 64)),
+        ((2, 3, 0), (2, 32, 32)),
+        ((2, 3, 0), (2, 64, 64)),
+    ],
+)
+def test_tilize_empty_keeps_logical_shape(device, shape, requested, pad_shape_type):
+    """Tilizing an empty ROW_MAJOR tensor preserves its logical shape on every entry point."""
+    tensor = ttnn.from_torch(torch.zeros(shape), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    expected_padded = _empty_tilize_padded(shape)
+
+    tiled = ttnn.to_layout(tensor, ttnn.TILE_LAYOUT)
+    assert tuple(tiled.shape) == shape
+    assert list(tiled.padded_shape) == expected_padded
+    assert tuple(ttnn.to_layout(tiled, ttnn.ROW_MAJOR_LAYOUT).shape) == shape
+
+    zero_padded = ttnn.tilize_with_zero_padding(tensor)
+    assert tuple(zero_padded.shape) == shape
+    assert list(zero_padded.padded_shape) == expected_padded
+
+    val_padded = ttnn.tilize_with_val_padding(tensor, pad_shape_type(list(requested)), 0.0)
+    assert tuple(val_padded.shape) == shape
+    assert list(val_padded.padded_shape) == _empty_tilize_padded(shape, requested)
+
+
+@pytest.mark.skipif(
+    not is_blackhole() or bool(os.environ.get("TT_METAL_SIMULATOR")),
+    reason="FP8_E4M3 tilize runs only on Blackhole hardware (not implemented in the simulator)",
+)
+def test_tilize_empty_fp8_defaults_to_float32(device):
+    """An empty FP8_E4M3 input tilizes to FLOAT32 on every entry point, as the non-empty path does."""
+    shape = (2, 0, 3)
+    tensor = ttnn.from_torch(torch.zeros(shape), dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    for tiled in (
+        ttnn.to_layout(tensor, ttnn.TILE_LAYOUT),
+        ttnn.tilize_with_zero_padding(tensor),
+        ttnn.tilize_with_val_padding(tensor, [2, 32, 32], 0.0),
+        ttnn.tilize_with_val_padding(tensor, ttnn.Shape([2, 32, 32]), 0.0),
+    ):
+        assert tiled.dtype == ttnn.float32
+        assert tuple(tiled.shape) == shape
+
+
+@pytest.mark.parametrize("pad_shape_type", [list, ttnn.Shape], ids=["list", "ttnn_shape"])
+def test_tilize_empty_rejects_padded_shape_smaller_than_logical(device, pad_shape_type, expect_error):
+    """An empty tensor's requested padded shape must cover its logical shape, as for non-empty inputs."""
+    tensor = ttnn.from_torch(torch.zeros((2, 0, 3)), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    with expect_error(RuntimeError, "must be greater than or equal to input shape"):
+        ttnn.tilize_with_val_padding(tensor, pad_shape_type([2, 32, 2]), 0.0)
