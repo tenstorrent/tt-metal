@@ -36,12 +36,18 @@ from models.demos.gemma4.tt.vision.embedders import (
 )
 from models.demos.gemma4.tt.vision.vision_model_config import VisionModelArgs
 from models.demos.gemma4.tt.vision.vision_tower import VisionTower
-from models.demos.gemma4.tt.warmup_isls import gemma4_padded_prefill_len, prefill_trim_width
+from models.demos.gemma4.tt.warmup_isls import (
+    gemma4_padded_prefill_len,
+    plan_prefill_pieces,
+    prefill_split_enabled,
+    prefill_trim_width,
+)
 from models.tt_transformers.tt.ccl import TT_CCL
 from models.tt_transformers.tt.common import Mode, get_block_size, get_max_prefill_chunk_size, num_blocks_in_seq
 from models.tt_transformers.tt.generator import (
     MAX_BATCHED_PREFILL_SEQ_LEN,
     SUPPORTED_PREFILL_BATCH_SIZES,
+    DeferredDecodeSampling,
     Generator,
     _pad_or_create_page_table,
     batched_prefill_padded_batch,
@@ -1563,9 +1569,79 @@ class ChunkedPrefillPageTableGuardMixin:
                 if cfg is not None:
                     cfg._g4_active_req_key = req_key
 
+    def _g4_prefill_pieces(self, tokens, page_table, kv_cache, num_cached_tokens, kwargs):
+        """``plan_prefill_pieces`` for an eager single-user text call, or None: the knob off, a piece of a split
+        call, a batched or multimodal call, no paged KV, a bounded sliding cache (its last chunk is ring-aligned),
+        lane-sharded tables, the traced chunk walk, or per-layer token inputs."""
+        if getattr(self, "_g4_in_prefill_pieces", False) or not prefill_split_enabled():
+            return None
+        last = kwargs.get("last_token_idx")
+        if page_table is None or kv_cache is None or last is None or isinstance(last, (list, tuple)):
+            return None
+        if int(kwargs.get("batch_size", 1) or 1) != 1 or not isinstance(kwargs.get("user_id", 0), int):
+            return None
+        if tokens.dim() != 2 or int(tokens.shape[0]) != 1 or torch.is_tensor(kwargs.get("pixel_values")):
+            return None
+        model_id = kwargs.get("model_id", -1)
+        model = self.model[model_id]
+        if getattr(model, "_g4_mm_prefill_blocks", None) or getattr(model, "_g4_mm_prefill_embeds", None) is not None:
+            return None
+        if bool(getattr(model, "hidden_size_per_layer_input", 0)) or self._uses_bounded_sliding_kv(model_id):
+            return None
+        if bool(getattr(getattr(model, "mesh_config", None), "lane_sharded", False)) or chunked_prefill_trace_enabled():
+            return None
+        rows = int(last) - int(num_cached_tokens or 0) + 1
+        chunk = int(self.model_args[model_id].max_prefill_chunk_size)
+        return plan_prefill_pieces(rows, int(tokens.shape[-1]), chunk, int(num_cached_tokens or 0))
+
+    def _g4_prefill_in_pieces(self, tokens, pieces, page_table, kv_cache, num_cached_tokens, kwargs):
+        """Run ``pieces`` (``plan_prefill_pieces``) as consecutive continuation calls of this method; only the last
+        piece's logits are returned (each earlier piece's last-token logits are dropped)."""
+        logger.debug(
+            "Gemma4 prefill pieces (GEMMA4_PREFILL_SPLIT): {} rows padded to {} after {} cached -> {}",
+            int(kwargs["last_token_idx"]) - int(num_cached_tokens or 0) + 1,
+            int(tokens.shape[-1]),
+            int(num_cached_tokens or 0),
+            pieces,
+        )
+        done, out = 0, None
+        # One request, one sequential row: activate it once and hold it across the pieces (every piece re-enters
+        # this method, whose activation would otherwise move the row cursor to the next user).
+        self._activate_sequential_per_layer_row(page_table)
+        held = [(m, getattr(m, "_sequential_row_active", False)) for m in self.model]
+        for m, _ in held:
+            m._sequential_row_active = True
+        self._g4_in_prefill_pieces = True
+        try:
+            for width, rows in pieces:
+                piece = tokens[:, done : done + rows]
+                if width > rows:
+                    piece = torch.nn.functional.pad(piece, (0, width - rows))
+                if isinstance(out, ttnn.Tensor):
+                    ttnn.deallocate(out)
+                piece_kwargs = dict(kwargs, last_token_idx=int(num_cached_tokens or 0) + done + rows - 1)
+                out = self.prefill_forward_single_user_text(
+                    piece,
+                    page_table,
+                    kv_cache=kv_cache,
+                    num_cached_tokens=int(num_cached_tokens or 0) + done,
+                    **piece_kwargs,
+                )
+                done += rows
+        finally:
+            self._g4_in_prefill_pieces = False
+            for m, was_active in held:
+                m._sequential_row_active = was_active
+        return out
+
     def prefill_forward_single_user_text(
         self, tokens, page_table=None, *, kv_cache=None, num_cached_tokens=0, **kwargs
     ):
+        # GEMMA4_PREFILL_SPLIT: a call whose padding fills most of its last chunk runs as exact pieces + a tail at
+        # its own bucket (warmup_isls.plan_prefill_pieces)
+        pieces = self._g4_prefill_pieces(tokens, page_table, kv_cache, num_cached_tokens, kwargs)
+        if pieces is not None:
+            return self._g4_prefill_in_pieces(tokens, pieces, page_table, kv_cache, num_cached_tokens, kwargs)
         # GEMMA4_PREFILL_PAD_BUCKETS: the shared loop padded ``tokens`` to its bucket (1024 for 129..1024 rows);
         # the call runs at Gemma 4's own bucket from here on (the page-table trim, the sliding-tail generation's
         # expected continuation offset and the multimodal embedding suffix all follow ``tokens.shape[-1]``).
@@ -3135,24 +3211,26 @@ class ChunkedPrefillPageTableGuardMixin:
                 tt_sampling._force_argmax_sampling = saved[2]
                 log_probs.set_log_probs_mode(saved[3], num_logprobs=saved[4])
 
-    def sample_decode_on_device(
+    def _sample_decode(
         self,
         tt_logits,
         sampling_params,
-        start_pos=None,
-        prompt_tokens=None,
-        output_tokens=None,
-        slot_remap=None,
-        enable_trace=False,
         *,
-        reload_sampling_params: bool,
-        reset_sampling_state: bool,
-        reload_inputs: bool | None = None,
-        skip_precompile: bool = False,
+        start_pos,
+        prompt_tokens,
+        output_tokens,
+        slot_remap,
+        enable_trace,
+        skip_precompile,
+        reload_inputs,
+        reload_sampling_params,
+        reset_sampling_state,
+        grammar_bitmask,
     ):
         """Eager ``tt_out_tok`` inject for padded decode feedback (#51186).
 
-        Shared ``Generator.sample_decode_on_device`` only passes ``tt_out_tok`` when
+        Both ``sample_decode_on_device`` and ``sample_deferred_decode`` sample here.
+        Shared ``Generator._sample_decode`` only passes ``tt_out_tok`` when
         the sampling *trace* is enabled. Gemma4 skips sampling traces
         (``_tt_disable_sampling_trace``), so inject the padded feedback buffer for
         eager sample. Sync only after a real eager writeback — unconditional
@@ -3208,7 +3286,7 @@ class ChunkedPrefillPageTableGuardMixin:
                 sampling_module.sample = _make_sample(orig_sample, feedback, sampling_module)
                 restores.append((sampling_module, orig_sample))
 
-            out = super().sample_decode_on_device(
+            out = super()._sample_decode(
                 tt_logits,
                 sampling_params,
                 start_pos=start_pos,
@@ -3220,6 +3298,7 @@ class ChunkedPrefillPageTableGuardMixin:
                 reset_sampling_state=reset_sampling_state,
                 reload_inputs=reload_inputs,
                 skip_precompile=skip_precompile,
+                grammar_bitmask=grammar_bitmask,
             )
             if host_commit:
                 try:
@@ -3270,11 +3349,22 @@ class ChunkedPrefillPageTableGuardMixin:
         reload_page_table: bool,
         reload_sampling_params: bool,
         reset_sampling_state: bool,
+        grammar_bitmask: torch.Tensor | None = None,
         skip_trace_precompile: bool = False,
         prepare_trace: bool = False,
         **kwargs,
     ):
         """Gemma4 decode with batch-keyed traces and explicit reload commands."""
+        if self._deferred_decode_sampling_failed:
+            raise RuntimeError(
+                "a prior deferred device-sampling step failed after decode "
+                "submission; restart the model runner before decoding again"
+            )
+        if self._pending_deferred_decode_sampling is not None:
+            raise RuntimeError(
+                "decode_forward cannot submit another decode before the "
+                "previous deferred device-sampling payload is consumed"
+            )
         if "reset_batch" in kwargs:
             raise TypeError("reset_batch is not supported by decode input update contract v1")
         # Sequential prefill narrows per-layer tables to one row; decode needs
@@ -3322,7 +3412,20 @@ class ChunkedPrefillPageTableGuardMixin:
             )
 
         if defer_device_sampling and on_device_sampling:
-            return tt_decode_output
+            deferred = DeferredDecodeSampling(
+                tt_logits=tt_decode_output,
+                start_pos=start_pos,
+                prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens,
+                slot_remap=slot_remap,
+                enable_trace=enable_trace,
+                skip_precompile=skip_trace_precompile,
+                reload_inputs=reload_inputs,
+                reload_sampling_params=reload_sampling_params,
+                reset_sampling_state=reset_sampling_state,
+            )
+            self._pending_deferred_decode_sampling = deferred
+            return deferred
         if sampling_params is not None:
             tt_decode_output = self.sample_decode_on_device(
                 tt_decode_output,
@@ -3336,6 +3439,7 @@ class ChunkedPrefillPageTableGuardMixin:
                 reset_sampling_state=reset_sampling_state,
                 reload_inputs=reload_inputs,
                 skip_precompile=skip_trace_precompile,
+                grammar_bitmask=grammar_bitmask,
             )
         if read_from_device:
             to_host = self.read_decode_output(tt_decode_output)

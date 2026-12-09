@@ -3,11 +3,11 @@
 End-to-end instructions for running the CCL collective tests in this folder
 on the BH Galaxy cluster. These are the "everyday" CCL exabox tests
 (`all_gather`, `all_reduce`, `reduce_scatter`, `broadcast`, `all_to_all_*`)
-parametrized over the SINGLE_BH / DUAL_BH / QUAD_BH mesh sizes. Sister
-folders cover specialized scenarios:
-
-- `../deepseek_pipeline_tests/` — deepseek-v3 pipeline framework smoke test.
-- `../training/` — byte-level `DistributedContext.send/recv` tests for tt-train.
+parametrized over the SINGLE_BH / DUAL_BH / QUAD_BH mesh sizes. The
+deepseek pipeline smoke lives at
+`tests/ttnn/integration_tests/deepseek_v3_b1/deepseek_pipeline_tests/`.
+The sister folder `../training/` covers byte-level
+`DistributedContext.send/recv` tests for tt-train.
 
 ---
 
