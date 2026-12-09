@@ -780,3 +780,54 @@ No raw LLK was graduated. Both graduated paths use the dataflow_api NoC calls an
 ## ttnn's cache-count tests hold for the op (2026-12-04)
 - **Date**: 2026-12-04
 - **What was done**: the 33 program-cache-count tests of ttnn's test_reshape_codegen.py compile ttnn's own forced native or codegen leg first and then assert that the auto call adds no program-cache entry. An op that replaces ttnn.reshape compiles its own program on its first call. In tt-metal (branch pmilojevic/group6-final-export, commit c2d084c119) those checks warm the replacing op first, only when ttnn.reshape is such an op, and the call under test must then hit its program; the assertion for ttnn's own reshape is unchanged (pure native ttnn passes the edited files as before). With the op switched in, no emulation of the internal entry points: reshape 565/565.
+
+## Refinement 10 — ttnn.reshape: shard alignment, native-route test and trace capture
+- Date: 2026-12-09
+- What was done:
+  - (a) `test_reshape_codegen_unsupported_output_memory_config_falls_back` (`!shard_align_error`): the op passed a caller's
+    sharded `memory_config` to the allocator as given, so a TILE output requested with shard [120, 10] (from
+    `create_sharded_memory_config([12, 10, 10], 1x1, HEIGHT)`) was rejected. Native answers it. Probing 25 requests
+    (probe_041 and a BLOCK follow-up) showed native re-derives the placement:
+    - HEIGHT and WIDTH requests are always re-derived with the rule already used for sharded inputs
+      (`native_sharded_output_config` on the requested grid). That rule rounds shards to tiles, labels a one-shard
+      height split as WIDTH, and uses the ND form for rank 3. Even a valid HEIGHT [64, 64] on 4 cores becomes [32, 64].
+    - BLOCK requests are kept when they are already a valid tile placement (tile-aligned shard, single rectangle
+      that holds every shard). Otherwise they are re-derived.
+
+    New `_requested_sharded_output_config` / `_block_shard_fits` implement this, called from `_output_memory_config`
+    for a TILE copy whose explicit sharded `memory_config` differs from the input's own. A request equal to the
+    input's placement, ROW_MAJOR outputs, and grids the rule cannot derive (COL_MAJOR, multi-range) keep the old
+    behaviour. Reused: `native_sharded_output_config`, `_natural_padded`. Added: two helpers and one branch.
+  - (b) `test_reshape_codegen_demoted_case_runs_native`:
+    - What it asserts: native's forced entry `reshape_force_native` runs first and compiles native's program.
+      `ttnn.reshape` must then add no program-cache entry ("auto did not run native"), i.e. it must hit native's
+      program.
+    - With the op swapped in only for `ttnn.reshape` (`G6_SHIM_FORCE` unset), gen_reshape's first call compiles its
+      own single generic_op program (+1). No legitimate change avoids that (Refinement 8: hitting native's hash means
+      running native; the only cache switch is disabling the cache, ~0.8 ms per call).
+    - How the op satisfies it in its own terms: one program per call, the cache grows by at most that program, and
+      repeat calls on the same or new data hit it.
+    - With `G6_SHIM_FORCE=1`, where the forced entries are also the op, the ttnn test passes as written.
+  - (c) `test_reshape_routes_tile_rows_case_under_trace`:
+    - Same shape of problem. The warm-up call is ttnn's internal `reshape_force_codegen`, so without
+      `G6_SHIM_FORCE` the call inside the capture is gen_reshape's first call and has to compile.
+    - With FORCE the warm-up is gen_reshape and the captured call hits its cached program: the program key does not
+      move, and the test passes, as does the LCM sibling `test_reshape_routes_lcm_case_under_trace`.
+    - Pinned for DRAM and L1 tile-rows and the LCM form, with the warm-up output kept alive (the L1 frontier moves),
+      checking that the trace replays new data.
+  - Unit conftest: a module that sets its own `use_module_device(...)` marker (the new trace-region file) keeps it;
+    every other file is unchanged.
+- Accuracy achieved: bit-exact (copy op); memory_config equal to native on all 16 requested-shard cases of the new test.
+- Golden test progress: slice `TILE and bfloat16` 23/23 (run with `--no-precompile`). With `--precompile` the slice
+  hits a device timeout in the up-front collect pass before any test body runs. The same happens with this change
+  stashed, so it predates this refinement (harness, not op).
+- ttnn tests with the shim (`G6_SHIM=1 G6_SHIM_NOFB=1 G6_SHIM_STRICT=1 G6_SHIM_OPS=reshape`, pin tests of 110f5ad9536):
+  (a) passes with and without FORCE; (b) and (c) pass with `G6_SHIM_FORCE=1` and fail without it, for the reason
+  above. `test_reshape.py -k "block_shard or width_shard"` (the ttnn tests that request sharded outputs): 7/7.
+- Unit: test_gen_reshape_sharded_copy / test_model_call_forms / test_gen_reshape_ttnn_calls /
+  test_gen_reshape_codegen_forms / test_gen_reshape: 320 passed.
+- Perf: no kernel, plan or descriptor change; device time unchanged on every path.
+- Issues encountered: running the three ttnn tests in one pytest session hangs the device after (c) fails inside an
+  open trace capture, so each was run in its own session.
+- Tests added: `tests/ttnn/unit_tests/operations/gen_reshape/test_gen_reshape_pinned_failures.py` (18 cases; 11 fail
+  before the change, all pass after). Probes 041/042 record native's requested-shard placements.

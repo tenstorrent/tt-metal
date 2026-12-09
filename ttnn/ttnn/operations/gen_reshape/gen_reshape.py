@@ -396,12 +396,52 @@ def _native_rm_sharded_output_config(input_mc, out_shape):
     )
 
 
-def _output_memory_config(input_tensor, out_shape, memory_config=None):
-    """The output's MemoryConfig on a copy: the caller's memory_config when given; else the input's own when
-    interleaved, native's derived placement when sharded (None: not derived, the copy is refused)."""
-    if memory_config is not None:
+def _block_shard_fits(memory_config, out_padded_shape):
+    """True when a BLOCK_SHARDED request already is a valid tile placement of the output: tile-aligned shard on a
+    single-rectangle grid that holds every shard (rows over the grid's height, columns over its width)."""
+    spec = memory_config.shard_spec
+    ranges = list(spec.grid.ranges())
+    if len(ranges) != 1:
+        return False
+    shard_h, shard_w = (int(d) for d in spec.shape)
+    if shard_h % TILE or shard_w % TILE:
+        return False
+    padded = [int(d) for d in out_padded_shape]
+    rows, width = math.prod(padded[:-1]), padded[-1]
+    start, end = ranges[0].start, ranges[0].end
+    return -(-rows // shard_h) <= end.y - start.y + 1 and -(-width // shard_w) <= end.x - start.x + 1
+
+
+def _requested_sharded_output_config(memory_config, out_shape):
+    """Refinement 10: the MemoryConfig native gives a TILE copy the caller asks to shard as `memory_config` (probed,
+    25 samples, probes/probe_041.py): HEIGHT / WIDTH requests are re-derived like a sharded input's placement
+    (native_sharded_output_config on the requested grid: tile-rounded shards, a one-shard height split labelled
+    width, rank 3 in ND form), whatever shard shape was asked; a BLOCK request is kept when it already is a valid
+    tile placement (_block_shard_fits), else re-derived. A requested shard that is not tile sized ([120, 10] for
+    [12, 10, 10]) therefore never reaches the allocator. Not derivable (COL_MAJOR, multi-range grid): as given."""
+    padded = _natural_padded(out_shape, ttnn.TILE_LAYOUT)
+    if memory_config.memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED and _block_shard_fits(
+        memory_config, padded
+    ):
         return memory_config
+    derived = native_sharded_output_config(memory_config, padded)
+    return memory_config if derived is None else derived
+
+
+def _output_memory_config(input_tensor, out_shape, memory_config=None):
+    """The output's MemoryConfig on a copy: the caller's memory_config when given (a sharded TILE request in the
+    placement native gives it, _requested_sharded_output_config); else the input's own when interleaved, native's
+    derived placement when sharded (None: not derived, the copy is refused)."""
     input_mc = input_tensor.memory_config()
+    if memory_config is not None:
+        if (
+            memory_config != input_mc
+            and input_tensor.layout == ttnn.TILE_LAYOUT
+            and _is_sharded(memory_config)
+            and memory_config.shard_spec is not None
+        ):
+            return _requested_sharded_output_config(memory_config, out_shape)
+        return memory_config
     if not _is_sharded(input_mc):
         return input_mc
     if input_tensor.layout != ttnn.TILE_LAYOUT:

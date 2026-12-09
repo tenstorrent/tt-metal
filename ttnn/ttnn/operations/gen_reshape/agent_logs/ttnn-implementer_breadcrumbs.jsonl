@@ -1,0 +1,1 @@
+{"event":"test_run","status":"pass","tests":"test_gen_reshape_pinned_failures.py 18/18; unit 320; golden TILE bf16 23/23; pin (a) pass, (b)(c) pass with G6_SHIM_FORCE=1","ts":"2026-12-09T17:48:45+01:00"}
