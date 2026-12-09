@@ -100,7 +100,7 @@ Pick and verify the split from `ttnn/ttnn/operations/examples/master.md` (`split
 - (b) bfloat8_b/bfloat4_b are not in the docstring, and stock returns corrupt values for them (inf, 1e28), so they stay outside SUPPORTED.
 - (c) values at out-of-range index positions (unspecified by the docstring) differ from stock: g6 clamps.
 
-### [ ] Refinement 5 — ttnn.gather: the call forms of ttnn's tests that pass with stock
+### [~] Refinement 5 — ttnn.gather: the call forms of ttnn's tests that pass with stock
 
 **Type**: bug fix
 
@@ -112,3 +112,23 @@ Pick and verify the split from `ttnn/ttnn/operations/examples/master.md` (`split
 - The listed tests pass with the op swapped in.
 - The golden suite and the unit tests pass; the A/B against stock in device kernel time (median of 11 launches, same session) shows no case that was faster before is slower now.
 - How to run ttnn's tests with the op swapped in (no native fallback): tests of the tracker's tt-metal commit are in /localdev/pmilojevic/rec13/pin/tests (copy of tests/ of 110f5ad9536); run from that directory with `PYTHONPATH=/localdev/pmilojevic/rec13/pin:/localdev/pmilojevic/rec13/shim13:<slot>/ttnn:<slot>:<slot>/tools G6_SHIM=1 G6_SHIM_NOFB=1 G6_SHIM_STRICT=1 G6_SHIM_OPS=gather G6_TESTS_OUT=<file>.jsonl python -m pytest -p g6_ttnn_tests_plugin -c /localdev/pmilojevic/rec13/pin/pytest.ini --rootdir /localdev/pmilojevic/rec13/pin <test ids>` (the shim swaps `ttnn.gather` for `gen_gather`; a refused call fails the test). The failing test ids are in `ttnn_pinned_test_failures.md` in the op folder.
+
+**Outcome**: 17 of the 23 listed tests now pass with the op swapped in (strict shim, no fallback). In the 4 files, 162 passed and 6 failed (before: 145 passed, 23 failed).
+- Fixed: the 16 spec-less sharded outputs ("bad optional access" / "MemoryConfig must have Shard Spec"). The shard spec is now completed as stock completes it.
+- Fixed: the output-aliasing refusal ("must not alias the input/index tensor", checked before the other `out` checks).
+- Still failing, 6 tests that assert native internals no op with its own program can satisfy:
+  - the 5 `test_gather_codegen_routing` cases assert the program cache does not grow on the first `ttnn.gather` call after a native warm-up;
+  - `test_gather_invalid_indices_public_reproduction` asserts a `GatherCodegenProgramFactoryInterleaved` node in the graph capture.
+- In the op's own terms both hold: a repeat of the same call form is a gen_gather cache hit, and valid positions match stock (pinned in `test_gen_gather_pinned_failures.py`). See Refinement 5b.
+
+### [ ] Refinement 5b — the 6 native-internals tests (harness / human decision, not an op change)
+
+**Type**: bug fix
+
+**Goal**: decide how the 6 remaining tests of `ttnn_pinned_test_failures.md` are judged. All of them pass in the op's own terms (`test_gen_gather_pinned_failures.py::test_routing_forms_repeat_is_a_cache_hit`, `::test_invalid_indices_public_reproduction`).
+- `test_gather_codegen_routing` (5): it warms the cache with `gather_force_native` and asserts that `ttnn.gather` adds no program-cache entry. That holds only if the warm-up ran the same program. The lever is in the shim, outside the op's checkout: bind `gather_force_native` to the op, as `G6_SHIM_FORCE` already does for reshape/pad. Then the op's second call of the form is a cache hit and the assert holds.
+- `test_gather_invalid_indices_public_reproduction` (1): it greps the graph capture for the native program-factory name. It can pass only with a native op.
+
+No Python-side lever exists in the op. ttnn exposes no per-dispatch cache bypass (only `disable_and_clear_program_cache`, which would wipe the user's cache), and calling a native op is forbidden. An agent attempt cannot finish this. It needs the shim change or an exemption in the gate.
+
+**Done when**: the shim binds `gather_force_native` to the op (routing tests pass) and the factory-name test is exempted, or both are accepted as exempt.

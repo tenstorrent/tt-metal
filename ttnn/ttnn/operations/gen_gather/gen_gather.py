@@ -97,6 +97,19 @@ def _canonical_dim(dim, rank):
     return dim % r
 
 
+def _same_buffer(a, b) -> bool:
+    try:
+        return (
+            ttnn.is_tensor_storage_on_device(a)
+            and ttnn.is_tensor_storage_on_device(b)
+            and a.device() == b.device()
+            and a.memory_config().buffer_type == b.memory_config().buffer_type
+            and int(a.buffer_address()) == int(b.buffer_address())
+        )
+    except Exception:
+        return False
+
+
 def _validate_structure(input, dim, index, sparse_grad=False, out=None):
     """The call-form checks the native op makes, with its error kinds; returns the canonical dim."""
     if not isinstance(input, ttnn.Tensor) or not isinstance(index, ttnn.Tensor):
@@ -124,6 +137,11 @@ def _validate_structure(input, dim, index, sparse_grad=False, out=None):
     if len(x_shape) > 8:
         _fail(f"rank {len(x_shape)} > 8")
     if out is not None:
+        # An output sharing a buffer with an operand would race its reads against the writes; stock refuses it
+        # before any other out check (with these messages).
+        for name, t in (("input", input), ("index", index)):
+            if _same_buffer(out, t):
+                _fail(f"the output tensor must not alias the {name} tensor")
         if out.dtype != input.dtype:
             _fail(f"Output tensor dtype must match the input tensor dtype, got {out.dtype} and {input.dtype}")
         if out.layout != input.layout:
@@ -224,14 +242,82 @@ def _rm_pages(t):
     return (int(t.buffer_page_size()), ppr, int(t.buffer_aligned_page_size()))
 
 
+_SHARDED_LAYOUTS = (
+    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+    ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+    ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+)
+
+
+def _has_shard_spec(mc) -> bool:
+    return mc.shard_spec is not None or mc.nd_shard_spec is not None
+
+
+def _ceil(a, b):
+    return -(-a // b)
+
+
+def _complete_shard_spec(mc, input, index):
+    """A sharded memory_config given without a shard spec gets the one stock derives for the result
+    (result shape = index shape; probed black-box against ttnn.gather):
+    - the index is sharded with the requested memory layout -> the index's shard spec;
+    - otherwise a fresh spec over 32x32 units of the 2D view (rows = all but the last dim, TILE rows
+      tile-padded per batch; width rounded up to 32, also for ROW_MAJOR), spread over the fewest cores of
+      the compute grid that keep the per-core unit count minimal: HEIGHT splits the rows, WIDTH the
+      columns, BLOCK both (rows along y, columns along x; swapped for COL_MAJOR);
+    - orientation: the index's if it is sharded, else the input's, else ROW_MAJOR."""
+    if mc.memory_layout not in _SHARDED_LAYOUTS or _has_shard_spec(mc):
+        return mc
+    idx_mc = index.memory_config()
+    if idx_mc.memory_layout == mc.memory_layout and idx_mc.shard_spec is not None:
+        return ttnn.MemoryConfig(mc.memory_layout, mc.buffer_type, idx_mc.shard_spec)
+    orientation = ttnn.ShardOrientation.ROW_MAJOR
+    for hint in (idx_mc, input.memory_config()):
+        if hint.shard_spec is not None:
+            orientation = hint.shard_spec.orientation
+            break
+    shape = [int(v) for v in index.shape] or [1]
+    if index.layout == ttnn.TILE_LAYOUT and len(shape) >= 2:
+        rows = _ceil(shape[-2], 32) * 32
+        for v in shape[:-2]:
+            rows *= v
+    else:
+        rows = 1
+        for v in shape[:-1]:
+            rows *= v
+    ht, wt = _ceil(rows, 32), _ceil(shape[-1], 32)
+    grid = index.device().compute_with_storage_grid_size()
+    gx, gy = int(grid.x), int(grid.y)
+    row_wise = orientation == ttnn.ShardOrientation.ROW_MAJOR
+    if mc.memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED:
+        h_cores, w_cores = (gy, gx) if row_wise else (gx, gy)
+        per_h, per_w = _ceil(ht, h_cores), _ceil(wt, w_cores)
+        n_h, n_w = _ceil(ht, per_h), _ceil(wt, per_w)
+        nx, ny = (n_w, n_h) if row_wise else (n_h, n_w)
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nx - 1, ny - 1))])
+        shard = [per_h * 32, per_w * 32]
+    else:
+        split = ht if mc.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED else wt
+        per = _ceil(split, gx * gy)
+        cores = ttnn.num_cores_to_corerangeset(_ceil(split, per), grid, row_wise)
+        if mc.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+            shard = [per * 32, wt * 32]
+        else:
+            shard = [ht * 32, per * 32]
+    return ttnn.MemoryConfig(mc.memory_layout, mc.buffer_type, ttnn.ShardSpec(cores, shard, orientation))
+
+
 def _out_memory_config(input, memory_config, out, d=None, index=None):
-    """The result placement stock gives: out's; for a last-dim gather memory_config, else the input's;
-    for any other dim the index's (stock ignores memory_config there)."""
+    """The result placement stock gives: out's; for a last-dim gather memory_config (a spec-less sharded one
+    completed as stock completes it), else the input's; for any other dim the index's (stock ignores
+    memory_config there)."""
     if out is not None:
         return out.memory_config()
     if d is not None and index is not None and d != max(len(tuple(input.shape)), 1) - 1:
         return index.memory_config()
-    return memory_config if memory_config is not None else input.memory_config()
+    if memory_config is None:
+        return input.memory_config()
+    return _complete_shard_spec(memory_config, input, index) if index is not None else memory_config
 
 
 # Generic-path mode override (tuning / test knob): None = auto, "slab_select" or "element_window".

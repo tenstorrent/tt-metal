@@ -132,3 +132,27 @@
   - `test_gen_gather_ttnn_calls.py`: refusal-file forms, a dtype × layout × index dtype × dim grid, ranks 0–6 × every dim, 9 memory placements, out=, sub_core_grids, zero volume, rejected forms, keyword call, large forms. The grids run in both generic modes.
   - `gen_gather_shim.py` (plugin), `_ab_bench.py` (A/B bench).
   - `test_gen_gather_validation`'s rank-3 case became the rank-mismatch case (rank 3 is now answered).
+
+## Refinement 5 — ttnn.gather: the call forms of ttnn's tests that pass with stock
+- Date: 2026-12-09
+- What was done:
+  - **Spec-less sharded output memory configs** (`_complete_shard_spec` in `gen_gather.py`, used by `_out_memory_config` for last-dim gathers). A HEIGHT/WIDTH/BLOCK `memory_config` without a shard spec now gets the spec stock derives. The rules were probed black-box against `ttnn.gather` across about 60 forms:
+    - If the index is sharded with the requested layout, use the index's shard spec.
+    - Otherwise derive a fresh spec over 32×32 units of the result's 2D view. Rows are all dims but the last, with TILE rows tile-padded per batch; the width is rounded up to 32, also for ROW_MAJOR. Use the fewest compute-grid cores that keep the per-core unit count minimal:
+      - HEIGHT splits the rows and WIDTH splits the columns, both via `num_cores_to_corerangeset(n, grid, row_wise)`;
+      - BLOCK splits both, with rows on y and columns on x, swapped for COL_MAJOR.
+    - Orientation: the index's if it is sharded, else the input's, else ROW_MAJOR.
+    - Forms stock cannot allocate (e.g. RM WIDTH with H = 100) fail in the same allocator check with the same RuntimeError.
+  - **Aliasing refusal**: an `out` that shares a buffer with the input or the index raises RuntimeError "the output tensor must not alias the input/index tensor". The check runs before the other `out` checks, as stock orders them (out=index has a different dtype).
+  - Reused: the existing generic and fast programs, unchanged. No kernel or plan change, so device time is unchanged on every previously answered form. The fixed forms used to crash, so the A/B has no case that was faster before.
+  - **Not fixed (6 tests)**. These assert native internals.
+    - `test_gather_codegen_routing` (5 cases): it warms the program cache with `gather_force_native`, then asserts `num_program_cache_entries()` does not grow on the routed `ttnn.gather` call. The op answers with its own program. Its first call of a form is necessarily a cache miss, and ttnn has no per-dispatch cache bypass.
+    - In the op's own terms the check holds: a repeat call of the same form adds no entry (`test_routing_forms_repeat_is_a_cache_hit`, all 5 forms).
+    - The test would pass as written if the shim bound `gather_force_native` to the op, as it does for reshape/pad (Refinement 5b).
+    - `test_gather_invalid_indices_public_reproduction` greps the graph capture for `GatherCodegenProgramFactoryInterleaved`, a native factory name. In the op's terms: valid positions match, and the 2nd/3rd dispatch are cache hits (`test_invalid_indices_public_reproduction`).
+  - The 12 "DID NOT RAISE" and 5 "rank-N TILE" kinds named in the refinement text no longer occur. `test_gather.py` passes in full under the strict shim, and the failure file of this run does not list them.
+- Accuracy achieved: bit-exact (PCC=1.0, relative RMS=0) vs stock and torch on every fixed form, with the same memory config string, shape and padded shape. Covered: the (1,1,128,128)/(1,1,128,64) TILE H/W/B, (1,1,32,128) RM H/B, the RM H-sharded input, the RM W-sharded index (bf16/uint32 and fp32/uint16, both orientations), rank-5 TILE, the COL_MAJOR orientation forms, and a 15-case derivation grid.
+- Golden test progress: 15/15, unchanged (slice re-run). Kernels are untouched and golden calls use interleaved outputs with `out=None`.
+- ttnn tests with the op swapped in (strict shim, no fallback; test_gather_codegen_routing, test_gather_invalid_indices, test_universal_input_tm_gather, test_gather): 162 passed, 6 failed. Before: 145 passed, 23 failed.
+- Issues encountered: the 6 native-internals tests above.
+- Tests added: `tests/ttnn/unit_tests/operations/gen_gather/test_gen_gather_pinned_failures.py` (38 cases; the sharded and alias cases fail before the change).
