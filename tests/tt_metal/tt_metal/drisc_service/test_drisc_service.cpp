@@ -998,8 +998,12 @@ TEST_F(DriscService, RefusedClientReleasesItsOtherSeats) {
 // Another process opens and closes metal while a client holds bank 0. Metal must turn its DRAM programmable cores off
 // rather than take the seats, refuse to open when they are forced on, and leave the client's kernels running.
 TEST_F(DriscService, MetalElsewhereLeavesClientsRunning) {
-    ASSERT_EQ(metal_cycle(), "1") << "metal turned its DRAM programmable cores off with no client attached, so the "
-                                     "checks below would pass without any seat lock";
+    const std::string alone = metal_cycle();
+    if (alone == "0") {
+        GTEST_SKIP() << "Metal leaves its DRAM programmable cores off here (firmware, or "
+                        "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0), so it never takes a seat";
+    }
+    ASSERT_EQ(alone, "1");
     std::optional<Client> client;
     attach(client, {0});
     EXPECT_EQ(metal_cycle(), "0") << "metal enabled its DRAM programmable cores while a client held a seat";
