@@ -1,4 +1,7 @@
 # Float32 datacopy through unpack_to_dest with a column broadcast over several tiles.
+# Blackhole only: its _llk_unpack_A_ hands math a SrcB bank per such tile, which the perf stand-ins must mirror.
+
+supported_archs: ["blackhole"]
 
 dest_acc: true
 
