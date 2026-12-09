@@ -109,3 +109,16 @@ branch (4bf18ea1f153 over main 87a83b29395d), both on one box inside one lock ho
   `table1672.py --out /home/smarton/fasth3/private/flash/timings/GAP-1672-d30u08.txt`, hand-check rows, the ab-check,
   gap and reconcile lines, the read of both trees per faster stage, follow-ups, `ttp obligation receipt o569`.
   table1672.py has seen no real rows yet: check its output against the logs by hand.
+
+## Run 6419, results (18:15 EST 12-09): jobs 2 and 3 ran, table written, nothing ruled
+- Chain chain1672d ended rc 0 at 17:56 EST. All 3 device jobs are used (job 1 no clip, jobs 2 and 3 both trees). No further job by this task.
+- job 2 (t1672-j2, 17:41-17:50 EST, his first): ours / his whole clip 14.385 / 14.711 s, steady forward 2061.2 / 2031.1 ms,
+  audio 0.065 / 0.480, video 1.424 / 1.508, set-up 0.177 / 0.328, text encode 0.329 / 0.193; mean load1 66.6 / 53.6.
+- job 3 (t1672-j3, 17:50-17:56 EST, ours first): 14.150 / 15.509 s, steady forward 2063.2 / 2049.5 ms, audio 0.057 / 0.646,
+  video 1.384 / 1.803, set-up 0.117 / 0.492, text encode 0.195 / 0.247; mean load1 23.9 / 79.2.
+- Rule verdict: loads 13 and 55 apart (rule: within 5), so no stage is ruled; rows are to be repeated under level load.
+- Both trees ran 73,728 padded rows; ours bucketed + traced audio, his dynamic-length + eager audio.
+- Table: /home/smarton/fasth3/private/flash/timings/GAP-1672-d30u08.txt (sections 1-6 from table1672.py, hand-checked on
+  the n2 whole-clip means; section 7 = READ-1672.txt here: verdict, differences, gap, reconcile, ab-check, conclusion).
+- Next step: none for this task but the hand-off (result.json in the run folder, receipt for o569). Follow-ups: the repeat
+  under level load (job body needs the soak's YIELDED wait of task 1667's job script), and the forwards read (his 0.08-0.18 s).
