@@ -377,39 +377,91 @@
 </h1>
 <span class="target" id="id1"></span><dl class="py function">
 <dt class="sig sig-object py" id="ttnn.sharded_to_interleaved_partial">
-<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">sharded_to_interleaved_partial</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">cache_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">num_slices</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">slice_index</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">output_dtype</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.DataType</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.sharded_to_interleaved_partial" title="Permalink to this definition"></a>
+<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">sharded_to_interleaved_partial</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">cache_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">num_slices</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">slice_index</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">output_dtype</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.DataType</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.sharded_to_interleaved_partial" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Converts a partial tensor from sharded_to_interleaved memory layout</p>
+<p>Writes a sharded slice into rows of the interleaved TILE tensor <cite>cache_tensor</cite>, and returns <cite>cache_tensor</cite>.</p>
+<p><cite>cache_tensor</cite> of shape <code class="docutils literal notranslate"><span class="pre">[N,</span> <span class="pre">C,</span> <span class="pre">H,</span> <span class="pre">W]</span></code> is read as <code class="docutils literal notranslate"><span class="pre">N*C*H</span></code> rows of width <code class="docutils literal notranslate"><span class="pre">W</span></code>, split into <cite>num_slices</cite>
+equal slices of <code class="docutils literal notranslate"><span class="pre">R</span> <span class="pre">=</span> <span class="pre">N*C*H</span> <span class="pre">/</span> <span class="pre">num_slices</span></code> rows. The operation writes <cite>input_tensor</cite> into rows
+<code class="docutils literal notranslate"><span class="pre">slice_index</span> <span class="pre">*</span> <span class="pre">R</span></code> to <code class="docutils literal notranslate"><span class="pre">(slice_index</span> <span class="pre">+</span> <span class="pre">1)</span> <span class="pre">*</span> <span class="pre">R</span> <span class="pre">-</span> <span class="pre">1</span></code> and leaves the other rows of <cite>cache_tensor</cite> unchanged.
+With the same <cite>num_slices</cite> and <cite>slice_index</cite>, it writes the output of <code class="docutils literal notranslate"><span class="pre">ttnn.interleaved_to_sharded_partial</span></code>
+back into the rows that output was copied from.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>input_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">input tensor</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>cache_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">cache tensor</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>num_slices</strong> (<em>int</em>)</span><span class="tt-api-param-desc">Number of slices.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>slice_index</strong> (<em>int</em>)</span><span class="tt-api-param-desc">Slice index.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>input_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the slice to write, of shape <code class="docutils literal notranslate"><span class="pre">[1,</span> <span class="pre">1,</span> <span class="pre">R,</span> <span class="pre">W]</span></code>, in TILE layout with 32x32 tiles, sharded in L1, see Memory Support.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>cache_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the interleaved tensor to write into, of shape <code class="docutils literal notranslate"><span class="pre">[N,</span> <span class="pre">C,</span> <span class="pre">H,</span> <span class="pre">W]</span></code>, in TILE layout with 32x32 tiles, on the device of <cite>input_tensor</cite>. <code class="docutils literal notranslate"><span class="pre">H</span></code> and <code class="docutils literal notranslate"><span class="pre">W</span></code> must be multiples of 32. Its dtype must be that of <cite>input_tensor</cite>, except that a <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code>, <code class="docutils literal notranslate"><span class="pre">FLOAT32</span></code> or <code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> <cite>input_tensor</cite> can be copied into a <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code>, <code class="docutils literal notranslate"><span class="pre">FLOAT32</span></code> or <code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> <cite>cache_tensor</cite>. Input values must not be NaN or -0.0 when the dtypes differ.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>num_slices</strong> (<em>int</em>)</span><span class="tt-api-param-desc">number of slices to split the rows of <cite>cache_tensor</cite> into. Must be at least 1, and <code class="docutils literal notranslate"><span class="pre">N*C*H</span> <span class="pre">/</span> <span class="pre">num_slices</span></code> must be a multiple of 32.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>slice_index</strong> (<em>int</em>)</span><span class="tt-api-param-desc">index of the slice to write, from 0 to <code class="docutils literal notranslate"><span class="pre">num_slices</span> <span class="pre">-</span> <span class="pre">1</span></code>.</span></p></li>
 </ul>
 </dd>
 <dt class="field-even">Keyword Arguments<span class="colon">:</span>
 </dt>
 <dd class="field-even">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>Optional</em><em>[</em><em>ttnn.MemoryConfig</em><em>]</em>)</span><span class="tt-api-param-desc">Memory configuration for the operation. Defaults to <cite>None</cite>.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>output_dtype</strong> (<em>Optional</em><em>[</em><em>ttnn.DataType</em><em>]</em>)</span><span class="tt-api-param-desc">Output data type, defaults to same as input. Defaults to <cite>None</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">The output keeps the memory configuration of <cite>cache_tensor</cite>, whatever <cite>memory_config</cite> is. Defaults to <cite>None</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>output_dtype</strong> (<em>ttnn.DataType</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Must be <cite>None</cite> or the dtype of <cite>cache_tensor</cite>. Defaults to <cite>None</cite>.</span></p></li>
 </ul>
 </dd>
 <dt class="field-odd">Returns<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
-<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the cache tensor with the partial data written.</span></p>
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc"><cite>cache_tensor</cite>, with <cite>input_tensor</cite> written into slice <cite>slice_index</cite>.</span></p>
+</dd>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Supported dtypes and layouts:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd">
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even">
+<td><p>BFLOAT16, FLOAT32, INT32, UINT32, UINT16, UINT8, BFLOAT8_B, BFLOAT4_B</p></td>
+<td><p>TILE</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<dl class="simple">
+<dt>Memory Support:</dt>
+<dd>
+<ul class="simple">
+<li><p>Input: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1</p></li>
+<li><p>Output (<cite>cache_tensor</cite>): interleaved DRAM and L1</p></li>
+</ul>
 </dd>
 </dl>
 <div class="admonition-example admonition">
 <p class="admonition-title">Example</p>
-<div class="doctest highlight-default notranslate">
-<div class="highlight"><pre><span></span><span class="gp">&gt;&gt;&gt; </span><span class="n">interleaved_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">sharded_to_interleaved_partial</span><span class="p">(</span><span class="n">tensor</span><span class="p">,</span> <span class="n">cache_tensor</span><span class="p">,</span> <span class="mi">4</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
+<div class="highlight-python notranslate">
+<div class="highlight"><pre><span></span><span class="c1"># Create a tensor of 128 rows to write into, read as 2 slices of 64 rows</span>
+<span class="n">cache_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">zeros</span><span class="p">((</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">128</span><span class="p">,</span> <span class="mi">64</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span> <span class="n">layout</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">TILE_LAYOUT</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+
+<span class="c1"># Create a 64-row slice, height-sharded in L1 over 2 cores, 32 rows per core</span>
+<span class="n">shard_spec</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">ShardSpec</span><span class="p">(</span>
+    <span class="n">ttnn</span><span class="o">.</span><span class="n">CoreRangeSet</span><span class="p">({</span><span class="n">ttnn</span><span class="o">.</span><span class="n">CoreRange</span><span class="p">(</span><span class="n">ttnn</span><span class="o">.</span><span class="n">CoreCoord</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">),</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">CoreCoord</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">))}),</span>
+    <span class="p">[</span><span class="mi">32</span><span class="p">,</span> <span class="mi">64</span><span class="p">],</span>
+    <span class="n">ttnn</span><span class="o">.</span><span class="n">ShardOrientation</span><span class="o">.</span><span class="n">ROW_MAJOR</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="n">sharded_memory_config</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">MemoryConfig</span><span class="p">(</span><span class="n">ttnn</span><span class="o">.</span><span class="n">TensorMemoryLayout</span><span class="o">.</span><span class="n">HEIGHT_SHARDED</span><span class="p">,</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">BufferType</span><span class="o">.</span><span class="n">L1</span><span class="p">,</span> <span class="n">shard_spec</span><span class="p">)</span>
+<span class="n">sharded_slice</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">from_torch</span><span class="p">(</span>
+    <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">((</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">64</span><span class="p">,</span> <span class="mi">64</span><span class="p">)),</span>
+    <span class="n">dtype</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span>
+    <span class="n">layout</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">TILE_LAYOUT</span><span class="p">,</span>
+    <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span>
+    <span class="n">memory_config</span><span class="o">=</span><span class="n">sharded_memory_config</span><span class="p">,</span>
+<span class="p">)</span>
+
+<span class="c1"># Write it into slice 1 of 2, rows 64 to 127 of cache_tensor; rows 0 to 63 keep their zeros</span>
+<span class="n">output_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">sharded_to_interleaved_partial</span><span class="p">(</span><span class="n">sharded_slice</span><span class="p">,</span> <span class="n">cache_tensor</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Output Tensor Shape: </span><span class="si">{</span><span class="n">output_tensor</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># Shape([1, 1, 128, 64])</span>
 </pre></div>
 </div>
 </div>

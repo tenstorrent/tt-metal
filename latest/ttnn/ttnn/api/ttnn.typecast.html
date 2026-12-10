@@ -353,10 +353,11 @@
 </h1>
 <span class="target" id="id1"></span><dl class="py function">
 <dt class="sig sig-object py" id="ttnn.typecast">
-<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">typecast</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dtype</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.DataType</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">output_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.typecast" title="Permalink to this definition"></a>
+<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">typecast</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="pre">input_tensor:</span> <span class="pre">ttnn.Tensor,</span> <span class="pre">dtype:</span> <span class="pre">ttnn.DataType,</span> <span class="pre">*,</span> <span class="pre">memory_config:</span> <span class="pre">Optional[ttnn.MemoryConfig]</span> <span class="pre">=</span> <span class="pre">the</span> <span class="pre">input</span> <span class="pre">memory</span> <span class="pre">configuration,</span> <span class="pre">output_tensor:</span> <span class="pre">Optional[ttnn.Tensor],</span> <span class="pre">sub_core_grids:</span> <span class="pre">Optional[ttnn.CoreRangeSet],</span> <span class="pre">output_layout:</span> <span class="pre">Optional[ttnn.Layout]</span> <span class="pre">=</span> <span class="pre">the</span> <span class="pre">input</span> <span class="pre">layout</span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.typecast" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Performs typecast on elements of a tensor on the host or device to the desired dtype.</p>
+<p>Performs typecast on elements of a tensor on the host or device to the desired dtype.
+Optionally changes the layout and the memory configuration in the same call.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span>
 </dt>
@@ -370,14 +371,16 @@
 </dt>
 <dd class="field-even">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>Optional</em><em>[</em><em>ttnn.MemoryConfig</em><em>]</em>)</span><span class="tt-api-param-desc">Memory configuration for the operation.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>Optional</em><em>[</em><em>ttnn.MemoryConfig</em><em>]</em>)</span><span class="tt-api-param-desc">Memory configuration of the output. Defaults to the input memory configuration. May differ from it (interleaved, sharded, DRAM, L1). Ignored for host tensors and when output_tensor is given.</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>output_tensor</strong> (<em>Optional</em><em>[</em><em>ttnn.Tensor</em><em>]</em>)</span><span class="tt-api-param-desc">Preallocated tensor to store the output.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>sub_core_grids</strong> (<em>Optional</em><em>[</em><em>ttnn.CoreRangeSet</em><em>]</em>)</span><span class="tt-api-param-desc">Cores to run the operation on.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>output_layout</strong> (<em>Optional</em><em>[</em><em>ttnn.Layout</em><em>]</em>)</span><span class="tt-api-param-desc">Layout of the output. Defaults to the input layout. A preallocated output_tensor must have this layout.</span></p></li>
 </ul>
 </dd>
 <dt class="field-odd">Returns<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
-<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">The tensor with the updated data type. The output tensor will be in the same layout as the input tensor and have the given data type.</span></p>
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">The tensor with the given data type, layout and memory configuration.</span></p>
 </dd>
 </dl>
 <div class="admonition note">
@@ -418,7 +421,9 @@
 <li><p>ND Sharded tensors are not supported.</p></li>
 <li><p>Narrowing to UINT8 or INT8 truncates towards zero and wraps modulo 256; it does not saturate.</p></li>
 <li><p>Widening from INT8 sign-extends to INT32 and UINT32, but clamps negatives to 0 for UINT16.</p></li>
-<li><p>If preallocated output tensor is used, it must match the input tensor’s shape and layout.</p></li>
+<li><p>If preallocated output tensor is used, it must match the input tensor’s shape and the output layout (output_layout, or the input layout when not given).</p></li>
+<li><p>BFLOAT8_B and BFLOAT4_B outputs require TILE output layout.</p></li>
+<li><p>With a layout change, sub_core_grids is supported only when the op runs in one pass (32x32 tiles, full-row row-major pages, aligned block width); otherwise it raises.</p></li>
 </ul>
 </dd>
 </dl>

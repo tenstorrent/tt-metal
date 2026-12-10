@@ -377,42 +377,81 @@
 </h1>
 <span class="target" id="id1"></span><dl class="py function">
 <dt class="sig sig-object py" id="ttnn.move">
-<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">move</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#ttnn.move" title="Permalink to this definition"></a>
+<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">move</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.move" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Moves the elements of the input tensor <code class="docutils literal notranslate"><span class="pre">arg0</span></code> to a location in memory with specified memory layout.</p>
-<p>If no memory layout is specified, output memory will be the same as the input tensor memory config.</p>
-<p>The input tensor is deallocated before the output is placed, so it is gone even if the move raises. This
-happens when an interleaved input overlaps a sharded output and can’t be staged in L1, or when no L1 is
-free below the input for the copy’s circular buffers.</p>
+<p>Moves <cite>input_tensor</cite> into a newly allocated tensor and deallocates <cite>input_tensor</cite>.</p>
+<p><cite>input_tensor</cite> is deallocated before the output is allocated, so the output can take its place, or memory
+that tensors deallocated earlier left free. This can compact device memory. <cite>input_tensor</cite> stays
+deallocated if the move raises.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span>
+</dt>
+<dd class="field-odd">
+<p><span class="tt-api-param-name"><strong>input_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the tensor to move, on device. It is deallocated by the call and must not be used afterwards, unless another tensor, such as a view from <code class="docutils literal notranslate"><span class="pre">ttnn.view</span></code>, shares its device buffer: an interleaved <cite>input_tensor</cite> is then returned unmoved, and a sharded one raises.</span></p>
+</dd>
+<dt class="field-even">Keyword Arguments<span class="colon">:</span>
+</dt>
+<dd class="field-even">
+<p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Memory configuration of the output. Defaults to <cite>None</cite>, which uses the input tensor’s memory configuration. It is documented for an interleaved input with an interleaved output, and for a sharded input with <cite>None</cite> or the input’s memory configuration.</span></p>
+</dd>
+<dt class="field-odd">Returns<span class="colon">:</span>
+</dt>
+<dd class="field-odd">
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the output tensor, with the shape, dtype, layout and values of the input.</span></p>
+</dd>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Supported dtypes and layouts:</p>
 <table class="docutils align-default">
 <thead>
 <tr class="row-odd">
-<th class="head"><p>Argument</p></th>
-<th class="head"><p>Description</p></th>
-<th class="head"><p>Data type</p></th>
-<th class="head"><p>Valid range</p></th>
-<th class="head"><p>Required</p></th>
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
 </tr>
 </thead>
 <tbody>
 <tr class="row-even">
-<td><p>arg0</p></td>
-<td><p>Tensor to move</p></td>
-<td><p>Tensor</p></td>
-<td><p>Tensor of shape [W, Z, Y, X]</p></td>
-<td><p>Yes</p></td>
+<td><p>BFLOAT16, FLOAT32, INT32, UINT32, UINT16, UINT8</p></td>
+<td><p>TILE, ROW_MAJOR</p></td>
 </tr>
 <tr class="row-odd">
-<td><p>arg1</p></td>
-<td><p>MemoryConfig of tensor of
-TT accelerator device</p></td>
-<td><p>tt_lib.tensor.MemoryConfig</p></td>
-<td><p>Default is same as input tensor</p></td>
-<td><p>No</p></td>
+<td><p>BFLOAT8_B, BFLOAT4_B</p></td>
+<td><p>TILE</p></td>
 </tr>
 </tbody>
 </table>
+<p>On Blackhole, the input can also be an <code class="docutils literal notranslate"><span class="pre">FP8_E4M3</span></code> tensor in ROW_MAJOR layout.</p>
+<p>An interleaved output needs one page of free L1 on every core of the compute grid, between the
+allocator’s base and the lowest L1 buffer: an L1 input, an L1 output or any other L1 tensor. A page is
+a tile for a TILE tensor and a row for a ROW_MAJOR one, rounded up to the L1 alignment and to the
+input’s and output’s buffer alignments.</p>
+</div>
+<dl class="simple">
+<dt>Memory Support:</dt>
+<dd>
+<ul class="simple">
+<li><p>Interleaved: DRAM and L1; the input and the output can be in different buffer types</p></li>
+<li><p>Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1, with the output in the input’s memory configuration</p></li>
+</ul>
+</dd>
+</dl>
+<div class="admonition-example admonition">
+<p class="admonition-title">Example</p>
+<div class="highlight-python notranslate">
+<div class="highlight"><pre><span></span><span class="c1"># Create a tensor in L1</span>
+<span class="n">input_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span>
+    <span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">64</span><span class="p">,</span> <span class="mi">32</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span> <span class="n">layout</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">TILE_LAYOUT</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">memory_config</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">L1_MEMORY_CONFIG</span>
+<span class="p">)</span>
+
+<span class="c1"># Move it to DRAM; the move deallocates the input tensor</span>
+<span class="n">moved_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">move</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">,</span> <span class="n">memory_config</span><span class="o">=</span><span class="n">ttnn</span><span class="o">.</span><span class="n">DRAM_MEMORY_CONFIG</span><span class="p">)</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Input Tensor Allocated: </span><span class="si">{</span><span class="n">input_tensor</span><span class="o">.</span><span class="n">is_allocated</span><span class="p">()</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># False</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Moved Tensor Shape: </span><span class="si">{</span><span class="n">moved_tensor</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># Shape([1, 1, 64, 32])</span>
+</pre></div>
+</div>
+</div>
 </dd>
 </dl>
 

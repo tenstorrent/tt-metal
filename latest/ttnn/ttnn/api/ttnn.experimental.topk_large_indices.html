@@ -348,7 +348,7 @@
 </h1>
 <span class="target" id="id1"></span><dl class="py function">
 <dt class="sig sig-object py" id="ttnn.experimental.topk_large_indices">
-<span class="sig-prename descclassname"><span class="pre">ttnn.experimental.</span></span><span class="sig-name descname"><span class="pre">topk_large_indices</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">k</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">valid_length</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">valid_length_tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">valid_length_offset</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">subdevice_id</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">sub_core_grids</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">valid_end_tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dram_read_noc</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#ttnn.experimental.topk_large_indices" title="Permalink to this definition"></a>
+<span class="sig-prename descclassname"><span class="pre">ttnn.experimental.</span></span><span class="sig-name descname"><span class="pre">topk_large_indices</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">k</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">valid_length</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">valid_length_tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">valid_length_offset</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">subdevice_id</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">sub_core_grids</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">valid_end_tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dram_read_noc</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">block_max_tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">two_level_cutover</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#ttnn.experimental.topk_large_indices" title="Permalink to this definition"></a>
 </dt>
 <dd>
 <p>Experimental Top-K over the last dimension of a row-major BFLOAT16 tensor.
@@ -385,8 +385,9 @@ survive into the final top-k result.</p>
 <ul class="simple">
 <li><p>restricts the search to the first <code class="docutils literal notranslate"><span class="pre">valid_length</span></code> columns of each row;</p></li>
 <li><p>the remaining columns are ignored – neither read nor ranked – so an
-over-allocated row whose tail is stale can be searched without slicing it;</p></li>
-<li><p>must be in [k, last dimension]; defaults to the full last dimension;</p></li>
+over-allocated row whose tail is stale can be searched without slicing it (a two-level
+program reads whole 64-byte blocks, so stale keys next to the bound are read but never ranked);</p></li>
+<li><p>must be in [1, last dimension]; a bound below k returns sentinels for the missing indices; defaults to the full last dimension;</p></li>
 <li><p>applied at runtime (no recompile), so a loop growing valid_length reuses one program.</p></li>
 </ul>
 </dd>
@@ -429,6 +430,15 @@ it a padded chunk ranks columns that were never written. Pass the SAME bound to
 ring_indexer_score_dsa’s valid_end_tensor – a looser score with a tighter top-k drops real
 keys, the reverse ranks a stale tail.</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>dram_read_noc</strong></span><span class="tt-api-param-desc">optional <code class="docutils literal notranslate"><span class="pre">ttnn.NOC</span></code> for the reader’s DRAM reads (default: arch preferred).</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>block_max_tensor</strong></span><span class="tt-api-param-desc">optional [rows, ceil(n/32)] BFLOAT16 DRAM tensor of the input’s 32-key block maxima
+(as <code class="docutils literal notranslate"><span class="pre">ring_indexer_score_dsa</span></code>’s block_max_output writes them). With it the program selects in two
+levels: the top 2048 blocks by their maxima, then the exact top k among the keys of those blocks. The
+result has the same values as single-level selection; which of several tied keys is returned may
+differ. Needs k in (1024, 2048] and a last dimension in [65568, 2097152] that is a multiple of 32.
+Only the first ceil(search_length/32) entries of each row are read.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>two_level_cutover</strong></span><span class="tt-api-param-desc">optional int (default 0), with block_max_tensor: rows whose search length is below it
+run single-level. Decided on device, so a traced replay follows it. An empty row always runs
+two-level, which returns sentinels.</span></p></li>
 </ul>
 </dd>
 </dl>

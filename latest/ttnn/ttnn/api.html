@@ -2124,7 +2124,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.expand.html#ttnn.expand" title="ttnn.expand"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.expand</span></code></a></p>
-<p class="tt-api-card-desc">Returns a new tensor where singleton dimensions are expanded to a larger side.</p>
+<p class="tt-api-card-desc">Returns a tensor whose dimensions of size 1 in <cite>input_tensor</cite> are expanded to the sizes in <cite>output_shape</cite>.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.fill_implicit_tile_padding.html#ttnn.fill_implicit_tile_padding" title="ttnn.fill_implicit_tile_padding"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.fill_implicit_tile_padding</span></code></a></p>
@@ -2152,7 +2152,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.interleaved_to_sharded.html#ttnn.interleaved_to_sharded" title="ttnn.interleaved_to_sharded"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.interleaved_to_sharded</span></code></a></p>
-<p class="tt-api-card-desc">Converts a tensor from interleaved to sharded memory layout</p>
+<p class="tt-api-card-desc">Copies an interleaved tensor into a sharded tensor with the memory configuration <cite>sharded_memory_config</cite>.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.interleaved_to_sharded_partial.html#ttnn.interleaved_to_sharded_partial" title="ttnn.interleaved_to_sharded_partial"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.interleaved_to_sharded_partial</span></code></a></p>
@@ -2168,7 +2168,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.move.html#ttnn.move" title="ttnn.move"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.move</span></code></a></p>
-<p class="tt-api-card-desc">Moves the elements of the input tensor <code class="docutils literal notranslate"><span class="pre">arg0</span></code> to a location in memory with specified memory layout.</p>
+<p class="tt-api-card-desc">Moves <cite>input_tensor</cite> into a newly allocated tensor and deallocates <cite>input_tensor</cite>.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.narrow.html#ttnn.narrow" title="ttnn.narrow"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.narrow</span></code></a></p>
@@ -2224,7 +2224,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.sharded_to_interleaved_partial.html#ttnn.sharded_to_interleaved_partial" title="ttnn.sharded_to_interleaved_partial"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.sharded_to_interleaved_partial</span></code></a></p>
-<p class="tt-api-card-desc">Converts a partial tensor from sharded_to_interleaved memory layout</p>
+<p class="tt-api-card-desc">Writes a sharded slice into rows of the interleaved TILE tensor <cite>cache_tensor</cite>, and returns <cite>cache_tensor</cite>.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.slice.html#ttnn.slice" title="ttnn.slice"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.slice</span></code></a></p>
