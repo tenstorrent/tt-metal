@@ -39,7 +39,7 @@ SLOT_TILES = 2  # every output slot: room for 2 tiles
 SEQUENCES = {"transpose": 0, "shape": 1, "formats": 2, "integers": 3, "tiny": 4}
 # matmul(P), X, matmul(P): X must forget the math configuration (verifier finding F-2)
 PROBE_FORGOTTEN = 0x3F803F80  # the kernel's probe_forgotten (probe_held = 0x40004000)
-BETWEEN = ["copy", "copy_dest", "vec_silu", "vec_exp", "reduce", "silu_glu"]
+BETWEEN = ["copy", "copy_dest", "vec_silu", "vec_exp", "reduce", "silu_glu", "triangle_solve"]
 SEQUENCES.update({name: 5 + i for i, name in enumerate(BETWEEN)})
 # Calls per sequence, and the output tiles of each call (the rest of its slot is not written).
 CALL_TILES = {
@@ -50,6 +50,7 @@ CALL_TILES = {
     "tiny": [1, 1, 1, 1, 1],
     **{name: [1, 1, 1] for name in BETWEEN},
     "silu_glu": [2, 1, 2],  # calls 0 and 2: x@[w0 w1]
+    "triangle_solve": [2, 1, 2],
 }
 # Pairs of calls whose results must differ (the field the sequence changes matters).
 MUST_DIFFER = {
@@ -99,6 +100,8 @@ CASES = [
     ("reduce", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.HiFi4),
     ("silu_glu", InputOutputFormat(F16B, F16B, F16B), DestAccumulation.Yes, MathFidelity.LoFi),
     ("silu_glu", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.HiFi4),
+    ("triangle_solve", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.HiFi4),
+    ("triangle_solve", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.LoFi),
 ]
 
 

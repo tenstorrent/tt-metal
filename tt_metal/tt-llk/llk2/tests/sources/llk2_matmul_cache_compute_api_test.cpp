@@ -25,6 +25,7 @@
 //   8 vec_exp    X = exp of a matmul's result, in Dest (exp's replay records, vec/exp.h)
 //   9 reduce     X = row sum of x scaled by w (reduce's replay records and address modifiers; needs A and B of one format)
 //  10 silu_glu   x@[w0 w1], X = vec_silu_glu of the two tiles of x@[w0 w1] (pm4's SwiGLU), x@[w0 w1]
+//  11 triangle_solve  x@[w0 w1], X = vec_triangle_solve(L = x, rhs = tile 0, out = tile 1) of x@[w0 w1], x@[w0 w1]
 
 #include <cstdint>
 #include <type_traits>
@@ -50,6 +51,7 @@ std::uint32_t math_sync_tile_dst_index = 0;
 #include "compute_api/sync.h"
 #include "compute_api/vec.h"
 #include "compute_api/vec_binary.h"
+#include "compute_api/vec_triangle_solve.h"
 
 constexpr DataFormat a_format   = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat b_format   = static_cast<DataFormat>(UNPACK_B_IN);
@@ -78,7 +80,11 @@ inline __attribute__((always_inline)) void call(const In0& in0, const In1& in1, 
     }
 }
 
-/// Slot 3 of sequences 5..10, first word: written by the math thread after X (white box, see between()).
+/// triangle_solve's L: buffer A's first tile, an FP32 tile at a buffer's front, the unpackers' (as wait_front gives it).
+/// Namespace scope: a reference spec is not a template argument inside a template body.
+using TriangleL = llk::Tensor<llk::owned_by<llk::l1_spec<T, T, DataFormat::Float32>, llk::Thread::Unpack, llk::Exu::Unpacker>>;
+
+/// Slot 3 of sequences 5..11, first word: written by the math thread after X (white box, see between()).
 inline constexpr std::uint32_t probe_forgotten = 0x3F803F80; // two bf16 1.0s: the record no longer names call 0's configuration
 inline constexpr std::uint32_t probe_held      = 0x40004000; // two bf16 2.0s: the record still names call 0's configuration
 
@@ -94,14 +100,14 @@ inline __attribute__((always_inline)) void other(const Op& op, const Slot& slot)
     }
 }
 
-/// Sequences 5..10: x@w, X, x@w. The formats are template parameters so that nothing here is instantiated for a
+/// Sequences 5..11: x@w, X, x@w. The formats are template parameters so that nothing here is instantiated for a
 /// sequence that does not run (copy and reduce refuse the integer formats).
 template <std::uint32_t Seq, DataFormat A, DataFormat B, class Slot>
 inline __attribute__((always_inline)) void between(std::uint32_t a, std::uint32_t b, const Slot& slot)
 {
     // Calls 0 and 2 (and the matmul inside X for the vec sequences): one Plan, x@w; silu_glu's X needs two tiles, so
     // there w is [w0 w1] and every matmul of the sequence makes [1 x 2] tiles.
-    constexpr bool pair = Seq == 10;
+    constexpr bool pair = Seq == 10 || Seq == 11;
     constexpr std::uint32_t N = pair ? 2 * T : T;
     using RingM  = std::conditional_t<pair, Ring12, Ring11>;
     const auto x = llk::l1_tensor<T, T, A>(a);
@@ -139,6 +145,18 @@ inline __attribute__((always_inline)) void between(std::uint32_t a, std::uint32_
             const auto acc  = llk::matmul(x, w, llk::reserve_back<RingM>());
             const auto last = llk::vec_silu_glu(llk::tile(acc, 0), llk::tile(acc, 1), llk::tile(acc, 0));
             llk::pack(llk::tiles<1>(llk::rejoin(acc, last), 0), llk::l1_tensor<T, T, out_format>(slot(1)));
+            llk::release(acc);
+        }
+    }
+    else if constexpr (Seq == 11)
+    {
+        // triangle_solve: L = x read by the math RISC in place, rhs = tile 0 of x@[w0 w1] (call 0's Plan), out = tile 1.
+        static_assert(LLK2_DEST_FP32 && A == DataFormat::Float32, "vec_triangle_solve: an FP32 L and a 32-bit Dest");
+        if constexpr (SOLO < 0 || SOLO == 1)
+        {
+            const auto acc  = llk::matmul(x, w, llk::reserve_back<RingM>());
+            const auto last = llk::vec_triangle_solve(TriangleL(a), llk::tile(acc, 0), llk::tile(acc, 1));
+            llk::pack(llk::tiles<1>(llk::rejoin(acc, last), 1), llk::l1_tensor<T, T, out_format>(slot(1)));
             llk::release(acc);
         }
     }
