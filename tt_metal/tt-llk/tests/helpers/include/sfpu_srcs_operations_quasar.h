@@ -29,7 +29,9 @@
 #include "llk_sfpu/ckernel_sfpu_negative.h"
 #include "llk_sfpu/ckernel_sfpu_recip.h"
 #include "llk_sfpu/ckernel_sfpu_rsqrt.h"
+#include "llk_sfpu/ckernel_sfpu_sigmoid.h"
 #include "llk_sfpu/ckernel_sfpu_sign.h"
+#include "llk_sfpu/ckernel_sfpu_silu.h"
 #include "llk_sfpu/ckernel_sfpu_tanh_derivative.h"
 #include "llk_sfpu/ckernel_sfpu_tanhshrink.h"
 #include "llk_sfpu/ckernel_sfpu_trigonometry.h"
@@ -74,7 +76,9 @@ SRCS_UNARY_OP(mish, Mish<>);
 SRCS_UNARY_OP(negative, Negative);
 SRCS_UNARY_OP(reciprocal, Recip<>);
 SRCS_UNARY_OP(rsqrt, Rsqrt<>);
+SRCS_UNARY_OP(sigmoid, Sigmoid);
 SRCS_UNARY_OP(sign, Sign);
+SRCS_UNARY_OP(silu, Silu);
 SRCS_UNARY_OP(sine, Sine);
 SRCS_UNARY_OP(sinh, Sinh);
 SRCS_UNARY_OP(tanh_derivative, TanhDerivative);

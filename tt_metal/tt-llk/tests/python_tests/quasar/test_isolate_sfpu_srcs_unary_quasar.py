@@ -57,6 +57,8 @@ SRCS_UNARY_TRANSCENDENTAL_OPS = [
     MathOperation.I1,
     MathOperation.Lgamma,
     MathOperation.Log,
+    MathOperation.Sigmoid,
+    MathOperation.Silu,
     MathOperation.Sin,
     MathOperation.Sinh,
     MathOperation.TanhDerivative,

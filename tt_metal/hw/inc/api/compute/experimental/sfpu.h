@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Quasar SFPU compute API: SfpuOp<OP, REG, TILES...> names one op, its route and its tiles; its functions run it.
+// Quasar SFPU compute API: SfpuOp<OP, REG, TILES...> names one op, the route it runs on and the tiles it works on; its
+// functions run it. The tile formats come from TILES at compile time. Call init() before the per-tile calls, and
+// again after any other SFPU init.
 
 #pragma once
 
@@ -133,8 +135,20 @@ struct Exp;
 
 }  // namespace op
 
-// The tiles of an SfpuOp. Dest<dfb ids...>: float Dest tiles that came from these DFBs, all giving one Dest layout.
-// Dest<sfpi::DataLayout>: the layout stated, always for integers (I32 two's complement, SM32 as the FPU leaves it).
+// clang-format off
+/**
+ * The tiles of an SfpuOp, named in its alias. DFB ids are compile-time (constexpr uint32_t id = dfb::in;).
+ *
+ * | Tag                      | The tiles                                                                          |
+ * |--------------------------|------------------------------------------------------------------------------------|
+ * | Dest<DFB_IDS...>         | Float tiles in Dest that came from these DFBs: copied (copy_tile) or left by an    |
+ * |                          | FPU op that read them. Every DFB named must give the same Dest layout.             |
+ * | Dest<sfpi::DataLayout>   | Tiles in Dest in this layout, stated outright. Integer tiles are always stated:    |
+ * |                          | I32 is two's-complement Int32, SM32 is sign-magnitude Int32 (what the FPU leaves). |
+ * | Unpack<DFB_IDS...>       | The L1 inputs of a SrcS op, one DFB per input, in the order unpack() takes them.   |
+ * | Pack<DFB_ID>             | The L1 output of a SrcS op: the DFB pack() takes.                                  |
+ */
+// clang-format on
 template <auto... TILES>
 struct Dest {};
 // TODO: Unpack<> and Pack<> will also take an LLKOperand type, so a tile from any source (not only a DFB) can be used.

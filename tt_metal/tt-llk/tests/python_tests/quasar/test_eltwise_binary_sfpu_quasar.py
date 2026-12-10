@@ -2050,7 +2050,10 @@ def _qapi_special_stimuli(binary_op):
     elif binary_op in _QAPI_INT8_IN:
         words, scales = _QAPI_INT8_SPECIALS, [1.0]
     else:
-        words, scales = _QAPI_INT32_SPECIALS, [1.0]
+        words = _QAPI_INT32_SPECIALS
+        # REQUANT and DEQUANT also run at scale 0.5: it puts requant's small odd inputs on exact .5 ties,
+        # -255 on the -127.5 tie at the lower bound.
+        scales = [1.0, 0.5] if binary_op in ("REQUANT", "DEQUANT") else [1.0]
     words = np.array(words, dtype=np.int32)
     in0 = np.concatenate([words for _ in scales])
     sc = np.concatenate([np.full(words.size, s, dtype=np.float32) for s in scales])
