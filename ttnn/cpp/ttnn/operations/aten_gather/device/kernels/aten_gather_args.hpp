@@ -190,7 +190,13 @@ enum : uint32_t {
     COUNT
 };
 }  // namespace ct
-// Common (the same layout and values on both kernels; addresses as Buffer*).
+// One group's multicast (the same for every core of the group; its root multicasts): the receivers' rectangle in
+// virtual NoC coordinates, the destination count and the loopback flag. One row of common args per group.
+namespace mc_row {
+enum : uint32_t { X0, Y0, X1, Y1, DESTS, LOOPBACK, WORDS };
+}  // namespace mc_row
+// Common (the same layout and values on both kernels; addresses as Buffer*), then one mc_row per multicast group
+// (key) from MC_ROWS.
 namespace common {
 enum : uint32_t {
     X_ADDR,
@@ -209,25 +215,14 @@ enum : uint32_t {
     UNITS_PER_KEY,
     MPK,
     SEM_ID,
-    COUNT
+    MC_ROWS,
+    COUNT = MC_ROWS
 };
 }  // namespace common
-// Per-core (the same layout on both kernels).
+// Per-core (the same layout on both kernels). MC_ROW: the common-arg slot of the core's group's mc_row (a core of a
+// multicast group; 0 for a core that loads its own column).
 namespace rt {
-enum : uint32_t {
-    FIRST_UNIT,
-    NUM_UNITS,
-    SHARE_ROLE,
-    MC_X0,
-    MC_Y0,
-    MC_X1,
-    MC_Y1,
-    MC_DESTS,
-    MC_LOOPBACK,
-    MY_FIRST,
-    MY_N,
-    COUNT
-};
+enum : uint32_t { FIRST_UNIT, NUM_UNITS, SHARE_ROLE, MC_ROW, MY_FIRST, MY_N, COUNT };
 }  // namespace rt
 }  // namespace row_gather_column
 

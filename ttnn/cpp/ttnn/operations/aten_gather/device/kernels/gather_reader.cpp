@@ -172,13 +172,14 @@ void kernel_main() {
     constexpr bool stage_shared = decltype(stage_mcast)::active;
     static_assert(!stage_shared || regime == REGIME_COLS, "the shared row is a cols stage");
     // I6 group-shared stage (named CT args: absent = off)
-    constexpr bool gs_share = get_named_compile_time_arg_val("gs_share") != 0;
-    constexpr uint32_t gs_sem0 = get_named_compile_time_arg_val("gs_sem0");        // slot s's counter: gs_sem0 + s
-    constexpr uint32_t gs_landed0 = get_named_compile_time_arg_val("gs_landed0");  // slot s's slice landed (-> writer)
+    namespace named = ::aten_gather::named;
+    constexpr bool gs_share = get_named_compile_time_arg_val(named::GS_SHARE) != 0;
+    constexpr uint32_t gs_sem0 = get_named_compile_time_arg_val(named::GS_SEM0);        // slot s's counter: gs_sem0 + s
+    constexpr uint32_t gs_landed0 = get_named_compile_time_arg_val(named::GS_LANDED0);  // slot s's slice landed
     static_assert(!(gs_share && stage_shared), "one shared realization per program");
     // I9 row bands (named CT args)
-    constexpr uint32_t bands = get_named_compile_time_arg_val("bands");
-    constexpr uint32_t br = get_named_compile_time_arg_val("band_rows");
+    constexpr uint32_t bands = get_named_compile_time_arg_val(named::BANDS);
+    constexpr uint32_t br = get_named_compile_time_arg_val(named::BAND_ROWS);
     static_assert(bands >= 1 && (bands == 1 || (br >= 1 && FACE_HEIGHT % br == 0)));
     static_assert(bands == 1 || !(stage_shared || pad_gate), "the R5 shared row / sparse writes keep whole tiles");
 

@@ -594,7 +594,7 @@ void plan_row_gather_column(const Ctx& c, const RowGatherGeometry& g, AtenGather
     RowGatherColumnPlan cp;
     cp.g = g;
     struct Group {
-        uint32_t x0, y0, w, h;
+        uint32_t x0, y0, w, h, key;
     };
     std::vector<std::pair<CoreWork, std::optional<Group>>> members;
     uint32_t used_x = 0;
@@ -609,12 +609,48 @@ void plan_row_gather_column(const Ctx& c, const RowGatherGeometry& g, AtenGather
         for (uint32_t j = 0; j < gh; ++j) {
             for (uint32_t i = 0; i < gw; ++i, ++r) {
                 const uint32_t cnt = per + (r < rem ? 1U : 0U);
-                members.emplace_back(CoreWork{CoreCoord(gx0 + i, gy0 + j), first, cnt}, Group{gx0, gy0, gw, gh});
+                members.emplace_back(CoreWork{CoreCoord(gx0 + i, gy0 + j), first, cnt}, Group{gx0, gy0, gw, gh, key});
                 first += cnt;
             }
         }
         used_x = std::max(used_x, gx0 + gw);
         used_y = std::max(used_y, gy0 + gh);
+    }
+    // _column_share_args: the multicast of a group of >= 2 cores (the same for each of its cores: one row per key)
+    if (gw * gh >= 2) {
+        cp.mc_rows.reserve(g.keys);
+        for (uint32_t key = 0; key < g.keys; ++key) {
+            const uint32_t x0 = (key % nx) * gw;
+            const uint32_t y0 = (key / nx) * gh;
+            CoreCoord lo;
+            CoreCoord hi;
+            uint32_t loop = 0;
+            uint32_t dests = 0;
+            if (gw == 1) {  // a vertical strip, the root on top: the others form a rectangle (no loopback)
+                lo = CoreCoord(x0, y0 + 1);
+                hi = CoreCoord(x0, y0 + gh - 1);
+                dests = gh - 1;
+            } else if (gh == 1) {
+                lo = CoreCoord(x0 + 1, y0);
+                hi = CoreCoord(x0 + gw - 1, y0);
+                dests = gw - 1;
+            } else {
+                lo = CoreCoord(x0, y0);
+                hi = CoreCoord(x0 + gw - 1, y0 + gh - 1);
+                loop = 1;
+                dests = gw * gh;
+            }
+            const auto [ax, ay] = noc_xy(c, lo);
+            const auto [bx, by] = noc_xy(c, hi);
+            namespace mcw = ::aten_gather::row_gather_column::mc_row;
+            auto& row = cp.mc_rows.emplace_back();
+            row[mcw::X0] = ax;
+            row[mcw::Y0] = ay;
+            row[mcw::X1] = bx;
+            row[mcw::Y1] = by;
+            row[mcw::DESTS] = dests;
+            row[mcw::LOOPBACK] = loop;
+        }
     }
     plan.rect = CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(used_x - 1, used_y - 1)));
     std::vector<bool> taken(static_cast<size_t>(used_x) * used_y, false);
@@ -635,27 +671,7 @@ void plan_row_gather_column(const Ctx& c, const RowGatherGeometry& g, AtenGather
         if (group.has_value() && work.count != 0 && group->w * group->h >= 2) {
             const Group& gr = *group;
             core.share_role = (work.core.x == gr.x0 && work.core.y == gr.y0) ? 1U : 2U;
-            CoreCoord lo;
-            CoreCoord hi;
-            uint32_t loop = 0;
-            uint32_t dests = 0;
-            if (gr.w == 1) {
-                lo = CoreCoord(gr.x0, gr.y0 + 1);
-                hi = CoreCoord(gr.x0, gr.y0 + gr.h - 1);
-                dests = gr.h - 1;
-            } else if (gr.h == 1) {
-                lo = CoreCoord(gr.x0 + 1, gr.y0);
-                hi = CoreCoord(gr.x0 + gr.w - 1, gr.y0);
-                dests = gr.w - 1;
-            } else {
-                lo = CoreCoord(gr.x0, gr.y0);
-                hi = CoreCoord(gr.x0 + gr.w - 1, gr.y0 + gr.h - 1);
-                loop = 1;
-                dests = gr.w * gr.h;
-            }
-            const auto [ax, ay] = noc_xy(c, lo);
-            const auto [bx, by] = noc_xy(c, hi);
-            core.mc = {ax, ay, bx, by, dests, loop};
+            core.mc_group = gr.key;
         }
         const uint32_t n = work.count;
         core.brisc_units = core.share_role != 2 ? n - static_cast<uint32_t>(n * kColLoaderNcFrac) : (n + 1) / 2;
