@@ -166,8 +166,9 @@ def test_mxfp4_120b_expert_matmul_shapes(ttnn_mesh_device, M, K, N, out_dtype, w
         pytest.param(32, 384, 2880, id="decode_b1_tp8_down"),
     ],
 )
-def test_mxfp4_120b_tp8_with_prefetcher(ttnn_mesh_device, monkeypatch, prefetch_cleanup, M, K, N):
-    """Screen GPT-OSS-120B TP=8 MXFP4 expert shapes streamed over the Quasar tensor prefetcher."""
+@pytest.mark.parametrize("mx_dtype", ["mxfp4", "mxfp8_e4m3"], ids=["mxfp4", "mxfp8"])
+def test_mxfp4_120b_tp8_with_prefetcher(ttnn_mesh_device, monkeypatch, prefetch_cleanup, M, K, N, mx_dtype):
+    """Screen GPT-OSS-120B TP=8 MXFP4 and MXFP8 expert shapes streamed over the Quasar tensor prefetcher."""
     _require_quasar_mx(ttnn_mesh_device)
     if not ttnn.experimental.is_tensor_prefetcher_supported(ttnn_mesh_device):
         pytest.skip("tensor prefetcher is not available on this device")
@@ -176,16 +177,17 @@ def test_mxfp4_120b_tp8_with_prefetcher(ttnn_mesh_device, monkeypatch, prefetch_
     if grid.x * grid.y < nodes:
         pytest.skip(f"prefetch needs {nodes} compute nodes; grid is {grid.x}x{grid.y}")
 
+    dtype = getattr(ttnn, mx_dtype)
     monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
     torch.manual_seed(7)
     pt_a = torch.randn(1, 1, M, K) * 0.5
     pt_b = torch.randn(K, N) * 0.02
-    qa = _mx_round_trip(pt_a, ttnn.mxfp4)
-    qb = _mx_round_trip(pt_b, ttnn.mxfp4)
+    qa = _mx_round_trip(pt_a, dtype)
+    qb = _mx_round_trip(pt_b, dtype)
     expected = _mx_round_trip(qa[0, 0] @ qb, ttnn.bfloat16)
 
-    tt_a = _to_device(ttnn_mesh_device, pt_a, ttnn.mxfp4)
-    tt_b = _to_device(ttnn_mesh_device, pt_b, ttnn.mxfp4)
+    tt_a = _to_device(ttnn_mesh_device, pt_a, dtype)
+    tt_b = _to_device(ttnn_mesh_device, pt_b, dtype)
     tt_out = prefetch.experimental_matmul(
         tt_a,
         tt_b,
@@ -197,7 +199,7 @@ def test_mxfp4_120b_tp8_with_prefetcher(ttnn_mesh_device, monkeypatch, prefetch_
     session = prefetch._sessions.get(id(ttnn_mesh_device))
     assert (
         session is not None and session.started and session.pipes is not None
-    ), "Expected tensor prefetcher session and pipes to be active for MXFP4 matmul"
+    ), "Expected tensor prefetcher session and pipes to be active for MX matmul"
 
     got = ttnn.to_torch(tt_out).reshape(M, N)
-    _check_mx_output(got, expected, f"mxfp4_prefetch [{M}x{K}]x[{K}x{N}]", pcc_threshold=_PCC_THRESHOLD)
+    _check_mx_output(got, expected, f"{mx_dtype}_prefetch [{M}x{K}]x[{K}x{N}]", pcc_threshold=_PCC_THRESHOLD)
