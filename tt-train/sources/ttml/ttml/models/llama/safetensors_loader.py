@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Load HuggingFace Llama safetensors weights into a Python Llama model, and export them back."""
+"""Load HuggingFace Llama safetensors weights into a Python Llama model, and describe its HF layout."""
 
 from __future__ import annotations
 
@@ -447,6 +447,8 @@ def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None)
     which of the tied names (``Llama/fc/weight``, ``Llama/tok_emb/weight``) the embedding goes by; by default the
     model's own.
     """
+    if isinstance(parameter_names, (str, bytes)):
+        raise TypeError(f"parameter_names must be an iterable of parameter names, not {type(parameter_names).__name__}")
     names = set(parameter_names) if parameter_names is not None else {_TIED_NAMES[0]}
     return {
         rule.param: HfTensors(
