@@ -110,14 +110,6 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
 
         return MlaKvCacheFormat.SCALED_FP8
 
-    def kv_export_format(self, cache_format):
-        """Decode (tt-blaze's Mistral Large 4 migration spec) imports bf16 ROW_MAJOR 576-wide rows
-        (``scaled_fp8_kv_cache=False``), so a scaled-FP8 prefill carries a bf16 export copy (user decision,
-        tt_metal_tracker-5nmd.2.14: convert on the prefill export side, decode imports as-is)."""
-        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
-
-        return MlaKvCacheFormat.BF16_RM if cache_format == MlaKvCacheFormat.SCALED_FP8 else None
-
     # ------------------------------------------------------------------
     # Binding a stage
     # ------------------------------------------------------------------
@@ -174,7 +166,7 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
         kv_sharing.check_kv_schedule(hf_config)
 
         cache_format = self.resolve_sparse_kv_cache_format(params.sparse_kv_cache_format)
-        need = stage_dram(hf_config, params, cache_format, dram.count, self.kv_export_format(cache_format))
+        need = stage_dram(hf_config, params, cache_format, dram.count)
         users = self.kv_cache_slots(params)
         mib = lambda n: f"{n / 2**20:.0f} MiB"  # noqa: E731
         summary = (

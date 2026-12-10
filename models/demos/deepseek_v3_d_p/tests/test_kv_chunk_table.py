@@ -363,11 +363,20 @@ def test_kimi_k3_kda_slab_must_match_the_geometry(
         build(stored_heads=24)
 
 
-def test_mistral_large_4_table_publishes_72_bf16_export_rows(tmp_path, monkeypatch):
-    """Mistral Large 4's KV table (tt_metal_tracker-5nmd.2.14), as its runtime builds it over the two 4x4 stages of
-    its manifest's cut: config 00 publishes the KVPE cache's bf16 export copy (decode's 32 x 576 bf16 row-major chunk,
-    36,864 B) on 72 rows, one per decode layer, and each KV-sharing consumer's row is layer 35's rows (decode's
-    mirrors), on layer 35's stage's chips; every KV owner keeps rows of its own on its own stage."""
+@pytest.mark.parametrize(
+    "width, dtype, row_bytes",
+    [
+        # The default (manifest PREFILL_SCALED_FP8_KV_CACHE=1), and the bf16 fallback (=0: supported, not validated).
+        pytest.param(704, ttnn.fp8_e4m3, 704, id="scaled-fp8"),
+        pytest.param(576, ttnn.bfloat16, 1152, id="bf16-fallback"),
+    ],
+)
+def test_mistral_large_4_table_publishes_72_kv_rows_as_stored(tmp_path, monkeypatch, width, dtype, row_bytes):
+    """Mistral Large 4's KV table (tt_metal_tracker-5nmd.2.29), as its runtime builds it over the two 4x4 stages of
+    its manifest's cut: config 00 publishes the KVPE cache as it stores it (scaled FP8: 32 x 704 B rows, the 22,528 B
+    chunk decode's scaled-FP8 cache holds; the bf16 fallback: 32 x 1152 B) on 72 rows, one per layer. A KV-sharing
+    consumer is published at its own slot, the mirror of layer 35's KV it writes (decode's mirror_shared_kv), on its
+    own stage's chips."""
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
     from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
@@ -390,8 +399,7 @@ def test_mistral_large_4_table_publishes_72_bf16_export_rows(tmp_path, monkeypat
             buffer_address=lambda: base,
         )
 
-    export = SimpleNamespace(storage=page_cache(576, ttnn.bfloat16, 1152, 0x1000_0000))
-    kvpe = SimpleNamespace(storage=page_cache(704, ttnn.fp8_e4m3, 704, 0x5000_0000), export=export, migrated=export)
+    kvpe = SimpleNamespace(storage=page_cache(width, dtype, row_bytes, 0x1000_0000))
     index = SimpleNamespace(shape=(1, 1, 32, 128), dtype=ttnn.bfloat8_b, buffer_address=lambda: 0x2000_0000)
     full = [full_indexer_rank(hf_config, layer) for layer in (0, cut, 72)]
     stage_layouts = [
@@ -429,18 +437,15 @@ def test_mistral_large_4_table_publishes_72_bf16_export_rows(tmp_path, monkeypat
 
     assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01"]
     cfg = table.config(0)
-    assert (cfg.num_layers, cfg.chunk_n_tokens, cfg.chunk_size_bytes) == (72, 32, 32 * 1152)
+    assert (cfg.num_layers, cfg.chunk_n_tokens, cfg.chunk_size_bytes) == (72, 32, 32 * row_bytes)
     _, rows = _config_contents(table, 0)
     runs = stage.chunk // 32
-    consumers = [layer for layer in range(72) if not kv_sharing.owns_kv(hf_config, layer)]
-    source_rows = rows[(35, 0)]
+    assert any(not kv_sharing.owns_kv(hf_config, layer) for layer in range(72))
+    published = set()
     for layer in range(72):
         locs = rows[(layer, 0)]
-        assert len(locs) == runs and all(size == 32 * 1152 for _, size, _ in locs), layer
-        if layer in consumers:
-            assert locs == source_rows, f"consumer {layer} is not published at layer 35's export rows"
-        elif layer != 35:
-            assert not set(locs) & set(source_rows), f"owner {layer} shares a chunk with layer 35"
-        # Owners on their own stage's chips (mesh id = stage rank); consumers on layer 35's.
-        rank = int((35 if layer in consumers else layer) >= cut)
-        assert all(chips[0][0].startswith(f"FabricNodeId(M{rank},") for _, _, chips in locs), layer
+        assert len(locs) == runs and all(size == 32 * row_bytes for _, size, _ in locs), layer
+        assert not set(locs) & published, f"layer {layer} shares a chunk with another layer"
+        published |= set(locs)
+        # Every layer, consumers included, on its own stage's chips (mesh id = stage rank).
+        assert all(chips[0][0].startswith(f"FabricNodeId(M{int(layer >= cut)},") for _, _, chips in locs), layer

@@ -157,8 +157,7 @@ def build_and_serialize_kv_chunk_table(
     inference server's SET_TABLE. Returns the path on success.
 
     ``kvpe_alias_rows`` (``{alias row: source row}``): config-0 rows published at another row's
-    addresses: decode MTP levels that share one KV cache (rows past the cache's), and KV-sharing consumers of
-    an export copy, whose own slabs are never written (rows inside it). Merged (DSA) table only.
+    addresses, for decode MTP levels that share one KV cache. Merged (DSA) table only.
 
     ``kda`` (Kimi-K3/K3.1): a :class:`KdaTableSpec` describing the KDA state slabs. It adds the recurrent and
     convolution configs after the block-cyclic ones -- "01"/"02" after kvpe alone (K3), "02"/"03" after kvpe
@@ -313,9 +312,8 @@ def _build_and_serialize_merged_kv_chunk_table(
     numbered in compacted MLA-slot space (Kimi-K3). Without it a merged table would publish kvpe rows
     at slot numbers while the single-config path publishes them at layers.
 
-    ``kvpe_alias_rows``: ``{alias row: source row}``, each published at its source's addresses instead of its
-    own (if it has any). Config 0 widens to cover aliases past its rows; config 1 widens with it (one layer axis)
-    but gets no aliases.
+    ``kvpe_alias_rows``: ``{alias row: source row}`` past config 0's rows, each published at its source's
+    addresses. Config 0 widens to cover them; config 1 widens with it (one layer axis) but gets no aliases.
 
     ``("kda_recurrent", spec)`` / ``("kda_convolution", spec)`` (Kimi-K3/K3.1): a :class:`KdaTableSpec`; these
     take the decimal names after the block-cyclic caches (00 kvpe / 01 index / 02 recurrent / 03 convolution
@@ -479,10 +477,11 @@ def _build_and_serialize_merged_kv_chunk_table(
 
     if kvpe_alias_rows:
         written_rows = configs[kvpe_config_name].num_layers
-        assert all(
-            source < written_rows and source not in kvpe_alias_rows for source in kvpe_alias_rows.values()
-        ), f"kvpe_alias_rows {kvpe_alias_rows} must point at config 0's own rows (0..{written_rows - 1}), not at aliases"
-        configs[kvpe_config_name].num_layers = max(written_rows, max(kvpe_alias_rows) + 1)
+        assert min(kvpe_alias_rows) >= written_rows > max(kvpe_alias_rows.values()), (
+            f"kvpe_alias_rows {kvpe_alias_rows} must add rows past config 0's {written_rows} written rows "
+            "and point back into them"
+        )
+        configs[kvpe_config_name].num_layers = max(kvpe_alias_rows) + 1
 
     for name, (kind, spec) in kda_configs.items():
         cfg = disagg.KvChunkAddressTableConfig()

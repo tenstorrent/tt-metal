@@ -2447,7 +2447,7 @@ class TtPrefillRuntime:
     def _kvpe_base_address(self, kv_caches: MlaKvCaches) -> int:
         """This stage's primary KV base DRAM address, the anchor of the KVPE stage. `.kvpe` is an
         MlaKvCache wrapper rather than a bare tensor, hence `.storage`."""
-        return int(kv_caches.kvpe.migrated.storage.buffer_address())
+        return int(kv_caches.kvpe.storage.buffer_address())
 
     def layer_ack_layers(self, global_ack_layers: int, local_ack_layers: int) -> tuple[int, int]:
         """``(global, local)`` layer-ack row counts for this rank, widening the counts the model's own
@@ -2623,24 +2623,10 @@ class TtPrefillRuntime:
             level1_row = physical_rows - computed_levels
             kvpe_alias_rows = {level1_row + level: level1_row for level in range(computed_levels, decode_levels)}
 
-        # An export copy holds rows only for the layers that own their KV: a KV-sharing consumer writes its source's
-        # packed record, which nothing dequantizes. Decode keeps a row per layer (its consumers mirror the source),
-        # so each consumer's row is published at its source's export rows.
-        if kv_caches.kvpe.export is not None:
-            from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
-
-            model_layers = len(getattr(self.hf_config, "kv_source_layers", None) or ())
-            consumers = {
-                layer: kv_sharing.kv_source(self.hf_config, layer)
-                for layer in range(model_layers)
-                if not kv_sharing.owns_kv(self.hf_config, layer)
-            }
-            kvpe_alias_rows = {**(kvpe_alias_rows or {}), **consumers} or None
-
         # The table must describe the SAME layout the caches were allocated with and the write op produced.
         return build_and_serialize_kv_chunk_table(
             mesh_device=self.mesh_device,
-            kvpe_cache=kv_caches.kvpe.migrated,
+            kvpe_cache=kv_caches.kvpe,
             seq_len=self.config.max_seq_len,
             num_layers=self.config.num_layers,
             mesh_shape=self.config.mesh_shape,
