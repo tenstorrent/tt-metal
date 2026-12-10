@@ -45,8 +45,8 @@ from helpers.utils import passed_test
 FACE_SIZE = 16 * 16
 
 # Map each VectorMode to the set of face indices the LLK dispatch processes.
-# Faces outside the set keep what Dest held before SFPU ran (the cond tile when
-# SFPU_WHERE_OUT_TILE == 0, else cleared Dest), so only processed faces are asserted.
+# Faces outside the set keep what Dest held before SFPU ran: the cond tile when
+# SFPU_WHERE_OUT_TILE == 0 (not asserted), else cleared Dest (asserted to be 0).
 _PROCESSED_FACES = {
     VectorMode.None_: (0,),
     VectorMode.R: (0, 1),
@@ -61,6 +61,16 @@ def _processed_face_mask(vector_mode: VectorMode, num_faces: int) -> torch.Tenso
     for face in _PROCESSED_FACES[vector_mode]:
         mask[face * FACE_SIZE : (face + 1) * FACE_SIZE] = True
     return mask
+
+
+def _assert_unprocessed_faces_cleared(
+    res_tensor: torch.Tensor, mask: torch.Tensor, out_tile: int
+) -> None:
+    """With a separate out tile, faces ``vector_mode`` skips must still read 0."""
+    if out_tile != 0:
+        assert torch.all(
+            res_tensor[~mask] == 0
+        ), "Faces outside vector_mode are not cleared"
 
 
 def get_valid_formats_dest_acc():
@@ -85,7 +95,7 @@ SFPU_WHERE_SEPARATE_OUT_TILE = 3
 
 @dataclass
 class SFPU_WHERE_OUT_TILE(TemplateParameter):
-    """Compile-time output tile; 0 keeps out == in0 and the generated code of the existing nodes."""
+    """Compile-time output tile relative to `DST_INDEX`; 0 writes the result over the condition tile."""
 
     out_tile: int = 0
 
@@ -136,7 +146,8 @@ def test_sfpu_ternary_quasar(
     last two pin the selector to a single branch so format issues on either
     side show up in isolation. `vector_mode` covers all four face-selection
     modes; unprocessed faces are excluded from the golden assertion since they
-    keep the cond tile (`out_tile` 0) or cleared Dest (`out_tile` != 0).
+    keep the cond tile (`out_tile` 0) or cleared Dest (`out_tile` != 0), which
+    is asserted to read 0.
     """
     assert isinstance(format_variant, QuasarSfpuVariant)
     formats = format_variant.formats
@@ -246,6 +257,7 @@ def test_sfpu_ternary_quasar(
     assert passed_test(
         golden_tensor[mask], res_tensor[mask], formats.output_format
     ), "Assert against golden failed"
+    _assert_unprocessed_faces_cleared(res_tensor, mask, out_tile)
 
 
 @pytest.mark.quasar
@@ -356,6 +368,7 @@ def test_sfpu_where_mcw_quasar(format_variant, vector_mode, out_tile=0):
     assert passed_test(
         golden_tensor[mask], res_tensor[mask], formats.output_format
     ), "Assert against golden failed"
+    _assert_unprocessed_faces_cleared(res_tensor, mask, out_tile)
 
 
 @pytest.mark.quasar
