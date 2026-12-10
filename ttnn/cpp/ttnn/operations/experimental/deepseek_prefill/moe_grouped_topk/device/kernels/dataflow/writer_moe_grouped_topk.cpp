@@ -300,7 +300,6 @@ void kernel_main() {
     constexpr uint32_t cb_biased_scores = get_named_compile_time_arg_val("cb_biased_scores");
     constexpr uint32_t n_activated_expert_tiles = get_named_compile_time_arg_val("n_activated_expert_tiles");
 
-    constexpr uint32_t experts = get_named_compile_time_arg_val("experts");
     constexpr uint32_t width_tiles = get_named_compile_time_arg_val("width_tiles");
     constexpr uint32_t tile_width = get_named_compile_time_arg_val("tile_width");
     constexpr uint32_t tile_height = get_named_compile_time_arg_val("tile_height");
@@ -323,6 +322,9 @@ void kernel_main() {
     constexpr uint32_t cb_padding_config = get_named_compile_time_arg_val("cb_padding_config");
     constexpr bool relabel = get_named_compile_time_arg_val("relabel") != 0;
     constexpr uint32_t cb_expert_labels = get_named_compile_time_arg_val("cb_expert_labels");
+    constexpr uint32_t label_slices = get_named_compile_time_arg_val("label_slices");
+    constexpr uint32_t labels_page_size = get_named_compile_time_arg_val("labels_page_size");
+    constexpr uint16_t sentinel = static_cast<uint16_t>(get_named_compile_time_arg_val("sentinel"));
     // Test-only debug output.
     constexpr uint32_t cb_biased_dump = get_named_compile_time_arg_val("cb_biased_dump");
     constexpr uint32_t dump_biased_scores = get_named_compile_time_arg_val("dump_biased_scores");
@@ -348,7 +350,7 @@ void kernel_main() {
 
     // Optional padding awareness: when a per-device [num_real_tokens, pad_side] row is supplied
     // (addr != 0), padded token rows have their output expert indices overwritten with the
-    // sentinel (= experts), so downstream masked_bincount / dispatch / combine skip them.
+    // sentinel, so downstream masked_bincount / dispatch / combine skip them.
     uint32_t num_real_tokens = 0xFFFFFFFF;  // default: no padding -> every row is real
     uint32_t pad_side = 0;
     if (padding_config_addr != 0) {
@@ -363,14 +365,16 @@ void kernel_main() {
         pad_side = padding_config_ptr[1];
     }
 
-    // This layer's label row, read once.
+    // This layer's label_slices label rows, read once.
     volatile tt_l1_ptr uint32_t* labels = nullptr;
     if constexpr (relabel) {
         const auto labels_accessor = TensorAccessor(labels_args, get_common_arg_val<uint32_t>(0));
         const uint32_t labels_row = get_common_arg_val<uint32_t>(1);
-        cb_reserve_back(cb_expert_labels, 1);
+        cb_reserve_back(cb_expert_labels, label_slices);
         const uint32_t labels_l1_addr = get_write_ptr(cb_expert_labels);
-        noc_async_read_page(labels_row, labels_accessor, labels_l1_addr);
+        for (uint32_t slice = 0; slice < label_slices; slice++) {
+            noc_async_read_page(labels_row + slice, labels_accessor, labels_l1_addr + slice * labels_page_size);
+        }
         noc_async_read_barrier();
         labels = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(labels_l1_addr);
     }
@@ -432,15 +436,17 @@ void kernel_main() {
         if constexpr (relabel) {
             volatile tt_l1_ptr uint16_t* idx_ptr =
                 reinterpret_cast<volatile tt_l1_ptr uint16_t*>(out_indices_cb.get_read_ptr());
+            const uint32_t first_token = (height_tile % seq_len_tiles) * tile_height;
             for (uint32_t row = 0; row < tokens_per_tile; row++) {
-                relabel_index_row(idx_ptr, row, n_activated_experts, labels);
+                const uint32_t slice = (first_token + row) % label_slices;
+                relabel_index_row(
+                    idx_ptr, row, n_activated_experts, labels + slice * (labels_page_size / sizeof(uint32_t)));
             }
         }
 
-        // Overwrite indices for padded token rows with SENTINEL = experts (num_routed_experts).
+        // Pad rows get the sentinel.
         // Topk compute ran normally for all rows; we only patch the output indices here.
         if (num_real_tokens < tokens) {
-            constexpr uint16_t sentinel = static_cast<uint16_t>(experts);
             uint32_t tile_start_row = height_tile * tile_height;
             volatile tt_l1_ptr uint16_t* idx_ptr =
                 reinterpret_cast<volatile tt_l1_ptr uint16_t*>(out_indices_cb.get_read_ptr());

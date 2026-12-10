@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "moe_grouped_topk_device_operation.hpp"
+#include <limits>
+
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
@@ -18,7 +20,12 @@ void validate_labels_row(
     }
     const auto& labels = *tensor_args.expert_labels;
     const auto rows = static_cast<uint32_t>(labels.logical_volume() / labels.logical_shape()[-1]);
-    TT_FATAL(attributes.labels_row < rows, "labels_row {} is outside the {} label rows", attributes.labels_row, rows);
+    TT_FATAL(
+        attributes.labels_row + attributes.label_slices <= rows,
+        "labels_row {} + label_slices {} is outside the {} label rows",
+        attributes.labels_row,
+        attributes.label_slices,
+        rows);
 }
 
 }  // namespace
@@ -97,7 +104,13 @@ void MoeGroupedTopkDeviceOperation::validate_on_program_cache_miss(
 
     const uint32_t experts = scores.logical_shape()[-1];
 
-    // Optional label table, one row per layer.
+    TT_FATAL(
+        attributes.sentinel <= std::numeric_limits<uint16_t>::max(),
+        "sentinel {} does not fit the UINT16 indices",
+        attributes.sentinel);
+    TT_FATAL(attributes.label_slices >= 1, "label_slices must be at least 1, got {}", attributes.label_slices);
+
+    // Optional label table, label_slices rows per layer.
     if (tensor_args.expert_labels.has_value()) {
         const auto& labels = *tensor_args.expert_labels;
         TT_FATAL(labels.storage_type() == ttnn::StorageType::DEVICE, "expert_labels tensor must be on device");
@@ -215,7 +228,9 @@ moe_grouped_topk(
     const std::optional<Tensor>& biased_scores,
     tt::tt_metal::Layout weights_layout,
     const std::optional<Tensor>& expert_labels,
-    uint32_t labels_row) {
+    uint32_t labels_row,
+    uint32_t label_slices,
+    const std::optional<uint32_t>& sentinel) {
     using OperationType =
         ttnn::operations::experimental::deepseek_prefill::moe_grouped_topk::MoeGroupedTopkDeviceOperation;
 
@@ -230,6 +245,8 @@ moe_grouped_topk(
         score_func,
         output_mem_config.value_or(scores.memory_config()),
         weights_layout,
+        label_slices,
+        sentinel.value_or(scores.logical_shape()[-1]),
         labels_row};
     auto tensor_args = OperationType::tensor_args_t{scores, bias, padding_config, biased_scores, expert_labels};
 
