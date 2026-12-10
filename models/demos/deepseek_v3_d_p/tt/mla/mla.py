@@ -2922,7 +2922,7 @@ class ttMLA:
         return at once."""
         storage, gather = kvpe_cache.storage, self._sparse_kv_gather_buffer
         # With a shared successor the plan is built on both sides of the cutoff anyway (its pre-send sends from it), so
-        # share it and gate only the dispatch; otherwise the plan is gated too.
+        # share it and gate only the dispatch; otherwise the plan is gated too, and builds only the table.
         shared_plan = self._dispatch_next_layer
         plan = self._dispatch.plan(
             indices,
@@ -2930,6 +2930,7 @@ class ttMLA:
             max_rows=gather.shape[2],
             chunk_start_tensor=metadata[1],
             active_from=0 if shared_plan else self._full_layers_from,
+            table_only=not shared_plan,
         )
         self._dispatch.dispatch(
             storage,
