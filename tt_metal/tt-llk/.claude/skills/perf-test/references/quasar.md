@@ -90,10 +90,11 @@ from `max_dest_tiles(dest_acc, dest_sync)`, which halves when `dest_acc=Yes`, so
 `dest_acc` (see `perf-parameter-impact`).
 
 The matmul + parallel SrcS SFPU modules (`*_parallel_matmul_quasar.py`)
-time their full `(format, dest_acc, dest_sync)` sweep on the shared
-`rt=2, ct=4, kt=4` profile, with `matmul_transpose_modes` as an axis. Do not
-sample rows per format; only the dest-depth profiles stay functional-only
-(and untransposed).
+time every `(format, dest_acc, dest_sync)` row except `dest_acc=Yes` with
+`SyncHalf` (8 output tiles do not fit) on the shared `rt=2, ct=4, kt=4` profile,
+with `matmul_transpose_modes` as an axis. Do not sample rows per format; the
+single-tile profile, the dest-depth profiles (untransposed) and exp
+`approx_mode=No` stay functional-only.
 
 ## Kernel
 
