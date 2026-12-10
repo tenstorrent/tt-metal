@@ -435,8 +435,10 @@ TEST_F(MultiHostHeldWorkloadReclaimTest, GatedWorkloadSurvivesPeriodicWatermarkR
     EXPECT_EQ(read_local_words(owned_addr), std::vector<uint32_t>(mesh_device_->get_device_ids().size(), 1u));
 }
 
-// Even if ranks hold different local held-workload state, quiesce_devices() and sub-device manager transitions must
-// still enter the cross-host drain barrier on every active rank without deadlocking.
+// Synthetic fault-injection test: injects a single-rank internal::hold_until_complete() solely to verify that
+// quiesce_devices() and sub-device manager transitions still enter the cross-host drain barrier unconditionally on
+// every active rank without deadlocking. Asymmetric holds are not a supported multi-host state for periodic watermark
+// reclaim, which requires active ranks to invoke uncached dispatches and holds collectively in lockstep.
 TEST_F(MultiHostHeldWorkloadReclaimTest, DivergentHeldStateDoesNotDeadlockQuiesceOrSubDeviceSwitch) {
     struct DummySharedVars {};
     const auto hold_dummy_on_rank0 = [&] {

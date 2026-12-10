@@ -47,7 +47,9 @@ IDevice* get_device(const distributed::MeshDevice& mesh_device, ChipId physical_
 // which wait first. On a mesh that spans hosts (which allocate in lockstep), finish() and lifecycle drains release
 // after a cross-host barrier, and release_completed_workloads() periodically coordinates per-sub-device completion
 // watermarks via a fixed-size all_reduce(MIN) outside the API lock (polling cadence, not a hard cap) so all hosts
-// release completed workloads in lockstep without head-of-line blocking across sub-devices.
+// release completed workloads in lockstep without head-of-line blocking across sub-devices. Because cross-host
+// reclamation tracks per-queue uncached dispatches and sequence watermarks, active ranks must invoke
+// hold_until_complete() collectively in lockstep alongside uncached dispatches and release_completed_workloads().
 void hold_until_complete(
     distributed::MeshDevice& mesh_device,
     distributed::MeshCommandQueue& mesh_cq,

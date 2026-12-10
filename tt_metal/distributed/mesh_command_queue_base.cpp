@@ -60,6 +60,13 @@ std::optional<MeshCoordinateRange> shard_device_range(const std::vector<ShardDat
 // dispatches while bounding peak retained factory allocations (GlobalSemaphores, buffers, op-owned L1 tensors) to
 // ~64 workloads between reclamation passes. This is a polling cadence, not a hard retention cap: genuinely running
 // workloads are never freed early and non-blocking dispatches never wait on the device.
+//
+// Precondition: active ranks must invoke uncached dispatches, hold_until_complete(), and release_completed_workloads()
+// collectively in lockstep (required by the MultiHostMeshRuntime.md 51-55) so
+// uncached_dispatches_since_reclaim_ and held_seq_ remain aligned across hosts. held_seq_ is intentionally monotonic
+// and must not be reset in take_held_workloads_nolock() or release_held_workloads_nolock():
+// compute_local_watermarks_nolock() relies on monotonicity while api_mutex_ is unlocked across all_reduce so newly
+// pushed workloads cannot be detached early.
 constexpr std::uint64_t k_cross_host_reclaim_interval = 64;
 
 // Derived from k_cross_host_reclaim_interval: warn when at least one full cross-host reclaim interval's worth of
