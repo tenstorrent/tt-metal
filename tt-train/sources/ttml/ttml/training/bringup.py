@@ -68,7 +68,7 @@ class _NotApplicable(Exception):
 
 
 def _unread_tensors(hf_dir: str, layout: Any) -> list[str]:
-    from ttml.models.hf import HfCheckpoint
+    from ttml.distributed_checkpointing.formats.hf import HfCheckpoint
 
     read = {tensor.name for held in layout.values() for tensor in held.tensors}
     with HfCheckpoint(hf_dir) as checkpoint:
@@ -204,8 +204,8 @@ def _device_checks(
 ) -> list[Check]:
     import ttml
     from ttml.distributed_checkpointing import assign_canonical, canonical_parameters
+    from ttml.distributed_checkpointing.formats import hf
     from ttml.models import HfLora, from_hf
-    from ttml.models.hf import export_hf
     from ttml.models.peft import export_peft, load_peft
 
     checks: list[Check] = []
@@ -256,7 +256,7 @@ def _device_checks(
             from safetensors.numpy import load_file
 
             with tempfile.TemporaryDirectory() as out:
-                export_hf(built.base, built.layout, out, hf_source_dir=hf_dir)
+                hf.export(built.base, out, hf_source_dir=hf_dir, spec=built.layout)
                 written, source = {}, {}
                 for path in Path(out).glob("*.safetensors"):
                     written.update(load_file(str(path)))
