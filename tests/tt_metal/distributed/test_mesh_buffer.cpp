@@ -65,7 +65,7 @@
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/distributed/pinned_memory_cache.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
-#include "tt_metal/impl/dispatch/system_memory_manager.hpp"
+#include "tt_metal/impl/dispatch/host_cq.hpp"
 #include "tt_metal/impl/dispatch/vector_aligned.hpp"
 
 namespace tt::tt_metal::distributed::test {
@@ -1611,13 +1611,12 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryRegion) {
         tt_metal::experimental::ShardDataTransferSetPinnedMemory(write_transfer, pinned_shared);
         // The copy path puts the payload in the issue queue during the call; the pinned path writes only commands.
         // (lock_may_block() can't tell them apart: the barrier event is dropped if the write has already completed.)
-        auto& sysmem = mesh_device_->impl().get_device(coord)->sysmem_manager();
-        const auto cq_id = static_cast<uint8_t>(cq.id());
-        const uint32_t issue_queue_size = sysmem.get_issue_queue_size(cq_id);
-        const uint32_t issue_wr_ptr_before = sysmem.get_issue_queue_write_ptr(cq_id);
+        auto& hcq = host_cq(*mesh_device_->impl().get_device(coord), static_cast<uint8_t>(cq.id()));
+        const uint32_t issue_queue_size = hcq.issue_queue_size();
+        const uint32_t issue_wr_ptr_before = hcq.issue_queue_write_ptr();
         cq.enqueue_write_shards(mesh_buffer, {write_transfer}, /*blocking=*/false);
         const uint32_t issue_bytes =
-            (sysmem.get_issue_queue_write_ptr(cq_id) + issue_queue_size - issue_wr_ptr_before) % issue_queue_size;
+            (hcq.issue_queue_write_ptr() + issue_queue_size - issue_wr_ptr_before) % issue_queue_size;
         EXPECT_LT(issue_bytes, region.size) << "shard " << coord << ": the write went through the issue queue";
 
         // Read back the whole shard through the hugepage.

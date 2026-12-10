@@ -1065,7 +1065,7 @@ bool has_folded_split_row(const tt::tt_metal::TensorSpec& spec) {
         return false;
     }
     const uint32_t row_width = spec.padded_shape()[-1];
-    if (shard_width == 0 || shard_width >= row_width) {
+    if (shard_width == 0) {
         return false;
     }
     // The page grid the buffer builds (TensorLayout::compute_buffer_sharding_args): from the ND shard spec when the
@@ -1086,6 +1086,12 @@ bool has_folded_split_row(const tt::tt_metal::TensorSpec& spec) {
     // The buffer squeezes its page grid; when a one-page-high shard dim is merged into the row's pages, the
     // innermost dim no longer holds one row's pages and the kernels can't recover the row-to-page stride.
     const auto squeezed = tt::tt_metal::detail::squeeze_shape_ranks(tensor_pages, shard_pages);
+    if (shard_width >= row_width) {
+        // One page per row, but when the rows' shard dim doesn't divide the tensor's, the squeeze leaves the row count
+        // as the innermost dim and the kernels derive pages-per-row from it. A rank-1 result is read as one page per
+        // row.
+        return squeezed.first.rank() > 1 && tt::div_up(squeezed.first[-1], squeezed.second[-1]) != 1;
+    }
     return squeezed.first[-1] != pages_per_row;
 }
 
