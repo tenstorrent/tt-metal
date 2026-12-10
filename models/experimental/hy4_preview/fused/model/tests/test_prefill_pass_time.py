@@ -308,6 +308,10 @@ def test_prefill_pass_time(mesh_device, case):
                 f"{sum(f[1]['replay'] for f in fill):.3f} s), {top / total:.0f} tokens/s; pass min / median / max ms "
                 f"{1e3 * passes[0]:.1f} / {1e3 * statistics.median(passes):.1f} / {1e3 * passes[-1]:.1f}"
             )
+            logger.info(
+                f"HY4_TTFT {label} FILL EVERY PASS [0, {top}), pass ms in order of start: "
+                + " ".join(f"{1e3 * f[1]['pass']:.1f}" for f in fill)
+            )
         # by new tokens and by context
         for ctx in CTXS:
             for new in [v for v in NEW if v <= CHUNK]:
