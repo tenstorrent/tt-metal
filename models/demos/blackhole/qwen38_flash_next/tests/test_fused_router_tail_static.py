@@ -136,7 +136,10 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
     params = (llk_lib / "llk_math_eltwise_unary_sfpu_params.h").read_text()
     assert "llk::sfpu::walk_faces<llk::sfpu::detail::legacy_shape<VectorMode::RC>()>(dst_index, face);" in params
     shim = (llk_lib / "sfpu/shim.h").read_text()
-    assert "template <VectorMode Mode, int Iterations = 8>\nconstexpr ckernel::TensorShape legacy_shape()" in shim
+    assert (
+        "template <VectorMode Mode, int Iterations = MAX_FACE_VECTORS>\nconstexpr ckernel::TensorShape legacy_shape()"
+        in shim
+    )
     assert "Mode == VectorMode::RC || Mode == VectorMode::C ? ckernel::MAX_NUM_FACES_R_DIM : 1;" in shim
     assert "Mode == VectorMode::RC || Mode == VectorMode::R ? ckernel::MAX_NUM_FACES_C_DIM : 1;" in shim
     traverse = (llk_lib / "sfpu/traverse.h").read_text()
