@@ -37,7 +37,7 @@ struct Op2DSliceConfig {
     // size, and the slicing ops take their offsets at run time. An output
     // smaller than one slice still gets the full slice, clipped when written.
     // Fixed slices need an op that supports them
-    // (OpSliceAttr::enable_fixed_slices), a row-major interleaved input and a
+    // (OpSliceAttr::supports_fixed_slices), a row-major interleaved input and a
     // tiled output, and slice_width must be a whole number of tiles. Only
     // conv2d supports them; pool2d and conv_transpose2d reject them.
     uint32_t slice_height = 0;
@@ -69,12 +69,14 @@ public:
         const IOShape& output_slice_end) = 0;
     virtual std::string name() const = 0;
 
-    // Switches the op to fixed 2D slices (Op2DSliceConfig::slice_height and
-    // slice_width), if it supports them, and get_input_slice then returns input
-    // slices that may end past the input (run_sliced_op fills that part with
-    // zeros), and the slice's own padding covers only what lies before the
-    // input. Returns false if unsupported.
-    virtual bool enable_fixed_slices() { return false; }
+    // Whether the op supports fixed 2D slices (Op2DSliceConfig::slice_height
+    // and slice_width).
+    virtual bool supports_fixed_slices() const { return false; }
+    // Switches the op to fixed 2D slices, which it must support: get_input_slice
+    // then returns input slices that may end past the input (run_sliced_op fills
+    // that part with zeros), and the slice's own padding covers only what lies
+    // before the input.
+    virtual void enable_fixed_slices() {}
 };
 
 Op2DSliceConfig determine_slice_config(
