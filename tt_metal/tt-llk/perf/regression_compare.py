@@ -67,11 +67,12 @@ _HISTORY = None
 
 def _naming_history():
     """``({old test name: current}, {current test: {old column: current column}},
-    {current test: {column: value a run without it measured}})``.
+    {current test: (column defaults, derived columns)})``.
 
-    Read from the schema catalog, the one place a rename or a new column's default
-    is recorded. Without it a renamed test or column would match no baseline point
-    and pass unchecked, so a missing catalog stops the run instead of being skipped.
+    Read from the schema catalog, the one place a rename, a new column's default or
+    a widened schema is recorded. Without it a renamed test or column would match no
+    baseline point and pass unchecked, so a missing catalog stops the run instead of
+    being skipped.
     """
     global _HISTORY
     if _HISTORY is None:
@@ -92,7 +93,10 @@ def _naming_history():
                     for old, new in entry.get("aliases", {}).items()
                     if old not in live
                 }
-                defaults[current] = dict(entry.get("column_defaults", {}))
+                defaults[current] = (
+                    dict(entry.get("column_defaults", {})),
+                    tuple(entry.get("derived_columns", ())),
+                )
         _HISTORY = tests, columns, defaults
     return _HISTORY
 
@@ -129,20 +133,22 @@ def _canonical_columns(frame):
 
 
 def _fill_column_defaults(frame):
-    """Give a test's rows the catalog default of a column its run did not record.
+    """Bring a report written before a test's schema widened onto the current one.
 
-    A run from before the column existed measured the default, so it matches the
-    current run's default point instead of every point reading as new and missing.
+    ``column_defaults`` maps a column to the one value an older report measured
+    every row at, so a row without it takes that value and keys like a current row.
+    ``derived_columns`` are functions of other key columns; they leave the key,
+    since they only split a point from its own baseline.
     """
     column_defaults = _naming_history()[2]
     for module in frame[MODULE_COL].dropna().unique():
+        defaults, derived = column_defaults.get(module, ({}, ()))
         rows = frame[MODULE_COL] == module
-        for col, value in column_defaults.get(module, {}).items():
-            if col not in frame.columns:
-                frame[col] = pd.NA
-            if frame.loc[rows, col].isna().all():
-                frame[col] = frame[col].astype(object)
-                frame.loc[rows, col] = value
+        for col, value in defaults.items():
+            have = frame[col] if col in frame.columns else pd.Series(pd.NA, frame.index)
+            frame[col] = have.astype(object).where(~rows | have.notna(), value)
+        for col in set(derived) & set(frame.columns):
+            frame[col] = frame[col].astype(object).mask(rows)
     return frame
 
 
@@ -228,7 +234,7 @@ def _module_of(path):
 
 
 def _read_frames(paths):
-    """Read frames and canonicalize legacy module and column names before point matching."""
+    """Read frames and bring legacy module names, column names and schemas onto the current ones before point matching."""
     frames = []
     for path in paths:
         frame = pd.read_csv(path)
