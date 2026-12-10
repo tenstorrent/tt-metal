@@ -269,7 +269,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
 
         barrier_core = mesh_device->worker_core_from_logical_core(core);
 
-        // Set reader runtime args
         const auto [input_tile_id_start, input_tile_id_end] =
             link_page_range(input_tensor, operation_attributes.num_links, link);
 
