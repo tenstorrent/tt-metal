@@ -539,16 +539,15 @@ class TtIndexerBase:
             and rope == (self._index_hadamard is not None)
         )
         if self._use_fused_stem:
-            # The resources (the op's counters and mailboxes, kept for the model's life and shared by every layer) are
-            # made here: made on a first call mid-forward they would land in a gap below the live tensors.
+            # The ready_semaphore (kept for the model's life and shared by every layer) is made here: made on a first
+            # call mid-forward it would land in a gap below the live tensors.
             self._fused_args = dict(
-                resources=tt_ccl.get_indexer_fused_resources(),
+                ready_semaphore=tt_ccl.get_indexer_fused_semaphore(),
                 num_layers=self._index_cache_layers,
                 sp_axis=sp_axis,
                 tp_axis=tp_axis,
                 epsilon=self._index_k_norm_eps,
                 rotation=self._index_hadamard if rope else None,
-                topology=tp_ccl_topology,
                 num_links=ccl_num_links,
             )
 
