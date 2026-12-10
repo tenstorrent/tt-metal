@@ -45,10 +45,10 @@ def load():
     from chatterbox.vc import ChatterboxVC  # noqa: PLC0415
 
     torch.set_num_threads(max(1, len(os.sched_getaffinity(0)) // 2))
-    device = ttnn.open_device(device_id=int(os.environ.get("CB_DEVICE", "0")), trace_region_size=1 << 30)
+    device = ttnn.open_device(device_id=int(os.environ.get("CB_DEVICE", "0")), l1_small_size=262144, trace_region_size=1 << 30)
     vc = TtChatterboxVC(device, ChatterboxVC.from_pretrained("cpu"))
     t0 = time.perf_counter()
-    vc.flow.warmup(WARM_TOKENS)
+    vc.warmup(WARM_TOKENS, [2 * n for n in range(128, 1537, 128)])
     print(f"warmed {WARM_TOKENS} token buckets in {time.perf_counter() - t0:.0f}s", flush=True)
     state.update(vc=vc, lock=threading.Lock(), voices=collections.OrderedDict())
     ready.set()
@@ -92,7 +92,7 @@ class Handler(BaseHTTPRequestHandler):
                 vc = state["vc"]
                 rd = voice_for(reference, ref_path)
                 t1 = time.perf_counter()
-                wav = vc.convert(speech_path, rd, device_lock=state["lock"])
+                wav = vc.convert(speech_path, rd)
                 t2 = time.perf_counter()
             if os.environ.get("CB_LOG"):
                 print(f"request: parse+voice {t1 - t0:.3f}s convert {t2 - t1:.3f}s " +

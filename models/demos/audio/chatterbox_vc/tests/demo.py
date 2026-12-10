@@ -16,7 +16,7 @@ from models.demos.audio.chatterbox_vc.tt.vc import TtChatterboxVC
 def main(speech, ref, out, reps=3):
     from chatterbox.vc import ChatterboxVC
 
-    dev = ttnn.open_device(device_id=0, trace_region_size=400 << 20)
+    dev = ttnn.open_device(device_id=0, l1_small_size=262144, trace_region_size=1 << 30)
     try:
         vc = TtChatterboxVC(dev, ChatterboxVC.from_pretrained("cpu"))
         rd = vc.voice(ref)

@@ -9,6 +9,7 @@ classifier-free guidance). A request only uploads its token embeddings, speaker/
 the trace and reads the mel back.
 """
 
+import contextlib
 import time
 
 import torch
@@ -19,6 +20,10 @@ from models.demos.audio.chatterbox_vc.tt.encoder import TtUpsampleEncoder
 from models.demos.audio.chatterbox_vc.tt.estimator import TtCfmEstimator
 
 CFG_RATE = 0.7  # inference_cfg_rate of the checkpoint
+
+
+class NeedsWarmup(KeyError):
+    """A length bucket that was not prepared before the traces were captured (device state can't be added after)."""
 
 
 def bucket(t_in, step=128):
@@ -37,6 +42,8 @@ class TtFlow:
         t_span = torch.linspace(0, 1, n_timesteps + 1)
         self.t_span = (1 - torch.cos(t_span * 0.5 * torch.pi)).tolist()  # cosine scheduler
         self._state = {}  # t_in -> dict(estimator, encoder, buffers, trace)
+        self.frozen = False  # set once any trace is captured: no new persistent device tensors after that
+        self.lock = contextlib.nullcontext()
         self._temb = None
         self.prof = {}
 
@@ -63,10 +70,13 @@ class TtFlow:
             x = ttnn.add(x, ttnn.typecast(ttnn.multiply(d, dt), ttnn.float32))
         return x
 
-    def _prepare(self, t_in):
+    def prepare(self, t_in):
+        """Allocate this bucket's persistent tensors and run it once (compiles). No trace yet."""
         st = self._state.get(t_in)
         if st is not None:
             return st
+        if self.frozen:
+            raise NeedsWarmup(t_in)
         t_pad = 2 * t_in
         est = TtCfmEstimator(self.device, self.est, t_pad)
         enc = TtUpsampleEncoder(self.device, self.flow.encoder, self.flow.encoder_proj, t_in)
@@ -83,23 +93,31 @@ class TtFlow:
             zeros=self._from(torch.zeros(1, 1, t_pad, 240)),
             trace=None,
         )
-        out = self._run(st)  # compile
+        st["out"] = self._run(st)  # compile
         ttnn.synchronize_device(self.device)
-        if self.use_trace:
-            ttnn.deallocate(out)
-            trace = ttnn.begin_trace_capture(self.device, cq_id=0)
-            out = self._run(st)
-            ttnn.end_trace_capture(self.device, trace, cq_id=0)
-            ttnn.synchronize_device(self.device)
-            st["trace"] = trace
-        st["out"] = out
         self._state[t_in] = st
         return st
 
+    def capture(self, t_in):
+        """Capture the bucket's trace. After the first capture nothing new may be allocated persistently."""
+        st = self._state[t_in]
+        if st["trace"] is not None or not self.use_trace:
+            return
+        ttnn.deallocate(st["out"])
+        trace = ttnn.begin_trace_capture(self.device, cq_id=0)
+        st["out"] = self._run(st)
+        ttnn.end_trace_capture(self.device, trace, cq_id=0)
+        ttnn.synchronize_device(self.device)
+        st["trace"] = trace
+        self.frozen = True
+
     def warmup(self, token_counts):
-        """Compile and capture the buckets for these token counts (prompt + speech)."""
-        for n in token_counts:
-            self._prepare(bucket(n, self.bucket_step))
+        """Prepare every bucket for these token counts (prompt + speech), then capture all their traces."""
+        buckets = sorted({bucket(n, self.bucket_step) for n in token_counts})
+        for b in buckets:
+            self.prepare(b)
+        for b in buckets:
+            self.capture(b)
 
     # ---- request -------------------------------------------------------------------------------------------------
     @torch.inference_mode()
@@ -114,7 +132,7 @@ class TtFlow:
         n = tokens.shape[1]
         t_in = bucket(n, self.bucket_step)
         t_pad = 2 * t_in
-        st = self._prepare(t_in)
+        st = self._state.get(t_in) or self.prepare(t_in)  # raises NeedsWarmup once frozen
         t1 = time.perf_counter()
 
         emb = torch.zeros(1, 1, t_in, 512)
@@ -125,19 +143,21 @@ class TtFlow:
         sc[0, 0, : prompt_feat.shape[1], 80:] = prompt_feat[0]
         x0 = torch.zeros(1, 1, t_pad, 80)
         x0[0, 0, : 2 * n] = (torch.randn(1, 80, 2 * n) if noise is None else noise)[0].t()
-        st["enc"].set_length(n)
-        st["est"].set_length(2 * n)
         host = lambda a, dt: ttnn.from_torch(a, dtype=dt, layout=ttnn.TILE_LAYOUT)  # noqa: E731
-        ttnn.copy_host_to_device_tensor(host(emb, ttnn.bfloat16), st["emb"])
-        ttnn.copy_host_to_device_tensor(host(sc, ttnn.bfloat16), st["sc"])
-        ttnn.copy_host_to_device_tensor(host(x0, ttnn.float32), st["x"])
+        h_emb, h_sc, h_x0 = host(emb, ttnn.bfloat16), host(sc, ttnn.bfloat16), host(x0, ttnn.float32)
         t2 = time.perf_counter()
-        if st["trace"] is not None:
-            ttnn.execute_trace(self.device, st["trace"], cq_id=0, blocking=False)
-            out = st["out"]
-        else:
-            out = self._run(st)
-        mel = ttnn.to_torch(out)[0, 0, : 2 * n, :].t().float()[None]
+        with self.lock:
+            st["enc"].set_length(n)
+            st["est"].set_length(2 * n)
+            ttnn.copy_host_to_device_tensor(h_emb, st["emb"])
+            ttnn.copy_host_to_device_tensor(h_sc, st["sc"])
+            ttnn.copy_host_to_device_tensor(h_x0, st["x"])
+            if st["trace"] is not None:
+                ttnn.execute_trace(self.device, st["trace"], cq_id=0, blocking=False)
+                out = st["out"]
+            else:
+                out = self._run(st)
+            mel = ttnn.to_torch(out)[0, 0, : 2 * n, :].t().float()[None]
         t3 = time.perf_counter()
         P.update(prepare=t1 - t0, upload=t2 - t1, run_and_read=t3 - t2)
         return mel[:, :, prompt_feat.shape[1] :]

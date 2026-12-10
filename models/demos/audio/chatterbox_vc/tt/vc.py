@@ -7,12 +7,14 @@
 import concurrent.futures
 import contextlib
 import os
+import threading
 import time
 
 import librosa
 import torch
 
-from models.demos.audio.chatterbox_vc.tt.flow import TtFlow
+from models.demos.audio.chatterbox_vc.tt.flow import NeedsWarmup, TtFlow
+from models.demos.audio.chatterbox_vc.tt.hift import TtHiFTVocoder
 
 
 HIFT_HOP = 480  # output samples per mel frame
@@ -28,11 +30,32 @@ class TtChatterboxVC:
         self.device = device
         self.vc = vc
         self.flow = TtFlow(device, vc.s3gen)
+        self.vocoder = None if os.environ.get("CB_HIFT_CPU") else TtHiFTVocoder(device, vc.s3gen.mel2wav)
         self.timings = {}
         self._voices = {}
+        self.lock = threading.RLock()  # one device conversion stage at a time (flow, vocoder share the trace memory)
+        self.flow.lock = self.lock
+        if self.vocoder is not None:
+            self.vocoder.lock = self.lock
         self._pool = concurrent.futures.ThreadPoolExecutor(4)
         self._hift_threads = max(1, len(os.sched_getaffinity(0)) // 4)
         self._threads = torch.get_num_threads()
+
+    def warmup(self, tokens, frames):
+        """Allocate and compile every bucket first, then capture all traces (nothing new may be allocated after)."""
+        from models.demos.audio.chatterbox_vc.tt.flow import bucket  # noqa: PLC0415
+        from models.demos.audio.chatterbox_vc.tt.hift import FRAME_BUCKET  # noqa: PLC0415
+
+        fb = sorted({bucket(n, self.flow.bucket_step) for n in tokens})
+        vb = sorted({-(-m // FRAME_BUCKET) * FRAME_BUCKET for m in frames}) if self.vocoder else []
+        for b in fb:
+            self.flow.prepare(b)
+        for b in vb:
+            self.vocoder.prepare(b)
+        for b in fb:
+            self.flow.capture(b)
+        for b in vb:
+            self.vocoder.capture(b)
 
     @torch.inference_mode()
     def voice(self, ref_wav_path, cache=True):
@@ -51,6 +74,11 @@ class TtChatterboxVC:
     def hift(self, mel):
         """HiFT vocoder (host). Long clips are decoded as overlapping chunks in parallel, which gives the same audio."""
         s3 = self.vc.s3gen
+        if self.vocoder is not None:
+            try:
+                return self.vocoder(mel.float())
+            except NeedsWarmup:
+                pass
         h = s3.mel2wav
         frames = mel.shape[2]
         if frames <= HIFT_CHUNK_ABOVE:
@@ -75,7 +103,7 @@ class TtChatterboxVC:
             torch.set_num_threads(self._threads)  # the workers' setting is process-wide
 
     @torch.inference_mode()
-    def convert(self, speech_path, ref_dict, noise=None, device_lock=None):
+    def convert(self, speech_path, ref_dict, noise=None):
         from chatterbox.models.s3tokenizer import S3_SR  # noqa: PLC0415
 
         s3 = self.vc.s3gen
@@ -85,8 +113,10 @@ class TtChatterboxVC:
         t1 = time.perf_counter()
         tok, _ = s3.tokenizer(audio)
         t2 = time.perf_counter()
-        with device_lock or contextlib.nullcontext():
+        try:
             mel = self.flow.inference(tok, ref_dict, noise=noise)
+        except NeedsWarmup:  # a length that was not warmed: correct but slow (host) path
+            mel = s3.flow_inference(tok, ref_dict=ref_dict, finalize=True)
         t3 = time.perf_counter()
         wav = self.hift(mel.to(s3.dtype))
         wav[:, : len(s3.trim_fade)] *= s3.trim_fade
