@@ -39,7 +39,7 @@ MANIFESTS = Path(__file__).resolve().parents[2] / "tt" / "runners" / "manifests"
 # on: the traced packed forward splices from buffers staged before each replay. The reader comes from the
 # deployment's env (PREFILL_MEDIA_STORE_*, or PREFILL_MEDIA_STUB_EMBEDDINGS=1 for a stand-in), not from the manifest.
 MEDIA_MANIFEST_BASE = "kimi_k3_1_packed"
-MEDIA_MANIFEST_DELTA = {"PREFILL_MEDIA_MAX_REFS": "4"}
+MEDIA_MANIFEST_DELTA = {"PREFILL_MEDIA_MAX_REFS": "40"}
 CHUNK_LOCAL = 32
 
 
@@ -103,6 +103,57 @@ def test_media_manifest_passes_the_runner_gates():
     # h2d_row_len(budget, sp) uint32 ids. make_h2d_spec builds a ttnn.TensorSpec, so the host test takes the row length.
     page_bytes = h2d_row_len(budget, int(env["PREFILL_SP"])) * 4
     assert max_refs <= media_refs_capacity(forward_chunks, page_bytes)
+
+
+def _forward_of_image_requests(image_tokens, chunk: int, forward_chunks: int, text: int = 8) -> tuple:
+    """A packed forward whose every chunk is the first chunk of another request: `text` tokens, then an image, for
+    each entry of image_tokens. A ref's key carries its row count (a stub key)."""
+    chunks = [PrefillChunk(slot, 0, chunk) for slot in range(forward_chunks)]
+    refs = []
+    for k in range(forward_chunks):
+        position = 0
+        for i, tokens in enumerate(image_tokens):
+            position += text
+            refs.append(MediaRef(k, position, position + tokens, stub_media_key(tokens, 100 * k + i)))
+            position += tokens
+        assert position <= chunk
+    return chunks, refs
+
+
+def test_media_manifest_holds_every_image_a_forward_can_carry(expect_error):
+    """kimi_k3_1_media.json's refs hold a forward whose four chunks each carry every image of another request: 40,
+    four times tt_encoder's default of 10 images a request (--max-images). The engine refuses a request with more
+    images in one chunk than the refs, and holds chunks back from a forward that would pass them.
+
+    The sign-off sets need more than the 4 this manifest had: 21 of MMMU-Pro's 1,730 samples (standard, 10 options)
+    have five or more images, and in 19 of them every image falls in one chunk. test_Geography_252 has the most,
+    seven images of 312 and six times 288 tokens."""
+    from models.demos.common.prefill.prefill_chunk import decode_media_refs, pack_forward_metadata, validate_media_refs
+
+    env = _manifest_env("kimi_k3_1_media")
+    chunk, budget, sp = (int(env[k]) for k in ("PREFILL_CHUNK_SIZE", "PREFILL_FORWARD_TOKENS_BUDGET", "PREFILL_SP"))
+    forward_chunks, max_refs = budget // chunk, int(env["PREFILL_MEDIA_MAX_REFS"])
+    encoder_max_images = 10
+    assert max_refs == forward_chunks * encoder_max_images
+    geography_252 = (312, 288, 288, 288, 288, 288, 288)
+
+    for image_tokens in ((240,) * encoder_max_images, geography_252):
+        chunks, refs = _forward_of_image_requests(image_tokens, chunk, forward_chunks)
+        assert len(refs) == forward_chunks * len(image_tokens) <= max_refs
+        validate_media_refs(refs, chunks)
+        raw = pack_forward_metadata(chunks, forward_chunks, refs, max_refs)
+        assert decode_media_refs(raw, forward_chunks, max_refs) == refs
+        hidden = 8
+        rows_of = media_rows_of(StubEmbeddingReader(hidden), hidden, refs)
+        plan = plan_media_splice(refs, chunks, rows_of, sp=sp, chunk_local=chunk // sp, by_position=True)
+        assert int(plan.is_img.sum()) == forward_chunks * sum(image_tokens)
+
+    chunks, refs = _forward_of_image_requests(geography_252, chunk, 1)
+    with expect_error(ValueError, "7 media refs, the metadata holds 4"):
+        pack_forward_metadata(chunks, forward_chunks, refs, 4)
+    chunks, refs = _forward_of_image_requests((50,) * (max_refs + 1), chunk, 1)
+    with expect_error(ValueError, f"{max_refs + 1} media refs, the metadata holds {max_refs}"):
+        pack_forward_metadata(chunks, forward_chunks, refs, max_refs)
 
 
 def test_k31_packed_forward_plans_refs_in_every_chunk_position():
