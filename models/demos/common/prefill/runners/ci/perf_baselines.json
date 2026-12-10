@@ -346,6 +346,21 @@
         }
       }
     },
+    "glm54": {
+      "sc4": {
+        "probe": "@1020k",
+        "margin": {
+          "@1020k": {
+            "throughput_tok_s": 0.03,
+            "ttft_s": 0.03
+          }
+        },
+        "8kw": {
+          "throughput_tok_s": 28868,
+          "ttft_s": 26.73
+        }
+      }
+    },
     "kimi_k3": {
       "sc4": {
         "margin": {

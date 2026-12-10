@@ -31,6 +31,7 @@
 #include "ops/conv3d_op.hpp"
 #include "ops/distributed/comm_ops.hpp"
 #include "ops/distributed/losses.hpp"
+#include "ops/distributed/ring_attention_sdpa.hpp"
 #include "ops/dropout_op.hpp"
 #include "ops/embedding_op.hpp"
 #include "ops/layernorm_op.hpp"
@@ -229,6 +230,24 @@ void py_module(nb::module_& m) {
             nb::arg("targets"),
             nb::arg("cluster_axis") = nb::none(),
             nb::arg("reduce") = ReduceType::MEAN);
+        py_distributed.def(
+            "ring_attention_sdpa",
+            [](const autograd::TensorPtr& query,
+               const autograd::TensorPtr& key,
+               const autograd::TensorPtr& value,
+               const std::optional<autograd::TensorPtr>& mask,
+               std::optional<bool> reuse_forward_kv) {
+                return ttml::ops::distributed::ring_attention_sdpa(
+                    query, key, value, mask, ttml::metal::AttentionMaskType::Causal, reuse_forward_kv);
+            },
+            nb::arg("query"),
+            nb::arg("key"),
+            nb::arg("value"),
+            nb::arg("mask") = nb::none(),
+            nb::arg("reuse_forward_kv") = nb::none(),
+            "Causal attention over (B, H, S_local, D) shards of the sequence on the CP axis, K/V going around the "
+            "ring. Without CP it is scaled_dot_product_attention(query, key, value, mask). Under CP the mask must be "
+            "None; the sharding comes from the parallelism context and reuse_forward_kv defaults to its setting.");
     }
 
     {
