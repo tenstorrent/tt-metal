@@ -206,7 +206,7 @@ def _build_llama(
 
 
 def _tp_llama_config(llama_cfg: LlamaConfig, device_config: DeviceConfig) -> LlamaConfig:
-    """``llama_cfg`` split over the ``"tp"`` mesh axis, with a vocab-parallel embedding when tied."""
+    """``llama_cfg`` split over the ``"tp"`` mesh axis, with a vocab-parallel embedding."""
     if device_config.enable_ddp:
         raise ValueError("setup_ttml_model: TP together with DDP is not supported")
     tp = ttml.mesh().axis_size("tp")
@@ -215,10 +215,9 @@ def _tp_llama_config(llama_cfg: LlamaConfig, device_config: DeviceConfig) -> Lla
             f"setup_ttml_model: TP needs a vocab that is a multiple of {ttnn.TILE_SIZE * tp}, "
             f"got {llama_cfg.vocab_size}; a padded vocab would change the exported weight shapes"
         )
-    placement = llama_cfg.embedding_placement
-    if llama_cfg.weight_tying == WeightTyingType.Enabled:
-        placement = EmbeddingPlacement.VocabParallel
-    return dataclasses.replace(llama_cfg, tp_strategy=TPStrategy.TENSOR, embedding_placement=placement)
+    return dataclasses.replace(
+        llama_cfg, tp_strategy=TPStrategy.TENSOR, embedding_placement=EmbeddingPlacement.VocabParallel
+    )
 
 
 def _build_qwen3(
@@ -366,10 +365,6 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
     that is not a multiple of ``32 * tp``, so the chunks are not padded.
     """
     cfg = model.config
-    assert cfg.weight_tying == WeightTyingType.Enabled, (
-        "weights_ref_hf_dict requires weight_tying=Enabled (Llama-3.2-1B/-Instruct "
-        f"tie embed_tokens and lm_head). Got weight_tying={cfg.weight_tying!r}."
-    )
 
     n_heads = cfg.num_attention_heads
     n_kv = cfg.num_key_value_heads
@@ -405,7 +400,8 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
 
     # Tied: same handle exposed under both HF keys.
     fc = get("Llama/fc/weight")
-    out["model.embed_tokens.weight"] = fc
+    tied = cfg.weight_tying == WeightTyingType.Enabled
+    out["model.embed_tokens.weight"] = fc if tied else get("Llama/tok_emb/weight")
     out["lm_head.weight"] = fc
     out["model.norm.weight"] = get("Llama/ln_fc/gamma")
 
