@@ -15,11 +15,17 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/variant.h>
+#include <nanobind/stl/vector.h>
 
 #include "ttnn-nanobind/decorators.hpp"
 #include "ttnn-nanobind/export_enum.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/conv2d.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/conv2d_force.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_neo_channels.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_padgrid.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_supported.hpp"
+#include <nanobind/stl/tuple.h>
 #include "ttnn/operations/conv/conv2d/conv2d_utils.hpp"
 #include "ttnn/operations/conv/conv2d/device/conv2d_device_operation_types.hpp"
 #include "ttnn/operations/conv/conv2d/prepare_conv2d_weights.hpp"
@@ -29,6 +35,236 @@
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
 
 namespace ttnn::operations::experimental::quasar::detail {
+
+namespace {
+
+// Verification entries, bound with a plain def rather than ttnn::bind_function (which would republish them as ttnn.*
+// operations): the two paths of the route forced, and the route's decision for a call.
+void bind_conv2d_route(nb::module_& mod) {
+    mod.def(
+        "conv2d_force_native",
+        &ttnn::operations::experimental::quasar::detail::conv2d_force_native,
+        nb::kw_only(),
+        nb::arg("input_tensor"),
+        nb::arg("weight_tensor"),
+        nb::arg("device"),
+        nb::arg("in_channels"),
+        nb::arg("out_channels"),
+        nb::arg("batch_size"),
+        nb::arg("input_height"),
+        nb::arg("input_width"),
+        nb::arg("kernel_size"),
+        nb::arg("stride") = nb::cast(std::array<uint32_t, 2>{1, 1}),
+        nb::arg("padding") = nb::cast(std::array<uint32_t, 2>{0, 0}),
+        nb::arg("dilation") = nb::cast(std::array<uint32_t, 2>{1, 1}),
+        nb::arg("groups") = 1,
+        nb::arg("dtype") = nb::none(),
+        nb::arg("bias_tensor") = nb::none(),
+        nb::arg("conv_config") = nb::none(),
+        nb::arg("compute_config") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("slice_config") = nb::none(),
+        nb::arg("return_output_dim") = false,
+        nb::arg("return_weights_and_bias") = false,
+        R"doc(
+            Verification only: runs the native conv2d whatever the route would choose. Not part of the ttnn API; use
+            ttnn.experimental.quasar.conv2d, which selects an implementation on its own. Arguments as conv2d's.
+        )doc");
+
+    mod.def(
+        "conv2d_force_codegen",
+        &ttnn::operations::experimental::quasar::detail::conv2d_force_codegen,
+        nb::kw_only(),
+        nb::arg("input_tensor"),
+        nb::arg("weight_tensor"),
+        nb::arg("device"),
+        nb::arg("in_channels"),
+        nb::arg("out_channels"),
+        nb::arg("batch_size"),
+        nb::arg("input_height"),
+        nb::arg("input_width"),
+        nb::arg("kernel_size"),
+        nb::arg("stride") = nb::cast(std::array<uint32_t, 2>{1, 1}),
+        nb::arg("padding") = nb::cast(std::array<uint32_t, 2>{0, 0}),
+        nb::arg("dilation") = nb::cast(std::array<uint32_t, 2>{1, 1}),
+        nb::arg("groups") = 1,
+        nb::arg("dtype") = nb::none(),
+        nb::arg("bias_tensor") = nb::none(),
+        nb::arg("conv_config") = nb::none(),
+        nb::arg("compute_config") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("slice_config") = nb::none(),
+        nb::arg("return_output_dim") = false,
+        nb::arg("return_weights_and_bias") = false,
+        R"doc(
+            Verification only: runs the codegen conv2d, raising for a call outside its scope rather than falling back
+            to the native op, and ignoring the perf demotions. Not part of the ttnn API. Arguments as conv2d's.
+        )doc");
+
+    mod.def(
+        "conv2d_codegen_route",
+        [](const ttnn::Tensor& input_tensor,
+           const ttnn::Tensor& weight_tensor,
+           MeshDevice* device,
+           uint32_t in_channels,
+           uint32_t out_channels,
+           uint32_t batch_size,
+           uint32_t input_height,
+           uint32_t input_width,
+           std::array<uint32_t, 2> kernel_size,
+           std::array<uint32_t, 2> stride,
+           std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>> padding,
+           std::array<uint32_t, 2> dilation,
+           uint32_t groups,
+           const std::optional<const DataType>& dtype,
+           const std::optional<const ttnn::Tensor>& bias_tensor,
+           const std::optional<const Conv2dConfig>& conv_config,
+           const std::optional<const DeviceComputeKernelConfig>& compute_config,
+           const std::optional<const MemoryConfig>& memory_config,
+           const std::optional<const Conv2dSliceConfig>& slice_config) {
+            namespace cg = ttnn::operations::experimental::quasar::conv2d_codegen;
+            const auto call = cg::make_call(
+                input_tensor,
+                weight_tensor,
+                device,
+                in_channels,
+                out_channels,
+                batch_size,
+                input_height,
+                input_width,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                groups,
+                dtype,
+                bias_tensor,
+                conv_config,
+                compute_config,
+                memory_config,
+                slice_config);
+            nb::dict result;
+            const bool arch = cg::supported_arch(call);
+            result["arch"] = arch;
+            result["execution_controls"] = cg::supported_execution_controls(call);
+            const std::string refusal = cg::scope_refusal(call);
+            result["scope_refusal"] = refusal;
+            result["demoted"] = cg::is_demoted(call);
+            nb::object design = nb::none();
+            if (refusal.empty() && arch) {
+                const auto choice = cg::plan_of_call(call);
+                result["plan_refusal"] = choice.refusal;
+                if (choice.plan) {
+                    const auto& plan = *choice.plan;
+                    design = nb::str(cg::plan_kind_name(plan.kind));
+                    result["g_m"] = plan.g_m;
+                    result["g_n"] = plan.g_n;
+                    result["rounds_per_group"] = plan.rounds_per_group;
+                    result["m_b"] = plan.m_b;
+                    result["out_dram"] = plan.out_dram;
+                    result["weight_mcast"] = plan.weight_mcast;
+                    result["taps_regime"] = plan.geo.taps_regime;
+                    result["host_upload"] = plan.geo.host_upload == cg::HostUpload::L1Shards ? "l1_shards"
+                                            : plan.geo.host_upload == cg::HostUpload::Dram   ? "dram"
+                                                                                             : "";
+                    result["in_shard_rows"] = plan.geo.in_shard_rows;
+                    if (plan.kind == cg::PlanKind::Pad) {
+                        result["wp"] = plan.wp;
+                        result["grid_cores"] = plan.grid_cores;
+                        result["group_rows"] = plan.group_rows_pad;
+                        result["stair"] = plan.stair;
+                        const auto regimes = cg::pad_regimes_of_call(call, plan);
+                        result["head_wave"] = regimes.head_wave;
+                        result["col"] = regimes.col;
+                    }
+                    if (plan.kind == cg::PlanKind::Planes) {
+                        const bool head = plan.planes_head();
+                        result["wave"] = head ? "head" : "pipe";
+                        result["head_share_rows"] = head ? plan.head_rows() : std::vector<cg::i64>{};
+                        result["wmc_shares"] = plan.wmc_shares();
+                        result["wmc_bias_inject"] = plan.wmc_bias_inject();
+                        result["head_bias_rows"] = head && plan.geo.has_bias && cg::head_bias_rows(plan);
+                        result["units_per_neo"] = plan.units_per_neo();
+                        result["n_sub"] = plan.n_sub();
+                    }
+                    if (plan.kind == cg::PlanKind::NeoChannels) {
+                        const bool head = cg::neo_channels_head_wave(plan, *cg::call_device(call));
+                        cg::Plan wave_plan = plan;
+                        wave_plan.head_first = head;
+                        result["head_wave"] = head;
+                        result["head_share_rows"] = head ? plan.head_rows() : std::vector<cg::i64>{};
+                        result["wmc_shares"] = wave_plan.wmc_shares();
+                        result["wmc_bias_inject"] = wave_plan.wmc_bias_inject();
+                        result["head_bias_rows"] = head && plan.geo.has_bias && cg::head_bias_rows(plan);
+                        result["n_neo"] = plan.n_neo();
+                        result["pass_rows"] = plan.pass_rows();
+                        result["n_sub"] = plan.n_sub();
+                        result["wslot"] = plan.wslot();
+                        nb::list cores;
+                        const auto grid = cg::call_device(call)->compute_with_storage_grid_size();
+                        for (const auto& core : cg::cluster_cores(plan, grid).cores) {
+                            cores.append(nb::make_tuple(core.x, core.y));
+                        }
+                        result["cores"] = cores;
+                    }
+                    if (plan.kind == cg::PlanKind::Ksplit) {
+                        result["g_k"] = plan.g_k;
+                        result["k_slice_tiles"] = plan.geo.k_t();
+                        result["in_pitch"] = plan.geo.in_pitch;
+                        result["n_blk"] = plan.n_blk();
+                        result["units_per_neo"] = plan.units_per_neo();
+                        result["wmc_shares"] = plan.wmc_shares();
+                        result["wmc_pipe"] = plan.wmc_pipe();
+                        result["wmc_bias_inject"] = plan.wmc_bias_inject();
+                    }
+                }
+            }
+            result["design"] = design;
+            result["routes"] = cg::routes_to_codegen(call);
+            return result;
+        },
+        nb::kw_only(),
+        nb::arg("input_tensor"),
+        nb::arg("weight_tensor"),
+        nb::arg("device"),
+        nb::arg("in_channels"),
+        nb::arg("out_channels"),
+        nb::arg("batch_size"),
+        nb::arg("input_height"),
+        nb::arg("input_width"),
+        nb::arg("kernel_size"),
+        nb::arg("stride") = nb::cast(std::array<uint32_t, 2>{1, 1}),
+        nb::arg("padding") = nb::cast(std::array<uint32_t, 2>{0, 0}),
+        nb::arg("dilation") = nb::cast(std::array<uint32_t, 2>{1, 1}),
+        nb::arg("groups") = 1,
+        nb::arg("dtype") = nb::none(),
+        nb::arg("bias_tensor") = nb::none(),
+        nb::arg("conv_config") = nb::none(),
+        nb::arg("compute_config") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("slice_config") = nb::none(),
+        R"doc(
+            Verification only, not part of the ttnn API: what ttnn.experimental.quasar.conv2d would do with this
+            call, without running it. Takes conv2d's arguments.
+
+            Returns:
+                dict with:
+                - routes (bool): True if the call goes to the codegen path, False if it goes to the native op.
+                - arch (bool): the call's device is a Quasar.
+                - execution_controls (bool): no slice_config, and no conv_config that pins the sharding, the core
+                  grid or the shard orientation.
+                - scope_refusal (str): why the codegen path does not take the call; empty if it does.
+                - demoted (bool): the call is kept on the native op because it would run slower (none today).
+                - design (str or None): the plan the codegen path would run: "Plan" (the base design), "PadPlan",
+                  "PlanesPlan", "NeoChannelsPlan" or "KsplitPlan"; None if the call is off Quasar, out of scope or
+                  has no plan.
+                - plan_refusal (str): why no plan fits; empty if one does. Only for a call on Quasar and in scope.
+                - the fields of that plan that decide its program, which depend on the design (for a "PadPlan" also
+                  its STAIR, head-first wave and COL choices).
+        )doc");
+}
+
+}  // namespace
 
 void bind_conv2d(nb::module_& mod) {
     const auto* doc = R"doc(
@@ -177,6 +413,8 @@ void bind_conv2d(nb::module_& mod) {
         nb::arg("slice_config") = nb::none(),
         nb::arg("return_output_dim") = false,
         nb::arg("return_weights_and_bias") = false);
+
+    bind_conv2d_route(mod);
 }
 
 }  // namespace ttnn::operations::experimental::quasar::detail

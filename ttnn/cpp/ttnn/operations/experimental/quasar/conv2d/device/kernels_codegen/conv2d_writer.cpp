@@ -1,0 +1,187 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// conv2d writer: stores the output tiles the NEOs pack.
+//
+// Writer hart w of W drains NEOs w, w+W, ... (C/W of them) from the STRIDED ring cb_out_tiles, one tile each in
+// strict rotation. NEO t packs, per unit tile-row i and per subblock s of N_sub channel tiles, its N_sub tiles in
+// order; tile d of that subblock is output tile (row(t, i), col_start + s*N_sub + d), output page
+// row * n_tiles + col. The rows are the reader's: NEO t's unit of round r is round*C + t, a padded slot recomputes
+// the round's first unit, and a tile-row past the last repeats the last one (identical bytes stored again).
+//
+// The output in DRAM: implicit sync, one tagged write per ring entry, the accessor resolving each page.
+// The output height-sharded in L1 (M group m's shard on the cluster of (m, 0)), cb_out_tiles BLOCKED and borrowed from
+// the output (explicit sync, Conv2dCodegenProgramFactory), a block = one unit (block k from NEO k mod C, the unit
+// round * C + k mod C), laid out as M group m's shard:
+//   CONV2D_OUT_DIRECT (g_n = 1): the ring is the cluster's own shard and the NEOs packed each unit in place; the writer
+//     returns the credits, one block (one unit) at a time, and moves no byte.
+//   CONV2D_OUT_SHADOW (g_n > 1): a block spans the unit's M_b tile-rows across the whole C_out, and each NEO packed its
+//     N_b columns at col_start. N group 0's cluster holds the shard: its NEOs packed in place, nothing to move. Another
+//     N group's NEOs packed at the same offsets of its own L1 (the output's lockstep allocation, unused there): each
+//     tile-row's N_b tiles are one NoC write to the same offset of the shard on (m, 0); a tile-row past the last is
+//     not stored. The ring holds every unit of the call, so no slot is reused: the writes stay in flight and are
+//     waited for once, at the end.
+//   CONV2D_OUT_BLOCKED alone (g_n > 1 where the shard is larger than one ring, kRingCap: Plan::out_shadow): a ring of
+//     its own BLOCKED by subblock, one NoC write a block (one NEO's subblock of N_sub tiles, block k from NEO k mod C):
+//     its tiles are consecutive pages of one tile-row, so contiguous in the shard that holds the row, and all of the
+//     cluster's rows lie in M group m's shard, whose NoC address is taken once. Every transfer with the user id 0.
+
+#include <cstdint>
+
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/noc.h"
+#include "api/kernel_thread_globals.h"
+#include "api/tensor/noc_traits.h"
+#include "api/tensor/tensor_accessor.h"
+#include "api/dataflow/endpoints.h"
+#include "experimental/kernel_args.h"
+
+void kernel_main() {
+    constexpr uint32_t C = get_arg(args::compute_threads);
+    constexpr uint32_t W = get_arg(args::writer_threads);
+    static_assert(C % W == 0, "a writer hart serves whole NEOs");
+    constexpr uint32_t group = C / W;
+    constexpr uint32_t M_b = get_arg(args::unit_tile_rows);
+    constexpr uint32_t m_tiles = get_arg(args::m_tiles);
+    constexpr uint32_t n_tiles = get_arg(args::n_tiles);
+    constexpr uint32_t N_b = get_arg(args::n_block_tiles);
+    constexpr uint32_t N_sub = get_arg(args::n_subblock_tiles);
+    static_assert(N_b % N_sub == 0, "a unit's channel tiles are whole subblocks");
+    constexpr uint32_t num_sub = N_b / N_sub;
+
+    const uint32_t num_rounds = get_arg(args::num_rounds);
+    const uint32_t round_start = get_arg(args::round_start);
+    const uint32_t col_start = get_arg(args::col_start);
+    const uint32_t w_id = get_my_thread_id();
+#ifdef CONV2D_ROT
+    // The cluster computes its rounds in a rotated order, round_rot first (the reader's).
+    const uint32_t round_rot = get_arg(args::round_rot);
+    auto rot = [&](uint32_t lr) __attribute__((always_inline)) -> uint32_t {
+        return lr + round_rot < num_rounds ? lr + round_rot : lr + round_rot - num_rounds;
+    };
+#endif
+
+    DataflowBuffer out(dfb::cb_out_tiles);
+    Noc noc;
+    const auto acc_out = TensorAccessor(tensor::output);
+
+#if defined(CONV2D_OUT_DIRECT)
+    static_assert(W == 1, "one writer hart takes the BLOCKED ring's blocks in order");
+    constexpr uint32_t unit_tiles = M_b * N_b;
+    for (uint32_t b = 0; b < num_rounds * C; ++b) {
+        out.wait_front(unit_tiles);
+        out.pop_front(unit_tiles);
+    }
+#elif defined(CONV2D_OUT_SHADOW)
+    static_assert(W == 1, "one writer hart takes the BLOCKED ring's blocks in order");
+    constexpr uint32_t unit_tiles = M_b * n_tiles;
+    constexpr NocOptVals user_txn = {.trid = 0};
+    const uint32_t shard_page0 = round_start * C * M_b * n_tiles;  // M group m's first page
+    const uint64_t shard_base = acc_out.get_noc_addr(shard_page0);
+    const uint32_t page_bytes = out.get_entry_size();
+    for (uint32_t b = 0; b < num_rounds * C; ++b) {
+        out.wait_front(unit_tiles);
+        if (col_start != 0) {
+            const uint32_t src = out.get_read_ptr();
+#ifdef CONV2D_ROT
+            const uint32_t unit = (round_start + rot(b / C)) * C + b % C;  // block b: NEO b mod C's (b / C)-th unit
+#else
+            const uint32_t unit = round_start * C + b;  // the unit whose place in the shard this block is
+#endif
+            for (uint32_t i = 0; i < M_b; ++i) {
+                const uint32_t row = unit * M_b + i;
+                if (row < m_tiles) {
+                    const uint32_t off = (i * n_tiles + col_start) * page_bytes;
+                    noc.async_write<NocOptions::TXN_ID>(
+                        UnicastEndpoint{},
+                        PrecomposedUnicastEndpoint{},
+                        N_b * page_bytes,
+                        {.addr = src + off},
+                        {.noc_addr = shard_base + (row * n_tiles + col_start - shard_page0) * page_bytes},
+                        user_txn);
+                }
+            }
+        }
+        out.pop_front(unit_tiles);
+    }
+    noc.async_write_barrier<NocOptions::TXN_ID>(user_txn);
+#elif defined(CONV2D_OUT_BLOCKED)
+    static_assert(W == 1, "one writer hart takes the BLOCKED ring's blocks in order");
+    constexpr NocOptVals user_txn = {.trid = 0};
+    const uint32_t shard_page0 = round_start * C * M_b * n_tiles;  // M group m's first page
+    const uint64_t shard_base = acc_out.get_noc_addr(shard_page0);
+    const uint32_t page_bytes = out.get_entry_size();
+    for (uint32_t lr = 0; lr < num_rounds; ++lr) {
+#ifdef CONV2D_ROT
+        const uint32_t round = round_start + rot(lr);
+#else
+        const uint32_t round = round_start + lr;
+#endif
+#ifdef CONV2D_SUB_MAJOR  // a fused unit packs both tile-rows of a subblock, then the next subblock
+        for (uint32_t s = 0; s < num_sub; ++s) {
+            for (uint32_t i = 0; i < M_b; ++i) {
+#else
+        for (uint32_t i = 0; i < M_b; ++i) {
+            for (uint32_t s = 0; s < num_sub; ++s) {
+#endif
+                const uint32_t col0 = col_start + s * N_sub;
+                for (uint32_t g = 0; g < C; ++g) {
+                    uint32_t unit = round * C + g;
+                    if (unit * M_b >= m_tiles) {
+                        unit = round * C;
+                    }
+                    const uint32_t row_raw = unit * M_b + i;
+                    const uint32_t row = row_raw < m_tiles ? row_raw : m_tiles - 1;
+                    out.wait_front(N_sub);
+                    noc.async_write<NocOptions::TXN_ID>(
+                        UnicastEndpoint{},
+                        PrecomposedUnicastEndpoint{},
+                        N_sub * page_bytes,
+                        {.addr = out.get_read_ptr()},
+                        {.noc_addr = shard_base + (row * n_tiles + col0 - shard_page0) * page_bytes},
+                        user_txn);
+                    noc.async_write_barrier<NocOptions::TXN_ID>(user_txn);
+                    out.pop_front(N_sub);
+                }
+            }
+        }
+    }
+#else
+    for (uint32_t lr = 0; lr < num_rounds; ++lr) {
+#ifdef CONV2D_ROT
+        const uint32_t round = round_start + rot(lr);
+#else
+        const uint32_t round = round_start + lr;
+#endif
+        // The first tile-row of each of this hart's NEOs' units in this round.
+        uint32_t first_row[group];
+        for (uint32_t g = 0; g < group; ++g) {
+            uint32_t unit = round * C + w_id + g * W;
+            if (unit * M_b >= m_tiles) {
+                unit = round * C;
+            }
+            first_row[g] = unit * M_b;
+        }
+#ifdef CONV2D_SUB_MAJOR
+        for (uint32_t s = 0; s < num_sub; ++s) {
+            for (uint32_t i = 0; i < M_b; ++i) {
+#else
+        for (uint32_t i = 0; i < M_b; ++i) {
+            for (uint32_t s = 0; s < num_sub; ++s) {
+#endif
+                const uint32_t col0 = col_start + s * N_sub;
+                for (uint32_t d = 0; d < N_sub; ++d) {
+                    for (uint32_t g = 0; g < group; ++g) {
+                        const uint32_t row_raw = first_row[g] + i;
+                        const uint32_t row = row_raw < m_tiles ? row_raw : m_tiles - 1;
+                        noc.async_write<NocOptions::TXN_ID>(out, acc_out, {}, {.page_id = row * n_tiles + col0 + d});
+                    }
+                }
+            }
+        }
+    }
+#endif
+    // Hand the hart back with id 0 in its tag register.
+    noc_async_write_set_trid(0, noc.get_noc_id());
+}
