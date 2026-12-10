@@ -517,6 +517,26 @@ const HostTensor& Tensor::host_tensor() const& {
 const MeshTensor& Tensor::mesh_tensor() const& {
     const auto* mesh_storage = std::get_if<DeviceStorage>(&tensor_attributes->get_storage());
     TT_FATAL(mesh_storage != nullptr, "Expected Tensor with DeviceStorage, got {}", this->storage_type());
+    // TEMPORARY TRIPWIRE: report a get_device_tensors() shard on a non-reference device being bound as a MeshTensor.
+    if (mesh_storage->is_allocated() && mesh_storage->get_coords().size() == 1) {
+        const auto& mesh_buffer = mesh_storage->get_mesh_buffer();
+        const auto& coord = mesh_storage->get_coords().front();
+        if (mesh_buffer.device()->is_local(coord)) {
+            const auto* shard_buffer = mesh_buffer.get_device_buffer(coord);
+            const auto* reference_buffer = mesh_buffer.get_reference_buffer();
+            if (shard_buffer != reference_buffer) {
+                log_warning(
+                    tt::LogTTNN,
+                    "SHARD_TRIPWIRE: mesh_tensor() of a non-reference get_device_tensors() shard at {} (shard address "
+                    "{}, reference address {}, {})\n{}",
+                    coord,
+                    shard_buffer->address(),
+                    reference_buffer->address(),
+                    shard_buffer->address() == reference_buffer->address() ? "addresses equal" : "ADDRESSES DIFFER",
+                    tt::assert::backtrace_to_string(24, 2));
+            }
+        }
+    }
     return mesh_storage->get_mesh_tensor();
 }
 
