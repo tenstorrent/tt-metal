@@ -17,14 +17,18 @@ CPU only, no ttnn, no device.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -428,3 +432,370 @@ def test_the_hy4_serve_script_and_the_callers_shell(tmp_path):
     assert pre.returncode == 2 and "HY4_MLP2_PRE=6 without HY4_MLP2_PRE_TABLE" in pre.stdout, pre.stdout
     table = run(EXTRA_ENV=f"HY4_MLP2_PRE=6 HY4_MLP2_PRE_TABLE={tmp_path}/t.pt")
     assert table.returncode == 0 and f"env HY4_MLP2_PRE_TABLE={tmp_path}/t.pt" in table.stdout, table.stdout
+
+
+# ---- fake serving server for host-only AgentX client / runner / draft-stats tests --------------------------------
+class FakeServeServer:
+    """Minimal stdlib HTTP server implementing /health, /v1/models, /stats and /admin/* for AgentX runner tests."""
+
+    def __init__(self, served_name: str, stats_before: dict, stats_after: dict | None = None):
+        self.served_name = served_name
+        self.stats_before = dict(stats_before)
+        self.stats_after = dict(stats_after if stats_after is not None else stats_before)
+        self.posts = []
+        self.stats_hits = 0
+        self.use_after = False
+        self._lock = threading.Lock()
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send(self, code: int, payload: dict):
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/health":
+                    self._send(200, {"status": "ok"})
+                    return
+                if self.path == "/v1/models":
+                    self._send(
+                        200,
+                        {"object": "list", "data": [{"id": owner.served_name, "object": "model"}]},
+                    )
+                    return
+                if self.path == "/stats":
+                    with owner._lock:
+                        owner.stats_hits += 1
+                        cur = dict(owner.stats_after if owner.use_after else owner.stats_before)
+                    self._send(200, cur)
+                    return
+                self._send(404, {"error": self.path})
+
+            def do_POST(self):
+                parsed = urllib.parse.urlsplit(self.path)
+                query = dict(urllib.parse.parse_qsl(parsed.query))
+                with owner._lock:
+                    owner.posts.append(self.path)
+                    if parsed.path == "/admin/clear_store":
+                        owner.stats_before["kv_conversations"] = 0
+                        owner.stats_after["kv_conversations"] = 0
+                    elif parsed.path == "/admin/block_max" and "value" in query:
+                        v = int(query["value"])
+                        owner.stats_before["block_max"] = v
+                        owner.stats_after["block_max"] = v
+                    elif parsed.path == "/admin/model" and "park_rows" in query:
+                        for st in (owner.stats_before, owner.stats_after):
+                            p = dict(st.get("park") or {})
+                            p["rows"] = int(query["park_rows"])
+                            st["park"] = p
+                    elif parsed.path == "/admin/advance":
+                        owner.use_after = True
+                self._send(200, {"ok": True})
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._httpd.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(10)
+
+
+ADVANCING_CLIENT = """#!/usr/bin/env bash
+# (stub aiperf: saves argv, advances fake server stats, writes console table)
+out=""; url=""; prev=""
+for a in "$@"; do
+    [ "$prev" = "--output-artifact-dir" ] && out=$a
+    [ "$prev" = "--url" ] && url=$a
+    prev=$a
+done
+mkdir -p "$out"
+printf '%s\\n' "$@" > "$out/argv.txt"
+[ -n "$url" ] && curl -sf -X POST "$url/admin/advance" > /dev/null || true
+cat > "$out/profile_export_console.txt" <<'EOF'
+Output Token Throughput Per User (tokens/sec/user) | 91.50
+E2E Output Token Throughput (tokens/sec/user)      | 64.20
+Time to First Token (ms)                           | 720.0
+Request Count                                      | 180
+EOF
+"""
+
+
+def _base_stats(
+    block_max: int, walk: dict | None, draft_rows: int = 0, drafts_accepted: int = 0, bda: dict | None = None
+):
+    s = {
+        "kv_conversations": 0,
+        "prefill_grid": 512,
+        "block_max": block_max,
+        "policy": GUARD + "; at most 8 prefill passes in a row",
+        "queue": "sjf",
+        "park": {"rows": 5, "short": 256, "max_s": 2.0},
+        "decode_passes": 100,
+        "draft_rows": draft_rows,
+        "drafts_accepted": drafts_accepted,
+        "blocks_by_rows": {"1": 100} if block_max == 1 else {"1": 20, str(block_max): 80},
+        "blocks_drafts_accepted": bda or {},
+    }
+    if walk is not None:
+        s["walk"] = dict(walk)
+    return s
+
+
+@pytest.mark.parametrize("model_name", ("tencent/Hy4-preview", "tencent/Hy4"))
+def test_agentx_client_discovers_model_from_server(tmp_path, model_name):
+    """agentx_client.sh queries /v1/models when MODEL is unset, sets TOKENIZER=MODEL, and honors overrides."""
+    client = tmp_path / "client.sh"
+    client.write_text(ADVANCING_CLIENT)
+    client.chmod(0o755)
+    runs = tmp_path / "runs"
+    clean = {k: v for k, v in os.environ.items() if k not in ("MODEL", "TOKENIZER", "CPUS", "CONCURRENCY", "DURATION")}
+    clean.update(AIPERF_PYTHON=str(client), RUNS=str(runs))
+
+    with FakeServeServer(model_name, _base_stats(1, None)) as srv:
+        # bearer:disable python_lang_os_command_injection
+        res = subprocess.run(
+            ["bash", str(AGENTX / "agentx_client.sh"), "auto_run", str(srv.port)],
+            env=clean,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        argv = (runs / "auto_run" / "agentx" / "argv.txt").read_text().splitlines()
+        val = lambda flag: argv[argv.index(flag) + 1]
+        assert val("--model") == model_name and val("--tokenizer") == model_name
+
+        # explicit MODEL and TOKENIZER override /v1/models
+        # bearer:disable python_lang_os_command_injection
+        res2 = subprocess.run(
+            ["bash", str(AGENTX / "agentx_client.sh"), "override_run", str(srv.port)],
+            env={**clean, "MODEL": "custom/model", "TOKENIZER": "custom/tok"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert res2.returncode == 0, res2.stdout + res2.stderr
+        argv2 = (runs / "override_run" / "agentx" / "argv.txt").read_text().splitlines()
+        val2 = lambda flag: argv2[argv2.index(flag) + 1]
+        assert val2("--model") == "custom/model" and val2("--tokenizer") == "custom/tok"
+
+
+def test_run_hy4_and_run_r30_handle_dfly2_plain_and_mtp(tmp_path):
+    """run_hy4.sh and run_r30.sh against fake DFly2, plain, and MTP servers: model discovery, block_max preservation,
+    and DFly2 / MTP / plain walk & draft statistics."""
+    client = tmp_path / "client.sh"
+    client.write_text(ADVANCING_CLIENT)
+    client.chmod(0o755)
+    runs = tmp_path / "runs"
+    clean = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in CALLERS + ("MODEL", "TOKENIZER", "BLOCK_MAX", "RUN_BLOCK_MAX", "SPIN", "CPUS", "CONCURRENCY", "DURATION")
+    }
+    clean.update(AIPERF_PYTHON=str(client), RUNS=str(runs))
+
+    # 1. Official tencent/Hy4 in DFly2 form (block_max=7, DflyWalkDriver counters)
+    dfly_start = _base_stats(
+        block_max=7,
+        walk={
+            "host": 10,
+            "device": 90,
+            "ahead": 90,
+            "mismatch": 0,
+            "fallback": 0,
+            "stale_rows": 0,
+            "stale_passes": 0,
+            "dropped": 0,
+            "faults": 0,
+            "draft_rows": 200,
+            "host_draft": 4,
+            "section": 80,
+        },
+        draft_rows=200,
+        drafts_accepted=120,
+        bda={"6:4": 20, "6:2": 10},
+    )
+    dfly_end = _base_stats(
+        block_max=7,
+        walk={
+            "host": 15,
+            "device": 290,
+            "ahead": 290,
+            "mismatch": 0,
+            "fallback": 0,
+            "stale_rows": 3,
+            "stale_passes": 1,
+            "dropped": 0,
+            "faults": 0,
+            "draft_rows": 800,
+            "host_draft": 6,
+            "section": 260,
+        },
+        draft_rows=800,
+        drafts_accepted=540,
+        bda={"6:4": 120, "6:2": 20},
+    )
+    dfly_end["decode_passes"] = 305
+    with FakeServeServer("tencent/Hy4", dfly_start, dfly_end) as srv:
+        # Exported BLOCK_MAX (serve_hy4.sh's launch variable) must NOT override the server's block_max=7
+        # bearer:disable python_lang_os_command_injection
+        r_hy4 = subprocess.run(
+            ["bash", str(AGENTX / "run_hy4.sh"), "hy4_dfly2", str(srv.port)],
+            env={**clean, "BLOCK_MAX": "4"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert r_hy4.returncode == 0, r_hy4.stdout + r_hy4.stderr
+        assert "POST" not in r_hy4.stdout, r_hy4.stdout
+        assert not any(p.startswith("/admin/block_max") for p in srv.posts), srv.posts
+        assert "form=dfly2 block_max=7 draft_rows=600 drafts_accepted=420 (70.0%)" in r_hy4.stdout, r_hy4.stdout
+        assert (
+            "host=5 host_draft=2 device=200 ahead=200 section=180 draft_rows=600 mismatch=0 fallback=0" in r_hy4.stdout
+        )
+        argv = (runs / "hy4_dfly2" / "agentx" / "argv.txt").read_text().splitlines()
+        assert argv[argv.index("--model") + 1] == "tencent/Hy4"
+        assert argv[argv.index("--tokenizer") + 1] == "tencent/Hy4"
+
+    # 2. Official tencent/Hy4 in plain form (block_max=1, no walk)
+    plain_start = _base_stats(block_max=1, walk=None)
+    plain_end = _base_stats(block_max=1, walk=None)
+    plain_end["decode_passes"] = 250
+    with FakeServeServer("tencent/Hy4", plain_start, plain_end) as srv:
+        # bearer:disable python_lang_os_command_injection
+        r_plain = subprocess.run(
+            ["bash", str(AGENTX / "run_hy4.sh"), "hy4_plain", str(srv.port)],
+            env=clean,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert r_plain.returncode == 0, r_plain.stdout + r_plain.stderr
+        assert "POST" not in r_plain.stdout, r_plain.stdout
+        assert "form=plain block_max=1 decode_passes=150 (no drafts)" in r_plain.stdout
+
+    # 3. Preview tencent/Hy4-preview in MTP form (block_max drifted to 2 -> run_r30.sh restores 4)
+    mtp_start = _base_stats(
+        block_max=2,
+        walk={
+            "host": 5,
+            "device": 45,
+            "ahead": 45,
+            "mismatch": 0,
+            "fallback": 0,
+            "stale_rows": 0,
+            "stale_passes": 0,
+            "dropped": 0,
+            "faults": 0,
+        },
+        draft_rows=50,
+        drafts_accepted=30,
+    )
+    mtp_end = _base_stats(
+        block_max=2,
+        walk={
+            "host": 8,
+            "device": 145,
+            "ahead": 145,
+            "mismatch": 0,
+            "fallback": 0,
+            "stale_rows": 0,
+            "stale_passes": 0,
+            "dropped": 0,
+            "faults": 0,
+        },
+        draft_rows=350,
+        drafts_accepted=240,
+    )
+    mtp_end["decode_passes"] = 203
+    with FakeServeServer("tencent/Hy4-preview", mtp_start, mtp_end) as srv:
+        # bearer:disable python_lang_os_command_injection
+        r_mtp = subprocess.run(
+            ["bash", str(AGENTX / "run_r30.sh"), "preview_mtp", str(srv.port)],
+            env=clean,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert r_mtp.returncode == 0, r_mtp.stdout + r_mtp.stderr
+        assert "/admin/block_max?value=4" in srv.posts, srv.posts
+        assert "drafts:" not in r_mtp.stdout
+        argv = (runs / "preview_mtp" / "agentx" / "argv.txt").read_text().splitlines()
+        assert argv[argv.index("--model") + 1] == "tencent/Hy4-preview"
+        assert argv[argv.index("--tokenizer") + 1] == "tencent/Hy4-preview"
+
+    # 4. Result-table CLI over the three completed run directories
+    # bearer:disable python_lang_os_command_injection
+    tbl = subprocess.run(
+        [
+            sys.executable,
+            str(AGENTX / "draft_stats.py"),
+            "--table",
+            str(runs / "preview_mtp"),
+            str(runs / "hy4_dfly2"),
+            str(runs / "hy4_plain"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert tbl.returncode == 0, tbl.stderr
+    assert "TTFT avg (ms)" in tbl.stdout
+    assert "`preview_mtp` | mtp | 4 | 91.50 | 64.20 | 720.0 | 180 | 210/300 (70.0%) | 3 / 100 / - / 0" in tbl.stdout
+    assert (
+        "`hy4_dfly2` | dfly2 | 7 | 91.50 | 64.20 | 720.0 | 180 | 420/600 (70.0%) | 5 (2 draft) / 200 / 180 / 0"
+        in tbl.stdout
+    )
+    assert "`hy4_plain` | plain | 1 | 91.50 | 64.20 | 720.0 | 180 | - | -" in tbl.stdout
+
+
+def test_draft_stats_fallback_from_histogram(tmp_path):
+    """When top-level draft_rows/drafts_accepted are absent, draft_stats derives them from walk / blocks_drafts_accepted;
+    console parsing matches exact first-cell metric names and records ttft_avg."""
+    spec = importlib.util.spec_from_file_location("draft_stats_mod", AGENTX / "draft_stats.py")
+    ds = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ds)
+    snap = {
+        "block_max": 7,
+        "engine_count": {"decode": 50},
+        "blocks_drafts_accepted": {"6:3": 10, "6:6": 5},
+        "walk": {
+            "host": 2,
+            "host_draft": 1,
+            "device": 48,
+            "section": 45,
+            "draft_rows": 90,
+            "mismatch": 0,
+            "fallback": 0,
+        },
+    }
+    assert ds.detect_form(snap) == "dfly2"
+    got = ds.delta_stats(None, snap)
+    assert got["draft_rows"] == 90 and got["drafts_accepted"] == 60 and got["accept_rate"] == pytest.approx(2 / 3)
+    assert "section=45" in ds.format_line(got) and "host_draft=1" in ds.format_line(got)
+
+    console = tmp_path / "profile_export_console.txt"
+    console.write_text(
+        "│ Full-Response Output Token Throughput Per User │ 69.35 │ 1.41 │\n"
+        "│ Output Token Throughput Per User │ 69.88 │ 1.41 │\n"
+        "│ E2E Output Token Throughput (tokens/sec/user) │ 47.88 │ 0.13 │\n"
+        "│ Time to First Token (ms) │ 2,809.15 │ 335.31 │ 906.12 │\n"
+        "│ Request Count (requests) │ 800.00 │ N/A │\n"
+    )
+    parsed = ds.parse_console_metrics(console)
+    assert parsed == {"per_user": "69.88", "e2e": "47.88", "ttft_avg": "2,809.15", "requests": "800.00"}
