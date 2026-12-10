@@ -121,6 +121,8 @@ ALWI void exp_scaled_tile_init() {
  * The approximate path ignores this argument and takes its scale from the init's template argument, as
  * exp_tile's does.
  *
+ * Not available on Quasar: its exp LLK does not support scaling yet.
+ *
  * Return value: None
  *
  * | Template Parameter      | Description                                                    | Type     | Valid Range      | Default |
@@ -132,7 +134,7 @@ ALWI void exp_scaled_tile_init() {
  * | Argument    | Description                                                                | Type     | Valid Range                                           | Required |
  * |-------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
  * | idst        | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
- * | scale       | Scale factor the input is multiplied by (e.g. 0x3F800000 for 1.0f)        | uint32_t | Valid FP32 bit pattern                                | True     |
+ * | scale       | Scale factor the input is multiplied by (e.g. 0x3F800000 for 1.0f)        | uint32_t | Valid FP32 bit pattern (ignored when approx is true)  | True     |
  * | vector_mode | Specifies the vector mode for computation (default: VectorMode::RC)        | VectorMode | Subject to specific hardware/kernel limits            | False    |
  */
 // clang-format on
