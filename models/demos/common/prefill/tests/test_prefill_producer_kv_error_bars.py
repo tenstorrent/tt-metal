@@ -1,0 +1,175 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The producer's opt-in per-layer KV error bars (PREFILL_KV_ERROR_BARS): NRMSE and gain per cache half beside PCC."""
+
+import json
+import math
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from models.demos.common.prefill.runners import prefill_producer
+from models.demos.common.prefill.runners.kv_error_bars import KvErrorBars, bars_from_verdicts, half_errors
+from models.demos.deepseek_v3_d_p.utils.test_utils import interleave_pe
+
+ROWS, KV_LORA, ROPE, LAYERS = 64, 8, 4, 3
+
+
+def test_half_errors_of_a_uniform_scale_by_hand():
+    golden = torch.arange(1.0, 13.0, dtype=torch.float64).reshape(3, 4)
+    errors = half_errors(golden, 0.98 * golden)
+    # ‖0.98y − y‖ / ‖y‖ = 0.02 and Σxy / Σyy = 0.98, whatever y is.
+    assert errors.nrmse == pytest.approx(0.02, abs=1e-12)
+    assert errors.gain == pytest.approx(0.98, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"nope": {"nrmse_max": 0.1, "gain": [0.9, 1.1]}},
+        {h: {"nrmse_max": 0.1, "gain": [1.1, 0.9]} for h in ("nope", "pe")},
+    ],
+    ids=["missing-half", "inverted-gain-band"],
+)
+def test_a_malformed_bar_file_is_rejected(tmp_path, entry, expect_error):
+    path = tmp_path / "bars.json"
+    path.write_text(json.dumps({"layers": {"0": entry}}))
+    with expect_error(ValueError, "layer 0"):
+        KvErrorBars(path)
+
+
+def test_an_all_zero_golden_half_has_no_gain_and_must_stay_zero(tmp_path):
+    # A NoPE layer's pe half: zero in the golden, so only an exactly zero device half meets NRMSE <= 0.
+    path = tmp_path / "bars.json"
+    nope = {"nrmse_max": 0.1, "gain": [0.9, 1.1]}
+    path.write_text(json.dumps({"layers": {"0": {"nope": nope, "pe": {"nrmse_max": 0, "gain": None}}}}))
+    golden = torch.cat([torch.ones(4, 3), torch.zeros(4, 2)], dim=-1)
+    bars = KvErrorBars(path)
+    errors = bars.check(0, ((golden[:, :3], golden[:, :3]), (golden[:, 3:], golden[:, 3:])))
+    assert (errors["pe"].nrmse, errors["pe"].gain, bars.failures) == (0.0, None, [])
+    bars.check(0, ((golden[:, :3], golden[:, :3]), (golden[:, 3:], golden[:, 3:] + 1e-3)))
+    assert bars.failures == ["layer 0 pe NRMSE inf > 0.0"]
+    assert bars.verdict()["measured"]["0"]["pe"] == {"nrmse": math.inf, "gain": None}
+
+
+def test_bars_from_two_runs_take_the_worst_nrmse_and_the_gain_range_by_hand(expect_error):
+    def rank(layer, nope, pe):
+        measured = {str(layer): {"nope": dict(zip(("nrmse", "gain"), nope)), "pe": dict(zip(("nrmse", "gain"), pe))}}
+        return {"kv_error_bars": {"measured": measured}}
+
+    runs = [
+        [rank(0, (0.02, 0.99), (0.01, 1.0)), rank(1, (0.1, 1.0), (0.01, 1.0))],
+        [rank(0, (0.04, 1.01), (0.01, 1.0)), rank(1, (0.1, 1.0), (0.01, 1.0))],
+    ]
+    layers = bars_from_verdicts(runs, nrmse_factor=1.5, gain_margin=0.01)
+    assert layers["0"]["nope"] == {"nrmse_max": 0.06, "gain": [0.98, 1.02]}
+    assert layers["1"]["pe"] == {"nrmse_max": 0.015, "gain": [0.99, 1.01]}
+    with expect_error(ValueError, "different layers"):
+        bars_from_verdicts([runs[0], runs[1][:1]], nrmse_factor=1.5, gain_margin=0.01)
+
+
+class _Table:
+    def num_configs(self):
+        return 1
+
+    def config_name(self, index):
+        return "0"
+
+    def lookup(self, layer, position, slot, config_id=0):
+        return SimpleNamespace(device_group_index=0)
+
+    def get_device_group(self, index):
+        return SimpleNamespace(fabric_node_ids=[SimpleNamespace(mesh_id=0, chip_id=0)])
+
+
+@pytest.fixture
+def mla_slot(tmp_path, monkeypatch):
+    """A three-layer MLA slot whose layer 2 KV is 2% too small: PCC cannot see it."""
+    trace = tmp_path / "trace"
+    (trace / "kv_cache").mkdir(parents=True)
+    (trace / "metadata.json").write_text(json.dumps({"n_prompt_tokens": ROWS}))
+    generator = torch.Generator().manual_seed(5)
+    device = {}
+    for layer in range(LAYERS):
+        golden = torch.randn(ROWS, KV_LORA + ROPE, generator=generator)
+        save_file({f"kv_post_transform_layer_{layer}": golden}, trace / "kv_cache" / f"layer_{layer}.safetensors")
+        stored = torch.cat([golden[:, :KV_LORA], interleave_pe(golden[:, KV_LORA:])], dim=-1)
+        device[layer] = stored * (0.98 if layer == 2 else 1.0)
+
+    def read_slice(table, device_map, config_id, layer, slot_id, read_len, head_dim, decode, *, start=0):
+        return device[layer][start:read_len], torch.ones(read_len - start, dtype=torch.bool)
+
+    adapter = SimpleNamespace(
+        name="deepseek_v3_d_p",
+        model_config=SimpleNamespace(KV_LORA_RANK=KV_LORA, QK_ROPE_HEAD_DIM=ROPE),
+        kv_pe_interleave=True,
+    )
+    monkeypatch.setattr(prefill_producer, "ADAPTER", adapter)
+    monkeypatch.setattr(prefill_producer, "NUM_LAYERS", LAYERS)
+    monkeypatch.setattr(prefill_producer, "MTP_LEVELS", 0)
+    monkeypatch.setattr(prefill_producer, "_read_device_map", lambda *args, **kwargs: {(0, 0): 0})
+    monkeypatch.setattr(prefill_producer, "_read_kv_slice_masked", read_slice)
+    monkeypatch.setenv("PREFILL_PCC_SUMMARY_DIR", str(tmp_path / "verdicts"))
+    for knob in ("PREFILL_PCC_GOLDEN_LEN", "PREFILL_KV_ERROR_BARS", "PREFILL_DUMP_KV_DIR"):
+        monkeypatch.delenv(knob, raising=False)
+
+    def verify():
+        stats = SimpleNamespace(resident={0: SimpleNamespace(real_len=ROWS)})
+        ok = prefill_producer._verify_resident_slots(_Table(), stats, 0.99, {0: trace})
+        return ok, json.loads((tmp_path / "verdicts" / "rank0.json").read_text())
+
+    def bars(layers, nrmse_max=0.01, gain=(0.995, 1.005)):
+        path = tmp_path / "bars.json"
+        bar = {"nrmse_max": nrmse_max, "gain": list(gain)}
+        path.write_text(json.dumps({"layers": {str(layer): {"nope": bar, "pe": bar} for layer in layers}}))
+        monkeypatch.setenv("PREFILL_KV_ERROR_BARS", str(path))
+        return str(path)
+
+    return verify, bars
+
+
+def test_without_bars_the_verdict_is_pcc_only_and_blind_to_the_scale(mla_slot):
+    verify, _ = mla_slot
+    ok, verdict = verify()
+    assert ok and verdict["ok"] is True
+    assert verdict["per_cache"]["kvpe"] == pytest.approx(1.0, abs=1e-6)
+    assert set(verdict) == {"rank", "ok", "min_pcc", "per_cache", "slots_checked", "threshold"}
+
+
+def test_bars_fail_the_scaled_layer_and_name_it(mla_slot):
+    verify, bars = mla_slot
+    path = bars(range(LAYERS))
+    ok, verdict = verify()
+    assert not ok and verdict["ok"] is False
+    assert verdict["per_cache"]["kvpe"] == pytest.approx(1.0, abs=1e-6)
+    assert verdict["kv_error_bars"]["file"] == path
+    assert verdict["kv_error_bars"]["layers"] == [0, 1, 2]
+    assert verdict["kv_error_bars"]["failures"] == [
+        "layer 2 nope NRMSE 0.02000 > 0.01",
+        "layer 2 nope gain 0.98000 outside [0.995, 1.005]",
+        "layer 2 pe NRMSE 0.02000 > 0.01",
+        "layer 2 pe gain 0.98000 outside [0.995, 1.005]",
+    ]
+
+
+def test_bars_met_pass_and_a_layer_without_a_bar_fails(mla_slot):
+    verify, bars = mla_slot
+    bars(range(LAYERS), nrmse_max=0.03, gain=(0.97, 1.03))
+    ok, verdict = verify()
+    assert ok and verdict["kv_error_bars"]["failures"] == []
+
+    path = bars([0, 2], nrmse_max=0.03, gain=(0.97, 1.03))
+    ok, verdict = verify()
+    assert not ok and verdict["kv_error_bars"]["failures"] == [f"layer 1: no bar in {path}"]
+
+
+def test_a_model_off_the_mla_path_rejects_bars(mla_slot, monkeypatch, expect_error):
+    _, bars = mla_slot
+    monkeypatch.setattr(prefill_producer, "ADAPTER", SimpleNamespace(name="llama_3p1_8b"))
+    with expect_error(ValueError, "only on the MLA KVPE cache, not llama_3p1_8b"):
+        prefill_producer._read_slot_kv_and_check_pcc(
+            _Table(), {}, 0, ROWS, None, error_bars=KvErrorBars(bars(range(LAYERS)))
+        )

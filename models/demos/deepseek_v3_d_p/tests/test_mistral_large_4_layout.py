@@ -41,7 +41,6 @@ WINDOW_1M = 1_064_960  # the manifest's window
 # A Blackhole chip's DRAM as the runner's mesh (256 MiB trace region) reports it (I4, capacity-moe-forward-*.json).
 BLACKHOLE_DRAM = DramBanks(8, 4_238_786_944)
 ML4 = mistral_large_4_hf_config()
-CONSUMERS = [39, 43, 47, 51, 55, 59, 63, 67, 71]
 
 
 def _manifest_env() -> dict:
@@ -161,7 +160,9 @@ def test_binding_refuses_any_stage_but_the_two_of_one_galaxy(first, count, expec
 def test_every_layer_has_a_measured_weight_kind():
     kinds = [layer_kind(ML4, l) for l in range(NUM_LAYERS)]
     assert kinds[0] == "dense"
-    assert [l for l, k in enumerate(kinds) if k == "moe_kv_consumer"] == CONSUMERS
+    assert [l for l, k in enumerate(kinds) if k == "moe_kv_consumer"] == [
+        l for l in range(NUM_LAYERS) if not kv_sharing.owns_kv(ML4, l)
+    ]
     assert [l for l, k in enumerate(kinds) if k == "moe_nope"] == list(range(3, 36, 4))
     assert len([k for k in kinds if k == "moe_shared_indexer"]) == 28
     assert len([k for k in kinds if k == "moe"]) == 25
