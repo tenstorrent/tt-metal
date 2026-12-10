@@ -166,6 +166,27 @@ bfloat8_b keep 1, so their CBs are unchanged). No CB added; two existing buffers
   output byte is written once. Read REQUESTS drop: `(1,1,768,64)->(1,1,1536,32)` HS on 3 cores goes from one 32 B
   read per output face-row to one read per (page, face-row range) per block.
 
+## Refinement 13 — bfloat4_b tiles; read lanes on block-float face-row copies
+
+No CB added, no CB resized by a new formula: bfloat4_b runs the bfloat8_b buffers (`_slot_bytes(..., bfp8=True)`) with
+`F = 8` (16 four-bit elements per face-row; tile 576 B = 64 B of exponents + 512 B of mantissas).
+
+- `cb_src_stage_m{0,1}`: `2T·S·(8 + A)` B of mantissa face-rows + the same `2T·S·(16 + A)` B exponent-row region as
+  bfloat8_b. Element-run copy entries address nibbles (`{src nibble addr, (image nibble offset << 8) | nibbles}`), so
+  the plan entries are unchanged in size.
+- `cb_image_m{0,1}`: `2T·F` B (as before, `T = 16·block_atoms`): each face-column half of an atom takes a whole face
+  (16 rows) of image room even when the face band holds fewer valid rows, so every image region a write sources keeps
+  its destination's 16-byte NoC phase (8-byte face-rows would otherwise start regions at 8 mod 16). The formula
+  already reserved it; the kernel now uses it for bfloat4_b (`img_rows`).
+- Read lanes on block-float face-row copies (bfloat8_b and bfloat4_b, sharded inputs; element-run copies keep 1
+  lane): `cb_src_stage_m{0,1}` mantissa region `+ 2T·S·G` (the exponent region's offset `kExpStageOff` moves behind
+  it), `cb_move_plan_m{0,1}` `+ 4·2T·S` run table, placed AFTER the exponent copies (it previously aliased their
+  address, which only held while the two never coexisted). Shares with / why not: both live gather → permute with the
+  exponent copies, so they cannot share.
+- Data movement: as bfloat8_b — input mantissas and exponent rows cross once (plus at most `G` read-through bytes per
+  lane run), output mantissas once, output exponent rows once per (atom, face). Native: 3-6 programs (typecast,
+  reshape, fill pad, typecast), each crossing the tensor.
+
 ## Refinement 7 — pad_value fill, page copies, free-L1 budget
 
 - `cb_move_plan_m{0,1}` (tile image path, only with `pad_value` on an output with tile padding):

@@ -73,7 +73,15 @@ void kernel_main() {
     // exponent row belongs to exactly one (atom, half): no two movers write the same bytes.
     // Element-run moves (Refinement 6c): the permute re-quantizes each output face-row under a new shared exponent
     // (gen_reshape::requant_bfp8_block) and writes it into the same exponent section.
-    constexpr bool kBfp8 = get_compile_time_arg_val(24) != 0;
+    // Refinement 13, bfloat4_b (kBfpBits == 4, kElem = 1): the same tile structure with 4-bit elements (sign | 3-bit
+    // mantissa, element 2i in the low nibble of byte i), so a face-row is 8 bytes. Face-row moves are the bfloat8_b
+    // ones. Element-run copy entries address nibbles ({src nibble addr, (image nibble offset << 8) | nibbles}) and the
+    // permute re-quantizes with native's bfloat4_b packer rule (gen_reshape::requant_bfp4_block). Each face-column half
+    // of an atom (a face band) takes a whole face (16 rows) of image room, so every image region an output write
+    // sources keeps the 16-byte NoC phase of its destination even when the band holds an odd number of valid rows.
+    constexpr uint32_t kBfpBits = get_compile_time_arg_val(24);
+    constexpr bool kBfp = kBfpBits != 0;
+    constexpr bool kBfp4 = kBfpBits == 4;
     constexpr uint32_t kExpStageOff = get_compile_time_arg_val(25);
     constexpr uint32_t kExpImageOff = get_compile_time_arg_val(26);
     // Refinement 6b (TILE_READ_LANES): the image path's gather keeps up to kReadLanes read runs open at once, so
@@ -85,7 +93,8 @@ void kernel_main() {
     // stride-2 face-rows: 2x bytes, half the requests). kReadLanes == 1: the single open run (pre-6b behaviour).
     constexpr uint32_t kReadLanes = get_compile_time_arg_val(27);
     constexpr uint32_t kReadGapBytes = get_compile_time_arg_val(28);
-    static_assert(kReadLanes >= 1 && (kReadLanes == 1 || !kBfp8), "read lanes: not with bfloat8_b");
+    static_assert(
+        kReadLanes >= 1 && (kReadLanes == 1 || !kBfp || kFaceRowAligned), "read lanes: block-float face-rows");
     // Refinement 7, ttnn.reshape(..., pad_value=v): the output tiles' padding (rows past each image's last row, columns
     // past the last valid column) holds kPadBits (one element's bits, replicated to 32 bits for 2-byte elements)
     // instead of being left unspecified. Partial face-rows are completed in the image after the permute; whole padding
@@ -93,16 +102,18 @@ void kernel_main() {
     constexpr bool kPadFill = get_compile_time_arg_val(29) != 0;
     constexpr uint32_t kPadBits = get_compile_time_arg_val(30);
     constexpr uint32_t kPadFaceOff = get_compile_time_arg_val(31);
-    static_assert(!kPadFill || (!kBfp8 && !kStoreDirect), "pad fill: image path, not bfloat8_b");
+    static_assert(!kPadFill || (!kBfp && !kStoreDirect), "pad fill: image path, not bfloat8_b");
     constexpr auto in_args = TensorAccessorArgs<32>();
     constexpr auto out_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
 
-    constexpr uint32_t kFaceRowBytes = kFace * kElem;
+    constexpr uint32_t kFaceRowBytes = kBfp4 ? kFace / 2 : kFace * kElem;
+    // Image rows a face-column half of n output rows occupies (n, or a whole face for bfloat4_b).
+    auto img_rows = [](uint32_t n) __attribute__((always_inline)) -> uint32_t { return (kBfp4 && n != 0) ? kFace : n; };
     constexpr uint32_t kFaceBytes = kFace * kFaceRowBytes;
-    constexpr uint32_t kExpBytes = kBfp8 ? 4 * kFace : 0;
+    constexpr uint32_t kExpBytes = kBfp ? 4 * kFace : 0;
     constexpr uint32_t kTileBytes = kExpBytes + 4 * kFaceBytes;
     static_assert(
-        !kBfp8 || (kElem == 1 && !kStoreDirect && kAtomRows == kFace),
+        !kBfp || (kElem == 1 && !kStoreDirect && kAtomRows == kFace),
         "bfloat8_b: moves through the image, one face band of an output tile per atom");
     constexpr uint32_t kAtomsPerImage = (kHOut + kAtomRows - 1) / kAtomRows;
     constexpr uint32_t kAtomsPerCol = kBOut * kAtomsPerImage;
@@ -248,7 +259,7 @@ void kernel_main() {
 
     // Store-list entries per output tile: <= 4 merged write runs, + 2 exponent rows (bfloat8_b), + 4 padding runs (pad
     // fill).
-    constexpr uint32_t kSlEntries = 4 + (kBfp8 ? 2 : 0) + (kPadFill ? 4 : 0);
+    constexpr uint32_t kSlEntries = 4 + (kBfp ? 2 : 0) + (kPadFill ? 4 : 0);
     // Pad fill: the last tile column's partial face-column half and its valid element count (kPartialN < kFace: the
     // face-rows of that half end in padding elements); the valid rows of an image's last tile row.
     constexpr uint32_t kLastColLeft = kWOut - kTile * (kWtOut - 1);
@@ -279,9 +290,9 @@ void kernel_main() {
     // bfloat8_b: exponent copies {src, dst} (absolute L1 addresses) after the store list (<= 6 writes per tile).
     uint32_t* const ecopies = sl_base + 4 * kSlEntries * kBlockAtoms;
     // Read lanes: the block's run table {staging addr} (one entry per run, <= kMaxCopies) after the store list
-    // (<= 4 entries per tile).
+    // (<= 4 entries per tile) and, block-float face-row copies (Refinement 13), after the exponent copies.
     volatile tt_l1_ptr uint32_t* const run_tab =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sl_base + 4 * kSlEntries * kBlockAtoms);
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ecopies + (kBfp ? 2 * kMaxCopies : 0));
 
     uint32_t stage_slot = 0;
     uint32_t image_slot = 0;
@@ -330,7 +341,7 @@ void kernel_main() {
                     noc_async_read(addr, stage, bytes, noc);
                     run_tab[lane_id[l]] = stage;
                     lane_cursor = stage + bytes;
-                    ASSERT(lane_cursor <= stage_base + kStageSlotBytes);
+                    ASSERT(lane_cursor <= stage_base + (kBfp ? kExpStageOff : kStageSlotBytes));
                 }
             };
             // Run-relative source (run id << 16 | offset) of the input face-row at (page, fr_off).
@@ -375,7 +386,7 @@ void kernel_main() {
                 run_page = page;
                 run_src_off = fr_off;
                 run_src_end = fr_off + kFaceRowBytes;
-                ASSERT(run_stage + kFaceRowBytes <= stage_base + (kBfp8 ? kExpStageOff : kStageSlotBytes));
+                ASSERT(run_stage + kFaceRowBytes <= stage_base + (kBfp ? kExpStageOff : kStageSlotBytes));
                 return run_stage;
             };
 
@@ -388,7 +399,7 @@ void kernel_main() {
             uint32_t erun_stage = stage_base + kExpStageOff;
             uint64_t erun_noc_addr = 0;
             auto close_erun = [&]() {
-                if (kBfp8 && erun_page != kNoRun) {
+                if (kBfp && erun_page != kNoRun) {
                     noc_async_read(erun_noc_addr, erun_stage, erun_src_end - erun_src_off, noc);
                 }
             };
@@ -444,7 +455,7 @@ void kernel_main() {
                         t[1] = image_off;
                         t[2] = lo | (hi << 8) | (halves << 16);
                         ++num_tiles;
-                        image_off += halves * rows * kFaceRowBytes;
+                        image_off += halves * img_rows(rows) * kFaceRowBytes;
                         h += rows;
                         rows_left -= rows;
                         if (h == kHOut) {
@@ -471,8 +482,8 @@ void kernel_main() {
                         const uint32_t hi = (t[2] >> 8) & 0xFF;
                         const uint32_t n0 = lo < kFace ? min_u32(hi, kFace) - lo : 0;
                         const uint32_t n1 = hi > kFace ? hi - max_u32(lo, kFace) : 0;
-                        const uint32_t top_dst = t[1] + half * n0 * kFaceRowBytes;
-                        const uint32_t bot_dst = t[1] + (halves * n0 + half * n1) * kFaceRowBytes;
+                        const uint32_t top_dst = t[1] + half * img_rows(n0) * kFaceRowBytes;
+                        const uint32_t bot_dst = t[1] + (halves * img_rows(n0) + half * img_rows(n1)) * kFaceRowBytes;
                         const uint32_t bot_lo = max_u32(lo, kFace);
 
                         for (uint32_t rho = lo; rho < hi; ++rho) {
@@ -495,15 +506,22 @@ void kernel_main() {
                                 const uint32_t src =
                                     (kReadLanes > 1 ? lane_face_row(page, fr_off) : stage_face_row(page, fr_off)) +
                                     c_in_fr * kElem;
-                                if constexpr (kBfp8) {
+                                if constexpr (kBfp) {
                                     const uint32_t out_face = 2 * (rho / kFace) + half;
                                     ec[0] = stage_exp_row(page, in_face * kFace) + ph % kFace;
                                     ec[1] = image_base + kExpImageOff + ti * kExpBytes + out_face * kFace + rho % kFace;
                                     ec += 2;
                                 }
                                 ASSERT(num_copies < kMaxCopies);
-                                copies[2 * num_copies] = src;
-                                copies[2 * num_copies + 1] = ((dst + k * kElem) << 8) | (len * kElem);
+                                if constexpr (kBfp4 && !kFaceRowAligned) {  // nibble addresses (src: c_in_fr * kElem =
+                                                                            // c)
+                                    copies[2 * num_copies] = 2 * (src - c_in_fr) + c_in_fr;
+                                    copies[2 * num_copies + 1] = ((2 * dst + k) << 8) | len;
+                                } else {
+                                    copies[2 * num_copies] = src;
+                                    copies[2 * num_copies + 1] =
+                                        ((dst + k * kElem) << 8) | (len * kFaceRowBytes / kFace);
+                                }
                                 ++num_copies;
                                 if (kFaceRowAligned) {
                                     break;
@@ -581,7 +599,7 @@ void kernel_main() {
                             continue;
                         }
                         if (face_half < half_lo || face_half >= half_hi) {  // the partner mover's half
-                            img += rows * kFaceRowBytes;
+                            img += img_rows(rows) * kFaceRowBytes;
                             continue;
                         }
                         const uint32_t off = kExpBytes + face * kFaceBytes + (face < 2 ? lo : bot_row) * kFaceRowBytes;
@@ -603,7 +621,7 @@ void kernel_main() {
                             run_len = len;
                             run_img = img;
                         }
-                        img += len;
+                        img += img_rows(rows) * kFaceRowBytes;
                     }
                     if (run_len > 0) {
                         const uint64_t dst = out.get_noc_addr(page, run_off, noc);
@@ -642,7 +660,7 @@ void kernel_main() {
                             sl += 4;
                         }
                     }
-                    if constexpr (kBfp8) {
+                    if constexpr (kBfp) {
                         // The exponent row of every face this mover filled (its rows past the tile's last valid row
                         // are tile padding, owned by this atom too).
                         for (uint32_t face = 0; face < 4; ++face) {
@@ -670,7 +688,10 @@ void kernel_main() {
 
         {
             DeviceZoneScopedN("g6.permute");
-            if constexpr (kBfp8 && !kFaceRowAligned) {
+            if constexpr (kBfp4 && !kFaceRowAligned) {
+                // Refinement 13: bfloat4_b element-run pieces, re-quantized (truncating, as native's packer does).
+                gen_reshape::requant_bfp4_block(copies, ecopies, num_copies, image_base, noc);
+            } else if constexpr (kBfp && !kFaceRowAligned) {
                 // Refinement 6c: element-run pieces re-quantize under each output face-row's new shared exponent.
                 gen_reshape::requant_bfp8_block<kFaceRowBytes>(copies, ecopies, num_copies, image_base, noc);
             } else {
@@ -714,7 +735,7 @@ void kernel_main() {
                     gen_reshape::fence_image(last);
                 }
             }
-            if constexpr (kBfp8 && kFaceRowAligned) {
+            if constexpr (kBfp && kFaceRowAligned) {
                 uint32_t last = image_base;
                 for (const uint32_t* e = ecopies; e != ec; e += 2) {
                     *reinterpret_cast<volatile tt_l1_ptr uint8_t*>(e[1]) =

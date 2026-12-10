@@ -915,3 +915,74 @@ No raw LLK was graduated. Both graduated paths use the dataflow_api NoC calls an
   the op's first call is a miss.
 - Tests added: tests/ttnn/unit_tests/operations/gen_reshape/test_gen_reshape_native_l1_floor.py, 6 cases: the four
   floor forms, the fragmented-L1 measure and the L1 output. All 6 fail before the change and pass after.
+
+## Refinement 13 — gen_reshape: bfloat4_b
+- Date: 2026-12-10
+- What was done:
+  - `bfloat4_b` added to `SUPPORTED["dtype"]` (TILE only: `{bfloat4_b, ROW_MAJOR}` in EXCLUSIONS, as for bfloat8_b).
+  - Stock, by black-box calls (public API, DRAM and L1, ranks 1-5):
+    - views where it returns views (last dim kept, no tile padding moved) — gen_reshape returns the same view;
+    - every other reshape is `typecast -> reshape -> [fill pad ->] typecast` (3-6 programs); a probe pinned
+      `typecast(reshape(typecast(x, bf16)), bf4)` as bit-equal to stock;
+    - its bf16 -> bfloat4_b packer **truncates** (bfloat8_b's rounds half-up): shared exponent = the largest exponent
+      of the row's nonzero values, each 3-bit mantissa truncated toward 0 under it, a mantissa that becomes 0 stored
+      with the sign cleared. So whole-face-row reshapes are lossless and partial-face-row ones re-quantize.
+  - gen_reshape answers bfloat4_b in one generic_op:
+    - by face-row copy (moving whole 8-byte face-rows plus each one's exponent byte; lossless, same as stock) when
+      W_in and W_out are multiples of 16: e.g. the docstring's (1,2,50,64)->(1,1,100,64), (1,1,64,128)->(1,1,128,64),
+      rank-1 <-> tiles, sharded copies;
+    - by re-tiling with re-quantization (bit-equal to stock's truncating packer) when either W is not a multiple of
+      16: e.g. (1,185)->(1,1,185,1), (1,3,1000)->(1,1000,3), (1,1,48,24)->(1,1,24,48).
+  - Reused: the whole bfloat8_b tile-mover path — plan / CB sizing (`_slot_bytes`, `_bfp8_regions`), exponent-row
+    staging and store entries, the face-row permute, the element-run walk. The kernel's CT arg 24 became
+    `kBfpBits` (0 / 8 / 4).
+  - Added:
+    - `kFaceRowBytes = 8` for bfloat4_b;
+    - nibble-addressed element-run copy entries;
+    - `gen_reshape::requant_bfp4_block`, a 64-bit SWAR truncating re-quantizer with one face-row per uint64;
+    - `img_rows`: each face-column half of an atom takes a whole face of image room, so 8-byte face-rows never put
+      a write source off its destination's 16-byte NoC phase.
+  - Read lanes for block-float face-row copies. The width-sharded bf4 W halving (1,1,16,5120)->(1,1,32,2560) measured
+    1.28x stock with 1 lane, so `_read_lanes` now gives block-float face-row copies the placement's lanes; element-run
+    copies keep 1. This exposed an aliasing bug: the lane run table sat at the same plan-CB address as the block-float
+    exponent copies. It now sits after them.
+  - Docstring: `gen_reshape.__doc__` now ends with a "Supported dtypes and layouts" list-table and a Memory Support list
+    derived from SUPPORTED / EXCLUSIONS, in ttnn.reshape's format. ttnn's docstring-driven tests parametrize from the
+    swapped-in op's docstring, and without the table they collected as `docstring-unreadable`.
+- Accuracy achieved: bit-exact vs stock on the decoded values (int32 compare of to_torch floats, 0 differing) on 31
+  shapes x {DRAM, L1} x {mixed exponents, sparse}, 4 sharded forms (WS / HS / BS / HS view) and a DRAM -> L1
+  memory_config copy. Sabotaging the truncation into half-up rounding fails 32 of the cases, so the test detects the
+  rule.
+- Golden test progress: no golden test files in this checkout (`eval/golden_tests/gen_reshape/` holds only
+  `__pycache__`). The unit regression net passes: `tests/ttnn/unit_tests/operations/gen_reshape/`, 975 passed, 1 skipped.
+  `test_reshape_docstring_supported_inputs` with the op swapped in (G6 shim, strict): 24/24 passed, including
+  `[BFLOAT4_B-TILE-DRAM]` and `[BFLOAT4_B-TILE-L1]`.
+- Performance (device ns, stock's 2nd call summed over its programs vs g6's 2nd call, same session, BH):
+
+  | Case | Stock ns (ops) | g6 ns | Ratio |
+  |---|---|---|---|
+  | bf4 `(1,2,50,64)->(1,1,100,64)` DRAM | 11176 (4) | 3247 | 0.29 |
+  | bf4 `(1,16,6,256)->(1,1,16,1536)` | 17614 (4) | 4445 | 0.25 |
+  | bf4 `(16,1,5120)->(1,1,16,5120)` | 56359 (4) | 15710 | 0.28 |
+  | bf4 `(1,1,16,4608)->(16,1,4608)` | 74735 (4) | 11217 | 0.15 |
+  | bf4 `(1,1,64,128)->(1,1,128,64)` DRAM / L1 | 6843 / 6578 (3) | 4292 / 4332 | 0.63 / 0.66 |
+  | bf4 `(1,185)->(1,1,185,1)` | 26831 (6) | 5258 | 0.20 |
+  | bf4 `(1,1,2048,24)->(1,1,1024,48)` DRAM / L1 | 17726 / 15144 (4) | 12456 / 10207 | 0.70 / 0.67 |
+  | bf4 `(1,1,4000,10)->(1,1,400,100)` | 53708 (6) | 13103 | 0.24 |
+  | bf4 `(1,64,1000)->(1,1000,64)` | 34964 (4) | 19670 | 0.56 |
+  | bf4 WS `(1,1,16,5120)->(1,1,32,2560)` | 9218 (5) | 8307 (11724 with 1 lane) | 0.90 |
+  | bf4 HS `(1,1,1024,64)->(1,1,512,128)` | 8425 (5) | 6649 | 0.79 |
+  | bf8 WS / HS (same shapes, now with lanes) | 9287 / 8541 (5) | 8724 / 6948 | 0.94 / 0.81 |
+
+  The bf8 interleaved forms of `test_model_call_forms_perf.py` are unchanged (0.15-0.83).
+- Issues encountered:
+  - The 2-lane gather on block-float face-row copies first produced wrong values: the run table aliased the
+    exponent-copy list. Fixed by moving the run table after the exponent copies.
+  - Stock's bfloat4_b `BFLOAT8_B and BFLOAT4_B outputs always have their padding filled` (its docstring) is not
+    reproduced for tile padding, as for bfloat8_b. Logical values are bit-equal; `pad_value` on a padded block-float
+    output stays refused (NotImplementedError), as for bfloat8_b.
+- Tests added:
+  - `test_gen_reshape_bfloat4_b.py`: 129 cases vs `ttnn.reshape` (grid above, sharded forms, memory_config). Before
+    the change every one fails with `UnsupportedAxisValue`.
+  - `test_model_call_forms_perf.py`: 12 bf4 A/B forms and 2 bf8 sharded A/B forms.
+  - Probes 047 / 050 / 051: stock's bfloat4_b behaviour (grid survey, round-trip equivalence) and the truncation rule.

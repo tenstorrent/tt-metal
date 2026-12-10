@@ -383,7 +383,7 @@ Bullet 3 FAIL: golden responsible cells 0/59 below majority threshold.
 - The golden suite and the unit tests pass; no case that was faster than stock becomes slower.
 **Outcome**: fixed both halves. (1) The measure: free L1 was the largest free block less a 16 KiB margin, so at native's floor (5120 / 10496 / 9216 / 832 B free for tile_rows / mapped / lcm / rm) the budget was 0. It is now the free block at the allocator base (the lowest allocated L1 address from the memory view's block table, where the CBs go), measured after the output is allocated, with no margin. (2) The plan: the TILE forms' one-atom plans (1280 / 2048 / 1024 B) fit at that edge; the rm form's two-mover one-atom plan (1152 B) does not fit in 832 B, so `_fit_movers` falls back to one mover (576 B), only where the two-mover plan does not fit. The four pinned tests pass with the op swapped in. Unconstrained plans are unchanged, so device time is unchanged where L1 is not tight.
 
-### [ ] Refinement 13 — gen_reshape: bfloat4_b
+### [x] Refinement 13 — gen_reshape: bfloat4_b
 
 **Type**: feature
 

@@ -11,6 +11,8 @@ from ttnn.operations.gen_reshape import gen_reshape
 
 from .test_model_call_forms import BF8, BF16, DRAM, I32, L1, RM, TILE, WS_8, _bits, _input, _shard
 
+BF4 = ttnn.bfloat4_b
+
 PERF_FORMS = [
     ("l1-tile-facerow", (1, 16, 6, 256), BF16, TILE, L1, (1, 1, 16, 1536)),
     ("l1-tile-16x5120", (16, 1, 5120), BF16, TILE, L1, (1, 1, 16, 5120)),
@@ -44,6 +46,22 @@ PERF_FORMS = [
     ("bf8-elemrun-4000x10", (1, 1, 4000, 10), BF8, TILE, DRAM, (1, 1, 400, 100)),
     ("bf8-elemrun-64x1000", (1, 64, 1000), BF8, TILE, DRAM, (1, 1000, 64)),
     ("bf8-elemrun-l1-2048x24", (1, 1, 2048, 24), BF8, TILE, L1, (1, 1, 1024, 48)),
+    # Refinement 13: bfloat4_b, the bfloat8_b forms above plus the docstring's (native: typecast -> reshape -> typecast).
+    ("bf4-docstring", (1, 2, 50, 64), BF4, TILE, DRAM, (1, 1, 100, 64)),
+    ("bf4-facerow", (1, 16, 6, 256), BF4, TILE, DRAM, (1, 1, 16, 1536)),
+    ("bf4-16x5120", (16, 1, 5120), BF4, TILE, DRAM, (1, 1, 16, 5120)),
+    ("bf4-4608", (1, 1, 16, 4608), BF4, TILE, DRAM, (16, 1, 4608)),
+    ("bf4-lastdim", (1, 1, 64, 128), BF4, TILE, DRAM, (1, 1, 128, 64)),
+    ("bf4-l1-lastdim", (1, 1, 64, 128), BF4, TILE, L1, (1, 1, 128, 64)),
+    ("bf4-elemrun-185", (1, 185), BF4, TILE, DRAM, (1, 1, 185, 1)),
+    ("bf4-elemrun-2048x24", (1, 1, 2048, 24), BF4, TILE, DRAM, (1, 1, 1024, 48)),
+    ("bf4-elemrun-4000x10", (1, 1, 4000, 10), BF4, TILE, DRAM, (1, 1, 400, 100)),
+    ("bf4-elemrun-64x1000", (1, 64, 1000), BF4, TILE, DRAM, (1, 1000, 64)),
+    ("bf4-elemrun-l1-2048x24", (1, 1, 2048, 24), BF4, TILE, L1, (1, 1, 1024, 48)),
+    ("bf4-sharded-ws", (1, 1, 16, 5120), BF4, TILE, WS_8, (1, 1, 32, 2560)),
+    ("bf4-sharded-hs", (1, 1, 1024, 64), BF4, TILE, _shard("h", (7, 0), [128, 64]), (1, 1, 512, 128)),
+    ("bf8-sharded-ws", (1, 1, 16, 5120), BF8, TILE, WS_8, (1, 1, 32, 2560)),
+    ("bf8-sharded-hs", (1, 1, 1024, 64), BF8, TILE, _shard("h", (7, 0), [128, 64]), (1, 1, 512, 128)),
     # Refinement 6b: sharded TILE copies (> 32 tiles), output in native's shard placement.
     ("sharded-ws-16x5120", (1, 1, 16, 5120), BF16, TILE, WS_8, (1, 1, 32, 2560)),
     ("sharded-ws-batched-hpad", (1, 8, 1024), BF16, TILE, _shard("w", (3, 0), [32, 256]), (8, 1, 1024)),

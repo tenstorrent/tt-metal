@@ -14,7 +14,7 @@ tile_face_row / tile_element_run (gen_reshape_mover.cpp); ROW_MAJOR inputs take 
 block stores as one write per bank); ROW_MAJOR calls whose two row sizes are multiples of the buffer alignment take
 rm_page_runs (whole output pages moved by NoC alone). Refinement 6: inputs may be DRAM / L1 interleaved or L1
 height / width / block sharded (Refinement 6b: TILE sharded copies take native's output shard placement), bfloat8_b (views, whole-face-row copies and re-quantizing
-element-run copies, Refinement 6c), and the
+element-run copies, Refinement 6c; bfloat4_b likewise, Refinement 13), and the
 three-argument form reshape(x, shape, padded_shape). Refinement 7: gen_reshape answers every ttnn.reshape call itself
 (no native fallback): host tensors, zero-volume and rank-N shapes, uint16, memory_config (sharded outputs included),
 pad_value, sub_core_grids, and native's volume-changing views (relabel / ttnn.Shape shrink) as one copy program.
@@ -56,14 +56,19 @@ INPUT_TAGGERS = {
 }
 
 SUPPORTED = {
-    "dtype": [ttnn.bfloat16, ttnn.float32, ttnn.int32, ttnn.uint32, ttnn.uint16, ttnn.bfloat8_b],
+    "dtype": [ttnn.bfloat16, ttnn.float32, ttnn.int32, ttnn.uint32, ttnn.uint16, ttnn.bfloat8_b, ttnn.bfloat4_b],
     "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
 }
 
 EXCLUSIONS = [
     # bfloat8_b is a tile (block-float) format: a ROW_MAJOR bfloat8_b tensor cannot be built.
     {"dtype": ttnn.bfloat8_b, "layout": ttnn.ROW_MAJOR_LAYOUT},
+    {"dtype": ttnn.bfloat4_b, "layout": ttnn.ROW_MAJOR_LAYOUT},
 ]
+
+# Block-float tile formats (Refinement 6: bfloat8_b; Refinement 13: bfloat4_b): mantissa bits per element. Their tiles
+# hold a 64-byte exponent section (one shared exponent per 16-element face-row) ahead of the four mantissa faces.
+_BFP_MANTISSA_BITS = {ttnn.bfloat8_b: 8, ttnn.bfloat4_b: 4}
 
 # Sharded memory layouts (Refinement 6: L1 inputs; Refinement 7: DRAM sharded inputs and sharded memory_config outputs
 # too). A copy's output takes memory_config, else the input's placement or native's derived shard placement.
@@ -116,7 +121,8 @@ RM_PAGE_RUNS_MIN_CORE_BYTES = 256
 # source cores serve every mover's reads (measured, 5 sharded copies: 2 lanes 0.74-0.90x of 1 lane, 4 lanes worse
 # than 2). On interleaved inputs the requests spread over every bank and the lane bookkeeping in the walk costs more
 # than it saves (2 lanes measured +6-11% on four L1 interleaved copies), so they keep 1: the single open run issued
-# during the walk (pre-6b program). bfloat8_b: always 1.
+# during the walk (pre-6b program). Block-float tiles: face-row copies take these too (Refinement 13: a width-sharded
+# bfloat4_b W halving measured 1.28x native with 1 lane, 0.90x with 2); element-run copies always 1.
 TILE_READ_LANES = {"interleaved": 1, "sharded": 2}
 # With read lanes: a run reads through a gap of up to this many bytes of its input page rather than open a new run
 # (None: one face-row, so stride-2 face-rows coalesce at 2x bytes). Each copy then stages at most this much extra.
@@ -620,7 +626,8 @@ class _Plan(_CoreRangesMixin):
     cores: tuple  # the worker cores, row-major (_worker_cores); the plan uses the first num_cores
     num_cores: int
     roles: tuple  # per mover: tuple of ((x, y), atom_begin, atom_count, half_lo, half_hi)
-    bfp8: bool = False  # bfloat8_b tiles (Refinement 6)
+    bfp8: bool = False  # block-float tiles: bfloat8_b (Refinement 6) or bfloat4_b (Refinement 13, with bfp4)
+    bfp4: bool = False  # Refinement 13: bfloat4_b (4-bit elements, 8-byte face-rows)
     read_lanes: int = 1  # Refinement 6b: open read runs of the gather (TILE_READ_LANES)
     exp_stage_off: int = 0  # bfloat8_b: offset of the exponent-row staging region in a staging slot
     exp_image_off: int = 0  # bfloat8_b: offset of the tiles' exponent sections in an image slot
@@ -645,8 +652,13 @@ def _max_copies(trs, s_bound):
     return 2 * trs * s_bound
 
 
-def _read_lanes(bfp8, sharded):
-    return 1 if bfp8 else TILE_READ_LANES["sharded" if sharded else "interleaved"]
+def _read_lanes(bfp8, sharded, aligned=True):
+    # Block-float element-run copies keep one lane (their copy entries are not run-relative; bfloat4_b's address
+    # nibbles). Refinement 13: block-float face-row copies take the lanes too (a width-sharded bfloat4_b W halving
+    # measured 1.28x native with one lane).
+    if bfp8 and not aligned:
+        return 1
+    return TILE_READ_LANES["sharded" if sharded else "interleaved"]
 
 
 def _read_gap_bytes(face_row_bytes, read_lanes):
@@ -800,12 +812,13 @@ def _fit_movers(split_fn, slot_bytes_fn):
                 raise
 
 
-def _make_plan(in_shape, out_shape, elem, cores, dram_align, bfp8=False, sharded=False, pad_bits=None):
-    """bfp8: bfloat8_b tiles (elem = 1 mantissa byte). Face-row moves carry each row's exponent byte; element-run moves
-    (Refinement 6c) re-quantize every output face-row under a new shared exponent, as native's bfloat16 round trip does.
+def _make_plan(in_shape, out_shape, elem, cores, dram_align, bfp8=False, sharded=False, pad_bits=None, bfp4=False):
+    """bfp8: block-float tiles (elem = 1 mantissa byte; bfp4 too: bfloat4_b, half a byte per element). Face-row moves
+    carry each row's exponent byte; element-run moves (Refinement 6c / 13) re-quantize every output face-row under a new
+    shared exponent, as native's bfloat16 round trip does.
     """
     src, dst = _Geometry.of(in_shape), _Geometry.of(out_shape)
-    face_row_bytes = FACE * elem
+    face_row_bytes = FACE // 2 if bfp4 else FACE * elem
     aligned = src.W % FACE == 0 and dst.W % FACE == 0
     regime = "tile_face_row" if aligned else "tile_element_run"
     # Input face-rows one output face-row can touch.
@@ -823,7 +836,7 @@ def _make_plan(in_shape, out_shape, elem, cores, dram_align, bfp8=False, sharded
     atoms_per_col = dst.B * -(-dst.H // atom_rows)
     atoms_total = dst.Wt * atoms_per_col
 
-    read_lanes = _read_lanes(bfp8, sharded)
+    read_lanes = _read_lanes(bfp8, sharded, aligned)
     two_halves = lambda a: dst.W - TILE * (a // atoms_per_col) > FACE
 
     def split_fn(movers):
@@ -848,6 +861,7 @@ def _make_plan(in_shape, out_shape, elem, cores, dram_align, bfp8=False, sharded
         plan_bytes += FACE * face_row_bytes
     max_copies = _max_copies(block_atoms * atom_rows, s_bound)
     exp_stage_off, exp_image_off = _bfp8_regions(max_copies, block_atoms * atom_rows, face_row_bytes, dram_align)
+    exp_stage_off += max_copies * _read_gap_bytes(face_row_bytes, read_lanes)  # bytes read lanes read through gaps
 
     return _Plan(
         elem=elem,
@@ -867,6 +881,7 @@ def _make_plan(in_shape, out_shape, elem, cores, dram_align, bfp8=False, sharded
         num_cores=num_cores,
         roles=roles,
         bfp8=bfp8,
+        bfp4=bfp4,
         read_lanes=read_lanes,
         exp_stage_off=exp_stage_off if bfp8 else 0,
         exp_image_off=exp_image_off if bfp8 else 0,
@@ -1112,7 +1127,8 @@ def _plan_for(input_tensor, req, out_mc, cores, pad_bits=None):
                 f"gen_reshape: input holds {input_tensor.buffer_num_pages()} pages, geometry expects {plan.rows_in}"
             )
         return plan
-    bfp8 = input_tensor.dtype == ttnn.bfloat8_b
+    bfp_bits = _BFP_MANTISSA_BITS.get(input_tensor.dtype)
+    bfp8 = bfp_bits is not None
     plan = _make_plan(
         in_geom,
         out_geom,
@@ -1122,6 +1138,7 @@ def _plan_for(input_tensor, req, out_mc, cores, pad_bits=None):
         bfp8,
         _is_sharded(in_mc),
         pad_bits,
+        bfp_bits == 4,
     )
     if input_tensor.buffer_num_pages() < plan.src.num_pages:
         raise RuntimeError(
@@ -1162,7 +1179,7 @@ def _tile_compile_args(plan, cb_stage, cb_image, cb_plan, mover):  # mover: unus
         cb_plan,
         int(_store_direct(plan)),
         int(any(role[4] - role[3] == 1 for roles in plan.roles for role in roles)),  # kHalfSplit
-        int(plan.bfp8),
+        (4 if plan.bfp4 else 8) if plan.bfp8 else 0,  # kBfpBits: block-float mantissa bits (0: not block-float)
         plan.exp_stage_off,
         plan.exp_image_off,
         plan.read_lanes,
@@ -1250,7 +1267,7 @@ def _build_descriptor(plan, input_tensor, output_tensor):
             )
         )
         # The movers address the CBs as raw bytes; a block-float tile format would only constrain the page size.
-        data_fmt = ttnn.uint32 if input_tensor.dtype == ttnn.bfloat8_b else input_tensor.dtype
+        data_fmt = ttnn.uint32 if input_tensor.dtype in _BFP_MANTISSA_BITS else input_tensor.dtype
         for cb_id, size, fmt in (
             (cb_stage, stage_bytes, data_fmt),
             (cb_image, plan.image_bytes, data_fmt),
@@ -1393,8 +1410,8 @@ def gen_reshape(
         and input_tensor.layout == ttnn.TILE_LAYOUT
         and _natural_padded(out_shape, ttnn.TILE_LAYOUT)[-2:] != tuple(([1] + list(out_shape))[-2:])
     ):
-        if input_tensor.dtype == ttnn.bfloat8_b:
-            raise NotImplementedError("gen_reshape: pad_value on a bfloat8_b output with tile padding")
+        if input_tensor.dtype in _BFP_MANTISSA_BITS:
+            raise NotImplementedError(f"gen_reshape: pad_value on a {input_tensor.dtype} output with tile padding")
         pad_bits = _pad_bits(pad_value, input_tensor.dtype)
     device = input_tensor.device()
     cores = _worker_cores(device, sub_core_grids)
@@ -1502,3 +1519,36 @@ def describe_plan(
         "bank_split": getattr(plan, "bank_split", False),
         "roles": roles,
     }
+
+
+def _support_doc():
+    """The docstring's support section, derived from SUPPORTED / EXCLUSIONS in ttnn.reshape's own format (ttnn's
+    docstring-driven tests parametrize from the op's "Supported dtypes and layouts" table and Memory Support list)."""
+
+    def name(value):
+        return str(value).split(".")[-1]
+
+    groups = {}  # layouts -> dtypes, in SUPPORTED order
+    for dtype in SUPPORTED["dtype"]:
+        layouts = tuple(
+            name(layout) for layout in SUPPORTED["layout"] if {"dtype": dtype, "layout": layout} not in EXCLUSIONS
+        )
+        if layouts:
+            groups.setdefault(layouts, []).append(name(dtype))
+    rows = "".join(
+        f"           * - {', '.join(dtypes)}\n             - {', '.join(layouts)}\n"
+        for layouts, dtypes in groups.items()
+    )
+    return (
+        "\n\n    Note:\n        Supported dtypes and layouts:\n\n        .. list-table::\n           :header-rows: 1\n\n"
+        "           * - Dtypes\n             - Layouts\n"
+        f"{rows}\n"
+        "        ``BFLOAT8_B`` and ``BFLOAT4_B`` copies that re-tile partial face-rows re-quantize each output face-row "
+        "as native's ``BFLOAT16`` round trip does.\n\n"
+        "    Memory Support:\n"
+        "        - Interleaved: DRAM and L1\n"
+        "        - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED input and output\n"
+    )
+
+
+gen_reshape.__doc__ = (gen_reshape.__doc__ or "") + _support_doc()
