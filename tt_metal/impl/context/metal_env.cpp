@@ -26,6 +26,7 @@
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include "tt_metal/llrt/hal.hpp"
 #include "tt_metal/llrt/rtoptions.hpp"
+#include "tt_metal/llrt/mock_board_snapshot.hpp"
 #include "tt_metal/common/tt_backend_api_types.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <utility>
@@ -141,11 +142,17 @@ bool should_enable_blackhole_dram_programmable_cores(const Cluster& cluster, con
     FirmwareCapabilityRequest req;
     req.dram_programmable_cores = true;
     FirmwareCapabilityResult res;
-    check_firmware_capabilities(
-        cluster.arch(),
-        {.firmware_bundle = cluster.get_cluster_desc()->get_cluster_firmware_bundle_version()},
-        req,
-        res);
+    std::optional<tt::umd::FirmwareBundleVersion> firmware_bundle =
+        cluster.get_cluster_desc()->get_cluster_firmware_bundle_version();
+    // A mock's descriptor has no firmware bundle version; the board's comes from
+    // the snapshot, so the mock decides on Blackhole DRAM programmable cores as the board does.
+    if (!firmware_bundle.has_value() && cluster.get_target_device_type() == tt::TargetDevice::Mock) {
+        if (const auto v = tt::llrt::mock_board_snapshot::cluster_version("firmware_bundle_version");
+            v.has_value() && v->size() >= 3) {
+            firmware_bundle = tt::umd::FirmwareBundleVersion((*v)[0], (*v)[1], (*v)[2], v->size() > 3 ? (*v)[3] : 0);
+        }
+    }
+    check_firmware_capabilities(cluster.arch(), {.firmware_bundle = firmware_bundle}, req, res);
     return res.dram_programmable_cores;
 }
 
@@ -327,7 +334,16 @@ void MetalEnvImpl::verify_fw_capabilities() {
 
     FirmwareCapabilityResult res;
     const auto platform_arch = get_platform_architecture(*this->rtoptions_);
-    if (!check_firmware_capabilities(platform_arch, {.eth_fw = cluster_->get_ethernet_firmware_version()}, req, res)) {
+    std::optional<tt::umd::SemVer> eth_fw = cluster_->get_ethernet_firmware_version();
+    // A mock's descriptor has no ethernet firmware version (taken as new enough);
+    // the board's comes from the snapshot, so 2-ERISC mode and PTP trace stamping resolve as on the board.
+    if (!eth_fw.has_value() && cluster_->get_target_device_type() == tt::TargetDevice::Mock) {
+        if (const auto v = tt::llrt::mock_board_snapshot::cluster_version("eth_fw_version");
+            v.has_value() && v->size() >= 3) {
+            eth_fw = tt::umd::SemVer((*v)[0], (*v)[1], (*v)[2]);
+        }
+    }
+    if (!check_firmware_capabilities(platform_arch, {.eth_fw = eth_fw}, req, res)) {
         this->rtoptions_->set_enable_2_erisc_mode(res.enable_2_erisc_mode);
         this->rtoptions_->set_eth_ptp_trace(res.eth_ptp_trace);
     }

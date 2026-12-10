@@ -13,6 +13,7 @@ set(UNIT_TESTS_DISPATCH_SMOKE_SOURCES
     dispatch_buffer/test_BufferCorePageMapping_Iterator.cpp
     dispatch_util/test_aux_region_allocator.cpp
     dispatch_util/test_mock_cq_rings.cpp
+    dispatch_util/test_mock_trace_capture.cpp
     dispatch_util/test_ringbuffer_cache.cpp
     dispatch_util/test_device_command.cpp
     dispatch_util/test_dispatch_telemetry.cpp
