@@ -90,7 +90,7 @@ records immediately, so blank `CI_FAILURE_RECORDS` around it, as `test_run_multi
 
 | File | Role |
 |---|---|
-| `models/common/ci_failure.py` | `PerfGateFailure`, `assert_perf_gate`, `record_deterministic_failure`, CLI. Stdlib only. |
+| `tt_py_test_utils_common/ci_failure.py` | `PerfGateFailure`, `assert_perf_gate`, `record_deterministic_failure`, CLI. Stdlib only. `models/common/ci_failure.py` re-exports it. |
 | `conftest.py` (`pytest_runtest_makereport`) | Records any `DeterministicFailure` a test raises |
 | `.github/actions/classify-failure` | Records → one `ci-no-retry` annotation, in its own step (GitHub caps annotations per step) |
 | `.github/actions/skip-non-retryable` | On a re-run, fails a job whose previous attempt was marked |
