@@ -170,17 +170,81 @@ static MatmulTileContext setup_matmul_tile_context(
     return ctx;
 }
 
+// Checks the output of the with-bias program: the matmul result (the activations, since the weights are the
+// identity) plus bias_row added to every row. The result went through one more rounding step than the golden (the
+// add), so the two are compared with a tolerance instead of bit for bit.
+static void verify_matmul_tile_output_with_bias(
+    const MatmulTileConfig& cfg,
+    const vector<bfloat16>& activations,
+    const vector<bfloat16>& bias_row,
+    const std::vector<uint32_t>& result_vec,
+    const MatmulTileContext& ctx) {
+    const uint32_t rows = ctx.M * 32;
+    const uint32_t cols = ctx.N * 32;
+    ASSERT_EQ(activations.size(), static_cast<size_t>(rows) * cols);
+    ASSERT_EQ(bias_row.size(), cols);
+
+    uint16_t math_fid_mask = 0xFFFF;
+    set_math_fid_masks(math_fid_mask, cfg.math_fidelity);
+    std::vector<bfloat16> golden(activations.size());
+    for (uint32_t r = 0; r < rows; r++) {
+        for (uint32_t c = 0; c < cols; c++) {
+            const auto matmul_result = std::bit_cast<bfloat16>(
+                static_cast<uint16_t>(std::bit_cast<uint16_t>(activations[r * cols + c]) & math_fid_mask));
+            golden[r * cols + c] = bfloat16(static_cast<float>(matmul_result) + static_cast<float>(bias_row[c]));
+        }
+    }
+    const std::vector<bfloat16> golden_tilized = tilize_swizzled(golden, rows, cols);
+    const std::vector<bfloat16> golden_nfaces =
+        convert_layout_tile_swizzled_to_tile_nfaces(ttsl::make_const_span(golden_tilized));
+
+    std::vector<float> result(golden_nfaces.size());
+    if (cfg.fp32_dest_acc_en) {
+        ASSERT_EQ(result_vec.size(), golden_nfaces.size());
+        for (size_t i = 0; i < result.size(); i++) {
+            result[i] = std::bit_cast<float>(result_vec[i]);
+        }
+    } else {
+        const std::vector<bfloat16> result_bf16 = unpack_uint32_vec_into_bfloat16_vec(result_vec);
+        ASSERT_EQ(result_bf16.size(), golden_nfaces.size());
+        for (size_t i = 0; i < result.size(); i++) {
+            result[i] = static_cast<float>(result_bf16[i]);
+        }
+    }
+
+    size_t num_mismatches = 0;
+    for (size_t i = 0; i < result.size(); i++) {
+        const float expected = static_cast<float>(golden_nfaces[i]);
+        const float tolerance = std::max(0.02f * std::abs(expected), 0.01f);
+        if (std::abs(result[i] - expected) > tolerance) {
+            if (num_mismatches < 8) {
+                ADD_FAILURE() << "Element " << i << ": got " << result[i] << ", expected " << expected;
+            }
+            num_mismatches++;
+        }
+    }
+    EXPECT_EQ(num_mismatches, 0u) << "of " << result.size() << " elements";
+}
+
 static void verify_matmul_tile_output(
     tt_metal::MeshDispatchFixture* fixture,
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     const MatmulTileConfig& cfg,
     vector<bfloat16> tensor_vals,
-    const MatmulTileContext& ctx) {
+    const MatmulTileContext& ctx,
+    const vector<bfloat16>& bias_row = {}) {
     // This is tilized result, will not be modified
     std::vector<uint32_t> result_vec;
     fixture->ReadBuffer(mesh_device, ctx.dst_dram_buffer, result_vec);
 
     std::vector<bfloat16> golden = std::move(tensor_vals);
+    if (!bias_row.empty()) {
+        verify_matmul_tile_output_with_bias(cfg, golden, bias_row, result_vec, ctx);
+        ctx.src0_dram_buffer->deallocate();
+        ctx.src1_dram_buffer->deallocate();
+        ctx.dst_dram_buffer->deallocate();
+        return;
+    }
     std::vector<bfloat16> golden_tilized = tilize_swizzled(golden, ctx.M * 32, ctx.N * 32);
     std::vector<bfloat16> golden_tilized_single =
         convert_layout_tile_swizzled_to_tile_nfaces(ttsl::make_const_span(golden_tilized));
@@ -511,7 +575,7 @@ static void matmul_tile(
     };
 
     TT_FATAL(
-        cfg.compute_kernel_args.size() == (multi_tile ? 8 : 7),
+        cfg.compute_kernel_args.size() == 7,
         "Unexpected number of compile-time args: {}",
         cfg.compute_kernel_args.size());
     KernelSpec::CompileTimeArgs compute_cta_bindings{
@@ -569,7 +633,7 @@ static void matmul_tile(
              .accessor_name = "interm_in",
              .endpoint_type = CONSUMER,
              .access_pattern = STRIDED});
-        compute_spec.compile_time_args.insert({"with_bias", cfg.compute_kernel_args[7]});
+        compute_spec.compile_time_args.insert({"with_bias", static_cast<uint32_t>(cfg.with_bias)});
         if (cfg.fp32_dest_acc_en) {
             // The compute kernel consumes the Float32 intermediate buffer, which needs an explicit unpack mode.
             // UnpackToSrc is what the Gen 1 test got by default.
@@ -614,6 +678,7 @@ static void matmul_tile(
          {"in1_block_size_bytes", (std::uint32_t)(ctx.N * ctx.single_tile_size_bfp16b)}});
 
     std::shared_ptr<distributed::MeshBuffer> src2_dram_buffer;
+    vector<bfloat16> bias_row;
     if (multi_tile) {
         uint32_t src2_addr = 0;
         uint32_t in2_block_tile_cnt = 0;
@@ -628,7 +693,19 @@ static void matmul_tile(
             src2_dram_buffer =
                 distributed::MeshBuffer::create(bias_replicated_buffer_config, bias_buffer_config, mesh_device.get());
 
-            vector<uint32_t> bias(ctx.N * 512, 0);
+            // One row of N tiles. The compute kernel broadcasts the first row of each bias tile down the whole
+            // output tile, so only row 0 holds the bias; the other rows hold a value that fails the check if it is
+            // ever added.
+            const uint32_t bias_cols = ctx.N * 32;
+            bias_row.resize(bias_cols);
+            for (uint32_t c = 0; c < bias_cols; c++) {
+                bias_row[c] = bfloat16(static_cast<float>(1 + (c * 7) % 97));
+            }
+            std::vector<bfloat16> bias_tensor(32 * bias_cols, bfloat16(-1000.0f));
+            std::copy(bias_row.begin(), bias_row.end(), bias_tensor.begin());
+            const auto bias_tilized = tilize_swizzled(bias_tensor, 32, bias_cols);
+            const auto bias_nfaces = convert_layout_tile_swizzled_to_tile_nfaces(ttsl::make_const_span(bias_tilized));
+            vector<uint32_t> bias = pack_bfloat16_vec_into_uint32_vec(bias_nfaces);
             fixture->WriteBuffer(mesh_device, src2_dram_buffer, bias);
 
             src2_addr = src2_dram_buffer->address();
@@ -669,7 +746,7 @@ static void matmul_tile(
         src2_dram_buffer->deallocate();
     }
 
-    verify_matmul_tile_output(fixture, mesh_device, cfg, std::move(tensor_vals), ctx);
+    verify_matmul_tile_output(fixture, mesh_device, cfg, std::move(tensor_vals), ctx, bias_row);
 }
 
 /* matmul_config.compute_kernel_args = {
@@ -731,10 +808,7 @@ TEST_F(MeshDispatchFixture, TensixMatmulMultiTile) {
                     .reader_kernel =
                         "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_matmul_with_bias_blocked.cpp",
                     .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/matmul_with_bias.cpp",
-                    // The last arg is the compute kernel's with_bias. It is read from matmul_config while
-                    // matmul_config is being initialised, so it is false in both runs below: the compute kernel
-                    // never adds the bias, even in the run where the reader loads one (issue #68773).
-                    .compute_kernel_args = {1, M, N, K, M, N, (M * N), matmul_config.with_bias},
+                    .compute_kernel_args = {1, M, N, K, M, N, (M * N)},
                     .math_fidelity = MathFidelity(i)};
                 MatmulTileStimuli stimuli;
                 create_test_stimuli(stimuli, M, K, N);
@@ -742,16 +816,6 @@ TEST_F(MeshDispatchFixture, TensixMatmulMultiTile) {
                 for (const auto& device : devices_) {
                     matmul_tile(this, device, matmul_config, stimuli.a, stimuli.w, stimuli.t);
                     log_info(LogTest, "Multi tile with no bias passed");
-                    if (device->arch() == ARCH::QUASAR) {
-                        // See the note on compute_kernel_args above: the with-bias run would hang on Quasar
-                        // (issue #68773).
-                        log_info(
-                            LogTest,
-                            "Not running the with-bias program on Quasar: its reader loads a bias that the compute "
-                            "kernel never consumes, and a Quasar kernel does not finish while entries it pushed "
-                            "into a DFB are unconsumed");
-                        continue;
-                    }
                     matmul_config.with_bias = true;
                     matmul_tile(this, device, matmul_config, stimuli.a, stimuli.w, stimuli.t);
                     log_info(LogTest, "Multi tile with bias passed");

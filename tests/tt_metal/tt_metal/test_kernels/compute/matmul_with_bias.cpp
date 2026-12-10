@@ -15,6 +15,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/bcast.h"
 #include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
@@ -79,6 +80,9 @@ void kernel_main() {
 
         tile_regs_acquire();
 
+        // The unpacker is still set up for the matmul inputs. "interm" has the output's data format, which is
+        // Float32 when the result is kept in 32 bits, so tell the unpacker what it reads now.
+        reconfig_data_format(dfb::interm, dfb::in2);
         add_bcast_rows_init(dfb::interm, dfb::in2);
         dfb_interm.wait_front(out_block_tile_cnt);
         dfb2.wait_front(dst_tile_cols);
@@ -89,6 +93,7 @@ void kernel_main() {
                 dst_tile_index++;
             }
         }
+        dfb_interm.pop_front(out_block_tile_cnt);
         dfb2.pop_front(dst_tile_cols);
 #ifdef ARCH_QUASAR
         pack_init(dfb::out);
