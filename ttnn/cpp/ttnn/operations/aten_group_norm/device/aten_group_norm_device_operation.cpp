@@ -149,9 +149,10 @@ ttsl::hash::hash_t AtenGroupNormDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     // A given output is checked before the plan is solved: a plan that cannot fit must not refuse first.
     validate_outputs(attrs, t);
-    // The plan reads free L1 (device state): the key holds the solved plan's structure, never the free bytes. Every
-    // attribute is structural (eps is a compile-time arg) and is hashed; the override writes only addresses.
-    const detail::PlanInputs inputs = detail::plan_inputs(attrs, t);
+    // The plan reads free L1 (device state): the key holds the regime that budget gives (integers, solved against
+    // layouts memoized per shape), never the free bytes. Every attribute is structural (eps is a compile-time
+    // arg) and is hashed; the override writes only addresses.
+    const detail::PlanCall call = detail::plan_call(attrs, t);
     auto hash = tt::tt_metal::operation::hash_operation<AtenGroupNormDeviceOperation>(
         attrs.num_samples,
         attrs.channels,
@@ -164,8 +165,8 @@ ttsl::hash::hash_t AtenGroupNormDeviceOperation::compute_program_hash(
         t.input.tensor_spec(),
         t.weight.has_value(),
         t.bias.has_value(),
-        inputs.path,
-        detail::plan_hash_fields(inputs));
+        call.inputs.path,
+        detail::plan_hash_fields(call));
     if (t.weight.has_value()) {
         hash = ttsl::hash::hash_objects(hash, t.weight->tensor_spec());
     }

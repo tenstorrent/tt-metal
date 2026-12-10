@@ -6,6 +6,7 @@
 #include <compare>
 #include <cstdint>
 #include <optional>
+#include <variant>
 #include <vector>
 
 #include <tt-metalium/constants.hpp>
@@ -22,8 +23,13 @@
 //   engine aten_group_norm_engine._select_plan / _build_plan / _stats_roles / _mcast_order, interleaved TILE input,
 //          TILE output, inplace=False, fp32 DEST (stat dtype float32), weight / bias as (C,) TILE tensors: the shard
 //          regime, ROW_MAJOR legs, compact statistics, the packed solve and the solo combine are unreachable.
-// Every plan depends on device state only through the L1 budget it is solved against (free L1, quantised), so the
-// budget is a plan input and the program key holds the solved plan's structure (plan_hash_fields).
+// Every plan depends on device state only through the L1 budget it is solved against (free L1, quantised). Each solve
+// is split in two:
+//   - the regime (plan_call, on every call): integers in and integers out. It reads a budget-free layout memoized on
+//     the inputs alone (lanes: arithmetic; nchw: the per-core maxima; engine: each candidate's integers), so a new
+//     budget only compares numbers the shape already has. The program key holds the regime (plan_hash_fields).
+//   - the plan (solve_*, on a program-cache miss): the per-core records, the merged core sets, the CB inventory and
+//     the engine's finalize, memoized on the inputs and the regime, which fix it.
 namespace ttnn::operations::aten_group_norm::detail {
 
 // ---- tile geometry (hardware facts) ----
@@ -96,7 +102,7 @@ constexpr uint32_t kEnginePivotGridLooseZeroBits = 255;  // exact statistics: a 
 // packed solve and the solo combine need bfloat16 statistics, so neither is reachable.
 constexpr tt::tt_metal::DataType kEngineStatDtype = tt::tt_metal::DataType::FLOAT32;
 
-// x's spec as the planners read it (integers only): the memo key of every solve.
+// x's spec as the planners read it (integers only, no budget): the memo key of every layout.
 struct PlanInputs {
     ProgramPath path = ProgramPath::NCHW;
     std::vector<uint32_t> shape;  // x's logical shape
@@ -107,12 +113,44 @@ struct PlanInputs {
     bool write_stats = false;
     uint32_t grid_x = 0;  // device->compute_with_storage_grid_size()
     uint32_t grid_y = 0;
-    // The budget the plan is judged against: kEngineL1BudgetBytes (engine, lanes) or the quantised free L1
-    // (nchw always; engine / lanes when their first plan's CBs do not fit the free L1: budget_for).
-    uint32_t l1_budget_bytes = 0;
     // engine only: the DRAM bank -> grid column assignment (_banked_columns), empty when the device offers none.
     std::vector<uint32_t> banked_columns;
     auto operator<=>(const PlanInputs&) const = default;
+};
+
+// What the L1 budget decides, per path. With the inputs it fixes the whole plan, so it is the program key's part of
+// the plan. The budget is kEngineL1BudgetBytes (engine, lanes) or the quantised free L1 (nchw always; engine / lanes
+// when their first plan's CBs do not fit the free L1: plan_call).
+struct LanesRegime {
+    bool streamed = false;
+    uint32_t x_pages = 0;
+    uint32_t l1_bytes_per_core = 0;
+    auto operator<=>(const LanesRegime&) const = default;
+};
+struct NchwRegime {
+    bool resident = true;
+    uint32_t prefix_tiles = 0;
+    uint32_t l1_bytes_per_core = 0;
+    auto operator<=>(const NchwRegime&) const = default;
+};
+// The candidate _select_plan takes (build_engine's arguments): channel chunks, the banked split, or the two-pass
+// sub-block rows (0: no two-pass request).
+struct EngineChoice {
+    uint32_t col_chunks = 1;
+    bool banked = false;
+    uint32_t two_pass_rows = 0;
+    auto operator<=>(const EngineChoice&) const = default;
+};
+struct EngineRegime {
+    EngineChoice choice;
+    uint32_t l1_bytes_per_core = 0;
+    auto operator<=>(const EngineRegime&) const = default;
+};
+
+// One call's plan as far as the program key needs it: the inputs and the regime of the path (inputs.path).
+struct PlanCall {
+    PlanInputs inputs;
+    std::variant<LanesRegime, NchwRegime, EngineRegime> regime;
 };
 
 // One CB of a plan's inventory, in the Python's order: `pages` pages of `page_bytes`, ids `indices` on one
@@ -130,13 +168,17 @@ struct LanesCore {
     uint32_t unit_first = 0;
     uint32_t unit_count = 0;
 };
-struct LanesPlan {
+// _geometry: arithmetic on the inputs, all the regime reads.
+struct LanesGeometry {
     uint32_t mode = 0;  // ::aten_group_norm::lanes::mode
     uint32_t n_samples = 0, channels = 0, num_groups = 0, group_channels = 0, group_elems = 0;
     uint32_t mats = 0, rows = 0, cols = 0, row_tiles = 0, col_tiles = 0, last_rows = 0, last_cols = 0;
     uint32_t block_rows = 0, units_per_mat = 0, num_units = 0, unit_tiles = 0;
+    uint32_t unit_groups = 0, wb_rows = 0, stat_tiles = 0, group_tiles = 0;
+};
+struct LanesPlan : LanesGeometry {
     bool streamed = false;
-    uint32_t x_pages = 0, unit_groups = 0, wb_rows = 0, stat_tiles = 0, group_tiles = 0;
+    uint32_t x_pages = 0;
     uint32_t l1_bytes_per_core = 0;
     std::vector<LanesCore> cores;  // core 0 is the stats core
     CoreRangeSet all_cores;        // merged
@@ -156,11 +198,15 @@ struct NchwNocSet {  // one reader / writer pair per (read NoC, write NoC), firs
     std::vector<uint32_t> core_indices;  // into NchwPlan::cores
     CoreRangeSet ranges;                 // merged
 };
-struct NchwPlan {
+// _geometry and the most group segments a core of the work split takes.
+struct NchwGeometry {
     uint32_t n_samples = 0, channels = 0, num_groups = 0, plane_tiles = 0, group_channels = 0, group_tiles = 0;
     uint32_t total_tiles = 0, group_elems = 0, h_tiles = 0, w_tiles = 0, last_rows = 0, last_cols = 0;
+    uint32_t max_group_segments = 0, stat_tiles = 0, pivot_elems = 0;
+};
+struct NchwPlan : NchwGeometry {
     bool resident = true;
-    uint32_t prefix_tiles = 0, max_group_segments = 0, stat_tiles = 0, pivot_elems = 0;
+    uint32_t prefix_tiles = 0;
     uint32_t l1_bytes_per_core = 0;
     std::vector<NchwCore> cores;  // core 0 is the stats core
     CoreRangeSet all_cores;
@@ -218,8 +264,10 @@ struct EnginePlan {
 // The path of a call (aten_group_norm()'s branch).
 ProgramPath select_path(const AtenGroupNormParams& attrs, const Tensor& input);
 
-// The inputs of a call, with the L1 budget its path plans with (budget_for) and the device's bank columns.
-PlanInputs plan_inputs(const AtenGroupNormParams& attrs, const AtenGroupNormInputs& tensor_args);
+// The inputs of a call, the L1 budget its path plans with and the regime that budget gives. Runs on every
+// call (hash): integers only, against budget-free layouts memoized on the inputs. Throws std::invalid_argument where
+// the Python raised ValueError (no plan fits the budget).
+PlanCall plan_call(const AtenGroupNormParams& attrs, const AtenGroupNormInputs& tensor_args);
 
 // L1 below the device's lowest L1 allocation (engine._l1_free_bytes): lowest_occupied_compute_l1_address(), or the
 // allocator's total L1 per bank when nothing is allocated. Read on every call (hash): integers only.
@@ -227,15 +275,13 @@ uint32_t l1_free_bytes(tt::tt_metal::IDevice* device);
 // max(0, free - kL1FreeMarginBytes) rounded down to kL1BudgetQuantumBytes.
 uint32_t quantised_free_budget(uint32_t free_bytes);
 
-// The solves, memoized on their inputs (a hit of the program cache reads the memo through the hash, never builds).
-// Each throws std::invalid_argument where the Python raised ValueError (no plan fits the budget).
-const LanesPlan& solve_lanes(const PlanInputs& inputs);
-const NchwPlan& solve_nchw(const PlanInputs& inputs);
-const EnginePlan& solve_engine(const PlanInputs& inputs);
+// The plan of a call's regime (program-cache miss only), memoized on the inputs and the regime.
+const LanesPlan& solve_lanes(const PlanCall& call);
+const NchwPlan& solve_nchw(const PlanCall& call);
+const EnginePlan& solve_engine(const PlanCall& call);
 
-// The structural fields of the solved plan the program key hashes (regime, block geometry, prefix, l1 bytes, chunk
-// count, two-pass sub-block): equal across budgets that give the same program.
-std::vector<uint32_t> plan_hash_fields(const PlanInputs& inputs);
+// The regime's fields the program key hashes: equal across budgets that give the same program.
+std::vector<uint32_t> plan_hash_fields(const PlanCall& call);
 
 // The Python's find_max_block_size is not used by these planners; _core_range_set is CoreRangeSet::merge_ranges.
 
