@@ -318,6 +318,8 @@ class TestLoadPlan:
             _Rule("w", ("a",), transform=identity)
         with expect_error(ValueError, "a transform needs its inverse"):
             _Rule("w", ("a",), inverse=identity)
+        with expect_error(ValueError, "source_shapes must match sources"):
+            _Rule("w", ("a", "b"), block_rows=(2, 2), source_shapes=((2, 2),))
 
 
 class TestHelpers:
@@ -1145,6 +1147,10 @@ class TestHfLayout:
         (tensor,) = layout[tied].tensors
         assert tensor.name == "model.embed_tokens.weight"
 
+    def test_rejects_str_parameter_names(self, expect_error):
+        with expect_error(TypeError, "iterable of parameter names"):
+            hf_layout(coverage_config(weight_tying=WeightTyingType.Enabled), "Llama/tok_emb/weight")
+
 
 class TestWriteHf:
     """Device-free: validation, error paths, and atomic replacement in ``write_hf``."""
@@ -1228,7 +1234,28 @@ class TestWriteHf:
     def test_export_hf_requires_model_hf_layout_when_layout_omitted(self, tmp_path, expect_error):
         with expect_error(TypeError, "does not define hf_layout"):
             export_hf(object(), tmp_path / "out")
+        with expect_error(TypeError, "layout must be a mapping"):
+            export_hf(object(), tmp_path / "out", layout="not-a-mapping")
         assert not (tmp_path / "out").exists()
+
+    def test_failed_install_on_new_nested_out_dir_cleans_up_out_and_parents(self, tmp_path, monkeypatch, expect_error):
+        a = np.arange(8, dtype=np.float32).reshape(4, 2)
+        b = np.arange(8, 16, dtype=np.float32).reshape(4, 2)
+        nested = tmp_path / "fresh_a" / "fresh_b" / "out"
+        real_replace = os.replace
+        calls = 0
+
+        def fail_second_replace(src, dst):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated install failure")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr("ttml.export.hf.os.replace", fail_second_replace)
+        with expect_error(OSError, "simulated install failure"):
+            write_hf([("a", a), ("b", b)], self.LAYOUT, nested, np.float32, max_shard_size=40)
+        assert not (tmp_path / "fresh_a").exists()
 
     def test_validates_hf_source_dir_and_preserves_prior_export_on_error(self, tmp_path, expect_error):
         src = tmp_path / "src"
@@ -1398,6 +1425,24 @@ class TestExportHfFromCheckpointValidation:
         with expect_error(ValueError, "saved as I32"):
             export_hf_from_checkpoint(ckpt, build_layout, tmp_path / "out")
         assert seen == ["a"]
+
+        # A callable object with .hf_layout (e.g. a model) dispatches to .hf_layout, not __call__.
+        seen.clear()
+
+        class CallableModelWithLayout:
+            def __call__(self, *args, **kwargs):
+                raise AssertionError("should dispatch to hf_layout, not __call__")
+
+            def hf_layout(self, names):
+                seen.extend(sorted(names))
+                return {"a": HfTensors((HfTensor("a.weight", (4, 2)),))}
+
+        with expect_error(ValueError, "saved as I32"):
+            export_hf_from_checkpoint(ckpt, CallableModelWithLayout(), tmp_path / "out")
+        assert seen == ["a"]
+
+        with expect_error(TypeError, "layout must be a mapping"):
+            export_hf_from_checkpoint(ckpt, "not-a-layout", tmp_path / "out")
 
 
 def loaded_model(directory, dtype=ml_dtypes.bfloat16, stored=None, **config_overrides):

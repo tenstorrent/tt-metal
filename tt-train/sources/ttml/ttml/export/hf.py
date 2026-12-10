@@ -21,7 +21,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Protocol
 
 import ml_dtypes
 import numpy as np
@@ -190,7 +190,10 @@ def write_hf(
                     if source.is_file():
                         shutil.copy2(source, staging_path / file_name)
 
+            created_out = not resolved_out.exists()
             out_path.mkdir(parents=True, exist_ok=True)
+            if created_out:
+                created_parents.insert(0, resolved_out)
             staged_files = list(staging_path.iterdir())
             new_names = {staged_file.name for staged_file in staged_files}
             # A previous export's shards would be loaded alongside these.
@@ -238,6 +241,11 @@ def write_hf(
     return out_path
 
 
+class _HfLayoutProvider(Protocol):
+    def hf_layout(self, parameter_names: Iterable[str] | None = None) -> Mapping[str, HfTensors]:
+        ...
+
+
 def export_hf(
     model: Any,
     out_dir: str | os.PathLike,
@@ -271,6 +279,8 @@ def export_hf(
         if not callable(layout_fn):
             raise TypeError(f"{type(model).__name__} does not define hf_layout(); pass layout explicitly")
         layout = layout_fn()
+    if not isinstance(layout, Mapping):
+        raise TypeError(f"layout must be a mapping of parameter names to HfTensors, got {type(layout).__name__}")
     check_fsdp_resharded(model)
     parameters = model.parameters()
     _refuse_unmapped(parameters, layout)
@@ -300,7 +310,7 @@ def export_hf(
 
 def export_hf_from_checkpoint(
     ckpt_dir: str | os.PathLike,
-    layout: Mapping[str, HfTensors] | Callable[[Iterable[str]], Mapping[str, HfTensors]] | Any,
+    layout: Mapping[str, HfTensors] | Callable[[Iterable[str]], Mapping[str, HfTensors]] | _HfLayoutProvider,
     out_dir: str | os.PathLike,
     hf_source_dir: str | os.PathLike | None = None,
     max_shard_size: int | str = "5GB",
@@ -308,7 +318,7 @@ def export_hf_from_checkpoint(
 ) -> Path:
     """Write the model parameters of the dcp checkpoint at *ckpt_dir* as a HuggingFace model directory, on the host
     with no device: the offline counterpart of ``export_hf``, for a run sharded over many devices or hosts. *layout*
-    is the model's layout mapping, a callable ``parameter_names -> layout``, or a model config providing
+    is the model's layout mapping, a callable ``parameter_names -> layout``, or a model/config providing
     ``.hf_layout(parameter_names)``. By default the weights keep the dtype they were saved in. A fused parameter's
     segments, as the checkpoint recorded them, must agree with *layout* (``check_fused_layout``)."""
     from ttml.distributed_checkpointing import iter_canonical, read_index
@@ -319,12 +329,21 @@ def export_hf_from_checkpoint(
         for key, entry in read_index(str(ckpt_dir)).entries.items()
         if key.startswith(MODEL_PREFIX) and entry.role == "param"
     }
-    if callable(layout):
-        resolved_layout = layout(tuple(params))
+    if isinstance(layout, Mapping):
+        resolved_layout = layout
     elif callable(getattr(layout, "hf_layout", None)):
         resolved_layout = layout.hf_layout(tuple(params))
+    elif callable(layout):
+        resolved_layout = layout(tuple(params))
     else:
-        resolved_layout = layout
+        raise TypeError(
+            "layout must be a mapping, a callable, or provide hf_layout(parameter_names); "
+            f"got {type(layout).__name__}"
+        )
+    if not isinstance(resolved_layout, Mapping):
+        raise TypeError(
+            f"layout must resolve to a mapping of parameter names to HfTensors, got {type(resolved_layout).__name__}"
+        )
     _refuse_unmapped(params, resolved_layout, caller="export_hf_from_checkpoint")
     if missing := sorted(set(resolved_layout) - set(params)):
         raise RuntimeError(f"the checkpoint has no parameters {missing}")
