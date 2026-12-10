@@ -3,7 +3,8 @@
 
 """Element-wise binary with Dest fed back in as an operand."""
 
-from typing import TYPE_CHECKING, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Optional, Sequence, Tuple
 
 from helpers.llk_params import (
     EltwiseBinaryReuseDestType,
@@ -18,6 +19,19 @@ from .eltwise import EltwiseBinaryGolden
 if TYPE_CHECKING:
     # Annotation only, since arch imports this module.
     from ..arch import Arch
+
+
+@dataclass(frozen=True)
+class ReuseDestLayout:
+    """``inner_dim`` input tiles fold into each output tile.
+
+    The inputs one output tile consumes are strided by
+    ``output_tiles_in_block`` rather than contiguous, because the kernel walks
+    a block at a time.
+    """
+
+    inner_dim: int = 1
+    output_tiles_in_block: int = 1
 
 
 class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
@@ -48,21 +62,18 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
         self.reuse_dest_type = reuse_dest_type
         self.op_name = f"reuse_dest:{operation.name.lower()}"
 
-    #: ``inner_dim`` input tiles fold into each output tile. The inputs one
-    #: output tile consumes are strided by ``output_tiles_in_block`` rather
-    #: than contiguous, because the kernel walks a block at a time.
-    LAYOUT_ARGUMENTS: Mapping[str, int] = {"inner_dim": 1, "output_tiles_in_block": 1}
+    LAYOUT = ReuseDestLayout
 
     #: One operand comes from Dest, so the device never unpacks most of the
     #: other operand's tiles, and neither does this.
     READS_EVERY_INPUT = False
 
     def tile_grid(
-        self, layout: Mapping[str, int], operand_tiles: Sequence[int]
+        self, layout: ReuseDestLayout, operand_tiles: Sequence[int]
     ) -> Tuple[int, int]:
         """``inner_dim`` input tiles per output tile, walked a block at a time."""
-        inner_dim = layout["inner_dim"]
-        output_tiles_in_block = layout["output_tiles_in_block"]
+        inner_dim = layout.inner_dim
+        output_tiles_in_block = layout.output_tiles_in_block
         # The fold indexes inputs by block, so a short block would skip tiles
         # or read past the end rather than fail.
         if inner_dim <= 0 or output_tiles_in_block <= 0:
@@ -96,7 +107,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
                 f"the plain element-wise binary golden."
             )
         inner_dim = cfg.tiles_per_output
-        output_tiles_in_block = cfg.layout["output_tiles_in_block"]
+        output_tiles_in_block = cfg.layout.output_tiles_in_block
         chain = Chain()
         for out in range(cfg.output_tiles):
             dest = Dest(out)

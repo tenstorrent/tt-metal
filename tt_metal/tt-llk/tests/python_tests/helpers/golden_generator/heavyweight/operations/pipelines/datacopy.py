@@ -3,13 +3,13 @@
 
 """Datacopy."""
 
-from typing import Mapping, Sequence, Tuple
+from typing import Sequence, Tuple
 
 from helpers.data_format_inference import unpacks_to_dest
 
 from ...data_transfer_blocks.data_transfer_blocks import DEST_32_BIT_FORMATS
 from ..chain import Chain, Dest, In, Out, Reg
-from ..golden import Golden, OpConfig
+from ..golden import FoldLayout, Golden, OpConfig
 
 
 class DataCopyGolden(Golden):
@@ -22,14 +22,14 @@ class DataCopyGolden(Golden):
     op_name = "datacopy"
 
     def tile_grid(
-        self, layout: Mapping[str, int], operand_tiles: Sequence[int]
+        self, layout: FoldLayout, operand_tiles: Sequence[int]
     ) -> Tuple[int, int]:
         """One output tile per input tile. A copy folds nothing into Dest."""
-        if layout["num_tiles_per_output"] != 1:
+        if layout.num_tiles_per_output != 1:
             raise ValueError(
                 f"{type(self).__name__} copies each tile on its own and does "
                 f"not fold tiles into one Dest, so num_tiles_per_output must "
-                f"be 1, got {layout['num_tiles_per_output']}"
+                f"be 1, got {layout.num_tiles_per_output}"
             )
         return super().tile_grid(layout, operand_tiles)
 

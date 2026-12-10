@@ -225,7 +225,7 @@ the chain is *built* from, fixed before it runs. Data flows through `Registers`.
 | `geometry` | `{}` | `num_faces`, `face_r_dim`; spread as `**cfg.geometry` into every codec call. |
 | `tiles_per_output` | `1` | Input tiles folded into one output tile. *How* they fold is the operation's business. |
 | `output_tiles` | `1` | Output tiles the chain produces, one `Out` slot each. |
-| `layout` | the op's defaults | The op's `LAYOUT_ARGUMENTS` as the run passed them, for a chain whose indexing needs more than the two counts above (matmul's `ct_dim`, reuse-dest's `output_tiles_in_block`). |
+| `layout` | `FoldLayout()` | An instance of the op's `LAYOUT` as the run passed it, read as attributes (`cfg.layout.ct_dim`), for a chain whose indexing needs more than the two counts above (matmul's `ct_dim`, reuse-dest's `output_tiles_in_block`). |
 | `relu_type` | `NoRelu` | Packer ReLU. |
 | `relu_threshold` | `0.0` | Narrowed to the packer register's 16 bits before comparison. |
 | `edge_mask` | `None` | `PackEdgeMask`. |
@@ -239,7 +239,7 @@ the chain is *built* from, fixed before it runs. Data flows through `Registers`.
 | `op_name` | Used as the math step's trace name. |
 | `Golden(arch=None, blocks=None)` | `blocks` overrides the profile's blocks, for a test driving one architecture's op through another's. Raises a pointed `TypeError` if neither is given, so using an arch-independent class by accident fails loudly. |
 | `build_chain(cfg)` | **Abstract.** Every op declares its own pipeline, **over every output tile**: output tile `t` packs into `Out(t)`, and the chain names the `In(operand, tile)` slots it reads. Which inputs feed which output is the chain's to say, so no op overrides `run`. |
-| `LAYOUT_ARGUMENTS` | `run`'s keyword arguments that shape the tile grid, with defaults: `num_tiles_per_output` here, `rt_dim`/`ct_dim`/`kt_dim` for matmul, `inner_dim`/`output_tiles_in_block` for reuse-dest. |
+| `LAYOUT` | The frozen dataclass of the op's tile grid: `FoldLayout` (`num_tiles_per_output`) here, `MatmulLayout` (`rt_dim`, `ct_dim`, `kt_dim`) for matmul, `ReuseDestLayout` (`inner_dim`, `output_tiles_in_block`) for reuse-dest. Its fields, with their defaults, are `run`'s keyword arguments that shape the grid. |
 | `tile_grid(layout, operand_tiles)` | Checks the operands fit the layout and returns `(tiles_per_output, output_tiles)`. The default folds `num_tiles_per_output` consecutive tiles of every operand, so operands must be the same size. |
 | `READS_EVERY_INPUT` | `True`: `run` refuses a staged input tile the chain never reads. Reuse-dest says `False`, because one operand comes from Dest and the device never unpacks most of the other's tiles either. |
 | `source(operand, tile=0)` | The `In` slot holding one tile of one operand: `In(0)`, `In(1)`, then `In(0, 1)`, `In(0, 2)`. |
@@ -285,7 +285,7 @@ op:
 2. run the chain once
 3. unpack the `Out` tiles in order
 
-The op shapes the run only through `LAYOUT_ARGUMENTS`, `tile_grid` and its chain.
+The op shapes the run only through `LAYOUT`, `tile_grid` and its chain.
 
 | Argument | Notes |
 |---|---|
@@ -298,7 +298,7 @@ The op shapes the run only through `LAYOUT_ARGUMENTS`, `tile_grid` and its chain
 | `dense_layout` | Say `True` if tensor stimuli came from `use_dense_tile_dimensions=True`. An L1 image states its own layout. |
 | `trace` | List to collect `StageRecord`s. |
 | `dest_out` | List to collect each output tile's Dest before the pack, to show beside a packed-output mismatch. |
-| `**kwargs` | The op's `LAYOUT_ARGUMENTS` (`num_tiles_per_output`, `rt_dim`, `inner_dim` and so on), then the pack effects forwarded into `OpConfig`: `relu_type`, `relu_threshold`, `edge_mask`, `stoch_rnd`. Anything else is a `TypeError` naming both lists. |
+| `**kwargs` | The fields of the op's `LAYOUT` (`num_tiles_per_output`, `rt_dim`, `inner_dim` and so on), then the pack effects forwarded into `OpConfig`: `relu_type`, `relu_threshold`, `edge_mask`, `stoch_rnd`. Anything else is a `TypeError` naming both lists. |
 
 > Do **not** pre-quantize stimuli to the output lattice. The stimuli and the
 > golden go through the same packer, so they land on the same lattice by
@@ -446,7 +446,7 @@ lands on the wrong operand. Wormhole and Blackhole are that case: they split
 
 ### Multi-tile operands
 
-`rt_dim`, `ct_dim` and `kt_dim` are matmul's `LAYOUT_ARGUMENTS`. A is
+`rt_dim`, `ct_dim` and `kt_dim` are the fields of matmul's `MatmulLayout`. A is
 `rt_dim x kt_dim` tiles and B is `kt_dim x ct_dim`, each row-major over its tile
 grid, and `tile_grid` refuses operands of any other size. Output tile `(r, c)`
 reads A's tile `(r, k)`, which is `In(0, r * kt_dim + k)`, and B's `(k, c)`,
@@ -561,7 +561,7 @@ than carrying full precision through the loop.
 
 ### Layout: `inner_dim` and `output_tiles_in_block`
 
-Reuse-dest's `LAYOUT_ARGUMENTS`, because the kernel walks a block at a time.
+The fields of reuse-dest's `ReuseDestLayout`, because the kernel walks a block at a time.
 
 | Argument | Notes |
 |---|---|
