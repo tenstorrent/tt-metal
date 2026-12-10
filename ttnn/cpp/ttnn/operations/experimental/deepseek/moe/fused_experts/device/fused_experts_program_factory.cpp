@@ -2574,6 +2574,7 @@ ProgramDescriptor build_program_descriptor(
             router_piece_tiles,
             router_tile_bytes,
             sem_input_id,
+            batch,  // token rows: each scored, ranked and top-k'd on its own ((batch x 32) tiles)
         };
         TensorAccessorArgs(*router_bias_buffer).append_to(router_reader_ct_args);
         TensorAccessorArgs(*router_weight_buffer).append_to(router_reader_ct_args);

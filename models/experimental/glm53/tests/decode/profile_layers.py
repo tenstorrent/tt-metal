@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Device-profile whole decoder layers per op on one stage: ``forward_row`` (the decode step's residual-row path) of
 the layers ``GLM53_PROFILE_LAYER_IDS`` (default ``2,6``: the dense layer 2 and the MoE layer 6, both running their own
-indexer) at position ``GLM53_PROFILE_POS`` (default 4095: sparse, 4096 keys scored, index_topk rows attended), on a TP8
+indexer) at position ``GLM53_PROFILE_POS`` (default 4095: sparse, 4096 keys scored, index_topk rows attended; with ``GLM53_PROFILE_VERIFY=1`` the MTP verify
+step's ``forward_verify`` on two token rows at ``POS - 1, POS``), on a TP8
 column (``GLM53_PROFILE_TP=8``, default) or a TP4 row. Caches are empty: timing only.
 
 Markers as ``profile_decode.py`` (``summarize_decode_profile.py`` reads them): NEG starts a step, ABS a layer, LOG / SIN
@@ -23,9 +24,9 @@ import torch
 
 import ttnn
 from models.experimental.glm53.tests.helpers import PP_CACHE, SNAPSHOT
-from models.experimental.glm53.tt.common import TPContext, WeightLoader, row_mem
+from models.experimental.glm53.tt.common import TL, TPContext, WeightLoader, row_mem, verify_mem
 from models.experimental.glm53.tt.config import Glm53Config
-from models.experimental.glm53.tt.decode.attention import DecodeStep
+from models.experimental.glm53.tt.decode.attention import DecodeStep, VerifyStep
 from models.experimental.glm53.tt.decode.decoder_layer import GLM53DecoderLayer
 
 TP = int(os.environ.get("GLM53_PROFILE_TP", 8))
@@ -33,6 +34,7 @@ LAYER_IDS = [int(i) for i in os.environ.get("GLM53_PROFILE_LAYER_IDS", "2,6").sp
 POS = int(os.environ.get("GLM53_PROFILE_POS", 4095))
 STEPS = int(os.environ.get("GLM53_PROFILE_STEPS", 4))
 MAX_SEQ = int(os.environ.get("GLM53_PROFILE_MAX_SEQ", 8192))
+VERIFY = os.environ.get("GLM53_PROFILE_VERIFY", "0") == "1"  # the MTP verify step: forward_verify on two token rows
 
 
 def main():
@@ -49,20 +51,39 @@ def main():
     ctx = TPContext(dev)
     layers = [
         GLM53DecoderLayer(
-            ctx, cfg, i, LayerSource(i, SNAPSHOT, headers), WeightLoader(ctx, PP_CACHE, f"L{i}"), max_seq=MAX_SEQ
+            ctx,
+            cfg,
+            i,
+            LayerSource(i, SNAPSHOT, headers),
+            WeightLoader(ctx, PP_CACHE, f"L{i}"),
+            max_seq=MAX_SEQ,
+            verify=VERIFY,
         )
         for i in LAYER_IDS
     ]
     print(f"built layers {LAYER_IDS} ({', '.join('MoE' if l.is_moe else 'dense' for l in layers)}) on TP{TP}")
-    step = DecodeStep.make(ctx, cfg, POS)
-    x = ttnn.from_torch(
-        torch.randn(1, 1, 1, cfg.hidden_size) * 0.1,
-        dtype=ttnn.bfloat16,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        device=dev,
-        memory_config=row_mem(ctx, cfg.hidden_size),
-        mesh_mapper=ctx.replicate(),
-    )
+    d = cfg.hidden_size
+    if VERIFY:  # rows POS - 1, POS: the same keys as the one-token step at POS
+        step = VerifyStep.make(ctx, cfg, POS - 1)
+        x = ttnn.from_torch(
+            torch.randn(1, 1, 2, d) * 0.1,
+            dtype=ttnn.bfloat16,
+            layout=TL,
+            tile=ttnn.Tile([2, 32]),
+            device=dev,
+            memory_config=verify_mem(ctx, d, 2),
+            mesh_mapper=ctx.replicate(),
+        )
+    else:
+        step = DecodeStep.make(ctx, cfg, POS)
+        x = ttnn.from_torch(
+            torch.randn(1, 1, 1, d) * 0.1,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=dev,
+            memory_config=row_mem(ctx, d),
+            mesh_mapper=ctx.replicate(),
+        )
     marker_src = ttnn.to_layout(ctx.upload(torch.zeros(32, 32)), ttnn.TILE_LAYOUT)
 
     def mark(op):
@@ -78,16 +99,22 @@ def main():
         return wrapped
 
     for layer in layers:
-        layer.attn.forward = bracket(layer.attn.forward)
-        layer.mlp.decode_partial = bracket(layer.mlp.decode_partial)
+        if VERIFY:
+            layer.attn.forward_verify = bracket(layer.attn.forward_verify)
+            layer.mlp.decode_rows = bracket(layer.mlp.decode_rows)
+        else:
+            layer.attn.forward = bracket(layer.attn.forward)
+            layer.mlp.decode_partial = bracket(layer.mlp.decode_partial)
+            if hasattr(layer.mlp, "decode_row"):  # the single-op MoE's
+                layer.mlp.decode_row = bracket(layer.mlp.decode_row)
 
     for _ in range(STEPS):
         mark(ttnn.neg)
         for layer in layers:
             mark(ttnn.abs)
-            layer.forward_row(x, None, step)
+            (layer.forward_verify if VERIFY else layer.forward_row)(x, None, step)
         ttnn.synchronize_device(dev)
-    print(f"profiled TP{TP} layers {LAYER_IDS}, {STEPS} steps at position {POS}")
+    print(f"profiled TP{TP} {'verify' if VERIFY else 'one-token'} layers {LAYER_IDS}, {STEPS} steps at position {POS}")
     ttnn.ReadDeviceProfiler(dev)
     time.sleep(2)
     os._exit(0)  # closing the mesh with the device profiler on hangs; the data is on disk (mid-run dump)

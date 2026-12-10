@@ -14,10 +14,13 @@
 // 0's result a function of row 0 alone, so the other rows (whatever they hold) never reach the outputs. Every switch
 // between the 1x32 and 32x32 tiles, or between CB formats, reconfigures the packer's tile dims too
 // (pack_reconfig_data_format<true>): a format-only reconfig keeps the previous tile's face layout.
+// tokens T > 1: rows 0..T-1 are the tokens (the reader zeroes the rest) and each norm's scale is per row: diag(G) of
+// G = sum_t x_t @ x_t^T, spread along each row as (G * I) @ ONES, then scaled elementwise.
 
 #include <cstdint>
 
 #include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
 #include "api/compute/bcast.h"
@@ -35,47 +38,6 @@ constexpr uint32_t CB_X = 0, CB_W1 = 1, CB_P1_OUT = 2, CB_QA = 4, CB_WQB = 5, CB
                    CB_ROT = 9, CB_A = 10, CB_PART = 11, CB_CS = 12, CB_TRANS = 13, CB_Q_OUT = 14, CB_KV = 15,
                    CB_GAMMA = 16, CB_SCALE_KV = 17, CB_KV_OUT = 18, CB_IK = 20, CB_IKN = 21, CB_ONES = 22, CB_MEAN = 23,
                    CB_KC = 24, CB_SCALE_IK = 25, CB_IK_OUT = 26, CB_QN = 28, CB_WUK = 29, CB_A_OUT = 30, CB_IDENT = 31;
-
-// scale_cb[0][0] = rsqrt(sum over tiles [0, count) of src's row 0 squared * inv_n + eps), as matmul(src, src^T)
-// accumulated: (src @ src^T)[0][0] is row 0's dot product with itself.
-template <uint32_t count>
-ALWI void rms_scale(uint32_t src, uint32_t scale_cb, uint32_t inv_n_bits, uint32_t eps_bits) {
-    CircularBuffer out(scale_cb);
-    reconfig_full_operand(src, src);
-    pack_reconfig_data_format<true>(scale_cb);
-    matmul_init(src, src, /*transpose=*/1);
-    out.reserve_back(1);
-    tile_regs_acquire();
-    for (uint32_t t = 0; t < count; ++t) {
-        matmul_tiles(src, src, t, t, 0);
-    }
-    binop_with_scalar_tile_init();
-    mul_unary_tile(0, inv_n_bits);
-    add_unary_tile(0, eps_bits);
-    rsqrt_tile_init();
-    rsqrt_tile(0);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_tile(0, scale_cb);
-    tile_regs_release();
-    out.push_back(1);
-}
-
-// out_cb += src[idx] * scale_cb[0][0].
-ALWI void scale_tile(uint32_t src, uint32_t idx, uint32_t scale_cb, uint32_t out_cb) {
-    CircularBuffer out(out_cb);
-    reconfig_full_operand(src, scale_cb);
-    pack_reconfig_data_format<true>(out_cb);
-    mul_bcast_scalar_init(src, scale_cb);
-    out.reserve_back(1);
-    tile_regs_acquire();
-    mul_tiles_bcast_scalar(src, scale_cb, idx, 0, 0);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_tile(0, out_cb);
-    tile_regs_release();
-    out.push_back(1);
-}
 
 // out_cb += op(a[ia], b[ib]) for an elementwise mul / add / sub.
 enum class Bin { Mul, Add, Sub };
@@ -103,6 +65,90 @@ ALWI void binary_tile(uint32_t a, uint32_t ia, uint32_t b, uint32_t ib, uint32_t
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(0, out_cb);
+    tile_regs_release();
+    out.push_back(1);
+}
+
+// out_cb += src[idx] * scale_cb[0][0] (tokens > 1: * scale_cb elementwise, the per-row scales).
+template <uint32_t tokens>
+ALWI void scale_tile(uint32_t src, uint32_t idx, uint32_t scale_cb, uint32_t out_cb) {
+    if constexpr (tokens > 1) {
+        binary_tile<Bin::Mul>(src, idx, scale_cb, 0, out_cb);
+        return;
+    }
+    CircularBuffer out(out_cb);
+    reconfig_full_operand(src, scale_cb);
+    pack_reconfig_data_format<true>(out_cb);
+    mul_bcast_scalar_init(src, scale_cb);
+    out.reserve_back(1);
+    tile_regs_acquire();
+    mul_tiles_bcast_scalar(src, scale_cb, idx, 0, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, out_cb);
+    tile_regs_release();
+    out.push_back(1);
+}
+
+// tokens == 1: scale_cb[0][0] = rsqrt(sum over tiles [0, count) of src's row 0 squared * inv_n + eps), as
+// matmul(src, src^T) accumulated: (src @ src^T)[0][0] is row 0's dot product with itself.
+// tokens > 1: every column of scale_cb's row r = rsqrt(row r's sum of squares * inv_n + eps): R = rsqrt(|G| * inv_n +
+// eps) of G = sum src @ src^T on the whole tile in DEST (as tokens == 1 does on [0][0]; |G| keeps the cross-token
+// entries finite), into CB_TMP; R * I (CB_ROT); then @ ONES spreads each diagonal entry along its row. Every step
+// after DEST is exact on R's TF32 value, the operand the tokens == 1 scaling multiplies by too.
+template <uint32_t count, uint32_t tokens>
+ALWI void rms_scale(uint32_t src, uint32_t scale_cb, uint32_t inv_n_bits, uint32_t eps_bits) {
+    CircularBuffer out(scale_cb);
+    reconfig_full_operand(src, src);
+    pack_reconfig_data_format<true>(tokens > 1 ? CB_TMP : scale_cb);
+    matmul_init(src, src, /*transpose=*/1);
+    if constexpr (tokens > 1) {
+        CircularBuffer gram(CB_TMP), diag(CB_ROT);
+        gram.reserve_back(1);
+        tile_regs_acquire();
+        for (uint32_t t = 0; t < count; ++t) {
+            matmul_tiles(src, src, t, t, 0);
+        }
+        abs_tile_init();
+        abs_tile(0);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, inv_n_bits);
+        add_unary_tile(0, eps_bits);
+        rsqrt_tile_init();
+        rsqrt_tile(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, CB_TMP);
+        tile_regs_release();
+        gram.push_back(1);
+        gram.wait_front(1);
+        // R as the srcB operand here and below (matmul in0, the scaling's b), as tokens == 1's bcast-scalar
+        // multiply takes it: its fp32 -> TF32 conversion then matches
+        binary_tile<Bin::Mul>(CB_IDENT, 0, CB_TMP, 0, CB_ROT);
+        gram.pop_front(1);
+        diag.wait_front(1);
+        reconfig_full_operand(CB_ONES, CB_ROT);
+        pack_reconfig_data_format<true>(scale_cb);
+        matmul_init(CB_ROT, CB_ONES, /*transpose=*/0);
+        out.reserve_back(1);
+        tile_regs_acquire();
+        matmul_tiles(CB_ROT, CB_ONES, 0, 0, 0);
+        diag.pop_front(1);
+    } else {
+        out.reserve_back(1);
+        tile_regs_acquire();
+        for (uint32_t t = 0; t < count; ++t) {
+            matmul_tiles(src, src, t, t, 0);
+        }
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, inv_n_bits);
+        add_unary_tile(0, eps_bits);
+        rsqrt_tile_init();
+        rsqrt_tile(0);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, scale_cb);
     tile_regs_release();
     out.push_back(1);
 }
@@ -159,6 +205,7 @@ void kernel_main() {
     constexpr uint32_t t_a = get_named_compile_time_arg_val("t_a");
     constexpr uint32_t nope_t = get_named_compile_time_arg_val("nope_t");
     constexpr uint32_t ks = get_named_compile_time_arg_val("ks");  // phase-1 K split (1: whole columns)
+    constexpr uint32_t tokens = get_named_compile_time_arg_val("tokens");
 
     uint32_t arg = 0;
     const uint32_t num_p1 = get_arg_val<uint32_t>(arg++);
@@ -215,7 +262,9 @@ void kernel_main() {
                         matmul_tiles(CB_PART, CB_IDENT, i, 0, 0);
                     }
                     cb_part.pop_front(ks - 1);
-                    cb_ident.pop_front(1);
+                    if constexpr (tokens == 1) {  // tokens > 1: phase 2's norms use it too
+                        cb_ident.pop_front(1);
+                    }
                 }
             }
             tile_regs_commit();
@@ -231,11 +280,15 @@ void kernel_main() {
     if (num_q > 0 || num_kv > 0 || num_ik > 0) {
         cb_cs.wait_front(2 * rope_t);
         cb_trans.wait_front(1);
+        if constexpr (tokens > 1) {  // the per-row norms' identity and ones tiles, kept to the end of phase 2
+            CircularBuffer(CB_IDENT).wait_front(1);
+            CircularBuffer(CB_ONES).wait_front(1);
+        }
 
         // ---- phase 2: q ----
         if (num_q > 0) {
             cb_qa.wait_front(q_lora_t);
-            rms_scale<q_lora_t>(CB_QA, CB_SCALE_Q, inv_q_bits, eps_bits);
+            rms_scale<q_lora_t, tokens>(CB_QA, CB_SCALE_Q, inv_q_bits, eps_bits);
 
             cb_wqb.wait_front(q_lora_t * t_q);
             reconfig_full_operand(CB_WQB, CB_QA);
@@ -272,12 +325,12 @@ void kernel_main() {
                     rope = r < rope_t;
                 }
                 if (rope) {
-                    scale_tile(CB_MM, j, CB_SCALE_Q, CB_TMP);
+                    scale_tile<tokens>(CB_MM, j, CB_SCALE_Q, CB_TMP);
                     cb_tmp.wait_front(1);
                     rope_tile<rope_t>(CB_TMP, 0, r, CB_Q_OUT);
                     cb_tmp.pop_front(1);
                 } else {
-                    scale_tile(CB_MM, j, CB_SCALE_Q, CB_Q_OUT);
+                    scale_tile<tokens>(CB_MM, j, CB_SCALE_Q, CB_Q_OUT);
                 }
             }
             cb_mm.pop_front(num_q);
@@ -294,7 +347,7 @@ void kernel_main() {
                 num_latent += kv[s] < kv_lora_t ? 1u : 0u;
             }
             if (num_latent > 0) {
-                rms_scale<kv_lora_t>(CB_KV, CB_SCALE_KV, inv_kv_bits, eps_bits);
+                rms_scale<kv_lora_t, tokens>(CB_KV, CB_SCALE_KV, inv_kv_bits, eps_bits);
                 cb_skv.wait_front(1);
                 cb_gamma.wait_front(num_latent);
             }
@@ -304,7 +357,7 @@ void kernel_main() {
                 if (v < kv_lora_t) {
                     binary_tile<Bin::Mul>(CB_KV, v, CB_GAMMA, g++, CB_TMP);
                     cb_tmp.wait_front(1);
-                    scale_tile(CB_TMP, 0, CB_SCALE_KV, CB_KV_OUT);
+                    scale_tile<tokens>(CB_TMP, 0, CB_SCALE_KV, CB_KV_OUT);
                     cb_tmp.pop_front(1);
                 } else {
                     rope_tile<rope_t>(CB_KV, v, v - kv_lora_t, CB_KV_OUT);
@@ -346,12 +399,12 @@ void kernel_main() {
                 }
                 cb_mean.pop_front(1);
                 cb_kc.wait_front(ik_t);
-                rms_scale<ik_t>(CB_KC, CB_SCALE_IK, inv_ik_bits, ik_eps_bits);
+                rms_scale<ik_t, tokens>(CB_KC, CB_SCALE_IK, inv_ik_bits, ik_eps_bits);
                 cb_sik.wait_front(1);
                 cb_ikn.wait_front(2 * ik_t);
                 for (uint32_t s = 0; s < num_ik; ++s) {
                     const uint32_t u = ik[s];
-                    scale_tile(CB_KC, u, CB_SCALE_IK, CB_TMP);
+                    scale_tile<tokens>(CB_KC, u, CB_SCALE_IK, CB_TMP);
                     cb_tmp.wait_front(1);
                     binary_tile<Bin::Mul>(CB_TMP, 0, CB_IKN, u, CB_ROT);
                     cb_tmp.pop_front(1);
@@ -370,13 +423,19 @@ void kernel_main() {
                 cb_ikn.pop_front(2 * ik_t);
                 cb_sik.pop_front(1);
                 cb_kc.pop_front(ik_t);
-                cb_ones.pop_front(1);
+                if constexpr (tokens == 1) {
+                    cb_ones.pop_front(1);
+                }
                 cb_ik.pop_front(ik_t);
             }
         }
 
         cb_cs.pop_front(2 * rope_t);
         cb_trans.pop_front(1);
+        if constexpr (tokens > 1) {
+            CircularBuffer(CB_IDENT).pop_front(1);
+            CircularBuffer(CB_ONES).pop_front(1);
+        }
     }
 
     // ---- phase 3: absorb ----

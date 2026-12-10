@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Several-row block (h x 32 tiles) reader: exposes the resident input shard, builds the hub's ones tile and
-// fetches gamma as (h x 32) tiles with gamma in every row.
+// fetches gamma as (h x 32) tiles with gamma in every row (and exposes the resident residual shard, if any).
 
 #include <cstdint>
 
@@ -19,7 +19,9 @@ void kernel_main() {
     constexpr uint32_t w_tiles = get_compile_time_arg_val(4);
     constexpr uint32_t h = get_compile_time_arg_val(5);
     constexpr bool gamma_replicated = get_compile_time_arg_val(6) != 0;
-    constexpr auto weight_args = TensorAccessorArgs<7>();
+    constexpr bool has_residual = get_compile_time_arg_val(7) != 0;
+    constexpr uint32_t cb_res_id = get_compile_time_arg_val(8);  // the residual shard (aliased), with has_residual
+    constexpr auto weight_args = TensorAccessorArgs<9>();
 
     const uint32_t weight_addr = get_arg_val<uint32_t>(0);
     const uint32_t core_idx = get_arg_val<uint32_t>(1);
@@ -31,6 +33,11 @@ void kernel_main() {
     CircularBuffer cb_x(cb_x_id);
     cb_x.reserve_back(w_tiles);
     cb_x.push_back(w_tiles);
+    if constexpr (has_residual) {
+        CircularBuffer cb_res(cb_res_id);
+        cb_res.reserve_back(w_tiles);
+        cb_res.push_back(w_tiles);
+    }
 
     const auto weight_acc = TensorAccessor(weight_args, weight_addr);
     const uint32_t first_tile = core_idx * w_tiles;

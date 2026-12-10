@@ -67,7 +67,10 @@ Tensor matmul_decode(
     const std::optional<std::variant<float, Tensor>>& rms_norm_gamma = std::nullopt,
     float rms_norm_epsilon = 1.0e-6F,
     uint32_t rms_norm_group_size = 0,
-    const std::optional<tt::tt_metal::CoreRangeSet>& weight_core_grid = std::nullopt);
+    const std::optional<tt::tt_metal::CoreRangeSet>& weight_core_grid = std::nullopt,
+    bool swiglu = false,
+    std::optional<tt::tt_metal::MathFidelity> math_fidelity = std::nullopt,
+    const std::optional<std::vector<uint32_t>>& weight_shard_order = std::nullopt);
 
 // Decode matmul C = A @ B for large K and small N, with no activation gather and no global
 // synchronization. A is ROW_MAJOR WIDTH_SHARDED [M, K] (shard [M, Kc], M <= 32); B is TILE

@@ -121,9 +121,23 @@ void validate_sharded_rmsnorm_tensors(const ShardedRmsNormParams& attributes, co
     const auto& input = tensor_args.input_tensor;
     if (input.storage_type() == StorageType::DEVICE && row_block_height(input) > 0) {
         TT_FATAL(input.buffer() != nullptr, "sharded_rmsnorm: input_tensor must be allocated on device");
-        TT_FATAL(input.device()->arch() == tt::ARCH::BLACKHOLE, "sharded_rmsnorm: Blackhole architecture required");
+        TT_FATAL(
+            input.device()->arch() == tt::ARCH::BLACKHOLE || input.device()->arch() == tt::ARCH::WORMHOLE_B0,
+            "sharded_rmsnorm: Blackhole or Wormhole architecture required");
         TT_FATAL(input.dtype() == DataType::BFLOAT16, "sharded_rmsnorm: input_tensor must be BFLOAT16");
         validate_row_block(attributes, tensor_args);
+        if (tensor_args.residual.has_value()) {
+            // the fused residual add, rows of (h x 32) tiles: x + residual is normed and stored back into x
+            const auto& r = tensor_args.residual.value();
+            TT_FATAL(
+                r.storage_type() == StorageType::DEVICE && r.buffer() != nullptr && r.device() == input.device(),
+                "sharded_rmsnorm: residual must be allocated on the input's device");
+            TT_FATAL(
+                r.dtype() == input.dtype() && r.layout() == input.layout() &&
+                    r.tensor_spec().tile() == input.tensor_spec().tile() &&
+                    r.logical_shape() == input.logical_shape() && r.memory_config() == input.memory_config(),
+                "sharded_rmsnorm: residual must match input_tensor (dtype, tile, shape, memory config)");
+        }
         return;
     }
     const auto& weight = tensor_args.weight;
@@ -132,7 +146,7 @@ void validate_sharded_rmsnorm_tensors(const ShardedRmsNormParams& attributes, co
     TT_FATAL(input.buffer() != nullptr, "sharded_rmsnorm: input_tensor must be allocated on device");
     TT_FATAL(
         input.device()->arch() == tt::ARCH::BLACKHOLE || input.device()->arch() == tt::ARCH::WORMHOLE_B0,
-        "sharded_rmsnorm: Blackhole or Wormhole architecture required (the several-row mode: Blackhole only)");
+        "sharded_rmsnorm: Blackhole or Wormhole architecture required");
     TT_FATAL(input.dtype() == DataType::BFLOAT16, "sharded_rmsnorm: input_tensor must be BFLOAT16");
     TT_FATAL(
         input.layout() == Layout::TILE || input.layout() == Layout::ROW_MAJOR,

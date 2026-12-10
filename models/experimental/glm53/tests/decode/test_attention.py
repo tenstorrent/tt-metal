@@ -104,3 +104,94 @@ def test_mla_decode_matches_hf(tp_stage, seq_len) -> None:
             logger.info(f"T={seq_len} layer {layer}: {overlap:.2%} of the selected tokens are in HF's top-k")
             assert -1 not in got_idx, "a gathered row is not a cache row"
             assert overlap >= 0.98, f"layer {layer}: only {overlap:.2%} of the selection matches HF's"
+
+
+@pytest.mark.parametrize("seq_len", [200, 2049, 2080], ids=["dense", "boundary", "sparse"])
+def test_mla_verify_matches_hf(tp_stage, seq_len) -> None:
+    """The speculative verify step (``forward_verify``: the bonus token and the MTP draft in one pass, [2, 32] tiles
+    throughout, flash_mqa over S = 2 token rows) against HF's prefill outputs for the last two tokens. The caches hold
+    tokens 0 .. T - 3; one verify step decodes tokens T - 2 and T - 1, each over its own causal prefix (the draft sees
+    the bonus token's latent row and index key, written by the same step). ``boundary`` (T = 2049): the first token
+    attends all 2048 keys densely, the second selects 2048 of 2049."""
+    from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
+    from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaRotaryEmbedding
+
+    import ttnn
+    from models.experimental.glm53.reference.checkpoint import shard_headers
+    from models.experimental.glm53.tt.decode.attention import VerifyStep, token_tile
+    from models.experimental.glm53.tt.weights import LayerSource
+
+    torch.manual_seed(0)
+    ctx = TPContext(tp_stage)
+    cfg = Glm53Config.from_json(SNAPSHOT)
+    cfg_hf = GlmMoeDsaConfig.from_pretrained(str(SNAPSHOT))
+    cfg_hf._attn_implementation = "eager"
+    headers = shard_headers(SNAPSHOT)
+    src = {layer: LayerSource(layer, SNAPSHOT, headers) for layer in (FULL_LAYER, SHARED_LAYER)}
+    xs = {layer: torch.randn(seq_len, cfg.hidden_size).to(torch.bfloat16).float() for layer in src}
+
+    rotary = GlmMoeDsaRotaryEmbedding(cfg_hf)
+    pos_ids = torch.arange(seq_len)[None]
+    cos, sin = rotary(xs[FULL_LAYER][None], pos_ids)
+    mask = torch.full((seq_len, seq_len), torch.finfo(torch.float32).min).triu(1)[None, None]
+    with torch.no_grad():
+        hf_full = _hf_attention(cfg_hf, FULL_LAYER, src[FULL_LAYER])
+        out_f, _, topk = hf_full(xs[FULL_LAYER][None], (cos, sin), mask, position_ids=pos_ids)
+        hf_shared = _hf_attention(cfg_hf, SHARED_LAYER, src[SHARED_LAYER])
+        out_s, _, _ = hf_shared(xs[SHARED_LAYER][None], (cos, sin), mask, position_ids=pos_ids, prev_topk_indices=topk)
+    expected = {FULL_LAYER: out_f[0, -2:], SHARED_LAYER: out_s[0, -2:]}
+    del hf_full, hf_shared
+
+    full = GLM53MLADecode(
+        ctx, cfg, src[FULL_LAYER], WeightLoader(ctx, PP_CACHE, f"L{FULL_LAYER}"), max_seq=MAX_SEQ, verify=True
+    )
+    shared = GLM53MLADecode(
+        ctx,
+        cfg,
+        src[SHARED_LAYER],
+        WeightLoader(ctx, PP_CACHE, f"L{SHARED_LAYER}"),
+        max_seq=MAX_SEQ,
+        indexer_source=full,
+        verify=True,
+    )
+    for layer, module in ((FULL_LAYER, full), (SHARED_LAYER, shared)):
+        fill_attention_caches(module, ctx, cfg, src[layer], xs[layer], seq_len - 2)
+    step = VerifyStep.make(ctx, cfg, seq_len - 2)
+    for layer, module in ((FULL_LAYER, full), (SHARED_LAYER, shared)):
+        x = ttnn.from_torch(
+            xs[layer][-2:].reshape(1, 1, 2, -1),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            tile=token_tile(2),
+            device=ctx.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ctx.replicate(),
+        )
+        out = module.forward_verify(x, step)
+        assert out.get_tile().tile_shape[0] == 2
+        got = ctx.download(out).float().reshape(2, -1)[:, : cfg.hidden_size]
+        for t in range(2):
+            want = expected[layer][t]
+            passing, msg = comp_pcc(want, got[t], pcc=0.99)
+            rel = ((want - got[t]).norm() / want.norm()).item()
+            logger.info(
+                f"verify T={seq_len} layer {layer} ({cfg.indexer_types[layer]}) token {seq_len - 2 + t}: pcc {msg}, "
+                f"rel err {rel:.3e}"
+            )
+            assert passing, f"layer {layer} token {t}: verify output diverges from HF: {msg}"
+            assert rel < 0.1, f"layer {layer} token {t}: relative error {rel:.3e}"
+
+        if seq_len > cfg.index_topk:
+            # each token's selection, mapped back through the device's cache, against HF's top-k of that token
+            cache = ctx.download(module.kv_cache)[0, 0, :seq_len].to(torch.bfloat16)
+            row_of = {bytes(r.view(torch.int16).numpy()): i for i, r in enumerate(cache)}
+            sel = ctx.download(module.selected_v)[0, 0].to(torch.bfloat16)
+            for t in range(2):
+                n = min(seq_len - 1 + t, cfg.index_topk)  # token seq_len - 2 + t selects over seq_len - 1 + t keys
+                rows = sel[t * cfg.index_topk : t * cfg.index_topk + n]
+                got_idx = {row_of.get(bytes(r.view(torch.int16).numpy()), -1) for r in rows}
+                hf_idx = set(topk[0, seq_len - 2 + t].tolist()) - {-1}
+                overlap = len(got_idx & hf_idx) / len(hf_idx)
+                logger.info(f"verify T={seq_len} layer {layer} token {t}: {overlap:.2%} of HF's top-k selected")
+                assert -1 not in got_idx, "a gathered row is not a cache row"
+                assert overlap >= 0.98, f"layer {layer} token {t}: only {overlap:.2%} of the selection matches HF's"

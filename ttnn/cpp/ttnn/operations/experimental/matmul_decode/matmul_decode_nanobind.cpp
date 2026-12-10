@@ -55,7 +55,7 @@ void bind_matmul_decode_operation(nb::module_& mod) {
 
     ttnn::bind_function<"matmul_decode", "ttnn.experimental.">(
         mod,
-        R"doc(matmul_decode(input_tensor_a: ttnn.Tensor, input_tensor_b: ttnn.Tensor, *, partial_width_sharded: bool = False, dtype: Optional[ttnn.DataType] = None, output_mem_config: Optional[ttnn.MemoryConfig] = None, prefetcher_pipes: List[ttnn.experimental.PrefetcherPipe] = [], prefetch_k_blocks: int = 1, packed_weight: Optional[ttnn.experimental.MatmulDecodePackedWeightSpec] = None, all_gather: bool = False, mesh_coords: Optional[list[ttnn.MeshCoordinate]] = None, ring_gather: bool = False, output_core_grid: Optional[ttnn.CoreRangeSet] = None, output_mcast_two_hub: bool = False, rms_norm: bool = False, rms_norm_gamma: Optional[Union[float, ttnn.Tensor]] = None, rms_norm_epsilon: float = 1e-6, rms_norm_group_size: int = 0, weight_core_grid: Optional[ttnn.CoreRangeSet] = None) -> ttnn.Tensor
+        R"doc(matmul_decode(input_tensor_a: ttnn.Tensor, input_tensor_b: ttnn.Tensor, *, partial_width_sharded: bool = False, dtype: Optional[ttnn.DataType] = None, output_mem_config: Optional[ttnn.MemoryConfig] = None, prefetcher_pipes: List[ttnn.experimental.PrefetcherPipe] = [], prefetch_k_blocks: int = 1, packed_weight: Optional[ttnn.experimental.MatmulDecodePackedWeightSpec] = None, all_gather: bool = False, mesh_coords: Optional[list[ttnn.MeshCoordinate]] = None, ring_gather: bool = False, output_core_grid: Optional[ttnn.CoreRangeSet] = None, output_mcast_two_hub: bool = False, rms_norm: bool = False, rms_norm_gamma: Optional[Union[float, ttnn.Tensor]] = None, rms_norm_epsilon: float = 1e-6, rms_norm_group_size: int = 0, weight_core_grid: Optional[ttnn.CoreRangeSet] = None, swiglu: bool = False, math_fidelity: Optional[ttnn.MathFidelity] = None, weight_shard_order: Optional[List[int]] = None) -> ttnn.Tensor
 
         Returns the matrix product of two tensors.
 
@@ -178,6 +178,14 @@ void bind_matmul_decode_operation(nb::module_& mod) {
                 hub-mode only: each B core already holds the full A, so the reader fills
                 `full_in0` from the local shard (treated as 1x32 tiles) instead of gathering
                 K-slices. `ring_gather` is rejected.
+            swiglu (bool, optional): full-width only: each weight core's slab is its ``[gate | up]``
+                column halves and the core writes ``silu(gate) * up``, so the output is ``[M, N / 2]``.
+                Defaults to False.
+            math_fidelity (ttnn.MathFidelity, optional): the FPU fidelity of the block-matmul fallback
+                (no custom_mm, e.g. Wormhole). Defaults to HiFi4. custom_mm always runs LoFi.
+            weight_shard_order (List[int], optional): with a DRAM weight read by the op (`weight_core_grid`),
+                weight core ``p`` (row-major) reads ND shard ``weight_shard_order[p]`` instead of shard ``p``: a
+                permutation of the shard ids that lets the host place each core's slab in a DRAM bank near it.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -201,7 +209,10 @@ void bind_matmul_decode_operation(nb::module_& mod) {
         nb::arg("rms_norm_gamma") = nb::none(),
         nb::arg("rms_norm_epsilon") = 1.0e-6F,
         nb::arg("rms_norm_group_size") = 0,
-        nb::arg("weight_core_grid") = nb::none());
+        nb::arg("weight_core_grid") = nb::none(),
+        nb::arg("swiglu") = false,
+        nb::arg("math_fidelity") = nb::none(),
+        nb::arg("weight_shard_order") = nb::none());
 
     ttnn::bind_function<"matmul_decode_large_k", "ttnn.experimental.">(
         mod,

@@ -110,3 +110,49 @@ def test_sharded_rmsnorm_residual_wh(stage, cores, out_form):
         assert (got_x - acc.reshape(1, -1)).abs().max() <= 1e-2 * acc.abs().max(), f"step {step}: x += r"
         assert pcc(got_y, want_y) > 0.99995, f"step {step}: norm pcc {pcc(got_y, want_y):.6f}"
         acc = got_x.reshape(1, 1, 1, D)
+
+
+@pytest.mark.parametrize("cores", [16, 64])
+@pytest.mark.parametrize("out_form", ["tile_sharded", "tile_dram", "rm_dram"])
+@pytest.mark.parametrize("residual", [False, True], ids=["plain", "residual"])
+def test_sharded_rmsnorm_rows_wh(stage, cores, out_form, residual):
+    """The MTP verify step's residual stream: two token rows [1, 1, 2, D] in [2, 32] tiles, WIDTH_SHARDED in L1, each
+    row normed on its own (the several-row mode, Wormhole port); with ``residual`` the fused ``x += r`` in place first,
+    three steps in a row (the program cache path re-points the input, residual and output buffers)."""
+    ctx = TPContext(stage)
+    dev = ctx.device
+    torch.manual_seed(cores)
+    rows = 2
+    tile = ttnn.Tile([rows, 32])
+    up = lambda t, layout, m, tl=None: ttnn.from_torch(
+        t, dtype=ttnn.bfloat16, layout=layout, tile=tl, device=dev, memory_config=m, mesh_mapper=ctx.replicate()
+    )
+    down = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float().reshape(-1, D)[:rows]
+    mem = sharded(dev, cores, rows)
+    x = (torch.randn(1, 1, rows, D) * torch.tensor([3.0, 0.2]).reshape(1, 1, rows, 1) + 0.5).to(torch.bfloat16)
+    g = (torch.rand(1, 1, 1, D) + 0.5).to(torch.bfloat16)
+    xt = up(x, ttnn.TILE_LAYOUT, mem, tile)
+    gt = up(g, ttnn.TILE_LAYOUT, ttnn.DRAM_MEMORY_CONFIG)
+    out_layout = ttnn.ROW_MAJOR_LAYOUT if out_form.startswith("rm") else ttnn.TILE_LAYOUT
+    out_mem = mem if out_form == "tile_sharded" else ttnn.DRAM_MEMORY_CONFIG
+    acc = x.float().reshape(rows, D)
+    for step in range(3 if residual else 2):
+        kw = {}
+        if residual:
+            r = (torch.randn(1, 1, rows, D) * 0.5).to(torch.bfloat16)
+            kw["residual"] = up(r, ttnn.TILE_LAYOUT, mem, tile)
+            acc = (acc + r.float().reshape(rows, D)).to(torch.bfloat16).float()  # the device rounds the sum to bf16
+        y = ttnn.experimental.deepseek.sharded_rmsnorm(
+            xt, gt, epsilon=EPS, memory_config=out_mem, output_layout=out_layout, **kw
+        )
+        if out_layout == ttnn.TILE_LAYOUT:
+            assert y.get_tile().tile_shape == [rows, 32], y.get_tile().tile_shape
+        got_y = down(y)
+        want_y = reference(acc.reshape(1, 1, rows, D), g).reshape(rows, D)
+        for j in range(rows):
+            p = pcc(got_y[j : j + 1], want_y[j : j + 1])
+            assert p > 0.99995, f"step {step} row {j}: norm pcc {p:.6f}"
+        if residual:
+            got_x = down(xt)
+            assert (got_x - acc).abs().max() <= 1e-2 * acc.abs().max(), f"step {step}: x += r"
+            acc = got_x

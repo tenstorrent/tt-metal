@@ -46,7 +46,8 @@ std::vector<ttnn::Tensor> qkv_decode(
     const std::optional<ttnn::Tensor>& idx_q_replica,
     uint32_t cluster_axis,
     bool qkv_a_split,
-    const std::optional<ttnn::Tensor>& w_uk) {
+    const std::optional<ttnn::Tensor>& w_uk,
+    uint32_t num_tokens) {
     using namespace ttnn::operations::experimental::deepseek::mla::qkv_decode;
     return ttnn::prim::mla_qkv_decode(
         operation_attributes_t{
@@ -66,7 +67,8 @@ std::vector<ttnn::Tensor> qkv_decode(
             .idx_gather = idx_q_replica.has_value(),
             .qkv_a_split = qkv_a_split,
             .cluster_axis = cluster_axis,
-            .absorb = w_uk.has_value()},
+            .absorb = w_uk.has_value(),
+            .num_tokens = num_tokens},
         tensor_args_t{
             .x = x,
             .w_qkv_a = precomputed_qkv_a ? std::nullopt : std::optional<ttnn::Tensor>(w_qkv_a),

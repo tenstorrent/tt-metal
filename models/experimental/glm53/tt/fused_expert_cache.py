@@ -65,6 +65,8 @@ def dump_atomic(tensor, path: str, scratch: Optional[str] = None) -> None:
     """Write ``tensor`` to ``path`` through a temporary name, so an interrupted write leaves no truncated file."""
     import ttnn
 
-    tmp = os.path.join(scratch, os.path.basename(path)) if scratch else f"{path}.tmp{os.getpid()}"
+    # the temporary name keeps the .tensorbin suffix: a LOCAL dump refuses any other
+    stem = path[: -len(".tensorbin")] if path.endswith(".tensorbin") else path
+    tmp = os.path.join(scratch, os.path.basename(path)) if scratch else f"{stem}.tmp{os.getpid()}.tensorbin"
     ttnn.dump_tensor(tmp, tensor, mode=ttnn.DumpTensorMode.LOCAL)  # this host's cache, no other rank involved
     os.replace(tmp, path)

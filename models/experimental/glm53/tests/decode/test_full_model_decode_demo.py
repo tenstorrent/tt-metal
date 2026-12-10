@@ -53,6 +53,13 @@ MAX_NEW = int(os.environ.get("GLM53_MAX_NEW_TOKENS", 128))
 MAX_SEQ = int(os.environ.get("GLM53_MAX_SEQ", 4096))
 AHEAD = int(os.environ.get("GLM53_AHEAD", 32))
 STAGES_PER_RANK = os.environ.get("GLM53_STAGES_PER_RANK")
+STAGE_STARTS = os.environ.get("GLM53_STAGE_STARTS")
+# GLM53_MTP: "1" -- speculative decode with the MTP head (layer 78) on the last stage: every step verifies the
+# previous step's draft, committing one or two tokens (two-token steps throughout, the prompt two tokens a step);
+# "score" -- the one-token step with the MTP head drafting alongside, its drafts only scored.
+MTP_MODE = os.environ.get("GLM53_MTP", "0")
+assert MTP_MODE in ("0", "1", "score"), MTP_MODE
+MTP, VERIFY = MTP_MODE != "0", MTP_MODE == "1"
 PROMPT = "Write a short paragraph explaining why the sky is blue, for a curious ten year old."
 
 
@@ -64,7 +71,8 @@ def test_full_model_decode_demo(request) -> None:
 
     stages = request.getfixturevalue("stages" if TP == 4 else "column_stages")
     cfg = Glm53Config.from_json(SNAPSHOT)
-    n_stages = -(-N_LAYERS // PER_STAGE)
+    split = stage_layers(cfg, N_LAYERS, PER_STAGE, VERIFY)
+    n_stages = len(split)
     stage_ranks, rank = assign_stages(n_stages, len(stages))
     mine = [s for s, r in enumerate(stage_ranks) if r == rank]
     is_last = n_stages - 1 in mine
@@ -76,7 +84,7 @@ def test_full_model_decode_demo(request) -> None:
     t0 = time.perf_counter()
     pipe = []
     for k, s in enumerate(mine):
-        layer_ids = list(range(s * PER_STAGE, min(N_LAYERS, (s + 1) * PER_STAGE)))
+        layer_ids = split[s]
         ts = time.perf_counter()
         pipe.append(
             GLM53DecodeStage(
@@ -89,6 +97,8 @@ def test_full_model_decode_demo(request) -> None:
                 max_seq=MAX_SEQ,
                 first=s == 0,
                 last=s == n_stages - 1,
+                mtp_src=LayerSource(cfg.mtp_layer_idx, SNAPSHOT, headers) if MTP and s == n_stages - 1 else None,
+                verify=VERIFY,
             )
         )
         used = ttnn.get_memory_view(stages[k], ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 12 / 1e9
@@ -112,6 +122,8 @@ def test_full_model_decode_demo(request) -> None:
             t0 = time.perf_counter()
             gen = dec.generate(MAX_NEW, ahead=ahead)
             dt = time.perf_counter() - t0
+            if VERIFY and getattr(dec, "seconds_to_n", None):
+                dt = dec.seconds_to_n  # several ranks post a fixed step count: the time to the MAX_NEW-th token
             if not is_last:  # this rank only posted its stages' steps
                 continue
             results[ahead] = (MAX_NEW / dt, dt / MAX_NEW * 1e3)
@@ -122,16 +134,52 @@ def test_full_model_decode_demo(request) -> None:
             assert len(gen) == MAX_NEW
             if ahead == AHEAD:
                 logger.info(f"GENERATED ({N_LAYERS} of {cfg.num_hidden_layers} layers): {tok.decode([first] + gen)!r}")
+                logger.info(f"GENERATED IDS: {[first] + gen}")
+        if is_last and VERIFY:
+            steps, acc = dec.verify_steps, dec.verify_accepted
+            logger.info(
+                f"MTP speculative: {acc}/{steps} drafts accepted ({acc / max(steps, 1):.1%}), "
+                f"{(steps + acc) / max(steps, 1):.2f} tokens / step"
+            )
+        elif is_last and MTP:
+            n_ids = len(ids)
+            pa, pn = dec.mtp_acceptance(0, n_ids)  # drafts from the true next prompt token (teacher forced)
+            ga, gn = dec.mtp_acceptance(n_ids + 1)  # drafts during generation (from the model's own token)
+            logger.info(
+                f"MTP drafts: prompt {pa}/{pn} ({pa / max(pn, 1):.1%}) match the next token, "
+                f"generation {ga}/{gn} ({ga / max(gn, 1):.1%})"
+            )
         if is_last:
+            mtp = ", MTP speculative" if VERIFY else (", MTP head on" if MTP else "")
             hosts = f", {len(set(stage_ranks))} ranks (stage ranks {stage_ranks})" if len(set(stage_ranks)) > 1 else ""
             logger.info(
-                f"SUMMARY: TP{TP}, {N_LAYERS} layers, {n_stages} stages x {PER_STAGE}{hosts}: {results[AHEAD][0]:.2f} "
+                f"SUMMARY: TP{TP}, {N_LAYERS} layers, {n_stages} stages x {PER_STAGE}{hosts}{mtp}: {results[AHEAD][0]:.2f} "
                 f"tok/s ({results[AHEAD][1]:.2f} ms/token) with {AHEAD} ahead vs {results[1][0]:.2f} tok/s one at a time"
             )
     finally:
         dec.release()
         if len(set(stage_ranks)) > 1:
             ttnn.distributed_context_barrier()  # no rank closes its mesh while a peer's last socket send is in flight
+
+
+def stage_layers(cfg, n_layers: int, per_stage: int, full_starts: bool) -> list[list[int]]:
+    """The layers of each stage: ``per_stage`` a stage; with ``full_starts`` (the verify step) each boundary moves up
+    to the next layer with its own indexer, so no stage starts on a ``shared`` layer and none needs an indexer mirror.
+    """
+    starts = list(range(0, n_layers, per_stage))
+    if STAGE_STARTS:  # GLM53_STAGE_STARTS: the first layer of each stage, e.g. "0,14,30,46"
+        starts = [int(b) for b in STAGE_STARTS.split(",")]
+        assert starts[0] == 0 and starts == sorted(starts) and starts[-1] < n_layers, STAGE_STARTS
+        assert not full_starts or all(cfg.owns_indexer(b) for b in starts), f"{STAGE_STARTS}: a shared-layer start"
+    elif full_starts:
+        moved = []
+        for b in starts:
+            while b < n_layers and not cfg.owns_indexer(b):
+                b += 1
+            if b < n_layers and (not moved or b > moved[-1]):
+                moved.append(b)
+        starts = moved
+    return [list(range(a, b)) for a, b in zip(starts, starts[1:] + [n_layers])]
 
 
 def assign_stages(n_stages: int, slots: int) -> tuple[list[int], int]:

@@ -19,6 +19,11 @@
 #include "api/compute/tile_move_copy.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
 #endif
+#ifdef FUSE_SWIGLU
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/tile_move_copy.h"
+#endif
 #ifdef USE_CUSTOM_MM
 #include "api/compute/experimental/custom_mm.h"
 #include "api/compute/experimental/pack_block.h"
@@ -181,6 +186,9 @@ void kernel_main() {
     constexpr uint32_t rms_local_groups_arg_base = 3;
     const uint32_t rms_hub_groups_arg_base =
         rms_local_groups_arg_base + rms_local_group_arg_words * rms_local_group_count;
+#elif defined(FUSE_SWIGLU)
+    // The [gate | up] matmul result, which the SwiGLU epilogue folds into out.
+    constexpr uint32_t mm_out_cb_id = dfb::mm_out;
 #else
     constexpr uint32_t mm_out_cb_id = out_cb_id;
 #endif
@@ -315,6 +323,49 @@ void kernel_main() {
 #endif
 
     in0_cb.pop_front(in0_num_tiles);
+
+#ifdef FUSE_SWIGLU
+    {
+        // out = silu(gate) * up: this core's slab is [gate | up], each half N_tiles_per_core / 2 wide. The gate
+        // tiles go through DST (copy, SFPU silu), then the FPU multiplies them by the up tiles in place.
+        constexpr uint32_t half = N_tiles_per_core / 2;
+        static_assert(N_tiles_per_core % 2 == 0, "swiglu needs [gate | up] halves");
+        constexpr uint32_t dst_chunk = 4;
+        CircularBuffer mm_cb(mm_out_cb_id);
+        CircularBuffer final_cb(out_cb_id);
+        // custom_mm_block_uninit leaves the packer with a 32x32 tile stride; reprogram it for these tiles.
+        compute_kernel_hw_startup(mm_out_cb_id, mm_out_cb_id, out_cb_id);
+        mm_cb.wait_front(M_tiles * N_tiles_per_core);
+        final_cb.reserve_back(M_tiles * half);
+        for (uint32_t mt = 0; mt < M_tiles; ++mt) {
+            for (uint32_t first = 0; first < half; first += dst_chunk) {
+                const uint32_t count = half - first < dst_chunk ? half - first : dst_chunk;
+                const uint32_t gate0 = mt * N_tiles_per_core + first;
+                tile_regs_acquire();
+                copy_init(mm_out_cb_id);
+                for (uint32_t i = 0; i < count; ++i) {
+                    copy_tile(mm_out_cb_id, gate0 + i, i);
+                }
+                silu_tile_init();
+                for (uint32_t i = 0; i < count; ++i) {
+                    silu_tile(i);
+                }
+                mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(mm_out_cb_id);
+                for (uint32_t i = 0; i < count; ++i) {
+                    mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(mm_out_cb_id, gate0 + half + i, i);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < count; ++i) {
+                    pack_tile<true>(i, out_cb_id, mt * half + first + i);
+                }
+                tile_regs_release();
+            }
+        }
+        final_cb.push_back(M_tiles * half);
+        mm_cb.pop_front(M_tiles * N_tiles_per_core);
+    }
+#endif
 
 #ifdef FUSE_RMS_NORM
     constexpr uint32_t local_out_tiles = M_tiles * N_tiles_per_core;

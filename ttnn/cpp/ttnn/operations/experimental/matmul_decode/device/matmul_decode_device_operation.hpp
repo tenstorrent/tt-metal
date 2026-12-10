@@ -134,6 +134,15 @@ struct MatmulDecodeDeviceOperation {
         // row-major order. The shard layout is the one prefetcher_pipes expects. Mutually exclusive
         // with prefetcher_pipes and packed_weight.
         std::optional<CoreRangeSet> dram_weight_grid = std::nullopt;
+        // Full-width only: fuse SwiGLU into the epilogue. Each weight core's [K, Nc] slab is its
+        // [gate | up] column halves; the core writes silu(gate) * up, so the output is [M, N / 2]
+        // with Nc / 2 columns per core.
+        bool swiglu = false;
+        // The block-matmul fallback's (non-custom_mm) FPU fidelity; unset: HiFi4.
+        std::optional<tt::tt_metal::MathFidelity> math_fidelity = std::nullopt;
+        // With dram_weight_grid: weight core p reads DRAM shard weight_shard_order[p] (a permutation) instead of
+        // shard p, so the host can put each core's slab in a bank near it.
+        std::optional<std::vector<uint32_t>> weight_shard_order = std::nullopt;
     };
 
     struct tensor_args_t {
@@ -242,5 +251,8 @@ ttnn::operations::experimental::matmul_decode::MatmulDecodeDeviceOperation::tens
     const std::optional<std::variant<float, Tensor>>& rms_norm_gamma = std::nullopt,
     float rms_norm_epsilon = 1.0e-6F,
     uint32_t rms_norm_group_size = 0,
-    const std::optional<tt::tt_metal::CoreRangeSet>& weight_core_grid = std::nullopt);
+    const std::optional<tt::tt_metal::CoreRangeSet>& weight_core_grid = std::nullopt,
+    bool swiglu = false,
+    std::optional<tt::tt_metal::MathFidelity> math_fidelity = std::nullopt,
+    const std::optional<std::vector<uint32_t>>& weight_shard_order = std::nullopt);
 }  // namespace ttnn::prim

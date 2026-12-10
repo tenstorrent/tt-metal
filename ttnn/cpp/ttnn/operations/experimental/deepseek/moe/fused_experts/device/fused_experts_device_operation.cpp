@@ -268,11 +268,17 @@ void FusedExpertsDeviceOperation::validate_on_program_cache_miss(
         // The router cores read the activation from the same one-row cb_input the expert cores use: the
         // replica it is aliased over, or the {1,0} broadcast's copy.
         // The persistent op's sharded router scores up to 8 rows at once (its (rows x 32)-tile replica, see
-        // fused_experts_persistent_rows); the others run on one token row.
+        // fused_experts_persistent_rows); the others run on one token row, or two in [2, 32] tiles (an MTP verify
+        // step: each row scored, ranked and top-k'd on its own, router_topk.cpp).
+        const bool router_rows_ok =
+            batch == 1 || (attributes.persistent.has_value() && fused_experts_persistent_rows_ok(batch)) ||
+            (batch == 2 && x.layout() == tt::tt_metal::Layout::TILE && x.tensor_spec().tile().get_height() == batch);
         TT_FATAL(
-            batch == 1 || (attributes.persistent.has_value() && fused_experts_persistent_rows_ok(batch)),
-            "fused_experts: router_weight runs on one token row (the persistent op: 1, 2, 4 or 8), got {} rows ({})",
+            router_rows_ok,
+            "fused_experts: router_weight runs on one token row, two as one [2, 32] TILE row block, or (the "
+            "persistent op) 1, 2, 4 or 8; got {} rows ({}, {})",
             batch,
+            x.layout(),
             x.memory_config());
         TT_FATAL(gate.storage_type() == StorageType::DEVICE, "fused_experts: router_weight must be on device");
         TT_FATAL(gate.layout() == tt::tt_metal::Layout::TILE, "fused_experts: router_weight must be TILE layout");
@@ -826,7 +832,12 @@ FusedExpertsDeviceOperation::spec_return_value_t FusedExpertsDeviceOperation::co
     // The row count, not dim -2: a replicated input carries `num_cores * rows` there.
     const uint32_t batch = fused_experts_input_rows(input_tensor);
     const uint32_t hidden = static_cast<uint32_t>(input_tensor.logical_shape()[-1]);
-    const ttnn::Shape output_shape({1, batch, hidden});
+    // Same rank as the input (leading dims are all 1), so a [1, 1, rows, H] activation comes back [1, 1, rows, H]
+    // and needs no reshape; a rank <= 3 input keeps the [1, rows, H] form.
+    ttsl::SmallVector<uint32_t> dims(std::max<size_t>(input_tensor.logical_shape().rank(), 3), 1);
+    dims[dims.size() - 2] = batch;
+    dims.back() = hidden;
+    const ttnn::Shape output_shape(dims);
     return tt::tt_metal::TensorSpec(
         output_shape,
         tt::tt_metal::TensorLayout(

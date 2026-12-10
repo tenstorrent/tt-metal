@@ -198,6 +198,91 @@ def test_decoder_layers_decode_match_hf(tp_stage, host_streams) -> None:
         assert all(lo < r < 1.03 for r in ratios), f"layer {layer}: |out - x| / |HF's| = {ratios}"
 
 
+def test_decoder_layers_verify_match_hf(tp_stage, host_streams) -> None:
+    """The MTP verify step through layers 2 (dense) and 3 (MoE): ``forward_verify`` on two token rows per step
+    ([2, 32] tiles, the residual WIDTH_SHARDED in L1 throughout), DECODE_STEPS / 2 steps, against the same HF streams
+    and bounds as the one-token decode test. Row 1 of each step attends over row 0's cache row and index key, written
+    by the same step."""
+    from models.experimental.glm53.tt.common import TL, verify_mem
+    from models.experimental.glm53.tt.decode.attention import VerifyStep
+    from models.experimental.glm53.tt.decode.decoder_layer import flush
+
+    hs = host_streams
+    ctx = TPContext(tp_stage)
+    if ctx.tp < 8:
+        # The verify o_proj's batched weight grid (n_blocks x batch) only fits the worker grid from TP8; a TP4 build
+        # fails part way through and leaves the mesh unusable for the next test.
+        pytest.skip("the verify step is TP8")
+    cfg = Glm53Config.from_json(SNAPSHOT)
+    t, inputs, outputs, src = hs["t"], hs["inputs"], hs["outputs"], hs["src"]
+    first, d, n = t - DECODE_STEPS, cfg.hidden_size, 2
+    dense = GLM53DecoderLayer(
+        ctx,
+        cfg,
+        DENSE_LAYER,
+        src[DENSE_LAYER],
+        WeightLoader(ctx, PP_CACHE, f"L{DENSE_LAYER}"),
+        max_seq=MAX_SEQ,
+        verify=True,
+    )
+    moe = GLM53DecoderLayer(
+        ctx,
+        cfg,
+        MOE_LAYER,
+        src[MOE_LAYER],
+        WeightLoader(ctx, PP_CACHE, f"L{MOE_LAYER}"),
+        max_seq=MAX_SEQ,
+        indexer_source=dense,
+        verify=True,
+    )
+    for layer, dev in ((DENSE_LAYER, dense), (MOE_LAYER, moe)):
+        a = _norm_rows(inputs[layer], src[layer]["input_layernorm.weight"].float(), cfg.rms_norm_eps)
+        fill_attention_caches(dev.attn, ctx, cfg, src[layer], a, first)
+
+    results = {DENSE_LAYER: [], MOE_LAYER: []}
+    for p in range(first, t, n):
+        step = VerifyStep.make(ctx, cfg, p)
+        for layer, dev in ((DENSE_LAYER, dense), (MOE_LAYER, moe)):
+            x = ttnn.from_torch(
+                inputs[layer][p : p + n].reshape(1, 1, n, d),
+                dtype=ttnn.bfloat16,
+                layout=TL,
+                tile=ttnn.Tile([n, 32]),
+                device=ctx.device,
+                memory_config=verify_mem(ctx, d, n),
+                mesh_mapper=ctx.replicate(),
+            )
+            x, pending = dev.forward_verify(x, None, step)
+            flush(x, pending, dev.input_norm, cfg.rms_norm_eps)
+            y = ttnn.to_torch(ttnn.get_device_tensors(x)[0]).float().reshape(n, d)
+            for r in range(n):
+                q = p + r
+                x_q = inputs[layer][q]
+                ref = hs["impl"][q] if layer == MOE_LAYER else outputs[layer][q]
+                row = {
+                    "out": pcc(y[r], outputs[layer][q]),
+                    "delta": pcc(y[r] - x_q, outputs[layer][q] - x_q),
+                    "delta_norm_ratio": ((y[r] - x_q).norm() / (ref - x_q).norm()).item(),
+                }
+                if layer == MOE_LAYER:
+                    row["delta_impl"] = pcc(y[r] - x_q, hs["impl"][q] - x_q)
+                results[layer].append(row)
+                logger.info(
+                    f"TP{ctx.tp} verify pos {q} (row {r}) layer {layer}: "
+                    + ", ".join(f"{k} {v:.5f}" for k, v in row.items())
+                )
+
+    worst = lambda layer, key: min(r[key] for r in results[layer])
+    assert worst(DENSE_LAYER, "delta") > 0.99, results[DENSE_LAYER]
+    assert worst(MOE_LAYER, "delta_impl") > 0.99, results[MOE_LAYER]
+    assert worst(MOE_LAYER, "delta") > 0.99, results[MOE_LAYER]
+    for layer in results:
+        assert worst(layer, "out") > 0.9995, results[layer]
+        ratios = [r["delta_norm_ratio"] for r in results[layer]]
+        lo = 0.95 if FLASH_MQA else 0.97
+        assert all(lo < r < 1.03 for r in ratios), f"layer {layer}: |out - x| / |HF's| = {ratios}"
+
+
 PERF_POS = 4095  # sparse: the indexer scores 4096 keys, attention reads index_topk rows
 PERF_MAX_SEQ = 8192
 
@@ -255,3 +340,58 @@ def test_decoder_layers_decode_time(tp_stage) -> None:
     logger.info(
         f"TP{ctx.tp} ({tuple(tp_stage.shape)}) pos {PERF_POS}: " + ", ".join(f"{k} {v:.1f} us" for k, v in t.items())
     )
+
+
+def test_decoder_layers_verify_time(tp_stage) -> None:
+    """The MTP verify step's per-layer cost against the one-token step: traced ``forward_verify`` (two token rows) and
+    ``forward_row`` of the dense layer 2 and the MoE layer 3 at PERF_POS, as ``test_decoder_layers_decode_time``. The
+    MoE's two rows route independently: random rows pick ~2x the experts of one, which the timing includes."""
+    from models.experimental.glm53.reference.checkpoint import shard_headers
+    from models.experimental.glm53.tests.decode.test_width_sharded_all_reduce import traced_us
+    from models.experimental.glm53.tt.common import TL, row_mem, verify_mem
+    from models.experimental.glm53.tt.decode.attention import VerifyStep
+    from models.experimental.glm53.tt.weights import LayerSource
+
+    ctx = TPContext(tp_stage)
+    cfg = Glm53Config.from_json(SNAPSHOT)
+    headers = shard_headers(SNAPSHOT)
+    src = {layer: LayerSource(layer, SNAPSHOT, headers) for layer in (DENSE_LAYER, MOE_LAYER)}
+    build = lambda layer, **kw: GLM53DecoderLayer(
+        ctx, cfg, layer, src[layer], WeightLoader(ctx, PP_CACHE, f"L{layer}"), max_seq=PERF_MAX_SEQ, verify=True, **kw
+    )
+    dense = build(DENSE_LAYER)
+    moe = build(MOE_LAYER, indexer_source=dense)
+    d = cfg.hidden_size
+    torch.manual_seed(0)
+    row = ttnn.from_torch(
+        torch.randn(1, 1, 1, d) * 0.1,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=ctx.device,
+        memory_config=row_mem(ctx, d),
+        mesh_mapper=ctx.replicate(),
+    )
+    rows = ttnn.from_torch(
+        torch.randn(1, 1, 2, d) * 0.1,
+        dtype=ttnn.bfloat16,
+        layout=TL,
+        tile=ttnn.Tile([2, 32]),
+        device=ctx.device,
+        memory_config=verify_mem(ctx, d, 2),
+        mesh_mapper=ctx.replicate(),
+    )
+    step = DecodeStep.make(ctx, cfg, PERF_POS)
+    vstep = VerifyStep.make(ctx, cfg, PERF_POS - 1)
+    t = {
+        "dense 1-token": traced_us(ctx.device, lambda: dense.forward_row(row, None, step)),
+        "dense verify": traced_us(ctx.device, lambda: dense.forward_verify(rows, None, vstep)),
+        "moe 1-token (+ layer 2 attn)": traced_us(
+            ctx.device, lambda: (dense.forward_row(row, None, step), moe.forward_row(row, None, step))
+        ),
+        "moe verify (+ layer 2)": traced_us(
+            ctx.device, lambda: (dense.forward_verify(rows, None, vstep), moe.forward_verify(rows, None, vstep))
+        ),
+    }
+    t["moe 1-token alone"] = t["moe 1-token (+ layer 2 attn)"] - t["dense 1-token"]
+    t["moe verify alone"] = t["moe verify (+ layer 2)"] - t["dense verify"]
+    logger.info(f"TP{ctx.tp} pos {PERF_POS}: " + ", ".join(f"{k} {v:.1f} us" for k, v in t.items()))

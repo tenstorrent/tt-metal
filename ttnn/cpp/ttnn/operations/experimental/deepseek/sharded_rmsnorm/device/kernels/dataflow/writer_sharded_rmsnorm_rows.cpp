@@ -37,7 +37,10 @@ void kernel_main() {
     constexpr uint32_t h = get_compile_time_arg_val(20);
     constexpr uint32_t out_rows = get_compile_time_arg_val(21);
     constexpr uint32_t cb_row_stage_id = get_compile_time_arg_val(22);
-    constexpr auto out_args = TensorAccessorArgs<23>();
+    constexpr bool has_residual = get_compile_time_arg_val(23) != 0;
+    constexpr uint32_t cb_hw_id = get_compile_time_arg_val(24);  // x + residual, to store back into x
+    constexpr uint32_t cb_x_id = get_compile_time_arg_val(25);   // the input shard (aliased)
+    constexpr auto out_args = TensorAccessorArgs<26>();
 
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
     const uint32_t core_idx = get_arg_val<uint32_t>(1);
@@ -166,5 +169,15 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         cb_out.pop_front(w_tiles);
+    }
+
+    // 4. The fused residual add: x + residual (packed by compute) back into the input shard, in place.
+    if constexpr (has_residual) {
+        CircularBuffer cb_hw(cb_hw_id);
+        CircularBuffer cb_x(cb_x_id);
+        cb_hw.wait_front(w_tiles);
+        invalidate_l1_cache();
+        sharded_rmsnorm_detail::copy_l1_words(cb_x.get_read_ptr(), cb_hw.get_read_ptr(), w_tiles * block_bytes);
+        cb_hw.pop_front(w_tiles);
     }
 }

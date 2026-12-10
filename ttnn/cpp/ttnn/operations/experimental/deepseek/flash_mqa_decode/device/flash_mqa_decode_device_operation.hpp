@@ -31,7 +31,9 @@ struct FlashMqaDecodeDeviceOperation {
         uint32_t ring_rows = 0;
         // Most selected rows attended; 0 for all of selected_kv's rows past selected_row_offset.
         uint32_t selected_rows = 0;
-        // Query rows per head (a DSpark verify block); 1 is the one-token path.
+        // Query rows per head (a DSpark verify block); 1 is the one-token path. Without new_kv, num_rows > 1 is the
+        // token-rows mode: num_rows independent one-token attentions (a speculative verify step's tokens), token j on
+        // its own rows of cores over its own block of kv rows (see token_rows below).
         uint32_t num_rows = 1;
         // num_rows > 1: true when every row attends a prefix of one shared selected_kv (per-row counts), false
         // when row j attends its own block of selected_kv rows.
@@ -55,6 +57,16 @@ struct FlashMqaDecodeDeviceOperation {
         // num_rows > 1: the block's new kv rows (TILE [1, 1, 32, head_dim], row j = block row j).
         std::optional<Tensor> new_kv;
     };
+
+    // Token-rows mode: num_rows > 1 and no new_kv. q is [1, 1, num_rows * heads, head_dim] with token j's heads at rows
+    // [j * heads, (j + 1) * heads) (row-major, or 32x32 TILE); token j attends kv rows [j * cap, j * cap + n_j) with
+    // cap = ring_rows (or kv's rows / num_rows) and lengths [n_0, 0, n_1, 0, ...] (a [ring_valid, selected_valid] pair
+    // per token, ring only); the output is row-major [1, 1, num_rows * heads, head_dim_v] (same row order), or with a
+    // TILE q, TILE [1, heads, num_rows, head_dim_v] in (num_rows, 32) tiles (head h's tokens in one tile row). Runs the
+    // one-token kernels on every architecture; no sink, no RoPE, no selected_kv.
+    static bool token_rows(const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+        return args.num_rows > 1 && !tensor_args.new_kv.has_value();
+    }
 
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;

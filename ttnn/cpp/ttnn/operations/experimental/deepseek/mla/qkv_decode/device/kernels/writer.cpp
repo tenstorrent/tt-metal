@@ -15,6 +15,9 @@
 // Absorb: each q_nope tile's row 0 goes to its slot of the root's q_nope buffer (+1 on the root's qn_sem); the root
 // multicasts the whole buffer once every row is in and sets every core's qn_flag. q_rope tiles go into row h of the
 // MQA query's last tiles; each finished q_lat tile into row h of its tile.
+// tokens T > 1: row tiles are [T, 32] (T * 64 B); token t is row t of each finished tile and goes to its own place:
+// row t * heads + h of the MQA query, row cache_pos + t of the kv / key caches, the replica's token-t block (one
+// fabric run per token).
 
 #include <cstdint>
 
@@ -35,23 +38,24 @@ using namespace tt::tt_fabric::linear::experimental;
 namespace {
 constexpr uint32_t CB_X = 0, CB_P1_OUT = 2, CB_ROW = 3, CB_Q_OUT = 14, CB_KV_OUT = 18, CB_POS = 19, CB_IK_OUT = 26,
                    CB_QN_ROW = 27, CB_A_OUT = 30, CB_PART = 11;
-constexpr uint32_t kRowTileBytes = 64;
 constexpr uint32_t kHalfRowBytes = 32;
 constexpr uint32_t kFaceBytes = 16 * 16 * 2;  // a bf16 face; face 1's row 0 starts here
 
-// Row 0 of a bf16 32x32 tile at `src` -> 64 B at `dst_noc`.
+// Row `sr` (< 16) of a bf16 32x32 tile at `src` -> 64 B at `byte_offset` of `page`.
 template <typename Accessor>
-FORCE_INLINE void write_row0(uint32_t src, const Accessor& out, uint32_t page, uint32_t byte_offset) {
-    noc_async_write(src, out.get_noc_addr(page, byte_offset), kHalfRowBytes);
-    noc_async_write(src + kFaceBytes, out.get_noc_addr(page, byte_offset + kHalfRowBytes), kHalfRowBytes);
+FORCE_INLINE void write_row0(uint32_t src, const Accessor& out, uint32_t page, uint32_t byte_offset, uint32_t sr = 0) {
+    noc_async_write(src + sr * kHalfRowBytes, out.get_noc_addr(page, byte_offset), kHalfRowBytes);
+    noc_async_write(
+        src + kFaceBytes + sr * kHalfRowBytes, out.get_noc_addr(page, byte_offset + kHalfRowBytes), kHalfRowBytes);
 }
 
-// Row 0 of a bf16 32x32 tile at `src` -> row `r` of the bf16 32x32 tile `page` (faces 2 * (r / 16) and +1, row r % 16).
+// Row `sr` (< 16) of a bf16 32x32 tile at `src` -> row `r` of the bf16 32x32 tile `page` (faces 2 * (r / 16) and +1,
+// row r % 16).
 template <typename Accessor>
-FORCE_INLINE void write_tile_row(uint32_t src, const Accessor& out, uint32_t page, uint32_t r) {
+FORCE_INLINE void write_tile_row(uint32_t src, const Accessor& out, uint32_t page, uint32_t r, uint32_t sr = 0) {
     const uint32_t off = (r / 16) * 2 * kFaceBytes + (r % 16) * kHalfRowBytes;
-    noc_async_write(src, out.get_noc_addr(page, off), kHalfRowBytes);
-    noc_async_write(src + kFaceBytes, out.get_noc_addr(page, off + kFaceBytes), kHalfRowBytes);
+    noc_async_write(src + sr * kHalfRowBytes, out.get_noc_addr(page, off), kHalfRowBytes);
+    noc_async_write(src + kFaceBytes + sr * kHalfRowBytes, out.get_noc_addr(page, off + kFaceBytes), kHalfRowBytes);
 }
 }  // namespace
 
@@ -79,7 +83,10 @@ void kernel_main() {
     constexpr uint32_t qn_root = get_named_compile_time_arg_val("qn_root");
     constexpr uint32_t p1_part_sem = get_named_compile_time_arg_val("p1_part_sem");
     constexpr uint32_t x_sem = get_named_compile_time_arg_val("x_sem");
-    constexpr uint32_t x_bytes = get_named_compile_time_arg_val("x_bytes");  // 0: no phase 1
+    constexpr uint32_t x_bytes = get_named_compile_time_arg_val("x_bytes");  // 0: no multicast of x
+    constexpr uint32_t tokens = get_named_compile_time_arg_val("tokens");
+    constexpr uint32_t heads = get_named_compile_time_arg_val("heads");
+    constexpr uint32_t kRowTileBytes = 64 * tokens;  // a [T, 32] bf16 row tile
 
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto w1_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
@@ -196,9 +203,9 @@ void kernel_main() {
             starts,
             ranges);
     };
-    auto wait_chips = [&](uint32_t sem) {
+    auto wait_chips = [&](uint32_t sem, uint32_t runs_per_chip) {
         auto* chips = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem);
-        noc_semaphore_wait(chips, ring_size - 1);
+        noc_semaphore_wait(chips, (ring_size - 1) * runs_per_chip);
         noc_semaphore_set(chips, 0);
     };
 #endif
@@ -236,11 +243,11 @@ void kernel_main() {
     // ---- gather the phase-1 row on every core ----
     const uint32_t row = cb_row.get_write_ptr();
     if (part > 0) {
-        // this core's K piece (1x32 fp32: 128 B) into slot part - 1 of the owner's CB_PART, + 1 on its semaphore
+        // this core's K piece ([T, 32] fp32: T * 128 B) into slot part - 1 of the owner's CB_PART, + 1 on its semaphore
         CircularBuffer cb_part(CB_PART);
-        const uint32_t slot = cb_part.get_write_ptr() + (part - 1) * 128;  // this RISC never pushes: the base
+        const uint32_t slot = cb_part.get_write_ptr() + (part - 1) * 128 * tokens;  // this RISC never pushes: the base
         cb_part.wait_front(1);
-        noc_async_write(cb_part.get_read_ptr(), get_noc_addr(owner_x, owner_y, slot), 128);
+        noc_async_write(cb_part.get_read_ptr(), get_noc_addr(owner_x, owner_y, slot), 128 * tokens);
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(owner_x, owner_y, get_semaphore(p1_part_sem)), 1);
         noc_async_atomic_barrier();
@@ -283,7 +290,7 @@ void kernel_main() {
                 row_landing + col_base * kRowTileBytes,
                 per_t * kRowTileBytes,
                 row_chips_sem);
-            wait_chips(row_chips_sem);
+            wait_chips(row_chips_sem, 1);
             // the other chips' slots, before and after this chip's, from the landing area into every core's row
             if (col_base > 0) {
                 noc_async_write_multicast_loopback_src(row_landing, mc_base | row, col_base * kRowTileBytes, n_cores);
@@ -317,25 +324,35 @@ void kernel_main() {
         if (g >= q_tiles) {  // the indexer query's
 #ifdef IDX_GATHER
             const uint32_t l = g - q_tiles;
-            const uint32_t dst =
-                rep_addr + (head_base + l / idx_head_t) * idx_d_bytes + (l % idx_head_t) * kRowTileBytes;
-            noc_async_write(cb_q.get_read_ptr(), get_noc_addr(root_x, root_y, dst), kHalfRowBytes);
-            noc_async_write(
-                cb_q.get_read_ptr() + kFaceBytes, get_noc_addr(root_x, root_y, dst + kHalfRowBytes), kHalfRowBytes);
+            // token t's heads: the replica's rows [t * ring * idx_q_heads, ...) (token-major, the select op's Sq rows)
+            constexpr uint32_t tok_bytes = idx_rep_bytes / tokens;
+            for (uint32_t tok = 0; tok < tokens; ++tok) {
+                const uint32_t dst =
+                    rep_addr + tok * tok_bytes + (head_base + l / idx_head_t) * idx_d_bytes + (l % idx_head_t) * 64;
+                const uint32_t src = cb_q.get_read_ptr() + tok * kHalfRowBytes;
+                noc_async_write(src, get_noc_addr(root_x, root_y, dst), kHalfRowBytes);
+                noc_async_write(src + kFaceBytes, get_noc_addr(root_x, root_y, dst + kHalfRowBytes), kHalfRowBytes);
+            }
             ++my_iq;
 #else
             write_row0(cb_q.get_read_ptr(), qi_out, 0, (g - q_tiles) * kRowTileBytes);
 #endif
         } else if constexpr (absorb) {
             const uint32_t head = g / head_t, t = g % head_t;
-            if (t < nope_t) {  // into the root's q_nope buffer, slot head * nope_t + t
+            if (t < nope_t) {  // into the root's q_nope buffer, slot head * nope_t + t: a [T, 32] tile (rows 0..T-1)
                 const uint32_t dst = qn_row + (head * nope_t + t) * kRowTileBytes;
-                noc_async_write(cb_q.get_read_ptr(), get_noc_addr(qn_x, qn_y, dst), kHalfRowBytes);
+                noc_async_write(cb_q.get_read_ptr(), get_noc_addr(qn_x, qn_y, dst), tokens * kHalfRowBytes);
                 noc_async_write(
-                    cb_q.get_read_ptr() + kFaceBytes, get_noc_addr(qn_x, qn_y, dst + kHalfRowBytes), kHalfRowBytes);
+                    cb_q.get_read_ptr() + kFaceBytes,
+                    get_noc_addr(qn_x, qn_y, dst + tokens * kHalfRowBytes),
+                    tokens * kHalfRowBytes);
                 ++my_qn;
-            } else {  // row `head` of the MQA query's rope tiles
-                write_tile_row(cb_q.get_read_ptr(), q_out, (head / 32) * mqa_t + kv_lora_t + (t - nope_t), head % 32);
+            } else {  // row `head` (token t: tok * heads + head) of the MQA query's rope tiles
+                for (uint32_t tok = 0; tok < tokens; ++tok) {
+                    const uint32_t r = tok * heads + head;
+                    write_tile_row(
+                        cb_q.get_read_ptr(), q_out, (r / 32) * mqa_t + kv_lora_t + (t - nope_t), r % 32, tok);
+                }
             }
         } else if constexpr (q_tiled) {
             const uint32_t head = g / head_t, t = g % head_t;
@@ -377,8 +394,11 @@ void kernel_main() {
     if (is_root) {
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(iq_sem)), iq_tiles);
         if constexpr (ring_size > 1) {
-            send_run(rep_addr + head_base * idx_d_bytes, rep_addr + head_base * idx_d_bytes, idx_chip_bytes, chips_sem);
-            wait_chips(chips_sem);
+            for (uint32_t tok = 0; tok < tokens; ++tok) {  // this chip's heads of each token: one run each
+                const uint32_t run = rep_addr + tok * (idx_rep_bytes / tokens) + head_base * idx_d_bytes;
+                send_run(run, run, idx_chip_bytes, chips_sem);
+            }
+            wait_chips(chips_sem, tokens);
         }
         noc_async_write_multicast(rep_addr, mc_base | rep_addr, idx_rep_bytes, n_cores - 1);
         noc_async_write_barrier();
@@ -402,7 +422,9 @@ void kernel_main() {
         if (num_kv > 0) {
             for (uint32_t s = 0; s < num_kv; ++s) {
                 cb_kv.wait_front(1);
-                write_row0(cb_kv.get_read_ptr(), cache, pos, kv[s] * kRowTileBytes);
+                for (uint32_t tok = 0; tok < tokens; ++tok) {  // token t's row: cache row pos + t
+                    write_row0(cb_kv.get_read_ptr(), cache, pos + tok, kv[s] * 64, tok);
+                }
                 noc_async_write_barrier();
                 cb_kv.pop_front(1);
             }
@@ -412,19 +434,27 @@ void kernel_main() {
         if constexpr (ik_t > 0) {
             if (num_ik > 0) {
                 constexpr uint32_t kBlockRows = ik_block_t * 32;
-                // the page-table entry: a 32 B-aligned chunk of its row, then the word
-                const uint32_t entry_off = (pos / kBlockRows) * sizeof(uint32_t);
+                // token t's key at row pos + t: its page-table entry (a 32 B-aligned chunk of the table's row, then
+                // the word), its block's tile row
+                uint32_t tile_row[tokens], in_tile[tokens];
                 const uint32_t chunk_l1 = pos_l1 + 128;  // CB_POS tile 1
-                noc_async_read(ik_pt.get_noc_addr(0, entry_off & ~31u), chunk_l1, 32);
-                noc_async_read_barrier();
-                invalidate_l1_cache();
-                const uint32_t page =
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(chunk_l1)[(entry_off & 31u) / sizeof(uint32_t)];
-                const uint32_t in_block = pos % kBlockRows;
-                const uint32_t tile_row = page * ik_block_t + in_block / 32;
+                for (uint32_t tok = 0; tok < tokens; ++tok) {
+                    const uint32_t p = pos + tok;
+                    const uint32_t entry_off = (p / kBlockRows) * sizeof(uint32_t);
+                    noc_async_read(ik_pt.get_noc_addr(0, entry_off & ~31u), chunk_l1, 32);
+                    noc_async_read_barrier();
+                    invalidate_l1_cache();
+                    const uint32_t page =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(chunk_l1)[(entry_off & 31u) / sizeof(uint32_t)];
+                    const uint32_t in_block = p % kBlockRows;
+                    tile_row[tok] = page * ik_block_t + in_block / 32;
+                    in_tile[tok] = in_block % 32;
+                }
                 for (uint32_t s = 0; s < num_ik; ++s) {
                     cb_ik.wait_front(1);
-                    write_tile_row(cb_ik.get_read_ptr(), ik_cache, tile_row * ik_t + ik[s], in_block % 32);
+                    for (uint32_t tok = 0; tok < tokens; ++tok) {
+                        write_tile_row(cb_ik.get_read_ptr(), ik_cache, tile_row[tok] * ik_t + ik[s], in_tile[tok], tok);
+                    }
                     noc_async_write_barrier();
                     cb_ik.pop_front(1);
                 }
@@ -439,7 +469,10 @@ void kernel_main() {
             const uint32_t a = a_first + j;
             const uint32_t head = a / kv_lora_t;
             cb_a.wait_front(1);
-            write_tile_row(cb_a.get_read_ptr(), q_out, (head / 32) * mqa_t + a % kv_lora_t, head % 32);
+            for (uint32_t tok = 0; tok < tokens; ++tok) {  // token t's: row t * heads + head
+                const uint32_t r = tok * heads + head;
+                write_tile_row(cb_a.get_read_ptr(), q_out, (r / 32) * mqa_t + a % kv_lora_t, r % 32, tok);
+            }
             noc_async_write_barrier();
             cb_a.pop_front(1);
         }
