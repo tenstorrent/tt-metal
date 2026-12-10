@@ -36,7 +36,9 @@ import torch
 import ttnn
 
 from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
+    CACHE_CHUNKS,
     NUM_LAYERS,
+    ROPE_CHUNKS,
     NUM_USERS,
     IndexerCase,
     create_ttnn_input_tensor,
@@ -607,6 +609,15 @@ def _refusals():
         kv, valid = case.schedule[0]
         return {"positions": (NUM_USERS, kv, valid)}
 
+    def kv_int_past_valid(case):
+        kv, valid = case.schedule[0]
+        return {"positions": (case.slot, kv + 32, kv)}
+
+    def valid_int_past_cache(case):
+        # a chunk starting a tile before the cache's end: its rows past the end are refused
+        kv = CACHE_CHUNKS * case.chunk_global - 32
+        return {"positions": (case.slot, kv, kv + case.chunk_global)}
+
     def hidden_on_host(case):
         case.tt_hidden = ttnn.from_device(case.tt_hidden)
         return {}
@@ -631,6 +642,8 @@ def _refusals():
         pytest.param(positions_mixed, ValueError, "must all be tensors or all ints", id="positions_mixed"),
         pytest.param(kv_int_unaligned, ValueError, "must be a multiple of 32", id="kv_int_unaligned"),
         pytest.param(slot_int_out_of_range, ValueError, "must be below the index cache", id="slot_int_out_of_range"),
+        pytest.param(kv_int_past_valid, ValueError, "must not exceed valid_global", id="kv_int_past_valid"),
+        pytest.param(valid_int_past_cache, ValueError, "past the index cache's", id="valid_int_past_cache"),
         pytest.param(hidden_on_host, ValueError, "hidden_states must be an allocated device", id="hidden_on_host"),
         pytest.param(cache_dim1_two, ValueError, "index_kv_cache must be \\(U\\*L, 1", id="cache_dim1_two"),
     ]
@@ -654,6 +667,18 @@ def test_refusal_nope_wide_heads(sp_axis, mesh_device, expect_error):
     inputs = ((1, 1, 256, 1792), (1536, 96 * 128))
     with expect_error(NotImplementedError, "H \\(NoPE\\)"):
         IndexerCase(inputs, mesh_device=mesh_device, sp_axis=sp_axis, **_REGRESSION_AXES).call()
+
+
+@pytest.mark.post_commit
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+def test_refusal_rope_table_short(sp_axis, mesh_device, expect_error):
+    """Host-int positions past the RoPE tables' end are refused: the reader would read past them."""
+    case = IndexerCase(
+        REGRESSION_INPUTS, mesh_device=mesh_device, sp_axis=sp_axis, **{**_REGRESSION_AXES, "variant": "rope_hadamard"}
+    )
+    kv = ROPE_CHUNKS * case.chunk_global
+    with expect_error(ValueError, "cos_matrix has .* rows a chip"):
+        case.call(positions=(case.slot, kv, kv + case.chunk_global))
 
 
 @pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])

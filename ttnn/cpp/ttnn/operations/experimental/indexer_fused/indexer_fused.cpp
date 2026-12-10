@@ -3,6 +3,7 @@
 
 #include "indexer_fused.hpp"
 
+#include <algorithm>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -19,6 +20,7 @@
 
 #include "device/indexer_fused_device_operation.hpp"
 #include "device/indexer_fused_program_factory.hpp"
+#include "device/kernels/indexer_fused_roles.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::experimental {
@@ -131,6 +133,57 @@ Positions resolve_positions(
         value_error(fmt::format("indexer_fused: kv_actual_global={} must be a multiple of 32", p.kv_value));
     }
     return p;
+}
+
+// Host-int positions with RoPE: SP chip s reads the tile-rows of its table shard from update_rows(kv, S, sp, s) / 32
+// on, S / 32 of them (the reader and the qr injector). Both tables must hold the furthest.
+void check_rope_rows(const planner::Plan& plan, uint32_t kv, const Tensor& cos, const Tensor& sin) {
+    uint32_t need = 0;
+    for (uint32_t s = 0; s < plan.sp; ++s) {
+        const uint32_t first = ::indexer_fused::update_rows(kv, plan.in.S, plan.sp, s) / tt::constants::TILE_HEIGHT;
+        need = std::max(need, first * tt::constants::TILE_HEIGHT + plan.in.S);
+    }
+    for (const auto& [name, t] : {std::pair<const char*, const Tensor*>{"cos_matrix", &cos}, {"sin_matrix", &sin}}) {
+        const uint32_t rows = t->logical_shape()[-2];
+        if (rows < need) {
+            value_error(fmt::format(
+                "indexer_fused: {} has {} rows a chip; kv_actual_global={} reads up to row {}", name, rows, kv, need));
+        }
+    }
+}
+
+// Host-int positions: the writer writes global positions [kv, min(ceil32(valid), kv + sp * S)) at chip-local cache row
+// (pos / (sp * S)) * w + pos % w, w = S / G (indexer_fused_writer.cpp). The highest of those rows must be in the cache.
+void check_cache_rows(const planner::Plan& plan, uint32_t kv, uint32_t valid, const Tensor& cache) {
+    if (kv > valid) {
+        value_error(fmt::format("indexer_fused: kv_actual_global={} must not exceed valid_global={}", kv, valid));
+    }
+    const uint32_t chunk = plan.sp * plan.in.S;
+    const uint32_t w = plan.in.S / plan.G;
+    const uint32_t end = std::min(
+        (valid + tt::constants::TILE_HEIGHT - 1) / tt::constants::TILE_HEIGHT * tt::constants::TILE_HEIGHT, kv + chunk);
+    if (end <= kv) {
+        return;
+    }
+    const auto local_row = [&](uint32_t pos) { return (pos / chunk) * w + pos % w; };
+    const uint32_t last = end - 1;
+    uint32_t top = local_row(last);
+    // Within a chunk the row grows with pos % w: the last position before `last` that ends a w-row slice sits higher.
+    const uint32_t back = last % w + 1;
+    if (back < w && last >= kv + back) {
+        top = std::max(top, local_row(last - back));
+    }
+    const uint32_t rows = cache.logical_shape()[2];
+    if (top >= rows) {
+        value_error(fmt::format(
+            "indexer_fused: valid_global={} writes chip-local cache row {}, past the index cache's {} rows a chip "
+            "(positions [{}, {}))",
+            valid,
+            top,
+            rows,
+            kv,
+            end));
+    }
 }
 
 // The resources must be this mesh's: the mailbox's spec follows the mesh's grid, the counters sit on its A region and
@@ -520,13 +573,17 @@ std::tuple<Tensor, Tensor> indexer_fused(
         weights_output = (*output_tensors)[1];
     }
     const Positions positions = resolve_positions(r.mesh, slot_idx, kv_actual_global, valid_global);
-    // A host-int slot is checked here; a position tensor is read on device, like the chain's metadata.
+    // Host-int positions are checked here; position tensors are read on device, like the chain's metadata.
     if (positions.scalar) {
         const uint32_t users = index_kv_cache.logical_shape()[0] / static_cast<uint32_t>(num_layers);
         if (positions.slot_value >= users) {
             value_error(fmt::format(
                 "indexer_fused: slot_idx={} must be below the index cache's {} users", positions.slot_value, users));
         }
+        if (r.cos.has_value()) {
+            check_rope_rows(*r.plan, positions.kv_value, *r.cos, *r.sin);
+        }
+        check_cache_rows(*r.plan, positions.kv_value, positions.valid_value, index_kv_cache);
     }
     IndexerFusedParams params = r.params;
     params.pos_scalar = positions.scalar;
