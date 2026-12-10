@@ -363,11 +363,20 @@ def test_kimi_k3_kda_slab_must_match_the_geometry(
         build(stored_heads=24)
 
 
-def test_mistral_large_4_table_publishes_72_scaled_fp8_rows(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "width, dtype, row_bytes",
+    [
+        # The default (manifest PREFILL_SCALED_FP8_KV_CACHE=1), and the bf16 fallback (=0: supported, not validated).
+        pytest.param(704, ttnn.fp8_e4m3, 704, id="scaled-fp8"),
+        pytest.param(576, ttnn.bfloat16, 1152, id="bf16-fallback"),
+    ],
+)
+def test_mistral_large_4_table_publishes_72_kv_rows_as_stored(tmp_path, monkeypatch, width, dtype, row_bytes):
     """Mistral Large 4's KV table (tt_metal_tracker-5nmd.2.29), as its runtime builds it over the two 4x4 stages of
-    its manifest's cut: config 00 publishes the scaled-FP8 KVPE cache as it stores it (32 x 704 B rows, the 22,528 B
-    chunk decode's scaled-FP8 cache holds) on 72 rows, one per layer. A KV-sharing consumer is published at its own
-    slot, the mirror of layer 35's KV it writes (decode's mirror_shared_kv), on its own stage's chips."""
+    its manifest's cut: config 00 publishes the KVPE cache as it stores it (scaled FP8: 32 x 704 B rows, the 22,528 B
+    chunk decode's scaled-FP8 cache holds; the bf16 fallback: 32 x 1152 B) on 72 rows, one per layer. A KV-sharing
+    consumer is published at its own slot, the mirror of layer 35's KV it writes (decode's mirror_shared_kv), on its
+    own stage's chips."""
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
     from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
@@ -390,7 +399,7 @@ def test_mistral_large_4_table_publishes_72_scaled_fp8_rows(tmp_path, monkeypatc
             buffer_address=lambda: base,
         )
 
-    kvpe = SimpleNamespace(storage=page_cache(704, ttnn.fp8_e4m3, 704, 0x1000_0000))
+    kvpe = SimpleNamespace(storage=page_cache(width, dtype, row_bytes, 0x1000_0000))
     index = SimpleNamespace(shape=(1, 1, 32, 128), dtype=ttnn.bfloat8_b, buffer_address=lambda: 0x2000_0000)
     full = [full_indexer_rank(hf_config, layer) for layer in (0, cut, 72)]
     stage_layouts = [
@@ -428,14 +437,14 @@ def test_mistral_large_4_table_publishes_72_scaled_fp8_rows(tmp_path, monkeypatc
 
     assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01"]
     cfg = table.config(0)
-    assert (cfg.num_layers, cfg.chunk_n_tokens, cfg.chunk_size_bytes) == (72, 32, 32 * 704)
+    assert (cfg.num_layers, cfg.chunk_n_tokens, cfg.chunk_size_bytes) == (72, 32, 32 * row_bytes)
     _, rows = _config_contents(table, 0)
     runs = stage.chunk // 32
     assert any(not kv_sharing.owns_kv(hf_config, layer) for layer in range(72))
     published = set()
     for layer in range(72):
         locs = rows[(layer, 0)]
-        assert len(locs) == runs and all(size == 32 * 704 for _, size, _ in locs), layer
+        assert len(locs) == runs and all(size == 32 * row_bytes for _, size, _ in locs), layer
         assert not set(locs) & published, f"layer {layer} shares a chunk with another layer"
         published |= set(locs)
         # Every layer, consumers included, on its own stage's chips (mesh id = stage rank).
