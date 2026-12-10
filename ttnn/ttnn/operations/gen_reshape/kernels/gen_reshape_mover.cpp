@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// Perf round 2 (lane_walk): the image path's face-row-aligned gather (not block-float) is a closed-form lane walk
+// (kCfWalk below): runs are sized and issued when opened, copy entries hold staging addresses directly (no run table,
+// no patch pass), the source is computed only at run opens. lcm (1,1,2048,64)->(1,1,4096,32) bf16: 10844 -> 5086 ns.
 // Perf 1 (planfree_tile_mover, lean_pre_all). Two realizations, chosen at compile time by the geometry:
 //  - kStoreDirect (tile_face_row with H_out == 1: one logical row per output tile, so every output face-row is
 //    its own write even through the image): plan-free. Sources are closed form per (segment, half) with
@@ -124,6 +127,32 @@ void kernel_main() {
     constexpr uint32_t kRowStepH = kRowStepRows % kHIn;
     static_assert((kDramAlign & (kDramAlign - 1)) == 0, "DRAM alignment must be a power of two");
     static_assert(kFaceRowBytes <= 0xFF, "plan entries hold a copy length in 8 bits");
+    // lane_walk (perf round 2): the image path's face-row-aligned gather (not block-float) walks with closed-form
+    // lanes. Output rows r and r + kP (kP = W_in / gcd) source the same input column kQ = W_out / gcd input rows apart,
+    // so the rows of one residue class mod kP (a "lane") are one strided face-row sequence of the input. When a lane
+    // needs a new run, its length is known in closed form (to the face / image end, and to the lane's last row in the
+    // segment), so the run is staged and its read issued at once: one TensorAccessor address per run, no open-run
+    // search, no run table, no patch pass; every other face-row of the lane is two adds. kQ == 2 runs read through the
+    // skipped face-row (needs kReadGapBytes >= one face-row, which the host's lanes > 1 staging sizing provides).
+    constexpr bool kCfWalk = kFaceRowAligned && !kBfp;
+    constexpr uint32_t kGcdW = [] {
+        uint32_t a = kWIn, b = kWOut;
+        while (b != 0) {
+            const uint32_t t = a % b;
+            a = b;
+            b = t;
+        }
+        return a;
+    }();
+    constexpr uint32_t kP = kWIn / kGcdW;
+    constexpr uint32_t kQ = kWOut / kGcdW;
+    constexpr uint32_t kMaxCfLanes = 32;
+    constexpr bool kCfCoalesce =
+        kCfWalk && kP <= kMaxCfLanes && (kQ == 1 || (kQ == 2 && kReadGapBytes >= kFaceRowBytes));
+    constexpr uint32_t kCfLanes = kCfCoalesce ? kP : 1;
+    constexpr uint32_t kCfStep = kQ * kFaceRowBytes;
+    constexpr bool kCfRegLanes = kCfLanes <= 4;
+    static_assert(((kFace - 1) * 2 + 1) * kFaceRowBytes <= NOC_MAX_BURST_SIZE, "lane_walk: a run is one packet");
 
     const uint32_t in_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t out_addr = get_common_arg_val<uint32_t>(1);
@@ -475,6 +504,15 @@ void kernel_main() {
                     uint32_t c = static_cast<uint32_t>(stream % kWIn);
                     uint32_t in_b = r / kHIn;
                     uint32_t in_h = r % kHIn;
+                    // lane_walk state: per lane, face-rows left in its issued run and the staging address of the next.
+                    uint32_t cf_rem[kCfLanes];
+                    uint32_t cf_next[kCfLanes];
+                    for (uint32_t l = 0; l < kCfLanes; ++l) {
+                        cf_rem[l] = 0;
+                    }
+                    uint32_t cf_lane = 0;
+                    uint32_t cf_i = 0;  // the current row's index in the segment
+                    const uint32_t cf_rows = row_end - row_begin;
 
                     for (uint32_t ti = seg_first_tile; ti < num_tiles; ++ti) {
                         volatile tt_l1_ptr uint32_t* t = tiles + 4 * ti;
@@ -490,56 +528,118 @@ void kernel_main() {
                             const uint32_t dst = rho < kFace ? top_dst + (rho - lo) * kFaceRowBytes
                                                              : bot_dst + (rho - bot_lo) * kFaceRowBytes;
 
-                            // Pieces of this output face-row: each stays inside one input face-row and
-                            // inside the logical input row, so input padding is never copied.
-                            uint32_t pb = in_b;
-                            uint32_t ph = in_h;
-                            uint32_t pc = c;
-                            uint32_t k = 0;
-                            while (true) {
-                                const uint32_t c_in_fr = pc % kFace;
-                                const uint32_t len =
-                                    kFaceRowAligned ? kFace : min_u32(min_u32(n - k, kFace - c_in_fr), kWIn - pc);
-                                const uint32_t page = (pb * kHtIn + ph / kTile) * kWtIn + pc / kTile;
-                                const uint32_t in_face = 2 * ((ph % kTile) / kFace) + (pc % kTile) / kFace;
-                                const uint32_t fr_off = kExpBytes + in_face * kFaceBytes + (ph % kFace) * kFaceRowBytes;
-                                const uint32_t src =
-                                    (kReadLanes > 1 ? lane_face_row(page, fr_off) : stage_face_row(page, fr_off)) +
-                                    c_in_fr * kElem;
-                                if constexpr (kBfp) {
-                                    const uint32_t out_face = 2 * (rho / kFace) + half;
-                                    ec[0] = stage_exp_row(page, in_face * kFace) + ph % kFace;
-                                    ec[1] = image_base + kExpImageOff + ti * kExpBytes + out_face * kFace + rho % kFace;
-                                    ec += 2;
+                            if constexpr (kCfWalk) {
+                                // Lane state: with kCfRegLanes the arrays rotate so index 0 is always the current
+                                // row's lane (every index a constant after unrolling: the state stays in registers).
+                                const uint32_t l = kCfRegLanes ? 0 : cf_lane;
+                                uint32_t src;
+                                if (cf_rem[l] != 0) {
+                                    src = cf_next[l];
+                                    cf_next[l] = src + kCfStep;
+                                    --cf_rem[l];
+                                } else {
+                                    // Source of segment row cf_i in closed form (32-bit: cf_i * min(W_in, W_out) is
+                                    // bounded by the block's elements).
+                                    const uint32_t cc = c + cf_i * kRowStepCols;
+                                    const uint32_t dr = cf_i * kRowStepRows + cc / kWIn;
+                                    const uint32_t sc = cc % kWIn;
+                                    const uint32_t hh = in_h + dr;
+                                    const uint32_t sb = in_b + hh / kHIn;
+                                    const uint32_t sh = hh % kHIn;
+                                    const uint32_t page = (sb * kHtIn + sh / kTile) * kWtIn + sc / kTile;
+                                    const uint32_t fr_off =
+                                        (2 * ((sh % kTile) / kFace) + (sc % kTile) / kFace) * kFaceBytes +
+                                        (sh % kFace) * kFaceRowBytes;
+                                    uint32_t nrun = 1;
+                                    if constexpr (kCfCoalesce) {
+                                        const uint32_t span = min_u32(kFace - sh % kFace, kHIn - sh);
+                                        nrun = min_u32((cf_rows - cf_i + kP - 1) / kP, (span - 1) / kQ + 1);
+                                    }
+                                    const uint64_t addr = in.get_noc_addr(page, fr_off, noc);
+                                    const uint32_t phase = static_cast<uint32_t>(addr) & (kDramAlign - 1);
+                                    src = lane_cursor + ((phase - lane_cursor) & (kDramAlign - 1));
+                                    const uint32_t bytes = ((nrun - 1) * kQ + 1) * kFaceRowBytes;
+                                    noc_async_read_one_packet(addr, src, bytes, noc);
+                                    lane_cursor = src + bytes;
+                                    ASSERT(lane_cursor <= stage_base + kStageSlotBytes);
+                                    cf_next[l] = src + kCfStep;
+                                    cf_rem[l] = nrun - 1;
                                 }
                                 ASSERT(num_copies < kMaxCopies);
-                                if constexpr (kBfp4 && !kFaceRowAligned) {  // nibble addresses (src: c_in_fr * kElem =
-                                                                            // c)
-                                    copies[2 * num_copies] = 2 * (src - c_in_fr) + c_in_fr;
-                                    copies[2 * num_copies + 1] = ((2 * dst + k) << 8) | len;
-                                } else {
-                                    copies[2 * num_copies] = src;
-                                    copies[2 * num_copies + 1] =
-                                        ((dst + k * kElem) << 8) | (len * kFaceRowBytes / kFace);
-                                }
+                                copies[2 * num_copies] = src;
+                                copies[2 * num_copies + 1] = (dst << 8) | kFaceRowBytes;
                                 ++num_copies;
-                                if (kFaceRowAligned) {
-                                    break;
+                                if constexpr (kCfRegLanes && kCfLanes > 1) {
+                                    const uint32_t r0 = cf_rem[0];
+                                    const uint32_t x0 = cf_next[0];
+#pragma GCC unroll 4
+                                    for (uint32_t q = 0; q + 1 < kCfLanes; ++q) {
+                                        cf_rem[q] = cf_rem[q + 1];
+                                        cf_next[q] = cf_next[q + 1];
+                                    }
+                                    cf_rem[kCfLanes - 1] = r0;
+                                    cf_next[kCfLanes - 1] = x0;
+                                } else if constexpr (kCfLanes > 1) {
+                                    cf_lane = cf_lane + 1 == kCfLanes ? 0 : cf_lane + 1;
                                 }
-                                k += len;
-                                if (k == n) {
-                                    break;
-                                }
-                                pc += len;
-                                if (pc == kWIn) {
-                                    pc = 0;
-                                    if (++ph == kHIn) {
-                                        ph = 0;
-                                        ++pb;
+                                ++cf_i;
+                            } else {
+                                // Pieces of this output face-row: each stays inside one input face-row and
+                                // inside the logical input row, so input padding is never copied.
+                                uint32_t pb = in_b;
+                                uint32_t ph = in_h;
+                                uint32_t pc = c;
+                                uint32_t k = 0;
+                                while (true) {
+                                    const uint32_t c_in_fr = pc % kFace;
+                                    const uint32_t len =
+                                        kFaceRowAligned ? kFace : min_u32(min_u32(n - k, kFace - c_in_fr), kWIn - pc);
+                                    const uint32_t page = (pb * kHtIn + ph / kTile) * kWtIn + pc / kTile;
+                                    const uint32_t in_face = 2 * ((ph % kTile) / kFace) + (pc % kTile) / kFace;
+                                    const uint32_t fr_off =
+                                        kExpBytes + in_face * kFaceBytes + (ph % kFace) * kFaceRowBytes;
+                                    const uint32_t src =
+                                        (kReadLanes > 1 ? lane_face_row(page, fr_off) : stage_face_row(page, fr_off)) +
+                                        c_in_fr * kElem;
+                                    if constexpr (kBfp) {
+                                        const uint32_t out_face = 2 * (rho / kFace) + half;
+                                        ec[0] = stage_exp_row(page, in_face * kFace) + ph % kFace;
+                                        ec[1] =
+                                            image_base + kExpImageOff + ti * kExpBytes + out_face * kFace + rho % kFace;
+                                        ec += 2;
+                                    }
+                                    ASSERT(num_copies < kMaxCopies);
+                                    if constexpr (kBfp4 && !kFaceRowAligned) {  // nibble addresses (src: c_in_fr *
+                                                                                // kElem = c)
+                                        copies[2 * num_copies] = 2 * (src - c_in_fr) + c_in_fr;
+                                        copies[2 * num_copies + 1] = ((2 * dst + k) << 8) | len;
+                                    } else {
+                                        copies[2 * num_copies] = src;
+                                        copies[2 * num_copies + 1] =
+                                            ((dst + k * kElem) << 8) | (len * kFaceRowBytes / kFace);
+                                    }
+                                    ++num_copies;
+                                    if (kFaceRowAligned) {
+                                        break;
+                                    }
+                                    k += len;
+                                    if (k == n) {
+                                        break;
+                                    }
+                                    pc += len;
+                                    if (pc == kWIn) {
+                                        pc = 0;
+                                        if (++ph == kHIn) {
+                                            ph = 0;
+                                            ++pb;
+                                        }
                                     }
                                 }
-                            }
+                            }  // !kCfWalk
 
+                            if constexpr (kCfWalk) {
+                                continue;  // lane_walk: sources in closed form at run opens, no per-row stepping
+                            }
                             c += kRowStepCols;
                             uint32_t carry = 0;
                             if (c >= kWIn) {
@@ -557,7 +657,9 @@ void kernel_main() {
                 }
                 a = seg_end;
             }
-            if constexpr (kReadLanes > 1) {
+            if constexpr (kCfWalk) {
+                // lane_walk: every run was issued when opened; copy entries already hold staging addresses.
+            } else if constexpr (kReadLanes > 1) {
                 // Issue the still-open runs, then point the copy entries at their staging bytes (the patch hides in
                 // the read latency).
                 for (uint32_t l = 0; l < kReadLanes; ++l) {

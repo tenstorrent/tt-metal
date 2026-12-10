@@ -682,7 +682,10 @@ def _slot_bytes(atoms, atom_rows, s_bound, face_row_bytes, dram_align, bfp8=Fals
     if pad_fill:
         plan += atoms * PAD_STORE_EXTRA_BYTES  # <= 4 padding writes per tile (store list)
     if read_lanes > 1:
-        plan += max_copies * RUN_ENTRY_BYTES  # the run table: <= one run per copy
+        if (
+            bfp8 or s_bound != 1
+        ):  # Perf 2: the closed-form lane walk (face-row copies, not block-float) has no run table
+            plan += max_copies * RUN_ENTRY_BYTES  # the run table: <= one run per copy
         stage += max_copies * _read_gap_bytes(face_row_bytes, read_lanes)  # bytes read through gaps
     if not bfp8:
         return stage, image, plan
@@ -837,6 +840,11 @@ def _make_plan(in_shape, out_shape, elem, cores, dram_align, bfp8=False, sharded
     atoms_total = dst.Wt * atoms_per_col
 
     read_lanes = _read_lanes(bfp8, sharded, aligned)
+    if aligned and not bfp8 and dst.W // math.gcd(src.W, dst.W) == 2:
+        # Perf 2 (lane_walk): face-row copies walk closed-form lanes on every placement (gen_reshape_mover.cpp kCfWalk).
+        # Where consecutive face-rows of a lane are two input face-rows apart (W_out / gcd == 2) a run reads through the
+        # skipped one; read lanes > 1 sizes that gap (kReadGapBytes = one face-row) into the staging.
+        read_lanes = max(2, read_lanes)
     two_halves = lambda a: dst.W - TILE * (a // atoms_per_col) > FACE
 
     def split_fn(movers):
