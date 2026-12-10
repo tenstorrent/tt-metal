@@ -44,6 +44,17 @@ def test_unified_config_rejects_a_batch_broadcast(device, expect_error):
         )
 
 
+def test_unified_placement_declines_a_batch_broadcast(device, expect_error):
+    """Without cores the unified config goes through choose_unified_placement, the path Quasar's auto config takes.
+    It must find no placement for a batch broadcast of A, which leaves the matmul to the legacy picker."""
+    a = torch.randn(1, 1, 32, 512).bfloat16()
+    b = torch.randn(1, 4, 512, 1024).bfloat16()
+    with expect_error(RuntimeError, "a B batch broadcast against A's"):
+        ttnn.experimental.quasar.matmul(
+            _dram(a, device), _dram(b, device), program_config=qsr.MatmulUnifiedProgramConfig()
+        )
+
+
 def test_linear_reuse_config_adds_bias(device):
     """MatmulMultiCoreReuseProgramConfig has no fused bias, so linear must add it after the matmul."""
     torch.manual_seed(0)
