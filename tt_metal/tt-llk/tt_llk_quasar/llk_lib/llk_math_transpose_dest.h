@@ -95,7 +95,7 @@ inline void _llk_math_transpose_dest_emit_face_write_(
     }
 }
 
-// Replay buffer depth; the 32-bit face transpose needs 48 slots as one MOP on the 4-row arch.
+// Slots one REPLAY can address (one bank); the paired 32-bit face layout does not fit them on the 4-row arch, so the RISC issues F0 and F3 there.
 constexpr std::uint32_t TRANSPOSE_DEST_REPLAY_DEPTH = 32;
 
 // Replay slots of one face read or write block, and the 4-block F1/F2 swap (read, read, write, write) with its trailing F0 write.
@@ -104,11 +104,15 @@ constexpr std::uint32_t TRANSPOSE_DEST_SWAP_REPLAY_LEN       = 4 * TRANSPOSE_DES
 constexpr std::uint32_t TRANSPOSE_DEST_F0_WRITE_REPLAY_START = 3 * TRANSPOSE_DEST_FACE_BLOCK_LEN;
 static_assert(TRANSPOSE_DEST_SWAP_REPLAY_LEN <= TRANSPOSE_DEST_REPLAY_DEPTH, "transpose dest F1/F2 swap recording must fit the replay buffer");
 
-// True when the face transpose records only the F1/F2 swap and the RISC issues F0 and F3; selects the recording and the run path.
+// The paired layout is 7 face groups (shared F0 read, then one read and two writes each for {F0,F3} and {F1,F2}); slot 31 is the bank-1 switch slot.
+constexpr std::uint32_t TRANSPOSE_DEST_PAIRED_FACE_GROUPS = 7;
+constexpr std::uint32_t TRANSPOSE_DEST_BANK0_FREE_SLOTS   = TRANSPOSE_DEST_REPLAY_DEPTH - 1;
+
+// True when the paired layout does not fit bank 0: the recording then holds only the F1/F2 swap and the RISC issues F0 and F3.
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 constexpr bool transpose_dest_issue_from_risc_mode()
 {
-    return TRANSPOSE_OF_FACES && EN_32BIT_DEST && 3 * 2 * TRANSPOSE_DEST_FACE_BLOCK_LEN > TRANSPOSE_DEST_REPLAY_DEPTH;
+    return TRANSPOSE_OF_FACES && EN_32BIT_DEST && TRANSPOSE_DEST_PAIRED_FACE_GROUPS * TRANSPOSE_DEST_FACE_BLOCK_LEN > TRANSPOSE_DEST_BANK0_FREE_SLOTS;
 }
 
 // Set by init when the 32-bit face transpose is issued from the RISC (4-row arch only).
@@ -130,6 +134,7 @@ inline void _llk_math_transpose_dest_mop_config_()
 
     if constexpr (!TRANSPOSE_OF_FACES && !EN_32BIT_DEST)
     {
+        // On the 4-row arch this fills slots 0-31; slot 31 is the bank switch slot that ema and cumsum overwrite, so re-init after them.
         constexpr std::uint32_t replay_buf_len = 4 * face_replay_len;
         load_replay_buf<0, replay_buf_len>(
             []
@@ -152,6 +157,7 @@ inline void _llk_math_transpose_dest_mop_config_()
     else if constexpr (!TRANSPOSE_OF_FACES)
     {
         // Two batches of two faces; each batch batches its SrcB reads before its writes.
+        // On the 4-row arch this fills slots 0-31; slot 31 is the bank switch slot that ema and cumsum overwrite, so re-init after them.
         constexpr std::uint32_t replay_buf_len = 2 * face_replay_len;
         load_replay_buf<0, replay_buf_len>(
             []
@@ -181,12 +187,12 @@ inline void _llk_math_transpose_dest_mop_config_()
     }
     else if constexpr (EN_32BIT_DEST)
     {
-        // One 32-bit face read or write is face_group_len instructions; the paired layout holds 7 of them.
-        constexpr std::uint32_t face_group_len   = face_replay_len / 2;
-        constexpr std::uint32_t paired_len       = 7 * face_group_len;
-        constexpr std::uint32_t bank0_free_slots = 31; // slot 31 is the bank-1 switch slot
+        // One 32-bit face read or write is face_group_len instructions; the paired layout holds TRANSPOSE_DEST_PAIRED_FACE_GROUPS of them.
+        constexpr std::uint32_t face_group_len = TRANSPOSE_DEST_FACE_BLOCK_LEN;
+        constexpr std::uint32_t paired_len     = TRANSPOSE_DEST_PAIRED_FACE_GROUPS * face_group_len;
 
-        static_assert(paired_len <= bank0_free_slots, "the 4-row arch takes the issue-from-risc branch above, so the paired layout fits bank 0 here");
+        static_assert(
+            paired_len <= TRANSPOSE_DEST_BANK0_FREE_SLOTS, "the 4-row arch takes the issue-from-risc branch above, so the paired layout fits bank 0 here");
 
         load_replay_buf<0, paired_len>(
             []
@@ -275,7 +281,8 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
     {
         if (transpose_dest_issue_from_risc)
         {
-            // Same stream as the MOP of the 8-row arch: F0, F1/F2 swap (replay), F3 as F0, then clear SrcB valid.
+            // Same transposes as the 8-row MOP, in the old order (F0, F1/F2 swap via replay, F3 as F0): the 8-row {F0,F3} then {F1,F2} layout
+            // does not fit one REPLAY here; then clear SrcB valid.
             for (std::uint32_t face = 0; face < 2; face++)
             {
                 _llk_math_transpose_dest_emit_face_read_<true>(0, 0);
