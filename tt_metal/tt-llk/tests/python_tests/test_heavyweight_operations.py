@@ -20,6 +20,7 @@ import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.data_format_inference import infer_unpack_out
 from helpers.format_config import DataFormat
+from helpers.golden_generator.heavyweight.data_transfer_blocks import Geometry
 from helpers.golden_generator.heavyweight.operations import (
     BLACKHOLE,
     OP_SPECS,
@@ -124,7 +125,7 @@ def test_the_float32_src_family_matches_the_harness(arch):
                 DataFormat.Float32,
                 out_format,
                 operands=2,
-                geometry=dict(num_faces=4, face_r_dim=16),
+                geometry=Geometry(num_faces=4, face_r_dim=16),
                 tiles_per_output=1,
                 dest_format=dest_format,
                 dest_acc=dest_acc,
@@ -395,7 +396,7 @@ def _int8_config(golden, tiles_per_output=1):
         DataFormat.Int8,
         DataFormat.Int8,
         operands=2,
-        geometry=dict(num_faces=4, face_r_dim=16),
+        geometry=Geometry(num_faces=4, face_r_dim=16),
         tiles_per_output=tiles_per_output,
         dest_format=None,
         dest_acc=True,
@@ -491,7 +492,7 @@ def test_the_l1_to_dest_step_widens_dest_for_a_32_bit_format(arch, l1_format):
     Left at the default, `dest_acc` is False and the unpacker refuses the pair
     as a caller widening a 16-bit Dest.
     """
-    geometry = dict(num_faces=4, face_r_dim=16)
+    geometry = Geometry(num_faces=4, face_r_dim=16)
     golden = DataCopyGolden(arch=arch)
     _, cfg = golden._make_config(
         l1_format,
@@ -504,9 +505,9 @@ def test_the_l1_to_dest_step_widens_dest_for_a_32_bit_format(arch, l1_format):
     )
     chain = Chain([golden.l1_to_dest(cfg), golden.dest_to_l1(cfg, into=Out())])
     values = torch.arange(TILE, dtype=torch.float32) - TILE // 2
-    l1 = golden.blocks.pack_to_l1(values, l1_format, **geometry)
+    l1 = golden.blocks.pack_to_l1(values, l1_format, geometry=geometry)
     out = chain.run(Registers({In(0): l1}), result=Out())
-    back = golden.blocks.unpack_from_l1(out, l1_format, **geometry).float()
+    back = golden.blocks.unpack_from_l1(out, l1_format, geometry=geometry).float()
     assert torch.equal(back, values)
 
 
@@ -519,7 +520,7 @@ def _config(golden, operands, tiles_per_output=1):
         DataFormat.Float16_b,
         DataFormat.Float16_b,
         operands=operands,
-        geometry=dict(num_faces=4, face_r_dim=16),
+        geometry=Geometry(num_faces=4, face_r_dim=16),
         tiles_per_output=tiles_per_output,
         dest_format=None,
         dest_acc=False,
