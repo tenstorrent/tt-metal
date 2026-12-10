@@ -62,7 +62,7 @@ bench() {
     rm -f "${CONFIGS}"
     # --check-exit-code makes tracy fail, without post-processing, when pytest fails
     # or crashes, so a partial run is never parsed.
-    if ! env "$@" python -m tracy --check-exit-code -o "${RUN_DIR}/profiler" -r -p -v -m pytest "${TEST}" -k test_perf > "${LOG}" 2>&1; then
+    if ! env "$@" python -m tracy --check-exit-code --no-web-server -o "${RUN_DIR}/profiler" -r -p -v -m pytest "${TEST}" -k test_perf > "${LOG}" 2>&1; then
         printf -- '\ntest run failed. Last 40 lines of %s:\n\n' "${LOG}"
         tail -40 "${LOG}"
         exit 1
