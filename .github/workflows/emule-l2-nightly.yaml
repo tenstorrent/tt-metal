@@ -23,6 +23,8 @@ name: "Nightly L2 on emule (shadow)"
 # here posts anywhere.
 
 on:
+  push:
+    branches: [sgholami/emule-l2-nightly]
   schedule:
     # After tt-metal-l2-nightly.yaml (06:00 UTC) has started.
     - cron: "0 7 * * *"
