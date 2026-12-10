@@ -2,6 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import pytest
 import torch
 from loguru import logger
@@ -12,6 +14,7 @@ from models.common.utility_functions import comp_allclose, comp_pcc, profiler
 from models.demos.metal_BERT_large_11.tt import grid
 from models.demos.metal_BERT_large_11.tt.bert_model import TtBertBatchDram
 from models.demos.metal_BERT_large_11.tt.model_config import (
+    NUM_LAYERS_ENV,
     get_model_config,
     get_tt_cache_path,
     load_reference_model,
@@ -394,4 +397,9 @@ def test_bert_batch_dram_with_program_cache(
     if "OP9_FF1_MM_CONFIG" not in model_config and not grid.fits_matmul_configs(batch, device_grid):
         # FF1 without a program config applies its GELU as a separate op.
         expected_programs += 1
-    assert device.num_program_cache_entries() == expected_programs
+    allowed_programs = {expected_programs}
+    if model_config["MOVE_ENCODER_OUTPUT_BOOL"] and int(os.environ.get(NUM_LAYERS_ENV) or 0) == 1:
+        # ttnn.move picks its program from where the allocator puts the output relative to the input, so the
+        # encoder output's move may build only one of its two programs when it runs once.
+        allowed_programs.add(expected_programs - 1)
+    assert device.num_program_cache_entries() in allowed_programs
