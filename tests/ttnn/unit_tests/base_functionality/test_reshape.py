@@ -652,19 +652,39 @@ def test_reshape_tile_program_cache(device, reshape_tile_mode):
 
 
 @pytest.mark.parametrize("channels", (32, 64))
-def test_reshape_tile_runtime_shapes_one_program(device, channels):
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.int32, ttnn.uint32])
+@pytest.mark.parametrize("memory_config", [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG], ids=["dram", "l1"])
+def test_reshape_tile_runtime_shapes_one_program(device, channels, dtype, memory_config):
     # The test flattens [1, H, W, C] to [1, 1, H * W, C] with W not whole tiles,
     # at row counts that give the grid's cores all, some or one output tile
-    # each. One program serves them all.
+    # each. One program serves them all. CACHE mode at a shape none of them
+    # had builds its own program, so its key is not the shape-free one.
     entries = None
     for h, w in ((128, 40), (3, 20), (61, 33), (1, 5), (37, 50)):
-        torch_input = torch.randn(1, h, w, channels, dtype=torch.bfloat16)
-        x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
+        if dtype in (ttnn.int32, ttnn.uint32):
+            torch_input = torch.randint(0, 1000, (1, h, w, channels), dtype=torch.int32)
+        else:
+            torch_input = torch.randn(
+                1, h, w, channels, dtype=torch.float32 if dtype == ttnn.float32 else torch.bfloat16
+            )
+        x = ttnn.from_torch(
+            torch_input, layout=ttnn.TILE_LAYOUT, dtype=dtype, device=device, memory_config=memory_config
+        )
         y = ttnn.reshape(x, (1, 1, h * w, channels), reshape_tile_mode=ttnn.TileReshapeMapMode.RUNTIME_SHAPES)
-        assert_equal(torch_input.reshape(1, 1, h * w, channels), ttnn.to_torch(y))
+        expected = torch_input.reshape(1, 1, h * w, channels)
+        assert torch.equal(ttnn.to_torch(y).to(torch_input.dtype), expected)
         if entries is None:
             entries = device.num_program_cache_entries()
         assert device.num_program_cache_entries() == entries, (h, w)
+    h, w = 9, 27
+    if dtype in (ttnn.int32, ttnn.uint32):
+        torch_input = torch.randint(0, 1000, (1, h, w, channels), dtype=torch.int32)
+    else:
+        torch_input = torch.randn(1, h, w, channels, dtype=torch.float32 if dtype == ttnn.float32 else torch.bfloat16)
+    x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, dtype=dtype, device=device, memory_config=memory_config)
+    cached = ttnn.reshape(x, (1, 1, h * w, channels), reshape_tile_mode=ttnn.TileReshapeMapMode.CACHE)
+    assert device.num_program_cache_entries() == entries + 1
+    assert torch.equal(ttnn.to_torch(cached).to(torch_input.dtype), torch_input.reshape(1, 1, h * w, channels))
 
 
 # issue 15048
