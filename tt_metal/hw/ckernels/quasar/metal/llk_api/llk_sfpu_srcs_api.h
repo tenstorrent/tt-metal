@@ -146,56 +146,44 @@ inline void SfpuSrcsOpBase<Op, 2>::run(const std::uint32_t num_tiles) {
         return;
     }
 
+    // The unpack of slice g + ahead is issued while slice g is processed. A split_release op (load() / op_store())
+    // frees the SrcS read bank in load(), so its unpack runs two slices ahead (two banks); other ops run one ahead.
+    // g runs over num_tiles * slices.
+    constexpr std::uint32_t ahead = Op::split_release ? 2 : 1;
     if constexpr (Op::split_release) {
         static_assert(Op::hw_clears_valids, "split_release ops release both SrcS banks with the done bits");
         static_assert(slices >= 2, "the prologue unpacks slices 0 and 1 of tile 0");
-        // Split read-bank release. Slice g's load phase (done=1 on its last SFPLOAD) frees the SrcS read bank, the
-        // unpack of slice g+2 is issued right after it, then the op+store phase runs; the unpack runs two slices
-        // ahead (two banks). g runs over num_tiles * slices.
-        const std::uint32_t total = num_tiles * slices;
+    }
+    const std::uint32_t total = num_tiles * slices;
 
-        // Prologue: slices 0 and 1 of tile 0.
-        TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, 0);
-        _llk_unpack_srcs_binary_();  // g = 0
+    // Prologue: the first `ahead` slices of tile 0.
+    TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, 0);
+    _llk_unpack_srcs_binary_();  // g = 0
+    if constexpr (ahead == 2) {
         _llk_unpack_srcs_binary_();  // g = 1, same tile (slices >= 2)
+    }
 
-        std::uint32_t g = 0;
-        for (std::uint32_t tile = 0; tile < num_tiles; ++tile) {
-            // Pack before SFPU: the SFPU loop clogs the instruction buffer and hangs if pack comes after.
-            _llk_pack_srcs_<1 /*INSTRN_COUNT*/>(trisc::BFD_ID_PACK1, tile * slices);  // dvalid for SFPU to write
+    std::uint32_t g = 0;
+    for (std::uint32_t tile = 0; tile < num_tiles; ++tile) {
+        // Pack before SFPU: the SFPU loop clogs the instruction buffer and hangs if pack comes after.
+        _llk_pack_srcs_<1 /*INSTRN_COUNT*/>(trisc::BFD_ID_PACK1, tile * slices);  // dvalid for SFPU to write
 
-            for (std::uint32_t slice = 0; slice < slices; slice++, g++) {
-                Op::load();  // last SFPLOAD has done=1: SrcS read bank released
-                if (g + 2 < total) {
-                    if ((g + 2) % slices == 0) {
-                        // Slice g+2 is slice 0 of the next tile; follows the last UNPACR2 of the previous tile in
-                        // order.
-                        TT_SET_SRC_TILE_FACE_ROW_IDX(
-                            p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, ((g + 2) / slices) * slices);
-                    }
-                    _llk_unpack_srcs_binary_();  // slice g+2 into the bank just released
-                }
-                Op::op_store();  // last SFPSTORE has done=1: SrcS write bank handed to the packer
+        for (std::uint32_t slice = 0; slice < slices; slice++, g++) {
+            if constexpr (Op::split_release) {
+                Op::load();
             }
-        }
-    } else {
-        // Software pipeline across tiles: the unpack of the next slice (possibly slice 0 of the next tile) is issued
-        // before the SFPU work of the current slice, never more than one unpack MOP ahead of it.
-        TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, 0);
-        _llk_unpack_srcs_binary_();  // tile 0, slice 0
-
-        for (std::uint32_t tile = 0; tile < num_tiles; ++tile) {
-            // Pack before SFPU: the SFPU loop clogs the instruction buffer and hangs if pack comes after.
-            _llk_pack_srcs_<1 /*INSTRN_COUNT*/>(trisc::BFD_ID_PACK1, tile * slices);  // dvalid for SFPU to write
-
-            for (std::uint32_t slice = 0; slice < slices; slice++) {
-                if (slice + 1 < slices) {
-                    _llk_unpack_srcs_binary_();  // next slice of this tile
-                } else if (tile + 1 < num_tiles) {
-                    // In-order unpack thread: this SET follows the last UNPACR2 of this tile, so it cannot retarget it.
-                    TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, (tile + 1) * slices);
-                    _llk_unpack_srcs_binary_();  // slice 0 of next tile
+            if (g + ahead < total) {
+                if ((g + ahead) % slices == 0) {
+                    // Slice 0 of the next tile; follows the last UNPACR2 of the previous tile in order, so it cannot
+                    // retarget it.
+                    TT_SET_SRC_TILE_FACE_ROW_IDX(
+                        p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, ((g + ahead) / slices) * slices);
                 }
+                _llk_unpack_srcs_binary_();  // slice g + ahead
+            }
+            if constexpr (Op::split_release) {
+                Op::op_store();
+            } else {
                 Op::calculate();
                 if constexpr (!Op::hw_clears_valids) {
                     _llk_math_eltwise_sfpu_srcs_clear_vlds_<true /*SRCS_RD_DONE*/, true /*SRCS_WR_DONE*/>();

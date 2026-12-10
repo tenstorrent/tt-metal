@@ -27,7 +27,6 @@ from helpers.llk_params import (
     MathFidelity,
     MathOperation,
     PerfRunType,
-    SfpuImpl,
     Transpose,
     format_dict,
 )
@@ -62,7 +61,6 @@ from helpers.test_variant_parameters import (
     MATH_OP,
     NUM_FACES,
     OVERLAPPED_WORKLOAD,
-    SFPU_IMPL,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
 )
@@ -83,6 +81,7 @@ ADD_RANGE_SAFETY_FACTOR = 0.45
 
 SFPU_ADD_FORMATS = input_output_formats(
     [
+        DataFormat.Float16,
         DataFormat.Float16_b,
         DataFormat.Float32,
     ]
@@ -173,8 +172,6 @@ PARALLEL_MATMUL_ADD_COMBINATIONS = generate_parallel_matmul_add_combinations(
 # Back-to-back run() calls with no idle wait between them: the split read-bank release and the
 # two-slice prologue carry SrcS bank and L1 index state across calls. Float16_b and Float32 SrcS
 # input cover the 16-bit and 32-bit slice layouts.
-CONSECUTIVE_RUNS_LOOP_FACTOR = 3
-CONSECUTIVE_RUNS_FORMATS = (DataFormat.Float16_b, DataFormat.Float32)
 CONSECUTIVE_RUNS_COMBINATIONS = [
     (
         fmt,
@@ -188,7 +185,7 @@ CONSECUTIVE_RUNS_COMBINATIONS = [
         [
             fmt
             for fmt in SFPU_ADD_FORMATS
-            if fmt.input_format in CONSECUTIVE_RUNS_FORMATS
+            if fmt.input_format in (DataFormat.Float16_b, DataFormat.Float32)
             and fmt.output_format == fmt.input_format
         ]
     )
@@ -365,8 +362,6 @@ def test_sfpu_add_parallel_matmul_quasar(
             UNPACK_TRANS_FACES(Transpose.No),
             MATH_OP(mathop=MathOperation.SfpuElwadd),
             OVERLAPPED_WORKLOAD(),
-            # The SrcS add op type picks its own impl (raw TTI for float, SFPI for Int32); there is no SFPLOADMACRO variant.
-            SFPU_IMPL(SfpuImpl.Sfpi),
         ],
         "runtimes": [
             CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
@@ -421,5 +416,5 @@ def test_sfpu_add_parallel_matmul_quasar_consecutive_runs(
         add_input_dimensions,
         input_A_dimensions,
         input_B_dimensions,
-        loop_factor=CONSECUTIVE_RUNS_LOOP_FACTOR,
+        loop_factor=3,
     )
