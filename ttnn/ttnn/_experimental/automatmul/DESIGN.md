@@ -5932,6 +5932,12 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   comes from the door holding an accepted read until its response has left (ttsim-perf's router model with that door
   reproduces il_head's per-reader ends and read ranking on three harvests); not priced: the shares miss the
   measurement error on il_q27 and the model is flit-level.
+- **Round 11 (INT2): the request-level read prices the 1D il candidates in choose() (§4 IBW-1 rounds 9-11).** The read as
+  requests through the NoC0 routers and the doors (`device/model/il_req.hpp`, _pyref `_il_req.py`: round robin per
+  output in RTL port order, the row probe's rule R), inside `_simulate_il`'s coupled loop; choose() prices every 1D il
+  candidate with it after the others, best-first by a hard whole-run bound, each run abandoned once its hard bound on T
+  passes the best (C++ threads). Debug hook `1D_ILR=0`: the fluid il price (§2.30 / round 6) as before. estimate() stays
+  the fluid price; `estimate_req` / `req_bound` give the request price of one config.
 
 ### 2.28 The 1D TDP activity, duty-proportional as 2D's: measured, not landed (ACT, 2026-12-08)
 
@@ -7747,6 +7753,64 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   - **Device checks queued:** 270211 (Galaxy chips 0 / 1: pcn 81 ibw 1 1x3, pcn 97 ibw 1 1x1, pcn 45 ibw 1, tt, ABBA),
     270279 (QB2 p03t06 dies 0-3: each die's pick, pcn 45 ibw 1, pcn 20 ibw 8, tt, ABBA; d0's pick is p01t06 d1's pcn
     115 ibw 1, which p03t06 d0's harvest (columns 1-7, 11-13, 15, 16; p01t06 d1: 1-7, 10-14) also picks).
+  - **Round 11 (2026-12-10): INT2 and the request read in the planner.** Branch `tcheda/automatmul-int2` = ntp + ibw +
+    cmo (CMO's compute on: `eff_pair_cycles`, `blk_fixed_cycles`); the il read's door from the shared door model
+    (`IL_DOOR_GBPS` -> `noc::CH_GBPS` / `_noc.CH_GBPS`, `il_hol_frac` -> `door_hol_frac`, `IL_DOOR_RD` -> `DOOR_RD`).
+  - **270279 measured (QB2 p03t06, round 10's R picks, ABBA, us; tt = tt-metal's best):** d1 pcn 33 ibw 1 1x3 amm
+    837.2 vs tt 887.2 (0.944), d2 the same 837.6 vs 888.6 (0.943); d0 pcn 115 ibw 1 1x1 tt 1398.7 vs 928.2 (1.507), d3
+    pcn 97 ibw 1 1x1 amm 1157.1 vs 887.7 (1.303); pcn 45 ibw 1 857.5-911, pcn 20 ibw 8 876-906 across the dies. The two
+    1x1 failures are the compute's pack bound (CMO §2.32: 1x1 kdepth-1 blocks pcn 115 12,133 cycles, pcn 97 10,216);
+    on INT2 the request price gives 1459.2 / 1229.9 (+4.3 / +6.3 %) and d1's pick 825.0 (-1.5 %).
+  - **INT2 picks (request read, rule R, CMO on; standalone `analysis/ilbb.cpp` on `il_req.hpp`, all candidates at 1.349
+    GHz, `ORDER=bound`; Apple M4 Pro, 10 performance + 4 efficiency cores):**
+    | harvest | pick (T us) | 1 thread | 8 | 14 | runs abandoned / candidates | requests simulated |
+    |---|---|---|---|---|---|---|
+    | Galaxy a09u14 chip 0 | pcn 81 ibw 1 1x3 tt (809.1) | 98 s | 15.0 | 10.8 | 603 / 802 | 19 % |
+    | Galaxy chip 1 (c1) | pcn 93 ibw 1 1x3 tt (826.8) | 57 | 9.3 | 6.9 | 493 / 802 | 15 % |
+    | QB2 p01t06 d0 | pcn 22 ibw 1 (834.3) | 179 | 27.3 | 19.5 | 619 / 785 | 32 % |
+    | QB2 p01t06 d1 | pcn 108 ibw 1 1x4 tt (834.8) | 10.3 | 2.0 | 1.5 | 126 / 785 | 4 % |
+    | QB2 p03t06 d0 | pcn 108 ibw 1 1x4 tt (834.6) | 10.8 | 2.0 | 1.5 | 120 / 785 | 4 % |
+    | QB2 p03t06 d1 | pcn 42 ibw 1 1x2 amm (819.6) | 156 | 24.9 | 17.6 | 741 / 785 | 33 % |
+    | QB2 p03t06 d2 | pcn 27 ibw 2 1x3 amm (819.3) | 162 | 24.3 | 17.7 | 742 / 785 | 33 % |
+    | QB2 p03t06 d3 | pcn 34 ibw 1 1x2 tt (822.4) | 185 | 28.6 | 20.7 | 744 / 785 | 37 % |
+    The rest of the candidates are skipped by their whole-run bound. The driver is still the count of near-tied
+    candidates (whole-run bound below the best); CMO's compute removes the 1x1 picks and leaves more ties on the QB2 dies
+    (p03t06 d1-d3 33-37 % of the requests simulated, round 10 25-30 %). Over the 5 s target except p01t06 d1 / p03t06 d0.
+    Device checks of these picks: exabox 270443 (QB2 p03t06 d0-d3) and 270211 (Galaxy chips 0 / 1: pcn 81 / pcn 93
+    swapped in), queued.
+  - **Wired into the planner** (C++ `cost1d.cpp` `il_req_refine`, `estimate_req`, `req_bound`; _pyref `_mode1d`
+    `_il_req_refine`, `estimate_req`, `req_bound`; same order of operations). choose() takes the 1D il candidates (the
+    il price applies: in-place interleaved, a die geometry, 1D_ILQ on) out of its fluid branch and bound (their fluid
+    lower_bound is no bound on the request price) and, after the others, (1) per candidate: its fluid estimate (the
+    solved clock: the single stage; T is not monotone in the clock, §4 round 10, so nothing is bounded at F_MAX) and the
+    request price's whole-run bound at that clock (`req_bound`: every door's reads x its channel read time, the busiest
+    response link's packets x FL, + one block; the compute chain; through the output tail, the period and the dispatch
+    floor); (2) best-first by that bound, each candidate's request run (`_simulate_il`'s coupled loop around
+    `il_req::Sim` instead of `il_coupled`) abandoned at a block landing once its hard bound on T (the read's last response
+    from the state: every door's unaccepted reads, every link's unsent packets; every group's known compute + remaining
+    blocks) passes min(best x (1 + TIE), the caller's bound), the walk stopped once a whole-run bound does. Exact: no
+    candidate whose T is within the tie of the final best is abandoned or skipped, so the result is the same on any
+    number of threads and in the Python's sequential walk; then the il survivors enter choose's usual tie rule (lower
+    price, then `_pref`) against the fluid best of the other candidates. C++: std::thread workers (up to
+    min(16, hardware_concurrency)), an atomic best; phase 1 runs on the same workers. Plans are cached as before (in
+    memory, per weight); AMM_CACHE_DIR is not extended (planning time is with the user). Debug hook `1D_ILR=0` (C++ and
+    _pyref): the fluid price only. One difference from the standalone table: each candidate runs at its own fluid-solved
+    clock (il_head on p03t06 d0: 1.3469-1.3500 GHz), not a common 1.349, so picks within ~0.1 % of each other can differ
+    from the table's.
+  - **Checks done locally (no build):** the _pyref twin `_il_req.Sim` is bit-identical to `il_req.hpp` (ilbb) on
+    il_head p03t06 d0 at 1.349 GHz (pcn 108 ibw 1 834.5769838398814, pcn 22 ibw 4 875.4251026753824, pcn 34 ibw 1
+    883.5803812148432 us; Python 15-60 s a candidate). The _pyref refinement's pick on il_q27_m32 (p03t06 d0's harvest)
+    equals the unpruned scan of all 518 il candidates at their solved clocks (pcn 5 ibw 5 1x1 amm, 58.144 us, the only
+    candidate within the tie; the fluid pick was pcn 5 ibw 4 tt 56.853): 60 request runs, 7 completed; 95 s in Python
+    (unpruned 12 min; the fluid choose 3.9 s). `cost1d.cpp` passes clang -fsyntax-only -Wall -Wextra -Wshadow with stub
+    tt-metal headers; it is not built.
+  - **Parity set (reduced: the Python request read is ~100x the C++'s), `fp_model/ibw/sb/ibw_parity.sh`:** `il` = the 7
+    NTP il problems with 1D_ILR=0 (the fluid price, every choose / estimate / lower_bound call, as NTP / CMO); `ilr` =
+    `il_probs_ilr.json`: choose with the refinement (its pick, every completed `estimate_req`, every `req_bound`) on
+    il_q27_m32 (p01t06 d0 and d1 harvests), tra_m32 (d0) and the bf16 HiFi4 m64 problem (d1); il_head `req_bound` /
+    `estimate_req` at the fluid-solved clocks for a09u14 chip 0 (pcn 81 ibw 1 1x3 tt, pcn 45 ibw 1, pcn 20 ibw 8) and
+    p03t06 d1 (pcn 42 ibw 1 1x2 amm, pcn 45 ibw 1, pcn 20 ibw 8); the harness patch `patch_ilr.py` adds the records to
+    cost_trace / cost_replay / cost_compare. Not run (sandbox down); the in-op planning time is measured with the build.
 - **IBW-2: the launch order by column (§2.33); measured, not landed.** The kernel starts follow the physical column
   (row 3: x 10 0, 11 123, 7 158, 6 170, 13 234, 12 247, 5 310, 15 354, 14 364, 4 459, 3 465, 2 631, 1 639 cycles; rows
   4-7 +70 to +99; five dies within +-10; x 16 never measured); its source on the dispatch side is unknown. Giving each

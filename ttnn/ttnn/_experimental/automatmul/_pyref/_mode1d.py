@@ -773,10 +773,45 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
     reload = rl_cyc / fk
     nsub = (Mt // sh) * (pcn // sw)
 
+    # ---- output: each core writes its subblocks of the last block, one in flight, NoC0 (the slowest core of the
+    # measured writer table at n writers, MEAS_dm s1). span_of: the kernel span from the last block's compute end and
+    # the last landing (IBW round 11: also the request read's bound on T)
+    osc = cfg.get("oscale", 1.0)  # epilogue hook (_hw.out_scale): output bytes per computed tile vs bf16
+    w, door_cyc = out_writer(Mt, Nt, sh * sw * osc, osc, dout, n, cfg, segs, w_tb, f)
+    w /= fk
+    p_act = sh * sw * act_cyc / fk
+    # N14: the writer's closing write barrier waits for its last subblock's acks: issue -> ack is a write round trip
+    # (MEAS_dm s1: 389 + 47.4 x pages DRAM, 373 + 50.1 x pages L1); the flushed writer's issue (w) does not hold it.
+    # p04t03 stamps, qsa_qg M=64 DRAM 1D (3-page subblocks): last subblock ready -> writer end 1.0-1.3 k cycles [M] N14
+    rtt = C["RTT_W_DRAM_CYC"] if dout else C["RTT_W_L1_CYC"]
+
+    def span_of(C_last, r1v):
+        last_start = C_last - t_blk - reload
+        per_sub = (t_blk + reload) / nsub
+        wr = max(r1v, last_start)
+        avail = last_start
+        first = None
+        for j in range(nsub):
+            avail = max(avail, last_start + (j + 1) * per_sub) + p_act
+            first = avail if first is None else first
+            wr = max(wr, avail) + w
+        if door_cyc:  # N11 G33: the DRAM doors' write service from the first packed subblock on
+            wr = max(wr, first + door_cyc / fk)
+        wr = max(wr, avail + (rtt + C["C_WPG"] * sh * sw * osc) / fk)
+        return max(wr, C_last, avail), wr
+
     il = bool(cfg.get("w_interleaved")) and "geo" in cfg and il_enabled()
     if il:  # NTP: the in-place interleaved weight read by row groups and the request-merge rule (DESIGN.md 2.30)
+        q = _ILR[0]
+        if q is not None:  # IBW round 11: T from the last block's compute end (the last landing at 0: a lower bound)
+            def T_of(c_last):
+                per = C2.period(span_of(c_last, 0.0)[0], n)
+                return q.disp_bin if q.disp_bin > per else per
+            q.T_of = T_of
         C_last, r1, A0, B0_ = _simulate_il(Mt, Kt, Nt, w_tb, cfg, f, nb, nslot0, nslot1, t_blk, reload, rd0, L0, mc0,
                                            fl0, cred, iss0, q_frac, n, din, w_in0, own, atb, n0, tl)
+        if q is not None:
+            q.T_of = None
         C_end = [C_last] * nb
         exp0 = exp1 = 0.0
     else:
@@ -866,29 +901,8 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
             if tl is not None:
                 tl.append(dict(k=k, A=A, b1=b1, r1=r1, start=start, C_end=C_end[k]))
 
-    # ---- output: each core writes its subblocks of the last block, one in flight, NoC0 (the slowest core of the
-    # measured writer table at n writers, MEAS_dm s1)
-    last_start = C_end[-1] - t_blk - reload
-    per_sub = (t_blk + reload) / nsub
-    osc = cfg.get("oscale", 1.0)  # epilogue hook (_hw.out_scale): output bytes per computed tile vs bf16
-    w, door_cyc = out_writer(Mt, Nt, sh * sw * osc, osc, dout, n, cfg, segs, w_tb, f)
-    w /= fk
-    p_act = sh * sw * act_cyc / fk
-    wr = max(r1, last_start)
-    avail = last_start
-    first = None
-    for j in range(nsub):
-        avail = max(avail, last_start + (j + 1) * per_sub) + p_act
-        first = avail if first is None else first
-        wr = max(wr, avail) + w
-    if door_cyc:  # N11 G33: the DRAM doors' write service from the first packed subblock on
-        wr = max(wr, first + door_cyc / fk)
-    # N14: the writer's closing write barrier waits for its last subblock's acks: issue -> ack is a write round trip
-    # (MEAS_dm s1: 389 + 47.4 x pages DRAM, 373 + 50.1 x pages L1); the flushed writer's issue (w) does not hold it.
-    # p04t03 stamps, qsa_qg M=64 DRAM 1D (3-page subblocks): last subblock ready -> writer end 1.0-1.3 k cycles [M] N14
-    rtt = C["RTT_W_DRAM_CYC"] if dout else C["RTT_W_L1_CYC"]
-    wr = max(wr, avail + (rtt + C["C_WPG"] * sh * sw * osc) / fk)
-    span = max(wr, C_end[-1], avail)
+    # ---- output
+    span, wr = span_of(C_end[-1], r1)
     if tl is not None:
         tl.append(dict(k="out", wr=wr, span=span))
 
@@ -951,6 +965,33 @@ IL_NPH = 4
 def il_enabled():
     from . import _debug
     return _debug.get("1D_ILQ") != "0"
+
+
+def il_req_enabled():
+    """IBW round 11 (DESIGN.md 2.33, §4 IBW-1 rounds 9-11): choose() refines the 1D il candidates with the request-level
+    read (_il_req); debug hook 1D_ILR=0: the fluid il price only (A / B)"""
+    from . import _debug
+    return _debug.get("1D_ILR") != "0"
+
+
+class _IlReqCtx:
+    """one request-level run (_il_req_run): simulate sets T_of (the output tail and the period / dispatch floor: T (us)
+    as a non-decreasing function of the last block's compute end); _simulate_il abandons the run once a hard lower bound
+    on T passes limit(); bound_only: it computes the read's whole-run capacity bound on T only (lb)"""
+
+    def __init__(self, best=None, tie=1.0, lim=float("inf"), bound_only=False):
+        self.best = best  # [the walk's best T (us)]; None: never abandoned
+        self.tie, self.lim, self.bound_only = tie, lim, bound_only
+        self.disp_bin = 0.0
+        self.aborted = False
+        self.lb = 0.0
+        self.T_of = None
+
+    def limit(self):
+        return min(self.best[0] * self.tie, self.lim) if self.best is not None else float("inf")
+
+
+_ILR = [None]  # the context of the request-level run in progress (None: the fluid il price)
 
 
 def _il_path0(s, d):
@@ -1332,7 +1373,41 @@ def _simulate_il(Mt, Kt, Nt, w_tb, cfg, f, nb, nslot0, nslot1, t_blk, reload, rd
             return 0.0
         return C_[g][k - nslot1]
 
-    land, keys, nrd, sg = il_coupled(cfg["geo"], Nt, cfg["pcn"], w_tb, Kt, cfg["ibw"], R, gate)
+    q = _ILR[0]
+    if q is not None:  # IBW round 11: the request-level read (_il_req) in place of il_coupled, same coupled loop
+        from . import _il_req
+        Sm = _il_req.Sim(il_readers(cfg["geo"], Nt, cfg["pcn"], w_tb)[0], keys, ph, Kt, Nt, cfg["ibw"], w_tb, f,
+                         _noc.CH_GBPS, IL_RT, IL_ISS0, IL_ISS, _noc.DOOR_RD, IL_BUF, IL_NPH)
+        land = Sm.land
+        if q.bound_only:  # the whole-run capacity bound: the read's (every door, every response link) + one block;
+            # the compute chain
+            q.lb = q.T_of(max(Sm.read_bound(0.0) + t_blk_c, nb * t_blk_c + reload_c) / fk)
+            q.aborted = True
+            return 0.0, 0.0, 0.0, 0.0
+        Sm.gate_fn = lambda g, k: gate(g, k, land)
+        if q.best is not None:
+            def abort(t):
+                """a hard bound on C_last from the state at t (cycles): the read's last response (no read leaves its
+                channel, no response crosses a link, faster) + one block; every group's known compute + its remaining
+                blocks"""
+                advance(land)
+                lb = Sm.read_bound(t) + t_blk_c
+                for g in range(G):
+                    k = nxt[g]
+                    if k >= nb:
+                        lb = max(lb, C_[g][nb - 1])
+                        continue
+                    base = C_[g][k - 1] if k > 0 else 0.0
+                    if land[g][k] is None:  # its block k has not landed: it lands after now
+                        base = max(base, t)
+                    lb = max(lb, base + (nb - k) * t_blk_c + reload_c)
+                return q.T_of(lb / fk) > q.limit()
+            Sm.abort_fn = abort
+        if not Sm.run():  # abandoned (or no progress: priced out)
+            q.aborted = True
+            return 0.0, 0.0, 0.0, 0.0
+    else:
+        land, keys, nrd, sg = il_coupled(cfg["geo"], Nt, cfg["pcn"], w_tb, Kt, cfg["ibw"], R, gate)
     advance(land)
     C_last = NEG
     last = NEG
@@ -1436,6 +1511,70 @@ def estimate(Mt, Kt, Nt, dtype, fid, cfg, io="dram", w_tb=None, segs=None, f_lo=
     return T, tm
 
 
+def _il_req_run(Mt, Kt, Nt, dtype, fid, cfg, io, w_tb, segs, f, act_cyc, q):
+    """estimate's run(f) with the request-level read under context q: (T, terms), None when abandoned (q.aborted)"""
+    dt = dispatch_terms(cfg, Nt, w_tb, segs, f)
+    q.disp_bin = dt.get("disp_bin", 0.0)
+    q.aborted = False
+    prev = _ILR[0]
+    _ILR[0] = q
+    try:
+        span, tm = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc)
+    finally:
+        _ILR[0] = prev
+    if q.aborted:
+        return None
+    tm.update(dt)
+    per = C2.period(span, tm["cores"])
+    return (q.disp_bin if q.disp_bin > per else per), tm
+
+
+def estimate_req(Mt, Kt, Nt, dtype, fid, cfg, io, w_tb, segs, f, act_cyc=0.0, best=None, tie=1.0, lim=float("inf")):
+    """IBW round 11: a 1D in-place il config priced with the request-level read (_il_req) at clock f: (T us, terms);
+    None when the il price does not apply, or when abandoned (best: [the walk's best T]: abandoned once a hard bound on
+    T passes min(best x tie, lim))"""
+    if not (cfg.get("w_interleaved") and "geo" in cfg and il_enabled()):
+        return None
+    return _il_req_run(Mt, Kt, Nt, dtype, fid, cfg, io, w_tb, segs, f, act_cyc, _IlReqCtx(best, tie, lim))
+
+
+def req_bound(Mt, Kt, Nt, dtype, fid, cfg, io, w_tb, segs, f, act_cyc=0.0):
+    """IBW round 11: estimate_req's whole-run capacity bound on T at clock f (every door's reads x its channel read time,
+    the busiest response link's packets x FL, + one block; the compute chain; through the output tail and floors)"""
+    if not (cfg.get("w_interleaved") and "geo" in cfg and il_enabled()):
+        return 0.0
+    q = _IlReqCtx(bound_only=True)
+    _il_req_run(Mt, Kt, Nt, dtype, fid, cfg, io, w_tb, segs, f, act_cyc, q)
+    return q.lb
+
+
+def _il_req_refine(Mt, Kt, Nt, dtype, fid, io, w_tb, segs, act_cyc, ils, seed, lim, tie):
+    """IBW round 11 (C++ cost1d il_req_refine, multithreaded there). The 1D il candidates (in lower_bound order) priced
+    with the request-level read at their own clocks: phase 1 each one's fluid estimate (its solved clock: the single
+    stage; T is not monotone in the clock, so no bound from F_MAX) and its whole-run capacity bound on T there (req_bound);
+    phase 2 best-first by that bound, every run abandoned once its hard bound on T passes min(best x tie, lim) (best: the
+    walk's least T, from seed), the walk stopped once a whole-run bound does. Exact: no candidate whose T is within the
+    tie of the final best (and below lim) is abandoned or skipped, so the result does not depend on the walk's order
+    (the C++ threads'). -> [(i, T, terms)] of those candidates (T <= final best x tie, T < lim), in list order."""
+    m = len(ils)
+    fq = [estimate(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, act_cyc=act_cyc)[1]["f"] for c in ils]
+    lbq = [req_bound(Mt, Kt, Nt, dtype, fid, ils[j], io, w_tb, segs, fq[j], act_cyc) for j in range(m)]
+    order = sorted(range(m), key=lambda j: lbq[j])
+    best = [seed]
+    res = [None] * m
+    for j in order:
+        if lbq[j] > min(best[0] * tie, lim):  # in bound order: every later one too
+            break
+        r = estimate_req(Mt, Kt, Nt, dtype, fid, ils[j], io, w_tb, segs, fq[j], act_cyc, best, tie, lim)
+        if r is None:
+            continue
+        if r[0] < best[0]:
+            best[0] = r[0]
+        res[j] = r
+    fin = best[0] * tie
+    return [(j, r[0], r[1]) for j, r in enumerate(res) if r is not None and r[0] <= fin and r[0] < lim]
+
+
 def blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg):
     """CMO (DESIGN.md 2.32): the 1D compute's cycles per K block beyond its subblocks: c_blk (the drain and restart) and,
     with L1 accumulation (nb > 2; 1D runs without AMM_FASTBLK), the partials handshake's pops beyond the drain window."""
@@ -1522,12 +1661,25 @@ def choose(Mt, Kt, Nt, dtype, fid, io="dram", grid=(11, 10), budget=L1_CB_BUDGET
     best = None
     lim = bound if bound is not None else float("inf")
     tie = 1.0 + TIE
-    for lb, _, c in cands:
+    # IBW round 11: the in-place il candidates are priced by the request-level read (_il_req_refine) after the others
+    # (their fluid lower_bound is no bound on it); 1D_ILR=0: every candidate by the fluid price, as before
+    req = il_req_enabled()
+    is_il = [bool(req and c.get("w_interleaved") and "geo" in c and il_enabled()) for _, _, c in cands]
+    ils = [c for (_, _, c), x in zip(cands, is_il) if x]
+    for (lb, _, c), x in zip(cands, is_il):
+        if x:
+            continue
         if lb >= (best[0] * tie if best else lim):
             break
         t, tm = estimate(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, act_cyc=act_cyc)
         if best is None or t < best[0] / tie or (t <= best[0] * tie and _pref(c, w_tb, segs) > _pref(best[1], w_tb, segs)):
             best = (t, c, tm)
+    if ils:
+        for j, t, tm in _il_req_refine(Mt, Kt, Nt, dtype, fid, io, w_tb, segs, act_cyc, ils,
+                                       best[0] if best else float("inf"), lim, tie):
+            c = ils[j]
+            if best is None or t < best[0] / tie or (t <= best[0] * tie and _pref(c, w_tb, segs) > _pref(best[1], w_tb, segs)):
+                best = (t, c, tm)
     if best is not None and best[0] >= lim:
         return None
     return best

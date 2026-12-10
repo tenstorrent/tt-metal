@@ -12,15 +12,19 @@
 #pragma STDC FP_CONTRACT OFF
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <deque>
 #include <cstdlib>
+#include <exception>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 
 #include "../amm_debug.hpp"
@@ -30,6 +34,7 @@
 #include "cost2d_internal.hpp"
 #include "cost_bands.hpp"
 #include "plan_bands.hpp"  // py_round
+#include "il_req.hpp"  // IBW: the request-level il read (the refinement of 1D il candidates)
 
 namespace ttnn::experimental::prim::automatmul::cost1d {
 
@@ -1059,6 +1064,23 @@ constexpr int64_t IL_NPH = 4;
 
 bool il_enabled() { return debug::get_or("1D_ILQ", "") != "0"; }
 
+// IBW round 11 (DESIGN.md 2.33, §4 IBW-1 rounds 9-11): choose() refines the 1D il candidates with the request-level
+// read (il_req.hpp); debug hook 1D_ILR=0: the fluid il price only (A / B)
+bool il_req_enabled() { return debug::get_or("1D_ILR", "") != "0"; }
+
+// one request-level run (il_req_price, on this thread): simulate sets T_of (the output tail and the period / dispatch
+// floor: T (us) as a non-decreasing function of the last block's compute end); simulate_il abandons the run once a hard
+// lower bound on T passes limit(); bound_only: it computes the read's whole-run capacity bound on T only (lb)
+struct IlReqCtx {
+    const std::atomic<double>* best = nullptr;  // the walk's best T (us); nullptr: never abandoned
+    double tie = 1.0, lim = INF, disp_bin = 0.0;
+    bool bound_only = false, aborted = false;
+    double lb = 0.0;
+    std::function<double(double)> T_of;
+    double limit() const { return best ? std::min(best->load() * tie, lim) : INF; }
+};
+thread_local IlReqCtx* t_ilr = nullptr;
+
 // the il price applies to the plain in-place DRAM-interleaved weight (page k Nt + n), one device, its own die map
 bool il_applies(const Cfg& cfg) {
     return cfg.w_interleaved && cfg.geo.has_value() && !cfg.trb && cfg.l1b == 0 && !cfg.subdev && il_enabled();
@@ -1531,13 +1553,19 @@ IlOut simulate_il(int64_t Kt, int64_t Nt, int64_t w_tb, const Cfg& cfg, double f
         Aown.push_back(t);
         return true;
     };
-    auto advance = [&](const std::vector<std::vector<std::optional<double>>>& land) {
+    // every group's compute as far as its landings (L(g, k): block k of class g, nullopt until known) and the in0
+    // flags allow, in block order
+    auto advance_by = [&](auto&& L) {
         bool prog = true;
         while (prog) {
             prog = false;
             for (int64_t g = 0; g < ng; ++g) {
                 const int64_t k = nxt[g];
-                if (k >= nb || !land[g][k]) {
+                if (k >= nb) {
+                    continue;
+                }
+                const std::optional<double> lk = L(g, k);
+                if (!lk) {
                     continue;
                 }
                 if (k > int64_t(A.size())) {
@@ -1549,16 +1577,92 @@ IlOut simulate_il(int64_t Kt, int64_t Nt, int64_t w_tb, const Cfg& cfg, double f
                 const double a = A[k];
                 const double prev = k > 0 ? *Ce[g][k - 1] : 0.0;
                 const double tail = k == nb - 1 ? reload_c : 0.0;
-                Ce[g][k] = std::max({prev, a, *land[g][k]}) + t_blk_c + tail;
+                Ce[g][k] = std::max({prev, a, *lk}) + t_blk_c + tail;
                 if (g == G.sg) {
                     const auto it = Cs.find(k - 1);
                     const double cp = it != Cs.end() ? it->second : 0.0;
-                    Cs[k] = std::max({cp, Aown[k], *land[g][k]}) + t_blk_c + tail;
+                    Cs[k] = std::max({cp, Aown[k], *lk}) + t_blk_c + tail;
                 }
                 nxt[g] = k + 1;
                 prog = true;
             }
         }
+    };
+    IlOut o;
+    if (IlReqCtx* q = t_ilr) {
+        // IBW round 11: the request-level read (il_req.hpp) in place of il_coupled, same coupled loop
+        il_req::Params prm;
+        prm.door_gbps = noc::CH_GBPS;
+        prm.rt = IL_RT;
+        prm.iss0 = IL_ISS0;
+        prm.iss = IL_ISS;
+        prm.door_rd = int(noc::DOOR_RD);
+        prm.buf = IL_BUF;
+        prm.nph = int(IL_NPH);
+        il_req::Sim S(il_readers(*cfg.geo, Nt, cfg.pcn, w_tb).rd, G.keys, G.ph, Kt, Nt, cfg.ibw, w_tb, f, prm);
+        auto landS = [&](int64_t g, int64_t k) -> std::optional<double> {
+            const double v = S.land[size_t(g)][size_t(k)];
+            if (std::isnan(v)) {
+                return std::nullopt;
+            }
+            return v;
+        };
+        auto adv = [&] { advance_by(landS); };
+        if (q->bound_only) {  // the whole-run capacity bound: the read's (every door, every response link) + one block;
+                              // the compute chain
+            const double lb = std::max(S.read_bound(0.0) + t_blk_c, double(nb) * t_blk_c + reload_c);
+            q->lb = q->T_of(lb / fk);
+            q->aborted = true;
+            return o;
+        }
+        S.gate_fn = [&](int g, int k) -> std::optional<double> {
+            adv();
+            if (k < nslot1) {
+                return 0.0;
+            }
+            return Ce[g][k - nslot1];
+        };
+        if (q->best) {
+            // a hard bound on C_last from the state at t (cycles): the read's last response (no read leaves its channel,
+            // no response crosses a link, faster) + one block; every group's known compute + its remaining blocks
+            S.abort_fn = [&](double t) {
+                adv();
+                double lb = S.read_bound(t) + t_blk_c;
+                for (int64_t g = 0; g < ng; ++g) {
+                    const int64_t k = nxt[g];
+                    if (k >= nb) {
+                        lb = std::max(lb, *Ce[g][nb - 1]);
+                        continue;
+                    }
+                    double base = k > 0 ? *Ce[g][k - 1] : 0.0;
+                    if (!landS(g, k)) {  // its block k has not landed: it lands after now
+                        base = std::max(base, t);
+                    }
+                    lb = std::max(lb, base + double(nb - k) * t_blk_c + reload_c);
+                }
+                return q->T_of(lb / fk) > q->limit();
+            };
+        }
+        if (!S.run()) {  // abandoned (or no progress: priced out)
+            q->aborted = true;
+            return o;
+        }
+        adv();
+        double C_last = NEG, last = NEG, B0 = NEG;
+        for (int64_t g = 0; g < ng; ++g) {
+            C_last = *Ce[g][nb - 1] > C_last ? *Ce[g][nb - 1] : C_last;
+            const double lv = *landS(g, nb - 1);
+            last = lv > last ? lv : last;
+            B0 = std::max(B0, *landS(g, 0));
+        }
+        o.C_last = C_last / fk;
+        o.last = last / fk;
+        o.A0 = A[0] / fk;
+        o.B0 = B0 / fk;
+        return o;
+    }
+    auto advance = [&](const std::vector<std::vector<std::optional<double>>>& land) {
+        advance_by([&](int64_t g, int64_t k) { return land[g][k]; });
     };
     auto gate = [&](int64_t g, int64_t k, const std::vector<std::vector<std::optional<double>>>& land)
         -> std::optional<double> {
@@ -1570,7 +1674,6 @@ IlOut simulate_il(int64_t Kt, int64_t Nt, int64_t w_tb, const Cfg& cfg, double f
     };
     const auto land = il_coupled(G, Kt, Nt, nb, w_tb, R, gate);
     advance(land);
-    IlOut o;
     double C_last = NEG, last = NEG, B0 = NEG;
     for (int64_t g = 0; g < ng; ++g) {
         C_last = *Ce[g][nb - 1] > C_last ? *Ce[g][nb - 1] : C_last;
@@ -1666,12 +1769,51 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;
     const double reload = rl_cyc / fk;
     const int64_t nsub = (Mt / sh) * (pcn / sw);
+
+    // ---- output: each core writes its subblocks of the last block, one in flight (span_of: the kernel span from the
+    // last block's compute end and the last landing; IBW round 11: also the request read's bound on T)
+    const double osc = cfg.osc();
+    const auto wdc = out_writer(Mt, Nt, double(sh * sw) * osc, osc, dout, n, &cfg, &segs, w_tb, f);
+    const double w = wdc.first / fk, door_cyc = wdc.second;
+    const double p_act = double(sh * sw) * act_cyc / fk +
+                         (cfg.bias ? cost2d::bias_sub_cycles(double(sh * sw)) / fk : 0.0);  // NAT: + the bias pass
+    const double rtt = dout ? C::RTT_W_DRAM_CYC : C::RTT_W_L1_CYC;
+    auto span_of = [&](double C_last, double r1v) {
+        const double last_start = C_last - t_blk - reload;
+        const double per_sub = (t_blk + reload) / double(nsub);
+        double wr = std::max(r1v, last_start);
+        double avail = last_start;
+        std::optional<double> first;
+        for (int64_t j = 0; j < nsub; ++j) {
+            avail = std::max(avail, last_start + double(j + 1) * per_sub) + p_act;
+            if (!first) {
+                first = avail;
+            }
+            wr = std::max(wr, avail) + w;
+        }
+        if (door_cyc != 0.0) {  // the DRAM doors' write service from the first packed subblock on
+            wr = std::max(wr, *first + door_cyc / fk);
+        }
+        wr = std::max(wr, avail + (rtt + C::C_WPG * double(sh) * double(sw) * osc) / fk);
+        return std::max({wr, C_last, avail});
+    };
+
     // NTP (DESIGN.md 2.30): the in-place interleaved weight's read by row groups and the request-merge rule
     const bool ilq = il_applies(cfg);
     std::optional<IlOut> ilo;
+    if (ilq && t_ilr) {  // IBW round 11: T from the last block's compute end (the last landing at 0: a lower bound)
+        IlReqCtx* q = t_ilr;
+        q->T_of = [&, q](double C_last) {
+            const double per = cost2d::period(span_of(C_last, 0.0), uint32_t(n));
+            return q->disp_bin > per ? q->disp_bin : per;
+        };
+    }
     if (ilq) {
         ilo = simulate_il(Kt, Nt, w_tb, cfg, f, nb, nslot0, nslot1, t_blk, reload, rd0, L0, mc0, fl0, cred, iss0,
                           q_frac, n, din, w_in0, own, atb, n0);
+        if (t_ilr) {
+            t_ilr->T_of = nullptr;  // (it refers to this call's locals)
+        }
     }
 
     std::vector<double> C_end(nb, 0.0), Cs_end(nb, 0.0);
@@ -1794,29 +1936,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     }
 
     // ---- output
-    const double last_start = C_end.back() - t_blk - reload;
-    const double per_sub = (t_blk + reload) / double(nsub);
-    const double osc = cfg.osc();
-    auto [w, door_cyc] = out_writer(Mt, Nt, double(sh * sw) * osc, osc, dout, n, &cfg, &segs, w_tb, f);
-    w /= fk;
-    const double p_act = double(sh * sw) * act_cyc / fk +
-                         (cfg.bias ? cost2d::bias_sub_cycles(double(sh * sw)) / fk : 0.0);  // NAT: + the bias pass
-    double wr = std::max(r1, last_start);
-    double avail = last_start;
-    std::optional<double> first;
-    for (int64_t j = 0; j < nsub; ++j) {
-        avail = std::max(avail, last_start + double(j + 1) * per_sub) + p_act;
-        if (!first) {
-            first = avail;
-        }
-        wr = std::max(wr, avail) + w;
-    }
-    if (door_cyc != 0.0) {  // the DRAM doors' write service from the first packed subblock on
-        wr = std::max(wr, *first + door_cyc / fk);
-    }
-    const double rtt = dout ? C::RTT_W_DRAM_CYC : C::RTT_W_L1_CYC;
-    wr = std::max(wr, avail + (rtt + C::C_WPG * double(sh) * double(sw) * osc) / fk);
-    const double span = std::max({wr, C_end.back(), avail});
+    const double span = span_of(C_end.back(), r1);
 
     // ---- TDP activity: compute busy cycles + DRAM bytes + NoC-only bytes
     double busy;
@@ -1863,6 +1983,160 @@ std::pair<double, Terms> estimate(int64_t Mt, int64_t Kt, int64_t Nt, const std:
     auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
     const auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
     return {r.T, r.state};
+}
+
+// ------------------------------------------------------------------- IBW round 11: the request-level il price
+namespace {
+
+// estimate's run(f) with the request-level read under context q (this thread): nullopt when abandoned (q.aborted)
+std::optional<std::pair<double, Terms>> il_req_run(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype,
+                                                   const std::string& fid, const Cfg& cfg, Io io, int64_t w_tb,
+                                                   const Segs& segs, double f, double act_cyc, IlReqCtx& q) {
+    const auto disp = dispatch_terms(cfg, Nt, w_tb, segs, f);
+    q.disp_bin = disp ? disp->disp_bin : 0.0;
+    q.aborted = false;
+    IlReqCtx* const prev = t_ilr;
+    t_ilr = &q;
+    std::pair<double, Terms> r;
+    try {
+        r = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc);
+    } catch (...) {
+        t_ilr = prev;
+        throw;
+    }
+    t_ilr = prev;
+    if (q.aborted) {
+        return std::nullopt;
+    }
+    r.second.disp = disp;
+    const double per = cost2d::period(r.first, r.second.cores), d = q.disp_bin;
+    return std::make_pair(d > per ? d : per, r.second);
+}
+
+// body(j) for j in [0, count) on up to n threads (dynamic order: next index to the next free thread); the first
+// exception stops the rest and is rethrown
+template <typename F>
+void par_for(size_t count, unsigned n, F&& body) {
+    std::atomic<size_t> nx{0};
+    std::exception_ptr err;
+    std::mutex mu;
+    auto wk = [&] {
+        for (;;) {
+            const size_t j = nx.fetch_add(1);
+            if (j >= count) {
+                return;
+            }
+            try {
+                body(j);
+            } catch (...) {
+                std::lock_guard<std::mutex> g(mu);
+                if (!err) {
+                    err = std::current_exception();
+                }
+                nx.store(count);
+                return;
+            }
+        }
+    };
+    std::vector<std::thread> th;
+    for (size_t i = 1; i < std::min<size_t>(n, count); ++i) {
+        th.emplace_back(wk);
+    }
+    wk();
+    for (auto& x : th) {
+        x.join();
+    }
+    if (err) {
+        std::rethrow_exception(err);
+    }
+}
+
+struct ReqPick {
+    size_t i = 0;  // index into the refined list
+    double t = 0;
+    Terms tm;
+};
+
+// _mode1d._il_req_refine. The 1D il candidates (in lower_bound order) priced with the request-level read at their own
+// clocks: phase 1 each one's fluid estimate (its solved clock: the single stage; T is not monotone in the clock, so no
+// bound from F_MAX) and its whole-run capacity bound on T there; phase 2 best-first by that bound, every run abandoned
+// once its hard bound on T passes min(best x tie, lim) (best: the walk's least T, from seed), the walk stopped once a
+// whole-run bound does. Exact: no candidate whose T is within the tie of the final best (and below lim) is abandoned or
+// skipped, so the result does not depend on the threads' order. -> those candidates (T <= final best x tie, T < lim)
+std::vector<ReqPick> il_req_refine(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, const std::string& fid,
+                                   Io io, int64_t w_tb, const Segs& segs, double act_cyc,
+                                   const std::vector<const Cfg*>& ils, double seed, double lim, double tie) {
+    const size_t m = ils.size();
+    const unsigned nth = std::max(1U, std::min(16U, std::thread::hardware_concurrency()));
+    std::vector<double> fq(m, 0.0), lbq(m, 0.0);
+    par_for(m, nth, [&](size_t j) {
+        fq[j] = estimate(Mt, Kt, Nt, dtype, fid, *ils[j], io, w_tb, segs, 0.0, act_cyc).second.f;
+        IlReqCtx q;
+        q.bound_only = true;
+        il_req_run(Mt, Kt, Nt, dtype, fid, *ils[j], io, w_tb, segs, fq[j], act_cyc, q);
+        lbq[j] = q.lb;
+    });
+    std::vector<size_t> order(m);
+    for (size_t j = 0; j < m; ++j) {
+        order[j] = j;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return lbq[a] < lbq[b]; });
+    std::atomic<double> best{seed};
+    std::atomic<bool> stop{false};
+    std::vector<std::optional<std::pair<double, Terms>>> res(m);
+    par_for(m, nth, [&](size_t oi) {
+        if (stop.load()) {
+            return;
+        }
+        const size_t j = order[oi];
+        if (lbq[j] > std::min(best.load() * tie, lim)) {  // in bound order: every later one too
+            stop.store(true);
+            return;
+        }
+        IlReqCtx q;
+        q.best = &best;
+        q.tie = tie;
+        q.lim = lim;
+        auto r = il_req_run(Mt, Kt, Nt, dtype, fid, *ils[j], io, w_tb, segs, fq[j], act_cyc, q);
+        if (!r) {
+            return;
+        }
+        double b = best.load();
+        while (r->first < b && !best.compare_exchange_weak(b, r->first)) {
+        }
+        res[j] = std::move(r);
+    });
+    const double fin = best.load() * tie;
+    std::vector<ReqPick> out;
+    for (size_t j = 0; j < m; ++j) {
+        if (res[j] && res[j]->first <= fin && res[j]->first < lim) {
+            out.push_back(ReqPick{j, res[j]->first, res[j]->second});
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+std::optional<std::pair<double, Terms>> estimate_req(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype,
+                                                     const std::string& fid, const Cfg& cfg, Io io, int64_t w_tb,
+                                                     const Segs& segs, double f, double act_cyc) {
+    if (!il_applies(cfg)) {
+        return std::nullopt;
+    }
+    IlReqCtx q;
+    return il_req_run(Mt, Kt, Nt, dtype, fid, cfg, io, w_tb, segs, f, act_cyc, q);
+}
+
+double req_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, const std::string& fid, const Cfg& cfg,
+                 Io io, int64_t w_tb, const Segs& segs, double f, double act_cyc) {
+    if (!il_applies(cfg)) {
+        return 0.0;
+    }
+    IlReqCtx q;
+    q.bound_only = true;
+    il_req_run(Mt, Kt, Nt, dtype, fid, cfg, io, w_tb, segs, f, act_cyc, q);
+    return q.lb;
 }
 
 double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const Cfg& cfg, Io io, int64_t w_tb,
@@ -1947,7 +2221,22 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
     std::optional<Choice> best;
     const double lim = bound.value_or(INF);
     const double tie = 1.0 + TIE;
-    for (const auto& [lb, c] : cands) {
+    // IBW round 11: the in-place il candidates are priced by the request-level read (il_req_refine) after the others
+    // (their fluid lower_bound is no bound on it); 1D_ILR=0: every candidate by the fluid price, as before
+    const bool req = il_req_enabled();
+    std::vector<const Cfg*> ils;
+    std::vector<char> is_il(cands.size(), 0);
+    for (size_t i = 0; i < cands.size(); ++i) {
+        if (req && il_applies(cands[i].second)) {
+            ils.push_back(&cands[i].second);
+            is_il[i] = 1;
+        }
+    }
+    for (size_t i = 0; i < cands.size(); ++i) {
+        if (is_il[i]) {
+            continue;
+        }
+        const auto& [lb, c] = cands[i];
         if (lb >= (best ? best->t * tie : lim)) {
             break;
         }
@@ -1955,6 +2244,16 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
         if (!best || t < best->t / tie ||
             (t <= best->t * tie && pref(c, w_tb, &segs) > pref(best->cfg, w_tb, &segs))) {
             best = Choice{t, c, tm};
+        }
+    }
+    if (!ils.empty()) {
+        for (const auto& p :
+             il_req_refine(Mt, Kt, Nt, dtype, fid, io, w_tb, segs, act_cyc, ils, best ? best->t : INF, lim, tie)) {
+            const Cfg& c = *ils[p.i];
+            if (!best || p.t < best->t / tie ||
+                (p.t <= best->t * tie && pref(c, w_tb, &segs) > pref(best->cfg, w_tb, &segs))) {
+                best = Choice{p.t, c, p.tm};
+            }
         }
     }
     if (best && best->t >= lim) {

@@ -217,6 +217,14 @@ std::pair<double, Terms> estimate(int64_t Mt, int64_t Kt, int64_t Nt, const std:
                                   const Cfg& cfg, Io io, int64_t w_tb, const Segs& segs, double f_lo, double act_cyc);
 double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const Cfg& cfg, Io io, int64_t w_tb,
                    const std::string& dtype, const Segs& segs);
+// IBW round 11 (_mode1d.estimate_req / req_bound): a 1D in-place il config priced with the request-level read
+// (il_req.hpp) at clock f, never abandoned: (T us, terms), nullopt when the il price does not apply; and that price's
+// whole-run capacity bound at f (choose() refines the il candidates with them; debug hook 1D_ILR=0 turns it off)
+std::optional<std::pair<double, Terms>> estimate_req(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype,
+                                                     const std::string& fid, const Cfg& cfg, Io io, int64_t w_tb,
+                                                     const Segs& segs, double f, double act_cyc);
+double req_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, const std::string& fid, const Cfg& cfg,
+                 Io io, int64_t w_tb, const Segs& segs, double f, double act_cyc);
 // _pref: (sender tt, 2 in1 slots, -round(door_fluid), -cores)
 std::tuple<bool, bool, int64_t, int64_t> pref(const Cfg& c, int64_t w_tb, const Segs* segs);
 

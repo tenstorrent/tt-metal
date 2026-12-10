@@ -31,6 +31,7 @@ set(TTNN_OP_EXPERIMENTAL_AUTOMATMUL_API_HEADERS
     device/model/cost2d.hpp
     device/model/cost2d_internal.hpp
     device/model/cost1d.hpp
+    device/model/il_req.hpp
     device/model/planner.hpp
     device/model/dispatch.hpp
     device/model/call_path.hpp
