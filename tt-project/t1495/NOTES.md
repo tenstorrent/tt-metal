@@ -630,3 +630,33 @@ reboot -> launch both again (a new detach name each time).
   box being back; then 5.9 h for the last forward and 1-2 h decode and export. Clip W about 17:00 EST 12-10 if the box
   is back by 09:00 EST (each later hour moves it one hour). The interim look of pass 1 stays an interim look.
 - At `W/CLIP`: as in "Run 6456" above (rows1495.py line, the two look sheets, outcome by Addendum 18).
+
+## Run 6580 (08:39-08:55 EST 12-10): arm W had not restarted after the power cycle; disk rule fixed, render live again
+
+- What had happened (cycle1495.sh, model-free): `free` 07:45 EST (job bean1495wr3 left with rc 75, 10 forwards on
+  blx04, sha256 equal; second reply to Quad's note a4f21dec9e011457 sent), box booted 07:54 EST, `resume` 08:05 EST
+  (folder whole, hold lifted). Then the chain found no box for 40 minutes.
+- Cause (`W/wait.txt`): "yyz2-d26u08: 282 GB free on the box's root disk, 300 needed (the folder takes up to 100)".
+  That is `check_box`'s rule of my own go1495.sh for a shared box. It is a rule for a first staging. Our folder
+  (95 GB) is already in what is used; FastH3's lane `models` folder on the same disk had grown to 164 GB, so free
+  space went from 378 to 282 GB. No hold, no Quad row and no load gate was in the way.
+- Fix: go1495.sh asks 60 GB once `staged.<box>` is in the arm's go.state, 300 GB before (commit c2e88ad0abc2 on
+  fasth3-opt, local). A running bash had the old function parsed, so the chain was stopped by its own process group
+  (pgid 119241, run 6409's go1495wo2) and launched again as `go1495wo3` (log and rc in run folder 6580; launch line
+  as above with that name).
+- Render: job `bean1495wr4` on yyz2-d26u08 since 05:41:53 PST = 08:41:53 EST 12-10, cores 40-63, 24 threads,
+  nice 19, from pass 2 forward 3 of 3 ("forwards saved p1 8/8 p2 2/3, 82938 s of 115200 s used, 516 GB of memory
+  available"). `cycle1495.sh running` recorded it in `W/cycle.md` (08:44 EST).
+- Notes to Quad: the chain's start note 8287720fe2c51168 (08:41 EST) and the short reply to Quad's note
+  0ab73e73e3a8a2c3 that the update ordered (a16415bb0ee530b5: resumed 08:42 EST, end about 16:30 EST).
+- Estimate: forward 3 of pass 2 takes about 5.9 h (forward 1 took 21,226 s), so about 14:40 EST; decode and export
+  1-2 h; clip W about 16:30 EST 12-10 (conservative 18:00 EST).
+- Risk: the job's own time limit. 32,262 s of the 115,200 s are left; the limit is checked only before a piece, so
+  the forward runs to its end (about 104,200 s used then), and the pieces after it have about 3 h. If decode and
+  export need more, the job ends rc 77 at a piece boundary with state saved, go1495.sh writes `W/FAILED` and the wake
+  fires: then relaunch with a higher limit (`LIMIT_S=144000` in the env of the launch line, if go1495.sh hands it
+  to the job; else add it there), nothing is lost.
+- Untouched: arm N's chain (go1495nh, pid 144361, still no host; it never starts ahead of W), Quad's files and
+  processes, the box's chips. No sudo, no reset. Machine change #8478 ends 01:03 EST 12-13.
+- Next step at `W/CLIP` (wake1495.sh exits 0): as in "Run 6456" (rows1495.py line, the two look sheets, outcome by
+  Addendum 18); a wake on `W/FAILED` or `W/EXIT` reads `W/go.log` and the last 20 lines of the box's job log first.
