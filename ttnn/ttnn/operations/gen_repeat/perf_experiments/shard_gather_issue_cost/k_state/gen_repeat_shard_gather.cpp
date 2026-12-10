@@ -1,0 +1,189 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// gen_repeat page_replicate regime, sharded-out form (one kernel, NCRISC): the out is sharded in L1, so
+// every core fills its OWN out shards in place. It walks the pages of each of its shards
+// (TensorAccessor::shard_pages, row-major in the shard) and NoC-reads, straight into the page's L1 slot of
+// the resident out shard, the x page it repeats (ROW_MAJOR: the x stick, rep_w times along the out row).
+// No CB, no store: the out data never crosses the NoC a second time. With num_parts = 2 the same kernel runs on
+// both data-movement RISCs, each walking its half of every shard on its own NoC.
+//
+// Page map (the host merged the page grid of x into num_dims dims D_k, each repeated R_k times; out has
+// dims D_k * R_k, row-major): out digit o_k -> x digit o_k mod D_k. Consecutive page ids walk an
+// odometer; a jump (a new shard row) decomposes the id once.
+//
+// Raw-API entries (page reads, barrier) have no kernel_lib helper: kernel_lib has no TensorAccessor
+// shard-walking helper.
+
+#include <cstdint>
+
+#include "api/dataflow/dataflow_api.h"
+#include "gen_repeat_zones.hpp"
+
+constexpr uint32_t MAX_DIMS = 8;
+
+// Pages from id on that sit contiguously in one bank (0 for an interleaved accessor: no run is cached).
+template <typename Accessor>
+inline uint32_t contiguous_run(const Accessor& accessor, uint32_t id) {
+    if constexpr (Accessor::DSpec::is_interleaved) {
+        return 0;
+    } else {
+        return accessor.num_contiguous_pages(id);
+    }
+}
+
+// A run of consecutive page ids (not a strided one).
+template <typename Accessor>
+inline bool unit_stride(const Accessor& accessor) {
+    if constexpr (Accessor::DSpec::is_interleaved) {
+        return false;
+    } else {
+        return accessor.contiguous_page_stride() == 1;
+    }
+}
+
+// Raw read issue on a command buffer whose command word, MID and length were set once (ncrisc_noc_read_set_state):
+// destination, source, send. No software counter update per read (count_reads once before the barrier).
+FORCE_INLINE void issue_read(uint32_t src_lo, uint32_t dst) {
+    while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
+    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_RET_ADDR_LO, dst);
+    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_LO, src_lo);
+    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+}
+
+FORCE_INLINE void count_reads(uint32_t n) {
+    if constexpr (noc_mode == DM_DYNAMIC_NOC) {
+        inc_noc_counter_val<proc_type, NocBarrierType::READS_NUM_ISSUED>(noc_index, n);
+    } else {
+        noc_reads_num_issued[noc_index] += n;
+    }
+}
+
+void kernel_main() {
+    constexpr uint32_t x_page_size = get_compile_time_arg_val(0);    // aligned page stride of x
+    constexpr uint32_t out_page_size = get_compile_time_arg_val(1);  // aligned page stride of out
+    constexpr uint32_t stick_bytes = get_compile_time_arg_val(2);    // bytes read per x page
+    constexpr uint32_t rep_w = get_compile_time_arg_val(3);          // copies of the stick per out page
+    constexpr uint32_t num_dims = get_compile_time_arg_val(4);
+    // The pages of every shard are cut into num_parts equal slices, one per data-movement RISC (each on its own NoC).
+    constexpr uint32_t num_parts = get_compile_time_arg_val(5);
+    constexpr uint32_t part = get_compile_time_arg_val(6);
+    constexpr auto x_args = TensorAccessorArgs<7>();
+    constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+    static_assert(num_dims >= 1 && num_dims <= MAX_DIMS, "num_dims out of range");
+
+    // Common args: x_addr, out_addr, then per dim (D_k, R_k).
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(1);
+    uint32_t dim_in[num_dims], dim_out[num_dims], x_stride[num_dims];
+    for (uint32_t k = 0; k < num_dims; ++k) {
+        dim_in[k] = get_common_arg_val<uint32_t>(2 + 2 * k);
+        dim_out[k] = dim_in[k] * get_common_arg_val<uint32_t>(3 + 2 * k);
+    }
+    uint32_t stride = 1;
+    for (int32_t k = num_dims - 1; k >= 0; --k) {
+        x_stride[k] = stride;
+        stride *= dim_in[k];
+    }
+
+    // This core's shards: shard_first + s * shard_step, s < shard_count.
+    const uint32_t shard_first = get_arg_val<uint32_t>(0);
+    const uint32_t shard_step = get_arg_val<uint32_t>(1);
+    const uint32_t shard_count = get_arg_val<uint32_t>(2);
+
+    const auto x_accessor = TensorAccessor(x_args, x_addr, x_page_size);
+    const auto out_accessor = TensorAccessor(out_args, out_addr, out_page_size);
+
+    // A sharded x keeps runs of consecutive page ids contiguous in one bank: the address of a page inside the
+    // last looked-up run is an offset from its first page (TensorAccessor::get_noc_addr of a sharded page
+    // decomposes the id over the shard grid, the dominant per-page cost for small pages).
+    const bool x_runs = contiguous_run(x_accessor, 0) > 0 && unit_stride(x_accessor);
+    uint32_t run_first = 0, run_end = 0, last_miss = 0xFFFFFFFEu;
+    uint64_t run_src = 0;
+
+    uint32_t out_digit[num_dims], x_digit[num_dims];
+    uint32_t x_id = 0;
+    uint32_t next_id = 0xFFFFFFFFu;  // the id the odometer currently points at
+
+    constexpr bool one_packet = stick_bytes <= NOC_MAX_BURST_SIZE;
+    uint32_t cur_coord = 0xFFFFFFFFu;
+    uint32_t issued = 0;
+    if constexpr (one_packet) {
+        // Command word, MID (0: on-chip) and length once; the coordinate is written when the source core changes.
+        ncrisc_noc_read_set_state<noc_mode, true /*one_packet*/>(noc_index, read_cmd_buf, 0, stick_bytes);
+    }
+
+    const uint32_t shard_volume = out_accessor.dspec().shard_volume();
+    const uint32_t slice_begin = shard_volume * part / num_parts;
+    const uint32_t slice_end = shard_volume * (part + 1) / num_parts;
+    for (uint32_t s = 0; s < shard_count; ++s) {
+        const uint32_t shard_id = shard_first + s * shard_step;
+        for (const auto& page : out_accessor.shard_pages(shard_id, slice_begin, slice_end)) {
+            const uint32_t id = page.page_id();
+            if (id != next_id) {
+                uint32_t rem = id;
+                x_id = 0;
+                for (int32_t k = num_dims - 1; k >= 0; --k) {
+                    const uint32_t q = rem / dim_out[k];
+                    out_digit[k] = rem - q * dim_out[k];
+                    rem = q;
+                    x_digit[k] = out_digit[k] % dim_in[k];
+                    x_id += x_digit[k] * x_stride[k];
+                }
+            }
+            // The out page is resident in this core's L1: the low bits of its NoC address are the L1 address.
+            const uint32_t dst = static_cast<uint32_t>(page.noc_addr());
+            uint64_t src;
+            if (x_id >= run_first && x_id < run_end) {
+                src = run_src + static_cast<uint64_t>(x_id - run_first) * x_page_size;
+            } else {
+                src = x_accessor.get_noc_addr(x_id);
+                // Look the run up only once lookups turn sequential: a scattered walk would pay for it per page.
+                if (x_runs && x_id == last_miss + 1) {
+                    run_first = x_id;
+                    run_end = x_id + contiguous_run(x_accessor, x_id);
+                    run_src = src;
+                }
+                last_miss = x_id;
+            }
+            if constexpr (one_packet) {
+                const uint32_t coord = static_cast<uint32_t>(src >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK;
+                if (coord != cur_coord) {
+                    while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
+                    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_TARG_ADDR_COORDINATE, coord);
+                    cur_coord = coord;
+                }
+                const uint32_t src_lo = static_cast<uint32_t>(src);
+                for (uint32_t c = 0; c < rep_w; ++c) {
+                    issue_read(src_lo, dst + c * stick_bytes);
+                }
+                issued += rep_w;
+            } else {
+                for (uint32_t c = 0; c < rep_w; ++c) {
+                    noc_async_read(src, dst + c * stick_bytes, stick_bytes);
+                }
+            }
+            // Advance the odometer to id + 1.
+            next_id = id + 1;
+            for (int32_t k = num_dims - 1; k >= 0; --k) {
+                ++out_digit[k];
+                if (++x_digit[k] == dim_in[k]) {
+                    x_digit[k] = 0;
+                    x_id -= (dim_in[k] - 1) * x_stride[k];
+                } else {
+                    x_id += x_stride[k];
+                }
+                if (out_digit[k] < dim_out[k]) {
+                    break;
+                }
+                out_digit[k] = 0;
+                // The x digit wrapped with the out digit (dim_out is a multiple of dim_in): it is 0 already.
+            }
+        }
+    }
+    count_reads(issued);
+    {
+        GEN_REPEAT_ZONE("read_barrier");
+        noc_async_read_barrier();
+    }
+}

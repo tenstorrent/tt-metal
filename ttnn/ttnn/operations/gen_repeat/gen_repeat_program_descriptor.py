@@ -64,11 +64,9 @@ WIDEN_ON_WRITE = False
 # page_replicate with an out sharded in L1: every out core fills its own shards in place by reading the x pages
 # they repeat (gen_repeat_shard_gather.cpp) instead of the split reader + writer storing over the NoC.
 SHARD_GATHER = True
-# ... while it stays balanced: a gather RISC's reads <= GATHER_BALANCE x the units a core of the spread split gets
-# (a few small out shards are filled faster by the whole grid storing into them), or always once the out holds at
-# least GATHER_MIN_BYTES (the grid storing into a few shard cores then makes them a write hotspot).
-GATHER_BALANCE = 4
-GATHER_MIN_BYTES = 256 * 1024
+# It is taken whenever the out allows it (Perf 2: with the stateful two-command-buffer issue it beat the 110-core
+# spread on every sharded-out case measured, down to one shard core: r0 1.82 -> 0.98, r1 1.36 -> 0.98, a one-core
+# shard 7.22 (spread) -> 5.93 us). Feasibility carve-out: a stick must fit one NoC packet (_max_burst_bytes).
 # Data-movement RISCs the sharded-out gather spreads every shard's pages over (1: NCRISC; 2: NCRISC + BRISC).
 GATHER_RISCS = 2
 # tile_gather: upper bound on the row bands an out tile is split into (1, 2 or 4) to spread a
@@ -245,8 +243,6 @@ def _cache_key(input_tensor, output_tensor, in_shape, reps):
         TILE_GATHER_RISCS,
         WIDEN_ON_WRITE,
         SHARD_GATHER,
-        GATHER_BALANCE,
-        GATHER_MIN_BYTES,
         GATHER_RISCS,
         STAGE_ZONES,
     )
@@ -724,12 +720,13 @@ def _shard_gather_eligible(page_plan, input_tensor, output_tensor):
         align = max(_noc_alignment(input_tensor), _noc_alignment(output_tensor))
         if page_plan.x_page_bytes % align or page_plan.out_page_size % align:
             return False
-    if output_tensor.buffer_num_pages() * page_plan.out_page_size >= GATHER_MIN_BYTES:
-        return True
-    grid = output_tensor.device().compute_with_storage_grid_size()
-    spread_units = _div_up(page_plan.units, min(page_plan.units, grid.x * grid.y))
-    gather_reads = max(count for _, _, _, count in _out_shards(output_tensor)) * _out_pages_per_shard(output_tensor)
-    return gather_reads * page_plan.rep_w <= GATHER_BALANCE * GATHER_RISCS * spread_units
+    # The gather kernel reads a stick with one NoC packet (stateful issue): a larger stick takes the spread split.
+    return page_plan.x_page_bytes <= _max_burst_bytes(output_tensor.device())
+
+
+def _max_burst_bytes(device):
+    """NOC_MAX_BURST_SIZE of the device's NoC (Blackhole 256 x 64 B words, Wormhole 256 x 32 B)."""
+    return 16384 if device.arch() == ttnn.device.Arch.BLACKHOLE else 8192
 
 
 def _make_shard_gather_plan(page_plan, output_tensor) -> ShardGatherPlan:
