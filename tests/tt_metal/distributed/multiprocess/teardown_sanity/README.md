@@ -83,8 +83,7 @@ launch the raw C++ probe (`sanity_mpi_probe.cpp`) **through tt-run** (no heavy P
 tt-run ends the job correctly: the right exit code, every rank gone, nothing left in `/dev/shm`. The multi-host
 group (D) runs the same probe across hosts on the production `mpirun` line. The install group (E) queries the
 OpenMPI / PRRTE build directly. The rank-wrapper rows run tt-run-rank under tt-run and under a plain mpirun (every
-ending, the exit order, the stop grace, the peer-exit modes). Files: `test_teardown_sanity_mpi.py`, `sanity_mpi_probe.cpp`,
-`sanity_mpi_binding.yaml`, `sanity_common.py`, `run_teardown_multihost_tests.sh`.
+ending, the exit order, the stop grace, the peer-exit modes). Three-rank launches reuse the existing `bh_galaxy_1x1_chain_rank_bindings.yaml` configuration.
 
 ### Group A — fault classes
 How tt-run ends the job for each class of single-rank failure, each launched through tt-run.
@@ -212,31 +211,21 @@ the same local destructor returns as on healthy exit and checks that the stopped
 
 ## Running it
 
-From a built checkout with the tt-metal Python environment and Open MPI available, each command runs independently.
+Run the single-host CPU teardown suites from a built checkout with the tt-metal Python environment and Open MPI:
 
 ```bash
-# Run the Python teardown suite.
-pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -p no:benchmark
-
-# Run all applicable launcher and rank cases with two local workload ranks.
-./tests/scripts/multihost/run_teardown_multihost_tests.sh
-
-# Run only the launcher cases, one workload rank per listed host.
-./tests/scripts/multihost/run_teardown_multihost_tests.sh --group teardown-sanity-mpi --hosts host1,host2
-
-# Run only the context cases, two ranks on the selected host.
-./tests/scripts/multihost/run_teardown_multihost_tests.sh --group teardown-sanity-ttmetal --hosts localhost
-
-# Run the context ranks on separate hosts.
-./tests/scripts/multihost/run_teardown_multihost_tests.sh --group teardown-sanity-ttmetal --hosts host1,host2
+python -m pytest tests/tt_metal/distributed/multiprocess/teardown_sanity tests/ttnn/distributed/teardown_sanity -p no:benchmark
 ```
 
-Both groups accept the same `--hosts` option. The launcher uses every listed host. The two-rank context binding uses the first two hosts when more are listed. The runner uses SSH for remote setup and checks by default. Set `TEARDOWN_REMOTE=srun` inside a Slurm allocation. The context group requires the `tt-cluster-descriptors` submodule.
+The native directory groups launcher and raw MPI cases in `test_teardown_sanity_mpi.py`, and Metal context and mock mesh cases in `test_teardown_cpp.py`. Both modules and the TTNN suite use `sanity_common.py` to launch ranks, inject faults, and check process cleanup.
 
-Locally (a built tree and the python environment):
+For the multi-host cases, use the existing shell runner:
+
+```bash
+./tests/scripts/multihost/run_teardown_multihost_tests.sh --hosts host1,host2
 ```
-pytest tests/tt_metal/distributed/multiprocess/teardown_sanity -v -p no:benchmark
-```
+
+Omit `--hosts` to run the shell cases locally. Select a group with `--group teardown-sanity-mpi` or `--group teardown-sanity-ttmetal`. The launcher group uses every listed host. The context group uses the first two and requires the `tt-cluster-descriptors` submodule. The runner uses SSH by default and supports `TEARDOWN_REMOTE=srun` inside a Slurm allocation.
 
 In CI the single-host groups run as `teardown-sanity-mpi` (Part 1) and `teardown-sanity-ttmetal` (Part 2); each is
 its own matrix entry, so they are reported as teardown, not folded into the fabric suite. Both multi-host groups (D,

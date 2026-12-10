@@ -233,6 +233,8 @@ if __name__ == "__main__":
 
 
 # Python API and process teardown tests (pytest controller).
+from functools import partial
+
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests/tt_metal/distributed/multiprocess/teardown_sanity"))
@@ -248,20 +250,20 @@ from sanity_common import (  # noqa: E402
     closed,
     ended,
     fault_delivered,
-    legacy_cmd,
+    ttrun_cmd,
     mpirun_path,
     nonzero,
-    probe_fixture,
     rank_saw,
     rc_contains,
     reached,
-    run_case,
+    run_case as observe_case,
     stopped_at_ttrun,
     stopped_by,
     tore_down,
 )
 
-_probe = probe_fixture(Path(__file__))
+context_cmd = partial(ttrun_cmd, rank_program=[PYTHON, __file__])
+run_case = partial(observe_case, cmd=context_cmd())
 
 
 class TestRankAPI:
@@ -296,7 +298,7 @@ class TestRankAPI:
 def test_api_exits_cleanly(case):
     node = f"{__file__}::TestRankAPI::test_{case}"
     rank_program = [PYTHON, "-m", "pytest", "-o", "addopts=", "-p", "no:cacheprovider", "-q", node]
-    r = run_case(case, {"PYTEST_ADDOPTS": ""}, DEADLINE_END, cmd=legacy_cmd(rank_program=["--", *rank_program]))
+    r = run_case(case, {"PYTEST_ADDOPTS": ""}, DEADLINE_END, cmd=ttrun_cmd(rank_program=["--", *rank_program]))
     ended(r)
     assert r.exit == 0 and r.log.count("1 passed") == 2, r.log
     clean(r)
@@ -317,7 +319,7 @@ def test_barrier_timeout():
     ranks end, nothing left), rather than one rank raising while the peer keeps waiting. Ends well before the hang
     deadline, which proves the operation timeout fired, not the harness kill."""
     r = run_case(
-        "barrier_skip", {"PROBE_COLL": "barrier_skip"}, DEADLINE_END, cmd=[*legacy_cmd(), "--operation-timeout", "4"]
+        "barrier_skip", {"PROBE_COLL": "barrier_skip"}, DEADLINE_END, cmd=[*context_cmd(), "--operation-timeout", "4"]
     )
     ended(r)
     rc_contains(r, 0, "barrier did not complete within 4 s")
@@ -328,7 +330,7 @@ def test_barrier_timeout():
 def test_send_timeout():
     """P16 on send: a send nobody receives gives up at its per-call timeout and the job is torn down."""
     r = run_case(
-        "send_no_recv", {"PROBE_COLL": "send_no_recv"}, DEADLINE_END, cmd=[*legacy_cmd(), "--operation-timeout", "4"]
+        "send_no_recv", {"PROBE_COLL": "send_no_recv"}, DEADLINE_END, cmd=[*context_cmd(), "--operation-timeout", "4"]
     )
     ended(r)
     rc_contains(r, 1, "send did not complete within 4 s")
@@ -377,7 +379,7 @@ def test_allgather_timeout():
         "allgather_missing_peer",
         {"PROBE_COLL": "allgather_skip"},
         DEADLINE_END,
-        cmd=[*legacy_cmd(), "--operation-timeout", "4"],
+        cmd=[*context_cmd(), "--operation-timeout", "4"],
     )
     ended(r)
     rc_contains(r, 0, "all_gather did not complete within 4 s")
@@ -392,7 +394,7 @@ def test_recv_timeout():
         "recv_without_send",
         {"PROBE_COLL": "recv_no_send"},
         DEADLINE_END,
-        cmd=[*legacy_cmd(), "--operation-timeout", "4"],
+        cmd=[*context_cmd(), "--operation-timeout", "4"],
     )
     ended(r)
     rc_contains(r, 0, "recv did not complete within 4 s")
@@ -542,7 +544,7 @@ def test_early_exit0_hangs_peer():
         "exit0_after_open",
         {"PROBE_SCENARIO": "exit0"},
         DEADLINE_HANG,
-        cmd=[*legacy_cmd(), "--operation-timeout", "4"],
+        cmd=[*context_cmd(), "--operation-timeout", "4"],
     )
     ended(r)
     nonzero(r)
@@ -557,7 +559,7 @@ def test_mesh_close_before_rank_exit(stop):
         "mesh_close_sigterm" if stop else "mesh_close_healthy",
         {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "8"} if stop else {},
         DEADLINE_END,
-        cmd=legacy_cmd(rank_program=[PYTHON, __file__, "--mesh"]),
+        cmd=ttrun_cmd(rank_program=[PYTHON, __file__, "--mesh"]),
         **options,
     )
     ended(r)
@@ -580,7 +582,7 @@ def test_bare_launch_dead_rank_leaves_no_shm():
     """P29 guard: tt-run --bare drops the TCP-only BTL line, so the shared-memory transport is back. A rank killed
     with the mesh open must still leave no sm_segment behind. If this row fails, the context should set the BTL
     default itself before MPI_Init instead of relying on tt-run's launch line."""
-    cmd = legacy_cmd()
+    cmd = context_cmd()
     cmd.insert(cmd.index(PYTHON), "--bare")
     r = run_case("bare_dead_rank", {"PROBE_SCENARIO": "sigkill"}, DEADLINE_END, cmd=cmd)
     ended(r)
@@ -613,7 +615,7 @@ def test_stuck_rank_is_forced(how):
         f"stuck_rank_{how}",
         env,
         DEADLINE_END,
-        cmd=legacy_cmd(ttrun_extra=options),
+        cmd=context_cmd(ttrun_extra=options),
         launcher_signal=signal.SIGINT,
         launcher_ready=(0, "coll_ready"),
         signal_after=3.0,
@@ -702,7 +704,7 @@ def test_peer_exit_notify_is_an_exception():
             "PROBE_ON_ERROR": "continue",
         },
         DEADLINE_END,
-        cmd=legacy_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+        cmd=context_cmd(ttrun_extra=("--on-peer-exit", "notify")),
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
@@ -720,7 +722,7 @@ def test_peer_exit_notify_survivors_recover():
         "py_peer_exit_recover",
         {"PROBE_SCENARIO": "recover"},
         DEADLINE_END,
-        cmd=legacy_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+        cmd=context_cmd(ttrun_extra=("--on-peer-exit", "notify")),
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
@@ -736,7 +738,7 @@ def test_sigterm_during_finalize_and_outside_mpi():
         "py_exit0_peer_sleeps",
         {"PROBE_SCENARIO": "exit0", "PROBE_COLL": "sleep"},
         DEADLINE_END,
-        cmd=legacy_cmd(ttrun_extra=("--stop-grace", "4")),
+        cmd=context_cmd(ttrun_extra=("--stop-grace", "4")),
         launcher_signal=signal.SIGTERM,
         launcher_ready=(0, "coll_ready"),
         signal_after=1.5,
@@ -752,7 +754,7 @@ def test_sigterm_during_finalize_and_outside_mpi():
 
 # Python exceptions during mock-mesh close.
 def run_mesh_case(name, env, deadline):
-    cmd = legacy_cmd(rank_program=[PYTHON, __file__, "--mesh"])
+    cmd = ttrun_cmd(rank_program=[PYTHON, __file__, "--mesh"])
     return run_case(name, env, deadline, cmd=cmd)
 
 

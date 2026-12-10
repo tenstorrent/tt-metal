@@ -2,16 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared by the teardown sanity rows: paths, the census, the launch, the deadline, the assertions.
 
-Two launchers: tt-run with tt-metal ranks (``legacy_cmd``, ``solve_cmd``, the Python probe) and plain mpirun with
-the probe (``mpi_cmd``, ``sanity_mpi_probe.cpp``). The MPI install is ``TT_SANITY_MPI_PREFIX`` when set (its
-bin/mpirun and bin/mpicxx, the probe recompiled against it, so another OpenMPI version or build can be tried),
-else the mpirun on PATH and the probe binary the build made (``build/test/tt_metal/distributed/teardown_mpi_probe``).
+The same process observer drives tt-run, direct mpirun, and singleton workloads.
+TT_SANITY_MPI_PREFIX selects an alternate MPI installation for the raw probe.
 """
 
 from __future__ import annotations
 
 import glob
-import hashlib
 import os
 import re
 import shutil
@@ -21,13 +18,13 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 
 import pytest
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path(os.environ.get("TT_METAL_HOME", HERE.parents[4]))
-RANK_PROGRAM: list[str] = []  # Set by the rank suite fixture.
 # A mock Blackhole dual galaxy: two ranks, no device (CPU only). The suite targets Blackhole, so it uses a
 # blackhole mock everywhere; the same descriptor + mapping pairing is already validated by the BH dual-galaxy rows
 # of the fabric CPU-only lane. This is a mock topology for the control plane to parse — the teardown behaviour it
@@ -170,26 +167,36 @@ def _parse(out: str) -> tuple:
 # ---------------------------------------------------------------------------------------------------------------
 # launching
 # ---------------------------------------------------------------------------------------------------------------
-def legacy_cmd(mpi_extra: str = "", mapping: Path = MAPPING, ttrun_extra: tuple = (), *, rank_program=None) -> list:
-    """tt-run in legacy mode: the rank binding and the mock descriptor per rank, no solve. ``ttrun_extra`` are tt-run's
-    own options (``--job-timeout``, ...); ``mpi_extra`` goes to the launcher through ``--mpi-args``."""
+def ttrun_cmd(
+    mpi_extra: str = "",
+    *,
+    rank_program,
+    binding: Path = BINDING,
+    mapping: Path | None = MAPPING,
+    mesh_graph: Path | None = None,
+    ttrun_extra: tuple = (),
+) -> list:
+    """Run a workload with an existing binding, or generate the binding from a mesh graph first."""
+    topology = (
+        ["--rank-binding", str(binding)]
+        if mesh_graph is None
+        else ["--mesh-graph-descriptor", str(mesh_graph), "--force-rediscovery"]
+    )
+    if mapping is not None:
+        topology.extend(["--mock-cluster-rank-binding", str(mapping)])
     return [
         TTRUN,
         *ttrun_extra,
-        "--rank-binding",
-        str(BINDING),
-        "--mock-cluster-rank-binding",
-        str(mapping),
+        *topology,
         "--mpi-args",
         ("--allow-run-as-root --oversubscribe --mca mpi_ft_enable 1 " + mpi_extra).strip(),
-        *(RANK_PROGRAM if rank_program is None else rank_program),
+        *rank_program,
     ]
 
 
 MPI_PREFIX = os.environ.get("TT_SANITY_MPI_PREFIX", "")
 MPI_PROBE_SRC = HERE / "sanity_mpi_probe.cpp"
 MPI_PROBE_BUILT = ROOT / "build/test/tt_metal/distributed/teardown_mpi_probe"
-_MPI_PROBE_CACHE: dict = {}
 
 
 def mpirun_path() -> str:
@@ -198,60 +205,13 @@ def mpirun_path() -> str:
     return shutil.which("mpirun") or "mpirun"
 
 
-def mpi_installs() -> list:
-    """The MPI installs to run the per-install rows against: ``TT_SANITY_MPI_PREFIXES`` (comma-separated) when set,
-    else ``TT_SANITY_MPI_PREFIX``, else every ``/opt/openmpi*`` install plus the system one (``/usr``) found on this
-    host. The builds differ by machine (source build in the CI images, the openmpi-ulfm .deb on bare metal, the
-    distribution's own on every host), so a lane run on each machine type covers each build."""
-    listed = os.environ.get("TT_SANITY_MPI_PREFIXES") or MPI_PREFIX
-    if listed:
-        return [p for p in listed.split(",") if p]
-    found = sorted(str(p.parent.parent) for p in Path("/opt").glob("openmpi*/bin/mpirun"))
-    if Path("/usr/bin/mpirun").exists():
-        found.append("/usr")
-    return found or [""]
-
-
-def mpi_install_id(prefix: str) -> tuple:
-    """(one line naming the build, Open MPI major version) for an install, so a row says exactly which build it ran."""
-    bindir = Path(prefix) / "bin" if prefix else None
-
-    def first_line(tool: str) -> str:
-        exe = str(bindir / tool) if bindir else (shutil.which(tool) or tool)
-        try:
-            r = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=30)
-            return ((r.stdout or "") + (r.stderr or "")).strip().splitlines()[0]
-        except (OSError, subprocess.TimeoutExpired, IndexError):
-            return ""
-
-    mpirun = first_line("mpirun")
-    m = re.search(r"Open MPI[)\s]+v?(\d+)\.", mpirun)
-    parts = [mpirun or "no mpirun"]
-    prterun = first_line("prterun")
-    if prterun:
-        parts.append(prterun)
-    libs = sorted((Path(prefix) / "lib").glob("libprrte.so.*.*.*")) if prefix else []
-    if libs:
-        parts.append(f"libprrte md5 {hashlib.md5(libs[0].read_bytes()).hexdigest()[:12]}")
-    conf = Path(prefix) / "etc" / "openmpi-mca-params.conf" if prefix else None
-    if conf and conf.exists():
-        pml = [line.split("=", 1)[1].strip() for line in conf.read_text().splitlines() if re.match(r"\s*pml\s*=", line)]
-        parts.append(f"default pml {pml[-1] if pml else 'unset'}")
-    return ", ".join(parts), int(m.group(1)) if m else 0
-
-
-def mpi_probe_path(prefix: str | None = None) -> str:
-    """The probe: the build's binary, or one compiled now with the chosen install's mpicxx; skips if neither.
-    ``prefix`` picks an install for this call (default: ``TT_SANITY_MPI_PREFIX``)."""
-    prefix = MPI_PREFIX if prefix is None else prefix
-    key = f"path:{prefix}"
-    if key in _MPI_PROBE_CACHE:
-        return _MPI_PROBE_CACHE[key]
-    if not prefix and MPI_PROBE_BUILT.exists():
-        _MPI_PROBE_CACHE[key] = str(MPI_PROBE_BUILT)
-        return _MPI_PROBE_CACHE[key]
+@cache
+def mpi_probe_path() -> str:
+    """Use the built probe, or compile it with the selected MPI installation."""
+    if not MPI_PREFIX and MPI_PROBE_BUILT.exists():
+        return str(MPI_PROBE_BUILT)
     mpicxx = os.environ.get("TT_SANITY_MPICXX") or (
-        str(Path(prefix) / "bin" / "mpicxx") if prefix else shutil.which("mpicxx")
+        str(Path(MPI_PREFIX) / "bin" / "mpicxx") if MPI_PREFIX else shutil.which("mpicxx")
     )
     if not mpicxx or not Path(mpicxx).exists():
         pytest.skip(
@@ -259,8 +219,7 @@ def mpi_probe_path(prefix: str | None = None) -> str:
         )
     out = Path(tempfile.mkdtemp(prefix="sanity_mpi_")) / "teardown_mpi_probe"
     subprocess.run([mpicxx, "-O2", "-o", str(out), str(MPI_PROBE_SRC)], check=True)
-    _MPI_PROBE_CACHE[key] = str(out)
-    return _MPI_PROBE_CACHE[key]
+    return str(out)
 
 
 def primary_nic() -> str | None:
@@ -287,53 +246,53 @@ def pinned_tcp_interface() -> list:
     return ["--mca", "btl_tcp_if_include", nic] if nic else []
 
 
-def mpi_cmd(ulfm: bool = True, extra: str = "", btl: str = "self,tcp", np: int = 3) -> list:
-    """Direct mpirun with the C probe: the production transport line (btl self,tcp) unless told otherwise."""
-    cmd = [mpirun_path()]
-    if ulfm:
-        cmd += ["--with-ft", "ulfm"]
-    cmd += ["-np", str(np), "--oversubscribe", "--bind-to", "none", "--allow-run-as-root", "--tag-output"]
-    if btl:
-        cmd += ["--mca", "btl", btl]
-    cmd += extra.split()
-    for v in ("PROBE_SCENARIO", "PROBE_VICTIM", "PROBE_DELAY_MS", "PROBE_SURVIVOR_ACTION", "PROBE_PIDDIR", "PROBE_NP"):
-        cmd += ["-x", v]
-    return cmd + [mpi_probe_path()]
+def mpirun_cmd(rank_program, *, np: int, mpi_args=(), exports=()) -> list:
+    cmd = [mpirun_path(), "--allow-run-as-root", "--oversubscribe", "-np", str(np), *mpi_args]
+    for name in exports:
+        cmd.extend(["-x", name])
+    return [*cmd, *rank_program]
 
 
-MPI_BINDING = HERE / "sanity_mpi_binding.yaml"
+THREE_RANK_BINDING = ROOT / "tests/tt_metal/distributed/config/bh_galaxy_1x1_chain_rank_bindings.yaml"
 
 
-def ttrun_mpi_cmd(mpi_extra: str = "", np: int = 3, mpi_prefix: str | None = None, ttrun_extra: tuple = ()) -> list:
-    """Launch the raw C++ probe THROUGH tt-run (legacy mode, np local ranks), so the row tests tt-run's own teardown:
-    its exit code, signal handling and cleanup. tt-run picks the plain launcher and adds --mca btl self,tcp; extra
-    group-E settings (a transport, a component, an interface) go through --mpi-args."""
-    return [
-        TTRUN,
-        *ttrun_extra,
-        "--rank-binding",
-        str(MPI_BINDING),
-        "--mpi-args",
-        ("--allow-run-as-root --oversubscribe --mca mpi_ft_enable 1 " + mpi_extra).strip(),
-        mpi_probe_path(mpi_prefix),
-    ]
+def ttrun_mpi_cmd(mpi_extra: str = "", ttrun_extra: tuple = ()) -> list:
+    return ttrun_cmd(
+        mpi_extra, binding=THREE_RANK_BINDING, mapping=None, rank_program=[mpi_probe_path()], ttrun_extra=ttrun_extra
+    )
 
 
 TT_RUN_RANK = ROOT / "build/tools/scaleout/tt-run-rank"
 ULFM_DETECTOR = "--mca mpi_ft_detector true --mca mpi_ft_detector_period 0.2 --mca mpi_ft_detector_timeout 1"
 
 
-def launcher_cmd(launcher: str, env: dict, np=3, wrapper_args=(), ttrun_extra=(), mpi_extra="") -> list:
-    """The probe under tt-run, or under ``mpirun --mca mpi_ft_enable 1 ... tt-run-rank -- <probe>`` (no tt-run)."""
-    if launcher == "tt-run":
-        return ttrun_mpi_cmd(mpi_extra, ttrun_extra=ttrun_extra)
+def wrapped_mpirun_cmd(env: dict, *, options=(), mpi_extra="", rank_program=None) -> list:
+    """Launch each workload under tt-run-rank without the Python launcher."""
     if not os.access(TT_RUN_RANK, os.X_OK):
         pytest.skip("tt-run-rank is not built")
-    cmd = [mpirun_path(), "--mca", "mpi_ft_enable", "1", "--mca", "btl", "self,tcp", "-np", str(np), "--oversubscribe"]
-    cmd += ["--bind-to", "none", "--allow-run-as-root", "--tag-output", *mpi_extra.split()]
-    for v in sorted({*env, "PROBE_PIDDIR"}):
-        cmd += ["-x", v] if v.startswith(("PROBE_", "TT_RUN_RANK_")) or v == "TT_RUN_LAUNCH_MPI" else []
-    return cmd + [str(TT_RUN_RANK), *wrapper_args, "--", mpi_probe_path()]
+    workload = [mpi_probe_path()] if rank_program is None else rank_program
+    exports = sorted(
+        name
+        for name in {*env, "PROBE_PIDDIR"}
+        if name.startswith(("PROBE_", "TT_RUN_RANK_")) or name == "TT_RUN_LAUNCH_MPI"
+    )
+    return mpirun_cmd(
+        [str(TT_RUN_RANK), *options, "--", *workload],
+        np=int(env["PROBE_NP"]),
+        exports=exports,
+        mpi_args=[
+            "--mca",
+            "mpi_ft_enable",
+            "1",
+            "--mca",
+            "btl",
+            "self,tcp",
+            "--bind-to",
+            "none",
+            "--tag-output",
+            *mpi_extra.split(),
+        ],
+    )
 
 
 STOP_LINE = re.compile(
@@ -358,7 +317,7 @@ def run_case(
     name: str,
     env_over: dict,
     deadline: float,
-    cmd: list | None = None,
+    cmd: list,
     launcher_signal: int | None = None,
     signal_after: float = 0.0,
     launcher_ready: tuple | None = None,  # (rank, marker): wait for this rank's phase marker before the launcher signal
@@ -367,22 +326,19 @@ def run_case(
     rank_signal: tuple | None = None,  # (rank, signal, seconds after the rank is ready)
     signal_on_marker: str | None = None,  # gate rank_signal on this phase marker file (e.g. "open_enter") not the pid
     phase1_kill: bool = False,  # SIGKILL the first generate_rank_bindings process that appears (new mode)
-    mpi_prefix: str | None = None,  # the MPI install for this run (default: TT_SANITY_MPI_PREFIX)
     cwd: Path | None = None,  # where tt-run starts (default: the repo root)
     deadline_from: tuple | None = None,  # (marker, ranks): the deadline counts from when every rank dropped it
     kill_launcher: bool = False,  # SIGKILL the job's prterun once launcher_ready is reached: the launcher dies, not tt-run (P25)
     second_launcher_signal_after: float | None = None,  # send launcher_signal again this long after the first
 ) -> Result:
-    cmd = cmd or legacy_cmd()
     piddir = tempfile.mkdtemp(prefix="sanity_pids_")
     env = dict(os.environ, PROBE_PIDDIR=piddir, **env_over)
-    prefix = MPI_PREFIX if mpi_prefix is None else mpi_prefix
-    if prefix:
+    if MPI_PREFIX:
         # Keep the whole stack on the one MPI install TT_SANITY_MPI_PREFIX selects: the probe is compiled with
         # MPI_PREFIX/bin/mpicxx and the direct mpirun is MPI_PREFIX/bin/mpirun, so tt-run must resolve its own
         # launcher (get_mpi_launcher, which looks on PATH) from there too. Prepend its bin so the probe is not
         # compiled against one install and then run through another.
-        env["PATH"] = f"{Path(prefix) / 'bin'}:{env.get('PATH', '')}"
+        env["PATH"] = f"{Path(MPI_PREFIX) / 'bin'}:{env.get('PATH', '')}"
     before_shm = _shm()
     before_sessions = _session_dirs()
     t0 = time.time()
@@ -616,23 +572,6 @@ def rc_contains(r: Result, rank: int, needle: str) -> None:
     assert any(
         needle in x for x in lines
     ), f"rank {rank} did not report {needle!r}; it reported {lines}\n{r.log[-3000:]}"
-
-
-def probe_fixture(path: Path, *args: str):
-    """An autouse fixture that points the harness at this suite's rank program before every row (two suites may
-    share one pytest session)."""
-
-    @pytest.fixture(autouse=True)
-    def _probe(monkeypatch):
-        if path.suffix == ".py":
-            command = [PYTHON, str(path), *args]
-        elif os.access(path, os.X_OK):
-            command = [str(path), *args]
-        else:
-            pytest.skip(f"{path} is not built (BUILD_TESTS)")
-        monkeypatch.setattr(__name__ + ".RANK_PROGRAM", command)
-
-    return _probe
 
 
 def rank_checkpoints(log, code):
