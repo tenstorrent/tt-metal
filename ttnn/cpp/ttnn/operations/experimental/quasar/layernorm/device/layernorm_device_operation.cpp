@@ -90,7 +90,7 @@ void LayerNormDeviceOperation::validate_on_program_cache_miss(
         a.logical_shape(),
         a.padded_shape());
 
-    // Scope of the current kernels: no residual add yet, and no reciprocal LUT (the Welford LLK divides
+    // Scope of the current kernels: no residual add yet, and no reciprocal LUT (the Welford LLK calculates
     // in-line), so a recip_tensor would be silently ignored.
     TT_FATAL(!b.has_value(), "Quasar layer_norm does not support residual_input_tensor yet.");
     TT_FATAL(
