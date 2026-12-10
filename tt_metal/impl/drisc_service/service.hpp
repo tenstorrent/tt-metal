@@ -44,6 +44,8 @@ struct Seat {
     tt::umd::CoreCoord translated;
     SeatId id;
     uint8_t noc2axi_mask;  // NIUs DRISC firmware leaves in NOC2AXI mode; the kernel never drives these
+    uint8_t own_mpfe_port = 0;
+    uint8_t ordinary_mpfe_port = 0;
     uint64_t bank_size;    // NoC-addressable bytes of the bank (dram_view_size)
     std::array<uint16_t, abi::BANK_ENDPOINTS> bank_noc_xy_addr;  // every endpoint of the bank, TRANSLATED
     uint32_t bank_endpoint;  // the bank's endpoint for `noc`, packed as abi::noc_xy() packs it
@@ -133,6 +135,7 @@ public:
 
     // The seat's state, L1 heartbeat and slot words, and the control page's done_count, for error messages.
     std::string describe_state() const;
+    std::pair<uint32_t, uint32_t> translated_xy() const { return {seat_.translated.x, seat_.translated.y}; }
 
     // `endpoint` as this seat's commands name it: through the tile's endpoint for the seat's NoC.
     abi::NocEndpoint resolve(const Endpoint& endpoint) const { return {endpoint.addr_, endpoint.noc_xy_[seat_.noc]}; }

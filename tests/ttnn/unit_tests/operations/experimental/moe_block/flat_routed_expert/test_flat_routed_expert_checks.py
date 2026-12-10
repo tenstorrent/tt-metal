@@ -160,6 +160,12 @@ CASES = [
     # DeepSeek V4.1 Flash
     *(FlatCase("dsv41_flash", "8x4", 5120, r) for r in ("uniform", "hot", "zipf", "edges")),
     FlatCase("dsv41_flash", "8x4", 10240, "uniform"),
+    # Mistral Large 4 (I 6144: 6-wide units, a gate/up weight ring of 1.75 experts, column passes) and MiniMax-M4 (H 7168:
+    # an x ring of 28 K-blocks, 5-wide units whose h tiles are shared between cores)
+    *(FlatCase("mistral_large", "8x4", 5120, r) for r in ROUTINGS),
+    FlatCase("mistral_large", "8x4", 10240, "uniform"),
+    *(FlatCase("m4", "8x4", 5120, r) for r in ROUTINGS),
+    FlatCase("m4", "8x4", 10240, "uniform"),
     # the other activations, one case each
     FlatCase("glm53_flash", "8x4", 5120, "uniform"),
     FlatCase("k27", "8x4", 5120, "uniform"),

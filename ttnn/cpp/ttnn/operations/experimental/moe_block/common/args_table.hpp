@@ -163,6 +163,7 @@ struct ProgramAddresses {
     std::vector<TableKernel> table_kernels;
     std::vector<AddressArg> args;
     std::vector<ArenaCb> arena_cbs;
+    std::shared_ptr<void> drisc_session;
 };
 
 // The converted kernels of chip `chip`'s program (block_cb kernels get no block_source).

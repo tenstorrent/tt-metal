@@ -25,6 +25,8 @@ constexpr uint32_t max_experts = get_named_compile_time_arg_val("max_experts");
 constexpr uint32_t rows_per_sub_block = get_named_compile_time_arg_val("rows_per_sub_block");
 // gate/up weight ring regions: how many experts' gate/up weights the ring holds at once
 constexpr uint32_t gate_up_ring_regions = get_named_compile_time_arg_val("gate_up_ring_regions");
+// column passes of this many 16-column units in a half-sync DST (gate_up_compute.cpp); 0: one pass
+constexpr uint32_t gate_up_col_pass_units = get_named_compile_time_arg_val("gate_up_col_pass_units");
 // pinning (expert_schedule.hpp, schedule_pin_hot_expert): the hot expert's chunk size in sub-blocks; 0: no pinning
 constexpr uint32_t pin_chunk_sub_blocks = get_named_compile_time_arg_val("pin_chunk_sub_blocks");
 // pin only when the hot expert has at least this many times the other experts' mean sub-blocks; 0: always
@@ -34,6 +36,25 @@ constexpr uint32_t pin_min_ratio = get_named_compile_time_arg_val("pin_min_ratio
 constexpr bool down_weights_per_load = get_named_compile_time_arg_val("down_weights_per_load") != 0;
 // bytes of CB 7 scratch a RISC reads the schedule's DRAM rows into (each RISC owns two of them)
 constexpr uint32_t schedule_scratch_bytes = get_named_compile_time_arg_val("schedule_scratch_bytes");
+constexpr uint32_t sched_leader_is_me = get_named_compile_time_arg_val("sched_leader_is_me");
+constexpr uint32_t sched_leader_xy = get_named_compile_time_arg_val("sched_leader_xy");
+constexpr uint32_t sched_ready_sem = get_named_compile_time_arg_val("sched_ready_sem");
+constexpr uint32_t drisc_gu = get_named_compile_time_arg_val("drisc_gu");
+constexpr uint32_t drisc_gu_poster = get_named_compile_time_arg_val("drisc_gu_poster");
+constexpr uint32_t drisc_stream_call_addr = get_named_compile_time_arg_val("drisc_stream_call_addr");
+constexpr uint32_t drisc_stream_recv_addr = get_named_compile_time_arg_val("drisc_stream_recv_addr");
+constexpr uint32_t drisc_stream_bell_addr = get_named_compile_time_arg_val("drisc_stream_bell_addr");
+constexpr uint32_t drisc_chunk_bytes = get_named_compile_time_arg_val("drisc_chunk_bytes");
+constexpr uint32_t drisc_dma_cap = get_named_compile_time_arg_val("drisc_dma_cap");
+constexpr uint32_t drisc_stream_flags = get_named_compile_time_arg_val("drisc_stream_flags");
+constexpr uint32_t drisc_dn = get_named_compile_time_arg_val("drisc_dn");
+constexpr uint32_t drisc_dn_block_bytes = get_named_compile_time_arg_val("drisc_dn_block_bytes");
+constexpr uint32_t drisc_dn_dma_cap = get_named_compile_time_arg_val("drisc_dn_dma_cap");
+constexpr uint32_t drisc_dn_stream_flags = get_named_compile_time_arg_val("drisc_dn_stream_flags");
+constexpr uint32_t drisc_dn_per_e = get_named_compile_time_arg_val("drisc_dn_per_e");
+constexpr uint32_t drisc_dn_ring_blocks = get_named_compile_time_arg_val("drisc_dn_ring_blocks");
+constexpr uint32_t pseudo_ports = get_named_compile_time_arg_val("pseudo_ports");
+constexpr uint32_t pseudo_dor = get_named_compile_time_arg_val("pseudo_dor");
 // bytes of the schedule page a data-movement kernel hands its compute kernel (CB 6, schedule_meta.hpp)
 constexpr uint32_t schedule_page_bytes = get_named_compile_time_arg_val("schedule_page_bytes");
 
@@ -68,6 +89,10 @@ constexpr uint32_t x_arrived_sem = get_named_compile_time_arg_val("x_arrived_sem
 constexpr uint32_t x_slot_free_sem = get_named_compile_time_arg_val("x_slot_free_sem");
 // x primary relays: the semaphore on the helpers that this primary returns freed landing slots on
 constexpr uint32_t x_credit_sem = get_named_compile_time_arg_val("x_credit_sem");
+constexpr uint32_t x_feeder0_xy = get_named_compile_time_arg_val("x_feeder0_xy");
+constexpr uint32_t x_feeder1_xy = get_named_compile_time_arg_val("x_feeder1_xy");
+constexpr uint32_t x_feeder2_xy = get_named_compile_time_arg_val("x_feeder2_xy");
+constexpr uint32_t x_feeder3_xy = get_named_compile_time_arg_val("x_feeder3_xy");
 // gate/up cores: the semaphores the x receiver publishes its consumed-block count and its end count in, for the x
 // forwarder on the other RISC
 constexpr uint32_t x_consumed_sem = get_named_compile_time_arg_val("x_consumed_sem");

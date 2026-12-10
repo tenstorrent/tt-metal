@@ -30,7 +30,10 @@
 
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "internal/tt-1xx/blackhole/noc/noc_parameters.h"
+#include "impl/context/metal_context.hpp"
+#include "llrt/tt_cluster.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
+#include "impl/drisc_service/kernel/l1_layout.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_elffile.hpp"
 
@@ -209,6 +212,13 @@ Seat place_seat(const metal_SocDescriptor& soc, Seat bank_fields, uint32_t noc, 
     seat.noc2axi_mask = mask;
     const CoreCoord endpoint = soc.get_preferred_worker_core_for_dram_view(static_cast<int>(seat.bank), noc);
     seat.bank_endpoint = abi::noc_xy(endpoint.x, endpoint.y);
+    const tt::umd::CoreCoord own_sub = soc.translate_coord_to(core, tt::CoordSystem::LOGICAL);
+    seat.own_mpfe_port = static_cast<uint8_t>(own_sub.y + 1);
+    const CoreCoord ord_ep = soc.get_preferred_worker_core_for_dram_view(static_cast<int>(seat.bank), 0);
+    const tt::umd::CoreCoord ord_sub = soc.translate_coord_to(
+        tt::umd::CoreCoord(ord_ep.x, ord_ep.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED),
+        tt::CoordSystem::LOGICAL);
+    seat.ordinary_mpfe_port = static_cast<uint8_t>(ord_sub.y + 1);
     return seat;
 }
 
@@ -388,7 +398,11 @@ void SeatClientImpl::launch(const ll_api::ElfFile& image, uint32_t slot) {
     block.header.bank_size = seat_.bank_size;
     std::copy(seat_.bank_noc_xy_addr.begin(), seat_.bank_noc_xy_addr.end(), block.header.bank_noc_xy_addr);
     block.header.noc2axi_niu_mask = seat_.noc2axi_mask;
+    block.header.own_mpfe_port = seat_.own_mpfe_port;
+    block.header.ordinary_mpfe_port = seat_.ordinary_mpfe_port;
     core_.write_l1(abi::L1CommandBlockLayout::base_addr, &block, sizeof(block));
+    std::array<uint8_t, 1024> zero_stream{};
+    core_.write_l1(l1::STREAM_AREA_START, zero_stream.data(), zero_stream.size());
     request_attach(slot);
     core_.write_l1_u32(abi::L1CommandBlockLayout::state_addr, abi::SERVICE_BOOTING);
     core_.start();
@@ -595,6 +609,30 @@ void SeatClient::drain(std::chrono::milliseconds timeout) const {
 bool SeatClient::running() const { return impl_->state() == abi::SERVICE_RUNNING; }
 uint32_t SeatClient::heartbeat() const { return impl_->heartbeat(); }
 std::string SeatClient::describe_state() const { return impl_->describe_state(); }
+std::pair<uint32_t, uint32_t> SeatClient::translated_xy() const { return impl_->translated_xy(); }
+tt::umd::Cluster& metal_umd_cluster() { return *MetalContext::instance().get_cluster().get_driver(); }
+bool stream_service_available() {
+    auto& ctx = MetalContext::instance();
+    return ctx.get_cluster().arch() == tt::ARCH::BLACKHOLE &&
+           !ctx.hal().has_programmable_core_type(HalProgrammableCoreType::DRAM);
+}
+StreamMailboxAddrs stream_mailbox_addrs() {
+    return {l1::STREAM_CALL_ADDR, l1::STREAM_RECV_ADDR, l1::STREAM_DOORBELL_ADDR, l1::BOUNCE_BUFFER_SIZE};
+}
+uint32_t seat_noc_hops_to_worker(ChipId chip, uint32_t bank, uint32_t noc, uint32_t w_tr_x, uint32_t w_tr_y) {
+    const auto& soc = MetalContext::instance().get_cluster().get_soc_desc(chip);
+    const auto gsz = soc.grid_size;
+    const CoreCoord seat_log = dram_seat_logical_core(soc, bank, noc, chip);
+    const CoreCoord seat_tr = soc.get_physical_dram_core_from_logical(seat_log);
+    const auto seat_n0 = soc.translate_coord_to(
+        tt::umd::CoreCoord(seat_tr.x, seat_tr.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED),
+        tt::CoordSystem::NOC0);
+    const auto w_n0 = soc.translate_coord_to(
+        tt::umd::CoreCoord(w_tr_x, w_tr_y, tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED), tt::CoordSystem::NOC0);
+    const uint32_t dx = noc == 0 ? (w_n0.x + gsz.x - seat_n0.x) % gsz.x : (seat_n0.x + gsz.x - w_n0.x) % gsz.x;
+    const uint32_t dy = noc == 0 ? (w_n0.y + gsz.y - seat_n0.y) % gsz.y : (seat_n0.y + gsz.y - w_n0.y) % gsz.y;
+    return dx + dy;
+}
 
 Client::Client(
     tt::umd::Cluster& cluster,

@@ -37,6 +37,19 @@ nearest first, then swapped between slots while that lowers the worst slot's mea
 the whole expert, so the slot whose readers are farthest on average is the one to improve - and nearest-first leaves the
 last bank the cores no other bank took. The swaps only change which core reads which slot, not the weights' layout.
 
+## Gate/up weight ring and column passes
+
+* The gate/up weight ring holds two experts' slices where they fit (with `pin`: the pinned expert's and a cycling one), else
+  the largest of 1.75 / 1.5 / 1.25 / 1 (`kGateUpRingExperts`). A ring that is not whole experts is a stream ring: block b
+  of the call's stream sits in slot b % ring (a load can wrap around the ring's end; `gate_up_weight_read.hpp` lands it
+  there, `gate_up_compute.cpp` reads it there), and the schedule stays in plain order - `plan.pin` is 0 below two whole
+  experts. One expert alone serialises the weight read and the compute (the next expert's blocks wait for the last row
+  tile); 1.75 hides most of it (Mistral Large 4 -19% at 8K tokens, M4 -18% at 16K).
+* 16-column units of an even width over 4 tiles (Mistral Large 4's 6) would run a full-sync DST, whose matmul costs ~30%
+  more per tile. With one row tile a sub-block and an x ring of the whole K row they run in column passes of 4 units in a
+  half-sync DST instead (`plan.gate_up_col_pass_units`): each pass runs every K block over its columns, and the x blocks
+  stay in the ring until the last pass.
+
 ## Down weight reads
 
 The down cores are the free cores in row-major order (row by row, left to right), with the DRAM banks' anchor cores and

@@ -28,6 +28,20 @@ constexpr uint32_t WINDOW_SIZE = 2 * WINDOW_HALF_SIZE;
 constexpr uint32_t BATCH_WINDOWS_SIZE = tt::tt_metal::internal::drisc_service::abi::MAX_CLIENTS * WINDOW_SIZE;
 constexpr uint32_t BATCH_WINDOWS_START = (MEM_DRISC_MAP_END - BATCH_WINDOWS_SIZE) & ~(PCIE_ALIGNMENT - 1);
 
+// Stream job mailbox (1 KB right below BATCH_WINDOWS_START):
+//   +0x000: StreamCallCommon (up to 288 B, Tensix leader writes 32 + ceil16(2*n_loads) B per call)
+//   +0x140: StreamSeatReceivers (16 B, Tensix leader writes per seat per call)
+//   +0x180: uint32_t doorbell (Tensix atomic_inc per call)
+//   +0x1C0: grant_scratch (4 x 16 B strided, DRISC async grant read targets)
+//   +0x200: data_scratch (4 x 16 B strided, DRISC DATA publish sources)
+constexpr uint32_t STREAM_AREA_START = (BATCH_WINDOWS_START - 1024) & ~(PCIE_ALIGNMENT - 1);
+constexpr uint32_t STREAM_CALL_ADDR = STREAM_AREA_START + 0x000;
+constexpr uint32_t STREAM_RECV_ADDR = STREAM_AREA_START + 0x140;
+constexpr uint32_t STREAM_DOORBELL_ADDR = STREAM_AREA_START + 0x180;
+constexpr uint32_t STREAM_GRANT_SCRATCH = STREAM_AREA_START + 0x1C0;
+constexpr uint32_t STREAM_CALL2_ADDR = STREAM_AREA_START + 0x240;
+constexpr uint32_t STREAM_RECV2_ADDR = STREAM_AREA_START + 0x380;
+
 // Bounce arena for the DRAM <-> host streaming pipe: a byte ring of variably
 // sized extents (one per in-flight transaction), each capped at CHUNK_SIZE.
 constexpr uint32_t BOUNCE_BUFFER_START = align_power_of_2(MEM_DRISC_BANK_TO_NOC_SCRATCH, DRAM_ALIGNMENT);
