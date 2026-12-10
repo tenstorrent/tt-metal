@@ -3855,7 +3855,8 @@ _MIXED_DTYPE_TAIL_SHARDS = [
     if entry[0] in ("block_6", "height1", "height_5", "height_67", "block_6_again")
 ]
 # A subtile broadcast of the float32 operand, on a and on b, and an outer-dim broadcast of the bfloat16 operand, which
-# stays a full operand.
+# stays a full operand. A one-element float32 operand is one value for the whole op (VALUE): the reader fills its tile
+# from the first element, and the compute copies it like a full operand.
 _MIXED_DTYPE_BCAST = [
     _bcast(
         "row_a/fp32+bf16",
@@ -3924,6 +3925,76 @@ _MIXED_DTYPE_BCAST = [
         b_dtype="bfloat16",
         walk=_NOC_WALK,
     ),
+    _bcast(
+        "value_b/bf16+fp32",
+        _OUTER_SHAPE,
+        [1, 1, 1, 1],
+        _modes(b="VALUE"),
+        op="subtract",
+        dtype="bfloat16",
+        b_dtype="float32",
+        walk=_NOC_WALK,
+    ),
+    _bcast(
+        "value_a/fp32+bf16",
+        [1, 1, 1, 1],
+        _OUTER_SHAPE,
+        _modes(a="VALUE"),
+        op="subtract",
+        dtype="float32",
+        b_dtype="bfloat16",
+        walk=_NOC_WALK,
+    ),
+    _bcast(
+        "value_b/bf16+fp32->float32",
+        _OUTER_SHAPE,
+        [1, 1, 1, 1],
+        _modes(b="VALUE"),
+        op="subtract",
+        dtype="bfloat16",
+        b_dtype="float32",
+        out_dtype="float32",
+        walk=_NOC_WALK,
+    ),
+    _bcast(
+        "value_a/fp32+bf16->bfloat16",
+        [1, 1, 1, 1],
+        _OUTER_SHAPE,
+        _modes(a="VALUE"),
+        op="subtract",
+        dtype="float32",
+        b_dtype="bfloat16",
+        out_dtype="bfloat16",
+        walk=_NOC_WALK,
+    ),
+    # In L1 the anchor borrows the full operand beside the VALUE ring, with pad slots at one compute thread.
+    _bcast(
+        "value_b_L1/bf16+fp32",
+        _OUTER_SHAPE,
+        [1, 1, 1, 1],
+        _modes(b="VALUE"),
+        a=_IL1,
+        b=_IL1,
+        out=_IL1,
+        op="subtract",
+        dtype="bfloat16",
+        b_dtype="float32",
+        walks=_L1_WALKS,
+    ),
+    _bcast(
+        "value_b_L1/bf16+fp32->float32",
+        _OUTER_SHAPE,
+        [1, 1, 1, 1],
+        _modes(b="VALUE"),
+        a=_IL1,
+        b=_IL1,
+        out=_IL1,
+        op="subtract",
+        dtype="bfloat16",
+        b_dtype="float32",
+        out_dtype="float32",
+        walks=_L1_WALKS,
+    ),
 ]
 
 
@@ -3948,8 +4019,8 @@ def test_native_mixed_dtypes_on_the_tail_rings_match_the_oracle(name, knobs):
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
 @pytest.mark.parametrize("name, knobs", list(_BCAST_CONFIGS.items()), ids=list(_BCAST_CONFIGS))
 def test_native_mixed_dtype_broadcast_matches_the_oracle(name, knobs):
-    """A ROW, COL or SCALAR float32 operand beside a bfloat16 one, on a and on b, and an outer-dim broadcast of the
-    bfloat16 operand, must run native and match the oracle."""
+    """A ROW, COL, SCALAR or one-element (VALUE) float32 operand beside a bfloat16 one, on a and on b, and an outer-dim
+    broadcast of the bfloat16 operand, must run native and match the oracle."""
     p = _run_shard_arm(_MIXED_DTYPE_BCAST, timeout=1800, knobs=knobs)
     _check_arm(p, f"float32 and bfloat16 broadcast, {name}")
 
@@ -4124,6 +4195,15 @@ _MIXED_DTYPE_REFUSED = {
         ("add", "float32", (64, 128), "mxint8", (64, 128), {}),
         ("add", "float32", (64, 128), "bfloat16", (64, 128), {}),
     ),
+    # maximum and minimum pass dtype on, and neither is a widening op: a bfloat16 pair into float32 is refused.
+    "maximum_widening": (
+        ("maximum", "bfloat16", (64, 128), "bfloat16", (64, 128), {"dtype": ttnn.float32}),
+        ("maximum", "bfloat16", (64, 128), "bfloat16", (64, 128), {}),
+    ),
+    "minimum_widening": (
+        ("minimum", "bfloat16", (64, 128), "bfloat16", (64, 128), {"dtype": ttnn.float32}),
+        ("minimum", "bfloat16", (64, 128), "bfloat16", (64, 128), {}),
+    ),
 }
 
 
@@ -4174,6 +4254,8 @@ def _format_model(device, op, a, b, out_dtype):
         result = _fpu_aligned_sum(x, y) if widening else x + y
     elif op == "multiply":
         result = a * b
+    elif op in ("maximum", "minimum"):
+        result = getattr(torch, op)(a, b)
     elif op == "divide":
         result = a / b  # held to _FORMAT_DIVIDE_ULP, not exact
     elif op == "remainder":
@@ -4238,6 +4320,7 @@ _FORMAT_CASES = (
         for op in ("logical_or", "logical_xor", "ldexp", "logaddexp", "logaddexp2")
     ]
     + [(op, "float32", "bfloat16", "tt", "") for op in ("squared_difference", "rsub", "lt", "eq")]
+    + [(op, "float32", "bfloat16", "tt", "") for op in ("maximum", "minimum")]
     + [(op, "float32", "bfloat16", "tt", pre) for op in ("add", "multiply") for pre in ("a", "b", "ab")]
     + [("add", "float32", "bfloat16", "tt", "post")]
     + [(op, "float32", "bfloat16", "ts", pre) for op in ("add", "subtract", "multiply") for pre in ("", "a")]

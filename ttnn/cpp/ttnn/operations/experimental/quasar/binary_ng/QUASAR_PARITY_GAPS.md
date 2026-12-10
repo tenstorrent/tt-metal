@@ -118,7 +118,7 @@ Quasar** column is the key per-request signal: *capable* = Quasar LLK could do i
 | Mixed sharded/interleaved across a/b/out | op work | op (gate + factory) |
 | Sharding ≠ L1 height/block (width-, DRAM-sharded) | op work | op |
 | Mismatched a/b/out shard specs (grid/shape/orientation) | op work | op |
-| Mixed lhs/rhs dtype (e.g. bf16 + fp32) | **capable** — the per-operand switch works (§4) | op, not arch — fp32 with bf16, either way round, runs native for add, subtract, multiply, divide, maximum and minimum on the SFPU kernel, where each operand takes the route its width allows (§4). A broadcast of the bf16 operand, an activation, an output other than fp32 or bf16, and every other mix stay refused |
+| Mixed lhs/rhs dtype (e.g. bf16 + fp32) | **capable** — the per-operand switch works (§4) | op, not arch — fp32 with bf16, either way round, runs native for add, subtract, multiply, divide, maximum and minimum on the SFPU kernel, where each operand takes the route its width allows (§4). A subtile broadcast (ROW, COL, SCALAR) of the bf16 operand, an activation, an output other than fp32 or bf16, and every other mix stay refused |
 | Quantization (quant/dequant/requant) | **unported** (matrix `kernel`) | A — gate rejects **and** LLK absent |
 | Zero-volume (degenerate) | — | moot; `skip_launch` no-ops volume==0 |
 

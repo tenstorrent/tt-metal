@@ -60,16 +60,17 @@ Every run used ttsim v1.17.1, the release that `tt_metal/ttsim-version` pins. Th
 untracked evidence packet.
 
 - **Red, then green**, on the 41 new or changed test ids. Before the change, all 41 failed with "is not supported
-  for a" (`red2`). After the change, 40 pass and KD1 is the strict expected failure (`green4`).
-- **KD1's prediction was corrected once.** The first green run found 119 differing elements where the frozen
-  prediction said 23 (NaN / -0.0 alone). An earlier probe had compared with `abs(g - e) <= abs(e) * 2**-21`, which
-  is true for inf against -inf, so it had hidden the sign of the inf. The amendment rests on three control runs (the
-  old prediction fails on the correct output, the new one passes, and the new one fails on a changed set) and on a
-  second source: the tt-llk SFPU test models the 32-bit-Dest datacopy as an add of zero (`datacopy_adds_zero`).
+  for a" (`red2`). After the change, 40 pass and the -0.0 divide case is the strict expected failure (`green4`).
+- **The prediction of the -0.0 divide case was corrected once.** The first green run found 119 differing elements
+  where the frozen prediction said 23 (NaN / -0.0 alone). An earlier probe had compared with
+  `abs(g - e) <= abs(e) * 2**-21`, which is true for inf against -inf, so it had hidden the sign of the inf. The
+  amendment rests on three control runs (the old prediction fails on the correct output, the new one passes, and
+  the new one fails on a changed set) and on a second source: the tt-llk SFPU test models the 32-bit-Dest datacopy
+  as an add of zero (`datacopy_adds_zero`).
 - **Planted defects**: 14 plants, one or more per check, and each was caught. Each revert passed its tests again.
   The table below names them.
-- **The whole module**: 503 passed, 1 skipped and 4 expected failures (the 3 of the base and KD1). Against the
-  base (474 passed, 1 skipped, 3 expected failures), only the 30 new ids differ.
+- **The whole module**: 503 passed, 1 skipped and 4 expected failures (the 3 of the base and the -0.0 divide
+  case). Against the base (474 passed, 1 skipped, 3 expected failures), only the 30 new ids differ.
 - **The six suite files, one process each**: no_bcast 114 passed and 2 expected failures, bcast 134, scalar 27,
   resnet_add 10, descriptor_cache_hit 4, activation_formats 112 passed and 10 skipped. The MX suite: 147 passed, 2
   skipped, 1 expected failure. binary_composite: 19.
@@ -86,6 +87,14 @@ untracked evidence packet.
   (FAILED or XFAIL before, PASSED now: `test_add` B8, B9 and `test_add_fp32_row_major`,
   `test_multiply_scalar_fp32_row_major`, `test_linear` L16 and L17).
 - **clang-tidy, clang-format, black**: clean on the changed files.
+- **Second commit: tests for the final parity review**, with no product code change. 10 new cases. `maximum` and
+  `minimum` of a bfloat16 pair with `dtype=float32` raise the gate's "not supported" error (2 ids of
+  `test_native_mixed_dtype_refused`, now 9). A one-element float32 operand (VALUE mode) beside a full bfloat16 one,
+  on a and on b, into a float32 and a bfloat16 output, and on b in L1, matches the oracle exactly (6 cases of
+  `_MIXED_DTYPE_BCAST`, now 13 in each of its 4 config ids). `maximum` and `minimum` of a float32 pair into bfloat16
+  give the float32 result rounded to nearest even (2 ids of `test_native_output_formats_match_the_model`, now 76).
+  6 planted defects, each caught; each revert passed. Runs: refused 9 passed, VALUE broadcast 4 passed, output
+  formats 76 passed, no_bcast 114 passed and 2 expected failures; black clean.
 - **Not run**: a Wormhole or Blackhole device, the emulator, silicon, and any performance measurement. Two LLK gtests
   of the union fail on the base under this ttsim and are left out: one hangs, and one aborts after the test before
   it (it passes alone).

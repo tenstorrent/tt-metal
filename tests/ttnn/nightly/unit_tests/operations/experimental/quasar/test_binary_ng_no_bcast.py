@@ -554,7 +554,8 @@ def test_row_major_with_an_output_tensor_is_refused(device, expect_error):
     rm = dict(dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     a = ttnn.from_torch(torch.randn(1, 300, 2), **rm)
     b = ttnn.from_torch(torch.randn(1, 300, 2), **rm)
-    assert ttnn.experimental.quasar.add(a, b).layout == ttnn.ROW_MAJOR_LAYOUT
+    control = ttnn.experimental.quasar.add(a, b)
+    assert control.layout == ttnn.ROW_MAJOR_LAYOUT, f"the control add returned layout {control.layout}, not row-major"
     out = ttnn.from_torch(torch.zeros(1, 300, 2), **rm)
     with expect_error(RuntimeError, "Optional output tensor with Row Major input"):
         ttnn.experimental.quasar.add(a, b, output_tensor=out)
