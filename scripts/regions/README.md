@@ -84,6 +84,11 @@ Tracy port (8200 + lowest chip id), since tracy's own free-port pick races when 
 shared: the JIT build publishes objects by atomic rename and is safe across processes (checked: two regions
 compiling the same kernels into one cache at once).
 
+Golden passes: `eval/eval_test_runner.sh` splits every golden pass at random over the regions (one child per region,
+each keeping the tests whose hash of a per-pass seed and the test id lands on it: `eval/shard_plugin.py`), runs the
+shares in parallel and merges them back into the pass's usual outputs (`eval/golden_split.py`); each
+`test_results.json` row names the `device_region` that ran it. `EVAL_SHARD_SPLIT=0` keeps a pass on one region.
+
 Limits: every region of one file should be the same shape and hardware (a perf number from one region is compared
 with numbers from others); keep the process count in mind (each test process plus its precompile workers counts
 toward the node's per-user limit: `XRUN_PRECOMPILE_WORKERS`).
