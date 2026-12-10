@@ -24,6 +24,7 @@ way M3's / DeepSeek's block-cyclic builders do. Every M4 layer writes index keys
 
 from __future__ import annotations
 
+import os
 import socket
 
 from loguru import logger
@@ -36,6 +37,15 @@ _TILE_BYTES = {ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048}
 _RM_BYTES = {ttnn.fp8_e4m3: 1, ttnn.bfloat16: 2}
 
 CONFIGS = ("latent", "index_k")  # id order = migration contract
+
+
+def migrate_index_k() -> bool:
+    """PREFILL_M4_MIGRATE_INDEX_K (default 1): export config "01" index_k next to "00" latent. 0 = latent only (the
+    pre-restripe interim roster). Must be identical on every rank (set it in the rank binding's global_env)."""
+    v = os.environ.get("PREFILL_M4_MIGRATE_INDEX_K", "1").strip()
+    if v not in ("0", "1"):
+        raise ValueError(f"PREFILL_M4_MIGRATE_INDEX_K must be 0 or 1, got {v!r}")
+    return v == "1"
 LATENT_ENTRY_TOKENS = 16  # entries per 32-row latent shard: ROWS_PER_BANK_CHUNK // LATENT_ENTRY_TOKENS
 
 
@@ -81,16 +91,18 @@ def chunk_locations(*, base_addr, num_banks, num_users, stage_count, first_layer
 
 
 def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp, chunk_size, pool_ratio, path,
-                                       stage_layouts=None) -> str:
-    """Build the 2-config M4 table and export it to ``path``. ``stage_layouts``: one gathered layout per
-    ``kv_migration_stages`` entry (latent, index_k); None = this rank's mesh alone."""
+                                       stage_layouts=None, include_index_k: bool = True) -> str:
+    """Build the M4 table ("00" latent, plus "01" index_k when include_index_k) and export it to ``path``.
+    ``stage_layouts``: one gathered layout per ``kv_migration_stages`` entry (latent[, index_k]); None = this rank's
+    mesh alone."""
     seq = kv_cache.max_seq_len
     users = kv_cache.num_users
     pool = pool_ratio
     assert seq % chunk_size == 0, f"max_seq_len {seq} must be a multiple of chunk_size {chunk_size}"
-    for name, t in (("latent", kv_cache.latent), ("index_k", kv_cache.keys)):
+    caches = [("latent", kv_cache.latent)] + ([("index_k", kv_cache.keys)] if include_index_k else [])
+    for name, t in caches:
         assert t.shape[0] == users * kv_cache.num_layers, f"{name} batch dim {t.shape[0]} != users * layers"
-    if kv_cache.keys.dtype != ttnn.bfloat8_b:
+    if include_index_k and kv_cache.keys.dtype != ttnn.bfloat8_b:
         raise ValueError(f"index_k must be bfloat8_b for migration, got {kv_cache.keys.dtype}")
 
     # (label, tokens per bank shard, bytes per bank shard, table entries per shard)
@@ -98,23 +110,23 @@ def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp,
         ("latent", ROWS_PER_BANK_CHUNK, latent_chunk_bytes(kv_cache.latent.dtype, kv_cache.latent.shape[-1]),
          ROWS_PER_BANK_CHUNK // LATENT_ENTRY_TOKENS),
         ("index_k", ROWS_PER_BANK_CHUNK * pool, index_k_chunk_bytes(kv_cache.keys.dtype, kv_cache.keys.shape[-1]), 1),
-    ]
+    ][: len(caches)]
 
     if stage_layouts is None:
         fnids = [[mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(r, 0))] for r in range(sp)]
         stage_layouts = [
             [{"first_layer": 0, "count": num_layers, "base_addr": int(t.buffer_address()),
               "num_banks": BH_NUM_DRAM_BANKS, "host_name": socket.gethostname(), "fnids": fnids}]
-            for t in (kv_cache.latent, kv_cache.keys)
+            for _, t in caches
         ]
 
     from models.demos.common.prefill.runners.migration import validate_stage_layout_contiguous
 
     assert len(stage_layouts) == len(specs), f"expected {len(specs)} gathered layouts, got {len(stage_layouts)}"
     total = validate_stage_layout_contiguous(stage_layouts[0])
-    if validate_stage_layout_contiguous(stage_layouts[1]) != total or any(
+    if len(specs) > 1 and (validate_stage_layout_contiguous(stage_layouts[1]) != total or any(
             (a["first_layer"], a["count"]) != (b["first_layer"], b["count"])
-            for a, b in zip(stage_layouts[0], stage_layouts[1])):
+            for a, b in zip(stage_layouts[0], stage_layouts[1]))):
         raise RuntimeError("latent and index_k layouts must cover the same per-stage layer ranges")
 
     table = ttnn.experimental.disaggregation.KvChunkAddressTable({
@@ -144,7 +156,8 @@ def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp,
                         table.set(layer, pos + e * etok, slot, loc, cid)
 
     ttnn.experimental.disaggregation.export_to_protobuf_file(table, path)
+    k01 = f", 01 index_k {specs[1][1]} tok/{specs[1][2]} B" if len(specs) > 1 else ", index_k NOT exported"
     logger.info(f"[migration] M4 KV chunk table -> {path} (configs 00 latent {specs[0][1] // specs[0][3]} tok/"
-                f"{specs[0][2] // specs[0][3]} B, 01 index_k {specs[1][1]} tok/{specs[1][2]} B; stages={len(stage_layouts[0])}, layers={total}, "
+                f"{specs[0][2] // specs[0][3]} B{k01}; stages={len(stage_layouts[0])}, layers={total}, "
                 f"entries={table.total_entries()})")
     return path
