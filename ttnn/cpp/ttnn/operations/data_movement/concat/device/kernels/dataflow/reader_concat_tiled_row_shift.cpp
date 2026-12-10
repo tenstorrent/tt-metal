@@ -92,7 +92,7 @@ void kernel_main() {
     for (uint32_t t = start_tile; t < start_tile + num_tiles; ++t) {
         const uint32_t block = t / tiles_per_block;
         const uint32_t tile_row = (t % tiles_per_block) / width_tiles;
-        const uint32_t col = t % width_tiles;
+        const uint32_t tile_col = t % width_tiles;
 
         dfb_out.reserve_back(1);
         const uint32_t out_addr = dfb_out.get_write_ptr();
@@ -128,7 +128,7 @@ void kernel_main() {
                 run = get_vararg(tensor_idx) - src_row;
             }
             const uint32_t page =
-                (block * get_vararg(in_tile_rows_offset + tensor_idx) + src_row / tile_height) * width_tiles + col;
+                (block * get_vararg(in_tile_rows_offset + tensor_idx) + src_row / tile_height) * width_tiles + tile_col;
             if (k == 0 && src_in_tile == 0 && run == tile_height) {
                 // A whole source tile in place is read straight into the
                 // output slot.
