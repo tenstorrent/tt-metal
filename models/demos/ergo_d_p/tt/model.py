@@ -283,8 +283,7 @@ class ErgoModel:
         ttnn.copy_host_to_device_tensor(host, self.expert_labels)
 
     def warm_expert_moves(self) -> None:
-        """Runs every move a swap can issue (each chip pair on a row or column, each spec) into the scratch tensors,
-        so all move programs exist before a trace is captured."""
+        """Runs every chip pair's move (row or column, each spec) once, so swap and copy programs precede capture."""
         rows, cols = tuple(self.mesh_device.shape)
         coords = [ttnn.MeshCoordinate(r, c) for r in range(rows) for c in range(cols)]
         moe = self.moes[0]
