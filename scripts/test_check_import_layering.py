@@ -11,6 +11,8 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_import_layering as chk  # noqa: E402
 import test_run_checker_tests as hook_config  # noqa: E402
@@ -382,6 +384,53 @@ def test_global_rebind_in_an_uncalled_function_does_not_hide_the_loader():
     )
 
 
+def test_later_rebind_does_not_erase_a_loader_a_deferred_call_could_use():
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+
+        def fetch():
+            return load("models")
+
+        fetch()
+        load = other
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        load = other
+
+        def fetch():
+            return load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        def outer():
+            from importlib import import_module as load
+
+            def inner():
+                return load("models")
+
+            inner()
+            load = other
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+
+
 def test_conditional_override_keeps_a_reachable_loader():
     assert (
         statements(
@@ -536,6 +585,119 @@ def test_notebook_line_magic_keeps_a_following_import():
     assert [statement for _lineno, _package, statement in hits] == ["import models"]
 
 
+def test_empty_for_keeps_a_loader_the_body_would_rebind():
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        for load in []:
+            load = other
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        for load in []:
+            pass
+        else:
+            load = other
+        load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        for item in overrides:
+            break
+        else:
+            load = other
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        load = other
+        for item in overrides:
+            from importlib import import_module as load
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+
+
+def test_try_success_keeps_a_loader_the_handler_replaces():
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        try:
+            risky()
+        except Exception:
+            load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        try:
+            load = fallback
+        except Exception:
+            load = other
+        load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        try:
+            risky()
+        except Exception:
+            from importlib import import_module as load
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        try:
+            risky()
+        finally:
+            load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+
+
 def test_notebook_timing_magic_payload_is_scanned():
     text = _notebook(
         [
@@ -553,6 +715,72 @@ def test_notebook_timing_magic_payload_is_scanned():
         "import tests",
         "from tests import helper",
     ]
+
+
+def test_prun_magic_payload_is_scanned():
+    text = _notebook(
+        [
+            {"cell_type": "code", "source": "%prun -q import models\n"},
+            {"cell_type": "code", "source": "%prun -s cumulative import tests\n"},
+            {"cell_type": "code", "source": "%%prun -q import models.foo\n"},
+            {"cell_type": "code", "source": "if ready:\n    %prun -T stats.txt from tests import helper\n"},
+        ]
+    )
+    hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
+    assert errors == []
+    assert [statement for _lineno, _package, statement in hits] == [
+        "import models",
+        "import tests",
+        "import models.foo",
+        "from tests import helper",
+    ]
+
+
+def test_subprocess_python_cell_is_checked_without_kernel_bindings():
+    text = _notebook(
+        [
+            {"cell_type": "code", "source": "from importlib import import_module as load\n"},
+            {"cell_type": "code", "source": "%%python\nimport models\n"},
+            {"cell_type": "code", "source": "%%python3 --no-raise-error\nimport tests\nload('models')\n"},
+            {"cell_type": "code", "source": "load('tests.foo')\n"},
+        ]
+    )
+    hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
+    assert errors == []
+    found = [statement for _lineno, _package, statement in hits]
+    assert "import models" in found
+    assert "import tests" in found
+    assert "load('tests.foo')" in found
+    assert "load('models')" not in found
+
+
+def test_notebook_later_cell_rebind_does_not_hide_an_earlier_call():
+    text = _notebook(
+        [
+            {
+                "cell_type": "code",
+                "source": [
+                    "from importlib import import_module as load\n",
+                    "def fetch():\n",
+                    "    return load('models')\n",
+                    "fetch()\n",
+                ],
+            },
+            {"cell_type": "code", "source": "load = other\n"},
+        ]
+    )
+    hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
+    assert errors == []
+    assert [statement for _lineno, _package, statement in hits] == ["load('models')"]
+    text = _notebook(
+        [
+            {"cell_type": "code", "source": "from importlib import import_module as load\nload = other\n"},
+            {"cell_type": "code", "source": "def fetch():\n    return load('models')\n"},
+        ]
+    )
+    hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
+    assert errors == []
+    assert hits == []
 
 
 def test_indented_line_magic_keeps_the_block_valid():
@@ -651,7 +879,18 @@ def _git(repo, *args):
     subprocess.check_call(["git", *args], cwd=repo)
 
 
-def test_full_scan_lists_tracked_files_in_a_temporary_repository(tmp_path, monkeypatch):
+@pytest.fixture
+def isolated_git_env(monkeypatch):
+    # A leaked GIT_INDEX_FILE would make git add rewrite the caller's index.
+    monkeypatch.setenv("GIT_INDEX_FILE", os.path.abspath("not-the-caller-index"))
+    names = subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True)
+    for name in names.splitlines():
+        if name:
+            monkeypatch.delenv(name, raising=False)
+    assert "GIT_INDEX_FILE" not in os.environ
+
+
+def test_full_scan_lists_tracked_files_in_a_temporary_repository(tmp_path, monkeypatch, isolated_git_env):
     repo = tmp_path / "repo"
     (repo / "ttnn").mkdir(parents=True)
     (repo / "models").mkdir()
@@ -730,7 +969,7 @@ def test_full_scan_lists_tracked_files_in_a_temporary_repository(tmp_path, monke
     assert "ttnn/_import_layering_untracked.py" not in audited
 
 
-def test_in_tree_symlink_target_is_checked_under_the_link_rules(tmp_path, monkeypatch):
+def test_in_tree_symlink_target_is_checked_under_the_link_rules(tmp_path, monkeypatch, isolated_git_env):
     repo = tmp_path / "repo"
     (repo / "ttnn").mkdir(parents=True)
     (repo / "models").mkdir()
@@ -738,14 +977,20 @@ def test_in_tree_symlink_target_is_checked_under_the_link_rules(tmp_path, monkey
     target.write_text("import models\nimport tests\n", encoding="utf-8")
     link = repo / "ttnn" / "shared.py"
     link.symlink_to("../models/shared.py")
+    notes = repo / "ttnn" / "notes.txt"
+    notes.symlink_to("../models/shared.py")
     _git(repo, "init", "-q")
-    _git(repo, "add", "--", "models/shared.py", "ttnn/shared.py")
+    _git(repo, "add", "--", "models/shared.py", "ttnn/shared.py", "ttnn/notes.txt")
     monkeypatch.setattr(chk, "_REPO_ROOT", repo)
 
     paths = chk._iter_paths([str(target)])
     assert paths is not None
     rels = [chk._rel(path) for path in paths]
     assert rels == ["models/shared.py", "ttnn/shared.py"]
+    assert "ttnn/notes.txt" not in rels
+    full = chk._iter_paths([])
+    assert full is not None
+    assert "ttnn/notes.txt" not in [chk._rel(path) for path in full]
 
     grouped, errors = chk.scan([str(target)])
     assert errors == []

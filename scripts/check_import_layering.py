@@ -38,6 +38,10 @@ _BOTH = "both"
 _PYTHON_CELL_MAGICS = frozenset({"%%capture", "%%prun", "%%time", "%%timeit"})
 _TIMEIT_WITH_ARG = frozenset("npr")
 _TIMEIT_FLAGS = frozenset("cqot")
+# %prun takes -D, -l, -r, -s, -T, and -q. The Python statement follows those options.
+_PRUN_WITH_ARG = frozenset("DlsT")
+_PRUN_FLAGS = frozenset("rq")
+_SUBPROCESS_PYTHON_CELLS = frozenset({"%%python", "%%python3"})
 _MAGIC_TOKEN = re.compile(r"^%{1,2}[A-Za-z_]")
 _SHELL_ASSIGN = re.compile(r"^(\s*)((?:[A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*)\s*=(?!=)\s*!!?(?!=).*$")
 _UNKNOWN = object()
@@ -93,6 +97,10 @@ class _Scope:
         self.kind = kind
         self.parent = parent
         self.kinds = {}
+        # Every kind this name has held. A later rebind must not erase an earlier loader.
+        self.seen = {}
+        # During deferred analysis, the bindings a call may still observe. None uses kinds.
+        self.possible = None
         self.globals = set()
         self.nonlocals = set()
         self.deferred = []
@@ -143,8 +151,14 @@ def _read_binding(scope, name, frames, kinds_of):
     return _ABSENT
 
 
+def _live_kinds(scope):
+    if scope.possible is not None:
+        return scope.possible
+    return scope.kinds
+
+
 def _lookup(scope, name, frames):
-    kind = _read_binding(scope, name, frames, lambda item: item.kinds)
+    kind = _read_binding(scope, name, frames, _live_kinds)
     if kind is _ABSENT or kind == "":
         return None
     return kind
@@ -157,6 +171,31 @@ def _kinds_from(scopes):
         return kinds_map.get(scope, {})
 
     return kinds_of
+
+
+def _possible_kind(at_def, added):
+    kinds = list(added)
+    if at_def is not _ABSENT:
+        kinds.append(at_def)
+    if not kinds:
+        return None
+    return _merge_kinds(kinds)
+
+
+def _breaks_this_loop(statements):
+    # A break in a nested loop or function does not skip this loop's else.
+    pending = list(statements)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Break):
+            return True
+        if isinstance(
+            node,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.For, ast.AsyncFor, ast.While),
+        ):
+            continue
+        pending.extend(ast.iter_child_nodes(node))
+    return False
 
 
 def _merge_kinds(kinds):
@@ -343,6 +382,7 @@ class _ImportCollector(ast.NodeVisitor):
             self._writes.setdefault(target, {})[name] = stored
             return
         target.kinds[name] = stored
+        target.seen.setdefault(name, set()).add(stored)
 
     def _snapshot_state(self):
         scopes = []
@@ -422,23 +462,65 @@ class _ImportCollector(ast.NodeVisitor):
             owner = owner.parent
         if owner is None:
             owner = defined_in
-        owner.deferred.append((defined_in, node, self.cell, self._overlay_snapshot()))
+        owner.deferred.append((defined_in, node, self.cell, self._overlay_snapshot(), self._binding_snapshot()))
 
-    def _analyze_deferred(self, defined_in, node, cell, snapshot):
+    def _visible_kind_map(self, scope):
+        if scope.possible is None:
+            return dict(scope.kinds)
+        visible = dict(scope.kinds)
+        visible.update(scope.possible)
+        return visible
+
+    def _binding_snapshot(self):
+        # Copy the kinds a deferred body can already see. Later binds are added from seen.
+        kinds = []
+        seen = []
+        scope = self.scope
+        while scope is not None:
+            kinds.append((scope, self._visible_kind_map(scope)))
+            seen.append((scope, {name: frozenset(values) for name, values in scope.seen.items()}))
+            scope = scope.parent
+        return kinds, seen
+
+    def _install_possible(self, binding_snapshot):
+        kinds_at_def, seen_at_def = binding_snapshot
+        kinds_map = dict(kinds_at_def)
+        seen_map = dict(seen_at_def)
+        saved = []
+        for scope, _kinds in kinds_at_def:
+            saved.append((scope, scope.possible))
+            visible_now = self._visible_kind_map(scope)
+            possible = dict(visible_now)
+            names = set(visible_now) | set(scope.seen) | set(kinds_map.get(scope, {}))
+            for name in names:
+                at_def = kinds_map.get(scope, {}).get(name, _ABSENT)
+                added = scope.seen.get(name, set()) - seen_map.get(scope, {}).get(name, frozenset())
+                kind = _possible_kind(at_def, added)
+                if kind is not None:
+                    possible[name] = kind
+            scope.possible = possible
+        return saved
+
+    def _restore_possible(self, saved):
+        for scope, possible in saved:
+            scope.possible = possible
+
+    def _analyze_deferred(self, defined_in, node, cell, snapshot, binding_snapshot):
         saved_scope = self.scope
         saved_cell = self.cell
         saved_frames = self._frames
         saved_writes = self._writes
         saved_anchor = self._anchor
+        saved_possible = self._install_possible(binding_snapshot)
         own = {}
         self.scope = defined_in
         self.cell = cell
         self._frames = [snapshot, own]
         self._writes = own
         self._anchor = defined_in
-        self._push("function")
-        self._bind_arguments(node.args)
         try:
+            self._push("function")
+            self._bind_arguments(node.args)
             if isinstance(node, ast.Lambda):
                 self.visit(node.body)
             else:
@@ -446,7 +528,9 @@ class _ImportCollector(ast.NodeVisitor):
                     self.visit(statement)
             self._flush(self.scope)
         finally:
-            self._pop()
+            if self.scope is not defined_in:
+                self._pop()
+            self._restore_possible(saved_possible)
             self.scope = saved_scope
             self.cell = saved_cell
             self._frames = saved_frames
@@ -456,8 +540,8 @@ class _ImportCollector(ast.NodeVisitor):
     def _flush(self, scope):
         pending = scope.deferred
         scope.deferred = []
-        for defined_in, node, cell, snapshot in pending:
-            self._analyze_deferred(defined_in, node, cell, snapshot)
+        for defined_in, node, cell, snapshot, bindings in pending:
+            self._analyze_deferred(defined_in, node, cell, snapshot, bindings)
 
     def _finish(self):
         self._flush(self.scope)
@@ -562,11 +646,27 @@ class _ImportCollector(ast.NodeVisitor):
 
     def visit_For(self, node):
         self.visit(node.iter)
+        scope = self.scope
+        incoming = self._snapshot_state()
         for name in _target_names(node.target):
             self._bind(name, "")
         self.visit(node.target)
-        for statement in [*node.body, *node.orelse]:
+        for statement in node.body:
             self.visit(statement)
+        ran = self._snapshot_state()
+        # Zero iterations leave the target unchanged, so a later call can still use the loader.
+        self._merge_branches(scope, incoming, ran, incoming)
+        if not node.orelse:
+            return
+        if not _breaks_this_loop(node.body):
+            for statement in node.orelse:
+                self.visit(statement)
+            return
+        before_else = self._snapshot_state()
+        for statement in node.orelse:
+            self.visit(statement)
+        after_else = self._snapshot_state()
+        self._merge_branches(scope, before_else, after_else, ran)
 
     visit_AsyncFor = visit_For
 
@@ -581,6 +681,36 @@ class _ImportCollector(ast.NodeVisitor):
             self.visit(statement)
 
     visit_AsyncWith = visit_With
+
+    def _collapse(self, scope, states):
+        self._restore_state(states[0])
+        for other in states[1:]:
+            base = self._snapshot_state()
+            self._merge_branches(scope, base, base, other)
+
+    def visit_Try(self, node):
+        scope = self.scope
+        checkpoints = []
+        for statement in node.body:
+            checkpoints.append(self._snapshot_state())
+            self.visit(statement)
+        for statement in node.orelse:
+            self.visit(statement)
+        success = self._snapshot_state()
+        handler_states = []
+        if node.handlers and checkpoints:
+            # A handler runs only when some statement raises, before that statement binds.
+            self._collapse(scope, checkpoints)
+            entry = self._snapshot_state()
+            for handler in node.handlers:
+                self._restore_state(entry)
+                self.visit(handler)
+                handler_states.append(self._snapshot_state())
+        self._collapse(scope, [success, *handler_states])
+        for statement in node.finalbody:
+            self.visit(statement)
+
+    visit_TryStar = visit_Try
 
     def visit_ExceptHandler(self, node):
         if node.type is not None:
@@ -737,7 +867,7 @@ def _tracked_symlinks():
         if tab == -1:
             continue
         rel = raw[tab + 1 :].decode("utf-8", "surrogateescape")
-        if _tree_name(rel) not in _FORBIDDEN:
+        if _tree_name(rel) not in _FORBIDDEN or not rel.endswith(_SCAN_SUFFIXES):
             continue
         links.append(_REPO_ROOT / rel)
     return links
@@ -861,8 +991,8 @@ def _end_of_token(text, index):
     return index
 
 
-def _strip_timeit_options(rest):
-    # %timeit takes IPython's short options (-n, -r, -t, -c, -p, -q, -o). The rest is Python.
+def _strip_short_options(rest, with_arg, flags):
+    # Drop this magic's short options. None means the option list belongs to another magic.
     index = 0
     length = len(rest)
     while True:
@@ -876,10 +1006,10 @@ def _strip_timeit_options(rest):
         takes_argument = False
         while cursor < length and not rest[cursor].isspace():
             flag = rest[cursor]
-            if flag not in _TIMEIT_WITH_ARG and flag not in _TIMEIT_FLAGS:
+            if flag not in with_arg and flag not in flags:
                 return None
             cursor += 1
-            if flag in _TIMEIT_WITH_ARG:
+            if flag in with_arg:
                 takes_argument = True
                 break
         if not takes_argument:
@@ -897,9 +1027,20 @@ def _strip_timeit_options(rest):
     return rest[index:].strip()
 
 
+def _strip_timeit_options(rest):
+    # %timeit takes IPython's short options (-n, -r, -t, -c, -p, -q, -o). The rest is Python.
+    return _strip_short_options(rest, _TIMEIT_WITH_ARG, _TIMEIT_FLAGS)
+
+
+def _strip_prun_options(rest):
+    return _strip_short_options(rest, _PRUN_WITH_ARG, _PRUN_FLAGS)
+
+
 def _line_magic_statement(token, rest):
     if token == "%timeit":
         return _strip_timeit_options(rest)
+    if token == "%prun":
+        return _strip_prun_options(rest)
     if token == "%time":
         return rest.strip()
     if rest.startswith("import ") or rest.startswith("from "):
@@ -926,6 +1067,8 @@ def _normalize_cell(source):
             indent, magic, rest, ending = _split_magic_line(line)
             if magic == "%%timeit":
                 lines[index] = _python_or_pass(indent, _strip_timeit_options(rest), ending)
+            elif magic == "%%prun":
+                lines[index] = _python_or_pass(indent, _strip_prun_options(rest), ending)
             else:
                 lines[index] = _blank_line(line)
         break
@@ -991,6 +1134,29 @@ def _parse_notebook_source(source, filename):
     return ast.parse(normalized, filename=filename)
 
 
+def _subprocess_python_source(source):
+    # %%python and %%python3 run the cell body in a new interpreter.
+    lines = source.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        token = _magic_token(line)
+        if not token:
+            continue
+        if token not in _SUBPROCESS_PYTHON_CELLS:
+            return None
+        lines[index] = _blank_line(line)
+        return "".join(lines)
+    return None
+
+
+def _hits_in_fresh_collector(source, filename, forbidden, cell):
+    tree = ast.parse(source, filename=filename)
+    collector = _ImportCollector(forbidden)
+    collector.cell = cell
+    collector.visit(tree)
+    collector._finish()
+    return collector.found
+
+
 def _notebook_hits(rel, text, forbidden):
     # Cells share a kernel, so a binding in an earlier code cell is visible later.
     try:
@@ -999,7 +1165,17 @@ def _notebook_hits(rel, text, forbidden):
         return [], [f"{rel}: {exc}"]
     collector = _ImportCollector(forbidden)
     errors = []
+    found = []
     for index, source in cells:
+        separate = _subprocess_python_source(source)
+        if separate is not None:
+            if not separate.strip():
+                continue
+            try:
+                found.extend(_hits_in_fresh_collector(separate, f"{rel} cell {index}", forbidden, index))
+            except SyntaxError as exc:
+                errors.append(f"{rel}:cell {index}:{exc.lineno or 0}: failed to parse ({exc.msg})")
+            continue
         try:
             tree = _parse_notebook_source(source, f"{rel} cell {index}")
         except SyntaxError as exc:
@@ -1010,7 +1186,8 @@ def _notebook_hits(rel, text, forbidden):
         collector.cell = index
         collector.visit(tree)
     collector._finish()
-    return collector.found, errors
+    found.extend(collector.found)
+    return found, errors
 
 
 def _package_of(rel):
