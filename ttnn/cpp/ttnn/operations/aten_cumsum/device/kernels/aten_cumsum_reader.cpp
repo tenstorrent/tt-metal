@@ -242,8 +242,9 @@ void kernel_main() {
         get_named_compile_time_arg_val("bands_mcast_rt_offset")>();
     const uint32_t chunk_index = get_arg_val<uint32_t>(reader_rt::CHUNK_INDEX);
     const uint32_t gather_tiles = get_arg_val<uint32_t>(reader_rt::GATHER_TILES);  // bands 0..k-1 (0 on the root)
-    const uint32_t root_x = get_arg_val<uint32_t>(reader_rt::ROOT_X);
-    const uint32_t root_y = get_arg_val<uint32_t>(reader_rt::ROOT_Y);
+    // The root is the channel's fixed sender (chunk 0): the multicast's args already carry its NoC coordinates.
+    const uint32_t root_x = bands_mcast.sender_x();
+    const uint32_t root_y = bands_mcast.sender_y();
     const uint32_t exports_band = get_arg_val<uint32_t>(reader_rt::EXPORTS_BAND);
 
     Noc noc;

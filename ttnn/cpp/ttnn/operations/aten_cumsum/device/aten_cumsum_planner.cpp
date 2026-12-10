@@ -15,6 +15,8 @@
 #include <tt-metalium/mesh_device.hpp>
 #include <tt-metalium/work_split.hpp>
 
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+
 namespace ttnn::operations::aten_cumsum {
 
 using namespace tt::tt_metal;
@@ -24,7 +26,16 @@ namespace {
 constexpr uint32_t ROW0_COMPACT_MIN_W_TILES = tt::constants::TILE_WIDTH;
 constexpr uint32_t SLAB_FACE_ROWS = tt::constants::FACE_HEIGHT;  // R = a face
 constexpr uint32_t SLAB_HALF_FACE_ROWS = SLAB_FACE_ROWS / 2;     // R = half a face
-constexpr uint32_t SLAB_FACES_PER_TILE = 4;                      // positions x 4 face units
+constexpr uint32_t SLAB_FACES_PER_TILE = tt::constants::TILE_HW / tt::constants::FACE_HW;  // positions x face units
+
+// One DEST acquire, in tiles, under the compute config the factory gives the kernels (FP32_DEST_ACC_EN,
+// DST_FULL_SYNC_EN): the overlap cap's floor and the outer slab's window.
+uint32_t dest_window_tiles() {
+    ttnn::ComputeKernelConfig config;
+    config.fp32_dest_acc_en = FP32_DEST_ACC_EN;
+    config.dst_full_sync_en = DST_FULL_SYNC_EN;
+    return ttnn::get_dest_reg_count(config);
+}
 
 struct ScanGeometry {
     uint32_t units, unit_stride, scan_tiles, w_tiles, h_tiles, w_tail, h_tail;
@@ -65,12 +76,13 @@ ScanGeometry plan_scan_geometry(const std::vector<uint32_t>& shape, DimKind dim_
 // _block_geometry
 std::pair<uint32_t, uint32_t> plan_block_geometry(
     uint32_t scan_tiles, uint32_t units_per_core_max, bool positions, uint32_t max_tiles) {
+    const uint32_t dest_window = dest_window_tiles();
     const uint32_t core_tiles = units_per_core_max * scan_tiles;
-    const uint32_t overlap_cap = std::max(DEST_WINDOW_TILES, tt::div_up(core_tiles, CB_DEPTH));
+    const uint32_t overlap_cap = std::max(dest_window, tt::div_up(core_tiles, CB_DEPTH));
     const uint32_t block_cap = std::min(max_tiles, overlap_cap);
     if (positions) {
         const uint32_t block_units = std::max(1u, std::min(block_cap, units_per_core_max));
-        const uint32_t steps_to_fill = std::max(1u, DEST_WINDOW_TILES / block_units);
+        const uint32_t steps_to_fill = std::max(1u, dest_window / block_units);
         return {block_units, std::max(1u, std::min({scan_tiles, block_cap / block_units, steps_to_fill}))};
     }
     const uint32_t block_scan = std::min(scan_tiles, block_cap);
@@ -124,15 +136,16 @@ void plan_outer_slab(AtenCumsumPlan& plan, const ScanGeometry& g, const CoreCoor
     plan_work_split(plan, grid, positions * s);
     plan.slab_rows = r;
     plan.slabs_per_tile = s;
+    const uint32_t dest_window = dest_window_tiles();
     plan.slab_tiles = tt::div_up(d, s);
-    plan.slab_carry = plan.slab_tiles > DEST_WINDOW_TILES;
+    plan.slab_carry = plan.slab_tiles > dest_window;
     if (plan.slab_carry) {
         TT_FATAL(r <= SLAB_FACE_ROWS, "carry mode holds R / 2 <= 8 vectors per half of the carry tile");
         plan.slab_upw = 1;
         plan.slab_wsteps = OUTER_SLAB_CARRY_WINDOW_TILES * s;
         plan.slab_block_tiles = OUTER_SLAB_CARRY_WINDOW_TILES;
     } else {
-        plan.slab_upw = std::max(1u, std::min(DEST_WINDOW_TILES / plan.slab_tiles, plan.items_1));
+        plan.slab_upw = std::max(1u, std::min(dest_window / plan.slab_tiles, plan.items_1));
         plan.slab_wsteps = d;
         plan.slab_block_tiles = plan.slab_upw * plan.slab_tiles;
     }
