@@ -389,11 +389,13 @@ class MiniMaxH3Transformer3DModel(Module):
         """
         self._output_projections = projections
 
-    def set_sol_request(self, *, logical_n: int, sink_tokens: int) -> None:
-        """The packed length and prefix length (rows before the video rows) of the request about to denoise; a no-op
-        while Sol-Attn is off."""
+    def set_sol_request(
+        self, *, logical_n: int, sink_tokens: int, sink_ranges: tuple[tuple[int, int], ...] | None = None
+    ) -> None:
+        """The packed length, the prefix length (rows before the video rows) and, when the text and audio rows are not
+        a prefix, their row ranges, for the request about to denoise; a no-op while Sol-Attn is off."""
         if self.sol_attn is not None:
-            self.sol_attn.set_request(logical_n=logical_n, sink_tokens=sink_tokens)
+            self.sol_attn.set_request(logical_n=logical_n, sink_tokens=sink_tokens, sink_ranges=sink_ranges)
 
     def prepare_static_sources(
         self,
