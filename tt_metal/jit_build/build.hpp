@@ -116,6 +116,7 @@ protected:
     const JitBuildEnv& env_;
 
     bool is_fw_;
+    bool is_xip_{};
     bool process_defines_at_compile_{};
     bool firmware_is_kernel_object_{};
 
@@ -169,6 +170,7 @@ protected:
     bool need_link(const std::string& out_dir) const;
     void link(const std::string& out_dir, const JitBuildSettings* settings, const std::string& link_objs) const;
     void weaken(const std::string& out_dir) const;
+    void xipify(const std::string& out_dir) const;
     void extract_zone_src_locations(const std::string& out_dir) const;
 
 public:
@@ -208,6 +210,11 @@ public:
     void write_reuse_cache(std::string_view kernel_name) const;
     const std::string& get_weakened_firmware_name() const { return weakened_firmware_name_; }
     bool get_firmware_is_kernel_object() const { return firmware_is_kernel_object_; }
+    bool is_xip() const { return is_xip_; }
+
+    // Produce <elf_path>.xip.elf from <elf_path> via temp file + atomic rename.
+    // Used at build time (local and remote JIT) so loads never write to the cache.
+    static void write_xip_elf(const std::string& elf_path);
 };
 
 // Extracts a slice of builds from JitBuildStates
