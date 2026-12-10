@@ -471,13 +471,21 @@ bool run_unpack_to_dest_bcast_dst_offset_quasar(
 constexpr const char* kCopyOn32BitDestKernel =
     "tests/tt_metal/tt_metal/test_kernels/compute/copy_fp32_then_bf16_32bit_dest.cpp";
 
+// The same kernel shape with transpose_tile on the Float16_b operand: transpose_init passes unpack_to_dest=false for
+// a 16-bit operand, and its MOP still retags SrcB through unpacker 1 on a 32-bit Dest, so only a kernel-wide gate
+// (UnpackToDestEn) gives unpacker 1 the Float16_b operand's format. Expected: out0 = f32_in bit for bit, out1 = bf16_in
+// transposed and widened to Float32.
+constexpr const char* kTransposeOn32BitDestKernel =
+    "tests/tt_metal/tt_metal/test_kernels/compute/transpose_bf16_after_fp32_to_dest_32bit_dest.cpp";
+
 struct CopyStimulus {
     std::vector<uint32_t> f32_all;   // f32_in: one Float32 tile per iteration
     std::vector<uint32_t> bf16_all;  // bf16_in: one Float16_b tile per iteration
     std::vector<uint32_t> golden;    // (DST[0], DST[1]) per iteration, Float32
 };
 
-CopyStimulus make_copy_stimulus() {
+// transpose_bf16: the golden DST[1] is the Float16_b tile transposed (out1[r][c] = a[c][r]).
+CopyStimulus make_copy_stimulus(bool transpose_bf16) {
     ::unit_tests::compute::GoldenConfig bf16_cfg{.num_tiles_r_dim = 1, .num_tiles_c_dim = 1, .datum_bytes = 2};
     ::unit_tests::compute::GoldenConfig fp32_cfg{.num_tiles_r_dim = 1, .num_tiles_c_dim = 1, .datum_bytes = 4};
     CopyStimulus stim;
@@ -494,9 +502,15 @@ CopyStimulus make_copy_stimulus() {
                 a_rm[i] = static_cast<float>(c) - 16.0f + 0.5f * static_cast<float>(r) + 32.0f * iter;
             }
         }
+        std::vector<float> a_out_rm(kTileHW);
+        for (uint32_t r = 0; r < 32; ++r) {
+            for (uint32_t c = 0; c < 32; ++c) {
+                a_out_rm[r * 32 + c] = transpose_bf16 ? a_rm[c * 32 + r] : a_rm[r * 32 + c];
+            }
+        }
         auto f_tiled = ::unit_tests::compute::gold_standard_tilize(reinterpret_fp32_as_u32(f_rm), fp32_cfg);
         auto a_tiled = ::unit_tests::compute::gold_standard_tilize(pack_bf16_as_u32(a_rm), bf16_cfg);
-        auto a_wide_tiled = ::unit_tests::compute::gold_standard_tilize(reinterpret_fp32_as_u32(a_rm), fp32_cfg);
+        auto a_wide_tiled = ::unit_tests::compute::gold_standard_tilize(reinterpret_fp32_as_u32(a_out_rm), fp32_cfg);
         stim.f32_all.insert(stim.f32_all.end(), f_tiled.begin(), f_tiled.end());
         stim.bf16_all.insert(stim.bf16_all.end(), a_tiled.begin(), a_tiled.end());
         stim.golden.insert(stim.golden.end(), f_tiled.begin(), f_tiled.end());
@@ -531,7 +545,7 @@ bool check_copy_result(const std::vector<uint32_t>& device_tiled, const std::vec
     if (num_mismatches != 0) {
         log_error(
             tt::LogTest,
-            "Total mismatches: {}/{} (DST[0] holds the Float32 copy, DST[1] the Float16_b copy)",
+            "Total mismatches: {}/{} (DST[0] holds the Float32 copy, DST[1] the Float16_b operand)",
             num_mismatches,
             device_tiled.size());
         return false;
@@ -539,7 +553,11 @@ bool check_copy_result(const std::vector<uint32_t>& device_tiled, const std::vec
     return true;
 }
 
-bool run_copy_16bit_on_32bit_dest_quasar(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
+bool run_16bit_on_32bit_dest_quasar(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    const char* compute_kernel,
+    bool transpose_bf16,
+    const char* program_name) {
     auto& cq = mesh_device->mesh_command_queue();
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -615,7 +633,7 @@ bool run_copy_16bit_on_32bit_dest_quasar(const std::shared_ptr<distributed::Mesh
         {F32_DFB, tt::tt_metal::UnpackMode::UnpackToDest}, {BF16_DFB, tt::tt_metal::UnpackMode::UnpackToSrc}};
     KernelSpec compute_spec{
         .unique_id = COMPUTE,
-        .source = kCopyOn32BitDestKernel,
+        .source = compute_kernel,
         .num_threads = 1,
         .compiler_options = {.defines = defines},
         .dfb_bindings =
@@ -650,14 +668,14 @@ bool run_copy_16bit_on_32bit_dest_quasar(const std::shared_ptr<distributed::Mesh
         .target_nodes = node,
     };
     ProgramSpec spec{
-        .name = "copy_16bit_on_32bit_dest_quasar",
+        .name = program_name,
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {bf16_dfb_spec, f32_dfb_spec, out_dfb_spec},
         .work_units = {wu},
     };
     Program program(*mesh_device, spec);
 
-    CopyStimulus stim = make_copy_stimulus();
+    CopyStimulus stim = make_copy_stimulus(transpose_bf16);
     distributed::WriteShard(cq, src_bf16_buffer, stim.bf16_all, zero_coord);
     distributed::WriteShard(cq, src_f32_buffer, stim.f32_all, zero_coord);
 
@@ -693,6 +711,16 @@ bool run_copy_16bit_on_32bit_dest_quasar(const std::shared_ptr<distributed::Mesh
     return check_copy_result(device_tiled, stim.golden);
 }
 
+bool run_copy_16bit_on_32bit_dest_quasar(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
+    return run_16bit_on_32bit_dest_quasar(
+        mesh_device, kCopyOn32BitDestKernel, /*transpose_bf16=*/false, "copy_16bit_on_32bit_dest_quasar");
+}
+
+bool run_transpose_16bit_on_32bit_dest_quasar(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
+    return run_16bit_on_32bit_dest_quasar(
+        mesh_device, kTransposeOn32BitDestKernel, /*transpose_bf16=*/true, "transpose_16bit_on_32bit_dest_quasar");
+}
+
 }  // namespace unit_tests::compute::unpack_to_dest_bcast
 
 TEST_F(LLKMeshDeviceFixture, TensixUnpackToDestRowBcastNonzeroDstOffset) {
@@ -715,6 +743,11 @@ TEST_F(LLKMeshDeviceFixture, TensixUnpackToDestRowBcastNonzeroDstOffset) {
 
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixCopy16BitOn32BitDestAfterFloat32Startup) {
     EXPECT_TRUE(unit_tests::compute::unpack_to_dest_bcast::run_copy_16bit_on_32bit_dest_quasar(this->devices_.front()));
+}
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixTranspose16BitOn32BitDestAfterFloat32ToDest) {
+    EXPECT_TRUE(
+        unit_tests::compute::unpack_to_dest_bcast::run_transpose_16bit_on_32bit_dest_quasar(this->devices_.front()));
 }
 
 }  // namespace tt::tt_metal

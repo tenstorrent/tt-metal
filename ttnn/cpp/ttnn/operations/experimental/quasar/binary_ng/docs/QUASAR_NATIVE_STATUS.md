@@ -36,10 +36,11 @@ and the emulator.**
   a, as in production (dchen, 2026-12-08). The output is float32 or bfloat16.
 - **The pair runs on the generic SFPU kernel, with no pair code.** Each operand takes the route its width allows
   (tt-metal#63990): the float32 operand unpacks to Dest, and the bfloat16 operand goes through SrcA and the
-  datacopy. Two generic fixes let one kernel mix the two routes. In the Quasar LLK API, `copy_init` on the SrcA
-  route in a 32-bit Dest, in a kernel that unpacks to Dest, now sets unpacker 1 to the copied operand's format: the
-  datacopy retags SrcB through unpacker 1, and after a float32 start-up unpacker 1 held Float32. A kernel that does
-  not unpack to Dest keeps its code. In the binary_ng kernel helper, `expand_dfb` now puts SrcA back in the
+  datacopy. Two generic fixes let one kernel mix the two routes. In the Quasar LLK API, an unpack-A init without
+  broadcast on the SrcA route in a 32-bit Dest (`copy_init`, `pack_untilize_init` and the 16-bit `transpose_init`),
+  in a kernel that unpacks to Dest, now sets unpacker 1 to that operand's format: each SrcA-route MOP retags SrcB
+  through unpacker 1, and after a float32 start-up unpacker 1 held Float32. A kernel that does not unpack to Dest
+  keeps its code. In the binary_ng kernel helper, `expand_dfb` now puts SrcA back in the
   physical-LHS format after it expands a held operand. Every other binary_ng program keeps its define set and its
   sync mode.
 - **One known defect:** x / (bfloat16 -0.0) on the pair gives the result of x / +0.0: the inf of the wrong sign,
@@ -115,6 +116,20 @@ untracked evidence packet.
   no_bcast 125 passed and 2 expected failures; bcast 134, scalar 27, resnet_add 10, descriptor_cache_hit 4,
   activation_formats 112 passed and 10 skipped, MX 147 passed, 2 skipped and 1 expected failure, binary_composite 19;
   VAD test_add 13 (7 deselected), test_multiply 7, test_linear 16; black, clang-format and clang-tidy clean.
+- **Fourth commit: the LLK review of PR #69236.** Fix 1 is now gated on `DST_ACCUM_MODE && UnpackToDestEn`, the
+  kernel-wide flag, not on the call site's `unpack_to_dest`. So the 16-bit `transpose_init` also sets unpacker 1: it
+  passes `unpack_to_dest=false` (UNP_DEST cannot transpose), and its MOP still retags SrcB through unpacker 1.
+  `copy_init` and `pack_untilize_init` keep the gate they had. A caller audit found one changed call site and no kernel
+  that relies on unpacker 1's old state. The new LLK gtest `TensixTranspose16BitOn32BitDestAfterFloat32ToDest` (a
+  float32 copy to Dest, then `transpose_init` and `transpose_tile` of a bfloat16 operand, with a bit-exact golden)
+  aborts on the third commit (ttsim `check_unpack_formats: in_fmt=5 out_fmt=0`) and passes with the fix. 3 planted
+  defects, each caught, each revert passed: the narrow gate back (1 of 1 fails), no reconfig (2 of 2: the new gtest
+  and the copy gtest), the non-transpose init for a transpose request (1 of 1: 3968 of 8192 elements wrong). Runs: the
+  module 508 passed, 1 skipped and 4 expected failures; the other binary_ng suites and the VAD files as for the third
+  commit; the union of the Quasar LLK gtests 863 tests, 736 passed and 127 skipped (the base and the new gtest); the
+  copy and transpose gtests with LLK asserts on, 2 passed; `*ReconfigSrcA` 2 passed; `test_quasar_transpose_shrink.py`
+  4 passed; clang-format and clang-tidy clean. No Quasar test runs a kernel that the wider gate newly reaches (welford,
+  the matmul in0 transpose, moe_grouped_topk), so the gtest stands in for them.
 - **Not run**: a Wormhole or Blackhole device, the emulator, silicon, and any performance measurement. Two LLK gtests
   of the union fail on the base under this ttsim and are left out: one hangs, and one aborts after the test before
   it (it passes alone).

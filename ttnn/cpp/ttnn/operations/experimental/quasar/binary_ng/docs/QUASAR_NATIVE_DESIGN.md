@@ -1004,9 +1004,10 @@ takes UnpackToSrc.
      register takes, and ttsim aborts (`check_unpack_formats: in_fmt=5 out_fmt=0`). `llk_unpack_A_init_route`
      (Quasar LLK API) now sets unpacker 1 to the copied operand's format on the SrcA route in a 32-bit DST, in a
      kernel that unpacks to the DST (`UnpackToDestEn`). Every other kernel keeps its code. Apart from a RawUInt32
-     buffer, only a buffer marked for unpack to the DST gives an unpacker the Float32 output format, so the gate
-     keeps every `copy_init` and `pack_untilize_init` case that the fix cures. Quasar's `transpose_init` sends no
-     unpack-to-DST request for a 16-bit operand, so a transpose keeps the base retag.
+     buffer, only a buffer marked for unpack to the DST gives an unpacker the Float32 output format. So the gate
+     covers every case that the fix cures: `copy_init`, `pack_untilize_init` and the 16-bit `transpose_init`. It is
+     the kernel's flag, not the call site's request, because `transpose_init` sends no unpack-to-DST request for a
+     16-bit operand (UNP_DEST cannot transpose), and its MOP still retags SrcB.
   2. **SrcA goes back after a held operand.** `expand_dfb` switches both unpackers to the held operand. It now puts
      SrcA back in the physical-LHS format (`QSR_BINARY_SRCA_FORMAT_DFB`), as `preprocess_impl_dfb` does, so the
      binary op's copies find SrcA in the format they expect. With one data format, the restore changes nothing.
