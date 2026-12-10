@@ -55,8 +55,10 @@ class Flux2SingleTransformerBlock(Module):
         is_fsdp: bool = False,
         shard_prompt: bool = False,
         row_capacity: int | None = None,
+        row_independent_matmul_config: bool = False,
     ) -> None:
-        """See `Flux2Transformer` for `row_capacity`."""
+        """See `Flux2Transformer` for `row_capacity` and
+        `row_independent_matmul_config`."""
         super().__init__()
 
         self._row_capacity = row_capacity
@@ -82,7 +84,7 @@ class Flux2SingleTransformerBlock(Module):
             is_fsdp=is_fsdp,
             shard_prompt=shard_prompt,
             row_capacity=row_capacity,
-            row_independent_matmul_config=True,
+            row_independent_matmul_config=row_independent_matmul_config,
         )
 
         self.norm = DistributedLayerNorm(
@@ -106,7 +108,7 @@ class Flux2SingleTransformerBlock(Module):
             mesh_axis=tp_axis,
             fsdp_mesh_axis=fsdp_mesh_axis,
             ccl_manager=ccl_manager,
-            row_independent_matmul_config=True,
+            row_independent_matmul_config=row_independent_matmul_config,
         )
 
         # Shard input, since size of input dimension >> size of output dimension.
@@ -118,7 +120,7 @@ class Flux2SingleTransformerBlock(Module):
             mesh_axis=tp_axis,
             ccl_manager=ccl_manager,
             fsdp_mesh_axis=fsdp_mesh_axis,
-            row_independent_matmul_config=True,
+            row_independent_matmul_config=row_independent_matmul_config,
             # No explicit L1 mm_memory_config: the fused MMRS path now hands the MM output to the
             # RS through the rolling L1 window by default (see Linear.forward_fused_addcmul).
         )
@@ -236,10 +238,16 @@ class Flux2Transformer(Module):
         shard_prompt: bool = False,
         guidance_embeds: bool = True,
         row_capacity: int | None = None,
+        row_independent_matmul_config: bool = False,
     ) -> None:
         """`row_capacity` is the largest per-device row count of the single
         blocks' input (spatial, reference and prompt tokens), which no other
-        stream exceeds; None keeps one program per row count."""
+        stream exceeds; None keeps one program per row count.
+
+        `row_independent_matmul_config` gives every matmul whose row count
+        follows the image size one config for all row counts, so a new image
+        size compiles no new matmul program, except the single blocks' proj_mlp
+        on a Ring topology."""
         super().__init__()
 
         inner_dim = num_attention_heads * attention_head_dim
@@ -264,7 +272,7 @@ class Flux2Transformer(Module):
             bias=False,
             mesh_device=device,
             mesh_axis=tp_axis,
-            row_independent_matmul_config=True,
+            row_independent_matmul_config=row_independent_matmul_config,
         )
 
         self.transformer_blocks = ModuleList(
@@ -285,7 +293,7 @@ class Flux2Transformer(Module):
                 is_fsdp=is_fsdp,
                 shard_prompt=shard_prompt,
                 row_capacity=row_capacity,
-                row_independent_matmul_config=True,
+                row_independent_matmul_config=row_independent_matmul_config,
             )
             for i in range(num_layers)
         )
@@ -302,6 +310,7 @@ class Flux2Transformer(Module):
                 is_fsdp=is_fsdp,
                 shard_prompt=shard_prompt,
                 row_capacity=row_capacity,
+                row_independent_matmul_config=row_independent_matmul_config,
             )
             for i in range(num_single_layers)
         )
@@ -328,7 +337,11 @@ class Flux2Transformer(Module):
         )
 
         self.proj_out = Linear(
-            inner_dim, out_channels, bias=False, mesh_device=device, row_independent_matmul_config=True
+            inner_dim,
+            out_channels,
+            bias=False,
+            mesh_device=device,
+            row_independent_matmul_config=row_independent_matmul_config,
         )
 
         self.device = device
