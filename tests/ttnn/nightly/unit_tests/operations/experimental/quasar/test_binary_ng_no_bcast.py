@@ -559,3 +559,56 @@ def test_row_major_with_an_output_tensor_is_refused(device, expect_error):
     out = ttnn.from_torch(torch.zeros(1, 300, 2), **rm)
     with expect_error(RuntimeError, "Optional output tensor with Row Major input"):
         ttnn.experimental.quasar.add(a, b, output_tensor=out)
+
+
+# MX and block-float tensors exist in TILE layout only. Two row-major operands give a row-major result (a scalar b
+# counts as row-major), so such an output dtype is refused, not returned as bfloat16. With one TILE operand the result
+# is TILE, so an MX dtype runs (Quasar has no block-float kernel path, so that control runs for MX only).
+_TILE_ONLY_DTYPES = {
+    "mxint8": ttnn.mxint8,
+    "mxfp8_e4m3": ttnn.mxfp8_e4m3,
+    "mxfp4": ttnn.mxfp4,
+    "bfloat8_b": ttnn.bfloat8_b,
+    "bfloat4_b": ttnn.bfloat4_b,
+}
+_MX_DTYPE_NAMES = ("mxint8", "mxfp8_e4m3", "mxfp4")
+
+
+@_QUASAR_ONLY
+@pytest.mark.parametrize("b_kind", ["tensor", "scalar"])
+@pytest.mark.parametrize("dtype_name", list(_TILE_ONLY_DTYPES))
+def test_row_major_with_a_tile_only_dtype_is_refused(device, expect_error, dtype_name, b_kind):
+    dtype = _TILE_ONLY_DTYPES[dtype_name]
+    place = dict(dtype=ttnn.bfloat16, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ta, tb = torch.randn(1, 64, 64), torch.randn(1, 64, 64)
+    a = ttnn.from_torch(ta, layout=ttnn.ROW_MAJOR_LAYOUT, **place)
+    b = ttnn.from_torch(tb, layout=ttnn.ROW_MAJOR_LAYOUT, **place) if b_kind == "tensor" else 2.0
+    # Control: the same add into bfloat16 runs and returns a row-major result.
+    control = ttnn.experimental.quasar.add(a, b, dtype=ttnn.bfloat16)
+    assert control.layout == ttnn.ROW_MAJOR_LAYOUT, f"the control add returned layout {control.layout}, not row-major"
+    if dtype_name in _MX_DTYPE_NAMES:
+        # Control: with one TILE operand (b, or a beside a scalar b) the result is TILE and keeps the MX dtype.
+        if b_kind == "tensor":
+            mixed = ttnn.experimental.quasar.add(a, ttnn.from_torch(tb, layout=ttnn.TILE_LAYOUT, **place), dtype=dtype)
+        else:
+            mixed = ttnn.experimental.quasar.add(ttnn.from_torch(ta, layout=ttnn.TILE_LAYOUT, **place), b, dtype=dtype)
+        assert (mixed.layout, mixed.dtype) == (
+            ttnn.TILE_LAYOUT,
+            dtype,
+        ), f"one TILE operand gave {mixed.layout} {mixed.dtype}, not TILE {dtype}"
+    with expect_error(RuntimeError, "a row-major output cannot have the dtype"):
+        ttnn.experimental.quasar.add(a, b, dtype=dtype)
+
+
+@_QUASAR_ONLY
+def test_row_major_tall_result_on_a_sub_core_grid_is_refused(device, expect_error):
+    # The untilize takes a sub-core grid only for a result one tile row high, as production's does. A tile-aligned
+    # row-major result 32 tile rows high on a grid is refused, as in production; without the grid it runs.
+    rm = dict(dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    a = ttnn.from_torch(torch.randn(32 * 32, 4 * 32), **rm)
+    b = ttnn.from_torch(torch.randn(32 * 32, 4 * 32), **rm)
+    control = ttnn.experimental.quasar.add(a, b)
+    assert control.layout == ttnn.ROW_MAJOR_LAYOUT, f"the control add returned layout {control.layout}, not row-major"
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 3))})
+    with expect_error(RuntimeError, "sub_core_grids untilize only supports tensors with a single tile-row height"):
+        ttnn.experimental.quasar.add(a, b, sub_core_grids=grid)

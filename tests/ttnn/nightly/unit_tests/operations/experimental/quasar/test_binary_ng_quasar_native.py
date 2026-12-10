@@ -808,6 +808,8 @@ def _config_params(configs, cases):
 # the program cache; the other entries' tensors are freed, so that many cases fit in L1 one after another. With
 # ARM_EXPECT_NEOS or ARM_EXPECT_DMS (and the device profiler on), every cluster must show that many Neos running the
 # compute, or DM cores running a reader or writer thread; ARM_EXPECT_CORES names how many clusters must report.
+# ARM_EXPECT_ANY_CORES names how many clusters may record a kernel zone at all, on a Neo or a DM core, for every
+# program of the entry. "layout": "row_major" makes a and b row-major, and the result must come back row-major.
 _SHARD_ARM_SRC = """
 import collections, csv, json, os, pathlib, sys
 import torch, ttnn
@@ -818,6 +820,7 @@ SHARDS = json.loads(os.environ["ARM_SHARDS"])
 EXPECT_NEOS = int(os.environ.get("ARM_EXPECT_NEOS", "0"))
 EXPECT_DMS = int(os.environ.get("ARM_EXPECT_DMS", "0"))
 EXPECT_CORES = int(os.environ.get("ARM_EXPECT_CORES", "0"))
+EXPECT_ANY_CORES = int(os.environ.get("ARM_EXPECT_ANY_CORES", "0"))
 STRATEGY = {"height": ttnn.ShardStrategy.HEIGHT, "block": ttnn.ShardStrategy.BLOCK,
             "width": ttnn.ShardStrategy.WIDTH}
 LAYOUT = {"height": ttnn.TensorMemoryLayout.HEIGHT_SHARDED, "block": ttnn.TensorMemoryLayout.BLOCK_SHARDED,
@@ -883,7 +886,7 @@ ACTS_FP32 = {None: ACTS[None],
              "relu": ({"activations": [RELU]}, lambda a, b, op: torch.relu(op(a, b)))}
 DTYPES = {"bfloat16": ttnn.bfloat16, "float32": ttnn.float32}
 profile_csv = root / "generated" / "profiler" / ".logs" / "profile_log_device.csv"
-if (EXPECT_NEOS or EXPECT_DMS) and profile_csv.exists():
+if (EXPECT_NEOS or EXPECT_DMS or EXPECT_ANY_CORES) and profile_csv.exists():
     profile_csv.unlink()
 
 
@@ -980,7 +983,8 @@ try:
         out_name = opts.get("out_dtype", a_name)
         fp32 = "float32" in (a_name, b_name)
         dtype = DTYPES[a_name]
-        cfg = dict(dtype=dtype, device=device, layout=ttnn.TILE_LAYOUT)
+        row_major = opts.get("layout") == "row_major"
+        cfg = dict(dtype=dtype, device=device, layout=ttnn.ROW_MAJOR_LAYOUT if row_major else ttnn.TILE_LAYOUT)
         # a and b take the output's shape unless a broadcast option gives them their own. A scalar b has no tensor; the
         # host packs it to the operands' format, rounding to nearest even.
         scalar = opts.get("scalar")
@@ -1023,6 +1027,8 @@ try:
             )
         if "resolved_out" in opts and out.memory_config() != memory_config(*opts["resolved_out"]):
             failures.append("{}: the output took {}".format(name, out.memory_config()))
+        if row_major and out.layout != ttnn.ROW_MAJOR_LAYOUT:
+            failures.append("{}: row-major operands gave a {} result".format(name, out.layout))
         spec = json.dumps(entry[1:])
         if spec in seen and device.num_program_cache_entries() != cached:
             failures.append("{}: repeats an earlier spec but missed the program cache".format(name))
@@ -1064,7 +1070,7 @@ try:
 finally:
     ttnn.close_device(device)
 
-if EXPECT_NEOS or EXPECT_DMS:
+if EXPECT_NEOS or EXPECT_DMS or EXPECT_ANY_CORES:
     # A Neo ran the compute on a core when one of its TRISCs recorded a kernel zone there, and a DM core
     # ran a reader or writer thread when it recorded one.
     lines = profile_csv.read_text().splitlines() if profile_csv.exists() else []
@@ -1084,6 +1090,9 @@ if EXPECT_NEOS or EXPECT_DMS:
             failures.append("expected {} {} on every core, the profiler shows {}".format(expected, what, counts))
         if expected and EXPECT_CORES and len(found) != EXPECT_CORES:
             failures.append("expected {} cores to run {}, the profiler shows {}".format(EXPECT_CORES, what, len(found)))
+    ran = set(neos) | set(dms)
+    if EXPECT_ANY_CORES and len(ran) != EXPECT_ANY_CORES:
+        failures.append("expected {} cores to run any kernel, the profiler shows {}".format(EXPECT_ANY_CORES, len(ran)))
 
 if failures or mismatches:
     print("FAIL")
@@ -1371,6 +1380,34 @@ def test_native_l1_interleaved_keeps_the_noc_path(case, cores):
         },
     )
     _check_arm(p, f"{case[0]} on the NoC path at the rule's 4,4,2")
+
+
+# l1_128_sub_grid's 128 tiles and grid with row-major operands: the op runs on the 16 clusters of the grid (as in
+# test_native_l1_interleaved_keeps_the_noc_path), and so must the tilize of a and of b and the untilize of the result.
+# The tensor is 32 tile rows high, so on the full grid the conversions, which split rows over clusters, take 32. It
+# is 8 rows short of a tile row, so the padded conversions run: they take a grid at any height. The untilize of a
+# tile-aligned result takes a grid only one tile row high (test_row_major_tall_result_on_a_sub_core_grid_is_refused).
+_ROW_MAJOR_SUB_GRID = (
+    "rm_l1_128_sub_grid",
+    "l1",
+    None,
+    None,
+    (32 * 32 - 8, 4 * 32),
+    {"grid": (0, 0, 3, 3), "layout": "row_major"},
+)
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+def test_native_row_major_runs_on_the_sub_core_grid():
+    """A row-major add with sub_core_grids must run every program on that grid: the tilize of a and of b, the op and
+    the untilize of the result. The child counts the clusters that record a kernel zone in the device profiler, on a
+    Neo or a DM core; a conversion on the full grid shows more than 16. The result must be row-major and right."""
+    p = _run_shard_arm(
+        [_ROW_MAJOR_SUB_GRID],
+        timeout=900,
+        knobs={**_PROFILED_BATCH_1, "TT_METAL_DEVICE_PROFILER": "1", "ARM_EXPECT_ANY_CORES": "16"},
+    )
+    _check_arm(p, "a row-major add on a 16-cluster sub-core grid")
 
 
 _L1_INTERLEAVED_PARTIAL_ROUTES = [

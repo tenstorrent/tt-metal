@@ -95,6 +95,26 @@ untracked evidence packet.
   give the float32 result rounded to nearest even (2 ids of `test_native_output_formats_match_the_model`, now 76).
   6 planted defects, each caught; each revert passed. Runs: refused 9 passed, VALUE broadcast 4 passed, output
   formats 76 passed, no_bcast 114 passed and 2 expected failures; black clean.
+- **Third commit: the fixes for the Copilot review of PR #69236.** Three fixes. (1) On the tail ring of the generic
+  SFPU kernel, each copy has its own Dest loan, as on the main path: on the pair, one copy unpacks to Dest and the
+  other is MATH's datacopy from SrcA. ttsim does not model two writers under one loan, so no test can fail on the old
+  code; this stays an open risk until the tail-ring cases run on the emulator or on silicon. (2) The front end refuses
+  an MX or block-float output dtype when both operands are row-major (a scalar b counts as row-major): "a row-major
+  output cannot have the dtype ...". Before, an MX dtype ran and the untilize returned bfloat16, and the gate refused
+  a block-float dtype ("is not supported"). (3) The front end forwards `sub_core_grids` to its tilize and untilize, as
+  production does (not for a sharded tensor). So a tall, tile-aligned row-major result on a grid is refused by the
+  untilize ("sub_core_grids untilize only supports tensors with a single tile-row height"), as in production; a shape
+  that is not tile-aligned takes the grid at any height. 12 new ids, all red before the fixes and green after them:
+  `test_row_major_with_a_tile_only_dtype_is_refused` (10 ids: mxint8, mxfp8_e4m3, mxfp4, bfloat8_b, bfloat4_b, with b
+  a tensor or a scalar; for MX, one TILE operand still gives a TILE result in that dtype),
+  `test_row_major_tall_result_on_a_sub_core_grid_is_refused` (1) and `test_native_row_major_runs_on_the_sub_core_grid`
+  (1: the device profiler shows kernel zones on exactly 16 clusters, the size of the grid, and the result is exact). 5
+  planted defects, each caught, each revert passed: no guard (10 of 10 fail), a guard that skips a scalar b (5 of 5),
+  a guard on either row-major operand (6 of 6), the input conversions off the grid (1 of 1, "the profiler shows 32"),
+  the result conversion off the grid (2 of 2). Runs: the module 508 passed, 1 skipped and 4 expected failures;
+  no_bcast 125 passed and 2 expected failures; bcast 134, scalar 27, resnet_add 10, descriptor_cache_hit 4,
+  activation_formats 112 passed and 10 skipped, MX 147 passed, 2 skipped and 1 expected failure, binary_composite 19;
+  VAD test_add 13 (7 deselected), test_multiply 7, test_linear 16; black, clang-format and clang-tidy clean.
 - **Not run**: a Wormhole or Blackhole device, the emulator, silicon, and any performance measurement. Two LLK gtests
   of the union fail on the base under this ttsim and are left out: one hangs, and one aborts after the test before
   it (it passes alone).
