@@ -12,8 +12,9 @@ its result by its label alone must give x @ w. Before matmul labelled this case 
 came out [Replicate, Shard(3)]: the default label dropped the weight's N Shard, and the composed result lost the rows'
 pieces of N.
 
-Mesh: 2x4, the T3K's (t3k_ccl_tests runs this directory on T3K only). The labels depend only on having two mesh axes of
-more than one device, the K axis (inner) and the axis that keeps the weight's N Shard, not on their sizes.
+Mesh: 2x4, the T3K's (run by t3k_ttnn_ccl_tests in the T3000 sanity tests, via run_t3000_ccl_tests). The labels
+depend only on having two mesh axes of more than one device, the K axis (inner) and the axis that keeps the weight's N
+Shard, not on their sizes.
 """
 
 import math
