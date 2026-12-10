@@ -1,0 +1,391 @@
+--- a/ttnn/ttnn/operations/matmul_reduce_scatter/matmul_reduce_scatter_program_descriptor.py	2026-12-10 07:40:39.460141066 +0000
++++ b/ttnn/ttnn/operations/matmul_reduce_scatter/matmul_reduce_scatter_program_descriptor.py	2026-12-10 07:40:39.489141507 +0000
+@@ -105,6 +105,11 @@
+ FWD, BWD = 0, 1
+ # CB ids (twins of mrs::cb)
+ CB_ACT, CB_WEIGHT, CB_SPILL, CB_FINISHED, CB_LAND_FWD, CB_LAND_BWD, CB_ZERO, CB_PORT_STAGE = 0, 1, 2, 3, 4, 5, 6, 8
++CB_HOLD = 7  # finish=hold: fp32 matmul of an item with arrival(s) before its add (twin of mrs::cb::HOLD)
++# Finish of an item with arrival(s) (overlap_first_send). "hook": wait + add inside the matmul helper's hook after
++# the FIRST output subblock (the rest of the item's matmul runs after the arrival). "hold": the whole matmul first,
++# packed fp32 to cb_hold, then wait + reload (lossless) + the same adds.
++FINISH = "hook"
+ NUM_CBS = 64  # circular buffers per core (NUM_CIRCULAR_BUFFERS): length of the per-CB unpack_to_dest_mode list
+ SEM_CONSUMED_FWD, SEM_CONSUMED_BWD, SEM_COUNT = 0, 1, 2
+ MBOX_STRIDE = 16  # bytes between a port's mailbox words (one word per served core); passed to the port reader as CT
+@@ -130,6 +135,27 @@
+     return sorted(names)
+
+
++# Line end chips (overlap_first_send). An end chip's outgoing link carries G - 1 blocks, the most of any link, and it
++# can only start once the chip's first item is finished: its first item's operand load + matmul is exposed. The end
++# chips have compute slack (their items wait on the link, not the reverse), so there: kb_end <= Kt / 4 (the first
++# matmul starts on K-block 0 while the rest of the first item's A / W still streams) and finish=hold (the own-block
++# add right after its arrival). The middle chips keep the plan (they are compute-saturated: a smaller kb or the hold
++# pack/reload slows them). "plan" = no end-chip change.
++END_POLICY = "first_send"
++
++
++def _end_policy(plan):
++    if _PLAN_OVERRIDES.get("end_policy", END_POLICY) != "first_send":
++        return {}
++    cap = min(plan.kb, max(1, plan.Kt // 4))
++    kb_end = max(d for d in range(1, cap + 1) if plan.Kt % d == 0)
++    return {"kb": kb_end, "finish": "hold"}
++
++
++def _finish():
++    return _PLAN_OVERRIDES.get("finish", FINISH)
++
++
+ def _zones():
+     """Per-stage device zones (kernels: MaybeDeviceZoneScope, permanent). TT_MRS_ZONES=1 compiles them in (define
+     MRS_ZONES); off by default, because the zones overflow the device profiler's buffer in the eval/ccl_perf harness
+@@ -320,6 +346,7 @@
+     a = plan.cap_pages("A") * plan.a_tile_bytes
+     w = plan.cap_pages("W") * plan.w_tile_bytes
+     spill = plan.spill_pages * FP32_TILE_BYTES if plan.nkb > 1 else 0
++    spill += plan.spill_pages * FP32_TILE_BYTES if _finish() == "hold" else 0  # cb_hold
+     fwd, bwd = _landing_pages_per_dir(plan.G, plan.C, schedule)
+     land = (max(fwd, bwd) if schedule == RING else fwd + bwd) * P
+     return a + w + spill + (D_FIN * P + land) * BF16_TILE_BYTES + BF16_TILE_BYTES
+@@ -814,49 +841,54 @@
+     w_ct = list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
+     o_ct = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+     a_dtype, w_dtype = a.dtype, w.dtype
+-    reader_ct = [
+-        plan.Kt,
+-        plan.kb,
+-        plan.nkb,
+-        plan.nom_m,
+-        plan.nom_n,
+-        plan.lines_m,
+-        plan.lines_n,
+-        plan.blk_rows,
+-        plan.blk_cols,
+-        plan.Nt,
+-        int(plan.scatter_rows),
+-        C,
+-        NI,
+-        plan.a_tile_bytes,
+-        plan.w_tile_bytes,
+-        plan.a_round_tiles,
+-        plan.w_round_rows,
+-        int(async_mcast),
+-        int(plan.cap_pages("A") < 2 * plan.nom_m * plan.kb),
+-        int(plan.cap_pages("W") < 2 * plan.kb * plan.nom_n),
+-        int(
+-            w.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+-            and w.memory_config().buffer_type == ttnn.BufferType.DRAM
+-        ),
+-        int(plan.a_mode != STREAM and plan.w_mode == STREAM),  # w_first: the resident family's credits go last
+-        *a_ct,
+-        *w_ct,
+-    ]
+-    compute_ct = [
+-        plan.kb,
+-        plan.nkb,
+-        plan.nom_m,
+-        plan.nom_n,
+-        plan.lines_m,
+-        plan.lines_n,
+-        C,
+-        NI,
+-        P,
+-        P,
+-        plan.sb_limit,
+-        plan.spill_pages,
+-    ]
++    def _mm_cts(plan, fin):
++        reader_ct = [
++            plan.Kt,
++            plan.kb,
++            plan.nkb,
++            plan.nom_m,
++            plan.nom_n,
++            plan.lines_m,
++            plan.lines_n,
++            plan.blk_rows,
++            plan.blk_cols,
++            plan.Nt,
++            int(plan.scatter_rows),
++            C,
++            NI,
++            plan.a_tile_bytes,
++            plan.w_tile_bytes,
++            plan.a_round_tiles,
++            plan.w_round_rows,
++            int(async_mcast),
++            int(plan.cap_pages("A") < 2 * plan.nom_m * plan.kb),
++            int(plan.cap_pages("W") < 2 * plan.kb * plan.nom_n),
++            int(
++                w.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
++                and w.memory_config().buffer_type == ttnn.BufferType.DRAM
++            ),
++            int(plan.a_mode != STREAM and plan.w_mode == STREAM),  # w_first: the resident family's credits go last
++            *a_ct,
++            *w_ct,
++        ]
++        compute_ct = [
++            plan.kb,
++            plan.nkb,
++            plan.nom_m,
++            plan.nom_n,
++            plan.lines_m,
++            plan.lines_n,
++            C,
++            NI,
++            P,
++            P,
++            plan.sb_limit,
++            plan.spill_pages,
++            int(fin == "hold"),
++            plan.spill_pages,  # cb_hold capacity: P rounded up to a multiple of every subblock size
++        ]
++        return reader_ct, compute_ct
++
+     writer_ct = [C, NI, P, P, D_FIN, plan.lines_m, plan.lines_n, plan.blk_cols, BF16_TILE_BYTES, plan.sb_limit, *o_ct]
+     port_reader_ct = [
+         C,
+@@ -877,8 +909,18 @@
+     sender_placement = getattr(ttnn.McastSenderPlacement, placement_name)
+
+     mesh_desc = ttnn.MeshProgramDescriptor()
++    import copy as _copy
++
+     for coord, (gi, p) in chip_pos.items():
+         program = ttnn.ProgramDescriptor()
++        # per-chip knobs (overlap_first_send): "end" / "mid" override dicts for the Line end / middle chips
++        is_end = schedule == LINE and p in (0, G - 1)
++        _ov = _PLAN_OVERRIDES.get("end" if is_end else "mid", _end_policy(plan) if is_end else {})
++        pc = _copy.copy(plan)
++        if "kb" in _ov:
++            pc.kb = int(_ov["kb"])
++        fin_c = _ov.get("finish", _finish())
++        reader_ct, compute_ct = _mm_cts(pc, fin_c)
+         key = "|".join(
+             str(v)
+             for v in (
+@@ -893,15 +935,15 @@
+                 plan.scatter_rows,
+                 C,
+                 plan.orientation,
+-                plan.kb,
++                pc.kb,
+                 plan.a_mode,
+                 plan.w_mode,
+                 placement_name,
+                 _port_rows(),
+                 _PLAN_OVERRIDES.get("line_order", LINE_ORDER),
+                 _PLAN_OVERRIDES.get("line_rotate", LINE_ROTATE),
+-                plan.a_round_tiles,
+-                plan.w_round_rows,
++                pc.a_round_tiles,
++                pc.w_round_rows,
+                 async_mcast,
+                 a_dtype,
+                 w_dtype,
+@@ -918,6 +960,7 @@
+                 mbox_addr,
+                 *ablate,
+                 _zones(),
++                fin_c,
+             )
+         )
+         program.custom_program_hash = int.from_bytes(hashlib.sha1(key.encode()).digest()[:8], "little") >> 1
+@@ -925,12 +968,12 @@
+         # ---- CBs ----
+         cbs = [
+             ttnn.CBDescriptor(
+-                total_size=plan.cap_pages("A") * plan.a_tile_bytes,
++                total_size=pc.cap_pages("A") * plan.a_tile_bytes,
+                 core_ranges=rect,
+                 format_descriptors=[ttnn.CBFormatDescriptor(CB_ACT, a_dtype, plan.a_tile_bytes)],
+             ),
+             ttnn.CBDescriptor(
+-                total_size=plan.cap_pages("W") * plan.w_tile_bytes,
++                total_size=pc.cap_pages("W") * plan.w_tile_bytes,
+                 core_ranges=rect,
+                 format_descriptors=[ttnn.CBFormatDescriptor(CB_WEIGHT, w_dtype, plan.w_tile_bytes)],
+             ),
+@@ -943,10 +986,18 @@
+                 format_descriptors=[ttnn.CBFormatDescriptor(CB_ZERO, ttnn.bfloat16, BF16_TILE_BYTES)],
+             ),
+         ]
+-        if plan.nkb > 1:
++        if fin_c == "hold":
++            cbs.append(
++                ttnn.CBDescriptor(
++                    total_size=pc.spill_pages * FP32_TILE_BYTES,
++                    core_ranges=rect,
++                    format_descriptors=[ttnn.CBFormatDescriptor(CB_HOLD, ttnn.float32, FP32_TILE_BYTES)],
++                )
++            )
++        if pc.nkb > 1:
+             cbs.append(
+                 ttnn.CBDescriptor(
+-                    total_size=plan.spill_pages * FP32_TILE_BYTES,
++                    total_size=pc.spill_pages * FP32_TILE_BYTES,
+                     core_ranges=rect,
+                     format_descriptors=[ttnn.CBFormatDescriptor(CB_SPILL, ttnn.float32, FP32_TILE_BYTES)],
+                 )
+@@ -998,12 +1049,16 @@
+             math_approx_mode=bool(math_approx_mode),  # no SFPU op in the kernel: accepted, has no effect
+             dst_full_sync_en=plan.full_sync,  # plan.sb_limit is sized for this mode
+         )
+-        if plan.nkb > 1:
++        if pc.nkb > 1 or fin_c == "hold":
+             # The fp32 K-block spill is reloaded with copy_tile. Through SrcA it is truncated to TF32 on every
+             # reload (a systematic shrink of ~2e-4 per K-block: 0.95x on K = 8448 at kb = 1); unpacked straight to
+             # DEST it is lossless. The spill CB is only ever read by that reload, never through SrcA/SrcB.
++            # cb_hold (finish=hold) is the same: reloaded straight to DEST only, so the add sees the exact fp32 sum.
+             modes = [ttnn.UnpackToDestMode.Default] * NUM_CBS
+-            modes[CB_SPILL] = ttnn.UnpackToDestMode.UnpackToDestFp32
++            if pc.nkb > 1:
++                modes[CB_SPILL] = ttnn.UnpackToDestMode.UnpackToDestFp32
++            if fin_c == "hold":
++                modes[CB_HOLD] = ttnn.UnpackToDestMode.UnpackToDestFp32
+             compute_cfg.unpack_to_dest_mode = modes
+         compute = ttnn.KernelDescriptor(
+             kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_compute.cpp"),
+--- a/ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp	2026-12-10 07:40:39.464141127 +0000
++++ b/ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp	2026-12-10 07:40:39.467141173 +0000
+@@ -38,6 +38,7 @@
+ constexpr uint32_t LANDING_FWD = 4;    // arrivals travelling fwd (from p-1), scratch backed
+ constexpr uint32_t LANDING_BWD = 5;    // arrivals travelling bwd (from p+1), scratch backed
+ constexpr uint32_t ZERO = 6;           // one bf16 zero tile (writer fills it once)
++constexpr uint32_t HOLD = 7;           // fp32 finished matmul of an item with arrival(s), before its add (finish=hold)
+ constexpr uint32_t PORT_STAGE = 8;     // port cores: one fabric packet per page
+ }  // namespace cb
+
+--- a/ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_compute.cpp	2026-12-10 07:40:39.464141127 +0000
++++ b/ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_compute.cpp	2026-12-10 07:40:39.467141173 +0000
+@@ -35,6 +35,70 @@
+ constexpr uint32_t cb_land_fwd = mrs::cb::LANDING_FWD;
+ constexpr uint32_t cb_land_bwd = mrs::cb::LANDING_BWD;
+ constexpr uint32_t cb_zero = mrs::cb::ZERO;
++constexpr uint32_t cb_hold = mrs::cb::HOLD;
++
++// finish=hold (overlap_first_send experiment): an item with arrival(s) runs its WHOLE matmul first (every output
++// subblock packed fp32 into cb_hold, no arrival wait inside the helper's hook), then waits its arrival(s), reloads
++// the fp32 partial straight into DEST (UnpackToDestFp32: lossless) and runs the same DEST += arrival + 0 adds (fwd
++// then bwd, fp32 DEST), packing bf16 into cb_finished in the same SubblockMajor tile order. In the hook path the
++// arrival wait sits after the FIRST subblock's matmul, so the remaining subblocks' matmul (~half the item) runs after
++// the arrival lands; here none does.
++// Raw-LLK note: copy_init / copy_tile / add_tiles / pack_tile on a caller-owned DEST window; no kernel_lib helper
++// reloads an fp32 CB and accumulates a second CB into it (same gap as the hook, op_design "Helpers considered").
++template <uint32_t DEST_TILES>
++ALWI void finish_from_hold(bool fwd, bool bwd, uint32_t tiles, uint32_t p_land) {
++    cb_wait_front(cb_hold, tiles);
++    {
++        MaybeDeviceZoneScope("c_arr_wait");  // unpack thread: blocked on a remote chip's arrival
++        if (fwd) {
++            cb_wait_front(cb_land_fwd, p_land);
++        }
++        if (bwd) {
++            cb_wait_front(cb_land_bwd, p_land);
++        }
++    }
++    cb_reserve_back(cb_finished, tiles);
++    PACK((pack_reconfig_data_format(cb_finished)));
++    uint32_t srca = cb_weight, srcb = cb_act;  // the matmul left srcA = W, srcB = A
++    for (uint32_t t0 = 0; t0 < tiles; t0 += DEST_TILES) {
++        const uint32_t n = tiles - t0 < DEST_TILES ? tiles - t0 : DEST_TILES;
++        tile_regs_acquire();
++        reconfig_data_format_srca(srca, cb_hold);
++        copy_init(cb_hold);
++        for (uint32_t i = 0; i < n; ++i) {
++            copy_tile(cb_hold, t0 + i, i);
++        }
++        srca = cb_hold;
++        if (fwd) {
++            reconfig_data_format(srca, cb_land_fwd, srcb, cb_zero);
++            add_init(cb_land_fwd, cb_zero, true /* acc_to_dest: DEST += arrival + 0 */);
++            for (uint32_t i = 0; i < n; ++i) {
++                add_tiles(cb_land_fwd, cb_zero, t0 + i, 0, i);
++            }
++            srca = cb_land_fwd;
++            srcb = cb_zero;
++        }
++        if (bwd) {
++            reconfig_data_format(srca, cb_land_bwd, srcb, cb_zero);
++            add_init(cb_land_bwd, cb_zero, true);
++            for (uint32_t i = 0; i < n; ++i) {
++                add_tiles(cb_land_bwd, cb_zero, t0 + i, 0, i);
++            }
++            srca = cb_land_bwd;
++            srcb = cb_zero;
++        }
++        tile_regs_commit();
++        tile_regs_wait();
++        for (uint32_t i = 0; i < n; ++i) {
++            pack_tile<true>(i, cb_finished, t0 + i);
++        }
++        tile_regs_release();
++    }
++    cb_push_back(cb_finished, tiles);
++    cb_pop_front(cb_hold, tiles);
++    // restore the matmul's source formats (the next helper call runs its short init)
++    reconfig_data_format(srca, cb_weight, srcb, cb_act);
++}
+
+ // finish_piece: DEST += arrival(s), subblock by subblock (tile offset advances in SubblockMajor order, the order the
+ // upstream core packed the same piece in).
+@@ -105,6 +169,8 @@
+     constexpr uint32_t P_land = get_compile_time_arg_val(9);
+     constexpr uint32_t sb_limit = get_compile_time_arg_val(10);  // the writer maps SubblockMajor with the same limit
+     constexpr uint32_t spill_pages = get_compile_time_arg_val(11);  // cb_partial_spill capacity (host spill_pages)
++    constexpr bool finish_hold = get_compile_time_arg_val(12) != 0;  // finish=hold (see finish_from_hold)
++    constexpr uint32_t hold_pages = get_compile_time_arg_val(13);   // cb_hold capacity (multiple of every subblock)
+     static_assert(sb_limit >= 1 && sb_limit <= ckl::DEST_AUTO_LIMIT, "subblock limit exceeds DEST");
+     constexpr uint32_t a_push = nom_m * kb;
+     constexpr uint32_t w_push = kb * nom_n;
+@@ -120,6 +186,8 @@
+     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_act, cb_weight, cb_finished);
+     CircularBuffer act_buf(cb_act), weight_buf(cb_weight), fin_buf(cb_finished), interm_buf(cb_interm);
+     cb_wait_front(cb_zero, 1);  // the writer's zero tile; never popped
++    CircularBuffer hold_buf(cb_hold), held_interm(nkb > 1 ? cb_spill : cb_hold);
++    uint32_t hold_wr = 0;  // cb_hold write offset (pages, mod hold_pages); empty between items
+     uint32_t spill_wr = 0;  // cb_partial_spill write offset (pages, mod spill_pages); the FIFO is empty between pieces
+
+     for (uint32_t i = 0; i < NI; ++i) {
+@@ -150,6 +218,40 @@
+             }
+             const mrs::Subblock sb = mrs::choose_subblock(core_m, core_n, sb_limit);
+             const auto shape = ckl::MatmulBlockShape::of(core_m / sb.h, core_n / sb.w, sb.h, sb.w, kb, nkb);
++            if (finish_hold && (fwd || bwd)) {
++                // realign the (empty) hold FIFO to its base: no subblock push straddles its end, and the finish
++                // reads tiles [0, tiles) from the read pointer without a wrap
++                const uint32_t hpad = (hold_pages - hold_wr) % hold_pages;
++                if (hpad > 0) {
++                    cb_reserve_back(cb_hold, hpad);
++                    cb_push_back(cb_hold, hpad);
++                    cb_wait_front(cb_hold, hpad);
++                    cb_pop_front(cb_hold, hpad);
++                }
++                hold_wr = tiles % hold_pages;
++                ckl::matmul_block<
++                    false,
++                    false,
++                    ckl::LastBlockTarget::Out,
++                    ckl::OutputCBLayout::SubblockMajor,
++                    ckl::matmul_config::InitMode::Short,
++                    ckl::InputPolicy::WaitAndPopPerKBlock,
++                    ckl::InputPolicy::WaitAndPopPerKBlock,
++                    FinishInDest,
++                    ckl::NoPreKBlock,
++                    PopActPad>(
++                    act_buf,
++                    weight_buf,
++                    hold_buf,
++                    held_interm,
++                    shape,
++                    FinishInDest{false, false, P_land, sb.h, sb.w, kb, 0},
++                    ckl::NoPreKBlock{},
++                    nom_n,
++                    0,
++                    PopActPad{(nom_m - core_m) * kb});
++                finish_from_hold<sb_limit>(fwd, bwd, tiles, P_land);
++            } else
+             ckl::matmul_block<
+                 false,
+                 false,

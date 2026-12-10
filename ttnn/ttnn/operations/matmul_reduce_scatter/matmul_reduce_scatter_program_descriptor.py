@@ -112,6 +112,11 @@ FINAL = 1 << 30
 FWD, BWD = 0, 1
 # CB ids (twins of mrs::cb)
 CB_ACT, CB_WEIGHT, CB_SPILL, CB_FINISHED, CB_LAND_FWD, CB_LAND_BWD, CB_ZERO, CB_PORT_STAGE = 0, 1, 2, 3, 4, 5, 6, 8
+CB_HOLD = 7  # finish=hold: fp32 matmul of an item with arrival(s) before its add (twin of mrs::cb::HOLD)
+# Finish of an item with arrival(s) (overlap_first_send). "hook": wait + add inside the matmul helper's hook after
+# the FIRST output subblock (the rest of the item's matmul runs after the arrival). "hold": the whole matmul first,
+# packed fp32 to cb_hold, then wait + reload (lossless) + the same adds.
+FINISH = "hook"
 NUM_CBS = 64  # circular buffers per core (NUM_CIRCULAR_BUFFERS): length of the per-CB unpack_to_dest_mode list
 SEM_CONSUMED_FWD, SEM_CONSUMED_BWD, SEM_COUNT = 0, 1, 2
 MBOX_STRIDE = 16  # bytes between a port's mailbox words (one word per served core); passed to the port reader as CT
@@ -135,6 +140,27 @@ def _ablations():
     if bad:
         raise ValueError(f"TT_MRS_ABLATE: unknown stage(s) {sorted(bad)}")
     return sorted(names)
+
+
+# Line end chips (overlap_first_send). An end chip's outgoing link carries G - 1 blocks, the most of any link, and it
+# can only start once the chip's first item is finished: its first item's operand load + matmul is exposed. The end
+# chips have compute slack (their items wait on the link, not the reverse), so there: kb_end <= Kt / 4 (the first
+# matmul starts on K-block 0 while the rest of the first item's A / W still streams) and finish=hold (the own-block
+# add right after its arrival). The middle chips keep the plan (they are compute-saturated: a smaller kb or the hold
+# pack/reload slows them). "plan" = no end-chip change.
+END_POLICY = "first_send"
+
+
+def _end_policy(plan):
+    if _PLAN_OVERRIDES.get("end_policy", END_POLICY) != "first_send":
+        return {}
+    cap = min(plan.kb, max(1, plan.Kt // 4))
+    kb_end = max(d for d in range(1, cap + 1) if plan.Kt % d == 0)
+    return {"kb": kb_end, "finish": "hold"}
+
+
+def _finish():
+    return _PLAN_OVERRIDES.get("finish", FINISH)
 
 
 def _zones():
@@ -322,11 +348,12 @@ def _l1_budget(mesh):
     return top - base - L1_HEADROOM
 
 
-def _footprint(plan, schedule):
+def _footprint(plan, schedule, fin=None):
     P = plan.P
     a = plan.cap_pages("A") * plan.a_tile_bytes
     w = plan.cap_pages("W") * plan.w_tile_bytes
     spill = plan.spill_pages * FP32_TILE_BYTES if plan.nkb > 1 else 0
+    spill += plan.spill_pages * FP32_TILE_BYTES if (fin or _finish()) == "hold" else 0  # cb_hold
     fwd, bwd = _landing_pages_per_dir(plan.G, plan.C, schedule)
     land = (max(fwd, bwd) if schedule == RING else fwd + bwd) * P
     return a + w + spill + (D_FIN * P + land) * BF16_TILE_BYTES + BF16_TILE_BYTES
@@ -909,49 +936,55 @@ def create_mesh_program_descriptor(
     w_ct = list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
     o_ct = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     a_dtype, w_dtype = a.dtype, w.dtype
-    reader_ct = [
-        plan.Kt,
-        plan.kb,
-        plan.nkb,
-        plan.nom_m,
-        plan.nom_n,
-        plan.lines_m,
-        plan.lines_n,
-        plan.blk_rows,
-        plan.blk_cols,
-        plan.Nt,
-        int(plan.scatter_rows),
-        C,
-        NI,
-        plan.a_tile_bytes,
-        plan.w_tile_bytes,
-        plan.a_round_tiles,
-        plan.w_round_rows,
-        int(async_mcast),
-        int(plan.cap_pages("A") < 2 * plan.nom_m * plan.kb),
-        int(plan.cap_pages("W") < 2 * plan.kb * plan.nom_n),
-        int(
-            w.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
-            and w.memory_config().buffer_type == ttnn.BufferType.DRAM
-        ),
-        int(plan.a_mode != STREAM and plan.w_mode == STREAM),  # w_first: the resident family's credits go last
-        *a_ct,
-        *w_ct,
-    ]
-    compute_ct = [
-        plan.kb,
-        plan.nkb,
-        plan.nom_m,
-        plan.nom_n,
-        plan.lines_m,
-        plan.lines_n,
-        C,
-        NI,
-        P,
-        P,
-        plan.sb_limit,
-        plan.spill_pages,
-    ]
+
+    def _mm_cts(plan, fin):
+        reader_ct = [
+            plan.Kt,
+            plan.kb,
+            plan.nkb,
+            plan.nom_m,
+            plan.nom_n,
+            plan.lines_m,
+            plan.lines_n,
+            plan.blk_rows,
+            plan.blk_cols,
+            plan.Nt,
+            int(plan.scatter_rows),
+            C,
+            NI,
+            plan.a_tile_bytes,
+            plan.w_tile_bytes,
+            plan.a_round_tiles,
+            plan.w_round_rows,
+            int(async_mcast),
+            int(plan.cap_pages("A") < 2 * plan.nom_m * plan.kb),
+            int(plan.cap_pages("W") < 2 * plan.kb * plan.nom_n),
+            int(
+                w.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+                and w.memory_config().buffer_type == ttnn.BufferType.DRAM
+            ),
+            int(plan.a_mode != STREAM and plan.w_mode == STREAM),  # w_first: the resident family's credits go last
+            *a_ct,
+            *w_ct,
+        ]
+        compute_ct = [
+            plan.kb,
+            plan.nkb,
+            plan.nom_m,
+            plan.nom_n,
+            plan.lines_m,
+            plan.lines_n,
+            C,
+            NI,
+            P,
+            P,
+            plan.sb_limit,
+            plan.spill_pages,
+            int(fin == "hold"),
+            plan.spill_pages,  # cb_hold capacity: P rounded up to a multiple of every subblock size
+        ]
+        return reader_ct, compute_ct
+
     writer_ct = [C, NI, P, P, D_FIN, plan.lines_m, plan.lines_n, plan.blk_cols, BF16_TILE_BYTES, plan.sb_limit, *o_ct]
     port_reader_ct = [
         C,
@@ -972,8 +1005,22 @@ def create_mesh_program_descriptor(
     sender_placement = getattr(ttnn.McastSenderPlacement, placement_name)
 
     mesh_desc = ttnn.MeshProgramDescriptor()
+    import copy as _copy
+
     for coord, (gi, p) in chip_pos.items():
         program = ttnn.ProgramDescriptor()
+        # per-chip knobs (overlap_first_send): "end" / "mid" override dicts for the Line end / middle chips
+        is_end = schedule == LINE and p in (0, G - 1)
+        _ov = _PLAN_OVERRIDES.get("end" if is_end else "mid", _end_policy(plan) if is_end else {})
+        pc = _copy.copy(plan)
+        if "kb" in _ov:
+            pc.kb = int(_ov["kb"])
+        fin_c = _ov.get("finish", _finish())
+        if _ov and _footprint(pc, schedule, fin_c) > plan.budget:
+            # carve-out (cannot fit): this chip's smaller K-block adds a spill and cb_hold; past the L1 budget it
+            # keeps the plan's K-block and finish
+            pc, fin_c = plan, _finish()
+        reader_ct, compute_ct = _mm_cts(pc, fin_c)
         key = "|".join(
             str(v)
             for v in (
@@ -988,15 +1035,15 @@ def create_mesh_program_descriptor(
                 plan.scatter_rows,
                 C,
                 plan.orientation,
-                plan.kb,
+                pc.kb,
                 plan.a_mode,
                 plan.w_mode,
                 placement_name,
                 _port_rows(),
                 _PLAN_OVERRIDES.get("line_order", LINE_ORDER),
                 _PLAN_OVERRIDES.get("line_rotate", LINE_ROTATE),
-                plan.a_round_tiles,
-                plan.w_round_rows,
+                pc.a_round_tiles,
+                pc.w_round_rows,
                 async_mcast,
                 a_dtype,
                 w_dtype,
@@ -1013,6 +1060,7 @@ def create_mesh_program_descriptor(
                 mbox_addr,
                 *ablate,
                 _zones(),
+                fin_c,
                 sorted((d, l) for (c, d, l) in swapped if c == coord),
             )
         )
@@ -1021,12 +1069,12 @@ def create_mesh_program_descriptor(
         # ---- CBs ----
         cbs = [
             ttnn.CBDescriptor(
-                total_size=plan.cap_pages("A") * plan.a_tile_bytes,
+                total_size=pc.cap_pages("A") * plan.a_tile_bytes,
                 core_ranges=rect,
                 format_descriptors=[ttnn.CBFormatDescriptor(CB_ACT, a_dtype, plan.a_tile_bytes)],
             ),
             ttnn.CBDescriptor(
-                total_size=plan.cap_pages("W") * plan.w_tile_bytes,
+                total_size=pc.cap_pages("W") * plan.w_tile_bytes,
                 core_ranges=rect,
                 format_descriptors=[ttnn.CBFormatDescriptor(CB_WEIGHT, w_dtype, plan.w_tile_bytes)],
             ),
@@ -1039,10 +1087,18 @@ def create_mesh_program_descriptor(
                 format_descriptors=[ttnn.CBFormatDescriptor(CB_ZERO, ttnn.bfloat16, BF16_TILE_BYTES)],
             ),
         ]
-        if plan.nkb > 1:
+        if fin_c == "hold":
             cbs.append(
                 ttnn.CBDescriptor(
-                    total_size=plan.spill_pages * FP32_TILE_BYTES,
+                    total_size=pc.spill_pages * FP32_TILE_BYTES,
+                    core_ranges=rect,
+                    format_descriptors=[ttnn.CBFormatDescriptor(CB_HOLD, ttnn.float32, FP32_TILE_BYTES)],
+                )
+            )
+        if pc.nkb > 1:
+            cbs.append(
+                ttnn.CBDescriptor(
+                    total_size=pc.spill_pages * FP32_TILE_BYTES,
                     core_ranges=rect,
                     format_descriptors=[ttnn.CBFormatDescriptor(CB_SPILL, ttnn.float32, FP32_TILE_BYTES)],
                 )
@@ -1094,12 +1150,16 @@ def create_mesh_program_descriptor(
             math_approx_mode=bool(math_approx_mode),  # no SFPU op in the kernel: accepted, has no effect
             dst_full_sync_en=plan.full_sync,  # plan.sb_limit is sized for this mode
         )
-        if plan.nkb > 1:
+        if pc.nkb > 1 or fin_c == "hold":
             # The fp32 K-block spill is reloaded with copy_tile. Through SrcA it is truncated to TF32 on every
             # reload (a systematic shrink of ~2e-4 per K-block: 0.95x on K = 8448 at kb = 1); unpacked straight to
             # DEST it is lossless. The spill CB is only ever read by that reload, never through SrcA/SrcB.
+            # cb_hold (finish=hold) is the same: reloaded straight to DEST only, so the add sees the exact fp32 sum.
             modes = [ttnn.UnpackToDestMode.Default] * NUM_CBS
-            modes[CB_SPILL] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            if pc.nkb > 1:
+                modes[CB_SPILL] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            if fin_c == "hold":
+                modes[CB_HOLD] = ttnn.UnpackToDestMode.UnpackToDestFp32
             compute_cfg.unpack_to_dest_mode = modes
         compute = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_compute.cpp"),

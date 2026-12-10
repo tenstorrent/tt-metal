@@ -1,0 +1,62 @@
+{
+ "op": "matmul_reduce_scatter",
+ "case": "Perf 1: current W read schedule (10 diagonal senders) alone",
+ "groups": [
+  {
+   "name": "current_diag10",
+   "family": "dram_read",
+   "placement": "interleaved",
+   "bytes": 1088,
+   "noc": 0,
+   "batch": 96,
+   "cores": [
+    [
+     0,
+     0
+    ],
+    [
+     1,
+     1
+    ],
+    [
+     2,
+     2
+    ],
+    [
+     3,
+     3
+    ],
+    [
+     4,
+     4
+    ],
+    [
+     5,
+     5
+    ],
+    [
+     6,
+     6
+    ],
+    [
+     7,
+     7
+    ],
+    [
+     8,
+     8
+    ],
+    [
+     9,
+     9
+    ]
+   ],
+   "page_map": {
+    "core_step": 3,
+    "run": 3,
+    "stride": 224
+   },
+   "pages_per_core": 1440
+  }
+ ]
+}

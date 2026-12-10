@@ -38,6 +38,7 @@ constexpr uint32_t FINISHED = 3;       // finished bf16 piece slots (scratch bac
 constexpr uint32_t LANDING_FWD = 4;    // arrivals travelling fwd (from p-1), scratch backed
 constexpr uint32_t LANDING_BWD = 5;    // arrivals travelling bwd (from p+1), scratch backed
 constexpr uint32_t ZERO = 6;           // one bf16 zero tile (writer fills it once)
+constexpr uint32_t HOLD = 7;           // fp32 finished matmul of an item with arrival(s), before its add (finish=hold)
 constexpr uint32_t PORT_STAGE = 8;     // port cores: one fabric packet per page
 }  // namespace cb
 

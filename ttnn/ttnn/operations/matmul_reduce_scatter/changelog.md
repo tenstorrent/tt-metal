@@ -291,3 +291,113 @@
   further it needs fewer tiles on the busiest core (46 vs 44.8 mean, or 42.3 with all 106 cells), i.e. sub-line
   (non-rectangular) work splits, or a smaller fixed floor (per-window credit handshakes). Neither moves the full op
   while the link binds, so the next round should work the transport (14 KiB packets, FABRIC_1D on Line).
+
+## Perf 1 — fan-out perf tournament (round 1 of 2)
+- Date: 2026-12-10. No SUPPORTED change.
+- **Focus case and what was measured.** The flagged case is 640×2048×7168: A bf16, W bf8b, HiFi2, sd −1, L = 2,
+  cluster_axis 1, Ring on a 1×4 FABRIC_2D_TORUS_XY mesh. That Ring cannot close on this box (LoudBox 2×4, no wrap
+  links; `resolve_pinned_mesh` prunes it, so the harness's focus mode falls back to another case). The headline is
+  therefore the same shape, dtypes, fidelity and links on the only G = 4 group the box has: the golden cell `test_op[…-topology=Linear…]`
+  (nodeids in `perf/p1/focus_nodeids.json`), as in Refinements 1–4. The Ring path was guarded by
+  `test_ring_mock.py` (correctness) and measured on the 1×8 ring mock by the transport subagent.
+  SOL (`sol_ns_blackhole_quietbox2`) 61.8 µs, bound matmul. Its terms: dram 40.1, matmul 61.8, eth (Ring) 34.4, noc 7.4 µs.
+- **Instrumentation (permanent).** `MaybeDeviceZoneScope` zones on every stage:
+  - compute: `c_item`, `c_arr_wait` (unpack-side arrival wait, split out of the item), `c_drain_empty`
+  - reader: `rd_a_reserve` / `rd_w_reserve` (back-pressure) separate from `rd_a_load` / `rd_w_load`
+  - writer: `wr_zero_tile`, `wr_loop`, `wr_store`
+  - ports: `pr_unit`, `ps_fence`, `ps_unit`, `ps_close`
+
+  `perf_instrumentation.hpp` is not in this tree, so the alias lives in `matmul_reduce_scatter_common.hpp`. The zones
+  compile in only with host env `TT_MRS_ZONES=1` (define `MRS_ZONES`, part of the program hash). With the profiler
+  on, ~30 zones per RISC per call overflowed the profiler buffer over the harness's 2500 calls (579 of 600 programs
+  recorded, so the harness asserted). One profiled call: `TT_MRS_ZONES=1 scripts/run_safe_pytest.sh --profile
+  --no-py-zones <nodeid>`, then `python3 perf/p1/tools/zones.py`. Marker budget: ≤ 32 zone executions per RISC on
+  the focus shape, so the zones cover the whole kernel span. A STREAM shape with many K-blocks can still exhaust the
+  budget, silently.
+- **Measured breakdown** (eval/ccl_perf, 5 experiments, fastest / slowest chip, µs; ablations `TT_MRS_ABLATE` +
+  `CCL_PERF_QUICK=1`; raw JSON in `perf/p1/`):
+
+  | Run | Fastest | Part alone − floor | Part SOL | Headroom |
+  |---|---|---|---|---|
+  | full | 156.94 / 161.83 | | 61.8 (op) | 95.1 |
+  | no_xfer (local work) | 107.67 | 98.9 | | |
+  | no_xfer,no_read (matmul) | 79.04 | 70.2 | 61.8 matmul | 8.4 |
+  | no_xfer,no_math (operand reads + multicast) | 91.33 | 82.5 | 40.1 dram | **42.4** |
+  | no_xfer,no_math,no_mcast (DRAM reads) | 71.27 | 62.5 | 40.1 dram | 22.4 |
+  | no_xfer,no_math,no_dram (multicast) | 35.36 | 26.5 | — | — |
+  | no_xfer,no_math,no_read (floor) | 8.82 | — | — | — |
+  | no_math,no_read (transport) | 120.54 | 111.7 | ~68.8 (Linear: 3 blocks over 2 links at ~50 GB/s); Ring eth 34.4 | **~43** (Linear) |
+  | no_read (matmul + transport) | 130.20 | | | |
+  | no_math (reads + transport) | 125.74 | | | |
+
+  - Overlap loss: full − transport = 36.4 µs; local − operand path = 16.4 µs.
+  - Ranked bottlenecks: (1) the operand path, where read and multicast serialize (62.5 + 26.5 ≈ 82.5 + 6); (2) Linear
+    transport at ~28 GB/s per link; (3) the overlap (time to first send on the end chips, ~40 µs); (4) the matmul.
+  - On the real Ring target each link carries half the bytes, so the local work (107.7) is the binding stage there.
+  - Per-chip zones (one call): the end chips' port senders are busy from 2 to ~159 µs (link-bound), and the
+    middle chips' unpack waits 54–67 µs per core on arrivals (`c_arr_wait`).
+- **Data-movement sweep** (`estimate.py sweep`, id 994fad21, phase "Perf 1"). The W read spread over more line
+  members: split100 batch=24 and split50 batch=48 both 38.8 µs, against the current 10 diagonal senders at 43.7 µs
+  (estimate 0db957a5). That is ~12%, at the tie band; all bound by a NoC0 link at the DRAM column. Floated as
+  build-and-measure.
+- **Portfolio and verdicts** (subagent dirs in `perf_experiments/`, each measured in its own copy of the op with the
+  harness):
+
+  | Idea | Kind | Verdict | Before → after (fastest, µs) | Domain / notes |
+  |---|---|---|---|---|
+  | `operand_mcast_noc`: operand multicast on NoC1, off the NoC0 DRAM reads | local, DM | **NULL** | best variant (k1w0: multicast NoC1, reads NoC0, writer NoC0): full 156.90 → 155.98, no_xfer 107.63 → 107.90, no_xfer,no_math 91.22 → 94.85 | Dynamic-NoC mode alone costs +5 µs. A linked NoC1 multicast with the writer on NoC1 hangs. An unlinked multicast doubles the multicast cost. |
+  | `split_line_senders`: every line member reads and multicasts a k-row slice | local, DM (sweep split100) | **REGRESSION** | reads 71.27 → 64.06 (−11.5%, as estimated); multicast 35.36 → 64.75; no_xfer,no_math 91.34 → 103.57; full 156.96 → 160.09 | Per-round receiver handshakes cost ~0.45 µs each. Read and multicast stay additive even on different cores (shared NoC0 links). Splitting the A slab load across members: 157.75 (flat/worse). |
+  | `transport_link_rate`: port NoC per link | TRANSPORT | **WIN** | transport 120.51 → 114.46; full 156.98 → 153.54 / 161.79 → 157.65; Ring mock 1×8 L2 154.6 → 128.8 (−16.7%) | 14 KiB packets spanning two cores (scatter write): 119.98 transport, NULL. A port under its Ethernet core: not possible with the matmul rectangle intact (12×10 grid fully used). |
+  | `overlap_first_send`: Line end chips kb ≤ Kt/4 + finish=hold | OVERLAP | **WIN** | 156.98 → 150.29 / 161.67 → 160.47; end chip first item packed 40.4–41.5 → 32.1–35.1 µs | Measured carve-out: on middle chips kb=16 or hold is slower (158.70, 159.56). Ring: no-op. finish_lag not built. |
+
+- **Graduated (both, non-conflicting: one is host port placement, the other the end chips' K-block / finish).**
+  1. **Port NoC swap** (`PORT_NOC = "far"`, `_swapped_ports`):
+     - Rule: a port whose link's Ethernet core is fewer hops east (NoC0, +X, wrapping) than west runs its sender on
+       NoC0 and its reader on NoC1, so its fabric writes leave the shared Ethernet-row segments. Every other port is
+       unchanged.
+     - The subagent's graduation diff found the Ethernet cores with a one-time device probe program, i.e. a
+       synchronize + readback inside the op, which is a trace hazard. **Replaced with a host-only derivation:** a
+       connection's first runtime arg is its Ethernet channel c, and its router sits at translated (20 + c, 25).
+       Verified against the probe on every connection of this box: the swap set is identical, 153.54 vs 153.52 µs.
+       The plain SoC-list channel order gave a different swap set and 156.3 µs, so it was not used.
+     - Carve-out (cannot be expressed): not Blackhole, or no NoC translation (the channel rule is unverified
+       there). Every port then keeps sender NoC1.
+     - Measured exception, not carved out: Linear focus at L = 1 is 247.15 → 250.31 (+1.3%) / 260.28 → 265.41
+       (+2.0%). That is inside the 2–3% noise band, so the unified rule applies.
+  2. **End-chip policy** (`END_POLICY = "first_send"`, `_end_policy`):
+     - On Line end chips: kb_end = the largest divisor of Kt that is ≤ min(kb, Kt/4), with finish = hold.
+     - Hold runs the item's whole matmul and packs fp32 to the new `cb_hold` (CB 7, `UnpackToDestFp32`). It then
+       waits for the arrival, reloads into DEST and runs the same fp32 adds in the same order. Bit-identical
+       repeats hold (test_regression).
+     - Each chip gets its own kb, compile args, CBs and hash key.
+     - Carve-outs: middle chips and Ring keep the plan (measured slower on middle chips). An end chip whose own
+       footprint (smaller kb + spill + `cb_hold`) exceeds the L1 budget keeps the plan. That check was added at
+       graduation: the subagent's footprint did not count the end chips' `cb_hold`.
+- **Whole op after graduation** (5 experiments, fastest / slowest, µs; `eval.ccl_perf compare` vs the Perf 1 base):
+
+  | Case | Before | After | Verdict |
+  |---|---|---|---|
+  | **Focus stand-in 640×2048×7168 Linear** | 156.94 / 161.83 | **147.51 / 151.65** | win (−9.4 / −10.2) |
+  | 640×3072×7168 (loose) | 215.62 / 220.15 | 215.80 / 219.85 | flat (+0.09% fastest; compare flags it at its 0.05 µs noise, inside the 2–3% band) |
+  | 2048×2048×4096 sd −2 | 275.61 / 293.30 | 266.39 / 271.73 | win |
+  | 2560×8448×7168 STREAM | 1848.2 / 1923.1 | 1837.7 / 1897.5 | win |
+
+  Focus: **147.51 µs = 2.39× SOL, measured − SOL = 85.7 µs** (was 156.94: 2.54×, 95.2).
+- **Golden:** test_golden in 4 shape chunks, all passing (290 + 289 + 290 + 385; the whole suite in one run exceeds
+  the 2 h tool limit). test_ring_mock 72/72, test_regression 6/6, test_fabric_configs 24/24. A profiled call with
+  `TT_MRS_ZONES=1` passes and its zones cover the hold path.
+- **Data-movement estimates vs measurement** (`estimate.py report`, sweep 994fad21): 7 evaluated, 6 shortlisted,
+  1 built and measured. The predicted best (split100 batch=24) measured best among those measured (slowdown 0%):
+  estimated 38.8 vs measured 55.2 µs (−30%). Current schedule 0db957a5: estimated 43.7 vs measured 62.5 µs (−30%,
+  post-hoc). The ranking held, but the read part was not the lever: read and multicast add up on shared NoC0 links.
+- **Bottleneck now:**
+  - On the stand-in: still the end chip's links (port senders busy ~2 → 148 µs in one call) and the operand path
+    (read + multicast serial, 82.5 µs vs DRAM SOL 40.1).
+  - On the Ring target: the local work (~108 µs). Next levers: get the multicast off the DRAM-column NoC0 links
+    without dynamic-NoC mode, e.g. multicast issued from BRISC on NoC1 with the writer's duties kept; and fewer
+    multicast rounds per window.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| no helper covers this (eltwise binary / copy family, e.g. `add<>` / `eltwise_chain`) | capability | Hold's finish must reload an fp32 CB straight into a caller-owned DEST window (`copy_tile` from an `UnpackToDestFp32` CB), accumulate one or two more CBs into it (`add_tiles` with acc_to_dest against a zero tile), then pack bf16 at absolute slot offsets. `add<>` / `eltwise_chain` own their own DEST acquire/commit/release and their own CB waits/pops, so they cannot run on a window the caller fills and packs at given offsets. | — (no helper path) | 150,290 (end-chip policy with hold; same policy without hold, kb=16: 158,190) | `kernels/matmul_reduce_scatter_compute.cpp` `finish_from_hold` (~line 49) |

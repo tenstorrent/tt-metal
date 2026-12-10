@@ -35,6 +35,70 @@ constexpr uint32_t cb_finished = mrs::cb::FINISHED;
 constexpr uint32_t cb_land_fwd = mrs::cb::LANDING_FWD;
 constexpr uint32_t cb_land_bwd = mrs::cb::LANDING_BWD;
 constexpr uint32_t cb_zero = mrs::cb::ZERO;
+constexpr uint32_t cb_hold = mrs::cb::HOLD;
+
+// finish=hold (Perf 1, overlap_first_send; the Line end chips): an item with arrival(s) runs its WHOLE matmul first
+// (every output subblock packed fp32 into cb_hold, no arrival wait inside the helper's hook), then waits its
+// arrival(s), reloads the fp32 partial straight into DEST (UnpackToDestFp32: lossless) and runs the same DEST +=
+// arrival + 0 adds (fwd then bwd, fp32 DEST), packing bf16 into cb_finished in the same SubblockMajor tile order. In
+// the hook path the arrival wait sits after the FIRST subblock's matmul, so the remaining subblocks' matmul (~half the
+// item) runs after the arrival lands; here none does. Raw-LLK note: copy_init / copy_tile / add_tiles / pack_tile on a
+// caller-owned DEST window; no kernel_lib helper reloads an fp32 CB and accumulates a second CB into it (same gap as
+// the hook, op_design "Helpers considered").
+template <uint32_t DEST_TILES>
+ALWI void finish_from_hold(bool fwd, bool bwd, uint32_t tiles, uint32_t p_land) {
+    cb_wait_front(cb_hold, tiles);
+    {
+        MaybeDeviceZoneScope("c_arr_wait");  // unpack thread: blocked on a remote chip's arrival
+        if (fwd) {
+            cb_wait_front(cb_land_fwd, p_land);
+        }
+        if (bwd) {
+            cb_wait_front(cb_land_bwd, p_land);
+        }
+    }
+    cb_reserve_back(cb_finished, tiles);
+    PACK((pack_reconfig_data_format(cb_finished)));
+    uint32_t srca = cb_weight, srcb = cb_act;  // the matmul left srcA = W, srcB = A
+    for (uint32_t t0 = 0; t0 < tiles; t0 += DEST_TILES) {
+        const uint32_t n = tiles - t0 < DEST_TILES ? tiles - t0 : DEST_TILES;
+        tile_regs_acquire();
+        reconfig_data_format_srca(srca, cb_hold);
+        copy_init(cb_hold);
+        for (uint32_t i = 0; i < n; ++i) {
+            copy_tile(cb_hold, t0 + i, i);
+        }
+        srca = cb_hold;
+        if (fwd) {
+            reconfig_data_format(srca, cb_land_fwd, srcb, cb_zero);
+            add_init(cb_land_fwd, cb_zero, true /* acc_to_dest: DEST += arrival + 0 */);
+            for (uint32_t i = 0; i < n; ++i) {
+                add_tiles(cb_land_fwd, cb_zero, t0 + i, 0, i);
+            }
+            srca = cb_land_fwd;
+            srcb = cb_zero;
+        }
+        if (bwd) {
+            reconfig_data_format(srca, cb_land_bwd, srcb, cb_zero);
+            add_init(cb_land_bwd, cb_zero, true);
+            for (uint32_t i = 0; i < n; ++i) {
+                add_tiles(cb_land_bwd, cb_zero, t0 + i, 0, i);
+            }
+            srca = cb_land_bwd;
+            srcb = cb_zero;
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < n; ++i) {
+            pack_tile<true>(i, cb_finished, t0 + i);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(cb_finished, tiles);
+    cb_pop_front(cb_hold, tiles);
+    // restore the matmul's source formats (the next helper call runs its short init)
+    reconfig_data_format(srca, cb_weight, srcb, cb_act);
+}
 
 // finish_piece: DEST += arrival(s), subblock by subblock (tile offset advances in SubblockMajor order, the order the
 // upstream core packed the same piece in).
@@ -105,6 +169,8 @@ void kernel_main() {
     constexpr uint32_t P_land = get_compile_time_arg_val(9);
     constexpr uint32_t sb_limit = get_compile_time_arg_val(10);  // the writer maps SubblockMajor with the same limit
     constexpr uint32_t spill_pages = get_compile_time_arg_val(11);  // cb_partial_spill capacity (host spill_pages)
+    constexpr bool finish_hold = get_compile_time_arg_val(12) != 0;  // finish=hold (see finish_from_hold)
+    constexpr uint32_t hold_pages = get_compile_time_arg_val(13);    // cb_hold capacity (multiple of every subblock)
     static_assert(sb_limit >= 1 && sb_limit <= ckl::DEST_AUTO_LIMIT, "subblock limit exceeds DEST");
     constexpr uint32_t a_push = nom_m * kb;
     constexpr uint32_t w_push = kb * nom_n;
@@ -120,6 +186,8 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_act, cb_weight, cb_finished);
     CircularBuffer act_buf(cb_act), weight_buf(cb_weight), fin_buf(cb_finished), interm_buf(cb_interm);
     cb_wait_front(cb_zero, 1);  // the writer's zero tile; never popped
+    CircularBuffer hold_buf(cb_hold), held_interm(nkb > 1 ? cb_spill : cb_hold);
+    uint32_t hold_wr = 0;   // cb_hold write offset (pages, mod hold_pages); empty between items
     uint32_t spill_wr = 0;  // cb_partial_spill write offset (pages, mod spill_pages); the FIFO is empty between pieces
 
     for (uint32_t i = 0; i < NI; ++i) {
@@ -150,27 +218,62 @@ void kernel_main() {
             }
             const mrs::Subblock sb = mrs::choose_subblock(core_m, core_n, sb_limit);
             const auto shape = ckl::MatmulBlockShape::of(core_m / sb.h, core_n / sb.w, sb.h, sb.w, kb, nkb);
-            ckl::matmul_block<
-                false,
-                false,
-                ckl::LastBlockTarget::Out,
-                ckl::OutputCBLayout::SubblockMajor,
-                ckl::matmul_config::InitMode::Short,
-                ckl::InputPolicy::WaitAndPopPerKBlock,
-                ckl::InputPolicy::WaitAndPopPerKBlock,
-                FinishInDest,
-                ckl::NoPreKBlock,
-                PopActPad>(
-                act_buf,
-                weight_buf,
-                fin_buf,
-                interm_buf,
-                shape,
-                FinishInDest{fwd, bwd, P_land, sb.h, sb.w, kb, 0},
-                ckl::NoPreKBlock{},
-                nom_n /* in1_per_core_w: W windows keep the nominal row stride */,
-                0,
-                PopActPad{(nom_m - core_m) * kb});
+            if (finish_hold && (fwd || bwd)) {
+                // realign the (empty) hold FIFO to its base: no subblock push straddles its end, and the finish
+                // reads tiles [0, tiles) from the read pointer without a wrap
+                const uint32_t hpad = (hold_pages - hold_wr) % hold_pages;
+                if (hpad > 0) {
+                    cb_reserve_back(cb_hold, hpad);
+                    cb_push_back(cb_hold, hpad);
+                    cb_wait_front(cb_hold, hpad);
+                    cb_pop_front(cb_hold, hpad);
+                }
+                hold_wr = tiles % hold_pages;
+                ckl::matmul_block<
+                    false,
+                    false,
+                    ckl::LastBlockTarget::Out,
+                    ckl::OutputCBLayout::SubblockMajor,
+                    ckl::matmul_config::InitMode::Short,
+                    ckl::InputPolicy::WaitAndPopPerKBlock,
+                    ckl::InputPolicy::WaitAndPopPerKBlock,
+                    FinishInDest,
+                    ckl::NoPreKBlock,
+                    PopActPad>(
+                    act_buf,
+                    weight_buf,
+                    hold_buf,
+                    held_interm,
+                    shape,
+                    FinishInDest{false, false, P_land, sb.h, sb.w, kb, 0},
+                    ckl::NoPreKBlock{},
+                    nom_n,
+                    0,
+                    PopActPad{(nom_m - core_m) * kb});
+                finish_from_hold<sb_limit>(fwd, bwd, tiles, P_land);
+            } else {
+                ckl::matmul_block<
+                    false,
+                    false,
+                    ckl::LastBlockTarget::Out,
+                    ckl::OutputCBLayout::SubblockMajor,
+                    ckl::matmul_config::InitMode::Short,
+                    ckl::InputPolicy::WaitAndPopPerKBlock,
+                    ckl::InputPolicy::WaitAndPopPerKBlock,
+                    FinishInDest,
+                    ckl::NoPreKBlock,
+                    PopActPad>(
+                    act_buf,
+                    weight_buf,
+                    fin_buf,
+                    interm_buf,
+                    shape,
+                    FinishInDest{fwd, bwd, P_land, sb.h, sb.w, kb, 0},
+                    ckl::NoPreKBlock{},
+                    nom_n /* in1_per_core_w: W windows keep the nominal row stride */,
+                    0,
+                    PopActPad{(nom_m - core_m) * kb});
+            }
         } else {
             // empty extent in this piece: drain the windows the line pushed anyway
             MaybeDeviceZoneScope("c_drain_empty");

@@ -1,0 +1,326 @@
+--- kernels/matmul_reduce_scatter_reader.cpp	2026-12-10 04:34:57.959520682 +0000
++++ perf_experiments/operand_mcast_noc/mrs_copy/kernels/matmul_reduce_scatter_reader.cpp	2026-12-10 06:19:16.739401122 +0000
+@@ -32,12 +32,27 @@
+ #include "api/dataflow/dataflow_api.h"
+ #include "api/dataflow/noc.h"
+ #include "api/dataflow/circular_buffer.h"
+-#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
++// operand_mcast_noc: local McastArgs copy whose sender pipe runs on the host multicast NoC (MRS_A/W_MCAST_NOC)
++#include "ttnn/ttnn/operations/matmul_reduce_scatter/perf_experiments/operand_mcast_noc/mrs_copy/kernels/mcast_args.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
+-#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp"
++#include "ttnn/ttnn/operations/matmul_reduce_scatter/perf_experiments/operand_mcast_noc/mrs_copy/kernels/matmul_reduce_scatter_common.hpp"
+
+ using namespace dataflow_kernel_lib;
+
++// operand_mcast_noc: the NoC each operand family multicasts on (the DRAM reads stay on the kernel NoC, NoC0).
++// Any value != noc_index needs the kernel in DM_DYNAMIC_NOC mode (host sets it).
++#ifndef MRS_A_MCAST_NOC
++#define MRS_A_MCAST_NOC noc_index
++#endif
++#ifndef MRS_W_MCAST_NOC
++#define MRS_W_MCAST_NOC noc_index
++#endif
++// the DRAM-read NoC (variant k1: the kernel's default NoC is the multicast NoC 1, the reads are pinned to NoC0)
++#ifndef MRS_READ_NOC
++#define MRS_READ_NOC noc_index
++#endif
++constexpr uint8_t RD_NOC = MRS_READ_NOC;
++
+ // One LOAD window of `rows` rows (row stride STRIDE tiles, the first `valid` tiles of a row read from DRAM), sent
+ // in rounds of ROUND_ROWS rows. Receiver: one receive() per round. `read_rows(r0, r1)` issues the DRAM reads of
+ // window rows [r0, r1) into their window slots (row i at dst + i * STRIDE tiles).
+@@ -59,6 +74,7 @@
+     typename ReadRows>
+ FORCE_INLINE void stream_window(
+     const Noc& noc,
++    uint8_t mnoc,  // the multicast NoC (writes flushed there)
+     bool sender,
+     const Mc& mc,
+     Tx& tx,
+@@ -77,7 +93,7 @@
+         return;
+     }
+     if constexpr (ASYNC_MCAST && SINGLE_SLOT) {
+-        noc_async_writes_flushed();  // the last multicast sourced this region
++        noc_async_writes_flushed(mnoc);  // the last multicast sourced this region
+     }
+     const bool tagged = rounds > 1;
+     auto issue = [&](uint32_t r) {
+@@ -98,14 +114,14 @@
+         if (tagged) {
+             async_read_barrier_with_trid(noc, (r & 1) + 1);
+         } else {
+-            noc_async_read_barrier();
++            noc_async_read_barrier(noc.get_noc_id());
+         }
+         const uint32_t r0 = r * ROUND_ROWS;
+         const uint32_t n_rows = r0 + ROUND_ROWS < rows ? ROUND_ROWS : rows - r0;
+         const uint32_t addr = dst + r0 * STRIDE * tile_bytes;
+         if constexpr (Mc::active && !mrs::ablate::NO_MCAST) {
+             if constexpr (ASYNC_MCAST) {
+-                noc_async_writes_flushed();  // the previous multicast's source may be re-read into next
++                noc_async_writes_flushed(mnoc);  // the previous multicast's source may be re-read into next
+                 tx->template send<SourceL1Guard::CallerManaged>(addr, addr, n_rows * STRIDE * tile_bytes);
+             } else {
+                 tx->send(addr, addr, n_rows * STRIDE * tile_bytes);
+@@ -169,15 +185,17 @@
+     constexpr bool w_bank_columns = w_interleaved && (Nt % NUM_DRAM_BANKS == 0);
+     // bytes between pages p and p + NUM_DRAM_BANKS in their bank, measured (not assumed) on bank 0
+     const uint32_t w_row_step =
+-        static_cast<uint32_t>(w_acc.get_noc_addr(NUM_DRAM_BANKS) - w_acc.get_noc_addr(0)) * (Nt / NUM_DRAM_BANKS);
++        static_cast<uint32_t>(w_acc.get_noc_addr(NUM_DRAM_BANKS, 0, RD_NOC) - w_acc.get_noc_addr(0, 0, RD_NOC)) * (Nt / NUM_DRAM_BANKS);
+     uint64_t w_col_base[nom_n];
+
+-    Noc noc;
++    Noc noc(RD_NOC);  // DRAM reads
++    constexpr uint8_t a_mnoc = MRS_A_MCAST_NOC, w_mnoc = MRS_W_MCAST_NOC;
++    Noc noc_a(a_mnoc), noc_w(w_mnoc);  // multicast + its handshakes
+     CircularBuffer a_buf(mrs::cb::ACT_WINDOW), w_buf(mrs::cb::WEIGHT_WINDOW);
+-    auto a_tx = mc_a.optional_sender(noc);
+-    auto a_rx = mc_a.optional_receiver(noc);
+-    auto w_tx = mc_w.optional_sender(noc);
+-    auto w_rx = mc_w.optional_receiver(noc);
++    auto a_tx = mc_a.optional_sender(noc_a);
++    auto a_rx = mc_a.optional_receiver(noc_a);
++    auto w_tx = mc_w.optional_sender(noc_w);
++    auto w_rx = mc_w.optional_receiver(noc_w);
+     const bool a_sender = mc_a.can_send();
+     const bool w_sender = mc_w.can_send();
+
+@@ -212,9 +230,10 @@
+                     const uint32_t dst = a_buf.get_write_ptr();
+                     // the A window is dense (core_m x kb, m-major): rounds are flat tile ranges ("rows" of one tile)
+                     stream_window<a_round_tiles, 1, async_mcast, a_single_slot>(
+-                        noc, a_sender, mc_a, a_tx, a_rx, dst, core_m * kb, a_tile_bytes, [&](uint32_t t0, uint32_t t1) {
++                        noc, a_mnoc, a_sender, mc_a, a_tx, a_rx, dst, core_m * kb, a_tile_bytes, [&](uint32_t t0, uint32_t t1) {
+                             for (uint32_t t = t0; t < t1; ++t) {
+-                                noc_async_read_page((row0 + t / kb) * Kt + k0 + t % kb, a_acc, dst + t * a_tile_bytes);
++                                noc_async_read_page(
++                                    (row0 + t / kb) * Kt + k0 + t % kb, a_acc, dst + t * a_tile_bytes, 0, RD_NOC);
+                             }
+                         });
+                 }
+@@ -236,7 +255,7 @@
+                     if constexpr (w_bank_columns) {
+                         if (w_sender) {
+                             for (uint32_t n = 0; n < core_n; ++n) {
+-                                w_col_base[n] = w_acc.get_noc_addr(k0 * Nt + col0 + n);
++                                w_col_base[n] = w_acc.get_noc_addr(k0 * Nt + col0 + n, 0, RD_NOC);
+                                 // row stepping stays inside the low address word
+                                 ASSERT(
+                                     static_cast<uint64_t>(static_cast<uint32_t>(w_col_base[n])) +
+@@ -246,7 +265,7 @@
+                         }
+                     }
+                     stream_window<w_round_rows, nom_n, async_mcast, w_single_slot>(
+-                        noc, w_sender, mc_w, w_tx, w_rx, dst, kb, w_tile_bytes, [&](uint32_t r0, uint32_t r1) {
++                        noc, w_mnoc, w_sender, mc_w, w_tx, w_rx, dst, kb, w_tile_bytes, [&](uint32_t r0, uint32_t r1) {
+                             if constexpr (w_bank_columns) {
+                                 // row-major (the core's banks interleaved: a column-major walk sits on one bank at a
+                                 // time and measured slower)
+@@ -254,14 +273,18 @@
+                                     const uint32_t d = dst + k * nom_n * w_tile_bytes;
+                                     for (uint32_t n = 0; n < core_n; ++n) {
+                                         noc_async_read(
+-                                            w_col_base[n] + k * w_row_step, d + n * w_tile_bytes, w_tile_bytes);
++                                            w_col_base[n] + k * w_row_step, d + n * w_tile_bytes, w_tile_bytes, RD_NOC);
+                                     }
+                                 }
+                             } else {
+                                 for (uint32_t k = r0; k < r1; ++k) {
+                                     for (uint32_t n = 0; n < core_n; ++n) {
+                                         noc_async_read_page(
+-                                            (k0 + k) * Nt + col0 + n, w_acc, dst + (k * nom_n + n) * w_tile_bytes);
++                                            (k0 + k) * Nt + col0 + n,
++                                            w_acc,
++                                            dst + (k * nom_n + n) * w_tile_bytes,
++                                            0,
++                                            RD_NOC);
+                                     }
+                                 }
+                             }
+@@ -282,6 +305,9 @@
+         }
+     }
+     if constexpr (async_mcast) {
+-        noc_async_write_barrier();  // the last caller-managed multicast completes before the kernel ends
++        noc_async_write_barrier(a_mnoc);  // the last caller-managed multicast completes before the kernel ends
++        if constexpr (w_mnoc != a_mnoc) {
++            noc_async_write_barrier(w_mnoc);
++        }
+     }
+ }
+--- matmul_reduce_scatter_program_descriptor.py	2026-12-10 04:50:05.763720670 +0000
++++ perf_experiments/operand_mcast_noc/mrs_copy/matmul_reduce_scatter_program_descriptor.py	2026-12-10 07:29:55.920345594 +0000
+@@ -130,6 +130,36 @@
+     return sorted(names)
+
+
++def _mcast_nocs():
++    """operand_mcast_noc experiment: (a_noc, w_noc, dynamic) from MRS_MCAST_NOC =
++    base (both NoC0, dedicated mode: the op today) | dyn0 (both NoC0, DM_DYNAMIC_NOC: the mode's own cost)
++    | both1 (A and W multicast on NoC1) | a1 (A on NoC1, W on NoC0) | w1 (W on NoC1, A on NoC0)."""
++    v = os.environ.get("MRS_MCAST_NOC", "base")
++    table = {"base": (0, 0, False), "dyn0": (0, 0, True), "both1": (1, 1, True), "a1": (1, 0, True), "w1": (0, 1, True),
++             "k1": (1, 1, True), "k1u": (1, 1, True), "w1u": (0, 1, True), "both1u": (1, 1, True), "dyn0u": (0, 0, True),
++             "k1w0": (1, 1, True)}
++    if v not in table:
++        raise ValueError(f"MRS_MCAST_NOC: unknown variant {v!r}")
++    return table[v]
++
++
++def _reader_kernel_noc():
++    """k1: the reader's kernel NoC is NoC1 (= the multicast NoC, the stock McastArgs rule) and its DRAM reads are
++    pinned to NoC0 in the kernel (MRS_READ_NOC=0). Every other variant: the reader runs on NoC0."""
++    return 1 if os.environ.get("MRS_MCAST_NOC", "base") in ("k1", "k1u", "k1w0") else 0
++
++
++def _writer_kernel_noc():
++    """k1w0: the writer moves to NoC0 (DM_DYNAMIC_NOC) so NoC1 carries only the reader's (linked) multicasts:
++    a linked multicast on a NoC the other RISC also issues on hangs. Every other variant: writer on NoC1."""
++    return 0 if os.environ.get("MRS_MCAST_NOC", "base") == "k1w0" else 1
++
++
++def _mcast_unlinked():
++    """*u variants: the data multicast is issued unlinked (local mcast_pipe copy, MRS_MCAST_UNLINKED)."""
++    return os.environ.get("MRS_MCAST_NOC", "base").endswith("u")
++
++
+ def _zones():
+     """Per-stage device zones (kernels: MaybeDeviceZoneScope, permanent). TT_MRS_ZONES=1 compiles them in (define
+     MRS_ZONES); off by default, because the zones overflow the device profiler's buffer in the eval/ccl_perf harness
+@@ -712,6 +742,16 @@
+     ablate = _ablations()
+     async_mcast = bool(_PLAN_OVERRIDES.get("async_mcast", ASYNC_MCAST))
+     defines = [(f"MRS_ABLATE_{n.upper()}", "1") for n in ablate] + ([("MRS_ZONES", "1")] if _zones() else [])
++    a_mnoc, w_mnoc, dyn_noc = _mcast_nocs()
++    rd_defines = defines + [("MRS_A_MCAST_NOC", str(a_mnoc)), ("MRS_W_MCAST_NOC", str(w_mnoc)), ("MRS_READ_NOC", "0")] + (
++        [("MRS_MCAST_UNLINKED", "1")] if _mcast_unlinked() else [])
++    rd_knoc = _reader_kernel_noc()
++    noc_mode = ttnn.NOC_MODE.DM_DYNAMIC_NOC if dyn_noc else ttnn.NOC_MODE.DM_DEDICATED_NOC
++    NOCS = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)
++
++    def rd_cfg(noc):  # the reader's config; `noc` = the NoC the Mcast host check sees (attach), NoC0 to run
++        return ttnn.DataMovementConfigDescriptor(
++            processor=ttnn.DataMovementProcessor.RISCV_1, noc=NOCS[noc], noc_mode=noc_mode)
+     C = plan.C
+     NI = G * C
+     P = plan.P
+@@ -918,6 +958,7 @@
+                 mbox_addr,
+                 *ablate,
+                 _zones(),
++                "mcast_noc", a_mnoc, w_mnoc, dyn_noc, _reader_kernel_noc(), _mcast_unlinked(), _writer_kernel_noc(),
+             )
+         )
+         program.custom_program_hash = int.from_bytes(hashlib.sha1(key.encode()).digest()[:8], "little") >> 1
+@@ -985,12 +1026,12 @@
+                 rt[c["x"]][c["y"]] = list(args)
+         reader = ttnn.KernelDescriptor(
+             kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_reader.cpp"),
+-            defines=defines,
++            defines=rd_defines,
+             core_ranges=rect,
+             compile_time_args=reader_ct,
+             runtime_args=mm_rts[0],
+             common_runtime_args=common,
+-            config=ttnn.ReaderConfigDescriptor(),
++            config=rd_cfg(rd_knoc) if dyn_noc else ttnn.ReaderConfigDescriptor(),
+         )
+         compute_cfg = ttnn.ComputeConfigDescriptor(
+             math_fidelity=fidelity,
+@@ -1021,7 +1062,10 @@
+             compile_time_args=writer_ct,
+             runtime_args=mm_rts[2],
+             common_runtime_args=common,
+-            config=ttnn.WriterConfigDescriptor(),
++            config=ttnn.DataMovementConfigDescriptor(
++                processor=ttnn.DataMovementProcessor.RISCV_0, noc=NOCS[_writer_kernel_noc()], noc_mode=noc_mode)
++            if dyn_noc
++            else ttnn.WriterConfigDescriptor(),
+         )
+         program.semaphores = [
+             ttnn.SemaphoreDescriptor(id=s, core_ranges=rect, initial_value=0)
+@@ -1035,10 +1079,18 @@
+             (half_h, ttnn.McastCoreOrder.ColumnMajor) if a_lines_rows else (rect_w, ttnn.McastCoreOrder.RowMajor)
+         )
+         sender_cfg = ttnn.McastFixedSenderConfig(sender_index=0, placement=sender_placement)
+-        mc_a = ttnn.Mcast(mesh, mc_cfg, rect, a_group, sender_cfg, a_order)
+-        mc_w = ttnn.Mcast(mesh, mc_cfg, rect, w_group, sender_cfg, w_order)
++        mc_a = ttnn.Mcast(mesh, ttnn.McastConfig(noc=NOCS[a_mnoc], handshake=True), rect, a_group, sender_cfg, a_order)
++        mc_w = ttnn.Mcast(mesh, ttnn.McastConfig(noc=NOCS[w_mnoc], handshake=True), rect, w_group, sender_cfg, w_order)
++        # The host attach checks the sender kernel's NoC == the multicast NoC; the reader runs on NoC0 (its DRAM
++        # reads) and multicasts on the configured NoC (local McastArgs copy), so present that NoC while attaching.
++        if dyn_noc:
++            reader.config = rd_cfg(a_mnoc)
+         mc_a.attach(program, "a", [reader], SEM_COUNT)
++        if dyn_noc:
++            reader.config = rd_cfg(w_mnoc)
+         mc_w.attach(program, "w", [reader], mc_a.next_semaphore_id())
++        if dyn_noc:
++            reader.config = rd_cfg(rd_knoc)
+         kernels = [reader, compute, writer]
+
+         # ---- ports ----
+--- ../../../cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp	2026-12-09 07:05:01.082575257 +0000
++++ perf_experiments/operand_mcast_noc/mrs_copy/kernels/mcast_args.hpp	2026-12-10 06:34:55.310035384 +0000
+@@ -1,4 +1,7 @@
+ // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++// operand_mcast_noc experiment copy of ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp: a hardware-multicast
++// sender pipe is instantiated on the HOST-configured multicast NoC (flags NOC1) instead of the kernel default NoC,
++// so a NoC0 reader can multicast on NoC1 (needs DM_DYNAMIC_NOC). Chain unicast keeps the old rule.
+ //
+ // SPDX-License-Identifier: Apache-2.0
+
+@@ -8,7 +11,7 @@
+
+ #include "ttnn/cpp/ttnn/kernel_lib/mcast/mcast_protocol.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/pipes/chain_pipe.hpp"
+-#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/pipes/mcast_pipe.hpp"
++#include "ttnn/ttnn/operations/matmul_reduce_scatter/perf_experiments/operand_mcast_noc/mrs_copy/kernels/mcast_pipe.hpp"
+
+ namespace dataflow_kernel_lib {
+
+@@ -188,7 +191,7 @@
+             transfer_mode == TransferMode::ChainUnicast,
+             ChainSenderPipeImpl<noc_index, DataReadyBinding, ConsumerReadyBinding, SignalSourceBinding, signal>,
+             SenderPipeImpl<
+-                noc_index,
++                sender_noc,  // operand_mcast_noc: the host multicast NoC, not the kernel default NoC
+                 DataReadyBinding,
+                 pre_handshake,
+                 ConsumerReadyBinding,
+@@ -330,4 +333,4 @@
+
+ }  // namespace dataflow_kernel_lib
+
+-#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.inl"
++#include "ttnn/ttnn/operations/matmul_reduce_scatter/perf_experiments/operand_mcast_noc/mrs_copy/kernels/mcast_args.inl"
+--- ../../../cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.inl	2026-12-09 07:05:01.082575257 +0000
++++ perf_experiments/operand_mcast_noc/mrs_copy/kernels/mcast_args.inl	2026-12-10 05:09:24.169596754 +0000
+@@ -43,7 +43,7 @@
+         return {};
+     } else {
+         ASSERT(can_send());
+-        static_assert(sender_noc == noc_index, "Host multicast NoC does not match sending kernel NoC");
++        static_assert(transfer_mode == TransferMode::Multicast || sender_noc == noc_index, "Host multicast NoC does not match sending kernel NoC");
+         if constexpr (transfer_mode == TransferMode::Multicast) {
+             return SenderPipeType(noc, sender_runtime_arguments());
+         } else {
+--- ../../../cpp/ttnn/kernel_lib/mcast/kernel/pipes/mcast_pipe.inl	2026-12-09 07:05:01.082575257 +0000
++++ perf_experiments/operand_mcast_noc/mrs_copy/kernels/mcast_pipe.inl	2026-12-10 06:34:55.333035737 +0000
+@@ -240,7 +240,12 @@
+     // Flag readiness is an unlinked write that terminates the linked payload sequence.
+     // Counter readiness is an atomic: do not leave a write path reserved for it, and ensure
+     // the payload has landed before publishing the counter on the separate atomic path.
+-    constexpr bool linked = DATA_READY_SIGNAL == DataReadySignal::Flag;
++    // operand_mcast_noc experiment copy: MRS_MCAST_UNLINKED=1 issues the data multicast unlinked (the flag
++    // multicast that follows on the same NoC / VC / route still lands after it).
++#ifndef MRS_MCAST_UNLINKED
++#define MRS_MCAST_UNLINKED 0
++#endif
++    constexpr bool linked = DATA_READY_SIGNAL == DataReadySignal::Flag && !MRS_MCAST_UNLINKED;
+     if (loopback) {
+         noc_.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
+             src_ep, dst_ep, size, mcast_dests, src_args, dst_args, linked);

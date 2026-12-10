@@ -4206,7 +4206,215 @@
     "note": "One family: the order is as reliable as that family's ranking."
    },
    "calculator": "8300e0e3443a9fb1",
+   "measurements": [
+    {
+     "group": "split100 batch=24",
+     "measured_ns": 55240.0,
+     "measured_at": "2026-12-10T08:00:19+00:00",
+     "recorded_utc": "2026-12-10T13:22:09.976866+00:00",
+     "estimate_ns": 38776.29629629629,
+     "error_pct": -29.803953120390492,
+     "frozen_first": true,
+     "verdict": "recorded: estimates rank schedules only; compare the measured candidates' order with the estimated order",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "18b74ecb",
+   "utc": "2026-12-10T13:22:09.829002+00:00",
+   "phase": "Perf 1",
+   "label": "current_diag10",
+   "schedule": {
+    "op": "matmul_reduce_scatter",
+    "case": "Perf 1: current W read schedule (10 diagonal senders) alone",
+    "groups": [
+     {
+      "name": "current_diag10",
+      "family": "dram_read",
+      "placement": "interleaved",
+      "bytes": 1088,
+      "noc": 0,
+      "batch": 192,
+      "cores": [
+       [
+        0,
+        0
+       ],
+       [
+        1,
+        1
+       ],
+       [
+        2,
+        2
+       ],
+       [
+        3,
+        3
+       ],
+       [
+        4,
+        4
+       ],
+       [
+        5,
+        5
+       ],
+       [
+        6,
+        6
+       ],
+       [
+        7,
+        7
+       ],
+       [
+        8,
+        8
+       ],
+       [
+        9,
+        9
+       ]
+      ],
+      "page_map": {
+       "core_step": 3,
+       "run": 3,
+       "stride": 224
+      },
+      "pages_per_core": 1434
+     }
+    ]
+   },
+   "result": {
+    "op": "matmul_reduce_scatter",
+    "case": "Perf 1: current W read schedule (10 diagonal senders) alone",
+    "aiclk_mhz": 1350,
+    "groups": [
+     {
+      "name": "current_diag10",
+      "family": "dram_read",
+      "status": "refused",
+      "reason": "pages_per_core must be a multiple of batch"
+     }
+    ],
+    "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
+   },
+   "calculator": "8300e0e3443a9fb1",
    "measurements": []
+  },
+  {
+   "id": "0db957a5",
+   "utc": "2026-12-10T13:22:30.190495+00:00",
+   "phase": "Perf 1",
+   "label": "current_diag10",
+   "schedule": {
+    "op": "matmul_reduce_scatter",
+    "case": "Perf 1: current W read schedule (10 diagonal senders) alone",
+    "groups": [
+     {
+      "name": "current_diag10",
+      "family": "dram_read",
+      "placement": "interleaved",
+      "bytes": 1088,
+      "noc": 0,
+      "batch": 96,
+      "cores": [
+       [
+        0,
+        0
+       ],
+       [
+        1,
+        1
+       ],
+       [
+        2,
+        2
+       ],
+       [
+        3,
+        3
+       ],
+       [
+        4,
+        4
+       ],
+       [
+        5,
+        5
+       ],
+       [
+        6,
+        6
+       ],
+       [
+        7,
+        7
+       ],
+       [
+        8,
+        8
+       ],
+       [
+        9,
+        9
+       ]
+      ],
+      "page_map": {
+       "core_step": 3,
+       "run": 3,
+       "stride": 224
+      },
+      "pages_per_core": 1440
+     }
+    ]
+   },
+   "result": {
+    "op": "matmul_reduce_scatter",
+    "case": "Perf 1: current W read schedule (10 diagonal senders) alone",
+    "aiclk_mhz": 1350,
+    "groups": [
+     {
+      "name": "current_diag10",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 43709.629629629635,
+      "details": {
+       "pass_cycles": 59008.0,
+       "steady_cycles_per_pass": 58625.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 52800.00000000001,
+        "dram_channel": 44160.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 10
+      },
+      "steady_ns_per_pass": 43425.92592592593
+     }
+    ],
+    "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
+   },
+   "calculator": "8300e0e3443a9fb1",
+   "measurements": [
+    {
+     "group": "current_diag10",
+     "measured_ns": 62450.0,
+     "measured_at": "2026-12-10T05:06:31+00:00",
+     "recorded_utc": "2026-12-10T13:22:30.293493+00:00",
+     "estimate_ns": 43709.629629629635,
+     "error_pct": -30.008599472170317,
+     "frozen_first": false,
+     "verdict": "post-hoc: the estimate was made after the measurement",
+     "note": ""
+    }
+   ]
   }
  ]
 }
