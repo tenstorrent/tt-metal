@@ -74,7 +74,33 @@ inline constexpr uint32_t kCfgCreditNocY = 27;      // receiver: sender core NoC
 inline constexpr uint32_t kCfgCreditNode = 28;      // receiver: sender's fabric node
 inline constexpr uint32_t kCfgCreditBatch = 29;     // receiver: credits returned per atomic
 inline constexpr uint32_t kCfgRecvNode = 30;        // receiver: this core's fabric node
-inline constexpr uint32_t kCfgWords = 31;
+// Sender route (how the sender names its destinations; the peer mask above is what they are):
+//   kRouteA2a   the a2a API to the peer mask (AllToAll)
+//   kRouteLine  the linear (1D) API: unicast route_start hops along route_dir, or multicast route_range nodes from
+//               route_start hops (route_dir is eth_chan_directions: E 0, W 1, N 2, S 3)
+//   kRouteMesh  the mesh (2D) API: unicast to chip route_dst_dev, or one multicast per branch (MeshMcastRange packed
+//               by pack_range)
+inline constexpr uint32_t kCfgRouteKind = 31;
+inline constexpr uint32_t kCfgRouteDir = 32;
+inline constexpr uint32_t kCfgRouteStart = 33;
+inline constexpr uint32_t kCfgRouteRange = 34;
+inline constexpr uint32_t kCfgRouteUnicast = 35;
+inline constexpr uint32_t kCfgRouteDstDev = 36;
+inline constexpr uint32_t kCfgRouteNumBranches = 37;
+inline constexpr uint32_t kCfgRouteBranch = 38;  // + i, branch i
+inline constexpr uint32_t kMaxRouteBranches = 4;
+inline constexpr uint32_t kCfgWords = 42;
+static_assert(kCfgRouteBranch + kMaxRouteBranches == kCfgWords);
+
+enum Route : uint32_t {
+    kRouteA2a = 0,
+    kRouteLine = 1,
+    kRouteMesh = 2,
+};
+
+inline constexpr uint32_t pack_range(uint32_t e, uint32_t w, uint32_t n, uint32_t s) {
+    return (e & 0xFF) | ((w & 0xFF) << 8) | ((n & 0xFF) << 16) | ((s & 0xFF) << 24);
+}
 static_assert(kCfgChunkOffset == kCfgChunkSize + kMaxScatterChunks);
 static_assert(kCfgRingSlots == kCfgChunkOffset + kMaxScatterChunks);
 inline constexpr uint32_t kCreditStride = 16;  // one counter per 16 B block (NoC atomics hit word 0 only)

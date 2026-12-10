@@ -7,9 +7,12 @@
 //
 // Sender of a saturn_mock sender core: sends the core's traffic configs (tt_fabric_saturn_mock_common.hpp)
 // round-robin, one packet per config per turn, to the module's Saturn router. Payloads come from the producer's DFB
-// entries, in the same order. Each packet is one fabric_multicast_noc_* call of the header-less a2a API
-// (tt_metal/fabric/hw/inc/a2a/api.h) to the config's peers, published through SaturnWorkerSender::publish(); a payload
-// call returns once the router has read the entry, which is then popped.
+// entries, in the same order. The config's route (kCfgRouteKind) picks the API surface (all of them publish through
+// SaturnWorkerSender::publish(), the one Saturn publish path): AllToAll configs go through the header-less a2a API
+// (tt_metal/fabric/hw/inc/a2a/api.h), each packet one fabric_multicast_noc_* call to the config's peers; 1D configs
+// through the linear API (hops along a direction, from a SaturnWorkerSender whose direction is the route's); 2D
+// configs through the mesh API (a chip id, or one multicast per branch). A payload call returns once the router has
+// read the entry, which is then popped.
 // Then it sets its local done word; the host polls the done words and only then raises the router teardown (workers
 // never tear the router down).
 //
@@ -27,6 +30,9 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 #include "tt_metal/fabric/hw/inc/a2a/api.h"
+#include "tt_metal/fabric/hw/inc/linear/api.h"
+#include "tt_metal/fabric/hw/inc/mesh/api.h"
+#include "tt_metal/fabric/hw/inc/saturn/saturn_worker_sender.hpp"
 #include "tt_fabric_saturn_mock_common.hpp"
 
 using namespace tt::tt_fabric::fabric_tests;
@@ -156,6 +162,111 @@ void send_a2a(PayloadDfb& payload, volatile uint32_t* cfg, uint32_t seed, uint64
         payload.pop_front(1);
     }
 }
+// One packet through the linear (1D) or mesh (2D) fabric API, named by the config's route (kRouteLine / kRouteMesh).
+template <typename PayloadDfb>
+void send_routed(
+    PayloadDfb& payload,
+    volatile PACKET_HEADER_TYPE* header,
+    volatile uint32_t* cfg,
+    uint32_t seed,
+    uint64_t slot,
+    uint64_t sem,
+    uint32_t bytes) {
+    namespace lin = tt::tt_fabric::linear::experimental;
+    namespace m2d = tt::tt_fabric::mesh::experimental;
+    const uint32_t op = cfg[kCfgOp];
+    uint32_t src = 0;
+    if (op_has_payload(op)) {
+        payload.wait_front(1);
+        src = payload.get_read_ptr() - MEM_L1_UNCACHED_BASE;
+    }
+    // Named command headers, not braced lists: a braced {slot} would also match the mesh API's addrgen overloads.
+    const tt::tt_fabric::NocUnicastCommandHeader write_cmd{slot};
+    const tt::tt_fabric::NocUnicastInlineWriteCommandHeader inline_cmd{slot, seed};
+    const tt::tt_fabric::NocUnicastAtomicIncCommandHeader atomic_cmd(sem, cfg[kCfgAtomicInc], true);
+    const tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader fused_cmd(slot, sem, cfg[kCfgAtomicInc], true);
+    const bool unicast = cfg[kCfgRouteUnicast] != 0;
+    tt::tt_fabric::saturn::SaturnWorkerSender sender;
+    sender.init_from_connection_record(static_cast<uint8_t>(cfg[kCfgRouteDir]));
+    if (cfg[kCfgRouteKind] == kRouteLine) {
+        const uint8_t start = static_cast<uint8_t>(cfg[kCfgRouteStart]);
+        const uint8_t range = static_cast<uint8_t>(cfg[kCfgRouteRange]);
+        switch (op) {
+            case kOpWrite:
+                unicast ? lin::fabric_unicast_noc_unicast_write(&sender, header, src, bytes, write_cmd, start)
+                        : lin::fabric_multicast_noc_unicast_write(&sender, header, src, bytes, write_cmd, start, range);
+                break;
+            case kOpInline:
+                unicast ? lin::fabric_unicast_noc_unicast_inline_write(&sender, header, inline_cmd, start)
+                        : lin::fabric_multicast_noc_unicast_inline_write(&sender, header, inline_cmd, start, range);
+                break;
+            case kOpAtomic:
+                unicast ? lin::fabric_unicast_noc_unicast_atomic_inc(&sender, header, atomic_cmd, start)
+                        : lin::fabric_multicast_noc_unicast_atomic_inc(&sender, header, atomic_cmd, start, range);
+                break;
+            case kOpFused:
+                unicast ? lin::fabric_unicast_noc_fused_unicast_with_atomic_inc(
+                              &sender, header, src, bytes, fused_cmd, start)
+                        : lin::fabric_multicast_noc_fused_unicast_with_atomic_inc(
+                              &sender, header, src, bytes, fused_cmd, start, range);
+                break;
+            case kOpScatter:
+                unicast ? lin::fabric_unicast_noc_scatter_write(
+                              &sender, header, src, bytes, scatter_command(cfg, slot), start)
+                        : lin::fabric_multicast_noc_scatter_write(
+                              &sender, header, src, bytes, scatter_command(cfg, slot), start, range);
+                break;
+            default: ASSERT(false);
+        }
+    } else {
+        constexpr uint16_t kMeshId = 0;
+        const uint32_t num_branches = unicast ? 1 : cfg[kCfgRouteNumBranches];
+        for (uint32_t b = 0; b < num_branches; b++) {
+            const uint32_t packed = cfg[kCfgRouteBranch + b];
+            const m2d::MeshMcastRange range{
+                static_cast<uint8_t>(packed & 0xFF),
+                static_cast<uint8_t>((packed >> 8) & 0xFF),
+                static_cast<uint8_t>((packed >> 16) & 0xFF),
+                static_cast<uint8_t>((packed >> 24) & 0xFF)};
+            const uint8_t dev = static_cast<uint8_t>(cfg[kCfgRouteDstDev]);
+            switch (op) {
+                case kOpWrite:
+                    unicast
+                        ? m2d::fabric_unicast_noc_unicast_write(&sender, header, dev, kMeshId, src, bytes, write_cmd)
+                        : m2d::fabric_multicast_noc_unicast_write(
+                              &sender, header, 0, kMeshId, range, src, bytes, write_cmd);
+                    break;
+                case kOpInline:
+                    unicast ? m2d::fabric_unicast_noc_unicast_inline_write(&sender, header, dev, kMeshId, inline_cmd)
+                            : m2d::fabric_multicast_noc_unicast_inline_write(
+                                  &sender, header, 0, kMeshId, range, inline_cmd);
+                    break;
+                case kOpAtomic:
+                    unicast
+                        ? m2d::fabric_unicast_noc_unicast_atomic_inc(&sender, header, dev, kMeshId, atomic_cmd)
+                        : m2d::fabric_multicast_noc_unicast_atomic_inc(&sender, header, 0, kMeshId, range, atomic_cmd);
+                    break;
+                case kOpFused:
+                    unicast ? m2d::fabric_unicast_noc_fused_unicast_with_atomic_inc(
+                                  &sender, header, dev, kMeshId, src, bytes, fused_cmd)
+                            : m2d::fabric_multicast_noc_fused_unicast_with_atomic_inc(
+                                  &sender, header, 0, kMeshId, range, src, bytes, fused_cmd);
+                    break;
+                case kOpScatter:
+                    unicast ? m2d::fabric_unicast_noc_scatter_write(
+                                  &sender, header, dev, kMeshId, src, bytes, scatter_command(cfg, slot))
+                            : m2d::fabric_multicast_noc_scatter_write(
+                                  &sender, header, 0, kMeshId, range, src, bytes, scatter_command(cfg, slot));
+                    break;
+                default: ASSERT(false);
+            }
+        }
+    }
+    if (op_has_payload(op)) {
+        // Every call returned once the router had read the entry for each of its destinations.
+        payload.pop_front(1);
+    }
+}
 }  // namespace
 
 void kernel_main() {
@@ -169,13 +280,19 @@ void kernel_main() {
     volatile uint32_t* cfgs = table + kHdrWords;
 
     DataflowBuffer payload(dfb::payload);
+    PacketHeaderPool::reset();
+    volatile PACKET_HEADER_TYPE* header = PacketHeaderPool::allocate_header();
     send_round_robin(
         cfgs,
         num_configs,
         abort,
         aborted,
         [&](volatile uint32_t* cfg, uint32_t seed, uint64_t slot, uint64_t sem, uint32_t bytes) {
-            send_a2a(payload, cfg, seed, slot, sem, bytes);
+            if (cfg[kCfgRouteKind] == kRouteA2a) {
+                send_a2a(payload, cfg, seed, slot, sem, bytes);
+            } else {
+                send_routed(payload, header, cfg, seed, slot, sem, bytes);
+            }
         });
 
     // Flow control: every receiver has returned a credit for every packet (the infra sender's close condition).
