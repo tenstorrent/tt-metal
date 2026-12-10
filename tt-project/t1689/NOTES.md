@@ -76,3 +76,31 @@ Nothing staged on yyz2-d30u08 yet, no ledger entry yet.
 - Wake check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/6528/t1689-chain.rc`.
 - Next step on wake: as in the 00:42 block above (read out/TOP and out/WARM, report both cells, one reply to
   sulphur's note 5a62a5ea3786809c, obligation o569 receipt, undo and close ledger entry 8836).
+
+## Result, 04:10 EST 12-10 (run 6533, hand-off: done, no_push)
+Both cells are read. 2 of 2 device jobs ran on yyz2-d30u08 (4x8), ltx-rt 54bc1bd94258, served ref2va keys. No out of memory
+in either job (0 lines matching out of memory, OOM or bad_alloc in the two run logs; device closed cleanly both times).
+- caseB-top (job TOP-1, 03:16-03:27 EST, pytest 1 passed in 434.8 s): a real request inside the arena caps (362 frames,
+  1344x768, seed 44, three video+sound references of 123, 174 and 242 frames; no `_run_forced` fallback) packed to
+  283,646 rows and ran 8 of 8 forwards on rung 326,656 with 69 of 69 tables bound in one process.
+  Free / largest free block a bank, of 4074.4 MiB: 2609.1 / 2603.4 after the bind; 1953.1 / 1793.8 after each step (the
+  tightest); 2535.3 / 2421.1 after the clip. The peak inside a forward is not read.
+  Steps 30.71, then 28.87-28.90 s; clip 287.0 s (denoise 243.5 s, sound 13.2 s, video decode 3.0 s). Host 1-minute load
+  7.6 at the clip's start, 50.5 at its end. Not a speed row: no clip time against the 3.7 s target is claimed.
+- caseA-warmup (job WARM-2, 03:31-03:41 EST, pytest 1 passed in 452.1 s, job 476 s): with the tree's 18 tables the tree's
+  own warm-up ended: prompt encoder warm 46 of 46 items in 63.6 s (the lane's kernel cache was kept from the earlier
+  jobs; cold, in task 1682, it compiled for over 295 s without an error and without ending), sound decoder warm 270.3 s,
+  trace capture 35.2 s; the video decoder warm was skipped (passed in task 1682).
+  Free / largest free block a bank: 2688.8 / 2600.1 after the bind, 2685.6 / 2597.0 after the prompt warm,
+  2537.1 / 2528.7 after the sound warm, 2468.0 / 2467.8 after the trace capture (the tightest). Host load 3.8 at the
+  start, 7.7 at the end, 13-15 during the prompt items.
+- The chain's `TOP-1 rc=255` is the chain's ssh session ending, not the job: the box's own run log
+  (copied to /home/smarton/fasth3/data/t1689/joblogs/TOP-1.run.log) shows 1 passed and the out/TOP files are complete.
+- Reply to sulphur's note 5a62a5ea3786809c: note 1ea66af19cfd0242 (text in tt-project/state/runs/6533/sulphur-note.txt).
+- Box cleaned: tree1689-54bc1bd94258, in/t1689, out/t1689, jobs/1689-*, bin/job1689.sh removed from
+  /mnt/raid/smarton/fasth3-d30u08 (no process of ours was using them; job.lock free); ledger entry 8836 closed.
+  Nothing of ours runs there. The serve file was not touched.
+- Records: /home/smarton/fasth3/data/t1689/out/TOP/arm.json (sha256 65db61f1...), out/WARM/arm.json (e06aa1c7...),
+  joblogs/TOP-1.run.log (da503c8e6ab1...), joblogs/WARM-2.run.log (f45319ecfc9c...), chain log
+  tt-project/state/runs/6528/t1689-chain.log.
+- Nothing is left to do in this task.
