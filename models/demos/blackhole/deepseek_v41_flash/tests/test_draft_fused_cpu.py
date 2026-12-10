@@ -98,6 +98,18 @@ class _Rec(types.SimpleNamespace):
         return f
 
 
+def _mean_rows(calls, T):
+    """ttnn.mean(x * x, dim=-1, keepdim=True) of a [1,1,T,D] input is [1,1,T,1]; device_head reads ms.shape[2]."""
+
+    def mean(*a, **k):
+        calls.append("mean")
+        t = _T(calls, "mean")
+        t.shape = [1, 1, T, 1]
+        return t
+
+    return mean
+
+
 def _draft_attn(calls, T):
     a = object.__new__(MTP.DraftAttention)
     a.T, a.eps, a.scale, a._k_chunk = T, 1e-20, 1.0, 64
@@ -1145,8 +1157,10 @@ def test_head_norm_dispatch(monkeypatch, on):
     if on:
         monkeypatch.setenv("DSV41_HEAD_NORMAPPLY", "1")
     calls = []
-    monkeypatch.setattr(DH, "ttnn", _Rec(calls, ttnn))
-    monkeypatch.setattr(DF, "head_norm_ok", lambda x, ms, w: True)
+    rec = _Rec(calls, ttnn)
+    rec.mean = _mean_rows(calls, 8)
+    monkeypatch.setattr(DH, "ttnn", rec)
+    monkeypatch.setattr(DF, "head_norm_ok", lambda x, ms, w, ms_rows=None: True)
     monkeypatch.setattr(
         DF, "head_norm_apply", lambda x, ms, w, eps: (calls.append(f"head_norm_apply {eps}"), _T(calls))[1]
     )
@@ -1177,10 +1191,13 @@ def test_head_colltail_dispatch(monkeypatch, on):
         monkeypatch.setenv("DSV41_HEAD_COLLTAIL", "1")
     calls = []
     rec = _Rec(calls, ttnn)
+    rec.mean = _mean_rows(calls, 8)
     monkeypatch.setattr(DH, "ttnn", rec)
     monkeypatch.setattr(DF, "head_colltail_ok", lambda y: True)
     x, xx = _T(calls), _T(calls)
-    monkeypatch.setattr(DF, "head_collapse_tail", lambda y: (calls.append("head_collapse_tail"), (x, xx))[1])
+    monkeypatch.setattr(
+        DF, "head_collapse_tail", lambda y, xx_rows=None: (calls.append("head_collapse_tail"), (x, xx))[1]
+    )
     h = object.__new__(DH.DSV41DeviceHead)
     h.norm_w, h.head_w, h.eps, h.ckc, h.ckc32 = _T(calls), _T(calls), 1e-6, None, None
     s = _T(calls)
@@ -1205,12 +1222,18 @@ def test_head_collfuse_dispatch(monkeypatch, case):
     if case == "both":
         monkeypatch.setenv("DSV41_HEAD_COLLTAIL", "1")
     calls = []
-    monkeypatch.setattr(DH, "ttnn", _Rec(calls, ttnn))
+    rec = _Rec(calls, ttnn)
+    rec.mean = _mean_rows(calls, 8)
+    monkeypatch.setattr(DH, "ttnn", rec)
     monkeypatch.setattr(DF, "head_collfuse_ok", lambda pre, st: case != "on_not_ok")
     monkeypatch.setattr(DF, "head_colltail_ok", lambda y: True)
     x, xx = _T(calls), _T(calls)
-    monkeypatch.setattr(DF, "head_collapse_fused", lambda pre, st: (calls.append("head_collapse_fused"), (x, xx))[1])
-    monkeypatch.setattr(DF, "head_collapse_tail", lambda y: (calls.append("head_collapse_tail"), (x, xx))[1])
+    monkeypatch.setattr(
+        DF, "head_collapse_fused", lambda pre, st, xx_rows=None: (calls.append("head_collapse_fused"), (x, xx))[1]
+    )
+    monkeypatch.setattr(
+        DF, "head_collapse_tail", lambda y, xx_rows=None: (calls.append("head_collapse_tail"), (x, xx))[1]
+    )
     h = object.__new__(DH.DSV41DeviceHead)
     h.norm_w, h.head_w, h.eps, h.ckc, h.ckc32 = _T(calls), _T(calls), 1e-6, None, None
     s = _T(calls)
