@@ -302,8 +302,8 @@ class BlockModel:
     weights: Callable[[int], dict]  # chips -> the state dict (seeded)
     reference: Callable[[torch.Tensor, dict], torch.Tensor]  # x [S, H], state dict -> y [S, H] fp32
     pcc: float  # the accuracy floor on random weights
-    # (random weights: the most NRMSE and the largest |gain - 1| of the output against the reference; None: reported
-    # only)
+    # (random weights: measure_accuracy's NRMSE bar and gain tolerance of the output against the reference; None:
+    # reported only)
     nrmse: float | None = None
     gain_tolerance: float | None = None
     layer: int = 1  # (the layer index the random-weight block is built as)
@@ -340,18 +340,18 @@ MODELS = {
     "kimi_k3_1": BlockModel("kimi_k3_1", KimiK31Config, _k3_weights, _k3_reference, pcc=0.965),
     "dsv41_flash": BlockModel("dsv41_flash", DeepSeekV41FlashConfig, _dsv41_weights, _dsv41_reference, pcc=0.98),
     "minimax_m3": BlockModel("minimax_m3", MiniMaxM3BlockConfig, _m3_weights, _m3_reference, pcc=0.98, layer=3),
-    # Mistral Large 4 (synthetic weights, routed experts bfp4-exact): device PCC 0.99982, NRMSE 0.0190, gain 0.9994.
-    # The PCC floor fails the picks' softmax scores left un-renormalized (0.9875). NRMSE and gain are the precision and
-    # scale regression bounds: the block's output scaled x0.97 / x1.03 on device keeps PCC 0.99982 and fails both
-    # (NRMSE 0.037 / 0.036, gain 0.968 / 1.030). The exact-weight MoE differs from the stored-format one by NRMSE 0.115.
+    # Mistral Large 4 (synthetic weights, routed experts as stored in bfp4): each bar is the clean device value times
+    # 1.1 in its error (1 - PCC, NRMSE, |gain - 1|), rounded up to two significant digits: PCC 0.99982, NRMSE 0.0190,
+    # gain 0.9994. The PCC floor fails the picks' softmax scores left un-renormalized (0.9875); the block's output
+    # scaled x0.97 / x1.03 keeps PCC 0.99982 and fails NRMSE (0.037 / 0.036) and gain (0.968 / 1.030).
     "mistral_large_4": BlockModel(
         "mistral_large_4",
         MistralLarge4Config,
         _ml4_weights,
         _ml4_reference,
-        pcc=0.99,
-        nrmse=0.025,
-        gain_tolerance=0.01,
+        pcc=0.9998,
+        nrmse=0.021,
+        gain_tolerance=0.00065,
     ),
 }
 
