@@ -5,7 +5,10 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
+#include "internal/local_mem/address_access.h"
 
 #include "ttnn/operations/ccl/common/kernels/moe_utils.hpp"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
@@ -13,29 +16,22 @@
 using namespace tt::data_movement::common;
 
 void kernel_main() {
-    constexpr uint32_t routing_weights_dfb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t local_weights_idxs_dfb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t local_weights_dfb_id = get_compile_time_arg_val(2);
-    constexpr uint32_t num_cluster_experts = get_compile_time_arg_val(3);
-    constexpr uint32_t num_non_zero_per_device = get_compile_time_arg_val(4);
-    constexpr uint32_t weight_datum_size_bytes = get_compile_time_arg_val(5);
+    constexpr uint32_t num_cluster_experts = get_arg(args::num_cluster_experts);
+    constexpr uint32_t num_non_zero_per_device = get_arg(args::num_non_zero_per_device);
+    constexpr uint32_t weight_datum_size_bytes = get_arg(args::weight_datum_size_bytes);
     constexpr uint32_t local_weights_page_size_bytes = weight_datum_size_bytes * num_cluster_experts;
 
-    constexpr auto local_weights_args = TensorAccessorArgs<6>();
     using weight_addr_t = ByteSizeAddressType<weight_datum_size_bytes>::type;
 
-    const auto local_weights_base_address = get_arg_val<uint32_t>(0);
-
-    const auto local_weights_addrgen = TensorAccessor(local_weights_args, local_weights_base_address);
+    const auto local_weights_addrgen = TensorAccessor(tensor::local_weights);
 
     Noc noc;
-    DataflowBuffer local_weights_dfb(local_weights_dfb_id);
-    DataflowBuffer routing_weights_dfb(routing_weights_dfb_id);
-    DataflowBuffer local_weights_idxs_dfb(local_weights_idxs_dfb_id);
+    Scratchpad<weight_addr_t> local_weights_sp(scratch::local_weights);
+    DataflowBuffer routing_weights_dfb(dfb::routing_weights);
+    DataflowBuffer local_weights_idxs_dfb(dfb::local_weights_idxs);
 
-    local_weights_dfb.reserve_back(1);
-    const uint32_t local_weights_l1_addr = local_weights_dfb.get_write_ptr();
-    local_weights_dfb.push_back(1);
+    const uint32_t local_weights_l1_addr =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(local_weights_sp.local_mem()));
 
     fill_with_val<weight_addr_t>(local_weights_l1_addr, num_cluster_experts, 0u);
 
@@ -60,5 +56,8 @@ void kernel_main() {
         local_weights_page_size_bytes,
         {.offset_bytes = 0},
         {.page_id = 0, .offset_bytes = 0});
+    // Popped while the output write is in flight: after its barrier they add ~25 ns to the op on BH.
+    routing_weights_dfb.pop_front(1);
+    local_weights_idxs_dfb.pop_front(1);
     noc.async_write_barrier();
 }
