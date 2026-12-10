@@ -41,6 +41,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "tt_metal/fabric/hw/inc/saturn/address_patcher.hpp"
+#include "tt_metal/fabric/hw/inc/saturn/route_translation.hpp"
 #include "tt_metal/fabric/hw/inc/saturn/router_types.hpp"
 #include "tt_metal/fabric/hw/inc/saturn/soft_dma_interface.hpp"
 
@@ -91,8 +92,15 @@ AddressTable make_mock_address_table(uint32_t num_modules);
 // Mock modules have a single cluster.
 ClusterOfNoc mock_cluster_of_noc(MockModuleAxis axis);
 
+// `topology` is the logical shape the linear and mesh fabric APIs name nodes in (route_translation.hpp), written into
+// every worker connection record. Its num_nodes must equal num_modules; left empty (num_nodes == 0) it defaults to a
+// 1 x num_modules line that does not wrap.
 SaturnRouterBuildResult build_saturn_router(
-    tt::tt_metal::IDevice* device, MockModuleAxis axis, uint32_t num_modules, bool common_queue_enabled);
+    tt::tt_metal::IDevice* device,
+    MockModuleAxis axis,
+    uint32_t num_modules,
+    bool common_queue_enabled,
+    LogicalTopology topology = {});
 
 RouterStatus read_saturn_router_status(
     tt::tt_metal::IDevice* device, const SaturnRouterBuildResult& build, uint32_t module);

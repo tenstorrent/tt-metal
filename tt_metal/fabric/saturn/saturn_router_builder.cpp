@@ -140,10 +140,24 @@ std::map<std::string, std::string> saturn_worker_defines() {
 }
 
 SaturnRouterBuildResult build_saturn_router(
-    tt::tt_metal::IDevice* device, MockModuleAxis axis, uint32_t num_modules, bool common_queue_enabled) {
+    tt::tt_metal::IDevice* device,
+    MockModuleAxis axis,
+    uint32_t num_modules,
+    bool common_queue_enabled,
+    LogicalTopology topology) {
     TT_FATAL(
         num_modules >= 2 && num_modules <= max_mock_modules(device, axis),
         "Saturn mock: {} modules does not fit the grid",
+        num_modules);
+    if (topology.num_nodes == 0) {
+        topology = line_topology(num_modules, /*ring=*/false);
+    }
+    TT_FATAL(
+        is_valid_topology(topology) && topology.num_nodes == num_modules,
+        "Saturn mock: logical shape {} x {} (wrap {:#x}) does not describe {} modules",
+        topology.ns_dim,
+        topology.ew_dim,
+        topology.wrap,
         num_modules);
     const uint32_t per_module = cores_per_module(device, axis);
     TT_FATAL(per_module >= 2, "Saturn mock: a module needs a DE and at least one worker");
@@ -252,6 +266,10 @@ SaturnRouterBuildResult build_saturn_router(
                     .publish_counter = static_cast<uint32_t>(l.published + w * kPublishCounterStride),
                     .published = 0,
                     .local_node = m,
+                    .num_nodes = topology.num_nodes,
+                    .mesh_ew_dim = topology.ew_dim,
+                    .mesh_ns_dim = topology.ns_dim,
+                    .mesh_wrap = topology.wrap,
                     .reserved = {},
                     .header_staging = {},
                 };
