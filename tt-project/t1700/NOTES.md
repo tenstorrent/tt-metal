@@ -1,44 +1,58 @@
-# Task 1700 notes (state at 09:35 EST 2026-12-10, run 6579)
+# Task 1700 notes (state at 12:40 EST 2026-12-10, run 6602)
+
+D = /home/smarton/fasth3/data/t1700. Tree = ltx-rt d9649bb06011. Commits: cf2f2deacd47 (renamed copy of task 1693's
+toolkit), df7771699a71 (arm list; RULE.md final, never edit it), e87b49023fa9 (vb44.sh).
 
 ## Done
-- Step 0: stop line not hit (arm C - stock: imaging quality -0.0028/-0.0056/-0.0058, motion smoothness
-  -0.0008/-0.0009/-0.0005 on seeds 44/42/43). Spend of tasks 1491+1686+1692+1694+1693 = $182.71 (re-read 1693 at hand-off).
-- Commit 1 (cf2f2deacd47): pure renamed copy of task 1693's toolkit.
-- Commit 2 (this one): the arm list. New arms lofi-456 (E, key 4,5,6) and lofi-3456 (F, key 3,4,5,6); block letters
-  E and F; stages e1 (scene 1 `mos-n243-f6-t`, seeds 44 42 43: fl1700a-stock, fl1700a-lofi-456, fl1700a-lofi-3456,
-  then the stock gate against task 1693's stock, latent + frames + audio) and e2 (second scene `sc1s-n243-f6-t` of the
-  lane's cases file, coordinator update 08:49 EST: fl1700d-stock, -lofi-56, -lofi-456, -lofi-3456, seeds
-  SEEDS1700B default "44 42"; a data read, no rule table; a job that ends with clips missing does not fail the chain);
-  seconds plan default `A C E F A C E F`; look folder default /home/smarton/fasth3/private/flash-look-1210b;
-  bgsheet1700.py touches the shared sheet only with --sheet. RULE.md is final with this commit: never edit it.
-- Checks: selftest1700.py all ok; dry1700.sh chain all ok; bash -n and ttp killscan clean; the CPU job-body dry run
-  reached 41 ok, 0 miss before its 280 s timeout (cases C D E G not reached).
+- Step 0: stop line not hit. Spend of tasks 1491+1686+1692+1694+1693 = $182.71 (re-read 1693 at hand-off).
+- Device jobs (3 of 4 used, each under 600 s):
+  1. e1, yyz2-c21u08, k1700e11-143838, 415 s, 09:38-09:45 EST: scene 1 stock, E, F on seeds 44 42 43.
+     Stock equals task 1693's stock byte for byte on all three seeds (latent, frames, audio): $D/post/STOCK-EQ.txt.
+  2. s1, yyz2-d30u08, k1700s11-143931, 434 s, 09:39-09:46 EST: seconds blocks A C E F A C E F.
+  3. e2, yyz2-c21u08, k1700e21-171645, 12:19-12:28 EST, 512 s by the chain's clock: scene 2 stock, C, E, F on seeds
+     44 42. Arms stock, lofi-56, lofi-456 r=0; lofi-3456 lost its ssh at 481 s (route to the Beanfield boxes dropped
+     12:27-12:31 EST: `ssh: connect to host 127.0.0.1 port 2244: Connection refused`) but ran on on the box.
+     (k1700e21-170341 before it: rc=255 after 16 s, never reached the box, not a device job.)
+- Seconds ($D/post/SEC-fl1700s-blocks.txt, steady clips): stock 13.860 s; C (5,6) 13.234, saves 0.626; E (4,5,6)
+  12.887, saves 0.974; F (3,4,5,6) 12.552, saves 1.308. Dense forward 2.0366 s in stock; in the LoFi arms the dense
+  forwards are +16.8/+17.2/+17.2 ms (C/E/F) against stock's same forwards: over the rule's 10 ms, name it. LoFi forward
+  1.713-1.715 s. Reconcile E: 3 x 2.053 + 3 x 1.713 = 11.298 forwards; + text 0.003, set-up 0.079, after 0.014, audio
+  0.058, decode 1.384, rest 0.051 = 12.887. Block call mean / 1-minute load: A1 13.840/8.5, C1 13.234/6.4, E1 12.857/6.6,
+  F1 12.538/9.0, A2 13.890/7.8, C2 13.235/9.3, E2 12.916/8.7, F2 12.566/9.5. Gap to 8.0 s: stock 5.86, E 4.89, F 4.55.
+  Earlier A/Bs: task 1693 C saved 0.64 s; task 1686 forward 6 alone 0.18-0.22 s.
+- Picture, seeds 42 and 43 ($D/post/RULE-fl1700a-lofi-{456,3456}-vs-fl1700a-stock.txt): no seed read of E or F over the
+  allowance. E: PSNR min 38.63/37.06 dB, PCC frames 0.9983/0.9976, audio cosine 0.9879/0.9816, background ratio
+  1.056/1.021. F: PSNR min 29.24/28.17 dB, PCC frames 0.9849/0.9809, audio cosine 0.7945/0.9536, background ratio
+  1.009/0.955. Seed 44's rows come from the chain's `pic` stage (its frames were refetched).
+- By-eye read ($D/post/EYE.md, made before any RULE table was opened; blind, fresh readers, key $D/eye-key.json): E and
+  F same as stock on seeds 44, 42, 43; a side-swapped control showed the one "busier" call followed the sheet side.
+- Notes sent: `FIRST:` 12:28 EST; `ttp obligation progress o569` 12:28 EST (next by 14:28 EST).
 
-## Launched 09:30-09:32 EST (run 6579; commit 2 is df7771699a71)
-- yyz2-c21u08: detach `t1700-pic2` = `chain1700.sh e1 pic e2 pic` (2 device jobs), LOCKMAX1700=7200.
-  The first try (`t1700-pic`) ended CHAIN_FAIL in 2 s before any box was touched: both chains started together and
-  raced on the local tree copy (chain1700.sh:296-300, `rm -rf` + `git archive | tar -x` with no lock). The copy that
-  stayed, /home/smarton/fasth3/data/t1700/stage/tree-d9649bb06011, was compared with `git archive | tar --compare`:
-  no content difference, 14910 files. Start chains one after the other, not together.
-- yyz2-d30u08: detach `t1700-sec` = `chain1700.sh s1` (1 device job; blocks A C E F A C E F). 1 job spare of 4.
-- Both wait for the lane lock at the `_stage` step (c21u08 held by ttproject task 11540, d30u08 by tt-buddy task 4670).
-- Logs: tt-project/state/runs/6579/t1700-pic2.log, t1700-sec.log; chain folders /home/smarton/fasth3/data/t1700/chain/<box>.
-- Ended? `ttp detach --check tt-project/state/runs/6579/t1700-pic2.rc` (and `…/t1700-sec.rc`).
-- Change ledger: #9086 (yyz2-c21u08), #9087 (yyz2-d30u08), #9088 (yyz2-c31u02, the rows folder); the look folder's
-  entry is still to add when it is built.
-- Spend at hand-off of run 6579: about $25 of $50. Keep the next runs lean (no wide subagent edits).
+## Running (detached under run 6602; logs and .rc in tt-project/state/runs/6602/)
+- `t1700-pic3` = `chain1700.sh e1 e2 pic` (pid 463985): at 12:35 EST waiting for the yyz2-c21u08 lock (held by
+  ttproject task 11540) to pack the four scene-2 arms on the box, then fetch, then `pic`: E and F with seed 44 (about
+  17 min a pair), three scene-2 pairs (about 35 min each). Expect its end 2 to 2.5 h after `pic` starts.
+- `t1700-vba` = `fasth3-score --list $D/post/vb/vb-list-a.txt` (18 rows, seeds 42 43, on yyz2-c31u02).
+- `t1700-vbb` = `vb44.sh <pic3 log> <vba rc>`: waits for F's seed-44 rows and for list a, then scores the 9 seed-44 rows
+  ($D/post/vb/vb-list-b.txt).
+- Ended? `ttp detach --check tt-project/state/runs/6602/t1700-pic3.rc …/t1700-vba.rc …/t1700-vbb.rc`.
+- Change ledger: #9086 (yyz2-c21u08), #9087 (yyz2-d30u08), #9088 (yyz2-c31u02 rows folder); the look folder's entry
+  is still to add.
 
-## Next steps (after the chains end)
-1. Read $D/chain/<box>/ logs (D=/home/smarton/fasth3/data/t1700): CHAIN_DONE or CHAIN_FAIL; post/STOCK-EQ.txt must say
-   equal before e1's rows count. A stage "not done after 1 jobs": send it again once with the spare job.
-2. By-eye read FIRST (coordinator update C): a fresh subagent plays the pair videos (dense frame sequence over the whole
-   clip plus the difference video) before any numbers table is opened; the rows say how it was made.
-3. Picture rows per arm and seed from post/RULE-<arm>-vs-fl1700a-stock.txt (quote only RULE tables: the QUAL tables
-   carry task 1634's HOLD/MISS words, qual1700.sh:386-571, which must not reach my rows; update B). `FIRST:` note.
-4. Second scene: `bgsheet1700.py` block (still share and ratio_own of C, E, F against fl1700d-stock), `BACKGROUND:` note.
-5. VBench: `ttp detach t1700-vb --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list FILE`
-   (F not scored if E misses the picture rule on 2+ seeds); vbrows1700.py.
-6. Seconds: sec1700.py on the blocks job (steady clips, host load per block, dense forwards' ms); gap to 8.0 s; reconcile.
-7. look1700.py -> /home/smarton/fasth3/private/flash-look-1210b; `ttp machines change add` for it; `ROWS` note.
-8. Update B: trim dead parts (stagebuild1700.sh, LightX2V/HyperFlow branches in drive_flash1700.py, 1634 path in
-   rows1700.sh/qual1700.sh) if under 15 min, else list them. `ttp obligation receipt o569`. result.json with `message`.
+## Next steps (at the wake)
+1. Chain log: CHAIN_DONE or CHAIN_FAIL (a failed job: quote its last 20 log lines and first error line). If the fetch
+   shows scene-2 lofi-3456 clips missing, the one spare device job may redo that arm (600 s at most, under the lock).
+2. Cells e-picture, f-picture from the RULE files with seeds 44 42 43 (RULE tables only; no HOLD/MISS words of
+   qual1700.sh). Pass = picture rule holds on 3 of 3 seeds.
+3. `python3 tt-project/t1700/bgsheet1700.py` (no option) -> rows/BACKGROUND.txt; `BACKGROUND:` note: per arm C, E, F and
+   seed 44, 42 the still share against stock's and the rule's background ratio, inside or outside by the sheet's rule.
+4. `python3 tt-project/t1700/vbrows1700.py` -> rows/VBENCH.txt; cells e-vbench, f-vbench (miss: imaging quality more
+   than 0.004 lower or motion smoothness more than 0.001 lower than stock, per seed). A list that ended 75 with
+   `route none`: wait on `tt-project/harness/bin/fasth3-score-bean up`, then run the list again (it resumes).
+5. `python3 tt-project/t1700/look1700.py` -> /home/smarton/fasth3/private/flash-look-1210b; copy $D/post/EYE.md into its
+   rows as READS.md if the script did not; `ttp machines change add` for the folder.
+6. `ROWS` note (seconds, VBench, the folder); `ttp obligation receipt o569`.
+7. Update B: trim dead parts (stagebuild1700.sh, LightX2V/HyperFlow branches in drive_flash1700.py, task 1634's path
+   and words in rows1700.sh/qual1700.sh) if under 15 min, else list them in the hand-off.
+8. result.json with `message` for the chat: per arm pass/miss per seed, seconds saved, the largest set of LoFi forwards
+   that holds the rule, gap to 8.0 s, the open condition (the user's look at the pairs, message id 1701; no arm on).
