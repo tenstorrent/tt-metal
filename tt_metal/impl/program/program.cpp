@@ -1063,19 +1063,13 @@ std::vector<detail::KernelMeta> experimental::collect_kernel_meta(
     return program.impl().collect_kernel_meta(&mesh_device);
 }
 
-CoreRangeSet experimental::GetKernelCores(const Program& program, HalProgrammableCoreType core_type) {
-    return program.impl().kernel_cores(core_type);
-}
+CoreRangeSet experimental::GetKernelCores(const Program& program) { return program.impl().tensix_kernel_cores(); }
 
-CoreRangeSet ProgramImpl::kernel_cores(HalProgrammableCoreType core_type) const {
-    // A core type this architecture lacks, such as DISPATCH on Wormhole and Blackhole, has no kernels. The HAL gives it
-    // index -1, which as a uint32_t is past the end of kernels_, so the check below returns no cores.
-    const uint32_t index = MetalContext::instance(context_id_).hal().get_programmable_core_type_index(core_type);
+CoreRangeSet ProgramImpl::tensix_kernel_cores() const {
+    const uint32_t index =
+        MetalContext::instance(context_id_).hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
     CoreRangeSet cores;
-    if (index >= kernels_.size()) {
-        return cores;
-    }
-    for (const auto& [handle, kernel] : kernels_[index]) {
+    for (const auto& [handle, kernel] : kernels_.at(index)) {
         cores = cores.merge(kernel->core_range_set());
     }
     return cores;
