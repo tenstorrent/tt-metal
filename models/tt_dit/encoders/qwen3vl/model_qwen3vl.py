@@ -59,11 +59,12 @@ class Qwen3VlContext:
     # One program set for every sequence length up to `kv_gather_capacity`, bar the 1D matmul and the attention
     # chunk up to their row limits; inputs arrive split per chip.
     dynamic_length: bool = False
-    # True: hidden states (and deepstack rows) are [batch, 1, seq, hidden] through the decoder layers and come out as
-    # [batch, seq, hidden]. False: they stay [batch, seq, hidden].
+    # True: hidden states (and the deepstack rows) are [batch, 1, seq, hidden] through the decoder layers, squeezed
+    # back at the output. False: they stay [batch, seq, hidden].
     rank4_hidden_states: bool = False
-    # True: RoPE runs as the fused rotary_embedding_llama on the adjacent-pair layout, with the q/k projection and q/k
-    # norm weights permuted to match at load (batch 1 only). False: the unfused half-split RoPE of `_apply_rope`.
+    # True: the q/k projection and q/k norm weights and the cos/sin tables use the adjacent-pair layout and RoPE
+    # runs as the fused rotary_embedding_llama (batch 1 only). False: half-split layout and the unfused RoPE of
+    # `_apply_rope`.
     fused_rope: bool = False
 
     def __post_init__(self) -> None:
@@ -1050,10 +1051,10 @@ def _apply_rope(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor, rotate_half)
     # Half-split RoPE (rotate_half), matching the HF reference layout directly. Holds PCC >=0.99
     # (real weights) and 0.9899-0.9953 per tapped layer (random init, bf16 error over 36 layers).
     #
-    # `fused_rope` instead permutes Q/K + cos/sin to the interleaved (adjacent-pair) layout of the
-    # fused ttnn.experimental.rotary_embedding_llama (rope_halfsplit_to_interleaved*): the q/k
-    # projection rows, the q/k norm weights and `create_rope_tensors` change together -- mixing the
-    # two layouts regresses PCC silently.
+    # Used when `fused_rope` is False. When it is True, Q/K + cos/sin are permuted to the interleaved
+    # (adjacent-pair) layout of the fused ttnn.experimental.rotary_embedding_llama
+    # (rope_halfsplit_to_interleaved*) instead: the q/k projection rows, the q/k norm weights and
+    # `create_rope_tensors` change together -- mixing the two layouts regresses PCC silently.
     return x * cos + rotate_half(x) * sin
 
 
@@ -1250,7 +1251,8 @@ def create_rope_tensors(
     interleaved: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`(cos, sin)` of shape `(batch, 1, seq, head_dim)` for the decoder's rotary embedding, in the half-split layout.
-    An encoder built with `fused_rope` takes the adjacent-pair tables of its `create_rope_tensors` method instead.
+    An encoder built with `fused_rope=False` takes these; one built with `fused_rope=True` takes the adjacent-pair
+    tables of its `create_rope_tensors` method instead.
 
     Args:
         position_ids: `(3, batch, sequence_length)` from [`mrope_position_ids`]. Defaults to the token

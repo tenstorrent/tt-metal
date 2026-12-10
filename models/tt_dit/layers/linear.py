@@ -746,9 +746,10 @@ class RowParallelLinear(Module):
     ) -> ttnn.Tensor:
         """Fused RowParallel matmul + reduce-scatter + addcmul at the RS final write step.
 
-        ``num_links`` overrides the CCL manager's on a Ring axis (``topology`` may only restate Ring). The fused op is
-        Ring only, so on a Linear axis (see ``CCLManager.axis_topology``) this runs matmul + reduce-scatter, then the
-        addcmul, and refuses both overrides; a 2-chip axis also refuses ``topology=Ring``.
+        ``topology`` / ``num_links`` None (default): the CCL manager's reduce-scatter topology on this axis and its
+        link count. Set on a Ring axis: ``num_links`` overrides the manager's and ``topology`` may only restate Ring.
+        The fused op is Ring only, so on a Linear axis (see ``CCLManager.axis_topology``) this runs matmul +
+        reduce-scatter, then the addcmul, and refuses both overrides; a 2-chip axis also refuses ``topology=Ring``.
 
         Computes: output = addcmul_a + scalar * rs_result * addcmul_b
 

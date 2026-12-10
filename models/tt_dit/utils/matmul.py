@@ -702,8 +702,9 @@ def get_matmul_config(
         default_block_size: The default block size to use if no config is found.
         use_heuristic: Whether to use the heuristic blocking algorithm.
         num_k_shards: The number of shards. If set, we will use the nearest blocking algorithm.
-        shape_table: Whether the minimal_matmul exact-shape rows (matmul_shape_configs) apply. Callers that feed the
-            config to another op (all_gather_minimal_matmul_async) pass False.
+        shape_table: True (default): a minimal_matmul exact-shape row (matmul_shape_configs) for this shape wins.
+            False: those rows are skipped; for callers that feed the config to another op
+            (all_gather_minimal_matmul_async).
 
         Algorithm order:
             - Default block size

@@ -911,8 +911,9 @@ class CCLManager:
         )
 
     def _ring_axes(self) -> tuple[bool, ...]:
-        """Per mesh axis, whether its wrap-around link is wired: the rule the CCL ops resolve Ring by. Asked only of a
-        Ring manager on a single-host 2-D mesh with fabric; otherwise every axis longer than 2 chips counts as a ring.
+        """Per mesh axis, True if its wrap-around link is wired (the CCL ops run Ring there), False if not (they
+        resolve Ring to Linear): the rule the CCL ops resolve Ring by. Asked only of a Ring manager on a single-host
+        2-D mesh with fabric; otherwise every axis longer than 2 chips counts as a ring (True).
         Runs once at construction, outside any trace capture."""
         shape = tuple(self.mesh_device.shape)
         if (
@@ -935,9 +936,9 @@ class CCLManager:
             ttnn.deallocate(probe)
 
     def axis_topology(self, mesh_axis: int | None, topology: ttnn.Topology | None = None):
-        """The topology of a CCL along `mesh_axis` (`topology`, default the manager's): Linear on an axis of a Ring
-        manager with no wired wrap-around link (a 2-chip axis, or a slice of a longer ring), as the ops resolve it;
-        every other axis keeps `topology`.
+        """The topology of a CCL along `mesh_axis` (`topology`; None (default) means the manager's). Ring on an axis
+        with no wired wrap-around link (a 2-chip axis, or a slice of a longer ring) becomes Linear, as the ops resolve
+        it; every other axis, and every Linear topology, is returned unchanged.
 
         It matters where Python acts on the answer before any op runs: the reduce-scatter ping-pong buffers and the
         Ring-only fused matmul + reduce-scatter. The CCL ops re-resolve the topology they are given themselves."""
