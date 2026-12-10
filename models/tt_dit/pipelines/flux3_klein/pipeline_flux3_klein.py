@@ -68,8 +68,6 @@ from .upsampler_flux3_klein import Flux3KleinSharedUpsampler, reserve_upsampler_
 from .weights_flux3_klein import resolve_weights_dir
 
 SIZES = tuple(side for side, _ in FLUX3_KLEIN_SERVING_SIZES)
-# Images of the smallest size decoded as one VAE batch: 4 hold the activations of one image of the next size
-DECODE_BATCH_MAX = 4
 DEFAULT_SIZE = FLUX3_KLEIN_DEFAULT_SIZE[0]
 MAX_REFERENCES = FLUX3_KLEIN_MAX_REFERENCES
 MATCH_MAX_PIXELS = FLUX3_KLEIN_REFERENCE_MAX_PIXELS
@@ -237,16 +235,14 @@ class Flux3KleinPipeline:
         upsample: bool = False,
         free_other_sizes: bool = False,
         text_batch: int = 1,
-        decode_batch: int = 1,
         trace: bool = False,
     ) -> None:
         """``text_batch`` > 1 lets `serve` encode up to that many queued prompts at once, one per sequence-parallel row.
-        ``decode_batch`` > 1 lets `serve` decode up to that many queued images of the smallest size as one VAE batch.
         With ``upsample``, the prompt upsampler shares the first chip of ``mesh_device``, which must be opened
         with upsampler_flux3_klein.SHARED_MESH_PARAMS, and every prompt is rewritten before it is encoded. With
         ``free_other_sizes``, a request of another size than the last one frees the CCL pairs and plans only other sizes
         used (rebuilt on their next request), so a DP4 group holds one size's working set, not every size's. ``trace``
-        runs a text-only distilled request as one replayed trace and sets ``text_batch`` and ``decode_batch`` to 1."""
+        runs a text-only distilled request as one replayed trace and sets ``text_batch`` to 1."""
         self._upsampler_ranges = reserve_upsampler_ranges(mesh_device) if upsample else None
         self._device = mesh_device
         self._sp_axis = sp_axis
@@ -319,18 +315,15 @@ class Flux3KleinPipeline:
         if not 0 < text_batch <= mesh_shape[sp_axis]:
             raise ValueError(f"text_batch {text_batch} must be 1 to the {mesh_shape[sp_axis]} sequence-parallel rows")
         self._text_batch = text_batch
-        if not 0 < decode_batch <= DECODE_BATCH_MAX:
-            raise ValueError(f"decode_batch {decode_batch} must be 1 to {DECODE_BATCH_MAX}")
-        self._decode_batch = decode_batch
         # `trace`: a text-only distilled request (no reference, no cache) runs as ONE replayed trace (prompt encoder,
         # every denoise step, VAE decode and uint8), one per text layout, so the host issues a handful of commands per
-        # image instead of ~10k ops. The mesh must have a trace region (TRACE_REGION_BYTES). Batched text encodes and
-        # decodes are eager-only: with `trace` they are off, so nothing allocated between replays outlives a request.
+        # image instead of ~10k ops. The mesh must have a trace region (TRACE_REGION_BYTES). Batched text encodes are
+        # eager-only: with `trace` they are off, so nothing allocated between replays outlives a request.
         self._trace = trace
         self._traces: OrderedDict[tuple, tuple[Tracer, Flux3KleinPlan]] = OrderedDict()
         self._trace_scalars: dict[tuple[str, int], list] = {}
         if trace:
-            self._text_batch = self._decode_batch = 1
+            self._text_batch = 1
 
     @classmethod
     def create(
@@ -379,14 +372,6 @@ class Flux3KleinPipeline:
                 [tokens] * batch, [rope] * batch, self._sp_axis, self._ccl_managers[0]
             ):
                 ttnn.deallocate(text[0])
-        if self._decode_batch > 1 and SIZES[0] in sizes:
-            model = next(iter(self._transformers))
-            request = Flux3KleinRequest(WARMUP_PROMPT, model=model, width=SIZES[0], height=SIZES[0], seed=0, steps=2)
-            runs = []
-            for _ in range(self._decode_batch):
-                prepared = self._prepare(request, None)
-                runs.append((prepared, *self._denoised(prepared)))
-            self._decode_rows(runs)
 
     def validate_request(self, request: Flux3KleinRequest) -> None:
         if request.model not in self._transformers:
@@ -413,8 +398,7 @@ class Flux3KleinPipeline:
         received and prepared (references, tokens, noise) on a helper thread while one runs, and each image is built and
         emitted on another, so the device does not wait for the host between queued requests. With `text_batch` > 1 the
         prepared requests of the shortest text bucket are encoded up to that many at once, one per sequence-parallel
-        row. With `decode_batch` > 1 denoised images of the smallest size wait, up to that many, for one batched decode
-        while more requests are queued."""
+        row."""
         if self._upsampler is not None:
             raise ValueError("serve needs the upsampler off: it runs on this pipeline's device")
         prepared: queue.SimpleQueue = queue.SimpleQueue()
@@ -438,23 +422,13 @@ class Flux3KleinPipeline:
                 result = e
             emit(result)
 
-        ready, done, pending = deque(), False, []
-
-        def decode_pending() -> None:
-            for run in self._decode_rows(pending):
-                if isinstance(run, Exception):
-                    out.submit(emit, run)
-                else:
-                    out.submit(answer, run)
-            pending.clear()
+        ready, done = deque(), False
 
         # a daemon: if this loop raises, the caller closes the connection while the receiver may still wait on it
         threading.Thread(target=receive_all, name="flux3_klein_ahead", daemon=True).start()
         with ThreadPoolExecutor(1, thread_name_prefix="flux3_klein_emit") as out:
             while ready or not done:
                 if not ready:
-                    if pending and prepared.empty():
-                        decode_pending()
                     while not done and (not ready or len(ready) < self._text_batch):
                         try:
                             item = prepared.get(block=not ready)
@@ -466,30 +440,13 @@ class Flux3KleinPipeline:
                     ready = self._encode_rows(ready)
                     continue
                 item = ready.popleft()
-                batched = (
-                    isinstance(item, _Prepared)
-                    and self._decode_batch > 1
-                    and item.request.width == SIZES[0]
-                    and not self._traceable(item)
-                )
-                if pending and not batched:
-                    decode_pending()
                 if isinstance(item, Exception):
                     out.submit(emit, item)
                     continue
                 try:
-                    if batched:
-                        pending.append((item, *self._denoised(item)))
-                    else:
-                        out.submit(answer, self._run(item))
+                    out.submit(answer, self._run(item))
                 except Exception as e:  # noqa: BLE001
-                    if pending:
-                        decode_pending()
                     out.submit(emit, e)
-                if len(pending) == self._decode_batch:
-                    decode_pending()
-            if pending:
-                decode_pending()
         if failed:
             raise failed[0]
 
@@ -551,7 +508,7 @@ class Flux3KleinPipeline:
             return self._run_traced(prepared)
         # the eager path may allocate long-lived buffers (plans, CCL pairs) a replay would overwrite
         self._release_traces()
-        return self._decode_rows([(prepared, *self._denoised(prepared))])[0]
+        return self._decode(prepared, *self._denoised(prepared))
 
     def _traceable(self, prepared: _Prepared) -> bool:
         request = prepared.request
@@ -764,35 +721,25 @@ class Flux3KleinPipeline:
         timings["denoise"] = time.time() - t0
         return state, cached_steps
 
-    def _decode_rows(self, runs: list[tuple[_Prepared, ttnn.Tensor, int]]) -> list[tuple[_Prepared, torch.Tensor, int]]:
-        """The images of denoised requests of one size as `[size, size * 3]` uint8 rows on the host; frees the states.
-        More than one are decoded as one VAE batch of `decode_batch` (a short batch repeats its last state); a failed
-        batch becomes each request's answer."""
-        size, n = runs[0][0].request.width, len(runs)
-        states = [state for _, state, _ in runs]
+    def _decode(
+        self, prepared: _Prepared, state: ttnn.Tensor, cached_steps: int
+    ) -> tuple[_Prepared, torch.Tensor, int]:
+        """The image of a denoised request as `[size, size * 3]` uint8 rows on the host; frees the state."""
         try:
             t0 = time.time()
-            batch = states[0] if n == 1 else states + states[-1:] * (self._decode_batch - n)
-            decoded = self._vae.decode(batch, size=size)
+            decoded = self._vae.decode(state, size=prepared.request.width)
             ttnn.synchronize_device(self._device)
-            decode = (time.time() - t0) / n
+            prepared.timings["decode"] = time.time() - t0
 
             t0 = time.time()
             u8 = image_to_uint8(decoded)
             rows = tensor.to_torch(u8, mesh_axes=[None, self._vae.h_axis, self._vae.w_axis])
             ttnn.deallocate(u8)
             ttnn.deallocate(decoded)
-        except Exception as e:  # noqa: BLE001
-            if n == 1:
-                raise
-            return [e] * n
         finally:
-            for state in states:
-                ttnn.deallocate(state)
-        to_host = (time.time() - t0) / n
-        for prepared, _, _ in runs:
-            prepared.timings["decode"], prepared.timings["to_host"] = decode, to_host
-        return [(prepared, rows[i], cached_steps) for i, (prepared, _, cached_steps) in enumerate(runs)]
+            ttnn.deallocate(state)
+        prepared.timings["to_host"] = time.time() - t0
+        return prepared, rows[0], cached_steps
 
     def _result(self, prepared: _Prepared, rows: torch.Tensor, cached_steps: int) -> Flux3KleinResult:
         request, timings, size = prepared.request, prepared.timings, prepared.request.width

@@ -155,9 +155,9 @@ class Flux3KleinVae:
             for t in (self._bn_std, self._bn_mean)
         )
 
-    def decode(self, state: ttnn.Tensor | list[ttnn.Tensor], *, size: int) -> ttnn.Tensor:
-        """Decode the SP-sharded fp32 latent state of a size x size image, or a list of them as one batch, to
-        [n, size, size, 3] images with their rows sharded over `h_axis` and their columns over `w_axis`."""
+    def decode(self, state: ttnn.Tensor, *, size: int) -> ttnn.Tensor:
+        """Decode the SP-sharded fp32 latent state of a size x size image to a [1, size, size, 3] image with its rows
+        sharded over `h_axis` and its columns over `w_axis` (the decoder's fused GroupNorm takes a batch of 1)."""
         h = w = size // (SCALE * PATCH)
         h_factor, w_factor = (int(self._device.shape[axis]) for axis in (self.h_axis, self.w_axis))
         if h % h_factor or w * PATCH % w_factor:
@@ -167,26 +167,18 @@ class Flux3KleinVae:
         decoder = self._decoder
         std, mean = self._bn_device
 
-        latents = []
-        for s in state if isinstance(state, list) else [state]:
-            unnormalized = ttnn.multiply(s, std)
-            ttnn.add_(unnormalized, mean)
-            z = ttnn.typecast(unnormalized, ttnn.bfloat16)
-            ttnn.deallocate(unnormalized)
-            gathered = self._dit_ccl.all_gather(z, dim=1, mesh_axis=self._dit_sp_axis, use_hyperparams=True)
-            ttnn.deallocate(z)
-            rows = ttnn.to_layout(gathered, ttnn.ROW_MAJOR_LAYOUT)
-            ttnn.deallocate(gathered)
-            if rows.shape[1] != h * w:
-                sliced = ttnn.slice(rows, [0, 0, 0], [1, h * w, LATENT_CHANNELS])
-                ttnn.deallocate(rows)
-                rows = sliced
-            latents.append(rows)
-        rows = latents[0]
-        if len(latents) > 1:
-            rows = ttnn.concat(latents, dim=0)
-            for latent in latents:
-                ttnn.deallocate(latent)
+        unnormalized = ttnn.multiply(state, std)
+        ttnn.add_(unnormalized, mean)
+        z = ttnn.typecast(unnormalized, ttnn.bfloat16)
+        ttnn.deallocate(unnormalized)
+        gathered = self._dit_ccl.all_gather(z, dim=1, mesh_axis=self._dit_sp_axis, use_hyperparams=True)
+        ttnn.deallocate(z)
+        rows = ttnn.to_layout(gathered, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(gathered)
+        if rows.shape[1] != h * w:
+            sliced = ttnn.slice(rows, [0, 0, 0], [1, h * w, LATENT_CHANNELS])
+            ttnn.deallocate(rows)
+            rows = sliced
         n = rows.shape[0]
         parted = ttnn.mesh_partition(rows, dim=1, cluster_axis=self.h_axis, memory_config=rows.memory_config())
         ttnn.deallocate(rows)
