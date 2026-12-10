@@ -111,8 +111,8 @@ class Flux3KleinVae:
         # evenly; the masks keep that padding zero.
         latents = tensor.to_torch(state, mesh_axes=(None, self._dit_sp_axis, None))[:, :tokens]
         z = decoder.preprocess_and_unpatchify(latents, height=side, width=side)
-        masks = decoder.padding_masks(height=side, width=side)
-        out = decoder.forward(z, masks, decoder.padded_to_real_ratio(height=side, width=side), traced=False)
+        masks, ratio = decoder.padding(height=side, width=side)
+        out = decoder.forward(z, masks, ratio, traced=False)
         local_hw = decoder.output_hw((z.shape[1], z.shape[2]))
         ttnn.deallocate(z)
 
