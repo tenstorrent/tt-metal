@@ -7,23 +7,33 @@ CPU time) runs on one Blackhole chip as a single ttnn trace.
 
 | stage | where | 10 s clip |
 |---|---|---|
-| audio load + S3 tokenizer | host | ~50 ms |
+| audio load + S3 tokenizer | host | ~50-70 ms |
 | conformer encoder + 10 CFM Euler steps with classifier-free guidance | device (one trace) | ~310 ms |
-| HiFT vocoder | host | ~170 ms |
-| watermark | host | ~12 ms |
-| **total** | | **~0.55-0.65 s** (CPU reference: 3.7-4.3 s) |
+| HiFT: F0 + harmonic source + STFT, iSTFT | host | ~30 ms |
+| HiFT: conv stack (80 convs, Snake, polyphase upsamplers) | device (one trace) | ~50 ms |
+| watermark | host | ~14 ms |
+| **total** | | **~0.45-0.50 s** (CPU reference: 3.7-4.3 s) |
 
-Measured on an ai& Blackhole Galaxy host (one chip used), 10 s of speech, 10 s reference, steady state, through the HTTP
-server: 0.62-0.71 s. Other lengths (in-process): 2 s 0.37 s, 5 s 0.43 s, 15 s 0.75-0.85 s, 20 s 1.1 s, 30 s 2.1-2.6 s.
-A new reference voice costs one extra ~0.5 s (S3Gen `embed_ref` on the host), cached by content hash afterwards.
+Other lengths, steady state: 2 s 0.30 s, 5 s 0.36 s, 15 s 0.58 s, 20 s 0.79 s, 30 s 1.23 s. A new reference voice costs one
+extra ~0.5 s (S3Gen `embed_ref` on the host), cached by content hash afterwards.
 
-### What bounds it now
+### Floors (measured) and why 0.2 s is not reachable at full fidelity
 
-The device stage is 250-680 ms (2 s to 30 s of speech). The rest is host work, and the HiFT vocoder is the biggest piece:
-it is ~0.2-0.3 s for 10 s and grows faster than linearly, so clips over 12 s are decoded as overlapping 250-frame chunks in
-parallel (identical audio, SNR > 105 dB vs the full decode). Because HiFT saturates the host CPU, **concurrent requests do
-not speed each other up** (3 at once: ~2.2 s each). The next step is HiFT on device: `ttnn.conv1d` handles the dilated
-convolutions correctly (PCC 0.99999) at 1.3-2.1 ms per stage-3 conv, which projects to ~0.1 s for 10 s of speech.
+* **Flow stage.** `tests/latency_floor.py` runs the estimator's op graph (~800 ops) in a trace at several sequence
+  lengths: 6.8 ms/step at T=32 (no data, pure op latency), 10.5 at 128, 17.3 at 512, **27.7 at 1024** (the real length for
+  a 10 s clip with a 10 s prompt), 54 at 2048. Ten Euler steps therefore cost at least ~68 ms however fast the kernels
+  are, and ~21 ms/step of the real step is data-dependent. Matmuls run on 20-52 of 120 cores with default configs, so
+  that part can still shrink with sharded program configs and a CFG split over two chips (each worth roughly 50-100 ms),
+  but not below ~70 ms + compute (5.8 TFLOP per clip).
+* **Everything else** (tokenizer ~50, HiFT ~80, watermark ~14) is each tens of milliseconds and independent of the flow.
+  Summing per-stage floors gives ~0.15 s, which would need every stage at its floor at once; each step toward it is a
+  separate piece of work (tokenizer on device ~-40 ms, HiFT chunks over several chips ~-30 ms, CFG split ~-80 ms).
+
+### Quality levers that change the output (not enabled by default)
+
+`CB_STEPS=n` Euler steps (default 10) and `CB_PROMPT_S=s` seconds of reference prompt (default 10) scale the flow cost
+(sequence length and step count). Measured totals for 10 s of speech: 6 steps 0.38 s; 4 steps 0.32 s; 5 s prompt 0.44 s;
+6 steps + 5 s prompt 0.33 s; 4 steps + 3 s prompt 0.27 s. Their effect on voice similarity has not been evaluated.
 
 ## What is ported
 
@@ -36,6 +46,8 @@ convolutions correctly (PCC 0.99999) at 1.3-2.1 ms per stage-3 conv, which proje
 * `tt/flow.py` - `CausalMaskedDiffWithXvec.inference`: encoder and all 10 Euler steps (CFG batch of 2, fp32 state)
   are captured as **one trace per length bucket** (multiples of 128 tokens, so a handful of shapes cover 1-30 s of
   speech). A request uploads token embeddings, speaker/prompt conditioning and noise, replays the trace, reads the mel.
+* `tt/hift.py` - HiFT decoder on device (`ttnn.conv1d` with dilation, polyphase transposed convs, fp32 Snake, on-device
+  row masks for padded length buckets); F0, harmonic source, STFT and iSTFT stay on the host.
 * `tt/vc.py` - `TtChatterboxVC`: wraps `chatterbox.vc.ChatterboxVC` (loaded on CPU) and swaps in the device flow.
 * `server.py` - same HTTP API as `playground/voice/server.py` (`POST /convert`, `GET /ready`), reference-voice cache
   keyed by content hash, device lock around the device stage only.

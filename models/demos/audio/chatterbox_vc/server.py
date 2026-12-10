@@ -48,7 +48,7 @@ def load():
     device = ttnn.open_device(device_id=int(os.environ.get("CB_DEVICE", "0")), l1_small_size=262144, trace_region_size=1 << 30)
     vc = TtChatterboxVC(device, ChatterboxVC.from_pretrained("cpu"))
     t0 = time.perf_counter()
-    vc.warmup(WARM_TOKENS, [2 * n for n in range(128, 1537, 128)])
+    vc.warmup(WARM_TOKENS, list(range(128, 1537, 128)))
     print(f"warmed {WARM_TOKENS} token buckets in {time.perf_counter() - t0:.0f}s", flush=True)
     state.update(vc=vc, lock=threading.Lock(), voices=collections.OrderedDict())
     ready.set()

@@ -21,6 +21,10 @@ import torch
 import ttnn
 
 
+_FUSE_GELU = os.environ.get("CB_FUSE_GELU", "0") == "1"
+_EW = ttnn.L1_MEMORY_CONFIG if os.environ.get("CB_L1_EW", "0") == "1" else None  # memory config for elementwise outputs
+
+
 def _tt(t, device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
     return ttnn.from_torch(t.contiguous(), dtype=dtype, layout=layout, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
@@ -167,16 +171,16 @@ class TtCfmEstimator:
         return ttnn.linear(y, conv.w, bias=conv.b, compute_kernel_config=self.ck)
 
     def _ln(self, x, p):
-        return ttnn.layer_norm(x, weight=p[0], bias=p[1], epsilon=p[2], compute_kernel_config=self.ck)
+        return ttnn.layer_norm(x, weight=p[0], bias=p[1], epsilon=p[2], compute_kernel_config=self.ck, memory_config=_EW)
 
     def _resnet_fwd(self, x, r, temb):
         h = self._conv(x, r["conv1"])
-        h = ttnn.mish(self._ln(h, r["ln1"]))
-        h = ttnn.add(h, temb)
+        h = ttnn.mish(self._ln(h, r["ln1"]), memory_config=_EW)
+        h = ttnn.add(h, temb, memory_config=_EW)
         h = self._conv(h, r["conv2"])
         h = ttnn.mish(self._ln(h, r["ln2"]))
         res = ttnn.linear(x, r["res"].w, bias=r["res"].b, compute_kernel_config=self.ck)
-        return ttnn.add(h, res)
+        return ttnn.add(h, res, memory_config=_EW)
 
     def _tblock_fwd(self, x, b):
         h = self._ln(x, b["ln1"])
@@ -193,12 +197,15 @@ class TtCfmEstimator:
         a = ttnn.transformer.concatenate_heads(a)
         a = ttnn.reshape(a, (bsz, 1, t, a.shape[2]))
         a = ttnn.linear(a, b["out"].w, bias=b["out"].b, compute_kernel_config=self.ck)
-        x = ttnn.add(x, a)
+        x = ttnn.add(x, a, memory_config=_EW)
         h = self._ln(x, b["ln3"])
-        h = ttnn.linear(h, b["ff1"].w, bias=b["ff1"].b, compute_kernel_config=self.ck)
-        h = ttnn.gelu(h, fast_and_approximate_mode=False)
+        if _FUSE_GELU:
+            h = ttnn.linear(h, b["ff1"].w, bias=b["ff1"].b, compute_kernel_config=self.ck, activation="gelu")
+        else:
+            h = ttnn.linear(h, b["ff1"].w, bias=b["ff1"].b, compute_kernel_config=self.ck)
+            h = ttnn.gelu(h, fast_and_approximate_mode=False)
         h = ttnn.linear(h, b["ff2"].w, bias=b["ff2"].b, compute_kernel_config=self.ck)
-        return ttnn.add(x, h)
+        return ttnn.add(x, h, memory_config=_EW)
 
     def forward(self, x_in, temb):
         """x_in: [B,1,t_pad,320] bf16 tile tensor (x | mu | spks | cond). temb: 14 [1,1,1,256] tensors."""

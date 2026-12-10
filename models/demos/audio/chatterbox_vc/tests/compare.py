@@ -27,6 +27,7 @@ def main(out, ref, clips):
         vc = ChatterboxVC.from_pretrained("cpu")
         tt = TtChatterboxVC(dev, vc)
         rd = tt.voice(ref)
+        tt.warmup([384, 512, 640, 768], list(range(128, 1537, 128)))
         for clip in clips:
             name = os.path.splitext(os.path.basename(clip))[0]
             for seed in (0, 1):

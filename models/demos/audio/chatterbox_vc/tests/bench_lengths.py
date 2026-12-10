@@ -22,7 +22,7 @@ def main(refs, clips):
     dev = ttnn.open_device(device_id=0, l1_small_size=262144, trace_region_size=1 << 30)
     try:
         tt = TtChatterboxVC(dev, ChatterboxVC.from_pretrained("cpu"))
-        tt.warmup([384, 512, 640, 768, 896, 1024], [2 * n for n in range(128, 1537, 128)])
+        tt.warmup([384, 512, 640, 768, 896, 1024], list(range(128, 1537, 128)))
         for ref in refs:
             rd = tt.voice(ref)
             np_tok = rd["prompt_token"].shape[1]
