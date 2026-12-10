@@ -329,6 +329,113 @@ def test_loader_alias_below_the_definition_is_visible_in_the_body():
     )
 
 
+def test_global_rebind_in_an_uncalled_function_does_not_hide_the_loader():
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+
+        def configure(fake):
+            global load
+            load = fake
+
+        def fetch():
+            return load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+
+        def configure(fake):
+            global load
+            load = fake
+            return load("models")
+
+        def fetch():
+            return load("tests.foo")
+        """,
+            _TTNN,
+        )
+        == ["load('tests.foo')"]
+    )
+    assert (
+        statements(
+            """
+        def outer(fake):
+            from importlib import import_module as load
+
+            def configure():
+                nonlocal load
+                load = fake
+
+            def fetch():
+                return load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+
+
+def test_conditional_override_keeps_a_reachable_loader():
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        if disabled:
+            load = local_loader
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        if disabled:
+            load = local_loader
+        else:
+            load = other
+        load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        import importlib
+        if disabled:
+            importlib = other
+        importlib.import_module("models")
+        """,
+            _TTNN,
+        )
+        == ["importlib.import_module('models')"]
+    )
+    assert (
+        statements(
+            """
+        import importlib
+        if disabled:
+            importlib = importlib.import_module
+        importlib.import_module("tests")
+        importlib("models")
+        """,
+            _TTNN,
+        )
+        == ["importlib.import_module('tests')", "importlib('models')"]
+    )
+
+
 def test_decorators_and_defaults_keep_definition_order():
     assert (
         statements(
@@ -422,6 +529,36 @@ def test_notebook_line_magic_keeps_a_following_import():
         [
             {"cell_type": "code", "source": ["%time import models\n", "%matplotlib inline\n"]},
             {"cell_type": "code", "source": ["%%bash\n", "import models\n"]},
+        ]
+    )
+    hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
+    assert errors == []
+    assert [statement for _lineno, _package, statement in hits] == ["import models"]
+
+
+def test_notebook_timing_magic_payload_is_scanned():
+    text = _notebook(
+        [
+            {"cell_type": "code", "source": "%time result = importlib.import_module('models')\n"},
+            {"cell_type": "code", "source": "%timeit -n 1 import models\n"},
+            {"cell_type": "code", "source": "if ready:\n    %timeit -n1 -r 2 -q import tests\n"},
+            {"cell_type": "code", "source": "%timeit -qo from tests import helper\n"},
+        ]
+    )
+    hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
+    assert errors == []
+    assert [statement for _lineno, _package, statement in hits] == [
+        "importlib.import_module('models')",
+        "import models",
+        "import tests",
+        "from tests import helper",
+    ]
+
+
+def test_indented_line_magic_keeps_the_block_valid():
+    text = _notebook(
+        [
+            {"cell_type": "code", "source": "if ready:\n    %matplotlib inline\nimport models\n"},
         ]
     )
     hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
@@ -591,3 +728,29 @@ def test_full_scan_lists_tracked_files_in_a_temporary_repository(tmp_path, monke
     audited = listed([script])
     assert "ttnn/other.py" in audited
     assert "ttnn/_import_layering_untracked.py" not in audited
+
+
+def test_in_tree_symlink_target_is_checked_under_the_link_rules(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    (repo / "ttnn").mkdir(parents=True)
+    (repo / "models").mkdir()
+    target = repo / "models" / "shared.py"
+    target.write_text("import models\nimport tests\n", encoding="utf-8")
+    link = repo / "ttnn" / "shared.py"
+    link.symlink_to("../models/shared.py")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "--", "models/shared.py", "ttnn/shared.py")
+    monkeypatch.setattr(chk, "_REPO_ROOT", repo)
+
+    paths = chk._iter_paths([str(target)])
+    assert paths is not None
+    rels = [chk._rel(path) for path in paths]
+    assert rels == ["models/shared.py", "ttnn/shared.py"]
+
+    grouped, errors = chk.scan([str(target)])
+    assert errors == []
+    messages = chk.messages_over_pin(grouped, {})
+    assert "ttnn/shared.py:1: import models" in messages
+    assert "models/shared.py:2: import tests" in messages
+    assert "ttnn/shared.py:2: import tests" in messages
+    assert not any(message.startswith("models/shared.py") and "import models" in message for message in messages)

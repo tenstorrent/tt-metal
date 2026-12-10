@@ -9,8 +9,8 @@ Notebook code cells are checked with the Python modules.
 
 With filenames, only those files are checked. This is what pre-commit passes.
 With no filenames, or when this script is among them, every tracked file under
-ttnn/ and models/ is scanned. A changed symlink target outside those trees is
-scanned through the link that points at it.
+ttnn/ and models/ is scanned. A changed symlink target is scanned through every
+link that points at it.
 """
 
 import ast
@@ -34,10 +34,15 @@ _HEADER = "ttnn/ must not import models or tests, and models/ must not import te
 _MODULE = "module"
 _LOADER = "loader"
 _DUNDER = "dunder"
+_BOTH = "both"
 _PYTHON_CELL_MAGICS = frozenset({"%%capture", "%%prun", "%%time", "%%timeit"})
+_TIMEIT_WITH_ARG = frozenset("npr")
+_TIMEIT_FLAGS = frozenset("cqot")
 _MAGIC_TOKEN = re.compile(r"^%{1,2}[A-Za-z_]")
 _SHELL_ASSIGN = re.compile(r"^(\s*)((?:[A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*)\s*=(?!=)\s*!!?(?!=).*$")
 _UNKNOWN = object()
+_MISSING = object()
+_ABSENT = object()
 
 
 def _package(module_name):
@@ -93,7 +98,23 @@ class _Scope:
         self.deferred = []
 
 
-def _lookup(scope, name):
+def _is_module(kind):
+    return kind in (_MODULE, _BOTH)
+
+
+def _is_loader(kind):
+    return kind in (_LOADER, _BOTH)
+
+
+def _frame_value(frames, scope, name):
+    for frame in reversed(frames):
+        names = frame.get(scope)
+        if names is not None and name in names:
+            return names[name]
+    return _MISSING
+
+
+def _read_binding(scope, name, frames, kinds_of):
     # A class body is not an enclosing scope for a function or comprehension.
     while scope is not None:
         if scope.parent is not None and name in scope.globals:
@@ -103,8 +124,12 @@ def _lookup(scope, name):
         if name in scope.nonlocals and scope.parent is not None:
             scope = scope.parent
             continue
-        if name in scope.kinds:
-            return scope.kinds[name] or None
+        found = _frame_value(frames, scope, name)
+        if found is not _MISSING:
+            return found
+        kinds = kinds_of(scope)
+        if name in kinds:
+            return kinds[name]
         parent = scope.parent
         if scope.kind in ("function", "comp"):
             while parent is not None and parent.kind == "class":
@@ -115,17 +140,51 @@ def _lookup(scope, name):
         return _DUNDER
     if name == "importlib":
         return _MODULE
-    return None
+    return _ABSENT
 
 
-def _expr_kind(scope, node):
+def _lookup(scope, name, frames):
+    kind = _read_binding(scope, name, frames, lambda item: item.kinds)
+    if kind is _ABSENT or kind == "":
+        return None
+    return kind
+
+
+def _kinds_from(scopes):
+    kinds_map = {item: kinds for item, kinds in scopes}
+
+    def kinds_of(scope):
+        return kinds_map.get(scope, {})
+
+    return kinds_of
+
+
+def _merge_kinds(kinds):
+    # A call is checked when any branch can still reach a loader.
+    present = {kind for kind in kinds if kind is not _ABSENT}
+    if not present:
+        return _ABSENT
+    has_loader = _LOADER in present or _BOTH in present
+    has_module = _MODULE in present or _BOTH in present
+    if has_loader and has_module:
+        return _BOTH
+    if has_loader:
+        return _LOADER
+    if _DUNDER in present:
+        return _DUNDER
+    if has_module:
+        return _MODULE
+    return ""
+
+
+def _expr_kind(scope, node, frames):
     if isinstance(node, ast.Name):
-        return _lookup(scope, node.id) or ""
+        return _lookup(scope, node.id, frames) or ""
     if (
         isinstance(node, ast.Attribute)
         and node.attr == "import_module"
         and isinstance(node.value, ast.Name)
-        and _lookup(scope, node.value.id) == _MODULE
+        and _is_module(_lookup(scope, node.value.id, frames))
     ):
         return _LOADER
     return ""
@@ -187,20 +246,20 @@ def _relative_level(name):
     return level, name[level:]
 
 
-def _resolved_dynamic_module(scope, node, file_package):
+def _resolved_dynamic_module(scope, node, file_package, frames):
     func = node.func
     if isinstance(func, ast.Name):
-        kind = _lookup(scope, func.id)
+        kind = _lookup(scope, func.id, frames)
     elif (
         isinstance(func, ast.Attribute)
         and func.attr == "import_module"
         and isinstance(func.value, ast.Name)
-        and _lookup(scope, func.value.id) == _MODULE
+        and _is_module(_lookup(scope, func.value.id, frames))
     ):
         kind = _LOADER
     else:
         return None
-    if kind not in (_LOADER, _DUNDER):
+    if not (_is_loader(kind) or kind == _DUNDER):
         return None
     raw_name = _literal(_call_argument(node, 0, "name"), "str")
     if not isinstance(raw_name, str):
@@ -223,17 +282,17 @@ def _resolved_dynamic_module(scope, node, file_package):
     return _resolve_relative(remainder, package, level)
 
 
-def _dynamic_label(scope, func):
+def _dynamic_label(scope, func, frames):
     if isinstance(func, ast.Name):
-        kind = _lookup(scope, func.id)
-        if kind in (_LOADER, _DUNDER):
+        kind = _lookup(scope, func.id, frames)
+        if _is_loader(kind) or kind == _DUNDER:
             return func.id
         return None
     if (
         isinstance(func, ast.Attribute)
         and func.attr == "import_module"
         and isinstance(func.value, ast.Name)
-        and _lookup(scope, func.value.id) == _MODULE
+        and _is_module(_lookup(scope, func.value.id, frames))
     ):
         return f"{func.value.id}.import_module"
     return None
@@ -246,6 +305,10 @@ class _ImportCollector(ast.NodeVisitor):
         self.scope = _Scope("module", None)
         self.found = []
         self.cell = None
+        # Writes from a deferred body that target an enclosing scope stay in these frames.
+        self._frames = []
+        self._writes = None
+        self._anchor = None
 
     def _add(self, lineno, package, statement):
         if self.cell is None:
@@ -253,16 +316,73 @@ class _ImportCollector(ast.NodeVisitor):
         else:
             self.found.append(((self.cell, lineno), package, statement))
 
-    def _bind(self, name, kind):
-        if not name:
-            return
+    def _binding_scope(self, name):
         scope = self.scope
         if name in scope.globals and scope.parent is not None:
             while scope.parent is not None:
                 scope = scope.parent
         elif name in scope.nonlocals and scope.parent is not None:
             scope = scope.parent
-        scope.kinds[name] = kind or ""
+        return scope
+
+    def _escapes(self, target):
+        scope = self._anchor
+        while scope is not None:
+            if scope is target:
+                return True
+            scope = scope.parent
+        return False
+
+    def _bind(self, name, kind):
+        if not name:
+            return
+        target = self._binding_scope(name)
+        stored = kind or ""
+        # A deferred body must not hide a loader from a sibling that never calls it.
+        if self._writes is not None and self._escapes(target):
+            self._writes.setdefault(target, {})[name] = stored
+            return
+        target.kinds[name] = stored
+
+    def _snapshot_state(self):
+        scopes = []
+        scope = self.scope
+        while scope is not None:
+            scopes.append((scope, dict(scope.kinds)))
+            scope = scope.parent
+        frames = [{item: dict(names) for item, names in frame.items()} for frame in self._frames]
+        return scopes, frames
+
+    def _restore_state(self, state):
+        scopes, frames = state
+        for scope, kinds in scopes:
+            scope.kinds.clear()
+            scope.kinds.update(kinds)
+        for current, saved in zip(self._frames, frames):
+            current.clear()
+            for item, names in saved.items():
+                current[item] = dict(names)
+
+    def _merge_branches(self, scope, incoming, body, orelse):
+        names = set()
+        for scopes, frames in (incoming, body, orelse):
+            for _item, kinds in scopes:
+                names.update(kinds)
+            for frame in frames:
+                for kinds in frame.values():
+                    names.update(kinds)
+        self._restore_state(incoming)
+        for name in names:
+            best = _merge_kinds(
+                [
+                    _read_binding(scope, name, body[1], _kinds_from(body[0])),
+                    _read_binding(scope, name, orelse[1], _kinds_from(orelse[0])),
+                ]
+            )
+            current = _read_binding(scope, name, incoming[1], _kinds_from(incoming[0]))
+            if best is _ABSENT or best == current:
+                continue
+            self._bind(name, best)
 
     def _push(self, kind):
         self.scope = _Scope(kind, self.scope)
@@ -287,6 +407,13 @@ class _ImportCollector(ast.NodeVisitor):
             if arg is not None:
                 self._bind(arg.arg, "")
 
+    def _overlay_snapshot(self):
+        merged = {}
+        for frame in self._frames:
+            for scope, names in frame.items():
+                merged.setdefault(scope, {}).update(names)
+        return {scope: dict(names) for scope, names in merged.items()}
+
     def _defer(self, node):
         # The body runs later, so it sees bindings written below the definition.
         defined_in = self.scope
@@ -295,30 +422,42 @@ class _ImportCollector(ast.NodeVisitor):
             owner = owner.parent
         if owner is None:
             owner = defined_in
-        owner.deferred.append((defined_in, node, self.cell))
+        owner.deferred.append((defined_in, node, self.cell, self._overlay_snapshot()))
 
-    def _analyze_deferred(self, defined_in, node, cell):
+    def _analyze_deferred(self, defined_in, node, cell, snapshot):
         saved_scope = self.scope
         saved_cell = self.cell
+        saved_frames = self._frames
+        saved_writes = self._writes
+        saved_anchor = self._anchor
+        own = {}
         self.scope = defined_in
         self.cell = cell
+        self._frames = [snapshot, own]
+        self._writes = own
+        self._anchor = defined_in
         self._push("function")
         self._bind_arguments(node.args)
-        if isinstance(node, ast.Lambda):
-            self.visit(node.body)
-        else:
-            for statement in node.body:
-                self.visit(statement)
-        self._flush(self.scope)
-        self._pop()
-        self.scope = saved_scope
-        self.cell = saved_cell
+        try:
+            if isinstance(node, ast.Lambda):
+                self.visit(node.body)
+            else:
+                for statement in node.body:
+                    self.visit(statement)
+            self._flush(self.scope)
+        finally:
+            self._pop()
+            self.scope = saved_scope
+            self.cell = saved_cell
+            self._frames = saved_frames
+            self._writes = saved_writes
+            self._anchor = saved_anchor
 
     def _flush(self, scope):
         pending = scope.deferred
         scope.deferred = []
-        for defined_in, node, cell in pending:
-            self._analyze_deferred(defined_in, node, cell)
+        for defined_in, node, cell, snapshot in pending:
+            self._analyze_deferred(defined_in, node, cell, snapshot)
 
     def _finish(self):
         self._flush(self.scope)
@@ -375,9 +514,22 @@ class _ImportCollector(ast.NodeVisitor):
                 kind = _LOADER
             self._bind(bound, kind)
 
+    def visit_If(self, node):
+        self.visit(node.test)
+        scope = self.scope
+        incoming = self._snapshot_state()
+        for statement in node.body:
+            self.visit(statement)
+        body = self._snapshot_state()
+        self._restore_state(incoming)
+        for statement in node.orelse:
+            self.visit(statement)
+        orelse = self._snapshot_state()
+        self._merge_branches(scope, incoming, body, orelse)
+
     def visit_Assign(self, node):
         self.visit(node.value)
-        kind = _expr_kind(self.scope, node.value)
+        kind = _expr_kind(self.scope, node.value, self._frames)
         names = []
         simple = True
         for target in node.targets:
@@ -395,7 +547,7 @@ class _ImportCollector(ast.NodeVisitor):
         kind = ""
         if node.value is not None:
             self.visit(node.value)
-            kind = _expr_kind(self.scope, node.value)
+            kind = _expr_kind(self.scope, node.value, self._frames)
         if isinstance(node.target, ast.Name):
             if node.value is not None or self.scope.kind == "function":
                 self._bind(node.target.id, kind)
@@ -439,7 +591,7 @@ class _ImportCollector(ast.NodeVisitor):
 
     def visit_NamedExpr(self, node):
         self.visit(node.value)
-        kind = _expr_kind(self.scope, node.value)
+        kind = _expr_kind(self.scope, node.value, self._frames)
         scope = self.scope
         while scope.kind == "comp" and scope.parent is not None:
             scope = scope.parent
@@ -479,8 +631,10 @@ class _ImportCollector(ast.NodeVisitor):
     visit_GeneratorExp = _comprehension
 
     def visit_Call(self, node):
-        label = _dynamic_label(self.scope, node.func)
-        module_name = _resolved_dynamic_module(self.scope, node, self.package) if label is not None else None
+        label = _dynamic_label(self.scope, node.func, self._frames)
+        module_name = (
+            _resolved_dynamic_module(self.scope, node, self.package, self._frames) if label is not None else None
+        )
         if module_name:
             package = _package(module_name)
             if package in self.forbidden:
@@ -565,6 +719,30 @@ def _requests_full_audit(argv):
     return False
 
 
+def _tracked_symlinks():
+    # Mode 120000 is a symlink. Listing those avoids stating every tracked file.
+    try:
+        output = subprocess.check_output(
+            ["git", "ls-files", "-z", "--stage", "--", *sorted(_FORBIDDEN)],
+            cwd=_REPO_ROOT,
+            stderr=subprocess.DEVNULL,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+    links = []
+    for raw in output.split(b"\0"):
+        if not raw.startswith(b"120000 "):
+            continue
+        tab = raw.find(b"\t")
+        if tab == -1:
+            continue
+        rel = raw[tab + 1 :].decode("utf-8", "surrogateescape")
+        if _tree_name(rel) not in _FORBIDDEN:
+            continue
+        links.append(_REPO_ROOT / rel)
+    return links
+
+
 def _symlinks_for_targets(targets):
     wanted = set()
     for path in targets:
@@ -574,13 +752,11 @@ def _symlinks_for_targets(targets):
             continue
     if not wanted:
         return []
-    tracked = _tracked_scan_paths()
-    if tracked is None:
+    links = _tracked_symlinks()
+    if links is None:
         return None
     matches = []
-    for path in tracked:
-        if not path.is_symlink():
-            continue
+    for path in links:
         try:
             resolved = path.resolve()
         except OSError:
@@ -593,26 +769,25 @@ def _symlinks_for_targets(targets):
 def _selected_paths(argv):
     selected = []
     seen = set()
-    external = []
+    targets = []
     for arg in argv:
         path = _as_repo_path(arg)
         if path.suffix not in _SCAN_SUFFIXES or not path.is_file():
             continue
+        targets.append(path)
         try:
             rel = _rel(path)
         except ValueError:
-            external.append(path)
             continue
         if _tree_name(rel) not in _FORBIDDEN:
-            external.append(path)
             continue
         if rel not in seen:
             seen.add(rel)
             selected.append(path)
-    if not external:
+    if not targets:
         return selected
-    # A target that lives outside ttnn/ and models/ is still scanned through its link.
-    links = _symlinks_for_targets(external)
+    # A changed file is also scanned through each tracked link that points at it.
+    links = _symlinks_for_targets(targets)
     if links is None:
         return None
     for link in links:
@@ -658,8 +833,88 @@ def _shell_assignment(line):
     return f"{match.group(1)}{match.group(2)} = None{newline}"
 
 
+def _split_magic_line(line):
+    ending = "\n" if line.endswith("\n") else ""
+    body = line[:-1] if ending else line
+    stripped = body.lstrip()
+    indent = body[: len(body) - len(stripped)]
+    pieces = stripped.split(None, 1)
+    token = pieces[0] if pieces else ""
+    rest = pieces[1] if len(pieces) > 1 else ""
+    return indent, token, rest, ending
+
+
+def _end_of_token(text, index):
+    if index >= len(text):
+        return index
+    if text[index] in "\"'":
+        quote = text[index]
+        index += 1
+        while index < len(text) and text[index] != quote:
+            if text[index] == "\\" and index + 1 < len(text):
+                index += 2
+                continue
+            index += 1
+        return min(index + 1, len(text))
+    while index < len(text) and not text[index].isspace():
+        index += 1
+    return index
+
+
+def _strip_timeit_options(rest):
+    # %timeit takes IPython's short options (-n, -r, -t, -c, -p, -q, -o). The rest is Python.
+    index = 0
+    length = len(rest)
+    while True:
+        while index < length and rest[index].isspace():
+            index += 1
+        if index >= length or rest[index] != "-":
+            break
+        cursor = index + 1
+        if cursor >= length or rest[cursor] in "- ":
+            return None
+        takes_argument = False
+        while cursor < length and not rest[cursor].isspace():
+            flag = rest[cursor]
+            if flag not in _TIMEIT_WITH_ARG and flag not in _TIMEIT_FLAGS:
+                return None
+            cursor += 1
+            if flag in _TIMEIT_WITH_ARG:
+                takes_argument = True
+                break
+        if not takes_argument:
+            index = cursor
+            continue
+        if cursor < length and not rest[cursor].isspace():
+            index = _end_of_token(rest, cursor)
+            continue
+        index = cursor
+        while index < length and rest[index].isspace():
+            index += 1
+        if index >= length:
+            return None
+        index = _end_of_token(rest, index)
+    return rest[index:].strip()
+
+
+def _line_magic_statement(token, rest):
+    if token == "%timeit":
+        return _strip_timeit_options(rest)
+    if token == "%time":
+        return rest.strip()
+    if rest.startswith("import ") or rest.startswith("from "):
+        return rest
+    return None
+
+
+def _python_or_pass(indent, statement, ending):
+    if statement is None or not statement.strip():
+        return f"{indent}pass{ending}"
+    return f"{indent}{statement.strip()}{ending}"
+
+
 def _normalize_cell(source):
-    # A non-Python cell magic or shell escape is not code. A line magic is blanked, except an import written after it.
+    # A non-Python cell magic or shell escape is not code. A dropped line magic becomes pass so the block stays valid.
     lines = source.splitlines(keepends=True)
     for index, line in enumerate(lines):
         token = _magic_token(line)
@@ -668,7 +923,11 @@ def _normalize_cell(source):
         if _is_magic_token(token) and token.startswith("%%") and token not in _PYTHON_CELL_MAGICS:
             return ""
         if token in _PYTHON_CELL_MAGICS:
-            lines[index] = _blank_line(line)
+            indent, magic, rest, ending = _split_magic_line(line)
+            if magic == "%%timeit":
+                lines[index] = _python_or_pass(indent, _strip_timeit_options(rest), ending)
+            else:
+                lines[index] = _blank_line(line)
         break
     normalized = []
     for line in lines:
@@ -686,15 +945,8 @@ def _normalize_cell(source):
             normalized.append(_blank_line(line))
             continue
         if _is_magic_token(token):
-            pieces = stripped.split(None, 1)
-            rest = pieces[1] if len(pieces) > 1 else ""
-            if rest.startswith("import ") or rest.startswith("from "):
-                indent = line[: len(line) - len(stripped)]
-                if line.endswith("\n") and not rest.endswith("\n"):
-                    rest += "\n"
-                normalized.append(indent + rest)
-            else:
-                normalized.append(_blank_line(line))
+            indent, magic, rest, ending = _split_magic_line(line)
+            normalized.append(_python_or_pass(indent, _line_magic_statement(magic, rest), ending))
             continue
         normalized.append(line)
     return "".join(normalized)
