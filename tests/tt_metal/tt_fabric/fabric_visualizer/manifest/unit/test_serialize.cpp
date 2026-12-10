@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The manifest's own serializers (fabric_manifest_serialize.hpp), written and read back: its wrapper types, the Key a
-// KeyedList writes, and the types written as a path or a hex string. The generic rules they build on are tested with
-// the serializer, in common/unit/test_serialize.cpp. What parse_manifest_json adds on top is test_reader.cpp's.
+// The manifest's own serializers (fabric_manifest_serialize.hpp), written and read back: MeshId, RouterRef,
+// SenderChannelRef, L1At, StreamReg, RingBuffer, and HexU64. The generic rules they build on are tested with the
+// serializer, in common/unit/test_serialize.cpp. What parse_manifest_json adds on top is test_reader.cpp's.
 
 #include <gtest/gtest.h>
 #include <fmt/format.h>
@@ -14,7 +14,6 @@
 #include <string>
 #include <vector>
 
-#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_build_identity.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_serialize.hpp"
 
@@ -23,13 +22,6 @@
 namespace tt::tt_fabric::manifest::serialize_test {
 
 enum class Shade : uint8_t { LIGHT, DARK_GREY };
-
-// An element of a KeyedList, with its key among other members.
-struct Named {
-    uint32_t size = 0;
-    Key<std::string> name;
-    bool operator==(const Named&) const = default;
-};
 
 namespace {
 
@@ -48,62 +40,11 @@ TEST(ManifestSerialize, WritesAndReadsByEnum) {
     expect_read_fails_with<decltype(by_shade)>(R"({"light": null})", "Test: /dark_grey is missing");
 }
 
-// A T for each ERISC, keyed erisc<N> in ERISC id order; reading takes the keys in that order.
-TEST(ManifestSerialize, WritesAndReadsByErisc) {
-    using ForwardsOnVc = ByErisc<std::optional<uint32_t>>;
-    const ForwardsOnVc forwards_on_vc{std::nullopt, 1};
-    expect_json(visualizer::write_json(forwards_on_vc), R"({"erisc0": null, "erisc1": 1})");
-    const auto read = read_back<ForwardsOnVc>(visualizer::write_json(forwards_on_vc));
-    EXPECT_EQ(static_cast<const std::vector<std::optional<uint32_t>>&>(read), forwards_on_vc);
-    expect_json(visualizer::write_json(ByErisc<uint32_t>{}), "{}");
-
-    expect_read_fails_with<ByErisc<uint32_t>>(
-        R"({"erisc1": 1, "erisc0": 0})", "Test: /erisc1 is out of order: the key here is erisc0");
-}
-
-// Each VC's value is written under vc<N>, in VC order, and read back in that order only.
-TEST(ManifestSerialize, WritesAndReadsByVc) {
-    using LiveDownstreams = ByVc<std::vector<Shade>>;
-    const LiveDownstreams by_vc{{Shade::DARK_GREY}, {}};
-    expect_json(visualizer::write_json(by_vc), R"({"vc0": ["dark_grey"], "vc1": []})");
-    const auto read = read_back<LiveDownstreams>(visualizer::write_json(by_vc));
-    EXPECT_EQ(static_cast<const std::vector<std::vector<Shade>>&>(read), by_vc);
-
-    expect_read_fails_with<ByVc<uint32_t>>(
-        R"({"vc0": 0, "vc2": 2})", "Test: /vc2 is out of order: the key here is vc1");
-}
-
-// Each element is written under its key, without its Key member, in list order; reading puts the key back. Two
-// elements with one key fail to write.
-TEST(ManifestSerialize, WritesAndReadsAKeyedList) {
-    using NamedList = KeyedList<Named>;
-    const NamedList list{Named{.size = 2, .name = {"zebra"}}, Named{.size = 1, .name = {"ant"}}};
-    expect_json(visualizer::write_json(list), R"({"zebra": {"size": 2}, "ant": {"size": 1}})");
-    const auto read = read_back<NamedList>(visualizer::write_json(list));
-    EXPECT_EQ(static_cast<const std::vector<Named>&>(read), list);
-    expect_json(visualizer::write_json(NamedList{}), "{}");
-
-    EXPECT_ANY_THROW(visualizer::write_json(NamedList{Named{.name = {"ant"}}, Named{.name = {"ant"}}}));
-    expect_read_fails_with<NamedList>(
-        R"({"ant": {"size": 1, "name": "ant"}})", "Test: /ant has keys this reader doesn't read: /ant/name");
-}
-
-// An element whose key isn't a string is keyed as its KeySpelling spells it: a downstream edge as edge<n>. A key that
-// spelling doesn't read fails, naming the element.
-TEST(ManifestSerialize, KeysADownstreamEdgeByItsNumber) {
-    const RouterRef sibling{.node = FabricNodeId(MeshId{0}, 7), .key = {.direction = eth_chan_directions::NORTH}};
-    const KeyedList<DownstreamEdge> edges{
-        DownstreamEdge{.number = {2}, .downstream_channel = {.router = sibling, .vc = 0, .channel = 1}}};
-    const visualizer::SerializedJson written = visualizer::write_json(edges);
-    EXPECT_EQ(written.at("edge2").at("downstream_channel"), "M0/C7/N0/channels/senders/vc0/ch1");
-    const auto read = read_back<KeyedList<DownstreamEdge>>(written);
-    ASSERT_EQ(read.size(), 1);
-    EXPECT_EQ(read.at(0).number.value, 2);
-    EXPECT_EQ(read.at(0).downstream_channel, edges.at(0).downstream_channel);
-
-    visualizer::SerializedJson misspelled = visualizer::SerializedJson::object();
-    misspelled["edge_two"] = written.at("edge2");
-    expect_read_fails_with<KeyedList<DownstreamEdge>>(misspelled.dump(), R"(Test: /edge_two is keyed "edge_two")");
+// MeshId is written and read as its uint32_t wire value.
+TEST(ManifestSerialize, WritesAndReadsMeshId) {
+    expect_json(visualizer::write_json(MeshId{3}), "3");
+    expect_reads_back(MeshId{7});
+    expect_read_fails_with<std::vector<MeshId>>(R"(["M0"])", R"(Test: /0 is "M0", not an unsigned integer)");
 }
 
 // A router and a sender channel are written as their paths, read back, and a string that isn't one fails naming where.
@@ -111,11 +52,9 @@ TEST(ManifestSerialize, WritesAndReadsRefsAsPaths) {
     const RouterRef router{.node = FabricNodeId(MeshId{0}, 7), .key = {.direction = eth_chan_directions::NORTH}};
     const SenderChannelRef channel{.router = router, .vc = 1, .channel = 2};
 
-    // Jsonification validation
     expect_json(visualizer::write_json(router), R"("M0/C7/N0")");
     expect_json(visualizer::write_json(channel), R"("M0/C7/N0/channels/senders/vc1/ch2")");
 
-    // Model -> Json -> Model validation
     expect_reads_back(router);
     expect_reads_back(channel);
     expect_reads_back(std::optional<RouterRef>{});
@@ -172,35 +111,23 @@ TEST(ManifestSerialize, WritesAndReadsAHexU64) {
     expect_read_fails_with<std::vector<HexU64>>(R"([4660])", "Test: /0 is");
 }
 
-// A chip is keyed C<chip_id>, and a remote chip writes its local part as null.
-TEST(ManifestSerialize, KeysAChipByItsIdInItsMesh) {
-    const KeyedList<Chip> chips{
-        Chip{.chip_id = {3}, .mesh_coord = {0, 3}, .host_rank = 1},
-        Chip{.chip_id = {7}, .mesh_coord = {1, 3}, .local = LocalChip{.physical_chip_id = 2, .asic_id = {0xab}}},
+// Chips serialize as plain objects in an array, and a remote chip writes its local part as null.
+TEST(ManifestSerialize, WritesAndReadsChips) {
+    const std::vector<Chip> chips{
+        Chip{.chip_id = 3, .mesh_coord = {0, 3}, .host_rank = 1},
+        Chip{.chip_id = 7, .mesh_coord = {1, 3}, .local = LocalChip{.physical_chip_id = 2, .asic_id = {0xab}}},
     };
     const visualizer::SerializedJson written = visualizer::write_json(chips);
-    expect_json(written.at("C3"), R"({"mesh_coord": [0, 3], "host_rank": 1, "local": null})");
-    EXPECT_EQ(written.at("C7").at("local").at("asic_id"), "0x00000000000000ab");
-    const auto read = read_back<KeyedList<Chip>>(written);
+    expect_json(written.at(0), R"({"chip_id": 3, "mesh_coord": [0, 3], "host_rank": 1, "local": null})");
+    EXPECT_EQ(written.at(1).at("local").at("asic_id"), "0x00000000000000ab");
+    const auto read = read_back<std::vector<Chip>>(written);
     ASSERT_EQ(read.size(), 2);
-    EXPECT_EQ(read.at(0).chip_id.value, 3);
+    EXPECT_EQ(read.at(0).chip_id, 3);
     EXPECT_FALSE(read.at(0).local.has_value());
-    EXPECT_EQ(read.at(1).chip_id.value, 7);
+    EXPECT_EQ(read.at(1).chip_id, 7);
     ASSERT_TRUE(read.at(1).local.has_value());
     EXPECT_EQ(read.at(1).local->physical_chip_id, 2);
     EXPECT_EQ(read.at(1).local->asic_id, HexU64{0xab});
-}
-
-// A build identity reads back only as this build's own: the types a manifest names are its writing build's.
-TEST(ManifestSerialize, ReadsBackOnlyThisBuildsIdentity) {
-    const visualizer::SerializedJson written = visualizer::write_json(visualizer::get_build_identity());
-    const visualizer::BuildIdentity read = read_back<visualizer::BuildIdentity>(written);
-    EXPECT_EQ(read.git_sha, visualizer::get_build_identity().git_sha);
-
-    visualizer::SerializedJson other_build = written;
-    other_build["git_sha"] = "0000000";
-    expect_read_fails_with<visualizer::BuildIdentity>(
-        other_build.dump(), R"(Test: /git_sha is "0000000", not this build's)");
 }
 
 }  // namespace

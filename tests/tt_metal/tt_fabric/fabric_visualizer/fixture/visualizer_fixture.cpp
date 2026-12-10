@@ -30,8 +30,8 @@ void index_routers(const manifest::ManifestFacts& facts, std::vector<RouterEntry
             }
             const FabricNodeId node = manifest::get_fabric_node_id(mesh, chip);
             for (const auto& router : chip.local->routers) {
-                const std::string path = manifest::router_path({.node = node, .key = router.key.value});
-                const auto eth_chan = channel_for_key(node, router.key.value);
+                const std::string path = manifest::router_path({.node = node, .key = router.key});
+                const auto eth_chan = channel_for_key(node, router.key);
                 ASSERT_TRUE(eth_chan.has_value()) << path << " is not one of ControlPlane's active channels";
                 routers.push_back({path, node, *eth_chan, &router});
             }

@@ -38,7 +38,7 @@ namespace detail {
 // with its path below `owner_path` (format_fields_member_region_path).
 template <typename Fields, typename OnRegion>
 void visit_typed_field_regions(
-    std::string_view owner_path, const ByErisc<Fields>& fields_by_erisc, OnRegion& on_region) {
+    std::string_view owner_path, const std::vector<Fields>& fields_by_erisc, OnRegion& on_region) {
     for (size_t erisc = 0; erisc < fields_by_erisc.size(); ++erisc) {
         for_each_region_member(fields_by_erisc[erisc], [&](std::string_view member, const auto& region) {
             const std::string path = format_fields_member_region_path(owner_path, erisc, member);
@@ -93,7 +93,7 @@ void for_each_router_region(const Router& router, OnRegion&& on_region) {
     }
     for (uint32_t vc = 0; vc < router.intra_chip_downstream_edges.size(); ++vc) {
         for (const DownstreamEdge& edge : router.intra_chip_downstream_edges[vc]) {
-            const std::string edge_path = format_edge_region_path({.vc = vc, .number = edge.number.value});
+            const std::string edge_path = format_edge_region_path({.vc = vc, .number = edge.number});
             detail::visit_typed_field_regions(edge_path, edge.fields, on_region);
         }
     }

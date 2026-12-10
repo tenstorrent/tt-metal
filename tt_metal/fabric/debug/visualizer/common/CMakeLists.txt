@@ -23,37 +23,12 @@ if(TARGET tt_metal_version_header)
     add_dependencies(fabric_visualizer_build_identity tt_metal_version_header)
 endif()
 
-# The strict JSON reader the visualizer's stages read each other's files with.
-add_library(fabric_visualizer_json_reader STATIC)
-target_sources(fabric_visualizer_json_reader PRIVATE fabric_visualizer_json_reader.cpp)
-target_include_directories(fabric_visualizer_json_reader PUBLIC ${PROJECT_SOURCE_DIR})
+# Header-only visualizer common utilities: reflection-based JSON serializer/reader, TypeScript emitter, names, files.
+add_library(fabric_visualizer_common INTERFACE)
+target_include_directories(fabric_visualizer_common INTERFACE ${PROJECT_SOURCE_DIR})
 target_link_libraries(
-    fabric_visualizer_json_reader
-    PUBLIC
+    fabric_visualizer_common
+    INTERFACE
         nlohmann_json::nlohmann_json
         TT::STL
-)
-set_target_properties(
-    fabric_visualizer_json_reader
-    PROPERTIES
-        POSITION_INDEPENDENT_CODE
-            ON
-)
-
-# The descriptions of what the serializer writes, their checker, and their TypeScript printer.
-add_library(fabric_visualizer_describe STATIC)
-target_sources(fabric_visualizer_describe PRIVATE fabric_visualizer_describe.cpp)
-target_include_directories(fabric_visualizer_describe PUBLIC ${PROJECT_SOURCE_DIR})
-target_link_libraries(
-    fabric_visualizer_describe
-    PUBLIC
-        fabric_visualizer_json_reader
-        nlohmann_json::nlohmann_json
-        TT::STL
-)
-set_target_properties(
-    fabric_visualizer_describe
-    PROPERTIES
-        POSITION_INDEPENDENT_CODE
-            ON
 )

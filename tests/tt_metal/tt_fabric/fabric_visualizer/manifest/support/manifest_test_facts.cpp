@@ -56,7 +56,7 @@ ArchAreas make_arch_areas() {
 // leftover L1.
 Router make_intermesh_router(FabricNodeId peer_node) {
     return Router{
-        .key = {{.direction = eth_chan_directions::Z, .routing_plane = 0}},
+        .key = {.direction = eth_chan_directions::Z, .routing_plane = 0},
         .placement = {.eth_chan = 1},
         .link =
             {.edge_capability = EdgeCapability::INTERMESH,
@@ -110,7 +110,7 @@ ManifestFacts make_facts() {
     const FabricNodeId remote_node{MeshId{0}, 1};
 
     Router router{
-        .key = {{.direction = eth_chan_directions::EAST, .routing_plane = 0}},
+        .key = {.direction = eth_chan_directions::EAST, .routing_plane = 0},
         .placement = {.eth_chan = 0},
         .link = {.peer = RouterRef{.node = remote_node, .key = {.direction = eth_chan_directions::WEST}}},
         .shape = {.num_active_eriscs = 1},
@@ -147,7 +147,7 @@ ManifestFacts make_facts() {
     };
 
     Chip local_chip{
-        .chip_id = {local_node.chip_id},
+        .chip_id = local_node.chip_id,
         .mesh_coord = {0, 0},
         .local =
             LocalChip{
@@ -161,7 +161,7 @@ ManifestFacts make_facts() {
                 .routers = {router},
             },
     };
-    Chip remote_chip{.chip_id = {remote_node.chip_id}, .mesh_coord = {0, 1}, .host_rank = 1};
+    Chip remote_chip{.chip_id = remote_node.chip_id, .mesh_coord = {0, 1}, .host_rank = 1};
 
     return ManifestFacts{
         // The reader reads only what this build wrote.
@@ -181,11 +181,11 @@ ManifestFacts make_facts() {
                   .wall_clock_low = {.address = 0x2},
                   .wall_clock_high = {.address = 0x3}}},
         .meshes = {Mesh{
-            .mesh_id = {MeshId{0}},
+            .mesh_id = MeshId{0},
             .shape = {1, 2},
             .torus = MeshTorus{},
             .express_routing = false,
-            .credit_transport = KeyedList<VcCreditTransport>{{.vc = {0}}},
+            .credit_transport = std::vector<VcCreditTransport>{{.vc = 0}},
             .chips = {local_chip, remote_chip},
         }},
     };
@@ -210,7 +210,7 @@ ManifestFacts make_facts_with_every_part() {
 
     auto& mesh = facts.meshes.at(0);
     mesh.torus = MeshTorus{.y = true, .x = true};
-    mesh.credit_transport->push_back(VcCreditTransport{.vc = {1}, .backing = CreditBacking::L1_COUNTER});
+    mesh.credit_transport->push_back(VcCreditTransport{.vc = 1, .backing = CreditBacking::L1_COUNTER});
 
     const FabricNodeId other_mesh_node{MeshId{1}, 0};
     const FabricNodeId node = get_fabric_node_id(mesh, mesh.chips.at(0));
@@ -316,11 +316,11 @@ ManifestFacts make_facts_with_every_part() {
     router.leftover_l1->active = false;
 
     facts.meshes.push_back(Mesh{
-        .mesh_id = {MeshId{1}},
+        .mesh_id = MeshId{1},
         .shape = {1, 1},
         .express_routing = true,
         .express_axis = Fabric2DAxis::X,
-        .chips = {Chip{.chip_id = {other_mesh_node.chip_id}, .mesh_coord = {0, 0}, .host_rank = 1}},
+        .chips = {Chip{.chip_id = other_mesh_node.chip_id, .mesh_coord = {0, 0}, .host_rank = 1}},
     });
     return facts;
 }
@@ -352,7 +352,7 @@ LocalChip& get_local_chip(ManifestFacts& facts, std::string_view path) {
 Router& get_router(ManifestFacts& facts, const RouterRef& router) {
     auto& routers = get_local_chip(facts, chip_path(router.node)).routers;
     const auto found =
-        std::ranges::find_if(routers, [&](const Router& candidate) { return candidate.key.value == router.key; });
+        std::ranges::find_if(routers, [&](const Router& candidate) { return candidate.key == router.key; });
     if (found == routers.end()) {
         throw std::out_of_range(fmt::format("the facts have no router {}", router_path(router)));
     }
@@ -395,25 +395,25 @@ DownstreamEdge& add_sibling_edge(
     auto& edges = source.intra_chip_downstream_edges.at(to.vc);
     // Ordered by edge, as describe_router orders them.
     const auto position =
-        std::ranges::upper_bound(edges, edge, {}, [](const DownstreamEdge& other) { return other.number.value; });
+        std::ranges::upper_bound(edges, edge, {}, [](const DownstreamEdge& other) { return other.number; });
     auto& added = *edges.insert(
         position,
         DownstreamEdge{
-            .number = {edge},
+            .number = edge,
             .downstream_channel = to,
             .through_tensix_mux = through_tensix_mux,
-            .fields = ByErisc<DownstreamEdgeFields>(source.eriscs.size()),
+            .fields = std::vector<DownstreamEdgeFields>(source.eriscs.size()),
         });
     set_producer_from_edge(get_local_chip(facts, chip_path(from.node)).routers, from, added);
     return added;
 }
 
 const nlohmann::ordered_json& router_e0(const nlohmann::ordered_json& manifest) {
-    return manifest.at("meshes").at("M0").at("chips").at("C0").at("local").at("routers").at("E0");
+    return manifest.at("meshes").at(0).at("chips").at(0).at("local").at("routers").at(0);
 }
 
 nlohmann::ordered_json& router_e0(nlohmann::ordered_json& manifest) {
-    return manifest.at("meshes").at("M0").at("chips").at("C0").at("local").at("routers").at("E0");
+    return manifest.at("meshes").at(0).at("chips").at(0).at("local").at("routers").at(0);
 }
 
 void expect_parse_fails_with(const nlohmann::ordered_json& manifest, std::string_view expected) {

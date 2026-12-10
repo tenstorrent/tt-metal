@@ -22,8 +22,6 @@
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_type_registry.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_validate.hpp"
 
-#include "../../common/support/serialize_checks.hpp"
-
 namespace tt::tt_fabric::manifest {
 namespace {
 
@@ -83,7 +81,7 @@ void expect_path_names_owner(const Router& router, std::string_view path, const 
         ASSERT_LT(edge->vc, router.intra_chip_downstream_edges.size());
         const auto& edges = router.intra_chip_downstream_edges[edge->vc];
         const auto found = std::ranges::find_if(
-            edges, [&](const DownstreamEdge& candidate) { return candidate.number.value == edge->number; });
+            edges, [&](const DownstreamEdge& candidate) { return candidate.number == edge->number; });
         ASSERT_NE(found, edges.end()) << "names an edge the router doesn't have";
         expect_member_of(*found);
         EXPECT_TRUE(path.starts_with(format_edge_region_path(*edge) + "/"));
@@ -92,19 +90,69 @@ void expect_path_names_owner(const Router& router, std::string_view path, const 
     }
 }
 
-// `region` is at `pointer` in `manifest_json`, with its address and type, and comes as the model types it.
+// Resolves `path` (e.g. "channels/senders/vc0/ch0/ring_buffer" or "fields/erisc0/edm_status") inside a router's
+// PER_ROUTER JSON object.
+const json* find_router_region_json(const json& router_json, std::string_view path) {
+    const std::optional<RegionPathChannel> channel = find_region_path_channel(path);
+    const std::optional<RegionPathEdge> edge = find_region_path_edge(path);
+    const std::optional<uint32_t> erisc = find_region_path_erisc(path);
+    const json* owner = &router_json;
+    if (channel.has_value()) {
+        const auto& by_vc = router_json.at("channels").at(channel->is_receiver ? "receivers" : "senders");
+        if (channel->vc >= by_vc.size() || channel->channel >= by_vc[channel->vc].size()) {
+            return nullptr;
+        }
+        owner = &by_vc[channel->vc][channel->channel];
+    } else if (edge.has_value()) {
+        const auto& by_vc = router_json.at("intra_chip_downstream_edges");
+        if (edge->vc >= by_vc.size()) {
+            return nullptr;
+        }
+        const json* found = nullptr;
+        for (const auto& candidate : by_vc[edge->vc]) {
+            if (candidate.at("number") == edge->number) {
+                found = &candidate;
+                break;
+            }
+        }
+        if (found == nullptr) {
+            return nullptr;
+        }
+        owner = found;
+    }
+    if (erisc.has_value()) {
+        const size_t last_slash = path.rfind('/');
+        if (last_slash == std::string_view::npos || *erisc >= owner->at("fields").size()) {
+            return nullptr;
+        }
+        const std::string member(path.substr(last_slash + 1));
+        const auto& fields_json = owner->at("fields").at(*erisc);
+        return fields_json.contains(member) ? &fields_json.at(member) : nullptr;
+    }
+    if (path.ends_with("/ring_buffer")) {
+        return owner->contains("ring_buffer") ? &owner->at("ring_buffer") : nullptr;
+    }
+    constexpr std::string_view k_credit_prefix = "credit_counters/";
+    if (path.starts_with(k_credit_prefix)) {
+        const std::string counter_key(path.substr(k_credit_prefix.size()));
+        const auto& counters = owner->at("credit_counters");
+        return counters.contains(counter_key) ? &counters.at(counter_key) : nullptr;
+    }
+    const std::string key(path);
+    return owner->contains(key) ? &owner->at(key) : nullptr;
+}
+
 template <typename Region>
-void expect_region_at(const json& manifest_json, const std::string& pointer, const Region& region) {
-    SCOPED_TRACE(pointer);
-    const json::json_pointer at(pointer);
-    ASSERT_TRUE(manifest_json.contains(at)) << "isn't in the PER_ROUTER JSON";
-    EXPECT_EQ(manifest_json.at(at).at("address"), region.address);
-    EXPECT_EQ(manifest_json.at(at).at("type"), region.type);
+void expect_region_matches(const json* region_json, std::string_view trace, const Region& region) {
+    SCOPED_TRACE(std::string(trace));
+    ASSERT_NE(region_json, nullptr) << "isn't in the PER_ROUTER JSON";
+    EXPECT_EQ(region_json->at("address"), region.address);
+    EXPECT_EQ(region_json->at("type"), region.type);
     if constexpr (is_l1_at_v<Region> || is_stream_reg_v<Region>) {
         EXPECT_EQ(region.type, get_manifest_type_name<typename Region::value_type>());
     } else {
         static_assert(is_ring_buffer_v<Region>, "the walk gives only typed regions and ring buffers");
-        EXPECT_TRUE(pointer.ends_with("/ring_buffer")) << "only a ring buffer comes as a RingBuffer";
+        EXPECT_TRUE(trace.ends_with("/ring_buffer")) << "only a ring buffer comes as a RingBuffer";
     }
 }
 
@@ -138,8 +186,6 @@ void expect_valid(const ManifestFacts& facts) {
 }
 
 void expect_round_trips(const ManifestFacts& facts) {
-    // What's written matches what describe says is written: this covers each of the manifest's serializers.
-    visualizer::serialize_checks::expect_written_as_described(facts);
     for (const FieldsLayout layout : {FieldsLayout::SHARED, FieldsLayout::PER_ROUTER}) {
         SCOPED_TRACE(visualizer::lower_enum_name(layout));
         const json written = make_manifest_json(facts, layout);
@@ -153,25 +199,33 @@ void expect_round_trips(const ManifestFacts& facts) {
 
 void expect_region_paths_hold(const ManifestFacts& facts) {
     const json manifest_json = make_manifest_json(facts, FieldsLayout::PER_ROUTER);
-    for (const Mesh& mesh : facts.meshes) {
-        for (const Chip& chip : mesh.chips) {
+    for (size_t mi = 0; mi < facts.meshes.size(); ++mi) {
+        const Mesh& mesh = facts.meshes[mi];
+        for (size_t ci = 0; ci < mesh.chips.size(); ++ci) {
+            const Chip& chip = mesh.chips[ci];
             if (!chip.local.has_value()) {
                 continue;
             }
-            for (const Router& router : chip.local->routers) {
+            for (size_t ri = 0; ri < chip.local->routers.size(); ++ri) {
+                const Router& router = chip.local->routers[ri];
+                const json& router_json =
+                    manifest_json.at("meshes").at(mi).at("chips").at(ci).at("local").at("routers").at(ri);
                 const std::string router_pointer =
-                    router_node_pointer({.node = get_fabric_node_id(mesh, chip), .key = router.key.value});
+                    router_node_pointer({.node = get_fabric_node_id(mesh, chip), .key = router.key});
                 for_each_router_region(router, [&](std::string_view path, const auto& region) {
-                    const std::string pointer = fmt::format("{}/{}", router_pointer, path);
-                    expect_region_at(manifest_json, pointer, region);
-                    SCOPED_TRACE(pointer);
+                    const std::string trace = fmt::format("{}/{}", router_pointer, path);
+                    expect_region_matches(find_router_region_json(router_json, path), trace, region);
+                    SCOPED_TRACE(trace);
                     expect_path_names_owner(router, path, region);
                 });
             }
         }
     }
     for_each_arch_area(facts.arch, [&](std::string_view name, const auto& area) {
-        expect_region_at(manifest_json, fmt::format("/arch/l1_areas/{}", name), area);
+        const std::string key(name);
+        const auto& areas_json = manifest_json.at("arch").at("l1_areas");
+        const json* area_json = areas_json.contains(key) ? &areas_json.at(key) : nullptr;
+        expect_region_matches(area_json, fmt::format("/arch/l1_areas/{}", name), area);
     });
 }
 

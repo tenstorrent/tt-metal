@@ -11,10 +11,10 @@ namespace tt::tt_fabric::visualizer {
 
 BuildIdentity get_build_identity() {
     return {
-        .git_sha = tt::tt_metal::kGitSha,
-        .git_sha_short = tt::tt_metal::kGitShaShort,
-        .version = tt::tt_metal::kVersionFull,
-        .build_type = tt::tt_metal::kBuildType,
+        .git_sha = std::string(tt::tt_metal::kGitSha),
+        .git_sha_short = std::string(tt::tt_metal::kGitShaShort),
+        .version = std::string(tt::tt_metal::kVersionFull),
+        .build_type = std::string(tt::tt_metal::kBuildType),
         .git_dirty = tt::tt_metal::kGitDirty,
     };
 }

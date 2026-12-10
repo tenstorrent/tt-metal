@@ -579,11 +579,11 @@ bool is_member_written(
 // Each ERISC's typed fields of type Fields, filled from its source table (SourceTable<Fields>), for the channel or
 // edge at `index`. Every member is read through the ledger; a gated input this config doesn't feed stays null.
 template <typename Fields>
-manifest::ByErisc<Fields> describe_sourced_fields(const RouterDescribeContext& router_ctx, const FieldIndex& index) {
+std::vector<Fields> describe_sourced_fields(const RouterDescribeContext& router_ctx, const FieldIndex& index) {
     RouterArgs& args = router_ctx.args;
     constexpr std::size_t num_sources = manifest::SourceTable<Fields>::sources.size();
     const manifest::SourceTableRows source_table = manifest::SourceTable<Fields>::sources;
-    manifest::ByErisc<Fields> fields_by_erisc;
+    std::vector<Fields> fields_by_erisc;
     fields_by_erisc.reserve(args.num_eriscs());
     for (uint32_t erisc = 0; erisc < args.num_eriscs(); ++erisc) {
         // Read the values for each source in the source table for this ERISC.
@@ -652,8 +652,8 @@ ChannelSlots read_channel_slots(RouterArgs& args, const std::string& entry_arg) 
 // Per ERISC, the slots of the peer's receiver channel `receiver` (a compact index), read as the kernel's
 // RemoteReceiverChannel reads them (router_sender.hpp): REMOTE_RECEIVER_CH_<c>_ALLOC_ENTRY, then that entry's
 // REMOTE_ALLOC_ENTRY_<i>_BASE and _SLOTS.
-manifest::ByErisc<manifest::PeerReceiverSlots> describe_peer_receiver_slots(RouterArgs& args, uint32_t receiver) {
-    manifest::ByErisc<manifest::PeerReceiverSlots> slots_by_erisc;
+std::vector<manifest::PeerReceiverSlots> describe_peer_receiver_slots(RouterArgs& args, uint32_t receiver) {
+    std::vector<manifest::PeerReceiverSlots> slots_by_erisc;
     slots_by_erisc.reserve(args.num_eriscs());
     for (uint32_t erisc = 0; erisc < args.num_eriscs(); ++erisc) {
         const uint32_t entry = args.read_erisc_arg(erisc, fmt::format("REMOTE_RECEIVER_CH_{}_ALLOC_ENTRY", receiver));
@@ -767,10 +767,10 @@ manifest::SenderChannel describe_sender_channel(const ChannelContext& ctx, const
 }
 
 // The VC whose downstream edges each ERISC gives the receiver's step.
-manifest::ByErisc<std::optional<uint32_t>> describe_forwards_on_vc(
+std::vector<std::optional<uint32_t>> describe_forwards_on_vc(
     const ChannelContext& ctx, uint32_t vc, const std::vector<uint32_t>& serviced_by_eriscs) {
     RouterArgs& args = ctx.router_ctx.args;
-    manifest::ByErisc<std::optional<uint32_t>> forwards_on_by_erisc;
+    std::vector<std::optional<uint32_t>> forwards_on_by_erisc;
     forwards_on_by_erisc.reserve(args.num_eriscs());
     for (uint32_t erisc = 0; erisc < args.num_eriscs(); ++erisc) {
         const bool runs_step = std::ranges::find(serviced_by_eriscs, erisc) != serviced_by_eriscs.end();
@@ -913,12 +913,12 @@ manifest::RouterChannels describe_channels(const ChannelContext& ctx, const mani
 }
 
 // The router's edges on `vc`, ordered by edge. Adds each edge's FieldIndex to `edge_indices`.
-manifest::KeyedList<manifest::DownstreamEdge> describe_downstream_edges(
+std::vector<manifest::DownstreamEdge> describe_downstream_edges(
     const ChannelContext& ctx, uint32_t vc, std::vector<FieldIndex>& edge_indices) {
     const auto& router_ctx = ctx.router_ctx;
     const ControlPlane& control_plane = router_ctx.manifest_context.control_plane;
     const auto my_direction = builder::routing_direction_to_eth_direction(router_ctx.router.get_location().direction);
-    manifest::KeyedList<manifest::DownstreamEdge> edges;
+    std::vector<manifest::DownstreamEdge> edges;
     uint32_t taken_slots = 0;
     // The registry holds every connection on the chip; this router's are the ones it is the source of.
     for (const auto& connection : router_ctx.router.get_connection_registry()->get_all_connections()) {
@@ -940,7 +940,7 @@ manifest::KeyedList<manifest::DownstreamEdge> describe_downstream_edges(
                 },
         };
         edges.push_back({
-            .number = {slot + 1},
+            .number = slot + 1,
             .downstream_channel =
                 {
                     .router = landing_router,
@@ -950,12 +950,12 @@ manifest::KeyedList<manifest::DownstreamEdge> describe_downstream_edges(
             .through_tensix_mux = connection.dest_is_tensix,
         });
     }
-    std::ranges::sort(edges, {}, [](const manifest::DownstreamEdge& edge) { return edge.number.value; });
+    std::ranges::sort(edges, {}, [](const manifest::DownstreamEdge& edge) { return edge.number; });
 
     // Each edge reads its runtime values by its VC and number (parse_runtime_args), so an edge the VC's downstream mask
     // doesn't set fails to read them, and a set bit with no edge leaves its values unread (fail_on_unclaimed).
     for (auto& edge : edges) {
-        const FieldIndex index{.vc = vc, .edge = edge.number.value};
+        const FieldIndex index{.vc = vc, .edge = edge.number};
         edge.fields = describe_sourced_fields<manifest::DownstreamEdgeFields>(router_ctx, index);
         edge_indices.push_back(index);
     }
@@ -963,9 +963,9 @@ manifest::KeyedList<manifest::DownstreamEdge> describe_downstream_edges(
 }
 
 // Each of the router's VCs' edges. A VC past the router's has none. Adds each edge's FieldIndex to `edge_indices`.
-manifest::ByVc<manifest::KeyedList<manifest::DownstreamEdge>> describe_router_edges(
+std::vector<std::vector<manifest::DownstreamEdge>> describe_router_edges(
     const ChannelContext& ctx, std::vector<FieldIndex>& edge_indices) {
-    manifest::ByVc<manifest::KeyedList<manifest::DownstreamEdge>> edges;
+    std::vector<std::vector<manifest::DownstreamEdge>> edges;
     const uint32_t num_vcs = ctx.vc_shape.num_vcs;
     edges.reserve(num_vcs);
     for (uint32_t vc = 0; vc < num_vcs; ++vc) {
@@ -1039,7 +1039,7 @@ manifest::Router describe_router(
     manifest::claim_router_padding(args, indices);
 
     auto fields_by_erisc = describe_sourced_fields<manifest::RouterFields>(router_ctx, {});
-    manifest::ByErisc<manifest::Erisc> eriscs;
+    std::vector<manifest::Erisc> eriscs;
     eriscs.reserve(args.num_eriscs());
     for (const KernelInputs& erisc_inputs : args.get_kernel_inputs_by_erisc()) {
         const auto processor = erisc_inputs.processor;
@@ -1051,7 +1051,7 @@ manifest::Router describe_router(
         });
     }
     manifest::Router described{
-        .key = {describe_router_key(router_ctx)},
+        .key = describe_router_key(router_ctx),
         .placement = describe_router_placement(router_ctx),
         .link = describe_link(router_ctx),
         .shape = shape,

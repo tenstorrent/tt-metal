@@ -26,14 +26,17 @@ using json = nlohmann::ordered_json;
 // Calls f(holder) for every object under `node` whose fields is an id, in file order.
 template <typename Json, typename F>
 void for_each_fields_id_holder(Json& node, F&& f) {
-    if (!node.is_object()) {
-        return;
-    }
-    for (const auto& [key, value] : node.items()) {
-        if (key == "fields" && value.is_string()) {
-            f(node);
-        } else {
-            for_each_fields_id_holder(value, f);
+    if (node.is_object()) {
+        for (const auto& [key, value] : node.items()) {
+            if (key == "fields" && value.is_string()) {
+                f(node);
+            } else {
+                for_each_fields_id_holder(value, f);
+            }
+        }
+    } else if (node.is_array()) {
+        for (auto& element : node) {
+            for_each_fields_id_holder(element, f);
         }
     }
 }
@@ -77,16 +80,16 @@ TEST(ManifestFieldSets, SharedLayoutWritesEachDistinctBlockOnce) {
 
     // Z0's two sender channels have the same fields, so they share one block.
     const json& z0_senders = manifest.at("meshes")
-                                 .at("M0")
+                                 .at(0)
                                  .at("chips")
-                                 .at("C0")
+                                 .at(0)
                                  .at("local")
                                  .at("routers")
-                                 .at("Z0")
+                                 .at(1)
                                  .at("channels")
                                  .at("senders")
-                                 .at("vc0");
-    EXPECT_EQ(z0_senders.at("ch0").at("fields"), z0_senders.at("ch1").at("fields"));
+                                 .at(0);
+    EXPECT_EQ(z0_senders.at(0).at("fields"), z0_senders.at(1).at("fields"));
 }
 
 // PER_ROUTER writes each block where it is, with no field_sets; otherwise the two layouts write the same manifest.
@@ -102,18 +105,17 @@ TEST(ManifestFieldSets, FailsOnAFieldsIdItCannotResolve) {
     json shared = make_manifest_json(make_facts());
     router_e0(shared).at("fields") = "F9";
     expect_parse_fails_with(
-        shared,
-        R"(Fabric manifest: /meshes/M0/chips/C0/local/routers/E0/fields is "F9", which field_sets doesn't have)");
+        shared, R"(Fabric manifest: /meshes/0/chips/0/local/routers/0/fields is "F9", which field_sets doesn't have)");
 
     json per_router = make_manifest_json(make_facts(), FieldsLayout::PER_ROUTER);
     router_e0(per_router).at("fields") = "F0";
     expect_parse_fails_with(
-        per_router, R"(Fabric manifest: /meshes/M0/chips/C0/local/routers/E0/fields is "F0", not an object)");
+        per_router, R"(Fabric manifest: /meshes/0/chips/0/local/routers/0/fields is "F0", not an array)");
 
     json block_in_place = make_manifest_json(make_facts());
     router_e0(block_in_place).at("fields") = json::object();
     expect_parse_fails_with(
-        block_in_place, R"(Fabric manifest: /meshes/M0/chips/C0/local/routers/E0/fields is {}, not a field_sets id)");
+        block_in_place, R"(Fabric manifest: /meshes/0/chips/0/local/routers/0/fields is {}, not a field_sets id)");
 }
 
 // Every block in field_sets is named by some fields.

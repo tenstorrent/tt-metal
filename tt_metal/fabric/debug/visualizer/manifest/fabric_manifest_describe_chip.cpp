@@ -37,7 +37,7 @@ LocalSync describe_local_sync(
         node,
         master_eth_chan);
     return LocalSync{
-        .master = RouterRef{.node = node, .key = master->key.value},
+        .master = RouterRef{.node = node, .key = master->key},
         .num_routers = num_routers,
         .router_channels_mask = router_channels_mask,
     };
@@ -48,7 +48,7 @@ LocalSync describe_local_sync(
 void check_router_keys_unique(const std::vector<Router>& routers, FabricNodeId node) {
     std::set<std::string> keys;
     for (const auto& router : routers) {
-        const std::string key = router_key(router.key.value);
+        const std::string key = router_key(router.key);
         TT_FATAL(keys.insert(key).second, "Fabric manifest: {} has two routers keyed {}", node, key);
     }
 }
@@ -63,36 +63,35 @@ void set_producer_from_edge(std::vector<Router>& routers, const RouterRef& sourc
 
     // Get the target router of the downstream edge
     const SenderChannelRef& landing = edge.downstream_channel;
-    const auto target =
-        std::ranges::find(routers, landing.router.key, [](const Router& router) { return router.key.value; });
+    const auto target = std::ranges::find(routers, landing.router.key, [](const Router& router) { return router.key; });
 
     // Set the producer of the landing channel to the source router
     TT_FATAL(
         landing.router.node == source.node && target != routers.end(),
         "Fabric manifest: {}'s edge{} lands on {}, which is not a router on its chip",
         router_path(source),
-        edge.number.value,
+        edge.number,
         sender_channel_path(landing));
     auto& senders = target->channels.senders;
     TT_FATAL(
         landing.vc < senders.size() && landing.channel < senders[landing.vc].size(),
         "Fabric manifest: {}'s edge{} lands on {}, a sender channel its router doesn't have",
         router_path(source),
-        edge.number.value,
+        edge.number,
         sender_channel_path(landing));
     auto& producer = senders[landing.vc][landing.channel].producer;
     TT_FATAL(
         !producer.has_value(),
         "Fabric manifest: {}'s edge{} lands on {}, which already has a producer",
         router_path(source),
-        edge.number.value,
+        edge.number,
         sender_channel_path(landing));
     producer = SiblingRouter{.router = source};
 }
 
 void describe_sibling_producers(std::vector<Router>& routers, FabricNodeId node) {
     for (const auto& router : routers) {
-        const RouterRef source{.node = node, .key = router.key.value};
+        const RouterRef source{.node = node, .key = router.key};
         // `intra_chip_downstream_edges` contains a list per active vc, so edges is the list
         // for one particular vc
         for (const auto& edges : router.intra_chip_downstream_edges) {
@@ -108,7 +107,7 @@ LocalChip describe_local_chip(const FabricBuilder& fabric_builder, const FabricM
     const ChipRoutingFacts& chip_facts = fabric_builder.get_chip_facts();
 
     // Describe the chip's routers, in Ethernet channel order
-    KeyedList<Router> routers;
+    std::vector<Router> routers;
     routers.reserve(fabric_builder.get_routers().size());
     for (const auto& [eth_chan, router_builder] : fabric_builder.get_routers()) {
         routers.push_back(router_builder->describe_for_manifest(chip_facts, manifest_context));

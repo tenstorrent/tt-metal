@@ -41,7 +41,7 @@ TEST(ManifestReader, WritesAndChecksFieldCategories) {
     EXPECT_EQ(router_categories.at("edm_status"), "lifecycle");
     EXPECT_EQ(router_categories.at("my_direction"), "kernel_params");
     std::vector<std::string> block_members;
-    for (const auto& item : router_e0(manifest).at("fields").at("erisc0").items()) {
+    for (const auto& item : router_e0(manifest).at("fields").at(0).items()) {
         block_members.push_back(item.key());
     }
     std::vector<std::string> categorized_members;
@@ -53,6 +53,13 @@ TEST(ManifestReader, WritesAndChecksFieldCategories) {
     json recategorized = manifest;
     recategorized.at("field_categories").at("router").at("edm_status") = "diagnostics";
     expect_parse_fails_with(recategorized, "Fabric manifest: /field_categories is ");
+}
+
+// The reader rejects a manifest written by another build.
+TEST(ManifestReader, FailsOnAnotherBuildsIdentity) {
+    json manifest = make_manifest_json(make_facts());
+    manifest.at("run").at("build").at("git_sha") = "0000000";
+    expect_parse_fails_with(manifest, "Fabric manifest: /run/build does not match this build");
 }
 
 // The reader runs the validators on what it read, so a manifest that breaks one of its rules fails to read: here, a

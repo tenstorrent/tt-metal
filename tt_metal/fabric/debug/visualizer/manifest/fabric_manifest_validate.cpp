@@ -7,13 +7,11 @@
 #include <fmt/format.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
-#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -21,18 +19,12 @@
 #include <vector>
 
 #include <enchantum/enchantum.hpp>
-#include <reflect>
 #include <tt_stl/overloaded.hpp>
-#include <tt_stl/reflection.hpp>
 
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
-#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
-#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_regions.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_type_registry.hpp"
 
 namespace tt::tt_fabric::manifest {
@@ -59,18 +51,15 @@ void check_type_name(const std::string& type, const std::string& path, Violation
     }
 }
 
-// A region's type is a registered one, and a region nothing writes can't be multi-sampled: sampling it would say
-// nothing.
+// A region nothing writes can't be multi-sampled: sampling it would say nothing.
 void check_l1(const content::L1& region, const std::string& path, Violations& violations) {
-    check_type_name(region.type, path + "/type", violations);
     if (region.multi_sampled.has_value() && !region.active) {
         violations.add(path + "/active", "is false, but the region is multi_sampled, and nothing writes it");
     }
 }
 
-// A stream register's type is a registered one, and a register nothing writes can't be multi-sampled.
+// A stream register nothing writes can't be multi-sampled.
 void check_stream_reg(const content::StreamReg& stream, const std::string& path, Violations& violations) {
-    check_type_name(stream.type, path + "/type", violations);
     if (stream.multi_sampled.has_value() && !stream.active) {
         violations.add(path + "/active", "is false, but the register is multi_sampled, and nothing writes it");
     }
@@ -78,7 +67,7 @@ void check_stream_reg(const content::StreamReg& stream, const std::string& path,
 
 // Each ERISC's typed fields: each region and register keeping its own rules.
 template <typename Fields>
-void check_typed_fields(const ByErisc<Fields>& fields_by_erisc, const std::string& path, Violations& violations) {
+void check_typed_fields(const std::vector<Fields>& fields_by_erisc, const std::string& path, Violations& violations) {
     for (size_t erisc = 0; erisc < fields_by_erisc.size(); ++erisc) {
         for_each_region_member(
             fields_by_erisc[erisc],
@@ -93,79 +82,17 @@ void check_typed_fields(const ByErisc<Fields>& fields_by_erisc, const std::strin
     }
 }
 
-// The number of entries a router's per-ERISC and per-VC lists hold: one per ERISC the router runs, and one per VC it
-// has. Its VCs are as many as its sender channels' list has; the receivers' and the edges' lists must agree.
-struct RouterListSizes {
-    size_t num_eriscs = 0;
-    size_t num_vcs = 0;
-};
+void check_erisc_list_size(size_t count, size_t num_eriscs, std::string path, Violations& violations) {
+    if (count != num_eriscs) {
+        violations.add(
+            std::move(path), "has {} entries, one per ERISC, but the router has {} ERISCs", count, num_eriscs);
+    }
+}
 
-template <typename T>
-inline constexpr bool is_by_enum_v = false;
-template <typename E, typename T>
-inline constexpr bool is_by_enum_v<ByEnum<E, T>> = true;
-
-// Checks every ByErisc and ByVc in `value`, the part of a router at `path`, has the router's number of entries, walking
-// the part the way the serializer writes it: through every member, element and alternative, so a list added to the
-// model anywhere under a router is checked without an edit here. Paths are the JSON pointers the writer gives them.
-template <typename T>
-void check_list_sizes(const T& value, const RouterListSizes& sizes, const std::string& path, Violations& violations) {
-    const auto check_each = [&](const auto& list, const auto& key_of) {
-        for (size_t index = 0; index < list.size(); ++index) {
-            check_list_sizes(list[index], sizes, path + "/" + key_of(index), violations);
-        }
-    };
-    if constexpr (ttsl::is_specialization_v<T, ByErisc>) {
-        if (value.size() != sizes.num_eriscs) {
-            violations.add(
-                path, "has {} entries, one per ERISC, but the router has {} ERISCs", value.size(), sizes.num_eriscs);
-        }
-        check_each(value, [](size_t erisc) { return erisc_key(erisc); });
-    } else if constexpr (ttsl::is_specialization_v<T, ByVc>) {
-        if (value.size() != sizes.num_vcs) {
-            violations.add(
-                path, "has {} VCs, but the router has {} (as many as channels/senders)", value.size(), sizes.num_vcs);
-        }
-        check_each(value, [](size_t vc) { return vc_key(vc); });
-    } else if constexpr (ttsl::is_specialization_v<T, ByChannel>) {
-        check_each(value, [](size_t channel) { return channel_key(channel); });
-    } else if constexpr (ttsl::is_specialization_v<T, KeyedList>) {
-        using Element = typename T::value_type;
-        constexpr std::size_t key_index = visualizer::Serializer<KeyedList<Element>>::k_key_index;
-        for (const Element& element : value) {
-            const std::string key = KeySpelling<Element>::to_text(reflect::get<key_index>(element).value);
-            check_list_sizes(element, sizes, path + "/" + key, violations);
-        }
-    } else if constexpr (is_by_enum_v<T>) {
-        check_each(value.entries, [](size_t index) {
-            return visualizer::lower_enum_name(enchantum::values<typename T::enum_type>[index]);
-        });
-    } else if constexpr (ttsl::is_specialization_v<T, std::optional>) {
-        if (value.has_value()) {
-            check_list_sizes(*value, sizes, path, violations);
-        }
-    } else if constexpr (ttsl::is_specialization_v<T, std::vector> || visualizer::is_std_array_v<T>) {
-        check_each(value, [](size_t index) { return std::to_string(index); });
-    } else if constexpr (ttsl::is_specialization_v<T, std::variant>) {
-        std::visit([&](const auto& alternative) { check_list_sizes(alternative, sizes, path, violations); }, value);
-    } else if constexpr (visualizer::is_written_whole<T> || std::is_empty_v<T>) {
-        // A leaf: it holds no list.
-    } else if constexpr (ttsl::concepts::Reflectable<T>) {
-        reflect::for_each(
-            [&](auto index) {
-                if constexpr (!visualizer::is_written_by_list_v<visualizer::member_type_t<index, T>>) {
-                    check_list_sizes(
-                        reflect::get<index>(value),
-                        sizes,
-                        path + "/" + std::string(reflect::member_name<index>(value)),
-                        violations);
-                }
-            },
-            value);
-    } else {
-        static_assert(
-            ttsl::concepts::always_false_v<T>,
-            "check_list_sizes can't walk this type (it is in the instantiation context below): give it a branch");
+void check_vc_list_size(size_t count, size_t num_vcs, std::string path, Violations& violations) {
+    if (count != num_vcs) {
+        violations.add(
+            std::move(path), "has {} VCs, but the router has {} (as many as channels/senders)", count, num_vcs);
     }
 }
 
@@ -303,7 +230,7 @@ void check_router_facings(FabricNodeId node, const LocalChip& chip, Violations& 
         if (router.fields.empty()) {
             continue;  // Flagged by the counts' checks.
         }
-        const RouterRef ref{.node = node, .key = router.key.value};
+        const RouterRef ref{.node = node, .key = router.key};
         const eth_chan_directions facing = router.fields[0].my_direction;
         const auto [first, is_new] = router_by_facing.emplace(std::pair{ref.key.routing_plane, facing}, ref);
         if (!is_new) {
@@ -318,15 +245,19 @@ void check_router_facings(FabricNodeId node, const LocalChip& chip, Violations& 
 }
 
 void check_router(const ManifestFacts& facts, FabricNodeId node, const Router& router, Violations& violations) {
-    const RouterRef ref{.node = node, .key = router.key.value};
+    const RouterRef ref{.node = node, .key = router.key};
     const std::string path = router_node_pointer(ref);
     const size_t num_eriscs = router.eriscs.size();
+    const size_t num_vcs = router.channels.senders.size();
     // A sibling is another router on the same chip and routing plane.
     const auto is_sibling = [&](const RouterRef& other) {
-        return other.node == node && other.key.routing_plane == router.key.value.routing_plane && other != ref;
+        return other.node == node && other.key.routing_plane == router.key.routing_plane && other != ref;
     };
 
-    check_list_sizes(router, {.num_eriscs = num_eriscs, .num_vcs = router.channels.senders.size()}, path, violations);
+    check_erisc_list_size(router.fields.size(), num_eriscs, path + "/fields", violations);
+    check_vc_list_size(router.channels.receivers.size(), num_vcs, path + "/channels/receivers", violations);
+    check_vc_list_size(
+        router.intra_chip_downstream_edges.size(), num_vcs, path + "/intra_chip_downstream_edges", violations);
 
     // A peer on a chip this manifest has ids for is one of that chip's routers.
     if (router.link.peer.has_value()) {
@@ -379,6 +310,7 @@ void check_router(const ManifestFacts& facts, FabricNodeId node, const Router& r
         for (size_t channel = 0; channel < router.channels.senders[vc].size(); ++channel) {
             const SenderChannel& sender = router.channels.senders[vc][channel];
             const std::string sender_path = fmt::format("{}/channels/senders/vc{}/ch{}", path, vc, channel);
+            check_erisc_list_size(sender.fields.size(), num_eriscs, sender_path + "/fields", violations);
             check_serviced_by_eriscs(sender.serviced_by_eriscs, num_eriscs, sender_path, violations);
             // A sibling router producer is a sibling this chip has.
             if (sender.producer.has_value()) {
@@ -405,6 +337,11 @@ void check_router(const ManifestFacts& facts, FabricNodeId node, const Router& r
         for (size_t channel = 0; channel < router.channels.receivers[vc].size(); ++channel) {
             const ReceiverChannel& receiver = router.channels.receivers[vc][channel];
             const std::string receiver_path = fmt::format("{}/channels/receivers/vc{}/ch{}", path, vc, channel);
+            check_erisc_list_size(
+                receiver.forwards_on_vc.size(), num_eriscs, receiver_path + "/forwards_on_vc", violations);
+            check_erisc_list_size(
+                receiver.peer_receiver_slots.size(), num_eriscs, receiver_path + "/peer_receiver_slots", violations);
+            check_erisc_list_size(receiver.fields.size(), num_eriscs, receiver_path + "/fields", violations);
             check_serviced_by_eriscs(receiver.serviced_by_eriscs, num_eriscs, receiver_path, violations);
             check_receiver_eriscs_agree(receiver, receiver_path, violations);
             check_optional_l1(receiver.ring_buffer, receiver_path + "/ring_buffer", violations);
@@ -414,11 +351,17 @@ void check_router(const ManifestFacts& facts, FabricNodeId node, const Router& r
 
     check_live_downstreams(router, path, violations);
 
-    // Each downstream edge lands on a sender channel, on the edge's VC, of a sibling this chip has.
+    // Each downstream edge has a unique number on its VC and lands on a sender channel, on the edge's VC, of a sibling
+    // this chip has.
     for (size_t vc = 0; vc < router.intra_chip_downstream_edges.size(); ++vc) {
+        std::set<uint32_t> seen_edges;
         for (const DownstreamEdge& edge : router.intra_chip_downstream_edges[vc]) {
             const std::string edge_path =
-                fmt::format("{}/intra_chip_downstream_edges/vc{}/{}", path, vc, edge_key(edge.number.value));
+                fmt::format("{}/intra_chip_downstream_edges/vc{}/{}", path, vc, edge_key(edge.number));
+            if (!seen_edges.insert(edge.number).second) {
+                violations.add(edge_path, "duplicates edge {}", edge.number);
+            }
+            check_erisc_list_size(edge.fields.size(), num_eriscs, edge_path + "/fields", violations);
             const SenderChannelRef& landing = edge.downstream_channel;
             const std::string landing_path = edge_path + "/downstream_channel";
             const Router* target = find_router(facts, landing.router);
@@ -471,13 +414,13 @@ void check_credit_transport(const Mesh& mesh, Violations& violations) {
         return;
     }
     const auto& transport = *mesh.credit_transport;
-    const std::string path = fmt::format("/meshes/{}/credit_transport", mesh_key(mesh.mesh_id.value));
+    const std::string path = fmt::format("/meshes/{}/credit_transport", mesh_key(mesh.mesh_id));
     for (size_t index = 0; index < transport.size(); ++index) {
-        const uint32_t vc = transport[index].vc.value;
+        const uint32_t vc = transport[index].vc;
         const std::string entry_path = fmt::format("{}/{}", path, vc_key(vc));
         if (vc >= builder_config::MAX_NUM_VCS) {
             violations.add(entry_path, "is not a VC: VCs are below {}", builder_config::MAX_NUM_VCS);
-        } else if (index > 0 && vc <= transport[index - 1].vc.value) {
+        } else if (index > 0 && vc <= transport[index - 1].vc) {
             violations.add(entry_path, "is out of order: VCs rise");
         }
     }
@@ -496,7 +439,7 @@ void check_credit_transport(const Mesh& mesh, Violations& violations) {
         }
     }
     for (const uint32_t vc : vcs_with_senders) {
-        const auto has_vc = [vc](const VcCreditTransport& entry) { return entry.vc.value == vc; };
+        const auto has_vc = [vc](const VcCreditTransport& entry) { return entry.vc == vc; };
         if (std::ranges::none_of(transport, has_vc)) {
             violations.add(path, "has no entry for vc{}, which a router of the mesh has senders on", vc);
         }
@@ -522,7 +465,7 @@ void check_host_clears(const ManifestFacts& facts, Violations& violations) {
                             fmt::format("/fabric/host_clears/{}", index),
                             "starts at {:#x}, where {} has no region",
                             clear.address,
-                            router_path({.node = get_fabric_node_id(mesh, chip), .key = router.key.value}));
+                            router_path({.node = get_fabric_node_id(mesh, chip), .key = router.key}));
                     }
                 }
             }
@@ -544,21 +487,34 @@ std::vector<ManifestViolation> validate_manifest(const ManifestFacts& facts) {
     check_type_name(facts.fabric.packet_header, "/fabric/packet_header", violations);
     check_host_clears(facts, violations);
     check_arch_areas(facts.arch, violations);
+    std::set<MeshId> seen_meshes;
     for (const Mesh& mesh : facts.meshes) {
+        if (!seen_meshes.insert(mesh.mesh_id).second) {
+            violations.add(fmt::format("/meshes/{}", mesh_key(mesh.mesh_id)), "duplicates mesh {}", *mesh.mesh_id);
+        }
         if (mesh.express_routing != mesh.express_axis.has_value()) {
             violations.add(
-                fmt::format("/meshes/{}/express_axis", mesh_key(mesh.mesh_id.value)),
+                fmt::format("/meshes/{}/express_axis", mesh_key(mesh.mesh_id)),
                 "must be null exactly when express_routing is false");
         }
         check_credit_transport(mesh, violations);
+        std::set<LogicalChipId> seen_chips;
         for (const Chip& chip : mesh.chips) {
+            const FabricNodeId node = get_fabric_node_id(mesh, chip);
+            if (!seen_chips.insert(chip.chip_id).second) {
+                violations.add(chip_node_pointer(node), "duplicates chip {}", chip.chip_id);
+            }
             if (!chip.local.has_value()) {
                 continue;  // A remote chip has only its place.
             }
-            const FabricNodeId node = get_fabric_node_id(mesh, chip);
             check_local_sync(facts, node, *chip.local, violations);
             check_router_facings(node, *chip.local, violations);
+            std::set<std::string> seen_routers;
             for (const Router& router : chip.local->routers) {
+                const std::string key = router_key(router.key);
+                if (!seen_routers.insert(key).second) {
+                    violations.add(router_node_pointer({.node = node, .key = router.key}), "duplicates router {}", key);
+                }
                 check_router(facts, node, router, violations);
             }
         }

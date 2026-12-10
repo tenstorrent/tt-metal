@@ -43,23 +43,13 @@ using member_type_t = std::remove_cvref_t<decltype(reflect::get<Index>(std::decl
 template <typename T>
 concept is_reflectable_struct = !is_array<T> && !std::is_union_v<T> && ttsl::concepts::Reflectable<T>;
 
-// Whether the struct walk writes a member of type Member: every member, unless the caller passes a trait of its own.
-template <typename Member>
-struct IsEveryMember : std::true_type {};
-
-// A struct as an object of its members by name, in declaration order, each written by make_member_json(member). A
-// member whose type IsMemberWritten is false for is left out.
-template <
-    template <typename> typename IsMemberWritten = IsEveryMember,
-    is_reflectable_struct T,
-    typename MakeMemberJson>
+// A struct as an object of its members by name, in declaration order, each written by make_member_json(member).
+template <is_reflectable_struct T, typename MakeMemberJson>
 nlohmann::ordered_json make_struct_members_json(const T& value, MakeMemberJson&& make_member_json) {
     nlohmann::ordered_json out = nlohmann::ordered_json::object();
     reflect::for_each(
         [&](auto index) {
-            if constexpr (IsMemberWritten<member_type_t<index, T>>::value) {
-                out[std::string(reflect::member_name<index>(value))] = make_member_json(reflect::get<index>(value));
-            }
+            out[std::string(reflect::member_name<index>(value))] = make_member_json(reflect::get<index>(value));
         },
         value);
     return out;
