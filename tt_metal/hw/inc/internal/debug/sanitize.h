@@ -1013,6 +1013,14 @@ inline uint64_t debug_att_cmd_buf_src(uint8_t noc_id, uint32_t cmd_buf) {
 #define DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_WITH_ADDR_STATE(noc_id, noc_a_lower, worker_a, l) \
     DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_WITH_ADDR_STATE_ON(noc_id, write_cmd_buf, noc_a_lower, worker_a, l)
 #else
+#if defined(ARCH_QUASAR) && !defined(NOC_API_V1)
+// The address register holds the whole bank address, so its upper word is stale until this transfer writes it.
+#define DEBUG_SANITIZE_STATE_LOCAL_ADDR(noc_id, cmd_buf, upper_word_reg, noc_a_lower) \
+    NOC_LOCAL_ADDR_OFFSET((uint64_t)(noc_a_lower))
+#else
+#define DEBUG_SANITIZE_STATE_LOCAL_ADDR(noc_id, cmd_buf, upper_word_reg, noc_a_lower) \
+    (((uint64_t)NOC_CMD_BUF_READ_REG(noc_id, cmd_buf, upper_word_reg) << 32) | noc_a_lower)
+#endif
 // _WITH_ADDR_STATE macros read coordinates from cmd buf registers. We wait for
 // the cmd buf to be ready before reading registers, ensuring coordinate
 // virtualization translation has completed and we get the final physical address.
@@ -1022,7 +1030,7 @@ inline uint64_t debug_att_cmd_buf_src(uint8_t noc_id, uint32_t cmd_buf) {
         DEBUG_SANITIZE_NOC_READ_TRANSACTION_(                                                                          \
             noc_id,                                                                                                    \
             ((uint64_t)NOC_CMD_BUF_READ_REG(noc_id, read_cmd_buf, NOC_TARG_ADDR_COORDINATE) << NOC_ADDR_COORD_SHIFT) | \
-                ((uint64_t)NOC_CMD_BUF_READ_REG(noc_id, read_cmd_buf, NOC_TARG_ADDR_MID) << 32) | noc_a_lower,         \
+                DEBUG_SANITIZE_STATE_LOCAL_ADDR(noc_id, read_cmd_buf, NOC_TARG_ADDR_MID, noc_a_lower),                 \
             worker_a,                                                                                                  \
             NOC_CMD_BUF_READ_REG(noc_id, read_cmd_buf, NOC_AT_LEN_BE),                                                 \
             false);                                                                                                    \
@@ -1033,7 +1041,7 @@ inline uint64_t debug_att_cmd_buf_src(uint8_t noc_id, uint32_t cmd_buf) {
         DEBUG_SANITIZE_NOC_READ_TRANSACTION_(                                                                          \
             noc_id,                                                                                                    \
             ((uint64_t)NOC_CMD_BUF_READ_REG(noc_id, read_cmd_buf, NOC_TARG_ADDR_COORDINATE) << NOC_ADDR_COORD_SHIFT) | \
-                ((uint64_t)NOC_CMD_BUF_READ_REG(noc_id, read_cmd_buf, NOC_TARG_ADDR_MID) << 32) | noc_a_lower,         \
+                DEBUG_SANITIZE_STATE_LOCAL_ADDR(noc_id, read_cmd_buf, NOC_TARG_ADDR_MID, noc_a_lower),                 \
             worker_a,                                                                                                  \
             l,                                                                                                         \
             false);                                                                                                    \
@@ -1047,7 +1055,7 @@ inline uint64_t debug_att_cmd_buf_src(uint8_t noc_id, uint32_t cmd_buf) {
         DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_(                                                                         \
             noc_id,                                                                                                    \
             ((uint64_t)NOC_CMD_BUF_READ_REG(noc_id, write_cmd_buf, NOC_RET_ADDR_COORDINATE) << NOC_ADDR_COORD_SHIFT) | \
-                ((uint64_t)NOC_CMD_BUF_READ_REG(noc_id, write_cmd_buf, NOC_RET_ADDR_MID) << 32) | noc_a_lower,         \
+                DEBUG_SANITIZE_STATE_LOCAL_ADDR(noc_id, write_cmd_buf, NOC_RET_ADDR_MID, noc_a_lower),                 \
             worker_a,                                                                                                  \
             NOC_CMD_BUF_READ_REG(noc_id, write_cmd_buf, NOC_AT_LEN_BE),                                                \
             false);                                                                                                    \
@@ -1058,7 +1066,7 @@ inline uint64_t debug_att_cmd_buf_src(uint8_t noc_id, uint32_t cmd_buf) {
         DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_(                                                                         \
             noc_id,                                                                                                    \
             ((uint64_t)NOC_CMD_BUF_READ_REG(noc_id, write_cmd_buf, NOC_RET_ADDR_COORDINATE) << NOC_ADDR_COORD_SHIFT) | \
-                ((uint64_t)NOC_CMD_BUF_READ_REG(noc_id, write_cmd_buf, NOC_RET_ADDR_MID) << 32) | noc_a_lower,         \
+                DEBUG_SANITIZE_STATE_LOCAL_ADDR(noc_id, write_cmd_buf, NOC_RET_ADDR_MID, noc_a_lower),                 \
             worker_a,                                                                                                  \
             l,                                                                                                         \
             false);                                                                                                    \
@@ -1070,7 +1078,7 @@ inline uint64_t debug_att_cmd_buf_src(uint8_t noc_id, uint32_t cmd_buf) {
         DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_(                                                                   \
             noc_id,                                                                                              \
             ((uint64_t)NOC_CMD_BUF_READ_REG(noc_id, cmd_buf, NOC_RET_ADDR_COORDINATE) << NOC_ADDR_COORD_SHIFT) | \
-                ((uint64_t)NOC_CMD_BUF_READ_REG(noc_id, cmd_buf, NOC_RET_ADDR_MID) << 32) | noc_a_lower,         \
+                DEBUG_SANITIZE_STATE_LOCAL_ADDR(noc_id, cmd_buf, NOC_RET_ADDR_MID, noc_a_lower),                 \
             worker_a,                                                                                            \
             l,                                                                                                   \
             false);                                                                                              \
