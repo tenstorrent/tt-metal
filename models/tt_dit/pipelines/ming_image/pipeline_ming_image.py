@@ -54,6 +54,64 @@ CHAT_TEMPLATE = (
 )
 
 
+def _live_buffers(device: ttnn.MeshDevice) -> set[tuple[int, int, str]]:
+    """(address, size per bank, buffer type) of every allocated device buffer outside the trace region."""
+    out = set()
+    for b in ttnn._ttnn.reports.get_buffers(device):
+        kind = str(b.buffer_type)
+        if "TRACE" not in kind.upper():
+            out.add((b.address, b.max_size_per_bank, kind))
+    return out
+
+
+class GuardedTracer:
+    """A Tracer whose replay never writes a buffer someone else owns.
+
+    A ttnn trace replays its captured intermediates at the addresses they had during capture, which were freed when
+    capture ended; a buffer allocated after the capture and still alive at replay (e.g. the weights of a DiT rebuilt
+    in the same process) can sit there and be overwritten. Replay writes only (a) the tracer's own inputs, outputs and
+    the weights, all alive at the end of the capture, and (b) memory that was free then. So before each replay the
+    live buffers are compared with those at the end of the capture: any other buffer still alive (apart from this
+    call's own inputs, which are copied into the trace's inputs first) may overlap (b), and the trace is released and
+    captured again with that buffer in place. The scan (``ttnn._ttnn.reports.get_buffers``) takes ~50 ms on the 4x8
+    mesh.
+    """
+
+    def __init__(self, function, *, device: ttnn.MeshDevice) -> None:
+        self._function = function
+        self._device = device
+        self._tracer: Tracer | None = None
+        self._owned: set[tuple[int, int, str]] = set()
+        self.captures = 0
+        self.check_s = 0.0  # time of the last check
+
+    def __call__(self, *args, **kwargs):
+        mine = {a.buffer_address() for a in args if isinstance(a, ttnn.Tensor) and a.device() is not None}
+        if self._tracer is not None:
+            t = time.time()
+            foreign = {b for b in _live_buffers(self._device) - self._owned if b[0] not in mine}
+            self.check_s = time.time() - t
+            if foreign:
+                logger.info(
+                    f"encode trace: {len(foreign)} buffers allocated since capture are alive (e.g. "
+                    f"{sorted(foreign)[:4]}; this call's inputs at {sorted(mine)}); recapturing"
+                )
+                self.release()
+        if self._tracer is None:
+            self._tracer = Tracer(self._function, device=self._device, clone_prep_inputs=False)
+            out = self._tracer(*args, **kwargs)
+            self._owned = _live_buffers(self._device)
+            self.captures += 1
+            return out
+        return self._tracer(*args, **kwargs)
+
+    def release(self) -> None:
+        if self._tracer is not None:
+            self._tracer.release_trace()
+            self._tracer = None
+            self._owned = set()
+
+
 class FlowMatchEulerSchedule:
     """The checkpoint's FlowMatchEulerDiscreteScheduler as the reference pipeline sets it up (sigma_min forced to 0),
     computed as diffusers does (float64 linspace and shift, then float32)."""
@@ -173,9 +231,12 @@ class MingImagePipeline:
         self.last_latents: torch.Tensor | None = None
 
         # The prompt encode (MLLM prefill + connector, ~2000 small ops) replays a trace per sequence bucket; it
-        # needs a trace region on the mesh (device_params trace_region_size). MING_TRACE_ENCODE=0 runs it untraced.
-        self.trace_encode = os.environ.get("MING_TRACE_ENCODE", "1") == "1"
-        self._encode_tracers: dict[tuple[int, int], Tracer] = {}
+        # needs a trace region on the mesh (device_params trace_region_size). Off by default: a replay writes the
+        # capture's freed intermediates, so it is guarded (GuardedTracer), and the guard's buffer scan (~50 ms) plus
+        # the recapture it forces whenever a buffer allocated since stays alive (one does across generations) cost
+        # more than the ~50 ms the trace saves. MING_TRACE_ENCODE=1 turns it on.
+        self.trace_encode = os.environ.get("MING_TRACE_ENCODE", "0") == "1"
+        self._encode_tracers: dict[tuple[int, int], GuardedTracer] = {}
 
     # ------------------------------------------------------------------------------------------------------------
     # host helpers
@@ -219,7 +280,7 @@ class MingImagePipeline:
         if traced:
             key = (args[0].shape[2], rows)
             if key not in self._encode_tracers:
-                self._encode_tracers[key] = Tracer(self._encode_device, device=self.mesh_device, clone_prep_inputs=False)
+                self._encode_tracers[key] = GuardedTracer(self._encode_device, device=self.mesh_device)
             fn = self._encode_tracers[key]
         cond, dv = fn(*args, directvlm_rows=rows)
         # read back before the next call (a trace reuses its output tensors)
