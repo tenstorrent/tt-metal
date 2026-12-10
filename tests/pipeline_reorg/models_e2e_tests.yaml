@@ -126,7 +126,7 @@
   skus:
     wh_n150:
       timeout: 5
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -143,7 +143,7 @@
   skus:
     wh_n150:
       timeout: 12
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -158,7 +158,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U06UEFWB4P9 # Colman Glagovich
   team: models
@@ -301,11 +301,11 @@
   skus:
     wh_n150:
       timeout: 12
-      tier: 3
+      tier: deprecated
       release_ready: false
     bh_p150:
       timeout: 12
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -320,11 +320,11 @@
   skus:
     wh_n150:
       timeout: 14
-      tier: 3
+      tier: deprecated
       release_ready: false
     bh_p150:
       timeout: 14
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -391,7 +391,7 @@
   skus:
     wh_n300:
       timeout: 5
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -447,11 +447,11 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 3
+      tier: deprecated
       release_ready: false
     bh_quietbox_2:
       timeout: 15
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -467,7 +467,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 20
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -500,7 +500,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -597,10 +597,10 @@
   skus:
     wh_n150:
       timeout: 20
-      tier: 3
+      tier: deprecated
     wh_n300:
       timeout: 20
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: e2e
@@ -614,7 +614,7 @@
   skus:
     wh_n300:
       timeout: 25
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: e2e
@@ -872,7 +872,7 @@
   skus:
     bh_quietbox_2:
       timeout: 12
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: e2e
@@ -903,7 +903,7 @@
   skus:
     wh_n150:
       timeout: 8
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -917,7 +917,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 10
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U053W15B6JF # Djordje Ivanovic
   team: models
@@ -1025,7 +1025,7 @@
   skus:
     wh_n150:
       timeout: 6
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -1058,7 +1058,7 @@
   skus:
     wh_n150:
       timeout: 5
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -1310,7 +1310,7 @@
   skus:
     bh_quietbox_2:
       timeout: 20
-      tier: 3
+      tier: deprecated
   owner_id: U07J5E9NA9G # Dalar Vartanians
   team: models
   budget_type: e2e
@@ -1328,7 +1328,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 20
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
@@ -1421,7 +1421,7 @@
       # 11m00s / 11m18s with test_budget_length_generation (runs 35092523568, 35092533229).
       # 18 min leaves ~6.5 min for a first-run 1.9 GB weight download on a fresh runner.
       timeout: 18
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U087HGJ455E # Sudhanshu Singhal
   team: shield
@@ -1474,7 +1474,7 @@
   skus:
     wh_n150:
       timeout: 4
-      tier: 3
+      tier: deprecated
   owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: e2e
@@ -1488,7 +1488,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U024A4EFV6U # Brian Liu
   team: ttnn
   budget_type: e2e
@@ -1502,7 +1502,7 @@
   skus:
     wh_n150:
       timeout: 8
-      tier: 3
+      tier: deprecated
   owner_id: U024A4EFV6U # Brian Liu
   team: ttnn
   budget_type: e2e
@@ -1517,7 +1517,7 @@
   skus:
     wh_n300:
       timeout: 4
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: e2e
@@ -1531,7 +1531,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U087S3K319A # Austin Ho (CODEOWNERS models/**/distilbert/ @tt-aho)
   team: ttnn
   budget_type: e2e
@@ -1545,7 +1545,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U07D5N7QL4U # Joseph Chu
   team: ttnn
   budget_type: e2e
@@ -1558,7 +1558,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U088DBNUKGR # Evan Smal
   team: models
   budget_type: e2e
@@ -1571,7 +1571,7 @@
   skus:
     wh_n150:
       timeout: 6
-      tier: 3
+      tier: deprecated
   owner_id: U07J5E9NA9G # Dalar Vartanians
   team: models
   budget_type: e2e
@@ -1584,7 +1584,7 @@
   skus:
     wh_n150:
       timeout: 4
-      tier: 3
+      tier: deprecated
   owner_id: U07J5E9NA9G # Dalar Vartanians
   team: models
   budget_type: e2e
@@ -1597,7 +1597,7 @@
   skus:
     wh_n150:
       timeout: 4
-      tier: 3
+      tier: deprecated
   owner_id: U07J5E9NA9G # Dalar Vartanians
   team: models
   budget_type: e2e
@@ -1610,7 +1610,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U0978501V8B # CODEOWNERS @tvardhineniTT
   team: models
   budget_type: e2e
@@ -2159,7 +2159,7 @@
   skus:
     bh_p150b_civ2:
       timeout: 30
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz (external bring-up by ign-rahultp)
   team: models
