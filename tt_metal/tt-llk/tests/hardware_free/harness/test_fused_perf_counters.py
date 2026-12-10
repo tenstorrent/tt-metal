@@ -11,7 +11,6 @@ The fuser modules pick their parser by CHIP_ARCH at import, so this runs only in
 
 import os
 import re
-from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -38,24 +37,6 @@ SESSION = "fc-session"
 
 # (case file, number of operations)
 CASES = [("fpu_elwadd", 1), ("conv_two_stage", 2), ("reconfigure", 3)]
-
-# What main hashes: every attribute but these (fuser_config.py before the counters change).
-MAIN_NON_COMPILATION_ARGUMENTS = [
-    "run_configs",
-    "variant_id",
-    "runtime_arguments_struct",
-    "runtime_format",
-    "passed_templates",
-    "passed_runtimes",
-    "current_run_type",
-    "temp_elfs",
-    "pipeline",
-    "pipeline_plans",
-    "global_config",
-    "operand_registry",
-    "_kernel_sources",
-    "expected_nondeterministic",
-]
 
 OTHER_STAGE_SCOPE = r"perf_counter_rendezvous<PERF_RUN_TYPE>\s+perf_counter_other_stage"
 COUNTER_SCOPE = re.compile(
@@ -97,14 +78,12 @@ def sandbox(monkeypatch, tmp_path):
 def generate(sandbox, config, run_type, counted_stage=1, profiler=True):
     """The four thread sources (common section included) of one stage variant, written under the sandbox."""
     from fuser.kernel_generator import FusedKernelGenerator
-    from fuser.sentinel import FuserSentinel
 
     global_config = config.global_config
     global_config.regenerate_cpp = True
     global_config.profiler_enabled = profiler
     global_config.perf_run_type = run_type
     global_config.counted_stage = counted_stage
-    global_config.sentinel = FuserSentinel()
     with mock.patch.dict(os.environ, {"LLK_HOME": str(sandbox)}):
         return FusedKernelGenerator(config).write_kernel(
             f"sources/fused_tests/{global_config.test_name}_{run_type.name}.cpp"
@@ -317,8 +296,6 @@ class Device:
                 stage=global_config.counted_stage,
                 test_name=str(self.config.test_name),
                 variant_id=self.config.variant_id,
-                # the object, not its id: a freed sentinel's address can be reused
-                sentinel=global_config.sentinel,
                 run_type=global_config.perf_run_type,
             )
         )
@@ -425,7 +402,6 @@ def test_counters_on_launch_plan(sandbox, monkeypatch, name, stage_count):
         for stage in range(1, stage_count + 1)
     ]
     assert len({b.variant_id for b in device.builds}) == stage_count
-    assert len({id(b.sentinel) for b in device.builds}) == stage_count
     # each launch runs the variant its stage built
     built = {b.stage: (b.test_name, b.variant_id) for b in device.builds}
     assert all((x.test_name, x.variant_id) == built[x.stage] for x in device.launches)
@@ -569,36 +545,35 @@ def test_counters_without_dump_write_metrics_but_no_counters_csv(sandbox, monkey
 # --- variant hash -------------------------------------------------------------------------------------------
 
 
-def main_hash(config):
-    parts = [
-        str(value)
-        for field_name, value in config.__dict__.items()
-        if field_name not in MAIN_NON_COMPILATION_ARGUMENTS
-    ]
-    return sha256(" | ".join(parts).encode()).hexdigest()
+def test_variant_hash_is_mains_and_counters_key_it(sandbox, monkeypatch):
+    from fuser.fuser_config import FuserConfig
 
+    # The counters reach the hash through main's TestConfig.generate_variant_hash, with no fuser override.
+    assert FuserConfig.generate_variant_hash is TestConfig.generate_variant_hash
 
-def test_variant_hash_off_is_main_and_on_differs(sandbox, monkeypatch):
     config = load_case("conv_two_stage")
     config.test_name = "sources/fused_tests/conv_two_stage_L1_TO_L1.cpp"
 
     config.generate_variant_hash()
     off = config.variant_id
-    assert off == main_hash(config)
 
     monkeypatch.setattr(TestConfig, "ENABLE_PERF_COUNTERS", True)
     config.generate_variant_hash()
+    on = config.variant_id
+    assert on != off
+    assert TestConfig._perf_counters_suffix()
+
+    # the counters configuration itself is keyed, not just the flag
+    with monkeypatch.context() as other:
+        other.setattr(TestConfig, "_perf_counters_suffix", staticmethod(lambda: "x"))
+        config.generate_variant_hash()
+        assert config.variant_id not in (off, on)
+
+    # the counted stage reaches the hash through the stage's test name
+    monkeypatch.setattr(TestConfig, "ENABLE_PERF_COUNTERS", False)
+    config.test_name = "sources/fused_tests/conv_two_stage_L1_TO_L1_stage2.cpp"
+    config.generate_variant_hash()
     assert config.variant_id != off
-    suffix = TestConfig._perf_counters_suffix()
-    assert suffix
-    parts = [
-        str(value)
-        for field_name, value in config.__dict__.items()
-        if field_name not in MAIN_NON_COMPILATION_ARGUMENTS
-    ]
-    assert (
-        config.variant_id == sha256(" | ".join(parts + [suffix]).encode()).hexdigest()
-    )
 
 
 def test_variant_hash_ignores_launch_state(sandbox, monkeypatch):
