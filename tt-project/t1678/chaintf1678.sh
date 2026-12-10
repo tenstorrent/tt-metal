@@ -41,7 +41,7 @@ fetch() {  # the table and the log's tail, as far as they are there
 }
 
 say "start: the device's F36 and F24 of arm S from $DB to $A, then the authors' code from them"
-copy "pull F36 F24" $M/pull.ok $TTP lock --timeout 3000 $DB -- timeout 240 nice -n 19 rsync -a --partial --timeout=120 \
+copy "pull F36 F24" $M/pull.ok $TTP lock --shared --timeout 3000 $DB -- timeout 240 nice -n 19 rsync -a --partial --timeout=120 \
   --include=F36.npy --include=F24.npy '--exclude=*' --rsync-path="nice -n 19 ionice -c3 rsync" -e "ssh $SSHO" \
   $DB:$DT/arm-S/blocks/ $G/ || { say "STOP: the pull from $DB failed (see $M/rsync.log)"; exit 1; }
 for k in 36 24; do
