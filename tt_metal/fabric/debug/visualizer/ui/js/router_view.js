@@ -430,7 +430,7 @@ function renderSlotStrip(model, router, slotChannel, { onSelectRouter, onShowPat
 function describeSlotHeader(slotHeader) {
     if (!slotHeader) return "never written";
     const { header, path } = slotHeader;
-    const sendType = header.noc_send_type?.name ?? header.noc_send_type?.value ?? "unknown send type";
+    const sendType = header.noc_send_type ?? "unknown send type";
     const destination = header.route?.dst ?? path?.at(-1)?.chip ?? null;
     return `last header: ${sendType}, ${(header.payload_size_bytes ?? 0).toLocaleString("en-US")} B payload${destination ? `, to ${destination}` : ""}`;
 }
