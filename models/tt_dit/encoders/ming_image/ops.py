@@ -520,6 +520,8 @@ class MingSparseExperts:
         u = ttnn.matmul(xs, self.up_proj_stacked, compute_kernel_config=cfg)
         h = ttnn.mul(ttnn.silu(g), u)
         y = ttnn.matmul(h, self.down_proj_stacked, compute_kernel_config=cfg)  # [1, epd, S, H]
+        # fp32 y and an fp32 result cast to bf16, as the host path: feeding bf16 y or writing bf16 directly changes
+        # the low bits (and then the routing of later layers)
         y = ttnn.typecast(ttnn.reshape(y, (1, 1, epd * seq_len, hidden)), ttnn.float32)  # row j * S + s
         partial = ttnn.matmul(combine, y, dtype=ttnn.float32, compute_kernel_config=cfg)
         partial = ttnn.typecast(partial, ttnn.bfloat16)
