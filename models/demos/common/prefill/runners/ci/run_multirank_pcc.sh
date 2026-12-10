@@ -494,10 +494,10 @@ if [ -n "${VARIANT}" ]; then
   PERF_CONFIG="${CONFIG}${VARIANT}"
   REQUIRE_TPS=1
 fi
-# Kimi-K3's, Kimi-K3.1's and GLM-5.3's legs are all perf legs: one with no baseline fails (after reporting what it
-# measured, so the baseline can be taken from that run) rather than pass ungated.
+# Kimi-K3's, Kimi-K3.1's, GLM-5.3's and Mistral-Large-4's legs are all perf legs: one with no baseline fails (after
+# reporting what it measured, so the baseline can be taken from that run) rather than pass ungated.
 case "${MODEL}" in
-  kimi_k3|kimi_k3_1|glm53) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
+  kimi_k3|kimi_k3_1|glm53|mistral_large_4) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
   *) REQUIRE_BASELINE=0 ;;
 esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"

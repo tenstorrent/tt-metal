@@ -809,7 +809,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
 
     def test_a_leg_without_a_baseline_fails_after_reporting_it(self):
-        """K3's, K3.1's and GLM-5.3's legs must be gated by default (PREFILL_REQUIRE_BASELINE unset, as in CI): with no
+        """K3's, K3.1's, GLM-5.3's and ML4's legs must be gated by default (PREFILL_REQUIRE_BASELINE unset, as in CI): with no
         baseline for <config><variant> the run fails, naming the key, after printing what it measured; other models
         still report ungated."""
         cases = (
@@ -820,6 +820,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 "kimi_k3 sc1_packed",
             ),
             ("kimi_k3_1", dict(hosts=self.SC4_HOSTS), "kimi_k3_1 sc4"),
+            ("mistral_large_4", dict(config="sc1_4x4", hosts=self.SC4_HOSTS[:1]), "mistral_large_4 sc1_4x4"),
             (
                 "glm53",
                 dict(config="sc1_4x4", hosts=self.SC4_HOSTS[:1], args=["--variant", "mtp_kv_share"]),

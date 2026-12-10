@@ -1116,6 +1116,23 @@
           }
         }
       }
+    },
+    "mistral_large_4": {
+      "sc1_4x4": {
+        "probe": "@8k",
+        "14kw": {
+          "chunk_time_ms": 274,
+          "throughput_tok_s": 17690,
+          "ttft_s": 0.571
+        },
+        "margin": {
+          "@8k": {
+            "chunk_time_ms": 0.03,
+            "throughput_tok_s": 0.03,
+            "ttft_s": 0.03
+          }
+        }
+      }
     }
   }
 }
