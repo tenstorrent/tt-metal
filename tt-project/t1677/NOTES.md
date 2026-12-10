@@ -55,3 +55,10 @@ All times EST (America/Toronto).
    `/home/smarton/fasth3/private/flash/firstlast-rung-shapes/sweep1668/t1677/`, through `fasth3-cpu`. Look at stills.
 4. Step 5 (one line): cost of a CPU render of the official code for this cell, from the records of earlier CPU references.
 5. result.json: verdict first line, `message` for the chat, cells, `no_push`; `ttp obligation receipt o569 "<evidence>"`.
+
+## Log
+
+- 18:59 EST: first chain start; prepare refused: the lane's `in/cases.json` (2823 bytes, a69caf23320a, cases ex4, mo, sc1) is not
+  the local file (1961 bytes, 7f0e4d9a9d79, cases ex4, mo). The ex4 entry is the same in both (read 19:03 EST). Chain stopped
+  by `ttp detach --stop` in the prepare loop: no lock taken, nothing opened. Fix: the chain sends the local cases.json to
+  `t1677/in/cases.json` and the job reads that one.

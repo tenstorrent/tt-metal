@@ -39,7 +39,7 @@ holders() {  # read only: a process with a chip open (same account: by open file
   return 0
 }
 
-for f in DONE-venv DONE-flash DONE-base in/cases.json in/frames/ex4-first-z768x1344.png in/frames/ex4-last-z768x1344.png \
+for f in DONE-venv DONE-flash DONE-base t1677/in/cases.json in/frames/ex4-first-z768x1344.png in/frames/ex4-last-z768x1344.png \
   models/minimax-h3/model_index.json models/flash/fl2va_bf16/config.json t1672/DONE-stage1672 t1672/tree-4bf18ea1f153/COMMIT \
   t1672/main-87a83b29395d/ttnn/ttnn/_ttnn.so t1672/main-87a83b29395d/build_Release/lib t1672/main-87a83b29395d/runtime/sfpi \
   t1672/dit/minimax-h3 t1672/in/dit-manifest.txt t1672/CACHE-OK t1677/in/drive_flash1677.py t1677/in/SHA256SUMS \
@@ -113,7 +113,7 @@ env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home LANG=C.UTF-8 L
   TT_METAL_HOME=$B PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TMPDIR=$T/tmp/job TT_METAL_KERNEL_PATH=$W \
   PYTHONPATH=$W:$B/ttnn:$B/tools TT_METAL_CACHE=$X/jit TT_DIT_CACHE_DIR=$X/dit \
   MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 MINIMAX_H3_FLASH_PATH=$T/models/flash \
-  T1205_ROOT=$ROOT T1205_LABEL=$LABEL T1205_CASES=$T/in/cases.json T1205_FRAME=$T/in/frames/ex4-first-z{size}.png \
+  T1205_ROOT=$ROOT T1205_LABEL=$LABEL T1205_CASES=$M/in/cases.json T1205_FRAME=$T/in/frames/ex4-first-z{size}.png \
   T1205_END=$T/in/frames/ex4-last-z{size}.png T1205_PLAN=$PLAN T1205_SHA=$(cat $W/COMMIT) T1205_DEADLINE=$DL \
   T1205_JOB=$JOB T1205_STOP_FILE=$STOPF \
   nice -n 5 \

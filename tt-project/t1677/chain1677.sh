@@ -72,24 +72,25 @@ flock -n 9 || { say "another chain1677 runs"; exit 75; }
 end() { say "$1"; echo "$1" > $D/CHAIN-END; exit $2; }
 rm -f $D/CHAIN-END
 
-# 1. prepare (no lock): the driver and the job body to the lane, the pictures and cases checked there by sha256
+# 1. prepare (no lock): the driver, the job body and task 1668's cases.json to the lane (the lane's own in/cases.json
+# has one more case; its ex4 entry is the same), the pictures checked there by sha256
 if [ ! -e $D/job.result ] && [ ! -e $D/PREPARED ]; then
   S=$D/send; rm -rf $S; mkdir -p $S/in || exit 3
-  cp $H/drive_flash1677.py $S/in/ && cp $H/job1677.sh $S/ || exit 3
+  cp $H/drive_flash1677.py /home/smarton/fasth3/data/t1445/cases.json $S/in/ && cp $H/job1677.sh $S/ || exit 3
   (cd $S/in && sha256sum drive_flash1677.py > SHA256SUMS) || exit 3
   a=$(sha256sum < /home/smarton/fasth3/data/t1622/frames/ex4-first-z768x1344.png | cut -d' ' -f1)
   b=$(sha256sum < /home/smarton/fasth3/data/t1622/frames/ex4-last-z768x1344.png | cut -d' ' -f1)
   c=$(sha256sum < /home/smarton/fasth3/data/t1445/cases.json | cut -d' ' -f1)
   case $a$b$c in 5d26437ea984*431974964a39*7f0e4d9a9d79*) ;; *) end "the local pictures or cases.json are not task 1668's ($a $b $c): no job" 3 ;; esac
   [ ${#a} = 64 ] && [ ${#b} = 64 ] && [ ${#c} = 64 ] || end "a local sha256 could not be read: no job" 3
-  printf '%s  in/frames/ex4-first-z768x1344.png\n%s  in/frames/ex4-last-z768x1344.png\n%s  in/cases.json\n' $a $b $c > $S/in/IN-SHA256SUMS
+  printf '%s  in/frames/ex4-first-z768x1344.png\n%s  in/frames/ex4-last-z768x1344.png\n%s  t1677/in/cases.json\n' $a $b $c > $S/in/IN-SHA256SUMS
   (cd $S && sha256sum job1677.sh > JOB-SHA256SUMS) || exit 3
   try=0
   while :; do
     [ $STOP = 0 ] || exit 7
     reach || exit 7
     try=$((try + 1))
-    tar -C $S -cz in job1677.sh JOB-SHA256SUMS | timeout 120 $SSH $A "mkdir -p $F/t1677/in $F/t1677/out $F/t1677/jobs $F/t1677/recv && tar -xz -C $F/t1677/recv && cd $F/t1677/recv && sha256sum -c --quiet JOB-SHA256SUMS && (cd in && sha256sum -c --quiet SHA256SUMS) && cp -f in/drive_flash1677.py in/SHA256SUMS in/IN-SHA256SUMS $F/t1677/in/ && (cd $F && sha256sum -c --quiet t1677/in/IN-SHA256SUMS) && chmod +x job1677.sh && cp -f job1677.sh $F/bin/job1677.sh.new && mv -f $F/bin/job1677.sh.new $F/bin/job1677.sh && echo PREPARED-OK" > $D/prepare.log 2>&1
+    tar -C $S -cz in job1677.sh JOB-SHA256SUMS | timeout 120 $SSH $A "mkdir -p $F/t1677/in $F/t1677/out $F/t1677/jobs $F/t1677/recv && tar -xz -C $F/t1677/recv && cd $F/t1677/recv && sha256sum -c --quiet JOB-SHA256SUMS && (cd in && sha256sum -c --quiet SHA256SUMS) && cp -f in/drive_flash1677.py in/cases.json in/SHA256SUMS in/IN-SHA256SUMS $F/t1677/in/ && (cd $F && sha256sum -c --quiet t1677/in/IN-SHA256SUMS) && chmod +x job1677.sh && cp -f job1677.sh $F/bin/job1677.sh.new && mv -f $F/bin/job1677.sh.new $F/bin/job1677.sh && echo PREPARED-OK" > $D/prepare.log 2>&1
     grep -q PREPARED-OK $D/prepare.log && break
     say "prepare try $try failed: $(tail -n 2 $D/prepare.log | tr '\n' ' ' | cut -c1-240)"
     [ $try -lt 6 ] || end "the prepare step failed 6 times: no job" 3
