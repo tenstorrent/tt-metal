@@ -50,7 +50,7 @@ TTML provides a PyTorch-like API optimized for Tenstorrent hardware:
 | **Autograd** | ✅ Dynamic graphs | ✅ Dynamic graphs |
 | **Device** | CUDA/CPU | Tenstorrent hardware |
 | **Tensor Layout** | Row-major | Tile-based (optimized for TT) |
-| **Distributed** | DDP, FSDP | DDP, TP (FSDP-style), PP (native) |
+| **Distributed** | DDP, FSDP | DDP, TP (FSDP-style) |
 
 **Key Differences:**
 - **Tensor shapes**: TTML expects `[B, 1, 1, features]` format for many operations (tile-aligned)
@@ -76,7 +76,6 @@ TTML aims for a **very similar API and developer experience** to PyTorch:
 * `AdamW` \- AdamW with weight decay
 * `MorehAdamW` \- Moreh-optimized AdamW
 * `SGD` \- Stochastic Gradient Descent
-* *Remote*  \- Used for multihost training
 
 ### Schedulers
 
@@ -89,7 +88,6 @@ TTML aims for a **very similar API and developer experience** to PyTorch:
 | ----- | ----- | ----- |
 | Data Parallel (DDP) | ✅ | Replicate model, shard data, synchronize gradients |
 | Tensor Parallel (TP) | ✅ | FSDP-style: Shard parameters across devices, gather/reduce as needed |
-| Pipeline Parallel (PP) | ✅ | Shard layers sequentially across devices |
 
 ### WanDB Integration
 
@@ -887,24 +885,12 @@ training_config:
 ## **Scale Out**
 
 Scale out refers to distributed training across **multiple hosts** (each host can have multiple devices) using:
-- **Pipeline Parallel (PP)**: Shard layers sequentially across devices
 - **Multi-host**: Scale across multiple machines with unified mesh topology
 
 **Architecture:**
 - **Scale-up** (same host): A single process manages all devices via `mesh_shape: [1, N]` (e.g., `[1, 8]` for LoudBox)
 - **Scale-out** (multiple hosts): One process per host, coordinated via MPI or Fabric communication
 - **Unified API**: The same mesh configuration works for both single-host and multi-host scenarios
-
-
-**2/3-tier Architecture**
-
-Currently, we employ a 2- or 3-tier architecture when performing multi-host training.
-
-All hosts are split into 2 or 3 roles: Worker / AggregatorOptimizer (2-tier) or Worker / Aggregator / Optimizer (3-tier).
-
-In the 3-tier architecture, the Aggregator gathers and reduces gradients from every worker. Then it sends the gathered gradients to the Optimizer, which performs the optimizer step and sends new weights back to the Aggregator, which broadcasts them back to workers. In the 2-tier architecture, the Aggregator and Optimizer are merged into a single node.
-
-For more details and instructions on how to run, see [this doc](/tt-train/sources/examples/python/multihost/hierarchical_parallel/README.md)
 
 **Tensor Parallel Example (FSDP-style):**
 
@@ -928,23 +914,6 @@ transformer_config:
 **Key Differences from DDP:**
 - **DDP**: Full model replication → higher memory usage, only gradients synchronized
 - **TP (FSDP)**: Parameter sharding → lower memory usage per device, parameters gathered/reduced as needed
-
-**Pipeline Parallel Example:**
-
-```python
-# Multi-host pipeline parallel
-multihost_config:
-  enabled: true
-  num_workers: 4
-  socket_type: "fabric"  # or "mpi"
-  pipeline_parallel_config:
-    num_blocks: 24
-    blocks_per_rank:
-      0: 6  # First 6 blocks on rank 0
-      1: 6  # Next 6 blocks on rank 1
-      2: 6  # Next 6 blocks on rank 2
-      3: 6  # Last 6 blocks on rank 3
-```
 
 **Device Mesh Shapes:**
 - **Single device**: `[1, 1]` (N150, P150) - 1 process, 1 device

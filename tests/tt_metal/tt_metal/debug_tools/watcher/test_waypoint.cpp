@@ -256,14 +256,17 @@ void RunEthTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::
     }
 
     const std::string kernel_path = "tests/tt_metal/tt_metal/test_kernels/misc/watcher_waypoints.cpp";
+    uint32_t active_eth_sync_addr = hal.get_dev_addr(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::UNRESERVED);
     uint32_t idle_eth_sync_addr = hal.get_dev_addr(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED);
     std::vector<uint32_t> zero_data = {0};
+    for (const auto& core : device->get_active_ethernet_cores(true)) {
+        tt::tt_metal::detail::WriteToDeviceL1(device, core, active_eth_sync_addr, zero_data, CoreType::ETH);
+    }
     for (const auto& core : device->get_inactive_ethernet_cores()) {
         tt::tt_metal::detail::WriteToDeviceL1(device, core, idle_eth_sync_addr, zero_data, CoreType::ETH);
     }
 
-    uint32_t clk_mhz = MetalContext::instance().get_cluster().get_device_aiclk(device->id());
-    std::vector<uint32_t> active_eth_args = {clk_mhz * 3000000};  // 3 seconds
+    std::vector<uint32_t> active_eth_args = {active_eth_sync_addr};
     std::vector<uint32_t> idle_eth_args = {idle_eth_sync_addr};
     Program program = CreateProgram(*mesh_device);
 
@@ -314,8 +317,11 @@ void RunEthTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::
 
     const bool found = WaitForWatcherLog(fixture, poll_strings);
 
+    std::vector<uint32_t> release_data = {1};
+    for (const auto& core : device->get_active_ethernet_cores(true)) {
+        tt::tt_metal::detail::WriteToDeviceL1(device, core, active_eth_sync_addr, release_data, CoreType::ETH);
+    }
     if (has_idle_eth_cores) {
-        std::vector<uint32_t> release_data = {1};
         for (const auto& core : device->get_inactive_ethernet_cores()) {
             tt::tt_metal::detail::WriteToDeviceL1(device, core, idle_eth_sync_addr, release_data, CoreType::ETH);
         }

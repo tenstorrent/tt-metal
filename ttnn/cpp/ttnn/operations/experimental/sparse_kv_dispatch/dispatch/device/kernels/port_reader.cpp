@@ -13,6 +13,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
+#include "dispatch_active.hpp"
 #include "dispatch_common.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_semaphore.hpp"
 
@@ -31,6 +32,8 @@ constexpr uint32_t cb_ctrl = get_named_compile_time_arg_val("cb_ctrl");
 constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
 constexpr uint32_t cb_send = get_named_compile_time_arg_val("cb_send");
 constexpr uint32_t reader_queue_cb = get_named_compile_time_arg_val("reader_queue_cb");
+constexpr uint32_t active_from = get_named_compile_time_arg_val("active_from");  // (dispatch_active.hpp)
+constexpr uint32_t chunk_start_cb = get_named_compile_time_arg_val("chunk_start_cb");
 constexpr uint32_t sem_go = get_named_compile_time_arg_val("sem_go");
 constexpr uint32_t sem_filled = get_named_compile_time_arg_val("sem_filled");
 constexpr uint32_t sem_drained = get_named_compile_time_arg_val("sem_drained");
@@ -93,6 +96,7 @@ struct PortReader {
         }
         queue_header[kReaderCommandsProduced] = 0;
         queue_header[kReaderCommandsConsumed] = 0;
+        queue_header[kReaderInactive] = 0;
         cb_reserve_back(reader_queue_cb, 1);
         cb_push_back(reader_queue_cb, 1);
     }
@@ -180,6 +184,12 @@ struct PortReader {
 };
 
 void kernel_main() {
+    if (dispatch_inactive<active_from, chunk_start_cb>(1)) {  // release the slot chooser to return
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(align64(get_write_ptr(reader_queue_cb)))[kReaderInactive] = 1;
+        cb_reserve_back(reader_queue_cb, 1);
+        cb_push_back(reader_queue_cb, 1);
+        return;
+    }
     // the writer releases this kernel once the chip barrier is passed (the control block is zeroed)
     auto* go = addr_to_l1_ptr(get_semaphore(sem_go));
     while (*go == 0) {
