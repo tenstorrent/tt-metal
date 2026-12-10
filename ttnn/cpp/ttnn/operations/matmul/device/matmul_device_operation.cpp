@@ -2758,15 +2758,9 @@ MatmulDeviceOperation::program_factory_t MatmulDeviceOperation::select_program_f
             } else if constexpr (std::is_same_v<T, operations::matmul::MatmulMultiCoreReuseMultiCastProgramConfig>) {
                 return MatmulMultiCoreReuseMcast2DProgramFactory{};
             } else if constexpr (std::is_same_v<T, operations::matmul::MatmulMultiCoreReuseMultiCast1DProgramConfig>) {
-                // PrefetcherPipe delivery is the Metal 2.0 factory's, for both mcast_in0 and gather_in0:
-                // its spec declares the pipes as parameters and lays in1 over them as a relay. Otherwise
-                // gather_in0 (whose Metal 2.0 body builds only the pipe transport) and any GCB-backed
-                // config (ProgramDescriptor cannot attach an experimental GlobalCircularBuffer) use the
-                // legacy MeshWorkload builder.
-                if (!operation_attributes.prefetcher_pipes.empty()) {
-                    return MatmulMultiCoreReuseMcast1DProgramFactory{};
-                }
-                if (c.gather_in0 || operation_attributes.global_cb.has_value()) {
+                // Only a GlobalCircularBuffer in1 (which a Metal 2.0 spec cannot attach) takes the legacy
+                // MeshWorkload builder; every other in1, PrefetcherPipes included, is the Metal 2.0 factory's.
+                if (operation_attributes.global_cb.has_value()) {
                     return MatmulMeshWorkloadMultiCoreReuseMcast1DProgramFactory{};
                 }
                 return MatmulMultiCoreReuseMcast1DProgramFactory{};
