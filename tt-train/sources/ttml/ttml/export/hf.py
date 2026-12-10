@@ -2,19 +2,17 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Export a ttml model as a HuggingFace model directory, for any model that can say which HF tensors each of its
-parameters holds.
+"""Export a TTML model or DCP checkpoint as a HuggingFace model directory.
 
-A model supplies a *layout*: ``{parameter name: HfTensors}``, the HF tensors one parameter holds as blocks of its rows
-(a fused ``qkv`` parameter holds q, k and v) and how their rows are arranged. The layout is built from the model's
-config, so it serves a live model and a checkpoint alike. A model's loader owns its layout
-(``ttml.models.llama.hf_layout``); this module owns what is the same for every model: splitting a parameter into its
-HF tensors, the dtypes, the sharding of the weights into files as ``save_pretrained`` does it, and the config and
-tokenizer files copied alongside.
+A model supplies a *layout* (``{parameter name: HfTensors}`` from ``ttml.models.hf_layout``), describing which HF
+tensors each parameter holds and how their rows are arranged. This module owns the format-specific writing that is
+identical across models: dtypes, sharding into ``model*.safetensors`` + ``model.safetensors.index.json`` as
+``save_pretrained`` lays them out, atomic replacement, and copying config and tokenizer files alongside.
 
 The parameters come in canonical layout (``ttml.distributed_checkpointing``): what a single-device, TP=1 model holds,
-without vocab padding. So the same writer exports a model trained with DP, FSDP or TP in-process (``export_hf``), and
-a dcp checkpoint on the host with no device (``export_hf_from_checkpoint``).
+without vocab padding. So the same writer exports a model trained with DP, FSDP or TP in-process (``export_hf`` /
+``to_hf``), and a dcp checkpoint on the host with no device (``export_hf_from_checkpoint`` /
+``to_hf_from_checkpoint``).
 """
 
 from __future__ import annotations
@@ -23,162 +21,14 @@ import json
 import os
 import shutil
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping
 
 import ml_dtypes
 import numpy as np
 
 import ttnn
-
-# (blocks, one per source) -> blocks of the same shapes.
-BlockTransform = Callable[..., list[np.ndarray]]
-
-
-@dataclass(frozen=True)
-class HfTensor:
-    """One tensor of a HuggingFace checkpoint, held as a block of a TTML parameter: a 2-D tensor as a block of its
-    rows, a 1-D tensor (a norm weight, a bias) as a block of its one row's columns."""
-
-    name: str  # as HF names it, e.g. "model.layers.0.self_attn.q_proj.weight"
-    shape: tuple[int, ...]  # its HF shape: 1-D for norm weights and biases, [out, in] otherwise
-
-    def __post_init__(self) -> None:
-        if len(self.shape) not in (1, 2):
-            raise ValueError(f"{self.name}: expected a 1-D or 2-D HF tensor shape, got {self.shape}")
-        if any(dim <= 0 for dim in self.shape):
-            raise ValueError(f"{self.name}: HF tensor shape dims must be positive, got {self.shape}")
-
-    @property
-    def rows(self) -> int:
-        """The rows it fills in the parameter: a 1-D tensor is part of one row."""
-        return self.shape[0] if len(self.shape) == 2 else 1
-
-
-@dataclass(frozen=True)
-class HfTensors:
-    """The HF tensors one TTML parameter holds as blocks, in order, and how their rows are laid out. 2-D tensors stack
-    as rows (a fused ``[q; k; v]`` weight); 1-D tensors sit side by side in one row (a fused ``[k | v]`` bias)."""
-
-    tensors: tuple[HfTensor, ...]
-    # The HF blocks -> the parameter's, of the same shapes; None when the parameter holds them as HF does.
-    transform: BlockTransform | None = None
-    # The parameter's blocks -> the HF ones: the inverse of `transform`.
-    inverse: BlockTransform | None = None
-
-    def __post_init__(self) -> None:
-        if not self.tensors:
-            raise ValueError("HfTensors requires at least one HfTensor")
-        if (self.transform is None) != (self.inverse is None):
-            raise ValueError(f"{[t.name for t in self.tensors]}: a transform needs its inverse, to export it back")
-        if len({len(t.shape) for t in self.tensors}) > 1:
-            raise ValueError(f"{[t.name for t in self.tensors]}: a parameter holds 1-D or 2-D tensors, not both")
-        if not self.is_row_vector and len({t.shape[1] for t in self.tensors}) > 1:
-            raise ValueError(
-                f"{[t.name for t in self.tensors]}: 2-D tensors stacked by rows must share one column count"
-            )
-
-    @property
-    def is_row_vector(self) -> bool:
-        """Whether the tensors are 1-D, laid side by side in the parameter's one row."""
-        return len(self.tensors[0].shape) == 1
-
-    @property
-    def expected_2d_shape(self) -> tuple[int, int]:
-        """The 2-D canonical shape ``(rows, cols)`` this parameter must hold."""
-        if self.is_row_vector:
-            return 1, sum(tensor.shape[0] for tensor in self.tensors)
-        return sum(tensor.rows for tensor in self.tensors), self.tensors[0].shape[1]
-
-
-def _check_canonical_shape(name: str, held: HfTensors, canonical_shape: Sequence[int]) -> None:
-    """Validate a parameter's canonical shape against *held* before anything is written."""
-    shape = tuple(int(dim) for dim in canonical_shape)
-    if len(shape) > 2:
-        if any(dim != 1 for dim in shape[:-2]):
-            raise RuntimeError(f"{name}: the leading dims of {shape} must be 1")
-        shape = shape[-2:]
-    expected = held.expected_2d_shape
-    if len(shape) != 2 or shape != expected:
-        raise RuntimeError(f"{name}: canonical shape {tuple(canonical_shape)} does not match expected 2-D {expected}")
-
-
-def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray]:
-    """The HF tensors one parameter holds, from its canonical values: the inverse of how a loader assembles the
-    parameter from them. *array* is ``[rows, cols]`` (or the parameter's ``[1, 1, rows, cols]``) and must have exactly
-    the tensors' elements: a canonical array carries no vocab padding. 2-D tensors are cut from its rows, 1-D ones from
-    its one row. Each tensor is a copy, never a view of *array*."""
-    names = [tensor.name for tensor in held.tensors]
-    array = np.asarray(array)
-    if array.ndim > 2:
-        if any(n != 1 for n in array.shape[:-2]):
-            raise RuntimeError(f"{names}: the leading dims of {array.shape} must be 1")
-        array = array.reshape(array.shape[-2:])
-    if held.is_row_vector:
-        sizes = [tensor.shape[0] for tensor in held.tensors]
-        if array.ndim != 2 or array.shape != (1, sum(sizes)):
-            raise RuntimeError(f"{names}: need one row of {sum(sizes)} values, got {array.shape}")
-        blocks = np.split(array.reshape(-1), np.cumsum(sizes)[:-1])
-    else:
-        rows = [tensor.rows for tensor in held.tensors]
-        cols = held.tensors[0].shape[1]
-        if array.ndim != 2 or array.shape[0] != sum(rows):
-            raise RuntimeError(f"{names}: need a 2-D array of {sum(rows)} rows, got {array.shape}")
-        if array.shape[1] != cols:
-            raise RuntimeError(f"{names}: need a 2-D array of shape {(sum(rows), cols)}, got {array.shape}")
-        blocks = np.split(array, np.cumsum(rows)[:-1])
-    if held.inverse is not None:
-        blocks = held.inverse(*blocks)
-    if len(blocks) != len(held.tensors):
-        raise RuntimeError(f"{names}: inverse returned {len(blocks)} blocks, expected {len(held.tensors)}")
-    result: dict[str, np.ndarray] = {}
-    for tensor, block in zip(held.tensors, blocks, strict=True):
-        if block.shape != tensor.shape:
-            raise RuntimeError(f"{tensor.name}: block has shape {block.shape}, expected {tensor.shape}")
-        result[tensor.name] = block.copy()
-    return result
-
-
-def check_fused_layout(name: str, held: HfTensors, transform: Any, tp_split: Sequence[int]) -> None:
-    """Refuse a parameter whose row order in dcp disagrees with the HF tensors an export cuts it into.
-
-    dcp puts a fused parameter's rows back in canonical order with the segment sizes its layer declares
-    (``fused_segments``), recorded as the parameter's *transform* for the TP split *tp_split* of each of its dims. The
-    export then cuts the canonical rows at the sizes of the HF tensors *held* names. The layer and the model's HF layout
-    set those sizes separately, and if they disagreed the rows would be cut in the wrong places without an error, since
-    the total still adds up. So the transform the HF sizes imply for this TP split must be the one dcp has. A parameter
-    of one HF tensor, or one not split over TP along its fused dim, has nothing to reorder and passes.
-
-    Raises:
-        ValueError: the transform is not the one the HF sizes imply, or those sizes cannot split over the TP shards.
-    """
-    if len(held.tensors) < 2:
-        return
-    from ttml.distributed_checkpointing import LayoutError
-    from ttml.distributed_checkpointing._layouts import fused_segments
-
-    ndim = len(tp_split)
-    min_ndim = 1 if held.is_row_vector else 2
-    if ndim < min_ndim:
-        raise ValueError(f"{name}: expected at least {min_ndim}-D tp_split, got {tuple(tp_split)}")
-    if held.is_row_vector:  # side by side in the parameter's one row
-        dim, sizes = ndim - 1, tuple(int(tensor.shape[0]) for tensor in held.tensors)
-    else:
-        dim, sizes = ndim - 2, tuple(int(tensor.rows) for tensor in held.tensors)
-    shards = int(tp_split[dim])
-    names = ", ".join(tensor.name for tensor in held.tensors)
-    try:
-        expected = fused_segments(dim, sizes, shards)
-    except LayoutError as err:
-        raise ValueError(f"{name}: its HF tensors ({names}) cannot split over {shards} TP shards: {err}") from None
-    if transform != expected:
-        raise ValueError(
-            f"{name}: dcp orders its rows as {transform.to_json()}, but the HF layout cuts them into {names} of "
-            f"{list(sizes)} rows, which over {shards} TP shards is {expected.to_json()}; the layer's fused_segments "
-            f"and the model's HF layout disagree"
-        )
-
+from ttml.models.hf_layout import HfTensors, check_canonical_shape, check_fused_layout, split_hf_tensors
 
 # What a model directory needs besides the weights to load with AutoModelForCausalLM / AutoTokenizer.
 HF_CONFIG_FILES = (
@@ -402,7 +252,7 @@ def export_hf(
     for name in parameters:
         held = layout[name]
         check_fused_layout(name, held, infos[name].transform, infos[name].tp_split)
-        _check_canonical_shape(name, held, infos[name].canonical_shape)
+        check_canonical_shape(name, held, infos[name].canonical_shape)
     stored: set[np.dtype] = set()
     if dtype is None:
         for name in layout:
@@ -447,7 +297,7 @@ def export_hf_from_checkpoint(
         raise RuntimeError(f"the checkpoint has no parameters {missing}")
     for name, held in resolved_layout.items():
         check_fused_layout(name, held, params[name].transform, params[name].tp_split)
-        _check_canonical_shape(name, held, params[name].canonical_shape)
+        check_canonical_shape(name, held, params[name].canonical_shape)
     stored: set[np.dtype] = set()
     if dtype is None:
         for name in resolved_layout:
@@ -457,3 +307,18 @@ def export_hf_from_checkpoint(
     written = _export_dtype(dtype, stored)
     ordered = {name: resolved_layout[name] for name in sorted(resolved_layout)}  # iter_canonical gives the keys sorted
     return write_hf(iter_canonical(str(ckpt_dir)), ordered, out_dir, written, hf_source_dir, max_shard_size)
+
+
+to_hf = export_hf
+to_hf_from_checkpoint = export_hf_from_checkpoint
+
+__all__ = [
+    "HF_CONFIG_FILES",
+    "WEIGHTS_INDEX_NAME",
+    "WEIGHTS_NAME",
+    "export_hf",
+    "export_hf_from_checkpoint",
+    "to_hf",
+    "to_hf_from_checkpoint",
+    "write_hf",
+]

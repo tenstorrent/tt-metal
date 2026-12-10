@@ -40,8 +40,6 @@ from llama_safetensors_helpers import (
 from ttml.common.utils import build_causal_mask, permute_proj_rows, unpermute_proj_rows
 from ttml.models import EmbeddingPlacement, WeightTyingType
 from ttml.models.llama import (
-    HfTensor,
-    HfTensors,
     Llama,
     LlamaConfig,
     LlamaRopeScalingConfig,
@@ -70,14 +68,18 @@ from ttml.models.llama.safetensors_loader import (
     _tp_axis,
 )
 from ttml.distributed_checkpointing._layouts import Identity, fused_segments
-from ttml.models.hf import (
+from ttml.export import (
     HF_CONFIG_FILES,
-    _export_dtype,
-    check_fused_layout,
     export_hf,
     export_hf_from_checkpoint,
-    split_hf_tensors,
     write_hf,
+)
+from ttml.export.hf import _export_dtype
+from ttml.models.hf_layout import (
+    HfTensor,
+    HfTensors,
+    check_fused_layout,
+    split_hf_tensors,
 )
 from ttml.parallel import TPStrategy
 
@@ -637,9 +639,9 @@ def gather(tensor, shard_dim: int | None) -> np.ndarray:
         assert sharding.is_fully_replicated, f"expected a replicated tensor, got {sharding.placements}"
     else:
         placement = sharding.placements[ttml.mesh().axis_index("tp")]
-        assert (
-            isinstance(placement, ttnn.PlacementShard) and placement.dim == shard_dim
-        ), f"expected a shard on dim {shard_dim} over 'tp', got {sharding.placements}"
+        assert isinstance(placement, ttnn.PlacementShard) and placement.dim == shard_dim, (
+            f"expected a shard on dim {shard_dim} over 'tp', got {sharding.placements}"
+        )
     return sharding.gather(tensor).astype(np.float32)
 
 
@@ -930,14 +932,19 @@ class TestSplitHfTensors:
                 HfTensor(k_name, hf[k_name].shape),
                 HfTensor(v_name, hf[v_name].shape),
             ),
-            transform=lambda q, k, v: [unpermute_proj_rows(q, N_HEADS), unpermute_proj_rows(k, N_KV_HEADS), v],
-            inverse=lambda q, k, v: [permute_proj_rows(q, N_HEADS), permute_proj_rows(k, N_KV_HEADS), v],
+            from_hf=lambda q, k, v: [unpermute_proj_rows(q, N_HEADS), unpermute_proj_rows(k, N_KV_HEADS), v],
+            to_hf=lambda q, k, v: [permute_proj_rows(q, N_HEADS), permute_proj_rows(k, N_KV_HEADS), v],
         )
         fused = fuse_qkv(hf[q_name], hf[k_name], hf[v_name], N_HEADS, N_KV_HEADS, tp_size=1)
         split = split_hf_tensors(fused, held)
         assert list(split) == [q_name, k_name, v_name]
         for name in (q_name, k_name, v_name):
             assert np.array_equal(split[name], hf[name]), f"{name}: not the checkpoint's"
+        # apply_to_hf=False keeps TTML's internal RoPE row order (used by tt-transformers / rollout sync).
+        ttt = split_hf_tensors(fused, held, apply_to_hf=False)
+        assert np.array_equal(ttt[q_name], unpermute_proj_rows(hf[q_name], N_HEADS))
+        assert np.array_equal(ttt[k_name], unpermute_proj_rows(hf[k_name], N_KV_HEADS))
+        assert np.array_equal(ttt[v_name], hf[v_name])
 
     def test_splits_a_fused_gate_up_parameter_into_its_tensors(self):
         hf = hf_tensors()
@@ -964,8 +971,8 @@ class TestSplitHfTensors:
         k, v = np.arange(4, dtype=np.float32), np.arange(4, 10, dtype=np.float32)
         held = HfTensors(
             (HfTensor("k.bias", (4,)), HfTensor("v.bias", (6,))),
-            transform=lambda k, v: [k[::-1], v],
-            inverse=lambda k, v: [k[::-1], v],
+            from_hf=lambda k, v: [k[::-1], v],
+            to_hf=lambda k, v: [k[::-1], v],
         )
         split = split_hf_tensors(np.concatenate([k[::-1], v]).reshape(1, 1, 1, -1), held)
         assert np.array_equal(split["k.bias"], k) and np.array_equal(split["v.bias"], v)
@@ -983,8 +990,8 @@ class TestSplitHfTensors:
             HfTensors((HfTensor("w", (4, 2)), HfTensor("b", (4,))))
         with expect_error(ValueError, "share one column count"):
             HfTensors((HfTensor("a", (4, 2)), HfTensor("b", (4, 3))))
-        with expect_error(ValueError, "needs its inverse"):
-            HfTensors((HfTensor("w", (4, 2)),), transform=lambda x: [x])
+        with expect_error(ValueError, "from_hf and to_hf"):
+            HfTensors((HfTensor("w", (4, 2)),), from_hf=lambda x: [x])
 
     def test_takes_the_parameters_4d_shape(self):
         hf = hf_tensors()
@@ -1005,16 +1012,16 @@ class TestSplitHfTensors:
 
         short_inv = HfTensors(
             (HfTensor("a", (4, 2)), HfTensor("b", (4, 2))),
-            transform=lambda a, b: [a, b],
-            inverse=lambda a, b: [a],
+            from_hf=lambda a, b: [a, b],
+            to_hf=lambda a, b: [a],
         )
-        with expect_error(RuntimeError, "inverse returned 1 blocks, expected 2"):
+        with expect_error(RuntimeError, "to_hf returned 1 blocks, expected 2"):
             split_hf_tensors(np.zeros((8, 2), np.float32), short_inv)
 
         transposed_inv = HfTensors(
             (HfTensor("w", (4, 2)),),
-            transform=lambda w: [w],
-            inverse=lambda w: [w.T],
+            from_hf=lambda w: [w],
+            to_hf=lambda w: [w.T],
         )
         with expect_error(RuntimeError, r"block has shape \(2, 4\), expected \(4, 2\)"):
             split_hf_tensors(np.zeros((4, 2), np.float32), transposed_inv)
@@ -1102,9 +1109,9 @@ class TestHfLayout:
 
     def test_only_qkv_reorders_its_rows(self):
         layout = hf_layout(coverage_config())
-        reordered = {param for param, held in layout.items() if held.transform is not None}
+        reordered = {param for param, held in layout.items() if held.from_hf is not None}
         assert reordered == {f"Llama/blocks/{i}/attention/qkv_linear/weight" for i in range(N_LAYERS)}
-        assert all((held.transform is None) == (held.inverse is None) for held in layout.values())
+        assert all((held.from_hf is None) == (held.to_hf is None) for held in layout.values())
 
     @pytest.mark.parametrize("tied", _TIED_NAMES)
     def test_a_tied_embedding_goes_by_the_models_name(self, tied):
