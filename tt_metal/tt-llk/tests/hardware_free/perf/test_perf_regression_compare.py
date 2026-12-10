@@ -157,7 +157,7 @@ def test_renamed_module_compares_through_schema_alias(tmp_path):
             "current.csv",
             _INIT,
             _TILE_LOOP,
-            module="perf_vif_equiv_sweep",
+            module="perf_eltwise_unary_sfpu",
         )
     ]
 
@@ -166,7 +166,7 @@ def test_renamed_module_compares_through_schema_alias(tmp_path):
     assert len(result["records"]) == 2
     assert not result["new_points"]
     assert {record["test_module"] for record in result["records"]} == {
-        "perf_vif_equiv_sweep"
+        "perf_eltwise_unary_sfpu"
     }
 
 

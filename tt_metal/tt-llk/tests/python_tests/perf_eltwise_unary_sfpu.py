@@ -4,7 +4,8 @@
 import os
 
 import pytest
-from conftest import skip_for_blackhole, skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar, skip_for_wormhole
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import distinct_dest_accumulation_modes
 from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat, InputOutputFormat
@@ -298,12 +299,38 @@ _INT32_UNARY_OPS = [
     MathOperation.Fill,
 ]
 
+# The comparison family over the integer formats, as Quasar's comp family runs it. Int32 takes
+# calculate_comp_int for all six comparisons against zero, plus Signbit's calculate_signbit_int32.
+_INT32_COMP_OPS = [
+    MathOperation.EqualZero,
+    MathOperation.NotEqualZero,
+    MathOperation.LessThanZero,
+    MathOperation.GreaterThanZero,
+    MathOperation.LessThanEqualZero,
+    MathOperation.GreaterThanEqualZero,
+    MathOperation.Signbit,
+]
+
 # uint16 (calculate_comp_uint16) and uint32 (calculate_eqz/nez_uint32) only support
 # equality against zero.
 _UINT_COMP_OPS = [
     MathOperation.EqualZero,
     MathOperation.NotEqualZero,
 ]
+
+
+# The unsigned comparisons are not measured on Blackhole.
+_COMP_FORMATS = [DataFormat.Int32] + (
+    []
+    if get_chip_architecture() == ChipArchitecture.BLACKHOLE
+    else [DataFormat.UInt16, DataFormat.UInt32]
+)
+
+
+def _comp_ops_for_format(formats):
+    if formats.input_format == DataFormat.Int32:
+        return _INT32_COMP_OPS
+    return _UINT_COMP_OPS
 
 
 def _extra_slice_run(
@@ -387,11 +414,10 @@ def _integer_slice_dest_acc(formats):
     return DestAccumulation.No
 
 
-@skip_for_blackhole
 @pytest.mark.perf
 @parametrize(
-    formats=input_output_formats([DataFormat.UInt16, DataFormat.UInt32], same=True),
-    mathop=_UINT_COMP_OPS,
+    formats=input_output_formats(_COMP_FORMATS, same=True),
+    mathop=_comp_ops_for_format,
     input_dimensions=_EXTRA_SLICE_DIMS,
 )
 def test_perf_eltwise_unary_sfpu_comp(perf_report, formats, mathop, input_dimensions):
