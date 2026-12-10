@@ -779,9 +779,9 @@ def _refusals():
 
     def ready_off_port_row(case):
         # a semaphore on row 1 only: the ports on row 0 would have no word at its address
-        grid = case.mesh_device.compute_with_storage_grid_size()
+        grid = case.mesh.compute_with_storage_grid_size()
         row_1 = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 1), ttnn.CoreCoord(grid.x - 1, 1))})
-        return {"ready_semaphore": create_ready_semaphore(case.mesh_device, row_1)}
+        return {"ready_semaphore": create_ready_semaphore(case.mesh, row_1)}
 
     return [
         pytest.param(fp32_dest_off, NotImplementedError, "fp32_dest_acc_en", id="fp32_dest_off"),
