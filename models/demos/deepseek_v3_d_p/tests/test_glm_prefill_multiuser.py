@@ -1329,6 +1329,10 @@ def test_glm_packed_traced_matches_eager(
         runtime.capture_trace(caches)
         if full_layers == "dispatch_from_chunk_1":
             assert runtime._dispatch_captures is not None, "no capture with full layers dispatching"
+            logger.info(f"[traced] programs added by each dispatching capture: {runtime.dispatch_capture_new_programs}")
+            assert all(
+                v == 0 for v in runtime.dispatch_capture_new_programs.values()
+            ), "a dispatching capture compiled a program"
         logger.info(f"[traced] programs added by each capture, by real-chunk count: {runtime.capture_new_programs}")
         assert sorted(runtime.capture_new_programs) == list(range(1, FORWARD_CHUNKS + 1)), "one capture per count"
         assert all(v == 0 for v in runtime.capture_new_programs.values()), "a capture compiled a program"

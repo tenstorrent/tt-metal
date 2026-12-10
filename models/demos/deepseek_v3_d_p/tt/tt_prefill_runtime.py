@@ -293,6 +293,9 @@ class TtPrefillRuntime:
         self._dispatch_captures = None
         # Programs each packed capture added to the program cache, by real-chunk count; every entry should be 0.
         self.capture_new_programs = {}
+        # The same for the captures with full layers dispatching (_dispatch_captures), the full forward's under
+        # forward_chunks.
+        self.dispatch_capture_new_programs = {}
 
         self._build_model(state_dict)
 
@@ -1016,9 +1019,6 @@ class TtPrefillRuntime:
             n_mtp = self._num_mtp_tokens()
             logger.info(f"TtPrefillRuntime.compile() — warming up one {chunk}-token chunk")
             stream = [0] * (chunk + n_mtp)
-            tt_input = self.make_chunk_input(stream[:chunk])
-            tt_mtp_tokens = self.make_mtp_tokens_input(stream) if n_mtp and self.config.is_first_rank else None
-            mtp_id_segments = self._mtp_zero_ids() if n_mtp and not self.config.is_first_rank else ()
             # Warm with a NO-OP completion sink rather than none at all. `zero_pad_and_ack`'s whole
             # body is gated on an ack transport being wired (tt/kv_ack.py), and the real sink is only
             # registered after compile(), so a warm pass with no sink silently skips it and leaves
@@ -1032,22 +1032,11 @@ class TtPrefillRuntime:
             # the 5.8 s above.
             prev_sink = self._layer_completion_sink
             self._layer_completion_sink = NullLayerCompletionSink()
+            # A chunk at the full-layer dispatch cutoff compiles the dispatching forward too.
+            planner = self._full_layers_planner()
+            starts = [0] if planner is None else [0, planner.full_layers_from]
             try:
-                self.prefill_chunk(
-                    tt_input,
-                    kv_caches,
-                    slot_id=0,
-                    actual_start=0,
-                    actual_end=chunk,
-                    mtp_tokens=tt_mtp_tokens,
-                    indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
-                    mtp_id_segments=mtp_id_segments,
-                    **self._warm_chunk_kwargs(),
-                )
-                # A chunk at the full-layer dispatch cutoff compiles the dispatching forward too.
-                planner = self._full_layers_planner()
-                if planner is not None:
-                    start = planner.full_layers_from
+                for start in starts:
                     self.prefill_chunk(
                         self.make_chunk_input(stream[:chunk]),
                         kv_caches,
@@ -1057,6 +1046,7 @@ class TtPrefillRuntime:
                         mtp_tokens=self.make_mtp_tokens_input(stream) if n_mtp and self.config.is_first_rank else None,
                         indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
                         mtp_id_segments=self._mtp_zero_ids() if n_mtp and not self.config.is_first_rank else (),
+                        **self._warm_chunk_kwargs(),
                     )
                 ttnn.synchronize_device(self.mesh_device)
             finally:
@@ -1212,8 +1202,7 @@ class TtPrefillRuntime:
         # here; prefill_forward replays the one that matches the forward, or the full capture for a count that has none.
         counts = self._real_counts_with_empty_tail()
         for real in counts:
-            region = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.TRACE)
-            free = region.total_bytes_free_per_bank * region.num_banks
+            free = self._trace_room()
             if free < full_bytes:  # each of these captures is smaller than the full one
                 logger.warning(
                     f"[trace] {free / 2**20:.1f} MB of the trace region left, less than the full capture's "
@@ -1496,18 +1485,26 @@ class TtPrefillRuntime:
         partials = {}
         try:
             before = dispatching.trace_bytes()
+            programs_before = self.mesh_device.num_program_cache_entries()
             self._capture_into(
                 dispatching,
                 lambda: self._outputs_into_persistent(self._forward_traced(kv_caches), capture=True),
             )
+            self.dispatch_capture_new_programs = {
+                self.config.forward_chunks: self.mesh_device.num_program_cache_entries() - programs_before
+            }
             # The dispatching full capture bounds each dispatching partial.
             dispatching_bytes = dispatching.trace_bytes() - before
             for real in self._controllers_by_real_count:
                 if self._trace_room() < dispatching_bytes:
                     break
                 partials[real] = SubDeviceTraceController(self.mesh_device)
+                programs_before = self.mesh_device.num_program_cache_entries()
                 self._capture_into(
                     partials[real], lambda: self._forward_traced_with_empty_tail(kv_caches, real, capture=True)
+                )
+                self.dispatch_capture_new_programs[real] = (
+                    self.mesh_device.num_program_cache_entries() - programs_before
                 )
         finally:
             self._set_full_layers_dispatch(False)
