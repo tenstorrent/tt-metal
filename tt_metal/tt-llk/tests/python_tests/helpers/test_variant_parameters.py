@@ -34,6 +34,7 @@ from .llk_params import (
     MathOperation,
     NarrowTile,
     PackerReluType,
+    PackReconfig,
     PackUntilizeBenchmark,
     PerfRunType,
     ReduceOrder,
@@ -2497,6 +2498,20 @@ class RELU_TYPE(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return ""
+
+
+@dataclass
+class PACK_RECONFIG(TemplateParameter):
+    """Packer reconfiguration done before every block (the C++ ``PackReconfig`` mirrors the Python enum)."""
+
+    pack_reconfig: PackReconfig = PackReconfig.No
+
+    def convert_to_cpp(self) -> str:
+        members = ", ".join(member.name for member in PackReconfig)
+        return (
+            f"enum class PackReconfig {{ {members} }};\n"
+            f"constexpr PackReconfig PACK_RECONFIG = PackReconfig::{self.pack_reconfig.name};"
+        )
 
 
 @dataclass
