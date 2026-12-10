@@ -21,7 +21,6 @@ from pathlib import Path
 import numpy as np
 
 import ttml
-import ttnn
 from ttml.models import WeightTyingType
 from ttml.sharding import Sharding
 
@@ -99,18 +98,14 @@ def _global_shape_and_mapper(param):
     A sharded parameter's ``shape()`` is its per-device shard; the mapper re-slices the global host
     array exactly as the parameter is distributed (same approach as ttml.models.qwen3.weights).
     """
-    shape = list(param.shape())
     sharding = Sharding.from_tensor(param)
     mapper = sharding.derive_mapper()
     if mapper is None or sharding.is_fully_replicated:
         device = ttml.autograd.AutoContext.get_instance().get_device()
         if device.get_num_devices() > 1:
-            return shape, ttml.core.distributed.replicate_to_mesh_mapper(device)
-        return shape, None
-    for axis_idx, placement in enumerate(sharding.placements):
-        if isinstance(placement, ttnn.PlacementShard):
-            shape[placement.dim] *= sharding.dist_shape[axis_idx]
-    return shape, mapper
+            return list(param.shape()), ttml.core.distributed.replicate_to_mesh_mapper(device)
+        return list(param.shape()), None
+    return sharding.global_shape, mapper
 
 
 def _assign(parameters, name: str, arr: np.ndarray) -> None:
@@ -315,6 +310,12 @@ def export_hf_model(model, config, out_dir, hf_source_dir=None, shard_bytes: int
         json.dumps({"metadata": {"total_size": total}, "weight_map": weight_map}, indent=2)
     )
     for f in source_dir.iterdir() if source_dir else []:
-        if f.suffix in (".json", ".txt", ".jinja") and f.name != "model.safetensors.index.json":
+        if f.name == "config.json":  # describe the exported model, which may be truncated (num_hidden_layers)
+            hf_config = json.loads(f.read_text())
+            text = hf_config.get("text_config", hf_config)
+            text["num_hidden_layers"] = config.num_hidden_layers
+            text["layer_types"] = list(config.layer_types)
+            (out_dir / f.name).write_text(json.dumps(hf_config, indent=2))
+        elif f.suffix in (".json", ".txt", ".jinja") and f.name != "model.safetensors.index.json":
             shutil.copy(f, out_dir / f.name)
     return out_dir

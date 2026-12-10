@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import yaml
 
-from ttml.models.qwen3_5 import calculate_flops_per_token, create_qwen3_5_config_from_hf
+from ttml.models.qwen3_5 import Qwen3_5, Qwen3_5Config, calculate_flops_per_token, create_qwen3_5_config_from_hf
 
 TT_TRAIN = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(TT_TRAIN / "sources" / "examples" / "train"))
@@ -47,6 +47,23 @@ def test_config_from_hf_text_config():
     assert cfg.layer_types == ("linear_attention",) * 3 + ("full_attention",) + cfg.layer_types[4:]
     assert sum(t == "full_attention" for t in cfg.layer_types) == 8
     assert cfg.max_position_embeddings == 2048 and cfg.rope_theta == 1e7
+
+
+def test_default_config_derives_the_layer_layout():
+    cfg = Qwen3_5Config()
+    assert len(cfg.layer_types) == cfg.num_hidden_layers == 32
+    assert [i for i, t in enumerate(cfg.layer_types) if t == "full_attention"] == list(range(3, 32, 4))
+
+
+def test_config_rejects_a_mismatched_layer_layout(expect_error):
+    with expect_error(ValueError, "layer_types for 4 layers"):
+        Qwen3_5Config(num_hidden_layers=4, layer_types=("linear_attention",) * 3)
+
+
+def test_model_rejects_more_deltanet_value_heads_than_the_backward_supports(expect_error):
+    # Qwen3.5-27B: 48 value heads; checked before any weight is allocated
+    with expect_error(ValueError, "at most 32 DeltaNet value heads"):
+        Qwen3_5(Qwen3_5Config(linear_num_value_heads=48))
 
 
 @pytest.mark.parametrize("name,blocks,tied", [("qwen3_5_08b", 24, True), ("qwen3_5_9b", 32, False)])

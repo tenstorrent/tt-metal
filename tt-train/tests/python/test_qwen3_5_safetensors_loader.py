@@ -78,3 +78,31 @@ def test_export_round_trips_the_checkpoint(tmp_path):
         expected = src.to(torch.bfloat16).float()  # the export is bf16
         # one bf16 ulp: (1 + w) - 1 for the zero-centered norms can differ in the last bit
         torch.testing.assert_close(exported[name].float(), expected, rtol=2**-7, atol=1e-6, msg=name)
+
+
+@pytest.mark.requires_device
+def test_truncated_export_writes_a_matching_config(tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    import json
+
+    from safetensors import safe_open
+
+    import qwen3_5_tiny as tiny
+    from ttml.models.qwen3_5 import export_hf_model, from_pretrained
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    path, _, _ = tiny.make_tiny_checkpoint(src_dir)
+    model, cfg = from_pretrained(str(path), tiny.MAX_SEQ, num_hidden_layers=2)
+    out = tmp_path / "out"
+    export_hf_model(model, cfg, out, hf_source_dir=path)
+
+    text = json.loads((out / "config.json").read_text())["text_config"]
+    assert text["num_hidden_layers"] == 2 and text["layer_types"] == ["linear_attention"] * 2
+    names = set()
+    for f in out.glob("*.safetensors"):
+        with safe_open(str(f), framework="pt") as h:
+            names.update(h.keys())
+    layers = {int(n.split(".")[3]) for n in names if n.startswith("model.language_model.layers.")}
+    assert layers == {0, 1}

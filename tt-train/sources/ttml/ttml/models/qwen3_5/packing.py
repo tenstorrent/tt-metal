@@ -56,7 +56,10 @@ def pack(
         p, a = examples[i]
         cost = len(p) + len(a) + 1 + GAP
         if cost > seq:  # too long to pack: truncate the prompt, as the unpacked collate does
-            p = p[-max(0, seq - len(a) - 1 - GAP) :]
+            budget = seq - len(a) - 1 - GAP
+            if budget < 1:
+                raise ValueError(f"answer of {len(a)} tokens leaves no room for a prompt in seq={seq}")
+            p = p[-budget:]
             cost = len(p) + len(a) + 1 + GAP
         if cur and used + cost > seq:
             packs.append(cur)
@@ -127,5 +130,5 @@ class PackedSFTTrainer(SFTTrainer):
     def _compute_loss(self, batch):
         self.model.set_sequence_resets(batch.deltanet_reset, batch.conv_keep)
         logits = self.model(batch.input_ids, batch.attention_mask)
-        loss = self._loss_fn(logits, batch.labels, ttml.ops.ReduceType.NONE) * batch.loss_mask
+        loss = ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.NONE) * batch.loss_mask
         return ttml.ops.unary.mean(loss)

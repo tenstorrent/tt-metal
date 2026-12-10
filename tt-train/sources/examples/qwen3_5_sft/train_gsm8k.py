@@ -108,7 +108,9 @@ def main() -> None:
         ap.error("--seq must be a multiple of 64 (chunk_gated_delta_rule works on 64-token chunks)")
 
     n_dev = args.mesh[0] * args.mesh[1]
-    mesh = build_mesh(SimpleNamespace(mesh_shape=args.mesh, enable_ddp=False, enable_fsdp=n_dev > 1, enable_tp=False))
+    mesh = build_mesh(
+        SimpleNamespace(mesh_shape=args.mesh, enable_ddp=False, enable_fsdp=n_dev > 1, enable_tp=False, enable_cp=False)
+    )
     ttml.open_device_mesh(mesh, None)
     ttml.manual_seed(0)
     mapper = mesh.axis_mapper("fsdp", tdim=0) if n_dev > 1 else None

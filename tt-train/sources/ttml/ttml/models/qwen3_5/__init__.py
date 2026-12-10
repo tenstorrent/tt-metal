@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Qwen3.5 text model (dense: 0.8B, 2B, 4B, 9B, 27B) for training in ttml.
+"""Qwen3.5 dense text model for training in ttml (sizes with at most 32 DeltaNet value heads: 0.8B to 9B).
 
 Architecture: token_embed -> N decoder blocks (3 Gated DeltaNet : 1 gated attention) -> final_norm -> lm_head.
 The vision tower and the multi-token-prediction head of the HF checkpoint are not modelled: they are left out on
@@ -36,6 +36,9 @@ from .transformer import Qwen3_5Block
 from .safetensors_loader import export_hf_model, load_from_safetensors, resolve_checkpoint_dir
 
 
+MAX_DELTANET_VALUE_HEADS = 32  # chunk_gated_delta_rule backward: one tile of value heads
+
+
 @dataclass(frozen=True)
 class Qwen3_5Config:
     hidden_size: int = 4096
@@ -50,7 +53,8 @@ class Qwen3_5Config:
     linear_key_head_dim: int = 128
     linear_value_head_dim: int = 128
     linear_conv_kernel_dim: int = 4
-    layer_types: tuple[str, ...] = ()
+    full_attention_interval: int = 4
+    layer_types: tuple[str, ...] = ()  # empty: a full-attention layer every full_attention_interval layers
     vocab_size: int = 248320
     max_position_embeddings: int = 2048
     rms_norm_eps: float = 1e-6
@@ -58,6 +62,20 @@ class Qwen3_5Config:
     runner_type: RunnerType = RunnerType.Default
     weight_tying: WeightTyingType = WeightTyingType.Disabled
     rope_scaling: Qwen3RopeScalingConfig = field(default_factory=Qwen3RopeScalingConfig)
+
+    def __post_init__(self) -> None:
+        if not self.layer_types:
+            interval = self.full_attention_interval
+            layout = tuple(
+                "full_attention" if (i + 1) % interval == 0 else "linear_attention"
+                for i in range(self.num_hidden_layers)
+            )
+            object.__setattr__(self, "layer_types", layout)
+        if len(self.layer_types) != self.num_hidden_layers:
+            raise ValueError(f"{len(self.layer_types)} layer_types for {self.num_hidden_layers} layers")
+        unknown = set(self.layer_types) - {"linear_attention", "full_attention"}
+        if unknown:
+            raise ValueError(f"unknown layer_types {sorted(unknown)}")
 
 
 def create_qwen3_5_config_from_hf(
@@ -84,15 +102,10 @@ def create_qwen3_5_config_from_hf(
     rotary_dim = int(head_dim * rope.get("partial_rotary_factor", 1.0))
     if rope.get("rope_type", "default") != "default":
         raise ValueError(f"rope_type {rope.get('rope_type')!r} is not supported")
-    n_layers = get("num_hidden_layers")
-    layer_types = get("layer_types") or [
-        "full_attention" if (i + 1) % get("full_attention_interval", 4) == 0 else "linear_attention"
-        for i in range(n_layers)
-    ]
     return Qwen3_5Config(
         hidden_size=get("hidden_size"),
         intermediate_size=get("intermediate_size"),
-        num_hidden_layers=n_layers,
+        num_hidden_layers=get("num_hidden_layers"),
         num_attention_heads=get("num_attention_heads"),
         num_key_value_heads=get("num_key_value_heads"),
         head_dim=head_dim,
@@ -102,7 +115,8 @@ def create_qwen3_5_config_from_hf(
         linear_key_head_dim=get("linear_key_head_dim"),
         linear_value_head_dim=get("linear_value_head_dim"),
         linear_conv_kernel_dim=get("linear_conv_kernel_dim", 4),
-        layer_types=tuple(layer_types),
+        full_attention_interval=get("full_attention_interval", 4),
+        layer_types=tuple(get("layer_types") or ()),
         vocab_size=get("vocab_size"),
         max_position_embeddings=max_sequence_length,
         rms_norm_eps=get("rms_norm_eps", 1e-6),
@@ -116,6 +130,13 @@ class Qwen3_5(AbstractModuleBase):
     """Qwen3.5 dense text model. Same forward signature as ``ttml.models.qwen3.Qwen3``."""
 
     def __init__(self, config: Qwen3_5Config) -> None:
+        if config.linear_num_value_heads > MAX_DELTANET_VALUE_HEADS:
+            # Checked before allocating weights (e.g. Qwen3.5-27B, 48 heads): the chunk_gated_delta_rule backward
+            # handles at most 32 value heads.
+            raise ValueError(
+                f"linear_num_value_heads={config.linear_num_value_heads}: training supports at most "
+                f"{MAX_DELTANET_VALUE_HEADS} DeltaNet value heads (chunk_gated_delta_rule backward)"
+            )
         super().__init__()
         self.config = config
         self.fc = LinearLayer(config.hidden_size, config.vocab_size, False, weight_init=ttml.init.normal(0.0, 0.02))
