@@ -88,6 +88,29 @@ def test_typecast_mx_integer_rejected(device, src_dtype, dst_dtype, expect_error
         ttnn.typecast(src, dst_dtype)
 
 
+# 64x96 fits the one-pass layout-change program, 50x70 does not; MX takes the separate steps either way.
+@pytest.mark.parametrize("shape", [(1, 1, 64, 96), (1, 1, 50, 70)])
+@pytest.mark.parametrize("dtype", [ttnn.mxint8, ttnn.mxfp8_e4m3])
+def test_typecast_mx_layout_change(device, shape, dtype):
+    torch.manual_seed(0)
+    x = torch.randn(shape)
+    rm = ttnn.from_torch(x.to(torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    mx = ttnn.typecast(rm, dtype, output_layout=ttnn.TILE_LAYOUT)
+    assert mx.dtype == dtype
+    assert mx.layout == ttnn.TILE_LAYOUT
+    check(mx_round_trip(x.to(torch.bfloat16).float(), dtype), ttnn.to_torch(mx), pcc_floor(dtype))
+    back = ttnn.typecast(mx, ttnn.bfloat16, output_layout=ttnn.ROW_MAJOR_LAYOUT)
+    assert back.dtype == ttnn.bfloat16
+    assert back.layout == ttnn.ROW_MAJOR_LAYOUT
+    check(ttnn.to_torch(mx), ttnn.to_torch(back), 0.9999)
+
+
+def test_typecast_mx_row_major_output_rejected(device, expect_error):
+    rm = ttnn.from_torch(torch.randn(1, 1, 64, 96).to(torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    with expect_error(RuntimeError, "requires TILE output layout"):
+        ttnn.typecast(rm, ttnn.mxint8, output_layout=ttnn.ROW_MAJOR_LAYOUT)
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_untilize_mx(device, dtype):
     torch.manual_seed(0)
