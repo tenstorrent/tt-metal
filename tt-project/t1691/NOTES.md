@@ -28,17 +28,35 @@ Times are EST (America/Toronto). Run 6520 started 02:16 EST 2026-12-10.
 - Patch helpers to reuse: `tt-project/t1196/drive_t1196.py` lines 171-262 and 500-566 (`_config`, `_seen`, `_Chunks`,
   the wrappers, the retry after a memory refusal, the hang watchdog).
 
-## Plan
+## Plan (changed 02:36 EST: the retry is its own process, order S, F, P, Pc)
 
-One job, three arm processes (each about 80 s by task 1678's job A), inside 570 s:
+One job, up to four arm processes (each about 80 s by task 1678's job A, plus kernel compiles), inside 560 s of the gate's end:
 1. arm-S as served: x00 and v00 must equal task 1663's twin in bytes.
-2. arm-F: to_out, ff2 and the modulation at HiFi4 without approx mode (no attention change; cannot be refused for room).
-3. arm-P: arm-F plus fp32 accumulation in the attention product; on a refusal that reads as memory, one more try at
-   chunks (128, 256).
-The rule's arm P is arm-P when it runs; if the device refuses it, arm P is the arm with the patches that fit (arm-F)
-and the refusal is named. arm.json carries a `patches` record: asked, applied, what each op was given.
-The compare runs on yyz2-c31u02 at nice 19 (never on yyz2-d30u08's host): velocity rows per pool against task 1663's
-`ref/forward00.pt`, block samples against `/mnt/raid/smarton/fasth3-t1678`.
+2. arm-F (`T1691_PATCH=out,ff`): to_out, ff2 and the modulation at HiFi4 without approx mode. Cannot be refused for room;
+   it is 'the patches that fit' if the attention patch is refused, and half of the halving otherwise.
+3. arm-P (`T1691_PATCH=sdpa,out,ff`): arm-F plus fp32 accumulation in the attention product at the tree's chunks.
+4. arm-Pc (`T1691_PATCH=sdpa,out,ff T1691_CHUNKS=128,256`): only when arm-P was refused and `refusal.json` says memory.
+   The retry is a new process (forward 1 may be a trace capture; a second try inside the process is not safe).
+The rule's arm P is arm-P, else arm-Pc (chunks named in the rows), else arm-F with the refusal named.
+arm.json carries a `patches` record: asked, applied, what each op was given.
+No compare on yyz2-d30u08's host. The chain pulls the dumps to the project host (as chainall1678.sh `pull` does, in lock
+holds of under 4 min), pushes them to yyz2-c31u02 `/mnt/raid/smarton/fasth3-t1678/dev1691/<arm>` under
+`ttp lock --shared yyz2-c31u02`, and runs there at nice 19, 4 threads: `bin/cmpblk1678.py --ref $T/ref --dev S=.. --dev P=..
+--out ..` (the stored per-block reference) and the velocity rows per pool.
+
+## More that the reading settled (02:20-02:36 EST)
+
+- ff2 gets no config from the block (`_ff1_kwargs` only renames ff1's): it uses its own `ff2.compute_config`, the object
+  the block's `mm_compute_kernel_config` was at build time. Both are set by the patch.
+- Chunks: the floor-rung override does not apply at 11296 rows a device, so `attn.measured_sdpa_chunk_sizes = _Chunks(any=..)`
+  plus `attn._sdpa_program_configs.clear()` forces them.
+- Patch point: `before_step` of the driver, right before forward 1, where `sv.install(target)` runs (`warmup=False`, so
+  nothing ran before); `target.transformer_blocks`.
+- job1678.sh's on-box compare (lines 181-192) is dropped in job1691.sh. Arm ends from the gate's end: S 150, F 300,
+  P 440, Pc 560.
+- Coordinator update 02:30 EST: the hand-off also states the visible fault from records only (tasks 1659, 1524, 1542,
+  1663; TT Console's LightX2V clip if on record, else 'not known'); arm P under 0.95 or no visible fault on record: one
+  paragraph of what is known, no third job. Obligation o569: `ttp obligation progress o569` at least every 2 h.
 
 ## Exact next step
 
