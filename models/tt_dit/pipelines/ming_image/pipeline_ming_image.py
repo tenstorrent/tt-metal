@@ -374,11 +374,14 @@ class MingImagePipeline:
         guidance_scale: float = 1.0,
         seed: int = 0,
         loop: str = "device",
-        traced: bool = True,
+        traced: bool | None = None,
         caption_bucket: int | None = CAPTION_BUCKET,
     ) -> Image.Image:
         """`loop="device"` (default): latents on device, dt = 0 steps skipped, DiT step traced if `traced` (needs
-        `trace_region_size` in the device params, e.g. 150 MB). `loop="host"`: the stage 2 loop (host latents and
+        `trace_region_size` in the device params, e.g. 150 MB). Default untraced (MING_TRACE_STEP=1 turns it on): a
+        trace replays its intermediates at addresses freed after capture, so any device buffer allocated after the
+        capture and alive at a replay is overwritten (corrupt images in stage 4 job 269188); the trace saves ~3 ms
+        per step. `loop="host"`: the stage 2 loop (host latents and
         Euler step, every step run), kept as the reference for the device loop. `caption_bucket`: caption rows on
         device rounded up to this many (`MingImageTransformer.prepare_geometry`), so prompts of different lengths
         in a bucket share compiled programs and the captured trace; None rounds to 32 as the reference.
@@ -386,6 +389,8 @@ class MingImagePipeline:
         if guidance_scale > 1.0:
             msg = "classifier-free guidance (guidance_scale > 1) is not implemented; the checkpoint's setting is 1.0"
             raise NotImplementedError(msg)
+        if traced is None:
+            traced = os.environ.get("MING_TRACE_STEP", "0") == "1"
         timings = MingImageTimings(load_s=dict(self.load_timings))
         sync = lambda: ttnn.synchronize_device(self.mesh_device)  # noqa: E731
         t_all = time.time()

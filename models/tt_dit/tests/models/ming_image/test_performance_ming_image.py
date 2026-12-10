@@ -63,11 +63,14 @@ MESH = [pytest.param((4, 8), id="4x8sp4tp8")]
 FABRIC = line_params_req_exact_devices if os.environ.get("MING_FABRIC", "ring") == "line" else ring_params_req_exact_devices
 DEVICE_PARAMS = [{**FABRIC, "l1_small_size": 32768, "trace_region_size": 400_000_000}]
 
-# Sampling-loop variants (MingImagePipeline.__call__ options); BUCKET is the pipeline's default.
+# Sampling-loop variants (MingImagePipeline.__call__ options); BUCKET is the pipeline's default. The DiT step trace
+# is off unless MING_TRACE_STEP=1 (a replay overwrites buffers allocated after its capture: see the pipeline), so
+# by default TRACED runs untraced and the traced comparisons are plain repeat-determinism checks.
+_STEP_TRACED = os.environ.get("MING_TRACE_STEP", "0") == "1"
 HOST = dict(loop="host", traced=False, caption_bucket=None)  # the stage 2 loop: the reference
 DEVICE = dict(loop="device", traced=False, caption_bucket=None)
-TRACED = dict(loop="device", traced=True, caption_bucket=None)
-BUCKET = dict(loop="device", traced=True, caption_bucket=128)
+TRACED = dict(loop="device", traced=_STEP_TRACED, caption_bucket=None)
+BUCKET = dict(loop="device", traced=_STEP_TRACED, caption_bucket=128)
 BUCKET_UNTRACED = dict(loop="device", traced=False, caption_bucket=128)
 
 # Generous regression bars (seconds, warm, 4x8 at 160 W); a bar catches a pathology, not a tuned number.
