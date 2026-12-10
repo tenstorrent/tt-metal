@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <optional>
 #include <variant>
 #include <vector>
@@ -22,6 +23,20 @@
 #include <tt-metalium/data_formats/tile.hpp>
 
 namespace ttnn::operations::experimental::matmul_decode {
+
+// Whether custom_mm runs on this device: Blackhole, or -- opt-in, TT_MATMUL_DECODE_WH_CUSTOM_MM=1 -- Wormhole through
+// the Wormhole port of its LLKs (no split accumulators: the SplitAcc layouts the kernels use place tiles as their plain
+// layouts there; [32, 32] in1 only; LoFi for ct_dim > 1, the fidelity every custom_mm program here runs at). Opt-in
+// because LoFi with a 16-bit DEST costs accuracy against the HiFi4 / fp32-DEST block matmul: GLM-5.3's dense gate/up
+// (K 6144, bf8 weights, [2, 32] A tiles) goes from PCC 0.99999 to ~0.998 per row, for ~8% less time (175 -> 161 us),
+// the op being DRAM-bound there.
+inline bool custom_mm_arch(tt::ARCH arch) {
+    if (arch == tt::ARCH::BLACKHOLE) {
+        return true;
+    }
+    const char* env = std::getenv("TT_MATMUL_DECODE_WH_CUSTOM_MM");
+    return arch == tt::ARCH::WORMHOLE_B0 && env != nullptr && env[0] == '1';
+}
 
 // ROW_MAJOR activations are consumed as 1x32 faces (one row). TILE A uses its native tile.
 inline tt::tt_metal::Tile in0_tile_for_compute(const Tensor& input_tensor_a) {

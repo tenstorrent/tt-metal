@@ -232,13 +232,13 @@ ttnn::device_operation::ProgramArtifacts create_batched_artifacts(
     // every batch inside a single page, so the reduction stays whole.
     const bool custom_mm_pages_hold_whole_batches = Bc % num_k_blocks == 0;
     // Each in0 tile row is its own custom_mm call; the reader lays full_in0 out as [Bc][M_tiles][K].
-    const bool use_custom_mm = device->arch() == tt::ARCH::BLACKHOLE &&
-                               is_custom_mm_in0_tile_height(inputA_tile_height) && is_custom_mm_kt_dim(K_tiles) &&
-                               is_custom_mm_ct_dim(Nc_tiles) && custom_mm_pages_hold_whole_batches;
+    const bool use_custom_mm = custom_mm_arch(device->arch()) && is_custom_mm_in0_tile_height(inputA_tile_height) &&
+                               is_custom_mm_kt_dim(K_tiles) && is_custom_mm_ct_dim(Nc_tiles) &&
+                               custom_mm_pages_hold_whole_batches;
     if (!use_custom_mm) {
         std::string_view reason;
-        if (device->arch() != tt::ARCH::BLACKHOLE) {
-            reason = "custom_mm is Blackhole-only";
+        if (!custom_mm_arch(device->arch())) {
+            reason = "custom_mm needs Blackhole, or Wormhole with TT_MATMUL_DECODE_WH_CUSTOM_MM=1";
         } else if (!is_custom_mm_in0_tile_height(inputA_tile_height)) {
             reason = "in0 tile height is not in {1, 2, 4, 8}";
         } else if (!is_custom_mm_kt_dim(K_tiles)) {

@@ -68,12 +68,12 @@ ProgramDescriptor MatmulDecodeLargeKDeviceOperation::TreeReduce::create_descript
     const bool fp32_dest_acc_en = out_data_format == tt::DataFormat::Float32;
     // Half-sync DST holds 8 16-bit tiles or 4 fp32 ones.
     const uint32_t dst_num_tiles = fp32_dest_acc_en ? 4 : 8;
-    const bool use_custom_mm = device->arch() == tt::ARCH::BLACKHOLE && M_tiles == 1 && !fp32_dest_acc_en &&
+    const bool use_custom_mm = custom_mm_arch(device->arch()) && M_tiles == 1 && !fp32_dest_acc_en &&
                                is_custom_mm_kt_dim(Kc_tiles) && is_custom_mm_ct_dim(N_tiles);
     if (!use_custom_mm) {
         std::string_view reason;
-        if (device->arch() != tt::ARCH::BLACKHOLE) {
-            reason = "custom_mm is Blackhole-only";
+        if (!custom_mm_arch(device->arch())) {
+            reason = "custom_mm needs Blackhole, or Wormhole with TT_MATMUL_DECODE_WH_CUSTOM_MM=1";
         } else if (M_tiles != 1) {
             reason = "more than one row of A is not contiguous for custom_mm";
         } else if (fp32_dest_acc_en) {
