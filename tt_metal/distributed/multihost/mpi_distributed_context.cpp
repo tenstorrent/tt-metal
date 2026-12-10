@@ -4,7 +4,6 @@
 
 #include "mpi_distributed_context.hpp"
 #include "tt_run/mpi_rank_control.hpp"
-#include "rank_process.hpp"
 #include "dtype_size.hpp"
 #include <mpi.h>
 #include <mpi-ext.h>
@@ -674,7 +673,7 @@ void MPIContext::create(int argc, char** argv) {
     if (job_world_size > 1) {
         int job_rank = 0;
         MPI_CHECK(MPI_Comm_rank(MPI_COMM_WORLD, &job_rank));
-        rank_process::world_rank.store(job_rank);
+        rank_process::set_world_rank(Rank{job_rank});
         if (!multi_rank_launch) {
             rank_process::install_termination_handler();
         }
