@@ -633,12 +633,36 @@ constexpr std::uint64_t pack_config_key_but_tiles(const pack_params& params)
 {
     return pack_key_but_tiles(pack_config_key(params));
 }
-static_assert(
-    pack_config_key_but_tiles(pack_params {.in_format = DataFormat::Float16_b, .out_format = DataFormat::Float16_b, .tiles = 4}) ==
-        pack_config_key_but_tiles(pack_params {.in_format = DataFormat::Float16_b, .out_format = DataFormat::Float16_b, .tiles = 1}) &&
-        pack_config_key(pack_params {.in_format = DataFormat::Float16_b, .out_format = DataFormat::Float16_b, .tiles = 4}) !=
-            pack_config_key(pack_params {.in_format = DataFormat::Float16_b, .out_format = DataFormat::Float16_b, .tiles = 1}),
-    "pack_config_key_but_tiles: the tile count is byte 2 of pack_config_key, and only it is masked");
+namespace pack_key_check
+{
+inline constexpr pack_params base {.in_format = DataFormat::Int8, .out_format = DataFormat::Int8, .face_r_dim = 16, .num_faces = 4, .tiles = 4, .tile_words = 64};
+/// base with one member changed through the callable.
+template <class Change>
+constexpr pack_params changed(Change change)
+{
+    pack_params p = base;
+    change(p);
+    return p;
+}
+/// Whether the change moves the key of everything but the MOP (the tile-count-only path must not take it).
+template <class Change>
+constexpr bool but_tiles_changes(Change change)
+{
+    return pack_config_key_but_tiles(changed(change)) != pack_config_key_but_tiles(base);
+}
+static_assert(!but_tiles_changes([](pack_params& p) { p.tiles = 1; }) && pack_config_key(changed([](pack_params& p) { p.tiles = 1; })) != pack_config_key(base),
+              "pack_config_key_but_tiles: the tile count is masked, and only it");
+static_assert(but_tiles_changes([](pack_params& p) { p.in_format = DataFormat::UInt8; }), "pack_config_key_but_tiles: in_format (Int8 / UInt8)");
+static_assert(but_tiles_changes([](pack_params& p) { p.out_format = DataFormat::UInt8; }), "pack_config_key_but_tiles: out_format (Int8 / UInt8)");
+static_assert(but_tiles_changes([](pack_params& p) { p.dest_fp32 = true; }), "pack_config_key_but_tiles: dest_fp32");
+static_assert(but_tiles_changes([](pack_params& p) { p.face_r_dim = 1; }), "pack_config_key_but_tiles: face_r_dim");
+static_assert(but_tiles_changes([](pack_params& p) { p.num_faces = 2; }), "pack_config_key_but_tiles: num_faces");
+static_assert(but_tiles_changes([](pack_params& p) { p.relu = true; }), "pack_config_key_but_tiles: relu");
+static_assert(but_tiles_changes([](pack_params& p) { p.l1_acc = Toggle::On; }), "pack_config_key_but_tiles: l1_acc");
+static_assert(but_tiles_changes([](pack_params& p) { p.untilize = true; }), "pack_config_key_but_tiles: untilize");
+static_assert(but_tiles_changes([](pack_params& p) { p.sum_tiles = true; }), "pack_config_key_but_tiles: sum_tiles");
+static_assert(but_tiles_changes([](pack_params& p) { p.runtime_tiles = true; }), "pack_config_key_but_tiles: runtime_tiles");
+} // namespace pack_key_check
 
 /// Whether every field of P fits its byte of pack_config_key (the formats and l1_acc are one-byte types).
 constexpr bool pack_config_key_fits(const pack_params& params)
