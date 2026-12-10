@@ -136,7 +136,6 @@ def test_perf_reduce_quasar(
 @parametrize(
     **SCALAR_REPRESENTATIVE,
     tile_dimensions=CORE_TILE_DIMENSIONS,
-    is_reduce_to_one=[False],
     **PERF_MEASUREMENT,
 )
 def test_perf_reduce_scalar_quasar(

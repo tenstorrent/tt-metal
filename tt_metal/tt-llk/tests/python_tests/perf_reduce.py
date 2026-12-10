@@ -70,7 +70,6 @@ REDUCE_BLOCK_LENGTH_PERF_SWEEP = {
 REDUCE_SCALAR_PERF_SWEEP = {
     **SCALAR_REPRESENTATIVE,
     "tile_dimensions": CORE_TILE_DIMENSION_LISTS,
-    "is_reduce_to_one": [False],
 }
 
 PERF_MEASUREMENT = dict(
