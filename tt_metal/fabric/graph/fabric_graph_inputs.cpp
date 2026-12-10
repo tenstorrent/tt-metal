@@ -16,7 +16,7 @@
 #include "tt_metal/fabric/physical_descriptor_builder.hpp"
 #include <tt-metalium/experimental/fabric/physical_node_id.hpp>
 #include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include <tt_stl/assert.hpp>
 
 #include "llrt/tt_cluster.hpp"
