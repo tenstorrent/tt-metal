@@ -490,8 +490,7 @@ class Flux2Transformer(Module):
             # if i % 6 == 0:
             #     ttnn.ReadDeviceProfiler(spatial.device())
 
-        # spatial rows only
-        spatial = spatial_prompt_concat if compute_prompt_output else spatial_prompt_concat
+        spatial = spatial_prompt_concat
 
         spatial = ttnn.squeeze(
             self.norm_out(ttnn.unsqueeze(spatial, 0), dynamic_weight=norm_out_scale, dynamic_bias=norm_out_shift), 0
