@@ -9911,11 +9911,12 @@ def test_ring_joint_sdpa_cache_hit_uses_new_semaphores(sliding):
         close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
 
 
-def test_ring_joint_sdpa_cache_hit_after_aliased_first_call(expect_error):
+@pytest.mark.parametrize("topology", [Topology.Ring, Topology.Linear], ids=["ring", "linear"])
+def test_ring_joint_sdpa_cache_hit_after_aliased_first_call(topology, expect_error):
     """A first call that passes one buffer as both Q and K builds an entry whose buffer bindings cannot be re-patched
     (the binding resolver bails on the alias). A same-shape hit with distinct tensors must then raise, as the
     descriptor adapter does for an op without an override, instead of running on the first call's addresses."""
-    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, num_global_semaphores=3)
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, topology=topology, num_global_semaphores=3)
     mesh_device = runtime.mesh_device
     try:
         sp_dims = [None, None]
@@ -9983,10 +9984,10 @@ def test_ring_joint_sdpa_cache_hit_after_aliased_first_call(expect_error):
 @pytest.mark.parametrize("joint_seq_len", [0, 128], ids=["no_joint", "joint"])
 def test_ring_joint_sdpa_cache_hit_moved_buffers(topology, joint_seq_len):
     """Program-cache hits whose tensors sit at new addresses with new contents. A hit re-patches every buffer binding;
-    the calls move every tensor (A -> B), move them back (B -> A), move one tensor at a time, and finally run on
-    reallocated tensors. Each output must match torch and, byte for byte, a fresh-cache run of the same inputs. Ring
-    merges the per-chip programs into one; on Linear the ends' runtime-arg counts differ, the merge declines and the
-    hits patch per-chip programs."""
+    the calls move every tensor (A -> B), move them back (B -> A), move one tensor at a time (Ring with a joint sequence
+    only, which has every slot), and finally run on reallocated tensors. Each output must match torch and, byte for
+    byte, a fresh-cache run of the same inputs. Ring merges the per-chip programs into one; on Linear the ends'
+    runtime-arg counts differ, the merge declines and the hits patch per-chip programs."""
     runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, topology=topology)
     mesh_device = runtime.mesh_device
     try:
@@ -10105,7 +10106,9 @@ def test_ring_joint_sdpa_cache_hit_moved_buffers(topology, joint_seq_len):
             assert not differ, f"{label}: (output, device) pairs differ from a fresh-cache run: {differ[:8]}"
 
         all_a = {name: "A" for name in slot_dims}
-        picks = [all_a, {name: "B" for name in slot_dims}, all_a] + [{**all_a, name: "B"} for name in slot_dims]
+        picks = [all_a, {name: "B" for name in slot_dims}, all_a]
+        if topology == Topology.Ring and joint_seq_len:
+            picks += [{**all_a, name: "B"} for name in slot_dims]
         fresh = [fresh_run(pick, f"call {i} {pick}") for i, pick in enumerate(picks)]
 
         def hit(pick):

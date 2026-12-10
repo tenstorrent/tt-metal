@@ -8,8 +8,10 @@ import ttnn
 
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
 from tests.ttnn.unit_tests.base_functionality.test_narrow import assert_quality
+from tt_py_test_utils_common.utility_functions import is_blackhole
 from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     check_readable,
+    docstring_blackhole_dtype_layout_params,
     docstring_dtype_conversion_params,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
@@ -356,6 +358,191 @@ def test_interleaved_to_sharded_rejects_pure_nd_with_preallocated_output(
 
     with expect_error(RuntimeError, r"interleaved_to_sharded does not support ND sharding"):
         ttnn.interleaved_to_sharded(ttnn_input_tensor, output_mem_config, preallocated_output=preallocated_output)
+
+
+# _I2S_SHAPE has 2 * 2 * 64 = 256 rows of width 128. Shard shape and core grid size (x, y) of each shard layout; the
+# grid sizes also fit the DRAM banks of a DRAM-sharded output.
+_I2S_SHAPE = (2, 2, 64, 128)
+_I2S_SHARDS = {
+    ttnn.TensorMemoryLayout.HEIGHT_SHARDED: ((64, 128), (4, 1)),
+    ttnn.TensorMemoryLayout.WIDTH_SHARDED: ((256, 64), (2, 1)),
+    ttnn.TensorMemoryLayout.BLOCK_SHARDED: ((128, 64), (2, 2)),
+}
+
+
+def _i2s_sharded_memory_config(memory_layout, buffer_type):
+    shard_shape, (grid_x, grid_y) = _I2S_SHARDS[memory_layout]
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
+    shard_spec = ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(memory_layout, buffer_type, shard_spec)
+
+
+def _check_i2s_every_form(dtype, layout, buffer_type, memory_layout, output_buffer_type, device, read=ttnn.to_torch):
+    """Shards a ``full_range_input`` of ``dtype`` and ``layout`` in an interleaved ``buffer_type`` tensor into the
+    ``memory_layout`` output in ``output_buffer_type``: with a memory config, into a pre-allocated output and, in L1,
+    from a CoreRangeSet grid and from a CoreCoord grid size. Every output must hold the input's values, read with
+    ``read``."""
+    input_tensor = ttnn.from_torch(
+        full_range_input(_I2S_SHAPE, dtype),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=interleaved_memory_config(buffer_type),
+    )
+    memory_config = _i2s_sharded_memory_config(memory_layout, output_buffer_type)
+    preallocated_output = ttnn.allocate_tensor_on_device(input_tensor.shape, dtype, layout, device, memory_config)
+    outputs = [
+        ttnn.interleaved_to_sharded(input_tensor, memory_config),
+        ttnn.interleaved_to_sharded(input_tensor, memory_config, preallocated_output=preallocated_output),
+        preallocated_output,
+    ]
+    if output_buffer_type == ttnn.BufferType.L1:
+        shard_shape, grid_size = _I2S_SHARDS[memory_layout]
+        for grid in (memory_config.shard_spec.grid, ttnn.CoreCoord(*grid_size)):
+            outputs.append(
+                ttnn.interleaved_to_sharded(
+                    input_tensor, grid, shard_shape, memory_layout, ttnn.ShardOrientation.ROW_MAJOR
+                )
+            )
+
+    expected = read(input_tensor)
+    for output in outputs:
+        assert output.dtype == dtype
+        assert output.layout == layout
+        assert output.memory_config() == memory_config
+        assert_exact(expected, read(output))
+
+
+@pytest.mark.parametrize(
+    "memory_layout, output_buffer_type", docstring_sharded_params(ttnn.interleaved_to_sharded, "Output")
+)
+@pytest.mark.parametrize(
+    "buffer_type", docstring_interleaved_buffer_type_params(ttnn.interleaved_to_sharded, label="Input")
+)
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.interleaved_to_sharded))
+def test_interleaved_to_sharded_docstring_supported_inputs(
+    dtype, layout, buffer_type, memory_layout, output_buffer_type, device
+):
+    """Shards an input of every dtype, layout and interleaved buffer type the ttnn.interleaved_to_sharded docstring
+    lists into every sharded output it lists: with a memory config, into a pre-allocated output and, in L1, from a
+    CoreRangeSet grid and from a CoreCoord grid size."""
+    check_readable(dtype, layout, buffer_type, memory_layout, output_buffer_type)
+    _check_i2s_every_form(dtype, layout, buffer_type, memory_layout, output_buffer_type, device)
+
+
+@pytest.mark.parametrize(
+    "memory_layout, output_buffer_type", docstring_sharded_params(ttnn.interleaved_to_sharded, "Output")
+)
+@pytest.mark.parametrize(
+    "buffer_type", docstring_interleaved_buffer_type_params(ttnn.interleaved_to_sharded, label="Input")
+)
+@pytest.mark.parametrize("dtype, layout", docstring_blackhole_dtype_layout_params(ttnn.interleaved_to_sharded))
+def test_interleaved_to_sharded_docstring_blackhole_inputs(
+    dtype, layout, buffer_type, memory_layout, output_buffer_type, device
+):
+    """Shards an input of each dtype the ttnn.interleaved_to_sharded docstring lists for Blackhole, from every
+    interleaved buffer type it lists into every sharded output it lists: with a memory config, into a pre-allocated
+    output and, in L1, from a CoreRangeSet grid and from a CoreCoord grid size. Values are compared after a conversion
+    to FLOAT32 on host, which holds every FP8_E4M3 value."""
+    check_readable(dtype, layout, buffer_type, memory_layout, output_buffer_type)
+    if not is_blackhole():
+        pytest.skip("the docstring lists these dtypes for Blackhole")
+
+    def read(tensor):
+        return ttnn.to_torch(ttnn.to_dtype(tensor.cpu(), ttnn.float32))
+
+    _check_i2s_every_form(dtype, layout, buffer_type, memory_layout, output_buffer_type, device, read)
+
+
+@pytest.mark.parametrize(
+    "buffer_type", docstring_interleaved_buffer_type_params(ttnn.interleaved_to_sharded, label="Input")
+)
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype", docstring_dtype_conversion_params(ttnn.interleaved_to_sharded, "input", "output")
+)
+def test_interleaved_to_sharded_docstring_output_dtype(input_dtype, output_dtype, buffer_type, device):
+    """Converts a TILE input to each output dtype the ttnn.interleaved_to_sharded docstring lists for an input of
+    another dtype: with a memory config, into a preallocated output of the output dtype and from a core grid. The input
+    values are exact in both dtypes and hold no NaN or -0.0, as the docstring requires, so the output keeps them."""
+    check_readable(input_dtype, output_dtype, buffer_type)
+    input_tensor = ttnn.from_torch(
+        convertible_input(_I2S_SHAPE, input_dtype, output_dtype),
+        dtype=input_dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=interleaved_memory_config(buffer_type),
+    )
+    memory_layout = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    shard_shape, grid_size = _I2S_SHARDS[memory_layout]
+    memory_config = _i2s_sharded_memory_config(memory_layout, ttnn.BufferType.L1)
+    outputs = [
+        ttnn.interleaved_to_sharded(input_tensor, memory_config, output_dtype),
+        ttnn.interleaved_to_sharded(
+            input_tensor,
+            ttnn.CoreCoord(*grid_size),
+            shard_shape,
+            memory_layout,
+            ttnn.ShardOrientation.ROW_MAJOR,
+            output_dtype,
+        ),
+    ]
+    preallocated_output = ttnn.allocate_tensor_on_device(
+        input_tensor.shape, output_dtype, ttnn.TILE_LAYOUT, device, memory_config
+    )
+    outputs.append(
+        ttnn.interleaved_to_sharded(input_tensor, memory_config, output_dtype, preallocated_output=preallocated_output)
+    )
+    outputs.append(preallocated_output)
+
+    expected = ttnn.to_torch(input_tensor)
+    for output in outputs:
+        assert output.dtype == output_dtype
+        assert output.memory_config() == memory_config
+        assert_exact(expected, ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
+def test_interleaved_to_sharded_docstring_block_sharded_core_coord_grid(layout, device, expect_error):
+    """The BLOCK_SHARDED rule for a ttnn.CoreCoord grid in the ttnn.interleaved_to_sharded docstring: the cores taken
+    must form a rectangle whose x size (ROW_MAJOR) or y size (COL_MAJOR) equals the number of shards across the width.
+    A grid with that x or y size gives one, and so does a wider (ROW_MAJOR) or taller (COL_MAJOR) grid when the shards
+    form a single row. Grids whose cores form no such rectangle raise."""
+    row_major, col_major = ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR
+
+    def shard(shape, grid_size, orientation):
+        input_tensor = ttnn.from_torch(
+            full_range_input(shape, ttnn.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=layout,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        output = ttnn.interleaved_to_sharded(
+            input_tensor, ttnn.CoreCoord(*grid_size), (32, 64), ttnn.TensorMemoryLayout.BLOCK_SHARDED, orientation
+        )
+        return input_tensor, output
+
+    # 2 shards across the width of each input, in 2 rows or in 1. (shape, grid size, orientation, last core taken)
+    for shape, grid_size, orientation, last_core in [
+        # a grid with that x or y size
+        ((1, 1, 64, 128), (2, 2), row_major, (1, 1)),
+        ((1, 1, 64, 128), (2, 4), row_major, (1, 1)),
+        ((1, 1, 64, 128), (4, 2), col_major, (1, 1)),
+        # a wider or taller grid, with the shards in a single row
+        ((1, 1, 32, 128), (4, 1), row_major, (1, 0)),
+        ((1, 1, 32, 128), (4, 4), row_major, (1, 0)),
+        ((1, 1, 32, 128), (1, 4), col_major, (0, 1)),
+        ((1, 1, 32, 128), (4, 4), col_major, (0, 1)),
+    ]:
+        input_tensor, output = shard(shape, grid_size, orientation)
+        taken = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*last_core))})
+        assert output.memory_config().shard_spec.grid == taken, (shape, grid_size, orientation)
+        assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output))
+
+    # 2 rows of shards: 4 cores in one row or column of a wider or taller grid, or 3 cores and then 1
+    for grid_size, orientation in [((4, 1), row_major), ((3, 2), row_major), ((1, 4), col_major), ((2, 3), col_major)]:
+        with expect_error(RuntimeError, r"Number of shards along|Shard grid must be one full rectangular grid"):
+            shard((1, 1, 64, 128), grid_size, orientation)
 
 
 def _single_core_l1(layout, shard_shape):

@@ -101,6 +101,9 @@ Device mesh and distributed training configuration.
 | `enable_ddp` | bool | false | Enable Distributed Data Parallelism |
 | `enable_tp` | bool | false | Enable Tensor Parallelism |
 | `enable_sp` | bool | false | Megatron sequence parallelism on top of TP: the residual stream is sharded along the sequence across the TP axis. Requires `enable_tp`; Llama only; read by `train.py` only |
+| `enable_cp` | bool | false | Enable Context Parallelism (`examples/train/train.py`, llama only) |
+| `cp_sharding` | string | contiguous | CP sequence split: `contiguous` or `zigzag` (balances causal ring attention; needs `enable_cp`) |
+| `cp_reuse_forward_kv` | bool | false | Ring attention backward reuses the forward's K/V (costs 2 * (cp - 2) K-sized tensors per device; needs `enable_cp`) |
 
 ### Constraints
 - DDP and TP can be combined on a 2D mesh (e.g. `mesh_shape: [4, 8]` with `enable_ddp: true` and `enable_tp: true`).
@@ -108,6 +111,7 @@ Device mesh and distributed training configuration.
 - For DDP: batch_size must be divisible by number of DDP devices
 - For TP: vocab_size is automatically rounded up to be divisible by (num_devices * 32)
 - For SP: the sequence length must be divisible by (TP devices * 32)
+- For CP: runs alone or with TP (not DDP, FSDP or SP) on an even CP axis of at least 2 devices; training runs at `max_sequence_length`, which must be divisible by cp (`contiguous`) or by 64 * cp (`zigzag`)
 
 ### Device Mesh Shapes
 - Single-device (N150, P150): [1, 1]
