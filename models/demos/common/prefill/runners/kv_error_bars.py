@@ -60,13 +60,13 @@ class HalfBar:
     def breaches(self, errors: HalfErrors) -> list[str]:
         out = []
         if not errors.nrmse <= self.nrmse_max:
-            out.append(f"NRMSE {errors.nrmse:.4f} > {self.nrmse_max}")
+            out.append(f"NRMSE {errors.nrmse:.5f} > {self.nrmse_max}")
         if self.gain is None and errors.gain is not None:
-            out.append(f"gain {errors.gain:.4f} where the bar expects an all-zero golden")
+            out.append(f"gain {errors.gain:.5f} where the bar expects an all-zero golden")
         elif self.gain is not None and errors.gain is None:
             out.append("gain undefined (all-zero golden) where the bar has a gain band")
         elif self.gain is not None and not self.gain[0] <= errors.gain <= self.gain[1]:
-            out.append(f"gain {errors.gain:.4f} outside [{self.gain[0]}, {self.gain[1]}]")
+            out.append(f"gain {errors.gain:.5f} outside [{self.gain[0]}, {self.gain[1]}]")
         return out
 
 

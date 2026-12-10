@@ -148,10 +148,10 @@ def test_bars_fail_the_scaled_layer_and_name_it(mla_slot):
     assert verdict["kv_error_bars"]["file"] == path
     assert verdict["kv_error_bars"]["layers"] == [0, 1, 2]
     assert verdict["kv_error_bars"]["failures"] == [
-        "layer 2 nope NRMSE 0.0200 > 0.01",
-        "layer 2 nope gain 0.9800 outside [0.995, 1.005]",
-        "layer 2 pe NRMSE 0.0200 > 0.01",
-        "layer 2 pe gain 0.9800 outside [0.995, 1.005]",
+        "layer 2 nope NRMSE 0.02000 > 0.01",
+        "layer 2 nope gain 0.98000 outside [0.995, 1.005]",
+        "layer 2 pe NRMSE 0.02000 > 0.01",
+        "layer 2 pe gain 0.98000 outside [0.995, 1.005]",
     ]
 
 

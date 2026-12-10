@@ -228,7 +228,7 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_producer"):
             verdict["kv_error_bars"] = {"file": bars, "layers": share, "failures": []}
             if rank == last and kv_mode == "breached":
                 verdict["ok"] = False
-                verdict["kv_error_bars"]["failures"] = ["layer 66 nope gain 0.9800 outside [0.99, 1.01]"]
+                verdict["kv_error_bars"]["failures"] = ["layer 66 nope gain 0.98000 outside [0.99, 1.01]"]
             elif rank == last and kv_mode == "other_file":
                 verdict["kv_error_bars"]["file"] = "/elsewhere.json"
             elif rank == last and kv_mode == "absent":
@@ -464,7 +464,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
 
     def test_ml4_kv_error_bars_fail_the_gate_when_breached_unechoed_or_short(self):
         reasons = {
-            "breached": "KV error bars breached: ['layer 66 nope gain 0.9800 outside [0.99, 1.01]']",
+            "breached": "KV error bars breached: ['layer 66 nope gain 0.98000 outside [0.99, 1.01]']",
             "other_file": "kv_error_bars does not echo",
             "absent": "kv_error_bars does not echo",
             "short": "the ranks scored KV error bars on layers",
