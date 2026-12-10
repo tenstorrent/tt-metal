@@ -188,7 +188,9 @@ class MingImagePipeline:
         return dit
 
     def set_precision(self, precision: str | MingPrecision) -> None:
-        """Rebuild the DiT at another precision (releases the captured DiT step traces and the old weights)."""
+        """Rebuild the DiT at another precision (releases the captured DiT step traces and the old weights).
+        Run the prompt encode untraced (`trace_encode = False`) around rebuilds: with a captured encode trace the
+        rebuilt DiT's output was corrupted (stage 4 job 269110)."""
         if not isinstance(precision, MingPrecision):
             precision = MingPrecision.parse(precision)
         while self._tracers:

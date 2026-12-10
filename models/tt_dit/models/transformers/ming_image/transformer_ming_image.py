@@ -82,6 +82,7 @@ class MingPrecision:
     weight_dtype: ttnn.DataType = ttnn.bfloat16
     matmul_fp32_acc: bool = True
     sdpa_input_dtype: ttnn.DataType | None = None
+    sdpa_exp_approx: bool = False  # ring SDPA's approximate exp
 
     # MING_PRECISION / MingImagePipeline(precision=...) names; anything else is parsed by `parse`.
     # "low" (stage 4 low-precision configuration, 2048x2048 on 4x8 at 160 W): ring SDPA without fp32 accumulation
@@ -105,6 +106,7 @@ class MingPrecision:
             "w": ("weight_dtype", dt.__getitem__),
             "mm_acc": ("matmul_fp32_acc", lambda v: v == "1"),
             "qkv": ("sdpa_input_dtype", lambda v: None if v == "bf16" else dt[v]),
+            "exp": ("sdpa_exp_approx", lambda v: v == "1"),
         }
         kwargs = {}
         for item in filter(None, (s.strip() for s in spec.split(","))):
@@ -227,6 +229,7 @@ class MingImageTransformerBlock(Module):
         self.sdpa_compute_kernel_config = _ckc(mesh_device, sdpa_p.sdpa, sdpa_p.sdpa_fp32_acc, False)
         self.matmul_compute_kernel_config = _ckc(mesh_device, precision.matmul, precision.matmul_fp32_acc)
         self.sdpa_input_dtype = precision.sdpa_input_dtype
+        self.sdpa_exp_approx = ring and precision.sdpa_exp_approx
         self.adaln_compute_kernel_config = _ckc(mesh_device, ttnn.MathFidelity.HiFi4)
         self.residual_fp32 = precision.residual_fp32
 
@@ -362,7 +365,7 @@ class MingImageTransformerBlock(Module):
                 compute_with_storage_grid_size=self.sdpa_worker_grid,
                 q_chunk_size=qc,
                 k_chunk_size=kc,
-                exp_approx_mode=False,
+                exp_approx_mode=self.sdpa_exp_approx,
                 min_blocked_pack_tiles=2,
             )
         return self._sdpa_program_configs[key]

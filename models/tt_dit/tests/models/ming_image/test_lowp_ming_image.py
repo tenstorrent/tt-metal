@@ -47,14 +47,35 @@ DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768, "trac
 KW = dict(width=2048, height=2048, num_inference_steps=12, guidance_scale=1.0, seed=0)
 
 
-def _variants() -> list[tuple[str, str]]:
+def _variants() -> list[tuple[str, str, dict[str, str]]]:
+    """name:spec[|ENV=VAL,ENV2=VAL]: the environment flags are set while the variant's DiT is built (the blocks read
+    their experiment flags, e.g. MING_Q_CHUNK / MING_K_CHUNK, at construction)."""
     out = []
     for item in os.environ.get("MING_LOWP_VARIANTS", "lossless:lossless").split(";"):
         item = item.strip()
         if item:
-            name, _, spec = item.partition(":")
-            out.append((name, spec or name))
+            name, _, rest = item.partition(":")
+            spec, _, flags = rest.partition("|")
+            env = dict(kv.split("=", 1) for kv in flags.split(",") if kv)
+            out.append((name, spec or name, env))
     return out
+
+
+class _Env:
+    def __init__(self, env: dict[str, str]) -> None:
+        self.env, self.old = env, {}
+
+    def __enter__(self):
+        for k, v in self.env.items():
+            self.old[k] = os.environ.get(k)
+            os.environ[k] = v
+
+    def __exit__(self, *exc):
+        for k, v in self.old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 @pytest.mark.parametrize("mesh_device", MESH, indirect=True)
@@ -69,23 +90,29 @@ def test_ming_image_lowp(mesh_device: ttnn.MeshDevice) -> None:
     logger.info(f"TT_METAL_TDP_LIMIT_WATTS={os.environ.get('TT_METAL_TDP_LIMIT_WATTS')}")
     variants = _variants()
     t0 = time.time()
-    pipe = MingImagePipeline(mesh_device=mesh_device, weights_dir=MING_WEIGHTS, precision=variants[0][1])
+    with _Env(variants[0][2]):
+        pipe = MingImagePipeline(mesh_device=mesh_device, weights_dir=MING_WEIGHTS, precision=variants[0][1])
     logger.info(f"PERF|load|{time.time() - t0:.1f}")
+    if len(variants) > 1:
+        # rebuilding the DiT under a captured prompt-encode trace corrupts the new DiT (job 269110: a lossless rebuild
+        # gave garbage; untraced, rebuilds are bit-exact, job 269123): encode untraced in sweeps
+        pipe.trace_encode = False
     clip = CLIPEncoder()
 
     ref: dict[int, tuple[torch.Tensor, Image.Image, float]] = {}
-    if MING_LOSSLESS_REF and all(n != "lossless" for n, _ in variants):
+    if MING_LOSSLESS_REF and all(v[0] != "lossless" for v in variants):
         for i, prompt in enumerate(PROMPTS):
             img = Image.open(Path(MING_LOSSLESS_REF) / f"p{i}_device.png").convert("RGBA")
             lat = torch.load(Path(MING_LOSSLESS_REF) / f"p{i}_device_latents.pt").float()
             ref[i] = (lat, img, clip.get_clip_score(prompt, img).item() * 100.0)
             logger.info(f"QUALITY|lossless_ref|p{i}|clip={ref[i][2]:.2f}")
 
-    for vi, (name, spec) in enumerate(variants):
+    for vi, (name, spec, env) in enumerate(variants):
         t_v = time.time()
         if vi > 0:
-            pipe.set_precision(spec)
-        logger.info(f"VARIANT|{name}|{pipe.precision}|built_s={time.time() - t_v:.1f}")
+            with _Env(env):
+                pipe.set_precision(spec)
+        logger.info(f"VARIANT|{name}|{pipe.precision}|env={env}|built_s={time.time() - t_v:.1f}")
         for i, prompt in enumerate(PROMPTS):
             runs = 2 if i == 0 else 1  # prompt 0: compile + capture, then warm; prompt 1 reuses the bucket's trace
             for _ in range(runs):
