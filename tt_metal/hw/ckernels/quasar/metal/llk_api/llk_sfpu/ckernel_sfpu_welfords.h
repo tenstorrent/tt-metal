@@ -56,28 +56,43 @@ constexpr std::uint32_t WELFORDS_FP32_LO16_MASK = 0xFFFF;  // fp32 bits [15:0]  
 
 enum class WelfordsOutputLayout : std::uint8_t { Row, Face };
 
+constexpr std::uint32_t WELFORDS_UINT16_MAX = 0xFFFF;         // largest sample count one MOD0_USHORT immediate holds
+constexpr std::uint32_t WELFORDS_CAST_INT32_TO_FP32_RNE = 0;  // SFPCAST instr_mod1: sign-magnitude int32 -> fp32
+
 /**
  * @brief Load 1/(idx+1) into WELFORDS_RECIP_REG.
- * @tparam RECIPROCAL_SIZE: Length of reciprocal_lut; 0 divides on the RISC-V instead.
+ * @tparam RECIPROCAL_SIZE: Length of reciprocal_lut. 0 computes the reciprocal in the vector unit from the
+ *         integer sample count, with no table and no RISC-V floating point.
+ * @note The table-free path uses SFPNONLINEAR's reciprocal as it comes (an approximate reciprocal).
  */
 template <std::size_t RECIPROCAL_SIZE>
 inline void _welfords_load_recip_(
     const std::uint32_t idx, [[maybe_unused]] const std::array<std::uint32_t, RECIPROCAL_SIZE>& reciprocal_lut) {
-    std::uint32_t bits;
     if constexpr (RECIPROCAL_SIZE > 0) {
         LLK_ASSERT(idx < RECIPROCAL_SIZE, "welfords: reciprocal LUT is shorter than the sample index");
-        bits = reciprocal_lut[idx];
+        const std::uint32_t bits = reciprocal_lut[idx];
+        TT_SFPLOADI(
+            WELFORDS_RECIP_REG,
+            sfpi::SFPLOADI_MOD0_UPPER,
+            bits >> WELFORDS_FP32_HI16_SHIFT /* imm16: high half of 1/(idx+1) */);
+        TT_SFPLOADI(
+            WELFORDS_RECIP_REG,
+            sfpi::SFPLOADI_MOD0_LOWER,
+            bits & WELFORDS_FP32_LO16_MASK /* imm16: low half of 1/(idx+1), high half preserved */);
     } else {
-        bits = __builtin_bit_cast(std::uint32_t, 1.0f / static_cast<float>(idx + 1));
+        // N = idx + 1 as an integer, N -> fp32, then the vector unit's reciprocal, all in place.
+        const std::uint32_t n = idx + 1;
+        if (n <= WELFORDS_UINT16_MAX) {
+            TT_SFPLOADI(WELFORDS_RECIP_REG, sfpi::SFPLOADI_MOD0_USHORT, n /* imm16: N, zero-extended */);
+        } else {
+            TT_SFPLOADI(
+                WELFORDS_RECIP_REG, sfpi::SFPLOADI_MOD0_UPPER, n >> WELFORDS_FP32_HI16_SHIFT /* imm16: N[31:16] */);
+            TT_SFPLOADI(
+                WELFORDS_RECIP_REG, sfpi::SFPLOADI_MOD0_LOWER, n & WELFORDS_FP32_LO16_MASK /* imm16: N[15:0] */);
+        }
+        TTI_SFPCAST(WELFORDS_RECIP_REG, WELFORDS_RECIP_REG, WELFORDS_CAST_INT32_TO_FP32_RNE);
+        TTI_SFPNONLINEAR(WELFORDS_RECIP_REG, WELFORDS_RECIP_REG, p_sfpnonlinear::RECIP_MODE);  // 1/N
     }
-    TT_SFPLOADI(
-        WELFORDS_RECIP_REG,
-        sfpi::SFPLOADI_MOD0_UPPER,
-        bits >> WELFORDS_FP32_HI16_SHIFT /* imm16: high half of 1/(idx+1) */);
-    TT_SFPLOADI(
-        WELFORDS_RECIP_REG,
-        sfpi::SFPLOADI_MOD0_LOWER,
-        bits & WELFORDS_FP32_LO16_MASK /* imm16: low half of 1/(idx+1), high half preserved */);
 }
 
 /**
