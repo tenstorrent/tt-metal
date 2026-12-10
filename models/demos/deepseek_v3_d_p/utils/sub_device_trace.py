@@ -87,12 +87,15 @@ class SubDeviceTraceController:
         return self._on_layer_complete is not None
 
     # ------------------------------------------------------------------ capture
-    def begin_capture(self):
-        """Open the first trace segment. The next forward() will be recorded and auto-split."""
+    def begin_capture(self, open_segment=True):
+        """Open the first trace segment. The next forward() will be recorded and auto-split.
+
+        ``open_segment=False``: open none; the capture's first device work must then be a
+        ``capture_variants(..., then_continue=True)`` region (a segment with no commands cannot be closed)."""
         assert not self._capturing, "already capturing"
         self._program = []
         self._capturing = True
-        self._current_tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=self.cq_id)
+        self._current_tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=self.cq_id) if open_segment else None
 
     def end_capture(self):
         """Close the final trace segment."""
@@ -145,7 +148,7 @@ class SubDeviceTraceController:
         if MARKS and (FINE_MARKS or not fine) and self._capturing and self._current_tid is not None:
             self._split(self._MARK, label)
 
-    def capture_variants(self, variants):
+    def capture_variants(self, variants, then_continue=False):
         """Record each ``variants`` callable as an alternative capture of the same region; ``replay(variant=)``
         then runs exactly one of them. Idle (not capturing), only the FIRST runs: it must use every program
         the others do, since a capture cannot absorb a program-cache miss, and must emit the same host-side
@@ -155,15 +158,21 @@ class SubDeviceTraceController:
         addresses of the temporaries the previous one freed. Each must leave the sub-device manager as it
         found it.
 
-        The region must be the last device work of the capture: no segment is opened after it, because
-        end_trace_capture on a trace with no commands is not supported. end_capture() is the only legal
-        next call."""
+        By default the region must be the last device work of the capture: no segment is opened after it,
+        because end_trace_capture on a trace with no commands is not supported. end_capture() is then the
+        only legal next call. ``then_continue=True`` opens the next segment after the region instead, for a
+        caller whose capture goes on with device work (the region may then also be the capture's first work:
+        ``begin_capture(open_segment=False)``).
+
+        Names of the form ``"<region>:<name>"`` make a named region: ``replay(regions={"<region>":
+        "<name>"})`` picks its variant, apart from ``replay(variant=)``, which picks every unnamed one."""
         names = list(variants)
         if not self._capturing:
             variants[names[0]]()
             return
-        ttnn.end_trace_capture(self.mesh_device, self._current_tid, cq_id=self.cq_id)
-        self._program.append((self._TRACE, self._current_tid))
+        if self._current_tid is not None:
+            ttnn.end_trace_capture(self.mesh_device, self._current_tid, cq_id=self.cq_id)
+            self._program.append((self._TRACE, self._current_tid))
         outer, recorded = self._program, {}
         for name in names:
             self._program = []
@@ -174,7 +183,7 @@ class SubDeviceTraceController:
             recorded[name] = self._program
         self._program = outer
         self._program.append((self._VARIANTS, recorded))
-        self._current_tid = None
+        self._current_tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=self.cq_id) if then_continue else None
 
     def _split(self, kind, payload):
         # Close the current segment, perform the real host action (load/clear only; ACK has no
@@ -191,7 +200,7 @@ class SubDeviceTraceController:
         self._current_tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=self.cq_id)
 
     # ------------------------------------------------------------------ replay
-    def replay(self, variant=None):
+    def replay(self, variant=None, regions=None):
         """Run the whole segmented forward: execute each trace, load/clear between segments.
 
         Segments are enqueued NON-blocking on one CQ: the device runs them in enqueue order, and the
@@ -201,14 +210,24 @@ class SubDeviceTraceController:
           - BEFORE each per-layer migration ack — the migration worker reads the just-written KV over NoC,
             out-of-band from the CQ, so that segment's writes must be on-device first; and
           - ONCE after the last segment — so the chunk's KV is fully written before replay() returns.
-        ``variant`` picks which capture of each capture_variants() region runs.
+        ``variant`` picks which capture of each unnamed capture_variants() region runs; ``regions``
+        ({region: name}) picks the capture of each named one (see capture_variants).
         This replaces the old block-every-segment (which serialized dispatch for no reason but the ack)."""
         assert not self._capturing, "still capturing"
         assert self._program, "nothing captured"
-        self._replay_steps(self._program, variant)
+        self._replay_steps(self._program, variant, regions or {})
         ttnn.synchronize_device(self.mesh_device)
 
-    def _replay_steps(self, program, variant):
+    @staticmethod
+    def _variant_name(payload, variant, regions):
+        region = next(iter(payload)).partition(":")[0] if ":" in next(iter(payload)) else None
+        name = variant if region is None else f"{region}:{regions.get(region)}"
+        assert (
+            name in payload
+        ), f"replay(variant={variant!r}, regions={regions!r}): the capture recorded {sorted(payload)}"
+        return name
+
+    def _replay_steps(self, program, variant, regions):
         for kind, payload in program:
             if kind == self._TRACE:
                 ttnn.execute_trace(self.mesh_device, payload, cq_id=self.cq_id, blocking=False)
@@ -217,8 +236,7 @@ class SubDeviceTraceController:
             elif kind == self._CLEAR:
                 self.mesh_device.clear_loaded_sub_device_manager()
             elif kind == self._VARIANTS:
-                assert variant in payload, f"replay(variant={variant!r}): the capture recorded {sorted(payload)}"
-                self._replay_steps(payload[variant], variant)
+                self._replay_steps(payload[self._variant_name(payload, variant, regions)], variant, regions)
             elif kind == self._MARK:
                 pass
             else:  # _ACK: per-layer migration ack (callback set => non-None here). Flush the preceding

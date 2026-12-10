@@ -514,6 +514,9 @@ class PrefillBridge:
     ``keep_final_hidden`` (off by default; needs ``kv_only_last_layer=False``): the stack keeps the final hidden state
     of its last pass and ``final_hidden(row)`` reads one row of it: what DFly2's first draft step needs from the
     prompt's last row at the hand-off (#68939).
+    ``trace_rows`` (off by default; needs ``use_trace``): the capture also records a pass whose layer-0 input is
+    uploaded rows (TtPrefillRuntimeConfig.trace_embedded_rows): an image prompt's chunks then replay the same capture
+    through ``runtime.prefill_chunk(make_chunk_input_embedded(rows), ..., input_is_embedded=True)`` (#68940).
     """
 
     mesh_device: object
@@ -535,6 +538,7 @@ class PrefillBridge:
     own_ccl: bool = False
     share_scratch: bool = False
     keep_final_hidden: bool = False
+    trace_rows: bool = False
     seconds: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -738,6 +742,9 @@ class PrefillBridge:
                 )
         finally:
             adapter.__dict__.pop("kv_stripe", None)
+        if self.trace_rows:
+            assert self.use_trace, "trace_rows: a traced stack (use_trace=True)"
+            self.runtime.config.trace_embedded_rows = True  # (read by compile's trace preparation)
         self.runtime.compile(self.kv_caches)
         ttnn.synchronize_device(self.mesh_device)
         self.seconds["compile"] = time.perf_counter() - t0

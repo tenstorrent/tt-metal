@@ -131,6 +131,17 @@ class ImagePrompt:
         """``[3, table_len]``: the positions of every row of the prefill's whole-cache rope table."""
         return table_positions(self.position_ids, self.rope_delta, table_len)
 
+    def rope_windows(self, chunk: int) -> list:
+        """The chunk windows of the rope table (window ``w`` = rows ``[w * chunk, (w + 1) * chunk)``) this prompt's
+        passes read whose angles differ from the one-axis table's: from the first image row's window to the last
+        window the prompt reaches (each later row has moved by ``rope_delta``). A prefill from position 0 needs
+        only these written (``set_rope_positions(positions, windows=)``); a continuation of the conversation past
+        the prompt needs its own windows (rows past the prompt take ``i + rope_delta``)."""
+        rows = torch.nonzero(self.image_mask).flatten()
+        if rows.numel() == 0:
+            return []
+        return list(range(int(rows[0]) // chunk, -(-self.num_tokens // chunk)))
+
     def chunk_rows(
         self,
         start: int,

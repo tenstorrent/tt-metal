@@ -224,3 +224,74 @@ def test_host_vit_rows():
     rel = float((image.image_rows - vis["image_embeds"]).norm() / vis["image_embeds"].norm())
     assert rel < 1e-5, rel
     assert torch.equal(image.position_ids, prompt["position_ids"])
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("max_seq", [MAX_SEQ, 131072])
+def test_window_write_equals_whole_table(kind, max_seq):
+    """The rope table written only in the prompt's windows (set_rope_positions(windows=)): each window's block, SP-
+    sharded, is what the whole-table write puts at that window's local rows of every SP chip, bit for bit; every
+    other row of the whole M-RoPE table differs from the one-axis table only past the prompt (the decode rule)."""
+    from models.demos.deepseek_v3_d_p.tt.mla.rope import indexed_cos_sin_host, indexed_cos_sin_windows_host
+
+    image, _, _ = image_prompt(kind)
+    from models.demos.deepseek_v3_d_p.reference.hy4_config import hy4_hf_config
+
+    cfg = hy4_hf_config(max_seq=max_seq)
+    rows = max_seq + CHUNK
+    pos = image.rope_positions(rows)
+    windows = image.rope_windows(CHUNK)
+    first = int(torch.nonzero(image.image_mask)[0])
+    assert windows == list(range(first // CHUNK, -(-image.num_tokens // CHUNK))) == [0], windows
+    whole = indexed_cos_sin_host(cfg, SP, max_seq, CHUNK, True, positions=pos)
+    one = indexed_cos_sin_host(cfg, SP, max_seq, CHUNK, True)
+    blocks = indexed_cos_sin_windows_host(cfg, max_seq, CHUNK, True, windows, positions=pos)
+    local, cl = rows // SP, CHUNK // SP
+    for w, block in zip(windows, blocks):
+        for full, part in zip(whole, block):
+            assert part.shape == (1, 1, CHUNK, 64)
+            for c in range(SP):  # the SP shard of the block: chip c's rows of the window
+                got = part[..., c * cl : (c + 1) * cl, :]
+                want = full[..., c * local + w * cl : c * local + (w + 1) * cl, :]
+                assert torch.equal(got, want), (w, c)
+    # outside the windows the passes of this prompt read nothing that differs
+    inside = torch.zeros(rows, dtype=torch.bool)
+    for c in range(SP):
+        for w in windows:
+            inside[c * local + w * cl : c * local + (w + 1) * cl] = True
+    for full, base in zip(whole, one):
+        assert not torch.equal(full[..., ~inside, :], base[..., ~inside, :])  # (the tail past the prompt moves)
+    # one-axis window blocks = the build's table there (the warm-up write and the restore)
+    b0 = indexed_cos_sin_windows_host(cfg, max_seq, CHUNK, True, [0])[0]
+    for base, part in zip(one, b0):
+        for c in range(SP):
+            assert torch.equal(part[..., c * cl : (c + 1) * cl, :], base[..., c * local : c * local + cl, :])
+
+
+def test_rope_windows_rule():
+    """rope_windows: from the first image row's window to the prompt's last window; none for a text prompt."""
+    from models.demos.deepseek_v3_d_p.tt.hy4.image_input import IMAGE_TOKEN_ID, ImagePrompt
+
+    def prompt(n, at, m):
+        ids = torch.full((n,), 13251)
+        ids[at : at + m] = IMAGE_TOKEN_ID
+        return ImagePrompt(ids, ids == IMAGE_TOKEN_ID, torch.zeros(m, 8), torch.zeros(3, n, dtype=torch.int64), -1)
+
+    assert prompt(96, 18, 54).rope_windows(4096) == [0]
+    assert prompt(9000, 5000, 100).rope_windows(4096) == [1, 2]
+    assert prompt(9000, 100, 100).rope_windows(4096) == [0, 1, 2]
+    assert prompt(4096, 4000, 96).rope_windows(4096) == [0]
+    text = ImagePrompt.from_rows(torch.tensor([120000, 13251]), [], torch.zeros(0, 6144))
+    assert text.rope_windows(4096) == []
+
+
+def test_trace_controller_regions(expect_error):
+    """SubDeviceTraceController.replay picks a named region's variant by ``regions``, an unnamed one by ``variant``."""
+    from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController as C
+
+    named = {"input:ids": [], "input:rows": []}
+    assert C._variant_name(named, None, {"input": "rows"}) == "input:rows"
+    assert C._variant_name(named, "generate", {"input": "ids"}) == "input:ids"
+    assert C._variant_name({"generate": [], "provided": []}, "provided", {"input": "rows"}) == "provided"
+    with expect_error(AssertionError, "the capture recorded"):
+        C._variant_name(named, None, {})

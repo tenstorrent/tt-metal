@@ -421,6 +421,7 @@ class TtPrefillTransformer(LightweightModule):
             else None
         )
         self.rope_positions_set = False  # set_rope_positions: True while the table holds 3-axis positions
+        self._rope_dirty_windows = set()  # set_rope_positions(windows=): the windows holding 3-axis positions
 
         self.is_balanced = is_balanced
         self.chunk_order = create_balanced_chunk_order(mesh_device.shape[sp_axis]) if is_balanced else None
@@ -555,17 +556,44 @@ class TtPrefillTransformer(LightweightModule):
         a = self._indexed_rope_args
         return a["cache_seq_len_global"] + (a["chunk_size_global"] if a["tail_slack"] else 0)
 
-    def set_rope_positions(self, positions=None) -> None:
+    def set_rope_positions(self, positions=None, windows=None, force: bool = False) -> None:
         """Hy4 image prompts (#68940): give the next passes' RoPE (MLA q_pe / k_pe and the indexer's q / k, which all
         read ``indexed_rope``) 3-axis M-RoPE ``positions`` ``[3, rope_table_rows]`` (``tt/hy4/image_input.py``
         ``ImagePrompt.rope_positions``), or None to restore the one-axis table. Written in place. The table is the
         model's, not a slot's: set it before each prompt's passes. A text-only prompt needs no call; after an image
-        prompt, None puts back the values the build wrote."""
+        prompt, None puts back the values the build wrote.
+
+        ``windows`` (chunk windows: window ``w`` = sequence rows ``[w * chunk, (w + 1) * chunk)``): write only those
+        (``ImagePrompt.rope_windows``: the ones the prompt's passes read whose angles differ), not the whole table
+        (a 4,096-row window is 1 MB of cos + sin against ~35 MB for a 128K table). With None, only the windows
+        written with positions are put back (all of them when ``windows`` is None); ``force`` writes the one-axis
+        values even to a window that holds them (a warm-up of the write)."""
         assert self.indexed_rope is not None, "only the indexed (chunked / sparse) rope path takes 3-axis positions"
-        if positions is None and not self.rope_positions_set:
+        dirty = self._rope_dirty_windows
+        if windows is None:
+            if positions is None and not self.rope_positions_set:
+                windows = sorted(dirty)  # (only windows were written: put back those)
+                if not windows:
+                    return
+            else:
+                self.rope_setup.write_rope_tensors_indexed(
+                    self.indexed_rope, **self._indexed_rope_args, positions=positions
+                )
+                self.rope_positions_set = positions is not None
+                dirty.clear()
+                return
+        windows = sorted({int(w) for w in windows})
+        if positions is None and not force and not self.rope_positions_set:
+            windows = [w for w in windows if w in dirty]
+        if not windows:
             return
-        self.rope_setup.write_rope_tensors_indexed(self.indexed_rope, **self._indexed_rope_args, positions=positions)
-        self.rope_positions_set = positions is not None
+        self.rope_setup.write_rope_windows_indexed(
+            self.indexed_rope, **self._indexed_rope_args, windows=windows, positions=positions
+        )
+        if positions is None:
+            dirty.difference_update(windows)
+        else:
+            dirty.update(windows)
 
     def forward(
         self,

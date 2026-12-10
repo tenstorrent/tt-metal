@@ -47,6 +47,15 @@ adapter's rows (the golden's ``image_embeds``, or with HY4_KV_IMAGE_VIT=1 the ho
 golden's pixels), every chunk holding one is uploaded as layer-0 rows (``prefill_chunk(input_is_embedded=True)``),
 and the rope table takes the prompt's 3-axis positions (``set_rope_positions``; tt/hy4/image_input.py). Without
 HY4_KV_IMAGE nothing of this runs: a text prompt takes the ids path and the build's rope table.
+
+Traced (#68940; debug, off by default): HY4_KV_TRACE=1 builds the stack in trace mode and runs every pass as a replay of
+the one capture (no picks, no row tap, no final state); HY4_KV_TRACE_ROWS=1 builds it with the capture's rows variant
+(PrefillBridge trace_rows), which an image prompt needs. HY4_KV_ROPE_WINDOWS=1: an image prompt's rope table is written
+only in the chunk windows its passes read (``ImagePrompt.rope_windows``), checked against a whole-table write by reading
+the table back, and put back after. HY4_KV_TRACE_REPS (0): the last pass replayed that many times more, timed, as is
+and (image) through the ids variant. HY4_KV_ROPE_TIME_SEQ (0; e.g. 131072): the rope table's whole and window writes
+timed on a table of that many positions. HY4_KV_THEN_TEXT (a text golden dir) with HY4_KV_THEN_TEXT_DUMP (dir): then
+that golden's prompt is prefilled from 0 into the same slot (rope table put back first) and its KV rows dumped there.
 """
 
 from __future__ import annotations
@@ -78,6 +87,12 @@ IMAGE = os.environ.get("HY4_KV_IMAGE", "")
 IMAGE_VIT = os.environ.get("HY4_KV_IMAGE_VIT", "0") == "1"
 FINAL = os.environ.get("HY4_KV_FINAL", "")
 FINAL_PROMPTS = [v for v in os.environ.get("HY4_KV_FINAL_PROMPTS", "").split(",") if v]
+TRACE = os.environ.get("HY4_KV_TRACE", "0") == "1"
+TRACE_ROWS = os.environ.get("HY4_KV_TRACE_ROWS", "0") == "1"
+ROPE_WINDOWS = os.environ.get("HY4_KV_ROPE_WINDOWS", "0") == "1"
+TRACE_REPS = int(os.environ.get("HY4_KV_TRACE_REPS", "0"))
+ROPE_TIME_SEQ = int(os.environ.get("HY4_KV_ROPE_TIME_SEQ", "0"))
+THEN_TEXT = os.environ.get("HY4_KV_THEN_TEXT", "")
 TAIL_ROWS = 512
 
 galaxy = pytest.mark.parametrize(
@@ -184,6 +199,97 @@ def parse_layers(spec: str) -> set:
     return out
 
 
+def rope_readback(model, mesh_device) -> dict:
+    """The model's whole-cache rope table as the chips hold it: cos / sin of the TP column 0 chips, SP chips in order
+    (each its local rows), concatenated on the rows."""
+    cols = tuple(mesh_device.shape)[1]
+    out = {}
+    for name in ("cos_matrix", "sin_matrix"):
+        shards = ttnn.get_device_tensors(model.indexed_rope[name])
+        out[name] = torch.cat([ttnn.to_torch(shards[r * cols]) for r in range(len(shards) // cols)], dim=2)
+    return out
+
+
+def window_rows(model, sp: int, windows) -> torch.Tensor:
+    """Row mask of :func:`rope_readback`'s tables: the local rows of chunk windows ``windows`` on every SP chip."""
+    a = model._indexed_rope_args
+    local = model.rope_table_rows // sp
+    cl = a["chunk_size_global"] // sp
+    mask = torch.zeros(local * sp, dtype=torch.bool)
+    for c in range(sp):
+        for w in windows:
+            mask[c * local + w * cl : c * local + (w + 1) * cl] = True
+    return mask
+
+
+def tables_equal(a: dict, b: dict, rows=None) -> bool:
+    return all(
+        torch.equal(
+            (a[k] if rows is None else a[k][..., rows, :]).view(torch.int16),
+            (b[k] if rows is None else b[k][..., rows, :]).view(torch.int16),
+        )
+        for k in ("cos_matrix", "sin_matrix")
+    )
+
+
+def rope_write_timing(model, mesh_device, image, seq: int) -> dict:
+    """The whole-table and the window write of an image prompt's rope table, timed on a scratch table of ``seq``
+    cache positions (+ one chunk of tail slack, as the stack's) with the model's RotarySetup: the host's table
+    (computed once a write) and the upload + device write, each after a device sync, 3 times."""
+    from models.demos.deepseek_v3_d_p.tt.mla.rope import indexed_cos_sin_host, indexed_cos_sin_windows_host
+
+    rs, a = model.rope_setup, dict(model._indexed_rope_args)
+    a["cache_seq_len_global"] = seq
+    rows = seq + (a["chunk_size_global"] if a["tail_slack"] else 0)
+    shard = [None, None]
+    shard[rs.sp_axis] = 2
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, dims=shard, mesh_shape=mesh_device.shape)
+    zeros = torch.zeros(1, 1, rows, rs.hf_config.qk_rope_head_dim)
+    table = {
+        k: ttnn.from_torch(zeros, device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, mesh_mapper=mapper)
+        for k in ("cos_matrix", "sin_matrix")
+    }
+    positions = image.rope_positions(rows)
+    windows = image.rope_windows(a["chunk_size_global"])
+    out = {"seq": seq, "table_rows": rows, "windows": windows, "whole": [], "window": []}
+    for _ in range(3):
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.perf_counter()
+        host = indexed_cos_sin_host(rs.hf_config, rs.sp_factor, positions=positions, **a)
+        t1 = time.perf_counter()
+        for k, h in zip(("cos_matrix", "sin_matrix"), host):
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(h, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, mesh_mapper=mapper), table[k]
+            )
+        ttnn.synchronize_device(mesh_device)
+        t2 = time.perf_counter()
+        out["whole"].append(
+            {"host_ms": 1e3 * (t1 - t0), "upload_write_ms": 1e3 * (t2 - t1), "bytes": 2 * rows * zeros.shape[-1] * 2}
+        )
+        t0 = time.perf_counter()
+        blocks = indexed_cos_sin_windows_host(rs.hf_config, windows=windows, positions=positions, **a)
+        t1 = time.perf_counter()
+        for w, block in zip(windows, blocks):
+            for k, h in zip(("cos_matrix", "sin_matrix"), block):
+                src = ttnn.from_torch(
+                    h, device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, mesh_mapper=mapper
+                )
+                ttnn.fill_cache(table[k], src, 0, update_idx=w * (a["chunk_size_global"] // rs.sp_factor))
+                ttnn.deallocate(src)
+        ttnn.synchronize_device(mesh_device)
+        t2 = time.perf_counter()
+        out["window"].append(
+            {
+                "host_ms": 1e3 * (t1 - t0),
+                "upload_write_ms": 1e3 * (t2 - t1),
+                "bytes": 2 * len(windows) * a["chunk_size_global"] * zeros.shape[-1] * 2,
+            }
+        )
+    for k in table:
+        ttnn.deallocate(table[k])
+    return out
+
+
 class PickCapture:
     """Wraps ttMLA2DTP.forward: every full-indexer layer that runs its own indexer (not kv-only) returns its top-k as
     well, which is copied to the host here and dropped; the caller gets what it asked for."""
@@ -256,6 +362,9 @@ def test_prefill_golden_kv(mesh_device):
     logger.info(f"HY4_KVCHECK {label} run checkpoint {stamps['run_checkpoint']}")
     logger.info(f"HY4_KVCHECK code {Path(__file__).resolve()} ttnn {Path(ttnn.__file__).resolve()}")
     image = embed_rows = None
+    if TRACE:
+        assert not (FINAL or os.environ.get("HY4_ROW_TAP")), "HY4_KV_TRACE: no final state, no row tap (eager only)"
+        assert not IMAGE or TRACE_ROWS, "HY4_KV_TRACE with HY4_KV_IMAGE needs HY4_KV_TRACE_ROWS=1"
     if IMAGE:
         # the decode prompts are text: they would need the build's rope table back, which the image prompt rewrites
         assert not FINAL_PROMPTS, "HY4_KV_FINAL_PROMPTS do not run after an image prompt (HY4_KV_IMAGE)"
@@ -292,6 +401,8 @@ def test_prefill_golden_kv(mesh_device):
         layout="tp32",
         kv_only_last_layer=not LAST_FULL,
         keep_final_hidden=bool(FINAL),
+        use_trace=TRACE,
+        trace_rows=TRACE and TRACE_ROWS,
     )
     finals = {}
     report = {"label": label, "golden": str(golden), "layers": [], **stamps, "low_rank_norm_eps": eps}
@@ -302,52 +413,156 @@ def test_prefill_golden_kv(mesh_device):
         bridge.build()
         report["build_s"] = time.perf_counter() - t0
         logger.info(f"HY4_KVCHECK built in {report['build_s']:.0f} s; DRAM a chip {pb.dram(mesh_device)}")
+        rt, model = bridge.runtime, bridge.runtime.model
+        sp = rt.config.sp_factor
+        if TRACE:
+            t0 = time.perf_counter()
+            bridge.capture()
+            report["capture_s"] = time.perf_counter() - t0
+            c = rt._controller
+            logger.info(
+                f"HY4_KVCHECK captured in {report['capture_s']:.0f} s: {c.num_segments} segments, "
+                f"{c.trace_bytes() / 2**20:.2f} MB a chip; rows variant {'on' if rt._trace_rows is not None else 'off'}"
+            )
+        build_table = None
         if image is not None:
-            rows = bridge.runtime.model.rope_table_rows
-            bridge.runtime.set_rope_positions(image.rope_positions(rows))
-            logger.info(f"HY4_KVCHECK rope table ({rows} rows) rewritten with the prompt's 3-axis positions")
-        # the prompt in passes of 4,096 from position 0, each pass's picks captured
+            rows = model.rope_table_rows
+            positions = image.rope_positions(rows)
+            if ROPE_WINDOWS:
+                windows = image.rope_windows(pb.CHUNK)
+                build_table = rope_readback(model, mesh_device)
+                t0 = time.perf_counter()
+                rt.set_rope_positions(positions)
+                ttnn.synchronize_device(mesh_device)
+                t_whole = time.perf_counter() - t0
+                whole = rope_readback(model, mesh_device)
+                rt.set_rope_positions(None)
+                ttnn.synchronize_device(mesh_device)
+                back = tables_equal(rope_readback(model, mesh_device), build_table)
+                t0 = time.perf_counter()
+                rt.set_rope_positions(positions, windows=windows)
+                ttnn.synchronize_device(mesh_device)
+                t_win = time.perf_counter() - t0
+                got, inside = rope_readback(model, mesh_device), window_rows(model, sp, windows)
+                check = {
+                    "windows": windows,
+                    "whole_write_s": t_whole,
+                    "window_write_s": t_win,
+                    "whole_then_restore_equals_build": back,
+                    "windows_equal_whole_write": tables_equal(got, whole, inside),
+                    "outside_equal_build": tables_equal(got, build_table, ~inside),
+                    "whole_write_changed_outside": not tables_equal(whole, build_table, ~inside),
+                }
+                report["rope_windows"] = check
+                logger.info(f"HY4_KVCHECK rope table ({rows} rows) written in windows {windows} only: {check}")
+                assert back and check["windows_equal_whole_write"] and check["outside_equal_build"], check
+            else:
+                rt.set_rope_positions(positions)
+                logger.info(f"HY4_KVCHECK rope table ({rows} rows) rewritten with the prompt's 3-axis positions")
+
+        def chunk_input(p_ids, p_image, start, end):
+            chunk = p_ids[start:end] + [pb.PAD_ID] * (pb.CHUNK - (end - start))
+            if p_image is not None and p_image.has_image_rows(start, end):
+                rows = p_image.chunk_rows(start, end, embed_rows, pb.CHUNK, pad_id=pb.PAD_ID)
+                return rt.make_chunk_input_embedded(rows, chunk_start=start), {"input_is_embedded": True}
+            return rt.make_chunk_input(chunk), {}
+
+        def run_pass(tt_in, start, end, extra):
+            """One pass; with TRACE a replay (the chunk's metadata record staged). Returns its seconds."""
+            md = rt._meta_words_dev((0, start, end)) if TRACE else None
+            ttnn.synchronize_device(mesh_device)
+            t = time.perf_counter()
+            rt.prefill_chunk(
+                tt_in,
+                bridge.kv_caches,
+                slot_id=0,
+                actual_start=start,
+                actual_end=end,
+                **({"metadata_msg": md} if TRACE else {}),
+                **extra,
+            )
+            ttnn.synchronize_device(mesh_device)
+            t = time.perf_counter() - t
+            if md is not None:
+                ttnn.deallocate(md)
+            return t
+
+        # the prompt in passes of 4,096 from position 0, each pass's picks captured (eager)
         t0 = time.perf_counter()
-        picks = {}
+        picks, pass_s = {}, []
         with bridge.ccl():
             for start in range(0, n, pb.CHUNK):
                 end = min(start + pb.CHUNK, n)
-                chunk = ids[start:end] + [pb.PAD_ID] * (pb.CHUNK - (end - start))
                 here = [r - start for r in tap_rows if start <= r < end]
                 tap = (
                     RowTap(mesh_device, here, tap_layers, tap_dir, start=start) if (tap_dir and here) else nullcontext()
                 )
-                if image is not None and image.has_image_rows(start, end):
-                    rows = image.chunk_rows(start, end, embed_rows, pb.CHUNK, pad_id=pb.PAD_ID)
-                    tt_in, extra = bridge.runtime.make_chunk_input_embedded(rows, chunk_start=start), {
-                        "input_is_embedded": True
-                    }
+                tt_in, extra = chunk_input(ids, image, start, end)
+                if extra:
                     logger.info(f"HY4_KVCHECK chunk at {start}: layer-0 rows from the host (image rows)")
-                else:
-                    tt_in, extra = bridge.runtime.make_chunk_input(chunk), {}
-                with PickCapture(mesh_device, end, start) as cap, tap:
-                    bridge.runtime.prefill_chunk(
-                        tt_in,
-                        bridge.kv_caches,
-                        slot_id=0,
-                        actual_start=start,
-                        actual_end=end,
-                        **extra,
-                    )
-                    ttnn.synchronize_device(mesh_device)
-                for layer, got in cap.picks.items():
+                with nullcontext() if TRACE else PickCapture(mesh_device, end, start) as cap, tap:
+                    pass_s.append(run_pass(tt_in, start, end, extra))
+                for layer, got in cap.picks.items() if cap is not None else ():
                     picks.setdefault(layer, []).extend(got)
                 if FINAL and end == n:
                     finals[golden.name] = {**bridge.final_hidden(n - 1 - start), "position": n - 1, "tokens": n}
         report["prefill_s"] = time.perf_counter() - t0
+        report["pass_s"] = pass_s
         bridge.lengths[0] = n
         t0 = time.perf_counter()
         host = bridge.read_host()
         report["read_s"] = time.perf_counter() - t0
         logger.info(
-            f"HY4_KVCHECK prefilled {n} tokens in {report['prefill_s']:.1f} s (eager, picks to host included); "
-            f"caches read in {report['read_s']:.1f} s"
+            f"HY4_KVCHECK prefilled {n} tokens in {report['prefill_s']:.1f} s "
+            f"({'traced' if TRACE else 'eager, picks to host included'}; passes "
+            f"{', '.join(f'{1e3 * v:.1f}' for v in pass_s)} ms); caches read in {report['read_s']:.1f} s"
         )
+        if TRACE and TRACE_REPS:
+            # the last pass again (it writes the rows it wrote), as it ran and through the ids variant
+            start = (n - 1) // pb.CHUNK * pb.CHUNK
+            timing = {}
+            with bridge.ccl():
+                for how in ("as_run", "ids") if image is not None else ("as_run",):
+                    got = []
+                    for _ in range(TRACE_REPS):
+                        if how == "ids":
+                            chunk = ids[start:n] + [pb.PAD_ID] * (pb.CHUNK - (n - start))
+                            tt_in, extra = rt.make_chunk_input(chunk), {}
+                        else:
+                            tt_in, extra = chunk_input(ids, image, start, n)
+                        got.append(run_pass(tt_in, start, n, extra))
+                    timing[how] = {"min_ms": 1e3 * min(got), "median_ms": 1e3 * statistics.median(got)}
+                    timing[how]["variant"] = "rows" if (how == "as_run" and image is not None) else "ids"
+            report["pass_timing"] = timing
+            logger.info(f"HY4_KVCHECK traced pass [{start}, {n}) x {TRACE_REPS}: {timing}")
+        if ROPE_TIME_SEQ and image is not None:
+            report["rope_write_timing"] = rope_write_timing(model, mesh_device, image, ROPE_TIME_SEQ)
+            logger.info(f"HY4_KVCHECK rope write timing: {report['rope_write_timing']}")
+        if THEN_TEXT:
+            # the rope table put back (only the windows written), then a text prompt from 0 into the same slot
+            rt.set_rope_positions(None)
+            ttnn.synchronize_device(mesh_device)
+            if build_table is not None:
+                restored = tables_equal(rope_readback(model, mesh_device), build_table)
+                report["rope_restored_equals_build"] = restored
+                logger.info(f"HY4_KVCHECK rope table put back: equal to the build's {restored}")
+                assert restored
+            t_meta = golden_metadata(Path(THEN_TEXT))
+            t_ids = [int(t) for t in t_meta["token_ids"]]
+            assert len(t_ids) <= max_seq, (len(t_ids), max_seq)
+            t_s = []
+            with bridge.ccl():
+                for start in range(0, len(t_ids), pb.CHUNK):
+                    end = min(start + pb.CHUNK, len(t_ids))
+                    tt_in, extra = chunk_input(t_ids, None, start, end)
+                    t_s.append(run_pass(tt_in, start, end, extra))
+            t_host = bridge.read_host()
+            t_dump = Path(os.environ["HY4_KV_THEN_TEXT_DUMP"])
+            t_dump.mkdir(parents=True, exist_ok=True)
+            for layer in range(LAYERS):
+                torch.save(t_host.latent(0, layer, len(t_ids)).to(torch.bfloat16), t_dump / f"kvpe_layer{layer}.pt")
+            report["then_text"] = {"golden": THEN_TEXT, "tokens": len(t_ids), "pass_s": t_s, "dump": str(t_dump)}
+            logger.info(f"HY4_KVCHECK then text {THEN_TEXT}: {len(t_ids)} tokens, KV rows -> {t_dump}")
         for path in FINAL_PROMPTS:
             g = torch.load(path, map_location="cpu", weights_only=False)
             check_golden_checkpoint(g["meta"])
