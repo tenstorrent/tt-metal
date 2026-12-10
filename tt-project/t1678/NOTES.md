@@ -1,0 +1,57 @@
+# Task 1678 notes
+
+## State (19:30 EST 12-09)
+- Device jobs run: 0 of 3. Rule: RULE-1678.md (committed before any job).
+- Next step: write drive1678.py / job1678.sh / chain1678.sh, launch job A detached under the yyz2-d30u08 lock,
+  hand off waiting on the chain.
+
+## Step 1: records
+- Spend of the four tasks before this one: 1524 $34.48, 1542 $31.16, 1663 $39.13, 1659 $42.82: **$147.60** summed.
+- Device compare of record (task 1663): box yyz2-d30u08, folder /mnt/raid/smarton/fasth3-d30u08, tree c1c2bd5c8ad3
+  on build a29b7b89691c, driver `tt-project/t1663/drive1663.py` job j2 (arm lxr-fl), job body `job1663.sh`.
+  Twin on the box: `out/t1663/lxr-fl/{x00..x03,v00..v03}.pt`. Reference on the box: `in/t1663/ref/forward00.pt`
+  (the authors' code on CPU, fp32, seed 44; from task 1542). Request: ex4 first.jpg, last.jpg, prompt.txt,
+  ref-embeds.pt; 243 frames, 1344x768, seed 44.
+- Rows of record, forward 1 velocity (task 1659 `rowbf16.py`): device/fp32 0.7363 (frames 12-42), 0.9042 (0-11),
+  0.9386 (43-71); authors' code in bf16 on CPU/fp32 0.9605, 0.9829, 0.9953.
+- Was an all-off arm ever compared for forward 1? Not for this arm. Task 1196 did it once for LightX2V forward 1
+  at 448x256 on the older tree 3159993419c8 with patched objects (`tt-project/t1196/run1196.sh:39-42`): per-block
+  error 5.06x the authors' bf16 error as served, 2.82x with fp32 accumulation in attention, 2.20x with to_out
+  HiFi4 too. Task 1306 saved blocks for the plain-reference arm (158 frames, as served only): error grew smoothly,
+  B00 0.032 to B49 0.602. Arm lxr-fl at 243 frames, 1344x768, current tree: never.
+- Speed settings on in arm lxr-fl as the twin ran it (job1663.sh:97-99; tree c1c2bd5c8ad3, models/tt_dit):
+  - matmul pins and fidelity: MINIMAX_H3_AGMM_MODE accurate (default); to_qkv HiFi2; FF up HiFi2 with approx
+    mode; attention product (ring joint SDPA) HiFi2 without fp32 accumulation; to_out HiFi2, approx mode, fp32
+    accumulation; ff2 and the modulation gathers HiFi2, approx mode.
+  - attention: H3_SOL_ATTN=0 (sparse attention off), ring SDPA in chunks; step cache default (no part in
+    forward 1); MINIMAX_H3_LOWRES_STEPS=0; MINIMAX_H3_PROMPT_REUSE=0.
+  - dtypes: block weights bf16, stream bf16; time embedder fp32; AdaLN tables bf16; adapter folded in fp32, then
+    rounded to bf16 (stochastic, seed 0).
+  - traced or eager: eager (cold clip; LTX_TRACED=1 is set but the H3 pipeline does not read it).
+  - row padding: MINIMAX_H3_DYNAMIC_LENGTH=0: padded, bucketed lengths; weights not sharded (dit_fsdp False).
+  - norm weight folded into the modulation table (MINIMAX_H3_FOLD_NORM_WEIGHT=1); AdaLN modulation precomputed
+    (MINIMAX_H3_ADALN_PRECOMPUTE=1).
+
+## Box
+- yyz2-c21u08 (first by the spec) has no `transformer_ref` (62 G), no ref2v adapter and no ref cache leaf (63 G),
+  176 G free of 880 G, and task 1659's render running. Staging took task 1663 31 min and the leaf build is a device
+  job of its own. That is past the spec's 30 minutes, so job A goes to yyz2-d30u08, where the twin, the leaf and the
+  reference are staged. One short picture job under its lock; no seconds row. Nothing staged on c21u08.
+
+## Arms of job A
+- Arm S: exactly job1663.sh's switches (the twin's). Its v00 must equal the twin's bytes before rows count.
+- Arm O = arm S plus: MINIMAX_H3_QKV_MM_FIDELITY=hifi4, MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4,
+  MINIMAX_H3_SDPA_MM_FIDELITY=hifi4, MINIMAX_H3_FOLD_NORM_WEIGHT=0, MINIMAX_H3_ADALN_PRECOMPUTE=0,
+  MINIMAX_H3_AGMM_MODE=accurate, MINIMAX_H3_STEP_CACHE=0 (H3_SOL_ATTN=0, LOWRES_STEPS=0, PROMPT_REUSE=0 are
+  already off in arm S).
+- No switch, named and left (a code change would be needed): attention product without fp32 accumulation
+  (attention :347-352); to_out HiFi2/approx (:277-283); ff2 and gathers HiFi2/approx (block :188-194); FF up
+  approx mode; ring SDPA chunk sizes; bf16 weights and stream; AdaLN tables bf16; adapter rounding to bf16.
+  Left as the twin's because changing them rebuilds the 63 G leaf or takes another code path: MINIMAX_H3_DIT_FSDP,
+  MINIMAX_H3_DYNAMIC_LENGTH.
+
+## Dumps (what is kept)
+- Per arm, on the box under out/t1678/<arm>/: v00.pt, x00.pt; blocks/E.npy (rows entering block 0) and
+  B00..B49.npy: channel sample of the joint stream after each block (first channel shard, every 4th channel:
+  336 of 5376, all rows, bf16 bits as int16); for blocks 0, 12, 24, 36, 49 the whole tensor too. Whole tensors of
+  all 50 blocks for 2 arms do not fit one 600 s job with two loads.
