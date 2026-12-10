@@ -52,6 +52,8 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 // - 2 deferred read check: the same for reads; send checks it only before polling the newest read.
 // - 4 lean header: the request's NoC addresses converted once per request; per packet only the command type, the
 //   NoC address and the size (the fields to_noc_unicast_write / to_noc_fused_unicast_write_atomic_inc write).
+// - 8 non-blocking send (implies 1): a router write is issued only when the write command buffer is free; while the
+//   previous 8 KB streams out the loop goes on with retires, headers and reads instead of waiting for the buffer.
 #ifndef TEST_SERVICE_OPT
 #define TEST_SERVICE_OPT 0
 #endif
@@ -77,7 +79,8 @@ constexpr uint32_t MODE = TEST_SERVICE_MODE;
 static_assert(MODE == MODE_DATA || MODE == MODE_L1 || MODE == MODE_REPLAY);
 constexpr uint32_t DELAY_CYCLES = TEST_SERVICE_DELAY;
 constexpr bool PROFILE = TEST_SERVICE_PROFILE != 0;
-constexpr bool DEFER_WRITE_CHECK = (TEST_SERVICE_OPT & 1) != 0;
+constexpr bool NONBLOCKING_SEND = (TEST_SERVICE_OPT & 8) != 0;
+constexpr bool DEFER_WRITE_CHECK = (TEST_SERVICE_OPT & 1) != 0 || NONBLOCKING_SEND;
 constexpr bool DEFER_READ_CHECK = (TEST_SERVICE_OPT & 2) != 0;
 constexpr bool LEAN_HEADER = (TEST_SERVICE_OPT & 4) != 0;
 
@@ -412,6 +415,12 @@ void send_packets_whose_reads_landed() {
         const Packet& p = window[index];
         ChannelState& s = state(p.channel);
         use_stateful_cmd_bufs(p.channel);
+        if constexpr (NONBLOCKING_SEND) {
+            // The previous write still streams out of L1: come back next pass rather than wait for the buffer.
+            if (!noc_took_request(s.conn.get_stateful_send_data_noc_cmd_buf())) {
+                return;
+            }
+        }
         s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
             staging_of(index), p.header_and_payload_bytes, trid_of(index), noc_index);
         if constexpr (DEFER_WRITE_CHECK) {
