@@ -583,3 +583,50 @@ reboot -> launch both again (a new detach name each time).
   of 3 running since 19:57 EST. Estimate unchanged: clip about 13:00 EST 12-10, conservative 18:00 EST 12-10.
 - 0 of at most 2 clips so far. Budget: about $77.5 of $85 spent after this run; the W clip's read fits in what is
   left only because of rows1495.py, arm N's read does not.
+
+## Run 6555 (06:00-06:30 EST 12-10): arm W stops at its piece boundary for Quad's power cycle of yyz2-d26u08
+
+- Why: Quad power-cycles yyz2-d26u08 (chip 0000:08:00.0 of tray 1 fell off PCIe; Quad's note a4f21dec9e011457, the
+  coordinator's update of 05:58 EST 12-10). Our reply: note 6b13bd1e9023af28 (yes; stop at the piece boundary, about
+  07:45 EST 12-10; a second line follows when nothing of ours runs there).
+- What was stopped, and when: arm W's job `bean1495wr3` on yyz2-d26u08, by its own stop file
+  `/home/smarton/fasth3-d26u08/cpu1495/STOP`, written 06:03 EST 12-10 (box epoch 1796900617). Nothing was killed. The
+  job reads the file after the forward under way (pass 2 forward 2 of 3, begun 01:51 EST; forward 1 took 21,226 s) and
+  exits 75 with the forward saved: about 07:45 EST. On blx04: `W/LEAVE-REQUEST`, `W/STOP.sent` and a
+  `leave.bean1495wr3=` line in `W/go.state`, so the chain's guard sends no stop of its own.
+- Hold: `/home/smarton/fasth3/data/t1495/hold-yyz2-d26u08` (06:03 EST) keeps both chains off the box until the cycle
+  is over. Lifted by `cycle1495.sh resume` (moved to `W/hold-yyz2-d26u08.lifted`), never by hand before the box is back.
+- Saved state: `/home/smarton/fasth3/data/t1495/W/state` got the 9 forwards saved so far at 06:10 EST (pass 1 all 8,
+  pass 2 forward 1; it was empty before: the state lived only on the box). At the job's end the chain's watch adds
+  pass 2 forward 2, `fwd.sha256` and `spent`, checks the sha256 and writes `fetched.bean1495wr3=` and
+  `left=... yyz2-d26u08 bean1495wr3 rc 75` to `W/go.state`.
+- From which piece it goes on: pass 2 forward 3 of 3 (then decode and export), as job `bean1495wr4`, started by the
+  waiting chain (`loop1495.sh W`, pid in `W/chain.pid`; it looks every 4 minutes for 48 h) once the hold is lifted.
+  Same settings: 24 threads on cores 40-63, nice 19.
+- The waits, all model-free, in `tt-project/t1495/bean/cycle1495.sh` (each step adds a line to `W/cycle.md`):
+  1. `stopped` (probe): the `left=` line of bean1495wr3 is in `W/go.state` (or W/FAILED, W/EXIT, a dead chain, or
+     09:15 EST 12-10 passed).
+     `free` (step): `left=` ends in rc 75, `fetched.` says p1 8, p2 2 and sha256 equal, the copy in `W/state` checks
+     again, no process of task 1495 on the box (3 looks 30 s apart) -> the second reply to Quad's note, once
+     (`W/quad-free.sent`, `W/quad-free.txt`). Exit 3: state or job end not as expected; 4: processes left or no ssh;
+     5: the reply failed. Each wakes a model run and nothing was sent.
+  2. `back` (probe, one ssh): boot time after 1796900617 and up for 10 minutes (or 12:00 EST 12-10 passed).
+     `resume` (step): box cycled, folder whole (setup.ok, MANIFEST, models, venv, 2 pass-2 forwards), the box's
+     `out-W/fwd.sha256` equal to blx04's and checked on the box, chain alive -> hold lifted. Exit 3: not cycled, or
+     folder or state not whole (the hold stays; read Quad's replies); 4: chain dead (launch line below, then lift).
+  3. `restarted` (probe): the last `started=` of `W/go.state` is no longer bean1495wr3 (or 60 minutes passed).
+     `running` (step): records the new job. Exit 3: not started; read `W/wait.txt` (the chain's own gates: Quad's
+     row, occupancy, load, memory, disk).
+  4. `bash tt-project/t1495/bean/wake1495.sh`: the usual wake at `W/CLIP` (or a failure marker).
+  `bash tt-project/t1495/bean/cycle1495.sh look [sha]` prints the box's boot time, the folder state and our processes.
+- If the box does not come back with our folder whole: the state on blx04 (`W/state`, 10 forwards with sha256) is
+  enough to go on elsewhere; `RESUME=1 go1495.sh W` stages a box again and pushes it. The chain does that by itself on
+  any other box that passes its gates; none did at 06:00 EST.
+- Launch line (arm W), only if `W/chain.pid` is dead: `ttp detach go1495wo2 --idle-ok "waits on a Beanfield box and
+  on its render" -- env FIND_S=172800 bash /home/smarton/fasth3/tt-metal/tt-project/t1495/bean/loop1495.sh W`.
+- Untouched: arm N's chain (go1495nh, still no host), Quad's files and processes, the box's chips. No sudo, reset or
+  power cycle of ours. Machine change #8478 ends 01:03 EST 12-13: no renewal needed yet.
+- Estimate: stop about 07:45 EST, second reply to Quad about 07:50-07:55 EST; restart within about 15 minutes of the
+  box being back; then 5.9 h for the last forward and 1-2 h decode and export. Clip W about 17:00 EST 12-10 if the box
+  is back by 09:00 EST (each later hour moves it one hour). The interim look of pass 1 stays an interim look.
+- At `W/CLIP`: as in "Run 6456" above (rows1495.py line, the two look sheets, outcome by Addendum 18).
