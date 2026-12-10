@@ -129,6 +129,7 @@
 #include "hal/unpack.h"
 #include "llk_assert.h"
 #include "llk_lib/formats.h"
+#include "llk_lib/outline.h"
 #include "llk_lib/platform/format.h"
 #include "llk_lib/platform/gpr_map.h"
 #include "llk_lib/platform/l1.h"
@@ -1113,6 +1114,32 @@ static_assert(!key_changes(changed([](unpack_params& p) { p.walk.tiles_of = Work
 template <unpack_configuration C>
 inline char unpack_configured_tag = 0;
 
+/// P as unpack_configure reads it (llk_lib/outline.h): the address steps per run and per step 0, and a walk that keeps
+/// only what configure reads, the held operand and whether it steps by address counter (one tile per run, or one past
+/// the counters' range). Every P of one configuration maps to the same parameters, so its call sites share one
+/// out-of-line configure; unpack_configure_once checks that the configuration is P's.
+constexpr unpack_params unpack_configure_params(const unpack_params& params)
+{
+    unpack_params p    = params;
+    p.src_a.per_run    = 0;
+    p.src_a.per_step   = 0;
+    p.src_b.per_run    = 0;
+    p.src_b.per_step   = 0;
+    p.walk             = UnpackWalk {};
+    p.walk.steps       = 1;
+    p.walk.runs        = 1;
+    p.walk.tiles_per_run = unpack_counter_step_walk(params) ? 1 : unpack_counter_step_max_tiles + 1;
+    p.walk.held        = params.walk.held;
+    return p;
+}
+
+/// unpack_configure<P> out of line: the body a cache miss runs (llk_lib/outline.h).
+template <unpack_params P>
+LLK2_OUTLINE void unpack_configure_outlined()
+{
+    unpack_configure<P>();
+}
+
 /// For unpack-thread code that writes a register unpack_configure writes: the next unpack configures again.
 inline __attribute__((always_inline)) void unpack_forget_configuration()
 {
@@ -1126,18 +1153,22 @@ inline __attribute__((always_inline)) void unpack_configure_once()
 {
     if constexpr (unpack_config_reusable(P))
     {
+        constexpr unpack_params configured = unpack_configure_params(P);
+        static_assert(
+            unpack_same_configuration(unpack_configuration_of(configured), unpack_configuration_of(P)),
+            "unpack_configure_params keeps every field configure reads");
         const void* const tag = &unpack_configured_tag<unpack_configuration_of(P)>;
         if (unpack_programmed_for == tag)
         {
             unpack_configure_counters<P>();
             return;
         }
-        unpack_configure<P>();
+        unpack_configure_outlined<configured>();
         unpack_programmed_for = tag;
     }
     else
     {
-        unpack_configure<P>();
+        unpack_configure_outlined<P>();
         unpack_forget_configuration(); // execute changes what configure wrote
     }
 }

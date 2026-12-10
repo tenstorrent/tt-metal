@@ -132,6 +132,7 @@
 #include "hal/tensix_counters.h"
 #include "llk_assert.h"
 #include "llk_lib/formats.h"
+#include "llk_lib/outline.h"
 #include "llk_lib/platform/format.h"
 #include "llk_lib/platform/gpr_map.h"
 #include "llk_lib/platform/l1.h"
@@ -557,6 +558,75 @@ inline __attribute__((always_inline)) void pack_configure()
     pack_configure_counters();                // 9. the address counters
 }
 
+// ---- configure out of line (llk_lib/outline.h) ------------------------------------------------------------------------
+//
+// pack_configure<P> reads P's tile count in one place only: the MOP's outer loop (step 8, pack_run_tiles). The
+// out-of-line configure takes that count as an argument and is templated on P with tiles 1, so the packs of one
+// configuration at different tile counts share one body. It issues what pack_configure<P> issues, in the same order:
+// the MOP words are the same pack_run_mop(P, run tiles), built from the argument.
+
+/// P as the out-of-line configure reads it: every field but the tile count (1).
+constexpr pack_params pack_configure_params(const pack_params& params)
+{
+    pack_params p = params;
+    p.tiles       = 1;
+    return p;
+}
+
+/// Step 8 with the run's tile count as an argument: pack_program_mop<P> for a P of Q's configuration and
+/// pack_run_tiles(P) == run_tiles.
+template <pack_params Q>
+inline __attribute__((always_inline)) void pack_program_mop_for(const std::uint32_t run_tiles)
+{
+    if constexpr (!pack_runtime_mop(Q))
+    {
+        if (run_tiles != 0)
+        {
+            hal::mop::program(pack_run_mop(Q, run_tiles));
+        }
+    }
+}
+
+/// pack_configure<P> out of line, for Q = pack_configure_params(P) and run_tiles = pack_run_tiles(P).
+template <pack_params Q>
+LLK2_OUTLINE void pack_configure_outlined(const std::uint32_t run_tiles)
+{
+    static_assert(
+        (Q.num_faces == faces_per_full_tile && Q.face_r_dim == max_face_rows) ||
+            (Q.num_faces == faces_per_face_row && Q.face_r_dim == 1 && !Q.sum_tiles && Q.l1_acc == Toggle::Off),
+        "32x32 tiles, or 1x32 L1 tiles without L1 accumulation, for now: the MOP and strides assume them");
+    static_assert(!Q.untilize, "untilize is not ported yet");
+    hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>(); // pack_configure's one wait
+    pack_configure_dest_stride<Q>();          // 1.
+    pack_configure_dest_format_and_relu<Q>(); // 2.
+    pack_configure_dest_read<Q>();            // 3.
+    pack_configure_packer_words<Q>();         // 4.
+    pack_configure_l1_acc<Q>();               // 5.
+    pack_configure_edge_mask();               // 6.
+    pack_configure_addr_mods<Q>();            // 7.
+    pack_program_mop_for<Q>(run_tiles);       // 8.
+    pack_configure_counters();                // 9.
+}
+
+/// The cache's other-tile-count path out of line: configure's wait, its MOP (step 8) and its counter reset.
+template <pack_params Q>
+LLK2_OUTLINE void pack_configure_tile_count_outlined(const std::uint32_t run_tiles)
+{
+    hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>();
+    pack_program_mop_for<Q>(run_tiles);
+    pack_configure_counters();
+}
+
+/// pack_configure<P>, out of line (shared by every tile count of P's configuration).
+template <pack_params P>
+inline __attribute__((always_inline)) void pack_configure_shared()
+{
+    static_assert(pack_run_tiles(P) <= platform::mop_max_loop_count, "a run's tiles must fit the MOP's outer loop count");
+    static_assert(pack_runtime_mop(pack_configure_params(P)) == pack_runtime_mop(P) && pack_tiny(pack_configure_params(P)) == pack_tiny(P),
+                  "pack_configure_params keeps what step 8 reads but the tile count");
+    pack_configure_outlined<pack_configure_params(P)>(pack_run_tiles(P));
+}
+
 /// Whether execute changes Pack_L1_Acc after configure set it: a sum_tiles pack whose first tile does not (or may
 /// not) accumulate turns it on for the rest.
 constexpr bool pack_sum_switches_l1_acc(const pack_params& params)
@@ -681,6 +751,23 @@ inline __attribute__((always_inline)) void pack_forget_configuration()
     pack_programmed_for = pack_unknown_configuration;
 }
 
+/// pack_configure_once's miss for a reusable P (Q = pack_configure_params(P), key = pack_config_key(P), run_tiles =
+/// pack_run_tiles(P)), out of line: when the packer holds Q's configuration at another tile count, configure's wait, its
+/// MOP (step 8) and its counter reset; otherwise all of configure. Then the record is key.
+template <pack_params Q>
+LLK2_OUTLINE void pack_configure_miss(const std::uint64_t key, const std::uint32_t run_tiles)
+{
+    if (pack_programmed_for != pack_unknown_configuration && pack_config_key_but_tiles(Q) == pack_key_but_tiles(pack_programmed_for))
+    {
+        pack_configure_tile_count_outlined<Q>(run_tiles);
+    }
+    else
+    {
+        pack_configure_outlined<Q>(run_tiles);
+    }
+    pack_programmed_for = key;
+}
+
 /// pack_configure<P>, or, when the packer is already programmed for P, only configure's wait for the packer and its
 /// address counter reset (the comment above).
 template <pack_params P>
@@ -697,21 +784,15 @@ inline __attribute__((always_inline)) void pack_configure_once()
             pack_configure_counters();
             return;
         }
-        if (pack_programmed_for != pack_unknown_configuration && pack_config_key_but_tiles(P) == pack_key_but_tiles(pack_programmed_for))
-        {
-            // Another tile count only: configure's wait, its MOP (step 8) and its counter reset.
-            hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>();
-            pack_program_mop<P>();
-            pack_configure_counters();
-            pack_programmed_for = key;
-            return;
-        }
-        pack_configure<P>();
-        pack_programmed_for = key;
+        static_assert(pack_run_tiles(P) <= platform::mop_max_loop_count, "a run's tiles must fit the MOP's outer loop count");
+        static_assert(pack_runtime_mop(pack_configure_params(P)) == pack_runtime_mop(P) && pack_tiny(pack_configure_params(P)) == pack_tiny(P),
+                      "pack_configure_params keeps what step 8 reads but the tile count");
+        static_assert(pack_config_key_but_tiles(pack_configure_params(P)) == pack_config_key_but_tiles(P), "pack_configure_params changes only the tile count");
+        pack_configure_miss<pack_configure_params(P)>(key, pack_run_tiles(P)); // another tile count only, or everything
     }
     else
     {
-        pack_configure<P>();
+        pack_configure_shared<P>();
         pack_programmed_for = pack_unknown_configuration; // execute changes what configure wrote
     }
 }

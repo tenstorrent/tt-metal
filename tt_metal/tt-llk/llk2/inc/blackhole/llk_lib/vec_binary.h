@@ -38,6 +38,7 @@
 #include "hal/sync.h"
 #include "hal/tensix_counters.h"
 #include "llk_lib/math_common.h" // set_hold_addr_mod, reset_math_counters, set_math_dest_row
+#include "llk_lib/outline.h"
 #include "llk_lib/platform/issue.h"
 #include "llk_lib/platform/sfpu.h"
 #include "llk_lib/thread.h"
@@ -198,6 +199,15 @@ inline __attribute__((always_inline)) void vec_binary_execute(std::uint32_t a, s
 
 // ---- per-thread entry -----------------------------------------------------------------------------------------------
 
+/// configure, then the function on every tile: one out-of-line body per P, shared by every call site with the same
+/// parameters (llk_lib/outline.h); the Dest addresses are its arguments.
+template <vec_binary_params P, class Tiles>
+LLK2_OUTLINE void vec_binary_run(std::uint32_t a, std::uint32_t b, std::uint32_t out, const Tiles tiles)
+{
+    vec_binary_configure<P>();
+    vec_binary_execute<P>(a, b, out, tiles);
+}
+
 /// The driving thread's part of a two-operand vec_ call: configure, then the function on every tile.
 template <Thread On, Plan Pl, VecBinaryFunction Function>
 inline __attribute__((always_inline)) void vec_binary(const WorkCounts<Pl.work>& counts, std::uint32_t a, std::uint32_t b, std::uint32_t out)
@@ -206,8 +216,7 @@ inline __attribute__((always_inline)) void vec_binary(const WorkCounts<Pl.work>&
     constexpr vec_binary_params params = vec_binary_params_from(Pl, Function);
     if constexpr (runs_on<On>)
     {
-        vec_binary_configure<params>();
-        vec_binary_execute<params>(a, b, out, plan_count<WorkCount::Tiles, Pl.work.tile_rows * Pl.work.tile_cols>(counts));
+        vec_binary_run<params>(a, b, out, plan_count<WorkCount::Tiles, Pl.work.tile_rows * Pl.work.tile_cols>(counts));
     }
 }
 

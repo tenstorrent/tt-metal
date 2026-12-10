@@ -76,6 +76,7 @@
 #include "hal/replay.h"
 #include "hal/tensix_counters.h"
 #include "llk_lib/math_common.h"
+#include "llk_lib/outline.h"
 #include "llk_lib/platform/move_dest_to_srca.h"
 #include "llk_lib/thread.h"
 #include "resolver/plan.h"
@@ -415,6 +416,23 @@ static_assert(!key_changes(changed([](eltwise_binary_params& p) { p.tile_cols = 
 template <eltwise_binary_configuration C>
 inline char eltwise_binary_configured_tag = 0;
 
+/// P as eltwise_binary_configure reads it (llk_lib/outline.h): execute's tile counts 1. The ops of one configuration at
+/// different tile counts share one out-of-line configure; the cache key is P's configuration, unchanged.
+constexpr eltwise_binary_params eltwise_binary_configure_params(const eltwise_binary_params& params)
+{
+    eltwise_binary_params p = params;
+    p.tile_rows             = 1;
+    p.tile_cols             = 1;
+    return p;
+}
+
+/// eltwise_binary_configure<P> out of line, for P = eltwise_binary_configure_params of the call's parameters.
+template <eltwise_binary_params P>
+LLK2_OUTLINE void eltwise_binary_configure_outlined()
+{
+    eltwise_binary_configure<P>();
+}
+
 /// eltwise_binary_configure<P>, or, when the math thread is already programmed for P's configuration, only the row
 /// counter reset configure ends with (see above).
 template <eltwise_binary_params P>
@@ -427,7 +445,10 @@ inline __attribute__((always_inline)) void eltwise_binary_configure_once()
         reset_math_counters();
         return;
     }
-    eltwise_binary_configure<P>(); // forgets the record first (configure_math_formats, set_addr_mod, the replay record)
+    constexpr eltwise_binary_params configured = eltwise_binary_configure_params(P);
+    static_assert(
+        eltwise_binary_same_configuration(eltwise_binary_configuration_of(configured), key), "eltwise_binary_configure_params keeps P's configuration");
+    eltwise_binary_configure_outlined<configured>(); // forgets the record first (configure_math_formats, set_addr_mod, the replay record)
     math_programmed_for = tag;
 }
 

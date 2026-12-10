@@ -64,6 +64,7 @@
 #include "hal/replay.h"
 #include "hal/tensix_counters.h"
 #include "llk_lib/math_common.h"
+#include "llk_lib/outline.h"
 #include "llk_lib/thread.h"
 #include "resolver/plan.h"
 #include "resolver/work_counts.h"
@@ -391,6 +392,37 @@ inline char matmul_configured_tag = 0;
 
 /// matmul_configure<P>, or, when the math thread is already programmed for P's configuration, only the row counter
 /// reset configure ends with (see above).
+/// P as matmul_configure reads it (llk_lib/outline.h): execute's counts (tile rows, K tiles) 1, and the tile columns 1
+/// when in0 is held, where configure reads them only through matmul_walk_rows (the Dest step to the next output tile,
+/// one tile when in0 is held). The matmuls of one configuration at different block widths share one body; the cache
+/// key (matmul_configuration_of) is P's, unchanged.
+constexpr matmul_params matmul_configure_params(const matmul_params& params)
+{
+    matmul_params p = params;
+    p.tile_rows     = 1;
+    p.k_tiles       = 1;
+    p.tile_cols     = params.reuse_in0 ? 1 : params.tile_cols;
+    return p;
+}
+
+/// configured (= matmul_configure_params(params)) has params' configuration but for the tile columns of a held in0, and the
+/// same Dest step to the next output tile, the one place configure reads the tile columns.
+constexpr bool matmul_configure_keeps(const matmul_params& params, const matmul_params& configured)
+{
+    matmul_configuration key       = matmul_configuration_of(params);
+    const matmul_configuration got = matmul_configuration_of(configured);
+    key.tile_cols                  = got.tile_cols;
+    return matmul_same_configuration(key, got) && matmul_walk_rows(configured) == matmul_walk_rows(params) &&
+           (params.reuse_in0 || configured.tile_cols == params.tile_cols);
+}
+
+/// matmul_configure<P> out of line, for P = matmul_configure_params of the call's parameters.
+template <matmul_params P>
+LLK2_OUTLINE void matmul_configure_outlined()
+{
+    matmul_configure<P>();
+}
+
 template <matmul_params P>
 inline __attribute__((always_inline)) void matmul_configure_once()
 {
@@ -401,7 +433,10 @@ inline __attribute__((always_inline)) void matmul_configure_once()
         reset_math_counters();
         return;
     }
-    matmul_configure<P>(); // forgets the record first (configure_math_formats, set_addr_mod)
+    constexpr matmul_params configured = matmul_configure_params(P);
+    static_assert(matmul_configure_keeps(P, configured), "matmul_configure_params keeps every value configure reads");
+    static_assert(!matmul_tiny_in0(P) || (P.reuse_in0 && P.tile_rows == 1 && !P.transpose), "a tiny in0 is one held tile row, without transpose");
+    matmul_configure_outlined<configured>(); // forgets the record first (configure_math_formats, set_addr_mod)
     math_programmed_for = tag;
 }
 
