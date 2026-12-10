@@ -381,6 +381,9 @@ struct RouterFields {
     bool channel_trimming_capture_enabled = false;
     // Fed only with the channel trimming capture on.
     std::optional<L1At<ChannelTrimmingOverrides>> channel_trimming_capture;
+    bool channel_progress_log_enabled = false;
+    // Fed only with the channel progress log on.
+    std::optional<L1At<RouterChannelProgressLog>> channel_progress_log;
 
     // What differs between a router's ERISCs by design: each one's role, its handshake, and its context switching.
     bool local_handshake_master = false;

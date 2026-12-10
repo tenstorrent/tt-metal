@@ -506,6 +506,18 @@ struct SourceTable<RouterFields> {
                 .category = DIAGNOSTICS,
                 .active_when = "channel_trimming_capture_enabled",
             },
+            {
+                .member = "channel_progress_log_enabled",
+                .source = "ENABLE_CHANNEL_PROGRESS_LOG",
+                .category = DIAGNOSTICS,
+            },
+            {
+                .member = "channel_progress_log",
+                .source =
+                    CompileTimeArg{"CHANNEL_PROGRESS_LOG_L1_ADDRESS", ArgIndex::NONE, "ENABLE_CHANNEL_PROGRESS_LOG"},
+                .category = DIAGNOSTICS,
+                .active_when = "channel_progress_log_enabled",
+            },
 
             // What differs between a router's ERISCs by design: each one's role, its handshake, and its context
             // switching.

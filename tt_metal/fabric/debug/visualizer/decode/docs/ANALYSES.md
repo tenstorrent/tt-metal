@@ -26,11 +26,12 @@ flowchart TD
     router --> regions["DecodedRegion maps<br/>(router regions & arch areas)"]
     router --> ranal["RouterAnalysis<br/>(coverage, activity, 2D directions, routing copy index)"]
     router --> eriscs["Per-ERISC conclusions<br/>(handshakes, code profiling timers, written telemetry)"]
-    router --> sender["SenderChannelAnalysis[vc][ch]<br/>(uncredited_at_peer)"]
+    router --> sender["SenderChannelAnalysis[vc][ch]<br/>(uncredited_at_peer, slot states)"]
+    router --> receiver["ReceiverChannelAnalysis[vc][ch]<br/>(slot states)"]
     router --> slots["HeaderSlotsAnalysis (by ring buffer path)<br/>(written flag & traced packet paths)"]
 ```
 
-- **Per-router runtime state (`DecodedRouterData`)** keeps every decoded region/arch area alongside single-router conclusions (`RouterAnalysis`, ERISC handshakes/timers/telemetry, and ring-buffer `HeaderSlotsAnalysis`) plus rank-populated slots (`routing_table` copy index and per-sender-channel `uncredited_at_peer`).
+- **Per-router runtime state (`DecodedRouterData`)** keeps every decoded region/arch area alongside single-router conclusions (`RouterAnalysis`, ERISC handshakes/timers/telemetry, channel slot states, and ring-buffer `HeaderSlotsAnalysis`) plus rank-populated slots (`routing_table` copy index and per-sender-channel `uncredited_at_peer`).
 - **Per-chip shared state (`ChipAnalysis`)** deduplicates the chip-wide `routing_l1_info_t` across all routers on a chip so identical tables are decoded and stored once per chip rather than repeated per router.
 - **Rank-wide findings (`Finding[]`)** collect every capture and decode diagnostic in deterministic order: pairing findings, then each router's findings, then rank-analysis findings.
 
@@ -44,6 +45,7 @@ flowchart TD
 - **Code Profiling Timers:** Maps each ERISC's `code_profiling_timers` bitmask onto the elements of its `code_profiling` region (derived purely from the manifest, even if the router wasn't read).
 - **Written Telemetry Statistics:** Determines from each ERISC's `telemetry_enabled` and `telemetry_stats_mask` which bandwidth and per-ERISC statistics the kernel actually updates (also used by activity classification).
 - **Header Slots & Path Tracing:** Marks which ring-buffer slots were ever written (non-zero header bytes) and traces each written packet's route through `MeshGeometry`. Dedicated subsystem doc: [PACKET_PATH.md](PACKET_PATH.md).
+- **Channel Slot States (`analyze_slot_states`):** When the router was built with `TT_METAL_FABRIC_ENABLE_CHANNEL_PROGRESS_LOG=1` and its ERISC has reached `STARTED`, pairs each channel's compact-indexed `channel_progress_log` record with its count register (`free_slots` on senders, `pkts_sent` on receivers) to classify every ring-buffer slot as pending (`written_not_sent` / `arrived_not_sent_on`), held (`sent_awaiting_credit` / `sent_on_awaiting_credit`), or `free` (or records a `SlotsUnknownReason`). If read skew or inconsistent counts push pending + held past ring depth, overlapping slots carry both states and emit `slot_counts_over_depth`; an out-of-range cursor emits `progress_log_next_slot_outside_ring`.
 
 #### Activity
 
