@@ -1579,3 +1579,41 @@ the sharded x' output, and only the second norm phase runs. 6.1 µs, x' exact, h
 
 Next: fit `fused_pmlp` / `fused_sp_down` at 256 rows (x as bf8, or streamed in row blocks), and cache the subgoal
 encode (subgoals change every ~4 s; their prefix K/V cannot be cached, since subgoal rows attend the cameras).
+
+### 2026-12-10: MEM history frames on one chip (6 frames, one camera: 78.5 ms traced)
+
+π0.7's vision takes up to 6 frames per camera, 1 s apart (MEM: every 4th SigLIP layer also attends over time for the
+same patch; past frames dropped after layer 24; `FULL_VARIANT_PLAN.md` step 1). Now on the device: `tt/mem_vision.py`
+on the π0.5 tower's block-sharded path (frames in chunks of 2), checked by `full_variant/test_tt_mem_vision.py`.
+
+**Temporal attention without a custom SDPA.** Query (p, t) softmaxes over its own frame's 1024 keys plus the same
+patch in earlier valid frames (≤ 5 more keys, a different set per patch). Two steps:
+- the head dim is padded 72 -> 96 anyway. In temporal layers the q bias is 1 in dim 95 (its weight column is zero), and
+  32 keys are appended per frame: a marker (k = -85 e95, v = e82) and 31 pads (k = -30000 e95). The stock SDPA then
+  returns, in dim 82, m = e^mu / (Z + e^mu) with mu = -85 · scale ≈ -10: the softmax normaliser, for free;
+- `tt/mem_merge.py` (one generic_op, a core per (head, tile row)) computes w_j = valid_j · exp(scale · q·k_j - mu + ln m)
+  for j < t and writes (o + Σ w_j v_j) / (1 - m + Σ w_j) over the SDPA output: the joint softmax exactly. mu ≈ -10
+  keeps 1 - m precise (m ≪ 1 unless every spatial score < -5) and m in range (no underflow unless a score > ~77).
+
+**First version: the same idea with ttnn ops** (the temporal scores written into q's padding as bf16 hi + lo, the
+temporal values added back from the probabilities): correct, but 123.6 ms, i.e. 52 ms on top of the 71.3 ms the six
+frames cost without the temporal step: ~20 small ops per chunk-layer on DRAM tensors. The kernel brings it to 78.5 ms
+(+7 ms: the K/V concat, SDPA on DRAM inputs, e(t) add and the merge).
+
+**Bug on the way:** the merge first came out right for frame 0 and wrong (half the rows exactly zero) for every later
+frame. The row-sum reduce of the q·k products misbehaves on an fp32 source CB with a bf16 scaler: random rows came out
+huge, exp overflowed and the normaliser went to inf. A bf16 product CB fixes it (score error ~0.004, below SDPA's own).
+
+| One camera, 6 frames, 1 chip | traced | PCC after layer 4 / 8 (per frame) | end-to-end PCC vs MEM reference |
+|---|---|---|---|
+| temporal step off (6 frames as independent images) | 71.3 ms | — | — |
+| temporal step with ttnn ops | 123.6 ms | 0.99945-0.99976 / 0.99923-0.99985 | 0.9467 |
+| **temporal step with mem_merge** | **78.5 ms** | **0.99945-0.99976 / 0.99922-0.99985** | **0.9449** (K = 1 tower: ~0.94) |
+| merge kernel alone vs exact joint softmax | — | 0.999997 | — |
+
+Dropping the oldest frame (`set_frame_valid`, in place so a trace sees it): 0.9427. The end-to-end level is the stock
+tower's (Gemma3 SigLIP outliers, vision entry above); the temporal layers themselves stay at ≥ 0.9992.
+
+Next: split each camera's 6 frames over 2 chips (frames -5..-3 / -2..0; the second chip needs the first chip's K/V at
+the 6 temporal layers), which with 4 cameras uses all 8 row-0 chips; the subgoal encode then moves off the per-inference
+path (cached, refreshed every ~4 s).

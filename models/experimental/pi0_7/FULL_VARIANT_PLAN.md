@@ -1,7 +1,9 @@
 # π0.7 full variant: MEM history, subgoal images, RTC, CFG
 
-Status 2026-12-09: torch reference and CPU tests are done (`full_variant/torch_pi07_full.py`,
-`full_variant/test_torch_pi07_full.py`, 11 tests passing). Nothing is on TT yet. This document gives the token and
+Status 2026-12-10: torch reference and CPU tests are done (`full_variant/torch_pi07_full.py`,
+`full_variant/test_torch_pi07_full.py`, 11 tests passing). On TT: subgoal images on the 16-chip pipeline (59.7 ms), and
+the MEM encoder on one chip (`tt/mem_vision.py`, `full_variant/test_tt_mem_vision.py`: 78.5 ms per camera × 6 frames;
+post_mortem.md, 2026-12-10). This document gives the token and
 FLOP budget, and a mapping proposal for the Galaxy.
 
 The tt-opt hook blocks new files under `reference/` and `tests/`, so both files live in `full_variant/`. Run the
