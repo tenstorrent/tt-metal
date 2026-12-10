@@ -275,6 +275,8 @@ class MiniMaxH3Attention(Module):
         self.sdpa_matmul_fidelity = math_fidelity_from_env("MINIMAX_H3_SDPA_MM_FIDELITY", sdpa_matmul_fidelity)
         # A forward can run at another fidelity (`set_sdpa_matmul_fidelity`); None is the value above.
         self._sdpa_step_fidelity: ttnn.MathFidelity | None = None
+        # softmax @ V alone at another fidelity, QK^T as above; unset: the config is built without the argument.
+        self.sdpa_pv_fidelity = math_fidelity_from_env("MINIMAX_H3_SDPA_PV_FIDELITY")
 
         self.mm_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
@@ -563,6 +565,7 @@ class MiniMaxH3Attention(Module):
                 exp_approx_mode=False,  # NOTE: False is more correct
                 min_blocked_pack_tiles=2,
                 matmul_math_fidelity=fidelity,
+                **({"pv_math_fidelity": self.sdpa_pv_fidelity} if ring and self.sdpa_pv_fidelity is not None else {}),
             )
         return self._sdpa_program_configs[key]
 

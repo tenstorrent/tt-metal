@@ -27,6 +27,16 @@ constexpr MathFidelity sdpa_matmul_fidelity = static_cast<MathFidelity>(SDPA_MAT
 constexpr bool sdpa_matmul_fidelity_set = false;
 constexpr MathFidelity sdpa_matmul_fidelity = MathFidelity::LoFi;
 #endif
+// SDPA_PV_MATMUL_FIDELITY sets the fidelity of softmax @ V alone. In these kernels QK^T is the transposed matmul and
+// softmax @ V the plain one, so `transpose` tells them apart. The two can then leave replay images of different
+// fidelities, so every setup records its own image instead of reusing the last one.
+#ifdef SDPA_PV_MATMUL_FIDELITY
+constexpr bool sdpa_pv_fidelity_set = true;
+constexpr MathFidelity sdpa_pv_fidelity = static_cast<MathFidelity>(SDPA_PV_MATMUL_FIDELITY);
+#else
+constexpr bool sdpa_pv_fidelity_set = false;
+constexpr MathFidelity sdpa_pv_fidelity = MathFidelity::LoFi;
+#endif
 // The compute config's fidelity as seen by every TRISC (MATH_FIDELITY exists only on math and pack).
 #ifdef SDPA_COMPUTE_LOFI
 constexpr bool sdpa_compute_lofi = true;
@@ -36,6 +46,12 @@ constexpr bool sdpa_compute_lofi = false;
 
 ALWI void sdpa_mm_init(
     uint32_t in0_cb, uint32_t in1_cb, bool transpose, uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim) {
+    if constexpr (sdpa_pv_fidelity_set) {
+        if (!transpose) {
+            mm_no_mop_init_short_fidelity<sdpa_pv_fidelity>(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim);
+            return;
+        }
+    }
     if constexpr (sdpa_matmul_fidelity_set) {
         mm_no_mop_init_short_fidelity<sdpa_matmul_fidelity>(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim);
     } else {
@@ -45,6 +61,10 @@ ALWI void sdpa_mm_init(
 
 ALWI void sdpa_mm_reinit(
     uint32_t in0_cb, uint32_t in1_cb, bool transpose, uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim) {
+    if constexpr (sdpa_pv_fidelity_set) {
+        sdpa_mm_init(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim);
+        return;
+    }
     if constexpr (sdpa_matmul_fidelity_set) {
         mm_no_mop_reinit_short_fidelity<sdpa_matmul_fidelity>(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim);
     } else {
@@ -54,7 +74,9 @@ ALWI void sdpa_mm_reinit(
 
 ALWI void sdpa_pv_mm_setup(
     uint32_t in0_cb, uint32_t in1_cb, bool transpose, uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim) {
-    if constexpr ((sdpa_matmul_fidelity_set && sdpa_matmul_fidelity == MathFidelity::LoFi) || sdpa_compute_lofi) {
+    if constexpr (
+        (sdpa_matmul_fidelity_set && sdpa_matmul_fidelity == MathFidelity::LoFi) || sdpa_compute_lofi ||
+        sdpa_pv_fidelity_set) {
         sdpa_mm_init(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim);
     } else {
         sdpa_mm_reinit(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim);
@@ -71,6 +93,13 @@ ALWI void sdpa_matmul_block_no_mop(
     uint32_t ct_dim,
     uint32_t rt_dim,
     uint32_t kt_dim) {
+    if constexpr (sdpa_pv_fidelity_set) {
+        if (!transpose) {
+            matmul_block_no_mop_fidelity<sdpa_pv_fidelity>(
+                in0_cb, in1_cb, in0_index, in1_index, idst, transpose, ct_dim, rt_dim, kt_dim);
+            return;
+        }
+    }
     if constexpr (sdpa_matmul_fidelity_set) {
         matmul_block_no_mop_fidelity<sdpa_matmul_fidelity>(
             in0_cb, in1_cb, in0_index, in1_index, idst, transpose, ct_dim, rt_dim, kt_dim);

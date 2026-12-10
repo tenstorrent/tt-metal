@@ -20,6 +20,7 @@ from models.tt_dit.models.vae.minimax_h3 import decoder_minimax_h3 as dm
 from models.tt_dit.models.vae.minimax_h3 import vae_minimax_h3 as vm
 
 SDPA_FLAG = "MINIMAX_H3_SDPA_MM_FIDELITY"
+SDPA_PV_FLAG = "MINIMAX_H3_SDPA_PV_FIDELITY"
 FF_UP_FLAG = "MINIMAX_H3_FF_UP_MM_FIDELITY"
 QKV_FLAG = "MINIMAX_H3_QKV_MM_FIDELITY"
 AGMM_MODE_FLAG = "MINIMAX_H3_AGMM_MODE"
@@ -224,15 +225,24 @@ def _ring_config_kwargs(monkeypatch, attention):
 def test_a_forward_can_run_the_ring_sdpa_matmuls_at_another_fidelity(monkeypatch):
     """`set_sdpa_matmul_fidelity` gives a program config of its own per fidelity; None goes back to the built one."""
     monkeypatch.delenv(SDPA_FLAG, raising=False)
+    monkeypatch.delenv(SDPA_PV_FLAG, raising=False)
     attention = _attention(monkeypatch, grid=BLACKHOLE, sizes=DIT)
     built, kwargs = _ring_config_kwargs(monkeypatch, attention)
-    assert kwargs["matmul_math_fidelity"] is None
+    assert kwargs["matmul_math_fidelity"] is None and "pv_math_fidelity" not in kwargs
     attention.set_sdpa_matmul_fidelity(LOFI)
     lofi, kwargs = _ring_config_kwargs(monkeypatch, attention)
     assert kwargs["matmul_math_fidelity"] == LOFI and lofi is not built
     assert _ring_config_kwargs(monkeypatch, attention) == (lofi, None)
     attention.set_sdpa_matmul_fidelity(None)
     assert _ring_config_kwargs(monkeypatch, attention) == (built, None)
+
+
+def test_the_pv_flag_sets_softmax_v_alone(monkeypatch):
+    """MINIMAX_H3_SDPA_PV_FIDELITY reaches the ring config as `pv_math_fidelity` and leaves QK^T's value alone."""
+    monkeypatch.delenv(SDPA_FLAG, raising=False)
+    monkeypatch.setenv(SDPA_PV_FLAG, "lofi")
+    kwargs = _ring_config_kwargs(monkeypatch, _attention(monkeypatch, grid=BLACKHOLE, sizes=DIT))[1]
+    assert kwargs["pv_math_fidelity"] == LOFI and kwargs["matmul_math_fidelity"] is None
 
 
 @pytest.mark.parametrize(

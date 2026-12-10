@@ -33,6 +33,9 @@ struct SDPAProgramConfig {
     // narrowest pack, in tiles, that goes out as one block rather than tile by tile. Unset keeps the architecture
     // default, 8 on Wormhole and 2 on Blackhole.
     std::optional<uint32_t> min_blocked_pack_tiles;
+    // Ring joint streaming compute only: fidelity of the softmax @ V matmul alone. QK^T keeps matmul_math_fidelity,
+    // or the compute kernel config's where that is unset.
+    std::optional<tt::tt_metal::MathFidelity> pv_math_fidelity;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and
