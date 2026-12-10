@@ -185,44 +185,92 @@ NeighborPadShapeValues neighbor_pad_shape_values(
     return values;
 }
 
+// The positions of the shape values in each kernel's runtime args, for a
+// padded dim other than 0. They must match the order in which the builder
+// pushes the args and the kernels read them.
+namespace h_reader_arg {
+constexpr uint32_t outer_dim_offset_start_id = 0;
+constexpr uint32_t input_halo_dim_size = 2;
+constexpr uint32_t num_sticks_to_read = 5;
+constexpr uint32_t num_sticks_per_halo_dim = 6;
+}  // namespace h_reader_arg
+namespace h_writer_arg {
+constexpr uint32_t outer_dim_offset_start_id = 0;
+constexpr uint32_t input_halo_dim_size = 2;
+constexpr uint32_t output_halo_dim_size = 3;
+constexpr uint32_t num_sticks_to_read = 7;
+constexpr uint32_t num_sticks_per_halo_dim = 8;
+}  // namespace h_writer_arg
+namespace local_reader_crta {
+constexpr uint32_t input_halo_dim_size = 3;
+constexpr uint32_t num_sticks_to_read = 4;
+constexpr uint32_t num_sticks_per_halo_dim = 5;
+}  // namespace local_reader_crta
+namespace local_writer_crta {
+constexpr uint32_t input_halo_dim_size = 3;
+constexpr uint32_t output_halo_dim_size = 4;
+constexpr uint32_t num_sticks_to_read = 6;
+constexpr uint32_t num_sticks_per_halo_dim = 7;
+constexpr uint32_t device_h_offset = 9;
+constexpr uint32_t t_front_pad_stick_offset = 10;
+}  // namespace local_writer_crta
+namespace w_reader_arg {
+constexpr uint32_t output_row_width = 4;
+constexpr uint32_t num_interior_sticks = 6;
+constexpr uint32_t h_in = 11;
+constexpr uint32_t device_h_offset = 15;
+}  // namespace w_reader_arg
+// The W writer's fabric args sit between its leading and its trailing shape
+// values, so the trailing ones count from the end.
+namespace w_writer_arg {
+constexpr uint32_t input_halo_dim_size = 2;
+constexpr uint32_t output_halo_dim_size = 3;  // W'
+constexpr uint32_t outer_dim_size = 4;
+constexpr uint32_t w2_h_in_from_end = 3;
+constexpr uint32_t w2_h_out_from_end = 1;
+}  // namespace w_writer_arg
+
 // These functions write the shape values to their positions in each kernel's
-// runtime args, for a padded dim other than 0. The args containers are
-// std::vector<uint32_t> in the builder and RuntimeArgsData on a cache hit.
-// first_dim is the first outer dim of the H fabric core's link.
+// runtime args. The args containers are std::vector<uint32_t> in the builder
+// and RuntimeArgsData on a cache hit. first_dim is the first outer dim of the
+// H fabric core's link.
 template <typename Args>
 void set_h_reader_shape_args(Args& args, const NeighborPadShapeValues& v, uint32_t first_dim) {
-    // outer_dim_offset_start_id
-    args[0] = first_dim * v.num_sticks_per_halo_dim * v.input_halo_dim_size;
-    args[2] = v.input_halo_dim_size;
-    args[5] = v.num_sticks_per_halo_dim;  // num_sticks_to_read
-    args[6] = v.num_sticks_per_halo_dim;
+    namespace a = h_reader_arg;
+    args[a::outer_dim_offset_start_id] = first_dim * v.num_sticks_per_halo_dim * v.input_halo_dim_size;
+    args[a::input_halo_dim_size] = v.input_halo_dim_size;
+    args[a::num_sticks_to_read] = v.num_sticks_per_halo_dim;
+    args[a::num_sticks_per_halo_dim] = v.num_sticks_per_halo_dim;
 }
 
 template <typename Args>
 void set_h_writer_shape_args(Args& args, const NeighborPadShapeValues& v, uint32_t first_dim) {
-    args[0] = (first_dim * v.output_num_sticks_per_halo_dim * v.output_halo_dim_size) +
-              v.t_front_pad_stick_offset;  // outer_dim_offset_start_id
-    args[2] = v.input_halo_dim_size;
-    args[3] = v.output_halo_dim_size;
-    args[7] = v.num_sticks_per_halo_dim;         // num_sticks_to_read
-    args[8] = v.output_num_sticks_per_halo_dim;  // num_sticks_per_halo_dim
+    namespace a = h_writer_arg;
+    args[a::outer_dim_offset_start_id] =
+        (first_dim * v.output_num_sticks_per_halo_dim * v.output_halo_dim_size) + v.t_front_pad_stick_offset;
+    args[a::input_halo_dim_size] = v.input_halo_dim_size;
+    args[a::output_halo_dim_size] = v.output_halo_dim_size;
+    args[a::num_sticks_to_read] = v.num_sticks_per_halo_dim;
+    args[a::num_sticks_per_halo_dim] = v.output_num_sticks_per_halo_dim;
 }
 
 template <typename Args>
 void set_local_reader_shape_crta(Args& args, const NeighborPadShapeValues& v) {
-    args[3] = v.input_halo_dim_size;
-    args[4] = v.num_sticks_per_halo_dim;  // num_sticks_to_read
-    args[5] = v.num_sticks_per_halo_dim;
+    namespace a = local_reader_crta;
+    args[a::input_halo_dim_size] = v.input_halo_dim_size;
+    args[a::num_sticks_to_read] = v.num_sticks_per_halo_dim;
+    args[a::num_sticks_per_halo_dim] = v.num_sticks_per_halo_dim;
 }
 
 template <typename Args>
 void set_local_writer_shape_crta(Args& args, const NeighborPadShapeValues& v) {
-    args[3] = v.input_halo_dim_size;
-    args[4] = v.output_halo_dim_size;
-    args[6] = v.num_sticks_per_halo_dim;  // num_sticks_to_read
-    args[7] = v.output_num_sticks_per_halo_dim;
-    args[9] = v.mask_device_h_offset;
-    args[10] = v.t_front_pad_stick_offset;
+    namespace a = local_writer_crta;
+    args[a::input_halo_dim_size] = v.input_halo_dim_size;
+    args[a::output_halo_dim_size] = v.output_halo_dim_size;
+    args[a::num_sticks_to_read] = v.num_sticks_per_halo_dim;
+    args[a::num_sticks_per_halo_dim] = v.output_num_sticks_per_halo_dim;
+    args[a::device_h_offset] = v.mask_device_h_offset;
+    args[a::t_front_pad_stick_offset] = v.t_front_pad_stick_offset;
 }
 
 // Returns the local-copy args {unit_offset, units, fill_offset, fill_count} of
@@ -243,22 +291,21 @@ std::array<uint32_t, 4> local_copy_work(const NeighborPadShapeValues& v, uint32_
 
 template <typename Args>
 void set_w_reader_shape_args(Args& args, const NeighborPadShapeValues& v) {
-    args[4] = v.output_num_sticks_per_halo_dim;  // output_row_width
-    args[6] = v.num_sticks_per_halo_dim;         // num_interior_sticks
-    args[11] = v.input_halo_dim_size;            // h_in
-    args[15] = v.mask_device_h_offset;           // device_h_offset
+    namespace a = w_reader_arg;
+    args[a::output_row_width] = v.output_num_sticks_per_halo_dim;
+    args[a::num_interior_sticks] = v.num_sticks_per_halo_dim;
+    args[a::h_in] = v.input_halo_dim_size;
+    args[a::device_h_offset] = v.mask_device_h_offset;
 }
 
-// The W writer's fabric args sit between its leading and its trailing shape
-// values.
 template <typename Args>
 void set_w_writer_shape_args(Args& args, const NeighborPadShapeValues& v, uint32_t w_t_count) {
-    args[2] = v.input_halo_dim_size;
-    args[3] = v.output_num_sticks_per_halo_dim;      // output_halo_dim_size =
-                                                     // W'
-    args[4] = w_t_count * v.output_halo_dim_size;    // outer_dim_size
-    args[args.size() - 3] = v.input_halo_dim_size;   // w2_h_in
-    args[args.size() - 1] = v.output_halo_dim_size;  // w2_h_out
+    namespace a = w_writer_arg;
+    args[a::input_halo_dim_size] = v.input_halo_dim_size;
+    args[a::output_halo_dim_size] = v.output_num_sticks_per_halo_dim;
+    args[a::outer_dim_size] = w_t_count * v.output_halo_dim_size;
+    args[args.size() - a::w2_h_in_from_end] = v.input_halo_dim_size;
+    args[args.size() - a::w2_h_out_from_end] = v.output_halo_dim_size;
 }
 
 struct NeighborPadKernelPresence {
