@@ -191,7 +191,7 @@ def measure_accuracy(
     linf_threshold: float | None = None,
     slice_dim: int | None = None,
 ) -> Accuracy:
-    """Check metadata and finiteness, then measure PCC, NRMSE, fitted gain and relative L-inf against their thresholds.
+    """Check metadata and finiteness, measure PCC, NRMSE and relative L-inf against their thresholds, report the gain.
 
     Never raises for a failed gate: a shape or dtype mismatch or a non-finite value is a failure with NaN metrics, and
     each metric past its threshold is a failure. With ``slice_dim`` every metric is per slice and the gates apply to
