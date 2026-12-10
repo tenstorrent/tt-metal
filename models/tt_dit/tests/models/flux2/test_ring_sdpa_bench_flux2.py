@@ -15,8 +15,12 @@ tunes:
     spatial shard.
 
 Each call is timed on the wall clock after a device sync, the median of
-`FLUX2_SDPA_REPEATS` (default 10) calls after one warm call. Every device gets
-the same local shard, since the kernel's work does not depend on the values.
+`FLUX2_SDPA_REPEATS` (default 10) calls after one warm call. With the device
+profiler on (TT_METAL_DEVICE_PROFILER, TT_METAL_PROFILER_MID_RUN_DUMP and
+TT_METAL_PROFILER_CPP_POST_PROCESS), it also gives the median device kernel
+time, the slowest chip's per call; the pipeline traces the step, so that is
+the time that counts. Every device gets the same local shard, since the
+kernel's work does not depend on the values.
 """
 
 from __future__ import annotations
@@ -161,21 +165,47 @@ def test_flux2_ring_sdpa_bench(
             dynamic_local_n=True,
         )
 
-    def median_ms(run) -> float:
-        run()
-        ttnn.synchronize_device(mesh_device)
-        times = []
-        for _ in range(repeats):
-            t0 = time.perf_counter()
-            run()
-            ttnn.synchronize_device(mesh_device)
-            times.append((time.perf_counter() - t0) * 1e3)
-        return sorted(times)[len(times) // 2]
-
-    t_tuned, t_dynamic = median_ms(tuned), median_ms(dynamic)
+    t_tuned, d_tuned = median_ms(mesh_device, tuned, repeats)
+    t_dynamic, d_dynamic = median_ms(mesh_device, dynamic, repeats)
+    device = (
+        f"; device tuned {d_tuned:.3f} ms, dynamic {d_dynamic:.3f} ms, dynamic/tuned {d_dynamic / d_tuned:.3f}"
+        if d_tuned and d_dynamic
+        else ""
+    )
     logger.info(
         f"FLUX2_RING_SDPA {sp}x{tp} {side}x{side} {block} heads {heads} ({local_heads}/dev) "
-        f"rows/dev {spatial_rows}+{prompt_rows}: tuned q{tuned_chunks[0]} k{tuned_chunks[1]} grid {tuned_grid} "
-        f"{t_tuned:.2f} ms, dynamic q{table[-1][0]} k{table[-1][1]} grid {dynamic_grid} {t_dynamic:.2f} ms, "
-        f"dynamic/tuned {t_dynamic / t_tuned:.3f}"
+        f"rows/dev {spatial_rows}+{prompt_rows}: tuned q{tuned_chunks[0]} k{tuned_chunks[1]} grid {tuned_grid}, "
+        f"dynamic q{table[-1][0]} k{table[-1][1]} grid {dynamic_grid}; wall tuned {t_tuned:.2f} ms, "
+        f"dynamic {t_dynamic:.2f} ms, dynamic/tuned {t_dynamic / t_tuned:.3f}{device}"
     )
+
+
+def median_ms(mesh_device: ttnn.MeshDevice, run, repeats: int) -> tuple[float, float | None]:
+    """The median wall time per call in ms and, with the device profiler on,
+    the median device kernel time per call (the slowest chip's), else None."""
+    profiling = os.environ.get("TT_METAL_DEVICE_PROFILER") == "1"
+    run()
+    ttnn.synchronize_device(mesh_device)
+    if profiling:
+        ttnn.ReadDeviceProfiler(mesh_device)
+    times = []
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        run()
+        ttnn.synchronize_device(mesh_device)
+        times.append((time.perf_counter() - t0) * 1e3)
+    wall = sorted(times)[len(times) // 2]
+    if not profiling:
+        return wall, None
+    ttnn.ReadDeviceProfiler(mesh_device)
+    per_chip = [
+        [
+            p.program_analyses_results["DEVICE KERNEL DURATION [ns]"].duration
+            for p in sorted(programs, key=lambda p: p.program_execution_uid.runtime_id)
+        ]
+        for programs in ttnn.get_latest_programs_perf_data().values()
+    ]
+    per_call = len(per_chip[0]) // repeats
+    assert per_call >= 1 and all(len(c) == per_call * repeats for c in per_chip), [len(c) for c in per_chip]
+    calls = [max(sum(c[i * per_call : (i + 1) * per_call]) for c in per_chip) / 1e6 for i in range(repeats)]
+    return wall, sorted(calls)[len(calls) // 2]
