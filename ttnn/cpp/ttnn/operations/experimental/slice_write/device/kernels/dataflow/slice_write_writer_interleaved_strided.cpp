@@ -66,7 +66,10 @@ void kernel_main() {
     constexpr uint32_t cb_id_out = get_compile_time_arg_val(2);
     constexpr uint32_t page_begins_offset = get_compile_time_arg_val(3);
     constexpr uint32_t element_size = get_compile_time_arg_val(4);
-    constexpr auto dst_args = TensorAccessorArgs<5>();
+    // Read-back rows sit out_row_stride apart (row bytes rounded up to the NoC alignment), so each row's L1
+    // address has the same alignment as its DRAM page.
+    constexpr uint32_t out_row_stride = get_compile_time_arg_val(5);
+    constexpr auto dst_args = TensorAccessorArgs<6>();
 
     // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
     // program cache hits.
@@ -97,7 +100,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < num_read_per_barrier and sticks_read < num_sticks_per_core; ++i) {
             sticks_read++;
             noc.async_read(s0, cb_out, output_stick_size, {.page_id = src_stick_id}, {.offset_bytes = read_offset});
-            read_offset += output_stick_size;
+            read_offset += out_row_stride;
             src_stick_id += rev_stride[1];
             for (uint32_t j = 0; j < num_dims; j++) {
                 src_id_per_dim[j]++;
@@ -137,7 +140,7 @@ void kernel_main() {
                 out_index += rev_stride[0];
             }
             noc.async_write(cb_out, s0, output_stick_size, {.offset_bytes = output_offset}, {.page_id = dst_stick_id});
-            output_offset += output_stick_size;
+            output_offset += out_row_stride;
 #else
             noc.async_write(
                 cb_in,
