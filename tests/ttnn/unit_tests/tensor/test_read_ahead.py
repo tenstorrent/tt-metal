@@ -49,6 +49,34 @@ def test_read_ahead_stops_cleanly_on_early_exit(tmp_path):
     assert not _read_ahead_threads()
 
 
+def test_read_ahead_stops_reads_in_flight_on_early_exit(tmp_path, monkeypatch):
+    # With depth 1, file 1 starts reading once file 0 is done. The caller stops after file 0, so file 1's
+    # read is cut short at a chunk boundary instead of running to the end of the file.
+    chunk = 4096
+    monkeypatch.setattr(ttnn.operations.core, "_READ_AHEAD_CHUNK_BYTES", chunk)
+    size = 1 << 20
+    paths = _write_files(tmp_path, 2, size=size)
+
+    lock = threading.Lock()
+    bytes_read = 0
+    real_preadv = os.preadv
+
+    def slow_preadv(fd, buffers, offset, *args):
+        nonlocal bytes_read
+        time.sleep(0.001)
+        n = real_preadv(fd, buffers, offset, *args)
+        with lock:
+            bytes_read += n
+        return n
+
+    monkeypatch.setattr(os, "preadv", slow_preadv)
+    with ttnn.read_ahead(paths, depth=1) as files:
+        next(files)
+
+    assert not _read_ahead_threads()
+    assert bytes_read < size + size // 2
+
+
 def test_read_ahead_rejects_zero_depth(tmp_path, expect_error):
     with expect_error(ValueError, "depth must be at least 1"):
         with ttnn.read_ahead(_write_files(tmp_path, 1), depth=0):
@@ -86,7 +114,7 @@ class _RecordingReader:
         self.gates = gates or {}
         self.delay = delay
 
-    def __call__(self, file_name):
+    def __call__(self, file_name, stop):
         with self.cond:
             self.started.append(file_name)
             self.active += 1
@@ -185,7 +213,7 @@ def test_read_into_page_cache_reads_every_chunk(tmp_path, monkeypatch):
         return n
 
     monkeypatch.setattr(os, "preadv", recording_preadv)
-    ttnn.operations.core._read_into_page_cache(str(path))
+    ttnn.operations.core._read_into_page_cache(str(path), threading.Event())
 
     data_reads = [(offset, n) for offset, n in reads if n > 0]
     assert [offset for offset, _ in data_reads] == list(range(0, size, chunk))
