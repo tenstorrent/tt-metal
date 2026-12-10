@@ -8,8 +8,11 @@
 #include <array>
 #include <bit>
 #include <cstddef>
+#include <optional>
+#include <string>
 #include <type_traits>
 #include <variant>
+#include <vector>
 
 #include <hostdevcommon/fabric_common.h>
 #include <tt_stl/assert.hpp>
@@ -21,53 +24,28 @@ namespace tt::tt_fabric::decode {
 
 namespace {
 
-// A bitmask of a flag enum's enumerators: its number, the names of the one-bit enumerators set in it, and, only when
-// some are set, the bits no enumerator names.
-template <typename E>
-json make_flags_json(E value) {
-    using Underlying = std::underlying_type_t<E>;
-    const auto bits = static_cast<Underlying>(value);
-    Underlying named_bits = 0;
-    json names = json::array();
-    for (const E flag : enchantum::values<E>) {
-        const auto flag_bits = static_cast<Underlying>(flag);
-        if (std::has_single_bit(flag_bits) && (bits & flag_bits) != 0) {
-            names.push_back(*find_enum_name(flag));
-            named_bits |= flag_bits;
-        }
-    }
-    json out;
-    out["value"] = bits;
-    out["names"] = std::move(names);
-    if (const auto unnamed_bits = static_cast<Underlying>(bits & ~named_bits); unnamed_bits != 0) {
-        out["unnamed_bits"] = unnamed_bits;
-    }
-    return out;
-}
-
-// One member of a struct whose members are listed by hand, through its own type's interpreter, as the walk shows it.
-template <typename T>
-json make_member_json(const T& member, const ValueContext& context) {
-    return Interpreter<T>::make_json(member, context);
-}
-
 static_assert(sizeof(FabricTelemetry) % sizeof(uint32_t) == 0, "FabricTelemetry is shown raw as whole words");
 
 // A FabricTelemetry of another layout than this build's: its version, and its words as they are.
-json make_raw_telemetry_json(const FabricTelemetry& value) {
+OtherFabricTelemetryVersion interpret_other_telemetry_version(const FabricTelemetry& value) {
     const auto words = std::bit_cast<std::array<uint32_t, sizeof(FabricTelemetry) / sizeof(uint32_t)>>(value);
-    json out;
-    out["version"] = value.static_info.version;
-    out["raw"] = words;
-    return out;
+    return OtherFabricTelemetryVersion{
+        .version = value.static_info.version, .raw = std::vector<uint32_t>(words.begin(), words.end())};
 }
 
-// The code profiling timer element `index` holds: the CodeProfilingTimerType whose bit is `index`.
-json make_code_profiling_timer_json(uint32_t index) {
+// The code profiling timer element `index` holds: the CodeProfilingTimerType whose bit is `index`. Null past a word's
+// bits.
+std::optional<CodeProfilingTimerType> find_code_profiling_timer(uint32_t index) {
     if (index >= sizeof(uint32_t) * 8) {
-        return json(nullptr);
+        return std::nullopt;
     }
-    return detail::make_enum_json(static_cast<CodeProfilingTimerType>(uint32_t{1} << index));
+    return static_cast<CodeProfilingTimerType>(uint32_t{1} << index);
+}
+
+// An enum value by its name from find_enum_name, or its number when no enumerator names it.
+template <typename E>
+std::string name_enum_value(E value) {
+    return find_enum_name(value).value_or(std::to_string(static_cast<std::underlying_type_t<E>>(value)));
 }
 
 }  // namespace
@@ -78,82 +56,94 @@ const manifest::Mesh& get_router_mesh(const manifest::ManifestFacts& facts, cons
     return *mesh;
 }
 
-json summarize_bytes(std::span<const std::byte> bytes) {
-    json out;
-    out["size_bytes"] = bytes.size();
-    out["nonzero_bytes"] = std::ranges::count_if(bytes, [](std::byte byte) { return byte != std::byte{0}; });
-    return out;
+ByteCounts count_bytes(std::span<const std::byte> bytes) {
+    return ByteCounts{
+        .size_bytes = bytes.size(),
+        .nonzero_bytes =
+            static_cast<uint64_t>(std::ranges::count_if(bytes, [](std::byte byte) { return byte != std::byte{0}; }))};
 }
 
-json Interpreter<std::byte>::make_region_json(
+ByteCounts Interpreter<std::byte>::interpret_region(
     std::span<const std::byte> elements, const ValueContext& /*context*/) {
-    return summarize_bytes(elements);
-}
-
-json Interpreter<WorkerXY>::make_json(const WorkerXY& value, const ValueContext& /*context*/) {
-    json out;
-    out["x"] = value.x;
-    out["y"] = value.y;
-    return out;
+    return count_bytes(elements);
 }
 
 // Element i of the region is timer bit i. Whether the ERISC has the timer on is the region's analysis.
-json Interpreter<CodeProfilingTimerResult>::make_json(
+CodeProfilingTimerView Interpreter<CodeProfilingTimerResult>::interpret(
     const CodeProfilingTimerResult& value, const ValueContext& context) {
-    json out;
-    out["timer"] = make_code_profiling_timer_json(context.element_index);
-    out.update(detail::make_struct_members_json(value, context));
-    return out;
+    return CodeProfilingTimerView{
+        .timer = find_code_profiling_timer(context.element_index),
+        .total_cycles = value.total_cycles,
+        .num_instances = value.num_instances};
 }
 
-json Interpreter<RiscTimestampV2>::make_json(const RiscTimestampV2& value, const ValueContext& /*context*/) {
-    return json(value.full);
-}
-
-json Interpreter<DynamicStatistics>::make_json(DynamicStatistics value, const ValueContext& /*context*/) {
-    return make_flags_json(value);
-}
-
-json Interpreter<erisc::datamover::handshake::handshake_info_t>::make_json(
-    const erisc::datamover::handshake::handshake_info_t& value, const ValueContext& context) {
-    json out;
-    out["local_value"] = make_member_json(value.local_value, context);
-    out["neighbor_mesh_id"] = make_member_json(value.neighbor_mesh_id, context);
-    out["neighbor_device_id"] = make_member_json(value.neighbor_device_id, context);
-    out["padding0"] = make_member_json(value.padding0, context);
-    out["padding"] = make_member_json(value.padding, context);
-    out["scratch"] = make_member_json(value.scratch, context);
-    return out;
-}
-
-json Interpreter<DynamicInfo>::make_json(const DynamicInfo& value, const ValueContext& context) {
-    json out;
-    out["tx_bandwidth"] = make_member_json(value.tx_bandwidth, context);
-    out["rx_bandwidth"] = make_member_json(value.rx_bandwidth, context);
-    out["erisc"] = make_member_json(value.erisc, context);
-    return out;
-}
-
-json Interpreter<FabricTelemetry>::make_json(const FabricTelemetry& value, const ValueContext& context) {
+Interpreter<FabricTelemetry>::Output Interpreter<FabricTelemetry>::interpret(
+    const FabricTelemetry& value, const ValueContext& context) {
     // Another version is another layout, so none of its members can be read by this build's names.
     if (value.static_info.version != context.rank.facts.arch.fabric_telemetry_version) {
-        return make_raw_telemetry_json(value);
+        return interpret_other_telemetry_version(value);
     }
-    json out;
-    out["static_info"] = make_member_json(value.static_info, context);
-    out["dynamic_info"] = make_member_json(value.dynamic_info, context);
-    // The kernel writes its EDMStatus into postcode, which the struct holds as a word.
-    out["postcode"] = detail::make_enum_json(static_cast<EDMStatus>(value.postcode));
-    out["scratch"] = make_member_json(value.scratch, context);
-    return out;
-}
-
-// Only what is the router core's own: the rest of the table is the chip's, written by make_chip_routing_table_json.
-json Interpreter<routing_l1_info_t>::make_json(const routing_l1_info_t& value, const ValueContext& /*context*/) {
-    json out;
-    out["state"] = detail::make_enum_json(value.state_manager.state);
-    out["command"] = detail::make_enum_json(value.state_manager.command);
-    return out;
+    return FabricTelemetryView{
+        .static_info = value.static_info,
+        .dynamic_info = value.dynamic_info,
+        // The kernel writes its EDMStatus into postcode, which the struct holds as a word.
+        .postcode = static_cast<EDMStatus>(value.postcode),
+        .scratch = std::to_array(value.scratch)};
 }
 
 }  // namespace tt::tt_fabric::decode
+
+namespace tt::tt_fabric::visualizer {
+
+Serializer<WorkerXY>::Wire Serializer<WorkerXY>::to_wire(const WorkerXY& value) {
+    return decode::WorkerCoordinates{.x = value.x, .y = value.y};
+}
+
+uint64_t Serializer<RiscTimestampV2>::to_wire(const RiscTimestampV2& value) { return value.full; }
+
+// The one-bit enumerators set in the mask by name, and the bits none names.
+Serializer<DynamicStatistics>::Wire Serializer<DynamicStatistics>::to_wire(DynamicStatistics value) {
+    using Underlying = std::underlying_type_t<DynamicStatistics>;
+    const auto bits = static_cast<Underlying>(value);
+    Underlying named_bits = 0;
+    Wire out{.value = bits};
+    for (const DynamicStatistics flag : enchantum::values<DynamicStatistics>) {
+        const auto flag_bits = static_cast<Underlying>(flag);
+        if (std::has_single_bit(flag_bits) && (bits & flag_bits) != 0) {
+            out.names.push_back(*decode::find_enum_name(flag));
+            named_bits |= flag_bits;
+        }
+    }
+    if (const auto unnamed_bits = static_cast<Underlying>(bits & ~named_bits); unnamed_bits != 0) {
+        out.unnamed_bits = unnamed_bits;
+    }
+    return out;
+}
+
+Serializer<erisc::datamover::handshake::handshake_info_t>::Wire
+Serializer<erisc::datamover::handshake::handshake_info_t>::to_wire(
+    const erisc::datamover::handshake::handshake_info_t& value) {
+    return decode::HandshakeInfoView{
+        .local_value = value.local_value,
+        .neighbor_mesh_id = value.neighbor_mesh_id,
+        .neighbor_device_id = value.neighbor_device_id,
+        .padding0 = value.padding0,
+        .padding = std::to_array(value.padding),
+        .scratch = std::to_array(value.scratch)};
+}
+
+Serializer<DynamicInfo>::Wire Serializer<DynamicInfo>::to_wire(const DynamicInfo& value) {
+    return decode::DynamicInfoView{
+        .tx_bandwidth = value.tx_bandwidth, .rx_bandwidth = value.rx_bandwidth, .erisc = std::to_array(value.erisc)};
+}
+
+// Only what is the router core's own: the rest of the table is the chip's, written by make_chip_routing_table_json.
+Serializer<routing_l1_info_t>::Wire Serializer<routing_l1_info_t>::to_wire(const routing_l1_info_t& value) {
+    return decode::RouterStateView{.state = value.state_manager.state, .command = value.state_manager.command};
+}
+
+std::string Serializer<EDMStatus>::to_wire(EDMStatus value) { return decode::name_enum_value(value); }
+
+std::string Serializer<EriscSyncStep>::to_wire(EriscSyncStep value) { return decode::name_enum_value(value); }
+
+}  // namespace tt::tt_fabric::visualizer

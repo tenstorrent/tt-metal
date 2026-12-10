@@ -80,7 +80,7 @@ json make_scatter_write_json(const NocUnicastScatterCommandHeader& scatter, cons
                 break;
         }
         chunks.push_back(std::move(last_chunk));
-        last_chunk_encoding = detail::make_enum_json(encoding);
+        last_chunk_encoding = visualizer::write_json(encoding);
     }
     json out;
     out["chunks"] = std::move(chunks);
@@ -135,14 +135,6 @@ const char* name_mcast_direction(eth_chan_directions direction) {
 }
 
 }  // namespace
-
-json make_packet_header_json(uint16_t payload_size_bytes, NocSendType noc_send_type, uint8_t src_ch_id) {
-    json out;
-    out["noc_send_type"] = detail::make_enum_json(noc_send_type);
-    out["payload_size_bytes"] = payload_size_bytes;
-    out["src_ch_id"] = src_ch_id;
-    return out;
-}
 
 json make_noc_address_json(uint64_t noc_address, const manifest::NocAddressLayout& layout) {
     json out;

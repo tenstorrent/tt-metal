@@ -26,9 +26,6 @@ using json = nlohmann::ordered_json;
 
 struct ValueContext;
 
-// The members every header type shares, from PacketHeaderBase.
-json make_packet_header_json(uint16_t payload_size_bytes, NocSendType noc_send_type, uint8_t src_ch_id);
-
 // A NOC address split into the core's NOC coordinates and the address on that core, by the manifest's layout: the
 // inverse of NOC_XY_ADDR. Written as { x, y, address }.
 json make_noc_address_json(uint64_t noc_address, const manifest::NocAddressLayout& layout);

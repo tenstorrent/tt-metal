@@ -156,7 +156,7 @@ json make_erisc_sync_json(uint32_t value) {
     const EriscSyncState state = read_erisc_sync(value);
     json out;
     out["value"] = value;
-    out["phase"] = state.phase.has_value() ? detail::make_enum_json(*state.phase) : json(nullptr);
+    out["phase"] = state.phase.has_value() ? visualizer::write_json(*state.phase) : json(nullptr);
     const std::optional<std::string> step_name =
         state.step.has_value() ? find_enum_name(*state.step) : std::optional<std::string>();
     out["step"] = step_name.has_value() ? json(*step_name) : json(nullptr);

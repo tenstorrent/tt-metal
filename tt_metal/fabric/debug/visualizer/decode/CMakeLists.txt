@@ -26,7 +26,12 @@ target_sources(
         fabric_decode_uncredited_at_peer.cpp
 )
 target_include_directories(fabric_decode_core PUBLIC ${PROJECT_SOURCE_DIR})
-target_link_libraries(fabric_decode_core PUBLIC fabric_capture_core)
+target_link_libraries(
+    fabric_decode_core
+    PUBLIC
+        fabric_capture_core
+        fabric_visualizer_describe
+)
 
 # fabric_decode: the tool, one process per rank's capture. It sits beside fabric_capture in build/tools. Only the tool
 # links the build identity, which it hands the core for the decoded file's provenance.
