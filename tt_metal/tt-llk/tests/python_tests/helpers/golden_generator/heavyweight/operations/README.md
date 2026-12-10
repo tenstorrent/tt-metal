@@ -117,7 +117,7 @@ def l1_to_srcA(self, cfg, source=In(0), into=Reg.SRC_A, index=0, src_format=None
 
     def run(regs):                              # called later, by the chain
         regs[into] = self.blocks.l1_to_srcA(
-            regs[source], l1_format, src_format, **cfg.geometry
+            regs[source], l1_format, src_format, geometry=cfg.geometry
         )
 
     return Step(f"l1_to_srcA({source})", run, reads=(source,), writes=(into,))
@@ -227,7 +227,7 @@ the chain is *built* from, fixed before it runs. Data flows through `Registers`.
 | `in_formats` | required | L1 format per operand. |
 | `out_format` | required | L1 format to pack to. |
 | `dest_format` | required | **Cannot be inferred from `out_format`.** Dest follows the *unpacker's* output, i.e. the input format. Derive it with `blocks.dest_format_for(in_format, dest_acc)`. |
-| `geometry` | `{}` | `num_faces`, `face_r_dim`; spread as `**cfg.geometry` into every codec call. |
+| `geometry` | `Geometry()` | The run's tile shape (`num_faces`, `face_r_dim`) and L1 layout flags, passed as `geometry=` to every block call. |
 | `tiles_per_output` | `1` | Input tiles folded into one output tile. *How* they fold is the operation's business. |
 | `output_tiles` | `1` | Output tiles the chain produces, one `Out` slot each. |
 | `layout` | `FoldLayout()` | An instance of the op's `LAYOUT` as the run passed it, read as attributes (`cfg.layout.ct_dim`), for a chain whose indexing needs more than the two counts above (matmul's `ct_dim`, reuse-dest's `output_tiles_in_block`). |

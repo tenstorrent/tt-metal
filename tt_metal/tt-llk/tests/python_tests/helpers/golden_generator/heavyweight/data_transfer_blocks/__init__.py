@@ -16,7 +16,7 @@ from .data_transfer_blocks import (
     WormholeDataTransferBlocks,
 )
 from .l1_codec import pack_to_l1, unpack_from_l1
-from .l1_support import L1Buffer, L1Support
+from .l1_support import Geometry, L1Buffer, L1Support
 from .storage import DEST_STORAGE_FORMATS, SRC_STORAGE_FORMATS
 from .units import Fpu, Pack, Unpack
 from .units.pack_effects import (
@@ -37,6 +37,7 @@ __all__ = [
     "DataTransferBlocks",
     "EdgeMaskMode",
     "Fpu",
+    "Geometry",
     "L1Buffer",
     "L1Support",
     "Pack",
