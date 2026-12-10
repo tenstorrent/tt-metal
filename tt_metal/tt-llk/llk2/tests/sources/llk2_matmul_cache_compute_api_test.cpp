@@ -16,8 +16,18 @@
 //   2 formats    x@w, w@x (the two Src formats swapped), x@x, w@w, x@w (needs UNPACK_A_IN != UNPACK_B_IN)
 //   3 integers   the bytes of x as UInt8 and as Int8 (sign and magnitude): u@u, u@u, s@s, s@s, u@u, s@u
 //   4 tiny       x@w, x0@w with x0 one row of 1x32 tiles (a tiny in0), x@w, x0@w, x0@w
+// Another op between two matmuls of the same Plan, x@w, X, x@w: the second matmul finds the math thread holding the
+// first one's configuration only if X forgot it (math_forget_configuration through its configure). Slot 1 is X's result;
+// slot 3's first word says whether the math thread's record still named call 0's configuration right after X.
+//   5 copy       X = copy of x through SrcA (configure_math_formats, set_addr_mod)
+//   6 copy_dest  X = copy of x unpacked straight to Dest (needs a 32-bit x and Dest)
+//   7 vec_silu   X = silu of a matmul's result, in Dest (an SFPI loop: the compiler's own replay records, math_common.h)
+//   8 vec_exp    X = exp of a matmul's result, in Dest (exp's replay records, vec/exp.h)
+//   9 reduce     X = row sum of x scaled by w (reduce's replay records and address modifiers; needs A and B of one format)
+//  10 silu_glu   x@[w0 w1], X = vec_silu_glu of the two tiles of x@[w0 w1] (pm4's SwiGLU), x@[w0 w1]
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
@@ -34,7 +44,12 @@ std::uint32_t math_sync_tile_dst_index = 0;
 #define LLK2_MATH_FIDELITY static_cast<std::uint32_t>(MATH_FIDELITY)
 #include "compute_api/dest.h"
 #include "compute_api/matmul.h"
+#include "compute_api/copy.h"
 #include "compute_api/pack.h"
+#include "compute_api/reduce.h"
+#include "compute_api/sync.h"
+#include "compute_api/vec.h"
+#include "compute_api/vec_binary.h"
 
 constexpr DataFormat a_format   = static_cast<DataFormat>(UNPACK_A_IN);
 constexpr DataFormat b_format   = static_cast<DataFormat>(UNPACK_B_IN);
@@ -61,6 +76,89 @@ inline __attribute__((always_inline)) void call(const In0& in0, const In1& in1, 
         llk::pack(y, llk::l1_tensor<Rows, Cols, out_format>(slot(I)));
         llk::release(y);
     }
+}
+
+/// Slot 3 of sequences 5..10, first word: written by the math thread after X (white box, see between()).
+inline constexpr std::uint32_t probe_forgotten = 0x3F803F80; // two bf16 1.0s: the record no longer names call 0's configuration
+inline constexpr std::uint32_t probe_held      = 0x40004000; // two bf16 2.0s: the record still names call 0's configuration
+
+/// Call I = X, an op other than matmul, into slot I. Runs when SOLO says so.
+template <std::uint32_t I, class Op, class Slot>
+inline __attribute__((always_inline)) void other(const Op& op, const Slot& slot)
+{
+    if constexpr (SOLO < 0 || SOLO == static_cast<int>(I))
+    {
+        const auto y = op();
+        llk::pack(y, llk::l1_tensor<T, T, out_format>(slot(I)));
+        llk::release(y);
+    }
+}
+
+/// Sequences 5..10: x@w, X, x@w. The formats are template parameters so that nothing here is instantiated for a
+/// sequence that does not run (copy and reduce refuse the integer formats).
+template <std::uint32_t Seq, DataFormat A, DataFormat B, class Slot>
+inline __attribute__((always_inline)) void between(std::uint32_t a, std::uint32_t b, const Slot& slot)
+{
+    // Calls 0 and 2 (and the matmul inside X for the vec sequences): one Plan, x@w; silu_glu's X needs two tiles, so
+    // there w is [w0 w1] and every matmul of the sequence makes [1 x 2] tiles.
+    constexpr bool pair = Seq == 10;
+    constexpr std::uint32_t N = pair ? 2 * T : T;
+    using RingM  = std::conditional_t<pair, Ring12, Ring11>;
+    const auto x = llk::l1_tensor<T, T, A>(a);
+    const auto w = llk::l1_tensor<T, N, B>(b);
+    call<0, RingM, T, N>(x, w, slot);
+#ifdef LLK_TRISC_MATH
+    const void* const held = llk::llk_lib::math_programmed_for; // call 0's configuration (white box, below)
+    static_cast<void>(held);                                    // read only when SOLO < 0
+#endif
+    if constexpr (Seq == 5)
+    {
+        other<1>([&] { return llk::copy(x, llk::reserve_back<Ring11>()); }, slot);
+    }
+    else if constexpr (Seq == 6)
+    {
+        static_assert(A == DataFormat::Float32 && LLK2_DEST_FP32, "a copy straight to Dest: Float32 into a 32-bit Dest");
+        const auto xd = llk::l1_tensor<T, T, llk::L1Format {.format = A, .unpack_to_dest = true}>(a);
+        other<1>([&] { return llk::copy(xd, llk::reserve_back<Ring11>()); }, slot);
+    }
+    else if constexpr (Seq == 7)
+    {
+        other<1>([&] { return llk::vec_silu(llk::matmul(x, w, llk::reserve_back<RingM>())); }, slot);
+    }
+    else if constexpr (Seq == 8)
+    {
+        other<1>([&] { return llk::vec_exp(llk::matmul(x, w, llk::reserve_back<RingM>())); }, slot);
+    }
+    else if constexpr (Seq == 10)
+    {
+        // pm4's SwiGLU epilogue: silu_glu of the two tiles of x@[w0 w1] (call 0's Plan), into tile 0. Its SFPI loop is the one whose
+        // compiler-inserted replay record (ttreplay 0,32,1,1) covers matmul's slots 16..31.
+        static_assert(LLK2_DEST_FP32, "vec_silu_glu needs a 32-bit Dest");
+        if constexpr (SOLO < 0 || SOLO == 1)
+        {
+            const auto acc  = llk::matmul(x, w, llk::reserve_back<RingM>());
+            const auto last = llk::vec_silu_glu(llk::tile(acc, 0), llk::tile(acc, 1), llk::tile(acc, 0));
+            llk::pack(llk::tiles<1>(llk::rejoin(acc, last), 0), llk::l1_tensor<T, T, out_format>(slot(1)));
+            llk::release(acc);
+        }
+    }
+    else
+    {
+        static_assert(A == B, "reduce: the scaler in x's format");
+        const auto scaler = llk::l1_tensor<T, T, A>(b);
+        other<1>([&] { return llk::reduce<llk::reduce_modifiers {.kind = llk::ReduceKind::Sum}>(x, scaler, llk::reserve_back<Ring11>()); }, slot);
+    }
+#ifdef LLK_TRISC_MATH
+    if constexpr (SOLO < 0)
+    {
+        // White box, slot 3: after X the math thread no longer holds call 0's configuration: X's configure forgot it
+        // (math_common.h), or X is itself a matmul with its own key (reduce by product). Whether a stale
+        // record shows in slot 2 depends on what X leaves in the FPU state, e.g. where the compiler put its replay
+        // records in X's SFPI loop (pm4's silu_glu: over matmul's slots; here it may not be); this check does not.
+        *reinterpret_cast<volatile std::uint32_t*>(slot(3)) = llk::llk_lib::math_programmed_for != held ? probe_forgotten : probe_held;
+    }
+#endif
+    call<2, RingM, T, N>(x, w, slot);
 }
 
 /// Sequence Seq. A template, so that only its branch is instantiated (the integer and tiny sequences do not compile
@@ -117,6 +215,10 @@ inline __attribute__((always_inline)) void sequence(std::uint32_t a, std::uint32
         call<3, RingI, T, T>(s, s, slot);
         call<4, RingI, T, T>(u, u, slot);
         call<5, RingI, T, T>(s, u, slot);
+    }
+    else if constexpr (Seq >= 5)
+    {
+        between<Seq, a_format, b_format>(a, b, slot);
     }
     else
     {
