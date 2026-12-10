@@ -7,11 +7,17 @@ Helper functions for dimension-related calculations in matrix operations and Mat
 from dataclasses import dataclass
 from typing import Iterable, List, NamedTuple, Tuple
 
-from helpers.format_config import DataFormat, FormatConfig, is_dest_acc_needed
+from helpers.format_config import (
+    DataFormat,
+    FormatConfig,
+    InputOutputFormat,
+    is_dest_acc_needed,
+)
 from helpers.golden_generators import FACE_DIM, TILE_DIM
 from helpers.llk_params import (
     DestAccumulation,
     DestSync,
+    MathFidelity,
     StochasticRounding,
     Transpose,
 )
@@ -180,7 +186,7 @@ def matmul_fits_l1(
         None,
         formats.input_format,
         None,
-        formats.input_format,
+        formats.input_format_B,
         formats.output_format,
         tile_count_A=rt_dim * kt_dim,
         tile_count_B=kt_dim * ct_dim,
@@ -188,6 +194,26 @@ def matmul_fits_l1(
     )
     res_end = layout.buf_res_addr + layout.buf_res_tile_size * (rt_dim * ct_dim)
     return res_end <= TestConfig.PERF_COUNTERS_BASE_ADDR
+
+
+# Block-float weights (in1) beside a wider activation (in0), the decode/linear case of the
+# ttnn matmul factories: Bfp8_b or Bfp4_b weights with Float16_b or Bfp8_b activations.
+# test_matmul and test_perf_matmul both sweep this slice, at the fidelities below only.
+MATMUL_MIXED_B_FORMATS = [
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float16_b, input_format_B=DataFormat.Bfp8_b
+    ),
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float16_b, input_format_B=DataFormat.Bfp4_b
+    ),
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Bfp8_b, input_format_B=DataFormat.Bfp8_b
+    ),
+    InputOutputFormat(
+        DataFormat.Bfp8_b, DataFormat.Bfp8_b, input_format_B=DataFormat.Bfp4_b
+    ),
+]
+MATMUL_MIXED_B_FIDELITIES = [MathFidelity.LoFi, MathFidelity.HiFi2]
 
 
 # Dest occupancy (rt, ct) through dest Half 16-bit (8 tiles): 1×N, 2×N, 4×1 / 4×2.

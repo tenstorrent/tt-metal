@@ -19,6 +19,8 @@ from helpers.llk_params import (
 from helpers.matmul_sweep import (
     DEST_RT_CT_BLOCKS,
     MATMUL_CONFIG_AXES,
+    MATMUL_MIXED_B_FIDELITIES,
+    MATMUL_MIXED_B_FORMATS,
     MatmulConfig,
     dest_corner_mn,
     generate_face_layout_config_sweep,
@@ -125,27 +127,31 @@ def matmul_combos(
 MATMUL_AXIS_NAMES = ("formats", "dest_acc", "dest_sync", "ct_dim", "rt_dim", "kt_dim")
 
 
-@pytest.mark.perf
-@parametrize(
-    **flat_axes(
-        MATMUL_AXIS_NAMES,
-        matmul_combos(
-            formats=input_output_formats(
-                [
-                    DataFormat.Float16_b,
-                    DataFormat.Float32,
-                    DataFormat.Bfp8_b,
-                ]
+def _perf_matmul_dest_acc_modes(formats):
+    if is_dest_acc_needed(formats):
+        return [DestAccumulation.Yes]
+    return [DestAccumulation.No, DestAccumulation.Yes]
+
+
+# The mixed-B slice (block-float in1) is the one test_matmul sweeps, at its fidelities only.
+PERF_MATMUL_PARAMS = [
+    (*combination, math_fidelity)
+    for formats, fidelities in (
+        (
+            input_output_formats(
+                [DataFormat.Float16_b, DataFormat.Float32, DataFormat.Bfp8_b]
             ),
-            dest_acc=lambda formats: (
-                [DestAccumulation.Yes]
-                if is_dest_acc_needed(formats)
-                else [DestAccumulation.No, DestAccumulation.Yes]
-            ),
+            ALL_MATH_FIDELITIES,
         ),
-    ),
-    math_fidelity=ALL_MATH_FIDELITIES,
-)
+        (MATMUL_MIXED_B_FORMATS, MATMUL_MIXED_B_FIDELITIES),
+    )
+    for combination in matmul_combos(formats, _perf_matmul_dest_acc_modes)
+    for math_fidelity in fidelities
+]
+
+
+@pytest.mark.perf
+@parametrize(**flat_axes((*MATMUL_AXIS_NAMES, "math_fidelity"), PERF_MATMUL_PARAMS))
 def test_perf_matmul(
     perf_report,
     formats,
@@ -190,7 +196,7 @@ def test_perf_matmul(
             None,
             formats.input_format,
             None,
-            formats.input_format,
+            formats.input_format_B,
             formats.output_format,
             tile_count_A=matmul_dims.tile_cnt_in0,
             tile_count_B=matmul_dims.tile_cnt_in1,
