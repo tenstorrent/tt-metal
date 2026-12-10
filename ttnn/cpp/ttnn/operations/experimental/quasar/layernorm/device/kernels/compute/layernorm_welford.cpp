@@ -5,20 +5,19 @@
 // Quasar layer_norm, standard Welford, sliding-window two-pass compute.
 //
 // Threading: the kernel runs on C NEOs (num_threads = C). NEO t owns tile-rows t, t+C, ... of the
-// core's NCHt rows. Every NEO runs the same number of rounds, rounds = ceil(NCHt / C): a NEO that runs out of
-// rows recomputes NEO 0's row for that round (the reader feeds it the same tiles and the writer stores the
-// identical result to the same pages), so all NEOs, reader harts and writer harts stay in lock-step on the
-// STRIDED rings.
+// node's NCHt rows. The host deals rows in groups of C, so NCHt is a multiple of C and every NEO runs
+// rounds = NCHt / C rows of its own: all NEOs, reader harts and writer harts stay in lock-step on the STRIDED
+// rings without any NEO repeating another's row.
 //
 // Per tile-row:
 //
 //   Pass 1 (statistics): the reader streams the Wt tiles of the row through dfb::in, whose per-NEO capacity
 //   is `cb_length` tiles (the window). Each tile is transposed into DST and fed to the Welford LLK (mean / M2
 //   live in SFPU registers across the row). The first `Wt - tail` tiles are popped as consumed; the last
-//   `tail` tiles (host compile-time arg, = min(Wt, cb_length / 2)) are NOT popped and stay resident in the
-//   window. The tail is capped at half the window so the reader always has a double-buffer half free for the
-//   DM0 ISR credit batch. The host picks cb_length / 2 as a divisor of Wt so every ring's per-row stream is a
-//   whole number of credit batches.
+//   `tail` tiles (host compile-time arg, = cb_length / 2) are NOT popped and stay resident in the window. The
+//   tail is half the window so the reader always has a double-buffer half free for the DM0 ISR credit batch.
+//   The host picks a divisor of Wt (a few tiles, or the whole row when many nodes are active and it fits L1,
+//   so nothing is read twice), which keeps every ring's per-row stream a whole number of credit batches.
 //
 //   Pass 2 (normalize + affine): stats are finalised to mean / rstd column tiles. The resident tail is
 //   normalised first (it is at the front of the FIFO), then the reader re-sends ("reloads") tiles
@@ -27,10 +26,11 @@
 //   and dfb::out receives output tiles in that order. The writer maps p -> src(p) when it writes, and the
 //   reader streams gamma / beta tiles in that order too (one tile per processed tile, popped by compute).
 //
-// Ring access on Quasar: the rings shared with other NEOs are STRIDED (stride C), and the binary unpack
-// (unpack_AB, used by every *_bcast_* op) indexes entries, not strides, so every binary op reads tile index 0
-// with a wait(1) / op / pop(1) rhythm. The unary unpack (transpose_tile) is stride-aware, so pass 1 may index
-// the resident tail by j. Packing a batch is stride-aware.
+// Ring access on Quasar: the rings shared with other NEOs are STRIDED (stride C). Tile indices passed to the
+// unpack (unary and binary) and pack calls count this NEO's tiles, so pass 1 indexes the resident tail by j.
+// Every ring is waited on and popped a
+// chunk at a time (a credit batch of dfb::in, a block of the others, the whole row of dfb::xmm per stage), never
+// a single tile.
 //
 // Reader contract (dfb::in, per row):   push tiles 0..Wt-1, then push tiles 0..Wt-tail-1 again.
 // Reader contract (dfb::eps):           push 1 bf16 column-scalar tile of eps per NEO, once per kernel.
@@ -38,10 +38,12 @@
 // Writer contract (dfb::out):           per row, Wt tiles arrive in processing order.
 //
 // Compile-time args: Wt, W, cb_length, tail, block_size, compute_threads   Runtime args: NCHt
-// Defines:           FUSE_GAMMA, FUSE_BETA (gate the dfb::gamma / dfb::beta bindings)
+// Defines:           FUSE_GAMMA, FUSE_BETA (gate the dfb::gamma / dfb::beta bindings),
+//                    XMM_ROW (dfb::xmm holds a whole row: pass 2 runs stage by stage, see below)
 //
 // Notes:
-//  * The Welford LLK is used without a reciprocal LUT (reciprocal_size = 0 -> float division).
+//  * No reciprocal lookup table: reciprocal_size = 0 makes the Welford LLK calculate each 1 / N in the vector
+//    unit (integer N -> SFPCAST -> SFPNONLINEAR reciprocal).
 //  * transpose_tile on Quasar does not support fp32 unpack-to-dest (tt-llk#1559), so dfb::in must be a
 //    16-bit format on Quasar for now.
 //  * On Quasar the pack destination is baked at pack_init; every pack-target switch re-inits.
@@ -62,6 +64,7 @@
 #include "api/compute/welford.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+#include "ttnn/operations/experimental/quasar/layernorm/device/kernels/layernorm_welford_common.hpp"
 
 void kernel_main() {
     const uint32_t NCHt = get_arg(args::NCHt);
@@ -75,12 +78,10 @@ void kernel_main() {
     constexpr uint32_t tile_width = 32;
     static_assert(Wt > 0 && cb_length > 0 && blk > 0 && C > 0, "bad geometry");
     static_assert(cb_length % 2 == 0, "window must split into two ISR credit halves");
-    static_assert(tail == (Wt < cb_length / 2 ? Wt : cb_length / 2), "tail must be min(Wt, half the window)");
-    static_assert(blk <= cb_length / 2, "pass-2 block must fit in one half of the window");
-    static_assert(cb_length % blk == 0, "a pack batch must never straddle the end of a ring");
+    static_assert(tail == cb_length / 2 && tail <= Wt && Wt % tail == 0, "tail must be half the window and divide Wt");
+    static_assert(tail % blk == 0, "pass-2 blocks must tile the resident tail");
     static_assert(blk <= 4, "pass-2 block is limited by DST capacity (4 fp32 tiles in SyncHalf)");
 
-    constexpr uint32_t head = Wt - tail;
     // Valid columns in the last tile of the row (rows after the transpose).
     constexpr uint32_t last_tile_rows = (W % tile_width) == 0 ? tile_width : W % tile_width;
 
@@ -122,11 +123,11 @@ void kernel_main() {
     constexpr uint32_t mean_dst = 1;
     constexpr uint32_t var_dst = 2;
 
-    // No reciprocal LUT: the LLK divides.
+    // No reciprocal lookup table (size 0): the LLK calculates each 1 / N with SFPU instructions.
     static constexpr std::array<uint32_t, 0> no_lut{};
 
-    // Every NEO runs the same number of rounds (see header); C == 1 gives NCHt rounds.
-    const uint32_t rounds = (NCHt + C - 1) / C;
+    // Every NEO runs the same number of rounds (see header).
+    const uint32_t rounds = NCHt / C;
 
     compute_kernel_hw_startup(dfb_in, dfb_ex);
     eps.wait_front(1);  // pushed once by the reader, popped after its last use
@@ -154,6 +155,37 @@ void kernel_main() {
         }
     };
 
+    // XMM_ROW helpers: aim the packer once per stage (pack_target), then pack blocks without re-aiming.
+    [[maybe_unused]] auto pack_target = [&](uint32_t dst_dfb) __attribute__((always_inline)) {
+        pack_reconfig_data_format(dst_dfb);
+        pack_init(dst_dfb);  // BFD destination is baked at pack_init, not by the format reconfig
+    };
+    [[maybe_unused]] auto pack_block = [&](uint32_t dst_dfb, auto& dst_obj, uint32_t nb)
+                                           __attribute__((always_inline)) {
+                                               const auto nb16 = static_cast<uint16_t>(nb);
+                                               dst_obj.reserve_back(nb16);
+                                               tile_regs_wait();
+                                               for (uint32_t i = 0; i < nb; ++i) {
+                                                   pack_tile(i, dst_dfb);
+                                               }
+                                               tile_regs_release();
+                                               dst_obj.push_back(nb16);
+                                           };
+    [[maybe_unused]] auto stage_target = [&](auto to_xmm) __attribute__((always_inline)) {
+        if constexpr (decltype(to_xmm)::value) {
+            pack_target(dfb_xmm);
+        } else {
+            pack_target(dfb_out);
+        }
+    };
+    [[maybe_unused]] auto stage_pack = [&](auto to_xmm, uint32_t nb) __attribute__((always_inline)) {
+        if constexpr (decltype(to_xmm)::value) {
+            pack_block(dfb_xmm, xmm, nb);
+        } else {
+            pack_block(dfb_out, out, nb);
+        }
+    };
+
     for (uint32_t round = 0; round < rounds; ++round) {
         // ------------------------------------------------------------------ pass 1: Welford stats
         reconfig_data_format_srca(dfb_in);
@@ -163,26 +195,24 @@ void kernel_main() {
         tile_regs_acquire();
         uint32_t n = 0;  // samples consumed so far along W (indexes the LLK's 1/(n+1))
 
-        // Head: consume and pop.
-        for (uint32_t wt = 0; wt < head; ++wt) {
-            in.wait_front(1);
-            transpose_tile(dfb_in, 0 /*itile*/, input_dst);
-            welford_update<0 /*reciprocal_size*/>(input_dst, n /*start_idx*/, no_lut);
-            n += tile_width;
-            in.pop_front(1);
-        }
-        // Tail: consume but keep resident for pass 2 (unary unpack indexing is stride-aware).
-        for (uint32_t j = 0; j < tail; ++j) {
-            const uint32_t wt = head + j;
-            in.wait_front(static_cast<uint16_t>(j + 1));
-            transpose_tile(dfb_in, j /*itile*/, input_dst);
-            const uint32_t rows = (wt == Wt - 1) ? last_tile_rows : tile_width;
-            if (rows == tile_width) {
-                welford_update<0 /*reciprocal_size*/>(input_dst, n /*start_idx*/, no_lut);
-            } else {
-                welford_update_rows<0 /*reciprocal_size*/>(input_dst, n /*start_idx*/, 0 /*start_row*/, rows, no_lut);
+        // The row arrives in chunks of `tail` tiles (one DM0 ISR credit batch): wait for a chunk, fold its
+        // tiles, release it. The last chunk is not released: it stays resident for pass 2.
+        for (uint32_t c = 0; c < Wt; c += tail) {
+            in.wait_front(static_cast<uint16_t>(tail));
+            for (uint32_t j = 0; j < tail; ++j) {
+                transpose_tile(dfb_in, j /*itile*/, input_dst);
+                const uint32_t rows = (c + j == Wt - 1) ? last_tile_rows : tile_width;
+                if (rows == tile_width) {
+                    welford_update<0 /*reciprocal_size*/>(input_dst, n /*start_idx*/, no_lut);
+                } else {
+                    welford_update_rows<0 /*reciprocal_size*/>(
+                        input_dst, n /*start_idx*/, 0 /*start_row*/, rows, no_lut);
+                }
+                n += rows;
             }
-            n += rows;
+            if (c + tail < Wt) {
+                in.pop_front(static_cast<uint16_t>(tail));
+            }
         }
 
         // mean / var -> row 0 of mean_dst / var_dst (scale 1/W), then rotate into column 0 so the
@@ -222,11 +252,88 @@ void kernel_main() {
         pack_batch(dfb_ex2pe, ex2pe, 1);
 
         // ------------------------------------------------------------ pass 2: normalise + affine
-        // FIFO order is [tail tiles..., reloaded head tiles...]; blocks just walk it, one entry at a time.
+        // FIFO order is [tail tiles..., reloaded head tiles...]; blocks just walk it.
 
         ex.wait_front(1);
         ex2pe.wait_front(1);
 
+#ifdef XMM_ROW
+        // One stage at a time over the whole row: dfb::xmm holds the row, so the operand formats, the op and
+        // the pack destination are set once per stage per row, not once per block. Operands are waited on
+        // and popped a block at a time.
+        // xmm = x - mean
+        reconfig_data_format(dfb_in, dfb_ex);
+        sub_bcast_cols_init(dfb_in, dfb_ex);
+        pack_target(dfb_xmm);
+        for (uint32_t c = 0; c < Wt; c += tail) {
+            in.wait_front(static_cast<uint16_t>(tail));  // one chunk: the resident tail, then each reloaded batch
+            for (uint32_t b = 0; b < tail; b += blk) {
+                tile_regs_acquire();
+                for (uint32_t i = 0; i < blk; ++i) {
+                    sub_tiles_bcast_cols(dfb_in, dfb_ex, b + i /*itile0*/, 0 /*itile1*/, i);
+                }
+                tile_regs_commit();
+                pack_block(dfb_xmm, xmm, blk);
+            }
+            in.pop_front(static_cast<uint16_t>(tail));
+        }
+
+        // norm = xmm * rstd   -> xmm again if gamma / beta follow, else straight to out
+        reconfig_data_format(dfb_xmm, dfb_ex2pe);
+        mul_bcast_cols_init(dfb_xmm, dfb_ex2pe);
+        stage_target(std::bool_constant<(do_gamma || do_beta)>{});
+        // dfb::xmm holds the whole row from the previous stage: one wait per stage. Each block is popped as
+        // it is consumed, which makes room for the block this stage packs back.
+        xmm.wait_front(static_cast<uint16_t>(Wt));
+        for (uint32_t p = 0; p < Wt; p += blk) {
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < blk; ++i) {
+                mul_tiles_bcast_cols(dfb_xmm, dfb_ex2pe, i /*itile0*/, 0 /*itile1*/, i);
+            }
+            xmm.pop_front(static_cast<uint16_t>(blk));
+            tile_regs_commit();
+            stage_pack(std::bool_constant<(do_gamma || do_beta)>{}, blk);
+        }
+
+        // * gamma  (row-broadcast)
+        if constexpr (do_gamma) {
+            reconfig_data_format(dfb_xmm, dfb_gamma);
+            mul_bcast_rows_init(dfb_xmm, dfb_gamma);
+            stage_target(std::bool_constant<do_beta>{});
+            xmm.wait_front(static_cast<uint16_t>(Wt));
+            for (uint32_t p = 0; p < Wt; p += blk) {
+                tile_regs_acquire();
+                gamma.wait_front(static_cast<uint16_t>(blk));
+                for (uint32_t i = 0; i < blk; ++i) {
+                    mul_tiles_bcast_rows(dfb_xmm, dfb_gamma, i /*itile0*/, i /*itile1*/, i);
+                }
+                gamma.pop_front(static_cast<uint16_t>(blk));
+                xmm.pop_front(static_cast<uint16_t>(blk));
+                tile_regs_commit();
+                stage_pack(std::bool_constant<do_beta>{}, blk);
+            }
+        }
+
+        // + beta  (row-broadcast)
+        if constexpr (do_beta) {
+            reconfig_data_format(dfb_xmm, dfb_beta);
+            add_bcast_rows_init(dfb_xmm, dfb_beta);
+            pack_target(dfb_out);
+            xmm.wait_front(static_cast<uint16_t>(Wt));
+            for (uint32_t p = 0; p < Wt; p += blk) {
+                tile_regs_acquire();
+                beta.wait_front(static_cast<uint16_t>(blk));
+                for (uint32_t i = 0; i < blk; ++i) {
+                    add_tiles_bcast_rows(dfb_xmm, dfb_beta, i /*itile0*/, i /*itile1*/, i);
+                }
+                beta.pop_front(static_cast<uint16_t>(blk));
+                xmm.pop_front(static_cast<uint16_t>(blk));
+                tile_regs_commit();
+                pack_block(dfb_out, out, blk);
+            }
+        }
+#else
+        // dfb::xmm holds only two blocks: every block runs all its stages before the next block starts.
         for (uint32_t p = 0; p < Wt; p += blk) {
             const uint32_t nb = (Wt - p) < blk ? (Wt - p) : blk;
 
@@ -234,11 +341,11 @@ void kernel_main() {
             tile_regs_acquire();
             reconfig_data_format(dfb_in, dfb_ex);
             sub_bcast_cols_init(dfb_in, dfb_ex);
+            in.wait_front(static_cast<uint16_t>(nb));
             for (uint32_t i = 0; i < nb; ++i) {
-                in.wait_front(1);
-                sub_tiles_bcast_cols(dfb_in, dfb_ex, 0 /*itile0*/, 0 /*itile1*/, i);
-                in.pop_front(1);
+                sub_tiles_bcast_cols(dfb_in, dfb_ex, i /*itile0*/, 0 /*itile1*/, i);
             }
+            in.pop_front(static_cast<uint16_t>(nb));
             tile_regs_commit();
             pack_batch(dfb_xmm, xmm, nb);
 
@@ -246,11 +353,11 @@ void kernel_main() {
             tile_regs_acquire();
             reconfig_data_format(dfb_xmm, dfb_ex2pe);
             mul_bcast_cols_init(dfb_xmm, dfb_ex2pe);
+            xmm.wait_front(static_cast<uint16_t>(nb));
             for (uint32_t i = 0; i < nb; ++i) {
-                xmm.wait_front(1);
-                mul_tiles_bcast_cols(dfb_xmm, dfb_ex2pe, 0 /*itile0*/, 0 /*itile1*/, i);
-                xmm.pop_front(1);
+                mul_tiles_bcast_cols(dfb_xmm, dfb_ex2pe, i /*itile0*/, 0 /*itile1*/, i);
             }
+            xmm.pop_front(static_cast<uint16_t>(nb));
             tile_regs_commit();
             pack_stage(std::bool_constant<(do_gamma || do_beta)>{}, nb);
 
@@ -259,13 +366,13 @@ void kernel_main() {
                 tile_regs_acquire();
                 reconfig_data_format(dfb_xmm, dfb_gamma);
                 mul_bcast_rows_init(dfb_xmm, dfb_gamma);
+                xmm.wait_front(static_cast<uint16_t>(nb));
+                gamma.wait_front(static_cast<uint16_t>(nb));
                 for (uint32_t i = 0; i < nb; ++i) {
-                    xmm.wait_front(1);
-                    gamma.wait_front(1);
-                    mul_tiles_bcast_rows(dfb_xmm, dfb_gamma, 0 /*itile0*/, 0 /*itile1*/, i);
-                    xmm.pop_front(1);
-                    gamma.pop_front(1);
+                    mul_tiles_bcast_rows(dfb_xmm, dfb_gamma, i /*itile0*/, i /*itile1*/, i);
                 }
+                gamma.pop_front(static_cast<uint16_t>(nb));
+                xmm.pop_front(static_cast<uint16_t>(nb));
                 tile_regs_commit();
                 pack_stage(std::bool_constant<do_beta>{}, nb);
             }
@@ -275,17 +382,19 @@ void kernel_main() {
                 tile_regs_acquire();
                 reconfig_data_format(dfb_xmm, dfb_beta);
                 add_bcast_rows_init(dfb_xmm, dfb_beta);
+                xmm.wait_front(static_cast<uint16_t>(nb));
+                beta.wait_front(static_cast<uint16_t>(nb));
                 for (uint32_t i = 0; i < nb; ++i) {
-                    xmm.wait_front(1);
-                    beta.wait_front(1);
-                    add_tiles_bcast_rows(dfb_xmm, dfb_beta, 0 /*itile0*/, 0 /*itile1*/, i);
-                    xmm.pop_front(1);
-                    beta.pop_front(1);
+                    add_tiles_bcast_rows(dfb_xmm, dfb_beta, i /*itile0*/, i /*itile1*/, i);
                 }
+                beta.pop_front(static_cast<uint16_t>(nb));
+                xmm.pop_front(static_cast<uint16_t>(nb));
                 tile_regs_commit();
                 pack_batch(dfb_out, out, nb);
             }
         }
+
+#endif  // XMM_ROW
 
         ex.pop_front(1);
         ex2pe.pop_front(1);

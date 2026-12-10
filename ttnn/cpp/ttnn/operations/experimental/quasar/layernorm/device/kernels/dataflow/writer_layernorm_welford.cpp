@@ -10,10 +10,9 @@
 // degenerate case: hart w drains NEO w only.
 //
 // Output tiles arrive per row in processing order p = 0..Wt-1 and belong to source tile
-// src(p) = (Wt - tail + p) mod Wt, tail (host compile-time arg) = min(Wt, cb_length/2). Every NEO runs
-// rounds = ceil(NCHt / C) rows; NEO t's row in round k is row_start + k*C + t when real, else NEO 0's row of
-// that round (the compute recomputed it, so the bytes are identical to what NEO 0's drain stores). Both
-// mappings live in layernorm_welford_common.hpp, shared with the reader and compute kernels.
+// src(p) = (Wt - tail + p) mod Wt, tail (host compile-time arg) = the resident part of the row. Every NEO runs
+// rounds = NCHt / C rows (the host deals rows in groups of C); NEO t's row in round k is row_start + k*C + t.
+// Both mappings live in layernorm_welford_common.hpp, shared with the reader and compute kernels.
 //
 // dfb::out uses implicit sync (noc.async_write<TXN_ID>, DM0 ISR acks credits back to the packer); the drain
 // and write flush run in ~DataflowBuffer().
@@ -42,22 +41,32 @@ void kernel_main() {
     const uint32_t w = get_my_thread_id();
     const uint32_t W = get_num_threads();
     const uint32_t group = C / W;  // NEOs drained by this hart: w, w+W, ...
-    const uint32_t rounds = (NCHt + C - 1) / C;
+#ifdef SPLIT
+    const uint32_t rounds = NCHt;  // every NEO works on every row: NEO t takes tiles t, t + C, ... of it
+#else
+    const uint32_t rounds = NCHt / C;  // the host deals rows in groups of C
+#endif
 
     Noc noc;
     const auto out_acc = TensorAccessor(tensor::output);
     DataflowBuffer out(dfb::out);
 
     // Row of NEO t in round k, and source tile of processing position q (shared definitions).
-    auto row_of = [&](uint32_t t, uint32_t k)
-                      __attribute__((always_inline)) { return qsr_layernorm::row_of(row_start, NCHt, C, t, k); };
+    [[maybe_unused]] auto row_of = [&](uint32_t t, uint32_t k) __attribute__((always_inline)) {
+        return qsr_layernorm::row_of(row_start, C, t, k);
+    };
 
     for (uint32_t k = 0; k < rounds; ++k) {
         for (uint32_t q = 0; q < Wt; ++q) {
             const uint32_t src = qsr_layernorm::src_of<Wt, tail>(q);
             // One tile from each NEO of the group, in ring rotation order.
             for (uint32_t j = 0; j < group; ++j) {
+#ifdef SPLIT
+                noc.async_write<NocOptions::TXN_ID>(
+                    out, out_acc, {}, {.page_id = (row_start + k) * (Wt * C) + src * C + (w + j * W)});
+#else
                 noc.async_write<NocOptions::TXN_ID>(out, out_acc, {}, {.page_id = row_of(w + j * W, k) * Wt + src});
+#endif
             }
         }
     }
