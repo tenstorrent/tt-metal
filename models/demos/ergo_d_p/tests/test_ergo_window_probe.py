@@ -11,7 +11,9 @@ above DOC_USERS the warm-up must stop with an out-of-memory error, not hang.
 every chunk), then logs the next-token top-5 and a 32-token continuation, to compare with the full-depth run.
 ``test_window_throughput`` times 100K tokens through the serving runtime on the full-depth and the window-only cache,
 alternated, then the ring export, import and compare alone over 20 loops each; ``swaps-on`` runs the runtime with
-online expert swaps between chunks and logs each pass's swaps and host time next to its throughput.
+online expert swaps between chunks and logs each pass's swaps and host time next to its throughput, and
+``replicas-on`` adds a spare expert slot per chip and MoE layer for hot-expert replicas. Each mode logs the DRAM
+allocator's view after compile, so modes compare the spare slots' cost.
 """
 
 import json
@@ -95,16 +97,22 @@ def test_window_document_1m(mesh_device, device_params):
 
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
-@pytest.mark.parametrize("expert_swaps", [False, True], ids=["swaps-off", "swaps-on"])
+@pytest.mark.parametrize(
+    "expert_swaps, expert_replicas",
+    [(False, False), (True, False), (True, True)],
+    ids=["swaps-off", "swaps-on", "replicas-on"],
+)
 @pytest.mark.timeout(3600)
-def test_window_throughput(mesh_device, device_params, expert_swaps):
+def test_window_throughput(mesh_device, device_params, expert_swaps, expert_replicas):
     """100K tokens of the TTFT document through the serving runtime, full-depth vs window-only cache, alternated."""
     from models.demos.ergo_d_p.tt.kv_migration import export_window_rings, import_window_rings, rings_hold_slabs
     from models.demos.gpt_oss_d_p.tt.attention import allocate_kv_cache
 
     adapter = get_adapter("ergo_d_p")
     params = _params(adapter, 64, DEPTH, 1)
-    hf_config, runtime = _runtime(mesh_device, adapter, params, online_expert_swaps=expert_swaps)
+    hf_config, runtime = _runtime(
+        mesh_device, adapter, params, online_expert_swaps=expert_swaps, expert_replicas=expert_replicas
+    )
     swaps = runtime.expert_swaps
     window_kv = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
     full_kv = allocate_kv_cache(
@@ -120,7 +128,8 @@ def test_window_throughput(mesh_device, device_params, expert_swaps):
     for kv in caches.values():
         runtime.compile(kv)
     ids = json.loads(TTFT_DOC.read_text())["ids"][:THROUGHPUT_TOKENS]
-    row = {"tokens": len(ids), "passes": {name: [] for name in caches}}
+    row = {"tokens": len(ids), "after_compile": _dram(mesh_device), "passes": {name: [] for name in caches}}
+    logger.info(f"[ergo-window] DRAM after compile, expert replicas {expert_replicas}: {row['after_compile']}")
     if swaps is not None:
         row["expert_swaps"] = {name: [] for name in caches}
     for _ in range(THROUGHPUT_PASSES):
@@ -164,4 +173,5 @@ def test_window_throughput(mesh_device, device_params, expert_swaps):
         f"[ergo-window] throughput best of {THROUGHPUT_PASSES}: full {best['full']} tok/s, window {best['window']} "
         f"tok/s ({row['window_vs_full']:+.2%}); ring export {row['export_ms']} ms, import {row['import_ms']} ms, check {row['check_ms']} ms per chunk ({EXPORT_LOOPS} loops){swapped}"
     )
-    (RESULTS / f"window-throughput{'-swaps' if expert_swaps else ''}.json").write_text(json.dumps(row, indent=1))
+    mode = "-replicas" if expert_replicas else "-swaps" if expert_swaps else ""
+    (RESULTS / f"window-throughput{mode}.json").write_text(json.dumps(row, indent=1))

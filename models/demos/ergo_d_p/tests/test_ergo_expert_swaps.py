@@ -9,8 +9,8 @@ and ``SWAPS`` exchanges experts at the two chunk boundaries. The swaps cover par
 hops, on one column at 1 and 3 hops, two slots of one chip, and experts that move twice.
 
 - Reference, eager: at each boundary ``place_experts`` writes the new placement from the weight cache.
-- Swapped, eager: at each boundary ``swap_experts`` moves the weights with ``move_expert_slot``.
-- Swapped, traced: one captured chunk is replayed, with ``swap_experts`` between replays; it must not build a
+- Swapped, eager: at each boundary ``move_experts`` swaps the weights with ``move_expert_slot``.
+- Swapped, traced: one captured chunk is replayed, with ``move_experts`` between replays; it must not build a
   program after capture.
 
 Each placement is the same label map and the same weights in the same slots in all three passes, so the chunk
@@ -19,6 +19,7 @@ outputs, every layer's K/V, each chunk's route ledger and the bytes of every mov
 
 import hashlib
 import json
+from functools import partial
 
 import pytest
 import torch
@@ -67,15 +68,17 @@ def home_expert(slot, experts_per_chip):
 
 
 def swapped(labels, moe_layer_ids, swaps, experts_per_chip):
-    """``labels`` after ``swaps``; each pair must share a mesh row or column."""
-    out = labels.clone()
+    """``labels`` after ``swaps`` and the slot moves that make it; each pair must share a mesh row or column."""
+    out, moves = labels.clone(), []
     for layer_id, a, b in swaps:
         row = moe_layer_ids.index(layer_id)
-        coord_a, _ = label_slot(int(out[row, a]), MESH_SHAPE, experts_per_chip)
-        coord_b, _ = label_slot(int(out[row, b]), MESH_SHAPE, experts_per_chip)
+        label_a, label_b = int(out[row, 0, a]), int(out[row, 0, b])
+        coord_a, _ = label_slot(label_a, MESH_SHAPE, experts_per_chip)
+        coord_b, _ = label_slot(label_b, MESH_SHAPE, experts_per_chip)
         assert coord_a[0] == coord_b[0] or coord_a[1] == coord_b[1], f"layer {layer_id}: {a} and {b} are not aligned"
-        out[row, a], out[row, b] = out[row, b].clone(), out[row, a].clone()
-    return out
+        out[row, :, a], out[row, :, b] = label_b, label_a
+        moves.append((layer_id, "swap", label_a, label_b))
+    return out, moves
 
 
 def read_ledger(ledger):
@@ -96,13 +99,13 @@ def slot_digests(model, slots):
     return digests
 
 
-def run_chunks(model, prefill, ids, slot, at_boundary, boundaries, traced_output=None):
-    """Prefill ``ids`` into KV ``slot``, calling ``at_boundary(boundaries[i - 1])`` before chunk i > 0; eager unless
-    a trace's ``traced_output`` is given. Returns the output rows and each chunk's route ledger."""
+def run_chunks(model, prefill, ids, slot, boundaries, traced_output=None):
+    """Prefill ``ids`` into KV ``slot``, calling ``boundaries[i - 1]()`` before chunk i > 0; eager unless a trace's
+    ``traced_output`` is given. Returns the output rows and each chunk's route ledger."""
     outputs, ledgers = [], []
     for i, (start, end) in enumerate(prefill.chunks(N_TOKENS)):
         if i:
-            at_boundary(boundaries[i - 1])
+            boundaries[i - 1]()
         prefill.write_metadata(start, end, slot=slot)
         if traced_output is None:
             x = model.embed(prefill.shard_tokens(ids, start))
@@ -139,31 +142,34 @@ def test_swaps_match_direct_placement(mesh_device, device_params):
     )
     epc = model.moes[0].experts_per_chip
     swaps = [[(layer, home_expert(a, epc), home_expert(b, epc)) for layer, a, b in step] for step in SWAPS]
-    placements = [model.label_table.clone()]
+    placements, moves = [model.label_table.clone()], []
     for step in swaps:
-        placements.append(swapped(placements[-1], model.moe_layer_ids, step, epc))
+        table, step_moves = swapped(placements[-1], model.moe_layer_ids, step, epc)
+        placements.append(table)
+        moves.append(partial(model.move_experts, step_moves, table))
     moved = set()
     for step in swaps:
         for layer_id, a, b in step:
             row = model.moe_layer_ids.index(layer_id)
             for expert in (a, b):
-                coord, local = label_slot(int(placements[-1][row, expert]), MESH_SHAPE, epc)
+                coord, local = label_slot(int(placements[-1][row, 0, expert]), MESH_SHAPE, epc)
                 moved.add((row, (coord[0], coord[1]), local))
 
-    reference, reference_ledgers = run_chunks(model, prefill, ids, REFERENCE_SLOT, model.place_experts, placements[1:])
+    placed = [partial(model.place_experts, table) for table in placements[1:]]
+    reference, reference_ledgers = run_chunks(model, prefill, ids, REFERENCE_SLOT, placed)
     reference_digests = slot_digests(model, moved)
     model.place_experts(placements[0])
 
     model.warm_expert_moves()
-    swapped_eager = run_chunks(model, prefill, ids, SWAPPED_SLOT, model.swap_experts, swaps)
-    assert torch.equal(model.label_table, placements[-1]), "swap_experts left a different label table"
+    swapped_eager = run_chunks(model, prefill, ids, SWAPPED_SLOT, moves)
+    assert torch.equal(model.label_table, placements[-1]), "move_experts left a different label table"
     passes = [("swapped", SWAPPED_SLOT, *swapped_eager, slot_digests(model, moved))]
     model.place_experts(placements[0])
 
     trace_output = capture_chunk_trace(model, prefill)
     programs = mesh_device.num_program_cache_entries()
     try:
-        traced = run_chunks(model, prefill, ids, TRACED_SLOT, model.swap_experts, swaps, traced_output=trace_output)
+        traced = run_chunks(model, prefill, ids, TRACED_SLOT, moves, traced_output=trace_output)
     finally:
         model.trace_controller.release()
     new_programs = mesh_device.num_program_cache_entries() - programs

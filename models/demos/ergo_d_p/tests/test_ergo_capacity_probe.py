@@ -82,7 +82,7 @@ def _logit_row(mesh_device, logits: ttnn.Tensor, start: int, position: int, voca
     return vocab[:vocab_size].float()
 
 
-def _runtime(mesh_device, adapter, params, online_expert_swaps=False):
+def _runtime(mesh_device, adapter, params, online_expert_swaps=False, expert_replicas=False):
     """ErgoPrefillAdapter.build_runtime's runtime, on the fabric's CCL topology."""
     hf_config = adapter.load_hf_config()
     hf_config.max_seq_len = params.max_seq_len
@@ -108,6 +108,7 @@ def _runtime(mesh_device, adapter, params, online_expert_swaps=False):
         state_dict={},
         config=config,
         online_expert_swaps=online_expert_swaps,
+        expert_replicas=expert_replicas,
     )
 
 

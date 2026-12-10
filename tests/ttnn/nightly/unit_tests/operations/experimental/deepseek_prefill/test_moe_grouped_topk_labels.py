@@ -1,13 +1,16 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""moe_grouped_topk with an expert label table emits ``labels[labels_row, e]`` for every selected expert e.
+"""moe_grouped_topk with an expert label table emits ``labels[labels_row + t % label_slices, e]`` for every expert e
+selected for token row t.
 
-The reference is the same gate without labels on the same inputs: its indices mapped through the table must equal
-the labelled call's indices on every real row, pad rows keep the sentinel (= the expert count), and the weights are
-unchanged. Each label row is a random permutation, so a row read from the wrong page or an index remapped twice
-fails. An identity table must give exactly the no-labels output. The row is a runtime argument: walking every row
-of the table compiles one program, and a row past the table is rejected on a program cache hit too.
+The reference is the same gate without labels on the same inputs: its indices mapped through each token's label row
+must equal the labelled call's indices on every real row, pad rows keep the sentinel (the expert count, or the
+``sentinel`` argument), and the weights are unchanged. Each label row holds distinct random labels below the expert
+count plus one spare per 8 (Ergo's 288 labels), so a row read from the wrong page, a token dealt to the wrong slice or
+an index remapped twice fails. An identity table must give exactly the no-labels output. The first row is a runtime
+argument: walking every layer's rows compiles one program, and rows past the table are rejected on a program cache
+hit too.
 """
 
 import pytest
@@ -17,6 +20,8 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.moe.validation_helpers import build_padding_config
 
 LABEL_ROWS = 3
+# One spare label per 8 experts, as Ergo's replicas.
+SPARES_PER = 8
 
 
 def _inputs(device, shape, seed):
@@ -58,30 +63,51 @@ def _gate(inputs, k, groups, padding_config, **kwargs):
     [((1, 1, 640, 256), 8, 1, 601), ((1, 1, 33, 256), 8, 8, 17), ((1, 1, 64, 256), 8, 1, None)],
     ids=["ergo", "grouped_face_cross", "unpadded"],
 )
-def test_labels_remap_indices(device, shape, k, groups, real):
+@pytest.mark.parametrize("slices", [1, 8], ids=["one-slice", "eight-slices"])
+def test_labels_remap_indices(device, shape, k, groups, real, slices):
     device.enable_program_cache()
     experts = shape[-1]
+    num_labels = experts + experts // SPARES_PER
     inputs = _inputs(device, shape, 1049)
     padding = build_padding_config(device, real) if real is not None else None
     ref_weights, ref_indices = _gate(inputs, k, groups, padding)
     generator = torch.Generator().manual_seed(7)
-    table = torch.stack([torch.randperm(experts, generator=generator) for _ in range(LABEL_ROWS)])
+    table = torch.stack([torch.randperm(num_labels, generator=generator)[:experts] for _ in range(LABEL_ROWS * slices)])
     labels = _labels(device, table)
+    sentinel = ref_indices == experts
+    token_slice = torch.arange(ref_indices.shape[-2])[:, None] % slices
     programs = None
     for row in range(LABEL_ROWS):
-        weights, indices = _gate(inputs, k, groups, padding, expert_labels=labels, labels_row=row)
+        weights, indices = _gate(
+            inputs,
+            k,
+            groups,
+            padding,
+            expert_labels=labels,
+            labels_row=row * slices,
+            label_slices=slices,
+            sentinel=num_labels,
+        )
         if programs is None:
             programs = device.num_program_cache_entries()
         assert device.num_program_cache_entries() == programs, f"row {row} compiled a new program"
-        sentinel = ref_indices == experts
-        expected = torch.where(sentinel, ref_indices, table[row][ref_indices.clamp(max=experts - 1)])
-        assert torch.equal(indices, expected), f"row {row}: indices are not labels[row][reference]"
+        dealt = table[row * slices + token_slice, ref_indices.clamp(max=experts - 1)]
+        expected = torch.where(sentinel, num_labels, dealt)
+        assert torch.equal(indices, expected), f"row {row}: indices are not each token's label row of the reference"
         assert torch.equal(weights, ref_weights), f"row {row}: weights changed"
     if real is not None:
         assert bool((ref_indices[..., real:, :k] == experts).all()), "pad rows must carry the sentinel"
 
-    identity = _labels(device, torch.arange(experts).repeat(LABEL_ROWS, 1))
-    weights, indices = _gate(inputs, k, groups, padding, expert_labels=identity, labels_row=LABEL_ROWS - 1)
+    identity = _labels(device, torch.arange(experts).repeat(LABEL_ROWS * slices, 1))
+    weights, indices = _gate(
+        inputs,
+        k,
+        groups,
+        padding,
+        expert_labels=identity,
+        labels_row=(LABEL_ROWS - 1) * slices,
+        label_slices=slices,
+    )
     assert torch.equal(indices, ref_indices) and torch.equal(weights, ref_weights), "identity labels changed output"
 
 
@@ -92,6 +118,10 @@ def test_labels_reject_bad_table(device, expect_error):
     _gate(inputs, 8, 1, None, expert_labels=labels, labels_row=0)
     with expect_error(RuntimeError, "labels_row"):
         _gate(inputs, 8, 1, None, expert_labels=labels, labels_row=1)
+    sliced = _labels(device, torch.arange(256).repeat(8, 1))
+    _gate(inputs, 8, 1, None, expert_labels=sliced, labels_row=0, label_slices=8)
+    with expect_error(RuntimeError, "label_slices"):
+        _gate(inputs, 8, 1, None, expert_labels=sliced, labels_row=1, label_slices=8)
     with expect_error(RuntimeError, "UINT32"):
         _gate(
             inputs,
