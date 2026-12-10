@@ -299,21 +299,34 @@ FDMeshCommandQueue::~FDMeshCommandQueue() {
     num_outstanding_reads_.store(0);
 }
 
-void FDMeshCommandQueue::stop_completion_queue_reader_for_quiesce() {
-    {
-        std::lock_guard lock(reader_thread_cv_mutex_);
-        exit_condition_ = true;
-        reader_thread_cv_.notify_one();
-    }
+void FDMeshCommandQueue::request_stop_completion_queue_reader_for_quiesce() {
+    std::lock_guard lock(reader_thread_cv_mutex_);
+    exit_condition_ = true;
+    reader_thread_cv_.notify_one();
+}
+
+std::vector<MemoryPin> FDMeshCommandQueue::finish_stop_completion_queue_reader_for_quiesce() {
     if (completion_queue_reader_thread_.joinable()) {
         completion_queue_reader_thread_.join();
     }
-    completion_queue_reads_.clear();
+    while (!completion_queue_reads_.empty()) {
+        auto entry = completion_queue_reads_.pop();
+        if (entry) {
+            if (auto* buf_desc = std::get_if<MeshBufferReadDescriptor>(entry.get())) {
+                quiesce_deferred_memory_pins_.insert(
+                    quiesce_deferred_memory_pins_.end(),
+                    std::make_move_iterator(buf_desc->memory_pins.begin()),
+                    std::make_move_iterator(buf_desc->memory_pins.end()));
+                buf_desc->memory_pins.clear();
+            }
+        }
+    }
     for (auto& [_dev_id, queue] : read_descriptors_) {
         queue->clear();
     }
     num_outstanding_reads_.store(0);
     in_use_ = false;
+    return std::exchange(quiesce_deferred_memory_pins_, {});
 }
 
 void FDMeshCommandQueue::populate_read_descriptor_queue() {
@@ -1218,6 +1231,14 @@ void FDMeshCommandQueue::read_completion_queue() {
                         using T = std::decay_t<decltype(mesh_read_descriptor)>;
                         if constexpr (std::is_same_v<T, MeshBufferReadDescriptor>) {
                             this->copy_buffer_data_to_user_space(mesh_read_descriptor);
+                            if (exit_condition_.load(std::memory_order_acquire) &&
+                                !mesh_read_descriptor.memory_pins.empty()) {
+                                quiesce_deferred_memory_pins_.insert(
+                                    quiesce_deferred_memory_pins_.end(),
+                                    std::make_move_iterator(mesh_read_descriptor.memory_pins.begin()),
+                                    std::make_move_iterator(mesh_read_descriptor.memory_pins.end()));
+                                mesh_read_descriptor.memory_pins.clear();
+                            }
                         } else if constexpr (std::is_same_v<T, MeshReadEventDescriptor>) {
                             this->read_completion_queue_event(mesh_read_descriptor);
                             if (mesh_read_descriptor.on_complete && !exit_condition_.load()) {

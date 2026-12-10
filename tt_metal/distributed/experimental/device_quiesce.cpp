@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <unordered_set>
 #include <utility>
@@ -127,6 +128,18 @@ std::chrono::milliseconds elapsed_since(std::chrono::steady_clock::time_point st
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_time);
 }
 
+void quarantine_memory_pins_until_exit(std::vector<MemoryPin>& pins) {
+    if (pins.empty()) {
+        return;
+    }
+    static std::mutex quarantine_mutex;
+    static auto* quarantined_pins = new std::vector<MemoryPin>();
+    std::lock_guard<std::mutex> lock(quarantine_mutex);
+    quarantined_pins->insert(
+        quarantined_pins->end(), std::make_move_iterator(pins.begin()), std::make_move_iterator(pins.end()));
+    pins.clear();
+}
+
 }  // namespace
 
 QuiesceResult quiesce_for_soft_reset(distributed::MeshDevice& mesh_device, const QuiesceOptions& options) {
@@ -141,6 +154,10 @@ QuiesceResult quiesce_for_soft_reset(distributed::MeshDevice& mesh_device, const
         owns_all_open_devices,
         "quiesce_for_soft_reset() must be called on the root MeshDevice owning all open devices in its context "
         "(e.g., from open_mesh_device / open_unit_mesh, not a carved submesh or partial unit-mesh group).");
+    TT_FATAL(
+        mesh_device.get_submeshes().empty(),
+        "quiesce_for_soft_reset() cannot run while child submeshes are still alive; close and release all submeshes "
+        "first.");
     TT_FATAL(
         mesh_device.arch() == tt::ARCH::QUASAR,
         "quiesce_for_soft_reset() is only supported on Quasar AI-IP targets (got arch {}).",
@@ -189,7 +206,10 @@ QuiesceResult quiesce_for_soft_reset(distributed::MeshDevice& mesh_device, const
     // Stop FDMeshCommandQueue completion-queue reader threads before Phase 1 so host never issues
     // late send_completion_queue_read_ptr() MMIO writes after dispatch parks. Safe against full CQ
     // deadlock because cq_dispatch sinks D2H writes once quiesce_msg_t.control is non-zero.
-    mesh_impl.stop_command_queue_readers_for_quiesce();
+    // Hold any pending read MemoryPins until quiesce succeeds (or quarantine them on timeout) so
+    // dropping a pin cannot invoke PinnedMemoryCache::release() / EventSynchronize() against a
+    // stopped reader thread or unmap DMA pages before hardware stops.
+    std::vector<MemoryPin> deferred_memory_pins = mesh_impl.stop_command_queue_readers_for_quiesce();
 
     std::unordered_set<tt_cxy_pair> parked_cores;
 
@@ -222,6 +242,8 @@ QuiesceResult quiesce_for_soft_reset(distributed::MeshDevice& mesh_device, const
         std::vector<QuiesceCoreDiagnostic> unquiesced;
         if (!poll_until_all_quiesced(ctx, phase1_targets, deadline, unquiesced)) {
             ctx.set_quiesce_context_state(MetalContext::QuiesceContextState::QuiesceTimedOut);
+            quarantine_memory_pins_until_exit(deferred_memory_pins);
+            mesh_impl.abandon_profilers_for_quiesce(/*keep_dma_pinned=*/true);
             ctx.detach_debug_servers_for_quiesce();
             log_warning(
                 tt::LogMetal,
@@ -290,6 +312,7 @@ QuiesceResult quiesce_for_soft_reset(distributed::MeshDevice& mesh_device, const
     std::vector<QuiesceCoreDiagnostic> unquiesced_workers;
     if (!poll_until_all_quiesced(ctx, phase2_targets, deadline, unquiesced_workers)) {
         ctx.set_quiesce_context_state(MetalContext::QuiesceContextState::QuiesceTimedOut);
+        quarantine_memory_pins_until_exit(deferred_memory_pins);
         log_warning(
             tt::LogMetal,
             "quiesce_for_soft_reset() timed out in Phase 2 (worker drain/park) with {} unquiesced core(s).",
@@ -305,10 +328,12 @@ QuiesceResult quiesce_for_soft_reset(distributed::MeshDevice& mesh_device, const
     // Issue a host memory fence without calling cluster.l1_barrier() (which would issue new NOC2AXI writes).
     tt_driver_atomics::mfence();
 
-    // Mark MetalContext quiesced so MeshDevice::close() and process-exit teardowns emit zero MMIO/NOC2AXI
-    // transactions, and close MeshDevice host state inline.
+    // Mark MetalContext quiesced so PinnedMemory barrier events retire cleanly without EventSynchronize
+    // and MeshDevice::close() / process-exit teardowns emit zero MMIO/NOC2AXI transactions, then release
+    // deferred read MemoryPins and close MeshDevice host state inline.
     ctx.set_quiesce_context_state(MetalContext::QuiesceContextState::QuiescedForSoftReset);
     api_lock.unlock();
+    deferred_memory_pins.clear();
     mesh_device.close();
 
     return QuiesceResult{

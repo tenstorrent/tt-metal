@@ -252,6 +252,7 @@ public:
     };
 
     QuiesceContextState quiesce_context_state() const { return quiesce_context_state_.load(std::memory_order_acquire); }
+    uint64_t quiesce_generation() const { return quiesce_generation_.load(std::memory_order_acquire); }
     void set_quiesce_context_state(QuiesceContextState state);
     bool skip_hw_teardown_after_quiesce() const { return quiesce_context_state() != QuiesceContextState::None; }
     void detach_debug_servers_for_quiesce();
@@ -301,6 +302,7 @@ private:
     std::string device_error_message_;
     std::atomic<bool> device_error_detected_{false};
     std::atomic<QuiesceContextState> quiesce_context_state_{QuiesceContextState::None};
+    std::atomic<uint64_t> quiesce_generation_{0};
 
     // The MetalEnv is normally owned by the user
     // For the legacy code, we will initialize it in the MetalContext constructor and own the env

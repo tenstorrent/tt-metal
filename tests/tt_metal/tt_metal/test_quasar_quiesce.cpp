@@ -14,8 +14,12 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/mesh_event.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/experimental/context/metal_env.hpp>
 #include <tt-metalium/experimental/device_quiesce.hpp>
+#include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/memory/utils/memory_pin.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -785,6 +789,169 @@ TEST_F(QuasarDeviceQuiesceFixture, HostApiTimesOutOnStuckKernelAndFailsSafely) {
     EXPECT_TRUE(this->device().is_initialized());
     EXPECT_TRUE(this->device().close());
     EXPECT_ANY_THROW(this->create_devices());
+    cores_parked_ = true;
+}
+
+TEST_F(QuasarDeviceQuiesceFixture, HostApiRejectsLiveSubmeshAndQuiescesAfterRelease) {
+    auto submesh = this->devices_.at(0)->create_submesh(distributed::MeshShape(1, 1));
+    ASSERT_NE(submesh, nullptr);
+    ASSERT_FALSE(this->device().get_submeshes().empty());
+
+    // Reject both the root MeshDevice (while a child submesh is alive) and the submesh itself
+    // before stopping any CQ readers or writing any quiesce control words.
+    EXPECT_ANY_THROW((void)experimental::quiesce_for_soft_reset(this->device()));
+    EXPECT_ANY_THROW((void)experimental::quiesce_for_soft_reset(*submesh));
+    EXPECT_TRUE(this->device().is_initialized());
+
+    // Verify normal execution still works after rejected quiesce calls.
+    const NodeCoord worker{0, 0};
+    const uint32_t addr = this->device().allocator()->get_base_allocator_addr(HalMemType::L1);
+    std::vector<uint32_t> zero_word{0U};
+    slow_dispatch::WriteToL1(this->device(), worker, addr, zero_word);
+    auto wl = make_simple_write_workload(worker, addr, 0x50B3E541U, "after_submesh_reject");
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), wl, /*blocking=*/true);
+    std::vector<uint32_t> out{0U};
+    slow_dispatch::ReadFromL1(this->device(), worker, addr, sizeof(uint32_t), out);
+    EXPECT_EQ(out[0], 0x50B3E541U);
+
+    // Once the child submesh is closed and released, quiesce_for_soft_reset() succeeds cleanly.
+    EXPECT_TRUE(submesh->close());
+    submesh.reset();
+    ASSERT_TRUE(this->device().get_submeshes().empty());
+
+    auto res = experimental::quiesce_for_soft_reset(this->device());
+    EXPECT_TRUE(res.ok()) << "status=" << static_cast<int>(res.status);
+    EXPECT_FALSE(this->device().is_initialized());
+    cores_parked_ = true;
+}
+
+TEST(QuasarDeviceQuiesceExplicitEnvTest, ReopensAfterQuiesceWithoutRegisteredEnvContext) {
+    if (MetalContext::instance_exists(DEFAULT_CONTEXT_ID)) {
+        if (MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
+            GTEST_SKIP() << "libttsim permits only one Cluster initialization per process; run "
+                            "QuasarDeviceQuiesceExplicitEnvTest.* standalone on simulator";
+        }
+        MetalContext::destroy_instance(/*check_device_count=*/false, DEFAULT_CONTEXT_ID);
+    }
+
+    {
+        // Fresh MetalEnv without calling get_system_mesh(): TransitContextGuard creates a mesh-owned
+        // MetalContext (destroy_metal_context_instance_on_close_ = true).
+        MetalEnv env;
+        if (env.get_device_properties().arch() != tt::ARCH::QUASAR) {
+            GTEST_SKIP() << "Quasar-only quiesce test";
+        }
+
+        auto mesh =
+            distributed::MeshDevice::open_mesh_device(env, distributed::MeshDeviceConfig(distributed::MeshShape{1, 1}));
+        if (!mesh->impl().metal_context().rtoptions().is_simulator_or_emulated() ||
+            mesh->impl().metal_context().get_cluster().get_target_device_type() == tt::TargetDevice::Emule) {
+            mesh->close();
+            GTEST_SKIP() << "Device quiesce tests run under Quasar RISC-V simulator";
+        }
+
+        auto res = experimental::quiesce_for_soft_reset(*mesh);
+        ASSERT_TRUE(res.ok()) << "status=" << static_cast<int>(res.status);
+        EXPECT_FALSE(mesh->is_initialized());
+        mesh.reset();
+
+        // Reopen on the same MetalEnv: must reuse the adopted context and reinitialize cleanly
+        // rather than throwing "context_id 0 is already in use".
+        auto mesh2 =
+            distributed::MeshDevice::open_mesh_device(env, distributed::MeshDeviceConfig(distributed::MeshShape{1, 1}));
+        ASSERT_TRUE(mesh2->is_initialized());
+        EXPECT_TRUE(mesh2->close());
+        mesh2.reset();
+    }
+
+    // ~MetalEnv() must have torn down the adopted MetalContext cleanly.
+    EXPECT_FALSE(MetalContext::instance_exists(DEFAULT_CONTEXT_ID));
+}
+
+TEST_F(QuasarDeviceQuiesceMultiCQFixture, MultiCQConcurrentReadsStopWithoutDeadlockAndDeferPinRelease) {
+    if (this->IsSlowDispatch()) {
+        GTEST_SKIP() << "Multi-CQ FD reader test requires Fast Dispatch";
+    }
+
+    auto& ctx = MetalContext::instance();
+    const uint32_t page_size = 1024;
+    distributed::DeviceLocalBufferConfig local_cfg{.page_size = page_size, .buffer_type = BufferType::DRAM};
+    distributed::ReplicatedBufferConfig global_cfg{.size = page_size};
+    auto mesh_buf = distributed::MeshBuffer::create(global_cfg, local_cfg, &this->device());
+    std::vector<uint32_t> write_data(page_size / sizeof(uint32_t), 0x12345678U);
+    distributed::EnqueueWriteMeshBuffer(this->device().mesh_command_queue(0), mesh_buf, write_data, /*blocking=*/true);
+
+    // Launch a gated kernel on CQ1 so a subsequent non-blocking read on CQ1 blocks CQ1's reader
+    // thread while holding the shared FDMeshCommandQueue::reader_thread_pool_mutex_.
+    const NodeCoord src_worker{0, 0};
+    const NodeCoord dst_worker{1, 0};
+    reset_gate(src_worker, dst_worker);
+    auto gate_wl = make_gate_workload(src_worker, dst_worker, "multi_cq_reads_gate");
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(1), gate_wl, /*blocking=*/false);
+    ASSERT_TRUE(wait_for_gate_kernel_started(src_worker)) << "Gate kernel on CQ1 did not start";
+
+    // Enqueue non-blocking reads on CQ1 first (so CQ1's reader acquires reader_thread_pool_mutex_
+    // and blocks waiting on CQ1 completion data), then on CQ0 (so CQ0's reader blocks behind CQ1
+    // on reader_thread_pool_mutex_). Track their MemoryPins via custom ref-count callbacks and
+    // drop the DistributedHostBuffers so only the CQ readers/queues own the pins.
+    auto cq1_storage = std::make_shared<std::vector<uint32_t>>(page_size / sizeof(uint32_t), 0U);
+    auto cq0_storage = std::make_shared<std::vector<uint32_t>>(page_size / sizeof(uint32_t), 0U);
+    std::atomic<int> cq1_pin_refs{0};
+    std::atomic<int> cq0_pin_refs{0};
+    std::atomic<bool> cq1_pin_released_after_quiesced{false};
+    std::atomic<bool> cq0_pin_released{false};
+
+    {
+        MemoryPin cq1_pin(
+            [&]() { cq1_pin_refs.fetch_add(1, std::memory_order_acq_rel); },
+            [&, storage = cq1_storage]() {
+                if (cq1_pin_refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    cq1_pin_released_after_quiesced.store(
+                        ctx.quiesce_context_state() == MetalContext::QuiesceContextState::QuiescedForSoftReset,
+                        std::memory_order_release);
+                }
+            });
+        HostBuffer hb1(ttsl::Span<uint32_t>(cq1_storage->data(), cq1_storage->size()), std::move(cq1_pin));
+        auto dhb1 = DistributedHostBuffer::create(this->device().shape());
+        dhb1.emplace_shard(distributed::MeshCoordinate{0, 0}, [&]() { return hb1; });
+        this->device().mesh_command_queue(1).enqueue_read(mesh_buf, dhb1, /*shards=*/std::nullopt, /*blocking=*/false);
+    }
+
+    // Give CQ1's reader a moment to pop its descriptor and acquire reader_thread_pool_mutex_.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    {
+        MemoryPin cq0_pin(
+            [&]() { cq0_pin_refs.fetch_add(1, std::memory_order_acq_rel); },
+            [&, storage = cq0_storage]() {
+                if (cq0_pin_refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    cq0_pin_released.store(true, std::memory_order_release);
+                }
+            });
+        HostBuffer hb0(ttsl::Span<uint32_t>(cq0_storage->data(), cq0_storage->size()), std::move(cq0_pin));
+        auto dhb0 = DistributedHostBuffer::create(this->device().shape());
+        dhb0.emplace_shard(distributed::MeshCoordinate{0, 0}, [&]() { return hb0; });
+        this->device().mesh_command_queue(0).enqueue_read(mesh_buf, dhb0, /*shards=*/std::nullopt, /*blocking=*/false);
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    // Open the gate asynchronously while quiesce runs. If stop_command_queue_readers_for_quiesce()
+    // joined CQ0 before signaling CQ1, quiesce would deadlock here.
+    std::thread ungate([this, src_worker]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        open_gate(src_worker);
+    });
+
+    auto res = experimental::quiesce_for_soft_reset(
+        this->device(), experimental::QuiesceOptions{.timeout = std::chrono::seconds(10)});
+    ungate.join();
+
+    EXPECT_TRUE(res.ok()) << "status=" << static_cast<int>(res.status);
+    EXPECT_FALSE(this->device().is_initialized());
+    // CQ1's deferred pin must have been held until QuiescedForSoftReset was set, then released cleanly.
+    EXPECT_TRUE(cq1_pin_released_after_quiesced.load(std::memory_order_acquire));
+    EXPECT_TRUE(cq0_pin_released.load(std::memory_order_acquire));
     cores_parked_ = true;
 }
 

@@ -1138,7 +1138,8 @@ void RealtimeProfilerManager::run_receiver() {
     log_debug(tt::LogMetal, "[Real-time profiler] Receiver thread started for {} devices", devices_.size());
 
     const uint64_t num_pages_received = run_receiver_loop();
-    const uint64_t num_pages_drained = drain_receiver_on_shutdown();
+    const uint64_t num_pages_drained =
+        abandon_without_hw_io_.load(std::memory_order_acquire) ? 0 : drain_receiver_on_shutdown();
 
     log_debug(
         tt::LogMetal,
@@ -1237,7 +1238,48 @@ void RealtimeProfilerManager::on_callback_unregistered(tt::ProgramRealtimeProfil
     }
 }
 
-RealtimeProfilerManager::~RealtimeProfilerManager() { shutdown(); }
+RealtimeProfilerManager::~RealtimeProfilerManager() {
+    if (!abandoned_) {
+        shutdown();
+    }
+}
+
+void RealtimeProfilerManager::abandon_for_quiesce(bool keep_dma_pinned) {
+    if (abandoned_) {
+        return;
+    }
+    abandoned_ = true;
+    abandon_without_hw_io_.store(true, std::memory_order_release);
+    MetalContext::instance(context_id_).data_collector()->DetachRealtimeProfilerCallbackListener(this);
+
+    if (receiver_thread_.joinable()) {
+        stop_.store(true, std::memory_order_release);
+        notify_finish_sync_waiters();
+        receiver_thread_.join();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(consumers_mutex_);
+        for (auto& [handle, consumer] : consumers_) {
+            stop_consumer(*consumer, ConsumerStopMode::StopWithoutDrain);
+        }
+        consumers_.clear();
+    }
+
+    tracy_handler_.reset();
+    for (auto& dev_state : devices_) {
+        tt::NotifyProgramRealtimeProfilerDeactivated(context_id_, dev_state.chip_id);
+        if (keep_dma_pinned && dev_state.socket) {
+            // Quarantine D2HSocket (and its backing shm + PinnedMemory) until process exit so an
+            // unquiesced RT profiler push kernel cannot DMA into unmapped/freed host pages.
+            static std::mutex quarantine_mutex;
+            static auto* quarantined_sockets = new std::vector<std::unique_ptr<D2HSocket>>();
+            std::lock_guard<std::mutex> lock(quarantine_mutex);
+            quarantined_sockets->push_back(std::move(dev_state.socket));
+        }
+    }
+    devices_.clear();
+}
 
 void RealtimeProfilerManager::shutdown() {
     // Upper bound on the wait for the push kernel to finish draining; see the poll below.

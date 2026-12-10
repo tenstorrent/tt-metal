@@ -60,6 +60,12 @@ public:
     // and notifies deactivation. Safe to call multiple times.
     void shutdown();
 
+    // Hardware-silent teardown used when quiesce_for_soft_reset() timed out or after hardware
+    // quiesce: stops host threads/callbacks without issuing any device L1/MMIO transactions.
+    // When keep_dma_pinned is true, quarantines per-device D2H sockets until process exit so
+    // unquiesced push kernels cannot DMA into unmapped host pages.
+    void abandon_for_quiesce(bool keep_dma_pinned);
+
     // Requests the receiver to run a finish-path sync and blocks until it completes or times out; throttled to one
     // request per 60s and a no-op when no devices are active.
     void trigger_sync_check();
@@ -198,6 +204,8 @@ private:
     std::vector<DeviceState> devices_;
     std::thread receiver_thread_;
     std::atomic<bool> stop_{false};
+    std::atomic<bool> abandon_without_hw_io_{false};
+    bool abandoned_{false};
     std::atomic<bool> finish_sync_requested_{false};
     std::atomic<bool> finish_sync_busy_{false};
     std::atomic<std::chrono::steady_clock::rep> last_sync_request_at_{0};

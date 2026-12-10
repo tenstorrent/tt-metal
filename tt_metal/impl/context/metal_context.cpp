@@ -357,7 +357,10 @@ void MetalContext::set_fast_dispatch_mode(bool enable) {
 }
 
 void MetalContext::set_quiesce_context_state(QuiesceContextState state) {
-    quiesce_context_state_.store(state, std::memory_order_release);
+    const auto prev = quiesce_context_state_.exchange(state, std::memory_order_acq_rel);
+    if (state != QuiesceContextState::None && prev != state) {
+        quiesce_generation_.fetch_add(1, std::memory_order_acq_rel);
+    }
     get_cluster().set_skip_driver_close_on_destroy(state != QuiesceContextState::None);
     if (state == QuiesceContextState::QuiescedForSoftReset) {
         // Parked harts spin on nop until RISC reset; force a full teardown + FW relaunch if

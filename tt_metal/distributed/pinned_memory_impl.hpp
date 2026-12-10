@@ -14,6 +14,7 @@
 
 #include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt-metalium/execution/mesh_event.hpp>
+#include "impl/context/context_types.hpp"
 
 namespace tt::umd {
 class SysmemBuffer;
@@ -45,6 +46,7 @@ public:
      */
     PinnedMemoryImpl(
         MetalEnvImpl& metal_env,
+        ContextId context_id,
         const std::vector<IDevice*>& devices,
         void* host_buffer,
         size_t buffer_size,
@@ -90,7 +92,14 @@ public:
     void unlock();
 
 private:
+    struct BarrierEventEntry {
+        distributed::MeshEvent event;
+        uint64_t quiesce_generation = 0;
+    };
+
+    bool is_barrier_event_retired(uint64_t event_quiesce_generation) const;
     void drain_barrier_events();
+    void release_or_quarantine_device_buffers();
 
     void initialize_from_devices(
         const std::vector<IDevice*>& devices,
@@ -101,6 +110,7 @@ private:
 
     // Pointer rather than reference so the move assignment operator below stays viable.
     MetalEnvImpl* metal_env_ = nullptr;
+    ContextId context_id_ = DEFAULT_CONTEXT_ID;
     size_t buffer_size_;
     bool map_to_noc_;
     PinnedMemoryDeviceAccess device_access_ = PinnedMemoryDeviceAccess::ReadWrite;
@@ -123,7 +133,7 @@ private:
     // Map from logical device ID to its associated MMIO device ID
     std::unordered_map<ChipId, ChipId> device_to_mmio_map_;
 
-    std::deque<distributed::MeshEvent> barrier_events_;
+    std::deque<BarrierEventEntry> barrier_events_;
 };
 
 }  // namespace experimental

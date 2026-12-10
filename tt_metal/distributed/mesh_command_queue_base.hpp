@@ -246,8 +246,12 @@ public:
     // Rethrows an exception stored by the completion-queue reader thread, if any.
     virtual void throw_if_reader_failed() {}
 
-    // Quiesce support: stop background completion-queue reader thread (preventing further rd_ptr MMIO writes).
-    virtual void stop_completion_queue_reader_for_quiesce() {}
+    // Quiesce support: stop background completion-queue reader threads in two passes (request all
+    // readers to exit before joining any, avoiding deadlock on the shared reader_thread_pool_mutex_),
+    // and return any pending read MemoryPins so callers can release or quarantine them only after
+    // hardware quiesce finishes.
+    virtual void request_stop_completion_queue_reader_for_quiesce() {}
+    virtual std::vector<MemoryPin> finish_stop_completion_queue_reader_for_quiesce() { return {}; }
 };
 
 }  // namespace tt::tt_metal::distributed

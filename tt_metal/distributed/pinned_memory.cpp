@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <cstdint>
 #include <utility>
 #include <unistd.h>
@@ -19,6 +20,7 @@
 #include <tt-metalium/execution/mesh_event.hpp>
 #include "mesh_event_impl.hpp"
 #include <tt-metalium/execution/distributed.hpp>
+#include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include <tt-umd/system_memory/sysmem_buffer.hpp>
 #include "impl/dispatch/host_cq.hpp"
@@ -40,22 +42,28 @@ tt::umd::DeviceBufferAccess to_umd_access(PinnedMemoryDeviceAccess access) {
 // PinnedMemoryImpl implementation
 PinnedMemoryImpl::PinnedMemoryImpl(
     MetalEnvImpl& metal_env,
+    ContextId context_id,
     const std::vector<IDevice*>& devices,
     void* host_buffer,
     size_t buffer_size,
     bool map_to_noc,
     PinnedMemoryDeviceAccess access) :
-    metal_env_(&metal_env), buffer_size_(buffer_size), map_to_noc_(map_to_noc), device_access_(access) {
+    metal_env_(&metal_env),
+    context_id_(context_id),
+    buffer_size_(buffer_size),
+    map_to_noc_(map_to_noc),
+    device_access_(access) {
     initialize_from_devices(devices, host_buffer, buffer_size, map_to_noc, access);
 }
 
 PinnedMemoryImpl::~PinnedMemoryImpl() {
     drain_barrier_events();
-    device_buffers_.clear();
+    release_or_quarantine_device_buffers();
 }
 
 PinnedMemoryImpl::PinnedMemoryImpl(PinnedMemoryImpl&& other) noexcept :
     metal_env_(std::exchange(other.metal_env_, nullptr)),
+    context_id_(other.context_id_),
     buffer_size_(std::exchange(other.buffer_size_, 0)),
     map_to_noc_(std::exchange(other.map_to_noc_, false)),
     device_access_(std::exchange(other.device_access_, PinnedMemoryDeviceAccess::ReadWrite)),
@@ -70,9 +78,10 @@ PinnedMemoryImpl::PinnedMemoryImpl(PinnedMemoryImpl&& other) noexcept :
 PinnedMemoryImpl& PinnedMemoryImpl::operator=(PinnedMemoryImpl&& other) noexcept {
     if (this != &other) {
         drain_barrier_events();
-        device_buffers_.clear();
+        release_or_quarantine_device_buffers();
 
         metal_env_ = std::exchange(other.metal_env_, nullptr);
+        context_id_ = other.context_id_;
         buffer_size_ = std::exchange(other.buffer_size_, 0);
         map_to_noc_ = std::exchange(other.map_to_noc_, false);
         device_access_ = std::exchange(other.device_access_, PinnedMemoryDeviceAccess::ReadWrite);
@@ -317,20 +326,57 @@ bool PinnedMemoryImpl::usable_from_noc(ChipId device_id) const {
     return map_to_noc_ && (mmio_it->second == device_id);
 }
 
-void PinnedMemoryImpl::add_barrier_event(const distributed::MeshEvent& event) {
-    barrier_events_.push_back(event);
+bool PinnedMemoryImpl::is_barrier_event_retired(uint64_t event_quiesce_generation) const {
+    if (!MetalContext::instance_exists(context_id_)) {
+        return true;
+    }
+    const auto& ctx = MetalContext::instance(context_id_);
+    return ctx.skip_hw_teardown_after_quiesce() || ctx.quiesce_generation() != event_quiesce_generation;
+}
 
-    // Clear completed barrier events to avoid unbounded growth of the barrier queue.
+void PinnedMemoryImpl::release_or_quarantine_device_buffers() {
+    if (device_buffers_.empty()) {
+        return;
+    }
+    if (MetalContext::instance_exists(context_id_) && MetalContext::instance(context_id_).quiesce_context_state() ==
+                                                          MetalContext::QuiesceContextState::QuiesceTimedOut) {
+        // Keep SysmemBuffers pinned until process exit so unquiesced kernels cannot UAF
+        // released physical pages even if caller-owned PinnedMemory objects are destroyed.
+        static std::mutex quarantine_mutex;
+        static auto* quarantined_buffers = new std::vector<std::unique_ptr<tt::umd::SysmemBuffer>>();
+        std::lock_guard<std::mutex> lock(quarantine_mutex);
+        for (auto& [_chip_id, buf] : device_buffers_) {
+            if (buf) {
+                quarantined_buffers->push_back(std::move(buf));
+            }
+        }
+        device_buffers_.clear();
+        return;
+    }
+    device_buffers_.clear();
+}
+
+void PinnedMemoryImpl::add_barrier_event(const distributed::MeshEvent& event) {
+    const uint64_t quiesce_gen =
+        MetalContext::instance_exists(context_id_) ? MetalContext::instance(context_id_).quiesce_generation() : 0;
+    barrier_events_.push_back(BarrierEventEntry{event, quiesce_gen});
+
+    // Clear completed (or quiesce-retired) barrier events to avoid unbounded growth of the barrier queue.
     while (!barrier_events_.empty()) {
-        auto& event = barrier_events_.front();
+        auto& entry = barrier_events_.front();
+        if (is_barrier_event_retired(entry.quiesce_generation)) {
+            barrier_events_.pop_front();
+            continue;
+        }
         if (!metal_env_->get_rtoptions().get_fast_dispatch()) {
             barrier_events_.pop_front();
             continue;
         }
         bool all_devices_completed = true;
-        for (const auto& coord : event.impl().device_range()) {
-            auto* physical_device = event.device()->impl().get_device(coord);
-            if (host_cq(*physical_device, event.impl().mesh_cq_id()).last_completed_event() < event.impl().id()) {
+        for (const auto& coord : entry.event.impl().device_range()) {
+            auto* physical_device = entry.event.device()->impl().get_device(coord);
+            if (host_cq(*physical_device, entry.event.impl().mesh_cq_id()).last_completed_event() <
+                entry.event.impl().id()) {
                 all_devices_completed = false;
                 break;
             }
@@ -347,8 +393,10 @@ bool PinnedMemoryImpl::lock_may_block() const { return !barrier_events_.empty();
 
 void PinnedMemoryImpl::drain_barrier_events() {
     while (!barrier_events_.empty()) {
-        auto& event = barrier_events_.front();
-        distributed::EventSynchronize(event);
+        auto& entry = barrier_events_.front();
+        if (!is_barrier_event_retired(entry.quiesce_generation)) {
+            distributed::EventSynchronize(entry.event);
+        }
         barrier_events_.pop_front();
     }
 }
@@ -369,7 +417,13 @@ PinnedMemory::PinnedMemory(
     bool map_to_noc,
     PinnedMemoryDeviceAccess access) :
     pImpl(std::make_unique<PinnedMemoryImpl>(
-        mesh_device.impl().metal_env(), devices, host_buffer, buffer_size, map_to_noc, access)) {}
+        mesh_device.impl().metal_env(),
+        mesh_device.impl().get_context_id(),
+        devices,
+        host_buffer,
+        buffer_size,
+        map_to_noc,
+        access)) {}
 
 PinnedMemory::~PinnedMemory() = default;
 
