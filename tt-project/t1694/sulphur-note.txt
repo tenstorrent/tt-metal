@@ -1,6 +1,6 @@
 Request: please do not set MINIMAX_H3_SDPA_LOFI_FORWARDS in serving yet; nothing to change on your side for this commit. It is a key for the user's look at pairs, not for users.
 
-What landed: ltx-rt commit https://github.com/tenstorrent/tt-metal/commit/@SHA@ adds the key MINIMAX_H3_SDPA_LOFI_FORWARDS to Flash. It lists the forwards (1 to 6, comma-separated) of the 10 s text clip at 1344x768 (6 forwards, rung 73728) that run their attention multiplies at LoFi. Unset or 0: every forward of every request runs as built. Any other value raises on every request. There is no default for any cell.
+What landed: ltx-rt commit https://github.com/tenstorrent/tt-metal/commit/d9649bb06011aba0e8272a4565e38fc8c6602122 adds the key MINIMAX_H3_SDPA_LOFI_FORWARDS to Flash. It lists the forwards (1 to 6, comma-separated) of the 10 s text clip at 1344x768 (6 forwards, rung 73728) that run their attention multiplies at LoFi. Unset or 0: every forward of every request runs as built. Any other value raises on every request. There is no default for any cell.
 
 Unset is stock, byte for byte: on that exact commit, on yyz2-c21u08, seeds 44, 42 and 43 with the key unset gave the same latent, frames and audio hashes as stock on the commit before (seed 44 latent 73e4c51f503360d3), and with the key at 6 the same hashes as FastH3 task 1686's last-forward clips (seed 44 latent ca562c5538ed58ac).
 

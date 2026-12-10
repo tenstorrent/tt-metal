@@ -75,9 +75,15 @@ first request with the key compiles. They stay in this landing (the device proof
 follow-up fixes the wording and makes warm-up produce both programs. The sulphur note says the corrected remark
 (tt-project/t1694/sulphur-note.txt, @SHA@ = the landed commit).
 
-Next step: land. `git switch -c ttp/t1694-flash-lofi-per-forward-key-on-ltx-rt-wit-land origin/ltx-rt` (must still be
-54bc1bd94258, else see below), `git cherry-pick d9649bb06011`, `ttp push --detach`. Then step 4 above (landed note,
-sulphur note, LTX-RT-SERVE.txt line 1, FLASH-BEYOND.txt row 15 / line 432, t1686/TABLE.txt LANDING block and line 45),
-`ttp obligation receipt o569`, `tp-commit --check`, result.json.
-- origin/ltx-rt moved: if the new commits touch none of the files the twin's forward path loads, say so and land by
-  cherry-pick; else the twin's proof is not on the landing head: hand off with that question.
+Step 3 done: `ttp checks --target origin/ltx-rt` passed on d9649bb06011 (4 checks, 03:35 EST; the rerun of the added
+tests was skipped there: the checks collect none of them; they pass locally, 58). `ttp push --detach` from the land
+branch landed it at 03:37 EST: origin/ltx-rt = d9649bb06011aba0e8272a4565e38fc8c6602122 (the same commit the twin and
+the review ran on; push log tt-project/state/pushes/t1694-20261210-083516-399989.log).
+Step 4 done (03:37-03:38 EST): `ttp note 'landed: ...'`; the note to sulphur (inbox id 725a1ad3a07a5dbe, text in
+tt-project/t1694/sulphur-note.txt); tt-project/t1694/after-land.py set line 1 of
+/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt, row 15 of /home/smarton/fasth3/private/flash-cuts/FLASH-BEYOND.txt
+and line 45 and the LANDING block of /home/smarton/fasth3/private/flash-cuts/t1686/TABLE.txt (backups .bak-1210a
+beside each); fasth3-serve-stale prints nothing (rc 0); obligation o569 receipt filed.
+
+Next step: none in this task. Follow-up (in result.json): the cell default after the look at pairs (task 1693), with
+warm-up making both programs, the `lofi_steps` docstring and test comment corrected, and a background-stability row.
