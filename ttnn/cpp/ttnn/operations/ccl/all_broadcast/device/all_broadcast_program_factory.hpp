@@ -11,8 +11,9 @@
 namespace ttnn::prim {
 // With a tiled interleaved input and output, the program copies the pages in
 // per-link ranges that are runtime args, so one program serves every row
-// count, and the hash leaves the rows out. A sharded output's accessor takes
-// its shard and tensor shapes as compile-time args, which follow the rows.
+// count, and the hash leaves the rows out. A sharded output is left out of
+// this, because its writer's accessor takes the shard and tensor shapes as
+// compile-time args, which follow the rows.
 bool all_broadcast_program_is_row_free(const AllBroadcastParams& operation_attributes, const Tensor& input);
 
 struct AllBroadcastProgramFactory {
