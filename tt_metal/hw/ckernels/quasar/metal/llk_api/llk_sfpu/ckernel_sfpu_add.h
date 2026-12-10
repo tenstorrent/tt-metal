@@ -189,7 +189,8 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
  * (SFPLOAD, SFPLOAD done, SFPADD, SFPSTORE done), so no macro carries a SrcS bank event: the read bank is released by
  * the plain in1 load and the write bank by the plain store.
  *
- * @note Owns macro sequences 0-1 and captured instruction registers 4-6.
+ * @note Owns macro sequences 0-1 and captured instruction registers 4-6. Call init() again after any other SFPU init that
+ * programs them (SrcS exp, Dest-side signbit) before the next tile.
  */
 template <sfpi::DataLayout LAYOUT>
 struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
@@ -236,10 +237,13 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
         TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, STORE_ROUND_WORD);
         TTI_SFPCONFIG(0x0000, p_sfpconfig::MACRO_SEQ0, 0x0);
         TTI_SFPNOP(0, 0, 0);
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, MAD_SIMPLE_WORD1);
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, STORE_ROUND_WORD);
-        TTI_SFPCONFIG(0x0000, p_sfpconfig::MACRO_SEQ1, 0x0);
-        TTI_SFPNOP(0, 0, 0);  // hazard only; measured: run() issues at least 7 instructions before the first SEQ1 macro
+        if constexpr (LAST > 1) {  // a 32-bit slice has two row pairs and issues no sequence 1 macro
+            TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, MAD_SIMPLE_WORD1);
+            TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, STORE_ROUND_WORD);
+            TTI_SFPCONFIG(0x0000, p_sfpconfig::MACRO_SEQ1, 0x0);
+            // hazard only; measured: run() issues at least 7 instructions before the first SEQ1 macro
+            TTI_SFPNOP(0, 0, 0);
+        }
     }
 
     static constexpr int LAST = Layout::ops - 1;

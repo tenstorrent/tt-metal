@@ -383,7 +383,6 @@ inline void _exp_init_loadmacro_(
     TT_SFPSTORE(p_sfpu::MACRO_CAPTURE_INSTR6, store_sfpmem, ADDR_MOD_0, 0b0, STORE_OFFSET);
 
     // Sequence 0: SIMPLE runs instr 4 into STG, STORE runs instr 6 from STG.
-    // The MAD and ROUND bytes stay the raw 0x02 this word always carried.
     constexpr std::uint32_t unused_slot = 0x02;
     constexpr std::uint32_t simple_slot = loadmacro_slot(LOADMACRO_SLOT_STG, 0, 4);
     constexpr std::uint32_t store_slot = loadmacro_slot(LOADMACRO_SLOT_VB_IS_VD | LOADMACRO_SLOT_STG, 1, 6);
