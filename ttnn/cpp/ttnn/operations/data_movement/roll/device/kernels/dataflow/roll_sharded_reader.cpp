@@ -8,6 +8,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
+#include "api/tensor/noc_traits.h"
 
 // Native sharded roll copy kernel — supports both L1-sharded and DRAM-sharded tensors.
 //
@@ -20,11 +21,11 @@
 // of the run into the scratch buffer, then copy the exact bytes out locally. The scratch CB
 // is double-buffered so reads overlap copies.
 //
-// DRAM mode: source data is read from DRAM via get_noc_addr_from_bank_id; the result is
+// DRAM mode: source data is read from DRAM by bank id; the result is
 // staged in scratch L1. The destination is also DRAM, written back via NOC async write.
-// DRAM transfers are tile-aligned so no sub-alignment padding is needed. Both DRAM modes take the
-// input and output base addresses from common runtime args 0 and 1; per-core args carry only bank
-// ids and offsets from those bases.
+// DRAM transfers are tile-aligned so no sub-alignment padding is needed. Both DRAM modes address the
+// input and output through a BankView of each tensor; per-core args carry only bank ids and offsets
+// into each tensor's region of a bank.
 
 // Local copy of `copy_size` bytes. Prefers 32-bit word copies; falls back to bytes.
 inline void local_copy(uint32_t src_addr, uint32_t dst_addr, uint32_t copy_size) {
@@ -59,6 +60,8 @@ void kernel_main() {
     constexpr uint32_t dram_src0_cb_id = get_compile_time_arg_val(6);  // DRAM_RM: staging slot 0
     constexpr uint32_t dram_src1_cb_id = get_compile_time_arg_val(7);  // DRAM_RM: staging slot 1
     constexpr uint32_t dram_dst_cb_id = get_compile_time_arg_val(8);   // DRAM_RM: dst assembly
+    constexpr auto input_args = TensorAccessorArgs<9>();
+    constexpr auto output_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
 
     // Scratch CB is used by L1 mode (alignment padding) and DRAM TILE mode (staging).
     // Declared here so both branches can access it.
@@ -80,22 +83,17 @@ void kernel_main() {
         const uint32_t src_base[2] = {src_cbs[0].get_write_ptr(), src_cbs[1].get_write_ptr()};
         const uint32_t dst_base = dst_cb.get_write_ptr();
 
-        AllocatorBank<AllocatorBankType::DRAM> dram_bank;
-
-        // Each bank holds one shard, at the buffer's base address.
-        const uint32_t input_base = get_common_arg_val<uint32_t>(0);
-        const uint32_t output_base = get_common_arg_val<uint32_t>(1);
+        // Each bank holds one shard, at the start of the tensor's region of that bank.
+        const auto input = TensorAccessor(input_args, get_common_arg_val<uint32_t>(0));
+        const auto output = TensorAccessor(output_args, get_common_arg_val<uint32_t>(1));
+        const BankView input_bank(input);
+        const BankView output_bank(output);
         const uint32_t dst_bank_id = get_arg_val<uint32_t>(arg_idx++);
         const uint32_t num_src = get_arg_val<uint32_t>(arg_idx++);
 
         for (uint32_t s = 0; s < num_src; s++) {
             const uint32_t bank_id = get_arg_val<uint32_t>(arg_idx++);
-            noc.async_read(
-                dram_bank,
-                CoreLocalMem<uint32_t>(src_base[s]),
-                shard_size,
-                {.bank_id = bank_id, .addr = input_base},
-                {});
+            noc.async_read(input_bank, CoreLocalMem<uint32_t>(src_base[s]), shard_size, {.bank_id = bank_id}, {});
         }
         noc.async_read_barrier();
 
@@ -115,23 +113,22 @@ void kernel_main() {
             }
         }
 
-        noc.async_write(
-            CoreLocalMem<uint32_t>(dst_base), dram_bank, shard_size, {}, {.bank_id = dst_bank_id, .addr = output_base});
+        noc.async_write(CoreLocalMem<uint32_t>(dst_base), output_bank, shard_size, {}, {.bank_id = dst_bank_id});
         noc.async_write_barrier();
 
     } else if constexpr (mode == 1) {
         // DRAM mode: source is a DRAM bank, destination is a DRAM bank.
-        // Per-core header: dst_bank_id. Each bank holds one shard, at the buffer's base address.
-        AllocatorBank<AllocatorBankType::DRAM> dram_bank;
-
-        const uint32_t input_base = get_common_arg_val<uint32_t>(0);
-        const uint32_t output_base = get_common_arg_val<uint32_t>(1);
+        // Per-core header: dst_bank_id. Each bank holds one shard, at the start of the tensor's region of that bank.
+        const auto input = TensorAccessor(input_args, get_common_arg_val<uint32_t>(0));
+        const auto output = TensorAccessor(output_args, get_common_arg_val<uint32_t>(1));
+        const BankView input_bank(input);
+        const BankView output_bank(output);
         const uint32_t dst_bank_id = get_arg_val<uint32_t>(arg_idx++);
         const uint32_t num_transfers = get_arg_val<uint32_t>(arg_idx++);
 
         for (uint32_t t = 0; t < num_transfers; t++) {
             const uint32_t src_bank_id = get_arg_val<uint32_t>(arg_idx++);
-            uint32_t src_offset = get_arg_val<uint32_t>(arg_idx++);  // intra-shard, from input_base
+            uint32_t src_offset = get_arg_val<uint32_t>(arg_idx++);  // intra-shard, into the input's bank region
             uint32_t dst_offset = get_arg_val<uint32_t>(arg_idx++);
             const uint32_t copy_size = get_arg_val<uint32_t>(arg_idx++);
             const uint32_t src_stride = get_arg_val<uint32_t>(arg_idx++);
@@ -141,20 +138,20 @@ void kernel_main() {
             for (uint32_t row = 0; row < num_rows; row++) {
                 // Read tile-sized chunk from DRAM source into L1 scratch.
                 noc.async_read(
-                    dram_bank,
+                    input_bank,
                     CoreLocalMem<uint32_t>(scratch_base),
                     copy_size,
-                    {.bank_id = src_bank_id, .addr = input_base + src_offset},
+                    {.bank_id = src_bank_id, .offset_bytes = src_offset},
                     {});
                 noc.async_read_barrier();
 
                 // Write from L1 scratch to DRAM destination.
                 noc.async_write(
                     CoreLocalMem<uint32_t>(scratch_base),
-                    dram_bank,
+                    output_bank,
                     copy_size,
                     {},
-                    {.bank_id = dst_bank_id, .addr = output_base + dst_offset});
+                    {.bank_id = dst_bank_id, .offset_bytes = dst_offset});
                 noc.async_write_barrier();
 
                 src_offset += src_stride;
