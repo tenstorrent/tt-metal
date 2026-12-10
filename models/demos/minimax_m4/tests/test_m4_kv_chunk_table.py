@@ -100,13 +100,15 @@ def test_m4_kv_chunk_table(mesh_device, device_params, latent_dtype, tmp_path):
     table = ttnn.experimental.disaggregation.import_from_protobuf_file(path)
     names = [table.config_name(i) for i in range(table.num_configs())]
     assert names == ["00", "01"], names
+    lat_bytes = 16 * caches.latent.shape[-1] * (1 if latent_dtype == ttnn.fp8_e4m3 else 2)
+    assert table.lookup(0, 16, 0, 0).noc_addr == table.lookup(0, 0, 0, 0).noc_addr + lat_bytes, "16-tok halves"
+    assert table.lookup(0, 16, 0, 0).size_bytes == lat_bytes and table.lookup(0, 0, 0, 1).size_bytes == 4352
     device_map = {(m, c): uid for uid, m, c in _enumerate_devices(mesh_device)}
 
     lat_w, key_w = caches.latent.shape[-1], caches.keys.shape[-1]
-    if latent_dtype == ttnn.fp8_e4m3:
-        dec_lat = lambda raw: prod._decode_row_major_chunk(bytes(raw), lat_w, torch.float8_e4m3fn)  # noqa: E731
-    else:
-        dec_lat = lambda raw: prod._decode_row_major_chunk(bytes(raw), lat_w, torch.bfloat16)  # noqa: E731
+    # Latent entries are 16-token half shards; the producer's row-major decoder assumes 32 rows, so decode here.
+    tdt = torch.float8_e4m3fn if latent_dtype == ttnn.fp8_e4m3 else torch.bfloat16
+    dec_lat = lambda raw: torch.frombuffer(bytearray(bytes(raw)), dtype=torch.uint8).view(tdt).reshape(-1, lat_w).float()  # noqa: E731
     dec_key = lambda raw: prod._decode_bfp8_chunk(bytes(raw), key_w)  # noqa: E731
 
     failures = []
@@ -115,7 +117,7 @@ def test_m4_kv_chunk_table(mesh_device, device_params, latent_dtype, tmp_path):
             slot = u * LAYERS + l
             lat, key = host[u, l]
             for cid, name, step, dec, ref, rows, cloc in (
-                (0, "latent", 32, dec_lat, lat, FILLED * cl, cl),
+                (0, "latent", 16, dec_lat, lat, FILLED * cl, cl),
                 (1, "index_k", 32 * pool, dec_key, key, FILLED * cl // pool, cl // pool),
             ):
                 raws = prod._read_chunks(table, device_map, cid, l, u, range(0, T, step))
@@ -134,7 +136,7 @@ def test_m4_kv_chunk_table(mesh_device, device_params, latent_dtype, tmp_path):
                                     f"e.g. {list(zip(got[bad][:4].tolist(), live[bad][:4].tolist()))}")
                     try:
                         raw_live = _logical(mesh_device, caches.latent, slot, rows, cloc, sp, raw_fp8=True)
-                        raw_got = torch.cat([torch.frombuffer(bytearray(bytes(r)), dtype=torch.uint8).reshape(32, -1)
+                        raw_got = torch.cat([torch.frombuffer(bytearray(bytes(r)), dtype=torch.uint8).reshape(16, -1)
                                              for r in raws])
                         exact = torch.equal(raw_got, raw_live)
                         match = (raw_got == raw_live).float().mean().item()
@@ -147,7 +149,7 @@ def test_m4_kv_chunk_table(mesh_device, device_params, latent_dtype, tmp_path):
                 if not (exact and ok):
                     failures.append((u, l, name, match, pcc))
     # Unwritten tail positions must still resolve (the table covers max_seq) to distinct, in-range addresses.
-    for cid, step in ((0, 32), (1, 32 * pool)):
+    for cid, step in ((0, 16), (1, 32 * pool)):
         locs = {(int(lc.device_group_index.value) if hasattr(lc.device_group_index, "value") else
                  repr(lc.device_group_index), lc.noc_addr)
                 for lc in (table.lookup(LAYERS - 1, p, USERS - 1, cid) for p in range(0, MAX_SEQ, step))}
