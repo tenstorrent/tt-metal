@@ -6,7 +6,8 @@
       "INT32",
       "UINT32",
       "UINT16",
-      "BFLOAT8_B"
+      "BFLOAT8_B",
+      "BFLOAT4_B"
     ],
     "layout": [
       "TILE",
@@ -16,6 +17,10 @@
   "exclusions": [
     {
       "dtype": "BFLOAT8_B",
+      "layout": "ROW_MAJOR"
+    },
+    {
+      "dtype": "BFLOAT4_B",
       "layout": "ROW_MAJOR"
     }
   ],
