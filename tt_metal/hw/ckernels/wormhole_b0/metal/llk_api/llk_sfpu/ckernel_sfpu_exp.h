@@ -15,6 +15,7 @@
 // clang-format on
 #include "ckernel_sfpu_recip.h"
 #include "sfpu/ckernel_sfpu_converter.h"
+#include "sfpu/ckernel_sfpu_load_config.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -339,8 +340,7 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
     TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_FLOATB, 0x437f);
 
     if constexpr (SCALE_EN) {
-        TT_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_LOWER, exp_base_scale_factor & 0xFFFFu);
-        TT_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_UPPER, exp_base_scale_factor >> 16);
+        _sfpu_load_imm32_(p_sfpu::LREG4, exp_base_scale_factor);
     }
 
     // Number of instructions in one iteration of the loop body. Used by
@@ -353,7 +353,7 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
     //     SFPEXEXP, SFPEXMAN8, SFPSHFT, SFPEXMAN9, SFPCAST,
     //     SFPMAD poly1, SFPNOP, SFPMAD poly2,
     //     SFPLOADI, SFPSETEXP, SFPSTORE. INCRWC
-    //   + SCALE_EN ? 1 : 0                  (SFPMUL scale + SFPNOP)
+    //   + SCALE_EN ? 2 : 0                  (SFPMUL scale + SFPNOP)
     //   + is_fp32_dest_acc_en ? 0 : 1       (SFP_STOCH_RND fp32→bf16)
     //   + CLAMP_NEGATIVE ? 2 : 0            (SFPSWAP + SFPNOP)
     constexpr unsigned BODY_LEN = 17 + (SCALE_EN ? 2 : 0) + (is_fp32_dest_acc_en ? 0 : 1) + (CLAMP_NEGATIVE ? 2 : 0);

@@ -18,6 +18,7 @@
 // clang-format on
 #include "ckernel_sfpu_recip.h"
 #include "sfpu/ckernel_sfpu_converter.h"
+#include "sfpu/ckernel_sfpu_load_config.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -260,8 +261,7 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATA, 0x3c02);
 
     if constexpr (SCALE_EN) {
-        TT_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_LOWER, exp_base_scale_factor & 0xFFFFu);
-        TT_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_UPPER, exp_base_scale_factor >> 16);
+        _sfpu_load_imm32_(p_sfpu::LREG4, exp_base_scale_factor);
     }
 
     // Number of instructions in one iteration of the loop body: the recorded
@@ -611,8 +611,7 @@ inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_fact
     // LREG2 = scale; the head's SFPCAST overwrites it, so it is reloaded before every replay below.
     auto load_scale = [exp_base_scale_factor] {
         if constexpr (SCALE_EN) {
-            TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_LOWER, exp_base_scale_factor & 0xFFFFu);
-            TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_UPPER, exp_base_scale_factor >> 16);
+            _sfpu_load_imm32_(p_sfpu::LREG2, exp_base_scale_factor);
         }
     };
 
