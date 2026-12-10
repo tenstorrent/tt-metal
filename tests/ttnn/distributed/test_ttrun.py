@@ -1071,9 +1071,9 @@ class TestDetectRankfileSyntax:
         assert out[0] == "--rankfile"
         assert "rankfile:file=" not in shlex.join(out)
 
-    def test_normalize_unreadable_rankfile_is_a_usage_error(self, temp_dir):
+    def test_normalize_unreadable_rankfile_is_a_usage_error(self, temp_dir, expect_error):
         missing = temp_dir / "missing_rankfile"
-        with pytest.raises(click.ClickException, match="cannot read rankfile"):
+        with expect_error(click.ClickException, "cannot read rankfile"):
             normalize_rankfile_mpi_args(["--rankfile", str(missing)], RankfileSyntax.RANKFILE, cwd=temp_dir)
 
 
