@@ -183,9 +183,15 @@ ttnn::device_operation::ProgramArtifacts TypecastRowMajorChunkedProgramFactory::
     const auto& output_padded_shape = output.padded_shape();
     const auto& logical_shape = input.logical_shape();
     const uint32_t rank = logical_shape.rank();
-    const uint32_t h_logical = rank >= 2 ? logical_shape[rank - 2] : 1;
-    const uint32_t h_padded_in = rank >= 2 ? input_padded_shape[input_padded_shape.rank() - 2] : 1;
-    const uint32_t h_padded_out = rank >= 2 ? output_padded_shape[output_padded_shape.rank() - 2] : 1;
+    // A shape-free program serves every height, so it must not compile in the
+    // height of the first call. Setting h_logical and h_padded both to 1 makes the
+    // kernels take the identity path (page_id = row_id), which is exact for the
+    // unpadded inputs that shape-free programs get.
+    const bool shape_free = typecast_rm_chunked_is_shape_free(args, tensor_args);
+    const uint32_t h_logical = shape_free ? 1 : (rank >= 2 ? logical_shape[rank - 2] : 1);
+    const uint32_t h_padded_in = shape_free ? 1 : (rank >= 2 ? input_padded_shape[input_padded_shape.rank() - 2] : 1);
+    const uint32_t h_padded_out =
+        shape_free ? 1 : (rank >= 2 ? output_padded_shape[output_padded_shape.rank() - 2] : 1);
 
     // Each core gets whole rows. The number of rows per core is passed as a runtime
     // arg (see rm_chunked_run_args).
@@ -240,7 +246,7 @@ ttnn::device_operation::ProgramArtifacts TypecastRowMajorChunkedProgramFactory::
 
     // The row width, and so the page size, stays in the key.
     TensorSpecRelaxations relaxations;
-    relaxations.dynamic_tensor_shape = typecast_rm_chunked_is_shape_free(args, tensor_args);
+    relaxations.dynamic_tensor_shape = shape_free;
     relaxations.match_page_size = relaxations.dynamic_tensor_shape;
     const TensorParameter input_param{.unique_id = INPUT, .spec = input.tensor_spec(), .relaxations = relaxations};
     const TensorParameter output_param{.unique_id = OUTPUT, .spec = output.tensor_spec(), .relaxations = relaxations};
