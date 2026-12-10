@@ -206,6 +206,11 @@ ALWI void topk_xl_rebuild_columns(std::uint32_t idst, bool ascending) {
  * so after one call topk_xl_reinit_mop_after_copy (fused),
  * topk_xl_reinit_unfused_rebuild_after_copy (unfused) or this init before the
  * next topk_xl_local_sort or topk_xl_rebuild.
+ *
+ * On Quasar, from K = 1024, topk_xl_local_sort, the fused topk_xl_merge and
+ * topk_xl_rebuild, and topk_xl_rebuild_columns program the SFPLOADMACRO
+ * registers themselves (not when built with -DDISABLE_SFPLOADMACRO). An op that
+ * relies on its own SFPLOADMACRO setup must run its init again after them.
  */
 template <std::uint32_t K, bool fused = true>
 ALWI void topk_xl_init() {
