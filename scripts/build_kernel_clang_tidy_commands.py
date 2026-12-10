@@ -90,7 +90,6 @@ SFPI_GXX_RE = re.compile(r"riscv(32)?-tt-elf-g\+\+$")
 DROP_EXACT = {
     "--param=min-pagesize=0",
     "-fno-tree-loop-distribute-patterns",
-    "-mno-tt-fix-whbhebreak",
     "-MMD",
     "-MD",
     "-MP",
@@ -99,7 +98,8 @@ DROP_EXACT = {
 }
 # Flags dropped by prefix.
 DROP_PREFIX = (
-    "-ftt-",  # SFPI-GCC extensions (-ftt-nttp, -ftt-constinit, ...)
+    "-ftt-", "-fno-tt-",  # SFPI-GCC extensions (-ftt-nttp, -ftt-constinit, ...)
+    "-mtt-", "-mno-tt-",  # SFPI-GCC cpu-specific options
     "-fdump-",  # GCC dump flags (TT_METAL_JIT_ANALYTICS / build-map modes)
     # Every LTO spelling, matched by prefix so the build's choice can change without
     # breaking lint again. clang's -flto= accepts only thin|full, so GCC's job-count
@@ -116,8 +116,14 @@ MCPU_MAP = {
     "tt-wh-tensix": ("riscv32-unknown-elf", "rv32im", "ilp32", "wh-ilp32"),
     "tt-bh": ("riscv32-unknown-elf", "rv32im", "ilp32", "bh-ilp32"),
     "tt-bh-tensix": ("riscv32-unknown-elf", "rv32im", "ilp32", "bh-ilp32"),
+    "tt-bh-vector": ("riscv32-unknown-elf", "rv32imf_zve32f", "ilp32", "bh-ilp32"),
+    "tt-bh-vector-tensix": ("riscv32-unknown-elf", "rv32imf_zve32f", "ilp32", "bh-ilp32"),
     # Quasar, untested. Names as emitted by qa_hal.cpp, where DM is rv64.
+    "tt-qsr32": ("riscv32-unknown-elf", "rv32im", "ilp32", "qsr32-ilp32"),
     "tt-qsr32-tensix": ("riscv32-unknown-elf", "rv32im", "ilp32", "qsr32-ilp32"),
+    "tt-qsr32-vector": ("riscv32-unknown-elf", "rv32imf_zve32f_zvl128b", "ilp32", "qsr32-ilp32"),
+    "tt-qsr32-vector-tensix": ("riscv32-unknown-elf", "rv32imf_zve32f_zvl128b", "ilp32", "qsr32-ilp32"),
+    "tt-qsr64": ("riscv64-unknown-elf", "rv64im", "lp64", "qsr64-lp64"),
     "tt-qsr64-rocc": ("riscv64-unknown-elf", "rv64im", "lp64", "qsr64-lp64"),
 }
 
