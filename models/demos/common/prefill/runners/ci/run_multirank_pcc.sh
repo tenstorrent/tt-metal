@@ -154,6 +154,8 @@ PP_CACHE_TP_AXIS=""
 EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}"
 MTP_PCC_THRESHOLD=""
 DFLASH_PCC_THRESHOLD=""
+# A leg's per-layer KV NRMSE and gain bars (runners/kv_error_bars.py); empty: the KV caches are gated on PCC alone.
+KV_ERROR_BARS=""
 TABLE_WAIT_DEFAULT=3600
 VARIANT_MAX_SEQ_LEN=""
 MTP=0
@@ -354,6 +356,9 @@ case "${MODEL}" in
     # or host spread was seen at 4 digits; 0.97 leaves ~0.01 below rank 1's minimum for one. (Cut 34 reads 0.9798 on
     # rank 1: it is not bit-exact with cuts 35 and 36, tt_metal_tracker-5nmd.3.7.)
     PCC_THRESHOLD=0.97
+    # PCC cannot see a scale error, and one floor for all 72 layers is set by the deepest: each layer's halves are also
+    # held to their own NRMSE and gain, measured on clean runs of this leg.
+    KV_ERROR_BARS="${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/kv_error_bars/mistral_large_4_sc1_4x4.json"
     # Three whole 2560-token chunks of the golden's 8192 rows: the request and the PCC compare window.
     REQUEST_LEN=7680
     CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
@@ -410,6 +415,10 @@ case "${MODEL}" in
   *) REQUIRE_BASELINE=0 ;;
 esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"
+if [ -n "${KV_ERROR_BARS}" ]; then
+  [ -f "${KV_ERROR_BARS}" ] || { echo "no KV error bars for ${MODEL}/${CONFIG} at ${KV_ERROR_BARS}" >&2; exit 2; }
+  PRODUCER_ENV+=" export PREFILL_KV_ERROR_BARS='${KV_ERROR_BARS}';"
+fi
 
 # Every stage but a 4x4 one runs SP on axis 0 only: SP on axis 1 of an 8x4 stage (SP=4, TP=8) has no chunk, slot count
 # or weight cache yet.
@@ -952,7 +961,7 @@ if [ "${REQUIRE_TPS}" = 1 ] || [ "${REQUIRE_BASELINE}" = 1 ] || [ -n "${EXPECTED
 fi
 
 PCC_GATE_RC=0
-python3 - "${PCC_DIR}" "${EXPECTED_RANKS}" "${PCC_THRESHOLD}" "${PRODUCER_USERS}" "${MTP_PCC_THRESHOLD}" "${GATE_STAGE_HOSTS}" <<'PY' 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
+python3 - "${PCC_DIR}" "${EXPECTED_RANKS}" "${PCC_THRESHOLD}" "${PRODUCER_USERS}" "${MTP_PCC_THRESHOLD}" "${GATE_STAGE_HOSTS}" "${KV_ERROR_BARS}" <<'PY' 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
 import glob, json, math, os, sys
 
 pcc_dir, expected, threshold = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
@@ -960,6 +969,10 @@ expected_slots = int(sys.argv[4])
 mtp_threshold = float(sys.argv[5]) if sys.argv[5] else None
 # Hosts per stage (PREFILL_STAGE_HOSTS's form); one each when empty. Its last entry is how many ranks run the last stage.
 stage_hosts = [int(h) for h in sys.argv[6].split(",")] if len(sys.argv) > 6 and sys.argv[6] else [1] * expected
+# The leg's KV error bar file, if it has one: every rank must have scored against it, and together every layer in it.
+kv_bars = sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] else None
+kv_bar_layers = {int(layer) for layer in json.load(open(kv_bars))["layers"]} if kv_bars else set()
+kv_gated_layers = set()
 
 
 def floor(cache):
@@ -988,10 +1001,19 @@ for f in files:
     def unusable(s, lo):
         return not isinstance(s, (int, float)) or isinstance(s, bool) or not math.isfinite(s) or not lo <= s <= 1
 
+    kv = v.get("kv_error_bars")
+    kv = kv if isinstance(kv, dict) else {}
+    kv_gated_layers.update(kv.get("layers") or [])
+    # Ahead of "ok": a breach also clears ok, and the reason should name the breach.
+    kv_clauses = (
+        (kv.get("file") == kv_bars, f"kv_error_bars does not echo {kv_bars}"),
+        (not kv.get("failures"), f"KV error bars breached: {kv.get('failures')}"),
+    ) if kv_bars else ()
     # A verdict is trusted only if it says so AND proves it did the work. Checked as a list so the
     # log names the clause that tripped -- "unvalidated" and "below threshold" need different fixes.
     reason = next(
         (m for ok, m in (
+            *kv_clauses,
             (v.get("ok") is True, "ok is not literally true"),
             (v.get("rank") == int(name[4:-5]), "rank field does not match the filename"),
             (v.get("slots_checked") == expected_slots, f"slots_checked is not the {expected_slots} slots fed"),
@@ -1021,10 +1043,15 @@ if mtp_threshold is not None:
             print(f"PCC GATE FAIL: expected mtp caches on exactly the last stage's ranks {last_stage}, found {mtp_ranks}",
                   file=sys.stderr)
             bad += 1
+if kv_bars and kv_gated_layers != kv_bar_layers:
+    print(f"PCC GATE FAIL: the ranks scored KV error bars on layers {sorted(kv_gated_layers)}, {kv_bars} holds "
+          f"{sorted(kv_bar_layers)}", file=sys.stderr)
+    bad += 1
 if bad:
     print(f"PCC GATE FAIL: {bad}/{len(files)} rank(s) below threshold or unvalidated", file=sys.stderr)
     sys.exit(1)
-print(f"PCC GATE PASS: {len(files)}/{expected} ranks ok, all caches >= threshold")
+print(f"PCC GATE PASS: {len(files)}/{expected} ranks ok, all caches >= threshold"
+      + (f", KV error bars met on {len(kv_gated_layers)} layers" if kv_bars else ""))
 PY
 
 if [ "${PROD_RC}" -ne 0 ]; then
