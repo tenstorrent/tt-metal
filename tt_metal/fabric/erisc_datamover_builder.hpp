@@ -459,7 +459,8 @@ public:
             std::nullopt,
         std::optional<ChannelTrimmingOverrides> channel_trimming_overrides = std::nullopt,
         std::optional<Vc0TrimFastPathInfo> vc0_trim_fast_path_info = std::nullopt,
-        const RouterGraphInputs* graph_inputs = nullptr);
+        const RouterGraphInputs* graph_inputs = nullptr,
+        std::optional<uint32_t> host_rdma_channel = std::nullopt);
 
     // fabric_context must outlive the returned builder.
     static FabricEriscDatamoverBuilder build(
@@ -481,7 +482,8 @@ public:
             std::nullopt,
         std::optional<ChannelTrimmingOverrides> channel_trimming_overrides = std::nullopt,
         std::optional<Vc0TrimFastPathInfo> vc0_trim_fast_path_info = std::nullopt,
-        const RouterGraphInputs* graph_inputs = nullptr);
+        const RouterGraphInputs* graph_inputs = nullptr,
+        std::optional<uint32_t> host_rdma_channel = std::nullopt);
 
     [[nodiscard]] SenderWorkerAdapterSpec build_connection_to_worker_channel() const;
     // Overload that accepts VC, absolute channel ID, and VC-relative channel ID
@@ -595,9 +597,6 @@ public:
     std::array<size_t, builder_config::num_max_sender_channels> sender_channels_connection_semaphore_id = {};
     std::array<size_t, builder_config::num_max_sender_channels> sender_channels_buffer_index_semaphore_id = {};
 
-    std::array<size_t, builder_config::num_max_sender_channels>
-        downstream_vcs_sender_channel_buffer_index_semaphore_id = {};
-
     mutable std::array<bool, builder_config::num_max_sender_channels>
         sender_channel_connection_liveness_check_disable_array = {};
 
@@ -607,6 +606,8 @@ public:
     std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_sender_channels_per_vc_ = std::nullopt;
     std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_receiver_channels_per_vc_ = std::nullopt;
     std::optional<Vc0TrimFastPathInfo> vc0_trim_fast_path_info_ = std::nullopt;
+    // This router's host_rdma sender channel (its VC0 index), as its shape names it (RouterVcShape::host_rdma_channel)
+    std::optional<uint32_t> host_rdma_channel_;
     bool inter_domain_ = false;
     bool on_domain_edge_ = false;
     std::optional<Vc2DomainInputs> vc2_domain_;
