@@ -6,6 +6,11 @@ devices and exits; the job returns the failing rank's own code and names it. It 
 
 `tt-run` adds it to every rank for you. Use it directly only when you launch with `mpirun` yourself.
 
+On Linux the wrapper is a child subreaper. The running workload manages its own workers.
+After the workload exits, the wrapper sends SIGTERM to orphaned workers on that host, escalates
+to SIGKILL after two seconds, and reaps them. The reported status comes from the workload.
+With bare `mpirun` and no wrapper, application workers remain the application's responsibility.
+
 ## Internal C++ interface
 
 See the [C++ rank control interface](tt_run/README.md) for checkpoint types and the wrapper/guard report format.
