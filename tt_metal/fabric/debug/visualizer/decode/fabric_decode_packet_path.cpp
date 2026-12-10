@@ -281,8 +281,8 @@ std::vector<PathNode> trace_2d_path(const Route2DMaps& maps, const SlotLocation&
     return collect_path_nodes(std::move(steps));
 }
 
-std::vector<RingBufferHeaderSlots> analyze_header_slots(const RouterCapture& capture, const RankContext& rank) {
-    std::vector<RingBufferHeaderSlots> ring_buffers;
+std::map<std::string, HeaderSlotsAnalysis> analyze_header_slots(const RouterCapture& capture, const RankContext& rank) {
+    std::map<std::string, HeaderSlotsAnalysis> ring_buffers;
     const manifest::Router& router = capture.get_router();
     manifest::for_each_router_region(router, [&](std::string_view path, const auto& region) {
         if constexpr (manifest::is_ring_buffer_v<std::remove_cvref_t<decltype(region)>>) {
@@ -299,14 +299,14 @@ std::vector<RingBufferHeaderSlots> analyze_header_slots(const RouterCapture& cap
                 if (read == nullptr) {
                     return;
                 }
-                RingBufferHeaderSlots ring_buffer{.path = std::string(path)};
+                HeaderSlotsAnalysis analysis;
                 for (const Header& header : read->elements) {
                     const bool written = is_slot_written(header);
-                    ring_buffer.analysis.slots.push_back(
+                    analysis.slots.push_back(
                         {.written = written,
                          .path = written ? std::optional(trace_header_path(header, slot)) : std::nullopt});
                 }
-                ring_buffers.push_back(std::move(ring_buffer));
+                ring_buffers.emplace(std::string(path), std::move(analysis));
             });
         }
     });

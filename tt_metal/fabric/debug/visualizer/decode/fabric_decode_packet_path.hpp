@@ -21,6 +21,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -69,8 +70,7 @@ enum class PathEnd : uint8_t {
 enum class RouteMap : uint8_t { Y, X };
 
 // What a hop reads: a 1D hop action, or a 2D action byte's set bits, lowest first (split_2d_action_bits).
-using PathAction =
-    std::variant<RoutingFieldsConstants::LowLatency::HopAction, std::vector<Routing2DCodec::ActionBit>>;
+using PathAction = std::variant<RoutingFieldsConstants::LowLatency::HopAction, std::vector<Routing2DCodec::ActionBit>>;
 
 // How a node is reached: the index of the node it came from, and the direction that node sent it in.
 struct PathLink {
@@ -128,8 +128,7 @@ Action2DRead read_2d_action(
 // The side a 1D forward leaves `chip` by, arriving with `facing`: straight through, out the side opposite. On a mesh
 // that wraps around, a chip with exactly two neighbors has its two routers wired together, so a forward arriving from
 // one leaves toward the other (FabricBuilder::get_router_connection_pairs).
-eth_chan_directions find_1d_exit_direction(
-    const MeshGeometry& geometry, FabricNodeId chip, eth_chan_directions facing);
+eth_chan_directions find_1d_exit_direction(const MeshGeometry& geometry, FabricNodeId chip, eth_chan_directions facing);
 
 // A 1D slot's path: a chain, node i reading actions[i], each forward leaving by find_1d_exit_direction.
 std::vector<PathNode> trace_1d_path(
@@ -173,14 +172,8 @@ struct HeaderSlotsAnalysis {
     std::vector<HeaderSlot> slots;
 };
 
-// One ring buffer's slots, from its full read.
-struct RingBufferHeaderSlots {
-    // for_each_router_region's path, such as "channels/senders/vc0/ch1/ring_buffer": where the analysis goes.
-    std::string path;
-    HeaderSlotsAnalysis analysis;
-};
-
-// Each of the router's ring buffers that capture read in full, its slots read as the run's packet header type.
-std::vector<RingBufferHeaderSlots> analyze_header_slots(const RouterCapture& capture, const RankContext& rank);
+// Each of the router's ring buffers that capture read in full, keyed by its for_each_router_region path (such as
+// "channels/senders/vc0/ch1/ring_buffer"), its slots read as the run's packet header type.
+std::map<std::string, HeaderSlotsAnalysis> analyze_header_slots(const RouterCapture& capture, const RankContext& rank);
 
 }  // namespace tt::tt_fabric::decode
