@@ -782,8 +782,7 @@ def swiglu_oai_golden(gate, up, alpha=1.702, limit=7.0):
     return gate * torch.sigmoid(alpha * gate) * (up.clamp(min=-limit, max=limit) + 1)
 
 
-# sbw2 takes the in-loop path, sbw3 the epilogue; the 0.6 weight scale puts about half the values past the clamps.
-# CI runs one case of each path.
+# sbw2 takes the in-loop path, sbw3 the epilogue; the 0.6 weight scale pushes about half the values past the clamps.
 SWIGLU_OAI_CASES = [
     pytest.param(*shape, use_bias, fp32_dest, id=f"{dest_id}-{bias_id}-{shape_id}")
     for shape_id, shape in {"sbw2": (256, 8, 2, 2), "sbw3": (384, 6, 1, 3)}.items()
