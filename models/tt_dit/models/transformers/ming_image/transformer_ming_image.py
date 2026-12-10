@@ -134,6 +134,8 @@ class MingImageTransformerBlock(Module):
 
         tp = dict(mesh_device=mesh_device, mesh_axis=self.tp_axis, ccl_manager=ccl_manager)
         self.qkv = ColParallelLinear(dim, 3 * padded_inner, bias=False, chunks=3, **tp)
+        # Column-parallel on the gathered heads: row-parallel on the local heads + reduce-scatter (as ff2) measured
+        # slower on the ring (8.15 vs 7.9 ms per block, stage 4 job 269156).
         self.o = ColParallelLinear(padded_inner, dim, bias=False, **tp)
 
         qk = dict(embedding_dim=padded_inner, norm_eps=1e-5, norm_elementwise_affine=True, bias=False, **tp)
@@ -309,25 +311,24 @@ class MingImageTransformerBlock(Module):
 
         h = self._norm_in(self.ffn_norm1, x, scale_mlp)
         h = self._tp_linear(self.ff1, h)
-        if self.ff2_row != "0" and self.ccl_manager.topology == ttnn.Topology.Ring and flag_on("MING_FF2_FUSED"):
-            # fused matmul + strided reduce-scatter (Ring only); the op needs its addcmul epilogue, which here is the
-            # identity 0 + 1 * h (the post-norm follows, so the gated residual cannot fold in)
+        h = self._row_linear(self.ff2, h) if self.ff2_row != "0" else self._tp_linear(self.ff2, h)
+        return self._post_norm_residual(self.ffn_norm2, x, gate_mlp, h)
+
+    def _row_linear(self, linear: RowParallelLinear, h: ttnn.Tensor) -> ttnn.Tensor:
+        """Row-parallel linear of the column-sharded h, reduce-scattered to the residual's hidden shard. On Ring one
+        fused matmul + strided reduce-scatter (MING_FF2_FUSED); its required addcmul epilogue is the identity
+        0 + 1 * out (a post-norm follows, so the gated residual cannot fold in). On Linear matmul + reduce-scatter."""
+        if self.ccl_manager.topology == ttnn.Topology.Ring and flag_on("MING_FF2_FUSED"):
             key = tuple(h.shape)[:-1]
             if getattr(self, "_mmrs_identity_key", None) != key:
-                rows = h.shape[-2]
                 width = self.dim // self.tp_factor
-                self._mmrs_zero = tensor_utils.from_torch(torch.zeros(1, 1, rows, width), device=self.mesh_device)
+                self._mmrs_zero = tensor_utils.from_torch(torch.zeros(1, 1, h.shape[-2], width), device=self.mesh_device)
                 self._mmrs_one = tensor_utils.from_torch(torch.ones(1, 1, 1, width), device=self.mesh_device)
                 self._mmrs_identity_key = key
-            h = self.ff2.forward_fused_addcmul(
+            return linear.forward_fused_addcmul(
                 h, self._mmrs_zero, self._mmrs_one, compute_kernel_config=self.matmul_compute_kernel_config
             )
-        elif self.ff2_row != "0":
-            dtype = ttnn.float32 if self.ff2_row == "fp32" else None
-            h = self.ff2(h, compute_kernel_config=self.matmul_compute_kernel_config, dtype=dtype)
-        else:
-            h = self._tp_linear(self.ff2, h)
-        return self._post_norm_residual(self.ffn_norm2, x, gate_mlp, h)
+        return linear(h, compute_kernel_config=self.matmul_compute_kernel_config)
 
     def _bf16(self, x: ttnn.Tensor) -> ttnn.Tensor:
         return ttnn.typecast(x, ttnn.bfloat16) if x.dtype != ttnn.bfloat16 else x
