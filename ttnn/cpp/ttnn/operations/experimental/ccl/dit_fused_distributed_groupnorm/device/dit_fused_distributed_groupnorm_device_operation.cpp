@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "dit_fused_distributed_groupnorm_device_operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -222,7 +223,6 @@ ttsl::hash::hash_t DitFusedDistributedGroupnormDeviceOperation::compute_program_
     // The other tensors' shapes do not follow the spatial size.
     const auto& input = tensor_args.input;
     const auto grid = gn_choose_grid(args, input);
-    const auto& input_layout = input.tensor_spec().tensor_layout();
     const auto spec_of = [](const std::optional<Tensor>& t) -> std::optional<TensorSpec> {
         return t.has_value() ? std::optional<TensorSpec>(t->tensor_spec()) : std::nullopt;
     };
@@ -243,12 +243,7 @@ ttsl::hash::hash_t DitFusedDistributedGroupnormDeviceOperation::compute_program_
         args.compute_kernel_config,
         subdevice_core_range_set,
         input.storage_type(),
-        input_layout.get_data_type(),
-        input_layout.get_page_config(),
-        input_layout.get_memory_config(),
-        input_layout.get_alignment(),
-        input.padded_shape().rank(),
-        input.padded_shape()[-1],
+        ttnn::operations::common::hash_spec_row_width(input),
         grid.num_virtual_rows,
         grid.num_actual_rows,
         grid.col_replication,
