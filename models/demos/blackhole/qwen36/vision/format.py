@@ -22,7 +22,7 @@ Header (little-endian, 64 bytes; the rows start 64-byte aligned):
   20 u32 grid_t           HF image_grid_thw
   24 u32 grid_h
   28 u32 grid_w
-  32 u32 n_refs           images in the request (picked the pixel cap)
+  32 u32 n_refs           the pixel-cap bucket of the request's image count: 1, 2, or 3 for 3-10 images
   36 ..64                 zero
 """
 

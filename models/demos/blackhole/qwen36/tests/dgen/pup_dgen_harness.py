@@ -15,7 +15,7 @@ Checks per request:
   export   the published caches (engine-owned, contract form) decode back to exactly the runtime's working state (the
            model's paged K / V, the row's GDN scratch);
   ref      (``--gold DIR --ref DIR``: ``<name>.pt`` with the prompt ids, ``<name>.pt`` HF-layout state dumps +
-           ``<name>_vision.pt`` the vision rows) the published state vs the reference dump: K / V (bf8 as cached), GDN
+           ``<name>_vision.pt`` the vision rows, from ``--vision DIR`` when given) the published state vs the reference dump: K / V (bf8 as cached), GDN
            recurrent (fp32), conv (bf16): exact-equal fraction, max abs diff, pcc per layer.
   acks     the layer groups the sink saw cover layers [0, 32) once per request ([0, 33) with MTP: the MTP row 32).
   mtp      (``PREFILL_MTP_LEVELS=1 PREFILL_MTP_WEIGHTS=...``) the MTP row's published K at a few positions vs the torch
@@ -202,6 +202,7 @@ def main():
         "--prompts", default="", help="JSON list of {id, prompt_ids}: prefill these (text) instead of --names"
     )
     ap.add_argument("--cut", type=int, default=0, help="with --prompts: prefill the first CUT tokens (the P/D cut)")
+    ap.add_argument("--vision", default="", help="dir of <name>_vision.pt to splice instead of --ref's (pup_vision_hw.py)")
     ap.add_argument("--mtp-ref", default="", help="dir of pup_mtp_ref.py's <name>_mtp_ref.pt (MTP row K reference)")
     a = ap.parse_args()
 
@@ -292,8 +293,9 @@ def main():
         for name in (n for n in a.names.split(",") if n):
             gold = torch.load(os.path.join(a.gold, f"{name}.pt"), weights_only=False)
             need = [os.path.join(a.ref, f"{name}.pt")]
+            vision_file = os.path.join(a.vision or a.ref, f"{name}_vision.pt")
             if gold.get("grid") is not None:
-                need.append(os.path.join(a.ref, f"{name}_vision.pt"))
+                need.append(vision_file)
             deadline = time.time() + a.wait_ref
             while not all(os.path.exists(f) for f in need) and time.time() < deadline:
                 time.sleep(10)  # the reference prefill (another box) is still dumping
@@ -306,7 +308,7 @@ def main():
             L = len(ids)
             refs = []
             if gold.get("grid") is not None:
-                vis = torch.load(os.path.join(a.ref, f"{name}_vision.pt"), weights_only=False)
+                vis = torch.load(vision_file, weights_only=False)
                 grids = [tuple(int(v) for v in g) for g in vis["grid"]]
                 spans = _image_spans(ids, image_token, grids)
                 rows = vis["rows"].to(torch.bfloat16)
