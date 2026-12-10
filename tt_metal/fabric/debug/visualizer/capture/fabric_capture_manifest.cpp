@@ -49,7 +49,7 @@ void sort_and_remove_duplicates(std::vector<T>& values, Key key = {}) {
 
 PlannedRouter collect_planned_router(FabricNodeId node, const manifest::Router& router) {
     PlannedRouter planned{
-        .path = manifest::RouterRef{.node = node, .key = router.key.value},
+        .path = manifest::RouterRef{.node = node, .key = router.key},
         .eth_chan = router.placement.eth_chan,
         .virtual_core = router.placement.virtual_core,
     };
