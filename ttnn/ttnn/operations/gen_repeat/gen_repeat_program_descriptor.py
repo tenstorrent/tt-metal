@@ -48,8 +48,10 @@ MAX_BLOCK_WIDTH_TILES = None
 MAX_NUM_CORES = None
 # page_replicate: slot sets of cb_pages (2 = reads of block b+1 overlap the writes of block b).
 PAGE_BUFFER_DEPTH = 2
-# page_replicate: upper bound on x pages per block; None means the L1 cap alone.
-MAX_PAGE_BLOCK = 8
+# page_replicate: upper bound on x pages per block; None means the L1 cap alone. 4 (Perf 1, was 8): a core of the
+# 110-core split holds ~5-10 x pages, and 8-page blocks left the writer idle until the reader's first block landed
+# (zones off: r23 2.62 -> 2.36, r16 4.26 -> 3.99, r2 1.84 -> 1.76 us; r3, r17 and the interleaved guards flat).
+MAX_PAGE_BLOCK = 4
 # page_replicate, ROW_MAJOR reps[-1] > 1: the writer stores the x stick reps[-1] times at its offsets in the out (parked
 # off: measured no faster than the L1 widen on the Refinement 2 shapes; a live knob for a write-bound case)
 # page (no widened copy in L1) whenever those offsets keep the out buffer's NoC alignment.
