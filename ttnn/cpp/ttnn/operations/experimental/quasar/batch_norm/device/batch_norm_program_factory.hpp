@@ -10,9 +10,9 @@
 
 namespace ttnn::prim::qsr {
 
-// Interleaved inference batch_norm (Metal 2.0 / MetalV2FactoryConcept). The unit of work is one (n, c)
-// plane of Ht x Wt tiles. 4 reader harts / 4 NEOs / 2 writer harts with DFB implicit sync (see the
-// factory's thread plan).
+// Interleaved inference batch_norm (Metal 2.0 / MetalV2FactoryConcept). The unit of work is one tile: every
+// tile goes to exactly one compute unit of one node, and the thread plan of a node follows from the tiles it
+// gets (see the factory's work split).
 struct BatchNormProgramFactory {
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const BatchNormParams& operation_attributes, const BatchNormInputs& tensor_args, Tensor& tensor_return_value);
