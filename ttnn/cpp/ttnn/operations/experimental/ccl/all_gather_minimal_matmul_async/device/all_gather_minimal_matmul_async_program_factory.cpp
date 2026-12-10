@@ -264,6 +264,27 @@ static inline void append_accessors(
     }
 }
 
+// The fused GLU of a (gate, up) tile pair as the MoE experts' kernels take it (moe_block
+// common/kernels/expert_activation.hpp): its kind and constants as named compile-time args of the compute kernel -
+// SiTU-GLU with the caller's betas, else SiLU (swiglu_last_chunk's SwiGLU chunk: always SiLU, as validation refuses the
+// betas without fuse_swiglu)
+static void append_glu_activation_args(
+    tt::tt_metal::KernelDescriptor& compute_kernel,
+    std::optional<float> situ_beta,
+    std::optional<float> situ_linear_beta) {
+    namespace moe_block = ttnn::operations::experimental::moe_block;
+    const moe_block::ExpertActivation glu =
+        situ_beta.has_value()
+            ? moe_block::
+                  ExpertActivation{.kind = moe_block::ExpertActivationKind::Situ, .beta = situ_beta, .linear_beta = situ_linear_beta}
+            : moe_block::ExpertActivation{.kind = moe_block::ExpertActivationKind::Silu};
+    auto& compute_args = compute_kernel.named_compile_time_args;
+    compute_args.emplace_back(moe_block::kExpertActivationArgName, moe_block::expert_activation_code(glu.kind));
+    for (const auto& [name, bits] : moe_block::expert_activation_constant_args(glu)) {
+        compute_args.emplace_back(name, bits);
+    }
+}
+
 tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     const ttnn::Tensor& input_tensor,
     const ttnn::Tensor& weight_tensor,
@@ -1912,20 +1933,7 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
              {"in1_chain_increasing", in1_noc == tt::tt_metal::NOC::NOC_0}});
     }
     if (fuse_swiglu || grouped_n) {
-        // The pair's GLU as the MoE experts' kernels take it (moe_block common/kernels/expert_activation.hpp): its kind
-        // and constants as named compile-time args - SiTU-GLU with the caller's betas, else SiLU (swiglu_last_chunk's
-        // SwiGLU chunk: always SiLU, as validation refuses the betas without fuse_swiglu)
-        namespace moe_block = ttnn::operations::experimental::moe_block;
-        const moe_block::ExpertActivation glu =
-            situ_beta.has_value() ? moe_block::ExpertActivation{.kind = moe_block::ExpertActivationKind::Situ,
-                                                                 .beta = situ_beta,
-                                                                 .linear_beta = situ_linear_beta}
-                                  : moe_block::ExpertActivation{.kind = moe_block::ExpertActivationKind::Silu};
-        auto& compute_args = desc.kernels[kComputeKernelIdx].named_compile_time_args;
-        compute_args.emplace_back(moe_block::kExpertActivationArgName, moe_block::expert_activation_code(glu.kind));
-        for (const auto& [name, bits] : moe_block::expert_activation_constant_args(glu)) {
-            compute_args.emplace_back(name, bits);
-        }
+        append_glu_activation_args(desc.kernels[kComputeKernelIdx], situ_beta, situ_linear_beta);
     }
 
     // Each block goes from its sender core across its row or column of the grid (in1 down the columns, in0 along the
