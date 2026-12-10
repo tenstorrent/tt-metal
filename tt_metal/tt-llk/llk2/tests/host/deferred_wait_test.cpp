@@ -16,7 +16,8 @@
 // -DEXPECT_FAIL=<n> adds one statement that must NOT compile (the cases at the end): RISC-side access to a handle's
 // data, its views, the forms not ported, an op that does not take a handle, copying a handle, and the library's own
 // path to the handle's tensor (detail::DeferredAccess::tensor, detail::operand_tensor: they need a DeferredKey, which
-// only the ops' deferred entries can make). The driver
+// only the ops' deferred entries can make, and which a forged key cannot stand in for: it is taken by value and
+// cannot be copied or moved). The driver
 // tests/hardware_free/kernels/test_llk2_deferred_wait.py builds each and checks the compiler's message.
 
 #include <cstdint>
@@ -95,6 +96,10 @@ static_assert(!has_address<Handle> && has_address<Tensor<x_spec>>, "a handle giv
 // Move-only: one handle per wait.
 static_assert(!std::is_copy_constructible_v<Handle> && !std::is_copy_assignable_v<Handle>, "a handle is not copied");
 static_assert(std::is_move_constructible_v<Handle> && !std::is_move_assignable_v<Handle>, "a handle is moved into a new one");
+// The key: neither copied nor moved nor bit-copied, so only a fresh one (made by the ops' deferred entries) is a key.
+static_assert(!std::is_copy_constructible_v<detail::DeferredKey> && !std::is_move_constructible_v<detail::DeferredKey>, "a key is not copied");
+static_assert(!std::is_copy_assignable_v<detail::DeferredKey> && !std::is_move_assignable_v<detail::DeferredKey>, "a key is not assigned");
+static_assert(!std::is_trivially_copyable_v<detail::DeferredKey> && !std::is_default_constructible_v<detail::DeferredKey>, "no key from outside");
 static_assert(Handle::spec.storage == Storage::L1 && Handle::spec.thread == Thread::Unpack && Handle::spec.shape.sizes[TileX] == 2);
 // The ops' deferred overloads: on when some operand is a handle and every one is a Tensor or a handle.
 template <class... T>
@@ -311,6 +316,17 @@ namespace
     static_cast<void>(detail::DeferredAccess::tensor(detail::DeferredKey {}, h).address); // no key from outside
 #elif EXPECT_FAIL == 30
     static_cast<void>(detail::operand_tensor({}, h).address); // nor by copy-list-initialization
+#elif EXPECT_FAIL == 31
+    // a forged key (an object that is not a key, reinterpreted): taken by value, it would have to be copied
+    static_cast<void>(detail::DeferredAccess::tensor(*reinterpret_cast<const detail::DeferredKey*>(&n), h).address);
+#elif EXPECT_FAIL == 32
+    static_cast<void>(detail::operand_tensor(*reinterpret_cast<const detail::DeferredKey*>(&n), h).address); // the same through operand_tensor
+#elif EXPECT_FAIL == 33
+    // nor moved from (a forged rvalue)
+    static_cast<void>(detail::DeferredAccess::tensor(std::move(*reinterpret_cast<detail::DeferredKey*>(&n)), h).address);
+#elif EXPECT_FAIL == 34
+    // nor bit-cast from another object's bytes into a fresh key (not trivially copyable)
+    static_cast<void>(detail::DeferredAccess::tensor(__builtin_bit_cast(detail::DeferredKey, static_cast<char>(n)), h).address);
 #else
 #error "EXPECT_FAIL: no such case"
 #endif

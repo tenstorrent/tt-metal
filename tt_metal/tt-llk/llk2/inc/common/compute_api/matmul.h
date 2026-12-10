@@ -78,14 +78,13 @@ inline __attribute__((always_inline)) auto matmul(const Tensor<A, RA>& in0, cons
 
 namespace detail
 {
-/// matmul's deferred entry: holds the DeferredKey to the handles' tensors.
+/// matmul's deferred entry: makes the DeferredKeys to the handles' tensors.
 struct MatmulDeferred
 {
     template <matmul_modifiers Mods, class In0, class In1, const auto& Dst, class RD>
     static inline __attribute__((always_inline)) auto run(const In0& in0, const In1& in1, const Tensor<Dst, RD>& acc)
     {
-        const DeferredKey key;
-        return matmul<Mods>(operand_tensor(key, in0), operand_tensor(key, in1), acc, [&]() __attribute__((always_inline)) {
+        return matmul<Mods>(operand_tensor(DeferredKey(), in0), operand_tensor(DeferredKey(), in1), acc, [&]() __attribute__((always_inline)) {
             arrive(in0);
             arrive(in1);
         });

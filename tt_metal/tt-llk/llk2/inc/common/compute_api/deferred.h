@@ -68,19 +68,44 @@ struct MatmulDeferred;
 struct ReduceDeferred;
 struct CopyDeferred;
 
+class DeferredKey;
+
+template <const Spec& S, class Buffer>
+constexpr const Tensor<S>& operand_tensor(DeferredKey, const DeferredFront<S, Buffer>& h);
+
 /// The pass to a handle's tensor (DeferredAccess::tensor, operand_tensor). Only the ops' deferred entries can make one
 /// (a user-provided private constructor: not an aggregate, so no `DeferredKey {}` from outside either); they use it
 /// to hand the tensor to the op's body, which reads it only after the handle's wait.
-class DeferredKey
+///
+/// Neither copyable nor movable, and taken by value: the only argument a key parameter accepts is a fresh key (a
+/// prvalue, C++17 guaranteed elision), which only the friends below can make. So no existing object, a forged one
+/// included (`*reinterpret_cast<const DeferredKey*>(&c)`, a union member), can be passed as a key; taking it by
+/// reference would accept exactly that. The user-provided destructor makes it not trivially copyable (with every copy
+/// and move deleted, GCC still counts it trivially copyable), so no (__builtin_)bit_cast makes a key either.
+class DeferredKey final
 {
     explicit DeferredKey()
     {
     }
 
+public:
+    ~DeferredKey()
+    {
+    }
+
+    DeferredKey(const DeferredKey&)            = delete;
+    DeferredKey(DeferredKey&&)                 = delete;
+    DeferredKey& operator=(const DeferredKey&) = delete;
+    DeferredKey& operator=(DeferredKey&&)      = delete;
+
+private:
     friend struct EltwiseBinaryDeferred;
     friend struct MatmulDeferred;
     friend struct ReduceDeferred;
     friend struct CopyDeferred;
+    // makes the fresh key it hands to DeferredAccess::tensor (its own parameter cannot be passed on)
+    template <const Spec& S, class Buffer>
+    friend constexpr const Tensor<S>& operand_tensor(DeferredKey, const DeferredFront<S, Buffer>& h);
 };
 } // namespace detail
 
@@ -248,9 +273,9 @@ constexpr const Tensor<S, R>& operand_tensor(DeferredKey, const Tensor<S, R>& t)
     return t;
 }
 template <const Spec& S, class Buffer>
-constexpr const auto& operand_tensor(DeferredKey key, const DeferredFront<S, Buffer>& h)
+constexpr const Tensor<S>& operand_tensor(DeferredKey, const DeferredFront<S, Buffer>& h)
 {
-    return DeferredAccess::tensor(key, h);
+    return DeferredAccess::tensor(DeferredKey(), h);
 }
 
 /// The wait an op does for an operand between its configure and its first unpack: none for a Tensor (its wait, if

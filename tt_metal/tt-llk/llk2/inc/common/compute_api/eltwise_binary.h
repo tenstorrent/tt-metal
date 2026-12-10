@@ -125,15 +125,14 @@ inline __attribute__((always_inline)) auto eltwise_binary(const Tensor<A, RA>& i
     return result_of<Thread::Math, Exu::Fpu, r.work>(acc, counts);
 }
 /// eltwise_binary with deferred inputs (compute_api/deferred.h): each DeferredFront is waited for after the unpack
-/// configure. Holds the DeferredKey to the handles' tensors.
+/// configure. Makes the DeferredKeys to the handles' tensors.
 struct EltwiseBinaryDeferred
 {
     template <const auto& Api, eltwise_binary_modifiers Mods, class In0, class In1, const auto& Dst, class RD>
     static inline __attribute__((always_inline)) auto run(const In0& in0, const In1& in1, const Tensor<Dst, RD>& acc)
     {
         static_assert(!is_deferred_front<In0> || In0::spec.storage == Storage::L1, "a deferred handle is an L1 tensor");
-        const DeferredKey key;
-        return eltwise_binary<Api, Mods>(operand_tensor(key, in0), operand_tensor(key, in1), acc, [&]() __attribute__((always_inline)) {
+        return eltwise_binary<Api, Mods>(operand_tensor(DeferredKey(), in0), operand_tensor(DeferredKey(), in1), acc, [&]() __attribute__((always_inline)) {
             arrive(in0);
             arrive(in1);
         });

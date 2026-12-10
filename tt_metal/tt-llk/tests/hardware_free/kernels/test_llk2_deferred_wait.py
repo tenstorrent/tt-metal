@@ -119,6 +119,12 @@ _MUST_NOT_COMPILE = {
     28: "operand_tensor(const llk::DeferredFront",  # no overload without the key
     29: "is private within this context",  # DeferredKey {}
     30: "is private within this context",  # operand_tensor({}, h)
+    # a forged key (reinterpret_cast of another object): the key is taken by value and is neither copied nor moved
+    # (the deleted constructor the diagnostic names; the quotes around it depend on the locale)
+    31: "llk::detail::DeferredKey::DeferredKey(const llk::detail::DeferredKey&)",
+    32: "llk::detail::DeferredKey::DeferredKey(const llk::detail::DeferredKey&)",
+    33: "llk::detail::DeferredKey::DeferredKey(llk::detail::DeferredKey&&)",
+    34: "is not trivially copyable",  # __builtin_bit_cast into a key
 }
 _DEVICE_ONLY = {21, 22}
 

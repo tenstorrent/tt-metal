@@ -90,14 +90,13 @@ inline __attribute__((always_inline)) auto copy(const Tensor<SrcSpec, RA>& src, 
 
 namespace detail
 {
-/// copy's deferred entry: holds the DeferredKey to the handle's tensor.
+/// copy's deferred entry: makes the DeferredKeys to the handle's tensor.
 struct CopyDeferred
 {
     template <copy_modifiers Mods, class Src, const auto& AccSpec, class RD>
     static inline __attribute__((always_inline)) auto run(const Src& src, const Tensor<AccSpec, RD>& acc)
     {
-        const DeferredKey key;
-        return copy<Mods>(operand_tensor(key, src), acc, [&]() __attribute__((always_inline)) { arrive(src); });
+        return copy<Mods>(operand_tensor(DeferredKey(), src), acc, [&]() __attribute__((always_inline)) { arrive(src); });
     }
 };
 } // namespace detail

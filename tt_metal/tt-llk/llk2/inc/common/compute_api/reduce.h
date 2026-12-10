@@ -91,14 +91,13 @@ inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const
     return as_owned<Thread::Math, Exu::Fpu>(acc); // one tile per tile row, whatever the run-time row length: no count to carry
 }
 
-/// reduce's deferred entry: holds the DeferredKey to the handles' tensors.
+/// reduce's deferred entry: makes the DeferredKeys to the handles' tensors.
 struct ReduceDeferred
 {
     template <reduce_modifiers Mods, class In, class Scaler, const auto& Dst, class RD>
     static inline __attribute__((always_inline)) auto run(const In& in, const Scaler& scaler, const Tensor<Dst, RD>& acc)
     {
-        const DeferredKey key;
-        return reduce<Mods>(operand_tensor(key, in), operand_tensor(key, scaler), acc, [&]() __attribute__((always_inline)) {
+        return reduce<Mods>(operand_tensor(DeferredKey(), in), operand_tensor(DeferredKey(), scaler), acc, [&]() __attribute__((always_inline)) {
             arrive(in);
             arrive(scaler);
         });
