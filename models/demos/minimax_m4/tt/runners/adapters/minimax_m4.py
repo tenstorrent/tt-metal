@@ -124,6 +124,12 @@ class MiniMaxM4PrefillAdapter(PrefillModelAdapter):
 
         return allocate_runtime_caches(mesh_device, hf_config.m4, self._runtime_config(params))
 
+    def read_slot_kv_and_check_pcc(self, table, device_map, slot_id, real_len, trace_dir):
+        """Producer KV check through the chunk table vs m4ref goldens (runners/kv_validation.py)."""
+        from models.demos.minimax_m4.tt.runners.kv_validation import read_slot_kv_and_check_pcc
+
+        return read_slot_kv_and_check_pcc(table, device_map, slot_id, real_len, trace_dir)
+
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
         import ttnn
 
