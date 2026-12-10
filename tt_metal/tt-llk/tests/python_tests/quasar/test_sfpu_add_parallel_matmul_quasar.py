@@ -27,6 +27,7 @@ from helpers.llk_params import (
     MathFidelity,
     MathOperation,
     PerfRunType,
+    SfpuImpl,
     Transpose,
     format_dict,
 )
@@ -61,6 +62,7 @@ from helpers.test_variant_parameters import (
     MATH_OP,
     NUM_FACES,
     OVERLAPPED_WORKLOAD,
+    SFPU_IMPL,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
 )
@@ -362,6 +364,8 @@ def test_sfpu_add_parallel_matmul_quasar(
             UNPACK_TRANS_FACES(Transpose.No),
             MATH_OP(mathop=MathOperation.SfpuElwadd),
             OVERLAPPED_WORKLOAD(),
+            # The SrcS add op type picks its own impl (raw TTI for float, SFPI for Int32); there is no SFPLOADMACRO variant.
+            SFPU_IMPL(SfpuImpl.Sfpi),
         ],
         "runtimes": [
             CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
