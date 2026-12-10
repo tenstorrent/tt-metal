@@ -53,7 +53,10 @@ fixed inside a `PerfConfig` call: read the code for those (`perf-test`,
   (`perf_sfpu_where_quasar.py` became `perf_sfpu_ternary_quasar.py`); keep the
   catalog entry in `helpers/perf/test_schemas.py` and its `test_name_aliases`
   in step, and the sibling `test_<op>_quasar.py` must have the same stem,
-  because the schema gate derives columns through it.
+  because the schema gate derives columns through it. A functional-only
+  Quasar module follows the same rule, and its functions take the name of the
+  WH/BH family they drive (`test_reduce_block_max_row_quasar.py` became
+  `test_reduce_block_max_quasar.py` with `test_reduce_block_max_runtime_quasar`).
 - `CROSS_ARCH_FUNCTION_EXCEPTIONS` pairs a function that lives in a different
   module on the other side. Use it only for that. Two modules of one op whose
   stems differ (`pack_dest_bank` against `pack_l1_acc`) are a naming bug: rename
