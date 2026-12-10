@@ -3330,7 +3330,7 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_topk_xl_quasar": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "blaze_compat",
             "chunk_base",
@@ -3338,6 +3338,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "core_id",
             "dest_acc",
             "dest_sync",
+            "first_chunk",
             "formats.input_A",
             "formats.input_B",
             "formats.output",

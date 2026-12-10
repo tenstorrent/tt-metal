@@ -84,6 +84,7 @@ DB_SCHEMA = [
     Column("enable_direct_indexing", "bool", True, "configuration"),
     Column("face_c_dim", "int64", True, "configuration"),
     Column("face_r_dim", "int64", True, "configuration"),
+    Column("first_chunk", "int64", True, "configuration"),
     Column("full_ct_dim", "int64", True, "configuration"),
     Column("full_rt_dim", "int64", True, "configuration"),
     Column("fused_e2e", "bool", True, "configuration"),
