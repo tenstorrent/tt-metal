@@ -214,8 +214,8 @@ class Flux2VaeDecoder(Module):
         1 MB at 1024x1024; the transfers cost a few ms instead.
 
         Where H or W does not split over its devices, the latents are extended
-        with zeros to the next multiple; pass `padding_masks` and
-        `padded_to_real_ratio` to `forward`, and crop the decoded image back."""
+        with zeros to the next multiple; pass what `padding` returns to
+        `forward`, and crop the decoded image back."""
         p = self._PATCH_SIZE
         assert height % p == 0 and width % p == 0, f"{height}x{width} is not whole patches"
         if self._bn_host is None:
@@ -240,17 +240,21 @@ class Flux2VaeDecoder(Module):
             mesh_axes=(None, self._ctx.h_mesh_axis, self._ctx.w_mesh_axis, None),
         )
 
-    def padding_masks(self, *, height: int, width: int) -> tuple[ttnn.Tensor, ...] | None:
-        """Return the masks of the real pixels at each resolution, from the
-        latent's to the image's, for latents of size `height` x `width` that
-        `preprocess_and_unpatchify` extends to split over the devices. Each mask
-        is [1, 1, H * W, 1] per device, with the local (H, W), and holds one
-        where the pixel is in the image and zero in the padding (see
-        `zero_padding`). Return None where nothing is extended."""
+    def padding(self, *, height: int, width: int) -> tuple[tuple[ttnn.Tensor, ...] | None, float]:
+        """Return the padding of latents of size `height` x `width` that
+        `preprocess_and_unpatchify` extends to split over the devices, as the
+        `masks` and `padded_to_real_ratio` arguments of `forward`.
+
+        The masks hold the real pixels at each resolution, from the latent's to
+        the image's. Each is [1, 1, H * W, 1] per device, with the local (H, W),
+        and holds one where the pixel is in the image and zero in the padding
+        (see `zero_padding`). The ratio is the extended pixel count over the
+        real one, the same at every resolution. Where nothing is extended, the
+        masks are None and the ratio 1."""
         h_factor, w_factor = self._ctx.h_factor, self._ctx.w_factor
         padded_h, padded_w = -(-height // h_factor) * h_factor, -(-width // w_factor) * w_factor
         if (padded_h, padded_w) == (height, width):
-            return None
+            return None, 1.0
         masks = []
         for level in range(len(self.up_blocks)):
             scale = 2**level
@@ -271,15 +275,7 @@ class Flux2VaeDecoder(Module):
                 on_host=True,
             )
             masks.append(ttnn.to_device(host, self._ctx.device))
-        return tuple(masks)
-
-    def padded_to_real_ratio(self, *, height: int, width: int) -> float:
-        """Return the pixel count of latents of size `height` x `width` as
-        `preprocess_and_unpatchify` extends them, over the real one. It is the
-        same at every resolution, and 1 where nothing is extended."""
-        h_factor, w_factor = self._ctx.h_factor, self._ctx.w_factor
-        padded_h, padded_w = -(-height // h_factor) * h_factor, -(-width // w_factor) * w_factor
-        return (padded_h * padded_w) / (height * width)
+        return tuple(masks), (padded_h * padded_w) / (height * width)
 
     @traced_function(device=lambda self: self._ctx.device, clone_prep_inputs=False)
     def forward(
@@ -298,20 +294,20 @@ class Flux2VaeDecoder(Module):
         # exchanges halos.
         z = self.post_quant_conv.forward(z)
 
-        # `masks` (see padding_masks) holds one per resolution, for the padding
-        # past the image's edge, and `padded_to_real_ratio` (see that method)
-        # lets the group norms leave the padding out.
-        def padding(level: int) -> ImagePadding | None:
+        # `masks` (see self.padding) holds one per resolution, for the padding past
+        # the image's edge, and `padded_to_real_ratio` lets the group norms
+        # leave the padding out.
+        def level_padding(level: int) -> ImagePadding | None:
             return ImagePadding(masks[level], padded_to_real_ratio) if masks is not None else None
 
-        z = self.conv_in.forward(zero_padding(z, padding(0)), hw)
-        z = self.mid_block.forward(z, hw, padding(0))
+        z = self.conv_in.forward(zero_padding(z, level_padding(0)), hw)
+        z = self.mid_block.forward(z, hw, level_padding(0))
 
         for level, block in enumerate(self.up_blocks):
-            z = block.forward(z, hw, padding(level))
+            z = block.forward(z, hw, level_padding(level))
             hw = block.output_hw(hw)
 
-        last = padding(len(self.up_blocks) - 1)
+        last = level_padding(len(self.up_blocks) - 1)
         z = _norm_forward(self.conv_norm_out, zero_padding(z, last), last)
         z = zero_padding(z, last)
 
