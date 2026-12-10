@@ -88,7 +88,7 @@ def _get_dest_acc_modes(mathop, formats):
         # dest_acc picks the Float32 input's route (unpack to a 32-bit Dest, or through the
         # source registers), so it matters even for _OPS_WITHOUT_DEST_ACC. Quasar measures
         # these ops at Yes; the full-matrix ops keep their No rows as well.
-        if mathop in _FULL_FORMAT_MATRIX_OPS:
+        if mathop in _FULL_FORMAT_MATRIX_OPS or mathop in _EXTRA_FULL_FORMAT_OPS:
             return distinct_dest_accumulation_modes(
                 formats, [DestAccumulation.Yes, DestAccumulation.No]
             )
@@ -444,22 +444,6 @@ def test_perf_eltwise_unary_sfpu_quick_gelu(
     perf_report, formats, mathop, dest_acc, input_dimensions
 ):
     _extra_slice_run(perf_report, formats, mathop, dest_acc, False, input_dimensions)
-
-
-@pytest.mark.perf
-@parametrize(
-    formats=input_output_formats([DataFormat.Float32]),
-    mathop=[MathOperation.Erfinv],
-    input_dimensions=_EXTRA_SLICE_DIMS,
-)
-def test_perf_eltwise_unary_sfpu_erfinv_fp32(
-    perf_report, formats, mathop, input_dimensions
-):
-    dest_acc = DestAccumulation.Yes
-    unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
-    _extra_slice_run(
-        perf_report, formats, mathop, dest_acc, unpack_to_dest, input_dimensions
-    )
 
 
 # clamp_negative changes the Exp and ExpWithBase kernels in both approximation modes:
