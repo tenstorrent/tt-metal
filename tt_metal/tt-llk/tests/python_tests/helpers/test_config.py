@@ -707,7 +707,8 @@ class TestConfig:
 
         if detailed_artefacts:
             TestConfig.OPTIONS_ALL += (
-                "-save-temps=obj -fdump-tree-all -fdump-rtl-all -v "
+                # disable address error as -save-temps macro expansion makes it trigger
+                "-save-temps=obj -fdump-tree-all -fdump-rtl-all -v -Wno-error=address"
             )
 
         TestConfig.OPTIONS_LINK = (
