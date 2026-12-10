@@ -242,7 +242,6 @@ class Flux2Transformer(Module):
         inner_dim = num_attention_heads * attention_head_dim
         tp_axis = parallel_config.tensor_parallel.mesh_axis
         self._row_capacity = row_capacity
-        self._mesh_device = device
 
         self.time_guidance_embed = CombinedTimestepGuidanceTextProjEmbeddings(
             embedding_dim=inner_dim,
@@ -408,7 +407,7 @@ class Flux2Transformer(Module):
         """
         if total_sequence_length is None and self._row_capacity is not None:
             total_sequence_length = total_sequence_length_tensor(
-                spatial_sequence_length + prompt_sequence_length, self._mesh_device
+                spatial_sequence_length + prompt_sequence_length, self.device
             )
         time_embed = self.time_guidance_embed(timestep=timestep, guidance=guidance)
         ttnn.silu(time_embed, output_tensor=time_embed)
