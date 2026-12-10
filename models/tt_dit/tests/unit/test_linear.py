@@ -13,7 +13,12 @@ from ...layers.linear import ColParallelLinear, Linear, RowParallelLinear, prepa
 from ...parallel.config import DiTParallelConfig
 from ...parallel.manager import CCLManager
 from ...utils.check import assert_quality
-from ...utils.matmul import get_matmul_config, get_matmul_core_grid
+from ...utils.matmul import (
+    _ROW_INDEPENDENT_CONFIGS,
+    _ROW_INDEPENDENT_SHARED_CONFIGS,
+    get_matmul_config,
+    get_matmul_core_grid,
+)
 from ...utils.tensor import bf16_tensor, to_torch
 from ...utils.test import mesh_device_config_to_string
 
@@ -399,3 +404,89 @@ def test_col_parallel_linear_chunks_gathered_k(mesh_device: ttnn.MeshDevice, mon
     for i, output in enumerate(outputs):
         actual = ttnn.to_torch(output, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=-1))
         assert_quality(expected[i], actual, pcc=0.9995)
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize(("in_features", "out_features"), [(512, 1536), (512, 512), (32, 32)])
+def test_row_independent_linear_one_program(mesh_device: ttnn.MeshDevice, in_features: int, out_features: int) -> None:
+    """A Linear with row_independent_matmul_config and a shape in the table
+    compiles one program for every row count, on both sides of the 128-row
+    switch to the 1D kernel."""
+    torch.manual_seed(0)
+    torch_model = torch.nn.Linear(in_features, out_features, bias=False)
+    tt_model = Linear(
+        in_features, out_features, bias=False, mesh_device=mesh_device, row_independent_matmul_config=True
+    )
+    tt_model.load_torch_state_dict(torch_model.state_dict())
+
+    added = []
+    for rows in (256, 32, 4096, 224):
+        x = torch.randn(1, rows, in_features)
+        tt_x = bf16_tensor(x, device=mesh_device)
+        entries = mesh_device.num_program_cache_entries()
+        actual = to_torch(tt_model.forward(tt_x))
+        added.append(mesh_device.num_program_cache_entries() - entries)
+        with torch.no_grad():
+            assert_quality(torch_model(x), actual, pcc=0.999)
+    assert added[1:] == [0, 0, 0], f"programs added per row count: {added}"
+
+
+def _config_blocks(config: ttnn.MinimalMatmulConfig) -> tuple:
+    return (
+        config.M_block_size,
+        config.K_block_size,
+        config.N_block_size,
+        config.subblock_h,
+        config.subblock_w,
+        config.transpose_core_grid,
+    )
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+def test_row_independent_config_from_table(mesh_device: ttnn.MeshDevice) -> None:
+    """With row_independent, get_matmul_config returns the measured blocks of
+    every table entry for this architecture, looked up by shape, grid and mesh.
+    The test counts the entries that differ from the untuned config, since only
+    those show that the lookup found the table."""
+    arch = "blackhole" if "blackhole" in ttnn.get_arch_name() else "wormhole"
+    differing = 0
+    for (table_arch, mesh_shape), (grid, configs) in _ROW_INDEPENDENT_CONFIGS.items():
+        if table_arch != arch:
+            continue
+        core_grid = ttnn.CoreCoord(*grid)
+        for (K, N), blocks in configs.items():
+            actual = _config_blocks(get_matmul_config(64, K, N, core_grid, row_independent=True, mesh_shape=mesh_shape))
+            assert actual == blocks, f"{arch} {mesh_shape} ({K}, {N}) gave {actual}, the table has {blocks}"
+            # No table has a 9x9 mesh, so this is the untuned config.
+            untuned = _config_blocks(get_matmul_config(64, K, N, core_grid, row_independent=True, mesh_shape=(9, 9)))
+            differing += untuned != blocks
+    assert differing > 0, "no table entry differs from the untuned config"
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize(("in_features", "out_features"), [(640, 1024), (1024, 96)], ids=["wide", "narrow"])
+def test_row_independent_linear_untuned(mesh_device: ttnn.MeshDevice, in_features: int, out_features: int) -> None:
+    """A Linear with row_independent_matmul_config and a shape that has no
+    measured config gets an untuned config that still serves every row count
+    with one program. The row counts go from one tile to 4128 rows, so the
+    untuned blocks must be valid far below and above the reference row count."""
+    tables = [configs for _, configs in _ROW_INDEPENDENT_CONFIGS.values()]
+    tables += [configs for _, configs in _ROW_INDEPENDENT_SHARED_CONFIGS.values()]
+    assert all((in_features, out_features) not in configs for configs in tables)
+    torch.manual_seed(0)
+    torch_model = torch.nn.Linear(in_features, out_features, bias=False)
+    tt_model = Linear(
+        in_features, out_features, bias=False, mesh_device=mesh_device, row_independent_matmul_config=True
+    )
+    tt_model.load_torch_state_dict(torch_model.state_dict())
+
+    added = []
+    for rows in (32, 96, 1024, 4128, 224):
+        x = torch.randn(1, rows, in_features)
+        tt_x = bf16_tensor(x, device=mesh_device)
+        entries = mesh_device.num_program_cache_entries()
+        actual = to_torch(tt_model.forward(tt_x))
+        added.append(mesh_device.num_program_cache_entries() - entries)
+        with torch.no_grad():
+            assert_quality(torch_model(x), actual, pcc=0.999)
+    assert added[1:] == [0, 0, 0, 0], f"programs added per row count: {added}"
