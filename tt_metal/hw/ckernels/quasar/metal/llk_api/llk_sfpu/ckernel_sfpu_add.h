@@ -120,10 +120,9 @@ struct SfpuDestOp<AddIntMath<SIGN_MAGNITUDE_FORMAT>, sfpi::DataLayout::I32, ITER
  * selectable for float as the reference. AddFloatMath<true> (bf16 rounding on a 16-bit layout) has no raw TTI version
  * and keeps the Sfpi path.
  *
- * Per slice, with N = Layout::ops (<= 4): in0[k] -> LREG k, in1[k] -> LREG 4+k (SFPLOAD, done=1 on the very last
- * one only), LREG k = LREG k * 1.0 + LREG 4+k (SFPADD = SFPMAD alias with LCONST_1 as src_b), then out[k] <- LREG k
- * (SFPSTORE, done=1 on the last one only). SFPLOAD done toggles the SrcS read bank + dvalid, SFPSTORE done the write
- * bank + dvalid (assembly.yaml SFPLOAD/SFPSTORE "done"), so the SFPNOP clear-valids is dropped (hw_clears_valids).
+ * Per slice, with N = Layout::ops (<= 4): in0[k] -> LREG k, in1[k] -> LREG 4+k (SFPLOAD), LREG k = LREG k * 1.0 +
+ * LREG 4+k (SFPADD = SFPMAD alias with LCONST_1 as src_b), then out[k] <- LREG k (SFPSTORE). The SrcS banks are
+ * released as described at split_release below.
  */
 template <sfpi::DataLayout LAYOUT>
 struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
@@ -133,13 +132,15 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
     static constexpr int IN1_LREG_BASE = 4;
     static_assert(Layout::ops <= IN1_LREG_BASE, "in0 uses LREG0-3 and in1 LREG4-7");
 
-    // The last SFPLOAD/SFPSTORE `done` bits hand both SrcS banks back.
+    // The SFPLOAD `done` bit and the srcs_wr_done SFPNOP after the stores (see split_release) hand both SrcS banks
+    // back, so no clear-valids SFPNOP.
     static constexpr bool hw_clears_valids = true;
 
-    // Two-phase release: SFPLOAD done on the very last load hands the SrcS read bank back (so the unpack of slice g+2
-    // may start there), SFPSTORE done on the very last store hands the write bank to the packer. The done bit goes on
-    // the final load and final store of a slice only: an earlier load done would let the unpacker overwrite in1 slots
-    // that are still to be read.
+    // SFPLOAD done on the last load hands the SrcS read bank back (the SrcS write of the in0 unpack of slice g+2,
+    // issued before the loads, waits for it). The write bank goes to the packer with the srcs_wr_done SFPNOP after the
+    // stores, not with a done bit on the last SFPSTORE: that bit toggles the bank when the SFPSTORE issues, before the
+    // earlier stores of the slice have left the SFPU pipe, and the packer would read stale rows. An earlier load done
+    // would free in1 slots still to be read.
     static constexpr bool split_release = true;
 
     // Phase 1: in0[k] -> LREG k, in1[k] -> LREG 4+k; done=1 on the last SFPLOAD.
@@ -163,7 +164,7 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
         }(std::make_index_sequence<N>{});
     }
 
-    // Phase 2: LREG k = LREG k * 1.0 + LREG 4+k, then out[k] <- LREG k; done=1 on the last SFPSTORE.
+    // Phase 2: LREG k = LREG k * 1.0 + LREG 4+k, then out[k] <- LREG k; the SFPNOP hands over the write bank.
     sfpi_inline static void op_store() {
         constexpr int N = Layout::ops;
         [&]<std::size_t... K>(std::index_sequence<K...>) {
@@ -172,10 +173,11 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
                  K,
                  Layout::sfpmem,
                  sfpi::SFPSTORE_ADDR_MODE_NOINC,
-                 (K == N - 1) ? 1 : 0 /*done*/,
+                 0 /*done*/,
                  Layout::srcs_addr(Layout::out + static_cast<int>(K)))),
              ...);
         }(std::make_index_sequence<N>{});
+        TTI_SFPNOP(1 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);  // hands the SrcS write bank to the packer
     }
 };
 
@@ -186,8 +188,10 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
  *
  * A row pair costs two issue slots (SFPLOAD in0, SFPLOADMACRO in1) instead of four. in0 alternates between LREG0 and
  * LREG1, one macro sequence and one captured SFPADD per LREG. The last row pair of a slice runs as plain instructions
- * (SFPLOAD, SFPLOAD done, SFPADD, SFPSTORE done), so no macro carries a SrcS bank event: the read bank is released by
- * the plain in1 load and the write bank by the plain store.
+ * (SFPLOAD, SFPLOAD done, SFPADD, SFPSTORE) followed by an SFPNOP with srcs_wr_done, so no macro carries a SrcS bank
+ * event: the read bank is released by the plain in1 load and the write bank by the SFPNOP, after the plain store and
+ * after the scheduled stores of the earlier row pairs. A done bit on the plain SFPSTORE would toggle the write bank when
+ * it issues, while those stores may still be in the SFPU pipe, and the packer would read stale rows.
  *
  * @note Owns macro sequences 0-1 and captured instruction registers 4-6. Call init() again after any other SFPU init that
  * programs them (SrcS exp, Dest-side signbit) before the next tile.
@@ -285,15 +289,17 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
             Layout::srcs_addr(Layout::input(1) + LAST));
     }
 
-    // The scheduled stores land by themselves; the last row pair is added and stored here (done: write bank).
+    // The scheduled stores land by themselves; the last row pair is added and stored here, then the SFPNOP hands the
+    // write bank to the packer (no done bit on the store, see the class comment).
     sfpi_inline static void op_store() {
         TTI_SFPADD(PLAIN_IN0_LREG, p_sfpu::LCONST_1, IN1_LREG_BASE + (LAST & 3), PLAIN_IN0_LREG, 0 /*instr_mod1*/);
         TTI_SFPSTORE(
             PLAIN_IN0_LREG,
             Layout::sfpmem,
             sfpi::SFPSTORE_ADDR_MODE_NOINC,
-            1 /*done: write bank*/,
+            0 /*done*/,
             Layout::srcs_addr(Layout::out + LAST));
+        TTI_SFPNOP(1 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);  // hands the SrcS write bank to the packer
     }
 };
 

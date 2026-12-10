@@ -176,54 +176,41 @@ using namespace ckernel;
 using namespace ckernel::sfpu;
 
 #ifdef SRCS_FORCED_AHEAD_NOPS
-// Op::run of a split_release op with SRCS_FORCED_AHEAD_NOPS SFPNOPs before each load phase: the in0 unpack of slice g+2 is
-// issued first and its SrcS write meets the bank that slice g still holds. A wrong result means the write did not hold.
-template <typename Op>
-static void run_forced_ahead(const std::uint32_t num_tiles)
+// The add op with SRCS_FORCED_AHEAD_NOPS SFPNOPs before each load phase, so the production SfpuSrcsOpBase<Op, 2>::run is
+// the code under test: it issues the in0 unpack of slice g+2 first, and that SrcS write meets the bank slice g still
+// holds while the SFPU thread waits in the NOPs. A wrong result means the write did not hold. Layouts without a split
+// release (calculate()) run unchanged.
+template <typename AddOp>
+struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp>, 2>
 {
-    if constexpr (!Op::split_release)
+    using Layout                           = typename AddOp::Layout;
+    static constexpr bool hw_clears_valids = AddOp::hw_clears_valids;
+    static constexpr bool split_release    = AddOp::split_release;
+
+    static void init_op()
     {
-        Op::run(num_tiles);  // the dispatcher also compiles layouts without a split release
-        return;
+        AddOp::init_op();
     }
-    else
+
+    static void load()
     {
-        constexpr std::uint32_t slices = static_cast<std::uint32_t>(Op::Layout::slices);
-        const std::uint32_t total      = num_tiles * slices;
-
-        TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, 0);
-        _llk_unpack_srcs_binary_();
-        _llk_unpack_srcs_binary_();
-
-        std::uint32_t g = 0;
-        for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+        for (int n = 0; n < SRCS_FORCED_AHEAD_NOPS; n++)
         {
-            _llk_pack_srcs_<1>(trisc::BFD_ID_PACK1, tile * slices);
-            for (std::uint32_t slice = 0; slice < slices; slice++, g++)
-            {
-                const bool unpack_ahead = g + 2 < total;
-                if (unpack_ahead)
-                {
-                    if ((g + 2) % slices == 0)
-                    {
-                        TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, ((g + 2) / slices) * slices);
-                    }
-                    _llk_unpack_srcs_binary_in0_<trisc::BFD_ID_UNP2_SLICE0>();
-                }
-                for (int n = 0; n < SRCS_FORCED_AHEAD_NOPS; n++)
-                {
-                    TTI_SFPNOP(0, 0, 0);
-                }
-                Op::load();
-                if (unpack_ahead)
-                {
-                    _llk_unpack_srcs_binary_in1_<trisc::BFD_ID_UNP2_SLICE1>();
-                }
-                Op::op_store();
-            }
+            TTI_SFPNOP(0, 0, 0);
         }
+        AddOp::load();
     }
-}
+
+    static void op_store()
+    {
+        AddOp::op_store();
+    }
+
+    static void calculate()
+    {
+        AddOp::calculate();
+    }
+};
 #endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -275,7 +262,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
                     {
 #ifdef SRCS_FORCED_AHEAD_NOPS
-                        run_forced_ahead<decltype(op)>(num_tiles);
+                        ForcedAheadAddOp<decltype(op)>::run(num_tiles);
 #else
                         decltype(op)::run(num_tiles);
 #endif
