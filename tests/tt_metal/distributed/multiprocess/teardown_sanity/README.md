@@ -16,10 +16,9 @@ Every way a job ends, and what tt-run and each rank do. tt-run starts each rank 
 (PMIx), sent by tt-run itself (`tt-run-guard --uri … --signal N`), by the failing rank
 (it writes `failed <code> <reason>` on its wrapper's pipe, and the wrapper reports and stops) or, for a rank that died, by that rank's wrapper; never the launcher's own
 kill path (SIGTERM, SIGKILL 250 ms later). The MPI rows here check that the stop reaches the ranks (`caught signal 15`
-from every rank). The ttnn rows (`tests/ttnn/distributed/teardown_sanity`) check the rank side: on the SIGTERM a rank's
-MPI waits (all polled) throw and the rank goes through `DistributedContext::teardown`, which for now says so
-(`[rank R] teardown initiated: SIGTERM; exiting with code 143`) and exits; its wrapper holds that exit until every
-rank has exited. The orderly device close is the next step (`tt_metal/distributed/multihost/README.md`).
+from every rank). The TTNN tests open a mesh on each rank and check that native close returns on both
+healthy exit and cooperative STOP. The wrapper retains the first failing rank’s exit code and gives the
+other ranks their stop grace to finish. See the [rank shutdown policy](../../../../../tt_metal/distributed/multihost/README.md).
 
 | ending | what happens | tt-run returns | rows |
 |---|---|---|---|
@@ -48,7 +47,8 @@ rank has exited. The orderly device close is the next step (`tt_metal/distribute
 | a Python exception, `sys.exit(n)`, a TT_FATAL raised in Python, `abort(n)` in a rank | the failing rank marks itself failed in the mesh close the exception unwinds through (or in the excepthook, if nothing closes) and goes through teardown; its wrapper stops the job and every other rank tears down on the SIGTERM | the rank's code, rank named | `test_teardown_sanity.py` (`test_exit1_stops_the_job`, `test_raise_after_open`, `test_sigint_one_rank`) |
 | a receive from a rank that does not exist, uncaught | `MPI_ERR_RANK` is raised at once (an argument error, nothing on the wire); the exception unwinds into the mesh close, which fails the rank; the peer leaves its barrier on the SIGTERM | 1, rank named | `test_teardown_sanity.py::test_invalid_rank_uncaught_stops_the_job` (caught: `TestRankAPI::test_invalid_rank`) |
 | a rank raises while its peer is inside `split` or `create_sub_context` | the two blocking communicator calls (no non-blocking form in MPI) run on a helper thread and are polled like every other wait, so the peer leaves them on the SIGTERM | 1, rank named | `test_teardown_sanity.py::test_raise_while_peer_in_split` |
-| SIGTERM to one rank (kill, scancel of one task) | that rank tears down (exit 143) and its wrapper stops the job; every rank tears down | 143, rank named | `test_teardown_sanity.py::test_sigterm_runs_close` |
+| Two ranks finish normally with open mock meshes | Both workloads return from native mesh close before exiting. | 0 | `test_mesh_close_before_rank_exit[healthy]` |
+| Rank 0 receives SIGTERM in a barrier with its mesh open | The wrapper reports rank 0 and both ranks exit. Native close returns on each live rank. | 143 | `test_mesh_close_before_rank_exit[sigterm]` |
 | a rank hung in a collective, then Ctrl-C | its polled wait leaves on the SIGTERM; it tears down like the others | 130 | `test_teardown_sanity.py::test_ctrl_c_in_deadlock` |
 | a rank that does not react to the SIGTERM (a device wait) | the others tear down; tt-run forces on a second Ctrl-C or after the stop grace, with the `tt-smi -r` warning | 130 | `test_teardown_sanity.py::test_stuck_rank_is_forced[*]` |
 | a tt-metal rank SIGKILLed or segfaulting | its wrapper stops the job in its place and stays up while the others tear down | 128 + signal, rank named | `test_teardown_cpp.py::test_death_stops_the_job` |
@@ -173,6 +173,42 @@ The `teardown-sanity-ttmetal` group launches two ranks through tt-run. Eight cas
 | SIGKILL or SIGSEGV on rank 1 | Rank 0 enters teardown. Rank 1’s wrapper identifies the signal and tt-run returns 137 or 139. |
 | Second Ctrl-C with an unresponsive rank | Rank 0 enters teardown. The launcher reports forced shutdown on the second interrupt and returns 130. |
 | Rank 1 skips all-gather | Rank 0 reports that the call exceeded its 15-second deadline. Both ranks enter teardown and tt-run returns 1. |
+
+### Healthy mesh shutdown and graceful STOP
+
+The paired Python test runs the same two-rank mock mesh with and without SIGTERM. Each rank prints
+`native_mesh_close_returned` only after `ttnn.close_mesh_device(mesh)` returns. On STOP, rank 0 is in a
+barrier while rank 1 delays joining. Signal delivery, rank attribution, exit code and leftover-process
+checks accompany the close assertion. The native C++ test also interrupts two ranks waiting in different
+barriers. It checks that each mesh owner finishes closing before the process exits. The peer-death cases
+require the surviving rank to close even when its peer can never join the close barrier.
+
+The optional [GDB audit](audit_mesh_close.gdb) checks **function returns** in a C++ workload.
+It needs a symbol-bearing build and permission to debug a child process. From the repository root, run
+
+```bash
+tt-run --rank-binding tests/tt_metal/distributed/config/dual_bh_galaxy_rank_binding.yaml \
+  --mock-cluster-rank-binding tt_metal/third_party/tt-cluster-descriptors/blackhole/dual_glx_2.5d_torus/dual_glx_2.5d_torus_cluster_desc_mapping.yaml \
+  --mpi-args '--oversubscribe --mca mpi_ft_enable 1' \
+  gdb -nx -q -batch --return-child-result \
+  -x tests/tt_metal/distributed/multiprocess/teardown_sanity/audit_mesh_close.gdb \
+  --args build/test/tt_metal/distributed/teardown_rank_probe --mesh
+```
+
+| Healthy owner | What completed on both mock ranks |
+|---|---|
+| Mesh and devices | `MeshDeviceImpl::close_impl`, the mesh destructor, `DeviceManager::close_devices`, and local device close. |
+| Metal runtime | Dispatch-state teardown, `MetalContext::teardown`, and the device-manager and MetalContext destructors. |
+| Environment and control plane | System mesh, control plane, cluster, MetalEnv and MetalEnvImpl teardown. The local build also returned from HAL, runtime-options and build-environment destructors. |
+| MPI | `MPI_Finalize` returned after a healthy launch. A rank shutting down after peer loss cannot assume all peers will join this operation. |
+
+Mock firmware initializers can return via a mock-specific early exit. Hardware router shutdown needs a fabric-enabled
+device test. The default mock run did not observe a `FabricContext` destructor.
+
+To audit an interrupted C++ rank, use the same command with `PROBE_COLL=disjoint_barriers` exported
+and send SIGTERM to the workload PID printed in its `coll_barrier_enter` marker. The audit requires
+the same local destructor returns as on healthy exit and checks that the stopped process skips
+`MPI_Finalize`. See the [rank shutdown policy](../../../../../tt_metal/distributed/multihost/README.md).
 
 ## Running it
 

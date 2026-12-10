@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <mutex>
@@ -14,6 +15,7 @@
 #include <unistd.h>
 #include <string_view>
 #include <typeinfo>
+#include <thread>
 
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
@@ -70,25 +72,41 @@ std::atomic<int> world_rank_for_teardown{-1};
 
 void rank_process::set_world_rank(Rank rank) { world_rank_for_teardown.store(*rank); }
 
-void rank_process::teardown(const std::string& reason) {
+void rank_process::teardown(const std::string& reason, bool already_exiting) {
     static std::once_flag teardown_once;
+    const auto failure = job_stop::rank_failure();
+    const int code = failure ? failure->code : 128 + SIGTERM;
     std::call_once(teardown_once, [&] {
-        const auto failure = job_stop::rank_failure();
-        const int code = failure ? failure->code : 128 + SIGTERM;
         const int rank = world_rank_for_teardown.load();
         const auto rank_label = rank < 0 ? std::string("initializing") : std::to_string(rank);
         const auto line = "[rank " + rank_label + "] teardown initiated: " + (failure ? failure->reason : reason) +
                           "; exiting with code " + std::to_string(code) + "\n";
         // MPI and stdio can be busy on another thread.
         (void)!::write(STDERR_FILENO, line.data(), line.size());
-        ::_exit(code);
     });
-    std::terminate();  // The teardown owner exits the process inside call_once.
+    if (!already_exiting) {
+        ::_exit(code);
+    }
 }
 
-void rank_process::install_termination_handler() {
+void rank_process::install_termination_handler(bool python_handles_stop) {
     if (std::getenv("TT_METAL_SIMULATOR") == nullptr) {
-        rank_control::install_stop_handler([] { teardown("SIGTERM"); });
+#if defined(OPEN_MPI)
+        MPIContext::owner_handles_stop = python_handles_stop;
+#else
+        (void)python_handles_stop;
+#endif
+        rank_control::install_stop_handler([] {
+#if defined(OPEN_MPI)
+            while (MPIContext::interruptible_waits.load() && !MPIContext::owner_handles_stop.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (MPIContext::owner_handles_stop.load()) {
+                return;  // The owner unwinds its own stack and closes the mesh.
+            }
+#endif
+            teardown("SIGTERM");
+        });
     }
 }
 

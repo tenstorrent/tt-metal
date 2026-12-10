@@ -66,6 +66,7 @@
 #include "distributed/sd_mesh_command_queue.hpp"
 #include "tools/profiler/tt_metal_tracy.hpp"
 #include "common/env_lib.hpp"
+#include "tt_run/mpi_rank_control.hpp"
 
 #include "allocator/l1_banking_allocator.hpp"
 #include "impl/device/mock_allocator.hpp"
@@ -1210,9 +1211,15 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
             ReadMeshDeviceProfilerResults(*pimpl_wrapper, ProfilerReadState::LAST_FD_READ);
         }
 
-        if (distributed_context_) {
-            // Wait for all ranks to be ready to close the mesh device before proceeding.
-            distributed_context_->barrier();
+        if (distributed_context_ && !multihost::job_stop::stop_signal_seen()) {
+            try {
+                distributed_context_->barrier();
+            } catch (const std::exception&) {
+                if (!multihost::job_stop::stop_signal_seen()) {
+                    throw;
+                }
+                // STOP interrupted this close barrier. Continue the usual local teardown.
+            }
         }
 
         // TODO #20966: Remove these calls

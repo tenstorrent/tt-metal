@@ -33,11 +33,16 @@ With a wrapper, [tt-run-rank](../../../tools/scaleout/README_tt_run_rank.md) rea
 
 | Trigger | Workload action | Coordination |
 |---|---|---|
-| SIGTERM from the launcher or directly to a rank | The native handler wakes the rank's teardown thread. It logs once and exits with the first local failure code or 143. This runs during application code, an MPI wait, or finalization. | Wrappers distribute the stop and hold their exits while peers finish, subject to the stop grace. An interrupted rank can exit independently of a missing peer. |
+| SIGTERM from the launcher or directly to a rank | Python's default rank hook raises `SystemExit(143)` on its main thread. A native main-thread barrier or cancellable point-to-point wait can unwind into its caller. A rank without a cooperative owner uses the native exit fallback. | Wrappers distribute the stop and hold their exits while peers finish, subject to the stop grace. An interrupted rank can exit independently of a missing peer. |
 | Peer failure in STOP mode | Each live rank receives SIGTERM. | The failing wrapper reports the original rank, code and reason. |
 | Peer failure in NOTIFY mode | The wrapper writes the exit record and sends SIGUSR1. Pending MPI waits on a communicator containing that peer raise `PeerExitError`. | Surviving ranks can call `revoke_and_shrink()` together. A recovered communicator excludes the departed rank. If the wrapper cannot deliver the event or the workload has no SIGUSR1 handler, that workload receives SIGTERM. |
 
-Teardown skips collective MPI finalization. Device-level graceful close is a separate step.
+The workload owns graceful close. In C++, catch the interrupted wait at the boundary that owns the
+mesh, close it or let its scope end, and return 143 on STOP. TTNN's mesh context manager runs the same
+close from its `finally` block. The [mesh close](../mesh_device.cpp) skips or leaves its cross-rank
+barrier after STOP and continues through the usual local device and runtime cleanup. A stopped rank
+skips `MPI_Finalize`. An uncaught C++ exception, a blocked native operation that still owns user buffers,
+and a signal during MPI initialization or finalization can still require immediate exit.
 A clean rank still enters its usual finalize fence. A job-wide stop can interrupt that fence.
 ULFM can report a peer failure before the wrapper delivers its event. The MPI adapter gives the wrapper
 up to two seconds and otherwise reports the world ranks MPI knows have failed.

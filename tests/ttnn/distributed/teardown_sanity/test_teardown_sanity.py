@@ -135,9 +135,7 @@ def rank_main() -> None:
     timed("barrier_open", ttnn.distributed_context_barrier)
 
     # ---- the collectives section ----
-    # The fault and the collectives run inside try/finally so the mesh is closed on every way out, the failing rank's
-    # included and a SIGTERM's: ttnn turns SIGTERM into SystemExit (P28), and the finally is what a real rank program's
-    # `with` block does.
+    # The mesh owner closes on ordinary return and when STOP unwinds this scope.
     def barrier():
         ttnn.distributed_context_barrier(timeout_seconds=timeout)
 
@@ -210,6 +208,7 @@ def rank_main() -> None:
         mark("close_enter")
         if args.mesh:
             ttnn.close_mesh_device(mesh)
+            mark("native_mesh_close_returned")
         mark(f"close_done dt={time.time() - t:.3f}")
     timed("barrier_close", ttnn.distributed_context_barrier)
     if SCENARIO == "slow_exit" and is_victim():
@@ -550,22 +549,31 @@ def test_early_exit0_hangs_peer():
     clean(r)
 
 
-def test_sigterm_runs_close():
-    """SIGTERM reaches rank 1 alone from outside the launcher (kill <pid>, scancel of one task). P28: rank 1 closes
-    and exits 143; its wrapper saw no stop, so it reports the exit as a failure and stops the job: every rank leaves
-    its wait, closes its mesh and exits; tt-run returns 143 naming rank 1."""
+@pytest.mark.parametrize("stop", [False, True], ids=["healthy", "sigterm"])
+def test_mesh_close_before_rank_exit(stop):
+    """Both ranks must return from native mesh close, also when rank 0 receives SIGTERM inside its barrier."""
+    options = {"rank_signal": (0, signal.SIGTERM, 0.5), "signal_on_marker": "coll_ready"} if stop else {}
     r = run_case(
-        "sigterm_one_rank",
-        {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "8"},
+        "mesh_close_sigterm" if stop else "mesh_close_healthy",
+        {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "8"} if stop else {},
         DEADLINE_END,
-        rank_signal=(1, signal.SIGTERM, 0.5),
-        signal_on_marker="coll_ready",
+        cmd=legacy_cmd(rank_program=[PYTHON, __file__, "--mesh"]),
+        **options,
     )
-    fault_delivered(r)
     ended(r)
-    stopped_by(r, 1, "exited with code 143", 143)  # a SIGTERM its wrapper did not deliver: reported as a failure
-    tore_down(r)
+    for rank in (0, 1):
+        rank_saw(r, rank, "open_done")
+    if stop:
+        fault_delivered(r)
+        rank_saw(r, 0, "coll_barrier_enter")
+        stopped_by(r, 0, "exited with code 143", 143)
+    else:
+        assert r.exit == 0, str(r)
     clean(r)
+    for rank in (0, 1):
+        rank_saw(r, rank, "native_mesh_close_returned")
+    if stop:
+        tore_down(r)
 
 
 def test_bare_launch_dead_rank_leaves_no_shm():

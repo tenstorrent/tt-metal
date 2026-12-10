@@ -662,8 +662,7 @@ def closed(r, ranks=(0, 1)) -> None:
 
 
 def tore_down(r, ranks=(0, 1), reason: str = "SIGTERM") -> None:
-    """Every listed rank went through teardown on the way out (the rank's own line): for now it says so and exits
-    without closing its mesh; the close comes with the later teardown step."""
+    """Check each rank's terminal diagnostic. Mesh cases check the close completion separately."""
     for rank in ranks:
         m = re.search(rf"\[rank {rank}\] teardown initiated: (.*?); exiting with code (\d+)", r.log)
         assert m, f"rank {rank} did not go through teardown; it ended at {r.reached.get(rank)!r}\n{r.log[-3000:]}"

@@ -2,10 +2,12 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import atexit
 import contextlib
 import os
 import signal
 import sys
+import threading
 import functools
 
 from typing import List, Dict, Optional, Callable, Tuple, Optional, Callable, Union, List
@@ -716,15 +718,15 @@ def _fail(exc):
         code = 130 if isinstance(exc, KeyboardInterrupt) else 1
     text = " ".join(str(exc).split("backtrace:")[0].split())[:400]  # the wrapper reads one line
     reason = f"Python exception {type(exc).__name__}{': ' + text if text else ''}"
-    ttnn._ttnn.multi_device.fail_rank(code, reason)
-    ttnn._ttnn.multi_device.teardown(reason)
+    if ttnn._ttnn.multi_device.fail_rank(code, reason):
+        ttnn._ttnn.multi_device.teardown(reason)
 
 
 def _install_rank_hooks():
     """
-    Install Python exception and peer-notification hooks. The native rank dispatcher handles SIGTERM
-    even when Python is blocked inside a native call.
+    Install the main-thread STOP and peer-notification hooks. The native receiver also interrupts MPI waits.
     """
+
     global _rank_pid
     if _rank_pid is not None or os.getenv("TT_METAL_SIMULATOR") or int(ttnn._ttnn.multi_device.get_size()) < 2:
         return
@@ -739,8 +741,23 @@ def _install_rank_hooks():
 
     seen_exits = 0
 
-    def on_sigusr1(signum, frame):
+    def on_rank_signal(signum, frame):
         nonlocal seen_exits
+        if signum is None:
+            # CPython resets callable handlers to SIG_DFL before libc runs the MPI exit hook.
+            if os.getpid() == _rank_pid and signal.getsignal(signal.SIGTERM) is on_rank_signal:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                ttnn._ttnn.multi_device.install_termination_handler(False)
+            return
+        if signum == signal.SIGTERM:
+            if os.getpid() != _rank_pid:
+                signal.signal(signum, signal.SIG_DFL)
+                signal.raise_signal(signum)
+                return
+            # The wrapper and PRRTE can both deliver this STOP. Keep a second delivery from
+            # interrupting finally or the native destructors during interpreter shutdown.
+            signal.signal(signum, signal.SIG_IGN)
+            raise SystemExit(128 + signum)
         if os.getpid() != _rank_pid:
             return
         exits = ttnn._ttnn.multi_device.peer_exits()
@@ -750,9 +767,14 @@ def _install_rank_hooks():
                 e = exits[-1]
                 raise ttnn.PeerExitError(f"rank {e['rank']} exited with code {e['exit_code']}: {e['reason']}")
 
-    if os.getenv("TT_RUN_RANK_EVENTS_FD") and signal.getsignal(signal.SIGUSR1) is signal.SIG_DFL:
-        signal.signal(signal.SIGUSR1, on_sigusr1)
-    ttnn._ttnn.multi_device.install_termination_handler()  # signal.signal replaced the C-level handlers: put them back on top
+    main_thread = threading.current_thread() is threading.main_thread()
+    if main_thread and os.getenv("TT_RUN_RANK_EVENTS_FD") and signal.getsignal(signal.SIGUSR1) is signal.SIG_DFL:
+        signal.signal(signal.SIGUSR1, on_rank_signal)
+    python_handles_stop = main_thread and signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    if python_handles_stop:
+        signal.signal(signal.SIGTERM, on_rank_signal)
+        atexit.register(on_rank_signal, None, None)
+    ttnn._ttnn.multi_device.install_termination_handler(python_handles_stop)
 
 
 def init_distributed_context():
