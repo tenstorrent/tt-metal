@@ -207,6 +207,7 @@ inline void vec_exp_21f_replayed(const std::uint16_t scale_bf16)
     //
     // The slots are shared: the other replayed SFPU bodies record into them, and on the math thread eltwise's and
     // reduce's tiles do (math_common.h). Nothing relies on them across calls: every call records again.
+    math_forget_configuration(); // replay slots change (math_common.h)
     hal::replay::record<hal::replay::BufferRange {0, BODY_LEN}, hal::replay::RecordBehavior::RecordAndExecute>(
         [scale_bf16]
         {
@@ -537,6 +538,7 @@ inline void vec_exp_fp32_replayed(const std::uint32_t scale_bf16)
 
     // The first vector records the head while executing it; hal::replay::record brackets the record with
     // disable_gathering()/enable_gathering() when ENABLE_GATHERING is defined.
+    math_forget_configuration(); // replay slots change (math_common.h)
     hal::replay::record<hal::replay::BufferRange {0, HEAD_LEN}, hal::replay::RecordBehavior::RecordAndExecute>(head);
     tail();
 #pragma GCC unroll 8

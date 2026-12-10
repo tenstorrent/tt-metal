@@ -14,9 +14,10 @@
 //                                times in1's tile k (SrcA) added to it in Dest. The two counts are a ct, or an rt for
 //                                a K or an N known only at run time (resolver/work_counts.h)
 //   matmul<On, Plan>(counts, dest_row)
-//                                the per-thread call the Compute API makes: configures and executes, only when this
-//                                build is for thread On (the math thread). counts (WorkCounts) is the run-time side of
-//                                the Plan's Work
+//                                the per-thread call the Compute API makes: configures (matmul_configure_once: not
+//                                again when the math thread still holds the same configuration) and executes, only
+//                                when this build is for thread On (the math thread). counts (WorkCounts) is the
+//                                run-time side of the Plan's Work
 //
 // How one tile is computed. An MVMUL multiplies 8 rows of SrcB (8 x 16 datums of an in0 face) by a 16 x 16 SrcA
 // face (in1) and adds the 8 x 16 product into 8 rows of Dest. A 32x32 output tile has 4 faces of 16 rows, and
@@ -271,6 +272,139 @@ inline __attribute__((always_inline)) void matmul_configure()
     reset_math_counters();
 }
 
+// ---- configure only when the math thread holds another configuration ------------------------------------------------
+//
+// matmul_configure writes only constants of P, and matmul_execute changes none of them (it moves the row counters,
+// which configure's reset_math_counters puts back, and the math Dest offset, which execute sets itself). So
+// matmul_configure_once<P> skips the configure when the math thread is still programmed for P's configuration by an
+// earlier matmul of this kernel launch, and then only resets the row counters. Every matmul P is reusable: nothing
+// in execute writes what configure wrote. The record and who forgets it: math_common.h ("Configure only when the math
+// thread holds another configuration").
+//
+// The key is a matmul_configuration: every field of matmul_params that configure reads, each at its full width
+// (formats as the DataFormat itself, counts as uint32). It is a template argument, and the record holds the address
+// of the tag object matmul_configured_tag<C> of that argument: two configurations have one tag only if they are the
+// same template argument, i.e. equal in every member. No truncation, no hash.
+// matmul_configuration_of names every member of matmul_params in a structured binding: a field added to or removed
+// from matmul_params does not compile there until it is keyed or named as ignored. The per-field static_asserts
+// below check, by member name, that each keyed field changes the key and each ignored one does not, so reordering
+// two members of one type cannot silently move a key slot onto an ignored field.
+
+/// The part of matmul_params that matmul_configure reads. Two P with equal configurations program the math thread
+/// identically.
+struct matmul_configuration
+{
+    std::uint32_t face_r_dim;
+    std::uint32_t num_faces;
+    std::uint32_t in0_face_r_dim;
+    bool transpose;
+    bool reuse_in0;
+    std::uint32_t tile_cols; ///< the Dest step to the next output tile (matmul_walk_rows) when in1 is held
+    std::uint32_t math_fidelity;
+    bool dest_fp32;
+    DataFormat src_a_format;
+    DataFormat src_b_format;
+};
+
+/// P's configuration. Every member of matmul_params is named here (see above).
+constexpr matmul_configuration matmul_configuration_of(const matmul_params& params)
+{
+    const auto& [face_r_dim, num_faces, in0_face_r_dim, transpose, reuse_in0, tile_rows, tile_cols, k_tiles, math_fidelity, dest_fp32, src_a_format, src_b_format] =
+        params;
+    static_cast<void>(tile_rows); // configure: only a static_assert (a tiny in0 is one tile row); execute's loop count
+    static_cast<void>(k_tiles);   // execute's: the K steps
+    return {
+        .face_r_dim     = face_r_dim,
+        .num_faces      = num_faces,
+        .in0_face_r_dim = in0_face_r_dim,
+        .transpose      = transpose,
+        .reuse_in0      = reuse_in0,
+        .tile_cols      = tile_cols,
+        .math_fidelity  = math_fidelity,
+        .dest_fp32      = dest_fp32,
+        .src_a_format   = src_a_format,
+        .src_b_format   = src_b_format,
+    };
+}
+
+/// Whether two configurations are the same (every member).
+constexpr bool matmul_same_configuration(const matmul_configuration& a, const matmul_configuration& b)
+{
+    return a.face_r_dim == b.face_r_dim && a.num_faces == b.num_faces && a.in0_face_r_dim == b.in0_face_r_dim && a.transpose == b.transpose &&
+           a.reuse_in0 == b.reuse_in0 && a.tile_cols == b.tile_cols && a.math_fidelity == b.math_fidelity && a.dest_fp32 == b.dest_fp32 &&
+           a.src_a_format == b.src_a_format && a.src_b_format == b.src_b_format;
+}
+
+namespace matmul_key_check
+{
+inline constexpr matmul_params base {
+    .face_r_dim     = 16,
+    .num_faces      = 4,
+    .in0_face_r_dim = 16,
+    .transpose      = false,
+    .reuse_in0      = true,
+    .tile_rows      = 1,
+    .tile_cols      = 2,
+    .k_tiles        = 3,
+    .math_fidelity  = 4,
+    .dest_fp32      = true,
+    .src_a_format   = DataFormat::Int8,
+    .src_b_format   = DataFormat::Int8,
+};
+/// base with one member changed through the callable.
+template <class Change>
+constexpr matmul_params changed(Change change)
+{
+    matmul_params p = base;
+    change(p);
+    return p;
+}
+constexpr bool key_changes(const matmul_params& p)
+{
+    return !matmul_same_configuration(matmul_configuration_of(base), matmul_configuration_of(p));
+}
+// Each field configure reads changes the key; Int8 / UInt8 and Lf8 / Fp8_e4m3 (one low nibble) are distinct.
+static_assert(key_changes(changed([](matmul_params& p) { p.face_r_dim = 1; })), "matmul key: face_r_dim");
+static_assert(key_changes(changed([](matmul_params& p) { p.num_faces = 2; })), "matmul key: num_faces");
+static_assert(key_changes(changed([](matmul_params& p) { p.in0_face_r_dim = 1; })), "matmul key: in0_face_r_dim");
+static_assert(key_changes(changed([](matmul_params& p) { p.transpose = true; })), "matmul key: transpose");
+static_assert(key_changes(changed([](matmul_params& p) { p.reuse_in0 = false; })), "matmul key: reuse_in0");
+static_assert(key_changes(changed([](matmul_params& p) { p.tile_cols = 3; })), "matmul key: tile_cols");
+static_assert(key_changes(changed([](matmul_params& p) { p.math_fidelity = 0; })), "matmul key: math_fidelity");
+static_assert(key_changes(changed([](matmul_params& p) { p.dest_fp32 = false; })), "matmul key: dest_fp32");
+static_assert(key_changes(changed([](matmul_params& p) { p.src_a_format = DataFormat::UInt8; })), "matmul key: src_a_format (Int8 / UInt8)");
+static_assert(key_changes(changed([](matmul_params& p) { p.src_b_format = DataFormat::UInt8; })), "matmul key: src_b_format (Int8 / UInt8)");
+static_assert(
+    !matmul_same_configuration(
+        matmul_configuration_of(changed([](matmul_params& p) { p.src_a_format = DataFormat::Lf8; })),
+        matmul_configuration_of(changed([](matmul_params& p) { p.src_a_format = DataFormat::Fp8_e4m3; }))),
+    "matmul key: Lf8 / Fp8_e4m3");
+// The fields only execute reads do not.
+static_assert(!key_changes(changed([](matmul_params& p) { p.tile_rows = 5; })), "matmul key: tile_rows is execute's");
+static_assert(!key_changes(changed([](matmul_params& p) { p.k_tiles = 7; })), "matmul key: k_tiles is execute's");
+} // namespace matmul_key_check
+
+/// The tag of configuration C: math_programmed_for holds its address. A variable (not const), so no two tags share
+/// storage.
+template <matmul_configuration C>
+inline char matmul_configured_tag = 0;
+
+/// matmul_configure<P>, or, when the math thread is already programmed for P's configuration, only the row counter
+/// reset configure ends with (see above).
+template <matmul_params P>
+inline __attribute__((always_inline)) void matmul_configure_once()
+{
+    constexpr matmul_configuration key = matmul_configuration_of(P);
+    const void* const tag              = &matmul_configured_tag<key>;
+    if (math_programmed_for == tag)
+    {
+        reset_math_counters();
+        return;
+    }
+    matmul_configure<P>(); // forgets the record first (configure_math_formats, set_addr_mod)
+    math_programmed_for = tag;
+}
+
 // ---- execute --------------------------------------------------------------------------------------------------------
 
 /// One K step into the tile_rows x tile_cols output tiles starting at dest_row (an absolute Dest row: the Dest tensor's
@@ -371,7 +505,7 @@ inline __attribute__((always_inline)) void matmul(const WorkCounts<Pl.work>& cou
     constexpr matmul_params params = matmul_params_from(Pl);
     if constexpr (runs_on<On>)
     {
-        matmul_configure<params>();
+        matmul_configure_once<params>(); // configure, unless the math thread is already programmed for params
         // The K steps, and the streamed tiles of a run: the unpack walk's steps and tiles_per_run.
         matmul_execute<params>(dest_row, plan_count<Pl.walk.steps_of, Pl.walk.steps>(counts), plan_count<Pl.walk.tiles_of, Pl.walk.tiles_per_run>(counts));
     }

@@ -20,8 +20,9 @@
 //                                   most that number (resolver/work_counts.h)
 //   unpack<On, Plan>(counts, in0[, in1])
 //                                   the per-thread call the Compute API makes, one L1 address per input: configures
-//                                   and executes, only when this build is for thread On (the unpack thread). counts
-//                                   (WorkCounts) is the run-time side of the Plan's Work
+//                                   (unpack_configure_once: not again when the unpackers still hold the same
+//                                   configuration) and executes, only when this build is for thread On (the unpack
+//                                   thread). counts (WorkCounts) is the run-time side of the Plan's Work
 //
 // One unpack for every op. Unpack does not know which op it serves: the Resolver's Plan describes the work as data,
 // and this file executes that description:
@@ -912,6 +913,78 @@ inline __attribute__((always_inline)) void unpack_configure()
     unpack_configure_shared_words<P>(); // 8. ALU rounding, Unp_LF8_4b_exp, under the RMW mutex
 }
 
+// ---- configure only when the unpackers hold another configuration ---------------------------------------------------
+//
+// unpack_configure writes only constants of P (the L1 addresses are execute's), and for most P execute changes none of
+// what configure wrote. So an unpack right behind an unpack with the same P finds the unpackers exactly as configure
+// would leave them, and configure would only repeat ~45 config writes and, worse, its wait for both unpackers to go
+// idle (step 7), which keeps this op's first UNPACR from overlapping the previous op's last tiles. The unpack thread
+// therefore keeps, per kernel launch, which P the unpackers are programmed for (unpack_programmed_for), and
+// unpack_configure_once<P> runs configure only when it differs. Every op that reads L1 goes through here (matmul,
+// the eltwise ops, reduce, copy).
+//
+// What makes the record true:
+//   - It lives in the unpack thread's .bss: null (nothing known) at every kernel launch (do_crt1 zeroes .bss), so the
+//     first unpack of every launch configures, whatever an earlier kernel left.
+//   - Only this file writes the unpackers' config on the unpack thread (descriptors, THCON configs, Src write base,
+//     Tile_x_dim, strides, SrcASet, the unpack Src signedness, Unp_LF8_4b_exp, ALU rounding, AddDestAddrCntr, the
+//     context offset), their address counters, the unpack GPRs and replay slots. The other threads do not write those
+//     fields (pack writes its own THCON fields, math its ALU format fields, each byte-masked).
+//   - The key is P itself, all of it: the record holds the address of the tag object unpack_configured_tag<P>, and
+//     two P share a tag only if they are the same template argument, i.e. equal in every member of both streams and
+//     the walk, each at its full width. Nothing is projected out, so no field can be left out of the key (P has fields
+//     only execute reads, the address steps per run and per step and the walk's counts: a P that differs only there
+//     configures again, which is merely a missed skip).
+//   - P is reusable (unpack_config_reusable) only when execute leaves configure's state as it found it: not with a Dest
+//     stream, whose execute points the Src write base of both contexts at its Dest row (unpack_dest_write_begin).
+//     Those configure on every call and leave the record null.
+// The context alternation carries on as before: execute flips the hardware's context offset with the software's
+// (unpack_step), so a skipped step 6 finds them equal. A hit still runs step 2 (the address counters to 0): execute
+// moves counters (a counter-stepped walk, face-by-face and first-row-only tiles), and the step is not config.
+
+/// Whether an unpack with P leaves the unpackers as unpack_configure<P> programmed them (see above).
+constexpr bool unpack_config_reusable(const unpack_params& params)
+{
+    return !params.src_a.to_dest && !params.src_b.to_dest;
+}
+
+/// Unpack thread, this kernel launch: the configuration the unpackers are programmed for, as the address of its tag
+/// object (unpack_configured_tag), or null when unknown. In .bss: unknown at every launch.
+inline const void* unpack_programmed_for = nullptr;
+
+/// The tag of unpack configuration P. A variable (not const), so no two tags share storage.
+template <unpack_params P>
+inline char unpack_configured_tag = 0;
+
+/// For unpack-thread code that writes a register unpack_configure writes: the next unpack configures again.
+inline __attribute__((always_inline)) void unpack_forget_configuration()
+{
+    unpack_programmed_for = nullptr;
+}
+
+/// unpack_configure<P>, or, when the unpackers are already programmed for P, only configure's address counter step
+/// (see above).
+template <unpack_params P>
+inline __attribute__((always_inline)) void unpack_configure_once()
+{
+    if constexpr (unpack_config_reusable(P))
+    {
+        const void* const tag = &unpack_configured_tag<P>;
+        if (unpack_programmed_for == tag)
+        {
+            unpack_configure_counters<P>();
+            return;
+        }
+        unpack_configure<P>();
+        unpack_programmed_for = tag;
+    }
+    else
+    {
+        unpack_configure<P>();
+        unpack_forget_configuration(); // execute changes what configure wrote
+    }
+}
+
 // ---- execute --------------------------------------------------------------------------------------------------------
 
 /// Unpacker 1 hands math a cleared SrcB bank (data valid set), as scratch for math's work on the SrcA tile just
@@ -1170,7 +1243,7 @@ inline __attribute__((always_inline)) void unpack(const WorkCounts<Pl.work>& cou
         // Each unpacker's address is its input's; an unpacker that takes no input never reads its address.
         const std::uint32_t src_a_address = unpack_input_of(Pl, unpacker0) == 1 ? in1_address : in0_address;
         const std::uint32_t src_b_address = unpack_input_of(Pl, unpacker1) == 1 ? in1_address : in0_address;
-        unpack_configure<params>();
+        unpack_configure_once<params>(); // configure, unless the unpackers are already programmed for params
         unpack_execute<params>(
             src_a_address,
             src_b_address,

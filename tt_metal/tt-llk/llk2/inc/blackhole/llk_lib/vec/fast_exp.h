@@ -118,6 +118,7 @@ inline __attribute__((always_inline)) void vec_fast_exp_init()
         set_addr_mod<vec_addr_mod_step, counter_stay, counter_stay, counter_step {.incr = vec_rows_per_iteration_step}>();
 
         // The body: 16 iterations. Iteration i loads into L(i % 4); the shift next to it is iteration i - 2's.
+        math_forget_configuration(); // replay slots change (math_common.h)
         hal::replay::record<vec_fast_exp_body>(
             [] __attribute__((always_inline))
             {

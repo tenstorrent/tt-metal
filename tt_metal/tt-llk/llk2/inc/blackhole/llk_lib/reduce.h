@@ -266,6 +266,7 @@ inline __attribute__((always_inline)) void reduce_configure()
 
     // One input tile: faces 0, 1 into the top row, 2, 3 into the bottom row; the last pool releases the data bank.
     constexpr hal::replay::BufferRange tile_replay = reduce_tile_replay(P);
+    math_forget_configuration(); // replay slots change (math_common.h)
     hal::replay::record<tile_replay>(
         []
         {
