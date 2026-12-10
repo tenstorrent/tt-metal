@@ -3,15 +3,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host tests of the Mistral Large 4 prefill performance model (utils/mistral_large_4_perf_model.py) on its default
-layout, two 36-layer 4x4 stages on one Galaxy: hand-computed op bounds, the layer schedule per stage, the GLM-5.3 and
+layout, two 4x4 stages on one Galaxy cut at 35: hand-computed op bounds, the layer schedule per stage, the GLM-5.3 and
 ML4 calibrations, the model against the measured ML4 probes it was not calibrated on, the anchors against the in-tree
 tables they copy, and refusals. No device.
 
 The probes are slices of one whole-model run (run_multirank_pcc.sh mistral_large_4 sc1_4x4 with
-PREFILL_REQUEST_LEN=1044480, ``pm.ML4_SC1_4X4_130W``): positions (probe chunks), stages (layer acks per stage) and layer
-kinds (per-layer acks). The calibration uses the first and the deepest period; every other probe is held out."""
+PREFILL_REQUEST_LEN=1044480 at the default cut 35, ``pm.ML4_SC1_4X4_130W``): positions (probe chunks), stages (layer
+acks per stage) and layer kinds (per-layer acks). The calibration uses the first and the deepest period; every other
+probe is held out."""
 
+import json
 import statistics
+from pathlib import Path
 
 import pytest
 
@@ -47,10 +50,11 @@ def test_routed_experts_are_weight_dram_bound():
 
 def test_boundary_payloads_and_d2d_time():
     act = 2560 * 6144 * 2
-    # The default cut, 36: layer 36 runs a full indexer (no top-k crosses) and layers 39..71 read layer 35's KV record.
-    assert pm.boundary_payload(pm.ML4, 36) == {"activation": act, "kv_record": 16 * 640 * 704}
-    # Cut 35: the KV source 35 (full indexer) sits with all its consumers on stage 1, so the activation alone crosses.
+    # The default cut, 35: the KV source 35 (full indexer) sits with all its consumers on stage 1, so the activation
+    # alone crosses.
     assert pm.boundary_payload(pm.ML4, 35) == {"activation": act}
+    # Cut 36: layer 36 runs a full indexer (no top-k crosses) and layers 39..71 read layer 35's KV record.
+    assert pm.boundary_payload(pm.ML4, 36) == {"activation": act, "kv_record": 16 * 640 * 704}
     # Cut 34: layer 34 reuses the top-k in flight after layer 33 (2048 uint32 indices a row), which crosses.
     assert pm.boundary_payload(pm.ML4, 34) == {"activation": act, "topk": 2560 * 2048 * 4}
     assert pm.d2d_ns({"activation": act}) == pytest.approx(604_947.69, abs=0.01)  # 31,457,280 B at 52 B/ns
@@ -63,11 +67,11 @@ def test_full_indexer_layers_per_stage():
     for first, count in pm.SPLIT:
         layers = pm.layers_of(pm.ML4, first, count, first + count == 72)
         got.append(sum(la.full_indexer for la in layers))
-    assert got == [26, 18]
-    first_stage = pm.layers_of(pm.ML4, 0, 36, False)
+    assert got == [25, 19]
+    first_stage = pm.layers_of(pm.ML4, 0, 35, False)
     assert [la.kind for la in first_stage].count("dense") == 1
     assert all(la.owns_kv for la in first_stage)
-    last = pm.layers_of(pm.ML4, 36, 36, True)[-1]
+    last = pm.layers_of(pm.ML4, 35, 37, True)[-1]
     assert (last.index, last.kind, last.owns_kv, last.nope) == (71, "kv_only", False, True)
 
 
@@ -98,8 +102,9 @@ def test_the_ml4_calibration_solves_its_two_calibration_probes():
     for idx in (min(periods), max(periods)):
         ml4 = max(pm.stage_time(pm.ML4, f, c, idx * pm.CHUNK, pm.CENTRAL, glm, fit).total_ms for f, c in pm.SPLIT)
         assert ml4 == pytest.approx(periods[idx], rel=1e-9)
-    # ~1 ms a layer and 1.5x GLM-5.3's depth: the measured excesses the model names but does not attribute.
-    assert fit.excess_ms == pytest.approx(1.0, abs=0.1)
+    # ~1.1 ms a layer and 1.5x GLM-5.3's depth: the measured excesses the model names but does not attribute (1.14 and
+    # 1.48 at cut 35; 1.0 and 1.5 at cut 36 on bh-glx-120-b06u02).
+    assert fit.excess_ms == pytest.approx(1.1, abs=0.1)
     assert fit.depth_ratio == pytest.approx(1.5, abs=0.1)
 
 
@@ -110,8 +115,8 @@ def test_the_band_never_puts_depth_below_its_floor(prefix):
     ops = {o.name: o.ideal_ns / 1e6 for o in pm.indexer_depth_ops(pm.ML4, prefix)}
     assert floor < sum(ops.values())
     for sc in pm.SCENARIOS.values():
-        stage = pm.stage_time(pm.ML4, 0, 36, prefix, sc)
-        assert stage.terms["depth"] / 26 >= floor - 1e-12
+        stage = pm.stage_time(pm.ML4, 0, 35, prefix, sc)
+        assert stage.terms["depth"] / 25 >= floor - 1e-12
     assert pm.depth_floor_ms(pm.ML4, 1_041_920) == pytest.approx(2.84 + 0.89 + 4.60, abs=0.05)
 
 
@@ -150,9 +155,13 @@ def test_splits_are_the_runners(monkeypatch):
     from models.demos.common.prefill.adapter import get_adapter
     from models.demos.common.prefill.runners.runner_utils import compute_layer_split
 
-    monkeypatch.delenv("PREFILL_PP_LAYER_COUNTS", raising=False)
+    # ML4's split is its manifest's PREFILL_PP_LAYER_COUNTS (the runner applies the manifest's env); GLM-5.3's is the
+    # even one.
+    manifest = Path(pm.__file__).parents[1] / "tt" / "runners" / "manifests" / "mistral_large_4_4x4.json"
+    monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", json.loads(manifest.read_text())["env"]["PREFILL_PP_LAYER_COUNTS"])
     b = get_adapter("mistral_large_4").layer_split_boundaries(72)
     assert tuple(compute_layer_split(72, 2, b)) == pm.SPLIT
+    monkeypatch.delenv("PREFILL_PP_LAYER_COUNTS")
     assert tuple(compute_layer_split(78, 2, get_adapter("glm_5_3").layer_split_boundaries(78))) == pm.GLM53_SPLIT
 
 
@@ -176,38 +185,39 @@ def test_anchors_are_the_in_tree_tables():
 
 
 # --- the model against measured ML4 probes ---------------------------------------------------------------------------
-# Every measured number: bh-glx-120-b06u02 at TDP limit 130 W (14 kW class), head acadf474256, 2026-12-09, one run
-# (pm.ML4_SC1_4X4_130W). Compared with the central prediction at the same power only; the GLM-5.3 anchor is from the
-# same host and day. Held-out probes are the ones the calibration did not use.
+# Every measured number: the default cut 35, bh-glx-120-b08u08 at TDP limit 130 W (14 kW class), head b17e612c853,
+# 2026-12-10, one run (pm.ML4_SC1_4X4_130W). Compared with the central prediction at the same power only; the GLM-5.3
+# anchor is from another host (bh-glx-120-b06u02, 2026-12-09; module docstring, Hosts). Held-out probes are the ones the
+# calibration did not use.
 _HELD_OUT_CHUNKS = (19, 39, 100, 203)
 _PROBE_CHUNKS = tuple(pm.ML4_SC1_4X4_130W["stage_ms"])
 
 # Per-layer means (ms) of ack(i) - ack(i - 1) over each probe's 9-chunk window (5 at the request's edges), by layer
 # kind, from the run's CHUNK_RETIRE layers= field. Acks are polled at ~1.07 ms, so a kind's mean is what is compared.
-# Layer 0 (first ack) and 36 (inbound D2D and queues) are left out of every kind, and so is the KV-only layer 71: it
+# Layer 0 (first ack) and 35 (inbound D2D and queues) are left out of every kind, and so is the KV-only layer 71: it
 # measures 2.5-3.0 ms against 0.07 ms modelled, a fixed per-layer cost the model does not carry (module docstring,
 # Not modelled), under 2% of stage 1, which the stage test still covers.
 _LAYER_KINDS = {
     "stage 0 full rope": (1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 20, 24, 28, 32),
-    "stage 0 full nope, owns KV": (3, 7, 11, 15, 19, 23, 27, 31, 35),
+    "stage 0 full nope, owns KV": tuple(range(3, 32, 4)),
     "stage 0 shared": (17, 18, 21, 22, 25, 26, 29, 30, 33, 34),
-    "stage 1 full rope": tuple(range(40, 69, 4)),
+    "stage 1 full rope": tuple(range(36, 69, 4)),
     "stage 1 full nope, KV consumer": tuple(range(39, 68, 4)),
     "stage 1 shared": tuple(i for i in range(37, 71) if (i - 17) % 4 in (0, 1)),
 }
 _LAYER_KIND_MS = {  # probe chunk 0, 19, 39, 100, 203, 407
-    "stage 0 full rope": (3.75, 4.36, 5.09, 7.38, 11.08, 18.05),
-    "stage 0 full nope, owns KV": (3.92, 4.59, 5.46, 7.58, 11.27, 18.35),
-    "stage 0 shared": (3.57, 3.44, 3.47, 3.54, 3.53, 3.60),
-    "stage 1 full rope": (4.34, 4.74, 5.43, 7.65, 11.12, 18.07),
-    "stage 1 full nope, KV consumer": (4.13, 4.50, 5.37, 7.47, 11.32, 18.19),
-    "stage 1 shared": (3.80, 3.83, 3.95, 4.05, 4.11, 4.19),
+    "stage 0 full rope": (3.82, 4.33, 5.22, 7.37, 11.07, 18.05),
+    "stage 0 full nope, owns KV": (3.85, 4.57, 5.36, 7.59, 11.39, 18.32),
+    "stage 0 shared": (3.49, 3.55, 3.55, 3.58, 3.61, 3.62),
+    "stage 1 full rope": (4.21, 4.74, 5.38, 7.63, 11.19, 18.00),
+    "stage 1 full nope, KV consumer": (4.17, 4.48, 5.30, 7.45, 11.09, 18.31),
+    "stage 1 shared": (3.78, 3.78, 3.89, 4.00, 4.07, 4.18),
 }
 # The ML4 request's TTFT at the deepest probe (the request's first to the probe chunk's last layer ack), s.
-_TTFT_S = {407: 133.596}
-# Layer 36's gap minus a stage-1 full rope layer's at the probes where stage 1 is not queued (39, 100, 203, 407): the
-# inbound activation and KV record at cut 36 plus the hand-off, ms.
-_CUT_36_MS = (2.09, 2.68, 1.79, 2.45)
+_TTFT_S = {407: 129.439}
+# Layer 35's gap minus the mean of its own kind on stage 0 (full NoPE, owns KV) at the probes where stage 1 is not
+# queued (100, 203, 407): the inbound activation at cut 35 plus the hand-off, ms.
+_CUT_35_MS = (2.20, 2.43, 2.00)
 
 
 def _within_tolerance(predicted: float, measured: float) -> bool:
@@ -216,18 +226,19 @@ def _within_tolerance(predicted: float, measured: float) -> bool:
 
 @pytest.mark.parametrize("chunk", _HELD_OUT_CHUNKS, ids=lambda c: f"chunk{c}")
 def test_held_out_period_is_within_tolerance(chunk):
-    # Observed at acadf474256: +5.9%, +13.2%, +4.2%, -0.7%. The @100k excess is the anchor's: GLM-5.3's period grows
-    # faster below 100K than its full layers do, and the fit charges that to the full-layer depth.
+    # Observed (cut 35, b17e612c853): +2.9%, +14.7%, +5.3%, -0.6%. The @100k excess is the anchor's: GLM-5.3's period
+    # grows faster below 100K than its full layers do, and the fit charges that to the full-layer depth. The model has
+    # stage 0 pace from @50k on; measured, stage 1 still paced at @50k and @100k (by 8.2 and 1.8 ms), stage 0 after.
     p = pm.predict(chunk * pm.CHUNK)
     measured = pm.ml4_periods_ms()[chunk]
     assert _within_tolerance(p.period_ms(), measured), (p.period_ms(), measured)
-    assert p.pacing_stage() == 0  # stage 0 holds 26 full-indexer layers against stage 1's 18
+    assert p.pacing_stage() == 0  # stage 0 holds 25 full-indexer layers against stage 1's 19
 
 
 @pytest.mark.parametrize("chunk", _PROBE_CHUNKS, ids=lambda c: f"chunk{c}")
 def test_both_stages_are_within_tolerance(chunk):
     # The stage split is never calibrated: each stage's working time (the model's stage time less its D2D) against the
-    # stage's first-to-last layer acks. Observed within -5.2% .. +14.7%.
+    # stage's first-to-last layer acks. Observed within -1.3% .. +16.4% (stage 0 at @100k, the anchor's excess above).
     fit, ml4 = pm.fit_glm53(pm.CENTRAL), pm.fit_ml4()
     for (first, count), measured in zip(pm.SPLIT, pm.ML4_SC1_4X4_130W["stage_ms"][chunk]):
         st = pm.stage_time(pm.ML4, first, count, chunk * pm.CHUNK, pm.CENTRAL, fit, ml4)
@@ -237,8 +248,8 @@ def test_both_stages_are_within_tolerance(chunk):
 @pytest.mark.parametrize("kind", sorted(_LAYER_KINDS))
 def test_layer_kinds_are_within_tolerance(kind):
     # Full vs shared indexer, NoPE, KV owner vs consumer, per stage, at every probe. A one-layer stage's time less its
-    # D2D is the layer's. Observed within -12% (stage 1 shared at 1M, which grows with context while the model holds
-    # shared layers flat) .. +20% (stage 0 full rope at @100k, the anchor's excess above).
+    # D2D is the layer's. Observed within -8.5% (stage 1 shared at 1M, which grows with context while the model holds
+    # shared layers flat) .. +19.2% (stage 0 full rope at @100k, the anchor's excess above).
     fit, ml4 = pm.fit_glm53(pm.CENTRAL), pm.fit_ml4()
 
     def layer_ms(i, prefix):
@@ -251,15 +262,14 @@ def test_layer_kinds_are_within_tolerance(kind):
 
 
 def test_ttft_at_the_deepest_probe_is_within_tolerance():
-    # 408 chunks; predicted 135.0 s against 133.6 s measured (+1.0%). Mostly the calibrated periods summed.
+    # 408 chunks; predicted 131.1 s against 129.4 s measured (+1.3%). Mostly the calibrated periods summed.
     chunk, measured = next(iter(_TTFT_S.items()))
     assert _within_tolerance(pm.ttft_s((chunk + 1) * pm.CHUNK, pm.CENTRAL), measured)
 
 
-def test_the_cut_36_transfer_is_a_lower_bound():
-    # The modelled D2D at cut 36 (activation 0.60 ms + KV record 0.34 ms at the relay rates) is a floor: the measured
-    # inbound transfer plus hand-off is 2.2 ms (1.8-2.7). The residual and excess carry the difference; it is under 1%
-    # of a period.
-    modelled = pm.d2d_ns(pm.boundary_payload(pm.ML4, 36)) / 1e6
-    assert modelled == pytest.approx(0.948, abs=0.001)
-    assert all(modelled < m for m in _CUT_36_MS)
+def test_the_cut_35_transfer_is_a_lower_bound():
+    # The modelled D2D at cut 35 (the activation, 0.60 ms at the relay rate) is a floor: the measured inbound transfer
+    # plus hand-off is 2.2 ms (2.0-2.4). The residual and excess carry the difference; it is under 1% of a period.
+    modelled = pm.d2d_ns(pm.boundary_payload(pm.ML4, 35)) / 1e6
+    assert modelled == pytest.approx(0.605, abs=0.001)
+    assert all(modelled < m for m in _CUT_35_MS)

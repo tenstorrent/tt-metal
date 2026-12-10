@@ -21,7 +21,7 @@ RUN_NAME="${MODEL}${VARIANT}"
 # Kimi-K3's and Kimi-K3.1's sc4 and sc1 are 4x4 stages, two per galaxy (their manifests' layout); their _8x4
 # configs keep the one-stage-per-galaxy layout for hand comparisons; K3.1's sc4_rr runs its sc4 stages on the
 # [RING,RING] carve. GLM-5.3's sc4 and sc1 are 8x4 stages; its _4x4 configs run 4x4 stages, two per galaxy, and its
-# _rr configs [RING,RING] 4x4 stages. Mistral-Large-4 runs only as two 4x4 stages on one galaxy (cut 36 by default).
+# _rr configs [RING,RING] 4x4 stages. Mistral-Large-4 runs only as two 4x4 stages on one galaxy (its manifest: cut 35).
 case "${MODEL}" in
   mistral4|gptoss120b) MODEL_CONFIGS="sc1" ;;
   mistral_large_4)     MODEL_CONFIGS="sc1_4x4" ;;
@@ -341,15 +341,18 @@ case "${MODEL}" in
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
     ;;
   mistral_large_4)
-    # All 72 layers as two 4x4 stages, one per tray half of one galaxy (the only binding the adapter accepts), 36
-    # layers each unless PREFILL_PP_LAYER_COUNTS moves the cut, bound by tt-run discovery as GLM-5.3's sc1_4x4. mistral_large_4_4x4.json holds the layout: SP=4 on
-    # mesh axis 0, 2560-token chunks, one slot. The golden is the adapter's prefill_trace_default, the serving
+    # All 72 layers as two 4x4 stages, one per tray half of one galaxy (the only binding the adapter accepts), bound
+    # by tt-run discovery as GLM-5.3's sc1_4x4. mistral_large_4_4x4.json holds the layout: SP=4 on mesh axis 0,
+    # 2560-token chunks, one slot, and the cut, layers [0, 35) and [35, 72) (its PREFILL_PP_LAYER_COUNTS; an exported
+    # PREFILL_PP_LAYER_COUNTS overrides it). The golden is the adapter's prefill_trace_default, the serving
     # capture whose 8192-token prompt the producer pushes; three whole chunks of it are pushed and PCC'd.
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral_large_4_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/mistral_large_4_4x4.json"
-    # Two runs (bh-glx-120-b06u02, 130 W, 2026-12-09): min KVPE PCC 0.9943 on rank 0 and 0.9804 on rank 1 (layer 66's
-    # nope half; error grows with depth), with bit-identical KV dumps: no run-to-run spread on one host. 0.97 leaves
-    # ~0.01 for differences between hosts, which neither run measures.
+    # Min KVPE PCC at the default cut 35 (bh-glx-120-b08u08, 130 W, 2026-12-10): 0.9943 on rank 0 and 0.9804 on rank 1
+    # (layer 66's nope half; error grows with depth), every layer's PCC equal to the cut-36 run on the same host; two
+    # cut-36 runs on bh-glx-120-b06u02 (2026-12-09) read the same minima with bit-identical KV dumps. So no run-to-run
+    # or host spread was seen at 4 digits; 0.97 leaves ~0.01 below rank 1's minimum for one. (Cut 34 reads 0.9798 on
+    # rank 1: it is not bit-exact with cuts 35 and 36, tt_metal_tracker-5nmd.3.7.)
     PCC_THRESHOLD=0.97
     # Three whole 2560-token chunks of the golden's 8192 rows: the request and the PCC compare window.
     REQUEST_LEN=7680
