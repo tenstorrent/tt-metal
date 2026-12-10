@@ -1,0 +1,539 @@
+# TODO(saturn-mock): temporary TT-sim-only kludge (tt_fabric_test_saturn_mock.hpp): ports of the stock 2D Mesh
+# correctness tests (test_fabric_sanity_common.yaml, test_fabric_mesh_sanity_common.yaml,
+# test_fabric_sanity_at_least_2x2_mesh.yaml, test_fabric_sanity_neighbor_exchange.yaml, test_pairwise_validation.yaml,
+# test_features.yaml) on the Saturn router over mocked modules of one Quasar TT-sim chip, arranged as a 2 x 4 (Column)
+# or 2 x 2 (Row) mesh, node = row * columns + col. Workers send through the mesh (2D) fabric API on Saturn: chip ids
+# for unicast, one MeshMcastRange per multicast branch (E, W, N + teeth, S + teeth), which the API translates into
+# Saturn peer masks. Packet counts are cut for the simulator; sync is ignored; scatter with atomic_inc is skipped. Not a
+# real fabric; delete with the saturn_mock mode. Run serially:
+#   TT_METAL_SIMULATOR=<ttsim>/quasar-v1.17.1/libttsim.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DISABLE_SFPLOADMACRO=1 \
+#   TT_METAL_QUASAR_IP_VARIANT=saturn TT_METAL_HOME=$PWD ./build_Release/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
+#   --test_config <this file>
+
+Tests:
+  # test_fabric_sanity_common.yaml: SimpleUnicastMesh
+  - name: SimpleUnicastMesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    senders:
+    - device: [0, 0]
+      patterns:
+      - ftype: unicast
+        ntype: unicast_write
+        size: 1024
+        num_packets: 16
+        destination:
+          device: [0, 1]
+
+  # test_fabric_sanity_common.yaml: TestNocSendTypesMesh
+  - name: TestNocSendTypesMesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc]
+    senders:
+    - device: [0, 0]
+      patterns:
+      - ftype: unicast
+        size: 1024
+        num_packets: 16
+        destination:
+          device: [0, 1]
+
+  # test_fabric_sanity_common.yaml: AllToAllUnicastMesh
+  - name: AllToAllUnicastMesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_sanity_common.yaml: AllToAllUnicastTestNocSendTypesMesh
+  - name: AllToAllUnicastTestNocSendTypesMesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc]
+    defaults:
+      ftype: unicast
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_sanity_common.yaml: FullDevicePairingMesh
+  - name: FullDevicePairingMesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: full_device_random_pairing
+      iterations: 2
+
+  # test_fabric_sanity_common.yaml: FlowControlAllToAllMeshLowLatency
+  - name: FlowControlAllToAllMeshLowLatency
+    enable_flow_control: true
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ftype: [unicast, mcast]
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]
+      size: [2048]
+    defaults:
+      num_packets: 24
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_sanity_common.yaml: TestPacketSizesMesh
+  - name: TestPacketSizesMesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      size: [1024, 2048, 4096]
+    senders:
+    - device: [0, 0]
+      patterns:
+      - ftype: unicast
+        ntype: unicast_write
+        num_packets: 16
+        destination:
+          device: [0, 1]
+
+  # test_fabric_sanity_common.yaml: AllToAllUnicastTestPacketSizesMesh
+  - name: AllToAllUnicastTestPacketSizesMesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      size: [1024, 2048, 4096]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_sanity_common.yaml: FlowControlAllToAllMesh
+  - name: FlowControlAllToAllMesh
+    enable_flow_control: true
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ftype: [unicast, mcast]
+      ntype:
+      - unicast_write
+      - atomic_inc
+      - type: fused_atomic_inc
+        flush: [false, true]
+      - type: unicast_scatter_write
+        chunks: [2, 3, 4]
+      - type: unicast_scatter_write
+        chunk_weights: [[3, 1], [1, 2, 4, 1]]
+      - type: unicast_scatter_write
+        atomic_inc: true
+        flush: [false, true]
+      - type: unicast_scatter_write
+        atomic_inc: true
+        chunk_weights: [1, 3]
+      size: [2048]
+    defaults:
+      num_packets: 24
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_sanity_common.yaml: AllToOneUnicastMesh
+  - name: AllToOneUnicastMesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      size: [1024, 2048, 4096]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: all_to_one
+
+  # test_fabric_sanity_common.yaml: AllToOneRandomUnicastMesh
+  - name: AllToOneRandomUnicastMesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      size: [1024, 2048, 4096]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: all_to_one_random
+      iterations: 2
+
+  # test_fabric_mesh_sanity_common.yaml: FlowControlMeshLowLatency
+  - name: FlowControlMeshLowLatencyMeshSanity
+    enable_flow_control: true
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ftype: [unicast, mcast]
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]
+      size: [2048]
+    defaults:
+      num_packets: 24
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_sanity_at_least_2x2_mesh.yaml: MeshMulticast
+  - name: MeshMulticast
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, fused_atomic_inc, unicast_scatter_write]
+    defaults:
+      ftype: mcast
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_sanity_at_least_2x2_mesh.yaml: PacketSizesMeshMulticast
+  - name: PacketSizesMeshMulticast
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      size: [1024, 2048, 4096]
+    defaults:
+      ftype: mcast
+      ntype: unicast_write
+      num_packets: 16
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_sanity_at_least_2x2_mesh.yaml: SingleSenderMeshUnicastAllDevices
+  - name: SingleSenderMeshUnicastAllDevices
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, fused_atomic_inc, unicast_scatter_write]
+    defaults:
+      ftype: unicast
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: one_to_all
+
+  # test_fabric_sanity_at_least_2x2_mesh.yaml: PacketSizesMeshAllToOneRandomUnicast
+  - name: PacketSizesMeshAllToOneRandomUnicast
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      size: [1024, 2048, 4096]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      num_packets: 16
+    patterns:
+    - type: all_to_one_random
+      iterations: 2
+
+  # test_fabric_sanity_neighbor_exchange.yaml: MeshSequentialNeighborExchange
+  - name: MeshSequentialNeighborExchange
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 32
+      num_packets: 16
+    patterns:
+    - type: sequential_neighbor_exchange
+
+  # test_fabric_sanity_neighbor_exchange.yaml: MeshNeighborExchange
+  - name: MeshNeighborExchange
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]
+    defaults:
+      ftype: unicast
+      size: 32
+      num_packets: 16
+    patterns:
+    - type: neighbor_exchange
+
+  # test_fabric_sanity_neighbor_exchange.yaml: FlowControlMeshNeighborExchange
+  - name: FlowControlMeshNeighborExchange
+    enable_flow_control: true
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]
+      size: [2048]
+    defaults:
+      ftype: unicast
+      num_packets: 24
+    patterns:
+    - type: neighbor_exchange
+
+  # test_fabric_sanity_neighbor_exchange.yaml: FlowControlMeshNeighborExchangeWriteOnly
+  - name: FlowControlMeshNeighborExchangeWriteOnly
+    enable_flow_control: true
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      size: [2048]
+    defaults:
+      ntype: unicast_write
+      ftype: unicast
+      num_packets: 24
+    patterns:
+    - type: neighbor_exchange
+
+  # test_pairwise_validation.yaml: PairwiseValidation_Mesh
+  - name: PairwiseValidation_Mesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 4096
+      num_packets: 16
+    patterns:
+    - type: neighbor_exchange
+
+  # test_pairwise_validation.yaml: PairwiseValidation_Mesh_FlowControl
+  - name: PairwiseValidation_Mesh_FlowControl
+    enable_flow_control: true
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 4096
+      num_packets: 24
+    patterns:
+    - type: neighbor_exchange
+
+  # test_pairwise_validation.yaml: PairwiseValidation_HeavyTraffic
+  - name: PairwiseValidation_HeavyTraffic
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 4096
+      num_packets: 16
+    patterns:
+    - type: all_to_all
+
+  # test_features.yaml: ParametrizedAllToAll (stale pattern name all_to_all_unicast -> all_to_all)
+  - name: ParametrizedAllToAllMesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      size: [256, 512, 1024]
+      num_packets: [16]
+      ntype: [unicast_write, atomic_inc]
+    defaults:
+      ftype: unicast
+    patterns:
+    - type: all_to_all
+      iterations: 2
+
+  # test_features.yaml: LogicalDevices_MixedTraffic
+  - name: LogicalDevices_MixedTrafficMesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    senders:
+    - device: [0, 0]
+      core: [1, 1]
+      patterns:
+      - ntype: unicast_write
+        size: 4096
+        num_packets: 16
+        destination:
+          device: [0, 1]
+          core: [1, 5]
+      - ntype: fused_atomic_inc
+        size: 64
+        num_packets: 16
+        destination:
+          device: [0, 2]
+    defaults:
+      ftype: unicast
+
+  # test_features.yaml: FullDevicePairing
+  - name: FullDevicePairingMesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 2048
+      num_packets: 16
+    patterns:
+    - type: full_device_random_pairing
+      iterations: 2
+
+  # test_features.yaml: MulticastHops
+  - name: MulticastHopsMesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    defaults:
+      ntype: unicast_write
+      size: 128
+      num_packets: 16
+    senders:
+    - device: [0, 0]
+      patterns:
+      - ftype: mcast
+        destination:
+          hops:
+            S: 1
+            E: 1
+        mcast_start_hops: 1
+
+  # test_features.yaml: CustomAtomics
+  - name: CustomAtomicsMesh
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    senders:
+    - device: 0
+      patterns:
+      - ftype: unicast
+        ntype: atomic_inc
+        destination:
+          device: 1
+        atomic_inc_val: 5
+
+  # multicast rectangles / trunks with teeth / lines from corners and edges, every op (2 x 4 mesh)
+  - name: MeshMulticastRectangles
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column]
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, inline_write, unicast_scatter_write]
+    defaults:
+      ftype: mcast
+      size: 1024
+      num_packets: 6
+    senders:
+    - device: [0, 0]
+      patterns:
+      - destination:
+          hops:
+            S: 1
+            E: 3
+    - device: [0, 7]
+      patterns:
+      - destination:
+          hops:
+            N: 1
+            W: 3
+    - device: [0, 2]
+      patterns:
+      - destination:
+          hops:
+            S: 1
+            E: 1
+            W: 2
+    - device: [0, 5]
+      patterns:
+      - destination:
+          hops:
+            E: 2
+      - destination:
+          hops:
+            N: 1
+
+  # 2D unicast with hops in two directions (diagonal chips), every op
+  - name: MeshUnicastTwoDirectionHops
+    fabric_setup:
+      topology: Mesh
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, inline_write, unicast_scatter_write]
+    defaults:
+      ftype: unicast
+      size: 1024
+      num_packets: 6
+    senders:
+    - device: [0, 0]
+      patterns:
+      - destination:
+          hops:
+            S: 1
+            E: 1
+    - device: [0, 1]
+      patterns:
+      - destination:
+          hops:
+            S: 1
+            W: 1
