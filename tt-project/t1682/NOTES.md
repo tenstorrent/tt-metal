@@ -184,3 +184,34 @@ ask Quad by note before calling it a fault.
   the note that says whether the tip is clear to roll (needs: A no OOM through the audio warm with the prompt warm cut
   by time, b2 pass, C). C failed -> the chain runs C68 as job 6; C passed -> B1 (b1 on 18 tables, then b3).
 - Wake probe now: `bash tt-project/t1682/probe1682.sh 2`.
+
+## State 23:31 EST 12-09 (run 6495): case C reported, job 6 (B1: b1 then the 4 s clip) runs since 23:25:15 EST
+
+- C-5 (23:18:30-23:25:15 EST, rc 0, served keys, FSDP=1): 69 of 69 tables bound in one process (135.8 s since start), no
+  out of memory. After the last table free 2609.1 MiB a bank (21.89 GB a device), largest free block 2603.4. The 212,992
+  rung's tables took 1.9 MiB a bank (2715.2 -> 2713.3). Top rung's tables 22.9 s (first bind), the others 1-10 s.
+  - b2 with 69 tables resident: rung 212,992, 8 of 8 forwards, 328 of 328 frames, audio finite; frames and audio sha256
+    equal to job B2-4's clip (4ca37928..., 19aaf43e...): byte-equal on 18 and 69 tables. Tightest read after a step free
+    2047.6 MiB a bank (17.18 GB a device), largest free block 1962.3; after the clip 2537.4 / 2456.8.
+    Steps 16.31, 14.22, 14.20, 14.17, 14.14, 14.13, 14.11, 14.09 s (sum 115.37). Clip 139.41 s, host load 15.6 at start,
+    5.5 at end. reconcile: before the encoder 1.62 + encoder 1.51 + gap 0.97 + reference encode 10.69 + gap 0.36 +
+    denoise set-up 0.78 + 8 steps 115.37 + 0.02 + audio decode 5.24 + video decode 2.65 + tail 0.20 = 139.41 s.
+  - b1 (top rung 326,656): NOT run. All 3 requests of the list were refused before the first step, each after about 29 s
+    (encoder + reference encode): `ValueError: request exceeds the arena caps: condition video rows 195552 > 149632`
+    (two full-length references at 328 frames; 185,472 at 311 frames). Not memory. MiniMaxH3ArenaCaps.for_task("ref2va")
+    has condition_video_rows=149632 on f45ee407c95d and on the tip alike (the diff between them in the pipeline file is
+    the ladder line only). The top rung is the sum of the caps: prompt 61,440 + video 111,712 + audio 1,216 + condition
+    video 149,632 + condition audio 2,432 = 326,432 -> 326,656. A request that pads to it needs the 15 s target
+    (362 frames) and references of 130k-149.6k condition rows in total (one full 13 s reference is 97,776), so that the
+    packed length passes 283,136. My three requests were wrong for that reason. Job 6 (B1) has the same list for b1 and
+    was already submitted when this was read: its b1 will be refused the same way (about 87 s), then it runs b3.
+- Reported 23:29 EST: progress line; note e941240acb18e6c8 to sulphur (reply to 5a62a5ea3786809c) with the verdict
+  "clear to roll from our side on memory" and the top-rung gap; obligation progress.
+- Top-rung generation measured so far: only task 1679 (tree defaults, unsharded): 2 forwards forced on 326,656 with 18
+  tables resident, 3.29 GB a device free. Under served keys: not measured. Estimate only: the 212,992 forward takes
+  561.5 MiB a bank over the tables; by rows (x1.534) about 861 MiB a bank on the top rung, leaving about 1750 of 2609.
+- After job 6: 6 of 6 device jobs used. Left for a follow-up task (2 jobs): (1) 69 tables + one 8-forward clip that pads
+  to 326,656 (362 frames, two references inside the cap; fallback `_run_forced` to the top rung); (2) 18 tables + the
+  tree's prompt encoder warm and trace capture (skip vae and audio; the kernel cache now holds what A2/A3 compiled).
+- Next: read out/B1/arm.json (b3), send its line (progress + reply to 5a62a5ea3786809c), final result.json with `message`,
+  clean-up of the box under entry 8815 and its close, obligation receipt.
