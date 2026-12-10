@@ -17,7 +17,7 @@ vLLM and SGLang; transformers has no 2D RoPE at all).
 * **ViT** (``vit_forward``): patch conv 16 x 16 stride 16 with bias (= a ``[768] -> [1536]`` matmul) + a learned
   position table ``[1 + 128 * 128, 1536]`` (row 0 unused) bilinearly resampled from 128 x 128 to ``gh x gw`` with
   ``scale_factor = (g + 0.1) / 128`` (``interpolate_pos``: the source coordinate is ``(i + 0.5) * 128 / (g + 0.1) -
-  0.5``, NOT ``(i + 0.5) * 128 / g - 0.5``); then 40 pre-LayerNorm blocks (eps 1e-5, with bias): full
+  0.5``, NOT ``(i + 0.5) * 128 / g - 0.5``; a side of exactly 128 patches is taken unchanged); then 40 pre-LayerNorm blocks (eps 1e-5, with bias): full
   bidirectional attention within the image (16 heads x 96, q/k/v/o with bias, scale 96 ** -0.5, no RoPE), GELU
   (erf) MLP 1536 -> 6144 -> 1536 with bias.
 * **Adapter** (``perceive``): RMSNorm(1536, eps 1e-5) -> 2 x 2 conv stride 2 (1536 -> 6144, bias) -> GELU -> 1 x 1
@@ -126,7 +126,12 @@ def vit_weights(ckpt, num_layers: int = 40) -> dict:
 
 def _bilinear_src(out_size: int, scale: float, in_size: int):
     """PyTorch ``interpolate(mode='bilinear', align_corners=False, scale_factor=scale)``'s source taps: the source
-    coordinate uses ``1 / scale`` (the given factor), clamped below at 0."""
+    coordinate uses ``1 / scale`` (the given factor), clamped below at 0. A dimension whose output size equals the
+    input size (a 128-patch side, i.e. 2,048 pixels) is copied unchanged: PyTorch takes that path whatever the factor
+    (measured on torch 2.15 CPU; tests/hy4/test_hy4_dfly_vision.py)."""
+    if out_size == in_size:
+        idx = torch.arange(out_size)
+        return idx, idx, torch.zeros(out_size, dtype=F32)
     src = ((torch.arange(out_size, dtype=torch.float64) + 0.5) / scale - 0.5).clamp(min=0.0)
     i0 = src.floor().long().clamp(max=in_size - 1)
     i1 = (i0 + 1).clamp(max=in_size - 1)
