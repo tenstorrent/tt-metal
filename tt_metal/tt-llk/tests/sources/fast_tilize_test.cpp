@@ -170,7 +170,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 
-    _llk_unpack_fast_tilize_uninit_<is_fp32_dest_acc_en>();
+    {
+        ZONE_SCOPED("UNINIT")
+        _llk_unpack_fast_tilize_uninit_<is_fp32_dest_acc_en>();
+        PROFILER_SYNC();
+    }
 }
 
 #endif
@@ -283,7 +287,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 
-    _llk_math_fast_tilize_uninit_<is_fp32_dest_acc_en>(formats.math);
+    {
+        ZONE_SCOPED("UNINIT")
+        _llk_math_fast_tilize_uninit_<is_fp32_dest_acc_en>(formats.math);
+        PROFILER_SYNC();
+    }
 }
 
 #endif
@@ -391,11 +399,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 
-    if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
     {
-        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
+        ZONE_SCOPED("UNINIT")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
+        {
+            TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
+        }
+        _llk_pack_fast_tilize_uninit_<DstSync::SyncHalf, is_fp32_dest_acc_en>(formats.pack_dst, FACE_R_DIM, num_faces);
+        PROFILER_SYNC();
     }
-    _llk_pack_fast_tilize_uninit_<DstSync::SyncHalf, is_fp32_dest_acc_en>(formats.pack_dst, FACE_R_DIM, num_faces);
 }
 
 #endif
