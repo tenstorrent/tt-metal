@@ -154,16 +154,6 @@ bool slice_tile_program_is_row_free(const SliceParams& args, const SliceInputs& 
     return true;
 }
 
-bool slice_tile_program_fills_grid(const SliceParams& args, const SliceInputs& tensor_args) {
-    uint64_t output_tiles = 1;
-    for (uint32_t i = 0; i < args.slice_start.rank(); ++i) {
-        output_tiles *= args.slice_end[i] - args.slice_start[i];
-    }
-    output_tiles /= TILE_HW;
-    const CoreCoord grid = tensor_args.input.device()->compute_with_storage_grid_size();
-    return output_tiles >= static_cast<uint64_t>(grid.x) * grid.y;
-}
-
 ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program_artifacts(
     const SliceParams& args, const SliceInputs& tensor_args, Tensor& output) {
     using namespace ttnn::prim::slice_metal2;
@@ -269,9 +259,8 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
     };
 
     // A row-free program serves every input row count, and every output row
-    // count where slice_tile_program_fills_grid holds, so its tensors may
-    // differ from these in shape. Interleaved tiles keep their accessors at any
-    // shape.
+    // count that gives it the same cores, so its tensors may differ from these
+    // in shape. Interleaved tiles keep their accessors at any shape.
     TensorSpecRelaxations relaxations;
     relaxations.dynamic_tensor_shape = slice_tile_program_is_row_free(args, tensor_args);
 
