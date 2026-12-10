@@ -585,14 +585,11 @@ enum class ReshapeImpl { ROUTED, NATIVE, CODEGEN };
 
 // A tiled reshape that keeps the last dim runs natively on
 // ReshapeViewTiledRowsProgramFactory. Its kernels take the shapes as runtime
-// args, so they compile once for every shape, and it keeps no page map. On a
-// Wormhole chip it beat codegen's tile-rows program on most such shapes (median
-// 0.78x of codegen's device time, 0.27x to 1.45x over 68 shapes), while
-// codegen's tile-rows program compiles per shape. So routing leaves these calls
-// to native. The worst case was a large unflatten with whole-tile C,
-// [1,1,4800,256] to [1,64,75,256], at 1.45x. This function must accept only
-// calls that reshape_view_tiled_keeps_last_dim accepts after the squeeze to
-// rank 3, or they land on the page-map factory.
+// args, so they compile once for every shape, and it keeps no page map.
+// Codegen's tile-rows program compiles per shape, so routing leaves these calls
+// to native. This function must accept only calls that
+// reshape_view_tiled_keeps_last_dim accepts after the squeeze to rank 3, or
+// they land on the page-map factory.
 bool native_takes_row_factory(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
     using tt::constants::TILE_HEIGHT;
     using tt::constants::TILE_WIDTH;
