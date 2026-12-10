@@ -6,8 +6,8 @@
 
 Per chunk, three layers run on the same hidden state, each into its own slot of one shared KV cache:
 
-- the *source* (another layer attends to its KV) packs its chunk's KV record, writes its slot from it and leaves the
-  record in ``last_kv_record``;
+- the *source* (another layer attends to its KV) writes its slot from its KV fields, packs them into its chunk's KV
+  record and leaves the record in ``last_kv_record``;
 - the *consumer* has no KV stem: it writes the source's record into its own slot and attends over that slot;
 - the *twin* is the consumer's layer built as an ordinary KV owner whose KV branch weights are the source's.
 
@@ -18,10 +18,21 @@ What must hold, bit for bit, after every chunk (two chunks, the second partial):
   computation as computing that KV in place. The consumer's own (unused) KV branch weights differ from the source's,
   so a consumer that ran its own stem would fail the output comparison.
 
+The cache carries Mistral Large 4's export copy (``MlaKvCache.export``, the bf16 rows decode imports, tracker
+tt_metal_tracker-5nmd.2.14), and after every chunk, also bit for bit:
+
+- each KV owner's export slab (source, twin) == its scaled-FP8 slot dequantized on the host, except that the device
+  dequantization (``per_token_cast_back``) flushes FP8 subnormal latents to zero: an exported latent differs from the
+  exact dequantization only there, by less than 2^-6 times its block's scale (under 1/448 * 2^-6 of the block's
+  largest magnitude);
+- the consumer's export slab stays empty: it writes no export rows (the migration table publishes the source's).
+
 The layer is a sparse GLM-5.3 layer with a kv_source schedule laid on top, on the scaled-FP8 cache Mistral Large 4
 serves from (the record is the packed 656-byte row). Mistral Large 4's own consumers (direct Q, NoPE, layers 39..71
 from layer 35's KV) are test_mistral_large_4_trace.py's, against the golden trace on the real weights.
 """
+
+import dataclasses
 
 import pytest
 import torch
@@ -42,6 +53,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     init_kvpe_cache,
     init_mla_kv_cache,
     striped_cache_to_host,
+    unpack_scaled_fp8_kv_cache,
 )
 
 SP_AXIS, TP_AXIS = 0, 1
@@ -87,6 +99,15 @@ def _cache_rows(cache, mesh_device) -> torch.Tensor:
     bytes; bfloat8 decoded, which is exact and one-to-one per block."""
     rows = striped_cache_to_host(cache.storage, mesh_device, SP_AXIS)
     return rows.view(torch.uint8) if rows.dtype == torch.float8_e4m3fn else rows
+
+
+def _dequantize_flushing_subnormals(packed: torch.Tensor, geometry) -> torch.Tensor:
+    """Host dequantization of packed scaled-FP8 rows as the device's per_token_cast_back computes it: FP8 E4M3
+    subnormals (magnitude below 2^-6) read as zero, every other value exact."""
+    latent, scales, rope = unpack_scaled_fp8_kv_cache(packed, geometry)
+    latent = torch.where(latent.abs() < 2.0**-6, torch.zeros_like(latent), latent)
+    scaled = latent * scales.repeat_interleave(geometry.SCALE_BLOCK_SIZE, dim=-1)
+    return torch.cat((scaled.to(torch.bfloat16), rope), dim=-1)
 
 
 def _host(t, mesh_device):
@@ -150,8 +171,7 @@ def test_mla_kv_consumer_slot_is_the_source_slot(mesh_device, device_params, cas
     assert not consumer._owns_kv and not consumer.is_kv_source
     assert twin._owns_kv and not twin.is_kv_source
 
-    cache = init_mla_kv_cache(
-        cache_format=spec["cache_format"],
+    cache_args = dict(
         hf_config=config,
         mesh_device=mesh_device,
         seq_len=CACHE_SEQ,
@@ -159,6 +179,10 @@ def test_mla_kv_consumer_slot_is_the_source_slot(mesh_device, device_params, cas
         sp_axis=SP_AXIS,
         num_kvpe_cache_layers=NUM_SLOTS,
         tp_axis=TP_AXIS,
+    )
+    cache = dataclasses.replace(
+        init_mla_kv_cache(cache_format=spec["cache_format"], **cache_args),
+        export=init_mla_kv_cache(cache_format=MlaKvCacheFormat.BF16_RM, **cache_args),
     )
     index_cache = None
     if spec["has_indexer"]:
@@ -214,6 +238,16 @@ def test_mla_kv_consumer_slot_is_the_source_slot(mesh_device, device_params, cas
         assert torch.equal(src, con), f"chunk {k}: consumer slot != source slot"
         assert torch.equal(src, twn), f"chunk {k}: twin slot != source slot"
         assert src.count_nonzero() > 0, f"chunk {k}: the source slot is empty"
+        exported = striped_cache_to_host(cache.export.storage, mesh_device, SP_AXIS)
+        for slot, name in ((SOURCE_SLOT, "source"), (TWIN_SLOT, "twin")):
+            dequantized = _dequantize_flushing_subnormals(rows[slot].view(torch.float8_e4m3fn), cache.geometry)
+            differ = (exported[slot] != dequantized).nonzero()
+            assert differ.numel() == 0, (
+                f"chunk {k}: {name} export rows != its dequantized scaled-FP8 slot at {differ.shape[0]} values, columns "
+                f"{differ[:, 1].unique().tolist()[:16]}, e.g. (row, col, export, dequantized) "
+                f"{[(r, c, exported[slot][r, c].item(), dequantized[r, c].item()) for r, c in differ[:4].tolist()]}"
+            )
+        assert exported[CONSUMER_SLOT].count_nonzero() == 0, f"chunk {k}: the consumer wrote export rows"
         if not kv_only:
             got, want = _host(out_consumer, mesh_device), _host(out_twin, mesh_device)
             assert torch.isfinite(got).all(), f"chunk {k}: non-finite consumer output"
@@ -221,7 +255,7 @@ def test_mla_kv_consumer_slot_is_the_source_slot(mesh_device, device_params, cas
                 got, want
             ), f"chunk {k}: consumer output != twin output (max abs diff {(got.float() - want.float()).abs().max()})"
         logger.info(
-            f"[{case} {'kv-only' if kv_only else 'full'}] chunk {k} (valid {valid}): consumer == twin == source slot "
+            f"[{case} {'kv-only' if kv_only else 'full'}] chunk {k} (valid {valid}): consumer == twin == source slot, export == dequantized "
             f"({src.count_nonzero()} nonzero); source output finite "
             f"{bool(torch.isfinite(_host(out_source, mesh_device)).all())}"
         )
