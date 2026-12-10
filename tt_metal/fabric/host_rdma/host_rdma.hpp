@@ -48,7 +48,8 @@ enum class ServiceCore { Tensix, Dram, TensixInCallerProgram };
 inline constexpr const char* kServiceKernelSource = "tt_metal/fabric/impl/kernels/host_rdma_service.cpp";
 // Measurement only (fabric_domains_perf exp 13; must never ship): TT_FDP_TEST_SERVICE=data|l1|replay runs the test
 // service (tests/tt_metal/tt_fabric/test_infra/kernels/host_rdma_test_service.cpp) in place of kServiceKernelSource;
-// TT_FDP_TEST_SERVICE_DELAY=<cycles> adds a busy wait per packet. The service's counters are logged as TESTSVC.
+// TT_FDP_TEST_SERVICE_DELAY=<cycles> adds a busy wait per packet; TT_FDP_TEST_SERVICE_FLUSH=0|1|2 sends the write flush
+// before a completion never, when it goes to another core (the library's), always. Counters are logged as TESTSVC.
 const char* service_kernel_source();
 std::map<std::string, std::string> service_kernel_extra_defines();
 
