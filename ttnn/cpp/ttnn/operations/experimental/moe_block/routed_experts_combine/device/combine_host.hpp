@@ -67,8 +67,7 @@ inline constexpr uint32_t kPlanNinj = moe_block_plan_words::kPlanNinj, kPlanNret
 constexpr uint32_t align64(uint64_t v) { return static_cast<uint32_t>((v + 63) / 64 * 64); }
 
 // A W-wide bf16 row's landing slot: the row (one fabric packet), its 32 B trailer at row_bytes, 64 B aligned.
-// A row narrower than a tile (W = 1024 / r, r a power of two up to 32) shares a sums tile with r - 1 other rows:
-// token t takes slice t % r, and each landed row sits in its slice of an otherwise zero row tile.
+// A row narrower than a tile (W = 1024 / r) shares a sums tile with r - 1 others: token t takes slice t % r.
 struct RowSlot {
     uint32_t row_bytes = 0;
     uint32_t row_tiles = 0;      // bf16 tiles a row (rows are handled as flat tiles)
