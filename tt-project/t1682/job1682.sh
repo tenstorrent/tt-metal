@@ -56,7 +56,7 @@ case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; exit 2 ;; esac
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; exit 2; }
 case $ARM in A|A2|A3|B1|B2|C|C68) ;; *) echo "arm: A, A2, A3, B1, B2, C or C68"; exit 2 ;; esac
 for v in "$SKIP" "$CLIPS" "$EST" "$CNEED"; do case $v in *[!A-Za-z0-9,=._-]*) echo "bad option: $v"; exit 2 ;; esac; done
-[ "$SKIP" != - ] || SKIP=; [ "$CLIPS" != - ] || CLIPS=; [ "$EST" != - ] || EST=
+[ "$SKIP" != - ] || SKIP=; [ "$CLIPS" != - ] || CLIPS=; [ "$EST" != - ] || EST=; [ "$CNEED" != - ] || CNEED=0
 
 # an arm that is done ends here: nothing is locked, nothing is opened
 if [ -e $ROOT/$ARM/done ]; then
