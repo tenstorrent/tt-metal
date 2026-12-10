@@ -15,9 +15,12 @@ mlp/ folder) placed at the <image_patch> positions. Outputs:
 Layout: the hidden states are replicated on every device as [1, 1, S_pad, 2048] bf16 (S_pad = S rounded up to a
 tile; the padding rows sit after the sequence, so causal attention keeps them out of the real rows). Attention and
 the dense layer-0 MLP run replicated (the MLLM runs once per image at ~330 tokens, where collectives would cost more
-than they save); the 256 routed experts of each MoE layer are sharded 8 per device and run only on their routed
-tokens (`ops.MingSparseExperts`), with one all-reduce per MoE layer. The routing is read back to the host once per
-MoE layer to build the gather tables (19 device-to-host reads per prefill).
+than they save); the 256 routed experts of each MoE layer are sharded 8 per device (`ops.MingSparseExperts`), with
+one all-reduce per MoE layer. The routing stays on the device: each device runs its 8 experts on every row and
+combines them with the routing weights (`forward_dense`), so a prefill has no host round trip and no shape that
+depends on the routing or the prompt length within a tile bucket (a new prompt hits the program cache). The 1c path
+(routing read back per layer, experts on their gathered tokens) gives bit-identical results and is kept behind
+`host_routing` (MING_MLLM_HOST_ROUTING=1).
 
 Precision follows the reference: bf16 weights and activations, fp32 router (`ops.MingMoeGate`), HiFi4 matmuls
 with fp32 accumulation. Partial rotary (first 64 of 128 head dims) is applied as full-width rotate_half under a
@@ -28,8 +31,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -44,6 +48,8 @@ from ...utils import tensor as tensor_utils
 from . import ops
 
 TILE = 32
+# proj_directvlm runs on the first L rows rounded up to this, so its shapes do not change with the prompt length
+TEXT_BUCKET = 128
 
 
 def _round_up(value: int, multiple: int) -> int:
@@ -267,13 +273,43 @@ class _LayerNorms(Module):
         raise NotImplementedError
 
 
-@dataclass
 class MingRouting:
-    """Routing of one MoE layer as used: expert ids [S, top_k] and weights [S, top_k] (real tokens only)."""
+    """Routing of one MoE layer as used: expert ids [S, top_k] and weights [S, top_k] (real tokens only).
 
-    indices: torch.Tensor
-    weights: torch.Tensor
-    stats: dict = field(default_factory=dict)
+    With device routing the ids and weights stay on the device ([1, 1, S_pad, top_k]) and are read back only
+    when `indices` / `weights` is asked for (tests, diagnostics).
+    """
+
+    def __init__(
+        self,
+        *,
+        indices: torch.Tensor | None = None,
+        weights: torch.Tensor | None = None,
+        tt_indices: ttnn.Tensor | None = None,
+        tt_weights: ttnn.Tensor | None = None,
+        seq_len: int | None = None,
+        stats: dict | None = None,
+    ) -> None:
+        self._indices = indices
+        self._weights = weights
+        self.tt_indices = tt_indices
+        self.tt_weights = tt_weights
+        self.seq_len = seq_len
+        self.stats = stats or {}
+
+    @property
+    def indices(self) -> torch.Tensor:
+        if self._indices is None:
+            t = tensor_utils.to_torch(self.tt_indices)
+            self._indices = t.reshape(-1, t.shape[-1])[: self.seq_len].long()
+        return self._indices
+
+    @property
+    def weights(self) -> torch.Tensor:
+        if self._weights is None:
+            t = tensor_utils.to_torch(self.tt_weights).float()
+            self._weights = t.reshape(-1, t.shape[-1])[: self.seq_len]
+        return self._weights
 
 
 class MingMllmDecoderLayer:
@@ -338,6 +374,22 @@ class MingMllmDecoderLayer:
         w = w / (w.sum(-1, keepdim=True) + 1e-20) * cfg.routed_scaling_factor
         return MingRouting(indices=idx, weights=w)
 
+    def _route_on_device(
+        self, h: ttnn.Tensor, image_mask: ttnn.Tensor, seq_len: int, forced_indices: torch.Tensor | None
+    ) -> MingRouting:
+        """Router on device, routing kept on device (forced expert sets are uploaded with their weights)."""
+        if forced_indices is None:
+            tt_w, tt_idx = self.gate.forward(h, image_mask)
+            return MingRouting(tt_indices=tt_idx, tt_weights=tt_w, seq_len=seq_len)
+        r = self._route(h, image_mask, seq_len, forced_indices)
+        padded = h.shape[2]
+        pad = (0, 0, 0, padded - seq_len)
+        idx = torch.nn.functional.pad(r.indices.float(), pad).reshape(1, 1, padded, -1)
+        w = torch.nn.functional.pad(r.weights.float(), pad).reshape(1, 1, padded, -1)  # padding rows: weight 0
+        tt_idx = tensor_utils.from_torch(idx, device=self.mesh_device, dtype=ttnn.float32)
+        tt_w = tensor_utils.from_torch(w, device=self.mesh_device, dtype=ttnn.float32)
+        return MingRouting(indices=r.indices, weights=r.weights, tt_indices=tt_idx, tt_weights=tt_w, seq_len=seq_len)
+
     def forward(
         self,
         x: ttnn.Tensor,
@@ -347,14 +399,23 @@ class MingMllmDecoderLayer:
         image_mask: ttnn.Tensor | None,
         seq_len: int,
         forced_indices: torch.Tensor | None = None,
+        host_routing: bool = False,
     ) -> tuple[ttnn.Tensor, MingRouting | None]:
-        """x [1, 1, S_pad, H] → (x, routing); seq_len is the number of real rows."""
+        """x [1, 1, S_pad, H] → (x, routing); seq_len is the number of real rows.
+
+        By default the routing stays on the device (every local expert runs on every row, combined by the
+        routing weights: no host round trip, no routing-dependent shapes). host_routing=True reads the routing
+        back and runs each expert only on its gathered tokens (the 1c path; same results).
+        """
         ckc = self.compute_kernel_config
         h = self.norms.input_layernorm.forward(x, compute_kernel_config=ckc)
         x = ttnn.add(x, self.attention.forward(h, cos, sin))
         h = self.norms.post_attention_layernorm.forward(x, compute_kernel_config=ckc)
         if not self.is_moe:
             return ttnn.add(x, self.mlp.forward(h)), None
+        if not host_routing:
+            routing = self._route_on_device(h, image_mask, seq_len, forced_indices)
+            return ttnn.add(x, self.experts.forward_dense(h, routing.tt_weights, routing.tt_indices)), routing
         t0 = time.perf_counter()
         routing = self._route(h, image_mask, seq_len, forced_indices)  # waits for the device up to the router
         t1 = time.perf_counter()
@@ -403,18 +464,28 @@ class MingMllmOutput:
     """Device outputs (all replicated on every device, bf16, tile layout).
 
     query_states: [1, 1, 256, H] final-norm states of the query tokens (connector input, before proj_in).
-    directvlm: [1, 1, L, 3840] proj_directvlm output at the L text positions (DiT cap_feats_2), or None.
+    directvlm_padded: [1, 1, L_pad, 3840] proj_directvlm output at the first L_pad rows (L_pad = L rounded up
+        to TEXT_BUCKET, so its shape does not depend on the prompt length); rows >= L are not text. The DiT's
+        cap_feats_2 is its first L rows (`directvlm`, a device slice; the pipeline slices on the host).
     hidden_states: {i: [1, 1, S_pad, H]} the kept entries of the reference's hidden_states tuple
         ([0] embeddings, [i] output of layer i-1, [num_layers] final norm); rows >= seq_len are padding.
     routing: {layer: MingRouting} for the MoE layers run.
     """
 
     query_states: ttnn.Tensor | None
-    directvlm: ttnn.Tensor | None
+    directvlm_padded: ttnn.Tensor | None
     hidden_states: dict[int, ttnn.Tensor]
     routing: dict[int, MingRouting]
     seq_len: int
     text_len: int
+    _directvlm: ttnn.Tensor | None = None
+
+    @property
+    def directvlm(self) -> ttnn.Tensor | None:
+        """[1, 1, L, 3840] proj_directvlm at the L text positions (DiT cap_feats_2), or None."""
+        if self._directvlm is None and self.directvlm_padded is not None:
+            self._directvlm = MingMllm._rows(self.directvlm_padded, 0, self.text_len)
+        return self._directvlm
 
 
 class MingMllm:
@@ -447,6 +518,9 @@ class MingMllm:
         self.final_norm = final_norm
         self.directvlm = directvlm
         self.compute_kernel_config = _hifi4(mesh_device)
+        # True: read each MoE layer's routing back and run the experts on their gathered tokens (the 1c path,
+        # 19 host round trips); False: routing stays on the device (same results)
+        self.host_routing = os.environ.get("MING_MLLM_HOST_ROUTING", "0") == "1"
 
     @classmethod
     def from_checkpoint(
@@ -588,6 +662,7 @@ class MingMllm:
                 image_mask=tt_mask,
                 seq_len=seq_len,
                 forced_indices=None if forced_routing is None else forced_routing.get(i),
+                host_routing=self.host_routing,
             )
             if r is not None:
                 routing[i] = r
@@ -608,6 +683,58 @@ class MingMllm:
         """proj_directvlm(cat(hs[5], hs[12], hs[20])[:L]) → [1, 1, L, 3840]."""
         parts = [self._rows(hidden_states[i], 0, text_len) for i in self.cfg.selected_layers]
         return self.directvlm.forward(ttnn.concat(parts, dim=-1))
+
+    def text_rows_padded(self, text_len: int, padded_len: int) -> int:
+        """Rows of the directvlm input: L rounded up to TEXT_BUCKET (row-wise ops, so rows < L are unchanged)."""
+        return min(_round_up(text_len, TEXT_BUCKET), padded_len)
+
+    def query_rows(self, text_len: int) -> ttnn.Tensor:
+        """Row indices [1, 256] uint32 of the query tokens (L + 1 ...), uploaded per prompt (fixed shape)."""
+        start = text_len + 1
+        rows = torch.arange(start, start + self.cfg.num_query_tokens, dtype=torch.int32).reshape(1, -1)
+        return tensor_utils.from_torch(rows, device=self.mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+    @staticmethod
+    def gather_rows(x: ttnn.Tensor, rows: ttnn.Tensor) -> ttnn.Tensor:
+        """x [1, 1, S, D] tile, rows [1, N] uint32 → [1, 1, N, D] (exact copies; shape independent of the rows)."""
+        _, _, seq_len, dim = x.shape
+        table = ttnn.to_layout(ttnn.reshape(x, (seq_len, dim)), ttnn.ROW_MAJOR_LAYOUT)
+        out = ttnn.embedding(rows, table, layout=ttnn.TILE_LAYOUT)  # [1, N, D]
+        return ttnn.reshape(out, (1, 1, rows.shape[-1], dim))
+
+    def device_inputs(self, inputs: MingMllmInputs) -> tuple[ttnn.Tensor, ...]:
+        """The per-prompt device inputs of `prefill_device` (shapes fixed for a sequence bucket): embeddings
+        [1, 1, S_pad, H], rope cos / sin, image mask, query row indices."""
+        cos, sin, mask, _ = self.device_tables(inputs)
+        return self.hidden_to_device(inputs.inputs_embeds), cos, sin, mask, self.query_rows(inputs.text_len)
+
+    def prefill_device(
+        self,
+        x: ttnn.Tensor,
+        cos: ttnn.Tensor,
+        sin: ttnn.Tensor,
+        image_mask: ttnn.Tensor,
+        query_rows: ttnn.Tensor,
+        *,
+        directvlm_rows: int,
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """The prefill as device ops only (traceable; device routing): `device_inputs` → (query states
+        [1, 1, 256, H], proj_directvlm of the first directvlm_rows rows [1, 1, directvlm_rows, 3840]).
+        Same ops as `encode`."""
+        if self.host_routing:
+            msg = "prefill_device needs device routing"
+            raise RuntimeError(msg)
+        cfg = self.cfg
+        kept = {}
+        for i in sorted(self.layers):
+            if i in cfg.selected_layers:
+                kept[i] = x
+            x, _ = self.layers[i].forward(x, cos=cos, sin=sin, image_mask=image_mask, seq_len=x.shape[2])
+        x = self.final_norm.forward(x, compute_kernel_config=self.compute_kernel_config)
+        kept[cfg.num_layers] = x
+        query_states = self.gather_rows(x, query_rows)
+        parts = [self._rows(kept[i], 0, directvlm_rows) for i in cfg.selected_layers]
+        return query_states, self.directvlm.forward(ttnn.concat(parts, dim=-1))
 
     def encode(
         self,
@@ -638,12 +765,14 @@ class MingMllm:
         x = self.final_norm.forward(x, compute_kernel_config=self.compute_kernel_config)
         kept[last] = x
 
-        start = text_len + 1
-        query_states = self._rows(x, start, start + cfg.num_query_tokens)
-        directvlm = self.project_directvlm(kept, text_len) if self.directvlm is not None else None
+        query_states = self.gather_rows(x, self.query_rows(text_len))
+        directvlm = None
+        if self.directvlm is not None:
+            rows = self.text_rows_padded(text_len, x.shape[2])
+            directvlm = self.directvlm.forward(ttnn.concat([self._rows(kept[i], 0, rows) for i in cfg.selected_layers], dim=-1))
         return MingMllmOutput(
             query_states=query_states,
-            directvlm=directvlm,
+            directvlm_padded=directvlm,
             hidden_states=kept,
             routing=routing,
             seq_len=seq_len,

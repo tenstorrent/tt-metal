@@ -20,6 +20,7 @@ not implemented here.
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +43,7 @@ from ...models.vae.vae_ming_image import MingVaeDecoderAdapter
 from ...parallel.config import DiTParallelConfig, ParallelFactor, VaeHWParallelConfig
 from ...parallel.manager import CCLManager
 from ...utils import tensor as tensor_utils
+from ...utils.tracing import Tracer
 
 # The reference processor's text-to-image chat text (BailingMM2Processor.apply_chat_template with one HUMAN text
 # message and add_generation_prompt=True): a fixed system turn, the prompt, then the assistant role.
@@ -156,6 +158,11 @@ class MingImagePipeline:
         self.last_timings: MingImageTimings | None = None
         self.last_latents: torch.Tensor | None = None
 
+        # The prompt encode (MLLM prefill + connector, ~2000 small ops) replays a trace per sequence bucket; it
+        # needs a trace region on the mesh (device_params trace_region_size). MING_TRACE_ENCODE=0 runs it untraced.
+        self.trace_encode = os.environ.get("MING_TRACE_ENCODE", "1") == "1"
+        self._encode_tracers: dict[tuple[int, int], Tracer] = {}
+
     # ------------------------------------------------------------------------------------------------------------
     # host helpers
     # ------------------------------------------------------------------------------------------------------------
@@ -178,14 +185,33 @@ class MingImagePipeline:
     # stages
     # ------------------------------------------------------------------------------------------------------------
 
-    def encode_prompt(self, prompt: str) -> tuple[torch.Tensor, torch.Tensor]:
-        """Prompt -> (cap_feats [1, 256, 2560] connector output, cap_feats_2 [1, L_text, 3840] direct-VLM features)."""
-        out = self.mllm.encode(self.tokenize(prompt))
-        q = out.query_states
+    def _encode_device(self, x, cos, sin, mask, query_rows, *, directvlm_rows: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """MLLM prefill + connector on device (traceable): (connector output [1, 256, 2560], directvlm rows)."""
+        q, dv = self.mllm.prefill_device(x, cos, sin, mask, query_rows, directvlm_rows=directvlm_rows)
         q = ttnn.reshape(q, [1, q.shape[-2], q.shape[-1]])
-        cond = self.connector.forward(q)
+        return self.connector.forward(q), dv
+
+    def encode_prompt(self, prompt: str, *, traced: bool | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Prompt -> (cap_feats [1, 256, 2560] connector output, cap_feats_2 [1, L_text, 3840] direct-VLM features).
+
+        Every device shape depends only on the tile-padded sequence length (and L rounded up to 128 for
+        proj_directvlm), so a new prompt length in the same bucket reuses the compiled programs and the trace."""
+        traced = self.trace_encode if traced is None else traced
+        inputs = self.mllm.prepare_inputs(self.tokenize(prompt))
+        text_len = inputs.text_len
+        args = self.mllm.device_inputs(inputs)
+        rows = self.mllm.text_rows_padded(text_len, args[0].shape[2])
+        fn = self._encode_device
+        if traced:
+            key = (args[0].shape[2], rows)
+            if key not in self._encode_tracers:
+                self._encode_tracers[key] = Tracer(self._encode_device, device=self.mesh_device, clone_prep_inputs=False)
+            fn = self._encode_tracers[key]
+        cond, dv = fn(*args, directvlm_rows=rows)
+        # read back before the next call (a trace reuses its output tensors)
         cap_feats = tensor_utils.to_torch(cond).float().reshape(1, -1, cond.shape[-1])
-        cap_feats_2 = tensor_utils.to_torch(out.directvlm).float().reshape(1, out.text_len, -1)
+        dv = tensor_utils.to_torch(dv)
+        cap_feats_2 = dv.reshape(-1, dv.shape[-1])[:text_len].float().reshape(1, text_len, -1)
         return cap_feats, cap_feats_2
 
     def denoise_step(

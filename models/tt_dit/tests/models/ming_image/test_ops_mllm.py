@@ -411,3 +411,17 @@ def test_sparse_experts(*, mesh_device: ttnn.MeshDevice, seq_len: int) -> None:
 
     check(f"routed experts S={seq_len}", ref_routed, routed)
     check(f"routed+shared experts S={seq_len}", ref_out, out)
+
+    # routing given on device (no host plan): every local expert on every row, same sums as the host plan
+    pad = (0, 0, 0, padded - seq_len)
+    tt_idx = tensor_utils.from_torch(
+        torch.nn.functional.pad(idx.float(), pad).reshape(1, 1, padded, TOP_K), device=mesh_device, dtype=ttnn.float32
+    )
+    tt_w = tensor_utils.from_torch(
+        torch.nn.functional.pad(w.float(), pad).reshape(1, 1, padded, TOP_K), device=mesh_device, dtype=ttnn.float32
+    )
+    dense = tensor_utils.to_torch(experts.forward_dense(tt_x, tt_w, tt_idx))[0, 0, :seq_len].float()
+    check(f"routed+shared experts, device routing S={seq_len}", ref_out, dense)
+    differ = int((dense != out).sum())
+    logger.info(f"device routing vs host plan S={seq_len}: {differ}/{out.numel()} elements differ, max abs diff {(dense - out).abs().max().item():.3e}")
+    assert differ == 0, "device routing differs from the host plan"
