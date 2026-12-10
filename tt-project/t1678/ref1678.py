@@ -590,7 +590,8 @@ def forward_once(*args, **kwargs):
         say(f"forward 1 goes on after block {k} from F{k:02d}.npy (same inputs as the launch that wrote it)")
     else:
         for name in OUTPUTS:  # files of an earlier launch are not mixed with this one's
-            (out / f"{name}.npy").unlink(missing_ok=True)
+            if not name.startswith("idx-"):  # this call's own index files, saved just above (run 6476 lost them here)
+                (out / f"{name}.npy").unlink(missing_ok=True)
         (out / "state.json").unlink(missing_ok=True)
     meta["resumed_after_block"] = blk["resume_at"]
     write_json("meta.json", meta)
