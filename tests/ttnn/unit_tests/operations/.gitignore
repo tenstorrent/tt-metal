@@ -1,0 +1,3 @@
+# The top-level .gitignore ignores every path named `generated`; the ops in the directory of that
+# name beside this file are tracked.
+!generated/
