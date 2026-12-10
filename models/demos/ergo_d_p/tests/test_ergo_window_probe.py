@@ -18,6 +18,7 @@ allocator's view after compile, so modes compare the spare slots' cost.
 
 import json
 import time
+from pathlib import Path
 
 import pytest
 import torch
@@ -44,6 +45,7 @@ RESUME_AT = 13_664
 THROUGHPUT_TOKENS = 100_000
 THROUGHPUT_PASSES = 2
 EXPORT_LOOPS = 20
+OTHER_DOC_TOKENS = 4 * CHUNK_SIZE
 EXACT_POSITIONS = 16
 
 
@@ -114,7 +116,7 @@ def test_window_document_1m(mesh_device, device_params):
 )
 @pytest.mark.timeout(3600)
 def test_window_throughput(mesh_device, device_params, expert_swaps, expert_replicas):
-    """100K tokens of the TTFT document through the serving runtime, full-depth vs window-only cache, alternated."""
+    """100K tokens of the TTFT document, full-depth vs window-only cache; each pass follows another document."""
     from models.demos.ergo_d_p.tt.kv_migration import export_window_rings, import_window_rings, rings_hold_slabs
     from models.demos.gpt_oss_d_p.tt.attention import allocate_kv_cache
 
@@ -138,12 +140,17 @@ def test_window_throughput(mesh_device, device_params, expert_swaps, expert_repl
     for kv in caches.values():
         runtime.compile(kv)
     ids = json.loads(TTFT_DOC.read_text())["ids"][:THROUGHPUT_TOKENS]
+    assert DOC, "ERGO_DOC_1M names the document prefilled before each timed pass"
+    other = json.loads(Path(DOC).read_text())["ids"][:OTHER_DOC_TOKENS]
     row = {"tokens": len(ids), "after_compile": _dram(mesh_device), "passes": {name: [] for name in caches}}
     logger.info(f"[ergo-window] DRAM after compile, expert replicas {expert_replicas}: {row['after_compile']}")
     if swaps is not None:
         row["expert_swaps"] = {name: [] for name in caches}
     for _ in range(THROUGHPUT_PASSES):
         for name, kv in caches.items():
+            for start in range(0, len(other), CHUNK_SIZE):
+                _chunk(runtime, other[start : start + CHUNK_SIZE], start, start + CHUNK_SIZE, 0, kv)
+            ttnn.synchronize_device(mesh_device)
             first = len(swaps.boundaries) if swaps is not None else 0
             t = time.perf_counter()
             for start in range(0, len(ids), CHUNK_SIZE):
