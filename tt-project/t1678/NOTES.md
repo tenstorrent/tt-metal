@@ -231,3 +231,36 @@ is gone: `bash tt-project/t1678/probe-ref1678.sh`).
 - Next step at the wake: read `/home/smarton/fasth3/data/t1678/blk/tf1678.txt`, `blk/tf36-meta.json` (VCHECK of the velocity from
   the device's F36), `blk/jobtf.log` and the chain's rc (0 done, 75 the turn given up to task 1495's render, else failed);
   judge "errs itself" against "grows an earlier difference" for blocks 37-49 and 25-36; then the final hand-off.
+
+## Run 6517 (01:59 EST 12-10): the same-input check is read; final hand-off
+
+- Chain `chaintf1678b` ended rc 0 at 01:59 EST 12-10 (tf36 done 01:19 EST, tf24 done 01:59 EST). Nothing of this task
+  runs on yyz2-c31u02 (process list at 02:05 EST: none of ref1678/jobtf1678/cmptf1678); its folder holds 31 G under
+  ledger entry #8809 (expires in 3 d). Task 1495's hold file `hold-yyz2-c31u02` is absent (looked again at 02:03 EST).
+- Tables, copied into this folder: `table-blk1678.txt` (the two free runs, per block) and `table-tf1678.txt` (the
+  same-input check). Originals: `/home/smarton/fasth3/data/t1678/blk/`.
+- Same-input check, frames 12-42 (pools 0-11 and 43-71 read the same way):
+  - One device block alone on the same input: block 25 1.0000, block 37 0.9996 (block 0, whose input E is equal on
+    both sides, 0.9992).
+  - From the device's output of block 24 (0.9990 against the reference): the authors' own blocks 25-36 end at 0.9555
+    at block 36; the device's free run reads 0.9472 there; the device against the authors' blocks on its own input 0.9904.
+    So 1 - PCC 0.0010 at block 24 becomes 0.0445 at block 36 inside the authors' code alone; the device's own blocks
+    25-36 add 0.0096.
+  - From the device's output of block 36 (0.9472): the authors' own blocks 37-49 read 0.8527 at block 40 (device
+    0.8499), 0.4399 at block 47 (device 0.4359), 0.6159 at block 49 (device 0.6139); the device against the authors'
+    blocks on its own input stays at 0.9981 at block 40 and 0.9637 at its lowest (block 48).
+  - Velocity, all video rows: the authors' blocks 37-49 on the device's block-36 output read 0.8470 against the fp32
+    reference (VCHECK in tf36-meta.json); the device's own velocity reads 0.8459.
+- Reading. By RULE-1678.md (free runs, arm S): End 2, block 40 first (0.8883 to 0.8499), blocks 41-46 after it; End 1
+  is out (arm O 0.7430 against the line 0.95). The same-input check, which the rule does not cover, says block 40 and
+  its neighbours do not err themselves: the authors' own blocks fall the same way from the device's input. The fall is
+  the model's own growth (about 1.4x a block from block 29) of small differences that are there by block 24 (0.001)
+  and that every device block adds to (0.0000-0.0008 a block on the same input).
+- Not run: the op bisect inside block 40 (2 of 3 device jobs left). It would look for a fault the same-input check
+  shows is not there. What would say more is in the one follow-up of the hand-off (Proposal: the settings that have
+  no switch, patched in the driver as task 1196 did at 448x256).
+- Not known: one seed (44), one forward (1), one request (ex4, 243 frames, 1344x768); where the 0.001 at block 24
+  comes from (block 0's own 0.0008 carried, or blocks 1-24 together); whether the settings without a switch (attention
+  product without fp32 accumulation, to_out and ff2 HiFi2 with approx mode, bf16 weights and stream) bring the device
+  to the bf16 CPU row (0.9605) when raised.
+- Device jobs: 1 of 3 used (job A, c1210-0117-1 on yyz2-d30u08, 20:19-20:22 EST 12-09). No Slurm job.
