@@ -62,6 +62,21 @@ size_t control_offset(const InterDomainPort& port, ControlBlock::Field field) {
     return control_layout(port).offset_of<ControlBlock>(field);
 }
 
+using fabric_msgs::InterDomainCommand;
+
+// The API's state codes are the control block's (the HAL's InterDomainState), value for value
+template <fabric_msgs::InterDomainState HAL, InterDomainState API>
+constexpr bool same_state = static_cast<uint32_t>(HAL) == static_cast<uint32_t>(API);
+static_assert(same_state<fabric_msgs::InterDomainState::RESET, InterDomainState::RESET>);
+static_assert(same_state<fabric_msgs::InterDomainState::LOCAL_HANDSHAKE, InterDomainState::LOCAL_HANDSHAKE>);
+static_assert(same_state<fabric_msgs::InterDomainState::DRAIN, InterDomainState::DRAIN>);
+static_assert(same_state<fabric_msgs::InterDomainState::CONNECT, InterDomainState::CONNECT>);
+static_assert(same_state<fabric_msgs::InterDomainState::HANDLE_CONNECT_FAIL, InterDomainState::HANDLE_CONNECT_FAIL>);
+static_assert(same_state<fabric_msgs::InterDomainState::SERVICE_TRAFFIC, InterDomainState::SERVICE_TRAFFIC>);
+static_assert(same_state<fabric_msgs::InterDomainState::DISCONNECT, InterDomainState::DISCONNECT>);
+static_assert(same_state<fabric_msgs::InterDomainState::WAIT_PEER_MARKER, InterDomainState::WAIT_PEER_MARKER>);
+static_assert(same_state<fabric_msgs::InterDomainState::RELAY, InterDomainState::RELAY>);
+
 // What the host reads of a router's control block: its command (NONE once taken) and its state
 struct Control {
     InterDomainCommand command;
