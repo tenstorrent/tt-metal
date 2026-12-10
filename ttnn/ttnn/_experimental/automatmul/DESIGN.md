@@ -6182,6 +6182,16 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     AXI side (read data returned in order per AXI ID, the read reorder buffer's slots; AXI_IF CFG_AXIRD_ID_REORDER_EN /
     CFG_AXIRD_INTERLEAVE_SEL were not dumped). NOT priced; the next probe is the same conf / ctrl pattern with per-read
     landing stamps (in-order blocking would show as conf reads landing in bursts behind the row switches).
+  - **Per-read landings under row conflicts** (exabox 270241, p03t06 die 0; `cmo_ql.py` mode 10 = per-read landing
+    stamps in completion order, one transaction id per read in flight; `mk_cmoq2.py`, `cmoq2_an.py`, `cmoq2_bank.py`; the
+    dump adds AXI_IF CFG_AXIRD_ID_REORDER_EN = 1 and CFG_AXIRD_INTERLEAVE_SEL = 0 (read data may return out of order
+    across AXI IDs, but a multibeat read, once started, runs to its last beat), MPFE starve timeouts 0). The rates repeat
+    270197 (conf 512 B 21-22, 1 KB 34-36, 2 KB 46-47 B/clk; ctrl 29 / 47 / 47). Each reader's reads land in issue order
+    (8 / 8 readers from 1 KB; 6-7 / 8 at 512 B). The door's landing sequence alternates rows: runs of 1-2 reads of one row
+    (the controller does not group the 4 readers' reads of a shared 8 KB row). Consecutive landings whose reads sit in
+    the same GDDR bank on another row are 7-21 % of the pairs, and their landing gap is not longer than the other pairs':
+    the loss is spread over every read, not a stall at each conflict. Mechanism not identified; no term derived. The
+    measured extra per read of this pattern (conf vs ctrl) is +5.7 / +8.1 / +0.7 AICLK cycles at 512 B / 1 KB / 2 KB.
   - **The unit** (GDDR-side GB/s or a NoC-side B/AICLK limit) cannot be told apart at 1.30-1.35 GHz, where every door
     measurement ran; exabox 270143 times ff1_8b M 2048 fp32 L1 in place vs prepared (the same plan) on a Galaxy chip at
     the 75 W clamp, where the two differ by ~35 % (below when it lands).
