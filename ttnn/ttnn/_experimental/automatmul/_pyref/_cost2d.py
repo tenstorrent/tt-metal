@@ -212,6 +212,10 @@ CONST = {
     "C_BLK_FB_2": (130.0, "cycles per K block, 2-tile subblocks, AMM_FASTBLK [M] MEAS_cp s10 (127-141; baseline 435-439)"),
     "C_BLK_FB_4": (75.0, "cycles per K block, 4-tile subblocks, AMM_FASTBLK [M] MEAS_cp s10 (63-86; baseline 450-462)"),
     "C_NOCW": (100.0, "cycles per K block per core while NoC writes land in its L1 [M] MEAS_cp s4"),
+    "C_POP": (20.5, "CMO (DESIGN.md 2.32): cycles of one partials handshake on the unpack thread (cb_wait_front + "
+                    "cb_pop_front of one subblock) at the end of a K block without AMM_FASTBLK [M] exabox 267377 / 267397: "
+                    "the slope of the block period over subblocks per block where the pops are exposed (1x1 kd 1 / 2: "
+                    "20.5 / 20.8)"),
     "PR_LOFI_1x1": ({"bf8": 0.75, "bf4": 0.91}, "power per busy cycle of LoFi 1x1 vs 1x4 subblocks [M] MEAS_cp s2"),
     "PR_SUB_ON": (0, "1: power per busy cycle by subblock size and precision (PR_SUB, MEAS_cp s9); 0 (default) = v3, LoFi 1x1 only (the "
                      "HiFi / 1x2 values, 0.94-0.98, are within the 4 % session-to-session clock shift measured on the same die)"),
@@ -544,17 +548,68 @@ def pair_cycles(dtype, sh, sw, fid, w_tb, kdepth):
     return mm_pair_cycles(sh, sw, fid, w_tb, kdepth)
 
 
+# CMO (DESIGN.md 2.32): the pack thread's time per Dst section (one subblock) in the matmul kernel, by tiles per
+# subblock: the empty section handoff (acquire / commit / wait / release / CB push, 67 cycles) plus the packer per
+# tile; fp32 partials (FP32_DEST_ACC_EN, L1 accumulation on or off within 2 cycles) and bf16 partials (a bf16 Dst)
+# [M] exabox 267377 (one core, operands resident, no unpack / math: AMM_SKIP_MM; 1 tile 86 both formats, then ~40
+# cycles per fp32 tile, ~20 per bf16 tile)
+PACK_SUB_D32 = {1: 86.0, 2: 111.0, 3: 151.0, 4: 192.0}
+PACK_SUB_D16 = {1: 86.0, 2: 103.0, 3: 126.0, 4: 143.0, 5: 163.0, 6: 183.0, 7: 207.5, 8: 232.0}
+
+
+def pack_sub_cycles(tiles, dst16=False):
+    """CMO: the pack thread's cycles per subblock (PACK_SUB_D32 / PACK_SUB_D16); 7 bf16 tiles midway 6 / 8."""
+    tab = PACK_SUB_D16 if dst16 else PACK_SUB_D32
+    return tab[max(1, min(max(tab), tiles))]
+
+
+def cmo_enabled():
+    """CMO debug hook AMM_DEBUG=CMO=0 (C++ and _pyref): the price before CMO, A / B only."""
+    from . import _debug
+    return _debug.get("CMO") != "0"
+
+
+def sub_cycles(dtype, sh, sw, fid, w_tb, kdepth, dst16=False):
+    """CMO (DESIGN.md 2.32): one subblock's period in the kernel's steady state. Math and pack overlap through the two
+    Dst halves (half sync), so the period is the slower of the math (sh sw kdepth pairs at pair_cycles: unpack or
+    MVMUL bound, plus its per-call cost) and the pack thread (pack_sub_cycles). At few K tiles per block the pack
+    binds: 1x2 at 1 K tile 111 vs 80 math, 1x3 151 vs 112, 1x4 192 vs 144."""
+    m = sh * sw * kdepth * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth)
+    return max(m, pack_sub_cycles(sh * sw, dst16)) if cmo_enabled() else m
+
+
+def eff_pair_cycles(dtype, sh, sw, fid, w_tb, kdepth, dst16=False):
+    """CMO: sub_cycles per tile pair (what pair_cycles was in the block prices)."""
+    return sub_cycles(dtype, sh, sw, fid, w_tb, kdepth, dst16) / (sh * sw * kdepth)
+
+
+def handshake_cycles(dtype, sh, sw, fid, w_tb, kdepth, nsub, dst16=False):
+    """CMO (DESIGN.md 2.32): without AMM_FASTBLK (1D) and with L1 accumulation (nb > 2), the unpack thread waits for and
+    pops each of the block's nsub partial subblocks after it issued the block's last unpack (C_POP each), then starts
+    the next block. The pops run while the subblocks still in flight drain: 2 periods when the math binds (the math's
+    current subblock and the unpacker's queued one), 4 when the pack binds (also the two committed Dst halves);
+    only the pops beyond that window delay the next block. c_blk keeps the drain-and-restart itself."""
+    if not cmo_enabled():
+        return 0.0
+    M = sh * sw * kdepth * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth)
+    P = pack_sub_cycles(sh * sw, dst16)
+    T = max(M, P)
+    return max(0.0, (nsub - 1) * C["C_POP"] - (4 if P > M else 2) * T)
+
+
 def cfg_pair_cycles(dtype, cfg, fid, w_tb, kdepth):
-    """Cycles per tile pair of a 2D config, averaged over the core's block: pair_cycles of its subblock, or with a
+    """Cycles per tile pair of a 2D config, averaged over the core's block: eff_pair_cycles of its subblock (CMO: the
+    slower of math and pack per subblock), or with a
     remainder subblock (cfg["rem"] = r, F2): (pcn - r) columns at the sw-wide subblock's cost, r at the r-wide one's,
     plus the two row-MOP re-programs per subblock row (C_REM_SWITCH) spread over the block's pairs."""
     sh, sw = cfg["sub"]
     r = cfg.get("rem", 0) or 0
-    cyc = pair_cycles(dtype, sh, sw, fid, w_tb, kdepth)
+    d16 = bool(cfg.get("dst16"))
+    cyc = eff_pair_cycles(dtype, sh, sw, fid, w_tb, kdepth, d16)  # CMO: the pack thread's bound per subblock
     if not r:
         return cyc
     pcm, pcn = cfg["pcm"], cfg["pcn"]
-    cyc_r = pair_cycles(dtype, sh, r, fid, w_tb, kdepth)
+    cyc_r = eff_pair_cycles(dtype, sh, r, fid, w_tb, kdepth, d16)
     return ((pcn - r) * cyc + r * cyc_r) / pcn + C["C_REM_SWITCH"] * (pcm // sh) / (pcm * pcn * kdepth)
 
 
@@ -775,13 +830,14 @@ def c1_bclk(rows):
 
 
 # PF (TT1-5): aggregate 2 KB page rate of n row-0 readers on NoC0 (the transposed orientation's in0 senders), B/AICLK,
-# by n = 1..11. [D] _noc.Sim (fp_model/pf/simtab.py: mm2d_in0_sender's page order, C_ISS in0_amm, 48 outstanding, block
+# by n = 1..14 (12-14: CMO round 5, the same Sim on the die of the first n columns of PHYS_TENSIX_COLS, as
+# the default 11-column die is for n <= 11: 241.0 / 238.2 / 249.8; it reproduces 1..11 exactly). [D] _noc.Sim (fp_model/pf/simtab.py: mm2d_in0_sender's page order, C_ISS in0_amm, 48 outstanding, block
 # 96 pages, f-independent within 2 % between 0.9 and 1.35 GHz). Mechanism: a row-0 NoC0 reader's responses run east
 # along their door's own row and south down the reader's own column, so no link is shared by more than one door's
 # stream (except row 11, banks 0 and 4); column 0's NoC1 readers share the DRAM columns' northbound rings (c1_bclk). The
 # same Sim gives 156 / 171 for column 0's NoC1 readers at 8 / 10 rows (measured 164 / 177-182, MEAS_dm s5: -5 %) and
 # 240 at 11 row-0 readers (MEAS_dm s2 run B, the 2D in1 senders' row-0 strip readers on NoC0, 11 cores: 218-238).
-R0_BCLK = (51.3, 102.4, 153.6, 183.7, 192.3, 202.0, 209.4, 208.1, 231.2, 231.9, 240.2)
+R0_BCLK = (51.3, 102.4, 153.6, 183.7, 192.3, 202.0, 209.4, 208.1, 231.2, 231.9, 240.2, 241.0, 238.2, 249.8)
 
 
 def r0_bclk(n):
@@ -819,11 +875,24 @@ def strip_segments(Nt_full):
     return tuple(segs)
 
 
+@lru_cache(maxsize=4096)
+def segments_2d(Nt_full, perm=0):
+    """CMO-3 (DESIGN.md 2.32): the weight's strips as the 2D in1 readers see them. An in-place DRAM-interleaved (or
+    DRAM-sharded) weight read with the output column permutation (cfg out_perm = Wb, the kernel's AMM_OUT_PERM_WB) has
+    ONE strip of Wb columns per bank, bank b holding columns [b Wb, (b + 1) Wb) of the permuted order (page k Nt + n
+    is in bank n % 8 when Nt % 8 == 0: n = b + 8 j sits at b Wb + j); prepared strips are strip_segments' 32 strips,
+    4 rounds over the 8 banks. A 2D program over a column range (an N chunk, nt0) of an in-place weight reads only
+    the banks of that range."""
+    if perm:
+        return tuple((b * perm, perm, b) for b in range(8))
+    return strip_segments(Nt_full)
+
+
 @lru_cache(maxsize=65536)
-def _in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb):
+def _in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, perm=0):
     """(bytes on the busiest column link, requests of the busiest column, total bytes, busiest bank occupancy us)."""
     occ = [0.0] * 8
-    segs = strip_segments(Nt_full)
+    segs = segments_2d(Nt_full, perm)
     nreq_max, tot, link = 0, 0, 0
     for x in range(nbx):
         n0, n1 = nt0 + x * pcn, nt0 + min(Nt, (x + 1) * pcn)
@@ -846,13 +915,33 @@ EP_ROW = (9, 0, 7, 3, 9, 1, 6, 4)
 
 
 @lru_cache(maxsize=65536)
-def resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb):
+@lru_cache(maxsize=65536)
+def _in1_door_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, perm=0):
+    """CMO-3 round 4: the busiest DRAM door's time for one K block of strip reads (every column reader's strip-row
+    requests, one per strip segment and K row), each priced by the shared door model (_noc.door_read_cycles: the GDDR
+    channel behind its column's request FIFO, k = that column's doors with reads in the block)."""
+    reqs = [[] for _ in range(8)]
+    for x in range(nbx):
+        n0, n1 = nt0 + x * pcn, nt0 + min(Nt, (x + 1) * pcn)
+        for c0, w, bank in segments_2d(Nt_full, perm):
+            lo, hi = max(n0, c0), min(n1, c0 + w)
+            if lo < hi:
+                reqs[bank].append((hi - lo) * w_tb)
+    t = 0.0
+    for col in _noc.DOOR_COLS:
+        k = sum(1 for b in col if reqs[b])
+        for b in col:
+            t = max(t, ibw * sum(_noc.door_read_cycles(sz, f, k) for sz in reqs[b]))
+    return t / (f * 1e3)
+
+
+def resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb, perm=0):
     """PF4 (N16-1): what a row-0 in1 sender's own next-block strip responses put on the NoC0 column links its block
     multicast runs (down its column from row 0 to row nby - 1). A response turns south into the reader's column at its
     bank's endpoint row r (x-first routing) and runs down to row 0 through the torus wrap, so it shares the multicast's
     links r -> nby - 1 when 1 <= r <= nby - 2 (banks 5 / 3 / 7 / 6 at rows 1 / 3 / 4 / 6 for 8 rows; banks 1 at row 0,
     2 at 7, 0 / 4 at 9 never). -> (bytes per block, bytes of one request per such bank summed) of the worst column."""
-    segs = strip_segments(Nt_full)
+    segs = segments_2d(Nt_full, perm)
     worst = (0, 0)
     for x in range(nbx):
         n0, n1 = nt0 + x * pcn, nt0 + min(Nt, (x + 1) * pcn)
@@ -920,11 +1009,11 @@ def in1_place_terms(cfg, Nt, nby, ibw, w_tb, f):
     return rd, C["L_RD_IN1"], None, mc, 0
 
 
-def in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req_us=None, tr=False):
+def in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req_us=None, tr=False, perm=0):
     """us to stream one K-block of strip rows to the slowest column sender (after the first response): the max of its
     link (64 B/clk), its request issue (C_REQ_IN1 per request, or req_us: in1_req_us), the row-0 aggregate cap and the
     busiest DRAM bank."""
-    link, nreq_max, tot, occ = _in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb)
+    link, nreq_max, tot, occ = _in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, perm)
     req = req_us if req_us is not None else C["C_REQ_IN1"] / (f * 1e3)
     agg = C["AGG_IN1_BCLK"] * f if C["AGG_IN1_BCLK"] else C["AGG_IN1_GBPS"]  # GB/s; 0: no aggregate cap
     per = link / (C["RD1_GBPS"] * 1e3) if C["RD1_GBPS"] else 0.0  # the busiest column's reader at its own cap
@@ -936,6 +1025,11 @@ def in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req_us=None, tr=False
         # 19-26 B/clk per channel whatever the request size), all nbx of them reading every block
         agg = c1_bclk(nbx) * f
         per = link / (agg / nbx * 1e3)
+    # CMO-3 round 4 (DESIGN.md 2.32): the banks through the shared door model (_noc.door_read_cycles, the one the 1D il
+    # read uses) in place of the bank occupancy at CH0_GBPS + REQ_A_NS; binds where few banks hold a block's strips (an
+    # in-place weight's N chunk: 4 of 8); AMM_DEBUG=CMO=0 keeps the occupancy
+    if cmo_enabled():
+        occ = _in1_door_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, perm)
     return max(link / (C["LINK_B_CLK"] * f * 1e3), nreq_max * req, tot / (agg * 1e3) if agg else 0.0, occ, per)
 
 
@@ -1099,12 +1193,13 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
         tb_ = (pcm * pcn * ibw * cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw) + c_blk(sh * sw, nb)) / fk
         in0_gbps = min(agg, n0s * nby * B0 / (tb_ * 1e3))
     req1 = in1_req_us(f, in0_gbps, atb)
-    rd1 = in1_block_us(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb, f, req1, tr)
+    perm = int(cfg.get("out_perm", 0) or 0)  # CMO-3: an in-place weight's one strip per bank
+    rd1 = in1_block_us(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb, f, req1, tr, perm)
     # PF4 (N16-1): one reader's own floor for a block (its column link, its request issue); the aggregate share rd1
     # binds only while the other readers keep the doors busy, which they do through this reader's issue gap
-    lk1, nrq1_ = _in1_shape(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb)[:2]
+    lk1, nrq1_ = _in1_shape(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb, perm)[:2]
     rd1_own = max(lk1 / (C["LINK_B_CLK"] * f * 1e3), nrq1_ * req1)
-    nreq1 = _in1_shape(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb)[1]
+    nreq1 = _in1_shape(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb, perm)[1]
     q1 = min(1.0, C["Q_RD"] / max(1, nreq1))
     paced1 = bool(C["IN1_PACED"])
     L1 = C["L_RD_IN1"]
@@ -1137,7 +1232,7 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
             # PF4 (N16-1): the worst column's next-block responses on its multicast links (resp_overlap): their link
             # time ovL, and at most one response packet per entering router per 16 KB multicast packet (ovP: per-packet
             # round robin at the router where the response turns into the column)
-            ovb, ovr = resp_overlap(pcn, nbx, nby, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb)
+            ovb, ovr = resp_overlap(pcn, nbx, nby, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb, perm)
             ovL = ovb / C["LINK_B_CLK"] / fk
             ovP = npk1 * ovr / C["LINK_B_CLK"] / fk
             resp1 = ovL
@@ -1158,10 +1253,10 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
         sc = 1.0 / fs
         n0s_ = n0 // fs
         BV = (rd0, iss0, list(mc0v), rd1, iss1, mc1, t_blk)
-        nreq1s = _in1_shape(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw // fs, w_tb)[1]
+        nreq1s = _in1_shape(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw // fs, w_tb, perm)[1]
         SV = (rd0 * sc, (C["C_ISS0_BLK"] + n0s_ * C["C_ISS0_PG"]) / fk,
               [mcast_us(B0 // fs, nbx - 1, h, f, x2s) for h in h0],
-              in1_block_us(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw // fs, w_tb, f, req1),
+              in1_block_us(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw // fs, w_tb, f, req1, False, perm),
               (C["C_ISS1_BLK"] + nreq1s * C["C_ISS1_REQ"]) / fk,
               mcast_col_us(B1 // fs, nby - 1, f) if C["MC_COL"] else mcast_us(B1 // fs, nby - 1, nby - 1, f),
               (pcm * pcn * (ibw // fs) * cyc + c_blk(sh * sw, nb) + (C["C_NOCW"] if cores > 1 else 0.0)) / fk)
@@ -1679,14 +1774,14 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
         s0 = max(s0, nbt * mc0)
         if din and C["IN0_CONC"]:  # every sender's pages pass the column cap: in simulate the readers share it (duty <= 1)
             s0 = max(s0, L0 + nby * nbt * B0 / (agg * 1e3))
-        rd1 = in1_block_us(*seg, f, in1_req_us(f), tr)  # W11: the in0 channel wait only adds
+        rd1 = in1_block_us(*seg, f, in1_req_us(f), tr, int(cfg.get("out_perm", 0) or 0))  # W11: the in0 channel wait only adds
         mc1 = (mcast_us(B1, nby - 1, C["H_WRONG"], f) if tr else
                mcast_col_us(B1, nby - 1, f) if C["MC_COL"] else mcast_us(B1, nby - 1, nby - 1, f))  # as simulate()
         L1b = C["L_RD_IN1"]
         pl = in1_place_terms(cfg, Nt, nby, ibw, w_tb, f)
         if pl is not None:
             rd1, L1b, _, mc1, _ = pl
-            rd1 = min(rd1, in1_block_us(*seg, f, in1_req_us(f)))
+            rd1 = min(rd1, in1_block_us(*seg, f, in1_req_us(f), False, int(cfg.get("out_perm", 0) or 0)))
         s1 = L1b + nbt * rd1 if nslot1 > 2 else nbt * (L1b + rd1 + mc1)
         s1 = max(s1, nbt * mc1)
         first = 0.0

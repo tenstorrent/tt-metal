@@ -6,6 +6,11 @@
 // Python's operation order; parity: cpp-op/parity (noc trace replay).
 
 #include "noc.hpp"
+#include <vector>
+#include <tuple>
+#include <map>
+#include <mutex>
+#include <deque>
 
 // The cost model must round exactly as the Python reference does: no fused multiply-add contraction (x86-64-v3 has
 // FMA, and clang contracts a * b + c within an expression by default). CMake also passes -ffp-contract=off for the
@@ -452,6 +457,49 @@ Route mc_tree(int noc, XY src, const std::array<int, 4>& r, const std::vector<XY
         links.push_back(Link::ej(noc, d));
     }
     return links;
+}
+
+double door_hol_frac(int k, int cap, int n) {
+    if (k <= 1) {
+        return 1.0;
+    }
+    static std::mutex mu;
+    static std::map<std::tuple<int, int, int>, double> memo;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = memo.find({k, cap, n});
+        if (it != memo.end()) {
+            return it->second;
+        }
+    }
+    uint64_t x = 1;
+    std::vector<int64_t> busy(k, 0);
+    std::vector<std::deque<int64_t>> fins(k);
+    int64_t t = 0;
+    for (int i = 0; i < n; ++i) {
+        x = (1103515245ULL * x + 12345ULL) & 0x7FFFFFFFULL;
+        const int d = int((x >> 16) % uint64_t(k));
+        auto& q = fins[d];
+        while (!q.empty() && q.front() <= t) {
+            q.pop_front();
+        }
+        while (int(q.size()) >= cap) {
+            const int64_t v = q.front();
+            q.pop_front();
+            t = v > t ? v : t;
+        }
+        const int64_t st = t > busy[d] ? t : busy[d];
+        busy[d] = st + 1;
+        q.push_back(st + 1);
+    }
+    const double r = double(n) / (double(k) * double(*std::max_element(busy.begin(), busy.end())));
+    std::lock_guard<std::mutex> lk(mu);
+    memo[{k, cap, n}] = r;
+    return r;
+}
+
+double door_read_cycles(double nbytes, double f_ghz, int k) {
+    return std::max({nbytes / (ch_bclk(f_ghz) * door_hol_frac(k)), T_REQ_MIN, double(flits(nbytes)) * FLIT / LINK_B});
 }
 
 int64_t flits(double nbytes) {

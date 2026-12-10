@@ -6,6 +6,7 @@
 // cpp-op/parity (cost trace replay of estimate / lower_bound / candidates / plan).
 
 #include "cost2d.hpp"
+#include "../amm_debug.hpp"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -45,6 +46,7 @@ constexpr double Q_RD = 48, MC_RESP_SLOW = 1.0, C_ISS0_BLK = 106.0, C_LOOP0 = 20
 constexpr double MC_RX_S = 0.13, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0, MC_COL_A = 265.0, MC_COL_PKT = 270.0;
 constexpr double C_BLK_1 = 150.0, C_BLK_2 = 330.0, C_BLK_4 = 390.0, C_BLK_FB_1 = 60.0, C_BLK_FB_2 = 130.0;
 constexpr double C_BLK_FB_4 = 75.0, C_NOCW = 100.0, C_REM_SWITCH = 60.0;
+constexpr double C_POP = 20.5;  // CMO (_cost2d C_POP): one partials handshake on the unpack thread [M] exabox 267377 / 267397
 constexpr uint32_t IN0_PFCAP = 32, IN0_PFMIN = 48;
 constexpr double DRAM_CYC_PER_B = 0.022, NOC_CYC_PER_B = 0.011, MC_COL_RX = 18.0;
 constexpr double RTT_W_DRAM_CYC = 389.0, C_WPG = 48.0, WR_DOOR_CYC = 45.8;  // ISR-7 (_cost2d C)
@@ -69,7 +71,9 @@ double C_ISS0_PG() { return noc::c_iss("in0_amm"); }
 }  // namespace C
 
 constexpr bool JUMP = true;
-constexpr std::array<double, 11> R0_BCLK{51.3, 102.4, 153.6, 183.7, 192.3, 202.0, 209.4, 208.1, 231.2, 231.9, 240.2};
+// n = 1..14; 12-14 (CMO round 5): the same _noc.Sim on the die of the first n columns (_cost2d.R0_BCLK)
+constexpr std::array<double, 14> R0_BCLK{51.3,  102.4, 153.6, 183.7, 192.3, 202.0, 209.4,
+                                         208.1, 231.2, 231.9, 240.2, 241.0, 238.2, 249.8};
 constexpr double TIE = 5e-4;
 
 }  // namespace
@@ -141,14 +145,53 @@ double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::
     return mm_pair_cycles(sh, sw, fid, w_tb, kdepth);
 }
 
+// CMO (DESIGN.md 2.32, _cost2d PACK_SUB_D32 / PACK_SUB_D16): the pack thread's cycles per Dst section (one subblock) by
+// tiles: the empty section handoff plus the packer per tile, fp32 / bf16 partials [M] exabox 267377 (AMM_SKIP_MM)
+double pack_sub_cycles(int64_t tiles, bool dst16) {
+    static constexpr std::array<double, 4> D32{86.0, 111.0, 151.0, 192.0};
+    static constexpr std::array<double, 8> D16{86.0, 103.0, 126.0, 143.0, 163.0, 183.0, 207.5, 232.0};
+    if (dst16) {
+        return D16[size_t(std::max<int64_t>(1, std::min<int64_t>(8, tiles)) - 1)];
+    }
+    return D32[size_t(std::max<int64_t>(1, std::min<int64_t>(4, tiles)) - 1)];
+}
+
+// CMO: one subblock's steady-state period: the slower of the math (pair_cycles per pair) and the pack thread
+// CMO debug hook AMM_DEBUG=CMO=0 (C++ and _pyref): the price before CMO (math only per subblock, no handshake), A / B only
+bool cmo_enabled() { return debug::get_or("CMO", "") != "0"; }
+
+double sub_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth,
+                  bool dst16) {
+    const double m = double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth);
+    return cmo_enabled() ? std::max(m, pack_sub_cycles(sh * sw, dst16)) : m;
+}
+
+double eff_pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
+                       int64_t kdepth, bool dst16) {
+    return sub_cycles(dtype, sh, sw, fid, w_tb, kdepth, dst16) / double(sh * sw * kdepth);
+}
+
+// CMO: without AMM_FASTBLK and with L1 accumulation, the unpack thread's partials pops (C_POP each) beyond the window
+// of the subblocks still in flight (2 periods math-bound, 4 pack-bound) delay the next block
+double handshake_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
+                        int64_t kdepth, int64_t nsub, bool dst16) {
+    if (!cmo_enabled()) {
+        return 0.0;
+    }
+    const double M = double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth);
+    const double P = pack_sub_cycles(sh * sw, dst16);
+    const double T = std::max(M, P);
+    return std::max(0.0, double(nsub - 1) * C::C_POP - (P > M ? 4.0 : 2.0) * T);
+}
+
 double cfg_pair_cycles(const std::string& dtype, const Cfg& cfg, const std::string& fid, uint32_t w_tb, int64_t kdepth) {
-    const double cyc = pair_cycles(dtype, cfg.sh, cfg.sw, fid, w_tb, kdepth);
+    const double cyc = eff_pair_cycles(dtype, cfg.sh, cfg.sw, fid, w_tb, kdepth, cfg.dst16);  // CMO: the pack bound
     const int64_t r = cfg.rem;
     if (!r) {
         return cyc;
     }
     const int64_t pcm = cfg.pcm, pcn = cfg.pcn;
-    const double cyc_r = pair_cycles(dtype, cfg.sh, r, fid, w_tb, kdepth);
+    const double cyc_r = eff_pair_cycles(dtype, cfg.sh, r, fid, w_tb, kdepth, cfg.dst16);
     return (double(pcn - r) * cyc + double(r) * cyc_r) / double(pcn) +
            C::C_REM_SWITCH * double(pcm / cfg.sh) / double(pcm * pcn * kdepth);
 }
@@ -307,6 +350,20 @@ std::vector<std::array<int64_t, 3>> strip_segments(int64_t Nt_full) {
     return segs;
 }
 
+// CMO-3 (DESIGN.md 2.32, _cost2d.segments_2d): the weight's strips as the 2D in1 readers see them: an in-place
+// DRAM-interleaved / DRAM-sharded weight read with the output column permutation (Cfg::out_perm = Wb) has one strip of
+// Wb columns per bank (bank b: permuted columns [b Wb, (b + 1) Wb)); prepared strips are strip_segments' 32
+std::vector<std::array<int64_t, 3>> segments_2d(int64_t Nt_full, uint32_t perm) {
+    if (perm) {
+        std::vector<std::array<int64_t, 3>> segs;
+        for (int64_t b = 0; b < 8; ++b) {
+            segs.push_back({b * int64_t(perm), int64_t(perm), b});
+        }
+        return segs;
+    }
+    return strip_segments(Nt_full);
+}
+
 // PF4 (N16-1): what a row-0 in1 sender's own next-block strip responses put on the NoC0 column links its block
 // multicast runs: a response turning south at its bank's endpoint row r shares the links r -> nby - 1 when
 // 1 <= r <= nby - 2. -> (bytes per block, bytes of one request per such bank summed) of the worst column
@@ -322,9 +379,9 @@ std::vector<std::array<int64_t, 3>> il_segments(int64_t Nt_full) {
 }
 
 std::pair<int64_t, int64_t> resp_overlap(int64_t pcn, int64_t nbx, int64_t nby, int64_t nt0, int64_t Nt, int64_t Nt_full,
-                                         int64_t ibw, int64_t w_tb, bool il = false) {
+                                         int64_t ibw, int64_t w_tb, bool il = false, uint32_t perm = 0) {
     static constexpr std::array<int64_t, 8> EP_ROW{9, 0, 7, 3, 9, 1, 6, 4};
-    const auto segs = il ? il_segments(Nt_full) : strip_segments(Nt_full);
+    const auto segs = il ? il_segments(Nt_full) : segments_2d(Nt_full, perm);
     std::pair<int64_t, int64_t> worst{0, 0};
     for (int64_t x = 0; x < nbx; ++x) {
         const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
@@ -407,7 +464,7 @@ In1Shape in1_shape_il(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t
 
 In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                    bool il = false, bool trb = false, int64_t Kt = 0, uint32_t l1b = 0, double f = 1.0,
-                   uint32_t shr = 0, uint32_t shc = 0) {
+                   uint32_t shr = 0, uint32_t shc = 0, uint32_t perm = 0) {
     if (il && l1b) {
         return in1_shape_l1(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, trb, Kt, l1b, f, shr, shc);
     }
@@ -415,7 +472,7 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
         return in1_shape_il(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, trb, Kt);
     }
     std::array<double, 8> occ{};
-    const auto segs = strip_segments(Nt_full);
+    const auto segs = segments_2d(Nt_full, perm);  // CMO-3
     int64_t nreq_max = 0, tot = 0, link = 0;
     for (int64_t x = 0; x < nbx; ++x) {
         const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
@@ -436,10 +493,42 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
     return {double(link), nreq_max, double(tot), *std::max_element(occ.begin(), occ.end())};
 }
 
+// CMO-3 round 4 (_cost2d._in1_door_us): the busiest DRAM door's time (us) for one K block of strip reads, every
+// column reader's strip-row requests priced by the shared door model (noc::door_read_cycles, k = the column's busy doors)
+double in1_door_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
+                   double f, uint32_t perm) {
+    std::array<std::vector<int64_t>, 8> reqs;
+    const auto segs = segments_2d(Nt_full, perm);
+    for (int64_t x = 0; x < nbx; ++x) {
+        const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
+        for (const auto& [c0, w, bank] : segs) {
+            const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + w);
+            if (lo < hi) {
+                reqs[bank].push_back((hi - lo) * w_tb);
+            }
+        }
+    }
+    double t = 0.0;
+    for (int c = 0; c < 2; ++c) {
+        int k = 0;
+        for (int b = 4 * c; b < 4 * c + 4; ++b) {
+            k += reqs[b].empty() ? 0 : 1;
+        }
+        for (int b = 4 * c; b < 4 * c + 4; ++b) {
+            double s = 0.0;
+            for (const int64_t sz : reqs[b]) {
+                s += noc::door_read_cycles(double(sz), f, k);
+            }
+            t = std::max(t, double(ibw) * s);
+        }
+    }
+    return t / (f * 1e3);
+}
+
 double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                     double f, double req_us, bool tr, bool il = false, bool trb = false, int64_t Kt = 0,
-                    uint32_t l1b = 0, uint32_t shr = 0, uint32_t shc = 0) {
-    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, f, shr, shc);
+                    uint32_t l1b = 0, uint32_t shr = 0, uint32_t shc = 0, uint32_t perm = 0) {
+    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, f, shr, shc, perm);
     double agg, per;
     if (!tr) {  // IN1_R0AGG
         agg = r0_bclk(nbx) * f;
@@ -448,8 +537,11 @@ double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t N
         agg = c1_bclk(nbx) * f;
         per = s.link / (agg / double(nbx) * 1e3);
     }
+    // CMO-3 round 4 (_cost2d.in1_block_us): the strip path's banks through the shared door model in place of the bank
+    // occupancy (AMM_DEBUG=CMO=0 keeps the occupancy); il / L1 weights keep their own shapes
+    const double occ = (cmo_enabled() && !il) ? in1_door_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, perm) : s.occ;
     return std::max({s.link / (C::LINK_B_CLK * f * 1e3), double(s.nreq_max) * req_us, agg ? s.tot / (agg * 1e3) : 0.0,
-                     s.occ, per});
+                     occ, per});
 }
 
 double in1_req_us(double f, double in0_gbps, double atb) {  // IN1_CH_SHARE
@@ -597,8 +689,10 @@ std::pair<double, Terms> simulate(
     }
     const double req1 = in1_req_us(f, in0_gbps, atb);
     const double rd1 =
-        in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc);
-    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, f, cfg.l1shr, cfg.l1shc);
+        in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc,
+                     cfg.out_perm);
+    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, f, cfg.l1shr, cfg.l1shc,
+                               cfg.out_perm);
     // PF4 (N16-1): one reader's own floor for a block (its column link, its request issue)
     const double rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3), double(shp.nreq_max) * req1);
     const int64_t nreq1 = shp.nreq_max;
@@ -621,7 +715,7 @@ std::pair<double, Terms> simulate(
             mc1 += npk1 * C::MC_COL_RX / fk;
         }
         if (nslot1 > 2) {  // PF4: the worst column's next-block responses on its multicast links
-            const auto [ovb, ovr] = resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb, cfg.il);
+            const auto [ovb, ovr] = resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.out_perm);
             const double ovL = double(ovb) / C::LINK_B_CLK / fk;
             ovP = npk1 * double(ovr) / C::LINK_B_CLK / fk;
             resp1 = ovL;
@@ -1074,7 +1168,7 @@ std::pair<double, double> lower_bound(
         }
         const double rd1 =
             in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f, 0.0, atb), tr, cfg.il, cfg.trb, Kt, cfg.l1b,
-                         cfg.l1shr, cfg.l1shc);
+                         cfg.l1shr, cfg.l1shc, cfg.out_perm);
         const double mc1 = tr ? mcast_us(B1, nby - 1, C::H_WRONG, f) : mcast_col_us(B1, nby - 1, f);
         const double L1b = C::L_RD_IN1;
         double s1 = nslot1 > 2 ? L1b + double(nbt) * rd1 : double(nbt) * (L1b + rd1 + mc1);
@@ -1398,6 +1492,33 @@ std::vector<Cfg> candidates(
             }
         }
     }
+    // CMO debug hook (C++ only, DESIGN.md 2.32): AMM_2D_FORCE="pcm:pcn:ibw:sh:sw:gx:gy:in0:rem" keeps only the 2D
+    // configurations that match ("-" = any field; in0 amm | tt) - to time a given 2D pick on hardware
+    if (const char* e = std::getenv("AMM_2D_FORCE"); e != nullptr && *e) {
+        std::vector<std::string> fs;
+        std::string cur;
+        for (const char* p = e;; ++p) {
+            if (*p == ':' || *p == '\0') {
+                fs.push_back(cur);
+                cur.clear();
+                if (*p == '\0') {
+                    break;
+                }
+            } else {
+                cur.push_back(*p);
+            }
+        }
+        fs.resize(9, "-");
+        auto ok = [&](size_t i, uint32_t v) { return fs[i] == "-" || uint32_t(std::stoul(fs[i])) == v; };
+        std::vector<Cfg> kept;
+        for (const auto& c : out) {
+            if (ok(0, c.pcm) && ok(1, c.pcn) && ok(2, c.ibw) && ok(3, c.sh) && ok(4, c.sw) && ok(5, c.grid_x) &&
+                ok(6, c.grid_y) && (fs[7] == "-" || (fs[7] == "amm") == c.in0_amm) && ok(8, c.rem)) {
+                kept.push_back(c);
+            }
+        }
+        out.swap(kept);
+    }
     return out;
 }
 
@@ -1691,7 +1812,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     const double in0_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1,
                                                              double(Mt * ibw) * atb / C::LINK_B_CLK)
                                                   : C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1) / fk;
-                    const double cyc = internal::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
+                    const double cyc = internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16);  // CMO
                     const double comp_us = (double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false)) / fk;
                     const double blk = std::max({in1_us, in0_us, comp_us});
                     const double act_us = double(Mt * pcn) * act_cyc / fk;

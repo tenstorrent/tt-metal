@@ -32,6 +32,9 @@ inline constexpr int L_INJ = 5, L_HOP = 9, L_EJ = 5;
 inline constexpr int T_SVC_L1 = 40, T_SVC_DRAM_X = 132;
 inline constexpr double CH_GBPS = 63.3;
 inline constexpr double REQ_A = 5.0;
+// the DRAM door read model shared by the 1D il read and the 2D strip read (_noc.door_read_cycles; CMO round 4)
+inline constexpr double T_REQ_MIN = 18.0;
+inline constexpr int DOOR_RD = 8, DOOR_HOL_N = 20000;
 inline constexpr double C_ISS_FLOOR = 32.0;
 inline constexpr double C_ROW = 34.0;
 inline constexpr double PR_HOP = 16.06, PKT_GAP = 11.0, PR_FIX = 2.0, ACK = 0.9;
@@ -119,6 +122,10 @@ int mc_hops(int noc, XY src, const std::array<int, 4>& rect);
 Route mc_tree(int noc, XY src, const std::array<int, 4>& rect, const std::vector<XY>& dests);
 
 int64_t flits(double nbytes);
+// a door column's request FIFO head-of-line: the fraction of the door rate each of k busy doors delivers
+double door_hol_frac(int k, int cap = DOOR_RD, int n = DOOR_HOL_N);
+// AICLK cycles one door spends on one read of nbytes with k doors of its column busy
+double door_read_cycles(double nbytes, double f_ghz, int k = 1);
 double lat_oneway(double h);
 double lat_read(int noc, XY reader, XY target, double nbytes = 2048, bool dram = false, double c_iss = C_ISS_FLOOR);
 double mc_packet(double nbytes = PKT_MAX, double H = 0, double D = 1, bool reserve = true, bool posted = false);
