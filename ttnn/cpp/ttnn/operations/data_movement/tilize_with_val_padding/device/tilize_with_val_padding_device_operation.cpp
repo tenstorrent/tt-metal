@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include <tt-metalium/discovery/hal.hpp>
@@ -135,7 +136,6 @@ ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
     // The kernels take the counts at run time and the buffers and page sizes
     // follow the row widths, so of the shapes only the last dims and the ranks
     // stay in. The pad value is a runtime arg.
-    const auto& layout = input_tensor.tensor_spec().tensor_layout();
     return tt::tt_metal::operation::hash_operation<TilizeWithValPaddingDeviceOperation>(
         factory.index(),
         operation_attributes.output_padded_shape.rank(),
@@ -146,13 +146,7 @@ ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
         operation_attributes.enough_space_height,
         operation_attributes.sub_core_grids,
         operation_attributes.runtime_shapes,
-        layout.get_data_type(),
-        layout.get_page_config(),
-        layout.get_memory_config(),
-        layout.get_alignment(),
-        input_tensor.logical_shape().rank(),
-        input_tensor.logical_shape()[-1],
-        input_tensor.padded_shape()[-1]);
+        ttnn::operations::common::hash_spec_row_width(input_tensor));
 }
 
 void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
