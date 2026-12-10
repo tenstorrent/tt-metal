@@ -433,7 +433,24 @@ def test_cumprod_tile_axis_fallback_permutes(torch_dtype, reverse_order, device)
 
 
 def test_cumprod_host_input_raises(expect_error):
-    """A host tensor reaches the tile-axis check before any device check: it must raise, not crash."""
+    """A host tensor reaches the tile-axis check before any device check: it must raise, not crash.
+
+    A host tensor never takes the tile-axis path, so the raise comes from permute's device check on the fallback."""
     input_tensor = ttnn.from_torch(torch.ones(64, 64), dtype=ttnn.bfloat16, layout=ttnn.Layout.TILE)
-    with expect_error(RuntimeError, "is_device_tensor"):
+    with expect_error(RuntimeError, "Tensor must already be on device"):
         ttnn.cumprod(input_tensor, dim=-1)
+
+
+def test_cumprod_quasar_rejects_bf16(device, expect_error):
+    """Every cumprod runs the general kernel on Quasar, which can't take bf16 input; float32 (via dtype=) works."""
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip("Only Quasar limits the general accumulation kernel to 32-bit input")
+    torch.manual_seed(0)
+    torch_input = torch.randint(-1, 2, [2, 64, 64], dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
+
+    with expect_error(RuntimeError, "on Quasar do not support"):
+        ttnn.cumprod(input_tensor, dim=-1)
+
+    output = ttnn.to_torch(ttnn.cumprod(input_tensor, dim=-1, dtype=ttnn.float32))
+    assert torch.equal(output, torch.cumprod(torch_input.float(), -1))

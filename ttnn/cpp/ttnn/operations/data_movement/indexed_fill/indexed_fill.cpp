@@ -18,6 +18,16 @@ Tensor indexed_fill(
     const Tensor& input_tensor_b,
     const std::optional<MemoryConfig>& memory_config,
     int64_t dim) {
+    // Must run before anything dereferences device(): a host tensor has no device, and the
+    // worker-grid computation would otherwise dereference a null pointer.
+    TT_FATAL(
+        batch_id.storage_type() == StorageType::DEVICE && input_tensor_a.storage_type() == StorageType::DEVICE &&
+            input_tensor_b.storage_type() == StorageType::DEVICE,
+        "indexed_fill: batch_id, input_a and input_b must all be on device; got storage types {}, {}, {}",
+        batch_id.storage_type(),
+        input_tensor_a.storage_type(),
+        input_tensor_b.storage_type());
+
     const auto rank = static_cast<int64_t>(input_tensor_a.logical_shape().rank());
 
     if (dim < 0) {

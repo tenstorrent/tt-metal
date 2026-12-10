@@ -49,19 +49,3 @@ python llama_export.py [-i INPUT_PATH] [-o OUTPUT_PATH] [--hf_model HF_MODEL]
 - `-t, --dump_tokenizer_path=PATH`
   - Path to the output tokenizer file. If not given, the tokenizer will not be
     exported.
-
-# GPT2
-## Synopsis
-
-``` shell
-python gpt2_export.py -i INPUT_FILE -o OUTPUT_FILE [-t DUMP_TOKENIZER_PATH]
-```
-
-## Details
-- `-i, --input_file=PATH`
-  - Path to the input msgpack file containing the existing GPT-2 weights.
-- `-o, --output_file=PATH`
-  - Path where the updated msgpack file will be saved.
-- `-t, --dump_tokenizer_path=PATH`
-  - Path to the output tokenizer file. If not given, the tokenizer will not be
-    exported.

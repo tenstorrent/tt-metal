@@ -7,9 +7,10 @@
 #include "ttnn/operations/data_movement/non_zero_indices/device/non_zero_indices_device_operation_types.hpp"
 #include "ttnn/operations/data_movement/non_zero_indices/device/non_zero_indices_program_factory.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 
 #include <limits>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 using namespace tt::tt_metal;
 
@@ -50,20 +51,35 @@ void NonZeroIndicesDeviceOperation::validate_on_program_cache_miss(
         total_elements <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()),
         "non_zero_indices: input volume {} exceeds uint32_t representable range",
         total_elements);
-    // The output indices CB stages all indices in L1 before writing to DRAM.
-    // Each non-zero element emits 4 uint32 values (b, n, h, c), so the worst-case
-    // CB size is 2 × tt::round_up(volume × 4 × sizeof(uint32_t), 32).
-    const uint64_t aligned_output_bytes =
-        static_cast<uint64_t>(tt::round_up(static_cast<uint32_t>(total_elements * 4 * sizeof(uint32_t)), 32u));
-    const uint64_t indices_cb_bytes = 2 * aligned_output_bytes;
-    const uint64_t l1_size = input_tensor.device()->l1_size_per_core();
+    // The reader's three scratchpads must fit in the L1 that is free on its core: one input page, the 32-byte
+    // count, and the indices staging buffer, which is one output-indices page. Each non-zero element emits 4
+    // uint32 values (b, n, h, c), so that page is volume x 4 x sizeof(uint32_t) bytes, aligned like the output
+    // buffer. The program places each scratchpad at the DRAM alignment, so round each to that as well. Sizes are
+    // computed in 64 bits so a large volume can't wrap.
+    auto* device = input_tensor.device();
+    const auto& allocator = *device->allocator();
+    const uint64_t scratchpad_alignment = allocator.get_alignment(BufferType::DRAM);
+    const uint64_t output_alignment = allocator.get_alignment(args.output_memory_config.buffer_type());
+    const uint64_t input_page_bytes =
+        tt::round_up(uint64_t{input_tensor.mesh_buffer().aligned_page_size()}, scratchpad_alignment);
+    const uint64_t count_bytes = tt::round_up(uint64_t{32}, scratchpad_alignment);
+    const uint64_t indices_bytes =
+        tt::round_up(tt::round_up(total_elements * 4 * sizeof(uint32_t), output_alignment), scratchpad_alignment);
+    const uint64_t scratchpad_bytes = input_page_bytes + count_bytes + indices_bytes;
+
+    // Free L1 is what lies between the program region's base and the lowest L1 buffer already allocated. The
+    // launcher allocates the outputs before this check runs, so when they go to L1 they are already counted.
+    const uint64_t free_l1_bytes = ttnn::operations::core::available_program_l1_capacity(device);
     TT_FATAL(
-        indices_cb_bytes <= l1_size,
-        "non_zero_indices: indices staging buffer requires {} L1 bytes but per-core L1 is {} bytes; "
-        "maximum supported volume is ~{} elements",
-        indices_cb_bytes,
-        l1_size,
-        l1_size / (2 * 4 * sizeof(uint32_t)));
+        scratchpad_bytes <= free_l1_bytes,
+        "non_zero_indices: needs {} bytes of L1 on one core (input page {}, count {}, indices {} for an input of {} "
+        "elements) but only {} bytes are free",
+        scratchpad_bytes,
+        input_page_bytes,
+        count_bytes,
+        indices_bytes,
+        total_elements,
+        free_l1_bytes);
 }
 
 NonzeroResultSpec NonZeroIndicesDeviceOperation::compute_output_specs(
@@ -74,8 +90,13 @@ NonzeroResultSpec NonZeroIndicesDeviceOperation::compute_output_specs(
     // page (not [1,1,N,4]) so the NOC write can flush the whole buffer in one {.page_id=0} transfer.
     // Layout is always INTERLEAVED (validated above); honour the caller's requested buffer_type
     // so that memory_config=L1_MEMORY_CONFIG produces an L1 output rather than silently using DRAM.
-    const uint32_t flat_n = static_cast<uint32_t>(tensor_args.input.logical_shape().volume());
-    const ttnn::Shape indices_shape({1, 1, 1, flat_n * 4});
+    // Compute the width in 64 bits and check it fits before narrowing, so a large volume can't wrap.
+    const uint64_t indices_width = static_cast<uint64_t>(tensor_args.input.logical_shape().volume()) * 4;
+    TT_FATAL(
+        indices_width <= std::numeric_limits<uint32_t>::max(),
+        "non_zero_indices: output indices width {} (4 x input volume) exceeds uint32_t representable range",
+        indices_width);
+    const ttnn::Shape indices_shape({1, 1, 1, static_cast<uint32_t>(indices_width)});
     const tt::tt_metal::MemoryConfig output_mc{
         tt::tt_metal::TensorMemoryLayout::INTERLEAVED, args.output_memory_config.buffer_type()};
     TensorLayout layout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), output_mc);
