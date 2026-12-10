@@ -6152,6 +6152,36 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   - **Open, not priced: far-apart streams in one bank.** DRM's 43-45 B/clk and IBW's single-bank il reader sets at
     41.5-46.0 (il_head's bank-0 pages of 8 K rows span ~2 MB) sit up to ~10 % under the model's 47.1: likely GDDR
     row / bank activity across concurrent streams. Not release-blocking unless a pick depends on it.
+  - **Row conflicts in one GDDR bank: the loss is per read size, not per reads outstanding** (exabox 270197,
+    qb2-120-p03t06 die 0, NoC bank 1, `fp_model/cmo/scripts/cmo_ql.py` (IBW's il_lab mode 0, bases aligned to 128 KB) and
+    `mk_cmoq.py`, data `fp_model/cmo/results/out_270197`). 8 readers on logical row 0; "conf": 4 stream row A, 4 row A +
+    128 KB (BH's map: l_addr[10:7] bank, [25:11] row in 64 B units: the same GDDR bank one row up), so every step's
+    reads conflict in one bank; "ctrl": the same readers as one interleaved stream. Delivered B/clk (window rate) at 2 to 15
+    reads in flight per reader, flat throughout: page 512 B conf 21.3-23.0 / ctrl 28.6; 1 KB 33.0-34.8 / 47.2;
+    2 KB 46.4-47.3 / 47.4; 4 KB 47.4 / 47.5. The control is the shared door model (47.4 B/clk; 512 / 18 = 28.4 at the
+    request floor). With conflicting rows the loss falls with the read size (-23 % at 512 B, -28 % at 1 KB, none from 2 KB)
+    and does not depend on the reads outstanding: there is no knee, so this pattern does not reach the controller's queue
+    capacity (the door's accepted reads or the read-to-row grouping bind first) and the queue depth stays unknown. A
+    conflicting 1 KB read costs ~8 AICLK cycles more than the door model (1024 / 34.1 = 30.0 vs 21.6). To be priced from
+    the controller's programmed timings (the read-only CSR dump, cmo_mcregs.py), then rerun against IBW's pr10 row probe.
+  - **The controller's programmed CSRs, QB2** (exabox 270234, qb2-120-p03t06 die 0, GDDR 1; `cmo_mcregs.py`: read-only
+    tt_umd noc_read32 at NoC0 (1 << 40) + 0xFC10_0000 + offset on the MRISC port, the ARC firmware's MriscRegRead32
+    path; NIU_CFG_0 0xe005, AXI subordinate enable set; reset after; data `fp_model/cmo/results/out_270234`), in memory
+    clocks (CK 0.5 ns at 16 Gb/s): tCCD_S = tCCD_L = 2 (bank groups off; one 64 B burst per 1 ns = 64 GB/s), tRCD_RD
+    36, tRP 32, tRAS 64, tRC 94, tRRD_S = tRRD_L 9, tFAW 28, tRTP 6, RL 33; 7 column / 15 row / 4 bank bits (8 KB rows,
+    16 banks), bank-group interleave 0, clamshell 1; reorder on, aggressive auto-precharge 1, AXI auto-precharge 0,
+    read / write age limit 64, max CAS per activation 7 (255), single-bank refresh on, refresh period 0xe74. The queue
+    depth is an RTL parameter (not a CSR).
+  - **A controller model from these CSRs and the documented rules does not explain the conflict loss**
+    (`fp_model/cmo/gddr/gsim.py`, `probe_sim.py`: the door's 8 accepted reads, bursts into a reorder queue, oldest ready
+    row hit first, lookahead / aggressive auto-precharge, tRCD / tRP / tRAS / tRC / tRRD / tFAW / tCCD as dumped). With a
+    queue of >= 32 bursts it predicts no loss from 1 KB up at >= 4 reads a door (measured -28 % at 1 KB, flat in reads
+    outstanding); with a smaller queue the loss grows with the read size (8 bursts: 2 KB 35.8, 4 KB 40.5 B/clk) where
+    the measured loss shrinks to nothing. So the loss is not the DRAM row timing as documented: what remains is a per-read
+    cost when consecutive reads of a door change rows (~5-8 AICLK cycles at 512 B-1 KB, hidden from 2 KB), e.g. the
+    AXI side (read data returned in order per AXI ID, the read reorder buffer's slots; AXI_IF CFG_AXIRD_ID_REORDER_EN /
+    CFG_AXIRD_INTERLEAVE_SEL were not dumped). NOT priced; the next probe is the same conf / ctrl pattern with per-read
+    landing stamps (in-order blocking would show as conf reads landing in bursts behind the row switches).
   - **The unit** (GDDR-side GB/s or a NoC-side B/AICLK limit) cannot be told apart at 1.30-1.35 GHz, where every door
     measurement ran; exabox 270143 times ff1_8b M 2048 fp32 L1 in place vs prepared (the same plan) on a Galaxy chip at
     the 75 W clamp, where the two differ by ~35 % (below when it lands).
