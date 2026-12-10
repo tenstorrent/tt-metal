@@ -57,8 +57,20 @@ PROMPT = 512
 )
 @pytest.mark.parametrize("heads", [48, 32, 24], ids=["dev48", "klein9b32", "klein4b24"])
 @pytest.mark.parametrize("block", ["double", "single"])
+# The dynamic call's chunks (None: the table's -1 entry) and the grid rows it leaves free.
+@pytest.mark.parametrize(
+    ("dyn_chunks", "dyn_free_rows"),
+    [(None, 1), ((128, 256), 5), ((128, 256), 1)],
+    ids=["dyn_table", "dyn_q128k256_g5", "dyn_q128k256_g1"],
+)
 def test_flux2_ring_sdpa_bench(
-    mesh_device: ttnn.MeshDevice, side: int, topology: ttnn.Topology, heads: int, block: str
+    mesh_device: ttnn.MeshDevice,
+    side: int,
+    topology: ttnn.Topology,
+    heads: int,
+    block: str,
+    dyn_chunks: tuple[int, int] | None,
+    dyn_free_rows: int,
 ) -> None:
     repeats = int(os.environ.get("FLUX2_SDPA_REPEATS", 10))
     sp_axis, tp_axis = 0, 1
@@ -74,7 +86,8 @@ def test_flux2_ring_sdpa_bench(
     tuned_chunks = table.get(length, table[-1])
     # get_ring_sdpa_core_grid: five rows fewer at 1024x1024, one fewer otherwise.
     tuned_grid = (full_grid.x, full_grid.y - 5) if length in (4096, 4608) else (full_grid.x, full_grid.y - 1)
-    dynamic_grid = (full_grid.x, full_grid.y - 1)
+    dynamic_grid = (full_grid.x, full_grid.y - dyn_free_rows)
+    dynamic_chunks = dyn_chunks or table[-1]
 
     def program_config(chunks: tuple[int, int], grid: tuple[int, int]) -> ttnn.SDPAProgramConfig:
         return ttnn.SDPAProgramConfig(
@@ -152,7 +165,7 @@ def test_flux2_ring_sdpa_bench(
             persistent_output_buffer_v=ccl.get_ag_ping_pong_buffer(fv.shape, 2, sp_axis, capacity=capacity),
             joint_strategy="rear",
             logical_n=logical_n,
-            program_config=program_config(table[-1], dynamic_grid),
+            program_config=program_config(dynamic_chunks, dynamic_grid),
             compute_kernel_config=compute_kernel_config,
             dim=2,
             multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(sp_axis),
@@ -175,7 +188,7 @@ def test_flux2_ring_sdpa_bench(
     logger.info(
         f"FLUX2_RING_SDPA {sp}x{tp} {side}x{side} {block} heads {heads} ({local_heads}/dev) "
         f"rows/dev {spatial_rows}+{prompt_rows}: tuned q{tuned_chunks[0]} k{tuned_chunks[1]} grid {tuned_grid}, "
-        f"dynamic q{table[-1][0]} k{table[-1][1]} grid {dynamic_grid}; wall tuned {t_tuned:.2f} ms, "
+        f"dynamic q{dynamic_chunks[0]} k{dynamic_chunks[1]} grid {dynamic_grid}; wall tuned {t_tuned:.2f} ms, "
         f"dynamic {t_dynamic:.2f} ms, dynamic/tuned {t_dynamic / t_tuned:.3f}{device}"
     )
 
