@@ -121,6 +121,109 @@ void kernel_main() {
     }
 }
 
+#elif MRS_ROLE == 1 && defined(MRS_L1ARR)
+// L1 arrivals: the port gathers each matmul core's summed span of the piece (rows 0..hv-1 of its slot, row stride nt)
+// into whole packets of <= PK tiles (a packet never spans two cores: the sender writes it into that core's zone on the
+// downstream chip), batches of up to BATCH packets under one barrier, `done` back per core after the barrier.
+void kernel_main() {
+    constexpr uint32_t cb_send = get_compile_time_arg_val(3);
+    constexpr uint32_t PK = get_compile_time_arg_val(4);
+    constexpr uint32_t L = get_compile_time_arg_val(5);
+    constexpr uint32_t BATCH = get_compile_time_arg_val(8);
+    constexpr uint32_t HS = MRS_HS;
+    constexpr uint32_t sem_base[2] = {MRS_SEM_BASE0, MRS_SEM_BASE0 + 1};
+    constexpr uint32_t TB = mrs::TB;
+    constexpr uint32_t MAX_PENDING = 64;
+
+    const uint32_t n_items = get_arg_val<uint32_t>(0);
+    if (n_items == 0) {
+        return;
+    }
+    const uint32_t link = get_arg_val<uint32_t>(3);
+    constexpr size_t items_idx = 5;
+    mrs::LaneGeo lanes[mrs::MAX_LANES];
+    mrs::parse_lanes(lanes);
+    uint32_t slot_base[2] = {0, 0};
+    uint32_t ready_cnt[2] = {0, 0};
+    uint32_t pkts = 0;  // packets pushed (batch alignment: a reservation never wraps the 2 x BATCH packet CB)
+    MaybeDeviceZoneScope("wk-rd");
+
+    for (uint32_t it = 0; it < n_items; ++it) {
+        const uint32_t w0 = get_arg_val<uint32_t>(items_idx + 2 * it);
+        const uint32_t lane = w0 & 1;
+        const uint32_t k = (w0 >> 1) & 0x7FF;
+        const mrs::LaneGeo& g = lanes[lane];
+        const mrs::Piece p = g.piece(k);
+        if (slot_base[lane] == 0) {
+            volatile tt_l1_ptr uint32_t* bp =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_base[lane]));
+            noc_semaphore_wait_min(bp, 1);
+            slot_base[lane] = *bp;
+        }
+        {
+            const uint32_t par = ready_cnt[lane] % HS;
+            volatile tt_l1_ptr uint32_t* rp =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MRS_SEM_READY0 + lane * HS + par));
+            noc_semaphore_wait_min(rp, mrs::share_cores(g, link, L) * (ready_cnt[lane] / HS + 1));
+            ready_cnt[lane]++;
+        }
+        const uint32_t slot = slot_base[lane] + (k % HS) * g.P * TB;
+        uint32_t pend_x[MAX_PENDING], pend_y[MAX_PENDING], npend = 0;
+        const uint32_t sem_done_addr = get_semaphore(MRS_SEM_DONE0 + p.grp);
+        auto flush_done = [&]() {
+            for (uint32_t i = 0; i < npend; ++i) {
+                noc_semaphore_inc(get_noc_addr(pend_x[i], pend_y[i], sem_done_addr), 1);
+            }
+            npend = 0;
+        };
+        uint32_t j = 0, cap = 0, wp = 0;  // packets in the open batch, its capacity, its write pointer
+        auto close_batch = [&]() {
+            if (j > 0) {
+                noc_async_read_barrier();
+                flush_done();
+                cb_push_back(cb_send, j * PK);
+                pkts += j;
+            }
+            j = 0;
+            cap = 0;
+        };
+        mrs::walk_share(
+            g,
+            p,
+            link,
+            L,
+            [&](uint32_t, uint32_t) {},
+            [&](uint32_t, uint32_t, uint32_t, uint32_t) {},
+            [&](uint32_t gi, uint32_t gj) {
+                const uint32_t hv = mrs::clamp_extent(p.h, gi * g.mt, g.mt);
+                const uint32_t wv = mrs::clamp_extent(p.w, gj * g.nt, g.nt);
+                const uint32_t span = (hv > 0 && wv > 0) ? (hv - 1) * g.nt + wv : 0;
+                const uint32_t cx = g.core_x(gi, gj), cy = g.core_y(gi, gj);
+                for (uint32_t off = 0; off < span; off += PK) {
+                    if (j == cap) {
+                        close_batch();
+                        cap = BATCH - pkts % BATCH;
+                        cb_reserve_back(cb_send, cap * PK);
+                        wp = get_write_ptr(cb_send);
+                    }
+                    const uint32_t t = (span - off) < PK ? (span - off) : PK;
+                    noc_async_read(get_noc_addr(cx, cy, slot + off * TB), wp + j * PK * TB, t * TB);
+                    ++j;
+                }
+                if (npend == MAX_PENDING) {
+                    noc_async_read_barrier();
+                    flush_done();
+                }
+                pend_x[npend] = cx;
+                pend_y[npend] = cy;
+                ++npend;
+            });
+        close_batch();
+        noc_async_read_barrier();
+        flush_done();
+    }
+}
+
 #else  // worker: port (1) or final (2)
 
 void kernel_main() {

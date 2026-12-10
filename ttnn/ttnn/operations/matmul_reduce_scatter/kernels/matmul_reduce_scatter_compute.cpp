@@ -18,6 +18,10 @@
 #if MRS_ROLE == 0
 #include "api/compute/matmul.h"
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
+#ifdef MRS_L1ARR
+#include "api/dataflow/circular_buffer.h"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
+#endif
 
 void kernel_main() {
     constexpr uint32_t cb_act = get_compile_time_arg_val(1);
@@ -39,9 +43,42 @@ void kernel_main() {
     using namespace compute_kernel_lib;
     const auto shape = MatmulBlockShape::of(mt / sbh, nt / sbw, sbh, sbw, kb, nkb);
     MaybeDeviceZoneScope("mm-matmul");
+#ifdef MRS_L1ARR
+    // L1 arrivals: a piece with an arrival (bit st of its common-arg mask: stream st landed in cb_arr[st], P tiles)
+    // gets its matmul packed bf16 into cb_mm, then own + arrival(s) in fp32 DEST into the handoff (same precision as
+    // the worker add it replaces). Both helpers reconfigure the data formats on every call.
+    constexpr uint32_t cb_mm = get_compile_time_arg_val(12);
+    constexpr uint32_t cb_a0 = get_compile_time_arg_val(13);
+    constexpr uint32_t cb_a1 = get_compile_time_arg_val(14);
+    constexpr uint32_t P = get_compile_time_arg_val(15);
+    CircularBuffer mm(cb_mm);
+    CircularBuffer interm_mm(l1_acc ? cb_interm : cb_mm);
+    DataflowBuffer d_mm(cb_mm), d_a0(cb_a0), d_a1(cb_a1), d_out(cb_out);
+    constexpr auto ashape = IterationShape::tiles(P).block_size(P);  // clamped to the DEST capacity
+    for (uint32_t k = 0; k < npieces; ++k) {
+        const uint32_t mask = get_common_arg_val<uint32_t>(k);
+        if (mask == 0) {
+            matmul_block<false, l1_acc, LastBlockTarget::Out, OutputCBLayout::TileRowMajor>(act, w, out, interm, shape);
+            continue;
+        }
+        matmul_block<false, l1_acc, LastBlockTarget::Out, OutputCBLayout::TileRowMajor>(act, w, mm, interm_mm, shape);
+        if (mask == 1) {
+            add<input(cb_mm), input(cb_a0), output(cb_out)>(ashape, d_mm, d_a0, d_out);
+        } else if (mask == 2) {
+            add<input(cb_mm), input(cb_a1), output(cb_out)>(ashape, d_mm, d_a1, d_out);
+        } else {
+            eltwise_chain(
+                ashape,
+                BinaryFpu<BinaryFpuOp::Add, input(cb_mm), input(cb_a0)>{d_mm, d_a0},
+                DestReuseBinary<BinaryFpuOp::Add, input(cb_a1), DestReuseType::DEST_TO_SRCA>{d_a1},
+                PackTile<output(cb_out)>{d_out});
+        }
+    }
+#else
     for (uint32_t k = 0; k < npieces; ++k) {
         matmul_block<false, l1_acc, LastBlockTarget::Out, OutputCBLayout::TileRowMajor>(act, w, out, interm, shape);
     }
+#endif
 }
 
 #else

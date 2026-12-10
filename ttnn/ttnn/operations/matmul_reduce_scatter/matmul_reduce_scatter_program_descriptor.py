@@ -42,6 +42,13 @@ FIDELITY_COST = {"LoFi": 0.5, "HiFi2": 1.0, "HiFi3": 1.5, "HiFi4": 2.0}
 LANE_DRAM_BYTES_PER_NS = 180.0  # DRAM read rate one lane's line senders reach (half the chip's)
 AUTO_KNOBS = True  # measured chunk / K-block rule (hand_mrs sweep); off = model + MAX_KB
 MIN_PIECE_WORK = 300  # auto: a piece's P x Kt (tile-K products per core) worth a chunk
+L1_ARRIVALS = True  # ring + pieces >= L1_MIN_P tiles: arrivals land in the matmul cores' L1 (adds there; ports only
+# forward; finals idle). Else the DRAM-scratch path (worker adds). Measured: line and small pieces lose (one packet per
+# core: P-tile packets instead of PK-tile ones on the links that carry the most).
+L1_MIN_P = 4
+L1_RES_MIN_KB = (
+    1  # with the landing zones in L1: an operand is resident only with a K-block of >= this (16 hurt GLM packed2)
+)
 CHUNKS_OVERRIDE = None  # int: force C (perf experiments); None = chunks_for()
 
 # ---- CB indices (semantic) ----
@@ -53,6 +60,9 @@ CB_OWN = 4  # worker: gathered own partial, PK tiles per packet
 CB_ARR_A = 5  # worker: arrival travelling East (port relays: its own direction)
 CB_ARR_B = 6  # worker: arrival travelling West (finals of a line / West lane)
 CB_SEND = 7  # worker: sum (or copy) to send / write
+CB_ARR0 = 8  # L1 arrivals: landing zone of stream 0 (ring: the lane's direction; line: East), matmul + port cores
+CB_ARR1 = 9  # L1 arrivals: landing zone of stream 1 (line: West)
+CB_MMOUT = 10  # L1 arrivals: the matmul's own bf16 partial of a piece that gets an arrival added
 
 # ---- program-local semaphore ids ----
 # matmul cores: 0..3 are the two Mcast channels (A, W); SEM_DONE after them
@@ -151,7 +161,19 @@ class Lane:
 
 
 def plan_geometry(
-    mesh_device, M, K, N, G, scatter_dim, a_tile_bytes, w_tile_bytes, num_links, chunks=None, fidelity="HiFi2"
+    mesh_device,
+    M,
+    K,
+    N,
+    G,
+    scatter_dim,
+    a_tile_bytes,
+    w_tile_bytes,
+    num_links,
+    chunks=None,
+    fidelity="HiFi2",
+    ring=True,
+    l1arr=False,
 ):
     """Lanes, chunk counts, lane rectangles and per-core blocks. Pure host arithmetic on device-read values."""
     Mt, Kt, Nt = M // 32, K // 32, N // 32
@@ -210,7 +232,19 @@ def plan_geometry(
         ]
         rows_const = len({(r[0], r[2]) for r in rects}) == 1
         cols_const = len({(r[1], r[3]) for r in rects}) == 1
-        fit = _fit_l1(mt, nt, Kt, a_tile_bytes, w_tile_bytes, rows_const, cols_const, kb_cap(P))
+        zone = ((1 if ring else 2) * (G - 1) * lane.npo + 1) * P * TB if l1arr else 0
+        fit = _fit_l1(
+            mt,
+            nt,
+            Kt,
+            a_tile_bytes,
+            w_tile_bytes,
+            rows_const,
+            cols_const,
+            kb_cap(P),
+            zone,
+            L1_RES_MIN_KB if l1arr else 1,
+        )
         if fit is None:
             return None
         kb, a_res, w_res = fit
@@ -277,7 +311,7 @@ def plan_geometry(
     return dict(Mt=Mt, Kt=Kt, Nt=Nt, bh=bh, bw=bw, lanes=lanes, worker_cells=worker_cells, gx=gx, gy=gy)
 
 
-def _fit_l1(mt, nt, Kt, ta, tw, rows_const, cols_const, max_kb=None):
+def _fit_l1(mt, nt, Kt, ta, tw, rows_const, cols_const, max_kb=None, extra=0, res_min_kb=1):
     """(kb, A resident, W resident) or None. An operand is resident (loaded once, re-pushed without data) when its
     rows / cols never change over the lane's pieces and its whole K fits; otherwise it streams double-buffered.
     Residency wins over a larger K-block (a streamed operand is re-read from DRAM every piece)."""
@@ -288,8 +322,10 @@ def _fit_l1(mt, nt, Kt, ta, tw, rows_const, cols_const, max_kb=None):
     kbs = sorted((d for d in range(1, min(max_kb or MAX_KB, Kt) + 1) if Kt % d == 0), reverse=True)
     for a_res, w_res in options:
         for kb in kbs:
+            if (a_res or w_res) and kb < min(Kt, res_min_kb):
+                break
             nkb = Kt // kb
-            common = (mt * nt * 4096 if nkb > 1 else 0) + HANDOFF_SLOTS * mt * nt * TB
+            common = (mt * nt * 4096 if nkb > 1 else 0) + HANDOFF_SLOTS * mt * nt * TB + extra
             a_b = mt * Kt * ta if a_res else 2 * mt * kb * ta
             w_b = Kt * nt * tw if w_res else W_DEPTH * kb * nt * tw
             if common + a_b + w_b <= L1_BUDGET:
@@ -423,6 +459,19 @@ def _global_semaphores(mesh_device, worker_set_key, worker_crs):
     return tuple(int(ttnn.get_global_semaphore_address(x)) for x in _GLOBAL_SEMS[key])
 
 
+_MM_SEMS = {}
+
+
+def _mm_arrival_semaphores(mesh_device, key, crs):
+    """Two arrival counters (streams 0 / 1) on every matmul core, the same address on every core and chip."""
+    k = (mesh_device.id(), key)
+    if k not in _MM_SEMS:
+        sems = tuple(ttnn.create_global_semaphore(mesh_device, crs, 0) for _ in range(2))
+        ttnn.synchronize_device(mesh_device)
+        _MM_SEMS[k] = sems
+    return tuple(int(ttnn.get_global_semaphore_address(x)) for x in _MM_SEMS[k])
+
+
 def _is_2d_fabric():
     return any(name == "FABRIC_2D" for name, _ in ttnn.get_fabric_kernel_defines("Linear"))
 
@@ -455,19 +504,20 @@ def build_plan(
     M, K, N = a_shape[-2], a_shape[-1], w_shape[-1]
     rows, cols = tuple(mesh_device.shape)
     G = (rows, cols)[cluster_axis]
-    geo = plan_geometry(
-        mesh_device,
-        M,
-        K,
-        N,
-        G,
-        scatter_dim,
-        ttnn.tile_size(a.dtype),
-        ttnn.tile_size(w.dtype),
-        num_links,
-        chunks,
-        fidelity,
-    )
+    args = (mesh_device, M, K, N, G, scatter_dim, ttnn.tile_size(a.dtype), ttnn.tile_size(w.dtype), num_links)
+    # L1 arrivals only where they win (measured): a ring, pieces of >= L1_MIN_P tiles per core, and landing zones that
+    # leave the plan's chunk count and residency as they are without them (else the DRAM-scratch path)
+    geo = plan_geometry(*args, chunks, fidelity, ring, False)
+    l1arr = False
+    if L1_ARRIVALS and ring and min(lane.P for lane in geo["lanes"]) >= L1_MIN_P:
+        try:
+            g1 = plan_geometry(*args, chunks, fidelity, ring, True)
+            key = lambda g: [(l.C, l.Co, l.a_res, l.w_res) for l in g["lanes"]]
+            if key(g1) == key(geo) and min(lane.P for lane in g1["lanes"]) >= L1_MIN_P:
+                geo, l1arr = g1, True
+        except ValueError:
+            pass
+    geo["l1arr"] = l1arr
     geo.update(M=M, K=K, N=N, G=G, ring=ring, L=num_links, scatter_dim=scatter_dim, cluster_axis=cluster_axis)
     return geo
 
@@ -476,6 +526,7 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
     mesh_device = a.device()
     rows, cols = tuple(mesh_device.shape)
     G, L, ring, sd, ca = geo["G"], geo["L"], geo["ring"], geo["scatter_dim"], geo["cluster_axis"]
+    use_l1 = geo.get("l1arr", False)
     Mt, Kt, Nt = geo["Mt"], geo["Kt"], geo["Nt"]
     lanes = geo["lanes"]
     PK = max(1, min(ttnn.get_tt_fabric_max_payload_size_bytes() // TB, 64))
@@ -539,6 +590,21 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
         e = ch["tables"][lane_idx][k]
         return share_tiles(lane_by[lane_idx], e[5], e[6], link, L)
 
+    def arr_mask(ch, li, k):
+        """L1 arrivals: bit st = piece k of lane li on chip ch gets an arrival in stream st."""
+        grp = ch["tables"][li][k][2]
+        if ring:
+            return 1 if k >= lane_by[li].npo else 0
+        s_ = ch["s"]
+        if grp == GROUP_PORT_E:
+            return 1 if s_ > 0 else 0
+        if grp == GROUP_PORT_W:
+            return 2 if s_ < G - 1 else 0
+        return (1 if _final_has(ch, EAST, G, ring, li) else 0) | (2 if _final_has(ch, WEST, G, ring, li) else 0)
+
+    def dst_stream(d):
+        return 0 if ring or d == EAST else 1
+
     def is_relay(ch, d, lane_idx, k):
         """Does chip ch receive this piece from upstream (direction d)?"""
         s, o = ch["s"], ch["tables"][lane_idx][k][0]
@@ -595,6 +661,27 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
     scratch_pages = _cdiv(total_slots, num_banks) * PK * num_banks
     scratch = scratch_factory(scratch_pages)
 
+    # L1 arrivals: zone tiles per stream (max over chips and lanes: one CB size, so one address everywhere)
+    zone_tiles = [0, 0]
+    for ch in chips.values():
+        for lane in lanes:
+            ms = [arr_mask(ch, lane.idx, k) for k in range(len(ch["tables"][lane.idx]))]
+            for st in (0, 1):
+                zone_tiles[st] = max(zone_tiles[st], sum((m >> st) & 1 for m in ms) * lane.P)
+    mm_rects = []
+    for lane in lanes:
+        x0, y0 = lane.rect[0], lane.rect[1]
+        xs_, ys_ = (lane.gn, lane.gm) if lane.orient == 0 else (lane.gm, lane.gn)
+        mm_rects.append((x0, y0, x0 + xs_ - 1, y0 + ys_ - 1))
+    mm_crs = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(r[0], r[1]), ttnn.CoreCoord(r[2], r[3])) for r in mm_rects]
+    )
+    msem = _mm_arrival_semaphores(mesh_device, tuple(mm_rects), mm_crs)
+    zone_crs = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(r[0], r[1]), ttnn.CoreCoord(r[2], r[3])) for r in mm_rects]
+        + [ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in port_cell.values()]
+    )
+
     a_ct = list(ttnn.TensorAccessorArgs(a).get_compile_time_args())
     w_ct = list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
     o_ct = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
@@ -615,7 +702,11 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
         ("MRS_SEM_READY0", str(SEM_READY[0])),
         ("MRS_SEM_BASE0", str(SEM_BASE[0])),
         ("MRS_SEM_DONE0", str(SEM_DONE_G[0])),
+        ("MRS_CB_ARR0", str(CB_ARR0)),
+        ("MRS_CB_ARR1", str(CB_ARR1)),
     ]
+    if use_l1:
+        plan_key += [("MRS_L1ARR", "1")]
 
     # lane table entry words (common runtime args): r0 | c0 << 16, h | w << 16 | group << 30
     def table_words(tab):
@@ -636,6 +727,11 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
         s = ch["s"]
         kernels, cbs, sems = [], [], []
         program = ttnn.ProgramDescriptor()
+        # landing zones first: the same L1 address on every matmul / port core of every chip (ports address the
+        # downstream core's zone through their own copy of the CB)
+        for idx_cb, zt in ((CB_ARR0, zone_tiles[0]), (CB_ARR1, zone_tiles[1])):
+            if zt > 0 and use_l1:
+                cbs.append(_cb(idx_cb, zt, TB, ttnn.bfloat16, zone_crs))
 
         # ---------------- matmul cores, per lane
         mcasts = []
@@ -656,6 +752,10 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
             ]
             if lane.nkb > 1:
                 cbs.append(_cb(CB_INTERM, lane.P, 4096, ttnn.float32, act_crs))
+            if use_l1:
+                cbs.append(_cb(CB_MMOUT, lane.P, TB, ttnn.bfloat16, act_crs))
+            masks = [arr_mask(ch, lane.idx, k) for k in range(len(ch["tables"][lane.idx]))]
+            roff, coff = (0, s * (Nt // G)) if sd == -1 else (s * (Mt // G), 0)
             tab = ch["tables"][lane.idx]
             tab_words = table_words(tab)
             # consumers of this lane's pieces, per link: (port E, port W, final)
@@ -695,7 +795,12 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
                         for cell in tgt:
                             v = virt(cell)
                             base_targets += [v.x, v.y]
-                    mm_writer_rt[x][y] = cons + [len(base_targets) // 2] + base_targets
+                    mm_writer_rt[x][y] = (
+                        cons
+                        + [len(base_targets) // 2]
+                        + base_targets
+                        + [gi, gj, o_addr, roff, coff, out_cols, msem[0], msem[1]]
+                    )
             reader_kernels = []
             for (a_send, w_send), members in groups.items():
                 rt = ttnn.RuntimeArgs()
@@ -739,8 +844,13 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
                         lane.sbh,
                         lane.sbw,
                         len(tab),
+                        CB_MMOUT,
+                        CB_ARR0,
+                        CB_ARR1,
+                        lane.P,
                     ],
                     runtime_args=[],
+                    common_runtime_args=masks,
                     defines=plan_key + [("MRS_ROLE", "0")],
                     config=mm_cfg,
                 )
@@ -749,9 +859,10 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
                 ttnn.KernelDescriptor(
                     kernel_source=WRITER,
                     core_ranges=act_crs,
-                    compile_time_args=[ROLE_MM, CB_HANDOFF, lane.P, SEM_DONE, lane.idx],
+                    compile_time_args=[ROLE_MM, CB_HANDOFF, lane.P, SEM_DONE, lane.idx, CB_ARR0, CB_ARR1, mt, nt]
+                    + o_ct,
                     runtime_args=mm_writer_rt,
-                    common_runtime_args=[len(tab)] + tab_words,
+                    common_runtime_args=[len(tab)] + tab_words + masks,
                     defines=plan_key + [("MRS_ROLE", "0")],
                     config=dm("RISCV_0", "NOC_1"),
                 )
@@ -795,7 +906,10 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
                 relay_flags.append(relay)
             # reader: [n_items, arr stream base, arr sem, scratch addr, items...]
             rd_rt[x][y] = [len(its), ch["stream_base"][("port", d, l)], s_addr, l, g_arr_a] + words
-            cp_rt[x][y] = [len(its)] + [((1 if rl else 0) | (n << 4)) for (rl, n) in zip(relay_flags, words[1::2])]
+            if use_l1:
+                cp_rt[x][y] = [0]  # L1 arrivals: the port forwards the matmul cores' sums as they are
+            else:
+                cp_rt[x][y] = [len(its)] + [((1 if rl else 0) | (n << 4)) for (rl, n) in zip(relay_flags, words[1::2])]
             # sender: destinations on the downstream chip
             dpos = downstream(d)
             dcoord = coord_of(r, c, dpos)
@@ -817,15 +931,29 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
             node = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
             dnode = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*dcoord))
             route = int(dnode.chip_id) if is_2d else 1
-            wr_rt[x][y] = (
-                [1, s_addr, g_ready, peer_opp.x, peer_opp.y, int(dnode.mesh_id), route]
-                + dest
-                + [ch["stream_base"][("port", d, l)], g_arr_a, len(its)]
-                + dwords
-            )
+            ordw, nord = [], {}
+            for li, k in its:
+                nord[li] = nord.get(li, 0) + 1
+                ordw.append(li | (k << 1) | (dst_stream(d) << 12) | ((nord[li] - 1) << 13))
+            if use_l1:
+                wr_rt[x][y] = (
+                    [1, g_ready, peer_opp.x, peer_opp.y, int(dnode.mesh_id), route, msem[0], msem[1], l]
+                    + [len(its)]
+                    + ordw
+                )
+            else:
+                wr_rt[x][y] = (
+                    [1, s_addr, g_ready, peer_opp.x, peer_opp.y, int(dnode.mesh_id), route]
+                    + dest
+                    + [ch["stream_base"][("port", d, l)], g_arr_a, len(its)]
+                    + dwords
+                )
             port_wr_cells.append((cell, node, dnode, links_of(coord, dcoord)[l]))
         for (li, l), cell in final_cell.items():
             x, y = cell
+            if use_l1:  # the matmul cores add the last arrival(s) and write the output themselves
+                rd_rt[x][y], cp_rt[x][y], wr_rt[x][y] = [0], [0], [0]
+                continue
             its = ch["final_items"][li]
             hE, hW = _final_has(ch, EAST, G, ring, li), _final_has(ch, WEST, G, ring, li)
             words = []

@@ -51,6 +51,25 @@ void kernel_main() {
         noc_async_write_barrier();
     }
     const uint32_t npieces = get_common_arg_val<uint32_t>(0);
+#ifdef MRS_L1ARR
+    // L1 arrivals: the upstream port writes piece k's arrival into this core's zone slot (stream st, its ordinal) and
+    // increments this core's counter msem[st]; landing = wait for the count, then credit the zone CB to the compute.
+    // A final piece (group FINAL) is written to the output pages from its handoff slot here (no final worker).
+    constexpr uint32_t cb_arr[2] = {get_compile_time_arg_val(5), get_compile_time_arg_val(6)};
+    constexpr uint32_t mt = get_compile_time_arg_val(7);
+    constexpr uint32_t nt = get_compile_time_arg_val(8);
+    constexpr auto o_args = TensorAccessorArgs<9>();
+    constexpr uint32_t TB = mrs::TB;
+    const uint32_t ia = 7 + 2 * nbase;
+    const uint32_t gi = get_arg_val<uint32_t>(ia), gj = get_arg_val<uint32_t>(ia + 1);
+    const uint32_t o_addr = get_arg_val<uint32_t>(ia + 2);
+    const uint32_t roff = get_arg_val<uint32_t>(ia + 3), coff = get_arg_val<uint32_t>(ia + 4);
+    const uint32_t out_cols = get_arg_val<uint32_t>(ia + 5);
+    const uint32_t msem[2] = {get_arg_val<uint32_t>(ia + 6), get_arg_val<uint32_t>(ia + 7)};
+    const auto O = TensorAccessor(o_args, o_addr, TB);
+    const uint32_t slot0 = get_read_ptr(cb_out);  // piece k sits at slot0 + (k % HS) * P tiles
+    uint32_t landed[2] = {0, 0};
+#endif
     volatile tt_l1_ptr uint32_t* done[3];
     for (uint32_t g = 0; g < 3; ++g) {
         done[g] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MRS_SEM_DONE0 + g));
@@ -79,8 +98,41 @@ void kernel_main() {
         if (k - popped == HS) {
             pop_oldest(true);  // every slot is waiting for a consumer: free the oldest before piece k can be packed
         }
+#ifdef MRS_L1ARR
+        const uint32_t mask = get_common_arg_val<uint32_t>(1 + 2 * npieces + k);
+        for (uint32_t st = 0; st < 2; ++st) {
+            if ((mask >> st) & 1) {
+                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(msem[st]), landed[st] + 1);
+                cb_reserve_back(cb_arr[st], P);
+                cb_push_back(cb_arr[st], P);
+                landed[st]++;
+            }
+        }
+#endif
         cb_wait_front(cb_out, (k - popped + 1) * P);
         const uint32_t grp = grp_of(k);
+#ifdef MRS_L1ARR
+        if (grp == 2) {
+            const mrs::Piece p =
+                mrs::piece_from(get_common_arg_val<uint32_t>(1 + 2 * k), get_common_arg_val<uint32_t>(2 + 2 * k));
+            const uint32_t hv = mrs::clamp_extent(p.h, gi * mt, mt);
+            const uint32_t wv = mrs::clamp_extent(p.w, gj * nt, nt);
+            const uint32_t slot = slot0 + (k % HS) * P * TB;
+            for (uint32_t a = 0; a < hv; ++a) {
+                const uint32_t row = p.r0 + gi * mt + a - roff;
+                const uint32_t col0 = p.c0 + gj * nt - coff;
+                for (uint32_t b = 0; b < wv; ++b) {
+                    noc_async_write(slot + (a * nt + b) * TB, O.get_noc_addr(row * out_cols + col0 + b), TB);
+                }
+            }
+            noc_async_write_barrier();
+            cnt[grp]++;
+            *done[grp] = *done[grp] + 1;  // this core is its own final consumer
+            while (popped <= k && pop_oldest(false)) {
+            }
+            continue;
+        }
+#endif
         const uint32_t par = cnt[grp] % HS;
         cnt[grp]++;
         noc_semaphore_inc(get_noc_addr(cx[grp], cy[grp], get_semaphore(MRS_SEM_READY0 + lane * HS + par)), 1);
@@ -90,7 +142,117 @@ void kernel_main() {
     while (popped < npieces) {
         pop_oldest(true);
     }
+#ifdef MRS_L1ARR
+    for (uint32_t st = 0; st < 2; ++st) {  // re-arm the arrival counters (global semaphores)
+        if (landed[st] > 0) {
+            noc_semaphore_inc(get_noc_addr(msem[st]), 0u - landed[st]);
+        }
+    }
+#endif
     noc_async_atomic_barrier();
+}
+
+#elif MRS_ROLE == 1 && defined(MRS_L1ARR)
+using namespace tt::tt_fabric;
+
+// L1 arrivals: the port only forwards. Per item (lane, piece k, downstream stream st, ordinal o), per matmul core of
+// this link's share: the core's summed span (rows 0..hv-1 of its P-tile slot, row stride nt) in packets of <= PK
+// tiles, each written to the same core on the downstream chip at its zone slot o (zone address = this core's own copy
+// of the zone CB: the zones sit at one address everywhere); the core's last packet is a fused write + increment of its
+// arrival counter (a header-only increment when the core holds no valid tile of the piece).
+void kernel_main() {
+    constexpr uint32_t cb_send = get_compile_time_arg_val(3);
+    constexpr uint32_t PK = get_compile_time_arg_val(4);
+    constexpr uint32_t L = get_compile_time_arg_val(5);
+    constexpr uint32_t TB = mrs::TB;
+
+    size_t a = 0;
+    const uint32_t active = get_arg_val<uint32_t>(a++);
+    if (!active) {
+        return;
+    }
+    const uint32_t ready_sem = get_arg_val<uint32_t>(a++);
+    const uint32_t peer_x = get_arg_val<uint32_t>(a++);
+    const uint32_t peer_y = get_arg_val<uint32_t>(a++);
+    const uint32_t dst_mesh = get_arg_val<uint32_t>(a++);
+    const uint32_t route = get_arg_val<uint32_t>(a++);
+    const uint32_t msem[2] = {get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1)};
+    a += 2;
+    const uint32_t link = get_arg_val<uint32_t>(a++);
+    const uint32_t n_items = get_arg_val<uint32_t>(a++);
+    const size_t items_idx = a;
+    a += n_items;
+    auto conn = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);
+    mrs::LaneGeo lanes[mrs::MAX_LANES];
+    mrs::parse_lanes(lanes);
+    const uint32_t zbase[2] = {get_write_ptr(MRS_CB_ARR0), get_write_ptr(MRS_CB_ARR1)};
+
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::allocate_header();
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* sig = PacketHeaderPool::allocate_header();
+    const ccl_routing_utils::line_unicast_route_info_t rinfo{
+        .dst_mesh_id = static_cast<uint16_t>(dst_mesh), .dst_chip_id = static_cast<uint16_t>(route)};
+    ccl_routing_utils::fabric_set_line_unicast_route(hdr, rinfo);
+    ccl_routing_utils::fabric_set_line_unicast_route(sig, rinfo);
+
+    {
+        MaybeDeviceZoneScope("port-ready");
+        conn.open();
+        sig->to_noc_unicast_atomic_inc(
+            NocUnicastAtomicIncCommandHeader{get_noc_addr(peer_x, peer_y, ready_sem), 1, true});
+        conn.wait_for_empty_write_slot();
+        conn.send_payload_flush_blocking_from_address((uint32_t)sig, sizeof(PACKET_HEADER_TYPE));
+        volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_sem);
+        noc_semaphore_wait_min(ready, 1);
+        noc_semaphore_inc(get_noc_addr(ready_sem), 0u - 1u);
+        noc_async_atomic_barrier();
+    }
+
+    MaybeDeviceZoneScope("port-send");
+    for (uint32_t it = 0; it < n_items; ++it) {
+        const uint32_t word = get_arg_val<uint32_t>(items_idx + it);
+        const mrs::LaneGeo& g = lanes[word & 1];
+        const mrs::Piece p = g.piece((word >> 1) & 0x7FF);
+        const uint32_t st = (word >> 12) & 1;
+        const uint32_t base_dst = zbase[st] + (word >> 13) * g.P * TB;
+        mrs::walk_share(
+            g,
+            p,
+            link,
+            L,
+            [&](uint32_t, uint32_t) {},
+            [&](uint32_t, uint32_t, uint32_t, uint32_t) {},
+            [&](uint32_t gi, uint32_t gj) {
+                const uint32_t hv = mrs::clamp_extent(p.h, gi * g.mt, g.mt);
+                const uint32_t wv = mrs::clamp_extent(p.w, gj * g.nt, g.nt);
+                const uint32_t span = (hv > 0 && wv > 0) ? (hv - 1) * g.nt + wv : 0;
+                const uint32_t cx = g.core_x(gi, gj), cy = g.core_y(gi, gj);
+                const uint64_t sem_noc = get_noc_addr(cx, cy, msem[st]);
+                if (span == 0) {
+                    sig->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{sem_noc, 1, true});
+                    conn.wait_for_empty_write_slot();
+                    conn.send_payload_flush_blocking_from_address((uint32_t)sig, sizeof(PACKET_HEADER_TYPE));
+                    return;
+                }
+                for (uint32_t off = 0; off < span; off += PK) {
+                    const uint32_t t = (span - off) < PK ? (span - off) : PK;
+                    cb_wait_front(cb_send, PK);
+                    const uint32_t src = get_read_ptr(cb_send);
+                    const uint64_t dst = get_noc_addr(cx, cy, base_dst + off * TB);
+                    if (off + t >= span) {
+                        hdr->to_noc_fused_unicast_write_atomic_inc(
+                            NocUnicastAtomicIncFusedCommandHeader{dst, sem_noc, 1, true}, t * TB);
+                    } else {
+                        hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, t * TB);
+                    }
+                    conn.wait_for_empty_write_slot();
+                    conn.send_payload_without_header_non_blocking_from_address(src, t * TB);
+                    conn.send_payload_flush_non_blocking_from_address((uint32_t)hdr, sizeof(PACKET_HEADER_TYPE));
+                    noc_async_writes_flushed();
+                    cb_pop_front(cb_send, PK);
+                }
+            });
+    }
+    conn.close();
 }
 
 #elif MRS_ROLE == 1
