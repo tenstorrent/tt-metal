@@ -1,0 +1,220 @@
+
+writer_issue_cost  arch=BH  (per-write ns = (T - T_nowrite) / N)
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  nowrite            0 ns
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  baseline           0 ns      0.0 ns/write
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  onepkt             0 ns      0.0 ns/write  x0.00
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  stateful           0 ns      0.0 ns/write  x0.00
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  walk               0 ns      0.0 ns/write  x0.00
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  walkstate          0 ns      0.0 ns/write  x0.00
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  statebatch         0 ns      0.0 ns/write  x0.00
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  walkstatebatch         0 ns      0.0 ns/write  x0.00
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  accbatch           0 ns      0.0 ns/write  x0.00
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  nowrite            0 ns
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  baseline           0 ns      0.0 ns/write
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  onepkt             0 ns      0.0 ns/write  x0.00
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  stateful           0 ns      0.0 ns/write  x0.00
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  walk               0 ns      0.0 ns/write  x0.00
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  walkstate          0 ns      0.0 ns/write  x0.00
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  statebatch         0 ns      0.0 ns/write  x0.00
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  walkstatebatch         0 ns      0.0 ns/write  x0.00
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  accbatch           0 ns      0.0 ns/write  x0.00
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  nowrite            0 ns
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  baseline           0 ns      0.0 ns/write
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  onepkt             0 ns      0.0 ns/write  x0.00
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  stateful           0 ns      0.0 ns/write  x0.00
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  walk               0 ns      0.0 ns/write  x0.00
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  walkstate          0 ns      0.0 ns/write  x0.00
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  statebatch         0 ns      0.0 ns/write  x0.00
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  walkstatebatch         0 ns      0.0 ns/write  x0.00
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  accbatch           0 ns      0.0 ns/write  x0.00
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  nowrite            0 ns
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  baseline           0 ns      0.0 ns/write
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  onepkt             0 ns      0.0 ns/write  x0.00
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  stateful           0 ns      0.0 ns/write  x0.00
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  walk               0 ns      0.0 ns/write  x0.00
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  walkstate          0 ns      0.0 ns/write  x0.00
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  statebatch         0 ns      0.0 ns/write  x0.00
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  walkstatebatch         0 ns      0.0 ns/write  x0.00
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  accbatch           0 ns      0.0 ns/write  x0.00
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  nowrite            0 ns
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  baseline           0 ns      0.0 ns/write
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  onepkt             0 ns      0.0 ns/write  x0.00
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  stateful           0 ns      0.0 ns/write  x0.00
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  walk               0 ns      0.0 ns/write  x0.00
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  walkstate          0 ns      0.0 ns/write  x0.00
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  statebatch         0 ns      0.0 ns/write  x0.00
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  walkstatebatch         0 ns      0.0 ns/write  x0.00
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  accbatch           0 ns      0.0 ns/write  x0.00
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  nowrite            0 ns
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  baseline           0 ns      0.0 ns/write
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  onepkt             0 ns      0.0 ns/write  x0.00
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  stateful           0 ns      0.0 ns/write  x0.00
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  walk               0 ns      0.0 ns/write  x0.00
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  walkstate          0 ns      0.0 ns/write  x0.00
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  statebatch         0 ns      0.0 ns/write  x0.00
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  walkstatebatch         0 ns      0.0 ns/write  x0.00
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  accbatch           0 ns      0.0 ns/write  x0.00
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  nowrite            0 ns
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  baseline           0 ns      0.0 ns/write
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  onepkt             0 ns      0.0 ns/write  x0.00
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  stateful           0 ns      0.0 ns/write  x0.00
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  walk               0 ns      0.0 ns/write  x0.00
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  walkstate          0 ns      0.0 ns/write  x0.00
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  statebatch         0 ns      0.0 ns/write  x0.00
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  walkstatebatch         0 ns      0.0 ns/write  x0.00
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  accbatch           0 ns      0.0 ns/write  x0.00
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  nowrite            0 ns
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  baseline           0 ns      0.0 ns/write
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  onepkt             0 ns      0.0 ns/write  x0.00
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  stateful           0 ns      0.0 ns/write  x0.00
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  walk               0 ns      0.0 ns/write  x0.00
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  walkstate          0 ns      0.0 ns/write  x0.00
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  statebatch         0 ns      0.0 ns/write  x0.00
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  walkstatebatch         0 ns      0.0 ns/write  x0.00
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  accbatch           0 ns      0.0 ns/write  x0.00
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  nowrite            0 ns
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  baseline           0 ns      0.0 ns/write
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  onepkt             0 ns      0.0 ns/write  x0.00
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  stateful           0 ns      0.0 ns/write  x0.00
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  walk               0 ns      0.0 ns/write  x0.00
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  walkstate          0 ns      0.0 ns/write  x0.00
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  statebatch         0 ns      0.0 ns/write  x0.00
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  walkstatebatch         0 ns      0.0 ns/write  x0.00
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  accbatch           0 ns      0.0 ns/write  x0.00
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  nowrite            0 ns
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  baseline           0 ns      0.0 ns/write
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  onepkt             0 ns      0.0 ns/write  x0.00
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  stateful           0 ns      0.0 ns/write  x0.00
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  walk               0 ns      0.0 ns/write  x0.00
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  walkstate          0 ns      0.0 ns/write  x0.00
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  statebatch         0 ns      0.0 ns/write  x0.00
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  walkstatebatch         0 ns      0.0 ns/write  x0.00
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  accbatch           0 ns      0.0 ns/write  x0.00
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  nowrite            0 ns
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  baseline           0 ns      0.0 ns/write
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  onepkt             0 ns      0.0 ns/write  x0.00
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  stateful           0 ns      0.0 ns/write  x0.00
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  walk               0 ns      0.0 ns/write  x0.00
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  walkstate          0 ns      0.0 ns/write  x0.00
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  statebatch         0 ns      0.0 ns/write  x0.00
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  walkstatebatch         0 ns      0.0 ns/write  x0.00
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  accbatch           0 ns      0.0 ns/write  x0.00
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  nowrite            0 ns
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  baseline           0 ns      0.0 ns/write
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  onepkt             0 ns      0.0 ns/write  x0.00
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  stateful           0 ns      0.0 ns/write  x0.00
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  walk               0 ns      0.0 ns/write  x0.00
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  walkstate          0 ns      0.0 ns/write  x0.00
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  statebatch         0 ns      0.0 ns/write  x0.00
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  walkstatebatch         0 ns      0.0 ns/write  x0.00
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  accbatch           0 ns      0.0 ns/write  x0.00
+
+writer_issue_cost  arch=BH  (per-write ns = (T - T_nowrite) / N)
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  nowrite           13 ns
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  baseline       18614 ns     36.3 ns/write
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  onepkt         18614 ns     36.3 ns/write  x1.00
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  stateful       21280 ns     41.5 ns/write  x0.87
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  walk           16789 ns     32.8 ns/write  x1.11
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  walkstate      15661 ns     30.6 ns/write  x1.19
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  statebatch     18772 ns     36.6 ns/write  x0.99
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  walkstatebatch     12770 ns     24.9 ns/write  x1.46
+  c1_p512_l1           C=  1 N= 512 P=  512 l1    F=16  accbatch       16486 ns     32.2 ns/write  x1.13
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  nowrite           69 ns
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  baseline        4878 ns     37.6 ns/write
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  onepkt          4883 ns     37.6 ns/write  x1.00
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  stateful        5547 ns     42.8 ns/write  x0.88
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  walk            4481 ns     34.5 ns/write  x1.09
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  walkstate       4242 ns     32.6 ns/write  x1.15
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  statebatch      4929 ns     38.0 ns/write  x0.99
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  walkstatebatch      3521 ns     27.0 ns/write  x1.39
+  c8_p512_l1           C=  8 N= 128 P=  512 l1    F=16  accbatch        4348 ns     33.4 ns/write  x1.12
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  nowrite           78 ns
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  baseline        4874 ns     37.5 ns/write
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  onepkt          4864 ns     37.4 ns/write  x1.00
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  stateful        5567 ns     42.9 ns/write  x0.87
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  walk            4485 ns     34.4 ns/write  x1.09
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  walkstate       4228 ns     32.4 ns/write  x1.16
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  statebatch      4937 ns     38.0 ns/write  x0.99
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  walkstatebatch      3495 ns     26.7 ns/write  x1.40
+  c8_p256_l1           C=  8 N= 128 P=  256 l1    F=16  accbatch        4345 ns     33.3 ns/write  x1.12
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  nowrite           52 ns
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  baseline        5085 ns     39.3 ns/write
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  onepkt          5102 ns     39.5 ns/write  x1.00
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  stateful        5744 ns     44.5 ns/write  x0.88
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  walk            4734 ns     36.6 ns/write  x1.07
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  walkstate       4522 ns     34.9 ns/write  x1.13
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  statebatch      5130 ns     39.7 ns/write  x0.99
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  walkstatebatch      4317 ns     33.3 ns/write  x1.18
+  c8_p2048_l1          C=  8 N= 128 P= 2048 l1    F=16  accbatch        4673 ns     36.1 ns/write  x1.09
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  nowrite           99 ns
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  baseline        4715 ns     36.1 ns/write
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  onepkt          4734 ns     36.2 ns/write  x1.00
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  stateful        4925 ns     37.7 ns/write  x0.96
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  walk            4259 ns     32.5 ns/write  x1.11
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  walkstate       4098 ns     31.2 ns/write  x1.15
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  statebatch      4321 ns     33.0 ns/write  x1.09
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  walkstatebatch      3472 ns     26.4 ns/write  x1.37
+  c8_p512_dram         C=  8 N= 128 P=  512 dram  F=16  accbatch        4190 ns     32.0 ns/write  x1.13
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  nowrite           67 ns
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  baseline        6867 ns     53.1 ns/write
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  onepkt          6862 ns     53.1 ns/write  x1.00
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  stateful        6872 ns     53.2 ns/write  x1.00
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  walk            6846 ns     53.0 ns/write  x1.00
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  walkstate       6855 ns     53.0 ns/write  x1.00
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  statebatch      6875 ns     53.2 ns/write  x1.00
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  walkstatebatch      6857 ns     53.0 ns/write  x1.00
+  c8_p2048_dram        C=  8 N= 128 P= 2048 dram  F=16  accbatch        6860 ns     53.1 ns/write  x1.00
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  nowrite          161 ns
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  baseline        1055 ns     89.4 ns/write
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  onepkt          1059 ns     89.8 ns/write  x1.00
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  stateful        1076 ns     91.5 ns/write  x0.98
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  walk            1025 ns     86.4 ns/write  x1.03
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  walkstate       1087 ns     92.6 ns/write  x0.97
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  statebatch      1064 ns     90.3 ns/write  x0.99
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  walkstatebatch      1094 ns     93.3 ns/write  x0.96
+  c110_p512_l1         C=110 N=  10 P=  512 l1    F=8  accbatch        1034 ns     87.3 ns/write  x1.02
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  nowrite          164 ns
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  baseline        2281 ns    211.7 ns/write
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  onepkt          2267 ns    210.3 ns/write  x1.01
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  stateful        2272 ns    210.8 ns/write  x1.00
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  walk            2304 ns    214.0 ns/write  x0.99
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  walkstate       2290 ns    212.6 ns/write  x1.00
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  statebatch      2223 ns    205.9 ns/write  x1.03
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  walkstatebatch      2225 ns    206.1 ns/write  x1.03
+  c110_p512_dram       C=110 N=  10 P=  512 dram  F=8  accbatch        2321 ns    215.7 ns/write  x0.98
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  nowrite           44 ns
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  baseline        4304 ns     33.3 ns/write
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  onepkt          4284 ns     33.1 ns/write  x1.00
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  stateful        5247 ns     40.6 ns/write  x0.82
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  walk            4182 ns     32.3 ns/write  x1.03
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  walkstate       3905 ns     30.2 ns/write  x1.10
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  statebatch      4604 ns     35.6 ns/write  x0.93
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  walkstatebatch      3253 ns     25.1 ns/write  x1.33
+  c8_p512_l1_noflush   C=  8 N= 128 P=  512 l1    F=0  accbatch        4016 ns     31.0 ns/write  x1.07
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  nowrite           70 ns
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  baseline        5041 ns     38.8 ns/write
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  onepkt          5036 ns     38.8 ns/write  x1.00
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  stateful        5713 ns     44.1 ns/write  x0.88
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  walk            4607 ns     35.4 ns/write  x1.10
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  walkstate       4376 ns     33.6 ns/write  x1.15
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  statebatch      5109 ns     39.4 ns/write  x0.99
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  walkstatebatch      3667 ns     28.1 ns/write  x1.38
+  c8_p512_l1_f8        C=  8 N= 128 P=  512 l1    F=8  accbatch        4512 ns     34.7 ns/write  x1.12
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  nowrite           69 ns
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  baseline        8048 ns     62.3 ns/write
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  onepkt          8072 ns     62.5 ns/write  x1.00
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  stateful        7864 ns     60.9 ns/write  x1.02
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  walk            8056 ns     62.4 ns/write  x1.00
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  walkstate       7787 ns     60.3 ns/write  x1.03
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  statebatch      7293 ns     56.4 ns/write  x1.10
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  walkstatebatch      7211 ns     55.8 ns/write  x1.12
+  c8_p512_shard        C=  8 N= 128 P=  512 shard F=16  accbatch        7507 ns     58.1 ns/write  x1.07
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  nowrite           13 ns
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  baseline        6805 ns    424.5 ns/write
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  onepkt          6794 ns    423.8 ns/write  x1.00
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  stateful        6794 ns    423.8 ns/write  x1.00
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  walk            6788 ns    423.4 ns/write  x1.00
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  walkstate       6793 ns    423.8 ns/write  x1.00
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  statebatch      6793 ns    423.8 ns/write  x1.00
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  walkstatebatch      6793 ns    423.8 ns/write  x1.00
+  c1_p32k_l1           C=  1 N=  16 P=32768 l1    F=8  accbatch        6793 ns    423.8 ns/write  x1.00
