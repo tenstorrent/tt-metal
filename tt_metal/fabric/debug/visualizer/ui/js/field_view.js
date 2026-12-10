@@ -120,16 +120,13 @@ function renderL1Decoded(decoded) {
     return renderPlainValue(decoded);
 }
 
-// A value from the decoded file: an enumerator as its name, a NoC coordinate as (x, y), a struct as a nested list, a
-// short list inline. A value whose key names an address shows in hex.
+// A value from the decoded file: a NoC coordinate as (x, y), a struct as a nested list, a short list inline; an
+// enumerator is its name already. A value whose key names an address shows in hex.
 export function renderPlainValue(value, key = "") {
     if (value === null || value === undefined) return element("span", { className: "faint" }, "null");
     if (typeof value === "number" && /address|addr$/.test(key)) return formatHex(value);
     if (typeof value !== "object") return String(value);
     if (!Array.isArray(value) && Object.keys(value).length === 2 && "x" in value && "y" in value) return `(${value.x}, ${value.y})`;
-    if (!Array.isArray(value) && "name" in value && "value" in value && Object.keys(value).length === 2) {
-        return element("span", {}, String(value.name), element("span", { className: "faint" }, ` (${value.value})`));
-    }
     if (Array.isArray(value)) {
         if (value.every((item) => item === null || typeof item !== "object") && value.length <= 16) return `[${value.join(", ")}]`;
         return element("details", { className: "nested" }, element("summary", {}, `${value.length} elements`),

@@ -55,7 +55,7 @@ function renderRouterPart(model, router, area, routing, copyIndex, copy, onSelec
     const state = area?.decoded?.value ?? null;
     const rows = [];
     rows.push(["state_manager", state
-        ? element("span", {}, `state ${state.state?.name ?? state.state?.value ?? "?"}, command ${state.command?.name ?? state.command?.value ?? "?"}`)
+        ? element("span", {}, `state ${state.state ?? "?"}, command ${state.command ?? "?"}`)
         : element("span", { className: "faint" }, area ? "not read" : "no routing_table area")]);
     if (copy) {
         const copies = routing.copies.length;
