@@ -7,7 +7,7 @@ import math
 
 import numpy as np
 import pytest
-from helpers.gguf_records import FORMATS, level_table, random_blocks, records
+from helpers.gguf_records import _IDS, FORMATS, level_table, random_blocks, records
 
 LEVEL_TABLE_BYTES = {
     "IQ2_XXS": 512,
@@ -21,8 +21,12 @@ LEVEL_TABLE_BYTES = {
 
 
 def test_formats_from_header():
-    """FORMATS takes its ids and layouts from the header: one entry per format, ids 1 .. 25."""
-    assert sorted(f.id for f in FORMATS.values()) == list(range(1, 26))
+    """FORMATS takes its ids and layouts from the header: one entry per format of the header, ids 1 .. 25."""
+    assert (
+        sorted(f.id for f in FORMATS.values())
+        == sorted(_IDS.values())
+        == list(range(1, 26))
+    )
 
 
 @pytest.mark.parametrize("name", list(FORMATS))
