@@ -8,10 +8,9 @@
 #include <enchantum/enchantum.hpp>
 #include <reflect>
 #include <hostdevcommon/fabric_common.h>
-#include <hostdevcommon/fabric_router_stream_tables.h>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/overloaded.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <llrt/tt_cluster.hpp>
 #include <algorithm>
 #include <array>

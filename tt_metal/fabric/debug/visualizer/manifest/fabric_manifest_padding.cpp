@@ -10,7 +10,7 @@
 #include <type_traits>
 #include <variant>
 
-#include <hostdevcommon/fabric_router_stream_tables.h>
+#include <hostdevcommon/fabric_common.h>
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"

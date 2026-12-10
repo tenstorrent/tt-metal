@@ -13,7 +13,7 @@
 
 #include <gtest/gtest.h>
 #include <hostdevcommon/fabric_common.h>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 
 #include <filesystem>
