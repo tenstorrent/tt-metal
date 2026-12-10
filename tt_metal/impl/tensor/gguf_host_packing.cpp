@@ -323,7 +323,8 @@ uint8_t* group_planes(
         default: TT_THROW("{} is not a plane format", type);
     }
     const int parts = int(f.group_tiles / f.page_tiles);
-    std::array<uint32_t, 320> words{};                              // the largest codes part, Q5_K's
+    std::array<uint32_t, 320> words{};  // the largest codes part, Q5_K's
+    TT_ASSERT(f.code_bytes <= sizeof(words), "{}: the codes part is larger than its buffer", type);
     const int scale_at = parts == 1 || type == GGUF_MXFP4 ? 1 : 0;  // the codes parts before the scale rows
     for (int i = 0; i <= parts; ++i) {
         if (i == scale_at) {
@@ -675,17 +676,23 @@ uint8_t* group_iq1_m(const TileRows& t, int64_t g, uint8_t* out) {
     return out;
 }
 
-// The pages of an [K, N] tensor from its GGUF blocks (N rows of K / block_elems blocks), page (g, nt) at page index
-// g * N / 32 + nt: K group g of N tile nt.
+// Record (g, nt), K group g of N tile nt, is record g % R of page (g / R, nt), R = gguf_records_per_page: Q4_0 / Q4_1
+// pages hold consecutive K groups.
+int64_t record_index(int64_t g, int64_t nt, int64_t n_tiles, int64_t R) {
+    const int64_t page = g / R * n_tiles + nt;
+    return page * R + g % R;
+}
+
+// The pages of an [K, N] tensor from its GGUF blocks (N rows of K / block_elems blocks).
 void pack_page_bits(DataType type, const uint8_t* blocks, int64_t K, int64_t N, uint8_t* pages) {
     const GgufTraits& f = gguf_traits(type);
     const CodePlanes p = planes_of(type, int(f.block_elems));
     const size_t row_bytes = size_t(K / f.block_elems) * f.block_bytes;
-    const int64_t groups = K / f.page_height(), n_tiles = N / 32;
+    const int64_t groups = K / f.page_height(), n_tiles = N / 32, R = gguf_records_per_page(type, K);
     for (int64_t nt = 0; nt < n_tiles; ++nt) {
         const TileRows t{blocks + 32 * nt * row_bytes, row_bytes, f.block_bytes};
         for (int64_t g = 0; g < groups; ++g) {
-            uint8_t* page = pages + (g * n_tiles + nt) * f.page_bytes();
+            uint8_t* page = pages + record_index(g, nt, n_tiles, R) * f.page_bytes();
             uint8_t* end = nullptr;
             switch (type) {
                 case GGUF_IQ2_XXS: end = group_iq2_xxs(t, g, page); break;
@@ -713,9 +720,11 @@ struct BitTable {
 };
 
 const BitTable& bit_table(DataType type) {
-    static std::array<BitTable, 25> tables;
-    static std::array<std::once_flag, 25> once;
-    const int index = static_cast<int>(type) - static_cast<int>(GGUF_Q8_0);
+    constexpr int kFirst = static_cast<int>(GGUF_Q8_0);
+    constexpr size_t kFormats = static_cast<int>(GGUF_TQ1_0) - kFirst + 1;
+    static std::array<BitTable, kFormats> tables;
+    static std::array<std::once_flag, kFormats> once;
+    const int index = static_cast<int>(type) - kFirst;
     std::call_once(once[index], [type, &table = tables[index]] {
         const GgufTraits& f = gguf_traits(type);
         table.unit_k = std::lcm(int64_t(f.page_height()), int64_t(f.block_elems));
@@ -748,7 +757,7 @@ void unpack_page_bits(DataType type, const uint8_t* pages, int64_t K, int64_t N,
     const BitTable& table = bit_table(type);
     const size_t row_bytes = size_t(K / f.block_elems) * f.block_bytes;
     const size_t unit_row_bytes = size_t(table.unit_k / f.block_elems) * f.block_bytes;
-    const int64_t n_tiles = N / 32, unit_pages = table.unit_k / f.page_height();
+    const int64_t n_tiles = N / 32, unit_pages = table.unit_k / f.page_height(), R = gguf_records_per_page(type, K);
     std::fill(blocks, blocks + N * row_bytes, 0);
     for (int64_t nt = 0; nt < n_tiles; ++nt) {
         for (int64_t u = 0; u < K / table.unit_k; ++u) {
@@ -756,7 +765,7 @@ void unpack_page_bits(DataType type, const uint8_t* pages, int64_t K, int64_t N,
             for (size_t i = 0; i < table.source.size(); ++i) {
                 const int64_t page = u * unit_pages + int64_t(i / (8 * f.page_bytes()));
                 const size_t bit = i % (8 * f.page_bytes());
-                const uint8_t v = pages[(page * n_tiles + nt) * f.page_bytes() + bit / 8] >> (bit % 8) & 1;
+                const uint8_t v = pages[record_index(page, nt, n_tiles, R) * f.page_bytes() + bit / 8] >> (bit % 8) & 1;
                 const uint32_t j = table.source[i];
                 rows[(j / 8) / unit_row_bytes * row_bytes + (j / 8) % unit_row_bytes] |= uint8_t(v << (j % 8));
             }
@@ -807,9 +816,8 @@ void unpack_pages(DataType type, const uint8_t* pages, int64_t K, int64_t N, uin
 // expanded TQ1_0 tensor holds TQ2_0's page of the same trits.
 
 struct ExpandedTile {
-    const std::uint16_t* table;  // the level table
-    uint32_t entries;            // its grid entries
-    uint32_t index_offset;       // the index words in a codes part
+    const std::vector<int32_t>* grid;  // level code -> grid index, -1 for codes of no entry
+    uint32_t index_offset;             // the index words in a codes part
     uint32_t index_bytes;
     uint32_t head;  // bytes of the decoder's L1 page before the index words
     uint32_t tail;  // bytes of the decoder's bits after them
@@ -821,9 +829,18 @@ ExpandedTile expanded_tile(DataType source) {
     const auto tile = [](auto format) {
         using F = decltype(format);
         constexpr ckernel::gguf::PageLayout L = gg::page_layout<F::value>();
+        static const std::vector<int32_t> grid = [] {
+            const std::uint16_t* table = gg::level_table<F::value>();
+            std::vector<int32_t> inverse(1 << 16, -1);
+            for (uint32_t i = 0; i < gg::table_entries<F::value>(); ++i) {
+                const std::uint16_t code = table[i];
+                TT_FATAL(inverse[code] < 0, "GGUF level table: grid entries {} and {} share a code", inverse[code], i);
+                inverse[code] = int32_t(i);
+            }
+            return inverse;
+        }();
         return ExpandedTile{
-            gg::level_table<F::value>(),
-            gg::table_entries<F::value>(),
+            &grid,
             gg::index_offset<F::value>() - L.code_offset,
             4 * gg::index_words<F::value>(),
             gg::index_offset<F::value>(),
@@ -831,6 +848,7 @@ ExpandedTile expanded_tile(DataType source) {
             [](const uint8_t* part, uint8_t* levels) {
                 constexpr ckernel::gguf::PageLayout layout = gg::page_layout<F::value>();
                 uint32_t words[108] = {};  // the largest codes part, IQ3_S's
+                static_assert(layout.code_bytes <= sizeof(words));
                 std::memcpy(words, part, layout.code_bytes);
                 uint32_t codes[128];
                 gg::lookup_grid<F::value>(
@@ -850,25 +868,6 @@ ExpandedTile expanded_tile(DataType source) {
         case GGUF_IQ1_M: return tile(std::integral_constant<gg::Format, gg::Format::IQ1_M>{});
         default: TT_THROW("{} has no expanded codebook layout", source);
     }
-}
-
-// Code -> grid index of a level table, -1 for codes of no entry.
-const std::vector<int32_t>& grid_of_code(const std::uint16_t* table, uint32_t entries) {
-    static std::mutex mutex;
-    static std::vector<std::pair<const std::uint16_t*, std::vector<int32_t>>> inverses;
-    const std::lock_guard<std::mutex> lock(mutex);
-    for (const auto& [t, inverse] : inverses) {
-        if (t == table) {
-            return inverse;
-        }
-    }
-    std::vector<int32_t> inverse(1 << 16, -1);
-    for (uint32_t i = 0; i < entries; ++i) {
-        TT_FATAL(inverse[table[i]] < 0, "GGUF level table: grid entries {} and {} share a code", inverse[table[i]], i);
-        inverse[table[i]] = int32_t(i);
-    }
-    inverses.emplace_back(table, std::move(inverse));
-    return inverses.back().second;
 }
 
 // GGUF pages of `source` <-> its expanded pages; `pages` pages.
@@ -893,7 +892,7 @@ void expand_pages(DataType source, const uint8_t* in, size_t pages, uint8_t* out
 void compact_pages(DataType source, const uint8_t* in, size_t pages, uint8_t* out) {
     const GgufTraits& f = gguf_traits(source);
     const ExpandedTile x = expanded_tile(source);
-    const std::vector<int32_t>& grid = grid_of_code(x.table, x.entries);
+    const std::vector<int32_t>& grid = *x.grid;
     const uint32_t scale_bytes = 64 * f.scale_rows;
     std::vector<uint8_t> l1(f.code_offset + f.code_bytes);
     std::vector<uint8_t> check(f.code_offset);
@@ -1010,21 +1009,6 @@ std::pair<int64_t, int64_t> gguf_shape(const TensorSpec& spec) {
     return {K, N};
 }
 
-// Records in K-group-major order (record (g, nt) at g * n_tiles + nt, pack_pages) <-> the tensor's pages of
-// gguf_records_per_page records each: page (g / R, nt) holds records g of N tile nt consecutively.
-void group_records(DataType type, int64_t K, int64_t N, const uint8_t* in, uint8_t* out, bool to_pages) {
-    const GgufTraits& f = gguf_traits(type);
-    const int64_t R = gguf_records_per_page(type, K), groups = K / f.page_height(), n_tiles = N / 32;
-    const size_t record = f.page_bytes();
-    for (int64_t g = 0; g < groups; ++g) {
-        for (int64_t nt = 0; nt < n_tiles; ++nt) {
-            const size_t flat = size_t(g * n_tiles + nt) * record;
-            const size_t paged = (size_t((g / R) * n_tiles + nt) * R + g % R) * record;
-            std::memcpy(out + (to_pages ? paged : flat), in + (to_pages ? flat : paged), record);
-        }
-    }
-}
-
 }  // namespace
 
 namespace experimental {
@@ -1046,11 +1030,7 @@ HostTensor from_gguf(ttsl::Span<const std::byte> blocks, const TensorSpec& spec)
     const auto* in = reinterpret_cast<const uint8_t*>(blocks.data());
     std::vector<uint32_t> pages(spec.compute_packed_buffer_size_bytes() / sizeof(uint32_t));
     auto* out = reinterpret_cast<uint8_t*>(pages.data());
-    if (!is_gguf_expanded(type) && gguf_records_per_page(type, K) > 1) {
-        std::vector<uint8_t> flat(pages.size() * sizeof(uint32_t));
-        pack_pages(type, in, K, N, flat.data());
-        group_records(type, K, N, flat.data(), out, true);
-    } else if (!is_gguf_expanded(type)) {
+    if (!is_gguf_expanded(type)) {
         pack_pages(type, in, K, N, out);
     } else if (source == GGUF_TQ1_0) {
         const size_t count = bytes / 54;
@@ -1084,11 +1064,7 @@ std::vector<std::byte> to_gguf(const HostTensor& tensor) {
     std::vector<std::byte> blocks(size_t(N) * size_t(K / f.block_elems) * f.block_bytes);
     const auto* in = reinterpret_cast<const uint8_t*>(pages.data());
     auto* out = reinterpret_cast<uint8_t*>(blocks.data());
-    if (!is_gguf_expanded(type) && gguf_records_per_page(type, K) > 1) {
-        std::vector<uint8_t> flat(pages.size());
-        group_records(type, K, N, in, flat.data(), false);
-        unpack_pages(type, flat.data(), K, N, out);
-    } else if (!is_gguf_expanded(type)) {
+    if (!is_gguf_expanded(type)) {
         unpack_pages(type, in, K, N, out);
     } else if (source == GGUF_TQ1_0) {
         const size_t count = blocks.size() / 54;
