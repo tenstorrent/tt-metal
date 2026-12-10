@@ -3,18 +3,25 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // EP-4 combine (ep4_layer.build_combine), port (one fabric connection: a direction of the mesh row and a link). The
-// adders write partial rows into their slots of this core's ring (NSL a adder) and raise their flag word (rows
-// written); the port sends each row, in each adder's order, round robin over its feeders (the adders whose token
-// range sends it rows; one that is done leaves the scan, so a pass costs a load a feeder still sending), as a fabric
-// write into P page t S5 + CS of the home chip (the descriptor after the row: t | home << 16), up to PIPE packets in
-// flight (a header each, from this port's header ring); once a packet has left L1, its adder's credit (rows of it
-// retired, into its credit word for this port). E4C_NB 0: the in-flight packets are retired together by a blocking
-// flush when PIPE are out or a pass finds no row; 1: each is retired by the NoC's sent-write counter once it has left,
-// without blocking. Done once every feeder's end word (rows + 1) is in and every row sent; then, per home it sent n
-// rows to, one atomic increment by n of the home's counter for this chip (the gate core's word CS: the home pass waits
-// for it), flushed: the last router waits for every write it delivered to be acknowledged first, and every row of this
-// connection to that home took the same path ahead of it, so the counter counts landed rows. Start: flags and ends
-// zeroed, then + 1 on every adder's semaphore 0 (the adders wait for every port's).
+// adders write partial rows into their slots of this core's ring (NSL a feeder, at its feeder index) and raise their
+// flag word (rows written); the port sends every ready row of a feeder, in the adder's order, round robin over its
+// feeders (the adders whose token range sends it rows; one that is done leaves the scan, so a pass costs a load a
+// feeder still sending), as a fabric write into P page t S5 + CS of the home chip (the descriptor after the row: t |
+// home << 16), up to PIPE packets in flight (a header each, from this port's header ring); once a packet has left
+// L1, its adder's credit (rows of it retired, into its credit word for this port; one write for a run of an adder's
+// packets). E4C_NB 0: the in-flight packets are retired together by a blocking flush when PIPE are out or a pass
+// finds no row; 1: each is retired by the NoC's sent-write counter once it has left, without blocking. Done once
+// every feeder's end word (rows + 1) is in and every row sent; then, per home it sent n rows to, one atomic
+// increment by n of the home's counter for this chip (the gate core's word CS: the home pass waits for it), flushed:
+// the last router waits for every write it delivered to be acknowledged first, and every row of this connection to
+// that home took the same path ahead of it, so the counter counts landed rows. Start: flags and ends zeroed, then +
+// 1 on every adder's semaphore 0 (the adders wait for every port's).
+// E4C_PULL (L1 address of the retired counts, NA words): no credit writes; each adder reads its count from there.
+// E4C_RELAY (ring reduce; E4C_R_ADDR the relay rows R, E4C_RCNT the adders' relay counters, L1): a row whose
+// descriptor has bit 18 is a partial for the 1-hop relay chip (bits 16-17), written with its 16-B descriptor (the
+// tag the relay's reader checks) to its R page side TX + t (pages of row + 64 B; side 0 if the relay is CS + 1, else
+// 1); bits 19-22 > 0: fused with that increment of counter (side, this port's link) on
+// the relay's adder at the feeder's core, after the write is acknowledged. CT: TensorAccessorArgs(R) after P's.
 // Diagnostics: E4C_SYN n sends, before the go, n rows to every home this port serves (rows of the right link parity,
 // into P rows the real ones overwrite later on the same path; E4C_SYN_L1: into that L1 address of the home's core at
 // this port's position instead), flushed every PIPE; E4C_NOSEND: rows retired without being sent.
@@ -51,6 +58,12 @@ using namespace tt::tt_fabric::mesh::experimental;
 #ifndef E4C_NOSEND
 #define E4C_NOSEND 0
 #endif
+#ifndef E4C_PULL
+#define E4C_PULL 0
+#endif
+#ifndef E4C_RELAY
+#define E4C_RELAY 0
+#endif
 
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 
@@ -66,6 +79,10 @@ void kernel_main() {
     constexpr uint32_t cnt = get_compile_time_arg_val(8);
     constexpr uint32_t acred = get_compile_time_arg_val(9);
     constexpr auto pargs = TensorAccessorArgs<10>();
+#if E4C_RELAY
+    constexpr auto rargs = TensorAccessorArgs<pargs.next_compile_time_args_offset()>();
+    const auto rs = TensorAccessor(rargs, E4C_R_ADDR, row_bytes + 64);
+#endif
     constexpr uint32_t PIPE = E4C_PIPE, HDRB = 256;
     static_assert(sizeof(PACKET_HEADER_TYPE) <= HDRB && PIPE >= 1 && PIPE <= 16);
 
@@ -166,14 +183,16 @@ void kernel_main() {
     const uint64_t cnt_noc = get_noc_addr(gxy & 0xFF, gxy >> 8, cnt + CS * 16);
     // (in L1 after the header ring: rows sent / retired an adder, the feeders still sending)
     uint32_t* sent = reinterpret_cast<tt_l1_ptr uint32_t*>(E4C_HDR + (4 * PIPE + 1) * HDRB);
-    uint32_t* ret = sent + NA;
-    uint32_t* act = ret + NA;
+    volatile tt_l1_ptr uint32_t* ret = sent + NA;  // (E4C_PULL: the adders read these)
+    uint32_t* act = sent + 2 * NA;
+    uint32_t* fpos = act + NA;  // (an adder's feeder index: its NSL slots in the ring)
     for (uint32_t k = 0; k < NA; ++k) {
         sent[k] = 0;
         ret[k] = 0;
     }
     for (uint32_t j = 0; j < NF; ++j) {
         act[j] = get_arg_val<uint32_t>(arg_idx + 4 + j);
+        fpos[act[j]] = j;
     }
     uint32_t nact = NF, nsent = 0, t_space = 0, t_idle = 0, t_ret = 0, nh[4] = {0, 0, 0, 0};
     uint32_t t_hdr = 0, t_send = 0, t_cred = 0, npass = 0;
@@ -191,11 +210,18 @@ void kernel_main() {
         }
         const uint32_t c0 = wall();
         const uint32_t sc = NOC_STATUS_READ_REG(noc_index, NIU_MST_NONPOSTED_WR_REQ_SENT);
+        uint32_t lk = NA;
         while (qh != qt && (all || static_cast<int32_t>(sc - q_snap[qh % PIPE]) >= 0)) {
             const uint32_t k = q_k[qh % PIPE];
+            if (!E4C_PULL && lk != NA && lk != k) {
+                noc_inline_dw_write(adder_at(lk, acred + me_port * 16), ret[lk]);
+            }
             ++ret[k];
-            noc_inline_dw_write(adder_at(k, acred + me_port * 16), ret[k]);
+            lk = k;
             ++qh;
+        }
+        if (!E4C_PULL && lk != NA) {
+            noc_inline_dw_write(adder_at(lk, acred + me_port * 16), ret[lk]);
         }
         t_cred += wall() - c0;
     };
@@ -220,42 +246,60 @@ void kernel_main() {
                 continue;
             }
             ++j;
-            if (sent[k] - ret[k] >= NSL) {
-                continue;
-            }
-            if (qt - qh == PIPE) {
-                const uint32_t s0 = wall();
-                while (qt - qh == PIPE) {
-                    retire(false);
+            while (f > sent[k] && sent[k] - ret[k] < NSL) {
+                if (qt - qh == PIPE) {
+                    const uint32_t s0 = wall();
+                    while (qt - qh == PIPE) {
+                        retire(false);
+                    }
+                    t_ret += wall() - s0;
                 }
-                t_ret += wall() - s0;
-            }
-            const uint32_t h0 = wall();
-            const uint32_t src = ring + (k * NSL + sent[k] % NSL) * SLOTB;
-            const uint32_t d = w(src + row_bytes), t = d & 0xFFFF, home = d >> 16;
-            volatile tt_l1_ptr PACKET_HEADER_TYPE* hd = hdr(home, qt % PIPE);
-            hd->to_noc_unicast_write(
-                tt::tt_fabric::NocUnicastCommandHeader{
-                    tt::tt_fabric::addrgen_detail::get_noc_address(ps, t * S5 + CS, 0)},
-                row_bytes);
-            const uint32_t s0 = wall();
-            t_hdr += s0 - h0;
-#if !E4C_NOSEND
-            conn.wait_for_empty_write_slot();
-            const uint32_t s1 = wall();
-            t_space += s1 - s0;
-            conn.send_current_slot_non_blocking(src, row_bytes, reinterpret_cast<uint32_t>(hd));
-            t_send += wall() - s1;
+                const uint32_t h0 = wall();
+                const uint32_t src = ring + (fpos[k] * NSL + sent[k] % NSL) * SLOTB;
+                const uint32_t d = w(src + row_bytes), t = d & 0xFFFF, home = (d >> 16) & 3;
+                volatile tt_l1_ptr PACKET_HEADER_TYPE* hd = hdr(home, qt % PIPE);
+                uint32_t prow = 1;  // (a row of P: counted for the home's gate)
+#if E4C_RELAY
+                if ((d >> 18) & 1) {
+                    // (a partial for the relay chip "home" (1 hop): R page side TX + t, side 0 if the relay is CS + 1;
+                    // inc > 0: then, once the write is acknowledged, + inc on counter (side, link) of the relay's adder
+                    // k: the same core and token range as this row's adder)
+                    const uint32_t side = home == (CS + 1) % 4 ? 0 : 1, inc = (d >> 19) & 15;
+                    const uint64_t dst = tt::tt_fabric::addrgen_detail::get_noc_address(rs, side * E4C_TX + t, 0);
+                    if (inc) {
+                        hd->to_noc_fused_unicast_write_atomic_inc(
+                            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                                dst, adder_at(k, E4C_RCNT + (side * 2 + my_link) * 16), inc, true},
+                            row_bytes + 16);
+                    } else {
+                        hd->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst}, row_bytes + 16);
+                    }
+                    prow = 0;
+                } else
 #endif
-            q_k[qt % PIPE] = k;
-            q_snap[qt % PIPE] = noc_nonposted_writes_num_issued[noc_index];
-            ++qt;
-            ++nh[home];
-            ++sent[k];
-            ++nsent;
-            any = true;
-            if (!E4C_NB && qt - qh == PIPE) {
-                retire(true);
+                hd->to_noc_unicast_write(
+                    tt::tt_fabric::NocUnicastCommandHeader{
+                        tt::tt_fabric::addrgen_detail::get_noc_address(ps, t * S5 + CS, 0)},
+                    row_bytes);
+                const uint32_t s0 = wall();
+                t_hdr += s0 - h0;
+#if !E4C_NOSEND
+                conn.wait_for_empty_write_slot();
+                const uint32_t s1 = wall();
+                t_space += s1 - s0;
+                conn.send_current_slot_non_blocking(src, row_bytes + (prow ? 0 : 16), reinterpret_cast<uint32_t>(hd));
+                t_send += wall() - s1;
+#endif
+                q_k[qt % PIPE] = k;
+                q_snap[qt % PIPE] = noc_nonposted_writes_num_issued[noc_index];
+                ++qt;
+                nh[home] += prow;
+                ++sent[k];
+                ++nsent;
+                any = true;
+                if (!E4C_NB && qt - qh == PIPE) {
+                    retire(true);
+                }
             }
         }
         if (!any) {

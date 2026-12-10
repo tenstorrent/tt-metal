@@ -12,7 +12,10 @@
 //      holding >= 1 of its experts: counted per c into core 0's EXPW words (atomic adds), written to the ready counts'
 //      page words EPC + 1 + c - the partials the home pass waits for from chip c.
 //   B. Every token's run record (128-B page g of runs: 0 base, 1 count, 2 the last local expert in stream order, 3 g,
-//      4 + j the pair's gate weight, 16 + j its local expert), posted. Records (2 words: g | le << 17, O row) to le's
+//      4 + j the pair's gate weight, 16 + j its local expert, 28 relay), posted. E4L_RELAY (ring reduce): where this
+//      chip relays the opposite chip's partial of g (relay_of) and that chip holds >= 1 of g's experts, word 28 = 1
+//      and the count is one more (the relayed row, last); a home token's chip mask moves the opposite chip's bit to
+//      the relay's (relay_mask), so the ready counts are the rows each chip's ports deliver. Records (2 words: g | le << 17, O row) to le's
 //      owner, plus one ready record (g | last << 17, READY) a token with local pairs to its last expert's owner; the
 //      exchange as wsr_exchange.hpp's (counts, offsets, runs into the owners' record buffers, arrivals).
 //   C. Owner: per local expert its token list (xbuf rows: piece t / SP's rows from (t / SP) NSP, chip (RB + home)'s
@@ -38,6 +41,16 @@ FORCE_INLINE volatile tt_l1_ptr T* p(uint32_t a) {
 }
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 constexpr uint32_t PAD = 0xFFFFFFFFu, READY = 0xFFFFFFFEu;
+#ifndef E4L_RELAY
+#define E4L_RELAY 0
+#endif
+// (ring reduce, ep4_layer.relay_of: home h's partial from the opposite chip h + 2 goes through the neighbour h + 1 for
+// even t, h + 3 for odd t, which adds it to its own)
+FORCE_INLINE uint32_t relay_of(uint32_t h, uint32_t t) { return (h + 1 + 2 * (t & 1)) % 4; }
+FORCE_INLINE uint32_t relay_mask(uint32_t cm, uint32_t t, uint32_t h) {
+    const uint32_t src = (h + 2) % 4;
+    return (cm >> src) & 1 ? (cm & ~(1u << src)) | 1u << relay_of(h, t) : cm;
+}
 }  // namespace
 
 void kernel_main() {
@@ -142,6 +155,9 @@ void kernel_main() {
             for (uint32_t k = 0; k < K; ++k) {
                 cm |= 1u << (row[16 + k] / EPC);
             }
+#if E4L_RELAY
+            cm = relay_mask(cm, g % TX, CS);
+#endif
             for (uint32_t c = 0; c < CG; ++c) {
                 exp_c[c] += (cm >> c) & 1;
             }
@@ -224,8 +240,17 @@ void kernel_main() {
         if (n) {
             put(g | last << 17, READY, last / EPO);
         }
+        uint32_t rel = 0;
+#if E4L_RELAY
+        if (g % TX < T && relay_of(g / TX, g % TX) == CS) {  // (this chip adds the opposite chip's partial)
+            const uint32_t src = (g / TX + 2) % 4;
+            for (uint32_t k = 0; k < K; ++k) {
+                rel |= row[16 + k] / EPC == src;
+            }
+        }
+#endif
         rr[0] = orow;
-        rr[1] = n;
+        rr[1] = n + rel;
         rr[2] = last;
         rr[3] = g;
         for (uint32_t j = n; j < 12; ++j) {
@@ -234,6 +259,10 @@ void kernel_main() {
         }
         for (uint32_t j = 28; j < 32; ++j) {
             rr[j] = 0;
+        }
+        rr[28] = rel;
+        if (rel) {
+            rr[4 + n] = 0x3F800000u;  // (the relayed row's weight 1.0; n < 12: the opposite chip holds one of the K)
         }
         noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(rstage + (i % 32) * 128, rs.get_noc_addr(g), 128);
         if (i % 32 == 31) {

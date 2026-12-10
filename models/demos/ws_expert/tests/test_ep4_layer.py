@@ -47,6 +47,7 @@ from models.demos.ws_expert.ep4_layer import (
     lane_cfgs,
     lane_program,
     lane_tables,
+    wss,
     lists_outputs,
     make_inputs,
     o_rows,
@@ -694,7 +695,7 @@ def test_ep4_layer(mesh_device, routing):
     reps = int(os.environ.get("EP4_REPS", "3"))
     cfg, lane, l5 = lane_cfgs(mesh, lc, G, l5kw=l5_env())
     T, pos = lane_tables(mesh, cfg, lane)
-    tab_t = tables_tensor(mesh, T["tabs"])
+    tab_t = tables_tensor(mesh, T["tabs"])  # (the same table tensor for the stream: schedule.tables_tensor)
     clk = aiclk_mhz(0)
     # inputs and every phase's state
     host, dev = make_inputs(mesh, lc, routing)
@@ -711,11 +712,19 @@ def test_ep4_layer(mesh_device, routing):
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
     )
-    scfg = SCfg(T=n, H=H, IS=lc.IS, S=S5, KSH=C)
+    res = dispatch_resources(mesh, lc)
+    # EP4_DSH=1: the shared expert beside the dispatch - its clusters clear of the dispatch's port cores, the two run at
+    # once under port_subdevices (sub-device 0 the ports, 1 the rest) as one phase, "disp+shared"
+    dsh = os.environ.get("EP4_DSH") == "1"
+    if dsh:
+        from models.demos.ws_expert.ep4_layer import port_cores_xy, port_subdevices
+
+        scfg = SCfg(T=n, H=H, IS=lc.IS, S=S5, KSH=C, layout="rows", avoid=tuple(port_cores_xy(res)))
+    else:
+        scfg = SCfg(T=n, H=H, IS=lc.IS, S=S5, KSH=C)
     w13_t, w2s_t = shared_weights(mesh, scfg, w1, w3, w2)
     hout = head_outputs(mesh, lc)
     grp = grp_tensor(mesh, lc)
-    res = dispatch_resources(mesh, lc)
     xbuf0 = xbuf_tensor(mesh, lc, host["x"])
     pos_t = pos_tensor(mesh, pos)
     louts = lists_outputs(mesh, lc)
@@ -756,6 +765,10 @@ def test_ep4_layer(mesh_device, routing):
             ttnn.synchronize_device(mesh)
             state["counts"] = [(c_.reshape(-1).to(torch.int64) & 0xFFFFFFFF) for c_ in per_chip(louts["counts"])]
         Ms = lambda ci: [int(v) for v in state["counts"][ci]]
+        if wss():
+            from models.demos.weight_streaming.stream import stream_span_us
+
+            return [b[2]], lambda ci: stream_span_us(b[2], ci, clk)
         return [b[2]], lambda ci: chip_time(cfg, Ms(ci), T, ci, ttnn.get_device_tensors(b[2])[ci], x0=512)[3] / clk
 
     def ph_shared():
@@ -799,13 +812,33 @@ def test_ep4_layer(mesh_device, routing):
         run_free(b, keep=[cnt_t, b[2]])
         return [b[2]], lambda ci: span_us([b[2]], ci, clk)
 
+    def dsh_pair(b):
+        """The shared expert (built b) and the dispatch, enqueued back to back under the sub-devices."""
+        ttnn.generic_op(b[1], b[0])
+        ph_disp()
+
+    def ph_dsh():
+        if "mgr" not in state:  # (the dispatch's programs and persistent words before any sub-device manager)
+            ph_disp()
+            ttnn.synchronize_device(mesh)
+            state["mgr"] = port_subdevices(mesh, res, 0)[0]
+        b = build_shared(mesh, scfg, dev["x_rm"], w13_t, w2s_t, P)
+        mesh.load_sub_device_manager(state["mgr"])
+        try:
+            dsh_pair(b)
+            ttnn.synchronize_device(mesh)
+        finally:
+            mesh.clear_loaded_sub_device_manager()
+        free_l1(b[1])
+
     def ph_head_t():
         b = head_program(mesh, lc, dev, hout)
         run_free(b, keep=[b[2]])
         return [b[2]], lambda ci: router_span_us(b[2], ci, clk)["end"]
 
-    phases = [("head", ph_head_t), ("exchange", ph_exch), ("dispatch", ph_disp), ("lists", ph_lists)]
-    phases += [("experts", ph_experts), ("shared", ph_shared), ("combine", ph_comb), ("home", ph_home)]
+    phases = [("head", ph_head_t), ("exchange", ph_exch), ("dispatch", ph_dsh if dsh else ph_disp), ("lists", ph_lists)]
+    phases += [("experts", ph_experts)] + ([] if dsh else [("shared", ph_shared)])
+    phases += [("combine", ph_comb), ("home", ph_home)]
     dev_ms = {}
     ys = []
     for it in range(max(2, reps)):
@@ -825,6 +858,15 @@ def test_ep4_layer(mesh_device, routing):
     # the ttnn ops alone, traced (stateless)
     dev_ms["exchange"] = [traced(mesh, ph_exch, warm=5, meas=5)]
     dev_ms["dispatch"] = [traced(mesh, ph_disp, warm=5, meas=5)]
+    if dsh:
+        b = build_shared(mesh, scfg, dev["x_rm"], w13_t, w2s_t, P)
+        mesh.load_sub_device_manager(state["mgr"])
+        try:
+            dev_ms["disp+shared"] = [traced(mesh, lambda: dsh_pair(b), warm=5, meas=5)]
+        finally:
+            mesh.clear_loaded_sub_device_manager()
+        free_l1(b[1])
+        mesh.remove_sub_device_manager(state["mgr"])
     clk2 = aiclk_mhz(0)
     # y against torch on sampled tokens of every chip (the device's routing and gate weights)
     ntok = int(os.environ.get("EP4_TOKENS", "32"))
@@ -844,6 +886,9 @@ def test_ep4_layer(mesh_device, routing):
         yref = (acc + ref.shared(ch, toks).to(torch.bfloat16).float()).to(torch.bfloat16)
         pccs[ch] = pcc(ys[1][ch][toks].float(), yref.float())
     order = ["head", "exchange", "dispatch", "lists", "experts", "shared", "combine", "home"]
+    if dsh:  # (the dispatch alone stays in the log, outside the sum)
+        order = ["head", "exchange", "disp+shared", "lists", "experts", "combine", "home"]
+        logger.info(f"EP4 dsh: dispatch alone {statistics.median(dev_ms['dispatch']):.3f} ms (traced)")
     med = {k: round(statistics.median(dev_ms[k]), 3) for k in order}
     logger.info(
         f"EP4 layer SUMMARY {routing} {LEN} (n {n}) G {G}: y min PCC per chip {[round(v, 5) for v in pccs.values()]}; "

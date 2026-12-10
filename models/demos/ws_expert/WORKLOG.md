@@ -2097,3 +2097,185 @@ Run dirs jobs/run/devbox/20261209-12*-comb1 .. 20261209-131854-comb11.
   88 ns, scan) and the connection's ~20 GB/s sit just under that. Next levers: O across all 8 banks for the combine
   (an experts trade), credits every other row (2 slots an adder, feeder-indexed ring), the port's adder-facing work on
   its idle BRISC.
+
+### Combine follow-ups (2026-12-09 evening, c02u08, 130 W, AICLK 1350; G 4, EP4_OSIDE 2, uniform; uncommitted)
+
+Variants are run with EP4_COMBVAR against one layer's inputs. combine ms is the max over chips, two passes; y is bit-identical in every variant.
+
+Scripts are jobs/cmds/comb_nbuf.sh, comb_sptb.sh, comb_pq.sh and comb_pull.sh. Run dirs: jobs/run/devbox/20261209-153839-comb_nbuf, -154541-comb_sptb, -162442-comb_pq, -163119-comb_pull.
+
+- **split is now off by default (COMB_SPLIT 0).** It rewrites this chip's X action in the fabric header's route bytes (`route_buffer[E4C_MESH_Y + CS]` ^ EAST|WEST). That couples the combine to the 2D codec's layout. The fabric API offers a direction-chosen route only for one hop.
+- **The per-grid-row gradient of adder finish times was run-table starvation, not O reads.**
+  - Each adder reads its run table as ~339 reads of 128 B on NOC0. The first adders to get their table start O reads with NBUF 8 x 7.7 KB in flight, which starves the others' table reads; top grid rows waited up to ~2.2 ms.
+  - `tbar` (a barrier: every adder's table in before any O read) has all tables in by ~85 us and removes the gradient.
+  - It does not move the combine time. The adders' O reads are the limit either way.
+  - Stamp 55 is the barrier exit; the reader's start is not stamped.
+
+| variant (aperm 1) | 302K | 1M |
+|---|---|---|
+| split 0, nbuf 8 / 4 / 2 / 1 | 3.72 / 3.65 / 3.68 / 3.76 | 12.23-12.25 / 12.03-12.07 / 12.10-12.12 / - |
+| split 0, nbuf 8 / 4 + tbar | 3.69 / 3.69 | 12.17-12.20 / 12.06-12.08 |
+| split 1 (+ tbar, + nbuf 4 tbar) | 3.65-3.69 (3.69, 3.66-3.67) | 12.06-12.07 (12.04-12.08, 12.09-12.10) |
+
+- **The port loop's per-row cost was cut; the combine did not move.**
+  - `lsel`: an adder's rows for a direction go on one link, by (me >> 2 ^ me) & 1. A first try by me & 1 correlated with the home under aperm 1 and put 8 rows on one port: 6.9 / 22.8 ms.
+  - `nsl 2`: slots per feeder. The ring is indexed by feeder position, and a port sends every ready row of a feeder per visit (both now default).
+  - `pull`: the adder reads its credit from the port's L1, so the port writes no credits.
+  - Port credit time went 683 -> 155 us at 302K and ~2250 -> 520 us at 1M; port idle rose to ~1.4 ms at 1M.
+
+| variant (aperm 1) | 302K | 1M |
+|---|---|---|
+| split 1 | 3.65 | 12.06-12.10 |
+| split 1 + lsel + nsl 2 | 3.65-3.69 | 12.10-12.14 |
+| split 1 + pull | 3.66 | 12.09 |
+| split 1 + lsel + nsl 2 + pull | 3.64 | 12.06-12.14 |
+| split 0 + pull | 3.67-3.70 | 12.16-12.18 |
+| split 0 + lsel + nsl 2 (+ pull) | 3.75 (3.77) | 12.31-12.36 (12.36) |
+
+- **Three limits sit at the same time: ~3.65 ms at 302K and ~12.1 at 1M.**
+  - split 0: the two busy connections run at ~20 GB/s.
+  - split 1: the port's RISC at ~0.5 us a row.
+  - The adders' O reads: ~875 MB a chip at 302K from 6 of 8 banks, ~240 GB/s.
+  - With the port's cost cut, the O reads are what's left. Next: O across all 8 banks (an experts-layout change).
+
+### Stage 9: the experts with the NoC swap and linked h multicast (2026-12-10, in progress)
+
+- **Why.** The lane in hub mode (`l5h_*`, L5Cfg.hmc 1) is weight_streaming's layout before STREAM_SWAP:
+  - the hub's BRISC (core 0) multicasts h on NOC0;
+  - every core's NCRISC carries every DRAM transfer on NOC1.
+- **Expected gain.** On the Galaxy, swap took the WS stream at 1M from 27.55 to 24.30 ms, a gain where token-row traffic dominates. The EP-4 experts at 1M are 24.2 ms with weights alone 6.95, so they are row-traffic bound at every length.
+- **Hang risk.** l5h_hub.cpp sends payload and flag as unlinked multicasts (`mcast_with_flag`). That is the BH-85 shape that hung weight_streaming's 4-chip soak; the fix is weight_streaming's mclink.hpp chain.
+- Approach changed (2026-12-10): run the experts on weight_streaming's stream instead of porting the swap into `l5h_*`.
+  - `l5h_reader` / `l5h_writer` differ from `stream_reader` / `stream_writer` by ~1000 / ~700 lines, so a port would be a rewrite.
+  - `stream.build_stream` takes `build_lane5`'s inputs: the same table format (`T["own"]`, `T["meta"]`), the same slice layout (`weights.slice_layout` = `slice_layout5` for the K split), and the same lists, destinations and `(program, io, stamps)` return. The stream began as this lane (273f488df64, binary-identical).
+  - Missing: sub-cycle lanes. `StreamConfig.subcycles` (schedule.lanes / lane_cycles, stream.lane_neighbours) adds them in Python only; the kernels see only neighbours.
+  - `EP4_WSS=1` (`ep4_layer.wss_cfgs`): GroupConfig(nexp EPC, G 4, T = MMAX = the list width). StreamConfig: the column rings as sub-cycles, one-way, slots d0,d0,any,any, keep 2, and ring_stream's defaults (x_reads 3, own_reads 2, y_ring 3, the FK ring settings, nbuf 3). `EP4_SC` takes JSON overrides.
+  - O rows go where the lists say (EP4_OSIDE 0: interleaved over all 8 banks, the combine's O-read lever). The `WS_NOCSWAP` / `WS_MCLINK` / `WS_FK` / `WS_XOVL` knobs apply as in WS.
+  - Run script jobs/cmds/ep4_wss1.sh.
+- c02u08 hold 260722 ended at its 3-day limit (12-10 ~09:30); CI fabric-health took the node. New hold 269590 pends on it.
+- First stream run (12-10, c02u08 hold 269590, jobs/cmds/ep4_wss1.sh, run 20261210-102237-ep4_wss1).
+  - y min PCC 0.99987-0.99988 on every chip in every variant; two layers bit-identical.
+  - Times are device ms (max over chips, median). The layer column is the sum of phases. Head 0.91 / 2.38, dispatch 2.70 / 8.87, lists 0.53 / 1.75, shared 1.61 / 4.98 and home 1.13 / 3.64 do not change across variants.
+
+| variant | experts 302K | combine 302K | layer 302K | experts 1M | combine 1M | layer 1M |
+|---|---|---|---|---|---|---|
+| lane, OSIDE 2 (today's default) | 8.58 | 3.77 | 19.34 | 24.19 | 12.44 | 58.46 |
+| lane, OSIDE 0 (O over 8 banks) | 13.12 | 3.97 | 24.06 | 28.24 | 13.06 | 63.12 |
+| stream K split, OSIDE 0 | 8.11 | 3.97 | 19.05 | 23.74 | 13.06 | 58.55 |
+| stream + WS_NOCSWAP + WS_MCLINK, OSIDE 0 | 8.08 | 3.97 | 19.07 | 21.78 | 13.05 | 56.66 |
+| stream full K (WS_FK), OSIDE 0 | 7.32 | 3.97 | 18.26 | 18.62 | 13.05 | 53.47 |
+
+  - **Full K** is the experts' win: -1.26 ms at 302K and -5.57 at 1M against the lane.
+  - **Swap** helps only at 1M (-2.0 on the K split).
+  - **O over all 8 banks** (interleaved pages) is worse for both phases. The lane's experts take +4.5 ms (rows cross the chip), and the combine +0.2 / +0.6 (each adder reads from every bank). The O-read limit is not fixed by more banks; it wants O near the adders, so OSIDE 2 stays.
+  - **STREAM_OSIDE** (StreamConfig.oside, from EP4_OSIDE with EP4_WSS) puts the stream's row writes in the lane's O layout: page (d / 3) 8 + 4 side + 1 + d % 3, side = the core's chip half (logical x >= 6). The combine's side masks come from the stream's lane placement (`ep4_layer.WSS_PLACED`). Next run: jobs/cmds/ep4_wss2.sh.
+- Stream with O by side (STREAM_OSIDE, EP4_OSIDE 2), run 20261210-122428-ep4_wss2 (jobs/cmds/ep4_wss2.sh). y min PCC 0.99987 everywhere. Times are device ms.
+
+| variant | experts 302K | combine 302K | layer 302K | experts 1M | combine 1M | layer 1M |
+|---|---|---|---|---|---|---|
+| stream K split, OSIDE 2 | 7.89 | 3.78 | 18.64 | 22.69 | 12.43 | 56.88 |
+| stream + swap + mclink, OSIDE 2 | 8.32 | 3.79 | 19.07 | 21.17 | 12.44 | 55.40 |
+| stream full K, OSIDE 2 | 7.42 | 3.78 | 18.20 | 20.02 | 12.45 | 54.25 |
+| (stream full K, OSIDE 0, ep4_wss1) | 7.32 | 3.97 | 18.26 | 18.62 | 13.05 | 53.47 |
+
+  - The combine is back to the lane's numbers with O by side.
+  - The K split's experts are also faster with it: 8.11 -> 7.89 and 23.74 -> 22.69, because the rows stay on the chip half.
+  - Full K is slower with it at 1M (18.62 -> 20.02). Full K is DRAM-bound, and its row writes are concentrated on 3 banks a side. Next: OSIDE 1, 4 banks a side (jobs/cmds/ep4_wss3.sh, with a repeat of OSIDE 0 for run-to-run noise).
+- Full K with O over 4 banks a side (EP4_OSIDE 1), run 20261210-124126-ep4_wss3. y min PCC 0.99987.
+
+| variant | experts 302K | combine 302K | layer 302K | experts 1M | combine 1M | layer 1M |
+|---|---|---|---|---|---|---|
+| full K, OSIDE 1 | 7.32 | 3.95 | 18.25 | 18.16 | 13.04 | 53.00 |
+| full K, OSIDE 0 (repeat) | - | - | - | 18.61 | 13.04 | 53.44 |
+
+  - Full K's experts are best with 4 banks a side.
+  - The combine is as slow as with interleaved O. The cause moved, though (combine diag chip 0 at 1M, OSIDE 2 -> OSIDE 1):
+    - adders' O-read wait: 2.79 -> 0.84 ms mean;
+    - row wait: 3.14 -> 1.02;
+    - credit wait: 1.78 -> 5.35;
+    - the ports' router-space wait: 0.39 / 0.76 -> 1.9-2.1 ms;
+    - port loop: 9.0 ms for the 15.2K-row ports, 12.6 for the 30.3K-row ones (split off).
+  - With 4 banks a side the O reads stop limiting the combine, and the two busy connections (~18.5 GB/s) do. So split, or something like it, pays now. Next: jobs/cmds/ep4_comb_o1.sh (combine variants on this O).
+- The shared expert beside the dispatch (sub-devices, test_ep4_disp_shared): jobs/cmds/ep4_dsh.sh. No earlier result was found in the logs.
+- The shared expert beside the dispatch (run 20261210-125015-ep4_dsh, test_ep4_disp_shared). The shared expert runs on clusters clear of the 11 port cores (rows 1-8), sub-device 1; sparse_dispatch_2d runs on the ports, sub-device 0. Outputs are equal to the sequential run's. Times are wall ms:
+
+| tokens | dispatch | shared alone (device) | sequential traced | side by side traced | side by side, shared (device) |
+|---|---|---|---|---|---|
+| 302K | 2.71 | 2.03 | 4.85 | 3.12 | 2.36 |
+| 1M | 8.92 | 6.38 | 15.54 | 9.95 | 7.56 |
+
+  - The shared expert hides behind the dispatch almost entirely: -1.73 ms at 302K, -5.59 at 1M against the pair in sequence.
+  - It is slower on the avoid-ports clusters than on the whole grid (layer: 1.61 / 4.98), but the dispatch is longer.
+  - In the layer, EP4_DSH=1 (test_ep4_layer) runs the pair as one traced "disp+shared" phase. Run: jobs/cmds/ep4_best1.sh.
+- Combine variants on full K with O over 4 banks a side (EP4_OSIDE 1), run 20261210-125419-ep4_comb_o1 (jobs/cmds/ep4_comb_o1.sh). y is the same as base in every variant. Combine device ms (max over chips):
+
+| variant | 302K | 1M |
+|---|---|---|
+| base (split off) | 3.95 | 13.08 |
+| aperm + split | 3.30 | 10.85 |
+| aperm + split + lsel + nsl 2 + pull | 3.25 | 10.73 |
+| aperm + lsel + nsl 2 + pull (no split) | 3.84 | 12.67 |
+| aperm + split + nbuf 4 | 3.27 | 10.80 |
+| aperm + split + pull | 3.25 | 10.68 |
+
+  - Split is now worth -0.7 ms at 302K and -2.4 ms at 1M. Ports chip 0 at 1M: rows go from [15.2K, 15.2K, 30.3K, 30.3K] to 22.7K on every port, and the loop goes from 12.6 to 10.4-10.6 ms.
+  - With split on, the cheap-port knobs (pull, lsel, nsl 2) add only 0.05-0.17 ms. The ports' loop is ~10.5 ms for 22.7K rows, ~2.2 rows/us per port.
+  - Layer 1M, base: 53.10 (head 2.38, exchange 0.20, dispatch 8.86, lists 1.75, experts 18.21, shared 4.98, combine 13.08, home 3.65).
+  - Split hacks the fabric route bytes, so it stays a knob. The size of the gain is what a 1-hop ring reduce (relay add through the neighbour) has to match.
+- The layer with the shared expert beside the dispatch (EP4_DSH=1, EP4_WSS=1 WS_FK=1 EP4_OSIDE=1), run 20261210-130101-ep4_best1 (jobs/cmds/ep4_best1.sh). y min PCC 0.99987 on every chip, two layers bit-identical. Device ms:
+
+| tokens | head | exchange | disp+shared | lists | experts | combine | home | sum | before (wss3) |
+|---|---|---|---|---|---|---|---|---|---|
+| 302K | 0.92 | 0.12 | 3.12 | 0.53 | 7.32 | 3.96 | 1.13 | **17.09** | 18.25 |
+| 1M | 2.37 | 0.18 | 9.91 | 1.76 | 18.11 | 13.03 | 3.64 | **49.00** | 53.00 |
+
+  - The dispatch alone is 2.70 / 8.86 ms, so the shared expert adds 0.42 / 1.05 ms beside it, against 1.61 / 4.98 ms after it.
+  - AICLK went 1350 -> 1300 MHz during the 1M run.
+  - The combine (default, split off) is now the second-largest phase. Next: a 1-hop ring reduce, without split's route-byte change.
+- Ring reduce for the combine (EP4_RELAY=RB, ep4_layer.relay_rb). Home h's partial from the opposite chip h + 2 goes 1 hop to a relay, relay_of(h, t): h + 1 for even t, h + 3 for odd. The relay adds it to its own partial and sends the sum home. Every fabric send is 1 hop, with no route-byte change (unlike split). Per X connection that is ~3/4 of a chip's 1-hop load (direct 1/2 + relayed 1/4), against 1 with split (with transit) and 1.5 on the busy connection without it.
+  - Lists (e4_lists.cpp, E4L_RELAY):
+    - Where this chip relays g and the opposite chip holds one of g's experts: run record word 28 = 1, count + 1, weight 1.0 for the extra row.
+    - A home token's chip mask moves the opposite chip's bit to its relay's, so the ready counts are what each chip's ports deliver.
+  - Combine writer (E4C_RELAY RB): the opposite home's rows go to the port toward the relay, on link (g >> 1) & 1. The descriptor carries the relay bit and a counter increment: every RB-th row of a (relay, link), and its last.
+  - Port: a relay row is a 1-hop write into R [2 TX, H] (page side TX + t) on the relay. With an increment, it is fused with an atomic increment of counter (side, link) on the relay's adder at the same core. The router flushes (acked) before the increment.
+  - Reader (E4_RELAY): the run's last row comes from R once its counter passes the rows read. It does not block while other rows are in flight. At the end the counters go back by what was read. With rnoc=1 (default) the reader runs on NOC1, the NoC the router writes R on (the cross-NoC DRAM stale-read hazard), and the writer on NOC0.
+  - Home (E4H_RELAY): the same mask move.
+  - Run: jobs/cmds/ep4_relay1.sh, RB 8, on the best layer (DSH + WSS FK + OSIDE 1).
+- Ring reduce, run 20261210-131218-ep4_relay1 (EP4_RELAY=8 on DSH + WSS FK + OSIDE 1). y PCC passes on every chip, and every combine variant's y is the same. Combine device ms:
+
+| variant | 302K | 1M |
+|---|---|---|
+| no relay (ep4_best1) | 3.96 | 13.03 |
+| split, no relay (ep4_comb_o1, route-byte hack) | 3.30 | 10.85 |
+| relay, reader on NOC1 (rnoc=1) | 4.72 | 15.25 |
+| relay, rnoc=1, pull | 4.53 | 14.72 |
+| relay, rnoc=1, lsel + nsl 2 + pull | 4.95 | 16.40 |
+| **relay, reader on NOC0 (rnoc=0)** | **3.30** | **10.71** |
+
+  - The ports are balanced: chip 1 at 1M sends ~23K rows a port (302K: ~7K), and router-space wait falls to ~0.5 ms (from ~1.9).
+  - Home: 1.13 -> 1.05 (302K), 3.64 -> 3.48 (1M); the opposite chip's slot is no longer read.
+  - The adders' reader on NOC1 costs 1.4 / 4.5 ms. The O reads are much slower there (cause not looked at).
+  - On NOC0 the relayed rows are read across NoCs from the router's NOC1 writes, which is the stale-read hazard. So rnoc 0 is now the default with a tag check:
+    - each relayed row carries its 16-B descriptor plus a magic word into R (pages row + 64 B);
+    - the reader compares them once landed and re-reads on a mismatch (stamps 10 counts these);
+    - it then poisons the tag in R, so an old page can never pass.
+  - Layer sum at 1M with rnoc=1 was 51.26. With rnoc=0 it should be ~46.5 (49.00 - 13.03 + 10.71 - 0.16). Next run: jobs/cmds/ep4_relay2.sh.
+- OSIDE controls (user questioned why OSIDE helps; OSIDE 1 uses all 8 banks, only the side mapping differs from interleaved):
+  - EP4_OSIDE=3: as 1 with the sides swapped, so each half writes and reads the far DRAM column. If OSIDE 1's experts gain (18.16 vs 18.61 at 1M) is NoC locality, 3 should be slower than interleaved.
+  - Pacing: combine at OSIDE 1, no relay, nbuf 2 / 4 (O rows in flight an adder). If it speeds up, OSIDE 2's lower combine (12.44 vs 13.04) was the slower O reads pacing a congested link, not the banks.
+- Run 20261210-131938-ep4_relay2. y PCC passes on every chip in all four runs.
+  - Ring reduce with the reader on NOC0 and the tag check (EP4_RELAY=8, now the rnoc 0 default) on DSH + WSS FK + OSIDE 1:
+
+| tokens | head | exchange | disp+shared | lists | experts | combine | home | sum | before (best1) |
+|---|---|---|---|---|---|---|---|---|---|
+| 302K | 0.91 | 0.16 | 3.13 | 0.56 | 7.26 | 3.36 | 1.05 | **16.45** | 17.09 |
+| 1M | 2.37 | 0.19 | 9.89 | 1.86 | 18.14 | 10.88 | 3.46 | **46.77** | 49.00 |
+
+  - The tag check costs ~0.05 / 0.15 ms against relay1's unchecked rnoc=0 (3.30 / 10.71). pull and nsl 2 change nothing (3.38 / 10.85).
+  - Combine diag chip 1 at 1M: ports loop 10.75 ms for ~23K rows, with router-space wait only ~0.5 ms, so the links are no longer the limit. Adders (mean / max ms):
+    - credit wait 1.31 / 4.57 (was 5.9 / 10.4 without relay);
+    - O-read wait 2.11 / 4.90;
+    - compute input wait 4.26 / 6.59.
+    The limit has moved to the adders' input: O reads (~2.9 GB a chip at 1M, ~270 GB/s) plus the relayed rows.
+  - OSIDE 3 control (4 banks a side, sides swapped), 1M, no relay: experts 22.78 ms, against 18.14 (OSIDE 1) and 18.61 (interleaved). Combine 13.09, the same as OSIDE 1. The experts' gain from OSIDE 1 is NoC locality: each half writes its own DRAM column. Swapped, the rows cross the chip and cost +4.6 ms.
+  - Pacing control, OSIDE 1, 1M, no relay: combine nbuf 8 / 2 / 4 = 13.07 / 13.05 / 13.04. Fewer O rows in flight an adder do nothing, so OSIDE 2's lower combine (12.44) is not explained by per-adder read pacing; still open. With the relay the combine is no longer link-bound, and OSIDE 1 stays the layout.
