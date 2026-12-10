@@ -13,6 +13,12 @@
 //     cb_push_back(block)
 // The writer then stores each slot to every out page that repeats it.
 //
+// Coalesced reads (Perf 1): a sharded x whose page runs are unit-stride (height shards) and slots packed at
+// the x page stride (no widening, no row segments) reads a block with ONE noc_async_read per run of pages
+// contiguous in one bank (TensorAccessor::num_contiguous_pages) instead of one per page. Measured on the
+// 110-core split of x height-sharded on 8 cores: r2 3.84 -> 3.67 us alone, 2.09 us with the host's
+// column-major core order. Interleaved x has no unit-stride runs and keeps the per-page reads.
+//
 // A ROW_MAJOR tensor sharded across its width stores a row as x_row_pages pages of x_seg_bytes
 // (the shard width; the last one partial). Each is read into its own aligned sub-slot, then the
 // row is compacted on the RISC when the segment is not a multiple of the alignment. The out row is
@@ -25,6 +31,7 @@
 // to an unaligned offset).
 
 #include <cstdint>
+#include <type_traits>
 
 #include "api/dataflow/dataflow_api.h"
 
@@ -66,6 +73,7 @@ void kernel_main() {
     constexpr uint32_t out_seg_bytes = get_compile_time_arg_val(11);
     constexpr uint32_t out_seg_stride = get_compile_time_arg_val(12);
     constexpr auto x_args = TensorAccessorArgs<13>();
+    constexpr bool coalesce_layout = x_row_pages == 1 && slot_bytes == x_page_size && x_page_bytes == x_page_size;
     constexpr uint32_t out_row_bytes = x_page_bytes * rep_w;  // bytes of one out row
     constexpr bool compact_x = x_row_pages > 1 && x_seg_stride != x_seg_bytes;
     constexpr bool spread_out = out_row_pages > 1 && out_seg_stride != out_seg_bytes;
@@ -75,29 +83,53 @@ void kernel_main() {
     const uint32_t page_count = get_arg_val<uint32_t>(1);
 
     const auto x_accessor = TensorAccessor(x_args, x_addr, x_page_size);
+    using XAcc = std::remove_cv_t<decltype(x_accessor)>;
+    constexpr bool coalesce = coalesce_layout && !XAcc::DSpec::is_interleaved;
+    bool unit_runs = false;
+    if constexpr (coalesce) {
+        unit_runs = x_accessor.contiguous_page_stride() == 1;
+    }
 
     for (uint32_t done = 0; done < page_count; done += block_pages) {
         const uint32_t left = page_count - done;
         const uint32_t n = left < block_pages ? left : block_pages;
 
-        cb_reserve_back(cb_pages, n);
+        {
+            DeviceZoneScopedN("reserve_wait");
+            cb_reserve_back(cb_pages, n);
+        }
         const uint32_t base = get_write_ptr(cb_pages);
         {
             DeviceZoneScopedN("read_block");
             uint32_t slot = base;
-            for (uint32_t k = 0; k < n; ++k) {
-                if constexpr (x_row_pages == 1) {
-                    noc_async_read(x_accessor.get_noc_addr(page_first + done + k), slot, x_page_bytes);
-                } else {
-                    const uint32_t first = (page_first + done + k) * x_row_pages;
-                    for (uint32_t j = 0; j < x_row_pages; ++j) {
-                        noc_async_read(
-                            x_accessor.get_noc_addr(first + j),
-                            slot + j * x_seg_stride,
-                            seg_len<x_seg_bytes, x_page_bytes>(j));
+            if (coalesce && unit_runs) {
+                // One read per bank-contiguous run of the block's pages (slots are packed at the page stride).
+                uint32_t page = page_first + done;
+                const uint32_t end = page + n;
+                while (page < end) {
+                    uint32_t run = 1;
+                    if constexpr (coalesce) {
+                        run = x_accessor.num_contiguous_pages(page, end);
                     }
+                    noc_async_read(x_accessor.get_noc_addr(page), slot, run * x_page_size);
+                    slot += run * x_page_size;
+                    page += run;
                 }
-                slot += slot_bytes;
+            } else {
+                for (uint32_t k = 0; k < n; ++k) {
+                    if constexpr (x_row_pages == 1) {
+                        noc_async_read(x_accessor.get_noc_addr(page_first + done + k), slot, x_page_bytes);
+                    } else {
+                        const uint32_t first = (page_first + done + k) * x_row_pages;
+                        for (uint32_t j = 0; j < x_row_pages; ++j) {
+                            noc_async_read(
+                                x_accessor.get_noc_addr(first + j),
+                                slot + j * x_seg_stride,
+                                seg_len<x_seg_bytes, x_page_bytes>(j));
+                        }
+                    }
+                    slot += slot_bytes;
+                }
             }
             noc_async_read_barrier();
         }

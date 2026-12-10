@@ -492,6 +492,19 @@ def _shard_stationary_split(input_tensor, num_x_pages, rep_total):
     return len(ranges), used, ranges
 
 
+def _column_major(device, unit_ranges):
+    """The same unit ranges in the same order, laid on the grid column-major (y inner). A sharded x sits on a few
+    cores of one grid row: a run of consecutive x pages (one shard) then lands in one grid column, so the NoC0 read
+    responses leave a shard core southwards instead of all crossing that row's links eastwards (measured, Perf 1:
+    r2 3.84 -> 2.09 us with the coalesced reads). Interleaved x keeps the row-major order: on a partial grid the
+    cores would stack in one column and share its links (measured r12 17.1 -> 35.4 us)."""
+    grid = device.compute_with_storage_grid_size()
+    cores = [ttnn.CoreCoord(cx, cy) for cx in range(grid.x) for cy in range(grid.y)]
+    ranges = [(cores[k],) + tuple(r[1:]) for k, r in enumerate(unit_ranges)]
+    used = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core, _, _ in ranges])
+    return len(ranges), used, ranges
+
+
 def _make_page_plan(input_tensor, output_tensor, in_shape, reps) -> PagePlan:
     device = input_tensor.device()
     x_page_size = int(input_tensor.buffer_aligned_page_size())
@@ -521,7 +534,12 @@ def _make_page_plan(input_tensor, output_tensor, in_shape, reps) -> PagePlan:
     rep_total = _prod(r for _, r in dims)
     units = num_x_pages * rep_total
     stationary = _shard_stationary_split(input_tensor, num_x_pages, rep_total) if SHARD_STATIONARY else None
-    num_cores, all_cores, unit_ranges = stationary if stationary else _grid_split(device, units)
+    if stationary:
+        num_cores, all_cores, unit_ranges = stationary
+    else:
+        num_cores, all_cores, unit_ranges = _grid_split(device, units)
+        if input_tensor.is_sharded():
+            num_cores, all_cores, unit_ranges = _column_major(device, unit_ranges)
 
     core_ranges = []
     max_pages = 0
