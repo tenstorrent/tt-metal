@@ -62,6 +62,10 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 //   TEST_SERVICE_GROUP slots; a group is filled from one channel (headers, then its reads under one read transaction
 //   ID), sent back to back once its reads landed (one write transaction ID, cached router slots), and retired with
 //   one write-ID poll, when its finished requests count as consumed. Groups ahead are filled while earlier ones send.
+// - 128 trimmed fill (with 64 and 32; implies 4's per-request conversion): per request the source and destination NoC
+//   addresses and a route id are computed once; a group's packets are formed in a tight loop over locals; the header
+//   writes only the NoC address per packet, its command type and size only when the slot's differ, the completion
+//   fields once per request, the route only when the route id changes; packets are counted once per group.
 // - 8 non-blocking send (implies 1): a router write is issued only when the write command buffer is free; while the
 //   previous 8 KB streams out the loop goes on with retires, headers and reads instead of waiting for the buffer.
 #ifndef TEST_SERVICE_OPT
@@ -116,7 +120,9 @@ constexpr bool DEFER_READ_CHECK = (TEST_SERVICE_OPT & 2) != 0;
 constexpr bool CHANGED_FIELDS_HEADER = (TEST_SERVICE_OPT & 16) != 0;
 constexpr bool LOCAL_LAYOUT_FIELDS = (TEST_SERVICE_OPT & 32) != 0;
 constexpr bool BATCH_LOOP = (TEST_SERVICE_OPT & 64) != 0;
-constexpr bool LEAN_HEADER = (TEST_SERVICE_OPT & 4) != 0 || CHANGED_FIELDS_HEADER;
+constexpr bool TRIM_FILL = (TEST_SERVICE_OPT & 128) != 0;
+static_assert(!TRIM_FILL || (BATCH_LOOP && LOCAL_LAYOUT_FIELDS), "the trimmed fill is part of the batched loop");
+constexpr bool LEAN_HEADER = (TEST_SERVICE_OPT & 4) != 0 || CHANGED_FIELDS_HEADER || (TEST_SERVICE_OPT & 128) != 0;
 
 constexpr uint32_t HEADER_BYTES = sizeof(PACKET_HEADER_TYPE);
 static_assert(HEADER_BYTES % abi::NOC_ALIGNMENT == 0);
@@ -164,6 +170,10 @@ struct ChannelState {
     uint64_t dst_noc_base;
     uint64_t completion_noc;
     bool flush;
+    // Trimmed fill: the request's source NoC address, its route id (changes when the route does) and sequence number.
+    uint64_t src_noc_base;
+    uint32_t route_id;
+    uint32_t req_seq;
 };
 
 struct Packet {
@@ -203,6 +213,12 @@ Packet window[abi::WINDOW];
 // The route each staging slot's header carries; valid once the slot has carried a packet.
 RouteKey slot_route[abi::WINDOW];
 bool slot_route_valid[abi::WINDOW];
+// Trimmed fill: what each staging slot's header holds.
+uint32_t next_route_id = 0;
+uint32_t next_req_seq = 0;
+uint32_t slot_route_id[abi::WINDOW];
+uint32_t slot_kind[abi::WINDOW];       // payload size | fused bit
+uint32_t slot_fused_req[abi::WINDOW];  // the request whose completion fields the header holds
 uint32_t head = 0;
 uint32_t in_flight = 0;
 uint32_t writes_issued = 0;
@@ -247,6 +263,8 @@ FORCE_INLINE uint32_t prof_now() {
 // PMC window snapshots: cycles, instructions retired, event 3, event 4.
 uint32_t pmc_begin[4];
 uint32_t pmc_end[4];
+uint32_t pmc_begin_packets = 0;
+uint32_t pmc_end_packets = 0;
 template <uint32_t CSR>
 FORCE_INLINE uint32_t read_pmc_csr() {
     uint32_t value;
@@ -581,7 +599,17 @@ FORCE_INLINE bool load_next_request(uint32_t c, ChannelState& s) {
         }
     }
     s.req = load_request(channels[c].queue[s.loaded & (abi::QUEUE_DEPTH - 1)]);
-    s.key = key_of(s.req);
+    if constexpr (TRIM_FILL) {
+        const RouteKey previous = s.key;
+        s.key = key_of(s.req);
+        if (s.route_id == 0 || !(previous == s.key)) {
+            s.route_id = ++next_route_id;
+        }
+        s.req_seq = ++next_req_seq;
+        s.src_noc_base = get_noc_addr(s.req.src.x, s.req.src.y, s.req.src.addr);
+    } else {
+        s.key = key_of(s.req);
+    }
     if constexpr (LEAN_HEADER) {
         s.dst_noc_base = edm_noc_addr(s.req.dst.x, s.req.dst.y, s.req.dst.addr);
         if (s.req.completion_inc != 0) {
@@ -624,8 +652,10 @@ FORCE_INLINE void count_start() {
     if constexpr (PMC) {
         if (packets_started == PMC_FIRST) {
             pmc_snapshot(pmc_begin);
+            pmc_begin_packets = packets_started;
         } else if (packets_started == PMC_LAST) {
             pmc_snapshot(pmc_end);
+            pmc_end_packets = packets_started;
         }
     }
     if (starving) {
@@ -826,6 +856,105 @@ bool fill_group_from_next_channel(uint32_t g) {
     return false;
 }
 
+// Trimmed fill: the header of a packet at offset `off` of s's request.
+FORCE_INLINE void trim_header(uint32_t index, const ChannelState& s, uint32_t off, uint32_t payload, bool last) {
+    StepScope scope(S_HEADER);
+    auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(staging_of(index));
+    if (slot_route_id[index] != s.route_id) {
+        set_route(hdr, s.req);
+        slot_route_id[index] = s.route_id;
+        route_writes++;
+    }
+    const bool fused = last && s.req.completion_inc != 0;
+    // Both command layouts start with the write's NoC address.
+    hdr->command_fields.unicast_write.noc_address = s.dst_noc_base + off;
+    const uint32_t kind = payload | (fused ? 0x80000000u : 0u);
+    if (slot_kind[index] != kind) {
+        hdr->noc_send_type = fused ? tt::tt_fabric::NOC_FUSED_UNICAST_ATOMIC_INC : tt::tt_fabric::NOC_UNICAST_WRITE;
+        hdr->payload_size_bytes = payload;
+        slot_kind[index] = kind;
+    }
+    if (fused && slot_fused_req[index] != s.req_seq) {
+        hdr->command_fields.unicast_seminc_fused.semaphore_noc_address = s.completion_noc;
+        hdr->command_fields.unicast_seminc_fused.val = s.req.completion_inc;
+        hdr->command_fields.unicast_seminc_fused.flush = s.flush;
+        slot_fused_req[index] = s.req_seq;
+    }
+}
+
+// Packets counted once per group (and the PMC window edges at group granularity, with the exact packet counts).
+FORCE_INLINE void count_group(uint32_t n) {
+    if (packets_started == 0) {
+        first_start = get_timestamp_32b();
+    }
+    const uint32_t before = packets_started;
+    packets_started += n;
+    if constexpr (PMC) {
+        if (before < PMC_FIRST && packets_started >= PMC_FIRST) {
+            pmc_snapshot(pmc_begin);
+            pmc_begin_packets = packets_started;
+        } else if (before < PMC_LAST && packets_started >= PMC_LAST) {
+            pmc_snapshot(pmc_end);
+            pmc_end_packets = packets_started;
+        }
+    }
+}
+
+bool fill_group_trimmed(uint32_t g) {
+    StepScope scope(S_FILL);
+    for (uint32_t tried = 0; tried < num_active; tried++) {
+        const uint32_t c = active[next_active];
+        next_active = next_active + 1 == num_active ? 0 : next_active + 1;
+        ChannelState& s = state(c);
+        if (!s.packetizing && !load_next_request(c, s)) {
+            continue;
+        }
+        if constexpr (MODE == MODE_DATA) {
+            noc_async_read_set_trid(read_trid_of_group(g));
+        }
+        const uint32_t max_payload = s.max_payload;
+        uint32_t index = g * GROUP_SLOTS;
+        const uint32_t end = index + GROUP_SLOTS;
+        uint32_t done = 0;
+        while (index != end) {
+            if (!s.packetizing && !load_next_request(c, s)) {
+                break;
+            }
+            const uint32_t size = s.req.size;
+            uint32_t off = s.bytes_packetized;
+            bool last = false;
+            while (index != end) {
+                const uint32_t remaining = size - off;
+                const uint32_t payload = remaining < max_payload ? remaining : max_payload;
+                last = payload == remaining;
+                trim_header(index, s, off, payload, last);
+                if constexpr (MODE == MODE_DATA) {
+                    StepScope read_scope(S_READ);
+                    noc_async_read_one_packet(s.src_noc_base + off, staging_of(index) + HEADER_BYTES, payload);
+                }
+                window[index].header_and_payload_bytes = align(HEADER_BYTES + payload, abi::NOC_ALIGNMENT);
+                off += payload;
+                index++;
+                if (last) {
+                    break;
+                }
+            }
+            s.bytes_packetized = off;
+            s.packetizing = !last;
+            done += last ? 1 : 0;
+        }
+        Group& grp = groups[g];
+        grp.channel = static_cast<uint8_t>(c);
+        grp.count = static_cast<uint8_t>(index - g * GROUP_SLOTS);
+        grp.requests_done = static_cast<uint8_t>(done);
+        grp.state = GROUP_READING;
+        newest_read_group = g;
+        count_group(grp.count);
+        return true;
+    }
+    return false;
+}
+
 FORCE_INLINE bool group_reads_landed(uint32_t g) {
     if constexpr (MODE != MODE_DATA) {
         return true;
@@ -886,7 +1015,8 @@ void batched_pass() {
         send_group = next_group(send_group);
     }
     // Fill free groups ahead.
-    while (groups[fill_group].state == GROUP_FREE && fill_group_from_next_channel(fill_group)) {
+    while (groups[fill_group].state == GROUP_FREE &&
+           (TRIM_FILL ? fill_group_trimmed(fill_group) : fill_group_from_next_channel(fill_group))) {
         fill_group = next_group(fill_group);
     }
 }
@@ -957,6 +1087,9 @@ void kernel_main() {
     for (uint32_t i = 0; i < abi::WINDOW; i++) {
         staging_addr_local[i] = header->staging_addr + i * header->staging_stride + HEADER_PAD;
         slot_route_valid[i] = false;
+        slot_route_id[i] = 0;
+        slot_kind[i] = 0xFFFFFFFFu;
+        slot_fused_req[i] = 0;
         header_copy[i].valid = false;
         header_copy[i].fused_valid = false;
     }
@@ -1032,7 +1165,7 @@ void kernel_main() {
         }
     }
     if constexpr (PMC) {
-        header->pad[0] = packets_started >= PMC_LAST ? PMC_LAST - PMC_FIRST : 0;
+        header->pad[0] = pmc_end_packets > pmc_begin_packets ? pmc_end_packets - pmc_begin_packets : 0;
         header->pad[1] = pmc_end[0] - pmc_begin[0];
         header->pad[2] = pmc_end[1] - pmc_begin[1];
         header->pad[3] = pmc_end[2] - pmc_begin[2];
