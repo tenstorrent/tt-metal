@@ -172,14 +172,16 @@ void bind_aten_sort_operation(nb::module_& mod) {
             UnsupportedAxisValue: x not in TILE layout.
         )doc",
         &aten_sort_from_python,
-        nb::arg("x"),
+        // .none(): nanobind refuses None for an argument whose default is not None; validate() takes any object
+        // for these and refuses a wrong one with ValueError (aten_sort_from_python).
+        nb::arg("x").none(),
         nb::kw_only(),
-        nb::arg("mode"),
-        nb::arg("dim") = -1,
+        nb::arg("mode").none(),
+        nb::arg("dim").none() = -1,
         nb::arg("k") = nb::none(),
-        nb::arg("descending") = false,
-        nb::arg("largest") = true,
-        nb::arg("sorted") = true,
+        nb::arg("descending").none() = false,
+        nb::arg("largest").none() = true,
+        nb::arg("sorted").none() = true,
         nb::arg("memory_config") = nb::none(),
         nb::arg("output_tensors") = nb::none());
 }

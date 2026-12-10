@@ -13,8 +13,9 @@
 
 namespace ttnn::operations::aten_sort {
 
-// What the public entry resolved: every field is structural (it changes the compiled program), so the device
-// operation keeps the default program hash. `sorted` is not an attribute: sorted=False runs the sorted program.
+// What the public entry resolved: every field is structural (it changes the compiled program), so every field is in
+// the program hash (AtenSortDeviceOperation::compute_program_hash, with x's spec; the preallocated outputs are left
+// out). `sorted` is not an attribute: sorted=False runs the sorted program.
 struct AtenSortParams {
     uint32_t dim = 0;                                 // dim % rank
     bool descending = false;                          // order_of(mode, descending, largest) == "descending"
