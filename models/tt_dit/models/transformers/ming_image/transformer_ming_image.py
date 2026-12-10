@@ -314,20 +314,41 @@ class MingImageTransformerBlock(Module):
         h = self._row_linear(self.ff2, h) if self.ff2_row != "0" else self._tp_linear(self.ff2, h)
         return self._post_norm_residual(self.ffn_norm2, x, gate_mlp, h)
 
+    def _uses_fused_mmrs(self) -> bool:
+        return (
+            self.ff2_row != "0"
+            and self.ccl_manager.topology == ttnn.Topology.Ring
+            and flag_on("MING_FF2_FUSED")
+        )
+
+    def prepare_rows(self, rows: int) -> None:
+        """Host-side setup for a local sequence length (rows per device), to be called before any forward that
+        may be trace-captured: uploads the identity addcmul operands (zeros [1, 1, rows, dim / tp], ones
+        [1, 1, 1, dim / tp]) of the fused ff2 matmul + reduce-scatter. No-op off that path."""
+        if not self._uses_fused_mmrs():
+            return
+        if not hasattr(self, "_mmrs_identity"):
+            self._mmrs_identity = {}
+        if rows in self._mmrs_identity:
+            return
+        width = self.dim // self.tp_factor
+        self._mmrs_identity[rows] = (
+            tensor_utils.from_torch(torch.zeros(1, 1, rows, width), device=self.mesh_device),
+            tensor_utils.from_torch(torch.ones(1, 1, 1, width), device=self.mesh_device),
+        )
+
     def _row_linear(self, linear: RowParallelLinear, h: ttnn.Tensor) -> ttnn.Tensor:
         """Row-parallel linear of the column-sharded h, reduce-scattered to the residual's hidden shard. On Ring one
         fused matmul + strided reduce-scatter (MING_FF2_FUSED); its required addcmul epilogue is the identity
-        0 + 1 * out (a post-norm follows, so the gated residual cannot fold in). On Linear matmul + reduce-scatter."""
-        if self.ccl_manager.topology == ttnn.Topology.Ring and flag_on("MING_FF2_FUSED"):
-            key = tuple(h.shape)[:-1]
-            if getattr(self, "_mmrs_identity_key", None) != key:
-                width = self.dim // self.tp_factor
-                self._mmrs_zero = tensor_utils.from_torch(torch.zeros(1, 1, h.shape[-2], width), device=self.mesh_device)
-                self._mmrs_one = tensor_utils.from_torch(torch.ones(1, 1, 1, width), device=self.mesh_device)
-                self._mmrs_identity_key = key
-            return linear.forward_fused_addcmul(
-                h, self._mmrs_zero, self._mmrs_one, compute_kernel_config=self.matmul_compute_kernel_config
-            )
+        0 + 1 * out (a post-norm follows, so the gated residual cannot fold in), whose operands prepare_rows()
+        uploads ahead of time. On Linear matmul + reduce-scatter."""
+        if self._uses_fused_mmrs():
+            rows = h.shape[-2]
+            if rows not in getattr(self, "_mmrs_identity", {}):
+                # standalone block use (tests); the model prepares every length in prepare_geometry()
+                self.prepare_rows(rows)
+            zero, one = self._mmrs_identity[rows]
+            return linear.forward_fused_addcmul(h, zero, one, compute_kernel_config=self.matmul_compute_kernel_config)
         return linear(h, compute_kernel_config=self.matmul_compute_kernel_config)
 
     def _bf16(self, x: ttnn.Tensor) -> ttnn.Tensor:
@@ -628,6 +649,14 @@ class MingImageTransformer(Module):
         uni_cos = torch.nn.functional.pad(torch.cat([img_cos, cap_cos]), (0, 0, 0, max(pad, 0)))[:unified_padded]
         uni_sin = torch.nn.functional.pad(torch.cat([img_sin, cap_sin]), (0, 0, 0, max(pad, 0)))[:unified_padded]
         rep = dict(device=self.mesh_device)
+        # per-block device constants for these lengths, uploaded here (host side, never inside a trace capture)
+        for blocks, rows in (
+            (self.noise_refiner, image_len // self.sp_factor),
+            (self.context_refiner, caption_padded),
+            (self.layers, unified_padded // self.sp_factor),
+        ):
+            for blk in blocks:
+                blk.prepare_rows(rows)
         return dict(
             image_len=image_len,
             caption_len=caption_len,
