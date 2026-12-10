@@ -1,0 +1,45 @@
+# TODO(saturn-mock): temporary TT-sim-only kludge (tt_fabric_test_saturn_mock.hpp): fused write + atomic increments on the Saturn router over mocked
+# modules of one Quasar TT-sim chip (fabric node = module; AllToAll, no forwarding). Not a real fabric; delete with the
+# saturn_mock mode. Run serially (TT-sim):
+#   TT_METAL_SIMULATOR=<ttsim>/quasar-v1.17.1/libttsim.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DISABLE_SFPLOADMACRO=1 \
+#   TT_METAL_QUASAR_IP_VARIANT=saturn TT_METAL_HOME=$PWD ./build_Release/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
+#   --test_config <this file>
+#
+# Strict receiver check: once a packet's increment is visible its payload must already be complete. The Saturn fused
+# request always flushes the write before the increment, so flush: false runs the same (stronger) op.
+
+Tests:
+  - name: "SaturnMockFusedAtomicInc"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 3
+
+    parametrization_params:
+      ftype: [unicast, mcast]
+      ntype:
+        - {type: fused_atomic_inc, flush: [false, true]}
+      size: [64, 1024, 4352, 4353, 13056]
+
+    defaults:
+      num_packets: 4
+
+    patterns:
+      - type: one_to_all
+
+  - name: "SaturnMockAllToAllFusedAtomicInc"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+
+    defaults:
+      ftype: unicast
+      ntype: fused_atomic_inc
+      size: 2048
+      num_packets: 4
+      atomic_inc_val: 3
+
+    patterns:
+      - type: all_to_all
