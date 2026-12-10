@@ -8,6 +8,7 @@ the pipeline can pack, and the text budget must sit exactly inside the prompt ar
 import hashlib
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
@@ -374,6 +375,27 @@ def test_allow_align_above_area_restores_rounding_up():
     kwargs = dict(mode="match", target_width=1344, target_height=768)
     assert rp.resolve_reference_image_size(560, 1843, **kwargs) == (1824, 544)
     assert rp.resolve_reference_image_size(560, 1843, allow_align_above_area=True, **kwargs) == (1856, 576)
+
+
+@pytest.mark.parametrize(("source_width", "source_height"), [(1920, 1080), (640, 360), (720, 1280), (1344, 768)])
+def test_prepare_reference_frames_resize_gives_the_one_thread_loop_array(source_width, source_height):
+    """The threaded resize is the plain per-frame LANCZOS loop, frame for frame and in order."""
+    kwargs = dict(mode="match", target_width=1344, target_height=768)
+    rng = np.random.default_rng(source_width)
+    num_frames = int(rng.integers(5, 10))
+    frames = rng.integers(0, 256, (num_frames, source_height, source_width, 3), dtype=np.uint8)
+    prepared = rp.prepare_reference_frames(frames, num_frames, **kwargs)
+
+    height, width = rp.resolve_reference_image_size(source_width, source_height, **kwargs)
+    if (source_height, source_width) == (height, width):
+        assert np.shares_memory(prepared, frames) and np.array_equal(prepared, frames)
+        return
+    one_thread = np.stack(
+        [np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.LANCZOS)) for frame in frames]
+    )
+    assert prepared.dtype == one_thread.dtype == np.uint8
+    assert prepared.shape == one_thread.shape == (num_frames, height, width, 3)
+    assert np.array_equal(prepared, one_thread)
 
 
 @pytest.mark.parametrize("text,expected", [("16:9", (16, 9)), ("9:16", (9, 16)), ("1:1", (1, 1))])

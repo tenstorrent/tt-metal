@@ -495,7 +495,7 @@ REFERENCE_RESIZE_THREADS_ENV = "MINIMAX_H3_REFERENCE_RESIZE_THREADS"
 
 def _reference_resize_threads(num_frames: int) -> int:
     """MINIMAX_H3_REFERENCE_RESIZE_THREADS: the most threads a reference video's resize runs on. Unset takes 8,
-    and never more than this process's CPUs or the frames; 1 keeps the plain loop."""
+    and never more than this process's CPUs or the frames."""
     raw = os.environ.get(REFERENCE_RESIZE_THREADS_ENV, "").strip() or "8"
     try:
         cap = max(1, int(raw))
@@ -537,11 +537,8 @@ def prepare_reference_frames(
     def resize(frame: np.ndarray) -> np.ndarray:
         return np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.LANCZOS))
 
-    threads = _reference_resize_threads(len(frames))
-    if threads == 1:
-        return np.stack([resize(frame) for frame in frames])
     # PIL releases the GIL inside resize, and `map` keeps the frames in order.
-    with ThreadPoolExecutor(max_workers=threads) as pool:
+    with ThreadPoolExecutor(max_workers=_reference_resize_threads(len(frames))) as pool:
         return np.stack(list(pool.map(resize, frames)))
 
 
