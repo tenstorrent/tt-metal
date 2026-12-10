@@ -11,7 +11,7 @@
 #
 #   AIPERF_PYTHON=<venv>/bin/python run_hy4.sh <run name> [port]
 #
-# Env: PARK (1: park_rows=5, park_short=256, park_max_s=2; 0: the rule off, a control run), GRID (512), RUN_BLOCK_MAX
+# Env: PARK (1: park_rows=5, park_short=PARK_SHORT (256), park_max_s=PARK_MAX_S (2); 0: the rule off), GRID (512), RUN_BLOCK_MAX
 #      (unset: keep the server's block_max as started; set: enforce through /admin/block_max; separate from
 #      serve_hy4.sh's BLOCK_MAX so an exported launch variable does not override a plain server), SPIN (unset: the
 #      server's as started; 1: /admin/model?spin_wait=1&spin_share=0.9&spin_margin_ms=1.0), and agentx_client.sh's
@@ -59,8 +59,9 @@ case "$(stat policy)" in "$GUARD"*) [ "$(stat queue)" = sjf ] || post "/admin/po
     *) post "/admin/policy?name=guard&k=256&max_wait_s=7&queue=sjf" ;;
 esac
 if [ "${PARK:-1}" = 1 ]; then
-    [ "$(stat park rows)/$(stat park short)/$(stat park max_s)" = "5/256/2.0" ] ||
-        post "/admin/model?park_rows=5&park_short=256&park_max_s=2"
+    PARK_SHORT=${PARK_SHORT:-256}; PARK_MAX_S=${PARK_MAX_S:-2}
+    [ "$(stat park rows)/$(stat park short)/$(stat park max_s)" = "5/$PARK_SHORT/$(printf %.1f "$PARK_MAX_S")" ] ||
+        post "/admin/model?park_rows=5&park_short=$PARK_SHORT&park_max_s=$PARK_MAX_S"
 else
     [ "$(stat park rows)" = 0 ] || post "/admin/model?park_rows=0"
 fi
