@@ -1,0 +1,69 @@
+r1 q2183 base           OK=1 n=11 median=221501 min=216658 max=223181 op=GenericOp
+r1 q2183 rot            OK=1 n=11 median=215368 min=213996 max=217770 op=GenericOp
+r1 q2183 port_rot3      OK=1 n=11 median=176655 min=175206 max=178801 op=GenericOp
+r1 q2183 port_spare     OK=1 n=11 median=143139 min=136827 max=146219 op=GenericOp
+r1 q2183 port_alt       OK=1 n=11 median=159321 min=155730 max=161023 op=GenericOp
+r1 q2183 noc_alt        OK=1 n=11 median=211830 min=209195 max=214250 op=GenericOp
+r1 q2183 lag            OK=1 n=11 median=220187 min=216682 max=223492 op=GenericOp
+r2 q2183 base           OK=1 n=11 median=143053 min=140507 max=143824 op=GenericOp
+r2 q2183 rot+port_spare OK=1 n=0 (no rows) exit=['0']
+r2 q2183 port_spare+noc_alt OK=1 n=0 (no rows) exit=['0']
+r2 q2183 port_spare+lag OK=1 n=0 (no rows) exit=['0']
+r2 q2183 port_spare+noc_east0 OK=1 n=0 (no rows) exit=['0']
+r2 q2183 wonly          OK=0 n=0 (no rows) exit=['0']
+r2 q2183 wonly+port_spare OK=0 n=0 (no rows) exit=['0']
+r2 q2183 port_spare     OK=1 n=0 (no rows) exit=['0']
+r3 q2183 port_spare     OK=1 n=11 median=220067 min=217525 max=223142 op=GenericOp
+r3 q2183 port_rot3      OK=1 n=1 median=139780 min=139780 max=139780 op=GenericOp
+r3 q2183 port_alt       OK=1 n=1 median=176955 min=176955 max=176955 op=GenericOp
+r3 q2183 noc_alt        OK=1 n=1 median=158375 min=158375 max=158375 op=GenericOp
+r3 q2183 base           OK=1 n=11 median=211860 min=207476 max=214918 op=GenericOp
+r3 q2183 port_other     OK=1 n=11 median=211698 min=210229 max=214416 op=GenericOp
+r3 q2183 port_otheralt  OK=1 n=11 median=218187 min=213464 max=220173 op=GenericOp
+r3 q2183 rot            OK=1 n=1 median=215141 min=215141 max=215141 op=GenericOp
+r3 q2183 lag            OK=1 n=11 median=220192 min=218500 max=222516 op=GenericOp
+r4 q2183 swap_odd_cols  OK=1 n=11 median=220073 min=218082 max=222538 op=GenericOp
+r4 q2183 base           OK=1 n=0 (no rows) exit=['0']
+r4 q2183 swap_all       OK=1 n=0 (no rows) exit=['0']
+r4 q2183 swap_checker   OK=1 n=0 (no rows) exit=['0']
+r4 q2183 swap_odd_rows  OK=1 n=0 (no rows) exit=['0']
+r4 q2183 swap_right     OK=1 n=0 (no rows) exit=['0']
+r4 q2183 swap_bottom    OK=1 n=0 (no rows) exit=['0']
+r4 q2183 port_other     OK=1 n=0 (no rows) exit=['0']
+r5 q2183 base                     PASS n=11 median=220365 min=215201 max=222521
+r5 q2183 swap_all                 PASS n=11 median=279631 min=277039 max=282852
+r5 q2183 swap_checker             PASS n=11 median=250562 min=246587 max=255350
+r5 q2183 swap_odd_rows            PASS n=11 median=250998 min=247063 max=253266
+r5 q2183 swap_right               PASS n=11 median=259053 min=257758 max=262308
+r5 q2183 swap_bottom              PASS n=11 median=265027 min=260989 max=267167
+r5 q2183 port_other               PASS n=11 median=211258 min=209645 max=213171
+r5 q2183 swap_odd_cols            PASS n=11 median=247399 min=245581 max=250824
+r6 q2183 port_other               PASS n=11 median=211899 min=208911 max=212935
+r6 q2183 base                     PASS n=11 median=219763 min=217730 max=221019
+r6 q2183 rot+port_other           PASS n=11 median=208299 min=206973 max=209451
+r6 q2183 port_other+lag           PASS n=11 median=211147 min=208648 max=212270
+r6 q2183 wonly                    PASS n=11 median=162228 min=161306 max=167599
+r6 q2183 wonly+port_other         PASS n=11 median=152190 min=151323 max=154127
+d1 q2184 base                     PASS n=11 median=175276 min=172767 max=176348
+d1 q2184 port_other               PASS n=11 median=169870 min=167126 max=171689
+d1 q2184 rot+port_other           PASS n=11 median=172507 min=171265 max=173245
+d1 q2179 base                     PASS n=11 median=122954 min=120091 max=124600
+d1 q2179 port_other               PASS n=11 median=119105 min=117582 max=120867
+d1 q2179 rot+port_other           PASS n=11 median=122590 min=121916 max=124510
+d1 q2182 base                     PASS n=11 median=47596 min=46716 max=47963
+d1 q2182 port_other               PASS n=11 median=46506 min=45876 max=47132
+d1 q2182 rot+port_other           PASS n=11 median=47913 min=47290 max=48423
+d1 q2181 base                     PASS n=11 median=58004 min=56479 max=59681
+d1 q2181 port_other               PASS n=11 median=56340 min=54986 max=57085
+d1 q2181 rot+port_other           PASS n=11 median=60903 min=59901 max=61876
+d1 q2180 base                     PASS n=11 median=60780 min=60279 max=62490
+d1 q2180 port_other               PASS n=11 median=59805 min=58827 max=61460
+d1 q2180 rot+port_other           PASS n=11 median=67937 min=67560 max=68539
+g1 q2183 acc_other                PASS n=11 median=210648 min=208224 max=215110
+g1 q2183 base                     PASS n=11 median=220012 min=218841 max=222468
+g1 q2179 acc_other                PASS n=11 median=119327 min=117640 max=121693
+g1 q2179 base                     PASS n=11 median=122993 min=121079 max=125699
+g2 q2179 base                     PASS n=11 median=123683 min=119251 max=124633
+g2 q2179 acc_other                PASS n=11 median=118507 min=116993 max=120510
+d1 q2178 base                     PASS n=11 median=21425 min=21053 max=22549
+d1 q2178 acc_other                PASS n=11 median=21100 min=20368 max=21724

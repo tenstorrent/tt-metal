@@ -1,0 +1,34 @@
+r1 q2183 exp defs=G6X_PREFETCH rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=221234 ns first=220996 min=219297 max=223047
+r1 q2183 real defs=none rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=219747 ns first=220171 min=217489 max=221716
+r1 q2183 exp defs=G6X_CLAIM2 rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=217699 ns first=217341 min=215126 max=221875
+r1 q2183 exp defs=G6X_PREFETCH,G6X_CLAIM2 rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=224247 ns first=225951 min=218966 max=228520
+r1 q2179 exp defs=G6X_PREFETCH,G6X_CLAIM2 rc=1 OK=2
+r1 q2179 exp defs=G6X_CLAIM2 rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=122707 ns first=122232 min=120328 max=123727
+r1 q2179 exp defs=G6X_PREFETCH rc=1 OK=2
+r1 q2179 real defs=none rc=1 OK=2
+r1 q2179 real defs=none rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=122293 ns first=122912 min=121466 max=123960
+r1 q2179 exp defs=G6X_PREFETCH rc=1 OK=2
+r1 q2179 exp defs=G6X_PREFETCH rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=124068 ns first=124550 min=122467 max=126228
+r1 q2179 exp defs=G6X_PREFETCH,G6X_CLAIM2 rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=126903 ns first=128512 min=124746 max=130379
+r2 q2179 exp defs=G6X_PREFETCH,G6X_CLAIM2 rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=126318 ns first=125714 min=124172 max=129319
+r2 q2179 real defs=none rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=122240 ns first=122657 min=120709 max=125803
+r3 q2179 real defs=none rc=1 OK=2
+r3 q2179 real defs=none rc=1 OK=2
+r3 q2179 real defs=none rc=1 OK=2
+r3 q2179 exp defs=G6X_PREFETCH,G6X_CLAIM2 rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=127520 ns first=127376 min=122516 max=128878
+r2 q2183 exp defs=G6X_PREFETCH,G6X_CLAIM2 rc=1 OK=2
+r2 q2183 exp defs=G6X_PREFETCH,G6X_CLAIM2 rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=224824 ns first=224030 min=221704 max=227799
+r2 q2183 real defs=none rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=220649 ns first=217248 min=218784 max=223670
+r3 q2183 real defs=none rc=0 OK=1 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=220607 ns first=220481 min=218501 max=222249
+r3 q2183 exp defs=G6X_PREFETCH,G6X_CLAIM2 rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=225438 ns first=224308 min=220653 max=228054
+d1 q2184 real defs=none rc=0 OK=1 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=174867 ns first=174406 min=173612 max=177049
+d1 q2184 exp defs=G6X_CLAIM2 rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=174602 ns first=175028 min=171587 max=177395
+d1 q2182 real defs=none rc=1 OK=2
+d1 q2182 real defs=none rc=1 OK=2
+d1 q2182 exp defs=G6X_CLAIM2 rc=1 OK=2
+d1 q2182 exp defs=G6X_CLAIM2 rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=47701 ns first=48384 min=47087 max=48989
+d1 q2182 real defs=none rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=47263 ns first=48491 min=46259 max=47723
+d1 q2181 real defs=none rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=58300 ns first=59854 min=57710 max=59441
+d1 q2181 exp defs=G6X_CLAIM2 rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=58949 ns first=59324 min=57679 max=61016
+d1 q2180 exp defs=G6X_CLAIM2 rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=60824 ns first=61328 min=59993 max=62656
+d1 q2180 real defs=none rc=0 OK=2 BENCH_MEDIAN op=GenericOpDeviceOperation launches=12 median_2_to_12=61180 ns first=62027 min=59757 max=62195
