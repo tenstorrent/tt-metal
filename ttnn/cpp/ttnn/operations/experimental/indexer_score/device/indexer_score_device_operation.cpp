@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>  // q.device()->get_view().shape() for block-cyclic sp derivation
 
 #include "kernels/indexer_score_work_split.hpp"  // banded grid mapping (banded_core_count)
@@ -348,11 +349,15 @@ void validate_block_max_output(const operation_attributes_t& attrs, const tensor
         "indexer_score: block_max_output needs one unpooled score plane");
     // Compute pools a q-row's maxima into one DEST acquire, 8 k-tiles per tile: at most the 8 tiles of half-sync
     // bf16 DEST (the only mode indexer_score accepts).
+    // k_chunk_size is capped at one SP shard (units never cross a shard).
+    const uint32_t shard_tiles =
+        t.k.logical_shape()[2] / tt::constants::TILE_WIDTH / program::ring_size_for(attrs, t.q);
+    const uint32_t k_chunk = program::k_chunk_tiles(attrs.program_config, shard_tiles) * tt::constants::TILE_WIDTH;
     TT_FATAL(
-        attrs.program_config.k_chunk_size <= 64 * tt::constants::TILE_WIDTH,
-        "indexer_score: block_max_output needs k_chunk_size <= {} (got {})",
+        k_chunk <= 64 * tt::constants::TILE_WIDTH,
+        "indexer_score: block_max_output needs k_chunk_size <= {} (got {} after the shard cap)",
         64 * tt::constants::TILE_WIDTH,
-        attrs.program_config.k_chunk_size);
+        k_chunk);
     TT_FATAL(
         m.storage_type() == StorageType::DEVICE && m.is_allocated() && m.device() == t.q.device(),
         "indexer_score: block_max_output must be allocated on q's mesh device");
@@ -539,13 +544,13 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     const tt::ARCH arch = q.device()->arch();
     TT_FATAL(arch == tt::ARCH::BLACKHOLE, "indexer_score is only supported on Blackhole, got {}", arch);
 
-    // The custom blocked bcast-col LLK + half-sync 8-head subblock are validated only for bf16 DEST in
-    // half-sync; reject the unvalidated knobs loudly (a silent path could drop the -inf mask).
+    // The kernel is built for bf16 DEST in half-sync (8-tile passes, bf16 L1-accumulated sums); reject the
+    // unvalidated knobs loudly (a silent path could drop the -inf mask).
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         ttnn::get_compute_kernel_config_args(arch, attrs.compute_kernel_config);
     TT_FATAL(
         !fp32_dest_acc_en,
-        "indexer_score requires fp32_dest_acc_en=false (bf16 DEST; the custom LLK is not validated for fp32 DEST)");
+        "indexer_score requires fp32_dest_acc_en=false (bf16 DEST; the kernel is not validated for fp32 DEST)");
     TT_FATAL(!dst_full_sync_en, "indexer_score requires dst_full_sync_en=false (the kernel is built half-sync)");
 
     // Placement/layout/same-device and the non-indexed k batch shape are hash-pinned (miss only); the
@@ -657,11 +662,6 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             fused.topology == ttnn::ccl::Topology::Linear || fused.topology == ttnn::ccl::Topology::Ring,
             "indexer_score fused: topology must be Linear or Ring");
-        // Step-E band reorder assumes all heads resident (see the factory); reject head streaming here too so
-        // the error surfaces at validate with the other shape checks, not deep in program construction.
-        TT_FATAL(
-            resolve_head_group(attrs.program_config, q_shape[1]) == q_shape[1],
-            "indexer_score fused: head_group_size must be 0 or Hi (no head streaming)");
     }
 
     // Weights use projection order [B, 1, Sq, Hi].
@@ -722,29 +722,20 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
         cfg.q_chunk_size,
         cfg.k_chunk_size);
     const uint32_t QC = cfg.q_chunk_size / tt::constants::TILE_HEIGHT;
-    const uint32_t KC = cfg.k_chunk_size / tt::constants::TILE_WIDTH;
-    const uint32_t HB = resolve_head_group(cfg, Hi);
+    // Units never cross an SP shard on the fused ring, so k_chunk is capped at the shard there.
+    const uint32_t ring_shards = attrs.has_fused_ring() ? program::ring_size_for(attrs, q) : 1u;
+    const uint32_t KC = program::k_chunk_tiles(cfg, T / tt::constants::TILE_WIDTH / ring_shards);
+    const uint32_t k_chunk = KC * tt::constants::TILE_WIDTH;  // effective k_chunk_size
     TT_FATAL(
         QC > 0 && (Sq / tt::constants::TILE_HEIGHT) % QC == 0,
         "q_chunk_size {} must divide Sq {}",
         cfg.q_chunk_size,
         Sq);
-    TT_FATAL(KC > 0 && KC <= T / tt::constants::TILE_WIDTH, "k_chunk_size {} out of range (T={})", cfg.k_chunk_size, T);
+    TT_FATAL(KC > 0, "k_chunk_size must be > 0");
     // KC need not divide Tt: the last unit is then partial (compute runs a full KC strip, writer clips).
-    TT_FATAL(HB > 0 && Hi % HB == 0, "head_group_size {} must divide Hi {}", HB, Hi);
-
-    // num_groups: 1 sums all heads (DSA/GLM); G>1 emits G per-group planes (M3). G>1 reuses the all-resident
-    // full-strip path one group at a time (the streaming/per-column fallback is not wired for groups).
+    // num_groups: 1 sums all heads (DSA/GLM); G>1 emits G per-group planes (M3).
     const uint32_t G = attrs.num_groups;
     TT_FATAL(G >= 1 && Hi % G == 0, "num_groups {} must be >= 1 and divide Hi {}", G, Hi);
-    if (G > 1) {
-        TT_FATAL(HB == Hi, "num_groups {}>1 requires all heads resident (head_group_size 0 or Hi); got HB={}", G, HB);
-        TT_FATAL(
-            KC >= 2,
-            "num_groups {}>1 requires k_chunk_size>=64 (the full-strip path); got k_chunk_size={}",
-            G,
-            cfg.k_chunk_size);
-    }
 
     // block_size: 0 = no pooling; >0 = block-max-pool -> [B,G,Sq,T/block_size] (M3). Guards fire only when
     // pooling. A block must align to T and the k-chunk boundary, and blocks-per-unit must fit TILE_HEIGHT.
@@ -757,13 +748,13 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
             tt::constants::TILE_WIDTH);
         TT_FATAL(T % bs == 0, "block_size {} must divide T {}", bs, T);
         TT_FATAL(
-            cfg.k_chunk_size % bs == 0,
+            k_chunk % bs == 0,
             "block_size {} must divide k_chunk_size {} (a block can't straddle a work unit)",
             bs,
-            cfg.k_chunk_size);
+            k_chunk);
         // No partial last unit: every unit emits exactly blocks_per_unit aligned block-scores.
         const uint32_t Tt = T / tt::constants::TILE_WIDTH;
-        TT_FATAL(Tt % KC == 0, "block_size pooling requires k_chunk_size {} to divide T {}", cfg.k_chunk_size, T);
+        TT_FATAL(Tt % KC == 0, "block_size pooling requires k_chunk_size {} to divide T {}", k_chunk, T);
         const uint32_t block_tiles = bs / tt::constants::TILE_WIDTH;
         const uint32_t blocks_per_unit = KC / block_tiles;
         // The writer writes each unit's bf16 output slice at offset unit*blocks_per_unit*2; Blackhole's 16 B
@@ -783,6 +774,35 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
             blocks_per_unit,
             tt::constants::TILE_HEIGHT);
     }
+
+    // All heads stay resident (q plus its bf16 gated copy), so the circular buffers must fit L1.
+    uint64_t cb_bytes = 0;
+    program::make_indexer_cbs(
+        [&](uint32_t, uint32_t tiles, tt::DataFormat, uint32_t tile_bytes) {
+            cb_bytes += uint64_t{tiles} * tile_bytes;
+        },
+        {Hi,
+         QC,
+         KC,
+         D / tt::constants::TILE_WIDTH,
+         program::matmul_input_format(q),
+         program::matmul_input_format(k),
+         attrs.apply_relu,
+         bs / tt::constants::TILE_WIDTH,
+         attrs.key_compression_ratio});
+    const auto* l1_device = q.device();
+    const uint64_t l1_bytes =
+        l1_device->l1_size_per_core() - l1_device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    TT_FATAL(
+        cb_bytes < l1_bytes,
+        "indexer_score: {} heads x q_chunk_size {} x k_chunk_size {} x head_dim {} need {} B of circular buffers "
+        "({} B of L1 available); lower q_chunk_size or k_chunk_size",
+        Hi,
+        cfg.q_chunk_size,
+        k_chunk,
+        D,
+        cb_bytes,
+        l1_bytes);
 }
 
 IndexerScoreDeviceOperation::spec_return_value_t IndexerScoreDeviceOperation::compute_output_specs(
@@ -850,9 +870,11 @@ IndexerScoreDeviceOperation::create_op_performance_model(
     // factory uses (block-split included). The fused ring factory reserves columns for its all-gather workers;
     // model the same reduced compute width so ideal/actual reports use the real FPU core count.
     const uint32_t QC = attrs.program_config.q_chunk_size / tt::constants::TILE_HEIGHT;
-    const uint32_t KC = attrs.program_config.k_chunk_size / tt::constants::TILE_WIDTH;
+    // The fused ring schedules ceil(shard/KC) units per SP shard; the classic path ceil(Tt/KC).
+    const uint32_t ring_shards = attrs.has_fused_ring() ? program::ring_size_for(attrs, q) : 1u;
+    const uint32_t KC = program::k_chunk_tiles(attrs.program_config, Tt / ring_shards);
     const uint32_t group_count = Sqt / QC;
-    const uint32_t band_count = units_in_group(KC, Tt);  // ceil(Tt/KC); shared with the factory
+    const uint32_t band_count = ring_shards * units_in_group(KC, Tt / ring_shards);
     const auto grid = q.device()->compute_with_storage_grid_size();
     uint32_t compute_grid_x = grid.x;
     if (attrs.has_fused_ring()) {
@@ -1172,7 +1194,7 @@ ttnn::Tensor launch_indexer_score(
     }
 
     // Default math_fidelity follows the matmul-input dtypes (both bfp8 -> LoFi, else HiFi2); a caller config
-    // overrides per field. fp32-dest acc / full-sync default off (the only modes the custom LLK is validated for).
+    // overrides per field. fp32-dest acc / full-sync default off (the only modes the kernel is validated for).
     const bool both_bfp8 = q.dtype() == DataType::BFLOAT8_B && k.dtype() == DataType::BFLOAT8_B;
     const auto resolved = ttnn::init_device_compute_kernel_config(
         q.device()->arch(),
@@ -1272,8 +1294,8 @@ ttnn::Tensor indexer_score_msa(
     // (synthesize_gate); q is passed as the unused weights placeholder so the op infra still has a valid
     // on-device tensor. MSA fixes apply_relu=false; num_groups/block_size are selection knobs. The
     // persistent-KV-cache knobs (cache_batch_idx/kv_len) are the same runtime, hash-excluded pass-throughs as
-    // DSA -- the device op and all 3 kernels are mode-agnostic for them (the fused-streaming K read applies
-    // the indexed-slot offset, and pooled kv_len is guarded to a block boundary in validate).
+    // DSA -- the device op and all 3 kernels are mode-agnostic for them (the K read applies the indexed-slot
+    // offset, and pooled kv_len is guarded to a block boundary in validate).
     return launch_indexer_score(
         q,
         k,

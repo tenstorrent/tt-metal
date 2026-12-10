@@ -25,7 +25,6 @@
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include "hostdevcommon/kernel_structs.h"  // tt::CBIndex
 
-#include "ttnn/operations/transformer/sdpa/device/sdpa_subblock_utils.hpp"
 #include "ttnn/operations/transformer/sdpa/device/ring_fusion.hpp"  // RingSDPAFusedOpSignaler
 #include "ttnn/operations/ccl/ccl_common.hpp"                       // linearized index / neighbor / fwd-bwd config
 #include "ttnn/operations/ccl/common/host/mesh_ring_plan.hpp"
@@ -119,38 +118,20 @@ ProgramDescriptor build_ring_program_descriptor(
     // (cluster_axis), so the reader's K sourcing is unchanged; TP only sub-shards the QUERY rows. tp_index is
     // this device's rank along seq_subshard_axis (the TP axis) -- device_causal_geometry adds its tp_index*Sq
     // slab-local sub-offset (rotation-exact, incl. straddle). 0 (SP-only) when seq_subshard_axis is unset.
-    const uint32_t tp_index = (args.tp_axis().has_value() && q.device_storage().get_coords().size() > 1)
-                                  ? ttnn::ccl::get_linearized_index_from_physical_coord(q, coord, args.tp_axis())
-                                  : 0u;
+    const uint32_t tp_index = tp_index_for(args, coord, q);
     const auto geom = device_causal_geometry(args, tensor_rank, tp_index, Sq);
     const uint32_t chunk_t = geom.chunk_start_tiles;
 
     const uint32_t Sqt = Sq / tt::constants::TILE_HEIGHT;
     const uint32_t Tt = T / tt::constants::TILE_WIDTH;
     const uint32_t Dt = D / tt::constants::TILE_WIDTH;
-    // Per-SP-shard block-cyclic run width in tiles (0 for a contiguous cache).
-    const uint32_t cl_t = args.has_block_cyclic() ? args.block_cyclic->chunk_local / tt::constants::TILE_WIDTH : 0;
 
     const auto& cfg = args.program_config;
     const uint32_t QC = cfg.q_chunk_size / tt::constants::TILE_HEIGHT;
-    const uint32_t KC = cfg.k_chunk_size / tt::constants::TILE_WIDTH;
-    const uint32_t HB = resolve_head_group(cfg, Hi);
     const uint32_t G = 1;
-    const uint32_t subblock_basis = HB;
-    // Step-E band reorder assumes no head streaming (all heads resident): stream_heads pads the band loop with
-    // phantom q-mcast bands that the reorder would perturb. HB == Hi means head_group_size was 0 or Hi.
-    TT_FATAL(HB == Hi, "indexer_score fused: head_group_size must be 0 or Hi (no head streaming) on the fused path");
 
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         ttnn::get_compute_kernel_config_args(q.device()->arch(), args.compute_kernel_config);
-    const uint32_t dst_size = fp32_dest_acc_en ? 4 : 8;
-    const uint32_t qk_subblock_h =
-        ttnn::prim::detail::determine_largest_subblock_size(subblock_basis, 1, dst_size).first;
-    TT_FATAL(
-        subblock_basis % qk_subblock_h == 0,
-        "head count {} not divisible by qk_subblock_h {}",
-        subblock_basis,
-        qk_subblock_h);
 
     // --- banded-product schedule (DSA: group_count = Sqt/QC), on a grid REDUCED to leave AG worker columns. ---
     const auto phys_grid = q.device()->compute_with_storage_grid_size();
@@ -173,6 +154,7 @@ ProgramDescriptor build_ring_program_descriptor(
     const uint32_t ring_size = ring_size_for(args, q);  // shared with validate/signaler (same ring extent)
     TT_FATAL(ring_size <= 32, "indexer_score fused: Ring size {} exceeds the consumer gate capacity 32", ring_size);
     const uint32_t sll_t = Tt / ring_size;  // physical tiles per SP shard in gathered K
+    const uint32_t KC = k_chunk_tiles(cfg, sll_t);  // units never cross a shard
     // The two-marker protocol requires both ring directions to carry slices. Linear topologies and a two-chip
     // ring leave one direction with no targets, whose writer intentionally discards its local packet stream.
     const bool partial_readiness_enabled = fused.topology == ttnn::ccl::Topology::Ring && ring_size > 2 &&
@@ -181,12 +163,12 @@ ProgramDescriptor build_ring_program_descriptor(
     const uint32_t work_unit_count = ring_size * units_per_shard;
     const uint32_t group_count = Sqt / QC;                             // q-groups (banded schedule rows)
     const uint32_t group_rows = rows_for_groups(group_count, grid_y);  // grid rows per group (k-mcast)
-    const uint32_t num_groups = group_count / group_rows;  // phase-stack count (groups per row, round-robin)
+    const uint32_t group_phases = group_count / group_rows;  // phase-stack count (groups per row, round-robin)
     // A zero-band core is harmless for a single group phase, and retaining the ring-wide basis preserves the
     // measured production and partial-readiness receiver grids. With multiple phases, however, its compute
     // kernel returns while its reader can block on the next single-buffered q/w multicast. Size that geometry
     // from one shard so every participating lane has at least one unit in every wave.
-    const uint32_t lane_sizing_units = num_groups > 1 ? units_per_shard : work_unit_count;
+    const uint32_t lane_sizing_units = group_phases > 1 ? units_per_shard : work_unit_count;
     const uint32_t cols_used = cols_for_bands(lane_sizing_units, compute_cols_x);
     const uint32_t num_blocks =
         band_row_blocks(group_count, lane_sizing_units, compute_cols_x, grid_y);  // row-block reps
@@ -202,14 +184,6 @@ ProgramDescriptor build_ring_program_descriptor(
             shard = transport_to_tensor_rank(args, shard);
         }
     }
-    // Only the largest lane count is needed on the host; kernels reconstruct physical starts.
-    const indexer_ring_schedule::Geometry schedule_geometry{
-        ring_size, units_per_shard, sll_t, KC, num_blocks, cols_used};
-    uint32_t max_bands = 0;
-    for (uint32_t lane = 0; lane < num_blocks * cols_used; ++lane) {
-        max_bands = std::max(max_bands, indexer_ring_schedule::band_count(schedule_geometry, lane));
-    }
-
     const CoreRange core_rect(CoreCoord{0, 0}, CoreCoord{cols_used - 1, rows_used - 1});
     const CoreRangeSet core_ranges(core_rect);
 
@@ -238,20 +212,10 @@ ProgramDescriptor build_ring_program_descriptor(
     const uint32_t q_recv_sem = q_mcast_on ? push_sem(0) : 0;
     const uint32_t q_valid_sem = q_mcast_on ? push_sem(1) : 0;
 
-    const uint32_t bf16_tile = tt::tile_size(tt::DataFormat::Float16_b);
-    const uint32_t fp32_tile = tt::tile_size(tt::DataFormat::Float32);
-    const bool q_is_bfp8 = q.dtype() == tt::tt_metal::DataType::BFLOAT8_B;
-    const bool k_is_bfp8 = k.dtype() == tt::tt_metal::DataType::BFLOAT8_B;
-    const tt::DataFormat q_fmt = q_is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
-    const tt::DataFormat k_fmt = k_is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
-    const uint32_t q_tile = tt::tile_size(q_fmt);
-    const uint32_t k_tile = tt::tile_size(k_fmt);
-    const tt::DataFormat acc_fmt = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    const uint32_t acc_tile = fp32_dest_acc_en ? fp32_tile : bf16_tile;
-    // Provably false under the HB==Hi guard above; kept so the CB sizing below mirrors the classic factory.
-    const bool stream_heads = HB < Hi;
+    const tt::DataFormat q_fmt = matmul_input_format(q);
+    const tt::DataFormat k_fmt = matmul_input_format(k);
 
-    // CB allocation (DSA: no fuse_single, no block-pool). Slot order == CbArg; index continuous from c_0.
+    // CB allocation (DSA: relu, no block-pool). Slot order == CbArg; index continuous from c_0.
     std::array<uint32_t, num_cb_args> cb_id{};
     uint32_t next_cb_index = tt::CBIndex::c_0;
     auto make_cb = [&](uint32_t slot, uint32_t ntiles, tt::DataFormat fmt, uint32_t tile_bytes) {
@@ -263,45 +227,16 @@ ProgramDescriptor build_ring_program_descriptor(
             .format_descriptors = {{CBFormatDescriptor{
                 .buffer_index = static_cast<uint8_t>(idx), .data_format = fmt, .page_size = tile_bytes}}}});
     };
-    // cb_qk buffers a batch of relu(q.kT) tiles so compute runs the batch's matmuls then mul+accumulates,
-    // hoisting the matmul<->eltwise reinit out of the per-head loop (shared with the classic factory).
-    const auto [qk_batch_heads, qk_col_batch] = dsa_qk_batching(subblock_basis, QC, KC, stream_heads);
-    const PackerGate packer_gate = packer_gate_for(
-        {true /*apply_relu*/,
-         stream_heads,
-         qk_col_batch,
-         qk_batch_heads,
-         QC,
-         KC,
-         HB,
-         Dt,
-         dst_size,
-         acc_tile,
-         bf16_tile});
-
-    make_cb(cb_q_arg, (stream_heads ? 2 : 1) * HB * QC * Dt, q_fmt, q_tile);
-    make_cb(cb_k_arg, 2 * KC * Dt, k_fmt, k_tile);
-    // Packer gate: one extra tile carries the reader's per-(q row, head) gate sign masks.
-    make_cb(cb_w_arg, Hi * QC + (packer_gate.enabled ? 1 : 0), tt::DataFormat::Float16_b, bf16_tile);
-    make_cb(cb_mask_arg, args.key_compression_ratio + 1, tt::DataFormat::Float16_b, bf16_tile);
-    // cb_qk: the packer gate's positive/negative-row sums (2 * KC), else the batched relu(q.kT) strip for
-    // the gate-mul phase.
-    make_cb(cb_qk_arg, packer_gate.enabled ? 2 * KC : qk_col_batch * qk_batch_heads, acc_fmt, acc_tile);
-    // cb_out_strip holds the untilized output, double-buffered (2*KC; no block-pool on the DSA path).
-    make_cb(cb_out_strip_arg, 2 * KC, tt::DataFormat::Float16_b, bf16_tile);
-    // cb_acc_strip accumulates a whole unit's QC*KC strip, then untilizes under ONE pack_untilize bracket.
-    // max(2*KC, .) keeps the QC<=2 double buffer and a whole multiple of QC*KC so a push never wraps mid-unit.
-    make_cb(cb_acc_strip_arg, std::max(2u * KC, QC * KC), acc_fmt, acc_tile);
-    if (packer_gate.enabled) {
-        make_cb(cb_q_gated_arg, HB * QC * Dt, tt::DataFormat::Float16_b, bf16_tile);
-    }
+    const uint32_t k_cols_per_pass = k_cols_per_pass_for(KC);
+    make_indexer_cbs(
+        make_cb, {Hi, QC, KC, Dt, q_fmt, k_fmt, /*apply_relu=*/true, /*block_tiles=*/0u, args.key_compression_ratio});
 
     // The reader publishes one copy of the derived geometry to each single-consumer mailbox. Allocate these
     // after the shared CB slots so the classic factory's indices remain unchanged.
     const bool has_meta = tensors.has_chunk_start_metadata();
-    const bool has_slot_meta_cb = tensors.has_cache_slot_metadata();
+    const bool has_slot_meta = tensors.has_cache_slot_metadata();
     uint32_t cb_meta_derived = 0, cb_meta_writer = 0, cb_meta_slot = 0;
-    if (has_meta || has_slot_meta_cb) {
+    if (has_meta || has_slot_meta) {
         const auto make_meta_cb = [&](uint32_t& slot) {
             slot = next_cb_index++;
             desc.cbs.push_back(CBDescriptor{
@@ -316,7 +251,7 @@ ProgramDescriptor build_ring_program_descriptor(
             make_meta_cb(cb_meta_derived);
             make_meta_cb(cb_meta_writer);
         }
-        if (has_slot_meta_cb) {
+        if (has_slot_meta) {
             // A DEDICATED landing slot for the 1-element user-id read. It cannot share cb_meta_derived:
             // that CB is the reader->compute mailbox and has already been pushed by the time the fused
             // block runs, so reserving it again would block on compute popping it -- a deadlock, not a
@@ -332,6 +267,7 @@ ProgramDescriptor build_ring_program_descriptor(
     // the pitch against its NoC's alignment.
     const uint32_t align = tt::tt_metal::hal::get_l1_alignment();
     const uint32_t scratch_pitch = has_block_max ? tt::round_up(KC * sizeof(uint16_t) + align - 2, align) : 0u;
+    const uint32_t bf16_tile = tt::tile_size(tt::DataFormat::Float16_b);
     if (has_block_max) {
         make_cb(cb_scaler_arg, 1, tt::DataFormat::Float16_b, bf16_tile);
         make_cb(
@@ -343,7 +279,7 @@ ProgramDescriptor build_ring_program_descriptor(
             cb_block_max_arg, indexer_ring_schedule::block_max_pooled_tiles(KC), tt::DataFormat::Float16_b, bf16_tile);
         // The core's maxima slice of the query rows its q-group row produces in up to two group phases.
         const uint32_t slice_rows =
-            indexer_ring_schedule::block_max_slice_phases(num_groups) * QC * tt::constants::TILE_HEIGHT;
+            indexer_ring_schedule::block_max_slice_phases(group_phases) * QC * tt::constants::TILE_HEIGHT;
         const uint32_t slice_bytes =
             indexer_ring_schedule::block_max_slice_entries(Tt, num_blocks * cols_used) * sizeof(uint16_t);
         make_cb(
@@ -379,7 +315,7 @@ ProgramDescriptor build_ring_program_descriptor(
     }
     // Block maxima, per slice slot (a group phase's rows): the lanes whose maxima have landed in the core's slice, and
     // the slice cores that have written the slot out of theirs (freeing it for reuse). Unused slots get id 0.
-    const uint32_t slice_slots = has_block_max ? indexer_ring_schedule::block_max_slice_phases(num_groups) : 0;
+    const uint32_t slice_slots = has_block_max ? indexer_ring_schedule::block_max_slice_phases(group_phases) : 0;
     std::array<uint32_t, 2> slice_landed_sems{}, slice_freed_sems{};
     for (uint32_t slot = 0; slot < slice_slots; ++slot) {
         slice_landed_sems[slot] = push_sem(0);
@@ -392,144 +328,88 @@ ProgramDescriptor build_ring_program_descriptor(
     sdpa_sig.initialized_fused_op = true;
 
     // Compile-time args (common dims + CB indices).
-    std::vector<uint32_t> common_ct = {
-        Hi,
-        Sqt,
-        Tt,
-        Dt,
-        QC,
-        KC,
-        HB,
-        G,
-        /*block_tiles=*/0u,
-        args.key_compression_ratio,
-        has_block_max ? 1u : 0u,
-        scratch_pitch};
-    common_ct.insert(common_ct.end(), cb_id.begin(), cb_id.end());
+    const std::vector<uint32_t> common_ct =
+        common_compile_args(cb_id, Hi, Sqt, Tt, Dt, QC, KC, G, /*block_tiles=*/0u, args.key_compression_ratio);
 
+    // Positional args after the common ones are the TensorAccessors (placeholder q accessors when unused).
+    const bool has_valid_end = tensors.has_valid_end_metadata();
     std::vector<uint32_t> reader_ct = common_ct;
-    reader_ct.push_back(1u);  // fused_ring on
     tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
     tt::tt_metal::TensorAccessorArgs(*k.buffer()).append_to(reader_ct);
     tt::tt_metal::TensorAccessorArgs(*w.buffer()).append_to(reader_ct);
-    tt::tt_metal::TensorAccessorArgs(*k_local.buffer()).append_to(reader_ct);  // fused: local SP shard (AG input)
-    reader_ct.push_back(k_mcast_on);
-    reader_ct.push_back(q_mcast_on);
-    reader_ct.push_back(k_send_sem);
-    reader_ct.push_back(k_recv_sem);
-    reader_ct.push_back(k_valid_sem);
-    reader_ct.push_back(q_send_sem);
-    reader_ct.push_back(q_recv_sem);
-    reader_ct.push_back(q_valid_sem);
-    reader_ct.push_back(0u);  // fuse_single off (DSA)
-    reader_ct.push_back(0u);  // fused_stream_k off
-    reader_ct.push_back(0u);  // synthesize_gate off (reads real weights)
-    reader_ct.push_back(0u);  // gate_scale_bits (unused)
-    // Block-cyclic (per-SP-shard) K layout, passed as 5 compile-time-constexpr args to match the non-fused
-    // reader's logical_to_physical_page<> template: {block_cyclic, chunk_local_tiles, sp, shard_stride_gap,
-    // slab_stride_gap}. Default {0,1,1,0,0} (identity) when not block-cyclic. Gaps match the regular factory:
-    // shard_stride_gap = Tt/sp - chunk_local, slab_stride_gap = chunk_local*(sp-1).
-    const auto block_cyclic_ct = [&args, Tt, cl_t]() {
-        std::array<uint32_t, 5> ct{0, 1, 1, 0, 0};
-        if (!args.has_block_cyclic()) {
-            return ct;
-        }
-        // KV dedup stripes the KEYS tp-times finer than the queries, so key off key_stripes()/
-        // key_stripe_chunk() (== sp/chunk_local when key_stripe_split == 1, so unsplit stays byte-identical).
-        const uint32_t sp = args.key_stripes();
-        const uint32_t stripe_t = args.key_stripe_chunk() / tt::constants::TILE_WIDTH;
-        ct = {1, stripe_t, sp, (Tt / sp) - stripe_t, stripe_t * (sp - 1)};
-        return ct;
-    }();
-    reader_ct.insert(reader_ct.end(), block_cyclic_ct.begin(), block_cyclic_ct.end());
-    // Full-mesh rank mapping first, then partial readiness (+9), then #55617's physical SP size (+10),
-    // then the metadata blocks at meta_ct_base = bc_ct_base + 11. The reader reads them in exactly this
-    // order and every entry is fixed-width, so one kernel binary serves both forms. Keep this comment in
-    // step with the reader: a stale offset here is how the metadata block last collided with a new
-    // block-cyclic arg, and that collision does not surface as a merge conflict.
+    tt::tt_metal::TensorAccessorArgs(*k_local.buffer()).append_to(reader_ct);  // local SP shard (AG input)
+    tt::tt_metal::TensorAccessorArgs(has_meta ? *tensors.chunk_start_idx_tensor->buffer() : *q.buffer())
+        .append_to(reader_ct);
+    tt::tt_metal::TensorAccessorArgs(has_slot_meta ? *tensors.cache_batch_idx_tensor->buffer() : *q.buffer())
+        .append_to(reader_ct);
+    tt::tt_metal::TensorAccessorArgs(has_valid_end ? *tensors.valid_end_tensor->buffer() : *q.buffer())
+        .append_to(reader_ct);
+    std::vector<uint32_t> writer_ct = common_ct;
+    tt::tt_metal::TensorAccessorArgs(*out.buffer()).append_to(writer_ct);
+    // The block maxima tensor's accessor (the output's when absent, keeping the layout fixed).
+    tt::tt_metal::TensorAccessorArgs(has_block_max ? *tensors.block_max_output->buffer() : *out.buffer())
+        .append_to(writer_ct);
+    const std::vector<uint32_t>& compute_ct = common_ct;
+
     const RingAttentionRankMapping rank_mapping{
         .full_mesh = fused.full_mesh,
         .orientation = fused.snake_orientation,
         .mesh_rows = fused.mesh_rows,
         .mesh_cols = fused.mesh_cols,
         .column_major_ranks = fused.column_major};
-    reader_ct.push_back(rank_mapping_compile_time_arg(rank_mapping));
-    reader_ct.push_back(static_cast<uint32_t>(rank_mapping.orientation));
-    reader_ct.push_back(rank_mapping.mesh_rows);
-    reader_ct.push_back(rank_mapping.mesh_cols);
-    reader_ct.push_back(static_cast<uint32_t>(partial_readiness_enabled));
-    reader_ct.push_back(ring_size);  // physical SP shard count for shard-major specialization
-
-    // Fixed-width metadata block. sp / chunk_local already arrived via block_cyclic_ct above.
-    reader_ct.push_back(has_meta ? 1u : 0u);
-    reader_ct.push_back(indexer_common::reader::ChunkMetadata);
-    reader_ct.push_back(has_meta ? cb_meta_derived : 0u);
-    reader_ct.push_back(has_meta ? cb_meta_writer : 0u);
-    reader_ct.push_back(has_meta ? Sq : 0u);
-    // Same predicate the host uses in device_causal_geometry(), so the reader picks the same causal
-    // branch. NOT sp_axis alone: a fused full-mesh ring is rotation-exact without a named SP axis.
-    reader_ct.push_back(has_meta && program::rotation_exact_sp_geometry(args) ? 1u : 0u);
-    // Geometry split, so the reader can recover the sp/chunk_local that device_causal_geometry uses: the
-    // key-stripe split (tp under KV dedup) times the full-mesh query regrouping (mesh_cols on a fused
-    // full-mesh ring, see query_geometry_split). 1 everywhere else.
-    reader_ct.push_back(has_meta ? args.key_stripe_split * program::query_geometry_split(args) : 1u);
-    tt::tt_metal::TensorAccessorArgs(has_meta ? *tensors.chunk_start_idx_tensor->buffer() : *q.buffer())
-        .append_to(reader_ct);
-    // Cache-slot select, same fixed-width discipline as the block above (one kernel binary serves both
-    // forms). local_slot_pages is shape-derived, and therefore already hashed: it is the per-(user, layer)
-    // page stride the reader multiplies its on-device recomposed slot by.
-    const bool has_slot_meta = tensors.has_cache_slot_metadata();
-    const uint32_t local_slot_pages_ct = (k_local.logical_shape()[2] / tt::constants::TILE_HEIGHT) *
-                                         (k_local.logical_shape()[3] / tt::constants::TILE_WIDTH);
-    // No presence flag: metadata mode is one flag, selected above. The slot index goes in
-    // UNCONDITIONALLY -- the kernel decides from the common arg's VALUE (0 = no slot to select), and a 0
-    // here would alias slot 0 (q's address, never 0) and read as "slot supplied".
-    reader_ct.push_back(indexer_common::reader::SlotMetadata);
-    reader_ct.push_back(has_slot_meta ? local_slot_pages_ct : 0u);
-    reader_ct.push_back(has_slot_meta ? cb_meta_slot : 0u);
-    reader_ct.push_back(has_slot_meta ? static_cast<uint32_t>(k_local.logical_shape()[0]) : 0u);
-    tt::tt_metal::TensorAccessorArgs(has_slot_meta ? *tensors.cache_batch_idx_tensor->buffer() : *q.buffer())
-        .append_to(reader_ct);
-    const bool has_valid_end = tensors.has_valid_end_metadata();
-    // No presence flag: metadata mode is selected once, above. The slot index is pushed UNCONDITIONALLY
-    // -- the kernel decides from the common arg's VALUE (0 = uncapped), so a 0 here would alias slot 0
-    // (q's address, never 0) and read as "bound supplied".
-    reader_ct.push_back(static_cast<uint32_t>(indexer_common::reader::ValidEnd));
-    tt::tt_metal::TensorAccessorArgs(has_valid_end ? *tensors.valid_end_tensor->buffer() : *q.buffer())
-        .append_to(reader_ct);
-
-    std::vector<uint32_t> writer_ct = common_ct;
-    writer_ct.push_back(1u);  // fused_ring on
-    const uint32_t out_elem_bytes = out.element_size();
-    writer_ct.push_back(T * out_elem_bytes);  // row-major page = one output row (no pooling)
-    writer_ct.push_back(block_cyclic_ct[0]);  // shard-major physical -> logical output mapping
-    writer_ct.push_back(block_cyclic_ct[1]);
-    writer_ct.push_back(block_cyclic_ct[2]);  // logical key stripe count (SP * TP for TP-sharded KV)
-    writer_ct.push_back(ring_size);           // physical SP shard count
-    tt::tt_metal::TensorAccessorArgs(*out.buffer()).append_to(writer_ct);
-    // Metadata flag and reader-to-writer mailbox.
-    writer_ct.push_back(has_meta ? 1u : 0u);
-    writer_ct.push_back(has_meta ? cb_meta_writer : 0u);
-    // The block maxima tensor's accessor (the output's when absent, keeping the layout fixed).
-    tt::tt_metal::TensorAccessorArgs(has_block_max ? *tensors.block_max_output->buffer() : *out.buffer())
-        .append_to(writer_ct);
-
-    std::vector<uint32_t> compute_ct = common_ct;
-    compute_ct.push_back(qk_subblock_h);
-    compute_ct.push_back(qk_batch_heads);
-    compute_ct.push_back(qk_col_batch);
-    compute_ct.push_back(1u);                  // apply_relu (DSA)
-    compute_ct.push_back(0u);                  // fuse_single off
-    compute_ct.push_back(0u);                  // fused_stream_k off
-    compute_ct.push_back(1u);                  // fused_ring on
-    compute_ct.push_back(block_cyclic_ct[0]);  // shard-major physical -> logical causal mapping
-    compute_ct.push_back(block_cyclic_ct[1]);
-    compute_ct.push_back(block_cyclic_ct[2]);  // logical key stripe count (SP * TP for TP-sharded KV)
-    compute_ct.push_back(ring_size);           // physical SP shard count
-    // Metadata flag and reader-to-compute mailbox, after main's shard block. #55617 added the logical
-    // stripe count ahead of the physical SP size, so compute reads these at +11/+12 (was +10/+11).
-    compute_ct.push_back(has_meta ? 1u : 0u);
-    compute_ct.push_back(has_meta ? cb_meta_derived : 0u);
+    IndexerKernelArgs kernel_args;
+    kernel_args.schedule_blocks = num_blocks;
+    kernel_args.schedule_group_rows = group_rows;
+    kernel_args.schedule_groups = group_phases;
+    kernel_args.schedule_ring_size = ring_size;
+    kernel_args.schedule_units = units_per_shard;
+    kernel_args.schedule_cols = cols_used;
+    kernel_args.k_cols_per_pass = k_cols_per_pass;
+    kernel_args.out_page_bytes = T * out.element_size();  // row-major page = one output row (no pooling)
+    kernel_args.k_mcast = k_mcast_on;
+    kernel_args.q_mcast = q_mcast_on;
+    kernel_args.k_send_sem = k_send_sem;
+    kernel_args.k_recv_sem = k_recv_sem;
+    kernel_args.k_valid_sem = k_valid_sem;
+    kernel_args.q_send_sem = q_send_sem;
+    kernel_args.q_recv_sem = q_recv_sem;
+    kernel_args.q_valid_sem = q_valid_sem;
+    kernel_args.block_cyclic = block_cyclic_compile_args(args, Tt);
+    kernel_args.fused_ring = true;
+    kernel_args.physical_sp = ring_size;
+    kernel_args.full_mesh_rank_mapping = rank_mapping_compile_time_arg(rank_mapping);
+    kernel_args.snake_orientation = static_cast<uint32_t>(rank_mapping.orientation);
+    kernel_args.rank_mapping_mesh_rows = rank_mapping.mesh_rows;
+    kernel_args.rank_mapping_mesh_cols = rank_mapping.mesh_cols;
+    kernel_args.partial_readiness = partial_readiness_enabled;
+    kernel_args.metadata_mode = has_meta;
+    kernel_args.meta_rt_base = indexer_common::reader::ChunkMetadata;
+    if (has_meta) {
+        kernel_args.cb_meta_derived = cb_meta_derived;
+        kernel_args.cb_meta_writer = cb_meta_writer;
+        kernel_args.meta_sq = Sq;
+        // Same predicate the host uses in device_causal_geometry(), so the reader picks the same causal
+        // branch. NOT sp_axis alone: a fused full-mesh ring is rotation-exact without a named SP axis.
+        kernel_args.meta_rotation_exact = program::rotation_exact_sp_geometry(args) ? 1u : 0u;
+        // Geometry split, so the reader can recover the sp/chunk_local that device_causal_geometry uses: the
+        // key-stripe split (tp under KV dedup) times the full-mesh query regrouping (mesh_cols on a fused
+        // full-mesh ring, see query_geometry_split).
+        kernel_args.meta_key_stripe_split = args.key_stripe_split * program::query_geometry_split(args);
+    }
+    // The slot and valid-end rt bases go in UNCONDITIONALLY: the kernel decides from the common arg's VALUE
+    // (0 = absent), and a 0 base would alias slot 0 (q's address, never 0) and read as "supplied".
+    kernel_args.slot_rt_base = indexer_common::reader::SlotMetadata;
+    if (has_slot_meta) {
+        // Shape-derived, and therefore already hashed: the per-(user, layer) page stride the reader multiplies
+        // its on-device recomposed slot by, and the slot count that bounds it.
+        kernel_args.slot_local_pages = cache_slot_pages(k_local);
+        kernel_args.cb_meta_slot = cb_meta_slot;
+        kernel_args.slot_cache_extent = static_cast<uint32_t>(k_local.logical_shape()[0]);
+    }
+    kernel_args.vend_rt_base = static_cast<uint32_t>(indexer_common::reader::ValidEnd);
+    kernel_args.block_max_out = has_block_max;
+    kernel_args.block_max_row_bytes = scratch_pitch;
+    const KernelDescriptor::NamedCompileTimeArgs named_args = kernel_args.named();
 
     const std::string kdir = "ttnn/cpp/ttnn/operations/experimental/indexer_score/device/kernels/";
     KernelDescriptor reader_kernel{};
@@ -554,19 +434,9 @@ ProgramDescriptor build_ring_program_descriptor(
         .dst_full_sync_en = dst_full_sync_en,
         .math_approx_mode = math_approx_mode};
 
-    const KernelDescriptor::NamedCompileTimeArgs schedule_args{
-        {"schedule_blocks", num_blocks},
-        {"schedule_group_rows", group_rows},
-        {"schedule_groups", num_groups},
-        {"schedule_max_bands", max_bands},
-        {"schedule_ring_size", ring_size},
-        {"schedule_units", units_per_shard},
-        {"schedule_cols", cols_used},
-        {"packer_gate", packer_gate.enabled ? 1u : 0u},
-        {"packer_gate_cols", packer_gate.cols}};
-    reader_kernel.named_compile_time_args = schedule_args;
-    writer_kernel.named_compile_time_args = schedule_args;
-    compute_kernel.named_compile_time_args = schedule_args;
+    reader_kernel.named_compile_time_args = named_args;
+    writer_kernel.named_compile_time_args = named_args;
+    compute_kernel.named_compile_time_args = named_args;
 
     // Append uniform scalar fields to a kernel's common argument list, preserving order.
     const auto append_scalars = [](KernelDescriptor::RTArgList& rt, const auto& range) {
@@ -580,12 +450,10 @@ ProgramDescriptor build_ring_program_descriptor(
     // Indexed mode (scalar OR metadata) gathers one slot into slot 0 of a batch-1 scratch, so remote
     // reads start at zero; only the non-indexed contract keeps the shape-derived base.
     const uint32_t k_batch_page_offset =
-        (args.cache_batch_idx.has_value() || tensors.has_cache_slot_metadata()) ? 0u : pcache.k_batch_page_offset;
-    const uint32_t local_slot_pages = (k_local.logical_shape()[2] / tt::constants::TILE_HEIGHT) *
-                                      (k_local.logical_shape()[3] / tt::constants::TILE_WIDTH);
+        (args.cache_batch_idx.has_value() || has_slot_meta) ? 0u : pcache.k_batch_page_offset;
     // Metadata path: leave the offset at 0 and let the reader derive it from the on-device user id.
     const uint32_t k_local_batch_page_offset =
-        tensors.has_cache_slot_metadata() ? 0u : args.cache_batch_idx.value_or(0) * local_slot_pages;
+        has_slot_meta ? 0u : args.cache_batch_idx.value_or(0) * cache_slot_pages(k_local);
     const uint32_t kv_len_tiles = pcache.kv_len_tiles;
 
     std::vector<uint32_t> fused_rt;
@@ -1003,10 +871,7 @@ void RingIndexerScoreDsaMeshWorkloadFactory::override_runtime_arguments(
             pcache.k_batch_page_offset = 0;
         }
         if (!has_slot_metadata) {
-            const auto& shape = k_local.logical_shape();
-            const uint32_t local_slot_pages =
-                (shape[2] / tt::constants::TILE_HEIGHT) * (shape[3] / tt::constants::TILE_WIDTH);
-            k_local_batch_page_offset = scalar_controls.cache_batch * local_slot_pages;
+            k_local_batch_page_offset = scalar_controls.cache_batch * cache_slot_pages(k_local);
         }
     }
     const uint32_t slot_metadata_address =

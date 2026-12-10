@@ -15,14 +15,12 @@ namespace ttnn::operations::experimental::indexer_score::detail {
 void bind_indexer_score(nb::module_& mod) {
     nb::class_<IndexerScoreProgramConfig>(mod, "IndexerScoreProgramConfig")
         .def(
-            nb::init<std::size_t, std::size_t, std::size_t>(),
+            nb::init<std::size_t, std::size_t>(),
             nb::kw_only(),
             nb::arg("q_chunk_size") = 32,
-            nb::arg("k_chunk_size") = 32,
-            nb::arg("head_group_size") = 1)
+            nb::arg("k_chunk_size") = 256)
         .def_rw("q_chunk_size", &IndexerScoreProgramConfig::q_chunk_size)
-        .def_rw("k_chunk_size", &IndexerScoreProgramConfig::k_chunk_size)
-        .def_rw("head_group_size", &IndexerScoreProgramConfig::head_group_size);
+        .def_rw("k_chunk_size", &IndexerScoreProgramConfig::k_chunk_size);
 
     ttnn::bind_function<"indexer_score_dsa", "ttnn.experimental.">(
         mod,
@@ -50,9 +48,9 @@ void bind_indexer_score(nb::module_& mod) {
                 (default) preserves legacy behavior; 4 enables compressed-key DSA.
                 K sequence/output/kv_len are compressed rows, while query and
                 chunk_start_idx geometry remain token units.
-            program_config: work-unit knobs (q_chunk_size, k_chunk_size,
-                head_group_size; elements, tile-aligned). Defaults always fit
-                L1; raise head_group_size (0 = all resident) for performance.
+            program_config: work-unit knobs (q_chunk_size, k_chunk_size;
+                elements, tile-aligned). All heads stay resident in L1. Larger
+                k_chunk_size (default 256, capped at T) runs fewer, wider matmul passes.
             compute_kernel_config: optional DeviceComputeKernelConfig. Only
                 math_fidelity is honored (default: HiFi2, or LoFi when q and k
                 are both bfloat8_b); fp32_dest_acc_en / dst_full_sync_en must
@@ -146,15 +144,14 @@ void bind_indexer_score(nb::module_& mod) {
             num_groups: REQUIRED (no default). 1 sums all Hi heads into one plane
                 (the TP=4 group-aligned deployment, Hi=1/device). G>1 partitions the heads into G groups
                 of Hi/G and sums within each group -> output [B, G, Sq, T] (multiple
-                GQA groups on one chip). G>1 needs all heads resident
-                (head_group_size 0 or Hi) and k_chunk_size >= 64.
+                GQA groups on one chip).
             block_size: 0 (default) = no pooling -> score [B, G, Sq, T]. >0 =
                 block-max-pool over block_size keys -> score [B, G, Sq, T/block_size]
                 (block selection; the downstream topk then picks per-group top-k
                 blocks). Requires block_size a multiple of 32, T % block_size == 0,
                 and k_chunk_size % block_size == 0.
-            program_config: work-unit knobs (q_chunk_size, k_chunk_size,
-                head_group_size; elements, tile-aligned). Defaults always fit L1.
+            program_config: work-unit knobs (q_chunk_size, k_chunk_size;
+                elements, tile-aligned). All heads stay resident in L1.
             compute_kernel_config: optional DeviceComputeKernelConfig. Only
                 math_fidelity is honored (default: HiFi2, or LoFi when q and k
                 are both bfloat8_b); fp32_dest_acc_en / dst_full_sync_en must
@@ -264,7 +261,6 @@ void bind_indexer_score(nb::module_& mod) {
                 Query/chunk geometry is in token units; k, k_local, output width, and
                 kv_len are compressed-key rows.
             program_config: IndexerScoreProgramConfig work-unit knobs; see indexer_score_dsa.
-                head_group_size must be 0 (all Hi resident) or Hi -- head streaming is not supported here
             compute_kernel_config: optional DeviceComputeKernelConfig (only math_fidelity honored)
             cache_batch_idx: optional int selecting one k_local cache slot; only that slot is gathered into
                 k slot 0. See indexer_score_dsa.

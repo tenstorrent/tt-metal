@@ -155,13 +155,10 @@ def run_dsa(
 
 
 @pytest.mark.parametrize("heads", [1, 3, 8, 16, 32, 40, 64])
-@pytest.mark.parametrize("q_chunk,k_chunk,head_group", [(32, 64, 0), (64, 32, 1)])
-def test_indexer_score_weights(device, heads, q_chunk, k_chunk, head_group):
-    """Signed gates, odd head counts and overlapping in-place tile expansion, on two cached dispatches.
-
-    Resident and streamed heads cover both gate-multiply implementations.
-    """
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk, head_group_size=head_group)
+@pytest.mark.parametrize("q_chunk,k_chunk", [(32, 64), (32, 256)])
+def test_indexer_score_weights(device, heads, q_chunk, k_chunk):
+    """Signed gates, odd head counts and overlapping in-place tile expansion, on two cached dispatches."""
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk)
     for seed in (42, 123):
         q, k, w = make_inputs(heads, 64, 64, 256, seed=seed)
         q_dev, k_dev = to_device(q, device), to_device(k, device)
@@ -259,13 +256,11 @@ def assert_pooled_match(out, ref, num_groups, sq, nblocks, pcc_floor=0.999):
 def glx_config(heads):
     """GLX chunked-prefill knobs for the deployments (GLM5 8h).
 
-    head_group_size=0 keeps all heads resident (streaming is ~24x slower). QC=2 reuses each K chunk
-    across 2 q-rows (~2x fewer K reads). k_chunk: GLM5 KC=16 (compute optimum).
+    QC=2 reuses each K chunk across 2 q-rows (~2x fewer K reads). k_chunk: GLM5 KC=16 (compute optimum).
     """
     return ttnn.IndexerScoreProgramConfig(
         q_chunk_size=64,
         k_chunk_size=512 if heads <= 8 else 256,
-        head_group_size=0,
     )
 
 
@@ -295,8 +290,8 @@ def test_indexer_score_accuracy(device, sp_rank, q_dtype, case_id, heads):
 MINI = dict(heads=64, dim=128, sq=64, t=256)  # 64 heads, D=128, Sq=2 tiles, T=8 tiles
 
 
-def _run_and_check(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group):
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk, head_group_size=head_group)
+def _run_and_check(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk):
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk)
     q, k, w = make_inputs(heads, dim, sq, t)
     out = run_dsa(q, k, w, chunk_start, device, program_config=cfg)
     ref = indexer_score_dsa_ref(q, k, w, chunk_start)
@@ -309,22 +304,19 @@ def test_indexer_score_dsa_gate_sign_patterns(device):
     face boundary (rows 0-15 vs 16-31), so each signed-row sum is skipped, packed whole, or row-selected."""
     heads, dim, sq, t = 16, 128, 128, 640
     chunk_start = t - sq
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=320, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=320)
     q, k, w = make_inputs(heads, dim, sq, t)
     rows = torch.arange(sq)
+    patterns = [
+        lambda c: c,  # random signs
+        lambda c: c.abs(),  # all positive
+        lambda c: -c.abs(),  # all negative
+        lambda c: torch.where(rows % 2 == 0, c.abs(), -c.abs()),  # row-alternating
+        lambda c: torch.zeros_like(c),  # zero
+        lambda c: torch.where(rows % 32 < 16, c.abs(), -c.abs()),  # flip at the face boundary
+    ]
     for head in range(heads):
-        magnitude = w[0, 0, :, head].abs()
-        pattern = head % 6
-        if pattern == 1:
-            w[0, 0, :, head] = magnitude
-        elif pattern == 2:
-            w[0, 0, :, head] = -magnitude
-        elif pattern == 3:
-            w[0, 0, :, head] = torch.where(rows % 2 == 0, magnitude, -magnitude)
-        elif pattern == 4:
-            w[0, 0, :, head] = 0
-        elif pattern == 5:
-            w[0, 0, :, head] = torch.where(rows % 32 < 16, magnitude, -magnitude)
+        w[0, 0, :, head] = patterns[head % len(patterns)](w[0, 0, :, head])
     out = run_dsa(q, k, w, chunk_start, device, program_config=cfg)
     ref = indexer_score_dsa_ref(q, k, w, chunk_start)
     assert_indexer_match(out, ref, sq, t, check_neg=True)
@@ -334,7 +326,7 @@ def test_indexer_score_dsa_compressed_key_ratio4(device):
     """Query positions stay in token units while K/output are compressed rows."""
     heads, dim, sq, t = 8, 128, 64, 64
     chunk_start = 96  # two q tiles exercise ratio-4 residues 24 then 0 in compressed-key tiles
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64)
     q, k, w = make_inputs(heads, dim, sq, t)
     out = run_dsa(q, k, w, chunk_start, device, program_config=cfg, key_compression_ratio=4)
     ref = indexer_score_dsa_ref(q, k, w, chunk_start, key_compression_ratio=4)
@@ -342,43 +334,36 @@ def test_indexer_score_dsa_compressed_key_ratio4(device):
 
 
 @pytest.mark.parametrize(
-    "q_chunk, k_chunk, head_group, chunk_start",
+    "heads, q_chunk, k_chunk, chunk_start",
     [
-        (32, 32, 1, 128),  # default: 1 head resident, streamed per output tile
-        (32, 32, 8, 128),  # head streaming, groups of 8
-        (32, 32, 32, 128),  # head streaming, 2 groups
-        (32, 32, 0, 128),  # all heads resident, single-tile chunks
-        (64, 32, 16, 128),  # QC=2 multi-row group (HB=16 of 64 to fit L1)
-        (32, 128, 0, 128),  # KC=4 chunked k, partial edge chunks
-        (64, 128, 16, 128),  # QC=2 and KC=4 together
-        (64, 128, 16, 160),  # chunk_start not a k_chunk multiple (diagonal mid-group)
+        (64, 32, 32, 128),  # single-tile k chunks (one k column per matmul pass)
+        (64, 32, 128, 128),  # KC=4 chunked k, partial edge chunks
+        (64, 32, 256, 128),  # KC=8: one full DEST of k columns per pass
+        (32, 64, 32, 128),  # QC=2 multi-row group (32 heads: 64 do not fit L1 at QC=2)
+        (32, 64, 128, 128),  # QC=2 and KC=4 together
+        (32, 64, 128, 160),  # chunk_start not a k_chunk multiple (diagonal mid-group)
     ],
-    ids=["hb1", "hb8", "hb32", "hb_all", "qc2", "kc4", "qc2_kc4", "diag_unaligned"],
+    ids=["kc1", "kc4", "kc8", "qc2", "qc2_kc4", "diag_unaligned"],
 )
-def test_indexer_score_knobs(device, q_chunk, k_chunk, head_group, chunk_start):
-    """QC/KC/head_group sweep on a fixed 64-head shape: head streaming vs all-resident, single vs
-    batched k chunks, multi-row q groups, and a diagonal that lands mid-chunk (chunk_start % KC != 0)."""
-    _run_and_check(device, MINI["heads"], MINI["dim"], MINI["sq"], MINI["t"], chunk_start, q_chunk, k_chunk, head_group)
+def test_indexer_score_knobs(device, heads, q_chunk, k_chunk, chunk_start):
+    """QC/KC sweep on a fixed shape: single vs batched k chunks, multi-row q groups, and a diagonal that
+    lands mid-chunk (chunk_start % KC != 0)."""
+    _run_and_check(device, heads, MINI["dim"], MINI["sq"], MINI["t"], chunk_start, q_chunk, k_chunk)
 
 
 @pytest.mark.parametrize(
-    "heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group",
+    "heads, dim, sq, t, chunk_start, q_chunk, k_chunk",
     [
-        (64, 128, 128, 128, 0, 32, 32, 0),  # prefill square: no history, fully-causal triangle from tile 0
-        (64, 128, 32, 32, 0, 32, 32, 0),  # single k-tile (Tt=1): in-tile diagonal only
-        (64, 128, 32, 256, 0, 32, 32, 1),  # row-0 long tail: 1 valid k-tile, long -inf suffix
-        (64, 128, 64, 256, 192, 32, 32, 0),  # fully-causal corner (chunk_start near T)
-        (32, 64, 64, 256, 128, 32, 32, 0),  # narrow head dim (D=64, Dt=2)
-        (16, 256, 64, 256, 128, 32, 32, 0),  # wide head dim (D=256, Dt=8)
-        (64, 128, 64, 192, 128, 32, 128, 0),  # KC does not divide Tt (Tt=6, KC=4 -> 2-tile last unit)
-        (64, 128, 64, 160, 96, 32, 128, 0),  # KC does not divide Tt (Tt=5, KC=4 -> 1-tile last unit)
-        (64, 128, 64, 160, 96, 32, 64, 0),  # KC does not divide Tt (Tt=5, KC=2 -> 1-tile last unit)
-        # head streaming (HB<Hi) AND KC not dividing Tt together: the reader must push a q block for
-        # every padded column compute walks, else compute hangs on the partial last unit (regression
-        # guard for the streaming/partial-KC deadlock).
-        (64, 128, 64, 192, 128, 32, 128, 8),  # stream HB=8 + Tt=6, KC=4 -> 2-tile last unit
-        (64, 128, 64, 160, 96, 32, 64, 8),  # stream HB=8 + Tt=5, KC=2 -> 1-tile last unit
-        (16, 128, 128, 2048, 512, 64, 32, 0),  # multicore: QC=2 group split across cores (per-core strip writes)
+        (64, 128, 128, 128, 0, 32, 32),  # prefill square: no history, fully-causal triangle from tile 0
+        (64, 128, 32, 32, 0, 32, 32),  # single k-tile (Tt=1): in-tile diagonal only
+        (64, 128, 32, 256, 0, 32, 32),  # row-0 long tail: 1 valid k-tile, long -inf suffix
+        (64, 128, 64, 256, 192, 32, 32),  # fully-causal corner (chunk_start near T)
+        (32, 64, 64, 256, 128, 32, 32),  # narrow head dim (D=64, Dt=2)
+        (16, 256, 64, 256, 128, 32, 32),  # wide head dim (D=256, Dt=8)
+        (64, 128, 64, 192, 128, 32, 128),  # KC does not divide Tt (Tt=6, KC=4 -> 2-tile last unit)
+        (64, 128, 64, 160, 96, 32, 128),  # KC does not divide Tt (Tt=5, KC=4 -> 1-tile last unit)
+        (64, 128, 64, 160, 96, 32, 64),  # KC does not divide Tt (Tt=5, KC=2 -> 1-tile last unit)
+        (16, 128, 128, 2048, 512, 64, 32),  # multicore: QC=2 group split across cores (per-core strip writes)
     ],
     ids=[
         "prefill_square",
@@ -390,15 +375,13 @@ def test_indexer_score_knobs(device, q_chunk, k_chunk, head_group, chunk_start):
         "kc_partial_tt6",
         "kc_partial_tt5_kc4",
         "kc_partial_tt5_kc2",
-        "stream_kc_partial_tt6",
-        "stream_kc_partial_tt5",
         "multicore_qc2",
     ],
 )
-def test_indexer_score_shapes(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group):
+def test_indexer_score_shapes(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk):
     """Shape/geometry coverage: prefill corners, single/partial k-tiles, narrow/wide head dims, KC not
     dividing Tt (partial last unit), and a multicore QC=2 split."""
-    _run_and_check(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group)
+    _run_and_check(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk)
 
 
 # Indexed KV cache: k is a shared [B, 1, T, D] cache and cache_batch_idx selects the batch slot to score.
@@ -446,7 +429,7 @@ def test_indexer_score_indexed_cache(device):
     switching slots on the same cache tensor does not recompile (the slot is excluded from the hash)."""
     c = IDX_CACHE
     B = 3
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32)
     q, w, k_cache = _indexed_inputs(B)
     q_dev, w_dev = to_device(q, device), to_device(w, device)
     k_dev = to_device(k_cache, device)  # tiled [B,1,T,D], DRAM interleaved
@@ -471,7 +454,7 @@ def test_indexer_score_indexed_cache_nd_sharded_k(device):
     reader resolves it through a TensorAccessor, so every slot still scores correctly."""
     c = IDX_CACHE
     B = 2
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32)
     q, w, k_cache = _indexed_inputs(B)
     q_dev, w_dev = to_device(q, device), to_device(w, device)
     k_mem = _nd_sharded_dram_config(device, rows_per_shard=c["t"])  # each [1,1,T,D] slot is one shard
@@ -492,7 +475,7 @@ def test_indexer_score_indexed_cache_rejects_oob(device, expect_error):
     slot is re-validated on a cache hit (validate_on_program_cache_hit), not only at miss time."""
     c = IDX_CACHE
     B = 2
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32)
     q, w, k_cache = _indexed_inputs(B)
     q_dev, w_dev = to_device(q, device), to_device(w, device)
     k_dev = to_device(k_cache, device)
@@ -513,7 +496,7 @@ def test_indexer_score_indexed_cache_requires_idx_for_multislot(device, expect_e
     rejected -- the non-indexed batch guard in validate_non_hashed. Pairs with the OOB-slot rejection to
     cover the indexed-cache batch invariants the program hash does not pin."""
     c = IDX_CACHE
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32)
     q, w, k_cache = _indexed_inputs(2)  # B=2 slots, but no cache_batch_idx supplied below
     q_dev, w_dev, k_dev = to_device(q, device), to_device(w, device), to_device(k_cache, device)
     with expect_error(RuntimeError, "batch must be 1"):
@@ -524,7 +507,7 @@ def test_indexer_score_rejects_sharded_q(device, expect_error):
     """Only k may be sharded; q (and weights) must stay interleaved. A sharded q is refused by the input
     validation (validate_non_hashed)."""
     c = IDX_CACHE
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32)
     q, w, k_cache = _indexed_inputs(1)
     q_mem = _nd_sharded_dram_config(device, rows_per_shard=32)  # shard q -> must be rejected (q stays interleaved)
     q_dev = ttnn.from_torch(q, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=q_mem)
@@ -539,7 +522,7 @@ def test_indexer_score_nd_sharded_k_multi_T(device):
     correctly."""
     c = IDX_CACHE
     heads, dim, sq, chunk_start = c["heads"], c["dim"], c["sq"], c["chunk_start"]
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32)
     k_mem = _nd_sharded_dram_config(device, rows_per_shard=128)  # fixed shard shape, independent of T
     device.clear_program_cache()
     for t in (256, 512):  # multiples of 128: same shard spec, different T (different shard count)
@@ -580,21 +563,18 @@ def _check_kv_len(out, q, k, w, kv_len):
 
 
 @pytest.mark.parametrize(
-    "q_chunk, k_chunk, head_group",
+    "q_chunk, k_chunk",
     [
-        (32, 32, 0),  # all heads resident, single-tile k chunks (the full-strip path)
-        (32, 32, 8),  # head streaming in groups of 8 (the per-column accumulate_row_streaming path)
-        (32, 128, 0),  # KC=4 chunked k: kv_len can land mid-chunk and zero whole trailing chunks
-        (64, 32, 16),  # QC=2 multi-row group, HB=16 of 64 resident
+        (32, 32),  # single-tile k chunks
+        (32, 128),  # KC=4 chunked k: kv_len can land mid-chunk and zero whole trailing chunks
     ],
-    ids=["resident", "stream", "chunked_k", "qc2"],
+    ids=["kc1", "chunked_k"],
 )
-def test_indexer_score_runtime_kv_len(device, q_chunk, k_chunk, head_group):
+def test_indexer_score_runtime_kv_len(device, q_chunk, k_chunk):
     """One oversized k buffer (T=512) scored at several kv_len <= T: each writes only [0, kv_len), matches
-    the reference there, and growing kv_len does NOT recompile (kv_len is hash-excluded). Swept over the
-    kernel paths (resident / streaming / chunked-k / multi-row)."""
+    the reference there, and growing kv_len does NOT recompile (kv_len is hash-excluded)."""
     c = KV_LEN
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk, head_group_size=head_group)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk)
     q, w, k = _kv_len_inputs()
     q_dev, w_dev, k_dev = to_device(q, device), to_device(w, device), to_device(k, device)
 
@@ -620,7 +600,7 @@ def test_indexer_score_rejects_bad_kv_len(device, expect_error):
     re-validated on a hit). It need NOT leave room for the causal window, which may end past the prefix --
     test_indexer_score_runtime_kv_len covers that positively."""
     c = KV_LEN
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32)
     q, w, k = _kv_len_inputs()
     q_dev, w_dev, k_dev = to_device(q, device), to_device(w, device), to_device(k, device)
 
@@ -680,16 +660,15 @@ def test_indexer_score_determinism(device, case_id, heads):
 # is that group's score row for the downstream block-max top-k.
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
-    "q_chunk, k_chunk, head_group",
-    [(32, 32, 0), (32, 128, 0), (32, 32, 8)],
-    ids=["fallback_kc1", "fullstrip_kc4", "stream_hb8"],
+    "q_chunk, k_chunk",
+    [(32, 32), (32, 128)],
+    ids=["kc1", "kc4"],
 )
-def test_indexer_score_msa_compute_paths(device, q_chunk, k_chunk, head_group):
-    """MSA raw dot (no relu) over every compute path: per-column fallback (KC=1), head-major full-strip
-    (KC=4 all-resident), and head streaming (HB=8). MINI shape, num_groups=1, scale gate."""
+def test_indexer_score_msa_compute_paths(device, q_chunk, k_chunk):
+    """MSA raw dot (no relu) at one and four k columns per matmul pass. MINI shape, num_groups=1, scale gate."""
     heads, dim, sq, t, chunk_start = MINI["heads"], MINI["dim"], MINI["sq"], MINI["t"], 128
     scale = dim**-0.5
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk, head_group_size=head_group)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk)
     q, k, _ = make_inputs(heads, dim, sq, t)
     out = run_msa(q, k, chunk_start, device, scale=scale, program_config=cfg)
     w_scale = torch.full((1, heads, sq, 1), scale, dtype=torch.bfloat16)  # MSA's constant gate = scale
@@ -702,7 +681,7 @@ def test_indexer_score_dsa_msa_differ(device):
     negative dot products the visible scores must differ (guards against the frontends sharing a path)."""
     heads, dim, sq, t, chunk_start = MINI["heads"], MINI["dim"], MINI["sq"], MINI["t"], 128
     scale = 1.0
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=128, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=128)
     q, k, _ = make_inputs(heads, dim, sq, t)
     w_const = torch.full((1, 1, sq, heads), scale, dtype=torch.bfloat16)  # match MSA's gate so only relu differs
     out_dsa = run_dsa(q, k, w_const, chunk_start, device, program_config=cfg)
@@ -722,7 +701,7 @@ def test_indexer_score_m3_per_group(device, k_dtype, q_dtype, sp_rank):
     sq, t = GLX_SQ, GLX_T
     chunk_start = GLX_HISTORY + sp_rank * GLX_SQ
     scale = dim**-0.5
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=512, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=512)
     q, k, _ = make_inputs(heads, dim, sq, t)
     out = run_msa(q, k, chunk_start, device, scale=scale, program_config=cfg, q_dtype=q_dtype, k_dtype=k_dtype)
     w_scale = torch.full((1, heads, sq, 1), scale, dtype=torch.bfloat16)
@@ -733,7 +712,7 @@ def test_indexer_score_m3_per_group(device, k_dtype, q_dtype, sp_rank):
 # ---------------------------------------------------------------------------
 # indexer_score_msa num_groups > 1: per-GQA-group output [B, G, Sq, T], multiple groups resident on ONE
 # chip (the TP < 4 fallback; the head-reduction is partitioned into G accumulators in-kernel, one plane
-# per group, NO cross-group sum). Requires all heads resident + full-strip (KC>=2).
+# per group, NO cross-group sum).
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
     "heads, num_groups",
@@ -746,7 +725,7 @@ def test_indexer_score_multigroup(device, heads, num_groups):
     summing the wrong heads fails the PCC)."""
     dim, sq, t, chunk_start = 128, 64, 256, 128
     scale = dim**-0.5
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64, head_group_size=0)  # all resident, KC=2
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64)  # all resident, KC=2
     q, k, _ = make_inputs(heads, dim, sq, t)
     out = run_msa(q, k, chunk_start, device, scale=scale, num_groups=num_groups, program_config=cfg)
     w_scale = torch.full((1, heads, sq, 1), scale, dtype=torch.bfloat16)  # MSA's constant gate = scale
@@ -762,7 +741,7 @@ def test_indexer_score_multigroup_m3(device):
     heads, num_groups, dim = 4, 4, 128
     sq, t, chunk_start = 128, 256, 128
     scale = dim**-0.5
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=64, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=64)
     q, k, _ = make_inputs(heads, dim, sq, t)
     out = run_msa(q, k, chunk_start, device, scale=scale, num_groups=num_groups, program_config=cfg)
     w_scale = torch.full((1, heads, sq, 1), scale, dtype=torch.bfloat16)
@@ -777,7 +756,7 @@ def test_indexer_score_multigroup_equals_single(device):
     """
     heads, dim, sq, t, chunk_start = 4, 128, 64, 256, 128
     scale = 1.0  # same constant gate for grouped and single so the comparison is exact
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64)
     q, k, _ = make_inputs(heads, dim, sq, t)
     grouped = run_msa(q, k, chunk_start, device, scale=scale, num_groups=heads, program_config=cfg)
     for g in range(heads):
@@ -785,24 +764,10 @@ def test_indexer_score_multigroup_equals_single(device):
         assert torch.equal(grouped[:, g : g + 1], single), f"group {g} plane != single-head op"
 
 
-@pytest.mark.parametrize(
-    "k_chunk, head_group, match",
-    [(32, 0, "k_chunk_size"), (64, 4, "all heads resident")],
-    ids=["kc1_rejected", "streaming_rejected"],
-)
-def test_indexer_score_multigroup_rejects(device, expect_error, k_chunk, head_group, match):
-    """num_groups>1 requires all heads resident + the full-strip path; reject KC<2 and head streaming."""
-    heads, dim, sq, t = 8, 128, 64, 256
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=k_chunk, head_group_size=head_group)
-    q, k, _ = make_inputs(heads, dim, sq, t)
-    with expect_error(RuntimeError, match):
-        run_msa(q, k, 128, device, num_groups=2, program_config=cfg)
-
-
 def test_indexer_score_multigroup_rejects_indivisible(device, expect_error):
     """num_groups must divide Hi -- e.g. 8 heads / 3 groups is rejected (uneven group sizes)."""
     heads, dim, sq, t = 8, 128, 64, 256
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64)
     q, k, _ = make_inputs(heads, dim, sq, t)
     with expect_error(RuntimeError, "and divide Hi 8"):
         run_msa(q, k, 128, device, num_groups=3, program_config=cfg)
@@ -816,7 +781,7 @@ def test_indexer_score_multigroup_rejects_indivisible(device, expect_error):
 def test_indexer_score_compute_kernel_config(device, math_fidelity):
     """An explicit compute_kernel_config overrides math_fidelity; accuracy holds across fidelities."""
     heads, dim, sq, t, chunk_start = MINI["heads"], MINI["dim"], MINI["sq"], MINI["t"], 128
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32)
     ckc = ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=math_fidelity)
     q, k, w = make_inputs(heads, dim, sq, t)
     out = run_dsa(q, k, w, chunk_start, device, program_config=cfg, compute_kernel_config=ckc)
@@ -827,7 +792,7 @@ def test_indexer_score_compute_kernel_config(device, math_fidelity):
 def test_indexer_score_rejects_fp32_dest_acc(device, expect_error):
     """fp32_dest_acc_en=True is not supported by the custom LLK -> validate must reject it."""
     heads, dim, sq, t = MINI["heads"], MINI["dim"], MINI["sq"], MINI["t"]
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32)
     ckc = ttnn.init_device_compute_kernel_config(device.arch(), fp32_dest_acc_en=True)
     q, k, w = make_inputs(heads, dim, sq, t)
     with expect_error(RuntimeError, "fp32_dest_acc_en=false"):
@@ -936,11 +901,11 @@ def short_valid_tiles():
 
 def short_config(heads):
     """QC=1 (q_chunk=32): the 160-query chunk makes 5 q-groups, half the 10-row grid -> block-split fills it.
-    head_group_size=0 keeps all heads resident; k_chunk is the largest that fits L1 at this head count -- the
+    k_chunk is the largest that fits L1 at this head count -- the
     4x head count from TP=1 leaves no room for the deployed KC, so KC=8 (k_chunk=256) at <=32 heads (glm5_tp1).
     KC does not change the core count here
     (band_count stays >> cols, so num_blocks=2 -> 110 cores either way)."""
-    return ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=256 if heads <= 32 else 128, head_group_size=0)
+    return ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=256 if heads <= 32 else 128)
 
 
 def run_indexer_short(device, heads):
@@ -969,58 +934,33 @@ INDEXER_PERF_CORES = 11 * 10
 # ---------------------------------------------------------------------------
 # Generalized-multicast regime coverage (accuracy): scheduler paths the knobs/shapes tests miss -- G >
 # grid.y (groups phase-stacked onto rows), prime G (rows_used==1, k-mcast off), uneven k-band split,
-# partial last band, and phase-stacking under streaming. Same exact -inf + PCC check as the deployments.
+# and partial last band. Same exact -inf + PCC check as the deployments.
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
-    "heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group",
+    "heads, dim, sq, t, chunk_start, q_chunk, k_chunk",
     [
         # G>gy, uniform groups/row (G=12 -> rows_used=6, 2 groups/row), U==grid.x (k-mcast on)
-        (8, 128, 384, 704, 128, 32, 64, 0),
+        (8, 128, 384, 704, 128, 32, 64),
         # G>gy with U NOT a multiple of grid.x=11 (G=20 -> rows_used=10, 2 groups/row; U=50, uneven cols)
-        (8, 128, 640, 1600, 256, 32, 32, 0),
+        (8, 128, 640, 1600, 256, 32, 32),
         # G prime > gy (Sqt=11, QC=1 -> G=11 -> rows_used=1, k-mcast off): correctness without mcast
-        (8, 128, 352, 512, 128, 32, 32, 0),
+        (8, 128, 352, 512, 128, 32, 32),
         # G>gy + KC does not divide Tt (partial last band) + U<grid.x (G=12, U=7)
-        (8, 128, 384, 608, 64, 32, 96, 0),
-        # G>gy + head streaming (HB=8<16): q-mcast + k-mcast on, phase-stacked groups
-        (16, 128, 384, 704, 128, 32, 64, 8),
+        (8, 128, 384, 608, 64, 32, 96),
         # G>gy big (G=40 -> rows_used=10, 4 groups/row) + uneven U
-        (8, 128, 1280, 1600, 256, 32, 32, 0),
+        (8, 128, 1280, 1600, 256, 32, 32),
     ],
     ids=[
         "Ggy_uniform",
         "Ggy_uneven_U",
         "Ggy_prime",
         "Ggy_partial_kc",
-        "Ggy_stream",
         "Ggy_big",
     ],
 )
-def test_indexer_score_genmcast_regimes(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group):
-    """Cover G>grid.y phase stacking, prime G, uneven k-band columns, partial bands, and streaming."""
-    _run_and_check(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group)
-
-
-def test_indexer_score_streaming_qmcast_uneven_bands(device):
-    """Streaming (HB<Hi) q-mcast with an UNEVEN k-band split across a grid row -- a naive per-output-tile
-    q-mcast would deadlock (cores in a row issue different q-read counts). The phantom-band pad to
-    max_bands keeps the q-mcast count uniform; this pins no-hang + exact -inf + PCC. U=23 is prime, so the
-    band split is uneven on any Blackhole grid width."""
-    heads, dim, sq, t = 16, 128, 128, 736  # Hi=16, Sqt=4, Tt=23
-    chunk_start, q_chunk, k_chunk, head_group = 128, 32, 32, 8  # QC=1, KC=1, HB=8 (< Hi -> streaming)
-
-    grid = device.compute_with_storage_grid_size()
-    KC = k_chunk // 32
-    U = ((t // 32) + KC - 1) // KC
-    cols_used = min(U, grid.x)
-    max_bands = (U + cols_used - 1) // cols_used
-    min_bands = U // cols_used
-    # Precondition: this really is the deadlock-prone shape (streaming, >1 column, uneven bands).
-    assert head_group < heads, "must be streaming (HB < Hi)"
-    assert cols_used > 1, f"need >1 column for q-mcast: cols_used={cols_used}"
-    assert max_bands > min_bands, f"need an uneven band split: U={U}, cols_used={cols_used}"
-
-    _run_and_check(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group)
+def test_indexer_score_genmcast_regimes(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk):
+    """Cover G>grid.y phase stacking, prime G, uneven k-band columns, and partial bands."""
+    _run_and_check(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk)
 
 
 # ---------------------------------------------------------------------------
@@ -1031,16 +971,16 @@ def test_indexer_score_streaming_qmcast_uneven_bands(device):
 # genmcast prime case only exercises group_rows==1 (k-mcast off). Same exact -inf + PCC + neg-gate check.
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
-    "heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group",
+    "heads, dim, sq, t, chunk_start, q_chunk, k_chunk",
     [
-        (8, 128, 160, 2816, 1024, 32, 64, 0),  # G=5 -> group_rows=5, num_blocks=2 (target 64h/160 shape)
-        (8, 128, 64, 3584, 1536, 32, 64, 0),  # G=2 -> group_rows=2, num_blocks=5 (deep split, 2 rows/block)
-        (8, 128, 96, 2176, 768, 32, 64, 0),  # G=3 -> group_rows=3, num_blocks=3 (9 rows used)
-        (8, 128, 160, 2880, 1024, 32, 128, 0),  # G=5, num_blocks=2 + KC not dividing Tt (partial last band)
+        (8, 128, 160, 2816, 1024, 32, 64),  # G=5 -> group_rows=5, num_blocks=2 (target 64h/160 shape)
+        (8, 128, 64, 3584, 1536, 32, 64),  # G=2 -> group_rows=2, num_blocks=5 (deep split, 2 rows/block)
+        (8, 128, 96, 2176, 768, 32, 64),  # G=3 -> group_rows=3, num_blocks=3 (9 rows used)
+        (8, 128, 160, 2880, 1024, 32, 128),  # G=5, num_blocks=2 + KC not dividing Tt (partial last band)
     ],
     ids=["fill_5x2", "fill_2x5", "fill_3x3", "fill_5x2_partial"],
 )
-def test_indexer_score_block_split_fill(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group):
+def test_indexer_score_block_split_fill(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk):
     """Under-filled short sequences split each q-group's bands across num_blocks row-blocks to use the idle
     rows. Asserts the shape really hits the block-split-with-k-mcast regime (group_rows>1 AND num_blocks>1),
     then checks exact causality + PCC. The scheduler/mcast change is head-independent, so heads=8 (L1-safe)
@@ -1056,7 +996,7 @@ def test_indexer_score_block_split_fill(device, heads, dim, sq, t, chunk_start, 
     assert group_rows > 1, f"need a multi-row block for k-mcast: group_rows={group_rows}"
     assert num_blocks > 1, f"need block replication: num_blocks={num_blocks}"
 
-    _run_and_check(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group)
+    _run_and_check(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk)
 
 
 # Shared input constants and helpers used by the four-device Ring indexer suite.
@@ -1180,7 +1120,7 @@ def run_indexer_m3(device):
     # Deployed config: block_size=128 fuses the per-128-key block max (the writer emits the tiny block-score
     # tensor, not the full ~70 MB score that made the unfused path memory-bound). QC=2 + grid-aligned q/K
     # multicast removes K-read redundancy; KC=32 (blocks_per_unit=8) is the largest pool unit that fits L1.
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024)
     return ttnn.experimental.indexer_score_msa(
         q_dev,
         k_dev,
@@ -1217,7 +1157,7 @@ _MATH_UTIL_CASES = [
         "minimax_m3",
         run_indexer_m3,
         lambda: m3_valid_tiles() * (32 * 32) * (2 * M3_DIM),
-        42.9,
+        43.5,
         "HiFi2",
         INDEXER_PERF_MARGIN,
     ),
@@ -1295,7 +1235,7 @@ def test_indexer_score_block_pool(device, k_dtype, num_groups):
     chunk_start = 512  # leaves fully-future blocks for early queries + a straddling block
     scale = dim**-0.5
     q, k, _ = make_inputs(heads, dim, sq, t)
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024)
     out = run_msa(
         q,
         k,
@@ -1321,7 +1261,7 @@ def test_indexer_score_block_pool_m3(device, k_dtype, sp_rank):
     chunk_start = GLX_HISTORY + sp_rank * GLX_SQ
     scale = 1.0 / (dim**0.5)
     q, k, _ = make_inputs(heads, dim, sq, t)
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024)
     out = run_msa(
         q,
         k,
@@ -1347,7 +1287,7 @@ def test_indexer_score_block_pool_exact_vs_unpooled(device):
     heads, dim, sq, t = 4, GLX_DIM, 128, 2048
     chunk_start = 512
     q, k, _ = make_inputs(heads, dim, sq, t)
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024)
     unpooled = run_msa(q, k, chunk_start, device, num_groups=heads, program_config=cfg)
     pooled = run_msa(q, k, chunk_start, device, num_groups=heads, block_size=BLOCK_POOL_BS, program_config=cfg)
     # torch max over the op's own [1,G,Sq,T] scores, with the same forced-local (+inf) the pooled path applies.
@@ -1362,8 +1302,8 @@ def test_indexer_score_block_pool_exact_vs_unpooled(device):
 # ---------------------------------------------------------------------------
 # MSA persistent KV cache: cache_batch_idx (indexed slot) and kv_len (valid prefix) are the same runtime,
 # hash-excluded pass-throughs the DSA frontend exposes; the device op + all 3 kernels are mode-agnostic for
-# them. The g1 (Hi=1) shape drives MSA's fused-streaming K read -- the path that must apply the indexed-slot
-# page offset (a wrong-slot read silently returns slot 0) and the runtime kv_len mask.
+# them: the K read must apply the indexed-slot page offset (a wrong-slot read silently returns slot 0) and the
+# runtime kv_len mask.
 # ---------------------------------------------------------------------------
 MSA_PERSIST = dict(dim=128, sq=64, t=256, chunk_start=128)
 
@@ -1373,15 +1313,14 @@ def _msa_scale_w(heads, sq, scale):
     return torch.full((1, heads, sq, 1), scale, dtype=torch.bfloat16)
 
 
-@pytest.mark.parametrize("num_groups", [1, 4], ids=["g1_fused", "g4"])
+@pytest.mark.parametrize("num_groups", [1, 4], ids=["g1", "g4"])
 def test_indexer_score_msa_indexed_cache(device, num_groups):
     """MSA cache_batch_idx selects a slot of a shared [B,1,T,D] cache; every slot scores correctly AND
-    switching slots does not recompile (the slot is hash-excluded). g1 (Hi=1) drives the fused-streaming K
-    read -- the path that must add the indexed-slot page offset, so a wrong-slot read fails the per-slot
-    reference. g4 exercises the same on the non-fused per-group-plane path."""
+    switching slots does not recompile (the slot is hash-excluded); a wrong-slot read fails the per-slot
+    reference. g1 is one head, g4 four per-group planes."""
     c = MSA_PERSIST
-    B, heads, scale = 3, num_groups, c["dim"] ** -0.5  # Hi == num_groups: g1 -> fused single head, g4 -> 4 planes
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64, head_group_size=0)
+    B, heads, scale = 3, num_groups, c["dim"] ** -0.5  # Hi == num_groups: g1 -> one head, g4 -> 4 planes
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64)
     g = torch.Generator().manual_seed(17)
     q = torch.randn(1, heads, c["sq"], c["dim"], generator=g, dtype=torch.bfloat16)
     k_cache = torch.randn(B, 1, c["t"], c["dim"], generator=g, dtype=torch.bfloat16)  # slots differ
@@ -1412,14 +1351,14 @@ def test_indexer_score_msa_indexed_cache(device, num_groups):
     assert device.num_program_cache_entries() == entries, "switching cache_batch_idx recompiled"
 
 
-@pytest.mark.parametrize("num_groups", [1, 4], ids=["g1_fused", "g4"])
+@pytest.mark.parametrize("num_groups", [1, 4], ids=["g1", "g4"])
 def test_indexer_score_msa_runtime_kv_len(device, num_groups):
     """MSA over an oversized T=512 buffer scored at several kv_len<=T: only [0,kv_len) is valid, matches the
-    reference there, and growing kv_len does NOT recompile (kv_len is hash-excluded). g1 drives the
-    fused-streaming K read (kv_len masking on the fused path); g4 the per-group-plane path."""
+    reference there, and growing kv_len does NOT recompile (kv_len is hash-excluded). g1 is one head, g4 four
+    per-group planes."""
     heads, scale, dim, sq, t, chunk_start = num_groups, num_groups, 128, 64, 512, 0
     scale = dim**-0.5
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64)
     g = torch.Generator().manual_seed(29)
     q = torch.randn(1, heads, sq, dim, generator=g, dtype=torch.bfloat16)
     k = torch.randn(1, 1, t, dim, generator=g, dtype=torch.bfloat16)
@@ -1457,7 +1396,7 @@ def test_indexer_score_msa_block_pool_kv_len(device):
     heads, num_groups, dim, sq, t = 4, 4, GLX_DIM, 128, 2048
     chunk_start, scale = 512, GLX_DIM**-0.5
     kv_len = 1024  # block-aligned (8 * 128), < T=2048; causal window 512+128=640 <= kv_len
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024)
     q, k, _ = make_inputs(heads, dim, sq, t)
     out = run_msa(
         q,
@@ -1482,7 +1421,7 @@ def test_indexer_score_msa_rejects_kv_len_not_block_aligned(device, expect_error
     on a program-cache hit."""
     heads, num_groups, dim, sq, t = 4, 4, GLX_DIM, 128, 2048
     chunk_start, scale = 512, GLX_DIM**-0.5
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024)
     q, k, _ = make_inputs(heads, dim, sq, t)
     q_dev, k_dev = to_device(q, device), to_device(k, device)
 
@@ -1511,13 +1450,13 @@ def test_indexer_score_msa_rejects_kv_len_not_block_aligned(device, expect_error
 
 
 def test_indexer_score_msa_indexed_cache_nd_sharded_k(device):
-    """MSA indexed cache that is ND-sharded across DRAM banks (each [1,1,T,D] slot is one shard): the fused
-    single-head reader (Hi=1) resolves the sharded banks through a TensorAccessor AND applies the indexed-slot
-    page offset, so every slot still scores correctly. Mirrors the DSA ND-sharded indexed-cache test for MSA's
-    fused-streaming K read (a dropped/wrong offset would silently return slot 0)."""
+    """MSA indexed cache that is ND-sharded across DRAM banks (each [1,1,T,D] slot is one shard): the reader
+    resolves the sharded banks through a TensorAccessor AND applies the indexed-slot page offset, so every slot
+    still scores correctly (a dropped/wrong offset would silently return slot 0). Mirrors the DSA ND-sharded
+    indexed-cache test."""
     c = MSA_PERSIST
-    B, heads, scale = 2, 1, c["dim"] ** -0.5  # Hi=1 -> fused single-head read
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64, head_group_size=0)
+    B, heads, scale = 2, 1, c["dim"] ** -0.5  # Hi=1
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64)
     g = torch.Generator().manual_seed(19)
     q = torch.randn(1, heads, c["sq"], c["dim"], generator=g, dtype=torch.bfloat16)
     k_cache = torch.randn(B, 1, c["t"], c["dim"], generator=g, dtype=torch.bfloat16)  # slots differ
@@ -1544,21 +1483,19 @@ def test_indexer_score_msa_indexed_cache_nd_sharded_k(device):
 
 
 @pytest.mark.parametrize(
-    "q_chunk, k_chunk, head_group",
+    "q_chunk, k_chunk",
     [
-        (32, 32, 0),  # all heads resident, single-tile k chunks (per-column fallback path)
-        (32, 128, 0),  # KC=4 chunked k: kv_len can land mid-chunk and zero whole trailing chunks
-        (32, 32, 8),  # head streaming in groups of 8 (per-column accumulate_row_streaming path)
+        (32, 32),  # single-tile k chunks
+        (32, 128),  # KC=4 chunked k: kv_len can land mid-chunk and zero whole trailing chunks
     ],
-    ids=["fallback_kc1", "chunked_k_kc4", "stream_hb8"],
+    ids=["kc1", "chunked_k_kc4"],
 )
-def test_indexer_score_msa_runtime_kv_len_compute_paths(device, q_chunk, k_chunk, head_group):
-    """MSA runtime kv_len swept over the raw-dot compute paths (per-column fallback / chunked-k / head
-    streaming) -- brings MSA to the 4-path parity of the DSA kv_len sweep. num_groups=1 (streaming and
-    fallback are single-plane paths). Growing kv_len must NOT recompile (kv_len is hash-excluded)."""
+def test_indexer_score_msa_runtime_kv_len_compute_paths(device, q_chunk, k_chunk):
+    """MSA runtime kv_len at one and four k columns per matmul pass, num_groups=1. Growing kv_len must
+    NOT recompile (kv_len is hash-excluded)."""
     heads, dim, sq, t, chunk_start = 64, 128, 64, 512, 0  # oversized T=512
     scale = dim**-0.5
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk, head_group_size=head_group)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk)
     g = torch.Generator().manual_seed(31)
     q = torch.randn(1, heads, sq, dim, generator=g, dtype=torch.bfloat16)
     k = torch.randn(1, 1, t, dim, generator=g, dtype=torch.bfloat16)
@@ -1595,7 +1532,7 @@ def test_indexer_score_msa_indexed_cache_rejects(device, expect_error):
     Confirms the MSA frontend forwards cache_batch_idx into the shared validation."""
     c = MSA_PERSIST
     B, heads, scale = 2, 1, c["dim"] ** -0.5
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64)
     g = torch.Generator().manual_seed(21)
     q = torch.randn(1, heads, c["sq"], c["dim"], generator=g, dtype=torch.bfloat16)
     k_cache = torch.randn(B, 1, c["t"], c["dim"], generator=g, dtype=torch.bfloat16)
@@ -1626,7 +1563,7 @@ def test_indexer_score_msa_rejects_bad_kv_len(device, expect_error):
     a warm cache too. A causal window ending past kv_len is legal (the chunked-prefill pad tail)."""
     heads, dim, sq, t, chunk_start = 1, 128, 64, 512, 0
     scale = dim**-0.5
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64)
     g = torch.Generator().manual_seed(33)
     q = torch.randn(1, heads, sq, dim, generator=g, dtype=torch.bfloat16)
     k = torch.randn(1, 1, t, dim, generator=g, dtype=torch.bfloat16)
@@ -1649,7 +1586,7 @@ def test_indexer_score_msa_indexed_cache_block_pool(device):
     path (the kv_len+pool test uses a single-slot cache), matching M3's paged block-selection deployment."""
     heads, num_groups, dim, sq, t = 4, 4, GLX_DIM, 128, 2048
     B, chunk_start, scale = 2, 512, GLX_DIM**-0.5
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024)
     g = torch.Generator().manual_seed(23)
     q = torch.randn(1, heads, sq, dim, generator=g, dtype=torch.bfloat16)
     k_cache = torch.randn(B, 1, t, dim, generator=g, dtype=torch.bfloat16)  # slots differ
@@ -1696,7 +1633,7 @@ def test_indexer_score_block_pool_large_blocks_per_unit(device, num_groups, bloc
     heads, dim, sq, t = 4, GLX_DIM, 128, 2048
     chunk_start = 512
     q, k, _ = make_inputs(heads, dim, sq, t)
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=k_chunk_size, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=k_chunk_size)
     unpooled = run_msa(q, k, chunk_start, device, num_groups=num_groups, program_config=cfg)
     pooled = run_msa(q, k, chunk_start, device, num_groups=num_groups, block_size=block_size, program_config=cfg)
     ref = msa_block_max_pool(unpooled.float(), block_size, chunk_start)
@@ -1722,7 +1659,7 @@ def test_indexer_score_block_pool_validation(device, expect_error, block_size, k
     silently producing a misaligned write -- `match` pins each case to its own guard."""
     heads, dim, sq = 4, GLX_DIM, 128
     q, k, _ = make_inputs(heads, dim, sq, t)
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=k_chunk_size, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=k_chunk_size)
     with expect_error(RuntimeError, match):
         run_msa(q, k, 512, device, num_groups=heads, block_size=block_size, program_config=cfg)
 
@@ -1869,7 +1806,7 @@ def test_indexer_score_rejects_partial_block_cyclic_args(device, expect_error):
     heads, dim, sq, t = 64, GLX_DIM, 64, 512
     q, k, w = make_inputs(heads, dim, sq, t)
     q_dev, k_dev, w_dev = to_device(q, device), to_device(k, device), to_device(w, device)
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=128, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=128)
     for kwargs in [{"block_cyclic_sp_axis": 0}, {"block_cyclic_chunk_local": 256}]:
         with expect_error(RuntimeError, "both be set or both unset"):
             ttnn.experimental.indexer_score_dsa(q_dev, k_dev, w_dev, chunk_start_idx=0, program_config=cfg, **kwargs)
@@ -1888,7 +1825,7 @@ def test_indexer_score_msa_block_pool_partial_last_band(device, k_chunk, kv_len)
     heads, num_groups, dim, sq, t = 4, 4, GLX_DIM, 256, 4096
     scale = GLX_DIM**-0.5
     chunk_start = kv_len - sq
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=k_chunk, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=k_chunk)
     q, k, _ = make_inputs(heads, dim, sq, t)
     out = run_msa(
         q,
@@ -1934,7 +1871,6 @@ def test_indexer_score_compressed_key_ratio4_block_cyclic(mesh_device):
         program_config=ttnn.IndexerScoreProgramConfig(
             q_chunk_size=64,
             k_chunk_size=64,
-            head_group_size=0,
         ),
     )
     out_t = ttnn.to_torch(
