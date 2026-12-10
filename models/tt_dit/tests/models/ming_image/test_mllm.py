@@ -347,6 +347,100 @@ def test_mllm_device_routing(*, mesh_device: ttnn.MeshDevice) -> None:
 
 
 @pytest.mark.parametrize("mesh_device", MESH, indirect=True)
+@pytest.mark.parametrize("device_params", [{**line_params, "trace_region_size": 200_000_000}], indirect=True)
+def test_mllm_trace_breakdown(*, mesh_device: ttnn.MeshDevice) -> None:
+    """Device time of the encode's parts, measured as the replay time of a trace of each part (no dispatch cost):
+    attention, dense MLP, MoE router, combine-matrix build, routed experts, shared expert, whole dense and MoE
+    layers, the whole prefill, and the connector. Logs `BREAKDOWN <part>: <ms>` lines; asserts nothing."""
+    from models.tt_dit.encoders.ming_image.connector import MingConnector, MingConnectorConfig, load_connector_state_dict
+    from models.tt_dit.utils.tracing import Tracer
+
+    model = MingMllm.from_checkpoint(MING_WEIGHTS, mesh_device=mesh_device, ccl_manager=make_ccl(mesh_device))
+    connector = MingConnector(MingConnectorConfig.from_checkpoint(MING_WEIGHTS), mesh_device=mesh_device)
+    connector.load_torch_state_dict(load_connector_state_dict(MING_WEIGHTS))
+    sync = lambda: ttnn.synchronize_device(mesh_device)  # noqa: E731
+
+    inputs = model.prepare_inputs(text_ids(0))
+    x, cos, sin, mask, qrows = model.device_inputs(inputs)
+    rows = model.text_rows_padded(inputs.text_len, x.shape[2])
+    dense, moe = model.layers[0], model.layers[1]
+    ckc = moe.compute_kernel_config
+    h = moe.norms.post_attention_layernorm.forward(x, compute_kernel_config=ckc)
+    w, idx = moe.gate.forward(h, mask)
+    combine = moe.experts.device_combine(w, idx)
+    q = ttnn.reshape(model.encode(inputs=inputs).query_states, [1, NUM_QUERY, model.cfg.hidden_size])
+    sync()
+
+    parts = {
+        "attention (+ input norm)": lambda: dense.attention.forward(dense.norms.input_layernorm.forward(x, compute_kernel_config=ckc), cos, sin),
+        "dense MLP (layer 0)": lambda: dense.mlp.forward(h),
+        "MoE router": lambda: moe.gate.forward(h, mask),
+        "MoE combine-matrix build": lambda: moe.experts.device_combine(w, idx),
+        "MoE routed experts (incl. combine matmul + all-reduce)": lambda: moe.experts.forward_routed_dense(h, combine),
+        "MoE shared expert": lambda: moe.experts._swiglu(h, *moe.experts.shared),  # noqa: SLF001
+        "layer 0 (dense)": lambda: dense.forward(x, cos=cos, sin=sin, image_mask=mask, seq_len=x.shape[2])[0],
+        "layer 1 (MoE)": lambda: moe.forward(x, cos=cos, sin=sin, image_mask=mask, seq_len=x.shape[2])[0],
+        "whole prefill + directvlm": lambda: model.prefill_device(x, cos, sin, mask, qrows, directvlm_rows=rows),
+        "connector": lambda: connector.forward(q),
+    }
+
+    # pieces of the routed experts and of one connector layer
+    ex = moe.experts
+    epd = ex.experts_per_device
+    S, H = h.shape[2], h.shape[3]
+    xs = ttnn.repeat(h, ttnn.Shape([1, epd, 1, 1]))
+    g = ttnn.matmul(xs, ex.gate_proj_stacked, compute_kernel_config=ckc)
+    u = ttnn.matmul(xs, ex.up_proj_stacked, compute_kernel_config=ckc)
+    hh = ttnn.mul(ttnn.silu(g), u)
+    y = ttnn.reshape(ttnn.matmul(hh, ex.down_proj_stacked, compute_kernel_config=ckc), (1, 1, epd * S, H))
+    y32 = ttnn.typecast(y, ttnn.float32)
+    part = ttnn.typecast(ttnn.matmul(combine, y32, dtype=ttnn.float32, compute_kernel_config=ckc), ttnn.bfloat16)
+
+    def allreduce(t):
+        for axis in (1, 0):
+            t = ex.ccl_manager.reduce_scatter(t, dim=3, mesh_axis=axis)
+        for axis in (0, 1):
+            t = ex.ccl_manager.all_gather(t, dim=3, mesh_axis=axis, use_hyperparams=False)
+        return t
+
+    layer = connector.layers[0]
+    cx = ttnn.typecast(connector.proj_in.forward(q), ttnn.float32)
+    ccos, csin = connector._rope(NUM_QUERY)  # noqa: SLF001
+    cn = layer.post_attention_layernorm.forward(cx)
+    parts |= {
+        "experts: repeat x": lambda: ttnn.repeat(h, ttnn.Shape([1, epd, 1, 1])),
+        "experts: gate + up bmm": lambda: (ttnn.matmul(xs, ex.gate_proj_stacked, compute_kernel_config=ckc),
+                                           ttnn.matmul(xs, ex.up_proj_stacked, compute_kernel_config=ckc)),
+        "experts: silu * up": lambda: ttnn.mul(ttnn.silu(g), u),
+        "experts: down bmm": lambda: ttnn.matmul(hh, ex.down_proj_stacked, compute_kernel_config=ckc),
+        "experts: typecast y fp32": lambda: ttnn.typecast(y, ttnn.float32),
+        "experts: combine fp32 matmul + typecast": lambda: ttnn.typecast(
+            ttnn.matmul(combine, y32, dtype=ttnn.float32, compute_kernel_config=ckc), ttnn.bfloat16),
+        "experts: all-reduce (2 reduce-scatter + 2 all-gather)": lambda: allreduce(part),
+        "connector layer 0": lambda: layer.forward(cx, cos=ccos, sin=csin),
+        "connector layer 0 attention (+ norm)": lambda: layer.self_attn.forward(
+            layer.input_layernorm.forward(cx), cos=ccos, sin=csin, out_dtype=ttnn.float32),
+        "connector layer 0 MLP": lambda: layer.mlp.forward(cn, out_dtype=ttnn.float32),
+    }
+    for name, fn in parts.items():
+        tracer = Tracer(lambda fn=fn: fn(), device=mesh_device, clone_prep_inputs=False)
+        tracer()
+        sync()
+        times = []
+        for _ in range(5):
+            t = time.time()
+            tracer()
+            sync()
+            times.append(time.time() - t)
+        t = time.time()
+        fn()
+        sync()
+        untraced = time.time() - t
+        logger.info(f"BREAKDOWN {name}: traced {min(times) * 1000:.2f} ms (untraced {untraced * 1000:.2f} ms)")
+        tracer.release_trace()
+
+
+@pytest.mark.parametrize("mesh_device", MESH, indirect=True)
 @pytest.mark.parametrize("device_params", [line_params], indirect=True)
 def test_mllm_encode_profile(*, mesh_device: ttnn.MeshDevice) -> None:
     """Device profile windows of the prompt encode (run under Tracy with MING_PROFILE=1): the whole MLLM prefill +
