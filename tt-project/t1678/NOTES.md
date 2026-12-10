@@ -151,3 +151,39 @@ Done in this run:
    one more job of at most 600 s on yyz2-d30u08 for the op inside it (2 of 3 device jobs are left), from the kept
    F tensors of the block before; else the final hand-off (first line: which of the three ends).
 Hand-off cells so far: arm-served 0.7363 / 0.9042 / 0.9386, arm-alloff 0.7430 / 0.9041 / 0.9428, cause open.
+
+## Run 6476 (21:58 EST 12-09): step 4 started on yyz2-c31u02
+
+Coordinator's update of 21:45 EST 12-09 (Quad's note 6558de72a6cc0f93): yyz2-c31u02 is back since 21:37 EST, the pause
+is lifted; our forward first, then task 1495's render; the chain removes FastH3's hold file
+`/home/smarton/fasth3/data/t1495/hold-yyz2-c31u02` when the forward has ended (also when it failed) and notes it;
+budget 70, 3 device jobs stand.
+
+- `pull1678b` ended rc 0 at 21:07 EST: both arms' samples are in `/home/smarton/fasth3/data/t1678/jobA/<arm>/blocks`
+  (61 files, 3245 MB each).
+- Scripts changed (commit 1c9823709f48, the ignored drivers are tracked now): `jobref1678.sh` has no 22:10 EST gate
+  any more (`GO_UTC`, default 21:37 EST 12-09; `HEAD_S` 0); `chainall1678.sh` has `release` (removes the hold file
+  after the wait for the forward ends with done or failed, or when the job could not be started and the box says no
+  job of ours runs; it stays when the box does not answer or after the 20 h limit) and waits for the forward even
+  when arm S's samples did not reach the box.
+- Box read at 21:56 EST (read-only): bh-glx-803-c31u02 up since about 20:17 EST, load 2.3, 509 GB memory available,
+  607 GB free on /mnt/raid, no folder of ours yet, no render running.
+- Started at 21:56 EST: `ttp detach chainall1678 --idle-ok ... -- bash tt-project/t1678/chainall1678.sh all`
+  (run 6476; log `tt-project/state/runs/6476/chainall1678.log`, rc file beside it). The forward takes about 125 min
+  at 24 threads (estimate from task 1659's bf16 run), so the table is expected about 00:30 EST 12-10.
+- 21:57 EST: `CHAINREF1678 started pid=1106615` (job on the box); 21:58 EST its state is `running` (ref1678.py
+  loading the model, 501 GB free). Change ledger entry #8809 on yyz2-c31u02 records the folder (undo: rm -rf of it,
+  expires in 3 d), so step 2 below needs no second entry.
+
+### Next step (exactly)
+1. Wake (standard) once `ttp detach --check tt-project/state/runs/6476/chainall1678.rc` passes. Read the log's end
+   (`CHAINALL1678 done rc=0` and the table before it) and `/home/smarton/fasth3/data/t1678/blk/blk1678.json`.
+   Check `hold removed:` is in the log (else: is the forward still running? if not, `rm -f` the hold file and note it).
+2. Read RULE-1678.md on arm S: E >= 0.99 in 12-42; the first block more than 0.03 under the block before it; else no
+   single block. Record the files on c31u02: `ttp machines change add yyz2-c31u02 "task 1678: /mnt/raid/smarton/fasth3-t1678 (reference forward 1 per block, device samples)" --undo "ssh yyz2-c31u02 rm -rf /mnt/raid/smarton/fasth3-t1678" --expires 3d`.
+3. If a block is named and budget allows: one more job of at most 600 s on yyz2-d30u08 for the op inside it (2 of 3
+   device jobs are left), from the kept F tensors of the block before; else the final hand-off (first line: which of
+   the three ends; cells arm-served, arm-alloff, cause).
+If the chain failed (rc 1): its log's last `FAILED:` line says where; a second start of the same command resumes
+from the markers in `/home/smarton/fasth3/data/t1678/chainall/` (delete `ref-started.ok` only if the job on the box
+is gone: `bash tt-project/t1678/probe-ref1678.sh`).
