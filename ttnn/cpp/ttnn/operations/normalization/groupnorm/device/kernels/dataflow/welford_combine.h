@@ -67,6 +67,21 @@ inline WelfordStats<std::uint16_t> unpad_welford_stats(const WelfordStats<std::u
 }
 
 /**
+ * @brief Rounds the float statistics of a merge to bfloat16. When the mesh
+ *        scale is above 1, it first removes the image padding from them (see
+ *        unpad_welford_stats).
+ */
+inline WelfordStats<std::uint16_t> finish_merged_stats(const WelfordStats<float>& merged, float mesh_scale) {
+    if (mesh_scale > 1.0f) {
+        return unpad_welford_stats(merged, mesh_scale);
+    }
+    return {
+        .mean = fp32_to_bf16_truncate(merged.mean),
+        .variance = fp32_to_bf16_truncate(merged.variance),
+        .count = merged.count};
+}
+
+/**
  * @brief Zeroes the rows at and below valid_rows of a 32x32 tile in L1, in the
  *        16x16 face layout.
  * @tparam elem_bytes 2 for bfloat16, 4 for float32.
@@ -200,11 +215,8 @@ inline WelfordStats<float> combine_welford_stats_fp32(
 template <std::uint32_t ARRAY_SIZE, std::uint32_t COUNT_PER_VALUE, std::uint32_t STRIDE, typename T>
 inline WelfordStats<std::uint16_t> combine_welford_stats(T means, T vars) {
     static_assert(ARRAY_SIZE > 0, "ARRAY_SIZE must be greater than 0");
-    const WelfordStats<float> result = combine_welford_stats_fp32<STRIDE>(means, vars, ARRAY_SIZE, COUNT_PER_VALUE);
-    return {
-        .mean = fp32_to_bf16_truncate(result.mean),
-        .variance = fp32_to_bf16_truncate(result.variance),
-        .count = result.count};
+    return finish_merged_stats(
+        combine_welford_stats_fp32<STRIDE>(means, vars, ARRAY_SIZE, COUNT_PER_VALUE), /*mesh_scale=*/1.0f);
 }
 
 /**
@@ -215,11 +227,8 @@ inline WelfordStats<std::uint16_t> combine_welford_stats(T means, T vars) {
 template <std::uint32_t STRIDE, typename T>
 inline WelfordStats<std::uint16_t> combine_welford_stats(
     T means, T vars, std::uint32_t array_size, std::uint32_t count_per_value) {
-    const WelfordStats<float> result = combine_welford_stats_fp32<STRIDE>(means, vars, array_size, count_per_value);
-    return {
-        .mean = fp32_to_bf16_truncate(result.mean),
-        .variance = fp32_to_bf16_truncate(result.variance),
-        .count = result.count};
+    return finish_merged_stats(
+        combine_welford_stats_fp32<STRIDE>(means, vars, array_size, count_per_value), /*mesh_scale=*/1.0f);
 }
 
 /**
@@ -246,9 +255,5 @@ inline WelfordStats<std::uint16_t> combine_welford_stats_two_counts(
     const WelfordStats<float> first = combine_welford_stats_fp32<STRIDE>(means, vars, num_first, first_count);
     const WelfordStats<float> rest = combine_welford_stats_fp32<STRIDE>(
         means + num_first * STRIDE, vars + num_first * STRIDE, array_size - num_first, rest_count);
-    const WelfordStats<float> result = combine(first, rest);
-    return {
-        .mean = fp32_to_bf16_truncate(result.mean),
-        .variance = fp32_to_bf16_truncate(result.variance),
-        .count = result.count};
+    return finish_merged_stats(combine(first, rest), /*mesh_scale=*/1.0f);
 }
