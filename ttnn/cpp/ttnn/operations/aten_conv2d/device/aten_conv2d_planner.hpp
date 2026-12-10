@@ -13,10 +13,13 @@
 
 #include "aten_conv2d_device_operation_types.hpp"
 
-// The host planner of aten_conv2d: the C++ translation of conv2d_nhwc.conv_geometry (NCHW entry),
-// aten_conv2d_device.weight_geometry / _prepare_plan and conv2d_nhwc_program_descriptor's solve (select_plan,
-// _fullk_plan, _rowstream_plan, _weight_pipeline, the unit assignment, _cb_layout with l1_alias, the tfw window,
-// every flag that feeds a named compile-time arg). Integers in, integers out; no tensor, no device.
+// The host planner of aten_conv2d: the C++ translation of conv2d_nhwc.conv_geometry, aten_conv2d_device.
+// weight_geometry / _prepare_plan and conv2d_nhwc_program_descriptor's solve (select_plan, _fullk_plan,
+// _rowstream_plan, _weight_pipeline, the unit assignment, _cb_layout with l1_alias, the tfw window, every flag that
+// feeds a named compile-time arg) for the core's two native entries: the NCHW entry (aten_conv2d: NCHW x converted
+// into an NHWC TILE scratch, nchw = true) and the NHWC entry (aten_conv2d_nhwc: the caller's NHWC TILE tensors,
+// nchw = false; the window regime, or the tile-direct regime for pointwise convs). Integers in, integers out; no
+// tensor, no device.
 namespace ttnn::operations::aten_conv2d::planner {
 
 // Knobs of the Python descriptor builder that both the solve (CB layout, cost model, L1 budget) and the program
@@ -31,7 +34,8 @@ inline constexpr uint32_t WINDOW_STAGE_PAGES = 2;   // cb_window_stage pages
 inline constexpr uint32_t SFPU_MAX_Q = 4;           // SFPU matmul: output tiles per DEST pass (sfpu_max_q)
 inline constexpr double L1_BUDGET_FRACTION = 0.85;  // share of the unreserved worker L1 a plan may take
 
-// conv2d_nhwc.ConvGeometry for the NCHW entry (nchw = tiled = true, sharded = false, gather_align = L1 alignment).
+// conv2d_nhwc.ConvGeometry of a TILE-input entry (tiled = true, sharded = false, gather_align = L1 alignment): the
+// NCHW entry (nchw = true) or the NHWC entry (nchw = false).
 struct ConvGeometry {
     uint32_t N, H, W, C_in, C_out;
     uint32_t kH, kW, s_h, s_w;
@@ -42,6 +46,7 @@ struct ConvGeometry {
     uint32_t Cin_g, Cout_g, groups_per_band, num_bands, band_cin, band_cout;
     std::vector<uint32_t> lead;  // per band
     uint32_t tap_stride, tap_tiles, num_taps, K_band_tiles, N_band_tiles;
+    bool nchw = true;  // ConvGeometry.nchw: the NCHW entry's layout (phase CBs, its window geometry)
 };
 
 // conv_geometry(...) with nchw=True; e_act from dtype (float32 4, bfloat16 2). Validity was checked by the entry.
@@ -55,6 +60,19 @@ ConvGeometry conv_geometry(
     uint32_t groups,
     tt::tt_metal::DataType dtype,
     uint32_t l1_alignment);
+
+// conv_geometry(...) of either entry, with the padding as (top, bottom, left, right).
+ConvGeometry conv_geometry(
+    const std::array<uint32_t, 4>& nhwc_shape,
+    uint32_t out_channels,
+    const std::array<uint32_t, 2>& kernel_size,
+    const std::array<uint32_t, 2>& stride,
+    const std::array<uint32_t, 4>& padding,
+    const std::array<uint32_t, 2>& dilation,
+    uint32_t groups,
+    tt::tt_metal::DataType dtype,
+    uint32_t l1_alignment,
+    bool nchw);
 
 // aten_conv2d_device.weight_geometry: the 1x1-output geometry the prepared layout depends on.
 ConvGeometry weight_geometry(
@@ -72,13 +90,16 @@ std::array<uint32_t, 4> prepared_weight_shape(const ConvGeometry& g);
 // grid = compute_with_storage_grid_size(), num_banks = dram_grid_size().x * .y,
 // budget = uint32_t(hal::get_max_worker_l1_unreserved_size() * 0.85) (computed in double, truncated).
 struct ConvPlanInputs {
-    std::array<uint32_t, 4> x_shape;  // (N, C, H, W)
+    std::array<uint32_t, 4> x_shape;  // the input's shape: (N, C, H, W) on the NCHW entry, (N, H, W, C) on the NHWC one
+    bool nchw;                        // the entry: aten_conv2d (NCHW) or aten_conv2d_nhwc (NHWC)
     uint32_t out_channels;
-    std::array<uint32_t, 2> kernel_size, stride, padding, dilation;
+    std::array<uint32_t, 2> kernel_size, stride;
+    std::array<uint32_t, 4> padding;  // top, bottom, left, right
+    std::array<uint32_t, 2> dilation;
     uint32_t groups;
     tt::tt_metal::DataType dtype;  // x's (= weight's = output's)
     bool has_bias;
-    bool fp32_sfpu;  // FP32_SFPU_ENV
+    bool fp32_sfpu;  // FP32_SFPU_ENV (the NCHW entry only)
     WinFallback win_fallback;
     uint32_t win_fallback_chunk;
     uint32_t grid_x, grid_y, num_banks, budget_bytes, l1_alignment;
@@ -110,6 +131,8 @@ struct ConvPlan {
     uint32_t k_block_taps, k_block_chunk_tiles, cache_rows, cache_cols, weight_depth;
     bool weight_mcast, n_grouped, rowstream, sfpu;
     uint32_t win_chunk;
+    bool tile_direct;  // the regime: "tiles" (the NHWC entry's pointwise convs: input tiles straight into A), else
+                       // "window"
     uint32_t win_d_h, win_slot;
     // derived
     uint32_t num_h_blks, num_w_blks, num_n_blocks, num_units, num_tap_groups, chunks_per_tap, num_k_blocks;
@@ -128,7 +151,8 @@ struct ConvPlan {
     tt::tt_metal::CoreRangeSet all_cores;  // merged rectangles
     uint32_t mcast_groups;                 // receiver groups (n-grouped: num_n_blocks)
     bool mcast_rotate;                     // rotating injector (n-grouped) vs explicit fixed injectors
-    // scratch: xs pages / ys byte offset inside the scratch tensor, its total pages (one tile per page)
+    // scratch (NCHW entry; 0 on the NHWC entry): xs pages / ys byte offset inside the scratch tensor, its total pages
+    // (one tile per page)
     uint32_t xs_tiles, ys_tiles, ys_offset_bytes, scratch_tiles;
 };
 

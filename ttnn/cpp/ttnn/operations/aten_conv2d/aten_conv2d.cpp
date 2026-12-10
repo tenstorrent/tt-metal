@@ -461,4 +461,183 @@ Conv2dWeight aten_conv2d_prepare_weight(
     };
 }
 
+namespace {
+
+// conv2d_nhwc._as_pad4: an int (every side), (h, w) (top = bottom = h, left = right = w) or (top, bottom, left,
+// right); a one-element sequence expands as an int.
+std::array<int64_t, 4> as_pad4(const IntOrPair& v) {
+    if (const auto* i = std::get_if<int64_t>(&v)) {
+        return {*i, *i, *i, *i};
+    }
+    const auto& vec = std::get<std::vector<int64_t>>(v);
+    if (vec.size() == 1) {
+        return {vec[0], vec[0], vec[0], vec[0]};
+    }
+    if (vec.size() == 2) {
+        return {vec[0], vec[0], vec[1], vec[1]};
+    }
+    if (vec.size() == 4) {
+        return {vec[0], vec[1], vec[2], vec[3]};
+    }
+    throw std::invalid_argument(fmt::format(
+        "aten_conv2d_nhwc: padding must be an int, (h, w) or (top, bottom, left, right), got {}", pair_repr(v)));
+}
+
+std::string to_lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+}  // namespace
+
+Tensor aten_conv2d_nhwc(
+    const Tensor& input_tensor,
+    const Tensor& weight_tensor,
+    const IntOrPair& kernel_size,
+    int64_t out_channels,
+    const std::optional<Tensor>& bias,
+    const IntOrPair& stride,
+    const IntOrPair& padding,
+    const IntOrPair& dilation,
+    int64_t groups,
+    const std::string& padding_mode,
+    const std::optional<std::string>& activation,
+    const std::optional<DataType>& output_dtype,
+    const std::optional<Layout>& output_layout,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<tt::tt_metal::MathFidelity>& math_fidelity) {
+    using operations::aten_conv2d::AtenConv2dNhwcParams;
+    // ValueError (std::invalid_argument): what conv2d_nhwc rejects as malformed (conv_geometry's checks).
+    if (!is_device_tensor(input_tensor)) {
+        throw std::invalid_argument("aten_conv2d_nhwc: input_tensor must be on the device");
+    }
+    if (!is_device_tensor(weight_tensor)) {
+        throw std::invalid_argument("aten_conv2d_nhwc: weight_tensor must be on the device");
+    }
+    if (bias.has_value() && !is_device_tensor(*bias)) {
+        throw std::invalid_argument("aten_conv2d_nhwc: bias must be on the device");
+    }
+    const auto& xs = input_tensor.logical_shape();
+    if (xs.rank() != 4) {
+        throw std::invalid_argument(
+            fmt::format("aten_conv2d_nhwc: the input must be 4-D (N, H, W, C_in), got shape {}", xs));
+    }
+    const Pair k = as_pair(kernel_size, "kernel_size");
+    const Pair s = as_pair(stride, "stride");
+    const std::array<int64_t, 4> p = as_pad4(padding);
+    const Pair d = as_pair(dilation, "dilation");
+    if (std::min({k[0], k[1], s[0], s[1], d[0], d[1], groups}) < 1 || std::min({p[0], p[1], p[2], p[3]}) < 0) {
+        throw std::invalid_argument("aten_conv2d_nhwc: kernel/stride/dilation/groups must be >= 1 and padding >= 0");
+    }
+    const int64_t n = xs[0], h = xs[1], w = xs[2], c = xs[3];
+    if (std::min({n, h, w, c, out_channels}) < 1) {
+        throw std::invalid_argument(fmt::format(
+            "aten_conv2d_nhwc: zero-size input {} or out_channels {}: an empty result needs no program",
+            xs,
+            out_channels));
+    }
+    if (c % groups != 0 || out_channels % groups != 0) {
+        throw std::invalid_argument(fmt::format(
+            "aten_conv2d_nhwc: C_in={} and C_out={} must be divisible by groups={}", c, out_channels, groups));
+    }
+    const int64_t ho = floor_div(h + p[0] + p[1] - (d[0] * (k[0] - 1)) - 1, s[0]) + 1;
+    const int64_t wo = floor_div(w + p[2] + p[3] - (d[1] * (k[1] - 1)) - 1, s[1]) + 1;
+    if (ho < 1 || wo < 1) {
+        throw std::invalid_argument(fmt::format("aten_conv2d_nhwc: empty output ({}x{})", ho, wo));
+    }
+    // UnsupportedAxisValue: a well-formed call outside the native contract. conv2d_nhwc.py (the Python op) also runs
+    // row-major and sharded tensors, block-float and mixed dtypes and the reflect / replicate / circular padding modes.
+    const DataType dtype = input_tensor.dtype();
+    if (dtype != DataType::BFLOAT16 && dtype != DataType::FLOAT32) {
+        throw UnsupportedAxisValue(
+            fmt::format("aten_conv2d_nhwc: dtype={} not in the native SUPPORTED [BFLOAT16, FLOAT32]", dtype));
+    }
+    if (weight_tensor.dtype() != dtype) {
+        throw UnsupportedAxisValue(fmt::format(
+            "aten_conv2d_nhwc: weight_dtype={} differs from the input's {} (mixed dtypes: the Python op)",
+            weight_tensor.dtype(),
+            dtype));
+    }
+    if (output_dtype.has_value() && *output_dtype != dtype) {
+        throw UnsupportedAxisValue(fmt::format(
+            "aten_conv2d_nhwc: output_dtype={} differs from the input's {} (mixed dtypes: the Python op)",
+            *output_dtype,
+            dtype));
+    }
+    if (input_tensor.layout() != Layout::TILE || (output_layout.has_value() && *output_layout != Layout::TILE)) {
+        throw UnsupportedAxisValue("aten_conv2d_nhwc: TILE input and output only (row-major: the Python op)");
+    }
+    if (!is_dram_interleaved(input_tensor.memory_config())) {
+        throw UnsupportedAxisValue(fmt::format(
+            "aten_conv2d_nhwc: the input must be DRAM interleaved (got {}; shards: the Python op)",
+            input_tensor.memory_config()));
+    }
+    if (padding_mode != "zeros") {
+        throw UnsupportedAxisValue(fmt::format(
+            "aten_conv2d_nhwc: padding_mode='{}' not in the native SUPPORTED ['zeros'] (the Python op has reflect, "
+            "replicate and circular)",
+            padding_mode));
+    }
+    const std::string act = activation.has_value() ? to_lower(*activation) : "none";
+    if (act != "none" && act != "relu") {
+        throw UnsupportedAxisValue(
+            fmt::format("aten_conv2d_nhwc: activation='{}' not in SUPPORTED ['none', 'relu']", act));
+    }
+    if (memory_config.has_value() && !is_dram_interleaved(*memory_config)) {
+        throw UnsupportedAxisValue(
+            fmt::format("aten_conv2d_nhwc: output memory_config must be DRAM interleaved (got {})", *memory_config));
+    }
+    if (weight_tensor.layout() != Layout::TILE || !is_dram_interleaved(weight_tensor.memory_config())) {
+        throw UnsupportedAxisValue("aten_conv2d_nhwc: the prepared weight must be TILE, DRAM interleaved");
+    }
+    if (bias.has_value() && (bias->layout() != Layout::TILE || !is_dram_interleaved(bias->memory_config()))) {
+        throw UnsupportedAxisValue("aten_conv2d_nhwc: the prepared bias must be TILE, DRAM interleaved");
+    }
+    const AtenConv2dNhwcParams params{
+        .out_channels = static_cast<uint32_t>(out_channels),
+        .kernel_size = to_u32(k),
+        .stride = to_u32(s),
+        .padding =
+            {static_cast<uint32_t>(p[0]),
+             static_cast<uint32_t>(p[1]),
+             static_cast<uint32_t>(p[2]),
+             static_cast<uint32_t>(p[3])},
+        .dilation = to_u32(d),
+        .groups = static_cast<uint32_t>(groups),
+        .fuse_relu = act == "relu",
+        .output_memory_config = memory_config.has_value()
+                                    ? *memory_config
+                                    : MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM},
+        .math_fidelity = math_fidelity,
+    };
+    // The prepared weight / bias against the call's layout (ValueError, as conv2d_nhwc: prepared for another site).
+    const auto g = operations::aten_conv2d::conv_nhwc_geometry(params, input_tensor);
+    const auto ws = operations::aten_conv2d::planner::prepared_weight_shape(g);
+    const auto& wp = weight_tensor.padded_shape();
+    if (wp.rank() != 4 || wp[0] != ws[0] || wp[1] != ws[1] || wp[2] != ws[2] || wp[3] != ws[3]) {
+        throw std::invalid_argument(fmt::format(
+            "aten_conv2d_nhwc: prepared weight shape {} != [{}]; it was prepared for a different conv site",
+            wp,
+            join_ints(ws)));
+    }
+    if (bias.has_value()) {
+        const std::array<uint32_t, 4> bs{1, 1, 32, g.num_bands * g.N_band_tiles * 32};
+        const auto& bp = bias->padded_shape();
+        if (bp.rank() != 4 || bp[0] != bs[0] || bp[1] != bs[1] || bp[2] != bs[2] || bp[3] != bs[3] ||
+            bias->dtype() != weight_tensor.dtype()) {
+            throw std::invalid_argument(fmt::format(
+                "aten_conv2d_nhwc: prepared bias shape {} != [{}] (or dtype differs from the weight)",
+                bp,
+                join_ints(bs)));
+        }
+    }
+    // The solve (memoized on its inputs): SupportRefusal when no window fits L1, before anything is allocated.
+    (void)operations::aten_conv2d::planner::solve_conv_plan(
+        operations::aten_conv2d::conv_nhwc_plan_inputs(params, input_tensor, bias.has_value()));
+    return ttnn::prim::aten_conv2d_nhwc(input_tensor, weight_tensor, bias, params);
+}
+
 }  // namespace ttnn

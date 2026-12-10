@@ -63,6 +63,29 @@ struct AtenConv2dInputs {
     const std::optional<Tensor>& scratch;  // caller-held scratch (scratch_tensor): xs then ys
 };
 
+// aten_conv2d_nhwc's attributes (conv2d_nhwc.py's conv2d_nhwc, natively): the canonical geometry and the resolved
+// knobs, all structural: the default program hash covers them plus the specs of the input, the prepared weight, the
+// prepared bias and the output.
+struct AtenConv2dNhwcParams {
+    uint32_t out_channels = 0;
+    std::array<uint32_t, 2> kernel_size{};
+    std::array<uint32_t, 2> stride{1, 1};
+    std::array<uint32_t, 4> padding{0, 0, 0, 0};  // top, bottom, left, right
+    std::array<uint32_t, 2> dilation{1, 1};
+    uint32_t groups = 1;
+    bool fuse_relu = false;                           // activation="relu"
+    tt::tt_metal::MemoryConfig output_memory_config;  // memory_config or DRAM interleaved
+    // the matmul's fidelity: the call's math_fidelity, none for the op's own (HiFi2 bfloat16, HiFi4 float32, as
+    // aten_conv2d's)
+    std::optional<tt::tt_metal::MathFidelity> math_fidelity;
+};
+
+struct AtenConv2dNhwcInputs {
+    const Tensor& input;                // (N, H, W, C_in), TILE, DRAM interleaved
+    const Tensor& weight;               // the prepared weight tensor (aten_conv2d_prepare_weight's layout)
+    const std::optional<Tensor>& bias;  // the prepared bias (conv2d_nhwc.prepare_conv2d_bias's layout)
+};
+
 // The weight preparation's attributes.
 struct AtenConv2dPrepareWeightParams {
     uint32_t out_channels = 0;

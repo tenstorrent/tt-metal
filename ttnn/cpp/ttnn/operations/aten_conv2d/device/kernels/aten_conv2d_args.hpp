@@ -9,8 +9,9 @@
 // factory both index every slot through these names.
 //
 // Two programs:
-//   * the convolution (reader / writer / compute: conv2d_nhwc_{reader,writer,compute}.cpp), NCHW entry, three phases
-//     separated by grid barriers;
+//   * the convolution (reader / writer / compute: conv2d_nhwc_{reader,writer,compute}.cpp): the NCHW entry
+//     (aten_conv2d, nchw = 1) in three phases separated by grid barriers, or the NHWC entry (aten_conv2d_nhwc,
+//     nchw = 0) on the caller's NHWC tensors, the core alone (ADDR_IN / ADDR_OUT its input / output, ys_offset 0);
 //   * the weight preparation (one data-movement kernel: aten_conv2d_prepare_weight.cpp).
 // The block2d kernels (conv2d_nhwc_b2d_*.cpp) serve BLOCK_SHARDED inputs only, which the ATen entry never builds.
 namespace aten_conv2d {

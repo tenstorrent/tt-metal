@@ -76,10 +76,11 @@ planner::ConvPlanInputs conv_plan_inputs(const AtenConv2dParams& attrs, const Te
     const bool fp32_dest = true;  // default_compute_kernel_config
     return planner::ConvPlanInputs{
         .x_shape = {shape[0], shape[1], shape[2], shape[3]},
+        .nchw = true,
         .out_channels = attrs.out_channels,
         .kernel_size = attrs.kernel_size,
         .stride = attrs.stride,
-        .padding = attrs.padding,
+        .padding = {attrs.padding[0], attrs.padding[0], attrs.padding[1], attrs.padding[1]},
         .dilation = attrs.dilation,
         .groups = attrs.groups,
         .dtype = dtype,
@@ -104,6 +105,61 @@ planner::ConvPlanInputs conv_plan_inputs(const AtenConv2dParams& attrs, const Te
             dtype == DataType::BFLOAT16 ? kBf16MathFidelity : kDefaultMathFidelity),
         .fp32_dest_acc_en = fp32_dest,
     };
+}
+
+planner::ConvPlanInputs conv_nhwc_plan_inputs(const AtenConv2dNhwcParams& attrs, const Tensor& input, bool has_bias) {
+    auto* device = input.device();
+    const auto& shape = input.logical_shape();
+    const CoreCoord grid = device->compute_with_storage_grid_size();
+    const CoreCoord dram = device->dram_grid_size();
+    const DataType dtype = input.dtype();
+    const uint32_t tile = tt::tt_metal::tile_size(dtype);
+    const bool fp32_dest = true;  // default_compute_kernel_config (16-bit DEST: the Python op's)
+    return planner::ConvPlanInputs{
+        .x_shape = {shape[0], shape[1], shape[2], shape[3]},
+        .nchw = false,
+        .out_channels = attrs.out_channels,
+        .kernel_size = attrs.kernel_size,
+        .stride = attrs.stride,
+        .padding = attrs.padding,
+        .dilation = attrs.dilation,
+        .groups = attrs.groups,
+        .dtype = dtype,
+        .has_bias = has_bias,
+        .fp32_sfpu = false,  // the SFPU matmul is the NCHW entry's mode only (_sfpu_applies)
+        .win_fallback = WinFallback::NONE,
+        .win_fallback_chunk = 0,
+        .grid_x = static_cast<uint32_t>(grid.x),
+        .grid_y = static_cast<uint32_t>(grid.y),
+        .num_banks = static_cast<uint32_t>(dram.x * dram.y),
+        .budget_bytes = static_cast<uint32_t>(
+            static_cast<double>(tt::tt_metal::hal::get_max_worker_l1_unreserved_size()) *
+            planner::L1_BUDGET_FRACTION),
+        .l1_alignment = static_cast<uint32_t>(tt::tt_metal::hal::get_l1_alignment()),
+        .t_act = tile,
+        .t_w = tile,
+        .t_p = fp32_dest ? tt::tt_metal::tile_size(DataType::FLOAT32) : tt::tt_metal::tile_size(DataType::BFLOAT16),
+        .t_out = tile,
+        .t_in = tile,
+        .math_fidelity = attrs.math_fidelity.value_or(
+            dtype == DataType::BFLOAT16 ? kBf16MathFidelity : kDefaultMathFidelity),
+        .fp32_dest_acc_en = fp32_dest,
+    };
+}
+
+planner::ConvGeometry conv_nhwc_geometry(const AtenConv2dNhwcParams& attrs, const Tensor& input) {
+    const auto& shape = input.logical_shape();
+    return planner::conv_geometry(
+        {shape[0], shape[1], shape[2], shape[3]},
+        attrs.out_channels,
+        attrs.kernel_size,
+        attrs.stride,
+        attrs.padding,
+        attrs.dilation,
+        attrs.groups,
+        input.dtype(),
+        static_cast<uint32_t>(tt::tt_metal::hal::get_l1_alignment()),
+        /*nchw=*/false);
 }
 
 TensorSpec conv_scratch_spec(const planner::ConvPlan& plan, DataType dtype) {
@@ -201,6 +257,69 @@ AtenConv2dDeviceOperation::tensor_return_value_t AtenConv2dDeviceOperation::crea
 }
 
 // ---------------------------------------------------------------------------------------------------
+// The NHWC core (aten_conv2d_nhwc)
+// ---------------------------------------------------------------------------------------------------
+
+AtenConv2dNhwcDeviceOperation::program_factory_t AtenConv2dNhwcDeviceOperation::select_program_factory(
+    const operation_attributes_t& /*attrs*/, const tensor_args_t& /*tensor_args*/) {
+    return AtenConv2dNhwcProgramFactory{};
+}
+
+void AtenConv2dNhwcDeviceOperation::validate_on_program_cache_miss(
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    const Tensor& input = t.input;
+    TT_FATAL(input.logical_shape().rank() == 4, "aten_conv2d_nhwc: the input must be 4-D (N, H, W, C)");
+    TT_FATAL(input.layout() == Layout::TILE, "aten_conv2d_nhwc: the input must be TILE");
+    TT_FATAL(input.memory_config() == dram_interleaved(), "aten_conv2d_nhwc: the input must be DRAM interleaved");
+    TT_FATAL(
+        input.dtype() == DataType::BFLOAT16 || input.dtype() == DataType::FLOAT32,
+        "aten_conv2d_nhwc: input dtype {} (bfloat16 and float32 only)",
+        input.dtype());
+    const planner::ConvGeometry g = conv_nhwc_geometry(attrs, input);
+    const auto ws = planner::prepared_weight_shape(g);
+    const auto& wp = t.weight.padded_shape();
+    TT_FATAL(
+        wp.rank() == 4 && wp[0] == ws[0] && wp[1] == ws[1] && wp[2] == ws[2] && wp[3] == ws[3],
+        "aten_conv2d_nhwc: prepared weight shape {} does not match the call's layout",
+        wp);
+    TT_FATAL(t.weight.dtype() == input.dtype(), "aten_conv2d_nhwc: the weight dtype must be the input's");
+    TT_FATAL(t.weight.layout() == Layout::TILE, "aten_conv2d_nhwc: the weight must be TILE");
+    if (t.bias.has_value()) {
+        const auto& bp = t.bias->padded_shape();
+        TT_FATAL(
+            bp.rank() == 4 && bp[0] == 1 && bp[1] == 1 && bp[2] == tt::constants::TILE_HEIGHT &&
+                bp[3] == g.num_bands * g.N_band_tiles * tt::constants::TILE_WIDTH,
+            "aten_conv2d_nhwc: prepared bias shape {} does not match the call's layout",
+            bp);
+        TT_FATAL(t.bias->dtype() == t.weight.dtype(), "aten_conv2d_nhwc: the bias dtype must be the weight's");
+        TT_FATAL(t.bias->layout() == Layout::TILE, "aten_conv2d_nhwc: the bias must be TILE");
+    }
+}
+
+AtenConv2dNhwcDeviceOperation::spec_return_value_t AtenConv2dNhwcDeviceOperation::compute_output_specs(
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    const auto& shape = t.input.logical_shape();
+    const uint32_t h_out = static_cast<uint32_t>(
+        ((static_cast<int64_t>(shape[1]) + attrs.padding[0] + attrs.padding[1] -
+          (static_cast<int64_t>(attrs.dilation[0]) * (static_cast<int64_t>(attrs.kernel_size[0]) - 1)) - 1) /
+         static_cast<int64_t>(attrs.stride[0])) +
+        1);
+    const uint32_t w_out = static_cast<uint32_t>(
+        ((static_cast<int64_t>(shape[2]) + attrs.padding[2] + attrs.padding[3] -
+          (static_cast<int64_t>(attrs.dilation[1]) * (static_cast<int64_t>(attrs.kernel_size[1]) - 1)) - 1) /
+         static_cast<int64_t>(attrs.stride[1])) +
+        1);
+    return TensorSpec(
+        ttnn::Shape({shape[0], h_out, w_out, attrs.out_channels}),
+        TensorLayout(t.input.dtype(), PageConfig(Layout::TILE), attrs.output_memory_config));
+}
+
+AtenConv2dNhwcDeviceOperation::tensor_return_value_t AtenConv2dNhwcDeviceOperation::create_output_tensors(
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    return create_device_tensor(compute_output_specs(attrs, t), t.input.device());
+}
+
+// ---------------------------------------------------------------------------------------------------
 // Weight preparation
 // ---------------------------------------------------------------------------------------------------
 
@@ -265,6 +384,16 @@ Tensor aten_conv2d_prepare_weight(
     const Tensor& weight, const ttnn::operations::aten_conv2d::AtenConv2dPrepareWeightParams& params) {
     using OperationType = ttnn::operations::aten_conv2d::AtenConv2dPrepareWeightDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(params, OperationType::tensor_args_t{.weight = weight});
+}
+
+Tensor aten_conv2d_nhwc(
+    const Tensor& input,
+    const Tensor& weight,
+    const std::optional<Tensor>& bias,
+    const ttnn::operations::aten_conv2d::AtenConv2dNhwcParams& params) {
+    using OperationType = ttnn::operations::aten_conv2d::AtenConv2dNhwcDeviceOperation;
+    return ttnn::device_operation::launch<OperationType>(
+        params, OperationType::tensor_args_t{.input = input, .weight = weight, .bias = bias});
 }
 
 }  // namespace ttnn::prim

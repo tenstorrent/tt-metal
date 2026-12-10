@@ -29,6 +29,21 @@ struct AtenConv2dProgramFactory {
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 
+// The NHWC entry's program (aten_conv2d_nhwc: the core alone, on the caller's NHWC TILE tensors). The same kernels
+// and the same descriptor builder as the NCHW entry with nchw = 0; override_runtime_arguments rewrites the input,
+// weight, bias and output addresses of the reader's and the writer's common args.
+struct AtenConv2dNhwcProgramFactory {
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
+        const AtenConv2dNhwcParams& attrs, const AtenConv2dNhwcInputs& t, Tensor& output);
+
+    static void override_runtime_arguments(
+        tt::tt_metal::Program& program,
+        const AtenConv2dNhwcParams& attrs,
+        const AtenConv2dNhwcInputs& t,
+        Tensor& output,
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+};
+
 // The weight preparation program (one kernel). Its addresses are prep_common_arg slots.
 struct AtenConv2dPrepareWeightProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(

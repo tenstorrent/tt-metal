@@ -176,6 +176,59 @@ void bind_aten_conv2d_operation(nb::module_& mod) {
         nb::arg("dilation") = 1,
         nb::arg("groups") = 1,
         nb::arg("memory_config") = nb::none());
+
+    ttnn::bind_function<"aten_conv2d_nhwc">(
+        mod,
+        R"doc(
+        aten_conv2d's NHWC core on NHWC tensors (ttnn.operations.aten_conv2d.conv2d_nhwc.conv2d_nhwc as a native
+        operation): out[n, y, x, o] = bias[o] + sum w[o, c, i, j] * xp[n, y*s_h + i*d_h, x*s_w + j*d_w, g*(C/G) + c],
+        one device program per call; a repeated call patches only the buffer addresses of its cached program.
+
+        Args:
+            input_tensor (ttnn.Tensor): (N, H, W, C_in), TILE, DRAM interleaved, bfloat16 | float32.
+            weight_tensor (ttnn.Tensor): the prepared weight (Conv2dWeight.tensor of aten_conv2d_prepare_weight), the
+                input's dtype.
+            kernel_size (int or (int, int)): (kh, kw).
+
+        Keyword Args:
+            out_channels (int): C_out.
+            bias (ttnn.Tensor, optional): the prepared bias (conv2d_nhwc.prepare_conv2d_bias), the weight's dtype.
+            stride, dilation (int or (int, int)): Defaults 1.
+            padding (int, (int, int) or (top, bottom, left, right)): zero padding. Defaults to 0.
+            groups (int): Defaults to 1.
+            padding_mode (str): "zeros" only (the Python op has reflect, replicate and circular).
+            activation (str, optional): None or "relu" (fused).
+            output_dtype (ttnn.DataType, optional), output_layout (ttnn.Layout, optional): the input's.
+            memory_config (ttnn.MemoryConfig, optional): output placement, DRAM interleaved (the default).
+            math_fidelity (ttnn.MathFidelity, optional): the matmul's fidelity. Defaults to HiFi2 for bfloat16,
+                HiFi4 for float32 (aten_conv2d's). The plan does not depend on it.
+
+        Returns:
+            ttnn.Tensor: (N, H_out, W_out, C_out), TILE, the input's dtype, DRAM interleaved.
+
+        Raises:
+            ValueError: a malformed call (geometry, or a weight / bias prepared for another call site).
+            UnsupportedAxisValue: a call outside the native contract (row-major or sharded tensors, block-float or
+                mixed dtypes, the other padding modes: the Python op's paths).
+            SupportRefusal: no window fits L1.
+        )doc",
+        &ttnn::aten_conv2d_nhwc,
+        nb::arg("input_tensor"),
+        nb::arg("weight_tensor"),
+        nb::arg("kernel_size"),
+        nb::kw_only(),
+        nb::arg("out_channels"),
+        nb::arg("bias") = nb::none(),
+        nb::arg("stride") = 1,
+        nb::arg("padding") = 0,
+        nb::arg("dilation") = 1,
+        nb::arg("groups") = 1,
+        nb::arg("padding_mode") = "zeros",
+        nb::arg("activation") = nb::none(),
+        nb::arg("output_dtype") = nb::none(),
+        nb::arg("output_layout") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("math_fidelity") = nb::none());
 }
 
 }  // namespace ttnn::operations::aten_conv2d

@@ -3,9 +3,14 @@
 
 // The host planner of aten_conv2d (aten_conv2d_planner.hpp): the C++ translation of the Python planner
 // (conv2d_nhwc.conv_geometry, aten_conv2d_device.weight_geometry / _prepare_plan and the solve of
-// conv2d_nhwc_program_descriptor) for the NCHW entry, the only form the ATen op builds: TILE scratch in and out,
-// interleaved (never sharded), zeros padding, no fused activation. Every branch reachable there is kept, with the
-// Python's arithmetic and its tie-breaks; the knobs the Python only ever ran at one value are those values.
+// conv2d_nhwc_program_descriptor) for the two forms the native ops build, both TILE in and out, interleaved (never
+// sharded), zeros padding:
+//   - the NCHW entry (aten_conv2d, ConvGeometry.nchw): the core on the NHWC TILE scratch, always the window regime;
+//   - the NHWC entry (aten_conv2d_nhwc): the core on the caller's NHWC TILE tensors, the window regime or, for a
+//     pointwise conv on whole input tiles, the tile-direct regime ("tiles").
+// Every branch reachable there is kept, with the Python's arithmetic and its tie-breaks; the knobs the Python only
+// ever ran at one value are those values. The Python's RM / sharded / block-float paths (the "direct" regime, the
+// window staging, the bank-run gather, the block2d program) are not reachable from either entry.
 
 #include "aten_conv2d_planner.hpp"
 
@@ -41,6 +46,7 @@ constexpr uint32_t TILE = tt::constants::TILE_WIDTH;
 namespace cbid = ::aten_conv2d::cb;
 
 // ---- knobs of the Python descriptor builder (their values; see conv2d_nhwc_program_descriptor.py) ----------------
+constexpr uint32_t IM2COL_ROWS_DEPTH = 2;
 constexpr uint32_t WEIGHT_DEPTH = 2;
 constexpr std::array<uint32_t, 2> WEIGHT_MCAST_DEPTHS{2, 3};
 constexpr uint32_t OUTPUT_ROWS_DEPTH = 2;
@@ -109,6 +115,10 @@ uint32_t l1_budget() {
         static_cast<double>(tt::tt_metal::hal::get_max_worker_l1_unreserved_size()) * L1_BUDGET_FRACTION);
 }
 
+// Plan.regime: "window" (R1, the window cache; every NCHW-entry plan) or "tiles" (Refinement 7 tile-direct: the NHWC
+// entry's pointwise convs on whole input tiles). The Python's "direct" regime (RM gather) is unreachable here.
+enum class Regime : uint8_t { WINDOW, TILES };
+
 // Formats: the per-call tile sizes and the plan's L1 profile every CB size depends on.
 struct Fmt {
     uint32_t t_act, t_w, t_p, t_out, t_in;
@@ -122,6 +132,7 @@ struct Fmt {
 };
 
 struct Pl {
+    Regime regime = Regime::WINDOW;
     uint32_t bh = 0, bw = 0, bm = 0, bn = 0, taps = 0, chunk = 0, bk = 0, rows = 0, cols = 0;
     uint64_t l1 = 0;
     bool mcast = false;
@@ -190,9 +201,13 @@ std::pair<uint32_t, uint32_t> cache_extent(const ConvGeometry& g, uint32_t bh, u
     return {rows, cols};
 }
 
-// The window regime's spatial block for a target block_m (the only regime of the NCHW entry).
-std::pair<uint32_t, uint32_t> spatial_shape(const ConvGeometry& g, uint32_t target_m, bool sparse) {
+// _spatial_shape: the spatial block for a target block_m.
+std::pair<uint32_t, uint32_t> spatial_shape(const ConvGeometry& g, Regime regime, uint32_t target_m, bool sparse) {
     const uint32_t px = TILE * target_m;
+    if (regime == Regime::TILES) {  // whole input tile-rows: bw is a multiple of 32 (W_out % 32 == 0)
+        const uint32_t bw = std::min(g.W_out, px);
+        return {std::max(1u, std::min(g.H_out, px / bw)), bw};
+    }
     std::vector<uint32_t> cands;
     if (g.W_out <= px) {
         cands.push_back(g.W_out);
@@ -251,8 +266,8 @@ std::pair<uint32_t, uint32_t> subblock(uint32_t bm, uint32_t bn, bool fp32_dest)
     return {bh, bw};
 }
 
-// tilize_from_window: window regime, tile-multiple slots, TILE output (always the case on the NCHW entry).
-bool tfw_applies(const ConvGeometry& g) { return g.tap_stride % TILE == 0; }
+// tilize_from_window: window regime, tile-multiple slots, TILE output (TILE output on both entries).
+bool tfw_applies(const ConvGeometry& g, Regime regime) { return regime == Regime::WINDOW && g.tap_stride % TILE == 0; }
 
 std::pair<uint32_t, uint32_t> nchw_ks(const ConvGeometry& g, uint32_t num_cores) {
     auto halves = [&](uint64_t whole_units) -> uint32_t {
@@ -327,9 +342,12 @@ std::array<uint32_t, 4> alias_offsets(const Layout& layout) {
     return out;
 }
 
-// _cb_layout on the NCHW entry: the window path on the NHWC scratch in its final form, the bias tail, the phases.
+// _cb_layout. NCHW entry: the window path on the NHWC scratch in its final form, the bias tail, the phases. NHWC
+// entry: the tile-direct A ring, or the window regime's generic layout (the im2col row ring, the window at slot
+// granularity, the TILE-input fill rings), which the descriptor reshapes for tilize_from_window after the solve.
 Layout cb_layout(
     const ConvGeometry& g,
+    Regime regime,
     uint32_t bh,
     uint32_t bw,
     uint32_t block_n,
@@ -342,6 +360,29 @@ Layout cb_layout(
     const uint32_t bm = block_m(bh, bw);
     const uint32_t slot = win_slot(g, fm) * g.e_act;
     const uint32_t out_group = subblock(bm, block_n, fm.fp32_dest).first;
+    if (!g.nchw) {
+        Layout layout;
+        if (regime == Regime::TILES) {
+            // Tile-direct: the reader delivers the A tiles (input format) double-buffered per K-block.
+            layout[cbid::FILL_CONSTANTS] = {slot, 1};
+            layout[cbid::IM2COL_TILES] = {fm.t_in, IM2COL_ROWS_DEPTH * bm * bk};
+            layout[cbid::WEIGHT_TILES] = {fm.t_w, weight_depth * bk * block_n};
+            layout[cbid::MATMUL_PARTIALS] = {fm.t_p, bm * block_n};
+            layout[cbid::OUTPUT_ROWS] = {fm.t_out, OUTPUT_ROWS_DEPTH * out_group * block_n};
+            return layout;
+        }
+        const auto [rows, cols] = cache_extent(g, bh, bw, false);
+        layout[cbid::FILL_CONSTANTS] = {slot + (has_bias * chunk * fm.t_act), 1};  // zero row + bias ones-panel
+        layout[cbid::IM2COL_ROWS] = {fm.t_act, IM2COL_ROWS_DEPTH * bm * bk};
+        layout[cbid::IM2COL_TILES] = {fm.t_act, bm * bk};
+        layout[cbid::WEIGHT_TILES] = {fm.t_w, weight_depth * bk * block_n};
+        layout[cbid::MATMUL_PARTIALS] = {fm.t_p, bm * block_n};
+        layout[cbid::OUTPUT_ROWS] = {fm.t_out, OUTPUT_ROWS_DEPTH * out_group * block_n};
+        layout[cbid::WINDOW_CACHE] = {slot, WINDOW_CACHE_DEPTH * rows * cols};
+        layout[cbid::INPUT_TILES] = {fm.t_in, fill_tiles_ring(fm, rows, cols) * fm.in_ct_block};
+        layout[cbid::INPUT_ROWS] = {fm.t_act, fill_rows_ring(fm) * fm.in_ct_block};
+        return layout;
+    }
     const auto [rows, cols] = cache_extent(g, bh, bw, fm.win_sparse);
     const bool uiw = g.num_bands == 1 && fm.in_ct_block * TILE == win_slot(g, fm);
     const auto [pitch, origin] = uiw ? nchw_window_geom(g, bw, cols) : std::pair<uint32_t, uint32_t>{cols, 0};
@@ -367,6 +408,7 @@ Layout cb_layout(
 
 uint64_t l1_total(
     const ConvGeometry& g,
+    Regime regime,
     uint32_t bh,
     uint32_t bw,
     uint32_t block_n,
@@ -374,7 +416,7 @@ uint64_t l1_total(
     uint32_t has_bias,
     const Fmt& fm,
     uint32_t weight_depth) {
-    return layout_bytes(cb_layout(g, bh, bw, block_n, block_k, has_bias, fm, weight_depth));
+    return layout_bytes(cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, weight_depth));
 }
 
 bool uiw_applies(const ConvGeometry& g, const Pl& plan) {
@@ -399,7 +441,7 @@ TfwWindow tfw_window_cbs(
     const bool uiw = uiw_applies(g, plan);
     uint32_t pitch = uiw ? plan.cols + UIW_ORIGIN : plan.cols;
     uint32_t origin = uiw ? UIW_ORIGIN : 0;
-    if (uiw) {
+    if (uiw && g.nchw) {
         std::tie(pitch, origin) = nchw_window_geom(g, plan.bw, plan.cols);
     }
     const uint32_t slot = plan.win_chunk != 0 ? plan.win_chunk * TILE : g.tap_stride;
@@ -448,7 +490,20 @@ uint32_t n_group_rows(const ConvGeometry& g, uint32_t num_n_blocks, uint32_t num
     return (num_cores / grid_x) / num_n_blocks;
 }
 
-uint64_t act_bytes(const ConvGeometry& g, uint32_t bh, uint32_t bw, uint64_t m_blocks, bool sparse) {
+// _act_bytes: one window fill per (m_block, band); tile-direct: the input tiles of every unit (re-read per n-block).
+uint64_t act_bytes(
+    const ConvGeometry& g,
+    Regime regime,
+    uint32_t bh,
+    uint32_t bw,
+    uint32_t bm,
+    uint64_t m_blocks,
+    uint64_t units,
+    uint32_t t_in,
+    bool sparse) {
+    if (regime == Regime::TILES) {
+        return units * bm * g.K_band_tiles * t_in;
+    }
     const auto [rows, cols] = cache_extent(g, bh, bw, sparse);
     return m_blocks * g.num_bands * rows * cols * g.band_cin * g.e_act;
 }
@@ -507,7 +562,7 @@ struct SolveCtx {
 };
 
 // _solve: the coarsest L1-feasible (block_m, block_n, block_k) by modelled cost. grid_x 0 = None.
-std::optional<Pl> solve_extents(const SolveCtx& c, const Fmt& fm, bool mcast, uint32_t grid_x) {
+std::optional<Pl> solve_extents(const SolveCtx& c, Regime regime, const Fmt& fm, bool mcast, uint32_t grid_x) {
     const ConvGeometry& g = c.g;
     const bool fp32_dest = fm.fp32_dest;
     const uint64_t m_tiles_total = static_cast<uint64_t>(g.N) * cdiv(static_cast<uint64_t>(g.H_out) * g.W_out, TILE);
@@ -554,7 +609,7 @@ std::optional<Pl> solve_extents(const SolveCtx& c, const Fmt& fm, bool mcast, ui
                 if (group_rows != 0) {
                     upc = tt::div_up(m_blocks, group_cores);
                     const auto [k_in, k_out] = nchw_ks(g, nnb * group_cores);
-                    fm_c.nchw_k = std::max(k_in, k_out);
+                    fm_c.nchw_k = g.nchw ? std::max(k_in, k_out) : 2;
                     fm_c.fill_ring_cap = NGROUP_FILL_RING_MAX_BYTES;
                 } else if (!base_m.contains(bm_target)) {
                     continue;
@@ -565,7 +620,7 @@ std::optional<Pl> solve_extents(const SolveCtx& c, const Fmt& fm, bool mcast, ui
                         mcast ? std::vector<uint32_t>(WEIGHT_MCAST_DEPTHS.begin(), WEIGHT_MCAST_DEPTHS.end())
                               : std::vector<uint32_t>{WEIGHT_DEPTH};
                     for (const uint32_t depth : depths) {
-                        const uint64_t l1 = l1_total(g, bh, bw, bn, bk, c.has_bias, fm_c, depth);
+                        const uint64_t l1 = l1_total(g, regime, bh, bw, bn, bk, c.has_bias, fm_c, depth);
                         if (l1 > c.budget) {
                             continue;
                         }
@@ -580,7 +635,10 @@ std::optional<Pl> solve_extents(const SolveCtx& c, const Fmt& fm, bool mcast, ui
                             mm = static_cast<double>(static_cast<uint64_t>(bm) * bn * k_real * c.fidelity_phases) *
                                  (1.0 + (1.0 / static_cast<double>(sb_h * sb_w)));
                         }
-                        const double tz = static_cast<double>(static_cast<uint64_t>(nkb) * bm * bk_eff) * TILIZE_COST;
+                        const double tz =
+                            regime == Regime::TILES
+                                ? 0.0
+                                : static_cast<double>(static_cast<uint64_t>(nkb) * bm * bk_eff) * TILIZE_COST;
                         const double spill = static_cast<double>(static_cast<uint64_t>(nkb - 1) * bm * bn) *
                                              SPILL_COST * (fp32_dest ? FP32_SPILL_FACTOR : 1.0);
                         const double unt = (static_cast<double>(static_cast<uint64_t>(bm) * bn) * UNTILIZE_COST) +
@@ -601,7 +659,7 @@ std::optional<Pl> solve_extents(const SolveCtx& c, const Fmt& fm, bool mcast, ui
                             compute = static_cast<double>(upc) *
                                       ((static_cast<double>(nkb) * std::max(step_compute, step_delivery)) + unt +
                                        UNIT_OVERHEAD_COST);
-                            uint64_t act = act_bytes(g, bh, bw, m_blocks, fm.win_sparse);
+                            uint64_t act = act_bytes(g, regime, bh, bw, bm, m_blocks, units, fm.t_in, fm.win_sparse);
                             act *= group_rows != 0 ? groups : (fm.win_chunk != 0 ? nnb : 1);
                             const uint64_t w_dram = groups * upc * nkb * step_bytes;
                             dram = static_cast<double>(act + w_dram) / DRAM_BYTES_PER_UNIT;
@@ -629,13 +687,13 @@ std::optional<Pl> solve_extents(const SolveCtx& c, const Fmt& fm, bool mcast, ui
 
     Shapes shapes;
     for (const uint32_t bm : all_m) {
-        shapes.emplace_back(bm, spatial_shape(g, bm, fm.win_sparse));
+        shapes.emplace_back(bm, spatial_shape(g, regime, bm, fm.win_sparse));
     }
     auto best = search(shapes);
     const std::pair<uint32_t, uint32_t> smallest{1, std::min(g.W_out, TILE)};
     const bool has_smallest =
         std::any_of(shapes.begin(), shapes.end(), [&](const auto& s) { return s.second == smallest; });
-    if (!best.has_value() && !has_smallest) {
+    if (!best.has_value() && regime == Regime::WINDOW && !has_smallest) {
         best = search(Shapes{{1, smallest}});
     }
     if (!best.has_value()) {
@@ -644,6 +702,7 @@ std::optional<Pl> solve_extents(const SolveCtx& c, const Fmt& fm, bool mcast, ui
     const auto [taps, chunk] = k_split(g, best->bk, fm.win_chunk);
     const auto [rows, cols] = cache_extent(g, best->bh, best->bw, fm.win_sparse);
     Pl p;
+    p.regime = regime;
     p.bh = best->bh;
     p.bw = best->bw;
     p.bm = block_m(best->bh, best->bw);
@@ -653,7 +712,7 @@ std::optional<Pl> solve_extents(const SolveCtx& c, const Fmt& fm, bool mcast, ui
     p.bk = taps * chunk;
     p.rows = rows;
     p.cols = cols;
-    p.l1 = l1_total(g, best->bh, best->bw, best->bn, best->bk, c.has_bias, best->fm_c, best->depth);
+    p.l1 = l1_total(g, regime, best->bh, best->bw, best->bn, best->bk, c.has_bias, best->fm_c, best->depth);
     p.mcast = mcast;
     p.depth = best->depth;
     p.n_grouped = best->grouped;
@@ -673,7 +732,7 @@ Pl with_resident_weights(const SolveCtx& c, const Pl& plan, const Fmt& fm) {
         return plan;
     }
     const uint32_t depth = nkb;
-    const uint64_t l1 = l1_total(g, plan.bh, plan.bw, plan.bn, plan.bk, c.has_bias, fm, depth);
+    const uint64_t l1 = l1_total(g, plan.regime, plan.bh, plan.bw, plan.bn, plan.bk, c.has_bias, fm, depth);
     if (l1 > c.budget) {
         return plan;
     }
@@ -696,24 +755,24 @@ bool weight_dominated(const SolveCtx& c, const Pl& plan, const Fmt& fm) {
         units = std::min<uint64_t>(units, c.num_cores);
     }
     const uint64_t w_bytes = units * nkb * block_bytes;
-    const uint64_t act = act_bytes(g, plan.bh, plan.bw, m_blocks, fm.win_sparse);
+    const uint64_t act = act_bytes(g, plan.regime, plan.bh, plan.bw, plan.bm, m_blocks, units, fm.t_in, fm.win_sparse);
     const uint64_t out_bytes =
         static_cast<uint64_t>(g.N) * g.H_out * g.W_out * g.num_bands * g.band_cout * fm.t_out / 1024;
     return w_bytes > act + out_bytes;
 }
 
-std::optional<Pl> solve_with_mcast(const SolveCtx& c, const Fmt& fm, uint32_t grid_x) {
-    std::optional<Pl> plan = solve_extents(c, fm, false, 0);
+std::optional<Pl> solve_with_mcast(const SolveCtx& c, Regime regime, const Fmt& fm, uint32_t grid_x) {
+    std::optional<Pl> plan = solve_extents(c, regime, fm, false, 0);
     if (plan.has_value()) {
         plan = with_resident_weights(c, *plan, fm);
     }
     if (plan.has_value() && !fm.sfpu && weight_dominated(c, *plan, fm)) {
-        std::optional<Pl> mplan = solve_extents(c, fm, true, 0);
+        std::optional<Pl> mplan = solve_extents(c, regime, fm, true, 0);
         if (grid_x != 0 && mplan.has_value() && mplan->bm <= NGROUP_MAX_WHOLE_N_BM) {
-            mplan = solve_extents(c, fm, true, grid_x);
+            mplan = solve_extents(c, regime, fm, true, grid_x);
         }
         if (!mplan.has_value() && grid_x != 0) {
-            mplan = solve_extents(c, fm, true, grid_x);
+            mplan = solve_extents(c, regime, fm, true, grid_x);
         }
         if (mplan.has_value()) {
             return mplan;
@@ -727,14 +786,14 @@ using Forced = std::optional<std::pair<bool, uint32_t>>;
 
 std::optional<Pl> solve_dilated_fallback(const SolveCtx& c, const Fmt& fm, uint32_t grid_x, const Forced& forced) {
     const ConvGeometry& g = c.g;
-    if (!(g.num_bands == 1 && !fm.sfpu)) {
+    if (!(g.nchw && g.num_bands == 1 && !fm.sfpu)) {  // _win_fallback_applies: the NCHW entry's one-band window
         return std::nullopt;
     }
     auto solve = [&](Fmt f) {
-        auto p = solve_with_mcast(c, f, grid_x);
+        auto p = solve_with_mcast(c, Regime::WINDOW, f, grid_x);
         if (!p.has_value() && f.fill_ring_cap != std::optional<uint32_t>(NGROUP_FILL_RING_MAX_BYTES)) {
             f.fill_ring_cap = NGROUP_FILL_RING_MAX_BYTES;
-            p = solve_with_mcast(c, f, grid_x);
+            p = solve_with_mcast(c, Regime::WINDOW, f, grid_x);
         }
         return p;
     };
@@ -765,19 +824,32 @@ std::optional<Pl> solve_dilated_fallback(const SolveCtx& c, const Fmt& fm, uint3
     return best;
 }
 
+// _tile_direct_applies: the NHWC entry's 1x1 / stride-1 / unpadded conv on TILE input with TILE output, 32-aligned
+// W and C_in, one band, no bias: every output tile-row's A tiles are input tiles.
+bool tile_direct_applies(const ConvGeometry& g, uint32_t has_bias) {
+    return !g.nchw && g.kH == 1 && g.kW == 1 && g.s_h == 1 && g.s_w == 1 && g.pt == 0 && g.pb == 0 && g.pl == 0 &&
+           g.pr == 0 && g.num_bands == 1 && has_bias == 0 && g.C_in % TILE == 0 && g.W % TILE == 0;
+}
+
 Pl select_plan(const SolveCtx& c, const Fmt& fm, uint32_t grid_x, const Forced& forced) {
     const ConvGeometry& g = c.g;
-    if (forced.has_value() && g.num_bands == 1 && !fm.sfpu) {
+    if (tile_direct_applies(g, c.has_bias)) {
+        auto plan = solve_with_mcast(c, Regime::TILES, fm, grid_x);
+        if (plan.has_value()) {
+            return *plan;
+        }
+    }
+    if (forced.has_value() && g.nchw && g.num_bands == 1 && !fm.sfpu) {
         auto plan = solve_dilated_fallback(c, fm, grid_x, forced);
         if (plan.has_value()) {
             return *plan;
         }
     }
-    auto plan = solve_with_mcast(c, fm, grid_x);
+    auto plan = solve_with_mcast(c, Regime::WINDOW, fm, grid_x);
     if (!plan.has_value() && fm.fill_ring_cap != std::optional<uint32_t>(NGROUP_FILL_RING_MAX_BYTES)) {
         Fmt lean = fm;
         lean.fill_ring_cap = NGROUP_FILL_RING_MAX_BYTES;
-        plan = solve_with_mcast(c, lean, grid_x);
+        plan = solve_with_mcast(c, Regime::WINDOW, lean, grid_x);
     }
     if (!plan.has_value()) {
         plan = solve_dilated_fallback(c, fm, grid_x, std::nullopt);
@@ -802,7 +874,7 @@ void fullk_layout_adjust(Layout& layout, uint32_t nkb) {
 
 Pl fullk_plan(const SolveCtx& c, const Pl& plan, const Fmt& fm) {
     const ConvGeometry& g = c.g;
-    if (!tfw_applies(g) || plan.bk >= g.K_band_tiles) {
+    if (!tfw_applies(g, plan.regime) || plan.bk >= g.K_band_tiles) {
         return plan;
     }
     if (plan.win_sparse || plan.win_chunk != 0) {
@@ -826,10 +898,10 @@ Pl fullk_plan(const SolveCtx& c, const Pl& plan, const Fmt& fm) {
     cand.chunk = chunk;
     cand.bk = bk;
     cand.depth = depth;
-    cand.l1 = l1_total(g, plan.bh, plan.bw, plan.bn, bk, c.has_bias, fm, depth);
-    Layout base = cb_layout(g, plan.bh, plan.bw, plan.bn, plan.bk, c.has_bias, fm, plan.depth);
+    cand.l1 = l1_total(g, plan.regime, plan.bh, plan.bw, plan.bn, bk, c.has_bias, fm, depth);
+    Layout base = cb_layout(g, plan.regime, plan.bh, plan.bw, plan.bn, plan.bk, c.has_bias, fm, plan.depth);
     const uint32_t win_depth = tfw_window_cbs(g, plan, base, c.budget).depth;
-    Layout layout = cb_layout(g, plan.bh, plan.bw, plan.bn, bk, c.has_bias, fm, depth);
+    Layout layout = cb_layout(g, plan.regime, plan.bh, plan.bw, plan.bn, bk, c.has_bias, fm, depth);
     tfw_window_cbs(g, plan, layout, c.budget, win_depth);
     fullk_layout_adjust(layout, nkb);
     if (layout_bytes(layout) > c.budget) {
@@ -868,7 +940,7 @@ struct Rs {
 
 std::optional<Rs> rowstream_plan(const SolveCtx& c, const Pl& plan, const Pl& kblocked, const Fmt& fm) {
     const ConvGeometry& g = c.g;
-    if (fm.sfpu || !tfw_applies(g) || !fm.fp32_dest || g.num_bands != 1) {
+    if (fm.sfpu || !tfw_applies(g, plan.regime) || !fm.fp32_dest || g.num_bands != 1) {
         return std::nullopt;
     }
     if (plan.win_sparse || plan.win_chunk != 0) {
@@ -890,7 +962,7 @@ std::optional<Rs> rowstream_plan(const SolveCtx& c, const Pl& plan, const Pl& kb
     cand.n_grouped = false;
     cand.nchw_k = 2;
     cand.fill_ring_cap = std::nullopt;
-    Layout layout = cb_layout(g, cand.bh, cand.bw, bn, k, c.has_bias, fm, 1);
+    Layout layout = cb_layout(g, cand.regime, cand.bh, cand.bw, bn, k, c.has_bias, fm, 1);
     cand.l1 = layout_bytes(layout);
     const uint32_t a_pages = rs_a_pages(g, cand, c.has_bias);
     rs_layout_adjust(g, layout, a_pages, bn, c.has_bias);
@@ -931,7 +1003,7 @@ std::optional<Wp> weight_pipeline(const SolveCtx& c, const Pl& plan, bool has_rs
     const auto [taps, chunk] = k_split(g, bk);
     const uint32_t steps = cdiv(g.N_band_tiles, bn) * cdiv(g.num_taps, taps) * cdiv(g.tap_tiles, chunk);
     const uint32_t depth = std::max(steps, plan.depth);
-    const uint64_t l1 = l1_total(g, plan.bh, plan.bw, bn, taps * chunk, c.has_bias, fm, depth);
+    const uint64_t l1 = l1_total(g, plan.regime, plan.bh, plan.bw, bn, taps * chunk, c.has_bias, fm, depth);
     if (l1 > c.budget) {
         return Wp{plan.bn, plan.bk, plan.depth, false};
     }
@@ -948,7 +1020,7 @@ uint32_t ngroup_stagger(uint32_t grid_x) {
 
 ConvPlan solve(const ConvPlanInputs& in) {
     const ConvGeometry g = conv_geometry(
-        {in.x_shape[0], in.x_shape[2], in.x_shape[3], in.x_shape[1]},
+        in.nchw ? std::array<uint32_t, 4>{in.x_shape[0], in.x_shape[2], in.x_shape[3], in.x_shape[1]} : in.x_shape,
         in.out_channels,
         in.kernel_size,
         in.stride,
@@ -956,9 +1028,11 @@ ConvPlan solve(const ConvPlanInputs& in) {
         in.dilation,
         in.groups,
         in.dtype,
-        in.l1_alignment);
+        in.l1_alignment,
+        in.nchw);
     const uint32_t has_bias = in.has_bias ? 1 : 0;
-    const bool sfpu = in.fp32_sfpu && in.dtype == DataType::FLOAT32;
+    // _sfpu_applies: the exact float32 SFPU matmul is the NCHW entry's mode only.
+    const bool sfpu = in.nchw && in.fp32_sfpu && in.dtype == DataType::FLOAT32;
     Fmt fm{
         .t_act = in.t_act,
         .t_w = in.t_w,
@@ -974,9 +1048,9 @@ ConvPlan solve(const ConvPlanInputs& in) {
     const uint32_t num_cores = in.grid_x * in.grid_y;
     const SolveCtx ctx{g, num_cores, in.budget_bytes, has_bias, sfpu ? SFPU_MAC_COST : PLAN_FIDELITY_PHASES};
     Forced forced;
-    if (in.win_fallback == WinFallback::SPARSE) {
+    if (in.nchw && in.win_fallback == WinFallback::SPARSE) {
         forced = std::pair<bool, uint32_t>{true, 0};
-    } else if (in.win_fallback == WinFallback::CHUNK) {
+    } else if (in.nchw && in.win_fallback == WinFallback::CHUNK) {
         forced = std::pair<bool, uint32_t>{false, in.win_fallback_chunk};
     }
 
@@ -1008,7 +1082,7 @@ ConvPlan solve(const ConvPlanInputs& in) {
         plan.bk = taps * chunk;
         plan.bn = wp->bn;
         plan.depth = wp->depth;
-        plan.l1 = l1_total(g, plan.bh, plan.bw, wp->bn, taps * chunk, has_bias, fm, wp->depth);
+        plan.l1 = l1_total(g, plan.regime, plan.bh, plan.bw, wp->bn, taps * chunk, has_bias, fm, wp->depth);
     }
 
     ConvPlan out{};
@@ -1027,6 +1101,7 @@ ConvPlan solve(const ConvPlanInputs& in) {
     out.rowstream = rs;
     out.sfpu = sfpu;
     out.win_chunk = plan.win_chunk;
+    out.tile_direct = plan.regime == Regime::TILES;
     out.win_d_h = win_d_h(g, plan.bh, plan.win_sparse);
     out.win_slot = win_slot(g, fm);
 
@@ -1103,9 +1178,9 @@ ConvPlan solve(const ConvPlanInputs& in) {
         "aten_conv2d: a multicast plan the multicast does not apply to");
 
     // CB layout.
-    Layout layout = cb_layout(g, plan.bh, plan.bw, plan.bn, plan.bk, has_bias, fm, plan.depth);
+    Layout layout = cb_layout(g, plan.regime, plan.bh, plan.bw, plan.bn, plan.bk, has_bias, fm, plan.depth);
     TT_FATAL(layout_bytes(layout) == plan.l1, "aten_conv2d: the CB layout differs from the solved footprint");
-    out.tfw = tfw_applies(g);
+    out.tfw = tfw_applies(g, plan.regime);
     TT_FATAL(out.tfw || !sfpu, "aten_conv2d: the SFPU path reads A from the tilize_from_window window");
     out.a_bf8 = false;  // bfloat8_b input only, which the ATen entry never takes
     if (out.tfw) {
@@ -1138,7 +1213,11 @@ ConvPlan solve(const ConvPlanInputs& in) {
         layout_bytes(layout) + (static_cast<uint64_t>(unit_tiles - out_pages) * out_page) <= in.budget_bytes) {
         layout[cbid::OUTPUT_ROWS] = {out_page, unit_tiles};
     }
-    out.alias_off = alias_offsets(layout);
+    // l1_alias: the NCHW entry's phase CBs only (the NHWC entry has none).
+    out.alias_off.fill(::aten_conv2d::ALIAS_NONE);
+    if (g.nchw) {
+        out.alias_off = alias_offsets(layout);
+    }
     out.phase_alias = false;
     uint64_t aliased = 0;
     for (size_t i = 0; i < PHASE_ARENA_CBS.size(); ++i) {
@@ -1159,8 +1238,10 @@ ConvPlan solve(const ConvPlanInputs& in) {
     out.weight_resident = weight_resident(g, nnb, nkb, plan.depth, plan.mcast);
     const bool single_tile_weight = static_cast<uint64_t>(nkb) * plan.bk * plan.bn == 1;
     out.weight_bcast = out.weight_resident && out.assignment.size() >= 2 && !single_tile_weight;
-    out.fill_split = false;  // never on the NCHW entry
-    out.fill_share = out.n_grouped && nnb > 1;
+    // Shared window fill: an n-grouped TILE-input window plan. First-fill split: the NHWC entry's per-step weight
+    // multicast on a TILE-input window (never on the NCHW entry), where no fill is shared.
+    out.fill_share = out.n_grouped && plan.regime == Regime::WINDOW && nnb > 1;
+    out.fill_split = !g.nchw && plan.mcast && plan.regime == Regime::WINDOW && !out.fill_share;
     out.weight_wl = plan.mcast && wp_wl && has_bias == 0 && out.mcast_units * nkb <= plan.depth;
     out.fill_before_weight = out.tfw && plan.depth == 1;
     out.zero_im2col_ring = g.W_out % TILE != 0;
@@ -1187,7 +1268,12 @@ ConvPlan solve(const ConvPlanInputs& in) {
     out.mcast_groups = out.n_grouped ? nnb : 1;
     out.mcast_rotate = out.n_grouped;
 
-    // Scratch: xs (N, H, W, C_in) then ys (N, H_out, W_out, C_out), ys starting on bank 0.
+    // Scratch (NCHW entry): xs (N, H, W, C_in) then ys (N, H_out, W_out, C_out), ys starting on bank 0. The NHWC entry
+    // reads and writes the caller's tensors.
+    if (!g.nchw) {
+        out.xs_tiles = out.ys_tiles = out.ys_offset_bytes = out.scratch_tiles = 0;
+        return out;
+    }
     out.xs_tiles = g.N * g.H * cdiv(g.W, TILE) * cdiv(g.C_in, TILE);
     out.ys_tiles = g.N * g.H_out * cdiv(g.W_out, TILE) * cdiv(g.C_out, TILE);
     const uint32_t ys_page = static_cast<uint32_t>(tt::round_up(out.xs_tiles, in.num_banks));
@@ -1208,8 +1294,33 @@ ConvGeometry conv_geometry(
     uint32_t groups,
     tt::tt_metal::DataType dtype,
     uint32_t l1_alignment) {
+    return conv_geometry(
+        nhwc_shape,
+        out_channels,
+        kernel_size,
+        stride,
+        {padding[0], padding[0], padding[1], padding[1]},
+        dilation,
+        groups,
+        dtype,
+        l1_alignment,
+        /*nchw=*/true);
+}
+
+ConvGeometry conv_geometry(
+    const std::array<uint32_t, 4>& nhwc_shape,
+    uint32_t out_channels,
+    const std::array<uint32_t, 2>& kernel_size,
+    const std::array<uint32_t, 2>& stride,
+    const std::array<uint32_t, 4>& padding,
+    const std::array<uint32_t, 2>& dilation,
+    uint32_t groups,
+    tt::tt_metal::DataType dtype,
+    uint32_t l1_alignment,
+    bool nchw) {
     using impl::TILE;
     ConvGeometry g{};
+    g.nchw = nchw;
     g.N = nhwc_shape[0];
     g.H = nhwc_shape[1];
     g.W = nhwc_shape[2];
@@ -1219,8 +1330,10 @@ ConvGeometry conv_geometry(
     g.kW = kernel_size[1];
     g.s_h = stride[0];
     g.s_w = stride[1];
-    g.pt = g.pb = padding[0];
-    g.pl = g.pr = padding[1];
+    g.pt = padding[0];
+    g.pb = padding[1];
+    g.pl = padding[2];
+    g.pr = padding[3];
     g.d_h = dilation[0];
     g.d_w = dilation[1];
     g.G = groups;

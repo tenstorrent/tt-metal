@@ -45,7 +45,8 @@ constexpr uint32_t kNchwOutGroup = 32;               // NCHW_OUT_GROUP
 constexpr uint32_t kSplitTokenPages = 32;            // SPLIT_TOKEN_PAGES
 // The ring and token sizes the solve also reads (NCHW_*, *_TOKEN_*, SFPU_MAX_Q) are planner:: constants.
 
-// The data format of each convolution CB (cb_dtype of the Python builder, NCHW entry).
+// The data format of each convolution CB (cb_dtype of the Python builder; both entries run one dtype for the input,
+// the weight and the output).
 tt::DataFormat conv_cb_format(uint32_t id, DataType dtype) {
     switch (id) {
         case args::cb::MATMUL_PARTIALS:  // fp32 DEST: float32 partials
@@ -82,25 +83,34 @@ uint32_t push_semaphore(ProgramDescriptor& desc, const CoreRangeSet& cores) {
 // The convolution
 // ---------------------------------------------------------------------------------------------------
 
-ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
-    const AtenConv2dParams& attrs, const AtenConv2dInputs& t, Tensor& output) {
+namespace {
+
+// The buffers of one convolution program, in the order of the reader's and the writer's common args (the addresses
+// the cache hits rewrite).
+struct ConvBuffers {
+    Buffer* in;        // the core's activation: the NHWC input (NHWC entry) / the scratch tensor, xs at its base (NCHW)
+    Buffer* weight;    // the prepared weight
+    Buffer* bias;      // the prepared bias (NHWC) / torch's [O] bias (NCHW); nullptr: none
+    Buffer* out;       // the core's output: the NHWC output (NHWC) / the scratch tensor, ys at ys_offset (NCHW)
+    Buffer* nchw_x;    // NCHW entry: torch's x; nullptr on the NHWC entry
+    Buffer* nchw_out;  // NCHW entry: torch's output; nullptr on the NHWC entry
+};
+
+// create_program_descriptor of conv2d_nhwc_program_descriptor.py for a solved plan, either entry (plan.g.nchw).
+ProgramDescriptor conv_descriptor(
+    const planner::ConvPlanInputs& in,
+    const planner::ConvPlan& plan,
+    distributed::MeshDevice* device,
+    DataType dtype,
+    const ConvBuffers& io,
+    bool fuse_relu) {
     TT_FATAL(
         args::cb::MAX_ID < hal::get_num_dataflow_buffers(),
         "aten_conv2d: circular-buffer id {} exceeds the {} circular buffers of this architecture",
         args::cb::MAX_ID,
         hal::get_num_dataflow_buffers());
-    TT_FATAL(t.scratch.has_value(), "aten_conv2d: the scratch tensor must be resolved before the program is built");
-
-    // The same inputs (hence the same memoized plan) as the scratch allocation and validate_on_program_cache_miss.
-    const planner::ConvPlanInputs in = conv_plan_inputs(attrs, t.x, t.bias.has_value());
-    const planner::ConvPlan& plan = planner::solve_conv_plan(in);
     const planner::ConvGeometry& g = plan.g;
-    auto* device = t.x.device();
-    const DataType dtype = t.x.dtype();
     const uint32_t tile_w = tt::constants::TILE_WIDTH;
-
-    Buffer* scratch = t.scratch->buffer();
-    Buffer* bias = t.bias.has_value() ? t.bias->buffer() : nullptr;
     const CoreRangeSet& all_cores = plan.all_cores;
     const auto num_cores = static_cast<uint32_t>(plan.assignment.size());
     TT_FATAL(num_cores > 0, "aten_conv2d: the plan assigns no core");
@@ -156,8 +166,9 @@ ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
         std::max(1u, std::min(kStagingMaxRun, kStagingTargetBytes / (gather_page * in.num_banks)));
     const uint32_t max_lead = g.lead.empty() ? 0 : *std::max_element(g.lead.begin(), g.lead.end());
 
-    // Semaphores: the grid barrier first, then the weight multicast's, then the conversion takes and the shared fill.
-    const uint32_t nchw_sem = push_semaphore(desc, all_cores);
+    // Semaphores: the grid barrier first (NCHW entry), then the weight multicast's, then the conversion takes (NCHW
+    // entry) and the shared fill.
+    const uint32_t nchw_sem = g.nchw ? push_semaphore(desc, all_cores) : 0;
     const uint32_t mcast_first_sem = free_semaphore_id(desc, all_cores);
 
     KernelDescriptor::NamedCompileTimeArgs named;
@@ -182,8 +193,8 @@ ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
     add("window_staging_depth", kWindowStagingDepth);
     add("num_dram_banks", in.num_banks);
     add("im2col_rows_depth", kIm2colRowsDepth);
-    add("is_window", 1);
-    add("tile_direct", 0);
+    add("is_window", plan.tile_direct ? 0 : 1);
+    add("tile_direct", plan.tile_direct ? 1 : 0);
     add("img_n", g.N);
     add("img_h", g.H);
     add("img_w", g.W);
@@ -225,7 +236,7 @@ ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
     add("num_tap_groups", plan.num_tap_groups);
     add("chunks_per_tap", plan.chunks_per_tap);
     add("num_k_blocks", plan.num_k_blocks);
-    add("has_bias", t.bias.has_value() ? 1 : 0);
+    add("has_bias", io.bias != nullptr ? 1 : 0);
     add("cache_rows", plan.cache_rows);
     add("cache_cols", plan.cache_cols);
     add("k_band_tiles", g.K_band_tiles);
@@ -260,7 +271,7 @@ ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
     add("row_pitch", plan.row_pitch);
     add("out_wt", tt::div_up(g.W_out, tile_w));
     add("out_ct", tt::div_up(g.C_out, tile_w));
-    add("fuse_relu", 0);
+    add("fuse_relu", fuse_relu ? 1 : 0);
     add("pad_mode", 0);  // zeros
     add("bank_run", 0);
     add("bank_run_coalesced", 0);
@@ -279,7 +290,7 @@ ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
     add("rowstream", plan.rowstream ? 1 : 0);
     add("rs_a_pages", plan.rs_a_pages);
     add("zero_im2col_ring", plan.zero_im2col_ring ? 1 : 0);
-    add("nchw", 1);
+    add("nchw", g.nchw ? 1 : 0);
     add("cb_phase_scratch", args::cb::PHASE_SCRATCH);
     add("cb_phase_in", args::cb::PHASE_IN);
     add("cb_phase_out", args::cb::PHASE_OUT);
@@ -301,7 +312,8 @@ ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
     add("nchw_k_in", plan.nchw_k_in);
     add("nchw_k_out", plan.nchw_k_out);
     add("nchw_scratch_bytes", 0);  // the poll words sit at the start of cb_phase_scratch
-    // ys's byte offset inside the scratch tensor (plan-fixed, so a compile-time arg rather than a runtime arg)
+    // ys's byte offset inside the scratch tensor (plan-fixed, so a compile-time arg rather than a runtime arg; 0 on the
+    // NHWC entry, whose ADDR_OUT is the output itself)
     add("ys_offset", plan.ys_offset_bytes);
     add("nchw_sem", nchw_sem);
     add("in_ht", tt::div_up(g.H, tile_w));
@@ -316,20 +328,20 @@ ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
     KernelDescriptor reader;
     reader.kernel_source = conv_kernel_path("conv2d_nhwc_reader.cpp");
     reader.core_ranges = all_cores;
-    TensorAccessorArgs(scratch).append_to(reader.compile_time_args);            // in (xs)
-    TensorAccessorArgs(t.weight.buffer()).append_to(reader.compile_time_args);  // weight
-    TensorAccessorArgs(bias).append_to(reader.compile_time_args);               // bias (placeholder when absent)
-    TensorAccessorArgs(t.x.buffer()).append_to(reader.compile_time_args);       // x
-    TensorAccessorArgs(scratch).append_to(reader.compile_time_args);            // ys
+    TensorAccessorArgs(io.in).append_to(reader.compile_time_args);      // in (NCHW entry: xs)
+    TensorAccessorArgs(io.weight).append_to(reader.compile_time_args);  // weight
+    TensorAccessorArgs(io.bias).append_to(reader.compile_time_args);    // bias (placeholder when absent)
+    TensorAccessorArgs(io.nchw_x).append_to(reader.compile_time_args);  // x (placeholder on the NHWC entry)
+    TensorAccessorArgs(g.nchw ? io.out : nullptr).append_to(reader.compile_time_args);  // ys (NCHW entry)
     reader.config = ReaderConfigDescriptor{};
 
     KernelDescriptor writer;
     writer.kernel_source = conv_kernel_path("conv2d_nhwc_writer.cpp");
     writer.core_ranges = all_cores;
-    TensorAccessorArgs(scratch).append_to(writer.compile_time_args);            // out (ys)
-    TensorAccessorArgs(scratch).append_to(writer.compile_time_args);            // in (xs)
-    TensorAccessorArgs(t.weight.buffer()).append_to(writer.compile_time_args);  // weight
-    TensorAccessorArgs(output.buffer()).append_to(writer.compile_time_args);    // nchw output
+    TensorAccessorArgs(io.out).append_to(writer.compile_time_args);       // out (NCHW entry: ys)
+    TensorAccessorArgs(io.in).append_to(writer.compile_time_args);        // in (NCHW entry: xs)
+    TensorAccessorArgs(io.weight).append_to(writer.compile_time_args);    // weight
+    TensorAccessorArgs(io.nchw_out).append_to(writer.compile_time_args);  // nchw output (placeholder on the NHWC entry)
     writer.config = WriterConfigDescriptor{};
 
     KernelDescriptor compute;
@@ -360,12 +372,12 @@ ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
     auto address_args = [&]() {
         KernelDescriptor::RTArgList list;
         list.reserve(args::common_arg::COUNT);
-        list.push_back(scratch);                          // ADDR_IN
-        list.push_back(t.weight.buffer());                // ADDR_WEIGHT
-        list.push_back(bias);                             // ADDR_BIAS
-        list.push_back(scratch);                          // ADDR_OUT (the kernels add the named CT arg ys_offset)
-        list.push_back(t.x.buffer());                     // ADDR_NCHW_X
-        list.push_back(output.buffer());                  // ADDR_NCHW_OUT
+        list.push_back(io.in);                            // ADDR_IN
+        list.push_back(io.weight);                        // ADDR_WEIGHT
+        list.push_back(io.bias);                          // ADDR_BIAS (0: none)
+        list.push_back(io.out);                           // ADDR_OUT (the kernels add the named CT arg ys_offset)
+        list.push_back(io.nchw_x);                        // ADDR_NCHW_X (0 on the NHWC entry)
+        list.push_back(io.nchw_out);                      // ADDR_NCHW_OUT (0 on the NHWC entry)
         list.push_back(num_cores);                        // NUM_CORES
         list.push_back(static_cast<uint32_t>(master.x));  // MASTER_X
         list.push_back(static_cast<uint32_t>(master.y));  // MASTER_Y
@@ -448,8 +460,8 @@ ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
         mc::attach_absent_mcast(reader, "weight_mcast");
     }
 
-    const uint32_t take_a_sem = push_semaphore(desc, all_cores);
-    const uint32_t take_c_sem = push_semaphore(desc, all_cores);
+    const uint32_t take_a_sem = g.nchw ? push_semaphore(desc, all_cores) : 0;
+    const uint32_t take_c_sem = g.nchw ? push_semaphore(desc, all_cores) : 0;
     add("nchw_take_a_sem", take_a_sem);
     add("nchw_take_c_sem", take_c_sem);
     uint32_t share_ready = 0;
@@ -473,23 +485,10 @@ ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
     return desc;
 }
 
-void AtenConv2dProgramFactory::override_runtime_arguments(
-    Program& program,
-    const AtenConv2dParams& /*attrs*/,
-    const AtenConv2dInputs& t,
-    Tensor& output,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // The key pins every per-core arg, NUM_CORES and the barrier core; a hit rewrites only the buffer addresses (the
-    // slots before NUM_CORES) of the reader's and the writer's common args, and only a slot whose address moved.
-    const uint32_t scratch = t.scratch->buffer()->address();
-    const std::array<uint32_t, args::common_arg::NUM_CORES> addrs{
-        scratch,
-        t.weight.buffer()->address(),
-        t.bias.has_value() ? t.bias->buffer()->address() : 0u,
-        scratch,
-        t.x.buffer()->address(),
-        output.buffer()->address(),
-    };
+// A cache hit: the key pins every per-core arg, NUM_CORES and the barrier core, so only the buffer addresses (the
+// slots before NUM_CORES) of the reader's and the writer's common args change, and only a slot whose address moved is
+// written.
+void patch_addresses(Program& program, const std::array<uint32_t, args::common_arg::NUM_CORES>& addrs) {
     for (const uint32_t kernel : {args::kernel::READER, args::kernel::WRITER}) {
         auto& common = GetCommonRuntimeArgs(program, kernel);
         for (uint32_t slot = 0; slot < addrs.size(); ++slot) {
@@ -498,6 +497,79 @@ void AtenConv2dProgramFactory::override_runtime_arguments(
             }
         }
     }
+}
+
+}  // namespace
+
+ProgramDescriptor AtenConv2dProgramFactory::create_descriptor(
+    const AtenConv2dParams& attrs, const AtenConv2dInputs& t, Tensor& output) {
+    TT_FATAL(t.scratch.has_value(), "aten_conv2d: the scratch tensor must be resolved before the program is built");
+    // The same inputs (hence the same memoized plan) as the scratch allocation and validate_on_program_cache_miss.
+    const planner::ConvPlanInputs in = conv_plan_inputs(attrs, t.x, t.bias.has_value());
+    const planner::ConvPlan& plan = planner::solve_conv_plan(in);
+    Buffer* scratch = t.scratch->buffer();
+    const ConvBuffers io{
+        .in = scratch,
+        .weight = t.weight.buffer(),
+        .bias = t.bias.has_value() ? t.bias->buffer() : nullptr,
+        .out = scratch,
+        .nchw_x = t.x.buffer(),
+        .nchw_out = output.buffer(),
+    };
+    return conv_descriptor(in, plan, t.x.device(), t.x.dtype(), io, /*fuse_relu=*/false);
+}
+
+void AtenConv2dProgramFactory::override_runtime_arguments(
+    Program& program,
+    const AtenConv2dParams& /*attrs*/,
+    const AtenConv2dInputs& t,
+    Tensor& output,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    const uint32_t scratch = t.scratch->buffer()->address();
+    patch_addresses(
+        program,
+        {
+            scratch,
+            t.weight.buffer()->address(),
+            t.bias.has_value() ? t.bias->buffer()->address() : 0u,
+            scratch,
+            t.x.buffer()->address(),
+            output.buffer()->address(),
+        });
+}
+
+ProgramDescriptor AtenConv2dNhwcProgramFactory::create_descriptor(
+    const AtenConv2dNhwcParams& attrs, const AtenConv2dNhwcInputs& t, Tensor& output) {
+    // The same inputs (hence the same memoized plan) as the entry's solve and validate_on_program_cache_miss.
+    const planner::ConvPlanInputs in = conv_nhwc_plan_inputs(attrs, t.input, t.bias.has_value());
+    const planner::ConvPlan& plan = planner::solve_conv_plan(in);
+    const ConvBuffers io{
+        .in = t.input.buffer(),
+        .weight = t.weight.buffer(),
+        .bias = t.bias.has_value() ? t.bias->buffer() : nullptr,
+        .out = output.buffer(),
+        .nchw_x = nullptr,
+        .nchw_out = nullptr,
+    };
+    return conv_descriptor(in, plan, t.input.device(), t.input.dtype(), io, attrs.fuse_relu);
+}
+
+void AtenConv2dNhwcProgramFactory::override_runtime_arguments(
+    Program& program,
+    const AtenConv2dNhwcParams& /*attrs*/,
+    const AtenConv2dNhwcInputs& t,
+    Tensor& output,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    patch_addresses(
+        program,
+        {
+            t.input.buffer()->address(),
+            t.weight.buffer()->address(),
+            t.bias.has_value() ? t.bias->buffer()->address() : 0u,
+            output.buffer()->address(),
+            0u,
+            0u,
+        });
 }
 
 // ---------------------------------------------------------------------------------------------------

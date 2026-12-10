@@ -7,6 +7,14 @@ Internal NHWC core of aten_conv2d (adopted unchanged from origin/ipotkonjak/conv
 op_design.md). The public op and its registry are in aten_conv2d.py; the SUPPORTED / EXCLUSIONS / validate()
 below gate this internal NHWC entry only.
 
+Native form: ttnn.aten_conv2d_nhwc (ttnn/cpp/ttnn/operations/aten_conv2d, the NHWC entry of the C++ planner and
+program factory, the same kernels) runs the TILE / DRAM-interleaved part of this contract (bfloat16 | float32, the
+weight's and output's dtype the input's, zeros padding, optional fused ReLU, the window and tile-direct regimes) with
+the same plan, bit for bit, at a native op's host cost (its program cached, only the buffer addresses patched on a
+hit); torch-tt on ttnn calls it for its 1-D convolutions. Row-major and sharded tensors, block-float or mixed dtypes,
+the reflect / replicate / circular padding modes and 16-bit DEST remain this Python op's
+(tests/ttnn/unit_tests/operations/aten_conv2d/test_aten_conv2d_nhwc.py compares the two).
+
 One native dispatch per call: an on-device sliding-window gather (implicit
 im2col, regimes R1 window-cache / R2 direct), tilize, a K-blocked matmul
 against the op-owned banded weight layout (bias folded in as one extra

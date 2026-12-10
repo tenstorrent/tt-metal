@@ -180,12 +180,11 @@ def cached(build, name=None):
     return wrapper
 
 
-# The Python program-descriptor builders still in this tree (module, global name). Every other aten_* operator is
-# native C++ (ttnn.aten_*, its program cached by the device operation); aten_conv2d's NHWC core, which torch-tt
-# calls for 1-D convolutions, is Python.
-BUILDERS = [
-    ("aten_conv2d.conv2d_nhwc", "create_program_descriptor"),
-]
+# The Python program-descriptor builders still in this tree (module, global name): none. Every aten_* operator is
+# native C++ (ttnn.aten_*, its program cached by the device operation), aten_conv2d's NHWC core included
+# (ttnn.aten_conv2d_nhwc); its Python form (aten_conv2d.conv2d_nhwc, the reference of the native op's tests) builds
+# per call.
+BUILDERS = []
 INSTALLED = {}
 
 
