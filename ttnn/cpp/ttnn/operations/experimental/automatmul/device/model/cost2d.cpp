@@ -41,6 +41,8 @@ namespace C {
 constexpr double F_MAX = 1.35, FLOOR_A = 3.23, FLOOR_B = 0.0384, OVH_A = 1.5, OVH_B = 0.0016;
 constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, C1_BCLK = 180.0, C1_BCLK_8 = 164.0;
 constexpr double CH_PG_GBPS = 54.5, L_RD_IN1 = 0.32, C_REQ1_ALONE = 52.8, CH0_GBPS = 65.6, REQ_A_NS = 5.0;
+// CMO-3 (DESIGN.md 2.32): B/AICLK one DRAM door delivers to the row-0 strip readers (DRM probe 263451: 44.6 saturated)
+constexpr double DOOR_RD_BCLK = 44.6;
 constexpr double H_WRONG = 27, H_EAST = 17;
 constexpr double Q_RD = 48, MC_RESP_SLOW = 1.0, C_ISS0_BLK = 106.0, C_LOOP0 = 200.0, IN0_WARM = 0.05;
 constexpr double MC_RX_S = 0.13, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0, MC_COL_A = 265.0, MC_COL_PKT = 270.0;
@@ -400,6 +402,7 @@ struct In1Shape {
     double link;
     int64_t nreq_max;
     double tot, occ;
+    double bank_max = 0.0;  // CMO-3: the most strip bytes one bank serves per K block (strip path only)
 };
 
 // NAT-11 (il / trb): a weight read tile by tile, one request per tile; each bank's occupancy from the page map over
@@ -470,6 +473,7 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
         return in1_shape_il(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, trb, Kt);
     }
     std::array<double, 8> occ{};
+    std::array<int64_t, 8> by{};
     const auto segs = segments_2d(Nt_full, perm);  // CMO-3
     int64_t nreq_max = 0, tot = 0, link = 0;
     for (int64_t x = 0; x < nbx; ++x) {
@@ -480,6 +484,7 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
             if (lo < hi) {
                 const int64_t sz = (hi - lo) * w_tb;
                 occ[bank] += double(ibw) * (C::REQ_A_NS + double(sz) / C::CH0_GBPS) * 1e-3;
+                by[bank] += ibw * sz;
                 nreq += ibw;
                 b += ibw * sz;
             }
@@ -488,7 +493,8 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
         tot += b;
         link = std::max(link, b);
     }
-    return {double(link), nreq_max, double(tot), *std::max_element(occ.begin(), occ.end())};
+    return {double(link), nreq_max, double(tot), *std::max_element(occ.begin(), occ.end()),
+            double(*std::max_element(by.begin(), by.end()))};
 }
 
 double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
@@ -503,8 +509,11 @@ double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t N
         agg = c1_bclk(nbx) * f;
         per = s.link / (agg / double(nbx) * 1e3);
     }
+    // CMO-3 (_cost2d.in1_block_us): each bank's strip bytes through its door at DOOR_RD_BCLK; binds only where few
+    // banks hold a block's strips (an in-place weight's N chunk)
+    const double door = cmo_enabled() ? s.bank_max / (C::DOOR_RD_BCLK * f * 1e3) : 0.0;
     return std::max({s.link / (C::LINK_B_CLK * f * 1e3), double(s.nreq_max) * req_us, agg ? s.tot / (agg * 1e3) : 0.0,
-                     s.occ, per});
+                     s.occ, per, door});
 }
 
 double in1_req_us(double f, double in0_gbps, double atb) {  // IN1_CH_SHARE

@@ -6091,8 +6091,58 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   vs old 907.2 and tt 929.1, §2.30): the op's compute there is 10.07 k cycles a block measured in isolation (80 blocks
   = 597 us at 1.35 GHz), against ~17 k a block in the op. NTQ-2's 13.5 k (61 x 214 + 0.4 k) was taken under the device
   profiler with the kernel's C_MM / C_PACK zones on every subblock (the profiled call took 1334 us against 1022
-  untraced); the zones cost 2.5 of those 70 cycles (round 2, 269487), so the rest is the op's own traffic. Either way the op's block is not compute-bound there: what remains is NTQ-2's
-  read side, the paced binding door and the head-of-line lockstep at the column-9 turn (§4 NTQ-2), not taken on here.
+  untraced); the zones cost 2.5 of those 70 cycles (round 2, 269487). Round 3 (below) measured it: the op's compute is
+  NOT slowed by its traffic; the 214 was the per-subblock zones' truncation to the first blocks. What remains is NTQ-2's
+  read side, the paced binding door and the head-of-line lockstep at the column-9 turn (§4 NTQ-2), IBW's.
+- **Round 3: in-op compute under traffic, il_head on QB2** (exabox 270066, qb2-120-p03t06 dies 1-3, 13 min; harvest
+  columns d1 1-6, 10, 12-16; d2 1-5, 7, 11-16; d3 1, 3-7, 11-16; pcn 122 is 16 cores and fits every die; driver
+  `fp_model/cmo/scripts/go_r4.sh`, data `fp_model/cmo/results/out_270066`, tables `cmo5_an.py`, `cmo_ilh_an.py`).
+  - **Op markers** (`cmo_prof_patch2.py`: no per-subblock zones; a marker at every 4th K block and at each subblock of
+    block nb / 2), pcn 122 ibw 2 1 x 2 forced (AMM_1D), die 1, all 16 cores, blocks 4 onward: block period 17,824
+    cycles; TRISC0 waits (C_WAIT0 + C_WAIT1) 7,764 a block and is busy 10,062. The compute-only kernel on the same die
+    gives 10,087 (round 1: 10.07 k): the op's compute is the isolated compute within 0.25 %. Subblock periods at block
+    nb / 2: unpack 133, math 148, pack 157 (with the markers' own cycles). With AMM_DEBUG=SKIPMM=1 the block period is
+    still 17,174: the read sets the block.
+  - **Controlled L1-traffic probe** (`cmo_lab.py` / `cmo_drain.cpp` / `cmo_stream.cpp`, `cmo5_cases.json`, die 1, one
+    core: the same compute kernel with paced NoC traffic landing in its own L1 - its NCRISC's DRAM reads, 1088 B depth
+    8 at gaps 0-140 cycles or 16 KB depth 2 - or neighbour cores' writes into it, 1 x 1088 B or 1-2 x 16 KB streams;
+    the achieved rates recorded). il_head's shape (math-bound, 144 a subblock): pass time +0.2 % at 31 B/clk own,
+    +1.5 % at 54 B/clk remote; every thread's subblock period unchanged (143-145). A 4 x 2 mid shape (1 x 4 kd 8,
+    1040): +0.5-1.5 %. A pack-bound shape (pcn 48 kd 1 1 x 2, pack 126): pack 127-128 at <= 9 B/clk, 135 at 31 B/clk
+    own, 141 / 143 at 45 / 55 B/clk remote (+7 / +12 / +13.5 %): the packer's L1 writes share the port with landing
+    NoC writes, the math thread does not. The op's landing rate at il_head is ~15 B/clk (265 KB a 17.8 k block): no
+    term for il_head; the pack-bound sensitivity is recorded, not priced (no moved pick is pack-bound under that rate).
+  - **Timing** (sustained, 10-call; tt-metal 929.1 on p01t06): pcn 122 ibw 2 1 x 2 priced 866.6 (this die's columns),
+    measured 1058.9-1069.9 on d1-d3 (SKIPMM alone 1012.5-1043.2); pcn 45 ibw 1 1 x 3 priced 840.1, measured
+    857.6-859.5; pcn 20 ibw 8 1 x 4 priced 819.8, measured 876.3-877.5. Configurations at or under tt exist on every die;
+    the price misranks them only through the 1D il read (pcn 122 under-priced by ~200 us, 20 vs 45 inverted by 2 %).
+    The compute term has nothing left to move here: il_head d1-d3 needs IBW's 1D read model.
+- **Round 3: the in-place 2D read under N chunks (ff1 M 512 fp32 L1), priced.** Same job, dies 0 and 1, zones
+  `cmo_prof_patch.py` (S1_RSV / S1_BAR around the in1 strip reader's slot and barrier). The CMO pick (2 N chunks of 224
+  columns, pcm 2 pcn 21 ibw 4 1 x 3) runs a 5,744-cycle block in place (S1_BAR 3,224: in1-read-bound) against 4,038 on
+  prepared strips (priced 4,056) and 4,955 for the old pick (S1_BAR 59). An in-place out_perm weight holds columns
+  [56 b, 56 b + 56) in bank b, so a 224-column chunk's strips are in 4 banks: 243.7 KB per bank per block, 42.5 B/clk per
+  door at the run's ~1.06 GHz, i.e. 45 GB/s, not the channel's 63-65 GB/s (57-60 B/clk there). The door is a NoC-side
+  limit in AICLK cycles: DRM probe 263451's one-bank saturation, 44.6 B/clk at 1.349 GHz (§5 C43), is the same figure
+  (the in0 doors are constant in B/clk across AICLK too, MEAS_dm s5). Priced: `DOOR_RD_BCLK` 44.6, the in1 block time's
+  door term = the busiest bank's strip bytes / (44.6 B/clk x f) (`_cost2d._in1_bank_max`, C++ `In1Shape::bank_max`;
+  CMO=0 removes it). It binds only where few banks hold a block's strips (eight even banks give 357 B/clk, above the
+  row-0 cap of <= 240). The chunk's period prices 5,464 cycles (measured 5,744, -4.9 %); the in-place 2-chunk plan
+  331.0 us (measured 347-353), above the 1-chunk plan's 309.9, so _pyref's in-place pick on that die's columns returns to
+  pcm 2 pcn 41 ibw 2 1 x 4, 1 chunk (old = tt, 333.6 measured). Prepared strips keep the 2-chunk pick (309-312 measured,
+  0.93 of old). _pyref (p03t06 d0 columns) on the CMO cases, CMO on vs CMO=0: no other in-place pick moves (ff2 M 512,
+  ff1 fp32-in M 512, ff1 M 2048 fp32 L1, ff1 M 4096 L1: same plans; the last two price 8-13 % higher, chunks of 150
+  columns in 3 banks, unmeasured), no prepared-strip price changes. NOT done: the C++ build, parity and the NAT pick diff
+  (the sandbox refuses connections); the door term is in both, unbuilt.
+- **Round 3: gdn_inproj M 512 Galaxy chip 1, NOT priced.** Bank occupancy (exabox 269774 zones, chip 22): with Kt = 80
+  (Kt % 8 == 0) a block's 32 activation pages sit in 2 banks (16 each, 1,598 cycles at the door's 20.5 B/clk: the
+  price's blk_in0_rd); the strips put 831-889 cycles of in1 on every bank. Old (12 x 8, pcn 11) and new (11 x 8, pcn 12)
+  load each bank within 8 cycles a block of each other, so the occupancy cannot carry the measured 102-cycle period
+  difference (2,330 vs 2,228). Serializing in1 and in0 at the two in0 banks (FIFO, no overlap) gives 2,429 / 2,437,
+  above both measured periods (old by 9 %), so the two streams overlap there and a price would need their overlap
+  share, which these zones do not give. What differs is which chain binds: old's in0 sender waits on its receivers
+  (I0_RECV ~1,100, its reads prefetched: I0_READ 61), new's on its reads (I0_READ 600-1,000). A Galaxy run with the
+  steady-state markers (in0 issue / landing and in1 issue stamps per block) is the next step; not run.
 - **Parity** (sandbox, `cmo_parity.sh` = ntp_parity.sh on this tree; traces regenerated from _pyref): il cost replay
   3495 / 3495 bit-exact; programs + call path QB2 grid GREEN (1340 identical; 960 + 350 + 24); call path Galaxy grid
   GREEN (1434); cost replay 25665 / 25665 GREEN (25660 at ntp: choose's branch and bound visits 5 more calls); die p01t06
@@ -7046,8 +7096,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   weight has one strip per bank, so a chunk's weight sits in 4 of the 8 banks), the 2D 11 x 8 vs 12 x 8 data movement
   (gdn). Round 3 (in progress): the bank map is priced in both (`_cost2d.segments_2d` / C++ `segments_2d`, the 2D in1
   shape, response overlap and lower bound read Cfg out_perm); alone it raises the in-place chunk's price 1-7 % against a
-  measured ~13 %, and the old pick measures 333.6 us against 293.5 priced on both weights: the zone probe (QB2, queued
-  behind IBW) decides the rest. Not run: the
+  measured ~13 %. Round 3's zones (270066) found the rest: the 4 banks' doors at 44.6 B/AICLK, now priced (DOOR_RD_BCLK,
+  §2.32 round 3); _pyref's in-place ff1 fp32 L1 pick returns to the old (= tt) plan. il_head QB2: the in-op compute is
+  the isolated compute (0.25 %), so nothing in the compute term moves it; IBW's 1D read. gdn: bank occupancy is equal for
+  both grids, not the differential; open. Not run: the
   70-cell NAT pick diff on p03t06's dies (the host's tt-smi cannot run, so the harvest was not recorded, and the sandbox
   was down; the on-device check covered the candidates instead); p01t06 and p04t04 (held all day).
 - **CMO-5: a cancelled job's container outlived it (268838, 2026-12-10).** The EXIT trap reset the Galaxy (~45 s) before
@@ -7532,7 +7584,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 | C41 | Unpack rate vs ISA | ISA UNPACR_Regular.md § Performance: x4 = 64 B/cycle (Wormhole text, not conditionalized for BH) | BH measured 64 datums/cycle (16 cycles per weight tile any format; FASTBLK c = 16.00). The model follows the measurement (SRC_AUDIT W-8; see C13) |
 | C42 | 1D write phase (G33) cause | §2.18 N11: 146.7 cycles per 2 KB per door, "mechanism open" | **Resolved (CLK, §2.18):** NoC0 column / NoC1 row links paced at the door's ingest (W1 replica on p03t08: NoC0 140.9, NoC1 80.5, one door 45.8 cycles per page; exabox W1 236954 on p01t01: 135.6 / 78.1 / 45.7) |
 | C43 | The door's per-response floor | §2.25 T_RESP_MIN: more than 4 readers per bank hold each 1088-1152 B response >= 32 cycles (in situ, BANDS column splits) | DRM probe (one bank, 8-32 readers, 1088 B, no other traffic): 24.4 cycles per response (44.6 B/clk). The 32 is not a door property alone; T_RESP_MIN stays where it was measured (BANDS), the il read does not use it (§2.29) |
-| C44 | il_head pcn 122 ibw 2 compute per block | §4 NTQ-2: 61 subblocks x 214 + ~0.4 k = 13.5 k (op zones), "the pack overlaps the 4-pair math only partly at kdepth 2" | **Math-bound at 144 a subblock, 10.07 k a block** without the profiler on resident operands (§2.32 CMO, exabox 267264 / 267377 / 267397); the price's per-subblock 144.4 was right, its per-block 330 missed 951 cycles of partials pops (now priced). The zones themselves cost 2.5 cycles a subblock (269487); the other ~67 of the in-op 214 are the op's own traffic |
+| C44 | il_head pcn 122 ibw 2 compute per block | §4 NTQ-2: 61 subblocks x 214 + ~0.4 k = 13.5 k (op zones), "the pack overlaps the 4-pair math only partly at kdepth 2" | **Math-bound at 144 a subblock, 10.07 k a block** without the profiler on resident operands (§2.32 CMO, exabox 267264 / 267377 / 267397); the price's per-subblock 144.4 was right, its per-block 330 missed 951 cycles of partials pops (now priced). The zones themselves cost 2.5 cycles a subblock (269487). In the op with steady-state markers (270066) TRISC0 is busy 10,062 of a 17,824-cycle block, the isolated 10,087: the 214 was the per-subblock zones' truncation to the first blocks; L1 write traffic up to 54 B/clk moves a math-bound subblock <= 1.5 % |
 
 The hardware-doc audit of every cost-model constant (class: derived / consistent / unexplained / fitted, with citations
 to tt-isa-documentation, tt-regen-spec, ttsim-private and firmware) is `qwen38-mm-bw/fp_model/SRC_AUDIT.md` (SRC,
