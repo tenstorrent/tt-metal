@@ -72,6 +72,14 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 // - 512 lean router write (with 480): the adapter's send_current_slot_stateful_lean_with_trid (measurement-only
 //   addition, ISSUES.md #9): the group's write ID set on its first packet only, no second ready poll, no per-packet
 //   software write counters (added once per group here).
+// - 1024 route each request (measurement; with 480): every request counts as a new route, which emulates a different
+//   destination per request (KV pages on different chips) on the same path, so deliveries stay valid.
+// - 2048 route copy (with 480): a request's route is computed once, into the first slot that needs it; another slot
+//   that needs the same route copies that slot's header (96 B) instead of computing it again. Route copies are
+//   reported in the window_fulls word of the batched loop (it has no window-full passes).
+// - 4096 route template in local memory (with 480; replaces 2048's source): after a slot's route is computed, its
+//   header is read back once into a local-memory template; other slots needing that route copy the template (local
+//   loads, 2 cycles) instead of another slot's header in L1 (≥ 8 cycles a load after the invalidate).
 // - 8 non-blocking send (implies 1): a router write is issued only when the write command buffer is free; while the
 //   previous 8 KB streams out the loop goes on with retires, headers and reads instead of waiting for the buffer.
 #ifndef TEST_SERVICE_OPT
@@ -129,6 +137,13 @@ constexpr bool BATCH_LOOP = (TEST_SERVICE_OPT & 64) != 0;
 constexpr bool TRIM_FILL = (TEST_SERVICE_OPT & 128) != 0;
 constexpr bool SLIM_GROUP = (TEST_SERVICE_OPT & 256) != 0;
 constexpr bool LEAN_WRITE = (TEST_SERVICE_OPT & 512) != 0;
+constexpr bool ROUTE_EACH_REQUEST = (TEST_SERVICE_OPT & 1024) != 0;
+constexpr bool ROUTE_COPY = (TEST_SERVICE_OPT & 2048) != 0;
+constexpr bool ROUTE_TEMPLATE = (TEST_SERVICE_OPT & 4096) != 0;
+static_assert(!(ROUTE_COPY && ROUTE_TEMPLATE), "one route copy source");
+static_assert(
+    !(ROUTE_EACH_REQUEST || ROUTE_COPY || (TEST_SERVICE_OPT & 4096)) || SLIM_GROUP,
+    "route switches are part of the slim group step");
 static_assert(!LEAN_WRITE || SLIM_GROUP, "the lean router write is part of the slim group step");
 static_assert(
     !LEAN_WRITE || NOC_MODE == DM_DEDICATED_NOC, "the lean write's counter fix-up uses the dedicated-NoC counters");
@@ -186,6 +201,7 @@ struct ChannelState {
     uint64_t src_noc_base;
     uint32_t route_id;
     uint32_t req_seq;
+    uint32_t route_slot;  // route copy: the slot whose header got this route computed (WINDOW: none)
 };
 
 struct Packet {
@@ -240,6 +256,7 @@ uint32_t packets_started = 0;
 uint32_t slot_waits = 0;
 uint32_t wait_cycles = 0;
 uint32_t route_writes = 0;
+uint32_t route_copies = 0;
 // Passes that stopped because the window was full while the channel still had work (window bound, not router bound).
 uint32_t window_fulls = 0;
 // Cycles with no request to start, counted only up to the next packet started (so the idle tail after the last request
@@ -621,8 +638,9 @@ FORCE_INLINE bool load_next_request(uint32_t c, ChannelState& s) {
     if constexpr (TRIM_FILL) {
         const RouteKey previous = s.key;
         s.key = key_of(s.req);
-        if (s.route_id == 0 || !(previous == s.key)) {
+        if (ROUTE_EACH_REQUEST || s.route_id == 0 || !(previous == s.key)) {
             s.route_id = ++next_route_id;
+            s.route_slot = abi::WINDOW;
         }
         s.req_seq = ++next_req_seq;
         s.src_noc_base = get_noc_addr(s.req.src.x, s.req.src.y, s.req.src.addr);
@@ -983,14 +1001,66 @@ struct SlotState {
     uint32_t bytes;      // header and payload bytes of its packet
 };
 SlotState slot_state[abi::WINDOW];
+// Route template (bit 4096): the header right after its route was computed, with what its command fields held then.
+uint32_t route_template[HEADER_BYTES / sizeof(uint32_t)];
+uint32_t route_template_id = 0;  // the route id it holds (0: none)
+uint32_t route_template_kind;
+uint32_t route_template_fused_req;
+uint32_t route_template_bytes;
 
-FORCE_INLINE void slim_header(SlotState& slot, const ChannelState& s, uint32_t off, uint32_t payload, bool last) {
+FORCE_INLINE void slim_header(SlotState& slot, ChannelState& s, uint32_t off, uint32_t payload, bool last) {
     StepScope scope(S_HEADER);
     auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot.staging);
     if (slot.route_id != s.route_id) {
-        set_route(hdr, s.req);
+        bool copied = false;
+        if constexpr (ROUTE_TEMPLATE) {
+            if (route_template_id == s.route_id) {
+                auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot.staging);
+                for (uint32_t w = 0; w < HEADER_BYTES / sizeof(uint32_t); w++) {
+                    dst[w] = route_template[w];
+                }
+                slot.kind = route_template_kind;
+                slot.fused_req = route_template_fused_req;
+                slot.bytes = route_template_bytes;
+                route_copies++;
+                copied = true;
+            }
+        }
+        if constexpr (ROUTE_COPY) {
+            if (s.route_slot < abi::WINDOW && slot_state[s.route_slot].route_id == s.route_id) {
+                // The whole header of the slot that holds this route; the fields below are then rewritten as usual.
+                const SlotState& from = slot_state[s.route_slot];
+                auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(from.staging);
+                auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot.staging);
+                for (uint32_t w = 0; w < HEADER_BYTES / sizeof(uint32_t); w++) {
+                    dst[w] = src[w];
+                }
+                slot.kind = from.kind;
+                slot.fused_req = from.fused_req;
+                slot.bytes = from.bytes;
+                route_copies++;
+                copied = true;
+            }
+        }
+        if (!copied) {
+            set_route(hdr, s.req);
+            route_writes++;
+            if constexpr (ROUTE_TEMPLATE) {
+                // read back once per route: later slots copy it from local memory
+                auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot.staging);
+                for (uint32_t w = 0; w < HEADER_BYTES / sizeof(uint32_t); w++) {
+                    route_template[w] = src[w];
+                }
+                route_template_id = s.route_id;
+                route_template_kind = slot.kind;
+                route_template_fused_req = slot.fused_req;
+                route_template_bytes = slot.bytes;
+            }
+            if constexpr (ROUTE_COPY) {
+                s.route_slot = static_cast<uint32_t>(&slot - slot_state);
+            }
+        }
         slot.route_id = s.route_id;
-        route_writes++;
     }
     const bool fused = last && s.req.completion_inc != 0;
     hdr->command_fields.unicast_write.noc_address = s.dst_noc_base + off;
@@ -1323,7 +1393,7 @@ void kernel_main() {
         header->pad[4] = last_retire - first_start;
         header->pad[5] = route_writes;
         header->pad[6] = starve_cycles;
-        header->pad[7] = window_fulls;
+        header->pad[7] = BATCH_LOOP ? route_copies : window_fulls;
     }
     if constexpr (ICOUNT != 0) {
         auto* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(header->staging_addr);
