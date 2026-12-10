@@ -27,6 +27,7 @@ import csv
 import math
 import operator
 import os
+import re
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import product
@@ -865,7 +866,11 @@ def call_sdpa(
     kv_cache_layer_idx=None,
     circular_kv_cache=False,
     kv_valid_end_tensor=None,
+    ccl_core_grid_offset=None,
+    output_concat_heads=False,
+    v_heads_in_row=False,
 ):
+    """The all-gather runs on column ccl_column, or row-major from ccl_core_grid_offset when given."""
     tt_out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
         tt_q,
         tt_k,
@@ -889,8 +894,8 @@ def call_sdpa(
         mesh_device=mesh_device,
         topology=topology,
         subdevice_id=worker_sub_device_id,
-        ccl_core_grid_offset=(ccl_column, 0),
-        use_column_major_ccl=True,
+        ccl_core_grid_offset=(ccl_column, 0) if ccl_core_grid_offset is None else ccl_core_grid_offset,
+        use_column_major_ccl=ccl_core_grid_offset is None,
         scale=scale,
         kv_cache_batch_idx=kv_cache_batch_idx,
         kv_actual_isl=kv_actual_isl,
@@ -902,6 +907,8 @@ def call_sdpa(
         kv_cache_layer_idx=kv_cache_layer_idx,
         circular_kv_cache=circular_kv_cache,
         kv_valid_end_tensor=kv_valid_end_tensor,
+        output_concat_heads=output_concat_heads,
+        v_heads_in_row=v_heads_in_row,
     )
     return tt_out
 
@@ -1235,6 +1242,7 @@ def run_ring_joint_sdpa_model_configs(
     runtime: RingJointSDPARuntime = None,
     fp32_dest_acc_en: bool = False,
     use_attention_sink: bool = False,
+    streaming_fp32_dest: bool = False,
 ):
     """Run all q/k configs for one model while reusing shared inputs, mesh setup, and reference data."""
     qk_configs = list(qk_configs)
@@ -1414,6 +1422,7 @@ def run_ring_joint_sdpa_model_configs(
                 q_chunk_size=q_chunk_size,
                 k_chunk_size=k_chunk_size,
                 exp_approx_mode=False,
+                streaming_fp32_dest=streaming_fp32_dest,
             )
 
             reference_output = None
@@ -5689,6 +5698,583 @@ def test_ring_joint_attention_sdpa_accuracy(model_name, fp32_dest_acc_en):
     )
 
 
+@pytest.mark.parametrize("model_name", ["wan2_2_1xGLX"])
+def test_ring_joint_attention_sdpa_streaming_fp32_dest_accuracy(model_name):
+    """streaming_fp32_dest at the fp32-dest thresholds."""
+    model = MODEL_CONFIGS[model_name]
+    qk_configs = get_model_qk_configs(model, fp32_dest_acc_en=True)
+    assert qk_configs, f"{model.name}: no q/k config fits with fp32 dest"
+    # The output depends on k_chunk_size only: one q chunk per k chunk is enough
+    q_chunk = min(q for q, _ in qk_configs)
+    run_ring_joint_sdpa_model_configs(
+        MESH_CONFIG,
+        model,
+        [(q, k) for q, k in qk_configs if q == q_chunk],
+        pcc_threshold=DEFAULT_PCC_THRESHOLD_FP32,
+        rmse_threshold=DEFAULT_RMSE_THRESHOLD,
+        fp32_dest_acc_en=True,
+        streaming_fp32_dest=True,
+    )
+
+
+@pytest.mark.parametrize("model_name", ["wan2_2_1xGLX"])
+def test_ring_joint_attention_sdpa_streaming_fp32_dest_determinism(model_name):
+    """Two calls on the streaming fp32-dest path give identical bytes."""
+    model = MODEL_CONFIGS[model_name]
+    run_ring_joint_sdpa_model_configs(
+        MESH_CONFIG,
+        model,
+        get_model_qk_configs(model, fp32_dest_acc_en=True)[:1],
+        num_iterations=2,
+        fp32_dest_acc_en=True,
+        streaming_fp32_dest=True,
+    )
+
+
+def _wan_ring_joint_sdpa_runner(runtime, mesh_config, model):
+    """wan2_2 inputs on the runtime's mesh; returns run(inputs=(Q, K, V), **program_config_kwargs) -> output, the
+    reference and (Q, K, V). Every call's inputs and output land on new addresses (earlier calls' tensors stay
+    allocated, and run asserts it), so a repeated call is a program-cache hit with moved buffers."""
+    assert not model.is_causal and not model.is_balanced
+    mesh_device = runtime.mesh_device
+    nhq, nhk, nhv = scaled_model_heads_for_mesh(model, mesh_config)
+    sq = model.seq_len * mesh_config.sp_size
+    q_chunk_size, k_chunk_size = get_model_qk_configs(model)[0]
+    full_grid = mesh_device.compute_with_storage_grid_size()
+    grid = (full_grid.x, full_grid.y - 1)
+    torch.manual_seed(1234)
+    Q = torch.randn(BATCH_SIZE, nhq, sq, model.d_q)
+    K = torch.randn(BATCH_SIZE, nhk, sq, model.d_k)
+    V = torch.randn(BATCH_SIZE, nhv, sq, model.d_v)
+
+    dims = [None, None]
+    dims[runtime.sp_axis] = 2
+    gathered_dims = [None, None]
+    if mesh_config.tp_size > 1:
+        dims[runtime.tp_axis] = 1
+        gathered_dims[runtime.tp_axis] = 1
+
+    def to_device(t, dtype, shard_dims):
+        return ttnn.from_torch(
+            t,
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+        )
+
+    p_buf_k = to_device(torch.zeros_like(K), model.kv_dtype, gathered_dims)
+    p_buf_v = to_device(torch.zeros_like(V), model.kv_dtype, gathered_dims)
+    fence_persistent_buffers(mesh_device)
+    composer = ttnn.create_mesh_composer(mesh_device, ttnn.MeshComposerConfig(*[-1 if d is None else d for d in dims]))
+
+    live = []
+
+    def run(inputs=(Q, K, V), **config):
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=grid,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            exp_approx_mode=False,
+            **config,
+        )
+        tt_inputs = [
+            to_device(t, dtype, dims) for t, dtype in zip(inputs, (model.q_dtype, model.kv_dtype, model.kv_dtype))
+        ]
+        earlier = {t.buffer_address() for t in live}
+        assert not earlier & {t.buffer_address() for t in tt_inputs}, "an input landed on an earlier call's address"
+        live.extend(tt_inputs)
+        tt_out = call_sdpa(
+            *tt_inputs,
+            sq,
+            is_causal=False,
+            is_balanced=False,
+            p_buf_k=p_buf_k,
+            p_buf_v=p_buf_v,
+            program_config=program_config,
+            compute_kernel_config=runtime.compute_kernel_config,
+            ccl_semaphore_handles=runtime.ccl_semaphore_handles,
+            num_links=runtime.num_links,
+            sp_axis=runtime.sp_axis,
+            mesh_device=mesh_device,
+            topology=runtime.topology,
+            worker_sub_device_id=runtime.worker_sub_device_id,
+            ccl_column=None,
+            ccl_core_grid_offset=(0, grid[1]),
+        )
+        assert tt_out.buffer_address() not in earlier, "the output landed on an earlier call's address"
+        live.append(tt_out)
+        return ttnn.to_torch(tt_out, mesh_composer=composer)[:, :, :sq, :]
+
+    return run, torch_sdpa_reference(Q, K, V, is_causal=False), (Q, K, V)
+
+
+@pytest.mark.parametrize("model_name", ["wan2_2_1xGLX"])
+def test_ring_joint_attention_sdpa_streaming_fp32_dest_takes_streaming_path(model_name):
+    """With fp32 dest, streaming_fp32_dest changes the compute path: same inputs, different bytes (the streaming path
+    packs a bf16 score block), both at the fp32-dest thresholds."""
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, fp32_dest_acc_en=True)
+    try:
+        run, reference, _ = _wan_ring_joint_sdpa_runner(runtime, MESH_CONFIG, MODEL_CONFIGS[model_name])
+        legacy = run()
+        streaming = run(streaming_fp32_dest=True)
+        assert_pcc_rmse(reference, legacy, DEFAULT_PCC_THRESHOLD_FP32, DEFAULT_RMSE_THRESHOLD, "legacy fp32 dest")
+        assert_pcc_rmse(reference, streaming, DEFAULT_PCC_THRESHOLD_FP32, DEFAULT_RMSE_THRESHOLD, "streaming_fp32_dest")
+        assert not torch.equal(legacy, streaming), "streaming_fp32_dest gave the legacy path's bytes"
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+def test_ring_joint_attention_sdpa_ccl_row_cores(expect_error):
+    """ccl_row_sdpa_start_x also runs SDPA on the CCL row's cores that the all-gather leaves free. Only the core each
+    (head, Q chunk) unit runs on changes, so the output equals the rectangle's byte for byte. A program-cache hit with
+    new inputs at new addresses matches their own reference: buffers move on a hit, the CCL row's cores included. A
+    start column inside the all-gather's cores is refused."""
+    model = MODEL_CONFIGS["wan2_2_1xGLX"]
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        run, reference, inputs = _wan_ring_joint_sdpa_runner(runtime, MESH_CONFIG, model)
+        all_gather_cores = 2 * runtime.num_links
+        rectangle = run()
+        assert_pcc_rmse(reference, rectangle, DEFAULT_PCC_THRESHOLD, DEFAULT_RMSE_THRESHOLD, "rectangle")
+        entries = runtime.mesh_device.num_program_cache_entries()
+        with_ccl_row = run(ccl_row_sdpa_start_x=all_gather_cores)
+        assert runtime.mesh_device.num_program_cache_entries() == entries + 1, "the CCL row did not get its own program"
+        assert torch.equal(rectangle, with_ccl_row), "the CCL row's cores changed the output"
+        new_inputs = tuple(torch.randn_like(t) for t in inputs)
+        new_reference = torch_sdpa_reference(*new_inputs, is_causal=False)
+        hit = run(new_inputs, ccl_row_sdpa_start_x=all_gather_cores)
+        assert runtime.mesh_device.num_program_cache_entries() == entries + 1, "the CCL-row call missed the cache"
+        assert_pcc_rmse(new_reference, hit, DEFAULT_PCC_THRESHOLD, DEFAULT_RMSE_THRESHOLD, "CCL-row hit, new inputs")
+        assert torch.equal(run(new_inputs), hit), "the CCL-row cache hit differs from the rectangle on its inputs"
+        with expect_error(RuntimeError, "overlaps the"):
+            run(ccl_row_sdpa_start_x=all_gather_cores - 1)
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+def test_ring_joint_attention_sdpa_concat_heads_and_v_in_row():
+    """output_concat_heads writes the heads side by side, [B, 1, N, NH * DH]: byte for byte what nlp_concat_heads makes
+    of the default [B, NH, N, DH] output. v_heads_in_row reads V (and its gathered buffer) as [B, 1, N, NH * DH], the
+    QKV projection's layout: the output equals the default byte for byte."""
+    mesh_config = MESH_CONFIG
+    model = MODEL_CONFIGS["wan2_2_1xGLX"]
+    assert not model.is_causal and not model.is_balanced
+    nhq, nhk, nhv = scaled_model_heads_for_mesh(model, mesh_config)
+    sq = model.seq_len * mesh_config.sp_size
+    q_chunk_size, k_chunk_size = get_model_qk_configs(model)[0]
+    runtime = open_ring_joint_sdpa_runtime(mesh_config)
+    try:
+        mesh_device = runtime.mesh_device
+        torch.manual_seed(1234)
+        Q = torch.randn(BATCH_SIZE, nhq, sq, model.d_q)
+        K = torch.randn(BATCH_SIZE, nhk, sq, model.d_k)
+        V = torch.randn(BATCH_SIZE, nhv, sq, model.d_v)
+
+        def mesh_dims(seq_dim, heads_dim):  # SP shards the sequence, TP the heads (dim 1, or dim 3 side by side)
+            dims = [None, None]
+            dims[runtime.sp_axis] = seq_dim
+            if mesh_config.tp_size > 1:
+                dims[runtime.tp_axis] = heads_dim
+            return dims
+
+        def to_device(t, dtype, shard_dims):
+            return ttnn.from_torch(
+                t,
+                dtype=dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+            )
+
+        tt_q = to_device(Q, model.q_dtype, mesh_dims(2, 1))
+        tt_k = to_device(K, model.kv_dtype, mesh_dims(2, 1))
+        tt_v = to_device(V, model.kv_dtype, mesh_dims(2, 1))
+        p_buf_k = to_device(torch.zeros_like(K), model.kv_dtype, mesh_dims(None, 1))
+        p_buf_v = to_device(torch.zeros_like(V), model.kv_dtype, mesh_dims(None, 1))
+        fence_persistent_buffers(mesh_device)
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=runtime.sdpa_compute_grid,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            exp_approx_mode=False,
+        )
+
+        def run(out_heads_dim, v=tt_v, buf_v=p_buf_v, **kwargs):
+            tt_out = call_sdpa(
+                tt_q,
+                tt_k,
+                v,
+                sq,
+                is_causal=False,
+                is_balanced=False,
+                p_buf_k=p_buf_k,
+                p_buf_v=buf_v,
+                program_config=program_config,
+                compute_kernel_config=runtime.compute_kernel_config,
+                ccl_semaphore_handles=runtime.ccl_semaphore_handles,
+                num_links=runtime.num_links,
+                sp_axis=runtime.sp_axis,
+                mesh_device=mesh_device,
+                topology=runtime.topology,
+                worker_sub_device_id=runtime.worker_sub_device_id,
+                ccl_column=runtime.ccl_column,
+                **kwargs,
+            )
+            dims = mesh_dims(2, out_heads_dim)
+            composer = ttnn.create_mesh_composer(
+                mesh_device, ttnn.MeshComposerConfig(*[-1 if d is None else d for d in dims])
+            )
+            return ttnn.to_torch(tt_out, mesh_composer=composer)[:, :, :sq, :]
+
+        default = run(1)
+        side_by_side = default.permute(0, 2, 1, 3).reshape(BATCH_SIZE, 1, sq, nhq * model.d_v)
+        assert torch.equal(run(3, output_concat_heads=True), side_by_side), "output_concat_heads changed the output"
+        assert nhq == nhk == nhv, "v_heads_in_row is MHA only"
+        v_row = V.permute(0, 2, 1, 3).reshape(BATCH_SIZE, 1, sq, nhv * model.d_v)
+        tt_v_row = to_device(v_row, model.kv_dtype, mesh_dims(2, 3))
+        p_buf_v_row = to_device(torch.zeros_like(v_row), model.kv_dtype, mesh_dims(None, 3))
+        fence_persistent_buffers(mesh_device)
+        in_row = run(1, v=tt_v_row, buf_v=p_buf_v_row, v_heads_in_row=True)
+        assert torch.equal(in_row, default), "v_heads_in_row changed the output"
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+# One case per refusal of output_concat_heads, v_heads_in_row, streaming_fp32_dest and ccl_row_sdpa_start_x: (changes
+# to a valid non-causal MHA call, text of that refusal). "v": "row" passes V and its gathered buffer as
+# [B, 1, N, NH * DH], "row_v_only" only V. "x0": the CCL-row start column, "grid" for one past the SDPA grid. "d": the
+# head dim, "chunked": Q half as long as K (chunked prefill), "metadata": pass slot_id and kv_actual_isl_tensor. The
+# latent-V and missing-V refusals are C++-only (no Python call reaches them): RingJointSdpaCclRowTest covers them.
+# kv_valid_end_tensor never reaches these checks: without the metadata path validate_metadata_tensors refuses it first.
+OPT_IN_REFUSALS = {
+    "concat_joint": ({"output_concat_heads": True, "joint": True}, "output_concat_heads: no joint inputs"),
+    "concat_sliding": (
+        {"output_concat_heads": True, "sliding_window_size": 128},
+        "output_concat_heads: self-attention only, not with the sliding-window",
+    ),
+    "concat_cross": ({"output_concat_heads": True, "is_cross": True}, "output_concat_heads: self-attention only"),
+    "concat_kv_actual_isl": (
+        {"output_concat_heads": True, "kv_actual_isl": 256},
+        "output_concat_heads: self-attention only",
+    ),
+    "concat_chunked": ({"output_concat_heads": True, "chunked": True}, "output_concat_heads: self-attention only"),
+    "concat_kv_cache_batch_idx": (
+        {"output_concat_heads": True, "kv_cache_batch_idx": 0},
+        "output_concat_heads: self-attention only",
+    ),
+    "concat_causal": ({"output_concat_heads": True, "is_causal": True}, "output_concat_heads: non-causal, unbalanced"),
+    "concat_head_dim_80": (
+        {"output_concat_heads": True, "d": 80},
+        "output_concat_heads: the V head dim must be a multiple",
+    ),
+    "in_row_joint": ({"v_heads_in_row": True, "v": "row", "joint": True}, "v_heads_in_row: no joint inputs"),
+    "in_row_sliding": (
+        {"v_heads_in_row": True, "v": "row", "sliding_window_size": 128},
+        "v_heads_in_row: self-attention only, not with the sliding-window",
+    ),
+    "in_row_cross": ({"v_heads_in_row": True, "v": "row", "is_cross": True}, "v_heads_in_row: self-attention only"),
+    "in_row_chunked": ({"v_heads_in_row": True, "v": "row", "chunked": True}, "v_heads_in_row: self-attention only"),
+    "in_row_kv_actual_isl": (
+        {"v_heads_in_row": True, "v": "row", "kv_actual_isl": 256},
+        "v_heads_in_row: self-attention only",
+    ),
+    "in_row_metadata": ({"v_heads_in_row": True, "v": "row", "metadata": True}, "v_heads_in_row: self-attention only"),
+    "in_row_causal": (
+        {"v_heads_in_row": True, "v": "row", "is_causal": True},
+        "v_heads_in_row: non-causal, unbalanced",
+    ),
+    "in_row_balanced": (
+        {"v_heads_in_row": True, "v": "row", "is_balanced": True},
+        "v_heads_in_row: non-causal, unbalanced",
+    ),
+    "in_row_head_dim_80": (
+        {"v_heads_in_row": True, "v": "row", "d": 80},
+        "v_heads_in_row: the head dim must be a multiple",
+    ),
+    "in_row_head_major_v": ({"v_heads_in_row": True}, "v_heads_in_row: V must be [B, 1, N, NH * DH]"),
+    "in_row_head_major_buffer": ({"v_heads_in_row": True, "v": "row_v_only"}, "the gathered V buffer must have V's"),
+    "in_row_dynamic_local_n": (
+        {"v_heads_in_row": True, "v": "row", "dynamic_local_n": True},
+        "dynamic_local_n is not supported with v_heads_in_row",
+    ),
+    "streaming_bf16_dest": ({"streaming_fp32_dest": True}, "streaming_fp32_dest requires fp32_dest_acc_en=true"),
+    "streaming_k_splits": (
+        {"fp32": True, "streaming_fp32_dest": True, "k_splits": 2},
+        "streaming_fp32_dest is not supported with k_splits > 1",
+    ),
+    "streaming_causal": (
+        {"fp32": True, "streaming_fp32_dest": True, "is_causal": True},
+        "streaming_fp32_dest supports non-causal, unbalanced attention only",
+    ),
+    "streaming_balanced": (
+        {"fp32": True, "streaming_fp32_dest": True, "is_balanced": True},
+        "streaming_fp32_dest supports non-causal, unbalanced attention only",
+    ),
+    "streaming_gqa": (
+        {"fp32": True, "streaming_fp32_dest": True, "gqa": True},
+        "streaming_fp32_dest supports MHA with its own V only",
+    ),
+    "streaming_joint": (
+        {"fp32": True, "streaming_fp32_dest": True, "joint": True},
+        "streaming_fp32_dest does not support joint tensors",
+    ),
+    "streaming_cross": (
+        {"fp32": True, "streaming_fp32_dest": True, "is_cross": True},
+        "streaming_fp32_dest does not support cross attention, sliding windows",
+    ),
+    "streaming_sliding": (
+        {"fp32": True, "streaming_fp32_dest": True, "sliding_window_size": 128},
+        "streaming_fp32_dest does not support cross attention, sliding windows",
+    ),
+    "streaming_kv_actual_isl": (
+        {"fp32": True, "streaming_fp32_dest": True, "kv_actual_isl": 256},
+        "streaming_fp32_dest does not support cross attention, sliding windows",
+    ),
+    "streaming_chunked": (
+        {"fp32": True, "streaming_fp32_dest": True, "chunked": True},
+        "streaming_fp32_dest does not support cross attention, sliding windows",
+    ),
+    "streaming_dynamic_local_n": (
+        {"fp32": True, "streaming_fp32_dest": True, "dynamic_local_n": True},
+        "streaming_fp32_dest does not support dynamic_local_n",
+    ),
+    "streaming_matmul_fidelity": (
+        {"fp32": True, "streaming_fp32_dest": True, "matmul_math_fidelity": ttnn.MathFidelity.LoFi},
+        "streaming_fp32_dest does not support matmul_math_fidelity",
+    ),
+    "ccl_row_column_major": ({"x0": 4, "column_major": True}, "needs the all-gather on the row right below"),
+    "ccl_row_start_past_grid": ({"x0": "grid"}, "and a start column < grid.x"),
+    "ccl_row_overlap": ({"x0": 3}, "overlaps the"),
+    "ccl_row_gqa": ({"x0": 4, "gqa": True}, "ccl_row_sdpa_start_x supports neither K split"),
+    "ccl_row_dynamic_local_n": (
+        {"x0": 4, "dynamic_local_n": True},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention or the KV-cache paths",
+    ),
+    "ccl_row_kv_actual_isl": (
+        {"x0": 4, "kv_actual_isl": 256},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention or the KV-cache paths",
+    ),
+    "ccl_row_cross": (
+        {"x0": 4, "is_cross": True},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention or the KV-cache paths",
+    ),
+    "ccl_row_chunked": (
+        {"x0": 4, "chunked": True},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention or the KV-cache paths",
+    ),
+}
+
+
+@pytest.fixture(scope="class")
+def refusal_runtime(request):
+    """One runtime per fp32_dest_acc_en value (request.param) for the refusal cases, which run no kernels: pytest groups
+    the cases by it and closes one before opening the next, so no mesh outlives the class."""
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, fp32_dest_acc_en=request.param)
+    yield runtime
+    close_ring_joint_sdpa_runtime(runtime)
+
+
+class TestRingJointSdpaOptInRefusals:
+    @pytest.mark.parametrize(
+        "refusal_runtime, case",
+        [(change.get("fp32", False), case) for case, (change, _) in OPT_IN_REFUSALS.items()],
+        indirect=["refusal_runtime"],
+        ids=list(OPT_IN_REFUSALS),
+    )
+    def test_ring_joint_attention_sdpa_opt_in_refusals(self, expect_error, refusal_runtime, case):
+        """Each refusal of the four opt-ins fires on its own input, matched by its own text."""
+        change, message = OPT_IN_REFUSALS[case]
+        mesh_config = MESH_CONFIG
+        runtime = refusal_runtime
+        mesh_device = runtime.mesh_device
+        local_heads, d = 2, change.get("d", 128)
+        sq = 256 * mesh_config.sp_size
+        nhq = local_heads * mesh_config.tp_size
+        nhkv = nhq // 2 if change.get("gqa") else nhq
+
+        def to_device(t, seq_dim, heads_dim, mapper=None):
+            dims = [None, None]
+            dims[runtime.sp_axis] = seq_dim
+            if mesh_config.tp_size > 1:
+                dims[runtime.tp_axis] = heads_dim
+            return ttnn.from_torch(
+                t,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                mesh_mapper=mapper
+                or ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=dims),
+            )
+
+        tt_q = to_device(fa_rand(BATCH_SIZE, nhq, sq // 2 if change.get("chunked") else sq, d), 2, 1)
+        tt_k = to_device(fa_rand(BATCH_SIZE, nhkv, sq, d), 2, 1)
+        p_buf_k = to_device(torch.zeros(BATCH_SIZE, nhkv, sq, d), None, 1)
+        v = fa_rand(BATCH_SIZE, nhkv, sq, d)
+        v_row = v.permute(0, 2, 1, 3).reshape(BATCH_SIZE, 1, sq, nhkv * d)
+        layout = change.get("v")
+        tt_v = to_device(v_row, 2, 3) if layout else to_device(v, 2, 1)
+        p_buf_v = (
+            to_device(torch.zeros_like(v_row), None, 3) if layout == "row" else to_device(torch.zeros_like(v), None, 1)
+        )
+        joint = [None] * 3
+        if change.get("joint"):
+            replicate = ttnn.ReplicateTensorToMesh(mesh_device)
+            joint = [to_device(fa_rand(BATCH_SIZE, nh, 32, d), None, None, replicate) for nh in (nhq, nhkv, nhkv)]
+        logical_n = sq
+        if change.get("dynamic_local_n"):
+            logical_n = ttnn.from_torch(
+                torch.tensor([sq], dtype=torch.int64).reshape(1, 1, 1, 1),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh_device,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
+        slot_id = kv_actual_isl_tensor = None
+        if change.get("metadata"):
+            slot_id, kv_actual_isl_tensor = (_make_ring_mla_scalar_tensor(mesh_device, value) for value in (0, sq))
+        x0 = change.get("x0")
+        grid, ccl_offset, column_major = runtime.sdpa_compute_grid, (runtime.ccl_column, 0), True
+        if x0 is not None and not change.get("column_major"):
+            full = mesh_device.compute_with_storage_grid_size()
+            grid, column_major = (full.x, full.y - 1), False
+            ccl_offset = (0, grid[1])
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=grid,
+            q_chunk_size=128,
+            k_chunk_size=128,
+            exp_approx_mode=False,
+            k_splits=change.get("k_splits", 1),
+            matmul_math_fidelity=change.get("matmul_math_fidelity"),
+            streaming_fp32_dest=change.get("streaming_fp32_dest", False),
+            ccl_row_sdpa_start_x=grid[0] if x0 == "grid" else x0,
+        )
+        with expect_error(RuntimeError, re.escape(message)):
+            ttnn.transformer.ring_joint_scaled_dot_product_attention(
+                tt_q,
+                tt_k,
+                tt_v,
+                *joint,
+                persistent_output_buffer_k=p_buf_k,
+                persistent_output_buffer_v=p_buf_v,
+                joint_strategy="rear",
+                logical_n=logical_n,
+                is_causal=change.get("is_causal", False),
+                is_balanced=change.get("is_balanced", False),
+                is_cross=change.get("is_cross", False),
+                kv_actual_isl=change.get("kv_actual_isl"),
+                kv_cache_batch_idx=change.get("kv_cache_batch_idx"),
+                slot_id=slot_id,
+                kv_actual_isl_tensor=kv_actual_isl_tensor,
+                sliding_window_size=change.get("sliding_window_size"),
+                program_config=program_config,
+                compute_kernel_config=runtime.compute_kernel_config,
+                dim=2,
+                multi_device_global_semaphore=runtime.ccl_semaphore_handles,
+                num_links=runtime.num_links,
+                cluster_axis=runtime.sp_axis,
+                mesh_device=mesh_device,
+                topology=runtime.topology,
+                subdevice_id=runtime.worker_sub_device_id,
+                ccl_core_grid_offset=ccl_offset,
+                use_column_major_ccl=column_major,
+                dynamic_local_n=change.get("dynamic_local_n", False),
+                output_concat_heads=change.get("output_concat_heads", False),
+                v_heads_in_row=change.get("v_heads_in_row", False),
+            )
+
+
+def test_ring_joint_attention_sdpa_served_flux3_klein_config():
+    """The ring call FLUX 3 Klein serves: fp32 dest with streaming_fp32_dest, ccl_row_sdpa_start_x, V in row, the
+    concat-heads output, approximate exp, q 224 / k 512 with more Q chunks than cores, and logical_n as a device tensor
+    ending inside the last device's rows. Checked against an fp64 reference on sampled query rows."""
+    mesh_config = MESH_CONFIG
+    runtime = open_ring_joint_sdpa_runtime(mesh_config, fp32_dest_acc_en=True)
+    try:
+        mesh_device = runtime.mesh_device
+        nh, d, pad = 6 * mesh_config.tp_size, 128, 704
+        sq = 4480 * mesh_config.sp_size
+        logical_n = sq - pad
+        torch.manual_seed(1234)
+        Q, K, V = (torch.randn(BATCH_SIZE, nh, sq, d) for _ in range(3))
+        v_row = V.permute(0, 2, 1, 3).reshape(BATCH_SIZE, 1, sq, nh * d)
+
+        def mesh_dims(seq_dim, heads_dim):
+            dims = [None, None]
+            dims[runtime.sp_axis] = seq_dim
+            if mesh_config.tp_size > 1:
+                dims[runtime.tp_axis] = heads_dim
+            return dims
+
+        def to_device(t, seq_dim, heads_dim):
+            return ttnn.from_torch(
+                t,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                mesh_mapper=ttnn.ShardTensor2dMesh(
+                    mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mesh_dims(seq_dim, heads_dim)
+                ),
+            )
+
+        tt_q, tt_k = to_device(Q, 2, 1), to_device(K, 2, 1)
+        tt_v = to_device(v_row, 2, 3)
+        p_buf_k = to_device(torch.zeros_like(K), None, 1)
+        p_buf_v = to_device(torch.zeros_like(v_row), None, 3)
+        fence_persistent_buffers(mesh_device)
+        logical_n_tensor = ttnn.from_torch(
+            torch.tensor([logical_n], dtype=torch.int64).reshape(1, 1, 1, 1),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+        full = mesh_device.compute_with_storage_grid_size()
+        grid = (full.x, full.y - 1)
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=grid,
+            q_chunk_size=224,
+            k_chunk_size=512,
+            exp_approx_mode=True,
+            min_blocked_pack_tiles=2,
+            streaming_fp32_dest=True,
+            ccl_row_sdpa_start_x=2 * runtime.num_links,
+        )
+        tt_out = call_sdpa(
+            tt_q,
+            tt_k,
+            tt_v,
+            logical_n_tensor,
+            is_causal=False,
+            is_balanced=False,
+            p_buf_k=p_buf_k,
+            p_buf_v=p_buf_v,
+            program_config=program_config,
+            compute_kernel_config=runtime.compute_kernel_config,
+            ccl_semaphore_handles=runtime.ccl_semaphore_handles,
+            num_links=runtime.num_links,
+            sp_axis=runtime.sp_axis,
+            mesh_device=mesh_device,
+            topology=runtime.topology,
+            worker_sub_device_id=runtime.worker_sub_device_id,
+            ccl_column=None,
+            ccl_core_grid_offset=(0, grid[1]),
+            output_concat_heads=True,
+            v_heads_in_row=True,
+        )
+        composer = ttnn.create_mesh_composer(
+            mesh_device, ttnn.MeshComposerConfig(*[-1 if dim is None else dim for dim in mesh_dims(2, 3)])
+        )
+        out = ttnn.to_torch(tt_out, mesh_composer=composer)
+        rows = torch.linspace(0, logical_n - 1, 64).long()
+        got = out[0, 0, rows].reshape(len(rows), nh, d).permute(1, 0, 2).double()
+        scores = torch.einsum("hrd,hkd->hrk", Q[0][:, rows].double(), K[0][:, :logical_n].double()) / d**0.5
+        expected = torch.einsum("hrk,hkd->hrd", torch.softmax(scores, dim=-1), V[0][:, :logical_n].double())
+        assert_pcc_rmse(expected, got, DEFAULT_PCC_THRESHOLD_FP32, DEFAULT_RMSE_THRESHOLD, "served FLUX 3 Klein config")
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
 @pytest.mark.parametrize(
     "b,sq,nhq,nhk,d_q,d_k,d_v,q_chunk_size,k_chunk_size,is_balanced,q_dtype,kv_dtype",
     RING_MLA_TEST_CONFIGS,
@@ -9604,6 +10190,59 @@ def test_ring_joint_attention_dynamic_local_n_rehashes_on_width_change():
             _h3_dynamic_check(q, k, v, _h3_dynamic_to_torch(runtime, out), logical_n, checked_heads, f"{variant}")
 
         assert_program_cache_flat(mesh, run, [(74, 128), (148, 128), (74, 64)], miss_indices=(2,))
+    finally:
+        close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
+
+
+@pytest.mark.timeout(1800)
+def test_ring_joint_attention_dynamic_local_n_rehashes_on_output_concat_heads():
+    """The dynamic-length program hash keys output_concat_heads: the same inputs with the heads written side by side
+    build a new program (a reused one would write the default head layout), and their output is the default's heads
+    side by side."""
+    mesh_config = _h3_dynamic_mesh_config()
+    runtime = open_ring_joint_sdpa_runtime(mesh_config)
+    try:
+        mesh = runtime.mesh_device
+        heads = H3_DYNAMIC_CHAIN_HEADS_PER_CHIP * mesh_config.tp_size
+        rows = 16 * 32 * mesh_config.sp_size
+        torch.manual_seed(1234)
+        q, k, v = (torch.randn(1, heads, rows, H3_DYNAMIC_HEAD_DIM, dtype=torch.bfloat16) for _ in range(3))
+        tt_q, tt_k, tt_v, logical_n = _h3_dynamic_device_inputs(runtime, q, k, v, rows)
+        gather_k, gather_v = _h3_dynamic_gather_buffers(
+            runtime,
+            mesh_config,
+            H3_DYNAMIC_HEAD_DIM,
+            heads_per_chip=H3_DYNAMIC_CHAIN_HEADS_PER_CHIP,
+            capacity_tiles=H3_DYNAMIC_CHAIN_CAPACITY_TILES,
+        )
+        semaphores = _h3_dynamic_semaphores(runtime)
+
+        def run(**overrides):
+            return _h3_dynamic_op(
+                runtime,
+                tt_q,
+                tt_k,
+                tt_v,
+                logical_n,
+                gather_k,
+                gather_v,
+                semaphores,
+                qk_chunks=H3_DYNAMIC_QK_CHUNKS["long"],
+                **overrides,
+            )
+
+        mesh.disable_and_clear_program_cache()
+        mesh.enable_program_cache()
+        default = _h3_dynamic_to_torch(runtime, run())
+        entries = mesh.num_program_cache_entries()
+        out = run(output_concat_heads=True)
+        assert mesh.num_program_cache_entries() == entries + 1, "output_concat_heads reused the default program"
+        dims = [None, None]
+        dims[runtime.tp_axis] = 3
+        dims[runtime.sp_axis] = 2
+        composer = ttnn.create_mesh_composer(mesh, ttnn.MeshComposerConfig(dims[0], dims[1]))
+        side_by_side = default.permute(0, 2, 1, 3).reshape(1, 1, rows, heads * H3_DYNAMIC_HEAD_DIM)
+        assert torch.equal(ttnn.to_torch(out, mesh_composer=composer), side_by_side), "output_concat_heads layout"
     finally:
         close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
 

@@ -5,7 +5,9 @@
 #include <fmt/base.h>
 #include <cstddef>
 #include <cstdint>
+#include <set>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -18,6 +20,7 @@
 #include "ttnn/operations/ccl/common/types/ccl_types.hpp"
 #include "ttnn/operations/ccl/common/uops/ccl_command.hpp"
 #include "ttnn/operations/experimental/ccl/reduce_scatter_common/reduce_scatter_program_utils.hpp"
+#include "ttnn/operations/experimental/ccl/strided_reduce_scatter_async/device/strided_reduce_scatter_ring_program_factory.hpp"
 #include <tt-umd/types/xy_pair.hpp>
 
 using ttnn::ccl::generate_slice_sequence_on_dim;
@@ -238,4 +241,40 @@ TEST(AddSemaphoreDescriptor, ThrowsOnEmptyCoreRangeSet) {
     EXPECT_THROW(
         ttnn::experimental::ccl::add_semaphore_descriptor(desc, tt::tt_metal::CoreRangeSet()), std::runtime_error);
     EXPECT_TRUE(desc.semaphores.empty());
+}
+
+// A 2-device ring pair's muxes on a forwarding list with gaps: every link comes from the list, and the two directions
+// never share one.
+TEST(StridedReduceScatterRingPair, MuxLinksComeFromTheListAndNeverShare) {
+    const std::vector<uint32_t> pair_links = {0, 2, 3, 5};
+    for (uint32_t num_links : {1u, 2u}) {
+        std::set<uint32_t> forward;
+        std::set<uint32_t> backward;
+        for (uint32_t link = 0; link < num_links; ++link) {
+            forward.insert(ttnn::ring_pair_mux_link(pair_links, link, /*forward=*/true, num_links));
+            backward.insert(ttnn::ring_pair_mux_link(pair_links, link, /*forward=*/false, num_links));
+        }
+        EXPECT_EQ(forward.size(), num_links);
+        EXPECT_EQ(backward.size(), num_links);
+        for (const auto& links : {forward, backward}) {
+            for (uint32_t index : links) {
+                EXPECT_TRUE(std::set<uint32_t>(pair_links.begin(), pair_links.end()).contains(index)) << index;
+            }
+        }
+        for (uint32_t index : forward) {
+            EXPECT_FALSE(backward.contains(index)) << "num_links " << num_links << " shares link " << index;
+        }
+    }
+}
+
+TEST(StridedReduceScatterRingPair, RefusesMoreLinksThanThePairHas) {
+    const std::vector<uint32_t> pair_links = {0, 2, 3, 5};
+    try {
+        (void)ttnn::ring_pair_mux_link(pair_links, 0, /*forward=*/true, 3);
+        FAIL() << "num_links 3 on a 4-link pair was not refused";
+    } catch (const std::exception& e) {
+        EXPECT_NE(
+            std::string(e.what()).find("A 2-device ring pair runs each direction on its own links"), std::string::npos)
+            << e.what();
+    }
 }
