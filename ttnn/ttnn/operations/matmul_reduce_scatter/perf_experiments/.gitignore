@@ -1,0 +1,18 @@
+# Perf 1: raw logs / triage / profiler CSVs over 400 KB are kept out of git (pre-commit large-file limit)
+operand_mcast_noc/results/both1/focus/once/triage.txt
+operand_mcast_noc/results/k1/focus/once/run.log
+operand_mcast_noc/results/k1/focus/once/triage.txt
+operand_mcast_noc/results/k1/focus/once/triage_dev.txt
+operand_mcast_noc/results/w1/focus/once/run.log
+operand_mcast_noc/results/w1/focus/once/triage.txt
+overlap_first_send/results/ccl_cand_all.log
+overlap_first_send/results/prof_end_kb16_hold/.logs/profile_log_device.csv
+overlap_first_send/results/prof_end_kb16_hold/.logs/tracy_ops_times.csv
+overlap_first_send/results/prof_end_kb16_hold/.logs/tracy_profile_log_host.tracy
+overlap_first_send/results/prof_end_kb16_hold/reports/2026_12_10_07_08_57/profile_log_device.csv
+overlap_first_send/results/prof_end_kb16_hold/reports/2026_12_10_07_08_57/tracy_profile_log_host.tracy
+overlap_first_send/results/ring_mock.log
+overlap_first_send/results/zones_base.csv
+overlap_first_send/results/zones_end_kb16_hold.csv
+overlap_first_send/results/zones_hold.csv
+overlap_first_send/results/zones_kb16.csv
