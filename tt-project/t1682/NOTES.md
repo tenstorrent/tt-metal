@@ -142,3 +142,20 @@ ask Quad by note before calling it a fault.
 - Stage ok 22:45:45 EST. Job A-1 (device job 1 of 6) started 22:45:59 EST on yyz2-d30u08 with the fixed options
   (skip '', clips '', est '', clip need 0), 528 s to its deadline, host load 35.59 (1 min) at start.
 - Wake probe: `bash /home/smarton/fasth3/tt-metal/tt-project/t1682/probe1682.sh 0` (raise the number per reported case).
+
+## State 23:19 EST 12-09 (run 6493): case A reported, job 4 (B2) runs
+
+- Jobs used: 3 of 6 on case A (A-1 22:45-22:54, A2-2 22:54-23:04, A3-3 23:04-23:13 EST), all ended at their deadline (rc 7,
+  device closed by the fixture). Job 4 = B2-4 started 23:13:32 EST. Left after it: C (job 5), then C68 or B1 (job 6).
+- Case A rows (FSDP=1, served keys; MB = MiB a bank, 8 banks, 4074.4 a bank):
+  tables 18 of 18 bound: free 2688.8, largest free block 2600.1 (22.56 GB a device).
+  vae warm ok 39.6 s (job A-1): free 2685.6, largest 2597.2.
+  audio warm ok 132.6 s (job A3-3, load 9.09) and 302.3 s (job A2-2, load 47.49): free 2540.3, largest 2531.8 (21.31 GB).
+  prompt warm: cut at the deadline after 125.6 s (A2-2) and 294.7 s (A3-3); the log shows riscv-tt-elf-g++ compiles;
+  nothing raised. traces: not reached. Lowres default requests: none for ref2va.
+  FSDP leaf conversion in A-1: cache miss, load 266.3 s; later jobs read it in 7-8 s.
+- Reported: progress `FIRST:` 23:15 EST; note 723e9730455d9fd7 to sulphur (reply to 5a62a5ea3786809c).
+- Serving does not run the tree's warm-up (step 1), so the cut prompt warm is the tree's own stage, not serving's.
+- Decision for job 6 if C passes: B1 as planned (top rung on 18 tables + the 4 s clip); case A then ends at
+  "prompt warm cut, 295 s without an end; traces not run" with a follow-up. If C fails: C68.
+- Wake probe now: `bash tt-project/t1682/probe1682.sh 1` (1 case reported).
