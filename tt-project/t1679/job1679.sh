@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# job1679.sh run <tag> <budget 150..570> <old|new|timing> | stop <tag> | holders
-# FastH3 task 1679, box side (yyz2-d30u08): ONE arm of the same-noise pair in one preemptable job, from job1663.sh;
-# arm timing is the timing row instead: both rungs in that one job, 4 denoise steps each, nothing decoded.
-#   run      one pytest process, one clip of the arm (drive1679.py). Exits: 0 the arm is done, 7 stopped on time
+# job1679.sh run <tag> <budget 150..570> <walk|tables|up> | stop <tag> | holders
+# FastH3 task 1679, box side (yyz2-d30u08): ONE arm of the warm-up check in one preemptable job, from job1667.sh.
+# Arm walk: the tree's own bucketed warm-up, one row a rung. Arm tables: every rung's tables bound first (no forward),
+# then the tree's own walk with all of them resident.
+#   run      one pytest process, one warm-up of the arm (drive1679.py). Exits: 0 the arm is done, 7 stopped on time
 #            (send it again), 75 busy (nothing opened), 3 something is missing (nothing opened), 6 failed, 2 usage.
 #            76 Quad's tray-test soak had not handed the box over in 300 s of the hold (nothing opened).
 #   stop     SIGTERM to that job's body: it writes the stop file, the driver closes the device itself.
@@ -51,7 +52,7 @@ fi
 case $JOB in ''|*[!A-Za-z0-9_-]*) echo "job tag: letters, digits, _ and - only"; exit 2 ;; esac
 case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; exit 2 ;; esac
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; exit 2; }
-case $ARM in walk|tables) ;; *) echo "arm: walk or tables"; exit 2 ;; esac
+case $ARM in walk|tables|up) ;; *) echo "arm: walk, tables or up"; exit 2 ;; esac
 
 # an arm that is done ends here: nothing is locked, nothing is opened
 if [ -e $ROOT/$ARM/done ]; then

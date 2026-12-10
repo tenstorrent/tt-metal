@@ -231,11 +231,11 @@ if BUILD and not COLLECT:
 
 
 # --- task 1679: watch the warm-up, one row a rung
-ARMS = ("walk", "tables")
-FORCED = ("walk", "walk after tables")  # phases whose rows are whole forced generations
+ARMS = ("walk", "tables", "up")
+FORCED = ("walk", "walk after tables", "up after tables")  # phases whose rows are whole forced generations
 ST = {"dev": None, "rows": [], "ladder": None, "phase": None, "abort": False, "verdict": None, "walk_returned": False,
       "fitted": None, "after": {}, "cached": [], "t0": time.time(), "error": None, "tables_whole": False,
-      "warmup_complete": False, "orig": {}}  # fmt: skip
+      "warmup_complete": False, "orig": {}, "earlier": None}  # fmt: skip
 
 
 class _TablesBound(Exception):
@@ -265,6 +265,22 @@ def _mem(collect=False):
     return out
 
 
+def _earlier(arm, phase):
+    """rungs that a forced generation bound in an earlier job of `arm` (its rungs.jsonl on this box)"""
+    out = set()
+    try:
+        for line in (ROOT / arm / "rungs.jsonl").read_text().splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("phase") == phase and r.get("result") == "bound" and r.get("commit") == SHA[:12]:
+                out.add(int(r["rung"]))
+    except OSError:
+        pass
+    return out
+
+
 def _pick(rows, prefix):
     return sorted({r["rung"] for r in rows if str(r.get("result", "")).startswith(prefix)}, reverse=True)
 
@@ -279,7 +295,8 @@ def _verdict():
            "tables_bound": _pick(tables, "tables bound"), "tables_skipped": _pick(tables, "skipped"),
            "tables_whole": ST["tables_whole"], "first_error": ST["error"], "walk_returned": ST["walk_returned"],
            "fitted": ST["fitted"], "warmup_complete": ST["warmup_complete"], "after_walk": ST["after"],
-           "min_free_mb_a_bank": min(frees) if frees else None, "verdict": ST["verdict"], "rows": rows}  # fmt: skip
+           "min_free_mb_a_bank": min(frees) if frees else None, "verdict": ST["verdict"],
+           "measured_in_earlier_jobs": ST.get("earlier"), "rows": rows}  # fmt: skip
     rec["forced_bound_n"], rec["tables_bound_n"] = len(rec["forced_bound"]), len(rec["tables_bound"])
     _out().mkdir(parents=True, exist_ok=True)
     _write_json(_out() / "arm.json", rec)
@@ -377,9 +394,9 @@ def _install(cls):
         if any(c.get("cache") == "miss" for c in ST["cached"]):
             raise KeyboardInterrupt("T1679 a transformer leaf was converted and written in this job: no rung run, "
                                     "the next job loads it as a cache hit")  # fmt: skip
-        if ARM == "tables":
+        if ARM in ("tables", "up"):
             ST["phase"] = "tables"
-            shrunk = generation_kwargs
+            shrunk, req = generation_kwargs, {}
             for rung in sorted(self.bucket_ladder, reverse=True):
                 shrink = rung not in overrides
                 kwargs = dict(overrides.get(rung, shrunk))
@@ -417,12 +434,30 @@ def _install(cls):
                 _row({"rung": rung, "result": result, "s": round(time.time() - t1, 1), "tries": tries,
                       "frames": kwargs.get("num_frames"), "held": held, "buckets": len(self._buckets),
                       "mem": _mem(collect=True)})  # fmt: skip
-                if shrink and not result.startswith("skipped"):
-                    shrunk = kwargs
+                if not result.startswith("skipped"):
+                    req[rung] = (dict(kwargs), shrink)
+                    if shrink:
+                        shrunk = kwargs
             ST["tables_whole"] = True
             ST["after"]["tables phase"] = {"since_start_s": round(time.time() - ST["t0"], 1), "mem": _mem(collect=True)}
             _verdict()
             logger.info(f"T1679 tables phase whole: {json.dumps(ST['after']['tables phase'])}")
+        if ARM == "up":
+            # the rungs no earlier job bound by a forced generation, smallest first, every rung's tables resident
+            ST["phase"] = "up after tables"
+            top, mine = _earlier("tables", "walk after tables"), _earlier("up", "up after tables")
+            ST["earlier"] = {"arm tables, from the top": sorted(top, reverse=True), "arm up, from the bottom": sorted(mine)}
+            logger.info(f"T1679 up: bound in earlier jobs {json.dumps(ST['earlier'])}")
+            for rung in sorted(ladder):
+                if rung in top or rung in mine or rung not in req:
+                    continue
+                kwargs, shrink = req[rung]
+                fit(self, rung, prompt, kwargs, shrink=shrink)
+            here = _pick([r for r in ST["rows"] if r.get("phase") == "up after tables"], "bound")
+            left = [r for r in sorted(ladder, reverse=True) if r not in top and r not in mine and r not in here]
+            _done(f"with every rung's tables resident, forced generations bound {len(top)} rungs from the top (arm tables), "
+                  f"{len(mine)} in earlier up jobs and {len(here)} in this job, of {len(ladder)}; left without one: {left}")  # fmt: skip
+            raise KeyboardInterrupt("T1679 arm up is whole: its `done` is written, nothing else to run")
         ST["phase"] = "walk" if ARM == "walk" else "walk after tables"
         fitted = walk0(self, prompt, generation_kwargs, overrides)
         ST["walk_returned"], ST["fitted"] = True, {int(r): _brief(q) for r, q in fitted.items()}
@@ -540,7 +575,7 @@ def _stop_gate():
         yield
         return
     if ARM not in ARMS:
-        pytest.fail(f"T1679_ARM must be walk or tables, got {ARM!r}")
+        pytest.fail(f"T1679_ARM must be one of {ARMS}, got {ARM!r}")
     if (_out() / "done").exists():
         logger.info(f"T1679 done already: arm {ARM} has its `done`; the device is not opened")
         pytest.skip(f"arm {ARM} is done already")
