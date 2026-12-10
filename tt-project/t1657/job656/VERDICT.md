@@ -42,3 +42,11 @@ Added 22:05 EST 12-09 (after the serving project's reply 346751f4ab07d061, relay
   Asked which release it was: note 663fa6ae089fe1ce.
 - The serving project's fix is on its main as 54ee0b576 (12:56 EST 12-09), a rebased copy of ba4b77836; 4c5419558 and
   ba4b77836 are on its branch t10048-pre-rebase-482843f40 only.
+
+Added 22:12 EST 12-09 (after the serving project's note a61fc42974d19621, relayed by the coordinator at 22:07 EST):
+- Settled: f302's 12-07 jobs 4600 and 4605-4607 ran server release 4317988a (the ltx-server-releases/4317988a path in
+  f302's broker log 2026-12-07_192236_669.log, read by the serving project's task 10048). f24efa8d53ce is not the
+  release those jobs ran.
+- So S7 and T7 are "the feed of release f24efa8d53ce (19:09 EST 12-07, no band hold)", not "the 12-07 feed as served".
+  The feed of 4317988a was not timed. The rule's result does not change, for the reasons in the lines above, and the
+  serving project's log read of f302's 12-07 jobs shows the decode's wait (blend) at 0.02 s.
