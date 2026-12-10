@@ -216,9 +216,9 @@ class Qwen3(AbstractModuleBase):
         logits = self._snapshot(logits, "AFTER_LM_HEAD_FWD", "AFTER_LM_HEAD_BWD")
         return logits
 
-    def hf_layout(self):
+    def hf_layout(self, parameter_names=None):
         """Map each parameter of this Qwen3 to the HF tensors its rows hold."""
-        return hf_layout(self.config, self.parameters())
+        return hf_layout(self.config, self.parameters() if parameter_names is None else parameter_names)
 
 
 from .flops import calculate_flops_per_token

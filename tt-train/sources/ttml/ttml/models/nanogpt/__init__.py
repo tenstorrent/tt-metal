@@ -168,9 +168,9 @@ class NanoGPT(AbstractModuleBase):
         """
         load_gpt2_from_safetensors(self, safetensors_path, self.config)
 
-    def hf_layout(self):
+    def hf_layout(self, parameter_names=None):
         """Map each parameter of this NanoGPT to the HF tensors its rows hold."""
-        return hf_layout(self.config, self.parameters())
+        return hf_layout(self.config, self.parameters() if parameter_names is None else parameter_names)
 
 
 def create_nanogpt(config: NanoGPTConfig) -> NanoGPT:
