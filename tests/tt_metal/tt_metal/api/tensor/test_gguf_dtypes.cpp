@@ -86,7 +86,7 @@ TEST(GgufDtypesTest, PageIsWholeGgufRecords) {
         EXPECT_EQ(f.page_bytes() % 64, 0u);
         EXPECT_EQ(spec.compute_packed_buffer_size_bytes(), gguf_bytes(dtype, k, n));
         EXPECT_EQ(spec.physical_shape(), Shape2D(k, n));
-        EXPECT_EQ(datatype_to_dataformat_converter(dtype), tt::DataFormat::Invalid);
+        EXPECT_ANY_THROW(datatype_to_dataformat_converter(dtype));
     }
 }
 
@@ -131,6 +131,36 @@ TEST(GgufDtypesTest, WidthShardedDramPages) {
         BufferType::DRAM,
         ShardSpec(grid, {128, shard_n}, ShardOrientation::ROW_MAJOR));
     EXPECT_ANY_THROW(gguf_spec(dtype, k, n, bad_height));
+}
+
+// A Q4_0 / Q4_1 page holds gguf_records_per_page records, so a height shard has to hold whole pages of that height,
+// not just whole records.
+TEST(GgufDtypesTest, HeightShardsHoldWholeGroupedPages) {
+    const uint32_t n = 64;
+    const CoreRangeSet grid(CoreRange({0, 0}, {7, 0}));
+    const auto height_sharded = [&](uint32_t shard_height) {
+        return MemoryConfig(
+            TensorMemoryLayout::HEIGHT_SHARDED,
+            BufferType::L1,
+            ShardSpec(grid, {shard_height, n}, ShardOrientation::ROW_MAJOR));
+    };
+    const auto sharding_args = [&](DataType dtype, uint32_t k, uint32_t shard_height) {
+        return gguf_spec(dtype, k, n, height_sharded(shard_height)).compute_buffer_sharding_args();
+    };
+    for (const DataType dtype : {DataType::GGUF_Q4_0, DataType::GGUF_Q4_1}) {
+        SCOPED_TRACE(fmt::format("{}", dtype));
+        // K = 128: 4 records per page, 128-row pages.
+        EXPECT_ANY_THROW(sharding_args(dtype, 128, 32));
+        EXPECT_ANY_THROW(sharding_args(dtype, 128, 64));
+        const auto args = sharding_args(dtype, 128, 128);
+        ASSERT_TRUE(args.shard_spec().has_value());
+        EXPECT_EQ(args.shard_spec()->page_shape, (std::array<uint32_t, 2>{128, 32}));
+        // K = 192: 2 records per page, 64-row pages.
+        EXPECT_ANY_THROW(sharding_args(dtype, 192, 32));
+        EXPECT_EQ(sharding_args(dtype, 192, 64).shard_spec()->page_shape, (std::array<uint32_t, 2>{64, 32}));
+    }
+    // One record per page: any multiple of the record height.
+    EXPECT_EQ(sharding_args(DataType::GGUF_Q8_0, 128, 32).shard_spec()->page_shape, (std::array<uint32_t, 2>{32, 32}));
 }
 
 // TQ2_0 blocks hold codes 0, 1, 2 only (from_gguf refuses 3): each 2-bit code of the 64 code bytes taken mod 3.

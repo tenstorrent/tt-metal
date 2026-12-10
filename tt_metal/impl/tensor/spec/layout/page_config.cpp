@@ -141,11 +141,25 @@ Shape2D get_page_shape_tile(
     const TilePageConfig& config,
     const Shape2D& physical_size,
     DataType dtype,
-    const MemoryConfig&,
+    const MemoryConfig& memory_config,
     const std::optional<Shape2D>&) {
     if (is_gguf(dtype)) {
         const Shape2D record = gguf_page_shape(config, dtype);
-        return Shape2D(record.height() * gguf_records_per_page(dtype, physical_size.height()), record.width());
+        const Shape2D page(record.height() * gguf_records_per_page(dtype, physical_size.height()), record.width());
+        if (memory_config.is_sharded()) {
+            // The records per page follow from K alone, so a shard has to hold whole pages of that height.
+            const uint32_t shard_height = memory_config.shard_spec().has_value()
+                                              ? memory_config.shard_spec()->shape[0]
+                                              : memory_config.nd_shard_spec()->shard_shape[-2];
+            TT_FATAL(
+                shard_height % page.height() == 0,
+                "{} with {} rows: shard height {} must be a multiple of the page height {}",
+                dtype,
+                physical_size.height(),
+                shard_height,
+                page.height());
+        }
+        return page;
     }
     return Shape2D(config.tile.get_height(), config.tile.get_width());
 }

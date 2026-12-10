@@ -4,11 +4,8 @@
 #include <array>
 #include <cstdint>
 #include <string_view>
-#include <tt-metalium/experimental/gguf.hpp>
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt_stl/assert.hpp>
-
-#include "tt_metal/tt-llk/tt_llk_blackhole/common/inc/experimental/ckernel_gguf_page.h"
 
 namespace tt::tt_metal {
 
@@ -16,74 +13,45 @@ namespace {
 
 constexpr int kFirstGguf = static_cast<int>(DataType::GGUF_Q8_0);
 
-struct GgufFormat {
-    std::string_view name;
-    experimental::GgufTraits traits;
-};
-
-// A format: the decoder's format number, the GGUF block size and bytes (expanded layouts: page bytes per block_elems
-// rows of a column); the rest is the decoder's page_layout.
-constexpr GgufFormat make_format(std::string_view name, uint32_t id, uint32_t block_elems, uint32_t block_bytes) {
-    const ckernel::gguf::PageLayout l = ckernel::gguf::page_layout(static_cast<ckernel::gguf::Format>(id));
-    return {
-        name,
-        {id,
-         block_elems,
-         block_bytes,
-         l.group_tiles,
-         l.page_tiles,
-         l.code_bytes,
-         l.scale_rows,
-         l.fp16_rows,
-         l.code_offset}};
-}
-
 // In DataType order.
-// clang-format off
-constexpr std::array<GgufFormat, 33> kGgufFormats{{
-    make_format("DataType::GGUF_Q8_0", 1, 32, 34),
-    make_format("DataType::GGUF_Q4_0", 2, 32, 18),
-    make_format("DataType::GGUF_IQ4_NL", 3, 32, 18),
-    make_format("DataType::GGUF_MXFP4", 4, 32, 17),
-    make_format("DataType::GGUF_NVFP4", 5, 64, 36),
-    make_format("DataType::GGUF_Q6_K", 6, 256, 210),
-    make_format("DataType::GGUF_Q4_K", 7, 256, 144),
-    make_format("DataType::GGUF_Q5_K", 8, 256, 176),
-    make_format("DataType::GGUF_Q3_K", 9, 256, 110),
-    make_format("DataType::GGUF_Q2_K", 10, 256, 84),
-    make_format("DataType::GGUF_IQ4_XS", 11, 256, 136),
-    make_format("DataType::GGUF_TQ2_0", 12, 256, 66),
-    make_format("DataType::GGUF_Q2_0", 13, 64, 18),
-    make_format("DataType::GGUF_Q1_0", 14, 128, 18),
-    make_format("DataType::GGUF_IQ2_XXS", 15, 256, 66),
-    make_format("DataType::GGUF_IQ1_S", 16, 256, 50),
-    make_format("DataType::GGUF_IQ2_S", 17, 256, 82),
-    make_format("DataType::GGUF_IQ3_S", 18, 256, 110),
-    make_format("DataType::GGUF_IQ3_XXS", 19, 256, 98),
-    make_format("DataType::GGUF_IQ2_XS", 20, 256, 74),
-    make_format("DataType::GGUF_IQ1_M", 21, 256, 56),
-    make_format("DataType::GGUF_Q4_1", 22, 32, 20),
-    make_format("DataType::GGUF_Q5_0", 23, 32, 22),
-    make_format("DataType::GGUF_Q5_1", 24, 32, 24),
-    make_format("DataType::GGUF_TQ1_0", 25, 256, 54),
-    // Expanded layouts: the decoder's page of the source format, per K tile its level codes and the code bytes the
-    // decoder reads (gguf_host_packing.cpp); TQ1_0's is TQ2_0's.
-    make_format("DataType::GGUF_IQ2_XXS_EXPANDED", 15, 256, 98),
-    make_format("DataType::GGUF_IQ1_S_EXPANDED", 16, 256, 82),
-    make_format("DataType::GGUF_IQ2_S_EXPANDED", 17, 256, 114),
-    make_format("DataType::GGUF_IQ3_S_EXPANDED", 18, 256, 162),
-    make_format("DataType::GGUF_IQ3_XXS_EXPANDED", 19, 256, 162),
-    make_format("DataType::GGUF_IQ2_XS_EXPANDED", 20, 256, 106),
-    make_format("DataType::GGUF_IQ1_M_EXPANDED", 21, 256, 88),
-    make_format("DataType::GGUF_TQ1_0_EXPANDED", 12, 256, 66),
+constexpr std::array<std::string_view, 33> kGgufNames{{
+    "DataType::GGUF_Q8_0",
+    "DataType::GGUF_Q4_0",
+    "DataType::GGUF_IQ4_NL",
+    "DataType::GGUF_MXFP4",
+    "DataType::GGUF_NVFP4",
+    "DataType::GGUF_Q6_K",
+    "DataType::GGUF_Q4_K",
+    "DataType::GGUF_Q5_K",
+    "DataType::GGUF_Q3_K",
+    "DataType::GGUF_Q2_K",
+    "DataType::GGUF_IQ4_XS",
+    "DataType::GGUF_TQ2_0",
+    "DataType::GGUF_Q2_0",
+    "DataType::GGUF_Q1_0",
+    "DataType::GGUF_IQ2_XXS",
+    "DataType::GGUF_IQ1_S",
+    "DataType::GGUF_IQ2_S",
+    "DataType::GGUF_IQ3_S",
+    "DataType::GGUF_IQ3_XXS",
+    "DataType::GGUF_IQ2_XS",
+    "DataType::GGUF_IQ1_M",
+    "DataType::GGUF_Q4_1",
+    "DataType::GGUF_Q5_0",
+    "DataType::GGUF_Q5_1",
+    "DataType::GGUF_TQ1_0",
+    "DataType::GGUF_IQ2_XXS_EXPANDED",
+    "DataType::GGUF_IQ1_S_EXPANDED",
+    "DataType::GGUF_IQ2_S_EXPANDED",
+    "DataType::GGUF_IQ3_S_EXPANDED",
+    "DataType::GGUF_IQ3_XXS_EXPANDED",
+    "DataType::GGUF_IQ2_XS_EXPANDED",
+    "DataType::GGUF_IQ1_M_EXPANDED",
+    "DataType::GGUF_TQ1_0_EXPANDED",
 }};
-// clang-format on
-static_assert(kFirstGguf + static_cast<int>(kGgufFormats.size()) == static_cast<int>(DataType::INVALID));
+static_assert(kFirstGguf + static_cast<int>(kGgufNames.size()) == static_cast<int>(DataType::INVALID));
 
-const GgufFormat& gguf_format(DataType dtype) {
-    TT_FATAL(is_gguf(dtype), "{} is not a GGUF dtype", dtype);
-    return kGgufFormats[static_cast<int>(dtype) - kFirstGguf];
-}
+std::string_view gguf_name(DataType dtype) { return kGgufNames[static_cast<int>(dtype) - kFirstGguf]; }
 
 }  // namespace
 
@@ -108,7 +76,7 @@ std::ostream& operator<<(std::ostream& os, const tt::tt_metal::DataType& data_ty
         case DataType::MXINT4: return os << "DataType::MXINT4";
         case DataType::MXINT2: return os << "DataType::MXINT2";
         case DataType::INVALID: return os << "Invalid";
-        default: return os << (is_gguf(data_type) ? gguf_format(data_type).name : "Invalid");
+        default: return os << (is_gguf(data_type) ? gguf_name(data_type) : "Invalid");
     }
 }
 
@@ -189,44 +157,6 @@ bool is_block_float(DataType dtype) {
 
 bool is_gguf(DataType dtype) { return static_cast<int>(dtype) >= kFirstGguf && dtype < DataType::INVALID; }
 
-namespace experimental {
-
-const GgufTraits& gguf_traits(DataType dtype) { return gguf_format(dtype).traits; }
-
-uint32_t gguf_records_per_page(DataType dtype, uint64_t k) {
-    if (dtype != DataType::GGUF_Q4_0 && dtype != DataType::GGUF_Q4_1) {
-        return 1;
-    }
-    const uint64_t groups = k / gguf_traits(dtype).page_height();
-    if (groups % 4 == 0) {
-        return 4;
-    }
-    return groups % 2 == 0 ? 2 : 1;
-}
-
-uint32_t GgufTraits::l1_page_bytes() const {
-    return ckernel::gguf::page_layout(static_cast<ckernel::gguf::Format>(format_id)).rows * 64;
-}
-
-bool is_gguf_expanded(DataType dtype) { return dtype > DataType::GGUF_TQ1_0 && dtype < DataType::INVALID; }
-
-DataType gguf_source_dtype(DataType dtype) {
-    TT_FATAL(is_gguf(dtype), "{} is not a GGUF dtype", dtype);
-    switch (dtype) {
-        case DataType::GGUF_IQ2_XXS_EXPANDED: return DataType::GGUF_IQ2_XXS;
-        case DataType::GGUF_IQ1_S_EXPANDED: return DataType::GGUF_IQ1_S;
-        case DataType::GGUF_IQ2_S_EXPANDED: return DataType::GGUF_IQ2_S;
-        case DataType::GGUF_IQ3_S_EXPANDED: return DataType::GGUF_IQ3_S;
-        case DataType::GGUF_IQ3_XXS_EXPANDED: return DataType::GGUF_IQ3_XXS;
-        case DataType::GGUF_IQ2_XS_EXPANDED: return DataType::GGUF_IQ2_XS;
-        case DataType::GGUF_IQ1_M_EXPANDED: return DataType::GGUF_IQ1_M;
-        case DataType::GGUF_TQ1_0_EXPANDED: return DataType::GGUF_TQ1_0;
-        default: return dtype;
-    }
-}
-
-}  // namespace experimental
-
 tt::DataFormat datatype_to_dataformat_converter(tt::tt_metal::DataType datatype) {
     switch (datatype) {
         case tt::tt_metal::DataType::BFLOAT16: return tt::DataFormat::Float16_b;
@@ -250,9 +180,7 @@ tt::DataFormat datatype_to_dataformat_converter(tt::tt_metal::DataType datatype)
         case tt::tt_metal::DataType::MXINT2: return tt::DataFormat::MxInt2;
         default:
             // GGUF pages are records, not values that any unpacker can read.
-            if (is_gguf(datatype)) {
-                return tt::DataFormat::Invalid;
-            }
+            TT_FATAL(!is_gguf(datatype), "{} has no DataFormat: its pages are GGUF records", datatype);
             TT_THROW("Unsupported DataType");
             return tt::DataFormat::Float16_b;  // for clang-tidy
     }
@@ -317,7 +245,7 @@ auto fmt::formatter<tt::tt_metal::DataType>::format(tt::tt_metal::DataType dt, f
         case tt::tt_metal::DataType::MXINT4: name = "DataType::MXINT4"; break;
         case tt::tt_metal::DataType::MXINT2: name = "DataType::MXINT2"; break;
         case tt::tt_metal::DataType::INVALID: name = "Invalid"; break;
-        default: name = tt::tt_metal::is_gguf(dt) ? tt::tt_metal::gguf_format(dt).name : "Invalid"; break;
+        default: name = tt::tt_metal::is_gguf(dt) ? tt::tt_metal::gguf_name(dt) : "Invalid"; break;
     }
     return formatter<string_view>::format(name, ctx);
 }
