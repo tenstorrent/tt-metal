@@ -36,7 +36,7 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
     // port). Its binding names (dfb::src / dfb::out) and named args (per_core_block_cnt,
     // per_core_block_tile_cnt) are the shared interface this factory must match; reused as-is.
     constexpr const char* UNTILIZE_METAL2_KERNEL =
-        "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_metal2.cpp";
+        "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_variable_num_blocks_metal2.cpp";
 
     const auto& input = input_tensor;
     auto& output = output_tensor;
