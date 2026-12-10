@@ -271,9 +271,9 @@ vocabulary with FP32 Gumbel noise `G`: an exact draw from `softmax(logits / T)`.
   fewer rows are rejected. A token tensor passed in must be an interleaved `[1, 1, 1, 32]` uint32 / int32 row.
   Callers that bypass `SamplingGenerator` must pass `request_seeded=True` to `reset_params` for batches with
   request seeds, or those batches take the noise path and ignore the seeds.
-- Scores are compared in FP32: the draw is within about `ulp(|logit|) / T` of the exact distribution in total
-  variation (below 1e-5 / T for |logits| under 64 at T <= 2), but a large common offset in the logits (2^24 and
-  above) removes the noise resolution and the lowest id wins. See the precision note in `tt_gumbel.py`.
+- Each row's maximum logit (over the whole vocabulary, every shard) is subtracted before the noise is added, so a
+  common offset in the logits does not change the draw; scores are compared in FP32 and the draw is within 4e-6 of
+  the exact distribution in total variation. See the precision note in `tt_gumbel.py`.
 
 ## Pitfalls
 

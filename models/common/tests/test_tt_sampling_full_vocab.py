@@ -10,7 +10,8 @@ top-p filter (OpenAI defaults). It must:
 * draw from softmax(logits / T) over the WHOLE vocabulary: per-row chi-square, the mass outside the top-32
   candidates the top-k path keeps, total variation against torch.multinomial with the same number of draws;
 * draw independently for identical rows, and fresh noise on every trace replay without host writes;
-* not depend on a common offset added to a row's logits (FP32 scores, see the precision note in tt_gumbel.py);
+* not depend on a common offset added to a row's logits, up to +-2^30 (the row maximum is subtracted before the
+  noise, see the precision note in tt_gumbel.py);
 * give the same tokens on every device;
 * route mixed / seeded / log-prob batches back to the top-k path.
 * select the path for the constructor's parameters too, and reject tensors the kernels cannot read or write.
@@ -312,6 +313,10 @@ def test_full_vocab_ids_padding_and_device_agreement(mesh_device, vocab_size, pa
         views = all_device_tokens(tt_tokens)
         for d, view in enumerate(views):
             assert view == chunk, f"device {d}: {view} != {chunk}"
+        # the reference subtracted before the noise: every row's maximum over the real ids (40), not PAD_VALUE
+        for d, ref in enumerate(ttnn.get_device_tensors(sampler.ref_tile)):
+            ref = ttnn.to_torch(ref).reshape(BATCH_SIZE, 32)
+            assert torch.equal(ref, torch.full_like(ref, 40.0)), f"device {d}: row maxima {ref[:, 0].tolist()}"
         ttnn.deallocate(tt_logits)
 
 
@@ -571,20 +576,34 @@ def test_full_vocab_constructor_params_and_tensor_checks(mesh_device, expect_err
     half_tiles = to_device_logits(logits.to(torch.bfloat16), mesh_device, args, tile=ttnn.Tile([16, 32]))
     with expect_error(ValueError, "32 x 32"):
         sampler(half_tiles)
+    # and at the address of the logits the bound program reads (the allocator reuses the freed buffer)
+    bound_addr = tt_logits.buffer_address()
+    ttnn.deallocate(half_tiles)
+    ttnn.deallocate(tt_logits)
+    reused = to_device_logits(logits.to(torch.bfloat16), mesh_device, args, tile=ttnn.Tile([16, 32]))
+    logger.info(
+        f"16 x 32 logits at {reused.buffer_address():#x}, bound program at {bound_addr:#x}: "
+        f"same address {reused.buffer_address() == bound_addr}"
+    )
+    with expect_error(ValueError, "32 x 32"):
+        sampler(reused)
 
 
-# Common logit offsets, exact in FP32 (the precision note in tt_gumbel.py: at 2^14 the FP32 step is 2^-9, the draw
-# within 2^-9 / T of exact)
-OFFSETS = [0.0, 64.0, -64.0, 1000.0, -1000.0, 4096.0, -4096.0, 16384.0]
+# Common logit offsets. Without the row maximum subtracted, FP32 scores at 2^24 are on a grid of 2 and at 2^30 on a
+# grid of 128, which rounds the whole noise range (-2.8 to 22.2) away: a flat row always drew its lowest id.
+FLAT_OFFSETS = [0.0, 1000.0, -4096.0, 2.0**14, 2.0**24, -(2.0**24), 2.0**30, -(2.0**30)]
+# head + tail rows keep their shape on the FP32 grid up to 2^24 (at 2^30 they become flat rows)
+HEAD_TAIL_OFFSETS = [0.0, 64.0, -1000.0, 4096.0, 2.0**14, -(2.0**20), 2.0**24, -(2.0**24)]
 
 
 @BLACKHOLE_ONLY
 @pytest.mark.parametrize("mesh_device", [_mesh(1), _mesh((1, 4))], indirect=True)
 @pytest.mark.parametrize("device_params", TRACE_DEVICE_PARAMS, indirect=True)
-def test_full_vocab_common_offset(mesh_device):
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16], ids=["fp32", "bf16"])
+def test_full_vocab_common_offset(mesh_device, dtype):
     """The same constant added to a row's logits leaves softmax unchanged, and must leave the draw unchanged too.
-    FP32 logits with offsets up to 2^14: flat rows (a bias to low ids, one shard or one core shows in the occupancy)
-    and head + tail rows at T 1 and 0.5 (chi-square against the exact distribution of the offset row)."""
+    Offsets up to +-2^30: flat rows (a bias to low ids, one shard or one core shows in the occupancy) and head + tail
+    rows at T 1 and 0.5 (chi-square against the exact distribution of the offset row, after rounding to dtype)."""
     draws = 2000
     vocab_size = 32000
     args = make_args(mesh_device, vocab_size)
@@ -594,17 +613,21 @@ def test_full_vocab_common_offset(mesh_device):
         "head_tail": head_tail_row(gen, vocab_size, 24, -1.0, offset=5),
         "head_tail_cold": head_tail_row(gen, vocab_size, 24, -0.5, offset=7),
     }
+    groups = (("flat", 1.0), ("head_tail", 1.0), ("head_tail_cold", 0.5), ("flat", 0.5))
     logits = torch.full((BATCH_SIZE, args.padded_vocab_size), PAD_VALUE)
-    kinds, temps = [], []
+    kinds, temps, offsets = [], [], []
     for r in range(BATCH_SIZE):
-        kind, temp = (("flat", 1.0), ("head_tail", 1.0), ("head_tail_cold", 0.5), ("flat", 0.5))[r // len(OFFSETS)]
-        logits[r, :vocab_size] = bases[kind] + OFFSETS[r % len(OFFSETS)]
+        kind, temp = groups[r // len(FLAT_OFFSETS)]
+        offset = (FLAT_OFFSETS if kind == "flat" else HEAD_TAIL_OFFSETS)[r % len(FLAT_OFFSETS)]
+        logits[r, :vocab_size] = bases[kind] + offset
         kinds.append(kind)
         temps.append(temp)
+        offsets.append(offset)
+    logits = logits.to(torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32).float()  # what the device holds
     sg = new_generator(mesh_device, args)
     reset(sg, openai_params(BATCH_SIZE, temperature=temps))
     assert sg.tt_sampling.full_vocab_sampling
-    tt_logits = to_device_logits(logits, mesh_device, args, dtype=ttnn.float32)
+    tt_logits = to_device_logits(logits, mesh_device, args, dtype=dtype)
     tokens = torch.tensor(draw(sg, tt_logits, draws, check_devices_every=97))  # [draws, 32]
     sg.reset_trace()
 
@@ -618,11 +641,9 @@ def test_full_vocab_common_offset(mesh_device):
         else:
             p = ref_probs(logits[r], vocab_size, temps[r])
             z, dof = chi2_z(torch.bincount(row, minlength=vocab_size), p, draws)
-        logger.info(
-            f"row {r} {kinds[r]} T={temps[r]} offset {OFFSETS[r % len(OFFSETS)]:+g}: chi2 z={z:+.2f} (dof {dof})"
-        )
+        logger.info(f"row {r} {kinds[r]} T={temps[r]} offset {offsets[r]:+g}: chi2 z={z:+.2f} (dof {dof})")
         if abs(z) > Z_FAIL:
-            failures.append((r, kinds[r], OFFSETS[r % len(OFFSETS)], z))
+            failures.append((r, kinds[r], offsets[r], z))
     assert not failures, f"statistical failures: {failures}"
 
 
