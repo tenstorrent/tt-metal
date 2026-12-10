@@ -94,7 +94,7 @@ def test_reference_limits_match_reference_and_are_enforced(expect_error):
     assert rp.MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE == reference_packing.MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE == 2048
 
     image = rp.MiniMaxH3Reference(image=_image(256, 256))
-    video = rp.MiniMaxH3Reference(video=_video(256, 256, 10), fps=24.0)
+    video = rp.MiniMaxH3Reference(video=_video(256, 256, 48), fps=24.0)
     audio = rp.MiniMaxH3Reference(audio=_waveform(DURATION))
 
     assert R.check_references([image, video, audio]) == ["image", "video", "audio"]
@@ -143,7 +143,7 @@ def test_prepare_references_matches_reference(name):
 def test_prepare_references_uses_each_references_own_resolution():
     references = [
         rp.MiniMaxH3Reference(image=_image(1024, 1024)),
-        rp.MiniMaxH3Reference(video=_video(1920, 1080, 30), fps=24.0),
+        rp.MiniMaxH3Reference(video=_video(1920, 1080, 48), fps=24.0),
     ]
     prepared, _ = R.prepare_references(references, TARGET_FRAMES, AUDIO_RATE, reference_resize_mode="diffusers")
 
@@ -183,17 +183,17 @@ def test_num_frames_may_be_derived_from_a_single_audio_bearing_reference():
 
 def test_num_frames_is_ambiguous_with_two_soundtracks(expect_error):
     references = [
-        rp.MiniMaxH3Reference(video=_video(768, 768, 24), fps=24.0, audio=_waveform(6.0)),
+        rp.MiniMaxH3Reference(video=_video(768, 768, 48), fps=24.0, audio=_waveform(6.0)),
         rp.MiniMaxH3Reference(audio=_waveform(7.0)),
     ]
     with expect_error(ValueError, "exactly one of them carries audio"):
         R.prepare_references(references, None, AUDIO_RATE)
 
 
-@pytest.mark.parametrize("seconds", [3.0, 16.0])
-def test_a_derived_duration_outside_the_models_range_is_rejected(seconds, expect_error):
+@pytest.mark.parametrize(("seconds", "match"), [(3.0, "seconds"), (16.0, "each clip must be 2 to 15 s")])
+def test_a_derived_duration_outside_the_models_range_is_rejected(seconds, match, expect_error):
     references = [rp.MiniMaxH3Reference(image=_image(512, 512)), rp.MiniMaxH3Reference(audio=_waveform(seconds))]
-    with expect_error(ValueError, "seconds"):
+    with expect_error(ValueError, match):
         R.prepare_references(references, None, AUDIO_RATE, target_height=TARGET_HEIGHT, target_width=TARGET_WIDTH)
 
 
@@ -694,7 +694,7 @@ def _reference_case(case: str):
     if case == "image":
         specs = [dict(image=_real_frame())]
     elif case == "video":
-        specs = [dict(video=frames[:VIDEO_FRAMES], fps=fps)]
+        specs = [dict(video=frames, fps=fps)]
     elif case == "audio":
         specs = [dict(image=_real_frame()), dict(audio=waveform, sample_rate=sample_rate)]
     else:

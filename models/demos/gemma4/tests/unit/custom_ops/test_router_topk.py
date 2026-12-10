@@ -99,13 +99,19 @@ def test_router_topk_vs_shipped_path(mesh_device, device_params):
     assert (w - ref).abs().max() <= 2e-2
 
 
-@pytest.mark.parametrize("B", [32, 8, 1], ids=["b32", "b8", "b1"])
+@pytest.mark.parametrize(
+    "B, ties", [(32, False), (8, False), (1, False), (32, True)], ids=["b32", "b8", "b1", "b32ties"]
+)
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=True)
-def test_router_topk_packed_matches_golden(mesh_device, device_params, B):
+def test_router_topk_packed_matches_golden(mesh_device, device_params, B, ties):
     """PACKED mode (the decode MoE kernel rows): [1, 1, 32, 2k] bf16 ROW_MAJOR = weights | global ids per user row,
-    rows >= B weight 0 and ids 0..k-1; selection equal to the golden up to exact bf16 ties; cache hit bitwise."""
+    rows >= B weight 0 and ids 0..k-1; selection equal to the golden up to exact bf16 ties; cache hit bitwise.
+    ``ties``: logits of four values, ties inside the top k and at the k-th place on every row: the ids in order are
+    the stable descending sort (a tie goes to the lower expert index)."""
     E, k = 128, 8
     logits, pes = _inputs(B, E, seed=100 + B)
+    if ties:
+        logits = torch.randint(1, 5, (1, 1, B, E), generator=torch.Generator().manual_seed(7)).to(torch.bfloat16)
     ref = RouterTopk.golden_packed(logits, pes, k)
     t_logits = ttnn.from_torch(logits, device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
     t_pes = ttnn.from_torch(
@@ -134,6 +140,12 @@ def test_router_topk_packed_matches_golden(mesh_device, device_params, B):
     assert torch.equal(ids[B:], ids_ref[B:]) and torch.equal(w[B:], w_ref[B:]), "padding rows: weight 0, ids 0..k-1"
     same = ids == ids_ref
     assert (w[same] - w_ref[same]).abs().max() <= 1e-2 * w_ref.abs().max() + 1e-3
+    if ties:
+        order = torch.sort(lg[:B], dim=-1, descending=True, stable=True).indices[:, :k]
+        assert torch.equal(ids[:B], order), "the ids in order: descending logit, a tie to the lower expert index"
+        p = torch.softmax(lg[:B], dim=-1).gather(-1, order)
+        w_order = p / p.sum(dim=-1, keepdim=True) * pes.float()[order]
+        assert (w[:B] - w_order).abs().max() <= 1e-2 * w_order.abs().max() + 1e-3
     for _ in range(2):
         t2 = ttnn.from_torch(logits, device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
         assert torch.equal(ttnn.to_torch(RouterTopk.op_packed(t2, t_pes, t_base, k)).float(), o)
