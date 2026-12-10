@@ -129,3 +129,56 @@ Exact next step (wake run, new run dir):
    ranked, the largest safe one, the gap to 8.0 s from 14.122 s, what is not known, sources, model card.
 5. result.json: message (answer first), cells groups-ours, groups-author, cuts3, author-diff, ONE follow-up
    'Proposal: ...', no_push; `ttp obligation receipt o569`; tp-commit; ledger 8786 stays until the files are read.
+
+## Results (run 6454, written 2026-12-09 about 20:20 EST) — three jobs done, no device job left
+
+Jobs: all rc 0, 19:15-19:41 EST, yyz2-d30u08. 1-minute load at arm start -> end: j1 p 7.68 -> 10.25;
+j3 o 4.20 -> 6.19 (quiet); j3 p 6.09 -> 8.12 (quiet at start); j3 d 7.79 -> 15.17 (loaded in the clips,
+13.0-16.1); j2 q 3.77 -> 5.00 (quiet).
+Split: `fasth3-cpu python -I tt-project/t1675/split1675.py <prof.json> <ops.csv> --out <prefix>`; outputs in
+/home/smarton/fasth3/data/t1675/split/{ours-warm,ours-cold,his}.txt. The script's regex puts his block
+modulation ops (about 17.0 ms) in "in and out": re-mapped by hand to scale/shift/gate below.
+
+ms a forward, mean chip, forwards 5 and 6 | ours j3 warm | ours j1 | his j2
+attention op        | 1399.4 (68.0 %) | 1378.2 | 1385.9 (68.5 %)
+ff1                 |  202.5 (9.8 %)  |  201.6 |  207.1
+to_qkv              |  150.0 (7.3 %)  |  149.0 |  123.0
+to_out              |  107.2 (5.2 %)  |  106.5 |  109.3
+ff2                 |   92.8 (4.5 %)  |   92.3 |   93.7
+norms               |   48.3          |   48.2 |   49.5
+scale/shift/gate    |   17.0          |   17.0 |   17.0 (re-mapped)
+heads split/join    |   16.1          |   16.1 |   16.1
+in and out          |   18.0 (epilogue all-gathers 10.6) | 15.0 (7.6) | 15.3 (6.6)
+sum of op groups    | 2051.2          | 2023.9 | 2016.8
+device gaps         |    4.9          |    5.0 |    4.3
+host outside        |    1.5          |    1.6 |    2.5
+profiled wall       | 2057.6          | 2030.4 | 2023.7
+Unprofiled, ours (j3 arm o, 15 steady forwards of 3 clips): 2043.5 ms (s42 2048, s43 2058, s44 2024; first
+forward 2113). Profiler overhead: +14.2 ms (0.7 %) same job. His unprofiled: 2041.5 (task 1672, another job),
+so his overhead reads -17.8 ms (different jobs). The same code's attention op moved 21 ms between j1 and j3.
+
+Author-diff: only to_qkv differs in both of our runs: his 26-27 ms a forward faster (his pin is not
+transposed; same blocking (4,6,16) and fp32 accumulation). His ff1 4.6-5.5 slower, to_out 2.1-2.8 slower,
+norms 1.2, ff2 0.9-1.4, host 1.0 slower. Net without attention about -16 ms = his quiet lead 16.6 ms (1672).
+
+Arm d (ours, MINIMAX_H3_DYNAMIC_LENGTH=1 = the author's path and all three of his pins) against arm o, 3 timed
+clips each: steady forward 2036.3 vs 2043.5 ms (-7); audio decode 0.429 vs 0.057 s; text encode 0.177 vs
+0.201; clip 14.372 vs 14.059 s (+0.313 s slower; loaded). Reconcile arm o: denoise 12.346 + text 0.201 +
+audio 0.057 + decode 1.390 = 13.994; residue 0.065 s (gaps between stages).
+
+Follow-up 17939's candidates: (a) his pins: only to_qkv pays, 26-27 ms a forward = 0.16 s a clip (estimate,
+profiles of two trees in different jobs); all three together -7 ms measured (arm d, loaded). Not checked that
+the output is identical. (b) eager dynamic length: +0.31 s a clip, a loss. (c) AdaLN row gather + selector
+upload: at most about 0.01-0.04 s a clip (host outside 1.5 ms + non-gather part of in/out).
+In/out group whole: 15-18 ms a forward = at most 0.09-0.11 s a clip (records said 0.1-0.3 s).
+
+Open cuts by the rule (4 forwards and Sol sparse are closed by missed rules unless the user accepts them):
+1. low-res first forward 1.18 s measured (1631/1640/1651; head dip 2.4-3.4 grey; waits on the user, 17474)
+2. route D at most 0.82 s (estimate, bound from 1643's 137.3 ms; exact by construction; task 1673 owns it)
+3. Sol-H3-VAE decode 0.7-0.9 s (estimate; waits on the user)
+Largest safe: route D (task 1673). Next safe-by-design one with no owner: his to_qkv pin, 0.16 s estimate.
+Gap: 14.122 - (1.18 + 0.82 + 0.7..0.9) = 11.2-11.4 s, 3.2-3.4 s short of 8.0 s.
+Follow-up 17940 (repetition 5 of task 1672's table) was not run.
+
+Exact next step: `ttp note "FIRST: ..."`; fasth3-reconcile bucket rows; write
+/home/smarton/fasth3/private/flash-cuts/FORWARD-GROUPS-1675.txt; obligation receipt o569; result.json.

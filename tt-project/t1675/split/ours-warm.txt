@@ -1,0 +1,140 @@
+Unprofiled forward, from the timed clips' result jsons:
+  ss1675o3-ex4s-n243-f6-t-s42: rung 73728, forwards 2.. 2045.0 2049.0 2054.0 2050.0 2043.0 ms, first forward (from the section's start) 2106.0 ms, host load 6.5, first clip of its kind in the process: False, job t1675-j3
+  ss1675o3-ex4s-n243-f6-t-s43: rung 73728, forwards 2.. 2062.0 2062.0 2060.0 2054.0 2052.0 ms, first forward (from the section's start) 2123.0 ms, host load 6.4, first clip of its kind in the process: False, job t1675-j3
+  ss1675o3-ex4s-n243-f6-t-s44: rung 73728, forwards 2.. 2024.0 2022.0 2026.0 2023.0 2026.0 ms, first forward (from the section's start) 2109.0 ms, host load 7.0, first clip of its kind in the process: False, job t1675-j3
+  unprofiled forward: 2043.5 ms = mean of 15 forwards of 3 clips (forwards 2..: 2043.5 ms, min 2022.0, max 2062.0; first forwards: 2112.7 ms, not in the mean)
+csv rows 419003, devices 32, op ids 19139, id range 1..20945, executions 0..0; hook records 26620, op id at dump 20946
+DenoiseStep marks: op ids [15321, 16446, 17571, 18696, 19821, 20946]; ids a forward 1125
+module path and op of each id from forward 6; same name at the same offset in the other forwards: {1: 1122, 2: 1125, 3: 1125, 4: 1125, 5: 1125}
+shift 0 (csv id = hook id + 0): 1400.4 ms under the 47 attention ops of forward 6
+shift 1 (csv id = hook id + 1): 7.9 ms under the 47 attention ops of forward 6
+Forwards (ms; device times are means over the 32 devices):
+  fwd   rows  (id,dev)     cores  op time  span  slowest span  busy   gap  overlap   wall  wall-span  used
+    1  26308    26308    423903   1813.8  2041.4    2043.2  1813.8 227.6     0.0       -        -   no
+    2  27066    27066    907403   1905.3  2054.2    2056.5  1905.3 148.9     0.0  2054.5      0.3   no
+    3  32018    32018   1675859   2041.9  2054.4    2054.5  2041.9  12.5     0.0  2055.8      1.4   no
+    4  35996    35996   3230348   2051.8  2056.7    2056.8  2051.8   5.0     0.0  2058.2      1.5   no
+    5  36000    36000   3251072   2050.3  2055.3    2055.4  2050.3   5.0     0.0  2056.7      1.4   yes
+    6  36000    36000   3251072   2052.1  2057.1    2057.2  2052.1   4.9     0.0  2058.6      1.5   yes
+used forwards [5, 6]; ids of a forward with no device row: 0, on fewer than 32 devices: 0
+
+top 24 (module path, op) by ms a forward [programs, ms mean chip, ms slowest chip, ms a program, cores a chip]:
+    47   1399.4   1455.3   29.77   114  model/block/attn:MiniMaxH3Attention | ring_joint_scaled_dot_product_attention
+    47    202.5    211.9    4.31   112  model/block/ColParallelLinear | all_gather_minimal_matmul_async
+    47    150.0    163.1    3.19   112  model/block/attn:MiniMaxH3Attention/to_qkv:ColParallelLinear | all_gather_minimal_matmul_async
+    47    107.2    182.7    2.28   112  model/block/attn:MiniMaxH3Attention/to_out:ColParallelLinear | all_gather_minimal_matmul_async
+    47     92.8     99.7    1.97   120  model/block | minimal_matmul_strided_reduce_scatter_async
+   282     15.9     17.0    0.06   103  model/block | matmul
+    47     13.2     16.3    0.28    66  model/block/norm2:DistributedRMSNorm | dit_fused_distributed_rmsnorm
+    47     12.9     13.8    0.28    66  model/block/norm1:DistributedRMSNorm | dit_fused_distributed_rmsnorm
+    47     11.0     12.1    0.23   120  model/block/attn:MiniMaxH3Attention/norm_k:DistributedRMSNorm | dit_fused_distributed_rmsnorm
+    47     11.0     12.0    0.23   120  model/block/attn:MiniMaxH3Attention/norm_q:DistributedRMSNorm | dit_fused_distributed_rmsnorm
+     3     10.6     18.9    3.52    20  model | all_gather_async
+    47      8.2      9.3    0.17   120  model/block/attn:MiniMaxH3Attention | nlp_create_qkv_heads
+    47      7.9      9.0    0.17   120  model/block/attn:MiniMaxH3Attention | concatenate_heads
+     2      1.4      1.5    0.72   120  model | slice_write
+     2      1.4      1.4    0.69   117  model | to_layout
+    11      1.3      1.4    0.12    80  model | embedding
+     1      1.3      1.4    1.28   110  model/proj_in:ColParallelLinear | minimal_matmul
+   282      1.1      1.2    0.00    48  model | matmul
+     1      0.5      0.5    0.45   110  model/proj_out:Linear | minimal_matmul
+     1      0.5      0.5    0.45   110  model/audio_proj_out:Linear | minimal_matmul
+     2      0.3      0.3    0.15   120  model/norm_out:MiniMaxH3AdaLayerNormOut | add
+     4      0.2      0.2    0.05    81  model/norm_out:MiniMaxH3AdaLayerNormOut | embedding
+     1      0.2      0.2    0.18    66  model/norm_out:MiniMaxH3AdaLayerNormOut/norm:DistributedRMSNorm | dit_fused_distributed_rmsnorm
+     1      0.2      0.2    0.17   120  model/norm_out:MiniMaxH3AdaLayerNormOut | multiply
+
+BUCKETS, ms a forward (profiled run): programs, mean chip, share of the wall, fastest chip, slowest chip, per-core mean
+  attention SDPA op (ring matmuls, softmax, ring gather)        47   1399.4  68.0%   1310.3   1455.3   1280.3
+  ff1 (gather + matmul)                                         47    202.5   9.8%    195.4    211.9    201.6
+  to_qkv (gather + matmul)                                      47    150.0   7.3%    141.5    163.1    148.6
+  to_out (gather + matmul)                                      47    107.2   5.2%     74.0    182.7    106.1
+  ff2 (matmul + reduce-scatter)                                 47     92.8   4.5%     87.6     99.7     85.3
+  norms (norm1, norm2, norm_q, norm_k, norm_out)               189     48.3   2.3%     45.2     54.4     37.8
+  in and out: projections, embeddings, AdaLN-out, sampler step    43     18.0   0.9%      8.3     26.6     16.3
+  scale, shift and gate matmuls of the blocks (12 a block)     564     17.0   0.8%     16.3     18.2     10.7
+  heads split and join                                          94     16.1   0.8%     15.0     18.3     11.2
+  sum of the op buckets (kernel time, mean chip)              1125   2051.2  99.7%
+  kernels that overlap on a chip (sum - union)                         -0.0
+  device gaps between kernels (span - union, mean chip)                 4.9   0.2%
+  host outside the device span (wall - span, mean chip)                 1.5   0.1%
+  = wall of one profiled forward (DenoiseStep marks)                 2057.6
+  profiler overhead (profiled - unprofiled wall)                       14.2
+  unprofiled forward                                                 2043.5
+  device span of one forward: mean chip 2056.2, slowest chip 2056.3
+cycles per ns of the chips' counters, forward 6: slowest chip 1.1159, mean 1.1858, fastest 1.2179; by tenth of the forward's ids, all chips: [1.224, 1.184, 1.18, 1.177, 1.18, 1.182, 1.181, 1.182, 1.183, 1.194]
+
+ZONES, ms a forward (profiled run), mean over the 32 chips, a row is the sum of its programs:
+  programs, kernel, per-core min, per-core avg, per-core max, first-to-last start, BRISC, NCRISC, TRISC0, TRISC1, TRISC2, fastest chip, slowest chip, cores a chip
+  attention SDPA op (ring matmuls, softmax, ring gather)                    47  1399.37   434.28  1280.34  1399.37   0.01  1399.37  1397.28  1399.35  1399.33  1399.34  1322.15  1445.50   114
+  ff1 (gather + matmul)                                                     47   202.46   200.93   201.61   202.45   0.01   202.46   199.61   201.97   202.19   202.12   196.19   211.47   112
+  to_qkv (gather + matmul)                                                  47   150.04   147.22   148.61   150.04   0.01   150.04   149.29   149.76   149.76   149.76   142.10   163.03   112
+  to_out (gather + matmul)                                                  47   107.16   103.67   106.11   107.15   0.01   107.16   106.85   106.86   106.86   106.86    74.39   172.17   112
+  ff2 (matmul + reduce-scatter)                                             47    92.80    82.91    85.26    92.79   0.02    92.79    92.27    92.32    92.31    92.33    88.07    99.09   120
+  norms (norm1, norm2, norm_q, norm_k, norm_out)                           189    48.27     0.46    37.84    48.26   0.09    48.27    42.24    47.47    47.40    47.47    45.93    52.60    93
+    model/block/norm2:DistributedRMSNorm | dit_fused_distributed_rmsnorm    47    13.18     0.06    11.50    13.18   0.02    13.18    12.31    12.96    12.93    12.95    12.06    16.19    66
+    model/block/norm1:DistributedRMSNorm | dit_fused_distributed_rmsnorm    47    12.94     0.07    11.36    12.94   0.02    12.94    12.28    12.50    12.47    12.49    12.45    13.60    66
+    ..ttention/norm_k:DistributedRMSNorm | dit_fused_distributed_rmsnorm    47    11.00     0.16     7.41    10.99   0.02    10.99     8.78    10.94    10.93    10.94    10.55    11.73   120
+    ..ttention/norm_q:DistributedRMSNorm | dit_fused_distributed_rmsnorm    47    10.97     0.17     7.41    10.96   0.02    10.97     8.75    10.91    10.91    10.92    10.58    11.72   120
+    ..yerNormOut/norm:DistributedRMSNorm | dit_fused_distributed_rmsnorm     1     0.18     0.00     0.15     0.18   0.00     0.18     0.12     0.16     0.16     0.16     0.17     0.19    66
+  in and out: projections, embeddings, AdaLN-out, sampler step              43    18.02    14.18    16.33    18.02   0.01    17.90    17.80     5.73     5.68     5.74     8.83    26.16    81
+    prologue (model, before block 1)                                        14     5.23     2.28     3.96     5.22   0.00     5.21     5.19     3.60     3.57     3.60     5.12     5.43    93
+      model | slice_write                                                    2     1.44     0.67     1.05     1.44   0.00     1.44     1.44     0.00     0.00     0.00     1.42     1.47   120
+      model | to_layout                                                      2     1.39     0.22     0.92     1.39   0.00     1.39     1.38     1.38     1.38     1.38     1.38     1.41   117
+      model/proj_in:ColParallelLinear | minimal_matmul                       1     1.28     1.11     1.23     1.28   0.00     1.27     1.28     1.28     1.28     1.28     1.20     1.41   110
+      model | embedding                                                      7     0.97     0.20     0.67     0.97   0.00     0.97     0.95     0.93     0.90     0.93     0.96     1.00    69
+      model | mesh_partition                                                 1     0.12     0.07     0.09     0.12   0.00     0.12     0.12     0.00     0.00     0.00     0.12     0.13   120
+      model/audio_proj_in:ColParallelLinear | minimal_matmul                 1     0.01     0.00     0.01     0.01   0.00     0.00     0.01     0.01     0.01     0.01     0.01     0.02   110
+    epilogue (model, after the last block)                                  25    12.52    11.73    12.15    12.52   0.00    12.42    12.34     1.86     1.84     1.87     3.22    20.67    68
+      model | all_gather_async                                               3    10.57    10.35    10.44    10.57   0.00    10.47    10.57     0.00     0.00     0.00     1.25    18.77    20
+      model/proj_out:Linear | minimal_matmul                                 1     0.45     0.44     0.45     0.45   0.00     0.45     0.45     0.45     0.45     0.45     0.42     0.48   110
+      model/audio_proj_out:Linear | minimal_matmul                           1     0.45     0.44     0.45     0.45   0.00     0.45     0.45     0.45     0.45     0.45     0.43     0.48   110
+      model | embedding                                                      4     0.36     0.12     0.26     0.36   0.00     0.36     0.34     0.34     0.33     0.35     0.35     0.37   100
+      model/norm_out:MiniMaxH3AdaLayerNormOut | add                          2     0.29     0.20     0.25     0.29   0.00     0.29     0.29     0.29     0.29     0.29     0.29     0.30   120
+      model/norm_out:MiniMaxH3AdaLayerNormOut | embedding                    4     0.21     0.04     0.14     0.21   0.00     0.21     0.06     0.15     0.14     0.15     0.20     0.22    81
+      model/norm_out:MiniMaxH3AdaLayerNormOut | multiply                     1     0.17     0.12     0.15     0.17   0.00     0.17     0.17     0.17     0.17     0.17     0.17     0.17   120
+      model/norm_out:MiniMaxH3AdaLayerNormOut | to_layout                    4     0.01     0.01     0.01     0.01   0.00     0.01     0.01     0.01     0.00     0.01     0.01     0.01    42
+      ..m_out:MiniMaxH3AdaLayerNormOut/linear:ColParallelLinear | linear     1     0.00     0.00     0.00     0.00   0.00     0.00     0.00     0.00     0.00     0.00     0.00     0.00    88
+      model/norm_out:MiniMaxH3AdaLayerNormOut | slice                        2     0.00     0.00     0.00     0.00   0.00     0.00     0.00     0.00     0.00     0.00     0.00     0.00    42
+      model/norm_out:MiniMaxH3AdaLayerNormOut | silu                         1     0.00     0.00     0.00     0.00   0.00     0.00     0.00     0.00     0.00     0.00     0.00     0.00     8
+      model/norm_out:MiniMaxH3AdaLayerNormOut | typecast                     1     0.00     0.00     0.00     0.00   0.00     0.00     0.00     0.00     0.00     0.00     0.00     0.00     1
+    sampler step (after the model)                                           4     0.27     0.17     0.22     0.27   0.00     0.27     0.27     0.27     0.27     0.27     0.27     0.28   120
+       | add_                                                                2     0.15     0.10     0.14     0.15   0.00     0.15     0.15     0.15     0.15     0.15     0.15     0.16   120
+       | multiply_                                                           2     0.12     0.07     0.09     0.12   0.00     0.12     0.12     0.12     0.12     0.12     0.12     0.13   120
+  scale, shift and gate matmuls of the blocks (12 a block)                 564    17.02     6.01    10.68    16.97   0.11    17.02     5.11     5.72     5.74     5.94    16.58    18.10    75
+    model/block | matmul                                                   282    15.92     5.99     9.81    15.90   0.06    15.92     4.38     4.90     4.93     5.10    15.51    16.93   103
+    model | matmul                                                         282     1.10     0.01     0.86     1.08   0.06     1.10     0.73     0.82     0.81     0.84     1.07     1.17    48
+  heads split and join                                                      94    16.10     3.02    11.20    16.10   0.02    16.10    15.43     0.00     0.00     0.00    15.36    16.93   120
+    model/block/attn:MiniMaxH3Attention | nlp_create_qkv_heads              47     8.19     1.55     5.42     8.18   0.01     8.19     8.17     0.00     0.00     0.00     7.67     9.01   120
+    model/block/attn:MiniMaxH3Attention | concatenate_heads                 47     7.91     1.47     5.78     7.91   0.01     7.91     7.26     0.00     0.00     0.00     7.68     8.22   120
+
+SECTIONS of one forward, in their order (same columns); under a section that is not the blocks, its buckets:
+  prologue (model, before block 1)                                          20     5.25     2.28     3.98     5.25   0.00     5.23     5.21     3.61     3.59     3.61     5.14     5.45    79
+    in and out: projections, embeddings, AdaLN-out, sampler step            14     5.23     2.28     3.96     5.22   0.00     5.21     5.19     3.60     3.57     3.60     5.12     5.43    93
+    scale, shift and gate matmuls of the blocks (12 a block)                 6     0.02     0.00     0.02     0.02   0.00     0.02     0.01     0.02     0.02     0.02     0.02     0.02    48
+  blocks                                                                   799  2031.94   978.49  1880.62  2031.87   0.22  2031.94  2007.23  2002.47  2002.61  2002.82  2023.51  2041.23   106
+  model, between the blocks                                                276     1.08     0.01     0.85     1.06   0.06     1.08     0.72     0.81     0.80     0.83     1.05     1.15    48
+    scale, shift and gate matmuls of the blocks (12 a block)               276     1.08     0.01     0.85     1.06   0.06     1.08     0.72     0.81     0.80     0.83     1.05     1.15    48
+  epilogue (model, after the last block)                                    26    12.70    11.73    12.30    12.70   0.00    12.60    12.46     2.02     2.00     2.03     3.40    20.86    68
+    in and out: projections, embeddings, AdaLN-out, sampler step            25    12.52    11.73    12.15    12.52   0.00    12.42    12.34     1.86     1.84     1.87     3.22    20.67    68
+    norms (norm1, norm2, norm_q, norm_k, norm_out)                           1     0.18     0.00     0.15     0.18   0.00     0.18     0.12     0.16     0.16     0.16     0.17     0.19    66
+  sampler step (after the model)                                             4     0.27     0.17     0.22     0.27   0.00     0.27     0.27     0.27     0.27     0.27     0.27     0.28   120
+    in and out: projections, embeddings, AdaLN-out, sampler step             4     0.27     0.17     0.22     0.27   0.00     0.27     0.27     0.27     0.27     0.27     0.27     0.28   120
+  per-RISC and per-core columns are the CSV's own (a program's value on a chip: the longest kernel of that RISC, and the cores' min, avg and max of their kernel time), averaged over the chips and added over the row's programs
+
+CHIPS, ms a forward of a chip's own ops, the 32 chips ordered by their counter's rate (cycles per ns, 1.1167 to 1.2202):
+  Pearson r with the rate, slowest-rate chip, mean of the 4 slowest, mean of all, mean of the 4 fastest, fastest-rate chip
+  attention SDPA op (ring matmuls, softmax, ring gather)      -0.13   1411.25   1414.07   1399.37   1406.03   1420.04
+  ff1 (gather + matmul)                                       -0.61    211.47    207.77    202.46    199.34    196.19
+  ff2 (matmul + reduce-scatter)                               -0.09     94.27     92.75     92.80     90.77     89.96
+  heads split and join                                        -0.27     16.83     16.28     16.10     15.95     15.84
+  in and out: projections, embeddings, AdaLN-out, sampler st  +0.14      9.00     17.90     18.02     19.38     16.03
+  norms (norm1, norm2, norm_q, norm_k, norm_out)              -0.48     52.60     50.07     48.27     47.41     47.28
+  scale, shift and gate matmuls of the blocks (12 a block)    -0.99     18.10     17.81     17.02     16.66     16.58
+  to_out (gather + matmul)                                    +0.39     74.41     78.79    107.16    108.93    103.64
+  to_qkv (gather + matmul)                                    -0.55    163.03    155.59    150.04    146.86    145.77
+  blocks                                                      -0.12   2040.63   2031.80   2031.94   2030.70   2034.06
+  epilogue (model, after the last block)                      +0.15      3.46     12.49     12.70     14.09     10.73
+  model, between the blocks                                   -0.99      1.15      1.13      1.08      1.05      1.05
+  prologue (model, before block 1)                            -0.64      5.45      5.32      5.25      5.21      5.22
+  sampler step (after the model)                              -0.60      0.28      0.28      0.27      0.27      0.27
