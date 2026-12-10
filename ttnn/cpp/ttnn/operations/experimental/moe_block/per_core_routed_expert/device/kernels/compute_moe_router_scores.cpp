@@ -23,6 +23,7 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/dataflow/circular_buffer.h"
+#include "clear_dest.hpp"
 #include "moe_router_split.hpp"
 
 #ifdef TRISC_MATH
@@ -101,17 +102,6 @@ constexpr uint32_t GATE_TILES = moe_router::kGatePieces * DT * EG;
 #define MOE_ROUTER_SFPU(fn)  \
     SFPU_UNARY_INIT(unused), \
         SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, fn, 0, VectorMode::RC_custom)
-
-// dest is not cleared between kernels and the matmul accumulates into it from its first acquire: clear both halves
-FORCE_INLINE void clear_dest() {
-    MATH(({
-        using namespace ckernel;
-        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_1);
-        TTI_ZEROACC(p_zeroacc::CLR_ALL, 0, 0, ADDR_MOD_1, 0);
-        TTI_ZEROACC(p_zeroacc::CLR_ALL, 1, 0, ADDR_MOD_1, 0);
-        TTI_STALLWAIT(p_stall::STALL_SFPU | p_stall::STALL_SYNC, p_stall::MATH);
-    }));
-}
 
 }  // namespace
 

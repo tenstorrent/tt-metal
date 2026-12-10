@@ -4,8 +4,6 @@
 
 """The MoE routing ops around per_core_routed_expert_moe, against torch references."""
 
-import os
-
 import pytest
 import torch
 from loguru import logger
@@ -15,6 +13,8 @@ from tt_py_test_utils_common.utility_functions import is_blackhole
 from tests.ttnn.nightly.unit_tests.operations.experimental.moe_block.per_core_routed_expert.test_per_core_routed_expert import (
     act_ref,
     ci_subset,
+    expert_weights,
+    packed_rows,
     uint32_row,
     zipf_routing,
 )
@@ -38,6 +38,21 @@ def dev(mesh_device, t, dtype, layout=ttnn.ROW_MAJOR_LAYOUT, mapper=None):
 
 def host_u32(t):
     return ttnn.to_torch(t).to(torch.int64) & 0xFFFFFFFF
+
+
+def pack_routing(mesh_device, ids, weights):
+    """ids [..., T, k] < 65535, weights [..., T, k] fp32 -> moe_router's routing layout (UINT16 TILE [..., T, 3 k])."""
+    w = weights.float().contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    halves = torch.cat([ids.to(torch.int64), w >> 16, w & 0xFFFF], dim=-1)
+    halves = torch.where(halves >= 0x8000, halves - 0x10000, halves).to(torch.int16)  # the same 16 bits
+    return dev(mesh_device, halves, ttnn.uint16, ttnn.TILE_LAYOUT)
+
+
+def unpack_routing(routing, top_k):
+    """moe_router's routing -> (weights fp64 [..., T, k], ids [..., T, k])."""
+    halves = ttnn.to_torch(routing).to(torch.int64) & 0xFFFF
+    w = ((halves[..., top_k : 2 * top_k] << 16) | halves[..., 2 * top_k :]).to(torch.int32).view(torch.float32)
+    return w.double(), halves[..., :top_k]
 
 
 def pcc_rmse(got, want):
@@ -69,7 +84,7 @@ def run_router(mesh_device, x, gate, bias, top_k, route_scale, score_func):
         ttnn.experimental.moe_block.prepare_moe_router_gate(ttnn.from_torch(gate, dtype=ttnn.float32)),
         mesh_device,
     )
-    weights, ids = ttnn.experimental.moe_block.moe_router(
+    routing = ttnn.experimental.moe_block.moe_router(
         dev(mesh_device, x, ttnn.bfloat16, ttnn.TILE_LAYOUT),
         gate_tt,
         dev(mesh_device, bias.unsqueeze(1), ttnn.float32, ttnn.TILE_LAYOUT),
@@ -77,7 +92,8 @@ def run_router(mesh_device, x, gate, bias, top_k, route_scale, score_func):
         route_scale=route_scale,
         score_func=score_func,
     )
-    return ttnn.to_torch(weights).double(), host_u32(ids)
+    assert list(routing.shape) == [*x.shape[:-1], 3 * top_k] and routing.dtype == ttnn.uint16
+    return unpack_routing(routing, top_k)
 
 
 ROUTER_CASES = {
@@ -89,7 +105,7 @@ ROUTER_CASES = {
 }
 
 
-@pytest.mark.parametrize("case", ci_subset(list(ROUTER_CASES), {"sigmoid_top6"}))
+@pytest.mark.parametrize("case", ci_subset(list(ROUTER_CASES), {"sigmoid_top6", "softmax_top2"}))
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_router(mesh_device, device_params, case):
     heads, tokens, d, experts, top_k, route_scale, score_func = ROUTER_CASES[case]
@@ -207,7 +223,7 @@ def index_ref(ids, table, num_experts, ring_size=1, experts_per_device=1):
 
 def check_index(mesh_device, ids, table, num_experts, ring_size=1, experts_per_device=0):
     outs = ttnn.experimental.moe_block.moe_routing_index(
-        dev(mesh_device, ids.to(torch.int32), ttnn.uint32),
+        pack_routing(mesh_device, ids, torch.zeros(ids.shape)),
         uint32_row(mesh_device, table),
         num_experts,
         ring_size=ring_size,
@@ -227,8 +243,8 @@ def check_index(mesh_device, ids, table, num_experts, ring_size=1, experts_per_d
 
 INDEX_CASES = {
     # name: (tokens, top_k, global experts, local experts' global ids, zipf)
-    "uneven_empty": (300, 2, 16, list(range(16)), 2.0),
-    "subset_stride": (1000, 6, 96, list(range(0, 96, 2)), 1.2),  # half the experts here, in a sparse table
+    "uneven_empty": (320, 2, 16, list(range(16)), 2.0),  # whole tiles: the ids read as faces
+    "subset_stride": (1000, 6, 96, list(range(0, 96, 2)), 1.2),  # half the experts here, in a sparse table; rows
     "single_row": (1, 4, 8, [3, 1, 5], 0.0),
     "large": (20000, 6, 256, list(range(64, 128)), 1.0),
     "top1_unsorted_table": (77, 1, 12, [11, 2, 7, 0, 5], 0.5),
@@ -272,12 +288,11 @@ def test_moe_routing_index_ring(mesh_device, device_params, ring_size, experts_p
 
 
 COMBINE_CASES = {
-    # name: (tokens, top_k, expert rows, d, slices)
-    "top6": (300, 6, 1500, 256, 1),
-    "top2_odd_d": (65, 2, 100, 96, 1),
-    "slices": (200, 4, 900, 256, 2),
-    "wide": (40, 8, 400, 2048, 1),
-    "top1_three_slices": (33, 1, 50, 128, 3),
+    # name: (tokens, top_k, expert rows, d)
+    "top6": (300, 6, 1500, 256),
+    "top2_odd_d": (65, 2, 100, 96),
+    "wide": (40, 8, 400, 2048),
+    "top1_whole_tiles": (64, 1, 50, 128),
 }
 
 
@@ -289,33 +304,32 @@ COMBINE_CASES = {
             for case in COMBINE_CASES
             for name, dtype in {"fp32": ttnn.float32, "bf16": ttnn.bfloat16}.items()
         ],
-        {"top6-fp32", "slices-bf16"},
+        {"top6-fp32", "top1_whole_tiles-bf16"},
     ),
 )
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_moe_routed_combine(mesh_device, device_params, case, dtype):
-    tokens, top_k, rows, d, slices = COMBINE_CASES[case]
+    tokens, top_k, rows, d = COMBINE_CASES[case]
     gen = torch.Generator().manual_seed(4)
-    ys = [torch.randn(rows, d, generator=gen).bfloat16() for _ in range(slices)]
+    y = torch.randn(rows, d, generator=gen).bfloat16()
     index = torch.randint(0, rows, (tokens, top_k), generator=gen)
     skip = torch.rand(tokens, top_k, generator=gen)
     index[skip < 0.15] = SKIP
-    index[(skip >= 0.15) & (skip < 0.2)] = rows + 5  # past the expert outputs: not read either
+    index[(skip >= 0.15) & (skip < 0.2)] = rows + 5  # past the expert output: not read either
     weights = torch.rand(tokens, top_k, generator=gen)
 
     out = ttnn.experimental.moe_block.moe_routed_combine(
-        [dev(mesh_device, y, ttnn.bfloat16) for y in ys],
-        dev(mesh_device, index.to(torch.int64).to(torch.int32), ttnn.uint32),
-        dev(mesh_device, weights, ttnn.float32),
+        dev(mesh_device, y, ttnn.bfloat16),
+        dev(mesh_device, index.to(torch.int32), ttnn.uint32, ttnn.TILE_LAYOUT),
+        pack_routing(mesh_device, torch.zeros_like(index), weights),
         dtype=dtype,
     )
     got = ttnn.to_torch(out).double()
 
     valid = (index < rows)[..., None]
-    rows_of = [torch.where(valid, y.double()[index.clamp(max=rows - 1)], 0.0) for y in ys]
-    w = weights.double()[..., None]
-    ref = sum(r * w for r in rows_of).sum(1)
-    size = sum((r * w).abs() for r in rows_of).sum(1).clamp_min(1e-30)  # relative to the summed terms' magnitude
+    terms = torch.where(valid, y.double()[index.clamp(max=rows - 1)], 0.0) * weights.double()[..., None]
+    ref = terms.sum(1)
+    size = terms.abs().sum(1).clamp_min(1e-30)  # relative to the summed terms' magnitude
     err = ((got - ref).abs() / size).max().item()
     logger.info(f"{case} {dtype}: max error {err:.3g} of the terms' magnitude")
     # the matrix unit holds the weights as tf32 (10 mantissa bits): ~1e-3 of the terms' magnitude
@@ -360,57 +374,43 @@ class MoeCase:
     def reference(self):
         return moe_ref(self.x, self.gate, self.bias, self.top_k, self.route_scale, *self.w, self.activation)
 
-    def route(self, mesh_device, mapper=None):
+    def route(self, mesh_device):
         gate = ttnn.experimental.moe_block.prepare_moe_router_gate(ttnn.from_torch(self.gate, dtype=ttnn.float32))
-        gate = ttnn.to_device(gate, mesh_device)
-        weights, ids = ttnn.experimental.moe_block.moe_router(
-            dev(mesh_device, self.x, ttnn.bfloat16, ttnn.TILE_LAYOUT, mapper),
-            gate,
-            dev(mesh_device, self.bias.unsqueeze(1), ttnn.float32, ttnn.TILE_LAYOUT, mapper),
+        return ttnn.experimental.moe_block.moe_router(
+            dev(mesh_device, self.x, ttnn.bfloat16, ttnn.TILE_LAYOUT),
+            ttnn.to_device(gate, mesh_device),
+            dev(mesh_device, self.bias.unsqueeze(1), ttnn.float32, ttnn.TILE_LAYOUT),
             self.top_k,
             route_scale=self.route_scale,
         )
-        rows = self.heads * self.tokens
-        return ttnn.reshape(weights, [rows, self.top_k]), ttnn.reshape(ids, [rows, self.top_k])
 
-    def experts_out(self, mesh_device, x_rows, index, table, weights, slices=((0, 0),)):
+    def x_rows(self, mesh_device):
+        return packed_rows(mesh_device, self.x.reshape(-1, self.d))
+
+    def experts_out(self, x_rows, index, table, weights):
         counts, offsets, xri, _ = index
-        return [
-            ttnn.experimental.moe_block.per_core_routed_expert_moe(
-                x_rows,
-                offsets,
-                counts,
-                table,
-                *weights,
-                self.heads * self.tokens,
-                activation=self.activation,
-                x_row_index=xri,
-                hidden_offset=off,
-                hidden_size=size,
-            )
-            for off, size in slices
-        ]
+        return ttnn.experimental.moe_block.per_core_routed_expert_moe(
+            x_rows,
+            offsets,
+            counts,
+            table,
+            *weights,
+            self.heads * self.tokens,
+            x_row_index=xri,
+            activation=self.activation,
+        )
 
 
-@pytest.mark.parametrize(
-    "slices",
-    ci_subset(
-        [pytest.param(((0, 0),), id="whole"), pytest.param(((0, 256), (256, 256)), id="hidden_slices")],
-        {"hidden_slices"},
-    ),
-)
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
-def test_moe_end_to_end(mesh_device, device_params, slices):
+def test_moe_end_to_end(mesh_device, device_params):
     case = MoeCase()
-    weights, ids = case.route(mesh_device)
+    routing = case.route(mesh_device)
     table = uint32_row(mesh_device, list(range(case.num_experts)))
-    index = ttnn.experimental.moe_block.moe_routing_index(ids, table, case.num_experts)
-    x_rows = dev(mesh_device, case.x.reshape(-1, case.d), ttnn.bfloat16)
-    w = [dev(mesh_device, t, ttnn.bfloat16, ttnn.TILE_LAYOUT) for t in case.w]
-    ys = case.experts_out(mesh_device, x_rows, index, table, w, slices)
-    out = ttnn.experimental.moe_block.moe_routed_combine(ys, index[3], weights, dtype=ttnn.float32)
+    index = ttnn.experimental.moe_block.moe_routing_index(routing, table, case.num_experts)
+    y = case.experts_out(case.x_rows(mesh_device), index, table, expert_weights(mesh_device, *case.w))
+    out = ttnn.experimental.moe_block.moe_routed_combine(y, index[3], routing, dtype=ttnn.float32)
     pcc, rmse = pcc_rmse(ttnn.to_torch(out), case.reference())
-    logger.info(f"end to end ({len(slices)} hidden slices): PCC {pcc:.6f}, RMSE/std {rmse:.4%}")
+    logger.info(f"end to end: PCC {pcc:.6f}, RMSE/std {rmse:.4%}")
     assert pcc >= 0.9999 and rmse <= 0.0125, (pcc, rmse)
 
 
@@ -427,125 +427,19 @@ def ring_tables(case, experts_per_device):
 def test_moe_end_to_end_ring(mesh_device, device_params):
     case = MoeCase(skew=0.4)
     experts_per_device = case.experts // RING
-    weights, ids = case.route(mesh_device)
-    x_rows = dev(mesh_device, case.x.reshape(-1, case.d), ttnn.bfloat16)
+    routing = case.route(mesh_device)
+    x_rows = case.x_rows(mesh_device)
     total, loads = 0, []
     for table in ring_tables(case, experts_per_device):
         table_tt = uint32_row(mesh_device, table)
         index = ttnn.experimental.moe_block.moe_routing_index(
-            ids, table_tt, case.num_experts, ring_size=RING, experts_per_device=experts_per_device
+            routing, table_tt, case.num_experts, ring_size=RING, experts_per_device=experts_per_device
         )
         loads.append(int(host_u32(index[0]).sum()))
-        w = [dev(mesh_device, t[table], ttnn.bfloat16, ttnn.TILE_LAYOUT) for t in case.w]
-        ys = case.experts_out(mesh_device, x_rows, index, table_tt, w)
+        y = case.experts_out(x_rows, index, table_tt, expert_weights(mesh_device, *(t[table] for t in case.w)))
         total = total + ttnn.to_torch(
-            ttnn.experimental.moe_block.moe_routed_combine(ys, index[3], weights, dtype=ttnn.float32)
+            ttnn.experimental.moe_block.moe_routed_combine(y, index[3], routing, dtype=ttnn.float32)
         )
     pcc, rmse = pcc_rmse(total, case.reference())
     logger.info(f"ring end to end: loads {loads}, PCC {pcc:.6f}, RMSE/std {rmse:.4%}")
     assert pcc >= 0.9999 and rmse <= 0.0125, (pcc, rmse)
-
-
-@pytest.mark.parametrize(
-    "mesh_device, device_params",
-    [pytest.param(RING, {"fabric_config": ttnn.FabricConfig.DISABLED}, id="4-chips")],
-    indirect=["mesh_device", "device_params"],
-)
-def test_moe_end_to_end_ring_mesh(mesh_device, device_params):
-    if mesh_device.get_num_devices() != RING:
-        pytest.skip(f"needs {RING} chips")
-    case = MoeCase(skew=0.4)
-    experts_per_device = case.experts // RING
-    tables = ring_tables(case, experts_per_device)
-    shard = ttnn.ShardTensorToMesh(mesh_device, dim=0)
-    weights, ids = case.route(mesh_device)
-    x_rows = dev(mesh_device, case.x.reshape(-1, case.d), ttnn.bfloat16)
-    table_tt = dev(mesh_device, torch.tensor(tables, dtype=torch.int32), ttnn.uint32, mapper=shard)
-    index = ttnn.experimental.moe_block.moe_routing_index(
-        ids, table_tt, case.num_experts, ring_size=RING, experts_per_device=experts_per_device
-    )
-    w = [dev(mesh_device, torch.cat([t[tb] for tb in tables]), ttnn.bfloat16, ttnn.TILE_LAYOUT, shard) for t in case.w]
-    ys = case.experts_out(mesh_device, x_rows, index, table_tt, w)
-    out = ttnn.experimental.moe_block.moe_routed_combine(ys, index[3], weights, dtype=ttnn.float32)
-    parts = ttnn.to_torch(out, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
-    total = parts.reshape(RING, -1, case.d).sum(0)
-    pcc, rmse = pcc_rmse(total, case.reference())
-    loads = ttnn.to_torch(index[0], mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).to(torch.int64) & SKIP
-    loads = loads.sum(-1).tolist()
-    logger.info(f"ring on {RING} chips: loads {loads}, PCC {pcc:.6f}, RMSE/std {rmse:.4%}")
-    assert pcc >= 0.9999 and rmse <= 0.0125, (pcc, rmse)
-
-
-@pytest.mark.parametrize(
-    "heads, tokens, top_k",
-    ci_subset(
-        [
-            pytest.param(2, 300, 6, id="top6"),
-            pytest.param(1, 64, 10, id="top10"),
-            pytest.param(3, 37, 1, id="heads3_t37_top1"),
-        ],
-        {"top6"},
-    ),
-)
-@pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
-def test_moe_router_packed(mesh_device, device_params, heads, tokens, top_k):
-    case = MoeCase(heads=heads, tokens=tokens, top_k=top_k, skew=0.4)
-    weights, ids = case.route(mesh_device)
-    gate = ttnn.to_device(
-        ttnn.experimental.moe_block.prepare_moe_router_gate(ttnn.from_torch(case.gate, dtype=ttnn.float32)),
-        mesh_device,
-    )
-    routing = ttnn.experimental.moe_block.moe_router_packed(
-        dev(mesh_device, case.x, ttnn.bfloat16, ttnn.TILE_LAYOUT),
-        gate,
-        dev(mesh_device, case.bias.unsqueeze(1), ttnn.float32, ttnn.TILE_LAYOUT),
-        top_k,
-        route_scale=case.route_scale,
-    )
-    assert list(routing.shape) == [heads, tokens, 3 * top_k] and routing.layout == ttnn.TILE_LAYOUT
-    assert routing.dtype == ttnn.uint16
-    packed = (ttnn.to_torch(routing).to(torch.int64) & 0xFFFF).reshape(-1, 3 * top_k)
-    assert torch.equal(packed[:, :top_k], host_u32(ids)), "ids"
-    w_bits = ((packed[:, top_k : 2 * top_k] << 16) | packed[:, 2 * top_k :]).to(torch.int32).view(torch.float32)
-    assert torch.equal(w_bits, ttnn.to_torch(weights).float()), "weights"
-
-    table = uint32_row(mesh_device, list(range(case.num_experts)))
-    index = ttnn.experimental.moe_block.moe_routing_index(ids, table, case.num_experts)
-    index_packed = ttnn.experimental.moe_block.moe_routing_index(routing, table, case.num_experts)
-    counts, offsets, xri, cri = (host_u32(t).flatten() for t in index)
-    for name, a, b in zip(
-        ("counts", "offsets", "combine_row_index"),
-        (counts, offsets, cri),
-        (index_packed[0], index_packed[1], index_packed[3]),
-    ):
-        assert torch.equal(a, host_u32(b).flatten()), name
-    xri_packed = host_u32(index_packed[2]).flatten()
-    for o, c in zip(offsets.tolist(), counts.tolist()):  # the routed regions (the rest is not written)
-        assert torch.equal(xri[o : o + c], xri_packed[o : o + c]), "x_row_index"
-
-    x_rows = dev(mesh_device, case.x.reshape(-1, case.d), ttnn.bfloat16)
-    w = [dev(mesh_device, t, ttnn.bfloat16, ttnn.TILE_LAYOUT) for t in case.w]
-    ys = case.experts_out(mesh_device, x_rows, index, table, w)
-    assert index_packed[3].layout == ttnn.TILE_LAYOUT
-    outs = [
-        ttnn.to_torch(ttnn.experimental.moe_block.moe_routed_combine(ys, cri_t, wt, dtype=ttnn.float32))
-        for cri_t, wt in ((index[3], weights), (index[3], routing), (index_packed[3], routing))
-    ]
-    assert torch.equal(outs[0], outs[1]) and torch.equal(outs[0], outs[2]), "combine"
-
-
-def test_deepseek_prefill_names():
-    for name in (
-        "per_core_routed_expert_moe",
-        "moe_pack_rows",
-        "prepare_moe_router_gate",
-        "moe_router",
-        "moe_router_packed",
-        "moe_routing_index",
-        "moe_routing_index_all_gather",
-        "moe_pack_rows_split",
-        "moe_router_packed_all_gather",
-        "moe_routed_combine",
-    ):
-        assert callable(getattr(ttnn.experimental.moe_block, name)), name
-        assert callable(getattr(ttnn.experimental.deepseek_prefill, name)), name

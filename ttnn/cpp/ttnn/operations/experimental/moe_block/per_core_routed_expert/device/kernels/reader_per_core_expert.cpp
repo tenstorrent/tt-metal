@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Per-core routed experts, reader. Per unit taken from the work queue: the first gate / up block, the unit's x rows,
-// then the other gate / up blocks. A block is per k tile [gate h0, up h0, gate h1, up h1, ...]. The writer reads down.
+// then the other gate / up blocks. A block is per k tile [gate h0, up h0, gate h1, up h1, ...] (gate / up blocked
+// [E, H / B, d, B]: a block is contiguous). x is moe_pack_rows's packing (1024 / d rows a page), its rows past x's
+// own in x_tail. The writer reads down.
 
 #include <cstdint>
 
@@ -27,7 +29,6 @@ void kernel_main() {
     constexpr uint32_t d_tiles = get_named_compile_time_arg_val("d_tiles");
     constexpr uint32_t hidden_tiles = get_named_compile_time_arg_val("hidden_tiles");
     constexpr uint32_t block_tiles = get_named_compile_time_arg_val("block_tiles");
-    constexpr bool blocked_gate_up = get_named_compile_time_arg_val("blocked_gate_up") != 0;
     constexpr uint32_t unit_tiles = get_named_compile_time_arg_val("unit_tiles");
     // the work queue (work_queue.hpp): the dealer core, its slots, the cores (row-major logical index)
     constexpr uint32_t dealer_x = get_named_compile_time_arg_val("dealer_x");
@@ -39,8 +40,6 @@ void kernel_main() {
     constexpr uint32_t x_rows = get_named_compile_time_arg_val("x_rows");
     constexpr uint32_t out_rows = get_named_compile_time_arg_val("out_rows");
     constexpr uint32_t x_head_rows = get_named_compile_time_arg_val("x_head_rows");  // rows in x; the rest: x_tail
-    constexpr uint32_t x_page_rows = get_named_compile_time_arg_val("x_page_rows");  // rows per page of x
-    constexpr bool x_indexed = get_named_compile_time_arg_val("x_indexed") != 0;
     constexpr uint32_t row_index_bytes = get_named_compile_time_arg_val("row_index_bytes");
     constexpr uint32_t weight_tile_bytes = get_named_compile_time_arg_val("weight_tile_bytes");
     constexpr uint32_t routing_stride = get_named_compile_time_arg_val("routing_stride");  // bytes per table
@@ -55,10 +54,10 @@ void kernel_main() {
     constexpr auto x_tail_args = TensorAccessorArgs<row_index_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t ROW_BYTES = d_tiles * 32 * 2;  // one bf16 row of x
+    constexpr uint32_t x_page_rows = 32 / d_tiles;    // rows per 2 KB page of x
     constexpr uint32_t GU_WIDTH = 2 * block_tiles;
     constexpr uint32_t GU_TILES = d_tiles * GU_WIDTH;
-    constexpr uint32_t FIRST_BLOCK = get_named_compile_time_arg_val("first_block");
-    constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("num_blocks");
+    constexpr uint32_t NUM_BLOCKS = hidden_tiles / block_tiles;
 
     const auto x_acc = TensorAccessor(x_args, get_common_arg_val<uint32_t>(0), x_page_rows * ROW_BYTES);
     const auto counts_acc = TensorAccessor(counts_args, get_common_arg_val<uint32_t>(1), num_global_experts * 4);
@@ -143,10 +142,7 @@ void kernel_main() {
         // gate's tiles, then up's: consecutive reads go to consecutive pages (DRAM banks) of one tensor
         const auto read_half = [&](const auto& acc, uint32_t u) {
             for (uint32_t k = 0; k < d_tiles; ++k) {
-                // [E, d, H]: a block's k rows are hidden_tiles apart; blocked [E, H / B, d, B]: the block is contiguous
-                const uint32_t page = blocked_gate_up
-                                          ? ((e * (hidden_tiles / block_tiles) + j) * d_tiles + k) * block_tiles
-                                          : (e * d_tiles + k) * hidden_tiles + j * block_tiles;
+                const uint32_t page = ((e * NUM_BLOCKS + j) * d_tiles + k) * block_tiles;
                 for (uint32_t h = 0; h < block_tiles; ++h) {
                     const uint32_t slot = (k * GU_WIDTH + 2 * h + u) * weight_tile_bytes;
                     noc.async_read(acc, cbgu, weight_tile_bytes, {.page_id = page + h}, {.offset_bytes = slot});
@@ -176,27 +172,25 @@ void kernel_main() {
         const uint32_t rows = expert_rows[e] - row0 < mt * 32 ? expert_rows[e] - row0 : mt * 32;
         const uint32_t first = expert_first[e] + row0;
         hand_on(e, first, mt, rows);
-        read_gate_up(e, FIRST_BLOCK);
-        volatile tt_l1_ptr uint32_t* ids = nullptr;
-        if constexpr (x_indexed) {
-            // the unit's x row ids x_row_index[first ...], read from a 64-byte aligned start
-            const uint32_t first_byte = first * 4;
-            const uint32_t start = first_byte & ~63u;
-            uint32_t nbytes = (first_byte - start + rows * 4 + 63) & ~63u;
-            nbytes = start + nbytes > row_index_bytes ? row_index_bytes - start : nbytes;
-            noc.async_read(
-                row_index_acc, CoreLocalMem<uint32_t>(ids_l1), nbytes, {.page_id = 0, .offset_bytes = start}, {});
-            noc.async_read_barrier();
-            invalidate_l1_cache();
-            ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1 + (first_byte - start));
-        }
+        read_gate_up(e, 0);
+        // the unit's x row ids x_row_index[first ...], read from a 64-byte aligned start
+        const uint32_t first_byte = first * 4;
+        const uint32_t start = first_byte & ~63u;
+        uint32_t nbytes = (first_byte - start + rows * 4 + 63) & ~63u;
+        nbytes = start + nbytes > row_index_bytes ? row_index_bytes - start : nbytes;
+        noc.async_read(
+            row_index_acc, CoreLocalMem<uint32_t>(ids_l1), nbytes, {.page_id = 0, .offset_bytes = start}, {});
+        noc.async_read_barrier();
+        invalidate_l1_cache();
+        volatile tt_l1_ptr uint32_t* ids =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1 + (first_byte - start));
         for (uint32_t m = 0; m < mt; ++m) {
             cbx.reserve_back(d_tiles);
             const uint32_t l1 = cbx.get_write_ptr();
             const uint32_t left = rows - m * 32;
             const uint32_t valid = left < 32 ? left : 32;
             for (uint32_t r = 0; r < valid; ++r) {
-                const uint32_t id = x_indexed ? ids[m * 32 + r] : first + m * 32 + r;
+                const uint32_t id = ids[m * 32 + r];
                 if (id >= x_rows) {  // out-of-range row id: not read (its output row is garbage)
                     continue;
                 }
@@ -221,7 +215,7 @@ void kernel_main() {
             cbx.push_back(d_tiles);
         }
         for (uint32_t j = 1; j < NUM_BLOCKS; ++j) {
-            read_gate_up(e, FIRST_BLOCK + j);
+            read_gate_up(e, j);
         }
     }
     hand_on(0, 0, 0, 0);  // no more units

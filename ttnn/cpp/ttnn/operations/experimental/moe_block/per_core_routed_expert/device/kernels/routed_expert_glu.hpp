@@ -2,15 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The routed experts' GLU activation on the SFPU, fp32 dest (gate tile, up tile -> out tile), on the PACK or MATH
-// thread. SWIGLU_OAI: (clamp(up, +-7) + 1) * g * sigmoid(1.702 g), g = clamp(gate, -50, 7); otherwise SiLU-GLU with the
-// sigmoid's argument clamped to [-50, 80]. The clamps keep 1 + 2^a finite and >= 1, so its reciprocal needs no special
-// cases. 2^a is a degree-3 polynomial and the reciprocal one Newton step: this moves ~0.8 % of the bf16 outputs by one
-// ulp against an fp32-accurate exp.
+// The routed experts' SwiGLU-OAI on the PACK thread's SFPU, fp32 dest, as a replayed instruction slice (the other
+// activations: common/kernels/expert_activation.hpp). (clamp(up, +-7) + 1) * g * sigmoid(1.702 g),
+// g = clamp(gate, -50, 7): the clamps keep 1 + 2^a finite and >= 1, so its reciprocal needs no special cases. 2^a is a
+// degree-3 polynomial and the reciprocal one Newton step: this moves ~0.8 % of the bf16 outputs by one ulp against an
+// fp32-accurate exp.
 
 #pragma once
 
-#if defined(TRISC_PACK) || defined(TRISC_MATH)
+#ifdef TRISC_PACK
 #include "ckernel_sfpu_recip.h"
 #include "llk_math_eltwise_binary_sfpu_macros.h"
 
@@ -19,50 +19,13 @@ namespace ckernel::sfpu {
 // 2^f ~ 1 + f (c[0] + f (c[1] + f c[2])) on [-1/2, 1/2], minimax in relative error with the constant term 1.
 constexpr float ROUTED_EXPERT_EXP2_C[3] = {6.932829022e-01f, 2.422109693e-01f, 5.500892922e-02f};
 
-sfpi_inline sfpi::vFloat routed_expert_exp2_poly(const sfpi::vFloat f) {
-    sfpi::vFloat r = f * ROUTED_EXPERT_EXP2_C[2] + ROUTED_EXPERT_EXP2_C[1];
-    r = r * f + ROUTED_EXPERT_EXP2_C[0];
-    return r * f + 1.0f;
-}
-
-template <int ITERATIONS, bool SWIGLU_OAI>
-inline void calculate_routed_expert_glu(const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx) {
-    constexpr uint dst_tile_size = 32;
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];
-        sfpi::vFloat a;
-        if constexpr (SWIGLU_OAI) {
-            gate = sfpi::clamp(gate, -50.0f, 7.0f);
-            a = gate * sfpi::vConstFloatPrgm1;  // -1.702 / ln2
-        } else {
-            a = sfpi::clamp(gate, -50.0f, 80.0f) * sfpi::vConstFloatPrgm1;  // -1 / ln2
-        }
-        // 2^a = 2^j * 2^f, j = round(a)
-        sfpi::vSMag16 sm = sfpi::convert<sfpi::vSMag16>(a, sfpi::RoundMode::Nearest);
-        sfpi::vFloat j = sfpi::convert<sfpi::vFloat>(sm, sfpi::RoundMode::Nearest);
-        sfpi::vFloat r = routed_expert_exp2_poly(a - j);
-        sfpi::vInt i = sfpi::abs(sfpi::as<sfpi::vInt>(sm));
-        i = sfpi::as<sfpi::vInt>(sfpi::copysgn(sfpi::as<sfpi::vFloat>(i), j));
-        sfpi::vFloat den = sfpi::setexp(r, sfpi::exexp(r, sfpi::ExponentMode::Biased) + i) + 1.0f;
-        sfpi::vFloat sig = sfpu_reciprocal_iter<1, true>(den);
-        sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];  // loaded late: fewer live registers
-        if constexpr (SWIGLU_OAI) {
-            up = sfpi::clamp(up, -7.0f, 7.0f) + 1.0f;
-        }
-        sfpi::dst_reg[out_tile_idx * dst_tile_size] = up * (gate * sig);
-        sfpi::dst_reg++;
-    }
-}
-
-template <bool SWIGLU_OAI>
 inline void routed_expert_glu_init_constants() {
     recip_init<false, false>();
-    sfpi::vConstFloatPrgm1 = SWIGLU_OAI ? -2.4554669857025146f : -1.4426950216293335f;
+    sfpi::vConstFloatPrgm1 = -2.4554669857025146f;  // -1.702 / ln2
 }
 
-// SwiGLU-OAI: the operations of calculate_routed_expert_glu<., true> in the same order, so the same bits. The clamp
-// bounds sit in LReg[12] / LReg[14], which SFPSWAP cannot overwrite. clamp(up, +-7) is |up| clamped to 7 with up's
-// sign; 2^j is an integer add of j << 23 to r's bits.
+// The clamp bounds sit in LReg[12] / LReg[14], which SFPSWAP cannot overwrite. clamp(up, +-7) is |up| clamped to 7 with
+// up's sign; 2^j is an integer add of j << 23 to r's bits.
 // Registers: L0 gate -> gate * y -> out; L1 a -> f, then up; L2 round(a) -> j << 23, then |up|, y; L3 j -> r -> den ->
 // t.
 constexpr uint32_t GLU_REPLAY_START = 0;
@@ -111,15 +74,6 @@ inline void routed_expert_glu_record_slice(const uint gate_tile_idx, const uint 
     });
 }
 
-template <int ITERATIONS>
-inline void calculate_routed_expert_glu_replayed() {
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        TTI_REPLAY(GLU_REPLAY_START, GLU_REPLAY_LEN, 0, 0);
-    }
-}
-
-// LReg[12] is vConstFloatPrgm0 (2.0 for the SFPI reciprocal): restored after each tile.
 inline void routed_expert_glu_load_constants() {
     constexpr uint32_t c0 = __builtin_bit_cast(uint32_t, ROUTED_EXPERT_EXP2_C[0]);
     constexpr uint32_t c1 = __builtin_bit_cast(uint32_t, ROUTED_EXPERT_EXP2_C[1]);
@@ -139,55 +93,31 @@ inline void routed_expert_glu_load_constants() {
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, c0 >> 16);
 }
 
-inline void routed_expert_glu_restore_constants() {
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, 0x4000);  // 2
-    TTI_SFPCONFIG(0, 12, 0);
-    TTI_SFPNOP;
-}
-
 }  // namespace ckernel::sfpu
 
 namespace ckernel {
 
-template <bool SWIGLU_OAI>
 inline void routed_expert_glu_init() {
-    llk_math_eltwise_binary_sfpu_init<SfpuType::unused>(ckernel::sfpu::routed_expert_glu_init_constants<SWIGLU_OAI>);
+    llk_math_eltwise_binary_sfpu_init<SfpuType::unused>(ckernel::sfpu::routed_expert_glu_init_constants);
 }
 
-// The C4 wait orders the pack thread's SETC16 of the dest offset before the first SFPLOAD; without it the first loads
-// can read the other half of dest.
-template <typename Face>
-inline void routed_expert_glu_faces(Face&& face) {
+// gate <- act(gate, up) on whole tiles in dest. The C4 wait orders the pack thread's SETC16 of the dest offset before
+// the first SFPLOAD; without it the first loads can read the other half of dest.
+inline void routed_expert_glu_tile(uint32_t gate, uint32_t up) {
+    sfpu::routed_expert_glu_load_constants();
+    sfpu::routed_expert_glu_record_slice(gate, up, gate);
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
     TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
 #pragma GCC unroll 0
     for (int f = 0; f < 4; f++) {
-        face();
+#pragma GCC unroll 8
+        for (int d = 0; d < 8; d++) {
+            TTI_REPLAY(sfpu::GLU_REPLAY_START, sfpu::GLU_REPLAY_LEN, 0, 0);
+        }
         math::inc_dst_addr<8>();
         math::inc_dst_addr<8>();
     }
     math::clear_dst_reg_addr();
-}
-
-// out = act(gate, up) on whole tiles in dest.
-template <bool SWIGLU_OAI>
-inline void routed_expert_glu_tile(uint32_t gate, uint32_t up, uint32_t out) {
-    if constexpr (SWIGLU_OAI) {
-        sfpu::routed_expert_glu_load_constants();
-        sfpu::routed_expert_glu_record_slice(gate, up, out);
-        routed_expert_glu_faces([] { sfpu::calculate_routed_expert_glu_replayed<8>(); });
-        sfpu::routed_expert_glu_restore_constants();
-    } else {
-        SFPU_BINARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_routed_expert_glu,
-            (8, SWIGLU_OAI),
-            gate,
-            up,
-            out,
-            ckernel::VectorMode::RC);
-    }
 }
 
 }  // namespace ckernel

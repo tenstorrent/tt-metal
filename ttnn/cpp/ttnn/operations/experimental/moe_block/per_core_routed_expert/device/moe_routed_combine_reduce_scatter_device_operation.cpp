@@ -162,7 +162,6 @@ void MoeRoutedCombineReduceScatterDeviceOperation::validate_on_program_cache_mis
         ring > 1 && ring % 2 == 0 && rs.topology == ttnn::ccl::Topology::Ring,
         "moe_routed_combine_reduce_scatter: needs an even Ring (ring size {})",
         ring);
-    TT_FATAL(rs.num_workers_per_link.has_value(), "moe_routed_combine_reduce_scatter: needs num_workers_per_link");
     TT_FATAL(
         rs.barrier_semaphore.has_value() && rs.semaphore.size() >= 3,
         "moe_routed_combine_reduce_scatter: needs a barrier semaphore and 3 semaphores (got {})",
@@ -223,9 +222,7 @@ ttsl::hash::hash_t MoeRoutedCombineReduceScatterDeviceOperation::compute_program
         rs.topology,
         rs.cluster_axis,
         rs.barrier_semaphore.has_value(),
-        rs.chunks_per_sync,
         rs.num_workers_per_link,
-        rs.num_buffers_per_channel,
         t);
 }
 
@@ -234,7 +231,7 @@ ttsl::hash::hash_t MoeRoutedCombineReduceScatterDeviceOperation::compute_program
 namespace ttnn::prim {
 
 ttnn::Tensor moe_routed_combine_reduce_scatter(
-    const std::vector<ttnn::Tensor>& expert_outputs,
+    const ttnn::Tensor& expert_output,
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
     tt::tt_metal::DataType output_dtype,
@@ -243,10 +240,7 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
     const GlobalSemaphore& barrier_semaphore,
     uint32_t num_links,
-    ttnn::ccl::Topology topology,
-    std::optional<uint32_t> chunks_per_sync,
-    std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel) {
+    ttnn::ccl::Topology topology) {
     namespace pc = ttnn::operations::experimental::moe_block::per_core_routed_expert;
     using Op = pc::MoeRoutedCombineReduceScatterDeviceOperation;
     auto* device = combine_row_index.device();
@@ -255,43 +249,40 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     const auto usable_topology = ::ttnn::ccl::get_usable_topology(combine_row_index, topology, cluster_axis);
     const uint32_t ring_size = ::ttnn::ccl::get_topological_dimension(combine_row_index, cluster_axis);
     const auto sub_device_id = device->get_sub_device_ids().at(0);
+    const pc::MoeRoutedCombineDeviceOperation::operation_attributes_t combine{.output_dtype = output_dtype};
+    Op::tensor_args_t t{.expert_output = expert_output, .combine_row_index = combine_row_index, .weights = weights};
+    // ttnn.reduce_scatter's default workers for the combined tensor's size (the ring kernels need it fixed up front: it
+    // sets how many grid rows they take from the combine)
+    const uint32_t workers = ttnn::experimental::ccl::reduce_scatter_default_workers(
+        *device,
+        sub_device_id,
+        usable_topology,
+        pc::MoeRoutedCombineDeviceOperation::compute_output_specs(combine, t).compute_packed_buffer_size_bytes(),
+        num_links,
+        ring_size,
+        /*num_directions_per_link=*/2,
+        /*num_mux_cores_per_direction_per_link=*/1);
     Op::operation_attributes_t op{
-        .combine = {.output_dtype = output_dtype, .output_memory_config = dram},
-        .reduce_scatter =
-            ttnn::experimental::prim::ReduceScatterMinimalAsyncParams{
-                /*dim=*/2,
-                num_links,
-                ring_size,
-                dram,
-                dram,
-                usable_topology,
-                multi_device_global_semaphore,
-                barrier_semaphore,
-                /*using_persistent_buffers=*/false,
-                sub_device_id,
-                cluster_axis,
-                chunks_per_sync,
-                num_workers_per_link,
-                num_buffers_per_channel,
-                ttnn::ccl::resolve_fp32_acc_compute_kernel_config(std::nullopt, output_dtype),
-                device->shape(),
-                device->get_view().get_fabric_node_ids()},
-        .num_batches = num_batches};
-    Op::tensor_args_t t{.expert_outputs = expert_outputs, .combine_row_index = combine_row_index, .weights = weights};
-    if (!op.reduce_scatter.num_workers_per_link.has_value()) {
-        // ttnn.reduce_scatter's default for the combined tensor's size (the ring kernels need it fixed up front: it
-        // sets how many grid rows they take from the combine)
-        const auto spec = pc::MoeRoutedCombineDeviceOperation::compute_output_specs(op.combine, t);
-        op.reduce_scatter.num_workers_per_link = ttnn::experimental::ccl::reduce_scatter_default_workers(
-            *device,
-            sub_device_id,
-            usable_topology,
-            spec.compute_packed_buffer_size_bytes(),
+        .combine = combine,
+        .reduce_scatter = ttnn::experimental::prim::ReduceScatterMinimalAsyncParams{
+            /*dim=*/2,
             num_links,
             ring_size,
-            /*num_directions_per_link=*/2,
-            /*num_mux_cores_per_direction_per_link=*/1);
-    }
+            dram,
+            dram,
+            usable_topology,
+            multi_device_global_semaphore,
+            barrier_semaphore,
+            /*using_persistent_buffers=*/false,
+            sub_device_id,
+            cluster_axis,
+            /*chunks_per_sync=*/std::nullopt,
+            workers,
+            /*num_buffers_per_channel=*/std::nullopt,
+            ttnn::ccl::resolve_fp32_acc_compute_kernel_config(std::nullopt, output_dtype),
+            device->shape(),
+            device->get_view().get_fabric_node_ids()},
+        .num_batches = num_batches};
     return ttnn::device_operation::launch<Op>(op, t)[2];
 }
 

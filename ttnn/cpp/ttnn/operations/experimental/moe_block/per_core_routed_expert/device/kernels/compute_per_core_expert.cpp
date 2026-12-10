@@ -7,9 +7,9 @@
 // Per unit:
 //   tilize the unit's x tile-rows (bf16) into cb_x;
 //   per hidden block j (block_tiles hidden tiles): for each row tile and pair of hidden tiles one matmul over the d
-//     tiles into dest [gate h, up h, gate h+1, up h+1] (fp32 dest), the activation on the pack thread in dest, bf16
-//     hidden tiles packed out; then the down matmul of the block's hidden tiles into fp32 partials (packer L1
-//     accumulation over the blocks);
+//     tiles into dest [gate h, up h, gate h+1, up h+1] (fp32 dest), the activation on the pack thread in dest
+//     (SwiGLU-OAI: routed_expert_glu.hpp, the others: expert_activation.hpp), bf16 hidden tiles packed out; then the
+//     down matmul of the block's hidden tiles into fp32 partials (packer L1 accumulation over the blocks);
 //   the partials (unpacked straight to dest as fp32) packed untilized to bf16 rows for the writer.
 // Precision: x and the hidden activations bf16; gate / up / down accumulate in fp32.
 
@@ -24,7 +24,9 @@
 #include "api/compute/pack_untilize.h"
 #include "api/dataflow/circular_buffer.h"
 
+#include "clear_dest.hpp"
 #include "routed_expert_glu.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/expert_activation.hpp"
 
 namespace {
 
@@ -40,9 +42,9 @@ constexpr uint32_t DT = get_named_compile_time_arg_val("d_tiles");
 constexpr uint32_t NB = get_named_compile_time_arg_val("block_tiles");
 constexpr uint32_t MT = get_named_compile_time_arg_val("unit_tiles");
 constexpr uint32_t DN_CT = get_named_compile_time_arg_val("down_pack_tiles");  // down output tiles per dest acquire
-constexpr bool SWIGLU_OAI = get_named_compile_time_arg_val("swiglu_oai") != 0;
+constexpr auto ACT = static_cast<expert_activation::Kind>(get_named_compile_time_arg_val("expert_activation"));
 
-constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("num_blocks");
+constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("hidden_tiles") / NB;
 constexpr uint32_t GU_WIDTH = 2 * NB;
 constexpr uint32_t GU_TILES = DT * GU_WIDTH;
 constexpr uint32_t DN_TILES = NB * DT;
@@ -50,24 +52,16 @@ constexpr uint32_t X_MAX = MT * DT;
 constexpr uint32_t H_MAX = MT * NB;
 constexpr uint32_t P_MAX = MT * DT;
 
-#if defined(TRISC_PACK) || defined(TRISC_MATH)
-FORCE_INLINE void glu(uint32_t gate, uint32_t up, uint32_t out) {
-    ckernel::routed_expert_glu_tile<SWIGLU_OAI>(gate, up, out);
+// dest gate <- act(gate, up), up at gate + 1
+FORCE_INLINE void glu(uint32_t gate) {
+    if constexpr (ACT == expert_activation::Kind::SwigluOai) {
+        PACK((ckernel::routed_expert_glu_tile(gate, gate + 1)));
+    } else {
+        expert_activation::tile_pair<ACT>(gate);
+    }
 }
-#endif
 
 FORCE_INLINE void drain_packer() { PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::PACK)); }
-
-// dest is not cleared between kernels and the matmuls accumulate into it from their first acquire: clear both halves.
-FORCE_INLINE void clear_dest() {
-    MATH(({
-        using namespace ckernel;
-        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_1);
-        TTI_ZEROACC(p_zeroacc::CLR_ALL, 0, 0, ADDR_MOD_1, 0);
-        TTI_ZEROACC(p_zeroacc::CLR_ALL, 1, 0, ADDR_MOD_1, 0);
-        TTI_STALLWAIT(p_stall::STALL_SFPU | p_stall::STALL_SYNC, p_stall::MATH);
-    }));
-}
 
 // A value the unpack thread read from L1, given to the math and pack threads.
 FORCE_INLINE uint32_t share(uint32_t v) {
@@ -85,7 +79,11 @@ FORCE_INLINE uint32_t share(uint32_t v) {
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_gate_up, cb_hidden);
     clear_dest();
-    PACK((ckernel::routed_expert_glu_init<SWIGLU_OAI>()));
+    if constexpr (ACT == expert_activation::Kind::SwigluOai) {
+        PACK((ckernel::routed_expert_glu_init()));
+    } else {
+        expert_activation::init<ACT>();
+    }
 
     CircularBuffer cbxrm(cb_x_rm), cbgu(cb_gate_up), cbdn(cb_down), cbx(cb_x), cbh(cb_hidden), cbpart(cb_partial),
         cbout(cb_out), cbplan(cb_plan);
@@ -136,8 +134,8 @@ void kernel_main() {
                     tile_regs_commit();
                     tile_regs_wait();
                     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-                    PACK((glu(0, 1, 0)));
-                    PACK((glu(2, 3, 2)));
+                    glu(0);
+                    glu(2);
                     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
                     pack_tile<true>(0, cb_hidden, m * NB + 2 * s);
                     pack_tile<true>(2, cb_hidden, m * NB + 2 * s + 1);

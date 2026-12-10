@@ -260,7 +260,6 @@ void py_module(nb::module_& mod) {
     deepseek_prefill::detail::bind_combine(mod);
     deepseek_prefill::detail::bind_routed_expert_ffn(mod);
     deepseek_prefill::detail::bind_unified_routed_expert_ffn(mod);
-    deepseek_prefill::detail::bind_per_core_routed_expert_ffn(mod);
     // (moe_block's per-core MoE ops: bound after the RoutedExpertActivation enum, their default activation's type)
     {
         auto moe_block_module = nb::borrow<nb::module_>(mod.attr("moe_block"));

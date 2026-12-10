@@ -5,8 +5,8 @@
 // moe_routed_combine, compute, on the matrix unit. Per token tile (reader_moe_routed_combine.cpp): the tile's routed
 // rows packed densely into K tiles of 32 rows (zero rows after the last), and per pair tile q the weight matrix
 // W_q [32 tokens, 32] (each routed row's fp32 weight at (its token, its row); 19 bits in the source register).
-// Per output column block the rows are tilized (per expert output s, the kq pair tiles: K tile s kq + q), then
-// out = sum over the K tiles of W_q @ Y, HiFi4, fp32 dest; packed to the output format.
+// Per output column block the kq pair tiles' rows are tilized, then out = sum over them of W_q @ Y_q, HiFi4, fp32 dest;
+// packed to the output format.
 
 #include <cstdint>
 
@@ -26,14 +26,12 @@ constexpr uint32_t cb_y = get_named_compile_time_arg_val("cb_y");
 constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
 constexpr uint32_t DT = get_named_compile_time_arg_val("d_tiles");
 constexpr uint32_t DB = get_named_compile_time_arg_val("block_tiles");     // output tiles per acquire: dest 0 .. DB - 1
-constexpr uint32_t Q_MAX = get_named_compile_time_arg_val("max_choices");  // K tiles at most (top_k x slices)
-constexpr uint32_t K = get_named_compile_time_arg_val("top_k");
-constexpr uint32_t S = get_named_compile_time_arg_val("num_slices");
+constexpr uint32_t K = get_named_compile_time_arg_val("top_k");            // pair tiles at most
 constexpr uint32_t num_units = get_named_compile_time_arg_val("num_units");
 constexpr uint32_t num_batches = get_named_compile_time_arg_val("num_batches");
 constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
 constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
-constexpr uint32_t Y_PAGES = Q_MAX * DB;
+constexpr uint32_t Y_PAGES = K * DB;
 constexpr uint32_t W_PAGES = K;  // per pair tile its W
 
 }  // namespace
@@ -57,7 +55,6 @@ void kernel_main() {
         MATH(kq = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
         PACK(kq = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
         cbmeta.pop_front(1);
-        const uint32_t kt = S * kq;
 
         cbw.wait_front(W_PAGES);
         for (uint32_t b = 0; b < DT / DB; ++b) {
@@ -65,9 +62,9 @@ void kernel_main() {
             pack_reconfig_data_format(cb_y);
             tilize_init(cb_rows, DB, cb_y);
             cby.reserve_back(Y_PAGES);  // constant blocks: the ring never splits one
-            for (uint32_t k = 0; k < kt; ++k) {
+            for (uint32_t q = 0; q < kq; ++q) {
                 cbrows.wait_front(DB);
-                tilize_block(cb_rows, DB, cb_y, 0, k * DB);
+                tilize_block(cb_rows, DB, cb_y, 0, q * DB);
                 cbrows.pop_front(DB);
             }
             tilize_uninit(cb_rows, cb_y);
@@ -79,10 +76,9 @@ void kernel_main() {
             matmul_init(cb_weights, cb_y);
             cbo.reserve_back(DB);
             tile_regs_acquire();
-            for (uint32_t k = 0; k < kt; ++k) {
-                const uint32_t q = k % kq;
+            for (uint32_t q = 0; q < kq; ++q) {
                 for (uint32_t i = 0; i < DB; ++i) {
-                    matmul_tiles(cb_weights, cb_y, q, k * DB + i, i);
+                    matmul_tiles(cb_weights, cb_y, q, q * DB + i, i);
                 }
             }
             tile_regs_commit();

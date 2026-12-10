@@ -74,13 +74,15 @@ def setup(mesh_device, zipf, seed=3):
     w_gate = (torch.randn(EXPERTS, D, HIDDEN, generator=gen) * D**-0.5).bfloat16()
     w_up = (torch.randn(EXPERTS, D, HIDDEN, generator=gen) * D**-0.5).bfloat16()
     w_down = (torch.randn(EXPERTS, HIDDEN, D, generator=gen) * HIDDEN**-0.5).bfloat16()
+    x = torch.randn(GROUPS * n, D, generator=gen).bfloat16()
     inputs = {
-        "x": dev(torch.randn(GROUPS * n, D, generator=gen).bfloat16(), ttnn.bfloat16),
+        "x": dev(x, ttnn.bfloat16),
+        "x_packed": ttnn.experimental.moe_block.moe_pack_rows(dev(x, ttnn.bfloat16, ttnn.TILE_LAYOUT)),
         "offsets": row([e * n for e in range(EXPERTS)]),
         "counts": row(counts),
         "table": row(list(range(EXPERTS))),
         "x_row_index": row(row_index.tolist()),
-        "w": [dev(w, ttnn.bfloat16, ttnn.TILE_LAYOUT) for w in (w_gate, w_up, w_down)],
+        "w_down": dev(w_down, ttnn.bfloat16, ttnn.TILE_LAYOUT),
         # gate / up blocked [E, H / 128, d, 128]: each 4-tile hidden block contiguous
         "w_blocked": [
             dev(
@@ -93,25 +95,23 @@ def setup(mesh_device, zipf, seed=3):
         "w_lists": [
             [dev(w[e], ttnn.bfloat16, ttnn.TILE_LAYOUT) for e in range(EXPERTS)] for w in (w_gate, w_up, w_down)
         ],
-        "output": dev(torch.zeros(EXPERTS * n, D).bfloat16(), ttnn.bfloat16),
     }
     return inputs, counts
 
 
-def per_core_call(t, fidelity, blocked=True):
-    weights = [*t["w_blocked"], t["w"][2]] if blocked else t["w"]
+def per_core_call(t, fidelity):
     cfg = ttnn.WormholeComputeKernelConfig(math_fidelity=fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
     return lambda: ttnn.experimental.moe_block.per_core_routed_expert_moe(
-        t["x"],
+        t["x_packed"],
         t["offsets"],
         t["counts"],
         t["table"],
-        *weights,
+        *t["w_blocked"],
+        t["w_down"],
         TOKENS_PER_GROUP,
+        x_row_index=t["x_row_index"],
         compute_kernel_config=cfg,
         activation=ttnn.RoutedExpertActivation.SwiGluOai,
-        x_row_index=t["x_row_index"],
-        output=t["output"],
     )
 
 
@@ -142,7 +142,6 @@ def test_per_core_routed_expert_perf(mesh_device, device_params, zipf):
     res = {"rows": sum(counts), "max_rows": max(counts), "row_tiles": sum((c + 31) // 32 for c in counts)}
     res["per_core_hifi2_ms"] = traced_ms(mesh_device, per_core_call(t, ttnn.MathFidelity.HiFi2))
     res["per_core_lofi_ms"] = traced_ms(mesh_device, per_core_call(t, ttnn.MathFidelity.LoFi))
-    res["per_core_hifi2_unblocked_ms"] = traced_ms(mesh_device, per_core_call(t, ttnn.MathFidelity.HiFi2, False))
     res["unified_lofi_ms"] = traced_ms(mesh_device, unified_call(t))
     logger.info(f"PER-CORE EXPERTS zipf {zipf}: {res}")
     assert res["per_core_lofi_ms"] < res["unified_lofi_ms"], res
