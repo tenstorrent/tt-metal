@@ -24,7 +24,7 @@ class DataCopyGolden(Golden):
     def tile_grid(
         self, layout: FoldLayout, operand_tiles: Sequence[int]
     ) -> Tuple[int, int]:
-        """One output tile per input tile. A copy folds nothing into Dest."""
+        """One output tile per input tile."""
         if layout.num_tiles_per_output != 1:
             raise ValueError(
                 f"{type(self).__name__} copies each tile on its own and does "
@@ -34,9 +34,7 @@ class DataCopyGolden(Golden):
         return super().tile_grid(layout, operand_tiles)
 
     def build_chain(self, cfg: OpConfig) -> Chain:
-        # A 32-bit input at dest_acc=Yes is written straight to Dest and never
-        # reaches a src register. Through SrcA a Float32 would be cut to the
-        # src family's mantissa and an Int32 refused outright.
+        # A 32-bit input at dest_acc=Yes skips SrcA, which would truncate it.
         direct = unpacks_to_dest(
             cfg.in_formats[0], cfg.dest_format in DEST_32_BIT_FORMATS
         )

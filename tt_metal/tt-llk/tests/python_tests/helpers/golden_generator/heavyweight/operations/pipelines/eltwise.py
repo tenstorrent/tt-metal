@@ -65,7 +65,7 @@ class EltwiseBinaryGolden(Golden):
             self.blocks.fpu_warn_split_unmodelled(self.op_name)
 
     def build_chain(self, cfg: OpConfig) -> Chain:
-        """Output tile ``t`` folds input tiles ``t * depth`` onward into ``Dest(t)``."""
+        """Output tile ``t`` folds input tiles from ``t * depth`` into ``Dest(t)``."""
         depth = cfg.tiles_per_output
         chain = Chain()
         for out in range(cfg.output_tiles):
@@ -82,11 +82,7 @@ class EltwiseBinaryGolden(Golden):
     def _math_steps(
         self, chain: Chain, cfg: OpConfig, *, accumulate: bool, dest: Dest
     ) -> Chain:
-        """The maths for one input tile into `dest`, appended to `chain`.
-
-        Accumulates into Dest when this is not the block's first tile, or when
-        a phase has already written Dest.
-        """
+        """Append the maths for one input tile into `dest`."""
         if self.models_fidelity(cfg):
             srcA_format, srcB_format = self.src_formats(cfg)
             for phase in self.blocks.fpu_phases(

@@ -85,11 +85,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class MatmulLayout:
-    """A is ``rt_dim x kt_dim`` tiles and B ``kt_dim x ct_dim``.
-
-    Each operand is row-major over its tile grid, the order ``tilize_block``
-    writes.
-    """
+    """A is ``rt_dim x kt_dim`` tiles and B ``kt_dim x ct_dim``, both row-major."""
 
     rt_dim: int = 1
     ct_dim: int = 1
@@ -153,7 +149,7 @@ class MatmulGolden(Golden):
     def tile_grid(
         self, layout: MatmulLayout, operand_tiles: Sequence[int]
     ) -> Tuple[int, int]:
-        """K tiles fold into each of the ``rt_dim * ct_dim`` output tiles."""
+        """``kt_dim`` tiles fold into each of ``rt_dim * ct_dim`` outputs."""
         rt, ct, kt = layout.rt_dim, layout.ct_dim, layout.kt_dim
         if min(rt, ct, kt) <= 0:
             raise ValueError(
@@ -170,11 +166,7 @@ class MatmulGolden(Golden):
     def build_chain(self, cfg: OpConfig) -> Chain:
         """Output tile ``(r, c)`` is ``sum_k A(r, k) @ B(k, c)``, folded in Dest.
 
-        A's tile ``(r, k)`` is ``r * kt + k`` and B's ``(k, c)`` is
-        ``k * ct + c``, the indices ``_llk_unpack_matmul_`` is called with. The
-        kernel calls ``_llk_math_matmul_block_`` once per K tile, and each call
-        runs the whole fidelity MOP on every output tile. So K tile is the
-        outermost loop and Dest is rounded after every MVMUL, never per K tile.
+        K tile is the outer loop, as in the kernel, and every Dest write rounds.
         """
         ct, kt = cfg.layout.ct_dim, cfg.tiles_per_output
         unpack = {Reg.SRC_A: self.l1_to_srcA, Reg.SRC_B: self.l1_to_srcB}
@@ -201,11 +193,7 @@ class MatmulGolden(Golden):
     def _k_tile_steps(
         self, chain: Chain, cfg: OpConfig, k_tile: int, dest: Dest
     ) -> None:
-        """The Dest writes of one K tile: one per (phase, K face).
-
-        Only the first write of the first K tile replaces Dest. Every later one
-        accumulates onto a Dest already rounded to its storage format.
-        """
+        """One Dest write per (phase, K face). Only the very first one replaces Dest."""
         # A single-K-tile chain keeps its unprefixed step names.
         prefix = f"t{k_tile}" if cfg.tiles_per_output > 1 else ""
         if self.models_fidelity(cfg):
