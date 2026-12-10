@@ -7776,7 +7776,11 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     The rest of the candidates are skipped by their whole-run bound. The driver is still the count of near-tied
     candidates (whole-run bound below the best); CMO's compute removes the 1x1 picks and leaves more ties on the QB2 dies
     (p03t06 d1-d3 33-37 % of the requests simulated, round 10 25-30 %). Over the 5 s target except p01t06 d1 / p03t06 d0.
-    Device check on QB2: exabox 270443 (p03t06 d0-d3), queued.
+    **QB2 picks measured (exabox 270443, p03t06, cmp4.py sustained, ABBA, us):** d0 pcn 108 ibw 1 1x4 tt 860.4 vs tt
+    928.6 (0.927; priced 834.6, -3.0 %), d1 pcn 42 ibw 1 1x2 amm 830.7 vs 887.2 (0.936; 819.6, -1.3 %), d2 pcn 27 ibw 2
+    1x3 amm 850.2 vs 888.2 (0.957; 819.3, -3.6 %), d3 pcn 34 ibw 1 1x2 tt 849.6 vs 887.7 (0.957; 822.4, -3.2 %); every
+    pick also beats pcn 45 ibw 1 (857.5-911.2) and pcn 20 ibw 8 (876.3-906.3) on its die. With the Galaxy picks below,
+    il_head is at or under tt on every die measured (0.927-0.957).
   - **Galaxy picks measured (exabox 270543, a09u20: device 1 has chip 0's harvest (mask 0x3ffb), device 22 chip 1's
     (0x1fff); cmp4.py sustained, ABBA, us; priced = the request price at 1.349 GHz).** Chip 0's harvest: n81 (pcn 81 ibw
     1 1x3 tt, its pick) 836.0 vs tt 876.8 (0.953; priced 809.1, -3.2 %), n93 860.7 (863.1), p45 857.1 (877.9). Chip 1's
