@@ -39,6 +39,68 @@ WARM_REFERENCES = ((2048, 2048), (1024, 1008), (64, 64))
 GROUP_NORM_MAX_BLOCK_ROWS = 64
 # Decoder conv DRAM slices by mesh shape and per-device input (h, w, in, out); conv2d picks the others' slicing
 DECODER_SLICE_PARAMS = {mesh_shape: {(130, 258, 512, 512): 2} for mesh_shape in ((4, 8), (4, 2))}
+# (in, out) channels of the decoder's 3 x 3 convs per level, from the image's resolution to the latent's
+DECODER_CONVS_PER_LEVEL = (
+    ((256, 256), (256, 128), (128, 128), (128, 3)),
+    ((512, 512), (512, 256), (256, 256)),
+    ((512, 512),),
+    ((32, 512), (512, 512)),
+)
+# Decoder convs with their own activation rows per core, by per-device input (h, w, in, out); the others take 64
+DECODER_CONV_ACT_BLOCK_H = {(130, 258, 512, 512): 128}
+# Decoder convs whose double-buffered program clashes with the resident DiT's L1
+DECODER_SINGLE_BUFFER_CONVS = frozenset({(130, 258, 256, 128)})
+# Full-K weights plus the activation block a core can hold next to the resident DiT
+CONV_FULL_K_L1_BYTES = 1_350_000
+# Per-device input pixels from which a conv whose full-K weights do not fit runs as output-channel slices that do
+OUT_CHANNEL_SPLIT_MIN_PIXELS = 100_000
+
+
+def _full_k_fits(cin: int, cout: int) -> bool:
+    return 2 * 9 * cin * (cout + 64) <= CONV_FULL_K_L1_BYTES
+
+
+def decoder_conv_params(
+    sizes, h_factor: int, w_factor: int
+) -> tuple[dict[tuple[int, int, int, int], dict], dict[tuple[int, int, int, int], int]]:
+    """Conv2dConfig fields and output-channel slices of the decoder's convs at square outputs of each size, by
+    per-device input: 64 activation rows per core (DECODER_CONV_ACT_BLOCK_H has the exceptions), double-buffered
+    activations and weights, and the full inner dimension height-sharded where a conv's full-K weights fit in L1.
+    Where they do not, large inputs run as output-channel slices whose weights fit, small ones block-shard."""
+    configs, splits = {}, {}
+    for size in sizes:
+        h = w = size
+        for level in DECODER_CONVS_PER_LEVEL:
+            local_h = h // h_factor + 2 if h_factor > 1 else h
+            local_w = w // w_factor + 2 if w_factor > 1 else w
+            for cin, cout in level:
+                shape = (local_h, local_w, cin, cout)
+                fits = _full_k_fits(cin, cout)
+                parts = 1
+                if not fits and local_h * local_w >= OUT_CHANNEL_SPLIT_MIN_PIXELS:
+                    parts = next(
+                        (
+                            n
+                            for n in (2, 4, 8, 16)
+                            if cout % n == 0 and cout // n >= 32 and _full_k_fits(cin, cout // n)
+                        ),
+                        1,
+                    )
+                full_k = fits or parts > 1
+                double_buffer = shape not in DECODER_SINGLE_BUFFER_CONVS
+                configs[shape] = {
+                    "act_block_h_override": DECODER_CONV_ACT_BLOCK_H.get(shape, 64),
+                    "enable_act_double_buffer": double_buffer,
+                    "enable_weights_double_buffer": double_buffer,
+                    "full_inner_dim": full_k,
+                    "shard_layout": (
+                        ttnn.TensorMemoryLayout.HEIGHT_SHARDED if full_k else ttnn.TensorMemoryLayout.BLOCK_SHARDED
+                    ),
+                }
+                if parts > 1:
+                    splits[shape] = parts
+            h, w = h // 2, w // 2
+    return configs, splits
 
 
 class KleinVaeDecoder(Flux2VaeDecoder):
@@ -134,7 +196,13 @@ class Flux3KleinVae:
 
         parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=None, h_axis=h_axis, w_axis=tp_axis)
         self._decoder = KleinVaeDecoder(parallel_config=parallel, use_conv3d=False, **common)
-        configure_conv2d(self._decoder, slice_params=DECODER_SLICE_PARAMS)
+        conv_configs, conv_splits = decoder_conv_params(sizes, self._decoder._ctx.h_factor, self._decoder._ctx.w_factor)
+        configure_conv2d(
+            self._decoder,
+            slice_params=DECODER_SLICE_PARAMS,
+            conv_config_params={mesh_shape: conv_configs},
+            out_channel_split_params={mesh_shape: conv_splits},
+        )
         # Their own cache subfolders: a cache of B's earlier decoder ("vae") or encoders has other parameter names
         load(self._decoder, parallel, "vae_decoder")
         self._decoder.warm_sdpa((size, size) for size in sizes)
