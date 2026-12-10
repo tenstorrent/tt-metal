@@ -219,7 +219,10 @@ repos:
           scripts/(test_)?check_ttnn_tests_do_not_import_shared_helpers\.py|
           tt_metal/tt-llk/infra/check_dest_to_src_wait\.py|
           tt_metal/tt-llk/infra/check_mutex_balance\.py|
-          tt_metal/tt-llk/infra/tests/test_check_dest_to_src_wait\.py
+          tt_metal/tt-llk/infra/tests/test_check_dest_to_src_wait\.py|
+          \.pre-commit-config\.yaml|
+          ttnn/.*\.(py|ipynb)|
+          models/.*\.(py|ipynb)
         )$
 - repo: local
   hooks:
