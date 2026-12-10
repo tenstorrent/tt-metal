@@ -4,8 +4,10 @@
 
 // The router view: one router's facts and activity, then its channels VC by VC. Each sender and receiver card shows
 // its ring buffer's slots and what capture read about them: free slots or packets held, packets not credited back
-// yet, the credit counters the channel's credits come through, and the connection. The capture gives counts, not
-// which slots hold a packet, so every slot is drawn the same and the counts are shown beside them.
+// yet, the credit counters the channel's credits come through, and the connection. On a router built with the channel
+// progress log (TT_METAL_FABRIC_ENABLE_CHANNEL_PROGRESS_LOG), decode says which slots hold a packet (channel.slots),
+// and each slot is shaded by its state. Without it the capture gives counts only, so every slot is drawn the same and
+// the counts are shown beside them.
 
 import { DIRECTION_NAMES, DIRECTION_WORDS, VERDICT_DESCRIPTIONS, liveDirectionsOnVc } from "./capture_model.js";
 import { element, formatCount, formatDuration, formatHex } from "./format.js";
@@ -19,6 +21,8 @@ import { renderRoutingTable } from "./routing_table_view.js";
  * @typedef {import("./decoded_types.js").CreditCounterArray} CreditCounterArray
  * @typedef {import("./decoded_types.js").CreditMode} CreditMode
  * @typedef {import("./decoded_types.js").EthChanDirections} EthChanDirections
+ * @typedef {import("./decoded_types.js").SlotState} SlotState
+ * @typedef {import("./decoded_types.js").SlotsUnknownReason} SlotsUnknownReason
  *
  * @typedef {import("./model_types.js").CaptureModel} CaptureModel
  * @typedef {import("./model_types.js").ChannelCreditModel} ChannelCreditModel
@@ -30,6 +34,7 @@ import { renderRoutingTable } from "./routing_table_view.js";
  * @typedef {import("./model_types.js").SenderChannelModel} SenderChannelModel
  * @typedef {import("./model_types.js").ShownPacketPath} ShownPacketPath
  * @typedef {import("./model_types.js").SlotHeaderModel} SlotHeaderModel
+ * @typedef {import("./model_types.js").SlotRing} SlotRing
  */
 
 /** @type {Record<Exclude<ChannelStatus, "active">, string>} */
@@ -39,6 +44,26 @@ const CHANNEL_STATUS_NOTES = {
     trimmed: "The channel trimming profile turned this channel off, so it has no slots.",
 };
 
+// What each slot state means: [label, the CSS class it's shaded with]. A slot decode counts as both pending and held
+// (the ring's overlap) gets both classes, and is striped.
+/** @type {Record<SlotState, [string, "free" | "pending" | "held"]>} */
+const SLOT_STATES = {
+    free: ["free", "free"],
+    written_not_sent: ["written, not sent", "pending"],
+    sent_awaiting_credit: ["sent, awaiting credit", "held"],
+    arrived_not_sent_on: ["arrived, not sent on", "pending"],
+    sent_on_awaiting_credit: ["sent on, awaiting credit", "held"],
+};
+
+/** @type {Record<SlotsUnknownReason, string>} */
+const SLOTS_UNKNOWN_NOTES = {
+    status_unread: "capture has no read of the ERISC's edm_status, so the log can't be trusted to be from this run",
+    not_started: "the ERISC hasn't reported STARTED, so the log holds nothing from this run yet",
+    log_unread: "capture has no read of the channel progress log",
+    register_unread: "capture has no read of the channel's count register",
+    count_out_of_range: "the channel's count register reads above its slots",
+    next_slot_outside_ring: "the log's next slot isn't one of this channel's slots",
+};
 // What a receiver's count means under each of its VC's credit modes.
 /** @type {Record<CreditMode, string>} */
 const RECEIVER_CREDIT_MODE_NOTES = {
@@ -145,6 +170,11 @@ function renderFacts(model, router, onSelectRouter) {
         ["Link", linkNotes.filter(Boolean).join(", ") || "none"],
         ["Capture", `${router.captureStatus.replace("_", " ")}${regions ? ` (${regions} regions)` : ""}`],
     ];
+    if (router.progressLogEnabled !== null) {
+        facts.push(["Progress log", router.progressLogEnabled
+            ? "on: each channel's slots are shaded by state"
+            : "off: slots show counts only (TT_METAL_FABRIC_ENABLE_CHANNEL_PROGRESS_LOG)"]);
+    }
     if (router.chip.localSync?.masterPath === router.path) facts.push(["Local sync", "master for its chip"]);
     return element("dl", { className: "facts" }, facts.map(([label, value]) => element("div", {}, element("dt", {}, label), element("dd", {}, value))));
 }
@@ -353,6 +383,19 @@ function renderSender(model, router, channel, callbacks) {
         const { label, value, note } = describeCredit(model, router, credit);
         rows.push([label, value, note]);
     }
+    const slots = channel.slots;
+    if (slots?.record) {
+        const { record } = slots;
+        const firstLevelAck = slots.credit_mode === "first_level_ack";
+        /** @type {readonly ["first_level_acked" | "completed", "first_level_acked" | "completed"]} */
+        const [creditName, otherName] = firstLevelAck ? ["first_level_acked", "completed"] : ["completed", "first_level_acked"];
+        rows.push(["Logged progress", keyValueList([
+            ["sent", record.sent],
+            [creditName, element("b", {}, String(record[creditName]))],
+            [otherName, record[otherName]],
+            ["next_slot_addr", formatHex(record.next_slot_addr)],
+        ]), `the channel progress log: packets sent over Ethernet, and the credits that free them, which come at ${firstLevelAck ? "first-level ack" : "completion"} here. sent less the bold count is the slots sent and still held.`]);
+    }
     if (connection || connectionInfo) {
         const connectedName = producer?.kind === "worker" ? "worker" : producerName ?? "producer";
         rows.push(["Producer connection", keyValueList([
@@ -460,6 +503,15 @@ function renderReceiver(model, router, channel, callbacks) {
     } else if (packetsSent) {
         rows.push(["Packets sent", String(packetsSent.count), null]);
     }
+    const slots = channel.slots;
+    if (slots?.record) {
+        const { record } = slots;
+        rows.push(["Logged progress", keyValueList([
+            ["next_index", record.next_index],
+            ["uncredited", element("b", {}, String(record.uncredited))],
+            ["packets_ready", record.packets_ready],
+        ]), `the channel progress log: the oldest packet not sent on yet, the slots sent on but not credited back to the peer, and${slots.credit_mode === "first_level_ack" ? " the slots acked but not sent on" : " the router's copy of pkts_sent"}.`]);
+    }
     if (groupSize !== null) rows.push(["Completion group", `${groupSize} slot${groupSize === 1 ? "" : "s"}`, "credits go back to the peer a group at a time"]);
     rows.push(["Credits sent to peer", renderCreditsToPeer(model, router, vc),
         "per sender channel of the peer: the running total of its packets this receiver has finished with (completed) or acked, beside the peer's copy of the same total. Hover a line for the counters."]);
@@ -532,9 +584,12 @@ function renderDownstreamEdges(model, router, vc, onSelectRouter) {
         })));
 }
 
-// One box per slot. Capture has counts, not which slots hold a packet, so every slot with a header is drawn alike; a
-// slot never written (its header all zeros) is hollow. Hovering a slot shows its address and the header last written
-// to it, which may be from a packet long gone; clicking it opens that header and its path below the slots.
+// One box per slot. With the channel progress log, the slots are laid out as a ring (renderSlotRing): shaded by the
+// states decode gives them (channel.slots.state when it's a slot_ring), striped when a slot has two, with the pointers
+// and each run's state and count under them. Without it, capture has counts, not which slots hold a packet, so the
+// slots are drawn in order, alike, and a slot never written (its header all zeros) is hollow. Hovering a slot shows
+// its address, its state and the header last written to it, which may be from a packet long gone; clicking it opens
+// that header and its path below the slots.
 /**
  * @param {CaptureModel} model
  * @param {RouterModel} router
@@ -560,6 +615,11 @@ function renderSlotStrip(model, router, slotChannel, { onSelectRouter, onShowPat
     /** @param {number} index */
     const addressOf = (index) => ringBuffer.def.address + index * slotBytes;
     const channelLabel = `${router.path} ${slotChannel.kind} ${slotChannel.vc} ${slotChannel.name}`;
+    const slotState = slotChannel.slots?.state ?? null;
+    const ring = slotState !== null && typeof slotState !== "string" ? slotState : null;
+    const unknownReason = typeof slotState === "string" ? slotState : null;
+    /** @param {number} index @returns {SlotState[]} */
+    const statesOf = (index) => ring?.states[index] ?? [];
 
     // Opens slot `index`, or closes it when it's already open.
     /** @param {number} index */
@@ -579,25 +639,141 @@ function renderSlotStrip(model, router, slotChannel, { onSelectRouter, onShowPat
 
     for (let index = 0; index < slotCount; index++) {
         const slotHeader = slotHeaders[index] ?? null;
-        const slot = element("button", { type: "button", className: slotHeader ? "slot" : "slot never-written", ariaLabel: `Slot ${index}` });
+        const states = statesOf(index);
+        const classes = ["slot", ...slotStateClasses(states)];
+        if (!slotHeader && !ring) classes.push("never-written");
+        const slot = element("button", { type: "button", className: classes.join(" "), ariaLabel: `Slot ${index}` });
         slot.setAttribute("aria-pressed", "false");
         const describe = () => {
-            readout.textContent = `Slot ${index} of ${slotCount} · ${formatHex(addressOf(index))} · ${describeSlotHeader(slotHeader)}`;
+            const stateText = ring ? ` · ${describeSlotStates(states)}` : "";
+            readout.textContent = `Slot ${index} of ${slotCount} · ${formatHex(addressOf(index))}${stateText} · ${describeSlotHeader(slotHeader)}`;
         };
         slot.addEventListener("pointerenter", describe);
         slot.addEventListener("focus", describe);
         slot.addEventListener("click", () => openSlot(index));
         slotButtons.push(slot);
-        strip.append(slot);
     }
+    if (!ring) strip.append(...slotButtons);
     return element("div", { className: "slot-block" },
-        element("p", { className: "column-title" }, "Slots"), strip,
+        element("p", { className: "column-title" }, "Slots"),
+        renderSlotsUnknown(unknownReason),
+        ring ? renderSlotRing(slotChannel.kind, ring, slotButtons) : strip,
         element("p", { className: "slots-caption" },
             `${slotCount} slots × ${slotBytes.toLocaleString("en-US")} B = ${(slotCount * slotBytes).toLocaleString("en-US")} B at ${formatHex(ringBuffer.def.address)}`,
-            neverWritten ? ` · ${neverWritten} never written (hollow)` : ""),
+            !ring && neverWritten ? ` · ${neverWritten} never written (hollow)` : ""),
         readout,
         detail,
         renderHeaderSummary(model, slotHeaders, onSelectRouter));
+}
+
+// The CSS classes a slot is shaded with: state-pending, state-held, state-overlap (both, striped), or state-free.
+/** @param {SlotState[]} states @returns {string[]} */
+function slotStateClasses(states) {
+    const kinds = new Set(states.map((state) => SLOT_STATES[state][1]));
+    if (kinds.has("pending") && kinds.has("held")) return ["state-overlap"];
+    return [...kinds].map((kind) => `state-${kind}`);
+}
+
+/** @param {SlotState[]} states @returns {string} */
+function describeSlotStates(states) {
+    if (!states.length) return "state not known";
+    const text = states.map((state) => SLOT_STATES[state][0]).join(" and ");
+    return states.length > 1 ? `${text}: counted as both` : text;
+}
+
+// Why decode couldn't tell the slots' states, on a router with the log on. Nothing otherwise.
+/** @param {SlotsUnknownReason | null} reason @returns {HTMLParagraphElement | null} */
+function renderSlotsUnknown(reason) {
+    if (!reason) return null;
+    return element("p", { className: "slots-caption slot-states-unknown" },
+        `Slot states not known: ${SLOTS_UNKNOWN_NOTES[reason]}`);
+}
+
+// The pointers drawn under a ring, by channel kind: each one's name, where it is, and what it means. Held slots end
+// just before next_slot, pending ones start at it.
+/**
+ * @param {"sender" | "receiver"} kind
+ * @param {SlotRing} ring
+ * @returns {{ name: string, slot: number, note: string }[]}
+ */
+function findSlotPointers(kind, ring) {
+    const depth = ring.states.length;
+    /** @param {number} offset @returns {number} */
+    const at = (offset) => ((ring.next_slot + offset) % depth + depth) % depth;
+    if (kind === "sender") {
+        return [
+            { name: "credit", slot: at(-ring.held), note: "the oldest slot still held: freed when the peer credits it" },
+            { name: "send", slot: ring.next_slot, note: "the next slot the router sends over Ethernet" },
+            { name: "write", slot: at(ring.pending), note: "where the producer writes its next packet" },
+        ];
+    }
+    return [
+        { name: "credit", slot: at(-ring.held), note: "the oldest slot not credited back to the peer yet" },
+        { name: "head", slot: ring.next_slot, note: "the oldest packet not sent on: the one the receiver works on next" },
+        { name: "arrive", slot: at(ring.pending), note: "where the peer's next packet lands" },
+    ];
+}
+
+// The slots in ring order from the oldest held slot: slot numbers above, each slot shaded by its states, the pointers
+// under the slot each points at, and under each run of slots in the same states, what they are and how many.
+// `slotButtons` holds each slot's button, by slot index.
+/**
+ * @param {"sender" | "receiver"} kind
+ * @param {SlotRing} ring
+ * @param {HTMLButtonElement[]} slotButtons
+ * @returns {HTMLDivElement}
+ */
+function renderSlotRing(kind, ring, slotButtons) {
+    const depth = ring.states.length;
+    const start = ((ring.next_slot - ring.held) % depth + depth) % depth;
+    const order = Array.from({ length: depth }, (_, position) => (start + position) % depth);
+    const grid = element("div", { className: "slot-ring", role: "group", ariaLabel: "Slots, oldest held first" });
+    grid.style.setProperty("--slot-count", String(depth));
+    /**
+     * @template {HTMLElement} T
+     * @param {T} node
+     * @param {number} column
+     * @param {number} row
+     * @param {number} [span]
+     * @returns {T}
+     */
+    const place = (node, column, row, span = 1) => {
+        node.style.gridColumn = `${column} / span ${span}`;
+        node.style.gridRow = String(row);
+        return node;
+    };
+    /** @type {Map<number, { name: string, slot: number, note: string }[]>} */
+    const pointersBySlot = new Map();
+    for (const pointer of findSlotPointers(kind, ring)) {
+        pointersBySlot.set(pointer.slot, [...(pointersBySlot.get(pointer.slot) ?? []), pointer]);
+    }
+    order.forEach((slot, position) => {
+        const column = position + 1;
+        grid.append(place(element("span", { className: "slot-number" }, `slot ${slot}`), column, 1));
+        grid.append(place(slotButtons[slot], column, 2));
+        const pointers = pointersBySlot.get(slot) ?? [];
+        if (pointers.length) {
+            grid.append(place(element("span", { className: "slot-pointers" }, pointers.map((pointer) =>
+                element("span", { className: "slot-pointer", title: pointer.note }, "▲ ", pointer.name))), column, 3));
+        }
+    });
+    // Runs of slots in the same states, in ring order.
+    /** @param {number} position @returns {string} */
+    const stateKey = (position) => ring.states[order[position]].join("+");
+    let runStart = 0;
+    for (let position = 1; position <= depth; position++) {
+        if (position < depth && stateKey(position) === stateKey(runStart)) continue;
+        const states = ring.states[order[runStart]];
+        const count = position - runStart;
+        const label = describeSlotStates(states);
+        grid.append(place(element("span", { className: `slot-run ${slotStateClasses(states).join(" ")}` },
+            element("span", {}, label.charAt(0).toUpperCase() + label.slice(1)),
+            element("span", { className: "faint" }, formatCount(count, "slot"))), runStart + 1, 4, count));
+        runStart = position;
+    }
+    return element("div", { className: "slot-ring-holder" }, grid,
+        ring.overlap ? element("p", { className: "slots-caption slot-states-unknown" },
+            `${formatCount(ring.overlap, "slot")} counted as both: the log and the count register disagree`) : null);
 }
 
 /** @param {SlotHeaderModel | null} slotHeader @returns {string} */

@@ -439,6 +439,8 @@ export interface RouterFields {
     code_profiling: L1 | null;
     channel_trimming_capture_enabled: boolean;
     channel_trimming_capture: L1 | null;
+    channel_progress_log_enabled: boolean;
+    channel_progress_log: L1 | null;
     local_handshake_master: boolean;
     handshake_enabled: boolean;
     context_switch_enabled: boolean;
@@ -484,7 +486,7 @@ export interface FindingRecord {
     message: string;
 }
 
-export type FindingCode = "router_not_read" | "l1_read_failed" | "register_read_failed" | "round_read_failed" | "core_mismatch" | "router_not_in_manifest" | "register_not_captured" | "outside_captured_l1" | "type_larger_than_element" | "unknown_enumerator" | "stream_count_out_of_range" | "uncredited_at_peer_negative" | "connected_not_live" | "live_not_connected" | "routing_table_copies_differ" | "routing_table_identity_mismatch" | "routing_table_shape_mismatch" | "routing_table_shape_invalid" | "routing_table_mesh_members_differ";
+export type FindingCode = "router_not_read" | "l1_read_failed" | "register_read_failed" | "round_read_failed" | "core_mismatch" | "router_not_in_manifest" | "register_not_captured" | "outside_captured_l1" | "type_larger_than_element" | "unknown_enumerator" | "stream_count_out_of_range" | "uncredited_at_peer_negative" | "slot_counts_over_depth" | "progress_log_next_slot_outside_ring" | "connected_not_live" | "live_not_connected" | "routing_table_copies_differ" | "routing_table_identity_mismatch" | "routing_table_shape_mismatch" | "routing_table_shape_invalid" | "routing_table_mesh_members_differ";
 
 export type FindingSeverity = "error" | "warning" | "info";
 
@@ -557,6 +559,7 @@ export interface DecodedRouterData {
     arch_areas: Record<string, { kind: "decoded_active"; full: DecodedRead | null; rounds: DecodedRoundRead[] | null; } | { kind: "decoded_inactive_l1"; at: number; bytes: ByteCounts; } | { kind: "decoded_inactive_reg"; at: number; raw: number; } | { kind: "decoded_unread"; reason: UnreadCode; }>;
     analysis: RouterAnalysis;
     sender_channel_analyses: SenderChannelAnalysis[][];
+    receiver_channel_analyses: ReceiverChannelAnalysis[][];
     handshakes: EriscHandshake[];
     code_profiling_timers: EriscCodeProfilingTimers[];
     telemetry: TelemetryAnalysis;
@@ -566,7 +569,7 @@ export interface DecodedRouterData {
 export interface DecodedRead {
     at: number;
     t_ns: number;
-    value: { kind: "l1_elements"; elements: (number | string | TerminationSignal | ConnectionValue | CoordinatedEriscContextSwitchState | { kind: "handshake_info_view"; local_value: number; neighbor_mesh_id: number; neighbor_device_id: number; padding0: number; padding: number[]; scratch: number[]; } | { kind: "sender_channel_producer_cursor"; write_counter: number; write_index: number; align_pad_0: number; align_pad_1: number; } | { kind: "edm_channel_worker_location_info"; worker_semaphore_address: number; align_pad_0: number; align_pad_1: number; align_pad_2: number; worker_teardown_semaphore_address: number; align_pad_3: number; align_pad_4: number; align_pad_5: number; worker_xy: WorkerCoordinates; align_pad_6: number; align_pad_7: number; align_pad_8: number; edm_read_counter: number; align_pad_9: number; align_pad_10: number; align_pad_11: number; } | { kind: "fabric_datapath_usage_l1_results"; sender_channel_min_packet_size_seen_bytes_by_vc: number[]; sender_channel_max_packet_size_seen_bytes_by_vc: number[]; sender_channel_used_bitfield_by_vc: number; sender_channel_forwarded_to_bitfield_by_vc: number[]; receiver_channel_data_forwarded_bitfield_by_vc: number; used_noc_send_type_by_vc_bitfield: number[]; } | { kind: "code_profiling_timer_view"; timer: CodeProfilingTimerType | null; total_cycles: number; num_instances: number; } | { kind: "fabric_telemetry_view"; static_info: StaticInfo; dynamic_info: DynamicInfoView; postcode: string; scratch: number[]; } | { kind: "other_fabric_telemetry_version"; version: number; raw: number[]; } | { kind: "router_state_view"; state: RouterState; command: RouterCommand; } | { kind: "packet_header_view"; noc_send_type: NocSendType; payload_size_bytes: number; src_ch_id: number; command: { kind: "unicast_command"; noc: NocAddress; } | { kind: "unicast_inline_write_command"; noc: NocAddress; value: number; } | { kind: "unicast_atomic_inc_command"; noc: NocAddress; increment: number; flush: boolean; } | { kind: "fused_unicast_atomic_inc_command"; noc: NocAddress; semaphore_noc: NocAddress; increment: number; flush: boolean; } | { kind: "scatter_write_command"; chunks: ({ kind: "scatter_write_chunk"; noc: NocAddress; size_bytes: number | null; } | { kind: "scatter_sem_inc_chunk"; noc: NocAddress; increment: number | null; } | { kind: "scatter_nop_chunk"; noc: NocAddress; })[]; last_chunk: NocScatterWriteChunkEncoding | null; } | { kind: "sparse_multicast_write_command"; writes: NocAddress[][]; } | { kind: "multicast_write_command"; rect: NocMulticastRect; } | { kind: "multicast_atomic_inc_command"; rect: NocMulticastRect; increment: number; } | null; route: { kind: "route1d"; actions: HopAction[]; } | { kind: "route2d"; y: ActionBit[][]; x: ActionBit[][]; dst: string; mcast: McastHops | null; }; })[]; } | { kind: "byte_counts"; size_bytes: number; nonzero_bytes: number; } | { kind: "stream_count"; raw: number | null; count: number; signed_count: number | null; depth: number | null; detail: { kind: "sender_free_slots_detail"; unsent: number | null; } | { kind: "downstream_free_slots_detail"; uncredited: number | null; } | { kind: "receiver_pkts_sent_detail"; credit_mode: CreditMode | null; } | "plain_stream_count_detail"; } | { kind: "erisc_sync"; raw: number | null; value: number; phase: EriscSyncPhase | null; step: string | null; } | { kind: "stream_value"; raw: number | null; value: number | string | TerminationSignal | ConnectionValue | CoordinatedEriscContextSwitchState | { kind: "handshake_info_view"; local_value: number; neighbor_mesh_id: number; neighbor_device_id: number; padding0: number; padding: number[]; scratch: number[]; } | { kind: "sender_channel_producer_cursor"; write_counter: number; write_index: number; align_pad_0: number; align_pad_1: number; } | { kind: "edm_channel_worker_location_info"; worker_semaphore_address: number; align_pad_0: number; align_pad_1: number; align_pad_2: number; worker_teardown_semaphore_address: number; align_pad_3: number; align_pad_4: number; align_pad_5: number; worker_xy: WorkerCoordinates; align_pad_6: number; align_pad_7: number; align_pad_8: number; edm_read_counter: number; align_pad_9: number; align_pad_10: number; align_pad_11: number; } | { kind: "fabric_datapath_usage_l1_results"; sender_channel_min_packet_size_seen_bytes_by_vc: number[]; sender_channel_max_packet_size_seen_bytes_by_vc: number[]; sender_channel_used_bitfield_by_vc: number; sender_channel_forwarded_to_bitfield_by_vc: number[]; receiver_channel_data_forwarded_bitfield_by_vc: number; used_noc_send_type_by_vc_bitfield: number[]; } | { kind: "code_profiling_timer_view"; timer: CodeProfilingTimerType | null; total_cycles: number; num_instances: number; } | { kind: "fabric_telemetry_view"; static_info: StaticInfo; dynamic_info: DynamicInfoView; postcode: string; scratch: number[]; } | { kind: "other_fabric_telemetry_version"; version: number; raw: number[]; } | { kind: "router_state_view"; state: RouterState; command: RouterCommand; } | { kind: "packet_header_view"; noc_send_type: NocSendType; payload_size_bytes: number; src_ch_id: number; command: { kind: "unicast_command"; noc: NocAddress; } | { kind: "unicast_inline_write_command"; noc: NocAddress; value: number; } | { kind: "unicast_atomic_inc_command"; noc: NocAddress; increment: number; flush: boolean; } | { kind: "fused_unicast_atomic_inc_command"; noc: NocAddress; semaphore_noc: NocAddress; increment: number; flush: boolean; } | { kind: "scatter_write_command"; chunks: ({ kind: "scatter_write_chunk"; noc: NocAddress; size_bytes: number | null; } | { kind: "scatter_sem_inc_chunk"; noc: NocAddress; increment: number | null; } | { kind: "scatter_nop_chunk"; noc: NocAddress; })[]; last_chunk: NocScatterWriteChunkEncoding | null; } | { kind: "sparse_multicast_write_command"; writes: NocAddress[][]; } | { kind: "multicast_write_command"; rect: NocMulticastRect; } | { kind: "multicast_atomic_inc_command"; rect: NocMulticastRect; increment: number; } | null; route: { kind: "route1d"; actions: HopAction[]; } | { kind: "route2d"; y: ActionBit[][]; x: ActionBit[][]; dst: string; mcast: McastHops | null; }; }; };
+    value: { kind: "l1_elements"; elements: (number | string | TerminationSignal | ConnectionValue | CoordinatedEriscContextSwitchState | { kind: "handshake_info_view"; local_value: number; neighbor_mesh_id: number; neighbor_device_id: number; padding0: number; padding: number[]; scratch: number[]; } | { kind: "sender_channel_producer_cursor"; write_counter: number; write_index: number; align_pad_0: number; align_pad_1: number; } | { kind: "edm_channel_worker_location_info"; worker_semaphore_address: number; align_pad_0: number; align_pad_1: number; align_pad_2: number; worker_teardown_semaphore_address: number; align_pad_3: number; align_pad_4: number; align_pad_5: number; worker_xy: WorkerCoordinates; align_pad_6: number; align_pad_7: number; align_pad_8: number; edm_read_counter: number; align_pad_9: number; align_pad_10: number; align_pad_11: number; } | { kind: "fabric_datapath_usage_l1_results"; sender_channel_min_packet_size_seen_bytes_by_vc: number[]; sender_channel_max_packet_size_seen_bytes_by_vc: number[]; sender_channel_used_bitfield_by_vc: number; sender_channel_forwarded_to_bitfield_by_vc: number[]; receiver_channel_data_forwarded_bitfield_by_vc: number; used_noc_send_type_by_vc_bitfield: number[]; } | { kind: "channel_progress_log"; sender_channels: SenderChannelProgressRecord[]; receiver_channels: ReceiverChannelProgressRecord[]; sender_pov_receiver_free_slots_per_vc: number[]; receiver_pov_sender_next_slot_addr_by_vc: number[][]; relay_next_slot_addr: number; } | { kind: "code_profiling_timer_view"; timer: CodeProfilingTimerType | null; total_cycles: number; num_instances: number; } | { kind: "fabric_telemetry_view"; static_info: StaticInfo; dynamic_info: DynamicInfoView; postcode: string; scratch: number[]; } | { kind: "other_fabric_telemetry_version"; version: number; raw: number[]; } | { kind: "router_state_view"; state: RouterState; command: RouterCommand; } | { kind: "packet_header_view"; noc_send_type: NocSendType; payload_size_bytes: number; src_ch_id: number; command: { kind: "unicast_command"; noc: NocAddress; } | { kind: "unicast_inline_write_command"; noc: NocAddress; value: number; } | { kind: "unicast_atomic_inc_command"; noc: NocAddress; increment: number; flush: boolean; } | { kind: "fused_unicast_atomic_inc_command"; noc: NocAddress; semaphore_noc: NocAddress; increment: number; flush: boolean; } | { kind: "scatter_write_command"; chunks: ({ kind: "scatter_write_chunk"; noc: NocAddress; size_bytes: number | null; } | { kind: "scatter_sem_inc_chunk"; noc: NocAddress; increment: number | null; } | { kind: "scatter_nop_chunk"; noc: NocAddress; })[]; last_chunk: NocScatterWriteChunkEncoding | null; } | { kind: "sparse_multicast_write_command"; writes: NocAddress[][]; } | { kind: "multicast_write_command"; rect: NocMulticastRect; } | { kind: "multicast_atomic_inc_command"; rect: NocMulticastRect; increment: number; } | null; route: { kind: "route1d"; actions: HopAction[]; } | { kind: "route2d"; y: ActionBit[][]; x: ActionBit[][]; dst: string; mcast: McastHops | null; }; })[]; } | { kind: "byte_counts"; size_bytes: number; nonzero_bytes: number; } | { kind: "stream_count"; raw: number | null; count: number; signed_count: number | null; depth: number | null; detail: { kind: "sender_free_slots_detail"; unsent: number | null; } | { kind: "downstream_free_slots_detail"; uncredited: number | null; } | { kind: "receiver_pkts_sent_detail"; credit_mode: CreditMode | null; } | "plain_stream_count_detail"; } | { kind: "erisc_sync"; raw: number | null; value: number; phase: EriscSyncPhase | null; step: string | null; } | { kind: "stream_value"; raw: number | null; value: number | string | TerminationSignal | ConnectionValue | CoordinatedEriscContextSwitchState | { kind: "handshake_info_view"; local_value: number; neighbor_mesh_id: number; neighbor_device_id: number; padding0: number; padding: number[]; scratch: number[]; } | { kind: "sender_channel_producer_cursor"; write_counter: number; write_index: number; align_pad_0: number; align_pad_1: number; } | { kind: "edm_channel_worker_location_info"; worker_semaphore_address: number; align_pad_0: number; align_pad_1: number; align_pad_2: number; worker_teardown_semaphore_address: number; align_pad_3: number; align_pad_4: number; align_pad_5: number; worker_xy: WorkerCoordinates; align_pad_6: number; align_pad_7: number; align_pad_8: number; edm_read_counter: number; align_pad_9: number; align_pad_10: number; align_pad_11: number; } | { kind: "fabric_datapath_usage_l1_results"; sender_channel_min_packet_size_seen_bytes_by_vc: number[]; sender_channel_max_packet_size_seen_bytes_by_vc: number[]; sender_channel_used_bitfield_by_vc: number; sender_channel_forwarded_to_bitfield_by_vc: number[]; receiver_channel_data_forwarded_bitfield_by_vc: number; used_noc_send_type_by_vc_bitfield: number[]; } | { kind: "channel_progress_log"; sender_channels: SenderChannelProgressRecord[]; receiver_channels: ReceiverChannelProgressRecord[]; sender_pov_receiver_free_slots_per_vc: number[]; receiver_pov_sender_next_slot_addr_by_vc: number[][]; relay_next_slot_addr: number; } | { kind: "code_profiling_timer_view"; timer: CodeProfilingTimerType | null; total_cycles: number; num_instances: number; } | { kind: "fabric_telemetry_view"; static_info: StaticInfo; dynamic_info: DynamicInfoView; postcode: string; scratch: number[]; } | { kind: "other_fabric_telemetry_version"; version: number; raw: number[]; } | { kind: "router_state_view"; state: RouterState; command: RouterCommand; } | { kind: "packet_header_view"; noc_send_type: NocSendType; payload_size_bytes: number; src_ch_id: number; command: { kind: "unicast_command"; noc: NocAddress; } | { kind: "unicast_inline_write_command"; noc: NocAddress; value: number; } | { kind: "unicast_atomic_inc_command"; noc: NocAddress; increment: number; flush: boolean; } | { kind: "fused_unicast_atomic_inc_command"; noc: NocAddress; semaphore_noc: NocAddress; increment: number; flush: boolean; } | { kind: "scatter_write_command"; chunks: ({ kind: "scatter_write_chunk"; noc: NocAddress; size_bytes: number | null; } | { kind: "scatter_sem_inc_chunk"; noc: NocAddress; increment: number | null; } | { kind: "scatter_nop_chunk"; noc: NocAddress; })[]; last_chunk: NocScatterWriteChunkEncoding | null; } | { kind: "sparse_multicast_write_command"; writes: NocAddress[][]; } | { kind: "multicast_write_command"; rect: NocMulticastRect; } | { kind: "multicast_atomic_inc_command"; rect: NocMulticastRect; increment: number; } | null; route: { kind: "route1d"; actions: HopAction[]; } | { kind: "route2d"; y: ActionBit[][]; x: ActionBit[][]; dst: string; mcast: McastHops | null; }; }; };
 }
 
 export type TerminationSignal = "keep_running" | "gracefully_terminate" | "immediately_terminate";
@@ -578,6 +581,19 @@ export type CoordinatedEriscContextSwitchState = "normal_execution" | "retrain_i
 export interface WorkerCoordinates {
     x: number;
     y: number;
+}
+
+export interface SenderChannelProgressRecord {
+    next_slot_addr: number;
+    sent: number;
+    completed: number;
+    first_level_acked: number;
+}
+
+export interface ReceiverChannelProgressRecord {
+    next_index: number;
+    uncredited: number;
+    packets_ready: number;
 }
 
 export type CodeProfilingTimerType = "none" | "receiver_channel_forward" | "last";
@@ -753,8 +769,20 @@ export interface RouterRoutingTable {
 }
 
 export interface SenderChannelAnalysis {
+    slots: SenderSlots | null;
     uncredited_at_peer: UncreditedAtPeer | null;
 }
+
+export interface SenderSlots {
+    record: SenderChannelProgressRecord | null;
+    credit_mode: CreditMode;
+    free_slots: number | null;
+    state: { kind: "slot_ring"; next_slot: number; pending: number; held: number; overlap: number; states: SlotState[][]; } | SlotsUnknownReason;
+}
+
+export type SlotState = "free" | "written_not_sent" | "sent_awaiting_credit" | "arrived_not_sent_on" | "sent_on_awaiting_credit";
+
+export type SlotsUnknownReason = "status_unread" | "not_started" | "log_unread" | "register_unread" | "count_out_of_range" | "next_slot_outside_ring";
 
 export interface UncreditedAtPeer {
     value: number;
@@ -762,6 +790,17 @@ export interface UncreditedAtPeer {
     producer_uncredited: number;
     unsent: number;
     read_apart_ns: number;
+}
+
+export interface ReceiverChannelAnalysis {
+    slots: ReceiverSlots | null;
+}
+
+export interface ReceiverSlots {
+    record: ReceiverChannelProgressRecord | null;
+    credit_mode: CreditMode;
+    pkts_sent: number | null;
+    state: { kind: "slot_ring"; next_slot: number; pending: number; held: number; overlap: number; states: SlotState[][]; } | SlotsUnknownReason;
 }
 
 export interface EriscHandshake {

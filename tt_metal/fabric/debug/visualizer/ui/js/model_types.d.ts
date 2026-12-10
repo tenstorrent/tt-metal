@@ -25,9 +25,11 @@ import type {
     HeaderSlot,
     L1,
     MeshTorus,
+    ReceiverSlots,
     RouterActivity,
     RouterActivityVerdict,
     RouterReadStatus,
+    SenderSlots,
     StreamReg,
     TelemetryAnalysis,
     Topology,
@@ -64,6 +66,10 @@ export type PacketRoute = PacketHeaderView["route"];
 export type WorkerLocationInfo = StructAlternative<DecodedElement, "edm_channel_worker_location_info">;
 export type ProducerCursor = StructAlternative<DecodedElement, "sender_channel_producer_cursor">;
 export type RouterStateView = StructAlternative<DecodedElement, "router_state_view">;
+export type ChannelProgressLog = StructAlternative<DecodedElement, "channel_progress_log">;
+
+export type SlotRingState = SenderSlots["state"];
+export type SlotRing = StructAlternative<SlotRingState, "slot_ring">;
 
 export type PathNode = NonNullable<HeaderSlot["path"]>[number];
 export type RoutingTableMode = ChipRoutingTable["mode"];
@@ -214,6 +220,7 @@ export interface SenderChannelModel extends ChannelBase {
     connection: string | null;
     connectionInfo: WorkerLocationInfo | null;
     producerCursor: ProducerCursor | null;
+    slots: SenderSlots | null;
     uncreditedAtPeer: UncreditedAtPeer | null;
     credits: ChannelCreditModel[];
 }
@@ -224,6 +231,7 @@ export interface ReceiverChannelModel extends ChannelBase {
     packetsSent: StreamCount | null;
     completionGroupSize: number | null;
     forwardingDisabled: boolean;
+    slots: ReceiverSlots | null;
 }
 
 export type ChannelModel = SenderChannelModel | ReceiverChannelModel;
@@ -283,6 +291,7 @@ export interface RouterModel {
     directions: VcDirections[] | null;
     routingTableCopy: number | null;
     routerState: RouterStateView | null;
+    progressLogEnabled: boolean | null;
     creditCounters: CreditCounterModel[];
     senders: SenderChannelModel[];
     receivers: ReceiverChannelModel[];

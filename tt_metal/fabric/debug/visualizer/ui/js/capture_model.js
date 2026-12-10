@@ -444,6 +444,8 @@ function createRouter(chip, routerName, routerPath, direction, data, decodedRout
         };
     }
 
+    const fields = describeFieldsByErisc(data.fields, fieldCategories.router, "", decodedRouter, regionAnalyses);
+    const progressLogField = findFirstField(fields, "channel_progress_log_enabled");
     const creditCounters = describeCreditCounters(data.credit_counters, decodedRouter);
     const senders = describeSenderChannels(data.channels.senders, fieldCategories.sender_channel, decodedRouter, regionAnalyses);
     const receivers = describeReceiverChannels(data.channels.receivers, fieldCategories.receiver_channel, decodedRouter, regionAnalyses);
@@ -475,7 +477,7 @@ function createRouter(chip, routerName, routerPath, direction, data, decodedRout
         numActiveEriscs: data.shape.num_active_eriscs,
         eriscs: data.eriscs.map((facts, index) => ({ name: `erisc${index}`, facts })),
         liveDirectionsByVc: data.live_downstreams,
-        fields: describeFieldsByErisc(data.fields, fieldCategories.router, "", decodedRouter, regionAnalyses),
+        fields,
         l1Areas,
         capture: analysis?.capture ?? null,
         captureStatus: analysis?.capture.status ?? "not_read",
@@ -484,6 +486,9 @@ function createRouter(chip, routerName, routerPath, direction, data, decodedRout
         directions: analysis?.directions ?? null,
         routingTableCopy: analysis?.routing_table?.copy ?? null,
         routerState: readFirstL1Struct(l1Areas.routing_table?.decoded, "router_state_view"),
+        // Whether the router logs each channel's progress (TT_METAL_FABRIC_ENABLE_CHANNEL_PROGRESS_LOG), so decode
+        // can say which slots hold a packet.
+        progressLogEnabled: progressLogField?.kind === "flag" ? progressLogField.value : null,
         creditCounters,
         senders,
         receivers,
@@ -563,6 +568,7 @@ function describeSenderChannels(sendersByVc, categories, decodedRouter, regionAn
                 connection: readFirstL1String(findFirstL1Region(fields, "connection")?.decoded),
                 connectionInfo: readFirstL1Struct(findFirstL1Region(fields, "conn_info")?.decoded, "edm_channel_worker_location_info"),
                 producerCursor: readFirstL1Struct(findFirstL1Region(fields, "buffer_index_sem")?.decoded, "sender_channel_producer_cursor"),
+                slots: decodedRouter?.sender_channel_analyses[vcIndex]?.[chIndex]?.slots ?? null,
                 uncreditedAtPeer: decodedRouter?.sender_channel_analyses[vcIndex]?.[chIndex]?.uncredited_at_peer ?? null,
                 credits: [],
             });
@@ -611,6 +617,7 @@ function describeReceiverChannels(receiversByVc, categories, decodedRouter, regi
                     const field = byName.forwarding_disabled;
                     return field?.kind === "flag" && field.value === true;
                 }),
+                slots: decodedRouter?.receiver_channel_analyses[vcIndex]?.[chIndex]?.slots ?? null,
             });
         }
     }

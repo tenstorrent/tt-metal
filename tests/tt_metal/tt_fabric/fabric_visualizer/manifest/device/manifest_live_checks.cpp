@@ -150,13 +150,14 @@ void expect_diagnostic_buffer(
 }
 
 // The diagnostic buffers the kernel is fed are where the builder's buffer map puts them, and the router records a
-// channel trimming capture exactly when the builder allocated one. notify_worker_src is where the builder's config puts
-// it.
+// channel trimming capture and a channel progress log exactly when the builder allocated them. notify_worker_src is
+// where the builder's config puts it.
 void check_router_diagnostics(const std::vector<RouterEntry>& routers) {
     const auto& context = builder_context();
     const auto buffers = context.get_telemetry_and_metadata_buffer_map();
     const auto notify_address = context.get_fabric_router_config().notify_worker_of_read_counter_update_src_address;
     const bool capture = buffers.channel_trimming_capture.is_enabled();
+    const bool progress_log = buffers.channel_progress_log.is_enabled();
     for (const auto& entry : routers) {
         const auto& fields_by_erisc = entry.router->fields;
         for (size_t erisc = 0; erisc < fields_by_erisc.size(); ++erisc) {
@@ -168,6 +169,11 @@ void check_router_diagnostics(const std::vector<RouterEntry>& routers) {
             if (capture) {
                 expect_diagnostic_buffer(
                     fields.channel_trimming_capture, "channel_trimming_capture", buffers.channel_trimming_capture);
+            }
+            EXPECT_EQ(fields.channel_progress_log_enabled, progress_log);
+            if (progress_log) {
+                expect_diagnostic_buffer(
+                    fields.channel_progress_log, "channel_progress_log", buffers.channel_progress_log);
             }
             if (notify_address == 0) {
                 EXPECT_FALSE(fields.notify_worker_src.has_value());
