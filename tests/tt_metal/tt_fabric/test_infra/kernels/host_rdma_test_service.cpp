@@ -66,6 +66,9 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 //   addresses and a route id are computed once; a group's packets are formed in a tight loop over locals; the header
 //   writes only the NoC address per packet, its command type and size only when the slot's differ, the completion
 //   fields once per request, the route only when the route id changes; packets are counted once per group.
+// - 256 slim group step (with 224): one per-slot record (staging address, route id, slot kind, completion request,
+//   packet bytes) instead of five tables, so the packet loop walks one pointer; the request is loaded without first
+//   zero-filling a 64 B local; with one open channel the group skips the round robin.
 // - 8 non-blocking send (implies 1): a router write is issued only when the write command buffer is free; while the
 //   previous 8 KB streams out the loop goes on with retires, headers and reads instead of waiting for the buffer.
 #ifndef TEST_SERVICE_OPT
@@ -121,6 +124,8 @@ constexpr bool CHANGED_FIELDS_HEADER = (TEST_SERVICE_OPT & 16) != 0;
 constexpr bool LOCAL_LAYOUT_FIELDS = (TEST_SERVICE_OPT & 32) != 0;
 constexpr bool BATCH_LOOP = (TEST_SERVICE_OPT & 64) != 0;
 constexpr bool TRIM_FILL = (TEST_SERVICE_OPT & 128) != 0;
+constexpr bool SLIM_GROUP = (TEST_SERVICE_OPT & 256) != 0;
+static_assert(!SLIM_GROUP || TRIM_FILL, "the slim group step is part of the trimmed fill");
 static_assert(!TRIM_FILL || (BATCH_LOOP && LOCAL_LAYOUT_FIELDS), "the trimmed fill is part of the batched loop");
 constexpr bool LEAN_HEADER = (TEST_SERVICE_OPT & 4) != 0 || CHANGED_FIELDS_HEADER || (TEST_SERVICE_OPT & 128) != 0;
 
@@ -353,7 +358,10 @@ FORCE_INLINE abi::Endpoint load_endpoint(const volatile abi::Endpoint& e) {
 }
 
 FORCE_INLINE abi::Request load_request(const volatile abi::Request& r) {
-    abi::Request q{};
+    abi::Request q;
+    if constexpr (!SLIM_GROUP) {
+        q = abi::Request{};
+    }
     q.src = load_endpoint(r.src);
     q.dst = load_endpoint(r.dst);
     q.completion = load_endpoint(r.completion);
@@ -366,6 +374,10 @@ FORCE_INLINE abi::Request load_request(const volatile abi::Request& r) {
         q.out_cable = r.out_cable;
         q.exit_dev_id = r.exit_dev_id;
         q.exit_mesh_id = r.exit_mesh_id;
+    } else if constexpr (SLIM_GROUP) {
+        q.out_cable = 0;
+        q.exit_dev_id = 0;
+        q.exit_mesh_id = 0;
     }
     return q;
 }
@@ -955,6 +967,100 @@ bool fill_group_trimmed(uint32_t g) {
     return false;
 }
 
+// Slim group step: everything the packet loop needs about a staging slot, in one record.
+struct SlotState {
+    uint32_t staging;    // header address in L1
+    uint32_t route_id;   // the route its header holds (0: none)
+    uint32_t kind;       // payload size | fused bit of the header it holds
+    uint32_t fused_req;  // the request whose completion fields it holds
+    uint32_t bytes;      // header and payload bytes of its packet
+};
+SlotState slot_state[abi::WINDOW];
+
+FORCE_INLINE void slim_header(SlotState& slot, const ChannelState& s, uint32_t off, uint32_t payload, bool last) {
+    StepScope scope(S_HEADER);
+    auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot.staging);
+    if (slot.route_id != s.route_id) {
+        set_route(hdr, s.req);
+        slot.route_id = s.route_id;
+        route_writes++;
+    }
+    const bool fused = last && s.req.completion_inc != 0;
+    hdr->command_fields.unicast_write.noc_address = s.dst_noc_base + off;
+    const uint32_t kind = payload | (fused ? 0x80000000u : 0u);
+    if (slot.kind != kind) {
+        hdr->noc_send_type = fused ? tt::tt_fabric::NOC_FUSED_UNICAST_ATOMIC_INC : tt::tt_fabric::NOC_UNICAST_WRITE;
+        hdr->payload_size_bytes = payload;
+        slot.kind = kind;
+        slot.bytes = align(HEADER_BYTES + payload, abi::NOC_ALIGNMENT);
+    }
+    if (fused && slot.fused_req != s.req_seq) {
+        hdr->command_fields.unicast_seminc_fused.semaphore_noc_address = s.completion_noc;
+        hdr->command_fields.unicast_seminc_fused.val = s.req.completion_inc;
+        hdr->command_fields.unicast_seminc_fused.flush = s.flush;
+        slot.fused_req = s.req_seq;
+    }
+}
+
+bool fill_group_slim(uint32_t g) {
+    StepScope scope(S_FILL);
+    for (uint32_t tried = 0; tried < num_active; tried++) {
+        uint32_t c;
+        if (num_active == 1) {
+            c = active[0];
+        } else {
+            c = active[next_active];
+            next_active = next_active + 1 == num_active ? 0 : next_active + 1;
+        }
+        ChannelState& s = state(c);
+        if (!s.packetizing && !load_next_request(c, s)) {
+            continue;
+        }
+        if constexpr (MODE == MODE_DATA) {
+            noc_async_read_set_trid(read_trid_of_group(g));
+        }
+        const uint32_t max_payload = s.max_payload;
+        SlotState* slot = &slot_state[g * GROUP_SLOTS];
+        SlotState* const end = slot + GROUP_SLOTS;
+        uint32_t done = 0;
+        while (slot != end) {
+            if (!s.packetizing && !load_next_request(c, s)) {
+                break;
+            }
+            const uint32_t size = s.req.size;
+            uint32_t off = s.bytes_packetized;
+            bool last = false;
+            while (slot != end) {
+                const uint32_t remaining = size - off;
+                const uint32_t payload = remaining < max_payload ? remaining : max_payload;
+                last = payload == remaining;
+                slim_header(*slot, s, off, payload, last);
+                if constexpr (MODE == MODE_DATA) {
+                    StepScope read_scope(S_READ);
+                    noc_async_read_one_packet(s.src_noc_base + off, slot->staging + HEADER_BYTES, payload);
+                }
+                off += payload;
+                slot++;
+                if (last) {
+                    break;
+                }
+            }
+            s.bytes_packetized = off;
+            s.packetizing = !last;
+            done += last ? 1 : 0;
+        }
+        Group& grp = groups[g];
+        grp.channel = static_cast<uint8_t>(c);
+        grp.count = static_cast<uint8_t>(slot - &slot_state[g * GROUP_SLOTS]);
+        grp.requests_done = static_cast<uint8_t>(done);
+        grp.state = GROUP_READING;
+        newest_read_group = g;
+        count_group(grp.count);
+        return true;
+    }
+    return false;
+}
+
 FORCE_INLINE bool group_reads_landed(uint32_t g) {
     if constexpr (MODE != MODE_DATA) {
         return true;
@@ -979,8 +1085,13 @@ void send_group_packets(uint32_t g) {
             }
         }
         StepScope write_scope(S_WRITE);
-        s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
-            staging_of(index), window[index].header_and_payload_bytes, write_trid_of_group(g), noc_index);
+        if constexpr (SLIM_GROUP) {
+            s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
+                slot_state[index].staging, slot_state[index].bytes, write_trid_of_group(g), noc_index);
+        } else {
+            s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
+                staging_of(index), window[index].header_and_payload_bytes, write_trid_of_group(g), noc_index);
+        }
     }
     grp.state = GROUP_WRITING;
     newest_write_group = g;
@@ -1015,8 +1126,9 @@ void batched_pass() {
         send_group = next_group(send_group);
     }
     // Fill free groups ahead.
-    while (groups[fill_group].state == GROUP_FREE &&
-           (TRIM_FILL ? fill_group_trimmed(fill_group) : fill_group_from_next_channel(fill_group))) {
+    while (groups[fill_group].state == GROUP_FREE && (SLIM_GROUP  ? fill_group_slim(fill_group)
+                                                      : TRIM_FILL ? fill_group_trimmed(fill_group)
+                                                                  : fill_group_from_next_channel(fill_group))) {
         fill_group = next_group(fill_group);
     }
 }
@@ -1090,6 +1202,7 @@ void kernel_main() {
         slot_route_id[i] = 0;
         slot_kind[i] = 0xFFFFFFFFu;
         slot_fused_req[i] = 0;
+        slot_state[i] = SlotState{staging_addr_local[i], 0, 0xFFFFFFFFu, 0, 0};
         header_copy[i].valid = false;
         header_copy[i].fused_valid = false;
     }
