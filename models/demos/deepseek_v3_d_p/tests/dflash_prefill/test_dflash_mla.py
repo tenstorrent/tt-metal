@@ -193,6 +193,15 @@ def _load_k31_dflash2(*, require_real: bool):
 
 @pytest.mark.timeout(0)
 @pytest.mark.parametrize(
+    "first_chunk, n_chunks",
+    [
+        pytest.param(0, 2, id="ctx5k-offset0"),
+        # Resumes at 51,200 tokens (past YaRN original_max_position_embeddings=32,768) to validate real-weight
+        # long-context RoPE and deep bank-aligned cache offsets without paying CPU reference cost for 0..51200.
+        pytest.param(20, 22, id="ctx56k-resume51k"),
+    ],
+)
+@pytest.mark.parametrize(
     "mesh_device, device_params, num_links",
     [
         pytest.param(
@@ -205,17 +214,18 @@ def _load_k31_dflash2(*, require_real: bool):
     ],
     indirect=["mesh_device", "device_params"],
 )
-def test_dflash_mla_k31_real_weights_4x4_pcc(mesh_device, device_params, num_links):
+def test_dflash_mla_k31_real_weights_4x4_pcc(mesh_device, device_params, num_links, first_chunk, n_chunks):
     """Real Kimi-K3.1-Dflash2-Preview weights on the production 4x4 (SP=4, TP=4, chunk=2560, TP-deduped) stage."""
     cfg, sd, _ = _load_k31_dflash2(require_real=True)
     topology = per_axis_topology(device_params["fabric_config"])[1]
-    n_chunks = 2
+    start_pos = first_chunk * CHUNK_GLOBAL_4X4
     ctx_len = n_chunks * CHUNK_GLOBAL_4X4
+    active_len = ctx_len - start_pos
     cache_seq = _bank_aligned_cache_seq(mesh_device, ctx_len, CHUNK_GLOBAL_4X4, tp_shard_kv=True)
 
-    gen = torch.Generator().manual_seed(0)
-    taps = [torch.randn(ctx_len, cfg.hidden_size, generator=gen) for _ in cfg.target_layer_ids]
-    expected = context_latents(sd, taps, cfg)
+    gen = torch.Generator().manual_seed(first_chunk)
+    taps = [torch.randn(active_len, cfg.hidden_size, generator=gen) for _ in cfg.target_layer_ids]
+    expected = context_latents(sd, taps, cfg, start=start_pos)
 
     drafter = TtDFlashMlaDrafter(
         mesh_device,
@@ -230,9 +240,9 @@ def test_dflash_mla_k31_real_weights_4x4_pcc(mesh_device, device_params, num_lin
         tp_shard_kv=True,
     )
     cache = allocate_dflash_mla_kv_cache(mesh_device, cfg, cache_seq, num_users=1, tp_shard_kv=True, bank_aligned=True)
-    for c in range(n_chunks):
+    for c in range(first_chunk, n_chunks):
         lo = c * CHUNK_GLOBAL_4X4
-        _tap_chunk(mesh_device, drafter, cfg, taps, lo, CHUNK_GLOBAL_4X4)
+        _tap_chunk(mesh_device, drafter, cfg, taps, lo - start_pos, CHUNK_GLOBAL_4X4)
         drafter.forward(cache, lo, slot_idx=0, actual_end=lo + CHUNK_GLOBAL_4X4)
     ttnn.synchronize_device(mesh_device)
 
@@ -244,10 +254,20 @@ def test_dflash_mla_k31_real_weights_4x4_pcc(mesh_device, device_params, num_lin
         slot_id=0,
         out_len=ctx_len,
     )
-    _check(expected, actual, "k31-real-4x4")
+    if start_pos:
+        assert actual[:, :start_pos].abs().max() == 0, "resume wrote below start_pos"
+    _check(expected, actual[:, start_pos:], f"k31-real-4x4-off{start_pos}")
 
 
 @pytest.mark.timeout(0)
+@pytest.mark.parametrize(
+    "chunk_global",
+    [
+        pytest.param(2560, id="chunk2560"),
+        pytest.param(5120, id="chunk5120"),
+        pytest.param(10240, id="chunk10240"),
+    ],
+)
 @pytest.mark.parametrize(
     "mesh_device, device_params, num_links",
     [
@@ -264,11 +284,11 @@ def test_dflash_mla_k31_real_weights_4x4_pcc(mesh_device, device_params, num_lin
     ],
     indirect=["mesh_device", "device_params"],
 )
-def test_dflash_mla_k31_4x4_perf(mesh_device, device_params, num_links):
-    """Traced 4x4 (SP=4, TP=4, chunk=2560) perf of K3.1 DFlash2: single-tap FC matmul and Stage-7 2-tap + 5L tail."""
+def test_dflash_mla_k31_4x4_perf(mesh_device, device_params, num_links, chunk_global):
+    """Traced 4x4 (SP=4, TP=4) perf of K3.1 DFlash2 across chunk sizes (2560, 5120, 10240): 1-tap FC and 5L tail."""
     cfg, sd, is_real = _load_k31_dflash2(require_real=False)
     topology = per_axis_topology(device_params["fabric_config"])[1]
-    ctx_len = _bank_aligned_cache_seq(mesh_device, 2 * CHUNK_GLOBAL_4X4, CHUNK_GLOBAL_4X4, tp_shard_kv=True)
+    ctx_len = _bank_aligned_cache_seq(mesh_device, 2 * chunk_global, chunk_global, tp_shard_kv=True)
     mesh_shape = tuple(mesh_device.shape)
     mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_shape, dims=(2, 3))
 
@@ -293,7 +313,7 @@ def test_dflash_mla_k31_4x4_perf(mesh_device, device_params, num_links):
 
     gen = torch.Generator().manual_seed(0)
     h_dev = ttnn.from_torch(
-        torch.randn(1, 1, CHUNK_GLOBAL_4X4, cfg.hidden_size, generator=gen, dtype=torch.bfloat16),
+        torch.randn(1, 1, chunk_global, cfg.hidden_size, generator=gen, dtype=torch.bfloat16),
         device=mesh_device,
         layout=ttnn.TILE_LAYOUT,
         dtype=ttnn.bfloat16,
@@ -310,7 +330,7 @@ def test_dflash_mla_k31_4x4_perf(mesh_device, device_params, num_links):
         sp_axis=0,
         tp_axis=1,
         max_seq_len=ctx_len,
-        chunk_size=CHUNK_GLOBAL_4X4,
+        chunk_size=chunk_global,
         num_links=num_links,
         topology=topology,
         owned_target_layer_ids=(tap_id,),
@@ -333,7 +353,7 @@ def test_dflash_mla_k31_4x4_perf(mesh_device, device_params, num_links):
         sp_axis=0,
         tp_axis=1,
         max_seq_len=ctx_len,
-        chunk_size=CHUNK_GLOBAL_4X4,
+        chunk_size=chunk_global,
         num_links=num_links,
         topology=topology,
         owned_target_layer_ids=tail_taps,
@@ -346,14 +366,22 @@ def test_dflash_mla_k31_4x4_perf(mesh_device, device_params, num_links):
         tail_drafter.reset()
         for tid in tail_taps:
             tail_drafter.tap(h_dev, tid)
-        tail_drafter.forward(cache, 0, slot_idx=0, actual_end=CHUNK_GLOBAL_4X4)
+        tail_drafter.forward(cache, 0, slot_idx=0, actual_end=chunk_global)
 
     tail_samples = _time_traced(_step_tail)
     ttnn.deallocate(h_dev)
 
     for key, title, samples in (
-        ("kimi_k3_1_dflash2_fc_tap_4x4", "Kimi-K3.1 DFlash2 1-tap FC matmul perf (4x4, traced)", tap_samples),
-        ("kimi_k3_1_dflash2_tail_5l_4x4", "Kimi-K3.1 DFlash2 Stage-7 2-tap + 5L tail perf (4x4, traced)", tail_samples),
+        (
+            f"kimi_k3_1_dflash2_fc_tap_4x4_chunk{chunk_global}",
+            f"Kimi-K3.1 DFlash2 1-tap FC matmul perf (4x4, chunk={chunk_global}, traced)",
+            tap_samples,
+        ),
+        (
+            f"kimi_k3_1_dflash2_tail_5l_4x4_chunk{chunk_global}",
+            f"Kimi-K3.1 DFlash2 Stage-7 2-tap + 5L tail perf (4x4, chunk={chunk_global}, traced)",
+            tail_samples,
+        ),
     ):
         s = sorted(samples)
         med = s[len(s) // 2]
@@ -365,7 +393,7 @@ def test_dflash_mla_k31_4x4_perf(mesh_device, device_params, num_links):
                 "layout": "4x4",
                 "mode": "traced",
                 "weights": "real" if is_real else "synthetic",
-                "chunk_tokens": CHUNK_GLOBAL_4X4,
+                "chunk_tokens": chunk_global,
                 "measured_ms": med,
                 "min_ms": s[0],
                 "samples_ms": samples,
