@@ -101,9 +101,14 @@ re-take it when the model changes.
 Pick the golden for your architecture and hand it tensors. There is no setup.
 
 ```python
-from helpers.golden_generator.heavyweight.operations import QUASAR, Op, get_golden
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    EltwiseBinarySpec,
+    get_golden,
+)
 
-golden = get_golden(Op.EltwiseBinary, QUASAR, MathOperation.Elwmul, MathFidelity.HiFi4)
+spec = EltwiseBinarySpec(MathOperation.Elwmul, MathFidelity.HiFi4)
+golden = get_golden(spec, QUASAR)
 expected = golden.run(
     [src_A, src_B],            # the same tensors the harness packed into L1
     formats.input_format,
@@ -119,15 +124,16 @@ against `res_from_L1`.
 
 ### The four goldens available today
 
-Every call goes through `get_golden(op, arch, ...)`. The arguments after `arch`
-belong to the operation:
+Every call goes through `get_golden(spec, arch)`. The spec is a frozen
+dataclass naming the operation and its arguments, so a wrong or missing
+argument fails where it is written:
 
-| `op` | Takes, after `arch` |
+| Spec | Fields |
 |---|---|
-| `Op.DataCopy` | — |
-| `Op.EltwiseBinary` | `operation`, `math_fidelity` |
-| `Op.Matmul` | `math_fidelity` |
-| `Op.EltwiseBinaryReuseDest` | `operation`, `math_fidelity`, `reuse_type` |
+| `DataCopySpec()` | none |
+| `EltwiseBinarySpec` | `operation`, `math_fidelity` |
+| `MatmulSpec` | `math_fidelity` |
+| `EltwiseBinaryReuseDestSpec` | `operation`, `math_fidelity`, `reuse_dest_type` |
 
 `arch` is `QUASAR`, `WORMHOLE` or `BLACKHOLE`. The first three run on all
 three. `Op.EltwiseBinaryReuseDest` has only been checked on Quasar and refuses
@@ -294,12 +300,20 @@ class MyOpGolden(Golden):
         return regs[Reg.SRC_A].abs()   # your maths, on register-precision values
 ```
 
-Then three rows in [`operations/arch.py`](operations/arch.py), no new function:
+Then two rows and a spec in [`operations/arch.py`](operations/arch.py), no
+new function:
 
 ```python
 Op.MyOp: MyOpGolden,                   # _PIPELINES
 Op.MyOp: (ChipArchitecture.QUASAR,),   # _MODELLED_ON
-Op.MyOp: (),                           # OPERATION_ARGUMENTS
+
+
+@dataclass(frozen=True)
+class MyOpSpec:                        # and add it to OP_SPECS
+    OP: ClassVar[Op] = Op.MyOp
+
+    def build(self, pipeline, arch):
+        return pipeline(arch=arch)
 ```
 
 The pipeline would run on any architecture, so `get_golden` refuses until

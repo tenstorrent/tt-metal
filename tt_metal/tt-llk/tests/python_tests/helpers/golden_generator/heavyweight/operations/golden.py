@@ -6,7 +6,7 @@
 Each op declares its pipeline in :meth:`Golden.build_chain`, built from the
 block methods here, and :meth:`Golden.run` executes it. A test only needs:
 
-    golden = get_golden(Op.DataCopy, QUASAR)
+    golden = get_golden(DataCopySpec(), QUASAR)
     result = golden.run(stimuli, in_format, out_format)
 """
 
@@ -122,7 +122,7 @@ class Golden:
         if arch is None and blocks is None:
             raise TypeError(
                 f"{type(self).__name__} has no architecture. Build it with "
-                f"get_golden(op, arch, ...), or pass arch= / blocks= explicitly."
+                f"get_golden(spec, arch), or pass arch= / blocks= explicitly."
             )
         if arch is not None:
             # Imported here, since arch imports this module.

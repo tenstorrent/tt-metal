@@ -17,7 +17,7 @@ from helpers.golden_generator.heavyweight.mismatch import describe_mismatch
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     Dest,
-    Op,
+    EltwiseBinaryReuseDestSpec,
     Reg,
     ReuseDestLayout,
     Step,
@@ -291,7 +291,7 @@ def test_eltwise_binary_reuse_dest_quasar(
         skip_if_direct_golden_unsupported("the heavyweight reuse_dest golden")
     if not is_perf and should_compute_direct_golden():
         generate_golden = get_golden(
-            Op.EltwiseBinaryReuseDest, QUASAR, mathop, math_fidelity, reuse_dest_type
+            EltwiseBinaryReuseDestSpec(mathop, math_fidelity, reuse_dest_type), QUASAR
         )
         # Packed once and shared, as the eltwise and matmul tests do. The
         # golden reads these images and the StimuliConfig writes the same bytes
