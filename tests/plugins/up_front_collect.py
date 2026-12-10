@@ -702,6 +702,19 @@ def pytest_runtestloop(session):
 
     items = session.items
     n = len(items)
+    # A small session (run_safe_pytest's AUTO mode sets UP_FRONT_INLINE_MIN_ITEMS) runs plain: the collect pass
+    # executes every body once more before anything compiles, and an op's own unit tests (a mesh opened per test,
+    # torch references, a few dozen tests) spend more there than the parallel compile saves; their programs
+    # compile on demand instead. Golden selections are hundreds of cheap bodies over many programs, so they
+    # keep the collect pass. An explicit --precompile sets no minimum.
+    _min_items = int(os.environ.get("UP_FRONT_INLINE_MIN_ITEMS", "0") or 0)
+    if n < _min_items:
+        print(f"\nUP_FRONT_INLINE: {n} item(s) < {_min_items}: no collect pass, kernels compile on demand", flush=True)
+        _emit_result(
+            "skipped", "small", unique=0, programs=0, errors=0, pytest_exit=0, collect_s=0, compile_s=0, route="none"
+        )
+        _PASS = "real"  # the default loop below is the real run: no collect window around the bodies
+        return None
     t0 = _time.monotonic()
     # ---- pass 1: collect. log=False => no pytest_runtest_logreport for these runs, so the
     # terminal reporter, JUnit, -x/--maxfail accounting and any sibling plugin keyed on reports

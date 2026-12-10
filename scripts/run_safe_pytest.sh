@@ -62,7 +62,10 @@ unset _XR
 #                    ::nodeids and nothing else -> OFF: a handful of programs, the collect pass
 #                    cannot pay for itself. More ::nodeids (on the command line or in @argfiles)
 #                    -> ON. A -k filter -> OFF (its size is unknown from argv; pass --precompile for
-#                    a broad slice). Sim: OFF.
+#                    a broad slice). Sim: OFF. AUTO-on sessions that collect fewer than
+#                    $PRECOMPILE_MIN_ITEMS (default 64) tests then run plain after all: the collect
+#                    pass re-runs every body, which a few dozen expensive tests (an op's own unit
+#                    tests) do not earn back. Explicit --precompile has no minimum.
 #   --jit-server[=host:port] / --no-jit-server
 #                    Route the precompile COMPILE STEP to a remote JIT server (default endpoint:
 #                    $TT_METAL_JIT_SERVER_ENDPOINT). Used only when the collected program count is
@@ -387,6 +390,10 @@ done
 if [[ "$_has_k" == true ]] || (( _n_whole == 0 && _n_ids <= PRECOMPILE_NARROW_MAX_IDS )); then
     PRECOMPILE_NARROW=true
 fi
+# Minimum session size for an AUTO precompile, applied by the plugin once it knows the test count.
+PRECOMPILE_MIN_ITEMS="${PRECOMPILE_MIN_ITEMS:-64}"
+PRECOMPILE_AUTO=false
+[[ "$PRECOMPILE" == auto ]] && PRECOMPILE_AUTO=true
 if [[ "$PRECOMPILE" == auto ]]; then
     if [[ "$PRECOMPILE_NARROW" == true ]]; then
         PRECOMPILE=false
@@ -740,8 +747,10 @@ if [[ "$PRECOMPILE" == true ]]; then
     else
         echo "PRECOMPILE: on — collect + parallel compile (x${PRECOMPILE_WORKERS}) inside the pytest session, local" >&2
     fi
+    _min_items=0
+    [[ "$PRECOMPILE_AUTO" == true ]] && _min_items="$PRECOMPILE_MIN_ITEMS"
     PYTEST_CMD=(env "${PRECOMPILE_SRV_ENV[@]}" UP_FRONT_INLINE=1 UP_FRONT_COLLECT=1 UP_FRONT_REAL_ALLOC=1 \
-                UP_FRONT_COLLECT_WORKERS="$PRECOMPILE_WORKERS" \
+                UP_FRONT_INLINE_MIN_ITEMS="$_min_items" UP_FRONT_COLLECT_WORKERS="$PRECOMPILE_WORKERS" \
                 PYTHONPATH="$PRECOMPILE_PLUGIN_DIR${PYTHONPATH:+:$PYTHONPATH}" \
                 "${PYTEST_CMD[@]}" -p tests.plugins.up_front_collect)
 else
