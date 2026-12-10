@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import ttnn
 import ttml
+from ttml._mesh import context_parallel_axis
 
 from .moe import MoE
 from .autograd_ops import ScaleGrad, to_layout
@@ -58,9 +59,19 @@ class SparseMoEEP(MoE):
         # (DP + EP on the same axis would need an extra routing CCL, not used here.)
         if axis_name is None:
             axis_name = getattr(config, "moe_axis_name", None) or "tp"
+        mesh = ttml.maybe_mesh()
+        if (
+            mesh is not None
+            and mesh.has_axis(axis_name)
+            and mesh.axis_size(axis_name) > 1
+            and mesh.axis_index(axis_name) == context_parallel_axis()
+        ):
+            raise ValueError(
+                f"sparse_ep cannot put experts on mesh axis {axis_name!r}: context parallelism shards the sequence "
+                f"over it; set device_config.moe_axis to another axis"
+            )
         super().__init__(config, moe_axis_name=axis_name)
         self.axis_name = axis_name
-        mesh = ttml.maybe_mesh()
         # EP size 1 (no mesh, or an axis of size 1) is the degenerate case: this
         # chip owns every expert, so the EP collectives below are identities and
         # are skipped. They would otherwise throw -- all_reduce / all_gather

@@ -2,8 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Python context parallelism: config, mesh naming, CP token order and batch layout, ring attention and a Llama with
-CP against the same Llama without CP, on one [1, 2] mesh."""
+"""Python context parallelism: config, mesh naming, CP token order and batch layout, ring attention, and a Llama and a
+DeepSeek with CP against the same model without CP, on one [1, 2] mesh."""
 
 import numpy as np
 import pytest
@@ -13,6 +13,8 @@ import ttml
 from ttml.common.config import DeviceConfig
 from ttml.common.utils import build_mesh
 from ttml.datasets import causal_lm_cp_collate_fn
+from ttml.models.deepseek import DeepSeek, DeepSeekConfig
+from ttml.models.deepseek.moe_sparse_ep import SparseMoEEP
 from ttml.models.llama import Llama, LlamaConfig
 from ttml.trainers.grpo_trainer.grpo_ttml_model import open_device
 
@@ -81,16 +83,40 @@ def _concat(dim):
     return ttml.core.distributed.concat_mesh_to_tensor_composer(device, dim)
 
 
-LLAMA_SEQ, LLAMA_VOCAB = 128, 256
+SEQ, VOCAB = 128, 256
 LLAMA_CONFIG = dict(
     hidden_size=64,
     intermediate_size=128,
     num_hidden_layers=2,
     num_attention_heads=2,
     num_key_value_heads=1,
-    vocab_size=LLAMA_VOCAB,
-    max_position_embeddings=LLAMA_SEQ,
+    vocab_size=VOCAB,
+    max_position_embeddings=SEQ,
 )
+# Q/K head dim 96 against V head dim 64, as in DeepSeek's MLA. Every token takes every expert, so no top-k choice can
+# flip between the two runs on attention outputs that differ by rounding.
+DEEPSEEK_CONFIG = dict(
+    vocab_size=VOCAB,
+    dim=128,
+    inter_dim=256,
+    moe_inter_dim=64,
+    n_layers=2,
+    n_dense_layers=1,
+    n_heads=2,
+    n_routed_experts=4,
+    n_activated_experts=4,
+    n_expert_groups=1,
+    q_lora_rank=0,
+    kv_lora_rank=64,
+    qk_nope_head_dim=64,
+    qk_rope_head_dim=32,
+    v_head_dim=64,
+    max_seq_len=SEQ,
+)
+MODELS = {
+    "llama": lambda: Llama(LlamaConfig(**LLAMA_CONFIG)),
+    "deepseek": lambda: DeepSeek(DeepSeekConfig(**DEEPSEEK_CONFIG)),
+}
 
 
 def _gather(tensor, verify_replicas=False):
@@ -106,19 +132,17 @@ def _backward_loss(logits, labels):
     ttml.parallel.cross_entropy_loss(logits, labels, ttml.ops.ReduceType.MEAN).backward(False)
 
 
-def _llama_tokens():
+def _tokens():
     rng = np.random.default_rng(0)
-    return [rng.integers(0, LLAMA_VOCAB, size=LLAMA_SEQ).astype(np.uint32) for _ in range(2)]
+    return [rng.integers(0, VOCAB, size=SEQ).astype(np.uint32) for _ in range(2)]
 
 
-def _run_llama_without_cp():
-    """Logits, weights and gradients of a Llama without CP, on the sequence replicated on each device."""
-    tokens, labels = _llama_tokens()
-    model = Llama(LlamaConfig(**LLAMA_CONFIG))
-    ids = ttml.autograd.Tensor.from_numpy(
-        tokens.reshape(1, 1, 1, LLAMA_SEQ), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32
-    )
-    targets = ttml.autograd.Tensor.from_numpy(labels.reshape(1, LLAMA_SEQ), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32)
+def _run_without_cp(build_model):
+    """Logits, weights and gradients of a model without CP, on the sequence replicated on each device."""
+    tokens, labels = _tokens()
+    model = build_model()
+    ids = ttml.autograd.Tensor.from_numpy(tokens.reshape(1, 1, 1, SEQ), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32)
+    targets = ttml.autograd.Tensor.from_numpy(labels.reshape(1, SEQ), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32)
     logits = model(ids, None)
     _backward_loss(logits, targets)
     weights = {name: _gather(tensor) for name, tensor in model.named_parameters()}
@@ -129,16 +153,16 @@ def _run_llama_without_cp():
 
 @pytest.fixture(scope="module")
 def cp_mesh(fresh_device_mesh):
-    """The [1, 2] mesh with zig-zag CP on, yielded with the Llama reference without CP: once CP is on, every Llama
-    built runs ring attention, so the reference is computed first."""
+    """The [1, 2] mesh with zig-zag CP on, yielded with each model's reference without CP: once CP is on, every model
+    built runs ring attention, so the references are computed first."""
     with fresh_device_mesh((1, 2), ("dp", "cp"), what="cp") as mesh:
-        reference = _run_llama_without_cp()
+        references = {name: _run_without_cp(build_model) for name, build_model in MODELS.items()}
         ttml.autograd.AutoContext.get_instance().initialize_parallelism_context(
             ttml.autograd.DistributedConfig(
                 cp=ttml.autograd.ContextParallelConfig(sharding=ttml.autograd.CpSharding.ZigZag)
             )
         )
-        yield mesh, reference
+        yield mesh, references
 
 
 @pytest.mark.requires_device
@@ -212,17 +236,24 @@ def test_ring_attention_rejects_mask_under_cp(cp_mesh, expect_error):
 
 
 @pytest.mark.requires_device
-def test_llama_under_cp_matches_llama_without_cp(cp_mesh):
-    _, (want_logits, weights, want_grads) = cp_mesh
-    tokens, labels = _llama_tokens()
-    model = Llama(LlamaConfig(**LLAMA_CONFIG))
+def test_sparse_ep_rejects_experts_on_the_cp_axis(cp_mesh, expect_error):
+    with expect_error(ValueError, "context parallelism shards the sequence over it"):
+        SparseMoEEP(DeepSeekConfig(**DEEPSEEK_CONFIG), axis_name="cp")
+
+
+@pytest.mark.requires_device
+@pytest.mark.parametrize("model_name", MODELS)
+def test_model_under_cp_matches_model_without_cp(cp_mesh, model_name):
+    want_logits, weights, want_grads = cp_mesh[1][model_name]
+    tokens, labels = _tokens()
+    model = MODELS[model_name]()
     for name, tensor in model.named_parameters():
         ttml.autograd.assign_numpy(tensor, weights[name])
-    batch = causal_lm_cp_collate_fn([{"input_ids": tokens.tolist(), "labels": labels.tolist()}], LLAMA_SEQ)
+    batch = causal_lm_cp_collate_fn([{"input_ids": tokens.tolist(), "labels": labels.tolist()}], SEQ)
     logits = model(batch.input_ids, None)
     _backward_loss(logits, batch.labels)
     ttml.sync_gradients(model.parameters())
-    order = np.asarray(_pctx().cp_token_order(LLAMA_SEQ))
+    order = np.asarray(_pctx().cp_token_order(SEQ))
     got_logits = _gather(logits)[:, :, np.argsort(order), :]
     got_grads = _grads(model)
     ttml.autograd.AutoContext.get_instance().reset_graph()

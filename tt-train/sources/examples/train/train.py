@@ -144,8 +144,8 @@ def resolve_effective_max_steps(training_cfg: TrainingConfig, steps_per_epoch: f
 
 def init_context_parallel(device_cfg: DeviceConfig, model_type: str) -> None:
     """Turn on context parallelism. Runs before the model is built: RoPE tables and attention read the CP layout."""
-    if model_type != "llama":
-        raise NotImplementedError(f"Context parallelism is supported for llama only, not {model_type}")
+    if model_type not in ("llama", "deepseek"):
+        raise NotImplementedError(f"Context parallelism is supported for llama and deepseek only, not {model_type}")
     ttml.autograd.AutoContext.get_instance().initialize_parallelism_context(
         ttml.autograd.DistributedConfig(enable_tp=device_cfg.enable_tp, cp=device_cfg.cp_config)
     )
