@@ -42,7 +42,7 @@
 #include "hostdev/cce_spa_routes.h"
 #include "hostdevcommon/common_values.hpp"
 #include <tt-metalium/utils/math.hpp>
-#include <umd/device/coordinates/grendel_noc_address_resolver.hpp>
+#include <tt-umd/coordinates/grendel_noc_address_resolver.hpp>
 #include <tt-umd/types/blackhole_eth.hpp>
 #include <tt-umd/types/xy_pair.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
