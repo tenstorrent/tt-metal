@@ -122,6 +122,7 @@ class VisionTransformer(LightweightModule):
         unpadded_seq_len,
         rot_mats,
         trim_before_merger=True,
+        cu_window_seqlens=None,
     ):
         """
         Forward pass through the Vision Transformer blocks.
@@ -136,6 +137,8 @@ class VisionTransformer(LightweightModule):
                 `prepare_residual_tensor_prefill` shards at load time.
             unpadded_seq_len (int): Real sequence length before padding.
             rot_mats (list): Rotation matrices for positional embeddings.
+            cu_window_seqlens (ttnn.Tensor, optional): uint32 [0, unpadded_seq_len, seq_len] attention windows, so the
+                valid patches never attend to the padding rows.
 
         Returns:
             ttnn.Tensor: Output tensor, fractured along dim=3 (each device owns
@@ -145,6 +148,7 @@ class VisionTransformer(LightweightModule):
             x = block(
                 x,
                 rot_mats=rot_mats,
+                cu_window_seqlens=cu_window_seqlens,
             )
 
         # The PatchMerger consumes the block output fractured along dim=3
@@ -208,7 +212,7 @@ class DropInVisionTransformer(torch.nn.Module):
     def spatial_merge_size(self):
         return self.model_args.hf_config.vision_config.spatial_merge_size
 
-    def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, host_trim: bool = False):
+    def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, host_trim: bool = False, to_host: bool = False):
         """
         Forward pass mimicking the Qwen3_5_VisionTransformerPretrainedModel interface.
 
@@ -223,6 +227,8 @@ class DropInVisionTransformer(torch.nn.Module):
             traces were captured -- a program first dispatched after capture can be clobbered by a later trace replay
             and hang the next vision call), the valid merged rows are trimmed on HOST and uploaded as one 2D
             [num_merged_tokens, out_hidden] bf16 TILE tensor, hidden-sharded across the mesh.
+        to_host (with host_trim): return those trimmed rows as the host torch tensor instead of uploading them (the
+            encoder service writes them to its store).
 
         Returns:
             torch.Tensor: Output tensor with shape [1, B, seq_len, out_hidden_size] (host_trim: [n_tokens, hidden]).
@@ -286,6 +292,16 @@ class DropInVisionTransformer(torch.nn.Module):
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.model_args.mesh_device),
             )
             rot_mats = [cos, sin]
+            # The attention is full (non-causal) over the image, so the padding rows get a window of their own: one
+            # window over the valid patches, one over the padding. Without it every valid patch also attends to the
+            # padding rows, which costs PCC in proportion to the padding (0.84 vs HF fp32 at 50% padding).
+            cu_window_seqlens = ttnn.from_torch(
+                torch.tensor([0, unpadded_seq_len, seq_len], dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.model_args.mesh_device,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.model_args.mesh_device),
+            )
 
             # 5. Prepare input tensor for the TT model using window_index
             tt_input = self.tt_model.prepare_input(patch_input, seq_len)
@@ -296,10 +312,12 @@ class DropInVisionTransformer(torch.nn.Module):
                 unpadded_seq_len=unpadded_seq_len,
                 rot_mats=rot_mats,  # Use rot_mats generated in this forward pass
                 trim_before_merger=not host_trim,
+                cu_window_seqlens=cu_window_seqlens,
             )
 
             # deallocate device tensors that are not needed by decode
             ttnn.deallocate(tt_input)
+            ttnn.deallocate(cu_window_seqlens)
             ttnn.deallocate(cos)
             ttnn.deallocate(sin)
             ttnn.deallocate(rot_mats[0])
@@ -344,6 +362,8 @@ class DropInVisionTransformer(torch.nn.Module):
 
         if host_trim:
             rows = torch.cat(final_outputs, dim=0)
+            if to_host:
+                return rows
             mesh = self.model_args.mesh_device
             # Tilize on the HOST (no device= here): the row count depends on the request's image size, and a device
             # tilize (Tilize / TilizeWithValPadding) is a program keyed by that shape, i.e. one NEW program compiled

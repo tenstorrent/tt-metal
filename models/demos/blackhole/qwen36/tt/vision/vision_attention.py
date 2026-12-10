@@ -111,6 +111,7 @@ class VisionAttention(LightweightModule):
 
         self.transformation_mats = transformation_mats
         self.decoders_optimizations = configuration.decoders_optimizations
+        self.high_precision = configuration.high_precision
         self.model_config = configuration.get_model_config()
         self.ccl_topology = configuration.ccl_topology()
         self.is_multichip = configuration.is_multichip
@@ -184,7 +185,7 @@ class VisionAttention(LightweightModule):
         # qkv_cat shape: [1, 1, dim, tp * local_qkv_size]; shard dim=-1 across cluster axis 1.
         self.wqkv = ttnn.as_tensor(
             qkv_cat,
-            dtype=ttnn.bfloat8_b,
+            dtype=configuration.vision_weight_dtype,
             layout=ttnn.TILE_LAYOUT,
             device=self.mesh_device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -210,7 +211,7 @@ class VisionAttention(LightweightModule):
                 qkv_bias,
                 device=self.mesh_device,
                 mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, dims=(None, -1), mesh_shape=self.cluster_shape),
-                dtype=ttnn.bfloat8_b,
+                dtype=configuration.vision_weight_dtype,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 layout=ttnn.TILE_LAYOUT,
                 cache_file_name=cache_name("wqkv_bias_col"),
@@ -367,14 +368,17 @@ class VisionAttention(LightweightModule):
         )
         ttnn.deallocate(k_heads_1KSD_pre_rot)
 
-        q_heads_1QSD_8b = ttnn.typecast(q_heads_1QSD, dtype=ttnn.bfloat8_b)
-        ttnn.deallocate(q_heads_1QSD)
+        _hp = self.high_precision  # bf16 q / v into SDPA and a bf16 output projection
+        q_heads_1QSD_8b = q_heads_1QSD if _hp else ttnn.typecast(q_heads_1QSD, dtype=ttnn.bfloat8_b)
+        if not _hp:
+            ttnn.deallocate(q_heads_1QSD)
 
         k_heads_1KSD_8b = ttnn.typecast(k_heads_1KSD, dtype=self.kv_cache_dtype)
         ttnn.deallocate(k_heads_1KSD)
 
-        v_heads_1VSD_8b = ttnn.typecast(v_heads_1VSD, dtype=ttnn.bfloat8_b)
-        ttnn.deallocate(v_heads_1VSD)
+        v_heads_1VSD_8b = v_heads_1VSD if _hp else ttnn.typecast(v_heads_1VSD, dtype=ttnn.bfloat8_b)
+        if not _hp:
+            ttnn.deallocate(v_heads_1VSD)
 
         # ---- SDPA (purely local; each device runs its own n_local_heads) ----------
         attn_output_84SD = ttnn.transformer.scaled_dot_product_attention(
@@ -409,7 +413,7 @@ class VisionAttention(LightweightModule):
             attn_output_11SH,
             self.wo,
             compute_kernel_config=self.li_o_prefill_compute_kernel_cfg,
-            dtype=self.activation_dtype or ttnn.bfloat8_b,
+            dtype=ttnn.bfloat16 if _hp else (self.activation_dtype or ttnn.bfloat8_b),
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             program_config=self.model_config["VISION_WO_PREFILL_PROGCFG"](seq_len),
         )
