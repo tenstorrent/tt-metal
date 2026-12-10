@@ -10,6 +10,7 @@ Pass --mesh to exercise exception unwinding through ttnn.close_mesh_device().
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import math
 import os
 import re
@@ -80,24 +81,28 @@ def timed(label: str, fn) -> None:
             raise
 
 
-def peer_exit_notify_survivors_recover():
+def peer_exit_notify_survivors_recover(open_mesh):
     import ttnn
 
     ttnn.init_distributed_context()
     rank = int(ttnn.distributed_context_get_rank())
-    ttnn.distributed_context_barrier()
-    if rank == 1:
-        sys.exit(1)
+    original_size = int(ttnn.distributed_context_get_size())
+    scope = ttnn.create_mesh_device(mesh_shape=ttnn.MeshShape(8, 4)) if open_mesh else nullcontext()
     try:
-        ttnn.distributed_context_barrier(timeout_seconds=5)
+        with scope:
+            ttnn.distributed_context_barrier()
+            if rank == 1:
+                time.sleep(0.3)  # allow all survivors to enter their unbounded barrier
+                os._exit(1)
+            ttnn.distributed_context_barrier()
     except ttnn.PeerExitError:
         ttnn.distributed_context_revoke_and_shrink()
     else:
         raise AssertionError("the barrier did not report rank 1's exit")
-    assert int(ttnn.distributed_context_get_size()) == 1
-    assert int(ttnn.distributed_context_get_rank()) == 0
-    ttnn.distributed_context_barrier(timeout_seconds=5)
-    print("rank 0 completed the barrier after shrink", flush=True)
+    assert int(ttnn.distributed_context_get_size()) == original_size - 1
+    assert int(ttnn.distributed_context_get_rank()) == (0 if rank == 0 else 1)
+    ttnn.distributed_context_barrier()
+    print(f"rank {rank} completed the barrier after shrink", flush=True)
 
 
 def rank_main() -> None:
@@ -111,7 +116,7 @@ def rank_main() -> None:
     parser.add_argument("--mesh", action="store_true")
     args = parser.parse_args()
     if SCENARIO == "recover":
-        peer_exit_notify_survivors_recover()
+        peer_exit_notify_survivors_recover(args.mesh)
         return
     timeout = args.operation_timeout
     if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
@@ -244,6 +249,7 @@ from sanity_common import (  # noqa: E402
     DEADLINE_HANG,
     PYTHON,
     ROOT,
+    THREE_RANK_BINDING,
     _session_dirs,
     _singleton,
     clean,
@@ -715,20 +721,35 @@ def test_peer_exit_notify_is_an_exception():
 
 
 def test_peer_exit_notify_survivors_recover():
-    """--on-peer-exit notify, the recovery: rank 1 exits 1, rank 0's barrier raises PeerExitError, rank 0 calls
+    """--on-peer-exit notify, the recovery: rank 1 exits 1, both surviving barriers raise PeerExitError. Each survivor calls
     ttnn.distributed_context_revoke_and_shrink() (ULFM: the world becomes the survivors) and its next barrier works
-    on the shrunken world; it exits 0. Nothing is stopped or forced."""
+    on the shrunken world. Nothing is stopped or forced."""
     r = run_case(
         "py_peer_exit_recover",
         {"PROBE_SCENARIO": "recover"},
         DEADLINE_END,
-        cmd=context_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+        cmd=context_cmd(binding=THREE_RANK_BINDING, mapping=None, ttrun_extra=("--on-peer-exit", "notify")),
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
-    assert any(line.endswith("rank 0 completed the barrier after shrink") for line in r.log.splitlines()), r.log[-3000:]
+    for rank in (0, 2):
+        assert f"rank {rank} completed the barrier after shrink" in r.log, r.log[-3000:]
     assert r.exit == 1 and "origin=rank 1 on " in r.log, r.log[-3000:]
     assert "stopping the job" not in r.log and "forced" not in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_peer_exit_can_recover_outside_mesh_scope():
+    """Unwinding closes the mesh before an outer catch recovers the surviving rank."""
+    r = run_case(
+        "py_peer_recover_outside_mesh",
+        {"PROBE_SCENARIO": "recover"},
+        DEADLINE_END,
+        cmd=ttrun_cmd(rank_program=[PYTHON, __file__, "--mesh"], ttrun_extra=("--on-peer-exit", "notify")),
+    )
+    ended(r)
+    assert "rank 0 completed the barrier after shrink" in r.log, r.log[-3000:]
+    assert r.exit == 1 and "origin=rank 1 on " in r.log, r.log[-3000:]
     clean(r)
 
 
@@ -793,6 +814,27 @@ def test_raise_after_open():
     stopped_by(r, 1, "Python exception RuntimeError: injected failure at after_open", 1)
     tore_down(r, ranks=(0,))
     tore_down(r, ranks=(1,), reason="Python exception")
+    clean(r)
+
+
+def test_uncaught_peer_exit_closes_mesh():
+    """Rank 1 dies; rank 0 unwinds through its mesh finally and leaves through normal runtime cleanup."""
+    r = run_case(
+        "py_uncaught_peer_mesh",
+        {
+            "PROBE_SCENARIO": "sigkill",
+            "PROBE_COLL": "barrier",
+            "PROBE_ON_ERROR": "exit",
+            "TT_LOGGER_LEVEL": "info",
+            "TT_LOGGER_TYPES": "UMD",
+        },
+        DEADLINE_END,
+        cmd=ttrun_cmd(rank_program=[PYTHON, __file__, "--mesh"], ttrun_extra=("--on-peer-exit", "notify")),
+    )
+    ended(r)
+    rank_saw(r, 0, "native_mesh_close_returned")
+    tore_down(r, ranks=(0,), reason="Python exception PeerExitError")
+    assert r.exit == 137 and "Cluster destructor completed." in r.log, r.log[-4000:]
     clean(r)
 
 

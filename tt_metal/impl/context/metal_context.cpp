@@ -4,10 +4,13 @@
 
 #include <tt_stl/fmt.hpp>
 #include <cstdint>
-#include <algorithm>
+#include <cstdlib>
+#include <exception>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <set>
+#include <utility>
 #include <vector>
 
 #include <tracy/Tracy.hpp>
@@ -20,7 +23,9 @@
 #include <tt-metalium/experimental/context/metal_env.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include "impl/dispatch/dispatch_engine_cores.hpp"
-#include "distributed/mesh_device_impl.hpp"
+#include <internal/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include "tools/scaleout/tt_run/mpi_rank_control.hpp"
 #include "metal_env_impl.hpp"
 #include "context_descriptor.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -70,16 +75,10 @@ std::mutex g_instance_mutex;
 
 namespace {
 
+// Keep the device/simulator exit hooks adjacent even if MPI initializes on another thread.
+std::mutex exit_registration_mutex;
 bool registered_handlers = false;
 bool teardown_registered_after_silicon_open = false;
-
-void register_exit_teardown() {
-    std::atexit([]() {
-        // Exit closes any devices still open instead of throwing.
-        MetalContext::destroy_all_instances(false);
-    });
-    install_simulator_exit_guard();
-}
 
 void check_context_id(ContextId context_id) {
     TT_FATAL(context_id.get() >= 0, "context_id {} is invalid.", context_id);
@@ -442,7 +441,7 @@ MetalContext& MetalContext::instance(ContextId context_id) {
         }
         create_default_instance_implicit_locked();
         instance = g_instances[DEFAULT_CONTEXT_ID.get()].load(std::memory_order_acquire);
-        register_handlers_locked(/*silicon_cluster_open=*/!instance->rtoptions().get_mock_enabled());
+        register_device_exit_handlers_locked(/*silicon_cluster_open=*/!instance->rtoptions().get_mock_enabled());
     }
     return *instance;
 }
@@ -469,7 +468,7 @@ ContextId MetalContext::create_default_instance_implicit_locked() {
 ContextId MetalContext::create_instance(MetalEnv& env_to_use) {
     std::lock_guard lock(g_instance_mutex);
     const bool silicon = !MetalEnvAccessor(env_to_use).impl().get_rtoptions().get_mock_enabled();
-    register_handlers_locked(/*silicon_cluster_open=*/silicon);
+    register_device_exit_handlers_locked(/*silicon_cluster_open=*/silicon);
 
     // Allow only one instance connected to a silicon cluster
     if (silicon) {
@@ -512,14 +511,49 @@ void MetalContext::destroy_all_instances(bool check_device_count) {
     }
 }
 
-void MetalContext::register_handlers_locked(bool silicon_cluster_open) {
+void internal::register_mpi_exit_handlers(void (*on_process_exit)(int, void*), std::terminate_handler on_terminate) {
+    std::lock_guard lock(exit_registration_mutex);
+    ::on_exit(on_process_exit, nullptr);
+    std::set_terminate(on_terminate);
+}
+
+static void destroy_contexts_at_exit() {
+    if (distributed::multihost::job_stop::is_terminating()) {
+        for (const auto& slot : g_instances) {
+            auto* context = slot.load(std::memory_order_acquire);
+            if (!context) {
+                continue;
+            }
+            // Closing the last mesh may destroy its context. Detach the list before closing any mesh.
+            const auto meshes = context->device_manager()->take_meshes_for_rank_exit();
+            for (const auto& entry : meshes | std::views::reverse) {
+                if (auto mesh = entry.lock(); mesh && mesh->is_initialized()) {
+                    internal::close_mesh_device(*mesh, /*wait_for_peers=*/false);
+                }
+            }
+        }
+    }
+    // A client can still own devices at process exit.
+    MetalContext::destroy_all_instances(/*check_device_count=*/false);
+}
+
+// Exit hooks run in reverse order: guard, device cleanup, simulator termination.
+static void register_exit_teardown() {
+    std::atexit(destroy_contexts_at_exit);
+    install_simulator_exit_guard();
+}
+
+// Device and simulator cleanup starts with the first context. The exit teardown is registered again after the
+// first silicon cluster opens: the statics ~Cluster uses (UMD's TLB tables) were built after the first
+// registration, and exit hooks run in reverse order. MPI-only ranks register their hooks during MPI startup.
+void MetalContext::register_device_exit_handlers_locked(bool silicon_cluster_open) {
+    std::lock_guard lock(exit_registration_mutex);
     if (!registered_handlers) {
-        // Registered first so it runs after destroy_all_instances.
+        // Registered first so it runs after the device cleanup.
         install_simulator_termination_handler();
         register_exit_teardown();
         registered_handlers = true;
     } else if (silicon_cluster_open && !teardown_registered_after_silicon_open) {
-        // Re-register: the statics ~Cluster uses (UMD's TLB tables) were built after the first registration.
         register_exit_teardown();
     }
     teardown_registered_after_silicon_open = teardown_registered_after_silicon_open || silicon_cluster_open;
