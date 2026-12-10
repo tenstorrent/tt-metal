@@ -5,10 +5,17 @@
 --link-check``) open their meshes on the two-mesh fabric and pass per-chip rows over the same rank-scoped sockets the
 decode's boundary links use (:func:`~models.experimental.glm53.tt.decode.model.rank_socket`):
 
-* forward: rank 0's last ``tp x 1`` column -> rank 1's first column (a hidden row crossing to the next host);
+``GLM53_LINK_LAYOUT=wrap`` (the default, the decode's 8-stage MTP layout: stage ranks ``0,1,1,1,1,0,0,0``):
+
+* forward: rank 0's first ``tp x 1`` column (stage 0) -> rank 1's first column (stage 1);
+* back: rank 1's last column (stage 4) -> rank 0's second column (stage 5).
+
+``GLM53_LINK_LAYOUT=chain`` (rank 0 the first stages, rank 1 the rest):
+
+* forward: rank 0's last column -> rank 1's first column (a hidden row crossing to the next host);
 * back: rank 1's first column -> rank 0's first column (the token loop's packet to stage 0).
 
-Rank 1 echoes what it received; both sides compare byte for byte with the seeded rows, then time round trips.
+Rank 1 echoes what it received (from its back column: a copy through the host when that is not the forward one); both sides compare byte for byte with the seeded rows, then time round trips.
 Prints ``LINK OK`` on each rank or exits non-zero.
 """
 
@@ -37,7 +44,13 @@ def main() -> int:
         print(f"{tag} needs a 2-rank job, got {world}", flush=True)
         return 2
     cols = [mesh.create_submesh(ttnn.MeshShape(shape[0], 1), ttnn.MeshCoordinate(0, c)) for c in range(shape[1])]
-    sub = cols[-1] if rank == 0 else cols[0]  # the forward link's end on this rank
+    layout = os.environ.get("GLM53_LINK_LAYOUT", "wrap")
+    assert layout in ("wrap", "chain"), layout
+    # (rank 0's forward sender, rank 1's forward receiver, rank 1's back sender, rank 0's back receiver)
+    if layout == "wrap":
+        tx0, rx1, tx1, rx0 = cols[0], cols[0], cols[-1], cols[min(1, len(cols) - 1)]
+    else:
+        tx0, rx1, tx1, rx0 = cols[-1], cols[0], cols[0], cols[0]
     print(f"{tag} mesh {tuple(mesh.shape)} open, {len(cols)} columns", flush=True)
 
     # first hop and link count from each local chip toward the peer mesh's chips (as deepseek_v41_flash's xhost check)
@@ -90,39 +103,41 @@ def main() -> int:
     ttnn.distributed_context_barrier()
     t0 = time.perf_counter()
     if rank == 0:
-        fwd = rank_socket(cols[-1], 0, 1)
-        back = rank_socket(cols[0], 1, 0)
+        fwd = rank_socket(tx0, 0, 1)
+        back = rank_socket(rx0, 1, 0)
     else:
-        fwd = rank_socket(cols[0], 0, 1)
-        back = rank_socket(cols[0], 1, 0)
+        fwd = rank_socket(rx1, 0, 1)
+        back = rank_socket(tx1, 1, 0)
     print(f"{tag} sockets connected in {time.perf_counter() - t0:.2f} s", flush=True)
 
     ok = True
     if rank == 0:
-        src, dst = on(cols[-1], rows), on(cols[0])
+        src, dst = on(tx0, rows), on(rx0)
         ttnn.experimental.send_direct_async(src, fwd)
         ttnn.experimental.recv_direct_async(dst, back)
-        got = host(dst, cols[0])
+        got = host(dst, rx0)
         ok = torch.equal(got, rows)
         print(f"{tag} echo {'matches' if ok else 'DIFFERS from'} the rows sent", flush=True)
         t0 = time.perf_counter()
         for _ in range(ROUNDS):
             ttnn.experimental.send_direct_async(src, fwd)
             ttnn.experimental.recv_direct_async(dst, back)
-        ttnn.synchronize_device(cols[0])
+        ttnn.synchronize_device(rx0)
         dt = (time.perf_counter() - t0) / ROUNDS
         print(f"{tag} {ROUNDS} round trips, {dt * 1e6:.0f} us each (host-dispatched, both hops)", flush=True)
     else:
-        buf = on(cols[0])
+        buf = on(rx1)
         ttnn.experimental.recv_direct_async(buf, fwd)
-        got = host(buf, cols[0])
+        got = host(buf, rx1)
         ok = torch.equal(got, rows)
         print(f"{tag} forward rows {'match' if ok else 'DIFFER'}", flush=True)
-        ttnn.experimental.send_direct_async(buf, back)
+        echo = buf if tx1 is rx1 else on(tx1, got)  # the back link's sender holds what came in
+        ttnn.experimental.send_direct_async(echo, back)
         for _ in range(ROUNDS):
             ttnn.experimental.recv_direct_async(buf, fwd)
-            ttnn.experimental.send_direct_async(buf, back)
-        ttnn.synchronize_device(cols[0])
+            ttnn.experimental.send_direct_async(echo, back)
+        ttnn.synchronize_device(rx1)
+        ttnn.synchronize_device(tx1)
 
     ok_all = ok
     ttnn.distributed_context_barrier()
