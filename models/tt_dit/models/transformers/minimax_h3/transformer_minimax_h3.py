@@ -414,6 +414,7 @@ class MiniMaxH3Transformer3DModel(Module):
         # 4. The block stack. `_sol_dense_step`: see `set_sol_dense_step`; `_balanced_rows_pins`: its setter too.
         self._sol_dense_step = False
         self._balanced_rows_pins = True
+        self._sdpa_step_fidelity = None  # see `set_sdpa_matmul_fidelity`
         self._sol_constants: dict = {}  # rows per device -> SolRouteConstants, shared by the blocks
         self.transformer_blocks = ModuleList(
             [
@@ -714,6 +715,7 @@ class MiniMaxH3Transformer3DModel(Module):
                 adaln_step_selector is not None,
                 self._sol_dense_step,
                 self._balanced_rows_pins,
+                self._sdpa_step_fidelity,
             ),
             timestep_idx=timestep_idx,
             video_out_indices=video_out_indices,
@@ -993,6 +995,13 @@ class MiniMaxH3Transformer3DModel(Module):
         self._sol_dense_step = dense
         for block in self.transformer_blocks:
             block.attn._sol["dense_step"] = dense
+
+    def set_sdpa_matmul_fidelity(self, fidelity: ttnn.MathFidelity | None) -> None:
+        """Run the next forwards' ring joint SDPA multiplies at `fidelity`; None is each block's built value. It is
+        part of `block_stack`'s trace key, as the dense flag is."""
+        self._sdpa_step_fidelity = fidelity
+        for block in self.transformer_blocks:
+            block.attn.set_sdpa_matmul_fidelity(fidelity)
 
     def set_balanced_rows_pins(self, on: bool) -> None:
         """Run the next forwards with the pins of `agmm_balanced_rows` (True, as built) or, at those rows too, with the

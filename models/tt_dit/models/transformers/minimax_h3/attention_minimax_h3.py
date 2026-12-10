@@ -269,10 +269,12 @@ class MiniMaxH3Attention(Module):
         full_grid = mesh_device.compute_with_storage_grid_size()
         self.full_grid = full_grid
         self.sdpa_worker_grid = (full_grid.x - 1, full_grid.y)  # reserve last column for CCL
-        self._sdpa_program_configs: dict[tuple[int, bool, bool], ttnn.SDPAProgramConfig] = {}
+        self._sdpa_program_configs: dict[tuple, ttnn.SDPAProgramConfig] = {}
         # QK^T and softmax @ V fidelity: the env flag, else the caller's `sdpa_matmul_fidelity` (None keeps the
         # op's HiFi2). Only the ring joint SDPA path honours it: the exp ring path does not pass it.
         self.sdpa_matmul_fidelity = math_fidelity_from_env("MINIMAX_H3_SDPA_MM_FIDELITY", sdpa_matmul_fidelity)
+        # A forward can run at another fidelity (`set_sdpa_matmul_fidelity`); None is the value above.
+        self._sdpa_step_fidelity: ttnn.MathFidelity | None = None
 
         self.mm_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
@@ -526,7 +528,10 @@ class MiniMaxH3Attention(Module):
 
         `windowed` caps k at 256 so the on-device mask CB fits in L1.
         """
-        key = (seq_local, ring, windowed)
+        fidelity = None
+        if ring:
+            fidelity = self.sdpa_matmul_fidelity if self._sdpa_step_fidelity is None else self._sdpa_step_fidelity
+        key = (seq_local, ring, windowed, fidelity)
         if key not in self._sdpa_program_configs:
             tile = ttnn.TILE_SIZE
             measured = self.measured_sdpa_chunk_sizes.get(seq_local)
@@ -557,9 +562,14 @@ class MiniMaxH3Attention(Module):
                 k_chunk_size=k_chunk,
                 exp_approx_mode=False,  # NOTE: False is more correct
                 min_blocked_pack_tiles=2,
-                matmul_math_fidelity=self.sdpa_matmul_fidelity if ring else None,
+                matmul_math_fidelity=fidelity,
             )
         return self._sdpa_program_configs[key]
+
+    def set_sdpa_matmul_fidelity(self, fidelity: ttnn.MathFidelity | None) -> None:
+        """Run the next forwards' ring joint SDPA multiplies at `fidelity`; None goes back to the built value. Each
+        fidelity is a program of its own. The Sol request and the dynamic-length configs keep the built value."""
+        self._sdpa_step_fidelity = fidelity
 
     # One accumulator entry and one Q chunk per pass, in tiles of `_EXP_L1_TILE_BYTES`. Mirrors the
     # CB table in exp_ring_joint_sdpa_program_factory.cpp; reproduces its measured 1,302,528 B at

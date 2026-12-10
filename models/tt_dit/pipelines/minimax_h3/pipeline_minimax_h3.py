@@ -3177,6 +3177,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         return timestep.reshape(-1, 1), None if endpoint is None else endpoint.reshape(-1, 1)
 
+    def _before_denoise(self, rung: int, canvas: tuple[int, int] | None, steps: int) -> None:
+        """Per-stage state a subclass keeps for `_before_step`: the request's rung, its latent canvas (None on a
+        low-res stage) and its number of forwards; nothing by default."""
+
     def _before_step(self, transformer: MiniMaxH3Transformer3DModel, step: int) -> None:
         """Per-step model state a subclass swaps in ahead of forward `step`; nothing by default."""
 
@@ -4806,6 +4810,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         timesteps = scheduler.timesteps
         audio_timesteps = audio_scheduler.timesteps
+        self._before_denoise(rung, canvas, len(timesteps))
         endpoints = self._step_endpoints(scheduler, audio_scheduler)
 
         row_slot, slot_roles = build_slot_routing(layout, roles=self.adaln_slot_roles)

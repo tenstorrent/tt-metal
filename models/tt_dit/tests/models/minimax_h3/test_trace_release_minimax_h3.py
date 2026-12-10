@@ -59,6 +59,7 @@ def _fake_pipeline(*, trace_denoise):
         _log=lambda message: None,
         _padded_length=lambda seq_len: seq_len,
         _step_endpoints=lambda scheduler, audio_scheduler: None,
+        _before_denoise=lambda rung, canvas, steps: None,
         _set_sol_attention=lambda *args, **kwargs: None,
         _is_sol_dense_step=lambda *args, **kwargs: False,
         _sol_job_dense_steps=lambda: None,

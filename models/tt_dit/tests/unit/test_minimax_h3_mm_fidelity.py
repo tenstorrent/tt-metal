@@ -211,3 +211,60 @@ def test_vae_decoder_matmul_fidelity(monkeypatch, fidelity, projections, sdpa):
     assert fidelities() == ([HIFI4, HIFI4, None, None], HIFI4)
     block.set_matmul_fidelity(None)
     assert fidelities() == ([None] * 4, HIFI2)
+
+
+def _ring_config_kwargs(monkeypatch, attention):
+    """The kwargs of a fresh ring joint SDPA config for 256 local tokens (None: the config was a cached one)."""
+    made = []
+    monkeypatch.setattr(ttnn, "SDPAProgramConfig", lambda **kwargs: made.append(kwargs) or SimpleNamespace(**kwargs))
+    config = attention._sdpa_program_config(256, ring=True)
+    return config, (made[0] if made else None)
+
+
+def test_a_forward_can_run_the_ring_sdpa_matmuls_at_another_fidelity(monkeypatch):
+    """`set_sdpa_matmul_fidelity` gives a program config of its own per fidelity; None goes back to the built one."""
+    monkeypatch.delenv(SDPA_FLAG, raising=False)
+    attention = _attention(monkeypatch, grid=BLACKHOLE, sizes=DIT)
+    built, kwargs = _ring_config_kwargs(monkeypatch, attention)
+    assert kwargs["matmul_math_fidelity"] is None
+    attention.set_sdpa_matmul_fidelity(LOFI)
+    lofi, kwargs = _ring_config_kwargs(monkeypatch, attention)
+    assert kwargs["matmul_math_fidelity"] == LOFI and lofi is not built
+    assert _ring_config_kwargs(monkeypatch, attention) == (lofi, None)
+    attention.set_sdpa_matmul_fidelity(None)
+    assert _ring_config_kwargs(monkeypatch, attention) == (built, None)
+
+
+@pytest.mark.parametrize(
+    ("request_", "expected"),
+    [
+        ({"flag": None}, set()),  # unset: every forward as built
+        ({"flag": None, "steps": 2, "warming": True}, set()),  # and warmup makes no LoFi program
+        ({"flag": "0"}, set()),
+        ({}, {5}),
+        ({"flag": "5, 6"}, {4, 5}),
+        ({"steps": 2, "warming": True}, {0}),  # warmup's first forward stands in: both programs exist before a clip
+        ({"pixels": (672, 1536)}, set()),  # as many pixels, another canvas
+        ({"pixels": None}, set()),  # a low-res stage
+        ({"rung": 76800}, set()),
+        ({"steps": 8}, set()),
+        ({"rungs": ()}, set()),  # another task or mesh, or the table floor off
+    ],
+)
+def test_flash_runs_the_forwards_the_key_names_at_lofi_on_the_rendered_text_cell_only(request_, expected):
+    """With MINIMAX_H3_SDPA_LOFI_FORWARDS unset no forward of any request runs at LoFi. Set, the forwards it names
+    (6: step 5) do on a 6-forward text request at rung 73728 on the 1344x768 canvas, and warmup of that rung makes
+    both programs. Every other request keeps each forward as built."""
+    from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_flash as flash
+
+    rungs = flash.FLASH_LOFI_RUNGS["t2va", 4, 8]
+    cell = {"flag": "6", "rungs": rungs, "rung": 73728, "pixels": (768, 1344), "steps": 6, "warming": False}
+    assert flash.lofi_steps(**{**cell, **request_}) == expected
+
+
+@pytest.mark.parametrize("flag", ["last", "7", "6,", "-1", "5;6"])
+def test_a_lofi_forwards_value_that_lists_no_forwards_raises_on_any_request(expect_error, flag):
+    from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_flash as flash
+
+    with expect_error(ValueError, flash.SDPA_LOFI_FORWARDS_FLAG):
+        flash.lofi_steps(flag, rungs=(), rung=76800, pixels=None, steps=8, warming=False)

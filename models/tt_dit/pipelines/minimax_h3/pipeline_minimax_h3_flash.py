@@ -56,6 +56,15 @@ FLASH_BALANCED_CANVAS = (768, 1344)
 # rung on it as well, so its first request finds those programs made.
 FLASH_TABLE_CANVAS = (672, 1536)
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
+# The text rungs, by the same key, where SDPA_LOFI_FORWARDS_FLAG takes effect, on the canvas below (pixels, height by
+# width) and with FLASH_DEFAULT_FORWARDS forwards: the 10 s text clip at 1344x768, the one request it was rendered on.
+FLASH_LOFI_RUNGS = {("t2va", 4, 8): (73728,)}
+FLASH_LOFI_CANVAS = (768, 1344)
+# The forwards of that request, counted from 1 and comma-separated, that run their ring joint SDPA multiplies at LoFi.
+# Unset or "0": every forward of every request as built. No default names one: forward 6, the last, held every picture
+# line on three seeds and read slightly lower on VBench on each; forward 1 gave another scene. TABLE_FLOOR_FLAG=0
+# empties the table above, so the key does nothing there.
+SDPA_LOFI_FORWARDS_FLAG = "MINIMAX_H3_SDPA_LOFI_FORWARDS"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
 
@@ -230,7 +239,31 @@ def _own_rungs(pipeline: MiniMaxH3Pipeline, table: dict) -> tuple[int, ...]:
     return table.get((pipeline.task, pipeline.tp_factor, pipeline.sp_factor), ())
 
 
+def lofi_steps(
+    flag: str | None, rungs: tuple[int, ...], rung: int, pixels: tuple[int, int] | None, steps: int, warming: bool
+) -> frozenset[int]:
+    """The steps (0-based) of a request whose forwards run their ring joint SDPA multiplies at LoFi: the forwards
+    `SDPA_LOFI_FORWARDS_FLAG` (`flag`: its value) names, on a request `FLASH_LOFI_RUNGS` stands for (`rungs`: the
+    pipeline's own of that table). No steps with the key unset or at "0", on any other request, and on a low-res stage,
+    which says no pixels. Warmup runs the rung with two forwards, whatever the served count: with a forward named, its
+    first stands in, so both programs are made there. A value that is not such a list raises on every request."""
+    names = (flag or "0").split(",")
+    if not all(name.strip().isdecimal() and int(name) <= FLASH_DEFAULT_FORWARDS for name in names):
+        raise ValueError(
+            f"{SDPA_LOFI_FORWARDS_FLAG} lists forwards 1 to {FLASH_DEFAULT_FORWARDS}, comma-separated, or is 0, "
+            f"not {flag!r}"
+        )
+    forwards = {int(name) for name in names} - {0}
+    if not forwards or rung not in rungs or pixels != FLASH_LOFI_CANVAS:
+        return frozenset()
+    if warming:
+        return frozenset({0})
+    return frozenset(forward - 1 for forward in forwards) if steps == FLASH_DEFAULT_FORWARDS else frozenset()
+
+
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
+    _lofi_steps: frozenset[int] = frozenset()  # 0-based steps of the request at hand, set by `_before_denoise`
+
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
         if os.environ.get(_TRANSFORMER_FILE_ENV, "").strip():
             raise ValueError(f"Flash builds from its own folder: unset {_TRANSFORMER_FILE_ENV}")
@@ -362,6 +395,22 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         if num_inference_steps is None:
             num_inference_steps = FLASH_DEFAULT_FORWARDS + 1
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
+
+    def _before_denoise(self, rung: int, canvas: tuple[int, int] | None, steps: int) -> None:
+        super()._before_denoise(rung, canvas, steps)
+        self._lofi_steps = lofi_steps(
+            os.environ.get(SDPA_LOFI_FORWARDS_FLAG),
+            _own_rungs(self, FLASH_LOFI_RUNGS),
+            rung,
+            canvas and self._pixels(canvas),
+            steps,
+            self._warming,
+        )
+
+    def _before_step(self, transformer, step: int) -> None:
+        super()._before_step(transformer, step)
+        # Every forward sets it, so a request after a LoFi forward is back at the built value.
+        transformer.set_sdpa_matmul_fidelity(ttnn.MathFidelity.LoFi if step in self._lofi_steps else None)
 
     def _read_config(self, subfolder: str) -> dict:
         if subfolder != self.transformer_subfolder:
