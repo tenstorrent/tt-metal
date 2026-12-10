@@ -5927,6 +5927,11 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   on a09u14 chip 0 (269523) fails the bar with the pick pcn 18 ibw 20 (890 us vs tt 876; pcn 45 ibw 1 857 passes): the
   unpriced step 2 (unequal per-row / per-side service the fluid does not produce) costs the many-reader configs most.
   The coupled price's non-monotonicity in compute is two steady states of the coupled loop, not one term (§4 IBW-1).
+- **Round 7: a09u14 chip 1's harvest and step 2's mechanism (§4 IBW-1 round 7).** On chip 1 (269664) the tree's pick
+  pcn 67 ibw 1 passes (0.97 of tt); pcn 70 ibw 2 and pcn 18 ibw 20 fail. The read's unequal service by row and side
+  comes from the door holding an accepted read until its response has left (ttsim-perf's router model with that door
+  reproduces il_head's per-reader ends and read ranking on three harvests); not priced: the shares miss the
+  measurement error on il_q27 and the model is flit-level.
 
 ### 2.28 The 1D TDP activity, duty-proportional as 2D's: measured, not landed (ACT, 2026-12-08)
 
@@ -7283,6 +7288,44 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     il_head's replays (267912 chip 10) the inequality is also by side: readers west of x 9 run 1.4-1.7x those east of
     it at pcn 18 / 20 (fluid equal). The fluid's merge rule (equal shares at each row merge, space-limited) does not
     produce either gradient. Not priced: the arbitration that gives these shares is not derived yet.
+  **Round 7 (2026-12-10): a09u14 chip 1's harvest measured; step 2's mechanism found in the router model; NOT priced.**
+  Exabox 269664 (bh-glx-110-a09u20 device 22, mask 0x1fff = a09u14 chip 1's harvest, column 10 missing; resets at
+  start, end and in the exit trap rc 0; AICLK 1.331-1.347 GHz; `scripts/ibw7_val.sh`, `mk_ibw7.py`, `ntq_cap7.py`;
+  data `results/out_269664`).
+  - **The op, sustained 10-call, ABBA (us, a / b; C++ ntp price):** tt's best (1d_in0 g12x8 ibw4 pcn21) 908.3 / 908.1;
+    the tree's own pick pcn 67 ibw 1 878.8 / 881.6 (priced 812.3; 0.968-0.971 of tt: passes); pcn 70 ibw 2 (the
+    _pyref pick on this harvest with picks.py's clock, both price versions; the C++ prices it 814.8, second) 932.3 /
+    933.2 (1.027: fails); pcn 45 ibw 1 857.8 / 857.3 (837.6; 0.944, the best); pcn 20 ibw 8 881.0 / 881.2 (845.3;
+    0.970); pcn 18 ibw 20 915.2 / 914.8 (851.0; 1.007); pcn 70 ibw 1 918.8 / 918.7 (888.7; 1.011). The C++ picks on this
+    die (its own clock contour) differ from picks.py's _pyref picks; step 1 moves no il_head price here (_pyref ntp and
+    ibw equal to 0.1 us), so the release candidate's pick on chip 1 is taken to be pcn 67 ibw 1 (C++ pick diff pending).
+  - **The two-state signature on the device (op zones, prof_patch.py's I1_BAR per block, last of 4 profiled calls;
+    the profiler slows the op to 1.27-1.31 ms):** pcn 70 ibw 2's row-3 west group lands 1.37 blocks (median; 1.3-2.0
+    over the run) behind the earliest group, the others 0-0.5; pcn 70 ibw 1's 0.52 (max 1.4). The lagging group is
+    the free read's slowest (below), so the "block behind" is the read's unequal service carried into the op, not a
+    fluid artifact.
+  - **Step 2's mechanism: a door holds an accepted read until its response has left the door.** The flit-level model
+    (`analysis/ilsim3.cpp` = DRM / NTQ's ilsim2, ttsim-perf's BH router model: per-input VC buffers with credits, round
+    robin per input and per output, X then Y; + a bank mask) with the ttsim door (a read slot held a fixed 184 cycles)
+    gives every row and side the same rate on every replay (flat 0.40-0.50 blocks / k-cycle) and ranks il_head's reads
+    wrongly. With the door's IL_DOOR_RD = 8 slots held until the response's tail leaves the door's NIU (`hold_mode 2`;
+    a discrete semantic, no constant), a slowed response injection backs the requests up the column FIFOs and the
+    merges' round robin shares them unequally by injection point: the model then reproduces
+    - il_head's per (row, side) reader ends on both harvests (chip 1 pcn 18 ibw 20: east readers 165-995 k vs model
+      150-1030 k, west 236-1199 k vs 266-1251 k; pcn 70 ibw 2: r4E 752 / r2E 951 / r3E 1083 / r4W 908 / r3W 1230 k vs
+      745 / 1011 / 1095 / 937 / 1292 k; pcn 45 ibw 1 678-1202 k vs 679-1252 k);
+    - the free-read ranking on all three measured harvests (267912 chip 0 and chip 10, 269664 chip 1): pcn 18 ibw 20
+      slowest of the 1D set on chips 0 / 10, pcn 70 ibw 2 slowest on chip 1 (model +10.9 % over pcn 45 ibw 1, measured
+      +7.6 %; the fluid has it 5.3 % FASTER: 1069 k vs 1299 k measured, -17.7 %);
+    - il_q27's column-9 row shares on all three chips (0.25-0.31 rows 2-3 .. 0.62-0.66 rows 6-7) and part of column 0's (rows 3 and 5 right, rows 2 and 6-7 off by 0.06-0.12).
+    It misses: il_q27 doors 4 + 5 on chip 1 (flat 0.47-0.54 measured; the model keeps 269155's 0.56 / 0.45 rows 2-3 /
+    4-7), il_q27 all banks (rows 2-3 0.20-0.22 vs 0.31-0.39), and the level (il_head all banks +4.0 to +7.2 %, il_q27
+    single doors +5.8 %). **Not priced:** the shares are not within the measurement error (run to run ~1 %), and the
+    mechanism lives in a flit-level model (15-60 s per il_head layout), not in a planner-speed term. What a price needs:
+    the fluid's door FIFO to hold a read until its response leaves (the door rate bounded by its injection link's
+    share), and the column merges' round robin by injection point instead of the merge rule's equal split of space.
+  - Chip 0 against the bar (269523): the model ranks pcn 18 ibw 20's read slowest there too (1251 k vs 1231 / 1236 k);
+    pcn 20 ibw 8 vs pcn 45 ibw 1 (0.5 % apart in the read) is decided in the op by the coupling (857 vs 866 us).
 - **IBW-2: the launch order by column (§2.33); measured, not landed.** The kernel starts follow the physical column
   (row 3: x 10 0, 11 123, 7 158, 6 170, 13 234, 12 247, 5 310, 15 354, 14 364, 4 459, 3 465, 2 631, 1 639 cycles; rows
   4-7 +70 to +99; five dies within +-10; x 16 never measured); its source on the dispatch side is unknown. Giving each
