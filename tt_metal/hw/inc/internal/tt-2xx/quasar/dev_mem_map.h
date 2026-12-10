@@ -230,13 +230,14 @@
 #error "Fabric transaction counter region base and size must be 16-byte aligned"
 #endif
 
-// Quasar Tensix Neo worker -> fabric connection records. One 32 B record per sender DM,
+// Quasar Tensix Neo worker -> fabric connection records. One 128 B record per sender DM,
 // indexed by RISC id like MEM_FABRIC_TXN_COUNTERS_BASE. The host builder fills the static
-// fields (router NoC x/y, this sender's dedicated slots and publish counter in router L1)
-// before launch; the router NoC-atomic-increments the record's free-slot counter as it
-// frees the sender's slots. Layout: SaturnWorkerConnectionL1 in
+// fields (router NoC x/y, this sender's dedicated slots and publish counter in router L1,
+// its fabric node) before launch; the router NoC-atomic-increments the record's free-slot
+// counter as it frees the sender's slots. The record's last 64 B stage the packet header of
+// a header-less (a2a) call. Layout: SaturnWorkerConnectionL1 in
 // tt_metal/fabric/hw/inc/saturn/router_types.hpp.
-#define MEM_T6_NEO_WORKER_CONN_STRIDE 32
+#define MEM_T6_NEO_WORKER_CONN_STRIDE 128
 #define MEM_T6_NEO_WORKER_CONN_REGION (MEM_FABRIC_TXN_COUNTERS_REGION + MEM_FABRIC_TXN_COUNTERS_SIZE)
 #define MEM_T6_NEO_WORKER_CONN_SIZE (MEM_T6_NEO_WORKER_CONN_STRIDE * MaxDMProcessorsPerCoreType)
 #define MEM_T6_NEO_WORKER_CONN_BASE(risc_id) (MEM_T6_NEO_WORKER_CONN_REGION + (risc_id) * MEM_T6_NEO_WORKER_CONN_STRIDE)
