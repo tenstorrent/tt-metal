@@ -18,6 +18,7 @@
 // clang-format on
 #include "experimental/drisc_mode.h"
 #include "experimental/gddr_dma.h"
+#include "experimental/gddr_mc.h"
 #include "l1_layout.hpp"
 
 namespace abi = tt::tt_metal::internal::drisc_service::abi;
@@ -98,4 +99,14 @@ inline void dma_boot() {
         experimental::dma_async_read_barrier(stream);
         experimental::dma_async_write_barrier(stream);
     }
+}
+
+inline void noc_set_write_vc_mode(bool dynamic_vc) {
+    while (!noc_cmd_buf_ready(noc_index, write_cmd_buf)) {
+    }
+    uint32_t ctrl = NOC_CMD_CPY | NOC_CMD_WR | NOC_CMD_RESP_MARKED;
+    if (!dynamic_vc) {
+        ctrl |= NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(NOC_UNICAST_WRITE_VC);
+    }
+    NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_CTRL, ctrl);
 }

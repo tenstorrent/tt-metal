@@ -162,7 +162,48 @@ struct ServiceHeader {
     // Host, before boot: bit N set keeps NIU N in NOC2AXI mode, as tt-metal's DRISC firmware leaves it
     // (metal_SocDescriptor::get_dram_endpoint_noc_mask). The kernel sets both NIUs to it at boot.
     uint8_t noc2axi_niu_mask;
+    uint8_t own_mpfe_port;       // 1..3 (GDDR MC MPFE port of this seat DRISC)
+    uint8_t ordinary_mpfe_port;  // 1..3 (GDDR MC MPFE port of the NOC0 ordinary worker endpoint)
 };
+
+// Self-contained credit-paced DRAM->L1 stream job (1 job per call per DRISC seat).
+// Written directly by a Tensix leader before ringing l1::STREAM_DOORBELL_ADDR (+1):
+// zero host-side per-program L1 state, so multiple cached programs and trace replays never conflict.
+inline constexpr uint32_t STREAM_MAX_RECEIVERS = 8;
+inline constexpr uint32_t STREAM_MAX_LOADS = 128;
+inline constexpr uint32_t STREAM_FLAG_STREAM_RING = 1u << 0;
+inline constexpr uint32_t STREAM_FLAG_DYN_VC = 1u << 1;
+inline constexpr uint32_t STREAM_FLAG_SET_MPFE = 1u << 2;
+
+// Common per-call descriptor (identical across all seats in a call), written to l1::STREAM_CALL_ADDR.
+struct StreamCallCommon {
+    uint32_t w_base;                   // bank-local DRAM base of weights
+    uint32_t ring_base;                // receiver L1 base of weight landing ring (CB 1)
+    uint32_t blk_bytes;                // bytes per block per receiver core
+    uint32_t chunk_bytes;              // bytes per full bank chunk (= cores_per_bank * blk_bytes)
+    uint32_t grant_sem_addr;           // receiver GRANT semaphore L1 addr
+    uint32_t data_sem_addr;            // receiver DATA semaphore L1 addr
+    uint16_t per_e;                    // K-blocks per expert
+    uint8_t ring_blocks;               // blocks in receiver CB ring
+    uint8_t n_loads;                   // active loads in this call (0..STREAM_MAX_LOADS)
+    uint8_t dma_cap;                   // max in-flight DRAM DMAs (1..8)
+    uint8_t flags;                     // STREAM_FLAG_*
+    uint8_t mpfe_own;                  // MPFE own-port weight (0..7)
+    uint8_t mpfe_ord;                  // MPFE ordinary-port weight (0..7)
+    uint16_t loads[STREAM_MAX_LOADS];  // expert | (region << 8)
+};
+static_assert(sizeof(StreamCallCommon) == 32 + 2 * STREAM_MAX_LOADS);
+
+// Per-seat receiver list written to l1::STREAM_RECV_ADDR.
+// Receiver k (0..n_receivers-1) receives DRAM offset (first_j + k) * blk_bytes.
+struct StreamSeatReceivers {
+    uint16_t n_receivers;  // 1..STREAM_MAX_RECEIVERS (1..8)
+    uint16_t _pad0;
+    uint16_t recv_xy[STREAM_MAX_RECEIVERS];  // translated noc_xy(x, y)
+    uint32_t rx_off[STREAM_MAX_RECEIVERS];   // bank-local DRAM byte offset from w_base
+    uint32_t _pad[3];
+};
+static_assert(sizeof(StreamSeatReceivers) == 64);
 
 // One client's slot. The host fills control_page and doorbell, then writes
 // request = ATTACH|gen. The kernel attaches when request is an ATTACH whose

@@ -89,6 +89,8 @@ struct FlatRoutedExpertPlan {
     // 16-column units in a full-sync DST: the gate/up compute runs one row tile in column passes of this many units in
     // a half-sync DST (the matmul costs ~30% less); 0: one pass
     uint32_t gate_up_col_pass_units = 0;
+    // True when DRISC service seats stream gate/up weights to gate/up cores (2 seats per DRAM bank, credit-paced).
+    bool gate_up_drisc_stream = false;
     // half-width gate / up tiles (16-column units): a unit's weight tile holds [gate | up] of 16 columns (the
     // activation runs face-wise, glu_faces.hpp)
     bool half_width_gate_up = false;
