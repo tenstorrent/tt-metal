@@ -52,11 +52,14 @@ def unpack_tilize_input_dimensions(max_rt_dim, max_ct_dim):
     ]
 
 
+# Tiles in one half of a 32-bit Dest.
+_HALF_32BIT_DEST_TILES = max_dest_tiles(DestAccumulation.Yes, DestSync.Half)
+
 # Input shapes of the 32-bit Dest families (Float32 lossless, Int32, Int8): every grid up to 2x2
-# tiles, plus the 4x1 and 1x4 shapes that fill one half of a 32-bit Dest. Shared with the perf module.
+# tiles, plus the Nx1 and 1xN shapes that fill one half of a 32-bit Dest. Shared with the perf module.
 UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS = unpack_tilize_input_dimensions(2, 2) + [
-    [4 * TILE_DIMENSIONS[0], TILE_DIMENSIONS[1]],
-    [TILE_DIMENSIONS[0], 4 * TILE_DIMENSIONS[1]],
+    [_HALF_32BIT_DEST_TILES * TILE_DIMENSIONS[0], TILE_DIMENSIONS[1]],
+    [TILE_DIMENSIONS[0], _HALF_32BIT_DEST_TILES * TILE_DIMENSIONS[1]],
 ]
 
 # Int32 tilizes straight into Dest at either Dest width.
@@ -64,14 +67,14 @@ UNPACK_TILIZE_INT_DEST_ACC = [DestAccumulation.No, DestAccumulation.Yes]
 
 
 def unpack_tilize_float_dest_acc(formats):
-    """Dest widths swept for a float input: both for Float16_b and Fp8_e4m3, No otherwise.
+    """Dest widths swept for a float input: both, except No only for the Bfp8_b input the test rejects.
 
-    A Float32 input at dest_acc=Yes is the lossless family (test_unpack_tilize_float32_lossless),
-    and a Bfp8_b input is rejected by the test.
+    A Float32 input here unpacks to SrcA (Tf32 at dest_acc=Yes) and math datacopies it into Dest.
+    That differs from test_unpack_tilize_float32_lossless, which unpacks Float32 straight to Dest.
     """
-    if formats.input_format in (DataFormat.Float16_b, DataFormat.Fp8_e4m3):
-        return [DestAccumulation.No, DestAccumulation.Yes]
-    return [DestAccumulation.No]
+    if formats.input_format == DataFormat.Bfp8_b:
+        return [DestAccumulation.No]
+    return [DestAccumulation.No, DestAccumulation.Yes]
 
 
 def _get_block_config(formats, dest_acc, unpack_to_dest, tile_count):
