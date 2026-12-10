@@ -62,13 +62,10 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
         "ttnn/cpp/ttnn/operations/data_movement/fold/device/kernels/dataflow/reader_dram2dfb_tiled.cpp";
     constexpr const char* WRITER_TILED =
         "ttnn/cpp/ttnn/operations/data_movement/fold/device/kernels/dataflow/writer_dfb2dram_for_tiled_input.cpp";
-    // Metal 2.0 fork of untilize's compute kernel. The legacy fold DRAM (tiled) factory
-    // file-path-instantiated untilize/device/kernels/compute/untilize.cpp, which is shared with the
-    // untilize op (still on the legacy API). Per the shared-kernel port strategy, the `_metal2` fork
-    // lives *beside the original* in the untilize op's directory (created by this port, reused by
-    // future Metal 2.0 consumers) — not copied into fold's tree.
+    // Untilize's Metal 2.0 compute kernel that reads its block count at runtime, shared with the
+    // untilize op and kept in its directory rather than copied into fold's tree.
     constexpr const char* COMPUTE_UNTILIZE =
-        "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_metal2.cpp";
+        "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_variable_num_blocks_metal2.cpp";
 
     const uint32_t input_width = input_tensor.logical_shape()[2];
 

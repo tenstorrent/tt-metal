@@ -6,8 +6,8 @@
 // migrated and the original is retired, so this is the only copy and the _metal2 suffix is historical.
 //
 // The binding names below (dfb::src, dfb::out) and named args are this fork's interface — shared with
-// the sibling untilize_metal2.cpp / untilize_variable_num_blocks_metal2.cpp forks so a factory can
-// bind any of the untilize compute kernels with one vocabulary.
+// the sibling untilize_variable_num_blocks_metal2.cpp fork so a factory can bind either untilize
+// compute kernel with one vocabulary.
 
 #include "api/debug/dprint.h"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
