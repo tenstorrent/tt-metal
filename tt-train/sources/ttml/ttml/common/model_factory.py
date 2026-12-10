@@ -8,9 +8,9 @@ from ttml.common.config import (
     load_config,
     DeviceConfig,
     TransformerConfig,
-    resolve_multihost_config,
 )
 from ttml.common.utils import round_up_to_tile
+from ttml.models.nanogpt import NanoGPT, NanoGPTConfig
 
 
 def adjust_vocab_size(vocab_size: int, enable_tp: bool, total_devices: int) -> int:
@@ -63,35 +63,36 @@ class TransformerModelFactory:
         else:
             self.transformer_config = TransformerConfig(load_config(tc["model_config"]))
 
-        self.multihost_config = resolve_multihost_config(yaml_config)
         self.model_type = self.transformer_config.model_type
 
     def _create_gpt2(self):
-        """Create GPT-2 model from configuration.
+        """Create GPT-2 (the Python NanoGPT) from configuration.
 
         Returns:
-            GPT-2 model instance
+            NanoGPT model instance
+
+        Raises:
+            ValueError: If tensor parallelism is enabled
         """
-        gcfg = ttml.models.gpt2.GPT2TransformerConfig()
-        gcfg.num_heads = self.transformer_config.num_heads
-        gcfg.embedding_dim = self.transformer_config.embedding_dim
-        gcfg.num_blocks = self.transformer_config.num_blocks
-        vs = self.transformer_config.vocab_size
-        gcfg.vocab_size = adjust_vocab_size(vs, self.device_config.enable_tp, self.device_config.total_devices())
-        gcfg.max_sequence_length = self.transformer_config.max_sequence_length
-        gcfg.dropout_prob = self.transformer_config.dropout_prob
-        gcfg.runner_type = map_runner_type(self.transformer_config.runner_type)  # type: ignore[arg-type]
-
-        if self.transformer_config.weight_tying:
-            gcfg.weight_tying = (
-                ttml.models.WeightTyingType.Enabled
-                if "enabled" in self.transformer_config.weight_tying
-                else ttml.models.WeightTyingType.Disabled
-            )
-
         if self.device_config.enable_tp:
-            return ttml.models.distributed.gpt2.create_gpt2_model(gcfg)
-        return ttml.models.gpt2.create_gpt2_model(gcfg)
+            raise ValueError("model_type=gpt2 has no TP path; use model_type=llama for TP")
+
+        weight_tying = ttml.models.WeightTyingType.Disabled
+        if self.transformer_config.weight_tying and "enabled" in self.transformer_config.weight_tying:
+            weight_tying = ttml.models.WeightTyingType.Enabled
+
+        return NanoGPT(
+            NanoGPTConfig(
+                vocab_size=round_up_to_tile(self.transformer_config.vocab_size, 32),
+                block_size=self.transformer_config.max_sequence_length,
+                n_embd=self.transformer_config.embedding_dim,
+                n_layer=self.transformer_config.num_blocks,
+                n_head=self.transformer_config.num_heads,
+                dropout=self.transformer_config.dropout_prob,
+                runner_type=map_runner_type(self.transformer_config.runner_type),
+                weight_tying=weight_tying,
+            )
+        )
 
     def _create_llama(self):
         """Create Llama model from configuration.
@@ -138,17 +139,6 @@ class TransformerModelFactory:
                 lcfg.low_freq_factor = self.transformer_config.low_freq_factor
             if self.transformer_config.original_context_length:
                 lcfg.original_context_length = self.transformer_config.original_context_length
-
-        # Pipeline-parallel config (optional, under multihost_config)
-        mh = self.multihost_config
-        if mh.pipeline_parallel_config:
-            # Build PP config object
-            pp = ttml.models.distributed.pipeline_parallel.llama.PipelineParallelConfig()
-            pp.num_blocks = mh.pipeline_parallel_config.num_blocks
-            pp.blocks_per_rank = mh.pipeline_parallel_config.blocks_per_rank
-            return ttml.models.distributed.pipeline_parallel.llama.create_llama_model(
-                lcfg, pp, self.device_config.enable_tp
-            )
 
         if self.device_config.enable_tp:
             return ttml.models.distributed.llama.create_llama_model(lcfg)

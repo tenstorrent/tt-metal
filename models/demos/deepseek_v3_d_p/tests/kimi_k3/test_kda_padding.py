@@ -44,23 +44,22 @@ pytestmark = run_for_blackhole()
     "mesh_device,device_params,sp_axis,tp_axis",
     [
         pytest.param((2, 4), kda_device_params((2, 4)), 0, 1, id="2x4-sp0"),
-        pytest.param((2, 4), kda_device_params((2, 4)), 1, 0, id="2x4-sp1"),
-        # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-1 ring, TP=4 on the axis-0 line.
+        # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-0 line, TP=4 on the axis-1 ring.
         pytest.param(
             (4, 4),
             kda_device_params((4, 4)),
-            1,
             0,
+            1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="4x4-sp1",
+            id="4x4",
         ),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4), wrap_both_axes=True),
-            1,
             0,
+            1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="xy4-sp1",
+            id="xy4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
