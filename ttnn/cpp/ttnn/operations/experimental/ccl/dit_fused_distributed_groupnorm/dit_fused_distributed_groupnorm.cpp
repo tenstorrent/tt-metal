@@ -124,8 +124,8 @@ DitFusedDistributedGroupnormSizing gn_make_sizing(
     // With a second axis, a second forwarder exchanges the merged stats over
     // that axis.
     s.num_forwarders = s.is_local ? 0u : (two_axes ? 2u : 1u);
-    s.num_chunks_per_device = s.is_local ? 0u : 1u;  // per axis, max_rounds ==
-                                                     // 1
+    // Per axis, max_rounds == 1.
+    s.num_chunks_per_device = s.is_local ? 0u : 1u;
     s.total_pages = s.is_local ? 0u : ring_size + (two_axes ? second_ring_size : 0u);
     s.page_size_bytes = s.num_masters * s.stick_bytes;
     return s;
