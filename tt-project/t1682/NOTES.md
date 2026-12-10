@@ -92,3 +92,42 @@ Exact next step: write drive1682.py, job1682.sh, stage1682.sh, plan1682.py, chai
 - Left, in this order: job1682.sh, stage1682.sh, plan1682.py, chain1682.sh (templates ../t1679/), `bash -n` + `ttp killscan`,
   commit; read-only box checks; stage; ledger entry; `ttp detach t1682-chain ...`; hand off `waiting`.
 - Nothing staged, no ledger entry, 0 of 6 device jobs used.
+
+## State 22:52 EST 12-09 (after compaction 9): chain relaunched, hand-off `waiting`
+
+Done:
+- Scripts on fasth3-opt (tp-commit): drive1682.py, job1682.sh, stage1682.sh (98218e854a55), chain1682.sh, plan1682.py,
+  probe1682.sh (ca2b732d001b), job1682.sh fix (4fba0ae1a0af). Ledger entry 8815 on yyz2-d30u08 (our files there; expires 3 d).
+- First chain (t1682-chain, 22:39 EST): stage ok; job A-1 ended rc 6 in seconds at pytest collection
+  (`T1682_CLIP_NEED=-` -> ValueError, drive1682.py:60). No device was opened: it does not count toward the 6 jobs.
+  Its log: /home/smarton/fasth3/data/t1682/chain/A-1.collect-fail.log; old state file: chain/state.first.
+  I stopped that chain by its pid (rc 143). Fix: job1682.sh line 59 turns a `-` clip-need into 0.
+- Second chain: `ttp detach t1682-chain2 ... chain1682.sh 54bc1bd94258...` at 22:51 EST, from run dir 6477
+  (log /home/smarton/fasth3/tt-metal/tt-project/state/runs/6477/t1682-chain2.log). State file reset to the commit line,
+  so the stage copies the fixed files again and the jobs start at A-1. At launch the lock was held (shared) by
+  ttproject task 11514 since 22:41 EST; the chain waits for it (up to 120 tries of 60 s a job).
+
+Chain files (project host): /home/smarton/fasth3/data/t1682/chain/{state,done,<tag>.log,stage.log,fetch.log};
+fetched records: /home/smarton/fasth3/data/t1682/out/<ARM>/{arm.json,log-lines.txt,setup.jsonl,rungs.jsonl}.
+Job order (plan1682.py): A (whole warm-up; the first job also converts the FSDP cache leaf, about 6 min) -> A2, A3 while
+cut -> B2 (13 s clip on 212,992) -> C (69 tables, clips b1 then b2) -> C68 only if C failed -> B1 (top rung on the 18
+tables, then the 4 s clip) -> spare job for the 4 s clip. At most 6 jobs, 570 s each.
+
+A wake does (probe: `bash tt-project/t1682/probe1682.sh <cases already reported>`):
+1. `cat /home/smarton/fasth3/data/t1682/chain/state; cat .../chain/done 2>/dev/null`; for each new arm read
+   `out/<ARM>/arm.json` (verdict, stages, clips, first_error, min_free_mb_a_bank) and `log-lines.txt`.
+2. Per case with a verdict: `ttp note "FIRST: ..."` (first case) or a plain line, AND one short note to sulphur:
+   `ttp note --to sulphur --reply 5a62a5ea3786809c "... [Authored by AI]"` with out of memory or not, the tightest free memory and the
+   largest free block a bank. Do not hold a verdict back. After the last of {whole warm-up, 13 s clip, 69 tables}: say
+   whether the tip is clear to roll from our side. `ttp obligation progress o569 "<evidence>"` each time.
+3. Serve file: only if C fails with 69 and C68 passes: line 1 of /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt back
+   to f45ee407c95dc6400ca714e15b36277108b3f2db (backup `.bak-1209t`), run `fasth3-serve-stale`, note to sulphur with rows.
+4. Chain not done: hand off `waiting` again with the probe's number raised to the cases reported.
+5. Chain done: final result.json (`message`, cells caseA-warmup, caseB-top, caseB-13s, caseB-4s, caseC-69 in `cells` or
+   `cells_unrunnable`, `no_push`), reconcile rows (per-step x steps + stages = clip, residue named; box and 1-minute load),
+   remove our files on the box with entry 8815's undo and close it, `ttp obligation receipt o569 "<evidence>"`.
+
+Caveats to report: FSDP=1 here (served key) against unsharded in tasks 1679 and 1667, so (b2) may not be byte-equal for
+that reason; B and C jobs skip warm-up stages (state = tables plus what the clips bind); the peak inside a forward is not
+read; MINIMAX_H3_PROMPT_KEYFRAMES unset; if a job fails with a device-open error right after a clean job, read the box and
+ask Quad by note before calling it a fault.
