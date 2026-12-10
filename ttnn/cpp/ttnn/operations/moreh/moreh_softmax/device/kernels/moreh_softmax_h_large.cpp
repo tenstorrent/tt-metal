@@ -57,9 +57,11 @@ constexpr ReduceFp32Mode kSoftmaxFp32Mode = ReduceFp32Mode::Fast;
 #endif
 
 // Pops one in0 tile and leaves exp(in0 - row 0 of max) in Dest slot 0; slot 1 is scratch.
+// Reconfigures SrcA because the FPU sum and multiply of the fast mode leave it set for a TF32 buffer.
 template <typename DFBIn0>
 ALWI void exp_x_minus_max_to_dst0(DFBIn0& dfb_in0_obj) {
     dfb_in0_obj.wait_front(1);
+    reconfig_data_format_srca(dfb::in0);
     copy_init(dfb::in0);
     copy_tile(dfb::in0, 0, 0);
     copy_init(dfb::max);
@@ -82,17 +84,19 @@ ALWI void pack_dst0(DFB& dfb_out_obj, std::uint32_t dfb_out) {
     dfb_out_obj.push_back(1);
 }
 
-// Replaces the two partial maxima queued in dfb::max with their element-wise max.
+// Replaces the two partial maxima queued in dfb::max with their element-wise max. Each is read at index 0 and popped,
+// because the second can sit past the end of the two-entry ring and an indexed read does not wrap.
 template <typename DFBMax>
 ALWI void combine_partial_max(DFBMax& dfb_max_obj) {
-    dfb_max_obj.wait_front(2);
     tile_regs_acquire();
     copy_init(dfb::max);
-    copy_tile(dfb::max, 0, 0);
-    copy_tile(dfb::max, 1, 1);
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        dfb_max_obj.wait_front(1);
+        copy_tile(dfb::max, 0, i);
+        dfb_max_obj.pop_front(1);
+    }
     binary_max_tile_init();
     binary_max_tile(0, 1, 0);
-    dfb_max_obj.pop_front(2);
     pack_dst0(dfb_max_obj, dfb::max);
 }
 

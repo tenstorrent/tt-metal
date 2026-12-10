@@ -851,6 +851,11 @@ def _fp32_tol(fast_and_approximate_mode):
     return 2e-3 if fast_and_approximate_mode else 1e-6
 
 
+def _skip_fp32_sfpu_on_quasar(device):
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("ttnn.softmax computes FLOAT32 on the FPU on Quasar")
+
+
 # Through the FPU's TF32 source registers the error grows with the shift (about 3e-2 at 4096 for W=1024).
 @pytest.mark.parametrize(
     "variant, W",
@@ -870,6 +875,7 @@ def _fp32_tol(fast_and_approximate_mode):
 )
 @pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
 def test_softmax_fp32_shift_invariant(device, variant, W, fast_and_approximate_mode):
+    _skip_fp32_sfpu_on_quasar(device)
     torch.manual_seed(0)
     x = torch.randn(1, 1, 64, W) + 4096.0
     out, ref = _softmax_fp32(
@@ -885,6 +891,7 @@ def test_softmax_fp32_shift_invariant(device, variant, W, fast_and_approximate_m
 )
 @pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
 def test_softmax_fp32_not_numeric_stable(device, variant, W, fast_and_approximate_mode):
+    _skip_fp32_sfpu_on_quasar(device)
     torch.manual_seed(0)
     x = torch.randn(1, 1, 64, W) + 64.0
     out, ref = _softmax_fp32(
@@ -914,6 +921,7 @@ _GENERAL_DIM_CASES = [
 @pytest.mark.parametrize("shift", [-4096.0, 131072.0])
 @pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
 def test_softmax_fp32_general_dims_shift_invariant(device, shape, dim, shift, fast_and_approximate_mode):
+    _skip_fp32_sfpu_on_quasar(device)
     torch.manual_seed(0)
     x = torch.randn(shape) + shift
     out = ttnn.softmax(
@@ -926,8 +934,27 @@ def test_softmax_fp32_general_dims_shift_invariant(device, shape, dim, shift, fa
     assert (ttnn.to_torch(out).double() - ref).abs().max().item() < _fp32_tol(fast_and_approximate_mode)
 
 
+# Large H kernel with several column groups per core; each column max sits only in the last H tile, 200 above the
+# rest, so a wrong max overflows the exp.
+@pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
+def test_softmax_fp32_large_h_many_columns(device, fast_and_approximate_mode):
+    _skip_fp32_sfpu_on_quasar(device)
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 1000, 5120)
+    x[..., 995, :] += 200.0
+    out = ttnn.softmax(
+        ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device),
+        dim=-2,
+        compute_kernel_config=_fp32_config(device),
+        fast_and_approximate_mode=fast_and_approximate_mode,
+    )
+    ref = torch.softmax(x.double(), dim=-2)
+    assert (ttnn.to_torch(out).double() - ref).abs().max().item() < _fp32_tol(fast_and_approximate_mode)
+
+
 # No compute config: FP32 input defaults to an FP32 Dest. Logits near 2**17 one 1/32 step apart, which TF32 rounds away.
 def test_softmax_fp32_large_logits_default_config(device):
+    _skip_fp32_sfpu_on_quasar(device)
     r = torch.arange(32).reshape(32, 1)
     c = torch.arange(32).reshape(1, 32)
     x = (131072.0 + ((r % 4) + c) / 32.0).reshape(1, 1, 32, 32)
@@ -937,6 +964,7 @@ def test_softmax_fp32_large_logits_default_config(device):
 
 # Approximate exp sets the error floor.
 def test_softmax_fp32_approx(device):
+    _skip_fp32_sfpu_on_quasar(device)
     torch.manual_seed(0)
     x = torch.randn(1, 1, 64, 1024) + 4096.0
     out, ref = _softmax_fp32(device, "softmax", x, _fp32_config(device, approx=True))
@@ -949,6 +977,7 @@ def test_softmax_fp32_approx(device):
 @pytest.mark.parametrize("W", [512, 1000])
 @pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
 def test_softmax_sharded_fp32_shift_invariant(device, W, mask_kind, numeric_stable, shift, fast_and_approximate_mode):
+    _skip_fp32_sfpu_on_quasar(device)
     torch.manual_seed(0)
     H, Wp, scale = 64, (W + 31) // 32 * 32, 0.125
     x = torch.randn(1, 1, H, W) + shift
@@ -991,12 +1020,14 @@ def test_softmax_sharded_fp32_shift_invariant(device, W, mask_kind, numeric_stab
 
 
 def test_softmax_fp32_without_fp32_dest(device, expect_error):
+    _skip_fp32_sfpu_on_quasar(device)
     tx = ttnn.from_torch(torch.randn(1, 1, 32, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "requires fp32_dest_acc_en"):
         ttnn.softmax(tx, dim=-1, compute_kernel_config=_fp32_config(device, fp32_dest_acc_en=False))
 
 
 def test_softmax_fp32_fast_and_approximate_mode_program_cache(device):
+    _skip_fp32_sfpu_on_quasar(device)
     torch.manual_seed(0)
     tx = ttnn.from_torch(
         torch.randn(1, 1, 64, 1024) + 4096.0, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device

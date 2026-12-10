@@ -25,7 +25,9 @@ namespace ckl = compute_kernel_lib;
 
 #ifdef FP32_SFPU_PRE_EXP
 // Leaves exp(in0 - max) in Dest slot 0; slot 1 is scratch.
+// Reconfigures SrcA because the FPU sum of the fast mode leaves it set for a TF32 buffer.
 ALWI void exp_x_minus_max_to_dst0() {
+    reconfig_data_format_srca(dfb::in0);
     copy_init(dfb::in0);
     copy_tile(dfb::in0, 0, 0);
     copy_init(dfb::max);
