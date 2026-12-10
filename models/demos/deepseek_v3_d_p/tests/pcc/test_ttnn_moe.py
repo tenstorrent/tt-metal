@@ -31,6 +31,7 @@ from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import (
     ACTIVATION_CLAMPED_SILU_GLU,
     ACTIVATION_SILU,
     ACTIVATION_SITU,
+    ACTIVATION_SWIGLUOAI,
 )
 from models.demos.deepseek_v3_d_p.reference.tt.moe.moe import TorchMoe
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
@@ -91,6 +92,7 @@ _TORCH_ROUTED_ACTIVATION = {
     ttnn.RoutedExpertActivation.Silu: ACTIVATION_SILU,
     ttnn.RoutedExpertActivation.SituGlu: ACTIVATION_SITU,
     ttnn.RoutedExpertActivation.ClampedSiluGlu: ACTIVATION_CLAMPED_SILU_GLU,
+    ttnn.RoutedExpertActivation.SwiGluOai: ACTIVATION_SWIGLUOAI,
 }
 
 # ...and -> the upstream vendored model's hidden_act spelling. None leaves the variant config's own
@@ -101,6 +103,8 @@ _UPSTREAM_ACT = {
     # No hidden_act makes the upstream reference clamp -- V4 carries the clamp on swiglu_limit --
     # so clamped cases pass skip_upstream_reference instead.
     ttnn.RoutedExpertActivation.ClampedSiluGlu: None,
+    # MiniMax-M4: no upstream model clamps this way either; callers pass skip_upstream_reference.
+    ttnn.RoutedExpertActivation.SwiGluOai: None,
 }
 
 # Synthetic tid2eid depth: no checkpoint table exists, and the lookup is exact on both sides.
