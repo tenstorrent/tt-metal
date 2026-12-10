@@ -184,8 +184,10 @@ inline __attribute__((always_inline)) void reset_math_counters()
 
 /// Dest mode, ALU format baseline, implied SrcA format, Src bank release and Src zero flag for an FPU op whose SrcA
 /// holds SrcAFormat and SrcB SrcBFormat (the register formats). The math side of 1.0's hw_configure. The writes
-/// wait for math and the SFPU to drain; the wait is theirs alone (platform::stall_scope).
-template <bool DestFp32, DataFormat SrcAFormat, DataFormat SrcBFormat>
+/// wait for math and the SFPU to drain; the wait is theirs alone (platform::stall_scope). SrcZeroFlag is the value of
+/// ALU_ACC_CTRL_Zero_Flag_disabled_src: by default the operand rule (src_zero_flag_disabled, 1.0's
+/// _configure_default_zero_flag_state_); a data-movement op passes its own (copy: copy_src_zero_flag, copy.h).
+template <bool DestFp32, DataFormat SrcAFormat, DataFormat SrcBFormat, std::uint32_t SrcZeroFlag = src_zero_flag_disabled(SrcAFormat, SrcBFormat) ? 1u : 0u>
 inline __attribute__((always_inline)) void configure_math_formats()
 {
     using hal::sync::StallCondition;
@@ -212,9 +214,9 @@ inline __attribute__((always_inline)) void configure_math_formats()
         cfg::write<cfg::Access::TensixCfgUnit>(
             cfg::set<cfg::ClrDvalid::SrcA_Disable, cfg::Sec::S0, 0>(), cfg::set<cfg::ClrDvalid::SrcB_Disable, cfg::Sec::S0, 0>());
 
-        // Src zero-flag baseline for these formats.
-        constexpr std::uint32_t zero_flag = src_zero_flag_disabled(SrcAFormat, SrcBFormat) ? 1u : 0u;
-        cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::Zero_Flag_disabled_src, cfg::Sec::S0, zero_flag>();
+        // Src zero flag: the op's value (by default the operand rule for these formats).
+        static_assert(SrcZeroFlag <= 1u, "the Src zero flag is one bit");
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::Zero_Flag_disabled_src, cfg::Sec::S0, SrcZeroFlag>();
     };
     platform::stall_scope<StallTarget::Config, StallCondition::MathIdle | StallCondition::SfpuIdle>(writes);
 }

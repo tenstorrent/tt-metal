@@ -8,7 +8,8 @@
 //
 //   copy_params                 one struct; copy_configure and copy_execute take the same one
 //   copy_params_from(Plan)      fills it from the Resolver's Plan
-//   copy_configure<P>()         through SrcA: Dest mode, ALU formats and the Src zero flag (math_common.h), the
+//   copy_configure<P>()         through SrcA: Dest mode, ALU formats and the Src zero flag (math_common.h; copy's
+//                               value is copy_src_zero_flag, 1.0's copy_init), the
 //                               address modifiers, the row counters. Straight to Dest: the address modifier its
 //                               ZEROACCs name, the row counters
 //   copy_execute<P>(dest_row)   every tile into Dest from dest_row. Straight to Dest: the hand-off with the unpackers,
@@ -389,6 +390,23 @@ inline __attribute__((always_inline)) void copy_transpose_in_dest(std::uint32_t 
 
 // ---- configure ------------------------------------------------------------------------------------------------------
 
+/// The Src zero flag (ALU_ACC_CTRL_Zero_Flag_disabled_src) a plain copy runs with: 1.0's copy_init
+/// (_configure_copy_zero_flag_state_, cmath_common.h, from the CB's unpack dst format = SrcA's register format).
+/// 1 (keep every datum: MOVA2D does not flush a SrcA datum whose exponent field is 0, so BF16 -0.0, denormals and
+/// 16-bit integers pass unchanged) except for FP8 sources (Fp8_e4m3, Lf8), whose zero widens to a SrcA datum with a
+/// nonzero residual and must be flushed to read back as 0. Coordinator decision P2-DN1 (pg_gp3 wneg on silicon).
+/// Only plain copies take it: tilize and transpose keep the operand rule (1.0's tilize_init / transpose_wh_init do
+/// not run copy_init's flag write; the straight-to-Dest transpose sets the flag itself, copy_transpose_in_dest).
+/// ttsim flushes SrcA denormals whatever the flag says: only silicon shows the difference.
+constexpr std::uint32_t copy_src_zero_flag(const copy_params& params)
+{
+    if (params.tilize || params.transpose)
+    {
+        return src_zero_flag_disabled(params.src_a_format, params.src_a_format) ? 1u : 0u;
+    }
+    return params.src_a_format == DataFormat::Fp8_e4m3 || params.src_a_format == DataFormat::Lf8 ? 0u : 1u;
+}
+
 /// Programs the math thread for P: Dest mode and ALU formats (math_common.h), the address modifiers execute's
 /// instructions name, the row counters. Straight to Dest the FPU moves no data: the instructions are the ZEROACCs.
 template <copy_params P>
@@ -397,9 +415,10 @@ inline __attribute__((always_inline)) void copy_configure()
     static_assert(P.num_faces == faces_per_full_tile && P.face_r_dim == max_face_rows, "32x32 tiles only, for now");
     static_assert(!(P.to_dest && P.transpose) || P.dest_fp32, "the in-Dest transpose is for 32-bit Dest tiles");
     static_assert(!P.tilize || (!P.to_dest && !P.transpose), "tilize goes through SrcA, not transposed");
-    // Dest mode, ALU format baseline, implied SrcA format, Src bank release and Src zero flag (the math side of
-    // hw_configure). SrcB is unused, but as tilize's scratch (copy_tilize_tile).
-    configure_math_formats<P.dest_fp32, P.src_a_format, P.src_a_format>();
+    // Dest mode, ALU format baseline, implied SrcA format, Src bank release (the math side of hw_configure) and the
+    // Src zero flag, copy's own (copy_src_zero_flag: 1.0's copy_init). SrcB is unused, but as tilize's scratch
+    // (copy_tilize_tile). Every later FPU op's configure writes its own flag, so nothing leaks past the copy.
+    configure_math_formats<P.dest_fp32, P.src_a_format, P.src_a_format, copy_src_zero_flag(P)>();
     if constexpr (!P.to_dest)
     {
         // Address modifiers: on by eight rows between a transfer's MOVA2Ds, back to 0 after its last.
