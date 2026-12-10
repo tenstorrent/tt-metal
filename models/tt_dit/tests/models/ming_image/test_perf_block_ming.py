@@ -132,7 +132,7 @@ def test_perf_block(mesh_device, sp_axis, tp_axis) -> None:
             try:
                 out = call()
                 sync()
-            except RuntimeError as e:  # e.g. circular buffers beyond L1 for a chunk size: report, try the next one
+            except (RuntimeError, TypeError) as e:  # e.g. circular buffers beyond L1: report, try the next one
                 logger.info(f"RESULT|block|{name}|env={env}|ERROR|{str(e).splitlines()[0][:300]}")
                 blk.deallocate_weights()
                 failed.append(name)
