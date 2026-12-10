@@ -23,6 +23,7 @@ from bf16_ulp import assert_within_bf16_ulp
 from llama_safetensors_helpers import assert_same_tensors, read_safetensors_dir
 from ttml.common.utils import build_causal_mask
 from ttml.models import WeightTyingType
+from ttml.models.hf_layout import HfCheckpoint
 from ttml.models.qwen3 import (
     Qwen3,
     Qwen3Config,
@@ -31,6 +32,7 @@ from ttml.models.qwen3 import (
     hf_layout,
     load_from_safetensors,
 )
+from ttml.models.qwen3.safetensors_loader import _check_checkpoint
 
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
@@ -111,6 +113,25 @@ def test_the_layout_names_every_tensor_transformers_saves(tmp_path, tied, bias):
     assert held == saved
 
 
+def test_hf_layout_rejects_string_parameter_names_and_q_norm_mismatch(tmp_path, expect_error):
+    with expect_error(TypeError, "iterable of parameter names"):
+        hf_layout(ttml_config(tied=False), "Qwen3/tok_emb/weight")
+
+    bad_norm = tmp_path / "bad_norm"
+    bad_norm.mkdir()
+    safetensors_numpy.save_file(
+        {
+            "model.layers.0.self_attn.q_proj.weight": np.zeros((HEADS * HEAD_DIM, HIDDEN), np.float32),
+            "model.layers.0.self_attn.k_proj.weight": np.zeros((KV_HEADS * HEAD_DIM, HIDDEN), np.float32),
+            "model.layers.0.self_attn.q_norm.weight": np.zeros((HEAD_DIM // 2,), np.float32),
+        },
+        str(bad_norm / "model.safetensors"),
+    )
+    with HfCheckpoint(bad_norm) as ckpt:
+        with expect_error(RuntimeError, f"Set head_dim={HEAD_DIM // 2}"):
+            _check_checkpoint(ckpt, ttml_config(tied=False))
+
+
 @pytest.mark.requires_device
 @pytest.mark.parametrize("tied,bias", CASES, ids=IDS)
 def test_an_export_reproduces_the_checkpoint_it_was_loaded_from(tmp_path, tied, bias):
@@ -119,10 +140,25 @@ def test_an_export_reproduces_the_checkpoint_it_was_loaded_from(tmp_path, tied, 
     model = Qwen3(ttml_config(tied, bias))
     result = load_from_safetensors(model, source, model.config)
     assert result.left_at_init == () and result.unused == (), result
+    if not tied:
+        embedding = model.parameters()["Qwen3/tok_emb/weight"].to_numpy(ttnn.DataType.FLOAT32).reshape(-1, HIDDEN)
+        assert embedding.shape[0] == 128, "premise: untied embedding is padded to a tile"
+        assert not embedding[VOCAB:].any(), "padding rows must be zeros"
     export = export_hf_model(model, model.config, tmp_path / "export", hf_source_dir=source)
     assert_same_tensors(read_safetensors_dir(tmp_path / "export"), read_safetensors_dir(source))
     assert (tmp_path / "export" / "config.json").read_bytes() == (source / "config.json").read_bytes()
     assert export == str(tmp_path / "export")
+
+    reloaded = transformers.Qwen3ForCausalLM.from_pretrained(tmp_path / "export", dtype=torch.bfloat16)
+    original = transformers.Qwen3ForCausalLM.from_pretrained(source, dtype=torch.bfloat16)
+    for (name, got), (_, expected) in zip(reloaded.state_dict().items(), original.state_dict().items()):
+        assert torch.equal(got, expected), name
+
+    # Exercise Qwen3.hf_layout() through ttml.export.export_hf without an explicit layout argument.
+    from ttml.export import export_hf
+
+    auto_export = export_hf(model, tmp_path / "export_auto")
+    assert_same_tensors(read_safetensors_dir(auto_export), read_safetensors_dir(source))
 
 
 @pytest.mark.requires_device
@@ -187,3 +223,49 @@ def test_an_untied_checkpoint_is_refused_for_a_tied_model(tmp_path, expect_error
     model = Qwen3(ttml_config(tied=True))
     with expect_error(RuntimeError, "weight_tying=Disabled"):
         load_from_safetensors(model, tmp_path, model.config)
+
+
+@pytest.mark.requires_device
+def test_tied_checkpoint_with_identical_lm_head_loads(tmp_path):
+    source = tmp_path / "source"
+    hf_qwen3(source, tied=True)
+    tensors = read_safetensors_dir(source)
+    tensors["lm_head.weight"] = tensors["model.embed_tokens.weight"].copy()
+    with_head = tmp_path / "with_head"
+    with_head.mkdir()
+    safetensors_numpy.save_file(tensors, str(with_head / "model.safetensors"))
+    model = Qwen3(ttml_config(tied=True))
+    result = load_from_safetensors(model, with_head, model.config)
+    assert result.left_at_init == ()
+
+
+@pytest.mark.requires_device
+def test_kv_head_mismatch_is_refused_not_zero_padded(tmp_path, expect_error):
+    """A smaller-KV checkpoint must be refused rather than silently zero-padding V in kv_proj."""
+    source = tmp_path / "source"
+    hf_qwen3(source, tied=False)
+    bigger_kv_model = Qwen3(dataclasses.replace(ttml_config(tied=False), num_key_value_heads=KV_HEADS * 2))
+    with expect_error(RuntimeError, "does not fit canonical shape"):
+        load_from_safetensors(bigger_kv_model, source, ttml_config(tied=False))
+
+
+@pytest.mark.requires_device
+def test_logits_check_catches_unpermuted_rope(tmp_path, monkeypatch):
+    """Negative control: skipping Q/K RoPE unpermute fails the ULP bound."""
+    import ttml.models.qwen3.safetensors_loader as qwen3_loader
+
+    ids, expected = hf_qwen3(tmp_path, tied=False)
+    monkeypatch.setattr(qwen3_loader, "unpermute_proj_rows", lambda w, _heads: w)
+    model = Qwen3(ttml_config(tied=False))
+    load_from_safetensors(model, tmp_path, model.config)
+    model.eval()
+    logits = model(
+        ttml.autograd.Tensor.from_numpy(
+            ids.reshape(1, 1, 1, -1).astype(np.uint32), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32
+        ),
+        build_causal_mask(SEQ, device=True),
+    )
+    got = logits.to_numpy(ttnn.DataType.FLOAT32).reshape(SEQ, -1)[:, :VOCAB]
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    with pytest.raises(AssertionError):
+        assert_within_bf16_ulp(got, expected, "unpermuted RoPE", LOGITS_MAX_ULP, LOGITS_P99_ULP, p99_floor_binades=0)

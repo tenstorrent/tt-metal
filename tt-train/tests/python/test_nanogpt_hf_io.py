@@ -22,15 +22,25 @@ from bf16_ulp import assert_within_bf16_ulp
 from llama_safetensors_helpers import assert_same_tensors, read_safetensors_dir
 from ttml.common.utils import build_causal_mask
 from ttml.models import WeightTyingType
-from ttml.models.hf_layout import HfCheckpoint, HfTensor, HfTensors, assemble_hf_tensors, load_hf, split_hf_tensors
+from ttml.models.hf_layout import (
+    HfCheckpoint,
+    HfTensor,
+    HfTensors,
+    LoadResult,
+    assemble_hf_tensors,
+    load_hf,
+    split_hf_tensors,
+)
 from ttml.models.nanogpt import (
     NanoGPT,
     NanoGPTConfig,
     export_hf_checkpoint,
     export_hf_model,
     hf_layout,
+    load_from_safetensors,
     load_gpt2_from_safetensors,
 )
+from ttml.models.nanogpt.safetensors_loader import _update_config_json
 
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
@@ -122,11 +132,21 @@ def test_assemble_hf_tensors_validates_missing_and_bad_transform(expect_error):
     )
     with expect_error(RuntimeError, "missing from values"):
         assemble_hf_tensors({"a": np.zeros((2, 4))}, held)
+    with expect_error(RuntimeError, "has shape"):
+        assemble_hf_tensors({"a": np.zeros((3, 4)), "b": np.zeros((2, 4))}, held)
     with expect_error(RuntimeError, "from_hf returned 1 blocks"):
         assemble_hf_tensors({"a": np.zeros((2, 4)), "b": np.zeros((2, 4))}, held)
 
+    bad_shape_held = HfTensors(
+        (HfTensor("a", (2, 4)),),
+        from_hf=lambda a: [a[:, :2]],  # wrong block shape
+        to_hf=lambda a: [a],
+    )
+    with expect_error(RuntimeError, "block has shape"):
+        assemble_hf_tensors({"a": np.zeros((2, 4))}, bad_shape_held)
 
-def test_hf_checkpoint_error_paths(tmp_path, expect_error):
+
+def test_hf_checkpoint_error_paths_and_multishard_native_dtypes(tmp_path, expect_error):
     empty = tmp_path / "empty"
     empty.mkdir()
     with expect_error(FileNotFoundError, "No .safetensors"):
@@ -147,6 +167,42 @@ def test_hf_checkpoint_error_paths(tmp_path, expect_error):
     with HfCheckpoint(quant) as ckpt:
         with expect_error(RuntimeError, "I8"):
             ckpt.shape("w")
+
+    # Multi-shard reading preserves each tensor's native float dtype instead of upcasting to float32.
+    shards = tmp_path / "shards"
+    shards.mkdir()
+    a = np.arange(8, dtype=np.float16).reshape(2, 4)
+    b = np.arange(8, dtype=np.float32).reshape(2, 4)
+    safetensors_numpy.save_file({"a": a}, str(shards / "model-00001-of-00002.safetensors"))
+    safetensors_numpy.save_file({"b": b}, str(shards / "model-00002-of-00002.safetensors"))
+    with HfCheckpoint(shards) as ckpt:
+        assert ckpt["a"].dtype == np.float16
+        assert ckpt["b"].dtype == np.float32
+        np.testing.assert_array_equal(ckpt["a"], a)
+        np.testing.assert_array_equal(ckpt["b"], b)
+
+
+def test_hf_layout_guards_and_alias(expect_error):
+    assert load_from_safetensors is load_gpt2_from_safetensors
+    with expect_error(TypeError, "iterable of parameter names"):
+        hf_layout(nanogpt_config(), "NanoGPT/fc/weight")
+    with expect_error(ValueError, "positive"):
+        hf_layout(nanogpt_config(), vocab_size=0)
+
+
+def test_update_config_json_branches(tmp_path):
+    # Untied source -> tied model flips tie_word_embeddings to True, updates n_positions + n_ctx and vocab_size.
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "config.json").write_text(
+        json.dumps({"tie_word_embeddings": False, "n_positions": 128, "n_ctx": 128, "vocab_size": 100})
+    )
+    _update_config_json(nanogpt_config(tied=True, block_size=32), out)
+    updated = json.loads((out / "config.json").read_text())
+    assert updated["tie_word_embeddings"] is True
+    assert updated["n_positions"] == 32
+    assert updated["n_ctx"] == 32
+    assert updated["vocab_size"] == VOCAB
 
 
 def test_the_layout_names_every_weight_transformers_saves(tmp_path):
@@ -274,9 +330,121 @@ def test_a_shorter_block_size_keeps_the_first_positions_and_updates_config(tmp_p
     got = model.parameters()["NanoGPT/pos_emb/weight"].to_numpy(ttnn.DataType.FLOAT32).reshape(32, EMBD)
     assert np.array_equal(got, wpe[:32])
     out = export_hf_model(model, tmp_path / "export", hf_source_dir=source)
-    assert json.loads((out / "config.json").read_text())["n_positions"] == 32
+    cfg = json.loads((out / "config.json").read_text())
+    assert cfg["n_positions"] == 32
+    if "n_ctx" in cfg:
+        assert cfg["n_ctx"] == 32
     reloaded = transformers.GPT2LMHeadModel.from_pretrained(out, dtype=torch.bfloat16)
     assert tuple(reloaded.transformer.wpe.weight.shape) == (32, EMBD)
+
+
+@pytest.mark.requires_device
+def test_padded_vocab_export_updates_config_and_reloads(tmp_path):
+    """Loading a smaller-vocab GPT-2 checkpoint (like 50257 -> 50304) and exporting updates vocab_size in config.json."""
+    source = tmp_path / "source"
+    hf_gpt2(source)
+    padded_cfg = NanoGPTConfig(
+        vocab_size=VOCAB + 8,
+        block_size=POSITIONS,
+        n_embd=EMBD,
+        n_layer=LAYERS,
+        n_head=HEADS,
+        dropout=0.0,
+        weight_tying=WeightTyingType.Enabled,
+    )
+    model = NanoGPT(padded_cfg)
+    result = model.load_from_safetensors(source)
+    assert isinstance(result, LoadResult) and result.left_at_init == ()
+    out = export_hf_model(model, tmp_path / "export", hf_source_dir=source)
+    assert json.loads((out / "config.json").read_text())["vocab_size"] == VOCAB + 8
+    reloaded = transformers.GPT2LMHeadModel.from_pretrained(out, dtype=torch.bfloat16)
+    assert tuple(reloaded.transformer.wte.weight.shape) == (VOCAB + 8, EMBD)
+
+
+@pytest.mark.requires_device
+def test_export_without_hf_source_dir_leaves_existing_config_json_untouched(tmp_path):
+    source = tmp_path / "source"
+    hf_gpt2(source)
+    model = NanoGPT(nanogpt_config(tied=False))
+    load_gpt2_from_safetensors(model, source, model.config)
+    out = tmp_path / "export"
+    out.mkdir()
+    sentinel = b'{"tie_word_embeddings": true, "sentinel": true}\n'
+    (out / "config.json").write_bytes(sentinel)
+    export_hf_model(model, out, hf_source_dir=None)
+    assert (out / "config.json").read_bytes() == sentinel
+
+
+@pytest.mark.requires_device
+def test_tied_checkpoint_with_identical_lm_head_loads(tmp_path):
+    source = tmp_path / "source"
+    hf_gpt2(source, tied=True)
+    tensors = saved_weights(read_safetensors_dir(source))
+    tensors["lm_head.weight"] = tensors["transformer.wte.weight"].copy()
+    with_head = tmp_path / "with_head"
+    with_head.mkdir()
+    safetensors_numpy.save_file(tensors, str(with_head / "model.safetensors"))
+    model = NanoGPT(nanogpt_config(tied=True))
+    result = model.load_from_safetensors(with_head)
+    assert isinstance(result, LoadResult) and result.left_at_init == ()
+
+
+@pytest.mark.requires_device
+def test_fixed_positional_embedding_loads_and_exports(tmp_path):
+    source = tmp_path / "source"
+    hf_gpt2(source)
+    model = NanoGPT(nanogpt_config(positional_embedding_type="fixed"))
+    result = load_gpt2_from_safetensors(model, source, model.config)
+    assert result.left_at_init == ()
+    assert "transformer.wpe.weight" in result.unused
+    out = export_hf_model(model, tmp_path / "export", hf_source_dir=source)
+    assert "transformer.wpe.weight" not in read_safetensors_dir(out)
+
+
+@pytest.mark.requires_device
+def test_f16_multishard_checkpoint_loads(tmp_path):
+    source = tmp_path / "source"
+    hf_gpt2(source)
+    tensors = saved_weights(read_safetensors_dir(source))
+    items = [(k, v.astype(np.float16)) for k, v in tensors.items()]
+    mid = len(items) // 2
+    sharded = tmp_path / "sharded"
+    sharded.mkdir()
+    safetensors_numpy.save_file(dict(items[:mid]), str(sharded / "model-00001-of-00002.safetensors"))
+    safetensors_numpy.save_file(dict(items[mid:]), str(sharded / "model-00002-of-00002.safetensors"))
+    model = NanoGPT(nanogpt_config())
+    result = load_gpt2_from_safetensors(model, sharded, model.config)
+    assert result.left_at_init == () and result.unused == ()
+
+
+@pytest.mark.requires_device
+def test_logits_check_catches_untransposed_conv1d(tmp_path):
+    """Negative control: leaving square c_proj weights untransposed fails the ULP bound."""
+    ids, expected = hf_gpt2(tmp_path, tied=True)
+    model = NanoGPT(nanogpt_config(tied=True))
+    layout = hf_layout(model.config, model.parameters())
+    broken_layout = {
+        name: (
+            HfTensors((HfTensor(held.tensors[0].name, held.tensors[0].shape, transposed=False),))
+            if name.endswith("out_linear/weight")
+            else held
+        )
+        for name, held in layout.items()
+    }
+    load_hf(model, broken_layout, tmp_path)
+    model.eval()
+    logits = model(
+        ttml.autograd.Tensor.from_numpy(
+            ids.reshape(1, 1, 1, -1).astype(np.uint32), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32
+        ),
+        build_causal_mask(POSITIONS, device=True),
+    )
+    got = logits.to_numpy(ttnn.DataType.FLOAT32).reshape(POSITIONS, -1)[:, :VOCAB]
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    with pytest.raises(AssertionError):
+        assert_within_bf16_ulp(
+            got, expected, "untransposed c_proj", LOGITS_MAX_ULP, LOGITS_P99_ULP, p99_floor_binades=0
+        )
 
 
 @pytest.mark.requires_device
@@ -338,11 +506,48 @@ def test_load_hf_error_paths_and_left_at_init(tmp_path, expect_error):
     with expect_error(RuntimeError, "weight_tying=Disabled"):
         load_gpt2_from_safetensors(model, untied_source, model.config)
 
+    # Checkpoint vocab larger than config.vocab_size refused.
+    small_vocab_cfg = NanoGPTConfig(
+        vocab_size=VOCAB - 8,
+        block_size=POSITIONS,
+        n_embd=EMBD,
+        n_layer=LAYERS,
+        n_head=HEADS,
+        dropout=0.0,
+        weight_tying=WeightTyingType.Enabled,
+    )
+    with expect_error(RuntimeError, "does not fit the model's vocab_size"):
+        load_gpt2_from_safetensors(NanoGPT(small_vocab_cfg), source, small_vocab_cfg)
+
     # Fewer positions than block_size refused.
     with expect_error(RuntimeError, "fewer than the model's block_size"):
         load_gpt2_from_safetensors(
             NanoGPT(nanogpt_config(block_size=POSITIONS * 2)), source, nanogpt_config(block_size=POSITIONS * 2)
         )
+
+    # Unknown parameter in layout refused.
+    with expect_error(RuntimeError, "does not have"):
+        load_hf(model, {"NanoGPT/nonexistent/weight": HfTensors((HfTensor("x", (1,)),))}, source)
+
+    # Checkpoint tensor shape mismatch refused.
+    with expect_error(RuntimeError, "model's config implies"):
+        load_hf(model, {"NanoGPT/ln_f_gamma": HfTensors((HfTensor("transformer.ln_f.weight", (EMBD + 1,)),))}, source)
+
+    # 1-D row-vector canonical shape mismatch refused.
+    bad_1d = tmp_path / "bad_1d"
+    bad_1d.mkdir()
+    safetensors_numpy.save_file({"g": np.zeros((EMBD // 2,), np.float32)}, str(bad_1d / "model.safetensors"))
+    with expect_error(RuntimeError, "canonical shape"):
+        load_hf(model, {"NanoGPT/ln_f_gamma": HfTensors((HfTensor("g", (EMBD // 2,)),))}, bad_1d)
+
+    # 2-D fewer-rows mismatch refused by default when not opted into allow_row_padding.
+    short_wpe = tmp_path / "short_wpe"
+    short_wpe.mkdir()
+    safetensors_numpy.save_file(
+        {"wpe": np.zeros((POSITIONS // 2, EMBD), np.float32)}, str(short_wpe / "model.safetensors")
+    )
+    with expect_error(RuntimeError, "does not fit canonical shape"):
+        load_hf(model, {"NanoGPT/pos_emb/weight": HfTensors((HfTensor("wpe", (POSITIONS // 2, EMBD)),))}, short_wpe)
 
     # Partial layout leaves unmapped parameter at init and reports it.
     partial_layout = hf_layout(model.config, model.parameters())

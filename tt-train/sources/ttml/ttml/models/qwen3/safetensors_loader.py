@@ -104,6 +104,8 @@ def hf_layout(
     are HF's, which a canonical parameter matches (``tok_emb`` declares its vocab padding). *parameter_names* gives
     the root name and which name a tied embedding goes by; by default ``root`` and ``fc``.
     """
+    if isinstance(parameter_names, (str, bytes)):
+        raise TypeError(f"parameter_names must be an iterable of parameter names, not {type(parameter_names).__name__}")
     names = set(parameter_names) if parameter_names is not None else None
     if names:
         root = min(names).split("/", 1)[0]
@@ -163,51 +165,52 @@ def hf_layout(
     return layout
 
 
-def _check_checkpoint(directory: str | os.PathLike, config: Qwen3Config) -> None:
+def _check_checkpoint(checkpoint: HfCheckpoint, config: Qwen3Config) -> None:
     """Fail with actionable diagnostics when the checkpoint disagrees with *config* on attention dims or weight tying,
     before the generic shape check reports only the mismatch."""
-    with HfCheckpoint(directory) as checkpoint:
-        for suffix, heads, what in (
-            (".self_attn.q_proj.weight", config.num_attention_heads, "num_attention_heads"),
-            (".self_attn.k_proj.weight", config.num_key_value_heads, "num_key_value_heads"),
+    for suffix, heads, what in (
+        (".self_attn.q_proj.weight", config.num_attention_heads, "num_attention_heads"),
+        (".self_attn.k_proj.weight", config.num_key_value_heads, "num_key_value_heads"),
+    ):
+        name = next((n for n in sorted(checkpoint.names) if n.endswith(suffix)), None)
+        if name is None:
+            continue
+        shape = checkpoint.shape(name)
+        if len(shape) != 2:
+            continue
+        rows = shape[0]
+        if rows != heads * config.head_dim:
+            hint = (
+                f"Likely fix: set head_dim={rows // heads} (or adjust {what}) so they multiply to {rows}."
+                if heads > 0 and rows % heads == 0
+                else f"Adjust {what} and head_dim so they multiply to {rows}."
+            )
+            raise RuntimeError(
+                f"Qwen3Config does not match the HF checkpoint: {name} has {rows} output rows, but config implies "
+                f"{what} * head_dim = {heads} * {config.head_dim} = {heads * config.head_dim}. {hint}"
+            )
+    for suffix in (".self_attn.q_norm.weight", ".self_attn.k_norm.weight"):
+        name = next((n for n in sorted(checkpoint.names) if n.endswith(suffix)), None)
+        if name is None:
+            continue
+        shape = checkpoint.shape(name)
+        if len(shape) == 1 and shape[0] != config.head_dim:
+            raise RuntimeError(
+                f"Qwen3Config does not match the HF checkpoint: {name} has shape {shape}, but "
+                f"config.head_dim = {config.head_dim}. Set head_dim={shape[0]}."
+            )
+    if (
+        config.weight_tying == WeightTyingType.Enabled
+        and "lm_head.weight" in checkpoint.names
+        and "model.embed_tokens.weight" in checkpoint.names
+    ):
+        if checkpoint.shape("lm_head.weight") != checkpoint.shape("model.embed_tokens.weight") or not np.array_equal(
+            checkpoint["lm_head.weight"], checkpoint["model.embed_tokens.weight"]
         ):
-            name = next((n for n in sorted(checkpoint.names) if n.endswith(suffix)), None)
-            if name is None:
-                continue
-            shape = checkpoint.shape(name)
-            if len(shape) != 2:
-                continue
-            rows = shape[0]
-            if rows != heads * config.head_dim:
-                hint = (
-                    f"Likely fix: set head_dim={rows // heads} (or adjust {what}) so they multiply to {rows}."
-                    if heads > 0 and rows % heads == 0
-                    else f"Adjust {what} and head_dim so they multiply to {rows}."
-                )
-                raise RuntimeError(
-                    f"Qwen3Config does not match the HF checkpoint: {name} has {rows} output rows, but config implies "
-                    f"{what} * head_dim = {heads} * {config.head_dim} = {heads * config.head_dim}. {hint}"
-                )
-        for suffix in (".self_attn.q_norm.weight", ".self_attn.k_norm.weight"):
-            name = next((n for n in sorted(checkpoint.names) if n.endswith(suffix)), None)
-            if name is None:
-                continue
-            shape = checkpoint.shape(name)
-            if len(shape) == 1 and shape[0] != config.head_dim:
-                raise RuntimeError(
-                    f"Qwen3Config does not match the HF checkpoint: {name} has shape {shape}, but "
-                    f"config.head_dim = {config.head_dim}. Set head_dim={shape[0]}."
-                )
-        if (
-            config.weight_tying == WeightTyingType.Enabled
-            and "lm_head.weight" in checkpoint.names
-            and "model.embed_tokens.weight" in checkpoint.names
-        ):
-            if not np.array_equal(checkpoint["lm_head.weight"], checkpoint["model.embed_tokens.weight"]):
-                raise RuntimeError(
-                    "the checkpoint ships an lm_head.weight that differs from model.embed_tokens.weight, which a "
-                    "weight-tied model has no parameter for; load it with weight_tying=Disabled."
-                )
+            raise RuntimeError(
+                "the checkpoint ships an lm_head.weight that differs from model.embed_tokens.weight, which a "
+                "weight-tied model has no parameter for; load it with weight_tying=Disabled."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -233,8 +236,9 @@ def load_from_safetensors(
     parameters = model.parameters()
     if not parameters:
         raise RuntimeError("model has no parameters; cannot infer root prefix")
-    _check_checkpoint(safetensors_path, config)
-    result = load_hf(model, hf_layout(config, parameters), safetensors_path)
+    with HfCheckpoint(safetensors_path) as checkpoint:
+        _check_checkpoint(checkpoint, config)
+        result = load_hf(model, hf_layout(config, parameters), checkpoint)
     if result.left_at_init or result.unused:
         print(result)
     return result

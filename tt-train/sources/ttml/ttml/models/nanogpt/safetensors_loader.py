@@ -20,12 +20,12 @@ from typing import TYPE_CHECKING, Iterable
 
 import numpy as np
 
-import ttml
-
 from .. import WeightTyingType
 from ..hf_layout import HfCheckpoint, HfTensor, HfTensors, LoadResult, load_hf
 
 if TYPE_CHECKING:
+    import ttml
+
     from . import NanoGPT, NanoGPTConfig
 
 _PREFIX = "transformer."
@@ -53,10 +53,12 @@ def hf_layout(
     (``ln_f_beta``, ``ln1/beta``, ``ln2/beta``) while linear biases remain present on ``MultiHeadAttention`` and
     ``GPTMLP``.
     """
+    if isinstance(parameter_names, (str, bytes)):
+        raise TypeError(f"parameter_names must be an iterable of parameter names, not {type(parameter_names).__name__}")
     names = set(parameter_names) if parameter_names is not None else None
     if names:
         root = min(names).split("/", 1)[0]
-    n, vocab = config.n_embd, vocab_size or config.vocab_size
+    n, vocab = config.n_embd, config.vocab_size if vocab_size is None else vocab_size
 
     def held(name: str, shape: tuple[int, ...], transposed: bool = False) -> HfTensors:
         return HfTensors((HfTensor(name, shape, transposed=transposed),))
@@ -106,8 +108,6 @@ def load_gpt2_from_safetensors(
     untied model's ``fc`` starts from ``wte``, as the tied model computes. Every check runs before any parameter is
     written: a missing tensor, or one whose shape the config does not imply, raises.
     """
-    from ttml.distributed_checkpointing import assign_canonical
-
     parameters = model.parameters()
     if not parameters:
         raise RuntimeError("model has no parameters; cannot infer root prefix")
@@ -129,7 +129,9 @@ def load_gpt2_from_safetensors(
                 f"the checkpoint's vocab of {vocab} does not fit the model's vocab_size {config.vocab_size}"
             )
         if config.weight_tying == WeightTyingType.Enabled and "lm_head.weight" in checkpoint.names:
-            if not np.array_equal(checkpoint["lm_head.weight"], checkpoint[wte_name]):
+            if checkpoint.shape("lm_head.weight") != wte_shape or not np.array_equal(
+                checkpoint["lm_head.weight"], checkpoint[wte_name]
+            ):
                 raise RuntimeError(
                     "the checkpoint ships an lm_head.weight that differs from wte.weight, which a weight-tied "
                     "model has no parameter for; load it with weight_tying=Disabled."
@@ -137,7 +139,7 @@ def load_gpt2_from_safetensors(
 
         layout = hf_layout(config, parameters, vocab_size=vocab)
         # The hub's wpe covers n_positions; the model keeps the first block_size of them.
-        wpe_cut: np.ndarray | None = None
+        slice_rows: dict[str, int] = {}
         if pos_key in layout and wpe_name in checkpoint.names:
             wpe_shape = checkpoint.shape(wpe_name)
             if len(wpe_shape) != 2 or wpe_shape[1] != config.n_embd:
@@ -148,42 +150,28 @@ def load_gpt2_from_safetensors(
             if positions < config.block_size:
                 raise RuntimeError(f"wpe.weight has {positions} positions, fewer than the model's block_size")
             if positions > config.block_size:
-                from ttml.distributed_checkpointing._canonical import _ASSIGN_DTYPES
-                from ttml.distributed_checkpointing._state_dict import MODEL_PREFIX, collect_model, reshard_fsdp_modules
+                slice_rows[pos_key] = config.block_size
 
-                reshard_fsdp_modules(model)
-                live = {lt.key[len(MODEL_PREFIX) :]: lt for lt in collect_model(model) if lt.info.role == "param"}
-                if pos_key not in live:
-                    raise RuntimeError(f"the layout maps parameters the model does not have: [{pos_key!r}]")
-                pos_lt = live[pos_key]
-                if pos_lt.info.dtype not in _ASSIGN_DTYPES:
-                    supported = ", ".join(sorted(_ASSIGN_DTYPES))
-                    raise ValueError(f"{pos_key}: load_hf supports {supported} parameters, not {pos_lt.info.dtype}")
-                pos_shape = tuple(int(n) for n in pos_lt.info.canonical_shape)
-                if (
-                    len(pos_shape) < 2
-                    or any(d != 1 for d in pos_shape[:-2])
-                    or pos_shape[-2:] != (config.block_size, config.n_embd)
-                ):
-                    raise RuntimeError(
-                        f"{pos_key}: checkpoint gives shape [{config.block_size}, {config.n_embd}], "
-                        f"which does not fit canonical shape {list(pos_shape)}"
-                    )
-                layout.pop(pos_key)
-                wpe_cut = checkpoint[wpe_name][: config.block_size]
-
-    aliases = {"lm_head.weight": wte_name}
-    result = load_hf(model, layout, safetensors_path, canonical_name=_canonical_name, aliases=aliases)
-    if wpe_cut is not None:
-        assign_canonical(model, {pos_key: wpe_cut})
-        result = LoadResult(
-            result.loaded + (pos_key,),
-            tuple(name for name in result.left_at_init if name != pos_key),
-            tuple(name for name in result.unused if name != wpe_name),
+        allow_row_padding = (
+            tuple(k for k in (f"{root}/tok_emb/weight", f"{root}/fc/weight") if k in layout)
+            if vocab < config.vocab_size
+            else ()
+        )
+        aliases = {"lm_head.weight": wte_name}
+        result = load_hf(
+            model,
+            layout,
+            checkpoint,
+            aliases=aliases,
+            allow_row_padding=allow_row_padding,
+            slice_rows=slice_rows,
         )
     if result.left_at_init or result.unused:
         print(result)
     return result
+
+
+load_from_safetensors = load_gpt2_from_safetensors
 
 
 def export_hf_model(
@@ -199,12 +187,15 @@ def export_hf_model(
     the model with GPT-2's own vocab, 50257, to export a hub-compatible ``wte``); ``wpe`` holds ``block_size``
     positions. Base weights use ``GPT2LMHeadModel.save_pretrained``'s ``transformer.`` prefix so both tied and untied
     exports reload cleanly in ``transformers`` v4 and v5. The files are laid out by ``ttml.export.export_hf``.
-    The copied ``config.json`` is updated when the exported weights differ in weight tying or ``n_positions``.
+    The copied ``config.json`` is updated when the exported weights differ in weight tying, ``n_positions``, or
+    ``vocab_size``.
     """
     from ttml.export import export_hf
 
     path = export_hf(model, out_dir, hf_source_dir, max_shard_size, dtype)
-    return _update_config_json(model.config, path)
+    if hf_source_dir is not None:
+        return _update_config_json(model.config, path)
+    return path
 
 
 def _update_config_json(config: NanoGPTConfig, out_dir: Path) -> Path:
@@ -214,7 +205,9 @@ def _update_config_json(config: NanoGPTConfig, out_dir: Path) -> Path:
     model writes its own ``lm_head.weight``, so ``config.json`` gets ``tie_word_embeddings: false``; conversely, a tied
     model omits ``lm_head.weight`` and requires ``tie_word_embeddings: true``. When ``wpe`` was exported with a
     different ``block_size`` than the source config's ``n_positions``, update ``n_positions`` (and ``n_ctx`` if
-    present). A config that already matches is left untouched byte for byte; rewrites are staged atomically.
+    present). When ``config.vocab_size`` differs from the source config's ``vocab_size`` (e.g. default 50304 vs
+    GPT-2's 50257), update ``vocab_size`` so ``from_pretrained`` matches the exported ``wte`` rows. A config that
+    already matches is left untouched byte for byte; rewrites are staged atomically.
     """
     path = Path(out_dir) / "config.json"
     if not path.is_file():
@@ -232,6 +225,9 @@ def _update_config_json(config: NanoGPTConfig, out_dir: Path) -> Path:
         hf_config["n_positions"] = config.block_size
         if "n_ctx" in hf_config:
             hf_config["n_ctx"] = config.block_size
+        changed = True
+    if hf_config.get("vocab_size") != config.vocab_size:
+        hf_config["vocab_size"] = config.vocab_size
         changed = True
     if changed:
         fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".config_", suffix=".json")
@@ -254,8 +250,11 @@ def export_hf_checkpoint(
     dtype: np.dtype | type | None = None,
 ) -> Path:
     """Write the NanoGPT in the dcp checkpoint at *ckpt_dir* as a HuggingFace GPT-2 directory, with no device. The
-    copied ``config.json`` is updated for weight tying and ``n_positions`` as ``export_hf_model`` does."""
+    copied ``config.json`` is updated for weight tying, ``n_positions``, and ``vocab_size`` as ``export_hf_model``
+    does."""
     from ttml.export import export_hf_from_checkpoint
 
     path = export_hf_from_checkpoint(ckpt_dir, config, out_dir, hf_source_dir, max_shard_size, dtype)
-    return _update_config_json(config, path)
+    if hf_source_dir is not None:
+        return _update_config_json(config, path)
+    return path

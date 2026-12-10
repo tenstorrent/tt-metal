@@ -10,8 +10,9 @@ using ttml's C++ operations for computation.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
-from typing import Optional, Literal
+from typing import TYPE_CHECKING, Literal, Optional
 
 import ttnn
 import ttml
@@ -26,7 +27,16 @@ from ttml.modules import (
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .pos_embedding import PositionalEmbedding, TrainablePositionalEmbedding
 from .gpt_block import GPTBlock
-from .safetensors_loader import export_hf_checkpoint, export_hf_model, hf_layout, load_gpt2_from_safetensors
+from .safetensors_loader import (
+    export_hf_checkpoint,
+    export_hf_model,
+    hf_layout,
+    load_from_safetensors,
+    load_gpt2_from_safetensors,
+)
+
+if TYPE_CHECKING:
+    from ..hf_layout import LoadResult
 
 
 @dataclass
@@ -160,13 +170,13 @@ class NanoGPT(AbstractModuleBase):
 
         return logits
 
-    def load_from_safetensors(self, safetensors_path: str) -> None:
+    def load_from_safetensors(self, safetensors_path: str | os.PathLike) -> LoadResult:
         """Load HuggingFace GPT-2 weights from a directory of .safetensors files.
 
         Args:
             safetensors_path: Directory holding the .safetensors file(s)
         """
-        load_gpt2_from_safetensors(self, safetensors_path, self.config)
+        return load_gpt2_from_safetensors(self, safetensors_path, self.config)
 
     def hf_layout(self, parameter_names=None):
         """Map each parameter of this NanoGPT to the HF tensors its rows hold."""
@@ -192,5 +202,6 @@ __all__ = [
     "export_hf_checkpoint",
     "export_hf_model",
     "hf_layout",
+    "load_from_safetensors",
     "load_gpt2_from_safetensors",
 ]

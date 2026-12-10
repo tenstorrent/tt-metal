@@ -5,8 +5,8 @@
 """HuggingFace I/O for DeepSeek: not available yet.
 
 The ttml DeepSeek has no table to HuggingFace's DeepSeek-V3 tensors (MLA's low-rank projections, the routed and shared
-experts), so it can neither load nor export one. These stubs give every model the same entry points and fail with
-what to use instead: ``ttml.distributed_checkpointing`` saves and resumes a DeepSeek run on any mesh.
+experts), so it can neither load nor export one. These stubs fail explicitly and point callers to what to use instead:
+``ttml.distributed_checkpointing`` saves and resumes a DeepSeek run on any mesh.
 """
 
 from __future__ import annotations
