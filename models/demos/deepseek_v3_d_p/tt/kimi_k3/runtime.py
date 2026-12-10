@@ -56,26 +56,15 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         """
         return 1 + self.config.first_layer_idx // KimiK3Config.ATTN_RES_BLOCK_SIZE
 
-    def _pack_activation(self, hidden, partial):
-        """The drafter partial rides the handoff as one more plane after the AttnRes ones: the payload is
-        already [1, planes, rows, H], and widening it to 2H would double every sealed plane too."""
-        packed = ttnn.concat([hidden, partial], dim=1)
-        ttnn.deallocate(hidden)
-        ttnn.deallocate(partial)
-        return packed
-
-    def _unpack_activation(self, packed):
-        """Inverse of `_pack_activation`: every plane but the last is the AttnRes payload, the last is the partial."""
-        hidden_planes = packed.shape[1] - 1
-        hidden = ttnn.slice(packed, [0, 0, 0, 0], [1, hidden_planes, packed.shape[2], packed.shape[3]])
-        partial = ttnn.slice(packed, [0, hidden_planes, 0, 0], list(packed.shape))
-        return hidden, partial
+    @property
+    def dflash_partial_separate_segment(self) -> bool:
+        """Send the drafter partial as its own D2D segment instead of concatenating onto the AttnRes planes,
+        eliminating the per-hop concat/slice/copy of up to 8 hidden planes."""
+        return self.config.dflash_enabled
 
     def make_placeholder_activation(self, dflash_packed=True):
-        """Under DSpark the packed form is built the way it is sent: the AttnRes planes plus the partial's."""
-        if not (self.config.dflash_enabled and dflash_packed):
-            return super().make_placeholder_activation(dflash_packed)
-        return self._pack_activation(super().make_placeholder_activation(False), self._make_partial_placeholder())
+        """Hidden AttnRes planes only; under DFlash the partial travels in its own D2D segment."""
+        return super().make_placeholder_activation(dflash_packed=False)
 
     def _make_partial_placeholder(self):
         """One plane at the hidden's width: the partial alone, without the AttnRes planes beside it."""
@@ -85,12 +74,9 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         return partial
 
     def _dflash_tap_layer(self, target_layer_idx: int) -> int:
-        """DSpark taps target t at layer t+1's attention input, so tap 23 belongs to the rank starting at 24.
-
-        DFlash2 (MLA, taps 19/37/66/78/90) uses the same site. ASSUMED, not verified: both drafters were
-        trained on hiddens captured the same way (the serving engine's aux-hidden capture at the input of layer
-        t+1), and under AttnRes that input is exactly the read before attn_norm. A wrong site shows up as a
-        uniformly low drafter PCC at every layer, with c_kv and k_pe equally bad."""
+        """DSpark and DFlash2 (MLA, K3.1 taps 7/23/51/67/83/91) tap target t at layer t+1's attention input
+        (``aggregate_stream``, verified against blaze ``generate_k31_mla_trace.py`` and SGLang's K3 attn_res
+        read before attn_norm)."""
         return target_layer_idx + 1
 
     @property

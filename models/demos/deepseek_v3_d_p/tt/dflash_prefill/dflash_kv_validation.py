@@ -269,6 +269,7 @@ def dflash_kv_table_pcc_check(
     threshold: float,
     golden_dir: str = None,
     rope_convention: str = "interleaved",
+    read_config_slice_masked=None,
 ) -> float | None:
     """Validate the drafter's context K/V for one slot against the golden by reading it back through the
     published KV chunk table (the same path migration uses), returning the minimum per-(layer, head) PCC
@@ -285,6 +286,7 @@ def dflash_kv_table_pcc_check(
             read_config_slice=read_config_slice,
             threshold=threshold,
             golden_dir=golden_dir,
+            read_config_slice_masked=read_config_slice_masked,
         )
     ids = _dflash_config_ids(table)
     if ids is None:
@@ -534,9 +536,12 @@ def dflash_latent_table_pcc_check(
     threshold: float,
     golden_dir: str = None,
     kv_lora_rank: int | None = None,
+    read_config_slice_masked=None,
 ) -> float | None:
     """Table-readback counterpart of :func:`dflash_latent_cache_pcc_check`: read the latent cache back THROUGH
-    the published ``dflash_latent`` config (the migration path) and PCC it. Never raises; None when unchecked."""
+    the published ``dflash_latent`` config (the migration path) and PCC it. When ``read_config_slice_masked``
+    is supplied (two-host seam stage on sc4_rr), scores the rows residing on this host's chips. Never raises;
+    None when unchecked."""
     from ..runners.kv_chunk_table import DFLASH_LATENT_CONFIG_NAME
 
     golden_dir = golden_dir or os.environ.get(GOLDEN_KV_ENV, "").strip()
@@ -561,9 +566,30 @@ def dflash_latent_table_pcc_check(
     read_len = ((cmp_len + _KV_BLOCK_TOKENS - 1) // _KV_BLOCK_TOKENS) * _KV_BLOCK_TOKENS
     if read_len > cfg.max_sequence_length:
         raise RuntimeError(f"drafter latent max_sequence_length {cfg.max_sequence_length} < {read_len} to read")
-    actual = torch.stack(
-        [read_config_slice(config_id, layer, slot_id, read_len, latent_dim)[:cmp_len] for layer in layer_rows]
-    ).float()
+    if read_config_slice_masked is not None:
+        actual_layers, golden_layers = [], []
+        for idx, layer in enumerate(layer_rows):
+            rows, avail = read_config_slice_masked(config_id, layer, slot_id, read_len, latent_dim)
+            rows = rows[:cmp_len].float()
+            avail = avail[:cmp_len]
+            if not bool(avail.any()):
+                raise RuntimeError(
+                    f"drafter latent layer {layer}: none of {cmp_len} rows lie on this host's chips, nothing to score"
+                )
+            if bool(torch.isnan(rows[avail]).any()):
+                raise RuntimeError(f"drafter latent layer {layer}: NaN in rows read from device")
+            if not bool(avail.all()) and idx == 0:
+                logger.info(
+                    f"[dflash-pcc] drafter latent: scoring the {int(avail.sum())}/{cmp_len} rows on this host's chips"
+                )
+            actual_layers.append(rows[avail])
+            golden_layers.append(golden[idx][avail])
+        actual = torch.stack(actual_layers)
+        golden = torch.stack(golden_layers)
+    else:
+        actual = torch.stack(
+            [read_config_slice(config_id, layer, slot_id, read_len, latent_dim)[:cmp_len] for layer in layer_rows]
+        ).float()
     c_kv_rank = _resolve_mla_kv_lora_rank(latent_dim, kv_lora_rank)
     failures: list = []
     worst = _pcc_latent(f"drafter-latent (slot {slot_id})", golden, actual, c_kv_rank, threshold, failures)

@@ -59,7 +59,7 @@ class KimiK31Adapter(KimiK3Adapter):
     #
     # Opt-in twice over: PREFILL_DFLASH=1 AND a checkpoint in DFLASH_HF_MODEL. No default checkpoint, on purpose:
     # K3's (Kimi-K3-DSpark) was trained against K3 and would build against K3.1 without complaint (93 x 7168
-    # both), and the preview drafter sits in a personal scratch directory. No golden either: none is recorded.
+    # both), and the preview drafter sits in a personal scratch directory.
     supports_dflash = True
     # Packed forwards (K3's supports_packed_forward, inherited). Each DSA layer runs its own indexer per chunk
     # (index-key write and top-k against that chunk's slot and prefix) inside TtKimiK3Block.forward_packed. No
@@ -85,7 +85,11 @@ class KimiK31Adapter(KimiK3Adapter):
         return None
 
     dflash_model_default = ""
-    dflash_golden_default = ""
+    # Latent golden [5, 8192, 576] fp32 built from the CI trace's real attn_res taps (vllm-d06690a4-10240tok,
+    # paired with kimi_k31_pro_10k_v2_conv2) via mla_latent.context_latents against Kimi-K3.1-Dflash2-Preview.
+    dflash_golden_default = (
+        "/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3.1-Cache/golden/kimi_k31_dflash2_preview_10k_v2"
+    )
 
     # --- test metadata ---
     hf_repo_id = "moonshotai/Kimi-K3.1-Pro"

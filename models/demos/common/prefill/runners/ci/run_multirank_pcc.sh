@@ -360,8 +360,8 @@ case "${MODEL}" in
       esac
       DFLASH=1
       MANIFEST="${MANIFEST_DIR}/kimi_k3_1_dflash.json"
-      DFLASH_PCC_THRESHOLD="${PREFILL_DFLASH_PCC:-}"
-      [ -n "${DFLASH_PCC_THRESHOLD}" ] && PRODUCER_ENV="export PREFILL_DFLASH_PCC=${DFLASH_PCC_THRESHOLD};"
+      DFLASH_PCC_THRESHOLD="${PREFILL_DFLASH_PCC:-0.85}"
+      PRODUCER_ENV="export PREFILL_DFLASH_PCC=${DFLASH_PCC_THRESHOLD};"
     fi
     SC1_NUM_LAYERS=24
     # The checkpoint keys the weight cache, so the runner gets the one the pre-launch check keys (tt-run does not

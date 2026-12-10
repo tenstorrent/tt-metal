@@ -74,10 +74,18 @@ class DFlashDrafterConfig:
     # MLA only: c_kv width and the rotated k_pe width of kv_a_proj_with_mqa's output.
     kv_lora_rank: int = 512
     qk_rope_head_dim: int = 64
+    # Per-draft-layer sliding window (None = full attention), parsed from checkpoint `layer_types` +
+    # `sliding_window`. Empty for GQA configs or legacy presets that don't declare per-layer windows.
+    layer_sliding_windows: tuple[int | None, ...] = ()
 
     def __post_init__(self):
         if self.attention_mode not in ATTENTION_MODES:
             raise ValueError(f"attention_mode {self.attention_mode!r} must be one of {ATTENTION_MODES}")
+        if self.layer_sliding_windows and len(self.layer_sliding_windows) != self.num_hidden_layers:
+            raise ValueError(
+                f"layer_sliding_windows length {len(self.layer_sliding_windows)} != "
+                f"num_hidden_layers {self.num_hidden_layers}"
+            )
 
     @property
     def is_mla(self) -> bool:
@@ -198,6 +206,42 @@ class DFlashDrafterConfig:
         if rope_theta is None:
             fallback_fields.append("rope_theta")
             rope_theta = d.rope_theta
+        num_layers = int(get("num_hidden_layers", d.num_hidden_layers))
+        raw_layer_types = getattr(c, "layer_types", None)
+        raw_sliding_window = getattr(c, "sliding_window", None)
+        if raw_layer_types is not None:
+            if len(raw_layer_types) != num_layers:
+                raise ValueError(
+                    f"MLA drafter config layer_types length {len(raw_layer_types)} != num_hidden_layers {num_layers}"
+                )
+            windows: list[int | None] = []
+            for idx, lt in enumerate(raw_layer_types):
+                if lt == "sliding_attention":
+                    if raw_sliding_window is None or int(raw_sliding_window) <= 0:
+                        raise ValueError(
+                            f"MLA drafter layer {idx} declares 'sliding_attention' but sliding_window="
+                            f"{raw_sliding_window!r} is missing or non-positive"
+                        )
+                    windows.append(int(raw_sliding_window))
+                elif lt == "full_attention":
+                    windows.append(None)
+                else:
+                    raise ValueError(
+                        f"MLA drafter layer {idx} has unknown layer_type {lt!r} "
+                        "(expected 'sliding_attention' or 'full_attention')"
+                    )
+            layer_sliding_windows = tuple(windows)
+        elif raw_sliding_window is not None:
+            if int(raw_sliding_window) <= 0:
+                raise ValueError(f"MLA drafter sliding_window={raw_sliding_window!r} must be positive")
+            layer_sliding_windows = (int(raw_sliding_window),) * num_layers
+        else:
+            fallback_fields.append("layer_types")
+            layer_sliding_windows = (
+                d.layer_sliding_windows if len(d.layer_sliding_windows) == num_layers else (None,) * num_layers
+            )
+        sliding_vals = [w for w in layer_sliding_windows if w is not None]
+        context_len = max(sliding_vals) if sliding_vals else d.context_len
         cfg = cls(
             attention_mode="mla",
             hidden_size=int(get("hidden_size", d.hidden_size)),
@@ -205,10 +249,11 @@ class DFlashDrafterConfig:
             num_attention_heads=int(get("num_attention_heads", d.num_attention_heads)),
             # MLA caches ONE latent head; num_key_value_heads (if present) describes the un-absorbed form.
             num_key_value_heads=1,
-            num_hidden_layers=int(get("num_hidden_layers", d.num_hidden_layers)),
+            num_hidden_layers=num_layers,
             num_target_layers=(int(v) if (v := getattr(c, "num_target_layers", None)) is not None else None),
             rms_norm_eps=float(get("rms_norm_eps", d.rms_norm_eps)),
             block_size=int(dfc["block_size"] if dfc.get("block_size") is not None else get("block_size", d.block_size)),
+            context_len=context_len,
             mask_token_id=int(
                 dfc["mask_token_id"] if dfc.get("mask_token_id") is not None else get("mask_token_id", d.mask_token_id)
             ),
@@ -222,6 +267,7 @@ class DFlashDrafterConfig:
             rope_mscale_all_dim=float(get_rs("mscale_all_dim", d.rope_mscale_all_dim)),
             kv_lora_rank=int(get("kv_lora_rank", d.kv_lora_rank)),
             qk_rope_head_dim=int(get("qk_rope_head_dim", d.qk_rope_head_dim)),
+            layer_sliding_windows=layer_sliding_windows,
         )
         if fallback_fields:
             logger.warning(
@@ -240,13 +286,13 @@ class DFlashDrafterConfig:
 
 
 def kimi_k3_dflash2_mla_config(**overrides) -> DFlashDrafterConfig:
-    """``lightseekorg/kimi-k3-dflash2`` as tt-blaze describes it (``kimi_k3_dflash2_mla.model_config.json`` and
-    ``k3_mla_blaze_config.DFLASH2_MLA_TARGET_LAYER_IDS``, blaze commit f9ac6439eb): five MLA layers, taps
-    19/37/66/78/90 of the 93-layer Kimi-K3, block 8, YaRN theta 50000 / factor 32 / original 32768 / mscale 1.
+    """Kimi-K3 ``lightseekorg/kimi-k3-dflash2`` preset (synthetic tests and fallback for omitted keys):
+    five MLA layers (layers 0-3 sliding 4096, layer 4 full), five taps 19/37/66/78/90, 64 heads, block 8,
+    YaRN theta 50000 / factor 32 / original 32768 / mscale 1.
 
-    ``num_target_layers`` is 93 here because this is a PRESET (tests, synthetic weights); the checkpoint path
-    (:meth:`DFlashDrafterConfig.from_hf_config`) keeps it fail-closed. K3.1 shares K3's 93-layer stack, so the
-    same drafter attaches to both; that equivalence is assumed, not verified."""
+    For Kimi-K3.1 (``RadixArk/Kimi-K3.1-Dflash2-Preview``: six taps 7/23/51/67/83/91, 96 heads, all five
+    layers sliding 1024), see :func:`kimi_k3_1_dflash2_mla_config` (and production always parses the
+    checkpoint's ``config.json`` via :meth:`DFlashDrafterConfig.from_pretrained`)."""
     cfg = DFlashDrafterConfig(
         attention_mode="mla",
         hidden_size=7168,
@@ -257,7 +303,7 @@ def kimi_k3_dflash2_mla_config(**overrides) -> DFlashDrafterConfig:
         num_target_layers=93,
         rms_norm_eps=1e-5,
         block_size=8,
-        context_len=4096,  # sliding window of draft layers 0-3 (decode-side); prefill keeps full history
+        context_len=4096,  # sliding window of K3 draft layers 0-3; layer 4 is full
         mask_token_id=163592,
         target_layer_ids=(19, 37, 66, 78, 90),
         rope_theta=50000.0,
@@ -269,5 +315,24 @@ def kimi_k3_dflash2_mla_config(**overrides) -> DFlashDrafterConfig:
         rope_mscale_all_dim=1.0,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
+        layer_sliding_windows=(4096, 4096, 4096, 4096, None),
     )
+    if "num_hidden_layers" in overrides and "layer_sliding_windows" not in overrides:
+        overrides = {**overrides, "layer_sliding_windows": ()}
     return replace(cfg, **overrides) if overrides else cfg
+
+
+def kimi_k3_1_dflash2_mla_config(**overrides) -> DFlashDrafterConfig:
+    """``RadixArk/Kimi-K3.1-Dflash2-Preview`` preset (matches blaze ``kimi_k31_dflash2_mla.model_config.json``):
+    five MLA layers all attending a 1024-token sliding window, 96 heads, six taps 7/23/51/67/83/91 of the
+    93-layer Kimi-K3.1-Pro verifier, YaRN theta 50000 / factor 32 / original 32768 / mscale 1."""
+    n_layers = overrides.get("num_hidden_layers", 5)
+    windows = overrides.get("layer_sliding_windows", (1024,) * n_layers)
+    return kimi_k3_dflash2_mla_config(
+        num_attention_heads=96,
+        block_size=5,
+        context_len=1024,
+        mask_token_id=163824,
+        target_layer_ids=(7, 23, 51, 67, 83, 91),
+        **{**overrides, "layer_sliding_windows": windows},
+    )

@@ -168,7 +168,7 @@ def test_context_feature_uses_high_bw_all_gather_with_persistent_scratch(monkeyp
     d._target_hidden_from_scratch = False
 
     # 2D topology -> high_bw_all_gather allocates once across two chunks and release does NOT free scratch.
-    d._finalize_sharded_partial = lambda: _fake_tensor((1, 1, 640, 1792), 2)
+    d._finalize_sharded_partial = lambda *, in_place=False: (_fake_tensor((1, 1, 640, 1792), 2), not in_place)
     d.hidden_norm = lambda r: _fake_tensor((1, 1, 640, 1792), 2)
     out1 = d._context_feature(0, actual_end=2560, metadata=None)
     d._release_context_feature(out1)
@@ -314,3 +314,219 @@ def test_dflash_non_first_rank_claims_persistent_packed_input(monkeypatch):
     transient = _FakeTensor(9999)
     rt._stage_trace_inputs(transient, metadata_msg=None)
     assert transient in deallocated
+
+
+def test_kv_a_uses_bfloat8_b_and_tuned_640_program_config():
+    """kv_a_proj_with_mqa matches the verifier: bfloat8_b weights and the (11,10) ibw=14 program config at seq=640."""
+    import ttnn
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import kimi_k3_1_dflash2_mla_config
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_mla_drafter import (
+        KV_A_WEIGHT_DTYPE,
+        TtDFlashMlaDrafter,
+    )
+
+    assert KV_A_WEIGHT_DTYPE == ttnn.bfloat8_b
+
+    d = TtDFlashMlaDrafter.__new__(TtDFlashMlaDrafter)
+    d.config = kimi_k3_1_dflash2_mla_config()
+    cfg640 = d._kv_a_program_config(640)
+    assert cfg640 is not None
+    assert (cfg640.compute_with_storage_grid_size.x, cfg640.compute_with_storage_grid_size.y) == (11, 10)
+    assert (cfg640.in0_block_w, cfg640.per_core_M, cfg640.per_core_N) == (14, 2, 2)
+    assert (cfg640.out_subblock_h, cfg640.out_subblock_w) == (2, 2)
+    # Larger chunks or non-divisible synthetic hidden dims fall back to default blocking.
+    assert d._kv_a_program_config(1280) is None
+    d.config = kimi_k3_1_dflash2_mla_config(hidden_size=256)
+    assert d._kv_a_program_config(640) is None
+
+
+def test_mla_config_parses_sliding_windows_and_fails_closed():
+    """MLA config parsing reads per-layer attention windows from layer_types + sliding_window and fails closed."""
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import kimi_k3_1_dflash2_mla_config
+
+    base = dict(
+        architectures=["DFlash2DraftModel"],
+        hidden_size=7168,
+        v_head_dim=128,
+        num_attention_heads=96,
+        num_hidden_layers=5,
+        num_target_layers=93,
+        rms_norm_eps=1e-5,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        rope_theta=50000.0,
+        rope_scaling={
+            "factor": 32.0,
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+            "original_max_position_embeddings": 32768,
+            "mscale": 1.0,
+            "mscale_all_dim": 1.0,
+        },
+        dflash_config={"target_layer_ids": [7, 23, 51, 67, 83, 91], "block_size": 5, "mask_token_id": 163824},
+    )
+    k31 = DFlashDrafterConfig.from_hf_config(
+        SimpleNamespace(**base, layer_types=["sliding_attention"] * 5, sliding_window=1024)
+    )
+    assert k31.layer_sliding_windows == (1024,) * 5
+    assert k31.context_len == 1024
+    assert k31 == kimi_k3_1_dflash2_mla_config()
+
+    mixed = DFlashDrafterConfig.from_hf_config(
+        SimpleNamespace(**base, layer_types=["sliding_attention"] * 4 + ["full_attention"], sliding_window=4096)
+    )
+    assert mixed.layer_sliding_windows == (4096, 4096, 4096, 4096, None)
+    assert mixed.context_len == 4096
+
+    with pytest.raises(ValueError, match="layer_types length"):
+        DFlashDrafterConfig.from_hf_config(
+            SimpleNamespace(**base, layer_types=["sliding_attention"] * 3, sliding_window=1024)
+        )
+    with pytest.raises(ValueError, match="sliding_window"):
+        DFlashDrafterConfig.from_hf_config(
+            SimpleNamespace(**base, layer_types=["sliding_attention"] * 5, sliding_window=None)
+        )
+    with pytest.raises(ValueError, match="unknown layer_type"):
+        DFlashDrafterConfig.from_hf_config(SimpleNamespace(**base, layer_types=["bogus"] * 5, sliding_window=1024))
+
+
+def test_drafter_weight_cache_complete_and_resolver(tmp_path):
+    """TtDFlashMlaDrafter.check_cache_complete checks fc slices, hidden_norm, and per-layer MLA tail files."""
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import kimi_k3_1_dflash2_mla_config
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_mla_drafter import (
+        KV_A_WEIGHT_DTYPE,
+        TtDFlashMlaDrafter,
+    )
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_drafter import WEIGHT_DTYPE
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+    import ttnn
+
+    cfg = kimi_k3_1_dflash2_mla_config(num_hidden_layers=2)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    owned = (83, 91)
+    assert not TtDFlashMlaDrafter.check_cache_complete(
+        cache_dir, cfg, owned_target_layer_ids=owned, build_kv_tail=True, tp_factor=4, tp_axis=1
+    )
+
+    # Populate fc slices -> non-tail rank becomes complete, tail rank still incomplete.
+    for tid in owned:
+        TtDFlashMlaDrafter._cache_file(
+            cache_dir, TtDFlashMlaDrafter._fc_cache_key(tid, 4, 1), WEIGHT_DTYPE, ttnn.TILE_LAYOUT
+        ).write_bytes(b"ok")
+    assert TtDFlashMlaDrafter.check_cache_complete(
+        cache_dir, cfg, owned_target_layer_ids=owned, build_kv_tail=False, tp_factor=4, tp_axis=1
+    )
+    assert not TtDFlashMlaDrafter.check_cache_complete(
+        cache_dir, cfg, owned_target_layer_ids=owned, build_kv_tail=True, tp_factor=4, tp_axis=1
+    )
+
+    # Populate hidden_norm + MLA tail files -> tail rank becomes complete.
+    (cache_dir / "dflash.hidden_norm_weight_dtype_BFLOAT16_layout_ROW_MAJOR.tensorbin").write_bytes(b"ok")
+    for p in TtDFlashMlaDrafter._tail_cache_files(cache_dir, cfg):
+        assert KV_A_WEIGHT_DTYPE.name in p.name or "BFLOAT16" in p.name
+        p.write_bytes(b"ok")
+    assert TtDFlashMlaDrafter.check_cache_complete(
+        cache_dir, cfg, owned_target_layer_ids=owned, build_kv_tail=True, tp_factor=4, tp_axis=1
+    )
+
+    # Resolver returns a writable cache dir beside the verifier's weight_cache_path.
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text('{"hidden_size": 7168}')
+    verifier_cache = tmp_path / "model_cache" / "hash123" / "mesh4x4.tpaxis1"
+    verifier_cache.mkdir(parents=True)
+    rt = TtPrefillRuntime.__new__(TtPrefillRuntime)
+    rt.mesh_device = SimpleNamespace(get_device_ids=lambda: list(range(16)))
+    rt.config = SimpleNamespace(
+        weight_cache_path=verifier_cache, mesh_shape=(4, 4), tp_axis=1, tp_factor=4, is_last_rank=True
+    )
+    resolved, complete = rt._resolve_dflash_weight_cache(
+        str(ckpt), cfg, TtDFlashMlaDrafter, owned_target_layer_ids=owned
+    )
+    assert resolved is not None and resolved.is_dir() and complete is False
+    assert resolved.name == "mesh4x4.tpaxis1"
+
+    # Multi-host seam stage (8/16 local chips) never writes an incomplete shard set on cache miss.
+    rt.mesh_device = SimpleNamespace(get_device_ids=lambda: list(range(8)))
+    seam_resolved, seam_complete = rt._resolve_dflash_weight_cache(
+        str(ckpt), cfg, TtDFlashMlaDrafter, owned_target_layer_ids=owned
+    )
+    assert seam_resolved is None and seam_complete is False
+
+
+def test_separate_segment_zero_copy_d2d_handoff_and_in_place_finalize(monkeypatch):
+    """Multi-plane models (Kimi-K3/K3.1) pass the DFlash partial as its own D2D segment with zero copies
+    and finalize partials in place into _reduced_accum (or zero-op pass-through on 0-tap ranks)."""
+    import models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_drafter as d_mod
+    import models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime as rt_mod
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_drafter import TtDFlashDrafter
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+
+    class _FakeTensor:
+        def __init__(self, addr, spec="S"):
+            self._addr = addr
+            self.spec = spec
+
+        def is_allocated(self):
+            return True
+
+        def buffer_address(self):
+            return self._addr
+
+    copied, deallocated, added = [], [], []
+    monkeypatch.setattr(rt_mod.ttnn, "copy", lambda src, dst: copied.append((src, dst)))
+    monkeypatch.setattr(rt_mod.ttnn, "deallocate", lambda t: deallocated.append(t))
+    monkeypatch.setattr(d_mod.ttnn, "deallocate", lambda t: deallocated.append(t))
+    monkeypatch.setattr(
+        d_mod.ttnn,
+        "add",
+        lambda a, b, output_tensor=None: (added.append((a, b, output_tensor)), output_tensor or _FakeTensor(999))[1],
+    )
+
+    hidden_buf = _FakeTensor(101, spec="H")
+    partial_in = _FakeTensor(102, spec="P")
+    hidden_out = _FakeTensor(103, spec="H")
+    partial_out = _FakeTensor(104, spec="P")
+
+    rt = TtKimiK3Runtime.__new__(TtKimiK3Runtime)
+    rt.config = SimpleNamespace(dflash_enabled=True, is_first_rank=False, mtp_levels=0)
+    rt._trace_input = hidden_buf
+    rt._trace_packed_input = None
+    rt._trace_partial_in = partial_in
+    rt._trace_output = hidden_out
+    rt._trace_partial_out = partial_out
+    rt._trace_indices_in = None
+    rt._input_is_caller_filled = False
+    rt._packed_input_is_caller_filled = False
+    rt._extras_are_caller_filled = False
+    rt._metadata_staged = True
+    rt.model = SimpleNamespace(receives_indexer_indices=False)
+
+    assert rt.dflash_partial_separate_segment is True
+    assert rt.claim_persistent_input() is hidden_buf
+    assert rt._input_is_caller_filled is True
+    assert rt.claim_persistent_extras([_FakeTensor(500, spec="P")]) == [partial_in]
+    assert rt._extras_are_caller_filled is True
+    assert rt.trace_send_segments == [hidden_out, partial_out]
+
+    # Staging when both input and extra partial are caller-filled performs ZERO copies and ZERO deallocates.
+    rt._stage_trace_inputs(hidden_buf, metadata_msg=None, dflash_partial=partial_in)
+    assert copied == []
+    assert deallocated == []
+
+    # In-place finalize: (1) 0-tap rank passes through _running_sharded directly; (2) tap rank writes into _reduced_accum.
+    drafter = TtDFlashDrafter.__new__(TtDFlashDrafter)
+    drafter._reduced_accum = None
+    drafter._running_sharded = partial_in
+    drafter._running_owned = False
+    assert drafter.export_partial(in_place=True) is partial_in
+    assert added == []
+
+    accum = _FakeTensor(201, spec="P")
+    drafter._reduced_accum = accum
+    drafter._running_sharded = partial_in
+    drafter._running_owned = False
+    assert drafter.export_partial(in_place=True) is accum
+    assert added == [(accum, partial_in, accum)]
+    assert partial_in not in deallocated

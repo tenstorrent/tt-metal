@@ -244,6 +244,8 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_producer"):
                 verdict["per_cache"]["kvpe"] = float("nan")
         filename_rank = num_ranks if rank == last and mode == "wrong_rank" else rank
         (verdict_dir / ("rank%d.json" % filename_rank)).write_text(json.dumps(verdict))
+    if os.environ.get("PREFILL_DFLASH_PCC"):
+        print("[producer] kv_cache_pcc_complete min_dflash_pcc=0.98", flush=True)
     (root / "producer_done").touch()
 elif args and args[0].endswith("summarize_ci_run.py") and ("--ready-ranks" in args or "--output-check" in args):
     # The launcher's readiness check and the perf-only output gate run the real lookup.
@@ -878,6 +880,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertIn("DFLASH_HF_MODEL", runner)
         producer = self.one_record(records, "producer")["env"]
         self.assertIn("DFLASH_HF_MODEL", producer)
+        self.assertEqual(producer["PREFILL_DFLASH_PCC"], "0.85")
         self.assertEqual(len([r for r in records if r["kind"] == "dflash_table_check"]), 1)
         self.assertIn("PCC GATE PASS", result.stdout)
         for config in ("sc1", "sc1_8x4", "sc4_8x4"):

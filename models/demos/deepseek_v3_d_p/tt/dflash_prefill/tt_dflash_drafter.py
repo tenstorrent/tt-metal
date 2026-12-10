@@ -25,6 +25,7 @@ SHARDING (sequence-parallel):
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Callable, Optional, Tuple, Union
 
 import torch
@@ -34,6 +35,7 @@ from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.utils import build_drafter_rope_hf_config
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, interleaved_to_halfsplit_perm
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm, _supports_high_bw_all_gather
+from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
 WEIGHT_DTYPE = ttnn.bfloat8_b  # fc / k_proj / v_proj projection weights
 NORM_WEIGHT_DTYPE = ttnn.bfloat16  # k_norm RMSNorm weight
@@ -49,7 +51,7 @@ class TtDFlashDrafter:
         self,
         mesh_device: ttnn.MeshDevice,
         config: DFlashDrafterConfig,
-        state_dict: dict,
+        state_dict: Optional[dict] = None,
         *,
         sp_axis: int = 0,
         tp_axis: int = 1,
@@ -59,6 +61,7 @@ class TtDFlashDrafter:
         topology: Union[ttnn.Topology, Tuple[ttnn.Topology, ttnn.Topology]] = ttnn.Topology.Linear,
         owned_target_layer_ids: Optional[tuple] = None,
         build_kv_tail: bool = True,
+        weight_cache_path: Optional[Path] = None,
     ):
         self.mesh_device = mesh_device
         self.config = config
@@ -67,6 +70,7 @@ class TtDFlashDrafter:
         self.tp_factor = mesh_device.shape[tp_axis]
         self.sp_factor = mesh_device.shape[sp_axis]
         self.num_links = num_links
+        self.weight_cache_path = Path(weight_cache_path) if weight_cache_path is not None else None
         # `topology` may arrive per-axis (2-tuple) from the runner; all of this drafter's ccl ops run along
         # tp_axis, so collapse to that axis's scalar. Tests pass a scalar directly (isinstance guard).
         self.topology = topology[tp_axis] if isinstance(topology, tuple) else topology
@@ -108,7 +112,7 @@ class TtDFlashDrafter:
             raise NotImplementedError(
                 f"rope_convention={config.rope_convention!r} is not supported for DFlash: use 'interleaved'"
             )
-        self._load_weights(state_dict)
+        self._load_weights(state_dict or {})
         self._rope: Optional[dict] = None
         if self.build_kv_tail:
             assert self.chunk_size is not None, "chunk_size is required to build the drafter rope table (KV-tail rank)"
@@ -163,7 +167,53 @@ class TtDFlashDrafter:
         mapper_col = ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=tuple(self.mesh_device.shape), dims=col)
         return mapper_row, mapper_col
 
-    def _linear_w(self, torch_w: torch.Tensor, mapper) -> ttnn.Tensor:
+    def _cache_name(self, name: str) -> Optional[str]:
+        return str(self.weight_cache_path / f"dflash.{name}") if self.weight_cache_path is not None else None
+
+    @staticmethod
+    def _cache_file(cache_path: Path, name: str, dtype: ttnn.DataType, layout: ttnn.Layout) -> Path:
+        return cache_path / f"dflash.{name}_dtype_{dtype.name}_layout_{layout.name}.tensorbin"
+
+    @classmethod
+    def _fc_cache_key(cls, target_layer_idx: int, tp_factor: int, tp_axis: int) -> str:
+        return f"fc_slice.target_{target_layer_idx}.tp{tp_factor}.tpaxis{tp_axis}"
+
+    @classmethod
+    def _tail_cache_files(cls, cache_path: Path, config: DFlashDrafterConfig) -> list[Path]:
+        files: list[Path] = []
+        for i in range(config.num_hidden_layers):
+            files.append(cls._cache_file(cache_path, f"layer_{i}.k_proj", WEIGHT_DTYPE, ttnn.TILE_LAYOUT))
+            files.append(cls._cache_file(cache_path, f"layer_{i}.v_proj", WEIGHT_DTYPE, ttnn.TILE_LAYOUT))
+            files.append(cls._cache_file(cache_path, f"layer_{i}.k_norm", NORM_WEIGHT_DTYPE, ttnn.ROW_MAJOR_LAYOUT))
+        return files
+
+    @classmethod
+    def check_cache_complete(
+        cls,
+        cache_path: Path,
+        config: DFlashDrafterConfig,
+        *,
+        owned_target_layer_ids: tuple,
+        build_kv_tail: bool,
+        tp_factor: int,
+        tp_axis: int,
+    ) -> bool:
+        """Whether every drafter weight this rank loads is already present in ``cache_path``."""
+        cache_path = Path(cache_path)
+        if not cache_path.is_dir():
+            return False
+        for target_id in owned_target_layer_ids:
+            if not cls._cache_file(
+                cache_path, cls._fc_cache_key(target_id, tp_factor, tp_axis), WEIGHT_DTYPE, ttnn.TILE_LAYOUT
+            ).exists():
+                return False
+        if not build_kv_tail:
+            return True
+        if not any(cache_path.glob("dflash.hidden_norm_weight*.tensorbin")):
+            return False
+        return all(p.exists() for p in cls._tail_cache_files(cache_path, config))
+
+    def _linear_w(self, torch_w: torch.Tensor, mapper, cache_name: Optional[str] = None) -> ttnn.Tensor:
         """HF Linear weight [out, in] -> device [in, out] (what ttnn.linear wants), bf8, DRAM."""
         t = torch_w.transpose(-2, -1).contiguous()
         return ttnn.as_tensor(
@@ -173,9 +223,11 @@ class TtDFlashDrafter:
             layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=mapper,
+            cache_file_name=cache_name,
+            cache_dump_mode=weight_cache_dump_mode(),
         )
 
-    def _norm_w(self, torch_w: torch.Tensor) -> ttnn.Tensor:
+    def _norm_w(self, torch_w: torch.Tensor, cache_name: Optional[str] = None) -> ttnn.Tensor:
         """RMSNorm weight [dim] -> [1, 1, dim/32, 32] ROW_MAJOR bf16, replicated (matches ttMLA)."""
         t = torch_w.reshape(1, 1, -1, ttnn.TILE_SIZE)
         return ttnn.as_tensor(
@@ -185,6 +237,8 @@ class TtDFlashDrafter:
             layout=ttnn.ROW_MAJOR_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+            cache_file_name=cache_name,
+            cache_dump_mode=weight_cache_dump_mode(),
         )
 
     def _load_weights(self, state_dict: dict):
@@ -196,12 +250,16 @@ class TtDFlashDrafter:
         # FC context projection, one row-parallel block per target layer: fc(concat[h_1..h_n]) == Σ_i fc_slice_i
         # @ h_i, so it accumulates at tap time. Build only this rank's owned blocks (columns keyed by target id).
         all_targets = list(cfg.target_layer_ids)
-        fc_full = state_dict["fc.weight"]  # [H, n*H]
+        fc_full = state_dict.get("fc.weight")  # [H, n*H] (absent when loading from a complete TTNN cache)
         self.fc_slices = {}  # global_layer_idx -> device tensor [H(in), H(out)]
         for global_idx in self.owned_target_layer_ids:
-            pos = all_targets.index(global_idx)  # this layer's column block within the full fc
-            sl = fc_full[:, pos * H : (pos + 1) * H]  # [H(out), H(in)]
-            self.fc_slices[global_idx] = _linear_w(sl, mapper_row)
+            if fc_full is not None:
+                pos = all_targets.index(global_idx)  # this layer's column block within the full fc
+                sl = fc_full[:, pos * H : (pos + 1) * H]  # [H(out), H(in)]
+            else:
+                sl = torch.empty(H, H)
+            cache_name = self._cache_name(self._fc_cache_key(global_idx, self.tp_factor, self.tp_axis))
+            self.fc_slices[global_idx] = _linear_w(sl, mapper_row, cache_name=cache_name)
 
         # The tail (hidden_norm + per-draft-layer k/v/norm/rope) runs ONLY on the build_kv_tail rank; non-tail
         # ranks accumulate + forward the FC partial and skip materializing these tensors.
@@ -218,10 +276,12 @@ class TtDFlashDrafter:
             mesh_device=self.mesh_device,
             emb_dim=cfg.hidden_size,
             epsilon=cfg.rms_norm_eps,
-            torch_weight=state_dict["hidden_norm.weight"],
+            torch_weight=state_dict.get("hidden_norm.weight"),
             cluster_axis=self.tp_axis,
             num_links=self.num_links,
             topology=self.topology,
+            weight_cache_path=self.weight_cache_path,
+            cache_name_prefix="dflash.hidden_norm" if self.weight_cache_path is not None else None,
         )
         self._load_tail_weights(state_dict)
 
@@ -240,20 +300,26 @@ class TtDFlashDrafter:
         # Per draft layer: k/v proj column-parallel (KV heads split across TP), per-head k_norm replicated.
         self.k_proj, self.v_proj, self.k_norm = [], [], []
         for i in range(cfg.num_hidden_layers):
-            kw = state_dict[self._K_PROJ.format(i=i)]  # [kv_dim, H]; output rows are per-head head_dim blocks
-            vw = state_dict[self._V_PROJ.format(i=i)]
-            kn = state_dict[self._K_NORM.format(i=i)]  # [head_dim], shared across heads, applied before rope
-            # kw'[h*D + j, :] = kw[h*D + src[j], :] for every head h; kn'[j] = kn[src[j]].
-            kw = kw.view(cfg.num_key_value_heads, D, H)[:, src, :].reshape(kv_dim, H).contiguous()
-            kn = kn[src].contiguous()
-            if cfg.is_dspark:
-                # DSpark's yarn scales cos/sin by this but mla/rope.py's tables don't; RoPE is linear, so it folds
-                # exactly into the gain.
-                dspark_attention_factor = 0.1 * math.log(cfg.rope_factor) + 1.0
-                kn = kn * dspark_attention_factor
-            self.k_proj.append(_linear_w(kw, mapper_col))
-            self.v_proj.append(_linear_w(vw, mapper_col))
-            self.k_norm.append(_norm_w(kn))
+            k_key, v_key, n_key = self._K_PROJ.format(i=i), self._V_PROJ.format(i=i), self._K_NORM.format(i=i)
+            if k_key in state_dict:
+                kw = state_dict[k_key]  # [kv_dim, H]; output rows are per-head head_dim blocks
+                vw = state_dict[v_key]
+                kn = state_dict[n_key]  # [head_dim], shared across heads, applied before rope
+                # kw'[h*D + j, :] = kw[h*D + src[j], :] for every head h; kn'[j] = kn[src[j]].
+                kw = kw.view(cfg.num_key_value_heads, D, H)[:, src, :].reshape(kv_dim, H).contiguous()
+                kn = kn[src].contiguous()
+                if cfg.is_dspark:
+                    # DSpark's yarn scales cos/sin by this but mla/rope.py's tables don't; RoPE is linear, so it folds
+                    # exactly into the gain.
+                    dspark_attention_factor = 0.1 * math.log(cfg.rope_factor) + 1.0
+                    kn = kn * dspark_attention_factor
+            else:
+                kw = torch.empty(kv_dim, H)
+                vw = torch.empty(kv_dim, H)
+                kn = torch.empty(D)
+            self.k_proj.append(_linear_w(kw, mapper_col, cache_name=self._cache_name(f"layer_{i}.k_proj")))
+            self.v_proj.append(_linear_w(vw, mapper_col, cache_name=self._cache_name(f"layer_{i}.v_proj")))
+            self.k_norm.append(_norm_w(kn, cache_name=self._cache_name(f"layer_{i}.k_norm")))
         assert kv_dim == cfg.num_key_value_heads * D
 
     def reset(self):
@@ -331,35 +397,50 @@ class TtDFlashDrafter:
         self._running_sharded = sharded
         self._running_owned = owned
 
-    def _finalize_sharded_partial(self) -> ttnn.Tensor:
+    def _finalize_sharded_partial(self, *, in_place: bool = False) -> Tuple[ttnn.Tensor, bool]:
         """Add any partial forwarded from upstream ranks to this rank's accumulated, already TP-reduced FC
         shard [1,1,seq,H/tp]. Correct by linearity: Σ_r reduce_scatter(A_r) == reduce_scatter(Σ_r A_r).
-        Consumes _running_sharded; returns the summed sharded partial (full H when tp==1) as a new tensor."""
+        Returns ``(tensor, caller_owns)``.
+
+        When ``in_place=True``, writes the sum into ``self._reduced_accum`` (or passes through a persistent
+        ``_running_sharded`` on 0-tap ranks) with zero allocation and zero clone; the caller must NOT
+        deallocate the returned tensor when ``caller_owns`` is False."""
         if self._reduced_accum is None:
             # This rank owns no target layer this chunk — pass the upstream partial straight through.
             assert self._running_sharded is not None, "_finalize: this rank neither tapped nor imported a partial"
-            out = self._running_sharded if self._running_owned else ttnn.clone(self._running_sharded)
+            if in_place:
+                out, owned = self._running_sharded, self._running_owned
+            else:
+                out = self._running_sharded if self._running_owned else ttnn.clone(self._running_sharded)
+                owned = True
             self._running_sharded = None
-            return out
+            return out, owned
         # PERSISTENT: _reduced_accum is allocated once and rewritten in place by tap(), so it is neither
         # nulled nor deallocated here. The next chunk's first owned tap overwrites it, which is what
         # replaces the old per-chunk reset -- and what lets the verifier forward be trace-captured.
-        # tap() already summed it across TP, so the caller gets its OWN buffer: the sum with the upstream
-        # partial, or a copy -- returning the accumulator would let a downstream deallocate free the buffer
-        # tap() reuses.
         if self._running_sharded is None:
-            return ttnn.clone(self._reduced_accum)
+            if in_place:
+                return self._reduced_accum, False
+            return ttnn.clone(self._reduced_accum), True
+        if in_place:
+            ttnn.add(self._reduced_accum, self._running_sharded, output_tensor=self._reduced_accum)
+            if self._running_owned:
+                ttnn.deallocate(self._running_sharded)
+            self._running_sharded = None
+            return self._reduced_accum, False
         reduced = ttnn.add(self._reduced_accum, self._running_sharded)  # += upstream ranks' partial (same layout)
         if self._running_owned:
             ttnn.deallocate(self._running_sharded)
         self._running_sharded = None
-        return reduced
+        return reduced, True
 
-    def export_partial(self) -> ttnn.Tensor:
+    def export_partial(self, *, in_place: bool = False) -> ttnn.Tensor:
         """Non-tail ranks: return this rank's finalized sharded partial [1,1,seq,H/tp] to forward to the
-        next pipeline rank (packed alongside the hidden over the D2D handoff). Consumes the FC accumulator
-        + imported partial; the CALLER owns the returned tensor."""
-        return self._finalize_sharded_partial()
+        next pipeline rank. With ``in_place=True`` (traced separate-segment D2D send), reuses the persistent
+        accumulator or imported buffer directly with zero allocation and zero clone; otherwise returns a
+        caller-owned tensor."""
+        out, _ = self._finalize_sharded_partial(in_place=in_place)
+        return out
 
     def _split_heads(self, proj: ttnn.Tensor) -> ttnn.Tensor:
         """[1, 1, seq, kv_heads_local*head_dim] -> [1, kv_heads_local, seq, head_dim].
@@ -507,8 +588,8 @@ class TtDFlashDrafter:
         ``[1, 1, seq_local, H]``. Consumes the FC accumulator (and any imported upstream partial) and checks
         the chunk's offset/extent against the cache depth and the rope table. Shared by every attention mode:
         the context feature is what both the GQA k/v_proj and MLA's kv_a_proj_with_mqa read."""
-        # Combine this rank's accumulated FC partials across TP and add any upstream partial (import_partial).
-        reduced = self._finalize_sharded_partial()  # [1,1,seq,H/tp] (or full H when tp==1)
+        # Combine this rank's accumulated FC partials across TP and add any upstream partial in place.
+        reduced, reduced_owned = self._finalize_sharded_partial(in_place=True)  # [1,1,seq,H/tp] (or full H when tp==1)
         seq = reduced.shape[2]  # PER-CHIP seq (dim2, unchanged by the hidden scatter) == chunk_local
         chunk_global = seq * self.sp_factor
         # Mirror the MLA chunked-prefill write's guards (cf. mla.py). NOTE the units: kv_actual_global and
@@ -548,7 +629,8 @@ class TtDFlashDrafter:
         # sees full H. Use high_bw_all_gather into a persistent DRAM buffer when the tensor topology covers
         # tp_axis (allocation-free under trace), falling back to ttnn.all_gather for 1D-distributed partials.
         target_hidden = self.hidden_norm(reduced)  # [1,1,seq,H/tp] (or full H when tp==1)
-        ttnn.deallocate(reduced)
+        if reduced_owned:
+            ttnn.deallocate(reduced)
         self._target_hidden_from_scratch = False
         if self.tp_factor > 1:
             if _supports_high_bw_all_gather(target_hidden, self.tp_axis):

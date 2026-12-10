@@ -30,16 +30,25 @@ Taps, FC accumulation, pipeline partial export/import and the distributed hidden
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Callable, Optional, Tuple, Union
+
+import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import DFlashDrafterConfig
-from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_drafter import TtDFlashDrafter
+from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_drafter import NORM_WEIGHT_DTYPE, TtDFlashDrafter
+from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
-# kv_a feeds the cached latent directly (no further projection before SDPA), so keep it bf16 like the
-# verifier's own kv_a_proj_with_mqa (mla.py's dtype table). 5 x 7168 x 576 x 2 B = ~41 MB per chip on the
-# KV-tail rank; bf8 halves that if DRAM gets tight.
-KV_A_WEIGHT_DTYPE = ttnn.bfloat16
+# Match the verifier's own kv_a_proj_with_mqa (mla.py:312): bfloat8_b halves R7's weight DRAM (41 -> 21 MB/chip)
+# and per-layer weight read traffic (8.3 -> 4.1 MB), paired with the verifier's HiFi3 + fp32-dest matmul config.
+KV_A_WEIGHT_DTYPE = ttnn.bfloat8_b
+
+# Verifier's tuned K3/K3.1 kv_a_proj_with_mqa geometry at seq_local == 640 (mla_config.py:310-327).
+_KV_A_COMPUTE_GRID = ttnn.CoreCoord(11, 10)
+_KV_A_IN0_BLOCK_W = 14
+_KV_A_PER_CORE_M = 2
+_KV_A_PER_CORE_N = 2
 
 
 class TtDFlashMlaDrafter(TtDFlashDrafter):
@@ -51,7 +60,7 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
         self,
         mesh_device: ttnn.MeshDevice,
         config: DFlashDrafterConfig,
-        state_dict: dict,
+        state_dict: Optional[dict] = None,
         *,
         sp_axis: int = 0,
         tp_axis: int = 1,
@@ -62,6 +71,7 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
         owned_target_layer_ids: Optional[tuple] = None,
         build_kv_tail: bool = True,
         tp_shard_kv: bool = False,
+        weight_cache_path: Optional[Path] = None,
     ):
         """``tp_shard_kv``: write the latent cache TP-deduped (each chip holds seq/(sp*tp) rows), matching a
         cache allocated by ``allocate_dflash_mla_kv_cache(..., tp_shard_kv=True)``. Follows the verifier's
@@ -80,12 +90,12 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
             topology=topology,
             owned_target_layer_ids=owned_target_layer_ids,
             build_kv_tail=build_kv_tail,
+            weight_cache_path=weight_cache_path,
         )
-        # kv_a feeds the cache with no later projection to absorb rounding, so accumulate in fp32 (the verifier's
-        # K3 kv_a runs fp32-dest HiFi3; HiFi4 here is the conservative choice for bring-up).
+        # Match the verifier's K3/K3.1 kv_a_proj_with_mqa precision (mla_config.py:310): HiFi3 + fp32 dest accum.
         self.kv_a_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_fidelity=ttnn.MathFidelity.HiFi3,
             math_approx_mode=False,
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
@@ -103,6 +113,47 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
     def _clear_tail_weights(self) -> None:
         self.kv_a_proj, self.kv_a_norm = [], []
 
+    @classmethod
+    def _kv_a_cache_key(cls, layer_idx: int, config: DFlashDrafterConfig) -> str:
+        amp = config.rope_yarn_amplitude
+        suffix = "" if amp == 1.0 else f".amp{amp:.6g}"
+        return f"layer_{layer_idx}.kv_a_proj_with_mqa{suffix}"
+
+    @classmethod
+    def _tail_cache_files(cls, cache_path: Path, config: DFlashDrafterConfig) -> list[Path]:
+        files: list[Path] = []
+        for i in range(config.num_hidden_layers):
+            files.append(
+                cls._cache_file(cache_path, cls._kv_a_cache_key(i, config), KV_A_WEIGHT_DTYPE, ttnn.TILE_LAYOUT)
+            )
+            files.append(
+                cls._cache_file(cache_path, f"layer_{i}.kv_a_layernorm", NORM_WEIGHT_DTYPE, ttnn.ROW_MAJOR_LAYOUT)
+            )
+        return files
+
+    def _kv_a_program_config(self, seq: int) -> Optional[ttnn.MatmulMultiCoreReuseMultiCastProgramConfig]:
+        """Verifier's tuned K3/K3.1 kv_a_proj_with_mqa program config (mla_config.py:310) when geometry matches:
+        seq == 640 (20 tiles = 10x2), K divisible by 14 tiles (224 = 16x14), N <= 22 tiles (576 = 18 <= 11x2)."""
+        tile = ttnn.TILE_SIZE
+        cfg = self.config
+        if (
+            seq != _KV_A_COMPUTE_GRID.y * _KV_A_PER_CORE_M * tile
+            or cfg.hidden_size % (_KV_A_IN0_BLOCK_W * tile) != 0
+            or cfg.latent_dim > _KV_A_COMPUTE_GRID.x * _KV_A_PER_CORE_N * tile
+        ):
+            return None
+        return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=_KV_A_COMPUTE_GRID,
+            in0_block_w=_KV_A_IN0_BLOCK_W,
+            out_subblock_h=2,
+            out_subblock_w=2,
+            per_core_M=_KV_A_PER_CORE_M,
+            per_core_N=_KV_A_PER_CORE_N,
+            transpose_mcast=False,
+            fuse_batch=False,
+            fused_activation=None,
+        )
+
     def _load_tail_weights(self, state_dict: dict) -> None:
         """Per draft layer: kv_a_proj_with_mqa [576, H] (replicated) and kv_a_layernorm [512] (replicated).
 
@@ -115,29 +166,40 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
         amplitude = cfg.rope_yarn_amplitude
         self.kv_a_proj, self.kv_a_norm = [], []
         for i in range(cfg.num_hidden_layers):
-            kv_a = state_dict[self._KV_A_PROJ.format(i=i)]  # [576, H]: rows 0..511 c_kv, 512..575 k_pe
-            assert tuple(kv_a.shape) == (
-                r + rope,
-                cfg.hidden_size,
-            ), f"{self._KV_A_PROJ.format(i=i)} shape {tuple(kv_a.shape)} != ({r + rope}, {cfg.hidden_size})"
-            if amplitude != 1.0:
-                # TorchSpec's YaRN scales cos/sin by m(mscale)/m(mscale_all_dim); mla/rope.py's tables are
-                # pure rotations. RoPE is linear, so the amplitude folds exactly into k_pe's projection rows.
-                kv_a = kv_a.float().clone()
-                kv_a[r:] *= amplitude
+            proj_key = self._KV_A_PROJ.format(i=i)
+            if proj_key in state_dict:
+                kv_a = state_dict[proj_key]  # [576, H]: rows 0..511 c_kv, 512..575 k_pe
+                assert tuple(kv_a.shape) == (
+                    r + rope,
+                    cfg.hidden_size,
+                ), f"{proj_key} shape {tuple(kv_a.shape)} != ({r + rope}, {cfg.hidden_size})"
+                if amplitude != 1.0:
+                    # TorchSpec's YaRN scales cos/sin by m(mscale)/m(mscale_all_dim); mla/rope.py's tables are
+                    # pure rotations. RoPE is linear, so the amplitude folds exactly into k_pe's projection rows.
+                    kv_a = kv_a.float().clone()
+                    kv_a[r:] *= amplitude
+                kv_a_t = kv_a.transpose(-2, -1).contiguous()  # [H, 576]
+            else:
+                kv_a_t = torch.empty(cfg.hidden_size, r + rope)
             self.kv_a_proj.append(
                 ttnn.as_tensor(
-                    kv_a.transpose(-2, -1).contiguous(),  # [H, 576]
+                    kv_a_t,
                     device=self.mesh_device,
                     dtype=KV_A_WEIGHT_DTYPE,
                     layout=ttnn.TILE_LAYOUT,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     mesh_mapper=replicate,
+                    cache_file_name=self._cache_name(self._kv_a_cache_key(i, cfg)),
+                    cache_dump_mode=weight_cache_dump_mode(),
                 )
             )
-            kn = state_dict[self._KV_A_NORM.format(i=i)]
-            assert kn.numel() == r, f"{self._KV_A_NORM.format(i=i)} has {kn.numel()} elements, expected {r}"
-            self.kv_a_norm.append(self._norm_w(kn))
+            norm_key = self._KV_A_NORM.format(i=i)
+            if norm_key in state_dict:
+                kn = state_dict[norm_key]
+                assert kn.numel() == r, f"{norm_key} has {kn.numel()} elements, expected {r}"
+            else:
+                kn = torch.empty(r)
+            self.kv_a_norm.append(self._norm_w(kn, cache_name=self._cache_name(f"layer_{i}.kv_a_layernorm")))
 
     # ------------------------------------------------------------------ forward
     def forward(
@@ -174,13 +236,21 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
 
         target_hidden = self._context_feature(kv_actual_global, actual_end=actual_end, metadata=metadata)
         seq = target_hidden.shape[2]
+        kv_a_prog_cfg = self._kv_a_program_config(seq)
+        kv_a_mem_cfg = ttnn.L1_MEMORY_CONFIG if kv_a_prog_cfg is not None else ttnn.DRAM_MEMORY_CONFIG
+        target_hidden_in = (
+            ttnn.to_memory_config(target_hidden, ttnn.L1_MEMORY_CONFIG)
+            if kv_a_prog_cfg is not None and target_hidden.memory_config() != ttnn.L1_MEMORY_CONFIG
+            else target_hidden
+        )
 
         for i in range(L):
             kv = ttnn.linear(
-                target_hidden,
+                target_hidden_in,
                 self.kv_a_proj[i],
+                program_config=kv_a_prog_cfg,
                 compute_kernel_config=self.kv_a_compute_kernel_config,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=kv_a_mem_cfg,
             )  # [1, 1, seq, 576]
             c_kv = ttnn.slice(kv, [0, 0, 0, 0], [1, 1, seq, r])
             k_pe = ttnn.slice(kv, [0, 0, 0, r], [1, 1, seq, r + rope])
@@ -210,6 +280,8 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
             )
             ttnn.deallocate(row)
             self._ack_layer(i, d2h_service, metadata_msg, on_layer_complete, layer_ack_base, trace_controller)
+        if target_hidden_in is not target_hidden:
+            ttnn.deallocate(target_hidden_in)
         self._release_context_feature(target_hidden)
 
     def _check_cache_dedup(self, latent_cache: ttnn.Tensor) -> None:
