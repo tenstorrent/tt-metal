@@ -168,10 +168,18 @@ protected:
         return words;
     }
 
-    void write_and_check(Chip& src, const Chip& dst, size_t num_words, uint32_t seed) {
+    // `completion_elsewhere`: the counter on another core of the destination chip than the data, so the service
+    // must flush the data before the increment.
+    void write_and_check(
+        Chip& src, const Chip& dst, size_t num_words, uint32_t seed, bool completion_elsewhere = false) {
+        Chip counter = dst;
+        if (completion_elsewhere) {
+            counter.core = devices_map_.at(dst.chip)->worker_core_from_logical_core({1, 0});
+        }
         reset_destination(dst, num_words);
+        write_l1(counter, l1_base_ + kCounterOffset, {0});
         const auto data = pattern(num_words, seed);
-        const Completion completion{.virtual_core = dst.core, .addr = l1_base_ + kCounterOffset, .increment = 1};
+        const Completion completion{.virtual_core = counter.core, .addr = l1_base_ + kCounterOffset, .increment = 1};
         write_l1(src, l1_base_ + kSrcOffset, data);
         service(src).write(WriteRequest{
             .src = {src.core, l1_base_ + kSrcOffset},
@@ -179,7 +187,7 @@ protected:
             .dst_at = {dst.core, l1_base_ + kDataOffset},
             .size = static_cast<uint32_t>(num_words * sizeof(uint32_t)),
             .completion = completion});
-        wait_for_counter(dst, 1);
+        wait_for_counter(counter, 1);
         EXPECT_EQ(read_l1(dst, l1_base_ + kDataOffset, num_words), data)
             << "chip " << src.chip << " -> chip " << dst.chip << ", " << num_words * 4 << " B";
     }
@@ -235,7 +243,7 @@ protected:
         return tt::tt_fabric::are_intra_mesh_neighbors(*devices_map_.at(a.chip), a.node, b.node);
     }
 
-    void run_a_to_b(bool neighbours_only) {
+    void run_a_to_b(bool neighbours_only, bool completion_elsewhere = false) {
         const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
         const size_t max_payload_words = [&] {
             const auto& fabric_context = control_plane.get_fabric_context();
@@ -257,7 +265,7 @@ protected:
                     continue;
                 }
                 for (const size_t words : sizes) {
-                    write_and_check(src, dst, words, seed++);
+                    write_and_check(src, dst, words, seed++, completion_elsewhere);
                     if (HasFatalFailure() || HasFailure()) {
                         return;
                     }
@@ -387,6 +395,9 @@ using HostRdmaFabric2DFixture = HostRdmaFixture<tt_fabric::FabricConfig::FABRIC_
 
 TEST_F(HostRdmaFabric2DFixture, AToBNeighbours) { run_a_to_b(/*neighbours_only=*/true); }
 TEST_F(HostRdmaFabric2DFixture, AToBAllPairs) { run_a_to_b(/*neighbours_only=*/false); }
+TEST_F(HostRdmaFabric2DFixture, AToBNeighboursCompletionElsewhere) {
+    run_a_to_b(/*neighbours_only=*/true, /*completion_elsewhere=*/true);
+}
 TEST_F(HostRdmaFabric2DFixture, AllGather) { run_all_gather(/*shard_words=*/4096, /*rounds=*/3); }
 TEST_F(HostRdmaFabric2DFixture, AttachedClient) { run_attached_client(/*words=*/4096); }
 

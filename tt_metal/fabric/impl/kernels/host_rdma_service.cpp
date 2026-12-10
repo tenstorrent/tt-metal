@@ -157,12 +157,16 @@ FORCE_INLINE void form_header(uint32_t addr, const ChannelState& s, uint32_t pay
     set_route(hdr, s.req);
     const uint64_t dst = get_noc_addr(s.req.dst.x, s.req.dst.y, s.req.dst.addr + s.bytes_packetized);
     if (last && s.req.completion_inc != 0) {
+        // The receiving router delivers a write's packets and the increment on one NoC VC, which keeps order to one
+        // core (router_local_delivery.hpp): the writes need flushing before the increment only when it goes to another
+        // core. A flush waits for every earlier write of the router to be acknowledged.
+        const bool flush = s.req.completion.x != s.req.dst.x || s.req.completion.y != s.req.dst.y;
         hdr->to_noc_fused_unicast_write_atomic_inc(
             tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
                 dst,
                 get_noc_addr(s.req.completion.x, s.req.completion.y, s.req.completion.addr),
                 s.req.completion_inc,
-                /*flush=*/true},
+                flush},
             payload);
     } else {
         hdr->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst}, payload);
