@@ -150,6 +150,10 @@ Tensor NeighborPadAsyncDeviceOperation::create_output_tensors(
         compute_output_specs(operation_attributes, tensor_args), tensor_args.input_tensor.device());
 }
 
+// TODO(#45821): with a custom compute_program_hash, every call, with or without
+// runtime_shapes, skips the framework's exact canonical-key check, so a 64-bit
+// hash collision gives a wrong cache hit instead of a miss. A framework hook
+// that keeps the canonical encoding would restore the check.
 ttsl::hash::hash_t NeighborPadAsyncDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     // runtime_shapes is not among the hashed attributes, so this is the default
