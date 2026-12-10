@@ -170,7 +170,7 @@ The tile grid is the op's own frozen dataclass, named by its `LAYOUT`:
 |---|---|---|
 | `Op.DataCopy`, `Op.EltwiseBinary` | `FoldLayout` | `num_tiles_per_output` |
 | `Op.EltwiseBinaryReuseDest` | `ReuseDestLayout` | `inner_dim`, `output_tiles_in_block` |
-| `Op.Matmul` | `MatmulLayout` | `rt_dim`, `ct_dim`, `kt_dim`: A is `rt_dim x kt_dim` tiles, B is `kt_dim x ct_dim`, both row-major over the tile grid as `tilize_block` lays them out |
+| `Op.Matmul` | `MatmulLayout` | `rt_dim`, `ct_dim`, `kt_dim`: A is `rt_dim x kt_dim` tiles, B is `kt_dim x ct_dim`, both row-major over the tile grid as `tilize_block` lays them out. `tile_dims_A`, `tile_dims_B`: one tile of each, 32x32 by default |
 
 `run` itself is the same for every op: it stages every tile of every operand,
 runs the chain once and unpacks the output tiles in order. Which inputs feed
