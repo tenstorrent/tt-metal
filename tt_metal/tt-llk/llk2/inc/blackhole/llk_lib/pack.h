@@ -629,14 +629,53 @@ LLK2_OUTLINE void pack_configure_outlined(const std::uint32_t run_tiles)
     pack_configure_dest_row_high();           // 10. the high half of execute's Dest row GPR
 }
 
-/// The cache's other-tile-count path out of line: configure's MOP (step 8) and its counter reset.
+/// Whether two MOPs of Q's configuration that differ in their run's tile count differ in nothing else: the per-tile
+/// form's run is one tile whatever the count (the MOPs are equal), and the block form's run differs only in the outer
+/// loop count. The sum form's patches depend on the count (pack_run_mop), so it reprograms the MOP.
+constexpr bool pack_mop_differs_in_outer_count_only(const pack_params& params)
+{
+    return !params.sum_tiles && !pack_runtime_mop(params);
+}
+
+/// The words of two MOPs of P, at tile counts a and b, but the outer loop count are equal (the check of
+/// pack_mop_differs_in_outer_count_only).
+constexpr bool pack_mops_equal_but_outer_count(const pack_params& params, const std::uint32_t a, const std::uint32_t b)
+{
+    pack_params pa = params, pb = params;
+    pa.tiles = a;
+    pb.tiles = b;
+    const auto ma = pack_run_mop(pa, pack_run_tiles(pa));
+    const auto mb = pack_run_mop(pb, pack_run_tiles(pb));
+    return ma.inner_count == mb.inner_count && ma.start_op == mb.start_op && ma.end_op == mb.end_op && ma.second_end_op == mb.second_end_op &&
+           ma.op == mb.op && ma.alternate_op == mb.alternate_op && ma.last_outer_op == mb.last_outer_op && ma.last_inner_op == mb.last_inner_op &&
+           (pack_in_blocks(params) || ma.outer_count == mb.outer_count);
+}
+
+/// The cache's other-tile-count path out of line, right behind pack_configure_once's wait for the packer: the packer
+/// holds Q's configuration at another tile count. Only the MOP can differ: in the per-tile form it does not (one tile
+/// a run), in the block form only its outer loop count does, so that one MopCfg word is rewritten
+/// (hal::mop::update, behind the MOP expander's sync, as hal::mop::program). The address counters and the high half
+/// of the Dest-row GPR are as configure left them: what was executed since is Q's own execute ("The address counters
+/// on a hit", pack_configure_dest_row_high). The sum form reprograms its MOP, the counters and the GPR, as configure.
 template <pack_params Q>
 LLK2_OUTLINE void pack_configure_tile_count_outlined(const std::uint32_t run_tiles)
 {
     // No wait: its only caller, pack_configure_miss, runs right behind pack_configure_once's wait for the packer.
-    pack_program_mop_for<Q>(run_tiles);
-    pack_configure_counters();
-    pack_configure_dest_row_high();
+    if constexpr (pack_mop_differs_in_outer_count_only(Q))
+    {
+        static_assert(pack_mops_equal_but_outer_count(Q, 1, 2) && pack_mops_equal_but_outer_count(Q, 2, platform::mop_max_loop_count),
+                      "a tile count changes only the block form's MOP outer loop count");
+        if constexpr (pack_in_blocks(Q))
+        {
+            hal::mop::update(hal::mop::outer_count, run_tiles);
+        }
+    }
+    else
+    {
+        pack_program_mop_for<Q>(run_tiles);
+        pack_configure_counters();
+        pack_configure_dest_row_high();
+    }
 }
 
 /// pack_configure<P>, out of line (shared by every tile count of P's configuration).

@@ -12,6 +12,8 @@ before in one field, so a configuration reused when it must not be shows up as o
   repeat   the same Plan four times: a hit skips configure, the address counter reset included, so every slot must
            be byte-identical to the first (block form: Float16_b, Float32; per-tile form: Bfp8_b)
   gpr      as repeat, after the pack thread set the high half of execute's Dest row GPR (configure must clear it)
+  tilecount  one configuration at alternating tile counts (one tile of y first, then y): slots 1 and 3 are y, slot 0's
+           first tile is y's tile 1, slot 2's first tile is y's tile 0, byte for byte, every round
 ROUNDS rounds alternate the Dest ring's sections; every pack after the kernel's first follows another pack.
 """
 
@@ -30,7 +32,7 @@ from llk2_paths import cpp_source, include_dirs
 ROUNDS = 4
 SLOTS = 4
 TILES = 2  # the Dest tensor and every slot: one tile row of two tiles
-SEQUENCES = {"formats": 0, "relu": 1, "l1_acc": 2, "repeat": 3, "gpr": 4}
+SEQUENCES = {"formats": 0, "relu": 1, "l1_acc": 2, "repeat": 3, "gpr": 4, "tilecount": 5}
 
 
 @dataclass
@@ -57,6 +59,9 @@ CASES = [
     ("repeat", DataFormat.Bfp8_b),
     ("gpr", DataFormat.Float16_b),
     ("gpr", DataFormat.Bfp8_b),
+    ("tilecount", DataFormat.Float16_b),
+    ("tilecount", DataFormat.Float32),
+    ("tilecount", DataFormat.Bfp8_b),
 ]
 
 
@@ -108,6 +113,21 @@ def test_llk2_pack_cache(case):
         ]
         assert not bad, f"slots that differ from the first pack of their format (round, slot): {bad}"
         assert not torch.equal(first, other), "UInt8 and Int8 packs of negatives must not be the same bytes"
+        return
+
+    if seq == "tilecount":
+        half = n // TILES
+        full = slots[0][1]
+        tile0, tile1 = full[:half], full[half:]
+        tolerance = 2.0**-6 if out_format == DataFormat.Bfp8_b else 2.0**-7
+        assert torch.allclose(full.float(), x, rtol=tolerance, atol=tolerance * x.abs().max().item()), "the first 2-tile pack is not x"
+        bad = []
+        for r in range(ROUNDS):
+            for s in (1, 3):
+                if not torch.equal(slots[r][s], full): bad.append((r, s))
+            if not torch.equal(slots[r][0][:half], tile1): bad.append((r, 0))
+            if not torch.equal(slots[r][2][:half], tile0): bad.append((r, 2))
+        assert not bad, f"slots that differ (round, slot): {bad}"
         return
 
     if seq in ("repeat", "gpr"):

@@ -22,6 +22,11 @@
 //      the packer's configuration (what other pack-thread code that writes it must do), then the same Plan four
 //      times. execute writes only the GPR's low half; configure (the miss) writes the high half 0
 //      (llk_lib/pack.h, pack_configure_dest_row_high), so every slot is still x.
+//   5  tile counts: the same configuration at alternating tile counts, y (2 tiles) and one tile of y, so every pack
+//      but the round's first takes the other-tile-count path (pack_configure_tile_count_outlined: the block form
+//      rewrites only the MOP's outer loop count, the per-tile form nothing). The kernel's first pack is the one-tile
+//      one, so a MOP left at its count would cut every later 2-tile pack short. Slot 0 tile 0: y's tile 1; slot 1:
+//      y; slot 2 tile 0: y's tile 0; slot 3: y. PACK_OUT Float16_b / Float32: block form; Bfp8_b: per-tile form.
 
 #include <cstdint>
 
@@ -73,6 +78,14 @@ inline __attribute__((always_inline)) void packs(const Y& y, const Slot& slot)
         llk::pack(y, out(1));
         llk::pack<relu>(y, out(2));
         llk::pack<relu>(y, out(3));
+    }
+    else if constexpr (Seq == 5)
+    {
+        const auto one = [&](std::uint32_t s) { return llk::l1_tensor<tile, tile, out_format>(slot(s)); };
+        llk::pack(llk::tile(y, 1), one(0));
+        llk::pack(y, out(1));
+        llk::pack(llk::tile(y, 0), one(2));
+        llk::pack(y, out(3));
     }
     else if constexpr (Seq == 3 || Seq == 4)
     {
