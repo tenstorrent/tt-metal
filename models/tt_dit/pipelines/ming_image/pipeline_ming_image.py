@@ -426,10 +426,8 @@ class MingImagePipeline:
         self.last_latents = latents
 
         t = time.time()
-        image = self.vae.decode(latents)
-        timings.vae_s = time.time() - t
-        pil = MingVaeDecoderAdapter.postprocess(image)[0]
-        timings.decode_s = time.time() - t
+        pil = self.vae.decode_pil(latents)[0]  # the same pixels as postprocess(decode(latents))
+        timings.vae_s = timings.decode_s = time.time() - t
         timings.total_s = time.time() - t_all
         self.last_timings = timings
         logger.info(f"generated {width}x{height}: {timings.summary()}")

@@ -167,6 +167,118 @@ def test_vae_decoder(mesh_device: ttnn.MeshDevice, latent_size: int) -> None:
 
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize("device_params", [{**line_params_req_exact_devices}], indirect=True)
+def test_vae_blocking_exact(mesh_device: ttnn.MeshDevice, monkeypatch) -> None:
+    """The swept ("bh", 8, 4) conv3d blockings decode bit-identically to the blockings used before them (the same
+    C_in_block, only the output tiling differs), at 2048 and 1024 px, with timings of both (info)."""
+    from models.tt_dit.utils import conv3d
+
+    parallel_config = VaeHWParallelConfig.from_axes(mesh_device, h_axis=1, w_axis=0)
+    ccl_manager = CCLManager(mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Linear)
+    make = lambda: MingVaeDecoderAdapter(  # noqa: E731
+        vae_dir=_weights() / "vae", parallel_config=parallel_config, ccl_manager=ccl_manager
+    )
+    new = make()
+    swept = {k: v for k, v in conv3d._SPLIT_BLOCKINGS.items() if k[:3] == ("bh", 8, 4)}
+    assert swept, "no ('bh', 8, 4) blockings registered"
+    monkeypatch.setattr(conv3d, "_SPLIT_BLOCKINGS", {k: v for k, v in conv3d._SPLIT_BLOCKINGS.items() if k not in swept})
+    old = make()
+
+    for n in (256, 128):
+        latents = torch.randn(1, 16, n, n, generator=torch.manual_seed(n))
+        outs, times = {}, {}
+        for name, vae in (("old", old), ("new", new)):
+            vae.decode(latents)
+            times[name], outs[name] = _sync_time(lambda vae=vae: vae.decode(latents), mesh_device)
+        same = torch.equal(outs["old"], outs["new"])
+        ndiff = int((outs["old"] != outs["new"]).sum())
+        logger.info(
+            f"RESULT|vae|blocking_exact_{8 * n}px|identical={same}|differing={ndiff}|"
+            f"decode_old_s={times['old']:.4f}|decode_new_s={times['new']:.4f}|{'PASS' if same else 'FAIL'}"
+        )
+        assert same, f"{8 * n}px: {ndiff} elements differ"
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [{**line_params_req_exact_devices}], indirect=True)
+def test_vae_breakdown(mesh_device: ttnn.MeshDevice) -> None:
+    """Warm time of each part of the 2048x2048 decode (synchronised, median of 3; info only), in the pipeline's
+    layout: `BREAKDOWN <part>: <ms>` lines. With MING_PROFILE=1 (under Tracy) also one signposted window of the
+    whole decode."""
+    from models.tt_dit.models.vae.vae import VaeConv2d
+
+    parallel_config = VaeHWParallelConfig.from_axes(mesh_device, h_axis=1, w_axis=0)
+    ccl_manager = CCLManager(mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Linear)
+    vae = MingVaeDecoderAdapter(vae_dir=_weights() / "vae", parallel_config=parallel_config, ccl_manager=ccl_manager)
+    dec = vae._decoder
+    latents = torch.randn(1, 16, 256, 256, generator=torch.manual_seed(0))
+    axes = vae.latents_mesh_axes
+    tt_latents = tensor.from_torch(latents.permute(0, 2, 3, 1), device=mesh_device, dtype=ttnn.float32, mesh_axes=axes)
+
+    def timed(name, fn, reps=3):
+        fn()
+        ts = []
+        for _ in range(reps):
+            dt, out = _sync_time(fn, mesh_device)
+            ts.append(dt)
+        ts.sort()
+        logger.info(f"BREAKDOWN {name}: {ts[len(ts) // 2] * 1000:.2f} ms")
+        return out
+
+    image = timed("whole decode_device (untraced)", lambda: vae.decode_device(tt_latents))
+    host = timed("download to_torch", lambda: tensor.to_torch(image))
+    out = timed("whole decode (upload, decode, download, reshape)", lambda: vae.decode(latents))
+    pil_ref = timed("host postprocess (to PIL)", lambda: MingVaeDecoderAdapter.postprocess(out))
+    pil_new = timed("decode_pil (upload, decode, download, table lookup, PIL)", lambda: vae.decode_pil(latents))
+    import numpy as np
+
+    ref_px, new_px = np.asarray(pil_ref[0]), np.asarray(pil_new[0])
+    logger.info(f"decode_pil vs decode+postprocess: {ref_px.shape} differing pixels {int((ref_px != new_px).sum())}")
+    assert ref_px.shape == new_px.shape and (ref_px == new_px).all()
+    del host
+
+    z = timed("unscale + post_quant_conv + conv_in", lambda: dec.conv_in.forward(dec.post_quant_conv.forward(
+        ttnn.typecast(ttnn.multiply(tt_latents, 1.0 / vae.scaling_factor), ttnn.bfloat16))))
+    z = timed("mid resnet0", lambda: dec.mid_block.resnets[0].forward(z))
+    z = timed("mid attention", lambda: dec.mid_block.attentions[0].forward(z))
+    z = timed("mid resnet1", lambda: dec.mid_block.resnets[1].forward(z))
+    for i, block in enumerate(dec.up_blocks):
+        for j, r in enumerate(block.resnets):
+            zin = z
+            z = timed(f"up{i} resnet{j} {list(zin.shape)}", lambda r=r, zin=zin: r.forward(zin))
+            if j == 0:
+                h1 = timed(f"up{i} resnet0 norm1+silu", lambda r=r, zin=zin: r.norm1.forward(zin))
+                conv: VaeConv2d = r.conv1
+                rm = timed(f"up{i} resnet0 conv1 to_layout RM", lambda h1=h1: ttnn.to_layout(h1, ttnn.ROW_MAJOR_LAYOUT))
+                timed(f"up{i} resnet0 conv1 (all: halo, conv3d, tilize)", lambda conv=conv, h1=h1: conv.forward(h1))
+                timed(f"up{i} resnet0 conv1 given RM input", lambda conv=conv, rm=rm: conv.forward(rm))
+        if block.upsampler is not None:
+            zin = z
+            z = timed(f"up{i} upsampler {list(zin.shape)}", lambda u=block.upsampler, zin=zin: u.forward(zin))
+            timed(f"up{i} upsample only", lambda zin=zin: tensor.upsample(zin, scale_factor=2))
+    zin = z
+    z = timed(f"norm_out+silu {list(zin.shape)}", lambda: dec.conv_norm_out.forward(zin))
+    z = timed("conv_out", lambda: dec.conv_out.forward(z))
+    z = timed("clamp", lambda: ttnn.clamp(z, min=-1.0, max=1.0))
+    z = timed("to_layout RM", lambda: ttnn.to_layout(z, ttnn.ROW_MAJOR_LAYOUT))
+    b, hh, ww, c = z.shape
+    z = ttnn.reshape(z, [b, hh, ww * c])
+    ctx = dec._ctx
+    z = timed("all_gather H", lambda: ctx.ccl_manager.all_gather(z, dim=1, mesh_axis=ctx.h_mesh_axis, use_hyperparams=True))
+    z = timed("all_gather W", lambda: ctx.ccl_manager.all_gather(z, dim=2, mesh_axis=ctx.w_mesh_axis, use_hyperparams=True))
+
+    if os.environ.get("MING_PROFILE", "0") == "1":
+        from tracy import signpost
+
+        ttnn.ReadDeviceProfiler(mesh_device)
+        signpost("vae_decode_start")
+        vae.decode_device(tt_latents)
+        ttnn.synchronize_device(mesh_device)
+        signpost("vae_decode_stop")
+        ttnn.ReadDeviceProfiler(mesh_device)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [{**line_params_req_exact_devices}], indirect=True)
 @pytest.mark.parametrize("case", ["randn"])
 @pytest.mark.parametrize("accurate", [False, True], ids=["default_cfg", "accurate_cfg"])
 def test_vae_block_errors(mesh_device: ttnn.MeshDevice, case: str, accurate: bool) -> None:

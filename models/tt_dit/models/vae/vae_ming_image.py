@@ -254,12 +254,49 @@ class MingVaeDecoderAdapter:
         r = self.spatial_compression_ratio
         return out.reshape(b, h * r, w * r, self.out_channels).permute(0, 3, 1, 2)
 
+    @torch.no_grad()
+    def decode_pil(self, latents: torch.Tensor, *, traced: bool = False) -> list:
+        """``postprocess(decode(latents))`` with the same pixels, faster: the bf16 download stays BHWC and each
+        value maps to its 8-bit pixel through a 65536-entry table built with ``postprocess``'s own arithmetic."""
+        b, _, h, w = latents.shape
+        tt_latents = tensor.from_torch(
+            latents.permute(0, 2, 3, 1).float(),
+            device=self._device,
+            layout=ttnn.TILE_LAYOUT,
+            dtype=ttnn.float32,
+            mesh_axes=self.latents_mesh_axes,
+        )
+        out = tensor.to_torch(self.decode_device(tt_latents, traced=traced))
+        assert out.dtype == torch.bfloat16, out.dtype
+        r = self.spatial_compression_ratio
+        bits = out.reshape(b, h * r, w * r, self.out_channels).view(torch.int16).numpy().view("uint16")
+        return self._to_pil(_bf16_pixel_table()[bits])
+
+    @staticmethod
+    def _to_pil(x) -> list:
+        from PIL import Image
+
+        return [Image.fromarray(i[..., 0], mode="L") if i.shape[-1] == 1 else Image.fromarray(i) for i in x]
+
     @staticmethod
     def postprocess(image: torch.Tensor) -> list:
         """[B, C, H, W] in [-1, 1] -> PIL images (RGBA for C == 4), as diffusers' ``VaeImageProcessor.postprocess``
         with output_type "pil"."""
-        from PIL import Image
-
         x = (image.float() / 2 + 0.5).clamp(0, 1).permute(0, 2, 3, 1).cpu().numpy()
         x = (x * 255).round().astype("uint8")
-        return [Image.fromarray(i[..., 0], mode="L") if i.shape[-1] == 1 else Image.fromarray(i) for i in x]
+        return MingVaeDecoderAdapter._to_pil(x)
+
+
+_PIXEL_TABLE = None
+
+
+def _bf16_pixel_table():
+    """uint8[65536]: the pixel ``postprocess`` makes from each bf16 bit pattern (same fp32 torch/numpy steps)."""
+    global _PIXEL_TABLE
+    if _PIXEL_TABLE is None:
+        import numpy as np
+
+        x = torch.from_numpy(np.arange(65536, dtype=np.uint16).view(np.int16)).view(torch.bfloat16).float()
+        x = (x / 2 + 0.5).clamp(0, 1).numpy()
+        _PIXEL_TABLE = (x * 255).round().astype("uint8")
+    return _PIXEL_TABLE

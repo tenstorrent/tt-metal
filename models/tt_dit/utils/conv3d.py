@@ -580,6 +580,17 @@ _SPLIT_BLOCKINGS = {
     ("bh", 4, 1, 32, 96, (1, 3, 3)): (32, 96, 1, 8, 16),  # encoder conv_in
     ("bh", 4, 1, 96, 192, (1, 3, 3)): (96, 96, 1, 8, 32),
     ("bh", 4, 1, 384, 16, (1, 3, 3)): (384, 32, 1, 4, 16),  # encoder conv_out
+    # Ming-Image VAE (Wan 2.1 2D decoder, RGBA out), BH Galaxy: H split 8 ways, W 4 ways, swept at 2048²
+    # (test_vae_conv_sweep.py). C_in_block is the one these convs used before (the whole C_in, or 192 from the
+    # fallback table), so outputs are bit-identical; only the output tiling changed. Timings per device.
+    ("bh", 8, 4, 32, 384, (1, 3, 3)): (32, 96, 1, 2, 32),  # decoder conv_in: 42us (was 420us)
+    ("bh", 8, 4, 384, 384, (1, 3, 3)): (384, 96, 1, 8, 4),  # 267us at 64x128 (was 8231), 111us at 32x64 (2371)
+    ("bh", 8, 4, 384, 192, (1, 3, 3)): (192, 96, 1, 16, 8),  # 521us at 128x256 (588), 179us at 64x128 (182)
+    ("bh", 8, 4, 192, 384, (1, 3, 3)): (192, 96, 1, 8, 4),  # 154us (was 4515us)
+    ("bh", 8, 4, 192, 192, (1, 3, 3)): (192, 96, 1, 16, 2),  # 256us (was 8994us)
+    ("bh", 8, 4, 192, 96, (1, 3, 3)): (192, 96, 1, 16, 4),  # 473us (was 699us)
+    ("bh", 8, 4, 96, 96, (1, 3, 3)): (96, 96, 1, 8, 16),  # 343us (was 10314us)
+    ("bh", 8, 4, 96, 4, (1, 3, 3)): (96, 32, 1, 16, 16),  # decoder conv_out: 272us (was 4420us)
     # BH Galaxy: H split 4 ways, W 4 ways. Swept on the BH Galaxy's 12x10 core grid.
     ("bh", 4, 4, 32, 384, (1, 3, 3)): (32, 128, 1, 1, 32),  # decoder conv_in
     ("bh", 4, 4, 384, 384, (1, 3, 3)): (384, 96, 1, 8, 4),
