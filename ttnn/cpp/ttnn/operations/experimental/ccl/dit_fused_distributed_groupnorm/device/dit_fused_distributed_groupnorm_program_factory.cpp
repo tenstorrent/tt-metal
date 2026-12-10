@@ -1080,8 +1080,8 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     for (size_t i = 0; i < core_coords.size(); ++i) {
         const CoreCoord core = core_coords[i];
         const CoreCoord virtual_core = virtual_core_coords[i];
-        constexpr uint32_t out_tile_start_id = 0;  // size-dependent:
-                                                   // write_size_runtime_args
+        // Size-dependent: write_size_runtime_args sets it.
+        constexpr uint32_t out_tile_start_id = 0;
 
         if (virtual_core.x > curr_virtual_core_x) {
             curr_virtual_core_x++;
