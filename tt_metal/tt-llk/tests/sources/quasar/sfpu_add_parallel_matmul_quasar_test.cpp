@@ -180,8 +180,9 @@ using namespace ckernel::sfpu;
 // the code under test: it issues the in0 unpack of slice g+2 first, and that SrcS write meets the bank slice g still
 // holds while the SFPU thread waits in the NOPs. A wrong result means the write did not hold. Layouts without a split
 // release (calculate()) run unchanged. With THREE_PAIRS the op runs the three-pair order whatever its own trait says.
+// The CRTP base is this exact specialization (THREE_PAIRS included), so run() reads the unpack_pair_ahead below.
 template <typename AddOp, bool THREE_PAIRS = false>
-struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp>, 2>
+struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp, THREE_PAIRS>, 2>
 {
     using Layout                           = typename AddOp::Layout;
     static constexpr bool hw_clears_valids = AddOp::hw_clears_valids;
