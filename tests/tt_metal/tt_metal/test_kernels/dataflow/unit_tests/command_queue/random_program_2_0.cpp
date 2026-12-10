@@ -32,6 +32,13 @@ constexpr uint32_t entry_size_step = get_arg(args::entry_size_step);
 #define RUN_CHECKS 0
 #endif
 
+[[noreturn]] static void hang_on_invalid_dispatch_data() {
+    while (true) {
+        // Preserve the intentional stall under C++ forward-progress rules.
+        asm volatile("" ::: "memory");
+    }
+}
+
 // DFB accessor names are compile-time tokens, so each index needs its own statement.
 #define VERIFY_DFB(idx)                                                                                       \
     {                                                                                                         \
@@ -39,7 +46,7 @@ constexpr uint32_t entry_size_step = get_arg(args::entry_size_step);
         const uint32_t expected = ((idx) + 1) * entry_size_step;                                              \
         if (dfb.get_entry_size() != expected) {                                                               \
             DPRINT("Problem with DFB idx: {} Expected: {} Got: {}\n", (idx), expected, dfb.get_entry_size()); \
-            while (true); /* Purposefully hang the kernel if DFBs did not arrive correctly */                 \
+            hang_on_invalid_dispatch_data();                                                                  \
         }                                                                                                     \
     }
 
@@ -48,7 +55,7 @@ constexpr uint32_t entry_size_step = get_arg(args::entry_size_step);
         Semaphore s(sem::sem_##idx);                                                                \
         if (s.value() != 0) {                                                                       \
             DPRINT("Problem with Sem idx: {} Expected: 0 Got: {}\n", (idx), s.value());             \
-            while (true); /* Purposefully hang the kernel if semaphores did not arrive correctly */ \
+            hang_on_invalid_dispatch_data();                                                         \
         }                                                                                           \
         s.up(1);                                                                                    \
     }
@@ -157,7 +164,7 @@ void kernel_main() {
         const uint32_t rt_arg = get_vararg(i);
         if (rt_arg != i) {
             DPRINT("Problem with unique RT Arg idx: {} Expected: {} Got: {}\n", i, i, rt_arg);
-            while (true);  // Purposefully hang the kernel if Unique RT Args did not arrive correctly.
+            hang_on_invalid_dispatch_data();
         }
     }
 
@@ -166,14 +173,14 @@ void kernel_main() {
         const uint32_t expected = i + 100;
         if (rt_arg != expected) {
             DPRINT("Problem with common RT Arg idx: {} Expected: {} Got: {}\n", i, expected, rt_arg);
-            while (true);  // Purposefully hang the kernel if Common RT Args did not arrive correctly.
+            hang_on_invalid_dispatch_data();
         }
     }
 #endif
 
-    for (volatile uint32_t i = 0; i < outer_loop; i++) {
-        for (volatile uint32_t j = 0; j < middle_loop; j++) {
-            for (volatile uint32_t k = 0; k < inner_loop; k++) {
+    for (volatile uint32_t i = 0; i < outer_loop; i = i + 1) {
+        for (volatile uint32_t j = 0; j < middle_loop; j = j + 1) {
+            for (volatile uint32_t k = 0; k < inner_loop; k = k + 1) {
                 // Do nothing
             }
         }
