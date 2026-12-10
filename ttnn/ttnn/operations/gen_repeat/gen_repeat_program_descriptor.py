@@ -64,12 +64,6 @@ GATHER_BALANCE = 4
 GATHER_MIN_BYTES = 256 * 1024
 # Data-movement RISCs the sharded-out gather spreads every shard's pages over (1: NCRISC; 2: NCRISC + BRISC).
 GATHER_RISCS = 2
-# page_replicate: a height-sharded L1 x is worked on by its own shard cores (local reads, no read hotspot).
-SHARD_STATIONARY = True
-# ... when x sits on at most this many shards (more shards are no read hotspot; the whole grid is faster) and, for a
-# ROW_MAJOR x, is at least STATIONARY_MIN_RM_BYTES (small sticks: per-stick costs favour more cores).
-STATIONARY_MAX_SHARDS = 8
-STATIONARY_MIN_RM_BYTES = 64 * 1024
 # tile_gather: upper bound on the row bands an out tile is split into (1, 2 or 4) to spread a
 # few out tiles over more cores; the plan uses the largest that keeps units <= cores.
 MAX_GATHER_ROW_PARTS = 4
@@ -242,14 +236,11 @@ def _cache_key(input_tensor, output_tensor, in_shape, reps):
         MAX_PAGE_BLOCK,
         MAX_GATHER_ROW_PARTS,
         TILE_GATHER_RISCS,
-        SHARD_STATIONARY,
         WIDEN_ON_WRITE,
         SHARD_GATHER,
         GATHER_BALANCE,
         GATHER_MIN_BYTES,
         GATHER_RISCS,
-        STATIONARY_MAX_SHARDS,
-        STATIONARY_MIN_RM_BYTES,
     )
 
 
@@ -457,41 +448,6 @@ def _row_segments(tensor, row_bytes):
     return _div_up(row_bytes, page_bytes), page_bytes, _round_up(page_bytes, _noc_alignment(tensor))
 
 
-def _shard_stationary_split(input_tensor, num_x_pages, rep_total):
-    """page_replicate split of a height-sharded L1 x: every shard's core takes the units of its own pages, so the
-    reads are local and the shard cores are not a read hotspot for the whole grid. None when x is not cut that way
-    (its shards are not contiguous runs of x pages)."""
-    mc = input_tensor.memory_config()
-    spec = mc.shard_spec
-    if mc.memory_layout != ttnn.TensorMemoryLayout.HEIGHT_SHARDED or mc.buffer_type != ttnn.BufferType.L1:
-        return None
-    if spec is None or int(spec.shape[1]) != int(input_tensor.padded_shape[-1]):
-        return None
-    if input_tensor.layout == ttnn.TILE_LAYOUT:
-        tile_h, tile_w = (int(v) for v in input_tensor.tile.tile_shape)
-        pages_per_shard = (int(spec.shape[0]) // tile_h) * _div_up(int(spec.shape[1]), tile_w)
-    else:
-        pages_per_shard = int(spec.shape[0])
-    if pages_per_shard < 1:
-        return None
-    num_shards = _div_up(num_x_pages, pages_per_shard)
-    if num_shards > STATIONARY_MAX_SHARDS:
-        return None
-    if input_tensor.layout == ttnn.ROW_MAJOR_LAYOUT:
-        if num_x_pages * int(input_tensor.buffer_aligned_page_size()) < STATIONARY_MIN_RM_BYTES:
-            return None
-    cores = ttnn.corerange_to_cores(spec.grid, row_wise=spec.orientation == ttnn.ShardOrientation.ROW_MAJOR)
-    ranges = []
-    for k, core in enumerate(cores):
-        page_first = k * pages_per_shard
-        if page_first >= num_x_pages:
-            break
-        pages = min(pages_per_shard, num_x_pages - page_first)
-        ranges.append((core, page_first * rep_total, pages * rep_total))
-    used = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core, _, _ in ranges])
-    return len(ranges), used, ranges
-
-
 def _column_major(device, unit_ranges):
     """The same unit ranges in the same order, laid on the grid column-major (y inner). A sharded x sits on a few
     cores of one grid row: a run of consecutive x pages (one shard) then lands in one grid column, so the NoC0 read
@@ -533,13 +489,12 @@ def _make_page_plan(input_tensor, output_tensor, in_shape, reps) -> PagePlan:
     num_x_pages = _prod(d for d, _ in dims)
     rep_total = _prod(r for _, r in dims)
     units = num_x_pages * rep_total
-    stationary = _shard_stationary_split(input_tensor, num_x_pages, rep_total) if SHARD_STATIONARY else None
-    if stationary:
-        num_cores, all_cores, unit_ranges = stationary
-    else:
-        num_cores, all_cores, unit_ranges = _grid_split(device, units)
-        if input_tensor.is_sharded():
-            num_cores, all_cores, unit_ranges = _column_major(device, unit_ranges)
+    # One split for every placement (Perf 1 deleted the shard-stationary split of a height-sharded x: with the
+    # coalesced reads, the column-major order and the cheaper writer it lost on every measured case, e.g. r2
+    # 6.6 vs 2.0 us, r16 12.1 vs 4.5 us).
+    num_cores, all_cores, unit_ranges = _grid_split(device, units)
+    if input_tensor.is_sharded():
+        num_cores, all_cores, unit_ranges = _column_major(device, unit_ranges)
 
     core_ranges = []
     max_pages = 0
