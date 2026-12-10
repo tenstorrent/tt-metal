@@ -58,6 +58,7 @@ bool unary_op_supports_integer_dtype(UnaryOpType op_type, DataType dtype) {
         case UnaryOpType::LTZ:
         case UnaryOpType::MAXIMUM:
         case UnaryOpType::MINIMUM:
+        case UnaryOpType::MUL_UNARY_SFPU:
         case UnaryOpType::RSUB:
         case UnaryOpType::SUB_UNARY_SFPU:
         case UnaryOpType::UNARY_EQ:
