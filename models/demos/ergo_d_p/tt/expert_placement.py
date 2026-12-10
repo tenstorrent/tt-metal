@@ -4,12 +4,14 @@
 """Online expert re-placement between Ergo prefill chunks: plan expert swaps from routed counts, apply them.
 
 Per MoE layer the chip with the most routed rows sets the time: its column's dispatch and combine wait for it, its
-experts and their norm run longest, and every other chip waits in the reduce-scatter. ``layer_us`` models that
-(PF-LAYERPROBE-C fit: fixed us plus us per row of the column's busiest chip for dispatch and combine, of the chip
-itself for experts and norm). ``plan_swaps`` lowers it greedily: each layer swaps an expert of its busiest chip with
-an expert of a partner chip, up to ``STEPS_PER_LAYER`` steps that each gain more than ``MIN_GAIN_US``; steps of all
-layers are admitted by descending gain while both chips have joined fewer than ``SWAPS_PER_CHIP`` swaps at this
-boundary, which bounds the boundary's move time on every chip.
+experts and their norm run longest, and every other chip waits in the reduce-scatter. ``layer_us`` models that with
+the PF-LAYERPROBE-C fit (fixed us plus us per row for each phase; dispatch and combine follow the column's busiest
+chip, experts and norm the chip itself). Every term grows with rows, so the layer time is the fixed part plus
+``US_PER_ROW`` times the busiest chip's rows, and a trial swap needs only its new busiest chip: the larger of its two
+chips' new rows and the most rows on any other chip. ``plan_swaps`` lowers it greedily: each layer swaps an expert
+of its busiest chip with an expert of a partner chip, up to ``STEPS_PER_LAYER`` steps that each gain more than
+``MIN_GAIN_US``; steps of all layers are admitted by descending gain while both chips have joined fewer than
+``SWAPS_PER_CHIP`` swaps at this boundary, which bounds the boundary's move time on every chip.
 
 Partners share a mesh column (``PARTNER_AXES``), so an expert's rows still go back to its tokens' chips in that
 column, which sum the token's local experts in top-k order before the reduce-scatter across columns: a token's MoE
@@ -44,22 +46,13 @@ DISPATCH_US = (401.2, 0.1852)
 EXPERTS_US = (1014.4, 0.3071)
 EXPERT_NORM_US = (79.2, 0.0692)
 COMBINE_US = (-144.4, 0.5962)
+FIXED_US = DISPATCH_US[0] + COMBINE_US[0] + EXPERTS_US[0] + EXPERT_NORM_US[0]
+US_PER_ROW = DISPATCH_US[1] + COMBINE_US[1] + EXPERTS_US[1] + EXPERT_NORM_US[1]
 
 
-def layer_us(rows: torch.Tensor, mesh_shape: tuple[int, int]) -> torch.Tensor:
-    """Modeled MoE time of the busiest chip for routed rows per chip [..., chips], chip = column * mesh rows + row."""
-    mesh_rows, mesh_cols = mesh_shape
-    col = rows.reshape(*rows.shape[:-1], mesh_cols, mesh_rows)
-    col_max = col.amax(-1, keepdim=True)
-    per_chip = (
-        DISPATCH_US[0]
-        + COMBINE_US[0]
-        + (DISPATCH_US[1] + COMBINE_US[1]) * col_max
-        + EXPERTS_US[0]
-        + EXPERT_NORM_US[0]
-        + (EXPERTS_US[1] + EXPERT_NORM_US[1]) * col
-    )
-    return per_chip.flatten(-2).amax(-1)
+def layer_us(rows: torch.Tensor) -> torch.Tensor:
+    """Modeled MoE time of a layer from routed rows per chip [..., chips]: set by the busiest chip."""
+    return FIXED_US + US_PER_ROW * rows.amax(-1)
 
 
 def expert_counts(column_counts: list[torch.Tensor], labels: torch.Tensor) -> torch.Tensor:
@@ -84,16 +77,17 @@ def _layer_steps(chip_of: torch.Tensor, counts: torch.Tensor, mesh_shape: tuple[
     steps = [[] for _ in range(layers)]
     for _ in range(STEPS_PER_LAYER):
         load = torch.zeros(layers, len(chip), dtype=counts.dtype).scatter_add_(1, chip_of, counts)
-        busiest = load.argmax(1)
-        mine = torch.nonzero(chip_of == busiest[:, None])[:, 1].reshape(layers, -1)
-        theirs = torch.nonzero(partners[busiest[:, None], chip_of])[:, 1].reshape(layers, -1)
+        busiest = load.argmax(1, keepdim=True)
+        mine = torch.nonzero(chip_of == busiest)[:, 1].reshape(layers, -1)
+        theirs = torch.nonzero(partners[busiest, chip_of])[:, 1].reshape(layers, -1)
+        their_chip = chip_of.gather(1, theirs)
         delta = counts.gather(1, theirs)[:, None, :] - counts.gather(1, mine)[:, :, None]
-        trial = load[:, None, None, :].repeat(1, mine.shape[1], theirs.shape[1], 1)
-        trial.scatter_add_(3, busiest[:, None, None, None].expand(*delta.shape, 1), delta[..., None])
-        trial.scatter_add_(3, chip_of.gather(1, theirs)[:, None, :, None].expand(*delta.shape, 1), -delta[..., None])
-        trial_us = layer_us(trial, mesh_shape).flatten(1)
-        best = trial_us.argmin(1)
-        gain = layer_us(load, mesh_shape) - trial_us[rows, best]
+        others = load.scatter(1, busiest, -torch.inf).topk(2, dim=1)
+        rest = torch.where(their_chip == others.indices[:, :1], others.values[:, 1:], others.values[:, :1])
+        peak = torch.maximum(load.gather(1, busiest)[..., None] + delta, load.gather(1, their_chip)[:, None, :] - delta)
+        peak = torch.maximum(peak, rest[:, None, :]).flatten(1)
+        best = peak.argmin(1)
+        gain = layer_us(load) - layer_us(peak[rows, best][:, None])
         active &= gain > MIN_GAIN_US
         if not active.any():
             break

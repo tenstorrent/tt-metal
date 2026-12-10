@@ -44,7 +44,7 @@ def modeled_us(labels: torch.Tensor, counts: torch.Tensor) -> float:
     """Sum over layers of the busiest chip's modeled time under ``labels``."""
     rows = torch.zeros(LAYERS, MESH_SHAPE[0] * MESH_SHAPE[1], dtype=torch.float64)
     rows.scatter_add_(1, labels // EXPERTS_PER_CHIP, counts.double())
-    return float(layer_us(rows, MESH_SHAPE).sum())
+    return float(layer_us(rows).sum())
 
 
 @pytest.mark.parametrize("start", ["identity", "shuffled"])
