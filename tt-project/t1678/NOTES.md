@@ -220,3 +220,14 @@ is gone: `bash tt-project/t1678/probe-ref1678.sh`).
   `blk/jobtf.log`), judge errs-or-grows, write the final result.json (message for the chat, cells arm-served,
   arm-alloff, cause; no_push), `ttp obligation receipt o569`. New files on yyz2-c31u02 (devF/, tf36/, tf24/, tf1678.*,
   jobtf.log, state-tf, tf.rc, look1678.sh, about 12 GB) lie under the folder of ledger entry 8809 (expires 3 d).
+
+### 00:27 EST 12-10: the chain started again (run 6502)
+- The first launch (chaintf1678, pid 4074232) waited for an exclusive hold of yyz2-d30u08, which a post-landing batch of
+  ttproject held shared since 00:07 EST. Stopped by its pids; the pull is a read of two files and now asks for a shared hold
+  (commit 0081dc1e91a1). Started again as `chaintf1678b` (pid 724211):
+  log `tt-project/state/runs/6502/chaintf1678b.log`, rc `tt-project/state/runs/6502/chaintf1678b.rc`.
+- A dry run of cmptf1678.py on yyz2-c31u02 with the reference itself as the same-input folder gave forced = free and
+  carry = 1.0000 on every row, as it must.
+- Next step at the wake: read `/home/smarton/fasth3/data/t1678/blk/tf1678.txt`, `blk/tf36-meta.json` (VCHECK of the velocity from
+  the device's F36), `blk/jobtf.log` and the chain's rc (0 done, 75 the turn given up to task 1495's render, else failed);
+  judge "errs itself" against "grows an earlier difference" for blocks 37-49 and 25-36; then the final hand-off.
