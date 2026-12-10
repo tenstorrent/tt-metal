@@ -8,7 +8,7 @@ There are four main configuration types:
 - **Training Config**: Training hyperparameters and optimization settings
 - **Device Config**: Device mesh and distributed training setup; *this is expected to be in the same file as the training config*
 - **Model Config**: Model type and architecture configuration
-- **MultiHost Config**: Multi-process execution and pipeline parallelism settings
+- **MultiHost Config**: Multi-process execution settings
 
 ## Training Configuration (`training_config`)
 
@@ -101,13 +101,16 @@ Device mesh and distributed training configuration.
 | `enable_ddp` | bool | false | Enable Distributed Data Parallelism |
 | `enable_tp` | bool | false | Enable Tensor Parallelism |
 | `enable_sp` | bool | false | Megatron sequence parallelism on top of TP: the residual stream is sharded along the sequence across the TP axis. Requires `enable_tp`; Llama only; read by `train.py` only |
+| `enable_cp` | bool | false | Enable Context Parallelism (`examples/train/train.py`, llama only) |
+| `cp_sharding` | string | contiguous | CP sequence split: `contiguous` or `zigzag` (balances causal ring attention; needs `enable_cp`) |
+| `cp_reuse_forward_kv` | bool | false | Ring attention backward reuses the forward's K/V (costs 2 * (cp - 2) K-sized tensors per device; needs `enable_cp`) |
 
 ### Constraints
 - DDP and TP can be combined on a 2D mesh (e.g. `mesh_shape: [4, 8]` with `enable_ddp: true` and `enable_tp: true`).
-  The C++ GPT-2 is the exception: its TP layers span the whole mesh, so at most one mesh axis can be larger than 1
 - For DDP: batch_size must be divisible by number of DDP devices
 - For TP: vocab_size is automatically rounded up to be divisible by (num_devices * 32)
 - For SP: the sequence length must be divisible by (TP devices * 32)
+- For CP: runs alone or with TP (not DDP, FSDP or SP) on an even CP axis of at least 2 devices; training runs at `max_sequence_length`, which must be divisible by cp (`contiguous`) or by 64 * cp (`zigzag`)
 
 ### Device Mesh Shapes
 - Single-device (N150, P150): [1, 1]
@@ -180,7 +183,7 @@ transformer_config:
 
 ## MultiHost Configuration (`multihost_config`)
 
-Multi-process execution and pipeline parallelism settings.
+Multi-process execution settings.
 
 ### Core MultiHost Parameters
 | Parameter | Type | Default | Description |
@@ -188,18 +191,6 @@ Multi-process execution and pipeline parallelism settings.
 | `enabled` | bool | false | Enable multihost execution |
 | `num_workers` | int | 0 | Number of worker processes |
 | `socket_type` | str | "mpi" | Communication backend ("mpi" or "fabric") |
-
-### Pipeline Parallel Configuration (`pipeline_parallel_config`)
-Optional configuration for pipeline parallelism:
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `num_blocks` | int | Total number of pipeline blocks |
-| `blocks_per_rank` | dict | Mapping of rank ID to number of blocks |
-
-### Training Mode Effects
-- **Pipeline parallel**: When `enabled=true` and pipeline_parallel_config is provided
-- **Standard training**: When `enabled=false`
 
 ### Constraints
 - Gradient clipping is not supported with multihost training
@@ -212,13 +203,6 @@ multihost_config:
   enabled: true
   num_workers: 4
   socket_type: "fabric"
-  pipeline_parallel_config:
-    num_blocks: 24
-    blocks_per_rank:
-      0: 6
-      1: 6
-      2: 6
-      3: 6
 ```
 
 ## Command Line Options
@@ -232,7 +216,6 @@ multihost_config:
 tt-train/configs/
 ├── training_configs/          # Training configuration files
 ├── model_configs/            # Model architecture configurations
-├── multihost_configs/        # MultiHost execution configurations (if separated)
 └── README.md                 # This file
 ```
 
@@ -313,9 +296,8 @@ every weight matrix also uses, so select their norms by module name instead (`in
 `post_attention_layernorm`, `q_norm`, `k_norm`, ...). DeepSeek's `sparse_ep` MoE stores its routed experts as leaf
 tensors of the `ffn` module (`w_gate_0`, `w_up_0`, `w_down_0`, ... one per expert) rather than under an `experts`
 module, so list those leaf names to group them. A YAML group whose `modules` match no parameter is an error,
-unless the optimizer config sets `allow_empty_param_groups: true` — which
-`ttml.common.utils.create_optimizer` does automatically under pipeline parallelism, where each stage only holds its own
-params (e.g. `tok_emb` only on the first stage).
+unless the optimizer config sets `allow_empty_param_groups: true`, for a model whose ranks each hold only part of its
+params.
 
 Example configs in `training_configs/`:
 

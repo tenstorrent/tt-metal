@@ -11,47 +11,49 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
+#include "ckernel.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    constexpr std::uint32_t reduce_receiver_semaphore_id = get_compile_time_arg_val(0);
-    constexpr std::uint32_t reduce_sender_semaphore_id = get_compile_time_arg_val(1);
+    constexpr std::uint32_t num_batches = get_arg(args::num_batches);
 
-    constexpr std::uint32_t num_batches = get_compile_time_arg_val(2);
-
-    constexpr std::uint32_t per_core_N = get_compile_time_arg_val(3);
-    const std::uint32_t per_core_N_bytes = get_compile_time_arg_val(4);
-    const std::uint32_t per_core_N_bytes_with_stride = get_compile_time_arg_val(5);
-    constexpr std::uint32_t per_core_M = get_compile_time_arg_val(6);
-    constexpr std::uint32_t tile_height = get_compile_time_arg_val(7);
+    constexpr std::uint32_t per_core_N = get_arg(args::per_core_N);
+    const std::uint32_t per_core_N_bytes = get_arg(args::per_core_N_bytes);
+    const std::uint32_t per_core_N_bytes_with_stride = get_arg(args::per_core_N_bytes_with_stride);
+    constexpr std::uint32_t per_core_M = get_arg(args::per_core_M);
+    constexpr std::uint32_t tile_height = get_arg(args::tile_height);
 
     // These are numbers in absolute terms, on a per group, per batch without tiling
-    constexpr uint32_t block_hw = get_compile_time_arg_val(8);
-    constexpr uint32_t num_groups = get_compile_time_arg_val(9);
-    constexpr uint32_t tile_width = get_compile_time_arg_val(10);
-    // When set, stats CBs hold fp32; the Welford combine reads/writes them as float not bf16.
-    constexpr bool stats_is_fp32 = get_compile_time_arg_val(11) != 0;
+    constexpr uint32_t block_hw = get_arg(args::block_hw);
+    constexpr uint32_t num_groups = get_arg(args::num_groups);
+    constexpr uint32_t tile_width = get_arg(args::tile_width);
+    // When set, stats DFBs hold fp32; the Welford combine reads/writes them as float not bf16.
+    constexpr bool stats_is_fp32 = get_arg(args::stats_is_fp32) != 0;
 
-    const auto mcast_sender_noc_x = get_arg_val<std::uint32_t>(0);
-    const auto mcast_sender_noc_y = get_arg_val<std::uint32_t>(1);
-
-    constexpr std::uint32_t dfb_ex_partial_id = tt::CBIndex::c_8;
-    constexpr std::uint32_t dfb_ex_global_id = tt::CBIndex::c_15;
-    constexpr std::uint32_t dfb_in0_id = tt::CBIndex::c_0;
-    constexpr std::uint32_t dfb_repack_id = tt::CBIndex::c_11;
-    constexpr std::uint32_t dfb_repack_out_id = tt::CBIndex::c_12;
-    constexpr std::uint32_t dfb_out0_id = tt::CBIndex::c_16;
+    const auto mcast_sender_noc_x = get_arg(args::mcast_sender_noc_x);
+    const auto mcast_sender_noc_y = get_arg(args::mcast_sender_noc_y);
 
     const Noc noc;
-    Semaphore<> reduce_receiver_sem(reduce_receiver_semaphore_id);
-    Semaphore<> reduce_sender_sem(reduce_sender_semaphore_id);
-    DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
-    DataflowBuffer dfb_ex_global(dfb_ex_global_id);
-    const DataflowBuffer dfb_in0(dfb_in0_id);
-    DataflowBuffer dfb_repack(dfb_repack_id);
-    DataflowBuffer dfb_repack_out(dfb_repack_out_id);
-    const DataflowBuffer dfb_out0(dfb_out0_id);
+    Semaphore<> reduce_receiver_sem(sem::reduce_receiver);
+    Semaphore<> reduce_sender_sem(sem::reduce_sender);
+    DataflowBuffer dfb_ex_partial(dfb::ex_partial);
+    DataflowBuffer dfb_ex_global(dfb::ex_global);
+    DataflowBuffer dfb_in0(dfb::in0);
+#ifdef READER_REPACK
+    DataflowBuffer dfb_repack(dfb::repack);
+    DataflowBuffer dfb_repack_out(dfb::repack_out);
+#endif
+    DataflowBuffer dfb_out0(dfb::out0);
 
-    constexpr std::uint32_t single_tile_size_bytes = get_tile_size(dfb_ex_partial_id);
+#if defined(TILIZE_IN) and not defined(READER_REPACK)
+    // The input shard is already in L1. Compute tilizes it without waiting but pops every page, so mark the
+    // whole shard present here to keep in0's counts balanced.
+    constexpr uint16_t in0_pages = per_core_M * per_core_N;
+    dfb_in0.reserve_back(in0_pages);
+    dfb_in0.push_back(in0_pages);
+#endif
+
+    constexpr std::uint32_t single_tile_size_bytes = get_tile_size(dfb::ex_partial);
 
     // This is the stride between two consecutive local means/variances in the dfb_ex_partial
     constexpr uint32_t local_stride = 2;
@@ -112,6 +114,11 @@ void kernel_main() {
             p_global_means[0] = local_result.mean;
             p_global_vars[0] = local_result.variance;
 
+            // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
+            // back, which makes those stores land before the sender NoC-reads these addresses.
+            (void)ckernel::load_blocking(p_global_means);
+            (void)ckernel::load_blocking(p_global_vars);
+
             // Signal to sender that our partial data is ready
             reduce_receiver_sem.up(noc, mcast_sender_noc_x, mcast_sender_noc_y, 1);
 
@@ -149,5 +156,14 @@ void kernel_main() {
         noc.async_read_barrier();
         dfb_repack_out.pop_front(per_core_N);
     }
+#endif
+
+#if not(defined(READER_REPACK) and defined(UNTILIZE_OUT))
+    // out0 is the output shard. Compute pushes the whole block into it and nothing reads it as a stream, so
+    // drain it here once compute is done. Skipped where compute pushes nothing into out0 (repack writes it
+    // directly).
+    constexpr uint16_t out0_pages = per_core_M * per_core_N;
+    dfb_out0.wait_front(out0_pages);
+    dfb_out0.pop_front(out0_pages);
 #endif
 }
