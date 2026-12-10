@@ -27,9 +27,22 @@ std::map<FabricNodeId, PerDirectionCapabilities> chip_capabilities(const Logical
     return chips;
 }
 
-std::array<uint32_t, builder_config::MAX_NUM_VCS> counts_of(const ChannelGraph& cg, RouterIndex r) {
+std::optional<ChannelIndex> host_rdma_channel_of(const LogicalGraph& g, RouterIndex r) {
+    for (ChannelIndex c : g.channels_of(r, ChannelKind::Sender)) {
+        if (g.channels[c].host_rdma) {
+            return c;
+        }
+    }
+    return std::nullopt;
+}
+
+// the senders a producer direction can name: not the host_rdma channel (RouterVcShape::producer_sender_counts)
+std::array<uint32_t, builder_config::MAX_NUM_VCS> producer_counts_of(const ChannelGraph& cg, RouterIndex r) {
     std::array<uint32_t, builder_config::MAX_NUM_VCS> counts{};
     std::copy(cg.sender_counts[r].begin(), cg.sender_counts[r].end(), counts.begin());
+    if (host_rdma_channel_of(cg.logical, r)) {
+        counts[0] -= 1;
+    }
     return counts;
 }
 
@@ -40,6 +53,7 @@ uint32_t stock_channel_index(const LogicalGraph& g, ChannelIndex c, Topology top
     if (ch.kind == ChannelKind::Receiver) {
         return 0;
     }
+    TT_FATAL(!ch.host_rdma, "fabric graph: a host_rdma channel's index comes from its router's stock layout");
     if (ch.injection) {
         return get_worker_connected_sender_channel();
     }
@@ -68,6 +82,9 @@ ChannelGraph lower_to_channels(LogicalGraph logical, Topology topology) {
     for (ChannelIndex c = 0; c < logical.channels.size(); ++c) {
         const auto& ch = logical.channels[c];
         TT_FATAL(ch.vc < num_vcs, "fabric graph: channel on vc{} but only {} VCs", ch.vc, num_vcs);
+        if (ch.host_rdma) {
+            continue;  // placed after every other sender of its VC, below
+        }
         const uint32_t idx = stock_channel_index(logical, c, topology);
         TT_FATAL(
             taken.emplace(ch.router, ch.vc, ch.kind, idx).second,
@@ -80,6 +97,14 @@ ChannelGraph lower_to_channels(LogicalGraph logical, Topology topology) {
         if (ch.kind == ChannelKind::Sender) {
             auto& n = cg.sender_counts[ch.router][ch.vc];
             n = std::max(n, idx + 1);
+        }
+    }
+    // the host_rdma channel follows its VC's other senders; legacy_stock_sender_counts moves it to its stock position
+    for (ChannelIndex c = 0; c < logical.channels.size(); ++c) {
+        const auto& ch = logical.channels[c];
+        if (ch.host_rdma) {
+            TT_FATAL(ch.vc == 0 && ch.kind == ChannelKind::Sender, "fabric graph: a host_rdma channel is a VC0 sender");
+            cg.index_in_vc[c] = cg.sender_counts[ch.router][ch.vc]++;
         }
     }
     for (auto& counts : cg.sender_counts) {
@@ -104,6 +129,30 @@ void legacy_stock_sender_counts(ChannelGraph& cg, const WiringOptions& options) 
             axis == options.express_axis.end() ? ExpressAxis::NONE : axis->second,
             &options.vc_config);
         auto& counts = cg.sender_counts[r];
+        // the host_rdma channel takes the stock layout's place for it: VC0's last sender, after the padding
+        if (const auto host_rdma = host_rdma_channel_of(g, r)) {
+            TT_FATAL(
+                shape.host_rdma_channel.has_value(),
+                "fabric graph: router {} has a host_rdma channel but its stock shape has none",
+                g.routers[r].id);
+            // The router kernel takes VC0's last sender for the host_rdma channel, and a relay sender sits at its own
+            // fixed index past the stock VC0 (inter_domain_relay_sender_channel), so one router cannot have both.
+            for (ChannelIndex c : g.channels_of(r, ChannelKind::Sender)) {
+                TT_FATAL(
+                    !is_relay_sender(g, g.channels[c]),
+                    "fabric graph: router {} has both a host_rdma channel and an inter-domain relay sender (a down "
+                    "or an unrouted link on its side); host RDMA is not supported there",
+                    g.routers[r].id);
+            }
+            const uint32_t idx = *shape.host_rdma_channel;
+            TT_FATAL(
+                idx >= cg.index_in_vc[*host_rdma] && idx + 1 == shape.sender_counts[0],
+                "fabric graph: router {}: the host_rdma channel at VC0 index {} must follow its other senders ({})",
+                g.routers[r].id,
+                idx,
+                cg.index_in_vc[*host_rdma]);
+            cg.index_in_vc[*host_rdma] = idx;
+        }
         std::set<std::pair<uint32_t, uint32_t>> used;  // (vc, index)
         for (ChannelIndex c : g.channels_of(r, ChannelKind::Sender)) {
             used.emplace(g.channels[c].vc, cg.index_in_vc[c]);
@@ -158,7 +207,7 @@ void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const Rin
                                  : std::optional{builder::routing_direction_to_eth_direction(**ch.from)});
         }
         // a legacy slot takes the producer stock names for it
-        const builder::RouterProducerSlots stock_slots(facing, counts_of(cg, r));
+        const builder::RouterProducerSlots stock_slots(facing, producer_counts_of(cg, r));
         for (LegacySlot* slot : legacy[r]) {
             const auto producer = stock_slots.producer_at(slot->vc, slot->index);
             slot->enters_ring = (producer || stock_slots.worker_channel(slot->vc) == slot->index) &&

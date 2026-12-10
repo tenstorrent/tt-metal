@@ -44,6 +44,7 @@ public:
         add_relays();
         add_scatters();
         add_splits();
+        add_host_rdma_channels();
         for (const auto& vc : g_.vcs) {
             add_eth_edges(vc.id);
         }
@@ -108,6 +109,22 @@ private:
             }
             if (rules_.has_worker(port, vc)) {
                 add_channel(LogicalChannel{.router = r, .vc = vc, .kind = ChannelKind::Sender, .injection = true});
+            }
+        }
+    }
+
+    // after the turns, relays, scatters and splits, so it follows every other VC0 sender; it is never relayed or split
+    void add_host_rdma_channels() {
+        for (RouterIndex r = 0; r < g_.routers.size(); ++r) {
+            if (rules_.has_host_rdma(g_.routers[r].port)) {
+                // a router whose link is down relays every sender into a live router; the host_rdma channel would need
+                // that too, and the live router has no place for it (channel_graph_lowering.cpp)
+                TT_FATAL(
+                    !g_.routers[r].port.relay_plane,
+                    "fabric graph: {} relays a down inter-domain link; host RDMA is not supported with a down link",
+                    g_.routers[r].id);
+                add_channel(LogicalChannel{
+                    .router = r, .vc = 0, .kind = ChannelKind::Sender, .injection = true, .host_rdma = true});
             }
         }
     }

@@ -691,6 +691,32 @@ TEST(FabricGraphChannels, LegacyStockSenderCounts) {
     EXPECT_EQ(counts("m0.c1.E.p0"), (std::vector<uint32_t>{4, 3}));  // no Z port
 }
 
+TEST(FabricGraphChannels, HostRdmaFollowsTheStockSenders) {
+    auto vc_config = IntermeshVCConfig::disabled();
+    vc_config.requires_host_rdma = true;
+    const WiringOptions options{.topology = Topology::Mesh, .vc_config = vc_config};
+    const auto mgd = metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto");
+    auto cg = lower_to_channels(lower(mgd, options).graph, Topology::Mesh);
+    // before stock sizing it follows the router's own senders: a corner has worker + E
+    EXPECT_EQ(index_of(cg, "m0.c0.S.p0", 0, "host_rdma"), 2u);
+    legacy_stock_sender_counts(cg, options);
+    const auto& g = cg.logical;
+    for (RouterIndex r = 0; r < g.routers.size(); ++r) {
+        // stock: 4 VC0 senders on every 2D router, then the host_rdma channel
+        EXPECT_EQ(cg.sender_counts[r], (std::vector<uint32_t>{5})) << g.routers[r].id;
+        EXPECT_EQ(index_of(cg, g.routers[r].id, 0, "host_rdma"), 4u) << g.routers[r].id;
+        EXPECT_EQ(index_of(cg, g.routers[r].id, 0, "worker"), 0u) << g.routers[r].id;
+    }
+    for (const auto& slot : cg.legacy_slots) {
+        EXPECT_NE(slot.index, 4u) << g.routers[slot.router].id;  // a channel of its own, not padding
+    }
+
+    // without the option, no router has one
+    for (const auto& ch : lower(mgd, k2D).graph.channels) {
+        EXPECT_FALSE(ch.host_rdma);
+    }
+}
+
 // ---------------------------------------------------------------- physical
 
 constexpr uint32_t kRegionStart = 0x20000;
@@ -1043,14 +1069,21 @@ TEST(FabricGraphPerimeter, NoLinksNoPorts) {
 
 const auto kP300 = tt::tt_metal::ClusterType::P300;
 
+struct PerimeterSetup {
+    std::vector<Port> ports;
+    WiringOptions options;
+};
+
 // with_vc1: the fabric also carries VC1 (a domain of several meshes). domain_planes: the domain routes on its first
 // planes only (fewer routing planes than its chips have links). down_past_chip_planes: keep down links on planes the
-// chip doesn't route on, as on a chip routing more planes than this model's two (relay chains need one)
-Lowered lower_with_perimeter(
+// chip doesn't route on, as on a chip routing more planes than this model's two (relay chains need one). host_rdma:
+// the routers get the host_rdma channel.
+PerimeterSetup perimeter_setup(
     const std::vector<UnusedLink>& links,
     bool with_vc1 = false,
     uint32_t domain_planes = std::numeric_limits<uint32_t>::max(),
-    bool down_past_chip_planes = false) {
+    bool down_past_chip_planes = false,
+    bool host_rdma = false) {
     MeshGraph mesh_graph(kP300, metal_mgd("p300_mesh_graph_descriptor.textproto").string());
     auto ports = ports_from_mesh_graph(mesh_graph, {});
     std::erase_if(ports, [&](const Port& p) { return p.plane >= domain_planes; });
@@ -1061,10 +1094,21 @@ Lowered lower_with_perimeter(
     auto vc_config = vc2_only();
     vc_config.vc2_forwards = true;
     vc_config.requires_vc1 = with_vc1;
-    const WiringOptions options{
+    vc_config.requires_host_rdma = host_rdma;
+    WiringOptions options{
         .topology = Topology::Mesh,
         .vc_config = vc_config,
         .vc2_directions = vc2_directions(ports, make_inter_domain_mesh(mesh_graph))};
+    return PerimeterSetup{std::move(ports), std::move(options)};
+}
+
+Lowered lower_with_perimeter(
+    const std::vector<UnusedLink>& links,
+    bool with_vc1 = false,
+    uint32_t domain_planes = std::numeric_limits<uint32_t>::max(),
+    bool down_past_chip_planes = false,
+    bool host_rdma = false) {
+    auto [ports, options] = perimeter_setup(links, with_vc1, domain_planes, down_past_chip_planes, host_rdma);
     std::shared_ptr<WiringRules> rules = stock_wiring_rules(ports, options);
     auto graph = lower_to_logical(ports, *rules);
     validate(graph, *rules, ValidationLimits{});
@@ -1918,6 +1962,47 @@ TEST(FabricGraphInterDomain, WithoutAPlaneCountEachChipNeedsTheSameCountEachWay)
     copy.plane = n;
     uneven.push_back(copy);
     EXPECT_ANY_THROW(check_vc2_planes(uneven, domain, std::nullopt));
+}
+
+TEST(FabricGraphInterDomain, PerimeterRoutersGetHostRdma) {
+    const auto max_planes = std::numeric_limits<uint32_t>::max();
+    const auto setup = perimeter_setup(kQuietBoxSplit, false, max_planes, false, /*host_rdma=*/true);
+    auto cg = lower_to_channels(
+        lower_with_perimeter(kQuietBoxSplit, false, max_planes, false, /*host_rdma=*/true).graph, Topology::Mesh);
+    legacy_stock_sender_counts(cg, setup.options);
+    const auto& g = cg.logical;
+    for (RouterIndex r = 0; r < g.routers.size(); ++r) {
+        const auto& router = g.routers[r];
+        std::optional<ChannelIndex> host_rdma;
+        for (ChannelIndex c : router.channels) {
+            if (g.channels[c].host_rdma) {
+                EXPECT_FALSE(host_rdma.has_value()) << router.id << ": two host_rdma channels";
+                host_rdma = c;
+            }
+        }
+        ASSERT_TRUE(host_rdma.has_value()) << router.id;  // the perimeter's too: a service on an exit chip leaves by it
+        EXPECT_EQ(g.channels[*host_rdma].vc, 0u);
+        EXPECT_TRUE(g.channels[*host_rdma].injection);
+        EXPECT_EQ(cg.index_in_vc[*host_rdma] + 1, cg.sender_counts[r][0]) << router.id << ": not VC0's last sender";
+        const bool perimeter = router.port.capability == EdgeCapability::INTERDOMAIN;
+        for (const auto& e : g.edges) {
+            if (e.from == *host_rdma) {
+                // out over the link like the worker: into the peer's VC0, or the remote domain's VC2 at connect
+                EXPECT_EQ(e.transport, perimeter ? Transport::Dynamic : Transport::Eth) << router.id;
+                EXPECT_EQ(g.channels[e.to].vc, perimeter ? 2u : 0u) << router.id;
+            }
+        }
+    }
+}
+
+// Host RDMA with a down inter-domain link is refused at build: the down link's router would have to relay its
+// host_rdma channel, and the live router taking the relay has no place for it (both want VC0's last sender place).
+TEST(FabricGraphInterDomain, HostRdmaRefusedWithADownLink) {
+    const std::vector<UnusedLink> links = {unused(0, 8, 7), down(0, 9, 7)};
+    const auto max_planes = std::numeric_limits<uint32_t>::max();
+    EXPECT_ANY_THROW(lower_with_perimeter(links, false, max_planes, false, /*host_rdma=*/true));
+    // without host RDMA the same links lower
+    EXPECT_NO_THROW(lower_with_perimeter(links));
 }
 
 }  // namespace
