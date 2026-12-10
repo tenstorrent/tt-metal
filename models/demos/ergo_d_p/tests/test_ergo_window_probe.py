@@ -10,7 +10,8 @@ above DOC_USERS the warm-up must stop with an out-of-memory error, not hang.
 ``test_window_document_1m`` allocates 7 users and prefills ERGO_DOC_1M into slot 6 end to end (rings exported after
 every chunk), then logs the next-token top-5 and a 32-token continuation, to compare with the full-depth run.
 ``test_window_throughput`` times 100K tokens through the serving runtime on the full-depth and the window-only cache,
-alternated, then the ring export, import and compare alone over 20 loops each.
+alternated, then the ring export, import and compare alone over 20 loops each; ``swaps-on`` runs the runtime with
+online expert swaps between chunks and logs each pass's swaps and host time next to its throughput.
 """
 
 import json
@@ -94,15 +95,17 @@ def test_window_document_1m(mesh_device, device_params):
 
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("expert_swaps", [False, True], ids=["swaps-off", "swaps-on"])
 @pytest.mark.timeout(3600)
-def test_window_throughput(mesh_device, device_params):
+def test_window_throughput(mesh_device, device_params, expert_swaps):
     """100K tokens of the TTFT document through the serving runtime, full-depth vs window-only cache, alternated."""
     from models.demos.ergo_d_p.tt.kv_migration import export_window_rings, import_window_rings, rings_hold_slabs
     from models.demos.gpt_oss_d_p.tt.attention import allocate_kv_cache
 
     adapter = get_adapter("ergo_d_p")
     params = _params(adapter, 64, DEPTH, 1)
-    hf_config, runtime = _runtime(mesh_device, adapter, params)
+    hf_config, runtime = _runtime(mesh_device, adapter, params, online_expert_swaps=expert_swaps)
+    swaps = runtime.expert_swaps
     window_kv = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
     full_kv = allocate_kv_cache(
         mesh_device,
@@ -118,15 +121,22 @@ def test_window_throughput(mesh_device, device_params):
         runtime.compile(kv)
     ids = json.loads(TTFT_DOC.read_text())["ids"][:THROUGHPUT_TOKENS]
     row = {"tokens": len(ids), "passes": {name: [] for name in caches}}
+    if swaps is not None:
+        row["expert_swaps"] = {name: [] for name in caches}
     for _ in range(THROUGHPUT_PASSES):
         for name, kv in caches.items():
+            first = len(swaps.boundaries) if swaps is not None else 0
             t = time.perf_counter()
             for start in range(0, len(ids), CHUNK_SIZE):
                 stop = min(start + CHUNK_SIZE, len(ids))
                 _chunk(runtime, ids[start:stop], start, stop, 0, kv)
             ttnn.synchronize_device(mesh_device)
             row["passes"][name].append(round(len(ids) / (time.perf_counter() - t), 1))
-            logger.info(f"[ergo-window] throughput {name}: {row['passes'][name][-1]} tok/s")
+            swapped = ""
+            if swaps is not None:
+                row["expert_swaps"][name].append(swaps.totals(first))
+                swapped = f", expert swaps {row['expert_swaps'][name][-1]}"
+            logger.info(f"[ergo-window] throughput {name}: {row['passes'][name][-1]} tok/s{swapped}")
     t = time.perf_counter()
     for _ in range(EXPORT_LOOPS):
         export_window_rings(
@@ -149,8 +159,9 @@ def test_window_throughput(mesh_device, device_params):
     row["check_ms"] = round((time.perf_counter() - t) / EXPORT_LOOPS * 1e3, 2)
     best = {name: max(passes) for name, passes in row["passes"].items()}
     row["window_vs_full"] = round(best["window"] / best["full"] - 1, 4)
+    swapped = f"; expert swaps in all passes {swaps.totals()}" if swaps is not None else ""
     logger.info(
         f"[ergo-window] throughput best of {THROUGHPUT_PASSES}: full {best['full']} tok/s, window {best['window']} "
-        f"tok/s ({row['window_vs_full']:+.2%}); ring export {row['export_ms']} ms, import {row['import_ms']} ms, check {row['check_ms']} ms per chunk ({EXPORT_LOOPS} loops)"
+        f"tok/s ({row['window_vs_full']:+.2%}); ring export {row['export_ms']} ms, import {row['import_ms']} ms, check {row['check_ms']} ms per chunk ({EXPORT_LOOPS} loops){swapped}"
     )
-    (RESULTS / "window-throughput.json").write_text(json.dumps(row, indent=1))
+    (RESULTS / f"window-throughput{'-swaps' if expert_swaps else ''}.json").write_text(json.dumps(row, indent=1))
