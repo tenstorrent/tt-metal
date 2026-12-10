@@ -3,8 +3,9 @@
 
 """Matmul, the MVMUL family."""
 
+from dataclasses import dataclass
 from functools import lru_cache, partial
-from typing import TYPE_CHECKING, Dict, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Sequence, Tuple
 
 import torch
 from helpers.format_config import DataFormat
@@ -82,6 +83,19 @@ if TYPE_CHECKING:
     from ..arch import Arch
 
 
+@dataclass(frozen=True)
+class MatmulLayout:
+    """A is ``rt_dim x kt_dim`` tiles and B ``kt_dim x ct_dim``.
+
+    Each operand is row-major over its tile grid, the order ``tilize_block``
+    writes.
+    """
+
+    rt_dim: int = 1
+    ct_dim: int = 1
+    kt_dim: int = 1
+
+
 class MatmulGolden(Golden):
     """L1 -> SrcA, L1 -> SrcB -> product -> Dest -> L1.
 
@@ -134,15 +148,13 @@ class MatmulGolden(Golden):
         if not self.models_fidelity(cfg):
             self.blocks.fpu_warn_split_unmodelled(self.op_name)
 
-    #: A is ``rt_dim x kt_dim`` tiles and B ``kt_dim x ct_dim``, each
-    #: row-major over its tile grid, the order ``tilize_block`` writes.
-    LAYOUT_ARGUMENTS: Mapping[str, int] = {"rt_dim": 1, "ct_dim": 1, "kt_dim": 1}
+    LAYOUT = MatmulLayout
 
     def tile_grid(
-        self, layout: Mapping[str, int], operand_tiles: Sequence[int]
+        self, layout: MatmulLayout, operand_tiles: Sequence[int]
     ) -> Tuple[int, int]:
         """K tiles fold into each of the ``rt_dim * ct_dim`` output tiles."""
-        rt, ct, kt = layout["rt_dim"], layout["ct_dim"], layout["kt_dim"]
+        rt, ct, kt = layout.rt_dim, layout.ct_dim, layout.kt_dim
         if min(rt, ct, kt) <= 0:
             raise ValueError(
                 f"rt_dim, ct_dim and kt_dim must be positive, got {rt}, {ct} and {kt}"
@@ -164,7 +176,7 @@ class MatmulGolden(Golden):
         runs the whole fidelity MOP on every output tile. So K tile is the
         outermost loop and Dest is rounded after every MVMUL, never per K tile.
         """
-        ct, kt = cfg.layout["ct_dim"], cfg.tiles_per_output
+        ct, kt = cfg.layout.ct_dim, cfg.tiles_per_output
         unpack = {Reg.SRC_A: self.l1_to_srcA, Reg.SRC_B: self.l1_to_srcB}
         chain = Chain()
         for out in range(cfg.output_tiles):

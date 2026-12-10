@@ -18,7 +18,7 @@ architecture, then call it with tensors.
     result = golden.run(stimuli, in_format, out_format)
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -28,6 +28,7 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
+    Type,
     Union,
 )
 
@@ -53,6 +54,19 @@ if TYPE_CHECKING:
     from .arch import Arch
 
 
+@dataclass(frozen=True)
+class FoldLayout:
+    """Tile grid of an op that folds consecutive input tiles into each output.
+
+    The default :attr:`Golden.LAYOUT`. An op with its own grid declares its
+    own frozen dataclass, and ``run`` builds it from the keyword arguments
+    named after its fields.
+    """
+
+    #: Consecutive input tiles of every operand accumulated into one Dest.
+    num_tiles_per_output: int = 1
+
+
 @dataclass
 class OpConfig:
     """How one invocation of an operation is configured.
@@ -69,8 +83,8 @@ class OpConfig:
     tiles_per_output: int = 1
     #: Output tiles the chain produces, one ``Out`` slot each.
     output_tiles: int = 1
-    #: The op's :attr:`Golden.LAYOUT_ARGUMENTS`, as this run passed them.
-    layout: Dict[str, int] = field(default_factory=dict)
+    #: The op's :attr:`Golden.LAYOUT`, as this run passed it.
+    layout: object = field(default_factory=FoldLayout)
     relu_type: PackerReluType = PackerReluType.NoRelu
     relu_threshold: float = 0.0
     edge_mask: Optional[PackEdgeMask] = None
@@ -192,23 +206,24 @@ class Golden:
         """
         raise NotImplementedError
 
-    #: ``run``'s keyword arguments that shape the tile grid, with defaults.
-    #: They reach :meth:`tile_grid` and, through ``cfg.layout``, the chain.
-    LAYOUT_ARGUMENTS: Mapping[str, int] = {"num_tiles_per_output": 1}
+    #: The dataclass of this op's tile grid. Its fields are ``run``'s
+    #: keyword arguments that shape the grid, and an instance reaches
+    #: :meth:`tile_grid` and, as ``cfg.layout``, the chain.
+    LAYOUT: Type = FoldLayout
 
     #: Whether every staged input tile must be read. An op that feeds one
     #: operand from Dest, so the device never unpacks some L1 tiles, says no.
     READS_EVERY_INPUT: bool = True
 
     def tile_grid(
-        self, layout: Mapping[str, int], operand_tiles: Sequence[int]
+        self, layout: FoldLayout, operand_tiles: Sequence[int]
     ) -> Tuple[int, int]:
         """``(tiles_per_output, output_tiles)``, once the operands fit `layout`.
 
         The default folds ``num_tiles_per_output`` consecutive tiles of every
         operand into each output tile, which needs operands of equal size.
         """
-        depth = layout["num_tiles_per_output"]
+        depth = layout.num_tiles_per_output
         if depth <= 0:
             raise ValueError(f"num_tiles_per_output must be positive, got {depth}")
         if len(set(operand_tiles)) > 1:
@@ -219,6 +234,11 @@ class Golden:
                 f"{depth} tiles accumulated per Dest"
             )
         return depth, operand_tiles[0] // depth
+
+    @classmethod
+    def layout_keywords(cls) -> List[str]:
+        """``run``'s keyword arguments that shape the tile grid."""
+        return [f.name for f in fields(cls.LAYOUT)]
 
     @staticmethod
     def source(operand: int, tile: int = 0) -> In:
@@ -510,7 +530,7 @@ class Golden:
         dest_acc: Union[bool, DestAccumulation],
         pack_effects: Dict,
         output_tiles: int = 1,
-        layout: Optional[Dict[str, int]] = None,
+        layout: Optional[object] = None,
     ) -> Tuple[List[DataFormat], OpConfig]:
         """Normalise one run's arguments into an :class:`OpConfig`.
 
@@ -521,6 +541,12 @@ class Golden:
         test asked for rather than what ``TestConfig`` substituted.
         """
         in_formats = self._expand_formats(in_formats, operands)
+        layout = self.LAYOUT() if layout is None else layout
+        if not isinstance(layout, self.LAYOUT):
+            raise TypeError(
+                f"{type(self).__name__} takes a {self.LAYOUT.__name__} layout, "
+                f"got {type(layout).__name__}"
+            )
         asked_for = as_dest_acc(dest_acc)
         # Operand 0 alone, matching param_config: a binary op with a distinct
         # input_format_B is promoted on A's format on the device too.
@@ -536,8 +562,8 @@ class Golden:
             geometry=geometry,
             tiles_per_output=tiles_per_output,
             output_tiles=output_tiles,
-            layout={**self.LAYOUT_ARGUMENTS, **(layout or {})},
-            **check_pack_effects(pack_effects, list(self.LAYOUT_ARGUMENTS)),
+            layout=layout,
+            **check_pack_effects(pack_effects, self.layout_keywords()),
         )
         self.last_dest_format = cfg.dest_format
         return in_formats, cfg
@@ -618,16 +644,19 @@ class Golden:
 
         An operand may be a tensor or an L1 image from :meth:`pack_stimuli`,
         which is used as it is. The keywords named in
-        :attr:`LAYOUT_ARGUMENTS` shape the tile grid, and the rest are pack
+        fields of :attr:`LAYOUT` shape the tile grid, and the rest are pack
         effects. Pass a list as `dest_out` to collect each output tile's Dest
         before the pack.
         """
         if isinstance(stimuli, torch.Tensor) or is_l1_image(stimuli):
             stimuli = [stimuli]
-        layout = dict(self.LAYOUT_ARGUMENTS)
-        for name in self.LAYOUT_ARGUMENTS:
-            if name in kwargs:
-                layout[name] = kwargs.pop(name)
+        layout = self.LAYOUT(
+            **{
+                name: kwargs.pop(name)
+                for name in self.layout_keywords()
+                if name in kwargs
+            }
+        )
         geometry = dict(num_faces=num_faces, face_r_dim=face_r_dim)
         formats = self._expand_formats(in_formats, len(stimuli))
         operand_tiles = [

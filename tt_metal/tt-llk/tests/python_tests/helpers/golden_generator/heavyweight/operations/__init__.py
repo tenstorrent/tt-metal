@@ -24,11 +24,11 @@ from .arch import (
     profile_for,
 )
 from .chain import Chain, Dest, In, Out, Reg, Registers, Slot, StageRecord, Step
-from .golden import Golden, OpConfig
+from .golden import FoldLayout, Golden, OpConfig
 from .pipelines.datacopy import DataCopyGolden
 from .pipelines.eltwise import EltwiseBinaryGolden
-from .pipelines.matmul import MatmulGolden
-from .pipelines.reuse_dest import EltwiseBinaryReuseDestGolden
+from .pipelines.matmul import MatmulGolden, MatmulLayout
+from .pipelines.reuse_dest import EltwiseBinaryReuseDestGolden, ReuseDestLayout
 
 __all__ = [
     "BLACKHOLE",
@@ -43,13 +43,16 @@ __all__ = [
     "Dest",
     "EltwiseBinaryGolden",
     "EltwiseBinaryReuseDestGolden",
+    "FoldLayout",
     "Golden",
     "In",
     "MatmulGolden",
+    "MatmulLayout",
     "OpConfig",
     "Out",
     "Reg",
     "Registers",
+    "ReuseDestLayout",
     "Slot",
     "Op",
     "StageRecord",

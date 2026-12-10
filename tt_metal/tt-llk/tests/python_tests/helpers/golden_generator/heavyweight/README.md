@@ -154,13 +154,14 @@ face_r_dim, dense_layout, trace, dest_out, **layout_and_pack_effects)`
 | `dest_out` | Pass a list; it fills with each output tile's Dest before the pack. |
 | pack effects | `relu_type`, `relu_threshold`, `edge_mask`, `stoch_rnd`. |
 
-The tile grid is the op's own, named in its `LAYOUT_ARGUMENTS`:
+The tile grid is the op's own, a frozen dataclass named by its `LAYOUT`. Its
+fields are the keyword arguments `run` takes for the grid:
 
-| op | layout keywords |
-|---|---|
-| `Op.DataCopy`, `Op.EltwiseBinary` | `num_tiles_per_output` |
-| `Op.EltwiseBinaryReuseDest` | `inner_dim`, `output_tiles_in_block` |
-| `Op.Matmul` | `rt_dim`, `ct_dim`, `kt_dim`: A is `rt_dim x kt_dim` tiles, B is `kt_dim x ct_dim`, both row-major over the tile grid as `tilize_block` lays them out |
+| op | `LAYOUT` | keywords |
+|---|---|---|
+| `Op.DataCopy`, `Op.EltwiseBinary` | `FoldLayout` | `num_tiles_per_output` |
+| `Op.EltwiseBinaryReuseDest` | `ReuseDestLayout` | `inner_dim`, `output_tiles_in_block` |
+| `Op.Matmul` | `MatmulLayout` | `rt_dim`, `ct_dim`, `kt_dim`: A is `rt_dim x kt_dim` tiles, B is `kt_dim x ct_dim`, both row-major over the tile grid as `tilize_block` lays them out |
 
 `run` itself is the same for every op: it stages every tile of every operand,
 runs the chain once and unpacks the output tiles in order. Which inputs feed
@@ -304,9 +305,9 @@ The pipeline would run on any architecture, so `get_golden` refuses until
 the way `Op.EltwiseBinaryReuseDest` names Quasar.
 
 Do not override `run`. If output tiles read their inputs in some other pattern,
-declare it in the chain, and name the keywords that shape the grid in
-`LAYOUT_ARGUMENTS` with a `tile_grid` that checks the operands fit, the way
-matmul does for `rt_dim`, `ct_dim` and `kt_dim`.
+declare it in the chain, and give the grid its own frozen dataclass as
+`LAYOUT`, with a `tile_grid` that checks the operands fit, the way matmul does
+with `MatmulLayout`.
 
 No subclass: the architecture is an argument, so there is nothing for one to
 add. If your op multiplies, ask `self.blocks.fpu_*` for the phases and the operand
