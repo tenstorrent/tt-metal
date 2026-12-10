@@ -140,13 +140,19 @@ def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, 
     dcp.assign_canonical(model, {head: mutated_head})
     frozen_after_mutation = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=frozen)}
     train_step(model, optimizer, DIM)  # moves the trained parameters away from the checkpoint
-    with expect_error(dcp.MissingKeyError, "have no entry in the checkpoint"):  # without the flag, the frozen ones
+    after_step = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=trained)}
+    assert dcp.read_index(ckpt).trainable_only is True
+    with expect_error(dcp.MissingKeyError, "trainable_only=True"):  # without the flag, the frozen ones
         dcp.load(ckpt, model=model, optimizer=optimizer)
     dcp.load(ckpt, model=model, optimizer=optimizer, trainable_only=True)
     for name, array in dcp.canonical_parameters(model, names=trained):
         np.testing.assert_array_equal(_as_float(array), saved[name], err_msg=name)
     for name, array in dcp.canonical_parameters(model, names=frozen):
         np.testing.assert_array_equal(_as_float(array), frozen_after_mutation[name], err_msg=name)
+    # Repeating the same step after reload must match bit for bit, proving the optimizer state values were restored.
+    train_step(model, optimizer, DIM)
+    for name, array in dcp.canonical_parameters(model, names=trained):
+        np.testing.assert_array_equal(_as_float(array), after_step[name], err_msg=name)
 
     # Freezing every parameter refuses trainable_only save and load on the merged plan.
     for name in trained:
@@ -188,17 +194,17 @@ def test_assign_canonical_writes_each_device_its_piece(tp_mesh, expect_error):
     np.testing.assert_array_equal(_as_float(dict(dcp.canonical_parameters(model, names=[head]))[head]), arrays[head])
 
     # A bad array (including same element count with transposed dims) is refused before any parameter is written.
-    with expect_error(dcp.LayoutError, "canonical"):
+    with expect_error(dcp.ShapeMismatchError, "canonical"):
         dcp.assign_canonical(model, {inp: np.zeros(shapes[inp], np.float32), head: np.zeros((1, 1, 3, 3), np.float32)})
     np.testing.assert_array_equal(_shards(params[inp])[0], arrays[inp])
     transposed_head = np.zeros((DIM, LOGICAL_ROWS), np.float32)  # same size as (1, 1, LOGICAL_ROWS, DIM)
-    with expect_error(dcp.LayoutError, "canonical"):
+    with expect_error(dcp.ShapeMismatchError, "canonical"):
         dcp.assign_canonical(model, {inp: np.zeros(shapes[inp], np.float32), head: transposed_head})
     np.testing.assert_array_equal(_shards(params[inp])[0], arrays[inp])
-    with expect_error(dcp.CheckpointError, "cannot convert"):
+    with expect_error(dcp.DtypeMismatchError, "cannot convert"):
         dcp.assign_canonical(model, {inp: np.zeros(shapes[inp], np.float32), head: np.full(shapes[head], "bad")})
     np.testing.assert_array_equal(_shards(params[inp])[0], arrays[inp])
-    with expect_error(dcp.MissingKeyError, "nope"):
+    with expect_error(dcp.UnexpectedKeyError, "nope"):
         dcp.assign_canonical(model, {"nope": arrays[inp]})
 
 
@@ -240,9 +246,9 @@ def test_canonical_apis_refuse_undeclared_tp_fused_weight(tp_mesh, tmp_path, exp
         list(dcp.iter_canonical(ckpt))
 
 
-def test_canonical_and_assign_reshard_gathered_fsdp_module(fsdp_mesh):
-    """FSDP modules left gathered (reshard_after_forward=False) are resharded before reading or writing, and
-    assign_canonical clears stale cached shards so a later reshard does not overwrite the new weights."""
+def test_canonical_and_assign_reshard_gathered_fsdp_module(fsdp_mesh, expect_error):
+    """canonical_parameters refuses a still-gathered FSDP module without mutating it (the caller must reshard() on
+    every rank first), while assign_canonical reshards gathered FSDP modules and frees _cached_shards early."""
     model = _Stack(DIM)
     ttml.fsdp.fully_shard(model, reshard_after_forward=False)
     opt = make_adamw(model.parameters())
@@ -254,8 +260,13 @@ def test_canonical_and_assign_reshard_gathered_fsdp_module(fsdp_mesh):
     ttml.autograd.AutoContext.get_instance().reset_graph()
     assert model._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
 
-    before = {name: _as_float(arr) for name, arr in dcp.canonical_parameters(model)}
+    with expect_error(dcp.CheckpointError, "reshard"):
+        list(dcp.canonical_parameters(model))
+    assert model._fsdp_state.sharded_state == _ShardedState.UNSHARDED
+
+    model.reshard()
     assert model._fsdp_state.sharded_state == _ShardedState.SHARDED
+    before = {name: _as_float(arr) for name, arr in dcp.canonical_parameters(model)}
 
     # Re-gather, then overwrite via assign_canonical and verify the new values survive another forward + reshard.
     model(x)

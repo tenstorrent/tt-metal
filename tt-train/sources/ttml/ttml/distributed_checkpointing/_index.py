@@ -39,7 +39,7 @@ from typing import Any, Iterator, Sequence
 from ._boxes import Box
 from ._errors import CheckpointError, IncompleteCheckpointError, LayoutError, VersionError
 from ._layouts import Transform, transform_from_json
-from ._safetensors import pread_all
+from ._safetensors import ITEMSIZE, pread_all
 from ._topology import Label
 
 FORMAT = "ttml-dcp"
@@ -101,6 +101,7 @@ class Index:
     writer_software: dict = field(default_factory=dict)
     format: str = FORMAT
     version: int = VERSION
+    trainable_only: bool = False
 
     def live_key_map(self) -> dict[str, str]:
         """Every live name any entry was seen under, mapped to its entry key."""
@@ -123,6 +124,7 @@ class Index:
             "checkpoint_id": self.checkpoint_id,
             "created": self.created,
             "writer_software": self.writer_software,
+            "trainable_only": bool(self.trainable_only),
             "world": self.world,
             "files": [
                 {
@@ -162,6 +164,9 @@ class Index:
                     raise CheckpointError(
                         f"index entry {key!r}: chunk file {chunk.file} is not one of the index's {len(files)} files"
                     )
+        trainable_only = value.get("trainable_only", False)
+        if type(trainable_only) is not bool:
+            raise TypeError(f"index trainable_only {trainable_only!r} is not a bool")
         scalars = {key: _scalar_from_json(v) for key, v in value["scalars"].items()}
         return Index(
             checkpoint_id=str(value["checkpoint_id"]),
@@ -173,6 +178,7 @@ class Index:
             writer_software=dict(value["writer_software"]),
             format=FORMAT,
             version=version,
+            trainable_only=trainable_only,
         )
 
 
@@ -271,16 +277,33 @@ def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
         crc_values = [int(c, 16) for c in crcs]
     except (TypeError, ValueError):
         raise CheckpointError(f"index entry {key!r}: malformed crc32 column") from None
-    chunks = [
-        ChunkRecord(
-            box=Box(_shape(key, "chunk offsets", offsets[i], ndim), sizes[i]),
-            file=files[i],
-            data_offset=int(data_offsets[i]),
-            nbytes=int(nbytes[i]),
-            crc32=crc_values[i],
+    dtype = str(value["dtype"])
+    itemsize = ITEMSIZE.get(dtype)
+    chunks = []
+    for i in range(n):
+        box = Box(_shape(key, "chunk offsets", offsets[i], ndim), sizes[i])
+        offset = int(data_offsets[i])
+        if offset < 0:
+            raise IncompleteCheckpointError(
+                f"index entry {key!r}: chunk at {list(box.offsets)} has negative data_offset {offset}"
+            )
+        chunk_nbytes = int(nbytes[i])
+        if itemsize is not None:
+            expected_nbytes = box.volume * itemsize
+            if chunk_nbytes != expected_nbytes:
+                raise CheckpointError(
+                    f"index entry {key!r}: chunk at {list(box.offsets)} records {chunk_nbytes} bytes, expected "
+                    f"{expected_nbytes} for shape {list(box.sizes)} of {dtype}"
+                )
+        chunks.append(
+            ChunkRecord(
+                box=box,
+                file=files[i],
+                data_offset=offset,
+                nbytes=chunk_nbytes,
+                crc32=crc_values[i],
+            )
         )
-        for i in range(n)
-    ]
     tp_split = value["tp_split"]
     if (
         not isinstance(tp_split, list)
@@ -298,7 +321,7 @@ def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
     return Entry(
         key=key,
         role=str(value["role"]),
-        dtype=str(value["dtype"]),
+        dtype=dtype,
         layout=str(value["layout"]),
         global_shape=global_shape,
         canonical_shape=canonical_shape,
@@ -612,6 +635,8 @@ def _check_header(value: Any) -> dict:
         raise TypeError(f"header version {version!r} is not an integer")
     if version > VERSION:
         raise VersionError(f"header version {version} is newer than the supported {VERSION}")
+    if "trainable_only" in value and type(value["trainable_only"]) is not bool:
+        raise TypeError(f"header trainable_only {value['trainable_only']!r} is not a bool")
     if not isinstance(value["user"], dict):
         raise TypeError(f"the user header is a {type(value['user']).__name__}, not an object")
     return value

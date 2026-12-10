@@ -126,7 +126,7 @@ def test_a_damaged_chunk_fails_its_checksum(tmp_path, expect_error):
     raw = bytearray(data_file.read_bytes())
     raw[-1] ^= 0xFF
     data_file.write_bytes(bytes(raw))
-    with expect_error(CheckpointError, "checksum"):
+    with expect_error(CheckpointError, "CRC32"):
         list(dcp.iter_canonical(path))
 
 
@@ -210,19 +210,32 @@ def test_from_canonical_fills_the_padding_rows_with_zeros(expect_error):
         from_canonical(arange((1, 1, 60, 32)), Pad(2, 50, 64), (1, 1, 64, 32))
 
 
-def _live(role, requires_grad=False):
-    """A stand-in for a ``LiveTensor``: ``only_trainable`` reads its role and whether its tensor requires a gradient."""
+def _live(role, requires_grad=False, key="model/w", ref=None):
+    """A stand-in for a ``LiveTensor``: ``only_trainable`` reads its role, key/ref and whether its tensor requires a
+    gradient."""
     return SimpleNamespace(
-        info=SimpleNamespace(role=role), tensor=SimpleNamespace(get_requires_grad=lambda: requires_grad)
+        key=key,
+        info=SimpleNamespace(role=role, ref=ref),
+        tensor=SimpleNamespace(get_requires_grad=lambda: requires_grad),
     )
 
 
 def test_only_trainable_keeps_trained_parameters_and_every_buffer():
-    trained, frozen, buffer = _live("param", True), _live("param", False), _live("buffer")
-    assert only_trainable([frozen, trained, buffer]) == [trained, buffer]
+    trained = _live("param", True, key="model/a")
+    frozen = _live("param", False, key="model/b")
+    buffer = _live("buffer", key="model/buf")
+    trained_opt = _live("optimizer_state", key="optimizer/exp_avg/a", ref="model/a")
+    frozen_opt = _live("optimizer_state", key="optimizer/exp_avg/b", ref="model/b")
+    unkeyed_opt = _live("optimizer_state", key="optimizer/other", ref=None)
+    assert only_trainable([frozen, trained, buffer, trained_opt, frozen_opt, unkeyed_opt]) == [
+        trained,
+        buffer,
+        trained_opt,
+        unkeyed_opt,
+    ]
     # A rank with no trainable parameters (e.g. a frozen pipeline stage) still keeps its buffers; the merged plan
     # checks that at least one rank has a trainable parameter.
-    assert only_trainable([frozen, buffer]) == [buffer]
+    assert only_trainable([frozen, buffer, frozen_opt]) == [buffer]
 
 
 def test_iter_canonical_refuses_undeclared_tp_fused_weight(tmp_path, expect_error, monkeypatch):
@@ -277,6 +290,7 @@ def test_live_canonical_apis_refuse_undeclared_tp_fused_weight(expect_error, mon
         global_shape=(1, 1, 64, 32),
     )
     live = SimpleNamespace(key=info.key, tensor=None, info=info, fused_name=True)
+    monkeypatch.setattr(canonical_module, "check_fsdp_resharded", lambda model: None)
     monkeypatch.setattr(canonical_module, "reshard_fsdp_modules", lambda model: [])
     monkeypatch.setattr(canonical_module, "collect_model", lambda model: [live])
     monkeypatch.setattr(
@@ -288,3 +302,18 @@ def test_live_canonical_apis_refuse_undeclared_tp_fused_weight(expect_error, mon
         list(dcp.canonical_parameters(object()))
     with expect_error(LayoutError, "fused_segments"):
         dcp.assign_canonical(object(), {"layer/kv_linear/weight": np.zeros((1, 1, 64, 32), np.float32)})
+
+
+def test_iter_and_canonical_validate_role_and_names(tmp_path, expect_error):
+    """``iter_canonical`` refuses unknown roles, and both canonical readers refuse a bare ``str``/``bytes`` for
+    ``names`` instead of iterating its characters."""
+    canonical = arange((1, 1, 32, 32))
+    path = _write(tmp_path, {"model/w": (canonical, TP2_ROWS, Identity(), canonical.shape)})
+    with expect_error(ValueError, "role"):
+        list(dcp.iter_canonical(path, role="params"))
+    with expect_error(TypeError, "str"):
+        list(dcp.iter_canonical(path, names="w"))
+    with expect_error(TypeError, "bytes"):
+        list(dcp.iter_canonical(path, names=b"w"))
+    with expect_error(TypeError, "str"):
+        list(dcp.canonical_parameters(object(), names="w"))

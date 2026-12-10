@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 import warnings
 from dataclasses import dataclass
+from math import prod
 from typing import Any
 
 import ml_dtypes
@@ -28,7 +29,7 @@ import numpy as np
 import ttnn
 
 import ttml
-from ttml.fsdp import fsdp_axis_of
+from ttml.fsdp import _ShardedState, fsdp_axis_of
 from ttml.modules.parameter import Parameter
 
 from ._errors import CheckpointError, LayoutError, LazyParameterError, MissingKeyError, TopologyError
@@ -256,11 +257,17 @@ def collect_model(model) -> list[LiveTensor]:
 
 
 def only_trainable(live: list[LiveTensor]) -> list[LiveTensor]:
-    """The parameters in ``live`` that require a gradient, and every buffer: what a run that freezes some parameters
-    (a LoRA run's base) changes, so all that ``save`` and ``load`` need with ``trainable_only``. A buffer is kept
-    because training updates it without the optimizer. Optimizer state needs no filter: ttml's optimizers keep state
-    only for the parameters that required a gradient when they were built."""
-    return [lt for lt in live if lt.info.role != "param" or lt.tensor.get_requires_grad()]
+    """The parameters in ``live`` that require a gradient, every buffer, and the optimizer state of those parameters:
+    what a run that freezes some parameters (a LoRA run's base) changes, so all that ``save`` and ``load`` need with
+    ``trainable_only``. A buffer is kept because training updates it without the optimizer. Optimizer state whose
+    parameter was excluded (e.g. an optimizer built before freezing) is dropped too."""
+    frozen_keys = {lt.key for lt in live if lt.info.role == "param" and not lt.tensor.get_requires_grad()}
+    return [
+        lt
+        for lt in live
+        if (lt.info.role != "param" or lt.tensor.get_requires_grad())
+        and (lt.info.role != "optimizer_state" or lt.info.ref not in frozen_keys)
+    ]
 
 
 def _collect_buffers(model, root: str) -> list[LiveTensor]:
@@ -382,8 +389,7 @@ def check_canonical_fusion(key: str, transform: Transform, split: tuple[int, ...
     if any(n > 1 for n in undescribed):
         raise LayoutError(
             f"{key}: its name suggests a fused projection with an undescribed TP split of {list(undescribed)} per "
-            f"dim; canonical conversion requires fused_segments where the layer is built (C++-bound modules cannot "
-            f"declare it yet: #65584)"
+            f"dim; canonical conversion requires fused_segments where the layer is built"
         )
 
 
@@ -541,6 +547,40 @@ def reshard_fsdp_modules(model) -> list[Any]:
         states.append(state)
         module.reshard()  # installed by fully_shard
     return states
+
+
+def check_fsdp_resharded(model) -> None:
+    """Refuse a model with any FSDP module still gathered (``_ShardedState.UNSHARDED``).
+
+    Pure-read APIs such as ``canonical_parameters`` can be called on a subset of ranks, so they must not silently
+    reshard (freeing device buffers on one rank alone diverges allocations on a shared mesh)."""
+    gathered = []
+    for name, module in _named_modules(model):
+        state = getattr(module, "_fsdp_state", None)
+        if state is None:
+            continue
+        if state.sharded_state != _ShardedState.SHARDED:
+            gathered.append(name or type(module).__name__)
+    if gathered:
+        raise CheckpointError(
+            f"FSDP module(s) {gathered} are still gathered (UNSHARDED); call module.reshard() on every rank "
+            f"before calling canonical_parameters()"
+        )
+
+
+def logical_bytes(view: np.ndarray, sizes: tuple[int, ...], itemsize: int) -> np.ndarray:
+    """The row-major logical bytes of a shard from its host buffer.
+
+    A row-major host tensor holds exactly its logical bytes: converting to row-major on the host strips the tile
+    padding. A buffer of any other size has a padding or sharding this code does not know the layout of, so it is
+    refused rather than sliced by a guessed stride."""
+    expected = prod(sizes) * itemsize
+    if view.nbytes != expected:
+        raise CheckpointError(
+            f"host buffer of {view.nbytes} bytes is not the {expected} bytes of a {list(sizes)} shard of itemsize "
+            f"{itemsize}; its host layout is padded or sharded in a way checkpointing does not handle"
+        )
+    return view
 
 
 def check_threads(threads: int | None) -> None:
