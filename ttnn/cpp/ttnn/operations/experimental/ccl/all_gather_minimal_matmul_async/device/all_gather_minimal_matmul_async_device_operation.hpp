@@ -78,6 +78,7 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
     std::optional<bool> transpose_core_grid = std::nullopt,
     bool use_mcast = false,
     bool gather_in1 = false,
-    bool transpose_b = false);
+    bool transpose_b = false,
+    bool swiglu_last_chunk = false);
 
 }  // namespace ttnn::prim
