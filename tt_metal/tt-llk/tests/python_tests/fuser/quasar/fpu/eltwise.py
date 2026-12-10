@@ -88,9 +88,7 @@ class EltwiseFpu(Fpu):
         reuse_dest = compute_unit.reuse_dest.cpp_enum_value
         acc_to_dest = compute_unit.acc_to_dest.cpp_enum_value
         # The same source formats init was given, so execute picks the same phase schedule.
-        src_a_format, src_b_format = fidelity_source_formats(
-            config, operation, compute_unit
-        )
+        src_a_format, src_b_format = fidelity_source_formats(compute_unit)
 
         return (
             f"_llk_math_eltwise_binary_<ckernel::EltwiseBinaryType::{op}, {math_fidelity}, {reuse_dest}>"
