@@ -159,7 +159,7 @@ def test_dfly_history_must_precede_anchor(expect_error):
 def test_interpolate_pos_is_torch_bilinear_with_the_given_scale():
     table = torch.randn(1 + V.POS_EDGE**2, 8, generator=torch.Generator().manual_seed(0))
     grid = table[1:].reshape(1, V.POS_EDGE, V.POS_EDGE, 8).permute(0, 3, 1, 2)
-    for gh, gw in ((4, 6), (12, 16), (128, 128), (130, 64)):
+    for gh, gw in ((4, 6), (12, 16), (128, 128), (128, 64), (64, 128), (127, 128), (130, 64)):
         want = F.interpolate(
             grid, scale_factor=((gh + 0.1) / V.POS_EDGE, (gw + 0.1) / V.POS_EDGE), mode="bilinear", align_corners=False
         )
