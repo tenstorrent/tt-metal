@@ -84,7 +84,10 @@ class MingPrecision:
     sdpa_input_dtype: ttnn.DataType | None = None
 
     # MING_PRECISION / MingImagePipeline(precision=...) names; anything else is parsed by `parse`.
-    PRESETS = {"lossless": "", "low": ""}
+    # "low" (stage 4 low-precision configuration, 2048x2048 on 4x8 at 160 W): ring SDPA without fp32 accumulation
+    # (HiFi4), block matmuls HiFi2 with bfloat8_b weights, bf16 residual stream. DiT forward 0.295 -> 0.211 s; on both
+    # spec prompts CLIP within +0.15 / +4.3 of lossless, final latents PCC 0.991 / 0.971, image PSNR 36.1 / 24.6 dB.
+    PRESETS = {"lossless": "", "low": "sdpa_acc=0,mm=HiFi2,res=bf16,w=bf8"}
 
     @classmethod
     def parse(cls, spec: str | None) -> MingPrecision:
