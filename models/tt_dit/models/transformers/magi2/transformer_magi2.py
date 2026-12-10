@@ -15,8 +15,8 @@ reduce-scattered back along the rows.
 
 Precision follows the reference: residual streams bf16; mHC norm, projections, Sinkhorn and the stream mixes in fp32
 rounded to bf16 where the reference rounds; q / k norm and RoPE fp32, attention bf16; linears bf16 in (HiFi2), fp32
-accumulate. Ring attention uses a fixed softmax offset per layer (a bound of the scaled scores from the q / k norm
-weights) instead of the running row max.
+accumulate. Ring attention passes a per-layer bound of the scaled scores (from the q / k norm weights) as the op's
+score_bound, which replaces the running row max; layers whose bound exceeds the op's limit keep the online softmax.
 """
 
 from __future__ import annotations
@@ -60,8 +60,7 @@ MM_LAYERS = (0, 1, 38, 39)
 MOE_LAYERS = range(2, 38)
 SINKHORN_CORES = 29  # cores of the pre-mix op that run the Sinkhorn normalisation beside the mix
 SDPA_K_CHUNK = 512
-# Layers whose softmax offset exceeds this keep the online softmax (terms below exp(c - 88) underflow)
-FIXED_MAX_LIMIT = 50.0
+SDPA_SCORE_BOUND_LIMIT = 40.0  # the ring SDPA's largest score_bound; layers past it keep the online softmax
 TIME_CHANNELS = 64  # data proxy `time_channel_dim`: per-token sinusoidal time written over the first 64 channels
 
 
@@ -74,8 +73,8 @@ def sdpa_score_bound(q_norm_w: torch.Tensor, k_norm_w: torch.Tensor, head_dim: i
     return float(prod) * head_dim**0.5
 
 
-def sdpa_fixed_offset(bound: float) -> float:
-    """The exp offset for a score bound: 2 % + 0.25 margin for bf16 q / k / RoPE rounding, rounded up to 1/8."""
+def sdpa_rounded_bound(bound: float) -> float:
+    """The op's score_bound for a computed bound: 2 % + 0.25 margin for bf16 q / k / RoPE rounding, rounded up to 1/8."""
     return math.ceil((bound * 1.02 + 0.25) * 8) / 8
 
 
@@ -104,7 +103,7 @@ class PreviewAttention(Module):
         self.k_norm = MultiModalityRMSNorm(HEAD_DIM, num_modality=num_modality, mesh_device=dev)
         self.scale = HEAD_DIM**-0.5
         self.sink = None
-        self.fixed_max: float | None = None  # this layer's softmax offset (None: the online softmax)
+        self.score_bound: float | None = None  # this layer's SDPA score bound (None: the online softmax)
         self._bound_known = False
         self.sdpa_compute = ttnn.init_device_compute_kernel_config(
             dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False
@@ -120,24 +119,24 @@ class PreviewAttention(Module):
         self.sink = sink_tensor(sinks.float().view(-1), self.scale, self.layout.mesh_device, self.layout.tp_axis)
         qw, kw = state.get("q_norm.weight"), state.get("k_norm.weight")  # still here for the children
         if qw is not None and kw is not None:
-            self._set_fixed_max(sdpa_score_bound(qw, kw, HEAD_DIM))
+            self._set_score_bound(sdpa_score_bound(qw, kw, HEAD_DIM))
 
-    def _set_fixed_max(self, bound: float) -> None:
-        c = sdpa_fixed_offset(bound)
-        self.fixed_max = c if c <= FIXED_MAX_LIMIT else None
+    def _set_score_bound(self, bound: float) -> None:
+        b = sdpa_rounded_bound(bound)
+        self.score_bound = b if b <= SDPA_SCORE_BOUND_LIMIT else None
         self._bound_known = True
         self._sdpa_configs = {}
 
-    def prepare_fixed_max(self) -> float | None:
-        """The softmax offset from the loaded q / k norm parameters (1 + w, fp32; cache loads carry no norm weights in
-        their state). A host read: call outside a trace."""
+    def prepare_score_bound(self) -> float | None:
+        """The SDPA score bound from the loaded q / k norm parameters (1 + w, fp32; cache loads carry no norm weights
+        in their state). A host read: call outside a trace."""
         if not self._bound_known:
 
             def host(p):
                 return ttnn.to_torch(ttnn.get_device_tensors(p.data)[0]).float().reshape(-1) - 1.0
 
-            self._set_fixed_max(sdpa_score_bound(host(self.q_norm.weight), host(self.k_norm.weight), HEAD_DIM))
-        return self.fixed_max
+            self._set_score_bound(sdpa_score_bound(host(self.q_norm.weight), host(self.k_norm.weight), HEAD_DIM))
+        return self.score_bound
 
     def _sdpa_config(self, rows: int):
         """(program config, ccl offset) of a ring call over `rows` local rows: the Q chunk and worker grid that
@@ -159,8 +158,8 @@ class PreviewAttention(Module):
             pc, _, offset = sdpa_setup(dev, q_chunk=q_chunk, k_chunk=k_chunk, reserve="row",
                                        worker=(width, g.y - 1) if width else None, extra=use_extra,
                                        ccl_cores=ccl_cores)  # fmt: skip
-            self.prepare_fixed_max()
-            pc.fixed_max = self.fixed_max
+            self.prepare_score_bound()
+            pc.score_bound = self.score_bound
             self._sdpa_configs[rows] = (pc, offset)
         return self._sdpa_configs[rows]
 
@@ -656,9 +655,9 @@ class Magi2PreviewTransformer(Module):
             if state:
                 module.load_torch_state_dict(state, strict=False)
         self._mark_loaded()
-        for m in self._all_modules():  # the softmax offsets now, not by a host read inside a forward
+        for m in self._all_modules():  # the score bounds now, not by a host read inside a forward
             if isinstance(m, PreviewAttention):
-                m.prepare_fixed_max()
+                m.prepare_score_bound()
 
     def prepare_expert_weights(self) -> int:
         """Every MoE layer's expert weights and routing tables, made now (and one device sync) instead of in the first

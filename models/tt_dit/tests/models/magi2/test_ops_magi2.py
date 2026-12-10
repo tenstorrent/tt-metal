@@ -16,7 +16,7 @@ import ttnn
 from models.tt_dit.models.transformers.magi2 import ops_magi2 as ops
 from models.tt_dit.models.transformers.magi2 import reference_magi2 as ref
 from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
-from models.tt_dit.models.transformers.magi2.transformer_magi2 import FIXED_MAX_LIMIT, sdpa_fixed_offset
+from models.tt_dit.models.transformers.magi2.transformer_magi2 import SDPA_SCORE_BOUND_LIMIT, sdpa_rounded_bound
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.tests.models.magi2.common import (
     FLOOR,
@@ -85,7 +85,7 @@ def _reference_lse_attention(q, k, v, scale, chunk=256):
 @pytest.mark.parametrize(
     "tokens", [pytest.param(8192, id="8k"), pytest.param(PREVIEW_TOKENS, id="preview", marks=FULL_SIZE)]
 )
-@pytest.mark.parametrize("softmax", ["online", "fixed_max"])
+@pytest.mark.parametrize("softmax", ["online", "score_bound"])
 @pytest.mark.parametrize("kv_dtype", ["bf16", "bf8"])
 @pytest.mark.parametrize("extra", [False, True], ids=["grid", "extra_cores"])
 def test_ring_attention_sink(mesh_device, tokens, inputs, softmax, kv_dtype, extra):
@@ -110,11 +110,11 @@ def test_ring_attention_sink(mesh_device, tokens, inputs, softmax, kv_dtype, ext
 
     program_config, compute, offset = sdpa_setup(mesh_device, q_chunk=256, k_chunk=512, reserve="row", extra=extra,
                                                  ccl_cores=2 * NUM_LINKS)  # fmt: skip
-    if softmax == "fixed_max":
+    if softmax == "score_bound":
         norm = lambda t: t[0].float().norm(dim=-1).amax(-1)  # noqa: E731  (per head)
-        c = sdpa_fixed_offset((norm(q) * norm(k)).max().item() * scale)
-        assert c <= FIXED_MAX_LIMIT, c
-        program_config.fixed_max = c
+        bound = sdpa_rounded_bound((norm(q) * norm(k)).max().item() * scale)
+        assert bound <= SDPA_SCORE_BOUND_LIMIT, bound
+        program_config.score_bound = bound
     ccl_manager = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Ring)
 
     def run(sinks):

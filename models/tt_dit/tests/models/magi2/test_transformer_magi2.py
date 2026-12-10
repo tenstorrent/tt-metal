@@ -197,7 +197,7 @@ class RefSequence:
 @GALAXY
 @pytest.mark.timeout(1500)
 @pytest.mark.parametrize("layer_idx", [pytest.param(0, id="mm"), pytest.param(2, id="single")])
-@pytest.mark.parametrize("softmax", ["fixed_max", "online"])
+@pytest.mark.parametrize("softmax", ["score_bound", "online"])
 def test_preview_attention(mesh_device, layer_idx, softmax):
     P, _ = shim.load()
     gen = torch.Generator().manual_seed(10 + layer_idx)
@@ -213,9 +213,9 @@ def test_preview_attention(mesh_device, layer_idx, softmax):
     attn = tm.PreviewAttention(layout, num_modality=nm)
     attn.load_torch_state_dict(torch_attn.state_dict())
     if softmax == "online":
-        attn.fixed_max = None
+        attn.score_bound = None
     else:
-        assert attn.fixed_max is not None, "score bound above FIXED_MAX_LIMIT"
+        assert attn.score_bound is not None, "score bound above SDPA_SCORE_BOUND_LIMIT"
     xn = attn.pre_norm.fused(tok.to_device(x), tok.masks if nm > 1 else None, dtype=ttnn.bfloat16)
     out = tok.to_host(attn(xn, tok.rope, tok.masks, tok.n))
     assert_quality(expected, out, **FLOOR)
