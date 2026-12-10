@@ -17,8 +17,9 @@ namespace ckernel::sfpu {
 // ldexp(a, b) = a * 2^b, without forming 2^b on its own. 2^b alone leaves the float range for b < -126 and
 // b >= 128 although a * 2^b can still be a normal value (a = max bfloat16, b = -127.5 gives 1.4).
 //
-// b = n + f with n = rint(b) and f in [-0.5, 0.5], and a = m * 2^(ea - 127) with m in [1, 2). m * 2^f is the only
-// rounding and stays a normal value whatever a and b are; ea - 127 and n are then added to its biased exponent, which
+// b = n + f with n = rint(b) and f in [-0.5, 0.5], and a = m * 2^(ea - 127) with m in [1, 2). m * 2^f, taken as
+// m + m * (2^f - 1) in one multiply-add so that a 2^f within half an ulp of 1 still moves m, is the only rounding and
+// stays a normal value whatever a and b are; ea - 127 and n are then added to its biased exponent, which
 // is exact. Past either end of the exponent range the result saturates to a signed inf or flushes to a signed zero, as
 // the hardware does for subnormals. 2^f is exp2's fp32 minimax polynomial.
 sfpi_inline sfpi::vFloat _sfpu_ldexp_fp32_(sfpi::vFloat a, sfpi::vFloat b) {
@@ -38,10 +39,10 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_fp32_(sfpi::vFloat a, sfpi::vFloat b) {
     r = r * f + sfpi::vConstFloatPrgm2;
     r = r * f + sfpi::vConstFloatPrgm1;
     r = r * f + sfpi::vConstFloatPrgm0;
-    r = r * f + 1.0f;
+    r = r * f;
     const sfpi::vInt shift = ea + (sfpi::as<sfpi::vInt>(t) - ROUND_TO_INT_BITS) - 127;
 
-    sfpi::vFloat result = m * r;
+    sfpi::vFloat result = m * r + m;
 
     // Zero and a flushed subnormal give a signed zero, inf and NaN stay as they are; a finite a takes its own
     // exponent and n back.
@@ -73,8 +74,9 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_fp32_(sfpi::vFloat a, sfpi::vFloat b) {
 // The bfloat16 form takes ldexp(a, b) = (a * y) * y with y = 2^(b / 2). With b clamped to [-253.5, 254], which already
 // saturates every bfloat16 a, b / 2 is in [-126.75, 127], so y is computed by exp2's bfloat16 body (its mantissa split)
 // without a's exponent ever entering it, and a * y lies between a and the result. The multiplies themselves saturate
-// to a signed inf or flush to zero, and they keep a zero or an inf a as it is. The rounding of y counts twice; with a
-// cubic for 2^u instead of exp2's quadratic the result is within one bfloat16 ulp.
+// to a signed inf or flush to zero, and keep an inf a as it is; a zero comes back as +0, so a's sign is put back.
+// The rounding of y counts twice; with a cubic for 2^u instead of exp2's quadratic the result is within one bfloat16
+// ulp.
 sfpi_inline sfpi::vFloat _sfpu_ldexp_bf16_(sfpi::vFloat a, sfpi::vFloat b) {
     // Biased as exp2 takes it, w = b / 2 + 127 is in [0.25, 254]. Below 1, y would be subnormal, which the multiplies
     // read as 0, although a * 2^-253 is normal for |a| >= 2^127. So y takes max(w, 1) and the product min(w, 1): a
@@ -94,7 +96,7 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_bf16_(sfpi::vFloat a, sfpi::vFloat b) {
     // inf, or 0 for a zero a, the limit of ldexp(0, b) over finite b. The fp32 form returns NaN for 0 * 2^inf and
     // inf * 2^-inf; a bfloat16 destination stores NaN as inf, and checking for those two cases here costs about a
     // fifth of a bfloat8_b ldexp.
-    return a * y * y * s;
+    return sfpi::copysgn(a * y * y * s, a);
 }
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>

@@ -259,10 +259,25 @@ def test_ldexp(device, ttnn_op):
 
 
 @pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
+def test_ldexp_scalar_overflow_boundary(device, ttnn_op):
+    """ldexp(±FLT_MAX, 2**-24) is past the overflow midpoint, so it rounds to ±inf although float32 2**(2**-24) is 1."""
+    flt_max = torch.finfo(torch.float32).max
+    input_a = torch.tensor([[flt_max, -flt_max, 1.0, -1.0]])
+    tt_a = to_float32_tt_tensor(input_a, device)
+    if ttnn_op.__name__.endswith("_"):
+        ttnn_op(tt_a, 2.0**-24)
+        result = ttnn.to_torch(tt_a)
+    else:
+        result = ttnn.to_torch(ttnn_op(tt_a, 2.0**-24))
+    expected = torch.tensor([[float("inf"), -float("inf"), 1.0, -1.0]])
+    assert torch.equal(result.float(), expected), f"{ttnn_op.__name__}(±FLT_MAX, 2**-24): {result}"
+
+
+@pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
 @pytest.mark.parametrize("scalar", [-0.5, 127.5, -200.25, 252.5, -251.5, -253.5, 253.75])
 def test_ldexp_scalar(device, ttnn_op, scalar):
-    """A scalar exponent: one host multiplier in [-126, 127], two or three normal factors past it (-253.5 takes three),
-    the fused kernel from |scalar| = 254. Each factor stays normal, so ldexp(2^127, -251.5) is the normal 2^-124.5."""
+    """A scalar exponent: an exact host multiply for an integer in [-126, 127], the fused kernel for any other, so
+    ldexp(2^127, -251.5) is the normal 2^-124.5."""
     input_a = binary_grid_values(dtype=torch.float32).reshape(1, -1)
     tt_a = to_float32_tt_tensor(input_a, device)
     if ttnn_op.__name__.endswith("_"):
@@ -280,8 +295,8 @@ def test_ldexp_scalar(device, ttnn_op, scalar):
 @pytest.mark.parametrize("scalar", [0.5, -0.5, 200.5, -251.5])
 @pytest.mark.parametrize("preallocated", [False, True], ids=["dtype", "output_tensor"])
 def test_ldexp_scalar_bfloat16_input_float32_output(device, scalar, preallocated):
-    """A bfloat16 input with a float32 output keeps 2**scalar and the partial products in float32, on the single
-    multiply ([-126, 127]) and the split one alike."""
+    """A bfloat16 input with a float32 output runs the fused kernel's float32 body, so nothing is rounded to
+    bfloat16 on the way."""
     # A bfloat16 value below about 2^-115 does not reach a float32 DEST as itself (ttnn.typecast to float32 shows the
     # same), so those inputs are left out here.
     input_a = binary_grid_values()
@@ -329,8 +344,10 @@ def test_ldexp_special_values(device):
     """IEEE a * 2**b for ±0, ±inf and NaN in either operand: 0 * 2**inf and inf * 2**-inf are NaN, a NaN b gives
     NaN, ldexp(x, -inf) is a signed zero for a finite x, and ldexp(±inf, b) is ±inf for any other b."""
     inf, nan = float("inf"), float("nan")
-    a_vals = torch.tensor([0.0, -0.0, 1.0, -3.0, FLOAT32_TINY, 3.0e38, inf, -inf, nan])
-    b_vals = torch.tensor([inf, -inf, nan, 0.0, -1000.0, 1000.0, -127.5, 127.5])
+    flt_max = torch.finfo(torch.float32).max
+    a_vals = torch.tensor([0.0, -0.0, 1.0, -3.0, FLOAT32_TINY, 3.0e38, flt_max, -flt_max, inf, -inf, nan])
+    # 2**-24 moves ±FLT_MAX past the overflow midpoint although float32 2**(2**-24) rounds to 1.
+    b_vals = torch.tensor([inf, -inf, nan, 0.0, -1000.0, 1000.0, -127.5, 127.5, 2.0**-24])
     input_a, input_b = pairwise_from_values(a_vals, b_vals)
     _, result = run_binary(device, ttnn.ldexp, input_a, input_b, input_dtype=ttnn.float32)
     result = _float32_result(result, "ldexp special values")

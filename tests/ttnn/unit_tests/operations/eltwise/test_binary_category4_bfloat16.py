@@ -242,6 +242,38 @@ def test_ldexp_nonfinite_exponent(device):
     )
     _assert_nonfinite_match(golden, result, "ldexp non-finite b")
     assert torch.equal(result[torch.isfinite(golden)], golden[torch.isfinite(golden)]), "ldexp non-finite b"
+    zeros = golden == 0
+    assert torch.equal(torch.signbit(result[zeros]), torch.signbit(golden[zeros])), "ldexp non-finite b: sign of zero"
+
+
+@pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
+@pytest.mark.parametrize("scalar", [float("inf"), -float("inf"), 300.0, -300.0, 253.999, 0.00390625])
+def test_ldexp_scalar_kernel_fallback(device, ttnn_op, scalar):
+    """A scalar that is not an integer in [-126, 127] runs the fused kernel. Its exponent is read as float32, so it
+    takes the float32 body and IEEE semantics, unlike the bfloat16 tensor form: 0 * 2**inf and inf * 2**-inf are NaN.
+    ldexp(±0, 253.999) stays ±0, and ldexp(max bfloat16, 1/256) rounds to inf."""
+    inf = float("inf")
+    specials = torch.tensor([0.0, -0.0, inf, -inf, torch.finfo(torch.bfloat16).max, -torch.finfo(torch.bfloat16).max])
+    input_a = torch.cat([binary_grid_values(), specials.to(torch.bfloat16)]).reshape(1, -1)
+    tt_a = to_tt_tensor(input_a, device)
+    if ttnn_op.__name__.endswith("_"):
+        ttnn_op(tt_a, scalar)
+        result = ttnn.to_torch(tt_a)
+    else:
+        result = ttnn.to_torch(ttnn_op(tt_a, scalar))
+    a = input_a.double()
+    golden = torch.where(a == 0, a * 2.0**0, a * 2.0**scalar) if scalar != inf else a * torch.tensor(inf).double()
+    if scalar == -inf:
+        golden = torch.where(torch.isinf(a), torch.full_like(a, float("nan")), torch.copysign(torch.zeros_like(a), a))
+    golden = golden.to(torch.bfloat16)
+    assert torch.equal(torch.isnan(result), torch.isnan(golden)), f"ldexp(tensor, {scalar}): NaN positions"
+    kept = ~torch.isnan(golden)
+    if (golden[kept].abs() >= UNDERFLOW_BAND).any():
+        _check_ldexp(golden[kept], result[kept], f"{ttnn_op.__name__}(tensor, {scalar})")
+    else:
+        assert torch.equal(result[kept], golden[kept]), f"ldexp(tensor, {scalar}): every result flushes or is inf"
+    zeros = golden == 0
+    assert torch.equal(torch.signbit(result[zeros]), torch.signbit(golden[zeros])), "sign of zero"
 
 
 def test_ldexp_bfloat8_b(device):
@@ -591,8 +623,8 @@ def _run_scalar(device, ttnn_op, values, scalar):
 
 
 def _check_ldexp_scalar(input_a, result, desc, scalar):
-    # A scalar exponent is a multiply by 2**scalar computed on the host, split into two or three normal factors past
-    # [-126, 127], and the fused kernel from |scalar| = 254; all are checked against the exactly rounded product.
+    # An integer scalar exponent in [-126, 127] is an exact multiply by 2**scalar on the host; any other runs the fused
+    # kernel. Both are checked against the exactly rounded product.
     _check_ldexp(_ldexp_exact(input_a, torch.tensor(scalar)), result, desc)
 
 
