@@ -10,12 +10,12 @@ run_galaxy_4x4.sh picks the layout through TT_MESH_GRAPH_DESC_PATH, one pytest p
               leaves its ring links unused: the tray half covers it)
 Each cell is one model at the stage's 2560-token chunk (640 rows per SP chip, four TP groups of four side by side),
 SP on either axis, production precision and fabric packet payload:
-- test_galaxy_4x4: Linear along the TP axis, and Ring where the fabric wraps it. Accuracy over the chunk schedule, then
+- test_galaxy_4x4: accuracy over the chunk schedule (the TP topology is the fabric's: a ring where it wraps the TP
+  axis, else a line), then
   a captured trace replayed and checked; the device time of back-to-back replays is logged as INDEXER-FUSED-PERF where
   the real-time profiler is active (no gate yet).
 - test_galaxy_4x4_row_blocks: the layout's last fabric's cells at the 40960-token chunk (10240 rows per SP chip, more
   than one row block), accuracy over the chunk schedule.
-- test_galaxy_4x4_ring_refused: Ring along a TP axis the fabric does not wrap is refused.
 Without a 4x4 descriptor every test skips.
 """
 
@@ -68,8 +68,8 @@ _LAYOUT = layout()
 _NO_LAYOUT = pytest.mark.skip(reason="needs TT_MESH_GRAPH_DESC_PATH naming a 4x4 Galaxy descriptor (run_galaxy_4x4.sh)")
 
 
-def _cells(refused, last_fabric_only=False):
-    """Runnable cells (refused=False) or Ring refusals (refused=True) of the current layout."""
+def _cells(last_fabric_only=False):
+    """The current layout's cells: each fabric, model and SP axis."""
     name, fabrics = LAYOUTS.get(_LAYOUT, ("none", LAYOUTS[("RING", "RING")][1]))
     if last_fabric_only:
         fabrics = fabrics[-1:]
@@ -77,35 +77,27 @@ def _cells(refused, last_fabric_only=False):
     cases = []
     for fabric in fabrics:
         for model, (_, variant) in MODELS.items():
-            if refused and model != "kimi_k3_1":
-                continue
             for sp_axis in (0, 1):
-                wraps = tp_axis_of(sp_axis) in FABRIC_WRAP_AXES[fabric]
-                for topology in (ttnn.Topology.Linear, ttnn.Topology.Ring):
-                    is_refused = topology == ttnn.Topology.Ring and not wraps
-                    if is_refused != refused:
-                        continue
-                    axes = {
-                        "dtype": ttnn.bfloat16,
-                        "weight_dtype": ttnn.bfloat8_b,
-                        "layout": ttnn.TILE_LAYOUT,
-                        "variant": variant,
-                        "fp32_dest_acc_en": True,
-                        "sp_axis": sp_axis,
-                        "topology": topology,
-                        "num_links": 2,
-                    }
-                    cases.append(
-                        pytest.param(
-                            fabric,
-                            model_fabric_payload(model),
-                            MESH,
-                            model,
-                            axes,
-                            marks=marks,
-                            id=f"{name}-{str(fabric).split('.')[-1]}-{model}-sp{sp_axis}-{topology.name.lower()}",
-                        )
+                axes = {
+                    "dtype": ttnn.bfloat16,
+                    "weight_dtype": ttnn.bfloat8_b,
+                    "layout": ttnn.TILE_LAYOUT,
+                    "variant": variant,
+                    "fp32_dest_acc_en": True,
+                    "sp_axis": sp_axis,
+                    "num_links": 2,
+                }
+                cases.append(
+                    pytest.param(
+                        fabric,
+                        model_fabric_payload(model),
+                        MESH,
+                        model,
+                        axes,
+                        marks=marks,
+                        id=f"{name}-{str(fabric).split('.')[-1]}-{model}-sp{sp_axis}",
                     )
+                )
     return cases
 
 
@@ -117,7 +109,7 @@ def mesh_device(indexer_fused_mesh):
 @skip_with_llk_assert("LLK asserts perturb kernel timing")
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.trace_region
-@pytest.mark.parametrize("fabric_config,fabric_payload,mesh_shape,model,axes", _cells(refused=False))
+@pytest.mark.parametrize("fabric_config,fabric_payload,mesh_shape,model,axes", _cells())
 def test_galaxy_4x4(fabric_config, fabric_payload, mesh_shape, model, axes, mesh_device):
     assert ttnn.get_fabric_config(mesh_device) == fabric_config
     case = IndexerCase(MODELS[model][0], mesh_device=mesh_device, **axes)
@@ -127,10 +119,8 @@ def test_galaxy_4x4(fabric_config, fabric_payload, mesh_shape, model, axes, mesh
         case.check(case.call(), chunk, before)
     case.load_chunk(0)
     before = case.read_cache()
-    what = (
-        f"galaxy 4x4 {LAYOUTS[_LAYOUT][0]} {str(fabric_config).split('.')[-1]} sp{axes['sp_axis']} "
-        f"tp-{axes['topology'].name.lower()} {model}"
-    )
+    tp = "ring" if tp_axis_of(axes["sp_axis"]) in FABRIC_WRAP_AXES[fabric_config] else "linear"
+    what = f"galaxy 4x4 {LAYOUTS[_LAYOUT][0]} {str(fabric_config).split('.')[-1]} sp{axes['sp_axis']} tp-{tp} {model}"
     if not ttnn.device.IsProgramRealtimeProfilerActive():
         tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
         traced = case.call()
@@ -153,9 +143,7 @@ def test_galaxy_4x4(fabric_config, fabric_payload, mesh_shape, model, axes, mesh
 ROW_BLOCK_ROWS = 10240  # the 40960-token stage chunk per SP chip
 
 
-@pytest.mark.parametrize(
-    "fabric_config,fabric_payload,mesh_shape,model,axes", _cells(refused=False, last_fabric_only=True)
-)
+@pytest.mark.parametrize("fabric_config,fabric_payload,mesh_shape,model,axes", _cells(last_fabric_only=True))
 def test_galaxy_4x4_row_blocks(fabric_config, fabric_payload, mesh_shape, model, axes, mesh_device):
     assert ttnn.get_fabric_config(mesh_device) == fabric_config
     (hidden, wq_b), _ = MODELS[model]
@@ -164,11 +152,3 @@ def test_galaxy_4x4_row_blocks(fabric_config, fabric_payload, mesh_shape, model,
         case.load_chunk(chunk)
         before = case.read_cache()
         case.check(case.call(), chunk, before)
-
-
-@pytest.mark.parametrize("fabric_config,fabric_payload,mesh_shape,model,axes", _cells(refused=True))
-def test_galaxy_4x4_ring_refused(fabric_config, fabric_payload, mesh_shape, model, axes, mesh_device, expect_error):
-    assert ttnn.get_fabric_config(mesh_device) == fabric_config
-    case = IndexerCase(MODELS[model][0], mesh_device=mesh_device, **axes)
-    with expect_error(ValueError, "topology=Ring needs a fabric that wraps the TP axis"):
-        case.call()

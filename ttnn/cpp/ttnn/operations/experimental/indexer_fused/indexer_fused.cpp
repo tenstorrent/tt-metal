@@ -3,25 +3,25 @@
 
 #include "indexer_fused.hpp"
 
+#include <algorithm>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <variant>
 
-#include <enchantum/enchantum.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/indestructible.hpp>
 
 #include "device/indexer_fused_device_operation.hpp"
 #include "device/indexer_fused_program_factory.hpp"
-#include "ttnn/operations/ccl/ccl_common.hpp"
+#include "device/kernels/indexer_fused_roles.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::experimental {
@@ -29,7 +29,6 @@ namespace ttnn::experimental {
 namespace {
 
 using namespace operations::experimental::indexer_fused;
-using tt::tt_fabric::Topology;
 using tt::tt_metal::BufferType;
 using tt::tt_metal::TensorMemoryLayout;
 
@@ -37,7 +36,7 @@ constexpr const char* kRopeKeys[] = {"cos_matrix", "sin_matrix", "trans_matrix"}
 
 struct Resolved {
     IndexerFusedParams params;
-    const planner::Plan* plan = nullptr;
+    std::shared_ptr<const planner::Plan> plan;
     tt::tt_metal::distributed::MeshDevice* mesh = nullptr;
     std::optional<Tensor> cos, sin, trans;
 };
@@ -137,24 +136,72 @@ Positions resolve_positions(
     return p;
 }
 
-// The resources must be this mesh's: the mailbox's spec follows the mesh's grid, the counters sit on its A region and
-// port row.
-void check_resources(const IndexerFusedResources& res, const tt::tt_metal::distributed::MeshDevice* mesh) {
-    const auto on_mesh = [mesh](const tt::tt_metal::GlobalSemaphore& sem, const CoreRangeSet& cores) {
-        return sem.device() == static_cast<const tt::tt_metal::IDevice*>(mesh) &&
-               std::get<0>(sem.attribute_values()) == cores;
-    };
-    namespace op = operations::experimental::indexer_fused;
-    const CoreRangeSet a_region = op::resources_a_region(*mesh);
-    const BufferType type = res.mailbox.memory_config().buffer_type();
-    bool ok = res.mailbox.device() == mesh && (type == BufferType::L1 || type == BufferType::L1_SMALL) &&
-              res.mailbox.tensor_spec() == op::resources_mailbox_spec(*mesh, type) &&
-              on_mesh(res.ready, op::resources_port_row(*mesh));
-    for (const auto& sem : res.arrive) {
-        ok = ok && on_mesh(sem, a_region);
+// Host-int positions with RoPE: SP chip s reads the tile-rows of its table shard from update_rows(kv, S, sp, s) / 32
+// on, S / 32 of them (the reader and the qr injector). Both tables must hold the furthest.
+void check_rope_rows(const planner::Plan& plan, uint32_t kv, const Tensor& cos, const Tensor& sin) {
+    uint32_t need = 0;
+    for (uint32_t s = 0; s < plan.sp; ++s) {
+        const uint32_t first = ::indexer_fused::update_rows(kv, plan.in.S, plan.sp, s) / tt::constants::TILE_HEIGHT;
+        need = std::max(need, first * tt::constants::TILE_HEIGHT + plan.in.S);
     }
-    if (!ok) {
-        value_error("indexer_fused: resources must come from indexer_fused_resources on the mesh of hidden_states");
+    for (const auto& [name, t] : {std::pair<const char*, const Tensor*>{"cos_matrix", &cos}, {"sin_matrix", &sin}}) {
+        const uint32_t rows = t->logical_shape()[-2];
+        if (rows < need) {
+            value_error(fmt::format(
+                "indexer_fused: {} has {} rows a chip; kv_actual_global={} reads up to row {}", name, rows, kv, need));
+        }
+    }
+}
+
+// Host-int positions: the writer writes global positions [kv, min(ceil32(valid), kv + sp * S)) at chip-local cache row
+// (pos / (sp * S)) * w + pos % w, w = S / G (indexer_fused_writer.cpp). The highest of those rows must be in the cache.
+void check_cache_rows(const planner::Plan& plan, uint32_t kv, uint32_t valid, const Tensor& cache) {
+    if (kv > valid) {
+        value_error(fmt::format("indexer_fused: kv_actual_global={} must not exceed valid_global={}", kv, valid));
+    }
+    const uint32_t chunk = plan.sp * plan.in.S;
+    const uint32_t w = plan.in.S / plan.G;
+    const uint32_t end = std::min(
+        (valid + tt::constants::TILE_HEIGHT - 1) / tt::constants::TILE_HEIGHT * tt::constants::TILE_HEIGHT, kv + chunk);
+    if (end <= kv) {
+        return;
+    }
+    const auto local_row = [&](uint32_t pos) { return (pos / chunk) * w + pos % w; };
+    const uint32_t last = end - 1;
+    uint32_t top = local_row(last);
+    // Within a chunk the row grows with pos % w: the last position before `last` that ends a w-row slice sits higher.
+    const uint32_t back = last % w + 1;
+    if (back < w && last >= kv + back) {
+        top = std::max(top, local_row(last - back));
+    }
+    const uint32_t rows = cache.logical_shape()[2];
+    if (top >= rows) {
+        value_error(fmt::format(
+            "indexer_fused: valid_global={} writes chip-local cache row {}, past the index cache's {} rows a chip "
+            "(positions [{}, {}))",
+            valid,
+            top,
+            rows,
+            kv,
+            end));
+    }
+}
+
+// The ready_semaphore must be this mesh's, in L1 or L1_SMALL, on (at least) the ports the plan puts on row 0: a
+// neighbour's port increments it at the same address on this chip's ports.
+void check_ready_semaphore(
+    const tt::tt_metal::GlobalSemaphore& sem,
+    const tt::tt_metal::distributed::MeshDevice* mesh,
+    const CoreRangeSet& ports) {
+    const auto [cores, type] = sem.attribute_values();
+    if (sem.device() != static_cast<const tt::tt_metal::IDevice*>(mesh) ||
+        (type != BufferType::L1 && type != BufferType::L1_SMALL) || !cores.contains(ports)) {
+        value_error(fmt::format(
+            "indexer_fused: ready_semaphore must be a GlobalSemaphore of the mesh of hidden_states, in L1 or L1_SMALL, "
+            "on cores covering the ports {} (got {} on {})",
+            ports.str(),
+            type,
+            cores.str()));
     }
 }
 
@@ -165,7 +212,7 @@ planner::Blocking blocking_for(
     const planner::PlanInputs& in,
     uint32_t mesh_id,
     std::optional<uint32_t> row_blocks) {
-    static ttsl::Indestructible<std::map<std::vector<uint32_t>, planner::Blocking>> cache;
+    static ttsl::Indestructible<planner::LruCache<planner::Blocking>> cache(planner::kCacheCapacity);
     static std::mutex lock;
     const std::vector<uint32_t> key{
         mesh_id,
@@ -191,11 +238,11 @@ planner::Blocking blocking_for(
     const uint64_t free_l1 = l1_top > l1_base ? l1_top - l1_base : 0;
     const std::lock_guard guard(lock);
     auto& map = cache.get();
-    if (const auto it = map.find(key); it != map.end() && planner::blocking_fits(in, it->second, free_l1)) {
-        return it->second;
+    if (const planner::Blocking* hit = map.find(key); hit != nullptr && planner::blocking_fits(in, *hit, free_l1)) {
+        return *hit;
     }
     const planner::Blocking b = planner::solve_blocking(in, free_l1, row_blocks);
-    map.insert_or_assign(key, b);
+    map.insert(key, b);
     return b;
 }
 
@@ -215,11 +262,10 @@ Resolved resolve(
     double epsilon,
     const std::optional<std::map<std::string, Tensor>>& rope_tensors,
     const std::optional<Tensor>& rotation,
-    Topology topology,
     std::optional<int32_t> num_links,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     std::optional<int32_t> row_blocks,
-    const IndexerFusedResources& resources) {
+    const tt::tt_metal::GlobalSemaphore& ready_semaphore) {
     if ((sp_axis != 0 && sp_axis != 1) || tp_axis != 1 - sp_axis) {
         value_error(
             fmt::format("indexer_fused: tp_axis must be 1 - sp_axis, got sp_axis={}, tp_axis={}", sp_axis, tp_axis));
@@ -249,8 +295,9 @@ Resolved resolve(
         value_error(
             fmt::format("indexer_fused: the TP group (mesh axis {}) needs at least 2 devices, got {}", tp_axis, G));
     }
-    const bool ring = topology == Topology::Ring && G >= 3;
-    const uint32_t l_disc = planner::discover_links(*mesh, static_cast<uint32_t>(sp_axis), ring);
+    const planner::TpFabric tp_fabric = planner::discover_tp_fabric(*mesh, static_cast<uint32_t>(sp_axis));
+    const bool ring = tp_fabric.ring;
+    const uint32_t l_disc = tp_fabric.links;
     const int64_t links = num_links.has_value() ? *num_links : std::min<int64_t>(l_disc, 2);
 
     refuse_unless(hidden_states.dtype() == DataType::BFLOAT16, "dtype", hidden_states.dtype(), "[BFLOAT16]");
@@ -260,21 +307,6 @@ Resolved resolve(
         wq_b.dtype(),
         "[BFLOAT8_B, BFLOAT16]");
     refuse_unless(hidden_states.layout() == Layout::TILE, "layout", hidden_states.layout(), "[TILE]");
-    refuse_unless(
-        topology == Topology::Linear || topology == Topology::Ring,
-        "topology",
-        static_cast<int>(topology),
-        "[Linear, Ring]");
-    if (ring) {
-        const auto fabric_config = tt::tt_fabric::GetFabricConfig(*mesh);
-        if (ttnn::ccl::get_axis_topology(*mesh, fabric_config, tp_axis) != Topology::Ring) {
-            value_error(fmt::format(
-                "indexer_fused: topology=Ring needs a fabric that wraps the TP axis (mesh axis {}) with its closing "
-                "link wired; {} does not, use Linear",
-                tp_axis,
-                enchantum::to_string(fabric_config)));
-        }
-    }
     refuse_unless(links == 1 || links == 2, "num_links", links, "[1, 2]");
     refuse_unless(fp32_dest_acc_en, "fp32_dest_acc_en", fp32_dest_acc_en, "[True]");
     refuse_unless(
@@ -452,14 +484,6 @@ Resolved resolve(
         .mesh_rows = mesh_shape[0],
         .mesh_cols = mesh_shape[1],
     };
-    check_resources(resources, mesh);
-    const auto addr = [](const tt::tt_metal::GlobalSemaphore& sem) { return static_cast<uint32_t>(sem.address()); };
-    r.params.arrive_k_fwd_addr = addr(resources.arrive[0]);
-    r.params.arrive_k_bwd_addr = addr(resources.arrive[1]);
-    r.params.arrive_w_fwd_addr = addr(resources.arrive[2]);
-    r.params.arrive_w_bwd_addr = addr(resources.arrive[3]);
-    r.params.ready_addr = static_cast<uint32_t>(resources.ready.address());
-    r.params.mailbox_addr = static_cast<uint32_t>(resources.mailbox.buffer()->address());
     const planner::PlanInputs inputs =
         plan_inputs_of(r.params, hidden_states, qr, wk, wq_b, weights_proj, k_norm_weight);
     const planner::Blocking blocking = blocking_for(
@@ -471,7 +495,9 @@ Resolved resolve(
     r.params.rope_rows = blocking.rope_rows;
     r.params.depth_wp = blocking.depth_wp;
     r.params.row_blocks = blocking.row_blocks;
-    r.plan = &planner::plan_for(inputs, blocking);
+    r.plan = planner::plan_for(inputs, blocking);
+    check_ready_semaphore(ready_semaphore, mesh, r.plan->ports_crs);
+    r.params.ready_addr = static_cast<uint32_t>(ready_semaphore.address());
     if (!rope) {
         refuse_unless(
             planner::largest_divisor_le(r.plan->C, planner::kQSubblockDestLimit) == r.plan->C,
@@ -496,7 +522,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
     const IndexerFusedPosition& slot_idx,
     const IndexerFusedPosition& kv_actual_global,
     const IndexerFusedPosition& valid_global,
-    const IndexerFusedResources& resources,
+    const tt::tt_metal::GlobalSemaphore& ready_semaphore,
     int32_t layer_idx,
     int32_t num_layers,
     int32_t sp_axis,
@@ -504,7 +530,6 @@ std::tuple<Tensor, Tensor> indexer_fused(
     double epsilon,
     const std::optional<std::map<std::string, Tensor>>& rope_tensors,
     const std::optional<Tensor>& rotation,
-    tt::tt_fabric::Topology topology,
     std::optional<int32_t> num_links,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
@@ -525,11 +550,10 @@ std::tuple<Tensor, Tensor> indexer_fused(
         epsilon,
         rope_tensors,
         rotation,
-        topology,
         num_links,
         compute_kernel_config,
         row_blocks,
-        resources);
+        ready_semaphore);
     std::optional<Tensor> q_output;
     std::optional<Tensor> weights_output;
     if (output_tensors.has_value()) {
@@ -541,13 +565,17 @@ std::tuple<Tensor, Tensor> indexer_fused(
         weights_output = (*output_tensors)[1];
     }
     const Positions positions = resolve_positions(r.mesh, slot_idx, kv_actual_global, valid_global);
-    // A host-int slot is checked here; a position tensor is read on device, like the chain's metadata.
+    // Host-int positions are checked here; position tensors are read on device, like the chain's metadata.
     if (positions.scalar) {
         const uint32_t users = index_kv_cache.logical_shape()[0] / static_cast<uint32_t>(num_layers);
         if (positions.slot_value >= users) {
             value_error(fmt::format(
                 "indexer_fused: slot_idx={} must be below the index cache's {} users", positions.slot_value, users));
         }
+        if (r.cos.has_value()) {
+            check_rope_rows(*r.plan, positions.kv_value, *r.cos, *r.sin);
+        }
+        check_cache_rows(*r.plan, positions.kv_value, positions.valid_value, index_kv_cache);
     }
     IndexerFusedParams params = r.params;
     params.pos_scalar = positions.scalar;
@@ -572,20 +600,9 @@ std::tuple<Tensor, Tensor> indexer_fused(
         .rotation = rotation,
         .q_output = q_output,
         .weights_output = weights_output,
-        .mailbox = resources.mailbox,
     };
     auto outputs = ttnn::prim::indexer_fused(params, inputs);
     return {outputs[0], outputs[1]};
-}
-
-IndexerFusedResources indexer_fused_resources(
-    tt::tt_metal::distributed::MeshDevice& mesh_device, BufferType buffer_type) {
-    refuse_unless(mesh_device.arch() == tt::ARCH::BLACKHOLE, "arch", mesh_device.arch(), "[BLACKHOLE]");
-    if (buffer_type != BufferType::L1 && buffer_type != BufferType::L1_SMALL) {
-        value_error(fmt::format(
-            "indexer_fused_resources: buffer_type={} not supported; supported: [L1, L1_SMALL]", buffer_type));
-    }
-    return operations::experimental::indexer_fused::create_resources(mesh_device, buffer_type);
 }
 
 }  // namespace ttnn::experimental

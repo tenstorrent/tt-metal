@@ -7,8 +7,13 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <list>
+#include <map>
+#include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -43,7 +48,6 @@ constexpr uint32_t kRopeK = 6;
 constexpr uint32_t kTileRowTiles = kHeadDim / tt::constants::TILE_WIDTH;  // tiles of one 128-wide row
 constexpr uint32_t kRopeTiles = kTileRowTiles * kTileRowTiles;            // rotation: 4 x 4 tiles
 constexpr uint32_t kRopeExtTiles = kRopeK * kTileRowTiles;                // [T@Rot rows 0..1 ; Rot]: ROPE_K x 4 tiles
-constexpr uint32_t kMailboxSlotBytes = 16;
 constexpr uint32_t kMetaStride = 64;
 constexpr uint32_t kDescBytes = 32;
 constexpr uint32_t kL1Reserve = 64 * 1024;
@@ -118,7 +122,7 @@ struct Plan {
     std::vector<tt::tt_metal::CoreCoord> kw_senders;
     std::vector<tt::tt_metal::CoreCoord> ports;  // index port_index(d, l) = 2 * l + d
     tt::tt_metal::CoreRangeSet ports_crs;
-    uint32_t mailbox_slots, slot_tiles;
+    uint32_t mailbox_slots, slot_tiles;  // mailbox_slots: cells one port serves at most (its cb_sync mailbox)
     // (rows per chunk, chunks in flight) of cb_q_out / the cos-sin stream (q_out_chunks)
     uint32_t q_out_rows, q_out_depth;
 
@@ -143,24 +147,66 @@ std::vector<CbSpec> q_cbs(const Plan& plan, uint32_t kb_q, uint32_t rope_rows, u
 // Every A-group CB at (depth_wp, row_blocks), the exchange CBs aside.
 std::vector<CbSpec> a_cbs(const Plan& plan, uint32_t depth_wp, uint32_t row_blocks);
 
-// The exchange CBs (cb_kw_send, then the landing zones LAND_K_FWD .. LAND_W_BWD), the program's first CBs on the A
-// group and the ports: they sit at the same L1 address on every core of every chip, so a port reads a cell's send
-// entries and writes a neighbour's landing zone at its own CB's address.
+// The exchange CBs (cb_kw_send, the landing zones LAND_K_FWD .. LAND_W_BWD, then cb_sync: the A cells' arrival
+// counters and the ports' mailbox), the program's first CBs on the A group and the ports: they sit at the same L1
+// address on every core of every chip, so a port reads a cell's send entries, writes a neighbour's landing zone and
+// bumps its arrival counter at its own CB's address.
 std::vector<CbSpec> exchange_cbs(const Plan& plan, uint32_t row_blocks);
 
 // The port CBs (stage, descriptors, per-block tables), after the exchange CBs on the ports.
 std::vector<CbSpec> port_cbs(const Plan& plan, uint32_t row_blocks);
 
-// Blocking solved against `free_l1` (largest contiguous free L1 bytes per bank, after the per-mesh resources are
-// allocated), in `row_blocks` row blocks when given (it must divide Rb), else in the fewest that fit: throws
-// std::invalid_argument when the Q block or the A band does not fit.
+// Blocking solved against `free_l1` (largest contiguous free L1 bytes per bank, below everything allocated), in
+// `row_blocks` row blocks when given (it must divide Rb), else in the fewest that fit: throws std::invalid_argument
+// when the Q block or the A band does not fit.
 Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1, std::optional<uint32_t> row_blocks);
 
 // Whether a solved blocking still fits `free_l1`.
 bool blocking_fits(const PlanInputs& inputs, const Blocking& blocking, uint64_t free_l1);
 
-// The memoized plan of (inputs, blocking).
-const Plan& plan_for(const PlanInputs& inputs, const Blocking& blocking);
+// The memoized plan of (inputs, blocking), shared: an eviction does not free a plan a call still holds.
+std::shared_ptr<const Plan> plan_for(const PlanInputs& inputs, const Blocking& blocking);
+
+// The op's process-wide caches (plans, blockings, TP fabrics) hold at most kCacheCapacity entries each: past it the
+// least recently used goes, so a long-lived process stays bounded. Not thread-safe: callers hold their own lock.
+inline constexpr size_t kCacheCapacity = 256;
+
+template <typename Value>
+class LruCache {
+public:
+    explicit LruCache(size_t capacity) : capacity_(capacity) {}
+
+    // The value under key, now the most recently used, or nullptr.
+    Value* find(const std::vector<uint32_t>& key) {
+        const auto it = index_.find(key);
+        if (it == index_.end()) {
+            return nullptr;
+        }
+        order_.splice(order_.begin(), order_, it->second);
+        return &it->second->second;
+    }
+
+    // Stores value under key as the most recently used; past capacity the least recently used entry goes.
+    Value& insert(const std::vector<uint32_t>& key, Value value) {
+        if (Value* held = find(key)) {
+            *held = std::move(value);
+            return *held;
+        }
+        order_.emplace_front(key, std::move(value));
+        index_.emplace(key, order_.begin());
+        if (order_.size() > capacity_) {
+            index_.erase(order_.back().first);
+            order_.pop_back();
+        }
+        return order_.front().second;
+    }
+
+private:
+    using Entry = std::pair<std::vector<uint32_t>, Value>;
+    size_t capacity_;
+    std::list<Entry> order_;
+    std::map<std::vector<uint32_t>, typename std::list<Entry>::iterator> index_;
+};
 
 // The largest divisor of n at most cap (1 when none larger); TT_FATALs on a zero argument.
 uint32_t largest_divisor_le(uint32_t n, uint32_t cap);
@@ -168,9 +214,15 @@ uint32_t largest_divisor_le(uint32_t n, uint32_t cap);
 // The cores as merged rectangles.
 tt::tt_metal::CoreRangeSet merged(const std::vector<tt::tt_metal::CoreCoord>& cores);
 
-// Links usable on every hop of every TP group (discover_links), memoized per (mesh id, shape,
-// sp_axis, ring). Throws std::invalid_argument when a needed hop has no route or no link.
-uint32_t discover_links(const tt::tt_metal::distributed::MeshDevice& mesh, uint32_t sp_axis, bool ring);
+// The TP groups' fabric: ring when the open fabric wraps the TP axis with its closing link wired
+// (ccl::get_axis_topology; a group of 2 never rings), and the links usable on every hop of every group.
+struct TpFabric {
+    bool ring = false;
+    uint32_t links = 0;
+};
+// Memoized per (mesh id, shape, sp_axis) (an LruCache). Throws std::invalid_argument when a needed hop has no route or
+// no link.
+TpFabric discover_tp_fabric(const tt::tt_metal::distributed::MeshDevice& mesh, uint32_t sp_axis);
 
 // (s, t) of a mesh coordinate (row, col) for this sp_axis.
 std::array<uint32_t, 2> st_of(uint32_t row, uint32_t col, uint32_t sp_axis);

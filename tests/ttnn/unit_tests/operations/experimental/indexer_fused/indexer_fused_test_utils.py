@@ -107,25 +107,16 @@ def wrap_axes():
     return _KNOWN_WRAP_AXES.get(system_mesh_shape(), ())
 
 
-def topology_feasible(topology, tp_axis, mesh_shape=None, fabric_config=FABRIC_CONFIG):
-    """None if this cluster can run the TP collectives as `topology` along `tp_axis`, else why not.
-
-    A cell is emitted only if it exercises a DISTINCT topology on this cluster: a 2-device ring
-    is the same link pair as a 2-device line. A ring needs a wrap along tp_axis: a physical wrap
-    link, or the box's snake ring opened as one of ring_mock_meshes(), and a fabric that wraps tp_axis.
-    """
+def expected_topology(tp_axis, mesh_shape=None, fabric_config=FABRIC_CONFIG):
+    """The TP topology the open fabric gives along tp_axis (ccl get_axis_topology), as the op derives it: Ring needs a
+    group of 3 or more, a wrap along tp_axis on this cluster (a physical wrap link, or the box's snake ring opened as
+    one of ring_mock_meshes()) and a fabric that wraps tp_axis; else Linear. For ops that still take a topology (the
+    unfused chain) and for picking a TP ring of 4."""
     shape = mesh_shape or system_mesh_shape()
-    size = shape[tp_axis]
-    if size < 2:
-        return f"tp_axis={tp_axis} has size {size}; nothing to reduce"
-    if topology == ttnn.Topology.Ring:
-        if size < 3:
-            return f"tp_axis={tp_axis} has size {size}; a 2-device ring is the line"
-        if tp_axis not in wrap_axes() and (tuple(shape), tp_axis) not in ring_mock_meshes():
-            return f"tp_axis={tp_axis} has no wrap link on this cluster"
-        if tp_axis not in FABRIC_WRAP_AXES[fabric_config]:
-            return f"{fabric_config} does not wrap tp_axis={tp_axis}"
-    return None
+    closes = tp_axis in wrap_axes() or (tuple(shape), tp_axis) in ring_mock_meshes()
+    if shape[tp_axis] >= 3 and closes and tp_axis in FABRIC_WRAP_AXES[fabric_config]:
+        return ttnn.Topology.Ring
+    return ttnn.Topology.Linear
 
 
 def ring_mock_meshes():
@@ -174,14 +165,13 @@ def derived_shapes(inputs, G):
     }
 
 
-def cell_feasible(inputs, axes, mesh_shape=None, fabric_config=FABRIC_CONFIG):
-    """None if this cluster can run the cell, else why not: the TP collectives' topology along tp_axis under
-    fabric_config, and the sequence splitting into whole tiles per TP rank."""
+def cell_feasible(inputs, axes, mesh_shape=None):
+    """None if this cluster can run the cell, else why not: a TP group of 2 or more, and the sequence splitting into
+    whole tiles per TP rank."""
     mesh_shape = tuple(mesh_shape or system_mesh_shape())
-    why = topology_feasible(axes["topology"], tp_axis_of(axes["sp_axis"]), mesh_shape, fabric_config)
-    if why is not None:
-        return why
     _, G = group_sizes(mesh_shape, axes["sp_axis"])
+    if G < 2:
+        return f"tp_axis={tp_axis_of(axes['sp_axis'])} has size {G}; nothing to reduce"
     S = inputs[0][2]
     if S % (TILE * G):
         return f"{S} rows per SP chip do not split into whole tiles over a TP group of {G}"
@@ -260,6 +250,14 @@ def hadamard(dim=D):
     while m.shape[0] < dim:
         m = torch.cat((torch.cat((m, m), dim=1), torch.cat((m, -m), dim=1)), dim=0)
     return (m * dim**-0.5).to(torch.bfloat16)
+
+
+def random_orthogonal(dim=D, seed=0):
+    """A random orthonormal matrix (QR of a Gaussian one, signs fixed): not symmetric, unlike the Sylvester Hadamard, so
+    a case with it tells the rotation from its transpose and catches a rotation the op ignores."""
+    g = torch.Generator().manual_seed(seed)
+    q, r = torch.linalg.qr(torch.randn(dim, dim, generator=g, dtype=torch.float64))
+    return (q * torch.sign(torch.diagonal(r))).to(torch.bfloat16)
 
 
 def pytorch_indexer_fused(
@@ -477,6 +475,19 @@ def set_position(tensor, value, mesh_device):
     ttnn.copy_host_to_device_tensor(_position_host(value, mesh_device), tensor)
 
 
+def create_ready_semaphore(mesh_device, cores=None):
+    """indexer_fused's ready_semaphore as a model's CCL setup makes it: a plain global semaphore on the full worker grid
+    (or `cores`), in L1_SMALL when the mesh has any, zeroed on every chip before the first call."""
+    if cores is None:
+        grid = mesh_device.compute_with_storage_grid_size()
+        cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+    l1_small = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1_SMALL).total_bytes_per_bank > 0
+    buffer_type = ttnn.BufferType.L1_SMALL if l1_small else ttnn.BufferType.L1
+    semaphore = ttnn.create_global_semaphore(mesh_device, cores, 0, buffer_type)
+    ttnn.synchronize_device(mesh_device)
+    return semaphore
+
+
 def quantize_like_device(t, dtype):
     """The tensor as the device will hold it (block-float rounding), so the reference measures the op, not the input
     format."""
@@ -688,7 +699,6 @@ class IndexerCase:
         variant,
         fp32_dest_acc_en,
         sp_axis,
-        topology,
         num_links,
         mesh_device,
         extras=None,
@@ -714,7 +724,7 @@ class IndexerCase:
         self.slot = self.extras.get("slot", SLOT)
         self.layer = self.extras.get("layer", LAYER)
         # NoPE (Kimi K3.1) normalizes keys with its rms_norm_eps; GLM-5.3 / DeepSeek-V3.2 with 1e-6.
-        self.epsilon = 1e-5 if variant == "nope" else 1e-6
+        self.epsilon = self.extras.get("epsilon", 1e-5 if variant == "nope" else 1e-6)
 
         # TP slices of the hidden dim: wk / weights_proj differ per TP rank and repeat along SP, as the models shard
         # them. The 1 / sqrt(G * Hs) scale keeps each group sum near unit scale.
@@ -737,7 +747,9 @@ class IndexerCase:
         self.rotation = None
         if variant == "rope_hadamard":
             self.rope = rope_tables(ROPE_CHUNKS * self.chunk_global)
-            self.rotation = hadamard()
+            self.rotation = (
+                random_orthogonal(seed=self.seed + 600) if self.extras.get("rotation") == "orthogonal" else hadamard()
+            )
         elif variant != "nope":
             raise ValueError(f"unknown variant {variant!r}")
 
@@ -746,7 +758,7 @@ class IndexerCase:
             _randn((R, C, NUM_USERS * NUM_LAYERS, 1, rows_local, D), self.seed + 500), ttnn.bfloat8_b
         )
 
-        self.resources = ttnn.experimental.indexer_fused_resources(mesh_device)
+        self.ready_semaphore = create_ready_semaphore(mesh_device)
         self.hidden = self._hidden(0)
         self.qr = self._qr(0)
         with oom_guard("inputs"):
@@ -766,6 +778,7 @@ class IndexerCase:
                 self.tt_rotation = create_ttnn_replicated(
                     self.rotation.reshape(1, 1, D, D), mesh_device, dtype=ttnn.bfloat16
                 )
+            self.cache_init = cache_init  # (a second cache from it: test_matches_unfused_chain)
             self.tt_cache = create_index_cache(cache_init, mesh_device)
             kv, valid = self.schedule[0]
             self.tt_slot = create_position(self.slot, mesh_device)
@@ -778,11 +791,16 @@ class IndexerCase:
             math_approx_mode=False,
             fp32_dest_acc_en=fp32_dest_acc_en,
         )
-        self.topology, self.num_links = topology, num_links
+        self.num_links = num_links
 
     def _hidden(self, chunk):
         R, C = self.mesh_shape
-        return _randn((R, C, *self.shapes["hidden_states"]), self.seed + 10 * chunk + 1).to(torch.bfloat16)
+        hidden = _randn((R, C, *self.shapes["hidden_states"]), self.seed + 10 * chunk + 1)
+        # extras key_row_scale: every 4th row scaled down, so its key row's variance is near scale**2 (a LayerNorm
+        # whose epsilon matters there)
+        if "key_row_scale" in self.extras:
+            hidden[..., ::4, :] *= self.extras["key_row_scale"]
+        return hidden.to(torch.bfloat16)
 
     def _qr(self, chunk):
         R, C = self.mesh_shape
@@ -846,7 +864,6 @@ class IndexerCase:
             epsilon=self.epsilon,
             rope_tensors=self.tt_rope,
             rotation=self.tt_rotation,
-            topology=self.topology,
             num_links=self.num_links,
             compute_kernel_config=self.compute_kernel_config,
         )
@@ -865,7 +882,7 @@ class IndexerCase:
             return (op or self.op)(
                 *self._weights(),
                 *(positions if positions is not None else self.positions(scalar)),
-                **{**self._kwargs(), "resources": self.resources, **overrides},
+                **{**self._kwargs(), "ready_semaphore": self.ready_semaphore, **overrides},
             )
 
     def reference(self, chunk):
@@ -928,5 +945,5 @@ def run_indexer_fused(inputs, *, mesh_device, extras=None, **axes):
 
 
 def _axis_kwargs(axes):
-    keys = ("dtype", "weight_dtype", "layout", "variant", "fp32_dest_acc_en", "sp_axis", "topology", "num_links")
+    keys = ("dtype", "weight_dtype", "layout", "variant", "fp32_dest_acc_en", "sp_axis", "num_links")
     return {k: axes[k] for k in keys}

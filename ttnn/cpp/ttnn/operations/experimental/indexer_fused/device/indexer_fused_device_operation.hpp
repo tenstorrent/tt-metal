@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <memory>
 #include <variant>
 
 #include "ttnn/device_operation.hpp"
@@ -57,7 +58,7 @@ planner::PlanInputs plan_inputs_of(
     const Tensor& k_norm_weight);
 
 // The memoized plan of a launched call (attributes carry the solved blocking).
-const planner::Plan& plan_of(const IndexerFusedParams& attrs, const IndexerFusedInputs& tensors);
+std::shared_ptr<const planner::Plan> plan_of(const IndexerFusedParams& attrs, const IndexerFusedInputs& tensors);
 
 }  // namespace ttnn::operations::experimental::indexer_fused
 

@@ -82,16 +82,8 @@ void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& g
         return;
     }
     const Buffer* out = given->buffer();
-    const std::array<const Tensor*, 9> inputs{
-        &t.hidden_states,
-        &t.qr,
-        &t.wk,
-        &t.k_norm_weight,
-        &t.k_norm_bias,
-        &t.wq_b,
-        &t.weights_proj,
-        &t.index_kv_cache,
-        &t.mailbox};
+    const std::array<const Tensor*, 8> inputs{
+        &t.hidden_states, &t.qr, &t.wk, &t.k_norm_weight, &t.k_norm_bias, &t.wq_b, &t.weights_proj, &t.index_kv_cache};
     for (const Tensor* in : inputs) {
         require(in->buffer() != out, "indexer_fused: output_tensor ({}) must not share a buffer with an input", name);
     }
@@ -151,14 +143,15 @@ void check_on_full_mesh(const IndexerFusedInputs& t) {
 }
 
 void validate_outputs(const IndexerFusedParams& attrs, const IndexerFusedInputs& t) {
-    const auto specs = IndexerFusedDeviceOperation::compute_output_specs(attrs, t);
-    check_given_output(t.q_output, specs[0], t.hidden_states, "q");
-    check_given_output(t.weights_output, specs[1], t.hidden_states, "weights");
+    // Aliasing first: an output sharing a buffer is refused as such, whatever its spec.
     refuse_in_place(t, t.q_output, "q");
     refuse_in_place(t, t.weights_output, "weights");
     require(
         !t.q_output.has_value() || !t.weights_output.has_value() || t.q_output->buffer() != t.weights_output->buffer(),
         "indexer_fused: output_tensor q and weights must not share a buffer");
+    const auto specs = IndexerFusedDeviceOperation::compute_output_specs(attrs, t);
+    check_given_output(t.q_output, specs[0], t.hidden_states, "q");
+    check_given_output(t.weights_output, specs[1], t.hidden_states, "weights");
 }
 
 uint32_t tp_size(const IndexerFusedParams& attrs) { return attrs.tp_axis == 0 ? attrs.mesh_rows : attrs.mesh_cols; }
@@ -201,7 +194,7 @@ planner::PlanInputs plan_inputs_of(
     };
 }
 
-const planner::Plan& plan_of(const IndexerFusedParams& attrs, const IndexerFusedInputs& tensors) {
+std::shared_ptr<const planner::Plan> plan_of(const IndexerFusedParams& attrs, const IndexerFusedInputs& tensors) {
     return planner::plan_for(
         plan_inputs_of(
             attrs,
@@ -256,13 +249,7 @@ ttsl::hash::hash_t IndexerFusedDeviceOperation::compute_program_hash(
         attrs.rope_rows,
         attrs.depth_wp,
         attrs.row_blocks,
-        attrs.arrive_k_fwd_addr,
-        attrs.arrive_k_bwd_addr,
-        attrs.arrive_w_fwd_addr,
-        attrs.arrive_w_bwd_addr,
         attrs.ready_addr,
-        attrs.mailbox_addr,
-        t.mailbox.tensor_spec(),
         t.hidden_states.tensor_spec(),
         t.qr.tensor_spec(),
         t.wk.tensor_spec(),

@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // A-cell writer (BRISC / NoC1).
+//   start     zeroes this cell's arrival counters (cb_sync) and tells every port (FREED_SEM): a port lets its neighbour
+//             send only once every active cell has
 //   posts     every chain entry compute packs into cb_kw_send: one atomic inc on this cell's mailbox slot of the
-//             port serving its (direction, link); the port pulls the entry itself
+//             port serving its (direction, link), once that port has zeroed the slot (MBOX_GO_SEM); the port pulls the
+//             entry itself
 //   landing   per (part, direction): once every expected fabric arrival has landed, re-arm the counter and push the
 //             landing credit (the reader is busy with the multicast rounds while the first arrivals land)
 //   cache     fin-k rows inside [kv_actual_global, ceil32(valid_global)): 4 bf8 tiles each, at the stripe's local
@@ -43,13 +46,14 @@ void kernel_main() {
     constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(ct::POS_PAGE_BYTES);
     constexpr bool pos_scalar = get_compile_time_arg_val(ct::POS_IS_SCALAR) != 0;
     constexpr uint32_t T_local_tiles = get_compile_time_arg_val(ct::T_LOCAL_TILES);
-    constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(ct::MAILBOX_SLOT_BYTES);
+    constexpr uint32_t cache_batches = get_compile_time_arg_val(ct::CACHE_BATCHES);
     constexpr uint32_t meta_stride = get_compile_time_arg_val(ct::META_STRIDE);
     // k_fwd, k_bwd, w_fwd, w_bwd consecutive
     constexpr uint32_t cb_land_first = get_compile_time_arg_val(ct::CB_LAND_FIRST);
     constexpr uint32_t row_blocks = get_compile_time_arg_val(ct::ROW_BLOCKS);
     constexpr uint32_t pulled_sem = get_compile_time_arg_val(ct::PULLED_SEM);
     constexpr uint32_t freed_sem = get_compile_time_arg_val(ct::FREED_SEM);
+    constexpr uint32_t mbox_go_sem = get_compile_time_arg_val(ct::MBOX_GO_SEM);
     constexpr auto cache_args = TensorAccessorArgs<ct::COUNT>();
     constexpr auto weights_args = TensorAccessorArgs<cache_args.next_compile_time_args_offset()>();
     constexpr auto pos_args = TensorAccessorArgs<weights_args.next_compile_time_args_offset()>();
@@ -67,13 +71,6 @@ void kernel_main() {
     const uint32_t num_layers = get_common_arg_val<uint32_t>(ca::NUM_LAYERS);
     const uint32_t p = get_common_arg_val<uint32_t>(ca::P);
     const uint32_t s = get_common_arg_val<uint32_t>(ca::S);
-    const uint32_t mailbox_addr = get_common_arg_val<uint32_t>(ca::MAILBOX_ADDR);
-    uint32_t arrive_addr[2][2];
-    for (uint32_t part = 0; part < 2; ++part) {
-        for (uint32_t dir = 0; dir < 2; ++dir) {
-            arrive_addr[part][dir] = get_common_arg_val<uint32_t>(ca::ARRIVE_K_FWD + 2 * part + dir);
-        }
-    }
     const uint32_t num_cells = get_common_arg_val<uint32_t>(ca::NUM_CELLS);
     const uint32_t ports_idx = ca::PORTS;  // (x, y) of port 2 * link + dir
     // With one row block cb_k_cache / cb_weights_out hold every fin row of the call, so a popped page is never
@@ -83,6 +80,21 @@ void kernel_main() {
     const uint32_t cell = get_arg_val<uint32_t>(a_writer_rt::CELL);
     if (rows == 0) {
         return;
+    }
+
+    // The call's arrival counters, cb_sync's first slots (the same address on every chip; nothing pushes or pops it,
+    // so its pointer is its base): zeroed before any neighbour may send, then every port is told. A port sends its
+    // first ready once every active cell has (FREED_SEM round 0).
+    const uint32_t sync = get_write_ptr(cb::SYNC);
+    uint32_t arrive_addr[2][2];
+    for (uint32_t c = 0; c < kSyncArriveSlots; ++c) {
+        arrive_addr[c >> 1][c & 1] = sync + c * kSyncSlotBytes;
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync + c * kSyncSlotBytes)[0] = 0;
+    }
+    for (uint32_t port = 0; port < 2 * L; ++port) {
+        const uint32_t px = get_common_arg_val<uint32_t>(ports_idx + 2 * port);
+        const uint32_t py = get_common_arg_val<uint32_t>(ports_idx + 2 * port + 1);
+        noc_semaphore_inc(get_noc_addr(px, py, get_semaphore(freed_sem)), 1);
     }
 
     cb_reserve_back(cb_meta_writer, 1);
@@ -107,17 +119,26 @@ void kernel_main() {
     const uint32_t valid = word(2);
     const Geometry geo{G, p, S_t, Rb, ring != 0, rotation_tiles(kv, S, sp, s)};
 
-    // This cell's port per direction: link and mailbox slot from its rank among the cells sending that way.
+    // This cell's port per direction: link and mailbox slot (cb_sync past the arrival counters, on the port) from its
+    // rank among the cells sending that way. Each port serving it zeroes the slot, then bumps MBOX_GO_SEM; the cell
+    // posts once all have.
     uint32_t link_of[2], mailbox_of[2];
+    uint32_t serving = 0;
     for (uint32_t dir = 0; dir < 2; ++dir) {
         const uint32_t i = port_rank(geo, cell, num_cells, R, dir);
         link_of[dir] = i % L;
-        mailbox_of[dir] = mailbox_addr + (i / L) * mailbox_slot_bytes;
+        mailbox_of[dir] = sync + (kSyncArriveSlots + i / L) * kSyncSlotBytes;
+        serving += cell_dir_class(geo, cell, R, dir) != 0 ? 1 : 0;
     }
+    volatile tt_l1_ptr uint32_t* mbox_go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(mbox_go_sem));
+    bool mailbox_open = serving == 0;
     const auto cache = TensorAccessor(cache_args, cache_addr, cache_tile_bytes);
     const auto weights = TensorAccessor(weights_args, weights_addr, weights_tile_bytes);
     const uint32_t write_end = (valid + 31) / 32 * 32;
     const uint32_t batch = slot * num_layers + layer_idx;
+    // Position tensors are the caller's contract (the host checks only ints): a slot or a row outside the cache skips
+    // its write. The rows are still consumed, so the exchange and the CBs run as usual.
+    const bool slot_in_cache = slot < cache_batches / num_layers;
     uint32_t posted_total = 0;
 
     for (uint32_t b = 0; b < row_blocks; ++b) {
@@ -149,7 +170,11 @@ void kernel_main() {
             land_pending |= exp.n[c >> 1][c & 1] > 0 ? 1u << c : 0;
         }
         while (posted < n_entries || land_pending != 0 || cached < n_fin) {
-            if (posted < n_entries && cb_pages_available_at_front(cb_kw_send, e_end[posted])) {
+            if (!mailbox_open && posted < n_entries) {
+                invalidate_l1_cache();
+                mailbox_open = *mbox_go >= serving;
+            }
+            if (mailbox_open && posted < n_entries && cb_pages_available_at_front(cb_kw_send, e_end[posted])) {
                 const uint32_t port = 2 * link_of[e_dir[posted]] + e_dir[posted];
                 const uint32_t px = get_common_arg_val<uint32_t>(ports_idx + 2 * port);
                 const uint32_t py = get_common_arg_val<uint32_t>(ports_idx + 2 * port + 1);
@@ -174,8 +199,8 @@ void kernel_main() {
             }
             if (cached < n_fin && cb_pages_available_at_front(cb_k_cache, 4)) {
                 const uint32_t pos = row_position(kv, S, sp, s, fin_rows[cached]);
-                if (pos >= kv && pos < write_end) {
-                    const uint32_t local_row = (pos / CG) * w + pos % w;
+                const uint32_t local_row = (pos / CG) * w + pos % w;
+                if (slot_in_cache && pos >= kv && pos < write_end && local_row / 32 < T_local_tiles) {
                     const uint32_t page = (batch * T_local_tiles + local_row / 32) * 4;
                     const uint32_t src = get_read_ptr(cb_k_cache);
                     for (uint32_t j = 0; j < 4; ++j) {
