@@ -33,7 +33,7 @@ void kernel_main() {
 #ifdef EXP_BETWEEN
 #if defined(EXP_SCALE) && defined(EXP_SCALE_FP32)
     exp_scaled_tile_init();
-    exp_scaled_tile<false, true /*scale_en*/>(0, VectorMode::RC, EXP_SCALE);
+    exp_scaled_tile<false>(0, EXP_SCALE);
 #elif defined(EXP_SCALE)
     exp_tile_init();
     exp_tile<false, true /*scale_en*/>(0, VectorMode::RC, EXP_SCALE);

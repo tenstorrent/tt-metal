@@ -113,42 +113,44 @@ ALWI void exp_scaled_tile_init() {
 
 // clang-format off
 /**
- * exp_tile with a float32 scale: computes exp(scale * x) on each element of a tile in the DST register.
- * Everything else, including the SFPU state it reads and its init (exp_scaled_tile_init or exp_tile_init),
- * is as for exp_tile.
+ * Computes exp(scale * x) on each element of a tile in the DST register, with a float32 scale. This is
+ * exp_tile<approx, true> (scale_en set) with the scale in float32 rather than bfloat16; everything else,
+ * including the SFPU state it reads and its init (exp_scaled_tile_init or exp_tile_init), is as for exp_tile.
  *
  * The accurate paths (approx = false) multiply the input by the full float32 scale before the exponential.
- * The approximate path takes its scale from the init's template argument, as exp_tile's does.
+ * The approximate path ignores this argument and takes its scale from the init's template argument, as
+ * exp_tile's does.
  *
  * Return value: None
  *
  * | Template Parameter      | Description                                                    | Type     | Valid Range      | Default |
  * |-------------------------|----------------------------------------------------------------|----------|------------------|---------|
  * | approx                  | Enable approximate mode.                                       | bool     | true, false      | false   |
- * | scale_en                | Multiply the input by scale before the exponential             | bool     | true, false      | false   |
  * | input_clamping          | If approx, controls whether very negative inputs are clamped to prevent incorrect outputs | InputClamping | ClampToNegative, None | ClampToNegative |
  * | iterations              | Number of iterations over 32-SFPU lanes to run                 | int      | Positive integer | 8       |
  *
  * | Argument    | Description                                                                | Type     | Valid Range                                           | Required |
  * |-------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
  * | idst        | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | scale       | Scale factor the input is multiplied by (e.g. 0x3F800000 for 1.0f)        | uint32_t | Valid FP32 bit pattern                                | True     |
  * | vector_mode | Specifies the vector mode for computation (default: VectorMode::RC)        | VectorMode | Subject to specific hardware/kernel limits            | False    |
- * | scale       | Scale factor, read if scale_en is true (default: 0x3F800000, 1.0f in FP32) | uint32_t | Valid FP32 bit pattern                                | False    |
  */
 // clang-format on
 template <
     bool approx = false,
-    bool scale_en = false,
     InputClamping input_clamping = InputClamping::ClampToNegative,
     int iterations = 8,
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-ALWI void exp_scaled_tile(
-    uint32_t idst, VectorMode vector_mode = VectorMode::RC, uint32_t scale = p_sfpu::kCONST_1_FP32) {
+ALWI void exp_scaled_tile(uint32_t idst, uint32_t scale, VectorMode vector_mode = VectorMode::RC) {
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_exponential,
-        (approx, is_fp32_dest_acc_en, scale_en, iterations, (input_clamping == InputClamping::ClampToNegative)),
+        (approx,
+         is_fp32_dest_acc_en,
+         true /* SCALE_EN */,
+         iterations,
+         (input_clamping == InputClamping::ClampToNegative)),
         idst,
         vector_mode,
         scale));
@@ -208,17 +210,19 @@ ALWI void exp_scaled_packthread_tile_init() {
  */
 template <
     bool approx = false,
-    bool scale_en = false,
     InputClamping input_clamping = InputClamping::ClampToNegative,
     int iterations = 8,
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-ALWI void exp_scaled_packthread_tile(
-    uint32_t idst, VectorMode vector_mode = VectorMode::RC, uint32_t scale = p_sfpu::kCONST_1_FP32) {
+ALWI void exp_scaled_packthread_tile(uint32_t idst, uint32_t scale, VectorMode vector_mode = VectorMode::RC) {
     PACK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_exponential,
-        (approx, is_fp32_dest_acc_en, scale_en, iterations, (input_clamping == InputClamping::ClampToNegative)),
+        (approx,
+         is_fp32_dest_acc_en,
+         true /* SCALE_EN */,
+         iterations,
+         (input_clamping == InputClamping::ClampToNegative)),
         idst,
         vector_mode,
         scale));
