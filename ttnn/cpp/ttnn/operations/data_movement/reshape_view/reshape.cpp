@@ -666,8 +666,11 @@ ttnn::Tensor host_tensor_to_spec(
     }
 }
 
-}  // namespace
-
+// A host TILE buffer is stored in tile order, so giving it a new shape is a reshape only when the tiles keep
+// their order: the this_is_view conditions minus the memory-config clauses, since a host tensor has no
+// placement. The input must also have the standard tile padding for its shape: with a caller-chosen padded
+// shape, the buffer holds more tiles than the new shape's spec describes. An ND-only readback is never kept as a
+// view: the host view of an ND-sharded tensor takes no change of padded shape.
 bool host_tile_view_keeps_order(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
     const auto& tensor_shape = tensor.logical_shape();
     // Only the padding matters here, so an interleaved config: a shard spec the tensor inherited may not fit the
@@ -689,6 +692,11 @@ bool host_tile_view_keeps_order(const ttnn::Tensor& tensor, const ttnn::Shape& l
             (shape_second_last_dim % tile_height == 0 && tensor_shape_second_last_dim % tile_height == 0));
 }
 
+// Goes through row-major on the host and tiles the data again with the input's dtype and tile shape. Block and MX
+// formats have no row-major form, so that copy is FLOAT32. fill is the value for the new shape's tile padding;
+// without it the padding is 0. A host readback keeps its device memory config, whose shard spec is sized for the old
+// shape. So the row-major copy is interleaved, and a sharded output gets a shard spec derived for the new shape, as
+// the device reshape derives an inherited one.
 ttnn::Tensor retile_host_tensor(
     const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape, std::optional<float> fill) {
     using tt::tt_metal::DataType;
@@ -714,6 +722,25 @@ ttnn::Tensor retile_host_tensor(
     }
     return host_tensor_to_spec(
         reshaped, TensorSpec(logical_shape, TensorLayout(dtype, tile_page, output_mem_config)), fill);
+}
+
+}  // namespace
+
+std::optional<ttnn::Tensor> retile_host_reshape(
+    const ttnn::Tensor& tensor,
+    const ttnn::Shape& logical_shape,
+    const ttnn::Shape& padded_shape,
+    const std::optional<PadValue>& pad_value,
+    bool skip_padding_fill) {
+    if (tensor.layout() != ttnn::TILE_LAYOUT || padded_shape != logical_shape ||
+        logical_shape.volume() != tensor.logical_volume() || host_tile_view_keeps_order(tensor, logical_shape)) {
+        return std::nullopt;
+    }
+    std::optional<float> fill;
+    if (pad_value.has_value() && (!skip_padding_fill || tt::tt_metal::is_block_float(tensor.dtype()))) {
+        fill = pad_value_as_float(*pad_value, tensor.dtype());
+    }
+    return retile_host_tensor(tensor, logical_shape, fill);
 }
 
 namespace {
@@ -821,17 +848,8 @@ ttnn::Tensor reshape_dispatch(
     TT_FATAL(logical_shape.volume() != 0, "Tensor volume is not 0, but shape volume is 0");
 
     if (!is_device_tensor(tensor)) {
-        // Re-tile only a plain reshape: a caller that passes its own padded shape relabels the logical shape
-        // inside the existing padding (conv weight preparation does), which only a view does.
-        if (tensor.layout() == ttnn::TILE_LAYOUT && padded_shape == logical_shape &&
-            logical_shape.volume() == tensor.logical_volume() && !host_tile_view_keeps_order(tensor, logical_shape)) {
-            // The new tile padding gets pad_value as on device: when given and not skipped, and always for a
-            // BFLOAT8_B or BFLOAT4_B output.
-            std::optional<float> fill;
-            if (pad_value.has_value() && (!skip_padding_fill || tt::tt_metal::is_block_float(tensor.dtype()))) {
-                fill = pad_value_as_float(*pad_value, tensor.dtype());
-            }
-            return retile_host_tensor(tensor, logical_shape, fill);
+        if (auto retiled = retile_host_reshape(tensor, logical_shape, padded_shape, pad_value, skip_padding_fill)) {
+            return *retiled;
         }
         // This case has been allowed in the past though it means introducing padding values to the data.
         // Host tensors can't be device-sharded, so this is a pure view and a requested ND/sharded
