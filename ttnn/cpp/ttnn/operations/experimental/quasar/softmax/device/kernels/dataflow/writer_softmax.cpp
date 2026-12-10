@@ -8,9 +8,8 @@
 // pop comes from producer NEO (w + (k mod C/W) * W). Hart w therefore drains NEOs w, w+W, ... in strict
 // rotation, one tile each (the mirror of the reader's producer-side rotation).
 //
-// Output tiles arrive per row in the reader's order (0..Wt-1, or see MASK_PADDED_DATA below). Every NEO runs
-// rounds = ceil(NCHt / C) rows; NEO t's row in round k is row_start + k*C + t when real, else NEO 0's row of that round
-// (the compute recomputed it, so the bytes are identical to what NEO 0's drain stores).
+// Output tiles arrive per row in the reader's order (0..Wt-1, or see MASK_PADDED_DATA below). The host deals
+// rows in groups of C, so NCHt is a multiple of C and NEO t's row in round k is row_start + k*C + t.
 //
 // dfb::out uses implicit sync (noc.async_write<TXN_ID>, DM0 ISR acks credits back to the packer); the drain
 // and write flush run in ~DataflowBuffer().
@@ -39,17 +38,15 @@ void kernel_main() {
     const uint32_t w = get_my_thread_id();
     const uint32_t W = get_num_threads();
     const uint32_t group = C / W;  // NEOs drained by this hart: w, w+W, ...
-    const uint32_t rounds = (NCHt + C - 1) / C;
+    // Every NEO has a row of its own in every round (NCHt is a multiple of C).
+    const uint32_t rounds = NCHt / C;
 
     Noc noc;
     const auto out_acc = TensorAccessor(tensor::output);
     DataflowBuffer out(dfb::out);
 
-    // Row of NEO t in round k: its own row when real, else NEO 0's row of that round.
-    auto row_of = [&](uint32_t t, uint32_t k) __attribute__((always_inline)) {
-        const uint32_t local = k * C + t;
-        return row_start + (local < NCHt ? local : k * C);
-    };
+    // Row of NEO t in round k.
+    auto row_of = [&](uint32_t t, uint32_t k) __attribute__((always_inline)) { return row_start + k * C + t; };
 
 #ifdef MASK_PADDED_DATA
     auto tile_of = [](uint32_t q) __attribute__((always_inline)) { return q == 0 ? Wt - 1 : q - 1; };

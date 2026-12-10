@@ -103,13 +103,17 @@ Tensor softmax(
     const MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config,
     bool numeric_stable,
-    const ThreadPlan& threads) {
+    const ThreadPlan& threads,
+    bool has_explicit_compute_kernel_config,
+    SoftmaxResident resident) {
     return ttnn::device_operation::launch<SoftmaxDeviceOperation>(
         SoftmaxParams{
             .output_mem_config = output_mem_config,
             .compute_kernel_config = compute_kernel_config,
+            .has_explicit_compute_kernel_config = has_explicit_compute_kernel_config,
             .numeric_stable = numeric_stable,
             .threads = threads,
+            .resident = resident,
         },
         SoftmaxInputs{.input = input_tensor});
 }
