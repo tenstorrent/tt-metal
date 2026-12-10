@@ -263,8 +263,7 @@ ttnn::device_operation::ProgramArtifacts ConcatTiledRowShiftProgramFactory::crea
     kernels.push_back(std::move(reader_spec));
     kernels.push_back(std::move(writer_spec));
 
-    // The program serves every row count, so its tensors may differ from these
-    // in shape; interleaved tiles keep their accessors at any shape.
+    // Interleaved tiles keep their accessors at any shape.
     TensorSpecRelaxations relaxations;
     relaxations.dynamic_tensor_shape = true;
     Group<TensorParameter> tensor_parameters;
