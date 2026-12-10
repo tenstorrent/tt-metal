@@ -49,7 +49,7 @@ PROMPTS = [
 SEED = 0
 # CLIP floors: the reference model's own score (CPU bf16, same prompt, seed 0, 2048x2048) minus CLIP_MARGIN.
 CLIP_MARGIN = 3.0
-CLIP_FLOORS = [None, None]
+CLIP_FLOORS = [37.63, 35.77]  # reference 40.63 / 38.77 (job 268513), minus CLIP_MARGIN
 
 MESH = [pytest.param((4, 8), id="4x8sp4tp8")]
 DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768}]
