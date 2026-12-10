@@ -21,7 +21,7 @@
 #include "tt_metal/fabric/physical_grouping_descriptor.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/topology_solver.hpp>
+#include "tt_metal/fabric/topology_solver.hpp"
 #include <fmt/format.h>
 #include <set>
 #include "tt_metal/impl/context/metal_context.hpp"

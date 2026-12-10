@@ -16,7 +16,7 @@
 #include <vector>
 #ifndef TOPOLOGY_SOLVER_TPP_INCLUDING
 // NOLINTNEXTLINE(misc-header-include-cycle) - Guard macro prevents actual circular dependency
-#include <tt-metalium/experimental/fabric/topology_solver.hpp>
+#include "tt_metal/fabric/topology_solver.hpp"
 #endif
 
 #include <algorithm>

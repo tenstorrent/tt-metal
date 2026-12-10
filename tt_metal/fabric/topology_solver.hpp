@@ -990,7 +990,7 @@ struct ConstraintIndexData {
         bool quiet_mode = false) const;
 };
 
-/** SAT encoder state (no CaDiCaL types in the public header). */
+/** SAT encoder state (no CaDiCaL types in this header). */
 struct TopologySatHardEncoding {
     bool trivial_unsat = false;
     std::string trivial_reason;
@@ -1081,7 +1081,7 @@ struct TopologySatConstraintView {
     }
 };
 
-// Non-template SAT backend. Session/CaDiCaL state lives in Impl (topology_solver_sat.cpp), not the public API.
+// Non-template SAT backend. Session/CaDiCaL state lives in Impl (topology_solver_sat.cpp), not in this header.
 class SatSearchBackend {
 public:
     SatSearchBackend();
@@ -1712,4 +1712,4 @@ private:
 #endif
 // Template definitions; the check sees no use of the .tpp from here.
 // NOLINTNEXTLINE(misc-header-include-cycle) - Guard macro prevents actual circular dependency
-#include <tt-metalium/experimental/fabric/topology_solver.tpp>  // IWYU pragma: keep
+#include "tt_metal/fabric/topology_solver.tpp"  // IWYU pragma: keep

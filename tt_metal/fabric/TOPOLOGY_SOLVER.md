@@ -167,7 +167,7 @@ MappingResult<TargetNode, GlobalNode> solve_topology_mapping(
 ### Basic Usage
 
 ```cpp
-#include <tt-metalium/experimental/fabric/topology_solver.hpp>
+#include "tt_metal/fabric/topology_solver.hpp"
 
 using namespace tt::tt_fabric;
 
@@ -232,17 +232,16 @@ std::map<MeshId, AdjacencyGraph<AsicID>> physical_graphs =
 ### File Structure
 
 ```
-tt_metal/api/tt-metalium/experimental/fabric/
-├── topology_solver.hpp              # Public API (tt::tt_fabric)
-└── topology_solver.tpp              # Public template implementations
-
 tt_metal/fabric/
-├── topology_solver_internal.hpp     # Internal types (tt::tt_fabric::detail)
-├── topology_solver_internal.tpp    # Internal template implementations
-└── topology_solver.cpp              # Implementation file
+├── topology_solver.hpp              # Solver API (tt::tt_fabric) and internal types (tt::tt_fabric::detail)
+├── topology_solver.tpp              # Template implementations
+├── topology_solver.cpp              # Non-template implementation
+├── topology_solver_sat.cpp          # SAT search backend (SatSearchBackend)
+├── topology_solver_sat_solver.hpp   # IPASIR-style facade over CaDiCaL
+└── topology_solver_sat_solver.cpp   # CaDiCaL facade implementation
 ```
 
-**Important**: Internal implementation (`tt::tt_fabric::detail`) is in `tt_metal/fabric/` directory, not part of public API.
+**Important**: These files are internal to tt_metal and are not installed with the public API. Implementation details live in the `tt::tt_fabric::detail` namespace.
 
 ### Internal Modules
 
