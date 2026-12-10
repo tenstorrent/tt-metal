@@ -217,7 +217,11 @@ class MingImageTransformerBlock(Module):
         self.q_chunk_size = q_chunk_size
         self.k_chunk_size = k_chunk_size
         self._sdpa_program_configs = {}
-        self.sdpa_compute_kernel_config = _ckc(mesh_device, precision.sdpa, precision.sdpa_fp32_acc, False)
+        # the SDPA precision applies to the ring SDPA (noise refiner, main layers); the context refiner's plain SDPA
+        # runs once per image and keeps the lossless setting
+        lossless = MingPrecision()
+        sdpa_p = precision if ring else lossless
+        self.sdpa_compute_kernel_config = _ckc(mesh_device, sdpa_p.sdpa, sdpa_p.sdpa_fp32_acc, False)
         self.matmul_compute_kernel_config = _ckc(mesh_device, precision.matmul, precision.matmul_fp32_acc)
         self.sdpa_input_dtype = precision.sdpa_input_dtype
         self.adaln_compute_kernel_config = _ckc(mesh_device, ttnn.MathFidelity.HiFi4)
