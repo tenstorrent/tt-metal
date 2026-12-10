@@ -124,9 +124,10 @@ void kernel_main() {
     for (uint32_t i = 0; i < NI; ++i) {
         const uint32_t word = get_common_arg_val<uint32_t>(items_idx + half * NI + i);
         const uint32_t ch = mrs::item::chunk(word);
+        const uint32_t rot_m = mrs::item::rot_m(word), rot_n = mrs::item::rot_n(word);
         const uint32_t dims = get_common_arg_val<uint32_t>(pieces_idx + (half * C + ch) * 2);
-        const uint32_t core_m = mrs::line_extent(dims & 0xFFFF, lines_m, m_idx);
-        const uint32_t core_n = mrs::line_extent(dims >> 16, lines_n, n_idx);
+        const uint32_t core_m = mrs::line_extent(dims & 0xFFFF, lines_m, m_idx, rot_m);
+        const uint32_t core_n = mrs::line_extent(dims >> 16, lines_n, n_idx, rot_n);
         const bool fwd = !mrs::ablate::NO_XFER && (word & mrs::item::ARR_FWD) != 0;
         const bool bwd = !mrs::ablate::NO_XFER && (word & mrs::item::ARR_BWD) != 0;
         const uint32_t tiles = mrs::ablate::NO_MATH ? 0 : core_m * core_n;  // tiles packed into this item's slot

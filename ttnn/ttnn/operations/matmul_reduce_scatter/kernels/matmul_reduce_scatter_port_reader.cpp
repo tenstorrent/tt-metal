@@ -70,15 +70,16 @@ void kernel_main() {
 
     for (uint32_t u = 0; u < n_units; ++u) {
         const uint32_t item = get_arg_val<uint32_t>(units_idx + 2 * u);
-        const uint32_t ch = get_arg_val<uint32_t>(units_idx + 2 * u + 1) & 0xFFFF;
+        const uint32_t uw = get_arg_val<uint32_t>(units_idx + 2 * u + 1);  // ch | rot_m << 8 | rot_n << 12 | ord << 16
+        const uint32_t ch = uw & 0xFF, rot_m = (uw >> 8) & 0xF, rot_n = (uw >> 12) & 0xF;
         const uint32_t slot_off = (item % D_fin) * P_fin * tile_bytes;
         for (uint32_t j = 0; j < n_cores; ++j) {
             const uint32_t cw = get_arg_val<uint32_t>(cores_idx + j);
             const uint32_t x = cw & 0xFF, y = (cw >> 8) & 0xFF;
             const uint32_t m_idx = (cw >> 16) & 0x1F, n_idx = (cw >> 21) & 0x1F, half = (cw >> 26) & 0x1;
             const uint32_t dims = get_common_arg_val<uint32_t>(pieces_idx + (half * C + ch) * 2);
-            const uint32_t tiles =
-                mrs::line_extent(dims & 0xFFFF, lines_m, m_idx) * mrs::line_extent(dims >> 16, lines_n, n_idx);
+            const uint32_t tiles = mrs::line_extent(dims & 0xFFFF, lines_m, m_idx, rot_m) *
+                                   mrs::line_extent(dims >> 16, lines_n, n_idx, rot_n);
             const uint32_t npk = (tiles + pkt_tiles - 1) / pkt_tiles;
             volatile tt_l1_ptr uint32_t* mbox =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox_addr + j * MBOX_STRIDE);

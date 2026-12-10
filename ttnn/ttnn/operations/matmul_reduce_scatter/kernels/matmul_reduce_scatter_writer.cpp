@@ -92,16 +92,17 @@ void kernel_main() {
     // store_piece: the item's valid tiles (SubblockMajor in the slot) to their output tile ids
     auto store = [&](uint32_t word, uint32_t slot_addr) {
         const uint32_t ch = mrs::item::chunk(word);
+        const uint32_t rot_m = mrs::item::rot_m(word), rot_n = mrs::item::rot_n(word);
         const uint32_t dims = get_common_arg_val<uint32_t>(pieces_idx + (half * C + ch) * 2);
         const uint32_t orig = get_common_arg_val<uint32_t>(pieces_idx + (half * C + ch) * 2 + 1);
         const uint32_t pr = dims & 0xFFFF, pc = dims >> 16;
-        const uint32_t core_m = mrs::line_extent(pr, lines_m, m_idx);
-        const uint32_t core_n = mrs::line_extent(pc, lines_n, n_idx);
+        const uint32_t core_m = mrs::line_extent(pr, lines_m, m_idx, rot_m);
+        const uint32_t core_n = mrs::line_extent(pc, lines_n, n_idx, rot_n);
         if (core_m == 0 || core_n == 0) {
             return;
         }
-        const uint32_t r0 = (orig & 0xFFFF) + mrs::line_offset(pr, lines_m, m_idx);
-        const uint32_t c0 = (orig >> 16) + mrs::line_offset(pc, lines_n, n_idx);
+        const uint32_t r0 = (orig & 0xFFFF) + mrs::line_offset(pr, lines_m, m_idx, rot_m);
+        const uint32_t c0 = (orig >> 16) + mrs::line_offset(pc, lines_n, n_idx, rot_n);
         const mrs::Subblock sb = mrs::choose_subblock(core_m, core_n, sb_limit);
         for (uint32_t t = 0; t < core_m * core_n; ++t) {
             uint32_t r, c;

@@ -185,15 +185,17 @@ void kernel_main() {
         const uint32_t word = get_common_arg_val<uint32_t>(items_idx + half * NI + i);
         const uint32_t o = mrs::item::owner(word);
         const uint32_t ch = mrs::item::chunk(word);
+        const uint32_t rot_m = mrs::item::rot_m(word), rot_n = mrs::item::rot_n(word);
         const uint32_t dims = get_common_arg_val<uint32_t>(pieces_idx + (half * C + ch) * 2);
         const uint32_t orig = get_common_arg_val<uint32_t>(pieces_idx + (half * C + ch) * 2 + 1);
         const uint32_t pr = dims & 0xFFFF, pc = dims >> 16;
-        const uint32_t core_m = mrs::line_extent(pr, lines_m, m_idx);
-        const uint32_t core_n = mrs::line_extent(pc, lines_n, n_idx);
+        const uint32_t core_m = mrs::line_extent(pr, lines_m, m_idx, rot_m);
+        const uint32_t core_n = mrs::line_extent(pc, lines_n, n_idx, rot_n);
         // global A row / W column of this core's first tile in the piece
         const uint32_t row0 =
-            (scatter_rows ? o * blk_rows : 0) + (orig & 0xFFFF) + mrs::line_offset(pr, lines_m, m_idx);
-        const uint32_t col0 = (scatter_rows ? 0 : o * blk_cols) + (orig >> 16) + mrs::line_offset(pc, lines_n, n_idx);
+            (scatter_rows ? o * blk_rows : 0) + (orig & 0xFFFF) + mrs::line_offset(pr, lines_m, m_idx, rot_m);
+        const uint32_t col0 =
+            (scatter_rows ? 0 : o * blk_cols) + (orig >> 16) + mrs::line_offset(pc, lines_n, n_idx, rot_n);
         const bool load_a = !mrs::ablate::NO_READ && (word & mrs::item::LOAD_A) && core_m > 0;
         const bool load_w = !mrs::ablate::NO_READ && (word & mrs::item::LOAD_W) && core_n > 0;
 

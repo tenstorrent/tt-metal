@@ -18,3 +18,5 @@
 {"event":"test_run","status":"pass","what":"perf flagged stand-in","result":"grouped arrival signal K=8: transport-only 172.7->123.5us, full 206.0->171.5us; per-header-only-inc variant 202us (packet-rate bound), flush=false probe 128.7us","ts":"2026-12-09T22:57:54+00:00"}
 {"event":"test_run","status":"pass","what":"perf stand-in","result":"port_rows top 171.0 (tie), line_order arrival 156.7/162.5us; flush group 16/64 worse in full; C=4 worse; stage depth knobs flat","ts":"2026-12-09T23:26:49+00:00"}
 {"event":"refinement_complete","refinement":3,"outcome":"[x]","fastest_us":[212.6,156.7],"slowest_us":[217.2,162.5],"transport_only_us":[173,120.1],"ts":"2026-12-10T00:12:32+00:00"}
+{"event":"test_run","status":"pass","what":"R4 baseline","result":"full 156.8/162.4, matmul-only (no_xfer,no_read) 83.4 us","ts":"2026-12-10T01:42:14+00:00"}
+{"event":"test_run","status":"pass","what":"unit dir with LINE_ROTATE=piece, DEST_SYNC=caller","result":"115 passed 9 skipped","ts":"2026-12-10T02:03:13+00:00"}

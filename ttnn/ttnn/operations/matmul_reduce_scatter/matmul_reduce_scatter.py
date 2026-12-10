@@ -209,7 +209,7 @@ def matmul_reduce_scatter(
     cfg = compute_kernel_config if compute_kernel_config is not None else default_compute_kernel_config()
     # math_fidelity as given; fp32_dest_acc_en is a floor (fp32 DEST always: the cross-chip adds accumulate in the
     # matmul's DEST, so False is accepted and runs fp32 anyway); math_approx_mode has no effect (no SFPU op);
-    # dst_full_sync_en is passed through (the subblock limit fits either DEST mode).
+    # dst_full_sync_en=True is honoured; the plan may run full sync anyway (DEST_SYNC, larger subblocks, same precision).
     fidelity = getattr(cfg, "math_fidelity", None) or ttnn.MathFidelity.HiFi2
     a_shape, w_shape = tuple(input_tensor.shape), tuple(weight.shape)
     out_shape = list(a_shape[:-1]) + [w_shape[-1]]
@@ -232,6 +232,7 @@ def matmul_reduce_scatter(
         fidelity=fidelity,
         a_dtype=input_tensor.dtype,
         w_dtype=weight.dtype,
+        dst_full_sync_en=bool(getattr(cfg, "dst_full_sync_en", False)),
     )
     mesh_desc, scratch = _pd.create_mesh_program_descriptor(
         mesh,

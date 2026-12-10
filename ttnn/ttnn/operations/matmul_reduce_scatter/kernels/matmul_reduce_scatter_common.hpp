@@ -34,7 +34,7 @@ constexpr uint32_t CONSUMED_BWD = 1;  // same for the bwd port
 constexpr uint32_t COUNT = 2;
 }  // namespace sem
 
-// ---- item word: owner | chunk << 8 | flags ----
+// ---- item word: owner | chunk << 8 | M-line rotation << 16 | N-line rotation << 20 | flags ----
 namespace item {
 constexpr uint32_t LOAD_A = 1u << 24;   // reader: A window(s) carry new data (else credit-only re-push)
 constexpr uint32_t LOAD_W = 1u << 25;   // reader: W window(s) carry new data
@@ -44,7 +44,10 @@ constexpr uint32_t OUT_FWD = 1u << 28;  // the finished piece is sent fwd (port 
 constexpr uint32_t OUT_BWD = 1u << 29;  // the finished piece is sent bwd (port bwd)
 constexpr uint32_t FINAL = 1u << 30;    // the finished piece is this chip's: store to the output
 inline uint32_t owner(uint32_t w) { return w & 0xFF; }
-inline uint32_t chunk(uint32_t w) { return (w >> 8) & 0xFFFF; }
+inline uint32_t chunk(uint32_t w) { return (w >> 8) & 0xFF; }
+// the piece's line rotations (host _piece_rot; 0 on an axis whose operand is resident)
+inline uint32_t rot_m(uint32_t w) { return (w >> 16) & 0xF; }
+inline uint32_t rot_n(uint32_t w) { return (w >> 20) & 0xF; }
 }  // namespace item
 
 // ---- common runtime args of the matmul kernels (reader, compute, writer share this prefix) ----
@@ -68,18 +71,20 @@ struct Tables {
 };
 
 // Uneven ceil split of `extent` tiles over `lines` lines: the tiles of line `idx` (0 when the split runs out).
+// `rot` rotates which line takes which strip of the split (line idx takes strip (idx + rot) % lines), so the short
+// remainder strip lands on a different line per piece (host _piece_rot; 0 = the plain split).
 // The single definition of core_extent; host twin: _line_extent.
-inline uint32_t line_extent(uint32_t extent, uint32_t lines, uint32_t idx) {
+inline uint32_t line_extent(uint32_t extent, uint32_t lines, uint32_t idx, uint32_t rot) {
     const uint32_t per = (extent + lines - 1) / lines;
-    const uint32_t off = idx * per;
+    const uint32_t off = ((idx + rot) % lines) * per;
     if (off >= extent) {
         return 0;
     }
     const uint32_t rem = extent - off;
     return rem < per ? rem : per;
 }
-inline uint32_t line_offset(uint32_t extent, uint32_t lines, uint32_t idx) {
-    return idx * ((extent + lines - 1) / lines);
+inline uint32_t line_offset(uint32_t extent, uint32_t lines, uint32_t idx, uint32_t rot) {
+    return ((idx + rot) % lines) * ((extent + lines - 1) / lines);
 }
 
 // Output subblock of a core_m x core_n piece: the largest h * w <= limit with h | core_m and w | core_n

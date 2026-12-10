@@ -56,7 +56,21 @@ PORT_ROWS = "top"
 # stream), ties to the item whose outgoing link carries less, then farthest first. Within a direction both orders
 # are farthest first and the own block is last, so every receiver's arrival ordinals follow its sender's order.
 LINE_ORDER = "arrival"
-SB_LIMIT = 4  # output subblock tiles: fp32 DEST, half sync
+# Output subblock tiles per DEST sync mode (fp32 DEST): half sync 4, full sync 8 (dest_helpers.hpp get_dest_limit).
+SB_LIMIT_HALF, SB_LIMIT_FULL = 4, 8
+# DEST sync mode (Refinement 4). "full": the op runs DEST in full sync whatever the caller asks, so an output subblock
+# can hold 8 fp32 tiles (a 2x3 core block is one subblock instead of two 1x3 ones); the math/pack overlap it gives
+# up is one pack of <= 8 tiles per subblock against kb * h * w tile-multiplies. "caller": the caller's
+# dst_full_sync_en (False by default: half sync, 4-tile subblocks, the Phase 0 behaviour). Precision is unchanged
+# (fp32 DEST either way).
+DEST_SYNC = "caller"
+# Line rotation (Refinement 4). The ceil split of a piece over a half's lines leaves the short remainder strip (or
+# empty lines) on the same last lines for every piece, so those lines idle while the others set the matmul's critical
+# path (flagged shape: 14 cols over 5 W-lines = 3,3,3,3,2 for all 8 pieces: 48 tiles on the busiest core vs 44.8
+# mean). "piece": piece (owner, ch) gives line idx the strip (idx + owner * C + ch) % lines, so the short strip
+# rotates over the lines (46 tiles). Only on an axis whose operand is STREAMed (reloaded per item): a resident A slab /
+# STEP W window keeps its rows / cols across items. "none": the plain split (0 rotation, the pre-R4 kernels).
+LINE_ROTATE = "piece"
 # Operand-line sender placement (Refinement 2). "Uniform": the first core of every line sends (all W-line senders
 # of an M_ON_X plan stack in logical column 0 and share one NoC0 link: est. 110 us for the W read on the flagged
 # shape). "Staggered": line g's sender is core g % line_len of its line (a diagonal: every sender on its own column
@@ -101,7 +115,7 @@ RING, LINE = "RING", "LINE"
 
 # Private knob pins for perf work: keys "C", "kb", "orientation", "a_mode", "w_mode", "sender_placement",
 # "round_tiles", "async_mcast", "d_stage", "port_read_depth", "stage_batch", "flush_group", "port_rows",
-# "line_order".
+# "line_order", "dest_sync", "line_rotate".
 _PLAN_OVERRIDES: dict = {}
 
 
@@ -143,6 +157,17 @@ def _subblock(core_m, core_n, limit):
     return best
 
 
+def _piece_rot(plan, owner, ch):
+    """(M-line, N-line) rotation of piece (owner, ch): the same on every chip and in every kernel (item word bits
+    16-23, port unit word bits 8-15). Twin of mrs::item::rot_m / rot_n; mrs::line_extent applies it."""
+    if _PLAN_OVERRIDES.get("line_rotate", LINE_ROTATE) == "none":
+        return 0, 0
+    k = owner * plan.C + ch
+    rm = k % plan.lines_m if plan.a_mode == STREAM else 0
+    rn = k % plan.lines_n if plan.w_mode == STREAM else 0
+    return rm, rn
+
+
 def _fidelity_name(fid):
     return str(fid).split(".")[-1]
 
@@ -178,11 +203,17 @@ class Plan:
     w_tile_bytes: int
     footprint: int = 0
     budget: int = 0
+    full_sync: bool = False  # DEST full sync (DEST_SYNC / the caller's dst_full_sync_en); sets sb_limit
     extra: dict = field(default_factory=dict)
 
     @property
     def nkb(self):
         return self.Kt // self.kb
+
+    @property
+    def sb_limit(self):
+        """Output subblock tile limit: the one value compute, writer and spill sizing all use."""
+        return SB_LIMIT_FULL if self.full_sync else SB_LIMIT_HALF
 
     @property
     def spill_pages(self):
@@ -197,7 +228,7 @@ class Plan:
                     for ni in range(self.lines_n):
                         cn = _line_extent(pc, self.lines_n, ni)
                         if cm and cn:
-                            h, w = _subblock(cm, cn, SB_LIMIT)
+                            h, w = _subblock(cm, cn, self.sb_limit)
                             sizes.add(h * w)
         step = math.lcm(*sizes) if sizes else 1
         return -(-self.P // step) * step
@@ -368,6 +399,7 @@ def _plan_for_C(base, C, schedule, budget):
         a_tile_bytes=base["a_tile_bytes"],
         w_tile_bytes=base["w_tile_bytes"],
         budget=budget,
+        full_sync=base["full_sync"],
     )
     plan.extra["tiles_per_core"] = best[0][0]
     fits = _choose_residency(plan, schedule)
@@ -399,7 +431,7 @@ def _loads(plan, which, i):
     return i < slabs
 
 
-def make_plan(mesh, a_shape, w_shape, *, G, scatter_dim, schedule, fidelity, a_dtype, w_dtype):
+def make_plan(mesh, a_shape, w_shape, *, G, scatter_dim, schedule, fidelity, a_dtype, w_dtype, dst_full_sync_en=False):
     """plan = make_plan(...): every knob once (op_design "Every knob is a parameter")."""
     Mt, Kt, Nt = a_shape[-2] // TILE, a_shape[-1] // TILE, w_shape[-1] // TILE
     grid = mesh.compute_with_storage_grid_size()
@@ -421,6 +453,8 @@ def make_plan(mesh, a_shape, w_shape, *, G, scatter_dim, schedule, fidelity, a_d
         half_h=gy // 2,
         a_tile_bytes=ttnn.tile_size(a_dtype),
         w_tile_bytes=ttnn.tile_size(w_dtype),
+        # before any footprint: the spill capacity depends on the subblock sizes this mode allows
+        full_sync=bool(dst_full_sync_en) or _PLAN_OVERRIDES.get("dest_sync", DEST_SYNC) == "full",
     )
     budget = _l1_budget(mesh)
     long = max(base["blk_rows"], base["blk_cols"])
@@ -676,6 +710,8 @@ def create_mesh_program_descriptor(
     P = plan.P
     rect_w, gy, half_h = plan.rect_w, plan.gy, plan.half_h
     sx = plan.gx - 1
+    if max(plan.lines_m, plan.lines_n) > 16:
+        raise ValueError("matmul_reduce_scatter: more than 16 lines per half (the line rotation is a 4-bit field)")
     if 2 * L > gy:
         raise ValueError(f"matmul_reduce_scatter: {2 * L} port cores do not fit the strip of {gy} cells")
     pkt_tiles = max(1, min(payload_bytes // BF16_TILE_BYTES, P))
@@ -714,7 +750,14 @@ def create_mesh_program_descriptor(
         return (LOAD_A if _loads(plan, "A", i) else 0) | (LOAD_W if _loads(plan, "W", i) else 0)
 
     def item_words(p):
-        return [[o | (ch << 8) | f | load_bits(i) for i, (o, ch, f) in enumerate(items)] for items in items_by_pos[p]]
+        def rot_bits(o, ch):
+            rm, rn = _piece_rot(plan, o, ch)
+            return (rm << 16) | (rn << 20)
+
+        return [
+            [o | (ch << 8) | rot_bits(o, ch) | f | load_bits(i) for i, (o, ch, f) in enumerate(items)]
+            for items in items_by_pos[p]
+        ]
 
     piece_words = []
     for h in range(HALVES):
@@ -804,10 +847,10 @@ def create_mesh_program_descriptor(
         NI,
         P,
         P,
-        SB_LIMIT,
+        plan.sb_limit,
         plan.spill_pages,
     ]
-    writer_ct = [C, NI, P, P, D_FIN, plan.lines_m, plan.lines_n, plan.blk_cols, BF16_TILE_BYTES, SB_LIMIT, *o_ct]
+    writer_ct = [C, NI, P, P, D_FIN, plan.lines_m, plan.lines_n, plan.blk_cols, BF16_TILE_BYTES, plan.sb_limit, *o_ct]
     port_reader_ct = [
         C,
         P,
@@ -849,6 +892,7 @@ def create_mesh_program_descriptor(
                 placement_name,
                 _port_rows(),
                 _PLAN_OVERRIDES.get("line_order", LINE_ORDER),
+                _PLAN_OVERRIDES.get("line_rotate", LINE_ROTATE),
                 plan.a_round_tiles,
                 plan.w_round_rows,
                 async_mcast,
@@ -856,7 +900,7 @@ def create_mesh_program_descriptor(
                 w_dtype,
                 _fidelity_name(fidelity),
                 bool(math_approx_mode),
-                bool(dst_full_sync_en),
+                plan.full_sync,
                 pkt_tiles,
                 d_stage,
                 batch,
@@ -944,7 +988,7 @@ def create_mesh_program_descriptor(
             math_fidelity=fidelity,
             fp32_dest_acc_en=True,  # a floor: the cross-chip adds run in the matmul's DEST
             math_approx_mode=bool(math_approx_mode),  # no SFPU op in the kernel: accepted, has no effect
-            dst_full_sync_en=bool(dst_full_sync_en),  # SB_LIMIT (4, fp32 half sync) fits either DEST mode
+            dst_full_sync_en=plan.full_sync,  # plan.sb_limit is sized for this mode
         )
         if plan.nkb > 1:
             # The fp32 K-block spill is reloaded with copy_tile. Through SrcA it is truncated to TF32 on every
@@ -1015,8 +1059,10 @@ def create_mesh_program_descriptor(
                     v = virt((c["x"], c["y"]))
                     core_words.append(v.x | (v.y << 8) | (c["m"] << 16) | (c["n"] << 21) | (c["h"] << 26))
                 unit_words = []
+                h_d = served_halves(d)[0]
                 for i, ch, od in my_units:
-                    unit_words += [i, ch | (od << 16)]
+                    rm, rn = _piece_rot(plan, items_by_pos[p][h_d][i][0], ch)
+                    unit_words += [i, ch | (rm << 8) | (rn << 12) | (od << 16)]
                 pr_rt[cell[0]][cell[1]] = [
                     len(core_words),
                     len(my_units),

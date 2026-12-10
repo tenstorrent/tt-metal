@@ -216,3 +216,22 @@
   on Line (48.5 vs 38.5 GB/s per the reference, but the caller owns the config), and finish_lag (matmul item i+1
   before waiting for arrival i). finish_lag was not built: once the order change landed, the link is the
   critical path, not the compute stalls.
+
+## Refinement 4 — Speed up the matmul stage: subblock, tiling and the idle strip cells (flagged shape)
+- Date: 2026-12-10
+- Prediction (written before measuring).
+  - Split levers (C / orientation / spare strip cells), opgraph `mrs_ring.py --opt strip=col --opt add_on=workers`
+    on `perf/perf_focus_ring.json`: spare=idle C1 126.4, **C2 98.4** (current), C4 123.2 µs; spare=matmul C1 124.0,
+    C2 98.4, C4 97.3 µs. Every candidate is a tie with (C4 + spares, −1%) or behind (C1, C4 idle: +25–28%) the
+    current design. By hand on the tile grid: a 20×14 piece on a 10×5 half gives max 2×3 = 6 tiles per core; the 6
+    spare strip cells (3 per half) can only take whole rows/cols of the piece, and any cut that lowers the rect's
+    max to 4 leaves ≥ 80 tiles for 3 spare cells (27 each). At C = 4 (20×7) the same holds (40 tiles / 3 cells =
+    14 > 4). So spare cells cannot shorten the matmul critical path on this shape; not built (the model agrees).
+    Orientation M_ON_Y (5 lines on 20 rows, 10 on 14 cols) gives 4×2 = 8 tiles per core: behind. C / orientation
+    stay.
+  - Subblock lever (not modelled by the calculator: it costs whole tiles at the fidelity's cycles): per core
+    8 pieces × 6 tiles × Kt 64 × 32 cycles (HiFi2) = 98.3k cycles = 72.8 µs at 1.35 GHz, against 83.4 µs measured
+    matmul-only (87%). Half-sync fp32 DEST limits a subblock to 4 tiles, so the critical 2×3 core block runs as
+    two 1×3 subblocks (A unpacked per subblock, 3-wide matmul_block calls). Full-sync DEST (8 fp32 tiles) makes it
+    one 2×3 subblock. Prediction: matmul-only 83.4 → ~76–78 µs; the full op moves only by the first-piece matmul
+    latency (it is transport-bound: transport-only 120.1 µs), so ≤ 2 µs.
