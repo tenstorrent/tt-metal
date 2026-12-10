@@ -1,0 +1,27 @@
+# TODO(saturn-mock): temporary TT-sim-only kludge (tt_fabric_test_saturn_mock.hpp): inline (32-bit, header-only) writes on the Saturn router over mocked
+# modules of one Quasar TT-sim chip (fabric node = module; AllToAll, no forwarding). Not a real fabric; delete with the
+# saturn_mock mode. Run serially (TT-sim):
+#   TT_METAL_SIMULATOR=<ttsim>/quasar-v1.17.1/libttsim.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DISABLE_SFPLOADMACRO=1 \
+#   TT_METAL_QUASAR_IP_VARIANT=saturn TT_METAL_HOME=$PWD ./build_Release/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
+#   --test_config <this file>
+#
+# ntype inline_write exists only in saturn_mock: packet p writes its 32-bit seed to slot p (16 B apart).
+
+Tests:
+  - name: "SaturnMockInlineWrite"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 3
+
+    parametrization_params:
+      ftype: [unicast, mcast]
+
+    defaults:
+      ntype: inline_write
+      size: 4
+      num_packets: 16
+
+    patterns:
+      - type: all_to_all
