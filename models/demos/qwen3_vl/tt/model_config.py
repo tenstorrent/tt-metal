@@ -30,14 +30,9 @@ def vision_optimizations(precision, depth, model_name):
     full: BF16 weights, activations and attention inputs, HiFi4 for the QKV/SDPA/WO matmuls; pass
           vision_precision="full" to VisionModelArgs as well (it raises the formats the modules choose themselves).
     """
-    from models.tt_transformers.tt.model_config import (
-        DecodersPrecision,
-        MathFidelitySetting,
-        ModelOptimizations as DecoderOptimizations,
-        OpGroup,
-        PrecisionSetting,
-        TensorGroup,
-    )
+    from models.tt_transformers.tt.model_config import DecodersPrecision, MathFidelitySetting
+    from models.tt_transformers.tt.model_config import ModelOptimizations as DecoderOptimizations
+    from models.tt_transformers.tt.model_config import OpGroup, PrecisionSetting, TensorGroup
 
     assert precision in VISION_PRECISIONS, f"vision precision {precision!r} not in {VISION_PRECISIONS}"
     if precision == "demo":

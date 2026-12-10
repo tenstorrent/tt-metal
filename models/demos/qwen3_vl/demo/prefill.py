@@ -158,7 +158,7 @@ def main(argv=None):
     os.environ["MAX_PREFILL_CHUNK_SIZE"] = str(args.max_prefill_chunk_k)
     if args.weight_cache:
         os.environ["TT_CACHE_PATH"] = args.weight_cache  # ModelArgs appends /<device_name>
-    if torch.get_num_threads() < args.torch_threads:
+    if torch.get_num_threads() != args.torch_threads:
         torch.set_num_threads(args.torch_threads)
 
     from models.demos.qwen3_vl.tt.prefill import Qwen3VLPrefill
