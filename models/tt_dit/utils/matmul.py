@@ -734,6 +734,7 @@ _ROW_INDEPENDENT_SHARED_CONFIGS: dict[str, tuple[tuple[int, int], dict[tuple[int
     "wormhole": ((8, 8), {}),
 }
 _row_independent_config_cache: dict[tuple, ttnn.MinimalMatmulConfig | None] = {}
+_row_independent_warned: set[tuple] = set()
 
 
 def _row_independent_matmul_config(
@@ -771,13 +772,14 @@ def _row_independent_matmul_config(
                 compute_with_storage_grid_size=core_grid,
                 transpose_core_grid=transpose,
             )
-        else:
-            log_warning(
-                f"No row-independent matmul config for (K, N) = ({K}, {N}) on a "
-                f"{core_grid.x}x{core_grid.y} grid and a {mesh_shape} mesh; its program depends on M"
-            )
         _row_independent_config_cache[key] = config
     return _row_independent_config_cache[key]
+
+
+def has_row_independent_matmul_config(K: int, N: int, core_grid, mesh_shape: tuple[int, ...] | None) -> bool:
+    """Return whether `get_matmul_config(..., row_independent=True)` has one
+    config for every row count of a (K, N) matmul on this grid and mesh."""
+    return core_grid is not None and _row_independent_matmul_config(K, N, core_grid, mesh_shape) is not None
 
 
 def get_matmul_config(
@@ -804,6 +806,13 @@ def get_matmul_config(
         config = _row_independent_matmul_config(K, N, core_grid, mesh_shape)
         if config is not None:
             return config
+        warn_key = (K, N, core_grid.x, core_grid.y, None if mesh_shape is None else tuple(mesh_shape))
+        if warn_key not in _row_independent_warned:
+            _row_independent_warned.add(warn_key)
+            log_warning(
+                f"No row-independent matmul config for (K, N) = ({K}, {N}) on a "
+                f"{core_grid.x}x{core_grid.y} grid and a {mesh_shape} mesh; its program depends on M"
+            )
     return _compute_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards)
 
 
