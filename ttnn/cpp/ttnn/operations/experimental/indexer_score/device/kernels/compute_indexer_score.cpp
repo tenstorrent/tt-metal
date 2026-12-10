@@ -25,6 +25,7 @@
 #include "indexer_score_metadata.hpp"
 
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "indexer_score_common.hpp"                             // shared CB indices, compile-time dims, work-unit walk
 #include "api/compute/experimental/indexer_mul_custom.h"
 #include "block_maxima_pool.hpp"
@@ -317,29 +318,25 @@ inline void fold_gate_into_q() {
     q_gated.reserve_back(q_group_tiles);
     pack_relu_config(ReluConfig::none());
     pack_reconfig_l1_acc(0);
-    reconfig_data_format(cb_q, cb_w);
-    pack_reconfig_data_format(cb_q_gated);
-    mul_bcast_cols_init(cb_q, cb_w);
-    constexpr uint32_t dims_per_acquire = head_dim_tiles < packer_gate_cols ? head_dim_tiles : packer_gate_cols;
-    for (uint32_t r = 0; r < q_tiles_per_unit; ++r) {
-        for (uint32_t head = 0; head < heads_per_group; ++head) {
-            const uint32_t w_idx = r * num_heads + head;
-            const uint32_t q_base = (r * heads_per_group + head) * head_dim_tiles;
-            for (uint32_t d0 = 0; d0 < head_dim_tiles; d0 += dims_per_acquire) {
-                const uint32_t n = (d0 + dims_per_acquire <= head_dim_tiles) ? dims_per_acquire : head_dim_tiles - d0;
-                tile_regs_acquire();
-                for (uint32_t i = 0; i < n; ++i) {
-                    mul_tiles_bcast_cols(cb_q, cb_w, q_base + d0 + i, w_idx, i);
-                }
-                tile_regs_commit();
-                tile_regs_wait();
-                for (uint32_t i = 0; i < n; ++i) {
-                    pack_tile<true>(i, cb_q_gated, q_base + d0 + i);
-                }
-                tile_regs_release();
-            }
-        }
-    }
+    // All heads are resident, so grid row r * num_heads + head is both q's (q_row, head) row of head_dim_tiles
+    // tiles and that row's gate tile in cb_w.
+    static_assert(!packer_gate || heads_per_group == num_heads, "packer gate needs all heads resident");
+    namespace ckl = compute_kernel_lib;
+    DataflowBuffer q_dfb(cb_q), w_dfb(cb_w), q_gated_dfb(cb_q_gated);
+    ckl::eltwise_chain(
+        ckl::IterationShape::grid(q_tiles_per_unit * num_heads, head_dim_tiles).block_size(head_dim_tiles),
+        ckl::BinaryFpu<
+            ckl::BinaryFpuOp::Mul,
+            ckl::input(cb_q, ckl::WaitPolicy::None, ckl::PopPolicy::None, ckl::InputTileMapping::Block),
+            ckl::input(
+                cb_w, ckl::BroadcastDim::Col, ckl::WaitPolicy::None, ckl::PopPolicy::None, ckl::InputTileMapping::Col)>{
+            q_dfb, w_dfb},
+        ckl::PackTile<ckl::output(
+            cb_q_gated,
+            ckl::ReservePolicy::None,
+            ckl::PushPolicy::None,
+            ckl::DataFormatReconfig::Enabled,
+            ckl::TileAddressing::Offset)>{q_gated_dfb, 0u});
     q_gated.push_back(q_group_tiles);
     q_gated.wait_front(q_group_tiles);
 }
