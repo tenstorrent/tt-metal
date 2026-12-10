@@ -23,10 +23,14 @@
 //                                  the per-thread call the Compute API makes: configures (pack_configure_once: not
 //                                  again when the packer is still programmed for the same parameters) and executes,
 //                                  only when this build is for thread On (the pack thread). counts (WorkCounts) is the
-//                                  run-time side of the Plan's Work
+//                                  run-time side of the Plan's Work. The Compute API calls its two halves,
+//                                  pack_configure_entry<On, Plan>() and pack_execute_entry<On, Plan>(counts, ...),
+//                                  with the tensors' hand-off between them
 //
-// The caller takes the source and the L1 tensor over for the packer before the entry (llk_lib/sync.h), as for every
-// op, so nothing here is issued while the unit that wrote the source still works on it.
+// The caller takes the source and the L1 tensor over for the packer before execute (llk_lib/sync.h), as for every
+// op, so no PACR is issued while the unit that wrote the source still works on it. Configure reads neither tensor and
+// the Compute API issues it before the hand-off (pack_configure_entry), so that a first pack's configure overlaps
+// math's first tile instead of following it.
 //
 // Departures from the shape (llk_lib/thread.h), and why:
 //   - execute writes one config bit, Pack_L1_Acc, in two cases, both while the packer is idle. With Toggle::Runtime
@@ -967,19 +971,46 @@ inline __attribute__((always_inline)) void pack_execute(std::uint32_t dest_row, 
 
 // ---- per-thread entry -----------------------------------------------------------------------------------------------
 
-/// The pack thread's part of a Compute API pack of the Dest tensor at Dest row dest_row to the L1 tensor at byte
-/// address l1_address: configure, then execute. l1_acc is read only when the Plan's l1_acc is Toggle::Runtime. counts
-/// is the run-time side of the Plan's Work (an empty object when every count is compile time).
+/// The pack thread's configure part of a Compute API pack: pack_configure_once for the Plan's parameters. It reads
+/// no tensor (configure writes only constants of P, file comment) and waits for the packer itself, so the Compute
+/// API issues it before it takes the source and the L1 tensor over (compute_api/pack.h): the packer is then
+/// programmed while the pack thread would otherwise wait for math to hand the Dest tensor over, which takes a first
+/// pack's full configure off the kernel's critical path. What it writes besides the packer's own registers are the
+/// words shared with math, which the file comment ("Shared config words and waits") shows may be written while math
+/// works.
 template <Thread On, Plan Pl>
-inline __attribute__((always_inline)) void pack(const WorkCounts<Pl.work>& counts, std::uint32_t dest_row, std::uint32_t l1_address, bool l1_acc = false)
+inline __attribute__((always_inline)) void pack_configure_entry()
+{
+    static_assert(On == Thread::Pack, "the packer is driven from the pack thread");
+    if constexpr (runs_on<On>)
+    {
+        pack_configure_once<pack_params_from(Pl)>(); // configure, unless the packer is already programmed for params
+    }
+}
+
+/// The pack thread's execute part of a Compute API pack of the Dest tensor at Dest row dest_row to the L1 tensor at
+/// byte address l1_address, after pack_configure_entry<On, Pl>. l1_acc is read only when the Plan's l1_acc is
+/// Toggle::Runtime. counts is the run-time side of the Plan's Work (an empty object when every count is compile time).
+template <Thread On, Plan Pl>
+inline __attribute__((always_inline)) void pack_execute_entry(const WorkCounts<Pl.work>& counts, std::uint32_t dest_row, std::uint32_t l1_address, bool l1_acc = false)
 {
     static_assert(On == Thread::Pack, "the packer is driven from the pack thread");
     constexpr pack_params params = pack_params_from(Pl);
     if constexpr (runs_on<On>)
     {
-        pack_configure_once<params>(); // configure, unless the packer is already programmed for params
         pack_execute<params>(dest_row, l1_address, plan_count<WorkCount::Tiles, Pl.work.tile_rows * Pl.work.tile_cols>(counts), l1_acc);
     }
+}
+
+/// The pack thread's part of a Compute API pack of the Dest tensor at Dest row dest_row to the L1 tensor at byte
+/// address l1_address: configure, then execute (pack_configure_entry, pack_execute_entry). l1_acc is read only when
+/// the Plan's l1_acc is Toggle::Runtime. counts is the run-time side of the Plan's Work (an empty object when every
+/// count is compile time).
+template <Thread On, Plan Pl>
+inline __attribute__((always_inline)) void pack(const WorkCounts<Pl.work>& counts, std::uint32_t dest_row, std::uint32_t l1_address, bool l1_acc = false)
+{
+    pack_configure_entry<On, Pl>();
+    pack_execute_entry<On, Pl>(counts, dest_row, l1_address, l1_acc);
 }
 
 } // namespace llk::llk_lib

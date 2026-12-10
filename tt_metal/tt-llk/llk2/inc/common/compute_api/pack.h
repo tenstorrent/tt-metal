@@ -90,11 +90,14 @@ inline __attribute__((always_inline)) auto pack(const Tensor<Dst, RD>& src, cons
         "unless sum_tiles makes dst one tile; or dst's alone, src being a whole Dest tensor of the bound's size");
 
     constexpr const Resolved& r = resolved<pack_op, Dst, O, Mods>;
+    // Configure first: it reads neither tensor, so the packer is programmed while this thread would otherwise wait
+    // for math to hand src over (llk_lib/pack.h, pack_configure_entry). Execute, which reads them, after the acquires.
+    llk_lib::pack_configure_entry<Thread::Pack, r.plan>();
     llk_lib::acquire<Thread::Pack, Exu::Packer, Dst>();
     llk_lib::acquire<Thread::Pack, Exu::Packer, O>();
     LLK_ASSERT(same_runtime_count(src, dst), "pack: src was written with another run-time size than dst has");
     const auto counts = work_counts<r.work>(src, dst); // the Work's run-time counts; empty when every size is compile time
-    llk_lib::pack<Thread::Pack, r.plan>(counts, src.address, dst.address, accumulate);
+    llk_lib::pack_execute_entry<Thread::Pack, r.plan>(counts, src.address, dst.address, accumulate);
     return as_owned<Thread::Pack, Exu::Packer>(dst); // dst as it came: its count is the one packed (same_runtime_count)
 }
 } // namespace detail
