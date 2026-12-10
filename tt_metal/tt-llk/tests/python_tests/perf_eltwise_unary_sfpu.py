@@ -20,8 +20,7 @@ from helpers.llk_params import (
 )
 from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
-from helpers.sfpu_domains import sfpu_unary_ops
-from quasar.test_eltwise_unary_sfpu_quasar import MAIN_MATHOPS as QUASAR_MAIN_MATHOPS
+from helpers.sfpu_domains import QUASAR_MAIN_UNARY_OPS, sfpu_unary_ops
 from test_eltwise_unary_sfpu import eltwise_unary_sfpu
 
 _OPS_WITHOUT_DEST_ACC = {
@@ -186,7 +185,7 @@ _EXTRA_FULL_FORMAT_OPS = frozenset(
 
 # Quasar's main unary family runs every op with a Float32 input on a 32-bit Dest, so these ops
 # also carry the two Float32-input pairs, at dest_acc=Yes (see _get_dest_acc_modes).
-_QUASAR_MAIN_OPS = frozenset(QUASAR_MAIN_MATHOPS)
+_QUASAR_MAIN_OPS = QUASAR_MAIN_UNARY_OPS
 _FP32_INPUT_FORMAT_PAIRS = [
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),

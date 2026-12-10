@@ -53,7 +53,12 @@ from helpers.sfpu_dispatch_constants import (
     THRESHOLD_V,
     UNARY_MAX_MIN_VALUE,
 )
-from helpers.sfpu_domains import for_op, op_edge_points, sfpu_unary_ops
+from helpers.sfpu_domains import (
+    QUASAR_MAIN_UNARY_OPS,
+    for_op,
+    op_edge_points,
+    sfpu_unary_ops,
+)
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import (
     StimuliSpec,
@@ -1866,6 +1871,11 @@ MAIN_MATHOPS = [
     for cfg in OP_CONFIGS
     if cfg.mathop in _BH_UNARY_OPS and cfg.mathop not in _NON_MAIN_MATHOPS
 ]
+# The Wormhole/Blackhole perf sweep gives these ops their Float32-input rows from the shared copy.
+assert set(MAIN_MATHOPS) == QUASAR_MAIN_UNARY_OPS, (
+    "update QUASAR_MAIN_UNARY_OPS in helpers/sfpu_domains.py to match MAIN_MATHOPS: "
+    f"{sorted(op.name for op in set(MAIN_MATHOPS) ^ QUASAR_MAIN_UNARY_OPS)}"
+)
 
 
 def _assert_op_format_pairs_partition_configs():
