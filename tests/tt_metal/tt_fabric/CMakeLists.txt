@@ -339,7 +339,11 @@ set_target_properties(
 )
 
 # Host-only Saturn fabric router logic tests (no device).
-add_executable(test_saturn_router_logic ${CMAKE_CURRENT_SOURCE_DIR}/saturn/test_saturn_router_logic.cpp)
+add_executable(
+    test_saturn_router_logic
+    ${CMAKE_CURRENT_SOURCE_DIR}/saturn/test_saturn_router_logic.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/saturn/test_saturn_route_translation.cpp
+)
 target_link_libraries(
     test_saturn_router_logic
     PRIVATE
