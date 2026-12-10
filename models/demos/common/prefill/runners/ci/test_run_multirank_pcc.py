@@ -1267,6 +1267,44 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(summary[summary.index("--summary-name") + 1], "glm54_sc1")
         self.assertIn("PCC GATE SKIPPED", result.stdout)
 
+    def test_glm54_uses_per_run_shm_names_in_ci(self):
+        """In CI GLM-5.4 names its service and ring after the run (MINFRA-2672); runner and producer share the id."""
+        sc1 = dict(
+            config="sc1", hosts=self.SC4_HOSTS[:1], extra_env={"TEST_READY_RANKS": "1", "TEST_DISCOVERY_RANKS": "1"}
+        )
+        for name, kwargs in (("sc4", {}), ("sc1", sc1)):
+            with self.subTest(name):
+                extra_env = {**kwargs.get("extra_env", {}), "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
+                result, records = self.run_harness("glm54", **{**kwargs, "extra_env": extra_env})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                runner = self.one_record(records, "runner")["env"]
+                producer = self.one_record(records, "producer")["env"]
+                service_id = f"glm54_{name}_123_2"
+                self.assertEqual(runner["PREFILL_H2D_SERVICE_ID"], service_id)
+                self.assertEqual(producer["PREFILL_H2D_SERVICE_ID"], service_id)
+                self.assertEqual(
+                    runner["PREFILL_LAYER_COMPLETION_RING"], f"/tt_prefill_layer_completion_ring_{service_id}"
+                )
+
+    def test_glm54_keeps_default_shm_names_outside_ci_and_takes_a_callers(self):
+        result, records = self.run_harness("glm54")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for kind in ("runner", "producer"):
+            env = self.one_record(records, kind)["env"]
+            self.assertNotIn("PREFILL_H2D_SERVICE_ID", env)
+            self.assertNotIn("PREFILL_LAYER_COMPLETION_RING", env)
+        result, records = self.run_harness(
+            "glm54", extra_env={"GITHUB_RUN_ID": "123", "PREFILL_H2D_SERVICE_ID": "mine"}
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        runner = self.one_record(records, "runner")["env"]
+        self.assertEqual(runner["PREFILL_H2D_SERVICE_ID"], "mine")
+        self.assertEqual(self.one_record(records, "producer")["env"]["PREFILL_H2D_SERVICE_ID"], "mine")
+        self.assertEqual(runner["PREFILL_LAYER_COMPLETION_RING"], "/tt_prefill_layer_completion_ring_mine")
+        result, _ = self.run_harness("glm54", extra_env={"PREFILL_H2D_SERVICE_ID": "bad/id"})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("PREFILL_H2D_SERVICE_ID must be", result.stderr)
+
     def test_glm54_waits_for_all_four_ranks_and_has_no_table_to_wait_for(self):
         result, records = self.run_harness("glm54", extra_env={"TEST_READY_RANKS": "3", "TABLE_WAIT_SECS": "10"})
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
