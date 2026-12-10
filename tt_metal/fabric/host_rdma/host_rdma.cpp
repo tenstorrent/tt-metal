@@ -323,6 +323,21 @@ void HostRdmaService::log_test_service_counters() const {
     for (uint32_t i = 0; i < 8; i++) {
         w[i] = read_word(pad + i * sizeof(uint32_t));
     }
+    if (const char* pmc = std::getenv("TT_FDP_TEST_SERVICE_PMC"); pmc != nullptr && pmc[0] != '\0') {
+        log_info(
+            tt::LogFabric,
+            "TESTPMC chip={} window_packets={} cycles={} instret={} ev3={} ev4={} sel3={} sel4={} packets={}",
+            chip_,
+            w[0],
+            w[1],
+            w[2],
+            w[3],
+            w[4],
+            w[5],
+            w[6],
+            w[7]);
+        return;
+    }
     if (const char* prof = std::getenv("TT_FDP_TEST_SERVICE_PROFILE"); prof != nullptr && prof[0] == '1') {
         log_info(
             tt::LogFabric,
@@ -569,6 +584,14 @@ std::map<std::string, std::string> service_kernel_extra_defines() {
     }
     if (const char* prof = std::getenv("TT_FDP_TEST_SERVICE_PROFILE"); prof != nullptr && prof[0] == '1') {
         defines["TEST_SERVICE_PROFILE"] = "1";
+    }
+    // TT_FDP_TEST_SERVICE_PMC=<ev3>,<ev4>: the PMC window (selects as in TT_METAL_PROFILE_RISCV_PMC, hex or decimal).
+    if (const char* pmc = std::getenv("TT_FDP_TEST_SERVICE_PMC"); pmc != nullptr && pmc[0] != '\0') {
+        const std::string sel(pmc);
+        const auto comma = sel.find(',');
+        defines["TEST_SERVICE_PMC_EV3"] = std::to_string(std::stoul(sel.substr(0, comma), nullptr, 0));
+        defines["TEST_SERVICE_PMC_EV4"] =
+            comma == std::string::npos ? "0" : std::to_string(std::stoul(sel.substr(comma + 1), nullptr, 0));
     }
     if (const char* opt = std::getenv("TT_FDP_TEST_SERVICE_OPT"); opt != nullptr && opt[0] != '\0') {
         defines["TEST_SERVICE_OPT"] = std::to_string(std::stoul(opt));

@@ -70,6 +70,15 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 #ifndef TEST_SERVICE_PROFILE
 #define TEST_SERVICE_PROFILE 0
 #endif
+// TEST_SERVICE_PMC_EV3 / _EV4 (Blackhole mhpmevent selects, tt-llk riscv_pmc_blackhole.h; either non-zero turns the
+// window on): mcycle, minstret and the two event counters from packet PMC_FIRST to packet PMC_LAST started, written at
+// exit in place of the usual counters (packets, cycles, instructions, event 3, event 4). Two compares per packet.
+#ifndef TEST_SERVICE_PMC_EV3
+#define TEST_SERVICE_PMC_EV3 0
+#endif
+#ifndef TEST_SERVICE_PMC_EV4
+#define TEST_SERVICE_PMC_EV4 0
+#endif
 // When the receiver flushes the writes before a completion increment: 1 (the library's) when the increment goes to
 // another core than the data, 0 never, 2 always (the library before the fix).
 #ifndef TEST_SERVICE_FLUSH
@@ -85,6 +94,9 @@ constexpr uint32_t MODE = TEST_SERVICE_MODE;
 static_assert(MODE == MODE_DATA || MODE == MODE_L1 || MODE == MODE_REPLAY);
 constexpr uint32_t DELAY_CYCLES = TEST_SERVICE_DELAY;
 constexpr bool PROFILE = TEST_SERVICE_PROFILE != 0;
+constexpr bool PMC = TEST_SERVICE_PMC_EV3 != 0 || TEST_SERVICE_PMC_EV4 != 0;
+constexpr uint32_t PMC_FIRST = 1000;
+constexpr uint32_t PMC_LAST = 51000;
 constexpr bool NONBLOCKING_SEND = (TEST_SERVICE_OPT & 8) != 0;
 constexpr bool DEFER_WRITE_CHECK = (TEST_SERVICE_OPT & 1) != 0 || NONBLOCKING_SEND;
 constexpr bool DEFER_READ_CHECK = (TEST_SERVICE_OPT & 2) != 0;
@@ -216,6 +228,22 @@ FORCE_INLINE uint32_t prof_now() {
     } else {
         return 0;
     }
+}
+
+// PMC window snapshots: cycles, instructions retired, event 3, event 4.
+uint32_t pmc_begin[4];
+uint32_t pmc_end[4];
+template <uint32_t CSR>
+FORCE_INLINE uint32_t read_pmc_csr() {
+    uint32_t value;
+    asm volatile("csrr %0, %1" : "=r"(value) : "i"(CSR) : "memory");
+    return value;
+}
+FORCE_INLINE void pmc_snapshot(uint32_t* out) {
+    out[0] = read_pmc_csr<0xB00>();  // mcycle
+    out[1] = read_pmc_csr<0xB02>();  // minstret
+    out[2] = read_pmc_csr<0xB03>();  // mhpmcounter3
+    out[3] = read_pmc_csr<0xB04>();  // mhpmcounter4
 }
 
 FORCE_INLINE uint32_t trid_of(uint32_t index) { return index + 1; }
@@ -551,6 +579,13 @@ FORCE_INLINE void count_start() {
     if (packets_started++ == 0) {
         first_start = get_timestamp_32b();
     }
+    if constexpr (PMC) {
+        if (packets_started == PMC_FIRST) {
+            pmc_snapshot(pmc_begin);
+        } else if (packets_started == PMC_LAST) {
+            pmc_snapshot(pmc_end);
+        }
+    }
     if (starving) {
         starving = false;
         starve_cycles += get_timestamp_32b() - starve_start;
@@ -749,6 +784,10 @@ void kernel_main() {
     routing_table = reinterpret_cast<const tt_l1_ptr tt::tt_fabric::routing_l1_info_t*>(header->routing_table_addr);
 #endif
 
+    if constexpr (PMC) {
+        asm volatile("csrw 0x323, %0" ::"r"(static_cast<uint32_t>(TEST_SERVICE_PMC_EV3)));
+        asm volatile("csrw 0x324, %0" ::"r"(static_cast<uint32_t>(TEST_SERVICE_PMC_EV4)));
+    }
     uint32_t pass = 0;
     while (true) {
         invalidate_l1_cache();
@@ -797,7 +836,16 @@ void kernel_main() {
             close_channel(c);
         }
     }
-    if constexpr (PROFILE) {
+    if constexpr (PMC) {
+        header->pad[0] = packets_started >= PMC_LAST ? PMC_LAST - PMC_FIRST : 0;
+        header->pad[1] = pmc_end[0] - pmc_begin[0];
+        header->pad[2] = pmc_end[1] - pmc_begin[1];
+        header->pad[3] = pmc_end[2] - pmc_begin[2];
+        header->pad[4] = pmc_end[3] - pmc_begin[3];
+        header->pad[5] = TEST_SERVICE_PMC_EV3;
+        header->pad[6] = TEST_SERVICE_PMC_EV4;
+        header->pad[7] = packets_started;
+    } else if constexpr (PROFILE) {
         header->pad[0] = packets_started;
         header->pad[1] = prof_busy;
         header->pad[2] = prof_retire;
