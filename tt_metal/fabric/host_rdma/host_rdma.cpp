@@ -593,6 +593,9 @@ std::map<std::string, std::string> service_kernel_extra_defines() {
         defines["TEST_SERVICE_PMC_EV4"] =
             comma == std::string::npos ? "0" : std::to_string(std::stoul(sel.substr(comma + 1), nullptr, 0));
     }
+    if (const char* group = std::getenv("TT_FDP_TEST_SERVICE_GROUP"); group != nullptr && group[0] != '\0') {
+        defines["TEST_SERVICE_GROUP"] = std::to_string(std::stoul(group));
+    }
     if (const char* opt = std::getenv("TT_FDP_TEST_SERVICE_OPT"); opt != nullptr && opt[0] != '\0') {
         defines["TEST_SERVICE_OPT"] = std::to_string(std::stoul(opt));
     }

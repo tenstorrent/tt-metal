@@ -58,6 +58,10 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 // - 32 local layout fields: the staging slots' addresses and each channel's max payload read once into local memory
 //   (they do not change while the service runs) instead of from the volatile layout in L1 on every packet; the pass
 //   top invalidates the L1 cache, so each such read is an L1 access.
+// - 64 batched loop (DATA, L1; the DeepSeek V3 B1 CCL senders' shape): the staging slots form a ring of groups of
+//   TEST_SERVICE_GROUP slots; a group is filled from one channel (headers, then its reads under one read transaction
+//   ID), sent back to back once its reads landed (one write transaction ID, cached router slots), and retired with
+//   one write-ID poll, when its finished requests count as consumed. Groups ahead are filled while earlier ones send.
 // - 8 non-blocking send (implies 1): a router write is issued only when the write command buffer is free; while the
 //   previous 8 KB streams out the loop goes on with retires, headers and reads instead of waiting for the buffer.
 #ifndef TEST_SERVICE_OPT
@@ -73,6 +77,9 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 // TEST_SERVICE_PMC_EV3 / _EV4 (Blackhole mhpmevent selects, tt-llk riscv_pmc_blackhole.h; either non-zero turns the
 // window on): mcycle, minstret and the two event counters from packet PMC_FIRST to packet PMC_LAST started, written at
 // exit in place of the usual counters (packets, cycles, instructions, event 3, event 4). Two compares per packet.
+#ifndef TEST_SERVICE_GROUP
+#define TEST_SERVICE_GROUP 2
+#endif
 #ifndef TEST_SERVICE_PMC_EV3
 #define TEST_SERVICE_PMC_EV3 0
 #endif
@@ -102,6 +109,7 @@ constexpr bool DEFER_WRITE_CHECK = (TEST_SERVICE_OPT & 1) != 0 || NONBLOCKING_SE
 constexpr bool DEFER_READ_CHECK = (TEST_SERVICE_OPT & 2) != 0;
 constexpr bool CHANGED_FIELDS_HEADER = (TEST_SERVICE_OPT & 16) != 0;
 constexpr bool LOCAL_LAYOUT_FIELDS = (TEST_SERVICE_OPT & 32) != 0;
+constexpr bool BATCH_LOOP = (TEST_SERVICE_OPT & 64) != 0;
 constexpr bool LEAN_HEADER = (TEST_SERVICE_OPT & 4) != 0 || CHANGED_FIELDS_HEADER;
 
 constexpr uint32_t HEADER_BYTES = sizeof(PACKET_HEADER_TYPE);
@@ -707,6 +715,138 @@ void start_packets_round_robin() {
     }
 }
 
+// ---- Batched loop (TEST_SERVICE_OPT bit 64) ----
+constexpr uint32_t GROUP_SLOTS = TEST_SERVICE_GROUP;
+static_assert(abi::WINDOW % GROUP_SLOTS == 0, "the staging slots split into whole groups");
+constexpr uint32_t NUM_GROUPS = abi::WINDOW / GROUP_SLOTS;
+static_assert(2 * NUM_GROUPS + 1 <= 15, "a read and a write transaction ID per group");
+constexpr uint8_t GROUP_FREE = 0;
+constexpr uint8_t GROUP_READING = 1;
+constexpr uint8_t GROUP_WRITING = 2;
+struct Group {
+    uint8_t state;
+    uint8_t channel;
+    uint8_t count;
+    uint8_t requests_done;  // requests whose last packet is in this group
+};
+Group groups[NUM_GROUPS];
+uint32_t fill_group = 0;                   // next group to fill
+uint32_t send_group = 0;                   // next group to send
+uint32_t retire_group = 0;                 // oldest group being written
+uint32_t newest_read_group = NUM_GROUPS;   // the group whose reads were issued last (NUM_GROUPS: none)
+uint32_t newest_write_group = NUM_GROUPS;  // the group whose writes were issued last
+FORCE_INLINE uint32_t read_trid_of_group(uint32_t g) { return 1 + g; }
+FORCE_INLINE uint32_t write_trid_of_group(uint32_t g) { return 1 + NUM_GROUPS + g; }
+FORCE_INLINE uint32_t next_group(uint32_t g) { return g + 1 == NUM_GROUPS ? 0 : g + 1; }
+
+// Fills group g from the next channel with work: headers, then reads (DATA). False when no channel has work.
+bool fill_group_from_next_channel(uint32_t g) {
+    for (uint32_t tried = 0; tried < num_active; tried++) {
+        const uint32_t c = active[next_active];
+        next_active = next_active + 1 == num_active ? 0 : next_active + 1;
+        ChannelState& s = state(c);
+        if (!s.packetizing && !load_next_request(c, s)) {
+            continue;
+        }
+        Group& grp = groups[g];
+        grp.channel = static_cast<uint8_t>(c);
+        grp.count = 0;
+        grp.requests_done = 0;
+        if constexpr (MODE == MODE_DATA) {
+            noc_async_read_set_trid(read_trid_of_group(g));
+        }
+        uint32_t max_payload;
+        if constexpr (LOCAL_LAYOUT_FIELDS) {
+            max_payload = s.max_payload;
+        } else {
+            max_payload = channels[c].max_payload;
+        }
+        while (grp.count < GROUP_SLOTS) {
+            if (!s.packetizing && !load_next_request(c, s)) {
+                break;
+            }
+            const uint32_t index = g * GROUP_SLOTS + grp.count;
+            const uint32_t remaining = s.req.size - s.bytes_packetized;
+            const uint32_t payload = remaining < max_payload ? remaining : max_payload;
+            const bool last = payload == remaining;
+            form_header(index, s, payload, last);
+            if constexpr (MODE == MODE_DATA) {
+                noc_async_read_one_packet(
+                    get_noc_addr(s.req.src.x, s.req.src.y, s.req.src.addr + s.bytes_packetized),
+                    staging_of(index) + HEADER_BYTES,
+                    payload);
+            }
+            window[index].header_and_payload_bytes = align(HEADER_BYTES + payload, abi::NOC_ALIGNMENT);
+            s.bytes_packetized += payload;
+            s.packetizing = !last;
+            grp.requests_done += last ? 1 : 0;
+            grp.count++;
+            count_start();
+        }
+        grp.state = GROUP_READING;
+        newest_read_group = g;
+        return true;
+    }
+    return false;
+}
+
+FORCE_INLINE bool group_reads_landed(uint32_t g) {
+    if constexpr (MODE != MODE_DATA) {
+        return true;
+    }
+    // Only the newest read can still be untaken: every later issue waited for the command buffer.
+    if (newest_read_group == g && !noc_took_request(read_cmd_buf)) {
+        return false;
+    }
+    return ncrisc_noc_read_with_transaction_id_flushed(noc_index, read_trid_of_group(g));
+}
+
+void send_group_packets(uint32_t g) {
+    Group& grp = groups[g];
+    ChannelState& s = state(grp.channel);
+    use_stateful_cmd_bufs(grp.channel);
+    for (uint32_t i = 0; i < grp.count; i++) {
+        const uint32_t index = g * GROUP_SLOTS + i;
+        while (!take_router_slot(s)) {
+        }
+        s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
+            staging_of(index), window[index].header_and_payload_bytes, write_trid_of_group(g), noc_index);
+    }
+    grp.state = GROUP_WRITING;
+    newest_write_group = g;
+    newest_write_cmd_buf = s.conn.get_stateful_send_data_noc_cmd_buf();
+}
+
+FORCE_INLINE bool group_writes_done(uint32_t g) {
+    if (newest_write_group == g && !noc_took_request(newest_write_cmd_buf)) {
+        return false;
+    }
+    return ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, write_trid_of_group(g));
+}
+
+void batched_pass() {
+    // Retire written groups, oldest first: their staging slots are free and their requests done.
+    while (groups[retire_group].state == GROUP_WRITING && group_writes_done(retire_group)) {
+        Group& grp = groups[retire_group];
+        ChannelState& s = state(grp.channel);
+        s.consumed += grp.requests_done;
+        channels[grp.channel].consumed = s.consumed;
+        retired_total += grp.count;
+        last_retire = get_timestamp_32b();
+        grp.state = GROUP_FREE;
+        retire_group = next_group(retire_group);
+    }
+    // Send the oldest group whose reads landed.
+    if (groups[send_group].state == GROUP_READING && group_reads_landed(send_group)) {
+        send_group_packets(send_group);
+        send_group = next_group(send_group);
+    }
+    // Fill free groups ahead.
+    while (groups[fill_group].state == GROUP_FREE && fill_group_from_next_channel(fill_group)) {
+        fill_group = next_group(fill_group);
+    }
+}
+
 void open_channel(uint32_t c) {
     volatile abi::Channel& ch = channels[c];
     ChannelState& s = *new (&state(c)) ChannelState{};
@@ -767,6 +907,9 @@ void kernel_main() {
     for (uint32_t c = 0; c < abi::MAX_CHANNELS; c++) {
         initialized[c] = false;
     }
+    for (uint32_t g = 0; g < NUM_GROUPS; g++) {
+        groups[g].state = GROUP_FREE;
+    }
     for (uint32_t i = 0; i < abi::WINDOW; i++) {
         staging_addr_local[i] = header->staging_addr + i * header->staging_stride + HEADER_PAD;
         slot_route_valid[i] = false;
@@ -801,15 +944,19 @@ void kernel_main() {
         const uint32_t retired_before = retired_total;
         const uint32_t written_before = writes_issued + retired_total;
         pass_form = pass_read = pass_slot = 0;
-        if constexpr (MODE != MODE_REPLAY) {
+        if constexpr (MODE != MODE_REPLAY && !BATCH_LOOP) {
             retire_acked_packets();
         }
         const uint32_t t1 = prof_now();
-        if constexpr (MODE != MODE_REPLAY) {
+        if constexpr (MODE != MODE_REPLAY && !BATCH_LOOP) {
             send_packets_whose_reads_landed();
         }
         const uint32_t t2 = prof_now();
-        start_packets_round_robin();
+        if constexpr (MODE != MODE_REPLAY && BATCH_LOOP) {
+            batched_pass();
+        } else {
+            start_packets_round_robin();
+        }
         if constexpr (PROFILE) {
             const uint32_t t3 = prof_now();
             if (in_flight_at_start != 0 || packets_started != started_before) {
