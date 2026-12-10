@@ -15,41 +15,37 @@
 // well below the bandwidth*latency the DRAM-write pipeline needs to stay busy.
 // Issuing all tile_height sticks (up to 256 KiB in flight) before one barrier
 // hides write latency and lifts the DRAM-write duty cycle toward ttnn's ceiling.
-// Each cb_wait_front holds exactly ONE tile-row and every stick reads a disjoint
-// slice of it, so one per-tile-row barrier is sufficient for correct CB reuse —
+// Each wait_front holds exactly ONE tile-row and every stick reads a disjoint
+// slice of it, so one per-tile-row barrier is sufficient for correct DFB reuse —
 // identical cadence to ttnn's per-block noc_async_write_barrier.
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
-#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    const uint32_t num_tile_rows = get_arg_val<uint32_t>(1);
-    const uint32_t start_stick_id = get_arg_val<uint32_t>(2);
-    const uint32_t padded_row_size_bytes = get_arg_val<uint32_t>(3);
+    const uint32_t num_tile_rows = get_arg(args::num_tile_rows);
+    const uint32_t start_stick_id = get_arg(args::start_stick_id);
+    const uint32_t padded_row_size_bytes = get_arg(args::padded_row_size_bytes);
     // For unpadding: per-batch unpadded height. If 0, no unpadding.
     // padded_batch_h = physical sticks per batch (Ht * 32).
     // out_page_start = output page ID (excludes padding sticks from prior cores).
-    const uint32_t H_unpadded = get_arg_val<uint32_t>(4);
-    const uint32_t padded_batch_h = get_arg_val<uint32_t>(5);
-    const uint32_t out_page_start = get_arg_val<uint32_t>(6);
+    const uint32_t H_unpadded = get_arg(args::H_unpadded);
+    const uint32_t padded_batch_h = get_arg(args::padded_batch_h);
+    const uint32_t out_page_start = get_arg(args::out_page_start);
 
-    constexpr uint32_t cb_out = get_compile_time_arg_val(0);
-    constexpr uint32_t unpadded_row_size_bytes = get_compile_time_arg_val(1);
-    constexpr auto dst_args = TensorAccessorArgs<2>();
-    constexpr uint32_t num_tiles_per_row = get_compile_time_arg_val(dst_args.next_compile_time_args_offset());
+    constexpr uint32_t unpadded_row_size_bytes = get_arg(args::unpadded_row_size_bytes);
+    constexpr uint32_t num_tiles_per_row = get_arg(args::num_tiles_per_row);
 
     constexpr uint32_t tile_height = 32;
 
     // The logical row payload can be narrower than the destination buffer's
-    // aligned physical page. Use the accessor pitch for page addressing and
-    // retain ``unpadded_row_size_bytes`` only as the write length.
-    const uint32_t destination_page_size = dst_args.get_aligned_page_size();
-    const auto d = TensorAccessor(dst_args, dst_addr, destination_page_size);
+    // aligned physical page: the accessor's page pitch addresses pages, and
+    // ``unpadded_row_size_bytes`` is only the write length.
+    const auto d = TensorAccessor(tensor::dst);
 
     Noc noc;
-    CircularBuffer out_cb(cb_out);
+    DataflowBuffer out_cb(dfb::out);
 
     uint32_t out_stick_id = (H_unpadded > 0) ? out_page_start : start_stick_id;
     bool do_unpad = (H_unpadded > 0);
@@ -81,7 +77,7 @@ void kernel_main() {
         }
 
         // Single barrier per tile-row (ttnn per-block cadence): drains all
-        // writes so the CB slot is safe to reuse. A no-op if 0 sticks issued.
+        // writes so the DFB entries are safe to reuse. A no-op if 0 sticks issued.
         noc.async_write_barrier();
 
         out_cb.pop_front(num_tiles_per_row);
