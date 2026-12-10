@@ -364,6 +364,16 @@ class Conv2d(Module):
         (288, 512, 256, 12): 8,
     }
 
+    # Mesh shape -> (input height, input width, in channels, out channels) -> ttnn.Conv2dConfig fields for that
+    # conv (e.g. act_block_h_override), on top of the defaults in forward. A missing shape keeps the defaults.
+    # Models set entries for their own convs with configure_conv2d.
+    conv_config_params: dict[tuple[int, ...], dict[tuple[int, int, int, int], dict]] = {}
+
+    # Same keys -> number of equal output-channel slices of the weights the conv runs as, one conv each, concatenated
+    # on the channels, so that each slice's full-inner-dim weights fit in L1 where all of them do not. It needs
+    # replicated weights. A missing shape runs one conv.
+    out_channel_split_params: dict[tuple[int, ...], dict[tuple[int, int, int, int], int]] = {}
+
     # TODO: Allow weight initialization?
     def __init__(
         self,
@@ -450,8 +460,10 @@ class Conv2d(Module):
         self.ccl_manager = ccl_manager
         self.use_barrier = use_barrier
 
-        # (batch, height, width, num_slices) -> device (weight, bias) prepared for that input.
+        # (batch, height, width, num_slices[, part, parts]) -> device (weight, bias) prepared for that input.
         self._prepared: dict[tuple, tuple[ttnn.Tensor, ttnn.Tensor | None]] = {}
+        # Number of output-channel slices -> host (weight, bias) of each slice.
+        self._weight_parts: dict[int, list[tuple[ttnn.Tensor, ttnn.Tensor | None]]] = {}
 
     @classmethod
     def from_torch(
@@ -489,8 +501,28 @@ class Conv2d(Module):
                 ttnn.deallocate(bias)
         self._prepared.clear()
 
+    def _weight_split(self, parts: int) -> list[tuple[ttnn.Tensor, ttnn.Tensor | None]]:
+        if parts not in self._weight_parts:
+
+            def cut(t: ttnn.Tensor, dim: int) -> list[ttnn.Tensor]:
+                full = ttnn.to_torch(ttnn.get_device_tensors(t)[0])
+                return [
+                    ttnn.from_torch(
+                        piece.contiguous(),
+                        dtype=t.dtype,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+                    )
+                    for piece in full.chunk(parts, dim)
+                ]
+
+            biases = cut(self.bias.data, 3) if self.bias is not None else [None] * parts
+            self._weight_parts[parts] = list(zip(cut(self.weight.data, 0), biases))
+        return self._weight_parts[parts]
+
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         self._release_prepared()
+        self._weight_parts.clear()
 
         bias = state.pop("bias", None)
         if bias is not None:
@@ -501,6 +533,7 @@ class Conv2d(Module):
 
     def deallocate_weights(self) -> None:
         self._release_prepared()
+        self._weight_parts.clear()
         super().deallocate_weights()
 
     def forward(
@@ -551,6 +584,8 @@ class Conv2d(Module):
                 msg = f"expected input channel dimension to be {expected_c}, but got {c}"
                 raise ValueError(msg)
 
+        mesh_shape = tuple(self.mesh_device.shape)
+        shape = (h, w, self.in_channels, self.out_channels)
         fixed = self.fixed_slice_hw is not None
         if fixed:
             # Fixed slices read a row-major input; the channel gather above
@@ -563,36 +598,90 @@ class Conv2d(Module):
                 slice_height=self.fixed_slice_hw[0], slice_width=self.fixed_slice_hw[1]
             )
         else:
-            slice_params = self.slice_params.get(tuple(self.mesh_device.shape), self.slice_default)
-            num_slices = slice_params.get((h, w, self.in_channels, self.out_channels))
+            slice_params = self.slice_params.get(mesh_shape, self.slice_default)
+            num_slices = slice_params.get(shape)
             slice_config = (
                 ttnn.Conv2dSliceConfig(num_slices=num_slices, slice_type=ttnn.Conv2dDRAMSliceWidth)
                 if num_slices is not None
                 else None
             )
 
-        in_channels = self.in_channels // self.in_mesh_axis_size
         out_channels = self.weight.data.shape[0]
+        shape_config = self.conv_config_params.get(mesh_shape, {}).get(shape, {})
         conv_config = ttnn.Conv2dConfig(
-            act_block_h_override=32,
-            weights_dtype=self.weight.dtype,
-            config_tensors_in_dram=self.config_tensors_in_dram,
+            **{
+                "act_block_h_override": 32,
+                "weights_dtype": self.weight.dtype,
+                "config_tensors_in_dram": self.config_tensors_in_dram,
+                **shape_config,
+            }
         )
+        parts = self.out_channel_split_params.get(mesh_shape, {}).get(shape, 1)
 
         # The prepared layout depends on the slice config and on the shard
         # scheme and channel alignment conv2d picks, which follow the input
         # size. Fixed slices have the same shape at every size, so conv2d picks
         # the same scheme and alignment for them at every size, and one prepared
         # set serves every size, unless the conv folds its stride (stride equal
-        # to the kernel) or gets a sharded input, whose shard spec follows the
-        # size. Fixed slices span the batch, so the batch stays in the key. The
+        # to the kernel), gets a sharded input, whose shard spec follows the
+        # size, or has a per-shape config or output-channel slices, which can
+        # differ by size. Fixed slices span the batch, so the batch stays in the key. The
         # input layout and dtype also reach prepare_conv_weights but are not in
         # the key, which assumes each Conv2d instance always gets inputs with the
         # same memory config, layout and dtype.
         may_fold = self.stride == self.kernel_size and self.stride != (1, 1)
-        size_free = fixed and not may_fold and not x.is_sharded()
+        size_free = fixed and not may_fold and not x.is_sharded() and not shape_config and parts == 1
         key_slices = ("fixed", *self.fixed_slice_hw) if fixed else num_slices
         prepared_key = (b, key_slices) if size_free else (b, h, w, key_slices)
+        if parts == 1:
+            bias = self.bias.data if self.bias is not None else None
+            x, out_height, out_width = self._conv(
+                x, self.weight.data, bias, out_channels, prepared_key, conv_config, slice_config
+            )
+        else:
+            if self.in_mesh_axis is not None or self.out_mesh_axis is not None or out_channels % parts:
+                msg = f"{parts} output-channel slices need replicated weights and divisible out_channels {out_channels}"
+                raise ValueError(msg)
+            outputs = []
+            for part, (weight, bias) in enumerate(self._weight_split(parts)):
+                out, out_height, out_width = self._conv(
+                    x, weight, bias, out_channels // parts, (*prepared_key, part, parts), conv_config, slice_config
+                )
+                if out.is_sharded():
+                    interleaved = ttnn.sharded_to_interleaved(out, ttnn.DRAM_MEMORY_CONFIG)
+                    ttnn.deallocate(out)
+                    out = interleaved
+                outputs.append(out)
+            x = ttnn.concat(outputs, dim=-1)
+            for out in outputs:
+                ttnn.deallocate(out)
+
+        if flat_output:
+            # conv2d returns (1, 1, batch * out_height * out_width,
+            # out_channels).
+            x = ttnn.reshape(x, (b, 1, out_height * out_width, -1))
+        else:
+            x = ttnn.reshape(x, (b, out_height, out_width, -1))
+
+        if self.in_mesh_axis is not None:
+            x = self.ccl_manager.reduce_scatter(
+                x, dim=-1, mesh_axis=self.in_mesh_axis, use_persistent_buffer=use_persistent_buffer
+            )
+
+        return x
+
+    def _conv(
+        self,
+        x: ttnn.Tensor,
+        weight: ttnn.Tensor,
+        bias: ttnn.Tensor | None,
+        out_channels: int,
+        prepared_key: tuple,
+        conv_config: ttnn.Conv2dConfig,
+        slice_config: ttnn.Conv2dSliceConfig | None,
+    ) -> tuple[ttnn.Tensor, int, int]:
+        b, h, w, _ = x.shape
+        in_channels = self.in_channels // self.in_mesh_axis_size
         prepared_weight, prepared_bias = self._prepared.get(prepared_key, (None, None))
         if prepared_weight is None:
             base_kwargs = {
@@ -610,19 +699,19 @@ class Conv2d(Module):
                 "conv_config": conv_config,
             }
             prepared_weight = ttnn.prepare_conv_weights(
-                weight_tensor=self.weight.data,
+                weight_tensor=weight,
                 weights_format="OIHW",
                 input_memory_config=x.memory_config(),
                 input_layout=x.get_layout(),
-                has_bias=self.bias is not None,
+                has_bias=bias is not None,
                 input_dtype=x.dtype,
                 slice_config=slice_config,
                 **base_kwargs,
             )
             prepared_weight = ttnn.to_device(prepared_weight, self.mesh_device)
-            if self.bias is not None:
+            if bias is not None:
                 prepared_bias = ttnn.prepare_conv_bias(
-                    bias_tensor=self.bias.data,
+                    bias_tensor=bias,
                     input_memory_config=x.memory_config(),
                     input_layout=x.get_layout(),
                     input_dtype=x.dtype,
@@ -662,20 +751,7 @@ class Conv2d(Module):
             )
             raise RuntimeError(msg) from e
         self._prepared[prepared_key] = (prepared_weight, prepared_bias)
-
-        if flat_output:
-            # conv2d returns (1, 1, batch * out_height * out_width,
-            # out_channels).
-            x = ttnn.reshape(x, (b, 1, out_height * out_width, -1))
-        else:
-            x = ttnn.reshape(x, (b, out_height, out_width, -1))
-
-        if self.in_mesh_axis is not None:
-            x = self.ccl_manager.reduce_scatter(
-                x, dim=-1, mesh_axis=self.in_mesh_axis, use_persistent_buffer=use_persistent_buffer
-            )
-
-        return x
+        return x, out_height, out_width
 
 
 def warm_fixed_slice_flatten(
@@ -711,6 +787,8 @@ def configure_conv2d(
     config_tensors_in_dram: bool | None = None,
     replace: bool = False,
     fixed_slice_hw: tuple[int, int] | None = None,
+    conv_config_params: dict[tuple[int, ...], dict[tuple[int, int, int, int], dict]] | None = None,
+    out_channel_split_params: dict[tuple[int, ...], dict[tuple[int, int, int, int], int]] | None = None,
 ) -> None:
     """Configure every Conv2d in ``module``'s tree.
 
@@ -718,6 +796,8 @@ def configure_conv2d(
     each mesh shape it names, for these instances only; with ``replace`` it takes the place of the
     shared entries for those mesh shapes. ``config_tensors_in_dram`` and ``fixed_slice_hw`` override
     the class defaults for them; ``fixed_slice_hw`` of (0, 0) turns fixed slices off.
+    ``conv_config_params`` and ``out_channel_split_params`` (same layouts as the class tables) replace
+    those tables for these instances.
     """
     if isinstance(module, Conv2d):
         if slice_params is not None:
@@ -733,6 +813,12 @@ def configure_conv2d(
             if fixed != module.fixed_slice_hw:
                 module._release_prepared()
                 module.fixed_slice_hw = fixed
+        if conv_config_params is not None or out_channel_split_params is not None:
+            module._release_prepared()
+        if conv_config_params is not None:
+            module.conv_config_params = conv_config_params
+        if out_channel_split_params is not None:
+            module.out_channel_split_params = out_channel_split_params
     for _, child in module.named_children():
         configure_conv2d(
             child,
@@ -740,4 +826,6 @@ def configure_conv2d(
             config_tensors_in_dram=config_tensors_in_dram,
             replace=replace,
             fixed_slice_hw=fixed_slice_hw,
+            conv_config_params=conv_config_params,
+            out_channel_split_params=out_channel_split_params,
         )
