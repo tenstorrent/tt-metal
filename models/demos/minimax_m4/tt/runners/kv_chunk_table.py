@@ -5,7 +5,10 @@
 Two configs, named by position like the M3 / blaze decode tables (the KV manager pairs tables by name and id):
 
     "00" latent  [V192 | rope64 interleaved pairs], ROW_MAJOR fp8_e4m3 (or bf16), 256 wide.
-                 One chunk = 32 consecutive cache rows = 32 tokens; 32 * 256 * 1 B = 8192 B (16384 B bf16).
+                 One entry = 16 tokens = half of a 32-row bank shard: 16 * 256 * 1 B = 4096 B (8192 B bf16). A
+                 chip's 32-row shard is 32 consecutive tokens stored contiguously on one bank, so its two entries
+                 are (pos, addr) and (pos + 16, addr + 4096). 16 tokens is decode's stripe / page / indexer block
+                 (M4_BLOCK_TOKENS), and the KVM pairs equal-sized chunks (COORD 12:50Z, P11).
     "01" index_k pooled 4:1 index keys in rotary_permutation(128, 64) order, bfp8 TILE, 128 wide.
                  One chunk = one 32-row tile row = 32 pooled keys = 128 tokens; 4 tiles * 1088 B = 4352 B.
 
@@ -33,6 +36,7 @@ _TILE_BYTES = {ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048}
 _RM_BYTES = {ttnn.fp8_e4m3: 1, ttnn.bfloat16: 2}
 
 CONFIGS = ("latent", "index_k")  # id order = migration contract
+LATENT_ENTRY_TOKENS = 16  # entries per 32-row latent shard: ROWS_PER_BANK_CHUNK // LATENT_ENTRY_TOKENS
 
 
 def latent_chunk_bytes(dtype, width: int = 256) -> int:
@@ -89,9 +93,11 @@ def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp,
     if kv_cache.keys.dtype != ttnn.bfloat8_b:
         raise ValueError(f"index_k must be bfloat8_b for migration, got {kv_cache.keys.dtype}")
 
-    specs = [  # (label, tokens per bank chunk, bytes per bank chunk)
-        ("latent", ROWS_PER_BANK_CHUNK, latent_chunk_bytes(kv_cache.latent.dtype, kv_cache.latent.shape[-1])),
-        ("index_k", ROWS_PER_BANK_CHUNK * pool, index_k_chunk_bytes(kv_cache.keys.dtype, kv_cache.keys.shape[-1])),
+    # (label, tokens per bank shard, bytes per bank shard, table entries per shard)
+    specs = [
+        ("latent", ROWS_PER_BANK_CHUNK, latent_chunk_bytes(kv_cache.latent.dtype, kv_cache.latent.shape[-1]),
+         ROWS_PER_BANK_CHUNK // LATENT_ENTRY_TOKENS),
+        ("index_k", ROWS_PER_BANK_CHUNK * pool, index_k_chunk_bytes(kv_cache.keys.dtype, kv_cache.keys.shape[-1]), 1),
     ]
 
     if stage_layouts is None:
@@ -112,10 +118,11 @@ def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp,
         raise RuntimeError("latent and index_k layouts must cover the same per-stage layer ranges")
 
     table = ttnn.experimental.disaggregation.KvChunkAddressTable({
-        config_name(i): _make_config(total, seq, users, tok, nbytes) for i, (_, tok, nbytes) in enumerate(specs)})
+        config_name(i): _make_config(total, seq, users, tok // k, nbytes // k) for i, (_, tok, nbytes, k) in enumerate(specs)})
 
     hosts = set()
-    for cid, (label, tok, nbytes) in enumerate(specs):
+    for cid, (label, tok, nbytes, k) in enumerate(specs):
+        etok, ebytes = tok // k, nbytes // k
         for stage in stage_layouts[cid]:
             host_name = stage.get("host_name") or f"host-{stage['host_tag']:08x}"
             for row in range(sp):
@@ -129,14 +136,15 @@ def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp,
                         base_addr=stage["base_addr"], num_banks=stage["num_banks"], num_users=users,
                         stage_count=stage["count"], first_layer=stage["first_layer"], sp_row=row, sp=sp,
                         chunk_size=chunk_size, max_seq_len=seq, tokens_per_bank_chunk=tok, chunk_bytes=nbytes):
-                    loc = ttnn.experimental.disaggregation.KvCacheLocation()
-                    loc.noc_addr = (bank << 32) | addr
-                    loc.size_bytes = nbytes
-                    loc.device_group_index = group
-                    table.set(layer, pos, slot, loc, cid)
+                    for e in range(k):  # a shard's rows are its tokens in order: entry e = rows [e*etok, +etok)
+                        loc = ttnn.experimental.disaggregation.KvCacheLocation()
+                        loc.noc_addr = (bank << 32) | (addr + e * ebytes)
+                        loc.size_bytes = ebytes
+                        loc.device_group_index = group
+                        table.set(layer, pos + e * etok, slot, loc, cid)
 
     ttnn.experimental.disaggregation.export_to_protobuf_file(table, path)
-    logger.info(f"[migration] M4 KV chunk table -> {path} (configs 00 latent {specs[0][1]} tok/{specs[0][2]} B, "
-                f"01 index_k {specs[1][1]} tok/{specs[1][2]} B; stages={len(stage_layouts[0])}, layers={total}, "
+    logger.info(f"[migration] M4 KV chunk table -> {path} (configs 00 latent {specs[0][1] // specs[0][3]} tok/"
+                f"{specs[0][2] // specs[0][3]} B, 01 index_k {specs[1][1]} tok/{specs[1][2]} B; stages={len(stage_layouts[0])}, layers={total}, "
                 f"entries={table.total_entries()})")
     return path
