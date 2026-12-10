@@ -208,6 +208,8 @@ repos:
       language: python
       additional_dependencies: ["pytest==8.3.5"]
       pass_filenames: true
+      types: []
+      types_or: [file, symlink]
       files: |
         (?x)^(
           scripts/(test_)?run_checker_tests\.py|

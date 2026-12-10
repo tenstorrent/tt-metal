@@ -53,6 +53,9 @@ def test_in_scope_symlink_runs_the_layering_suite():
     assert pattern.search(".pre-commit-config.yaml")
     assert pattern.search("ttnn/new_link.py")
     assert pattern.search("models/new_link.ipynb")
+    body = _hook_body()
+    assert "types: []" in body
+    assert "types_or: [file, symlink]" in body
 
 
 def test_absolute_path_is_repo_relative():
