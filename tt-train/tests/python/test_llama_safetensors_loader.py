@@ -1196,7 +1196,7 @@ class TestWriteHf:
         with expect_error(NotADirectoryError, "not a directory"):
             write_hf([], self.LAYOUT, dangling, np.float32)
 
-    def test_rejects_directory_collision_and_handles_out_of_order_shards(self, tmp_path, expect_error):
+    def test_rejects_directory_collision_and_handles_out_of_order_shards(self, tmp_path, monkeypatch, expect_error):
         a = np.arange(8, dtype=np.float32).reshape(4, 2)
         b = np.arange(8, 16, dtype=np.float32).reshape(4, 2)
         # Directory with same name as target file must fail before replacement without losing the directory.
@@ -1207,9 +1207,26 @@ class TestWriteHf:
             write_hf([("a", a), ("b", b)], self.LAYOUT, collide_dir, np.float32)
         assert (collide_dir / "model.safetensors" / "sentinel").read_bytes() == b"keep"
 
-        # Reverse parameter order flushes shard 2 immediately when it completes, then shard 1.
+        # Reverse parameter order flushes shard 2 immediately when it completes, before "a" is yielded.
+        import safetensors.numpy as st_np
+
+        saved: list[str] = []
+        real_save_file = st_np.save_file
+
+        def spy_save_file(tensors, filename, metadata=None):
+            saved.append(Path(filename).name)
+            return real_save_file(tensors, filename, metadata=metadata)
+
+        monkeypatch.setattr(st_np, "save_file", spy_save_file)
+
+        def reverse_stream():
+            yield "b", b
+            assert saved == ["model-00002-of-00002.safetensors"], f"expected eager flush of shard 2, got {saved}"
+            yield "a", a
+
         out = tmp_path / "reverse"
-        write_hf([("b", b), ("a", a)], self.LAYOUT, out, np.float32, max_shard_size=40)
+        write_hf(reverse_stream(), self.LAYOUT, out, np.float32, max_shard_size=40)
+        assert saved == ["model-00002-of-00002.safetensors", "model-00001-of-00002.safetensors"]
         assert_same_tensors(read_safetensors_dir(out), {"a.weight": a, "b.weight": b})
 
     def test_f32_to_bf16_rounds_nearest_even_and_failed_nested_out_dir_cleans_parents(self, tmp_path, expect_error):
@@ -1443,6 +1460,8 @@ class TestExportHfFromCheckpointValidation:
 
         with expect_error(TypeError, "layout must be a mapping"):
             export_hf_from_checkpoint(ckpt, "not-a-layout", tmp_path / "out")
+        with expect_error(TypeError, "layout must resolve to a mapping"):
+            export_hf_from_checkpoint(ckpt, lambda names: ["a"], tmp_path / "out")
 
 
 def loaded_model(directory, dtype=ml_dtypes.bfloat16, stored=None, **config_overrides):
