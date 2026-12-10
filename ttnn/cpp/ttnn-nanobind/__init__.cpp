@@ -95,14 +95,11 @@
 #include "ttnn/operations/aten_gather/aten_gather_nanobind.hpp"
 #include "ttnn/operations/aten_mm/aten_mm_nanobind.hpp"
 #include "ttnn/operations/aten_layer_norm/aten_layer_norm_nanobind.hpp"
-#include "ttnn/operations/aten_mm/aten_mm_nanobind.hpp"
 #include "ttnn/operations/aten_pool/aten_pool_nanobind.hpp"
 #include "ttnn/operations/aten_reduce/aten_reduce_nanobind.hpp"
 #include "ttnn/operations/aten_scatter/aten_scatter_nanobind.hpp"
 #include "ttnn/operations/aten_strided_copy/aten_strided_copy_nanobind.hpp"
 #include "ttnn/operations/aten_sort/aten_sort_nanobind.hpp"
-#include "ttnn/operations/aten_strided_copy/aten_strided_copy_nanobind.hpp"
-#include "ttnn/operations/aten_typecast/aten_typecast_nanobind.hpp"
 #include "ttnn/operations/aten_unary/aten_unary_nanobind.hpp"
 #include "ttnn/operations/aten_where/aten_where_nanobind.hpp"
 
@@ -273,8 +270,6 @@ void py_module(nb::module_& mod) {
 
     auto m_aten_layer_norm = mod.def_submodule("aten_layer_norm", "aten_layer_norm operation");
     aten_layer_norm::bind_aten_layer_norm_operation(m_aten_layer_norm);
-    auto m_aten_mm = mod.def_submodule("aten_mm", "aten_mm operation");
-    aten_mm::bind_aten_mm_operation(m_aten_mm);
 
     auto m_aten_pool = mod.def_submodule("aten_pool", "aten_pool operation");
     aten_pool::bind_aten_pool_operation(m_aten_pool);
@@ -286,17 +281,11 @@ void py_module(nb::module_& mod) {
     auto m_aten_typecast = mod.def_submodule("aten_typecast", "aten_typecast operation");
     aten_typecast::bind_aten_typecast_operation(m_aten_typecast);
 
-    auto m_aten_softmax = mod.def_submodule("aten_softmax", "aten_softmax operation");
-    aten_softmax::bind_aten_softmax_operation(m_aten_softmax);
     auto m_aten_strided_copy = mod.def_submodule("aten_strided_copy", "aten_strided_copy operation");
     aten_strided_copy::bind_aten_strided_copy_operation(m_aten_strided_copy);
 
     auto m_aten_sort = mod.def_submodule("aten_sort", "aten_sort operation");
     aten_sort::bind_aten_sort_operation(m_aten_sort);
-    auto m_aten_strided_copy = mod.def_submodule("aten_strided_copy", "aten_strided_copy operation");
-    aten_strided_copy::bind_aten_strided_copy_operation(m_aten_strided_copy);
-    auto m_aten_typecast = mod.def_submodule("aten_typecast", "aten_typecast operation");
-    aten_typecast::bind_aten_typecast_operation(m_aten_typecast);
     auto m_aten_unary = mod.def_submodule("aten_unary", "aten_unary operation");
     aten_unary::bind_aten_unary_operation(m_aten_unary);
 
