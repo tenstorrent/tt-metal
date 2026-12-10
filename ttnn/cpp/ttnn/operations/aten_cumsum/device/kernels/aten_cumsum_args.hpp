@@ -168,9 +168,7 @@ enum : uint32_t {
     BASE_COUNT,
     CHUNK_INDEX = BASE_COUNT,
     GATHER_TILES,
-    ROOT_X,
-    ROOT_Y,
-    EXPORTS_BAND,
+    EXPORTS_BAND,  // the root's NoC coordinates are the band multicast's sender (bands_mcast.sender_x / sender_y)
     EXCHANGE_COUNT,
     PAD_FIRST = EXCHANGE_COUNT,  // compact only: the reader's padding run
     PAD_STRIDE,

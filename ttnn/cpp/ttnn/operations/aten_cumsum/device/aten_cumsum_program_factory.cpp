@@ -112,7 +112,6 @@ ProgramDescriptor outer_slab_descriptor(
     const Numerics num = numerics_of(x.dtype(), out.dtype(), attrs.result);
     const auto in_page = static_cast<uint32_t>(x.buffer()->page_size());
     const auto out_page = static_cast<uint32_t>(out.buffer()->page_size());
-    const uint32_t positions = plan.units;
     const uint32_t inner = plan.unit_stride;
     const uint32_t d = plan.scan_tiles;
     const bool carry = plan.slab_carry;
@@ -206,27 +205,19 @@ ProgramDescriptor outer_slab_descriptor(
     compute.emplace_common_runtime_args(to_rt_list(compute_common));
     compute.config = compute_config(std::move(modes));
 
-    uint32_t start = 0;
     for (uint32_t i = 0; i < plan.cores.size(); ++i) {
         const CoreCoord& core = plan.cores[i];
-        const uint32_t n = i < plan.num_g1 ? plan.items_1 : plan.items_2;
+        const CoreAssignment& a = plan.assignments[i];
         ArgVec dm(args::slab_dm_rt::COUNT, 0u);
-        dm[args::slab_dm_rt::START_UNIT] = start;
-        dm[args::slab_dm_rt::N_UNITS] = n;
+        dm[args::slab_dm_rt::START_UNIT] = a.start_unit;
+        dm[args::slab_dm_rt::N_UNITS] = a.core_units;
         reader.emplace_runtime_args(core, dm);
         writer.emplace_runtime_args(core, dm);
         ArgVec cmp(args::slab_compute_rt::COUNT, 0u);
-        cmp[args::slab_compute_rt::N_UNITS] = n;
-        cmp[args::slab_compute_rt::START_UNIT] = start;
+        cmp[args::slab_compute_rt::N_UNITS] = a.core_units;
+        cmp[args::slab_compute_rt::START_UNIT] = a.start_unit;
         compute.emplace_runtime_args(core, cmp);
-        start += n;
     }
-    TT_FATAL(
-        start == positions * plan.slabs_per_tile,
-        "aten_cumsum: slab units {} != positions {} x slabs {}",
-        start,
-        positions,
-        plan.slabs_per_tile);
 
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(writer));
@@ -288,8 +279,8 @@ ProgramDescriptor stream_descriptor(
         desc.cbs.push_back(make_cb(args::cb::LANE_OFFSETS, 1, acc_page, num.acc_dtype, cores));
         desc.cbs.push_back(make_cb(args::cb::ZERO_PAGE, 1, out_page, out.dtype(), cores));
         if (prod) {
-            // One face row of a 32-bit tile page: 4 faces of FACE_HEIGHT rows.
-            const uint32_t row_bytes = in_page / 4 / tt::constants::FACE_HEIGHT;
+            // One face row of a 32-bit tile page: the page holds TILE_HW / FACE_WIDTH face rows.
+            const uint32_t row_bytes = in_page / (tt::constants::TILE_HW / tt::constants::FACE_WIDTH);
             desc.cbs.push_back(make_cb(args::cb::IDENTITY_ROW, 1, row_bytes, x.dtype(), cores));
         }
     }
@@ -513,13 +504,10 @@ ProgramDescriptor stream_descriptor(
 
         if (row_split) {
             const uint32_t gather_tiles = tt::div_up(k, bands_per_tile);
-            const CoreCoord root = device->worker_core_from_logical_core(plan.cores[i - k]);
             const uint32_t exports_band = static_cast<uint32_t>(k + 1 < plan.num_chunks);
             r.resize(args::reader_rt::EXCHANGE_COUNT, 0u);
             r[args::reader_rt::CHUNK_INDEX] = k;
             r[args::reader_rt::GATHER_TILES] = gather_tiles;
-            r[args::reader_rt::ROOT_X] = static_cast<uint32_t>(root.x);
-            r[args::reader_rt::ROOT_Y] = static_cast<uint32_t>(root.y);
             r[args::reader_rt::EXPORTS_BAND] = exports_band;
             if (compact) {
                 const auto& [writer_run, reader_run] = pad_runs[i];

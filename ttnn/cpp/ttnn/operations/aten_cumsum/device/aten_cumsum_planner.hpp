@@ -7,30 +7,53 @@
 #include <cstdint>
 #include <vector>
 
+#include <tt-metalium/constants.hpp>
 #include <tt-metalium/core_coord.hpp>
 
 #include "aten_cumsum_device_operation_types.hpp"
 
 namespace ttnn::operations::aten_cumsum {
 
-// ---- Planner knobs (aten_cumsum_program_descriptor.py, single source) ----
+// ---- Planner knobs: scheduling choices, measured on Blackhole p150b (single source: every CB page count and every
+// kernel trip count derives from them; nothing is sized from a whole-op dimension) ----
+// Tiles per block (block_units x block_scan): 4x the fp32 half-sync DEST window, past the point where batching more
+// tiles per NoC barrier pays. _block_geometry lowers it so a core's assignment spans at least CB_DEPTH blocks.
 constexpr uint32_t BLOCK_TILES_MAX = 16;  // tiles per block
-constexpr uint32_t CB_DEPTH = 2;          // blocks per streaming CB
+// Blocks per streaming CB: the reader fills block k + 1 while compute scans block k, and compute packs k + 1 while
+// the writer drains k.
+constexpr uint32_t CB_DEPTH = 2;  // blocks per streaming CB
+// The compute kernel's config, fixed by the contract (float32 accumulation on a 32-bit DEST, half-sync DEST); the
+// DEST window the planner fills follows from it (ttnn::get_dest_reg_count, in the planner).
 constexpr bool FP32_DEST_ACC_EN = true;
 constexpr bool DST_FULL_SYNC_EN = false;
-constexpr uint32_t DEST_WINDOW_TILES = (DST_FULL_SYNC_EN ? 16 : 8) / (FP32_DEST_ACC_EN ? 2 : 1);
-constexpr uint32_t MIN_CHUNK_TILES = 1;
-constexpr uint32_t ROW0_COMPACT_MIN_CHUNK_TILES = 4;
-constexpr uint32_t RESIDENT_CHUNK_TILES_MAX = 128;
-constexpr uint32_t BAND_BYTES = 2 * 32 * 4;  // (hi, lo) of 32 fp32 lanes
-constexpr uint32_t ROW_SPLIT_BLOCK_TILES_MAX = 1;
-constexpr uint32_t ROW0_COMPACT_BLOCK_PAGES_MAX = 8;
-constexpr uint32_t ROW_SPLIT_ALT_READ_PERIOD = 2;
-constexpr uint32_t ROW_SPLIT_ALT_WRITE_PERIOD = 2;
-constexpr uint32_t ROW0_L1_READER_PAD_PCT = 35;
-constexpr uint32_t OUTER_LEGACY_MIN_GRID_FILLS = 2;
-constexpr uint32_t OUTER_SLAB_CARRY_WINDOW_TILES = 3;
-constexpr uint32_t SLAB_IMAGE_ROWS = 64;  // rows of the 32-bit DEST image of a tile
+// row_split_exchange: fewest W tiles per chunk core. 1 spreads a row of tiles over every idle core however short its
+// chunks get: the exchange's fixed cost is smaller than the parallel DRAM and scan time it buys.
+constexpr uint32_t MIN_CHUNK_TILES = 1;  // tiles per chunk
+// row0_compact keeps 4 (measured regression at 1): its chunk pays a compacted-page scan and a lane-offset pass
+// whatever its length, so short chunks lose.
+constexpr uint32_t ROW0_COMPACT_MIN_CHUNK_TILES = 4;  // tiles per chunk
+// Most W pages one core holds resident: its local prefix stays in L1 between the scan and the offset add.
+constexpr uint32_t RESIDENT_CHUNK_TILES_MAX = 128;  // pages per chunk
+// One chunk's exported state: the (hi, lo) fp32 carry of its SFPU lanes, one lane per x row of a tile.
+constexpr uint32_t BAND_BYTES = 2 * tt::constants::TILE_HEIGHT * static_cast<uint32_t>(sizeof(float));  // bytes
+// Block cap inside a whole-tile chunk: the split serializes around the exchange, and with the both-NoC dataflow each
+// DM RISC keeps a block in flight while compute scans one; 1 measured fastest.
+constexpr uint32_t ROW_SPLIT_BLOCK_TILES_MAX = 1;  // tiles per block
+// row0_compact's block cap, in compacted pages (TILE_WIDTH tiles' row 0 each; its own dataflow).
+constexpr uint32_t ROW0_COMPACT_BLOCK_PAGES_MAX = 8;  // pages per block
+// Both-NoC dataflow of the whole-tile row split: every P-th block of a chunk moves on the other DM RISC's NoC (the
+// writer reads it, the reader writes it), so both NoCs carry each of the split's serialized DRAM phases.
+constexpr uint32_t ROW_SPLIT_ALT_READ_PERIOD = 2;   // blocks
+constexpr uint32_t ROW_SPLIT_ALT_WRITE_PERIOD = 2;  // blocks
+// L1 output of row0_compact: the reader's share of each core's padding run (the padding is NoC-bound there).
+constexpr uint32_t ROW0_L1_READER_PAD_PCT = 35;  // percent
+// dim_kind outer keeps stream_outer (whole-page transfers) when the tile positions fill the grid this many times: the
+// regime is DRAM-bound there with no parallelism for the slab-sliced scan to gain.
+constexpr uint32_t OUTER_LEGACY_MIN_GRID_FILLS = 2;  // grid fills
+// stream_outer_slab carry mode: x tiles per DEST window (the window's last slot holds the carry tile).
+constexpr uint32_t OUTER_SLAB_CARRY_WINDOW_TILES = 3;  // tiles per window
+// Rows of the 32-bit DEST image of a tile (FACE_WIDTH datums per DEST row).
+constexpr uint32_t SLAB_IMAGE_ROWS = tt::constants::TILE_HW / tt::constants::FACE_WIDTH;
 // BANK_STAGGER is False in the source (ISSUE_ROTATION never compiled, issue rotation always 0);
 // ROW0_COMPACT_ENABLED is True: both collapse to those values.
 
