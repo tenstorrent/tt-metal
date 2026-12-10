@@ -27,6 +27,14 @@ class MatmulFpu(Fpu):
             "llk_math_matmul.h",
         ]
 
+    @staticmethod
+    def zero_src(operation: L1Operation, config: GlobalConfig) -> str:
+        # MATH_ISOLATE runs no unpack: any non-first stage may have left SrcA/SrcB in another format (e.g. MOVD2A/B).
+        # A stage-1 matmul sharing an operation with a Src writer is not cleared (no Quasar yaml does this today).
+        if config.perf_run_type == PerfRunType.MATH_ISOLATE and operation.stage_id > 1:
+            return "ckernel::zerosrc();\n"
+        return ""
+
     def init(
         self,
         operation: L1Operation,
@@ -42,21 +50,13 @@ class MatmulFpu(Fpu):
         src_a_shape = compute_unit.src_b.tile_shape.cpp_value
         src_a_format, src_b_format = fidelity_source_formats(compute_unit)
 
-        # MATH_ISOLATE runs no unpack: any non-first stage may have left SrcA/SrcB in another format (e.g. MOVD2A/B).
-        # A stage-1 matmul sharing an operation with a Src writer is not cleared (no Quasar yaml does this today).
-        zero_src = (
-            "ckernel::zerosrc();\n"
-            if config.perf_run_type == PerfRunType.MATH_ISOLATE and stage > 1
-            else ""
-        )
-
         return (
             configure_alu_cfg(config, compute_unit, cfg_type="AluCfgType::DEFAULT")
             + (
                 f"// Operation {stage}: Matmul FPU\n"
                 f"_llk_math_matmul_init_<{math_fidelity}>({src_a_format}, {src_b_format}, {ct_dim}, {rt_dim}, {src_b_shape}, {src_a_shape});\n"
             )
-            + zero_src
+            + self.zero_src(operation, config)
         )
 
     def calculate(
