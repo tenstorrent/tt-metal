@@ -566,8 +566,12 @@ TEST(FreeListOptTest, CPU_AddressLimitAllowsTopDownAboveLimit) {
 TEST(FreeListOptTest, CPU_AddressLimitWithOffsetDoesNotAllocate) {
     constexpr size_t offset = 100416;
     constexpr size_t address_limit = 100432;
-    auto allocator =
-        tt::tt_metal::allocator::FreeListOpt(64 * 1_KiB, offset, /*min_allocation_size=*/32, /*alignment=*/32);
+    auto allocator = tt::tt_metal::allocator::FreeListOpt(
+        64 * 1_KiB,
+        offset,
+        /*min_allocation_size=*/32,
+        /*alignment=*/32,
+        tt::tt_metal::allocator::FreeListOpt::SearchPolicy::FIRST);
 
     EXPECT_THAT(
         [&]() { allocator.allocate(1_KiB, /*bottom_up=*/true, address_limit); },

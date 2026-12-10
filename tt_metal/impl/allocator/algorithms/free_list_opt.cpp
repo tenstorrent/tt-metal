@@ -107,9 +107,9 @@ std::optional<DeviceAddr> FreeListOpt::allocate(DeviceAddr size_bytes, bool bott
             start_address + offset_bytes_);
     }
 
-    size_t allocated_block_index = allocate_in_block(*target_block_index, alloc_size, offset);
+    allocate_in_block(*target_block_index, alloc_size, offset);
     TT_ASSERT(
-        block_address_[allocated_block_index] == start_address,
+        block_address_[*target_block_index] == start_address,
         "Allocated address diverged from the address-limit check");
     update_lowest_occupied_address(start_address);
     return start_address + offset_bytes_;
@@ -146,11 +146,11 @@ std::optional<DeviceAddr> FreeListOpt::allocate_at_address(DeviceAddr absolute_s
     return absolute_start_address;
 }
 
-size_t FreeListOpt::allocate_in_block(size_t block_index, DeviceAddr alloc_size, size_t offset) {
+void FreeListOpt::allocate_in_block(size_t block_index, DeviceAddr alloc_size, size_t offset) {
     if (block_size_[block_index] == alloc_size && offset == 0) {
         block_is_allocated_[block_index] = true;
         insert_block_to_alloc_table(block_address_[block_index], block_index);
-        return block_index;
+        return;
     }
 
     bool left_aligned = offset == 0;
@@ -188,8 +188,6 @@ size_t FreeListOpt::allocate_in_block(size_t block_index, DeviceAddr alloc_size,
     }
     block_is_allocated_[block_index] = true;
     insert_block_to_alloc_table(block_address_[block_index], block_index);
-
-    return block_index;
 }
 
 void FreeListOpt::deallocate(DeviceAddr absolute_address) {
