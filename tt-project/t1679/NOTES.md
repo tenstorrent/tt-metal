@@ -118,3 +118,66 @@ Times are EST (America/Toronto). Run dir of the first run: tt-project/state/runs
 - Say plainly: measured = tables of all rungs resident at once with free DRAM after each, plus forced generations per rung (across
   jobs, each with all tables resident); not measured unless reached = trace capture, VAE and prompt warm, low-res default requests,
   one uninterrupted warm-up (it does not fit a 570 s job).
+
+## 21:45 EST 12-09: verdict (run 6473): pass, 18 of 18 rungs bound; steps 2 and 4 done, step 3 not run (no job left)
+
+Verdict: the bucketed ref2va warm-up walk (MINIMAX_H3_DYNAMIC_LENGTH=0, MINIMAX_H3_DRAM_PROBE=1, every other key unset)
+bound 18 of 18 rungs with no 'Out of Memory' on 4x8 box yyz2-d30u08 at ltx-rt 54bc1bd94258 (holds 4ffa7ad671bf).
+
+Jobs (3 of 3 used, each at most 570 s under the box's lock; chain log `state/runs/6451/t1679-chain.log`):
+- `tables-1` 20:26-20:35 EST rc 0: every rung's tables bound without forwards (free MiB a bank 1035.2 down to 998.1), then the
+  tree's own walk with all 18 tables resident: 18 of 18 bound (free 924.9 down to 897.2 MiB a bank).
+  Tree's probe at the top rung 326656 with all tables resident, after step 1: allocated 30.889 of 34.179 GB a device, free
+  3.290 GB, largest free block 211.4 MB a bank (the tightest reading of the task).
+- `up-2` 21:15-21:17 EST rc 0: the 18 tables bound again, same free readings; nothing left to force.
+- `walk-3` 21:17-21:26 EST rc 0: the tree's own warm-up untouched. Walk 21:18-21:22 EST: 18 of 18 bound, `first_error` null.
+  Then `_warm_vae_decode` ok (171.9 s); the job's deadline stopped it during the stage after that (audio decoder warm).
+
+walk-3 rows (rung, seconds of the forced generation, frames, free MiB a bank after, largest free block MiB a bank); before the
+walk free 1186.9:
+
+| rung | s | frames | free | largest |
+|---|---|---|---|---|
+| 326656 | 66.7 | 362 | 964.6 | 860.7 |
+| 283136 | 24.6 | 124 | 948.9 | 860.0 |
+| 240640 | 41.5 | 243 | 930.6 | 859.3 |
+| 212992 | 12.3 | 124 | 925.7 | 859.0 |
+| 204544 | 8.6 | | 921.2 | 858.9 |
+| 173824 | 6.6 | | 917.4 | 858.9 |
+| 147712 | 6.2 | | 914.2 | 858.8 |
+| 125440 | 5.9 | | 911.5 | 858.8 |
+| 106496 | 5.1 | | 909.1 | 858.7 |
+| 90368 | 4.8 | | 907.2 | 858.6 |
+| 76800 | 4.6 | | 905.5 | 858.6 |
+| 65280 | 4.3 | | 904.1 | 858.5 |
+| 55296 | 4.0 | | 902.8 | 858.4 |
+| 46848 | 3.9 | | 901.8 | 858.4 |
+| 39680 | 3.8 | | 900.8 | 858.3 |
+| 33536 | 3.9 | 62 | 899.2 | 858.2 |
+| 28416 | 3.1 | 62 | 898.6 | 858.2 |
+| 24064 | 3.6 | 31 | 897.2 | 858.1 |
+
+Tree's probe (device 0) in walk-3, after step 1 of a rung: 326656 free 3.623 GB, largest free block 272.2 MB a bank; 283136 3.710 GB,
+292.5; 240640 3.882 GB, 346.2; 212992 3.923 GB, 369.5. After the last rung: allocated 26.653 of 34.179 GB, free 7.526 GB, largest
+free block 899.7 MB a bank. After the video decoder warm: 894.3 MiB a bank free.
+Kept memory: rung 212992 about 4.9 MiB a bank (39 MiB a device); the 17 rungs under the top one 67.4 MiB a bank together.
+The seconds are the log rows the spec asked for, not a timing claim (no warm-cache control, host load 19-21).
+
+Measured: the walk in two processes, the 18 tables resident at once in three, the video decoder warm after the walk.
+Not measured: the warm-up stages after the video decoder warm (audio decoder, prompt encoder, trace capture, low-res default
+requests; the tree's comment calls the walk the only stage that can run out of device memory); a full 8-forward clip on the top rung
+after the warm-up (step 3: no job left; the tables-1 probe stands in); the peak inside a forward (the probe reads after a step).
+Computed: nothing for the 18-rung question.
+
+Step 4 done:
+- Serve file line 1: `serve: 54bc1bd94258eb5f3bda1743713deeef9eb05f98` since 21:35 EST (backup `.bak-1209s` holds the f45ee407c95d
+  line); `fasth3-serve-stale` printed nothing, rc 0.
+- Note to sulphur: a82cb610453cc391 (verdict, checked commit, rows, free memory, what was not measured, the question about its own
+  ladder). Earlier: af230a45bfb3c8bd (step 0), answered by a2eebb6a32881fce.
+- `ttp note "FIRST: ..."` posted 21:40 EST.
+- Ledger entry 8795 (this task's files in the lane folder on yyz2-d30u08): the box's lock was held by another project's job from
+  21:29 EST, so the removal runs detached under the lock (`state/runs/6473/t1679-cleanup.{log,rc}`, script `cleanup1679.sh` there)
+  and closes the entry itself; if it fails the entry stays open with its undo command and ends 2026-12-12 20:23 EST.
+
+Open question sent to sulphur: its worker logs on the project host show a ladder line of its own ('68 rungs (51 added, every 2048
+rows up to 131072)') and 'h3_warm skipped=kernel_cache_complete'; our rows hold for the tree's 18-rung ladder with nothing else resident.
