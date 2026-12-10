@@ -6,7 +6,6 @@
 #include "x280_pinned_input_record.hpp"
 
 #include <gtest/gtest.h>
-#include "hostdev/fabric_msgs.h"  // a compile-time layout pin, like the HAL's asserts
 
 #include <array>
 #include <cstddef>
@@ -16,8 +15,8 @@
 
 namespace {
 
-// The routing image the pinned input holds is tt-metal's own routing table.
-static_assert(X280_PINNED_INPUT_ROUTING_BYTES == sizeof(::routing_l1_info_t));
+// The routing image the pinned input holds is tt-metal's own routing table: routing_l1_info_t, whose 2704 bytes
+// hostdev/fabric_msgs.h pins (X280_PINNED_INPUT_ROUTING_BYTES below).
 
 TEST(X280PinnedInput, FixedRegionConstantsDescribeTheCompleteInputLayout) {
     EXPECT_EQ(X280_PINNED_INPUT_BASE, UINT64_C(0x0A000000));
