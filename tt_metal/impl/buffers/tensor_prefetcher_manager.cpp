@@ -246,6 +246,13 @@ TensorPrefetcherTensorLayout compute_tensor_layout_krow_major(
     const auto* ref_buffer = t.mesh_buffer().get_reference_buffer();
     const auto shard_shape = ref_buffer->shard_spec().shape();
     const uint32_t tile_bytes = tt::tile_size(datatype_to_dataformat_converter(t.dtype()));
+    const uint32_t dram_tile_stride = static_cast<uint32_t>(ref_buffer->aligned_page_size());
+    TT_FATAL(
+        dram_tile_stride == tile_bytes,
+        "Tensor prefetcher (K-row-major): DRAM-padded tiles (aligned_page_size {} B != tile_size {} B, e.g. MX "
+        "formats) require receiver-contiguous NdShardSpec weights on a dispatch-engine prefetcher.",
+        dram_tile_stride,
+        tile_bytes);
     TT_FATAL(
         shard_shape[0] % tt::constants::TILE_HEIGHT == 0 && shard_shape[1] % tt::constants::TILE_WIDTH == 0,
         "Tensor prefetcher requires tile-aligned shards; got shard_shape=({}, {}), tile=({}, {})",
@@ -392,10 +399,18 @@ TensorPrefetcherTensorLayout compute_tensor_layout_recv_contig(
         n_per_recv);
 
     const uint32_t tile_bytes = tt::tile_size(datatype_to_dataformat_converter(t.dtype()));
+    const uint32_t dram_tile_stride =
+        static_cast<uint32_t>(t.mesh_buffer().get_reference_buffer()->aligned_page_size());
+    TT_FATAL(
+        dram_tile_stride >= tile_bytes,
+        "Receiver-contiguous Tensor prefetcher: DRAM aligned_page_size ({} B) < tile_size ({} B)",
+        dram_tile_stride,
+        tile_bytes);
+    const bool dram_tiles_padded = dram_tile_stride != tile_bytes;
     TT_FATAL(block_count > 0, "Tensor prefetcher block_count must be > 0");
     // K must divide evenly into block_count K-blocks. A ceil here would make the kernel push
     // block_count * ceil(K_tiles/block_count) K-rows per receiver — more than the slab
-    // (recv_stride = K_tiles * n_per_recv * tile_bytes) holds — so the last block over-reads
+    // (recv_stride = K_tiles * n_per_recv * dram_tile_stride) holds — so the last block over-reads
     // into the next receiver's slab (or past the buffer for the last slab). For a matmul-fed
     // weight, compute block_count via tensor_prefetcher_block_count_for_matmul_1d(), which
     // also pins block_count == ring_size.
@@ -407,6 +422,7 @@ TensorPrefetcherTensorLayout compute_tensor_layout_recv_contig(
         block_count,
         k_tiles_raw % block_count);
     const uint32_t k_block_w_tiles = k_tiles_raw / block_count;
+    const uint32_t tiles_per_block = k_block_w_tiles * n_per_recv;
 
     const uint32_t noc_max_burst = MetalContext::instance(context_id).hal().get_noc_max_burst_size_bytes();
     const auto [coalesced_page_size, coalesced_num_pages] = pick_page_size(noc_max_burst, n_per_recv, tile_bytes);
@@ -416,8 +432,9 @@ TensorPrefetcherTensorLayout compute_tensor_layout_recv_contig(
         coalesced_page_size,
         noc_max_burst);
 
-    const uint32_t bytes_per_recv_per_block = k_block_w_tiles * n_per_recv * tile_bytes;
-    const uint32_t group_bytes = k_tiles_raw * n_per_recv * tile_bytes;
+    const uint32_t bytes_per_recv_per_block = tiles_per_block * tile_bytes;
+    const uint32_t dram_block_stride = tiles_per_block * dram_tile_stride;
+    const uint32_t group_bytes = k_tiles_raw * n_per_recv * dram_tile_stride;
     const uint32_t recv_stride_bytes = num_groups * group_bytes;
 
     // Fit ladder. Rung 1: full block fits in one stage-third (the kernel uses
@@ -474,11 +491,16 @@ TensorPrefetcherTensorLayout compute_tensor_layout_recv_contig(
     g.num_sub = num_sub;
     g.M = 1;  // unused in recv-contig (no N-chunking)
     g.rows_per_sub = rows_per_sub;
-    g.coalesced_page_size = coalesced_page_size;
-    g.coalesced_num_pages = coalesced_num_pages;
+    // When DRAM pages carry per-tile alignment padding (e.g. Quasar MX formats: 544 B MXFP4 tile at
+    // 576 B DRAM stride, 1056 B MXFP8 tile at 1088 B DRAM stride), block_stride_bytes > page_bytes_per_recv
+    // signals the dispatch-engine reader (tensor_prefetcher_reader.cpp) to unpack one tile at a time from
+    // DRAM stride (sub_stride_bytes) into tightly packed L1 tiles (coalesced_page_size, coalesced_num_pages
+    // tiles per block). Non-padded formats keep coalesced_* and sub_stride_bytes unchanged.
+    g.coalesced_page_size = dram_tiles_padded ? tile_bytes : coalesced_page_size;
+    g.coalesced_num_pages = dram_tiles_padded ? tiles_per_block : coalesced_num_pages;
     g.sub_chunk_bytes = sub_chunk_bytes;
-    g.sub_stride_bytes = rows_per_sub * n_per_recv * tile_bytes;
-    g.block_stride_bytes = k_block_w_tiles * n_per_recv * tile_bytes;  // within-slab K-block stride
+    g.sub_stride_bytes = dram_tiles_padded ? dram_tile_stride : rows_per_sub * n_per_recv * tile_bytes;
+    g.block_stride_bytes = dram_block_stride;  // within-slab K-block DRAM stride
     g.page_bytes_per_recv = page_bytes_per_recv;
     g.layout_mode = static_cast<uint32_t>(LayoutMode::ReceiverContiguous);
     g.target_per_visit_pages = target_per_visit_pages;
@@ -1288,6 +1310,14 @@ std::vector<std::vector<std::vector<uint8_t>>> TensorPrefetcherManager::serializ
         // rotation participates in dedup (slot_equal), so tensors that differ only in rotation get
         // distinct slots.
         layout.streaming = streaming ? 1u : 0u;
+        TT_FATAL(
+            layout.layout_mode != static_cast<uint32_t>(LayoutMode::ReceiverContiguous) ||
+                layout.block_stride_bytes == layout.page_bytes_per_recv || on_dispatch_engine(),
+            "Tensor prefetcher: DRAM-padded tiles (block_stride {} B != payload {} B, e.g. MX formats) for input "
+            "tensor {} are only supported on dispatch-engine prefetcher readers.",
+            layout.block_stride_bytes,
+            layout.page_bytes_per_recv,
+            tensor_idx);
         // One read of a K-row-major bank shard feeds every receiver of that bank, so its sender has to
         // own them all, and every bank's shard is sliced by the same receiver count.
         TT_FATAL(
