@@ -68,7 +68,7 @@ def export_training_checkpoint(
             form.
     """
     import ttml.distributed_checkpointing as dcp
-    from ttml.models.hf import export_hf_from_checkpoint
+    from ttml.export import export_hf_from_checkpoint
 
     state = Path(checkpoint) / STATE_DIR
     if not dcp.is_complete(str(state)):
