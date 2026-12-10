@@ -12,6 +12,7 @@
 #include "ckernel.h"
 #include "ckernel_ops.h"
 #include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_load_macro.h"
 #include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
@@ -382,8 +383,12 @@ inline void _exp_init_loadmacro_(
     TT_SFPSTORE(p_sfpu::MACRO_CAPTURE_INSTR6, store_sfpmem, ADDR_MOD_0, 0b0, STORE_OFFSET);
 
     // Sequence 0: SIMPLE runs instr 4 into STG, STORE runs instr 6 from STG.
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0x0244);  // [MAD | SIMPLE]
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0xCE02);  // [STORE | ROUND]
+    constexpr std::uint32_t unused_slot = 0x02;
+    constexpr std::uint32_t simple_slot = loadmacro_slot(LOADMACRO_SLOT_STG, 0, 4);
+    constexpr std::uint32_t store_slot = loadmacro_slot(LOADMACRO_SLOT_VB_IS_VD | LOADMACRO_SLOT_STG, 1, 6);
+    static_assert(((unused_slot << 8) | simple_slot) == 0x0244 && ((store_slot << 8) | unused_slot) == 0xCE02);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, (unused_slot << 8) | simple_slot);  // [MAD | SIMPLE]
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, (store_slot << 8) | unused_slot);   // [STORE | ROUND]
     TTI_SFPCONFIG(0x0000, p_sfpconfig::MACRO_SEQ0, 0x0);
     TTI_SFPNOP(0, 0, 0);  // SFPCONFIG hazard: no instr may issue the cycle after SFPCONFIG
 
