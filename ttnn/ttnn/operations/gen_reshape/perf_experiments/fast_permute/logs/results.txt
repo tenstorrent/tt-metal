@@ -1,0 +1,56 @@
+FP_RESULT pattern=fr8_37 variant=base ok=True perm_med_ns=2362 perm_max_ns=2363 per_copy_ns=63.8 kernel_ns=32803 reps=12
+FP_RESULT pattern=fr8_37 variant=batch ok=True perm_med_ns=1052 perm_max_ns=1056 per_copy_ns=28.4 kernel_ns=17112 reps=12
+FP_RESULT pattern=fr8_37 variant=swp ok=True perm_med_ns=1215 perm_max_ns=1231 per_copy_ns=32.8 kernel_ns=19098 reps=12
+FP_RESULT pattern=fr8_37 variant=noc ok=True perm_med_ns=925 perm_max_ns=941 per_copy_ns=25.0 kernel_ns=15890 reps=12
+FP_RESULT pattern=fr8_37 variant=noctrid ok=True perm_med_ns=1206 perm_max_ns=1208 per_copy_ns=32.6 kernel_ns=19039 reps=12
+FP_RESULT pattern=fr8_37 variant=hybrid ok=True perm_med_ns=1004 perm_max_ns=1030 per_copy_ns=27.1 kernel_ns=16790 reps=12
+FP_RESULT pattern=fr8_37 variant=batch2 ok=True perm_med_ns=934 perm_max_ns=989 per_copy_ns=25.3 kernel_ns=15911 reps=12
+FP_RESULT pattern=fr8_37 variant=batch ok=True perm_med_ns=1050 perm_max_ns=1056 per_copy_ns=28.4 kernel_ns=17126 reps=12
+FP_RESULT pattern=fr8_37 variant=base ok=True perm_med_ns=2346 perm_max_ns=2354 per_copy_ns=63.4 kernel_ns=32680 reps=12
+FP_RESULT pattern=fr8_128 variant=base ok=True perm_med_ns=7950 perm_max_ns=8044 per_copy_ns=62.1 kernel_ns=102007 reps=12
+FP_RESULT pattern=fr8_128 variant=batch ok=True perm_med_ns=3477 perm_max_ns=3511 per_copy_ns=27.2 kernel_ns=47918 reps=12
+FP_RESULT pattern=fr8_128 variant=batch2 ok=True perm_med_ns=3016 perm_max_ns=3047 per_copy_ns=23.6 kernel_ns=42437 reps=12
+FP_RESULT pattern=fr8_128 variant=noc ok=True perm_med_ns=3006 perm_max_ns=3058 per_copy_ns=23.5 kernel_ns=42754 reps=12
+FP_RESULT pattern=fr16_37 variant=base ok=True perm_med_ns=4329 perm_max_ns=4364 per_copy_ns=117.0 kernel_ns=56932 reps=12
+FP_RESULT pattern=fr16_37 variant=batch ok=True perm_med_ns=1579 perm_max_ns=1637 per_copy_ns=42.7 kernel_ns=24079 reps=12
+FP_RESULT pattern=fr16_37 variant=batch2 ok=True perm_med_ns=1632 perm_max_ns=1704 per_copy_ns=44.1 kernel_ns=24512 reps=12
+FP_RESULT pattern=fr16_37 variant=noc ok=True perm_med_ns=930 perm_max_ns=950 per_copy_ns=25.1 kernel_ns=16231 reps=12
+FP_RESULT pattern=fr4_37 variant=base ok=True perm_med_ns=1356 perm_max_ns=1374 per_copy_ns=36.6 kernel_ns=20756 reps=12
+FP_RESULT pattern=fr4_37 variant=batch ok=True perm_med_ns=654 perm_max_ns=656 per_copy_ns=17.7 kernel_ns=12281 reps=12
+FP_RESULT pattern=fr4_37 variant=batch2 ok=True perm_med_ns=646 perm_max_ns=661 per_copy_ns=17.5 kernel_ns=12204 reps=12
+FP_RESULT pattern=fr4_37 variant=noc ok=True perm_med_ns=924 perm_max_ns=947 per_copy_ns=25.0 kernel_ns=15844 reps=12
+FP_RESULT pattern=er32_64 variant=base ok=True perm_med_ns=4079 perm_max_ns=4095 per_copy_ns=63.7 kernel_ns=54129 reps=12
+FP_RESULT pattern=er32_64 variant=batch ok=True perm_med_ns=2870 perm_max_ns=2904 per_copy_ns=44.8 kernel_ns=39474 reps=12
+FP_RESULT pattern=er16_64 variant=base ok=True perm_med_ns=4885 perm_max_ns=4892 per_copy_ns=76.3 kernel_ns=63632 reps=12
+FP_RESULT pattern=er16_64 variant=batch ok=True perm_med_ns=3777 perm_max_ns=3813 per_copy_ns=59.0 kernel_ns=50290 reps=12
+FP_RESULT pattern=fr8_37 variant=nocraw ok=True perm_med_ns=716 perm_max_ns=718 per_copy_ns=19.3 kernel_ns=13195 reps=12
+FP_RESULT pattern=fr8_37 variant=noc ok=True perm_med_ns=927 perm_max_ns=941 per_copy_ns=25.0 kernel_ns=15813 reps=12
+FP_RESULT pattern=fr8_37 variant=batch2 ok=True perm_med_ns=934 perm_max_ns=989 per_copy_ns=25.2 kernel_ns=15873 reps=12
+FP_RESULT pattern=fr16_37 variant=nocraw ok=True perm_med_ns=714 perm_max_ns=719 per_copy_ns=19.3 kernel_ns=13481 reps=12
+FP_RESULT pattern=fr16_37 variant=noc ok=True perm_med_ns=927 perm_max_ns=947 per_copy_ns=25.1 kernel_ns=16086 reps=12
+FP_RESULT pattern=fr16_37 variant=batch2 ok=True perm_med_ns=1579 perm_max_ns=1597 per_copy_ns=42.7 kernel_ns=23941 reps=12
+FP_RESULT pattern=fr8_37 variant=interleave ok=True perm_med_ns=1061 perm_max_ns=1065 sb=0 per_copy_ns=28.7 kernel_ns=14727 reps=12
+FP_RESULT pattern=fr8_37 variant=nocraw ok=True perm_med_ns=734 perm_max_ns=739 sb=0 per_copy_ns=19.8 kernel_ns=10601 reps=12
+FP_RESULT pattern=fr8_37 variant=batch2 ok=True perm_med_ns=936 perm_max_ns=987 sb=0 per_copy_ns=25.3 kernel_ns=13245 reps=12
+FP_RESULT pattern=fr8_37 variant=base ok=True perm_med_ns=2341 perm_max_ns=2354 sb=0 per_copy_ns=63.3 kernel_ns=29989 reps=12
+FP_RESULT pattern=fr16_37 variant=interleave ok=True perm_med_ns=1281 perm_max_ns=1291 sb=0 per_copy_ns=34.6 kernel_ns=17390 reps=12
+FP_RESULT pattern=fr16_37 variant=nocraw ok=True perm_med_ns=727 perm_max_ns=730 sb=0 per_copy_ns=19.7 kernel_ns=10607 reps=12
+FP_RESULT pattern=fr16_37 variant=batch2 ok=True perm_med_ns=1661 perm_max_ns=1716 sb=0 per_copy_ns=44.9 kernel_ns=21778 reps=12
+FP_RESULT pattern=fr16_37 variant=base ok=True perm_med_ns=4340 perm_max_ns=4378 sb=0 per_copy_ns=117.3 kernel_ns=53985 reps=12
+FP_RESULT pattern=fr4_37 variant=interleave ok=True perm_med_ns=861 perm_max_ns=864 sb=0 per_copy_ns=23.3 kernel_ns=12119 reps=12
+FP_RESULT pattern=fr4_37 variant=nocraw ok=True perm_med_ns=713 perm_max_ns=735 sb=0 per_copy_ns=19.3 kernel_ns=10379 reps=12
+FP_RESULT pattern=fr4_37 variant=batch2 ok=True perm_med_ns=637 perm_max_ns=653 sb=0 per_copy_ns=17.2 kernel_ns=9438 reps=12
+FP_RESULT pattern=fr4_37 variant=base ok=True perm_med_ns=1356 perm_max_ns=1359 sb=0 per_copy_ns=36.6 kernel_ns=18124 reps=12
+FP_RESULT pattern=fr8_37 variant=nocraw_pf ok=True perm_med_ns=621 perm_max_ns=640 sb=0 per_copy_ns=16.8 kernel_ns=9327 reps=12
+FP_RESULT pattern=fr8_37 variant=nocraw ok=True perm_med_ns=714 perm_max_ns=716 sb=0 per_copy_ns=19.3 kernel_ns=10496 reps=12
+FP_RESULT pattern=fr8_128 variant=nocraw_pf ok=True perm_med_ns=1942 perm_max_ns=1958 sb=0 per_copy_ns=15.2 kernel_ns=26787 reps=12
+FP_RESULT pattern=fr8_128 variant=nocraw ok=True perm_med_ns=2296 perm_max_ns=2299 sb=0 per_copy_ns=17.9 kernel_ns=30978 reps=12
+FP_RESULT pattern=fr8_37 variant=noc_pf ok=True perm_med_ns=798 perm_max_ns=810 sb=0 per_copy_ns=21.6 kernel_ns=11431 reps=12
+FP_RESULT pattern=fr8_37 variant=nocraw_pf ok=True perm_med_ns=616 perm_max_ns=639 sb=0 per_copy_ns=16.7 kernel_ns=9334 reps=12
+FP_RESULT pattern=fr8_37 variant=batch2 ok=True perm_med_ns=973 perm_max_ns=986 sb=0 per_copy_ns=26.3 kernel_ns=13436 reps=12
+FP_RESULT pattern=fr16_37 variant=noc_pf ok=True perm_med_ns=805 perm_max_ns=822 sb=0 per_copy_ns=21.8 kernel_ns=11754 reps=12
+FP_RESULT pattern=fr16_37 variant=nocraw_pf ok=True perm_med_ns=631 perm_max_ns=649 sb=0 per_copy_ns=17.1 kernel_ns=9594 reps=12
+FP_RESULT pattern=fr16_37 variant=batch2 ok=True perm_med_ns=1609 perm_max_ns=1741 sb=0 per_copy_ns=43.5 kernel_ns=21611 reps=12
+FP_RESULT pattern=fr4_37 variant=noc_pf ok=True perm_med_ns=795 perm_max_ns=810 sb=0 per_copy_ns=21.5 kernel_ns=11385 reps=12
+FP_RESULT pattern=fr4_37 variant=nocraw_pf ok=True perm_med_ns=618 perm_max_ns=639 sb=0 per_copy_ns=16.7 kernel_ns=9375 reps=12
+FP_RESULT pattern=fr4_37 variant=batch2 ok=True perm_med_ns=644 perm_max_ns=650 sb=0 per_copy_ns=17.4 kernel_ns=9576 reps=12
