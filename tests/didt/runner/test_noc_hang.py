@@ -8,7 +8,7 @@ from tests.didt.runner.noc_hang import noc_hang_devices
 from tests.didt.runner.test_steps import CHIPS, TESTDATA
 from tests.didt.runner.test_vf_sweep import FREQS, _name, _run, hung_sweep_log, mesh_sweep_log
 
-ETH = "nd:noc-integrity-eth"
+NOC = "nd:noc-integrity-tensix"  # a NOC integrity step of the Python test (pytest); the C++ steps: test_gtest_noc.py
 WHERE = "tests.didt.test_noc_integrity"
 # k15u08 install run, nd:noc-integrity-eth: the test's own lines when chip 25's NOC wedged (slow dispatch, no triage)
 HANG_LINES = (
@@ -42,8 +42,8 @@ MISMATCH_LINES = (
 
 
 def test_noc_hang_line_is_hang_on_its_chip(tmp_path):
-    rc, steps, _ = _run(tmp_path, [ETH], outcomes={"nd/noc-integrity-eth": (HANG_LINES + CRASH, 1)})
-    s = steps[ETH]
+    rc, steps, _ = _run(tmp_path, [NOC], outcomes={"nd/noc-integrity-tensix": (HANG_LINES + CRASH, 1)})
+    s = steps[NOC]
     assert rc == 1 and (s["status"], s["reason"]) == ("HANG", "NOC hang on chip 25 (0000:c2:00.0)")
     assert s["devices"] == [{**CHIPS[25].as_dict(), "hung": True}]
     assert s["details"] == ["device 25 bdf=0000:c2:00.0 tray=3 asic=2: hung"]
@@ -101,16 +101,16 @@ def test_noc_hang_without_location_joins_on_the_metal_id():
 
 def test_noc_mismatch_only_stays_fail(tmp_path):
     assert noc_hang_devices(MISMATCH_LINES, by_dev(CHIPS)) == ([], [])
-    rc, steps, _ = _run(tmp_path, [ETH], outcomes={"nd/noc-integrity-eth": (MISMATCH_LINES, 1)})
-    s = steps[ETH]
+    rc, steps, _ = _run(tmp_path, [NOC], outcomes={"nd/noc-integrity-tensix": (MISMATCH_LINES, 1)})
+    s = steps[NOC]
     assert rc == 1 and s["status"] == "FAIL" and not any(d.get("hung") for d in s["devices"])
 
 
 def test_no_noc_lines_unchanged(tmp_path):
     assert noc_hang_devices((TESTDATA / "nd_report.txt").read_text(), by_dev(CHIPS)) == ([], [])
     # a plain MMIO crash without the test's hang lines stays the FAIL it was
-    rc, steps, _ = _run(tmp_path, [ETH], outcomes={"nd/noc-integrity-eth": (CRASH, 1)})
-    s = steps[ETH]
+    rc, steps, _ = _run(tmp_path, [NOC], outcomes={"nd/noc-integrity-tensix": (CRASH, 1)})
+    s = steps[NOC]
     assert rc == 1 and (s["status"], s["devices"]) == ("FAIL", [])
     assert s["reason"].startswith("RuntimeError: MMIO per-op timeout on PCIe device ID 17")
 
@@ -135,30 +135,30 @@ def test_a_noc_hang_in_a_sweep_pass_is_that_passes_hang_at_its_point(tmp_path):
     # its own lines and exits 3, with no triage CSV. Without these lines the pass looked like one with no summary.
     first = (mesh_sweep_log([800], (0,), [25], {(25, 800, 0): 1}), 1)
     sweep = (hung_sweep_log(FREQS, 2) + HANG_LINES, 3)
-    out = {"nd/noc-integrity-eth": first, "nd/noc-integrity-eth_vf_sweep/sweep": sweep}
-    _, steps, shell = _run(tmp_path, [ETH], outcomes=out)
-    sw = steps[ETH]["fallbacks"][0]
+    out = {"nd/noc-integrity-tensix": first, "nd/noc-integrity-tensix_vf_sweep/sweep": sweep}
+    _, steps, shell = _run(tmp_path, [NOC], outcomes=out)
+    sw = steps[NOC]["fallbacks"][0]
     hung_at = {"mhz": 1000, "offset": 0, "pass": "sweep", "devices": [25], "chips": [_name(25)], "this_chip": True}
     assert (sw["name"], sw["status"], sw["verdict"], sw["hung_at"]) == ("vf_sweep", "HANG", "HANG", hung_at)
     assert sw["reason"] == f"hang in the sweep pass at 1000 MHz VDD +0 mV (triage: {_name(25)})"
     assert sw["devices"] == [{**CHIPS[25].as_dict(), "hung": True}]
-    assert not shell.workload_calls("nd/noc-integrity-eth_vf_sweep/margin")
+    assert not shell.workload_calls("nd/noc-integrity-tensix_vf_sweep/margin")
 
 
 def test_a_noc_fail_runs_the_sweep_then_the_diagnostic_reruns(tmp_path):
     first = (mesh_sweep_log([800], (0,), [25], {(25, 800, 0): 1}), 1)
     clean_sweep = (mesh_sweep_log(FREQS, (0,), [25], failed=False), 0)
-    out = {"nd/noc-integrity-eth": first, "nd/noc-integrity-eth_vf_sweep/sweep": clean_sweep}
-    _, steps, shell = _run(tmp_path, [ETH], outcomes=out)
-    s = steps[ETH]
+    out = {"nd/noc-integrity-tensix": first, "nd/noc-integrity-tensix_vf_sweep/sweep": clean_sweep}
+    _, steps, shell = _run(tmp_path, [NOC], outcomes=out)
+    s = steps[NOC]
     assert s["status"] == "FAIL"  # the first attempt's: the diagnostic reruns never change it
     assert [(f["name"], f["status"]) for f in s["fallbacks"]] == [
         ("vf_sweep", "WARN"),  # no ND at any clock in the sweep: not reproduced
         ("noc_all_txns", "PASS"),
         ("noc_every_tensix", "PASS"),
     ]
-    (txns,) = shell.workload_calls("nd/noc-integrity-eth_noc_all_txns")
-    (every,) = shell.workload_calls("nd/noc-integrity-eth_noc_every_tensix")
+    (txns,) = shell.workload_calls("nd/noc-integrity-tensix_noc_all_txns")
+    (every,) = shell.workload_calls("nd/noc-integrity-tensix_noc_every_tensix")
     assert txns["env"]["NOC_TEST_TXN_MASK"] == "0xffff" and every["env"]["NOC_TEST_EVERY_TENSIX"] == "1"
     assert "NOC_TEST_EVERY_TENSIX" not in txns["env"] and "NOC_TEST_TXN_MASK" not in every["env"]
     # the step's own opts, then the rerun's: its 5 passes come last, so they win
@@ -177,7 +177,7 @@ def test_the_hung_points_early_summary_is_no_measurement(tmp_path):
     first = (mesh_sweep_log([800], (0,), [25], {(25, 800, 0): 1}), 1)
     sweep = (hung_sweep_log(FREQS, 2) + HANG_LINES + summary, 3)
     _, steps, _ = _run(
-        tmp_path, [ETH], outcomes={"nd/noc-integrity-eth": first, "nd/noc-integrity-eth_vf_sweep/sweep": sweep}
+        tmp_path, [NOC], outcomes={"nd/noc-integrity-tensix": first, "nd/noc-integrity-tensix_vf_sweep/sweep": sweep}
     )
-    sw = steps[ETH]["fallbacks"][0]
+    sw = steps[NOC]["fallbacks"][0]
     assert [(p["mhz"], p["result"], p.get("n")) for p in sw["points"]] == [(800, "PASS", 20), (1000, "HANG", None)]

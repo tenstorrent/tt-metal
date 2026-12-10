@@ -106,3 +106,14 @@ noc_mcast_link_report_qbge20.txt
   (NOC_TEST_INJECT_TXN=22: vc 4, loopback, linked, 2048 B) into core 2-2.
 
 Trailing spaces are stripped from the qbge20 and k15u08 files (pre-commit trailing-whitespace).
+
+noc_link_report_cpp_k15u02.txt, gtest_noc_eth_k15u02.json
+  bh-glx-803-k15u02, ~/avelickov/eth-cpp/runs/LOG_2026_12_10_18_48_bh-glx-803-k15u02_0afe23148f8/nd/noc-integrity-eth-cpp:
+  log lines 110-152 and its gtest.json. The C++ NOC test (tests/didt/noc_eth NocEth.Eth, run as a gtest step next to
+  the Python one) on chip 9's L1 defect (Tensix 11-7, SYS-5574): 32 Chip map lines, ND report and summary, NOC link
+  report. Trailing spaces stripped.
+
+noc_hang_cpp_qbge20.txt
+  bh-qbge-20, /localdev/avelickov/eth-cpp/par/hang2-eth_txns-chip0.cpp.log lines 31-45: NocEth.EthTxns on chip 0
+  alone with NOC_TEST_WAIT_S=0.06, so the wait for the first launch times out: the timed-out line, one NOC hang line
+  per source, the wedged-chips line and the exit line.

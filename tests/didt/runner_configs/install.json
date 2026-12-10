@@ -240,14 +240,13 @@
     },
     {
       "key": "nd:noc-integrity-eth",
-      "runner": "pytest",
+      "runner": "gtest",
       "ids": [
-        "tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-galaxy-eth]"
+        "build/test/didt/unit_tests_didt_noc_eth::NocEth.Eth"
       ],
       "opts": [
         "--didt-workload-iterations=20",
-        "--determinism-check-interval=5",
-        "--timeout=1200"
+        "--determinism-check-interval=5"
       ],
       "env": {
         "TT_METAL_SLOW_DISPATCH_MODE": "1"
@@ -256,10 +255,9 @@
       "check": "nd_report",
       "fallbacks": [
         "vf_sweep",
-        "noc_all_txns",
-        "noc_every_tensix"
+        "noc_all_txns"
       ],
-      "note": "NOC data integrity on OpTestBase (replaces the deployment C++ NOC test), every Ethernet core as a source, to every Tensix core, Ethernet L1 and DRAM bank on NOC0 and NOC1; one transaction type (VC 2, unlinked, 2048 B), burst 8, as before #66133. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; after a FAIL (diagnostics only, the step's status stays the first attempt's), noc_all_txns reruns it with all 16 transaction types at its own burst, to name the failing types and noc_every_tensix reruns it for 5 passes with every Tensix core as a source to every destination, for more routes into each tile"
+      "note": "NOC data integrity in C++ (tests/didt/noc_eth NocEth.Eth, the Ethernet cases of test_noc_integrity.py): every Ethernet core as a source, to every Tensix core, Ethernet L1 and DRAM bank on NOC0 and NOC1; one transaction type (VC 2, unlinked, 2048 B), burst 8, as before #66133. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; after a FAIL (diagnostics only, the step's status stays the first attempt's), noc_all_txns reruns it with all 16 transaction types at its own burst, to name the failing types"
     },
     {
       "key": "nd:noc-integrity-tensix",
@@ -286,14 +284,13 @@
     },
     {
       "key": "nd:noc-integrity-eth-txns",
-      "runner": "pytest",
+      "runner": "gtest",
       "ids": [
-        "tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-galaxy-eth_txns]"
+        "build/test/didt/unit_tests_didt_noc_eth::NocEth.EthTxns"
       ],
       "opts": [
         "--didt-workload-iterations=20",
-        "--determinism-check-interval=5",
-        "--timeout=1200"
+        "--determinism-check-interval=5"
       ],
       "env": {
         "TT_METAL_SLOW_DISPATCH_MODE": "1"
@@ -301,10 +298,9 @@
       "timeout": 2400,
       "check": "nd_report",
       "fallbacks": [
-        "vf_sweep",
-        "noc_every_tensix"
+        "vf_sweep"
       ],
-      "note": "NOC data integrity, every Ethernet core as a source to every destination, all 16 transaction types (VC 0-3, unlinked and linked, 2048 B and 64 B), burst 1: the C++ test's Noc00 since #66133. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; after a FAIL (diagnostics only, the step's status stays the first attempt's), noc_every_tensix reruns it for 5 passes with every Tensix core as a source to every destination, for more routes into each tile"
+      "note": "NOC data integrity in C++ (tests/didt/noc_eth NocEth.EthTxns), every Ethernet core as a source to every destination, all 16 transaction types (VC 0-3, unlinked and linked, 2048 B and 64 B), burst 1. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept"
     },
     {
       "key": "nd:noc-integrity-tensix-all",
@@ -351,14 +347,13 @@
     },
     {
       "key": "nd:noc-integrity-eth-mcast",
-      "runner": "pytest",
+      "runner": "gtest",
       "ids": [
-        "tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-galaxy-eth_mcast]"
+        "build/test/didt/unit_tests_didt_noc_eth::NocEth.EthMcast"
       ],
       "opts": [
         "--didt-workload-iterations=20",
-        "--determinism-check-interval=5",
-        "--timeout=1200"
+        "--determinism-check-interval=5"
       ],
       "env": {
         "TT_METAL_SLOW_DISPATCH_MODE": "1"
@@ -368,7 +363,7 @@
       "fallbacks": [
         "vf_sweep"
       ],
-      "note": "NOC data integrity, multicast from every Ethernet core (idle and active) to the whole Tensix grid: the only multicast traffic on the links under an Ethernet tile, harvested columns included (on k14u02 it catches SYS-5613); one Ethernet core at a time per chip, so no two multicasts share a router, both NOCs at once where each core has two RISCs; the 8 types without loopback, each chain closed by a 4-byte flag, multicast atomic increments, every receiver read back. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND; a hang is reported as HANG on its chip (from the test's own lines), not swept"
+      "note": "NOC data integrity in C++ (tests/didt/noc_eth NocEth.EthMcast), multicast from every Ethernet core (idle and active) to the whole Tensix grid: the only multicast traffic on the links under an Ethernet tile, harvested columns included (on k14u02 it catches SYS-5613); one Ethernet core at a time per chip, so no two multicasts share a router, both NOCs at once where each core has two RISCs; the 8 types without loopback, each chain closed by a 4-byte flag, multicast atomic increments, every receiver read back. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND; a hang is reported as HANG on its chip (from the test's own lines), not swept"
     },
     {
       "key": "nd:noc-integrity-pcie-mcast",
