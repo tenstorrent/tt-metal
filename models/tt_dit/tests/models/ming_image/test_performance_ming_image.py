@@ -83,6 +83,12 @@ def test_ming_image_performance(mesh_device: ttnn.MeshDevice) -> None:
     pipe = MingImagePipeline(mesh_device=mesh_device, weights_dir=MING_WEIGHTS)
     _perf("load", time.time() - t)
 
+    if PROFILE:
+        # Profile only: no full images or timing loops (they record far more ops than the device profiler holds
+        # between drains, and the report then fails with "Device data missing").
+        _profile_only(pipe, mesh_device)
+        return
+
     kwargs = dict(width=WIDTH, height=HEIGHT, num_inference_steps=STEPS, guidance_scale=1.0, seed=SEED)
     t = time.time()
     pipe(PROMPT, **kwargs)
@@ -140,21 +146,51 @@ def test_ming_image_performance(mesh_device: ttnn.MeshDevice) -> None:
     vae_s, _ = _timed(lambda: pipe.vae.decode(latents), sync)
     _perf("vae_decode", vae_s)
 
-    if PROFILE:
-        _profile_windows(pipe, mesh_device, ids, q, cap_feats, cap_feats_2, geometry, caption, x, t_freq, latents)
-
     failed = [f"{k}: {v:.3f}" for k, v in {"image": tm.total_s, "dit_forward": fwd_s, "mllm": mllm_s, "vae_decode": vae_s}.items()
               if v > EXPECTED[k] * SLACK]
     assert not failed, f"slower than the bars x{SLACK}: {failed}"
 
 
-def _profile_windows(pipe, mesh_device, ids, q, cap_feats, cap_feats_2, geometry, caption, x, t_freq, latents):
+def _profile_only(pipe, mesh_device):
+    """Build every window's inputs with a profiler drain after each step, then record the windows."""
+    sync = lambda: ttnn.synchronize_device(mesh_device)  # noqa: E731
+
+    def drain():
+        sync()
+        ttnn.ReadDeviceProfiler(mesh_device)
+
+    drain()
+    dit = pipe.dit
+    ids = pipe.tokenize(PROMPT)
+    out = pipe.mllm.encode(ids)
+    drain()
+    q = out.query_states
+    q = ttnn.reshape(q, [1, q.shape[-2], q.shape[-1]])
+    cond = pipe.connector.forward(q)
+    drain()
+    from models.tt_dit.utils import tensor as tensor_utils
+
+    cap_feats = tensor_utils.to_torch(cond).float().reshape(1, -1, cond.shape[-1])
+    cap_feats_2 = tensor_utils.to_torch(out.directvlm).float().reshape(1, out.text_len, -1)
+    latent_h, latent_w = pipe.latent_size(WIDTH, HEIGHT)
+    geometry = dit.prepare_geometry(latent_h=latent_h, latent_w=latent_w, text_len=cap_feats_2.shape[1])
+    caption = dit.prepare_caption(cap_feats, cap_feats_2, geometry)
+    drain()
+    latents = pipe.initial_latents(latent_h, latent_w, dit.in_channels, SEED)
+    x = dit.upload_latents(latents.to(torch.bfloat16))
+    t_freq = dit.upload_timestep(torch.tensor([0.5]))
+    drain()
+    _profile_windows(pipe, mesh_device, ids, q, cap_feats, cap_feats_2, geometry, caption, x, t_freq, latents, drain)
+
+
+def _profile_windows(pipe, mesh_device, ids, q, cap_feats, cap_feats_2, geometry, caption, x, t_freq, latents, drain):
     from tracy import signpost
 
     dit = pipe.dit
     sync = lambda: ttnn.synchronize_device(mesh_device)  # noqa: E731
 
     def window(name, fn):
+        drain()
         fn()  # warm (program cache)
         sync()
         ttnn.ReadDeviceProfiler(mesh_device)
