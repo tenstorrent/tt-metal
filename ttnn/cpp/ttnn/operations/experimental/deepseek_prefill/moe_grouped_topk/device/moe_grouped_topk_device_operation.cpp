@@ -8,6 +8,26 @@
 
 namespace ttnn::operations::experimental::deepseek_prefill::moe_grouped_topk {
 
+namespace {
+
+void validate_labels_row(
+    const MoeGroupedTopkDeviceOperation::operation_attributes_t& attributes,
+    const MoeGroupedTopkDeviceOperation::tensor_args_t& tensor_args) {
+    if (!tensor_args.expert_labels.has_value()) {
+        return;
+    }
+    const auto& labels = *tensor_args.expert_labels;
+    const auto rows = static_cast<uint32_t>(labels.logical_volume() / labels.logical_shape()[-1]);
+    TT_FATAL(attributes.labels_row < rows, "labels_row {} is outside the {} label rows", attributes.labels_row, rows);
+}
+
+}  // namespace
+
+void MoeGroupedTopkDeviceOperation::validate_on_program_cache_hit(
+    const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
+    validate_labels_row(attributes, tensor_args);
+}
+
 void MoeGroupedTopkDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
     const auto& scores = tensor_args.scores;
@@ -90,9 +110,7 @@ void MoeGroupedTopkDeviceOperation::validate_on_program_cache_miss(
             "expert_labels rows must hold one label per expert ({}), got {}",
             experts,
             labels.logical_shape()[-1]);
-        const auto rows = static_cast<uint32_t>(labels.logical_volume() / experts);
-        TT_FATAL(
-            attributes.labels_row < rows, "labels_row {} is outside the {} label rows", attributes.labels_row, rows);
+        validate_labels_row(attributes, tensor_args);
     }
 
     if (attributes.n_groups == 1) {
