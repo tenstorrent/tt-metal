@@ -67,6 +67,9 @@ TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="10,9" pytest models/experimental/ops/qu
 ```
 
 ### Run the Demo
+
+Place at least one PNG or JPEG image in `models/experimental/ops/quasar/panoptic_deeplab/images/` before running the demo.
+
 ```bash
 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="4,3" pytest models/experimental/ops/quasar/panoptic_deeplab/demo/demo.py::test_panoptic_deeplab_demo_pipeline
 ```
