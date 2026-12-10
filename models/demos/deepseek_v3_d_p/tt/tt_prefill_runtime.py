@@ -375,7 +375,7 @@ class TtPrefillRuntime:
                 self._build_mtp_predictor()
 
         self._build_start = time.perf_counter()
-        self.model = self.MODEL_CLS(
+        self.model = self._new_model(
             mesh_device=self.mesh_device,
             config=self.hf_config,
             model_cfg=model_cfg,
@@ -449,6 +449,14 @@ class TtPrefillRuntime:
             first_layer_idx=cfg.first_layer_idx,
             num_layers=cfg.num_layers,
         )
+
+    def _new_model(self, **kwargs):
+        """Construct ``MODEL_CLS`` from the shared build's arguments; a model variant adds its own."""
+        return self.MODEL_CLS(**kwargs)
+
+    def _kv_cache_seq_len(self) -> int:
+        """KVPE positions per cache slot as this rank's blocks address them (the model's ``kv_cache_seq_len``)."""
+        return self.config.max_seq_len
 
     def _build_mtp_predictor(self) -> None:
         """Build this rank's ``TtMTPPredictor``. Last rank only.
@@ -543,7 +551,8 @@ class TtPrefillRuntime:
             cache_name_prefix=MTP_CACHE_PREFIX,
             first_layer_idx=self.config.first_layer_idx,
             is_chunked=True,
-            max_seq_len=self.config.max_seq_len,
+            # The stage's KVPE slot length, as the trunk blocks address it.
+            max_seq_len=self._kv_cache_seq_len(),
             # The trunk's slots: a traced packed forward also runs the MTP layer of an empty chunk position, in the
             # scratch slot.
             slot_num=self.config.cache_num_users,
@@ -888,11 +897,7 @@ class TtPrefillRuntime:
         """The :meth:`claim_persistent_input` counterpart for a non-first rank's inbound D2D extra
         segments: the persistent MTP ids, then the indexer top-k, in segment order. None when they do
         not match ``backings`` one for one, since the drain writes them page for page."""
-        buffers = []
-        if self.config.mtp_levels:
-            buffers += [self._trace_mtp_chunk_ids, self._trace_mtp_tokens]
-        if self.receives_indexer_indices:
-            buffers.append(self._trace_indices_in)
+        buffers = self._persistent_extras()
         if (
             self.config.is_first_rank
             or len(buffers) != len(backings)
@@ -900,6 +905,15 @@ class TtPrefillRuntime:
         ):
             return None
         self._extras_are_caller_filled = True
+        return buffers
+
+    def _persistent_extras(self) -> list:
+        """The traced forward's persistent inbound D2D extras, in segment order (claim_persistent_extras)."""
+        buffers = []
+        if self.config.mtp_levels:
+            buffers += [self._trace_mtp_chunk_ids, self._trace_mtp_tokens]
+        if self.receives_indexer_indices:
+            buffers.append(self._trace_indices_in)
         return buffers
 
     def make_chunk_input(self, token_ids: list[int]) -> ttnn.Tensor:
@@ -1025,6 +1039,7 @@ class TtPrefillRuntime:
                     mtp_tokens=tt_mtp_tokens,
                     indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
                     mtp_id_segments=mtp_id_segments,
+                    **self._warm_chunk_kwargs(),
                 )
                 ttnn.synchronize_device(self.mesh_device)
             finally:
@@ -1035,6 +1050,10 @@ class TtPrefillRuntime:
             f"runtime.compile() = {warmup_ms:.2f} ms"
         )
         self.compiled = True
+
+    def _warm_chunk_kwargs(self) -> dict:
+        """Extra prefill_chunk arguments of the eager warm-up chunk (a model variant's inbound handoff)."""
+        return {}
 
     def _compile_packed(self, kv_caches: MlaKvCaches) -> None:
         """Warm the programs a packed forward can run, as MiniMax-M3 does: (i) chunks filling slots 0, 1, ...
