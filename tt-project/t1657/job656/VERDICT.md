@@ -28,5 +28,6 @@ Verdict (b) of the task: no commit of ltx-rt c66a4ba22f62..48f9f6a47a13 costs th
 band hold of server release 7e905fb9e66c, which runs in the frames callback on the decode's hand-out thread.
 
 Not shown by this job: f302 itself; a real ffmpeg encode beside the decode (cat stood in); the feed of the serving
-project's fix 4c5419558; the arm "band hold with the tree's trim also on" (the release's request_env turns the trim
+project's fix (its head 4c5419558, which holds its change ba4b77836 "a pinned stream's band hold and pin run on the
+encoder's writer thread, not in feed"); the arm "band hold with the tree's trim also on" (the release's request_env turns the trim
 off where its band hold runs, by reading h3.py 720-721; the serving project's logs do not record either flag).
