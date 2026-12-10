@@ -179,7 +179,7 @@ class FuserConfig(TestConfig):
         cache_dir = self.ARTEFACTS_DIR / "fused-kernels" / key
         # __FILE__ (profiler zone ids) and DWARF must not carry the build root or the key, which hashes host paths.
         file_maps = [
-            f"-ffile-prefix-map={root}/=fused-kernels/{key}/"
+            f"-ffile-prefix-map={root}/=fused-kernels/"
             for root in sorted({str(cache_dir), str(cache_dir.resolve())})
         ]
         source_at = options.index("-x")
