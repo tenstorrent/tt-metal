@@ -24,6 +24,13 @@ replay without host writes, and the noise does not depend on other users of the 
 the token. The noise cores are disjoint from the cores ttnn.sampling uses, whose PRNG state the top-k path relies
 on being identical across devices.
 
+Precision: scores (logit + w * G) are rounded to FP32 and compared. Rounding never reorders two scores, it can only
+make them equal (ties go to the lowest id), so a draw changes only when the top two scores lie within one FP32 step
+u of each other, which has probability at most u / T. The draw is therefore within u / T of softmax(logits / T) in
+total variation, with u the FP32 spacing at the largest |score| (|logit| plus up to 22 T of noise): below 1e-5 / T
+for scores under 128. A large common offset breaks this: at 2^24 the spacing is 2 and at 2^30 every score of a flat
+row rounds to the same value, so the lowest id always wins. Logits must not carry such an offset.
+
 Every device buffer is allocated at construction; a call allocates only the gathered candidates (like the top-k
 path's gathers) and, when the caller passes none, the token tensor.
 """
@@ -188,14 +195,44 @@ class GumbelSampler:
             raise ValueError(f"logits width {shape[-1]} per device, expected the vocab shard width {self.shard_width}")
         if logits.dtype not in _TILE_BYTES:
             raise ValueError(f"full-vocab sampling: unsupported logits dtype {logits.dtype}")
+        # The kernels read whole 32 x 32 tiles of four 16 x 16 faces (reader page size, writer face indexing)
+        tile = logits.get_tile()
+        if tuple(tile.tile_shape) != (TILE, TILE) or tile.transpose_within_face or tile.transpose_of_faces:
+            raise ValueError(f"full-vocab sampling needs standard 32 x 32 logits tiles, got {tile}")
+
+    @staticmethod
+    def _check_tokens(tt_out_tok):
+        # gumbel_pick.cpp writes the 32 tokens with one 128-byte write to page 0: the row must be a single page
+        shape = list(tt_out_tok.shape)
+        if (
+            shape[-1] != TILE
+            or tt_out_tok.layout != ttnn.ROW_MAJOR_LAYOUT
+            or any(d != 1 for d in shape[:-1])
+            or tt_out_tok.dtype not in (ttnn.uint32, ttnn.int32)
+            or tt_out_tok.is_sharded()
+        ):
+            raise ValueError(
+                "full-vocab sampling writes 32 row-major uint32 / int32 tokens ([1, 1, 1, 32], interleaved), "
+                f"got {shape} {tt_out_tok.dtype} {tt_out_tok.memory_config().memory_layout}"
+            )
 
     def bind(self, logits):
-        """Build the noise program for this logits tensor (host only). A no-op when the tensor's shape, dtype, memory
-        config and address match the current program."""
-        spec = (tuple(logits.shape), logits.dtype, str(logits.memory_config()), logits.buffer_address())
+        """Build the noise program for this logits tensor (host only). A no-op when the tensor's shape, dtype, tile,
+        memory config and address match the current program."""
+        self._check_logits(logits)
+        tile = logits.get_tile()
+        spec = (
+            tuple(logits.shape),
+            logits.dtype,
+            logits.layout,
+            tuple(tile.tile_shape),
+            tile.transpose_within_face,
+            tile.transpose_of_faces,
+            str(logits.memory_config()),
+            logits.buffer_address(),
+        )
         if spec == self._logits_spec:
             return
-        self._check_logits(logits)
         tile_bytes = _TILE_BYTES[logits.dtype]
         cbs = [
             self._cb(CB_IN, 2, tile_bytes, logits.dtype),
@@ -316,22 +353,13 @@ class GumbelSampler:
 
     def __call__(self, logits, tt_out_tok=None):
         """logits: [1, 1, 32, vocab shard] per device (tile layout, bf16 / bfp8 / bfp4 / fp32); tt_out_tok: optional
-        UINT32 / INT32 [1, 1, 1, 32] row-major token tensor -> tokens, row r = the token sampled for row r."""
+        UINT32 / INT32 [1, 1, 1, 32] row-major interleaved token tensor -> tokens, row r = the token sampled for row r.
+        """
         self.bind(logits)
         if tt_out_tok is None:
             tt_out_tok = self.allocate_tokens()
         else:
-            shape = list(tt_out_tok.shape)
-            if (
-                shape[-1] != TILE
-                or tt_out_tok.layout != ttnn.ROW_MAJOR_LAYOUT
-                or any(d != 1 for d in shape[:-1])
-                or tt_out_tok.dtype not in (ttnn.uint32, ttnn.int32)
-            ):
-                raise ValueError(
-                    "full-vocab sampling writes 32 row-major uint32 / int32 tokens ([1, 1, 1, 32]), "
-                    f"got {shape} {tt_out_tok.dtype}"
-                )
+            self._check_tokens(tt_out_tok)
         ttnn.generic_op([logits, self.weights, self.state, self.cand], self._noise_program)
         if self.num_shards == 1:
             return self._pick(self.cand, 1, tt_out_tok)

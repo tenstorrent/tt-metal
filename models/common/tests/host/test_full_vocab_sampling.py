@@ -199,6 +199,7 @@ def test_core_work_covers_real_ids_once(vocab, padded, shards, cores):
     [
         ("blackhole", (1, 1), True),
         ("blackhole", (1, 2), True),
+        ("blackhole", (1, 3), False),
         ("Blackhole", [1, 4], True),
         ("blackhole", (1, 8), False),
         ("blackhole", (2, 2), False),

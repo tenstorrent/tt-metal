@@ -264,12 +264,16 @@ vocabulary with FP32 Gumbel noise `G`: an exact draw from `softmax(logits / T)`.
 - Models that enable it advertise `supports_device_full_vocab_sampling` (see `models/common/model_capabilities.py`).
 - Limits: `max_batch_size` 32 per sampling group; no logprobs; request seeds are not followed (seeded batches
   stay on the top-k path).
-- Validated on Blackhole meshes of 1x1 to 1x4 (P150, P300, QuietBox 2). Elsewhere (Wormhole, 2D meshes, more
-  devices) TTSampling raises `ValueError` when the flag is set; see `full_vocab.unsupported_mesh_reason`. It also
-  raises for subclasses that replace `forward` or `reset_params` (the path is selected and run there).
-- Logits must have all 32 rows per device (`[1, 1, 32, vocab shard]`, tile layout); decode buckets with fewer rows
-  are rejected. Callers that bypass `SamplingGenerator` must pass `request_seeded=True` to `reset_params` for
-  batches with request seeds, or those batches take the noise path and ignore the seeds.
+- Validated on Blackhole meshes of 1x1, 1x2 and 1x4 (P150, P300, QuietBox 2). Elsewhere (Wormhole, 1x3, 2D
+  meshes, more devices) TTSampling raises `ValueError` when the flag is set; see `full_vocab.unsupported_mesh_reason`.
+  It also raises for subclasses that replace `forward` or `reset_params` (the path is selected and run there).
+- Logits must have all 32 rows per device (`[1, 1, 32, vocab shard]`, standard 32 x 32 tiles); decode buckets with
+  fewer rows are rejected. A token tensor passed in must be an interleaved `[1, 1, 1, 32]` uint32 / int32 row.
+  Callers that bypass `SamplingGenerator` must pass `request_seeded=True` to `reset_params` for batches with
+  request seeds, or those batches take the noise path and ignore the seeds.
+- Scores are compared in FP32: the draw is within about `ulp(|logit|) / T` of the exact distribution in total
+  variation (below 1e-5 / T for |logits| under 64 at T <= 2), but a large common offset in the logits (2^24 and
+  above) removes the noise resolution and the lowest id wins. See the precision note in `tt_gumbel.py`.
 
 ## Pitfalls
 

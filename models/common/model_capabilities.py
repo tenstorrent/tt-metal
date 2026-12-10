@@ -49,8 +49,8 @@ class ModelCapabilitiesMixin:
         ``max_device_top_k``. Batches with request seeds, logprobs or any
         filtered sampled row stay with ``max_device_top_k``. Requires
         ``supports_sample_on_device``. Advertise it only for meshes where
-        ``full_vocab.unsupported_mesh_reason`` returns None (Blackhole, 1x1 to
-        1x4 today): TTSampling refuses to build the path elsewhere.
+        ``full_vocab.unsupported_mesh_reason`` returns None (Blackhole 1x1, 1x2
+        and 1x4 today): TTSampling refuses to build the path elsewhere.
     ``supports_device_grammar`` (bool)
         Decode logits can remain on device until the vLLM TT plugin supplies a
         packed grammar bitmask at sample time. Requires

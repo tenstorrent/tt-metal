@@ -148,7 +148,8 @@ class TTSampling(LightweightModule):
             (tt_gumbel.GumbelSampler), which reset_params selects for batches of greedy rows and rows without a
             top-k / top-p filter (see full_vocab.py). Optional companions: full_vocab_sampling_cores (noise cores
             per device, default 32) and full_vocab_sampling_seed (base seed of the noise, default fresh entropy).
-            Validated on Blackhole meshes of 1x1 to 1x4; raises ValueError elsewhere (full_vocab.unsupported_mesh_reason).
+            Validated on Blackhole meshes of 1x1, 1x2 and 1x4; raises ValueError elsewhere
+            (full_vocab.unsupported_mesh_reason).
 
     Note:
         Uses persistent buffers when CCL supports line_all_gather (llama3_70b_galaxy),

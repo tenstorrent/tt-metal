@@ -10,6 +10,7 @@ top-p filter (OpenAI defaults). It must:
 * draw from softmax(logits / T) over the WHOLE vocabulary: per-row chi-square, the mass outside the top-32
   candidates the top-k path keeps, total variation against torch.multinomial with the same number of draws;
 * draw independently for identical rows, and fresh noise on every trace replay without host writes;
+* not depend on a common offset added to a row's logits (FP32 scores, see the precision note in tt_gumbel.py);
 * give the same tokens on every device;
 * route mixed / seeded / log-prob batches back to the top-k path.
 * select the path for the constructor's parameters too, and reject tensors the kernels cannot read or write.
@@ -51,7 +52,7 @@ def _mesh(shape):
     return pytest.param(shape, id="1x1" if shape == 1 else f"{shape[0]}x{shape[1]}")
 
 
-# The meshes TTSampling accepts the path on (full_vocab.unsupported_mesh_reason): Blackhole 1x1 to 1x4. Elsewhere it
+# The meshes TTSampling accepts the path on (full_vocab.unsupported_mesh_reason): Blackhole 1x1, 1x2 and 1x4. Elsewhere it
 # raises, so the device tests skip on other architectures.
 MESHES = [_mesh(s) for s in (1, (1, 2), (1, 4))]
 BLACKHOLE_ONLY = pytest.mark.skipif(
@@ -112,8 +113,8 @@ def make_args(mesh_device, vocab_size: int, *, full_vocab: bool = True, pad_to: 
     )
 
 
-def to_device_logits(logits: torch.Tensor, mesh_device, args: _Args):
-    """[32, padded vocab] host logits -> bf16 tile logits, vocab sharded like the LM head output."""
+def to_device_logits(logits: torch.Tensor, mesh_device, args: _Args, *, dtype=ttnn.bfloat16, tile=None):
+    """[32, padded vocab] host logits -> tile logits (bf16 by default), vocab sharded like the LM head output."""
     if mesh_device.get_num_devices() == 1:
         mapper = None
     elif args.cluster_shape[0] > 1 and args.cluster_shape[1] > 1:
@@ -124,8 +125,9 @@ def to_device_logits(logits: torch.Tensor, mesh_device, args: _Args):
     return ttnn.from_torch(
         logits.reshape(1, 1, BATCH_SIZE, -1),
         device=mesh_device,
-        dtype=ttnn.bfloat16,
+        dtype=dtype,
         layout=ttnn.TILE_LAYOUT,
+        tile=tile,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=mapper,
     )
@@ -173,6 +175,19 @@ def binomial_z(hits: int, draws: int, p: float) -> float:
     if p <= 0.0 or p >= 1.0:
         return 0.0 if (hits == 0 and p <= 0.0) or (hits == draws and p >= 1.0) else math.inf
     return (hits / draws - p) / math.sqrt(p * (1 - p) / draws)
+
+
+def occupancy_z(row: torch.Tensor, sampler, vocab_size: int, draws: int) -> tuple[float, int]:
+    """Chi-square z of a flat row's draws over the (shard, noise core) id ranges against each range's share of the
+    vocabulary: a bias towards low ids, one shard or one core shows here."""
+    edges = []
+    for shard in range(sampler.num_shards):
+        for _, n, id_base, cols in core_work(vocab_size, sampler.shard_width, shard, sampler.n_slots):
+            if n:
+                edges.append((id_base, id_base + (n - 1) * 32 + cols))
+    occ = torch.tensor([int(((row >= a) & (row < b)).sum()) for a, b in edges], dtype=torch.float64)
+    share = torch.tensor([(b - a) / vocab_size for a, b in edges], dtype=torch.float64)
+    return chi2_z(occ, share, draws)
 
 
 def head_tail_row(gen: torch.Generator, vocab: int, head: int, head_lse_offset: float, offset: int) -> torch.Tensor:
@@ -400,15 +415,7 @@ def test_full_vocab_distribution(mesh_device, vocab_size, batch):
             failures.append((r, z, tail_z, tv_z))
         if kinds[r] == "flat":
             # occupancy of every (shard, noise core) range against its share of the vocabulary
-            sampler = sg.tt_sampling.full_vocab_sampler
-            edges = []
-            for shard in range(sampler.num_shards):
-                for _, n, id_base, cols in core_work(vocab_size, sampler.shard_width, shard, sampler.n_slots):
-                    if n:
-                        edges.append((id_base, id_base + (n - 1) * 32 + cols))
-            occ = torch.tensor([int(((row >= a) & (row < b)).sum()) for a, b in edges], dtype=torch.float64)
-            share = torch.tensor([(b - a) / vocab_size for a, b in edges], dtype=torch.float64)
-            occ_z, occ_dof = chi2_z(occ, share, draws)
+            occ_z, occ_dof = occupancy_z(row, sg.tt_sampling.full_vocab_sampler, vocab_size, draws)
             logger.info(f"row {r} flat: (shard, core) occupancy chi2 z={occ_z:+.2f} (dof {occ_dof})")
             if abs(occ_z) > Z_FAIL:
                 failures.append((r, "occupancy", occ_z))
@@ -532,21 +539,91 @@ def test_full_vocab_constructor_params_and_tensor_checks(mesh_device, expect_err
         with expect_error(ValueError, "tile logits"):
             sampler(stacked)
 
-    def tokens(dtype):
+    def tokens(dtype, memory_config=ttnn.DRAM_MEMORY_CONFIG):
         return ttnn.from_torch(
             torch.zeros(1, 1, 1, BATCH_SIZE),
             device=mesh_device,
             dtype=dtype,
             layout=ttnn.ROW_MAJOR_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=memory_config,
         )
 
     with expect_error(ValueError, "uint32 / int32"):
         sampler(tt_logits, tokens(ttnn.bfloat16))
-    for dtype in (ttnn.uint32, ttnn.int32):
-        out = tokens(dtype)
+    # the token row split over two cores (16 tokens, 64 bytes each): the pick kernel writes all 32 to one page
+    two_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))])
+    width_sharded = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(two_cores, [1, BATCH_SIZE // 2], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    with expect_error(ValueError, "interleaved"):
+        sampler(tt_logits, tokens(ttnn.uint32, width_sharded))
+    for dtype, memory_config in (
+        (ttnn.uint32, ttnn.DRAM_MEMORY_CONFIG),
+        (ttnn.int32, ttnn.DRAM_MEMORY_CONFIG),
+        (ttnn.uint32, ttnn.L1_MEMORY_CONFIG),
+    ):
+        out = tokens(dtype, memory_config)
         sampler(tt_logits, out)
         assert device_tokens(out) == [123] * BATCH_SIZE, f"{dtype}: tokens not written into the given tensor"
+    # same shape, layout and dtype with 16 x 32 tiles (half the bytes per tile), after a program is already bound
+    half_tiles = to_device_logits(logits.to(torch.bfloat16), mesh_device, args, tile=ttnn.Tile([16, 32]))
+    with expect_error(ValueError, "32 x 32"):
+        sampler(half_tiles)
+
+
+# Common logit offsets, exact in FP32 (the precision note in tt_gumbel.py: at 2^14 the FP32 step is 2^-9, the draw
+# within 2^-9 / T of exact)
+OFFSETS = [0.0, 64.0, -64.0, 1000.0, -1000.0, 4096.0, -4096.0, 16384.0]
+
+
+@BLACKHOLE_ONLY
+@pytest.mark.parametrize("mesh_device", [_mesh(1), _mesh((1, 4))], indirect=True)
+@pytest.mark.parametrize("device_params", TRACE_DEVICE_PARAMS, indirect=True)
+def test_full_vocab_common_offset(mesh_device):
+    """The same constant added to a row's logits leaves softmax unchanged, and must leave the draw unchanged too.
+    FP32 logits with offsets up to 2^14: flat rows (a bias to low ids, one shard or one core shows in the occupancy)
+    and head + tail rows at T 1 and 0.5 (chi-square against the exact distribution of the offset row)."""
+    draws = 2000
+    vocab_size = 32000
+    args = make_args(mesh_device, vocab_size)
+    gen = torch.Generator().manual_seed(11)
+    bases = {
+        "flat": torch.zeros(vocab_size),
+        "head_tail": head_tail_row(gen, vocab_size, 24, -1.0, offset=5),
+        "head_tail_cold": head_tail_row(gen, vocab_size, 24, -0.5, offset=7),
+    }
+    logits = torch.full((BATCH_SIZE, args.padded_vocab_size), PAD_VALUE)
+    kinds, temps = [], []
+    for r in range(BATCH_SIZE):
+        kind, temp = (("flat", 1.0), ("head_tail", 1.0), ("head_tail_cold", 0.5), ("flat", 0.5))[r // len(OFFSETS)]
+        logits[r, :vocab_size] = bases[kind] + OFFSETS[r % len(OFFSETS)]
+        kinds.append(kind)
+        temps.append(temp)
+    sg = new_generator(mesh_device, args)
+    reset(sg, openai_params(BATCH_SIZE, temperature=temps))
+    assert sg.tt_sampling.full_vocab_sampling
+    tt_logits = to_device_logits(logits, mesh_device, args, dtype=ttnn.float32)
+    tokens = torch.tensor(draw(sg, tt_logits, draws, check_devices_every=97))  # [draws, 32]
+    sg.reset_trace()
+
+    assert int(tokens.min()) >= 0 and int(tokens.max()) < vocab_size, "padded or invalid id drawn"
+    sampler = sg.tt_sampling.full_vocab_sampler
+    failures = []
+    for r in range(BATCH_SIZE):
+        row = tokens[:, r]
+        if kinds[r] == "flat":
+            z, dof = occupancy_z(row, sampler, vocab_size, draws)
+        else:
+            p = ref_probs(logits[r], vocab_size, temps[r])
+            z, dof = chi2_z(torch.bincount(row, minlength=vocab_size), p, draws)
+        logger.info(
+            f"row {r} {kinds[r]} T={temps[r]} offset {OFFSETS[r % len(OFFSETS)]:+g}: chi2 z={z:+.2f} (dof {dof})"
+        )
+        if abs(z) > Z_FAIL:
+            failures.append((r, kinds[r], OFFSETS[r % len(OFFSETS)], z))
+    assert not failures, f"statistical failures: {failures}"
 
 
 @BLACKHOLE_ONLY
