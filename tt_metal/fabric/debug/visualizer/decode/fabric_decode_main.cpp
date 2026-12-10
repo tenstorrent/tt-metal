@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -101,6 +102,24 @@ std::filesystem::path find_capture_record(const cxxopts::ParseResult& options) {
     return *record_path;
 }
 
+int run_emit_ts(const cxxopts::ParseResult& options) {
+    const std::string declarations = decode::emit_decoded_ts();
+    if (!options.contains("output")) {
+        std::cout << declarations;
+        return k_exit_complete;
+    }
+    const std::filesystem::path output_path = options["output"].as<std::string>();
+    if (output_path.has_parent_path()) {
+        std::filesystem::create_directories(output_path.parent_path());
+    }
+    std::ofstream out;
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    out.open(output_path);
+    out << declarations;
+    out.close();
+    return k_exit_complete;
+}
+
 int run_decode(const cxxopts::ParseResult& options) {
     const decode::DecodeRequest request{
         .capture_record_path = find_capture_record(options),
@@ -126,7 +145,7 @@ int run_decode(const cxxopts::ParseResult& options) {
               << rank.findings.size() << " findings (" << count_findings(rank, decode::FindingSeverity::ERROR)
               << " errors, " << count_findings(rank, decode::FindingSeverity::WARNING) << " warnings)\n";
     if (!rank.is_complete()) {
-        std::cerr << "fabric_decode: not everything was read and decoded; the file's analysis.findings say what\n";
+        std::cerr << "fabric_decode: not everything was read and decoded; the file's decoded.findings say what\n";
         return k_exit_findings_recorded;
     }
     return k_exit_complete;
@@ -150,17 +169,22 @@ int main(int argc, char** argv) {
         "the record is in",
         cxxopts::value<std::string>())(
         "output",
-        "Where to write the decoded file. Defaults to beside the capture record, as "
-        "fabric_decoded_rank_<r>_of_<n>.json for the manifest's rank",
+        "Where to write the decoded file (or TypeScript declarations with --emit-ts). Defaults to beside the capture "
+        "record, as fabric_decoded_rank_<r>_of_<n>.json for the manifest's rank",
         cxxopts::value<std::string>())(
         "replace", "Replace the decoded file if it's already there", cxxopts::value<bool>()->default_value("false"))(
-        "h,help", "Print this help");
+        "emit-ts",
+        "Emit TypeScript declarations for DecodedFile (to stdout, or to --output if given) and exit",
+        cxxopts::value<bool>()->default_value("false"))("h,help", "Print this help");
 
     try {
         const cxxopts::ParseResult options = parser.parse(argc, argv);
         if (options.contains("help")) {
             std::cout << parser.help() << "\n";
             return k_exit_complete;
+        }
+        if (options["emit-ts"].as<bool>()) {
+            return run_emit_ts(options);
         }
         if (options.contains("capture") && options.contains("capture-id")) {
             std::cerr << "fabric_decode: give --capture or --capture-id, not both; see --help\n";

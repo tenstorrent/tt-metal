@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// How decode shows a value: kernel structs as the serializer writes them, the kernel types' Serializers, the
-// interpreters that need the value's context, and the analyses beside them, each against the manifest's hand-built
-// facts. What each value is shown as is checked against describe_interpreted. No device.
+// How decode shows values and assembles DecodedFile: kernel structs as the serializer writes them, kernel Serializers,
+// Interpreters, DecodedRegion variants, PacketHeaderView commands/routes, ChipRoutingTable, DecodedFile serialization,
+// and TypeScript declaration emission. No device.
 
 #include <gtest/gtest.h>
 
@@ -18,11 +18,16 @@
 #include <variant>
 #include <vector>
 
-#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_describe.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_header.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_rank.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing_table.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_stream_registers.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_type_registry.hpp"
@@ -90,17 +95,6 @@ T make_zero_value() {
 // A header never written.
 LowLatencyPacketHeaderT<0> make_unwritten_header() { return make_zero_value<LowLatencyPacketHeaderT<0>>(); }
 
-// What `written` holds matches what describe_interpreted<T> says T's interpreter shows.
-template <typename T>
-void expect_interpreted_as_described(const json& written) {
-    visualizer::DescribedType described;
-    described.root = describe_interpreted<T>(described.definitions);
-    EXPECT_EQ(
-        visualizer::find_description_mismatches(written, described.root, described.definitions),
-        std::vector<std::string>{})
-        << written.dump();
-}
-
 // A 1D header that writes on the first router that reads it.
 LowLatencyPacketHeaderT<0> make_write_here_header() {
     LowLatencyPacketHeaderT<0> header = make_unwritten_header();
@@ -162,6 +156,7 @@ TEST_F(DecodeInterpretTest, TelemetryShowsEveryStatisticAsRead) {
 
     const json out = make_interpreted_json(value, make_context("l1_areas/fabric_telemetry"));
 
+    EXPECT_EQ(out.at("kind"), "fabric_telemetry_view");
     EXPECT_EQ(out.at("dynamic_info").at("erisc").at(0).at("tx_heartbeat"), 5);
     EXPECT_FALSE(out.at("dynamic_info").at("tx_bandwidth").is_null());
 }
@@ -198,14 +193,44 @@ TEST_F(DecodeInterpretTest, ReceiverSlotsPathStartsAtItsOwnRouter) {
     EXPECT_TRUE(hop->delivers);
 }
 
-TEST_F(DecodeInterpretTest, HeaderShowsItsRouteAndNoPath) {
+TEST_F(DecodeInterpretTest, HeaderShowsItsTypedCommandAndRoute) {
+    LowLatencyPacketHeaderT<0> header = make_write_here_header();
+    header.noc_send_type = NOC_UNICAST_ATOMIC_INC;
+    header.command_fields.unicast_seminc.noc_address = 0x1000;
+    header.command_fields.unicast_seminc.val = 3;
+    header.command_fields.unicast_seminc.flush = true;
+
     const std::string path =
         manifest::format_channel_region_path({.is_receiver = true, .vc = 0, .channel = 0}) + "/ring_buffer";
-    const json out = make_interpreted_json(make_write_here_header(), make_context(path));
+    const json out = make_interpreted_json(header, make_context(path));
 
-    EXPECT_FALSE(out.at("route").is_null());
+    EXPECT_EQ(out.at("noc_send_type"), "noc_unicast_atomic_inc");
+    EXPECT_EQ(out.at("command").at("kind"), "unicast_atomic_inc_command");
+    EXPECT_EQ(out.at("command").at("increment"), 3);
+    EXPECT_EQ(out.at("command").at("flush"), true);
+    EXPECT_EQ(out.at("route").at("kind"), "route1d");
+    EXPECT_EQ(out.at("route").at("actions"), json::array({"write_only"}));
     // Where the route takes the packet is the ring buffer's analysis, not the header's.
     EXPECT_FALSE(out.contains("path"));
+}
+
+TEST_F(DecodeInterpretTest, Route2dEncodesUnicastAndMulticast) {
+    const std::array<uint8_t, 3> buf{
+        Routing2DCodec::ACTION_LOCAL_DELIVER,
+        Routing2DCodec::ACTION_EAST,
+        Routing2DCodec::ACTION_SOUTH,
+    };
+    const Route2DMaps maps{.y = std::span(buf).subspan(0, 2), .x = std::span(buf).subspan(2, 1)};
+    const FabricNodeId dst(MeshId{1}, 4);
+
+    const json unicast = visualizer::write_json(decode_2d_route(maps, dst, {0, 0, 0, 0}));
+    EXPECT_EQ(unicast.at("dst"), "M1/C4");
+    EXPECT_TRUE(unicast.at("mcast").is_null());
+    EXPECT_EQ(unicast.at("y"), json::array({json::array({"action_local_deliver"}), json::array({"action_east"})}));
+    EXPECT_EQ(unicast.at("x"), json::array({json::array({"action_south"})}));
+
+    const json mcast = visualizer::write_json(decode_2d_route(maps, dst, {2, 0, 1, 0}));
+    EXPECT_EQ(mcast.at("mcast"), (json{{"east", 2}, {"west", 0}, {"north", 1}, {"south", 0}}));
 }
 
 TEST_F(DecodeInterpretTest, UnwrittenSlotIsShownAndNotWritten) {
@@ -251,54 +276,125 @@ static_assert(Interpretable<KernelStruct>);
 static_assert(!Interpretable<KernelStructWithConstructor>);
 static_assert(!Interpretable<float>);
 
-// Every registered type, on a zero value, is shown as describe_interpreted says: as the serializer describes the type,
-// or its Interpreter's Output.
-TEST_F(DecodeInterpretTest, EveryRegisteredTypeIsShownAsDescribed) {
+// Every registered type, including all packet header variants, produces a DecodedElement (or ByteCounts) and serializes
+// cleanly.
+TEST_F(DecodeInterpretTest, EveryRegisteredTypeSerializesThroughDecodedElement) {
     const ValueContext context = make_context("x");
     [&]<typename... Types>(manifest::TypeList<Types...> /*types*/) {
         const auto check = [&]<typename T>(std::type_identity<T> /*type*/) {
             SCOPED_TRACE(manifest::get_manifest_type_name<T>());
             if constexpr (has_region_interpreter<T>) {
                 const std::array<T, 3> elements{};
-                expect_interpreted_as_described<T>(
-                    visualizer::write_json(Interpreter<T>::interpret_region(elements, context)));
-            } else if constexpr (!manifest::is_in_list_v<T, manifest::PacketHeaderTypes>) {
-                // A packet header's command and route are JSON until they're structs, so not described yet.
-                expect_interpreted_as_described<T>(make_interpreted_json(make_zero_value<T>(), context));
+                const json out = visualizer::write_json(Interpreter<T>::interpret_region(elements, context));
+                EXPECT_EQ(out.at("size_bytes"), 3);
+                EXPECT_EQ(out.at("nonzero_bytes"), 0);
+            } else {
+                const DecodedElement element = make_decoded_element(make_zero_value<T>(), context);
+                const json out = visualizer::write_json(element);
+                EXPECT_FALSE(out.is_null());
             }
         };
         (check(std::type_identity<Types>{}), ...);
     }(manifest::RegisteredTypes{});
 }
 
-// The shapes a zero value doesn't reach: a mask with bits no statistic names, telemetry of this build's version, a
-// timer past a word's bits, an enum value no enumerator has, and a kernel struct with a member that has a Serializer.
-TEST_F(DecodeInterpretTest, EachShapeOfAnInterpreterIsShownAsDescribed) {
-    expect_interpreted_as_described<DynamicStatistics>(
-        make_interpreted_json(static_cast<DynamicStatistics>(ROUTER_STATE | 0x40), make_context("x")));
+TEST_F(DecodeInterpretTest, DecodedRegionVariantsSerializeWithKindAndComposedReads) {
+    const manifest::content::L1 single_l1{.address = 0x100, .num_elements = 1, .element_size = 4, .type = "uint32_t"};
+    const manifest::content::L1 multi_l1{
+        .address = 0x100,
+        .num_elements = 1,
+        .element_size = 4,
+        .type = "uint32_t",
+        .multi_sampled = manifest::MultiSampleRole::LOOP_HEARTBEAT};
+    const ValueContext context = make_context("fields/erisc0/edm_status");
 
-    FabricTelemetry telemetry{};
-    telemetry.static_info.version = facts_.arch.fabric_telemetry_version;
-    telemetry.static_info.supported_stats = BANDWIDTH;
-    telemetry.postcode = 0x1234;
-    const json shown = make_interpreted_json(telemetry, make_context("l1_areas/fabric_telemetry"));
-    EXPECT_EQ(shown.at("kind"), "fabric_telemetry_view");
-    expect_interpreted_as_described<FabricTelemetry>(shown);
-    telemetry.static_info.version += 1;
-    const json other_version = make_interpreted_json(telemetry, make_context("l1_areas/fabric_telemetry"));
-    EXPECT_EQ(other_version.at("kind"), "other_fabric_telemetry_version");
-    expect_interpreted_as_described<FabricTelemetry>(other_version);
+    const RegionReads<uint32_t> reads{
+        {.round = 0, .t_ns = 100, .bin_offset = 16, .elements = {11}},
+        {.round = std::nullopt, .t_ns = 250, .bin_offset = 64, .elements = {42}},
+    };
+    const json active_json = visualizer::write_json(decode_l1_region(RegionValues<uint32_t>(reads), multi_l1, context));
+    EXPECT_EQ(active_json.at("kind"), "decoded_active");
+    EXPECT_EQ(active_json.at("full").at("at"), 64);
+    EXPECT_EQ(active_json.at("full").at("t_ns"), 250);
+    EXPECT_EQ(active_json.at("full").at("value").at("kind"), "l1_elements");
+    EXPECT_EQ(active_json.at("full").at("value").at("elements"), json::array({42}));
+    ASSERT_EQ(active_json.at("rounds").size(), 1u);
+    EXPECT_EQ(active_json.at("rounds").at(0).at("round"), 0);
+    EXPECT_EQ(active_json.at("rounds").at(0).at("read").at("at"), 16);
+    EXPECT_EQ(active_json.at("rounds").at(0).at("read").at("t_ns"), 100);
+    EXPECT_EQ(active_json.at("rounds").at(0).at("read").at("value").at("elements"), json::array({11}));
 
-    const json past_the_bits = make_interpreted_json(CodeProfilingTimerResult{}, make_context("x", 40));
-    EXPECT_TRUE(past_the_bits.at("timer").is_null());
-    expect_interpreted_as_described<CodeProfilingTimerResult>(past_the_bits);
+    const std::array<std::byte, 4> inactive_bytes{std::byte{0}, std::byte{1}, std::byte{0}, std::byte{2}};
+    const json inactive_l1 = visualizer::write_json(decode_l1_region(
+        RegionValues<uint32_t>(InactiveRegion(InactiveL1{.bytes = inactive_bytes, .bin_offset = 80})),
+        single_l1,
+        context));
+    EXPECT_EQ(inactive_l1.at("kind"), "decoded_inactive_l1");
+    EXPECT_EQ(inactive_l1.at("at"), 80);
+    EXPECT_EQ(inactive_l1.at("bytes"), (json{{"size_bytes", 4}, {"nonzero_bytes", 2}}));
 
-    expect_interpreted_as_described<KernelColor>(make_interpreted_json(static_cast<KernelColor>(9), make_context("x")));
+    const json unread = visualizer::write_json(
+        decode_l1_region(RegionValues<uint32_t>(Unread{.code = UnreadCode::CHIP_MISSING}), single_l1, context));
+    EXPECT_EQ(unread.at("kind"), "decoded_unread");
+    EXPECT_EQ(unread.at("reason"), "chip_missing");
+}
 
-    KernelStruct kernel_struct{};
-    kernel_struct.color = KernelColor::GREEN;
-    kernel_struct.xy = WorkerXY(5, 6);
-    expect_interpreted_as_described<KernelStruct>(make_interpreted_json(kernel_struct, make_context("x")));
+TEST_F(DecodeInterpretTest, StreamCountUsesRoleDetailVariant) {
+    const json sender = visualizer::write_json(
+        decode_stream_count(0x8005, 5, StreamRole::SENDER_FREE_SLOTS, StreamRegisterFacts{.depth = 8}));
+    EXPECT_EQ(sender.at("raw"), 0x8005);
+    EXPECT_EQ(sender.at("count"), 5);
+    EXPECT_TRUE(sender.at("signed_count").is_null());
+    EXPECT_EQ(sender.at("depth"), 8);
+    EXPECT_EQ(sender.at("detail").at("kind"), "sender_free_slots_detail");
+    EXPECT_EQ(sender.at("detail").at("unsent"), 3);
+
+    const json receiver = visualizer::write_json(decode_stream_count(
+        0x2,
+        2,
+        StreamRole::RECEIVER_PKTS_SENT,
+        StreamRegisterFacts{.depth = 8, .credit_mode = CreditMode::COMPLETION}));
+    EXPECT_EQ(receiver.at("detail").at("kind"), "receiver_pkts_sent_detail");
+    EXPECT_EQ(receiver.at("detail").at("credit_mode"), "completion");
+}
+
+TEST_F(DecodeInterpretTest, ChipRoutingTableSerializes1dMode) {
+    routing_l1_info_t table{};
+    table.my_mesh_id = 0;
+    table.my_device_id = 1;
+    table.mesh_y_size = 1;
+    table.mesh_x_size = 2;
+
+    const json out = visualizer::write_json(decode_chip_routing_table(table, make_context("l1_areas/routing_table")));
+    EXPECT_EQ(out.at("identity").at("mesh_id"), 0);
+    EXPECT_EQ(out.at("identity").at("device_id"), 1);
+    EXPECT_EQ(out.at("mode").at("kind"), "routing_table1d");
+}
+
+TEST_F(DecodeInterpretTest, DecodedFileSerializesAndEmitsTypeScript) {
+    const DecodedRank rank{};
+    const json file = make_decoded_json(rank, facts_);
+    EXPECT_EQ(file.at("header").at("file_kind"), "fabric_decoded");
+    EXPECT_TRUE(file.at("field_categories").contains("router"));
+    EXPECT_TRUE(file.at("field_categories").contains("sender_channel"));
+    EXPECT_EQ(file.at("manifest").at("run").at("run_id"), facts_.run.run_id);
+    EXPECT_TRUE(file.at("decoded").contains("findings"));
+    EXPECT_TRUE(file.at("decoded").contains("chips"));
+    EXPECT_TRUE(file.at("decoded").contains("routers"));
+
+    const std::string ts = emit_decoded_ts();
+    EXPECT_NE(ts.find("export interface DecodedFile {"), std::string::npos);
+    EXPECT_NE(ts.find("export interface DecodedFileHeader {"), std::string::npos);
+    EXPECT_NE(ts.find("export interface ManifestFacts {"), std::string::npos);
+    EXPECT_NE(ts.find("export interface DecodedRankData {"), std::string::npos);
+    EXPECT_NE(ts.find("export interface DecodedRouterData {"), std::string::npos);
+    EXPECT_NE(ts.find("export interface ChipRoutingTable {"), std::string::npos);
+    EXPECT_NE(ts.find("kind: \"packet_header_view\";"), std::string::npos);
+    EXPECT_NE(ts.find("kind: \"edm_channel_worker_location_info\";"), std::string::npos);
+    EXPECT_NE(ts.find("kind: \"decoded_active\";"), std::string::npos);
+    EXPECT_NE(ts.find("header_slots: Record<string, HeaderSlotsAnalysis>;"), std::string::npos);
+    EXPECT_EQ(ts.find(": any"), std::string::npos);
+    EXPECT_EQ(ts.find(": unknown"), std::string::npos);
 }
 
 TEST_F(DecodeInterpretTest, RouterMeshIsFoundByItsRef) {

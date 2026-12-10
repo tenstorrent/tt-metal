@@ -17,7 +17,6 @@ target_sources(
         fabric_decode_packet_path.cpp
         fabric_decode_rank.cpp
         fabric_decode_read.cpp
-        fabric_decode_region_json.cpp
         fabric_decode_router.cpp
         fabric_decode_router_analysis.cpp
         fabric_decode_routing.cpp
@@ -30,7 +29,7 @@ target_link_libraries(
     fabric_decode_core
     PUBLIC
         fabric_capture_core
-        fabric_visualizer_describe
+        fabric_visualizer_common
 )
 
 # fabric_decode: the tool, one process per rank's capture. It sits beside fabric_capture in build/tools. Only the tool
