@@ -40,6 +40,7 @@ from ttml.distributed_checkpointing._errors import (
     CheckpointFatalError,
     IncompleteCheckpointError,
     MissingKeyError,
+    UnexpectedKeyError,
 )
 from ttml.distributed_checkpointing._index import ChunkRecord, Entry, FileRecord, data_file_name, read_index
 from ttml.distributed_checkpointing._layouts import Identity, Pad
@@ -1149,3 +1150,99 @@ def test_assign_canonical_refuses_ranks_that_disagree_on_arrays(monkeypatch):
     for rank, err in errors.items():
         assert type(err) is CheckpointError and "the arrays to assign" in str(err), (rank, str(err))
     assert resharded == [], "no rank resharded or placed anything"
+
+
+def test_assign_canonical_judges_unknown_names_over_union_of_ranks(monkeypatch):
+    """On a multi-mesh or pipeline world where ranks hold different parameters, ``assign_canonical`` judges unknown
+    names over the union of ranks and each rank places only the parameters it holds."""
+    from ttml.distributed_checkpointing import _canonical
+
+    shape = (1, 1, 8, 16)
+    single = world([R, R], (1, 1))
+    a0 = arange(shape)
+    a1 = arange(shape) + 1
+    this = threading.local()
+    placed: dict[int, list[str]] = {0: [], 1: []}
+
+    monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
+    monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(_canonical, "local_coords", lambda: [(0, 0)])
+    monkeypatch.setattr(_canonical, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(_canonical, "check_label_unchanged", lambda lt, when: None)
+    monkeypatch.setattr(
+        _canonical,
+        "_place",
+        lambda lt, shards, device, local: placed[this.group.rank].append(lt.key),
+    )
+
+    def _live_for_rank(rank: int):
+        key = f"model/stage{rank}/w"
+        return [LiveTensor(key, SimpleNamespace(), info(key, single, shape, Identity()))]
+
+    monkeypatch.setattr(_canonical, "collect_model", lambda model: _live_for_rank(this.group.rank))
+
+    def ok_body(group, fake):
+        this.group = group
+        _canonical.assign_canonical(object(), {"stage0/w": a0, "stage1/w": a1})
+
+    _, errors = _run_ranks(2, ok_body)
+    assert errors == {}, errors
+    assert placed == {0: ["model/stage0/w"], 1: ["model/stage1/w"]}
+
+    placed[0].clear()
+    placed[1].clear()
+
+    def bad_body(group, fake):
+        this.group = group
+        _canonical.assign_canonical(object(), {"stage0/w": a0, "stage1/w": a1, "nope": a0})
+
+    _, errors = _run_ranks(2, bad_body)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        assert type(err) is UnexpectedKeyError and "nope" in str(err), (rank, str(err))
+    assert placed == {0: [], 1: []}, "no rank placed anything when an unknown name was present"
+
+
+def test_assign_canonical_multi_rank_partial_update_reports_shared_mesh_restart(monkeypatch):
+    """When one rank of a shared mesh fails mid-placement in ``assign_canonical``, every rank's error reports the
+    partial update and advises restarting the job, including notes from ranks that already updated parameters."""
+    from ttml.distributed_checkpointing import _canonical
+
+    shape = (1, 1, 8, 16)
+    shared = world([R, S(2)], (1, 2))
+    a0 = arange(shape)
+    a1 = arange(shape) + 1
+    this = threading.local()
+
+    monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
+    monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(_canonical, "local_coords", lambda: [(0, this.group.rank)])
+    monkeypatch.setattr(_canonical, "mesh_device", lambda: SimpleNamespace(shape=(1, 2)))
+    monkeypatch.setattr(_canonical, "check_label_unchanged", lambda lt, when: None)
+    monkeypatch.setattr(
+        _canonical,
+        "collect_model",
+        lambda model: [
+            LiveTensor("model/w0", SimpleNamespace(), info("model/w0", shared, shape, Identity())),
+            LiveTensor("model/w1", SimpleNamespace(), info("model/w1", shared, shape, Identity())),
+        ],
+    )
+
+    def fail_rank1_on_w1(lt, shards, device, local):
+        if this.group.rank == 1 and lt.key == "model/w1":
+            raise RuntimeError("simulated device fault")
+
+    monkeypatch.setattr(_canonical, "_place", fail_rank1_on_w1)
+
+    def body(group, fake):
+        this.group = group
+        _canonical.assign_canonical(object(), {"w0": a0, "w1": a1})
+
+    _, errors = _run_ranks(2, body)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        msg = str(err)
+        assert type(err) is CheckpointError, (rank, msg)
+        assert "the model is partly updated" in msg, (rank, msg)
+        assert "end the job and restart it" in msg, (rank, msg)
+        assert "rank 0 had updated 2 of 2 parameters" in msg, (rank, msg)
