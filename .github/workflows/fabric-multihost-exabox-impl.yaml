@@ -146,6 +146,9 @@ jobs:
       - name: ${{ matrix.test-group.name }}
         id: run-test
         timeout-minutes: ${{ matrix.test-group.timeout }}
+        # The cmds are Bash (the packed entries source a Bash helper); the container's default may be sh.
+        # -e only, as GitHub's default: no pipefail, which would change the cmds' existing pipelines.
+        shell: bash -e {0}
         working-directory: /home/user/tt-metal
         run: |
           CMD=$(cat << 'EOF'
