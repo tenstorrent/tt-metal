@@ -154,7 +154,6 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreParallelizeColumnProgr
         .dataflow_buffers = {src0_dfb, out_dfb},
         .tensor_parameters = {input_param, output_param},
     };
-    // The full and cliff cores differ only in their runtime args.
     spec.work_units.push_back(
         WorkUnitSpec{.name = "wu", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores});
 
