@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Optional, Sequence, Tuple
 
 import torch
 from helpers.format_config import DataFormat
-from helpers.llk_params import MathFidelity
+from helpers.llk_params import MathFidelity, Transpose
 from helpers.tile_constants import (
     DEFAULT_TILE_C_DIM,
     DEFAULT_TILE_R_DIM,
@@ -119,11 +119,14 @@ class MatmulGolden(Golden):
     def __init__(
         self,
         math_fidelity: MathFidelity = MathFidelity.HiFi4,
+        transpose_srcA: Transpose = Transpose.No,
         arch: Optional["Arch"] = None,
         blocks=None,
     ):
+        """`transpose_srcA` transposes every tile unpacked into SrcA, so B."""
         super().__init__(arch, blocks)
         self.math_fidelity = math_fidelity
+        self.transpose_srcA = transpose_srcA
 
     def src_formats(self, cfg: OpConfig) -> Tuple[DataFormat, DataFormat]:
         """The src format each register holds, as ``(srcA, srcB)``.
@@ -176,6 +179,8 @@ class MatmulGolden(Golden):
         """
         ct, kt = cfg.layout.ct_dim, cfg.tiles_per_output
         unpack = {Reg.SRC_A: self.l1_to_srcA, Reg.SRC_B: self.l1_to_srcB}
+        # The kernel can transpose only SrcA.
+        transpose = {Reg.SRC_A: self.transpose_srcA, Reg.SRC_B: Transpose.No}
         chain = Chain()
         for out in range(cfg.output_tiles):
             r, c = divmod(out, ct)
@@ -188,6 +193,7 @@ class MatmulGolden(Golden):
                             source=self.source(operand, tile_of[operand]),
                             into=register,
                             index=operand,
+                            transpose=transpose[register],
                         )
                         for operand, register in enumerate(self.OPERAND_REGISTERS)
                     )
