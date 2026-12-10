@@ -309,6 +309,7 @@ from ttnn.types import (
     MeshCoordinateRangeSet,
     QueueId,
     UnaryWithParam,
+    EltwiseUnaryWithParam,
     UnaryOpType,
     BinaryOpType,
     BcastOpMath,

@@ -1112,12 +1112,33 @@ def test_unary_chain_checks_ops_before_typecast(device, expect_error):
 
 
 @pytest.mark.parametrize(
+    "value, expected_params",
+    [
+        (2.5, [2.5]),
+        (123456789, [123456789]),  # int32, exact
+        (-(2**31), [-(2**31)]),
+        (2**32 - 1, [2**32 - 1]),  # beyond int32: uint32, exact
+        (2**32, [float(2**32)]),  # beyond uint32: float
+        (True, [1.0]),
+    ],
+)
+def test_eltwise_unary_with_param_stores_python_scalars(value, expected_params):
+    # The tuple form must store the value as the constructor does: ints within int32 / uint32 exactly.
+    op = ttnn.UnaryOpType.MUL_UNARY_SFPU
+    for built in (ttnn.EltwiseUnaryWithParam(op, value), ttnn.EltwiseUnaryWithParam((op, value))):
+        assert built.params == expected_params, f"{value!r} stored as {built.params}"
+        assert [type(p) for p in built.params] == [type(p) for p in expected_params], f"{value!r}: {built.params}"
+        assert built.op_type == op
+        assert repr(built).startswith("EltwiseUnaryWithParam(op_type=UnaryOpType::MUL_UNARY_SFPU, params=[")
+
+
+@pytest.mark.parametrize(
     "typecast_param",
     [
         # UnaryWithParam holds float parameters; EltwiseUnaryWithParam given Python ints holds int32 parameters.
         # The cast's target dtype must be read from whichever type backs the TYPECAST.
         pytest.param(ttnn.UnaryWithParam, id="float_params"),
-        pytest.param(ttnn._ttnn.activation.EltwiseUnaryWithParam, id="int_params"),
+        pytest.param(ttnn.EltwiseUnaryWithParam, id="int_params"),
     ],
 )
 @pytest.mark.parametrize(
