@@ -22,13 +22,13 @@
 #include "impl/kernels/kernel.hpp"
 #include "llrt/hal.hpp"
 #include "dev_mem_map.h"
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "mimir_contract.hpp"
-#include "umd/device/types/arch.hpp"
-#include "umd/device/types/core_coordinates.hpp"
+#include <tt-umd/types/arch.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
 
 namespace tt::tt_metal {
 namespace {
@@ -40,9 +40,7 @@ using namespace mimir_contract;
 // so the mesh command queue takes the slow-dispatch path.
 std::shared_ptr<distributed::MeshDevice> open_unit_mesh() { return distributed::MeshDevice::create_unit_mesh(0); }
 
-IDevice* physical_device(distributed::MeshDevice& mesh) {
-    return mesh.get_device(distributed::MeshCoordinate::zero_coordinate(mesh.shape().dims()));
-}
+IDevice* physical_device(distributed::MeshDevice& mesh) { return &slow_dispatch::physical_device_from_unit_mesh(mesh); }
 
 void LaunchProgram(distributed::MeshDevice& mesh, Program& program) {
     distributed::MeshWorkload workload;
@@ -50,7 +48,8 @@ void LaunchProgram(distributed::MeshDevice& mesh, Program& program) {
     distributed::EnqueueMeshWorkload(mesh.mesh_command_queue(), workload, /*blocking=*/true);
 }
 
-static_assert(MEM_L1_UNCACHED_BASE == MEM_L1_SIZE);
+// A Mimir CCE's uncached alias is the 4 MiB worker window (its SRAM is 4 MiB).
+static_assert(MEM_L1_UNCACHED_BASE == 4 * 1024 * 1024);
 
 class CceSramRoundTripThroughUnitMesh : public ::testing::TestWithParam<uint32_t> {};
 
