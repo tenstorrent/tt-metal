@@ -741,15 +741,11 @@ class RowParallelLinear(Module):
         dtype=None,
         use_persistent_buffer: bool = True,
         mmrs_config=None,
-        topology: ttnn.Topology | None = None,
-        num_links: int | None = None,
     ) -> ttnn.Tensor:
         """Fused RowParallel matmul + reduce-scatter + addcmul at the RS final write step.
 
-        ``topology`` / ``num_links`` None (default): the CCL manager's reduce-scatter topology on this axis and its
-        link count. Set on a Ring axis: ``num_links`` overrides the manager's and ``topology`` may only restate Ring.
-        The fused op is Ring only, so on a Linear axis (see ``CCLManager.axis_topology``) this runs matmul +
-        reduce-scatter, then the addcmul, and refuses both overrides; a 2-chip axis also refuses ``topology=Ring``.
+        The fused op is Ring only, so on an axis whose reduce-scatter resolves Linear (see
+        ``CCLManager.axis_topology``) this runs matmul + reduce-scatter, then the addcmul.
 
         Computes: output = addcmul_a + scalar * rs_result * addcmul_b
 
@@ -765,21 +761,8 @@ class RowParallelLinear(Module):
         a caller serving varying lengths passes ``use_persistent_buffer=False`` (the op then allocates its exact
         output and uses the barrier semaphore) rather than pinning a pair per length.
         """
-        if (
-            topology == ttnn.Topology.Ring
-            and self.mesh_axis is not None
-            and self.ccl_manager.mesh_device.shape[self.mesh_axis] == 2
-        ):
-            msg = "the fused op does not run a 2-chip Ring axis"
-            raise ValueError(msg)
         rs_topology = self.ccl_manager.axis_topology(self.mesh_axis, self.ccl_manager.reduce_scatter_topology)
-        if rs_topology != ttnn.Topology.Ring or topology not in (
-            None,
-            ttnn.Topology.Ring,
-        ):
-            if topology is not None or num_links is not None:
-                msg = "topology / num_links override the fused op only, which is Ring only"
-                raise ValueError(msg)
+        if rs_topology != ttnn.Topology.Ring:
             output = self.forward(
                 x, compute_kernel_config=compute_kernel_config, use_persistent_buffer=use_persistent_buffer, dtype=dtype
             )
@@ -822,11 +805,10 @@ class RowParallelLinear(Module):
         # array is the RS->MM return path that lets the matmul recycle window slots. A config
         # with mm_window_blocks=None opts out and falls back to self.mm_memory_config (the op
         # rejects an L1 MM output without a window).
-        links = self.ccl_manager.num_links if num_links is None else num_links
         if mmrs_config is not None:
-            mmrs_params = mmrs_config.get_params(core_grid, links, M=M)
+            mmrs_params = mmrs_config.get_params(core_grid, self.ccl_manager.num_links, M=M)
         else:
-            mmrs_params = get_fused_mmrs_config(M, K, N, core_grid, links)
+            mmrs_params = get_fused_mmrs_config(M, K, N, core_grid, self.ccl_manager.num_links)
         use_l1_handoff = mmrs_params["mm_window_blocks"] is not None
         _, output = ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(
             input_tensor=[x, x_second] if x_second is not None else x,
@@ -840,7 +822,7 @@ class RowParallelLinear(Module):
             else self.mm_memory_config,
             rs_intermediate_mem_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
             rs_output_mem_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
-            topology=rs_topology if topology is None else topology,
+            topology=rs_topology,
             cluster_axis=self.mesh_axis,
             compute_kernel_config=compute_kernel_config or self.compute_config,
             barrier_semaphore=None if use_persistent_buffer else self.ccl_manager.get_barrier_semaphore(self.mesh_axis),

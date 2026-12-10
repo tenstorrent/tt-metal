@@ -150,12 +150,7 @@ def test_fused_addcmul_on_a_line_axis_runs_matmul_reduce_scatter_then_addcmul(
     assert calls == [("forward", ["prefix", "suffix"], "bf16"), ("addcmul", "a", "rs", "b", 0.5)]
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [{"num_links": 1}, {"topology": ttnn.Topology.Ring, "num_links": 1}],
-    ids=["num_links", "ring_restated"],
-)
-def test_fused_addcmul_overrides_on_a_ring_axis_reach_the_fused_op(monkeypatch, overrides) -> None:
+def test_fused_addcmul_on_a_ring_axis_runs_the_fused_op(monkeypatch) -> None:
     linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the fused op only records its arguments
     linear.ccl_manager = manager = _manager((4, 8), ttnn.Topology.Ring)
     manager.num_links = 2
@@ -176,48 +171,8 @@ def test_fused_addcmul_overrides_on_a_ring_axis_reach_the_fused_op(monkeypatch, 
         lambda **kwargs: calls.update(kwargs) or (None, "out"),
     )
     x = SimpleNamespace(shape=[1, 1, 64, 128], padded_shape=[1, 1, 64, 128])
-    out = linear.forward_fused_addcmul(x, "a", "b", mmrs_config=config, **overrides)
-    assert (out, calls["topology"], calls["cluster_axis"], links) == ("out", ttnn.Topology.Ring, 0, [1])
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [{"topology": ttnn.Topology.Ring}, {"topology": ttnn.Topology.Ring, "num_links": 1}],
-    ids=["ring", "ring_1_link"],
-)
-def test_fused_addcmul_ring_on_a_2_chip_axis_is_refused(expect_error, overrides) -> None:
-    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the refusal comes before any op
-    linear.ccl_manager = _manager((4, 2), ttnn.Topology.Ring)
-    linear.mesh_axis = 1
-    with expect_error(ValueError, "the fused op does not run a 2-chip Ring axis"):
-        linear.forward_fused_addcmul("x", "a", "b", **overrides)
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [{"topology": ttnn.Topology.Linear}, {"num_links": 1}, {"topology": ttnn.Topology.Linear, "num_links": 1}],
-    ids=["topology", "num_links", "both"],
-)
-def test_fused_addcmul_overrides_on_a_line_axis_are_refused(expect_error, overrides) -> None:
-    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the refusal comes before any op
-    linear.ccl_manager = _manager((4, 2), ttnn.Topology.Ring)
-    linear.mesh_axis = 1
-    with expect_error(ValueError, "override the fused op only, which is Ring only"):
-        linear.forward_fused_addcmul("x", "a", "b", **overrides)
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [{"topology": ttnn.Topology.Ring}, {"topology": ttnn.Topology.Ring, "num_links": 1}],
-    ids=["ring", "ring_1_link"],
-)
-@pytest.mark.parametrize("mesh_axis", [0, None], ids=["axis0", "no_axis"])
-def test_fused_addcmul_ring_on_a_longer_line_axis_is_refused(expect_error, overrides, mesh_axis) -> None:
-    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the refusal comes before any op
-    linear.ccl_manager = _manager((4, 8), ttnn.Topology.Linear)
-    linear.mesh_axis = mesh_axis
-    with expect_error(ValueError, "override the fused op only, which is Ring only"):
-        linear.forward_fused_addcmul("x", "a", "b", **overrides)
+    out = linear.forward_fused_addcmul(x, "a", "b", mmrs_config=config)
+    assert (out, calls["topology"], calls["cluster_axis"], links) == ("out", ttnn.Topology.Ring, 0, [2])
 
 
 # The mesh FLUX 3 Klein serves (4 x 8, Ring) and its data-parallel submeshes, each axis longer than one chip.
