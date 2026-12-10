@@ -535,7 +535,7 @@ __attribute__((noinline)) void finish_profiler(bool do_accumulate = DO_ACCUMULAT
             (profiler_data_buffer[riscID].data[ID_LH] & PROFILER_ID_TRACE_FIELD_MASK) |
             (((core_flat_id & PROFILER_ID_FLAT_MASK) << PROFILER_ID_FLAT_SHIFT) | (riscID & PROFILER_ID_RISC_MASK));
     }
-    profiler_control_buffer[RUN_COUNTER]++;
+    profiler_control_buffer[RUN_COUNTER] = profiler_control_buffer[RUN_COUNTER] + 1;
     profiler_control_buffer[PROFILER_DONE] = 1;
 #elif defined(COMPILE_FOR_IDLE_ERISC) || (defined(COMPILE_FOR_AERISC) && (COMPILE_FOR_AERISC == 0)) || \
     defined(COMPILE_FOR_BRISC)
