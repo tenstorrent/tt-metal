@@ -139,7 +139,7 @@ def load_records(data: str | None) -> tuple:
     if data:
         path = Path(data)
         if path.suffix == ".jsonl":
-            rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+            rows = [json.loads(line) for line in path.read_text().split("\n") if line.strip()]
         elif path.suffix == ".json":
             rows = json.loads(path.read_text())
         elif path.suffix == ".csv":
@@ -188,7 +188,7 @@ def read_records(path: Path) -> dict:
     """{(id, epoch): record}, the last line of a key winning."""
     out = {}
     if path.exists():
-        for line in path.read_text().splitlines():
+        for line in path.read_text().split("\n"):
             if line.strip():
                 r = json.loads(line)
                 out[(r["id"], r["epoch"])] = r
