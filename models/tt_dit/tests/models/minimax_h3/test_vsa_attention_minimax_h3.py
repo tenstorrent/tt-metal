@@ -114,9 +114,10 @@ def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
     return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
 
 
-def mask_to_kept(mask: torch.Tensor, geometry, nb_pad: int) -> torch.Tensor:
+def mask_to_kept(mask: torch.Tensor, geometry, nb_pad: int, *, diagonal: bool = False) -> torch.Tensor:
     """[H, S * nb_pad, S * nb_pad] 0/1 (local Q block rows per shard, padded global columns) -> [H, n_blocks,
-    n_blocks] bool in global block ids: the blocks the op attends, i.e. a dense row's real blocks only."""
+    n_blocks] bool in global block ids: the blocks the op attends, i.e. a dense row's real blocks only. With
+    `diagonal` (cube sparse attention) a pad block's row keeps its own block, which the op drops."""
     slot = torch.arange(geometry.sp_factor * nb_pad)
     real_slot = (slot % nb_pad) < geometry.blocks_per_shard
     rows = mask[:, real_slot] != 0
@@ -125,8 +126,11 @@ def mask_to_kept(mask: torch.Tensor, geometry, nb_pad: int) -> torch.Tensor:
     assert bool(rows[:, dense].all()), "a prefix query row is not dense"
     assert not bool(rows[:, ~dense][:, :, ~real_slot].any()), "a sparse row selects a padding column"
     kept = rows[:, :, real_slot]
-    assert not bool(kept[:, ~dense][:, :, pad].any()), "a sparse row selects a pad block"
-    assert not bool(kept[:, pad].any()), "a pad block's query row keeps a block"
+    pad_rows = kept[:, pad]
+    if diagonal:
+        pad_rows = pad_rows & ~torch.eye(pad.numel(), dtype=torch.bool)[pad]
+    assert not bool(kept[:, ~dense & ~pad][:, :, pad].any()), "a sparse row selects a pad block"
+    assert not bool(pad_rows.any()), "a pad block's query row keeps a block"
     return kept & ~pad
 
 
@@ -914,7 +918,7 @@ def _time_attention(
     )
     out = geometry.unpack_rows(out.reshape(geometry.padded_len, HIDDEN_SIZE).float())
 
-    device_kept = mask_to_kept(device_masks[-1][0], geometry, prepass.nb_pad)
+    device_kept = mask_to_kept(device_masks[-1][0], geometry, prepass.nb_pad, diagonal=cube)
     scored_rows = (geometry.valid_counts > 0) & ~geometry.is_exempt
     # Unscored rows (exempt and pad query blocks) keep the oracle's dense rows; the module computes the exempt rows
     # densely outside the fine op.
