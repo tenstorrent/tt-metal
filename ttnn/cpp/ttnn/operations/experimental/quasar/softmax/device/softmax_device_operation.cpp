@@ -126,15 +126,19 @@ Tensor softmax(
     bool numeric_stable,
     bool fast_and_approximate_mode,
     const ThreadPlan& threads,
-    bool dim_h) {
+    bool dim_h,
+    bool has_explicit_compute_kernel_config,
+    SoftmaxResident resident) {
     return ttnn::device_operation::launch<SoftmaxDeviceOperation>(
         SoftmaxParams{
             .output_mem_config = output_mem_config,
             .dim_h = dim_h,
             .compute_kernel_config = compute_kernel_config,
+            .has_explicit_compute_kernel_config = has_explicit_compute_kernel_config,
             .numeric_stable = numeric_stable,
             .fast_and_approximate_mode = fast_and_approximate_mode,
             .threads = threads,
+            .resident = resident,
         },
         SoftmaxInputs{.input = input_tensor});
 }

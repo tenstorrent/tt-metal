@@ -39,6 +39,8 @@ Tensor softmax(
     bool numeric_stable,
     bool fast_and_approximate_mode,
     const ThreadPlan& threads = {},
-    bool dim_h = false);
+    bool dim_h = false,
+    bool has_explicit_compute_kernel_config = true,
+    SoftmaxResident resident = SoftmaxResident::Auto);
 
 }  // namespace ttnn::prim::qsr
