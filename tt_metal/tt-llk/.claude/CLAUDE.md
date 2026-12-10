@@ -116,6 +116,7 @@ Only reset for runtime failures (TIMEOUT, runtime ASSERTION). Never reset for co
 Do not change:
 - The fuser framework: the `.py` files directly in `fuser/` (`config_parser`, `validator`, `sweep`, `kernel_generator`, `pipeline_plan`, `golden_check`, `operand`, `base_*`, `*_node`, ...)
 - `fuser/golden/`, the reference results
+- The case-id grammar: every swept value adds a `<label>_<value>` token, `unpack_to_dest_True` included
 - Validation rules in `fuser/<arch>/parser.py` (allowed tile shapes and formats, `reject(...)` and `require_*` rules) and existing op entries
 - Existing op generators in `fuser/<arch>/{fpu,sfpu,packer,unpacker}/`
 - Existing YAML configs in `fuser/tests/`: no edits, deletions or looser `atol`/`rtol`
