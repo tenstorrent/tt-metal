@@ -69,57 +69,8 @@ void kernel_main() {
         DeviceZoneScopedN("wr_select");  // through the store issue at the end of the unit
         if constexpr (slab_mode) {
             const uint32_t a = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_page);
-            const idx_t* idx = reinterpret_cast<const idx_t*>(idx_page + IDX_DATA + a);
-            const elem_t* slab = reinterpret_cast<const elem_t*>(slab_l1);
-            if constexpr (tiled) {
-                const uint32_t rows_valid = g.H_o - un.hu * 32 < 32 ? g.H_o - un.hu * 32 : 32;
-                const uint32_t cols_valid = g.K_o - un.ku * 32 < 32 ? g.K_o - un.ku * 32 : 32;
-                const bool full = rows_valid == 32 && cols_valid == 32;
-                uint32_t j = 0;
-                for (uint32_t f = 0; f < 4; ++f) {
-                    const uint32_t row0 = (f >> 1) * 16;
-                    const uint32_t col0 = (f & 1) * 16;
-                    for (uint32_t rr = 0; rr < 16; ++rr) {
-                        const uint32_t row = row0 + rr;
-                        if (row >= rows_valid) {  // padding row: no lookups
-                            for (uint32_t cc = 0; cc < 16; ++cc, ++j) {
-                                stage[j] = 0;
-                            }
-                            continue;
-                        }
-                        [[maybe_unused]] const uint32_t rbase = face_off(row, 0);
-                        for (uint32_t cc = 0; cc < 16; ++cc, ++j) {
-                            const uint32_t col = col0 + cc;
-                            const uint32_t i = clamp(idx[j], clamp_max);
-                            uint32_t off;
-                            if constexpr (dim_case == DIM_W) {
-                                off = ((i >> 5) << 10) + rbase + ((i & 16) << 4) + (i & 15);
-                            } else if constexpr (dim_case == DIM_H) {
-                                off = ((i >> 5) << 10) + face_off(i & 31, col);
-                            } else {
-                                off = (i << 10) + j;
-                            }
-                            elem_t v = slab[off];
-                            if (!full && (row >= rows_valid || col >= cols_valid)) {
-                                v = 0;
-                            }
-                            stage[j] = v;
-                        }
-                    }
-                }
-            } else if constexpr (dim_case == DIM_W) {
-                for (uint32_t j = 0; j < n; ++j) {
-                    stage[j] = slab[clamp(idx[j], clamp_max)];
-                }
-            } else {
-                const uint32_t w0 = un.ku * unit_elems;
-                const uint32_t ax = (w0 * elem_bytes) & (win - 1);
-                const uint32_t strip = slab_l1 + ax;
-                for (uint32_t j = 0; j < n; ++j) {
-                    const uint32_t i = clamp(idx[j], clamp_max);
-                    stage[j] = *reinterpret_cast<const elem_t*>(strip + i * g.slab_stride + j * elem_bytes);
-                }
-            }
+            const SelCtx ctx{stage_l1 + a_out, idx_page + IDX_DATA + a, slab_l1, clamp_max, un.hu, un.ku};
+            select_range(g, ctx, 0, n);
         } else {
             volatile tt_l1_ptr uint16_t* offs = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(idx_page + IDX_DATA);
             const uint32_t win_l1 = page_base(get_read_ptr(cb_win));

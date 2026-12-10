@@ -417,6 +417,10 @@ GENERIC_DEPTH = 2  # CB pages (units in flight) for the index and window CBs
 SLAB_DEPTH = 2  # resident slabs (the next one loads while the current is selected from)
 RM_CHUNK_ELEMS = 1024  # ROW_MAJOR unit: max elements of one row chunk (one CB page)
 RM_CHUNK_MIN = 32  # smallest chunk the slab mode shrinks to before falling back to windows
+# Slab mode, ROW_MAJOR: chunk giving every core ~SLAB_UNITS_PER_CORE units, so each unit's select
+# overlaps the next unit's index read and the busiest core is within one small unit of the mean
+# (Perf 1, select_fast: rm_vocab busiest-core select 46.2k -> 10.7k cycles with the batched loop).
+SLAB_UNITS_PER_CORE = 4
 # Mode-choice cost model (measured on BH, 110 cores): slab bytes at the DRAM stream rate, plus a
 # per-element L1 select; or one ~64 B window read per element.
 DRAM_BW_TOTAL = 300e9
@@ -539,10 +543,19 @@ def compute_generic_plan(
         return count, stride, count * stride + STAGE_ALIGN
 
     # Mode and chunk: the slab mode when its slab fits L1 (two resident if they fit), else windows.
-    unit_elems = TILE_ELEMS if tiled else _rm_chunk(K_o, e, ib, idx_pages, out_pages, RM_CHUNK_ELEMS)
+    window_ue = TILE_ELEMS if tiled else _rm_chunk(K_o, e, ib, idx_pages, out_pages, RM_CHUNK_ELEMS)
+    unit_elems = window_ue
     regime = REGIME_ELEMENT_WINDOW
     slab_count = slab_stride = slab_bytes = slab_depth = 0
     if force_regime != REGIME_ELEMENT_WINDOW:
+        if not tiled:
+            rows = 1
+            for v in idx_shape[:-1]:
+                rows *= v
+            max_cores = _split(grid, 1 << 20)[0]
+            target = -(-rows * K_o // (max_cores * SLAB_UNITS_PER_CORE))
+            cap = max(RM_CHUNK_MIN, min(RM_CHUNK_ELEMS, _round_up(target, RM_CHUNK_MIN)))
+            unit_elems = _rm_chunk(K_o, e, ib, idx_pages, out_pages, cap)
         cands = [unit_elems]
         if not tiled and dim_case != DIM_W:
             cands += [c for c in (512, 256, 128, 64, RM_CHUNK_MIN) if c < unit_elems]
@@ -561,6 +574,8 @@ def compute_generic_plan(
                     break
             if regime == REGIME_SLAB_SELECT:
                 break
+        if regime != REGIME_SLAB_SELECT:
+            unit_elems = window_ue
     if force_regime == REGIME_SLAB_SELECT:
         assert regime == REGIME_SLAB_SELECT, "gen_gather: the slab does not fit L1 for this call"
     elif regime == REGIME_SLAB_SELECT and force_regime is None:
@@ -585,7 +600,7 @@ def compute_generic_plan(
         window_ns = elems_core * WINDOW_LOOKUP_NS
         if window_ns < slab_ns:
             regime = REGIME_ELEMENT_WINDOW
-            unit_elems = TILE_ELEMS if tiled else _rm_chunk(K_o, e, ib, idx_pages, out_pages, RM_CHUNK_ELEMS)
+            unit_elems = window_ue
             slab_count = slab_stride = slab_bytes = slab_depth = 0
 
     Ku_o = -(-K_o // TILE_DIM) if tiled else -(-K_o // unit_elems)

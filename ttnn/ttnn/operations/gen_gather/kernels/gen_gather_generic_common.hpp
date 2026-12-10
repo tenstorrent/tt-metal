@@ -165,4 +165,137 @@ FORCE_INLINE uint32_t rm_chunk_elems(const Geometry& g, uint32_t ku) {
     return rem < unit_elems ? rem : unit_elems;
 }
 
+// ---------------------------------------------------------------------------------------------------
+// Slab-mode select (Perf 1, select_fast): batched — 8 (ROW_MAJOR) / 16 (one TILE face row) index loads,
+// then the slab loads, then the staging stores, through non-volatile pointers. The caller invalidates
+// the L1 cache before and fences (asm volatile memory clobber) before the NoC write of the staging
+// page. ~7.5 cycles/element vs ~22 for the one-element volatile loop it replaced (measured, BH).
+// Pure integer load/store: the bits are moved unchanged.
+// ---------------------------------------------------------------------------------------------------
+typedef elem_t __attribute__((may_alias)) elema_t;
+
+struct SelCtx {
+    uint32_t stage;   // staging byte address of element 0 (stage_l1 + a_out)
+    uint32_t idx;     // byte address of index element 0 (idx_page + IDX_DATA + a)
+    uint32_t slab;    // slab byte address
+    uint32_t cm;      // clamp max (D - 1)
+    uint32_t hu, ku;  // unit tile row / column (TILE), row / chunk (RM)
+};
+
+// Element offset inside the slab for TILE forms (i clamped; rbase = face_off(row, 0)).
+FORCE_INLINE uint32_t tile_off(uint32_t i, uint32_t rbase, uint32_t col, uint32_t j) {
+    if constexpr (dim_case == DIM_W) {
+        return ((i >> 5) << 10) + rbase + ((i & 16) << 4) + (i & 15);
+    } else if constexpr (dim_case == DIM_H) {
+        return ((i >> 5) << 10) + face_off(i & 31, col);
+    } else {
+        return (i << 10) + j;
+    }
+}
+
+// ROW_MAJOR source byte of element j (i clamped): DIM_W slab[i]; DIM_H/B strip + i*stride + j*e.
+FORCE_INLINE uint32_t rm_src(const SelCtx& c, uint32_t strip, uint32_t stride, uint32_t i, uint32_t j) {
+    if constexpr (dim_case == DIM_W) {
+        return c.slab + i * elem_bytes;
+    } else {
+        return strip + i * stride + j * elem_bytes;
+    }
+}
+
+template <uint32_t B>
+FORCE_INLINE void rm_block(const SelCtx& c, uint32_t strip, uint32_t stride, uint32_t j) {
+    const idx_t* idx = reinterpret_cast<const idx_t*>(c.idx);
+    uint32_t i[B];
+    elem_t v[B];
+#pragma GCC unroll 16
+    for (uint32_t k = 0; k < B; ++k) {
+        i[k] = clamp(idx[j + k], c.cm);
+    }
+#pragma GCC unroll 16
+    for (uint32_t k = 0; k < B; ++k) {
+        v[k] = *reinterpret_cast<const elem_t*>(rm_src(c, strip, stride, i[k], j + k));
+    }
+    elema_t* st = reinterpret_cast<elema_t*>(c.stage);
+#pragma GCC unroll 16
+    for (uint32_t k = 0; k < B; ++k) {
+        st[j + k] = v[k];
+    }
+}
+
+// ROW_MAJOR select of elements [j0, j1) of the unit.
+FORCE_INLINE void select_rm(const Geometry& g, const SelCtx& c, uint32_t j0, uint32_t j1) {
+    uint32_t strip = 0;
+    uint32_t stride = 0;
+    if constexpr (dim_case != DIM_W) {
+        strip = c.slab + ((c.ku * unit_elems * elem_bytes) & (win - 1));
+        stride = g.slab_stride;
+    }
+    constexpr uint32_t B = 8;
+    uint32_t j = j0;
+    for (; j + B <= j1; j += B) {
+        rm_block<B>(c, strip, stride, j);
+    }
+    for (; j < j1; ++j) {
+        rm_block<1>(c, strip, stride, j);
+    }
+}
+
+// TILE select of faces [j0/256, j1/256). Padded positions (outside rows_valid x cols_valid) store 0.
+FORCE_INLINE void select_tile(const Geometry& g, const SelCtx& c, uint32_t j0, uint32_t j1) {
+    const idx_t* idx = reinterpret_cast<const idx_t*>(c.idx);
+    const elem_t* slab = reinterpret_cast<const elem_t*>(c.slab);
+    const uint32_t rows_valid = g.H_o - c.hu * 32 < 32 ? g.H_o - c.hu * 32 : 32;
+    const uint32_t cols_valid = g.K_o - c.ku * 32 < 32 ? g.K_o - c.ku * 32 : 32;
+    elema_t* stage = reinterpret_cast<elema_t*>(c.stage);
+    uint32_t j = j0;
+    for (uint32_t f = j0 / 256; f < j1 / 256; ++f) {
+        const uint32_t row0 = (f >> 1) * 16;
+        const uint32_t col0 = (f & 1) * 16;
+        for (uint32_t rr = 0; rr < 16; ++rr) {
+            const uint32_t row = row0 + rr;
+            if (row >= rows_valid) {  // padding row: no lookups
+                for (uint32_t cc = 0; cc < 16; ++cc, ++j) {
+                    stage[j] = 0;
+                }
+                continue;
+            }
+            const uint32_t rbase = face_off(row, 0);
+            if (col0 + 16 <= cols_valid) {
+                uint32_t i[16];
+                elem_t v[16];
+#pragma GCC unroll 16
+                for (uint32_t cc = 0; cc < 16; ++cc) {
+                    i[cc] = clamp(idx[j + cc], c.cm);
+                }
+#pragma GCC unroll 16
+                for (uint32_t cc = 0; cc < 16; ++cc) {
+                    v[cc] = slab[tile_off(i[cc], rbase, col0 + cc, j + cc)];
+                }
+#pragma GCC unroll 16
+                for (uint32_t cc = 0; cc < 16; ++cc) {
+                    stage[j + cc] = v[cc];
+                }
+                j += 16;
+            } else {
+                for (uint32_t cc = 0; cc < 16; ++cc, ++j) {
+                    const uint32_t col = col0 + cc;
+                    elem_t v = 0;
+                    if (col < cols_valid) {
+                        v = slab[tile_off(clamp(idx[j], c.cm), rbase, col, j)];
+                    }
+                    stage[j] = v;
+                }
+            }
+        }
+    }
+}
+
+FORCE_INLINE void select_range(const Geometry& g, const SelCtx& c, uint32_t j0, uint32_t j1) {
+    if constexpr (tiled) {
+        select_tile(g, c, j0, j1);
+    } else {
+        select_rm(g, c, j0, j1);
+    }
+}
+
 }  // namespace g6g
