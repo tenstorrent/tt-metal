@@ -69,7 +69,8 @@ SPEC is a JSON file describing one denoising step on one machine::
   the matmul runs, such as its `l1_small` region, CCL semaphores and the like.
   L1 from there up is reserved before timing, so a config whose static circular
   buffers would clash with the model's buffers fails here as it does in the
-  model and is never picked. It must be a multiple of 32.
+  model and is never picked. It must be a multiple of 32. `l1_probe.py` beside
+  this file measures it for a pipeline.
 - `fp32_dest_acc_en` and `packer_l1_acc` (default true) are the compute kernel
   settings of all matmuls.
 
