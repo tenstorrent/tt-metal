@@ -57,8 +57,9 @@ void kernel_main() {
 #else
     Noc noc;
     // The host adds this kernel only on the staging path: copy the H datums of each staged row into the
-    // output shard at its row pitch.
-    noc.set_async_write_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+    // output shard at its row pitch. Each write moves one row of H_size_bytes: one NoC packet when that fits in a
+    // burst, several otherwise.
+    noc.set_async_write_state<NocOptions::DEFAULT, H_size_bytes>(
         UnicastEndpoint{},
         stick_size_bytes,
         {.noc_x = (uint32_t)my_x[noc.get_noc_id()], .noc_y = (uint32_t)my_y[noc.get_noc_id()], .addr = dst_addr});
@@ -68,7 +69,7 @@ void kernel_main() {
             cb_src.wait_front(Ht);
             uint32_t W_curr = w == Wt - 1 ? W_per_tile_last : W_per_tile;
             for (uint32_t w_datum = 0; w_datum < W_curr; ++w_datum) {
-                noc.async_write_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                noc.async_write_with_state<NocOptions::DEFAULT, H_size_bytes>(
                     cb_src,
                     UnicastEndpoint{},
                     stick_size_bytes,
