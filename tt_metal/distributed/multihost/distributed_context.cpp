@@ -78,7 +78,6 @@ void rank_process::teardown(const std::string& reason) {
                           "; exiting with code " + std::to_string(code) + "\n";
         // MPI and stdio can be busy on another thread.
         (void)!::write(STDERR_FILENO, line.data(), line.size());
-        cleanup_children();
         ::_exit(code);
     });
     std::terminate();  // The teardown owner exits the process inside call_once.

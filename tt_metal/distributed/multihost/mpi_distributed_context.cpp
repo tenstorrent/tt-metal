@@ -499,6 +499,60 @@ bool MPIRequest::active() const { return !done_; }
 
 /* -------------------------- MPIContext ---------------------------------- */
 
+// A failed rank may have peers blocked in collectives. Only the normal exit path can wait in MPI_Finalize.
+static void handle_mpi_process_exit(int status, void*) {
+    if (g_launched && g_world_size > 1) {
+        if (status != 0 && !job_stop::is_terminating()) {
+            const std::string reason = "exited with code " + std::to_string(status);
+            rank_control::fail(status, reason);
+            rank_process::teardown(reason);
+        }
+        if (job_stop::is_terminating()) {
+            rank_process::teardown(job_stop::stop_signal_seen() ? "SIGTERM" : "exited after a failure");
+        }
+    }
+    MPI_Finalize();
+    if (job_stop::stop_signal_seen()) {
+        rank_process::teardown("SIGTERM");
+    }
+}
+
+// Report uncaught exceptions before exiting so the wrapper can apply the job's peer-exit policy.
+[[noreturn]] static void handle_mpi_terminate() {
+    std::string what = "unknown exception";
+    if (auto current = std::current_exception()) {
+        try {
+            std::rethrow_exception(current);
+        } catch (const std::exception& e) {
+            what = e.what();
+        } catch (...) {
+            what = "an exception that is not a std::exception";
+        }
+    }
+    std::fprintf(stderr, "[MPIContext] std::terminate: uncaught exception: %s\n", what.c_str());
+    int inited = 0;
+    int finalized = 0;
+    MPI_Initialized(&inited);
+    MPI_Finalized(&finalized);
+    if (inited != 0 && finalized == 0 && g_world_size > 1) {
+        if (g_launched) {
+            // A wait the stop abandoned throws too: that rank leaves as stopped, not as a failure. A rank
+            // that already failed (a timed-out wait) keeps its first reason.
+            const bool stopping = job_stop::stop_signal_seen();
+            const std::string reason = "uncaught C++ exception: " + what;
+            if (!stopping) {
+                rank_control::fail(1, reason);
+            }
+            if (job_stop::in_rank_wrapper()) {
+                rank_process::teardown(stopping ? "SIGTERM" : reason);
+            }
+        }
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    remove_singleton_session_dir();  // P31: a world of one has nobody to abort for; leave nothing behind
+    std::_Exit(EXIT_FAILURE);
+}
+
 inline void init_env(int& argc, char**& argv) {
     static std::once_flag mpi_once;
     static int provided_thread_level = MPI_THREAD_SINGLE;
@@ -579,75 +633,8 @@ inline void init_env(int& argc, char**& argv) {
             }
         }
 
-        // The exit of the process. on_exit, not atexit: it sees the exit code, so a rank that exits non-zero (a
-        // C++ exit(1), main returning 1, a Python sys.exit(3) or uncaught exception, which end in exit too) leaves
-        // as a failed rank (teardown_rank): no MPI_Finalize, which fences on every rank and would
-        // hang on peers still in their collectives (P1), and its tt-run-rank wrapper ends the job. A rank told to
-        // stop leaves the same way. A clean exit finalizes.
-        // Teardown plan P27: a rank that exits 0 while its peers are still in a collective waits in MPI_Finalize
-        // until the job ends; that fence is not bounded, since a rank cannot tell a peer that is still working
-        // from one that is stuck. P24: the helpers this rank forked are ended first, on every path.
-        ::on_exit(
-            [](int status, void*) {
-                if (g_launched && g_world_size > 1) {
-                    if (status != 0 && !job_stop::is_terminating()) {
-                        const std::string reason = "exited with code " + std::to_string(status);
-                        rank_control::fail(status, reason);
-                        rank_process::teardown(reason);
-                    }
-                    if (job_stop::is_terminating()) {
-                        rank_process::teardown(job_stop::stop_signal_seen() ? "SIGTERM" : "exited after a failure");
-                    }
-                }
-                if (g_launched) {
-                    rank_process::cleanup_children();
-                }
-                MPI_Finalize();
-                if (job_stop::stop_signal_seen()) {
-                    rank_process::teardown("SIGTERM");
-                }
-            },
-            nullptr);
-
-        // Teardown plan P1: a C++ rank that leaves through an uncaught exception (a TT_FATAL becomes one) must not
-        // let its peers hang in a barrier: it leaves as a failed rank (exit 1, or 128 + SIGTERM when the exception
-        // is a wait the stop abandoned) and its wrapper ends the job; MPI_Abort only without a wrapper.
-        // Teardown plan P8: never std::abort(): SIGABRT writes a core dump, and the whole job would wait for it.
-        std::set_terminate([] {
-            std::string what = "unknown exception";
-            if (auto current = std::current_exception()) {
-                try {
-                    std::rethrow_exception(current);
-                } catch (const std::exception& e) {
-                    what = e.what();
-                } catch (...) {
-                    what = "an exception that is not a std::exception";
-                }
-            }
-            std::fprintf(stderr, "[MPIContext] std::terminate: uncaught exception: %s\n", what.c_str());
-            int inited = 0;
-            int finalized = 0;
-            MPI_Initialized(&inited);
-            MPI_Finalized(&finalized);
-            if (inited != 0 && finalized == 0 && g_world_size > 1) {
-                if (g_launched) {
-                    // A wait the stop abandoned throws too: that rank leaves as stopped, not as a failure. A rank
-                    // that already failed (a timed-out wait) keeps its first reason.
-                    const bool stopping = job_stop::stop_signal_seen();
-                    const std::string reason = "uncaught C++ exception: " + what;
-                    if (!stopping) {
-                        rank_control::fail(1, reason);
-                    }
-                    if (job_stop::in_rank_wrapper()) {
-                        rank_process::teardown(stopping ? "SIGTERM" : reason);
-                    }
-                    rank_process::cleanup_children();
-                }
-                MPI_Abort(MPI_COMM_WORLD, 1);
-            }
-            remove_singleton_session_dir();  // P31: a world of one has nobody to abort for; leave nothing behind
-            std::_Exit(EXIT_FAILURE);
-        });
+        ::on_exit(handle_mpi_process_exit, nullptr);
+        std::set_terminate(handle_mpi_terminate);
 
         // Teardown plan P20: an error with no communicator (a peer's socket closing across hosts) is consulted on
         // MPI_COMM_SELF, which is MPI_ERRORS_ARE_FATAL by default. Make it return so the survivor sees the failure
@@ -1191,9 +1178,6 @@ void MPIContext::translate_ranks_to_other_ctx(
 }
 
 void MPIContext::abort(int error_code) const {
-    if (g_launched) {
-        rank_process::cleanup_children();  // P24: the abort path ends this rank's helpers too
-    }
     if (size_ <= 1) {
         // Teardown plan P31: a singleton has no peers to end; an MPI_Abort here would only skip the atexit that removes
         // its private session directory. Exit normally with the code instead, so MPI_Finalize and the cleanup run.

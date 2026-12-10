@@ -23,7 +23,6 @@ set(DISTRIBUTED_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/system_mesh_translation_map.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/distributed_host_buffer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/multihost/distributed_context.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/multihost/rank_child_processes.cpp
     ${Metalium_SOURCE_DIR}/tools/scaleout/tt_run/mpi_rank_control.cpp
     ${Metalium_SOURCE_DIR}/tools/scaleout/tt_run/rank_report_json.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch_context.cpp

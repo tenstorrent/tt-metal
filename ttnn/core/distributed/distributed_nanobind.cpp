@@ -1228,7 +1228,7 @@ void py_module(nb::module_& mod) {
         "teardown",
         &rank_process::teardown,
         nb::arg("reason"),
-        "Clean up rank children and exit with the recorded failure code or 128 + SIGTERM.");
+        "Exit with the recorded failure code or 128 + SIGTERM.");
     mod.def(
         "revoke_and_shrink",
         []() {

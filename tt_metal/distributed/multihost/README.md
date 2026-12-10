@@ -28,12 +28,12 @@ for failure reports, STOP and NOTIFY handling, and `PeerExitError`.
 [Rank control](../../../tools/scaleout/tt_run/mpi_rank_control.cpp) implements both ends of the event pipe
 and records the first local failure.
 The [MPI context](mpi_distributed_context.cpp) chooses between normal finalization and local teardown.
-The [workload exit path](distributed_context.cpp) also handles uncaught Python rank failures and runs
-[child-process cleanup](rank_child_processes.cpp) before exiting.
+The [workload exit path](distributed_context.cpp) also handles uncaught Python rank failures.
+With a wrapper, [tt-run-rank](../../../tools/scaleout/README_tt_run_rank.md) reaps orphaned workers after the workload exits.
 
 | Trigger | Workload action | Coordination |
 |---|---|---|
-| SIGTERM from the launcher or directly to a rank | The native handler wakes the rank's teardown thread. It logs once, ends remaining child processes, and exits with the first local failure code or 143. This runs during application code, an MPI wait, or finalization. | Wrappers distribute the stop and hold their exits while peers finish, subject to the stop grace. An interrupted rank can exit independently of a missing peer. |
+| SIGTERM from the launcher or directly to a rank | The native handler wakes the rank's teardown thread. It logs once and exits with the first local failure code or 143. This runs during application code, an MPI wait, or finalization. | Wrappers distribute the stop and hold their exits while peers finish, subject to the stop grace. An interrupted rank can exit independently of a missing peer. |
 | Peer failure in STOP mode | Each live rank receives SIGTERM. | The failing wrapper reports the original rank, code and reason. |
 | Peer failure in NOTIFY mode | The wrapper writes the exit record and sends SIGUSR1. Pending MPI waits on a communicator containing that peer raise `PeerExitError`. | Surviving ranks can call `revoke_and_shrink()` together. A recovered communicator excludes the departed rank. If the wrapper cannot deliver the event or the workload has no SIGUSR1 handler, that workload receives SIGTERM. |
 
