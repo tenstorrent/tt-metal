@@ -21,9 +21,10 @@ from loguru import logger
 import ttnn
 from models.tt_dit.models.transformers.magi2.transformer_magi2 import PreviewSequencePair
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Pipeline
-from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import MESH, MESH_REFINER, PROMPT, SEED, checkpoint_dir
+from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
+from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import MESH, MESH_REFINER, PROMPT, SEED
 
-pytestmark = pytest.mark.skipif(os.environ.get("MAGI2_FULL_SIZE") != "1", reason="set MAGI2_FULL_SIZE=1 (full size)")
+pytestmark = FULL_SIZE
 
 TEXT_TOKENS = (18, 429)  # the test prompt's and the negative prompt's token counts
 VAE_LATENT = (1, 48, 63, 68, 120)  # refined latent of a 10 s clip: 249 frames at 1920x1088

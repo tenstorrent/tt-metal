@@ -14,8 +14,9 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
 from models.tt_dit.encoders.magi2.encoder_qwen35_magi2 import Qwen35TextEncoderMagi2
+from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
 from models.tt_dit.tests.models.magi2.reference_shim_text_magi2 import build_reference, write_checkpoint_config
-from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import MESH, PROMPT, checkpoint_dir
+from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import MESH, PROMPT
 from models.tt_dit.utils.check import assert_quality
 
 NUM_LAYERS = 6
@@ -68,7 +69,7 @@ def test_text_encoder_magi2(mesh_device, tp, tmp_path, monkeypatch, reset_seeds,
     assert_quality(expected, out.float(), pcc=ENCODER_PCC, relative_rmse=ENCODER_RMSE)
 
 
-@pytest.mark.skipif(os.environ.get("MAGI2_FULL_SIZE") != "1", reason="set MAGI2_FULL_SIZE=1 (27B model on the host)")
+@FULL_SIZE  # the 27B model on the host
 @MESH
 @pytest.mark.timeout(900)
 @torch.no_grad()

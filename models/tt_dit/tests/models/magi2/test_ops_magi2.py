@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import math
-import os
 
 import pytest
 import torch
@@ -19,35 +18,33 @@ from models.tt_dit.models.transformers.magi2 import reference_magi2 as ref
 from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
 from models.tt_dit.models.transformers.magi2.transformer_magi2 import FIXED_MAX_LIMIT, sdpa_fixed_offset
 from models.tt_dit.parallel.manager import CCLManager
+from models.tt_dit.tests.models.magi2.common import (
+    FLOOR,
+    FP32,
+    FULL_SIZE,
+    GALAXY,
+    HEAD_DIM,
+    NUM_LINKS,
+    SP_AXIS,
+    TP_AXIS,
+    attention_inputs,
+)
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
 from models.tt_dit.utils.padding import get_padded_vision_seq_len
-from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
-FP32_PCC, FP32_RMSE = 0.99999, 0.005
-# Long-sequence bf16 attention on structured inputs: the bf16 scores' floor, the same at HiFi2 and HiFi4.
-ATTN_PCC, ATTN_RMSE = 0.9998, 0.02
 # i.i.d. inputs and sinks that take most of the softmax mass: the output is close to zero, so bf16 rounding is a
 # larger share of it.
-LOOSE_PCC, LOOSE_RMSE = 0.999, 0.04
+LOOSE = dict(pcc=0.999, relative_rmse=0.04)
 
 PREVIEW_TOKENS = 57344 + 250 + 512  # video (32 x 32 x 56) + audio + text
-HEAD_DIM = 128
 # sand-ai/MAGI-2-preview, block.layers.0.attention.sinks (24 heads)
 CHECKPOINT_SINKS = torch.tensor([
     -0.06590030, 0.1253242, 0.3061591, 0.01749577, -0.04655045, 0.8606202, 0.3219478, -0.3950484,
     -0.08864328, 0.4867969, 0.2643530, 0.1675264, 0.2405415, -0.01418168, 0.1901614, 0.8447623,
     0.01598095, 0.9814782, 1.550647, 0.1444187, 0.04791060, 0.03102668, -0.02251153, -0.06439154,
 ])  # fmt: skip
-
-FULL_SIZE = pytest.mark.skipif(os.environ.get("MAGI2_FULL_SIZE") != "1", reason="full size: MAGI2_FULL_SIZE=1")
 ONE_CHIP = pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
-GALAXY = pytest.mark.parametrize(
-    ("mesh_device", "device_params"),
-    [pytest.param((4, 8), ring_params_8k_req_exact_devices, id="4x8")],
-    indirect=True,
-)
-SP_AXIS, TP_AXIS, NUM_LINKS = 1, 0, 2
 
 
 @ONE_CHIP
@@ -69,23 +66,7 @@ def test_mhc_sinkhorn(mesh_device, tokens, spread):
     op = ops.MHCSinkhorn(mesh_device, alpha, bias, matmul_scale)
     x_tt = tensor.from_torch(x.reshape(1, 1, tokens, 16), device=mesh_device, dtype=ttnn.float32)
     out = tensor.to_torch(op(x_tt)).reshape(tokens, 4, 4)
-    assert_quality(expected, out, pcc=FP32_PCC, relative_rmse=FP32_RMSE)
-
-
-def _attention_inputs(kind: str, heads: int, n: int, gen: torch.Generator, rank: int = 32, noise: float = 0.3):
-    """q, k, v [heads, n, D] bf16. "structured": tokens share low-rank features in q, k and v (peaked attention as in a
-    trained model; q and k unit-RMS as after the q / k norm); "random": i.i.d."""
-    if kind == "random":
-        return tuple(torch.randn(heads, n, HEAD_DIM, generator=gen).bfloat16() for _ in range(3))
-    rms = lambda t: t / t.pow(2).mean(-1, keepdim=True).sqrt()  # noqa: E731
-    z = torch.randn(n, rank, generator=gen) / math.sqrt(rank)
-    qs, ks, vs = [], [], []
-    for _ in range(heads):
-        base = z @ torch.randn(rank, HEAD_DIM, generator=gen)
-        ks.append(rms(base + noise * torch.randn(n, HEAD_DIM, generator=gen)))
-        vs.append(z @ torch.randn(rank, HEAD_DIM, generator=gen) + 0.5 * torch.randn(n, HEAD_DIM, generator=gen))
-        qs.append(rms(base + noise * torch.randn(n, HEAD_DIM, generator=gen)))
-    return tuple(torch.stack(t).bfloat16() for t in (qs, ks, vs))
+    assert_quality(expected, out, **FP32)
 
 
 def _reference_lse_attention(q, k, v, scale, chunk=256):
@@ -113,7 +94,7 @@ def test_ring_attention_sink(mesh_device, tokens, inputs, softmax, kv_dtype, ext
     sp = tuple(mesh_device.shape)[SP_AXIS]
     scale = HEAD_DIM**-0.5
     gen = torch.Generator().manual_seed(4)
-    q, k, v = (t.unsqueeze(0) for t in _attention_inputs(inputs, heads, tokens, gen))
+    q, k, v = (t.unsqueeze(0) for t in attention_inputs(inputs, heads, heads, tokens, gen))
     rows = torch.randperm(tokens, generator=gen)[:2048].sort().values
 
     padded = get_padded_vision_seq_len(tokens, sp)
@@ -144,7 +125,7 @@ def test_ring_attention_sink(mesh_device, tokens, inputs, softmax, kv_dtype, ext
         )  # fmt: skip
         return tensor.to_torch(out, mesh_axes=axes).float()[:, :heads, rows]
 
-    bars = (ATTN_PCC, ATTN_RMSE) if inputs == "structured" else (LOOSE_PCC, LOOSE_RMSE)
-    assert_quality(with_sink(CHECKPOINT_SINKS), run(CHECKPOINT_SINKS), pcc=bars[0], relative_rmse=bars[1])
+    bars = FLOOR if inputs == "structured" else LOOSE
+    assert_quality(with_sink(CHECKPOINT_SINKS), run(CHECKPOINT_SINKS), **bars)
     stress = lse.mean(dim=(0, 2)) + torch.linspace(-3, 3, heads)
-    assert_quality(with_sink(stress), run(stress), pcc=LOOSE_PCC, relative_rmse=LOOSE_RMSE)
+    assert_quality(with_sink(stress), run(stress), **LOOSE)

@@ -11,7 +11,6 @@ model. MAGI2_FULL_SIZE=1 adds the window attention at the production size.
 from __future__ import annotations
 
 import math
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -32,69 +31,27 @@ from models.tt_dit.models.transformers.magi2.window_attention_magi2 import (
 )
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.tests.models.magi2 import reference_shim_magi2 as shim
-from models.tt_dit.tests.models.magi2.common import BF16_PCC, BF16_RMSE, FLOOR_PCC, FLOOR_RMSE, check
-from models.tt_dit.utils import tensor
-from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
-
-GALAXY = pytest.mark.parametrize(
-    ("mesh_device", "device_params"),
-    [pytest.param((4, 8), ring_params_8k_req_exact_devices, id="4x8")],
-    indirect=True,
+from models.tt_dit.tests.models.magi2.common import (
+    BF16_PCC,
+    BF16_RMSE,
+    FLOOR_PCC,
+    FLOOR_RMSE,
+    FULL_SIZE,
+    GALAXY,
+    HEAD_DIM,
+    NUM_LINKS,
+    SP_AXIS,
+    attention_inputs,
+    check,
+    device0,
+    mesh_layout,
+    replicated,
+    structured_hidden,
+    tie_k_to_q,
 )
-FULL_SIZE = pytest.mark.skipif(os.environ.get("MAGI2_FULL_SIZE") != "1", reason="full size: MAGI2_FULL_SIZE=1")
-SP_AXIS, TP_AXIS, NUM_LINKS = 1, 0, 2
-ATTN_PCC, ATTN_RMSE = FLOOR_PCC, FLOOR_RMSE
+from models.tt_dit.utils import tensor
+
 LATENT, N_TEXT = (16, 16, 24), 100
-HEAD_DIM = tr.HEAD_DIM
-
-
-def _layout(mesh_device) -> MeshLayout:
-    ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Ring)
-    return MeshLayout(mesh_device, ccl, SP_AXIS, TP_AXIS)
-
-
-def _structured_hidden(n: int, width: int, gen: torch.Generator, rank: int = 32, noise: float = 0.3) -> torch.Tensor:
-    z = torch.randn(n, rank, generator=gen) / math.sqrt(rank)
-    return z @ torch.randn(rank, width, generator=gen) + noise * torch.randn(n, width, generator=gen)
-
-
-def _tie_k_to_q(linear_qkv: torch.nn.Module, num_modality: int, gen, noise: float = 0.15) -> None:
-    """k projection := q projection (kv head j <- q head j * group) plus noise, the group's other q heads the same
-    q head plus their own noise: every head attends peakedly."""
-    hq, hkv, d = tr.Q_HEADS, tr.KV_HEADS, HEAD_DIM
-    with torch.no_grad():
-        w = linear_qkv.weight.view(num_modality, (hq + 2 * hkv) * d, -1)
-        group = hq // hkv
-        noisy = lambda src: (src + noise * src.std() * torch.randn(src.shape, generator=gen)).to(w.dtype)  # noqa
-        for j in range(hkv):
-            src = w[:, j * group * d : (j * group + 1) * d].float()
-            w[:, hq * d + j * d : hq * d + (j + 1) * d] = noisy(src)
-            for i in range(1, group):
-                w[:, (j * group + i) * d : (j * group + i + 1) * d] = noisy(src)
-
-
-def _attention_inputs(kind: str, hq: int, hkv: int, n: int, gen: torch.Generator, rank: int = 32, noise: float = 0.3):
-    """q [hq, n, D], k / v [hkv, n, D] bf16 (q head i reads kv head i // (hq / hkv))."""
-    if kind == "random":
-        return tuple(torch.randn(h, n, HEAD_DIM, generator=gen).bfloat16() for h in (hq, hkv, hkv))
-    rms = lambda t: t / t.pow(2).mean(-1, keepdim=True).sqrt()  # noqa: E731
-    z = torch.randn(n, rank, generator=gen) / math.sqrt(rank)
-    qs, ks, vs = [], [], []
-    for _ in range(hkv):
-        base = z @ torch.randn(rank, HEAD_DIM, generator=gen)
-        ks.append(rms(base + noise * torch.randn(n, HEAD_DIM, generator=gen)))
-        vs.append(z @ torch.randn(rank, HEAD_DIM, generator=gen) + 0.5 * torch.randn(n, HEAD_DIM, generator=gen))
-        qs += [rms(base + noise * torch.randn(n, HEAD_DIM, generator=gen)) for _ in range(hq // hkv)]
-    return tuple(torch.stack(t).bfloat16() for t in (qs, ks, vs))
-
-
-def _replicated(mesh_device, t: torch.Tensor, dtype=ttnn.bfloat16) -> ttnn.Tensor:
-    return ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
-                           mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
-
-
-def _device0(t: ttnn.Tensor) -> torch.Tensor:
-    return ttnn.to_torch(ttnn.get_device_tensors(t)[0]).double()
 
 
 @GALAXY
@@ -118,7 +75,7 @@ def test_window_attention(mesh_device, latent, n_text, inputs):
     logger.info(f"{geometry.n_video} video + {n_text} text tokens, {geometry.n_windows} windows {geometry.grid}, "
                 f"{layout.rows_per_shard} rows per device, text blocks {layout.side_local} on shard {layout.side_shard}")  # fmt: skip
     gen = torch.Generator().manual_seed(5)
-    q, k, v = _attention_inputs(inputs, hq, hkv, geometry.n_tokens, gen)
+    q, k, v = attention_inputs(inputs, hq, hkv, geometry.n_tokens, gen)
     axes = [SP_AXIS, None, None, None]
     tq, tk, tv = (tensor.from_torch(layout.to_rows(t), device=mesh_device, mesh_axes=axes) for t in (q, k, v))
     routing = layout.upload(mesh_device, hq, SP_AXIS)
@@ -143,7 +100,7 @@ def test_window_attention(mesh_device, latent, n_text, inputs):
     for label, sel in (("video rows", ~is_text), ("text rows", is_text)):
         check(f"refiner_window_attention[{name}] {label}", out[:, rows[sel]], expected[:, sel], pcc=BF16_PCC,
               rmse=BF16_RMSE, asserted=False)  # fmt: skip
-    check(f"refiner_window_attention[{name}]", out[:, rows], expected, pcc=ATTN_PCC, rmse=ATTN_RMSE,
+    check(f"refiner_window_attention[{name}]", out[:, rows], expected, pcc=FLOOR_PCC, rmse=FLOOR_RMSE,
           asserted=inputs == "structured", windows=len(windows), sp=sp, lowered=True)  # fmt: skip
 
 
@@ -216,8 +173,8 @@ def _layers(mesh_device, layer_idx: int, seed: int):
     nm = 3 if layer_idx in tr.MM_LAYERS else 1
     torch_layer = R.TransformerLayer(shim.refiner_config(), layer_idx).eval()
     shim.randomize_(torch_layer, gen)
-    _tie_k_to_q(torch_layer.attention.linear_qkv, nm, gen)
-    layout = _layout(mesh_device)
+    tie_k_to_q(torch_layer.attention.linear_qkv, nm, tr.Q_HEADS, tr.KV_HEADS, gen)
+    layout = mesh_layout(mesh_device)
     layer = tr.RefinerLayer(layout, layer_idx)
     layer.load_torch_state_dict(torch_layer.state_dict())
     return torch_layer, layer, Reference(layout), gen
@@ -228,14 +185,14 @@ def _layers(mesh_device, layer_idx: int, seed: int):
 @pytest.mark.parametrize("layer_idx", [pytest.param(0, id="mm"), pytest.param(2, id="single")])
 def test_refiner_attention(mesh_device, layer_idx):
     torch_layer, layer, rf, gen = _layers(mesh_device, layer_idx, 60 + layer_idx)
-    x = _structured_hidden(rf.n, tr.HIDDEN, gen)  # fp32 residual (layers >= 1)
+    x = structured_hidden(rf.n, tr.HIDDEN, gen)  # fp32 residual (layers >= 1)
     expected = rf(torch_layer.attention, x)
     out = rf.seq.download(layer.attention_out(rf.seq.upload(x), None, rf.seq))
     nv = rf.seq.n_video
     for label, rows in (("video rows", slice(0, nv)), ("text rows", slice(nv, rf.n))):
-        check(f"refiner_attention[{layer_idx}] {label}", out[rows], expected[rows], pcc=ATTN_PCC, rmse=ATTN_RMSE,
+        check(f"refiner_attention[{layer_idx}] {label}", out[rows], expected[rows], pcc=FLOOR_PCC, rmse=FLOOR_RMSE,
               asserted=False)  # fmt: skip
-    check(f"refiner_attention[{layer_idx}]", out, expected, pcc=ATTN_PCC, rmse=ATTN_RMSE, tokens=rf.n, lowered=True)
+    check(f"refiner_attention[{layer_idx}]", out, expected, pcc=FLOOR_PCC, rmse=FLOOR_RMSE, tokens=rf.n, lowered=True)
 
 
 @GALAXY
@@ -256,7 +213,7 @@ def test_refiner_mlp(mesh_device, layer_idx):
 @pytest.mark.parametrize("layer_idx", [pytest.param(0, id="mm-bf16-in"), pytest.param(2, id="single-fp32-in")])
 def test_refiner_layer(mesh_device, layer_idx):
     torch_layer, layer, rf, gen = _layers(mesh_device, layer_idx, 80 + layer_idx)
-    x = _structured_hidden(rf.n, tr.HIDDEN, gen)
+    x = structured_hidden(rf.n, tr.HIDDEN, gen)
     in_dtype = ttnn.bfloat16 if layer_idx == 0 else ttnn.float32
     if layer_idx == 0:
         x = x.bfloat16()
@@ -264,9 +221,9 @@ def test_refiner_layer(mesh_device, layer_idx):
     y, ss = layer(rf.seq.upload(x.float(), in_dtype), None, rf.seq)
     ttnn.deallocate(ss)
     out = rf.seq.download(y)
-    check(f"refiner_layer_update[{layer_idx}]", out - x.float(), expected - x.float(), pcc=ATTN_PCC, rmse=ATTN_RMSE,
+    check(f"refiner_layer_update[{layer_idx}]", out - x.float(), expected - x.float(), pcc=FLOOR_PCC, rmse=FLOOR_RMSE,
           asserted=False, tokens=rf.n)  # fmt: skip
-    check(f"refiner_layer[{layer_idx}]", out, expected, pcc=ATTN_PCC, rmse=ATTN_RMSE, tokens=rf.n, lowered=True)
+    check(f"refiner_layer[{layer_idx}]", out, expected, pcc=FLOOR_PCC, rmse=FLOOR_RMSE, tokens=rf.n, lowered=True)
 
 
 @GALAXY
@@ -284,12 +241,12 @@ def test_side_merge(mesh_device, ts):
     st = torch.zeros(sp, H, ts, 64, dtype=torch.bfloat16)
     st[..., 0] = m
     st[..., 32] = l
-    g = _replicated(mesh_device, torch.cat([O, st], dim=-1).reshape(1, sp * H, ts, D + 64))
+    g = replicated(mesh_device, torch.cat([O, st], dim=-1).reshape(1, sp * H, ts, D + 64))
     md, ld = m.double(), l.double()
     mg = torch.where(ld > 0, md, md - 1e30)
     w = ld * torch.exp(scale * (mg - mg.max(dim=0, keepdim=True).values))
     expected = (O.double() * w[..., None]).sum(0) / w.sum(0)[..., None]
-    out = _device0(side_merge(g, H, scale))[0]
+    out = device0(side_merge(g, H, scale)).double()[0]
     assert torch.isfinite(out).all()
     check(f"side_merge[{ts}]", out, expected, pcc=0.99999, rmse=0.005)
     assert (out - expected).abs().max() <= expected.abs().max() / 128
@@ -302,11 +259,11 @@ def test_add_sumsq(mesh_device):
     rows, c = 2048, tr.HIDDEN
     x = torch.randn(1, 1, rows, c, generator=gen) * 3
     d = torch.randn(1, 1, rows, c, generator=gen).bfloat16()
-    h, ss = add_sumsq(_replicated(mesh_device, x, ttnn.float32), _replicated(mesh_device, d))
+    h, ss = add_sumsq(replicated(mesh_device, x, ttnn.float32), replicated(mesh_device, d))
     want = x.float() + d.float()
-    assert torch.equal(_device0(h).float(), want)
+    assert torch.equal(device0(h).float(), want)
     expected = want.double().pow(2).sum(-1)
-    got = _device0(ss)[..., 0]
+    got = device0(ss).double()[..., 0]
     assert ((got - expected).abs() / expected).max() < 1e-4
 
 
@@ -319,11 +276,13 @@ def test_up_gate_swiglu(mesh_device, rows, n):
     gen = torch.Generator().manual_seed(67)
     x = torch.randn(1, 1, rows, k, generator=gen).bfloat16()
     w = (torch.randn(1, 1, k, 2 * n, generator=gen) * (6.0 / k**0.5)).bfloat16()  # outputs well past the +-7 clamps
-    xd, wd = _replicated(mesh_device, x), _replicated(mesh_device, w)
+    xd, wd = replicated(mesh_device, x), replicated(mesh_device, w)
     comp = hifi4(mesh_device)
     wil = interleave_pairs(wd)
     nt = n // 32
-    assert torch.equal(_device0(wil)[0, 0], w.double()[0, 0].view(k, 2, nt, 32).permute(0, 2, 1, 3).reshape(k, 2 * n))
+    assert torch.equal(
+        device0(wil).double()[0, 0], w.double()[0, 0].view(k, 2, nt, 32).permute(0, 2, 1, 3).reshape(k, 2 * n)
+    )
     config = ttnn.MinimalMatmulConfig(M_block_size=8, K_block_size=8, N_block_size=8, subblock_h=2, subblock_w=2,
                                       compute_with_storage_grid_size=ttnn.CoreCoord(12, 10))  # fmt: skip
     fused = ttnn.experimental.minimal_matmul(input_tensor=xd, weight_tensor=wil, config=config,
@@ -333,7 +292,7 @@ def test_up_gate_swiglu(mesh_device, rows, n):
     y = x.double()[0, 0] @ w.double()[0, 0]
     gt = y[:, :n].clamp(max=7.0)
     expected = gt * torch.sigmoid(1.702 * gt) * (y[:, n:].clamp(-7.0, 7.0) + 1)
-    f, u = _device0(fused)[0, 0], _device0(unfused)[0, 0]
+    f, u = device0(fused).double()[0, 0], device0(unfused).double()[0, 0]
     assert torch.isfinite(f).all()
     check(f"up_gate_swiglu[{rows}x{n}] fused", f, expected, pcc=0.99999, rmse=BF16_RMSE)
     check(f"up_gate_swiglu[{rows}x{n}] unfused", u, expected, pcc=0.99999, rmse=BF16_RMSE, asserted=False)

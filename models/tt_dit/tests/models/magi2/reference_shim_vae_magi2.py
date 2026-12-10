@@ -28,7 +28,7 @@ import pytest
 import torch
 
 
-def _code_dir() -> str:
+def code_dir() -> str:
     path = os.environ.get("MAGI2_CODE")
     if not path or not os.path.isdir(os.path.join(path, "inference", "model")):
         pytest.fail(f"MAGI2_CODE must point at the MAGI-2 code checkout (got {path!r})")
@@ -87,7 +87,7 @@ def import_reference(name: str) -> types.ModuleType:
     """`inference.model.<name>` from $MAGI2_CODE, e.g. "turbo_vaed", "sa_audio_vae", "vae2_2"."""
     if not name.isidentifier():
         raise ValueError(f"not a module name: {name!r}")
-    code = _code_dir()
+    code = code_dir()
     if code not in sys.path:
         sys.path.insert(0, code)
     _install_magi_compiler_stub()

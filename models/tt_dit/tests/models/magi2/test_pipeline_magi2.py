@@ -10,8 +10,10 @@ Run: MAGI2_CKPT=<sand-ai/MAGI-2-preview dir> MAGI2_TEXT_ENCODER=<Qwen3.5-27B dir
 
 from __future__ import annotations
 
+import importlib
 import os
 import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -26,6 +28,9 @@ from models.tt_dit.pipelines.magi2.pipeline_magi2 import (
     flow_unipc_scheduler,
     set_flow_timesteps,
 )
+from models.tt_dit.tests.models.magi2.common import checkpoint_dir
+from models.tt_dit.tests.models.magi2.reference_shim_magi2 import stub_module
+from models.tt_dit.tests.models.magi2.reference_shim_vae_magi2 import code_dir
 from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
 # The model is trained on long structured captions (the reference's prompt-enhancement format: global caption, shot and
@@ -53,13 +58,6 @@ MESH_REFINER = pytest.mark.parametrize(
     [pytest.param((4, 8), {**_MESH_PARAMS, "l1_small_size": 0}, id="4x8")],
     indirect=True,
 )
-
-
-def checkpoint_dir() -> str:
-    ckpt = os.environ.get("MAGI2_CKPT")
-    if not ckpt:
-        pytest.skip("set MAGI2_CKPT to the sand-ai/MAGI-2-preview checkpoint directory")
-    return ckpt
 
 
 def _output_dir(tmp_path, name: str) -> str:
@@ -179,16 +177,23 @@ def test_pipeline_magi2_refined(mesh_device, tmp_path):
 
 
 def _reference_scheduler_class():
-    """sampler.FlowUniPCMultistepScheduler: the scheduler section of the reference file (it needs only diffusers);
-    the rest of sampler.py imports MAGI's distributed infrastructure."""
-    from models.tt_dit.tests.models.magi2.reference_shim_vae_magi2 import _code_dir
-
-    with open(os.path.join(_code_dir(), "inference", "pipeline", "sampler.py")) as f:
-        src = f.read()
-    marker = "# -----------------------------------------------------------------------------\n# Flow UniPC scheduler"
-    ns: dict = {"__name__": "magi2_reference_sampler"}
-    exec(compile(src[src.index(marker) :], "sampler.py", "exec"), ns)
-    return ns["FlowUniPCMultistepScheduler"]
+    """sampler.FlowUniPCMultistepScheduler from $MAGI2_CODE. It needs only diffusers; the imports sampler.py makes for
+    Magi2PreviewSampler (torch.distributed, the data proxy) are stubbed while it is imported, and sys.modules / sys.path
+    are restored afterwards."""
+    is_inference = lambda name: name == "inference" or name.startswith("inference.")  # noqa: E731
+    saved_modules = {k: v for k, v in sys.modules.items() if is_inference(k)}
+    saved_path = list(sys.path)
+    sys.path.insert(0, code_dir())
+    try:
+        stub_module("inference.infra.distributed", psm=None)
+        stub_module("inference.pipeline.preview_data_proxy", CFGConfig=None, Magi2DataProxy=None, ModelInput=None,
+                SamplerInput=None)  # fmt: skip
+        return importlib.import_module("inference.pipeline.sampler").FlowUniPCMultistepScheduler
+    finally:
+        sys.path[:] = saved_path
+        for k in [k for k in sys.modules if is_inference(k)]:
+            del sys.modules[k]
+        sys.modules.update(saved_modules)
 
 
 def test_scheduler_matches_reference():

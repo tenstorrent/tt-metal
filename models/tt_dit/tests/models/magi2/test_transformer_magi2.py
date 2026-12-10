@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from loguru import logger
 
 import ttnn
 from models.tt_dit.models.transformers.magi2 import layers_magi2 as lm
@@ -46,57 +47,46 @@ from models.tt_dit.models.transformers.magi2.mhc_stats import (
     mhc_post_stats,
     mhc_stats,
 )
+from models.tt_dit.models.transformers.magi2.moe_magi2 import MultiHeadMoELayer
 from models.tt_dit.models.transformers.magi2.ops_magi2 import MHCSinkhorn
-from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.tests.models.magi2 import reference_shim_magi2 as shim
-from models.tt_dit.tests.models.magi2.common import device_topk
-from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import checkpoint_dir
+from models.tt_dit.tests.models.magi2.common import (
+    BF16,
+    BF16_PCC,
+    FLOOR,
+    FP32,
+    FULL_SIZE,
+    GALAXY,
+    SP_AXIS,
+    check,
+    checkpoint_dir,
+    device0,
+    mesh_layout,
+    replicated,
+    run_with_routing,
+    structured_hidden,
+    tie_k_to_q,
+)
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
 from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
-GALAXY = pytest.mark.parametrize(
-    ("mesh_device", "device_params"),
-    [pytest.param((4, 8), ring_params_8k_req_exact_devices, id="4x8")],
-    indirect=True,
-)
 GALAXY_TRACE = pytest.mark.parametrize(
     ("mesh_device", "device_params"),
     [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 64_000_000}, id="4x8")],
     indirect=True,
 )
-FULL_SIZE = pytest.mark.skipif(os.environ.get("MAGI2_FULL_SIZE") != "1", reason="full size: MAGI2_FULL_SIZE=1")
-SP_AXIS, TP_AXIS, NUM_LINKS = 1, 0, 2
-BF16 = dict(pcc=0.9999, relative_rmse=0.01)
-FP32 = dict(pcc=0.99999, relative_rmse=0.005)
-ATTN = dict(pcc=0.9998, relative_rmse=0.02)
+# The routed experts at HiFi2 put the MoE layer's error above the bf16 modules' 1 % bar.
+MOE_RMSE = 0.015
 PREVIEW_VIDEO, PREVIEW_AUDIO, PREVIEW_TEXT = (8, 16, 28), 250, 98
 REAL_LAYERS = (0, 2, 39)  # multi-modality dense, MoE, last
-
-
-def _layout(mesh_device) -> lm.MeshLayout:
-    ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Ring)
-    return lm.MeshLayout(mesh_device, ccl, SP_AXIS, TP_AXIS)
-
-
-def _rep(mesh_device, a: torch.Tensor, dtype=ttnn.bfloat16) -> ttnn.Tensor:
-    """Host [..., R, C] -> replicated [1, 1, R, C] (or the 4D shape as given) device tensor."""
-    a = a.bfloat16() if dtype == ttnn.bfloat16 else a.float()
-    shape = list(a.shape) if a.dim() == 4 else [1] * (4 - a.dim()) + list(a.shape)
-    return ttnn.from_torch(a.reshape(shape), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device,
-                           mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))  # fmt: skip
-
-
-def _host(t: ttnn.Tensor) -> torch.Tensor:
-    """Device 0's shard."""
-    return ttnn.to_torch(ttnn.get_device_tensors(t)[0])
 
 
 def _bitwise(a, b) -> None:
     """Device 0's shards of a and b (tensors or equal-length tuples) bit-identical."""
     pairs = list(zip(a, b)) if isinstance(a, (tuple, list)) else [(a, b)]
     for i, (x, y) in enumerate(pairs):
-        x, y = _host(x).contiguous(), _host(y).contiguous()
+        x, y = device0(x).contiguous(), device0(y).contiguous()
         assert list(x.shape) == list(y.shape) and x.dtype == y.dtype, (i, x.shape, y.shape, x.dtype, y.dtype)
         view = torch.int16 if x.dtype == torch.bfloat16 else torch.int32
         differ = int((x.view(view) != y.view(view)).sum())
@@ -108,50 +98,10 @@ def _line_coords(n: int) -> torch.Tensor:
     return torch.stack([t, z, z, torch.full((n,), float(n)), z + 1, z + 1, torch.full((n,), float(n)), z + 1, z + 1], 1)
 
 
-def _structured_hidden(n: int, width: int, gen: torch.Generator, rank: int = 32, noise: float = 0.3) -> torch.Tensor:
-    z = torch.randn(n, rank, generator=gen) / math.sqrt(rank)
-    return z @ torch.randn(rank, width, generator=gen) + noise * torch.randn(n, width, generator=gen)
-
-
-def _tie_k_to_q(linear_qkv: torch.nn.Module, num_modality: int, gen, noise=0.15) -> None:
-    """k projection := q projection plus noise: peaked attention."""
-    d, h = tm.HEAD_DIM, tm.HEADS
-    with torch.no_grad():
-        w = linear_qkv.weight.view(num_modality, 3 * h * d, -1)
-        src = w[:, : h * d].float()
-        w[:, h * d : 2 * h * d] = (src + noise * src.std() * torch.randn(src.shape, generator=gen)).to(w.dtype)
-
-
-def _run_with_routing(core: torch.nn.Module, run, indices: torch.Tensor | None = None):
-    """Runs `run()` with the reference CoreMultiHeadMoE `core` routing on its own (indices None) or with the given
-    expert choice and the reference's probabilities for it. Returns (output, the indices used)."""
-    orig, used = type(core)._route, {}
-
-    def route(x_heads):
-        if indices is None:
-            probs, idx = orig(core, x_heads)
-        else:
-            h = x_heads.size(1)
-            gate = core.gate.view(h, core.num_experts, core.d_head).float()
-            scores = torch.sigmoid(torch.einsum("shd,hed->hse", x_heads.float(), gate))
-            idx = indices
-            probs = F.normalize(scores.gather(-1, idx), p=1, dim=-1, eps=1e-12) * core.config.route_scale
-        used["idx"] = idx
-        return probs, idx
-
-    core._route = route
-    try:
-        with torch.no_grad():
-            out = run()
-    finally:
-        del core._route
-    return out, used["idx"]
-
-
 def _ref_layer(P, layer_idx: int, gen: torch.Generator) -> torch.nn.Module:
     layer = P.TransformerLayer(shim.preview_config(), layer_idx).eval()
     shim.randomize_(layer, gen)
-    _tie_k_to_q(layer.attention.linear_qkv, 3 if layer_idx in tm.MM_LAYERS else 1, gen)
+    tie_k_to_q(layer.attention.linear_qkv, 3 if layer_idx in tm.MM_LAYERS else 1, tm.HEADS, tm.HEADS, gen)
     return layer
 
 
@@ -254,10 +204,10 @@ def test_preview_attention(mesh_device, layer_idx, softmax):
     nm = 3 if layer_idx in tm.MM_LAYERS else 1
     torch_attn = P.TransformerLayer(shim.preview_config(), layer_idx).attention.eval()
     shim.randomize_(torch_attn, gen)
-    _tie_k_to_q(torch_attn.linear_qkv, nm, gen)
-    layout = _layout(mesh_device)
+    tie_k_to_q(torch_attn.linear_qkv, nm, tm.HEADS, tm.HEADS, gen)
+    layout = mesh_layout(mesh_device)
     tok = PreviewTokens(layout)
-    x = _structured_hidden(tok.n, tm.HIDDEN, gen).bfloat16()
+    x = structured_hidden(tok.n, tm.HIDDEN, gen).bfloat16()
     expected = tok.call_ref(lambda h: torch_attn(h, tok.rope_ref, tok.varlen, tok.dispatcher, torch.tensor([tok.n])), x)
 
     attn = tm.PreviewAttention(layout, num_modality=nm)
@@ -268,7 +218,7 @@ def test_preview_attention(mesh_device, layer_idx, softmax):
         assert attn.fixed_max is not None, "score bound above FIXED_MAX_LIMIT"
     xn = attn.pre_norm.fused(tok.to_device(x), tok.masks if nm > 1 else None, dtype=ttnn.bfloat16)
     out = tok.to_host(attn(xn, tok.rope, tok.masks, tok.n))
-    assert_quality(expected, out, **ATTN)
+    assert_quality(expected, out, **FLOOR)
 
 
 @GALAXY
@@ -278,7 +228,7 @@ def test_preview_mlp(mesh_device):
     gen = torch.Generator().manual_seed(20)
     torch_mlp = P.TransformerLayer(shim.preview_config(), 0).mlp.eval()
     shim.randomize_(torch_mlp, gen)
-    layout = _layout(mesh_device)
+    layout = mesh_layout(mesh_device)
     tok = PreviewTokens(layout)
     x = torch.randn(tok.n, tm.HIDDEN, generator=gen).bfloat16()
     expected = tok.call_ref(lambda h: torch_mlp(h, tok.dispatcher), x)
@@ -286,6 +236,48 @@ def test_preview_mlp(mesh_device):
     mlp.load_torch_state_dict(torch_mlp.state_dict())
     xn = mlp.pre_norm.fused(tok.to_device(x), tok.masks, dtype=ttnn.bfloat16)
     assert_quality(expected, tok.to_host(mlp(xn, tok.masks)), **BF16)
+
+
+def device_topk(moe, n: int) -> torch.Tensor:
+    """The routed experts' (CoreMultiHeadMoE) last top-k choice as [heads, n, k], expert ids within each head."""
+    lay = moe.layout
+    routing = tensor.to_torch(moe.last_routing, mesh_axes=[lay.tp_axis, lay.sp_axis, None])
+    return routing[:, :n, : moe.top_k].to(torch.int64) % moe.num_experts
+
+
+@GALAXY
+@pytest.mark.timeout(1800)
+def test_moe_layer(mesh_device):
+    """Near-tied 6th / 7th experts can flip (the router input's bf16 rounding differs from CPU), so the output is
+    checked against the reference fed the device's expert choice."""
+    P, _ = shim.load()
+    gen = torch.Generator().manual_seed(30)
+    torch_moe = P.TransformerLayer(shim.preview_config(), 2).mlp.eval()
+    shim.randomize_(torch_moe, gen)
+    tok = PreviewTokens(mesh_layout(mesh_device))
+    x = torch.randn(tok.n, tm.HIDDEN, generator=gen).bfloat16()
+    moe = MultiHeadMoELayer(tok.layout)
+    moe.load_torch_state_dict(torch_moe.state_dict())
+    xn = moe.pre_norm.fused(tok.to_device(x), tok.masks, dtype=ttnn.bfloat16)
+    out = tok.to_host(moe(xn, tok.masks))
+    dev_idx = device_topk(moe.moe_mlp, tok.n)
+    run = lambda: tok.call_ref(lambda h: torch_moe(h, tok.dispatcher), x)  # noqa: E731
+    independent, ref_idx = run_with_routing(torch_moe.moe_mlp, run)  # the reference routes in permuted order
+    given, _ = run_with_routing(torch_moe.moe_mlp, run, dev_idx[:, tok.perm])
+    # the fraction of (head, token) whose top-k sets are equal
+    agreement = (dev_idx.sort(-1).values == ref_idx[:, tok.inv].sort(-1).values).all(-1).float().mean().item()
+    logger.info(f"top-6 sets equal to the reference's for {agreement:.5f} of (head, token)")
+    check("moe_layer_independent_routing", out, independent, pcc=BF16_PCC, rmse=MOE_RMSE, asserted=False,
+          agreement=agreement)  # fmt: skip
+    check("moe_layer", out, given, pcc=BF16_PCC, rmse=MOE_RMSE, tokens=tok.n, agreement=agreement)
+    assert agreement >= 0.99, agreement
+
+    moe.moe_mlp.set_low_precision()
+    out_lp = tok.to_host(moe(xn, tok.masks))
+    assert torch.equal(
+        device_topk(moe.moe_mlp, tok.n), dev_idx
+    ), "the routing must not depend on the experts' precision"
+    check("moe_layer_lp_experts", out_lp, given, pcc=0.999, rmse=0.05, tokens=tok.n)
 
 
 @GALAXY
@@ -296,19 +288,19 @@ def test_preview_layer(mesh_device, layer_idx):
     P, _ = shim.load()
     gen = torch.Generator().manual_seed(40 + layer_idx)
     torch_layer = _ref_layer(P, layer_idx, gen)
-    layout = _layout(mesh_device)
+    layout = mesh_layout(mesh_device)
     tok = PreviewTokens(layout)
-    s = _structured_hidden(tok.n, tm.HIDDEN * tm.MHC_STREAMS, gen).bfloat16()
+    s = structured_hidden(tok.n, tm.HIDDEN * tm.MHC_STREAMS, gen).bfloat16()
     layer = tm.PreviewLayer(layout, layer_idx)
     layer.load_torch_state_dict(torch_layer.state_dict())
     out = tok.to_host(layer(tok.to_device(s), tok.rope, tok.masks, tok.n))
     run = lambda: tok.call_layer(torch_layer, s)  # noqa: E731
     if layer_idx in tm.MOE_LAYERS:
         dev_idx = device_topk(layer.mlp.moe_mlp, tok.n)
-        expected, _ = _run_with_routing(torch_layer.mlp.moe_mlp, run, dev_idx[:, tok.perm])
+        expected, _ = run_with_routing(torch_layer.mlp.moe_mlp, run, dev_idx[:, tok.perm])
     else:
         expected = run()
-    assert_quality(expected, out, **ATTN)
+    assert_quality(expected, out, **FLOOR)
 
 
 @GALAXY
@@ -317,17 +309,17 @@ def test_preview_block(mesh_device):
     """MoE: vs the reference fed the device's expert choice."""
     P, _ = shim.load()
     gen = torch.Generator().manual_seed(72)
-    layout = _layout(mesh_device)
+    layout = mesh_layout(mesh_device)
     tok = PreviewTokens(layout)
     block = tm.PreviewBlock(layout, [1, 2])
     ref_layers = [_ref_layer(P, i, gen) for i in (1, 2)]
     for layer, ref_layer in zip(block.layers, ref_layers):
         layer.load_torch_state_dict(ref_layer.state_dict())
-    s = _structured_hidden(tok.n, tm.HIDDEN * tm.MHC_STREAMS, gen).bfloat16()
+    s = structured_hidden(tok.n, tm.HIDDEN * tm.MHC_STREAMS, gen).bfloat16()
     out = tok.to_host(block(tok.to_device(s), tok.rope, tok.masks, tok.n))
     dev_idx = device_topk(list(block.layers)[1].mlp.moe_mlp, tok.n)
     s1 = tok.call_layer(ref_layers[0], s).bfloat16()
-    expected, _ = _run_with_routing(ref_layers[1].mlp.moe_mlp, lambda: tok.call_layer(ref_layers[1], s1),
+    expected, _ = run_with_routing(ref_layers[1].mlp.moe_mlp, lambda: tok.call_layer(ref_layers[1], s1),
                                     dev_idx[:, tok.perm])  # fmt: skip
     # two layers carry two attention floors
     assert_quality(expected, out, pcc=0.9997, relative_rmse=0.025)
@@ -341,7 +333,7 @@ def test_preview_adapters(mesh_device):
     torch_pre, torch_post = P.PreAdapter(_adapter_config(P)).eval(), P.PostAdapter(_adapter_config(P)).eval()
     shim.randomize_(torch_pre, gen)
     shim.randomize_(torch_post, gen)
-    layout = _layout(mesh_device)
+    layout = mesh_layout(mesh_device)
     tok = PreviewTokens(layout)
     x = torch.zeros(tok.n, 5120)
     x[tok.video_idx, :48] = torch.randn(len(tok.video_idx), 48, generator=gen)
@@ -366,7 +358,7 @@ def test_preview_adapters(mesh_device):
 def test_preview_model(mesh_device):
     P, _ = shim.load()
     gen = torch.Generator().manual_seed(60)
-    layout = _layout(mesh_device)
+    layout = mesh_layout(mesh_device)
     acfg = _adapter_config(P)
     ref_pre, ref_post = P.PreAdapter(acfg).eval(), P.PostAdapter(acfg).eval()
     shim.randomize_(ref_pre, gen)
@@ -396,7 +388,7 @@ def test_preview_model(mesh_device):
 
     out = model.forward(seqs[0], text_rows[0], video, audio, t)
     for e, o in zip(expected, out):
-        assert_quality(e, o, **ATTN)
+        assert_quality(e, o, **FLOOR)
 
     singles = [out] + [model.forward(seqs[1], text_rows[1], video, audio, t)]
     pair = tm.PreviewSequencePair(*seqs)
@@ -422,19 +414,19 @@ def test_mhc_stats(mesh_device):
     gen = torch.Generator().manual_seed(82)
     n, k = tm.MHC_STREAMS, tm.HIDDEN * tm.MHC_STREAMS
     compute = lm.hifi4(mesh_device)
-    host = lambda a: _host(a).double()  # noqa: E731
+    host = lambda a: device0(a).double()  # noqa: E731
     for t in (928, 1856):
         s = (torch.randn(t, k, generator=gen) * torch.exp(torch.randn(t, 1, generator=gen))).bfloat16()
-        sd = _rep(mesh_device, s)
+        sd = replicated(mesh_device, s)
         y, res = (torch.randn(t, k // n, generator=gen) * 2), torch.rand(t, n * n, generator=gen) ** 2
         hp = torch.rand(t, 2 * n + n * n, generator=gen) * 2
-        yd, resd, hpd = _rep(mesh_device, y), _rep(mesh_device, res), _rep(mesh_device, hp)
+        yd, resd, hpd = replicated(mesh_device, y), replicated(mesh_device, res), replicated(mesh_device, hp)
         for w in (24, 96):
             phi = torch.randn(k, w, generator=gen) / 100
-            phid = _rep(mesh_device, phi, ttnn.float32)
+            phid = replicated(mesh_device, phi, ttnn.float32)
             p_mm = host(lm.matmul(sd, phid, dtype=ttnn.float32, compute=compute)).reshape(t, -1)[:, :w]
 
-            def check(streams, ss, p, mm_rel):
+            def check_stats(streams, ss, p, mm_rel):
                 s64 = streams.double()
                 ss_ref, p_ref, scale = (s64**2).sum(-1), s64 @ phi.double(), s64.abs() @ phi.double().abs()
                 ss_rel = ((host(ss).reshape(-1)[:t] - ss_ref).abs() / ss_ref).max().item()
@@ -443,11 +435,11 @@ def test_mhc_stats(mesh_device):
 
             s64 = s.double()
             mm_rel = ((p_mm - s64 @ phi.double()).abs() / (s64.abs() @ phi.double().abs())).max().item()
-            check(s, *mhc_stats(sd, phid), mm_rel)
+            check_stats(s, *mhc_stats(sd, phid), mm_rel)
 
             new, ss2, p2 = mhc_post_stats(sd, resd, yd, hpd, phid, post_off=n, n=n)
             _bitwise(new, mhc_mix(sd, resd, n, y=yd, post=hpd, n_out=n, post_off=n))
-            check(_host(new).reshape(t, k), ss2, p2, mm_rel)
+            check_stats(device0(new).reshape(t, k), ss2, p2, mm_rel)
 
 
 @GALAXY
@@ -455,7 +447,7 @@ def test_mhc_stats(mesh_device):
 def test_mhc_coef(mesh_device):
     gen = torch.Generator().manual_seed(84)
     n, dim, eps, w = tm.MHC_STREAMS, tm.HIDDEN * tm.MHC_STREAMS, 1e-6, 24
-    put = lambda a: _rep(mesh_device, a, ttnn.float32)  # noqa: E731
+    put = lambda a: replicated(mesh_device, a, ttnn.float32)  # noqa: E731
     scale, bias, factor = torch.zeros(w), torch.zeros(w), torch.ones(w)
     scale[:8] = torch.rand(8, generator=gen) * 0.02
     bias[:8] = torch.randn(8, generator=gen)
@@ -473,7 +465,7 @@ def test_mhc_coef(mesh_device):
         logits = ttnn.pad(ttnn.slice(h_ref, [0, 0, 0, 2 * n], [1, 1, r, w]), [(0, 0), (0, 0), (0, 0), (0, 16)], 0.0)
         hr_ref = ttnn.add(ttnn.multiply(logits, sk.scale), sk.bias)
         _bitwise((h, hp), (h_ref, hp_ref))
-        a, b = _host(hr)[..., :16].contiguous(), _host(hr_ref)[..., :16].contiguous()
+        a, b = device0(hr)[..., :16].contiguous(), device0(hr_ref)[..., :16].contiguous()
         assert torch.equal(a.view(torch.int32), b.view(torch.int32)), (r, (a - b).abs().max())
 
         modality = torch.randint(-1, 3, (r,), generator=gen)
@@ -482,12 +474,12 @@ def test_mhc_coef(mesh_device):
         sel = lm.select_rows([ttnn.slice(p3, [0, 0, 0, 32 * m], [1, 1, r, 32 * m + w]) for m in range(3)], masks)
         _bitwise(mhc_coef(ss, p3, consts, masks=masks, width=w), mhc_coef(ss, sel, consts))
 
-        xs = _rep(
+        xs = replicated(
             mesh_device, torch.randn(r, n * tm.HIDDEN, generator=gen) * torch.exp(torch.randn(r, 1, generator=gen))
         )
-        ys = _rep(mesh_device, torch.randn(r, tm.HIDDEN, generator=gen) * 4)
-        res = _rep(mesh_device, torch.rand(r, n * n, generator=gen) ** 3 - 0.1)
-        hps = _rep(mesh_device, torch.rand(r, w, generator=gen) * 2)
+        ys = replicated(mesh_device, torch.randn(r, tm.HIDDEN, generator=gen) * 4)
+        res = replicated(mesh_device, torch.rand(r, n * n, generator=gen) ** 3 - 0.1)
+        hps = replicated(mesh_device, torch.rand(r, w, generator=gen) * 2)
         phi = put(torch.randn(n * tm.HIDDEN, w, generator=gen) / 100)
         # the finish op and mhc_fincoef both consume the partials: one deferred pass each
         pending = [mhc_post_stats(xs, res, ys, hps, phi, post_off=n, n=n, defer=True)[1] for _ in range(2)]
@@ -505,9 +497,9 @@ def test_mhc_mix(mesh_device, post):
     y = (torch.randn(t, c, generator=gen) * 2).bfloat16()
     comb = torch.rand(t, n * n if post else n, generator=gen).bfloat16()
     hp = (2 * torch.rand(t, n, generator=gen)).bfloat16()
-    dev = lambda a: _rep(mesh_device, a)  # noqa: E731
+    dev = lambda a: replicated(mesh_device, a)  # noqa: E731
     out = mhc_mix(dev(x), dev(comb), n, y=dev(y), post=dev(hp)) if post else mhc_mix(dev(x), dev(comb), n)
-    got = _host(out).float().reshape(t, -1)
+    got = device0(out).float().reshape(t, -1)
     xs = x.double().view(t, n, c)
     if post:
         exp = (
@@ -533,18 +525,18 @@ def test_mhc_mix_sk(mesh_device):
     for t in (928, 1888):
         xh = torch.randn(t, n * c, generator=gen) * torch.exp(torch.randn(t, 1, generator=gen) * 2)
         xh[-21:] = 0.0  # padding rows
-        xs = _rep(mesh_device, xh)
-        hpre = _rep(mesh_device, torch.rand(t, 24, generator=gen) * 2)
+        xs = replicated(mesh_device, xh)
+        hpre = replicated(mesh_device, torch.rand(t, 24, generator=gen) * 2)
         hr_h = torch.zeros(t, 32)
         hr_h[:, :16] = torch.randn(t, 16, generator=gen) * 3
-        hr = _rep(mesh_device, hr_h, ttnn.float32)
+        hr = replicated(mesh_device, hr_h, ttnn.float32)
         mx = ttnn.max(hr, dim=-1, keepdim=True)
         mix, h_res = mhc_mix_sk(xs, hpre, n, hr, mx, sk_id.col_sum, sk_id.row_sum, sk_id.num_iters, sk_id.eps, n * n,
                                 tm.SINKHORN_CORES)  # fmt: skip
         _bitwise(mix, mhc_mix(xs, hpre, n, n_out=1))
         _bitwise(h_res, ttnn.typecast(sk_id(hr), ttnn.bfloat16))
         expected = ref_ops.sinkhorn_knopp_affine(hr_h[:, :16].view(t, n, n), 1.0, torch.zeros(n, n), 1.0)
-        got = _host(h_res).float().reshape(t, -1)[:, :16].view(t, n, n)
+        got = device0(h_res).float().reshape(t, -1)[:, :16].view(t, n, n)
         assert_quality(expected, got, **BF16)
         # rows end normalised; columns only as far as the reference's iterations take them
         assert (got.sum(-1) - 1).abs().max() < 2e-2
@@ -557,7 +549,7 @@ def test_mhc_mix_sk(mesh_device):
 def test_mhc_determinism(mesh_device, rows):
     gen = torch.Generator().manual_seed(79)
     t, c, n = rows, tm.HIDDEN, tm.MHC_STREAMS
-    dev = lambda a, dtype=ttnn.bfloat16: _rep(mesh_device, a, dtype)  # noqa: E731
+    dev = lambda a, dtype=ttnn.bfloat16: replicated(mesh_device, a, dtype)  # noqa: E731
     x, y = dev(torch.randn(t, n * c, generator=gen)), dev(torch.randn(t, c, generator=gen))
     res, post = dev(torch.rand(t, n * n, generator=gen)), dev(torch.rand(t, n, generator=gen))
     pre = dev(torch.rand(t, 24, generator=gen))
@@ -594,7 +586,7 @@ def test_row_sumsq(mesh_device):
     for shape in ((1, 1, 930, 12288), (1, 1, 930, 3072), (1, 4, 930, 128)):
         x = (torch.randn(*shape, generator=gen) * torch.rand(*shape[:-1], 1, generator=gen) * 3).bfloat16()
         expected = (x.double() ** 2).sum(-1, keepdim=True)
-        got = _host(row_sumsq(_rep(mesh_device, x))).double().view(expected.shape)
+        got = device0(row_sumsq(replicated(mesh_device, x))).double().view(expected.shape)
         rel = ((got - expected).abs() / expected).max().item()
         assert rel <= 1e-6, (shape, rel)
 
@@ -613,7 +605,7 @@ def _norm_ttnn(x: ttnn.Tensor, norm: lm.MultiModalityRMSNorm, masks, dtype) -> t
 @pytest.mark.timeout(900)
 def test_norm_rope_kernels(mesh_device):
     gen = torch.Generator().manual_seed(34)
-    layout = _layout(mesh_device)
+    layout = mesh_layout(mesh_device)
     tok = PreviewTokens(layout)
     sp_axes = [None, None, SP_AXIS, None]
     host = lambda t: tensor.to_torch(t, mesh_axes=sp_axes).float()  # noqa: E731
@@ -656,32 +648,32 @@ def test_kcat_kernels(mesh_device):
     r, c = 1024, 320
     modality = torch.randint(-1, 3, (r,), generator=gen)
     masks_h = [(modality == m).float().view(r, 1) for m in range(3)]
-    masks = [_rep(mesh_device, mk, ttnn.float32) for mk in masks_h]
+    masks = [replicated(mesh_device, mk, ttnn.float32) for mk in masks_h]
     xh = torch.randn(r, c, generator=gen).bfloat16()
-    x = _rep(mesh_device, xh)
+    x = replicated(mesh_device, xh)
     full = torch.cat([xh.float() * mk for mk in masks_h], dim=-1)
-    assert torch.equal(_host(mask_kcat(x, masks)).float().reshape(r, -1), full)
+    assert torch.equal(device0(mask_kcat(x, masks)).float().reshape(r, -1), full)
     n0, d0, d1, n_out = 4, 10, 20, 7
     sel = torch.cat([torch.arange(d0 * 32, (d0 + n0) * 32), torch.arange(d1 * 32, (d1 + n_out - n0) * 32)])
-    got = _host(mask_kcat(x, masks, rows=(n0, d0, d1, n_out))).float().reshape(n_out * 32, -1)
+    got = device0(mask_kcat(x, masks, rows=(n0, d0, d1, n_out))).float().reshape(n_out * 32, -1)
     assert torch.equal(got, full[sel])
 
     dst_h, src_h = torch.randn(r, c, generator=gen).bfloat16(), torch.randn(n_out * 32, c, generator=gen).bfloat16()
-    dst = _rep(mesh_device, dst_h)
-    patch_rows(dst, _rep(mesh_device, src_h), n0, d0, d1)
+    dst = replicated(mesh_device, dst_h)
+    patch_rows(dst, replicated(mesh_device, src_h), n0, d0, d1)
     expected = dst_h.clone()
     expected[sel] = src_h
-    assert torch.equal(_host(dst).reshape(r, c), expected)
+    assert torch.equal(device0(dst).reshape(r, c), expected)
 
     heads, da = 3, 256
     a_h = torch.randn(1, heads, r, da, generator=gen).bfloat16()
     b_h, c_h = torch.randn(r, c, generator=gen).bfloat16(), torch.randn(r, c, generator=gen).bfloat16()
-    got = _host(moe_kcat(_rep(mesh_device, a_h), _rep(mesh_device, b_h), _rep(mesh_device, c_h), masks))
+    got = device0(moe_kcat(*(replicated(mesh_device, t) for t in (a_h, b_h, c_h)), masks))
     expected = torch.cat([a_h[0].permute(1, 0, 2).reshape(r, -1).float(), b_h.float()]
                          + [c_h.float() * mk for mk in masks_h], dim=-1)  # fmt: skip
     assert torch.equal(got.float().reshape(r, -1), expected)
 
-    layout = _layout(mesh_device)
+    layout = mesh_layout(mesh_device)
     tok = PreviewTokens(layout)
     for width, out in ((tm.HIDDEN, 2 * 1280), (768, tm.HIDDEN)):
         lin = lm.MagiLinear(width, out, layout=layout, mode="replicated", num_modality=3)
@@ -711,7 +703,7 @@ def _swiglu7_ttnn(h: ttnn.Tensor) -> ttnn.Tensor:
 @pytest.mark.parametrize("rows", [928, 1888])
 def test_layer_kernels(mesh_device, rows):
     gen = torch.Generator().manual_seed(36)
-    dev = lambda a, dtype=ttnn.bfloat16: _rep(mesh_device, a, dtype)  # noqa: E731
+    dev = lambda a, dtype=ttnn.bfloat16: replicated(mesh_device, a, dtype)  # noqa: E731
     sig = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
 
     for width in (640, 4096):  # shared expert, dense MLP (per device)
@@ -720,7 +712,7 @@ def test_layer_kernels(mesh_device, rows):
         got = swiglu7(h)
         _bitwise(got, _swiglu7_ttnn(h))
         expected = ref_ops.swiglu7_split(h_h[:, : width // 2], h_h[:, width // 2 :])
-        assert_quality(expected, _host(got).float().reshape(rows, -1), **BF16)
+        assert_quality(expected, device0(got).float().reshape(rows, -1), **BF16)
 
     heads, d = 6, tm.HEAD_DIM
     o_h, g_h = torch.randn(rows, heads * d, generator=gen), torch.randn(rows, heads * d, generator=gen) * 3
@@ -824,7 +816,7 @@ class _RealModel:
     def __init__(self, mesh_device):
         self.P, _ = shim.load()
         self.weight_map = tm._safetensors_weight_map(os.path.join(checkpoint_dir(), "preview"))
-        self.layout = _layout(mesh_device)
+        self.layout = mesh_layout(mesh_device)
         self.model = tm.Magi2PreviewTransformer(self.layout, num_layers=0)
         acfg = _adapter_config(self.P)
         self.ref_pre, self.ref_post = self.P.PreAdapter(acfg).eval(), self.P.PostAdapter(acfg).eval()
@@ -849,13 +841,13 @@ class _RealModel:
         run = lambda: rs.layer(ref_layer, s_ref, rope_ref)  # noqa: E731
         if i in tm.MOE_LAYERS:
             core = ref_layer.mlp.moe_mlp
-            given, _ = _run_with_routing(core, run, device_topk(dev_layer.mlp.moe_mlp, seq.n)[:, rs.perm])
-            assert_quality(given.float(), out, **ATTN)
-            ref_out, _ = _run_with_routing(core, run)
+            given, _ = run_with_routing(core, run, device_topk(dev_layer.mlp.moe_mlp, seq.n)[:, rs.perm])
+            assert_quality(given.float(), out, **FLOOR)
+            ref_out, _ = run_with_routing(core, run)
             self.P._magi2_moe_registry.pop(core._moe_key, None)
         else:
             ref_out = run()
-            assert_quality(ref_out.float(), out, **ATTN)
+            assert_quality(ref_out.float(), out, **FLOOR)
         return ref_out.bfloat16(), dev_layer
 
 
@@ -921,5 +913,5 @@ def test_preview_real_step(mesh_device):
         del dev_layer
     expected = rs.post(real.ref_post, s_ref)
     out = seq.to_host(model.post_adapter(s_dev, seq.masks))
-    assert_quality(expected[0], out[rs.video_idx, :48], **ATTN)
-    assert_quality(expected[1], out[rs.audio_idx, :64], **ATTN)
+    assert_quality(expected[0], out[rs.video_idx, :48], **FLOOR)
+    assert_quality(expected[1], out[rs.audio_idx, :64], **FLOOR)
