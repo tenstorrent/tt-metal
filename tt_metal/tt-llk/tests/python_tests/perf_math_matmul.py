@@ -60,7 +60,7 @@ MATMUL_FORMATS = input_output_formats(
     ]
 )
 DEST_SYNC_MODES = [DestSync.Half, DestSync.Full]
-# math_matmul_test.cpp never configures stochastic rounding, so perf holds it at No and does
+# matmul_test.cpp never configures stochastic rounding, so perf holds it at No and does
 # not sweep it.
 STOCHASTIC_ROUNDING_MODES = [StochasticRounding.No]
 PERF_MATMUL_CONFIG_AXES = tuple(
@@ -282,7 +282,7 @@ def test_perf_math_matmul(
     )
 
     configuration = PerfConfig(
-        "sources/math_matmul_test.cpp",
+        "sources/matmul_test.cpp",
         formats,
         run_types=ALL_PERF_RUN_TYPES,
         templates=[
@@ -290,17 +290,14 @@ def test_perf_math_matmul(
             DEST_SYNC(matmul_config.dest_sync),
             THROTTLE_LEVEL(throttle),
             MATMUL_ROW_MOP(row_mop),
-        ],
-        runtimes=[
+            # 128 is 8× faster than the original 1024 and within 0.2% of its
+            # TILE_LOOP mean/median/max on a WH card (counters off).  Every
+            # variant still exceeds MOP_LOOP_MAX (127) so the mop_loops()
+            # factoring path remains exercised.
+            LOOP_FACTOR(128),
             DEST_INDEX(matmul_config.dst_index),
             UNPACK_TRANS_FACES(transpose),
-            UNPACK_TRANS_WITHIN_FACE(transpose),
-            TILE_COUNT(variant_tile_count * num_blocks),
             NUM_BLOCKS(num_blocks),
-            NUM_TILES_IN_BLOCK(
-                matmul_config.tile_dimensions.rt_dim
-                * matmul_config.tile_dimensions.ct_dim
-            ),
             NUM_FACES(
                 num_faces, num_faces_in0, num_faces_in1
             ),  # In0 -> Input A, In1 -> Input B
@@ -310,22 +307,25 @@ def test_perf_math_matmul(
                 partial_b=matmul_config.face_layout_config.partial_face_in1,
                 partial_face_math=matmul_config.face_layout_config.partial_face_math,
             ),
-            CRK_TILE_DIMM(
-                matmul_config.tile_dimensions.ct_dim,
-                matmul_config.tile_dimensions.rt_dim,
-                matmul_config.tile_dimensions.kt_dim,
-            ),
             IN_TILE_DIMS(
                 matmul_config.tile_dimensions.in0_tile_r_dim,
                 matmul_config.tile_dimensions.in0_tile_c_dim,
                 matmul_config.tile_dimensions.in1_tile_r_dim,
                 matmul_config.tile_dimensions.in1_tile_c_dim,
             ),
-            # 128 is 8× faster than the original 1024 and within 0.2% of its
-            # TILE_LOOP mean/median/max on a WH card (counters off).  Every
-            # variant still exceeds MOP_LOOP_MAX (127) so the mop_loops()
-            # factoring path remains exercised.
-            LOOP_FACTOR(128),
+        ],
+        runtimes=[
+            UNPACK_TRANS_WITHIN_FACE(transpose),
+            TILE_COUNT(variant_tile_count * num_blocks),
+            NUM_TILES_IN_BLOCK(
+                matmul_config.tile_dimensions.rt_dim
+                * matmul_config.tile_dimensions.ct_dim
+            ),
+            CRK_TILE_DIMM(
+                matmul_config.tile_dimensions.ct_dim,
+                matmul_config.tile_dimensions.rt_dim,
+                matmul_config.tile_dimensions.kt_dim,
+            ),
         ],
         variant_stimuli=StimuliConfig(
             None,
