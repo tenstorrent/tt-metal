@@ -74,6 +74,7 @@ from ._mesh import (
 )
 
 from . import fsdp
+from . import export
 
 from .sharding import Sharding
 
