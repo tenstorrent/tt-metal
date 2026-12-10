@@ -51,7 +51,9 @@ void kernel_main() {
         sizeof(Local) <= sparse_balance::local_scratch_bytes(q_blocks, max_bins) &&
             sparse_balance::local_scratch_bytes(q_blocks, max_bins) <= sparse_balance::kMaxLocalScratchBytes,
         "the local scratch fits its budget");
+#if !defined(ARCH_WORMHOLE)
     static Local local;
+#endif
     constexpr auto table_args = TensorAccessorArgs<0>();
     constexpr auto partner_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
 
@@ -77,7 +79,17 @@ void kernel_main() {
     cb.reserve_back(1);
     // The factory sizes the CB 64 bytes above the layout for this alignment.
     uint32_t* const base = reinterpret_cast<uint32_t*>((cb.get_write_ptr() + 63) & ~63u);
+#if defined(ARCH_WORMHOLE)
+    // Wormhole's ~2 KB of local data memory cannot hold the scratch at production sizes: it lives in L1 past the layout
+    // (the factory sizes the CB for it), zeroed as static storage would be.
+    ASSERT((layout.words + 16) * sizeof(uint32_t) + sizeof(Local) <= get_local_cb_interface(cb_scratch).fifo_size);
+    Local& local = *reinterpret_cast<Local*>(base + layout.words);
+    for (uint32_t i = 0; i < (sizeof(Local) + 3) / 4; ++i) {
+        reinterpret_cast<volatile uint32_t*>(&local)[i] = 0;
+    }
+#else
     ASSERT((layout.words + 16) * sizeof(uint32_t) <= get_local_cb_interface(cb_scratch).fifo_size);
+#endif
     uint32_t* const tables = base + layout.tables;
 
     // Writer flag: 1 = cost page ready, 2 = partner page ready, 3 = the imports' outputs ready.
