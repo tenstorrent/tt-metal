@@ -58,23 +58,41 @@ holds of under 4 min), pushes them to yyz2-c31u02 `/mnt/raid/smarton/fasth3-t167
   1663; TT Console's LightX2V clip if on record, else 'not known'); arm P under 0.95 or no visible fault on record: one
   paragraph of what is known, no third job. Obligation o569: `ttp obligation progress o569` at least every 2 h.
 
-## State at 02:45 EST (after the 5th compaction)
+## State at 02:58 EST (after the 7th compaction): the chain runs detached, waiting for the lane lock
 
-- `drive1691.py` written: the copy of task 1678's driver plus `PATCH`/`CHUNKS`, `_config`, `_seen`, `_Chunks`, `_patch(tr, rec)`
-  (class-level wrappers keyed by id for to_out, ff2, adaln_proj; the SDPA op wrapper; the three patch groups; restore),
-  the call in `before_step` right before the saver's install, `refusal.json` on any exception of the arm (with
-  `"memory": true|false`), `patch`/`chunks`/`patches` in arm.json. Parses; killscan clean. Arms: arm-S, arm-F, arm-P, arm-Pc.
-- SDPA patch rule (task 1196's): the fidelity in force (`sdpa_matmul_fidelity`, else the compute config's) moves into the
-  compute config, `fp32_dest_acc_en=True`, `sdpa_matmul_fidelity=None`, program config cache cleared: only the accumulation changes.
-- The visible fault from records: `FAULT-1691.md` (no artifact on record; more motion, a push-in, a few grey levels; no
-  TT Console clip of this request on record).
-- Still to write: `job1691.sh`, `chain1691.sh`. No device job yet, no file of this task on any box, no ledger entry yet.
+- Committed: `drive1691.py`, `job1691.sh` (e3c57a0792b4), `chain1691.sh`, `cmp1691.py` (053db987692a, 35857cae6e59),
+  `FAULT-1691.md` (the visible fault from records: no artifact on record; more motion, a push-in, a few grey levels; no
+  TT Console clip of this request on record: not known).
+- Ledger: 8856 (yyz2-d30u08: in/t1691, out/t1691, jobs/t1691-*), 8857 (yyz2-c31u02: fasth3-t1678/dev1691), both to
+  2026-12-17. 8809 renewed to 2026-12-17.
+- Launched 02:54 EST: `ttp detach chain1691` (pid 3559866), log and rc in `tt-project/state/runs/6520/chain1691.{log,rc}`.
+  Staged on the lane (sha256 equal). Job tag `c1210-0754-1`. The lane lock was held by Quad task 15637 since 02:51 EST;
+  the chain waits in its queue (holds of up to 50 min, 8 times). No device job has run yet.
+- The job (one device job, `job1691.sh`): arm-S as served, arm-F (`out,ff`), arm-P (`sdpa,out,ff`), arm-Pc (the same at
+  chunks 128,256, only after a refusal of arm-P with `"retry_chunks": true`). No compare on the lane's host.
+- After the job the chain fetches the small results to `/home/smarton/fasth3/data/t1691/job1`, pulls v00.pt of every arm
+  and the block samples of the rule's arm P (arm-P, else arm-Pc, else arm-F), pushes them to yyz2-c31u02
+  `/mnt/raid/smarton/fasth3-t1678/dev1691`, and runs there at nice 19 on 4 threads: `cmp1691.py` (velocity rows per pool
+  against `in/forward00-fp32.pt`; its SELFCHECK wants arm-S / fp32 = 0.7363 / 0.9042 / 0.9386; python with torch:
+  `/mnt/raid/smarton/fasth3-t1659/cpubf16/venv/bin/python`) and `bin/cmpblk1678.py` (S = task 1678's `dev/arm-S`, the
+  same twin in bytes; P = this job's arm). Tables come to `/home/smarton/fasth3/data/t1691/cmp`
+  (rows.json, rows.txt, blk1691.json, blk1691.txt, cmp.rc). Last log line: `CHAIN1691 done rc=<n>`.
+- A second start of the chain sends no job once the box's DEVICE-JOBS has a line; markers in
+  `/home/smarton/fasth3/data/t1691/marks` let it resume the pulls, pushes and the compare.
 
-## Exact next step
+## Exact next step (the wake)
 
-1. Write `drive1691.py` (copy of `../t1678/drive1678.py`, T1678_ to T1691_, plus the patch code), `job1691.sh`
-   (copy of `../t1678/job1678.sh`: three arms, no compare on the box, at most 2 jobs), `cmp1691.py`, `chain1691.sh`.
-2. `bash -n`, Python parse, `ttp killscan`; commit with tp-commit.
-3. Ledger entries for in/t1691, out/t1691, jobs/t1691-* on yyz2-d30u08 and the compare folder on yyz2-c31u02.
-4. `ttp occupancy yyz2-d30u08 --step test`; `ttp detach chain1691 --idle-ok "waits on the yyz2-d30u08 lock" -- bash
-   tt-project/t1691/chain1691.sh`; hand off `waiting`, light tier.
+1. `tail -n 30 tt-project/state/runs/6520/chain1691.log`; `cat /home/smarton/fasth3/data/t1691/job1/RESULT1691`.
+2. Arm S: `twinS=equal` in RESULT1691 and `SELFCHECK ok` in `cmp/rows.txt`, else the job's rows do not count (say so).
+3. Arm P by RULE-1691.md: the 12-42 row of the rule's arm P against 0.95 and against arm S (0.7363; within 0.005 above
+   counts as 'at arm S'). Name which arm it is, the chunks, and any refusal (`job1/arm-P/refusal.json`: first error line
+   and the last 20 log lines from `job1/logs/<tag>.txt`). arm.json `patches` says what each op was given.
+   arm-F against arm-P is the first halving (the linears alone against the linears plus the attention accumulation).
+4. `ttp note "FIRST: ..."`, `ttp obligation progress o569 "<file or commit>"`.
+5. No second job unless arm P reaches 0.95 AND a visible fault is on record: none is (FAULT-1691.md), so by the update of
+   02:30 EST the task ends with one paragraph of what is known; no further arm. The end of the line is the
+   coordinator's to propose.
+6. Write a `RESULT-1691.md` with the rows per pool (S, F, P or Pc), the per-block samples (blk1691.txt), the reference in
+   full, what is not known, the seconds cost as unknown; commit; `tp-commit --check`; result.json with `message` for the
+   chat, cells rule, arm-s, arm-p, `no_push`, the conclusion; `ttp obligation receipt o569` once checked.
+7. If the chain ended with rc 1 before the compare: read its log, fix the phase, start it again (it resumes; no new job).
