@@ -18,7 +18,7 @@ import pytest
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import ACTIVATION_SWIGLUOAI
+from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import ACTIVATION_SILU
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_y_device_params
 from models.demos.deepseek_v3_d_p.tests.pcc.test_ttnn_moe import run_model
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
@@ -62,7 +62,8 @@ def test_m4_moe_ep8_ring(variant, config_only, mesh_device, device_params, num_l
         request,
         shared_hidden_dim=M4_EXPERT_WIDTH,
         routed_activation=ttnn.RoutedExpertActivation.SwiGluOai,
-        shared_activation=ACTIVATION_SWIGLUOAI,
+        # TtSharedExpert has no swiglu_oai (plain SiLU needs no extra params); the risk under test is routed dispatch/combine on the ring.
+        shared_activation=ACTIVATION_SILU,
         skip_upstream_reference=True,
         dispatch_fwd_vc_pages=64,
         combine_fwd_vc_pages=64,
