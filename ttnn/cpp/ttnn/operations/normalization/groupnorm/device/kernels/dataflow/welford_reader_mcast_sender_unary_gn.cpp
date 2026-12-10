@@ -621,12 +621,7 @@ void kernel_main() {
             {
                 const auto merged_fp32 = combine_welford_stats_fp32<stick_stride_u16>(
                     gathered_u16 + m * 2, gathered_u16 + m * 2 + 1, ring_size, count_per_device);
-                merged = mesh_pad_stats_scale > 1.0f
-                             ? unpad_welford_stats(merged_fp32, mesh_pad_stats_scale)
-                             : make_welford_stats<std::uint16_t>(
-                                   fp32_to_bf16_truncate(merged_fp32.mean),
-                                   fp32_to_bf16_truncate(merged_fp32.variance),
-                                   merged_fp32.count);
+                merged = finish_merged_stats(merged_fp32, mesh_pad_stats_scale);
             }
 #elif defined(GN_RUNTIME_SIZE_ARGS)
             auto merged = combine_welford_stats<stick_stride_u16>(
@@ -696,12 +691,7 @@ void kernel_main() {
                 second_gathered_u16 + m * 2 + 1,
                 second_ring_size,
                 count_per_device * ring_size);
-            const auto merged = mesh_pad_stats_scale > 1.0f
-                                    ? unpad_welford_stats(merged_fp32, mesh_pad_stats_scale)
-                                    : make_welford_stats<std::uint16_t>(
-                                          fp32_to_bf16_truncate(merged_fp32.mean),
-                                          fp32_to_bf16_truncate(merged_fp32.variance),
-                                          merged_fp32.count);
+            const auto merged = finish_merged_stats(merged_fp32, mesh_pad_stats_scale);
             auto p_out_means = reinterpret_cast<volatile uint16_t*>(out_ptr);
             auto p_out_vars = reinterpret_cast<volatile uint16_t*>(out_ptr + single_tile_size_bytes);
             p_out_means[0] = merged.mean;
