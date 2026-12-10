@@ -14,11 +14,8 @@
  * sticks, one forwarder per link); GroupNorm uses the same protocol with its
  * own stick_bytes and one forwarder per exchanged mesh axis. Each GroupNorm
  * forwarder is set up as a lone forwarder (num_forwarders = 1, max_rounds = 1,
- * num_chunks_per_device = 1) and passes the first DRAM page of its axis as
- * forwarder_index, 0 for the first axis and ring_size of the first axis for the
- * second. A check that forwarder_index < num_forwarders, or
- * DIT_NORM_RUNTIME_ROWS on the GroupNorm side (its present counts scale with
- * forwarder_index), would break that.
+ * num_chunks_per_device = 1) and gets the first DRAM page of its axis as
+ * page_offset: 0 for the first axis, the first axis's ring_size for the second.
  *
  * One forwarder core per fabric link (num_forwarders = min(num_links,
  * num_workers)). It owns a contiguous GROUP of worker cores on this chip and
@@ -88,7 +85,8 @@ constexpr uint32_t num_chunks_per_device = get_compile_time_arg_val(8);  // = nu
 // every worker + forwarder core, so no cross-core address args are needed).
 constexpr uint32_t arrival_sem_id = get_compile_time_arg_val(9);  // workers inc; forwarder waits
 constexpr uint32_t go_sem_id = get_compile_time_arg_val(10);      // forwarder incs; workers wait
-constexpr auto stats_dram_args = TensorAccessorArgs<11>();
+constexpr uint32_t page_offset = get_compile_time_arg_val(11);    // first stats page of this exchange
+constexpr auto stats_dram_args = TensorAccessorArgs<12>();
 #ifdef DIT_NORM_RUNTIME_ROWS
 constexpr uint32_t rows_args_offset = stats_dram_args.next_compile_time_args_offset();
 constexpr uint32_t num_workers = get_compile_time_arg_val(rows_args_offset);
@@ -212,7 +210,8 @@ void kernel_main() {
         }
 
         // Page (my_device, forwarder, r) — same DRAM address on every chip.
-        const uint32_t page_idx = my_device_index * num_chunks_per_device + forwarder_index * max_rounds + r;
+        const uint32_t page_idx =
+            page_offset + my_device_index * num_chunks_per_device + forwarder_index * max_rounds + r;
         const uint64_t dram_dest = tt::tt_fabric::linear::addrgen_detail::get_noc_address(stats_dram, page_idx, 0);
         {
             DeviceZoneScopedN("F_FABRIC");
