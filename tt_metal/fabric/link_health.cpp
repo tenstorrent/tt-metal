@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/fabric/link_health.hpp>
+#include "tt_metal/fabric/link_health.hpp"
 
 #include <algorithm>
 #include <cstdint>
