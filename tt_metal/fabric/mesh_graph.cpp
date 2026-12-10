@@ -804,10 +804,10 @@ void MeshGraph::load_intermesh_connections(const AnnotatedIntermeshConnections& 
         auto src_port = std::get<0>(connection).second;
         auto dst_port = std::get<1>(connection).second;
         auto src_port_dir = src_port.first;
-        auto src_chip = mesh_edge_ports_to_chip_id_[src_mesh].at(src_port);
-        auto dst_chip = mesh_edge_ports_to_chip_id_[dst_mesh].at(dst_port);
+        auto src_chip = mesh_edge_ports_to_chip_id_[*src_mesh].at(src_port);
+        auto dst_chip = mesh_edge_ports_to_chip_id_[*dst_mesh].at(dst_port);
 
-        this->add_to_connectivity(MeshId{src_mesh}, src_chip, MeshId{dst_mesh}, dst_chip, src_port_dir);
+        this->add_to_connectivity(src_mesh, src_chip, dst_mesh, dst_chip, src_port_dir);
     }
 }
 

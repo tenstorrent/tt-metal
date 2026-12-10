@@ -11,7 +11,12 @@ from pathlib import Path
 
 import pytest
 import torch
-from conftest import skip_for_quasar, skip_for_wormhole, wormhole_only
+from conftest import (
+    skip_for_blackhole,
+    skip_for_quasar,
+    skip_for_wormhole,
+    wormhole_only,
+)
 from helpers.chip_architecture import ChipArchitecture
 from helpers.constraints import distinct_dest_accumulation_modes
 from helpers.data_format_inference import (
@@ -89,7 +94,7 @@ from helpers.test_variant_parameters import (
     DestSync,
 )
 from helpers.tile_constants import MAX_FACE_R_DIM, MAX_NUM_FACES
-from helpers.ulp import FLUSH_SUBNORMAL_OUTPUTS
+from helpers.ulp import FLUSH_SUBNORMAL_OUTPUTS, ulp_distance
 from helpers.utils import passed_test, result_tensor
 
 SUPPORTED_FAST_MODE_OPS = [
@@ -761,6 +766,44 @@ def test_sqrt_edge_specials_bit_exact(approx_mode):
         )
 
 
+# The ULP sweep's Float32 inputs sit on the bf16 lattice (|x| <= 1 - 2**-8), so it never reaches
+# erfinv's fp32 tail polynomial (|x| > 0.99954). These fp32 inputs walk the whole tail.
+_ERFINV_TAIL_MAX_ULP = 256
+
+
+@wormhole_only
+def test_erfinv_fp32_tail_ulp():
+    formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
+    input_dimensions = [64, 64]
+    # x = +/-(1 - k * 2**-24), k = 1, 5, ..., 8189: the neighbours of +/-1 up to the u = -7 break.
+    magnitude = 1.0 - torch.arange(1, 8192, 4, dtype=torch.float64) * 2.0**-24
+    src_A = torch.cat([magnitude, -magnitude]).to(torch.float32)
+
+    res = torch.tensor(
+        eltwise_unary_sfpu(
+            formats=formats,
+            dest_acc=DestAccumulation.Yes,
+            approx_mode=ApproximationMode.No,
+            mathop=MathOperation.Erfinv,
+            fast_mode=FastMode.No,
+            input_dimensions=input_dimensions,
+            src_A=src_A,
+            src_B=torch.zeros_like(src_A),
+            unpack_to_dest=True,
+            check_golden=False,
+        ),
+        dtype=torch.float32,
+    )
+
+    golden = torch.erfinv(src_A.to(torch.float64)).to(torch.float32)
+    steps = ulp_distance(golden, res)
+    worst = int(steps.argmax())
+    assert int(steps.max()) <= _ERFINV_TAIL_MAX_ULP, (
+        f"erfinv fp32 tail: max {int(steps.max())} ULP at x={src_A[worst].item()!r} "
+        f"(got {res[worst].item()!r}, expected {golden[worst].item()!r})"
+    )
+
+
 def _fp16_lanes(mask, x, got, limit=4):
     """The first *limit* lanes of *mask* as ``x -> got``."""
     return ", ".join(
@@ -1414,6 +1457,65 @@ def test_eltwise_unary_sfpu_signbit_int32():
     )
 
 
+# Words a float load/store could alter: both int32 extremes, -1, float NaN/inf/subnormal bit
+# patterns and mixed-byte words.
+_IDENTITY_INT32_VALUES = [
+    -(2**31),
+    -(2**31) + 1,
+    -559038737,  # 0xDEADBEEF
+    -4194303,  # 0xFFC00001, negative NaN
+    -8388608,  # 0xFF800000, -inf
+    -1,
+    0,
+    1,  # smallest subnormal
+    8388607,  # 0x007FFFFF, largest subnormal
+    305419896,  # 0x12345678
+    2139095040,  # 0x7F800000, +inf
+    2143289344,  # 0x7FC00000, quiet NaN
+    2**31 - 1,
+]
+
+
+# The Blackhole harness keeps identity on the vFloat copy only (sfpu_operations.h).
+@skip_for_blackhole
+def test_eltwise_unary_sfpu_identity_int32():
+    """Identity on Int32 Dest takes the vUInt copy and returns every input word unchanged.
+
+    The 13-value period differs from the row stride, so a row stored to its neighbour's
+    slot is caught by the exact compare.
+    """
+    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+    input_dimensions = [64, 64]
+    num_elements = input_dimensions[0] * input_dimensions[1]
+    values = torch.tensor(_IDENTITY_INT32_VALUES, dtype=torch.int32)
+    src_A = values.repeat(num_elements // values.numel() + 1)[:num_elements]
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=DestAccumulation.Yes,
+        approx_mode=ApproximationMode.No,
+        mathop=MathOperation.Identity,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        src_A=src_A,
+        src_B=src_A.clone(),
+        twos_complement=True,
+        unpack_to_dest=True,
+        check_golden=False,
+    )
+
+    res_tensor = torch.tensor(res_from_L1, dtype=torch.int64) & UINT32_MASK
+    golden = src_A.to(torch.int64) & UINT32_MASK
+    assert res_tensor.shape == golden.shape, "Result and golden differ in length"
+    mismatch = torch.nonzero(res_tensor != golden).flatten()
+    assert (
+        mismatch.numel() == 0
+    ), f"{mismatch.numel()} of {golden.numel()} words changed; first: " + ", ".join(
+        f"[{i}] in {int(golden[i]):#x} got {int(res_tensor[i]):#x}"
+        for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
+    )
+
+
 # Predicate ops (write 1.0/0.0). Finite-only stimuli give constant output (PCC
 # undefined), so drive them with a spec interleaving +inf / -inf / nan and finite values.
 ISINF_ISNAN_MATHOPS = [
@@ -1612,7 +1714,6 @@ def _compare_zero_bit_stimulus(input_format, num_elements):
     return values.repeat(num_elements // values.numel() + 1)[:num_elements]
 
 
-@wormhole_only
 @parametrize(
     formats=[
         InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
@@ -1760,6 +1861,93 @@ def _assert_replay_below_fpu_slots(configuration):
     assert not overlapping, (
         f"replay windows (start, len) {overlapping} in {elf} reach the FPU replay slots "
         f"[{WH_REPLAY_BUF_OFFSET}, 32)"
+    )
+
+
+# Both ends of the int32 range, both signs and zero, in two's complement. INT32_MIN is the
+# word where a sign-magnitude reading (-0) and a compare that subtracts its operands go wrong.
+_COMPARE_ZERO_INT32_VALUES = [
+    -(2**31),
+    -(2**31) + 1,
+    -5,
+    -1,
+    0,
+    1,
+    5,
+    2**31 - 2,
+    2**31 - 1,
+]
+
+_COMPARE_ZERO_INT32_GOLDEN = {
+    MathOperation.EqualZero: lambda x: x == 0,
+    MathOperation.NotEqualZero: lambda x: x != 0,
+    MathOperation.LessThanZero: lambda x: x < 0,
+    MathOperation.GreaterThanZero: lambda x: x > 0,
+    MathOperation.LessThanEqualZero: lambda x: x <= 0,
+    MathOperation.GreaterThanEqualZero: lambda x: x >= 0,
+}
+
+
+# Wormhole's calculate_comp_int is a different kernel. At INT32_MIN its sign-magnitude load
+# reads the word as 0, so eqz / nez / ltz / gez are wrong there; gtz / lez are right, because
+# that and a compare overflow cancel.
+_COMPARE_ZERO_INT32_WORMHOLE_WRONG = {
+    MathOperation.EqualZero,
+    MathOperation.NotEqualZero,
+    MathOperation.LessThanZero,
+    MathOperation.GreaterThanEqualZero,
+}
+_COMPARE_ZERO_INT32_WORMHOLE_REASON = (
+    "Wormhole calculate_comp_int reads INT32_MIN as 0; fix tracked in tt-metal #60989"
+)
+
+
+@pytest.mark.parametrize(
+    "mathop", _COMPARE_ZERO_OPS, ids=lambda op: f"mathop:{op.name}"
+)
+def test_eltwise_unary_sfpu_compare_zero_int32_range_ends(
+    request, mathop: MathOperation
+):
+    """Each Int32 comparison-to-zero op, exactly, on two's-complement words that include
+    both ends of the range. The values repeat over every lane, so neighbouring rows differ.
+    """
+    if (
+        TestConfig.CHIP_ARCH == ChipArchitecture.WORMHOLE
+        and mathop in _COMPARE_ZERO_INT32_WORMHOLE_WRONG
+    ):
+        request.node.add_marker(
+            pytest.mark.xfail(reason=_COMPARE_ZERO_INT32_WORMHOLE_REASON, strict=True)
+        )
+
+    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+    input_dimensions = [64, 64]
+    num_elements = input_dimensions[0] * input_dimensions[1]
+    values = torch.tensor(_COMPARE_ZERO_INT32_VALUES, dtype=torch.int32)
+    src_A = values.repeat(num_elements // values.numel() + 1)[:num_elements]
+    golden = _COMPARE_ZERO_INT32_GOLDEN[mathop](src_A.to(torch.int64)).to(torch.int64)
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=DestAccumulation.Yes,  # a 32-bit Dest, which Int32 needs
+        approx_mode=ApproximationMode.No,
+        mathop=mathop,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        src_A=src_A,
+        src_B=src_A.clone(),
+        twos_complement=True,
+        unpack_to_dest=True,
+        check_golden=False,
+    )
+
+    res_tensor = torch.tensor(res_from_L1, dtype=torch.int64)
+    assert res_tensor.shape == golden.shape, "Result and golden differ in length"
+    mismatch = torch.nonzero(res_tensor != golden).flatten()
+    assert (
+        mismatch.numel() == 0
+    ), f"{mismatch.numel()} of {golden.numel()} words differ; first: " + ", ".join(
+        f"[{i}] in {int(src_A[i])} got {int(res_tensor[i]) & UINT32_MASK:#x} want {int(golden[i])}"
+        for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
     )
 
 

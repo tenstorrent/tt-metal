@@ -24,6 +24,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <internal/l1_ecc_halt.hpp>
@@ -503,7 +504,11 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
     // Aligned to max(L1, PCIe) so it satisfies both the CB and the reader's PCIe read.
     const uint32_t metadata_cb_page_size =
         cfg_.metadata_size_bytes > 0
-            ? tt::align(cfg_.metadata_size_bytes, std::max(hal::get_l1_alignment(), hal::get_pcie_alignment()))
+            ? tt::align(
+                  cfg_.metadata_size_bytes,
+                  std::max(
+                      tt::tt_metal::experimental::get_device_properties(*mesh_device_).node_local_mem_alignment(),
+                      hal::get_pcie_alignment()))
             : 0u;
 
     // Derive the chunk plan BEFORE constructing sockets, so socket_page_size is known in time to
@@ -624,7 +629,8 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
     // Mesh-wide L1-sharded Buffer across worker_cores: REPLICATED per device,
     // HEIGHT_SHARDED so each worker core gets one L1-aligned shard.
     if (cfg_.metadata_size_bytes > 0) {
-        const uint32_t l1_align = hal::get_l1_alignment();
+        const uint32_t l1_align =
+            tt::tt_metal::experimental::get_device_properties(*mesh_device_).node_local_mem_alignment();
         const DeviceAddr aligned_shard_size =
             tt::align(static_cast<DeviceAddr>(cfg_.metadata_size_bytes), static_cast<DeviceAddr>(l1_align));
 
