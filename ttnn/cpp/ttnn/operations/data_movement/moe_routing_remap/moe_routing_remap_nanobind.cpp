@@ -50,7 +50,7 @@ void bind_moe_routing_remap(nb::module_& mod) {
             cluster_axis (int): the mesh axis to split the weights along: 0 or 1. The device at mesh coordinate ``(row, column)`` is device ``row`` along axis 0 and device ``column`` along axis 1.
 
         Keyword Args:
-            memory_config (ttnn.MemoryConfig, optional): Memory configuration of the output. It must be interleaved. Defaults to `None`, which uses the memory configuration of `routing_weights_tensor`.
+            memory_config (ttnn.MemoryConfig, optional): Memory configuration of the output: interleaved, or height sharded as Memory Support lists. Defaults to `None`, which uses the memory configuration of `routing_weights_tensor`.
             optional_output_tensor (ttnn.Tensor, optional): Preallocated tensor for the output. It must have the shape, dtype and layout of `routing_weights_tensor`, and the output memory configuration that `memory_config` gives. Defaults to `None`.
 
         Returns:
@@ -69,6 +69,7 @@ void bind_moe_routing_remap(nb::module_& mod) {
 
         Memory Support:
             - Interleaved: DRAM and L1
+            - Sharded: HEIGHT_SHARDED in L1; HEIGHT_SHARDED in DRAM
     )doc";
 
     ttnn::bind_function<"moe_routing_remap">(

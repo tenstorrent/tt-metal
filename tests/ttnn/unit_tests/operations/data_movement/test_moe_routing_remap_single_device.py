@@ -13,6 +13,7 @@ from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
+    docstring_sharded_params,
     interleaved_memory_config,
 )
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
@@ -94,6 +95,76 @@ def test_moe_routing_remap_docstring_supported_inputs(dtype, layout, input_buffe
     _check(output, expected, dtype, output_memory_config)
 
 
+def _one_shard_memory_config(memory_layout, buffer_type):
+    """A single shard, on core (0, 0) or DRAM bank 0, that holds the whole [1, EXPERTS] row."""
+    check_readable(memory_layout, buffer_type)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    return ttnn.MemoryConfig(
+        memory_layout, buffer_type, ttnn.ShardSpec(grid, (1, EXPERTS), ttnn.ShardOrientation.ROW_MAJOR)
+    )
+
+
+@pytest.mark.parametrize("memory_layout, buffer_type", docstring_sharded_params(ttnn.moe_routing_remap, "Sharded"))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.moe_routing_remap))
+def test_moe_routing_remap_docstring_sharded_inputs(dtype, layout, memory_layout, buffer_type, device):
+    """Runs every shard layout and buffer type the ttnn.moe_routing_remap docstring lists, with every dtype and layout
+    it lists, on a single device: a sharded input, with its default output and with an interleaved memory_config, and
+    an interleaved input with a sharded memory_config and a sharded preallocated output. The interleaved tensors use the
+    same buffer type. The non-zero weights cover the whole range of the dtype, and are compared exactly."""
+    check_readable(dtype, layout, memory_layout, buffer_type)
+    sharded = _one_shard_memory_config(memory_layout, buffer_type)
+    interleaved = interleaved_memory_config(buffer_type)
+    expected, torch_dtype = _routing_weights(dtype)
+
+    sharded_weights = ttnn.from_torch(
+        expected.to(torch_dtype), dtype=dtype, layout=layout, device=device, memory_config=sharded
+    )
+    sharded = sharded_weights.memory_config()
+    # By default the output takes the sharded memory configuration of the input.
+    output = ttnn.moe_routing_remap(
+        sharded_weights, non_zero_weight_size=NON_ZERO, expert_parallel_size=1, cluster_axis=0
+    )
+    _check(output, expected, dtype, sharded)
+    output = ttnn.moe_routing_remap(
+        sharded_weights,
+        non_zero_weight_size=NON_ZERO,
+        expert_parallel_size=1,
+        cluster_axis=1,
+        memory_config=interleaved,
+    )
+    _check(output, expected, dtype, interleaved)
+
+    interleaved_weights = ttnn.from_torch(
+        expected.to(torch_dtype), dtype=dtype, layout=layout, device=device, memory_config=interleaved
+    )
+    output = ttnn.moe_routing_remap(
+        interleaved_weights,
+        non_zero_weight_size=NON_ZERO,
+        expert_parallel_size=1,
+        cluster_axis=0,
+        memory_config=sharded,
+    )
+    _check(output, expected, dtype, sharded)
+    # A preallocated output starts with values that differ from the expected output everywhere.
+    preallocated = ttnn.from_torch(
+        torch.where(expected == 1, 2, 1).to(torch_dtype),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=sharded,
+    )
+    output = ttnn.moe_routing_remap(
+        interleaved_weights,
+        non_zero_weight_size=NON_ZERO,
+        expert_parallel_size=1,
+        cluster_axis=0,
+        memory_config=sharded,
+        optional_output_tensor=preallocated,
+    )
+    _check(preallocated, expected, dtype, sharded)
+    _check(output, expected, dtype, sharded)
+
+
 def _docstring_most_experts():
     """The largest number of experts the ttnn.moe_routing_remap docstring allows."""
     match = re.search(r"``experts`` at most (\d+)", " ".join(ttnn.moe_routing_remap.__doc__.split()))
@@ -149,23 +220,26 @@ def test_moe_routing_remap_rejects_more_than_65536_experts(device, expect_error)
         ttnn.moe_routing_remap(routing_weights, 8, 1, 0)
 
 
-def test_moe_routing_remap_rejects_sharded_tensors(device, expect_error):
-    """The ttnn.moe_routing_remap docstring asks for interleaved tensors: a sharded ``memory_config`` and a sharded
-    ``routing_weights_tensor`` raise."""
+@pytest.mark.parametrize(
+    "memory_layout",
+    [ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.TensorMemoryLayout.BLOCK_SHARDED],
+    ids=["WIDTH", "BLOCK"],
+)
+def test_moe_routing_remap_rejects_a_row_split_over_shards(memory_layout, device, expect_error):
+    """The ttnn.moe_routing_remap docstring lists only height sharding, where one shard holds the whole row: a
+    ``memory_config`` and a ``routing_weights_tensor`` whose shards split the row raise."""
     weights = torch.zeros(1, 64)
     weights[0, :8] = 1
-    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
-    sharded = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        ttnn.BufferType.L1,
-        ttnn.ShardSpec(grid, (1, 64), ttnn.ShardOrientation.ROW_MAJOR),
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    split = ttnn.MemoryConfig(
+        memory_layout, ttnn.BufferType.L1, ttnn.ShardSpec(grid, (1, 32), ttnn.ShardOrientation.ROW_MAJOR)
     )
     routing_weights = ttnn.from_torch(weights, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-    with expect_error(RuntimeError, "must be interleaved"):
-        ttnn.moe_routing_remap(routing_weights, 8, 1, 0, memory_config=sharded)
+    with expect_error(RuntimeError, "must hold the row of 64 experts in one page"):
+        ttnn.moe_routing_remap(routing_weights, 8, 1, 0, memory_config=split)
 
-    sharded_weights = ttnn.from_torch(
-        weights, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=sharded
+    split_weights = ttnn.from_torch(
+        weights, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=split
     )
-    with expect_error(RuntimeError, "must be interleaved"):
-        ttnn.moe_routing_remap(sharded_weights, 8, 1, 0)
+    with expect_error(RuntimeError, "must hold its row of 64 experts in one page"):
+        ttnn.moe_routing_remap(split_weights, 8, 1, 0)

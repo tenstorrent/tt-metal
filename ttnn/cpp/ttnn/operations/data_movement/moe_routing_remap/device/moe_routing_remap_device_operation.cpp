@@ -30,11 +30,26 @@ void MoeRoutingRemapDeviceOperation::validate_on_program_cache_miss(
     const auto num_cluster_experts = input_routing_weights_shape[1];
     // The kernels index experts with uint16_t, so more experts would wrap onto the wrong ones.
     TT_FATAL(num_cluster_experts <= 65536, "Number of experts ({}) must be at most 65536", num_cluster_experts);
-    // The writer writes the whole row as one page, which holds only for interleaved tensors.
-    TT_FATAL(!input_routing_weights.memory_config().is_sharded(), "routing_weights_tensor must be interleaved");
+    // The reader and the writer move the whole row as page 0. That holds for an interleaved tensor and for a sharded
+    // one whose shard holds the whole row, such as a height-sharded one; a narrower shard splits the row over pages.
+    const auto row_size_bytes = num_cluster_experts * input_routing_weights.element_size();
+    const auto input_page_size_bytes = input_routing_weights.tensor_spec().compute_page_size_bytes();
     TT_FATAL(
-        !operation_attributes.output_mem_config.value_or(input_routing_weights.memory_config()).is_sharded(),
-        "The output memory configuration must be interleaved");
+        input_page_size_bytes >= row_size_bytes,
+        "routing_weights_tensor must hold its row of {} experts in one page: interleaved, or sharded with the whole "
+        "row in one shard, got a {} B page for a {} B row",
+        num_cluster_experts,
+        input_page_size_bytes,
+        row_size_bytes);
+    const auto output_page_size_bytes =
+        compute_output_specs(operation_attributes, tensor_args).compute_page_size_bytes();
+    TT_FATAL(
+        output_page_size_bytes >= row_size_bytes,
+        "The output memory configuration must hold the row of {} experts in one page: interleaved, or sharded with the "
+        "whole row in one shard, got a {} B page for a {} B row",
+        num_cluster_experts,
+        output_page_size_bytes,
+        row_size_bytes);
 
     // A zero count reaches the factory as non_zero_per_device == 0, which builds the c_1 index CB
     // with a zero page size and total size instead of failing here.
