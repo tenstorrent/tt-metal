@@ -37,14 +37,14 @@ TILES = 5  # buffers A and B: one row of 5 tiles
 SLOT_TILES = 4  # every output slot: room for 4 tiles
 SEQUENCES = {"rounds": 0, "broadcast": 1, "formats": 2, "accumulate": 3}
 CALL_TILES = {
-    "rounds": [4, 1, 4, 4, 1, 1, 4],
+    "rounds": [1, 4, 1, 4, 1, 1, 4],
     "broadcast": [4, 4, 4, 4, 4, 4],
     "formats": [4, 4, 4, 4, 4],
     "accumulate": [4, 4, 4, 1],
 }
 # Pairs of calls whose results must differ (the field the sequence changes matters).
 MUST_DIFFER = {
-    "rounds": [(0, 3), (4, 5)],
+    "rounds": [(1, 3), (4, 5)],
     "broadcast": [(0, 1), (0, 2), (0, 3), (0, 5)],
     "formats": [(2, 3)],
     "accumulate": [(0, 1)],

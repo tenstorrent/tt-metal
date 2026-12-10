@@ -12,8 +12,10 @@
 // call of the sequence; SOLO = i runs call i alone, so it is the launch's first op and configures: the test's oracle
 // for slot i. x = buffer A, w = buffer B, both one row of 5 tiles (formats UNPACK_A_IN and UNPACK_B_IN); x4 / w4 their
 // first 4 tiles (llk::cols<4>), x1 / w1 their last tile. Sequences:
-//   0 rounds     ql2's hub: a 4-tile round, then the tail tile, per op: x4+w4, x1+w1, x4+w4, x4*w4, x1*w1, x1+w1, x4+w4
-//                (math, unpack and pack configurations shared but for the tile count)
+//   0 rounds     ql2's hub: 4-tile rounds and 1-tile tails alternating: x1+w1, x4+w4, x1+w1, x4*w4, x1*w1, x1+w1, x4+w4
+//                (math, unpack and pack configurations shared but for the tile count). It starts with the 1-tile
+//                call: a pack MOP left at one tile then packs too little for the 4-tile call behind it (one left at 4
+//                tiles would only write past a 1-tile call, into a slot area the harness zeroes as Dest is zeroed).
 //   1 broadcast  x4*w4, x4*w(scalar), x4*w4(row), x4*w(col), x4*w4, x4-w4
 //   2 formats    x4+w4, w4+x4 (the two Src formats swapped), x4+x4, w4+w4, x4+w4 (needs UNPACK_A_IN != UNPACK_B_IN)
 //   3 accumulate x4*w4, (x4+w4) + x4*w4 (mul .accumulate: the Dest walk instead of zeroing), x4*w4, x1*w1
@@ -117,9 +119,9 @@ inline __attribute__((always_inline)) void sequence(std::uint32_t a, std::uint32
     const auto w1 = llk::tile(w, 4);
     if constexpr (Seq == 0)
     {
-        call<0, Add, 4>(x4, w4, slot);
-        call<1, Add, 1>(x1, w1, slot);
-        call<2, Add, 4>(x4, w4, slot);
+        call<0, Add, 1>(x1, w1, slot);
+        call<1, Add, 4>(x4, w4, slot);
+        call<2, Add, 1>(x1, w1, slot);
         call<3, Mul, 4>(x4, w4, slot);
         call<4, Mul, 1>(x1, w1, slot);
         call<5, Add, 1>(x1, w1, slot);
