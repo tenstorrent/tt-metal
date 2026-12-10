@@ -193,7 +193,9 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm_sharded_input(
         writer_kernel_args[addr_offset] = num_read_per_barrier;
         writer_kernel_args.insert(writer_kernel_args.end(), id_per_dim.begin(), id_per_dim.end());
 
-        ReaderKernelArgs reader_kernel_args = {num_sticks_per_core};
+        // Push only the sticks the writer pops (whole batches until num_sticks_this_core): Quasar waits at kernel
+        // exit for every pushed entry to be popped, which a core whose last rows fall past the slice end never does.
+        ReaderKernelArgs reader_kernel_args = {tt::round_up(num_sticks_this_core, num_read_per_barrier)};
         ret_val[core_index] = {reader_kernel_args, writer_kernel_args};
         core_index++;
     }
