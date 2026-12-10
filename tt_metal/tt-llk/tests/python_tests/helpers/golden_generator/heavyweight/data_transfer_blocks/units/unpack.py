@@ -13,7 +13,8 @@ from typing import FrozenSet, Mapping, Optional, Union
 
 import torch
 from helpers.format_config import DataFormat
-from helpers.llk_params import DestAccumulation
+from helpers.llk_params import DestAccumulation, Transpose
+from helpers.tile_constants import FACE_C_DIM, MAX_FACE_R_DIM, MAX_NUM_FACES
 
 from ..l1_support import Geometry, L1Buffer, L1Support
 from ..storage import (
@@ -197,11 +198,14 @@ class Unpack:
         l1_format: DataFormat,
         src_format: Optional[DataFormat] = None,
         geometry: Geometry = Geometry(),
+        transpose: Transpose = Transpose.No,
     ) -> torch.Tensor:
         """Read L1, then apply src-register storage precision.
 
         `src_format` defaults to the one the LLK would pick, within what this
-        architecture allows.
+        architecture allows. `transpose` is ``UNPACK_TRANS_FACES`` with
+        ``UNPACK_TRANS_WITHIN_FACE``: faces in the order 0, 2, 1, 3, each one
+        transposed, which transposes every 32x32 tile in place.
         """
         # The default is validated too: it comes from the input format rather
         # than from what the unpacker can do, so it can be illegal.
@@ -264,6 +268,19 @@ class Unpack:
                 )
             )
         values = self.l1.read(l1_bytes, l1_format, geometry)
+        # Compared as the enum, since Transpose.No is truthy.
+        if transpose == Transpose.Yes:
+            if (geometry.num_faces, geometry.face_r_dim) != (
+                MAX_NUM_FACES,
+                MAX_FACE_R_DIM,
+            ):
+                raise ValueError(
+                    f"unpack transpose is modelled for full 32x32 tiles only, got "
+                    f"num_faces={geometry.num_faces}, "
+                    f"face_r_dim={geometry.face_r_dim}"
+                )
+            faces = values.reshape(-1, MAX_NUM_FACES, MAX_FACE_R_DIM, FACE_C_DIM)
+            values = faces[:, [0, 2, 1, 3]].transpose(-1, -2).reshape(values.shape)
         return to_src_storage(values, src_format, self.src_mantissa(src_format))
 
     def l1_to_srcs(

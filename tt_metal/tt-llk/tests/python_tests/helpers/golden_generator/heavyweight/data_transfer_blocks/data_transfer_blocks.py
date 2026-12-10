@@ -27,6 +27,7 @@ from helpers.llk_params import (
     MathOperation,
     PackerReluType,
     StochasticRounding,
+    Transpose,
 )
 
 from .arch import (
@@ -81,10 +82,13 @@ class DataTransferBlocks:
         l1_format: DataFormat,
         src_format: Optional[DataFormat] = None,
         *,
+        transpose: Transpose = Transpose.No,
         geometry: Geometry = Geometry(),
     ) -> torch.Tensor:
         """Values visible in SrcA after unpacking `l1_bytes` from L1."""
-        return self.arch.unpack.l1_to_src(l1_bytes, l1_format, src_format, geometry)
+        return self.arch.unpack.l1_to_src(
+            l1_bytes, l1_format, src_format, geometry, transpose
+        )
 
     def l1_to_srcB(
         self,
@@ -92,10 +96,13 @@ class DataTransferBlocks:
         l1_format: DataFormat,
         src_format: Optional[DataFormat] = None,
         *,
+        transpose: Transpose = Transpose.No,
         geometry: Geometry = Geometry(),
     ) -> torch.Tensor:
         """Values visible in SrcB. SrcA and SrcB share the datum layout."""
-        return self.arch.unpack.l1_to_src(l1_bytes, l1_format, src_format, geometry)
+        return self.arch.unpack.l1_to_src(
+            l1_bytes, l1_format, src_format, geometry, transpose
+        )
 
     def l1_to_srcS(
         self,
