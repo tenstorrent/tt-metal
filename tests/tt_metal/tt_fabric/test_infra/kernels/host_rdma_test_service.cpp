@@ -195,6 +195,9 @@ uint32_t prof_busy = 0;
 uint32_t prof_retire = 0;
 uint32_t prof_send = 0;
 uint32_t prof_start = 0;
+// Busy passes in which nothing was retired, written or started: waiting, not work.
+uint32_t prof_idle = 0;
+uint32_t retired_total = 0;
 uint32_t prof_form = 0;
 uint32_t prof_read = 0;
 uint32_t prof_slot = 0;
@@ -386,6 +389,7 @@ void retire_acked_packets() {
             state(p.channel).consumed++;
         }
         head = tt::tt_fabric::wrap_increment<abi::WINDOW>(head);
+        retired_total++;
         in_flight--;
         writes_issued--;
         any = true;
@@ -686,6 +690,8 @@ void kernel_main() {
         const uint32_t t0 = prof_now();
         const uint32_t in_flight_at_start = in_flight;
         const uint32_t started_before = packets_started;
+        const uint32_t retired_before = retired_total;
+        const uint32_t written_before = writes_issued + retired_total;
         pass_form = pass_read = pass_slot = 0;
         if constexpr (MODE != MODE_REPLAY) {
             retire_acked_packets();
@@ -706,6 +712,10 @@ void kernel_main() {
                 prof_form += pass_form;
                 prof_read += pass_read;
                 prof_slot += pass_slot;
+                if (packets_started == started_before && retired_total == retired_before &&
+                    writes_issued + retired_total == written_before) {
+                    prof_idle += t3 - t0;
+                }
             }
         }
         if (header->terminate != 0) {
@@ -723,7 +733,7 @@ void kernel_main() {
         header->pad[1] = prof_busy;
         header->pad[2] = prof_retire;
         header->pad[3] = prof_send;
-        header->pad[4] = prof_start;
+        header->pad[4] = prof_idle;  // start = busy - retire - send
         header->pad[5] = prof_form;
         header->pad[6] = prof_read;
         header->pad[7] = prof_slot;

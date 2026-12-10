@@ -326,7 +326,7 @@ void HostRdmaService::log_test_service_counters() const {
     if (const char* prof = std::getenv("TT_FDP_TEST_SERVICE_PROFILE"); prof != nullptr && prof[0] == '1') {
         log_info(
             tt::LogFabric,
-            "TESTPROF chip={} packets={} busy={} retire={} send={} start={} form={} read={} slot_load={}",
+            "TESTPROF chip={} packets={} busy={} retire={} send={} idle={} form={} read={} slot_load={}",
             chip_,
             w[0],
             w[1],
