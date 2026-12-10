@@ -131,31 +131,31 @@ Jobs (3 of 3 used, each at most 570 s under the box's lock; chain log `state/run
   3.290 GB, largest free block 211.4 MB a bank (the tightest reading of the task).
 - `up-2` 21:15-21:17 EST rc 0: the 18 tables bound again, same free readings; nothing left to force.
 - `walk-3` 21:17-21:26 EST rc 0: the tree's own warm-up untouched. Walk 21:18-21:22 EST: 18 of 18 bound, `first_error` null.
-  Then `_warm_vae_decode` ok (171.9 s); the job's deadline stopped it during the stage after that (audio decoder warm).
+  Then `_warm_vae_decode` ok; the job's deadline stopped it during the stage after that (audio decoder warm).
 
-walk-3 rows (rung, seconds of the forced generation, frames, free MiB a bank after, largest free block MiB a bank); before the
+walk-3 rows (rung, frames, free MiB a bank after, largest free block MiB a bank); before the
 walk free 1186.9:
 
-| rung | s | frames | free | largest |
-|---|---|---|---|---|
-| 326656 | 66.7 | 362 | 964.6 | 860.7 |
-| 283136 | 24.6 | 124 | 948.9 | 860.0 |
-| 240640 | 41.5 | 243 | 930.6 | 859.3 |
-| 212992 | 12.3 | 124 | 925.7 | 859.0 |
-| 204544 | 8.6 | | 921.2 | 858.9 |
-| 173824 | 6.6 | | 917.4 | 858.9 |
-| 147712 | 6.2 | | 914.2 | 858.8 |
-| 125440 | 5.9 | | 911.5 | 858.8 |
-| 106496 | 5.1 | | 909.1 | 858.7 |
-| 90368 | 4.8 | | 907.2 | 858.6 |
-| 76800 | 4.6 | | 905.5 | 858.6 |
-| 65280 | 4.3 | | 904.1 | 858.5 |
-| 55296 | 4.0 | | 902.8 | 858.4 |
-| 46848 | 3.9 | | 901.8 | 858.4 |
-| 39680 | 3.8 | | 900.8 | 858.3 |
-| 33536 | 3.9 | 62 | 899.2 | 858.2 |
-| 28416 | 3.1 | 62 | 898.6 | 858.2 |
-| 24064 | 3.6 | 31 | 897.2 | 858.1 |
+| rung | frames | free | largest |
+|---|---|---|---|
+| 326656 | 362 | 964.6 | 860.7 |
+| 283136 | 124 | 948.9 | 860.0 |
+| 240640 | 243 | 930.6 | 859.3 |
+| 212992 | 124 | 925.7 | 859.0 |
+| 204544 | | 921.2 | 858.9 |
+| 173824 | | 917.4 | 858.9 |
+| 147712 | | 914.2 | 858.8 |
+| 125440 | | 911.5 | 858.8 |
+| 106496 | | 909.1 | 858.7 |
+| 90368 | | 907.2 | 858.6 |
+| 76800 | | 905.5 | 858.6 |
+| 65280 | | 904.1 | 858.5 |
+| 55296 | | 902.8 | 858.4 |
+| 46848 | | 901.8 | 858.4 |
+| 39680 | | 900.8 | 858.3 |
+| 33536 | 62 | 899.2 | 858.2 |
+| 28416 | 62 | 898.6 | 858.2 |
+| 24064 | 31 | 897.2 | 858.1 |
 
 Tree's probe (device 0) in walk-3, after step 1 of a rung: 326656 free 3.623 GB, largest free block 272.2 MB a bank; 283136 3.710 GB,
 292.5; 240640 3.882 GB, 346.2; 212992 3.923 GB, 369.5. After the last rung: allocated 26.653 of 34.179 GB, free 7.526 GB, largest
@@ -182,3 +182,4 @@ Step 4 done:
 Open question sent to sulphur: its worker logs on the project host show a ladder line of its own ('68 rungs (51 added, every 2048
 rows up to 131072)') and 'h3_warm skipped=kernel_cache_complete'; our rows hold for the tree's 18-rung ladder with nothing else resident.
 - 21:39 EST: time labels corrected (this section was written at 21:35 EST, not 21:45; the serve line was set at 21:31 EST and its label now says so, the sha unchanged). The clean-up of ledger entry 8795 still waits on the yyz2-d30u08 lock (another project holds it since 21:29 EST); it closes the entry itself.
+- 21:42 EST: the seconds column is out of the rows table and the decoder-warm seconds out of the job line (the spec orders no timing table); the raw rows log keeps them.
