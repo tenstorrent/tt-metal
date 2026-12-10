@@ -1,0 +1,81 @@
+# Black-box: stock ttnn.repeat output memory configs when memory_config is None on sharded inputs.
+import sys, torch, ttnn
+import importlib.util
+
+spec = importlib.util.spec_from_file_location(
+    "u",
+    "/localdev/pmilojevic/rec13/pin/tests/ttnn/nightly/unit_tests/operations/data_movement/test_universal_input_tm_repeat.py",
+)
+sys.path.insert(0, "/localdev/pmilojevic/rec13/pin")
+u = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(u)
+d = ttnn.open_device(device_id=0)
+g = d.compute_with_storage_grid_size()
+print("GRID", g.x, g.y)
+TL, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
+
+
+def summ(mc):
+    if not mc.is_sharded():
+        return f"{mc.memory_layout} {mc.buffer_type}"
+    ss = mc.shard_spec
+    if ss is None:
+        return f"{mc.memory_layout} ND {mc.nd_shard_spec}"
+    return f"{str(mc.memory_layout)[19:24]} {mc.buffer_type} grid={ss.grid} shape={tuple(ss.shape)} {ss.orientation}"
+
+
+cases = [
+    ("h_none", (1, 1, 128, 64), (1, 1, 1, 2), TL, u._height_shard_config((1, 1, 128, 64), d), None),
+    ("w_none", (1, 1, 64, 128), (1, 1, 1, 2), TL, u._width_shard_config((1, 1, 64, 128), d), None),
+    ("b_none", (1, 1, 64, 64), (1, 1, 1, 2), TL, u._block_shard_config((1, 1, 64, 64), d), None),
+    ("h_none_rank5", (2, 1, 1, 64, 64), (1, 1, 1, 1, 2), TL, u._height_shard_config((2, 1, 1, 64, 64), d), None),
+    ("h_none_f32", (1, 1, 128, 64), (1, 1, 1, 2), TL, u._height_shard_config((1, 1, 128, 64), d), None),
+    ("w_up_none", (1, 1, 64, 128), (2, 1, 1, 1), TL, u._width_shard_config((1, 1, 64, 128), d), None),
+    ("b_h_none", (1, 1, 64, 64), (1, 1, 2, 1), TL, u._block_shard_config((1, 1, 64, 64), d), None),
+    ("b_multi_none", (1, 1, 64, 64), (2, 1, 2, 1), TL, u._block_shard_config((1, 1, 64, 64), d), None),
+    ("h3_C_none", (1, 3, 32, 32), (1, 2, 1, 1), TL, u._explicit_height_shard_config(d, 3, 32, 32), None),
+    ("tb3x2_none", (1, 1, 65, 64), (1, 1, 1, 2), TL, u._explicit_block_shard_config(d, 3, 2, 32, 32), None),
+    ("tb2x2_h96_none", (1, 1, 96, 64), (1, 1, 1, 2), TL, u._explicit_block_shard_config(d, 2, 2, 64, 32), None),
+    ("rm_h_none", (4, 32), (1, 2), RM, u._height_shard_config((1, 1, 4, 32), d, layout=RM), None),
+    ("rm_h_up_none", (4, 32), (2, 1), RM, u._height_shard_config((1, 1, 4, 32), d, layout=RM), None),
+    ("rm_b_none", (4, 64), (1, 2), RM, u._block_shard_config((1, 1, 4, 64), d, layout=RM), None),
+    ("rm_w_none", (4, 64), (1, 2), RM, u._width_shard_config((1, 1, 4, 64), d, layout=RM), None),
+    ("big_h_none", (1, 1, 1024, 64), (1, 1, 1, 2), TL, u._height_shard_config((1, 1, 1024, 64), d, num_cores=8), None),
+    ("big_w_none", (1, 1, 64, 1024), (1, 1, 1, 3), TL, u._width_shard_config((1, 1, 64, 1024), d, num_cores=8), None),
+    (
+        "big_h_Hrep_none",
+        (1, 1, 256, 64),
+        (1, 1, 3, 1),
+        TL,
+        u._height_shard_config((1, 1, 256, 64), d, num_cores=8),
+        None,
+    ),
+    ("big_h_N_none", (1, 1, 256, 64), (3, 1, 1, 1), TL, u._height_shard_config((1, 1, 256, 64), d, num_cores=8), None),
+    (
+        "rmh_big_none",
+        (1, 1, 256, 64),
+        (1, 1, 1, 3),
+        RM,
+        u._height_shard_config((1, 1, 256, 64), d, num_cores=8, layout=RM),
+        None,
+    ),
+    (
+        "rmh_bigH_none",
+        (1, 1, 256, 64),
+        (1, 1, 3, 1),
+        RM,
+        u._height_shard_config((1, 1, 256, 64), d, num_cores=8, layout=RM),
+        None,
+    ),
+]
+for name, shape, reps, lay, imc, omc in cases:
+    try:
+        x = torch.rand(shape, dtype=torch.bfloat16)
+        t = ttnn.from_torch(x, layout=lay, dtype=ttnn.bfloat16, device=d, memory_config=imc)
+        r = ttnn.repeat(t, list(reps), memory_config=omc)
+        ok = torch.equal(ttnn.to_torch(r.cpu().to(RM)).float(), x.repeat(*reps).float())
+        print("CASE", name, ok, "IN", summ(t.memory_config()))
+        print("   OUT", summ(r.memory_config()), tuple(r.padded_shape))
+    except Exception as e:
+        print("CASE", name, "ERR", str(e)[:200])
+ttnn.close_device(d)
