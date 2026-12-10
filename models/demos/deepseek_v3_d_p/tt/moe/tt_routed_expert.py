@@ -331,7 +331,7 @@ class TtRoutedExpert(LightweightModule):
         paths = [f"{cache_name(n)}_dtype_{weights_dtype.name}_layout_TILE.tensorbin" for n in names]
 
         loaded = []
-        with ttnn.read_ahead(paths) as files:
+        with ttnn.operations.core._read_ahead(paths) as files:
             for path in tqdm(files, total=len(paths), desc="Expert weights (load-cache)"):
                 tensor = ttnn.load_tensor(path, device=device)
                 tensor = ttnn.squeeze(ttnn.squeeze(tensor, dim=0), dim=0)
