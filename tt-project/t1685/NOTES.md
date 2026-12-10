@@ -147,3 +147,12 @@ Next steps, in order: (1) ATTN-CUTS-1683.txt section 1 measured column + rows M3
 of all 32 tiles or a lagged max; ceiling 24-31 ms, not worth a timing arm); (3) clip seconds per arm from
 /home/smarton/fasth3/data/t1685/out/<arm>/progress.jsonl for the reconcile line; (4) `ttp obligation receipt o569`;
 (5) tp-commit --check; (6) result.json (status done, cells marks-73728, unmarked-arm, pack-block-arm, decision; no_push).
+
+## Run 6503 at 00:35 EST 12-10: write-up done, hand-off left
+
+Done: ATTN-CUTS-1683.txt (section 1 measured block; MEASURED lines in rows M3, M4, X3, K1, the ranking, the gap and
+ab-check lines); FLASH-BEYOND.txt one block on the unpack variant after the route D block; `ttp note "ROWS ..."`.
+Reconcile facts: the job renders the denoise only (no decode). Unmarked arm: denoising section 15.42 s = preamble 0.8
++ first step 3.8 + 5 x 2.025 + 0.69 un-named. Forward's clock 2,026.0 ms x 6 = 12.16 s, of it the op 8.22 s.
+Clip 14.06 s is task 1675's; the gap to 8.0 s stays 6.06 s.
+Left: `ttp obligation receipt o569`, tp-commit --check, result.json (status done, no_push, cells).
