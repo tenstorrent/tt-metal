@@ -23,13 +23,13 @@ namespace {
 eth_chan_directions find_edge_direction(eth_chan_directions facing, const manifest::DownstreamEdge& edge) {
     for (uint32_t value = 0; value < eth_chan_directions::COUNT; ++value) {
         const auto direction = static_cast<eth_chan_directions>(value);
-        if (direction != facing && edge.number.value == Routing2DCodec::compact_index_on(facing, direction) + 1) {
+        if (direction != facing && edge.number == Routing2DCodec::compact_index_on(facing, direction) + 1) {
             return direction;
         }
     }
     TT_THROW(
         "Fabric decode: downstream edge {} names no direction of a router facing {}",
-        edge.number.value,
+        edge.number,
         static_cast<int>(facing));
 }
 
@@ -81,7 +81,7 @@ bool is_handshake_complete(const erisc::datamover::handshake::handshake_info_t& 
 
 std::vector<EriscHandshake> analyze_handshakes(const RouterCapture& capture) {
     std::vector<EriscHandshake> handshakes;
-    const manifest::ByErisc<manifest::RouterFields>& fields_by_erisc = capture.get_router().fields;
+    const std::vector<manifest::RouterFields>& fields_by_erisc = capture.get_router().fields;
     for (uint32_t erisc = 0; erisc < fields_by_erisc.size(); ++erisc) {
         const std::optional<manifest::L1At<erisc::datamover::handshake::handshake_info_t>>& region =
             fields_by_erisc[erisc].handshake;

@@ -203,7 +203,7 @@ RankCapture index_rank_capture(const DecodeInputs& inputs) {
             const auto chip_record = entries.chips.find(manifest::chip_path(node));
             for (const manifest::Router& router : chip.local->routers) {
                 PairedRouter paired{
-                    .ref = {.node = node, .key = router.key.value},
+                    .ref = {.node = node, .key = router.key},
                     .router = &router,
                     .chip_record = chip_record == entries.chips.end() ? nullptr : chip_record->second,
                 };

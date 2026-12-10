@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Routing-table analysis: every router core has its own copy of its chip's routing table. This groups each chip's
-// copies by their bytes, so the chip's table is written once (analysis.routing on its node) with the routers that hold
+// copies by their bytes, so the chip's table is written once (decoded.chips[<chip>].routing) with the routers that hold
 // it, and finds where a copy, a chip's identity or its shape isn't what the manifest says.
 
 #pragma once
@@ -16,9 +16,10 @@
 
 #include <hostdevcommon/fabric_common.h>
 
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_findings.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing_table.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -41,7 +42,7 @@ struct RoutingTableCopy {
     std::vector<std::string> routers;
     // The first router's read: its table, with its state_manager, and where its bytes are in the .bin.
     RoutingTableRead read;
-    // The first router's, whose mesh the table's JSON is written in the context of.
+    // The first router's, whose mesh the table is decoded in the context of.
     manifest::RouterRef read_router_ref;
 };
 
@@ -65,7 +66,7 @@ struct RoutingAnalysis {
 RoutingAnalysis analyze_routing_tables(
     const RankCapture& rank_capture, const manifest::ManifestFacts& facts, std::vector<Finding>& findings);
 
-// One copy of a chip's routing table, as its analysis.routing shows it.
+// One copy of a chip's routing table, as its chip analysis shows it.
 struct RoutingTableCopyAnalysis {
     // The routers that hold the copy, in the order they were given.
     std::vector<std::string> routers;
@@ -73,27 +74,26 @@ struct RoutingTableCopyAnalysis {
     std::string read_router;
     // Where the table's bytes start in the .bin.
     uint64_t at = 0;
-    // make_chip_routing_table_json's, in the context of the read router's mesh.
-    json table;
+    ChipRoutingTable table;
 };
 
-// A chip's analysis.routing: each copy of its routing table.
+// A chip's routing analysis: each copy of its routing table.
 struct ChipRoutingAnalysis {
     std::vector<RoutingTableCopyAnalysis> copies;
 };
 
-// A chip's analysis. Each member is a block of its node's analysis, under the member's name.
+// A chip's analysis.
 struct ChipAnalysis {
     ChipRoutingAnalysis routing;
 };
 
-// The chip's analysis, each copy's table written in the context of `rank`.
+// The chip's analysis, each copy's table decoded in the context of `rank`.
 ChipAnalysis make_chip_analysis(const ChipRouting& routing, const RankContext& rank);
 
 // A router's analysis.routing_table: which of its chip's copies holds its table. A router with no full read of its
 // table has none.
 struct RouterRoutingTable {
-    // The copy's index in its chip's analysis.routing.copies.
+    // The copy's index in its chip's routing.copies.
     uint32_t copy = 0;
 };
 

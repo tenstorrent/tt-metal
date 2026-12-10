@@ -11,16 +11,11 @@
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 
-#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 namespace tt::tt_fabric::decode {
 
 namespace {
-
-using json = nlohmann::ordered_json;
 
 // The slots of a channel, from its ring buffer. Null when it has none.
 std::optional<uint32_t> find_channel_depth(const std::optional<manifest::RingBuffer>& ring_buffer) {
@@ -79,7 +74,7 @@ StreamRegisterFacts describe_stream_register_facts(
     if (const std::optional<manifest::RegionPathEdge> where = manifest::find_region_path_edge(path)) {
         const auto& edges = router.intra_chip_downstream_edges.at(where->vc);
         const auto edge = std::ranges::find_if(
-            edges, [&](const manifest::DownstreamEdge& candidate) { return candidate.number.value == where->number; });
+            edges, [&](const manifest::DownstreamEdge& candidate) { return candidate.number == where->number; });
         TT_FATAL(edge != edges.end(), "Fabric decode: the router has no edge at {}", path);
         return StreamRegisterFacts{.depth = find_landing_channel_depth(facts, *edge)};
     }
@@ -119,48 +114,40 @@ EriscSyncState read_erisc_sync(uint32_t value) {
     return {};
 }
 
-json make_stream_count_json(uint32_t count, StreamRole role, const StreamRegisterFacts& register_facts) {
+StreamCount decode_stream_count(
+    std::optional<uint32_t> raw, uint32_t count, StreamRole role, const StreamRegisterFacts& register_facts) {
     const std::optional<uint32_t> depth = register_facts.depth;
-    const bool in_range = is_stream_count_in_range(count, depth);
-    json out;
-    out["count"] = count;
-    if (!in_range) {
-        out["signed"] = sign_extend_stream_count(count);
-    }
-    out["depth"] = depth.has_value() ? json(*depth) : json(nullptr);
-    const auto optional_json = [](std::optional<uint32_t> value) {
-        return value.has_value() ? json(*value) : json(nullptr);
-    };
+    StreamCountDetail detail = PlainStreamCountDetail{};
     switch (role) {
         case StreamRole::SENDER_FREE_SLOTS:
         case StreamRole::VC2_SENDER_FREE_SLOTS:
-            out["unsent"] = optional_json(find_slots_not_counted(count, depth));
+            detail = SenderFreeSlotsDetail{.unsent = find_slots_not_counted(count, depth)};
             break;
         case StreamRole::DOWNSTREAM_FREE_SLOTS:
-            out["uncredited"] = optional_json(find_slots_not_counted(count, depth));
+            detail = DownstreamFreeSlotsDetail{.uncredited = find_slots_not_counted(count, depth)};
             break;
         case StreamRole::RECEIVER_PKTS_SENT:
-            out["credit_mode"] = register_facts.credit_mode.has_value()
-                                     ? json(visualizer::lower_enum_name(*register_facts.credit_mode))
-                                     : json(nullptr);
+            detail = ReceiverPktsSentDetail{.credit_mode = register_facts.credit_mode};
             break;
         case StreamRole::SENDER_PKTS_ACKED:
         case StreamRole::SENDER_PKTS_COMPLETED:
         case StreamRole::VC2_RECEIVER_FREE_SLOTS:
         case StreamRole::TENSIX_RELAY_FREE_SLOTS: break;
     }
-    return out;
+    return StreamCount{
+        .raw = raw,
+        .count = count,
+        .signed_count = is_stream_count_in_range(count, depth)
+                            ? std::nullopt
+                            : std::optional<int32_t>(sign_extend_stream_count(count)),
+        .depth = depth,
+        .detail = std::move(detail),
+    };
 }
 
-json make_erisc_sync_json(uint32_t value) {
+EriscSync decode_erisc_sync(std::optional<uint32_t> raw, uint32_t value) {
     const EriscSyncState state = read_erisc_sync(value);
-    json out;
-    out["value"] = value;
-    out["phase"] = state.phase.has_value() ? visualizer::write_json(*state.phase) : json(nullptr);
-    const std::optional<std::string> step_name =
-        state.step.has_value() ? find_enum_name(*state.step) : std::optional<std::string>();
-    out["step"] = step_name.has_value() ? json(*step_name) : json(nullptr);
-    return out;
+    return EriscSync{.raw = raw, .value = value, .phase = state.phase, .step = state.step};
 }
 
 }  // namespace tt::tt_fabric::decode

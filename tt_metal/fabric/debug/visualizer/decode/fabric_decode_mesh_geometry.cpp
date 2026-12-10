@@ -22,9 +22,7 @@ constexpr std::array<eth_chan_directions, 4> k_cardinal_directions{
     eth_chan_directions::EAST, eth_chan_directions::WEST, eth_chan_directions::NORTH, eth_chan_directions::SOUTH};
 
 // The index of `coord` in MeshGrid::chip_by_coord.
-size_t get_coord_index(const MeshGrid& mesh, MeshCoord coord) {
-    return (size_t{coord.y} * mesh.num_columns) + coord.x;
-}
+size_t get_coord_index(const MeshGrid& mesh, MeshCoord coord) { return (size_t{coord.y} * mesh.num_columns) + coord.x; }
 
 // The cardinal directions that step from `coord` to another coordinate of `mesh`, one bit per direction.
 uint8_t find_step_directions(const MeshGrid& mesh, MeshCoord coord) {
@@ -42,10 +40,10 @@ MeshGrid describe_mesh_grid(const manifest::Mesh& mesh) {
     TT_FATAL(
         mesh.shape.size() == 2,
         "Fabric decode: mesh {} has a {}-dimensional shape; routes are walked on 2D meshes",
-        *mesh.mesh_id.value,
+        *mesh.mesh_id,
         mesh.shape.size());
     MeshGrid out{
-        .mesh_id = mesh.mesh_id.value,
+        .mesh_id = mesh.mesh_id,
         .num_rows = mesh.shape[0],
         .num_columns = mesh.shape[1],
         .torus = mesh.torus,
@@ -68,9 +66,9 @@ MeshGrid describe_mesh_grid(const manifest::Mesh& mesh) {
         TT_FATAL(
             !placed_chip.has_value(),
             "Fabric decode: chips {} and {} share a mesh_coord",
-            manifest::chip_path(FabricNodeId(mesh.mesh_id.value, placed_chip.value_or(0))),
+            manifest::chip_path(FabricNodeId(mesh.mesh_id, placed_chip.value_or(0))),
             path);
-        placed_chip = chip.chip_id.value;
+        placed_chip = chip.chip_id;
     }
     // FabricContext counts the corner's neighbors over ControlPlane's links; here they're its coordinate steps, which
     // the mesh's shape and torus give. Z isn't counted: only 1D reads this, and 1D has no express links.
@@ -141,7 +139,7 @@ MeshGeometry::MeshGeometry(const manifest::ManifestFacts& facts) {
                 continue;
             }
             for (const manifest::Router& router : chip.local->routers) {
-                const manifest::RouterRef ref{.node = node, .key = router.key.value};
+                const manifest::RouterRef ref{.node = node, .key = router.key};
                 router_by_side_.emplace(std::tuple{node, ref.key.routing_plane, find_router_facing(router)}, ref);
             }
         }

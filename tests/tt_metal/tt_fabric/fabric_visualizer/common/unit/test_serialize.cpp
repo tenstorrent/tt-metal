@@ -50,11 +50,6 @@ struct Empty {
     bool operator==(const Empty&) const = default;
 };
 
-// A member that holds JSON something else wrote.
-struct HeldJson {
-    SerializedJson value;
-};
-
 struct Point {
     uint32_t x = 0;
     uint32_t y = 0;
@@ -127,13 +122,6 @@ TEST(Serialize, WritesAndReadsATypeAsItsWireType) {
     expect_reads_back(Version{.major = 3, .minor = 14});
     expect_read_fails_with<std::vector<Version>>(R"(["1.2", "3"])", R"(Test: /1 is "3", not a version such as 1.2)");
     expect_read_fails_with<std::vector<Version>>("[12]", "Test: /0 is 12, not a string");
-}
-
-// Rule 1: a member that holds JSON is written as it is, keeping its keys' order.
-TEST(Serialize, WritesHeldJsonAsItIs) {
-    expect_json(
-        write_json(HeldJson{.value = SerializedJson::parse(R"({"b": [1, null], "a": "x"})")}),
-        R"({"value": {"b": [1, null], "a": "x"}})");
 }
 
 // Rule 2: integers, bool and text as they are. uint8_t is a number, not a character.

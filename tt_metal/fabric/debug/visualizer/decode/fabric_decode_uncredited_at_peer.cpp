@@ -29,7 +29,7 @@ struct FreeSlotsRead {
 // channel's or edge's path. Null when none does.
 template <typename Fields>
 std::optional<FreeSlotsRead> find_free_slots_read(
-    const RouterCapture& capture, const manifest::ByErisc<Fields>& fields_by_erisc, std::string_view owner_path) {
+    const RouterCapture& capture, const std::vector<Fields>& fields_by_erisc, std::string_view owner_path) {
     for (size_t erisc = 0; erisc < fields_by_erisc.size(); ++erisc) {
         const std::optional<manifest::StreamReg<uint32_t>>& free_slots = fields_by_erisc[erisc].free_slots;
         if (!free_slots.has_value()) {
@@ -92,7 +92,7 @@ std::optional<UncreditedAtPeer> find_uncredited_at_peer(
     }
     const uint32_t depth = sender.ring_buffer->num_elements;
     const std::optional<FreeSlotsRead> edge_read = find_free_slots_read(
-        producer, edge->fields, manifest::format_edge_region_path({.vc = vc, .number = edge->number.value}));
+        producer, edge->fields, manifest::format_edge_region_path({.vc = vc, .number = edge->number}));
     const std::optional<FreeSlotsRead> channel_read = find_free_slots_read(
         consumer,
         sender.fields,
@@ -122,8 +122,8 @@ std::vector<SenderChannelUncredited> analyze_uncredited_at_peer(
         const auto& senders = consumer.get_router().channels.senders;
         for (uint32_t vc = 0; vc < senders.size(); ++vc) {
             for (uint32_t channel = 0; channel < senders[vc].size(); ++channel) {
-                SenderChannelUncredited& entry = out.emplace_back(SenderChannelUncredited{
-                    .channel = {.router = consumer.get_ref(), .vc = vc, .channel = channel}});
+                SenderChannelUncredited& entry = out.emplace_back(
+                    SenderChannelUncredited{.channel = {.router = consumer.get_ref(), .vc = vc, .channel = channel}});
                 const std::optional<manifest::SenderChannelProducer>& producer = senders[vc][channel].producer;
                 const auto* sibling = producer.has_value() ? std::get_if<manifest::SiblingRouter>(&*producer) : nullptr;
                 const RouterCapture* producer_capture =

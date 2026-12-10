@@ -11,9 +11,9 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <variant>
 
 #include <hostdevcommon/fabric_common.h>
-#include <nlohmann/json.hpp>
 
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
@@ -68,6 +68,33 @@ bool is_stream_count_in_range(uint32_t count, std::optional<uint32_t> depth);
 // slots in the sibling not credited back yet. Null when the depth isn't known or the count is out of range.
 std::optional<uint32_t> find_slots_not_counted(uint32_t count, std::optional<uint32_t> depth);
 
+// Role-specific detail of a stream count register.
+struct SenderFreeSlotsDetail {
+    std::optional<uint32_t> unsent;
+};
+
+struct DownstreamFreeSlotsDetail {
+    std::optional<uint32_t> uncredited;
+};
+
+struct ReceiverPktsSentDetail {
+    std::optional<CreditMode> credit_mode;
+};
+
+struct PlainStreamCountDetail {};
+
+using StreamCountDetail =
+    std::variant<SenderFreeSlotsDetail, DownstreamFreeSlotsDetail, ReceiverPktsSentDetail, PlainStreamCountDetail>;
+
+struct StreamCount {
+    std::optional<uint32_t> raw;
+    uint32_t count = 0;
+    // Sign-extended count when count > depth; null when in range.
+    std::optional<int32_t> signed_count;
+    std::optional<uint32_t> depth;
+    StreamCountDetail detail;
+};
+
 // -- The ERISC sync (MULTI_RISC_TEARDOWN_SYNC).
 
 // What the ERISC sync's value says. Both are null for a value the router never writes.
@@ -79,15 +106,18 @@ struct EriscSyncState {
 // The step and phase the ERISC sync's value says, as the router writes it (sync_erisc, make_erisc_sync_value).
 EriscSyncState read_erisc_sync(uint32_t value);
 
+struct EriscSync {
+    std::optional<uint32_t> raw;
+    uint32_t value = 0;
+    std::optional<EriscSyncPhase> phase;
+    std::optional<EriscSyncStep> step;
+};
+
 // -- Shown.
 
-// A count's read, for a register whose role is `role`: `count`, its `depth`, and by role `unsent`
-// (sender_free_slots), `credit_mode` (receiver_pkts_sent) or `uncredited` (downstream_free_slots). Out of range, also
-// `signed`, and the derived value null.
-nlohmann::ordered_json make_stream_count_json(
-    uint32_t count, StreamRole role, const StreamRegisterFacts& register_facts);
+StreamCount decode_stream_count(
+    std::optional<uint32_t> raw, uint32_t count, StreamRole role, const StreamRegisterFacts& register_facts);
 
-// The ERISC sync's read: its `value`, and the `phase` and `step` it says (read_erisc_sync).
-nlohmann::ordered_json make_erisc_sync_json(uint32_t value);
+EriscSync decode_erisc_sync(std::optional<uint32_t> raw, uint32_t value);
 
 }  // namespace tt::tt_fabric::decode

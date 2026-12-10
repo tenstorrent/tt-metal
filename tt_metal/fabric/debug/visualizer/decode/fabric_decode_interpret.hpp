@@ -7,8 +7,6 @@
 // Serializer's wire type, or, where it needs the value's context, an Interpreter's Output. An interpreter sees one
 // element of one read and the manifest facts in its context, never bytes, another region, another round or another
 // router: anything that needs two values is analysis. It never throws, whatever the value holds.
-//
-// What a value is shown as is described from the types alone (describe_interpreted), by the serializer's describe.
 
 #pragma once
 
@@ -20,6 +18,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -28,15 +27,16 @@
 #include <enchantum/enchantum.hpp>
 #include <nlohmann/json.hpp>
 #include <reflect>
+#include <tt_stl/concepts.hpp>
 
-#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_describe.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_enum_names.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_header.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_header.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_type_registry.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -160,16 +160,6 @@ json make_interpreted_json(const T& value, const ValueContext& context) {
     return visualizer::write_json(make_shown(value, context));
 }
 
-// What a T is shown as, described: a whole region's Output for a region interpreter, else one element's.
-template <typename T>
-visualizer::TypeDescription describe_interpreted(visualizer::TypeDefinitions& definitions) {
-    if constexpr (has_region_interpreter<T>) {
-        return visualizer::describe<typename Interpreter<T>::Output>(definitions);
-    } else {
-        return visualizer::describe<shown_t<T>>(definitions);
-    }
-}
-
 // -- Meanings that need no context: the wire types of the kernel types' Serializers, below.
 
 // A worker's NOC coordinates. WorkerXY has constructors, so it isn't an aggregate reflect can read.
@@ -177,6 +167,9 @@ struct WorkerCoordinates {
     uint16_t x = 0;
     uint16_t y = 0;
 };
+static_assert(
+    sizeof(WorkerXY) == sizeof(WorkerCoordinates),
+    "DRIFT CAUGHT IN FABRIC VISUALIZER - DECODE: WorkerCoordinates mirrors WorkerXY");
 
 // A mask of a flag enum's enumerators: its number, the names of the one-bit enumerators set in it, and the bits no
 // enumerator names, null when there are none. Its own enum would be written as one enumerator.
@@ -196,6 +189,13 @@ struct HandshakeInfoView {
     std::array<uint32_t, 2> padding{};
     std::array<uint32_t, 4> scratch{};
 };
+static_assert(
+    sizeof(erisc::datamover::handshake::handshake_info_t) == sizeof(HandshakeInfoView) &&
+        std::extent_v<decltype(erisc::datamover::handshake::handshake_info_t::padding)> ==
+            std::tuple_size_v<decltype(HandshakeInfoView::padding)> &&
+        std::extent_v<decltype(erisc::datamover::handshake::handshake_info_t::scratch)> ==
+            std::tuple_size_v<decltype(HandshakeInfoView::scratch)>,
+    "DRIFT CAUGHT IN FABRIC VISUALIZER - DECODE: HandshakeInfoView mirrors handshake_info_t");
 
 // DynamicInfo's members, by name: reflect can't read its erisc C array.
 struct DynamicInfoView {
@@ -203,13 +203,22 @@ struct DynamicInfoView {
     BandwidthTelemetry rx_bandwidth{};
     std::array<EriscDynamicEntry, 2> erisc{};
 };
+static_assert(
+    sizeof(DynamicInfo) == sizeof(DynamicInfoView) &&
+        std::extent_v<decltype(DynamicInfo::erisc)> == std::tuple_size_v<decltype(DynamicInfoView::erisc)>,
+    "DRIFT CAUGHT IN FABRIC VISUALIZER - DECODE: DynamicInfoView mirrors DynamicInfo");
 
 // The router's own part of the routing table, its state_manager: the router's state and the host's command. The rest
-// is the chip's, written once per chip by make_chip_routing_table_json (fabric_decode_routing_table.hpp).
+// is the chip's, decoded once per chip by decode_chip_routing_table (fabric_decode_routing_table.hpp).
 struct RouterStateView {
     RouterState state{};
     RouterCommand command{};
 };
+static_assert(
+    sizeof(RouterStateManager) == sizeof(RouterState) + sizeof(RouterStateManager::padding0) + sizeof(RouterCommand) +
+                                      sizeof(RouterStateManager::padding1) &&
+        offsetof(RouterStateManager, state) == 0 && offsetof(RouterStateManager, command) == 16,
+    "DRIFT CAUGHT IN FABRIC VISUALIZER - DECODE: RouterStateView mirrors RouterStateManager's non-padding members");
 
 }  // namespace tt::tt_fabric::decode
 
@@ -258,7 +267,7 @@ struct Serializer<routing_l1_info_t> {
 };
 
 // The enums enchantum can't reach, by their tables' names (fabric_decode_enum_names.hpp), or a value no enumerator
-// names as its number. Described as text, since the tables list no values.
+// names as its number.
 template <>
 struct Serializer<EDMStatus> {
     using Wire = std::string;
@@ -317,6 +326,10 @@ struct FabricTelemetryView {
     EDMStatus postcode{};
     std::array<uint32_t, 7> scratch{};
 };
+static_assert(
+    sizeof(FabricTelemetry) == sizeof(FabricTelemetryView) &&
+        std::extent_v<decltype(FabricTelemetry::scratch)> == std::tuple_size_v<decltype(FabricTelemetryView::scratch)>,
+    "DRIFT CAUGHT IN FABRIC VISUALIZER - DECODE: FabricTelemetryView mirrors FabricTelemetry");
 
 // A FabricTelemetry of another version, which is another layout: its version, and its words as they are.
 struct OtherFabricTelemetryVersion {
@@ -333,13 +346,13 @@ struct Interpreter<FabricTelemetry> {
 };
 
 // One ring buffer slot's header: the members every header type shares, from PacketHeaderBase, then its command and its
-// route. The command and route are held as JSON until their parts are structs.
+// route.
 struct PacketHeaderView {
     NocSendType noc_send_type{};
     uint16_t payload_size_bytes = 0;
     uint8_t src_ch_id = 0;
-    json command;
-    json route;
+    std::optional<NocCommand> command;
+    PacketRoute route;
 };
 
 namespace detail {
@@ -354,12 +367,12 @@ PacketHeaderView make_slot_view(const Header& header, const ValueContext& contex
         .noc_send_type = noc_send_type,
         .payload_size_bytes = header.payload_size_bytes,
         .src_ch_id = header.src_ch_id,
-        .command = make_noc_command_json(command_fields, noc_send_type, context)};
+        .command = decode_noc_command(command_fields, noc_send_type, context)};
 }
 
 }  // namespace detail
 
-// Every 1D header type fabric can pick: its shared members, its command and its route (make_1d_route_json). Where the
+// Every 1D header type fabric can pick: its shared members, its command and its route (decode_1d_route). Where the
 // route takes the packet, and whether the slot was ever written, are the ring buffer's analysis
 // (fabric_decode_packet_path.hpp).
 template <uint32_t ExtensionWords>
@@ -367,20 +380,20 @@ struct Interpreter<LowLatencyPacketHeaderT<ExtensionWords>> {
     using Output = PacketHeaderView;
     static Output interpret(const LowLatencyPacketHeaderT<ExtensionWords>& value, const ValueContext& context) {
         PacketHeaderView out = detail::make_slot_view(value, context);
-        out.route = make_1d_route_json(read_1d_header_hop_actions(value));
+        out.route = decode_1d_route(read_1d_header_hop_actions(value));
         return out;
     }
 };
 
-// Every 2D header type fabric can pick: its shared members, its command and its route (make_2d_route_json). The path
-// and whether the slot was written are the ring buffer's analysis, as in 1D.
+// Every 2D header type fabric can pick: its shared members, its command and its route (decode_2d_route). The path and
+// whether the slot was written are the ring buffer's analysis, as in 1D.
 template <int RouteBufferSize>
 struct Interpreter<HybridMeshPacketHeaderT<RouteBufferSize>> {
     using Output = PacketHeaderView;
     static Output interpret(const HybridMeshPacketHeaderT<RouteBufferSize>& value, const ValueContext& context) {
         PacketHeaderView out = detail::make_slot_view(value, context);
         const std::array<uint8_t, RouteBufferSize> route_buffer = copy_2d_route_buffer(value);
-        // The header's mcast_params holds one hop count per planar direction, the ones before Z. make_2d_route_json's
+        // The header's mcast_params holds one hop count per planar direction, the ones before Z. decode_2d_route's
         // array has the same length, so a change to either is caught here rather than by dropping a count.
         std::array<uint16_t, 4> mcast_params{};
         static_assert(
@@ -393,7 +406,7 @@ struct Interpreter<HybridMeshPacketHeaderT<RouteBufferSize>> {
         }
         const FabricNodeId dst_start(MeshId{value.dst_start_mesh_id}, value.dst_start_chip_id);
         const Route2DMaps maps = split_2d_route_maps(route_buffer, context.mesh);
-        out.route = make_2d_route_json(maps, dst_start, mcast_params);
+        out.route = decode_2d_route(maps, dst_start, mcast_params);
         return out;
     }
 };
@@ -405,6 +418,81 @@ consteval bool are_interpretable(manifest::TypeList<Ts...> /*types*/) {
     return (Interpretable<Ts> && ...);
 }
 
+// What alternative(s) a registered type T contributes to DecodedElement:
+// - region-level interpreter (std::byte): none (shown directly as ByteCounts in ReadValue)
+// - element-level interpreter returning std::variant<As...>: flattened As...
+// - element-level interpreter returning Output: Output
+// - Serializer whose Wire is a reflectable struct: Wire (so every struct alternative carries a "kind" discriminant)
+// - everything else: T
+template <typename T>
+struct ElementAlternatives {
+    using type = manifest::TypeList<T>;
+};
+
+template <has_region_interpreter T>
+struct ElementAlternatives<T> {
+    using type = manifest::TypeList<>;
+};
+
+template <has_element_interpreter T>
+struct ElementAlternatives<T> {
+    using type = manifest::TypeList<typename Interpreter<T>::Output>;
+};
+
+template <has_element_interpreter T>
+    requires ttsl::is_specialization_v<typename Interpreter<T>::Output, std::variant>
+struct ElementAlternatives<T> {
+    template <typename V>
+    struct Unpack;
+    template <typename... As>
+    struct Unpack<std::variant<As...>> {
+        using type = manifest::TypeList<As...>;
+    };
+    using type = typename Unpack<typename Interpreter<T>::Output>::type;
+};
+
+template <typename T>
+    requires(
+        !has_region_interpreter<T> && !has_element_interpreter<T> && visualizer::detail::has_wire<T> &&
+        visualizer::is_reflectable_struct<typename visualizer::Serializer<T>::Wire>)
+struct ElementAlternatives<T> {
+    using type = manifest::TypeList<typename visualizer::Serializer<T>::Wire>;
+};
+
+template <typename Acc, typename List>
+struct UniqueTypeList;
+
+template <typename... Acc>
+struct UniqueTypeList<manifest::TypeList<Acc...>, manifest::TypeList<>> {
+    using type = manifest::TypeList<Acc...>;
+};
+
+template <typename... Acc, typename Head, typename... Tail>
+struct UniqueTypeList<manifest::TypeList<Acc...>, manifest::TypeList<Head, Tail...>>
+    : UniqueTypeList<
+          std::conditional_t<
+              (std::is_same_v<Head, Acc> || ...),
+              manifest::TypeList<Acc...>,
+              manifest::TypeList<Acc..., Head>>,
+          manifest::TypeList<Tail...>> {};
+
+template <typename List>
+struct CollectElementAlternatives;
+
+template <typename... Ts>
+struct CollectElementAlternatives<manifest::TypeList<Ts...>> {
+    using concatenated = typename manifest::detail::concat_type_lists<typename ElementAlternatives<Ts>::type...>::type;
+    using unique = typename UniqueTypeList<manifest::TypeList<>, concatenated>::type;
+};
+
+template <typename List>
+struct TypeListToVariant;
+
+template <typename... Ts>
+struct TypeListToVariant<manifest::TypeList<Ts...>> {
+    using type = std::variant<Ts...>;
+};
+
 }  // namespace detail
 
 // Ensures that every registered type can be shown: by the serializer, or by an Interpreter where its meaning needs the
@@ -413,5 +501,34 @@ static_assert(
     detail::are_interpretable(manifest::RegisteredTypes{}),
     "Every registered type needs a serializer rule or an Interpreter: give it a Serializer or an Interpreter "
     "(fabric_decode_interpret.hpp)");
+
+// Sum type of every element value any registered region type can produce, derived automatically from RegisteredTypes.
+using DecodedElement = typename detail::TypeListToVariant<
+    typename detail::CollectElementAlternatives<manifest::RegisteredTypes>::unique>::type;
+
+// Turns one interpreted element of registered type T into a DecodedElement.
+template <typename T>
+DecodedElement make_decoded_element(const T& value, const ValueContext& context) {
+    if constexpr (has_element_interpreter<T>) {
+        auto shown = Interpreter<T>::interpret(value, context);
+        if constexpr (ttsl::is_specialization_v<std::remove_cvref_t<decltype(shown)>, std::variant>) {
+            return std::visit(
+                [](auto&& alternative) -> DecodedElement {
+                    return DecodedElement(std::forward<decltype(alternative)>(alternative));
+                },
+                std::move(shown));
+        } else {
+            return DecodedElement(std::move(shown));
+        }
+    } else if constexpr (visualizer::detail::has_wire<T>) {
+        if constexpr (visualizer::is_reflectable_struct<typename visualizer::Serializer<T>::Wire>) {
+            return DecodedElement(visualizer::Serializer<T>::to_wire(value));
+        } else {
+            return DecodedElement(value);
+        }
+    } else {
+        return DecodedElement(value);
+    }
+}
 
 }  // namespace tt::tt_fabric::decode

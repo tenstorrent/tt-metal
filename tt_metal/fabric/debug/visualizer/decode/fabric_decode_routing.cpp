@@ -201,8 +201,7 @@ RoutingAnalysis analyze_routing_tables(
             copy = std::prev(chip->copies.end());
         }
         copy->routers.push_back(capture.get_path());
-        analysis.copy_by_router[capture.get_path()] =
-            static_cast<uint32_t>(std::distance(chip->copies.begin(), copy));
+        analysis.copy_by_router[capture.get_path()] = static_cast<uint32_t>(std::distance(chip->copies.begin(), copy));
     }
     for (const ChipRouting& chip : analysis.chips) {
         add_chip_findings(chip, facts, findings);
@@ -222,7 +221,7 @@ ChipAnalysis make_chip_analysis(const ChipRouting& routing, const RankContext& r
             .routers = copy.routers,
             .read_router = copy.routers.front(),
             .at = copy.read.at,
-            .table = make_chip_routing_table_json(copy.read.table, context)});
+            .table = decode_chip_routing_table(copy.read.table, context)});
     }
     return analysis;
 }
