@@ -23,12 +23,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class ReuseDestLayout:
-    """``inner_dim`` input tiles fold into each output tile.
-
-    The inputs one output tile consumes are strided by
-    ``output_tiles_in_block`` rather than contiguous, because the kernel walks
-    a block at a time.
-    """
+    """``inner_dim`` inputs per output tile, strided by ``output_tiles_in_block``."""
 
     inner_dim: int = 1
     output_tiles_in_block: int = 1
@@ -64,8 +59,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
 
     LAYOUT = ReuseDestLayout
 
-    #: One operand comes from Dest, so the device never unpacks most of the
-    #: other operand's tiles, and neither does this.
+    #: One operand comes from Dest, so most of the other's tiles go unread.
     READS_EVERY_INPUT = False
 
     def tile_grid(
@@ -98,8 +92,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
             EltwiseBinaryReuseDestType.DEST_TO_SRCA,
             EltwiseBinaryReuseDestType.DEST_TO_SRCB,
         ):
-            # Named rather than left to an else, since the enum also has NONE,
-            # which would quietly build the SrcB chain.
+            # Explicit, since NONE would otherwise build the SrcB chain.
             raise ValueError(
                 f"{self.reuse_dest_type} does not feed Dest back into an "
                 f"operand, so there is no reuse-dest chain to build. This "
@@ -111,13 +104,9 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
         chain = Chain()
         for out in range(cfg.output_tiles):
             dest = Dest(out)
-            # Two index schemes over one operand. The seed sits at the output
-            # tile's own position, the streamed tiles walk the block. They
-            # diverge only across blocks, which valid_output_dimensions excludes.
+            # The seed is at the output's own index, the stream walks the block.
             block, in_block = divmod(out, output_tiles_in_block)
-            # The seed goes through SrcA, not straight from L1. The kernel
-            # unpacks into SrcA and moves it over with an A2D datacopy, so the
-            # seed sees src-register storage on the way.
+            # The kernel seeds through SrcA with an A2D datacopy.
             chain.then(
                 self.l1_to_srcA(cfg, source=self.source(0, out)),
                 self.src_to_dest(
@@ -144,8 +133,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
                         self.l1_to_srcA(cfg, source=self.source(0, index)),
                         self.dest_to_srcB(cfg, source=dest),
                     )
-                # Replaces Dest rather than accumulating, the feedback being
-                # the operand.
+                # Replaces Dest, since Dest is already an operand.
                 self._math_steps(chain, cfg, accumulate=False, dest=dest)
             chain.then(self.dest_to_l1(cfg, into=Out(out), source=dest))
         return chain
