@@ -348,6 +348,7 @@ ALWI void matmul_block_k(
     std::uint32_t kt_dim,
     std::uint32_t k_steps,
     std::uint32_t in1_k_stride,
+    std::uint32_t in0_k_stride = 1,
     std::uint32_t call_line = __builtin_LINE()) {
 #ifndef ARCH_QUASAR
     LLK_SAN_FUNCTION();
@@ -355,7 +356,13 @@ ALWI void matmul_block_k(
     UNPACK(({
         for (std::uint32_t k = 0; k < k_steps; k++) {
             llk_unpack_AB_matmul(
-                in0_cb_id, in1_cb_id, in0_tile_index + k, in1_tile_index + k * in1_k_stride, ct_dim, rt_dim, kt_dim);
+                in0_cb_id,
+                in1_cb_id,
+                in0_tile_index + k * in0_k_stride,
+                in1_tile_index + k * in1_k_stride,
+                ct_dim,
+                rt_dim,
+                kt_dim);
         }
     }));
 #ifdef ARCH_BLACKHOLE
@@ -370,7 +377,7 @@ ALWI void matmul_block_k(
         matmul_block<row_mop>(
             in0_cb_id,
             in1_cb_id,
-            in0_tile_index + k,
+            in0_tile_index + k * in0_k_stride,
             in1_tile_index + k * in1_k_stride,
             idst,
             transpose,
