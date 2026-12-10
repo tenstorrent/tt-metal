@@ -1,0 +1,49 @@
+GATE GO nothing runs, nothing queued; idle check: 0
+BEFORE CHIPS 32 of 32 (PCI 32, device nodes 32, firmware answers on 32; links 28 32.0x1; 4 32.0x8;), load 8.78
+note to sulphur: rc=0 8d1b6cfb0d6030cc
+[chain] 2026-12-10 02:18:24 t1657-cb-1: submitted job 656
+[chain] 2026-12-10 02:24:51 t1657-cb-1: job 656 ended: status completed exit 0
+broker job 656: status completed, exit 0, chain_job rc 0
+[02:18:27] [stdout] job1597 21:18:27 EST: start t1657-cb-1: label t1657-cb, plan s7,s9,t7,k, 536 s to the deadline, tree 48f9f6a47a13, load 7.74, broker job 656-6569f08164fe
+[02:18:47] [stdout] job1597 at 24 s: 2026-12-10 02:18:38.499 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:test_t1205:345 - T1205 body: the device is 
+[02:19:07] [stdout] job1597 at 44 s: 2026-12-10 02:18:58.161 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:load:303 - T1205 load 'comfy_pruned_v1t_402
+[02:19:27] [stdout] job1597 at 64 s: 2026-12-10 02:19:20.999 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:318 - T1205 loaded in 42.43 s (482 s l
+[02:19:28] [stdout] job1597 21:19:28 EST: running 65 s
+[02:19:47] [stdout] job1597 at 84 s: 2026-12-10 02:19:30.437 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:load:303 - T1205 load 'vae_encoder_t1_h256_
+[02:20:07] [stdout] job1597 at 104 s: 2026-12-10 02:19:30.437 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:load:303 - T1205 load 'vae_encoder_t1_h256_
+[02:20:27] [stdout] job1597 at 124 s: 2026-12-10 02:19:30.437 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:load:303 - T1205 load 'vae_encoder_t1_h256_
+[02:20:29] [stdout] job1597 21:20:29 EST: running 126 s
+[02:20:47] [stdout] job1597 at 144 s: 2026-12-10 02:20:42.673 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip S7 seed 44 warm: wall
+[02:21:07] [stdout] job1597 at 164 s: 2026-12-10 02:20:57.084 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip S7 seed 44 warm: wall
+[02:21:27] [stdout] job1597 at 184 s: 2026-12-10 02:21:25.283 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip S7 seed 42 timed: wal
+[02:21:31] [stdout] job1597 21:21:31 EST: running 188 s
+[02:21:47] [stdout] job1597 at 204 s: 2026-12-10 02:21:39.361 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip S7 seed 43 timed: wal
+[02:22:07] [stdout] job1597 at 224 s: 2026-12-10 02:21:55.183 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip S9 seed 44 warm: wall
+[02:22:27] [stdout] job1597 at 244 s: 2026-12-10 02:22:26.626 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip S9 seed 42 timed: wal
+[02:22:32] [stdout] job1597 21:22:32 EST: running 249 s
+[02:22:47] [stdout] job1597 at 264 s: 2026-12-10 02:22:42.358 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip S9 seed 43 timed: wal
+[02:23:07] [stdout] job1597 at 284 s: 2026-12-10 02:22:56.635 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip T7 seed 44 warm: wall
+[02:23:27] [stdout] job1597 at 304 s: 2026-12-10 02:23:24.929 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip T7 seed 42 timed: wal
+[02:23:33] [stdout] job1597 21:23:33 EST: running 310 s
+[02:23:47] [stdout] job1597 at 324 s: 2026-12-10 02:23:39.020 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip T7 seed 43 timed: wal
+[02:24:07] [stdout] job1597 at 344 s: 2026-12-10 02:24:07.288 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip K seed 44 timed: wall
+[02:24:27] [stdout] job1597 at 364 s: 2026-12-10 02:24:21.261 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip K seed 42 timed: wall
+[02:24:34] [stdout] job1597 21:24:34 EST: running 371 s
+[02:24:40] [stdout] 2026-12-10 02:22:10.901 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip S9 seed 44 timed: wall 15.24 s, decode 2.6001, blend 1.5331, callback 2.336, load 5.6, two_pass True, frames f0
+[02:24:40] [stdout] 2026-12-10 02:22:26.626 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip S9 seed 42 timed: wall 15.25 s, decode 2.6222, blend 1.5541, callback 2.3582, load 4.4, two_pass True, frames 7
+[02:24:40] [stdout] 2026-12-10 02:22:42.358 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip S9 seed 43 timed: wall 15.26 s, decode 2.6216, blend 1.5555, callback 2.3518, load 4.0, two_pass True, frames 9
+[02:24:40] [stdout] 2026-12-10 02:22:56.635 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip T7 seed 44 warm: wall 13.77 s, decode 1.1143, blend 0.0464, callback 0.4886, load 3.6, two_pass True, frames 6b
+[02:24:40] [stdout] 2026-12-10 02:23:10.767 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip T7 seed 44 timed: wall 13.69 s, decode 1.1123, blend 0.0446, callback 0.4704, load 3.3, two_pass True, frames 6
+[02:24:40] [stdout] 2026-12-10 02:23:24.929 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip T7 seed 42 timed: wall 13.70 s, decode 1.1013, blend 0.034, callback 0.3096, load 3.0, two_pass True, frames 54
+[02:24:40] [stdout] 2026-12-10 02:23:39.020 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip T7 seed 43 timed: wall 13.65 s, decode 1.1109, blend 0.0445, callback 0.4756, load 2.7, two_pass True, frames 8
+[02:24:40] [stdout] 2026-12-10 02:23:53.172 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip K seed 44 warm: wall 13.72 s, decode 1.074, blend 0.0109, callback None, load 2.5, two_pass True, frames f09313
+[02:24:40] [stdout] 2026-12-10 02:24:07.288 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip K seed 44 timed: wall 13.68 s, decode 1.0811, blend 0.0109, callback None, load 2.3, two_pass True, frames f093
+[02:24:40] [stdout] 2026-12-10 02:24:21.261 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip K seed 42 timed: wall 13.54 s, decode 1.0812, blend 0.0109, callback None, load 2.3, two_pass True, frames 7d0d
+[02:24:40] [stdout] 2026-12-10 02:24:35.180 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:_run:332 - T1205 clip K seed 43 timed: wall 13.49 s, decode 1.0747, blend 0.0109, callback None, load 4.7, two_pass True, frames 97c8
+[02:24:40] [stdout] 2026-12-10 02:24:35.182 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1657_cb_t1657_cb_1:test_t1205:364 - T1205 body ends: the fixture closes the device
+[02:24:40] [stdout] job1597 21:24:40 EST: end t1657-cb-1 after 377 s, rc 0, load 4.01
+[02:24:40] [stdout] job1597 21:24:40 EST: DONE flash: 
+[02:24:40] [stdout] job1597 21:24:40 EST: RESULT DONE
+RESULT DONE
+AFTER CHIPS 32 of 32 (PCI 32, device nodes 32, firmware answers on 32; links 28 32.0x1; 4 32.0x8;), load 3.39
+JOBID 656

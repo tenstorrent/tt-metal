@@ -1,0 +1,8 @@
+arm  decode_s  blend_s  wall_s  callback_s  load1  clips
+K       1.081    0.011   13.54       0.000    2.3  3
+S7      1.099    0.034   13.62       0.491    6.8  3
+S9      2.622    1.554   15.25       2.352    4.4  3
+T7      1.111    0.044   13.69       0.470    3.0  3
+the tree's trim: decode T7 - S7 = +0.012 s (blend +0.011 s): cleared
+the server's band hold: decode S9 - S7 = +1.522 s (blend +1.520 s): named
+FIRST: t1657 callback job (f201 at 160 W, medians of 3 clips, s): K decode 1.08 blend 0.01 load 2; S7 decode 1.10 blend 0.03 load 7; S9 decode 2.62 blend 1.55 load 4; T7 decode 1.11 blend 0.04 load 3. the tree's trim: decode T7 - S7 = +0.012 s (blend +0.011 s): cleared. the server's band hold: decode S9 - S7 = +1.522 s (blend +1.520 s): named.
