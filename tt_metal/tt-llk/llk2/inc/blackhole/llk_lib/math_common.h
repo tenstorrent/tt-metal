@@ -56,6 +56,12 @@
 //     every FPU op's and SFPU function's configure calls before anything else it writes, and every replay record on
 //     this thread outside matmul.h. New math-thread code that writes Dest mode, ALU formats, an address modifier or a
 //     replay slot without going through these must call math_forget_configuration() itself.
+//   - Replay records no LLK code writes: the SFPI compiler inserts its own REPLAY records into SFPU code (its Tensix
+//     replay optimisation, on unless -mno-tt-tensix-optimize-replay; seen in the k2 ports' trisc1 ELFs as e.g.
+//     ttreplay 0,32,1,1 and 15,17,1,1, over matmul's slots 16..31). Any math-thread SFPU code, the vec functions'
+//     and kernel-authored SFPI alike, may overwrite matmul's replay, so its configure must forget the record before
+//     the SFPU runs: vec_configure, vec_binary_configure and vec_triangle_solve_configure call
+//     math_forget_configuration() first, on their own (not only through set_hold_addr_mod / set_addr_mod).
 //   - The registers are this thread's (address modifiers, replay slots) or shared config that the other threads do not
 //     write in these fields (pack writes Dstacc, unpack SrcAUnsigned / SrcBUnsigned, each byte-masked).
 //

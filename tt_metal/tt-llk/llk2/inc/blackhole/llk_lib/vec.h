@@ -294,6 +294,10 @@ inline __attribute__((always_inline)) void vec_configure()
         P.num_faces == faces_per_full_tile && P.face_r_dim == max_face_rows, "32x32 tiles only, for now: the face loop below assumes four 16-row faces");
     static_assert(P.function != VecFunction::None, "name an SFPU function");
 
+    // Before any write: the SFPI code this configure sets up may carry replay records the compiler inserted
+    // (math_common.h), and the Dest mode below is FPU state too. Explicit, not left to set_hold_addr_mod.
+    math_forget_configuration();
+
     // The SFPU's Dest mode is ALU config, shared with the FPU: wait for both to drain before writing it.
     // The wait is this write's alone (platform::stall_scope); nothing after it needs it.
     const auto write_dest_mode = [] __attribute__((always_inline))
