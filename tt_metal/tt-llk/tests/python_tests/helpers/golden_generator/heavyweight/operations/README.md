@@ -226,6 +226,12 @@ the chain is *built* from, fixed before it runs. Data flows through `Registers`.
 | `tiles_per_output` | `1` | Input tiles folded into one output tile. *How* they fold is the operation's business. |
 | `output_tiles` | `1` | Output tiles the chain produces, one `Out` slot each. |
 | `layout` | `FoldLayout()` | An instance of the op's `LAYOUT` as the run passed it, read as attributes (`cfg.layout.ct_dim`), for a chain whose indexing needs more than the two counts above (matmul's `ct_dim`, reuse-dest's `output_tiles_in_block`). |
+| `pack` | `PackEffects()` | The packer's effects, below. |
+
+`PackEffects` fields:
+
+| Field | Default | Notes |
+|---|---|---|
 | `relu_type` | `NoRelu` | Packer ReLU. |
 | `relu_threshold` | `0.0` | Narrowed to the packer register's 16 bits before comparison. |
 | `edge_mask` | `None` | `PackEdgeMask`. |
@@ -239,7 +245,7 @@ the chain is *built* from, fixed before it runs. Data flows through `Registers`.
 | `op_name` | Used as the math step's trace name. |
 | `Golden(arch=None, blocks=None)` | `blocks` overrides the profile's blocks, for a test driving one architecture's op through another's. Raises a pointed `TypeError` if neither is given, so using an arch-independent class by accident fails loudly. |
 | `build_chain(cfg)` | **Abstract.** Every op declares its own pipeline, **over every output tile**: output tile `t` packs into `Out(t)`, and the chain names the `In(operand, tile)` slots it reads. Which inputs feed which output is the chain's to say, so no op overrides `run`. |
-| `LAYOUT` | The frozen dataclass of the op's tile grid: `FoldLayout` (`num_tiles_per_output`) here, `MatmulLayout` (`rt_dim`, `ct_dim`, `kt_dim`) for matmul, `ReuseDestLayout` (`inner_dim`, `output_tiles_in_block`) for reuse-dest. Its fields, with their defaults, are `run`'s keyword arguments that shape the grid. |
+| `LAYOUT` | The frozen dataclass of the op's tile grid: `FoldLayout` (`num_tiles_per_output`) here, `MatmulLayout` (`rt_dim`, `ct_dim`, `kt_dim`) for matmul, `ReuseDestLayout` (`inner_dim`, `output_tiles_in_block`) for reuse-dest. An instance is `run`'s `layout` argument. |
 | `tile_grid(layout, operand_tiles)` | Checks the operands fit the layout and returns `(tiles_per_output, output_tiles)`. The default folds `num_tiles_per_output` consecutive tiles of every operand, so operands must be the same size. |
 | `READS_EVERY_INPUT` | `True`: `run` refuses a staged input tile the chain never reads. Reuse-dest says `False`, because one operand comes from Dest and the device never unpacks most of the other's tiles either. |
 | `source(operand, tile=0)` | The `In` slot holding one tile of one operand: `In(0)`, `In(1)`, then `In(0, 1)`, `In(0, 2)`. |
@@ -275,7 +281,7 @@ Dest slot.
 
 ### Running
 
-#### `run(stimuli, in_formats, out_format, *, dest_acc=False, dest_format=None, num_faces=4, face_r_dim=16, dense_layout=False, trace=None, dest_out=None, **kwargs)`
+#### `run(stimuli, in_formats, out_format, *, dest_acc=False, dest_format=None, num_faces=4, face_r_dim=16, dense_layout=False, trace=None, dest_out=None, layout=None, pack=None)`
 
 Takes and returns what a test has: **tensors**. The blocks only handle L1 bytes,
 so this is the adapter on either side, and nothing else. It is the same for every
@@ -298,7 +304,8 @@ The op shapes the run only through `LAYOUT`, `tile_grid` and its chain.
 | `dense_layout` | Say `True` if tensor stimuli came from `use_dense_tile_dimensions=True`. An L1 image states its own layout. |
 | `trace` | List to collect `StageRecord`s. |
 | `dest_out` | List to collect each output tile's Dest before the pack, to show beside a packed-output mismatch. |
-| `**kwargs` | The fields of the op's `LAYOUT` (`num_tiles_per_output`, `rt_dim`, `inner_dim` and so on), then the pack effects forwarded into `OpConfig`: `relu_type`, `relu_threshold`, `edge_mask`, `stoch_rnd`. Anything else is a `TypeError` naming both lists. |
+| `layout` | An instance of the op's `LAYOUT`, for example `MatmulLayout(rt_dim=2, kt_dim=4)`. Defaults to `LAYOUT()`. Another op's layout class is a `TypeError`. |
+| `pack` | A `PackEffects`. Defaults to none. |
 
 > Do **not** pre-quantize stimuli to the output lattice. The stimuli and the
 > golden go through the same packer, so they land on the same lattice by

@@ -28,11 +28,14 @@ from helpers.golden_generator.heavyweight.operations import (
     DataCopyGolden,
     EltwiseBinaryGolden,
     EltwiseBinaryReuseDestGolden,
+    FoldLayout,
     In,
     MatmulGolden,
+    MatmulLayout,
     Op,
     Out,
     Registers,
+    ReuseDestLayout,
     get_golden,
     profile_for,
 )
@@ -121,7 +124,6 @@ def test_the_float32_src_family_matches_the_harness(arch):
                 tiles_per_output=1,
                 dest_format=dest_format,
                 dest_acc=dest_acc,
-                pack_effects={},
             )
         except ValueError:
             continue  # the pair has no legal Dest on this architecture
@@ -180,7 +182,7 @@ def test_the_wide_float_refusal_asks_for_something_run_can_take():
 # reuse_dest block geometry
 
 
-def _reuse_dest(tiles_a, tiles_b=None, **kwargs):
+def _reuse_dest(tiles_a, tiles_b=None, layout=None):
     golden = EltwiseBinaryReuseDestGolden(
         MathOperation.Elwadd,
         MathFidelity.LoFi,
@@ -189,23 +191,31 @@ def _reuse_dest(tiles_a, tiles_b=None, **kwargs):
     )
     a = torch.cat([torch.full((TILE,), float(v)) for v in tiles_a])
     b = torch.cat([torch.full((TILE,), float(v)) for v in (tiles_b or tiles_a)])
-    return golden.run([a, b], DataFormat.Float16_b, DataFormat.Float16_b, **kwargs)
+    return golden.run([a, b], DataFormat.Float16_b, DataFormat.Float16_b, layout=layout)
 
 
 @pytest.mark.parametrize(
-    "tiles, kwargs, match",
+    "tiles, layout, match",
     [
         # tile 2 would go unused
-        ([1] * 3, dict(inner_dim=2), "not a whole number of 2-tile blocks"),
+        ([1] * 3, ReuseDestLayout(inner_dim=2), "not a whole number of 2-tile blocks"),
         # would read tile 6
         (
             [1] * 6,
-            dict(inner_dim=2, output_tiles_in_block=2),
+            ReuseDestLayout(inner_dim=2, output_tiles_in_block=2),
             "not a whole number of 4-tile blocks",
         ),
-        ([1] * 2, dict(inner_dim=0), "must be positive"),
-        ([1] * 2, dict(inner_dim=2, output_tiles_in_block=0), "must be positive"),
-        ([1] * 2, dict(inner_dim=2, output_tiles_in_block=-1), "must be positive"),
+        ([1] * 2, ReuseDestLayout(inner_dim=0), "must be positive"),
+        (
+            [1] * 2,
+            ReuseDestLayout(inner_dim=2, output_tiles_in_block=0),
+            "must be positive",
+        ),
+        (
+            [1] * 2,
+            ReuseDestLayout(inner_dim=2, output_tiles_in_block=-1),
+            "must be positive",
+        ),
     ],
     ids=[
         "leftover_tile",
@@ -215,12 +225,12 @@ def _reuse_dest(tiles_a, tiles_b=None, **kwargs):
         "negative_block",
     ],
 )
-def test_an_incomplete_reuse_dest_block_is_refused(tiles, kwargs, match):
+def test_an_incomplete_reuse_dest_block_is_refused(tiles, layout, match):
     """`match` per case on purpose. Without it a non-positive block size still
     raises, but from decoding an empty tile slice rather than from the guard,
     so the case passes while pinning nothing."""
     with pytest.raises(ValueError, match=match):  # allow-pytest.raises: host-only test
-        _reuse_dest(tiles, **kwargs)
+        _reuse_dest(tiles, layout=layout)
 
 
 def test_reuse_dest_takes_pre_packed_l1_images():
@@ -235,13 +245,13 @@ def test_reuse_dest_takes_pre_packed_l1_images():
     )
     a = torch.cat([torch.full((TILE,), float(v)) for v in (1, 2, 10, 20)])
     b = torch.cat([torch.full((TILE,), float(v)) for v in (3, 4, 30, 40)])
-    kwargs = dict(inner_dim=2, output_tiles_in_block=2)
+    layout = ReuseDestLayout(inner_dim=2, output_tiles_in_block=2)
     from_tensors = golden.run(
-        [a, b], DataFormat.Float16_b, DataFormat.Float16_b, **kwargs
+        [a, b], DataFormat.Float16_b, DataFormat.Float16_b, layout=layout
     )
     images = golden.pack_stimuli([a, b], DataFormat.Float16_b)
     from_images = golden.run(
-        images, DataFormat.Float16_b, DataFormat.Float16_b, **kwargs
+        images, DataFormat.Float16_b, DataFormat.Float16_b, layout=layout
     )
     assert torch.equal(from_tensors, from_images)
 
@@ -250,7 +260,7 @@ def test_reuse_dest_operands_must_match_in_size():
     with pytest.raises(  # allow-pytest.raises: host-only test
         ValueError, match="differ in size"
     ):  # allow-pytest.raises: host-only test
-        _reuse_dest([1] * 4, [1] * 2, inner_dim=2)
+        _reuse_dest([1] * 4, [1] * 2, layout=ReuseDestLayout(inner_dim=2))
 
 
 def test_a_complete_reuse_dest_block_folds_every_tile():
@@ -260,7 +270,9 @@ def test_a_complete_reuse_dest_block_folds_every_tile():
     Dest += B[j+4]. Values are small integers, so every step is exact in bf16."""
     a = [1, 2, 10, 20, 100, 200]
     out = (
-        _reuse_dest(a, a, inner_dim=3, output_tiles_in_block=2).float().reshape(2, TILE)
+        _reuse_dest(a, a, layout=ReuseDestLayout(inner_dim=3, output_tiles_in_block=2))
+        .float()
+        .reshape(2, TILE)
     )
     assert out[0].unique().tolist() == [1 + 1 + 10 + 100]
     assert out[1].unique().tolist() == [2 + 2 + 20 + 200]
@@ -270,10 +282,13 @@ def test_a_complete_reuse_dest_block_folds_every_tile():
 # Golden.run input geometry
 
 
-def _eltwise_add(*operands, **kwargs):
+def _eltwise_add(*operands, depth=1):
     golden = EltwiseBinaryGolden(MathOperation.Elwadd, MathFidelity.LoFi, arch=QUASAR)
     return golden.run(
-        list(operands), DataFormat.Float16_b, DataFormat.Float16_b, **kwargs
+        list(operands),
+        DataFormat.Float16_b,
+        DataFormat.Float16_b,
+        layout=FoldLayout(num_tiles_per_output=depth),
     )
 
 
@@ -285,7 +300,7 @@ def test_a_trailing_partial_tile_is_refused_on_both_paths(blocked, extra):
     with pytest.raises(  # allow-pytest.raises: host-only test
         ValueError, match="whole number"
     ):  # allow-pytest.raises: host-only test
-        _eltwise_add(x, x, num_tiles_per_output=tiles)
+        _eltwise_add(x, x, depth=tiles)
 
 
 @pytest.mark.parametrize("blocked", [False, True], ids=["one_tile", "blocked"])
@@ -294,13 +309,13 @@ def test_operands_of_different_sizes_are_refused(blocked):
     with pytest.raises(  # allow-pytest.raises: host-only test
         ValueError, match="differ in size"
     ):  # allow-pytest.raises: host-only test
-        _eltwise_add(torch.ones(2 * TILE), torch.ones(TILE), num_tiles_per_output=tiles)
+        _eltwise_add(torch.ones(2 * TILE), torch.ones(TILE), depth=tiles)
 
 
 def test_whole_tiles_still_run_on_both_paths():
     a, b = torch.full((2 * TILE,), 1.0), torch.full((2 * TILE,), 2.0)
     assert _eltwise_add(a[:TILE], b[:TILE]).float().unique().tolist() == [3.0]
-    assert _eltwise_add(a, b, num_tiles_per_output=2).float().unique().tolist() == [6.0]
+    assert _eltwise_add(a, b, depth=2).float().unique().tolist() == [6.0]
 
 
 # ---------------------------------------------------------------------------
@@ -375,7 +390,6 @@ def _int8_config(golden, tiles_per_output=1):
         tiles_per_output=tiles_per_output,
         dest_format=None,
         dest_acc=True,
-        pack_effects={},
     )
     return cfg
 
@@ -399,15 +413,18 @@ def test_building_a_chain_does_not_warn_and_running_one_warns_once(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "make, kwargs",
+    "make, layout",
     [
         (
             lambda: EltwiseBinaryGolden(
                 MathOperation.Elwmul, MathFidelity.LoFi, arch=QUASAR
             ),
-            dict(num_tiles_per_output=2),
+            FoldLayout(num_tiles_per_output=2),
         ),
-        (lambda: MatmulGolden(MathFidelity.LoFi, arch=QUASAR), dict(kt_dim=4)),
+        (
+            lambda: MatmulGolden(MathFidelity.LoFi, arch=QUASAR),
+            MatmulLayout(kt_dim=4),
+        ),
     ]
     + [
         (
@@ -417,7 +434,7 @@ def test_building_a_chain_does_not_warn_and_running_one_warns_once(monkeypatch):
                 reuse_dest_type=reuse_dest_type,
                 arch=QUASAR,
             ),
-            dict(inner_dim=4),
+            ReuseDestLayout(inner_dim=4),
         )
         for reuse_dest_type in (
             EltwiseBinaryReuseDestType.DEST_TO_SRCA,
@@ -427,7 +444,7 @@ def test_building_a_chain_does_not_warn_and_running_one_warns_once(monkeypatch):
     ids=["eltwise", "matmul", "reuse_dest_srcA", "reuse_dest_srcB"],
 )
 def test_run_packs_each_operand_once_however_the_chain_reads_it(
-    monkeypatch, make, kwargs
+    monkeypatch, make, layout
 ):
     """Each operand is packed once and sliced, not repacked per tile."""
     golden = make()
@@ -444,7 +461,7 @@ def test_run_packs_each_operand_once_however_the_chain_reads_it(
         DataFormat.Float16_b,
         DataFormat.Float16_b,
         dense_layout=True,
-        **kwargs,
+        layout=layout,
     )
     assert len(packed) == 2
 
@@ -475,7 +492,6 @@ def test_the_l1_to_dest_step_widens_dest_for_a_32_bit_format(arch, l1_format):
         tiles_per_output=1,
         dest_format=None,
         dest_acc=True,
-        pack_effects={},
     )
     chain = Chain([golden.l1_to_dest(cfg), golden.dest_to_l1(cfg, into=Out())])
     values = torch.arange(TILE, dtype=torch.float32) - TILE // 2
@@ -498,7 +514,6 @@ def _config(golden, operands, tiles_per_output=1):
         tiles_per_output=tiles_per_output,
         dest_format=None,
         dest_acc=False,
-        pack_effects={},
     )
     return cfg
 
@@ -726,9 +741,7 @@ def test_a_multi_tile_integer_matmul_is_exact():
         [_tilize_grid(a), _tilize_grid(b)],
         DataFormat.Int8,
         DataFormat.Int32,
-        rt_dim=rt,
-        ct_dim=ct,
-        kt_dim=kt,
+        layout=MatmulLayout(rt_dim=rt, ct_dim=ct, kt_dim=kt),
         dest_acc=True,
     )
     assert torch.equal(_untilize_grid(out.flatten(), rt * 32, ct * 32), a @ b)
@@ -741,7 +754,7 @@ def test_matmul_k_tiles_are_outermost_and_only_the_first_write_replaces():
         [torch.ones(2 * TILE)] * 2,
         DataFormat.Float32,
         DataFormat.Float32,
-        kt_dim=2,
+        layout=MatmulLayout(kt_dim=2),
         dest_acc=True,
     )
     math_steps = [s.name for s in golden.last_chain if s.name.startswith("matmul")]
@@ -762,7 +775,7 @@ def test_a_16_bit_dest_rounds_between_k_tiles():
         [_tilize_grid(a), _tilize_grid(b)],
         DataFormat.Float16_b,
         DataFormat.Float16_b,
-        kt_dim=2,
+        layout=MatmulLayout(kt_dim=2),
     )
     got = _untilize_grid(out.flatten(), 32, 32)
     once = (a.double() @ b.double()).float().bfloat16().float()
@@ -778,9 +791,20 @@ def test_matmul_refuses_operands_that_do_not_fit_the_tile_grid():
             [torch.ones(2 * TILE), torch.ones(2 * TILE)],
             DataFormat.Float16_b,
             DataFormat.Float16_b,
-            rt_dim=1,
-            ct_dim=3,
-            kt_dim=2,
+            layout=MatmulLayout(rt_dim=1, ct_dim=3, kt_dim=2),
+        )
+
+
+def test_run_refuses_another_ops_layout():
+    golden = EltwiseBinaryGolden(MathOperation.Elwadd, MathFidelity.LoFi, arch=QUASAR)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        TypeError, match="takes a FoldLayout layout, got MatmulLayout"
+    ):  # allow-pytest.raises: host-only test
+        golden.run(
+            [torch.ones(TILE)] * 2,
+            DataFormat.Float16_b,
+            DataFormat.Float16_b,
+            layout=MatmulLayout(kt_dim=2),
         )
 
 

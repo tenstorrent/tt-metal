@@ -10,7 +10,7 @@ block methods here, and :meth:`Golden.run` executes it. A test only needs:
     result = golden.run(stimuli, in_format, out_format)
 """
 
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -54,6 +54,16 @@ class FoldLayout:
     num_tiles_per_output: int = 1
 
 
+@dataclass(frozen=True)
+class PackEffects:
+    """What the packer does to Dest on its way to L1, beyond the format."""
+
+    relu_type: PackerReluType = PackerReluType.NoRelu
+    relu_threshold: float = 0.0
+    edge_mask: Optional[PackEdgeMask] = None
+    stoch_rnd: StochasticRounding = StochasticRounding.No
+
+
 @dataclass
 class OpConfig:
     """The settings a chain is built from, fixed before it runs."""
@@ -68,10 +78,7 @@ class OpConfig:
     output_tiles: int = 1
     #: Instance of the op's :attr:`Golden.LAYOUT`.
     layout: object = field(default_factory=FoldLayout)
-    relu_type: PackerReluType = PackerReluType.NoRelu
-    relu_threshold: float = 0.0
-    edge_mask: Optional[PackEdgeMask] = None
-    stoch_rnd: StochasticRounding = StochasticRounding.No
+    pack: PackEffects = field(default_factory=PackEffects)
 
 
 def check_source_layout(
@@ -99,23 +106,6 @@ def check_source_layout(
 def is_l1_image(operand) -> bool:
     """Whether `operand` is already an L1 image, as opposed to a tensor to pack."""
     return isinstance(operand, (bytes, bytearray, memoryview))
-
-
-PACK_EFFECT_KEYWORDS = frozenset(
-    {"relu_type", "relu_threshold", "edge_mask", "stoch_rnd"}
-)
-
-
-def check_pack_effects(pack_effects: Dict, layout_keywords: Sequence[str] = ()) -> Dict:
-    """Reject unknown keywords here rather than later inside ``OpConfig``."""
-    unknown = sorted(set(pack_effects) - PACK_EFFECT_KEYWORDS)
-    if unknown:
-        raise TypeError(
-            f"got unexpected keyword argument(s) {unknown}. The surplus "
-            f"keywords are this op's tile layout {sorted(layout_keywords)} "
-            f"and the pack effects {sorted(PACK_EFFECT_KEYWORDS)}."
-        )
-    return pack_effects
 
 
 class Golden:
@@ -166,7 +156,7 @@ class Golden:
         """
         raise NotImplementedError
 
-    #: Dataclass of the op's tile grid. Its fields are ``run``'s layout keywords.
+    #: Dataclass of the op's tile grid, passed to ``run`` as `layout`.
     LAYOUT: Type = FoldLayout
 
     #: Refuse input tiles the chain never reads. Reuse-dest reads only some.
@@ -188,10 +178,16 @@ class Golden:
             )
         return depth, operand_tiles[0] // depth
 
-    @classmethod
-    def layout_keywords(cls) -> List[str]:
-        """``run``'s keyword arguments that shape the tile grid."""
-        return [f.name for f in fields(cls.LAYOUT)]
+    def _resolve_layout(self, layout: Optional[object]) -> object:
+        """`layout`, or the op's default, refusing another op's layout class."""
+        if layout is None:
+            return self.LAYOUT()
+        if not isinstance(layout, self.LAYOUT):
+            raise TypeError(
+                f"{type(self).__name__} takes a {self.LAYOUT.__name__} layout, "
+                f"got {type(layout).__name__}"
+            )
+        return layout
 
     @staticmethod
     def source(operand: int, tile: int = 0) -> In:
@@ -356,10 +352,10 @@ class Golden:
                 regs[source],
                 cfg.out_format,
                 cfg.dest_format,
-                relu_type=cfg.relu_type,
-                relu_threshold=cfg.relu_threshold,
-                edge_mask=cfg.edge_mask,
-                stoch_rnd=cfg.stoch_rnd,
+                relu_type=cfg.pack.relu_type,
+                relu_threshold=cfg.pack.relu_threshold,
+                edge_mask=cfg.pack.edge_mask,
+                stoch_rnd=cfg.pack.stoch_rnd,
                 **cfg.geometry,
             )
 
@@ -456,21 +452,19 @@ class Golden:
         tiles_per_output: int,
         dest_format: Optional[DataFormat],
         dest_acc: Union[bool, DestAccumulation],
-        pack_effects: Dict,
         output_tiles: int = 1,
         layout: Optional[object] = None,
+        pack: Optional[PackEffects] = None,
     ) -> Tuple[List[DataFormat], OpConfig]:
         """Normalise one run's arguments into an :class:`OpConfig`.
 
         Also returns the expanded formats, and applies the `dest_acc` promotion.
         """
         in_formats = self._expand_formats(in_formats, operands)
-        layout = self.LAYOUT() if layout is None else layout
-        if not isinstance(layout, self.LAYOUT):
-            raise TypeError(
-                f"{type(self).__name__} takes a {self.LAYOUT.__name__} layout, "
-                f"got {type(layout).__name__}"
-            )
+        layout = self._resolve_layout(layout)
+        pack = PackEffects() if pack is None else pack
+        if not isinstance(pack, PackEffects):
+            raise TypeError(f"pack must be a PackEffects, got {type(pack).__name__}")
         asked_for = as_dest_acc(dest_acc)
         # Promoted on operand 0 alone, as param_config does.
         dest_acc = self._promote_dest_acc(in_formats[0], out_format, dest_acc)
@@ -486,7 +480,7 @@ class Golden:
             tiles_per_output=tiles_per_output,
             output_tiles=output_tiles,
             layout=layout,
-            **check_pack_effects(pack_effects, self.layout_keywords()),
+            pack=pack,
         )
         self.last_dest_format = cfg.dest_format
         return in_formats, cfg
@@ -551,23 +545,18 @@ class Golden:
         dense_layout: bool = False,
         trace: Optional[List[StageRecord]] = None,
         dest_out: Optional[List[torch.Tensor]] = None,
-        **kwargs,
+        layout: Optional[object] = None,
+        pack: Optional[PackEffects] = None,
     ) -> torch.Tensor:
         """Run the operation on stimuli and return the result values.
 
-        Operands are tensors or :meth:`pack_stimuli` images. Keywords named after
-        :attr:`LAYOUT`'s fields shape the tile grid, the rest are pack effects.
-        `dest_out` collects each output tile's Dest before the pack.
+        Operands are tensors or :meth:`pack_stimuli` images. `layout` is an
+        instance of :attr:`LAYOUT` and `pack` the packer's effects. `dest_out`
+        collects each output tile's Dest before the pack.
         """
         if isinstance(stimuli, torch.Tensor) or is_l1_image(stimuli):
             stimuli = [stimuli]
-        layout = self.LAYOUT(
-            **{
-                name: kwargs.pop(name)
-                for name in self.layout_keywords()
-                if name in kwargs
-            }
-        )
+        layout = self._resolve_layout(layout)
         geometry = dict(num_faces=num_faces, face_r_dim=face_r_dim)
         formats = self._expand_formats(in_formats, len(stimuli))
         operand_tiles = [
@@ -585,7 +574,7 @@ class Golden:
             layout=layout,
             dest_format=dest_format,
             dest_acc=dest_acc,
-            pack_effects=kwargs,
+            pack=pack,
         )
         # Only a tensor's layout needs inferring.
         dense_layout = dense_layout or all(is_l1_image(v) for v in stimuli)
