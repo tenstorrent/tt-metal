@@ -309,7 +309,10 @@ void collectives(const DistributedContext& ctx, OperationTimeout timeout) {
             try {
                 ctx.barrier();
                 throw std::runtime_error("barrier on the failed communicator unexpectedly succeeded");
-            } catch (const PeerExitError&) {
+            } catch (const PeerExitError& error) {
+                if (*error.rank() != rank || error.peer_rank() != peer->rank || error.error_code() != peer->exit_code) {
+                    throw std::runtime_error("PeerExitError did not identify the survivor and the reported peer exit");
+                }
                 mark("peer_still_failed_before_shrink");
             }
             timed("coll_revoke_and_shrink", [&] { DistributedContext::get_current_world()->revoke_and_shrink(); });

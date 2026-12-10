@@ -21,6 +21,7 @@ from sanity_common import (  # noqa: E402
     MGD,
     ROOT,
     _both_ranks_were_in_the_collective,
+    check_uncaught_peer_exit,
     clean,
     closed,
     conflict_mapping,
@@ -304,7 +305,7 @@ def test_peer_exit_notify_without_handler_starts_teardown():
         cmd=context_cmd(ttrun_extra=("--on-peer-exit", "notify")),
     )
     ended(r)
-    tore_down(r, ranks=(0,))
+    tore_down(r, ranks=(0,), code=143)
     assert r.log.count("[rank 0] teardown initiated:") == 1 and "forced (SIGKILL)" not in r.log, r.log[-3000:]
     clean(r)
 
@@ -335,25 +336,20 @@ def test_peer_exit_notify_survivors_recover():
 
 
 def test_uncaught_peer_exit_closes_mesh():
-    """Let PeerExitError escape main with a live mesh and verify runtime cleanup on the survivor."""
-    r = run_case(
-        "cpp_uncaught_peer_mesh",
-        {
-            "PROBE_SCENARIO": "sigkill",
-            "PROBE_COLL": "barrier",
-            "PROBE_ON_ERROR": "exit",
-            "TT_LOGGER_LEVEL": "info",
-            "TT_LOGGER_TYPES": "UMD",
-        },
-        DEADLINE_END,
-        cmd=mesh_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+    check_uncaught_peer_exit(
+        mesh_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+        survivors=(0,),
+        reason="uncaught C++ exception",
+        mesh_marker="retained_mesh_closed_at_exit",
     )
-    ended(r)
-    rc_contains(r, 0, "PeerExitError")
-    rank_saw(r, 0, "retained_mesh_closed_at_exit")
-    tore_down(r, ranks=(0,), reason="uncaught C++ exception")
-    assert r.exit == 137 and "Cluster destructor completed." in r.log, r.log[-4000:]
-    clean(r)
+
+
+def test_uncaught_peer_exit_on_both_survivors():
+    check_uncaught_peer_exit(
+        context_cmd(binding=THREE_RANK_BINDING, mapping=None, ttrun_extra=("--on-peer-exit", "notify")),
+        survivors=(0, 2),
+        reason="uncaught C++ exception",
+    )
 
 
 def test_sigterm_during_finalize_and_outside_mpi():

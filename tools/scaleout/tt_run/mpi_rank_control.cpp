@@ -112,10 +112,10 @@ bool rank_control::fail(int code, const std::string& reason) {
 
 bool job_stop::is_terminating() noexcept { return failed.load() || stop_signal_seen(); }
 
-std::optional<job_stop::RankFailure> job_stop::rank_failure() {
+job_stop::RankFailure job_stop::teardown_outcome() {
     auto& state = failure_state();
     std::lock_guard lock(state.mutex);
-    return state.first;
+    return state.first.value_or(RankFailure{128 + SIGTERM, "SIGTERM"});
 }
 
 namespace {

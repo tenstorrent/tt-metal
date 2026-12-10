@@ -412,15 +412,22 @@ static void check_wait_interrupted(
     throw std::runtime_error("[MPIContext] " + reason);
 }
 
+// MPI can detect a lost peer before its wrapper delivers STOP or NOTIFY.
+static bool wrapper_interrupted_wait(WaitEvents& events, int rc, const char* what) {
+    if (rc == MPI_SUCCESS || !peer_failed_error(rc) || !job_stop::in_rank_wrapper()) {
+        return false;
+    }
+    wait_for_the_peers_signal(events);
+    if (!events.interrupted()) {
+        throw_peer_failed(events.comm, rc, what);
+    }
+    return true;
+}
+
 static bool test_request(WaitEvents& events, MPI_Request& req, MPI_Status* status) {
     int done = 0;
     const int rc = MPI_Test(&req, &done, status);
-    if (rc != MPI_SUCCESS && peer_failed_error(rc) && job_stop::in_rank_wrapper()) {
-        // ULFM can see the failure before the wrapper delivers the job's STOP or NOTIFY decision.
-        wait_for_the_peers_signal(events);
-        if (!events.interrupted()) {
-            throw_peer_failed(events.comm, rc, "MPI_Test");
-        }
+    if (wrapper_interrupted_wait(events, rc, "MPI_Test")) {
         return false;
     }
     mpi_check(rc, "MPI_Test");
@@ -541,12 +548,9 @@ static void handle_mpi_process_exit(int status, void*) {
             rank_process::teardown();
         }
         if (job_stop::is_terminating()) {
-            const auto failure = job_stop::rank_failure();
-            if (status == (failure ? failure->code : 128 + SIGTERM)) {
-                rank_process::teardown(rank_process::ExitMode::FinishExitHandlers);
-            } else {
-                rank_process::teardown();
-            }
+            const auto mode = status == job_stop::teardown_outcome().code ? rank_process::ExitMode::FinishExitHandlers
+                                                                          : rank_process::ExitMode::ExitImmediately;
+            rank_process::teardown(mode);
             return;  // Let the remaining exit handlers run without fencing on a missing peer.
         }
     }
@@ -587,8 +591,7 @@ static void handle_mpi_process_exit(int status, void*) {
             if (job_stop::in_rank_wrapper()) {
                 if (peer_exited) {
                     // std::terminate does not unwind the mesh owner. Run the ordinary process exit handlers.
-                    const auto failure = job_stop::rank_failure();
-                    std::exit(failure ? failure->code : 128 + SIGTERM);
+                    std::exit(job_stop::teardown_outcome().code);
                 }
                 rank_process::teardown();
             }
@@ -838,8 +841,7 @@ void MPIContext::barrier(OperationTimeout timeout) const {
     check_wait_interrupted(events, "barrier", std::nullopt, start, nullptr, true);
     MPI_Request req{};
     const int rc = MPI_Ibarrier(comm_, &req);
-    if (rc != MPI_SUCCESS && peer_failed_error(rc) && job_stop::in_rank_wrapper()) {
-        wait_for_the_peers_signal(events);
+    if (wrapper_interrupted_wait(events, rc, "MPI_Ibarrier")) {
         check_wait_interrupted(events, "barrier", timeout, start, nullptr, true);
     }
     mpi_check(rc, "MPI_Ibarrier");
@@ -1165,16 +1167,12 @@ static int run_leaveable(
     int pause_us = 20;
     for (;;) {
         if (state->done.load(std::memory_order_acquire)) {
-            if (state->rc != MPI_SUCCESS && peer_failed_error(state->rc) && job_stop::in_rank_wrapper()) {
-                wait_for_the_peers_signal(events);  // as in wait_or_abort
-                if (!events.interrupted()) {
-                    throw_peer_failed(comm, state->rc, what);
-                }
+            if (state->rc != MPI_SUCCESS) {
+                wrapper_interrupted_wait(events, state->rc, what);
+                check_wait_interrupted(events, what, std::nullopt, start);
             }
-            if (!(state->rc != MPI_SUCCESS && events.interrupted())) {
-                out = state->out;
-                return state->rc;
-            }  // else: the signal is here, leave as a stopped rank (or with the peer's exit) below
+            out = state->out;
+            return state->rc;
         }
         check_wait_interrupted(events, what, timeout, start);
         poll_pause(start, pause_us);

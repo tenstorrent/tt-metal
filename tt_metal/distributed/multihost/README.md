@@ -24,7 +24,8 @@ wrapper. Under tt-run a second Ctrl-C forces the job at once.
 ## Rank teardown and peer notification
 
 In-tree Metal workloads include [`"tt_run/mpi_rank_control.hpp"`](../../../tools/scaleout/tt_run/mpi_rank_control.hpp)
-for failure reports, STOP and NOTIFY handling, and `PeerExitError`.
+for failure reports and STOP and NOTIFY delivery. Application code can catch `PeerExitError` through the public
+`<tt-metalium/mesh/multihost/distributed_context.hpp>` header.
 [Rank control](../../../tools/scaleout/tt_run/mpi_rank_control.cpp) implements both ends of the event pipe
 and records the first local failure.
 The [MPI context](mpi_distributed_context.cpp) chooses between normal finalization and local teardown.
@@ -44,18 +45,6 @@ close from its `finally` block. A Python rank handling a direct Ctrl-C reports i
 barrier after STOP and continues through the usual local device and runtime cleanup. A stopped rank
 skips `MPI_Finalize`. Other uncaught C++ exceptions, a blocked native operation that still owns user buffers,
 and a signal during MPI initialization or finalization can still require immediate exit.
-A surviving rank that catches `PeerExitError` can keep operating. Every survivor in the affected
-communicator must call `revoke_and_shrink()` before retrying its barrier. A barrier on the
-recovered communicator can complete even when no operation timeout was set.
-
-If `PeerExitError` escapes the workload under tt-run, the survivor reports its failure and skips
-`MPI_Finalize`. Python unwinds its mesh context manager and closes the mesh locally. In C++, an
-exception escaping `main` can reach `std::terminate` with the mesh owner still on the stack.
-The existing MetalContext exit hook calls `MeshDevice::close()` on remaining live rank meshes
-before destroying the contexts. The launcher retains the original failed rank's status.
-This recovery path requires a surviving wrapper to report the lost workload. Losing a host or its
-launcher daemon can end the job before survivors receive a peer notification.
-
 A clean rank still enters its usual finalize fence. A job-wide stop can interrupt that fence.
 ULFM can report a peer failure before the wrapper delivers its event. The MPI adapter gives the wrapper
 up to two seconds and otherwise reports the world ranks MPI knows have failed.
@@ -71,6 +60,51 @@ up to two seconds and otherwise reports the world ranks MPI knows have failed.
   through the wrapper (`kill`, `scancel` of one task) is reported as this rank's failure first, so the wrapper stops the
   job for it. A rank that exits 0 finalizes normally and starts nothing.
 - No PMIx in the rank: it sees a pipe and a signal.
+
+## Handling a peer exit in a workload
+
+With the default `tt-run --on-peer-exit stop`, a lost rank stops the job. Choose
+`--on-peer-exit notify` when your application can continue with fewer ranks. With an ULFM-enabled
+MPI build, each survivor can catch `PeerExitError` and collectively call `revoke_and_shrink()`
+on the affected context. A barrier on that context can be interrupted even with no deadline.
+After recovery, query its rank and size again. Existing meshes retain their original topology.
+
+**C++** — this example uses only the public Metalium header.
+
+```cpp
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
+
+namespace mh = tt::tt_metal::distributed::multihost;
+
+void synchronize(mh::DistributedContext& context) {
+    try {
+        context.barrier();
+    } catch (const mh::PeerExitError&) {
+        context.revoke_and_shrink();
+        context.barrier();
+    }
+}
+```
+
+**Python** — the equivalent calls operate on the current context.
+
+```python
+import ttnn
+
+ttnn.init_distributed_context()
+try:
+    ttnn.distributed_context_barrier()
+except ttnn.PeerExitError:
+    ttnn.distributed_context_revoke_and_shrink()
+    ttnn.distributed_context_barrier()
+```
+
+To end the workload, let the exception escape. TTNN unwinds its `create_mesh_device` context
+manager and closes the mesh locally. A C++ exception escaping `main` can leave the mesh owner on
+the stack, so the MetalContext exit hook closes remaining live rank meshes. Both paths use the
+ordinary mesh close and skip `MPI_Finalize` on the failing survivor. The launcher preserves the
+original failed rank's status. Recovery requires the wrapper to report the lost workload. Losing
+a host or its launcher daemon can end the job before that notification arrives.
 
 ## C++ checkpoints
 

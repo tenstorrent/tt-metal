@@ -10,28 +10,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace tt::tt_metal::distributed::multihost {
-
-/// Thrown by a context wait when another rank exited and the job goes on (tt-run-rank --on-peer-exit notify).
-class PeerExitError : public DistributedException {
-public:
-    PeerExitError(Rank rank, int peer_rank, int peer_code, std::string msg) :
-        rank_(rank), peer_rank_(peer_rank), peer_code_(peer_code), message_(std::move(msg)) {}
-    Rank rank() const noexcept override { return rank_; }
-    int error_code() const noexcept override { return peer_code_; }
-    const std::string& message() const noexcept override { return message_; }
-    const std::string& error_string() const noexcept override { return message_; }
-    int peer_rank() const noexcept { return peer_rank_; }
-
-private:
-    Rank rank_;
-    int peer_rank_;
-    int peer_code_;
-    std::string message_;
-};
 
 namespace rank_control {
 enum class CheckpointState : int {
@@ -92,7 +73,8 @@ struct RankFailure {
     std::string reason;
 };
 bool is_terminating() noexcept;
-std::optional<RankFailure> rank_failure();
+/// For a terminating rank, use the first local failure or the status of the received STOP.
+RankFailure teardown_outcome();
 }  // namespace job_stop
 
 }  // namespace tt::tt_metal::distributed::multihost
