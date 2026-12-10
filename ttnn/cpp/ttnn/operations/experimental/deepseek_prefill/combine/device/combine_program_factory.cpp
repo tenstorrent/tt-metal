@@ -515,7 +515,9 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
 
     // c_5: packet header CB for fabric sends (writer-only)
     if (num_links > 0) {
-        constexpr uint32_t num_packet_headers = 2;
+        // One header per row packet, plus the 1D handshake's.
+        uint32_t num_packet_headers =
+            static_cast<uint32_t>(tt::div_up(detail::get_aligned_page_size(output_tensor), fabric_max_packet_size) + 1);
         auto packet_header_size_bytes = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes();
         uint32_t packet_header_cb_size = num_packet_headers * packet_header_size_bytes;
 

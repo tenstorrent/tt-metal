@@ -166,6 +166,8 @@ void kernel_main() {
     constexpr uint8_t dest_mesh_ids[total_mesh_devices] = DEST_MESH_ID;
 
     uint32_t packet_header_buffer_address = get_read_ptr(cb_packet_header_id);
+    // One header per packet of a row.
+    constexpr uint32_t packets_per_row = div_up(aligned_output_page_size, fabric_max_packet_size);
     auto* unicast_packet_header = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_address);
 
 #ifdef FABRIC_2D
@@ -233,8 +235,8 @@ void kernel_main() {
     constexpr std::array<bool, 4> directions = DIRECTIONS;
     std::array<tt::tt_fabric::WorkerToFabricEdmSender, 4> fabric_connections;
     open_direction_connections_async(directions, fabric_connections, rt_args_idx);
-    auto* sem_packet_header =
-        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_address + sizeof(PACKET_HEADER_TYPE));
+    auto* sem_packet_header = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(
+        packet_header_buffer_address + packets_per_row * sizeof(PACKET_HEADER_TYPE));
     open_direction_connections_barrier(directions, fabric_connections);
 #endif
 
@@ -323,17 +325,20 @@ void kernel_main() {
 #else
                 auto& payload_sender = fabric_connections[fabric_route];
 #endif
-                ccl_routing_utils::fabric_set_line_unicast_route(
-                    pkt_hdr_for_route_helper(unicast_packet_header), pkt_route_info);
-                fabric_send_noc_unicast<fabric_max_packet_size>(
-                    output_addr_gen,
-                    payload_sender,
-                    unicast_packet_header,
-                    slot_addr,
-                    output_page_idx,
-                    (int)aligned_output_page_size,
-                    l1_alignment);
-                noc_async_writes_flushed();  // Row left the slot before its credit
+                // Issue all packets, then flush once.
+                for (uint32_t packet = 0; packet < packets_per_row; packet++) {
+                    const uint32_t offset = packet * fabric_max_packet_size;
+                    const uint32_t packet_size = std::min(fabric_max_packet_size, aligned_output_page_size - offset);
+                    volatile PACKET_HEADER_TYPE* packet_header = unicast_packet_header + packet;
+                    ccl_routing_utils::fabric_set_line_unicast_route(
+                        pkt_hdr_for_route_helper(packet_header), pkt_route_info);
+                    tt::tt_fabric::linear::to_noc_unicast_write(
+                        align(packet_size, l1_alignment), packet_header, output_page_idx, output_addr_gen, offset);
+                    payload_sender.wait_for_empty_write_slot();
+                    payload_sender.send_current_slot_non_blocking(
+                        slot_addr + offset, packet_size, reinterpret_cast<uint32_t>(packet_header));
+                }
+                noc_async_writes_flushed();  // Row and headers left L1
             }
 #endif
 
