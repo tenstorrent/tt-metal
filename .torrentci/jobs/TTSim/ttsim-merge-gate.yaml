@@ -113,6 +113,7 @@ jobs:
     # The test step's 15 min plus a few minutes for the rest of the job. Image
     # pull and artifact restore happen before this clock starts.
     timeout: 25m
+    compiler-cache: ccache
     needs: [release-build, ttsim-lib-qsr]
     runs-on:
       kubernetes:
@@ -151,6 +152,15 @@ jobs:
       TT_METAL_SIMULATOR: /workspace/sim/libttsim.so
       TT_METAL_SLOW_DISPATCH_MODE: '1'
       TT_METAL_DISABLE_SFPLOADMACRO: '1'
+      # The JIT kernel builds go through ccache, so a warm run skips the compiles.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      # A stable HOME outside CCACHE_BASEDIR: the same kernel compile lines every attempt.
+      TORRENTCI_RUNNER_STEP_HOME: stable
     steps:
       - id: extract
         kind: shell
@@ -191,6 +201,7 @@ jobs:
     # pull and artifact restore happen before this clock starts.
     timeout: 25m
     temporary-direct-egress: "#2835"
+    compiler-cache: ccache
     needs: [release-build, ttsim-lib-wh]
     runs-on:
       kubernetes:
@@ -224,6 +235,15 @@ jobs:
       TT_METAL_SIMULATOR: /workspace/sim/libttsim.so
       TT_METAL_SLOW_DISPATCH_MODE: '1'
       TT_METAL_DISABLE_SFPLOADMACRO: '1'
+      # The JIT kernel builds go through ccache, so a warm run skips the compiles.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      # A stable HOME outside CCACHE_BASEDIR: the same kernel compile lines every attempt.
+      TORRENTCI_RUNNER_STEP_HOME: stable
     steps:
       - id: install-wheel
         kind: shell
@@ -252,6 +272,7 @@ jobs:
     # pull and artifact restore happen before this clock starts.
     timeout: 25m
     temporary-direct-egress: "#2835"
+    compiler-cache: ccache
     needs: [release-build, ttsim-lib-bh]
     runs-on:
       kubernetes:
@@ -285,6 +306,15 @@ jobs:
       TT_METAL_SIMULATOR: /workspace/sim/libttsim.so
       TT_METAL_SLOW_DISPATCH_MODE: '1'
       TT_METAL_DISABLE_SFPLOADMACRO: '1'
+      # The JIT kernel builds go through ccache, so a warm run skips the compiles.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      # A stable HOME outside CCACHE_BASEDIR: the same kernel compile lines every attempt.
+      TORRENTCI_RUNNER_STEP_HOME: stable
     steps:
       - id: install-wheel
         kind: shell
