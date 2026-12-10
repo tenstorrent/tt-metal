@@ -151,9 +151,6 @@ bool slice_tile_program_is_row_free(const SliceParams& args, const SliceInputs& 
             return false;
         }
     }
-    // Every value that follows the input's shape and the row bounds is a
-    // runtime argument; only the core set follows the output's tile count (see
-    // slice_tile_program_fills_grid).
     return true;
 }
 
