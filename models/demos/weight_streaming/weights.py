@@ -6,14 +6,14 @@
 import torch
 
 from models.demos.weight_streaming.common import interleave_gu
-from models.demos.weight_streaming.config import NW, GroupConfig
+from models.demos.weight_streaming.config import GroupConfig
 
 
 def slice_packets(cfg: GroupConfig, CHT, j):
     """(gate/up packets, packets) of group core j's slice: its K tiles x NW gate/up tiles, then PAIRS x its down
     columns."""
     _, _, _, ksl, _, dc, _ = cfg.core_geom(j)
-    wgu, wdn = ksl * NW, cfg.PAIRS * dc
+    wgu, wdn = ksl * cfg.gu_cols(j)[1], cfg.PAIRS * dc
     assert wgu % CHT == 0 and wdn % CHT == 0, (j, wgu, wdn, CHT)
     return wgu // CHT, (wgu + wdn) // CHT
 
@@ -40,7 +40,8 @@ def slice_layout(cfg: GroupConfig, CHT, wg, wu, wd):
         dn = wd[e].reshape(KTD, 32, HT, 32).permute(0, 2, 1, 3)  # [KTD, HT, 32, 32]
         for j in range(cfg.GC):
             c, _, k0, ksl, ds, dc, _ = cfg.core_geom(j)
-            tiles.append(gu[k0 : k0 + ksl, NW * c : NW * (c + 1)].reshape(-1, 32, 32))
+            g0, ng = cfg.gu_cols(j)
+            tiles.append(gu[k0 : k0 + ksl, g0 : g0 + ng].reshape(-1, 32, 32))
             tiles.append(dn[:, ds : ds + dc].reshape(-1, 32, 32))
     t = torch.cat(tiles, 0)
     nq = t.shape[0] // CHT

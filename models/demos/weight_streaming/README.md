@@ -159,6 +159,8 @@ experts it needs from the pools (`expert_weights`). The checks and hashes read b
 
 ## History
 
+`WORKLOG.md` here: this package's changes since it left ws_expert, dated, with their numbers and dead ends (full K
+and the QuietBox work of 2026-12-10 included); append to it.
 `models/demos/ws_expert/` holds the experiments that led here (`WORKLOG.md`: the numbers and the dead ends;
 `FABRIC_FINDINGS.md`: fabric bandwidth findings) and the EP-4 work, which still uses it. This package is the
 weight-streaming layer only, with the 5 x 5 lane (ws_expert's `ws_lane5.py` and `l5h_*` / `l5_compute` kernels in

@@ -530,6 +530,91 @@ then 20 + 5 plain and WS_DEFER; stage B (cmds/ws_sf_b.sh) once the tray is clean
   (even 4 x 1280 B reads in flight a core). Reads into the multicaster alone, and the reads without the multicast, run
   clean. Capping the reads or a barrier after each multicast does not help; the same reads on NOC1 do. Not run: stream
   (mux-like) and h traffic alone, own-expert reads alone, the NOC1 fix with own reads.
+- The same repro with the BH-85 fix (2026-12-09, QuietBox p300c, one chip each, 180 s). MW_MC_LINK=1: the payload
+  linked to its flag (one chain, the 16 KB + 5.4 KB packets and the flag no longer three back-to-back trees) and every
+  ack of the previous chain in before the next starts; MW_MC_LINK=2 linked only. The unfixed d2 still hangs here in
+  ~10 s (~3M multicasts) with the Galaxy signature (multicaster BRISC NOC0 2 writes not sent, 40 acks missing), so the
+  QuietBox reproduces it.
+
+  | Run | Traffic | Result |
+  |---|---|---|
+  | c3 + fix | multicast + gather reads (32 in flight) on the 19 receivers, NOC0 | 86.9M multicasts clean, 10.5 GB/s |
+  | d2 control | c3, 4 reads in flight, no fix | hang in ~10 s |
+  | d2 + fix | as d2, linked + ack wait | 133.7M clean, 16.2 GB/s |
+  | d2 link only | as d2, linked, no ack wait | 148.4M clean, 17.9 GB/s |
+  | m1_A + fix | gather + own reads on receivers and multicaster | 76.4M clean, 9.2 GB/s |
+  | all + fix | gather + own + h + stream + multicaster's reads (slow dispatch, 12 x 10) | 69.3M clean, 8.4 GB/s |
+
+  d3 (a write barrier after each unlinked payload + flag) died on the Galaxy, so linking is the part that matters:
+  the wedge was the multicaster's own payload packets and flag as separate trees (BH-85), not DRAM read responses.
+  Covers one multicaster a rectangle; many concurrent multicasters into one rectangle are still BH-85 territory.
+- Many multicasters, with the fix (2026-12-10): the old full-K lane (ws_lane ucast=0, ~10 senders a NoC a group;
+  LCfg.mc_gate / WL_MC_GATE: payload linked to its flag, the RISC's previous acks in first), single-chip proxy
+  g4e640m586: 23.73 ms (chains 25.95, K split 27.19; unfixed wedged the chip at launch 11), but the soak
+  (test_ws_lane_chip_soak) hung after ~1700 launches. One multicaster a NoC a group is the only safe shape.
+- Full K ported to weight_streaming (GroupConfig.fk / WS_FK=1, kernels fk_*.cpp, stream.build_stream_fk): owner
+  (c, r < 4) one pair over the whole K + SwiGLU, row 4 12 down columns; x blocks gathered / tilized as the K split
+  (core (c, r): block r of rows q % 5 == c), sent into the hub's x ring (core 0), the hub's BRISC the group's only
+  multicaster (x rows to the owners, h rows to the group, NOC0); consumed rows counted at the hub with atomics.
+  One chip, 640 experts, T 31250: PCC 0.99988, stream 34.2 ms in the default NoC layout (DRAM reads on NOC1) - the
+  K split's 34.06 in the same layout (its 24.5 is WS_NOCSWAP=1). Many senders
+  (v1, every tilizer multicasting): 44 ms (chip-wide serialization on the wrap paths). The single hub: owners wait
+  10-20 ms on x; per row the hub frees its ring slot only once the slowest owner consumed it, and a core whose
+  gather is late (15-70 us a 32-read block at 3 reads in flight) blocks its compute in the tilize and paces the
+  group; the east groups (columns 7-11) are ~10 ms slower than the west ones. Ring depth, tilize look-ahead, gather
+  staging and reads in flight, tilizers 20 or 25: all 34-36 ms.
+- Full K in the swap layout (WS_NOCSWAP's: every DRAM read and every send to the hub on the BRISC, NOC0; the hub is
+  core 24 and its NCRISC multicasts x rows to the owners and h rows to the group on NOC1, from that NoC's start
+  corner): one chip, 640 experts, M 586: stream 23.15 ms, PCC 0.99988, vs the K split with WS_NOCSWAP=1 24.09 ms in
+  the same session (-4%). Groups now within 21-23 ms; owners still wait 7-9 ms on x; deeper x ring, look-ahead,
+  result-row ring, reads in flight: no gain.
+- Full K, 10% past the K split (2026-12-10, QB chip 2, 640 experts, M 586, swap layout both): FK 21.54-21.55 ms vs K
+  split 24.07 (-10.5%), PCC 0.99988. Steps: two hubs (h at core 0 on its BRISC / NOC0, x at core 24 on its NCRISC /
+  NOC1) 22.54; the x hub without downs (row 4's 60 down columns on cores 20-23, 15 each) 21.87; non-blocking tilize
+  (the unpacker peeks CB 7 / CB 8 and tells math and pack the block count by mailbox; a core blocks only on its own
+  row's block) 21.8; StreamConfig.fk_x_reads 2 and fk_x_rows_top 3 (rows 0-2 of the top rectangles 3 gather reads in
+  flight) 21.55.
+  Where the time goes: owners' gate/up compute is 9.75 ms, downs 2.14, tilize 0.74; the rest is x wait. The stream
+  moves 8.4 GB of DRAM a layer (x gathers 2.88 GB bf16, weights 2.65 bfp4, result rows 2.88 bf16): ~390 GB/s, about
+  76% of the 512 peak, so it is DRAM-bound. At an even split the top rectangles (rows 0-4) ran 21.6 ms and the bottom
+  ones 19.0; it follows the rectangle, not the experts (swapping the origins swaps it). Knocking out one stream at a
+  time (WS_FK_KO: x reads / weight reads / row writes to the core's own L1) moves the slowest group around (TL 17.1 ms
+  without writes; BR 19.3 / 18.6 without x / weights), so it is shared NoC paths to the DRAM ports, not one stream.
+  The x reads in flight are the lever (2 everywhere 21.6; 3 top / 2 bottom overshoots to bottom 21.4; rows 0-2 of
+  the top 3 lands all four within 20.5-21.4). Weights' reads in flight barely matter.
+  Dead ends:
+  - another DRAM port per bank (each bank has 3 NoC endpoints): on this firmware (19.15, legacy endpoints: NOC0
+    ports [2,0,0,0,2,2,2,2], NOC1 port 1) only the firmware's port per NoC returns the bank's data; any other port,
+    translated or physical, reads garbage (the 16-18 ms "gains" were wrong data).
+  - bank-affine weights (each core's chunks on one bank of its chip half, 6 cores a bank by NOC0 hops): 25.1 ms; a
+    group's burst on 4 banks costs more than the shorter paths save. Result rows on their half's banks
+    (WS_SIDE=1): no change.
+  - tilize look-ahead 5 / 8, CB 8 6 blocks, CB 7 3 blocks, result-row ring 2 / 4, own reads 1 / 3: within noise.
+  Soak: 3000 layers on chip 2, clean (stream 21.53 at the end).
+  The QB ring (4 chips, fabric, test_layer_qb, after a full tt-smi -r: chip-2-only resets left the fabric unable to
+  place the mesh): FK correct (PCC 0.99988) but stream 30.02-30.03 ms vs the K split's 26.95-27.03 (+11%). Chip 0's
+  owners wait 3.7-9.2 ms for their gate/up weights (single chip: none) on top of 4.5-10 ms of x.
+- Full K on the QB ring, 10% past the K split (2026-12-10): stream 23.9-24.1 ms vs the K split's 26.7-27.0 (-10.3%
+  against the K split with the same 3 mux buffers, -11% against its old default), PCC 0.99988 on chips 0 / 3.
+  - The floor: with almost no tokens (WS_T 640) both take ~22.5 ms (FK 22.7-22.8, K split 22.4), the lanes' weights
+    over the fabric (~22 GB/s a link direction). At 2x tokens FK was already 10% ahead (38.05 vs 42.23); at 0.5x it
+    was 2.2 ms behind (26.18 vs 23.96): FK slowed the weight stream itself.
+  - Cause: the x funnel. Knockouts at 0.5x (WS_FK_KO, timing only): the tilizers' 26 KB block writes into hub core 24
+    26.08 -> 23.91; x gather reads, own weight reads, row writes, the x multicast: +-0.5. The mux V2 forwards to its
+    router on NOC0 (east then south; forwarder on NOC1: 36-37 ms for both layouts), e.g. lane 0 on chip 0 runs down
+    NoC column 6 - the left groups' hub column, where all 20 funnel flows ran south into core 24.
+  - Fix, StreamConfig.fk_t4 (ring_stream default): row 4 tilizes - core (c, 4) gathers / tilizes block c of every row
+    (fk_t4_reads 8 in flight), the owners gather and tilize nothing - so the funnel runs east along row 4 only (no mux
+    row is a row 4). 28.4-30.0 -> 24.5-24.7. Then row 4's CB 7 / 8 moved into its unused x ring and the hub's into
+    its unused weight ring (cb_descriptor_from_sharded_tensor address_offset + format override), freeing 202 KB of
+    static CBs: x ring 3, CB 8 8 rows, tilize look-ahead 8, plus 3 mux buffers a channel (4 do not fit the mux core):
+    23.9-24.1.
+  - Also tried: row 4 tilizing while its downs wait for h (mailbox peek of CB 2; kept, it is free): +-0.1; gate/up
+    packets first on the owner chip (row 4 reads its down slice after its column's owners' gate/up landed): +-0.1;
+    own reads first / 3-4 in flight: none; 5 weight slots: worse (30.5); x ring 3 with the h ring at 3: h waits
+    instead; other mux rows (only rows 1 / 6 or 7 are good: 24.6 vs 29.6-33.7).
+  - One chip keeps the 25-core tilize (fk_t4 there: 23.66 vs 21.54; DRAM-bound, the 5 gatherers a group are slower).
+  - Soak: 1500 layers on the QB ring with the defaults, clean (stream 23.83 at the end).
 
 ## Stage 7: NoC split (hold 215516, bh-glx-110-c10u20)
 

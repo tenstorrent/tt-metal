@@ -53,6 +53,7 @@ class LCfg:
     out_all: bool = True  # every expert's down rows to DRAM (WL_OUT_ALL); False: only each group's last (old default)
     wpoll: int = 2  # the reader serves its weight queues every wpoll turns of its loop (WL_WPOLL)
     mcast_linked: bool = False  # group multicast payloads linked to their flags (WL_MCAST_LINKED)
+    mc_gate: bool = False  # BH-85 fix: payload linked to its flag, and the RISC's previous acks in first (WL_MC_GATE)
     arr_write: bool = False  # arrival counts as plain writes after the payloads, no router atomics (WL_ARR_WRITE)
     mc_noc1: bool = False  # column 0 multicasts from its NCRISC on NOC1 too, one x multicast at a time (WL_MC_NOC1)
     # one multicaster a group a NoC, at the NoC's multicast start corner (WL_BCAST): x blocks funneled into core 0 and
@@ -435,6 +436,7 @@ def build_lane(
     ydefs += [("WL_Y_POSTED", "1")] if lc.y_rm and lc.y_posted else []
     ydefs += [("WL_Y_FENCE", str(fence_row))] if lc.y_rm and lc.y_posted and fence_row is not None else []
     ydefs += [("WL_MCAST_LINKED", "1")] if lc.mcast_linked else []
+    ydefs += [("WL_MC_GATE", "1")] if lc.mc_gate else []
     ydefs += [] if lc.own_read else [("WL_NO_OWN_READ", "1")]
     ydefs += [] if lc.gather else [("WG_NO_GATHER", "1")]
     assert not (lc.ucast and lc.bcast), "WL_BCAST still multicasts its h rows: run it with ucast=0"

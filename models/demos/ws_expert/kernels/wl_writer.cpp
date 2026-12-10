@@ -87,6 +87,13 @@ FORCE_INLINE void mcast_with_flag(
     }
     noc_async_write_multicast_loopback_src(flag_src, flag_dst, 4, n, false);
     noc_async_writes_flushed();
+#elif defined(WL_MC_GATE)
+    // BH-85 fix: no tree starts while this RISC's previous one may still be open (every ack of its writes in, which
+    // also leaves the other command buffers idle), then the payload linked to its flag: one chain, one tree
+    while (!ncrisc_noc_nonposted_writes_flushed(noc_index)) {
+    }
+    noc_async_write_multicast_loopback_src(src, dst, bytes, n, true);
+    noc_async_write_multicast_loopback_src(flag_src, flag_dst, 4, n, false);
 #else
 #ifdef WL_MCAST_LINKED
     noc_async_write_multicast_loopback_src(src, dst, bytes, n, true);

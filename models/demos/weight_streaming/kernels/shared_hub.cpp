@@ -40,6 +40,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #else
 #include "api/dataflow/dataflow_api.h"
+#include "mclink.hpp"
 #endif
 
 constexpr uint32_t x_rows_cb = tt::CBIndex::c_7, x_tiles_cb = tt::CBIndex::c_8;
@@ -122,7 +123,13 @@ void kernel_main() {
     const bool hub = get_arg_val<uint32_t>(9) != 0;
     const uint32_t n_rects = get_arg_val<uint32_t>(10);
     // the payload and then its flag into every sub-rectangle (flag_src holds the flag's value)
+    // (BH-85, mclink.hpp: a chain - payload linked, flag closing it - starts only once the previous chain of this
+    // hub is acknowledged; the x / h branches below poll mgate, a transfer's further sub-rectangles wait in place)
+    McastGate mgate;
     auto multicast = [&](uint32_t src, uint32_t dst, uint32_t bytes, uint32_t flag_src, uint32_t flag_dst) {
+        if constexpr (WS_MC_LINKED) {
+            noc_async_writes_flushed();
+        }
         noc_async_write_multicast_loopback_src(
             src,
             get_noc_multicast_addr(hub_rect_x0, hub_rect_y0, hub_rect_x1, hub_rect_y1, dst),
@@ -135,13 +142,16 @@ void kernel_main() {
             4,
             hub_rect_cores,
             false);
+        mgate.issued(noc_index);
         for (uint32_t i = 1; i < n_rects; ++i) {
             const uint32_t a = 11 + 5 * (i - 1);
             const uint32_t x0 = get_arg_val<uint32_t>(a), y0 = get_arg_val<uint32_t>(a + 1);
             const uint32_t x1 = get_arg_val<uint32_t>(a + 2), y1 = get_arg_val<uint32_t>(a + 3);
             const uint32_t n = get_arg_val<uint32_t>(a + 4);
+            mgate.wait(noc_index);
             noc_async_write_multicast(src, get_noc_multicast_addr(x0, y0, x1, y1, dst), bytes, n, true);
             noc_async_write_multicast(flag_src, get_noc_multicast_addr(x0, y0, x1, y1, flag_dst), 4, n, false);
+            mgate.issued(noc_index);
         }
     };
     {  // the start: state words zeroed, then the barrier
@@ -200,7 +210,7 @@ void kernel_main() {
                 }
             }
             credit_wait = !ready;
-            if (ready) {
+            if (ready && mgate.ready(noc_index)) {
                 const uint32_t a = wall();
                 const uint32_t x_slot = s % NX;
                 *x_flag_src = s + 1;
@@ -223,7 +233,7 @@ void kernel_main() {
             const uint32_t h_slot = q % NS;
             invalidate_l1_cache();
             arrival_wait = state_word(h_arrivals, h_slot) < GC * (q / NS + 1);
-            if (!arrival_wait) {
+            if (!arrival_wait && mgate.ready(noc_index)) {
                 const uint32_t a = wall();
                 *h_flag_src = q + 1;
                 const uint32_t slot = h_ring + h_slot * KTD * h_tile_bytes;

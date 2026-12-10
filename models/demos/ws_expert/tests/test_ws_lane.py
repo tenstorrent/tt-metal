@@ -515,7 +515,17 @@ def lcfg_from_env(**kw):
     """LCfg with overrides from WS_LANE (e.g. "nbuf=3;D=4;out_all=1;slots=d0,d1,d0d1,any")."""
     for item in filter(None, os.environ.get("WS_LANE", "").split(";")):
         k, v = item.split("=")
-        flags = ("out_all", "mcast_linked", "arr_write", "mc_noc1", "bcast", "own_read", "gather", "mux_noc1")
+        flags = (
+            "out_all",
+            "mcast_linked",
+            "mc_gate",
+            "arr_write",
+            "mc_noc1",
+            "bcast",
+            "own_read",
+            "gather",
+            "mux_noc1",
+        )
         flags += ("noc_split", "nofab", "ucast", "xchain", "hchain", "xhop", "jump", "fprio", "fnb", "harrw", "fasync")
         flags += ("ks", "ks_pall", "wtwice", "arr_nf", "ks_ff", "ks_fz", "ybarrier", "y_rm", "y_nowrite", "y_posted")
         kw[k] = bool(int(v)) if k in flags else (v if k == "slots" else int(v))
@@ -779,9 +789,23 @@ def test_ws_lane_tray_soak(mesh_device):
     """Soak on the tray at the 640-expert torus load of a lane (160 experts a lane, T 31250, M 586; G 2): launches
     until WS_SOAK_SECS (default 900) or WS_SOAK_MAX launches, the util of every 50th launch logged, PCC (the checked
     experts, see WS_PCC_EXPERTS) on the last."""
+    _soak(mesh_device, gcfg(320, 2, 31250), lcfg_from_env())
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("device_params", [{}], indirect=True)
+def test_ws_lane_chip_soak(mesh_device):
+    """Soak of the single-chip proxy (test_ws_lane_chip g4e640m586: G 4, 640 experts, T 31250, M 586, nofab)."""
+    _soak(
+        mesh_device,
+        gcfg(640, 4, 31250),
+        lcfg_from_env(cycles=[[(0, 0)]] * 2, nofab=True, slots="any,any,any,any", keep=0),
+    )
+
+
+def _soak(mesh_device, cfg, lc):
     import time
 
-    cfg, lc = gcfg(320, 2, 31250), lcfg_from_env()
     Ms = [586] * cfg.nexp
     mesh = mesh_device
     N = mesh.get_num_devices()

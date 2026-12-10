@@ -47,12 +47,13 @@ from models.demos.weight_streaming.common import (
     cb,
     crs,
     kernel,
+    mclink_defines,
     noc,
     node,
     sharded_l1,
     stamps_tensor,
 )
-from models.demos.weight_streaming.config import NCOL, NR, NW, OWN_ROWS, PAYLOAD, GroupConfig, StreamConfig
+from models.demos.weight_streaming.config import FK_BK, NCOL, NR, NW, OWN_ROWS, PAYLOAD, GroupConfig, StreamConfig
 from models.demos.weight_streaming.schedule import lanes
 from models.demos.weight_streaming.weights import chunk_base
 
@@ -180,11 +181,14 @@ def build_stream(
     row-major [TX, H]; idx_t / dest_t the experts' token lists and result-row lists [nexp, RMAX 32] uint32; counts_t the
     experts' row counts; ws_t the chip's own experts (weights.slice_layout); out_t the row-major result buffer
     [rows, H]; fence_row: the first of out_t's spare rows (one a DRAM bank) the posted row writes' fence rewrites."""
+    if cfg.fk:
+        return build_stream_fk(mesh, cfg, sc, x_t, idx_t, counts_t, ws_t, out_t, tab_t, T, dest_t, fence_row)
     R, Cn = tuple(mesh.shape)
     G, GC = cfg.G, cfg.GC
     assert GC == NR * NCOL and cfg.PAIRS == OWN_ROWS * NCOL and cfg.KT == 120 and cfg.HT == 120
     ln = lanes((R, Cn), sc)
-    assert len(ln[0][0]) >= 3, "lanes need cycles of 3+ chips"
+    nofab = R * Cn == 1  # (config.chip_stream: every expert the chip's own, nothing forwarded, no muxes)
+    assert nofab or len(ln[0][0]) >= 3, "lanes need cycles of 3+ chips"
     # (one-way lanes: group g's packets on its own mux (direction 0), its credits on header-only channels of its
     # partner g ^ 1's mux - the partner's direction 0 is g's direction 1; one mux a group)
     oneway = sc.oneway
@@ -218,32 +222,65 @@ def build_stream(
     land = sharded_l1(mesh, C, [sc.land_slots * LT * 32, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
     lflags, lcred = w16(sc.land_slots * NR), w16(NR)  # a word a (slot, contributor); an owner's consumed slots
     pring = sharded_l1(mesh, C, [sc.part_ring * NW * 32, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
-    scr = w16(16)  # the BRISC <-> NCRISC words (kernels/stream_writer.cpp)
+    scr = w16(20)  # the BRISC <-> NCRISC words (kernels/stream_writer.cpp)
     YD = YDEP_T * sc.y_ring  # CB 17 tiles a core
     ysh = sharded_l1(mesh, C, [YD * 32, 32], cfg.out_dt, ttnn.TILE_LAYOUT)  # CB 17 (the row writes: 64 B aligned)
     # DRAM -> L1 reads need the L1 address congruent to the DRAM one mod 64: 64-aligned landing spots inside these
     counts_l1 = sharded_l1(mesh, C, [1, 32 + max(4, cfg.nexp)], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
-    idx_l1 = sharded_l1(mesh, C, [4, 32], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
+    idx_l1 = sharded_l1(mesh, C, [8, 32], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)  # (ids, 2 list slots)
     table_l1 = sharded_l1(mesh, C, [1, TLW + 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     a64 = lambda a: (a + 63) // 64 * 64
     cnt_base, idx_addr, tab_base = (a64(t.buffer_address()) for t in (counts_l1, idx_l1, table_l1))
     st = stamps_tensor(mesh, C)  # (the compute's word 0 start, 63 end: stream_span_us)
+    # WS_DBG=<json path> (scratch): each data-movement RISC's queue state rewritten every pass into a 1 KB L1 buffer a
+    # core (STREAM_DBG; BRISC words 0 .., NCRISC 128 ..), and a JSON map of the protocol words and the groups' cores for
+    # a hang dump read from the host
+    dbg_path = os.environ.get("WS_DBG")
+    dbg_l1 = sharded_l1(mesh, C, [8, 32], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32) if dbg_path else None
+    dbg_defs = [("STREAM_DBG", str(dbg_l1.buffer_address()))] if dbg_path else []
+    dbg_map = {"chips": []}
 
     # the muxes: fabric mux V2 (a forwarder and a manager RISC a core), one config a chip program; with one-way lanes
     # each mux also has GC header-only channels, the partner lane's credits
-    mux_buf = fabric_mux.channel_buffer_size_bytes(mesh)
-    reader_defs = FABRIC_DEFINES + [("STREAM_FENCE_ROW", str(fence_row))]
+    mux_buf = 0 if nofab else fabric_mux.channel_buffer_size_bytes(mesh)
+    reader_defs = ([("STREAM_NOFAB", "1")] if nofab else FABRIC_DEFINES) + [("STREAM_FENCE_ROW", str(fence_row))]
     # WS_PROF=1: every kernel charges its cycles to what it does / waits on, into stamp words 64 .. (stream_profile)
     prof_defs = [("STREAM_PROF", str(st.buffer_address()))] if os.environ.get("WS_PROF") == "1" else []
     # WS_ABL=<bits> (scratch ablation, timing only - wrong outputs): 1 down rows packed plain (no untilize), 2 no down
     # matmuls, 4 no gate/up matmuls, 8 no fold math, 32 no result-row writes, 64 no x-row reads
     if os.environ.get("WS_ABL"):
         prof_defs = prof_defs + [("STREAM_ABL", os.environ["WS_ABL"])]
+    # WS_ROWTS=1 (scratch): per-row time stamps along the chain into stamp words 256 .. (kernels/rowts.hpp,
+    # stream_rowts)
+    if os.environ.get("WS_ROWTS") in ("1", "start", "mid", "end"):
+        at = {"start": 0, "1": 1, "mid": 1, "end": 2}[os.environ["WS_ROWTS"]]
+        prof_defs = prof_defs + [("STREAM_ROWTS", str(st.buffer_address())), ("STREAM_ROWTS_AT", str(at))]
     reader_defs += prof_defs
+    # WS_SPLITW=1 (prototype): the far-half result rows written by the BRISC on NOC0 (stream_writer.cpp QY)
+    split_defs = []
+    if os.environ.get("WS_SPLITW") == "1":
+        bx, by = noc(mesh, *rects[0][0])  # (the end barrier's counter: rectangle 0's core 0)
+        split_defs = [
+            ("STREAM_SPLITW", "1"),
+            ("STREAM_YDST", str(idx_addr + 256)),
+            ("STREAM_FENCE_ROW", str(fence_row)),
+        ]
+        split_defs += [("STREAM_BAR_X", str(bx)), ("STREAM_BAR_Y", str(by)), ("STREAM_NHUB", str(G))]
+    reader_defs += [d for d in split_defs if d[0] != "STREAM_FENCE_ROW"]
+    # WS_NOCSWAP=1 (scratch): every DRAM read on the BRISC's NOC0, the h multicast from the hub's NCRISC on NOC1 at core
+    # 24 (kernels/stream_reader.cpp, stream_writer.cpp STREAM_SWAP); with the fabric its landings still enter the groups
+    # on NOC1, the h multicast's NoC (the multi-chip wedge question)
+    swap = os.environ.get("WS_NOCSWAP") == "1"
+    assert not (swap and split_defs), "WS_NOCSWAP with WS_SPLITW: not supported"
+    swap_defs = [("STREAM_SWAP", "1")] if swap else []
+    # the hub's h multicast as one linked chain a row, each started after the previous one's acknowledgements
+    # (BH-85: kernels/mclink.hpp; WS_MCLINK=0 the old unlinked multicasts back to back)
+    dbg_defs = dbg_defs + mclink_defines()
+    reader_defs += swap_defs + dbg_defs
     if sc.x_reads:
         assert 1 <= sc.x_reads <= 32, sc.x_reads
         reader_defs = reader_defs + [("STREAM_XW", str(sc.x_reads))]
-    mesh_id = int(node(mesh, (0, 0)).mesh_id)
+    mesh_id = 0 if nofab else int(node(mesh, (0, 0)).mesh_id)
     dm = lambda risc: ttnn.DataMovementConfigDescriptor(
         processor=ttnn.DataMovementProcessor.RISCV_0 if risc == 0 else ttnn.DataMovementProcessor.RISCV_1,
         noc=ttnn.NOC.RISCV_0_default if risc == 0 else ttnn.NOC.RISCV_1_default,
@@ -267,10 +304,18 @@ def build_stream(
         gl = [rects[pm[g]] for g in range(G)]  # lane g's cores on this chip
         mux_at = lambda g, d: (sc.mux_cols[pm[g]], sc.mux_rows[pm[g]][d])
         kernels, rd_idx, nxt = [], {}, {}
+        dbg_chip = {"rc": list(me_rc), "chip_id": 0 if nofab else int(node(mesh, me_rc).chip_id), "groups": []}
+        if dbg_path:
+            dbg_chip["device_id"] = int(mesh.get_device_id(ttnn.MeshCoordinate(*me_rc)))
+        dbg_map["chips"].append(dbg_chip)
         for g, gr in enumerate(gl):
             link = ln[g][1]
             nxt[g] = neighbours(g, me_rc)
-            nid = [int(node(mesh, nxt[g][d]).chip_id) for d in range(2)]
+            nid = [0, 0] if nofab else [int(node(mesh, nxt[g][d]).chip_id) for d in range(2)]
+            dbg_chip["groups"].append(
+                {"g": g, "rect": int(pm[g]), "next": [list(nxt[g][d]) for d in range(2)], "next_chip_id": nid}
+                | {"cores": [[j, *xy, *noc(mesh, *xy)] for j, xy in enumerate(gr)]}
+            )
             assert max(nid) < 256
 
             def remote(d, j, g=g):  # lane g's core j on the direction-d neighbour, x | y << 8, above the chip id
@@ -287,7 +332,11 @@ def build_stream(
                 wr_rt, rd_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
                 for j, (x, y) in sub:
                     _, _, k0, _, ds, _, _ = cfg.core_geom(j)
-                    wr_rt[x][y] = [j, E] + cx + ry + [hx0, hy0, hx1, hy1]
+                    wr = [j, E] + cx + ry + [hx0, hy0, hx1, hy1] + ([out_t.buffer_address(), ds] if split_defs else [])
+                    if swap:
+                        wr += [x_t.buffer_address(), idx_t.buffer_address(), ws_t.buffer_address()]
+                        wr += [dest_t.buffer_address(), k0, ch0[j]]
+                    wr_rt[x][y] = wr
                     rd = [j, g, E, out_t.buffer_address(), ds, mesh_id, nid[0] | remote(0, j), nid[1] | remote(1, j)]
                     rd += cx + ry + [x_t.buffer_address(), idx_t.buffer_address(), counts_t.buffer_address(), k0]
                     rd_rt[x][y] = rd + [tab_t.buffer_address(), ws_t.buffer_address(), ch0[j], dest_t.buffer_address()]
@@ -301,9 +350,17 @@ def build_stream(
                         + [xcred.buffer_address(), xtile, sc.land_slots, land.buffer_address(), lflags.buffer_address()]
                         + [lcred.buffer_address(), ptile, scr.buffer_address(), KTD, NS, hring.buffer_address()]
                         + [hflags.buffer_address(), htile, cnt_base, tab_base, hcons.buffer_address()]
-                        + [hcolf.buffer_address()],
+                        + [hcolf.buffer_address()]
+                        + ([dc] + accessor_ct(out_t) if split_defs else [])
+                        + (
+                            [K, wring.buffer_address(), warr.buffer_address(), freew.buffer_address(), sc.CHT, wtile]
+                            + [PKE, sc.own_reads, cfg.RMAX, cfg.H * 2, idx_addr, dc, sc.x_reads, hcred.buffer_address()]
+                            + [a for t in (x_t, idx_t, ws_t, dest_t) for a in accessor_ct(t)]
+                            if swap
+                            else []
+                        ),
                         runtime_args=wr_rt,
-                        defines=prof_defs,
+                        defines=prof_defs + split_defs + swap_defs + dbg_defs,
                         config=dm(0),
                     )
                 )
@@ -370,51 +427,65 @@ def build_stream(
         # semaphores 0 / 1: a group core's direction-0 connection (flow control, teardown), 2 / 3 its direction-1 one
         sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cset, initial_value=0) for s in range(4)]
         p = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-        mc2 = mux2.Config(
-            mesh_device=mesh,
-            num_channels=GC,
-            num_buffers_per_channel=sc.nbuf,
-            channel_buffer_size_bytes=mux_buf,
-            # (at the L1 allocator base, as the V1 mux was: the stream's L1 tensors leave too little circular-buffer
-            # space for the map in program-local L1, and none of them has shards on the mux cores)
-            base_l1_address=ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1),
-            num_header_only_channels=GC if oneway else 0,
-        )
-        for g in range(G):
-            for d in range(nmux):
-                mux2.add_to_program(
-                    mesh_device=mesh,
-                    program_descriptor=p,
-                    config=mc2,
-                    mux_logical_core=ttnn.CoreCoord(*mux_at(g, d)),
-                    source_node_id=node(mesh, me_rc),
-                    destination_node_id=node(mesh, nxt[g][d]),
-                    link_index=ln[g][1],
-                    forwarder_noc=ttnn.NOC.RISCV_0_default,
-                )
-        # the mux clients, 12 RT words a direction: core j of lane g is channel j of the lane's direction-0 mux;
-        # direction 1 is channel j of its direction-1 mux, or with one-way lanes header-only channel GC + j of the
-        # partner lane's mux
-        for g in range(G):
-            if oneway:
-                assert ln[g ^ 1][1] == ln[g][1], "partner lanes on one link"
-            conns = [(mux_at(g, 0), 0), (mux_at(g ^ 1, 0), GC) if oneway else (mux_at(g, 1), 0)]
-            for j, (x, y) in enumerate(gl[g]):
-                rt = p.kernels[rd_idx[(g, 1 if owner(j) else 0)]].runtime_args[x][y]
-                for d, (m, ch0_) in enumerate(conns):
-                    rt.extend(
-                        mux2.client_runtime_args(
-                            config=mc2,
-                            mux_virtual_core=mesh.worker_core_from_logical_core(ttnn.CoreCoord(*m)),
-                            logical_channel_id=ch0_ + j,
-                            flow_control_semaphore_id=2 * d,
-                            teardown_semaphore_id=2 * d + 1,
-                        )
+        if not nofab:  # (the muxes and their clients' RT args)
+            mc2 = mux2.Config(
+                mesh_device=mesh,
+                num_channels=GC,
+                num_buffers_per_channel=sc.nbuf,
+                channel_buffer_size_bytes=mux_buf,
+                # (at the L1 allocator base, as the V1 mux was: the stream's L1 tensors leave too little circular-buffer
+                # space for the map in program-local L1, and none of them has shards on the mux cores)
+                base_l1_address=ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1),
+                num_header_only_channels=GC if oneway else 0,
+            )
+            for g in range(G):
+                for d in range(nmux):
+                    mux2.add_to_program(
+                        mesh_device=mesh,
+                        program_descriptor=p,
+                        config=mc2,
+                        mux_logical_core=ttnn.CoreCoord(*mux_at(g, d)),
+                        source_node_id=node(mesh, me_rc),
+                        destination_node_id=node(mesh, nxt[g][d]),
+                        link_index=ln[g][1],
+                        forwarder_noc=ttnn.NOC.RISCV_0_default,
                     )
+            # the mux clients, 12 RT words a direction: core j of lane g is channel j of the lane's direction-0 mux;
+            # direction 1 is channel j of its direction-1 mux, or with one-way lanes header-only channel GC + j of the
+            # partner lane's mux
+            for g in range(G):
+                if oneway:
+                    assert ln[g ^ 1][1] == ln[g][1], "partner lanes on one link"
+                conns = [(mux_at(g, 0), 0), (mux_at(g ^ 1, 0), GC) if oneway else (mux_at(g, 1), 0)]
+                for j, (x, y) in enumerate(gl[g]):
+                    rt = p.kernels[rd_idx[(g, 1 if owner(j) else 0)]].runtime_args[x][y]
+                    for d, (m, ch0_) in enumerate(conns):
+                        rt.extend(
+                            mux2.client_runtime_args(
+                                config=mc2,
+                                mux_virtual_core=mesh.worker_core_from_logical_core(ttnn.CoreCoord(*m)),
+                                logical_channel_id=ch0_ + j,
+                                flow_control_semaphore_id=2 * d,
+                                teardown_semaphore_id=2 * d + 1,
+                            )
+                        )
         mc = ttnn.MeshCoordinate(*me_rc)
         mpd[ttnn.MeshCoordinateRange(mc, mc)] = p
     io = [x_t, idx_t, counts_t, ws_t, tab_t, wring, warr, cred, freew, hring, hflags, hcolf, hcred, xring, xflags]
     io += [xcred, land, lflags, lcred, pring, scr, counts_l1, idx_l1, table_l1, st, out_t, hcons, ysh, dest_t]
+    if dbg_path:
+        import json
+
+        io.append(dbg_l1)
+        a = lambda t: int(t.buffer_address())
+        dbg_map["addr"] = {"warr": a(warr), "cred": a(cred), "freew": a(freew), "scr": a(scr), "hflags": a(hflags)}
+        dbg_map["addr"] |= {"hcolf": a(hcolf), "hcred": a(hcred), "hcons": a(hcons), "xflags": a(xflags)}
+        dbg_map["addr"] |= {"xcred": a(xcred), "lflags": a(lflags), "lcred": a(lcred), "dbg": a(dbg_l1)}
+        dbg_map["addr"] |= {"counts": cnt_base, "table": tab_base, "idx": idx_addr}
+        dbg_map["dims"] = {"K": K, "NS": NS, "NH": NH, "NCOL": NCOL, "NR": NR, "GC": GC, "x_ring": sc.x_ring}
+        dbg_map["dims"] |= {"land_slots": sc.land_slots, "swap": swap}
+        with open(dbg_path, "w") as f:
+            json.dump(dbg_map, f)
     return mpd, io, st
 
 
@@ -425,6 +496,477 @@ def stream_expert_starts(st, ci):
     s = s.reshape(-1, 8 * s.shape[-1])
     rel = lambda v: ((v - int(s[0, 0]) + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
     return rel(s[:, 256:512]) - int(rel(s[:, 0]).min())
+
+
+def build_stream_fk(
+    mesh, cfg: GroupConfig, sc: StreamConfig, x_t, idx_t, counts_t, ws_t, out_t, tab_t, T, dest_t, fence_row
+):
+    """build_stream for full-K groups (GroupConfig.fk; kernels fk_writer.cpp, fk_reader.cpp, fk_compute.cpp): owner
+    (c, r < 4) computes pair 4 c + r over the whole K and applies SwiGLU itself, row 4 runs only downs. Core (c, r)
+    Core (c, r) gathers and tilizes K block r (FK_BK tiles) of the rows q with q % 5 == c (the K split's gather) and
+    sends it into the hub's x ring. The NoC layout is WS_NOCSWAP's: every DRAM read and every send to the hub (core 24,
+    east / south of every core) from the BRISC on NOC0; the hub's NCRISC multicasts each x row to the 20 owners and
+    each h row to the group on NOC1, from that NoC's start corner - the group's only multicaster, each tree inside its
+    rectangle, one linked chain at a time (BH-85); the cores count their consumed rows at the hub with atomic
+    increments. Weights, lanes, muxes and the result rows as build_stream."""
+    R, Cn = tuple(mesh.shape)
+    G, GC = cfg.G, cfg.GC
+    assert GC == NR * NCOL and cfg.PAIRS == OWN_ROWS * NCOL and cfg.KT == 120 and cfg.HT == 120
+    BK, XB = FK_BK, cfg.KT // FK_BK
+    ln = lanes((R, Cn), sc)
+    nofab = R * Cn == 1
+    assert nofab or len(ln[0][0]) >= 3, "lanes need cycles of 3+ chips"
+    oneway = sc.oneway
+    nmux = 1 if oneway else 2
+    rects = [group_cores(sc, q) for q in range(G)]
+    C = [c for gr in rects for c in gr]
+    muxes = [(sc.mux_cols[q], sc.mux_rows[q][d]) for q in range(G) for d in range(nmux)]
+    assert not set(muxes) & set(C)
+    KTD, NS, NH, NXR = cfg.PAIRS, cfg.NS, OWN_ROWS * NCOL, sc.fk_x_ring
+    assert NS >= cfg.dn_lag + 1, "h ring below DN_LAG + 1 rows"
+    K, E, TLW = T["K"], T["E"], T["TLW"]
+    wtile, htile, xtile = (TILE_BYTES[d] for d in (cfg.w_dt, cfg.h_dt, cfg.x_dt))
+    # roles: 1 owners (rows 0-3), 0 row 4's down cores, 2 the x hub (core 24: no weights, no downs)
+    ROLES = (1, 0, 2)
+    role = lambda j: 1 if j % NR < OWN_ROWS else (2 if j == GC - 1 else 0)
+    jof = {own: next(j for j in range(GC) if role(j) == own) for own in ROLES}
+    geo = {own: (0, cfg.core_geom(jof[own])[3], cfg.core_geom(jof[own])[5]) for own in ROLES}  # (K0, K tiles, columns)
+    wgu = {own: geo[own][1] * 2 for own in ROLES}
+    wdn = {own: KTD * geo[own][2] for own in ROLES}
+    SLOT_MAX = max(wgu[o] + wdn[o] for o in ROLES)
+    assert sc.CHT * wtile <= PAYLOAD, f"a packet ({sc.CHT} x {wtile} B) past the router's payload (config.bfp8_stream)"
+
+    w16 = lambda n: sharded_l1(mesh, C, [n, 4], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)  # 16-B words
+    wring = sharded_l1(mesh, C, [K * SLOT_MAX * 32, 32], cfg.w_dt, ttnn.TILE_LAYOUT)
+    assert wring.buffer_address() % 64 == 0
+    warr, cred, freew = w16(K), w16(2 * K), w16(K)
+    hring = sharded_l1(mesh, C, [NS * KTD * 32, 32], cfg.h_dt, ttnn.TILE_LAYOUT)
+    hflags, hcolf, hcred = w16(NS * NH), w16(NS * NCOL), w16(2 * NR)
+    hcnt = w16(NS)  # (at the hub: the cores' consumed rows a h ring slot, atomic increments)
+    xring = sharded_l1(mesh, C, [NXR * XB * BK * 32, 32], cfg.x_dt, ttnn.TILE_LAYOUT)
+    # XFLAGS a word a ring row (the hub's multicast flag); XFUN a word a (row, block) at the hub (the tilizers' flags);
+    # XCNT the owners' consumed rows a ring slot (at the hub, atomic increments); XC0 the hub's freed rows (a tilizer)
+    xflags, xfun, xcnt, xc0 = w16(NXR), w16(NXR * XB), w16(NXR), w16(1)
+    scr = w16(20)
+    YD = 15 * max(2, -(-8 * sc.y_ring // 15))  # CB 17 tiles a core: whole down row tiles of 3 (owners) / 15 (row 4)
+    ysh = sharded_l1(mesh, C, [YD * 32, 32], cfg.out_dt, ttnn.TILE_LAYOUT)
+    counts_l1 = sharded_l1(mesh, C, [1, 32 + max(4, cfg.nexp)], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
+    idx_l1 = sharded_l1(mesh, C, [8, 32], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
+    table_l1 = sharded_l1(mesh, C, [1, TLW + 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
+    a64 = lambda a: (a + 63) // 64 * 64
+    cnt_base, idx_addr, tab_base = (a64(t.buffer_address()) for t in (counts_l1, idx_l1, table_l1))
+    st = stamps_tensor(mesh, C)
+    dbg_path = os.environ.get("WS_DBG")
+    dbg_l1 = sharded_l1(mesh, C, [8, 32], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32) if dbg_path else None
+    dbg_defs = [("STREAM_DBG", str(dbg_l1.buffer_address()))] if dbg_path else []
+
+    mux_buf = 0 if nofab else fabric_mux.channel_buffer_size_bytes(mesh)
+    reader_defs = ([("STREAM_NOFAB", "1")] if nofab else FABRIC_DEFINES) + [("STREAM_FENCE_ROW", str(fence_row))]
+    prof_defs = [("STREAM_PROF", str(st.buffer_address()))] if os.environ.get("WS_PROF") == "1" else []
+    if os.environ.get("WS_ROWTS") in ("1", "start", "mid", "end"):
+        at = {"start": 0, "1": 1, "mid": 1, "end": 2}[os.environ["WS_ROWTS"]]
+        prof_defs = prof_defs + [("STREAM_ROWTS", str(st.buffer_address())), ("STREAM_ROWTS_AT", str(at))]
+    dbg_defs = dbg_defs + mclink_defines()
+    reader_defs += prof_defs + dbg_defs
+    assert 1 <= sc.fk_x_reads and sc.fk_x_reads + 1 <= 32, sc.fk_x_reads
+    mesh_id = 0 if nofab else int(node(mesh, (0, 0)).mesh_id)
+    dm = lambda risc: ttnn.DataMovementConfigDescriptor(
+        processor=ttnn.DataMovementProcessor.RISCV_0 if risc == 0 else ttnn.DataMovementProcessor.RISCV_1,
+        noc=ttnn.NOC.RISCV_0_default if risc == 0 else ttnn.NOC.RISCV_1_default,
+    )
+    ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=cfg.math_fidelity, fp32_dest_acc_en=True)
+    ch0, PKE = chunk_base(cfg, sc.CHT)
+    accessor_ct = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+    TB = TLW * 4
+    own_sets = {own: [xy for gr in rects for j, xy in enumerate(gr) if role(j) == own] for own in ROLES}
+    chips = [(r, c) for r in range(R) for c in range(Cn)]
+    perm = lane_placement(mesh, cfg, sc)
+    XST = sc.fk_xst
+    # (scratch: WS_FK_XW0 the h hub's (core 0) gather reads in flight; its BRISC loop is the longest)
+    xw0_defs = [("FK_XW0", os.environ["WS_FK_XW0"])] if os.environ.get("WS_FK_XW0") else []
+    # x gather reads in flight of core j of rectangle q (StreamConfig.fk_x_reads / fk_x_rows_top; core 0 FK_XW0)
+    xr_core = lambda q, j: sc.fk_x_reads + (sc.origins[q][1] == 0 and j % NR < sc.fk_x_rows_top)
+    if sc.fk_t4:
+        xr_core = lambda q, j: sc.fk_t4_reads if j % NR == NR - 1 else 1
+    t4_defs = [("FK_T4", "1")] if sc.fk_t4 else []
+    reader_defs += t4_defs
+
+    mpd = ttnn.MeshProgramDescriptor()
+    for me_rc in chips:
+        pm = perm[me_rc]
+        gl = [rects[pm[g]] for g in range(G)]
+        mux_at = lambda g, d: (sc.mux_cols[pm[g]], sc.mux_rows[pm[g]][d])
+        kernels, rd_idx, nxt = [], {}, {}
+        for g, gr in enumerate(gl):
+            nxt[g] = lane_neighbours(ln, g, me_rc)
+            nid = [0, 0] if nofab else [int(node(mesh, nxt[g][d]).chip_id) for d in range(2)]
+            assert max(nid) < 256
+
+            def remote(d, j, g=g):
+                q = noc(mesh, *rects[perm[nxt[g][d]][g]][j])
+                return (q[0] | q[1] << 8) << 8
+
+            cx = [noc(mesh, *gr[NR * k])[0] for k in range(NCOL)]
+            ry = [noc(mesh, *gr[k])[1] for k in range(NR)]
+            (hx0, hy0), (hx1, hy1) = noc(mesh, *gr[0]), noc(mesh, *gr[-1])
+            assert (hx1 - hx0, hy1 - hy0) == (NCOL - 1, NR - 1), "a group rectangle NoC contiguous"
+            for own in ROLES:
+                sub = [(j, xy) for j, xy in enumerate(gr) if role(j) == own]
+                dc = geo[own][2]
+                wr_rt, rd_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+                for j, (x, y) in sub:
+                    _, _, k0, _, ds, _, _ = cfg.core_geom(j)
+                    wr = [j, E] + cx + ry + [x_t.buffer_address(), idx_t.buffer_address()]
+                    wr_rt[x][y] = wr + [ws_t.buffer_address(), ch0[j], xr_core(pm[g], j)]
+                    rd = [j, g, E, out_t.buffer_address(), ds, mesh_id, nid[0] | remote(0, j), nid[1] | remote(1, j)]
+                    rd_rt[x][y] = (
+                        rd + cx + ry + [counts_t.buffer_address(), tab_t.buffer_address(), dest_t.buffer_address()]
+                    )
+                cs = crs([xy for _, xy in sub])
+                kernels.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=kernel("fk_writer.cpp"),
+                        core_ranges=cs,
+                        compile_time_args=[NXR, xring.buffer_address(), xfun.buffer_address(), xc0.buffer_address()]
+                        + [xtile, scr.buffer_address(), KTD, NS, hring.buffer_address(), hflags.buffer_address()]
+                        + [hcred.buffer_address(), hcnt.buffer_address(), xcnt.buffer_address(), htile, cnt_base]
+                        + [tab_base, BK, XB, int(own == 1), K, wring.buffer_address(), warr.buffer_address()]
+                        + [freew.buffer_address(), sc.CHT, wtile, PKE, sc.own_reads, cfg.RMAX, cfg.H * 2, idx_addr]
+                        + [sc.fk_x_reads, wgu[own], wdn[own], hcolf.buffer_address()]
+                        + [a for t in (x_t, idx_t, ws_t) for a in accessor_ct(t)],
+                        runtime_args=wr_rt,
+                        defines=prof_defs + dbg_defs + xw0_defs + t4_defs,
+                        config=dm(0),
+                    )
+                )
+                rd_idx[(g, own)] = len(kernels)
+                kernels.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=kernel("fk_reader.cpp"),
+                        core_ranges=cs,
+                        compile_time_args=[dc, int(own == 1), NXR, xring.buffer_address(), xflags.buffer_address()]
+                        + [xfun.buffer_address(), xtile, scr.buffer_address(), KTD, NS, hring.buffer_address()]
+                        + [hflags.buffer_address(), hcolf.buffer_address(), hcred.buffer_address()]
+                        + [hcnt.buffer_address(), htile, K, wring.buffer_address(), warr.buffer_address()]
+                        + [cred.buffer_address(), freew.buffer_address(), sc.CHT, wtile, PKE]
+                        + [cnt_base, tab_base, TB, cfg.RMAX, idx_addr, cfg.nexp, cfg.HT, sc.nbuf]
+                        + [BK, XB, wgu[own], xcnt.buffer_address(), xc0.buffer_address()]
+                        + [a for t in (out_t, counts_t, tab_t, dest_t) for a in accessor_ct(t)],
+                        runtime_args=rd_rt,
+                        defines=reader_defs,
+                        config=dm(1),
+                    )
+                )
+        cp_rt = {own: ttnn.RuntimeArgs() for own in ROLES}
+        for g, gr in enumerate(gl):
+            for j, (x, y) in enumerate(gr):
+                cp_rt[role(j)][x][y] = [st.buffer_address(), j, E]
+        cbs = []
+        sh = ttnn.cb_descriptor_from_sharded_tensor
+        for own in ROLES:
+            cs = crs(own_sets[own])
+            dc = geo[own][2]
+            DB = next(d for d in (4, 3, 2, 1) if dc % d == 0)
+            kernels.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=kernel("fk_compute.cpp"),
+                    core_ranges=cs,
+                    compile_time_args=[
+                        int(own == 1),
+                        KTD,
+                        dc,
+                        DB,
+                        cnt_base,
+                        sc.fk_tl,
+                        tab_base + 64,
+                        cfg.dn_lag,
+                        BK,
+                        XB,
+                        XST * BK,
+                    ],
+                    named_compile_time_args=activation_named_args(),
+                    runtime_args=cp_rt[own],
+                    defines=prof_defs + t4_defs,
+                    config=ccfg,
+                )
+            )
+            if dc:
+                assert YD % dc == 0
+                cbs += [
+                    sh(3, wring, address_offset=K * wgu[own] * wtile, total_size=K * wdn[own] * wtile, core_ranges=cs),
+                    sh(17, ysh, total_size=YD * TILE_BYTES[cfg.out_dt], core_ranges=cs),
+                ]
+            if own == 1:
+                cbs.append(sh(1, wring, total_size=K * wgu[own] * wtile, core_ranges=cs))
+        cset = crs(C)
+        cbs += [sh(2, hring), cb(16, cfg.h_dt, 2, cset)]
+        n7, n8 = sc.fk_xrm * BK * TILE_BYTES[ttnn.bfloat16], XST * BK * xtile
+        if sc.fk_t4:
+            # row 4 tilizes, the owners do not: row 4's gather / tilize CBs live in its x ring (row 4 takes no x rows),
+            # the hub's in its weight ring (it holds no weights), so neither is in the static CB region
+            def alias(i, t, off, dt, n, cr):
+                d = sh(i, t, address_offset=off, total_size=n, core_ranges=cr)
+                d.format_descriptors = [
+                    ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=TILE_BYTES[dt])
+                ]
+                return d
+
+            r4, hub = crs(own_sets[0]), crs(own_sets[2])
+            assert n7 + n8 <= NXR * XB * BK * xtile, "row 4's CB 7 / 8 past its x ring"
+            assert n7 + n8 <= K * SLOT_MAX * wtile, "the hub's CB 7 / 8 past its weight ring"
+            cbs += [sh(0, xring, core_ranges=crs(own_sets[1] + own_sets[2]))]
+            cbs += [alias(7, xring, 0, ttnn.bfloat16, n7, r4), alias(8, xring, n7, cfg.x_dt, n8, r4)]
+            cbs += [alias(7, wring, 0, ttnn.bfloat16, n7, hub), alias(8, wring, n7, cfg.x_dt, n8, hub)]
+        else:
+            cbs += [sh(0, xring), cb(7, ttnn.bfloat16, sc.fk_xrm * BK, cset), cb(8, cfg.x_dt, XST * BK, cset)]
+        sems = [ttnn.SemaphoreDescriptor(id=s_, core_ranges=cset, initial_value=0) for s_ in range(4)]
+        p = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+        if not nofab:
+            mc2 = mux2.Config(
+                mesh_device=mesh,
+                num_channels=GC,
+                num_buffers_per_channel=sc.nbuf,
+                channel_buffer_size_bytes=mux_buf,
+                base_l1_address=ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1),
+                num_header_only_channels=GC if oneway else 0,
+            )
+            for g in range(G):
+                for d in range(nmux):
+                    mux2.add_to_program(
+                        mesh_device=mesh,
+                        program_descriptor=p,
+                        config=mc2,
+                        mux_logical_core=ttnn.CoreCoord(*mux_at(g, d)),
+                        source_node_id=node(mesh, me_rc),
+                        destination_node_id=node(mesh, nxt[g][d]),
+                        link_index=ln[g][1],
+                        forwarder_noc=ttnn.NOC.RISCV_0_default,
+                    )
+            for g in range(G):
+                if oneway:
+                    assert ln[g ^ 1][1] == ln[g][1], "partner lanes on one link"
+                conns = [(mux_at(g, 0), 0), (mux_at(g ^ 1, 0), GC) if oneway else (mux_at(g, 1), 0)]
+                for j, (x, y) in enumerate(gl[g]):
+                    rt = p.kernels[rd_idx[(g, role(j))]].runtime_args[x][y]
+                    for d, (m, ch0_) in enumerate(conns):
+                        rt.extend(
+                            mux2.client_runtime_args(
+                                config=mc2,
+                                mux_virtual_core=mesh.worker_core_from_logical_core(ttnn.CoreCoord(*m)),
+                                logical_channel_id=ch0_ + j,
+                                flow_control_semaphore_id=2 * d,
+                                teardown_semaphore_id=2 * d + 1,
+                            )
+                        )
+        mc = ttnn.MeshCoordinate(*me_rc)
+        mpd[ttnn.MeshCoordinateRange(mc, mc)] = p
+    io = [x_t, idx_t, counts_t, ws_t, tab_t, wring, warr, cred, freew, hring, hflags, hcolf, hcred, xring, xflags]
+    io += [xfun, xcnt, xc0, scr, counts_l1, idx_l1, table_l1, st, out_t, hcnt, ysh, dest_t]
+    if dbg_path:
+        io.append(dbg_l1)
+    return mpd, io, st
+
+
+# WS_PROF stamp layout (kernels: stream_reader.cpp, stream_writer.cpp, stream_compute.cpp): NCRISC queue i busy
+# cycles / calls with work at words 64 + 2i / 65 + 2i, idle cycles at 96 + i, total 120, loop passes 121; BRISC queue i
+# at 128 + 2i / 129 + 2i, idle 140 + i, total 150; TRISC wait / section slots at 160 (UNPACK), 176 (MATH), 192 (PACK)
+PROF_NC = (
+    "qw w->cb",
+    "qf fwd",
+    "qr free",
+    "qb x land",
+    "ql land",
+    "qp part",
+    "qh h",
+    "qz hcred",
+    "qy rows",
+    "qx x out",
+)
+PROF_NC += ("q1 x gath", "qa h->hub", "qo own rd")
+PROF_BR = ("qx x out", "qp part", "qc cred", "qm mcast")
+PROF_TR = ("gu_w wait", "x wait", "h wait", "dn_w wait", "land wait", "tilize", "dn_w pop", "gu block", "dn block")
+PROF_TR += ("fold", "p space", "y space", "h space")
+
+
+def stream_profile(st, ci, clk):
+    """WS_PROF=1: chip ci's per-queue / per-wait times, mean / max over the group cores in us, as log text."""
+    s = ttnn.to_torch(ttnn.get_device_tensors(st)[ci]).to(torch.int64) & 0xFFFFFFFF
+    s = s.reshape(-1, 512)
+    us = s.double() / clk
+    mm = lambda v: f"{float(v.mean()):.0f}/{float(v.max()):.0f}"
+    nc = " ".join(
+        f"[{n}: busy {mm(us[:, 64 + 2 * i])} n {float(s[:, 65 + 2 * i].double().mean()):.0f} idle "
+        f"{mm(us[:, 96 + i])}]"
+        for i, n in enumerate(PROF_NC)
+    )
+    br = " ".join(f"[{n}: busy {mm(us[:, 128 + 2 * i])} idle {mm(us[:, 140 + i])}]" for i, n in enumerate(PROF_BR))
+    tr = " | ".join(
+        f"{t}: " + " ".join(f"{n} {mm(us[:, b + i])}" for i, n in enumerate(PROF_TR)) + f" total {mm(us[:, b + 15])}"
+        for t, b in (("UNPACK", 160), ("MATH", 176), ("PACK", 192))
+    )
+    # by role (a core's row r in its 5 x 5 group, from the stamps' shard grid: owners r < 4, row 4, the hub at j 0 or 24
+    # with WS_NOCSWAP): mean / max of the unpacker's sections and waits, the packer's fold / result-row space, the
+    # NCRISC's row writes
+    cores = ttnn.corerange_to_cores(st.memory_config().shard_spec.grid, row_wise=True)
+    role = []
+    for c in cores:
+        ox, oy = (1 if c.x < 7 else 7), (0 if c.y < 5 else 5)
+        j = (c.x - ox) * NR + (c.y - oy)
+        role.append("hub" if j in (0, NR * NCOL - 1) else ("owner" if c.y - oy < OWN_ROWS else "row4"))
+    keys = (("total", 175), ("gu blk", 167), ("dn blk", 168), ("h wait", 162), ("land wait", 164), ("x wait", 161))
+    keys += (("PK fold", 201), ("PK y space", 203), ("NC rows", 80))
+    by = []
+    for rl in ("owner", "row4", "hub"):
+        idx = torch.tensor([i for i, r in enumerate(role) if r == rl][: us.shape[0]])
+        if len(idx):
+            v = us[idx]
+            by.append(f"{rl} ({len(idx)}): " + " ".join(f"{k} {mm(v[:, w])}" for k, w in keys))
+    # by group (rectangle origin): the compute's waits, the data-movement queues' busy time (mean / max us)
+    grp = {}
+    for i, c in enumerate(cores[: us.shape[0]]):
+        grp.setdefault(((1 if c.x < 7 else 7), (0 if c.y < 5 else 5)), []).append(i)
+    gk = (("total", 175), ("x wait", 161), ("h wait", 162), ("land wait", 164), ("gu blk", 167), ("dn blk", 168))
+    gk += (("PK y space", 203),) + tuple(
+        (f"NC {n}", 64 + 2 * i) for i, n in enumerate(PROF_NC) if i in (1, 3, 4, 5, 6, 8, 9, 10, 12)
+    )
+    gk += tuple((f"BR {n}", 128 + 2 * i) for i, n in enumerate(PROF_BR))
+    gl = []
+    for key in sorted(grp):
+        v = us[torch.tensor(grp[key])]
+        gl.append(f"group {key}: " + " ".join(f"{k} {mm(v[:, w])}" for k, w in gk))
+    return (
+        f"NCRISC total {mm(us[:, 120])} passes {float(s[:, 121].double().mean()):.0f}: {nc}\n"
+        f"  BRISC total {mm(us[:, 150])}: {br}\n  TRISC {tr}\n  ROLES "
+        + " | ".join(by)
+        + "\n  GROUPS "
+        + "\n  GROUPS ".join(gl)
+    )
+
+
+def stream_rowts(st, ci, clk):
+    """WS_ROWTS=1: chip ci's per-row chain (kernels/rowts.hpp) a group: for the window's 16 row tiles, each hop's time
+    (the latest core's event minus the previous hop's latest), median over the rows, in us; and the row period (median
+    spacing of the rows' first gate/up start). Log text."""
+    s = ttnn.to_torch(ttnn.get_device_tensors(st)[ci]).to(torch.int64) & 0xFFFFFFFF
+    s = s.reshape(-1, 512)
+    cores = ttnn.corerange_to_cores(st.memory_config().shard_spec.grid, row_wise=True)
+    grp = {}
+    for i, c in enumerate(cores[: s.shape[0]]):
+        grp.setdefault(((1 if c.x < 7 else 7), (0 if c.y < 5 else 5)), []).append(i)
+    ev = lambda rows, e: s[rows, 256 + 16 * e : 256 + 16 * e + 16]  # [cores, 16 rows]
+    ref = int(s[0, 256])
+    rel = lambda v: ((v - ref + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
+    hops = [("gu", 0, 1), ("part sent", 1, (6, 14)), ("landed", (6, 14), 7), ("fold", 7, 3), ("h->hub", 3, 11)]
+    hops += [("hub wait", 11, 12), ("mcast", 12, 13), ("h in", 13, 9), ("dn wait", 9, 4), ("dn", 4, 5)]
+    hops += [("written", 5, 10)]
+    out = []
+    for key in sorted(grp):
+        rows = torch.tensor(grp[key])
+        t = {}
+        for e in range(15):
+            v = ev(rows, e)
+            ok = v != 0
+            r = rel(v).double()
+            t[e] = (torch.where(ok, r, torch.full_like(r, -1e18)).max(0).values, ok.any(0))
+        lat = lambda e: t[e][0] if isinstance(e, int) else torch.maximum(t[e[0]][0], t[e[1]][0])
+        g0 = rel(ev(rows, 0)).double()
+        g0 = torch.where(ev(rows, 0) != 0, g0, torch.full_like(g0, 1e18)).min(0).values
+        parts = []
+        for name, a, b in hops:
+            d = (lat(b) - (g0 if a == 0 and name == "gu" else lat(a))) / clk
+            d = d[(d > -1e6) & (d < 1e6)]
+            parts.append(f"{name} {float(d.median()):.1f}" if len(d) else f"{name} -")
+        per = (g0[1:] - g0[:-1]) / clk
+        per = per[(per > 0) & (per < 1e6)]
+        tot = (lat(10) - g0) / clk
+        tot = tot[(tot > 0) & (tot < 1e6)]
+        gaps = " ".join(f"{float(x):.1f}" for x in (g0[1:] - g0[:-1]) / clk)
+        bnd = []
+        e15 = ev(rows, 15)
+        for q in range(1, 16):
+            has = e15[:, q] != 0
+            if not bool(has.any()):
+                continue
+            col = lambda e, f: f(rel(ev(rows, e)[has, q]).double()) / clk
+            base_t = float(t[1][0][q - 1]) / clk  # (the previous row's latest gate/up end)
+            bnd.append(
+                f"row {q}: prev gu end 0, entered {float(col(15, torch.min)) - base_t:.1f}..{float(col(15, torch.max)) - base_t:.1f}"
+                f", x in {float(t[8][0][q]) / clk - base_t:.1f}, gu start {float(col(0, torch.min)) - base_t:.1f}"
+                f"..{float(col(0, torch.max)) - base_t:.1f}, gu end {float(t[1][0][q]) / clk - base_t:.1f}"
+            )
+        out.append(f"group {key} boundaries: " + (" | ".join(bnd) if bnd else "none in the window"))
+        out.append(
+            f"group {key}: gaps [{gaps}] period {float(per.median()) if len(per) else 0:.1f} chain "
+            f"{float(tot.median()) if len(tot) else 0:.1f} us = " + " + ".join(parts)
+        )
+    return "\n  ".join(out)
+
+
+def rowts_spikes(st, ci, clk, top=3, NS=5):
+    """WS_ROWTS: per group, the `top` largest row gaps traced back: the first core to start the late row, the down it
+    ran in the gap, and that down row's h chain with the latest core at each hop (j = 5 c + r in the group); if the
+    hub's multicast started well after its last h tile, the ring credit: the latest down end of the row NS back."""
+    s = ttnn.to_torch(ttnn.get_device_tensors(st)[ci]).to(torch.int64) & 0xFFFFFFFF
+    s = s.reshape(-1, 512)
+    cores = ttnn.corerange_to_cores(st.memory_config().shard_spec.grid, row_wise=True)[: s.shape[0]]
+    grp = {}
+    for i, c in enumerate(cores):
+        o = ((1 if c.x < 7 else 7), (0 if c.y < 5 else 5))
+        grp.setdefault(o, []).append((i, (c.x - o[0]) * 5 + (c.y - o[1])))
+    ref = int(s[0, 256])
+    rel = lambda v: ((v - ref + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
+    out = []
+    for key in sorted(grp):
+        idx = [i for i, _ in grp[key]]
+        jof = {k: j for k, (_, j) in enumerate(grp[key])}
+        E = {e: s[idx, 256 + 16 * e : 256 + 16 * e + 16] for e in range(16)}
+        T = {e: rel(E[e]).double() / clk for e in E}
+
+        def last(e, q):  # (time, j) of the latest core with event e of row q
+            ok = E[e][:, q] != 0
+            if not bool(ok.any()):
+                return None
+            v = torch.where(ok, T[e][:, q], torch.full_like(T[e][:, q], -1e18))
+            k = int(v.argmax())
+            return float(v[k]), jof[k]
+
+        def first(e, q):
+            ok = E[e][:, q] != 0
+            if not bool(ok.any()):
+                return None
+            v = torch.where(ok, T[e][:, q], torch.full_like(T[e][:, q], 1e18))
+            k = int(v.argmin())
+            return float(v[k]), k
+
+        g0 = [first(0, q) for q in range(16)]
+        gaps = [(g0[q][0] - g0[q - 1][0], q) for q in range(1, 16) if g0[q] and g0[q - 1]]
+        for gap, q in sorted(gaps, reverse=True)[:top]:
+            t0, k = g0[q]
+            prev_end = float(T[1][k, q - 1]) if E[1][k, q - 1] != 0 else None
+            downs = [
+                d for d in range(16) if E[4][k, d] != 0 and prev_end is not None and prev_end < float(T[4][k, d]) <= t0
+            ]
+            line = f"group {key} gap {gap:.1f} before row {q} (first core j{jof[k]})"
+            if not downs:
+                out.append(line + ": no down in the gap (x row / partial space)")
+                x = float(T[8][k, q]) - t0 if E[8][k, q] != 0 else None
+                out.append(f"    its x row in at {x:.1f}" if x is not None else "    x row stamp missing")
+                continue
+            d = max(downs, key=lambda d: float(T[4][k, d]))
+            w = float(T[4][k, d]) - t0
+            hops = [("gu end", 1), ("part NC", 6), ("part BR", 14), ("landed", 7), ("fold end", 3), ("h sent", 11)]
+            hops += [("mcast start", 12), ("mcast sent", 13), ("h in", 9)]
+            ch = []
+            for n, e in hops:
+                r = last(e, d)
+                ch.append(f"{n} {r[0] - t0:.1f} j{r[1]}" if r else f"{n} -")
+            hs, ms = last(11, d), last(12, d)
+            cred = ""
+            if hs and ms and ms[0] - hs[0] > 2.0 and d - NS >= 0:
+                r = last(5, d - NS)
+                cred = f"; ring credit: row {d - NS} down end last {r[0] - t0:.1f} j{r[1]}" if r else ""
+            out.append(f"{line}: its down of row {d} started {w:.1f}; row {d}: " + ", ".join(ch) + cred)
+    return "\n  ".join(out)
 
 
 def stream_span_us(st, ci, clk):
