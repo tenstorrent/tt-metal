@@ -85,9 +85,10 @@ REMOTE
   ) || { echo "ssh to PEER_IP=$PEER_IP failed (the launch needs passwordless ssh there)" >&2; exit 2; }
   HOST0=$(hostname)
   HOST1=$(sed -n 1p <<<"$remote")
-  # MPI ssh-es to rank 1 by the name it is given: the peer's hostname only when this host resolves it (DNS,
-  # /etc/hosts), else PEER_IP itself
-  getent hosts "$HOST1" >/dev/null || HOST1=$PEER_IP
+  # MPI ssh-es to rank 1 by the name --host gives it: the peer's hostname only when this host resolves it (DNS,
+  # /etc/hosts), else PEER_IP. The rankfile always names the hostname: the peer's daemon registers under it.
+  SSH1=$HOST1
+  getent hosts "$HOST1" >/dev/null || SSH1=$PEER_IP
   peer_iface=$(sed -n 2p <<<"$remote")
   if [ -z "${MPI_IFACE:-}" ]; then
     [ -n "$iface" ] && [ -n "$peer_iface" ] || { echo "no interface between the hosts; set MPI_IFACE" >&2; exit 2; }
@@ -103,11 +104,11 @@ REMOTE
   else
     layout="${GLM53_DECODE_LAYERS} layers, ${GLM53_LAYERS_PER_STAGE} a stage"
   fi
-  echo "rank 0: $HOST0, rank 1: $HOST1 ($PEER_IP), MPI interface: $MPI_IFACE; $layout"
+  echo "rank 0: $HOST0, rank 1: $HOST1 (ssh $SSH1), MPI interface: $MPI_IFACE; $layout"
   rankfile=$(mktemp /tmp/glm53_multihost.XXXXXX.rankfile)
   printf 'rank 0=%s slot=0\nrank 1=%s slot=0\n' "$HOST0" "$HOST1" > "$rankfile"
   exec tt-run --rank-binding $CFG/dual_wh_galaxy_8x4_two_mesh_rank_bindings.yaml \
-    --mpi-args "--host $HOST0,$HOST1 --map-by rankfile:file=$rankfile \
+    --mpi-args "--host $HOST0,$SSH1 --map-by rankfile:file=$rankfile \
       --mca btl self,tcp --mca btl_tcp_if_include $MPI_IFACE \
       --bind-to none --tag-output" \
     $(rank_cmd)
