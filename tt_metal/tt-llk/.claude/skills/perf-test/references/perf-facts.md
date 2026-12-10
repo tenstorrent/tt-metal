@@ -111,10 +111,11 @@ comparison.
   section-done traffic.
 - Compare like with like: architecture, build kind, `loop_factor`, marker,
   schema version, and report kind.
-- Paired families use one `loop_factor`, so per-tile `TILE_LOOP` amortizes the
-  loop's fixed cost alike: 32 for `perf_pack_untilize`, `perf_fast_untilize`
-  and `perf_pack_untilize_quasar` (`PERF_LOOP_FACTOR_QUASAR`). Changing a
-  module's value moves every published number and needs a baseline re-pin.
+- Paired rows share a `loop_factor`, so per-tile `TILE_LOOP` amortizes the
+  loop's fixed cost alike: `perf_pack_untilize` and `perf_pack_untilize_quasar`
+  (`PERF_LOOP_FACTOR_QUASAR`) run 32 and pair with the `loop_factor=32` rows of
+  `perf_fast_untilize` (which also sweeps 8 and 128). Changing a module's value
+  moves every published number and needs a baseline re-pin.
 - A comparison with few or no matched points is inconclusive
   (`perf-regression-check`, "Interpreting results").
 
