@@ -45,6 +45,13 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 #ifndef TEST_SERVICE_DELAY
 #define TEST_SERVICE_DELAY 0
 #endif
+// TEST_SERVICE_PROFILE (default 0): per-step cycle counters over busy passes (a packet in flight at the pass's start,
+// or one started), in place of the usual counters at exit: packets, busy, retire, send, start, and inside start the
+// header (form), the read issue and the request load + router-slot check. Measurement only; the timer reads cost
+// cycles.
+#ifndef TEST_SERVICE_PROFILE
+#define TEST_SERVICE_PROFILE 0
+#endif
 // When the receiver flushes the writes before a completion increment: 1 (the library's) when the increment goes to
 // another core than the data, 0 never, 2 always (the library before the fix).
 #ifndef TEST_SERVICE_FLUSH
@@ -59,6 +66,7 @@ constexpr uint32_t MODE_REPLAY = 2;
 constexpr uint32_t MODE = TEST_SERVICE_MODE;
 static_assert(MODE == MODE_DATA || MODE == MODE_L1 || MODE == MODE_REPLAY);
 constexpr uint32_t DELAY_CYCLES = TEST_SERVICE_DELAY;
+constexpr bool PROFILE = TEST_SERVICE_PROFILE != 0;
 
 constexpr uint32_t HEADER_BYTES = sizeof(PACKET_HEADER_TYPE);
 static_assert(HEADER_BYTES % abi::NOC_ALIGNMENT == 0);
@@ -158,6 +166,25 @@ uint32_t starve_start = 0;
 bool starving = false;
 uint32_t first_start = 0;
 uint32_t last_retire = 0;
+
+// Profile: this pass's sub-step cycles, and the totals over busy passes.
+uint32_t pass_form = 0;
+uint32_t pass_read = 0;
+uint32_t pass_slot = 0;
+uint32_t prof_busy = 0;
+uint32_t prof_retire = 0;
+uint32_t prof_send = 0;
+uint32_t prof_start = 0;
+uint32_t prof_form = 0;
+uint32_t prof_read = 0;
+uint32_t prof_slot = 0;
+FORCE_INLINE uint32_t prof_now() {
+    if constexpr (PROFILE) {
+        return get_timestamp_32b();
+    } else {
+        return 0;
+    }
+}
 
 FORCE_INLINE uint32_t trid_of(uint32_t index) { return index + 1; }
 FORCE_INLINE uint32_t staging_of(uint32_t index) {
@@ -376,18 +403,25 @@ void start_packets_of(uint32_t c) {
     volatile abi::Channel& ch = channels[c];
     ChannelState& s = state(c);
     while (in_flight != abi::WINDOW) {
+        const uint32_t t_slot = prof_now();
         if (!s.packetizing && !load_next_request(c, s)) {
+            pass_slot += prof_now() - t_slot;
             return;
         }
         if (!take_router_slot(s)) {
+            pass_slot += prof_now() - t_slot;
             return;
         }
+        const uint32_t t_form = prof_now();
+        pass_slot += t_form - t_slot;
         const uint32_t remaining = s.req.size - s.bytes_packetized;
         const uint32_t payload = remaining < ch.max_payload ? remaining : ch.max_payload;
         const bool last = payload == remaining;
         const uint32_t index = tt::tt_fabric::wrap_increment_n<abi::WINDOW>(head, in_flight);
 
         form_header(index, s, payload, last);
+        const uint32_t t_read = prof_now();
+        pass_form += t_read - t_form;
         if constexpr (MODE == MODE_DATA) {
             noc_async_read_set_trid(trid_of(index));
             noc_async_read_one_packet(
@@ -396,6 +430,7 @@ void start_packets_of(uint32_t c) {
                 payload);
             wait_until_noc_took_request(read_cmd_buf);
         }
+        pass_read += prof_now() - t_read;
 
         Packet& p = window[index];
         p.channel = static_cast<uint8_t>(c);
@@ -544,11 +579,31 @@ void kernel_main() {
             header->heartbeat = pass;
             open_or_close_channels_by_active_flag();
         }
+        const uint32_t t0 = prof_now();
+        const uint32_t in_flight_at_start = in_flight;
+        const uint32_t started_before = packets_started;
+        pass_form = pass_read = pass_slot = 0;
         if constexpr (MODE != MODE_REPLAY) {
             retire_acked_packets();
+        }
+        const uint32_t t1 = prof_now();
+        if constexpr (MODE != MODE_REPLAY) {
             send_packets_whose_reads_landed();
         }
+        const uint32_t t2 = prof_now();
         start_packets_round_robin();
+        if constexpr (PROFILE) {
+            const uint32_t t3 = prof_now();
+            if (in_flight_at_start != 0 || packets_started != started_before) {
+                prof_busy += t3 - t0;
+                prof_retire += t1 - t0;
+                prof_send += t2 - t1;
+                prof_start += t3 - t2;
+                prof_form += pass_form;
+                prof_read += pass_read;
+                prof_slot += pass_slot;
+            }
+        }
         if (header->terminate != 0) {
             break;
         }
@@ -559,14 +614,25 @@ void kernel_main() {
             close_channel(c);
         }
     }
-    header->pad[0] = MODE;
-    header->pad[1] = packets_started;
-    header->pad[2] = slot_waits;
-    header->pad[3] = wait_cycles;
-    header->pad[4] = last_retire - first_start;
-    header->pad[5] = route_writes;
-    header->pad[6] = starve_cycles;
-    header->pad[7] = window_fulls;
+    if constexpr (PROFILE) {
+        header->pad[0] = packets_started;
+        header->pad[1] = prof_busy;
+        header->pad[2] = prof_retire;
+        header->pad[3] = prof_send;
+        header->pad[4] = prof_start;
+        header->pad[5] = prof_form;
+        header->pad[6] = prof_read;
+        header->pad[7] = prof_slot;
+    } else {
+        header->pad[0] = MODE;
+        header->pad[1] = packets_started;
+        header->pad[2] = slot_waits;
+        header->pad[3] = wait_cycles;
+        header->pad[4] = last_retire - first_start;
+        header->pad[5] = route_writes;
+        header->pad[6] = starve_cycles;
+        header->pad[7] = window_fulls;
+    }
     asm volatile("fence" ::: "memory");
     header->pad[8] = 1;
 }
