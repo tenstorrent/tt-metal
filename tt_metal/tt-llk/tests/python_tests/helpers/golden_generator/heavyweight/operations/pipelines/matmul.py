@@ -13,70 +13,90 @@ from helpers.llk_params import MathFidelity, Transpose
 from helpers.tile_constants import (
     DEFAULT_TILE_C_DIM,
     DEFAULT_TILE_R_DIM,
+    FACE_C_DIM,
     MAX_FACE_R_DIM,
+    MAX_NUM_FACES,
 )
-from helpers.tilize_untilize import tilize_block, untilize_block
 
 from ...data_transfer_blocks import Geometry
-from ...data_transfer_blocks.l1_codec import datums_per_tile
 from ..chain import Chain, Dest, Out, Reg, Registers
 from ..golden import Golden, OpConfig
 
-#: Datums along one edge of a tile.
+#: Datums along one edge of a full tile.
 TILE_DIM = DEFAULT_TILE_R_DIM
-#: Datums in the one full tile this golden multiplies.
-TILE_DATUMS = DEFAULT_TILE_R_DIM * DEFAULT_TILE_C_DIM
 
 #: Datums of the inner dimension one MVMUL consumes. ``D[8,16] += B[8,16] *
 #: A[16,16]``, so a 32-wide K takes two passes.
 K_FACE_DIM = MAX_FACE_R_DIM
-#: K faces in one tile, hence Dest writes per fidelity phase.
-K_FACES = DEFAULT_TILE_R_DIM // K_FACE_DIM
+
+#: ``(rows, cols)`` of one tile.
+TileDims = Tuple[int, int]
+
+FULL_TILE: TileDims = (DEFAULT_TILE_R_DIM, DEFAULT_TILE_C_DIM)
 
 
-@lru_cache(maxsize=None)
-def face_order_permutation() -> Tuple[torch.Tensor, torch.Tensor]:
-    """``(to_logical, to_face_order)``, each the inverse of the other.
+def tile_faces(dims: TileDims) -> Tuple[int, int, int]:
+    """``(face_r_dim, num_faces_r_dim, num_faces_c_dim)`` of a tile.
 
-    Built from an ``arange``, not the data. The helpers cast to the
-    ``stimuli_format`` dtype, and none is wide enough for an integer matmul's
-    accumulator.
+    Up to 16 rows is one face row of that height, and 32 rows is two of 16.
+    Worked out here rather than with ``get_tile_params``, which refuses the
+    ``h x 16`` output of a tiny matmul.
     """
-    index = torch.arange(TILE_DATUMS)
-    to_logical = untilize_block(
-        index, stimuli_format=DataFormat.Int32, **tilize_kwargs()
-    ).flatten()
-    to_face_order = tilize_block(
-        index, stimuli_format=DataFormat.Int32, **tilize_kwargs()
-    ).flatten()
-    return to_logical.long(), to_face_order.long()
+    rows, cols = dims
+    face_r_dim = min(rows, MAX_FACE_R_DIM)
+    if rows % face_r_dim or cols % FACE_C_DIM or rows > TILE_DIM or cols > TILE_DIM:
+        raise ValueError(f"{rows}x{cols} is not a tile shape")
+    return face_r_dim, rows // face_r_dim, cols // FACE_C_DIM
+
+
+def tile_geometry(dims: TileDims, geometry: Geometry) -> Geometry:
+    """`geometry` with the face count and height of a `dims` tile."""
+    face_r_dim, faces_r, faces_c = tile_faces(dims)
+    return geometry.but(num_faces=faces_r * faces_c, face_r_dim=face_r_dim)
 
 
 @lru_cache(maxsize=None)
-def k_face_indices(k_face: int) -> Tuple[torch.Tensor, torch.Tensor]:
+def face_order_permutation(dims: TileDims) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``(to_logical, to_face_order)`` of a `dims` tile, each the other's inverse.
+
+    Faces run row-major over the face grid and each face is row-major inside.
+    An index map rather than a conversion of the data, so an integer register
+    stays integer.
+    """
+    rows, cols = dims
+    face_r_dim, _, faces_c = tile_faces(dims)
+    r = torch.arange(rows).unsqueeze(1)
+    c = torch.arange(cols).unsqueeze(0)
+    face = (r // face_r_dim) * faces_c + c // FACE_C_DIM
+    # Where each logical datum sits in face order, so gathering with it reads
+    # the logical matrix out of a face-ordered register.
+    to_logical = (
+        face * face_r_dim * FACE_C_DIM + (r % face_r_dim) * FACE_C_DIM + c % FACE_C_DIM
+    ).flatten()
+    to_face_order = torch.empty_like(to_logical)
+    to_face_order[to_logical] = torch.arange(rows * cols)
+    return to_logical, to_face_order
+
+
+def k_faces(dims_A: TileDims) -> int:
+    """MVMULs that cover the inner dimension, hence Dest writes per phase."""
+    return dims_A[1] // K_FACE_DIM
+
+
+@lru_cache(maxsize=None)
+def k_face_indices(
+    dims_A: TileDims, dims_B: TileDims, k_face: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """Flat indices of the slice each operand contributes to one MVMUL.
 
-    ``(srcB columns, srcA rows)``, read straight from the face-ordered
-    register. Slicing per K face touches half the datums that permuting the
-    whole tile would.
+    ``(A columns, B rows)``, read straight from the face-ordered registers.
+    Slicing per K face touches half the datums that permuting the whole tile
+    would.
     """
-    to_logical, _ = face_order_permutation()
-    rows = to_logical.reshape(TILE_DIM, TILE_DIM)
-    lo = k_face * K_FACE_DIM
-    hi = lo + K_FACE_DIM
-    return rows[:, lo:hi], rows[lo:hi, :]
-
-
-def tilize_kwargs() -> dict:
-    """Shape arguments for the tilize/untilize helpers, for one full tile.
-
-    No geometry argument, since a matmul here is always one 32x32 tile and
-    :meth:`MatmulGolden._face_slice` rejects anything else first.
-    """
-    return dict(
-        dimensions=[TILE_DIM, TILE_DIM],
-        tile_dimensions=[TILE_DIM, TILE_DIM],
-    )
+    lo, hi = k_face * K_FACE_DIM, (k_face + 1) * K_FACE_DIM
+    a_logical = face_order_permutation(dims_A)[0].reshape(dims_A)
+    b_logical = face_order_permutation(dims_B)[0].reshape(dims_B)
+    return a_logical[:, lo:hi], b_logical[lo:hi, :]
 
 
 if TYPE_CHECKING:
@@ -86,11 +106,35 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class MatmulLayout:
-    """A is ``rt_dim x kt_dim`` tiles and B ``kt_dim x ct_dim``, both row-major."""
+    """A is ``rt_dim x kt_dim`` tiles and B ``kt_dim x ct_dim``, both row-major.
+
+    `tile_dims_A` and `tile_dims_B` are one tile of each, ``(rows, cols)``.
+    An output tile is ``tile_dims_A[0] x tile_dims_B[1]``.
+    """
 
     rt_dim: int = 1
     ct_dim: int = 1
     kt_dim: int = 1
+    tile_dims_A: TileDims = FULL_TILE
+    tile_dims_B: TileDims = FULL_TILE
+
+    def __post_init__(self) -> None:
+        # Tuples, so a list from a test parameter still hashes.
+        object.__setattr__(self, "tile_dims_A", tuple(self.tile_dims_A))
+        object.__setattr__(self, "tile_dims_B", tuple(self.tile_dims_B))
+        for dims in (self.tile_dims_A, self.tile_dims_B):
+            tile_faces(dims)
+        if self.tile_dims_A[1] != self.tile_dims_B[0]:
+            raise ValueError(
+                f"an A tile of {self.tile_dims_A} has {self.tile_dims_A[1]} "
+                f"columns but a B tile of {self.tile_dims_B} has "
+                f"{self.tile_dims_B[0]} rows"
+            )
+
+    @property
+    def tile_dims_out(self) -> TileDims:
+        """One output tile, ``(rows, cols)``."""
+        return (self.tile_dims_A[0], self.tile_dims_B[1])
 
 
 class MatmulGolden(Golden):
@@ -167,6 +211,29 @@ class MatmulGolden(Golden):
             )
         return kt, rt * ct
 
+    @staticmethod
+    def _check_run_geometry(geometry: Geometry) -> None:
+        """Refuse a face count or height passed to ``run`` instead of the layout."""
+        if (geometry.num_faces, geometry.face_r_dim) != (MAX_NUM_FACES, MAX_FACE_R_DIM):
+            raise ValueError(
+                f"matmul takes its tile shapes from MatmulLayout(tile_dims_A=..., "
+                f"tile_dims_B=...), not from num_faces={geometry.num_faces} and "
+                f"face_r_dim={geometry.face_r_dim}"
+            )
+
+    def operand_geometry(
+        self, layout: MatmulLayout, geometry: Geometry, operand: int
+    ) -> Geometry:
+        """Operand 0 is in A tiles and operand 1 in B tiles."""
+        self._check_run_geometry(geometry)
+        dims = (layout.tile_dims_A, layout.tile_dims_B)[operand]
+        return tile_geometry(dims, geometry)
+
+    def output_geometry(self, layout: MatmulLayout, geometry: Geometry) -> Geometry:
+        """``tile_dims_A[0] x tile_dims_B[1]``."""
+        self._check_run_geometry(geometry)
+        return tile_geometry(layout.tile_dims_out, geometry)
+
     def build_chain(self, cfg: OpConfig) -> Chain:
         """Output tile ``(r, c)`` is ``sum_k A(r, k) @ B(k, c)``, folded in Dest.
 
@@ -209,7 +276,7 @@ class MatmulGolden(Golden):
                 self.math_fidelity, srcA_format, srcB_format
             )
             for phase in phases:
-                for k_face in range(K_FACES):
+                for k_face in range(k_faces(cfg.layout.tile_dims_A)):
                     chain.then(
                         self.src_to_dest(
                             cfg,
@@ -217,7 +284,7 @@ class MatmulGolden(Golden):
                                 self.partial_product,
                                 phase=phase,
                                 k_face=k_face,
-                                geometry=cfg.geometry,
+                                layout=cfg.layout,
                             ),
                             reads=(Reg.SRC_A, Reg.SRC_B),
                             into=dest,
@@ -228,11 +295,11 @@ class MatmulGolden(Golden):
         else:
             # Still one step per K face. The missing mantissa split is a
             # separate gap from the Dest rounding between faces.
-            for k_face in range(K_FACES):
+            for k_face in range(k_faces(cfg.layout.tile_dims_A)):
                 chain.then(
                     self.src_to_dest(
                         cfg,
-                        partial(self.apply, k_face=k_face, geometry=cfg.geometry),
+                        partial(self.apply, k_face=k_face, layout=cfg.layout),
                         reads=(Reg.SRC_A, Reg.SRC_B),
                         into=dest,
                         accumulate=(k_tile, k_face) != (0, 0),
@@ -244,33 +311,27 @@ class MatmulGolden(Golden):
 
     @staticmethod
     def _face_slice(
-        values: torch.Tensor, index: torch.Tensor, geometry: Geometry
+        values: torch.Tensor, index: torch.Tensor, dims: TileDims
     ) -> torch.Tensor:
         """One operand's window of a K face, as the logical matrix to multiply.
 
-        A src register holds its tile face-ordered, so ``reshape(32, 32)`` is
-        not the logical matrix: row 0 is logical row 0 columns 0-15 then
-        logical row 1 columns 0-15. The leading entries line up, which is why
-        the wrong answer looks plausible. `index` comes from
+        A src register holds its tile face-ordered, so ``reshape(rows, cols)``
+        is not the logical matrix: row 0 of a 32x32 tile is logical row 0
+        columns 0-15 then logical row 1 columns 0-15. The leading entries line
+        up, which is why the wrong answer looks plausible. `index` comes from
         :func:`k_face_indices` and carries both the rearrangement and the
         window, converting nothing, so an integer register stays integer.
         """
-        # Against the full tile, not the geometry's datum count. The product
-        # is 32x32 whatever geometry says, so a partial-face tile fails here
-        # rather than deeper inside untilize_block.
-        if values.numel() != TILE_DATUMS:
+        if values.numel() != dims[0] * dims[1]:
             raise ValueError(
-                f"matmul handles one {TILE_DIM}x{TILE_DIM} tile at a time; got "
-                f"{values.numel()} datums where {TILE_DATUMS} were expected "
-                f"(geometry {geometry} gives "
-                f"{datums_per_tile(geometry.num_faces, geometry.face_r_dim)}). "
-                f"A partial-face tile is not modelled yet. Multi-tile operands "
-                f"go through layout=MatmulLayout(...)."
+                f"a {dims[0]}x{dims[1]} tile has {dims[0] * dims[1]} datums, "
+                f"got {values.numel()}. Multi-tile operands go through "
+                f"layout=MatmulLayout(...)."
             )
         return values[index]
 
     @staticmethod
-    def _from_tile(matrix: torch.Tensor) -> torch.Tensor:
+    def _from_tile(matrix: torch.Tensor, dims: TileDims) -> torch.Tensor:
         """The logical result back in face order, which is how Dest holds it.
 
         Keeps the product's own type. An integer matmul accumulates in int64
@@ -278,11 +339,15 @@ class MatmulGolden(Golden):
         before :func:`..storage.to_dest_storage` could saturate it, turning a
         clamp into a sign flip.
         """
-        _, to_face_order = face_order_permutation()
+        _, to_face_order = face_order_permutation(dims)
         return matrix.reshape(-1)[to_face_order]
 
     def _product(
-        self, srcA: torch.Tensor, srcB: torch.Tensor, geometry: Geometry, k_face: int
+        self,
+        srcA: torch.Tensor,
+        srcB: torch.Tensor,
+        layout: MatmulLayout,
+        k_face: int,
     ) -> torch.Tensor:
         """The matrix product, in this architecture's operand order.
 
@@ -293,24 +358,26 @@ class MatmulGolden(Golden):
 
         The one place operand order lives, so a diverging subclass overrides
         this rather than both the exact and the per-phase paths. `k_face`
-        picks the 16-wide slice of the inner dimension: columns of SrcB, rows
-        of SrcA.
+        picks the 16-wide slice of the inner dimension: columns of A, rows
+        of B.
         """
-        b_index, a_index = k_face_indices(k_face)
-        product = self.blocks.fpu_sum_of_products(
-            self._face_slice(srcB, b_index, geometry),
-            self._face_slice(srcA, a_index, geometry),
+        a_index, b_index = k_face_indices(
+            layout.tile_dims_A, layout.tile_dims_B, k_face
         )
-        return self._from_tile(product)
+        product = self.blocks.fpu_sum_of_products(
+            self._face_slice(srcB, a_index, layout.tile_dims_A),
+            self._face_slice(srcA, b_index, layout.tile_dims_B),
+        )
+        return self._from_tile(product, layout.tile_dims_out)
 
     def apply(
-        self, regs: Registers, *, geometry: Geometry, k_face: int
+        self, regs: Registers, *, layout: MatmulLayout, k_face: int
     ) -> torch.Tensor:
         """One K face's exact product, where the split is not modelled."""
-        return self._product(regs[Reg.SRC_A], regs[Reg.SRC_B], geometry, k_face)
+        return self._product(regs[Reg.SRC_A], regs[Reg.SRC_B], layout, k_face)
 
     def partial_product(
-        self, regs: Registers, *, phase: int, k_face: int, geometry: Geometry
+        self, regs: Registers, *, phase: int, k_face: int, layout: MatmulLayout
     ) -> torch.Tensor:
         """One fidelity phase, the matrix product of the chosen operand halves.
 
@@ -319,4 +386,4 @@ class MatmulGolden(Golden):
         position exactly once.
         """
         a, b = self.blocks.fpu_operand_halves(regs[Reg.SRC_A], regs[Reg.SRC_B], phase)
-        return self._product(a, b, geometry, k_face)
+        return self._product(a, b, layout, k_face)

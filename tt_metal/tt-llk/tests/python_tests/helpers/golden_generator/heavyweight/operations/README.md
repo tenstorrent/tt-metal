@@ -227,7 +227,7 @@ the chain is *built* from, fixed before it runs. Data flows through `Registers`.
 | `in_formats` | required | L1 format per operand. |
 | `out_format` | required | L1 format to pack to. |
 | `dest_format` | required | **Cannot be inferred from `out_format`.** Dest follows the *unpacker's* output, i.e. the input format. Derive it with `blocks.dest_format_for(in_format, dest_acc)`. |
-| `geometry` | `{}` | `num_faces`, `face_r_dim`; spread as `**cfg.geometry` into every codec call. |
+| `geometry` | `Geometry()` | The run's tile shape (`num_faces`, `face_r_dim`) and L1 layout flags, passed as `geometry=` to every block call. An op whose operands differ in shape overrides it per operand with `operand_geometry` and `output_geometry`. |
 | `tiles_per_output` | `1` | Input tiles folded into one output tile. *How* they fold is the operation's business. |
 | `output_tiles` | `1` | Output tiles the chain produces, one `Out` slot each. |
 | `layout` | `FoldLayout()` | An instance of the op's `LAYOUT` as the run passed it, read as attributes (`cfg.layout.ct_dim`), for a chain whose indexing needs more than the two counts above (matmul's `ct_dim`, reuse-dest's `output_tiles_in_block`). |
@@ -250,8 +250,10 @@ the chain is *built* from, fixed before it runs. Data flows through `Registers`.
 | `op_name` | Used as the math step's trace name. |
 | `Golden(arch=None, blocks=None)` | `blocks` overrides the profile's blocks, for a test driving one architecture's op through another's. Raises a pointed `TypeError` if neither is given, so using an arch-independent class by accident fails loudly. |
 | `build_chain(cfg)` | **Abstract.** Every op declares its own pipeline, **over every output tile**: output tile `t` packs into `Out(t)`, and the chain names the `In(operand, tile)` slots it reads. Which inputs feed which output is the chain's to say, so no op overrides `run`. |
-| `LAYOUT` | The frozen dataclass of the op's tile grid: `FoldLayout` (`num_tiles_per_output`) here, `MatmulLayout` (`rt_dim`, `ct_dim`, `kt_dim`) for matmul, `ReuseDestLayout` (`inner_dim`, `output_tiles_in_block`) for reuse-dest. An instance is `run`'s `layout` argument. |
+| `LAYOUT` | The frozen dataclass of the op's tile grid: `FoldLayout` (`num_tiles_per_output`) here, `MatmulLayout` (`rt_dim`, `ct_dim`, `kt_dim`, `tile_dims_A`, `tile_dims_B`) for matmul, `ReuseDestLayout` (`inner_dim`, `output_tiles_in_block`) for reuse-dest. An instance is `run`'s `layout` argument. |
 | `tile_grid(layout, operand_tiles)` | Checks the operands fit the layout and returns `(tiles_per_output, output_tiles)`. The default folds `num_tiles_per_output` consecutive tiles of every operand, so operands must be the same size. |
+| `operand_geometry(layout, geometry, operand)` | The tile shape of one operand in L1. The run's `geometry` by default. Matmul takes it from `MatmulLayout.tile_dims_A` and `tile_dims_B`, since A and B tiles can differ. Every unpack step, `run` and `pack_stimuli` ask it. |
+| `output_geometry(layout, geometry)` | The same for the output, asked by `dest_to_l1` and `run`. Matmul's is `tile_dims_A[0] x tile_dims_B[1]`. |
 | `READS_EVERY_INPUT` | `True`: `run` refuses a staged input tile the chain never reads. Reuse-dest says `False`, because one operand comes from Dest and the device never unpacks most of the other's tiles either. |
 | `source(operand, tile=0)` | The `In` slot holding one tile of one operand: `In(0)`, `In(1)`, then `In(0, 1)`, `In(0, 2)`. |
 
@@ -305,7 +307,7 @@ The op shapes the run only through `LAYOUT`, `tile_grid` and its chain.
 | `out_format` | Pack format. |
 | `dest_acc` | Picks the 32- or 16-bit member of the Dest family. |
 | `dest_format` | Explicit override; otherwise derived via `dest_format_for`. |
-| `num_faces`, `face_r_dim` | Tile geometry. |
+| `num_faces`, `face_r_dim` | Tile geometry. Matmul refuses anything but a full tile here, since its tile shapes come from `MatmulLayout`. |
 | `dense_layout` | Say `True` if tensor stimuli came from `use_dense_tile_dimensions=True`. An L1 image states its own layout. |
 | `trace` | List to collect `StageRecord`s. |
 | `dest_out` | List to collect each output tile's Dest before the pack, to show beside a packed-output mismatch. |
@@ -379,7 +381,7 @@ output lattice**, which a golden that only casts dtypes is not.
 ## `MatmulGolden` — `pipelines/matmul.py`
 
 ```python
-MatmulGolden(math_fidelity=MathFidelity.HiFi4, arch=None, blocks=None)
+MatmulGolden(math_fidelity=MathFidelity.HiFi4, transpose_srcA=Transpose.No, arch=None, blocks=None)
 ```
 
 A matmul decomposes into fidelity phases exactly as an element-wise multiply
@@ -391,11 +393,17 @@ in Dest. The only difference is that the partial product is a *matrix* product.
 |---|---|
 | `OPERAND_REGISTERS` | Which src register each stimulus lands in, in argument order. `(Reg.SRC_B, Reg.SRC_A)` on every architecture. |
 | `models_fidelity(cfg)` | The FPU's answer for this input format: its split has to be modelled, and the datums have to be floats. All three architectures model it, so `False` means an integer input, where the exact product is what the device gives too. |
-| `_product(srcA, srcB, geometry, k_face)` | The one place operand order lives, so a subclass inverting it overrides neither `apply` nor `partial_product`. `k_face` picks the 16-wide slice of the inner dimension. Arranges the two registers into matrices and hands them to `blocks.fpu_sum_of_products`. |
-| `K_FACES` | How many MVMULs cover one tile's inner dimension — 2, since SrcA's face is 16×16. One Dest write each. |
+| `_product(srcA, srcB, layout, k_face)` | The one place operand order lives, so a subclass inverting it overrides neither `apply` nor `partial_product`. `k_face` picks the 16-wide slice of the inner dimension. Arranges the two registers into matrices and hands them to `blocks.fpu_sum_of_products`. |
+| `operand_geometry`, `output_geometry` | Each operand's tile shape from `MatmulLayout`, see "Tiny tiles". |
 
-`TILE_DIM` (32) is a module constant in `pipelines/matmul.py`, not a class member — it
-is the tile edge every op assumes, not something an architecture overrides.
+Module functions in `pipelines/matmul.py`, not class members, since no
+architecture overrides them:
+
+| Function | Notes |
+|---|---|
+| `k_faces(tile_dims_A)` | How many MVMULs cover one tile's inner dimension: A's columns over 16, since SrcA's face is 16x16. 2 for a 32-wide K, 1 for a 16x16 tile. One Dest write each. |
+| `face_order_permutation(dims)` | Index maps between a tile's face order and its logical matrix, for any tile shape. |
+| `k_face_indices(tile_dims_A, tile_dims_B, k_face)` | The 16-wide window of A's columns and 16-tall window of B's rows one MVMUL reads. |
 
 ### Accumulation: exact within one MVMUL, rounded at every Dest write
 
@@ -465,6 +473,29 @@ which transposes each 32x32 tile. SrcA holds B, so each B tile is transposed
 **where it sits** in the grid. That is not `B.T`, and on a non-square grid it
 is not even the same shape. The chain passes `transpose=Transpose.Yes` to B's unpack
 steps and leaves A's alone, because only SrcA can be transposed.
+
+### Tiny tiles
+
+`MatmulLayout(tile_dims_A=(rows, cols), tile_dims_B=(rows, cols))` gives each
+operand its own tile shape, the way `test_matmul_tiny` sweeps them: A tiles of
+1 to 32 rows by 32, B tiles of 32 by 16 or 32, and 16x16 by 16x16. The output
+tile is `tile_dims_A[0] x tile_dims_B[1]`, a shape neither operand may have.
+The layout refuses tiles whose inner dimensions differ. Which pairs the kernel
+supports is the kernel's to check (`validate_matmul_tensor_shapes_` on Quasar).
+
+The tile shapes reach the blocks through `operand_geometry` and
+`output_geometry`, so each unpack reads its operand's own face count and face
+height and the pack writes the output's. `pack_stimuli` takes the same `layout`
+so the images it packs are the ones `run` reads.
+
+The math is the full-tile case on smaller matrices. A K face is still 16 wide,
+so a 16x16 tile takes one MVMUL per phase and every other shape two. With
+fewer than 8 rows the FPU still writes 8 Dest rows per MVMUL, but the packer
+reads only the tile's rows, so the extra rows never reach the result and are
+not modelled.
+
+A transposed SrcA needs a full B tile. The unpack refuses a partial one, as
+the kernel's assert does, and `test_matmul_tiny` only transposes 32x32 B tiles.
 
 ### Multi-tile operands
 
