@@ -16,7 +16,7 @@
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/physical_grouping_descriptor.hpp>
+#include "tt_metal/fabric/physical_grouping_descriptor.hpp"
 #include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
 #include <tt-metalium/experimental/fabric/topology_mapper_utils.hpp>
 #include "impl/context/metal_context.hpp"
