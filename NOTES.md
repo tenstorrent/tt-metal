@@ -311,3 +311,14 @@ Left (in order):
   expiry: 8773 and 8778 (yyz2-d30u08 lane folder: trees, in/out, the HyperFlow references weight leaf), 8760 and
   8761 (f201, out of reach for this task).
 - Nothing left to do. 14 s and 15 s full-length references: no rung (about 1.1 s a step at 14 s, under the line).
+
+## Run 6440, send-back (19:17-19:19 EST 12-09): the new tests on their base commits
+
+On yyz2-c31u02, `/mnt/raid/smarton/fasth3-checks/bin/fasth3-checks-wrap bash run_tests.sh <tree> <id>` (tree by git
+archive of f45ee407c95d, folder /mnt/raid/smarton/fasth3-t1667b, removed after):
+- Rung test from 4ffa7ad671bf on base f45ee407c95d: `2 failed, 1 passed` (`assert 240640 == 212992` at 211183 and
+  212887 rows; the 212993 case passes).
+- Resize test from f45ee407c95d on its base 29a433ebbce3 (the two pipeline files of the base, `-p t1667_ref_stubs`):
+  `8 passed`. It is a same-output test of a speed-only change, so the base's one-thread loop passes it by design.
+- What it guards, shown instead: f45ee407c95d with the pool's result reversed (`[::-1]` on the list): `3 failed, 5 passed`
+  (the default-threads cases at the three sizes that are resized).
