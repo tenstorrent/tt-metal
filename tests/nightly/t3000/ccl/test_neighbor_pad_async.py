@@ -571,10 +571,15 @@ def test_neighbor_pad_async_2d_without_runtime_shapes_keeps_one_program_per_shap
     assert entries[1] > entries[0] and entries[2] > entries[1] and entries[3] == entries[2], entries
 
 
-def run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, dims, pads, axes, num_links, logical_h, t_front_pad):
+def run_neighbor_pad_flag_matches_per_shape(
+    mesh_device, sizes, dims, pads, axes, num_links, logical_h, t_front_pad, shape_free=True
+):
     # Each size runs with runtime_shapes, a cache hit after the first, and
     # without it, a program of its own; the outputs must be equal and the flag's
-    # calls must add no cache entry after the first size.
+    # calls must add no cache entry after the first size. Where the op isn't
+    # shape-free the flag changes nothing, and each size adds one entry. A
+    # second flagged call per size, on new data, is a hit in either case, and
+    # must match too.
     mesh_shape = tuple(mesh_device.shape)
     grid = mesh_device.compute_with_storage_grid_size()
     crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
@@ -624,10 +629,20 @@ def run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, dims, pads, axes
             without_flag = run(x, False)
             for device, (a, b) in enumerate(zip(with_flag, without_flag)):
                 assert torch.equal(a, b), f"{shape}, device {device}"
+            x = torch.rand(shape).bfloat16()
+            before = mesh_device.num_program_cache_entries()
+            with_flag = run(x, True)
+            assert mesh_device.num_program_cache_entries() == before, f"{shape}: the second flagged call missed"
+            without_flag = run(x, False)
+            for device, (a, b) in enumerate(zip(with_flag, without_flag)):
+                assert torch.equal(a, b), f"{shape}, second call, device {device}"
     finally:
         mesh_device.reset_sub_device_stall_group()
         mesh_device.clear_loaded_sub_device_manager()
-    assert new_entries[0] > 0 and all(n == 0 for n in new_entries[1:]), new_entries
+    if shape_free:
+        assert new_entries[0] > 0 and all(n == 0 for n in new_entries[1:]), new_entries
+    else:
+        assert all(n == 1 for n in new_entries[1:]), new_entries
 
 
 @pytest.mark.timeout(300)
@@ -651,3 +666,12 @@ def test_neighbor_pad_async_runtime_shapes_matches_per_shape_program(
     # dim.
     sizes = [[1, 2, 16, 32, 64], [1, 2, 24, 48, 64], [1, 2, 10, 40, 64]]
     run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, dims, pads, axes, num_links, logical_h, t_front_pad)
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("mesh_device", [(2, 4)], ids=["2x4"], indirect=True)
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+def test_neighbor_pad_async_runtime_shapes_no_op_on_dim0(mesh_device, device_params):
+    # A pad on dim 0 isn't shape-free, so the flag keeps a program per size.
+    sizes = [[2, 1, 16, 32, 64], [2, 1, 24, 48, 64], [2, 1, 10, 40, 64]]
+    run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, [0], [1], [0], [1], 0, 0, shape_free=False)
