@@ -49,7 +49,6 @@ from ._load import _place, check_chunk_crc
 from ._planner import _checked_groups, check_chunk_coverage
 from ._safetensors import pread_all
 from ._state_dict import (
-    DTYPE_NAMES,
     LOGICAL_DTYPES,
     MODEL_PREFIX,
     NATIVE,
@@ -246,10 +245,9 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
             lt = live[name]
             info = lt.info
             check_canonical_fusion(lt.key, info.transform, info.tp_split, fused_name=lt.fused_name)
-            dtype = lt.tensor.dtype()
-            if DTYPE_NAMES.get(dtype) not in _ASSIGN_DTYPES:
+            if info.dtype not in _ASSIGN_DTYPES:
                 supported = ", ".join(sorted(_ASSIGN_DTYPES))
-                raise DtypeMismatchError(f"{name}: assign_canonical supports {supported} parameters, not {dtype}")
+                raise DtypeMismatchError(f"{name}: assign_canonical supports {supported} parameters, not {info.dtype}")
             if (
                 arr.ndim > len(info.canonical_shape)
                 or (1,) * (len(info.canonical_shape) - arr.ndim) + arr.shape != info.canonical_shape
@@ -260,7 +258,7 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
             if arr.dtype != ml_dtypes.bfloat16 and not (
                 np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_
             ):
-                raise DtypeMismatchError(f"{name}: cannot convert array of dtype {arr.dtype} to {dtype}")
+                raise DtypeMismatchError(f"{name}: cannot convert array of dtype {arr.dtype} to {info.dtype}")
             canonical[name] = arr.reshape(info.canonical_shape)
         return fsdp_states, live, canonical
 

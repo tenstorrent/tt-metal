@@ -1020,9 +1020,9 @@ def test_save_and_load_refuse_ranks_that_disagree_on_trainable_only(tmp_path, mo
         lambda rank, world_rank: {
             "rank": rank,
             "world_rank": world_rank,
-            "hostname": "h",
             "mesh_id": rank,
-            "mesh_shape": [1, 1],
+            "shape": [1, 1],
+            "axis_names": ["r", "c"],
             "local_coords": [[0, 0]],
         },
     )
@@ -1055,9 +1055,9 @@ def test_trainable_only_succeeds_when_one_rank_has_only_frozen_params(tmp_path, 
         lambda rank, world_rank: {
             "rank": rank,
             "world_rank": world_rank,
-            "hostname": "h",
             "mesh_id": rank,
-            "mesh_shape": [1, 1],
+            "shape": [1, 1],
+            "axis_names": ["r", "c"],
             "local_coords": [[0, 0]],
         },
     )
@@ -1091,7 +1091,7 @@ def test_trainable_only_succeeds_when_one_rank_has_only_frozen_params(tmp_path, 
                 out.write(f.header)
                 out.write(raw)
             for item in f.items:
-                crcs[(item.info.key, f.index)] = zlib.crc32(raw)
+                crcs[(item.key, f.index)] = zlib.crc32(raw)
         return crcs
 
     monkeypatch.setattr(_save, "_write_plan", fake_write_plan)
@@ -1125,3 +1125,26 @@ def test_trainable_only_succeeds_when_one_rank_has_only_frozen_params(tmp_path, 
     assert errors == {}, errors
     assert 0 in shards and 1 not in shards
     assert_shards_equal(shards[0], expected_shards(src, single))
+
+
+def test_assign_canonical_refuses_ranks_that_disagree_on_arrays(monkeypatch):
+    """Ranks passing different (name, shape, dtype) arrays to ``assign_canonical`` fail together before any write."""
+    from ttml.distributed_checkpointing import _canonical
+
+    this = threading.local()
+    resharded = []
+    monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
+    monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: (resharded.append(this.group.rank), [])[1])
+
+    def body(group, fake):
+        this.group = group
+        arr = (
+            np.zeros((1, 1, 8, 16), dtype=np.float32) if group.rank == 0 else np.zeros((1, 1, 8, 32), dtype=np.float32)
+        )
+        _canonical.assign_canonical(object(), {"w": arr})
+
+    _, errors = _run_ranks(2, body)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError and "assign_canonical" in str(err), (rank, str(err))
+    assert resharded == [], "no rank resharded or placed anything"

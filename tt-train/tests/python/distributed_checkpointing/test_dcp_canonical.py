@@ -211,13 +211,38 @@ def test_from_canonical_fills_the_padding_rows_with_zeros(expect_error):
 
 
 def _live(role, requires_grad=False, key="model/w", ref=None):
-    """A stand-in for a ``LiveTensor``: ``only_trainable`` reads its role, key/ref and whether its tensor requires a
-    gradient."""
+    """A stand-in for a ``LiveTensor``: ``only_trainable`` reads its role, key/param_ref and whether its tensor
+    requires a gradient."""
     return SimpleNamespace(
         key=key,
-        info=SimpleNamespace(role=role, ref=ref),
+        info=SimpleNamespace(role=role, param_ref=ref),
         tensor=SimpleNamespace(get_requires_grad=lambda: requires_grad),
     )
+
+
+def test_canonical_parameters_refuses_missing_local_replica_group(expect_error, monkeypatch):
+    """Multi-host TP/FSDP where a replica group lives on another host is refused before yielding anything."""
+    live = [
+        SimpleNamespace(
+            key="model/w",
+            tensor=SimpleNamespace(),
+            info=SimpleNamespace(
+                key="model/w",
+                role="param",
+                label=TP2_ROWS,
+                transform=Identity(),
+                tp_split=(1, 1, 2, 1),
+                global_shape=(1, 1, 64, 32),
+                canonical_shape=(1, 1, 64, 32),
+            ),
+            fused_name=False,
+        )
+    ]
+    monkeypatch.setattr(canonical_module, "check_fsdp_resharded", lambda model: None)
+    monkeypatch.setattr(canonical_module, "collect_model", lambda model: live)
+    monkeypatch.setattr(canonical_module, "local_coords", lambda: [(0, 0)])  # missing (0, 1)
+    with expect_error(CheckpointError, "not held on this host"):
+        list(dcp.canonical_parameters(object()))
 
 
 def test_only_trainable_keeps_trained_parameters_and_every_buffer():
