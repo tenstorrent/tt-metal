@@ -4,7 +4,7 @@
 
 // The write-time describe functions for meshes and chips: describe_meshes down to describe_chip.
 
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt_stl/assert.hpp>
 
 #include <algorithm>

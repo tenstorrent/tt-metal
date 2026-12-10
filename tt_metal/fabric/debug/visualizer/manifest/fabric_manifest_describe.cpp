@@ -16,8 +16,8 @@
 
 #include <reflect>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include <tt_stl/assert.hpp>
 #include <tt-umd/arch/architecture_implementation.hpp>
 

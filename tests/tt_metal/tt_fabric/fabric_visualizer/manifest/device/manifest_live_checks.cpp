@@ -10,7 +10,7 @@
 #include <gtest/gtest.h>
 #include <fmt/format.h>
 #include <tt_stl/overloaded.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 

@@ -14,7 +14,7 @@
 
 #include <enchantum/enchantum.hpp>
 #include <fmt/format.h>
-#include <hostdevcommon/fabric_router_stream_tables.h>
+#include <hostdevcommon/fabric_common.h>
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/fabric/builder/router_runtime_args.hpp"
@@ -229,6 +229,15 @@ std::string format_runtime_arg_label(RouterRuntimeArg arg, uint32_t vc, uint32_t
         case RouterRuntimeArg::RELAY_LOCATION_INFO_ADDR: return "RELAY_LOCATION_INFO_ADDR";
         case RouterRuntimeArg::RELAY_FREE_SLOTS_STREAM_ID: return "RELAY_FREE_SLOTS_STREAM_ID";
         case RouterRuntimeArg::RELAY_TEARDOWN_WORD: return "RELAY_TEARDOWN_WORD";
+        case RouterRuntimeArg::INTER_DOMAIN_RELAY_BUFFER_BASE: return "INTER_DOMAIN_RELAY_BUFFER_BASE";
+        case RouterRuntimeArg::INTER_DOMAIN_RELAY_NOC_X: return "INTER_DOMAIN_RELAY_NOC_X";
+        case RouterRuntimeArg::INTER_DOMAIN_RELAY_NOC_Y: return "INTER_DOMAIN_RELAY_NOC_Y";
+        case RouterRuntimeArg::INTER_DOMAIN_RELAY_REGISTRATION_ADDR: return "INTER_DOMAIN_RELAY_REGISTRATION_ADDR";
+        case RouterRuntimeArg::INTER_DOMAIN_RELAY_LOCATION_INFO_ADDR: return "INTER_DOMAIN_RELAY_LOCATION_INFO_ADDR";
+        case RouterRuntimeArg::INTER_DOMAIN_RELAY_TEARDOWN_WORD: return "INTER_DOMAIN_RELAY_TEARDOWN_WORD";
+        case RouterRuntimeArg::INTER_DOMAIN_RX_RELAY_NOC_X: return "INTER_DOMAIN_RX_RELAY_NOC_X";
+        case RouterRuntimeArg::INTER_DOMAIN_RX_RELAY_NOC_Y: return "INTER_DOMAIN_RX_RELAY_NOC_Y";
+        case RouterRuntimeArg::INTER_DOMAIN_RX_RELAY_FIRST_SLOT: return "INTER_DOMAIN_RX_RELAY_FIRST_SLOT";
     }
     TT_THROW("Fabric manifest: unknown router runtime arg {}", static_cast<uint32_t>(arg));
 }
