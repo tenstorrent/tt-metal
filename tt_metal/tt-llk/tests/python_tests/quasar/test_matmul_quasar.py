@@ -16,7 +16,7 @@ from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     MatmulLayout,
-    Op,
+    MatmulSpec,
     get_golden,
 )
 from helpers.golden_generators import (
@@ -474,7 +474,7 @@ def test_matmul(
             # L1-layout in and out, so no tilize afterwards.
             skip_if_direct_golden_unsupported("the heavyweight matmul golden")
             if should_compute_direct_golden():
-                generate_golden = get_golden(Op.Matmul, QUASAR, math_fidelity)
+                generate_golden = get_golden(MatmulSpec(math_fidelity), QUASAR)
                 # Packed once and shared, so the StimuliConfig writes the same
                 # bytes the golden read. One format list for both calls, so the
                 # pack and the decode cannot disagree about an operand.

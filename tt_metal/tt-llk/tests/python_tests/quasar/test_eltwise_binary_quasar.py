@@ -6,8 +6,8 @@ from helpers.constraints import get_valid_math_fidelities
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
+    EltwiseBinarySpec,
     FoldLayout,
-    Op,
     get_golden,
 )
 from helpers.llk_params import (
@@ -300,7 +300,7 @@ def test_eltwise_binary(
     if not is_perf:
         skip_if_direct_golden_unsupported("the heavyweight eltwise golden")
     if not is_perf and should_compute_direct_golden():
-        generate_golden = get_golden(Op.EltwiseBinary, QUASAR, mathop, math_fidelity)
+        generate_golden = get_golden(EltwiseBinarySpec(mathop, math_fidelity), QUASAR)
         # Packed once and shared. The golden reads these images and the
         # StimuliConfig writes the same bytes to L1 verbatim, so the device sees
         # exactly what the golden saw and nothing is packed twice.

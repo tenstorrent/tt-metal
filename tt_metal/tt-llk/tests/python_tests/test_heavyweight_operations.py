@@ -8,6 +8,7 @@ step lands in when the caller does not name one, and that choice has to match wh
 harness programs or the golden computes on values the kernel never saw.
 """
 
+import dataclasses
 import inspect
 import itertools
 import warnings
@@ -21,17 +22,19 @@ from helpers.data_format_inference import infer_unpack_out
 from helpers.format_config import DataFormat
 from helpers.golden_generator.heavyweight.operations import (
     BLACKHOLE,
-    OPERATION_ARGUMENTS,
+    OP_SPECS,
     QUASAR,
     WORMHOLE,
     Chain,
     DataCopyGolden,
+    DataCopySpec,
     EltwiseBinaryGolden,
     EltwiseBinaryReuseDestGolden,
     FoldLayout,
     In,
     MatmulGolden,
     MatmulLayout,
+    MatmulSpec,
     Op,
     Out,
     Registers,
@@ -336,12 +339,10 @@ def test_get_golden_takes_the_run_time_architecture_handle():
     something `get_golden` accepts, or every call site has to hardcode."""
     at_run_time = get_chip_architecture()
     assert isinstance(at_run_time, ChipArchitecture)
-    by_handle = get_golden(Op.Matmul, at_run_time, math_fidelity=MathFidelity.LoFi)
+    by_handle = get_golden(MatmulSpec(MathFidelity.LoFi), at_run_time)
     # profile_for(at_run_time), not a hardcoded QUASAR, which would hold only
     # when the runner happens to be that chip.
-    by_name = get_golden(
-        Op.Matmul, profile_for(at_run_time), math_fidelity=MathFidelity.LoFi
-    )
+    by_name = get_golden(MatmulSpec(MathFidelity.LoFi), profile_for(at_run_time))
     assert by_handle.arch is by_name.arch
     assert profile_for(ChipArchitecture.BLACKHOLE) is BLACKHOLE
     with pytest.raises(  # allow-pytest.raises: host-only test
@@ -357,24 +358,31 @@ def test_an_operation_with_no_validation_row_is_refused_everywhere(monkeypatch):
     with pytest.raises(  # allow-pytest.raises: host-only test
         ValueError, match="modelled for nothing yet"
     ):  # allow-pytest.raises: host-only test
-        get_golden(Op.DataCopy, QUASAR)
+        get_golden(DataCopySpec(), QUASAR)
 
 
-def test_get_golden_documents_every_pipeline_s_arguments():
-    """`get_golden` forwards with *args, so its docstring table is the only
-    signature a reader gets. This is what stops it going stale."""
-    for op, documented in OPERATION_ARGUMENTS.items():
-        pipeline = arch_module._PIPELINES[op]
+def test_every_operation_has_a_spec_matching_its_pipeline():
+    """A spec field missing from the pipeline, or a pipeline argument with no
+    spec field, would leave that argument at its default without a word."""
+    assert sorted(spec.OP.name for spec in OP_SPECS) == sorted(op.name for op in Op)
+    for spec in OP_SPECS:
+        pipeline = arch_module._PIPELINES[spec.OP]
         taken = tuple(
             name
             for name in inspect.signature(pipeline.__init__).parameters
             if name not in ("self", "arch", "blocks")
         )
-        assert documented == taken, op
-    assert set(OPERATION_ARGUMENTS) == set(Op)
-    for op, documented in OPERATION_ARGUMENTS.items():
-        rendered = ", ".join(documented) or "none"
-        assert f"{op.name:22} {rendered}" in get_golden.__doc__
+        assert tuple(f.name for f in dataclasses.fields(spec)) == taken, spec
+
+
+@pytest.mark.parametrize("not_a_spec", [Op.Matmul, MathFidelity.LoFi, "Matmul"])
+def test_get_golden_refuses_anything_but_a_spec(not_a_spec):
+    """The bare enum was the old call shape. It has to fail, not build a
+    pipeline with default arguments."""
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        TypeError, match="get_golden takes one of"
+    ):  # allow-pytest.raises: host-only test
+        get_golden(not_a_spec, QUASAR)
 
 
 # ---------------------------------------------------------------------------
