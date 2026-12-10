@@ -4,6 +4,7 @@
 
 #include "neighbor_pad_async_program_factory.hpp"
 
+#include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/shared_with_host/hetergeneous_data_structs.hpp"
 #include "ttnn/operations/ccl/ccl_host_datastructures.hpp"
@@ -138,9 +139,8 @@ uint32_t h_core_dims(const NeighborPadLayout& layout, uint32_t core_x) {
 std::pair<uint32_t, uint32_t> w_link_t_range(
     const NeighborPadAsyncParams& operation_attributes, const NeighborPadLayout& layout, uint32_t w_link) {
     const uint32_t w_t_total = layout.outer_dim_size + operation_attributes.t_front_pad;
-    const uint32_t t_per_link = w_t_total / layout.pad2_num_links;
-    const uint32_t t_extra = w_t_total % layout.pad2_num_links;
-    return {(w_link * t_per_link) + std::min(w_link, t_extra), t_per_link + (w_link < t_extra ? 1 : 0)};
+    const auto [start, end] = ttnn::runtime_length::balanced_range(w_link, w_t_total, layout.pad2_num_links);
+    return {start, end - start};
 }
 
 // Holds the sizes of one call that reach the kernels only as runtime args. The
@@ -278,15 +278,10 @@ void set_local_writer_shape_crta(Args& args, const NeighborPadShapeValues& v) {
 // padding's zero sticks, each split evenly over the cores. The reader takes the
 // first two.
 std::array<uint32_t, 4> local_copy_work(const NeighborPadShapeValues& v, uint32_t num_cores, uint32_t i) {
-    const uint32_t base = v.local_copy_units / num_cores;
-    const uint32_t rem = v.local_copy_units % num_cores;
-    const uint32_t fill_base = v.t_front_pad_stick_offset / num_cores;
-    const uint32_t fill_rem = v.t_front_pad_stick_offset % num_cores;
-    return {
-        (i * base) + std::min(i, rem),
-        base + (i < rem ? 1u : 0u),
-        (i * fill_base) + std::min(i, fill_rem),
-        fill_base + (i < fill_rem ? 1u : 0u)};
+    using ttnn::runtime_length::balanced_range;
+    const auto [units_start, units_end] = balanced_range(i, v.local_copy_units, num_cores);
+    const auto [fill_start, fill_end] = balanced_range(i, v.t_front_pad_stick_offset, num_cores);
+    return {units_start, units_end - units_start, fill_start, fill_end - fill_start};
 }
 
 template <typename Args>
