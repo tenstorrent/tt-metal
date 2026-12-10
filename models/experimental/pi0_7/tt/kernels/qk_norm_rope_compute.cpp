@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Fused head split + q/k RMSNorm + RoPE: compute. One (head, tile row) unit of Ht tiles per core.
+// Fused head split + q/k RMSNorm + RoPE: compute. Per (head, tile row) unit of Ht tiles (one or more per core):
 //   q / k (mode 0 / 1): xn = x * rsqrt(mean(x^2) + eps) * w ;  out_j = xn_j * cos_j + xn_{(j + Ht/2) % Ht} * sin'_j
 //     (split-half RoPE; sin' is sin with its first half negated on the host, so rotate_half becomes a tile swap)
 //   v (mode 2): copy
-// Compile-time args: Ht, inv_d bits (1 / head_dim), eps bits. Runtime args: mode
+// Compile-time args: Ht, inv_d bits (1 / head_dim), eps bits. Runtime args: n_units, then one mode per unit
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
@@ -36,19 +36,18 @@ FORCE_INLINE void row_bcast_reuse_tile(uint32_t cb, uint32_t itile, uint32_t ids
           EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb, cb, idst, true)));
 }
 
-void kernel_main() {
+// one (head, tile row) unit; a core may run several in turn (runtime args: n_units, then one mode per unit)
+FORCE_INLINE void unit(const uint32_t mode) {
     constexpr uint32_t Ht = get_compile_time_arg_val(0);
     constexpr uint32_t inv_d_bits = get_compile_time_arg_val(1);
     constexpr uint32_t eps_bits = get_compile_time_arg_val(2);
     constexpr uint32_t BLK = 4;  // fp32 DST holds 4 tiles
     constexpr uint32_t HALF = Ht / 2;
-    const uint32_t mode = get_arg_val<uint32_t>(0);
 
     constexpr uint32_t cb_x = 0, cb_w = 1, cb_cos = 2, cb_sin = 3, cb_scaler = 4;
     constexpr uint32_t cb_sq = 24, cb_rstd = 25, cb_xn = 26;
     const uint32_t cb_out = mode == 0 ? 16 : 17;  // q / k, v (k, v in the K/V buffer's dtype, e.g. bf8)
 
-    compute_kernel_hw_startup(cb_x, cb_x, cb_sq);
     cb_wait_front(cb_x, Ht);
 
     if (mode == 2) {
@@ -69,6 +68,7 @@ void kernel_main() {
     }
 
     // x^2
+    pack_reconfig_data_format(cb_sq);  // a previous unit may have packed bf8 k / v
     cb_reserve_back(cb_sq, Ht);
     mul_tiles_init(cb_x, cb_x);
     for (uint32_t k = 0; k < Ht; k += BLK) {
@@ -165,4 +165,12 @@ void kernel_main() {
     cb_pop_front(cb_xn, Ht);
     cb_pop_front(cb_cos, Ht);
     cb_pop_front(cb_sin, Ht);
+}
+
+void kernel_main() {
+    compute_kernel_hw_startup(0, 0, 24);  // cb_x, cb_x, cb_sq
+    const uint32_t n_units = get_arg_val<uint32_t>(0);
+    for (uint32_t u = 0; u < n_units; ++u) {
+        unit(get_arg_val<uint32_t>(1 + u));
+    }
 }

@@ -38,6 +38,7 @@ from models.experimental.pi0_7.reference.torch_pi07 import (
     Pi07Config,
     Pi07Reference,
     make_att_2d,
+    prefix_pad_ar,
     rope_cos_sin,
     window_mask,
 )
@@ -83,6 +84,7 @@ class TtPi07:
         weights,
         num_cams=4,
         text_len=63,
+        num_subgoals=0,
         w_dtype=ttnn.bfloat8_b,
         prefix=True,
         expert_layers=None,
@@ -90,8 +92,13 @@ class TtPi07:
     ):
         """prefix=False builds no vision/backbone weights; expert_layers (default all, [] for none) picks the expert
         layers this instance owns, so a pipeline stage can hold a slice of the expert (see tt/pipeline_16.py).
-        expert_l1_mlp keeps the expert's [up | gate] weights in L1 (fits when a chip holds only a few expert layers)."""
+        expert_l1_mlp keeps the expert's [up | gate] weights in L1 (fits when a chip holds only a few expert layers).
+        num_subgoals: subgoal images after the cameras (same encoder, 256 tokens each); in the prefix they form a second
+        bidirectional block that sees the cameras but is not seen by them. images then carry num_cams + num_subgoals
+        views; set self.subgoal_valid ([num_subgoals] bool) before host_inputs to hide some (pad masks, same shapes)."""
         self.device, self.cfg, self.num_cams, self.text_len = device, cfg, num_cams, text_len
+        self.num_subgoals, self.subgoal_valid = num_subgoals, None
+        self.num_images = num_cams + num_subgoals
         # Head split / merge parallelize only over tile rows by default (2 cores for the expert's 64 rows); these
         # tt-metal knobs (π0.5's production settings, read when the program is built) also split over heads:
         # expert create_qkv_heads 38 -> ~8 us, concat_heads 19 -> ~4 us (pure data movement, exact).
@@ -99,8 +106,8 @@ class TtPi07:
             os.environ.setdefault(k, "1")
         self.tp = device.get_num_devices() if hasattr(device, "get_num_devices") else 1
         assert cfg.num_kv_heads % self.tp == 0 or self.tp % cfg.num_kv_heads == 0, self.tp
-        assert self.tp == 1 or num_cams <= self.tp, "vision runs one camera per chip"
-        self.prefix_len = num_cams * cfg.tokens_per_image + text_len + 1
+        assert self.tp == 1 or self.num_images <= self.tp, "vision runs one image per chip"
+        self.prefix_len = self.num_images * cfg.tokens_per_image + text_len + 1
         assert self.prefix_len % 32 == 0, self.prefix_len
         # Prefix parallelism on a mesh: "seq" (default) gives each chip 1/tp of the tokens and a full copy of the
         # backbone weights, so a layer's only collective is the K/V all-gather (the expert needs every K/V anyway);
@@ -155,7 +162,8 @@ class TtPi07:
         self.fused_norm_in = self.fused_resnorm and os.environ.get("PI07_FUSED_NORM_IN", "1") == "1"
         # tt/fused_pmlp.py: sequence-parallel prefix gate|up + GELU-multiply in one kernel streaming the weights from DRAM
         # (GELU-tanh and the multiply run on the pack thread's SFPU, overlapping the next block's matmul)
-        self.fused_pmlp = self.sp and os.environ.get("PI07_FUSED_PMLP", "1") == "1"
+        # (x stays in L1 on every core: 160 rows x 2560 bf16 = 819 KB; at 256 rows (subgoals) it does not fit)
+        self.fused_pmlp = self.sp and self.sp_rows <= 160 and os.environ.get("PI07_FUSED_PMLP", "1") == "1"
         # ... and the first PI07_PMLP_PF K chunks (of 10) of each core's first weight pair read into its ring CB by the
         # prefix attention kernel before it, while attention leaves DRAM idle (0 = off)
         self.pmlp_pf = int(os.environ.get("PI07_PMLP_PF", "10")) if self.fused_pmlp else 0
@@ -344,7 +352,7 @@ class TtPi07:
         for r in range(side):
             for c in range(side):
                 pool[(r // k) * out_side + c // k, r * side + c] = 1.0 / (k * k)
-        pool = torch.block_diag(*[pool] * (1 if self.tp > 1 else self.num_cams))
+        pool = torch.block_diag(*[pool] * (1 if self.tp > 1 else self.num_images))
         self.pool = ttnn.from_torch(pool[None, None], ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
         self.soft_norm = self._vec(1 + w["proj.mm_soft_emb_norm.weight"])
         self.mm_proj = ttnn.from_torch(
@@ -390,9 +398,7 @@ class TtPi07:
         cfg = self.cfg
         assert tokens.shape == (1, self.text_len), tokens.shape
         B = 1
-        Ni = self.num_cams * cfg.tokens_per_image
-        pad = torch.cat([torch.ones(B, Ni, dtype=torch.bool), token_mask.bool(), torch.ones(B, 1, dtype=torch.bool)], 1)
-        ar = torch.cat([torch.zeros(B, Ni, dtype=torch.bool), torch.ones(B, self.text_len + 1, dtype=torch.bool)], 1)
+        pad, ar = prefix_pad_ar(cfg, self.num_cams, self.num_subgoals, token_mask, self.subgoal_valid)
         pre_pos = torch.cumsum(pad.long(), 1) - 1
         att = make_att_2d(pad, ar)
         pre_masks = (att & window_mask(pre_pos, pre_pos, cfg.sliding_window), att)
@@ -684,7 +690,7 @@ class TtPi07:
         img = ttnn.matmul(self._norm(pooled, self.soft_norm), self.mm_proj, compute_kernel_config=self.mm_cfg)
         if self.tp > 1:  # one camera per chip -> all cameras on every chip, drop the padding cameras
             img = ttnn.all_gather(img, 2, **_ccl_kwargs())
-            img = ttnn.slice(img, (0, 0, 0, 0), (1, 1, self.num_cams * cfg.tokens_per_image, cfg.width))
+            img = ttnn.slice(img, (0, 0, 0, 0), (1, 1, self.num_images * cfg.tokens_per_image, cfg.width))
         return img
 
     def embed_prefix(self, inp):
@@ -752,7 +758,8 @@ class TtPi07:
             if kv_only:
                 return None, kv
             kt = -(-self.prefix_len // (12 * 32)) * 12  # attended key tiles: 12 chunks over the real keys (36 of 40)
-            if self.fused_pattn and kg.shape[2] >= kt * 32 and q.shape[2] == 5 * 32:  # 2 row blocks per kv head
+            # 2 row blocks per kv head; at 256 rows (subgoals) 8 output tiles per combiner keep the combiners within C
+            if self.fused_pattn and kg.shape[2] >= kt * 32 and q.shape[2] in (5 * 32, 8 * 32):
                 pf = None
                 if self.pmlp_pf and "gate_up_sh" in L:
                     m_, k_ = q.shape[2], cfg.width
@@ -766,7 +773,7 @@ class TtPi07:
                     C=12,
                     kt=kt,
                     split=2,
-                    nj=4,
+                    nj=4 if q.shape[2] == 5 * 32 else 8,
                     exp_approx=False,
                     out_dtype=self.sp_act_dtype,
                     v_head0=cfg.num_kv_heads if self.kv_merged else 0,
@@ -808,10 +815,11 @@ class TtPi07:
             elif kv_prefix is not None:
                 k = ttnn.concat([kv_prefix[0], k], dim=2, memory_config=mc)
                 v = ttnn.concat([kv_prefix[1], v], dim=2, memory_config=mc)
-        if kv_prefix is not None and self.fused_attn and k.shape[2] % (9 * 32) == 0:  # 9 key chunks of whole tiles
+        kc = next((c for c in (9, 12, 10) if k.shape[2] % (c * 32) == 0), None)  # key chunks of whole tiles
+        if kv_prefix is not None and self.fused_attn and kc:
             # 9 chunks (72 cores, 4 key tiles each for 1152 keys) and 4 output tiles per combiner: 27.2 -> 21.1 us vs
-            # 12 chunks / 2 tiles (traced micro-benchmark, same PCC)
-            a = fused_ex_attn(q, k, v, mask, scale=cfg.query_pre_attn_scalar**-0.5, C=9, nj=4, memory_config=mc)
+            # 12 chunks / 2 tiles (traced micro-benchmark, same PCC); 12 chunks at 1920 keys (subgoals)
+            a = fused_ex_attn(q, k, v, mask, scale=cfg.query_pre_attn_scalar**-0.5, C=kc, nj=4, memory_config=mc)
             return self._linear(a, L["o"], ex_mm=True), kv
         if kv_prefix is not None:
             # expert: 64 query rows can't spread SDPA over cores; stack each KV head's 2 query heads as 128 rows and

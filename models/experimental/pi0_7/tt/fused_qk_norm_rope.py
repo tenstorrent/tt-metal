@@ -4,7 +4,7 @@
 
 Replaces nlp_create_qkv_heads + rms_norm(q) + rms_norm(k) + rotary_embedding_fused_qk (+ the two K/V fill_cache when
 k_out / v_out are the pipeline's [prefix | suffix] buffers). One core per (head, 32-row tile row): 8 q + 4 k + 4 v heads
-x 2 tile rows = 32 cores for the expert.
+x 2 tile rows = 32 cores for the expert; with more units than cores (the prefix at 256 rows: 128) some cores run two.
 """
 
 from __future__ import annotations
@@ -77,31 +77,27 @@ def fused_qk_norm_rope(
     units = [(0, h, r) for h in range(n_q) for r in range(mt)]
     units += [(m, h, r) for m in (1, 2) for h in range(n_kv) for r in range(mt)]
     g = dev.compute_with_storage_grid_size()
-    assert len(units) <= g.x * g.y
-    cores = [(i % g.x, i // g.x) for i in range(len(units))]
+    nc = min(len(units), g.x * g.y)  # more units than cores (prefix at 256 rows: 128): some cores run two
+    cores = [(i % g.x, i // g.x) for i in range(nc)]
     # merged rectangles, not one range per core: binaries and CB configs then go out by multicast
     core_set = ttnn.num_cores_to_corerangeset(len(cores), g, True)
 
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for (mode, h, r), (x, y) in zip(units, cores):
-        col0 = (h if mode == 0 else n_q + h if mode == 1 else n_q + n_kv + h) * ht
-        w = q_w if mode == 0 else k_w
-        rd[x][y] = [
-            qkv.buffer_address(),
-            w.buffer_address(),
-            cos.buffer_address(),
-            sin_signed.buffer_address(),
-            r * nt + col0,
-            r * ht,
-            mode,
-        ]
-        if mode == 0:
-            wr[x][y] = [q.buffer_address(), (h * mt + r) * ht, 0]
-        else:
-            dst = k_out if mode == 1 else v_out
-            hd = h + n_kv if kv_merged and mode == 2 else h
-            wr[x][y] = [dst.buffer_address(), (hd * rt + ro + r) * ht, mode]
-        cp[x][y] = [mode]
+    for i, (x, y) in enumerate(cores):
+        mine = units[i::nc]
+        rda, wra = [], []
+        for mode, h, r in mine:
+            col0 = (h if mode == 0 else n_q + h if mode == 1 else n_q + n_kv + h) * ht
+            rda += [r * nt + col0, r * ht, mode, (q_w if mode == 0 else k_w).buffer_address()]
+            if mode == 0:
+                wra += [q.buffer_address(), (h * mt + r) * ht, 0]
+            else:
+                dst = k_out if mode == 1 else v_out
+                hd = h + n_kv if kv_merged and mode == 2 else h
+                wra += [dst.buffer_address(), (hd * rt + ro + r) * ht, mode]
+        rd[x][y] = [qkv.buffer_address(), cos.buffer_address(), sin_signed.buffer_address(), len(mine), *rda]
+        wr[x][y] = [len(mine), *wra]
+        cp[x][y] = [len(mine), *[m for m, _, _ in mine]]
 
     def cb(idx, n, dtype=ttnn.bfloat16):
         page = _TILE_BYTES[dtype]

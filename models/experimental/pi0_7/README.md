@@ -77,6 +77,9 @@ PCC is against `reference/torch_pi07.py` with the same weights (real Gemma3-4B, 
 | Full forward | 180.3 ms | 64.5 ms | 46.8 ms |
 | Actions PCC vs reference | 0.99952 | 0.99949 | 0.99923 (new noise 0.99934) |
 
+With 3 subgoal images (`PI07_SUBGOALS=3`, 1,856 prefix tokens; the subgoals are encoded in row 0's padding vision
+slots): 16-chip **59.7 ms** (row 0 40.0, denoise 19.7), throughput 40.4 ms, actions PCC 0.99917 (new noise 0.99929).
+
 On a mesh the language-model prefix is **sequence parallel**: every chip holds the full Gemma3-4B weights and 160 of
 the prompt rows, and the only per-layer collective is the K/V all-gather the expert needs anyway (62.1 -> 29.2 ms vs
 tensor parallel; details in `post_mortem.md`).

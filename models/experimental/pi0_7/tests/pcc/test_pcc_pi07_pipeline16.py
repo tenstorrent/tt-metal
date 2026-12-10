@@ -7,6 +7,8 @@ traced latency, and a second inference with new noise through the same traces.
 
 The chips are picked like pi0.5's 16-chip pipeline (cached in ~/.cache/tt-metal/pi05/decode16_visible_devices.json);
 do not set TT_VISIBLE_DEVICES.
+
+PI07_SUBGOALS=3 adds 3 subgoal images after the 4 cameras (prefix 1,088 -> 1,856 tokens).
 """
 import os
 import statistics
@@ -26,6 +28,7 @@ from models.experimental.pi0_7.reference.torch_pi07 import (
 from models.experimental.pi0_7.tt.pipeline_16 import Pi07Pipeline16
 
 CKPT = os.environ.get("HF_MODEL", "/home/user/hf_models/gemma-3-4b-it")
+NSG = int(os.environ.get("PI07_SUBGOALS", "0"))
 
 
 def pcc(a, b):
@@ -39,10 +42,13 @@ def test_pi07_pipeline16():
     weights = {**load_gemma3_weights(CKPT), **init_pi07_heads(cfg)}
     ref = Pi07Reference(cfg, weights)
     images, tokens, mask, state, noise = example_inputs(cfg, CKPT)
+    if NSG:  # subgoal views from their own generator, so the camera images stay the same
+        sg = torch.rand(1, NSG, *images.shape[2:], generator=torch.Generator().manual_seed(2)) * 2 - 1
+        images = torch.cat([images, sg], 1)
     noise2 = torch.randn(noise.shape, generator=torch.Generator().manual_seed(1))
     with torch.no_grad():
-        want = ref.sample_actions(images, tokens, mask, state, noise)[0]
-        want2 = ref.sample_actions(images, tokens, mask, state, noise2)[0]
+        want = ref.sample_actions(images, tokens, mask, state, noise, num_subgoals=NSG)[0]
+        want2 = ref.sample_actions(images, tokens, mask, state, noise2, num_subgoals=NSG)[0]
 
     with open_decode_16_mesh(l1_small_size=24576, trace_region_size=400_000_000) as h:
         t0 = time.time()
@@ -52,6 +58,7 @@ def test_pi07_pipeline16():
             weights,
             l1_mlp=os.environ.get("PI07_L1_MLP", "1") == "1",
             l1_kv=os.environ.get("PI07_L1_KV", "1") == "1",
+            num_subgoals=NSG,
         )
         print(f"\npipeline init {time.time() - t0:.0f}s, stages {pipe.bounds}")
         pipe.set_inputs(images, tokens, mask, state, noise)

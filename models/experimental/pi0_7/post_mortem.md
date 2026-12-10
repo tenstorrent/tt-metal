@@ -1550,3 +1550,32 @@ the sharded x' output, and only the second norm phase runs. 6.1 µs, x' exact, h
 | stage-start kernel only | 47.2 | 30.0 | 17.3 | 31.4 (run to run) | 0.99924 (0.99936) |
 | + prefix down, FPU partial add | 46.7 | 29.4 | 17.3 | 29.8 | 0.99917 (0.99931) |
 | **+ prefix down, exact partial add** | **46.8** | **29.5** | **17.3** | **29.9** | **0.99923 (0.99934)** |
+
+### 2026-12-10: Subgoal images on the 16-chip pipeline (4 cameras + 3 subgoals: 59.7 ms)
+
+π0.7 takes up to 3 subgoal images (paper VI-B; `FULL_VARIANT_PLAN.md` step 3). Now on the device:
+- **Reference:** `torch_pi07.prefix_pad_ar` builds pad / ar for [cameras | subgoals | text | state]: the subgoals are
+  a second bidirectional block (ar = 1 on its first token) that sees the cameras and is not seen by them; text and
+  state stay causal; `subgoal_valid` hides dropped subgoals through the pad mask (same shapes, so no rebuild). It is
+  the same rule as `full_variant/torch_pi07_full.py`. `embed_prefix` / `sample_actions` take `num_subgoals` (the
+  subgoal views come after the cameras in `images`). CPU check: no-subgoal pad / ar identical to before; cameras do not
+  see subgoals, subgoals see cameras, text sees both, a dropped subgoal is invisible.
+- **TT:** `TtPi07(num_subgoals=)` / `Pi07Pipeline16(num_subgoals=)`. Vision encodes the subgoal views in row 0's
+  padding slots (7 images on 8 chips: the vision time is unchanged), and the prefix is 7 × 256 + 63 + 1 = 1,856 tokens,
+  256 rows per chip (8 tiles instead of 5). `PI07_SUBGOALS=3` runs the 16-chip test with them.
+- **What had to change for 256 rows:** `fused_qk_norm_rope` ran one (head, tile row) unit per core (16 heads × 8 rows =
+  128 > 120 cores): its kernels now loop over a per-core list of units (64 rows 9.7 µs, unchanged; 256 rows 22.3 µs,
+  PCC as stock). `fused_res_norm` asserted that every tile row's reducer sits in the first run of NoC columns (tile
+  row 7 does not); only core 0 multicasts, so the assertion is relaxed (256 rows 18.4 µs, h PCC 0.999988). The prefix
+  attention kernel takes 256 rows with 8 output tiles per combiner; the expert attention picks 12 key chunks at
+  1,920 keys (its 9-chunk shape needs a multiple of 9 tiles; the batched-matmul fallback clashed with the L1 K/V).
+- **Not yet at 256 rows:** `fused_pmlp` keeps x (256 × 2560 bf16 = 1.31 MB) in L1 on every core, which does not fit,
+  so it, its weight prefetch in the attention kernel, and `fused_sp_down` are off above 160 rows (stock matmuls).
+
+| Traced, 16 chips | e2e | row 0 | denoise after | throughput | Actions PCC (new noise) |
+|---|---|---|---|---|---|
+| 4 cameras (1,088 tokens) | 46.8 ms | 29.5 | 17.3 | 29.9 | 0.99923 (0.99934) |
+| **4 cameras + 3 subgoals (1,856 tokens)** | **59.7** | **40.0** | **19.7** | **40.4** | **0.99917 (0.99929)** |
+
+Next: fit `fused_pmlp` / `fused_sp_down` at 256 rows (x as bf8, or streamed in row blocks), and cache the subgoal
+encode (subgoals change every ~4 s; their prefix K/V cannot be cached, since subgoal rows attend the cameras).

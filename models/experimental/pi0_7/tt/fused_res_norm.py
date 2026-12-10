@@ -69,9 +69,9 @@ def fused_res_norm(x, a, w1, w2=None, b2=None, *, eps, h_dtype=ttnn.bfloat16, pr
     rects = []
     for i, (lx0, lx1) in enumerate(runs):
         a0, a1 = noc(lx0, 0), noc(lx1, gy - 1)
-        rects += [a0.x, a0.y, a1.x, a1.y, (lx1 - lx0 + 1) * gy, int(i == 0)]  # the reducers are in run 0
-    # tile row r is reduced by core r
-    assert Mt <= NC and all(r % gx <= runs[0][1] for r in range(Mt)), (Mt, gx, runs)
+        rects += [a0.x, a0.y, a1.x, a1.y, (lx1 - lx0 + 1) * gy, int(i == 0)]  # core 0 (the sender) is in run 0
+    # tile row r is reduced by core r (anywhere: only core 0, in run 0, multicasts)
+    assert Mt <= NC, (Mt, NC)
     reds = [v for r in range(Mt) for v in (noc(r % gx, r // gx).x, noc(r % gx, r // gx).y)]
 
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""PyTorch reference for pi0.7, minimal variant (no history frames, no subgoal images).
+"""PyTorch reference for pi0.7, minimal variant (no history frames), optionally with subgoal images.
 
 Written from the paper (arXiv 2604.15483) on top of public Gemma3-4B weights.
 pi0.7 weights are not released, so the expert, state projection and action/time
@@ -10,8 +10,9 @@ heads are seeded random tensors. Assumptions are listed in post_mortem.md.
 Pipeline:
   images [B,N,3,448,448] -> SigLIP So400m/14 (1024 patches) -> 2x2 avg pool -> 256 tokens/img
                           -> soft-emb RMSNorm -> projection to 2560
-  prefix = [image tokens | text tokens * sqrt(2560) | state token]  (Gemma3-4B, 34 layers)
-           images bidirectional, text/state causal; returns per-layer K/V
+  prefix = [image tokens | subgoal tokens | text tokens * sqrt(2560) | state token]  (Gemma3-4B, 34 layers)
+           images bidirectional; subgoals (optional, same encoder) a second bidirectional block that sees the
+           images but is not seen by them; text/state causal; returns per-layer K/V
   expert (34 layers, width 1216) on 50 action tokens: attends prefix K/V + itself,
            adaRMS(time) on input / pre-FFW norms with gated residuals
   5 Euler steps from t=1 (noise) to t=0
@@ -195,6 +196,24 @@ def make_att_2d(pad, ar):
     return att | torch.eye(att.shape[-1], dtype=torch.bool)[None]
 
 
+def prefix_pad_ar(cfg, num_cams, num_subgoals, token_mask, subgoal_valid=None):
+    """pad / ar for [cameras | subgoals | text | state] (make_att_2d convention): the cameras are one bidirectional
+    block; the subgoals a second block (ar = 1 on its first token) that sees the cameras and is not seen by them; text
+    and state causal. subgoal_valid [num_subgoals] bool hides dropped subgoals (their tokens become padding)."""
+    B, T, Ni, Ng = token_mask.shape[0], cfg.tokens_per_image, num_cams * cfg.tokens_per_image, num_subgoals
+    gv = torch.ones(Ng, dtype=torch.bool) if subgoal_valid is None else torch.as_tensor(subgoal_valid, dtype=torch.bool)
+    sg_pad = gv[:, None].expand(Ng, T).reshape(1, -1).expand(B, -1)
+    sg_ar = torch.zeros(B, Ng * T, dtype=torch.bool)
+    if Ng:
+        sg_ar[:, 0] = True
+    one = torch.ones(B, 1, dtype=torch.bool)
+    pad = torch.cat([torch.ones(B, Ni, dtype=torch.bool), sg_pad, token_mask.bool(), one], 1)
+    ar = torch.cat(
+        [torch.zeros(B, Ni, dtype=torch.bool), sg_ar, torch.ones(B, token_mask.shape[1], dtype=torch.bool), one], 1
+    )
+    return pad, ar
+
+
 def window_mask(pos_q, pos_k, window):
     return (pos_q[:, :, None] - pos_k[:, None, :]).abs() < window
 
@@ -246,15 +265,16 @@ class Pi07Reference:
         return x @ self.w["proj.mm_input_projection_weight"]
 
     # ---- prefix
-    def embed_prefix(self, images, tokens, token_mask, state):
-        """-> embeddings [B,S,width], pad [B,S], ar [B,S]"""
+    def embed_prefix(self, images, tokens, token_mask, state, num_subgoals=0, subgoal_valid=None):
+        """images [B, cameras + num_subgoals, 3, H, W] (subgoal views last) -> embeddings [B,S,width], pad [B,S], ar [B,S]"""
         cfg = self.cfg
         img = self.embed_images(images)
         txt = F.embedding(tokens, self.w["lm.embed_tokens.weight"]) * math.sqrt(cfg.width)
         st = F.linear(state.float(), self.w["state_proj.weight"], self.w["state_proj.bias"])[:, None]
         B, Ni, Nt = img.shape[0], img.shape[1], txt.shape[1]
-        pad = torch.cat([torch.ones(B, Ni, dtype=torch.bool), token_mask.bool(), torch.ones(B, 1, dtype=torch.bool)], 1)
-        ar = torch.cat([torch.zeros(B, Ni, dtype=torch.bool), torch.ones(B, Nt + 1, dtype=torch.bool)], 1)
+        n_cams = images.shape[1] - num_subgoals
+        pad, ar = prefix_pad_ar(cfg, n_cams, num_subgoals, token_mask, subgoal_valid)
+        assert pad.shape[1] == Ni + Nt + 1
         return torch.cat([img, txt, st], dim=1), pad, ar
 
     def _ropes(self, pos):
@@ -339,9 +359,9 @@ class Pi07Reference:
         return F.linear(x, w["action_out_proj.weight"], w["action_out_proj.bias"])
 
     @torch.no_grad()
-    def sample_actions(self, images, tokens, token_mask, state, noise):
+    def sample_actions(self, images, tokens, token_mask, state, noise, num_subgoals=0, subgoal_valid=None):
         cfg = self.cfg
-        emb, pad, ar = self.embed_prefix(images, tokens, token_mask, state)
+        emb, pad, ar = self.embed_prefix(images, tokens, token_mask, state, num_subgoals, subgoal_valid)
         kvs, _ = self.prefix_forward(emb, pad, ar)
         masks, pos = self.suffix_masks(pad)
         ropes = self._ropes(pos)

@@ -52,17 +52,18 @@ def _pair(src_mesh, src_coord, dst_mesh, cores):
 
 
 class Pi07Pipeline16:
-    def __init__(self, handles, cfg, weights, num_cams=4, splits=SPLITS, l1_mlp=True, l1_kv=True):
+    def __init__(self, handles, cfg, weights, num_cams=4, splits=SPLITS, l1_mlp=True, l1_kv=True, num_subgoals=0):
         assert sum(splits) == cfg.depth and len(splits) == len(handles.denoise_per_chip)
         self.cfg, self.num_cams = cfg, num_cams
         self.pmesh, self.dmeshes = handles.prefill_submesh, handles.denoise_per_chip
-        self.prefix = TtPi07(self.pmesh, cfg, weights, num_cams=num_cams, expert_layers=[])
+        sg = dict(num_cams=num_cams, num_subgoals=num_subgoals)  # images: cameras, then subgoal views
+        self.prefix = TtPi07(self.pmesh, cfg, weights, **sg, expert_layers=[])
         self.bounds, lo = [], 0
         for n in splits:
             self.bounds.append((lo, lo + n))
             lo += n
         self.stages = [
-            TtPi07(m, cfg, weights, num_cams=num_cams, prefix=False, expert_layers=range(a, b), expert_l1_mlp=l1_mlp)
+            TtPi07(m, cfg, weights, **sg, prefix=False, expert_layers=range(a, b), expert_l1_mlp=l1_mlp)
             for m, (a, b) in zip(self.dmeshes, self.bounds)
         ]
         self.dt = -1.0 / cfg.num_steps
