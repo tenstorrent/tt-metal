@@ -29,7 +29,7 @@ from loguru import logger
 import ttnn
 from models.demos.weight_streaming import common
 from models.demos.weight_streaming.common import aiclk_mhz, crs, first_visible, kernel, pcc, quantize, sharded_l1
-from models.demos.weight_streaming.config import FENCE_ROWS, NW, LayerConfig, StreamConfig, group_config
+from models.demos.weight_streaming.config import FENCE_ROWS, LayerConfig, StreamConfig, group_config
 from models.demos.weight_streaming.fold import SharedConfig, build_fold, fold_span_us, shared_weights
 from models.demos.weight_streaming.head import (
     build_head,
@@ -41,7 +41,15 @@ from models.demos.weight_streaming.head import (
     top_from_lists,
 )
 from models.demos.weight_streaming.schedule import make_tables, tables_tensor
-from models.demos.weight_streaming.stream import build_stream, east_lanes, lane_placement, stream_span_us
+from models.demos.weight_streaming.stream import (
+    build_stream,
+    east_lanes,
+    lane_placement,
+    rowts_spikes,
+    stream_profile,
+    stream_rowts,
+    stream_span_us,
+)
 from models.demos.weight_streaming.weights import chunk_base, slice_packets
 
 PHASES = ("head", "stream", "fold")
@@ -112,8 +120,9 @@ def expert_weights(rcfg, sc: StreamConfig, pools, chip, i):
         q = i * pke + ch0[j] + torch.arange(slice_packets(rcfg, sc.CHT, j)[1])  # the core's chunks
         pages = ((q // 8) * sc.CHT * 8 + q % 8).unsqueeze(1) + 8 * torch.arange(sc.CHT).unsqueeze(0)
         tiles = pool[pages.flatten() % POOL_TILES]
-        ngu = ksl * NW
-        gu[k0 : k0 + ksl, NW * c : NW * (c + 1)] = tiles[:ngu].reshape(ksl, NW, 32, 32)
+        g0, ng = rcfg.gu_cols(j)
+        ngu = ksl * ng
+        gu[k0 : k0 + ksl, g0 : g0 + ng] = tiles[:ngu].reshape(ksl, ng, 32, 32)
         dn[:, ds : ds + dc] = tiles[ngu:].reshape(KTD, dc, 32, 32)
     gu = gu.permute(0, 2, 1, 3).reshape(KT * 32, P, 2, 32)  # (common.interleave_gu: 32-column tiles g0 u0 g1 u1 ..)
     wd = dn.permute(0, 2, 1, 3).reshape(KTD * 32, HT * 32)
@@ -302,6 +311,15 @@ def layer_step(mesh, lc: LayerConfig, st, clk, span_chips=(), trace=False):
                     f"end: compute end {mm(en[:, 63] - b)} in {mm(en[:, 1])} out {mm(en[:, 2])} read_wait {mm(en[:, 3])} "
                     f"space {mm(en[:, 4])} flag {mm(en[:, 7])} writer wait {mm(en[:, 5])} flush {mm(en[:, 6])} (max/mean us)"
                 )
+            if name == "stream" and os.environ.get("WS_STAMPS_DUMP"):  # (scratch: chip 0's raw stamps)
+                torch.save(ttnn.to_torch(ttnn.get_device_tensors(stamps)[span_chips[0]]), os.environ["WS_STAMPS_DUMP"])
+            if name == "stream" and os.environ.get("WS_ROWTS") and not os.environ.get("WS_FK"):  # (the per-row chain)
+                for ci in span_chips:
+                    logger.info(f"WSY ROWTS chip {ci}:\n  {stream_rowts(stamps, ci, clk)}")
+                    logger.info(f"WSY SPIKES chip {ci}:\n  {rowts_spikes(stamps, ci, clk)}")
+            if name == "stream" and os.environ.get("WS_PROF") == "1":  # (the stream's per-queue breakdown)
+                for ci in span_chips:
+                    logger.info(f"WSY STREAMPROF chip {ci}: {stream_profile(stamps, ci, clk)}")
             if name == "head" and os.environ.get("WS_HEADPROF") == "1":  # (scratch: the head's breakdown, us)
                 logger.info(
                     f"WSY HEADPROF {dict((k, round(v, 1)) for k, v in head_span_us(stamps, span_chips[0], clk).items())}"
@@ -554,8 +572,13 @@ def run_layer(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, m
     logger.info(f"WSY {tag}: {N} chips, {lc}, stream {sc}, aiclk {clk} MHz")
     span_chips = sorted({0, N - 1})
     rows = []
+    import time
+
+    t_run = time.time()
     for i in range(warm + meas):
         hd, ph, dev = layer_step(mesh, lc, st, clk, span_chips if i >= warm else (), trace=i < 2)
+        if i < warm and (i + 1) % 200 == 0:  # (soaks: progress)
+            logger.info(f"WSY {tag} warm-up layer {i + 1}/{warm}, {time.time() - t_run:.0f} s")
         if i >= warm:
             rows.append((ph, dev))
             logger.info(f"WSY {tag} layer {i - warm + 1}/{meas}: wall ms {ph}, device ms {dev}")

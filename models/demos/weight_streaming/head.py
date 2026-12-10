@@ -26,7 +26,16 @@ group's rectangle, a chip-wide barrier before the exchange's cross-group traffic
 import torch
 
 import ttnn
-from models.demos.weight_streaming.common import cb, crs, kernel, noc, noc_rects, sharded_l1, stamps_tensor
+from models.demos.weight_streaming.common import (
+    cb,
+    crs,
+    kernel,
+    mclink_defines,
+    noc,
+    noc_rects,
+    sharded_l1,
+    stamps_tensor,
+)
 
 EPC = 2  # expert tiles a core (the pair the network sorts in DEST)
 BK = 12  # K tiles an x piece
@@ -216,7 +225,9 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
         + ta(outs["rscr"])
     )
     idm = 0xFF if NE <= 256 else 0x1FF if NE <= 512 else 0x3FF
-    route_defs = lambda m: [] if m is None else [("HEAD_EAST_LANES", str(m)), ("HEAD_G", str(lc.G))]
+    route_defs = lambda m: mclink_defines() + (
+        [] if m is None else [("HEAD_EAST_LANES", str(m)), ("HEAD_G", str(lc.G))]
+    )
     kernels = lambda m: [
         ttnn.KernelDescriptor(
             kernel_source=kernel("head_reader.cpp"),

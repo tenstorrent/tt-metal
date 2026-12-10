@@ -53,8 +53,15 @@ def lane_plan(N, E, spread=7, oneway=False):
 
 
 class Lane:
-    def __init__(self, N, E, P=15, C=9, GU=10, keep=1, sched=None, prob=1.0, seed=0, types=TYPES, oneway=False):
+    def __init__(
+        self, N, E, P=15, C=9, GU=10, keep=1, sched=None, prob=1.0, seed=0, types=TYPES, oneway=False, ovl=None
+    ):
         self.N, self.E, self.P, self.C, self.GU, self.keep = N, E, P, C, GU, keep
+        # cross-expert overlap (make_tables' bit 24): {(position, k)}: the k-th computed expert's slot frees only once
+        # the (k + 1)-th has started - on the device its last downs run inside the next expert's first rows
+        self.ovl = ovl or set()
+        self.arr_t = {}  # (position, i) -> the step its gate / up packets were all in (overlap_plan)
+        self.end_t = {}  # (position, i) -> the step its compute ended
         self.K = len(types)
         self.types = types
         self.owners, self.kf = lane_plan(N, E, oneway=oneway)
@@ -70,7 +77,7 @@ class Lane:
         self.slot = {(x, s): None for x in range(N) for s in range(self.K)}
         self.held = {(x, s): [] for x in range(N) for s in range(self.K)}
         self.order = {x: [] for x in range(N)}
-        self.comp = {x: dict(end=-1, cur=None) for x in range(N)}
+        self.comp = {x: dict(end=-1, cur=None, tail=None) for x in range(N)}
         self.total, self.done, self.t, self.busy = N * E, 0, 0, 0
 
     def go(self):
@@ -153,14 +160,22 @@ class Lane:
             self.own_q[x].popleft()
             self.new(x, st[0], i)["arr"] = P
             moved = True
+        for (x, s), sl in self.slot.items():
+            if sl and sl["arr"] >= self.GU and (x, sl["i"]) not in self.arr_t:
+                self.arr_t[(x, sl["i"])] = self.t
         for x in range(N):
             c = self.comp[x]
             if self.t < c["end"]:
                 continue
             if c["cur"] is not None:
-                c["cur"]["computed"] = True
+                self.end_t[(x, c["cur"]["i"])] = self.t
+                k = len(self.order[x]) - 1
+                if (x, k) in self.ovl and k + 1 < self.E:
+                    c["tail"] = c["cur"]  # (its slot frees when the next expert starts)
+                else:
+                    c["cur"]["computed"] = True
+                    self.done += 1
                 c["cur"] = None
-                self.done += 1
                 moved = True
             cands = [self.slot[(x, s)] for s in range(K) if self.slot[(x, s)]]
             if self.sched is not None:
@@ -176,6 +191,10 @@ class Lane:
             else:
                 key = lambda c_: c_["since"]
             sl = min(cands, key=key)
+            if c["tail"] is not None:
+                c["tail"]["computed"] = True
+                c["tail"] = None
+                self.done += 1
             sl["started"] = True
             self.order[x].append(sl["i"])
             c["cur"], c["end"] = sl, self.t + self.C
@@ -215,7 +234,9 @@ def lane_sched(N, E, **kw):
 
 
 def replay(N, E, sch, seed=0, prob=0.6, **kw):
-    """Run a schedule with random step costs; True if it completes (no deadlock)."""
+    """Run a schedule with random step costs (and its cross-expert overlap, sch["ovl"]); True if it completes (no
+    deadlock)."""
+    kw.setdefault("ovl", sch.get("ovl"))
     r = Lane(N, E, sched=sch, prob=prob, seed=seed, **kw)
     return r.run(stall=200000), E * 7 / (r.t * prob)
 
@@ -247,14 +268,50 @@ def slot_packets(cfg: GroupConfig, sc: StreamConfig):
     """(gate / up packets, packets) a slot as the schedule model times it: 2 KT gate/up tiles and an owner's PAIRS x
     DCOLS down tiles (5 x 5 groups: 12 / 16 packets; the cores' slices are 10 + 4 (owners) and 8 + 8 (row 4) packets,
     the model's 16 is the larger one's)."""
-    WGU, WDN = 2 * cfg.KT, cfg.PAIRS * cfg.DCOLS
+    WGU, WDN = 2 * cfg.KT, cfg.PAIRS * (cfg.row_geom(0)[2] if cfg.fk else cfg.DCOLS)  # (full K: an owner's 12 + 3)
     assert WGU % sc.CHT == 0 and WDN % sc.CHT == 0
     return WGU // sc.CHT, (WGU + WDN) // sc.CHT
 
 
+def overlap_plan(N, E, sch, seeds=8, **kw):
+    """The boundaries a core may run across without draining (cross-expert overlap: the next expert's gate / up starts
+    while the last downs of this one are still to run, so this one's slot frees only once the next has started).
+    Candidates: the next expert in another slot. Kept only if the deterministic model and `seeds` random replays all
+    complete with them; else the stricter rule (the next expert's gate / up already in, in the model, when this one's
+    compute ended), else none. WS_XOVL=0: none."""
+    import os
+
+    if os.environ.get("WS_XOVL", "1") == "0":
+        return set()
+    where = {(x, i): s for (x, s), lst in sch["held"].items() for i in lst}
+    order = sch["order"]
+    cand = {(x, k) for x in range(N) for k in range(E - 1) if where[(x, order[x][k + 1])] != where[(x, order[x][k])]}
+
+    def ok(ov):
+        m = Lane(N, E, sched=sch, ovl=ov, **kw)
+        if not m.run(stall=200000):
+            return False, m
+        return all(replay(N, E, sch, seed=sd, ovl=ov, **kw)[0] for sd in range(seeds)), m
+
+    good, m = ok(cand)
+    if good:
+        return cand
+    base = Lane(N, E, sched=sch, **kw)
+    assert base.run(stall=200000)
+    strict = {
+        (x, k)
+        for (x, k) in cand
+        if base.arr_t.get((x, order[x][k + 1]), 10**9) <= base.end_t.get((x, order[x][k]), -1)
+    }
+    return strict if ok(strict)[0] else set()
+
+
 def schedule(N, E, cfg: GroupConfig, sc: StreamConfig):
     GU, P = slot_packets(cfg, sc)
-    return lane_sched(N, E, P=P, GU=GU, C=sc.sched_c, keep=sc.keep, types=slot_types(sc.slots), oneway=sc.oneway)
+    kw = dict(P=P, GU=GU, C=sc.sched_c, keep=sc.keep, types=slot_types(sc.slots), oneway=sc.oneway)
+    sch = lane_sched(N, E, **kw)
+    sch["ovl"] = overlap_plan(N, E, sch, **kw)
+    return sch
 
 
 def make_tables(shape, cfg: GroupConfig, sc: StreamConfig):
@@ -333,7 +390,8 @@ def make_tables(shape, cfg: GroupConfig, sc: StreamConfig):
             order = sch["order"][pos]
             assert sorted(order) == list(range(E)), "every expert computed once a chip"
             for n, i in enumerate(order):
-                t[16 + n] = (i * G + g) | where[(pos, i)][0] << 16
+                ov = n > 0 and (pos, n - 1) in sch["ovl"]  # (stream_compute.cpp: no drain before expert n)
+                t[16 + n] = (i * G + g) | where[(pos, i)][0] << 16 | int(ov) << 24
             meta[(X, g)] = dict(pos=pos, order=[i * G + g for i in order])
     return dict(tabs=tabs, TLW=TLW, own=[[i * G + g for g, i in o] for o in own], meta=meta, sch=sch, E=E, K=K)
 

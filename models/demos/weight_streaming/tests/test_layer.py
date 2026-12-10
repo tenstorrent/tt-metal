@@ -73,21 +73,32 @@ def _assert_ok(res):
     assert not res or (min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999)
 
 
+def _ovr(obj, var):
+    """obj with the fields of the JSON object in env var (scratch sweeps: WS_LC for the LayerConfig, WS_SC for the
+    StreamConfig, e.g. WS_LC='{"dn_lag":5,"NS":7}')."""
+    import dataclasses
+
+    return dataclasses.replace(obj, **json.loads(os.environ[var])) if os.environ.get(var) else obj
+
+
 def _layer(G=4):
     w_dt = ttnn.bfloat8_b if W8 else ttnn.bfloat4_b
-    return LayerConfig(
-        T=int(os.environ.get("WS_T", "31250")),
-        G=G,
-        nexp=int(os.environ.get("WS_NEXP", "640")),
-        w_dt=w_dt,
-        fidelity=FID,
-        side_rows=SIDE,
+    return _ovr(
+        LayerConfig(
+            T=int(os.environ.get("WS_T", "31250")),
+            G=G,
+            nexp=int(os.environ.get("WS_NEXP", "640")),
+            w_dt=w_dt,
+            fidelity=FID,
+            side_rows=SIDE,
+        ),
+        "WS_LC",
     )
 
 
 def _weights(sc):
     """sc for the run's weights (WS_WDT=bfp8: bfp8_stream)."""
-    return bfp8_stream(sc) if W8 else sc
+    return _ovr(bfp8_stream(sc) if W8 else sc, "WS_SC")
 
 
 def _qb():

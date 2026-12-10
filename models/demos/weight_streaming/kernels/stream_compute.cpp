@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The expert stream (stream.py): a group core's compute. Core (c, r) of a 5 x 5 group, j = 5 c + r. The lane's experts
-// in the chip's compute order (order entry n: expert | weight slot s << 16, in the slot table the NCRISC loads), each
-// expert's weights read from slot s of the K-slot weight CBs (use_slot); every expert is finished on its own (its
-// remaining folds and downs drained before the next expert's weights are waited for), so its slot frees without the
-// next expert (the schedule's rule). Per row tile of an expert:
+// in the chip's compute order (order entry n: expert | weight slot s << 16 | overlap << 24, in the slot table the
+// NCRISC loads), each expert's weights read from slot s of the K-slot weight CBs (use_slot). Before expert n the folds
+// and downs of every row so far are drained - n - 1 finished on its own, its slot free without n's weights - unless the
+// schedule marks the boundary for cross-expert overlap (bit 24, schedule.overlap_plan): then n - 1's last downs run
+// inside n's first rows, and only older experts' rows are drained. Per row tile of an expert:
 //   tilize: this core's x rows (q % 5 == c; CB 7 row-major from the NCRISC's gather -> CB 8, which the BRISC sends to
 //     the row) are tilized up to TL rows ahead of the row being computed.
 //   gate/up: the row's x K slice (CB 0) x this core's gate/up tiles (CB 1: its K slice x its column's 4 pairs,
@@ -30,6 +31,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/expert_activation.hpp"
 #include "glu.hpp"
+#include "rowts.hpp"
 
 constexpr uint32_t xr_cb = tt::CBIndex::c_0;
 constexpr uint32_t w_cb = tt::CBIndex::c_1;
@@ -119,7 +121,7 @@ FORCE_INLINE void to_dn() {
 uint32_t consumed = 0, wd_n = 0, wd_end = 0;
 FORCE_INLINE void pop_finished_down(uint32_t upto_n) {
     while (wd_n < upto_n && consumed >= wd_end) {
-        use_slot(wd_cb, order[wd_n] >> 16, WDN);
+        use_slot(wd_cb, (order[wd_n] >> 16) & 0xFF, WDN);
         ZW(6, cb_wait_front(wd_cb, WDN));
         cb_pop_front(wd_cb, WDN);
         ++wd_n;
@@ -131,7 +133,8 @@ FORCE_INLINE void pop_finished_down(uint32_t upto_n) {
 
 FORCE_INLINE void down_row() {
     ZW(2, cb_wait_front(hr_cb, ktd));
-    use_slot(wd_cb, order[wd_n] >> 16, WDN);
+    UNPACK(RTS(4, consumed));
+    use_slot(wd_cb, (order[wd_n] >> 16) & 0xFF, WDN);
     ZW(3, cb_wait_front(wd_cb, WDN));
     to_dn();
     pack_reconfig_data_format(p_cb, y_cb);
@@ -164,6 +167,7 @@ FORCE_INLINE void down_row() {
     pack_reconfig_data_format(y_cb, p_cb);
     cb_pop_front(hr_cb, ktd);
     cb_push_back(y_cb, dcols);
+    PACK(RTS(5, consumed));
     ++consumed;
 }
 
@@ -188,6 +192,7 @@ FORCE_INLINE void fold_row() {
         return;
     }
     ZW(4, cb_wait_front(land_cb, LT));
+    UNPACK(RTS(2, folded));
 #ifdef STREAM_PROF
     const uint32_t tf_ = wall();
 #endif
@@ -203,12 +208,15 @@ FORCE_INLINE void fold_row() {
     tile_regs_wait();
     pack_reconfig_data_format(p_cb, h_cb);
     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-    ws_glu::tile_pair<2>(0);
+    if constexpr (!(ABL & 4096)) {  // (scratch ablation 4096: no SwiGLU - timing only)
+        ws_glu::tile_pair<2>(0);
+    }
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
     pack_tile(0, h_cb);
     tile_regs_release();
     pack_reconfig_data_format(h_cb, p_cb);
     cb_push_back(h_cb, 1);
+    PACK(RTS(3, folded));
     cb_pop_front(land_cb, LT);
 #ifdef STREAM_PROF
     zw[9] += wall() - tf_;
@@ -232,6 +240,7 @@ void kernel_main() {
     for (uint32_t n = 0; n < nexp_g; ++n) {
         total_rows += rows_of(n);
     }
+    RTS_INIT(total_rows);
     DataflowBuffer xrm_dfb(xrm_cb), xst_dfb(xst_cb);
     uint32_t til = 0, xq = 0;
     const uint32_t C = get_arg_val<uint32_t>(1) / NCON;
@@ -262,15 +271,38 @@ void kernel_main() {
         }
     };
     wd_end = nexp_g ? rows_of(0) : 0;
+    uint32_t prev_start = 0;  // (the previous expert's first row)
     for (uint32_t n = 0; n < nexp_g; ++n) {
         const uint32_t R = rows_of(n);
-        use_slot(w_cb, order[n] >> 16, WGU);
+        if (n > 0) {
+            // before expert n: fold every row so far (as the drain always did first: the h rows of n - 1's last rows
+            // leave now, for the cores that wait on them), then drain the downs of every row - expert n - 1 finished on
+            // its own, its slot free without expert n's weights (the schedule's rule) - or, cross-expert overlap (the
+            // boundary's bit 24, schedule.overlap_plan: the model with n - 1's slot freeing only once n starts stays
+            // free of wait cycles), only the downs of the experts before n - 1: n - 1's last downs run inside n's first
+            // rows
+            const bool ovl = (order[n] >> 24) & 1;
+            const uint32_t upto = ovl ? prev_start : xq;
+            while (folded < xq) {
+                fold_row();
+            }
+            while (consumed < upto) {
+                pop_finished_down(n);
+                down_row();
+                pop_finished_down(n);
+            }
+            pop_finished_down(ovl ? n - 1 : n);
+        }
+        use_slot(w_cb, (order[n] >> 16) & 0xFF, WGU);
+        UNPACK(RTS(15, xq));  // (row stamps: entered the expert, before its weights)
         ZW(0, cb_wait_front(w_cb, WGU));
         const uint32_t e_start = xq;
+        prev_start = e_start;
         for (uint32_t r = 0; r < R; ++r) {
             tilize_ahead(xq);
             to_gu();
             ZW(1, cb_wait_front(xr_cb, KSL));
+            UNPACK(RTS(0, xq));
             ZW(10, cb_reserve_back(p_cb, NW));
             ZW(
                 7, for (uint32_t b = 0; b < NW / GB; ++b) {
@@ -288,6 +320,7 @@ void kernel_main() {
                     tile_regs_release();
                 });
             cb_push_back(p_cb, NW);
+            PACK(RTS(1, xq));
             cb_pop_front(xr_cb, KSL);
             ++xq;
             if (folded + FL < xq) {
@@ -296,16 +329,7 @@ void kernel_main() {
             down_step(n, e_start);
         }
         cb_pop_front(w_cb, WGU);
-        // finish this expert on its own: its slot frees without the next expert's weights
-        while (folded < xq) {
-            fold_row();
-        }
-        while (consumed < xq) {
-            pop_finished_down(n + 1);
-            down_row();
-            pop_finished_down(n + 1);
-        }
-        pop_finished_down(n + 1);
+        // (the drain before the next expert: above)
     }
     while (folded < total_rows) {
         fold_row();

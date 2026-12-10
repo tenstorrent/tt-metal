@@ -47,6 +47,7 @@
 // Semaphores: 0, 1 (the exchange), 2 (the end barrier's count, core 0), 3 (its go), 4 (the multicast flag's source
 // word), 5 (the start barrier's count, core 0), 6 (its go).
 #include "head_exchange.hpp"
+#include "mclink.hpp"
 
 void kernel_main() {
     using namespace wsr;
@@ -148,6 +149,7 @@ void kernel_main() {
     uint16_t x_acked = (uint16_t)reg_read(x_acked_reg);
     // hub relay (n_pieces: not the hub, nothing to send)
     uint32_t hub_sent = c == hub ? 0 : n_pieces;
+    McastGate mgate;
     // run tiles
     uint32_t run_sent = 0;
     bool run_in_flight = false;
@@ -200,7 +202,7 @@ void kernel_main() {
                     }
                 }
                 credit_wait = !ok;
-                if (ok) {
+                if (ok && mgate.ready(noc_index)) {  // (BH-85, mclink.hpp: the previous chain acknowledged)
                     const uint32_t a = wall();
                     const uint32_t src = relay_ring + (s % NR) * BK * BF16_TILE;
                     const uint32_t dst = x_ring + (s % NX) * BK * BF16_TILE;
@@ -210,6 +212,9 @@ void kernel_main() {
                         flag_word(x_flags, s % NX) = s + 1;
                     } else {
                         *flag_src = s + 1;
+                        if constexpr (WS_MC_LINKED) {
+                            noc_async_writes_flushed();
+                        }
                         noc_async_write_multicast_loopback_src(
                             src,
                             get_noc_multicast_addr(mcast_x0, mcast_y0, mcast_x1, mcast_y1, dst),
@@ -222,6 +227,7 @@ void kernel_main() {
                             4,
                             GS,
                             false);
+                        mgate.issued(noc_index);
                         noc_async_writes_flushed();
                     }
                     if (s + NR < n_pieces) {  // (piece s + NR's producer: group core (its piece index) % GS)

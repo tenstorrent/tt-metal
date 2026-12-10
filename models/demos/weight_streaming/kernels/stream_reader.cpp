@@ -43,6 +43,8 @@
 //     fabric mux V2 client args (FabricMuxV2Sender, 12 words) of direction 0 and 1 (with one-way lanes direction 1 a
 //     header-only channel of the partner lane's mux).
 #include "api/dataflow/dataflow_api.h"
+#include "mclink.hpp"
+#include "rowts.hpp"
 #ifndef STREAM_NOFAB
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux_v2_sender.hpp"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
@@ -150,12 +152,13 @@ void kernel_main() {
     noc_async_read_barrier();
     counts[0] = 1;
     volatile tt_l1_ptr uint32_t* tab = W(table_l1);
-    volatile tt_l1_ptr uint32_t* order = tab + 16;  // (compute order: expert | slot << 16)
+    volatile tt_l1_ptr uint32_t* order = tab + 16;  // (compute order: expert | slot << 16 | overlap << 24)
     auto rows_of = [&](uint32_t n) { return (counts[16 + (order[n] & 0xFFFF)] + 31) / 32; };
     uint32_t total_rows = 0;
     for (uint32_t n = 0; n < nexp_g; ++n) {
         total_rows += rows_of(n);
     }
+    RTS_INIT(total_rows);
 
     // ---- the mux connections (index d: to the next chip in direction d), packet headers (STREAM_NOFAB: one chip,
     // config.chip_stream - every occupant the chip's own, nothing forwarded, a freed slot's next occupant is FREEW)
@@ -215,7 +218,7 @@ void kernel_main() {
     auto qw = [&]() -> bool {
         bool did = false;
         if (w_n < nexp_g) {
-            const uint32_t o = order[w_n], s = o >> 16;
+            const uint32_t o = order[w_n], s = (o >> 16) & 0xFF;
             if (cur_e[s] == (o & 0xFFFF) && warr[s * 4] >= base[s] + GU_PK && cb_pages_reservable_at_back(w_cb, WGU)) {
                 cb_reserve_back(w_cb, WGU);
                 cb_push_back(w_cb, WGU);
@@ -224,7 +227,7 @@ void kernel_main() {
             }
         }
         if (w_dn < w_n) {
-            const uint32_t o = order[w_dn], s = o >> 16;
+            const uint32_t o = order[w_dn], s = (o >> 16) & 0xFF;
             if (cur_e[s] == (o & 0xFFFF) && warr[s * 4] >= base[s] + PK && cb_pages_reservable_at_back(wd_cb, WDN)) {
                 cb_reserve_back(wd_cb, WDN);
                 cb_push_back(wd_cb, WDN);
@@ -242,7 +245,7 @@ void kernel_main() {
             f = dn_pages / WDN;
         }
         while (freed < f) {
-            done_c[order[freed] >> 16] = true;
+            done_c[(order[freed] >> 16) & 0xFF] = true;
             ++freed;
             did = true;
         }
@@ -353,6 +356,7 @@ void kernel_main() {
             if (*W(xflags + (b_s % NXR) * 16) >= b_s + 1) {
                 cb_reserve_back(xr_cb, KSL);
                 cb_push_back(xr_cb, KSL);
+                RTS(8, b_s);
                 ++b_s;
                 did = true;
             }
@@ -396,6 +400,7 @@ void kernel_main() {
             if (all) {
                 cb_reserve_back(land_cb, LT);
                 cb_push_back(land_cb, LT);
+                RTS(7, l_q);
                 ++l_q;
                 did = true;
             }
@@ -442,6 +447,7 @@ void kernel_main() {
         }
         noc_async_writes_flushed();
         *W(scr + 5 * 16) = pq + 1;  // PDONE
+        RTS(6, pq);
         ++pq;
         po = 0;
         return true;
@@ -471,6 +477,7 @@ void kernel_main() {
         noc_async_write(scr + 6 * 16, get_noc_addr(hubx, huby, hflags + (s * NH + hidx) * 16), 4);
         noc_async_writes_flushed();
         cb_pop_front(h_cb, 1);
+        RTS(11, a_q);
         ++a_q;
         return true;
     };
@@ -485,6 +492,7 @@ void kernel_main() {
             if (*W(hcolf + (h_q % NS) * NCOL * 16) >= h_q + 1) {
                 cb_reserve_back(hr_cb, KTD);
                 cb_push_back(hr_cb, KTD);
+                RTS(9, h_q);
                 ++h_q;
                 did = true;
             }
@@ -536,6 +544,7 @@ void kernel_main() {
     // ---- QM (STREAM_SWAP, hub): h row q multicast to the group on NOC1 (from its start corner), once its 20 tiles are
     // in slot q % NS of the hub's ring (HFLAGS) and every core consumed row q - NS (HCONS); rows sent -> scratch word 3
     uint32_t m_q = 0;
+    McastGate mgate;
     auto qm = [&]() -> bool {
 #ifndef STREAM_SWAP
         return false;
@@ -544,16 +553,9 @@ void kernel_main() {
         if (J != HUB || m_q >= total_rows) {
             return false;
         }
-#ifdef STREAM_MCLINK
-        // STREAM_MCLINK (WS_MCLINK=1): BH-85 - a path-reserving multicast tree must not start while another tree
-        // through the same routers is in flight, this hub's previous row included (a refused reservation a few hops in
-        // can drop a flit and hang the NoC: stuck in noc_cmd_buf_ready). So a row is one linked chain (the slot's 8 KB
-        // packets linked, the flag closing it: one path reservation), started only once the previous chain is
-        // acknowledged, with nothing else of this RISC's in flight on its other command buffers
-        if (!ncrisc_noc_nonposted_writes_flushed(noc_index)) {
+        if (!mgate.ready(noc_index)) {  // (BH-85: kernels/mclink.hpp)
             return false;
         }
-#endif
         const uint32_t s = m_q % NS;
         invalidate_l1_cache();
         for (uint32_t i = 0; i < NH; ++i) {
@@ -568,21 +570,21 @@ void kernel_main() {
                 }
             }
         }
+        RTS(12, m_q);
         *W(scr + 2 * 16) = m_q + 1;
         const uint32_t slot = hring + s * KTD * htile;
         const uint32_t x0 = cx[0], y0 = ry[0], x1 = cx[NCOL - 1], y1 = ry[NR - 1];
-#ifdef STREAM_MCLINK
-        noc_async_writes_flushed();
-        constexpr bool LINK = true;
-#else
-        constexpr bool LINK = false;
-#endif
+        if constexpr (WS_MC_LINKED) {
+            noc_async_writes_flushed();  // (nothing else of this RISC's in flight during the linked chain)
+        }
         noc_async_write_multicast_loopback_src(
-            slot, get_noc_multicast_addr(x1, y1, x0, y0, slot), KTD * htile, GC, LINK);
+            slot, get_noc_multicast_addr(x1, y1, x0, y0, slot), KTD * htile, GC, WS_MC_LINKED);
         noc_async_write_multicast_loopback_src(
             scr + 2 * 16, get_noc_multicast_addr(x1, y1, x0, y0, hcolf + s * NCOL * 16), 4, GC, false);
+        mgate.issued(noc_index);
         noc_async_writes_flushed();
         *W(scr + 3 * 16) = m_q + 1;
+        RTS(13, m_q);
         ++m_q;
         return true;
 #endif
@@ -611,6 +613,7 @@ void kernel_main() {
             }
 #endif
             cb_pop_front(y_cb, DCOLS);
+            RTS(10, drained);
             ++d_r;
             ++drained;
 #ifdef STREAM_SWAP

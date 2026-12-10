@@ -3,14 +3,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Multicast wedge repro, multicaster (BRISC, NOC0): blocks base .. base + ITER - 1 of PB bytes from one staging buffer
-// into ring slot s % NX of every core of a rectangle (loopback, unlinked), each followed by its 4-byte flag (s + 1) from
-// the same command buffer, then a flush: the lane design's x multicast (wl_writer QX). Slot s % NX is reused only once
-// every receiver acknowledged block s - NX (prog word c, written by receiver c's NCRISC). SELF_RD keeps this RISC's own
-// DRAM reads in flight between multicasts, as the lane BRISC does: bit 0 gather-like batches (32 reads of 1280 B),
-// bit 1 own-expert-like reads (4 reads of 13824 B in flight, transaction ids 1..4). At the end it waits for every
-// acknowledgement, then writes stopv into the stop word of every background core. MW_NO_MCAST (a control): no
+// into ring slot s % NX of every core of a rectangle (loopback, unlinked), each followed by its 4-byte flag (s + 1)
+// from the same command buffer, then a flush: the lane design's x multicast (wl_writer QX). Slot s % NX is reused only
+// once every receiver acknowledged block s - NX (prog word c, written by receiver c's NCRISC). SELF_RD keeps this
+// RISC's own DRAM reads in flight between multicasts, as the lane BRISC does: bit 0 gather-like batches (32 reads of
+// 1280 B), bit 1 own-expert-like reads (4 reads of 13824 B in flight, transaction ids 1..4). At the end it waits for
+// every acknowledgement, then writes stopv into the stop word of every background core. MW_NO_MCAST (a control): no
 // multicast, only the own reads for about a multicast's time a turn. MW_MC_BARRIER: a write barrier (every
-// acknowledgement) after each multicast instead of the flush.
+// acknowledgement) after each multicast instead of the flush. MW_MC_LINK: the BH-85 fix, payload linked to its flag
+// (one chain) and every acknowledgement of the previous chain in before the next one starts; MW_MC_LINK 2: linked only.
 // CT: 0 ITER, 1 PB, 2 NX, 3-6 rectangle (NOC0, start corner first), 7 GC (destinations, this core included), 8 ring,
 //     9 flags, 10 prog, 11 staging, 12 flag source word, 13 stamps, 14 stop word, 15 SELF_RD, 16 landing (64 B
 //     aligned), 17 DRAM pages, then TensorAccessorArgs(DRAM buffer)
@@ -19,7 +20,12 @@
 
 FORCE_INLINE void mcast_with_flag(
     uint32_t src, uint64_t dst, uint32_t bytes, uint32_t n, uint32_t flag_src, uint64_t flag_dst) {
+#ifdef MW_MC_LINK
+    // BH-85: one linked chain (payload linked, the flag closes it): no second tree starts while the first is open
+    noc_async_write_multicast_loopback_src(src, dst, bytes, n, true);
+#else
     noc_async_write_multicast_loopback_src(src, dst, bytes, n, false);
+#endif
     noc_async_write_multicast_loopback_src(flag_src, flag_dst, 4, n, false);
 }
 
@@ -98,6 +104,12 @@ void kernel_main() {
         if (s >= NX) {
             wait_acks(s - NX + 1);
         }
+#if defined(MW_MC_LINK) && MW_MC_LINK == 1
+        // and no new tree before every ack of the previous chain is in (the sender's own previous tree)
+        while (!ncrisc_noc_nonposted_writes_flushed(noc_index)) {
+            self_reads();
+        }
+#endif
         *sw = s + 1;
         mcast_with_flag(
             src,

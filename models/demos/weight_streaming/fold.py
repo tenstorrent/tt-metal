@@ -43,6 +43,7 @@ from models.demos.weight_streaming.common import (
     crs,
     interleave_gu,
     kernel,
+    mclink_defines,
     noc,
     noc_rects,
     sharded_l1,
@@ -200,7 +201,7 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold):
             compile_time_args=[BK, KTD, NX, NS, GC, xring.buffer_address(), xflags.buffer_address()]
             + [xprog.buffer_address(), hring.buffer_address(), hflags.buffer_address(), hcnt.buffer_address()]
             + [xtile, htile, KT],
-            defines=[("WSH_ROLE", "2")],
+            defines=[("WSH_ROLE", "2")] + mclink_defines(),
             runtime_args=h_rt[2],
             config=dm(1),
         ),

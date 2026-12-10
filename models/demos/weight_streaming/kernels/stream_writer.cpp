@@ -24,6 +24,8 @@
 // Scratch words (16 B apart): 0 x flag, 1 partial flag, 2 hub flag, 3 rows multicast, 4 PAVAIL, 5 PDONE, 8 XAVAIL,
 // 9 XADDR, 10 XDONE (6, 7, 11 the NCRISC's flags).
 #include "api/dataflow/dataflow_api.h"
+#include "mclink.hpp"
+#include "rowts.hpp"
 
 // STREAM_SWAP (stream_reader.cpp): the hub is core 24 and multicasts from its NCRISC on NOC1; this BRISC takes every
 // DRAM read on NOC0 - QG the x gather (CB 7), QO the own experts' weights (WARR), QD the row tiles' destination lists
@@ -87,6 +89,7 @@ void kernel_main() {
     for (uint32_t n = 0; n < nexp_g; ++n) {
         total_rows += (counts[16 + (order[n] & 0xFFFF)] + 31) / 32;
     }
+    RTS_INIT(total_rows);
 
     // ---- QX: this core's x rows to the cores of its row at and east of column C
     uint32_t xq = C;
@@ -163,6 +166,7 @@ void kernel_main() {
         }
         noc_async_writes_flushed();
         cb_pop_front(p_cb, NW);
+        RTS(14, pq);
         ++pq;
         po = Y;
         p_av = false;
@@ -189,6 +193,7 @@ void kernel_main() {
 
     // ---- QM (hub): h rows multicast to the group
     uint32_t m_q = 0;
+    McastGate mgate;
     auto qm = [&]() -> bool {
 #ifdef STREAM_SWAP
         return false;  // (the hub's NCRISC multicasts, on NOC1)
@@ -196,16 +201,9 @@ void kernel_main() {
         if (J != 0 || m_q >= total_rows) {
             return false;
         }
-#ifdef STREAM_MCLINK
-        // STREAM_MCLINK (WS_MCLINK=1): BH-85 - a path-reserving multicast tree must not start while another tree
-        // through the same routers is in flight, this hub's previous row included (a refused reservation a few hops in
-        // can drop a flit and hang the NoC: stuck in noc_cmd_buf_ready). So a row is one linked chain (the slot's 8 KB
-        // packets linked, the flag closing it: one path reservation), started only once the previous chain is
-        // acknowledged, with nothing else of this RISC's in flight on its other command buffers
-        if (!ncrisc_noc_nonposted_writes_flushed(noc_index)) {
+        if (!mgate.ready(noc_index)) {  // (BH-85: kernels/mclink.hpp)
             return false;
         }
-#endif
         const uint32_t s = m_q % NS;
         invalidate_l1_cache();
         for (uint32_t i = 0; i < NH; ++i) {
@@ -220,20 +218,20 @@ void kernel_main() {
                 }
             }
         }
+        RTS(12, m_q);
         *W(scr + 2 * 16) = m_q + 1;
         const uint32_t slot = hring + s * KTD * htile;
-#ifdef STREAM_MCLINK
-        noc_async_writes_flushed();
-        constexpr bool LINK = true;
-#else
-        constexpr bool LINK = false;
-#endif
+        if constexpr (WS_MC_LINKED) {
+            noc_async_writes_flushed();  // (nothing else of this RISC's in flight during the linked chain)
+        }
         noc_async_write_multicast_loopback_src(
-            slot, get_noc_multicast_addr(mx0, my0, mx1, my1, slot), KTD * htile, GC, LINK);
+            slot, get_noc_multicast_addr(mx0, my0, mx1, my1, slot), KTD * htile, GC, WS_MC_LINKED);
         noc_async_write_multicast_loopback_src(
             scr + 2 * 16, get_noc_multicast_addr(mx0, my0, mx1, my1, hcolf + s * NCOL * 16), 4, GC, false);
+        mgate.issued(noc_index);
         noc_async_writes_flushed();
         *W(scr + 3 * 16) = m_q + 1;
+        RTS(13, m_q);
         ++m_q;
         return true;
     };
@@ -489,6 +487,7 @@ void kernel_main() {
         noc_async_write(scr + 6 * 16, get_noc_addr(hubx, huby, hflags + (s * NH + hidx) * 16), 4);
         noc_async_writes_flushed();
         cb_pop_front(h_cb, 1);
+        RTS(11, a_q);
         ++a_q;
         return true;
     };

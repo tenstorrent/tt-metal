@@ -52,6 +52,11 @@ FENCE_ROWS = 16
 NR, NCOL = 5, 5  # rows, columns of a group
 OWN_ROWS = 4  # the rows that own a pair
 NW = 8  # partial tiles a core and row (its column's 4 pairs x gate / up)
+# Full K (GroupConfig.fk): owner (c, r < 4) computes pair 4 c + r over the whole K (240 gate/up tiles a row), applies
+# SwiGLU itself and runs FK_DC_OWN down columns; row 4 runs FK_DC_ROW4 down columns only. x: core (c, r) gathers,
+# tilizes and multicasts to the group K block r (FK_BK tiles) of the rows q with q % 5 == c.
+FK_BK = 24
+FK_DC_OWN, FK_DC_ROW4 = 3, 15  # (row 4: columns 0-3; core 24, the x hub, runs no downs)
 
 
 @dataclass
@@ -75,6 +80,7 @@ class GroupConfig:
     out_dt: object = ttnn.bfloat16
     fidelity: object = None  # the stream's matmuls (None: LoFi for bfp4 weights, HiFi2 for bfp8 - the weights are
     # srcA, whose low mantissa bits LoFi drops: bfp4's 3 bits fit, bfp8's 7 do not)
+    fk: bool = False  # full K (FK_*): no partials / fold; x blocks multicast to the group
 
     KT = property(lambda s: s.H // 32)
     PAIRS = property(lambda s: s.I // 32)
@@ -90,6 +96,8 @@ class GroupConfig:
 
     def row_geom(self, r):
         """(K offset, K tiles, down columns) of row r."""
+        if self.fk:
+            return (0, self.KT, FK_DC_OWN) if r < OWN_ROWS else (0, 0, FK_DC_ROW4)
         big = 25
         return (big * r, big, 4) if r < OWN_ROWS else (OWN_ROWS * big, self.KT - OWN_ROWS * big, 8)
 
@@ -97,13 +105,33 @@ class GroupConfig:
         """(c, r, K offset, K tiles, first down column, down columns, owner) of core j = 5 c + r."""
         c, r = j // NR, j % NR
         k0, ksl, dc = self.row_geom(r)
+        if self.fk:
+            if r == OWN_ROWS and c == NCOL - 1:
+                dc = 0
+            ds = (OWN_ROWS * c + r) * dc if r < OWN_ROWS else OWN_ROWS * NCOL * FK_DC_OWN + FK_DC_ROW4 * c
+            return c, r, k0, ksl, ds, dc, r < OWN_ROWS
         ds = (self.PAIRS // NCOL * c + r) * dc if r < OWN_ROWS else OWN_ROWS * 4 * NCOL + dc * c
         return c, r, k0, ksl, ds, dc, r < OWN_ROWS
 
+    def gu_cols(self, j):
+        """(first interleaved gate/up column tile, columns) of core j's gate/up slice: K split its column's 4 pairs,
+        full K its own pair (row 4 none)."""
+        c, r = j // NR, j % NR
+        if self.fk:
+            return (2 * (OWN_ROWS * c + r), 2) if r < OWN_ROWS else (0, 0)
+        return NW * c, NW
 
-def group_config(nexp, G, T, w_dt=ttnn.bfloat4_b, fidelity=None):
+
+def group_config(nexp, G, T, w_dt=ttnn.bfloat4_b, fidelity=None, fk=None):
     """The layer's group geometry: G groups computing nexp experts on T tokens a chip (an expert takes up to all T)."""
-    return GroupConfig(nexp=nexp, G=G, T=T, MMAX=T, w_dt=w_dt, fidelity=fidelity)
+    import json
+    import os
+
+    gc = json.loads(os.environ.get("WS_GC", "{}"))  # (scratch sweeps: GroupConfig fields, e.g. WS_GC='{"dn_lag":5}')
+    if fk is None:
+        fk = os.environ.get("WS_FK") == "1"  # (full K: GroupConfig.fk)
+    gc.setdefault("fk", fk)
+    return GroupConfig(nexp=nexp, G=G, T=T, MMAX=T, w_dt=w_dt, fidelity=fidelity, **gc)
 
 
 @dataclass
@@ -136,6 +164,21 @@ class StreamConfig:
     place: bool = True
     # group rectangle q: top-left logical core, its muxes' column (west of it) and rows (direction 0, direction 1); a
     # Galaxy chip (12 x 10: logical columns 0-6 and 7-11 NoC contiguous) holds all four
+    # full K (GroupConfig.fk): x ring rows (each row's 5 blocks multicast to the group), tilize look-ahead (rows),
+    # tilized x blocks a core may hold unsent (CB 8), row-major gather blocks (CB 7)
+    fk_x_ring: int = 2
+    fk_tl: int = 3
+    fk_xst: int = 4
+    fk_xrm: int = 2
+    # full K: x gather reads in flight a core (x_reads is the K split's), and the rows r < fk_x_rows_top of the top
+    # rectangles (origin row 0) one more - their reads are slower (NoC paths to the DRAM ports), the bottom groups
+    # finished ~2.6 ms ahead at an even split; DRAM is shared, so this moves bandwidth to them (21.8 -> 21.5 ms)
+    fk_x_reads: int = 2
+    fk_x_rows_top: int = 3
+    # full K: row 4 tilizes (core (c, 4) gathers / tilizes block c of every row; the owners none), so the funnel into
+    # the x hub runs east along row 4 only; fk_t4_reads their gather reads in flight
+    fk_t4: bool = False
+    fk_t4_reads: int = 8
     origins: tuple = ((1, 0), (1, 5), (7, 0), (7, 5))
     mux_cols: tuple = (0, 0, 6, 6)
     mux_rows: tuple = ((1, 3), (6, 8), (1, 3), (6, 8))
@@ -154,6 +197,14 @@ def ring_stream(n, oneway=True, **kw):
     kw.setdefault("x_reads", 3)
     kw.setdefault("own_reads", 2)
     kw.setdefault("y_ring", 3)  # (the row writes drain behind the pack: 3 deep took 0.3-0.8 ms off at 200G)
+    # full K on the ring (GroupConfig.fk): row 4 tilizes, x ring 3, 8 tilized rows ahead, 3 mux buffers a channel -
+    # QB 640 experts M 586: 23.9-24.1 ms vs the K split's 27.0 (2026-12-10); one chip keeps the 25-core tilize (DRAM-bound
+    # there: 21.5 vs 23.7 with row 4's)
+    kw.setdefault("fk_t4", True)
+    kw.setdefault("fk_x_ring", 3)
+    kw.setdefault("fk_xst", 8)
+    kw.setdefault("fk_tl", 8)
+    kw.setdefault("nbuf", 3)
     return StreamConfig(cycles=[[(0, c) for c in range(n)]], oneway=oneway, **kw)
 
 
