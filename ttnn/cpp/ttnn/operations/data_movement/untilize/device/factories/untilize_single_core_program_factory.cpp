@@ -44,7 +44,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeSingleCoreProgramFactory::creat
         "writer_unary_stick_layout_split_rows_single_core.cpp";
     // Metal 2.0 fork of untilize's compute kernel (lives beside the original in this op's directory).
     constexpr const char* COMPUTE_SRC =
-        "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_metal2.cpp";
+        "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_variable_num_blocks_metal2.cpp";
 
     const CoreCoord node{0, 0};
 
