@@ -56,7 +56,14 @@ FLASH_BALANCED_CANVAS = (768, 1344)
 # rung on it as well, so its first request finds those programs made.
 FLASH_TABLE_CANVAS = (672, 1536)
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
-# Forwards (1-based, comma list) whose ring joint SDPA multiplies run at LoFi; unset or "0": every forward as built.
+# The text rungs, by the same key, whose last forward runs its ring joint SDPA multiplies at LoFi, on the canvas below
+# (pixels, height by width) and with FLASH_DEFAULT_FORWARDS forwards: 10 s text clips at 1344x768 held every picture
+# line that way on three seeds. LoFi on the first forward, and on the attention x V multiply of every forward, gave
+# another scene, so no other forward is here.
+FLASH_LOFI_LAST_RUNGS = {("t2va", 4, 8): (73728,)}
+FLASH_LOFI_LAST_CANVAS = (768, 1344)
+# Forwards (1-based, comma list) whose ring joint SDPA multiplies run at LoFi on every request, in place of the table
+# above; "0": every forward as built; unset: the table.
 SDPA_LOFI_FORWARDS_FLAG = "MINIMAX_H3_SDPA_LOFI_FORWARDS"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
@@ -233,6 +240,8 @@ def _own_rungs(pipeline: MiniMaxH3Pipeline, table: dict) -> tuple[int, ...]:
 
 
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
+    _lofi_forwards: frozenset[int] = frozenset()  # of the request in the denoise loop (`_before_denoise`)
+
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
         if os.environ.get(_TRANSFORMER_FILE_ENV, "").strip():
             raise ValueError(f"Flash builds from its own folder: unset {_TRANSFORMER_FILE_ENV}")
@@ -365,13 +374,28 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             num_inference_steps = FLASH_DEFAULT_FORWARDS + 1
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
+    def _sdpa_lofi_forwards(self, rung: int, canvas: tuple[int, int] | None, steps: int) -> frozenset[int]:
+        """The forwards (1-based) of a request whose ring joint SDPA multiplies run at LoFi: the flag's list, else the
+        last one of a request `FLASH_LOFI_LAST_RUNGS` was measured on. A low-res stage says no canvas and has none."""
+        flag = os.environ.get(SDPA_LOFI_FORWARDS_FLAG, "").strip()
+        if flag:
+            return frozenset(int(f) for f in flag.split(",") if f.strip()) - {0}
+        if canvas is None or rung not in _own_rungs(self, FLASH_LOFI_LAST_RUNGS):
+            return frozenset()
+        # Warmup runs the rung with two forwards, whatever the served count.
+        measured = self._pixels(canvas) == FLASH_LOFI_LAST_CANVAS and (self._warming or steps == FLASH_DEFAULT_FORWARDS)
+        return frozenset({steps}) if measured else frozenset()
+
+    def _before_denoise(self, rung: int, canvas: tuple[int, int] | None, steps: int) -> None:
+        super()._before_denoise(rung, canvas, steps)
+        self._lofi_forwards = self._sdpa_lofi_forwards(rung, canvas, steps)
+
     def _before_step(self, transformer, step: int) -> None:
         super()._before_step(transformer, step)
-        lofi = {int(f) for f in os.environ.get(SDPA_LOFI_FORWARDS_FLAG, "").split(",") if f.strip()} - {0}
-        if lofi:
-            # Warmup runs two forwards: its first stands in for the listed ones, so both programs are made there.
-            on = step == 0 if self._warming else step + 1 in lofi
-            transformer.set_sdpa_matmul_fidelity(ttnn.MathFidelity.LoFi if on else None)
+        # Warmup runs two forwards: its first stands in for the LoFi ones, so both programs are made there. Every
+        # forward sets it, so a request after a LoFi forward is back at the built value.
+        on = self._lofi_forwards and (step == 0 if self._warming else step + 1 in self._lofi_forwards)
+        transformer.set_sdpa_matmul_fidelity(ttnn.MathFidelity.LoFi if on else None)
 
     def _read_config(self, subfolder: str) -> dict:
         if subfolder != self.transformer_subfolder:

@@ -235,29 +235,67 @@ def test_a_forward_can_run_the_ring_sdpa_matmuls_at_another_fidelity(monkeypatch
     assert _ring_config_kwargs(monkeypatch, attention) == (built, None)
 
 
-@pytest.mark.parametrize(
-    ("flag", "warming", "expected"),
-    [
-        ("1", False, [LOFI, None, None, None, None, None]),
-        ("6", False, [None, None, None, None, None, LOFI]),
-        ("6", True, [LOFI, None]),
-        ("0", False, []),
-        (None, False, []),
-    ],
-)
-def test_flash_runs_the_listed_forwards_at_lofi(monkeypatch, flag, warming, expected):
-    """The Flash pipeline sets the fidelity before each forward: LoFi on the listed ones (1-based). Warmup's first
-    forward stands in for them, so both programs exist before a clip. Unset or "0" never touches the transformer."""
+def _flash_fidelities(monkeypatch, flag, *, rung=73728, canvas=(48, 84), steps=6, warming=False, task="t2va"):
+    """What the Flash pipeline sets before each forward of one request (`canvas` in latents, 16 pixels each)."""
     from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_flash as flash
 
     if flag is None:
         monkeypatch.delenv(flash.SDPA_LOFI_FORWARDS_FLAG, raising=False)
     else:
         monkeypatch.setenv(flash.SDPA_LOFI_FORWARDS_FLAG, flag)
+    monkeypatch.delenv(flash.TABLE_FLOOR_FLAG, raising=False)
+    monkeypatch.setattr(flash, "is_blackhole", lambda: True)
     pipeline = object.__new__(flash.MiniMaxH3FlashPipeline)
-    pipeline._warming = warming
+    vars(pipeline).update(_warming=warming, task=task, tp_factor=4, sp_factor=8, bucket_denoise=True)
+    pipeline.vae_config = SimpleNamespace(spatial_compression_ratio=16)
     calls = []
     transformer = SimpleNamespace(set_sdpa_matmul_fidelity=calls.append)
-    for step in range(2 if warming else 6):
+    pipeline._before_denoise(rung, canvas, steps)
+    for step in range(steps):
         pipeline._before_step(transformer, step)
-    assert calls == expected
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("flag", "warming", "expected"),
+    [
+        ("1", False, [LOFI, None, None, None, None, None]),
+        ("6", False, [None, None, None, None, None, LOFI]),
+        ("6", True, [LOFI, None]),
+        ("0", False, [None] * 6),
+        ("0", True, [None, None]),
+    ],
+)
+def test_flash_runs_the_listed_forwards_at_lofi(monkeypatch, flag, warming, expected):
+    """The Flash pipeline sets the fidelity before each forward: LoFi on the listed ones (1-based), on any request.
+    Warmup's first forward stands in for them, so both programs exist before a clip. "0" keeps every forward as built,
+    on the measured cell too."""
+    steps = 2 if warming else 6
+    assert _flash_fidelities(monkeypatch, flag, steps=steps, warming=warming) == expected
+    assert _flash_fidelities(monkeypatch, flag, rung=109568, steps=steps, warming=warming) == expected
+
+
+@pytest.mark.parametrize(
+    ("request_", "expected"),
+    [
+        ({}, [None, None, None, None, None, LOFI]),
+        ({"steps": 2, "warming": True}, [LOFI, None]),
+        ({"canvas": (42, 96)}, [None] * 6),  # 1536x672: as many pixels, another canvas
+        ({"canvas": None}, [None] * 6),  # a low-res stage
+        ({"rung": 76800}, [None] * 6),
+        ({"rung": 109568}, [None] * 6),
+        ({"steps": 8}, [None] * 8),
+        ({"steps": 4}, [None] * 4),
+        ({"task": "i2va"}, [None] * 6),
+    ],
+)
+def test_flash_runs_the_last_forward_of_the_measured_text_cell_at_lofi(monkeypatch, request_, expected):
+    """With the flag unset, the last forward of a 6-forward text request at rung 73728 on the 1344x768 canvas runs at
+    LoFi, and warmup of that rung makes both programs. Every other request keeps each forward as built."""
+    assert _flash_fidelities(monkeypatch, None, **request_) == expected
+
+
+def test_flash_goes_back_to_the_built_fidelity_on_the_next_request(monkeypatch):
+    """A request after one of the measured cell starts at the built value: each forward sets it."""
+    assert _flash_fidelities(monkeypatch, None)[-1] is LOFI
+    assert _flash_fidelities(monkeypatch, None, rung=109568)[0] is None
