@@ -67,6 +67,14 @@ def full_range_input(shape, dtype, seed=0, nan=True, negative_zero=True):
     raise ValueError(f"no input for {dtype}")
 
 
+def one_exponent_input(shape, seed=0):
+    """Values in +-[1, 2) for a block float. They share one exponent, so values an op moves into another block of the
+    tile come back exactly."""
+    torch.manual_seed(seed)
+    magnitude = 1 + torch.rand(shape)
+    return torch.where(torch.rand(shape) < 0.5, -magnitude, magnitude)
+
+
 def block_shards(shard_shape, grid_y, grid_x):
     """An L1 BLOCK-sharded config with ``shard_shape`` (height, width) shards on a ``grid_y`` x ``grid_x`` core grid.
 
