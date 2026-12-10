@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host tests of the Mistral Large 4 prefill performance model (utils/mistral_large_4_perf_model.py) on its only
+"""Host tests of the Mistral Large 4 prefill performance model (utils/mistral_large_4_perf_model.py) on its default
 layout, two 36-layer 4x4 stages on one Galaxy: hand-computed op bounds, the layer schedule per stage, the GLM-5.3 and
 ML4 calibrations, the model against the measured ML4 probes it was not calibrated on, the anchors against the in-tree
 tables they copy, and refusals. No device.
@@ -47,8 +47,12 @@ def test_routed_experts_are_weight_dram_bound():
 
 def test_boundary_payloads_and_d2d_time():
     act = 2560 * 6144 * 2
-    # The only cut, 36: layer 36 runs a full indexer (no top-k crosses) and layers 39..71 read layer 35's KV record.
+    # The default cut, 36: layer 36 runs a full indexer (no top-k crosses) and layers 39..71 read layer 35's KV record.
     assert pm.boundary_payload(pm.ML4, 36) == {"activation": act, "kv_record": 16 * 640 * 704}
+    # Cut 35: the KV source 35 (full indexer) sits with all its consumers on stage 1, so the activation alone crosses.
+    assert pm.boundary_payload(pm.ML4, 35) == {"activation": act}
+    # Cut 34: layer 34 reuses the top-k in flight after layer 33 (2048 uint32 indices a row), which crosses.
+    assert pm.boundary_payload(pm.ML4, 34) == {"activation": act, "topk": 2560 * 2048 * 4}
     assert pm.d2d_ns({"activation": act}) == pytest.approx(604_947.69, abs=0.01)  # 31,457,280 B at 52 B/ns
     assert pm.d2d_ns({"kv_record": 16 * 640 * 704}) == pytest.approx(343_283.81, abs=0.01)  # 7,208,960 B at 21 B/ns
 
