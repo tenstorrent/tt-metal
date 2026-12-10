@@ -52,7 +52,7 @@ STEPS = 12
 SEED = 0
 
 MESH = [pytest.param((4, 8), id="4x8sp4tp8")]
-DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768}]
+DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768, "trace_region_size": 200_000_000}]
 
 # Generous regression bars (seconds, warm, 4x8 at 160 W); a bar catches a pathology, not a tuned number.
 SLACK = 1.25
@@ -91,6 +91,7 @@ def test_ming_image_performance(mesh_device: ttnn.MeshDevice) -> None:
     t = time.time()
     pipe(PROMPT, **kwargs)
     _perf("image_first", time.time() - t)
+    first_latents = pipe.last_latents
 
     t = time.time()
     image = pipe(PROMPT, **kwargs)
@@ -101,6 +102,10 @@ def test_ming_image_performance(mesh_device: ttnn.MeshDevice) -> None:
     _perf("image_steps", sum(tm.step_s))
     _perf("image_step_median", float(np.median(tm.step_s)))
     _perf("image_decode", tm.decode_s)
+    # the warm image replays the encode trace (when traced) after the first image's allocations: it must be the same
+    same = torch.equal(first_latents, pipe.last_latents)
+    logger.info(f"RESULT|warm image latents identical to the first image's: {same} "
+                f"(max abs diff {(first_latents - pipe.last_latents).abs().max().item():.3e})")
     image.save(MING_OUT / "perf_p0.png")
     torch.save(pipe.last_latents, MING_OUT / "perf_p0_latents.pt")
 
@@ -120,8 +125,16 @@ def test_ming_image_performance(mesh_device: ttnn.MeshDevice) -> None:
     pipe.encode_prompt(PROMPT_2)
     sync()
     _perf("encode_prompt_new_length_first", time.time() - t)
-    enc2_s, _ = _timed(lambda: pipe.encode_prompt(PROMPT_2), sync)
+    enc2_s, (traced_2, traced_2b) = _timed(lambda: pipe.encode_prompt(PROMPT_2), sync)
     _perf("encode_prompt_new_length_warm", enc2_s)
+    # traced (default) vs untraced encode, both prompts, after the DiT and VAE ran: bit-identical
+    for name, prompt, ref in (("p0", PROMPT, (cap_feats, cap_feats_2)), ("p1", PROMPT_2, (traced_2, traced_2b))):
+        untraced = pipe.encode_prompt(prompt, traced=False)
+        same = all(torch.equal(a, b) for a, b in zip(ref, untraced))
+        logger.info(f"RESULT|encode_prompt {name} (trace={pipe.trace_encode}) identical to untraced: {same}")
+        assert same, f"encode_prompt {name}: traced and untraced outputs differ"
+    enc_untraced_s, _ = _timed(lambda: pipe.encode_prompt(PROMPT, traced=False), sync)
+    _perf("encode_prompt_untraced", enc_untraced_s)
 
     latent_h, latent_w = pipe.latent_size(WIDTH, HEIGHT)
     geometry = dit.prepare_geometry(latent_h=latent_h, latent_w=latent_w, text_len=cap_feats_2.shape[1])

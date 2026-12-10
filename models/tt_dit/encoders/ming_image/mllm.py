@@ -702,6 +702,40 @@ class MingMllm:
         out = ttnn.embedding(rows, table, layout=ttnn.TILE_LAYOUT)  # [1, N, D]
         return ttnn.reshape(out, (1, 1, rows.shape[-1], dim))
 
+    def device_inputs(self, inputs: MingMllmInputs) -> tuple[ttnn.Tensor, ...]:
+        """The per-prompt device inputs of `prefill_device` (shapes fixed for a sequence bucket): embeddings
+        [1, 1, S_pad, H], rope cos / sin, image mask, query row indices."""
+        cos, sin, mask, _ = self.device_tables(inputs)
+        return self.hidden_to_device(inputs.inputs_embeds), cos, sin, mask, self.query_rows(inputs.text_len)
+
+    def prefill_device(
+        self,
+        x: ttnn.Tensor,
+        cos: ttnn.Tensor,
+        sin: ttnn.Tensor,
+        image_mask: ttnn.Tensor,
+        query_rows: ttnn.Tensor,
+        *,
+        directvlm_rows: int,
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """The prefill as device ops only (traceable; device routing): `device_inputs` → (query states
+        [1, 1, 256, H], proj_directvlm of the first directvlm_rows rows [1, 1, directvlm_rows, 3840]).
+        Same ops as `encode`."""
+        if self.host_routing:
+            msg = "prefill_device needs device routing"
+            raise RuntimeError(msg)
+        cfg = self.cfg
+        kept = {}
+        for i in sorted(self.layers):
+            if i in cfg.selected_layers:
+                kept[i] = x
+            x, _ = self.layers[i].forward(x, cos=cos, sin=sin, image_mask=image_mask, seq_len=x.shape[2])
+        x = self.final_norm.forward(x, compute_kernel_config=self.compute_kernel_config)
+        kept[cfg.num_layers] = x
+        query_states = self.gather_rows(x, query_rows)
+        parts = [self._rows(kept[i], 0, directvlm_rows) for i in cfg.selected_layers]
+        return query_states, self.directvlm.forward(ttnn.concat(parts, dim=-1))
+
     def encode(
         self,
         text_ids: torch.Tensor | None = None,

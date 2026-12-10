@@ -344,3 +344,44 @@ def test_mllm_device_routing(*, mesh_device: ttnn.MeshDevice) -> None:
         ok &= _diff(f"p{p} directvlm (L={L})", host(d.directvlm_padded, L), legacy_dv)
         ok &= _diff(f"p{p} directvlm via the device slice", host(d.directvlm), legacy_dv)
     assert ok, "device routing does not reproduce the host-routing path exactly (see COMPARE lines)"
+
+
+@pytest.mark.parametrize("mesh_device", MESH, indirect=True)
+@pytest.mark.parametrize("device_params", [line_params], indirect=True)
+def test_mllm_encode_profile(*, mesh_device: ttnn.MeshDevice) -> None:
+    """Device profile windows of the prompt encode (run under Tracy with MING_PROFILE=1): the whole MLLM prefill +
+    proj_directvlm, one dense and one MoE layer, and the connector. Logs the warm wall time of each window."""
+    if os.environ.get("MING_PROFILE", "0") != "1":
+        pytest.skip("MING_PROFILE=1 (under Tracy) only")
+    from tracy import signpost
+
+    from models.tt_dit.encoders.ming_image.connector import MingConnector, MingConnectorConfig, load_connector_state_dict
+
+    model = MingMllm.from_checkpoint(MING_WEIGHTS, mesh_device=mesh_device, ccl_manager=make_ccl(mesh_device))
+    connector = MingConnector(MingConnectorConfig.from_checkpoint(MING_WEIGHTS), mesh_device=mesh_device)
+    connector.load_torch_state_dict(load_connector_state_dict(MING_WEIGHTS))
+    sync = lambda: ttnn.synchronize_device(mesh_device)  # noqa: E731
+
+    inputs = model.prepare_inputs(text_ids(0))
+    tables = model.device_tables(inputs)
+    hx = model.hidden_to_device(inputs.inputs_embeds)
+    q = model.encode(inputs=inputs).query_states
+    q = ttnn.reshape(q, [1, q.shape[-2], q.shape[-1]])
+
+    def window(name, fn):
+        fn()
+        sync()
+        ttnn.ReadDeviceProfiler(mesh_device)
+        signpost(f"{name}_start")
+        t = time.time()
+        fn()
+        sync()
+        wall = time.time() - t
+        signpost(f"{name}_stop")
+        ttnn.ReadDeviceProfiler(mesh_device)
+        logger.info(f"TIMING window {name}: wall {wall * 1000:.1f} ms")
+
+    window("mllm_encode", lambda: model.encode(inputs=inputs))
+    window("mllm_layer0_dense", lambda: model.forward_layers(hx, inputs, layers=[0], tables=tables))
+    window("mllm_layer1_moe", lambda: model.forward_layers(hx, inputs, layers=[1], tables=tables))
+    window("connector", lambda: connector.forward(q))
