@@ -222,6 +222,24 @@ extern "C" void add_after_move(MarkedBuffer& a, MarkedBuffer& b, const Acc& acc)
     release(y);
 }
 
+// The same after release (the handle is empty): an op on a released handle (attn2 mutant A5: the pages popped before
+// the op reads them) traps before its UNPACR; a second release traps before a second pop.
+extern "C" void add_after_release(MarkedBuffer& a, MarkedBuffer& b, const Acc& acc)
+{
+    const auto x = wait_front_deferred<x_spec>(a);
+    const auto y = wait_front_deferred<x_spec>(b);
+    release(x);
+    static_cast<void>(add(x, y, acc)); // x is empty
+    release(y);
+}
+
+extern "C" void double_release(MarkedBuffer& a)
+{
+    const auto x = wait_front_deferred<x_spec>(a);
+    release(x);
+    release(x); // x is empty
+}
+
 extern "C" void reduce_wait_front(MarkedBuffer& a, MarkedBuffer& b, const One& acc)
 {
     const auto x = wait_front<x_spec>(a);
@@ -389,6 +407,33 @@ int main()
         auto w2 = std::move(w);
         release(w2);
         failed += in.waits != 2 || in.pops != 2 || llk_assert_failures != asserts + 2 || llk_deferred_traps != traps + 2;
+    }
+    // Released: the handle is empty, as a moved-from one. An op's arrive on it afterwards (a use after the pop) or a
+    // second release is an LLK_ASSERT and the always-on trap, with no wait and no second pop; a const handle too.
+    {
+        Buffer in;
+        const auto h      = wait_front_deferred<x_spec>(in);
+        const int asserts = llk_assert_failures;
+        const int traps   = llk_deferred_traps;
+        detail::arrive(h);
+        release(h);
+        failed += in.waits != 1 || in.pops != 1 || in.popped != 2 || llk_deferred_traps != traps;
+        detail::arrive(h); // use after release
+        failed += llk_assert_failures != asserts + 1 || llk_deferred_traps != traps + 1 || in.waits != 1 || in.pops != 1;
+        release(h); // double release
+        failed += llk_assert_failures != asserts + 2 || llk_deferred_traps != traps + 2 || in.waits != 1 || in.pops != 1 || in.popped != 2;
+        // Released unconsumed (release waited): an op afterwards still traps, nothing waits again.
+        const auto u = wait_front_deferred<x_spec>(in);
+        release(u);
+        failed += in.waits != 2 || in.pops != 2;
+        detail::arrive(u);
+        failed += llk_assert_failures != asserts + 3 || llk_deferred_traps != traps + 3 || in.waits != 2 || in.pops != 2;
+        // A moved-into handle released: empty too; the moved-from one stays empty.
+        auto v  = wait_front_deferred<x_spec>(in);
+        auto v2 = std::move(v);
+        release(v2);
+        release(v2);
+        failed += llk_assert_failures != asserts + 4 || llk_deferred_traps != traps + 4 || in.waits != 3 || in.pops != 3;
     }
     // A Tensor operand: arrive is nothing.
     {

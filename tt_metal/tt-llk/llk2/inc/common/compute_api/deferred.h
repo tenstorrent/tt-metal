@@ -23,13 +23,14 @@
 //
 //   wait_front_deferred<S>(buffer)          S's pages, waited for at the first op that takes the handle, or at release
 //   wait_front_deferred<S>(buffer, count)   the same for a spec with a run-time size (runtime_rows / runtime_cols)
-//   release(handle)                         waits if no op did, then pops the pages
+//   release(handle)                         waits if no op did, then pops the pages; the handle is empty after it
 //
 // Not ported: the conditional form (`when`), peek forms, an AbsentBuffer (use wait_front there), views of a handle.
 //
 // A handle is move-only (copy and assignment refused at compile time): one handle per wait. Moving leaves the source
-// empty; an op on an empty handle, or its release, is an LLK_ASSERT (no compile-time check can follow a move), and
-// with asserts compiled out still a trap (LLK_DEFERRED_EMPTY_TRAP, always on): never a read of stale pages.
+// empty, and so does release(): an op on an empty handle, or its release, is an LLK_ASSERT (no compile-time check can
+// follow a move or a release), and with asserts compiled out still a trap (LLK_DEFERRED_EMPTY_TRAP, always on): never
+// a read of popped or stale pages (an op after the release), never a second pop (a second release).
 //
 // The handle's tensor is reachable only through a DeferredKey, which only the ops' deferred entries
 // (detail::EltwiseBinaryDeferred, MatmulDeferred, ReduceDeferred, CopyDeferred) can make: a kernel has no way to its
@@ -51,8 +52,9 @@ namespace llk
 template <const Spec& S, class Buffer>
 class DeferredFront;
 
-/// An empty (moved-from) handle used by an op or released: always stops the core, asserts on or off. An empty handle
-/// holds no buffer; the op would otherwise unpack from the address it held (pages popped or never waited for).
+/// An empty (moved-from or released) handle used by an op or released: always stops the core, asserts on or off. An
+/// empty handle holds no buffer; the op would otherwise unpack from the address it held (pages popped or never waited
+/// for), and a second release would pop pages that are not its own.
 #ifndef LLK_DEFERRED_EMPTY_TRAP
 #define LLK_DEFERRED_EMPTY_TRAP() __builtin_trap()
 #endif
@@ -114,8 +116,8 @@ private:
 ///
 /// Move-only: one handle per wait, so the pages are waited for once and popped once. Copying is refused (a copy would
 /// carry its own "waited" record and wait again); so is assignment (it would drop the target's pending pages). A
-/// moved-from handle is empty (no buffer): an op on it or its release is an LLK_ASSERT, and a trap with asserts
-/// compiled out (LLK_DEFERRED_EMPTY_TRAP); the handle it was moved into waits and pops.
+/// moved-from handle is empty (no buffer), and so is a released one: an op on it or its release is an LLK_ASSERT, and
+/// a trap with asserts compiled out (LLK_DEFERRED_EMPTY_TRAP); the handle it was moved into waits and pops.
 template <const Spec& S, class Buffer>
 class DeferredFront
 {
@@ -143,8 +145,8 @@ private:
     }
 
     Inner tensor_;
-    Buffer* buffer_;
-    std::uint16_t pages_;
+    mutable Buffer* buffer_;      ///< nullptr: empty (moved from, or released: release() empties a const handle too)
+    mutable std::uint16_t pages_;
     mutable bool waited_ = false; ///< whether an op (or release) has waited for the pages on this thread
 };
 
@@ -185,7 +187,7 @@ struct DeferredAccess
         return h.tensor_;
     }
 
-    /// Whether h holds pages (it was not moved from).
+    /// Whether h holds pages (it was not moved from or released).
     template <const Spec& S, class Buffer>
     static constexpr bool holds(const DeferredFront<S, Buffer>& h)
     {
@@ -203,11 +205,12 @@ struct DeferredAccess
         }
     }
 
-    /// Waits for the handle's pages, once per handle. A moved-from handle: LLK_ASSERT, then the trap.
+    /// Waits for the handle's pages, once per handle. An empty (moved-from or released) handle: LLK_ASSERT, then the
+    /// trap.
     template <const Spec& S, class Buffer>
     static inline __attribute__((always_inline)) void wait(const DeferredFront<S, Buffer>& h)
     {
-        LLK_ASSERT(holds(h), "a deferred handle used by an op after it was moved from");
+        LLK_ASSERT(holds(h), "a deferred handle used by an op after it was moved from or released");
         refuse_empty(h);
         if (holds(h) && !h.waited_)
         {
@@ -216,11 +219,12 @@ struct DeferredAccess
         }
     }
 
-    /// Pops the handle's pages, after waiting for them if nothing has. A moved-from handle: LLK_ASSERT, then the trap.
+    /// Pops the handle's pages, after waiting for them if nothing has, and empties the handle: an op on it afterwards,
+    /// or a second release, is an empty handle's (LLK_ASSERT, then the trap). An empty handle: LLK_ASSERT, then the trap.
     template <const Spec& S, class Buffer>
     static inline __attribute__((always_inline)) void release(const DeferredFront<S, Buffer>& h)
     {
-        LLK_ASSERT(holds(h), "a deferred handle released after it was moved from");
+        LLK_ASSERT(holds(h), "a deferred handle released after it was moved from or released");
         refuse_empty(h);
         if (holds(h))
         {
@@ -230,6 +234,8 @@ struct DeferredAccess
                 h.waited_ = true;
             }
             h.buffer_->pop_front(h.pages_);
+            h.buffer_ = nullptr; // empty, as a moved-from handle
+            h.pages_  = 0;
         }
     }
 };
@@ -303,7 +309,8 @@ template <class T>
 inline constexpr bool deferred_false = false;
 } // namespace detail
 
-/// Pops the handle's pages (unpack) once the unpackers have read them; waits for them first if no op has.
+/// Pops the handle's pages (unpack) once the unpackers have read them; waits for them first if no op has. Leaves the
+/// handle empty: an op on it afterwards, or a second release, traps (LLK_DEFERRED_EMPTY_TRAP) before any unpack or pop.
 template <const Spec& S, class Buffer>
 inline __attribute__((always_inline)) void release(const DeferredFront<S, Buffer>& h)
 {

@@ -17,8 +17,9 @@ LLK 2.0 deferred waits (``llk2/inc/common/compute_api/deferred.h``:
   a moved-from handle used by an op or released is an LLK_ASSERT, checked in the host run).
 - The order in the code: the unpack thread's build of add, matmul and reduce with
   handles issues the unpack configure, then the waits, then the first UNPACR; with
-  ``wait_front`` the waits come first. An op on a moved-from handle, asserts compiled
-  out, traps (ebreak) before any UNPACR.
+  ``wait_front`` the waits come first. An op on a moved-from or released handle,
+  asserts compiled out, traps (ebreak) before any UNPACR; a second release traps
+  before a second pop.
 
 No card, no simulator.
 """
@@ -203,7 +204,8 @@ def test_deferred_wait_refuse_on_device_compiler(case):
 
 def _events(listing, function):
     """In `function` of an objdump -dr listing, in address order: 'cfg' for the configure-once check (the load of
-    unpack_programmed_for), 'wait' for a call of buffer_wait, 'unpack' for an UNPACR, 'trap' for an ebreak."""
+    unpack_programmed_for), 'wait' for a call of buffer_wait, 'pop' for a call of buffer_pop, 'unpack' for an UNPACR,
+    'trap' for an ebreak."""
     events, inside = [], False
     for line in listing.splitlines():
         if line.endswith(">:"):
@@ -219,6 +221,8 @@ def _events(listing, function):
             events.append("cfg")
         elif re.search(r"R_RISCV_CALL\w*\s+buffer_wait", line):
             events.append("wait")
+        elif re.search(r"R_RISCV_CALL\w*\s+buffer_pop", line):
+            events.append("pop")
         elif "ttunpacr" in line:
             events.append("unpack")
     return events
@@ -260,3 +264,23 @@ def test_deferred_wait_empty_handle_traps_without_asserts(tmp_path, opt):
     events = _events(_order_listing(tmp_path, opt), "add_after_move")
     assert "trap" in events, f"no trap for an empty handle: {events}"
     assert "unpack" not in events[: events.index("trap")], f"an UNPACR before the trap: {events}"
+
+
+@needs_device_compiler
+@pytest.mark.parametrize("opt", ["-O2", "-O3"])
+def test_deferred_wait_released_handle_traps_without_asserts(tmp_path, opt):
+    """add on a released handle (use after pop), built without ENABLE_LLK_ASSERT: an ebreak, and no UNPACR before it."""
+    events = _events(_order_listing(tmp_path, opt), "add_after_release")
+    assert "trap" in events, f"no trap for a released handle: {events}"
+    assert "unpack" not in events[: events.index("trap")], f"an UNPACR before the trap: {events}"
+
+
+@needs_device_compiler
+@pytest.mark.parametrize("opt", ["-O2", "-O3"])
+def test_deferred_wait_double_release_traps_without_asserts(tmp_path, opt):
+    """A handle released twice, built without ENABLE_LLK_ASSERT: one pop, then an ebreak, and no second pop."""
+    events = _events(_order_listing(tmp_path, opt), "double_release")
+    assert events.count("pop") >= 1 and "trap" in events, f"{events}"
+    assert events.index("pop") < events.index("trap"), f"the trap before the first release's pop: {events}"
+    assert "pop" not in events[events.index("trap") :], f"a pop after the trap: {events}"
+    assert events.count("pop") == 1, f"a second pop for a released handle: {events}"
