@@ -1,11 +1,11 @@
 #!/bin/bash
-# twin1694.sh sends one picture-only device job: Flash 10 s text 1344x768, 6 forwards, seeds 44/42/43 following a
+# twin1694.sh sends one picture-only device job: Flash 10 s text 1344x768, 6 forwards, seeds 44, 42 and 43 following a
 # warm clip, on the tree of the landing head with the lane's build a29b7b89691c, through task 1686's job1686.sh as it
 # stands on the lane:
 #   fl1694-stock      key unset                           must equal task 1686's stock clips byte for byte
 #   fl1694-lofi-last  MINIMAX_H3_SDPA_LOFI_FORWARDS=6     must equal task 1686's lofi-last clips byte for byte
 # Both arms are one job: they share 570 s under one hold of the lane's lock (`ttp lock <box>`), the staging before
-# them in the same hold. Box order: yyz2-c21u08 first; yyz2-d30u08 only when the first box's lock stays busy 20 minutes.
+# them in the same hold. Box order: the `try_box` calls at the end; the second box only when the first one's lock stays busy 20 minutes.
 # No seconds rows are made or read. Nothing is sent twice: $D/state keeps the job's tag.
 #   twin1694.sh run       prep, lock, stage, job, fetch the records, verdict (start it with `ttp detach`)
 #   twin1694.sh prep      the prep alone (project host: the tree of the head and the two env files)
@@ -19,7 +19,7 @@ SHA=d9649bb06011aba0e8272a4565e38fc8c6602122; K=${SHA:0:12}; BK=a29b7b89691c
 PLAN=wmos-n243-f6-t-s44,mos-n243-f6-t-s44,mos-n243-f6-t-s42,mos-n243-f6-t-s43
 TREED="models tests tt_py_test_utils_common conftest.py pytest.ini"
 LABELS="fl1694-stock fl1694-lofi-last"
-# A lane is used only when its job1686.sh and drive_flash1686.py carry these sha256 prefixes. yyz2-d30u08 holds later copies
+# A lane is used only when its job1686.sh and drive_flash1686.py carry these sha256 prefixes. The second box holds later copies
 # (the soak step and two more arms; the flash step, the env file and the arm check of our two arms are the same)
 PINS_c21u08="99ba3c391c713149 10ea4856d613e49d "; PINS_d30u08="b1a47f79299f675d aad68daba3025356 "
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
