@@ -315,10 +315,10 @@ protected:
 
 // Internal hooks shared by the MPI context and the TTNN bindings. These act on the whole rank process.
 namespace rank_process {
-void install_termination_handler();
+void install_termination_handler(bool python_handles_stop = false);
 void set_world_rank(Rank rank);  // Cache MPI_COMM_WORLD rank for diagnostics during shutdown.
-// Log the first failure or STOP and exit this process immediately, without stack unwinding.
-[[noreturn]] void teardown(const std::string& reason);
+// During normal process exit, the caller already has the correct status and can finish its exit handlers.
+void teardown(const std::string& reason, bool already_exiting = false);
 }  // namespace rank_process
 
 }  // namespace tt::tt_metal::distributed::multihost

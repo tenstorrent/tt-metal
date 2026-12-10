@@ -123,7 +123,11 @@ def test_stop_at_ttrun(sig, command):
     """Ctrl-C or SIGTERM at tt-run while both ranks sit in a slow barrier: every rank enters teardown and the launcher returns 130 / 143."""
     r = run_case(
         f"cpp_stop_{sig.name}",
-        {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "8"},
+        (
+            {"PROBE_COLL": "disjoint_barriers"}
+            if command is mesh_cmd
+            else {"PROBE_COLL": "barrier_slow", "PROBE_SLOW_S": "8"}
+        ),
         DEADLINE_END,
         cmd=command(),
         launcher_signal=sig,
@@ -132,6 +136,10 @@ def test_stop_at_ttrun(sig, command):
     )
     fault_delivered(r)
     stopped_at_ttrun(r, sig)
+    if command is mesh_cmd:
+        for rank in (0, 1):
+            rank_saw(r, rank, "coll_barrier_enter")
+            rank_saw(r, rank, "close_done")
     clean(r)
 
 
@@ -211,6 +219,8 @@ def test_death_stops_the_job(scenario, signum, command):
     )
     ended(r)
     stopped_by(r, 1, f"killed by signal {signum}", 128 + signum)
+    if command is mesh_cmd:
+        rank_saw(r, 0, "close_done")
     tore_down(r, ranks=(0,))
     clean(r)
 

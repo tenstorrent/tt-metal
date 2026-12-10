@@ -1226,7 +1226,7 @@ void py_module(nb::module_& mod) {
         "becomes ``exit_code``. False when the job has no peers or the rank already failed.");
     mod.def(
         "teardown",
-        &rank_process::teardown,
+        [](const std::string& reason) { rank_process::teardown(reason); },
         nb::arg("reason"),
         "Exit with the recorded failure code or 128 + SIGTERM.");
     mod.def(
@@ -1246,6 +1246,7 @@ void py_module(nb::module_& mod) {
     mod.def(
         "install_termination_handler",
         &rank_process::install_termination_handler,
+        nb::arg("python_handles_stop") = false,
         "Reattach existing native rank handlers after Python configures its peer-exit hook.");
 
     // Initialize the distributed context

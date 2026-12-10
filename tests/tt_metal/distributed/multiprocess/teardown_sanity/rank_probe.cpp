@@ -219,6 +219,9 @@ void collectives(const DistributedContext& ctx, OperationTimeout timeout) {
         rank_control::checkpoint(weights_loaded, rank_control::CheckpointState::COMPLETED, "loaded \"weights\"\nready");
     } else if (COLL == "barrier" || COLL == "barrier_without_notify_handler") {
         timed("coll_barrier", barrier);
+    } else if (COLL == "disjoint_barriers") {
+        auto other = ctx.duplicate();
+        timed("coll_barrier", [&] { (rank == 0 ? ctx : *other).barrier(); });
     } else if (COLL == "barrier_skip") {
         if (is_victim()) {
             mark("coll_skip: victim skips the barrier, sleeps 10 s");
@@ -405,7 +408,13 @@ int main(int argc, char** argv) {
     // ---- the collectives section: the fault lands here by default ----
     maybe_fault("after_open");
     touch("coll_ready");
-    collectives(ctx, options.operation_timeout);
+    try {
+        collectives(ctx, options.operation_timeout);
+    } catch (const std::exception&) {
+        if (!job_stop::stop_signal_seen()) {
+            throw;
+        }
+    }
 
     auto t_close = std::chrono::steady_clock::now();
     mark("close_enter");
@@ -419,6 +428,9 @@ int main(int argc, char** argv) {
     mark(
         "close_done dt=" +
         std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - t_close).count()));
+    if (job_stop::stop_signal_seen()) {
+        return 128 + SIGTERM;
+    }
     timed("barrier_close", [&] { ctx.barrier(); });
     if (SCENARIO == "slow_exit" && is_victim()) {
         const double slow = std::stod(env("PROBE_SLOW_S", "8"));
