@@ -180,21 +180,10 @@ class SpeedrunSchedulerConfig:
         )
 
 
-class PipelineParallelHostConfig:
-    """Host-side representation of pipeline-parallel configuration.
-
-    Parsed from YAML under multihost_config.pipeline_parallel_config.
-    """
-
-    def __init__(self, cfg: dict):
-        self.num_blocks = int(cfg.get("num_blocks", 0))
-        self.blocks_per_rank = {int(k): int(v) for k, v in dict(cfg.get("blocks_per_rank", {})).items()}
-
-
 class MultiHostConfig:
     """Configuration for multihost (multi-process) execution.
 
-    Captures transport and optional pipeline-parallel settings.
+    Captures transport settings.
     """
 
     def __init__(self, yaml_config: Union[dict, str]):
@@ -208,9 +197,6 @@ class MultiHostConfig:
         self.num_workers = int(mh.get("num_workers", 1))
         # Keep as lowercase string to avoid importing native enums here
         self.socket_type = str(mh.get("socket_type", "mpi")).strip().lower()
-
-        pp_cfg = mh.get("pipeline_parallel_config")
-        self.pipeline_parallel_config = PipelineParallelHostConfig(pp_cfg) if isinstance(pp_cfg, dict) else None
 
 
 def yaml_deep_update(original: dict, updates: dict) -> dict:
@@ -303,12 +289,3 @@ def get_model_config(
     model_config = TransformerConfig(model_config)
 
     return model_config
-
-
-def resolve_multihost_config(yaml_config: dict) -> MultiHostConfig:
-    """Multihost config of a full training config: the YAML that ``training_config.multihost_config`` points to,
-    or an empty (disabled) config if it is not set."""
-    tc = yaml_config.get("training_config", {})
-    if "multihost_config" in tc:
-        return MultiHostConfig(load_config(tc["multihost_config"]))
-    return MultiHostConfig({})

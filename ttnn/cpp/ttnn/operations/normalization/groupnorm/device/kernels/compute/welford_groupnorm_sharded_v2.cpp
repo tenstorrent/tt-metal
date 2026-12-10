@@ -140,19 +140,44 @@ void kernel_main() {
 #endif
     DataflowBuffer dfb_eps(dfb_eps_id);
     DataflowBuffer dfb_ex2pe(dfb_ex2pe_id);
-    DataflowBuffer dfb_ex2pe_fp32(dfb_ex2pe_fp32_id);
     DataflowBuffer dfb_ex_global(dfb_ex_global_id);
+#ifdef FP32_SFPU_NORMALIZER
+    DataflowBuffer dfb_ex2pe_fp32(dfb_ex2pe_fp32_id);
     DataflowBuffer dfb_ex_global_fp32(dfb_ex_global_fp32_id);
+#else
+    auto& dfb_ex2pe_fp32 = dfb_ex2pe;
+    auto& dfb_ex_global_fp32 = dfb_ex_global;
+#endif
     DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
 #ifdef FUSE_GAMMA
     DataflowBuffer dfb_gamma(dfb_gamma_id);
 #endif
     DataflowBuffer dfb_in(dfb_in_id);
+#ifdef WELFORD_FP32_ALIAS
     DataflowBuffer dfb_in_welford(dfb_in_welford_id);
-    const DataflowBuffer dfb_in0_welford(dfb_in0_welford_id);
+#else
+    auto& dfb_in_welford = dfb_in;
+#endif
     DataflowBuffer dfb_input_mask(dfb_input_mask_id);
     DataflowBuffer dfb_x(dfb_x_id);
     DataflowBuffer dfb_xmm(dfb_xmm_id);
+#ifdef TILIZE_IN
+#ifdef READER_REPACK
+    DataflowBuffer dfb_in_rm(dfb_repack_id);
+#else
+    // #61259 tilizes from the welford fp32 alias when it is active; the object must name the same buffer.
+    DataflowBuffer dfb_in_rm(welford_fp32_alias ? dfb_in0_welford_id : dfb_in0_id);
+#ifdef WELFORD_FP32_ALIAS
+    DataflowBuffer dfb_in0(dfb_in0_id);
+#endif
+#endif
+#endif
+#ifdef UNTILIZE_OUT
+    DataflowBuffer write_dfb(dfb_untilize_in_id);
+    DataflowBuffer dfb_untilize_out(dfb_untilize_out_id);
+#else
+    DataflowBuffer write_dfb(dfb_out0_id);
+#endif
 
 // tilize input from RM to tile layout
 #ifdef TILIZE_IN
@@ -166,10 +191,16 @@ void kernel_main() {
         dfb_in_id,
         compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
         compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
-        compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(per_core_M);
+        compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+        dfb_in_rm, dfb_in, per_core_M);
 #else
     constexpr std::uint32_t dfb_in_rm_id = welford_fp32_alias ? dfb_in0_welford_id : dfb_in0_id;
     compute_kernel_hw_startup(dfb_in_rm_id, dfb_in_rm_id, dfb_in_id);
+#ifdef WELFORD_FP32_ALIAS
+    // Mirror the reader's in0 shard push onto the self-loop fp32 alias that tilize pops, then drain in0.
+    dfb_in_rm.reserve_back(per_core_MN);
+    dfb_in_rm.push_back(per_core_MN);
+#endif
     compute_kernel_lib::tilize<
         per_core_N,
         dfb_in_rm_id,
@@ -177,7 +208,11 @@ void kernel_main() {
         compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
         compute_kernel_lib::tilize_config::WaitMode::NoWait,
         compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure,
-        compute_kernel_lib::tilize_config::Fp32Mode::Lossless>(per_core_M);
+        compute_kernel_lib::tilize_config::Fp32Mode::Lossless>(dfb_in_rm, dfb_in, per_core_M);
+#ifdef WELFORD_FP32_ALIAS
+    dfb_in0.wait_front(per_core_MN);
+    dfb_in0.pop_front(per_core_MN);
+#endif
 #endif  // READER_REPACK
     dfb_in.wait_front(per_core_MN);
     if constexpr (welford_fp32_alias) {
@@ -657,7 +692,6 @@ void kernel_main() {
 #else
                 auto write_dfb_id = dfb_out0_id;
 #endif
-                DataflowBuffer write_dfb(static_cast<uint16_t>(write_dfb_id));
                 write_dfb.reserve_back(1);
                 tile_regs_wait();
 #ifndef UNTILIZE_OUT
@@ -716,6 +750,7 @@ void kernel_main() {
         dfb_untilize_out_id,
         compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
         compute_kernel_lib::untilize_config::WaitMode::WaitUpfront,
-        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(per_core_M);
+        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+        write_dfb, dfb_untilize_out, per_core_M);
 #endif
 }
