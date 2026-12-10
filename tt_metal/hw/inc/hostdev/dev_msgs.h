@@ -428,6 +428,9 @@ struct l1_ecc_halt_slot_t {
 // Host-written and device-written fields occupy separate 32-bit words to avoid RMW races.
 constexpr uint32_t QUIESCE_CTRL_NONE = 0;
 constexpr uint32_t QUIESCE_CTRL_NEXT_OP = 0x51550001u;
+// Escapes host-dependent debug waits (DEVICE_PRINT / device profiler DRAM buffer full) without
+// parking the tile yet, so in-flight workers finish and ack dispatch during Phase 1.
+constexpr uint32_t QUIESCE_CTRL_DRAIN_DEBUG = 0x51550002u;
 constexpr uint32_t QUIESCE_STATUS_UNINIT = 0;
 constexpr uint32_t QUIESCE_STATUS_RUNNING = 0x51551001u;
 constexpr uint32_t QUIESCE_STATUS_QUIESCED = 0x5155DEADu;

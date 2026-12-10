@@ -16,6 +16,7 @@
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/experimental/context/metal_env.hpp>
 #include <tt-metalium/experimental/device_quiesce.hpp>
+#include <tt-metalium/experimental/mock_device/mock_device.hpp>
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
@@ -866,6 +867,24 @@ TEST(QuasarDeviceQuiesceExplicitEnvTest, ReopensAfterQuiesceWithoutRegisteredEnv
 
     // ~MetalEnv() must have torn down the adopted MetalContext cleanly.
     EXPECT_FALSE(MetalContext::instance_exists(DEFAULT_CONTEXT_ID));
+}
+
+TEST(QuasarDeviceQuiesceExplicitEnvTest, MeshOwnedContextExplicitCloseThenDestroyIsSafe) {
+    // Non-Quasar mock MetalEnv without get_system_mesh(): open_mesh_device creates a mesh-owned
+    // MetalContext that close() destroys; ~MeshDevice() then invokes close_impl() a second time
+    // and must not dereference the destroyed MetalContext.
+    MetalEnv mock_env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
+    auto mesh = distributed::MeshDevice::open_mesh_device(
+        mock_env, distributed::MeshDeviceConfig(distributed::MeshShape{1, 1}));
+    const ContextId context_id = mesh->impl().get_context_id();
+    ASSERT_TRUE(MetalContext::instance_exists(context_id));
+
+    EXPECT_TRUE(mesh->close());
+    EXPECT_FALSE(MetalContext::instance_exists(context_id));
+
+    // Destroying mesh invokes close_impl() again after MetalContext was destroyed.
+    mesh.reset();
+    EXPECT_FALSE(MetalContext::instance_exists(context_id));
 }
 
 TEST_F(QuasarDeviceQuiesceMultiCQFixture, MultiCQConcurrentReadsStopWithoutDeadlockAndDeferPinRelease) {

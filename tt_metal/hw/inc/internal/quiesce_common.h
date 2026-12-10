@@ -18,7 +18,9 @@ FORCE_INLINE volatile tt_l1_ptr quiesce_msg_t* quiesce_slot() {
         static_cast<std::uintptr_t>(MEM_L1_UNCACHED_BASE) + static_cast<std::uintptr_t>(MEM_QUIESCE_BASE));
 }
 
-FORCE_INLINE bool quiesce_requested() { return quiesce_slot()->control != QUIESCE_CTRL_NONE; }
+FORCE_INLINE bool quiesce_requested() { return quiesce_slot()->control == QUIESCE_CTRL_NEXT_OP; }
+FORCE_INLINE bool quiesce_debug_escape_requested() { return quiesce_slot()->control != QUIESCE_CTRL_NONE; }
 #else
 constexpr FORCE_INLINE bool quiesce_requested() { return false; }
+constexpr FORCE_INLINE bool quiesce_debug_escape_requested() { return false; }
 #endif

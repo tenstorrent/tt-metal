@@ -531,6 +531,9 @@ private:
             // reserve a one-alignment-unit gap and wait until the ring has room for the WHOLE message
             // before writing any of it.
             while (true) {
+                if (quiesce_requested()) {
+                    return;
+                }
                 // Free space that keeps wp != rp. When wp == rp the ring is empty (whole ring free).
                 uint32_t free;
                 if (dram_read_pointer == dram_write_pointer) {

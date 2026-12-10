@@ -387,7 +387,7 @@ __attribute__((noinline)) void signal_host_buffer_full(uint32_t control_buffer_i
         internal_::risc_context_switch(false);
 #endif
     } while (profiler_control_buffer[control_buffer_index_for_dram] == DRAM_PROFILER_ADDRESS_STALLED &&
-             !quiesce_requested());
+             !quiesce_debug_escape_requested());
 }
 
 // do_accumulate is runtime (not template) so dispatch cores (false=classic finish) and workers (true) share one fn,

@@ -1240,8 +1240,12 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
 
     // Shut down the CQ first so dispatch_s sends TERMINATE to the profiler core with the
     // final buffer; the push kernel, receiver thread, and callbacks must still be alive.
-    const auto quiesce_state = metal_context().quiesce_context_state();
-    const bool skip_quiesce_hw = metal_context().skip_hw_teardown_after_quiesce();
+    // A normal first close of a mesh-owned context calls MetalContext::destroy_instance(), so
+    // ~MeshDevice()'s repeated close_impl() must only query quiesce state while the context lives.
+    const auto quiesce_state = MetalContext::instance_exists(context_id_)
+                                   ? MetalContext::instance(context_id_).quiesce_context_state()
+                                   : MetalContext::QuiesceContextState::None;
+    const bool skip_quiesce_hw = (quiesce_state != MetalContext::QuiesceContextState::None);
     const bool keep_dma_pinned_on_timeout = (quiesce_state == MetalContext::QuiesceContextState::QuiesceTimedOut);
 
     if (is_initialized()) {

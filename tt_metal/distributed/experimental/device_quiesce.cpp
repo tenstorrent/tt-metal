@@ -212,12 +212,8 @@ QuiesceResult quiesce_for_soft_reset(distributed::MeshDevice& mesh_device, const
     std::vector<MemoryPin> deferred_memory_pins = mesh_impl.stop_command_queue_readers_for_quiesce();
 
     std::unordered_set<tt_cxy_pair> parked_cores;
-
-    // -------------------------------------------------------------------------
-    // Phase 1: Drain & park Fast Dispatch cores at a clean op boundary
-    // -------------------------------------------------------------------------
+    std::vector<QuiesceCoreTarget> phase1_targets;
     if (ctx.device_manager()->is_dispatch_firmware_active()) {
-        std::vector<QuiesceCoreTarget> phase1_targets;
         for (auto* dev : local_devices) {
             if (!dev->is_mmio_capable()) {
                 continue;
@@ -233,38 +229,8 @@ QuiesceResult quiesce_for_soft_reset(distributed::MeshDevice& mesh_device, const
                 }
             }
         }
-
-        // Each CQ on each chip stops independently at its next program boundary.
-        for (const auto& target : phase1_targets) {
-            write_quiesce_control(ctx, target, dev_msgs::QUIESCE_CTRL_NEXT_OP);
-        }
-
-        std::vector<QuiesceCoreDiagnostic> unquiesced;
-        if (!poll_until_all_quiesced(ctx, phase1_targets, deadline, unquiesced)) {
-            ctx.set_quiesce_context_state(MetalContext::QuiesceContextState::QuiesceTimedOut);
-            quarantine_memory_pins_until_exit(deferred_memory_pins);
-            mesh_impl.abandon_profilers_for_quiesce(/*keep_dma_pinned=*/true);
-            ctx.detach_debug_servers_for_quiesce();
-            log_warning(
-                tt::LogMetal,
-                "quiesce_for_soft_reset() timed out in Phase 1 (dispatch drain) with {} unquiesced core(s).",
-                unquiesced.size());
-            return QuiesceResult{
-                .status = QuiesceStatus::TimedOutInDispatch,
-                .elapsed = elapsed_since(start_time),
-                .unquiesced_cores = std::move(unquiesced),
-            };
-        }
     }
 
-    // -------------------------------------------------------------------------
-    // Phase 1.5: Shut down RT/streaming profilers
-    // -------------------------------------------------------------------------
-    mesh_impl.shutdown_profilers_for_quiesce();
-
-    // -------------------------------------------------------------------------
-    // Phase 2: Park all TENSIX workers + any remaining booted DISPATCH tiles
-    // -------------------------------------------------------------------------
     std::vector<QuiesceCoreTarget> phase2_targets;
     for (auto* dev : local_devices) {
         const auto& soc_desc = cluster.get_soc_desc(dev->id());
@@ -300,6 +266,50 @@ QuiesceResult quiesce_for_soft_reset(distributed::MeshDevice& mesh_device, const
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Phase 1: Drain & park Fast Dispatch cores at a clean op boundary
+    // -------------------------------------------------------------------------
+    if (!phase1_targets.empty()) {
+        // Release worker debug backpressure (DEVICE_PRINT / device profiler buffer full waits)
+        // before waiting for dispatch to drain in-flight workers, without parking workers yet so
+        // any program already dispatched still finishes and acks cleanly.
+        for (const auto& target : phase2_targets) {
+            if (target.prog_type == HalProgrammableCoreType::TENSIX) {
+                write_quiesce_control(ctx, target, dev_msgs::QUIESCE_CTRL_DRAIN_DEBUG);
+            }
+        }
+
+        // Each CQ on each chip stops independently at its next program boundary.
+        for (const auto& target : phase1_targets) {
+            write_quiesce_control(ctx, target, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+        }
+
+        std::vector<QuiesceCoreDiagnostic> unquiesced;
+        if (!poll_until_all_quiesced(ctx, phase1_targets, deadline, unquiesced)) {
+            ctx.set_quiesce_context_state(MetalContext::QuiesceContextState::QuiesceTimedOut);
+            quarantine_memory_pins_until_exit(deferred_memory_pins);
+            mesh_impl.abandon_profilers_for_quiesce(/*keep_dma_pinned=*/true);
+            ctx.detach_debug_servers_for_quiesce();
+            log_warning(
+                tt::LogMetal,
+                "quiesce_for_soft_reset() timed out in Phase 1 (dispatch drain) with {} unquiesced core(s).",
+                unquiesced.size());
+            return QuiesceResult{
+                .status = QuiesceStatus::TimedOutInDispatch,
+                .elapsed = elapsed_since(start_time),
+                .unquiesced_cores = std::move(unquiesced),
+            };
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 1.5: Shut down RT/streaming profilers
+    // -------------------------------------------------------------------------
+    mesh_impl.shutdown_profilers_for_quiesce();
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Park all TENSIX workers + any remaining booted DISPATCH tiles
+    // -------------------------------------------------------------------------
     for (const auto& target : phase2_targets) {
         write_quiesce_control(ctx, target, dev_msgs::QUIESCE_CTRL_NEXT_OP);
     }

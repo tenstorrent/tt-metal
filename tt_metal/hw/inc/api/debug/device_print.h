@@ -22,7 +22,7 @@
 #if !defined(ENV_LLK_INFRA)
 #include "risc_common.h"
 #include "internal/quiesce_common.h"
-FORCE_INLINE bool device_print_quiesce_requested() { return quiesce_requested(); }
+FORCE_INLINE bool device_print_quiesce_requested() { return quiesce_debug_escape_requested(); }
 #else
 constexpr FORCE_INLINE bool device_print_quiesce_requested() { return false; }
 #endif
