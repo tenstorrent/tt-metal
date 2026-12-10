@@ -8,7 +8,6 @@ from ttml.common.config import (
     load_config,
     DeviceConfig,
     TransformerConfig,
-    resolve_multihost_config,
 )
 from ttml.common.utils import round_up_to_tile
 from ttml.models.nanogpt import NanoGPT, NanoGPTConfig
@@ -64,7 +63,6 @@ class TransformerModelFactory:
         else:
             self.transformer_config = TransformerConfig(load_config(tc["model_config"]))
 
-        self.multihost_config = resolve_multihost_config(yaml_config)
         self.model_type = self.transformer_config.model_type
 
     def _create_gpt2(self):
@@ -141,17 +139,6 @@ class TransformerModelFactory:
                 lcfg.low_freq_factor = self.transformer_config.low_freq_factor
             if self.transformer_config.original_context_length:
                 lcfg.original_context_length = self.transformer_config.original_context_length
-
-        # Pipeline-parallel config (optional, under multihost_config)
-        mh = self.multihost_config
-        if mh.pipeline_parallel_config:
-            # Build PP config object
-            pp = ttml.models.distributed.pipeline_parallel.llama.PipelineParallelConfig()
-            pp.num_blocks = mh.pipeline_parallel_config.num_blocks
-            pp.blocks_per_rank = mh.pipeline_parallel_config.blocks_per_rank
-            return ttml.models.distributed.pipeline_parallel.llama.create_llama_model(
-                lcfg, pp, self.device_config.enable_tp
-            )
 
         if self.device_config.enable_tp:
             return ttml.models.distributed.llama.create_llama_model(lcfg)
