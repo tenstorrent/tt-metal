@@ -1,5 +1,5 @@
 {
- "source": "Mistral-Large-4 sc1_4x4 launcher leg (7680 tokens, cut 35, scaled-fp8 KV) on bh-glx-120-b08u08 (130 W), 2026-12-10: clean run at 517819e35c0 + the KV error bar change; nrmse_max = 1.25 x max clean NRMSE, gain = clean range +/- 0.01",
+ "source": "Mistral-Large-4 sc1_4x4 launcher leg (7680 tokens, cut 35, scaled-fp8 KV) on bh-glx-120-b08u08 (130 W), 2026-12-10: two clean runs (517819e35c0 + the KV error bar change, and c320b136fc4), bit-identical KV error values; nrmse_max = 1.25 x max clean NRMSE, gain = clean range +/- 0.01",
  "layers": {
   "0": {"nope": {"nrmse_max": 0.0327, "gain": [0.9891, 1.0092]}, "pe": {"nrmse_max": 0.0078, "gain": [0.9927, 1.0128]}},
   "1": {"nope": {"nrmse_max": 0.0381, "gain": [0.9832, 1.0033]}, "pe": {"nrmse_max": 0.0122, "gain": [0.9873, 1.0074]}},
