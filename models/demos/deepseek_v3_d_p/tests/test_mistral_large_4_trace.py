@@ -118,11 +118,17 @@ MAX_NOPE_ROPE_ABS = 0.0  # a NoPE layer caches a zero rotated key, as the trace 
 MIN_SELECTION_OVERLAP = 0.96  # device 0.96823 (layer 1) .. 0.98569; oracle 0.9777 (1) .. 0.9963 (39: 0.9775 / 0.9865)
 MIN_EXPERT_AGREEMENT = 0.975  # device 0.98206 (layer 35) .. 0.99596; oracle 0.9872 (35) .. 0.9971
 
-# Precision (5nmd.4.8): PCC is the structural sanity gate above; NRMSE and the fitted gain <device, trace> /
-# <trace, trace> are the scale-sensitive gates PCC cannot be (both from the shared windowed_errors). The update's NRMSE
-# varies 0.016 .. 0.120 over the layers, so each layer is held to its own clean value (repeats are bit-identical on
-# one host) with UPDATE_NRMSE_HEADROOM for other hosts; a global bar at the worst layer would pass an SSMax fault that
-# lifts layer 35 from 0.071 to 0.108. The gains are bands around 1, as wide as the clean spread allows.
+# Precision and scale regression bounds (5nmd.4.8), beside PCC, the structural sanity gate above: NRMSE and the fitted
+# gain <device, trace> / <trace, trace> (the shared windowed_errors definitions). Their detection argument is the one
+# PCC is blind to, a uniform scale: on layer 35's update, injected on device, x0.95 / x1.05 move the gain to 0.945 /
+# 1.041 and fail UPDATE_GAIN_BAND while every PCC, overlap and expert bound passes; x0.97 / x1.03 pass every gate
+# (the clean gain spread, 0.968 .. 1.019, limits the band). The faults measured so far (zero LeRoPE alpha, SSMax
+# terms from chunk-local positions) also fail an existing PCC, overlap or expert bound.
+# The update's NRMSE is bounded per layer, at its own clean value (bit-identical repeats on one host) times
+# UPDATE_NRMSE_HEADROOM for other hosts: tighter against drift than one bar at the worst layer (0.120), at the cost of
+# refreshing the table after any numerics change to a layer: a full sweep of all 72 rows (about 13 device minutes,
+# 67 of them in the slow tier), each value read from the row's log line "layer L vs trace (...): ... update_nrmse V"
+# and rounded to 4 decimals.
 CLEAN_UPDATE_NRMSE = (
     0.0158, 0.0193, 0.0350, 0.0161, 0.0328, 0.0374, 0.0388, 0.0641,  # 0..7
     0.0824, 0.0980, 0.0850, 0.0657, 0.0608, 0.0653, 0.0855, 0.1046,  # 8..15
@@ -138,8 +144,8 @@ UPDATE_NRMSE_HEADROOM = 1.25
 UPDATE_GAIN_BAND = (0.95, 1.04)  # clean 0.968 (layer 26) .. 1.019 (layer 13)
 MAX_LATENT_NRMSE = 0.017  # clean 0.007 .. 0.0136 (layer 10)
 LATENT_GAIN_BAND = (0.988, 1.012)  # clean 0.9927 (layer 15) .. 1.0044 (layer 8)
-MAX_ROPE_NRMSE = 0.010  # clean 0.0055 .. 0.0076; zero LeRoPE alpha 1.07 (layer 1)
-ROPE_GAIN_BAND = (0.995, 1.005)  # clean 0.9993 .. 1.0027; zero LeRoPE alpha 0.43
+MAX_ROPE_NRMSE = 0.010  # clean 0.0055 .. 0.0076
+ROPE_GAIN_BAND = (0.995, 1.005)  # clean 0.9993 .. 1.0027
 
 # Per-layer regression bounds where a layer's device value sits under the bound above: each is its device value
 # (.2.20 / .2.23 sweeps, 7680 rows) floored to 4 decimals. They are snapshot regression bounds with effectively zero

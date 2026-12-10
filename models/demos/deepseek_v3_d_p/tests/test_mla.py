@@ -1611,9 +1611,10 @@ def test_mla_single_shot_nope_and_rope_layers_share_ring_buffers(mesh_device, de
 _SSMAX_LEROPE_Q_GATE = "SSMax/LeRoPE query"
 # Worst head's relative error norm allowed, per part of the query. Clean device values are in the test's log.
 SSMAX_LEROPE_QUERY_MAX_REL_ERROR = 0.03
-# The attention output's (most NRMSE, largest |gain - 1|) against the reference, per case (5nmd.4.8): clean NRMSE
-# 0.032 (reduced rows) and 0.053 (ml4), gain 1.006 .. 1.008. SSMax terms from chunk-local positions give 0.050 and
-# 0.114 (gain 0.956) while the output PCC stays at 0.9988 / 0.9940, above the 0.98 gate.
+# The attention output's (most NRMSE, largest |gain - 1|) against the reference, per case (5nmd.4.8): precision and
+# scale regression bounds beside the 0.98 PCC gate, which a uniform scale cannot move. Clean NRMSE 0.032 (reduced
+# rows) and 0.053 (ml4), gain 1.006 .. 1.008. SSMax terms from chunk-local positions (the query gate's fault) also
+# fail them: 0.050 and 0.114, gain 0.956.
 SSMAX_LEROPE_OUTPUT_PRECISION = {"reduced": (0.04, 0.02), "ml4": (0.07, 0.02)}
 
 

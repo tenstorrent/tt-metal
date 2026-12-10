@@ -83,7 +83,8 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
 RECALL_GATE = 0.95
 SCORE_PCC_GATE = 0.98
 OUTPUT_PCC_GATE = 0.98
-# Score NRMSE against the oracle (5nmd.4.8): clean 0.037 .. 0.042; the three faults below 0.45 .. 1.42. The scores'
+# Score NRMSE against the oracle (5nmd.4.8), a precision regression bound beside score PCC: clean 0.037 .. 0.042; the
+# three faults below (which fail score PCC first) 0.45 .. 1.42. The scores'
 # fitted gain is only logged: it sits at 0.971 .. 0.973 on every clean row, and top-k is unchanged by a uniform
 # positive scale. The attention output's NRMSE is logged here; its precision is gated by test_mla's ML4 rows.
 SCORE_NRMSE_GATE = 0.06
