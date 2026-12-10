@@ -16,6 +16,7 @@ import torch
 
 import ttnn
 
+from ...layers.conv2d import configure_conv2d
 from ...parallel.config import Flux2VaeParallelConfig
 from ...parallel.manager import CCLManager
 from ...utils import cache, tensor
@@ -36,6 +37,15 @@ WARM_REFERENCES = ((2048, 2048), (1024, 1008), (64, 64))
 
 # Larger encoder GroupNorm blocks (e.g. 95 rows for a 1600x912 reference) collide with the pipeline's resident L1.
 GROUP_NORM_MAX_BLOCK_ROWS = 64
+# Decoder conv DRAM slices by mesh shape and per-device input (h, w, in, out); conv2d picks the others' slicing
+DECODER_SLICE_PARAMS = {mesh_shape: {(130, 258, 512, 512): 2} for mesh_shape in ((4, 8), (4, 2))}
+
+
+class KleinVaeDecoder(Flux2VaeDecoder):
+    """Flux2VaeDecoder with conv2d's own slicing: Klein decodes only its served sizes, which the pipeline's warm-up
+    decodes, so the per-size programs are all built there."""
+
+    fixed_slice_hw_per_level = None
 
 
 class ReferenceVaeEncoder(Flux2VaeEncoder):
@@ -123,7 +133,8 @@ class Flux3KleinVae:
             return module
 
         parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=None, h_axis=h_axis, w_axis=tp_axis)
-        self._decoder = Flux2VaeDecoder(parallel_config=parallel, use_conv3d=False, **common)
+        self._decoder = KleinVaeDecoder(parallel_config=parallel, use_conv3d=False, **common)
+        configure_conv2d(self._decoder, slice_params=DECODER_SLICE_PARAMS)
         # Their own cache subfolders: a cache of B's earlier decoder ("vae") or encoders has other parameter names
         load(self._decoder, parallel, "vae_decoder")
         self._decoder.warm_sdpa((size, size) for size in sizes)
