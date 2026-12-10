@@ -47,6 +47,7 @@ from helpers.llk_params import (
     EltwiseBinaryReuseDestType,
     MathFidelity,
     MathOperation,
+    Transpose,
 )
 from helpers.tile_constants import MAX_TILE_ELEMENTS
 from helpers.tilize_untilize import tilize_block, untilize_block
@@ -753,6 +754,44 @@ def test_a_multi_tile_integer_matmul_is_exact():
         dest_acc=True,
     )
     assert torch.equal(_untilize_grid(out.flatten(), rt * 32, ct * 32), a @ b)
+
+
+def test_a_transposed_srcA_matmul_transposes_each_b_tile_in_place():
+    """The kernel transposes every B tile where it sits, which is not B.T.
+
+    A non-square tile grid, so transposing the tiles' positions as well would
+    not even fit, and an exact Int32 Dest, so a wrong element shows."""
+    torch.manual_seed(0)
+    rt, ct, kt = 2, 3, 4
+    a = torch.randint(-127, 128, (rt * 32, kt * 32)).float()
+    b = torch.randint(-127, 128, (kt * 32, ct * 32)).float()
+    out = MatmulGolden(MathFidelity.LoFi, Transpose.Yes, arch=QUASAR).run(
+        [_tilize_grid(a), _tilize_grid(b)],
+        DataFormat.Int8,
+        DataFormat.Int32,
+        layout=MatmulLayout(rt_dim=rt, ct_dim=ct, kt_dim=kt),
+        dest_acc=True,
+    )
+    # (k, row, c, col) -> (k, col, c, row) transposes each tile, not the grid.
+    b_tiles_transposed = (
+        b.reshape(kt, 32, ct, 32).transpose(1, 3).reshape(kt * 32, ct * 32)
+    )
+    got = _untilize_grid(out.flatten(), rt * 32, ct * 32)
+    assert torch.equal(got, a @ b_tiles_transposed)
+    assert not torch.equal(got, a @ b)
+
+
+def test_matmul_transpose_takes_the_enum_not_its_truthiness():
+    """Transpose.No is truthy, so a plain ``if`` would transpose it too."""
+    a = torch.arange(1.0, 32 * 32 + 1).reshape(32, 32) % 7 - 3
+    b = torch.arange(1.0, 32 * 32 + 1).reshape(32, 32) % 5 - 2
+    out = MatmulGolden(MathFidelity.HiFi4, Transpose.No, arch=QUASAR).run(
+        [_tilize(a), _tilize(b)],
+        DataFormat.Float32,
+        DataFormat.Float32,
+        dest_acc=True,
+    )
+    assert torch.equal(_untilize(out.flatten()), a @ b)
 
 
 def test_matmul_k_tiles_are_outermost_and_only_the_first_write_replaces():

@@ -11,7 +11,12 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING, ClassVar, Union
 
-from helpers.llk_params import EltwiseBinaryReuseDestType, MathFidelity, MathOperation
+from helpers.llk_params import (
+    EltwiseBinaryReuseDestType,
+    MathFidelity,
+    MathOperation,
+    Transpose,
+)
 
 if TYPE_CHECKING:
     from .arch import ArchProfile
@@ -58,10 +63,12 @@ class MatmulSpec:
     """``Op.Matmul``."""
 
     math_fidelity: MathFidelity
+    #: The kernel's ``UNPACK_TRANS_FACES``: every B tile transposed in SrcA.
+    transpose_srcA: Transpose = Transpose.No
     OP: ClassVar[Op] = Op.Matmul
 
     def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
-        return pipeline(self.math_fidelity, arch=arch)
+        return pipeline(self.math_fidelity, self.transpose_srcA, arch=arch)
 
 
 @dataclass(frozen=True)

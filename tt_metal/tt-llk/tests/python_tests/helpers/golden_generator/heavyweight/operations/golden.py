@@ -27,7 +27,12 @@ from typing import (
 import torch
 from helpers.data_format_inference import effective_dest_acc
 from helpers.format_config import DataFormat
-from helpers.llk_params import DestAccumulation, PackerReluType, StochasticRounding
+from helpers.llk_params import (
+    DestAccumulation,
+    PackerReluType,
+    StochasticRounding,
+    Transpose,
+)
 from helpers.tile_constants import MAX_FACE_R_DIM, MAX_NUM_FACES, MAX_TILE_ELEMENTS
 
 from ..data_transfer_blocks import PackEdgeMask
@@ -220,6 +225,7 @@ class Golden:
         into: Slot,
         index: int,
         src_format: Optional[DataFormat],
+        transpose: Transpose,
     ) -> Step:
         """One unpack step, L1 -> `register`."""
         l1_format = cfg.in_formats[index]
@@ -231,9 +237,14 @@ class Golden:
         }[register]
 
         def run(regs: Registers) -> None:
-            regs[into] = unpack(regs[source], l1_format, fmt, **cfg.geometry)
+            regs[into] = unpack(
+                regs[source], l1_format, fmt, transpose=transpose, **cfg.geometry
+            )
 
-        return Step(f"l1_to_{register}({source})", run, reads=(source,), writes=(into,))
+        name = f"l1_to_{register}({source})"
+        if transpose == Transpose.Yes:
+            name += ".T"
+        return Step(name, run, reads=(source,), writes=(into,))
 
     def _dest_to_register(
         self,
@@ -265,9 +276,12 @@ class Golden:
         into: Slot = Reg.SRC_A,
         index: int = 0,
         src_format: Optional[DataFormat] = None,
+        transpose: Transpose = Transpose.No,
     ) -> Step:
         """Unpack the L1 buffer in `source` into srcA."""
-        return self._l1_to_register(cfg, Reg.SRC_A, source, into, index, src_format)
+        return self._l1_to_register(
+            cfg, Reg.SRC_A, source, into, index, src_format, transpose
+        )
 
     def l1_to_srcB(
         self,
@@ -276,9 +290,12 @@ class Golden:
         into: Slot = Reg.SRC_B,
         index: int = 1,
         src_format: Optional[DataFormat] = None,
+        transpose: Transpose = Transpose.No,
     ) -> Step:
         """Unpack the L1 buffer in `source` into srcB."""
-        return self._l1_to_register(cfg, Reg.SRC_B, source, into, index, src_format)
+        return self._l1_to_register(
+            cfg, Reg.SRC_B, source, into, index, src_format, transpose
+        )
 
     def l1_to_srcS(
         self,

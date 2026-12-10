@@ -43,7 +43,9 @@ from helpers.llk_params import (
     MathOperation,
     PackerReluType,
     StochasticRounding,
+    Transpose,
 )
+from helpers.tilize_untilize import untilize_block
 
 QUASAR = QuasarDataTransferBlocks()
 WORMHOLE = WormholeDataTransferBlocks()
@@ -175,6 +177,53 @@ def test_float32_into_srcs_keeps_every_bit(dest_acc):
 )
 def test_srcs_storage_format(l1_format, dest_acc, expected):
     assert QUASAR.srcs_format(l1_format, dest_acc) == expected
+
+
+# ---------------------------------------------------------------------------
+# Unpack transpose
+
+# Float16 holds every integer below 2048 exactly, so the values double as their
+# own L1 positions.
+
+
+def _unpack_with(transpose, tile_count=1):
+    values = torch.arange(1024.0 * tile_count)
+    l1 = QUASAR.pack_to_l1(values, DataFormat.Float16, tile_count=tile_count)
+    got = QUASAR.l1_to_srcA(
+        l1, DataFormat.Float16, transpose=transpose, tile_count=tile_count
+    )
+    return values, got
+
+
+def _logical_tiles(values, tile_count):
+    return untilize_block(
+        values.float(),
+        stimuli_format=DataFormat.Float32,
+        dimensions=[32, 32 * tile_count],
+        tile_dimensions=[32, 32],
+    ).reshape(32, tile_count, 32)
+
+
+def test_unpack_transpose_transposes_every_tile_in_place():
+    """Faces 0, 2, 1, 3 with each face transposed is a 32x32 transpose, per tile."""
+    values, got = _unpack_with(Transpose.Yes, tile_count=2)
+    before, after = _logical_tiles(values, 2), _logical_tiles(got, 2)
+    for tile in range(2):
+        assert torch.equal(after[:, tile], before[:, tile].T)
+
+
+def test_unpack_transpose_no_leaves_the_tile_alone():
+    """Transpose.No is truthy, so a plain ``if`` would transpose it too."""
+    values, got = _unpack_with(Transpose.No)
+    assert torch.equal(got, values)
+
+
+def test_unpack_transpose_refuses_a_partial_tile():
+    l1 = QUASAR.pack_to_l1(torch.arange(512.0), DataFormat.Float16, num_faces=2)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="full 32x32 tiles only"
+    ):  # allow-pytest.raises: host-only test
+        QUASAR.l1_to_srcA(l1, DataFormat.Float16, transpose=Transpose.Yes, num_faces=2)
 
 
 # ---------------------------------------------------------------------------
