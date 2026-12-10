@@ -9,8 +9,8 @@ MING_BLOCK_VARIANTS="base;name:ENV=VAL,ENV2=VAL2;..." — each variant sets thos
 block is built and run (the block reads its experiment flags from the environment), so A/B runs share one device
 session. Per variant: PERF|block_<name>|<s> (median of MING_BLOCK_REPEATS warm calls), PCC / RMSE vs the CPU
 reference output (bf16 bars) and vs the first variant's output. With MING_PROFILE=1 under Tracy, one signposted
-window `block_<name>_start/_stop` per variant. MING_FABRIC=ring opens the mesh with the 1D ring fabric and gives the
-CCL manager Ring topology (default line / Linear, as the pipeline). MING_NUM_LINKS sets the CCL links (default 2).
+window `block_<name>_start/_stop` per variant. The mesh opens on the 1D ring fabric with a Ring-topology CCL manager,
+as the pipeline (MING_FABRIC=line: line fabric, Linear). MING_NUM_LINKS sets the CCL links (default 2).
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ from models.tt_dit.utils.test import line_params_req_exact_devices, ring_params_
 
 from models.tt_dit.tests.models.ming_image.test_transformer import MING_REF, MING_REF_DIT, _load, _metrics, _parallel, _state
 
-RING = os.environ.get("MING_FABRIC", "line") == "ring"
+RING = os.environ.get("MING_FABRIC", "ring") == "ring"
 FABRIC = ring_params_req_exact_devices if RING else line_params_req_exact_devices
 DEVICE_PARAMS = [{**FABRIC, "l1_small_size": 32768}]
 MESH = [pytest.param((4, 8), 0, 1, id="4x8sp4tp8")]
@@ -139,7 +139,7 @@ def test_perf_block(mesh_device, sp_axis, tp_axis) -> None:
                 out = call()
                 sync()
                 times.append(time.time() - t)
-            med = float(np.median(times))
+            med = float(np.median(times)) if times else t_first
             logger.info(f"PERF|block_{name}|{med:.5f}")
             logger.info(f"RESULT|block|{name}|env={env}|times_ms={[round(s * 1000, 2) for s in times]}|first_s={t_first:.1f}")
             if PROFILE:

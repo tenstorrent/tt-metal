@@ -38,6 +38,7 @@ from ...encoders.ming_image.mllm import MingMllm
 from ...models.transformers.ming_image.transformer_ming_image import (
     MingImageTransformer,
     MingPrecision,
+    dit_topology,
     load_ming_dit_state_dict,
 )
 from ...models.vae.vae_ming_image import MingVaeDecoderAdapter
@@ -140,7 +141,9 @@ class MingImagePipeline:
         self.load_timings["connector"] = time.time() - t
 
         t = time.time()
-        self.dit_ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=ttnn.Topology.Linear)
+        # The DiT's collectives run as rings when the mesh was opened with the 1D ring fabric (stage 4: the TP
+        # all-gather-matmuls, the ring SDPA's K/V gather and the norms' stats gather all get faster), else Linear.
+        self.dit_ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=dit_topology())
         parallel = DiTParallelConfig(
             cfg_parallel=ParallelFactor(factor=1, mesh_axis=0),
             tensor_parallel=ParallelFactor(factor=shape[tp_axis], mesh_axis=tp_axis),
