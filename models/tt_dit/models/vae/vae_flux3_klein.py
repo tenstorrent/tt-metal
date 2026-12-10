@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The FLUX.2 32-channel KL autoencoder on the FLUX 3 Klein mesh: Flux2VaeDecoder splits the image's rows over one
-mesh axis and its columns over the other, and the reference encoder splits the rows of the image over the decoder's
-row axis and its channels over the other. One instance of each serves every shape."""
+mesh axis and its columns over the other, and so does the reference encoder. Neither splits channels: a channel split
+ends its convs in reduce-scatters, which build programs per image size. One instance of each serves every shape."""
 
 from __future__ import annotations
 
@@ -38,39 +38,45 @@ GROUP_NORM_MAX_BLOCK_ROWS = 64
 
 
 class ReferenceVaeEncoder(Flux2VaeEncoder):
-    """Flux2VaeEncoder on an image extended below with zero rows to split over the H axis: `ImagePadding` per level
-    keeps those rows zero for every conv and out of the group norms' statistics, as Flux2VaeDecoder does."""
+    """Flux2VaeEncoder on an image extended below and to the right with zeros to split over the H and W axes:
+    `ImagePadding` per level keeps the extension zero for every conv and out of the group norms' statistics, as
+    Flux2VaeDecoder does."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         warm_zero_padding(self._ctx)
 
-    def padded_height(self, height: int) -> int:
-        """`height` rounded up to whole latent rows on every device."""
-        return -(-height // (SCALE * self._ctx.h_factor)) * SCALE * self._ctx.h_factor
+    def padded_size(self, height: int, width: int) -> tuple[int, int]:
+        """(`height`, `width`) rounded up to whole latent rows and columns on every device."""
+        h, w = SCALE * self._ctx.h_factor, SCALE * self._ctx.w_factor
+        return -(-height // h) * h, -(-width // w) * w
 
     def padding(self, *, height: int, width: int) -> list[ImagePadding] | None:
-        """The padding at each resolution, from the image's to the latent's, of an image `padded_height` extends."""
-        padded = self.padded_height(height)
-        if padded == height:
+        """The padding at each resolution, from the image's to the latent's, of an image `padded_size` extends."""
+        padded_h, padded_w = self.padded_size(height, width)
+        if (padded_h, padded_w) == (height, width):
             return None
-        h_factor = self._ctx.h_factor
+        h_factor, w_factor = self._ctx.h_factor, self._ctx.w_factor
         levels = []
         for level in range(len(self.down_blocks)):
-            rows = (torch.arange(padded >> level) < height >> level).to(torch.bfloat16)
-            local_h, w = (padded >> level) // h_factor, width >> level
-            blocks = rows.reshape(h_factor, 1, local_h, 1).expand(h_factor, 1, local_h, w).reshape(h_factor, 1, -1, 1)
+            rows = torch.arange(padded_h >> level) < height >> level
+            cols = torch.arange(padded_w >> level) < width >> level
+            image = (rows[:, None] & cols[None, :]).to(torch.bfloat16)
+            local_h, local_w = (padded_h >> level) // h_factor, (padded_w >> level) // w_factor
+            # [h_factor, w_factor, local H * local W, 1], each device's block of the image, flattened
+            blocks = image.reshape(h_factor, local_h, w_factor, local_w).permute(0, 2, 1, 3)
             host = tensor.from_torch(
-                blocks.contiguous(),
+                blocks.reshape(h_factor, w_factor, local_h * local_w, 1),
                 device=self._ctx.device,
-                mesh_axes=(self._ctx.h_mesh_axis, None, None, None),
+                mesh_axes=(self._ctx.h_mesh_axis, self._ctx.w_mesh_axis, None, None),
                 on_host=True,
             )
-            levels.append(ImagePadding(ttnn.to_device(host, self._ctx.device), padded / height))
+            ratio = (padded_h * padded_w) / (height * width)
+            levels.append(ImagePadding(ttnn.to_device(host, self._ctx.device), ratio))
         return levels
 
     def forward_padded(self, x: ttnn.Tensor, padding: list[ImagePadding] | None) -> ttnn.Tensor:
-        """Flux2VaeEncoder.forward with `padding` (see `padding`) on `x`, whose padding rows are zero."""
+        """Flux2VaeEncoder.forward with `padding` (see `padding`) on `x`, whose padding is zero."""
         _, h, w, _ = x.shape
         hw = (h, w)
         x = self.conv_in.forward(x, hw)
@@ -84,8 +90,6 @@ class ReferenceVaeEncoder(Flux2VaeEncoder):
         pad = padding[-1] if padding is not None else None
         x = self.mid_block.forward(x, hw, pad)
         x = _norm_forward(self.conv_norm_out, zero_padding(x, pad), pad)
-        if self._ctx.ccl_manager is not None and self._ctx.tp_axis is not None:
-            x = self._ctx.ccl_manager.all_gather(x, dim=-1, mesh_axis=self._ctx.tp_axis, use_hyperparams=True)
         return self.conv_out.forward(zero_padding(x, pad), hw)
 
 
@@ -140,17 +144,16 @@ class Flux3KleinVae:
             )
             return module
 
-        decoder_parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=None, h_axis=h_axis, w_axis=tp_axis)
-        self._decoder = Flux2VaeDecoder(parallel_config=decoder_parallel, use_conv3d=False, **common)
+        parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=None, h_axis=h_axis, w_axis=tp_axis)
+        self._decoder = Flux2VaeDecoder(parallel_config=parallel, use_conv3d=False, **common)
         # Their own cache subfolders: a cache of B's earlier decoder ("vae") or encoders has other parameter names
-        load(self._decoder, decoder_parallel, "vae_decoder")
+        load(self._decoder, parallel, "vae_decoder")
         self._decoder.warm_sdpa((size, size) for size in sizes)
 
-        encoder_parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=tp_axis, h_axis=h_axis, w_axis=None)
         self._encoder = ReferenceVaeEncoder(
-            parallel_config=encoder_parallel, group_norm_max_block_rows=GROUP_NORM_MAX_BLOCK_ROWS, **common
+            parallel_config=parallel, group_norm_max_block_rows=GROUP_NORM_MAX_BLOCK_ROWS, **common
         )
-        load(self._encoder, encoder_parallel, "vae_encoder")
+        load(self._encoder, parallel, "vae_encoder")
 
         # The latent normalization from the decoder's copy, so a cached load reads no torch weights
         replicated = (None,)
@@ -217,26 +220,27 @@ class Flux3KleinVae:
         then the 2x2 patchify and the BatchNorm on the host, as pipeline_flux2.py does."""
         width, height = image.size
         encoder = self._encoder
-        padded = encoder.padded_height(height)
-        x = torch.zeros(1, padded, width, 3)
-        x[0, :height] = torch.from_numpy(np.asarray(image)).float() / 127.5 - 1.0
+        padded_h, padded_w = encoder.padded_size(height, width)
+        x = torch.zeros(1, padded_h, padded_w, 3)
+        x[0, :height, :width] = torch.from_numpy(np.asarray(image)).float() / 127.5 - 1.0
         x = tensor.from_torch(
             x,
             device=self._device,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             dtype=ttnn.bfloat16,
-            mesh_axes=[None, self.h_axis, None, None],
+            mesh_axes=[None, self.h_axis, self.w_axis, None],
         )
         padding = encoder.padding(height=height, width=width)
         out = encoder.forward_padded(x, padding)
-        _, w = encoder.output_hw((x.shape[1], x.shape[2]))
+        local_hw = encoder.output_hw((x.shape[1], x.shape[2]))
         ttnn.deallocate(x)
         for level in padding or ():
             ttnn.deallocate(level.mask)
-        # The encoder's output is flat, [1, 1, h * w, C] per device, split over the H axis in whole rows
-        mean = tensor.to_torch(out, mesh_axes=[None, None, self.h_axis, None]).float()
+        local = flat_to_row_major(out, local_hw, runtime_shapes=encoder.runtime_shapes)
         ttnn.deallocate(out)
-        mean = mean.reshape(1, -1, w, mean.shape[-1])[:, : height // SCALE]
+        mean = tensor.to_torch(local, mesh_axes=[None, self.h_axis, self.w_axis, None]).float()
+        ttnn.deallocate(local)
+        mean = mean[:, : height // SCALE, : width // SCALE]
         b, h, w, c = mean.shape
         tokens = (
             mean.reshape(b, h // PATCH, PATCH, w // PATCH, PATCH, c).permute(0, 1, 3, 5, 2, 4).flatten(3).flatten(1, 2)
