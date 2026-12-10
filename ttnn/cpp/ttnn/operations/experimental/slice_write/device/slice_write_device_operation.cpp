@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "slice_write_device_operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 
 #include <algorithm>
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -133,12 +134,7 @@ ttsl::hash::hash_t SliceWriteDeviceOperation::compute_program_hash(
             args.slice_start[-1],
             args.step,
             tensor_args.input,
-            output.dtype(),
-            output.layout(),
-            output.memory_config(),
-            output.logical_shape().rank(),
-            output.logical_shape()[-1],
-            output.padded_shape()[-1]);
+            ttnn::operations::common::hash_spec_row_width(output));
     }
     return ttsl::hash::hash_objects_with_default_seed(factory.index(), args, tensor_args);
 }
