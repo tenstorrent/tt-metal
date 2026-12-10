@@ -29,6 +29,7 @@
 #include <type_traits>
 
 #include "hostdev/fabric_edm_packet_header.hpp"
+#include "hostdev/saturn_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/api_common.h"
 
 static_assert(

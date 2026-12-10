@@ -12,6 +12,7 @@
 #include <type_traits>
 
 #include "hostdev/fabric_edm_packet_header.hpp"
+#include "hostdev/saturn_packet_header.hpp"
 #include "fabric/hw/inc/saturn/router_types.hpp"
 #include "fabric/hw/inc/saturn/address_patcher.hpp"
 #include "fabric/hw/inc/saturn/request_expander.hpp"
