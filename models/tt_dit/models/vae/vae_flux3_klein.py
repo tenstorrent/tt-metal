@@ -29,9 +29,10 @@ PATCH = 2
 LATENT_CHANNELS = 128
 BLOCK_OUT_CHANNELS = (128, 256, 512, 512)
 Z_CHANNELS = 32
-# References the pipeline's warm-up encodes (width, height): 4 MP reaches the mid-block SDPA's second program, and
-# rows that do not split over the devices take the padded path
-WARM_REFERENCES = ((2048, 2048), (1024, 1008))
+# References the pipeline's warm-up encodes (width, height): 4 MP reaches the mid-block SDPA's second program, rows that
+# do not split over the devices take the padded path, and the smallest reference (1 x 2 latent pixels per device at the
+# mid block) builds the programs its blocks take, which larger references do not
+WARM_REFERENCES = ((2048, 2048), (1024, 1008), (64, 64))
 
 # Larger encoder GroupNorm blocks (e.g. 95 rows for a 1600x912 reference) collide with the pipeline's resident L1.
 GROUP_NORM_MAX_BLOCK_ROWS = 64
@@ -51,32 +52,9 @@ class ReferenceVaeEncoder(Flux2VaeEncoder):
         h, w = SCALE * self._ctx.h_factor, SCALE * self._ctx.w_factor
         return -(-height // h) * h, -(-width // w) * w
 
-    def padding(self, *, height: int, width: int) -> list[ImagePadding] | None:
-        """The padding at each resolution, from the image's to the latent's, of an image `padded_size` extends."""
-        padded_h, padded_w = self.padded_size(height, width)
-        if (padded_h, padded_w) == (height, width):
-            return None
-        h_factor, w_factor = self._ctx.h_factor, self._ctx.w_factor
-        levels = []
-        for level in range(len(self.down_blocks)):
-            rows = torch.arange(padded_h >> level) < height >> level
-            cols = torch.arange(padded_w >> level) < width >> level
-            image = (rows[:, None] & cols[None, :]).to(torch.bfloat16)
-            local_h, local_w = (padded_h >> level) // h_factor, (padded_w >> level) // w_factor
-            # [h_factor, w_factor, local H * local W, 1], each device's block of the image, flattened
-            blocks = image.reshape(h_factor, local_h, w_factor, local_w).permute(0, 2, 1, 3)
-            host = tensor.from_torch(
-                blocks.reshape(h_factor, w_factor, local_h * local_w, 1),
-                device=self._ctx.device,
-                mesh_axes=(self._ctx.h_mesh_axis, self._ctx.w_mesh_axis, None, None),
-                on_host=True,
-            )
-            ratio = (padded_h * padded_w) / (height * width)
-            levels.append(ImagePadding(ttnn.to_device(host, self._ctx.device), ratio))
-        return levels
-
     def forward_padded(self, x: ttnn.Tensor, padding: list[ImagePadding] | None) -> ttnn.Tensor:
-        """Flux2VaeEncoder.forward with `padding` (see `padding`) on `x`, whose padding is zero."""
+        """Flux2VaeEncoder.forward with `padding` per level, from the image's resolution to the latent's, on `x`, whose
+        padding is zero."""
         _, h, w, _ = x.shape
         hw = (h, w)
         x = self.conv_in.forward(x, hw)
@@ -219,18 +197,26 @@ class Flux3KleinVae:
         """`[h * w, 128]` bf16 latent tokens of a PIL image (sides multiples of 16): the encoder gives the latent mean,
         then the 2x2 patchify and the BatchNorm on the host, as pipeline_flux2.py does."""
         width, height = image.size
+        if height % SCALE or width % SCALE:
+            raise ValueError(f"reference sides must be multiples of {SCALE}, got {width}x{height}")
         encoder = self._encoder
         padded_h, padded_w = encoder.padded_size(height, width)
-        x = torch.zeros(1, padded_h, padded_w, 3)
+        x = torch.zeros(1, padded_h, padded_w, 3, dtype=torch.bfloat16)
         x[0, :height, :width] = torch.from_numpy(np.asarray(image)).float() / 127.5 - 1.0
-        x = tensor.from_torch(
+        # Laid out on the host: from_torch onto the device would build programs per image size
+        host = tensor.from_torch(
             x,
             device=self._device,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             dtype=ttnn.bfloat16,
             mesh_axes=[None, self.h_axis, self.w_axis, None],
+            on_host=True,
         )
-        padding = encoder.padding(height=height, width=width)
+        x = ttnn.to_device(host, self._device)
+        # The encoder shares the decoder's split, so its padding at each level is the decoder's at the mirrored one
+        masks = self._decoder.padding_masks(height=height // SCALE, width=width // SCALE)
+        ratio = self._decoder.padded_to_real_ratio(height=height // SCALE, width=width // SCALE)
+        padding = None if masks is None else [ImagePadding(mask, ratio) for mask in reversed(masks)]
         out = encoder.forward_padded(x, padding)
         local_hw = encoder.output_hw((x.shape[1], x.shape[2]))
         ttnn.deallocate(x)
