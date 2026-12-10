@@ -216,7 +216,7 @@ ask Quad by note before calling it a fault.
 - Next: read out/B1/arm.json (b3), send its line (progress + reply to 5a62a5ea3786809c), final result.json with `message`,
   clean-up of the box under entry 8815 and its close, obligation receipt.
 
-## State 23:40 EST 12-09 (run 6495): chain done, 6 of 6 device jobs used, final hand-off
+## State 23:35 EST 12-09 (run 6495): chain done, 6 of 6 device jobs used, final hand-off
 
 - B1-6 (23:25:15-23:29:39 EST, rc 0, 18 tables, FSDP leaf read in 6.4 s, host load 42-127):
   - b1: refused 3 times before the first step by the arena cap, as in C-5 (195,552 / 195,552 / 185,472 > 149,632). NOT run.
@@ -227,9 +227,9 @@ ask Quad by note before calling it a fault.
     end. Audio 2x142,400 finite (abs max 0.9281). sha256 frames 12f0eb14..., audio 6e97afe1...
     reconcile: before the encoder 0.52 + encoder 0.95 + gap 0.56 + reference encode 4.48 + gap 0.19 + denoise set-up 0.51
     + 8 steps 19.90 + 0.02 + audio decode 5.32 + video decode 1.37 + tail 0.19 = 34.01 s.
-- Reported 23:36 EST: note 751966cb4c8a03b8 to sulphur (reply to 5a62a5ea3786809c), result per case, "clear to roll on
+- Reported about 23:33 EST: note 751966cb4c8a03b8 to sulphur (reply to 5a62a5ea3786809c), result per case, "clear to roll on
   memory"; sulphur's daemon read it. Progress line sent.
-- Box clean-up 23:38 EST: out/t1682 copied home to /home/smarton/fasth3/data/t1682/out-box (2.8 MB, with run.log), then
+- Box clean-up about 23:34 EST: out/t1682 copied home to /home/smarton/fasth3/data/t1682/out-box (2.8 MB, with run.log), then
   entry 8815's undo run (tree1682-54bc1bd94258, in/t1682, out/t1682, jobs/1682-*, bin/job1682.sh removed; none left, no
   process of ours), entry 8815 closed. The serve file was not touched (case C passed).
 - Open, for the `continue:` follow-up: caseB-top (8 forwards on 326,656 with 69 tables under served keys, a request
