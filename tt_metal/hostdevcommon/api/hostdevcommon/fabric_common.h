@@ -101,11 +101,11 @@ static_assert(k_unused_stream_id >= num_eth_stream_registers, "k_unused_stream_i
 
 // # of unique TO_RECEIVER_<c>_PKTS_SENT_ID names: one per receiver channel position.
 constexpr uint32_t num_receiver_pkts_sent_names = 3;
-// # of unique TO_SENDER_<p>_PKTS_ACKED_ID names, by the link peer's sender position: VC0's senders (VC1 and VC2 never
-// have first-level acks).
-constexpr uint32_t num_pkts_acked_names = 5;
+// # of unique TO_SENDER_<p>_PKTS_ACKED_ID names, by the link peer's sender position: VC0's senders (including an
+// inter-domain fabric's sixth VC0 relay sender; VC1 and VC2 never have first-level acks).
+constexpr uint32_t num_pkts_acked_names = 6;
 // # of unique TO_SENDER_<p>_PKTS_COMPLETED_ID names, by the link peer's sender position: positions 0..8. Position 9 is
-// VC2's worker-type sender, with no router completion; positions 10..12 are a forwarding VC2's senders, which use
+// VC2's worker-type sender, with no router completion; positions 10..13 are a forwarding VC2's senders, which use
 // counters.
 constexpr uint32_t num_pkts_completed_names = 9;
 // # of unique VC<v>_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_<e>_STREAM_ID names: one per direction a downstream router can be

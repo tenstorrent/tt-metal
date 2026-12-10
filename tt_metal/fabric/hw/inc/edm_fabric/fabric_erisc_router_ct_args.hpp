@@ -842,7 +842,7 @@ constexpr uint32_t inter_domain_relay_num_slots = NAMED_CT_ARG_OR("INTER_DOMAIN_
 constexpr uint32_t inter_domain_relay_sender_position = NAMED_CT_ARG_OR("INTER_DOMAIN_RELAY_SENDER_POSITION", 0);
 // its copy of the target's free slots, which the target credits: VC0's first downstream register, which a perimeter
 // router never forwards on (it has no VC0 receiver; the host checks)
-constexpr uint32_t inter_domain_relay_credit_stream = vc_0_free_slots_from_downstream_edge_1_stream_id;
+constexpr uint32_t inter_domain_relay_credit_stream = local_downstream_credit_streams[0][0];
 static_assert(!is_inter_domain_relay || is_inter_domain_router, "only an inter-domain router relays");
 static_assert(!(is_inter_domain_relay && is_inter_domain_split));
 // An inter-domain router whose side has a relaying router (a down link) scatters what it receives across two planes:
@@ -865,7 +865,7 @@ static_assert(router_shape.inter_domain_receive_relay == (is_inter_domain_rx_rel
 constexpr uint32_t inter_domain_rx_relay_num_slots = NAMED_CT_ARG_OR("INTER_DOMAIN_RX_RELAY_NUM_SLOTS", 0);
 // The aux's copy of the owner's free receive-relay slots, which the owner credits: VC0's second downstream register (a
 // perimeter router never forwards on VC0, and an aux router neither relays nor scatters)
-constexpr uint32_t inter_domain_rx_relay_credit_stream = vc_0_free_slots_from_downstream_edge_2_stream_id;
+constexpr uint32_t inter_domain_rx_relay_credit_stream = local_downstream_credit_streams[0][1];
 static_assert(!(is_inter_domain_rx_relay || is_inter_domain_rx_relayed) || is_inter_domain_router);
 static_assert(!(is_inter_domain_rx_relay && is_inter_domain_rx_relayed), "an aux router owns no plane");
 static_assert(!(is_inter_domain_rx_relay && (is_inter_domain_relay || is_inter_domain_scatter)));
