@@ -379,10 +379,6 @@ def _build_qwen3_5(cfg: ModelConfig, tp_strategy: TPStrategy) -> Model:
         raise ValueError("model_type=qwen3_5 has no TP path; use FSDP")
     assert isinstance(cfg.spec, Qwen3_5Spec)
     spec = cfg.spec
-    layer_types = tuple(
-        "full_attention" if (i + 1) % spec.full_attention_interval == 0 else "linear_attention"
-        for i in range(cfg.num_blocks)
-    )
     return Qwen3_5(
         Qwen3_5Config(
             hidden_size=cfg.embedding_dim,
@@ -397,7 +393,7 @@ def _build_qwen3_5(cfg: ModelConfig, tp_strategy: TPStrategy) -> Model:
             linear_key_head_dim=spec.linear_key_head_dim,
             linear_value_head_dim=spec.linear_value_head_dim,
             linear_conv_kernel_dim=spec.linear_conv_kernel_dim,
-            layer_types=layer_types,
+            full_attention_interval=spec.full_attention_interval,
             vocab_size=round_up_to_tile(cfg.vocab_size, 32),
             max_position_embeddings=cfg.max_sequence_length,
             rms_norm_eps=spec.rms_norm_eps,

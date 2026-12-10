@@ -56,6 +56,35 @@ def test_packed_arrays_isolate_examples():
     assert [hi - lo for lo, hi in spans[0]] == [len(a) + 1 for _, a in _examples()]
 
 
+def test_pack_truncates_long_prompts_and_rejects_oversized_answers(expect_error):
+    seq = 16
+    (packed,) = pack([(list(range(100, 120)), [1, 2, 3])], seq=seq)
+    (p, a) = packed[0]
+    assert a == [1, 2, 3] and p == list(range(120 - (seq - 3 - 1 - GAP), 120))  # keeps the end of the prompt
+    with expect_error(ValueError, "no room for a prompt"):
+        pack([([5, 6], list(range(seq - GAP - 1)))], seq=seq)
+
+
+@pytest.mark.requires_device
+def test_packed_sft_trainer_loss(tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    from types import SimpleNamespace
+
+    import qwen3_5_tiny as tiny
+    import ttml
+    from ttml.models.qwen3_5.packing import PackedSFTTrainer, packed_collate
+
+    path, _, cfg = tiny.make_tiny_checkpoint(tmp_path)
+    model = tiny.ttml_model(path, cfg)
+    batch = packed_collate([_examples()], eos_id=1, seq=128, num_v_heads=cfg.linear_num_value_heads, mapper=None)
+    loss = PackedSFTTrainer._compute_loss(SimpleNamespace(model=model), batch)
+    value = float(loss.to_numpy(tiny.FP32).reshape(-1)[0])
+    loss.backward(False)
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    assert np.isfinite(value) and value > 0
+
+
 @pytest.mark.requires_device
 @pytest.mark.timeout(900)  # compiles kernels for five sequence lengths: ~300 s on a cold cache, ~15 s warm
 def test_packed_loss_and_gradients_match_separate_runs(tmp_path):
