@@ -72,19 +72,19 @@ std::atomic<int> world_rank_for_teardown{-1};
 
 void rank_process::set_world_rank(Rank rank) { world_rank_for_teardown.store(*rank); }
 
-void rank_process::teardown(const std::string& reason, bool already_exiting) {
+void rank_process::teardown(ExitMode mode) {
     static std::once_flag teardown_once;
     const auto failure = job_stop::rank_failure();
     const int code = failure ? failure->code : 128 + SIGTERM;
     std::call_once(teardown_once, [&] {
         const int rank = world_rank_for_teardown.load();
         const auto rank_label = rank < 0 ? std::string("initializing") : std::to_string(rank);
-        const auto line = "[rank " + rank_label + "] teardown initiated: " + (failure ? failure->reason : reason) +
+        const auto line = "[rank " + rank_label + "] teardown initiated: " + (failure ? failure->reason : "SIGTERM") +
                           "; exiting with code " + std::to_string(code) + "\n";
         // MPI and stdio can be busy on another thread.
         (void)!::write(STDERR_FILENO, line.data(), line.size());
     });
-    if (!already_exiting) {
+    if (mode == ExitMode::ExitImmediately) {
         ::_exit(code);
     }
 }
@@ -105,7 +105,7 @@ void rank_process::install_termination_handler(bool python_handles_stop) {
                 return;  // The owner unwinds its own stack and closes the mesh.
             }
 #endif
-            teardown("SIGTERM");
+            teardown();
         });
     }
 }

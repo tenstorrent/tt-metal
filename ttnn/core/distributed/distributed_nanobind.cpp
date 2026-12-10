@@ -1224,11 +1224,7 @@ void py_module(nb::module_& mod) {
         nb::arg("reason"),
         "Mark this rank failed: its tt-run-rank wrapper gets ``reason`` and stops the job; this rank's exit code "
         "becomes ``exit_code``. False when the job has no peers or the rank already failed.");
-    mod.def(
-        "teardown",
-        [](const std::string& reason) { rank_process::teardown(reason); },
-        nb::arg("reason"),
-        "Exit with the recorded failure code or 128 + SIGTERM.");
+    mod.def("teardown", [] { rank_process::teardown(); }, "Exit with the recorded failure code or 128 + SIGTERM.");
     mod.def(
         "revoke_and_shrink",
         []() {

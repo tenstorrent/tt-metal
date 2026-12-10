@@ -799,9 +799,17 @@ def test_raise_after_open():
 def test_sigint_one_rank():
     """SIGINT reaches rank 1 only (a user interrupts one pid): KeyboardInterrupt. P23: it stops the job with 130 (from
     the mesh close it unwinds through), so the peer leaves its collective and closes."""
-    r = run_mesh_case("sigint_one_rank", {"PROBE_SCENARIO": "sigint"}, DEADLINE_END)
+    r = run_mesh_case(
+        "sigint_one_rank",
+        {"PROBE_SCENARIO": "sigint", "TT_LOGGER_LEVEL": "info", "TT_LOGGER_TYPES": "UMD"},
+        DEADLINE_END,
+    )
     ended(r)
     stopped_by(r, 1, "Python exception KeyboardInterrupt", 130)
+    for rank in (0, 1):
+        rank_saw(r, rank, "native_mesh_close_returned")
+    # Each rank owns one cluster. Its destructor finishes after mesh close, during runtime shutdown.
+    assert r.log.count("Cluster destructor completed.") == 2, r.log[-4000:]
     tore_down(r, ranks=(0,))
     tore_down(r, ranks=(1,), reason="Python exception")
     clean(r)

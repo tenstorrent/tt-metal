@@ -383,7 +383,7 @@ static void check_wait_interrupted(
                          MPI_Test(cancellable, &done, MPI_STATUS_IGNORE) == MPI_SUCCESS && done;
         }
         if (!can_unwind) {
-            rank_process::teardown("SIGTERM");
+            rank_process::teardown();
         }
         if (::gettid() == ::getpid()) {
             MPIContext::owner_handles_stop = true;
@@ -530,26 +530,30 @@ bool MPIRequest::active() const { return !done_; }
 
 // A failed rank may have peers blocked in collectives. Only the normal exit path can wait in MPI_Finalize.
 static void handle_mpi_process_exit(int status, void*) {
-    if (!job_stop::stop_signal_seen()) {
+    if (!job_stop::is_terminating()) {
         MPIContext::owner_handles_stop = false;  // A thread inside MPI_Finalize can no longer unwind.
     }
     if (g_launched && g_world_size > 1) {
         if (status != 0 && !job_stop::is_terminating()) {
             const std::string reason = "exited with code " + std::to_string(status);
             rank_control::fail(status, reason);
-            rank_process::teardown(reason);
+            rank_process::teardown();
         }
         if (job_stop::is_terminating()) {
-            const bool stopped = job_stop::stop_signal_seen();
             const auto failure = job_stop::rank_failure();
-            rank_process::teardown(
-                stopped ? "SIGTERM" : "exited after a failure", stopped && !failure && status == 128 + SIGTERM);
+            const bool graceful_interrupt =
+                failure ? (status == 128 + SIGINT && status == failure->code) : status == 128 + SIGTERM;
+            if (graceful_interrupt) {
+                rank_process::teardown(rank_process::ExitMode::FinishExitHandlers);
+            } else {
+                rank_process::teardown();
+            }
             return;  // Let the remaining exit handlers run without fencing on a missing peer.
         }
     }
     MPI_Finalize();
     if (job_stop::stop_signal_seen()) {
-        rank_process::teardown("SIGTERM");
+        rank_process::teardown();
     }
 }
 
@@ -574,13 +578,11 @@ static void handle_mpi_process_exit(int status, void*) {
         if (g_launched) {
             // A wait the stop abandoned throws too: that rank leaves as stopped, not as a failure. A rank
             // that already failed (a timed-out wait) keeps its first reason.
-            const bool stopping = job_stop::stop_signal_seen();
-            const std::string reason = "uncaught C++ exception: " + what;
-            if (!stopping) {
-                rank_control::fail(1, reason);
+            if (!job_stop::stop_signal_seen()) {
+                rank_control::fail(1, "uncaught C++ exception: " + what);
             }
             if (job_stop::in_rank_wrapper()) {
-                rank_process::teardown(stopping ? "SIGTERM" : reason);
+                rank_process::teardown();
             }
         }
         MPI_Abort(MPI_COMM_WORLD, 1);
@@ -1225,7 +1227,7 @@ void MPIContext::abort(int error_code) const {
         const std::string reason = "abort(" + std::to_string(error_code) + ")";
         rank_control::fail(error_code, reason);
         if (job_stop::in_rank_wrapper()) {
-            rank_process::teardown(reason);
+            rank_process::teardown();
         }
     }
     MPI_Abort(comm_, error_code);
