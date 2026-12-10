@@ -7159,6 +7159,37 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     (il_q27 pcn 5 ibw 4: ~0.5 MB apart in a bank after 7 blocks); scattered streams cost a door up to 3x (above), and
     the kstride replay cost ibw 8 4 %. Next probe: one door, 8-16 readers, stream separation 1-1024 pages and stream
     count, delivered B/clk; then the il replays' own address spread per block.
+  **The door model (round 3, accepted as measured):** a door serves 1088 B reads at 47.1 B/clk alone; with through
+  responses on its injection link, door = min(47.1, 60.44 - through) B/clk; when both saturate the link splits by
+  response-VC class (door 4 1 : 1, door 0 1 : 2). It does not by itself give the il read's level.
+  **Round 4 (2026-12-09/10): GDDR row locality tested; it does not close the il read; NOT priced.** Exabox 267801
+  (a08u02: chip 0's device open waited on a KMD lock held by another handle, health failed, no device work; resets at
+  start, after the kill and in the exit trap rc 0) and 267912 (a09u08: chip 0 = a09u08 c0's harvest, chip 10 = a09u14's;
+  resets at start, end and in the exit trap rc 0). `mk_ibw4.py` / `mk_ibw4b.py`, `analysis/rows.py`, `spread.py`.
+  - **The sweep** (one door, bank 2 at (0, 9), il_probe mode 0, 15 in flight, 1088 B; S streams sep pages apart, each
+    stream's readers sweeping it page by page; B/clk, chip 0 / chip 10 within 1-4): all 16 readers on one stream 46.8 /
+    46.9 (8 readers 47.1); S 2-16 at sep 1-64 pages 45.3-47.0; dips only at particular strides: S 2 sep 128 / 256 40.4-44.0,
+    S 4 sep 1024 40.5-41.2, S 8 sep 512 / 1024 42.0-43.7 / 33.1-38.9, S 16 sep 256 / 512 38.7-44.3, and 8 readers in 8
+    streams at sep 1024 28.9 (267652's 10 sequential streams 1 MB apart: 15.2). Row-buffer conflicts are real but appear
+    only when several far streams alias in the controller's banks.
+  - **Geometry:** not derivable from the curve as a clean row size and bank count: the dips follow particular strides
+    (non-monotone in S), i.e. a hashed bank mapping. The controller's address map lives in the MRISC firmware (the open
+    tt-zephyr-platforms sources expose only `gddr_ovr_bg_interleave` / `gddr_ovr_reorder_en` overrides, not the map);
+    tt-isa-documentation's Blackhole pages document no DRAM controller. JEDEC GDDR6 (per channel 16 banks in 4 bank
+    groups, 2 KB pages) is consistent but does not fix the hash. Not a device-derived law, so not priced.
+  - **It does not explain the level.** The replays' own spread per bank (pages of the blocks in flight; `spread.py`):
+    tra 60-270 KB (21-136 2 KB windows in flight), il_q27 240-760 KB (56-60), il_head 5-41 MB (34-1700). Their delivered
+    rate per bank is the same 35-37 B/clk in all three (il_head 267912, chips 0 / 10: pcn 18 ibw 20 34.9 / 35.7, pcn 20
+    ibw 10 36.0 / 36.5, ibw 8 36.1 / 36.7, pcn 45 ibw 1 35.4 / 36.4; il_q27 35-37 (267603); tra 35-38 (267265)), so
+    the loss does not scale with address spread; on the sweep spreads up to ~1 MB cost under 5 %. The ibw 4 vs 5
+    exposure and the drift are not reproduced by it either (both shallow and deep il_q27 blocks sit at 56-60 windows).
+  - **il_head op, untraced 10-call (us; a09u08 chip 0 / chip 10):** pcn 45 ibw 1 854.6 / 863.4, pcn 20 ibw 8 882.1 /
+    867.1, pcn 20 ibw 10 884.2 / 871.0, pcn 18 ibw 20 (the price's pick) 917.0 / 890.2: the pick is 3.7 % / 2.2 % behind
+    the measured best; on the read side the same 35-37 B/clk.
+  - **P1c (§2.18 N3, job 233169) is superseded in part:** it ran issue-bound at 18.2 B/clk, below any row-conflict
+    effect; at the door's own rate row conflicts do cost (up to 3x for far sequential streams). For the il read they are
+    not the level mechanism. NTQ-2's head-of-line lockstep at the column-9 turn is not subsumed by row locality; it stays
+    a candidate together with the links' sub-payload delivery under many flows (NTQ-2: binding links at 90-95 %).
 - **IBW-2: the launch order by column (§2.33); measured, not landed.** The kernel starts follow the physical column
   (row 3: x 10 0, 11 123, 7 158, 6 170, 13 234, 12 247, 5 310, 15 354, 14 364, 4 459, 3 465, 2 631, 1 639 cycles; rows
   4-7 +70 to +99; five dies within +-10; x 16 never measured); its source on the dispatch side is unknown. Giving each
