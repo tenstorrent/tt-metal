@@ -10,6 +10,7 @@
 #include <tt-metalium/discovery/hal.hpp>
 
 #include "ttnn/compiled_program.hpp"
+#include "ttnn/tensor/serialization.hpp"
 
 namespace ttnn {
 
@@ -89,6 +90,8 @@ void enable_program_cache(MeshDevice& device) { device.enable_program_cache(); }
 void disable_and_clear_program_cache(MeshDevice& device) { device.disable_and_clear_program_cache(); }
 
 void close_device(MeshDevice& device) {
+    // Staged tensor loads keep host buffers per device, which would otherwise outlive it.
+    release_load_staging(device);
     const int device_id = device.id();
     device.close();
     ttnn::device_operation::detail::clear_compiled_workloads(device_id);
