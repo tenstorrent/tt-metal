@@ -219,7 +219,7 @@ uint32_t read_after_delayed_write(
     };
     auto output = make_buffer();
     auto scratch = make_buffer();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const std::vector<uint32_t> zero(page_size / sizeof(uint32_t), 0);
     distributed::EnqueueWriteMeshBuffer(cq, output, zero, /*blocking=*/true);
 

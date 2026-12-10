@@ -1785,7 +1785,7 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryOver4GiB) {
 
     auto write_transfer = distributed::ShardDataTransfer{coord}.host_data(source->data());
     tt_metal::experimental::ShardDataTransferSetPinnedMemory(write_transfer, pinned_memory);
-    auto& command_queue = mesh_device_->mesh_command_queue();
+    auto& command_queue = mesh_device_->mesh_command_queue(0);
     command_queue.enqueue_write_shards(mesh_buffer, {write_transfer}, /*blocking=*/false);
 
     constexpr uint64_t readback_chunk_size = uint64_t{1} << 30;
