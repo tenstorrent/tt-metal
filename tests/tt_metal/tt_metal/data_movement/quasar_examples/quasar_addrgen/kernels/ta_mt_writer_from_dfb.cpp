@@ -37,8 +37,8 @@ void kernel_main() {
     constexpr uint32_t all_consumer = get_arg(args::all_consumer);
     constexpr uint32_t implicit_sync = get_arg(args::implicit_sync);
     constexpr uint32_t shards = get_arg(args::shards);
-    static_assert(!(all_consumer && implicit_sync), "an ALL DM consumer must sync explicitly");
-    static_assert(!(all_consumer && shards), "shards mode needs a STRIDED consumer");
+    static_assert(all_consumer == 0 || implicit_sync == 0, "an ALL DM consumer must sync explicitly");
+    static_assert(all_consumer == 0 || shards == 0, "shards mode needs a STRIDED consumer");
     const uint32_t report_addr = get_arg(args::report_addr);
 
     Noc noc;

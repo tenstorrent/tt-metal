@@ -130,8 +130,9 @@ inline void assert_and_hang(uint32_t line_num, debug_assert_type_t assert_type) 
 #endif
 #endif
 
+    // Keep the intentional stall observable under C++ forward-progress rules.
     while (1) {
-        ;
+        asm volatile("" ::: "memory");
     }
 }
 
