@@ -780,6 +780,7 @@ class IndexerCase:
                 self.tt_rotation = create_ttnn_replicated(
                     self.rotation.reshape(1, 1, D, D), mesh_device, dtype=ttnn.bfloat16
                 )
+            self.cache_init = cache_init  # (a second cache from it: test_matches_unfused_chain)
             self.tt_cache = create_index_cache(cache_init, mesh_device)
             kv, valid = self.schedule[0]
             self.tt_slot = create_position(self.slot, mesh_device)

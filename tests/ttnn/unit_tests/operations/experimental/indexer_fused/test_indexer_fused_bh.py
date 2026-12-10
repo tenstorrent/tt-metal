@@ -41,6 +41,7 @@ from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_t
     ROPE_CHUNKS,
     NUM_USERS,
     IndexerCase,
+    create_index_cache,
     create_ttnn_input_tensor,
     cell_feasible,
     system_mesh_shape,
@@ -542,6 +543,108 @@ def test_epsilon_reaches_layernorm(sp_axis, mesh_device):
         extras={"epsilon": 1e-4, "key_row_scale": 1e-2},
         **{**_REGRESSION_AXES, "sp_axis": sp_axis},
     )
+
+
+def _unfused_chain(case, chunk, cache):
+    """The ops indexer_fused replaces, called as the MLA layer's unfused stem calls them (_chain_stem and write_k in
+    models/demos/deepseek_v3_d_p/tt/mla/indexer.py, inlined: ttnn unit tests do not import the models). Writes the
+    chunk's keys into `cache`; returns (q, weights)."""
+    kv, valid = case.schedule[chunk]
+    tp, sp, rope = case.tp_axis, case.sp_axis, case.tt_rope is not None
+    ckc = case.compute_kernel_config
+    k = ttnn.experimental.matmul_reduce_scatter_prefill(
+        case.tt_hidden, case.tt_wk, cluster_axis=tp, scatter_dim=-1, topology=case.topology, num_links=case.num_links
+    )
+    k = ttnn.all_gather(k, dim=3, cluster_axis=tp)
+    k = ttnn.layer_norm(
+        k,
+        weight=case.tt_k_norm_weight,
+        bias=case.tt_k_norm_bias,
+        epsilon=case.epsilon,
+        compute_kernel_config=ckc,
+        dtype=None if rope else ttnn.bfloat8_b,
+    )
+    if rope:
+        cos, sin, trans = (case.tt_rope[name] for name in ("cos_matrix", "sin_matrix", "trans_matrix"))
+        k = ttnn.experimental.deepseek_prefill.rotary_embedding_indexed(
+            k, cos, sin, trans, kv, cluster_axis=sp, rotary_dim=64
+        )
+        k = ttnn.matmul(k, case.tt_rotation, dtype=ttnn.bfloat8_b, compute_kernel_config=ckc)
+    ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+        cache,
+        k,
+        slot_idx=case.slot,
+        layer_idx=case.layer,
+        num_layers=NUM_LAYERS,
+        kv_actual_global=kv,
+        cluster_axis=sp,
+        valid_global=valid,
+        tp_axis=tp,
+    )
+    q = ttnn.linear(
+        case.tt_qr, case.tt_wq_b, compute_kernel_config=ckc, dtype=ttnn.bfloat16 if rope else ttnn.bfloat8_b
+    )
+    q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+        q, num_heads=case.shapes["q"][1], num_kv_heads=0, transpose_k_heads=False, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    if rope:
+        q = ttnn.experimental.deepseek_prefill.rotary_embedding_indexed(
+            q, cos, sin, trans, kv, cluster_axis=sp, seq_subshard_axis=tp, rotary_dim=64
+        )
+        q = ttnn.matmul(q, case.tt_rotation, dtype=ttnn.bfloat8_b, compute_kernel_config=ckc)
+    weights = ttnn.experimental.matmul_reduce_scatter_prefill(
+        case.tt_hidden,
+        case.tt_weights_proj,
+        cluster_axis=tp,
+        scatter_dim=-2,
+        topology=case.topology,
+        num_links=case.num_links,
+    )
+    return q, weights
+
+
+def _row_cosines(a, b):
+    return torch.nn.functional.cosine_similarity(a.float().flatten(0, -2), b.float().flatten(0, -2), dim=-1)
+
+
+# A misplaced row scores near 0 against the chain's; agreeing rows differ by bfloat8_b rounding and accumulation order.
+CHAIN_ROW_COSINE = 0.98
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+@pytest.mark.parametrize(
+    "inputs,variant",
+    [
+        pytest.param(REGRESSION_INPUTS, "nope", id="kimi_k3_1"),
+        pytest.param(_inputs(256, _GLM), "rope_hadamard", id="glm_5_3", marks=pytest.mark.post_commit),
+    ],
+)
+def test_matches_unfused_chain(inputs, variant, sp_axis, mesh_device):
+    """The op against the ops it replaces, on the same inputs over the chunk schedule: each chunk writes the same cache
+    rows (same placement; values to bfloat8_b precision) and gives the same q rows and head weights. Pins the op to the
+    chain itself, not to the tests' own reading of its position math."""
+    case = IndexerCase(inputs, mesh_device=mesh_device, **{**_REGRESSION_AXES, "variant": variant, "sp_axis": sp_axis})
+    chain_cache = create_index_cache(case.cache_init, mesh_device)
+    ours_before = device_torch(case.tt_cache, case.mesh_shape)
+    chain_before = device_torch(chain_cache, case.mesh_shape)
+    for chunk in range(len(case.schedule)):
+        case.load_chunk(chunk)
+        q, weights = case.call(scalar=True)
+        q_chain, weights_chain = _unfused_chain(case, chunk, chain_cache)
+        ours, chain = device_torch(case.tt_cache, case.mesh_shape), device_torch(chain_cache, case.mesh_shape)
+        for dev in ours:
+            written = (ours[dev] != ours_before[dev]).any(-1)
+            assert torch.equal(written, (chain[dev] != chain_before[dev]).any(-1)), f"chunk {chunk} {dev}: rows differ"
+            assert written.any(), f"chunk {chunk} {dev}: no cache row written"
+            worst = _row_cosines(ours[dev][written], chain[dev][written]).min().item()
+            assert worst >= CHAIN_ROW_COSINE, f"chunk {chunk} {dev}: cache row cosine {worst:.4f}"
+        for name, a, b in (("q", q, q_chain), ("weights", weights, weights_chain)):
+            for dev, x in device_torch(a, case.mesh_shape).items():
+                worst = _row_cosines(x, device_torch(b, case.mesh_shape)[dev]).min().item()
+                assert worst >= CHAIN_ROW_COSINE, f"chunk {chunk} {dev}: {name} row cosine {worst:.4f}"
+        for t in (q, weights, q_chain, weights_chain):
+            ttnn.deallocate(t)
+        ours_before, chain_before = ours, chain
 
 
 @pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
