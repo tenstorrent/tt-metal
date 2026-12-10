@@ -11,6 +11,7 @@
 
 #include <tt-umd/types/arch.hpp>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 namespace tt::tt_fabric::capture {
@@ -19,8 +20,8 @@ namespace tt::tt_fabric::capture {
 struct ManifestFile {
     // Path to manifest file
     std::filesystem::path path;
-    // Hash of manifest file's bytes
-    std::string blake3;
+    // File name, byte size, and BLAKE3 hash of the exact bytes parsed into `facts`.
+    visualizer::FileDigest digest;
     // The manifest, as parse_manifest_json reads it.
     manifest::ManifestFacts facts;
 };

@@ -131,7 +131,12 @@ ManifestFile read_manifest_file(const std::filesystem::path& path) {
     }
     return ManifestFile{
         .path = path,
-        .blake3 = compute_blake3_hex(std::as_bytes(std::span(bytes))),
+        .digest =
+            visualizer::FileDigest{
+                .file = path.filename().string(),
+                .size_bytes = bytes.size(),
+                .blake3 = compute_blake3_hex(std::as_bytes(std::span(bytes))),
+            },
         .facts = parse_manifest_json(parsed),
     };
 }
@@ -139,8 +144,8 @@ ManifestFile read_manifest_file(const std::filesystem::path& path) {
 ManifestIdentity collect_manifest_identity(const ManifestFile& manifest_file) {
     const manifest::RunInfo& run = manifest_file.facts.run;
     return ManifestIdentity{
-        .file = manifest_file.path.filename().string(),
-        .blake3 = manifest_file.blake3,
+        .file = manifest_file.digest.file,
+        .blake3 = manifest_file.digest.blake3,
         .run_id = run.run_id,
         .mpi_rank = run.mpi_rank,
         .world_size = run.world_size,

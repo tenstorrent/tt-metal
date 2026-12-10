@@ -7,6 +7,9 @@
 #include <cerrno>
 #include <cstring>
 #include <fstream>
+#include <ios>
+#include <iterator>
+#include <span>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -57,7 +60,9 @@ void unmap_file(const std::byte* bytes, size_t size_bytes) {
 }  // namespace
 
 // Map the .bin file and validate that it matches the record.
-LoadedCapture::LoadedCapture(CaptureRecord record, const std::filesystem::path& bin_path) : record_(std::move(record)) {
+LoadedCapture::LoadedCapture(
+    CaptureRecord record, const std::filesystem::path& bin_path, visualizer::FileDigest record_digest) :
+    record_(std::move(record)), record_digest_(std::move(record_digest)) {
     std::tie(bin_bytes_, bin_size_bytes_) = map_file(bin_path);
     try {
         TT_FATAL(
@@ -106,6 +111,7 @@ LoadedCapture::~LoadedCapture() { unmap_file(bin_bytes_, bin_size_bytes_); }
 
 LoadedCapture::LoadedCapture(LoadedCapture&& other) noexcept :
     record_(std::move(other.record_)),
+    record_digest_(std::move(other.record_digest_)),
     bin_bytes_(std::exchange(other.bin_bytes_, nullptr)),
     bin_size_bytes_(std::exchange(other.bin_size_bytes_, 0)) {}
 
@@ -113,6 +119,7 @@ LoadedCapture& LoadedCapture::operator=(LoadedCapture&& other) noexcept {
     if (this != &other) {
         unmap_file(bin_bytes_, bin_size_bytes_);
         record_ = std::move(other.record_);
+        record_digest_ = std::move(other.record_digest_);
         bin_bytes_ = std::exchange(other.bin_bytes_, nullptr);
         bin_size_bytes_ = std::exchange(other.bin_size_bytes_, 0);
     }
@@ -129,11 +136,13 @@ std::span<const std::byte> LoadedCapture::get_read_bytes(const ReadRecord& read)
 }
 
 LoadedCapture load_capture(const std::filesystem::path& record_path) {
-    std::ifstream in(record_path);
+    std::ifstream in(record_path, std::ios::binary);
     TT_FATAL(in.is_open(), "Fabric capture: can't open the capture record {}", record_path.string());
+    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    TT_FATAL(!in.bad(), "Fabric capture: can't read the capture record {}", record_path.string());
     nlohmann::ordered_json document;
     try {
-        document = nlohmann::ordered_json::parse(in);
+        document = nlohmann::ordered_json::parse(bytes);
     } catch (const nlohmann::ordered_json::parse_error& error) {
         TT_THROW("Fabric capture: the capture record {} isn't JSON: {}", record_path.string(), error.what());
     }
@@ -145,7 +154,12 @@ LoadedCapture load_capture(const std::filesystem::path& record_path) {
         record_path.string(),
         record.bin.file);
     const std::filesystem::path bin_path = record_path.parent_path() / record.bin.file;
-    return LoadedCapture(std::move(record), bin_path);
+    visualizer::FileDigest record_digest{
+        .file = record_path.filename().string(),
+        .size_bytes = bytes.size(),
+        .blake3 = compute_blake3_hex(std::as_bytes(std::span(bytes))),
+    };
+    return LoadedCapture(std::move(record), bin_path, std::move(record_digest));
 }
 
 }  // namespace tt::tt_fabric::capture
