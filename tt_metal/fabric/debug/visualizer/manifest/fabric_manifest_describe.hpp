@@ -52,7 +52,7 @@ FabricInfo describe_fabric(const FabricManifestContext& manifest_context);
 Arch describe_arch(const FabricManifestContext& manifest_context);
 
 // Describes every mesh in the mesh graph and its chips (fabric_manifest_describe_topology.cpp).
-KeyedList<Mesh> describe_meshes(const FabricManifestContext& manifest_context);
+std::vector<Mesh> describe_meshes(const FabricManifestContext& manifest_context);
 
 // Which axes of `mesh_id` MeshGraph wrapped.
 MeshTorus describe_mesh_torus(const MeshGraph& mesh_graph, MeshId mesh_id);

@@ -14,7 +14,6 @@
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
-#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_json_reader.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
@@ -247,18 +246,24 @@ json make_manifest_json(const manifest::ManifestFacts& facts, FieldsLayout field
 manifest::ManifestFacts parse_manifest_json(const json& manifest_json) {
     // Each fields id is swapped back for its block first, so the rest reads one layout.
     const json inlined = inline_fields_blocks(manifest_json);
-    const manifest::ManifestFacts parsed =
-        visualizer::JsonValueReader(inlined, "Fabric manifest").read_object([](visualizer::JsonObjectReader& top) {
-            // The kind first, so another kind of file fails as that rather than on its version.
-            using manifest::ManifestHeader;
-            const ManifestHeader header;
-            top.check(visualizer::get_member_name<&ManifestHeader::file_kind>(), header.file_kind);
-            top.check(visualizer::get_member_name<&ManifestHeader::manifest_version>(), header.manifest_version);
-            top.check("vocabulary", make_vocabulary_json());
-            top.check("field_categories", make_field_categories_json());
-            // Every other key is a member of the facts, which the walker reads whole.
-            return visualizer::take_struct_members<manifest::ManifestFacts>(top);
-        });
+    using manifest::ManifestHeader;
+    const ManifestHeader header;
+    constexpr std::string_view k_kind_key = visualizer::get_member_name<&ManifestHeader::file_kind>();
+    constexpr std::string_view k_version_key = visualizer::get_member_name<&ManifestHeader::manifest_version>();
+    // The kind first, so another kind of file fails as that rather than on its version.
+    visualizer::require_exact_key(inlined, k_kind_key, header.file_kind, "Fabric manifest");
+    visualizer::require_exact_key(inlined, k_version_key, header.manifest_version, "Fabric manifest");
+    visualizer::require_exact_key(inlined, "vocabulary", make_vocabulary_json(), "Fabric manifest");
+    visualizer::require_exact_key(inlined, "field_categories", make_field_categories_json(), "Fabric manifest");
+    const manifest::ManifestFacts parsed = visualizer::read_struct_members<manifest::ManifestFacts>(
+        inlined, {k_kind_key, k_version_key, "vocabulary", "field_categories"}, "Fabric manifest");
+    const visualizer::BuildIdentity expected_build = visualizer::get_build_identity();
+    if (parsed.run.build != expected_build) {
+        TT_THROW(
+            "Fabric manifest: /run/build does not match this build (manifest git_sha=\"{}\", this build=\"{}\")",
+            parsed.run.build.git_sha,
+            expected_build.git_sha);
+    }
     // What was read must also keep the rules the manifest sets for itself (fabric_manifest_validate.hpp).
     const auto violations = manifest::validate_manifest(parsed);
     if (!violations.empty()) {

@@ -39,13 +39,30 @@ def find_fabrics(args):
     return fabrics
 
 
+DIRECTION_LETTER = {"east": "E", "west": "W", "north": "N", "south": "S", "z": "Z"}
+
+
+def mesh_key_of(mesh):
+    return f"M{mesh['mesh_id']}"
+
+
+def chip_key_of(chip):
+    return f"C{chip['chip_id']}"
+
+
+def router_key_of(router):
+    key = router["key"]
+    return f"{DIRECTION_LETTER[key['direction']]}{key['routing_plane']}"
+
+
 def find_chip_owners(manifests):
     """Each chip path, such as M0/C3, and the ranks whose manifests have it local."""
     owners = {}
     for rank, manifest in enumerate(manifests):
-        for mesh_key, mesh in manifest["meshes"].items():
-            for chip_key, chip in mesh["chips"].items():
-                ranks = owners.setdefault(f"{mesh_key}/{chip_key}", [])
+        for mesh in manifest["meshes"]:
+            mesh_key = mesh_key_of(mesh)
+            for chip in mesh["chips"]:
+                ranks = owners.setdefault(f"{mesh_key}/{chip_key_of(chip)}", [])
                 if chip["local"] is not None:
                     ranks.append(rank)
     return owners
@@ -64,9 +81,10 @@ def check_host_ranks(paths, manifests, owners):
     problems = []
     host_ranks = {}
     for path, manifest in zip(paths, manifests):
-        for mesh_key, mesh in manifest["meshes"].items():
-            for chip_key, chip in mesh["chips"].items():
-                host_ranks.setdefault(f"{mesh_key}/{chip_key}", {})[path.name] = chip["host_rank"]
+        for mesh in manifest["meshes"]:
+            mesh_key = mesh_key_of(mesh)
+            for chip in mesh["chips"]:
+                host_ranks.setdefault(f"{mesh_key}/{chip_key_of(chip)}", {})[path.name] = chip["host_rank"]
     owner_of_host_rank = {}
     for chip_path, by_file in host_ranks.items():
         values = set(by_file.values())
@@ -88,19 +106,33 @@ def check_host_ranks(paths, manifests, owners):
 
 def find_router(manifest, router_path):
     mesh_key, chip_key, router_key = router_path.split("/")
-    local = manifest["meshes"][mesh_key]["chips"][chip_key]["local"]
-    return None if local is None else local["routers"].get(router_key)
+    for mesh in manifest["meshes"]:
+        if mesh_key_of(mesh) != mesh_key:
+            continue
+        for chip in mesh["chips"]:
+            if chip_key_of(chip) != chip_key:
+                continue
+            local = chip["local"]
+            if local is None:
+                return None
+            for router in local["routers"]:
+                if router_key_of(router) == router_key:
+                    return router
+            return None
+    return None
 
 
 def check_cross_rank_links(paths, manifests, owners):
     problems = []
     for rank, (path, manifest) in enumerate(zip(paths, manifests)):
-        for mesh_key, mesh in manifest["meshes"].items():
-            for chip_key, chip in mesh["chips"].items():
+        for mesh in manifest["meshes"]:
+            mesh_key = mesh_key_of(mesh)
+            for chip in mesh["chips"]:
                 if chip["local"] is None:
                     continue
-                for router_key, router in chip["local"]["routers"].items():
-                    router_path = f"{mesh_key}/{chip_key}/{router_key}"
+                chip_key = chip_key_of(chip)
+                for router in chip["local"]["routers"]:
+                    router_path = f"{mesh_key}/{chip_key}/{router_key_of(router)}"
                     link = router["link"]
                     peer_path = link["peer"]
                     if peer_path is None:

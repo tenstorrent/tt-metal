@@ -143,11 +143,15 @@ TEST(ManifestValidators, FlagsAChannelServicedByAnEriscTheRouterDoesNotHave) {
 
 // ============ Lists line up ============
 
-// Every ByErisc under a router, wherever it sits, has one entry per ERISC.
+// Every per-ERISC list under a router has one entry per ERISC.
 TEST(ManifestValidators, FlagsAPerEriscListThatIsNotOnePerErisc) {
     auto fields = make_facts();
     get_e0(fields).fields.emplace_back();
     expect_violation(fields, k_e0 + "/fields", "has 2 entries, one per ERISC, but the router has 1 ERISCs");
+
+    auto sender_fields = make_facts();
+    get_e0(sender_fields).channels.senders.at(0).at(0).fields.clear();
+    expect_violation(sender_fields, k_e0 + "/channels/senders/vc0/ch0/fields", "has 0 entries, one per ERISC");
 
     auto forwards_on = make_facts();
     get_e0(forwards_on).channels.receivers.at(0).at(0).forwards_on_vc.clear();
@@ -164,7 +168,7 @@ TEST(ManifestValidators, FlagsAPerEriscListThatIsNotOnePerErisc) {
         edge_fields, k_e0 + "/intra_chip_downstream_edges/vc0/edge1/fields", "has 0 entries, one per ERISC");
 }
 
-// Every ByVc under a router has one entry per VC: as many as its sender channels' list.
+// Every per-VC list under a router has one entry per VC: as many as its sender channels' list.
 TEST(ManifestValidators, FlagsAPerVcListThatIsNotOnePerVc) {
     auto receivers = make_facts();
     get_e0(receivers).channels.receivers.emplace_back();
@@ -187,21 +191,13 @@ TEST(ManifestValidators, FlagsCreditTransportVcsOutOfOrderOrPastTheLast) {
     expect_violation(order, "/meshes/M0/credit_transport/vc0", "is out of order: VCs rise");
 
     auto range = make_facts_with_every_part();
-    range.meshes.at(0).credit_transport->at(1).vc.value = builder_config::MAX_NUM_VCS;
+    range.meshes.at(0).credit_transport->at(1).vc = builder_config::MAX_NUM_VCS;
     expect_violation(range, "/meshes/M0/credit_transport/vc3", "is not a VC: VCs are below 3");
 }
 
 // ============ Type names are registered ============
 
 TEST(ManifestValidators, FlagsATypeThisBuildDoesNotRegister) {
-    auto region = make_facts_with_every_part();
-    get_e0(region).leftover_l1->type = "NotAType";
-    expect_violation(region, k_e0 + "/leftover_l1/type", R"(is "NotAType", a type this build doesn't register)");
-
-    auto stream = make_facts();
-    get_e0(stream).fields.at(0).retrain_sync->type = "NotAType";
-    expect_violation(stream, k_e0 + "/fields/erisc0/retrain_sync/type", "a type this build doesn't register");
-
     auto packet_header = make_facts();
     packet_header.fabric.packet_header = "NotAType";
     expect_violation(packet_header, "/fabric/packet_header", "a type this build doesn't register");
@@ -260,6 +256,25 @@ TEST(ManifestValidators, FlagsAnExpressAxisWithoutExpressRouting) {
     auto facts = make_facts_with_every_part();
     facts.meshes.at(1).express_axis.reset();
     expect_violation(facts, "/meshes/M1/express_axis", "null exactly when express_routing is false");
+}
+
+TEST(ManifestValidators, FlagsDuplicateIdsAndKeys) {
+    auto dup_mesh = make_facts();
+    dup_mesh.meshes.push_back(dup_mesh.meshes.at(0));
+    expect_violation(dup_mesh, "/meshes/M0", "duplicates mesh 0");
+
+    auto dup_chip = make_facts();
+    dup_chip.meshes.at(0).chips.push_back(dup_chip.meshes.at(0).chips.at(1));
+    expect_violation(dup_chip, "/meshes/M0/chips/C1", "duplicates chip 1");
+
+    auto dup_router = make_facts();
+    get_local_chip(dup_router, "M0/C0").routers.push_back(get_e0(dup_router));
+    expect_violation(dup_router, k_e0, "duplicates router E0");
+
+    auto dup_edge = make_facts_with_every_part();
+    auto& edges = get_e0(dup_edge).intra_chip_downstream_edges.at(0);
+    edges.push_back(edges.at(0));
+    expect_violation(dup_edge, k_e0 + "/intra_chip_downstream_edges/vc0/edge1", "duplicates edge 1");
 }
 
 // ============ Host clears ============

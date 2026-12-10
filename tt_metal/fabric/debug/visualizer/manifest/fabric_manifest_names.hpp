@@ -24,7 +24,7 @@
 // The names and keys the fabric manifest writes. Changing one changes the manifest format.
 namespace tt::tt_fabric::manifest {
 
-// Meshes, chips and routers are maps keyed M<mesh_id>, C<fabric_chip_id> and <direction><routing_plane>.
+// Path/label spellings used in router/channel reference strings, region paths, and validation diagnostics.
 
 inline std::string mesh_key(MeshId mesh_id) { return fmt::format("M{}", *mesh_id); }
 
@@ -46,16 +46,16 @@ inline std::string router_key(const RouterKey& key) {
     return fmt::format("{}{}", direction_letter(key.direction), key.routing_plane);
 }
 
-// An ERISC's key in a ByErisc, by its id, e.g. "erisc1".
+// An ERISC's path segment by its id, e.g. "erisc1".
 inline std::string erisc_key(size_t erisc) { return fmt::format("erisc{}", erisc); }
 
-// A VC's key in a ByVc, e.g. "vc1".
+// A VC's path segment, e.g. "vc1".
 inline std::string vc_key(size_t vc) { return fmt::format("vc{}", vc); }
 
-// A channel's key in a ByChannel, by its index on its VC, e.g. "ch1".
+// A channel's path segment by its index on its VC, e.g. "ch1".
 inline std::string channel_key(size_t channel) { return fmt::format("ch{}", channel); }
 
-// A downstream edge's key, by the kernel's EDGE_<n>, e.g. "edge1".
+// A downstream edge's path segment, by the kernel's EDGE_<n>, e.g. "edge1".
 inline std::string edge_key(uint32_t edge) { return fmt::format("edge{}", edge); }
 
 // The field_sets key of the `index`th distinct fields block, e.g. "F0".

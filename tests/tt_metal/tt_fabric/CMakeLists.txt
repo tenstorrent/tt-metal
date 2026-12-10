@@ -55,8 +55,7 @@ add_executable(fabric_visualizer_common_unit_tests ${FABRIC_VISUALIZER_COMMON_UN
 target_link_libraries(
     fabric_visualizer_common_unit_tests
     PRIVATE
-        fabric_visualizer_describe
-        fabric_visualizer_json_reader
+        fabric_visualizer_common
         gmock_main
 )
 
@@ -72,7 +71,7 @@ add_executable(fabric_manifest_unit_tests ${FABRIC_MANIFEST_UNIT_TESTS_SRC})
 target_link_libraries(
     fabric_manifest_unit_tests
     PRIVATE
-        fabric_visualizer_describe
+        fabric_visualizer_common
         tt_metal
         test_common_libs
 )
@@ -99,7 +98,7 @@ add_executable(fabric_visualizer_device_tests ${FABRIC_VISUALIZER_DEVICE_TESTS_S
 target_link_libraries(
     fabric_visualizer_device_tests
     PRIVATE
-        fabric_visualizer_describe
+        fabric_visualizer_common
         tt_metal
         test_common_libs
 )

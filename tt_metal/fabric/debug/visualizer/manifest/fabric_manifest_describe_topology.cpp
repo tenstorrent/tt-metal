@@ -34,7 +34,7 @@ Chip describe_chip(const FabricManifestContext& manifest_context, FabricNodeId n
         host_rank = **owner;
     }
 
-    Chip chip{.chip_id = {node.chip_id}, .mesh_coord = std::move(coords), .host_rank = host_rank};
+    Chip chip{.chip_id = node.chip_id, .mesh_coord = std::move(coords), .host_rank = host_rank};
 
     // Non-local chips, where locality is at the host rank granularity, can only be described by their place in the
     // mesh. The chip's owning rank takes care of more in depth description.
@@ -64,19 +64,20 @@ std::optional<Fabric2DAxis> describe_express_axis(const ControlPlane& control_pl
 }
 
 // Describes how each VC's credits travel on a mesh on this host. VCs no router has senders on are left out.
-KeyedList<VcCreditTransport> describe_credit_transport(const FabricManifestContext& manifest_context, MeshId mesh_id) {
+std::vector<VcCreditTransport> describe_credit_transport(
+    const FabricManifestContext& manifest_context, MeshId mesh_id) {
     const FabricBuilderContext& builder_context = manifest_context.builder_context;
     const auto& plan = builder_context.get_stream_assignment(mesh_id).plan();
     static_assert(builder_config::MAX_NUM_VCS == 3, "CreditTransportPlan has one bool per VC");
     const std::array<bool, builder_config::MAX_NUM_VCS> vc_uses_counters = {
         plan.vc0_uses_counters, plan.vc1_uses_counters, plan.vc2_uses_counters};
-    KeyedList<VcCreditTransport> transport;
+    std::vector<VcCreditTransport> transport;
     for (uint32_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
         if (builder_context.get_max_sender_channels_per_vc()[vc] == 0) {
             continue;
         }
         transport.push_back(VcCreditTransport{
-            .vc = {vc},
+            .vc = vc,
             .backing = vc_uses_counters[vc] ? CreditBacking::L1_COUNTER : CreditBacking::STREAM_REGISTER,
         });
     }
@@ -88,7 +89,7 @@ Mesh describe_mesh(const FabricManifestContext& manifest_context, MeshId mesh_id
     // Get the mesh's shape and configuration
     const auto& mesh_graph = control_plane.get_mesh_graph();
     const MeshShape mesh_shape = mesh_graph.get_mesh_shape(mesh_id);
-    Mesh mesh{.mesh_id = {mesh_id}, .express_routing = control_plane.express_routing_enabled(mesh_id)};
+    Mesh mesh{.mesh_id = mesh_id, .express_routing = control_plane.express_routing_enabled(mesh_id)};
     for (size_t dim = 0; dim < mesh_shape.dims(); ++dim) {
         mesh.shape.push_back(mesh_shape[dim]);
     }
@@ -139,10 +140,10 @@ MeshTorus describe_mesh_torus(const MeshGraph& mesh_graph, MeshId mesh_id) {
     return MeshTorus{.y = has_edge_toward(RoutingDirection::N), .x = has_edge_toward(RoutingDirection::W)};
 }
 
-KeyedList<Mesh> describe_meshes(const FabricManifestContext& manifest_context) {
+std::vector<Mesh> describe_meshes(const FabricManifestContext& manifest_context) {
     auto mesh_ids = manifest_context.control_plane.get_mesh_graph().get_all_mesh_ids();
     std::ranges::sort(mesh_ids, {}, [](const MeshId& mesh_id) { return *mesh_id; });
-    KeyedList<Mesh> meshes;
+    std::vector<Mesh> meshes;
     meshes.reserve(mesh_ids.size());
     for (const auto& mesh_id : mesh_ids) {
         meshes.push_back(describe_mesh(manifest_context, mesh_id));

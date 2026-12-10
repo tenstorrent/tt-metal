@@ -106,7 +106,7 @@ void check_router_link(const manifest::ManifestFacts& facts, const std::vector<R
             capability_in_direction(
                 control_plane(),
                 entry.node,
-                control_plane().eth_direction_to_routing_direction(router.key.value.direction)));
+                control_plane().eth_direction_to_routing_direction(router.key.direction)));
 
         const auto cabled_to = control_plane().try_get_connected_mesh_chip_chan_ids(entry.node, entry.eth_chan);
         if (!cabled_to.has_value()) {

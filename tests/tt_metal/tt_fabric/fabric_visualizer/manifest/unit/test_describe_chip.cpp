@@ -39,11 +39,11 @@ const FabricNodeId k_node{MeshId{0}, 3};
 // A router facing `direction` on k_node, plane 0, with one VC0 sender channel and an edge on VC0 to each of
 // `landings`.
 Router make_router(eth_chan_directions direction, std::vector<SenderChannelRef> landings = {}) {
-    Router router{.key = {{.direction = direction}}};
-    router.channels.senders = {ByChannel<SenderChannel>(1)};
+    Router router{.key = {.direction = direction}};
+    router.channels.senders = {std::vector<SenderChannel>(1)};
     router.intra_chip_downstream_edges.resize(1);
     for (uint32_t edge = 0; edge < landings.size(); ++edge) {
-        router.intra_chip_downstream_edges[0].push_back({.number = {edge + 1}, .downstream_channel = landings[edge]});
+        router.intra_chip_downstream_edges[0].push_back({.number = edge + 1, .downstream_channel = landings[edge]});
     }
     return router;
 }

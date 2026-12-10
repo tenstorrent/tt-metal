@@ -3,21 +3,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The serializer's generic rules (fabric_visualizer_serialize.hpp), written and read back, on test-only types: each
-// rule's writing, reading back what it wrote, and what a read refuses. A type no rule covers fails the build (rule 9),
+// rule's writing, reading back what it wrote, and what a read refuses. A type no rule covers fails the build (rule 10),
 // so it has no test here. The manifest's own serializers are tested with the manifest.
 
 #include <gtest/gtest.h>
 
 #include <array>
 #include <cstdint>
+#include <limits>
+#include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
 
-#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_json_reader.hpp"
+#include <fmt/format.h>
+
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 
 #include "../support/serialize_checks.hpp"
@@ -30,12 +34,12 @@ enum class Size : uint8_t { SMALL, LARGE };
 // Shares LIGHT with Shade, so a variant of the two can't tell which a name means.
 enum class Tone : uint8_t { LIGHT };
 
-// A type with its own serializer, written as a string instead of its members.
+// A write-only Serializer (no from_wire).
 struct Tag {
     uint32_t id = 0;
 };
 
-// A type written as its wire type, a string such as "1.2".
+// A round-trip Serializer written as a string such as "1.2".
 struct Version {
     uint32_t major = 0;
     uint32_t minor = 0;
@@ -54,6 +58,7 @@ struct Point {
 
 struct SquareShape {
     uint32_t side = 0;
+    bool operator==(const SquareShape&) const = default;
 };
 
 struct Inner {
@@ -75,7 +80,8 @@ namespace tt::tt_fabric::visualizer {
 
 template <>
 struct Serializer<serialize_test::Tag> {
-    static SerializedJson to_json(const serialize_test::Tag& tag) { return "tag" + std::to_string(tag.id); }
+    using Wire = std::string;
+    static Wire to_wire(const serialize_test::Tag& tag) { return "tag" + std::to_string(tag.id); }
 };
 
 template <>
@@ -86,16 +92,17 @@ struct Serializer<serialize_test::Version> {
         return std::to_string(version.major) + "." + std::to_string(version.minor);
     }
 
-    static serialize_test::Version from_wire(const Wire& text, const JsonValueReader& value) {
+    static serialize_test::Version from_wire(const Wire& text) {
         const size_t dot = text.find('.');
         if (dot == std::string::npos || dot == 0 || dot + 1 == text.size() ||
             text.find_first_not_of("0123456789.") != std::string::npos ||
             text.find('.', dot + 1) != std::string::npos) {
-            value.fail("is \"{}\", not a version such as 1.2", text);
+            throw std::invalid_argument(fmt::format("is \"{}\", not a version such as 1.2", text));
         }
         return {
             .major = static_cast<uint32_t>(std::stoul(text.substr(0, dot))),
-            .minor = static_cast<uint32_t>(std::stoul(text.substr(dot + 1)))};
+            .minor = static_cast<uint32_t>(std::stoul(text.substr(dot + 1))),
+        };
     }
 };
 
@@ -107,12 +114,11 @@ using serialize_checks::expect_read_fails_with;
 using serialize_checks::expect_reads_back;
 using serialize_checks::read_back;
 
-// Rule 1: a serializer wins over the rules that would otherwise apply, here rule 8's members.
-TEST(Serialize, UsesATypesSerializer) { expect_json(write_json(Tag{.id = 3}), R"("tag3")"); }
+// ============ Writing ============
 
-// Rule 1, a Serializer's wire form: the type is written and read as its wire type, and a from_wire failure names where
-// the value is.
+// Rule 1: a wire-only Serializer wins over the rules that would otherwise apply (here rule 9's struct members).
 TEST(Serialize, WritesAndReadsATypeAsItsWireType) {
+    expect_json(write_json(Tag{.id = 3}), R"("tag3")");
     expect_json(write_json(Version{.major = 1, .minor = 2}), R"("1.2")");
     expect_reads_back(Version{.major = 3, .minor = 14});
     expect_read_fails_with<std::vector<Version>>(R"(["1.2", "3"])", R"(Test: /1 is "3", not a version such as 1.2)");
@@ -153,42 +159,41 @@ TEST(Serialize, WritesSequencesAsArrays) {
     expect_json(write_json(std::vector<bool>{true, false}), "[true, false]");
 }
 
-// Rule 6: a variant writes the alternative it holds, by the first of 6a to 6d that fits.
-TEST(Serialize, WritesAVariantsAlternative) {
-    using Holder = std::variant<Tag, Shade, Size, Empty, Point>;
-    // 6a: an alternative with a serializer.
-    expect_json(write_json(Holder{Tag{.id = 1}}), R"("tag1")");
-    // 6b: an enum, by its name alone.
-    expect_json(write_json(Holder{Shade::DARK_GREY}), R"("dark_grey")");
-    expect_json(write_json(Holder{Size::LARGE}), R"("large")");
-    // 6c: an empty struct, by its kind_name.
-    expect_json(write_json(Holder{Empty{}}), R"("empty")");
-    // 6d: another struct, as its kind_name and its members.
-    expect_json(write_json(Holder{Point{.x = 3, .y = 4}}), R"({"kind": "point", "x": 3, "y": 4})");
+// Rule 6: std::map<std::string, V> as an object keyed by string.
+TEST(Serialize, WritesStringMapsAsObjects) {
+    expect_json(write_json(std::map<std::string, uint32_t>{{"a", 1}, {"b", 2}}), R"({"a": 1, "b": 2})");
+    expect_json(write_json(std::map<std::string, Point>{}), "{}");
 }
 
-// 6c and 6d spell a type's name in snake case.
+// Rule 7: ByEnum<E, V> as an object with every enumerator in enum order.
+TEST(Serialize, WritesByEnumInEnumeratorOrder) {
+    ByEnum<Shade, uint32_t> values;
+    values.get(Shade::LIGHT) = 10;
+    values.get(Shade::DARK_GREY) = 20;
+    expect_json(write_json(values), R"({"light": 10, "dark_grey": 20})");
+}
+
+// Rule 8: a variant writes the alternative it holds, including write-only VALUE alternatives (scalar, Serializer,
+// nested variant), enums, empty structs, lists, and tagged structs.
+TEST(Serialize, WritesAVariantsAlternative) {
+    using Nested = std::variant<uint32_t, std::string>;
+    using Holder = std::variant<Tag, Shade, Size, Empty, std::vector<uint32_t>, Point, Nested>;
+    expect_json(write_json(Holder{Tag{.id = 1}}), R"("tag1")");
+    expect_json(write_json(Holder{Shade::DARK_GREY}), R"("dark_grey")");
+    expect_json(write_json(Holder{Size::LARGE}), R"("large")");
+    expect_json(write_json(Holder{Empty{}}), R"("empty")");
+    expect_json(write_json(Holder{std::vector<uint32_t>{1, 2}}), "[1, 2]");
+    expect_json(write_json(Holder{Point{.x = 3, .y = 4}}), R"({"kind": "point", "x": 3, "y": 4})");
+    expect_json(write_json(Holder{Nested{uint32_t{9}}}), "9");
+    expect_json(write_json(Holder{Nested{std::string("hi")}}), R"("hi")");
+}
+
 TEST(Serialize, SpellsAKindInSnakeCase) {
     expect_json(
         write_json(std::variant<SquareShape>{SquareShape{.side = 2}}), R"({"kind": "square_shape", "side": 2})");
 }
 
-// Rule 7: NamedMembers as an object keyed by its names, in their order. With a key enum, its names are the enum's, and
-// writing anything else fails, as do two members with one name.
-TEST(Serialize, WritesNamedMembersInOrder) {
-    expect_json(write_json(NamedMembers<uint32_t>{.members = {{"zebra", 2}, {"ant", 1}}}), R"({"zebra": 2, "ant": 1})");
-    expect_json(write_json(NamedMembers<Point>{}), "{}");
-    expect_json(
-        write_json(
-            NamedMembers<std::optional<uint32_t>, Shade>{.members = {{"light", std::nullopt}, {"dark_grey", 7}}}),
-        R"({"light": null, "dark_grey": 7})");
-
-    EXPECT_ANY_THROW(write_json(NamedMembers<uint32_t>{.members = {{"ant", 1}, {"ant", 2}}}));
-    EXPECT_ANY_THROW(write_json(NamedMembers<uint32_t, Shade>{.members = {{"light", 1}}}));
-    EXPECT_ANY_THROW(write_json(NamedMembers<uint32_t, Shade>{.members = {{"dark_grey", 1}, {"light", 2}}}));
-}
-
-// Rule 8: a struct as an object of its members, in declaration order, with nested structs as nested objects.
+// Rule 9: a struct as an object of its members, in declaration order, with nested structs as nested objects.
 TEST(Serialize, WritesAStructsMembersInOrder) {
     expect_json(
         write_json(Outer{.zeta = 1, .inner = {.flag = true}, .alpha = "a"}),
@@ -198,15 +203,18 @@ TEST(Serialize, WritesAStructsMembersInOrder) {
 
 // ============ Reading ============
 
-using Holder = std::variant<Shade, Size, Empty, Point>;
+using RoundTripHolder = std::variant<Shade, Size, Empty, std::vector<uint32_t>, Point>;
 
-// Rules 2 to 8 from the serializer's rules, for each type it writes.
 TEST(Serialize, ReadsBackWhatItWrites) {
+    expect_reads_back(uint8_t{7});
     expect_reads_back(uint32_t{4096});
     expect_reads_back(uint64_t{0x123456789});
+    expect_reads_back(int8_t{-128});
     expect_reads_back(int32_t{-1});
-    expect_reads_back(uint8_t{7});
+    expect_reads_back(std::numeric_limits<int64_t>::min());
+    expect_reads_back(std::numeric_limits<uint64_t>::max());
     expect_reads_back(true);
+    expect_reads_back(false);
     expect_reads_back(std::string("text"));
     expect_reads_back(Shade::DARK_GREY);
     expect_reads_back(std::optional<Point>{Point{.x = 1, .y = 2}});
@@ -214,65 +222,71 @@ TEST(Serialize, ReadsBackWhatItWrites) {
     expect_reads_back(std::vector<std::vector<uint32_t>>{{1}, {}});
     expect_reads_back(std::array<uint32_t, 2>{1, 2});
     expect_reads_back(std::vector<bool>{true, false});
-    expect_reads_back(Holder{Shade::LIGHT});
-    expect_reads_back(Holder{Size::LARGE});
-    expect_reads_back(Holder{Empty{}});
-    expect_reads_back(Holder{Point{.x = 3, .y = 4}});
+    expect_reads_back(std::map<std::string, Point>{{"a", Point{.x = 1}}, {"b", Point{.y = 2}}});
+
+    ByEnum<Shade, uint32_t> by_shade;
+    by_shade.get(Shade::LIGHT) = 1;
+    by_shade.get(Shade::DARK_GREY) = 2;
+    expect_reads_back(by_shade);
+
+    expect_reads_back(RoundTripHolder{Shade::LIGHT});
+    expect_reads_back(RoundTripHolder{Size::LARGE});
+    expect_reads_back(RoundTripHolder{Empty{}});
+    expect_reads_back(RoundTripHolder{std::vector<uint32_t>{3, 4}});
+    expect_reads_back(RoundTripHolder{Point{.x = 3, .y = 4}});
     expect_reads_back(Outer{.zeta = 1, .inner = {.flag = true}, .alpha = "a"});
 }
 
-// NamedMembers read back in the object's order; with a key enum, each of its names must be there.
-TEST(Serialize, ReadsBackNamedMembers) {
-    const NamedMembers<Point> points{.members = {{"b", Point{.x = 1}}, {"a", Point{.y = 2}}}};
-    EXPECT_EQ(read_back<NamedMembers<Point>>(write_json(points)).members, points.members);
-    const NamedMembers<uint32_t, Shade> by_shade{.members = {{"light", 1}, {"dark_grey", 2}}};
-    EXPECT_EQ((read_back<NamedMembers<uint32_t, Shade>>(write_json(by_shade)).members), by_shade.members);
+TEST(Serialize, ReadsStructMembersWithExtraKeys) {
+    const SerializedJson json = SerializedJson::parse(R"({"file_kind": "demo", "x": 3, "y": 4})");
+    require_exact_key(json, "file_kind", "demo", "Test");
+    const Point point = read_struct_members<Point>(json, {"file_kind"}, "Test");
+    EXPECT_EQ(point, (Point{.x = 3, .y = 4}));
 
-    expect_read_fails_with<NamedMembers<uint32_t, Shade>>(R"({"light": 1})", "Test: /dark_grey is missing");
-    expect_read_fails_with<NamedMembers<uint32_t, Shade>>(
-        R"({"light": 1, "dark_grey": 2, "pale": 3})", "Test: the top level has keys this reader doesn't read: /pale");
-    expect_read_fails_with<NamedMembers<uint32_t>>(R"({"a": "1"})", R"(Test: /a is "1", not an unsigned integer)");
+    EXPECT_THROW(require_exact_key(json, "file_kind", "other", "Test"), std::exception);
+    EXPECT_THROW(read_struct_members<Point>(json, {}, "Test"), std::exception);
 }
 
-// A struct's or a struct alternative's members out of an object that holds other keys too, as a field holds its
-// category beside its content.
-TEST(Serialize, TakesMembersOutOfALargerObject) {
-    const SerializedJson json = SerializedJson::parse(R"({"category": "light", "kind": "point", "x": 3, "y": 4})");
-    const auto [shade, holder] = JsonValueReader(json, "Test").read_object([](auto& object) {
-        const Shade category = read_json<Shade>(object.take("category"));
-        return std::pair{category, take_struct_members<Holder>(object)};
-    });
-    EXPECT_EQ(shade, Shade::LIGHT);
-    EXPECT_EQ(holder, (Holder{Point{.x = 3, .y = 4}}));
-}
-
-// Every member's key must be there, and a key no member reads fails.
 TEST(Serialize, FailsOnAMissingOrUnreadKey) {
     expect_read_fails_with<Outer>(R"({"zeta": 1, "inner": {"flag": true}})", "Test: /alpha is missing");
     expect_read_fails_with<Outer>(
         R"({"zeta": 1, "inner": {"flag": true, "extra": 0}, "alpha": "a"})",
         "Test: /inner has keys this reader doesn't read: /inner/extra");
+    expect_read_fails_with<ByEnum<Shade, uint32_t>>(R"({"light": 1})", "Test: /dark_grey is missing");
+    expect_read_fails_with<ByEnum<Shade, uint32_t>>(
+        R"({"light": 1, "dark_grey": 2, "pale": 3})", "Test: the top level has keys this reader doesn't read: /pale");
 }
 
-TEST(Serialize, FailsOnAValueOfTheWrongType) {
+TEST(Serialize, FailsOnAValueOfTheWrongTypeOrWidth) {
     expect_read_fails_with<Outer>(
         R"({"zeta": "1", "inner": {"flag": true}, "alpha": "a"})", R"(Test: /zeta is "1", not an unsigned integer)");
     expect_read_fails_with<std::vector<uint32_t>>(R"({"0": 1})", "Test: the top level is");
+    expect_read_fails_with<std::map<std::string, uint32_t>>(
+        R"({"a": "1"})", R"(Test: /a is "1", not an unsigned integer)");
+    expect_read_fails_with<uint32_t>("-1", "not an unsigned integer");
+    expect_read_fails_with<uint32_t>("1.5", "not an unsigned integer");
+    expect_read_fails_with<uint32_t>("true", "not an unsigned integer");
+    expect_read_fails_with<bool>("1", "not a boolean");
+    expect_read_fails_with<uint8_t>("256", "doesn't fit 8 bits");
+    expect_read_fails_with<int8_t>("128", "doesn't fit 8 signed bits");
+    expect_read_fails_with<int8_t>("-129", "doesn't fit 8 signed bits");
+    expect_read_fails_with<int64_t>("18446744073709551615", "doesn't fit 64 signed bits");
 }
 
 TEST(Serialize, FailsOnANameItCannotRead) {
     expect_read_fails_with<std::vector<Shade>>(R"(["pale"])", R"(Test: /0 is "pale", which names no Shade)");
-    expect_read_fails_with<std::vector<Holder>>(
-        R"(["huge"])", R"(Test: /0 is "huge", which names no Shade or Size or Empty or Point)");
-    expect_read_fails_with<std::vector<Holder>>(
-        R"([{"kind": "circle"}])", R"(Test: /0/kind is "circle", which names no Shade or Size or Empty or Point)");
+    expect_read_fails_with<std::vector<RoundTripHolder>>(
+        R"(["huge"])", R"(Test: /0 is "huge", which names no Shade or Size or Empty or a list or Point)");
+    expect_read_fails_with<std::vector<RoundTripHolder>>(
+        R"([{"kind": "circle"}])",
+        R"(Test: /0/kind is "circle", which names no Shade or Size or Empty or a list or Point)");
     expect_read_fails_with<std::vector<std::variant<Shade, Tone>>>(
         R"(["light"])", R"(Test: /0 is "light", which more than one of Shade or Tone name)");
 }
 
 TEST(Serialize, FailsOnAnArrayOfTheWrongLength) {
     expect_read_fails_with<std::array<uint32_t, 2>>("[1]", "Test: the top level holds 1 elements, not 2");
-    expect_read_fails_with<std::array<uint32_t, 2>>("[1, 2, 3]", "Test: /2 is past the 2 elements the array holds");
+    expect_read_fails_with<std::array<uint32_t, 2>>("[1, 2, 3]", "Test: the top level holds 3 elements, not 2");
 }
 
 }  // namespace
