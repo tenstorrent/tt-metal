@@ -734,9 +734,8 @@ class ttMLA:
         )
         ttMLA.check_supported(model_config, layer_idx, self._has_indexer, mesh_device.shape[tp_axis])
         # KV sharing (kv_sharing.py): a layer that attends to another layer's KV has no KV stem; it writes that
-        # layer's KV record (forward's kv_record) into its own slot. A layer other layers attend to writes its own slot
-        # like any KV owner, packs the same fields into its chunk's record once and leaves it in last_kv_record for the
-        # caller to hand on.
+        # layer's KV record (forward's kv_record) into its own slot. A layer other layers attend to packs its chunk's
+        # record once, writes its own slot from it and leaves it in last_kv_record for the caller to hand on.
         self._owns_kv = kv_sharing.owns_kv(model_config, layer_idx)
         self.is_kv_source = layer_idx == kv_sharing.kv_shared_source(model_config)
         self.last_kv_record = None
@@ -2277,16 +2276,13 @@ class ttMLA:
             kv_intermediates["tt_kv_nope"] = ttnn.clone(tt_kv_nope)
             kv_intermediates["tt_kv_rope"] = ttnn.clone(tt_kv_rope)
 
-        if self._has_indexer and not return_kv_intermediates:
-            # Keep separate fields alive until the cache writer packs them directly into storage (and dequantizes
-            # them into the cache's export copy). A KV source also packs them into the record its consumers write
-            # (_kv_stem_or_record), which takes row-major RoPE.
+        if self._has_indexer and not return_kv_intermediates and not self.is_kv_source:
+            # Keep separate fields alive until the cache writer packs them directly into storage. A KV source
+            # packs them below instead: the packed record is what it writes and what its consumers write.
             if kvpe_cache.format == MlaKvCacheFormat.BF16_RM:
                 return (tt_kv_nope, tt_kv_rope), None, None
             if kvpe_cache.format == MlaKvCacheFormat.SCALED_FP8:
-                fields = kvpe_cache.prepare_scaled_fp8_inputs(
-                    tt_kv_nope, tt_kv_rope, keep_rope_tiled=not self.is_kv_source
-                )
+                fields = kvpe_cache.prepare_scaled_fp8_inputs(tt_kv_nope, tt_kv_rope, keep_rope_tiled=True)
                 ttnn.deallocate(tt_kv_nope)
                 if fields[2] is not tt_kv_rope:
                     ttnn.deallocate(tt_kv_rope)
@@ -2338,8 +2334,8 @@ class ttMLA:
             kv_a=kv_a,
         )
         if self.is_kv_source:
-            # The record its consumers write: packed from the fields this layer writes, or the packed row itself.
-            self.last_kv_record = kvpe_cache.pack_fields(tt_kvpe) if isinstance(tt_kvpe, tuple) else tt_kvpe
+            assert not isinstance(tt_kvpe, tuple), "a KV source's stem returns its packed record"
+            self.last_kv_record = tt_kvpe
         return tt_kvpe, tt_kv_nope, kv_intermediates
 
     def take_kv_record(self) -> Optional[ttnn.Tensor]:
@@ -2444,57 +2440,9 @@ class ttMLA:
                 values, scales, rope = values
             else:
                 values, rope = values
-        self._write_kv_rows(
-            cache.storage,
-            values,
-            rope=rope,
-            scales=scales,
-            cache_user_id=cache_user_id,
-            cache_layer_idx=cache_layer_idx,
-            kv_actual_isl=kv_actual_isl,
-            actual_end=actual_end,
-            metadata=metadata,
-            tp_axis=tp_axis,
-        )
-        # The export copy (MlaKvCache.export) takes the same rows dequantized. Only a layer that owns its KV writes
-        # fields; a layer writing another layer's packed record has no export rows of its own (the migration table
-        # publishes the source layer's rows for it).
-        if cache.export is not None and scales is not None:
-            latent, export_rope = cache.export_fields(values, scales, rope)
-            self._write_kv_rows(
-                cache.export.storage,
-                latent,
-                rope=export_rope,
-                scales=None,
-                cache_user_id=cache_user_id,
-                cache_layer_idx=cache_layer_idx,
-                kv_actual_isl=kv_actual_isl,
-                actual_end=actual_end,
-                metadata=metadata,
-                tp_axis=tp_axis,
-            )
-            ttnn.deallocate(latent)
-            if export_rope is not rope:
-                ttnn.deallocate(export_rope)
-
-    def _write_kv_rows(
-        self,
-        storage: ttnn.Tensor,
-        values: ttnn.Tensor,
-        *,
-        rope: Optional[ttnn.Tensor],
-        scales: Optional[ttnn.Tensor],
-        cache_user_id: int,
-        cache_layer_idx: int,
-        kv_actual_isl: int,
-        actual_end: Optional[int],
-        metadata: Optional[ttnn.Tensor],
-        tp_axis: Optional[int],
-    ) -> None:
-        """One update_padded_kv_cache of this chunk's rows into ``storage`` (see _update_kv_cache)."""
         if metadata is not None:
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-                storage,
+                cache.storage,
                 values,
                 metadata[0],  # slot_idx tensor
                 metadata[1],  # kv_actual_global tensor
@@ -2508,7 +2456,7 @@ class ttMLA:
             )
         else:
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-                storage,
+                cache.storage,
                 values,
                 slot_idx=cache_user_id,
                 layer_idx=cache_layer_idx,
@@ -2869,7 +2817,7 @@ class ttMLA:
             metadata=metadata,
             injected=indexer_indices is not None,
             next_step=next_step,
-            kvpe_borrowed=kv_record is not None or tt_kvpe is self.last_kv_record,
+            kvpe_borrowed=kv_record is not None or self.is_kv_source,
         )
         if selection_state is not None:
             attn_out, indices = self._sparse_chunked_attn_overlapped(
@@ -3494,7 +3442,7 @@ class ttMLA:
             metadata=metadata,
             tp_axis=self.tp_shard_kv_axis,  # KV dedup: write only this chip's 1/tp window
         )
-        borrowed = kv_record is not None or tt_kvpe is self.last_kv_record  # a KV record stays its owner's
+        borrowed = kv_record is not None or self.is_kv_source  # a KV record stays its owner's
         for value in () if borrowed else tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
             ttnn.deallocate(value)
 

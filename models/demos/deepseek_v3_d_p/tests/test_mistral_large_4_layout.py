@@ -197,18 +197,14 @@ def test_the_kv_of_more_users_is_the_kv_of_one_times_the_users():
 @pytest.mark.parametrize(
     "split, max_users",
     [
-        # The KVPE cache's bf16 export copy (decode's rows, tt_metal_tracker-5nmd.2.14) binds every cut at two users:
-        # without it cut 35 fits [6, 5], cut 36 [5, 5].
-        pytest.param([(0, 36), (36, 36)], [2, 2], id="cut-36"),
-        pytest.param([(0, 35), (35, 37)], [2, 2], id="cut-35-default"),
-        pytest.param([(0, 34), (34, 38)], [2, 2], id="cut-34"),
+        pytest.param([(0, 36), (36, 36)], [5, 5], id="cut-36"),
+        pytest.param([(0, 35), (35, 37)], [6, 5], id="cut-35-default"),
+        pytest.param([(0, 34), (34, 38)], [6, 5], id="cut-34"),
     ],
 )
 def test_users_that_fit_each_stage_at_the_1m_window(split, max_users):
     got = [
-        stage_dram(
-            ML4, _params(first, count), MlaKvCacheFormat.SCALED_FP8, 8, export_format=MlaKvCacheFormat.BF16_RM
-        ).max_users(BLACKHOLE_DRAM.bytes_per_bank)
+        stage_dram(ML4, _params(first, count), MlaKvCacheFormat.SCALED_FP8, 8).max_users(BLACKHOLE_DRAM.bytes_per_bank)
         for first, count in split
     ]
     assert got == max_users
@@ -218,13 +214,13 @@ def test_users_that_fit_each_stage_at_the_1m_window(split, max_users):
 @pytest.mark.parametrize(
     "first, count, overrides, message",
     [
-        # The default cut's stage 1 fits two (each cut's counts: test_users_that_fit_each_stage_at_the_1m_window).
+        # The default cut's stage 1 fits five (each cut's counts: test_users_that_fit_each_stage_at_the_1m_window).
         pytest.param(
             35,
             37,
-            dict(num_users=3),
-            "for 3 user slot\\(s\\) .* predicted to fit 2 user slot",
-            id="cut-35-stage1-3-users",
+            dict(num_users=6),
+            "for 6 user slot\\(s\\) .* predicted to fit 5 user slot",
+            id="cut-35-stage1-6-users",
         ),
         pytest.param(
             0, 35, dict(chunk_size=5120), "measured at chunks up to 2560 tokens", id="chunk-larger-than-measured"
