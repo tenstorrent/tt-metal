@@ -817,7 +817,8 @@ def read_ahead(file_names, *, depth: int = 8):
     read again by the caller's load.
 
     Args:
-        file_names (Iterable[str | pathlib.Path]): the files, in the order they will be loaded.
+        file_names (Sequence[str | pathlib.Path]): the files, in the order they will be loaded. The list is
+            taken in full on entry.
 
     Keyword Args:
         depth (int, optional): how many files to read ahead of the current one. Defaults to 8.
