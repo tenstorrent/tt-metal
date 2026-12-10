@@ -661,7 +661,8 @@ constexpr bool pack_sum_switches_l1_acc(const pack_params& params)
 //     two P with the same key program the packer identically. Its structured binding names every member of
 //     pack_params, so a new field does not compile until it is keyed or named as ignored.
 // A hit keeps configure's packer-idle STALLWAIT (execute relies on it: the WRCFGs of the Dest offset and the L1
-// address must not overtake an earlier pack's PACRs) and its address counter reset, and skips the rest.
+// address must not overtake an earlier pack's PACRs) and skips the rest, the address counter reset included: the
+// packers' address counters are already where configure sets them ("The address counters on a hit", below).
 // The tile count is configure's only through the MOP (pack_program_mop: the run's outer loop count, pack_run_tiles).
 // So a P that differs from the programmed one only in its tile count (pack_config_key_but_tiles: a 4-tile round and
 // a single tail tile of one tensor) takes the hit path plus pack_program_mop<P>, step 8 of configure, in configure's
@@ -772,8 +773,21 @@ LLK2_OUTLINE void pack_configure_miss(const std::uint64_t key, const std::uint32
     pack_programmed_for = key;
 }
 
-/// pack_configure<P>, or, when the packer is already programmed for P, only configure's wait for the packer and its
-/// address counter reset (the comment above).
+// The address counters on a hit. configure sets them to channel 0 all 0, channel 1
+// X = face_cols - 1 and the rest 0 (pack_configure_counters). Every execute leaves them so, whatever the form:
+//   - Only pack.h writes the packers' counters on the pack thread (configure, execute: Y per tile in the per-tile
+//     form, W = 0 in the block form), and a PACR moves them only through its address modifier (PACR.md, AddrMod),
+//     which configure programs to move channel 0's Y (and Z, tiny tiles) alone (pack_configure_addr_mods).
+//   - Every MOP run ends with pack_run_end, which clears Y and Z (pack_run_mop; the sum form's first tile ends its
+//     one-tile run with pack_run_end too). So when execute returns, channel 0's Y and Z are 0, X and W are what
+//     configure or execute set (0), and channel 1 was never moved.
+// The per-tile and the block form already rely on this between the tiles of one call (execute sets only Y per tile,
+// and the block form only W). A hit follows an execute of the same P (any other P configures and moves the record,
+// pack_configure_miss), so it finds the counters exactly as configure would leave them, and a counter reset there
+// would only add three SETADCs to every pack's critical path (evidence/opt.pack_launch). New pack-thread code that
+// moves a packer counter otherwise must call pack_forget_configuration(), as for any other register configure writes.
+/// pack_configure<P>, or, when the packer is already programmed for P, only configure's wait for the packer (the
+/// comment above).
 template <pack_params P>
 inline __attribute__((always_inline)) void pack_configure_once()
 {
@@ -783,9 +797,9 @@ inline __attribute__((always_inline)) void pack_configure_once()
         constexpr std::uint64_t key = pack_config_key(P);
         if (pack_programmed_for == key)
         {
-            // configure's one wait for the packer (see pack_configure), then its counter reset.
+            // configure's one wait for the packer (see pack_configure). No counter reset: the counters are where
+            // configure set them ("The address counters on a hit").
             hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>();
-            pack_configure_counters();
             return;
         }
         static_assert(pack_run_tiles(P) <= platform::mop_max_loop_count, "a run's tiles must fit the MOP's outer loop count");

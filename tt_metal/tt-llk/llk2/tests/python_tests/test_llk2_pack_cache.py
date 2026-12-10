@@ -9,6 +9,8 @@ before in one field, so a configuration reused when it must not be shows up as o
   formats  UInt8 <-> Int8 (one format_id, configured differently): OUT, OTHER, OUT, OTHER slots, compared as bytes
   relu     on, off, on, on: the on slots are max(off slot, 0), the off slot keeps its negatives
   l1_acc   off, off then on, off again: slot 0 is twice slot 1, and slot 1 is y (a stale On would add)
+  repeat   the same Plan four times: a hit skips configure, the address counter reset included, so every slot must
+           be byte-identical to the first (block form: Float16_b, Float32; per-tile form: Bfp8_b)
 ROUNDS rounds alternate the Dest ring's sections; every pack after the kernel's first follows another pack.
 """
 
@@ -27,7 +29,7 @@ from llk2_paths import cpp_source, include_dirs
 ROUNDS = 4
 SLOTS = 4
 TILES = 2  # the Dest tensor and every slot: one tile row of two tiles
-SEQUENCES = {"formats": 0, "relu": 1, "l1_acc": 2}
+SEQUENCES = {"formats": 0, "relu": 1, "l1_acc": 2, "repeat": 3}
 
 
 @dataclass
@@ -49,6 +51,9 @@ CASES = [
     ("relu", DataFormat.Float16_b),
     ("l1_acc", DataFormat.Float32),
     ("l1_acc", DataFormat.Float16_b),
+    ("repeat", DataFormat.Float16_b),
+    ("repeat", DataFormat.Float32),
+    ("repeat", DataFormat.Bfp8_b),
 ]
 
 
@@ -100,6 +105,14 @@ def test_llk2_pack_cache(case):
         ]
         assert not bad, f"slots that differ from the first pack of their format (round, slot): {bad}"
         assert not torch.equal(first, other), "UInt8 and Int8 packs of negatives must not be the same bytes"
+        return
+
+    if seq == "repeat":
+        first = slots[0][0]
+        bad = [(r, s) for r in range(ROUNDS) for s in range(SLOTS) if not torch.equal(slots[r][s], first)]
+        assert not bad, f"slots that differ from the round's first pack of the same Plan (round, slot): {bad}"
+        tolerance = 2.0**-6 if out_format == DataFormat.Bfp8_b else 2.0**-7
+        assert torch.allclose(first.float(), x, rtol=tolerance, atol=tolerance * x.abs().max().item()), "the first pack is not x"
         return
 
     for r in range(ROUNDS):

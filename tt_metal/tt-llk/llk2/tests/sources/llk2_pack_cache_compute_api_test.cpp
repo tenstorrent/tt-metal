@@ -14,6 +14,10 @@
 //      exponent section, so OTHER fits an OUT slot and the host compares the bytes.
 //   1  ReLU: on, off, on, on (the last one a reuse of the same Plan).
 //   2  L1 accumulation: slot 1 off (y), slot 0 off then on (2y), slot 1 off again (y; a stale On would give 2y).
+//   3  repeat: the same Plan four times (every pack but a round's first follows a pack of the same Plan): a hit
+//      does not reset the packers' address counters (llk_lib/pack.h, "The address counters on a hit"), so a
+//      counter an execute left moved shows as a slot that differs from the first. PACK_OUT Float16_b / Float32 packs
+//      in the block form, Bfp8_b in the per-tile form.
 
 #include <cstdint>
 
@@ -65,6 +69,13 @@ inline __attribute__((always_inline)) void packs(const Y& y, const Slot& slot)
         llk::pack(y, out(1));
         llk::pack<relu>(y, out(2));
         llk::pack<relu>(y, out(3));
+    }
+    else if constexpr (Seq == 3)
+    {
+        for (std::uint32_t s = 0; s < SLOTS; s++)
+        {
+            llk::pack(y, out(s));
+        }
     }
     else
     {
