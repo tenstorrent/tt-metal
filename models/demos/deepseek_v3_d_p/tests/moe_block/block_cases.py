@@ -340,18 +340,18 @@ MODELS = {
     "kimi_k3_1": BlockModel("kimi_k3_1", KimiK31Config, _k3_weights, _k3_reference, pcc=0.965),
     "dsv41_flash": BlockModel("dsv41_flash", DeepSeekV41FlashConfig, _dsv41_weights, _dsv41_reference, pcc=0.98),
     "minimax_m3": BlockModel("minimax_m3", MiniMaxM3BlockConfig, _m3_weights, _m3_reference, pcc=0.98, layer=3),
-    # Mistral Large 4 (synthetic weights, routed experts as stored in bfp4): each bar is the clean device value times
-    # 1.1 in its error (1 - PCC, NRMSE, |gain - 1|), rounded up to two significant digits: PCC 0.99982, NRMSE 0.0190,
-    # gain 0.9994. The PCC floor fails the picks' softmax scores left un-renormalized (0.9875); the block's output
+    # Mistral Large 4 (synthetic weights, routed experts as stored in bfp4): bit-identical on repeat and on both 4x4 tray
+    # halves, so each bar is the worst clean row's error (1 - PCC, NRMSE, |gain - 1|) rounded up to two significant
+    # digits: PCC 0.999818, NRMSE 0.01905, gain 0.99941. The PCC floor fails the picks' softmax scores left un-renormalized (0.9875); the block's output
     # scaled x0.97 / x1.03 keeps PCC 0.99982 and fails NRMSE (0.037 / 0.036) and gain (0.968 / 1.030).
     "mistral_large_4": BlockModel(
         "mistral_large_4",
         MistralLarge4Config,
         _ml4_weights,
         _ml4_reference,
-        pcc=0.9998,
-        nrmse=0.021,
-        gain_tolerance=0.00065,
+        pcc=0.99981,
+        nrmse=0.02,
+        gain_tolerance=0.0006,
     ),
 }
 

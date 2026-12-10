@@ -111,73 +111,74 @@ class StreamBar:
 
 # Bars per layer family (``_family``). Streams: the layer's update (output minus input), its output (PCC only: its
 # error is the update's), and the cache's latent and rotated key on a layer that owns its KV (rope on a RoPE layer).
-# Each bar is its family's worst clean value over 7680 rows, with the margin below, beside it. Every layer
-# of a family runs the same code path and only its weights differ; the clean values are bit-identical on repeat.
-# Margin: each error quantity (1 - PCC, NRMSE, |gain - 1|, 1 - overlap / agreement) of the family's worst layer times
-# 1.1, rounded up to two significant digits.
+# Each bar is its family's worst clean value over 7680 rows, with the margin below, beside it. Every layer of a family
+# runs the same code path and only its weights differ.
+# Margin: the clean values are bit-identical on repeat, across heads and on both 4x4 tray halves, so the only margin is
+# the log's rounding: each error quantity (1 - PCC, NRMSE, |gain - 1|, 1 - overlap / agreement) of the family's worst
+# layer rounded up to two significant digits.
 # Detection: a uniform scale of L35's update by x0.97 / x1.03 leaves PCC and NRMSE inside the bars and moves the gain to
-# 0.963 / 1.027, outside 1 +- 0.012.
+# 0.963 / 1.027, outside 1 +- 0.011.
 # A KV consumer's relayed slot must equal its source's record, and a NoPE layer caches a zero rotated key, as the trace
 # does; both are exact.
 FAMILY_BARS = {
     "dense": {
         "update": StreamBar(
-            pcc=0.99986, nrmse=0.018, gain_tolerance=0.0012
+            pcc=0.99987, nrmse=0.016, gain_tolerance=0.0011
         ),  # worst PCC 0.999876 (L0), NRMSE 0.0158 (L0), gain 1.0010 (L0) .. 1.0010 (L0)
         "latent": StreamBar(
-            pcc=0.999967, nrmse=0.009, gain_tolerance=0.0028
+            pcc=0.999969, nrmse=0.0081, gain_tolerance=0.0025
         ),  # worst PCC 0.999970 (L0), NRMSE 0.0081 (L0), gain 0.9975 (L0) .. 0.9975 (L0)
         "rope": StreamBar(
-            pcc=0.999983, nrmse=0.0068, gain_tolerance=0.003
+            pcc=0.999984, nrmse=0.0062, gain_tolerance=0.0028
         ),  # worst PCC 0.999985 (L0), NRMSE 0.0062 (L0), gain 1.0027 (L0) .. 1.0027 (L0)
-        "output": StreamBar(pcc=0.999909),  # worst 0.999918 (L0)
-        "selection_overlap": 0.982,  # worst 0.984278 (L0)
+        "output": StreamBar(pcc=0.999917),  # worst 0.999918 (L0)
+        "selection_overlap": 0.984,  # worst 0.984278 (L0)
     },
     "moe-rope-own-idx": {
         "update": StreamBar(
-            pcc=0.992, nrmse=0.14, gain_tolerance=0.024
+            pcc=0.9927, nrmse=0.13, gain_tolerance=0.022
         ),  # worst PCC 0.992789 (L52), NRMSE 0.1200 (L52), gain 0.9785 (L10) .. 1.0186 (L13)
         "latent": StreamBar(
-            pcc=0.999903, nrmse=0.015, gain_tolerance=0.0072
+            pcc=0.999911, nrmse=0.014, gain_tolerance=0.0066
         ),  # worst PCC 0.999912 (L10), NRMSE 0.0136 (L10), gain 0.9935 (L1) .. 1.0044 (L8)
         "rope": StreamBar(
-            pcc=0.99997, nrmse=0.0082, gain_tolerance=0.0025
+            pcc=0.999972, nrmse=0.0074, gain_tolerance=0.0023
         ),  # worst PCC 0.999973 (L28), NRMSE 0.0074 (L28), gain 0.9993 (L2) .. 1.0022 (L52)
-        "output": StreamBar(pcc=0.99919),  # worst 0.999267 (L68)
-        "selection_overlap": 0.932,  # worst 0.938797 (L10)
-        "expert_agreement": 0.983,  # worst 0.985091 (L44)
+        "output": StreamBar(pcc=0.99926),  # worst 0.999267 (L68)
+        "selection_overlap": 0.938,  # worst 0.938797 (L10)
+        "expert_agreement": 0.985,  # worst 0.985091 (L44)
     },
     "moe-nope-own-idx": {
         "update": StreamBar(
-            pcc=0.9939, nrmse=0.12, gain_tolerance=0.012
+            pcc=0.9945, nrmse=0.11, gain_tolerance=0.011
         ),  # worst PCC 0.994519 (L15), NRMSE 0.1046 (L15), gain 0.9894 (L15) .. 1.0094 (L11)
         "latent": StreamBar(
-            pcc=0.999947, nrmse=0.012, gain_tolerance=0.0081
+            pcc=0.999951, nrmse=0.011, gain_tolerance=0.0073
         ),  # worst PCC 0.999952 (L35), NRMSE 0.0106 (L15), gain 0.9927 (L15) .. 0.9985 (L7)
-        "output": StreamBar(pcc=0.99977),  # worst 0.999797 (L31)
-        "selection_overlap": 0.967,  # worst 0.970520 (L27)
-        "expert_agreement": 0.976,  # worst 0.978743 (L11)
+        "output": StreamBar(pcc=0.99979),  # worst 0.999797 (L31)
+        "selection_overlap": 0.97,  # worst 0.970520 (L27)
+        "expert_agreement": 0.978,  # worst 0.978743 (L11)
     },
     "moe-rope-shared-idx": {
         "update": StreamBar(
-            pcc=0.9932, nrmse=0.13, gain_tolerance=0.036
+            pcc=0.9938, nrmse=0.12, gain_tolerance=0.032
         ),  # worst PCC 0.993850 (L49), NRMSE 0.1111 (L49), gain 0.9681 (L26) .. 1.0045 (L29)
         "latent": StreamBar(
-            pcc=0.99993, nrmse=0.014, gain_tolerance=0.0045
+            pcc=0.999936, nrmse=0.013, gain_tolerance=0.0041
         ),  # worst PCC 0.999937 (L62), NRMSE 0.0120 (L61), gain 0.9960 (L61) .. 0.9992 (L38)
         "rope": StreamBar(
-            pcc=0.999969, nrmse=0.0084, gain_tolerance=0.0027
+            pcc=0.999971, nrmse=0.0077, gain_tolerance=0.0024
         ),  # worst PCC 0.999972 (L22), NRMSE 0.0076 (L29), gain 1.0010 (L18) .. 1.0024 (L58)
-        "output": StreamBar(pcc=0.9987),  # worst 0.998845 (L69)
-        "expert_agreement": 0.979,  # worst 0.981380 (L29)
+        "output": StreamBar(pcc=0.9988),  # worst 0.998845 (L69)
+        "expert_agreement": 0.981,  # worst 0.981380 (L29)
     },
     "kv-consumer": {
         "update": StreamBar(
-            pcc=0.9925, nrmse=0.13, gain_tolerance=0.021
+            pcc=0.9932, nrmse=0.12, gain_tolerance=0.019
         ),  # worst PCC 0.993235 (L67), NRMSE 0.1163 (L67), gain 0.9815 (L71) .. 0.9992 (L51)
-        "output": StreamBar(pcc=0.99895),  # worst 0.999049 (L71)
-        "selection_overlap": 0.953,  # worst 0.957498 (L71)
-        "expert_agreement": 0.986,  # worst 0.988118 (L39)
+        "output": StreamBar(pcc=0.99904),  # worst 0.999049 (L71)
+        "selection_overlap": 0.957,  # worst 0.957498 (L71)
+        "expert_agreement": 0.988,  # worst 0.988118 (L39)
     },
 }
 
@@ -450,7 +451,7 @@ def _check(layer: int, measured: Measured) -> None:
             want, got, name=name, pcc_threshold=bar.pcc, nrmse_threshold=bar.nrmse, gain_tolerance=bar.gain_tolerance
         )
         failures += result.failures
-        report.append(f"{name} PCC {result.pcc:.6f} NRMSE {result.nrmse:.4f} gain {result.gain:.4f}")
+        report.append(f"{name} PCC {result.pcc:.6f} NRMSE {result.nrmse:.6f} gain {result.gain:.6f}")
     for name, value in measured.scores.items():
         report.append(f"{name} {value:.6f}")
         if name in bars and not value >= bars[name]:
