@@ -92,6 +92,16 @@ void AtenSortDeviceOperation::validate_on_program_cache_hit(
     check_given_outputs(attrs, t);
 }
 
+ttsl::hash::hash_t AtenSortDeviceOperation::compute_program_hash(
+    const operation_attributes_t& attrs, const tensor_args_t& t) {
+    // Every attribute and x's spec (shape, dtype, layout, tile, memory config) shape the program. The preallocated
+    // outputs are left out: a given output has exactly the spec the op would allocate (both validators refuse any
+    // other), so whether one was given changes no program, and override_runtime_arguments writes the outputs'
+    // addresses on every hit.
+    return tt::tt_metal::operation::hash_operation<AtenSortDeviceOperation>(
+        attrs.dim, attrs.descending, attrs.is_topk, attrs.k, attrs.output_memory_config, t.input.tensor_spec());
+}
+
 AtenSortDeviceOperation::spec_return_value_t AtenSortDeviceOperation::compute_output_specs(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     ttnn::Shape out_shape = t.input.logical_shape();

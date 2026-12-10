@@ -249,9 +249,10 @@ void kernel_main() {
     const uint32_t indices_addr = get_common_arg_val<uint32_t>(common::INDICES_ADDR);
     const uint32_t zero_begin = get_arg_val<uint32_t>(rt::ZERO_BEGIN);  // the core's pages of the partial tile rows
     const uint32_t zero_end = get_arg_val<uint32_t>(rt::ZERO_END);
-    constexpr uint32_t PEERS_ARG =
-        rt::PEERS;  // GROUP_SIZE words: NoC x | y << 16 of the group's cores; [0] = coordinator
-    const uint32_t coord_xy = get_arg_val<uint32_t>(PEERS_ARG);
+    // GROUP_SIZE common words: NoC x | y << 16 of the group's cores (the group's row, first_line its index); [0] =
+    // coordinator
+    const uint32_t peers_arg = common::PEERS + first_line * GROUP_SIZE;
+    const uint32_t coord_xy = get_common_arg_val<uint32_t>(peers_arg);
     const bool coordinator = rank == 0;
 
     const auto x_acc = TensorAccessor(x_args, x_addr, X_TILE_BYTES);
@@ -361,7 +362,7 @@ void kernel_main() {
     const uint32_t m = slice_end - slice_begin;  // elements of this core's slice
 
     for (uint32_t c = 0; c < GROUP_SIZE; ++c) {
-        plan.peer_xy[c] = get_arg_val<uint32_t>(PEERS_ARG + c);
+        plan.peer_xy[c] = get_common_arg_val<uint32_t>(peers_arg + c);
     }
 
     for (uint32_t round = 0; round < rounds; ++round) {
@@ -471,7 +472,7 @@ void kernel_main() {
         stores_landed(stage_pos + (SAMPLES - 1) * sizeof(uint32_t));
         // the samples -> slot `rank - sorter` of the sorter of this rank's half
         const uint32_t sorter = POOL_SORTERS == 2 && rank >= HALF ? HALF : 0;
-        const uint32_t sorter_xy = get_arg_val<uint32_t>(PEERS_ARG + sorter);
+        const uint32_t sorter_xy = get_common_arg_val<uint32_t>(peers_arg + sorter);
         const uint32_t half_ranks = POOL_SORTERS == 2 ? (sorter == 0 ? HALF : GROUP_SIZE - HALF) : GROUP_SIZE;
         const bool sorts = rank == sorter;
         if (sorts) {

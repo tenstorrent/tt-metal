@@ -6,10 +6,13 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <fmt/format.h>
 
 #include <tt-metalium/constants.hpp>
 #include <tt-metalium/core_coord.hpp>
@@ -33,6 +36,22 @@ namespace {
 constexpr const char* kAtenSortKernelDir = "ttnn/cpp/ttnn/operations/aten_sort/device/kernels/";
 
 std::string aten_sort_kernel(const char* name) { return std::string(kAtenSortKernelDir) + name; }
+
+// The kernels' -D macros, by name. Host only: the kernels test the macros themselves, so the args header they include
+// must not declare an identifier spelled like one (it would expand to the macro's value).
+namespace define {
+constexpr const char* FACE_SPLIT = "FACE_SPLIT";
+constexpr const char* FS_PERIOD = "FS_PERIOD";
+constexpr const char* FS_LAST_VALID = "FS_LAST_VALID";
+constexpr const char* FS_DOWN = "FS_DOWN";
+constexpr const char* LS_CB_LIN = "LS_CB_LIN";
+constexpr const char* LS_CHECKIN_OFF = "LS_CHECKIN_OFF";
+constexpr const char* LS_SEM_PULLED = "LS_SEM_PULLED";
+constexpr const char* DENSE_ROW = "DENSE_ROW";  // compute and the long writer on dense_row programs
+constexpr const char* TK_WALK = "TK_WALK";
+constexpr const char* TK_COLLECTOR_CORE = "TK_COLLECTOR_CORE";
+constexpr const char* TK_CO_OFF = "TK_CO_OFF";
+}  // namespace define
 
 constexpr tt::DataFormat kWordFormat = tt::DataFormat::Int32;
 constexpr tt::DataFormat kHalfFormat = tt::DataFormat::UInt16;
@@ -77,12 +96,9 @@ struct LongCores {
 
 LongCores aten_sort_long_cores(IDevice* device, const CoreCoord& grid, uint32_t num_cores) {
     LongCores out;
-    std::vector<CoreRange> ranges;
-    for (uint32_t y = 0; y < tt::div_up(num_cores, grid.x); ++y) {
-        const uint32_t x_end = std::min<uint32_t>(grid.x, num_cores - (y * grid.x)) - 1;
-        ranges.emplace_back(CoreCoord(0, y), CoreCoord(x_end, y));
-    }
-    out.all = CoreRangeSet(ranges).merge_ranges();
+    out.all = num_cores_to_corerangeset(num_cores, grid, /*row_wise=*/true);
+    out.logical.reserve(num_cores);
+    out.noc_xy.reserve(num_cores);
     for (uint32_t i = 0; i < num_cores; ++i) {
         const CoreCoord core(i % grid.x, i / grid.x);
         out.logical.push_back(core);
@@ -146,6 +162,7 @@ ProgramDescriptor aten_sort_short_descriptor(
             const uint32_t rank = i % sg.group;
             const uint32_t rounds = (g.units - grp + sg.num_groups - 1) / sg.num_groups;
             std::vector<uint32_t> partners;
+            partners.reserve(sg.partner_bits);
             for (uint32_t b = 0; b < sg.partner_bits; ++b) {
                 partners.push_back(lc.noc_xy[(grp * sg.group) + (rank ^ (1u << b))]);
             }
@@ -279,11 +296,11 @@ ProgramDescriptor aten_sort_short_descriptor(
         const uint32_t period = down ? g.matrix_tile_cols : g.matrix_tile_rows;
         const uint32_t last_valid =
             down ? g.last_tile_cols : g.matrix_rows - (tt::constants::TILE_HEIGHT * (g.matrix_tile_rows - 1));
-        defines.emplace_back(args::define::FACE_SPLIT, "1");
-        defines.emplace_back(args::define::FS_PERIOD, std::to_string(period));
-        defines.emplace_back(args::define::FS_LAST_VALID, std::to_string(last_valid));
+        defines.emplace_back(define::FACE_SPLIT, "1");
+        defines.emplace_back(define::FS_PERIOD, std::to_string(period));
+        defines.emplace_back(define::FS_LAST_VALID, std::to_string(last_valid));
         if (down) {
-            defines.emplace_back(args::define::FS_DOWN, "1");
+            defines.emplace_back(define::FS_DOWN, "1");
         }
     }
 
@@ -387,6 +404,18 @@ ProgramDescriptor aten_sort_long_sort_descriptor(
     desc.cbs.push_back(aten_sort_cb(cb::TASK_DONE, 1, ctrl, all));
     desc.cbs.push_back(aten_sort_cb(cb::ZERO_GO, 1, ctrl, all));
     desc.cbs.push_back(aten_sort_cb(cb::RUN_LIN, 4 * lg.block_a, tile_bytes, all));
+    uint64_t l1_bytes = 0;
+    for (const CBDescriptor& c : desc.cbs) {
+        l1_bytes += c.total_size;
+    }
+    if (l1_bytes > plan::LONG_L1_BUDGET_BYTES) {
+        throw std::invalid_argument(fmt::format(
+            "aten_sort: a line of {} elements needs {} B of L1 per core on {} cores (budget {} B)",
+            g.n,
+            l1_bytes,
+            group,
+            plan::LONG_L1_BUDGET_BYTES));
+    }
 
     std::array<uint32_t, args::sem::LONG_SORT_COUNT> sems{};
     for (uint32_t s = 0; s < args::sem::LONG_SORT_COUNT; ++s) {
@@ -537,9 +566,9 @@ ProgramDescriptor aten_sort_long_sort_descriptor(
     compute_ct[cct::IO16] = 0u;
 
     const KernelDescriptor::Defines long_defines{
-        {args::define::LS_CB_LIN, std::to_string(cb::RUN_LIN)},
-        {args::define::LS_CHECKIN_OFF, std::to_string(lg.checkin_off)},
-        {args::define::LS_SEM_PULLED, std::to_string(sems[args::sem::PULLED])},
+        {define::LS_CB_LIN, std::to_string(cb::RUN_LIN)},
+        {define::LS_CHECKIN_OFF, std::to_string(lg.checkin_off)},
+        {define::LS_SEM_PULLED, std::to_string(sems[args::sem::PULLED])},
     };
     KernelDescriptor reader{
         .kernel_source = aten_sort_kernel("aten_sort_long_reader.cpp"),
@@ -548,6 +577,9 @@ ProgramDescriptor aten_sort_long_sort_descriptor(
         .defines = long_defines,
         .config = ReaderConfigDescriptor{}};
     reader.emplace_common_runtime_args({x.buffer(), num_groups, values.buffer(), indices.buffer()});
+    // the groups' rows of NoC words (long_reader_common::PEERS): consecutive cores, so group g's row is noc_xy's
+    // [g * group, (g + 1) * group)
+    reader.common_runtime_args.insert(reader.common_runtime_args.end(), lc.noc_xy.begin(), lc.noc_xy.end());
     KernelDescriptor writer{
         .kernel_source = aten_sort_kernel("aten_sort_long_writer.cpp"),
         .core_ranges = all,
@@ -561,7 +593,7 @@ ProgramDescriptor aten_sort_long_sort_descriptor(
         .compile_time_args = std::move(compute_ct),
         .config = ComputeConfigDescriptor{.fp32_dest_acc_en = true, .dst_full_sync_en = false}};
     TT_FATAL(
-        reader.common_runtime_args.size() == args::long_reader_common::COUNT &&
+        reader.common_runtime_args.size() == args::long_reader_common::PEERS + num_cores &&
             writer.common_runtime_args.size() == args::long_writer_common::COUNT,
         "aten_sort: common args out of sync with aten_sort_args.hpp");
 
@@ -574,7 +606,7 @@ ProgramDescriptor aten_sort_long_sort_descriptor(
         const uint32_t t1 = lg.starts[rank + 1];
         const uint32_t z0 = aten_sort_zero_split(i, lg.zero_units, num_cores);
         const uint32_t z1 = aten_sort_zero_split(i + 1, lg.zero_units, num_cores);
-        std::vector<uint32_t> r(args::long_reader_rt::PEERS, 0u);
+        std::vector<uint32_t> r(args::long_reader_rt::COUNT, 0u);
         r[args::long_reader_rt::RANK] = rank;
         r[args::long_reader_rt::ROUNDS] = rounds;
         r[args::long_reader_rt::FIRST_LINE] = grp;
@@ -582,7 +614,6 @@ ProgramDescriptor aten_sort_long_sort_descriptor(
         r[args::long_reader_rt::T1] = t1;
         r[args::long_reader_rt::ZERO_BEGIN] = z0;
         r[args::long_reader_rt::ZERO_END] = z1;
-        r.insert(r.end(), lc.noc_xy.begin() + (grp * group), lc.noc_xy.begin() + ((grp + 1) * group));
         reader.runtime_args.emplace_back(core, std::move(r));
         std::vector<uint32_t> w(args::long_writer_rt::COUNT, 0u);
         w[args::long_writer_rt::RANK] = rank;
@@ -764,16 +795,16 @@ ProgramDescriptor aten_sort_dense_row_descriptor(
         .core_ranges = all,
         .compile_time_args = std::move(writer_ct),
         .defines =
-            {{args::define::LS_CB_LIN, std::to_string(cb::RUN_LIN)},
-             {args::define::LS_CHECKIN_OFF, std::to_string(dr.checkin_off)},
-             {args::define::DENSE_ROW, "1"}},
+            {{define::LS_CB_LIN, std::to_string(cb::RUN_LIN)},
+             {define::LS_CHECKIN_OFF, std::to_string(dr.checkin_off)},
+             {define::DENSE_ROW, "1"}},
         .config = WriterConfigDescriptor{}};
     writer.emplace_common_runtime_args({values.buffer(), indices.buffer(), x.buffer(), num_cores, g.tensor_line_tiles});
     KernelDescriptor compute{
         .kernel_source = aten_sort_kernel("aten_sort_compute.cpp"),
         .core_ranges = all,
         .compile_time_args = std::move(compute_ct),
-        .defines = {{args::define::DENSE_ROW, "1"}},
+        .defines = {{define::DENSE_ROW, "1"}},
         .config = ComputeConfigDescriptor{.fp32_dest_acc_en = true, .dst_full_sync_en = false}};
     compute.common_runtime_args.assign(args::compute_dense_common::COUNT, 0u);
     compute.common_runtime_args[args::compute_dense_common::POS2_END] = 2 * g.n;
@@ -937,11 +968,11 @@ ProgramDescriptor aten_sort_long_topk_descriptor(
 
     KernelDescriptor::Defines defines;
     if (lt.walk) {
-        defines.emplace_back(args::define::TK_WALK, "1");
+        defines.emplace_back(define::TK_WALK, "1");
     }
     if (dedc) {
-        defines.emplace_back(args::define::TK_COLLECTOR_CORE, "1");
-        defines.emplace_back(args::define::TK_CO_OFF, std::to_string(lt.co_off));
+        defines.emplace_back(define::TK_COLLECTOR_CORE, "1");
+        defines.emplace_back(define::TK_CO_OFF, std::to_string(lt.co_off));
     }
     KernelDescriptor reader{
         .kernel_source = aten_sort_kernel("aten_sort_long_topk_reader.cpp"),
@@ -957,6 +988,17 @@ ProgramDescriptor aten_sort_long_topk_descriptor(
         .defines = defines,
         .config = WriterConfigDescriptor{}};
     writer.emplace_common_runtime_args({values.buffer(), indices.buffer(), x.buffer(), num_groups});
+    // Per group (group g's cores are noc_xy's [g * cpg, (g + 1) * cpg), rank 0 its collector): the collector's NoC
+    // word (topk_reader_common::COORDS) and the row of its workers' (topk_writer_common::PEERS; a dedicated collector
+    // is not a worker).
+    const uint32_t first_worker = dedc ? 1u : 0u;
+    reader.common_runtime_args.reserve(reader.common_runtime_args.size() + num_groups);
+    writer.common_runtime_args.reserve(writer.common_runtime_args.size() + (size_t{num_groups} * group));
+    for (uint32_t grp = 0; grp < num_groups; ++grp) {
+        const auto row = lc.noc_xy.begin() + (grp * cpg);
+        reader.common_runtime_args.push_back(*row);
+        writer.common_runtime_args.insert(writer.common_runtime_args.end(), row + first_worker, row + cpg);
+    }
     KernelDescriptor compute{
         .kernel_source = aten_sort_kernel("aten_sort_compute.cpp"),
         .core_ranges = all,
@@ -964,8 +1006,8 @@ ProgramDescriptor aten_sort_long_topk_descriptor(
         .defines = defines,
         .config = ComputeConfigDescriptor{.fp32_dest_acc_en = true, .dst_full_sync_en = false}};
     TT_FATAL(
-        reader.common_runtime_args.size() == args::topk_reader_common::COUNT &&
-            writer.common_runtime_args.size() == args::topk_writer_common::COUNT,
+        reader.common_runtime_args.size() == args::topk_reader_common::COORDS + num_groups &&
+            writer.common_runtime_args.size() == args::topk_writer_common::PEERS + (num_groups * group),
         "aten_sort: common args out of sync with aten_sort_args.hpp");
 
     for (uint32_t i = 0; i < num_cores; ++i) {
@@ -973,19 +1015,15 @@ ProgramDescriptor aten_sort_long_topk_descriptor(
         const uint32_t grp = i / cpg;
         const uint32_t rank = i % cpg;
         const uint32_t rounds = (lt.lines - grp + num_groups - 1) / num_groups;
-        const auto peers_begin = lc.noc_xy.begin() + (grp * cpg);
-        const auto peers_end = lc.noc_xy.begin() + ((grp + 1) * cpg);
         uint32_t t0 = 0;
         uint32_t t1 = 0;
         uint32_t slabs = 0;
-        auto wpeers_begin = peers_begin;
         if (dedc) {
             if (rank != 0) {
                 t0 = lt.starts[rank - 1];
                 t1 = lt.starts[rank];
                 slabs = lt.slabs[rank - 1];
             }
-            wpeers_begin = peers_begin + 1;
         } else {
             t0 = lt.starts[rank];
             t1 = lt.starts[rank + 1];
@@ -997,9 +1035,8 @@ ProgramDescriptor aten_sort_long_topk_descriptor(
         r[args::topk_reader_rt::FIRST_LINE] = grp;
         r[args::topk_reader_rt::T0] = t0;
         r[args::topk_reader_rt::T1] = t1;
-        r[args::topk_reader_rt::COORD_XY] = *peers_begin;
         reader.runtime_args.emplace_back(core, std::move(r));
-        std::vector<uint32_t> w(args::topk_writer_rt::PEERS, 0u);
+        std::vector<uint32_t> w(args::topk_writer_rt::COUNT, 0u);
         w[args::topk_writer_rt::RANK] = rank;
         w[args::topk_writer_rt::ROUNDS] = rounds;
         w[args::topk_writer_rt::FIRST_LINE] = grp;
@@ -1007,7 +1044,6 @@ ProgramDescriptor aten_sort_long_topk_descriptor(
         w[args::topk_writer_rt::ZERO_END] = aten_sort_zero_split(i + 1, lt.zero_units, num_cores);
         w[args::topk_writer_rt::T0] = t0;
         w[args::topk_writer_rt::T1] = t1;
-        w.insert(w.end(), wpeers_begin, peers_end);
         writer.runtime_args.emplace_back(core, std::move(w));
         std::vector<uint32_t> c(args::compute_topk_rt::COUNT, 0u);
         c[args::compute_topk_rt::ROUNDS] = rounds;
