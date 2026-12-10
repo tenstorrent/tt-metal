@@ -26,9 +26,14 @@ namespace ckernel::sfpu {
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_hypot_(sfpi::vFloat a, sfpi::vFloat b) {
     // setsgn rather than abs, which keeps a -NaN's sign and would sort it below every magnitude.
-    const auto [n, m] = sfpi::min_max(sfpi::setsgn(a, 0), sfpi::setsgn(b, 0));
-    const sfpi::vInt e = sfpi::exexp(m, sfpi::ExponentMode::Biased);
-    const sfpi::vFloat scale = sfpi::setexp(sfpi::vFloat(1.0f), sfpi::vInt(255) - e);
+    auto [n, m] = sfpi::min_max(sfpi::setsgn(a, 0), sfpi::setsgn(b, 0));
+    // hypot(±inf, x) is inf even for a NaN x. With both signs clear SFPSWAP orders the magnitudes as integers, so a
+    // NaN is the larger one; an inf n then makes m inf, and only m is needed past this point.
+    const sfpi::vInt inf_bits = sfpi::as<sfpi::vInt>(sfpi::vFloat(std::numeric_limits<float>::infinity()));
+    v_if(sfpi::as<sfpi::vInt>(n) == inf_bits) { m = n; }
+    v_endif;
+    const sfpi::vFloat scale =
+        sfpi::setexp(sfpi::vFloat(1.0f), sfpi::vInt(255) - sfpi::exexp(m, sfpi::ExponentMode::Biased));
     const sfpi::vFloat ms = m * scale;
     const sfpi::vFloat ns = n * scale;
     const sfpi::vFloat ns2 = ns * ns;
@@ -47,25 +52,20 @@ sfpi_inline sfpi::vFloat _sfpu_hypot_(sfpi::vFloat a, sfpi::vFloat b) {
     if constexpr (is_fp32_dest_acc_en) {
         // The Newton step on the operands rather than on s, which has already rounded away the low bits of ns^2:
         // the residual ms^2 + ns^2 - sy^2 is (ms - sy) * (ms + sy) + ns^2, where ms - sy is exact (sy is within a
-        // factor of 2 of ms). r is then rounded once, so a hypot near the overflow midpoint, such as
-        // hypot(FLT_MAX, 0x1.fffffep+115), falls on the right side of it.
+        // factor of 2 of ms). r is then rounded once from a value good to about 2^-39, so only a hypot that close to a
+        // rounding midpoint can round the other way (hypot(FLT_MAX, 0x1p+116) is 1.3e-15 above the overflow one).
         r = (ms - sy) * (ms + sy) + ns2;
         r = r * sfpi::addexp(y, -1 /*delta*/) + sy;
     } else {
         r = (1.0f - y * sy) * sfpi::addexp(sy, -1 /*delta*/) + sy;
     }
 
+    // m's exponent is taken again here rather than kept live through the root.
+    const sfpi::vInt e = sfpi::exexp(m, sfpi::ExponentMode::Biased);
     sfpi::vFloat result = sfpi::addexp(r, -1 /*delta*/) * sfpi::setexp(sfpi::vFloat(1.0f), e);
-    // A zero or flushed m makes both operands zero. An inf or NaN m: hypot(±inf, x) is inf even for a NaN x, and a
-    // NaN otherwise gives NaN; with both signs clear SFPSWAP orders the magnitudes as integers, so a NaN is the larger
-    // one.
+    // A zero or flushed m makes both operands zero; an inf or NaN m is the result.
     v_if(e == 0) { result = 0.0f; }
-    v_elseif(e == 255) {
-        result = m;
-        const sfpi::vInt inf_bits = sfpi::as<sfpi::vInt>(sfpi::vFloat(std::numeric_limits<float>::infinity()));
-        v_if(sfpi::as<sfpi::vInt>(n) == inf_bits) { result = n; }
-        v_endif;
-    }
+    v_elseif(e == 255) { result = m; }
     v_endif;
     return result;
 }
