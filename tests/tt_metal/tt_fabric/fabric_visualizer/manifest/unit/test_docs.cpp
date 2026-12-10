@@ -93,10 +93,8 @@ std::string fields_title(manifest::FieldsOwner owner) {
 template <typename Fields>
 std::string sourced_fields_table() {
     using Table = manifest::SourceTable<Fields>;
-    std::string out = fmt::format(
-        "### {}\n\nEach `erisc<r>` of the `field_sets` block that `{}` names.\n\n",
-        fields_title(Table::owner),
-        Table::fields_path);
+    std::string out =
+        fmt::format("### {}\n\nEach ERISC entry in `{}`.\n\n", fields_title(Table::owner), Table::fields_path);
     out += "| Key | Kind | Type | Category | Fed as | Written when |\n";
     out += "| --- | --- | --- | --- | --- | --- |\n";
     manifest::for_each_sourced_member<Fields>(

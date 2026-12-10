@@ -58,9 +58,6 @@ inline std::string channel_key(size_t channel) { return fmt::format("ch{}", chan
 // A downstream edge's path segment, by the kernel's EDGE_<n>, e.g. "edge1".
 inline std::string edge_key(uint32_t edge) { return fmt::format("edge{}", edge); }
 
-// The field_sets key of the `index`th distinct fields block, e.g. "F0".
-inline std::string field_set_key(size_t index) { return fmt::format("F{}", index); }
-
 // The number in a key made of `prefix` and a number written as the writer writes it, such as 7 in "C7". Null for any
 // other key, including one whose number has a leading zero, since the writer never writes one.
 inline std::optional<uint32_t> find_key_number(std::string_view key, std::string_view prefix) {

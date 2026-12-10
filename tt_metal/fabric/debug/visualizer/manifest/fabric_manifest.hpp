@@ -32,26 +32,12 @@ struct ManifestHeader {
 
 }  // namespace manifest
 
-// How make_manifest_json writes each fields block.
-enum class FieldsLayout : uint8_t {
-    // Each unique block once, in the top-level field_sets, with its id (such as "F0") where the block was. Useful for
-    // when blocks repeat across routers, so we can use one copy as the reference.
-    SHARED,
-    // Each block in full where it is, with no field_sets. Needed for the decoded file as its structure uses the
-    // manifest and adds on decoded values. The shared layouts don't work then because each field entry holds its own
-    // decoded value.
-    PER_ROUTER,
-};
-
-// The manifest's JSON for `facts`: the envelope (the ManifestHeader, vocabulary, field_categories and field_sets), then
-// the facts as the walker writes them. It reads nothing but `facts`, the model and the source tables: the vocabulary
-// comes from the model's label types, field_categories from the source tables, and field_sets from the facts' fields
-// blocks.
-nlohmann::ordered_json make_manifest_json(
-    const manifest::ManifestFacts& facts, FieldsLayout fields_layout = FieldsLayout::SHARED);
+// The manifest's JSON for `facts`: the envelope (ManifestHeader and field_categories), then the facts as the
+// serializer writes them, with every fields block inline.
+nlohmann::ordered_json make_manifest_json(const manifest::ManifestFacts& facts);
 
 // The facts `manifest_json` was made from. Returns make_manifest_json's inverse, so
-// make_manifest_json(parse_manifest_json(json), layout) == json. It's strict, and fails, naming the key by its JSON
+// make_manifest_json(parse_manifest_json(json)) == json. It's strict, and fails, naming the key by its JSON
 // pointer, on any key it doesn't read and any key it reads that's missing. It also fails on another file_kind or
 // manifest_version, on a manifest another build wrote, since the types it names are that build's, and on a type name
 // this build doesn't register.

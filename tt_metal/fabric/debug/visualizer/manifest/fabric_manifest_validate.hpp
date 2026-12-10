@@ -16,7 +16,7 @@ namespace tt::tt_fabric::manifest {
 
 // One rule a manifest breaks.
 struct ManifestViolation {
-    // The JSON pointer of the part that breaks it, where the PER_ROUTER layout holds it, e.g.
+    // Logical path of the part that breaks the rule, e.g.
     // "/meshes/M0/chips/C0/routers/E0/link/peer".
     std::string path;
     std::string message;

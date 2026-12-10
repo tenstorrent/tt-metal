@@ -6,7 +6,7 @@ Every field the manifest records, with the compile-time argument or runtime argu
 
 ### Router fields
 
-Each `erisc<r>` of the `field_sets` block that `routers.<key>.fields` names.
+Each ERISC entry in `routers.<key>.fields`.
 
 | Key | Kind | Type | Category | Fed as | Written when |
 | --- | --- | --- | --- | --- | --- |
@@ -60,7 +60,7 @@ Each `erisc<r>` of the `field_sets` block that `routers.<key>.fields` names.
 
 ### Sender channel fields
 
-Each `erisc<r>` of the `field_sets` block that `routers.<key>.channels.senders.vc<v>.ch<c>.fields` names.
+Each ERISC entry in `routers.<key>.channels.senders.vc<v>.ch<c>.fields`.
 
 | Key | Kind | Type | Category | Fed as | Written when |
 | --- | --- | --- | --- | --- | --- |
@@ -77,7 +77,7 @@ Each `erisc<r>` of the `field_sets` block that `routers.<key>.channels.senders.v
 
 ### Receiver channel fields
 
-Each `erisc<r>` of the `field_sets` block that `routers.<key>.channels.receivers.vc<v>.ch<c>.fields` names.
+Each ERISC entry in `routers.<key>.channels.receivers.vc<v>.ch<c>.fields`.
 
 | Key | Kind | Type | Category | Fed as | Written when |
 | --- | --- | --- | --- | --- | --- |
@@ -96,7 +96,7 @@ Each `erisc<r>` of the `field_sets` block that `routers.<key>.channels.receivers
 
 ### Downstream edge fields
 
-Each `erisc<r>` of the `field_sets` block that `routers.<key>.intra_chip_downstream_edges.vc<v>.edge<n>.fields` names.
+Each ERISC entry in `routers.<key>.intra_chip_downstream_edges.vc<v>.edge<n>.fields`.
 
 | Key | Kind | Type | Category | Fed as | Written when |
 | --- | --- | --- | --- | --- | --- |

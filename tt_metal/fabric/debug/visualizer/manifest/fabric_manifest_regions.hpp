@@ -4,7 +4,7 @@
 
 // Walks over the captured bytes the manifest names: every L1 region and stream register of a router, and the L1 areas
 // the architecture fixes on every router core. Each comes as the model holds it, typed where the model types it, with
-// its path: the JSON pointer below its node in a PER_ROUTER manifest, so a reader of captured bytes and the manifest's
+// its path: the region path below its router, so a reader of captured bytes and the manifest's
 // JSON agree on where each region is. The paths are written by fabric_manifest_paths.hpp, which also reads their parts
 // back.
 
@@ -60,7 +60,7 @@ void visit_optional_region(std::string_view path, const std::optional<Region>& r
 // Calls `on_region(path, region)` for every L1 region and stream register `router` names, in the order the writer
 // writes them. `region` is the model's member: an `L1At<T>` or a `StreamReg<T>`, or a `RingBuffer` for a channel's ring
 // buffer, whose header type the run picks. A callback taking `const content::L1&` and `const content::StreamReg&` takes
-// them all. `path` is the region's JSON pointer below the router's node in a PER_ROUTER manifest, without a leading
+// them all. `path` is the region's path below the router without a leading
 // slash, such as "fields/erisc0/edm_status" or "channels/senders/vc0/ch1/ring_buffer". Fields that hold a number, flag
 // or enum, or no content, aren't regions and are skipped. A stream register named by several fields comes once per
 // field.

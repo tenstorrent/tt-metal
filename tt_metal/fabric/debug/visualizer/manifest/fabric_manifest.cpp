@@ -21,10 +21,7 @@
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_describe.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_serialize.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_type_registry.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_validate.hpp"
 #include "tt_metal/llrt/rtoptions.hpp"
 
@@ -35,17 +32,12 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <tuple>
 #include <type_traits>
-#include <unordered_map>
-#include <unordered_set>
-#include <variant>
-#include <vector>
+#include <utility>
 #include <unistd.h>
 
 namespace tt::tt_fabric {
@@ -53,33 +45,6 @@ namespace tt::tt_fabric {
 namespace {
 
 using json = nlohmann::ordered_json;
-
-// ============ Vocabulary ============
-
-// Every name of a label enum: its enumerators, in lower case.
-template <typename E>
-    requires std::is_enum_v<E>
-json make_label_names_json(std::type_identity<E>) {
-    json out = json::array();
-    for (const auto value : enchantum::values<E>) {
-        out.push_back(visualizer::lower_enum_name(value));
-    }
-    return out;
-}
-
-// Every name each label can hold (manifest::k_vocabulary_lists), so readers know every value a label key can take
-// without a copy of the C++ enums.
-json make_vocabulary_json() {
-    json out;
-    std::apply(
-        [&out](const auto&... lists) {
-            ((out[std::string(lists.name)] =
-                  make_label_names_json(std::type_identity<typename std::decay_t<decltype(lists)>::type>{})),
-             ...);
-        },
-        manifest::k_vocabulary_lists);
-    return out;
-}
 
 // ============ Field categories ============
 
@@ -93,78 +58,6 @@ json make_field_categories_json() {
             members[std::string(source.member.value)] = visualizer::lower_enum_name(source.category.value);
         }
     });
-    return out;
-}
-
-// ============ Field sets ============
-
-// Calls `on_block(block, pointer)` for every fields block in `value`, the value at `pointer`: every member named
-// manifest::k_fields_member_name, which the model gives only a router's, channel's and edge's fields. Visits them
-// depth first in key order, which is the order the writer writes them.
-template <typename OnBlock>
-void for_each_fields_block(json& value, const json::json_pointer& pointer, const OnBlock& on_block) {
-    if (value.is_object()) {
-        for (const auto& item : value.items()) {
-            if (item.key() == manifest::k_fields_member_name) {
-                on_block(item.value(), pointer / item.key());
-            } else {
-                for_each_fields_block(item.value(), pointer / item.key(), on_block);
-            }
-        }
-    } else if (value.is_array()) {
-        for (size_t index = 0; index < value.size(); ++index) {
-            for_each_fields_block(value[index], pointer / index, on_block);
-        }
-    }
-}
-
-// Swaps every fields block in `facts_json`, the facts as the walker writes them, for its field_sets id, and returns
-// field_sets: each distinct block once, keyed F<n> in the order it was first met. Two blocks are one only when their
-// JSON is the same, key order included.
-json share_fields_blocks(json& facts_json) {
-    json field_sets = json::object();
-    std::unordered_map<std::string, std::string> ids_by_block;
-    for_each_fields_block(facts_json, json::json_pointer(), [&](json& block, const json::json_pointer&) {
-        const auto [id, added] = ids_by_block.try_emplace(block.dump(), manifest::field_set_key(field_sets.size()));
-        if (added) {
-            field_sets[id->second] = std::move(block);
-        }
-        block = id->second;
-    });
-    return field_sets;
-}
-
-// `manifest_json` with each fields id swapped back for its block in field_sets, and field_sets taken out, as the
-// PER_ROUTER layout writes it. Fails on an id field_sets doesn't have, and on a block no id names. A manifest with no
-// field_sets is returned as it is.
-json inline_fields_blocks(const json& manifest_json) {
-    json out = manifest_json;
-    if (!out.is_object() || !out.contains("field_sets")) {
-        return out;
-    }
-    const json field_sets = std::move(out["field_sets"]);
-    out.erase("field_sets");
-    if (!field_sets.is_object()) {
-        TT_THROW("Fabric manifest: /field_sets is {}, not an object", field_sets.dump());
-    }
-    std::unordered_set<std::string> named;
-    for_each_fields_block(out, json::json_pointer(), [&](json& block, const json::json_pointer& pointer) {
-        if (!block.is_string()) {
-            TT_THROW("Fabric manifest: {} is {}, not a field_sets id", pointer.to_string(), block.dump());
-        }
-        const std::string id = block.get<std::string>();
-        const auto set = field_sets.find(id);
-        if (set == field_sets.end()) {
-            TT_THROW("Fabric manifest: {} is \"{}\", which field_sets doesn't have", pointer.to_string(), id);
-        }
-        named.insert(id);
-        block = *set;
-    });
-    for (const auto& set : field_sets.items()) {
-        if (!named.contains(set.key())) {
-            TT_THROW("Fabric manifest: /field_sets/{} is named by no fields", set.key());
-        }
-    }
     return out;
 }
 
@@ -223,18 +116,11 @@ void serialize_fabric_manifest_to_file(
 
 }  // namespace
 
-json make_manifest_json(const manifest::ManifestFacts& facts, FieldsLayout fields_layout) {
-    // The walker writes the facts whole; only the envelope around them is written here.
+json make_manifest_json(const manifest::ManifestFacts& facts) {
     json facts_json = visualizer::write_json(facts);
 
     json out = visualizer::write_json(manifest::ManifestHeader{});
-    out["vocabulary"] = make_vocabulary_json();
     out["field_categories"] = make_field_categories_json();
-    // Every fields block is written where it is. Under SHARED, each is then swapped for its id in field_sets, which
-    // holds each distinct block once.
-    if (fields_layout == FieldsLayout::SHARED) {
-        out["field_sets"] = share_fields_blocks(facts_json);
-    }
 
     // Add all the members of the facts to the output JSON
     for (const auto& member : facts_json.items()) {
@@ -244,19 +130,16 @@ json make_manifest_json(const manifest::ManifestFacts& facts, FieldsLayout field
 }
 
 manifest::ManifestFacts parse_manifest_json(const json& manifest_json) {
-    // Each fields id is swapped back for its block first, so the rest reads one layout.
-    const json inlined = inline_fields_blocks(manifest_json);
     using manifest::ManifestHeader;
     const ManifestHeader header;
     constexpr std::string_view k_kind_key = visualizer::get_member_name<&ManifestHeader::file_kind>();
     constexpr std::string_view k_version_key = visualizer::get_member_name<&ManifestHeader::manifest_version>();
     // The kind first, so another kind of file fails as that rather than on its version.
-    visualizer::require_exact_key(inlined, k_kind_key, header.file_kind, "Fabric manifest");
-    visualizer::require_exact_key(inlined, k_version_key, header.manifest_version, "Fabric manifest");
-    visualizer::require_exact_key(inlined, "vocabulary", make_vocabulary_json(), "Fabric manifest");
-    visualizer::require_exact_key(inlined, "field_categories", make_field_categories_json(), "Fabric manifest");
+    visualizer::require_exact_key(manifest_json, k_kind_key, header.file_kind, "Fabric manifest");
+    visualizer::require_exact_key(manifest_json, k_version_key, header.manifest_version, "Fabric manifest");
+    visualizer::require_exact_key(manifest_json, "field_categories", make_field_categories_json(), "Fabric manifest");
     const manifest::ManifestFacts parsed = visualizer::read_struct_members<manifest::ManifestFacts>(
-        inlined, {k_kind_key, k_version_key, "vocabulary", "field_categories"}, "Fabric manifest");
+        manifest_json, {k_kind_key, k_version_key, "field_categories"}, "Fabric manifest");
     const visualizer::BuildIdentity expected_build = visualizer::get_build_identity();
     if (parsed.run.build != expected_build) {
         TT_THROW(

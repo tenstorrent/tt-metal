@@ -36,7 +36,7 @@ TEST(ManifestReader, FailsOnAnotherFileKindOrVersion) {
 // field_categories has every member of each fields block, with its source table entry's category, and the reader
 // refuses one that isn't what this build writes.
 TEST(ManifestReader, WritesAndChecksFieldCategories) {
-    const json manifest = make_manifest_json(make_facts(), FieldsLayout::PER_ROUTER);
+    const json manifest = make_manifest_json(make_facts());
     const json& router_categories = manifest.at("field_categories").at("router");
     EXPECT_EQ(router_categories.at("edm_status"), "lifecycle");
     EXPECT_EQ(router_categories.at("my_direction"), "kernel_params");
@@ -65,7 +65,7 @@ TEST(ManifestReader, FailsOnAnotherBuildsIdentity) {
 // The reader runs the validators on what it read, so a manifest that breaks one of its rules fails to read: here, a
 // range fabric init clears that starts no region of a router.
 TEST(ManifestReader, FailsOnAManifestThatBreaksItsRules) {
-    json manifest = make_manifest_json(make_facts(), FieldsLayout::PER_ROUTER);
+    json manifest = make_manifest_json(make_facts());
     manifest.at("fabric").at("host_clears").at(0).at("address") = 0x500;
     expect_parse_fails_with(
         manifest, "Fabric manifest: /fabric/host_clears/0 starts at 0x500, where M0/C0/E0 has no region");
