@@ -115,8 +115,8 @@
 //          waits for the scalar unit only. With a second packer-idle wait behind it, such a compiler deletes
 //          configure's whenever the only write left of a configure is the Pack_L1_Acc word, and the word is then
 //          written one instruction behind the previous pack's MOP. pack_configure_once issues configure's wait
-//          itself, in front of its hit test, so a miss waits twice in a row with nothing between: whichever of the
-//          two such a compiler deletes, one wait stays in front of every write.
+//          itself, in front of its hit test; the miss path's configure (pack_configure_outlined<Q, false>, the
+//          tile-count path) then issues none, so every pack still has exactly one.
 //       2. The sum form's switch waits with the packer held too (Config | Pack): a wait that holds only config
 //          writes is deleted when PACRs are the last thing issued.
 //
@@ -603,8 +603,9 @@ inline __attribute__((always_inline)) void pack_program_mop_for(const std::uint3
     }
 }
 
-/// pack_configure<P> out of line, for Q = pack_configure_params(P) and run_tiles = pack_run_tiles(P).
-template <pack_params Q>
+/// pack_configure<P> out of line, for Q = pack_configure_params(P) and run_tiles = pack_run_tiles(P). Wait false: the
+/// caller has just issued configure's wait for the packer (pack_configure_once), with nothing issued since.
+template <pack_params Q, bool Wait = true>
 LLK2_OUTLINE void pack_configure_outlined(const std::uint32_t run_tiles)
 {
     static_assert(
@@ -612,7 +613,10 @@ LLK2_OUTLINE void pack_configure_outlined(const std::uint32_t run_tiles)
             (Q.num_faces == faces_per_face_row && Q.face_r_dim == 1 && !Q.sum_tiles && Q.l1_acc == Toggle::Off),
         "32x32 tiles, or 1x32 L1 tiles without L1 accumulation, for now: the MOP and strides assume them");
     static_assert(!Q.untilize, "untilize is not ported yet");
-    hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>(); // pack_configure's one wait
+    if constexpr (Wait)
+    {
+        hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>(); // pack_configure's one wait
+    }
     pack_configure_dest_stride<Q>();          // 1.
     pack_configure_dest_format_and_relu<Q>(); // 2.
     pack_configure_dest_read<Q>();            // 3.
@@ -625,11 +629,11 @@ LLK2_OUTLINE void pack_configure_outlined(const std::uint32_t run_tiles)
     pack_configure_dest_row_high();           // 10. the high half of execute's Dest row GPR
 }
 
-/// The cache's other-tile-count path out of line: configure's wait, its MOP (step 8) and its counter reset.
+/// The cache's other-tile-count path out of line: configure's MOP (step 8) and its counter reset.
 template <pack_params Q>
 LLK2_OUTLINE void pack_configure_tile_count_outlined(const std::uint32_t run_tiles)
 {
-    hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>();
+    // No wait: its only caller, pack_configure_miss, runs right behind pack_configure_once's wait for the packer.
     pack_program_mop_for<Q>(run_tiles);
     pack_configure_counters();
     pack_configure_dest_row_high();
@@ -799,8 +803,9 @@ inline __attribute__((always_inline)) void pack_forget_configuration()
 }
 
 /// pack_configure_once's miss for a reusable P (Q = pack_configure_params(P), key = pack_config_key(P), run_tiles =
-/// pack_run_tiles(P)), out of line: when the packer holds Q's configuration at another tile count, configure's wait, its
-/// MOP (step 8) and its counter reset; otherwise all of configure. Then the record is key.
+/// pack_run_tiles(P)), out of line, right behind pack_configure_once's wait for the packer: when the packer holds Q's
+/// configuration at another tile count, configure's MOP (step 8) and its counter reset; otherwise all of configure but
+/// its wait. Then the record is key.
 template <pack_params Q>
 LLK2_OUTLINE void pack_configure_miss(const std::uint64_t key, const std::uint32_t run_tiles)
 {
@@ -810,7 +815,7 @@ LLK2_OUTLINE void pack_configure_miss(const std::uint64_t key, const std::uint32
     }
     else
     {
-        pack_configure_outlined<Q>(run_tiles);
+        pack_configure_outlined<Q, false>(run_tiles); // pack_configure_once waited for the packer
     }
     pack_programmed_for = key;
 }
@@ -839,8 +844,8 @@ inline __attribute__((always_inline)) void pack_configure_once()
         constexpr std::uint64_t key = pack_config_key(P);
         // configure's one wait for the packer, on a hit and a miss alike, before the hit test: a hit is then the
         // branch over the miss's call, with no out-of-line block to jump to and back from (see "The hit test",
-        // above). A miss's configure waits again, for nothing: the packer is idle and nothing was issued since; this
-        // wait stays ahead of every write either way. No counter reset on a hit ("The address counters on a hit").
+        // above). The miss's configure does not wait again (pack_configure_miss). No counter reset on a hit ("The
+        // address counters on a hit").
         hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>();
         if (pack_programmed_tag != &pack_config_tag<key>)
         {
