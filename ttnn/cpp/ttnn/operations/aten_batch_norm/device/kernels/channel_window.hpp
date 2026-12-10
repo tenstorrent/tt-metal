@@ -51,7 +51,7 @@ constexpr uint32_t cb_part_scalars = abn_cb::PART_SCALARS;    // writer -> compu
 constexpr uint32_t cb_samples = abn_cb::SAMPLES;              // reader -> compute: per-slice shift samples
 // eval_rowcol multicast only: the injector's landing slots.
 constexpr uint32_t cb_param_landing = abn_cb::PARAM_LANDING;
-constexpr uint32_t SPLIT_RECORD_BYTES = 16;  // one inbox record (mirrored by the host)
+constexpr uint32_t SPLIT_RECORD_BYTES = ::aten_batch_norm::sizes::SPLIT_RECORD_BYTES;  // one inbox record
 
 // ---- x layouts (op_design.md regimes; mirrored by the host as LAYOUT_*) ----
 // outer       — channel_dim outer (rank >= 4): every tile holds one channel; plane = one (n, c) image of
@@ -88,20 +88,21 @@ constexpr uint32_t DERIVE_VALUES = 6;
 constexpr uint32_t derive_word(uint32_t k) { return (k / 2) * 4 * FACE_DIM + k % 2; }
 constexpr uint32_t CHANNELS_PER_PAGE = TILE_DIM;  // a (C,) tensor holds 32 channels in row 0 of a page
 constexpr uint32_t CHANNELS_PER_SLOT = FACE_DIM;  // one staged slot = one face row = 16 channels
-constexpr uint32_t SAVE_SCRATCH_PAGES = 2;        // cb_save_tiles: page 0 save_mean, page 1 save_invstd
+// cb_save_tiles: page 0 save_mean, page 1 save_invstd.
+constexpr uint32_t SAVE_SCRATCH_PAGES = ::aten_batch_norm::sizes::SAVE_SCRATCH_PAGES;
 // cb_save_rows (eval): the staging areas of a save window, table_tiles pages each: running_mean, then running_var.
-constexpr uint32_t SAVE_ROWS_PARAMS = 2;
+constexpr uint32_t SAVE_ROWS_PARAMS = ::aten_batch_norm::sizes::SAVE_ROWS_PARAMS;
 constexpr uint32_t SAVE_ROWS_RMEAN = 0;
 constexpr uint32_t SAVE_ROWS_RVAR = 1;
 // Training: the per-channel statistics travel to the 32-channel group writer (the owner of channel 32g)
 // as one 16-B record per channel: fp32 {mean, invstd, running_mean_new, running_var_new}.
-constexpr uint32_t STAT_PARTIAL_PAGES = 2;  // cb_stat_partials / cb_moments_raw / cb_moments / cb_channel_scalars
-constexpr uint32_t GROUP_CHANNELS = 32;     // channels of one save page (and one running-stat page)
-constexpr uint32_t RECORD_WORDS = 4;
-constexpr uint32_t RECORD_BYTES = RECORD_WORDS * 4;
-constexpr uint32_t GROUP_RECORD_BYTES = GROUP_CHANNELS * RECORD_BYTES;  // one cb_stat_gather page
-// (SAVE_SCRATCH_PAGES, STAT_PARTIAL_PAGES, RECORD_BYTES and GROUP_RECORD_BYTES are mirrored by
-// aten_batch_norm_program_descriptor.py, like the CB slots.)
+// (SAVE_SCRATCH_PAGES, SAVE_ROWS_PARAMS, STAT_PARTIAL_PAGES, GROUP_CHANNELS, the record sizes and SPLIT_RECORD_BYTES
+// come from aten_batch_norm_args.hpp, which the program factory sizes the circular buffers by.)
+constexpr uint32_t STAT_PARTIAL_PAGES = ::aten_batch_norm::sizes::STAT_PARTIAL_PAGES;
+constexpr uint32_t GROUP_CHANNELS = ::aten_batch_norm::sizes::GROUP_CHANNELS;
+constexpr uint32_t RECORD_WORDS = ::aten_batch_norm::sizes::RECORD_WORDS;
+constexpr uint32_t RECORD_BYTES = ::aten_batch_norm::sizes::RECORD_BYTES;
+constexpr uint32_t GROUP_RECORD_BYTES = ::aten_batch_norm::sizes::GROUP_RECORD_BYTES;  // one cb_stat_gather page
 
 // Mask class of a tile: 0 interior, 1 last tile column of a plane with column padding,
 // 2 last tile row with row padding, 3 both.

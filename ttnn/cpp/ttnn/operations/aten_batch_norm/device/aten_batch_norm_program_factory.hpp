@@ -17,8 +17,8 @@ namespace ttnn::operations::aten_batch_norm {
 // Kernel order in every descriptor (kernels/aten_batch_norm_args.hpp kernel_index): READER, WRITER, COMPUTE.
 //
 // Both factories: create_descriptor plans (aten_batch_norm_planner.hpp) on a miss; override_runtime_arguments on a
-// hit writes only the tensor addresses (common: x, out, save_mean, save_invstd, train writer's running stats;
-// per-core: the reader's four parameter address slots on every core with args) and the per-call scalars
+// hit writes only common args, each only when its value changed: the tensor addresses (reader: x and the four
+// parameters; writer: out, save_mean, save_invstd and, in training, the running stats) and the per-call scalars
 // (eps_bits; train: momentum_bits). Everything else (work split, n_count, unbias) is pinned by the key.
 
 // training == false: regimes eval_outer_stream / eval_outer_param_mcast / eval_rowcol (+ rowcol multicast).

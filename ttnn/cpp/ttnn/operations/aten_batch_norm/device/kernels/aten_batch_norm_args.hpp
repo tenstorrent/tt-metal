@@ -44,6 +44,19 @@ constexpr uint32_t PARAM_LANDING = 24;
 constexpr uint32_t MAX_ID = PARAM_LANDING;
 }  // namespace cb
 
+// Page counts and record sizes the kernels (channel_window.hpp's bn:: names) and the program factory both size by.
+namespace sizes {
+constexpr uint32_t SAVE_SCRATCH_PAGES = 2;  // cb_save_tiles: page 0 save_mean, page 1 save_invstd
+constexpr uint32_t SAVE_ROWS_PARAMS = 2;    // cb_save_rows (eval): running_mean, then running_var staging areas
+// cb_stat_partials / cb_moments_raw / cb_moments / cb_channel_scalars / cb_moments_sum
+constexpr uint32_t STAT_PARTIAL_PAGES = 2;
+constexpr uint32_t GROUP_CHANNELS = 32;  // channels of one save page (and one running-stat page)
+constexpr uint32_t RECORD_WORDS = 4;     // one channel's fp32 {mean, invstd, running_mean_new, running_var_new}
+constexpr uint32_t RECORD_BYTES = RECORD_WORDS * 4;
+constexpr uint32_t GROUP_RECORD_BYTES = GROUP_CHANNELS * RECORD_BYTES;  // one cb_stat_gather page
+constexpr uint32_t SPLIT_RECORD_BYTES = 16;  // one train_split_combine inbox record (two fp32, padded to 16 B)
+}  // namespace sizes
+
 // Prefix of the eval reader's ttnn Mcast named compile-time args (param_mcast_ct_offset / _rt_offset).
 constexpr const char* PARAM_MCAST_PREFIX = "param_mcast";
 
@@ -81,12 +94,13 @@ enum : uint32_t {
     COUNT
 };
 }  // namespace eval_reader_ct
+// the parameters' addresses are 0 when absent
 namespace eval_reader_common {
-enum : uint32_t { X_ADDR, COUNT };
+enum : uint32_t { X_ADDR, WEIGHT_ADDR, BIAS_ADDR, RMEAN_ADDR, RVAR_ADDR, COUNT };
 }  // namespace eval_reader_common
 // per core (Mcast appends its own runtime args after COUNT)
 namespace eval_reader_rt {
-enum : uint32_t { WEIGHT_ADDR, BIAS_ADDR, RMEAN_ADDR, RVAR_ADDR, TILE_START, CORE_TILES, SAVE_LO, SAVE_COUNT, COUNT };
+enum : uint32_t { TILE_START, CORE_TILES, SAVE_LO, SAVE_COUNT, COUNT };
 }  // namespace eval_reader_rt
 
 namespace eval_compute_ct {
@@ -188,16 +202,13 @@ enum : uint32_t {
     COUNT
 };
 }  // namespace train_reader_ct
+// the parameters' addresses are 0 when absent
 namespace train_reader_common {
-enum : uint32_t { X_ADDR, COUNT };
+enum : uint32_t { X_ADDR, WEIGHT_ADDR, BIAS_ADDR, RMEAN_ADDR, RVAR_ADDR, COUNT };
 }  // namespace train_reader_common
-// per core; split mode appends from PARTS: (c, i_lo, i_count) per slice
+// per core; split mode: NUM_PARTS then (c, i_lo, i_count) per slice from PARTS (non-split lists stop at FIXED_COUNT)
 namespace train_reader_rt {
 enum : uint32_t {
-    WEIGHT_ADDR,
-    BIAS_ADDR,
-    RMEAN_ADDR,
-    RVAR_ADDR,
     C_LO,
     C_COUNT,
     WAIT_FOR_PREDECESSOR,

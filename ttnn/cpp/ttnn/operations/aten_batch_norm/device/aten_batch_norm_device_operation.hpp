@@ -3,6 +3,10 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
+#include <optional>
+#include <string>
 #include <variant>
 #include <vector>
 
@@ -38,6 +42,16 @@ struct AtenBatchNormDeviceOperation {
 // The Python _check_contract (std::invalid_argument) and SUPPORTED (UnsupportedAxisValue), in the Python's order.
 // memory_config_given: whether the caller passed memory_config (a sharded one is refused).
 void check_support(const AtenBatchNormParams& attrs, const AtenBatchNormInputs& t, bool memory_config_given);
+
+// The Python _check_contract's refusal of a parameter that is no ttnn.Tensor (params[param_index], whose Python type
+// is type_name; the binding converts the call's Python objects): x's checks and those of every given parameter before
+// it run first, as in the Python, then std::invalid_argument names the parameter and its type.
+[[noreturn]] void refuse_param_type(
+    const Tensor& x,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::array<std::optional<Tensor>, 4>& params,
+    size_t param_index,
+    const std::string& type_name);
 
 }  // namespace ttnn::operations::aten_batch_norm
 

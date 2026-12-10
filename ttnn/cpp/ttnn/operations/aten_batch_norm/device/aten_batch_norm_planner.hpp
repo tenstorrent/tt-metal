@@ -21,31 +21,37 @@ class IDevice;
 
 namespace ttnn::operations::aten_batch_norm::planner {
 
-// ---- knobs that genuinely shape plans (the Python's module constants; units in the names) ----
-constexpr uint32_t kBlockTilesMax = 16;    // x tiles per read barrier / CB push
-constexpr uint32_t kMinBlocksPerCore = 4;  // block_tiles shrinks so a short run has >= 4 blocks
+// ---- knobs that genuinely shape plans (the Python's module constants, measured choices, not hardware facts) ----
+// Blocking: block_tiles <= kBlockTilesMax x tiles per read barrier / write barrier / CB push, shrunk so a short run
+// still has >= kMinBlocksPerCore blocks (read / compute overlap).
+constexpr uint32_t kBlockTilesMax = 16;
+constexpr uint32_t kMinBlocksPerCore = 4;
+// cb_x_tiles / cb_out_tiles depth, in blocks: double buffering (the next block is read / written during this one).
 constexpr uint32_t kXCbDepthBlocks = 2;
 constexpr uint32_t kOutCbDepthBlocks = 2;
-constexpr uint32_t kMinTilesPerCore = 6;          // eval outer: grid sized to the work
-constexpr uint32_t kTableTilesMax = 4;            // staging pages per parameter in one window
-constexpr uint32_t kParamMcastTableTilesMax = 1;  // eval_outer_param_mcast: full table in <= 1 staging tile
+// eval outer: grid sized to the work, num_cores = ceil(total_tiles / kMinTilesPerCore) x tiles (measured best 6).
+constexpr uint32_t kMinTilesPerCore = 6;
+constexpr uint32_t kTableTilesMax = 4;  // staging pages per parameter in one channel window
+// eval_outer_param_mcast: when the whole table fits <= kParamMcastTableTilesMax staging tiles per parameter, and only
+// on runs of <= kParamMcastMaxCoreTiles x tiles per core (where the parameter prologue is not hidden by the run).
+constexpr uint32_t kParamMcastTableTilesMax = 1;
 constexpr uint32_t kParamMcastMaxCoreTiles = 48;
-constexpr uint32_t kRowcolTableTilesMax = 8;  // eval_rowcol window (blocks); also the rowcol mcast cap on Ct
-constexpr uint32_t kRowcolMinTilesPerCore = 1;
-constexpr uint32_t kRowcolTrainTableTiles = 1;  // train_rowcol: one block per pass
+constexpr uint32_t kRowcolTableTilesMax = 8;    // eval_rowcol window (blocks); also the rowcol mcast cap on Ct
+constexpr uint32_t kRowcolMinTilesPerCore = 1;  // eval_rowcol: grid sized to the work at this many x tiles per core
+constexpr uint32_t kRowcolTrainTableTiles = 1;  // train_rowcol: one block per pass (a block's statistics are one pass)
+// Training: a channel of at most this many x tiles stays resident in L1 between the statistics and normalize passes
+// (x read once); a larger one is read twice.
 constexpr uint32_t kTrainResidentTilesMax = 128;
-constexpr uint32_t kTrainReadDepthMax = 4;  // reader's trid slots; TRAIN_READ_DEPTH = 1 -> read_depth 1
-constexpr uint32_t kTrainSplitMinTiles = 16;
+constexpr uint32_t kTrainSplitMinTiles = 16;  // train_split_combine: x tiles per core at least (grid sized to the work)
+// train_split_combine keeps a core's whole unit resident: a unit of at most this many bytes of x tiles (the out ring,
+// parameter windows and statistics pages take < 300 KB beside it).
 constexpr uint32_t kTrainSplitResidentBytes = 768 * 1024;
-constexpr uint32_t kSplitRecordBytes = 16;
-constexpr uint32_t kInboxAlignBytes = 64;
-constexpr uint32_t kStatRowsBytes = 256;
-constexpr uint32_t kGroupChannels = 32;
-constexpr uint32_t kGroupRecordBytes = kGroupChannels * 16;
+constexpr uint32_t kInboxAlignBytes = 64;  // train_split_combine inbox CB size granule, bytes
+constexpr uint32_t kStatRowsBytes = 256;   // cb_stat_rows: the outgoing record + one rm and one rv 16-channel chunk
 // Collapsed (the Python only ever selects one value): READ_VALID_ROWS = WRITE_FLUSH_PER_BLOCK = TRAIN_SPLIT_COMBINE
-// = true; TRAIN_CENTERED_PASS = false (stats_passes = 1); TRAIN_READ_GROUPS = 1 (no staggered start: every reader
-// gets wait = 0, signal = 0, successor = its own NoC coord); TRAIN_SPREAD_CORES = false; MAX_CORES = None; ABLATE
-// empty.
+// = true; TRAIN_CENTERED_PASS = false (stats_passes = 1); TRAIN_READ_DEPTH = 1 (read_depth = 1); TRAIN_READ_GROUPS = 1
+// (no staggered start: every reader gets wait = 0, signal = 0, successor = its own NoC coord); TRAIN_SPREAD_CORES =
+// false; MAX_CORES = None; ABLATE empty.
 
 // x layouts (kernels: bn::LAYOUT_*).
 enum class XLayout : uint32_t { OUTER = 0, LAST = 1, SECOND_LAST = 2 };
@@ -108,7 +114,7 @@ struct EvalPlan {
     bool param_mcast = false;   // eval_outer_param_mcast
     bool rowcol_mcast = false;  // eval_rowcol multicast
     uint32_t num_cores = 0;
-    std::vector<CoreCoord> cores;  // k -> (k % grid.x, k / grid.x)
+    std::vector<CoreCoord> cores;  // grid_to_cores(num_cores, grid.x, grid.y, row_wise = true): k -> (k % x, k / x)
     CoreRangeSet core_ranges;      // num_cores_to_corerangeset(num_cores, grid, true)
     uint32_t block_tiles = 0;
     uint32_t window_units_max = 0;
@@ -134,12 +140,13 @@ struct TrainPlan {
     uint32_t max_parts = 1;
     uint32_t max_owned_groups = 1;
     uint32_t num_gather_values = 0;  // 4 with running stats, else 2
-    uint32_t read_depth = 1;
+    uint32_t read_depth = 1;  // TRAIN_READ_DEPTH = 1 (collapsed): one x block in flight
     uint32_t moments_inbox_bytes = 0;  // split only
     uint32_t scalars_inbox_bytes = 0;  // split only
-    // Per-core runtime args without any address (kernels/aten_batch_norm_args.hpp layouts):
-    //   reader_core[k]  = slots train_reader_rt::C_LO .. end (split tail included)
-    //   compute_core[k] = whole train_compute_rt list
+    // Per-core runtime args, filled by the slot names of kernels/aten_batch_norm_args.hpp (no address: the addresses
+    // are common args):
+    //   reader_core[k]  = whole train_reader_rt list (split tail included)
+    //   compute_core[k] = whole train_compute_rt list (split tail included)
     //   writer_core[k]  = whole train_writer_rt list (group and split tails included; NoC coords translated)
     std::vector<std::vector<uint32_t>> reader_core, compute_core, writer_core;
 };

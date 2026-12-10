@@ -5,8 +5,10 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 #include <fmt/format.h>
@@ -109,10 +111,8 @@ void validate_outputs(const AtenBatchNormParams& attrs, const AtenBatchNormInput
     }
 }
 
-}  // namespace
-
-void check_support(const AtenBatchNormParams& attrs, const AtenBatchNormInputs& t, bool memory_config_given) {
-    const Tensor& x = t.x;
+// _check_contract's checks of x and of a given memory_config (nullptr: None). Returns x's channel count.
+uint32_t check_x(const Tensor& x, const MemoryConfig* given_memory_config) {
     if (!ttnn::is_device_tensor(x)) {
         value_error("x must be a ttnn.Tensor on device");
     }
@@ -123,20 +123,44 @@ void check_support(const AtenBatchNormParams& attrs, const AtenBatchNormInputs& 
     if (shape.rank() < 2) {
         value_error(fmt::format("x must have rank >= 2, got shape {}", shape));
     }
-    uint64_t numel = 1;
     for (size_t d = 0; d < shape.rank(); ++d) {
         if (shape[d] == 0) {
             value_error(fmt::format("x has a zero-size dim, shape {}", shape));
         }
-        numel *= shape[d];
     }
     if (x.memory_config().is_sharded()) {
         value_error("a sharded x is not accepted (interleaved only)");
     }
-    if (memory_config_given && attrs.output_memory_config.is_sharded()) {
+    if (given_memory_config != nullptr && given_memory_config->is_sharded()) {
         value_error("a sharded memory_config is not accepted (interleaved only)");
     }
-    const uint32_t channels = shape[1];
+    return shape[1];
+}
+
+// _check_contract's checks of one given parameter (kParamNames[index]).
+void check_param(size_t index, const Tensor& param, uint32_t channels) {
+    const std::string_view name = kParamNames[index];
+    if (!ttnn::is_device_tensor(param)) {
+        value_error(fmt::format("{} must be a ttnn.Tensor on device", name));
+    }
+    if (param.layout() != Layout::TILE) {
+        value_error(fmt::format("{} must be TILE, got {}", name, param.layout()));
+    }
+    const auto& ps = param.logical_shape();
+    if (ps.rank() != 1 || ps[0] != channels) {
+        value_error(fmt::format("{} must have shape ({},), got {}", name, channels, ps));
+    }
+    if (!is_float_dtype(param.dtype())) {
+        value_error(fmt::format("{} dtype must be float32 or bfloat16, got {}", name, param.dtype()));
+    }
+}
+
+}  // namespace
+
+void check_support(const AtenBatchNormParams& attrs, const AtenBatchNormInputs& t, bool memory_config_given) {
+    const Tensor& x = t.x;
+    const uint32_t channels = check_x(x, memory_config_given ? &attrs.output_memory_config : nullptr);
+    const auto& shape = x.logical_shape();
 
     std::set<DataType> dtypes;
     const auto params = params_of(t);
@@ -145,20 +169,7 @@ void check_support(const AtenBatchNormParams& attrs, const AtenBatchNormInputs& 
         if (!param.has_value()) {
             continue;
         }
-        const std::string_view name = kParamNames[p];
-        if (!ttnn::is_device_tensor(*param)) {
-            value_error(fmt::format("{} must be a ttnn.Tensor on device", name));
-        }
-        if (param->layout() != Layout::TILE) {
-            value_error(fmt::format("{} must be TILE, got {}", name, param->layout()));
-        }
-        const auto& ps = param->logical_shape();
-        if (ps.rank() != 1 || ps[0] != channels) {
-            value_error(fmt::format("{} must have shape ({},), got {}", name, channels, ps));
-        }
-        if (!is_float_dtype(param->dtype())) {
-            value_error(fmt::format("{} dtype must be float32 or bfloat16, got {}", name, param->dtype()));
-        }
+        check_param(p, *param, channels);
         dtypes.insert(param->dtype());
     }
     if (dtypes.size() > 1) {
@@ -173,7 +184,7 @@ void check_support(const AtenBatchNormParams& attrs, const AtenBatchNormInputs& 
     if (!attrs.training && !t.running_mean.has_value()) {
         value_error("running_mean must be defined in evaluation mode");
     }
-    if (attrs.training && numel / channels < 2) {
+    if (attrs.training && shape.volume() / channels < 2) {
         value_error(fmt::format("expected more than 1 value per channel when training, got shape {}", shape));
     }
     // SUPPORTED: every axis but layout is pre-empted by the checks above.
@@ -181,6 +192,21 @@ void check_support(const AtenBatchNormParams& attrs, const AtenBatchNormInputs& 
         throw UnsupportedAxisValue(
             fmt::format("aten_batch_norm: layout={} not in SUPPORTED [Layout.TILE]", x.layout()));
     }
+}
+
+[[noreturn]] void refuse_param_type(
+    const Tensor& x,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::array<std::optional<Tensor>, 4>& params,
+    size_t param_index,
+    const std::string& type_name) {
+    const uint32_t channels = check_x(x, memory_config.has_value() ? &*memory_config : nullptr);
+    for (size_t p = 0; p < param_index; ++p) {
+        if (params[p].has_value()) {
+            check_param(p, *params[p], channels);
+        }
+    }
+    value_error(fmt::format("{} must be a ttnn.Tensor on device, got {}", kParamNames[param_index], type_name));
 }
 
 AtenBatchNormDeviceOperation::program_factory_t AtenBatchNormDeviceOperation::select_program_factory(

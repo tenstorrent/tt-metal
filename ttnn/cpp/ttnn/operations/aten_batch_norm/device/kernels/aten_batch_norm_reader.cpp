@@ -93,10 +93,10 @@ void kernel_main() {
 
     // ---- runtime args ----
     const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
-    const uint32_t weight_addr = get_arg_val<uint32_t>(rt::WEIGHT_ADDR);
-    const uint32_t bias_addr = get_arg_val<uint32_t>(rt::BIAS_ADDR);
-    const uint32_t rmean_addr = get_arg_val<uint32_t>(rt::RMEAN_ADDR);
-    const uint32_t rvar_addr = get_arg_val<uint32_t>(rt::RVAR_ADDR);
+    const uint32_t weight_addr = get_common_arg_val<uint32_t>(common::WEIGHT_ADDR);
+    const uint32_t bias_addr = get_common_arg_val<uint32_t>(common::BIAS_ADDR);
+    const uint32_t rmean_addr = get_common_arg_val<uint32_t>(common::RMEAN_ADDR);
+    const uint32_t rvar_addr = get_common_arg_val<uint32_t>(common::RVAR_ADDR);
     const uint32_t tile_start = get_arg_val<uint32_t>(rt::TILE_START);
     const uint32_t core_tiles = get_arg_val<uint32_t>(rt::CORE_TILES);
     const uint32_t save_lo = get_arg_val<uint32_t>(rt::SAVE_LO);
