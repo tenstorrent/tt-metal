@@ -270,6 +270,14 @@ void pack_dest_bank_block(const Operand& buffer_Res, int dst_index, int block, s
     }
 }
 
+// PackReconfig::L1Acc: one pass over the blocks is one accumulation, as a matmul or conv2d K loop is in
+// production (pack_reconfig_l1_acc per block, reset to 0 after the loop). The first block overwrites L1,
+// the later ones accumulate onto it when L1_ACC is set.
+inline void pack_l1_acc_block_reconfig(int block, int l1_acc)
+{
+    _llk_pack_reconfig_l1_acc_(block == 0 ? 0 : l1_acc);
+}
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -301,7 +309,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             false /* narrow_tile */,
             pack_one_tile_per_call(num_faces) ? 1 : NUM_TILES_IN_BLOCK /* num_tiles */);
         _llk_pack_dest_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
-        reconfigure_packer_l1_acc(L1_ACC);
+        _llk_pack_reconfig_l1_acc_(L1_ACC);
         PROFILER_SYNC();
     }
     {
@@ -318,7 +326,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     if constexpr (PACK_RECONFIG == PackReconfig::L1Acc)
                     {
-                        _llk_pack_reconfig_l1_acc_(L1_ACC);
+                        pack_l1_acc_block_reconfig(block, L1_ACC);
                     }
                     pack_dest_bank_block(buffer_Res, DST_INDEX, block, NUM_TILES_IN_BLOCK, num_faces);
                     // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
@@ -326,6 +334,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                     }
+                }
+                if constexpr (PACK_RECONFIG == PackReconfig::L1Acc)
+                {
+                    _llk_pack_reconfig_l1_acc_(0);
                 }
             }
         }
@@ -338,10 +350,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_packer_wait_for_math_done_();
                     if constexpr (PACK_RECONFIG == PackReconfig::L1Acc)
                     {
-                        _llk_pack_reconfig_l1_acc_(L1_ACC);
+                        pack_l1_acc_block_reconfig(block, L1_ACC);
                     }
                     pack_dest_bank_block(buffer_Res, DST_INDEX, block, NUM_TILES_IN_BLOCK, num_faces);
                     _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                }
+                if constexpr (PACK_RECONFIG == PackReconfig::L1Acc)
+                {
+                    _llk_pack_reconfig_l1_acc_(0);
                 }
             }
         }

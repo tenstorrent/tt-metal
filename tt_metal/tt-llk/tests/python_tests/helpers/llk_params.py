@@ -500,7 +500,7 @@ class StochasticRounding(Enum):
 
 
 class PackReconfig(Enum):
-    """Packer state rewritten before every block of a perf pack loop (none outside perf)."""
+    """Packer state rewritten before every block of a pack loop; L1Acc also runs functionally (test_pack_l1_acc_reconfig)."""
 
     No = "No"
     DataFormat = "DataFormat"
