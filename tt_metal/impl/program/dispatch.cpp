@@ -1102,7 +1102,7 @@ BatchedTransfers assemble_runtime_args_commands(
     for (uint32_t programmable_core_type_index = 0;
          programmable_core_type_index < hal.get_programmable_core_type_count();
          programmable_core_type_index++) {
-        // Fast dispatch only targets TENSIX; the launch message generator rejects Ethernet and DRAM kernel groups.
+        // Fast dispatch only targets TENSIX; the launch message generator rejects ACTIVE_ETH and DRAM kernel groups.
         if (!hal.get_supports_receiving_multicasts(programmable_core_type_index)) {
             continue;
         }
@@ -2234,14 +2234,14 @@ public:
              programmable_core_type_index < hal.get_programmable_core_type_count();
              ++programmable_core_type_index) {
             const auto core_type = hal.get_programmable_core_type(programmable_core_type_index);
-            // Fast dispatch only reaches the Tensix multicast grid. Reject Ethernet (active and idle) and DRAM kernel
-            // groups rather than silently drop their launch, which would let Finish return without that work running.
-            if (core_type == HalProgrammableCoreType::ACTIVE_ETH || core_type == HalProgrammableCoreType::IDLE_ETH ||
-                core_type == HalProgrammableCoreType::DRAM) {
+            // Fast dispatch only reaches the Tensix multicast grid. Reject active-eth and DRAM kernel groups rather
+            // than silently drop their launch, which would let Finish return without that work running. Idle ethernet
+            // is skipped.
+            if (core_type == HalProgrammableCoreType::ACTIVE_ETH || core_type == HalProgrammableCoreType::DRAM) {
                 TT_FATAL(
                     program.get_kernel_groups(programmable_core_type_index).empty(),
                     "Fast dispatch to {} cores is unsupported; use slow dispatch instead",
-                    enchantum::to_string(core_type));
+                    core_type == HalProgrammableCoreType::DRAM ? "DRAM" : "ACTIVE_ETH");
                 continue;
             }
             if (!hal.get_supports_receiving_multicasts(programmable_core_type_index)) {
