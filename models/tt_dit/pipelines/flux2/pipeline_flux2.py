@@ -772,8 +772,7 @@ class Flux2Pipeline(PipelineAPIMixin):
             tt_latents = self._vae_decoder.preprocess_and_unpatchify(
                 latents, height=latents_height, width=latents_width
             )
-            masks = self._vae_decoder.padding_masks(height=latents_height, width=latents_width)
-            ratio = self._vae_decoder.padded_to_real_ratio(height=latents_height, width=latents_width)
+            masks, ratio = self._vae_decoder.padding(height=latents_height, width=latents_width)
 
             if self._keeps_size_state(traced, width=width, height=height):
                 tracer = self._vae_decoder_tracers.get((width, height))
