@@ -5,7 +5,8 @@
 llk-lib skips matmul's math configure when the math thread is still programmed for the same configuration
 (llk_lib/matmul.h, matmul_configure_once), and the unpack configure when the unpackers are still programmed for the same
 unpack parameters (llk_lib/unpack.h, unpack_configure_once). The kernel (llk2_matmul_cache_compute_api_test.cpp) runs
-a sequence of matmuls, each into its own output slot; consecutive calls differ in one field (transpose_in1, the output
+a sequence of matmuls, each into its own output slot (or two matmuls of one Plan around a copy, vec or reduce,
+which must make the second one configure again); consecutive calls differ in one field (transpose_in1, the output
 shape and the held operand, only K, an in0 window, the two Src formats swapped, UInt8 / Int8 signedness, a tiny in0)
 or repeat the call before (a reuse). A configuration reused when it must not be shows up as a slot that holds what the
 previous call's configuration computes.
@@ -36,6 +37,10 @@ from llk2_paths import cpp_source, include_dirs
 SIDE = 2  # buffers A and B: [SIDE x SIDE] tiles
 SLOT_TILES = 2  # every output slot: room for 2 tiles
 SEQUENCES = {"transpose": 0, "shape": 1, "formats": 2, "integers": 3, "tiny": 4}
+# matmul(P), X, matmul(P): X must forget the math configuration (verifier finding F-2)
+PROBE_FORGOTTEN = 0x3F803F80  # the kernel's probe_forgotten (probe_held = 0x40004000)
+BETWEEN = ["copy", "copy_dest", "vec_silu", "vec_exp", "reduce", "silu_glu"]
+SEQUENCES.update({name: 5 + i for i, name in enumerate(BETWEEN)})
 # Calls per sequence, and the output tiles of each call (the rest of its slot is not written).
 CALL_TILES = {
     "transpose": [1, 1, 1, 1, 1],
@@ -43,6 +48,8 @@ CALL_TILES = {
     "formats": [1, 1, 1, 1, 1],
     "integers": [1, 1, 1, 1, 1, 1],
     "tiny": [1, 1, 1, 1, 1],
+    **{name: [1, 1, 1] for name in BETWEEN},
+    "silu_glu": [2, 1, 2],  # calls 0 and 2: x@[w0 w1]
 }
 # Pairs of calls whose results must differ (the field the sequence changes matters).
 MUST_DIFFER = {
@@ -51,6 +58,7 @@ MUST_DIFFER = {
     "formats": [(0, 1), (2, 3)],
     "integers": [(0, 2)],
     "tiny": [(0, 1)],
+    **{name: [(0, 1)] for name in BETWEEN},
 }
 
 
@@ -79,6 +87,18 @@ CASES = [
     ("integers", InputOutputFormat(DataFormat.UInt8, DataFormat.Int32, DataFormat.UInt8), DestAccumulation.Yes, MathFidelity.HiFi4),
     ("tiny", InputOutputFormat(F16B, F16B), DestAccumulation.No, MathFidelity.HiFi4),
     ("tiny", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.LoFi),
+    ("copy", InputOutputFormat(F16B, F16B), DestAccumulation.No, MathFidelity.HiFi4),
+    ("copy", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.HiFi4),
+    ("copy_dest", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.HiFi4),
+    # (silu with a 16-bit Dest: the products are large enough that silu(v) rounds to v; must_differ would fail)
+    ("vec_silu", InputOutputFormat(F16B, F16B, F32), DestAccumulation.Yes, MathFidelity.HiFi4),
+    ("vec_silu", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.LoFi),
+    ("vec_exp", InputOutputFormat(F16B, F16B), DestAccumulation.No, MathFidelity.HiFi2),
+    ("vec_exp", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.HiFi4),
+    ("reduce", InputOutputFormat(F16B, F16B), DestAccumulation.No, MathFidelity.HiFi4),
+    ("reduce", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.HiFi4),
+    ("silu_glu", InputOutputFormat(F16B, F16B, F16B), DestAccumulation.Yes, MathFidelity.LoFi),
+    ("silu_glu", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.HiFi4),
 ]
 
 
@@ -108,6 +128,7 @@ def _stimuli(seq, formats):
 def _run(seq, solo, formats, dest_acc, fidelity, stimuli):
     _, tilized_A, tile_cnt_A, tilized_B, tile_cnt_B = stimuli
     calls = len(CALL_TILES[seq])
+    slots = calls + 1 if seq in BETWEEN else calls  # BETWEEN: slot 3 holds the math thread's white-box word
     configuration = TestConfig(
         cpp_source("llk2_matmul_cache_compute_api_test.cpp"),
         formats,
@@ -125,15 +146,15 @@ def _run(seq, solo, formats, dest_acc, fidelity, stimuli):
             formats.output_format,
             tile_count_A=tile_cnt_A,
             tile_count_B=tile_cnt_B,
-            tile_count_res=calls * SLOT_TILES,
+            tile_count_res=slots * SLOT_TILES,
         ),
         dest_acc=dest_acc,
         compile_time_formats=True,
         include_dirs=include_dirs(),
     )
     res = torch.tensor(configuration.run().result, dtype=format_dict[formats.output_format])
-    assert len(res) == calls * SLOT_TILES * TILE_DATUMS, "Result tensor does not hold every slot"
-    return res.view(calls, SLOT_TILES * TILE_DATUMS)
+    assert len(res) == slots * SLOT_TILES * TILE_DATUMS, "Result tensor does not hold every slot"
+    return res.view(slots, SLOT_TILES * TILE_DATUMS)
 
 
 def _bits(t):
@@ -154,8 +175,17 @@ def test_llk2_matmul_cache(case):
 
     wrong = [i for i in range(len(calls)) if not torch.equal(written(i, together[i]), written(i, alone[i]))]
     assert not wrong, f"{seq}: slots that differ from the same call run alone (as the launch's first matmul): {wrong}"
-    same = [(i, j) for i, j in MUST_DIFFER[seq] if torch.equal(written(i, together[i]), written(j, together[j]))]
+    def overlap(i, j):  # the tiles both calls wrote (silu_glu: call 0 writes 2, X 1)
+        n = min(calls[i], calls[j]) * TILE_DATUMS
+        return _bits(together[i][:n]), _bits(together[j][:n])
+
+    same = [(i, j) for i, j in MUST_DIFFER[seq] if torch.equal(*overlap(i, j))]
     assert not same, f"{seq}: calls that should differ give the same result: {same}"
+
+    if seq in BETWEEN:
+        # The math thread's record right after X (white box): it must no longer name call 0's configuration.
+        word = int.from_bytes(together[len(calls)].contiguous().view(torch.uint8)[:4].numpy().tobytes(), "little")
+        assert word == PROBE_FORGOTTEN, f"{seq}: after X the math thread still holds the matmul's configuration (slot 3 word {word:#010x})"
 
     if seq == "integers":
         src_A = stimuli[0]

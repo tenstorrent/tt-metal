@@ -118,6 +118,10 @@ inline __attribute__((always_inline)) void vec_binary_configure()
     static_assert(P.num_faces == faces_per_full_tile && P.face_r_dim == max_face_rows, "32x32 tiles only: the face walk assumes four 16-row faces");
     static_assert(P.function != VecBinaryFunction::None, "name an SFPU function");
 
+    // Before any write: the SFPI code this configure sets up may carry replay records the compiler inserted
+    // (math_common.h), and the Dest mode below is FPU state too. Explicit, not left to set_hold_addr_mod.
+    math_forget_configuration();
+
     // The SFPU's Dest mode is ALU config, shared with the FPU: wait for both to drain before writing it.
     const auto write_dest_mode = [] __attribute__((always_inline))
     { cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::SFPU_Fp32_enabled, cfg::Sec::S0, P.dest_fp32 ? 1u : 0u>(); };
