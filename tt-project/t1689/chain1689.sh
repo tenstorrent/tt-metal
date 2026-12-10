@@ -48,33 +48,35 @@ if grep -q '^commit ' $ST; then
   [ "$(grep -m1 '^commit ' $ST)" = "commit $C" ] || fail "the state file $ST names another commit"
 else echo "commit $C" >> $ST; fi
 
-wait_free() {  # the box answers, nobody holds its lock and no stream holds it; 75 = busy, keep waiting
+wait_free() {  # the box answers and no stream holds it; 75 = busy, keep waiting. The lock is not looked at here:
+  # a free look (`ttp lock --probe`) is no place in its queue, and chains that queue took every turn (00:41-03:14 EST 12-10)
   local what=$1 i odd=0 rc
   for i in $(seq 600); do
     if ! ssh -o BatchMode=yes -o ConnectTimeout=10 $BOX true 2> /dev/null; then
       [ $((i % 10)) = 1 ] && say "$what: no ssh route to $BOX yet (a route question, the box is not marked down)"
       sleep 60; continue
     fi
-    $TTP lock --probe $LOCK > $D/chain/probe.out 2>&1; rc=$?
-    if [ $rc = 0 ]; then
-      $TTP occupancy $BOX --step test > $D/chain/occupancy.out 2>&1; rc=$?
-      [ $rc = 0 ] && return 0
-    fi
+    $TTP occupancy $BOX --step test > $D/chain/occupancy.out 2>&1; rc=$?
+    [ $rc = 0 ] && return 0
     if [ $rc != 75 ]; then
-      odd=$((odd + 1)); say "$what: the lock probe or occupancy check gave rc $rc ($odd of 5)"
+      odd=$((odd + 1)); say "$what: the occupancy check gave rc $rc ($odd of 5)"
       [ $odd -ge 5 ] && return 90
-    elif [ $((i % 10)) = 1 ]; then say "$what: $BOX is held, waiting"; fi
+    elif [ $((i % 10)) = 1 ]; then say "$what: a stream holds $BOX, waiting"; fi
     sleep 60
   done
   return 91
 }
 locked() {  # locked <name> <command...>: the command under the box's lock, its output in $D/chain/<name>.log
   local name=$1 i rc; shift
-  for i in $(seq 120); do
+  for i in $(seq 24); do
     wait_free $name || return $?
-    $TTP lock --timeout 20 $LOCK -- "$@" >> $D/chain/$name.log 2>&1; rc=$?
+    say "$name: in the queue of \`ttp lock $LOCK\` (served in arrival order, up to 3000 s a turn)"
+    $TTP lock --timeout 3000 $LOCK -- "$@" >> $D/chain/$name.log 2>&1; rc=$?
     [ $rc = 75 ] || return $rc
-    sleep 60
+    # asked off after its device opened: a started job (counted, never sent again under this tag), not a wait
+    grep -aq "^job1689 .* start $name: " $D/chain/$name.log 2> /dev/null && return 7
+    say "$name: no hold of $LOCK yet (rc 75: not granted in 3000 s, or asked off before the job began); queueing again"
+    sleep 15
   done
   return 91
 }
