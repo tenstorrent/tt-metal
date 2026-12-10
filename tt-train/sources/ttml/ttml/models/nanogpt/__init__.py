@@ -26,7 +26,7 @@ from ttml.modules import (
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .pos_embedding import PositionalEmbedding, TrainablePositionalEmbedding
 from .gpt_block import GPTBlock
-from .safetensors_loader import load_gpt2_from_safetensors
+from .safetensors_loader import export_hf_checkpoint, export_hf_model, hf_layout, load_gpt2_from_safetensors
 
 
 @dataclass
@@ -77,6 +77,9 @@ class NanoGPT(AbstractModuleBase):
 
         if config.weight_tying == ttml.models.WeightTyingType.Enabled:
             self.tok_emb.weight = self.fc.weight
+        else:
+            # Rows past the vocab round it up to a tile; checkpoints and exports leave them out.
+            self.tok_emb.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
 
         if config.positional_embedding_type == "trainable":
             self.pos_emb = TrainablePositionalEmbedding(
@@ -178,5 +181,8 @@ __all__ = [
     "NanoGPTConfig",
     "calculate_flops_per_token",
     "create_nanogpt",
+    "export_hf_checkpoint",
+    "export_hf_model",
+    "hf_layout",
     "load_gpt2_from_safetensors",
 ]

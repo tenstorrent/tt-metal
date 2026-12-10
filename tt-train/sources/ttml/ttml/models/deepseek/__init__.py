@@ -24,6 +24,7 @@ from ttml.modules import AbstractModuleBase, ColumnParallelLinear, Embedding, Li
 
 from .. import RunnerType, memory_efficient_runner
 from ..llama.autograd_ops import SliceLastDim
+from .safetensors_loader import export_hf_checkpoint, export_hf_model, load_from_safetensors
 from .transformer import RMSNormLayer, DeepSeekBlock
 
 
@@ -204,4 +205,7 @@ __all__ = [
     "DeepSeek",
     "DeepSeekConfig",
     "calculate_flops_per_token",
+    "export_hf_checkpoint",
+    "export_hf_model",
+    "load_from_safetensors",
 ]
