@@ -36,3 +36,33 @@ log-keylines.txt, log-job5205.txt). Line numbers below are of 54bc1bd94258.
 ## Next step
 Step 3 (miss-naming log change or existing ttnn setting), step 4 (lane boxes holding r1 and r1-r2v
 weights; fix or no fix), step 5 (`ttp note --reply 1be1bd13e2d528f9`, under 1200 chars), result.json.
+
+## Added after the 4th compaction (run 6591, about 08:45 EST 2026-12-10)
+
+Corrections and new findings (code at 54bc1bd94258):
+- A cold rung runs every step untraced and captures nothing (models/tt_dit/utils/tracing.py: `if not traced:` in
+  `Tracer.__call__` just calls the function; pipeline `_denoise`: `traced = self.trace_denoise and warm`).
+  So job 5205 (12:59 UTC) captured no trace. The traces job 5207 replayed at rungs 36864 and 77824 came from
+  serving's idle warm gens of another shape that packs into the same rungs (243 frames at 768x1344 has the
+  same token count as 1344x768).
+- Job 5207 is the first traced run of first + last at 243 frames 1344x768 on r1: the idle warm ran
+  `t2va+fl2v` at 1344x768 at 124, 362, 158, 192, 107, 328, 226, 175 frames, never at 243.
+- Traced, `StateTensor.update` on a bound buffer is `ttnn.copy` (tracing.py `update`), and the tracer refreshes
+  a moved input with `ttnn.copy` (`_update_input`); untraced both only rebind. A `ttnn.copy` of a tensor spec
+  not copied before is a new program entry. Traced-only per-rung state in the transformer prologue:
+  `_timestep_idx_state[pad_to]` (transformer_minimax_h3.py about 674-678), `_temb_state`, `_eye_states[rows]`.
+- Ruled out: `_tt_cond_video`, `_tt_video`, `_tt_audio`, LCM `held` (all padded to fixed arena caps), prompt
+  refine rows, source-table writes, the upscaler pass, a trace captured again (first steps 0.8 s and 2.0 s).
+- Leading candidate, not proven: 2 `ttnn.copy` programs, one per pass, first built when this request first ran
+  traced after the task switch. Which tensor: unknown from log and code.
+- Naming them: the log has no op names. Existing means: `mesh_device.set_program_cache_misses_allowed(False)`
+  (ttnn/core/distributed/distributed_nanobind.cpp:414-415) makes the first miss throw with the op name
+  (ttnn/api/ttnn/device_operation.hpp:567-569); `program_cache_key_hashes` (nanobind 547-549) lists key hashes,
+  no names; the `Launching Device Operation` debug lines exist only in a Debug clang build
+  (device_operation.hpp:165-181).
+- Tip of origin/ltx-rt d9649bb06011: 1 commit ahead; adds `self._sdpa_step_fidelity` to the trace key
+  (flash only) and a `_before_denoise` hook; nothing else in the lines that matter.
+- Lanes (tt-project/harness/bin/fasth3-lanes.txt): yyz2-d30u08, yyz2-c21u08, yyz2-d26u08, f201, om-f3-gbh02, f202.
+
+Next step: one bounded `ls` per lane folder for the r1 / r1-r2v weights, send the reply note
+(`ttp note --reply 1be1bd13e2d528f9`), re-grep cites, write result.json.
