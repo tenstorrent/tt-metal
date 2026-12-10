@@ -1,4 +1,4 @@
-# Task 1700 notes (state at 12:40 EST 2026-12-10, run 6602)
+# Task 1700 notes (state at 12:45 EST 2026-12-10, run 6605)
 
 D = /home/smarton/fasth3/data/t1700. Tree = ltx-rt d9649bb06011. Commits: cf2f2deacd47 (renamed copy of task 1693's
 toolkit), df7771699a71 (arm list; RULE.md final, never edit it), e87b49023fa9 (vb44.sh).
@@ -38,6 +38,17 @@ toolkit), df7771699a71 (arm list; RULE.md final, never edit it), e87b49023fa9 (v
 - Ended? `ttp detach --check tt-project/state/runs/6602/t1700-pic3.rc …/t1700-vba.rc …/t1700-vbb.rc`.
 - Change ledger: #9086 (yyz2-c21u08), #9087 (yyz2-d30u08), #9088 (yyz2-c31u02 rows folder); the look folder's entry
   is still to add.
+
+## Run 6605 (12:38 to 12:45 EST, the coordinator's update of 12:38 EST)
+- e2 (k1700e21-171645) is whole: its rc=255 at 512 s was the ssh route to the Beanfield boxes dropping 12:27 to 12:31
+  EST, not the job. On the box the last arm finished: `$D/out/fl1700d-lofi-3456/done` = "all clips exist", three clip
+  records with frame and latent hashes. So no 4th device job is needed on yyz2-c21u08 (3 of 4 used, the spare unused).
+- Update acted on: `STOP-yyz2-c21u08` removed from the gsplat-beanfield bench folder (only that file; the bare STOP is
+  not ours and stays), machine change 9130 closed, ttproject told (note 2ea68bbead91f4c7).
+- The scene-2 pack ran under the lock and ended `PACK_END rc=0` at 12:41 EST (pack-e2.log); the chain went on to the
+  clip fetch (fetchclips-e2.log, 12:41 EST), then post and `pic`.
+- `t1700-vba`: on yyz2-c31u02, "18 clips, 18 parts to run", 0 of 18 VB lines at 12:41 EST (its copy steps were retried
+  through the same route drop).
 
 ## Next steps (at the wake)
 1. Chain log: CHAIN_DONE or CHAIN_FAIL (a failed job: quote its last 20 log lines and first error line). If the fetch
