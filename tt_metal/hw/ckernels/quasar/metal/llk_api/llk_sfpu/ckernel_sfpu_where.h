@@ -20,13 +20,6 @@ namespace sfpu {
 // 6-instruction recorded body: 3 loads (false, cond, true) + SFPSETCC + SFPENCC + SFPSTORE.
 constexpr std::uint32_t WHERE_REPLAY_LEN = 6;
 
-// Int32 uses sfpmem::INT32; all other formats (float, MX) use sfpmem::DEFAULT, which lets SFPLOAD/SFPSTORE
-// resolve the format at runtime. Same selection as the Quasar binary max/min kernel.
-template <DataFormat FMT>
-inline constexpr std::uint32_t _where_sfpmem_mode_() {
-    return (FMT == DataFormat::Int32) ? p_sfpu::sfpmem::INT32 : p_sfpu::sfpmem::DEFAULT;
-}
-
 /**
  * @brief Per-lane ternary select: @c out = (cond == 0) ? false_val : true_val.
  *
@@ -36,8 +29,10 @@ inline constexpr std::uint32_t _where_sfpmem_mode_() {
  * The store uses ADDR_MOD_6 (dest.incr = 2), programmed by
  * @c _llk_math_eltwise_ternary_sfpu_init_ for @c SfpuType::where.
  *
- * @tparam FMT               Math-side DataFormat. @c DataFormat::Int32 selects @c sfpmem::INT32 for every
- *         SFPLOAD/SFPSTORE; all other formats select @c sfpmem::DEFAULT.
+ * @tparam FMT               Math-side DataFormat, values = <Float16/Float16_b/Float32/Tf32/MxFp8R/MxFp8P/Int32>.
+ *         @c DataFormat::Int32 selects @c sfpmem::INT32 for every SFPLOAD/SFPSTORE; the float and MX formats
+ *         select @c sfpmem::DEFAULT (see @c trisc::sfpu_dest_sfpmem_mode). The 8/16-bit integer formats are
+ *         rejected at compile time.
  * @tparam APPROXIMATION_MODE Unused for @c where; kept for API parity with
  *         other SFPU kernels.
  * @tparam ITERATIONS         Inner SFPU row-pair count per face. Defaults
@@ -62,7 +57,13 @@ inline void calculate_where(
     const std::uint32_t dst_index_in1,
     const std::uint32_t dst_index_in2,
     const std::uint32_t dst_index_out) {
-    constexpr std::uint32_t SFPMEM_MODE = _where_sfpmem_mode_<FMT>();
+    static_assert(
+        FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b || FMT == DataFormat::Float32 ||
+            FMT == DataFormat::Tf32 || FMT == DataFormat::MxFp8R || FMT == DataFormat::MxFp8P ||
+            FMT == DataFormat::Int32,
+        "Unsupported DataFormat for calculate_where().");
+
+    constexpr std::uint32_t SFPMEM_MODE = trisc::sfpu_dest_sfpmem_mode<FMT>();
 
     // Raw SFPU row addressing (Dest rows), as in calculate_binary_max_min: the per-group stride comes from
     // ADDR_MOD_6 (dest.incr = 2) on the SFPSTORE, programmed by _llk_math_eltwise_ternary_sfpu_init_.

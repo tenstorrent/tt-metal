@@ -32,8 +32,9 @@ inline void llk_math_eltwise_ternary_sfpu_where_init() {
  * Per-lane result: @c out = (cond != 0) ? true_val : false_val.
  *
  * @tparam APPROXIMATE   Unused for where; kept for API parity with other SFPU ops.
- * @tparam data_format   Math-side data format. @c DataFormat::Int32 makes the SFPU load/store Dest as INT32; every
- *                       other format uses the default (float) load/store mode.
+ * @tparam data_format   Math-side data format. @c DataFormat::Int32 makes the SFPU load/store Dest as INT32; the
+ *                       float and MX formats use the default load/store mode; other formats fail a static_assert in
+ *                       @c calculate_where.
  *
  * @param dst_index0  DEST tile index for the condition operand.
  * @param dst_index1  DEST tile index for the true-branch operand.
