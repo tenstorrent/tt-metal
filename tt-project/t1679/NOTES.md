@@ -69,3 +69,16 @@ Times are EST (America/Toronto). Run dir of the first run: tt-project/state/runs
   first forced run is a ref2va generation on the top rung with the full request, the measured stand-in.
 - Next: write job1679.sh, drive1679.py, stage1679.sh, chain1679.sh in tt-project/t1679/; py_compile, bash -n,
   killscan; read-only box checks; ledger entry; `ttp detach t1679-chain`; hand off waiting.
+
+## 20:05 EST decisions (after the 5th compaction)
+- 19:55 EST update acked: stage tip 54bc1bd94258 (task 1680 above 12dafb55e498 above 4ffa7ad671bf); yyz2-c31u02 paused, chain uses no CPU host.
+- Arm `walk`: the tree's warm-up unchanged (create_pipeline warmup=True), logging wrappers on `_run_forced_fit` (one row per
+  rung in rungs.jsonl: rung, bound/skipped/error, seconds, DRAM view) and `_warm_denoise_buckets` (arm.json + done when the
+  walk ends or a rung raises). Stop on time -> `stopped`, exit 7.
+- Arm `tables` (only if walk-1 stops on time): phase 1 binds each rung's tables largest-first and aborts at step 0
+  (`_before_step` hook), one row per rung with free memory; phase 2 is the real walk with all tables bound; `done` once
+  phase 1 is whole and the forced runs of 326,656 and 212,992 passed.
+- Chain order, at most 3 started jobs: walk-1; rc 7 -> tables-1; rc 7 -> tables-2 (or walk-2 when tables is done).
+- Step 3: a top-rung clip after a full walk does not fit a 570 s job; stand-in = the walk's first forced run (top rung).
+- Next: write job1679.sh, drive1679.py, stage1679.sh, chain1679.sh here; py_compile, bash -n, killscan; read-only box checks;
+  ledger entry; `ttp detach t1679-chain`; hand off waiting.
