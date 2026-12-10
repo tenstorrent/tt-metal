@@ -8,7 +8,9 @@ import torch
 
 import ttnn
 
-from ...layers.linear import ColParallelLinear, Linear, RowParallelLinear
+from ...layers import linear as linear_module
+from ...layers.linear import ColParallelLinear, Linear, RowParallelLinear, prepare_chunked_linear_output
+from ...parallel.config import DiTParallelConfig
 from ...parallel.manager import CCLManager
 from ...utils.check import assert_quality
 from ...utils.matmul import get_matmul_config, get_matmul_core_grid
@@ -345,3 +347,55 @@ def test_pinned_projection(mesh_device: ttnn.MeshDevice, layer, in_features: int
         with torch.no_grad():
             assert_quality(torch_model(x), actual, pcc=0.9999)
     assert added == 1, f"{added} projection programs"
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [((1, 2), {"fabric_config": ttnn.FabricConfig.FABRIC_1D})],
+    ids=["1x2"],
+    indirect=True,
+)
+def test_col_parallel_linear_chunks_gathered_k(mesh_device: ttnn.MeshDevice, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A chunked ColParallelLinear whose input arrives split over TP looks up its
+    matmul config at the gathered K, the K of the matmul that runs, not at the
+    K of the input shard. The result is right either way, since any config is
+    valid at any K, so only the lookup shows the difference."""
+    torch.manual_seed(0)
+    tp_axis = 1
+    tp = tuple(mesh_device.shape)[tp_axis]
+    M, K, N, chunks = 256, 1024, 3 * 768, 3
+
+    torch_model = torch.nn.Linear(K, N).to(dtype=torch.bfloat16).eval()
+    tt_model = ColParallelLinear(
+        K,
+        N,
+        mesh_device=mesh_device,
+        mesh_axis=tp_axis,
+        ccl_manager=CCLManager(mesh_device, topology=ttnn.Topology.Linear),
+        chunks=chunks,
+    )
+    # Each device's chunk i is its slice of the i-th chunk, as Attention prepares to_qkv.
+    state = {f"proj.{k}": v.clone() for k, v in torch_model.state_dict().items()}
+    prepare_chunked_linear_output(state, prefix="proj", device_count=tp, chunks=chunks)
+    tt_model.load_torch_state_dict({k.removeprefix("proj."): v for k, v in state.items()})
+    parallel_config = DiTParallelConfig.from_tuples(cfg=(1, 0), sp=(1, 0), tp=(tp, tp_axis))
+
+    looked_up_k: list[int] = []
+
+    def recording_get_matmul_config(m: int, k: int, n: int, *args, **kwargs) -> ttnn.MinimalMatmulConfig:
+        looked_up_k.append(k)
+        return get_matmul_config(m, k, n, *args, **kwargs)
+
+    monkeypatch.setattr(linear_module, "get_matmul_config", recording_get_matmul_config)
+
+    x = torch.randn((1, 1, M, K), dtype=torch.bfloat16)
+    tt_x = bf16_tensor(x, device=mesh_device, mesh_axis=tp_axis, shard_dim=-1)
+    outputs = tt_model(tt_x, parallel_config=parallel_config, use_persistent_buffer=False)
+
+    assert looked_up_k == [K], f"looked up K {looked_up_k}, the gathered K is {K}"
+
+    with torch.no_grad():
+        expected = torch_model(x).chunk(chunks, dim=-1)
+    for i, output in enumerate(outputs):
+        actual = ttnn.to_torch(output, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=-1))
+        assert_quality(expected[i], actual, pcc=0.9995)

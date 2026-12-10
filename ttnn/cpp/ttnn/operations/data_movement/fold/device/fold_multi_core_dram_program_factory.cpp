@@ -17,7 +17,7 @@
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
@@ -57,7 +57,6 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
     const KernelSpecName COMPUTE{"compute"};
-    const KernelSpecName COMPUTE_CLIFF{"compute_cliff"};
 
     constexpr const char* READER_TILED =
         "ttnn/cpp/ttnn/operations/data_movement/fold/device/kernels/dataflow/reader_dram2dfb_tiled.cpp";
@@ -164,30 +163,38 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
 
     // fp32 needs `UnpackToDest` — packer truncates mantissa otherwise and `torch.equal` fails vs the RM path.
     const bool fp32_dest_acc_en = dfb_data_format == tt::DataFormat::Float32;
-    auto make_compute_spec = [&](const KernelSpecName& id, uint32_t nblocks) {
-        ComputeHardwareConfig compute_cfg{.enable_32_bit_dest = fp32_dest_acc_en};
-        if (fp32_dest_acc_en) {
-            compute_cfg.unpack_modes.insert({SRC0, UnpackMode::UnpackToDest});
-        }
-        return KernelSpec{
-            .unique_id = id,
-            .source = std::filesystem::path{COMPUTE_UNTILIZE},
-            // KernelSpec defaults to O2; compute kernels use O3 (legacy KernelDescriptor default).
-            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
-            .dfb_bindings =
-                {DFBBinding{.dfb_spec_name = SRC0, .accessor_name = "src", .endpoint_type = DFBEndpointType::CONSUMER},
-                 DFBBinding{.dfb_spec_name = SRC1, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
-            .compile_time_args =
-                {{"per_core_block_cnt", nblocks * stride_h * tiles_per_width_dim},
-                 {"per_core_block_tile_cnt", tiles_per_channel_dim}},
-            .hw_config = std::move(compute_cfg),
-        };
+    ComputeHardwareConfig compute_cfg{.enable_32_bit_dest = fp32_dest_acc_en};
+    if (fp32_dest_acc_en) {
+        compute_cfg.unpack_modes.insert({SRC0, UnpackMode::UnpackToDest});
+    }
+    // per_core_block_cnt is a runtime arg, so the full cores and the cliff core
+    // share one compute kernel.
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = std::filesystem::path{COMPUTE_UNTILIZE},
+        // KernelSpec defaults to O2; compute kernels use O3 (legacy KernelDescriptor default).
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {DFBBinding{.dfb_spec_name = SRC0, .accessor_name = "src", .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{.dfb_spec_name = SRC1, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .compile_time_args = {{"per_core_block_tile_cnt", tiles_per_channel_dim}},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
+        .hw_config = std::move(compute_cfg),
     };
 
-    KernelSpec compute_spec = make_compute_spec(COMPUTE, nblocks_per_core);
-    const bool cliff_present = !core_range_cliff.ranges().empty();
-    KernelSpec compute_cliff_spec =
-        cliff_present ? make_compute_spec(COMPUTE_CLIFF, nblocks_per_core_cliff) : KernelSpec{};
+    KernelRunArgs compute_run{.kernel = COMPUTE};
+    for (const auto& core : corerange_to_cores(core_range)) {
+        AddRuntimeArgsForNode(
+            compute_run.runtime_arg_values,
+            core,
+            {{"per_core_block_cnt", nblocks_per_core * stride_h * tiles_per_width_dim}});
+    }
+    for (const auto& core : corerange_to_cores(core_range_cliff)) {
+        AddRuntimeArgsForNode(
+            compute_run.runtime_arg_values,
+            core,
+            {{"per_core_block_cnt", nblocks_per_core_cliff * stride_h * tiles_per_width_dim}});
+    }
 
     // Determine the "full" core set vs. the cliff core for runtime arg distribution.
     uint32_t ncores_full = ncores;
@@ -237,26 +244,16 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {src0_dfb, src1_dfb, src2_dfb},
         .tensor_parameters = {input_param, output_param},
+        // The full and cliff cores differ only in their runtime args.
         .work_units = {WorkUnitSpec{
             .name = "main",
             .kernels = {READER, WRITER, COMPUTE},
-            .target_nodes = core_range,
+            .target_nodes = all_cores,
         }},
     };
-    if (cliff_present) {
-        spec.kernels.push_back(compute_cliff_spec);
-        spec.work_units.push_back(WorkUnitSpec{
-            .name = "cliff",
-            .kernels = {READER, WRITER, COMPUTE_CLIFF},
-            .target_nodes = core_range_cliff,
-        });
-    }
 
     ProgramRunArgs run_args;
-    run_args.kernel_run_args = {reader_run, writer_run, KernelRunArgs{.kernel = COMPUTE}};
-    if (cliff_present) {
-        run_args.kernel_run_args.push_back(KernelRunArgs{.kernel = COMPUTE_CLIFF});
-    }
+    run_args.kernel_run_args = {reader_run, writer_run, std::move(compute_run)};
     run_args.tensor_args = {
         {INPUT, TensorArgument{input_tensor.mesh_tensor()}},
         {OUTPUT, TensorArgument{output.mesh_tensor()}},
@@ -322,14 +319,15 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_row_major_interleaved(
     // and the output row must not take that padding.
     uint32_t stick_nbytes = input_tensor.logical_shape()[3] * tt::datum_size(dfb_data_format);
     // Align to DRAM read alignment.
-    uint32_t aligned_stick_nbytes = tt::align(stick_nbytes, hal::get_dram_alignment());
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(*device).dram_alignment();
+    uint32_t aligned_stick_nbytes = tt::align(stick_nbytes, dram_alignment);
 
     log_debug(
         tt::LogOp,
         "stick_nbytes: {}, aligned_stick_nbytes: {}, dram_alignment: {}",
         stick_nbytes,
         aligned_stick_nbytes,
-        hal::get_dram_alignment());
+        dram_alignment);
 
     const int double_buffer = 2;
     DataflowBufferSpec src0_dfb = make_dfb(

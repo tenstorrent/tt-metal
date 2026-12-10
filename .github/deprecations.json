@@ -151,6 +151,18 @@
       "owners": [
         "ign-msati"
       ]
+    },
+    {
+      "id": "moreh-group-norm",
+      "description": "ttnn.moreh_group_norm is deprecated in favor of ttnn.group_norm (tt-metal#58424). C++ callers get [[deprecated]]; Python callers get a FutureWarning on each call site. There are no in-repo callers outside its own tests; the op remains only for external callers during the grace period. Note that ttnn.group_norm takes channels-last [N, 1, H*W, C] input and does not return mean or rstd. The cleanup PR deletes the moreh_group_norm op (sources, bindings, the ttnn.operations.moreh.group_norm alias and its tests); moreh_group_norm_backward is not part of this deprecation.",
+      "files": [
+        "ttnn/cpp/ttnn/operations/moreh/moreh_group_norm/moreh_group_norm.hpp"
+      ],
+      "introduced_by_pr": 67708,
+      "grace": "4w",
+      "owners": [
+        "ign-sudha"
+      ]
     }
   ]
 }

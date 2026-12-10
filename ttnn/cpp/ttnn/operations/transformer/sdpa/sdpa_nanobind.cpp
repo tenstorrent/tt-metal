@@ -65,9 +65,7 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> ring_joint_scaled_dot_produ
     std::optional<uint32_t> kv_cache_num_layers,
     std::optional<uint32_t> kv_cache_layer_idx,
     const std::optional<ttnn::Tensor>& kv_valid_end_tensor,
-    bool dynamic_local_n,
-    bool output_concat_heads,
-    bool v_heads_in_row) {
+    bool dynamic_local_n) {
     auto strategy = use_column_major_ccl ? ttnn::ccl::CoreAllocationStrategy::COL_MAJOR
                                          : ttnn::ccl::CoreAllocationStrategy::ROW_MAJOR;
 
@@ -110,9 +108,7 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> ring_joint_scaled_dot_produ
         kv_cache_num_layers,
         kv_cache_layer_idx,
         kv_valid_end_tensor,
-        dynamic_local_n,
-        output_concat_heads,
-        v_heads_in_row);
+        dynamic_local_n);
     return outputs;
 }
 
@@ -412,6 +408,7 @@ void bind_sdpa(nb::module_& mod) {
             windowed_q_token_offset_tensor (ttnn.Tensor, optional): Defaults to `None`. Windowed mode only. The per-device form of `windowed_q_token_offset`: a 1-element int32/uint32 ROW_MAJOR on-device tensor holding the same global row index; when provided it overrides the scalar. Every device runs the same cached program, so a scalar cannot differ across a mesh -- shard this tensor on the sequence-parallel mesh axis (e.g. `arange(sp) * local_seq_len`) so each device reads its own shard's origin. The scalar's constraints apply to each device's value (a multiple of TILE_HEIGHT; `offset + Sq <= Sk`) but cannot be validated host-side -- they are the caller's responsibility.
             output_concat_heads (bool): Defaults to `False`. Write the heads side by side as [b x 1 x s x nqh*dh] (what `nlp_concat_heads` produces from the default layout) without that op. Plain SDPA only.
             attn_mask_block_map (ttnn.Tensor, optional): Defaults to `None`. Non causal with `attn_mask` only. [Bm x Hm x ceil(Sq / q_chunk) x ceil(Sk / k_chunk)] int32/uint32 ROW_MAJOR with the mask's batch and head dims, nonzero where a (q chunk, k chunk) block of the mask has a visible entry. Blocks flagged 0 are not read or computed; rows whose every block is 0 are unspecified. Heads whose K/V chunks are forwarded between their cores keep those chains, and stream every block, while fewer than 40 percent of the blocks in a sample of the map's rows are masked; skipping blocks pays only past that.
+            runtime_seq_len (bool): Defaults to `False`. The kernels take the Q and K sequence lengths at run time, so a new length reuses the cached program and rewrites its runtime args. It supports only non-causal, non-MLA attention without `attn_mask`, `attn_mask_block_map`, `page_table`, `chunk_start_idx`, `attention_sink`, `cu_window_seqlens`, `windowed_q_token_offset_tensor`, `sliding_window_size`, `output_concat_heads` or a sharded output, and it requires `fp32_dest_acc_en=True`. It turns off Q-head crossing for grouped-query attention and K/V multicast, forwarding K/V chunks from core to core instead, and it always applies the padding mask.
 
 
         Grouped-query attention (non-causal, `nqh > nkh`) is scheduled automatically. Cores working on the query
@@ -447,7 +444,8 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("windowed_q_token_offset") = 0,
         nb::arg("windowed_q_token_offset_tensor") = nb::none(),
         nb::arg("output_concat_heads") = false,
-        nb::arg("attn_mask_block_map") = nb::none());
+        nb::arg("attn_mask_block_map") = nb::none(),
+        nb::arg("runtime_seq_len") = false);
 
     ttnn::bind_function<"sparse_sdpa", "ttnn.transformer.">(
         mod,
@@ -808,11 +806,6 @@ void bind_sdpa(nb::module_& mod) {
                 separate V, no joint tensors and no balanced or cross attention; causal attention is served
                 unbalanced. The program config should then be fixed per capacity, not per length. Defaults to
                 False.
-            output_concat_heads (bool): Write the output as [b x 1 x s x nh*dh], the heads side by side (what
-                `nlp_concat_heads` makes of the default layout). Self-attention only. Defaults to False.
-            v_heads_in_row (bool): V (and its persistent gathered buffer) is [b x 1 x s x nh*dh], the heads side by
-                side as the QKV projection writes them, so V needs no head split. MHA self-attention only.
-                Defaults to False.
             kv_valid_end_tensor (ttnn.Tensor, optional): Global count of real tokens, read on-device;
                 attention stops at the tile holding the last real token of a partially filled chunk. Output
                 rows in the tiles past it are not written and hold unspecified values. Same one-element
@@ -887,9 +880,7 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("kv_cache_num_layers").noconvert() = nb::none(),
         nb::arg("kv_cache_layer_idx").noconvert() = nb::none(),
         nb::arg("kv_valid_end_tensor").noconvert() = nb::none(),
-        nb::arg("dynamic_local_n") = false,
-        nb::arg("output_concat_heads") = false,
-        nb::arg("v_heads_in_row") = false);
+        nb::arg("dynamic_local_n") = false);
 
     ttnn::bind_function<"sparse_ring_sdpa", "ttnn.transformer.">(
         mod,

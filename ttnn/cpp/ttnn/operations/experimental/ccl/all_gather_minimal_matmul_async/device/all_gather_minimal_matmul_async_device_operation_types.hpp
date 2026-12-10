@@ -67,7 +67,7 @@ struct AllGatherMinimalMatmulAsyncParams {
     // The last chunk gets the fused SwiGLU epilogue: its weight columns are tile-pair-interleaved [gate|up] and its
     // output is half as wide. The chunks before it form N group A, it forms group B, and each N core computes an
     // equal share of both (grouped N split).
-    bool swiglu_last_chunk;
+    bool swiglu_last_chunk = false;
 
     // Gather in1 instead of in0. The caller passes the whole in0, [M, K], and a shard of in1, [K / ring_size, N], and
     // gets in0 @ gathered(in1), [M, N]. Inside the op the two tensors trade places: input_tensor, the one the op
@@ -191,8 +191,8 @@ struct AllGatherMinimalMatmulAsyncParams {
     }
 };
 
-// The orientation the program is built with. M and N are the matmul's padded row count and weight width. On Fabric2D
-// the transposed grid keeps the core-to-core relay instead of the multicast, so it runs only when asked for.
+// The orientation the program is built with. M and N are the matmul's padded row count and weight width. Fabric2D
+// only runs the untransposed grid, so it is not picked there automatically.
 inline bool resolve_transpose_core_grid(
     const AllGatherMinimalMatmulAsyncParams& params, uint32_t M, uint32_t N, bool fabric_2d) {
     return params.transpose_core_grid.value_or(params.force_transpose || (M > N && !fabric_2d));

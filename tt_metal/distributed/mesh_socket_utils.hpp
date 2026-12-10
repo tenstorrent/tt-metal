@@ -7,6 +7,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <cstdint>
 
@@ -21,6 +22,9 @@
 
 namespace tt::tt_metal::distributed {
 
+// Whether endpoint is a claimed service core. Collective over a shared mesh, so every co-owner gets the owner's answer.
+bool host_socket_endpoint_is_service_core(MeshDevice& mesh_device, const MeshCoreCoord& endpoint);
+
 // Collective over a shared mesh: reject service endpoints before ranks enter different allocators.
 void validate_host_socket_allocation(MeshDevice& mesh_device, const MeshCoreCoord& endpoint);
 
@@ -31,6 +35,17 @@ void validate_host_socket_allocation(MeshDevice& mesh_device, const MeshCoreCoor
 // Descriptor connectors have no MeshDevice and retain host I/O access.
 bool rank_owns_host_socket_endpoint(const MeshDevice* mesh_device, const MeshCoreCoord& endpoint);
 void validate_host_socket_access(bool rank_owns_endpoint, const MeshCoreCoord& endpoint);
+
+// A host socket's region in a caller's L1 buffer: size bytes at offset of buffer's shard on endpoint's core. Checks
+// only the buffer's mesh-wide layout, so every rank sharing the mesh reaches the same verdict, and returns the region's
+// address: on endpoint's chip if this rank drives it, else on the first chip this rank drives (a per-core buffer's
+// address on a chip another rank drives is unknown here), checked L1-aligned on endpoint's chip only.
+DeviceAddr host_socket_l1_region_address(
+    const MeshDevice& mesh_device,
+    const MeshCoreCoord& endpoint,
+    const MeshBuffer& buffer,
+    uint32_t offset,
+    uint32_t size);
 
 struct SocketSenderSize {
     const uint32_t l1_alignment;
@@ -86,7 +101,7 @@ bool socket_is_fully_per_core(const SocketConfig& config);
 // MeshBuffer::create does. TT_FATALs when this rank does not drive that device, since it could not resolve the
 // buffer's address.
 std::shared_ptr<MeshBuffer> create_per_core_socket_buffer(
-    const MeshBufferConfig& mesh_buffer_config,
+    const ReplicatedBufferConfig& replicated_config,
     const DeviceLocalBufferConfig& device_local_config,
     MeshDevice& mesh_device,
     const MeshCoordinate& device_coord);

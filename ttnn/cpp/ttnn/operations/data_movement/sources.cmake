@@ -52,6 +52,7 @@ set(TTNN_OP_DATA_MOVEMENT_SRCS
     moe_routing_remap/moe_routing_remap.cpp
     moe_routing_remap/device/moe_routing_remap_device_operation.cpp
     moe_routing_remap/device/moe_routing_remap_program_factory.cpp
+    move/device/move_bank_split_program_factory.cpp
     move/device/move_device_operation.cpp
     move/device/move_program_factory.cpp
     move/device/move_overlap_program_factory.cpp
@@ -204,6 +205,7 @@ set(TTNN_OP_DATA_MOVEMENT_SRCS
     gather/codegen/gather_codegen_supported.cpp
     gather/tosa/gather_tosa.cpp
     concat/device/concat_tiled_unaligned_program_factory.cpp
+    concat/device/concat_tiled_row_shift_program_factory.cpp
     common/synthesize_output_shard_spec.cpp
 )
 

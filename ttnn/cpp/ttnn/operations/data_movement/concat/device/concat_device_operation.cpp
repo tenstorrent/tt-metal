@@ -5,12 +5,13 @@
 #include "concat_device_operation.hpp"
 #include "ttnn/device_operation.hpp"
 #include "concat_program_factory.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/data_movement/clone/clone.hpp"
 #include "ttnn/operations/core/core.hpp"  // for to_layout
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
@@ -46,6 +47,11 @@ ConcatDeviceOperation::program_factory_t ConcatDeviceOperation::select_program_f
     if (!uses_zero_copy_sharded_factory(input_tensors, args.output_mem_config)) {
         // The launch infra allocates the output tensor before factory selection, so the
         // allocator's free window already accounts for it.
+        if (args.runtime_shapes && !input_is_sharded &&
+            can_use_tiled_row_shift_concat(
+                input_tensors, args.dim, args.groups, args.output_mem_config, args.sub_core_grids)) {
+            return ConcatTiledRowShiftProgramFactory{};
+        }
         if (!input_is_sharded &&
             can_use_tiled_unaligned_concat(
                 input_tensors, args.dim, args.groups, args.output_mem_config, /*output_already_allocated=*/true)) {
@@ -109,6 +115,19 @@ ttsl::hash::hash_t ConcatDeviceOperation::compute_program_hash(
     // factory -- silently pinning the slow fallback, or worse, replaying a native program whose CB
     // addresses were baked in for a free L1 window into a window a live tensor now occupies.
     auto factory = select_program_factory(operation_attributes, tensor_args);
+
+    if (std::holds_alternative<ttnn::prim::ConcatTiledRowShiftProgramFactory>(factory)) {
+        // The program takes every row count at run time, so the inputs' rows
+        // stay out of the key.
+        std::vector<ttsl::hash::hash_t> input_hashes;
+        input_hashes.reserve(tensor_args.input_tensors.size());
+        for (const auto& input : tensor_args.input_tensors) {
+            input_hashes.push_back(ttnn::operations::common::hash_spec_without_rows(input));
+        }
+        return tt::tt_metal::operation::hash_operation<ConcatDeviceOperation>(
+            operation_attributes, input_hashes, factory.index());
+    }
+
     return tt::tt_metal::operation::hash_operation<ConcatDeviceOperation>(
         operation_attributes, tensor_args, factory.index());
 }
@@ -160,6 +179,9 @@ void ConcatDeviceOperation::validate_on_program_cache_miss(
         }
     }
     if (warn_about_alignment &&
+        !(args.runtime_shapes &&
+          can_use_tiled_row_shift_concat(
+              input_tensors, args.dim, args.groups, args.output_mem_config, args.sub_core_grids)) &&
         !can_use_tiled_unaligned_concat(
             input_tensors, args.dim, args.groups, args.output_mem_config, /*output_already_allocated=*/true)) {
         log_warning(
@@ -226,7 +248,8 @@ void ConcatDeviceOperation::validate_on_program_cache_miss(
                 // Hal::get_read_alignment is unreachable from TTNN (same limitation noted in
                 // all_gather.cpp), so this is conservative on Quasar.
                 const uint32_t element_size = first_input.element_size();
-                const uint32_t l1_alignment = tt::tt_metal::hal::get_l1_alignment();
+                const uint32_t l1_alignment =
+                    tt::tt_metal::experimental::get_device_properties(*first_input.device()).node_local_mem_alignment();
                 uint32_t prefix_w = 0;
                 for (size_t i = 0; i + 1 < tensor_args.input_tensors.size(); i++) {
                     prefix_w += tensor_args.input_tensors[i].logical_shape()[-1];
@@ -402,7 +425,8 @@ Tensor concat_impl(
     const std::int64_t dim,
     const unsigned int groups,
     const MemoryConfig& output_mem_config,
-    const std::optional<ttnn::CoreRangeSet>& sub_core_grids) {
+    const std::optional<ttnn::CoreRangeSet>& sub_core_grids,
+    const bool runtime_shapes) {
     TT_FATAL(!input_tensors.empty(), "need 1 or more tensors");
 
     for (const auto& input_tensor : input_tensors) {
@@ -452,7 +476,7 @@ Tensor concat_impl(
             }
 
             // Recursively concat this batch
-            Tensor batch_result = concat_impl(batch, dim, groups, output_mem_config, sub_core_grids);
+            Tensor batch_result = concat_impl(batch, dim, groups, output_mem_config, sub_core_grids, runtime_shapes);
             intermediate_results.push_back(std::move(batch_result));
 
             // Clear batch to release references
@@ -460,7 +484,7 @@ Tensor concat_impl(
         }
 
         // Final concat
-        return concat_impl(intermediate_results, dim, groups, output_mem_config, sub_core_grids);
+        return concat_impl(intermediate_results, dim, groups, output_mem_config, sub_core_grids, runtime_shapes);
     }
 
     uint32_t ref_rank = input_tensors[0].logical_shape().rank();
@@ -608,10 +632,10 @@ Tensor concat_impl(
         // so they flow through ConcatProgramFactory natively via TensorAccessor.
         auto interleaved_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
         auto interleaved_result =
-            ttnn::prim::concat(formatted_tensors, dim, groups, interleaved_config, sub_core_grids);
+            ttnn::prim::concat(formatted_tensors, dim, groups, interleaved_config, sub_core_grids, runtime_shapes);
         return ttnn::to_memory_config(interleaved_result, output_mem_config, std::nullopt);
     }
-    return ttnn::prim::concat(formatted_tensors, dim, groups, output_mem_config, sub_core_grids);
+    return ttnn::prim::concat(formatted_tensors, dim, groups, output_mem_config, sub_core_grids, runtime_shapes);
 }
 
 uint32_t rm_width_concat_common_alignment(
@@ -624,9 +648,11 @@ uint32_t rm_width_concat_common_alignment(
             t.storage_type());
         align = std::max<uint32_t>(align, t.mesh_buffer().alignment());
     }
+    TT_FATAL(!tensors.empty(), "ttnn.concat: expected at least one input tensor");
+    const auto props = tt::tt_metal::experimental::get_device_properties(*tensors.front().device());
     const uint32_t out_align = output_mem_config.buffer_type() == tt::tt_metal::BufferType::DRAM
-                                   ? tt::tt_metal::hal::get_dram_alignment()
-                                   : tt::tt_metal::hal::get_l1_alignment();
+                                   ? props.dram_alignment()
+                                   : props.node_local_mem_alignment();
     return std::max(align, out_align);
 }
 
@@ -638,7 +664,8 @@ ttnn::prim::ConcatDeviceOperation::tensor_return_value_t concat(
     std::int64_t dim,
     unsigned int groups,
     const tt::tt_metal::MemoryConfig& output_mem_config,
-    const std::optional<ttnn::CoreRangeSet>& sub_core_grids) {
+    const std::optional<ttnn::CoreRangeSet>& sub_core_grids,
+    bool runtime_shapes) {
     using OperationType = ttnn::prim::ConcatDeviceOperation;
     uint32_t normalized_dim = input_tensors[0].logical_shape().get_normalized_index(dim);
     return ttnn::device_operation::launch<OperationType>(
@@ -647,6 +674,7 @@ ttnn::prim::ConcatDeviceOperation::tensor_return_value_t concat(
             .groups = groups,
             .output_mem_config = output_mem_config,
             .sub_core_grids = sub_core_grids,
+            .runtime_shapes = runtime_shapes,
         },
         OperationType::tensor_args_t{.input_tensors = input_tensors});
 }

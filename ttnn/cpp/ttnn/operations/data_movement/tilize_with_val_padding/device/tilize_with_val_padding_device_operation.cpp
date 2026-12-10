@@ -5,7 +5,7 @@
 #include "ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
@@ -101,12 +101,65 @@ TilizeWithValPaddingDeviceOperation::program_factory_t TilizeWithValPaddingDevic
     return TilizeWithValPaddingMultiCoreDefaultFactory{};
 }
 
+// The block factory sizes its buffers from the L1 free when the program is built, so what free L1
+// decides about its split is part of the key: a call whose free L1 gives a different split misses
+// and rebuilds instead of replaying buffers that would clash with what is now resident. The other
+// factories never read free L1, so their key is the default one and unrelated L1 allocations do
+// not fork it.
+ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& input_tensor) {
+    const auto full_hash = [&] {
+        std::optional<ttnn::operations::data_movement::BlockL1Fit> block_fit;
+        if (std::holds_alternative<TilizeWithValPaddingMultiCoreBlockInterleavedFactory>(
+                select_program_factory(operation_attributes, input_tensor))) {
+            block_fit = TilizeWithValPaddingMultiCoreBlockInterleavedFactory::block_l1_fit(
+                operation_attributes,
+                input_tensor,
+                compute_output_specs(operation_attributes, input_tensor).padded_shape());
+        }
+        return ttsl::hash::hash_objects_with_default_seed(operation_attributes, input_tensor, block_fit);
+    };
+    // The flag is checked first, so that a call without it does not pay for
+    // selecting the factory a second time.
+    if (!tilize_with_val_padding_interleaved_is_shape_free(operation_attributes, input_tensor)) {
+        return full_hash();
+    }
+    const auto factory = select_program_factory(operation_attributes, input_tensor);
+    if (!std::holds_alternative<TilizeWithValPaddingMultiCoreDefaultFactory>(factory)) {
+        return full_hash();
+    }
+    // The kernels take the counts at run time and the buffers and page sizes
+    // follow the row widths, so of the shapes only the last dims and the ranks
+    // stay in. The pad value is a runtime arg.
+    const auto& layout = input_tensor.tensor_spec().tensor_layout();
+    return tt::tt_metal::operation::hash_operation<TilizeWithValPaddingDeviceOperation>(
+        factory.index(),
+        operation_attributes.output_padded_shape.rank(),
+        operation_attributes.output_padded_shape[-1],
+        operation_attributes.output_mem_config,
+        operation_attributes.output_dtype,
+        operation_attributes.use_multicore,
+        operation_attributes.enough_space_height,
+        operation_attributes.sub_core_grids,
+        operation_attributes.runtime_shapes,
+        layout.get_data_type(),
+        layout.get_page_config(),
+        layout.get_memory_config(),
+        layout.get_alignment(),
+        input_tensor.logical_shape().rank(),
+        input_tensor.logical_shape()[-1],
+        input_tensor.padded_shape()[-1]);
+}
+
 void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
     const TilizeWithValPaddingParams& operation_attributes, const Tensor& input_tensor) {
     const auto& input_shape = input_tensor.logical_shape();
 
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Operands need to be on device!");
     TT_FATAL(input_tensor.is_allocated(), "Operands need to be allocated in buffers on device!");
+    TT_FATAL(
+        !operation_attributes.sub_core_grids.has_value() || operation_attributes.sub_core_grids->num_cores() > 0,
+        "sub_core_grids must contain at least one core");
     TT_FATAL(input_tensor.layout() == Layout::ROW_MAJOR, "Can only tilize row major data");
     TT_FATAL(
         input_tensor.dtype() == DataType::BFLOAT16 or input_tensor.dtype() == DataType::INT32 or
@@ -118,6 +171,14 @@ void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
         !(input_tensor.device()->arch() == tt::ARCH::QUASAR && input_tensor.dtype() == DataType::INT32 &&
           operation_attributes.output_dtype != DataType::INT32),
         "INT32 tilize to {} is not supported on Quasar; the output must be INT32",
+        operation_attributes.output_dtype);
+    // Datacopy via unpack/pack cannot convert across int<->float or uint16<->{int32,uint32}.
+    // to_layout(rm->TILE, dtype=) on non-tile-aligned shapes lands here.
+    TT_FATAL(
+        ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(
+            input_tensor.dtype(), operation_attributes.output_dtype),
+        "tilize_with_val_padding: datacopy cannot convert {} -> {} (reinterprets bits); use ttnn.typecast.",
+        input_tensor.dtype(),
         operation_attributes.output_dtype);
     // fp8 tile INPUT unpacks to fp32 in DEST and packs to any float TILE format. Reject non-float outputs:
     // fp8 itself is ROW_MAJOR-only, and integer outputs are meaningless for a float input.
@@ -170,7 +231,8 @@ void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
         TILE_WIDTH,
         TILE_HEIGHT);
 
-    const uint32_t alignment_requirement = hal::get_l1_alignment();
+    const uint32_t alignment_requirement =
+        tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
     if (input_tensor.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED ||
         input_tensor.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED) {
         uint32_t l1_address_increment_size =
@@ -240,24 +302,6 @@ tt::tt_metal::TensorSpec TilizeWithValPaddingDeviceOperation::compute_output_spe
             operation_attributes.output_padded_shape));
 }
 
-// The block factory sizes its buffers from the L1 free when the program is built, so what free L1
-// decides about its split is part of the key: a call whose free L1 gives a different split misses
-// and rebuilds instead of replaying buffers that would clash with what is now resident. The other
-// factories never read free L1, so their key is the default one and unrelated L1 allocations do
-// not fork it.
-ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
-    const TilizeWithValPaddingParams& operation_attributes, const Tensor& input_tensor) {
-    std::optional<ttnn::operations::data_movement::BlockL1Fit> block_fit;
-    if (std::holds_alternative<TilizeWithValPaddingMultiCoreBlockInterleavedFactory>(
-            select_program_factory(operation_attributes, input_tensor))) {
-        block_fit = TilizeWithValPaddingMultiCoreBlockInterleavedFactory::block_l1_fit(
-            operation_attributes,
-            input_tensor,
-            compute_output_specs(operation_attributes, input_tensor).padded_shape());
-    }
-    return ttsl::hash::hash_objects_with_default_seed(operation_attributes, input_tensor, block_fit);
-}
-
 Tensor TilizeWithValPaddingDeviceOperation::create_output_tensors(
     const TilizeWithValPaddingParams& operation_attributes, const Tensor& input_tensor) {
     return create_device_tensor(compute_output_specs(operation_attributes, input_tensor), input_tensor.device());
@@ -271,7 +315,8 @@ Tensor tilize_with_val_padding(
     const std::optional<DataType>& output_dtype,
     bool use_multicore,
     bool enough_space_height,
-    const std::optional<CoreRangeSet>& sub_core_grids) {
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    bool runtime_shapes) {
     return ttnn::device_operation::launch<TilizeWithValPaddingDeviceOperation>(
         TilizeWithValPaddingParams{
             .output_padded_shape = output_padded_shape,
@@ -285,6 +330,7 @@ Tensor tilize_with_val_padding(
             .use_multicore = use_multicore,
             .enough_space_height = enough_space_height,
             .sub_core_grids = sub_core_grids,
+            .runtime_shapes = runtime_shapes,
         },
         input_tensor);
 }

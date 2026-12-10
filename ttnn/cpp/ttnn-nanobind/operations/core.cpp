@@ -131,7 +131,40 @@ void py_module(nb::module_& mod) {
         nb::arg("dst_full_sync_en") = false,
         nb::arg("throttle_level") = nb::cast(ttnn::operations::compute_throttle_utils::ThrottleLevel::NO_THROTTLE));
 
-    mod.def("unsqueeze_to_4D", &ttnn::unsqueeze_to_4D, nb::arg("tensor"));
+    mod.def(
+        "unsqueeze_to_4D",
+        &ttnn::unsqueeze_to_4D,
+        nb::arg("tensor"),
+        R"doc(
+            Returns `tensor` as a rank-4 tensor, with dimensions of size 1 added in front: a tensor of shape ``[H, W]`` gives ``[1, 1, H, W]``. A rank-4 tensor is returned unchanged.
+
+            The output is a view of `tensor`: it shares the input's buffer and no data moves.
+
+            Args:
+                tensor (ttnn.Tensor): the input tensor, of rank 4 or less. A TILE input of rank less than 4 must have 32x32 tiles.
+
+            Returns:
+                ttnn.Tensor: the rank-4 output tensor, with the input's dtype, layout and memory configuration.
+
+            Note:
+                Supported dtypes and layouts:
+
+                .. list-table::
+                   :header-rows: 1
+
+                   * - Dtypes
+                     - Layouts
+                   * - BFLOAT16, FLOAT32, INT32, UINT32, UINT16, UINT8
+                     - TILE, ROW_MAJOR
+                   * - BFLOAT8_B, BFLOAT4_B
+                     - TILE
+
+                On Blackhole, the input can also be an ``FP8_E4M3`` tensor in ROW_MAJOR layout.
+
+            Memory Support:
+                - Interleaved: DRAM and L1
+                - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1
+        )doc");
 
     mod.def(
         "to_device",
@@ -444,6 +477,12 @@ void py_module(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): the optional output memory configuration.
             sub_core_grids (ttnn.CoreRangeSet, optional): the optional sub core grids. Defaults to `None`.
             pad_value (float, optional): the optional pad value. Defaults to `0.0f`.
+            runtime_shapes (bool, optional): for an interleaved bfloat16 or float32 device tensor of rank 2 to 4
+                with 32x32 tiles and a DRAM interleaved output, one program serves every shape with the same last dim
+                and rank, at more host time per call, while rows are at most 32 tiles (wider rows can take the
+                padding ops' block factory, depending on the shape); the padding ops' programs then also serve
+                whole-tile shapes. The output memory config defaults to the input's, so an L1 input needs
+                memory_config=ttnn.DRAM_MEMORY_CONFIG. Has no effect on other tensors. Defaults to `False`.
 
         Note:
             MX formats (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``; Quasar only) exist in TILE layout only. Converting an
@@ -459,7 +498,8 @@ void py_module(nb::module_& mod) {
         nb::arg("dtype") = nb::none(),
         nb::arg("memory_config") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
-        nb::arg("pad_value") = 0.0f);
+        nb::arg("pad_value") = 0.0f,
+        nb::arg("runtime_shapes") = false);
 
     mod.def(
         "num_cores_to_corerangeset",

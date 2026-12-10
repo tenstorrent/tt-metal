@@ -11,6 +11,7 @@
 #include <tt-metalium/discovery/hal.hpp>
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/common/hash_without_rows.hpp"
+#include "ttnn/operations/matmul/device/matmul_device_operation_types.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -104,9 +105,10 @@ ttsl::hash::hash_t MinimalMatmulDeviceOperation::compute_program_hash(
     const uint32_t M = input.physical_volume() / input.padded_shape()[-1];
     const uint32_t N = tensor_args.weight_tensor.padded_shape()[-1];
     const auto& b = tensor_args.fused_ternary_input_b;
-    // The grid orientation (M > N) and, without an explicit config, the default subblock choice
-    // (N >= M) are the only row-dependent program decisions; they enter the key as one bit.
-    const bool transpose_core_grid = M > N;
+    // The grid orientation (M > N unless the config pins it) and, without an
+    // explicit config, the default subblock choice (N >= M) are the only
+    // row-dependent program decisions; they enter the key as one bit.
+    const bool transpose_core_grid = resolve_transpose_core_grid(operation_attributes.config, M, N);
     // A [..., 1, N] gate is broadcast (a full gate of up to 32 rows folds to one tile row too, so the logical rows
     // decide, as in the validator).
     const bool b_broadcast = b.has_value() && b->logical_shape()[-2] == 1;
@@ -162,6 +164,9 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
     const Tensor* bias_ptr = has_bias ? &tensor_args.bias_tensor.value() : nullptr;
     const auto& config = operation_attributes.config;
 
+    if (operation_attributes.output_dtype.has_value()) {
+        ttnn::operations::matmul::validate_matmul_output_dtype(operation_attributes.output_dtype.value());
+    }
     validate_operands_on_device(tensor_args);
 
     // Layout requirements: all inputs must be TILE layout

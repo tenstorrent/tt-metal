@@ -34,10 +34,6 @@ enum class Conv2dCb {
     L1_ARRAY,
     MATMUL_PARTIALS,
     OUT,
-    STATS,
-    STATS_SCALER,
-    STATS_SCRATCH,
-    STATS_MASK,
     COUNT
 };
 struct CBInfo {
@@ -68,6 +64,7 @@ struct CBInfo {
 // size so the predicted READER_INDICES CB footprint matches the CB the factory creates. Auto-shard
 // L1 estimation passes std::nullopt and falls back to the worst case (1 uint16 index per output row).
 std::vector<CBInfo> get_cb_info(
+    const tt::tt_metal::distributed::MeshDevice& device,
     const DeviceComputeKernelConfig& compute_kernel_config,
     const Conv2dBlockConfig& block_config,
     const Conv2dParallelizationConfig& pconfig,
@@ -84,8 +81,7 @@ std::vector<CBInfo> get_cb_info(
     bool is_1d_depthwise_conv,
     bool skip_act_cb_create,
     uint32_t input_channels_padded,
-    std::optional<uint32_t> reader_indices_actual_page_size = std::nullopt,
-    bool epilogue_stats = false);
+    std::optional<uint32_t> reader_indices_actual_page_size = std::nullopt);
 
 const CBInfo& get_cb_info_by_name(const std::vector<CBInfo>& cb_info, Conv2dCb cb_name);
 CBInfo& access_cb_info_by_name(const std::vector<CBInfo>& cb_info, Conv2dCb cb_name);
@@ -99,6 +95,7 @@ bool is_split_reader_viable(
     uint32_t input_channels_padded,
     uint32_t kernel_width,
     tt::ARCH arch,
+    uint32_t l1_alignment,
     DataType input_datatype,
     uint32_t weights_block_ntiles,
     uint32_t weights_tile_size,

@@ -40,20 +40,39 @@ constexpr const char* kWriterRmMulti =
     "ttnn/cpp/ttnn/operations/data_movement/gather/device/kernels/dataflow/"
     "gather_writer_rm_single_row_multi_core.cpp";
 
+// The data format to declare on a gather DFB that holds elements of `dtype` on a device of `arch`. Quasar
+// rejects UInt16 and UInt32 as DFB data formats, so on Quasar the DFB declares RawUInt16 and RawUInt32, raw
+// formats of the same element size. The gather kernels are data movement kernels that copy elements as bytes.
+// They use the data format only to get the tile size, and the raw formats have the same tile size.
+tt::DataFormat get_gather_dfb_data_format(tt::tt_metal::DataType dtype, tt::ARCH arch) {
+    const tt::DataFormat format = tt::tt_metal::datatype_to_dataformat_converter(dtype);
+    if (arch == tt::ARCH::QUASAR) {
+        if (format == tt::DataFormat::UInt16) {
+            return tt::DataFormat::RawUInt16;
+        }
+        if (format == tt::DataFormat::UInt32) {
+            return tt::DataFormat::RawUInt32;
+        }
+    }
+    return format;
+}
+
 }  // namespace
 
 ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowSingleCore::create_program_artifacts(
     const GatherParams& attributes, const GatherInputs& tensor_args, Tensor& output_tensor) {
     const tt::DataFormat input_tensor_dfb_data_format =
-        tt::tt_metal::datatype_to_dataformat_converter(tensor_args.input_tensor.dtype());
-    const tt::DataFormat input_index_tensor_dfb_data_format =
+        get_gather_dfb_data_format(tensor_args.input_tensor.dtype(), tensor_args.input_tensor.device()->arch());
+    const tt::DataFormat input_index_tensor_data_format =
         tt::tt_metal::datatype_to_dataformat_converter(tensor_args.input_index_tensor.dtype());
     const tt::DataFormat output_tensor_dfb_data_format =
-        tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype());
+        get_gather_dfb_data_format(output_tensor.dtype(), tensor_args.input_tensor.device()->arch());
 
     const uint32_t input_tensor_tile_size = tile_size(input_tensor_dfb_data_format);
-    const uint32_t input_index_tensor_tile_size = tile_size(input_index_tensor_dfb_data_format);
+    const uint32_t input_index_tensor_tile_size = tile_size(input_index_tensor_data_format);
     const uint32_t output_tensor_tile_size = tile_size(output_tensor_dfb_data_format);
+
+    const uint32_t input_index_elem_size = tensor_args.input_index_tensor.element_size();
 
     const auto& input_mesh_tensor = tensor_args.input_tensor.mesh_tensor();
     const auto& input_index_mesh_tensor = tensor_args.input_index_tensor.mesh_tensor();
@@ -104,8 +123,8 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowSingleC
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
     const DFBSpecName INPUT_TENSOR_DFB{"input_tensor"};
-    const DFBSpecName INPUT_INDEX_TENSOR_DFB{"input_index_tensor"};
     const DFBSpecName OUTPUT_TENSOR_DFB{"output_tensor"};
+    const ScratchpadSpecName INPUT_INDEX_TENSOR_SCRATCH{"input_index_tensor"};
     const TensorParamName INPUT_TENSOR{"input_tensor"};
     const TensorParamName INPUT_INDEX_TENSOR{"input_index_tensor"};
     const TensorParamName OUTPUT_TENSOR{"output_tensor"};
@@ -126,16 +145,15 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowSingleC
         .data_format_metadata = input_tensor_dfb_data_format,
     });
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
-        .unique_id = INPUT_INDEX_TENSOR_DFB,
-        .entry_size = input_index_tensor_tile_size,
-        .num_entries = 1,
-        .data_format_metadata = input_index_tensor_dfb_data_format,
-    });
-    spec.dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = OUTPUT_TENSOR_DFB,
         .entry_size = output_tensor_tile_size,
         .num_entries = 1,
         .data_format_metadata = output_tensor_dfb_data_format,
+    });
+
+    spec.scratchpads.push_back(ScratchpadSpec{
+        .unique_id = INPUT_INDEX_TENSOR_SCRATCH,
+        .size_per_node = input_index_tensor_tile_size,
     });
 
     spec.tensor_parameters.push_back(TensorParameter{
@@ -151,8 +169,7 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowSingleC
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // Only the reader touches the index DFB: the reader fills the index DFB from memory and then
-    // reads the index DFB, so the reader is bound to the index DFB as both producer and consumer.
+    // Only the reader touches the index data, so the index data is held in a scratchpad and not in a DFB.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderSingle,
@@ -164,19 +181,16 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowSingleC
                     .endpoint_type = DFBEndpointType::CONSUMER,
                 },
                 DFBBinding{
-                    .dfb_spec_name = INPUT_INDEX_TENSOR_DFB,
-                    .accessor_name = "input_index_tensor",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = INPUT_INDEX_TENSOR_DFB,
-                    .accessor_name = "input_index_tensor",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
-                DFBBinding{
                     .dfb_spec_name = OUTPUT_TENSOR_DFB,
                     .accessor_name = "output_tensor",
                     .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .scratchpad_bindings =
+            {
+                ScratchpadBinding{
+                    .scratchpad_spec_name = INPUT_INDEX_TENSOR_SCRATCH,
+                    .accessor_name = "input_index_tensor",
                 },
             },
         .tensor_bindings =
@@ -195,6 +209,7 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowSingleC
                 {"total_number_of_cores", total_number_of_cores},
                 {"compute_with_storage_grid_size_x", static_cast<uint32_t>(compute_with_storage_grid_size.x)},
                 {"compute_with_storage_grid_size_y", static_cast<uint32_t>(compute_with_storage_grid_size.y)},
+                {"input_index_tensor_data_format_size", input_index_elem_size},
             },
         .runtime_arg_schema = {.runtime_arg_names = {"core_loop_count", "tile_width", "tile_height", "core_id"}},
         .hw_config = ttnn::create_reader_datamovement_config(),
@@ -286,15 +301,17 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowSingleC
 ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowMultiCore::create_program_artifacts(
     const GatherParams& attributes, const GatherInputs& tensor_args, Tensor& output_tensor) {
     const tt::DataFormat input_tensor_dfb_data_format =
-        tt::tt_metal::datatype_to_dataformat_converter(tensor_args.input_tensor.dtype());
-    const tt::DataFormat input_index_tensor_dfb_data_format =
+        get_gather_dfb_data_format(tensor_args.input_tensor.dtype(), tensor_args.input_tensor.device()->arch());
+    const tt::DataFormat input_index_tensor_data_format =
         tt::tt_metal::datatype_to_dataformat_converter(tensor_args.input_index_tensor.dtype());
     const tt::DataFormat output_tensor_dfb_data_format =
-        tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype());
+        get_gather_dfb_data_format(output_tensor.dtype(), tensor_args.input_tensor.device()->arch());
 
     const uint32_t input_tensor_tile_size = tile_size(input_tensor_dfb_data_format);
-    const uint32_t input_index_tensor_tile_size = tile_size(input_index_tensor_dfb_data_format);
+    const uint32_t input_index_tensor_tile_size = tile_size(input_index_tensor_data_format);
     const uint32_t output_tensor_tile_size = tile_size(output_tensor_dfb_data_format);
+
+    const uint32_t input_index_elem_size = tensor_args.input_index_tensor.element_size();
 
     const auto& input_mesh_tensor = tensor_args.input_tensor.mesh_tensor();
     const auto& input_index_mesh_tensor = tensor_args.input_index_tensor.mesh_tensor();
@@ -345,8 +362,8 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowMultiCo
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
     const DFBSpecName INPUT_TENSOR_DFB{"input_tensor"};
-    const DFBSpecName INPUT_INDEX_TENSOR_DFB{"input_index_tensor"};
     const DFBSpecName OUTPUT_TENSOR_DFB{"output_tensor"};
+    const ScratchpadSpecName INPUT_INDEX_TENSOR_SCRATCH{"input_index_tensor"};
     const TensorParamName INPUT_TENSOR{"input_tensor"};
     const TensorParamName INPUT_INDEX_TENSOR{"input_index_tensor"};
     const TensorParamName OUTPUT_TENSOR{"output_tensor"};
@@ -368,16 +385,15 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowMultiCo
         .data_format_metadata = input_tensor_dfb_data_format,
     });
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
-        .unique_id = INPUT_INDEX_TENSOR_DFB,
-        .entry_size = input_index_tensor_tile_size,
-        .num_entries = 1,
-        .data_format_metadata = input_index_tensor_dfb_data_format,
-    });
-    spec.dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = OUTPUT_TENSOR_DFB,
         .entry_size = output_tensor_tile_size,
         .num_entries = 1,
         .data_format_metadata = output_tensor_dfb_data_format,
+    });
+
+    spec.scratchpads.push_back(ScratchpadSpec{
+        .unique_id = INPUT_INDEX_TENSOR_SCRATCH,
+        .size_per_node = input_index_tensor_tile_size,
     });
 
     spec.tensor_parameters.push_back(TensorParameter{
@@ -393,8 +409,7 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowMultiCo
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // Only the reader touches the index DFB: the reader fills the index DFB from memory and then
-    // reads the index DFB, so the reader is bound to the index DFB as both producer and consumer.
+    // Only the reader touches the index data, so the index data is held in a scratchpad and not in a DFB.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderMulti,
@@ -406,19 +421,16 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowMultiCo
                     .endpoint_type = DFBEndpointType::CONSUMER,
                 },
                 DFBBinding{
-                    .dfb_spec_name = INPUT_INDEX_TENSOR_DFB,
-                    .accessor_name = "input_index_tensor",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = INPUT_INDEX_TENSOR_DFB,
-                    .accessor_name = "input_index_tensor",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
-                DFBBinding{
                     .dfb_spec_name = OUTPUT_TENSOR_DFB,
                     .accessor_name = "output_tensor",
                     .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .scratchpad_bindings =
+            {
+                ScratchpadBinding{
+                    .scratchpad_spec_name = INPUT_INDEX_TENSOR_SCRATCH,
+                    .accessor_name = "input_index_tensor",
                 },
             },
         .tensor_bindings =
@@ -437,6 +449,7 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowMultiCo
                 {"total_number_of_cores", total_number_of_cores},
                 {"compute_with_storage_grid_size_x", static_cast<uint32_t>(compute_with_storage_grid_size.x)},
                 {"compute_with_storage_grid_size_y", static_cast<uint32_t>(compute_with_storage_grid_size.y)},
+                {"input_index_tensor_data_format_size", input_index_elem_size},
             },
         .runtime_arg_schema = {.runtime_arg_names = {"core_loop_count", "tile_width", "tile_height", "core_id"}},
         .hw_config = ttnn::create_reader_datamovement_config(),
@@ -531,11 +544,9 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowMultiCo
 ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowSingleCore::create_program_artifacts(
     const GatherParams& attributes, const GatherInputs& tensor_args, Tensor& output_tensor) {
     const tt::DataFormat input_tensor_dfb_data_format =
-        tt::tt_metal::datatype_to_dataformat_converter(tensor_args.input_tensor.dtype());
-    const tt::DataFormat input_index_tensor_dfb_data_format =
-        tt::tt_metal::datatype_to_dataformat_converter(tensor_args.input_index_tensor.dtype());
+        get_gather_dfb_data_format(tensor_args.input_tensor.dtype(), tensor_args.input_tensor.device()->arch());
     const tt::DataFormat output_tensor_dfb_data_format =
-        tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype());
+        get_gather_dfb_data_format(output_tensor.dtype(), tensor_args.input_tensor.device()->arch());
 
     const auto& input_mesh_tensor = tensor_args.input_tensor.mesh_tensor();
     const auto& input_index_mesh_tensor = tensor_args.input_index_tensor.mesh_tensor();
@@ -575,8 +586,8 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowSingl
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
     const DFBSpecName INPUT_TENSOR_DFB{"input_tensor"};
-    const DFBSpecName INPUT_INDEX_TENSOR_DFB{"input_index_tensor"};
     const DFBSpecName OUTPUT_TENSOR_DFB{"output_tensor"};
+    const ScratchpadSpecName INPUT_INDEX_TENSOR_SCRATCH{"input_index_tensor"};
     const TensorParamName INPUT_TENSOR{"input_tensor"};
     const TensorParamName INPUT_INDEX_TENSOR{"input_index_tensor"};
     const TensorParamName OUTPUT_TENSOR{"output_tensor"};
@@ -591,16 +602,15 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowSingl
         .data_format_metadata = input_tensor_dfb_data_format,
     });
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
-        .unique_id = INPUT_INDEX_TENSOR_DFB,
-        .entry_size = input_index_stick_size_bytes,
-        .num_entries = 1,
-        .data_format_metadata = input_index_tensor_dfb_data_format,
-    });
-    spec.dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = OUTPUT_TENSOR_DFB,
         .entry_size = output_stick_size_bytes,
         .num_entries = 1,
         .data_format_metadata = output_tensor_dfb_data_format,
+    });
+
+    spec.scratchpads.push_back(ScratchpadSpec{
+        .unique_id = INPUT_INDEX_TENSOR_SCRATCH,
+        .size_per_node = input_index_stick_size_bytes,
     });
 
     spec.tensor_parameters.push_back(TensorParameter{
@@ -616,8 +626,7 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowSingl
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // Only the reader touches the index DFB: the reader fills the index DFB from memory and then
-    // reads the index DFB, so the reader is bound to the index DFB as both producer and consumer.
+    // Only the reader touches the index data, so the index data is held in a scratchpad and not in a DFB.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderRmSingle,
@@ -629,19 +638,16 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowSingl
                     .endpoint_type = DFBEndpointType::CONSUMER,
                 },
                 DFBBinding{
-                    .dfb_spec_name = INPUT_INDEX_TENSOR_DFB,
-                    .accessor_name = "input_index_tensor",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = INPUT_INDEX_TENSOR_DFB,
-                    .accessor_name = "input_index_tensor",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
-                DFBBinding{
                     .dfb_spec_name = OUTPUT_TENSOR_DFB,
                     .accessor_name = "output_tensor",
                     .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .scratchpad_bindings =
+            {
+                ScratchpadBinding{
+                    .scratchpad_spec_name = INPUT_INDEX_TENSOR_SCRATCH,
+                    .accessor_name = "input_index_tensor",
                 },
             },
         .tensor_bindings =
@@ -745,11 +751,9 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowSingl
 ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowMultiCore::create_program_artifacts(
     const GatherParams& attributes, const GatherInputs& tensor_args, Tensor& output_tensor) {
     const tt::DataFormat input_tensor_dfb_data_format =
-        tt::tt_metal::datatype_to_dataformat_converter(tensor_args.input_tensor.dtype());
-    const tt::DataFormat input_index_tensor_dfb_data_format =
-        tt::tt_metal::datatype_to_dataformat_converter(tensor_args.input_index_tensor.dtype());
+        get_gather_dfb_data_format(tensor_args.input_tensor.dtype(), tensor_args.input_tensor.device()->arch());
     const tt::DataFormat output_tensor_dfb_data_format =
-        tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype());
+        get_gather_dfb_data_format(output_tensor.dtype(), tensor_args.input_tensor.device()->arch());
 
     const auto& input_mesh_tensor = tensor_args.input_tensor.mesh_tensor();
     const auto& input_index_mesh_tensor = tensor_args.input_index_tensor.mesh_tensor();
@@ -784,10 +788,10 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowMulti
 
     // Split W_index across cores in units of w_unit columns, so that each core's byte offset into an
     // index row and into an output row (w_start * element size) is a multiple of the buffer alignment.
-    // The DFB address on the core is aligned, and a NOC transfer needs the same low address bits on
-    // both ends, so an unaligned row offset moves the wrong bytes. group_1 holds the larger slice when
-    // the units don't divide evenly; the last core takes fewer columns when W_index is not a multiple
-    // of w_unit.
+    // The address of the index scratchpad and of the output DFB on the core is aligned, and a NOC
+    // transfer needs the same low address bits on both ends, so an unaligned row offset moves the
+    // wrong bytes. group_1 holds the larger slice when the units don't divide evenly; the last core
+    // takes fewer columns when W_index is not a multiple of w_unit.
     const uint32_t alignment = std::max(input_index_tensor_buffer->alignment(), output_tensor_buffer->alignment());
     const uint32_t w_unit = std::lcm(
         alignment / std::gcd(alignment, input_index_elem_size), alignment / std::gcd(alignment, output_elem_size));
@@ -797,7 +801,8 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowMulti
     const uint32_t w_per_core_g2 = units_per_core_g2 * w_unit;
     const auto work_groups = {std::make_pair(core_group_1, w_per_core_g1), std::make_pair(core_group_2, w_per_core_g2)};
 
-    // DFB sticks sized for the LARGEST per-core slice (group 1); group 2 uses a shorter slice.
+    // The index scratchpad and the output DFB stick are sized for the LARGEST per-core slice (group 1);
+    // group 2 uses a shorter slice.
     const uint32_t max_w_per_core = std::max(w_per_core_g1, w_per_core_g2);
     const uint32_t max_input_index_slice_bytes = max_w_per_core * input_index_elem_size;
     const uint32_t max_output_slice_bytes = max_w_per_core * output_elem_size;
@@ -805,8 +810,8 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowMulti
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
     const DFBSpecName INPUT_TENSOR_DFB{"input_tensor"};
-    const DFBSpecName INPUT_INDEX_TENSOR_DFB{"input_index_tensor"};
     const DFBSpecName OUTPUT_TENSOR_DFB{"output_tensor"};
+    const ScratchpadSpecName INPUT_INDEX_TENSOR_SCRATCH{"input_index_tensor"};
     const TensorParamName INPUT_TENSOR{"input_tensor"};
     const TensorParamName INPUT_INDEX_TENSOR{"input_index_tensor"};
     const TensorParamName OUTPUT_TENSOR{"output_tensor"};
@@ -825,16 +830,16 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowMulti
         .data_format_metadata = input_tensor_dfb_data_format,
     });
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
-        .unique_id = INPUT_INDEX_TENSOR_DFB,
-        .entry_size = max_input_index_slice_bytes,
-        .num_entries = 1,
-        .data_format_metadata = input_index_tensor_dfb_data_format,
-    });
-    spec.dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = OUTPUT_TENSOR_DFB,
         .entry_size = max_output_slice_bytes,
         .num_entries = 1,
         .data_format_metadata = output_tensor_dfb_data_format,
+    });
+
+    // The index scratchpad holds one core's slice of one index stick.
+    spec.scratchpads.push_back(ScratchpadSpec{
+        .unique_id = INPUT_INDEX_TENSOR_SCRATCH,
+        .size_per_node = max_input_index_slice_bytes,
     });
 
     spec.tensor_parameters.push_back(TensorParameter{
@@ -850,8 +855,7 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowMulti
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // Only the reader touches the index DFB: the reader fills the index DFB from memory and then
-    // reads the index DFB, so the reader is bound to the index DFB as both producer and consumer.
+    // Only the reader touches the index data, so the index data is held in a scratchpad and not in a DFB.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderRmMulti,
@@ -863,19 +867,16 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowMulti
                     .endpoint_type = DFBEndpointType::CONSUMER,
                 },
                 DFBBinding{
-                    .dfb_spec_name = INPUT_INDEX_TENSOR_DFB,
-                    .accessor_name = "input_index_tensor",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = INPUT_INDEX_TENSOR_DFB,
-                    .accessor_name = "input_index_tensor",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
-                DFBBinding{
                     .dfb_spec_name = OUTPUT_TENSOR_DFB,
                     .accessor_name = "output_tensor",
                     .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .scratchpad_bindings =
+            {
+                ScratchpadBinding{
+                    .scratchpad_spec_name = INPUT_INDEX_TENSOR_SCRATCH,
+                    .accessor_name = "input_index_tensor",
                 },
             },
         .tensor_bindings =

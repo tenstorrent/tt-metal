@@ -20,7 +20,21 @@ struct MinimalMatmulConfig {
     uint32_t subblock_w{};
 
     tt::tt_metal::CoreCoord compute_with_storage_grid_size = {0, 0};
+
+    // Pins the grid orientation (true puts M on x), so one program serves every
+    // row count. Unset, it transposes when M > N. The fused CCL matmuls reject it.
+    std::optional<bool> transpose_core_grid = std::nullopt;
 };
+
+// Returns the grid orientation a call runs with. That is the config's
+// orientation when it sets one, and otherwise transposed when the output is
+// taller than wide.
+inline bool resolve_transpose_core_grid(const std::optional<MinimalMatmulConfig>& config, uint32_t M, uint32_t N) {
+    if (config.has_value() && config->transpose_core_grid.has_value()) {
+        return *config->transpose_core_grid;
+    }
+    return M > N;
+}
 
 struct MinimalMatmulParams {
     std::optional<MinimalMatmulConfig> config;

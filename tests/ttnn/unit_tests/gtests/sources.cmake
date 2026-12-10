@@ -17,9 +17,6 @@ set(UNIT_TESTS_TTNN_SMOKE_SOURCES
 )
 
 set(UNIT_TESTS_TTNN_BASIC_SOURCES
-    conv/test_halo.cpp
-    conv/test_conv2d_halo_inputs.cpp
-    conv/test_conv2d_epilogue_stats.cpp
     test_add.cpp
     test_scalar_lhs_binary.cpp
     test_add_int.cpp
@@ -41,7 +38,6 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_graph_add.cpp
     test_graph_basic.cpp
     test_levelized_graph.cpp
-    test_graph_capture_arguments_morehdot.cpp
     test_graph_capture_arguments_transpose.cpp
     test_graph_capture_arguments_untilize_with_unpadding.cpp
     test_graph_query_op_constraints.cpp
@@ -107,6 +103,7 @@ set(UNIT_TESTS_TTNN_CCL_SOURCES
 set(UNIT_TESTS_TTNN_CCL_OPS_SOURCES
     ccl/test_persistent_fabric_ccl_ops.cpp
     ccl/test_send_recv_ops.cpp
+    sdpa/test_ring_joint_sdpa_programs.cpp
 )
 
 set(UNIT_TESTS_TTNN_CCL_MULTI_TENSOR_SOURCES ccl/test_multi_tensor_ccl.cpp)

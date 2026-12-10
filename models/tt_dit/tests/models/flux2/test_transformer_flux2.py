@@ -73,6 +73,9 @@ class ModelLocationGenerator(Protocol):
         pytest.param(7, 47, id="single_blocks"),
     ],
 )
+# pinned_rows builds the programs for twice the rows the input has, which
+# take the row count at run time.
+@pytest.mark.parametrize("pinned_rows", [False, True], ids=["input_rows", "pinned_rows"])
 def test_transformer(
     mesh_device: ttnn.MeshDevice,
     sp_axis: int,
@@ -87,10 +90,17 @@ def test_transformer(
     prompt_seq_len: int,
     skip_layers: int,
     skip_single_layers: int,
+    pinned_rows: bool,
     model_location_generator: ModelLocationGenerator,
 ) -> None:
     sp_factor = tuple(mesh_device.shape)[sp_axis]
     tp_factor = tuple(mesh_device.shape)[tp_axis]
+
+    spatial_seq_len = height * width // 16**2
+
+    # The single blocks' rows per device, the most any stream has.
+    rows = spatial_seq_len // sp_factor + (prompt_seq_len // sp_factor if shard_prompt else prompt_seq_len)
+    row_capacity = -(-2 * rows // 32) * 32 if pinned_rows else None
 
     logger.info(
         f"test_transformer: mesh={tuple(mesh_device.shape)}, sp={sp_factor}, tp={tp_factor}, "
@@ -150,9 +160,10 @@ def test_transformer(
 
     # HACK: The cache subfolder name modification is to ensure the cache contains all tensors for both the
     # all_blocks and single_blocks test variants. Without this, we would get invalid caches for one or the other.
-    cache_subfolder = (
-        "transformer" if skip_layers == skip_single_layers == 0 else f"transformer_L{num_layers}_S{num_single_layers}"
-    )
+    # The pipeline's subfolder name changes with the weight layout, so a cache of an older layout is rebuilt.
+    cache_subfolder = Flux2Transformer.WEIGHT_CACHE_SUBFOLDER
+    if skip_layers != 0 or skip_single_layers != 0:
+        cache_subfolder += f"_L{num_layers}_S{num_single_layers}"
 
     tt_model = Flux2Transformer(
         in_channels=in_channels,
@@ -168,6 +179,7 @@ def test_transformer(
         padding_config=padding_config,
         is_fsdp=fsdp,
         shard_prompt=shard_prompt,
+        row_capacity=row_capacity,
     )
 
     cache.load_model(
@@ -180,8 +192,6 @@ def test_transformer(
         mesh_device=mesh_device,
         is_fsdp=fsdp,
     )
-
-    spatial_seq_len = height * width // 16**2
 
     torch.manual_seed(0)
     spatial = torch.randn([batch_size, spatial_seq_len, in_channels])
@@ -217,8 +227,18 @@ def test_transformer(
         prompt_rope_sin.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=prompt_rope_mesh_axes
     )
     tt_combined_rope = (
-        ttnn.concat([tt_spatial_rope_cos, tt_prompt_rope_cos], dim=2),
-        ttnn.concat([tt_spatial_rope_sin, tt_prompt_rope_sin], dim=2),
+        ttnn.concat(
+            [tt_prompt_rope_cos, tt_spatial_rope_cos]
+            if tt_model.prompt_first
+            else [tt_spatial_rope_cos, tt_prompt_rope_cos],
+            dim=2,
+        ),
+        ttnn.concat(
+            [tt_prompt_rope_sin, tt_spatial_rope_sin]
+            if tt_model.prompt_first
+            else [tt_spatial_rope_sin, tt_prompt_rope_sin],
+            dim=2,
+        ),
     )
 
     logger.info("running Torch model...")
@@ -364,7 +384,7 @@ def test_transformer_profile(
         tt_model,
         get_torch_state_dict=torch_model.state_dict,
         model_name=os.path.basename(model_name),
-        subfolder="transformer",
+        subfolder=Flux2Transformer.WEIGHT_CACHE_SUBFOLDER,
         parallel_config=parallel_config,
         mesh_shape=tuple(mesh_device.shape),
         is_fsdp=fsdp,
@@ -406,8 +426,18 @@ def test_transformer_profile(
         prompt_rope_sin.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=prompt_rope_mesh_axes
     )
     tt_combined_rope = (
-        ttnn.concat([tt_spatial_rope_cos, tt_prompt_rope_cos], dim=2),
-        ttnn.concat([tt_spatial_rope_sin, tt_prompt_rope_sin], dim=2),
+        ttnn.concat(
+            [tt_prompt_rope_cos, tt_spatial_rope_cos]
+            if tt_model.prompt_first
+            else [tt_spatial_rope_cos, tt_prompt_rope_cos],
+            dim=2,
+        ),
+        ttnn.concat(
+            [tt_prompt_rope_sin, tt_spatial_rope_sin]
+            if tt_model.prompt_first
+            else [tt_spatial_rope_sin, tt_prompt_rope_sin],
+            dim=2,
+        ),
     )
 
     # warmup

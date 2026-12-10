@@ -9,6 +9,7 @@
 #include <utility>
 
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 
@@ -35,13 +36,6 @@ using ttnn::Conv2dResultWithOptions;
 using Result = Conv2dResult;
 using ResultWithOptions = Conv2dResultWithOptions;
 
-// The epilogue_stats tensor and the first page this conv writes in it.
-struct EpilogueStats {
-    std::optional<Tensor> stats;
-    uint32_t page_base = 0;
-    uint32_t slice_stride = 0;
-};
-
 Result conv2d_L1(
     const ttnn::Tensor& input_tensor_,
     const ttnn::Tensor& weight_tensor_,
@@ -60,9 +54,7 @@ Result conv2d_L1(
     const std::optional<const ttnn::Tensor>& bias_tensor_,
     const std::optional<const Conv2dConfig>& conv_config_,
     const std::optional<const DeviceComputeKernelConfig>& compute_config_,
-    const std::optional<const MemoryConfig>& memory_config,
-    const ttnn::prim::HaloOptionalInputs& halo_inputs = {},
-    const EpilogueStats& epilogue = {}) {
+    const std::optional<const MemoryConfig>& memory_config) {
     Conv2dConfig conv_config = conv_config_.value_or(Conv2dConfig());
     const DataType output_dtype = dtype.value_or(input_tensor_.dtype());
     std::array<uint32_t, 4> padding_n4 = sliding_window::get_pair_n4_padding(padding);
@@ -121,6 +113,7 @@ Result conv2d_L1(
         }
         // In this case we deduce the shard layout.
         conv_config = determine_conv_config_for_auto_shard(
+            *device,
             conv_config,
             mm_conv,
             batch_size,
@@ -158,12 +151,14 @@ Result conv2d_L1(
         mm_conv,
         auto_shard);
 
+    const auto device_props = tt::tt_metal::experimental::get_device_properties(*device);
     const uint32_t input_channels_alignment = get_input_channels_alignment(
         input_tensor_post_tm.memory_config().memory_layout(),
         input_tensor_post_tm.layout(),
         false,
         mm_conv,
-        input_tensor_post_tm.memory_config());
+        input_tensor_post_tm.memory_config(),
+        device_props.node_local_mem_alignment());
     const uint32_t in_channels_padded = tt::round_up(
         in_channels, get_num_cores_channels_from_parallel_config(parallel_config) * input_channels_alignment);
 
@@ -175,7 +170,8 @@ Result conv2d_L1(
         in_channels_padded,
         kernel_size[1],
         dilation[1],
-        input_tensor_post_tm.dtype());
+        input_tensor_post_tm.dtype(),
+        device_props.arch());
 
     auto [opt_conv_op_parallel_config, opt_conv_op_block_config, conv_out_memory_config] = get_conv_configs(
         conv_config,
@@ -282,8 +278,7 @@ Result conv2d_L1(
             .padding_mode = conv_config.padding_mode,
         };
 
-        if (halo_inputs.halo_boundary.has_value() ||
-            parallel_config.shard_scheme != TensorMemoryLayout::WIDTH_SHARDED ||
+        if (parallel_config.shard_scheme != TensorMemoryLayout::WIDTH_SHARDED ||
             input_tensor_post_tm.layout() != Layout::ROW_MAJOR || sliding_window_config.get_pad_h() != 0 ||
             sliding_window_config.get_pad_w() != 0) {
             ttnn::Tensor halo_output = ttnn::halo(
@@ -294,8 +289,7 @@ Result conv2d_L1(
                 false,
                 parallel_config.shard_orientation == ShardOrientation::COL_MAJOR,
                 true,
-                conv_config.config_tensors_in_dram,
-                halo_inputs);
+                conv_config.config_tensors_in_dram);
 
             // In cases where input tensor is in DRAM and it gets sharded, we need to deallocate the sharded input
             // tensor at this point (it will be deallocated automatically because nothing is using it, but reallocating
@@ -339,20 +333,13 @@ Result conv2d_L1(
             conv_config.full_inner_dim,
             conv_config.enable_activation_reuse,
             conv_config.config_tensors_in_dram,
-            conv_config.force_split_reader,
-            epilogue.stats,
-            epilogue.page_base,
-            epilogue.slice_stride);
+            conv_config.force_split_reader);
 
         if (memory_config.has_value() && memory_config.value() != conv_output.memory_config()) {
             conv_output = ttnn::to_memory_config(conv_output, memory_config.value(), std::nullopt);
         }
         return {conv_output, output_height, output_width, weight_tensor_on_device, bias_tensor_on_device};
     }  // Matmul expects inputs to be in Tile Layout
-    TT_FATAL(
-        !halo_inputs.halo_boundary.has_value(),
-        "conv2d halo_boundary runs in the halo, which the 1x1 matmul path skips");
-    TT_FATAL(!epilogue.stats.has_value(), "conv2d epilogue_stats is not supported on the 1x1 matmul path");
     tilize_with_optional_deallocation(input_tensor_post_tm, should_deallocate_act);
 
     // run conv as matmul
@@ -432,10 +419,9 @@ class Conv2dSliceAttr : public ttnn::operations::op_slicing::OpSliceAttr {
     Conv2dConfig conv_config;
     DeviceComputeKernelConfig compute_config;
     MeshDevice* device;
-    ttnn::prim::HaloOptionalInputs halo_inputs;
-    std::optional<Tensor> epilogue_stats;
-    uint32_t epilogue_stats_slice_stride = 0;
-    uint32_t slice_index = 0;
+    // Fixed 2D slices (Op2DSliceConfig::slice_height and slice_width), see
+    // get_input_slice_and_padding.
+    bool fixed_slices = false;
 
 public:
     Conv2dSliceAttr(
@@ -455,10 +441,7 @@ public:
         OptionalRefTensor bias_tensor,
         const Conv2dConfig& conv_config,
         const DeviceComputeKernelConfig& compute_config,
-        MeshDevice* device,
-        const ttnn::prim::HaloOptionalInputs& halo_inputs = {},
-        const std::optional<Tensor>& epilogue_stats = std::nullopt,
-        uint32_t epilogue_stats_slice_stride = 0) :
+        MeshDevice* device) :
         batch_size(batch_size),
         input_shape(input_shape),
         input_channels(input_channels),
@@ -475,16 +458,36 @@ public:
         bias_tensor(bias_tensor),
         conv_config(conv_config),
         compute_config(compute_config),
-        device(device),
-        halo_inputs(halo_inputs),
-        epilogue_stats(epilogue_stats),
-        epilogue_stats_slice_stride(epilogue_stats_slice_stride) {}
+        device(device) {}
 
     std::tuple<std::tuple<IOShape, IOShape>, std::array<uint32_t, 4>> get_input_slice_and_padding(
         const IOShape& output_slice_start, const IOShape& output_slice_end) const {
         auto [output_slice_height_start, output_slice_width_start] = output_slice_start;
         auto [output_slice_height_end, output_slice_width_end] = output_slice_end;
         auto [input_height, input_width] = input_shape;
+
+        if (fixed_slices) {
+            // Every slice reads (slice - 1) * stride + dilated kernel input
+            // pixels per axis, the part past the input being zeros from
+            // padded_slice, which also stand in for the conv's bottom and right
+            // padding. Only the top and left padding, before the input, stays
+            // the conv's.
+            const auto axis = [&](uint32_t out_start, uint32_t out_end, uint32_t axis_index, uint32_t pad_before) {
+                const int start = static_cast<int>(out_start * stride[axis_index]) - static_cast<int>(pad_before);
+                const int end = start + static_cast<int>(
+                                            ((out_end - out_start - 1) * stride[axis_index]) +
+                                            ((kernel_size[axis_index] - 1) * dilation[axis_index]) + 1);
+                return std::array<uint32_t, 3>{
+                    static_cast<uint32_t>(std::max(0, start)),
+                    static_cast<uint32_t>(end),
+                    static_cast<uint32_t>(std::max(0, -start))};
+            };
+            const auto [h_start, h_end, pad_top] =
+                axis(output_slice_height_start, output_slice_height_end, 0, padding_n4[0]);
+            const auto [w_start, w_end, pad_left] =
+                axis(output_slice_width_start, output_slice_width_end, 1, padding_n4[2]);
+            return {{{h_start, w_start}, {h_end, w_end}}, {pad_top, 0, pad_left, 0}};
+        }
 
         // Calculate required input slice range based on output slice
         // Formula: input_start = (output_start * stride) - padding
@@ -591,6 +594,7 @@ public:
             conv_config.shard_layout = sliced_input_tensor_memory_config.memory_layout();
         }
         auto conv_L1_usage = calculate_L1_usage_for_conv_op(
+            *device,
             batch_size,
             input_channels,
             output_channels,
@@ -639,14 +643,17 @@ public:
         auto [output_slice_height, output_slice_width] = calculate_output_image_size(
             {input_slice_height, input_slice_width}, kernel_size, stride, slice_padding, dilation);
 
-        bool single_slice =
-            (input_slice_height == std::get<0>(input_shape)) && (input_slice_width == std::get<1>(input_shape));
+        // Fixed slices are never the whole input, so their programs serve every
+        // input size.
+        bool single_slice = !fixed_slices && (input_slice_height == std::get<0>(input_shape)) &&
+                            (input_slice_width == std::get<1>(input_shape));
 
         if (!conv_config.shard_layout.has_value()) {
             if (!conv_config.weights_dtype.has_value()) {
                 conv_config.weights_dtype = weight_tensor.dtype();
             }
             conv_config = determine_conv_config_for_auto_shard(
+                *device,
                 conv_config,
                 false,
                 batch_size,
@@ -683,13 +690,17 @@ public:
             false,
             compute_grid_size,
             input_layout,
-            single_slice ? BufferType::L1 : BufferType::DRAM));
+            single_slice ? BufferType::L1 : BufferType::DRAM,
+            tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment()));
         return sliced_input_tensor_memory_config;
     }
 
     std::string name() const override { return "Conv2D"; }
 
-    void start_slice(uint32_t index) override { slice_index = index; }
+    bool enable_fixed_slices() override {
+        fixed_slices = true;
+        return true;
+    }
 
     std::vector<ttnn::Tensor> run_L1_op(
         const ttnn::Tensor& sliced_input_tensor,
@@ -715,15 +726,6 @@ public:
         // Force Conv2d_L1 to always output tiled layout to reduce CB Memory usage.
         conv_config_l1.output_layout = Layout::TILE;
 
-        ttnn::prim::HaloOptionalInputs slice_halo_inputs{.halo_boundary = halo_inputs.halo_boundary};
-        if (halo_inputs.halo_boundary.has_value()) {
-            slice_halo_inputs.external_window = {
-                .col_offset = input_slice_width_start,
-                .boundary_w = std::get<1>(input_shape),
-                .dev_pad_left = padding_n4[2],
-                .dev_pad_right = padding_n4[3]};
-        }
-
         auto conv2d_result = conv2d_L1(
             sliced_input_tensor,
             weight_tensor,
@@ -742,11 +744,7 @@ public:
             bias_tensor,
             conv_config_l1,
             compute_config,
-            std::nullopt,
-            slice_halo_inputs,
-            {.stats = epilogue_stats,
-             .page_base = slice_index * epilogue_stats_slice_stride,
-             .slice_stride = epilogue_stats_slice_stride});
+            std::nullopt);
         weight_tensor = std::get<3>(conv2d_result);
         if (bias_tensor.has_value()) {
             bias_tensor->get() = std::get<4>(conv2d_result).value();
@@ -783,14 +781,7 @@ Result conv2d_DRAM(
     const std::optional<const Conv2dConfig>& conv_config_,
     const std::optional<const DeviceComputeKernelConfig>& compute_config_,
     const std::optional<const MemoryConfig>& memory_config_,
-    const std::optional<const Conv2dSliceConfig>& dram_slice_config_,
-    const ttnn::prim::HaloOptionalInputs& halo_inputs = {},
-    const EpilogueStats& epilogue = {}) {
-    TT_FATAL(
-        !halo_inputs.halo_boundary.has_value() ||
-            (dram_slice_config_.has_value() &&
-             dram_slice_config_->slice_type == Conv2dSliceConfig::SliceType::DRAM_WIDTH),
-        "conv2d halo_boundary on the DRAM path needs an explicit DRAM_WIDTH slice config");
+    const std::optional<const Conv2dSliceConfig>& dram_slice_config_) {
     Conv2dConfig conv_config = conv_config_.value_or(Conv2dConfig());
     const DataType output_dtype = dtype.value_or(input_tensor.dtype());
     std::array<uint32_t, 4> padding_n4 = sliding_window::get_pair_n4_padding(padding);
@@ -802,6 +793,32 @@ Result conv2d_DRAM(
     TT_FATAL(
         !conv_config.override_output_sharding_config,
         "Conv2D DRAM slicing doesn't support override_output_sharding_config.");
+
+    // Fixed slices serve every input size with one program set per layer.
+    // Folding and the matmul path run on the whole image, so their programs
+    // follow its size. They are rejected rather than having the fixed config
+    // silently ignored.
+    const bool fixed_slices = dram_slice_config_.has_value() && dram_slice_config_->is_fixed();
+    TT_FATAL(
+        !fixed_slices || !mm_conv,
+        "Conv2D fixed 2D DRAM slices don't support a conv that runs as a matmul (kernel {}x{}, stride {}x{})",
+        kernel_size[0],
+        kernel_size[1],
+        stride[0],
+        stride[1]);
+    // With folding left on auto, a conv whose stride equals its kernel folds
+    // only at input sizes that divide by the stride, so it is rejected here
+    // for every size instead of only at those.
+    const bool auto_folds_at_some_sizes = !conv_config.enable_kernel_stride_folding.has_value() &&
+                                          stride == kernel_size && (stride[0] > 1 || stride[1] > 1) &&
+                                          dilation[0] == 1 && dilation[1] == 1;
+    TT_FATAL(
+        !fixed_slices || !auto_folds_at_some_sizes,
+        "Conv2D fixed 2D DRAM slices need enable_kernel_stride_folding=False for a conv whose stride equals its "
+        "kernel ({}x{})",
+        kernel_size[0],
+        kernel_size[1]);
+    const auto unfolded_stride = stride;
 
     // Fold the input tensor if required - this may update mm_conv after folding
     ttnn::Tensor input_tensor_on_device = fold_input_tensor_if_required(
@@ -817,6 +834,10 @@ Result conv2d_DRAM(
         padding_n4,
         mm_conv,
         conv_config);
+    // Folding sets the stride to 1.
+    TT_FATAL(
+        !fixed_slices || stride == unfolded_stride,
+        "Conv2D fixed 2D DRAM slices don't support kernel-stride folding; set enable_kernel_stride_folding=False");
     if (!is_device_tensor(input_tensor_on_device)) {
         input_tensor_on_device =
             ttnn::operations::core::to_device(input_tensor_on_device, device, ttnn::DRAM_MEMORY_CONFIG);
@@ -843,9 +864,7 @@ Result conv2d_DRAM(
             bias_tensor,
             conv_config,
             compute_config_,
-            memory_config_,
-            halo_inputs,
-            epilogue);
+            memory_config_);
     }
 
     // DRAM slicing path - only executed when mm_conv is false
@@ -907,10 +926,7 @@ Result conv2d_DRAM(
         bias_tensor_on_device.has_value() ? std::make_optional(std::ref(bias_tensor_on_device.value())) : std::nullopt,
         conv_config,
         compute_config,
-        device,
-        halo_inputs,
-        epilogue.stats,
-        epilogue.slice_stride);
+        device);
 
     std::vector<std::reference_wrapper<Tensor>> output_tensors = {std::ref(dram_output_tensor)};
     ttnn::operations::op_slicing::run_sliced_op(
@@ -922,7 +938,15 @@ Result conv2d_DRAM(
     const auto flattened_output_shape = flatten_4d_shape(dram_output_tensor.logical_shape());
     const auto flattened_padded_output_shape = flatten_4d_shape(dram_output_tensor.padded_shape());
 
-    dram_output_tensor = ttnn::reshape(dram_output_tensor, flattened_output_shape, flattened_padded_output_shape);
+    // With fixed slices the whole call is to serve every input size, the
+    // flatten included.
+    dram_output_tensor = ttnn::reshape(
+        dram_output_tensor,
+        flattened_output_shape,
+        flattened_padded_output_shape,
+        std::nullopt,
+        std::nullopt,
+        fixed_slices ? TileReshapeMapMode::RUNTIME_SHAPES : TileReshapeMapMode::CACHE);
 
     return {dram_output_tensor, output_height, output_width, weight_tensor_on_device, bias_tensor_on_device};
 }
@@ -931,7 +955,7 @@ Result conv2d_DRAM(
 
 namespace ttnn {
 
-Conv2dResultWithOptions conv2d_fused(
+Conv2dResultWithOptions conv2d(
     const ttnn::Tensor& input_tensor,
     const ttnn::Tensor& weight_tensor,
     MeshDevice* device,
@@ -952,18 +976,13 @@ Conv2dResultWithOptions conv2d_fused(
     const std::optional<const MemoryConfig>& memory_config,
     const std::optional<const Conv2dSliceConfig>& slice_config_,
     bool return_output_dim,
-    bool return_weights_and_bias,
-    const Conv2dFusedOps& fused_ops) {
+    bool return_weights_and_bias) {
     using namespace operations::conv::conv2d;
     using operations::conv::Conv2dExecutionPath;
     using operations::conv::determine_conv2d_execution_path;
     // Kernel-stride folding takes `% stride` before the output size is computed, and the L1 estimate divides
     // by the kernel size, channels and batch.
     operations::conv::validate_conv_params(in_channels, out_channels, batch_size, kernel_size, stride, groups);
-    const auto& [halo_boundary, epilogue_stats] = fused_ops;
-    const prim::HaloOptionalInputs halo_inputs{.halo_boundary = halo_boundary};
-    const EpilogueStats epilogue{
-        .stats = epilogue_stats, .slice_stride = conv2d_epilogue_stats_num_pages(device, out_channels, 1)};
     // Determine execution path based on configuration and input properties
     Conv2dExecutionPath path = determine_conv2d_execution_path(input_tensor, slice_config_);
 
@@ -989,9 +1008,7 @@ Conv2dResultWithOptions conv2d_fused(
                 bias_tensor,
                 conv_config_,
                 compute_config_,
-                memory_config,
-                halo_inputs,
-                epilogue),
+                memory_config),
             return_output_dim,
             return_weights_and_bias);
     }
@@ -1018,63 +1035,9 @@ Conv2dResultWithOptions conv2d_fused(
             conv_config_,
             compute_config_,
             memory_config,
-            slice_config_,
-            halo_inputs,
-            epilogue),
+            slice_config_),
         return_output_dim,
         return_weights_and_bias);
-}
-
-Conv2dResultWithOptions conv2d(
-    const ttnn::Tensor& input_tensor,
-    const ttnn::Tensor& weight_tensor,
-    MeshDevice* device,
-    uint32_t in_channels,
-    uint32_t out_channels,
-    uint32_t batch_size,
-    uint32_t input_height,
-    uint32_t input_width,
-    std::array<uint32_t, 2> kernel_size,
-    std::array<uint32_t, 2> stride,
-    std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>> padding,
-    std::array<uint32_t, 2> dilation,
-    uint32_t groups,
-    const std::optional<const DataType>& dtype,
-    const std::optional<const ttnn::Tensor>& bias_tensor,
-    const std::optional<const Conv2dConfig>& conv_config_,
-    const std::optional<const DeviceComputeKernelConfig>& compute_config_,
-    const std::optional<const MemoryConfig>& memory_config,
-    const std::optional<const Conv2dSliceConfig>& slice_config_,
-    bool return_output_dim,
-    bool return_weights_and_bias) {
-    return conv2d_fused(
-        input_tensor,
-        weight_tensor,
-        device,
-        in_channels,
-        out_channels,
-        batch_size,
-        input_height,
-        input_width,
-        kernel_size,
-        stride,
-        padding,
-        dilation,
-        groups,
-        dtype,
-        bias_tensor,
-        conv_config_,
-        compute_config_,
-        memory_config,
-        slice_config_,
-        return_output_dim,
-        return_weights_and_bias,
-        {});
-}
-
-uint32_t conv2d_epilogue_stats_num_pages(MeshDevice* device, uint32_t out_channels, uint32_t num_slices) {
-    const CoreCoord grid = device->compute_with_storage_grid_size();
-    return num_slices * 2 * tt::div_up(out_channels, tt::constants::TILE_WIDTH) * grid.x * grid.y;
 }
 
 }  // namespace ttnn

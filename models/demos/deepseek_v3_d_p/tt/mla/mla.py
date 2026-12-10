@@ -5,7 +5,7 @@ import contextlib
 import math
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 from loguru import logger
@@ -30,7 +30,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
 )
 from models.demos.deepseek_v3_d_p.tt.mla.utils import block_norm_program_config, l1_if_fits, llama4_scale_host
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, resolve_per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology, resolve_per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     MlaKvCache,
     MlaKvCacheFormat,
@@ -78,6 +78,16 @@ class ttMLA:
     def replicates_wkv_b1(config, tp_factor: int, has_indexer: bool) -> bool:
         """Layers on the early-Q path run wkv_b1 over every head, so they load it replicated."""
         return has_indexer and ttMLA.reshards_heads_to_seq(tp_factor)
+
+    @staticmethod
+    def uses_all_to_all_matmul(config, tp_factor: int, has_indexer: bool, is_blackhole: bool) -> bool:
+        """Early-Q sparse layers on a TP group of 4 on Blackhole run the early-Q stem and wkv_b2 as
+        ttnn.experimental.all_to_all_matmul (a 4-chip group over 2 fabric links); every other layer runs the TTNN chain.
+        Those layers load wkv_b2 replicated (every head on every chip, no TP shard): the converse call applies it to
+        this chip's tokens for every head before the exchange. DRAM: one full copy a chip instead of the TP shard, net
+        +3/4 of the full bfloat8_b weight per layer: +6.4 MiB for GLM-5.3 (64 x 512 x 256), +4.8 MiB for Kimi K3.1
+        (96 x 512 x 128)."""
+        return is_blackhole and tp_factor == 4 and ttMLA.replicates_wkv_b1(config, tp_factor, has_indexer)
 
     @staticmethod
     def merges_qkv_a(config, tp_factor: int, kv_only: bool, has_indexer: bool) -> bool:
@@ -147,6 +157,7 @@ class ttMLA:
         device: ttnn.MeshDevice | None = None,
         kv_only: bool = False,
         replicate_wkv_b1: bool = False,
+        replicate_wkv_b2: bool = False,
         tp_shard_q_a_norm: bool = False,
     ) -> dict | None:
         """
@@ -163,6 +174,8 @@ class ttMLA:
             device: None for cache-only (build cache), mesh_device for load to device
             replicate_wkv_b1: every head's wkv_b1 on every chip (see replicates_wkv_b1), cached as
                 ``layer_{i}.mla_repl.wkv_b1``. A cache build writes it beside the TP-sharded file.
+            replicate_wkv_b2: every head's wkv_b2 on every chip instead of the TP shard (see uses_all_to_all_matmul),
+                cached as ``layer_{i}.mla_repl.wkv_b2`` beside the TP-sharded file, as wkv_b1.
             tp_shard_q_a_norm: add each chip's TP slice of q_a_layernorm, cached as ``layer_{i}.mla_tp.q_a_layernorm``.
 
         Returns:
@@ -220,9 +233,9 @@ class ttMLA:
         mem = ttnn.DRAM_MEMORY_CONFIG if device else None
         has_host_weights = bool(state_dict) and "q_a_layernorm.weight" in state_dict
 
-        def _wkv_b1_as(mapper, name, on_device=True):
+        def _head_weight_as(weight, mapper, name, on_device=True):
             return ttnn.as_tensor(
-                wkv_b1,
+                weight,
                 device=device if on_device else None,
                 dtype=ttnn.bfloat8_b,
                 layout=ttnn.TILE_LAYOUT,
@@ -232,27 +245,28 @@ class ttMLA:
                 cache_dump_mode=weight_cache_dump_mode(),
             )
 
-        def _wkv_b1():
-            if not replicate_wkv_b1:
-                return _wkv_b1_as(mapper_tp1, _cache_name("wkv_b1"))
+        def _head_weight(weight, wname, replicate):
+            """wkv_b1 / wkv_b2 [1, heads, ...]: TP-sharded over the heads, or every head on every chip (`replicate`)."""
+            if not replicate:
+                return _head_weight_as(weight, mapper_tp1, _cache_name(wname))
 
             def _tensorbin(name):
                 return name and Path(f"{name}_dtype_{ttnn.bfloat8_b.name}_layout_{ttnn.TILE_LAYOUT.name}.tensorbin")
 
-            repl_name = _cache_name("wkv_b1", "mla_repl")
+            repl_name = _cache_name(wname, "mla_repl")
             repl_file = _tensorbin(repl_name)
-            tp1_file = _tensorbin(_cache_name("wkv_b1"))
+            tp1_file = _tensorbin(_cache_name(wname))
             if device is None or has_host_weights or (repl_file and repl_file.exists()):
                 if (device is None or (has_host_weights and cache_path)) and not (tp1_file and tp1_file.exists()):
                     # Any write of the cache keeps the TP-sharded file too: check_cache_complete looks for
                     # it. Written host-side only, so a load from host weights uploads just the replica;
                     # skipped when the file is already there, since as_tensor would only read it back.
-                    _wkv_b1_as(mapper_tp1, _cache_name("wkv_b1"), on_device=False)
-                return _wkv_b1_as(ttnn.ReplicateTensorToMesh(mesh_device), repl_name)
+                    _head_weight_as(weight, mapper_tp1, _cache_name(wname), on_device=False)
+                return _head_weight_as(weight, ttnn.ReplicateTensorToMesh(mesh_device), repl_name)
             # A cache holding only the TP-sharded file: gather the TP shards once, at load. Loading
             # the placeholder through as_tensor would write it to the cache as the weights.
-            logger.info(f"{repl_name}: no replicated wkv_b1 in the cache, gathering TP shards (rebuild to skip)")
-            shard = _wkv_b1_as(mapper_tp1, _cache_name("wkv_b1"))
+            logger.info(f"{repl_name}: no replicated {wname} in the cache, gathering TP shards (rebuild to skip)")
+            shard = _head_weight_as(weight, mapper_tp1, _cache_name(wname))
             full = ttnn.all_gather(shard, dim=1, cluster_axis=tp_axis, memory_config=mem)
             ttnn.deallocate(shard)
             return full
@@ -336,17 +350,8 @@ class ttMLA:
                         cache_file_name=_cache_name("q_b_proj"),
                         cache_dump_mode=weight_cache_dump_mode(),
                     ),
-                    "wkv_b1": _wkv_b1(),
-                    "wkv_b2": ttnn.as_tensor(
-                        wkv_b2,
-                        device=device,
-                        dtype=ttnn.bfloat8_b,
-                        layout=ttnn.TILE_LAYOUT,
-                        memory_config=mem,
-                        mesh_mapper=mapper_tp1,
-                        cache_file_name=_cache_name("wkv_b2"),
-                        cache_dump_mode=weight_cache_dump_mode(),
-                    ),
+                    "wkv_b1": _head_weight(wkv_b1, "wkv_b1", replicate_wkv_b1),
+                    "wkv_b2": _head_weight(wkv_b2, "wkv_b2", replicate_wkv_b2),
                     "o_proj": ttnn.as_tensor(
                         o_proj,
                         device=device,
@@ -410,6 +415,9 @@ class ttMLA:
             device=None,
             kv_only=kv_only,
             replicate_wkv_b1=ttMLA.replicates_wkv_b1(config, mesh_device.shape[tp_axis], resolved_has_indexer),
+            replicate_wkv_b2=ttMLA.uses_all_to_all_matmul(
+                config, mesh_device.shape[tp_axis], resolved_has_indexer, mesh_device.arch() == ttnn.Arch.BLACKHOLE
+            ),
             tp_shard_q_a_norm=ttMLA.uses_q_distnorm(
                 config, mesh_device.shape[tp_axis], kv_only, resolved_has_indexer, use_fused_rmsnorm
             ),
@@ -633,6 +641,7 @@ class ttMLA:
         self._kv_stem_gather_output = None
         self._output_gate_gather_output = None
         self._gate_agmm_kwargs = None
+        self._sdpa_out_slot = None  # sparse_sdpa's reserved L1 output, from the q stem to sparse_sdpa
         # q_a and kv_a as one matmul + one all-reduce over [q_a_proj | kv_a_proj_with_mqa | pad].
         self._merge_qkv_a = ttMLA.merges_qkv_a(config, self.tp_factor, self.kv_only, self._has_indexer)
         if self._merge_qkv_a:
@@ -734,6 +743,9 @@ class ttMLA:
             device=mesh_device,
             kv_only=kv_only,
             replicate_wkv_b1=ttMLA.replicates_wkv_b1(config, self.tp_factor, self._has_indexer),
+            replicate_wkv_b2=ttMLA.uses_all_to_all_matmul(
+                config, self.tp_factor, self._has_indexer, self._is_blackhole
+            ),
             tp_shard_q_a_norm=self._q_distnorm,
         )
         self.kv_a_layernorm_weight = weights["kv_a_layernorm"]
@@ -759,6 +771,14 @@ class ttMLA:
                     self.ccl_num_links,
                 )
         logger.info(f"Loaded {len(weights)} weights in MLA layer {layer_idx} (kv_only={kv_only})")
+        # Fixed per layer: the fused all_to_all_matmul sites or the TTNN chain (uses_all_to_all_matmul). The op runs
+        # Ring only over a wrap link and Linear only without one, so it takes the fabric's TP-axis topology: the
+        # caller's `topology` (tp_ccl_topology) can be Linear on an axis the fabric wraps, which the op refuses.
+        self._use_a2amm = not kv_only and ttMLA.uses_all_to_all_matmul(
+            config, self.tp_factor, self._has_indexer, self._is_blackhole
+        )
+        if self._use_a2amm:
+            self._a2amm_topology = per_axis_topology(mesh_device=mesh_device)[self.tp_axis]
         if self._merge_qkv_a:
             self.qkv_a_proj_weight = self._concat_qkv_a_weight()
 
@@ -945,6 +965,9 @@ class ttMLA:
             self._attention = self._sparse_chunked_attn
         else:
             self._attention = self._dense_chunked_attn if self.is_chunked else self._dense_single_attn
+        if self._use_a2amm:
+            self._a2amm_q_stem_args = self._build_a2amm_args("q_stem", mesh_device)
+            self._a2amm_wkv_b2_args = self._build_a2amm_args("wkv_b2", mesh_device)
 
     def release_sparse_mla_overlap_manager(self) -> None:
         """Forward shared sparse-MLA overlap teardown to the model-wide TT_CCL owner."""
@@ -1534,6 +1557,8 @@ class ttMLA:
     _Q_A_NORM_L1_MAX_BYTES = 4 << 20
     # Largest sparse_sdpa output (per chip) written to L1 (K3.1 warm: 15 MiB).
     _SDPA_OUT_L1_MAX_BYTES = 16 << 20
+    # Largest sequence-sharded q (per chip) RoPE writes to L1 for sparse_sdpa (K3.1's 160-row case: 16.9 MiB).
+    _Q_L1_MAX_BYTES = 18 << 20
 
     def _q_a_norm_rows(self, qr: ttnn.Tensor) -> ttnn.Tensor:
         """_q_a_norm of this TP rank's q_a rows, into DRAM (the TP gather streams from DRAM). The interleaved program
@@ -1631,6 +1656,7 @@ class ttMLA:
             if not qr_borrowed:
                 ttnn.deallocate(qr)
             qr, qr_borrowed = scaled, False
+        q_slot = self._reserve_attention_l1(seq_len_local) if self._early_q_reshard else None
         tt_q = ttnn.linear(
             qr,
             self.q_b_proj_weight,
@@ -1640,7 +1666,7 @@ class ttMLA:
             ttnn.deallocate(qr)
 
         if self._early_q_reshard:
-            return self._q_stem_seq_sharded(tt_q, rope_tensors, kv_actual_isl, seq_len_local, metadata)
+            return self._q_stem_seq_sharded(tt_q, rope_tensors, kv_actual_isl, seq_len_local, metadata, q_slot)
 
         # The Q stem uses interleaved head creation. Write the two channel regions directly.
         tt_q_nope, tt_q_rope = ttnn.experimental.nlp_create_q_heads_split(
@@ -1671,38 +1697,83 @@ class ttMLA:
         ttnn.deallocate(tt_q_rope)
         return tt_q
 
+    def _attention_l1_shapes(self, seq_len_local: int):
+        """Per-chip shapes of the sequence-sharded q and of sparse_sdpa's output, each None when it goes to DRAM.
+        q in L1: sparse_sdpa reads it one (head, token) row at a time, and from DRAM those reads stall its start (up
+        to K3.1's 160-row case, measured; above _Q_L1_MAX_BYTES it stays in DRAM). The output goes to L1 when it fits
+        (_SDPA_OUT_L1_MAX_BYTES)."""
+        rows = seq_len_local // self.tp_factor
+        q_shape = [1, self.num_heads, rows, self.kv_lora_rank + self.qk_rope_head_dim]
+        out_shape = [1, self.num_heads, rows, self.kv_lora_rank]
+        return (
+            q_shape if math.prod(q_shape) * 2 <= self._Q_L1_MAX_BYTES else None,
+            out_shape if math.prod(out_shape) * 2 <= self._SDPA_OUT_L1_MAX_BYTES else None,
+        )
+
+    def _reserve_attention_l1(self, seq_len_local: int) -> Optional[ttnn.Tensor]:
+        """Reserve the L1 of q and sparse_sdpa's output before the q stem; returns q's slot.
+
+        L1 is allocated top down. Built in place, q lands below the live RoPE prefix it is made from, and the output
+        below that once the prefix is freed: sparse_sdpa's circular buffers, which only use L1 below the lowest tensor,
+        lose the stem's whole working set. Reserved first, q and the output sit at the top; RoPE and sparse_sdpa take
+        their slots back when these are freed right before each runs. The output's slot is kept in
+        self._sdpa_out_slot until _sparse_mla (a forward that raised before then leaves it to the next forward)."""
+        self._release_sdpa_out_slot()
+        q_shape, out_shape = self._attention_l1_shapes(seq_len_local)
+
+        def slot(shape):
+            if shape is None:
+                return None
+            return ttnn.allocate_tensor_on_device(
+                ttnn.Shape(shape), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh_device, ttnn.L1_MEMORY_CONFIG
+            )
+
+        q_slot = slot(q_shape)
+        self._sdpa_out_slot = slot(out_shape)
+        return q_slot
+
+    def _release_sdpa_out_slot(self):
+        if self._sdpa_out_slot is not None:
+            ttnn.deallocate(self._sdpa_out_slot)
+            self._sdpa_out_slot = None
+
     @property
     def _early_q_reshard(self) -> bool:
         """Resharding sparse layers move q to sequence sharding before the wkv_b1 absorption, while it is
         qk_nope + qk_rope wide instead of 576; RoPE writes it row-major for sparse_sdpa. Needs wkv_b1 replicated."""
         return ttMLA.replicates_wkv_b1(self.config, self.tp_factor, self._has_indexer)
 
-    def _q_stem_seq_sharded(self, tt_q, rope_tensors, kv_actual_isl, seq_len_local, metadata):
+    def _q_stem_seq_sharded(self, tt_q, rope_tensors, kv_actual_isl, seq_len_local, metadata, q_slot):
         """_q_stem after q_b_proj, for _early_q_reshard: one all-to-all heads -> sequence on the projected rows, the
         head split over all heads, wkv_b1 over all heads on this chip's 1/tp of the rows, then RoPE with the
-        prefix, row-major (into L1 when it fits). Returns [1, H, S/(sp*tp), 576]."""
-        # [1, 1, S/sp, H/tp*qk] -> [1, 1, S/(sp*tp), H*qk]: each TP rank's head columns are contiguous, so the
-        # concatenation is in global head order.
-        q_seq = ttnn.experimental.all_to_all_async_generic(
-            tt_q,
-            in_dim=3,
-            out_dim=2,
-            num_links=self.ccl_num_links,
-            # It and its head split live for one op each: L1 when small (GLM-5.3 640 rows: 5.2 MB).
-            memory_config=(q_stem_mem := l1_if_fits(tt_q.shape, 2, 16 << 20)),
-            cluster_axis=self.tp_axis,
-        )
-        ttnn.deallocate(tt_q)
-        nope_seq, rope_seq = ttnn.experimental.nlp_create_q_heads_split(
-            q_seq,
-            num_heads=self.num_heads,
-            split_head_dim=self.qk_nope_head_dim,
-            memory_config=q_stem_mem,
-        )
-        ttnn.deallocate(q_seq)
-        # wkv_b1 holds every head here (replicate_wkv_b1).
-        prefix = ttnn.linear(nope_seq, self.wkv_b1_weight, **self._early_q_wkv_b1_kwargs(seq_len_local))
-        ttnn.deallocate(nope_seq)
+        prefix, row-major (into L1 when it fits). Returns [1, H, S/(sp*tp), 576]. The all-to-all, head split and
+        wkv_b1 are one all_to_all_matmul call on layers that use it (uses_all_to_all_matmul)."""
+        if self._use_a2amm:
+            prefix, rope_seq = ttnn.experimental.all_to_all_matmul(tt_q, self.wkv_b1_weight, **self._a2amm_q_stem_args)
+            ttnn.deallocate(tt_q)
+        else:
+            # [1, 1, S/sp, H/tp*qk] -> [1, 1, S/(sp*tp), H*qk]: each TP rank's head columns are contiguous, so the
+            # concatenation is in global head order.
+            q_seq = ttnn.experimental.all_to_all_async_generic(
+                tt_q,
+                in_dim=3,
+                out_dim=2,
+                num_links=self.ccl_num_links,
+                # It and its head split live for one op each: L1 when small (GLM-5.3 640 rows: 5.2 MB).
+                memory_config=(q_stem_mem := l1_if_fits(tt_q.shape, 2, 16 << 20)),
+                cluster_axis=self.tp_axis,
+            )
+            ttnn.deallocate(tt_q)
+            nope_seq, rope_seq = ttnn.experimental.nlp_create_q_heads_split(
+                q_seq,
+                num_heads=self.num_heads,
+                split_head_dim=self.qk_nope_head_dim,
+                memory_config=q_stem_mem,
+            )
+            ttnn.deallocate(q_seq)
+            # wkv_b1 holds every head here (replicate_wkv_b1).
+            prefix = ttnn.linear(nope_seq, self.wkv_b1_weight, **self._early_q_wkv_b1_kwargs(seq_len_local))
+            ttnn.deallocate(nope_seq)
         if self._use_nope:
             # Identity rotation: the scalar start 0 indexes the one-slab table on every chunk, so no metadata.
             rope_kwargs = dict(
@@ -1713,10 +1784,16 @@ class ttMLA:
             )
         else:
             rope_kwargs = dict(rope_tensors=rope_tensors, kv_actual_isl=kv_actual_isl, metadata=metadata)
-        # q in L1: sparse_sdpa reads it one (head, token) row at a time, and from DRAM those reads stall its start.
-        # Up to K3.1's 160-row case (16.9 MiB, measured); q above 18 MiB stays in DRAM.
-        q_bytes = rope_seq.shape[1] * rope_seq.shape[2] * (prefix.shape[-1] + rope_seq.shape[-1]) * 2
-        q_memory_config = ttnn.L1_MEMORY_CONFIG if q_bytes <= 18 << 20 else ttnn.DRAM_MEMORY_CONFIG
+        q_shape, _ = self._attention_l1_shapes(seq_len_local)
+        assert q_shape is None or q_shape == [
+            1,
+            rope_seq.shape[1],
+            rope_seq.shape[2],
+            prefix.shape[-1] + rope_seq.shape[-1],
+        ]
+        q_memory_config = ttnn.L1_MEMORY_CONFIG if q_shape is not None else ttnn.DRAM_MEMORY_CONFIG
+        if q_slot is not None:
+            ttnn.deallocate(q_slot)  # RoPE writes q into it (see _reserve_attention_l1)
         tt_q = self._apply_rope_padded(
             rope_seq,
             concat_prefix=prefix,
@@ -1939,6 +2016,53 @@ class ttMLA:
             self.wkv_b2_weight,
             **self._get_mm_kwargs("wkv_b2", seq_len_local),
         )
+
+    @staticmethod
+    def _compute_descriptor(kernel_config) -> ttnn.ComputeConfigDescriptor:
+        descriptor = ttnn.ComputeConfigDescriptor()
+        descriptor.math_fidelity = kernel_config.math_fidelity
+        descriptor.fp32_dest_acc_en = kernel_config.fp32_dest_acc_en
+        descriptor.math_approx_mode = kernel_config.math_approx_mode
+        return descriptor
+
+    def _build_a2amm_args(self, site: str, mesh_device) -> dict:
+        """The all_to_all_matmul arguments of a call site, built once with the layer for its chunk
+        (active_seq_len_local rows per chip; the layer's other preallocated buffers fix it too): output placement, dtype
+        and math follow the chain's matmul. The resources (the op's global semaphores, kept for the model's life and
+        shared by every layer through TT_CCL) are made here from an input of the call's shape, as
+        preallocate_fused_rmsnorm_resources does: made at construction they sit at the top of L1, while made on a first
+        call mid-forward they land in whatever gap the live tensors leave, and a later program's circular buffers clash
+        with them."""
+        rows = self.active_seq_len_local
+        if site == "q_stem":
+            # q_b_proj's output; the untuned early-Q wkv_b1 carries no compute config (LoFi): the op takes HiFi2.
+            cols = self.num_heads // self.tp_factor * (self.qk_nope_head_dim + self.qk_rope_head_dim)
+            shape, layout = [1, 1, rows, cols], ttnn.TILE_LAYOUT
+            weight, mm = self.wkv_b1_weight, self._early_q_wkv_b1_kwargs(rows)
+            op_args = dict(qk_rope_head_dim=self.qk_rope_head_dim)
+            call_only = dict(rope_memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            # sparse_sdpa's output, [1, H, rows / tp, kv_lora_rank] row-major
+            shape, layout = [1, self.num_heads, rows // self.tp_factor, self.kv_lora_rank], ttnn.ROW_MAJOR_LAYOUT
+            weight, mm = self.wkv_b2_weight, self._get_mm_kwargs("wkv_b2", rows)
+            op_args, call_only = dict(in_dim=2, out_dim=1), {}
+        op_args.update(
+            cluster_axis=self.tp_axis,
+            topology=self._a2amm_topology,
+            num_links=self.ccl_num_links,
+            memory_config=mm["memory_config"],
+            compute_kernel_config=self._compute_descriptor(
+                mm.get("compute_kernel_config", self.default_compute_kernel_config)
+            ),
+        )
+        x = ttnn.empty(
+            shape, dtype=ttnn.bfloat16, layout=layout, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        resources = self.tt_ccl.get_all_to_all_matmul_resources(
+            (site, tuple(shape), tuple(weight.shape)), x, weight, **op_args
+        )
+        ttnn.deallocate(x)
+        return {**op_args, **call_only, "resources": resources}
 
     def _write_kvpe(self, kvpe_cache: MlaKvCache, tt_kvpe: ttnn.Tensor, cache_layer_idx: int) -> None:
         """DENSE single-shot cache fill: write this layer's whole kvpe slot (bf8/TILE, already in the
@@ -2176,7 +2300,11 @@ class ttMLA:
         force_kv_only: bool = False,
         next_step: "PresendStep | str | None" = SAME_CHUNK_NEXT_LAYER,
         new_indices: Optional[bool] = None,
+        attention: Optional[Callable] = None,
     ) -> "ttnn.Tensor | tuple[ttnn.Tensor, Optional[dict]]":
+        # attention: an attention core to run instead of the one bound at construction (self._attention), with the
+        # same keyword arguments: a model variant's own mode of this layer (GLM-5.4's loop pass 2,
+        # TtGlm54LoopMLA.pass2_attention). None: the bound core.
         # next_step: the attention step after this one, whose prefix rows this step sends beside its attention when
         # that step is a dispatched (shared) one. SAME_CHUNK_NEXT_LAYER (one chunk per forward): the next layer's step
         # on this chunk. A packed forward passes its next step (PresendStep), or None for no pre-send.
@@ -2198,6 +2326,7 @@ class ttMLA:
         )
         if kvpe_cache.geometry != self.kv_cache_geometry:
             raise ValueError(f"MLA configured for KV geometry {self.kv_cache_geometry}, got {kvpe_cache.geometry}")
+        self._release_sdpa_out_slot()  # left by a forward that raised before sparse_sdpa
 
         if self.kv_only or force_kv_only:
             return self._forward_kv_only(
@@ -2338,6 +2467,8 @@ class ttMLA:
                 selection_state=selection_state,
                 **attention_kwargs,
             )
+        elif attention is not None:
+            attn_out = attention(**attention_kwargs)
         else:
             attn_out = self._attention(**attention_kwargs)
 
@@ -2745,9 +2876,9 @@ class ttMLA:
         prefetch=None,
     ):
         """Consume joined/finalized branch outputs on the restored default full-grid manager."""
-        # Sparse attention runs over latent V; project to v_head_dim afterwards. The prefix is already
+        # Sparse attention runs over latent V, projected to v_head_dim by _sparse_mla. The prefix is already
         # sliced to this slot (batch-1), so no cache_batch_idx.
-        attn_out = self._sparse_mla(
+        v = self._sparse_mla(
             tt_q,
             kvpe_dev,
             indices,
@@ -2762,8 +2893,6 @@ class ttMLA:
         # sp==1 non-dedup route did produce a genuinely transient slice; with the SP-only gather gone
         # there is no transient buffer here any more.
         ttnn.deallocate(tt_q)
-        v = self._apply_wkv_b2(attn_out, seq_len_local)
-        ttnn.deallocate(attn_out)
         return v
 
     def _select_and_gather_overlapped(
@@ -3069,7 +3198,9 @@ class ttMLA:
         single [1, 1, T, row_width] slot (single-shot path).
 
         compact: ``kvpe`` is a compact buffer, addressed by the rewritten slots directly (no block-cyclic
-        remap). prefetch: a send to run beside the attention on the dispatch sub-device (see _beside_prefetch)."""
+        remap). prefetch: a send to run beside the attention on the dispatch sub-device (see _beside_prefetch).
+
+        Returns the attention output projected by wkv_b2, [1, H/tp, S/sp, v_head_dim]."""
         sp = self.sp_factor
         # A row-major q comes from _q_stem_seq_sharded, already sequence-sharded over TP.
         q_seq_ready = q.layout == ttnn.ROW_MAJOR_LAYOUT
@@ -3115,8 +3246,11 @@ class ttMLA:
             f"indexer indices carry {idx.shape[2]} query rows but q has {q_rm.shape[2]}; "
             "the indexer's output_tp_sequence_sharded must match this layer's reshard decision"
         )
-        # k_chunk_size must be a multiple of 32 that divides TOPK (prod TOPK=2048 → 128).
-        k_chunk = next((c for c in (128, 64, 32) if idx.shape[-1] % c == 0), 32)
+        # k_chunk_size must be a multiple of 32 that divides TOPK. Each chunk ends in a flash rescale, so scaled-FP8
+        # KV (staged in L1, see kv_stage in sparse_sdpa_common.hpp) takes 256-key chunks: 3-7% faster than 128 on
+        # GLM-5.3.
+        chunks = (256, 128, 64, 32) if kvpe.format == MlaKvCacheFormat.SCALED_FP8 else (128, 64, 32)
+        k_chunk = next((c for c in chunks if idx.shape[-1] % c == 0), 32)
         # A compact buffer is addressed by slot directly, with no block-cyclic remap.
         block_cyclic = (
             {}
@@ -3146,6 +3280,9 @@ class ttMLA:
             memory_config=out_mem,
             **block_cyclic,
         )
+        if self._sdpa_out_slot is not None:
+            assert out_mem.buffer_type == ttnn.BufferType.L1, "reserved an L1 output slot for a DRAM output"
+            self._release_sdpa_out_slot()  # sparse_sdpa's output takes it (see _reserve_attention_l1)
         out = attention() if prefetch is None else self._beside_prefetch(prefetch, attention)
         if q_rm is not q:  # the caller owns q
             ttnn.deallocate(q_rm)
@@ -3159,6 +3296,11 @@ class ttMLA:
             ttnn.deallocate(out)
 
         if transpose_head_to_seq:
+            if self._use_a2amm:
+                # wkv_b2 on this chip's rows for every head, then each chip's heads to it: one converse call.
+                v = ttnn.experimental.all_to_all_matmul(ret, self.wkv_b2_weight, **self._a2amm_wkv_b2_args)
+                ttnn.deallocate(ret)
+                return v
             # Invert the redistribution so the result matches the head-sharded
             # [1, H/tp, S/sp, v_dim] consumed by the epilogue.
             head_sharded = ttnn.experimental.all_to_all_async_generic(
@@ -3171,7 +3313,9 @@ class ttMLA:
             )
             ttnn.deallocate(ret)
             ret = head_sharded
-        return ret
+        v = self._apply_wkv_b2(ret, seq_len_local)
+        ttnn.deallocate(ret)
+        return v
 
     def _gather_kvpe_prefix(
         self,
