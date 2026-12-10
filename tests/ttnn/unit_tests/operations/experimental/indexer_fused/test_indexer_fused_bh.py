@@ -4,21 +4,21 @@
 """ttnn.experimental.indexer_fused against a torch reference.
 
 - test_indexer_fused: every (shape, weight dtype, variant, fp32 DEST, sp_axis, num_links) cell this cluster can run on
-  its system mesh, under the TP topology the open fabric gives (the op picks it; the cell's label is checked), each over a three-chunk schedule (chunk starts not chunk-aligned, a partial last chunk):
-  q, head weights and the index-cache rows written, every other cache slot and layer untouched.
+  its system mesh, each over a three-chunk schedule (chunk starts not chunk-aligned, a partial last chunk): q, head
+  weights and the index-cache rows written, every other cache slot and layer untouched. The TP topology is the open
+  fabric's (the op derives it).
 - test_ring_mock: a TP group of all the box's devices (a Ring) on a box without wrap links, opened as 1xN / Nx1 under
   FABRIC_2D_TORUS_XY (the production TP group of 4 on a QuietBox 2).
 - test_production_payload: each model's production cell at its production fabric packet payload (Kimi K3.1's splits
   every k entry into two packets; the other tests run at the arch maximum, one packet per entry).
 - test_fabric_config: the models' cells under FABRIC_2D, FABRIC_2D_TORUS_X and FABRIC_2D_TORUS_Y (the rest of the suite
-  opens FABRIC_2D_TORUS_XY): Ring only along a TP axis the fabric wraps, Linear elsewhere, also where the box's links
-  would close the ring.
+  opens FABRIC_2D_TORUS_XY): a TP line where the fabric does not wrap the axis, also where the box's links would close
+  a ring.
 - test_rows_per_chip_limit: on a TP group of 4, each model's largest rows-per-SP-chip size that fits L1 in one row block,
   checked for accuracy.
 - test_rows_beyond_one_block / test_row_blocks / test_row_blocks_trace_replay: twice that limit in the row blocks the op
-  picks; row_blocks > 1 bit-identical to one block (Ring, and Linear under FABRIC_2D where the TP group rings; blocks
-  with no rows on some A cells); a call in row
-  blocks traced and replayed.
+  picks; row_blocks > 1 bit-identical to one block (blocks with no rows on some A cells; where the TP group rings, also
+  under FABRIC_2D for a TP line); a call in row blocks traced and replayed.
 - post_commit marks the fast tier: one production cell per model on the TP ring and the input refusals.
 - Exact-encoding regressions: TP partials, head-weight row ownership, query head split, cache slot addressing,
   determinism, and a captured trace replayed over the chunk schedule.
@@ -49,6 +49,7 @@ from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_t
     system_mesh_shape,
     tp_axis_of,
     device_torch,
+    expected_topology,
     ring_mock_meshes,
     run_indexer_fused,
     sp_tp_of,
@@ -70,7 +71,6 @@ AXES = {
     "variant": ["nope", "rope_hadamard"],
     "fp32_dest_acc_en": [True],
     "sp_axis": [0, 1],
-    "topology": [ttnn.Topology.Linear, ttnn.Topology.Ring],
     "num_links": [1, 2],
 }
 
@@ -134,30 +134,28 @@ def _ring_mock_cells():
     cases = []
     for mesh_shape, tp_axis in ring_mock_meshes():
         for inputs, variant in _RING_MOCK_CASES:
-            for topology in (ttnn.Topology.Ring, ttnn.Topology.Linear):
-                for num_links in (1, 2):
-                    axes = {
-                        "dtype": ttnn.bfloat16,
-                        "weight_dtype": ttnn.bfloat8_b,
-                        "layout": ttnn.TILE_LAYOUT,
-                        "variant": variant,
-                        "fp32_dest_acc_en": True,
-                        "sp_axis": 1 - tp_axis,
-                        "topology": topology,
-                        "num_links": num_links,
-                    }
-                    if cell_feasible(inputs, axes, mesh_shape) is not None:
-                        continue
-                    fast = mesh_shape[1] > 1 and topology == ttnn.Topology.Ring and num_links == 2
-                    cases.append(
-                        pytest.param(
-                            mesh_shape,
-                            inputs,
-                            axes,
-                            marks=[pytest.mark.post_commit] if fast else [],
-                            id=f"{mesh_shape[0]}x{mesh_shape[1]}-{_shape_id(inputs)}-{_axes_id(axes)}",
-                        )
+            for num_links in (1, 2):
+                axes = {
+                    "dtype": ttnn.bfloat16,
+                    "weight_dtype": ttnn.bfloat8_b,
+                    "layout": ttnn.TILE_LAYOUT,
+                    "variant": variant,
+                    "fp32_dest_acc_en": True,
+                    "sp_axis": 1 - tp_axis,
+                    "num_links": num_links,
+                }
+                if cell_feasible(inputs, axes, mesh_shape) is not None:
+                    continue
+                fast = mesh_shape[1] > 1 and num_links == 2
+                cases.append(
+                    pytest.param(
+                        mesh_shape,
+                        inputs,
+                        axes,
+                        marks=[pytest.mark.post_commit] if fast else [],
+                        id=f"{mesh_shape[0]}x{mesh_shape[1]}-{_shape_id(inputs)}-{_axes_id(axes)}",
                     )
+                )
     return cases
 
 
@@ -171,26 +169,20 @@ def _production_payload_cells():
     """Each model's production cell (bfloat8_b weights, fp32 DEST, 2 links, a TP ring of 4 where the box closes one)
     at its production fabric payload: Kimi K3.1's 7,168 B splits each 8 KB k entry into two packets."""
     meshes = [(None, sp_axis) for sp_axis in (0, 1)] + [(m, 1 - tp_axis) for m, tp_axis in ring_mock_meshes()]
+    meshes.sort(key=lambda m: expected_topology(tp_axis_of(m[1]), m[0]) != ttnn.Topology.Ring)  # a TP ring first
     cases = []
     for model, (inputs, variant) in zip(("kimi_k3_1", "glm_5_3"), _RING_MOCK_CASES):
-        for topology in (ttnn.Topology.Ring, ttnn.Topology.Linear):
-            found = None
-            for mesh_shape, sp_axis in meshes:
-                axes = {
-                    "dtype": ttnn.bfloat16,
-                    "weight_dtype": ttnn.bfloat8_b,
-                    "layout": ttnn.TILE_LAYOUT,
-                    "variant": variant,
-                    "fp32_dest_acc_en": True,
-                    "sp_axis": sp_axis,
-                    "topology": topology,
-                    "num_links": 2,
-                }
-                if cell_feasible(inputs, axes, mesh_shape) is None:
-                    found = (mesh_shape, axes)
-                    break
-            if found is not None:
-                mesh_shape, axes = found
+        for mesh_shape, sp_axis in meshes:
+            axes = {
+                "dtype": ttnn.bfloat16,
+                "weight_dtype": ttnn.bfloat8_b,
+                "layout": ttnn.TILE_LAYOUT,
+                "variant": variant,
+                "fp32_dest_acc_en": True,
+                "sp_axis": sp_axis,
+                "num_links": 2,
+            }
+            if cell_feasible(inputs, axes, mesh_shape) is None:
                 shape_id = "system" if mesh_shape is None else f"{mesh_shape[0]}x{mesh_shape[1]}"
                 cases.append(
                     pytest.param(
@@ -220,36 +212,33 @@ OTHER_FABRICS = [
 
 
 def _fabric_cells():
-    """Each model's 640-row cell (2 links) under every other 2D fabric, on the system mesh and the box's TP rings, with
-    each topology the fabric allows along the TP axis: Linear everywhere, Ring only on an axis the fabric wraps."""
+    """Each model's 640-row cell (2 links) under every other 2D fabric, on the system mesh and the box's TP rings."""
     meshes = [(None, sp_axis) for sp_axis in (0, 1)] + [(m, 1 - tp_axis) for m, tp_axis in ring_mock_meshes()]
     cases = []
     for fabric in OTHER_FABRICS:
         for mesh_shape, sp_axis in meshes:
             for inputs, variant in _RING_MOCK_CASES:
-                for topology in (ttnn.Topology.Linear, ttnn.Topology.Ring):
-                    axes = {
-                        "dtype": ttnn.bfloat16,
-                        "weight_dtype": ttnn.bfloat8_b,
-                        "layout": ttnn.TILE_LAYOUT,
-                        "variant": variant,
-                        "fp32_dest_acc_en": True,
-                        "sp_axis": sp_axis,
-                        "topology": topology,
-                        "num_links": 2,
-                    }
-                    if cell_feasible(inputs, axes, mesh_shape, fabric) is not None:
-                        continue
-                    shape_id = "system" if mesh_shape is None else f"{mesh_shape[0]}x{mesh_shape[1]}"
-                    cases.append(
-                        pytest.param(
-                            fabric,
-                            mesh_shape,
-                            inputs,
-                            axes,
-                            id=f"{str(fabric).split('.')[-1]}-{shape_id}-{_shape_id(inputs)}-{_axes_id(axes)}",
-                        )
+                axes = {
+                    "dtype": ttnn.bfloat16,
+                    "weight_dtype": ttnn.bfloat8_b,
+                    "layout": ttnn.TILE_LAYOUT,
+                    "variant": variant,
+                    "fp32_dest_acc_en": True,
+                    "sp_axis": sp_axis,
+                    "num_links": 2,
+                }
+                if cell_feasible(inputs, axes, mesh_shape) is not None:
+                    continue
+                shape_id = "system" if mesh_shape is None else f"{mesh_shape[0]}x{mesh_shape[1]}"
+                cases.append(
+                    pytest.param(
+                        fabric,
+                        mesh_shape,
+                        inputs,
+                        axes,
+                        id=f"{str(fabric).split('.')[-1]}-{shape_id}-{_shape_id(inputs)}-{_axes_id(axes)}",
                     )
+                )
     return cases
 
 
@@ -267,14 +256,16 @@ _ROWS_MODELS = {"kimi_k3_1": (_K31, "nope"), "glm_5_3": (_GLM, "rope_hadamard")}
 
 
 def _tp4_cell():
-    """(mesh_shape, sp_axis, topology) of a TP group of 4 on this box, Ring where it closes one, else None."""
+    """(mesh_shape, sp_axis) of a TP group of 4 on this box, a TP ring where it closes one, else None."""
     meshes = [(m, 1 - tp_axis) for m, tp_axis in ring_mock_meshes()] + [(None, sp_axis) for sp_axis in (0, 1)]
-    for topology in (ttnn.Topology.Ring, ttnn.Topology.Linear):
-        for mesh_shape, sp_axis in meshes:
-            shape = mesh_shape or system_mesh_shape()
-            axes = {"topology": topology, "sp_axis": sp_axis}
-            if shape[tp_axis_of(sp_axis)] == 4 and cell_feasible(_inputs(640, _K31), axes, mesh_shape) is None:
-                return mesh_shape, sp_axis, topology
+    meshes.sort(key=lambda m: expected_topology(tp_axis_of(m[1]), m[0]) != ttnn.Topology.Ring)  # a TP ring first
+    for mesh_shape, sp_axis in meshes:
+        shape = mesh_shape or system_mesh_shape()
+        if (
+            shape[tp_axis_of(sp_axis)] == 4
+            and cell_feasible(_inputs(640, _K31), {"sp_axis": sp_axis}, mesh_shape) is None
+        ):
+            return mesh_shape, sp_axis
     return None
 
 
@@ -282,11 +273,11 @@ def _rows_cells():
     tp4 = _tp4_cell()
     if tp4 is None:
         return []
-    mesh_shape, sp_axis, topology = tp4
-    return [pytest.param(mesh_shape, sp_axis, topology, model, id=model) for model in _ROWS_MODELS]
+    mesh_shape, sp_axis = tp4
+    return [pytest.param(mesh_shape, sp_axis, model, id=model) for model in _ROWS_MODELS]
 
 
-def _rows_axes(model, sp_axis, topology):
+def _rows_axes(model, sp_axis):
     return {
         "dtype": ttnn.bfloat16,
         "weight_dtype": ttnn.bfloat8_b,
@@ -294,18 +285,17 @@ def _rows_axes(model, sp_axis, topology):
         "variant": _ROWS_MODELS[model][1],
         "fp32_dest_acc_en": True,
         "sp_axis": sp_axis,
-        "topology": topology,
         "num_links": 2,
     }
 
 
-@pytest.mark.parametrize("mesh_shape,sp_axis,topology,model", _rows_cells())
-def test_rows_per_chip_limit(mesh_shape, sp_axis, topology, model, mesh_device):
+@pytest.mark.parametrize("mesh_shape,sp_axis,model", _rows_cells())
+def test_rows_per_chip_limit(mesh_shape, sp_axis, model, mesh_device):
     """The largest accepted size, where L1 is tightest, over the whole chunk schedule."""
     run_indexer_fused(
         _inputs(ROWS_LIMIT[model], _ROWS_MODELS[model][0]),
         mesh_device=mesh_device,
-        **_rows_axes(model, sp_axis, topology),
+        **_rows_axes(model, sp_axis),
     )
 
 
@@ -313,14 +303,14 @@ def test_rows_per_chip_limit(mesh_shape, sp_axis, topology, model, mesh_device):
 ROWS_BEYOND = {"kimi_k3_1": 10240, "glm_5_3": 8448}
 
 
-@pytest.mark.parametrize("mesh_shape,sp_axis,topology,model", _rows_cells())
-def test_rows_beyond_one_block(mesh_shape, sp_axis, topology, model, mesh_device):
+@pytest.mark.parametrize("mesh_shape,sp_axis,model", _rows_cells())
+def test_rows_beyond_one_block(mesh_shape, sp_axis, model, mesh_device):
     """Twice the one-block limit, with the row blocks left to the op (it takes the fewest that fit), over the whole
     chunk schedule."""
     run_indexer_fused(
         _inputs(ROWS_BEYOND[model], _ROWS_MODELS[model][0]),
         mesh_device=mesh_device,
-        **_rows_axes(model, sp_axis, topology),
+        **_rows_axes(model, sp_axis),
     )
 
 
@@ -328,12 +318,12 @@ def _row_block_cells():
     tp4 = _tp4_cell()
     if tp4 is None:
         return []
-    mesh_shape, sp_axis, ring_or_line = tp4
-    # Both topologies on the TP group of 4: its own (under FABRIC_CONFIG) and, where that is a ring, Linear under a
-    # fabric that does not wrap the TP axis (the op takes the topology from the fabric).
-    fabrics = {ring_or_line: FABRIC_CONFIG}
-    if ring_or_line == ttnn.Topology.Ring:
-        fabrics[ttnn.Topology.Linear] = ttnn.FabricConfig.FABRIC_2D
+    mesh_shape, sp_axis = tp4
+    # The TP group of 4 under FABRIC_CONFIG and, where that rings it, also as a line under FABRIC_2D: the ports' row-block
+    # protocol differs between the two.
+    fabrics = [FABRIC_CONFIG]
+    if expected_topology(tp_axis_of(sp_axis), mesh_shape) == ttnn.Topology.Ring:
+        fabrics.append(ttnn.FabricConfig.FABRIC_2D)
     # (model, rows per SP chip, row blocks), each against the blocks the op picks itself (one up to ROWS_LIMIT): Kimi
     # K3.1 at 5120 rows has 4 rows per A cell and 40 per TP rank (2 blocks of 2 rows; 8 blocks of 1 row, the last four
     # with none); GLM-5.3 at 3840 has 3 and 30 (2 blocks of 2 and 1 rows; 6 blocks of 1 row, the last three with
@@ -348,21 +338,25 @@ def _row_block_cells():
     ]
     return [
         pytest.param(
-            fabric, mesh_shape, sp_axis, topology, model, rows, blocks, id=f"{model}-{rows}-b{blocks}-{topology.name}"
+            fabric,
+            mesh_shape,
+            sp_axis,
+            model,
+            rows,
+            blocks,
+            id=f"{str(fabric).split('.')[-1]}-{model}-{rows}-b{blocks}",
         )
-        for topology, fabric in fabrics.items()  # one fabric at a time: the mesh reopens once
+        for fabric in fabrics  # one fabric at a time: the mesh reopens once
         for model, rows, blocks in runs
     ]
 
 
-@pytest.mark.parametrize("fabric_config,mesh_shape,sp_axis,topology,model,rows,row_blocks", _row_block_cells())
-def test_row_blocks(fabric_config, mesh_shape, sp_axis, topology, model, rows, row_blocks, mesh_device):
+@pytest.mark.parametrize("fabric_config,mesh_shape,sp_axis,model,rows,row_blocks", _row_block_cells())
+def test_row_blocks(fabric_config, mesh_shape, sp_axis, model, rows, row_blocks, mesh_device):
     """row_blocks > 1 against the row blocks the op picks (one up to ROWS_LIMIT) on the same inputs, over the chunk
     schedule: q, head weights and the cache are bit-identical (a row's arithmetic does not depend on the blocks), and
     match the reference."""
-    case = IndexerCase(
-        _inputs(rows, _ROWS_MODELS[model][0]), mesh_device=mesh_device, **_rows_axes(model, sp_axis, topology)
-    )
+    case = IndexerCase(_inputs(rows, _ROWS_MODELS[model][0]), mesh_device=mesh_device, **_rows_axes(model, sp_axis))
     for chunk in range(len(case.schedule)):
         case.load_chunk(chunk)
         before = case.read_cache()
@@ -382,12 +376,10 @@ def test_row_blocks(fabric_config, mesh_shape, sp_axis, topology, model, rows, r
 
 
 @pytest.mark.trace_region
-@pytest.mark.parametrize("fabric_config,mesh_shape,sp_axis,topology,model,rows,row_blocks", _row_block_cells()[1:2])
-def test_row_blocks_trace_replay(fabric_config, mesh_shape, sp_axis, topology, model, rows, row_blocks, mesh_device):
+@pytest.mark.parametrize("fabric_config,mesh_shape,sp_axis,model,rows,row_blocks", _row_block_cells()[1:2])
+def test_row_blocks_trace_replay(fabric_config, mesh_shape, sp_axis, model, rows, row_blocks, mesh_device):
     """A call in row blocks captured once and replayed over the chunk schedule (as test_trace_replay)."""
-    case = IndexerCase(
-        _inputs(rows, _ROWS_MODELS[model][0]), mesh_device=mesh_device, **_rows_axes(model, sp_axis, topology)
-    )
+    case = IndexerCase(_inputs(rows, _ROWS_MODELS[model][0]), mesh_device=mesh_device, **_rows_axes(model, sp_axis))
     output = case.call(row_blocks=row_blocks)
     tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
     case.call(row_blocks=row_blocks, output_tensors=list(output))
@@ -402,7 +394,7 @@ def test_row_blocks_trace_replay(fabric_config, mesh_shape, sp_axis, topology, m
         ttnn.release_trace(mesh_device, tid)
 
 
-# ---- exact-encoding regressions: NoPE, bfloat8_b weights, fp32 DEST, the fabric's TP topology, on the system mesh ----
+# ---- exact-encoding regressions: NoPE, bfloat8_b weights, fp32 DEST, on the system mesh ----
 
 REGRESSION_INPUTS = ((1, 1, 256, 1792), (1536, 4096))  # Kimi K3.1 dims, 256 rows per SP chip (row encodings stay < 256)
 _REGRESSION_AXES = dict(
@@ -560,8 +552,9 @@ def _unfused_chain(case, chunk, cache):
     kv, valid = case.schedule[chunk]
     tp, sp, rope = case.tp_axis, case.sp_axis, case.tt_rope is not None
     ckc = case.compute_kernel_config
+    topology = expected_topology(tp, case.mesh_shape, ttnn.get_fabric_config(case.mesh))
     k = ttnn.experimental.matmul_reduce_scatter_prefill(
-        case.tt_hidden, case.tt_wk, cluster_axis=tp, scatter_dim=-1, topology=case.topology, num_links=case.num_links
+        case.tt_hidden, case.tt_wk, cluster_axis=tp, scatter_dim=-1, topology=topology, num_links=case.num_links
     )
     k = ttnn.all_gather(k, dim=3, cluster_axis=tp)
     k = ttnn.layer_norm(
@@ -605,7 +598,7 @@ def _unfused_chain(case, chunk, cache):
         case.tt_weights_proj,
         cluster_axis=tp,
         scatter_dim=-2,
-        topology=case.topology,
+        topology=topology,
         num_links=case.num_links,
     )
     return q, weights

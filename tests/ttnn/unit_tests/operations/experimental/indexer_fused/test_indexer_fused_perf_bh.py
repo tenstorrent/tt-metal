@@ -7,8 +7,8 @@ The sparse MLA indexer stem of Kimi K3.1 (NoPE) and GLM-5.3 (interleaved RoPE + 
 (bfloat8_b wk / wq_b, HiFi2, fp32 DEST), the whole box as a TP group of 4 (1x4, 2 links), the fabric opened at each
 model's production packet payload. At the rows per SP chip of five 4x4-stage chunks: 2560 tokens (640 rows, also the
 8x4 at 5120), 10240 (_10k: 2560 rows), 512 (_512: 128 rows), and in the row blocks the op picks, 20480 (_20k: 5120
-rows; one block for Kimi K3.1, more for GLM-5.3) and 40960 (_40k: 10240 rows, more than one block for both). On the TP ring (FABRIC_2D_TORUS_XY, topology=Ring) and on
-the TP line (FABRIC_2D, topology=Linear: the 4x4 prefill stage's TP axis). Each case: an eager call (compile; outputs
+rows; one block for Kimi K3.1, more for GLM-5.3) and 40960 (_40k: 10240 rows, more than one block for both). On the TP ring (FABRIC_2D_TORUS_XY) and on
+the TP line (FABRIC_2D: the 4x4 prefill stage's TP axis). Each case: an eager call (compile; outputs
 and cache write checked), one traced call, one discarded replay, then REPLAYS back-to-back replays in one real-time
 profiler window; the gate is the median device time of the op's program (the slowest device per replay) at most
 MARGIN above the case's expected time. It fails only on a regression: a box faster than the one the numbers come from
@@ -46,12 +46,14 @@ PERF_CASES = {
     for name, ((hs, q, n), variant, model) in MODELS.items()
     for suffix, rows in CHUNK_ROWS.items()
 }
-TOPOLOGIES = {
-    "ring": (ttnn.FabricConfig.FABRIC_2D_TORUS_XY, ttnn.Topology.Ring),
-    "line": (ttnn.FabricConfig.FABRIC_2D, ttnn.Topology.Linear),
+# The fabric per TP group shape: the 1x4 TP group rings under FABRIC_2D_TORUS_XY and is a line under FABRIC_2D (the op
+# takes the topology from the fabric).
+FABRICS = {
+    "ring": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
+    "line": ttnn.FabricConfig.FABRIC_2D,
 }
 
-# Expected device time [ns] per (topology, case): medians of back-to-back traced replays on a QuietBox 2. The 640-row
+# Expected device time [ns] per (ring / line, case): medians of back-to-back traced replays on a QuietBox 2. The 640-row
 # ring cases from the CI QuietBox 2; the others the slowest median of three runs on another QuietBox 2 (the 640-row ring
 # cases matched CI there within 1%). Cases without an entry measure and skip.
 EXPECTED_NS = {
@@ -152,15 +154,15 @@ def gate(label, median_ns, durations, expected_ns):
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
 @pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
 @pytest.mark.parametrize(
-    "topology, case_name, device_params",
+    "tp, case_name, device_params",
     [
-        pytest.param(topology, name, perf_device_params(case[2], fabric), id=f"{topology}-{name}")
-        for topology, (fabric, _) in TOPOLOGIES.items()
+        pytest.param(tp, name, perf_device_params(case[2], fabric), id=f"{tp}-{name}")
+        for tp, fabric in FABRICS.items()
         for name, case in PERF_CASES.items()
     ],
     indirect=["device_params"],
 )
-def test_indexer_fused_perf(mesh_device, topology, case_name):
+def test_indexer_fused_perf(mesh_device, tp, case_name):
     require_realtime_profiler("indexer_fused perf checks")
     inputs, variant, model = PERF_CASES[case_name]
     payload = ttnn._ttnn.fabric.get_tt_fabric_max_payload_size_bytes()
@@ -175,7 +177,6 @@ def test_indexer_fused_perf(mesh_device, topology, case_name):
         variant=variant,
         fp32_dest_acc_en=True,
         sp_axis=0,
-        topology=TOPOLOGIES[topology][1],
         num_links=2,
         mesh_device=mesh_device,
     )
@@ -191,7 +192,7 @@ def test_indexer_fused_perf(mesh_device, topology, case_name):
 
     check(case.call(), "eager")  # compile + program cache
 
-    label = f"qb2 {topology} {case_name} (fabric payload {payload} B)"
+    label = f"qb2 {tp} {case_name} (fabric payload {payload} B)"
     median_ns, durations, traced = traced_device_ns(mesh_device, case.call)
     check(traced, "traced")
-    gate(label, median_ns, durations, EXPECTED_NS.get((topology, case_name)))
+    gate(label, median_ns, durations, EXPECTED_NS.get((tp, case_name)))

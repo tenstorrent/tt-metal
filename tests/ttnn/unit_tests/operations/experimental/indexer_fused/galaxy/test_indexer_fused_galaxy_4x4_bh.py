@@ -10,8 +10,8 @@ run_galaxy_4x4.sh picks the layout through TT_MESH_GRAPH_DESC_PATH, one pytest p
               leaves its ring links unused: the tray half covers it)
 Each cell is one model at the stage's 2560-token chunk (640 rows per SP chip, four TP groups of four side by side),
 SP on either axis, production precision and fabric packet payload:
-- test_galaxy_4x4: the TP topology the fabric gives (the op picks it: Ring where the fabric wraps the TP axis, else
-  Linear). Accuracy over the chunk schedule, then
+- test_galaxy_4x4: accuracy over the chunk schedule (the TP topology is the fabric's: a ring where it wraps the TP
+  axis, else a line), then
   a captured trace replayed and checked; the device time of back-to-back replays is logged as INDEXER-FUSED-PERF where
   the real-time profiler is active (no gate yet).
 - test_galaxy_4x4_row_blocks: the layout's last fabric's cells at the 40960-token chunk (10240 rows per SP chip, more
@@ -69,7 +69,7 @@ _NO_LAYOUT = pytest.mark.skip(reason="needs TT_MESH_GRAPH_DESC_PATH naming a 4x4
 
 
 def _cells(last_fabric_only=False):
-    """The current layout's cells: each fabric, model and SP axis, with the TP topology the fabric gives."""
+    """The current layout's cells: each fabric, model and SP axis."""
     name, fabrics = LAYOUTS.get(_LAYOUT, ("none", LAYOUTS[("RING", "RING")][1]))
     if last_fabric_only:
         fabrics = fabrics[-1:]
@@ -78,8 +78,6 @@ def _cells(last_fabric_only=False):
     for fabric in fabrics:
         for model, (_, variant) in MODELS.items():
             for sp_axis in (0, 1):
-                wraps = tp_axis_of(sp_axis) in FABRIC_WRAP_AXES[fabric]
-                topology = ttnn.Topology.Ring if wraps else ttnn.Topology.Linear
                 axes = {
                     "dtype": ttnn.bfloat16,
                     "weight_dtype": ttnn.bfloat8_b,
@@ -87,7 +85,6 @@ def _cells(last_fabric_only=False):
                     "variant": variant,
                     "fp32_dest_acc_en": True,
                     "sp_axis": sp_axis,
-                    "topology": topology,
                     "num_links": 2,
                 }
                 cases.append(
@@ -98,7 +95,7 @@ def _cells(last_fabric_only=False):
                         model,
                         axes,
                         marks=marks,
-                        id=f"{name}-{str(fabric).split('.')[-1]}-{model}-sp{sp_axis}-{topology.name.lower()}",
+                        id=f"{name}-{str(fabric).split('.')[-1]}-{model}-sp{sp_axis}",
                     )
                 )
     return cases
@@ -122,10 +119,8 @@ def test_galaxy_4x4(fabric_config, fabric_payload, mesh_shape, model, axes, mesh
         case.check(case.call(), chunk, before)
     case.load_chunk(0)
     before = case.read_cache()
-    what = (
-        f"galaxy 4x4 {LAYOUTS[_LAYOUT][0]} {str(fabric_config).split('.')[-1]} sp{axes['sp_axis']} "
-        f"tp-{axes['topology'].name.lower()} {model}"
-    )
+    tp = "ring" if tp_axis_of(axes["sp_axis"]) in FABRIC_WRAP_AXES[fabric_config] else "linear"
+    what = f"galaxy 4x4 {LAYOUTS[_LAYOUT][0]} {str(fabric_config).split('.')[-1]} sp{axes['sp_axis']} tp-{tp} {model}"
     if not ttnn.device.IsProgramRealtimeProfilerActive():
         tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
         traced = case.call()
