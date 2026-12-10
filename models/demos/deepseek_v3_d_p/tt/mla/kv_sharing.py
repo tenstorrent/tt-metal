@@ -9,8 +9,10 @@ own index when it computes and caches its KV, another (earlier) layer's when it 
 has no KV branch of its own (no ``kv_a_proj_with_mqa`` / ``kv_a_layernorm``).
 
 Prefill keeps one cache slot per layer, consumers included (the decode KV table has a row per layer). Per chunk, the
-source layer packs its chunk's KV rows in the cache's storage format into a *KV record* and writes its own slot from
-it; every consumer writes the same record into its own slot and attends over that slot. A consumer on a later pipeline
+source layer writes its own slot and packs the same chunk's KV rows, in the cache's storage format, into a *KV record*;
+every consumer writes that record into its own slot and attends over that slot. A cache with an export copy
+(``MlaKvCache.export``) gets export rows from KV owners only; the migration table publishes a consumer's at its
+source's. A consumer on a later pipeline
 stage than its source receives the record across each stage boundary in between, after the activation, as the top-k
 indices travel (``kv_record_crosses``).
 

@@ -12,10 +12,10 @@ It does not subclass ``GLM53Adapter``: that class's defaults name GLM's checkpoi
 trace, PCC bars and checkpoint key layout, and every one of them would apply here without an error.
 
 ``check_binding`` accepts the 4x4 tray-half stage with SP on axis 0 only, and only the layers of one of the two stages
-of one Galaxy (``is_galaxy_stage``): [0, c) or [c, 72) for a cut 0 < c < 72, by default 36 (the runner's even split;
-``PREFILL_PP_LAYER_COUNTS`` moves it). It validates the stage's chunk and KV window, the KV-sharing schedule, and its
-DRAM footprint against the chips' banks. ``allocate_kv_cache`` is the shared DSA one (one KVPE slot per layer,
-KV-sharing consumers included).
+of one Galaxy (``is_galaxy_stage``): [0, c) or [c, 72) for a cut 0 < c < 72. The manifest's ``PREFILL_PP_LAYER_COUNTS``
+sets the cut, 35 (layer 35, the KV source, on stage 1 with all its consumers); an exported value overrides it. It
+validates the stage's chunk and KV window, the KV-sharing schedule, and its DRAM footprint against the chips' banks.
+``allocate_kv_cache`` is the shared DSA one (one KVPE slot per layer, KV-sharing consumers included).
 
 Select it with ``PREFILL_MODEL=mistral_large_4``.
 """
@@ -110,6 +110,14 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
 
         return MlaKvCacheFormat.SCALED_FP8
 
+    def kv_export_format(self, cache_format):
+        """Decode (tt-blaze's Mistral Large 4 migration spec) imports bf16 ROW_MAJOR 576-wide rows
+        (``scaled_fp8_kv_cache=False``), so a scaled-FP8 prefill carries a bf16 export copy (user decision,
+        tt_metal_tracker-5nmd.2.14: convert on the prefill export side, decode imports as-is)."""
+        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
+
+        return MlaKvCacheFormat.BF16_RM if cache_format == MlaKvCacheFormat.SCALED_FP8 else None
+
     # ------------------------------------------------------------------
     # Binding a stage
     # ------------------------------------------------------------------
@@ -146,8 +154,8 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
             raise ValueError(
                 f"{what}: layers [{params.first_layer_idx}, {last_layer}) are not a stage this model runs: it runs as "
                 f"two {STAGE_MESH_SHAPE[0]}x{STAGE_MESH_SHAPE[1]} stages on one Galaxy, one a tray half, layers [0, c) "
-                f"and [c, {model_layers}) for a cut 0 < c < {model_layers} (PREFILL_PP_LAYER_COUNTS; default "
-                f"{model_layers // 2})"
+                f"and [c, {model_layers}) for a cut 0 < c < {model_layers} (PREFILL_PP_LAYER_COUNTS; the manifest "
+                "sets the default)"
             )
 
         # A chip's KV rows of one chunk are whole DRAM-bank runs: chunk / sp / tp tokens, in 32-token blocks.
@@ -166,7 +174,7 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
         kv_sharing.check_kv_schedule(hf_config)
 
         cache_format = self.resolve_sparse_kv_cache_format(params.sparse_kv_cache_format)
-        need = stage_dram(hf_config, params, cache_format, dram.count)
+        need = stage_dram(hf_config, params, cache_format, dram.count, self.kv_export_format(cache_format))
         users = self.kv_cache_slots(params)
         mib = lambda n: f"{n / 2**20:.0f} MiB"  # noqa: E731
         summary = (

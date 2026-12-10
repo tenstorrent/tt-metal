@@ -4,8 +4,9 @@
 
 """Host-only tests of Mistral Large 4's stage layout (no device, no weights): 4x4 tray-half stages, [LINE, RING], SP on
 the line (axis 0) and TP on the ring, two a Galaxy. The model runs one layout: the manifest (mistral_large_4_4x4.json)
-on one Galaxy (pipeline_prefill_intragalaxy_2x4x4_sp1_mgd.textproto), 2 stages split by compute_layer_split: 36 layers
-each by default, or at any cut PREFILL_PP_LAYER_COUNTS sets (the stage-balance cuts 34 and 35 are checked).
+on one Galaxy (pipeline_prefill_intragalaxy_2x4x4_sp1_mgd.textproto), 2 stages split by compute_layer_split at the
+manifest's PREFILL_PP_LAYER_COUNTS (cut 35), or at any cut an exported PREFILL_PP_LAYER_COUNTS sets (cuts 34 and 36 are
+checked).
 
 Each stage must bind (MistralLarge4Adapter.check_binding), DRAM capacity included (mistral_large_4_capacity.py). The
 expected splits, stage roles and user counts are written out by hand.
@@ -85,11 +86,9 @@ def _device_topologies(mgd: Path) -> list:
 
 
 def _split(num_stages: int, layer_counts, monkeypatch) -> list:
-    """The runner's split: the even default, or ``layer_counts`` as PREFILL_PP_LAYER_COUNTS."""
-    if layer_counts is None:
-        monkeypatch.delenv("PREFILL_PP_LAYER_COUNTS", raising=False)
-    else:
-        monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", layer_counts)
+    """The runner's split: ``layer_counts`` exported as PREFILL_PP_LAYER_COUNTS, or None for the manifest's (the runner
+    applies the manifest's env under any exported value)."""
+    monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", layer_counts or _manifest_env()["PREFILL_PP_LAYER_COUNTS"])
     return compute_layer_split(
         NUM_LAYERS, num_stages, get_adapter("mistral_large_4").layer_split_boundaries(NUM_LAYERS)
     )
@@ -102,10 +101,11 @@ def _split(num_stages: int, layer_counts, monkeypatch) -> list:
 # (index_takers), and layer 35's KV record when consumers 39..71 lie past a cut above it (kv_roles: per stage, whether
 # it takes the record, whether it hands it on).
 LAYOUTS = [
+    # The default: layer 35 (the KV source) runs a full indexer and sits on stage 1 with all its consumers, so the
+    # activation alone crosses.
+    pytest.param(ONE_GALAXY_MGD, None, [(0, 35), (35, 37)], [], [(False, False), (False, False)], id="cut-35-default"),
     # Layer 36 runs a full indexer; the record of source 35 crosses to consumers 39..71.
-    pytest.param(ONE_GALAXY_MGD, None, [(0, 36), (36, 36)], [], [(False, True), (True, False)], id="cut-36-default"),
-    # Layer 35 (the KV source) runs a full indexer and moves to stage 1 with all its consumers: the activation alone.
-    pytest.param(ONE_GALAXY_MGD, "35,37", [(0, 35), (35, 37)], [], [(False, False), (False, False)], id="cut-35"),
+    pytest.param(ONE_GALAXY_MGD, "36,36", [(0, 36), (36, 36)], [], [(False, True), (True, False)], id="cut-36"),
     # Layer 34 reuses the top-k in flight after layer 33, which crosses; the record does not.
     pytest.param(ONE_GALAXY_MGD, "34,38", [(0, 34), (34, 38)], [34], [(False, False), (False, False)], id="cut-34"),
 ]
@@ -196,16 +196,18 @@ def test_the_kv_of_more_users_is_the_kv_of_one_times_the_users():
 @pytest.mark.parametrize(
     "split, max_users",
     [
-        # Stage 0 carries the embedding, so at cut 36 no stage of its layout fits fewer users.
-        pytest.param([(0, 36), (36, 36)], [5, 5], id="cut-36"),
-        # Moving the cut down frees stage 0 a user slot; stage 1's three more layers still fit its five.
-        pytest.param([(0, 35), (35, 37)], [6, 5], id="cut-35"),
-        pytest.param([(0, 34), (34, 38)], [6, 5], id="cut-34"),
+        # The KVPE cache's bf16 export copy (decode's rows, tt_metal_tracker-5nmd.2.14) binds every cut at two users:
+        # without it cut 35 fits [6, 5], cut 36 [5, 5].
+        pytest.param([(0, 36), (36, 36)], [2, 2], id="cut-36"),
+        pytest.param([(0, 35), (35, 37)], [2, 2], id="cut-35-default"),
+        pytest.param([(0, 34), (34, 38)], [2, 2], id="cut-34"),
     ],
 )
 def test_users_that_fit_each_stage_at_the_1m_window(split, max_users):
     got = [
-        stage_dram(ML4, _params(first, count), MlaKvCacheFormat.SCALED_FP8, 8).max_users(BLACKHOLE_DRAM.bytes_per_bank)
+        stage_dram(
+            ML4, _params(first, count), MlaKvCacheFormat.SCALED_FP8, 8, export_format=MlaKvCacheFormat.BF16_RM
+        ).max_users(BLACKHOLE_DRAM.bytes_per_bank)
         for first, count in split
     ]
     assert got == max_users
@@ -215,14 +217,16 @@ def test_users_that_fit_each_stage_at_the_1m_window(split, max_users):
 @pytest.mark.parametrize(
     "first, count, overrides, message",
     [
+        # The default cut's stage 1 fits two (each cut's counts: test_users_that_fit_each_stage_at_the_1m_window).
         pytest.param(
-            0, 36, dict(num_users=6), "for 6 user slot\\(s\\) .* predicted to fit 5 user slot", id="2x36-6-users"
+            35,
+            37,
+            dict(num_users=3),
+            "for 3 user slot\\(s\\) .* predicted to fit 2 user slot",
+            id="cut-35-stage1-3-users",
         ),
-        pytest.param(36, 36, dict(num_users=6), "predicted to fit 5 user slot", id="2x36-stage1-6-users"),
-        # The guard holds at a moved cut: stage 1 of cut 34 (38 layers) fits five.
-        pytest.param(34, 38, dict(num_users=6), "predicted to fit 5 user slot", id="cut-34-stage1-6-users"),
         pytest.param(
-            0, 36, dict(chunk_size=5120), "measured at chunks up to 2560 tokens", id="chunk-larger-than-measured"
+            0, 35, dict(chunk_size=5120), "measured at chunks up to 2560 tokens", id="chunk-larger-than-measured"
         ),
     ],
 )

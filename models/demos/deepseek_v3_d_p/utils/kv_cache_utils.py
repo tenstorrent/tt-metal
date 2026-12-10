@@ -143,10 +143,25 @@ class MlaKvCache:
     format: MlaKvCacheFormat
     storage: ttnn.Tensor
     geometry: MlaKvCacheGeometry
+    # The rows as the decode side imports them, when its format differs from this cache's: a BF16_RM copy of a
+    # scaled-FP8 cache, slot for slot and layer for layer. Every write of scaled-FP8 fields also writes their
+    # dequantized values here (``export_fields``), so the migration table can publish these rows instead.
+    export: "MlaKvCache | None" = None
 
     def __post_init__(self) -> None:
         if self.format == MlaKvCacheFormat.SCALED_FP8:
             self.geometry.validate_scaled()
+        if self.export is not None:
+            if (self.format, self.export.format) != (MlaKvCacheFormat.SCALED_FP8, MlaKvCacheFormat.BF16_RM):
+                raise ValueError(
+                    f"an export copy converts a scaled_fp8 cache to bf16_rm, not {self.format} to {self.export.format}"
+                )
+            rows, export_rows = tuple(self.storage.shape)[:-1], tuple(self.export.storage.shape)[:-1]
+            if self.export.geometry != self.geometry or export_rows != rows:
+                raise ValueError(
+                    f"export copy {tuple(self.export.storage.shape)} must hold the same slots, layers and rows as "
+                    f"its cache {tuple(self.storage.shape)}"
+                )
         dtype = self.format.storage_dtype
         layout = self.format.storage_layout
         width = self.format.storage_width(self.geometry)
@@ -215,6 +230,30 @@ class MlaKvCache:
         if rope_rm is not rope:
             ttnn.deallocate(rope_rm)
         return packed
+
+    @property
+    def migrated(self) -> "MlaKvCache":
+        """The cache whose rows the migration table publishes: the export copy when there is one."""
+        return self.export if self.export is not None else self
+
+    def pack_fields(self, fields: tuple[ttnn.Tensor, ...]) -> ttnn.Tensor:
+        """Pack the split fields a fused cache write takes (``prepare_scaled_fp8_inputs`` with row-major RoPE for
+        scaled FP8, ``(latent, rope)`` otherwise) into one physical row, as ``pack`` would from logical values."""
+        if self.format == MlaKvCacheFormat.SCALED_FP8:
+            return ttnn.experimental.deepseek_prefill.pack_scaled_fp8_kv_cache(*fields)
+        return self.pack(*fields)
+
+    def export_fields(
+        self, latent_fp8: ttnn.Tensor, scales: ttnn.Tensor, rope: ttnn.Tensor
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """The (latent, RoPE) split write of the export copy for scaled-FP8 fields: the latent dequantized as the
+        cache stores it (FP8 times its power-of-two block scale, exact in BF16), the RoPE as it is; both TILE, as the
+        BF16 split write takes them. Returns new tensors the caller deallocates (the RoPE only when converted)."""
+        latent = ttnn.experimental.deepseek_prefill.per_token_cast_back(latent_fp8, scales, output_dtype=ttnn.bfloat16)
+        latent_tiled = ttnn.to_layout(latent, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(latent)
+        rope_tiled = rope if rope.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(rope, ttnn.TILE_LAYOUT)
+        return latent_tiled, rope_tiled
 
     def unpack_host(self, physical: torch.Tensor) -> torch.Tensor:
         """Decode host physical rows into logical BF16 [latent || RoPE] values."""
@@ -483,7 +522,9 @@ def populate_kv_chunk_address_table_block_cyclic(
             linear chip row*tp + col owns tokens [seq_chunk*C + row*(C/sp) + col*(C/sp/tp), +C/sp/tp)
             for C = chunk_size_global.
         alias_rows: {alias table row: source table row}; each alias gets every location its source does.
-            Decode MTP levels that share one KV cache read level 1's rows this way. None = no aliases.
+            Decode MTP levels that share one KV cache read level 1's rows this way (rows past the cache's), and
+            Mistral Large 4's KV-sharing consumers read their source layer's export rows (rows the cache holds
+            but never writes: their own slabs keep their addresses and are left unpublished). None = no aliases.
         chunk_size_global: the block-cyclic period, i.e. the prefill chunk size the cache was written
             with (update_padded_kv_cache places each chunk's C/sp tokens on every SP row). 5120 by
             default; a 4x4 stage runs 2560.
@@ -504,6 +545,7 @@ def populate_kv_chunk_address_table_block_cyclic(
         return layer_rows[dense_layer]
 
     aliases_of = {}
+    alias_rows_set = set(alias_rows or ())
     for alias, source in (alias_rows or {}).items():
         aliases_of.setdefault(source, []).append(alias)
 
@@ -579,7 +621,8 @@ def populate_kv_chunk_address_table_block_cyclic(
                                     location.noc_addr = (curr_bank_id << 32) | (dram_bank_base_addr + curr_bank_offset)
                                     location.size_bytes = chunk_size_bytes
                                     location.device_group_index = group_idx
-                                    lookup_table.set(table_row, position, slot, location, config_id)
+                                    if table_row not in alias_rows_set:
+                                        lookup_table.set(table_row, position, slot, location, config_id)
                                     for alias in aliases:
                                         lookup_table.set(alias, position, slot, location, config_id)
 

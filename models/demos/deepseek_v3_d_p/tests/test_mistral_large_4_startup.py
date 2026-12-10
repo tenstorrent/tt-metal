@@ -304,7 +304,7 @@ def _device_params() -> dict:
     [
         # First stage: embedding, dense layer 0, MoE layer 1 (full indexers, own KV).
         pytest.param(0, 2, False, id="layers0-1"),
-        # Layer 2 is not in the prepared cache: refused before anything is loaded.
+        # Layer 2's tensors unlinked from this test's view of the cache: refused before anything is loaded.
         pytest.param(0, 3, True, id="layers0-2-incomplete"),
     ],
 )
@@ -323,6 +323,11 @@ def test_runtime_start_up_from_the_prepared_cache(
     hf_config = adapter.load_hf_config()
     params = _stage_params(cache, first_layer, num_layers)
     if refused:
+        # The prepared cache holds every layer, so make the stage's last layer missing from the linked view.
+        missing = list(cache.glob(f"layer_{first_layer + num_layers - 1}.*"))
+        assert missing
+        for f in missing:
+            f.unlink()
         with expect_error(RuntimeError, "is not complete"):
             adapter.build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
         return

@@ -8,7 +8,8 @@ A stage's chips hold, per DRAM bank (``StageDram``):
 * ``weights``: the stage's layers as the TTNN weight cache stores them (bytes per chip of each layer kind, measured),
   the MoE block's head weights each MoE layer loads from the checkpoint at start-up (router and shared expert), and on
   the first stage the embedding. The last prefill stage builds no final norm or LM head (the model has no MTP).
-* ``kv_per_user``: one user's KVPE slot on every layer (KV-sharing consumers included) and indexer-key slot on every
+* ``kv_per_user``: one user's KVPE slot on every layer (KV-sharing consumers included), the same in the KVPE cache's
+  export copy (decode's bf16 rows, ``MlaKvCache.export``) when it has one, and indexer-key slot on every
   full-indexer layer, from the caches' row formats (``allocate_dsa_kv_caches``).
 * ``runtime``: what a built and compiled runtime holds besides weights and caches (forward and CCL buffers; not broken
   down), which grows with the KV window.
@@ -182,9 +183,10 @@ def _runtime_bytes_per_bank(max_seq_len: int, num_layers: int) -> int:
     return per_window + (num_layers - _RUNTIME_LAYERS) * _RUNTIME_BYTES_PER_BANK_PER_LAYER
 
 
-def stage_dram(config, params, cache_format, num_banks: int) -> StageDram:
+def stage_dram(config, params, cache_format, num_banks: int, export_format=None) -> StageDram:
     """What the stage ``params`` (its layers, window and mesh) needs per DRAM bank, a chip's bytes spread evenly over
-    its ``num_banks`` banks; ``cache_format`` is the KVPE cache's. See the module docstring for each part."""
+    its ``num_banks`` banks; ``cache_format`` is the KVPE cache's, ``export_format`` its export copy's (decode's row
+    format, one slot per layer as the cache), if it has one. See the module docstring for each part."""
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
 
     if params.chunk_size > MEASURED_CHUNK_SIZE:
@@ -202,6 +204,8 @@ def stage_dram(config, params, cache_format, num_banks: int) -> StageDram:
     tokens_per_chip = params.max_seq_len // (params.sp_factor * tp)
     full_layers = full_indexer_rank(config, layers.stop) - full_indexer_rank(config, layers.start)
     kv_row = params.num_layers * kvpe_row_bytes(config, cache_format)
+    if export_format is not None:
+        kv_row += params.num_layers * kvpe_row_bytes(config, export_format)
     index_row = full_layers * _row_bytes(config.index_head_dim, "bfloat8_b", tile=True)
     return StageDram(
         weights=-(-weights // num_banks),
