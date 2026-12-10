@@ -104,7 +104,7 @@
 #include "llk_lib/vec/softplus.h"
 #include "llk_lib/vec/square.h"
 #include "llk_lib/vec/tanh.h"
-#include "llk_lib/vec/bf16_accuracy.h" // VecAccuracy::Bf16 of exp and silu
+#include "llk_lib/vec/bf16_accuracy.h" // VecAccuracy::Bf16 of exp, silu and softplus
 
 namespace llk::llk_lib
 {
@@ -323,7 +323,7 @@ inline __attribute__((always_inline)) void vec_function_face([[maybe_unused]] Sc
     if constexpr (P.accuracy == VecAccuracy::Bf16)
     {
         static_assert(P.dest_fp32 && !fast, "Bf16 accuracy: the exact form on a 32-bit Dest");
-        vec_bf16_accuracy_face<P.function, P.scale != vec_fp32_one, n>(vec_bf16_of(P.scale));
+        vec_bf16_accuracy_face<P.function, P.scale != vec_fp32_one, n>(vec_bf16_of(P.scale), scalars...);
     }
     else if constexpr (P.function == VecFunction::Silu)
     {

@@ -9,7 +9,7 @@
 //
 //   accepts   acc in Dest, in BF16 or, with a 32-bit Dest, FP32 (dest_format_for), in 32x32 tiles; a function, in a
 //             form and on a region it has (vec_has_form, vec_has_region), with the input clamping that form has and
-//             a scale only for exp; Bf16 accuracy only for exp and silu, Exact, on a 32-bit Dest; driven from math or pack
+//             a scale only for exp; Bf16 accuracy only for exp, silu and softplus, Exact, on a 32-bit Dest; driven from math or pack
 //   options   the SFPU reads and writes Dest in the Dest format; the result is acc itself
 //   work      the tile grid and the tile geometry
 //   plan      the function, its form and region, the scale, the accuracy, the Dest mode
@@ -83,16 +83,16 @@ constexpr bool vec_has_clamping(VecFunction f, VecForm form, bool clamp_input)
 }
 
 /// Whether function f in the form and on the region takes the accuracy asked for on a Dest of the format
-/// (ext.vec_accuracy_modifier). DestFormat: every function. Bf16: the 16-bit Dest's body run on a 32-bit Dest, which
-/// exp (the replayed exp_21f) and silu (exp_21f and one Newton step) have in their exact form, on the regions their
-/// per-face body walks (not exp's half-face body).
+/// (ext.vec_accuracy_modifier). DestFormat: every function. Bf16: LLK 1.0's bf16 body run on a 32-bit Dest, which
+/// exp (the replayed exp_21f), silu (exp_21f and one Newton step) and softplus (1.0's u = exp(-a) body) have in their
+/// exact form, on the regions their per-face body walks (not exp's half-face body).
 constexpr bool vec_has_accuracy(VecFunction f, VecForm form, VecRegion region, VecAccuracy accuracy, DataFormat dest_format)
 {
     if (accuracy == VecAccuracy::DestFormat)
     {
         return true;
     }
-    return (f == VecFunction::Exp || f == VecFunction::Silu) && form == VecForm::Exact && region != VecRegion::LeftFacesEvenColumns &&
+    return (f == VecFunction::Exp || f == VecFunction::Silu || f == VecFunction::Softplus) && form == VecForm::Exact && region != VecRegion::LeftFacesEvenColumns &&
            is_32bit_format(dest_format);
 }
 

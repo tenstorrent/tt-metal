@@ -59,8 +59,9 @@ enum class VecRegion : std::uint32_t
 enum class VecAccuracy : std::uint32_t
 {
     DestFormat, ///< as accurate as the Dest format holds: the bf16 arithmetic in a 16-bit Dest, the fp32 one in a 32-bit Dest
-    Bf16        ///< the 16-bit Dest's arithmetic (exp_21f, one Newton step) in a 32-bit Dest, the fp32 result stored
-                ///< unrounded: bf16-accurate, faster. exp and silu, Exact form, on a Float32 Dest only
+    Bf16        ///< LLK 1.0's bf16 arithmetic (exp_21f, one Newton step; softplus's u = exp(-a) body) in a 32-bit Dest,
+                ///< the fp32 result stored unrounded: bf16-accurate, faster. exp, silu and softplus, Exact form, on a
+                ///< Float32 Dest only
 };
 
 } // namespace llk
