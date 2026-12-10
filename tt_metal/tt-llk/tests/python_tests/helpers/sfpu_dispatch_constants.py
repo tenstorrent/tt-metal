@@ -23,10 +23,9 @@ sfpu_domains.
 
 import struct
 
-# exp_with_base(x) = exp(EXP_WITH_BASE_SCALE * x): EXP_WITH_BASE_SCALE_FP32 in sfpu_operations.h.
-# 257/512 = 0.5 * (1 + 2^-8), fp32 0x3F008000: exact in fp32 but not in bf16, so a kernel that
-# drops the scale's low 16 bits computes exp(0.5 x), up to 2 % off the golden at |x| = 10.
-EXP_WITH_BASE_SCALE = 0.501953125
+# exp_with_base(x) = exp(EXP_WITH_BASE_SCALE * x), base e^0.5: EXP_WITH_BASE_SCALE_FP32
+# in sfpu_operations.h.
+EXP_WITH_BASE_SCALE = 0.5
 
 # Comparison ops (UnaryGt/Lt/Ge/Le/Eq/Ne) compare x against this.
 UNARY_COMP_THRESHOLD = 0.5

@@ -3279,11 +3279,13 @@ class UnarySFPUGolden:
         return self._elementwise_result(torch.exp2(input_tensor), x)
 
     def _exp_with_base(self, x):
-        # Matches the dispatch: calculate_exponential with SCALE_EN and the fp32 scale
-        # EXP_WITH_BASE_SCALE, i.e. exp(s * x). The kernel forms s * x in fp32, so the
-        # golden does not round it to a 16-bit Dest's dtype before the exp (s is not exact
-        # in bf16, and neither is the product): it computes in fp64 and rounds once.
-        return self._in_fp64(x, lambda t: torch.exp(EXP_WITH_BASE_SCALE * t))
+        # Matches the dispatch: calculate_exponential with SCALE_EN and an fp32
+        # scale of EXP_WITH_BASE_SCALE (0.5), i.e. exp(0.5 * x). 0.5 is exact in bf16, so
+        # the only error versus this golden is the shared exp approximation itself.
+        input_tensor = self._work_tensor(x)
+        return self._elementwise_result(
+            torch.exp(EXP_WITH_BASE_SCALE * input_tensor), x
+        )
 
     def _call_tile_structural(
         self,

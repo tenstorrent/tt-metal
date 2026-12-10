@@ -1690,9 +1690,9 @@ class IS_MAX_OP(TemplateParameter):
 class SFPU_SCALE_EN(TemplateParameter):
     """Compile-time SCALE_EN flag for SFPU kernels that optionally pre-scale their input.
 
-    Pairs with ``SFPU_UNARY_SCALAR``, which carries the scale itself. Kernels in the
-    exp family take the scale as a *bfloat16* bit pattern (e.g. 0x3F80 for 1.0f,
-    ``p_sfpu::kCONST_1_FP16B``), not an fp32 one.
+    Pairs with ``SFPU_UNARY_SCALAR``, which carries the scale itself. The SDPA exp
+    kernels that use it take the scale as a *bfloat16* bit pattern (e.g. 0x3F80 for 1.0f,
+    ``p_sfpu::kCONST_1_FP16B``); calculate_exponential takes an fp32 one.
     """
 
     scale_en: bool = False

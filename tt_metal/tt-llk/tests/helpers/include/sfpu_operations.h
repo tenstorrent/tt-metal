@@ -137,11 +137,11 @@
 namespace ckernel::sfpu
 {
 
-// exp_with_base's scale, 0.501953125 (base b = e^0.501953125), as fp32: the calculate call
-// multiplies the input by it on the accurate paths, and exp_init bakes it into the approximate
-// paths' constants. Its low 16 bits are not zero, so the test fails if a path drops them.
-// Mirrored as EXP_WITH_BASE_SCALE in sfpu_dispatch_constants.py, which the golden reads.
-constexpr std::uint32_t EXP_WITH_BASE_SCALE_FP32 = 0x3F008000u;
+// exp_with_base's scale, 0.5 (base b = e^0.5), as fp32: the calculate call multiplies the
+// input by it on the accurate paths, and exp_init bakes it into the approximate paths'
+// constants. Mirrored as EXP_WITH_BASE_SCALE in sfpu_dispatch_constants.py, which the golden
+// reads. test_sfpu_exp_scaled.py covers scales that are not exact in bf16.
+constexpr std::uint32_t EXP_WITH_BASE_SCALE_FP32 = 0x3F000000u;
 
 // The approximate clamp path of calculate_exponential is hand-unrolled for 8 rows and
 // ignores ITERATIONS (tt-llk#1486), so its callers run it per face over all four faces.
@@ -960,8 +960,8 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
             VectorMode::RC);
     }
     // exp_with_base = b^x = exp(x * ln b): the only op that drives calculate_exponential
-    // with SCALE_EN=true. The fp32 scale EXP_WITH_BASE_SCALE_FP32 == s selects base
-    // b = e^s, so the golden is exp(s*x).
+    // with SCALE_EN=true. The fp32 scale EXP_WITH_BASE_SCALE_FP32 == 0.5 selects base
+    // b = e^0.5, so the golden is exp(0.5*x); 0.5 is exact in bf16, as exp_tile's scales are.
     //
     // The scale reaches the kernel through the test-only adapter's template arguments.
     else if constexpr (OPERATION == SfpuType::exp_with_base)
