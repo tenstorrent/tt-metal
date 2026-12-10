@@ -40,7 +40,7 @@ public:
         BUILD_AND_OPEN_CONNECTION_START_ONLY,
     };
 
-#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
+#if defined(FABRIC_2D)
     uint16_t my_mesh_id;
     uint16_t my_chip_id;
 #endif
@@ -48,7 +48,7 @@ public:
     struct ConnectionSlot {
         Sender sender;
         uint8_t tag;
-#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
+#if defined(FABRIC_2D)
         uint16_t dst_dev_id;
         uint16_t dst_mesh_id;
 #endif
@@ -74,7 +74,7 @@ public:
         mgr.num_active_ = num_connections_to_build;
         mgr.finish_open<build_mode, WORKER_HANDSHAKE_NOC>();
 
-#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
+#if defined(FABRIC_2D)
         mgr.my_chip_id = get_arg_val<uint32_t>(arg_idx++);
         mgr.my_mesh_id = get_arg_val<uint32_t>(arg_idx++);
         for (uint32_t i = 0; i < num_connections_to_build; i++) {
@@ -110,7 +110,7 @@ public:
             conn.sender =
                 tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
             start_open<build_mode, WORKER_HANDSHAKE_NOC>(conn.sender);
-#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
+#if defined(FABRIC_2D)
             conn.dst_dev_id = static_cast<uint16_t>(get_arg_val<uint32_t>(target_word + 3));
             conn.dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(target_word + 4));
 #endif

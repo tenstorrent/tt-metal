@@ -4,6 +4,10 @@
 
 #pragma once
 
+#ifndef FABRIC_2D
+#error "mesh/api.h requires FABRIC_2D to be defined"
+#endif
+
 #include <cstdint>
 #include <type_traits>
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
