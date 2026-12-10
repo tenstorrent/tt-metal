@@ -43,7 +43,7 @@ Added 22:05 EST 12-09 (after the serving project's reply 346751f4ab07d061, relay
 - The serving project's fix is on its main as 54ee0b576 (12:56 EST 12-09), a rebased copy of ba4b77836; 4c5419558 and
   ba4b77836 are on its branch t10048-pre-rebase-482843f40 only.
 
-Added 22:12 EST 12-09 (after the serving project's note a61fc42974d19621, relayed by the coordinator at 22:07 EST):
+Added 22:10 EST 12-09 (after the serving project's note a61fc42974d19621, relayed by the coordinator at 22:07 EST):
 - Settled: f302's 12-07 jobs 4600 and 4605-4607 ran server release 4317988a (the ltx-server-releases/4317988a path in
   f302's broker log 2026-12-07_192236_669.log, read by the serving project's task 10048). f24efa8d53ce is not the
   release those jobs ran.
