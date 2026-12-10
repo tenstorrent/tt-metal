@@ -105,7 +105,7 @@ and reloads already-imported modules. Pass Quasar paths as
    | Perf-only packaging | a shared sweep multiplied by the run types is too big | narrow in the perf module, as below |
    | Same axis, different spelling | `math_op` against `mathop`, `reduce_pool` against `pool_type` | rename in the test (`perf-test`, "Canonical axis names"); never alias in the comparer |
    | Documented perf generator | Quasar `PERF_TILE_SIZES`, `DestSync.Half` | keep; it is the architecture's documented narrowing |
-   | Functional-only axis | `runtime(...)` axes such as `tile_indices`, edge stimuli | keep; not a separate MOP |
+   | Functional-only axis | `runtime(...)` axes such as `tile_indices`, edge stimuli | keep; not a separate MOP. `runtime()` drops the axis from the compile key, so never wrap a value that reaches a template (a scalar or alpha emitted as a compile-time constant): its variants would share one ELF |
 
 3. Fix the tests, not the comparer, and rerun until only expected
    differences remain.
