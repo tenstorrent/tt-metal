@@ -109,9 +109,17 @@ class MingImagePipeline:
         sp_axis: int = 0,
         tp_axis: int = 1,
         num_links: int = 2,
-        dit_precision: MingPrecision = MingPrecision(),
+        precision: str | MingPrecision | None = None,
     ) -> None:
+        """`precision`: the DiT precision, "lossless" (the default) or "low" (the low-precision configuration,
+        `MingPrecision.PRESETS`), a `MingPrecision` or an override string (`MingPrecision.parse`); None reads the
+        MING_PRECISION environment variable (default "lossless")."""
         from tokenizers import Tokenizer
+
+        if not isinstance(precision, MingPrecision):
+            precision = MingPrecision.parse(precision if precision is not None else os.environ.get("MING_PRECISION"))
+        self.precision = precision
+        logger.info(f"DiT precision: {precision}")
 
         self.mesh_device = mesh_device
         self.weights_dir = Path(weights_dir)
@@ -139,12 +147,8 @@ class MingImagePipeline:
             tensor_parallel=ParallelFactor(factor=shape[tp_axis], mesh_axis=tp_axis),
             sequence_parallel=ParallelFactor(factor=shape[sp_axis], mesh_axis=sp_axis),
         )
-        config, state = load_ming_dit_state_dict(self.weights_dir / "transformer")
-        self.dit = MingImageTransformer.from_config(
-            config, mesh_device=mesh_device, ccl_manager=self.dit_ccl, parallel_config=parallel, precision=dit_precision
-        )
-        self.dit.load_torch_state_dict(state)
-        del state
+        self._dit_parallel = parallel
+        self.dit = self._load_dit(precision)
         self.load_timings["dit"] = time.time() - t
 
         # VAE: the Qwen-Image layout on 4x8 (H over the TP axis, W over the SP axis).
@@ -170,6 +174,32 @@ class MingImagePipeline:
     # ------------------------------------------------------------------------------------------------------------
     # host helpers
     # ------------------------------------------------------------------------------------------------------------
+
+    def _load_dit(self, precision: MingPrecision) -> MingImageTransformer:
+        config, state = load_ming_dit_state_dict(self.weights_dir / "transformer")
+        dit = MingImageTransformer.from_config(
+            config,
+            mesh_device=self.mesh_device,
+            ccl_manager=self.dit_ccl,
+            parallel_config=self._dit_parallel,
+            precision=precision,
+        )
+        dit.load_torch_state_dict(state)
+        return dit
+
+    def set_precision(self, precision: str | MingPrecision) -> None:
+        """Rebuild the DiT at another precision (releases the captured DiT step traces and the old weights)."""
+        if not isinstance(precision, MingPrecision):
+            precision = MingPrecision.parse(precision)
+        while self._tracers:
+            self._tracers.pop(next(iter(self._tracers))).release_trace()
+        self.dit = None
+        import gc
+
+        gc.collect()
+        self.dit = self._load_dit(precision)
+        self.precision = precision
+        logger.info(f"DiT precision: {precision}")
 
     def tokenize(self, prompt: str) -> torch.Tensor:
         """Chat-templated token ids [L_text] (no BOS, as the reference processor)."""
