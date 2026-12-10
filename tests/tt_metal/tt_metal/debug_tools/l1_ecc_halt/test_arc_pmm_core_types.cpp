@@ -194,8 +194,8 @@ protected:
         distributed::MeshWorkload workload;
         auto zero = distributed::MeshCoordinate(0, 0);
         workload.add_program(distributed::MeshCoordinateRange(zero, zero), std::move(program));
-        distributed::EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), workload, false);
-        distributed::Finish(mesh_device_->mesh_command_queue());
+        distributed::EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), workload, false);
+        distributed::Finish(mesh_device_->mesh_command_queue(0));
     }
 
     // The record sits after the message, at the PMM's record alignment.
