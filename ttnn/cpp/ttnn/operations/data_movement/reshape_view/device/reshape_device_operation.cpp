@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/data_movement/reshape_view/device/reshape_device_operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
@@ -68,11 +69,7 @@ ttsl::hash::hash_t ReshapeViewDeviceOperation::compute_program_hash(
         return tt::tt_metal::operation::hash_operation<ReshapeViewDeviceOperation>(
             program_factory.index(),
             operation_attributes.output_mem_config,
-            input.dtype(),
-            input.memory_config(),
-            input.logical_shape()[-1],
-            input.padded_shape()[-1],
-            input.tensor_spec().tile());
+            ttnn::operations::common::hash_spec_row_width(input));
     }
 
     // don't hash on operation_attributes_t::recreate_mapping_tensor
