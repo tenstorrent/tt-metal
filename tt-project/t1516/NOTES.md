@@ -493,3 +493,28 @@ Coordinator update: the driver of run 5699 submitted a pre-check about every 6 m
   0b2b06ff8993).
 - Next step unchanged: the light wake on probe-idle.sh, then the one detach of wait1516.sh (section of run 6042).
   A drained b05u08 is never targeted; it comes back only when Slurm shows it idle and not drained.
+
+## Run 6536 (task 1557, 12-10 03:53-04:0x EST): probe passed on bh-glx-120-b03u08, driver launched once
+
+- Woken by probe-idle.sh exit 0 at 03:53:28 EST 12-10: `idle: bh-glx-120-b03u08` (drained until 12-09; now exactly idle,
+  no local mark, fabric health rule passed in the probe's own read).
+- Read-only checks before the launch: no wait1516/call1516 process alive, no `*.pending` in state/, worktree t1451 at
+  9ef37adb150f and clean, `ttp occupancy exabox --step test` free, shared connection up. The exabox ledger shows
+  ttproject's own holds on its own pending jobs 267330 and 266813 (entry 8737, its eth-freeze stop): not ours, untouched.
+- The cap in state/end (12-09 13:09 EST) was over: removed. Launched once at 03:54:37 EST:
+  `ttp detach wait1516 --idle-ok "waits on its own exabox run" -- bash tt-project/t1516/wait1516.sh`
+  (pid 2032609; log and rc in tt-project/state/runs/6536/wait1516.{log,rc}; new cap 12-10 19:54 EST).
+- Pre-check: run stage-check-b03u08-1210T085439, Slurm job 269549 on bh-glx-120-b03u08, submitted 03:54:51 EST,
+  passed by 03:56:03 EST (every chip read, host memory fine; state/fit.bh-glx-120-b03u08 written).
+- Staging batch with the two smoke clips: run stage-b03u08-1210T085607, first Slurm job 269553, submitted 03:56:19 EST
+  to the same node (--time 30, --repeat 4).
+
+### Next step (judging wake, standard tier, once
+`tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6536/wait1516.rc` passes)
+- rc 0: check tt-project/t1516/match.md (frames and sha256 per clip, both equal to blx04's twins), commit it with
+  tp-commit, `ttp note` each Slurm job (cluster, job id, node, start, end, purpose; rows in tt-project/exabox/JOBS.md),
+  post `ROWS` with the two byte pairs, AUTOMOVE-FIRST from tmp/t1516/submit-sacct.txt, then the ledger (spec step 4).
+- rc 8: quote the stage job log's last 20 lines and first error line (fetched under
+  /home/smarton/fasth3/data/exabox/stage-b03u08-1210T085607) before naming a cause. rc 4: a sum differs: read
+  /home/smarton/fasth3/data/t1516/match/match.md. rc 14: `tt-project/exabox/submit.sh jobs`, resolve by hand, never
+  submit again before that. rc 9/11: node marked; chips that do not read go to Quad by note; back to the probe.
