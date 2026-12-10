@@ -420,8 +420,9 @@ def _all_fidelities(throttles):
 
 ALL_TEST_PARAMS = list(
     chain(
-        # Regular matmul with all throttle levels
-        _rows(_all_fidelities([1, 2, 3, 4, 5]), MATH_MATMUL_COMBINATIONS),
+        # Regular matmul with every throttle level, 0 included: the per-tile MOP at throttle 0
+        # is the configuration test_perf_math_matmul measures and Quasar always runs.
+        _rows(_all_fidelities([0, 1, 2, 3, 4, 5]), MATH_MATMUL_COMBINATIONS),
         # Tiny tiles at throttle 0: the full sweep, unchanged.
         _rows(_all_fidelities([0]), TINY_TILES_MATMUL_COMBINATIONS),
         # Tiny tiles at a throttled level <= 3: the fallback to the unthrottled MOP is taken
