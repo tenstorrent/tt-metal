@@ -428,6 +428,11 @@ paired-plus-phases example.
   survivor. `perf_compare_commits.sh` measures every old module that exists at a
   commit. Prove it with the collected ids of each function, which must be
   identical apart from the module prefix.
+- A column the merged or widened schema adds changes the key of every older row
+  that lacks it. Record the value those rows had in the entry's `column_defaults`
+  (column -> value) and a column that is a function of other key columns in
+  `derived_columns`, so an older baseline still matches. Prove it with a
+  comparison of an old report against a new one that has no new or missing points.
 
 ### Canonical axis names
 

@@ -958,7 +958,9 @@ def _run_matmul_test(
     if is_perf:
         if perf_report is None:
             raise ValueError("perf_report must be provided when is_perf=True")
-    elif repeat_blocks > 1:
+    elif (
+        repeat_blocks > 1 and golden_tensor is not None
+    ):  # None under --compile-producer
         golden_tensor = golden_tensor.repeat(repeat_blocks)
 
     test_config_kwargs = {

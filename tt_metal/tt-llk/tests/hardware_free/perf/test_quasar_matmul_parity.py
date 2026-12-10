@@ -186,10 +186,11 @@ def test_bfloat16_dest_golden_rounds_between_k_tiles():
     masked_a, masked_b = masked_a.reshape(32, 64), masked_b.reshape(64, 32)
     expected = torch.zeros((32, 32), dtype=torch.bfloat16)
     for k0 in range(0, 64, 32):
-        expected = (
-            expected
-            + torch.matmul(masked_a[:, k0 : k0 + 32], masked_b[k0 : k0 + 32, :])
-        ).to(torch.bfloat16)
+        product = torch.matmul(
+            masked_a[:, k0 : k0 + 32].to(torch.float64),
+            masked_b[k0 : k0 + 32, :].to(torch.float64),
+        )
+        expected = (expected.to(torch.float64) + product).to(torch.bfloat16)
 
     assert torch.equal(actual.reshape(32, 32), expected)
     assert not torch.equal(actual.reshape(32, 32), torch.matmul(masked_a, masked_b))

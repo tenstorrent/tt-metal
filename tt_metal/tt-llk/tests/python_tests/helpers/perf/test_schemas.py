@@ -6,8 +6,11 @@
 
 One entry per perf test: its reviewed set of CSV columns, a ``version`` bumped
 when those columns change, an ``aliases`` map (old -> new) for a column
-renamed in that test, and a ``test_name_aliases`` map that always includes the
-current test name mapped to itself. Previous names map to the current name;
+renamed in that test, optional ``column_defaults`` (column -> the value an older
+report measured every row at) and ``derived_columns`` (functions of other key
+columns) that let an older baseline match a widened schema, and a
+``test_name_aliases`` map that always includes the current test name mapped to
+itself. Previous names map to the current name;
 renaming a test in place requires updating this map. The gate in
 test_perf_header_gate.py re-derives each test's columns and fails on any drift
 from this catalog.
@@ -1433,6 +1436,29 @@ PERF_TEST_SCHEMAS = {
             "unpack_transpose_within_face",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        # The long-K rows of the old perf_matmul had none of these columns.
+        "column_defaults": {
+            "dst_index": 0,
+            "in0_c_dim": 32,
+            "in0_r_dim": 32,
+            "in1_c_dim": 32,
+            "in1_r_dim": 32,
+            "input_num_blocks": 1,
+            "num_blocks": 1,
+            "output_num_blocks": 1,
+            "partial_a": False,
+            "partial_b": False,
+            "partial_face_math": False,
+            "partial_face_pack": False,
+            "row_mop": False,
+            "unpack_transpose_within_face": "Transpose.No",
+        },
+        # Always rt_dim * ct_dim.
+        "derived_columns": [
+            "input_num_tiles_in_block",
+            "num_tiles_in_block",
+            "output_num_tiles_in_block",
+        ],
         "test_name_aliases": {
             "perf_matmul": "perf_matmul",
             "perf_math_matmul": "perf_matmul",
@@ -2949,6 +2975,12 @@ PERF_TEST_SCHEMAS_QSR = {
             "unpack_transpose_faces",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        # Reports before the dest handoff cases ran every row once.
+        "column_defaults": {
+            "input_num_blocks": 1,
+            "num_blocks": 1,
+            "output_num_blocks": 1,
+        },
         "test_name_aliases": {"perf_matmul_quasar": "perf_matmul_quasar"},
     },
     "perf_pack_l1_acc_quasar": {

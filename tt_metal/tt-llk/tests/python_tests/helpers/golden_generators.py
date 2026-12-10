@@ -1547,13 +1547,17 @@ class MatmulGolden(FidelityMasking):
                 # Quasar stores the accumulator at Dest width between K tiles.
                 # Model that boundary explicitly; one fp32 torch.matmul over a
                 # deep K otherwise hides the rounding exercised by the kernel.
+                # The product and the add stay wide and round once, as the
+                # heavyweight Dest model does.
                 partial = torch.zeros((M, N), dtype=math_torch_format)
                 for k0 in range(0, K1, TILE_DIM):
                     product = torch.matmul(
-                        t1[:, k0 : k0 + TILE_DIM].to(math_torch_format),
-                        t2[k0 : k0 + TILE_DIM, :].to(math_torch_format),
+                        t1[:, k0 : k0 + TILE_DIM].to(torch.float64),
+                        t2[k0 : k0 + TILE_DIM, :].to(torch.float64),
                     )
-                    partial = (partial + product).to(math_torch_format)
+                    partial = (partial.to(torch.float64) + product).to(
+                        math_torch_format
+                    )
                 partial = partial.flatten().to(torch_format)
             else:
                 partial = (
