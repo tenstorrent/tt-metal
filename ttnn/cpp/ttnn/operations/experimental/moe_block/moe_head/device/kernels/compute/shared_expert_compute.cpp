@@ -43,6 +43,9 @@ constexpr uint32_t down_passes = get_named_compile_time_arg_val(names::kDownPass
 // (a W slot: the tiles a step pops)
 constexpr uint32_t w_slot_tiles = get_named_compile_time_arg_val(names::kWSlotTiles);
 constexpr uint32_t k_shards = get_named_compile_time_arg_val(names::kKShards);  // (K shards: one a TP chip)
+// (x segments, at least one a TP shard and TP >= 2 (head_plan.cpp): the gate / up accumulates in cb_partial_sums and
+// pads each chunk to its region's end)
+static_assert(k_shards > 1, "the shared expert's gate / up accumulates over at least two K shards");
 constexpr uint32_t k_steps_per_shard = get_named_compile_time_arg_val(names::kKStepsPerShard);
 constexpr uint32_t engine_columns = get_named_compile_time_arg_val(names::kEngineColumns);
 // the router's logits matmul (router_iterations of it, 1: one)
@@ -265,10 +268,14 @@ FORCE_INLINE void matmul_window(
     tile_regs_wait();
 }
 
-// A wide pass's window back into DEST from its fp32 slot in cb_partial_sums
-FORCE_INLINE void reload_window(uint32_t pass_width, uint32_t first_column, uint32_t columns) {
+// A wide pass's window back into DEST from its fp32 slot in cb_partial_sums (skip_rows: rows the slot never took)
+FORCE_INLINE void reload_window(
+    uint32_t pass_width, uint32_t first_column, uint32_t columns, const bool* skip_rows = nullptr) {
     tile_regs_acquire();
     for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
+        if (skip_rows != nullptr && skip_rows[row]) {
+            continue;
+        }
         for (uint32_t column = 0; column < columns; ++column) {
             copy_tile(cb_partial_sums, row * pass_width + first_column + column, row * columns + column);
         }
@@ -467,9 +474,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
             // activation and h. Shard k_shards - 2 pushes each pass's slot as it is done (the write pointer then sits
             // at the next pass's slot); the chunk's tail is pushed and popped as padding, so every chunk starts at the
             // region's start
-            if (k_shards > 1) {
-                cb_reserve_back(cb_partial_sums, shared_expert_accumulator_pages);
-            }
+            cb_reserve_back(cb_partial_sums, shared_expert_accumulator_pages);
             // (cb_partial_sums pages pushed this chunk - the pack offsets are relative to the write pointer)
             uint32_t partial_pages_pushed = 0;
             PendingPass pending = {};
@@ -601,7 +606,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
             }
             cb_push_back(cb_h_local, row_tiles_per_core * max_column_pairs);
             // (the region's tail: padding, so the next chunk starts at its start)
-            if (k_shards > 1 && partial_pages_pushed < shared_expert_accumulator_pages) {
+            if (partial_pages_pushed < shared_expert_accumulator_pages) {
                 cb_push_back(cb_partial_sums, shared_expert_accumulator_pages - partial_pages_pushed);
                 cb_wait_front(cb_partial_sums, shared_expert_accumulator_pages - partial_pages_pushed);
                 cb_pop_front(cb_partial_sums, shared_expert_accumulator_pages - partial_pages_pushed);
@@ -712,7 +717,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         for (uint32_t window = 0; window < windows; ++window) {
                             const uint32_t first_column = window * window_columns;
                             const uint32_t columns = std::min(window_columns, pass_width - first_column);
-                            reload_window(pass_width, first_column, columns);
+                            reload_window(pass_width, first_column, columns, to_hold);  // (hold rows: in the hold)
                             tile_regs_wait();
                             for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
                                 if (to_hold[row]) {

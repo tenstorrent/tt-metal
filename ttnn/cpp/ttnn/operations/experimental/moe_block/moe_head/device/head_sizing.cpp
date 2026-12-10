@@ -623,6 +623,15 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
     for (uint32_t entry : pending) {
         out.emplace_back(Operation::Final, entry);
     }
+    // Deadlock: a deferred relay sends its hand-off only after this chip's next gate / up, which is lockstep (it needs
+    // every core of the chip). A finish that ran before that gate / up and waited on a peer chip's deferred relay could
+    // close a cross-chip wait cycle - A's finish waits on B's relay, B's relay on B's gate / up, B's gate / up on a B
+    // core stuck on A's deferred relay - deterministic for the layout, not a race. What keeps it away: (1) only a
+    // core's trailing finishes are deferred (no non-deferred finish follows a deferred one), and (2) the list orders
+    // blocks farthest first. That is checked, not proven (a deferred relay may hand off to another relay, not the
+    // owner): a host wait-graph check of one chunk, each chip's gate / up a barrier, found no cycle in 888 layouts,
+    // but cycles in 516 deferring each list's first relay instead and in 612 nearest first. Changing either rule
+    // needs that check again.
     if (defer_relay_finishes) {
         // (the trailing finishes: relays first - an output finish waits on its upstream's relay)
         size_t run = out.size();

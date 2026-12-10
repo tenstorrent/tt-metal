@@ -34,10 +34,6 @@ inline constexpr int64_t kUnlimited = int64_t(1) << 40;
 // (2 H + 32 + 63) / 64 x 64 (a bf16 row of H and 32 B, to 64 B; models/demos/deepseek_v3_d_p/tests/moe_block), at
 // H 4096; not the fabric's default (4352). TODO: confirm its source
 inline constexpr uint32_t kHeadPayload = 8256;
-// Fabric packet headers a RISC: Blackhole's packet header pool, NUM_PACKET_HEADERS (6 directions x 2 conventions x 2
-// DM RISCs) over MaxDMProcessorsPerCoreType RISCs (tt_metal/hw/inc/internal/tt-1xx/blackhole/dev_mem_map.h,
-// fabric/hw/inc/packet_header_pool.h HEADER_GROUP_SIZE_PER_RISC) - 8 on Wormhole
-inline constexpr uint32_t kPacketHeadersPerRisc = 12;
 
 // What the head computes, a chip.
 struct HeadShape {
@@ -86,8 +82,8 @@ struct HeadShape {
 };
 
 // The x gather's and the reduce-scatter's port packet group (a port stages and flushes this many packets at a time):
-// what the port sender's fabric packet headers leave - kPacketHeadersPerRisc less the blocking, routing-exchange and
-// logits headers and, with a latent, a header a latent destination and the latent's "started" header - at most
+// what the port sender's fabric packet headers leave (moe_head_port_headers: kHeadersPerRisc less
+// headers_besides_group) - at most
 // kMaxPortGroup. Small packets want the larger group: at GLM-5.3's 6 KB payload 8 over 4 is -2% moe_head (4x4 carve
 // 10k), at 12 KB nothing.
 inline constexpr uint32_t kMaxPortGroup = 8;

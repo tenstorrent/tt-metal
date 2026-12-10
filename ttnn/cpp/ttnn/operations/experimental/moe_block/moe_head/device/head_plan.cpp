@@ -34,7 +34,7 @@ namespace ttnn::operations::experimental::moe_block::moe_head {
 namespace head_plan_detail {
 
 // fabric packet headers a RISC (head_plan.hpp)
-constexpr uint32_t kHeaders = kPacketHeadersPerRisc;
+constexpr uint32_t kHeaders = moe_head_port_headers::kHeadersPerRisc;
 // a router core's runtime-arg bound: tt-metal's portable floor of runtime args a core (kernel_types.hpp)
 constexpr uint32_t kRouterArgs = tt::tt_metal::max_runtime_args;
 constexpr double kInfinity = std::numeric_limits<double>::infinity();
@@ -101,9 +101,9 @@ std::string cores_check(
     if (shape.latent) {
         const uint32_t num_destinations = latent_destinations(tp_size, ring);
         constexpr uint32_t kMaxLatentDestinations = moe_head_port_headers::kMaxLatentDestinations;  // (3)
-        if (num_destinations > kMaxLatentDestinations || port_group(shape) == 0) {
+        if (num_destinations > kMaxLatentDestinations) {
             return "latent all-to-all: " + to_text(num_destinations) + " destination blocks a port > " +
-                   to_text(kMaxLatentDestinations) + " (packet headers: " + to_text(kHeaders) + " a RISC)";
+                   to_text(kMaxLatentDestinations);
         }
     }
     const uint32_t num_router_cores =
@@ -405,9 +405,8 @@ std::vector<uint32_t> k_steps(const HeadShape& shape) {
 using namespace head_plan_detail;
 
 uint32_t port_group(const HeadShape& shape) {
-    // (fabric_port_sender: the blocking, routing-exchange and logits headers; a latent's destinations and "started")
-    const uint32_t others =
-        3 + (shape.latent ? latent_destinations(shape.tp_size, shape.ring && shape.tp_size > 2) + 1 : 0);
+    const uint32_t others = moe_head_port_headers::headers_besides_group(
+        shape.latent ? latent_destinations(shape.tp_size, shape.ring && shape.tp_size > 2) : 0);
     return kHeaders > others ? std::min(kMaxPortGroup, kHeaders - others) : 0;
 }
 

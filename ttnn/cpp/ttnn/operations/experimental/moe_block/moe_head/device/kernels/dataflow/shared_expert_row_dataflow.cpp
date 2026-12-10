@@ -72,8 +72,8 @@ constexpr uint32_t cb_x = 0, cb_h_local = 2, cb_h_gathered = 3;
 constexpr uint32_t family_steps = gate_up_k_steps / 2, family_0_steps_per_owner = family_steps / family_0_columns,
                    family_1_steps_per_owner = family_steps / family_1_columns;
 // x position j (the j-th K step this chip processes: its own shard's first, then each shard as it lands): family j % 2,
-// owner = the family's subset[(j / 2) % family columns] (the family's columns divide a shard's steps / 2, so the
-// rotation over (shard, pass, step) rounds keeps every position on one owner), its local index (j / 2) / family columns
+// owner = the family's subset[(j / 2) % family columns], its local index (j / 2) / family columns; a receiver names the
+// round by position (j / 2), so every position has one owner whatever the order rounds run in
 FORCE_INLINE uint32_t owner_slot(uint32_t position) {
     return (position & 1) ? (position / 2) / family_1_columns : (position / 2) / family_0_columns;
 }
@@ -432,7 +432,9 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                                 x_family_0_sender->send(own_address(chunk, position), x_destination, x_step_bytes);
                             }
                         } else {
-                            // (the owner to ack: its family step over the whole K)
+                            // (the owner to ack: its family step over the whole K. The x families use Flag
+                            // readiness, where the round only picks the sender (round % NUM_SENDERS), so a
+                            // position's round repeating across chunks is safe; Counter readiness would release early)
                             if (position & 1) {
                                 x_family_1_receiver->receive(position / 2);
                             } else {

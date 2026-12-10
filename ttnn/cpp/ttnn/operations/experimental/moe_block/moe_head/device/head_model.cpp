@@ -412,10 +412,11 @@ std::shared_ptr<const HeadModel> make_head_model(
     model.k_shard_tiles = sizing.hidden_tiles / tp_size;
     model.k_steps_per_shard = model.k_shard_tiles / sizing.k_step_tiles;
     // (the smallest segment of whole x0 / x1 step pairs that divides the shard. With several gate / up passes the x
-    // families' multicast rounds run (segment, pass, step pair) and each round's sender rotates over the family's
-    // owner columns, so a segment's step pairs must be a multiple of both families' columns - as a shard's are - or a
-    // round's sender is not its step's owner; with one pass any pair count keeps them together. No such segment:
-    // the shard is one segment)
+    // families' multicast rounds run (segment, pass, step pair); a receiver picks a round's sender by its position
+    // (shared_expert_row_dataflow: receive(j / 2), Flag readiness), and the families' columns divide half the whole K
+    // with whole_k_families, half a shard's steps otherwise. The rule below, a segment's step pairs a multiple of both
+    // families' columns with several passes, predates picking the sender by position and is kept as planned and
+    // measured. No such segment: the shard is one segment)
     model.x_segment_steps = model.k_steps_per_shard;
     for (uint32_t steps = 2; steps < model.k_steps_per_shard; steps += 2) {
         const uint32_t pairs = steps / 2;
