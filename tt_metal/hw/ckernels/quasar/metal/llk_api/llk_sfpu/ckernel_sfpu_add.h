@@ -239,10 +239,7 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
         TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, MAD_SIMPLE_WORD1);
         TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, STORE_ROUND_WORD);
         TTI_SFPCONFIG(0x0000, p_sfpconfig::MACRO_SEQ1, 0x0);
-        TTI_SFPNOP(0, 0, 0);
-        TTI_SFPNOP(0, 0, 0);  // the issue-side store info of a new sequence lags SFPCONFIG by about 5 slots
-        TTI_SFPNOP(0, 0, 0);
-        TTI_SFPNOP(0, 0, 0);
+        TTI_SFPNOP(0, 0, 0);  // hazard only; measured: run() issues at least 7 instructions before the first SEQ1 macro
     }
 
     static constexpr int LAST = Layout::ops - 1;
