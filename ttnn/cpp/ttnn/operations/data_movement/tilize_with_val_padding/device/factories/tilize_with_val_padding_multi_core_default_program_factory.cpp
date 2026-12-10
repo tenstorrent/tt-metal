@@ -32,24 +32,6 @@ const KernelSpecName MCD_COMPUTE{"compute"};
 const TensorParamName MCD_INPUT{"input"};
 const TensorParamName MCD_OUTPUT{"output"};
 
-// A shape-free program gives every core of the grid this many reader varargs,
-// five words per run of equal BlockReps. A core's blocks are one contiguous
-// range of the row pattern, which is a repeat of one BlockRep. The shape-free
-// check admits padding in the last two dims only, and at most 4D shapes (read
-// as 4D, padded with ones). So a core has at most two pieces of a split rep at
-// either end, one run of whole reps between them and the empty trailing pad
-// entry, which makes six runs. The cap leaves two runs of margin.
-constexpr uint32_t MCD_MAX_READER_RUNS = 8;
-constexpr uint32_t MCD_WORDS_PER_RUN = 5;
-
-CoreRangeSet mcd_available_grid(const TilizeWithValPaddingParams& operation_attributes, const Tensor& input) {
-    if (operation_attributes.sub_core_grids.has_value()) {
-        return operation_attributes.sub_core_grids.value();
-    }
-    const CoreCoord grid_size = input.device()->compute_with_storage_grid_size();
-    return CoreRangeSet(CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1}));
-}
-
 uint32_t mcd_num_pages_in_row(const Tensor& a) {
     if (a.is_sharded() && a.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
         const uint32_t shard_width =
@@ -72,7 +54,8 @@ struct McdRunArgs {
 // every core the same vararg count.
 McdRunArgs mcd_run_args(
     const TilizeWithValPaddingParams& operation_attributes, const Tensor& a, const Tensor& output, bool shape_free) {
-    const CoreRangeSet available_grid = mcd_available_grid(operation_attributes, a);
+    const CoreRangeSet available_grid =
+        available_cores_or_grid(operation_attributes.sub_core_grids, a.device()->compute_with_storage_grid_size());
     const uint32_t tile_height = output.tensor_spec().tile().get_height();
     const uint32_t tile_width = output.tensor_spec().tile().get_width();
     const uint32_t num_blocks = output.physical_volume() / output.padded_shape()[-1] / tile_height;
@@ -138,12 +121,12 @@ McdRunArgs mcd_run_args(
         }
         if (shape_free) {
             TT_FATAL(
-                block_reps.size() <= MCD_MAX_READER_RUNS * MCD_WORDS_PER_RUN,
+                block_reps.size() <= SHAPE_FREE_MAX_RUNS * SHAPE_FREE_WORDS_PER_RUN,
                 "tilize_with_val_padding: core {} needs {} BlockRep runs, more than the {} a shape-free program has",
                 i,
-                block_reps.size() / MCD_WORDS_PER_RUN,
-                MCD_MAX_READER_RUNS);
-            block_reps.resize(MCD_MAX_READER_RUNS * MCD_WORDS_PER_RUN, 0);
+                block_reps.size() / SHAPE_FREE_WORDS_PER_RUN,
+                SHAPE_FREE_MAX_RUNS);
+            block_reps.resize(SHAPE_FREE_MAX_RUNS * SHAPE_FREE_WORDS_PER_RUN, 0);
         }
         AddRuntimeArgsForNode(compute_ra.runtime_arg_values, core, {{"per_core_block_cnt", nblocks_per_core_local}});
 
@@ -180,7 +163,7 @@ bool tilize_with_val_padding_interleaved_is_shape_free(
     // grid, so it serves any shape with the same last dims. That costs host
     // time on every hit, because all cores' runtime args are rebuilt, and it
     // leaves cores idle when there is less than one block per core. This is why
-    // the mode is opt-in. The reader's vararg count (MCD_MAX_READER_RUNS) holds
+    // the mode is opt-in. The reader's vararg count (SHAPE_FREE_MAX_RUNS) holds
     // only while the padding is in the last two dims.
     const auto& padded = operation_attributes.output_padded_shape;
     const auto& input_shape = input_tensor.padded_shape();
@@ -226,7 +209,8 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
 
     MeshDevice* device = a.device();
     const bool shape_free = tilize_with_val_padding_interleaved_is_shape_free(operation_attributes, a);
-    const CoreRangeSet available_grid = mcd_available_grid(operation_attributes, a);
+    const CoreRangeSet available_grid =
+        available_cores_or_grid(operation_attributes.sub_core_grids, a.device()->compute_with_storage_grid_size());
     uint32_t tile_width = output.tensor_spec().tile().get_width();
     uint32_t tile_height = output.tensor_spec().tile().get_height();
     uint32_t num_blocks = output.physical_volume() / output.padded_shape()[-1] / tile_height;
@@ -406,7 +390,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
     // the run count differs per core, which is what the per-node vararg-count
     // override says.
     if (shape_free) {
-        reader.advanced_options.num_runtime_varargs = MCD_MAX_READER_RUNS * MCD_WORDS_PER_RUN;
+        reader.advanced_options.num_runtime_varargs = SHAPE_FREE_MAX_RUNS * SHAPE_FREE_WORDS_PER_RUN;
     } else {
         for (const auto& [core, num_varargs] : run_args.reader_varargs_per_node) {
             reader.advanced_options.num_runtime_varargs_per_node[core] = num_varargs;
