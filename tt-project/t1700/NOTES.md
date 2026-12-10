@@ -104,3 +104,7 @@ Next steps (the wake after t1700-bg2 ends)
 4. Put that block in MESSAGE-6612.md at `@@SCENE2@@`; result.json `message` = that file, status done, no_push,
    cells as above; `ttp obligation receipt o569 "<evidence>"`.
 5. Update B (toolkit trim) only if under 15 minutes are free, else it stays listed in the hand-off.
+6. Final hand-off: one `followups` entry that names the default-on change for after the user's look (message id 1701):
+   key MINIMAX_H3_SDPA_LOFI_FORWARDS for Flash 10 s text, the arm the user picks (E = 4,5,6 or F = 3,4,5,6), off
+   switch = the key unset; it starts only on the user's word. Run 6612 handed off waiting with the chat answer in
+   `message` (scene 2 named as still to come) and no follow-up.
