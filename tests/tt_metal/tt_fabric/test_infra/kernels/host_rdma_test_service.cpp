@@ -23,9 +23,11 @@
 // first packet started to the last retired, route writes, starved cycles, window-full passes; pad[8] = 1 last (the
 // host waits for it).
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <new>
+#include <utility>
 
 #include "api/alignment.h"
 #include "api/dataflow/dataflow_api.h"
@@ -80,6 +82,10 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 // - 4096 route template in local memory (with 480; replaces 2048's source): after a slot's route is computed, its
 //   header is read back once into a local-memory template; other slots needing that route copy the template (local
 //   loads, 2 cycles) instead of another slot's header in L1 (≥ 8 cycles a load after the invalidate).
+// - 8192 route words (with 480): the route's header words (routing/exit field, route buffer, destination node,
+//   multicast params: what fabric_set_unicast_route and set_route write, one contiguous run) are read back once per
+//   route into local memory and copied unrolled into a slot whose route differs; the slot's command fields are left
+//   as they are.
 // - 8 non-blocking send (implies 1): a router write is issued only when the write command buffer is free; while the
 //   previous 8 KB streams out the loop goes on with retires, headers and reads instead of waiting for the buffer.
 #ifndef TEST_SERVICE_OPT
@@ -140,9 +146,10 @@ constexpr bool LEAN_WRITE = (TEST_SERVICE_OPT & 512) != 0;
 constexpr bool ROUTE_EACH_REQUEST = (TEST_SERVICE_OPT & 1024) != 0;
 constexpr bool ROUTE_COPY = (TEST_SERVICE_OPT & 2048) != 0;
 constexpr bool ROUTE_TEMPLATE = (TEST_SERVICE_OPT & 4096) != 0;
-static_assert(!(ROUTE_COPY && ROUTE_TEMPLATE), "one route copy source");
+constexpr bool ROUTE_WORDS = (TEST_SERVICE_OPT & 8192) != 0;
+static_assert((ROUTE_COPY ? 1 : 0) + (ROUTE_TEMPLATE ? 1 : 0) + (ROUTE_WORDS ? 1 : 0) <= 1, "one route copy source");
 static_assert(
-    !(ROUTE_EACH_REQUEST || ROUTE_COPY || (TEST_SERVICE_OPT & 4096)) || SLIM_GROUP,
+    !(ROUTE_EACH_REQUEST || ROUTE_COPY || (TEST_SERVICE_OPT & 4096) || (TEST_SERVICE_OPT & 8192)) || SLIM_GROUP,
     "route switches are part of the slim group step");
 static_assert(!LEAN_WRITE || SLIM_GROUP, "the lean router write is part of the slim group step");
 static_assert(
@@ -1008,11 +1015,45 @@ uint32_t route_template_kind;
 uint32_t route_template_fused_req;
 uint32_t route_template_bytes;
 
+// Route words (bit 8192): the header's route run, from the routing/exit field to the end of the multicast params.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+constexpr uint32_t ROUTE_RUN_BEGIN = offsetof(PACKET_HEADER_TYPE, routing_fields);
+constexpr uint32_t ROUTE_RUN_END = offsetof(PACKET_HEADER_TYPE, mcast_params_64) + sizeof(uint64_t);
+static_assert(
+    offsetof(PACKET_HEADER_TYPE, route_buffer) > ROUTE_RUN_BEGIN &&
+        offsetof(PACKET_HEADER_TYPE, dst_start_node_id) > offsetof(PACKET_HEADER_TYPE, route_buffer) &&
+        offsetof(PACKET_HEADER_TYPE, mcast_params_64) > offsetof(PACKET_HEADER_TYPE, dst_start_node_id),
+    "the route fields form one run in this order");
+#pragma GCC diagnostic pop
+static_assert(ROUTE_RUN_BEGIN % sizeof(uint32_t) == 0 && ROUTE_RUN_END % sizeof(uint32_t) == 0);
+constexpr uint32_t ROUTE_RUN_WORDS = (ROUTE_RUN_END - ROUTE_RUN_BEGIN) / sizeof(uint32_t);
+uint32_t route_words[ROUTE_RUN_WORDS];
+uint32_t route_words_id = 0;  // the route id they hold (0: none)
+
+template <size_t... I>
+FORCE_INLINE void copy_route_words_to(volatile tt_l1_ptr uint32_t* dst, std::index_sequence<I...>) {
+    ((dst[I] = route_words[I]), ...);
+}
+template <size_t... I>
+FORCE_INLINE void read_route_words_from(volatile tt_l1_ptr uint32_t* src, std::index_sequence<I...>) {
+    ((route_words[I] = src[I]), ...);
+}
+
 FORCE_INLINE void slim_header(SlotState& slot, ChannelState& s, uint32_t off, uint32_t payload, bool last) {
     StepScope scope(S_HEADER);
     auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot.staging);
     if (slot.route_id != s.route_id) {
         bool copied = false;
+        if constexpr (ROUTE_WORDS) {
+            if (route_words_id == s.route_id) {
+                copy_route_words_to(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot.staging + ROUTE_RUN_BEGIN),
+                    std::make_index_sequence<ROUTE_RUN_WORDS>{});
+                route_copies++;
+                copied = true;
+            }
+        }
         if constexpr (ROUTE_TEMPLATE) {
             if (route_template_id == s.route_id) {
                 auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot.staging);
@@ -1045,6 +1086,12 @@ FORCE_INLINE void slim_header(SlotState& slot, ChannelState& s, uint32_t off, ui
         if (!copied) {
             set_route(hdr, s.req);
             route_writes++;
+            if constexpr (ROUTE_WORDS) {
+                read_route_words_from(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot.staging + ROUTE_RUN_BEGIN),
+                    std::make_index_sequence<ROUTE_RUN_WORDS>{});
+                route_words_id = s.route_id;
+            }
             if constexpr (ROUTE_TEMPLATE) {
                 // read back once per route: later slots copy it from local memory
                 auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot.staging);
