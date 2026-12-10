@@ -347,7 +347,7 @@ ALWI void process_grid_point(
     uint16_t weight_nw_bf, weight_ne_bf, weight_sw_bf, weight_se_bf;
 
     // Read grid coordinates and compute weights
-    GridCoordinateReader<grid_dtype, use_precomputed_grid>::template read_grid_point(
+    GridCoordinateReader<grid_dtype, use_precomputed_grid>::read_grid_point(
         grid_ptr,
         grid_idx,
         height_scale,
