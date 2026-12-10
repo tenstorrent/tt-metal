@@ -87,6 +87,7 @@
 #include "ttnn/operations/experimental/test/hang_device/hang_device_operation_nanobind.hpp"
 #include "ttnn/operations/aten_mm/aten_mm_nanobind.hpp"
 #include "ttnn/operations/aten_layer_norm/aten_layer_norm_nanobind.hpp"
+#include "ttnn/operations/aten_group_norm/aten_group_norm_nanobind.hpp"
 
 namespace nb = nanobind;
 
@@ -237,6 +238,9 @@ void py_module(nb::module_& mod) {
 
     auto m_aten_layer_norm = mod.def_submodule("aten_layer_norm", "aten_layer_norm operation");
     aten_layer_norm::bind_aten_layer_norm_operation(m_aten_layer_norm);
+
+    auto m_aten_group_norm = mod.def_submodule("aten_group_norm", "aten_group_norm operation");
+    aten_group_norm::bind_aten_group_norm_operation(m_aten_group_norm);
 }
 }  // namespace ttnn::operations
 

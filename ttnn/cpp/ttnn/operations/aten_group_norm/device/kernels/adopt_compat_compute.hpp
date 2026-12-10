@@ -108,8 +108,7 @@ template <
     tilize_config::RemapMode remap_mode = tilize_config::RemapMode::Configure,
     typename InDFB,
     typename OutDFB>
-ALWI void tilize(
-    InDFB&, OutDFB&, uint32_t num_blocks, std::optional<uint32_t> total_input_pages = std::nullopt) {
+ALWI void tilize(InDFB&, OutDFB&, uint32_t num_blocks, std::optional<uint32_t> total_input_pages = std::nullopt) {
     tilize<block_width_tiles, input_dfb, output_dfb, init_uninit_mode, wait_mode, reconfig_mode, fp32_mode, remap_mode>(
         num_blocks, total_input_pages);
 }

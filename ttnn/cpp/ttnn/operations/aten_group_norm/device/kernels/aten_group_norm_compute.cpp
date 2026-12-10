@@ -188,6 +188,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "adopt_compat_compute.hpp"  // adopt-eval shim
+#include "ttnn/cpp/ttnn/operations/aten_group_norm/device/kernels/aten_group_norm_args.hpp"
 
 namespace ckl = compute_kernel_lib;
 
@@ -1046,23 +1047,26 @@ ALWI void tilize_block(DataflowBuffer& sticks, DataflowBuffer& tiles, uint32_t t
 }  // namespace
 
 void kernel_main() {
-    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(0);
-    const uint32_t block_rows_tiles = get_arg_val<uint32_t>(1);              // this core's actual rows per block
-    [[maybe_unused]] const bool masks_tail = get_arg_val<uint32_t>(2) != 0;  // owns a sample's last tile row
+    namespace rt = ::aten_group_norm::engine::compute_rt;
+    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(rt::NUM_BLOCKS);
+    const uint32_t block_rows_tiles = get_arg_val<uint32_t>(rt::BLOCK_ROWS_TILES);  // this core's actual rows per block
+    [[maybe_unused]] const bool masks_tail =
+        get_arg_val<uint32_t>(rt::MASKS_TAIL) != 0;  // owns a sample's last tile row
     // Tensor column of the block's slot 0 (0 for a resident shard): the load and store order.
-    const uint32_t stagger_col = get_arg_val<uint32_t>(3);
+    const uint32_t stagger_col = get_arg_val<uint32_t>(rt::STAGGER_COL);
     // Columns of the block per centre + moments chunk and per moment hand-over on this core (host: stream_cols,
     // or the whole block on the core that masks a padded tail; the writer walks the hand-off by the same step).
-    const uint32_t moment_chunk_cols = get_arg_val<uint32_t>(4);
+    const uint32_t moment_chunk_cols = get_arg_val<uint32_t>(rt::MOMENT_CHUNK_COLS);
     // Load throttle (host knob, per core; 0: off): the reader issues a chunk's reads only once this kernel is
     // done with the chunk `load_ahead_chunks` before it, told by one credit per finished chunk on cb_load_credit.
-    const uint32_t load_ahead_chunks = get_arg_val<uint32_t>(5);
+    const uint32_t load_ahead_chunks = get_arg_val<uint32_t>(rt::LOAD_AHEAD_CHUNKS);
     // Slots of this core's block: its tile columns, or (banked split) the row ranges it owns.
-    const uint32_t num_slots = row_slots ? get_arg_val<uint32_t>(6) : block_width_tiles;
+    const uint32_t num_slots = row_slots ? get_arg_val<uint32_t>(rt::NUM_SLOTS) : block_width_tiles;
     // Slot of tensor column 0 (num_slots: none; the banked split's slots are all one column).
     const uint32_t wrap_slot = row_slots ? num_slots : block_width_tiles - stagger_col;
     // Tile rows of the block's last slot (streamed two pass: what the core's rows leave for it).
-    [[maybe_unused]] const uint32_t last_slot_rows = two_pass ? get_arg_val<uint32_t>(7) : block_rows_tiles;
+    [[maybe_unused]] const uint32_t last_slot_rows =
+        two_pass ? get_arg_val<uint32_t>(rt::LAST_SLOT_ROWS) : block_rows_tiles;
     [[maybe_unused]] const uint32_t block_tiles = block_rows_tiles * num_slots;
 
     compute_kernel_hw_startup(cb_input_tiles, cb_scaler, cb_normalize_dst);

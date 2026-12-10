@@ -57,6 +57,7 @@
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "ttnn/cpp/ttnn/operations/aten_group_norm/device/kernels/aten_group_norm_args.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
@@ -412,8 +413,8 @@ struct CentredAffine : ckl::UnaryOp<CentredAffine<Slot>, Slot> {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t start = get_arg_val<uint32_t>(0);
-    const uint32_t count = get_arg_val<uint32_t>(1);
+    const uint32_t start = get_arg_val<uint32_t>(::aten_group_norm::nchw::compute_rt::START);
+    const uint32_t count = get_arg_val<uint32_t>(::aten_group_norm::nchw::compute_rt::COUNT_TILES);
     const uint32_t end = start + count;
     const uint32_t g_first = start / group_tiles;
     const uint32_t num_group_segments = (end - 1) / group_tiles - g_first + 1;

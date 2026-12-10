@@ -47,6 +47,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/circular_buffer.h"
+#include "ttnn/cpp/ttnn/operations/aten_group_norm/device/kernels/aten_group_norm_args.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
@@ -291,21 +292,22 @@ void kernel_main() {
     constexpr auto b_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr auto mean_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr auto rstd_args = TensorAccessorArgs<mean_args.next_compile_time_args_offset()>();
-    const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
-    [[maybe_unused]] const uint32_t w_addr = get_common_arg_val<uint32_t>(1);
-    [[maybe_unused]] const uint32_t b_addr = get_common_arg_val<uint32_t>(2);
-    [[maybe_unused]] const uint32_t mean_addr = get_common_arg_val<uint32_t>(3);
-    [[maybe_unused]] const uint32_t rstd_addr = get_common_arg_val<uint32_t>(4);
+    namespace args = ::aten_group_norm::nchw;
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(args::reader_common::X_ADDR);
+    [[maybe_unused]] const uint32_t w_addr = get_common_arg_val<uint32_t>(args::reader_common::WEIGHT_ADDR);
+    [[maybe_unused]] const uint32_t b_addr = get_common_arg_val<uint32_t>(args::reader_common::BIAS_ADDR);
+    [[maybe_unused]] const uint32_t mean_addr = get_common_arg_val<uint32_t>(args::reader_common::MEAN_ADDR);
+    [[maybe_unused]] const uint32_t rstd_addr = get_common_arg_val<uint32_t>(args::reader_common::RSTD_ADDR);
 
-    const uint32_t start = get_arg_val<uint32_t>(0);
-    const uint32_t count = get_arg_val<uint32_t>(1);
-    const uint32_t rank = get_arg_val<uint32_t>(2);
-    const uint32_t root_x = get_arg_val<uint32_t>(3);
-    const uint32_t root_y = get_arg_val<uint32_t>(4);
-    [[maybe_unused]] const uint32_t stats_x = get_arg_val<uint32_t>(5);
-    [[maybe_unused]] const uint32_t stats_y = get_arg_val<uint32_t>(6);
-    const uint32_t num_remote = get_arg_val<uint32_t>(7);
-    constexpr uint32_t REMOTE_ARGS = 8;
+    const uint32_t start = get_arg_val<uint32_t>(args::reader_rt::START);
+    const uint32_t count = get_arg_val<uint32_t>(args::reader_rt::COUNT_TILES);
+    const uint32_t rank = get_arg_val<uint32_t>(args::reader_rt::RANK);
+    const uint32_t root_x = get_arg_val<uint32_t>(args::reader_rt::ROOT_X);
+    const uint32_t root_y = get_arg_val<uint32_t>(args::reader_rt::ROOT_Y);
+    [[maybe_unused]] const uint32_t stats_x = get_arg_val<uint32_t>(args::reader_rt::STATS_X);
+    [[maybe_unused]] const uint32_t stats_y = get_arg_val<uint32_t>(args::reader_rt::STATS_Y);
+    const uint32_t num_remote = get_arg_val<uint32_t>(args::reader_rt::NUM_REMOTE);
+    constexpr uint32_t REMOTE_ARGS = args::reader_rt::REMOTE_BASE;
 
     const uint32_t end = start + count;
     const uint32_t g_first = start / group_tiles;

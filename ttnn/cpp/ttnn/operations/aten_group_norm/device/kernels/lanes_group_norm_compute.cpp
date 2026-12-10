@@ -45,6 +45,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/broadcast/bcast.hpp"
+#include "ttnn/cpp/ttnn/operations/aten_group_norm/device/kernels/aten_group_norm_args.hpp"
 
 namespace ckl = compute_kernel_lib;
 
@@ -98,24 +99,26 @@ namespace ckernel::sfpu {
 // the lane id vConstTileId is 16 * (row - first row) + 2 m.
 constexpr uint32_t DST_TILE_SFPI_ROWS = 32;
 
-inline int32_t sfpu_row_first_row(uint32_t k) { return static_cast<int32_t>(((k >> 3) >> 1) * 16 + ((k & 7) >> 1) * 4); }
+inline int32_t sfpu_row_first_row(uint32_t k) {
+    return static_cast<int32_t>(((k >> 3) >> 1) * 16 + ((k & 7) >> 1) * 4);
+}
 inline int32_t sfpu_row_first_col(uint32_t k) { return static_cast<int32_t>(((k >> 3) & 1) * 16 + (k & 1)); }
 
 // Selection of the lanes of one SFPU row inside [rows < rows_left] x [col_lo <= 2 m < col_hi] (offsets relative to
 // the SFPU row's first row / column): v = 0 elsewhere. Selection, so a NaN in the padding never survives.
 inline void keep_lanes(sfpi::vFloat& v, int32_t rows_left, int32_t col_lo, int32_t col_hi) {
     if (rows_left < 4) {
-        v_if (sfpi::vConstTileId >= 16 * rows_left) { v = 0.0f; }
+        v_if(sfpi::vConstTileId >= 16 * rows_left) { v = 0.0f; }
         v_endif;
     }
     if (col_hi < 15 || col_lo > 0) {  // 2 m <= 14: col_hi >= 15 keeps every lane
         const sfpi::vInt col2 = sfpi::vConstTileId & 0xE;
         if (col_hi < 15) {
-            v_if (col2 >= col_hi) { v = 0.0f; }
+            v_if(col2 >= col_hi) { v = 0.0f; }
             v_endif;
         }
         if (col_lo > 0) {
-            v_if (col2 < col_lo) { v = 0.0f; }
+            v_if(col2 < col_lo) { v = 0.0f; }
             v_endif;
         }
     }
@@ -185,8 +188,8 @@ inline void calculate_lanes_centre(
                 sfpi::dst_reg[oo] = v;
             } else {
                 const sfpi::vInt col2 = sfpi::vConstTileId & 0xE;
-                v_if (col2 >= lo) {
-                    v_if (col2 < hi) { sfpi::dst_reg[oo] = v; }
+                v_if(col2 >= lo) {
+                    v_if(col2 < hi) { sfpi::dst_reg[oo] = v; }
                     v_endif;
                 }
                 v_endif;
@@ -337,7 +340,8 @@ inline void calculate_lanes_affine_full(
 // 1 / sqrt(v) in fp32 for v > 0: the bit-trick seed and three Newton steps (~1 ulp). (The special cases are the
 // caller's: few SFPU registers.)
 inline sfpi::vFloat rsqrt_newton(const sfpi::vFloat v) {
-    sfpi::vFloat y = sfpi::as<sfpi::vFloat>(sfpi::vInt(0x5F375A86) - sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(v) >> 1));
+    sfpi::vFloat y =
+        sfpi::as<sfpi::vFloat>(sfpi::vInt(0x5F375A86) - sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(v) >> 1));
     const sfpi::vFloat half_v = 0.5f * v;
 #pragma GCC unroll 3
     for (int i = 0; i < 3; ++i) {
@@ -369,15 +373,15 @@ inline void calculate_lanes_solve(
             sfpi::vFloat var = s2 * inv_l - e * e;
             const sfpi::vFloat p = sfpi::dst_reg[op];
             sfpi::dst_reg[o1] = p + e;
-            v_if (var < 0.0f) { var = 0.0f; }
+            v_if(var < 0.0f) { var = 0.0f; }
             v_endif;
             const sfpi::vFloat v = var + Converter::as_float(eps_bits_);
             sfpi::dst_reg[o2] = v;
             sfpi::vFloat y = rsqrt_newton(v);
             const sfpi::vFloat v_again = sfpi::dst_reg[o2];
-            v_if (v_again < 0.0f) { y = Converter::as_float(0x7FC00000u); }
+            v_if(v_again < 0.0f) { y = Converter::as_float(0x7FC00000u); }
             v_endif;
-            v_if (v_again == 0.0f) { y = Converter::as_float(0x7F800000u); }
+            v_if(v_again == 0.0f) { y = Converter::as_float(0x7F800000u); }
             v_endif;
             sfpi::dst_reg[o2] = y;
         }
@@ -421,7 +425,15 @@ ALWI void moments_tile(uint32_t valid_rows, uint32_t col_lo, uint32_t col_hi) {
 ALWI void centre_tile(uint32_t dst_out, uint32_t col_lo, uint32_t col_hi) {
     if (col_lo == 0 && col_hi == TILE_DIM) {
         MATH((SFPU_TERNARY_CALL(
-            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_lanes_centre_full, (APPROX), DST_X, DST_P, DST_S1, dst_out, VectorMode::None)));
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_lanes_centre_full,
+            (APPROX),
+            DST_X,
+            DST_P,
+            DST_S1,
+            dst_out,
+            VectorMode::None)));
         return;
     }
     MATH((SFPU_TERNARY_CALL(
@@ -441,7 +453,15 @@ ALWI void centre_tile(uint32_t dst_out, uint32_t col_lo, uint32_t col_hi) {
 ALWI void affine_tile(uint32_t dst_y, uint32_t valid_rows, uint32_t valid_cols) {
     if (valid_rows == TILE_DIM && valid_cols == TILE_DIM) {
         MATH((SFPU_TERNARY_CALL(
-            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_lanes_affine_full, (APPROX), dst_y, DST_P, DST_S1, dst_y, VectorMode::None)));
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_lanes_affine_full,
+            (APPROX),
+            dst_y,
+            DST_P,
+            DST_S1,
+            dst_y,
+            VectorMode::None)));
         return;
     }
     MATH((SFPU_TERNARY_CALL(
@@ -558,8 +578,8 @@ ALWI void pack_pair(uint32_t cb) {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t unit_first = get_arg_val<uint32_t>(0);
-    const uint32_t unit_count = get_arg_val<uint32_t>(1);
+    const uint32_t unit_first = get_arg_val<uint32_t>(::aten_group_norm::lanes::compute_rt::UNIT_FIRST);
+    const uint32_t unit_count = get_arg_val<uint32_t>(::aten_group_norm::lanes::compute_rt::UNIT_COUNT);
 
     compute_kernel_hw_startup(cb_x, cb_out);
     DataflowBuffer x_tiles(cb_x);
