@@ -1419,6 +1419,42 @@ def test_reshape_tiled_keeps_last_dim(input_shape, output_shape, dtype, buffer_t
     assert torch.equal(padded, expected)
 
 
+def test_reshape_tiled_keeps_last_dim_sub_core_grids(device):
+    """The row reshape runs on the given sub-core grid."""
+    torch.manual_seed(0)
+    torch_input = torch.randn((1, 3, 37, 64), dtype=torch.bfloat16)
+    x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(1, 0), ttnn.CoreCoord(3, 1))])
+    y = ttnn.reshape(x, (1, 1, 111, 64), sub_core_grids=grid)
+    assert torch.equal(ttnn.to_torch(y), torch_input.reshape(1, 1, 111, 64))
+
+
+def test_reshape_tiled_keeps_last_dim_uint8(device):
+    """uint8 doesn't take the row reshape by default, so the native path is
+    forced to run it."""
+    torch.manual_seed(0)
+    torch_input = torch.randint(0, 255, (1, 2, 17, 64), dtype=torch.uint8)
+    x = ttnn.from_torch(torch_input, dtype=ttnn.uint8, layout=ttnn.TILE_LAYOUT, device=device)
+    y = ttnn._ttnn.operations.data_movement.reshape_force_native(x, [1, 1, 34, 64])
+    assert torch.equal(ttnn.to_torch(y).to(torch.uint8), torch_input.reshape(1, 1, 34, 64))
+
+
+def test_reshape_tiled_keeps_last_dim_two_shapes_same_channels(device):
+    """Shapes A, B, A with the same last dim and different rows: A and B build
+    a program each, the second A hits A's, and every result is exact."""
+    torch.manual_seed(0)
+    shape_a, shape_b = ((1, 2, 40, 32), (1, 1, 80, 32)), ((1, 3, 19, 32), (1, 1, 57, 32))
+    added = []
+    for input_shape, output_shape in (shape_a, shape_b, shape_a):
+        torch_input = torch.randn(input_shape, dtype=torch.bfloat16)
+        x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+        entries = device.num_program_cache_entries()
+        y = ttnn.reshape(x, output_shape)
+        added.append(device.num_program_cache_entries() - entries)
+        assert torch.equal(ttnn.to_torch(y), torch_input.reshape(output_shape)), input_shape
+    assert added == [1, 1, 0], added
+
+
 @pytest.mark.parametrize("output_sharded", [True, False], ids=["to_sharded", "to_interleaved"])
 def test_reshape_tiled_keeps_last_dim_height_sharded(output_sharded, device):
     """The row reshape reads and writes through tensor accessors, so
