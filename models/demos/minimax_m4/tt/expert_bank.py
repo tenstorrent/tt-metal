@@ -21,7 +21,7 @@ from pathlib import Path
 import torch
 from m4ref import M4Config, SyntheticM4Weights
 
-DEFAULT_ROOT = os.getenv("M4_EXPERT_BANK", "/tmp/handrews-m4-prefill/expert_bank")
+DEFAULT_ROOT = os.getenv("M4_EXPERT_BANK_ROOT", "/tmp/handrews-m4-prefill/expert_bank")
 
 
 def bank_path(root, seed: int, layer: int, quant: str | None = None) -> Path:
