@@ -9,12 +9,13 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include <bit>
 #include <cstdint>
 #include <variant>
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 using namespace tt::tt_metal;
 
@@ -57,6 +58,7 @@ bool unary_op_supports_integer_dtype(UnaryOpType op_type, DataType dtype) {
         case UnaryOpType::LTZ:
         case UnaryOpType::MAXIMUM:
         case UnaryOpType::MINIMUM:
+        case UnaryOpType::MUL_UNARY_SFPU:
         case UnaryOpType::RSUB:
         case UnaryOpType::SUB_UNARY_SFPU:
         case UnaryOpType::UNARY_EQ:
@@ -119,9 +121,11 @@ void validate_integer_input_dtype(const std::vector<EltwiseUnaryWithParam>& op_c
 }
 
 ttsl::hash::hash_t UnaryDeviceOperation::operation_attributes_t::to_hash() const {
-    // Params are embedded bit-for-bit in kernel defines, but std::hash<float> equates +0.0 and -0.0.
+    // Params are embedded bit-for-bit in kernel defines, but std::hash<float> equates +0.0 and -0.0. Those the
+    // compute kernel reads as runtime args are left out, so a new value reuses the program.
     auto hash = ttsl::hash::hash_objects_with_default_seed(op_chain.size());
-    for (const auto& op : op_chain) {
+    for (const auto& op_with_runtime_scalars : op_chain) {
+        const auto op = utils::without_runtime_scalars(op_with_runtime_scalars);
         hash = ttsl::hash::hash_objects(hash, op.type(), op.base.index());
         std::visit(
             [&hash](auto params) {
@@ -394,7 +398,10 @@ ttsl::hash::hash_t UnaryDeviceOperation::compute_program_hash(
     TT_FATAL(ttnn::is_device_tensor(input_tensor), "Unary: Unexpected tensor type {}", input_tensor.storage_type());
 
     const auto output_spec = compute_output_specs(attributes, tensor_args);
-    const auto shard_specs = get_shard_specs(input_tensor.tensor_spec(), output_spec);
+    const auto shard_specs = get_shard_specs(
+        input_tensor.tensor_spec(),
+        output_spec,
+        tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment());
     std::optional<uint32_t> src_shard_vol = std::nullopt;
     std::optional<uint32_t> dst_shard_vol = std::nullopt;
     if (shard_specs.has_value()) {
@@ -441,8 +448,18 @@ ttsl::hash::hash_t UnaryDeviceOperation::compute_program_hash(
         return std::pair{distribution->shard_shape_in_pages(), distribution->cores()};
     };
 
+    // The packer route replaces the SFPU chain and compiles in a threshold picked from the scalar, which the
+    // attributes' hash leaves out (relu_max(x, 6) must not share a program with relu_max(x, 4)).
+    const auto pack_relu_config = utils::get_pack_relu_config(
+        attributes.op_chain,
+        input_tensor.dtype(),
+        output_spec.data_type(),
+        attributes.fp32_dest_acc_en,
+        shard_specs.has_value() && input_tensor.is_sharded() && output_spec.memory_config().is_sharded());
+
     return operation::hash_operation<UnaryDeviceOperation>(
         attributes,
+        pack_relu_config,
         input_tensor.tensor_spec().tensor_layout(),
         output_spec.tensor_layout(),
         // TODO: For ROW_MAJOR, page size depends on width. Hashing padded_shape ensures

@@ -7,7 +7,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <llrt/tt_cluster.hpp>
-#include <tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "common/executor.hpp"
 #include "device/firmware/firmware_initializer.hpp"
 #include "impl/context/context_descriptor.hpp"
@@ -105,9 +105,9 @@ void DispatchKernelInitializer::teardown(std::unordered_set<InitializerKey>& ini
         return;
     }
 
-    // After an L1 ECC halt the dispatcher is stuck on the halted worker and never runs terminate; the RISC reset
+    // After a device error the dispatcher is stuck on the failed worker and never runs terminate; the RISC reset
     // in RiscFirmwareInitializer::teardown stops the dispatch cores instead.
-    const bool dispatch_live = !descriptor_->metal_context().l1_ecc_halt_detected();
+    const bool dispatch_live = !descriptor_->metal_context().device_error_detected();
     if (dispatch_live) {
         terminate_command_queues();
     }
