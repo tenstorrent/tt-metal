@@ -18,6 +18,21 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/linear/api.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "hostdev/saturn_packet_header.hpp"
+#include "tt_metal/fabric/hw/inc/saturn/router_types.hpp"
+#if defined(SATURN_FABRIC_WORKER)
+#include "tt_metal/fabric/hw/inc/saturn/saturn_worker_sender.hpp"
+#endif
+
+// The link a worker publishes through. Saturn (AllToAll on the Quasar DE router) builds define SATURN_FABRIC_WORKER and
+// publish to a dedicated per-DM router queue (owner decision R14); every other build keeps the EDM sender.
+#if defined(SATURN_FABRIC_WORKER)
+using FabricPullSender = tt::tt_fabric::saturn::SaturnWorkerSender;
+inline constexpr bool kFabricPullSaturnWorker = true;
+#else
+using FabricPullSender = tt::tt_fabric::WorkerToFabricEdmSender;
+inline constexpr bool kFabricPullSaturnWorker = false;
+#endif
 
 namespace fabric_api = tt::tt_fabric::linear::experimental;
 
@@ -64,6 +79,9 @@ struct PeerRoute {
     // Bit i selects fabric node i, not target queue i -- the DE translates. No
     // range or direction: nothing forwards, so every peer is one hop.
     uint32_t peer_mask;
+    // This worker's own fabric node id (host-supplied). The router skips the
+    // local bit, so it is stripped from the published mask and from the count.
+    uint8_t self_node;
 };
 
 // How many peers a mask names. This is the source-read count where nothing
@@ -92,16 +110,30 @@ struct FabricMcastRouteArgs {
     bool include_self = false;
 };
 
+// AllToAll requests carry the 64B Saturn header; the forwarding topologies keep
+// the routed PACKET_HEADER_TYPE.
+template <tt::tt_fabric::Topology topology>
+using FabricPacketHeader = std::
+    conditional_t<topology == tt::tt_fabric::Topology::AllToAll, tt::tt_fabric::SaturnPacketHeader, PACKET_HEADER_TYPE>;
+
 // A pointer to the caller's request set, sized for this topology. The set lives
 // in the worker's scratchpad, so the worker owns the storage and its lifetime.
 template <tt::tt_fabric::Topology topology>
-using FabricRequestRef =
-    volatile tt::tt_fabric::FabricPullRequestSet<PACKET_HEADER_TYPE, tt::tt_fabric::fabric_max_routes<topology>>*;
+using FabricRequestRef = volatile tt::tt_fabric::
+    FabricPullRequestSet<FabricPacketHeader<topology>, tt::tt_fabric::fabric_max_routes<topology>>*;
 
 // A header-only request makes the local DE copy one payload page out of worker
 // L1 and forward the normal header+payload packet. Nothing is opened: link
 // parameters come from the connection table at
 // MEM_TENSIX_FABRIC_CONNECTIONS_BASE, indexed by the route's direction.
+//
+// Ordering (AllToAll / Saturn router): ordering is guaranteed per request
+// queue, and every sender DM has its own request queue, so it is guaranteed
+// per sender DM. The requests one DM publishes reach each destination in the
+// order it issued them (an atomic stays behind that DM's earlier writes). Each
+// DM is a separate core and there is no ordering between DMs: requests from
+// different DMs, even DMs of the same Tensix, may reach a destination in
+// either order.
 class Fabric {
 public:
     Fabric() = default;
@@ -119,28 +151,23 @@ public:
     template <tt::tt_fabric::Topology topology>
     void set_async_write_multicast_state(
         FabricRequestRef<topology> request, const FabricMcastRouteArgs<topology>& route) {
-        ASSERT(route.num_routes > 0 && route.num_routes <= tt::tt_fabric::fabric_max_routes<topology>);
-
-        request->used = route.num_routes;
-        request->source_read_completions = source_read_completions(route);
-        request->include_self = route.include_self ? 1u : 0u;
-        for (uint8_t r = 0; r < route.num_routes; ++r) {
-            auto* packet_header = &request->routes[r];
-            set_mcast_range<topology>(packet_header, route.routes[r]);
-            packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_WRITE;
-            request->direction[r] = route_direction<topology>(route.routes[r]);
-        }
+        set_multicast_state<topology>(request, route, tt::tt_fabric::NOC_UNICAST_WRITE, source_read_completions(route));
     }
 
     // size_bytes is the caller's: a partially filled entry sends only what it
     // holds. with_state patches PayloadSize on every call, so a short send
     // costs nothing extra.
-    template <uint32_t MaxRoutes>
+    template <typename PacketHeader, uint32_t MaxRoutes>
     void async_write_multicast_with_state(
-        volatile tt::tt_fabric::FabricPullRequestSet<PACKET_HEADER_TYPE, MaxRoutes>* request,
+        volatile tt::tt_fabric::FabricPullRequestSet<PacketHeader, MaxRoutes>* request,
         FabricDataflowBuffer& payload,
         uint64_t remote_noc_address,
         uint32_t size_bytes) {
+        static_assert(
+            !kIsSaturnHeader<PacketHeader> || kFabricPullSaturnWorker, "Saturn requests need SATURN_FABRIC_WORKER");
+        // Only the Saturn router pulls: a forwarding-topology (PACKET_HEADER_TYPE) write would resolve to the push
+        // fabric write, which sends the payload itself and never completes the transaction id.
+        static_assert(kIsSaturnHeader<PacketHeader>, "pull writes are implemented for AllToAll (Saturn) requests only");
         ASSERT(request->used > 0);
 
         // One transaction covering every route: the DFB read pointer advances
@@ -160,15 +187,10 @@ public:
             auto& sender = sender_for(request->direction[r]);
             validate_payload_fits(sender, payload, size_bytes);
             auto* packet_header = &request->routes[r];
-            // The DE completes this id once per source read it makes of the entry.
-            packet_header->transaction_id = transaction.transaction_id;
-            fabric_api::fabric_multicast_noc_unicast_write_with_state<
-                UnicastWriteUpdateMask::DstAddr | UnicastWriteUpdateMask::PayloadSize>(
-                &sender,
-                packet_header,
-                transaction.source_l1_address,
-                tt::tt_fabric::NocUnicastCommandHeader{remote_noc_address},
-                static_cast<uint16_t>(size_bytes));
+            packet_header->to_noc_unicast_write(
+                tt::tt_fabric::NocUnicastCommandHeader{remote_noc_address}, static_cast<uint16_t>(size_bytes));
+            // The router completes the entry's transaction id once per source read it makes of the entry.
+            publish(sender, packet_header, transaction.source_l1_address, transaction.transaction_id);
         }
         // Flushes the header publishes and the include_self local write alike:
         // it waits per-NoC, not per-VC, so the local copy has finished reading
@@ -186,30 +208,23 @@ public:
     template <tt::tt_fabric::Topology topology>
     void set_atomic_inc_multicast_state(
         FabricRequestRef<topology> request, const FabricMcastRouteArgs<topology>& route) {
-        ASSERT(route.num_routes > 0 && route.num_routes <= tt::tt_fabric::fabric_max_routes<topology>);
-
-        request->used = route.num_routes;
-        request->source_read_completions = 0;  // header-only: no payload is pulled
-        request->include_self = route.include_self ? 1u : 0u;
-        for (uint8_t r = 0; r < route.num_routes; ++r) {
-            auto* packet_header = &request->routes[r];
-            set_mcast_range<topology>(packet_header, route.routes[r]);
-            // Header-only: size_bytes stays 0, which is what tells the
-            // router there is nothing to fetch.
-            packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_ATOMIC_INC;
-            request->direction[r] = route_direction<topology>(route.routes[r]);
-        }
+        // Header-only: size_bytes stays 0, which is what tells the router there is nothing to fetch.
+        set_multicast_state<topology>(request, route, tt::tt_fabric::NOC_UNICAST_ATOMIC_INC, /*completions=*/0);
     }
 
     // `flush` makes each destination drain its preceding NoC writes before the
     // increment lands. Exposed, not assumed: it costs the receiver that drain.
-    template <uint32_t MaxRoutes>
+    // The target must be 16 B aligned: NoC atomics only hit word 0 of a 16 B block.
+    template <typename PacketHeader, uint32_t MaxRoutes>
     void atomic_inc_multicast_with_state(
-        volatile tt::tt_fabric::FabricPullRequestSet<PACKET_HEADER_TYPE, MaxRoutes>* request,
+        volatile tt::tt_fabric::FabricPullRequestSet<PacketHeader, MaxRoutes>* request,
         uint64_t remote_noc_address,
         uint32_t value,
         bool flush) {
+        static_assert(
+            !kIsSaturnHeader<PacketHeader> || kFabricPullSaturnWorker, "Saturn requests need SATURN_FABRIC_WORKER");
         ASSERT(request->used > 0);
+        ASSERT(is_atomic_aligned(remote_noc_address));
 
         // Chip multicast excludes the source, so our own semaphore is bumped
         // here. The payload path's include_self is a local copy of the entry;
@@ -220,15 +235,196 @@ public:
 
         for (uint8_t r = 0; r < request->used; ++r) {
             auto& sender = sender_for(request->direction[r]);
-            fabric_api::fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::All>(
-                &sender,
-                &request->routes[r],
-                tt::tt_fabric::NocUnicastAtomicIncCommandHeader{remote_noc_address, value, flush});
+            if constexpr (kIsSaturnHeader<PacketHeader>) {
+                auto* packet_header = &request->routes[r];
+                packet_header->to_noc_unicast_atomic_inc(
+                    tt::tt_fabric::NocUnicastAtomicIncCommandHeader{remote_noc_address, value, flush});
+                publish_header_only(sender, packet_header);
+            } else {
+                fabric_api::fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::All>(
+                    &sender,
+                    &request->routes[r],
+                    tt::tt_fabric::NocUnicastAtomicIncCommandHeader{remote_noc_address, value, flush});
+            }
         }
         finish_header_publication();
     }
 
+    // ---- multicast inline write (AllToAll) ----
+
+    // Header-only: the 32-bit value rides in the header, so no transaction id and no payload pull.
+    template <tt::tt_fabric::Topology topology>
+    void set_inline_write_multicast_state(
+        FabricRequestRef<topology> request, const FabricMcastRouteArgs<topology>& route) {
+        static_assert(topology == tt::tt_fabric::Topology::AllToAll, "inline write is a pull-fabric (AllToAll) op");
+        set_multicast_state<topology>(request, route, tt::tt_fabric::NOC_UNICAST_INLINE_WRITE, /*completions=*/0);
+    }
+
+    template <uint32_t MaxRoutes>
+    void inline_write_multicast_with_state(
+        volatile tt::tt_fabric::FabricPullRequestSet<tt::tt_fabric::SaturnPacketHeader, MaxRoutes>* request,
+        uint64_t remote_noc_address,
+        uint32_t value) {
+        ASSERT(request->used > 0);
+        if (request->include_self) {
+            noc_inline_dw_write(remote_noc_address, value, 0xF, noc_id_);
+        }
+        for (uint8_t r = 0; r < request->used; ++r) {
+            auto& sender = sender_for(request->direction[r]);
+            auto* packet_header = &request->routes[r];
+            packet_header->to_noc_unicast_inline_write(
+                tt::tt_fabric::NocUnicastInlineWriteCommandHeader{remote_noc_address, value});
+            publish_header_only(sender, packet_header);
+        }
+        finish_header_publication();
+    }
+
+    // ---- multicast fused write + atomic inc (AllToAll) ----
+
+    // Counted like a write: one transaction id, one source read per remote peer. Each destination gets the data,
+    // then (after the data lands) the semaphore increment; the semaphore must be 16 B aligned.
+    template <tt::tt_fabric::Topology topology>
+    void set_fused_write_atomic_multicast_state(
+        FabricRequestRef<topology> request, const FabricMcastRouteArgs<topology>& route) {
+        static_assert(
+            topology == tt::tt_fabric::Topology::AllToAll, "fused write+atomic is a pull-fabric (AllToAll) op");
+        set_multicast_state<topology>(
+            request, route, tt::tt_fabric::NOC_FUSED_UNICAST_ATOMIC_INC, source_read_completions(route));
+    }
+
+    template <uint32_t MaxRoutes>
+    void fused_write_atomic_multicast_with_state(
+        volatile tt::tt_fabric::FabricPullRequestSet<tt::tt_fabric::SaturnPacketHeader, MaxRoutes>* request,
+        FabricDataflowBuffer& payload,
+        uint64_t data_noc_address,
+        uint32_t size_bytes,
+        uint64_t sem_noc_address,
+        uint32_t inc) {
+        ASSERT(request->used > 0);
+        ASSERT(is_atomic_aligned(sem_noc_address));
+        auto transaction = prepare_transaction(payload, request->source_read_completions);
+
+        if (request->include_self) {
+            // Local replica: data first, then the increment, so a local waiter never sees the count before the data.
+            noc_async_write<NOC_MAX_BURST_SIZE + 1, true, false>(
+                transaction.source_l1_address, data_noc_address, size_bytes, noc_id_, NOC_UNICAST_WRITE_VC + 1);
+            noc_async_write_barrier(noc_id_);
+            noc_semaphore_inc(sem_noc_address, inc, noc_id_);
+        }
+
+        for (uint8_t r = 0; r < request->used; ++r) {
+            auto& sender = sender_for(request->direction[r]);
+            validate_payload_fits(sender, payload, size_bytes);
+            auto* packet_header = &request->routes[r];
+            packet_header->to_noc_fused_unicast_write_atomic_inc(
+                tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                    data_noc_address, sem_noc_address, inc, /*flush=*/true},
+                static_cast<uint16_t>(size_bytes));
+            publish(sender, packet_header, transaction.source_l1_address, transaction.transaction_id);
+        }
+        finish_header_publication();
+
+        payload.commit_transaction();
+        payload.try_complete_front_transaction();
+    }
+
+    // ---- multicast scatter write (AllToAll) ----
+
+    static constexpr uint8_t kMaxScatterChunks = tt::tt_fabric::saturn::kMaxScatterChunks;
+    static_assert(kMaxScatterChunks == NOC_SCATTER_WRITE_MAX_CHUNKS, "scatter chunk limit must match the header");
+
+    // Counted like a write: one transaction id. The entry's first total_bytes are split into num_chunks contiguous
+    // chunks; chunk i (i < num_chunks - 1) is sizes[i] bytes to dst[i], and the last chunk takes the remainder.
+    template <tt::tt_fabric::Topology topology>
+    void set_scatter_write_multicast_state(
+        FabricRequestRef<topology> request, const FabricMcastRouteArgs<topology>& route) {
+        static_assert(topology == tt::tt_fabric::Topology::AllToAll, "scatter write is a pull-fabric (AllToAll) op");
+        set_multicast_state<topology>(
+            request, route, tt::tt_fabric::NOC_UNICAST_SCATTER_WRITE, source_read_completions(route));
+    }
+
+    template <uint32_t MaxRoutes>
+    void scatter_write_multicast_with_state(
+        volatile tt::tt_fabric::FabricPullRequestSet<tt::tt_fabric::SaturnPacketHeader, MaxRoutes>* request,
+        FabricDataflowBuffer& payload,
+        const uint64_t (&dst)[kMaxScatterChunks],
+        const uint16_t (&sizes)[kMaxScatterChunks - 1],
+        uint8_t num_chunks,
+        uint32_t total_bytes) {
+        ASSERT(request->used > 0);
+        ASSERT(num_chunks >= NOC_SCATTER_WRITE_MIN_CHUNKS && num_chunks <= kMaxScatterChunks);
+        auto transaction = prepare_transaction(payload, request->source_read_completions);
+
+        if (request->include_self) {
+            uint32_t offset = 0;
+            for (uint8_t i = 0; i < num_chunks; ++i) {
+                const uint32_t len = (i + 1 < num_chunks) ? sizes[i] : total_bytes - offset;
+                noc_async_write<NOC_MAX_BURST_SIZE + 1, true, false>(
+                    transaction.source_l1_address + offset, dst[i], len, noc_id_, NOC_UNICAST_WRITE_VC + 1);
+                offset += len;
+            }
+        }
+
+        for (uint8_t r = 0; r < request->used; ++r) {
+            auto& sender = sender_for(request->direction[r]);
+            validate_payload_fits(sender, payload, total_bytes);
+            auto* packet_header = &request->routes[r];
+            uint64_t addresses[kMaxScatterChunks] = {};
+            uint16_t chunk_sizes[kMaxScatterChunks - 1] = {};
+            for (uint8_t i = 0; i < num_chunks; ++i) {
+                addresses[i] = dst[i];
+            }
+            uint32_t used = 0;
+            for (uint8_t i = 0; i + 1 < num_chunks; ++i) {
+                chunk_sizes[i] = sizes[i];
+                used += sizes[i];
+            }
+            ASSERT(used < total_bytes);  // the last chunk is non-empty
+            packet_header->to_noc_unicast_scatter_write(
+                tt::tt_fabric::NocUnicastScatterCommandHeader(addresses, chunk_sizes, num_chunks),
+                static_cast<uint16_t>(total_bytes));
+            publish(sender, packet_header, transaction.source_l1_address, transaction.transaction_id);
+        }
+        finish_header_publication();
+
+        payload.commit_transaction();
+        payload.try_complete_front_transaction();
+    }
+
 private:
+    template <typename PacketHeader>
+    static constexpr bool kIsSaturnHeader =
+        std::is_same_v<std::remove_cv_t<PacketHeader>, tt::tt_fabric::SaturnPacketHeader>;
+
+    // One slot per route: range/mask, op type and direction. `completions` is the source-read count a payload op
+    // owes per transaction (0 for header-only ops).
+    template <tt::tt_fabric::Topology topology>
+    void set_multicast_state(
+        FabricRequestRef<topology> request,
+        const FabricMcastRouteArgs<topology>& route,
+        tt::tt_fabric::NocSendType type,
+        uint8_t completions) {
+        static_assert(
+            topology != tt::tt_fabric::Topology::AllToAll || kFabricPullSaturnWorker,
+            "AllToAll requests go to the Saturn router: build the kernel with saturn_worker_defines() "
+            "(SATURN_FABRIC_WORKER), or they are published to an EDM sender and hang");
+        static_assert(
+            !tt::tt_fabric::is_forwarding_topology(topology) || !kIsSaturnHeader<FabricPacketHeader<topology>>,
+            "Linear / Ring / Mesh / Torus requests need a routed packet header: on Saturn builds PACKET_HEADER_TYPE is "
+            "SaturnPacketHeader, which only serves AllToAll");
+        ASSERT(route.num_routes > 0 && route.num_routes <= tt::tt_fabric::fabric_max_routes<topology>);
+
+        request->used = route.num_routes;
+        request->source_read_completions = completions;
+        request->include_self = route.include_self ? 1u : 0u;
+        for (uint8_t r = 0; r < route.num_routes; ++r) {
+            auto* packet_header = &request->routes[r];
+            set_mcast_range<topology>(packet_header, route.routes[r]);
+            packet_header->noc_send_type = type;
+            request->direction[r] = route_direction<topology>(route.routes[r]);
+        }
+    }
+
     struct PreparedTransaction {
         uint32_t source_l1_address;
         uint32_t transaction_id;
@@ -241,7 +437,10 @@ private:
         if constexpr (tt::tt_fabric::is_forwarding_topology(topology)) {
             return route.num_routes;
         } else {
-            return peers_count(route.routes[0].peer_mask);
+            // The router never decrements for the local node, so it is excluded here or the worker would wait forever.
+            ASSERT(route.routes[0].self_node < tt::tt_fabric::saturn::kMaxFabricNodes);
+            return peers_count(
+                tt::tt_fabric::saturn::remote_node_mask(route.routes[0].peer_mask, route.routes[0].self_node));
         }
     }
 
@@ -259,7 +458,8 @@ private:
     }
 
     template <tt::tt_fabric::Topology topology>
-    static void set_mcast_range(volatile PACKET_HEADER_TYPE* packet_header, const McastRoute<topology>& route) {
+    static void set_mcast_range(
+        volatile FabricPacketHeader<topology>* packet_header, const McastRoute<topology>& route) {
         if constexpr (tt::tt_fabric::is_2D_topology(topology)) {
             fabric_set_mcast_route(
                 packet_header,
@@ -278,14 +478,19 @@ private:
             // Nothing forwards, so there are no hops to encode and the routing
             // dword is free to carry the mask itself. The DE turns each set bit
             // into one SWQ on that peer's target queue.
-            packet_header->to_chip_peer_multicast(route.peer_mask);
+            ASSERT(route.self_node < tt::tt_fabric::saturn::kMaxFabricNodes);
+            packet_header->to_chip_peer_multicast(
+                tt::tt_fabric::saturn::remote_node_mask(route.peer_mask, route.self_node));
         }
     }
 
     // The link in `direction`, built once and cached. Nothing is opened, so
     // there is no handshake state to keep and no close.
-    tt::tt_fabric::WorkerToFabricEdmSender& sender_for(uint8_t direction) {
+    FabricPullSender& sender_for(uint8_t direction) {
         ASSERT(direction < kMaxDirections);
+#if defined(SATURN_FABRIC_WORKER)
+        direction = 0;  // one dedicated queue per DM, whatever the route says
+#endif
         if (!sender_valid_[direction]) {
             build_sender(direction);
             sender_valid_[direction] = true;
@@ -294,6 +499,11 @@ private:
     }
 
     void build_sender(uint8_t direction) {
+#if defined(SATURN_FABRIC_WORKER)
+        // AllToAll has no directions: every route goes to this DM's dedicated router queue.
+        (void)direction;
+        senders_[direction].init_from_connection_record();
+#else
         auto* connection_info =
             reinterpret_cast<tt_l1_ptr tensix_fabric_connections_l1_info_t*>(MEM_TENSIX_FABRIC_CONNECTIONS_BASE);
 
@@ -316,7 +526,7 @@ private:
         auto* aligned_conn = &connection_info->read_write[eth_channel];
 
         // The handshake addresses are only touched by open/close, which the
-        // pull path never calls, so they reuse the flow-control word rather
+        // Fabric ops never call, so they reuse the flow-control word rather
         // than worker semaphores the caller would otherwise have to allocate.
         auto* flow_control_sem = reinterpret_cast<volatile uint32_t*>(
             reinterpret_cast<uintptr_t>(&aligned_conn->worker_flow_control_semaphore));
@@ -336,6 +546,7 @@ private:
             /*local_buffer_index_addr=*/conn->buffer_index_semaphore_id,
             static_cast<uint32_t>(conn->worker_free_slots_stream_id),
             StreamId{std::numeric_limits<uint32_t>::max()});
+#endif
     }
 
     PreparedTransaction prepare_transaction(FabricDataflowBuffer& payload, uint32_t source_read_completion_count) {
@@ -358,7 +569,34 @@ private:
     static void validate_payload_fits(const Sender& sender, const FabricDataflowBuffer& payload, uint32_t size_bytes) {
         // A short send is fine; sending more than the entry holds is not.
         ASSERT(size_bytes > 0 && size_bytes <= payload.get_entry_size());
+        // The header's payload_size_bytes is 16-bit: a larger send would be silently truncated.
+        ASSERT(size_bytes <= std::numeric_limits<uint16_t>::max());
+#if defined(SATURN_FABRIC_WORKER)
+        // Header-only publish: the router pulls the payload, so only the header occupies the slot.
+        ASSERT(sizeof(tt::tt_fabric::SaturnPacketHeader) <= sender.buffer_size_bytes);
+#else
         ASSERT(size_bytes + sizeof(PACKET_HEADER_TYPE) <= sender.buffer_size_bytes);
+#endif
+    }
+
+    // NoC atomics only hit word 0 of a 16 B block, so atomic and semaphore targets must be 16 B aligned (the L1
+    // address sits in the low bits of the NoC address).
+    static bool is_atomic_aligned(uint64_t noc_address) { return (noc_address & 0xF) == 0; }
+
+    // Every request goes to the router through SaturnWorkerSender::publish(), under its transaction-id rule: a payload
+    // request carries the FabricDataflowBuffer transaction id of its entry; a header-only request carries no caller
+    // transaction, so it carries the sender's own id and owes nothing. The peer mask is the route's (remote peers
+    // only).
+    template <typename Sender, typename Header>
+    void publish(Sender& sender, Header* packet_header, uint32_t source_l1_address, uint32_t transaction_id) const {
+        sender.publish(
+            packet_header, packet_header->peer_mask, source_l1_address, static_cast<uint8_t>(transaction_id), noc_id_);
+    }
+
+    template <typename Sender, typename Header>
+    void publish_header_only(Sender& sender, Header* packet_header) const {
+        packet_header->payload_size_bytes = 0;
+        publish(sender, packet_header, /*source_l1_address=*/0, Sender::kOwnTransactionId);
     }
 
     void finish_header_publication() const {
@@ -369,7 +607,7 @@ private:
 
     uint8_t noc_id_ = tt::tt_fabric::get_fabric_worker_noc();
 
-    tt::tt_fabric::WorkerToFabricEdmSender senders_[kMaxDirections] = {};
+    FabricPullSender senders_[kMaxDirections] = {};
     bool sender_valid_[kMaxDirections] = {};
 };
 

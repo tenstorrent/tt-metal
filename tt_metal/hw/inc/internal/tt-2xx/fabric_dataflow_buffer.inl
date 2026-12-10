@@ -16,7 +16,10 @@ inline FabricDataflowBuffer::FabricDataflowBuffer(DFBBindingToken<Pap, Cap> payl
     dfb_(payload_token),
     transaction_counters_(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         MEM_FABRIC_TXN_COUNTERS_BASE(read_hartid()) + MEM_L1_UNCACHED_BASE)),
-    max_transaction_ids_(MEM_FABRIC_MAX_TRANSACTION_IDS) {
+    // The bank's last id is the fabric worker sender's own (SaturnWorkerSender::kOwnTransactionId): fabric API calls
+    // that have no transaction-id parameter count their source reads under it, so they can interleave with this
+    // buffer's transactions on one DM.
+    max_transaction_ids_(MEM_FABRIC_MAX_TRANSACTION_IDS - 1) {
     ASSERT(dfb_.get_num_tcs_to_rr() > 0);
     ASSERT(get_num_threads() == 1);
 
