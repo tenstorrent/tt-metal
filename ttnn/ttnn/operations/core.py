@@ -6,6 +6,7 @@ import contextlib
 import math
 import os
 import pathlib
+import threading
 import uuid
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
@@ -785,7 +786,7 @@ def load_tensor(file_name: Union[str, pathlib.Path], *, device: ttnn.MeshDevice 
 _READ_AHEAD_CHUNK_BYTES = 8 << 20
 
 
-def _read_into_page_cache(file_name: str) -> None:
+def _read_into_page_cache(file_name: str, stop: threading.Event) -> None:
     # A failed read only means the caller's own load reads the file itself, so errors are dropped.
     try:
         fd = os.open(file_name, os.O_RDONLY)
@@ -794,7 +795,7 @@ def _read_into_page_cache(file_name: str) -> None:
     try:
         chunk = memoryview(bytearray(_READ_AHEAD_CHUNK_BYTES))
         offset = 0
-        while (n := os.preadv(fd, [chunk], offset)) > 0:
+        while not stop.is_set() and (n := os.preadv(fd, [chunk], offset)) > 0:
             offset += n
     except OSError:
         pass
@@ -834,13 +835,14 @@ def read_ahead(file_names, *, depth: int = 8):
         raise ValueError(f"read_ahead depth must be at least 1, got {depth}")
     paths = [pathlib.Path(file_name) for file_name in file_names]
     pool = ThreadPoolExecutor(max_workers=depth, thread_name_prefix="ttnn_read_ahead")
+    stop = threading.Event()
     futures = {}
     submitted = 0
 
     def submit_until(end):
         nonlocal submitted
         while submitted < min(end, len(paths)):
-            futures[submitted] = pool.submit(_read_into_page_cache, str(paths[submitted]))
+            futures[submitted] = pool.submit(_read_into_page_cache, str(paths[submitted]), stop)
             submitted += 1
 
     def iterate():
@@ -854,9 +856,9 @@ def read_ahead(file_names, *, depth: int = 8):
         submit_until(depth)
         yield iterate()
     finally:
-        for future in futures.values():
-            future.cancel()
-        pool.shutdown(wait=True)
+        # On an early exit nobody will load the remaining files, so reads in flight stop at their next chunk.
+        stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 # dump_tensor writes to disk and returns None; there is no output value to compare.
