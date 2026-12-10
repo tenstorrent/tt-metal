@@ -214,58 +214,6 @@ void find_mismatches(
     }
 }
 
-SerializedJson make_schema_json(const TypeDescription& description) {
-    switch (description.kind) {
-        case Kind::BOOLEAN: return {{"type", "boolean"}};
-        case Kind::INTEGER: return {{"type", "integer"}};
-        case Kind::STRING: return {{"type", "string"}};
-        case Kind::NAMES: {
-            SerializedJson names = {{"enum", description.names}};
-            if (!description.names_include_numbers) {
-                return names;
-            }
-            SerializedJson number = {{"type", "string"}, {"pattern", "^-?[0-9]+$"}};
-            return {{"anyOf", SerializedJson::array({std::move(names), std::move(number)})}};
-        }
-        case Kind::ARRAY: {
-            SerializedJson out = {{"type", "array"}, {"items", make_schema_json(description.elements.at(0))}};
-            if (description.size.has_value()) {
-                out["minItems"] = *description.size;
-                out["maxItems"] = *description.size;
-            }
-            return out;
-        }
-        case Kind::OBJECT: {
-            SerializedJson properties = SerializedJson::object();
-            SerializedJson required = SerializedJson::array();
-            for (const MemberDescription& member : description.members) {
-                properties[member.name] = make_schema_json(member.type);
-                required.push_back(member.name);
-            }
-            return {
-                {"type", "object"},
-                {"properties", std::move(properties)},
-                {"required", std::move(required)},
-                {"additionalProperties", false}};
-        }
-        case Kind::MAP:
-            return {{"type", "object"}, {"additionalProperties", make_schema_json(description.elements.at(0))}};
-        case Kind::NULLABLE:
-            return {
-                {"anyOf", SerializedJson::array({make_schema_json(description.elements.at(0)), {{"type", "null"}}})}};
-        case Kind::ONE_OF: {
-            // anyOf, not oneOf: two enum alternatives can share a name, and then both match.
-            SerializedJson alternatives = SerializedJson::array();
-            for (const TypeDescription& alternative : description.elements) {
-                alternatives.push_back(make_schema_json(alternative));
-            }
-            return {{"anyOf", std::move(alternatives)}};
-        }
-        case Kind::DEFINITION: return {{"$ref", "#/$defs/" + description.definition}};
-    }
-    return nullptr;
-}
-
 std::string make_typescript_type(const TypeDescription& description);
 
 // An element type in an array: parenthesized when it's a union, so `(A | B)[]` isn't read as `A | B[]`.
@@ -327,17 +275,6 @@ std::vector<std::string> find_description_mismatches(
     std::vector<std::string> mismatches;
     find_mismatches(json, description, definitions, "", mismatches);
     return mismatches;
-}
-
-SerializedJson make_json_schema(const DescribedType& described) {
-    SerializedJson schema = {{"$schema", "https://json-schema.org/draft/2020-12/schema"}};
-    schema.update(make_schema_json(described.root));
-    SerializedJson definitions = SerializedJson::object();
-    for (const TypeDefinitions::Definition& definition : described.definitions.get_definitions()) {
-        definitions[definition.name] = make_schema_json(definition.description);
-    }
-    schema["$defs"] = std::move(definitions);
-    return schema;
 }
 
 std::string make_typescript_declarations(const DescribedType& described, std::string_view root_name) {

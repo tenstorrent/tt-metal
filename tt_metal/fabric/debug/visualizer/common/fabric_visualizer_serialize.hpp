@@ -381,6 +381,11 @@ struct Rule<T, SerializeRule::INTEGER> {
 // Rule 3: an enum, as lower_enum_name.
 template <typename T>
 struct Rule<T, SerializeRule::ENUM> {
+    static_assert(
+        enchantum::count<T> > 0,
+        "Enchantum finds no enumerator of this enum, so it would be written only as numbers: give it a Serializer that "
+        "names its values");
+
     static SerializedJson write(const T& value) { return lower_enum_name(value); }
 
     static T read(const JsonValueReader& value) {
@@ -814,6 +819,11 @@ struct Rule<T, SerializeRule::NONE> {
 };
 
 }  // namespace detail
+
+// Whether some rule writes T: false only for rule 9. A struct passes on its own type, so one with a member no rule
+// writes fails where it's written, not here.
+template <typename T>
+concept has_serialize_rule = detail::find_serialize_rule<T>() != detail::SerializeRule::NONE;
 
 // Writes `value` as JSON, by its rule.
 template <typename T>
