@@ -32,7 +32,7 @@ inline void llk_math_eltwise_ternary_sfpu_where_init() {
  * Per-lane result: @c out = (cond != 0) ? true_val : false_val.
  *
  * @tparam APPROXIMATE   Unused for where; kept for API parity with other SFPU ops.
- * @tparam data_format   Math-side data format. @c DataFormat::Int32 makes the SFPU load/store Dest as INT32; the
+ * @tparam DATA_FORMAT   Math-side data format. @c DataFormat::Int32 makes the SFPU load/store Dest as INT32; the
  *                       float and MX formats use the default load/store mode; other formats fail a static_assert in
  *                       @c calculate_where.
  *
@@ -42,7 +42,7 @@ inline void llk_math_eltwise_ternary_sfpu_where_init() {
  * @param odst        DEST tile index that receives the result.
  * @param vector_mode Must be @c VectorMode::RC; Quasar only supports full-tile mode.
  */
-template <bool APPROXIMATE, DataFormat data_format>
+template <bool APPROXIMATE, DataFormat DATA_FORMAT>
 inline void llk_math_eltwise_ternary_sfpu_where(
     std::uint32_t dst_index0,
     std::uint32_t dst_index1,
@@ -54,7 +54,7 @@ inline void llk_math_eltwise_ternary_sfpu_where(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_where,
-        (data_format, APPROXIMATE, SFPU_ITERATIONS),
+        (DATA_FORMAT, APPROXIMATE, SFPU_ITERATIONS),
         dst_index0,
         dst_index1,
         dst_index2,
