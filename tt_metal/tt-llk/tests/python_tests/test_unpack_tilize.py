@@ -43,6 +43,37 @@ from helpers.utils import passed_test, result_tensor
 UNPACK_TILIZE_TILE_DIMENSIONS = [[32, 32], [16, 32]]
 
 
+def unpack_tilize_input_dimensions(max_rt_dim, max_ct_dim):
+    """Every [rows, cols] in elements from 1x1 up to max_rt_dim x max_ct_dim tiles."""
+    return [
+        [rt_dim * TILE_DIMENSIONS[0], ct_dim * TILE_DIMENSIONS[1]]
+        for rt_dim in range(1, max_rt_dim + 1)
+        for ct_dim in range(1, max_ct_dim + 1)
+    ]
+
+
+# Input shapes of the 32-bit Dest families (Float32 lossless, Int32, Int8): every grid up to 2x2
+# tiles, plus the 4x1 and 1x4 shapes that fill one half of a 32-bit Dest. Shared with the perf module.
+UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS = unpack_tilize_input_dimensions(2, 2) + [
+    [4 * TILE_DIMENSIONS[0], TILE_DIMENSIONS[1]],
+    [TILE_DIMENSIONS[0], 4 * TILE_DIMENSIONS[1]],
+]
+
+# Int32 tilizes straight into Dest at either Dest width.
+UNPACK_TILIZE_INT_DEST_ACC = [DestAccumulation.No, DestAccumulation.Yes]
+
+
+def unpack_tilize_float_dest_acc(formats):
+    """Dest widths swept for a float input: both for Float16_b and Fp8_e4m3, No otherwise.
+
+    A Float32 input at dest_acc=Yes is the lossless family (test_unpack_tilize_float32_lossless),
+    and a Bfp8_b input is rejected by the test.
+    """
+    if formats.input_format in (DataFormat.Float16_b, DataFormat.Fp8_e4m3):
+        return [DestAccumulation.No, DestAccumulation.Yes]
+    return [DestAccumulation.No]
+
+
 def _get_block_config(formats, dest_acc, unpack_to_dest, tile_count):
     configured_dest_acc = dest_acc if dest_acc is not None else DestAccumulation.No
     configured_dest_acc = effective_dest_acc(
@@ -69,10 +100,12 @@ def _get_block_config(formats, dest_acc, unpack_to_dest, tile_count):
             DataFormat.Fp8_e4m3,
         ]
     ),
+    dest_acc=unpack_tilize_float_dest_acc,
     tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
 )
 def test_unpack_tilize_float(
     formats,
+    dest_acc,
     tile_dimensions,
 ):
     if (
@@ -89,17 +122,19 @@ def test_unpack_tilize_float(
     if formats.output_format == DataFormat.Bfp8_b and tile_dimensions != [32, 32]:
         pytest.skip("Bfp8_b output format only works with 32x32 tiles (num_faces=4)")
 
-    unpack_tilize(formats, tile_dimensions=tile_dimensions)
+    unpack_tilize(formats, dest_acc=dest_acc, tile_dimensions=tile_dimensions)
 
 
 @parametrize(
     formats=input_output_formats([DataFormat.Float32], same=True),
     dest_acc=[DestAccumulation.Yes],
+    input_dimensions=UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS,
     tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
 )
 def test_unpack_tilize_float32_lossless(
     formats,
     dest_acc,
+    input_dimensions,
     tile_dimensions,
 ):
     unpack_tilize(
@@ -108,33 +143,49 @@ def test_unpack_tilize_float32_lossless(
         validate_lossless=True,
         dest_acc=dest_acc,
         tile_dimensions=tile_dimensions,
+        input_dimensions=input_dimensions,
     )
 
 
 @parametrize(
     formats=input_output_formats([DataFormat.Int32]),
+    dest_acc=UNPACK_TILIZE_INT_DEST_ACC,
+    input_dimensions=UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS,
     tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
 )
 def test_unpack_tilize_int(
     formats,
+    dest_acc,
+    input_dimensions,
     tile_dimensions,
 ):
-    unpack_tilize(formats, unpack_to_dest=True, tile_dimensions=tile_dimensions)
+    unpack_tilize(
+        formats,
+        unpack_to_dest=True,
+        dest_acc=dest_acc,
+        tile_dimensions=tile_dimensions,
+        input_dimensions=input_dimensions,
+    )
 
 
 @parametrize(
     formats=input_output_formats([DataFormat.Int8]),
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS,
     tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
 )
 def test_unpack_tilize_int8(
     formats,
+    dest_acc,
+    input_dimensions,
     tile_dimensions,
 ):
     unpack_tilize(
         formats,
         unpack_to_dest=False,
-        dest_acc=DestAccumulation.Yes,
+        dest_acc=dest_acc,
         tile_dimensions=tile_dimensions,
+        input_dimensions=input_dimensions,
     )
 
 
