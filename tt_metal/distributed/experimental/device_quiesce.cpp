@@ -185,6 +185,18 @@ QuiesceResult quiesce_for_soft_reset(distributed::MeshDevice& mesh_device, const
         "StopTensorPrefetcher() first.");
 
     const auto local_devices = mesh_impl.get_devices();
+    const auto active_devices = ctx.device_manager()->get_all_active_devices();
+    const bool covers_all_active_devices =
+        active_devices.size() == local_devices.size() &&
+        std::all_of(active_devices.begin(), active_devices.end(), [&local_devices](const auto* active) {
+            return std::find(local_devices.begin(), local_devices.end(), active) != local_devices.end();
+        });
+    TT_FATAL(
+        covers_all_active_devices,
+        "quiesce_for_soft_reset() requires ownership of all active devices in its context "
+        "(mesh owns {} local device(s), context has {} active device(s)).",
+        local_devices.size(),
+        active_devices.size());
     for (auto* dev : local_devices) {
         TT_FATAL(
             ctx.get_service_core_manager().claimed_cores(dev->id()).empty(),
