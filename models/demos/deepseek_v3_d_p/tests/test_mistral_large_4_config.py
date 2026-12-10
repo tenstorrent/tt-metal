@@ -36,7 +36,7 @@ from models.demos.deepseek_v3_d_p.utils import kv_cache_utils
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
 MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
-STAGES = [(0, 36), (36, 36)]  # the default layout: two 4x4 stages on one Galaxy, cut at 36
+STAGES = [(0, 35), (35, 37)]  # the default layout: two 4x4 stages on one Galaxy, cut at 35 (the manifest's)
 BLACKHOLE_DRAM_BANKS = 8
 MESH_WITH_8_DRAM_BANKS = types.SimpleNamespace(dram_grid_size=lambda: types.SimpleNamespace(x=BLACKHOLE_DRAM_BANKS))
 # A Blackhole chip's DRAM as the runner's mesh (256 MiB trace region) reports it (I4, capacity-moe-forward-*.json).
@@ -204,7 +204,7 @@ def _manifest_env() -> dict:
         return json.load(f)["env"]
 
 
-def _params(first_layer_idx=0, num_layers=36, **overrides) -> PrefillRunParams:
+def _params(first_layer_idx=0, num_layers=35, **overrides) -> PrefillRunParams:
     env = _manifest_env()
     fields = dict(
         mesh_shape=(int(env["PREFILL_SP"]), int(env["PREFILL_TP"])),
@@ -325,7 +325,7 @@ def test_build_runtime_checks_the_binding(monkeypatch, expect_error):
 
 
 def test_each_stage_allocates_a_kvpe_slot_per_layer_and_an_index_slot_per_full_layer(monkeypatch):
-    """The shared DSA allocation (allocate_dsa_kv_caches), in this model's own format: over the two 36-layer stages,
+    """The shared DSA allocation (allocate_dsa_kv_caches), in this model's own format: over the default two stages,
     one KVPE slot per layer (72, the nine layers that read layer 35's KV included: each writes the record into its own
     slot) and one indexer-key slot per full-indexer layer (44: the consumers own an indexer)."""
     seen = []
@@ -346,7 +346,7 @@ def test_each_stage_allocates_a_kvpe_slot_per_layer_and_an_index_slot_per_full_l
             assert (kw["tp_axis"], kw["sp_axis"], kw["num_users"]) == (params.tp_axis, params.sp_axis, params.num_users)
         kvpe_layers.append(kvpe["num_kvpe_cache_layers"])
         index_layers.append(index["num_kvpe_cache_layers"])
-    assert kvpe_layers == [36, 36]
+    assert kvpe_layers == [35, 37]
     stage_full = [sum(l not in SHARED_INDEXER_LAYERS for l in range(first, first + count)) for first, count in STAGES]
     assert index_layers == stage_full and sum(index_layers) == 72 - len(SHARED_INDEXER_LAYERS)
 

@@ -12,10 +12,10 @@ It does not subclass ``GLM53Adapter``: that class's defaults name GLM's checkpoi
 trace, PCC bars and checkpoint key layout, and every one of them would apply here without an error.
 
 ``check_binding`` accepts the 4x4 tray-half stage with SP on axis 0 only, and only the layers of one of the two stages
-of one Galaxy (``is_galaxy_stage``): [0, c) or [c, 72) for a cut 0 < c < 72, by default 36 (the runner's even split;
-``PREFILL_PP_LAYER_COUNTS`` moves it). It validates the stage's chunk and KV window, the KV-sharing schedule, and its
-DRAM footprint against the chips' banks. ``allocate_kv_cache`` is the shared DSA one (one KVPE slot per layer,
-KV-sharing consumers included).
+of one Galaxy (``is_galaxy_stage``): [0, c) or [c, 72) for a cut 0 < c < 72. The manifest's ``PREFILL_PP_LAYER_COUNTS``
+sets the cut, 35 (layer 35, the KV source, on stage 1 with all its consumers); an exported value overrides it. It
+validates the stage's chunk and KV window, the KV-sharing schedule, and its DRAM footprint against the chips' banks.
+``allocate_kv_cache`` is the shared DSA one (one KVPE slot per layer, KV-sharing consumers included).
 
 Select it with ``PREFILL_MODEL=mistral_large_4``.
 """
@@ -146,8 +146,8 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
             raise ValueError(
                 f"{what}: layers [{params.first_layer_idx}, {last_layer}) are not a stage this model runs: it runs as "
                 f"two {STAGE_MESH_SHAPE[0]}x{STAGE_MESH_SHAPE[1]} stages on one Galaxy, one a tray half, layers [0, c) "
-                f"and [c, {model_layers}) for a cut 0 < c < {model_layers} (PREFILL_PP_LAYER_COUNTS; default "
-                f"{model_layers // 2})"
+                f"and [c, {model_layers}) for a cut 0 < c < {model_layers} (PREFILL_PP_LAYER_COUNTS; the manifest "
+                "sets the default)"
             )
 
         # A chip's KV rows of one chunk are whole DRAM-bank runs: chunk / sp / tp tokens, in 32-token blocks.
