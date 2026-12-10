@@ -202,44 +202,6 @@ def test_assign_canonical_writes_each_device_its_piece(tp_mesh, expect_error):
         dcp.assign_canonical(model, {"nope": arrays[inp]})
 
 
-def test_canonical_and_assign_reshard_gathered_fsdp_module(fsdp_mesh):
-    """FSDP modules left gathered (reshard_after_forward=False) are resharded before reading or writing, and
-    assign_canonical clears stale cached shards so a later reshard does not overwrite the new weights."""
-    model = _Stack(DIM)
-    ttml.fsdp.fully_shard(model, reshard_after_forward=False)
-    opt = make_adamw(model.parameters())
-    train_step(model, opt, DIM)
-    x = ttml.autograd.Tensor.from_numpy(
-        np.zeros((1, 1, DIM, DIM), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
-    )
-    model(x)  # leaves the module UNSHARDED with _cached_shards populated
-    ttml.autograd.AutoContext.get_instance().reset_graph()
-    assert model._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
-
-    before = {name: _as_float(arr) for name, arr in dcp.canonical_parameters(model)}
-    assert model._fsdp_state.sharded_state == _ShardedState.SHARDED
-
-    # Re-gather, then overwrite via assign_canonical and verify the new values survive another forward + reshard.
-    model(x)
-    ttml.autograd.AutoContext.get_instance().reset_graph()
-    assert model._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
-    rng = np.random.default_rng(1)
-    updated = {
-        name: rng.standard_normal(arr.shape).astype(ml_dtypes.bfloat16).astype(np.float32)
-        for name, arr in before.items()
-    }
-    dcp.assign_canonical(model, updated)
-    assert model._fsdp_state.sharded_state == _ShardedState.SHARDED
-    assert not model._fsdp_state._cached_shards
-
-    model(x)
-    ttml.autograd.AutoContext.get_instance().reset_graph()
-    model.reshard()
-    after = {name: _as_float(arr) for name, arr in dcp.canonical_parameters(model)}
-    for name in updated:
-        np.testing.assert_array_equal(after[name], updated[name], err_msg=name)
-
-
 def test_canonical_apis_refuse_undeclared_tp_fused_weight(tp_mesh, tmp_path, expect_error):
     class _UndeclaredFused(AbstractModuleBase):
         def __init__(self) -> None:
@@ -276,3 +238,41 @@ def test_canonical_apis_refuse_undeclared_tp_fused_weight(tp_mesh, tmp_path, exp
     dcp.save(ckpt, model=model)
     with expect_error(dcp.LayoutError, "fused_segments"):
         list(dcp.iter_canonical(ckpt))
+
+
+def test_canonical_and_assign_reshard_gathered_fsdp_module(fsdp_mesh):
+    """FSDP modules left gathered (reshard_after_forward=False) are resharded before reading or writing, and
+    assign_canonical clears stale cached shards so a later reshard does not overwrite the new weights."""
+    model = _Stack(DIM)
+    ttml.fsdp.fully_shard(model, reshard_after_forward=False)
+    opt = make_adamw(model.parameters())
+    train_step(model, opt, DIM)
+    x = ttml.autograd.Tensor.from_numpy(
+        np.zeros((1, 1, DIM, DIM), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
+    )
+    model(x)  # leaves the module UNSHARDED with _cached_shards populated
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    assert model._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
+
+    before = {name: _as_float(arr) for name, arr in dcp.canonical_parameters(model)}
+    assert model._fsdp_state.sharded_state == _ShardedState.SHARDED
+
+    # Re-gather, then overwrite via assign_canonical and verify the new values survive another forward + reshard.
+    model(x)
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    assert model._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
+    rng = np.random.default_rng(1)
+    updated = {
+        name: rng.standard_normal(arr.shape).astype(ml_dtypes.bfloat16).astype(np.float32)
+        for name, arr in before.items()
+    }
+    dcp.assign_canonical(model, updated)
+    assert model._fsdp_state.sharded_state == _ShardedState.SHARDED
+    assert not model._fsdp_state._cached_shards
+
+    model(x)
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    model.reshard()
+    after = {name: _as_float(arr) for name, arr in dcp.canonical_parameters(model)}
+    for name in updated:
+        np.testing.assert_array_equal(after[name], updated[name], err_msg=name)
