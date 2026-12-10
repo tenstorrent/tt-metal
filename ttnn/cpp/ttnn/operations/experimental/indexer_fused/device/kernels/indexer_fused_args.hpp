@@ -57,6 +57,11 @@ constexpr uint32_t MAX_ID = RELAY_ACC;
 constexpr uint32_t kSyncSlotBytes = 16;
 constexpr uint32_t kSyncArriveSlots = 4;
 
+// The A writer's per-block tables, in cb_meta_writer past its three position words (L1, not the RISC stack): each
+// entry's direction and end tile in send order (2 * Rp entries each), then the block's fin-k rows (Rp); uint32 each,
+// padded to 64 B.
+constexpr uint32_t writer_tables_bytes(uint32_t Rp) { return ((5 * Rp * 4) + 63) / 64 * 64; }
+
 // Kernel order in each program: QR_INJ, the Q readers (one per Q NoC group), Q_COMPUTE, the Q writers (one per
 // group), then KW_INJ, A_READER, A_COMPUTE, A_WRITER, PORT_READER, PORT_SENDER. n = number of Q NoC groups (1 or 2).
 namespace kernel_index {

@@ -12,9 +12,10 @@
 //   cache     fin-k rows inside [kv_actual_global, ceil32(valid_global)): 4 bf8 tiles each, at the stripe's local
 //             row of slot * num_layers + layer_idx (rows outside the window are consumed, not written)
 //   weights   fin-w rows: Hw bf16 tiles each at TP-rank-local row m - p * Rb
-// Per row block (the cell's rows in passes of Rp). Between blocks: once the ports have pulled the block's entries
-// (PULLED_SEM), cb_kw_send is released (the compute padded it to its end); once the compute has consumed the block's
-// landings, every port's FREED_SEM is bumped: the port lets its neighbour send the next block when every cell has.
+// Per row block (the cell's rows in passes of Rp), its tables in cb_meta_writer (L1, not the RISC stack). Between
+// blocks: once the ports have pulled the block's entries (PULLED_SEM), cb_kw_send is released (the compute padded it
+// to its end); once the compute has consumed the block's landings, every port's FREED_SEM is bumped: the port lets
+// its neighbour send the next block when every cell has.
 // Positions are read on device every call.
 #include <cstdint>
 
@@ -114,6 +115,10 @@ void kernel_main() {
         invalidate_l1_cache();
     }
     auto word = [&](uint32_t k) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta + k * meta_stride)[0]; };
+    // The per-block tables, past the position words (writer_tables_bytes): rewritten every block.
+    volatile tt_l1_ptr uint32_t* const e_dir = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta + 3 * meta_stride);
+    volatile tt_l1_ptr uint32_t* const e_end = e_dir + MAX_ENTRIES;
+    volatile tt_l1_ptr uint32_t* const fin_rows = e_end + MAX_ENTRIES;
     const uint32_t slot = word(0);
     const uint32_t kv = word(1);
     const uint32_t valid = word(2);
@@ -145,7 +150,6 @@ void kernel_main() {
         const uint32_t rb0 = r0 + b * Rp;
         const uint32_t rows_b = block_rows(rows, Rp, b);
         // Entries in send order.
-        uint32_t e_dir[MAX_ENTRIES], e_end[MAX_ENTRIES];
         uint32_t n_entries = 0;
         for_each_send(geo, rb0, rows_b, Hw, [&](uint32_t, uint32_t, uint32_t, uint32_t dir, uint32_t n, uint32_t off) {
             e_dir[n_entries] = dir;
@@ -153,7 +157,6 @@ void kernel_main() {
             ++n_entries;
         });
         const Expected exp = expected_arrivals(geo, rb0, rows_b);
-        uint32_t fin_rows[Rp];
         uint32_t n_fin = 0;
         for (uint32_t i = 0; i < rows_b; ++i) {
             if (role_of(geo, PART_K, rb0 + i).kind == FIN) {

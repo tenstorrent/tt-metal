@@ -284,7 +284,7 @@ std::vector<CbSpec> a_cbs(const Plan& p, uint32_t depth_wp, uint32_t row_blocks)
         {cb::LN_STAT, f32, 1, 0},
         {cb::K_CACHE, DataType::BFLOAT8_B, Rp * kTileRowTiles, 0},
         {cb::WEIGHTS_OUT, DataType::BFLOAT16, Rp * Hw, 0},
-        {cb::META_WRITER, DataType::UINT32, 1, 3 * kMetaStride},
+        {cb::META_WRITER, DataType::UINT32, 1, (3 * kMetaStride) + ::indexer_fused::writer_tables_bytes(Rp)},
         {cb::RELAY_ACC, f32, kTileRowTiles, 0},
     };
     if (p.in.rope) {
