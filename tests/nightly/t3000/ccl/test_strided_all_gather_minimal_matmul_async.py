@@ -849,3 +849,58 @@ def test_strided_all_gather_minimal_matmul_async_program_cache(
         mm_signal_aggregator_mode=mm_signal_aggregator_mode,
         check_program_cache=True,
     )
+
+
+# MinimalMatmulConfig.transpose_core_grid pins minimal_matmul's grid orientation. The fused op chooses
+# its own orientation and does not read the field, so it must refuse a config that sets it rather than
+# silently run the other orientation. The shared impl builds its own config, so the field is injected
+# by wrapping ttnn.MinimalMatmulConfig.
+@skip_for_blackhole("Requires wormhole_b0 to run")
+@pytest.mark.parametrize("mesh_device", [(1, 8)], indirect=True)
+@pytest.mark.parametrize("transpose_core_grid", [True, False], ids=["transposed", "not_transposed"])
+@pytest.mark.parametrize(
+    "device_params, all_gather_topology",
+    [
+        ({"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": 90112}, ttnn.Topology.Ring),
+    ],
+    indirect=["device_params"],
+    ids=["fabric_ring"],
+)
+def test_strided_all_gather_minimal_matmul_async_rejects_transpose_core_grid(
+    mesh_device, transpose_core_grid, all_gather_topology, expect_error, monkeypatch
+):
+    original_config = ttnn.MinimalMatmulConfig
+
+    def config_with_transpose_core_grid(**kwargs):
+        return original_config(**kwargs, transpose_core_grid=transpose_core_grid)
+
+    monkeypatch.setattr(ttnn, "MinimalMatmulConfig", config_with_transpose_core_grid)
+
+    dram = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
+    with expect_error(RuntimeError, "config must not set transpose_core_grid"):
+        run_strided_all_gather_minimal_matmul_impl(
+            mesh_device,
+            mesh_device.get_num_devices(),
+            256,
+            512,
+            512,
+            3,
+            2,
+            1,
+            ttnn.bfloat16,
+            ttnn.TILE_LAYOUT,
+            dram,
+            dram,
+            dram,
+            all_gather_topology=all_gather_topology,
+            enable_trace=False,
+            num_iters=1,
+            num_workers_per_link=1,
+            mm_block_m=32,
+            mm_block_k=32,
+            mm_block_n=32,
+            subblock_h=1,
+            subblock_w=1,
+            mm_core_grid=ttnn.CoreCoord(2, 2),
+            use_non_fused=False,
+        )
