@@ -1329,7 +1329,7 @@ def test_eltwise_binary_sfpu_max_min_float_quasar(
     is_perf=False,
     perf_report=None,
 ):
-    """Binary SFPU max/min for the non-redundant floating-point formats."""
+    """Binary SFPU max/min on every Quasar float route except fp32 unpacked into a 16-bit Dest."""
     spec = StimuliSpec.uniform(low=-0.9, high=1.1)
     _run_max_min(
         formats,
