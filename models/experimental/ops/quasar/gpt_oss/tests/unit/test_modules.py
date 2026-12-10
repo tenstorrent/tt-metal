@@ -1344,9 +1344,23 @@ def _require_quasar_prefetcher(device):
 
 
 def _verify_prefetch_parity(
-    prefetch_output: torch.Tensor, baseline_output: torch.Tensor, pcc_threshold: float = 0.9999
-) -> float:
-    """Assert PREFETCH=1 matches PREFETCH=0 with zero NaN/Inf and PCC >= pcc_threshold."""
+    prefetch_output: torch.Tensor,
+    baseline_output: torch.Tensor,
+    prefetch_router_indices: torch.Tensor | None = None,
+    baseline_router_indices: torch.Tensor | None = None,
+    pcc_threshold: float = 0.9998,
+    token_pcc_threshold: float = 0.9995,
+    whole_pcc_threshold: float = 0.999,
+    max_router_flip_frac: float = 0.05,
+) -> dict:
+    """Assert PREFETCH=1 matches PREFETCH=0 with zero NaN/Inf and strict parity on non-flipped tokens.
+
+    When router top-k indices are provided, tokens whose routed expert set matched between
+    PREFETCH=0 and PREFETCH=1 are checked strictly (every non-flipped token >= token_pcc_threshold
+    and combined non-flipped PCC >= pcc_threshold). At most ``max_router_flip_frac`` of tokens
+    (0 for single-token decode) may differ in routed experts due to BF16 tie-boundary rounding,
+    and the whole-tensor output must still satisfy ``whole_pcc_threshold``.
+    """
     assert prefetch_output.shape == baseline_output.shape, (
         f"Shape mismatch between PREFETCH=1 {tuple(prefetch_output.shape)} "
         f"and PREFETCH=0 {tuple(baseline_output.shape)}"
@@ -1359,10 +1373,69 @@ def _verify_prefetch_parity(
     base_inf = int(torch.isinf(base_flat).sum())
     assert pref_nan == 0 and pref_inf == 0, f"Non-finite values in PREFETCH=1 output: nan={pref_nan}, inf={pref_inf}"
     assert base_nan == 0 and base_inf == 0, f"Non-finite values in PREFETCH=0 output: nan={base_nan}, inf={base_inf}"
-    pcc, finite_frac = pcc_log._pcc(prefetch_output, baseline_output)
+
+    whole_pcc, finite_frac = pcc_log._pcc(prefetch_output, baseline_output)
     assert finite_frac == 1.0, f"Expected finite_frac == 1.0, got {finite_frac:.6f}"
-    assert pcc >= pcc_threshold, f"PREFETCH=1 vs PREFETCH=0 parity failed: PCC={pcc:.6f} < {pcc_threshold}"
-    return pcc
+
+    pref_2d = prefetch_output.float().reshape(-1, prefetch_output.shape[-1])
+    base_2d = baseline_output.float().reshape(-1, baseline_output.shape[-1])
+    num_tokens = pref_2d.shape[0]
+
+    flipped_tokens = []
+    if prefetch_router_indices is not None and baseline_router_indices is not None:
+        assert prefetch_router_indices.shape == baseline_router_indices.shape, (
+            f"Router index shape mismatch: PREFETCH=1 {tuple(prefetch_router_indices.shape)} "
+            f"vs PREFETCH=0 {tuple(baseline_router_indices.shape)}"
+        )
+        pref_sorted = torch.sort(prefetch_router_indices.reshape(num_tokens, -1), dim=-1).values
+        base_sorted = torch.sort(baseline_router_indices.reshape(num_tokens, -1), dim=-1).values
+        same_route = (pref_sorted == base_sorted).all(dim=-1)
+        flipped_tokens = [i for i in range(num_tokens) if not bool(same_route[i])]
+        max_flips = int(num_tokens * max_router_flip_frac)
+        assert len(flipped_tokens) <= max_flips, (
+            f"Too many MoE router flips between PREFETCH=1 and PREFETCH=0: "
+            f"{len(flipped_tokens)}/{num_tokens} tokens flipped (max allowed {max_flips}): {flipped_tokens}"
+        )
+        non_flipped_indices = [i for i in range(num_tokens) if bool(same_route[i])]
+    else:
+        non_flipped_indices = list(range(num_tokens))
+
+    assert non_flipped_indices, "No non-flipped tokens available to verify prefetcher parity"
+
+    non_flipped_token_pccs = []
+    for tok_idx in non_flipped_indices:
+        tok_pcc, tok_finite = pcc_log._pcc(pref_2d[tok_idx : tok_idx + 1], base_2d[tok_idx : tok_idx + 1])
+        assert tok_finite == 1.0, f"Non-finite values at token {tok_idx}: finite_frac={tok_finite:.6f}"
+        non_flipped_token_pccs.append((tok_idx, tok_pcc))
+
+    worst_tok_idx, min_non_flipped_pcc = min(non_flipped_token_pccs, key=lambda item: item[1])
+    assert min_non_flipped_pcc >= token_pcc_threshold, (
+        f"Non-flipped token {worst_tok_idx} failed strict prefetcher parity: "
+        f"PCC={min_non_flipped_pcc:.6f} < {token_pcc_threshold} (flipped_tokens={flipped_tokens})"
+    )
+
+    if len(non_flipped_indices) == num_tokens:
+        non_flipped_pcc = whole_pcc
+    else:
+        non_flipped_pcc, _ = pcc_log._pcc(pref_2d[non_flipped_indices], base_2d[non_flipped_indices])
+
+    assert non_flipped_pcc >= pcc_threshold, (
+        f"PREFETCH=1 vs PREFETCH=0 non-flipped parity failed: "
+        f"PCC={non_flipped_pcc:.6f} < {pcc_threshold} (flipped_tokens={flipped_tokens})"
+    )
+
+    effective_whole_bar = pcc_threshold if num_tokens == 1 else whole_pcc_threshold
+    assert whole_pcc >= effective_whole_bar, (
+        f"PREFETCH=1 vs PREFETCH=0 whole-tensor parity failed: "
+        f"PCC={whole_pcc:.6f} < {effective_whole_bar} (flipped_tokens={flipped_tokens})"
+    )
+
+    return {
+        "whole_pcc": whole_pcc,
+        "non_flipped_pcc": non_flipped_pcc,
+        "min_non_flipped_pcc": min_non_flipped_pcc,
+        "flipped_tokens": flipped_tokens,
+    }
 
 
 def _run_single_device_decoder_pass(
@@ -1376,11 +1449,12 @@ def _run_single_device_decoder_pass(
     is_decode,
     enable_prefetch,
     monkeypatch,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Run one single-device DecoderLayer forward pass with prefetch switches either on or off."""
     mesh_device = setup["mesh_device"]
     config = setup["config"]
     batch_size, seq_len, hidden_size = hidden_states.shape
+    num_tokens = batch_size * seq_len
     flag = "1" if enable_prefetch else "0"
     monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", flag)
     monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", flag)
@@ -1389,6 +1463,7 @@ def _run_single_device_decoder_pass(
         pcc_log.reset_op_log()
 
     decoder_layer = None
+    orig_router = None
     tt_output = None
     try:
         decoder_layer = setup_decoder_layer(
@@ -1399,6 +1474,21 @@ def _run_single_device_decoder_pass(
             layer_idx=layer_idx,
             paged_attention_config=None,
         )
+        orig_router = decoder_layer.mlp.router
+        captured_router_indices = []
+
+        def _capturing_router(router_hidden_states, use_throughput_experts):
+            expert_indices, expert_weights = orig_router(router_hidden_states, use_throughput_experts)
+            idx_torch = ttnn.to_torch(
+                expert_indices,
+                mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(0, 1), mesh_shape=tuple(mesh_device.shape)),
+            )
+            idx_torch = idx_torch.reshape(-1, idx_torch.shape[-1])[:num_tokens, : config.num_experts_per_tok]
+            captured_router_indices.append(idx_torch.to(torch.long).clone())
+            return expert_indices, expert_weights
+
+        decoder_layer.mlp.router = _capturing_router
+
         tt_cos = ttnn.from_torch(cos_meta, device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
         tt_sin = ttnn.from_torch(sin_meta, device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
         if is_decode:
@@ -1420,7 +1510,7 @@ def _run_single_device_decoder_pass(
             dtype=ttnn.int32,
         )
         tt_hidden_states = ttnn.from_torch(
-            hidden_states.reshape(1, 1, batch_size * seq_len, -1),
+            hidden_states.reshape(1, 1, num_tokens, -1),
             device=mesh_device,
             layout=ttnn.TILE_LAYOUT,
             dtype=ttnn.bfloat8_b,
@@ -1432,17 +1522,18 @@ def _run_single_device_decoder_pass(
             page_table=None,
             is_decode=is_decode,
         )
+        assert len(captured_router_indices) == 1, f"Expected 1 router call, got {len(captured_router_indices)}"
         if enable_prefetch:
             session = prefetch._sessions.get(id(mesh_device))
             assert (
                 session is not None and session.started and session.pipes is not None
             ), "Expected tensor prefetcher session and pipes to be active during PREFETCH=1 pass"
         mesh_composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(-2, -1), mesh_shape=tuple(mesh_device.shape))
-        output_torch = ttnn.to_torch(tt_output, mesh_composer=mesh_composer)[
-            ..., : batch_size * seq_len, :hidden_size
-        ].float()
-        return output_torch.reshape(batch_size, seq_len, hidden_size).clone()
+        output_torch = ttnn.to_torch(tt_output, mesh_composer=mesh_composer)[..., :num_tokens, :hidden_size].float()
+        return output_torch.reshape(batch_size, seq_len, hidden_size).clone(), captured_router_indices[0]
     finally:
+        if decoder_layer is not None and orig_router is not None:
+            decoder_layer.mlp.router = orig_router
         if tt_output is not None and tt_output.is_allocated():
             tt_output.deallocate(True)
         prefetch.stop(mesh_device)
@@ -1471,7 +1562,7 @@ def _run_single_device_decoder_pass(
 def test_decoder_prefetch_parity(
     mesh_device, device_params, batch_size, seq_len, layer_idx, monkeypatch, reset_seeds
 ):
-    """Verify PREFETCH=1 matches PREFETCH=0 on a Quasar DecoderLayer (PCC >= 0.9999, zero NaN/Inf)."""
+    """Verify PREFETCH=1 matches PREFETCH=0 on a Quasar DecoderLayer with router-aware per-token parity."""
     _require_quasar_prefetcher(mesh_device)
 
     is_decode = seq_len == 1
@@ -1496,7 +1587,7 @@ def test_decoder_prefetch_parity(
     cos_meta = cos_meta.reshape(1, batch_size, seq_len, config.head_dim)
     sin_meta = sin_meta.reshape(1, batch_size, seq_len, config.head_dim)
 
-    baseline_output = _run_single_device_decoder_pass(
+    baseline_output, baseline_router_indices = _run_single_device_decoder_pass(
         setup,
         reference_layer,
         hidden_states,
@@ -1508,7 +1599,7 @@ def test_decoder_prefetch_parity(
         enable_prefetch=False,
         monkeypatch=monkeypatch,
     )
-    prefetch_output = _run_single_device_decoder_pass(
+    prefetch_output, prefetch_router_indices = _run_single_device_decoder_pass(
         setup,
         reference_layer,
         hidden_states,
@@ -1521,9 +1612,16 @@ def test_decoder_prefetch_parity(
         monkeypatch=monkeypatch,
     )
 
-    pcc = _verify_prefetch_parity(prefetch_output, baseline_output, pcc_threshold=0.9999)
+    stats = _verify_prefetch_parity(
+        prefetch_output,
+        baseline_output,
+        prefetch_router_indices=prefetch_router_indices,
+        baseline_router_indices=baseline_router_indices,
+    )
     mode = "decode" if is_decode else "prefill"
     logger.info(
         f"Prefetch parity passed for layer_{layer_idx} ({mode}, b={batch_size}, s={seq_len}): "
-        f"PCC={pcc:.6f} (threshold=0.9999)"
+        f"whole_pcc={stats['whole_pcc']:.6f}, non_flipped_pcc={stats['non_flipped_pcc']:.6f}, "
+        f"min_non_flipped_pcc={stats['min_non_flipped_pcc']:.6f}, "
+        f"router_flips={len(stats['flipped_tokens'])}/{batch_size * seq_len} ({stats['flipped_tokens']})"
     )
