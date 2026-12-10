@@ -88,7 +88,7 @@ class MathOperation(Enum):
     Ema = OpSpec("ema", MathOpType.SFPU_UNARY)
     Exp = OpSpec("exponential", MathOpType.SFPU_UNARY)
     Exp2 = OpSpec("exp2", MathOpType.SFPU_UNARY)
-    # b^x via the SCALE_EN path of calculate_exponential; dispatched with a bf16
+    # b^x via the SCALE_EN path of calculate_exponential; dispatched with an fp32
     # scale of 0.5 so the op computes exp(0.5*x).
     ExpWithBase = OpSpec("exp_with_base", MathOpType.SFPU_UNARY)
     Fill = OpSpec("fill", MathOpType.SFPU_UNARY)

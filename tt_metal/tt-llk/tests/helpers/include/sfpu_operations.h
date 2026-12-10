@@ -137,12 +137,11 @@
 namespace ckernel::sfpu
 {
 
-// exp_with_base's scale, 0.5 (base b = e^0.5). bf16 for the calculate call's SFPMULI
-// immediate; the same bits shifted into fp32 for exp_init, which bakes the scale into the
-// approximate clamp path's constants. Mirrored as EXP_WITH_BASE_SCALE in
-// sfpu_dispatch_constants.py, which the golden reads.
-constexpr std::uint32_t EXP_WITH_BASE_SCALE_BF16 = 0x3F00u;
-constexpr std::uint32_t EXP_WITH_BASE_SCALE_FP32 = EXP_WITH_BASE_SCALE_BF16 << 16;
+// exp_with_base's scale, 0.5 (base b = e^0.5), as fp32: the calculate call multiplies the
+// input by it on the accurate paths, and exp_init bakes it into the approximate paths'
+// constants. Mirrored as EXP_WITH_BASE_SCALE in sfpu_dispatch_constants.py, which the golden
+// reads. test_sfpu_exp_scaled.py covers scales that are not exact in bf16.
+constexpr std::uint32_t EXP_WITH_BASE_SCALE_FP32 = 0x3F000000u;
 
 // The approximate clamp path of calculate_exponential is hand-unrolled for 8 rows and
 // ignores ITERATIONS (tt-llk#1486), so its callers run it per face over all four faces.
@@ -490,7 +489,7 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     else if constexpr (OPERATION == SfpuType::exp_with_base)
     {
         // "exp with base b" = b^x = exp(x * ln b); implemented as the SCALE_EN path
-        // of calculate_exponential (multiplies the input by a bf16 scale before exp).
+        // of calculate_exponential (multiplies the input by an fp32 scale before exp).
         // The accurate paths apply the scale in the calculate call. The approximate
         // clamp path does not read it there: it bakes the scale into the constants this
         // init programs, so the init carries the same 0.5 -- with 1.0 here it computed
@@ -931,7 +930,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
             (APPROX_MODE, is_fp32_dest_acc_en, false /* scale_en */, EXP_APPROX_CLAMP_ITERATIONS, CLAMP_NEGATIVE),
             dst_index,
             VectorMode::RC,
-            p_sfpu::kCONST_1_FP16B /* exp_base_scale_factor */);
+            p_sfpu::kCONST_1_FP32 /* exp_base_scale_factor */);
     }
     // Single call (else branch): calculate_exponential handles 8 or 32 iterations internally.
     else if constexpr (OPERATION == SfpuType::exponential)
@@ -943,7 +942,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
             (APPROX_MODE, is_fp32_dest_acc_en, false /* scale_en */, ITERATIONS, CLAMP_NEGATIVE),
             dst_index,
             vector_mode,
-            p_sfpu::kCONST_1_FP16B /* exp_base_scale_factor */);
+            p_sfpu::kCONST_1_FP32 /* exp_base_scale_factor */);
     }
     // exp_with_base, approximate clamp path: run as Exp's is, EXP_APPROX_CLAMP_ITERATIONS
     // per face over all four faces. Through one ITERATIONS call it processed 8 of a
@@ -956,25 +955,22 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_exponential_const_scale,
-            (APPROX_MODE, is_fp32_dest_acc_en, EXP_APPROX_CLAMP_ITERATIONS, CLAMP_NEGATIVE, EXP_WITH_BASE_SCALE_BF16),
+            (APPROX_MODE, is_fp32_dest_acc_en, EXP_APPROX_CLAMP_ITERATIONS, CLAMP_NEGATIVE, EXP_WITH_BASE_SCALE_FP32),
             dst_index,
             VectorMode::RC);
     }
     // exp_with_base = b^x = exp(x * ln b): the only op that drives calculate_exponential
-    // with SCALE_EN=true. The bf16 scale EXP_WITH_BASE_SCALE_BF16 == 0.5 selects base
-    // b = e^0.5, so the golden is exp(0.5*x); 0.5 is exact in bf16 so no scale-rounding
-    // error is added.
+    // with SCALE_EN=true. The fp32 scale EXP_WITH_BASE_SCALE_FP32 == 0.5 selects base
+    // b = e^0.5, so the golden is exp(0.5*x); 0.5 is exact in bf16, as exp_tile's scales are.
     //
-    // The bf16-accurate path (_sfpu_exp_21f_bf16_tti_) lowers the scale via TTI_SFPMULI,
-    // whose immediate operand must be a compile-time constant. Pass the scale through the
-    // test-only adapter's template arguments so SFPU_UNARY_CALL preserves that constness.
+    // The scale reaches the kernel through the test-only adapter's template arguments.
     else if constexpr (OPERATION == SfpuType::exp_with_base)
     {
         SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_exponential_const_scale,
-            (APPROX_MODE, is_fp32_dest_acc_en, ITERATIONS, CLAMP_NEGATIVE, EXP_WITH_BASE_SCALE_BF16),
+            (APPROX_MODE, is_fp32_dest_acc_en, ITERATIONS, CLAMP_NEGATIVE, EXP_WITH_BASE_SCALE_FP32),
             dst_index,
             vector_mode);
     }

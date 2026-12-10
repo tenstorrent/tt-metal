@@ -98,7 +98,7 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
     assert body[1:4] == [
         "sfpi::vFloat val = sfpi::dst_reg[0];",
         "sfpi::dst_reg[0] =",
-        "_ckernel_sfpu_exp_accurate_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);",
+        "_ckernel_sfpu_exp_accurate_fp32_scale_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);",
     ], body
     assert body[4] == "sfpi::dst_reg++;" and body[5] == "}"
     expected = "\n".join(
@@ -106,7 +106,8 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
             "    for (int d = 0; d < end; d++) {",  # end = 2 * (last live pair + 1): the face step is CR-based (see the header)
             "        if ((pair_mask >> (d >> 1)) & 1u) {",
             "            sfpi::vFloat val = sfpi::dst_reg[0];",
-            "            sfpi::dst_reg[0] = _ckernel_sfpu_exp_accurate_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);",
+            "            sfpi::dst_reg[0] =",
+            "                _ckernel_sfpu_exp_accurate_fp32_scale_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);",
             "        }",
             "        sfpi::dst_reg++;",
             "    }",

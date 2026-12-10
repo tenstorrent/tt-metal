@@ -23,8 +23,8 @@ sfpu_domains.
 
 import struct
 
-# exp_with_base(x) = exp(EXP_WITH_BASE_SCALE * x), base e^0.5: EXP_WITH_BASE_SCALE_BF16
-# (and its fp32 form for exp_init) in sfpu_operations.h.
+# exp_with_base(x) = exp(EXP_WITH_BASE_SCALE * x), base e^0.5: EXP_WITH_BASE_SCALE_FP32
+# in sfpu_operations.h.
 EXP_WITH_BASE_SCALE = 0.5
 
 # Comparison ops (UnaryGt/Lt/Ge/Le/Eq/Ne) compare x against this.

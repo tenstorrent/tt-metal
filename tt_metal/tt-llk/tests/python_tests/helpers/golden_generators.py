@@ -3279,7 +3279,7 @@ class UnarySFPUGolden:
         return self._elementwise_result(torch.exp2(input_tensor), x)
 
     def _exp_with_base(self, x):
-        # Matches the dispatch: calculate_exponential with SCALE_EN and a bf16
+        # Matches the dispatch: calculate_exponential with SCALE_EN and an fp32
         # scale of EXP_WITH_BASE_SCALE (0.5), i.e. exp(0.5 * x). 0.5 is exact in bf16, so
         # the only error versus this golden is the shared exp approximation itself.
         input_tensor = self._work_tensor(x)
