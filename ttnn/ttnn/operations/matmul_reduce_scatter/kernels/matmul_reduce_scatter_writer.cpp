@@ -25,17 +25,16 @@
 #endif
 
 #if MRS_ROLE == 0
+// Handoff with MRS_HS slots: up to MRS_HS finished pieces wait for their consumers at once. Piece k sits in slot
+// k % MRS_HS (the CB holds exactly MRS_HS x P tiles). Each consumer group (port E, port W, final) has its own done
+// counter on this core, so done signals of different consumers never conflate; the oldest piece is popped once its
+// group's counter covers it.
 void kernel_main() {
     constexpr uint32_t cb_out = get_compile_time_arg_val(1);
     constexpr uint32_t P = get_compile_time_arg_val(2);
-    constexpr uint32_t sem_done = get_compile_time_arg_val(3);
     constexpr uint32_t lane = get_compile_time_arg_val(4);
-    constexpr uint32_t sem_ready[4] = {
-        get_compile_time_arg_val(5),
-        get_compile_time_arg_val(6),
-        get_compile_time_arg_val(7),
-        get_compile_time_arg_val(8)};
-    constexpr uint32_t sem_base = get_compile_time_arg_val(9 + lane);
+    constexpr uint32_t HS = MRS_HS;
+    constexpr uint32_t sem_base = MRS_SEM_BASE0 + lane;
 
     uint32_t cx[3], cy[3];
     for (uint32_t i = 0; i < 3; ++i) {
@@ -52,21 +51,44 @@ void kernel_main() {
         noc_async_write_barrier();
     }
     const uint32_t npieces = get_common_arg_val<uint32_t>(0);
-    volatile tt_l1_ptr uint32_t* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_done));
-    uint32_t cnt[3] = {0, 0, 0};
+    volatile tt_l1_ptr uint32_t* done[3];
+    for (uint32_t g = 0; g < 3; ++g) {
+        done[g] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MRS_SEM_DONE0 + g));
+    }
+    auto grp_of = [&](uint32_t k) { return get_common_arg_val<uint32_t>(2 + 2 * k) >> 30; };
+    uint32_t cnt[3] = {0, 0, 0};       // pieces published per group
+    uint32_t popped_g[3] = {0, 0, 0};  // pieces popped per group
+    uint32_t popped = 0;
+    auto pop_oldest = [&](bool block) {
+        const uint32_t g = grp_of(popped);
+        if (block) {
+            noc_semaphore_wait_min(done[g], popped_g[g] + 1);
+        } else {
+            invalidate_l1_cache();
+            if (*done[g] < popped_g[g] + 1) {
+                return false;
+            }
+        }
+        popped_g[g]++;
+        cb_pop_front(cb_out, P);
+        popped++;
+        return true;
+    };
     MaybeDeviceZoneScope("mm-wr-handoff");
     for (uint32_t k = 0; k < npieces; ++k) {
-        const uint32_t grp = get_common_arg_val<uint32_t>(2 + 2 * k) >> 30;
-        {
-            cb_wait_front(cb_out, P);
+        if (k - popped == HS) {
+            pop_oldest(true);  // every slot is waiting for a consumer: free the oldest before piece k can be packed
         }
-        const uint32_t par = cnt[grp] & 1;
+        cb_wait_front(cb_out, (k - popped + 1) * P);
+        const uint32_t grp = grp_of(k);
+        const uint32_t par = cnt[grp] % HS;
         cnt[grp]++;
-        noc_semaphore_inc(get_noc_addr(cx[grp], cy[grp], get_semaphore(sem_ready[2 * lane + par])), 1);
-        {
-            noc_semaphore_wait_min(done, k + 1);
+        noc_semaphore_inc(get_noc_addr(cx[grp], cy[grp], get_semaphore(MRS_SEM_READY0 + lane * HS + par)), 1);
+        while (popped <= k && pop_oldest(false)) {
         }
-        cb_pop_front(cb_out, P);
+    }
+    while (popped < npieces) {
+        pop_oldest(true);
     }
     noc_async_atomic_barrier();
 }
@@ -75,10 +97,12 @@ void kernel_main() {
 using namespace tt::tt_fabric;
 
 void kernel_main() {
+    constexpr uint32_t cb_arr_a = get_compile_time_arg_val(1);
     constexpr uint32_t cb_send = get_compile_time_arg_val(3);
     constexpr uint32_t PK = get_compile_time_arg_val(4);
     constexpr uint32_t E = get_compile_time_arg_val(6);
     constexpr uint32_t NB = get_compile_time_arg_val(7);
+    constexpr uint32_t ABATCH = get_compile_time_arg_val(8);  // cb_arr_a holds 2 x ABATCH packets
     constexpr auto s_args = TensorAccessorArgs<16>();
     constexpr uint32_t TB = mrs::TB;
 
@@ -100,6 +124,8 @@ void kernel_main() {
         dsem[i] = get_arg_val<uint32_t>(a++);
         dbase[i] = get_arg_val<uint32_t>(a++);
     }
+    const uint32_t arr_base = get_arg_val<uint32_t>(a++);  // this port's inbound relay stream (landing slots)
+    const uint32_t arr_sem = get_arg_val<uint32_t>(a++);
     const uint32_t n_items = get_arg_val<uint32_t>(a++);
     const size_t items_idx = a;
     a += n_items;
@@ -127,15 +153,56 @@ void kernel_main() {
     }
 
     uint32_t ctr[3] = {0, 0, 0};
+    uint32_t a_slot = 0, a_incs = 0, a_pkts = 0;
     MaybeDeviceZoneScope("port-send");
     for (uint32_t it = 0; it < n_items; ++it) {
         const uint32_t word = get_arg_val<uint32_t>(items_idx + it);
         const uint32_t ds = word & 3;
+        const bool relay = (word >> 2) & 1;
         const uint32_t n = word >> 4;
         const uint32_t npk = (n + PK - 1) / PK;
         const uint64_t ctr_noc = get_noc_addr(dx[ds], dy[ds], dsem[ds]);
+        // relay arrivals (DRAM scratch -> cb_arr_a), a group of up to ABATCH packets ahead of the compute, as the
+        // final writer does: the reader (NCRISC / NoC0) only gathers the own tiles
+        uint32_t next_issue = 0, pushed = 0, pending = 0;
+        auto issue_group = [&]() {
+            if (!relay || next_issue >= npk) {
+                return;
+            }
+            uint32_t bs = ABATCH - a_pkts % ABATCH;
+            bs = (npk - next_issue) < bs ? (npk - next_issue) : bs;
+            cb_reserve_back(cb_arr_a, bs * PK);
+            const uint32_t wp = get_write_ptr(cb_arr_a);
+            for (uint32_t q = 0; q < bs; ++q) {
+                const uint32_t jj = next_issue + q;
+                const uint32_t t = (n - jj * PK) < PK ? (n - jj * PK) : PK;
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arr_sem), a_incs + (jj + 1 + E - 1) / E);
+                noc_async_read(S.get_noc_addr(mrs::slot_page(arr_base + a_slot, PK, NB)), wp + q * PK * TB, t * TB);
+                a_slot++;
+            }
+            next_issue += bs;
+            a_pkts += bs;
+            pending = bs;
+        };
+        auto push_pending = [&]() {
+            if (pending == 0) {
+                return;
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_arr_a, pending * PK);
+            pushed += pending;
+            pending = 0;
+        };
+        issue_group();
+        push_pending();
+        issue_group();
         for (uint32_t j = 0; j < npk; ++j) {
             const uint32_t t = (n - j * PK) < PK ? (n - j * PK) : PK;
+            if (relay && j >= pushed) {
+                push_pending();
+                issue_group();
+            }
             {
                 cb_wait_front(cb_send, PK);
             }
@@ -155,6 +222,13 @@ void kernel_main() {
             noc_async_writes_flushed();
             cb_pop_front(cb_send, PK);
         }
+        if (relay) {
+            a_incs += (npk + E - 1) / E;
+        }
+    }
+    if (a_incs > 0) {  // re-arm the arrival counter (global semaphore)
+        noc_semaphore_inc(get_noc_addr(arr_sem), 0u - a_incs);
+        noc_async_atomic_barrier();
     }
     conn.close();
 }

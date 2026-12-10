@@ -30,7 +30,7 @@ WRITER = str(KERNEL_DIR / "matmul_reduce_scatter_writer.cpp")
 # ---- knobs (single source of truth) ----
 MAX_KB = 64  # K tiles per K-block (largest divisor of Kt <= MAX_KB that fits L1): few multicast rounds per piece
 W_DEPTH = 2  # W K-blocks in flight
-HANDOFF_SLOTS = 2  # bf16 pieces per matmul core (fixed: the consumers' slot addressing assumes 2)
+HANDOFF_SLOTS = 4  # bf16 pieces per matmul core in flight to the workers (piece k in slot k % HANDOFF_SLOTS)
 PKT_BATCH = 4  # packets per worker-reader barrier (gather + arrival reads)
 PKT_DEPTH = 2 * PKT_BATCH  # packets per worker CB
 INC_EVERY = 4  # fused write + arrival increment on every INC_EVERY-th packet of an item (and its last)
@@ -40,6 +40,8 @@ EFFICIENCY_SLACK = 1.10  # chunks: the largest C <= the design rule whose lane m
 T_TILE_MM_NS = 24.0  # one 32x32x32 tile matmul at HiFi2 (sol.py's rate over 110 cores)
 FIDELITY_COST = {"LoFi": 0.5, "HiFi2": 1.0, "HiFi3": 1.5, "HiFi4": 2.0}
 LANE_DRAM_BYTES_PER_NS = 180.0  # DRAM read rate one lane's line senders reach (half the chip's)
+AUTO_KNOBS = True  # measured chunk / K-block rule (hand_mrs sweep); off = model + MAX_KB
+MIN_PIECE_WORK = 300  # auto: a piece's P x Kt (tile-K products per core) worth a chunk
 CHUNKS_OVERRIDE = None  # int: force C (perf experiments); None = chunks_for()
 
 # ---- CB indices (semantic) ----
@@ -54,10 +56,11 @@ CB_SEND = 7  # worker: sum (or copy) to send / write
 
 # ---- program-local semaphore ids ----
 # matmul cores: 0..3 are the two Mcast channels (A, W); SEM_DONE after them
-SEM_DONE = 4
+SEM_DONE = 4  # matmul cores: done counters per consumer group (port E, port W, final): 4, 5, 6
+SEM_DONE_G = (4, 5, 6)
 # worker cores (disjoint from the matmul cores): ready counters [lane][parity], slot base mailbox [lane]
-SEM_READY = (0, 1, 2, 3)  # lane 0 even, lane 0 odd, lane 1 even, lane 1 odd
-SEM_BASE = (4, 5)
+SEM_READY = tuple(range(2 * HANDOFF_SLOTS))  # workers: [lane * HANDOFF_SLOTS + slot parity]
+SEM_BASE = (2 * HANDOFF_SLOTS, 2 * HANDOFF_SLOTS + 1)
 
 ROLE_MM, ROLE_PORT, ROLE_FINAL = 0, 1, 2
 GROUP_PORT_E, GROUP_PORT_W, GROUP_FINAL = 0, 1, 2
@@ -187,6 +190,14 @@ def plan_geometry(
 
     fid = FIDELITY_COST.get(str(fidelity).rsplit(".", 1)[-1], 1.0)
 
+    def kb_cap(P):
+        """auto: >= 2 K-blocks per piece (K pipelining); 16-tile K-blocks for big pieces (P >= 6) and long K."""
+        if not AUTO_KNOBS or CHUNKS_OVERRIDE is not None:
+            return MAX_KB
+        if P >= 6 and Kt >= 64:
+            return 16
+        return max(1, min(MAX_KB, Kt // 2))
+
     def evaluate(lane, rect, c, co=1):
         """(estimated ns, state) of one lane at chunk counts (c, co); None when no block fits L1. Estimate =
         max(matmul: whole tiles per core x pieces x Kt, DRAM: A and W bytes incl. re-reads of streamed operands)."""
@@ -199,7 +210,7 @@ def plan_geometry(
         ]
         rows_const = len({(r[0], r[2]) for r in rects}) == 1
         cols_const = len({(r[1], r[3]) for r in rects}) == 1
-        fit = _fit_l1(mt, nt, Kt, a_tile_bytes, w_tile_bytes, rows_const, cols_const)
+        fit = _fit_l1(mt, nt, Kt, a_tile_bytes, w_tile_bytes, rows_const, cols_const, kb_cap(P))
         if fit is None:
             return None
         kb, a_res, w_res = fit
@@ -237,6 +248,16 @@ def plan_geometry(
         floor = min(e[0] for e in ests.values())
         if CHUNKS_OVERRIDE is not None and want in ests:
             c_sel = want
+        elif AUTO_KNOBS:
+            c_model = max(c for c, e in ests.items() if e[0] <= EFFICIENCY_SLACK * floor)  # auto only lowers C
+            # the largest C whose pieces keep >= MIN_PIECE_WORK tile-K products per core and whose A stays resident
+            # (a streamed A is re-read from DRAM once per chunk); else C = 1
+            ok = [
+                c
+                for c, e in ests.items()
+                if c == 1 or (all(st[2] * Kt >= MIN_PIECE_WORK and st[10] for st in e[1]) and c <= c_model)
+            ]
+            c_sel = max(ok)
         else:
             c_sel = max(c for c, e in ests.items() if e[0] <= EFFICIENCY_SLACK * floor)
         key = (ests[c_sel][0], -c_sel)
@@ -256,7 +277,7 @@ def plan_geometry(
     return dict(Mt=Mt, Kt=Kt, Nt=Nt, bh=bh, bw=bw, lanes=lanes, worker_cells=worker_cells, gx=gx, gy=gy)
 
 
-def _fit_l1(mt, nt, Kt, ta, tw, rows_const, cols_const):
+def _fit_l1(mt, nt, Kt, ta, tw, rows_const, cols_const, max_kb=None):
     """(kb, A resident, W resident) or None. An operand is resident (loaded once, re-pushed without data) when its
     rows / cols never change over the lane's pieces and its whole K fits; otherwise it streams double-buffered.
     Residency wins over a larger K-block (a streamed operand is re-read from DRAM every piece)."""
@@ -264,7 +285,7 @@ def _fit_l1(mt, nt, Kt, ta, tw, rows_const, cols_const):
         {(a, w) for a in (rows_const, False) for w in (cols_const, False)},
         key=lambda o: (-int(o[0]) - int(o[1]), -int(o[0])),
     )
-    kbs = sorted((d for d in range(1, min(MAX_KB, Kt) + 1) if Kt % d == 0), reverse=True)
+    kbs = sorted((d for d in range(1, min(max_kb or MAX_KB, Kt) + 1) if Kt % d == 0), reverse=True)
     for a_res, w_res in options:
         for kb in kbs:
             nkb = Kt // kb
@@ -589,6 +610,12 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
         processor=getattr(ttnn.DataMovementProcessor, risc), noc=getattr(ttnn.NOC, noc)
     )
     plan_key = [("MRS_PLAN", f"{Mt}_{Kt}_{Nt}_{G}_{L}_{int(ring)}_{sd}_{'_'.join(str(l.npo) for l in lanes)}")]
+    plan_key += [
+        ("MRS_HS", str(HANDOFF_SLOTS)),
+        ("MRS_SEM_READY0", str(SEM_READY[0])),
+        ("MRS_SEM_BASE0", str(SEM_BASE[0])),
+        ("MRS_SEM_DONE0", str(SEM_DONE_G[0])),
+    ]
 
     # lane table entry words (common runtime args): r0 | c0 << 16, h | w << 16 | group << 30
     def table_words(tab):
@@ -722,16 +749,15 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
                 ttnn.KernelDescriptor(
                     kernel_source=WRITER,
                     core_ranges=act_crs,
-                    compile_time_args=[ROLE_MM, CB_HANDOFF, lane.P, SEM_DONE, lane.idx]
-                    + list(SEM_READY)
-                    + list(SEM_BASE),
+                    compile_time_args=[ROLE_MM, CB_HANDOFF, lane.P, SEM_DONE, lane.idx],
                     runtime_args=mm_writer_rt,
                     common_runtime_args=[len(tab)] + tab_words,
                     defines=plan_key + [("MRS_ROLE", "0")],
                     config=dm("RISCV_0", "NOC_1"),
                 )
             )
-            sems.append(ttnn.SemaphoreDescriptor(id=SEM_DONE, core_ranges=act_crs, initial_value=0))
+            for sid in SEM_DONE_G:
+                sems.append(ttnn.SemaphoreDescriptor(id=sid, core_ranges=act_crs, initial_value=0))
 
         # ---------------- workers
         wk_cbs_tiles = PKT_DEPTH * PK
@@ -746,7 +772,7 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
         for lane in lanes:
             common += lane_geo_words(lane)
         wk_ct = [CB_OWN, CB_ARR_A, CB_ARR_B, CB_SEND, PK, L, INC_EVERY, num_banks, PKT_BATCH, SEM_DONE]
-        wk_ct += list(SEM_READY) + list(SEM_BASE)
+        wk_ct += [0] * 6  # (sem ids now come from the MRS_SEM_* defines; keeps the accessor offset at 16)
 
         rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         port_wr_cells, final_cells_used = [], []
@@ -786,13 +812,16 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
             for li, k in its:
                 o = ch["tables"][li][k][0]
                 dsel = 1 + li if o == dpos else 0
-                dwords += [dsel | (item_tiles(ch, li, k, l) << 4)]
+                dwords += [dsel | (int(is_relay(ch, d, li, k)) << 2) | (item_tiles(ch, li, k, l) << 4)]
             peer_opp = virt(port_cell[(1 - d, l)])
             node = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
             dnode = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*dcoord))
             route = int(dnode.chip_id) if is_2d else 1
             wr_rt[x][y] = (
-                [1, s_addr, g_ready, peer_opp.x, peer_opp.y, int(dnode.mesh_id), route] + dest + [len(its)] + dwords
+                [1, s_addr, g_ready, peer_opp.x, peer_opp.y, int(dnode.mesh_id), route]
+                + dest
+                + [ch["stream_base"][("port", d, l)], g_arr_a, len(its)]
+                + dwords
             )
             port_wr_cells.append((cell, node, dnode, links_of(coord, dcoord)[l]))
         for (li, l), cell in final_cell.items():

@@ -132,13 +132,8 @@ void kernel_main() {
     constexpr uint32_t E = get_compile_time_arg_val(6);
     constexpr uint32_t NB = get_compile_time_arg_val(7);
     constexpr uint32_t BATCH = get_compile_time_arg_val(8);
-    constexpr uint32_t sem_done = get_compile_time_arg_val(9);
-    constexpr uint32_t sem_ready[4] = {
-        get_compile_time_arg_val(10),
-        get_compile_time_arg_val(11),
-        get_compile_time_arg_val(12),
-        get_compile_time_arg_val(13)};
-    constexpr uint32_t sem_base[2] = {get_compile_time_arg_val(14), get_compile_time_arg_val(15)};
+    constexpr uint32_t HS = MRS_HS;  // handoff slots per matmul core
+    constexpr uint32_t sem_base[2] = {MRS_SEM_BASE0, MRS_SEM_BASE0 + 1};
     constexpr auto s_args = TensorAccessorArgs<16>();
     constexpr uint32_t TB = mrs::TB;
     constexpr uint32_t MAX_PENDING = 64;
@@ -186,7 +181,7 @@ void kernel_main() {
         const uint32_t lane = w0 & 1;
         const uint32_t k = (w0 >> 1) & 0x7FF;
 #if MRS_ROLE == 1
-        const uint32_t arr_mask = (w0 >> 12) & 1;  // relay: one arrival on stream 0
+        const uint32_t arr_mask = 0;  // relay arrivals are read by the port writer (BRISC / NoC1)
 #else
         const uint32_t arr_mask = 0;  // the final's arrivals are read by its writer (BRISC, NoC1) — Perf 1
         (void)flags;
@@ -200,22 +195,23 @@ void kernel_main() {
             slot_base[lane] = *bp;
         }
         {
-            const uint32_t par = ready_cnt[lane] & 1;
+            const uint32_t par = ready_cnt[lane] % HS;
             volatile tt_l1_ptr uint32_t* rp =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ready[2 * lane + par]));
-            noc_semaphore_wait_min(rp, mrs::share_cores(g, link, L) * (ready_cnt[lane] / 2 + 1));
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MRS_SEM_READY0 + lane * HS + par));
+            noc_semaphore_wait_min(rp, mrs::share_cores(g, link, L) * (ready_cnt[lane] / HS + 1));
             ready_cnt[lane]++;
         }
-        const uint32_t slot = slot_base[lane] + (k & 1) * g.P * TB;
+        const uint32_t slot = slot_base[lane] + (k % HS) * g.P * TB;
         const uint32_t npk = (n + PK - 1) / PK;
         // Packets go in batches of up to BATCH under one barrier; a batch never crosses a BATCH boundary of any CB it
         // fills (the CBs hold 2 x BATCH packets), so its reservation never wraps.
         uint32_t pos = 0, j = 0, jb = 0, bs = 0, wp_own = 0, wp_arr[2] = {0, 0};
         // cores whose tiles are all requested; `done` goes out after the next barrier
         uint32_t pend_x[MAX_PENDING], pend_y[MAX_PENDING], npend = 0;
+        const uint32_t sem_done_addr = get_semaphore(MRS_SEM_DONE0 + p.grp);  // this piece's consumer group
         auto flush_done = [&]() {
             for (uint32_t i = 0; i < npend; ++i) {
-                noc_semaphore_inc(get_noc_addr(pend_x[i], pend_y[i], get_semaphore(sem_done)), 1);
+                noc_semaphore_inc(get_noc_addr(pend_x[i], pend_y[i], sem_done_addr), 1);
             }
             npend = 0;
         };
