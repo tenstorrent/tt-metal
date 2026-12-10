@@ -333,6 +333,20 @@ ttnn::Tensor reshape_rm(
         memory_config,
         sub_core_grid);
 }
+// A tiled reshape that keeps the last dim runs natively on
+// ReshapeViewTiledRowsProgramFactory. Its kernels take the shapes as runtime
+// args, so they compile once for every shape, and it keeps no page map.
+// Codegen's tile-rows program compiles per shape, so routing leaves these calls
+// to native. reshape_tiled asserts that each of them reaches that factory after
+// the squeeze to rank 3.
+static bool native_takes_row_factory(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
+    const auto dtype = tensor.dtype();
+    const bool native_dtype = dtype == DataType::BFLOAT16 || dtype == DataType::FLOAT32 || dtype == DataType::INT32 ||
+                              dtype == DataType::UINT32 || is_block_float(dtype);
+    const auto& in = tensor.logical_shape();
+    return native_dtype && ttnn::prim::reshape_tiled_rows_layout(tensor) && logical_shape.rank() >= 2 &&
+           in[-1] == logical_shape[-1] && in[-2] != 0 && logical_shape[-2] != 0;
+}
 }  // namespace detail
 
 ttnn::Tensor PerformView(
@@ -410,6 +424,10 @@ ttnn::Tensor reshape_tiled(
     const auto requested_padded_shape_3d = compute_padded_shape(requested_shape_3d);
     const auto input_padded_shape_3d = compute_padded_shape(input_tensor_shape_3d);
     auto tensor3d = PerformView(tensor, input_tensor_shape_3d, input_padded_shape_3d);
+    TT_ASSERT(
+        !detail::native_takes_row_factory(tensor, logical_shape) ||
+            ttnn::prim::reshape_view_tiled_keeps_last_dim(tensor3d, requested_shape_3d, requested_padded_shape_3d),
+        "A reshape routed to native for the row factory would take the page-map factory");
 
     if (memory_config.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED ||
         memory_config.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED ||
@@ -582,33 +600,6 @@ namespace ttnn::operations::data_movement::detail {
 namespace {
 
 enum class ReshapeImpl { ROUTED, NATIVE, CODEGEN };
-
-// A tiled reshape that keeps the last dim runs natively on
-// ReshapeViewTiledRowsProgramFactory. Its kernels take the shapes as runtime
-// args, so they compile once for every shape, and it keeps no page map.
-// Codegen's tile-rows program compiles per shape, so routing leaves these calls
-// to native. This function must accept only calls that
-// reshape_view_tiled_keeps_last_dim accepts after the squeeze to rank 3, or
-// they land on the page-map factory.
-bool native_takes_row_factory(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
-    using tt::constants::TILE_HEIGHT;
-    using tt::constants::TILE_WIDTH;
-    const auto dtype = tensor.dtype();
-    const bool native_dtype = dtype == DataType::BFLOAT16 || dtype == DataType::FLOAT32 || dtype == DataType::INT32 ||
-                              dtype == DataType::UINT32 || is_block_float(dtype);
-    if (tensor.layout() != Layout::TILE || !native_dtype || logical_shape.rank() < 2 ||
-        tensor.logical_shape().rank() < 2 || tensor.logical_shape()[-1] != logical_shape[-1]) {
-        return false;
-    }
-    const auto& tile = tensor.tensor_spec().tile();
-    const auto tile_shape = tile.get_tile_shape();
-    const auto face_shape = tile.get_face_shape();
-    const auto& in = tensor.logical_shape();
-    const auto& padded = tensor.padded_shape();
-    return tile_shape[0] == TILE_HEIGHT && tile_shape[1] == TILE_WIDTH && face_shape[0] == 16 && face_shape[1] == 16 &&
-           padded.rank() == in.rank() && padded[-1] == tt::round_up(in[-1], TILE_WIDTH) &&
-           padded[-2] == tt::round_up(in[-2], TILE_HEIGHT);
-}
 
 // The codegen plan when routing should take it. The padded shape and pad_value are free-function arguments the prim
 // never sees, so call_contract_violation checks them here.
