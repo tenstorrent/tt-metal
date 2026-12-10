@@ -104,8 +104,8 @@ def test_memory_config_from_json_shard_spec_missing_field_raises(field, expect_e
 @pytest.mark.parametrize(
     "shape, match",
     [
-        pytest.param(5, "shape: Expected a JSON array, got number", id="non-array"),
-        pytest.param([32, 32, 32], "shape: Expected a JSON array of 2 elements, got 3", id="over-long"),
+        pytest.param(5, "Expected a JSON array, got number", id="non-array"),
+        pytest.param([32, 32, 32], "Expected a JSON array of 2 elements, got 3", id="over-long"),
     ],
 )
 def test_memory_config_from_json_invalid_shard_shape_raises(shape, match, expect_error):
