@@ -43,6 +43,7 @@ void kernel_main() {
     constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(ct::POS_PAGE_BYTES);
     constexpr bool pos_scalar = get_compile_time_arg_val(ct::POS_IS_SCALAR) != 0;
     constexpr uint32_t T_local_tiles = get_compile_time_arg_val(ct::T_LOCAL_TILES);
+    constexpr uint32_t cache_batches = get_compile_time_arg_val(ct::CACHE_BATCHES);
     constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(ct::MAILBOX_SLOT_BYTES);
     constexpr uint32_t meta_stride = get_compile_time_arg_val(ct::META_STRIDE);
     // k_fwd, k_bwd, w_fwd, w_bwd consecutive
@@ -118,6 +119,9 @@ void kernel_main() {
     const auto weights = TensorAccessor(weights_args, weights_addr, weights_tile_bytes);
     const uint32_t write_end = (valid + 31) / 32 * 32;
     const uint32_t batch = slot * num_layers + layer_idx;
+    // Position tensors are the caller's contract (the host checks only ints): a slot or a row outside the cache skips
+    // its write. The rows are still consumed, so the exchange and the CBs run as usual.
+    const bool slot_in_cache = slot < cache_batches / num_layers;
     uint32_t posted_total = 0;
 
     for (uint32_t b = 0; b < row_blocks; ++b) {
@@ -174,8 +178,8 @@ void kernel_main() {
             }
             if (cached < n_fin && cb_pages_available_at_front(cb_k_cache, 4)) {
                 const uint32_t pos = row_position(kv, S, sp, s, fin_rows[cached]);
-                if (pos >= kv && pos < write_end) {
-                    const uint32_t local_row = (pos / CG) * w + pos % w;
+                const uint32_t local_row = (pos / CG) * w + pos % w;
+                if (slot_in_cache && pos >= kv && pos < write_end && local_row / 32 < T_local_tiles) {
                     const uint32_t page = (batch * T_local_tiles + local_row / 32) * 4;
                     const uint32_t src = get_read_ptr(cb_k_cache);
                     for (uint32_t j = 0; j < 4; ++j) {

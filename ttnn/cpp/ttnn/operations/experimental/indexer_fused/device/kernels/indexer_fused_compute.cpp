@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// A-cell compute (always fp32 DEST: the cross-device sums and the LayerNorm stay fp32 whatever the caller asks). Per
+// A-cell compute (always fp32 DEST: the partial sums and the LayerNorm accumulate in fp32 whatever the caller asks;
+// the partials cross devices in the exchange dtype, bf16, re-rounded at every relay hop). Per
 // row block (the cell's rows in passes of Rp), in this order:
 //   kw_partial(k)   band (Rp x Kt_a) @ wk -> cb_k_partial (Rp x 4 fp32), packer L1 accumulation over K-blocks
 //   kw_send(k)      k START rows -> cb_kw_send (exchange dtype)
@@ -61,8 +62,6 @@ constexpr uint32_t cb_land_w_bwd = cb_land_k_fwd + 3;
 constexpr uint32_t cb_k_partial = get_compile_time_arg_val(ct::CB_K_PARTIAL);
 constexpr uint32_t cb_w_partial = get_compile_time_arg_val(ct::CB_W_PARTIAL);
 constexpr uint32_t cb_kw_send = get_compile_time_arg_val(ct::CB_KW_SEND);
-constexpr uint32_t cb_k_sum = get_compile_time_arg_val(ct::CB_K_SUM);
-constexpr uint32_t cb_k_cent = get_compile_time_arg_val(ct::CB_K_CENT);
 constexpr uint32_t cb_ln_stat = get_compile_time_arg_val(ct::CB_LN_STAT);
 constexpr uint32_t cb_k_cache = get_compile_time_arg_val(ct::CB_K_CACHE);
 constexpr uint32_t cb_weights_out = get_compile_time_arg_val(ct::CB_WEIGHTS_OUT);
@@ -231,10 +230,9 @@ ALWI void reuse_bcast_row_tile(uint32_t cb, uint32_t itile, uint32_t idst) {
 
 // Key LayerNorm of the fp32 row in DEST[0..3], in place: SFPU mean / rstd / normalize (key_ln_sfpu.hpp), then
 // * gamma and + beta on the FPU with the DEST tile as SrcA and the row-broadcast affine tile as SrcB.
-// Raw LLK: replaces ckl::reduce (x2), ckl::sub, ckl::square, ckl::mul (x2), ckl::add, i.e. seven CB round trips of
-// R x 4 fp32 tiles through cb_k_sum / cb_k_cent / cb_ln_stat, with one DEST window; no helper keeps a row in DEST
-// across a row reduce, and DestReuseBinary has no broadcast CB operand. FIN + LayerNorm on one core is about 1.4x
-// faster this way.
+// Raw LLK, one DEST window: the helpers (ckl::reduce x2, sub, square, mul x2, add) would take seven CB round trips of
+// R x 4 fp32 tiles, since no helper keeps a row in DEST across a row reduce and DestReuseBinary has no broadcast CB
+// operand. FIN + LayerNorm on one core is about 1.4x faster this way.
 ALWI void key_ln_dest() {
     MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
     MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::calculate_key_ln<eps_bits>, 0, VectorMode::RC_custom)));

@@ -534,8 +534,6 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_K_PARTIAL] = ifa::cb::K_PARTIAL;
         c[ct::CB_W_PARTIAL] = ifa::cb::W_PARTIAL;
         c[ct::CB_KW_SEND] = ifa::cb::KW_SEND;
-        c[ct::CB_K_SUM] = ifa::cb::K_SUM;
-        c[ct::CB_K_CENT] = ifa::cb::K_CENT;
         c[ct::CB_LN_STAT] = ifa::cb::LN_STAT;
         c[ct::CB_K_CACHE] = ifa::cb::K_CACHE;
         c[ct::CB_WEIGHTS_OUT] = ifa::cb::WEIGHTS_OUT;
@@ -596,6 +594,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::POS_PAGE_BYTES] = pos_page;
         c[ct::POS_IS_SCALAR] = pos_scalar ? 1u : 0u;
         c[ct::T_LOCAL_TILES] = T_local_tiles;
+        c[ct::CACHE_BATCHES] = cache.logical_shape()[0];
         c[ct::MAILBOX_SLOT_BYTES] = pl::kMailboxSlotBytes;
         c[ct::META_STRIDE] = pl::kMetaStride;
         c[ct::CB_LAND_FIRST] = ifa::cb::LAND_K_FWD;

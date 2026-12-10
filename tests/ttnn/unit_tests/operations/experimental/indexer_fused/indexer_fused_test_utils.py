@@ -266,6 +266,14 @@ def hadamard(dim=D):
     return (m * dim**-0.5).to(torch.bfloat16)
 
 
+def random_orthogonal(dim=D, seed=0):
+    """A random orthonormal matrix (QR of a Gaussian one, signs fixed): not symmetric, unlike the Sylvester Hadamard, so
+    a case with it tells the rotation from its transpose and catches a rotation the op ignores."""
+    g = torch.Generator().manual_seed(seed)
+    q, r = torch.linalg.qr(torch.randn(dim, dim, generator=g, dtype=torch.float64))
+    return (q * torch.sign(torch.diagonal(r))).to(torch.bfloat16)
+
+
 def pytorch_indexer_fused(
     hidden,
     qr,
@@ -718,7 +726,7 @@ class IndexerCase:
         self.slot = self.extras.get("slot", SLOT)
         self.layer = self.extras.get("layer", LAYER)
         # NoPE (Kimi K3.1) normalizes keys with its rms_norm_eps; GLM-5.3 / DeepSeek-V3.2 with 1e-6.
-        self.epsilon = 1e-5 if variant == "nope" else 1e-6
+        self.epsilon = self.extras.get("epsilon", 1e-5 if variant == "nope" else 1e-6)
 
         # TP slices of the hidden dim: wk / weights_proj differ per TP rank and repeat along SP, as the models shard
         # them. The 1 / sqrt(G * Hs) scale keeps each group sum near unit scale.
@@ -741,7 +749,9 @@ class IndexerCase:
         self.rotation = None
         if variant == "rope_hadamard":
             self.rope = rope_tables(ROPE_CHUNKS * self.chunk_global)
-            self.rotation = hadamard()
+            self.rotation = (
+                random_orthogonal(seed=self.seed + 600) if self.extras.get("rotation") == "orthogonal" else hadamard()
+            )
         elif variant != "nope":
             raise ValueError(f"unknown variant {variant!r}")
 
@@ -790,7 +800,12 @@ class IndexerCase:
 
     def _hidden(self, chunk):
         R, C = self.mesh_shape
-        return _randn((R, C, *self.shapes["hidden_states"]), self.seed + 10 * chunk + 1).to(torch.bfloat16)
+        hidden = _randn((R, C, *self.shapes["hidden_states"]), self.seed + 10 * chunk + 1)
+        # extras key_row_scale: every 4th row scaled down, so its key row's variance is near scale**2 (a LayerNorm
+        # whose epsilon matters there)
+        if "key_row_scale" in self.extras:
+            hidden[..., ::4, :] *= self.extras["key_row_scale"]
+        return hidden.to(torch.bfloat16)
 
     def _qr(self, chunk):
         R, C = self.mesh_shape

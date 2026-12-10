@@ -28,8 +28,6 @@ constexpr uint32_t LAND_W_BWD = 14;
 constexpr uint32_t K_PARTIAL = 15;
 constexpr uint32_t W_PARTIAL = 16;
 constexpr uint32_t KW_SEND = 17;
-constexpr uint32_t K_SUM = 18;
-constexpr uint32_t K_CENT = 19;
 constexpr uint32_t LN_STAT = 20;
 constexpr uint32_t K_CACHE = 21;
 constexpr uint32_t WEIGHTS_OUT = 22;
@@ -243,8 +241,6 @@ enum : uint32_t {
     CB_K_PARTIAL,
     CB_W_PARTIAL,
     CB_KW_SEND,
-    CB_K_SUM,
-    CB_K_CENT,
     CB_LN_STAT,
     CB_K_CACHE,
     CB_WEIGHTS_OUT,
@@ -294,6 +290,7 @@ enum : uint32_t {
     POS_PAGE_BYTES,
     POS_IS_SCALAR,  // 1: the position common args (SLOT/KV/VALID_ADDR) hold the values, not tensor addresses
     T_LOCAL_TILES,
+    CACHE_BATCHES,  // index_kv_cache's batch slots, U * L
     MAILBOX_SLOT_BYTES,
     META_STRIDE,
     CB_LAND_FIRST,

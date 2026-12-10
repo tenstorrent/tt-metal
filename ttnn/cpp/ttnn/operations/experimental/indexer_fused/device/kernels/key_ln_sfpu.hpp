@@ -4,7 +4,7 @@
 // Key LayerNorm statistics and normalization on the SFPU, in place on one tile-row (4 fp32 tiles, D = 128) held in
 // DEST tiles 0..3: x <- (x - mean) * rsqrt(var + eps), in fp32.
 //
-// Raw SFPU (replaces ckl::reduce + ckl::sub / square / mul on cb_k_sum / cb_k_cent / cb_ln_stat): a row's 128 values
+// Raw SFPU (instead of ckl::reduce + ckl::sub / square / mul through CBs): a row's 128 values
 // are the 16 SFPU vectors (4 tiles x 2 faces x even / odd columns) of its 4-row group, and each lane of a vector is
 // (row, column % 8), so a row sum is 15 lane-wise adds plus a cyclic 8-lane butterfly (SFPSHFT2 rotates) that leaves
 // the sum in every lane of the row: mean and rstd come out already broadcast for the lane-wise normalize. The

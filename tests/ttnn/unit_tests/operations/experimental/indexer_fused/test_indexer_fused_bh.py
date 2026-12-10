@@ -513,6 +513,37 @@ def test_cache_slot_addressing(slot, layer, sp_axis, mesh_device):
     case.check(case.call(), 0, before)
 
 
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+@pytest.mark.parametrize("fidelity", [ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi4], ids=["hifi3", "hifi4"])
+def test_math_fidelity(fidelity, sp_axis, mesh_device):
+    """The higher fidelities the op accepts (HiFi2 is the default the rest of the suite runs)."""
+    run_indexer_fused(
+        REGRESSION_INPUTS,
+        mesh_device=mesh_device,
+        extras={"math_fidelity": fidelity},
+        **{**_REGRESSION_AXES, "sp_axis": sp_axis},
+    )
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+def test_rotation_orthogonal(sp_axis, mesh_device):
+    """A random orthogonal rotation: not symmetric, unlike the Hadamard, so a transposed or ignored rotation fails."""
+    axes = {**_REGRESSION_AXES, "variant": "rope_hadamard", "sp_axis": sp_axis}
+    run_indexer_fused(REGRESSION_INPUTS, mesh_device=mesh_device, extras={"rotation": "orthogonal"}, **axes)
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+def test_epsilon_reaches_layernorm(sp_axis, mesh_device):
+    """Every 4th key row with a variance near a non-default epsilon (1e-4): an epsilon the kernel dropped or replaced
+    would normalize those rows differently."""
+    run_indexer_fused(
+        REGRESSION_INPUTS,
+        mesh_device=mesh_device,
+        extras={"epsilon": 1e-4, "key_row_scale": 1e-2},
+        **{**_REGRESSION_AXES, "sp_axis": sp_axis},
+    )
+
+
 @pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
 def test_deterministic(sp_axis, mesh_device):
     """The same call three times is bit-identical on every device: q, head weights and the cache (no race between
@@ -618,6 +649,19 @@ def _refusals():
         kv = CACHE_CHUNKS * case.chunk_global - 32
         return {"positions": (case.slot, kv, kv + case.chunk_global)}
 
+    def num_links_three(case):
+        return {"num_links": 3}
+
+    def output_in_place(case):
+        return {"output_tensors": [case.tt_qr, None]}
+
+    def outputs_shared(case):
+        out = ttnn.clone(case.tt_qr)
+        return {"output_tensors": [out, out]}
+
+    def output_wrong_shape(case):
+        return {"output_tensors": [ttnn.clone(case.tt_qr), None]}
+
     def hidden_on_host(case):
         case.tt_hidden = ttnn.from_device(case.tt_hidden)
         return {}
@@ -644,6 +688,10 @@ def _refusals():
         pytest.param(slot_int_out_of_range, ValueError, "must be below the index cache", id="slot_int_out_of_range"),
         pytest.param(kv_int_past_valid, ValueError, "must not exceed valid_global", id="kv_int_past_valid"),
         pytest.param(valid_int_past_cache, ValueError, "past the index cache's", id="valid_int_past_cache"),
+        pytest.param(num_links_three, NotImplementedError, "num_links", id="num_links_three"),
+        pytest.param(output_in_place, ValueError, "q\\) must not share a buffer with an input", id="output_in_place"),
+        pytest.param(outputs_shared, ValueError, "q and weights must not share a buffer", id="outputs_shared"),
+        pytest.param(output_wrong_shape, ValueError, "output_tensor \\(q\\) shape", id="output_wrong_shape"),
         pytest.param(hidden_on_host, ValueError, "hidden_states must be an allocated device", id="hidden_on_host"),
         pytest.param(cache_dim1_two, ValueError, "index_kv_cache must be \\(U\\*L, 1", id="cache_dim1_two"),
     ]

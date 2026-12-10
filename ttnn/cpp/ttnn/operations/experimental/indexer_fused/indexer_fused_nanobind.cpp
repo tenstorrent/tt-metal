@@ -168,6 +168,9 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             DRAM interleaved, and its element 0 is read on device every call, so a trace replay uses what the caller
             wrote into it since the capture. An int is written into the program on every call and allocates nothing;
             under trace capture its value is baked into the trace, like any other host argument.
+            Ints are checked against the cache and the RoPE tables (ValueError). Tensors are not read on the host:
+            they must hold the same values on every device of a TP group (each device counts its neighbours'
+            arrivals from them, so differing values hang the mesh), and a slot or row past the cache skips its write.
 
         Keyword Args:
             resources (ttnn.experimental.IndexerFusedResources): the mesh's counters and mailboxes, from

@@ -151,14 +151,15 @@ void check_on_full_mesh(const IndexerFusedInputs& t) {
 }
 
 void validate_outputs(const IndexerFusedParams& attrs, const IndexerFusedInputs& t) {
-    const auto specs = IndexerFusedDeviceOperation::compute_output_specs(attrs, t);
-    check_given_output(t.q_output, specs[0], t.hidden_states, "q");
-    check_given_output(t.weights_output, specs[1], t.hidden_states, "weights");
+    // Aliasing first: an output sharing a buffer is refused as such, whatever its spec.
     refuse_in_place(t, t.q_output, "q");
     refuse_in_place(t, t.weights_output, "weights");
     require(
         !t.q_output.has_value() || !t.weights_output.has_value() || t.q_output->buffer() != t.weights_output->buffer(),
         "indexer_fused: output_tensor q and weights must not share a buffer");
+    const auto specs = IndexerFusedDeviceOperation::compute_output_specs(attrs, t);
+    check_given_output(t.q_output, specs[0], t.hidden_states, "q");
+    check_given_output(t.weights_output, specs[1], t.hidden_states, "weights");
 }
 
 uint32_t tp_size(const IndexerFusedParams& attrs) { return attrs.tp_axis == 0 ? attrs.mesh_rows : attrs.mesh_cols; }
