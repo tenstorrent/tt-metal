@@ -107,6 +107,10 @@ void FabricContext::compute_packet_specifications(
             Limits::MAX_2D_ACTION_MAP_BYTES);
 
         routing_2d_buffer_size_ = compute_2d_pkt_hdr_route_buffer_size(required_action_map_bytes);
+    } else if (is_all_to_all_routing_enabled_) {
+        // All-to-all: single-hop crossbar, no topology query needed
+        max_1d_hops_ = 1;
+        routing_1d_extension_words_ = compute_1d_pkt_hdr_extension_words(max_1d_hops_);
     } else {
         // 1D mode: query topology and validate against limits
         max_1d_hops_ = get_max_1d_hops_from_topology(control_plane);
@@ -150,6 +154,7 @@ tt::tt_fabric::Topology FabricContext::get_topology_from_config(tt::tt_fabric::F
         case tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_X:
         case tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y:
         case tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY: return tt::tt_fabric::Topology::Torus;
+        case tt::tt_fabric::FabricConfig::FABRIC_ALL_TO_ALL: return tt::tt_fabric::Topology::AllToAll;
         case tt::tt_fabric::FabricConfig::DISABLED:
         case tt::tt_fabric::FabricConfig::CUSTOM:
         case tt::tt_fabric::FabricConfig::MGD_DEFAULT:
@@ -214,6 +219,7 @@ FabricContext::FabricContext(
 
     // Step 3: Compute routing flags (depends on: topology_)
     this->is_2D_routing_enabled_ = is_2D_topology(this->topology_);
+    this->is_all_to_all_routing_enabled_ = (this->topology_ == tt::tt_fabric::Topology::AllToAll);
     this->bubble_flow_control_enabled_ = is_ring_or_torus(this->topology_);
 
     // Step 4: Compute and validate routing mode (depends on: topology_)
@@ -412,6 +418,8 @@ void FabricContext::compute_routing_mode() {
         mode |= (ROUTING_MODE_2D | ROUTING_MODE_MESH);
     } else if (topology_ == Topology::Torus) {
         mode |= (ROUTING_MODE_2D | ROUTING_MODE_TORUS);
+    } else if (topology_ == Topology::AllToAll) {
+        mode |= (ROUTING_MODE_1D | ROUTING_MODE_ALL_TO_ALL);
     }
 
     mode |= ROUTING_MODE_LOW_LATENCY;
@@ -425,8 +433,8 @@ void FabricContext::compute_routing_mode() {
     TT_FATAL(
         __builtin_popcount(
             mode & (ROUTING_MODE_RING | ROUTING_MODE_LINE | ROUTING_MODE_NEIGHBOR_EXCHANGE | ROUTING_MODE_MESH |
-                    ROUTING_MODE_TORUS)) == 1,
-        "Only one topology mode (RING, LINE, NEIGHBOR_EXCHANGE, MESH, TORUS) can be active at once");
+                    ROUTING_MODE_TORUS | ROUTING_MODE_ALL_TO_ALL)) == 1,
+        "Only one topology mode (RING, LINE, NEIGHBOR_EXCHANGE, MESH, TORUS, ALL_TO_ALL) can be active at once");
 
     // Validate 1D can't be used with MESH or TORUS
     TT_FATAL(

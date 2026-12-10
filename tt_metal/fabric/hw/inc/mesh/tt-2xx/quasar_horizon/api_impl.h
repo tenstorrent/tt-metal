@@ -27,6 +27,7 @@
 #include "hostdev/fabric_edm_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/api_common.h"
 #include "tt_metal/fabric/hw/inc/mesh/addrgen_api.h"
+#include "tt_metal/fabric/hw/inc/a2a/api.h"
 
 using namespace tt::tt_fabric::common::experimental;
 namespace tt::tt_fabric::mesh::experimental {
@@ -72,13 +73,8 @@ FORCE_INLINE void fabric_unicast_noc_unicast_write(
     [[maybe_unused]] CheckFabricSenderType<FabricSenderType> check;
     [[maybe_unused]] auto* _ci = client_interface;
     [[maybe_unused]] auto* _ph = packet_header;
-
-    const uint64_t noc_addr = noc_unicast_command_header.noc_address;
-    const uint64_t local_offset = noc_addr & HORIZON_ATT_OFFSET_MASK;
-    // Horizon NOC2AXI crossbar window is 1 MB per tile slot.
-    ASSERT(local_offset + size <= (1u << 20));
-    const uint64_t remote_addr = horizon_detail::resolve_destination_flat_address(noc_addr, dst_dev_id, dst_mesh_id);
-    noc_async_write(src_addr, remote_addr, size);
+    tt::tt_fabric::a2a::experimental::fabric_unicast_noc_unicast_write(
+        dst_dev_id, dst_mesh_id, src_addr, size, noc_unicast_command_header);
 }
 
 template <bool SetRoute>
@@ -242,20 +238,8 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write(
     tt::tt_fabric::NocUnicastScatterCommandHeader noc_unicast_scatter_command_header) {
     [[maybe_unused]] auto* _ci = client_interface;
     [[maybe_unused]] auto* _ph = packet_header;
-    uint32_t src_offset = 0;
-    const uint8_t chunk_count = noc_unicast_scatter_command_header.chunk_count;
-    ASSERT(chunk_count >= NOC_SCATTER_WRITE_MIN_CHUNKS && chunk_count <= NOC_SCATTER_WRITE_MAX_CHUNKS);
-    for (uint8_t i = 0; i < chunk_count; ++i) {
-        const uint16_t chunk_size = (i < static_cast<uint8_t>(chunk_count - 1))
-                                        ? noc_unicast_scatter_command_header.chunk_size[i]
-                                        : static_cast<uint16_t>(size - src_offset);
-        ASSERT(
-            (noc_unicast_scatter_command_header.noc_address[i] & HORIZON_ATT_OFFSET_MASK) + chunk_size <= (1u << 20));
-        const uint64_t flat = horizon_detail::resolve_destination_flat_address(
-            noc_unicast_scatter_command_header.noc_address[i], dst_dev_id, dst_mesh_id);
-        noc_async_write(src_addr + src_offset, flat, chunk_size);
-        src_offset += chunk_size;
-    }
+    tt::tt_fabric::a2a::experimental::fabric_unicast_noc_scatter_write(
+        dst_dev_id, dst_mesh_id, src_addr, size, noc_unicast_scatter_command_header);
 }
 
 template <bool SetRoute>
