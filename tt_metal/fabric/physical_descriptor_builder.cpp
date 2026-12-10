@@ -10,7 +10,7 @@
 //     library) instead of a hand-maintained table, so it stays in sync with tt::BoardType automatically.
 //   - logging uses tt::LogFabric (Fabric Manager used its own tt::LogFabricManager category).
 
-#include <tt-metalium/experimental/fabric/physical_descriptor_builder.hpp>
+#include "tt_metal/fabric/physical_descriptor_builder.hpp"
 
 #include <algorithm>
 #include <cctype>

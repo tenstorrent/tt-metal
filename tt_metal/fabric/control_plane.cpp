@@ -57,7 +57,7 @@
 #include "tt_metal/fabric/fsd_host_filter.hpp"
 #include "tt_metal/fabric/mcast_reverse_tree.hpp"
 #include "tt_metal/fabric/routing_2d_table_builder.hpp"
-#include <tt-metalium/experimental/fabric/physical_descriptor_builder.hpp>
+#include "tt_metal/fabric/physical_descriptor_builder.hpp"
 #include "tt_metal/fabric/serialization/port_descriptor_serialization.hpp"
 #include "tt_metal/fabric/serialization/intermesh_connections_serialization.hpp"
 #include <tt-metalium/experimental/fabric/topology_mapper.hpp>
