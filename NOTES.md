@@ -296,3 +296,18 @@ Left (in order):
    (line 6), VBench through fasth3-score if line 1 is under 40 dB.
 3. Rule passes: `ttp push --detach` from the land-rung branch (head 4ffa7ad671bf = origin/ltx-rt f45ee407c95d + 1),
    landed note, note to sulphur, LTX-RT-SERVE.txt line 1 (backup .bak-1209m exists already: use the next free letter).
+
+## Run 6440, end (19:15 EST 12-09): pair read, rung LANDED, task finished
+
+- Pair by RULE-1667.txt (records in the root: tt-project/t1667/results/, commit 2952bb999ca3):
+  gain 2.608 s a step (16.694 -> 14.085, steps 2-8); line 1 PSNR 30.78 dB mean (worst 20.46 at frame 108, the
+  subjects' motion timing) = the same clip; line 2 flicker 0.2921 / 0.2922; line 3 first frames within 0.03 luma,
+  detail 0.992-1.000; line 4 background ratio_own 0.933; line 5 sound -18.31 / -18.73 dBFS, log-mel cosine 0.862;
+  line 6 by eye pass (EYE-1667.md); VBench 0.9721/0.9713, 0.9808/0.9807, 0.7910/0.7915. All pass.
+- Rung LANDED: ltx-rt 4ffa7ad671bf4b0836989f0cf32fe37506ed8fb5 (ttp push, checks 823 passed on yyz2-c31u02).
+  Done after it: `landed:` note, note to sulphur 4360538aa9a8eccf, LTX-RT-SERVE.txt line 1 (backup .bak-1209p).
+- No gap-table row for this shape (fasth3-rows-owners.json holds 10 s start-picture rows only): none recorded.
+- Clean-up: /mnt/raid/smarton/fasth3-t1667 on yyz2-c31u02 removed, ledger 8774 closed. Left, with their ledger
+  expiry: 8773 and 8778 (yyz2-d30u08 lane folder: trees, in/out, the HyperFlow references weight leaf), 8760 and
+  8761 (f201, out of reach for this task).
+- Nothing left to do. 14 s and 15 s full-length references: no rung (about 1.1 s a step at 14 s, under the line).
