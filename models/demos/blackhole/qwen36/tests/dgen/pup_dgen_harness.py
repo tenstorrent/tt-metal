@@ -17,7 +17,10 @@ Checks per request:
   ref      (``--gold DIR --ref DIR``: ``<name>.pt`` with the prompt ids, ``<name>.pt`` HF-layout state dumps +
            ``<name>_vision.pt`` the vision rows) the published state vs the reference dump: K / V (bf8 as cached), GDN
            recurrent (fp32), conv (bf16): exact-equal fraction, max abs diff, pcc per layer.
-  acks     the layer groups the sink saw cover layers [0, 32) once per request.
+  acks     the layer groups the sink saw cover layers [0, 32) once per request ([0, 33) with MTP: the MTP row 32).
+  mtp      (``PREFILL_MTP_LEVELS=1 PREFILL_MTP_WEIGHTS=...``) the MTP row's published K at a few positions vs the torch
+           reference of ``pup_mtp_ref.py`` (``--mtp-ref DIR``: ``<name>_mtp_ref.pt``); the lookahead token is the
+           reference's first generated token (``first_token``), the token after the prefilled prompt.
 Timing: media / snapshot / restore / stage / prefill per request, median of --reps.
 
 Usage (one (1, 4) column; Galaxy: TT_VISIBLE_DEVICES = its 4 chips + TT_MESH_GRAPH_DESC_PATH = a (1, 4) ring MGD):
@@ -125,8 +128,7 @@ def working_state(rt, L):
     m = rt.model
     out = {}
     nb = -(-L // rt.block)
-    for li in rt.attn_layer_ids:
-        att = m.layers[li].attention
+    for li, att in rt.kv_rows:  # the attention layers, then the MTP layer (row 32)
         kv = []
         for c in (att.paged_k, att.paged_v):
             per = [ttnn.to_torch(x) for x in ttnn.get_device_tensors(c)]
@@ -153,7 +155,7 @@ def working_state(rt, L):
 
 def compare(a, b, label):
     res = {}
-    for li in sorted(a):
+    for li in sorted(set(a) & set(b)):  # a reference dump has no MTP row
         for key in a[li]:
             ga, gb = a[li][key], b[li][key]
             if key == "conv_state":
@@ -177,7 +179,8 @@ def compare(a, b, label):
 
 
 def _check_acks(records, L, num_layers=32):
-    """The sink's records of the last request: consecutive layer groups covering [0, num_layers), each (slot 0, 0, L)."""
+    """The sink's records of the last request: consecutive layer groups covering [0, num_layers) (the trunk + the MTP
+    row), each (slot 0, 0, L)."""
     covered = []
     for l0, l1, slot, a0, a1 in records:
         assert (slot, a0, a1) == (0, 0, L), (slot, a0, a1, L)
@@ -199,7 +202,13 @@ def main():
         "--prompts", default="", help="JSON list of {id, prompt_ids}: prefill these (text) instead of --names"
     )
     ap.add_argument("--cut", type=int, default=0, help="with --prompts: prefill the first CUT tokens (the P/D cut)")
+    ap.add_argument("--mtp-ref", default="", help="dir of pup_mtp_ref.py's <name>_mtp_ref.pt (MTP row K reference)")
     a = ap.parse_args()
+
+    # The runner's manifest env (setdefault, as prefill_runner._apply_manifest_env): the fabric mode among it
+    manifest = os.path.join(os.path.dirname(__file__), "../../tt/runners/manifests/qwen35_9b_pup.json")
+    for key, val in json.load(open(manifest))["env"].items():
+        os.environ.setdefault(key, str(val))
 
     import ttnn
     from models.demos.blackhole.qwen36.tt.runners import media as pm
@@ -234,6 +243,7 @@ def main():
             gate_mode_name="DEVICE_FP32",
             kv_only_last_layer=False,
             weight_cache_path=None,
+            mtp_levels=int(os.environ.get("PREFILL_MTP_LEVELS", 0)),  # as the runner reads it
         )
         rt = adapter.build_runtime(mesh_device=mesh, hf_config=hf_config, params=params)
         kv = adapter.allocate_kv_cache(mesh_device=mesh, hf_config=hf_config, params=params)
@@ -248,19 +258,31 @@ def main():
             results["setup"]["table"] = a.table
         logger.info(f"HARNESS build {t1 - t0:.1f}s compile {t2 - t1:.1f}s")
 
-        def run(ids, refs=()):
+        def run(ids, refs=(), lookahead=None):
             sink.records.clear()
+            mtp = {}
+            if rt.mtp is not None:
+                assert lookahead is not None, "MTP needs the token after the prefilled ones"
+                mtp = dict(mtp_tokens=rt.make_mtp_input([lookahead]), provided_levels=0)
             rt.prefill_chunk(
-                rt.make_chunk_input(ids), kv, slot_id=0, actual_start=0, actual_end=len(ids), media_refs=list(refs)
+                rt.make_chunk_input(ids),
+                kv,
+                slot_id=0,
+                actual_start=0,
+                actual_end=len(ids),
+                media_refs=list(refs),
+                **mtp,
             )
             ttnn.synchronize_device(mesh)
-            return _check_acks(sink.records, len(ids))
+            return _check_acks(sink.records, len(ids), rt.num_model_layers)
 
         image_token = rt.image_token
         if a.prompts:
             for p in json.load(open(a.prompts)):
                 ids = p["prompt_ids"][: a.cut or None]
-                groups = run(ids)
+                # the P/D cut's lookahead is prompt[cut]; a whole prompt's is the JSON's next_id (else its last id)
+                nxt = p["prompt_ids"][a.cut] if a.cut else p.get("next_id", p["prompt_ids"][-1])
+                groups = run(ids, lookahead=nxt)
                 pub, work = published_state(rt, kv, 0, len(ids)), working_state(rt, len(ids))
                 r = compare(pub, work, f"{p['id']} L={len(ids)} published vs working")
                 results["prompts"][p["id"]] = dict(
@@ -298,7 +320,7 @@ def main():
                 assert off == rows.shape[0], (off, rows.shape)
             timings = []
             for rep in range(a.reps + 1):  # the first run may take the system-turn snapshot
-                groups = run(ids, refs)
+                groups = run(ids, refs, lookahead=int(ref["first_token"]))
                 if rep:
                     timings.append(dict(rt.last_timing))
             med = {k: float(np.median([t[k] for t in timings])) for k in timings[0] if isinstance(timings[0][k], float)}
@@ -309,6 +331,18 @@ def main():
             )
             r_export = compare(pub, work, f"{name} published vs working")
             r_ref = compare(pub, ref["state"], f"{name} published vs reference")
+            mtp_ref = None
+            mref_path = os.path.join(a.mtp_ref, f"{name}_mtp_ref.pt") if a.mtp_ref else ""
+            if rt.mtp is not None and mref_path and os.path.exists(mref_path):
+                mref = torch.load(mref_path, weights_only=False)
+                assert mref["L"] == L and mref["lookahead"] == int(ref["first_token"]), (mref["L"], L)
+                row = rt.num_model_layers - 1
+                got = pub[row]["keys"][:, mref["positions"]].float()  # [kv heads, positions, hd], HF order
+                mtp_ref = dict(positions=mref["positions"], all=_cmp(got, mref["k"].float()))
+                mtp_ref["per_position"] = {
+                    int(p): _cmp(got[:, j], mref["k"][:, j].float()) for j, p in enumerate(mref["positions"])
+                }
+                logger.info(f"MTPREF {name} row {row} K vs torch: {mtp_ref['all']}")
             results["names"][name] = dict(
                 L=L,
                 images=len(refs),
@@ -318,6 +352,8 @@ def main():
                 export_vs_working=r_export["worst"],
                 published_vs_ref=r_ref["worst"],
                 published_vs_ref_layers=r_ref["per_layer"],
+                mtp_k_vs_torch=mtp_ref,
+                mtp_export_vs_working=r_export["per_layer"].get(f"{rt.num_model_layers - 1}.keys") if rt.mtp else None,
             )
         results["stats"] = dict(rt.stats)
         with open(a.out, "w") as f:

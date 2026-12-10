@@ -415,11 +415,11 @@ class GdnStates:
         import ttnn
 
         pos = self.layer_position(layer_idx)
-        ttnn.experimental.kda.indexed_entry_copy(
+        ttnn.experimental.quasar.kda.indexed_entry_copy(
             rec_native, self.recurrent, slot_tensor, index_scale=self.num_layers, index_offset=pos
         )
         rows = conv_rows_to_slab_rows(conv_rows_native, self.geometry)
-        ttnn.experimental.kda.indexed_entry_copy(
+        ttnn.experimental.quasar.kda.indexed_entry_copy(
             rows, self.convolution, slot_tensor, index_scale=self.num_layers, index_offset=pos
         )
         ttnn.deallocate(rows)

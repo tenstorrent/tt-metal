@@ -161,6 +161,9 @@ class PrefillModelAdapter(ABC):
     # Stored drafter K layout used when comparing against half-split HF goldens.
     dflash_rope_convention: str = "interleaved"
     supports_mtp: bool = False
+    # Whether the runtime runs MTP on a forward that carries media refs (PREFILL_MEDIA_MAX_REFS > 0 with
+    # PREFILL_MTP_LEVELS > 0): its MTP layer embeds an image position's placeholder id, so the lookahead needs no media.
+    supports_media_mtp: bool = False
     # The runtime's prefill_forward / prefill_chunk take media_refs on the first rank (PREFILL_MEDIA_MAX_REFS > 0).
     supports_media: bool = False
     supports_tp_shard_kv: bool = False

@@ -6,7 +6,7 @@
 
 The model's own settings are the column prefill profile (``Qwen36Model.from_pretrained(prefill_profile="column")``,
 ``Qwen36ModelArgs.set_column_prefill_profile``): this object holds only what the runtime adds around it (slots, the
-traced tail buckets, the system-turn snapshot, the per-layer-group publish).
+traced tail buckets, the system-turn snapshot, the per-layer-group publish, the MTP level).
 
 The d-gen prefill runs no LM head: decode computes the last prompt token.
 """
@@ -31,6 +31,9 @@ class PupPrefillConfig:
     """One slot: the traces publish K / V into slot 0 of the engine cache (``update_padded_kv_cache``'s slot is static)."""
     block_size: int = 64
     """The model's paged-attention block; the slot owns max_seq_len / block_size consecutive blocks."""
+    mtp_levels: int = 0
+    """MTP levels whose layer K / V the prefill computes and publishes (``PREFILL_MTP_LEVELS``): 0, or 1 = the one MTP
+    layer as model layer 32 of the K / V configs, decode's ``kv_migration_spec(mtp_level=1)``."""
 
     # --- traced tail buckets + publish ---
     buckets: tuple = (
@@ -63,14 +66,16 @@ class PupPrefillConfig:
             raise ValueError("prefix_max: whole blocks, at most max_seq_len")
         if self.publish_segments < 1:
             raise ValueError("publish_segments >= 1")
+        if self.mtp_levels not in (0, 1):
+            raise ValueError(f"mtp_levels {self.mtp_levels}: the PUP prefill publishes MTP level 1 at most")
 
     @property
     def blocks_per_slot(self) -> int:
         return self.max_seq_len // self.block_size
 
-    def with_serving(self, *, num_users=None, max_seq_len=None, chunk_size=None) -> "PupPrefillConfig":
-        """The same settings at a deployment's slot count / sequence length (from the runner's params)."""
-        kw = {"num_users": num_users, "max_seq_len": max_seq_len, "chunk_size": chunk_size}
+    def with_serving(self, *, num_users=None, max_seq_len=None, chunk_size=None, mtp_levels=None) -> "PupPrefillConfig":
+        """The same settings at a deployment's slot count / sequence length / MTP levels (from the runner's params)."""
+        kw = {"num_users": num_users, "max_seq_len": max_seq_len, "chunk_size": chunk_size, "mtp_levels": mtp_levels}
         return replace(self, **{k: int(v) for k, v in kw.items() if v is not None})
 
 

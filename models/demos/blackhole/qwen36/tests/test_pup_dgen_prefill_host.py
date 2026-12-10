@@ -49,6 +49,8 @@ def test_manifest_matches_the_config():
         num_users=env["PREFILL_NUM_USERS"], max_seq_len=env["PREFILL_MAX_SEQ_LEN"], chunk_size=env["PREFILL_CHUNK_SIZE"]
     )
     assert (int(env["PREFILL_SP"]), int(env["PREFILL_TP"])) == (1, c.tp)
+    # main's column prefill profile (Ring CCLs, transposed AGMM grids) runs only on the 1D ring fabric
+    assert env["PREFILL_FABRIC_MODE"] == "1d_ring"
 
 
 # --- the runtime's host helpers -----------------------------------------------------------------------------------
@@ -419,6 +421,196 @@ def test_adapter_registered_with_its_mesh_needs():
     assert a.trace_region_size > 0 and a.l1_small_size > 0 and a.supports_media
 
 
+# --- MTP level 1: the MTP layer as model layer 32 ------------------------------------------------------------------
+
+
+def test_config_mtp_levels():
+    assert DEFAULT_CONFIG.mtp_levels == 0
+    assert DEFAULT_CONFIG.with_serving(mtp_levels="1").mtp_levels == 1
+    with pytest.raises(ValueError, match="level 1 at most"):
+        DEFAULT_CONFIG.with_serving(mtp_levels=2)
+
+
+def test_mtp_row_ids_and_positions():
+    """The MTP row is model layer 32 (after the trunk, as decode's kv_migration_spec numbers it), a K / V row of the
+    attention configs; it migrates the tokens, like attention."""
+    from models.demos.blackhole.qwen36.tt.runners.adapter import Qwen35PupPrefillAdapter, layer_ids
+
+    assert layer_ids(32, mtp_levels=1) == (ATTN + (32,), GDN)
+    assert Qwen35PupPrefillAdapter().layer_position_range(32, 700) == (0, 700)
+    a = Qwen35PupPrefillAdapter
+    assert a.supports_mtp and a.supports_media_mtp
+
+
+def _params(**kw):
+    from models.demos.common.prefill.adapter import PrefillRunParams
+
+    base = dict(
+        mesh_shape=(1, 4),
+        num_layers=32,
+        first_layer_idx=0,
+        is_first_rank=True,
+        is_last_rank=True,
+        max_seq_len=4096,
+        chunk_size=4096,
+        num_users=1,
+        capacity_factor=1,
+        num_links=1,
+        gate_mode_name="DEVICE_FP32",
+        kv_only_last_layer=False,
+        weight_cache_path=None,
+    )
+    return PrefillRunParams(**{**base, **kw})
+
+
+def test_adapter_takes_the_mtp_level_from_the_runner():
+    from models.demos.blackhole.qwen36.tt.runners.adapter import Qwen35PupPrefillAdapter
+
+    a = Qwen35PupPrefillAdapter()
+    assert a._serving_config(_params()).mtp_levels == 0
+    assert a._serving_config(_params(mtp_levels=1)).mtp_levels == 1
+    assert a._serving_config(_params(mtp_levels=1, mtp_decode_levels=1)).mtp_levels == 1
+    with pytest.raises(ValueError, match="DECODE_LEVELS"):
+        a._serving_config(_params(mtp_levels=1, mtp_decode_levels=3))
+    with pytest.raises(ValueError, match="level 1 at most"):
+        a._serving_config(_params(mtp_levels=2))
+
+
+def test_table_with_the_mtp_row():
+    """MTP level 1: every config declares 33 layers; row 32 sits in the K / V configs at the attention layers' layout
+    (the 9th K / V row of a slot), and in no GDN config."""
+    fnids = [[_fid(c) for c in range(4)]]
+    counts = {**COUNTS, "k": 9, "v": 9}
+    layouts = [
+        [dict(first_layer=0, count=counts[k], base_addr=BASES[k], num_banks=8, host_name="lb", fnids=fnids)]
+        for k in kv_table.KINDS
+    ]
+    t = kv_table.build_table(
+        stage_layouts=layouts,
+        num_users=2,
+        max_seq_len=256,
+        head_dim=256,
+        num_kv_heads=4,
+        attn_layer_ids=ATTN + (32,),
+        gdn_layer_ids=GDN,
+        num_model_layers=33,
+        geometry=R,
+        disagg=_Rec,
+    )
+    assert sorted(t.configs) == [f"{i:02d}" for i in range(10)]
+    assert all(cfg.num_layers == 33 for cfg in t.configs.values())
+    assert {k[1] for k in t.entries if k[0] < 8} == set(ATTN) | {32}
+    assert {k[1] for k in t.entries if k[0] in (8, 9)} == set(GDN)
+    head, slot, pos = 1, 1, 96
+    shard = (slot * 9 + 8) * (256 // 32) + pos // 32  # the slot's 9th K row
+    addr, size, grp = t.entries[(head, 32, pos, slot)]
+    assert size == 8704 and addr == ((shard % 8) << 32) | (BASES["k"] + (shard // 8) * 8704)
+    assert [f.chip_id for f in t.groups[grp]] == [head]
+    assert sum(1 for k in t.entries if k[0] == 0 and k[1] == 32) == 2 * 8  # every chunk of both slots
+
+
+def test_mtp_token_row():
+    """Row i of [P, P + n) takes prompt[P + i + 1]; the row at the cut takes the lookahead; padded rows 0."""
+    from models.demos.blackhole.qwen36.tt.runners.runtime import mtp_token_row
+
+    ids = torch.arange(100, 110, dtype=torch.int32).reshape(1, 10)  # a prefill of [0, 10)
+    row = mtp_token_row(ids, 7, 4, 6, 8)  # the tail [4, 10) on an 8-row bucket
+    assert row.tolist() == [[105, 106, 107, 108, 109, 7, 0, 0]]
+    row = mtp_token_row(ids, None, 0, 4, 4)  # the snapshot [0, 4): every token is in the prompt
+    assert row.tolist() == [[101, 102, 103, 104]]
+    with pytest.raises(ValueError, match="lookahead"):
+        mtp_token_row(ids, None, 4, 6, 8)
+
+
+def test_lookahead_token_from_the_mtp_tail():
+    from models.demos.blackhole.qwen36.tt.runners.runtime import MTP_PAD_TOKEN_ID, lookahead_token
+
+    tail = torch.full((1, 1, 32), MTP_PAD_TOKEN_ID, dtype=torch.int64)
+    assert lookahead_token(tail) is None and lookahead_token(None) is None
+    tail[0, 0, 0] = 248046
+    assert lookahead_token(tail) == 248046
+    assert lookahead_token(tail.to(torch.int32)) == 248046  # the socket's int32 view of uint32 ids
+    assert lookahead_token(torch.full((1, 32), -1, dtype=torch.int32)) is None  # PAD as int32
+
+
+def test_load_mtp_weights(tmp_path):
+    safetensors = pytest.importorskip("safetensors.torch")
+    from models.demos.blackhole.qwen36.tt.runners.adapter import load_mtp_weights
+
+    f = tmp_path / "mtp.safetensors"
+    safetensors.save_file(
+        {"mtp.fc.weight": torch.zeros(4, 8), "mtp.layers.0.self_attn.k_proj.weight": torch.zeros(2, 4)}, str(f)
+    )
+    assert set(load_mtp_weights(str(f))) == {"mtp.fc.weight", "mtp.layers.0.self_attn.k_proj.weight"}
+    with pytest.raises(ValueError, match="PREFILL_MTP_WEIGHTS"):
+        load_mtp_weights("")
+    safetensors.save_file({"mtp.norm.weight": torch.zeros(4)}, str(f))
+    with pytest.raises(ValueError, match="no MTP layer"):
+        load_mtp_weights(str(f))
+
+
+def test_mtp_k_reference_is_the_mtp_layer():
+    """pup_mtp_ref's K (HF modules) equals an independent spelling of the MTP layer on a tiny random Qwen3.5: x_i =
+    fc([enorm(embed(t_{i+1})), hnorm(final_norm(h_i))]), K = rope_64(k_norm(k_proj(input_layernorm(x)))) at i."""
+    pytest.importorskip("transformers.models.qwen3_5")
+    from transformers.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+
+    from models.demos.blackhole.qwen36.tests.dgen.pup_mtp_ref import mtp_k_reference
+
+    torch.manual_seed(0)
+    cfg = Qwen3_5TextConfig(
+        vocab_size=96,
+        hidden_size=64,
+        intermediate_size=96,
+        num_hidden_layers=4,
+        layer_types=["linear_attention"] * 3 + ["full_attention"],
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+    )
+    model = Qwen3_5ForCausalLM(cfg).float().eval()
+    d = cfg.hidden_size
+    layer = model.model.layers[3]
+    sd = {"mtp.fc.weight": torch.randn(d, 2 * d) / d**0.5}
+    for key in ("pre_fc_norm_embedding", "pre_fc_norm_hidden"):
+        sd[f"mtp.{key}.weight"] = torch.randn(d) * 0.1
+    for k, v in layer.state_dict().items():
+        sd[f"mtp.layers.0.{k}"] = torch.randn_like(v) * 0.1
+    ids = torch.randint(0, cfg.vocab_size, (1, 12))
+    positions = [0, 5, 11]
+    k = mtp_k_reference(model, sd, ids, 7, positions)
+
+    def rms(x, w, eps=cfg.rms_norm_eps):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * (1 + w)
+
+    with torch.no_grad():
+        h = model.model(input_ids=ids).last_hidden_state[0]
+        toks = torch.cat([ids[0, 1:], torch.tensor([7])])
+        x = torch.cat(
+            [
+                rms(model.model.embed_tokens(toks), sd["mtp.pre_fc_norm_embedding.weight"]),
+                rms(h, sd["mtp.pre_fc_norm_hidden.weight"]),
+            ],
+            -1,
+        ) @ sd["mtp.fc.weight"].T
+        xn = rms(x, sd["mtp.layers.0.input_layernorm.weight"])
+        kk = (xn @ sd["mtp.layers.0.self_attn.k_proj.weight"].T).view(12, 1, 64)
+        kk = rms(kk, sd["mtp.layers.0.self_attn.k_norm.weight"])
+        rot = int(64 * cfg.partial_rotary_factor)
+        theta = cfg.rope_parameters["rope_theta"]
+        inv = 1.0 / theta ** (torch.arange(0, rot, 2).float() / rot)
+        ang = torch.arange(12).float()[:, None] * inv[None]
+        cos, sin = torch.cat([ang.cos()] * 2, -1)[:, None], torch.cat([ang.sin()] * 2, -1)[:, None]
+        r = kk[..., :rot]
+        r_half = torch.cat([-r[..., rot // 2 :], r[..., : rot // 2]], -1)
+        want = torch.cat([r * cos + r_half * sin, kk[..., rot:]], -1).transpose(0, 1)[:, positions]
+    torch.testing.assert_close(k, want, rtol=1e-4, atol=1e-4)
+
+
 # --- media from stored values -------------------------------------------------------------------------------------
 
 IMG = 248056
@@ -474,3 +666,30 @@ def test_media_wrong_size_or_missing():
         pm.fetch_values(reader, [_ref(0, 10, 42, b"a" * 32)])
     with pytest.raises(pm.MediaSpanError, match="Missing"):  # the store's per-request error, not a crash
         pm.fetch_values(reader, [_ref(0, 10, 74, b"c" * 32)])
+
+
+def test_mrope_positions_match_hf_get_rope_index():
+    """The runtime's M-RoPE (``rope.build_request_rope`` -> ``rope_tp.get_rope_index``) gives HF Qwen3.5's 3-D
+    (t, h, w) positions and decode delta on a prompt with two images of different grids, text between and after."""
+    pytest.importorskip("transformers.models.qwen3_5")
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as M
+
+    from models.demos.blackhole.qwen36.tt.attention.rope_tp import get_rope_index
+
+    img, merge = 151655, 2
+    grid = torch.tensor([[1, 4, 6], [1, 8, 4]])
+    n_img = [int(t * h * w) // merge**2 for t, h, w in grid.tolist()]
+    ids = torch.tensor([[5] * 7 + [img] * n_img[0] + [6] * 3 + [img] * n_img[1] + [7] * 9])
+    mm = (ids == img).long()
+
+    class HfSelf:
+        config = types.SimpleNamespace(vision_config=types.SimpleNamespace(spatial_merge_size=merge))
+        get_vision_position_ids = M.Qwen3_5Model.get_vision_position_ids
+
+    want_pos, want_delta = M.Qwen3_5Model.get_rope_index(HfSelf(), ids, mm, image_grid_thw=grid)
+    pos, delta = get_rope_index(ids, mm, image_grid_thw=grid, spatial_merge_size=merge)
+    assert torch.equal(pos, want_pos)
+    assert torch.equal(delta.reshape(-1), want_delta.reshape(-1))
+    # image rows really are 2-D (h, w differ inside an image), the text after resumes at max + 1
+    first = slice(7, 7 + n_img[0])
+    assert len(set(pos[1, 0, first].tolist())) == 2 and len(set(pos[2, 0, first].tolist())) == 3

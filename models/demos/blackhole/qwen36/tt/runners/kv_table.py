@@ -3,8 +3,8 @@
 
 """PUP prefill's engine-owned caches and their KV chunk address table (what tt-d-gen's KV manager migrates).
 
-Attention (8 layers): MiniMax-M3's GQA layout (``models/demos/minimax_m3/tt/attention/kv_cache.py``): per chip
-``[slots * 8, 1, max_seq_len, 256]`` bf8, DRAM ND-sharded, shard ``[1, 1, 32, 256]`` round robin over the banks, written
+Attention (8 layers, + the MTP layer at MTP level 1): MiniMax-M3's GQA layout (``models/demos/minimax_m3/tt/attention/kv_cache.py``): per chip
+``[slots * attention layers, 1, max_seq_len, 256]`` bf8, DRAM ND-sharded, shard ``[1, 1, 32, 256]`` round robin over the banks, written
 with ``ttnn.experimental.deepseek_prefill.update_padded_kv_cache``. Qwen3.5-9B has 4 KV heads on a (1, 4) column, so KV
 head h is chip h, exactly M3's head -> TP-column rule. K is post k-norm + M-RoPE, published in the decode ring's
 interleaved-pair RoPE order (:func:`rotate_half_to_interleaved`: device dim 2j = HF dim j, 2j + 1 = HF dim 32 + j over
@@ -16,6 +16,7 @@ Table configs (id order is the prefill <-> decode contract; names are the zero-p
 tables and M3 use):
 
     00..03  k head 0..3        Kv        chunk 32 tokens, 8704 B (8 bf8 tiles)   rows: attention layers 3, 7, ..., 31
+                                                                                  (+ 32, the MTP layer, at MTP level 1)
     04..07  v head 0..3        Kv        same
     08      gdn_recurrent      Snapshot  stride 96, 16384 B                    rows: GDN layers 0-2, 4-6, ..., 28-30
     09      gdn_convolution    Snapshot  stride 64, 384 B
@@ -26,8 +27,14 @@ layer, the q / k conv histories published per value head (tt-blaze ``blaze_model
 Nothing else is published. The request's M-RoPE offset and presence penalty are not prefill state: tt-d-gen writes
 them on decode's pages (``request.rope_offset`` / ``request.presence_penalty``).
 
-Every config is published on the model's layer axis (32 rows); a config or row published on one side only makes the
-KV manager reject the migration, so decode must publish exactly these.
+Every config is published on the model's layer axis: 32 rows, 33 with the MTP layer (tt-blaze ``kv_migration_spec(
+mtp_level=1)``: ``num_layers`` 32 + level on every config, the MTP rows in the K / V configs at the attention layers'
+layout, none in the GDN configs). A config or row published on one side only makes the KV manager reject the migration,
+so decode must publish exactly these.
+
+MTP row ``i`` is the MTP layer's K / V at position ``i`` = its input ``fc(enorm(embed(prompt[i + 1])),
+hnorm(final_norm(h_i)))``: rows ``[0, cut)`` of a prefill of ``[0, cut)``, the last one from the engine's lookahead
+token ``prompt[cut]``; decode writes its own rows from ``cut`` on.
 """
 
 from __future__ import annotations
@@ -116,6 +123,8 @@ class PupKvCaches:
     head_dim: int
     attn_layer_ids: tuple
     gdn_layer_ids: tuple
+    #: Layers on every config's layer axis: the trunk's, + the MTP level's (its row id is the trunk's layer count)
+    num_model_layers: int = 32
 
     @property
     def num_attn_layers(self) -> int:
@@ -137,7 +146,18 @@ except Exception:  # noqa: BLE001
     pass
 
 
-def allocate(mesh_device, *, attn_layer_ids, gdn_layer_ids, geometry: GdnGeometry, num_users, max_seq_len, head_dim):
+def allocate(
+    mesh_device,
+    *,
+    attn_layer_ids,
+    gdn_layer_ids,
+    geometry: GdnGeometry,
+    num_users,
+    max_seq_len,
+    head_dim,
+    num_model_layers: int = 32,
+):
+    """``attn_layer_ids``: the K / V rows, the MTP layer's (``num_model_layers - 1``) last when it is published."""
     import ttnn
     from models.demos.common.prefill.runners.kv_bank_alignment import check_kv_bank_aligned
 
@@ -178,6 +198,7 @@ def allocate(mesh_device, *, attn_layer_ids, gdn_layer_ids, geometry: GdnGeometr
         head_dim=head_dim,
         attn_layer_ids=tuple(attn_layer_ids),
         gdn_layer_ids=tuple(gdn_layer_ids),
+        num_model_layers=int(num_model_layers),
     )
 
 
