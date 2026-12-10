@@ -136,9 +136,11 @@ class FuserConfig(TestConfig):
     def _variant_hash_inputs(self):
         from .kernel_generator import format_state
 
-        # The perf kernel compiles the loop count in. The generated sources depend on the formatter, so a warm
-        # artifacts dir must not reuse the other state's variant.
-        return [f"loop_factor={self.global_config.loop_factor}", format_state()]
+        # The perf kernel compiles the loop count in.
+        inputs = [f"loop_factor={self.global_config.loop_factor}"]
+        # The generated sources depend on the formatter, so a warm artifacts dir must not reuse the other state's variant.
+        inputs.append(format_state())
+        return inputs
 
     def generate_and_build_test(self):
         from .kernel_generator import FusedKernelGenerator
