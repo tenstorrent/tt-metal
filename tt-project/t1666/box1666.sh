@@ -74,7 +74,7 @@ done
 echo "LEFT old trap under a runnable name: [$(grep -l "trap 'true' TERM HUP INT" bin/job*.sh 2> /dev/null | tr '\n' ' ')]"
 EOF
 rc=$?; say "swap rc $rc"; [ $rc = 0 ] || exit $rc
-at="$(TZ=America/Toronto date +%H:%M) EST $(date +%m-%d)"; led=failed
+at="$(TZ=America/Toronto date +%H:%M) EST $(TZ=America/Toronto date +%m-%d)"; led=failed
 ttp machines change add $A "FastH3 task 1666 at $at: in FastH3's lane folder $T the job bodies with the old trap were cleared (stop path of commit 610bb9728a6a): replaced from the ported tracked copies with their drivers: $(for e in $REPL; do printf '%s ' ${e%%=*}; done)(and DONE-stage1637's hashes); renamed to <name>.pre-stoppath, no ported copy: $ASIDE. The earlier files stay beside the new ones as <name>.pre-stoppath." \
   --undo "ttp lock $A -- bash $P/t1666/box1666.sh $A undo" --expires 7d > $S/ledger.out 2>&1 && led=ok
 say "ledger $led: $(head -c 160 $S/ledger.out | tr '\n' ' ')"

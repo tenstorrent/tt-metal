@@ -1,6 +1,6 @@
 {
  "status": "done",
- "summary": "FastH3 task 1666, final state. Bodies left with the old trap: none that can run. Ported in place and dry-checked with task 1649's harness (static check and cases A to G, all ok): the bodies and drivers of tasks 1603, 1622, 1644, 1653, 1633, 1654, 1660, plus t1526/arm1526d.sh and t1467/flashtask1467.sh (their own dry scripts); t1467/job1467.sh passed bash -n only, and the 1653 driver is a hand port. Three bodies of finished task 1486 (author1486.sh, port1486.sh, prof1486.sh) still carry the old trap text and are not ported; commit 53a5bab7189d makes each refuse to run (exit 3 before anything opens) until ported. Lanes: yyz2-d30u08 done at 18:54 EST 12-09 under its lock between jobs (job1612.sh and job1637.sh with drivers replaced, job1631.sh, job1648.sh, job1653.sh moved aside as .pre-stoppath, none left runnable; ledger entry 8783, ends 2026-12-16). yyz2-c21u08: <C21 result line: replaced/aside, LEFT list, ledger entry id; clean-up of tasks 1634/1656: note posted and ledger entry 8583 closed, or not clean and what stays>. yyz2-d26u08 read only: no old-trap script. f201's normal path is NOT confirmed from a real job: f201 is in outage (a hook refuses ssh), every f201 step was skipped; ledger entry 8745 covers its files. Both other lanes' own pairs were read OK from a real job with wait1658.sh pick (yyz2-c21u08 job k1656t1-172823-base, yyz2-d30u08 job t1652-t1-194649-1: gate line, body-ends line, 1 passed, DONE). Ledger chore 7235: renewed in run 6431 to 2026-12-16 18:14 EST. No device job ran from this task.",
+ "summary": "FastH3 task 1666, final state at 19:35 EST 12-09. Bodies left with the old trap: none that can run. Ported in place and dry-checked with task 1649's harness (static check and cases A to G, all ok): the bodies and drivers of tasks 1603, 1622, 1644, 1653, 1633, 1654, 1660, plus t1526/arm1526d.sh and t1467/flashtask1467.sh (their own dry scripts); t1467/job1467.sh passed bash -n only, and the 1653 driver is a hand port. Three bodies of finished task 1486 (author1486.sh, port1486.sh, prof1486.sh) still carry the old trap text and are not ported; commit 53a5bab7189d makes each refuse to run (exit 3 before anything opens) until ported. Lanes: yyz2-d30u08 done at 18:54 EST 12-09 under its lock between jobs (job1612.sh and job1637.sh with drivers replaced, job1631.sh, job1648.sh, job1653.sh moved aside as .pre-stoppath, none left runnable; ledger entry 8783, ends 2026-12-16). yyz2-c21u08 done at 19:24 EST 12-09 under its lock between jobs (after 34.8 min behind a ttproject check): job1603.sh, job1612.sh and job1637.sh with their drivers replaced by the ported copies, job1617.sh and job1634.sh moved aside as .pre-stoppath, none left runnable; ledger entry 8788, ends 2026-12-16 (its text first said 12-10, a zone slip of my script, corrected). Clean-up there of the files of tasks 1634 and 1656 (follow-up 17776): both undo scripts ended 0, the spike test and the one factored weight-cache folder found (30G; the spec expected two) were removed, a find for '*factor*' 4 levels under the cache returns none, the note is posted and ledger entry 8583 is closed. yyz2-d26u08 read only: no old-trap script. f201's normal path is NOT confirmed from a real job: f201 is in outage (a hook refuses ssh), every f201 step was skipped; ledger entry 8745 covers its files. Both other lanes' own pairs were read OK from a real job with wait1658.sh pick (yyz2-c21u08 job k1656t1-172823-base, yyz2-d30u08 job t1652-t1-194649-1: gate line, body-ends line, 1 passed, DONE). Ledger chore 7235: renewed in run 6431 to 2026-12-16 18:14 EST. No device job ran from this task.",
  "no_push": "job bodies, notes and box files only",
  "outcome": "kept",
  "artifacts": [
@@ -9,13 +9,15 @@
   "/home/smarton/fasth3/tt-metal/tt-project/t1666/box1666.sh",
   "/home/smarton/fasth3/tt-metal/tt-project/t1666/dry1666.sh",
   "/home/smarton/fasth3/tt-metal/tt-project/t1666/dry1526d.sh",
-  "/home/smarton/fasth3/tt-metal/tt-project/t1666/dry1467t.sh"
+  "/home/smarton/fasth3/tt-metal/tt-project/t1666/dry1467t.sh",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1666/ported"
  ],
  "metrics": {
   "bodies_ported_and_dry_ok": 9,
   "bodies_guarded_not_ported": 3,
-  "lanes_changed": "<1 or 2>",
-  "f201_confirmed": "no"
+  "lanes_changed": 2,
+  "f201_confirmed": "no",
+  "ledger_entries_open": "8783 (yyz2-d30u08), 8788 (yyz2-c21u08), both end 2026-12-16; 8583 closed; 7235 renewed to 2026-12-16"
  },
  "tried": [
   {

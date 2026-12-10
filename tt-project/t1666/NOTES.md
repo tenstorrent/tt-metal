@@ -145,3 +145,21 @@ Next, in this order:
   same probe); a c21u08 rc of 75 = start `box1666-c21u08-3` as in "State at 18:58 EST"; clean-up not clean = ledger
   entry for task 1656's files (undo `bash tt-project/t1666/scratch/undo/undo1656.sh yyz2-c21u08`, 7 d), 8583 stays
   open, follow-up named like follow-up 17776.
+
+## Final state at 19:35 EST 12-09 (run 6448): done
+- yyz2-c21u08: `box1666-c21u08-2` got the lane's lock at 19:24 EST after 34.8 min and ended rc 0. Replaced from the
+  ported copies: bin/job1603.sh, in/drive_flash1603.py, bin/job1612.sh, in/drive1612.py, bin/job1637.sh,
+  in/drive1637.py; moved aside as .pre-stoppath: bin/job1617.sh, bin/job1634.sh; `LEFT old trap under a runnable
+  name: []`. Ledger entry 8788 (ends 2026-12-16 19:24 EST; undo `ttp lock yyz2-c21u08 -- bash
+  tt-project/t1666/box1666.sh yyz2-c21u08 undo`).
+- Clean-up of tasks 1634 and 1656 there (follow-up 17776): undo1634c rc 0, undo1656 rc 0; also removed
+  in/test_t1634_spike.py and the one factored cache folder
+  cache/dit/minimax-h3/transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9_factored_ec86e9a3 (30G; the spec
+  expected two, one was there); `FACTOR left in cache (4 levels): 0`, `LEFT of 1634/1656: []`. `finish1666.sh` posted
+  the note and closed ledger entry 8583 (FINISH exit 0, 19:26 EST).
+- Date slip fixed: box1666.sh line 77 took the date from the host's zone (UTC), so entry 8788 and the lane's RESULT
+  file said `19:24 EST 12-10`. The entry's text now says 12-09 (`ttp machines change edit 8788 --what`), the script
+  takes the date in America/Toronto; scratch/stage-yyz2-c21u08/RESULT and FINISH keep the wrong `12-10` as written.
+- Tasks 1652 and 1661 ended `done` and ported their own bodies; 1660's was ported here.
+- Nothing is left to do for this task but the follow-ups in the hand-off (f201's first stop-path job; task 1486's
+  three guarded bodies; the first real job of the hand-ported pairs).
