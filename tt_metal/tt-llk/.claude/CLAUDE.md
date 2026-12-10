@@ -123,6 +123,7 @@ Do not change:
 
 Allowed:
 - New YAML configs in `fuser/tests/` for new coverage
+- A YAML that leaves an architecture out of `supported_archs` says why in `excluded_archs` (`<arch>: {reason: isa | not_ported | author_choice, detail: ...}`); the sweep logs it to the fuser log. Prefer adding the architecture when the case passes there
 - Registering a new op: adding it to the op lists in `fuser/<arch>/parser.py` and adding a generator file, without changing existing entries
 - When the same change alters an LLK function's signature, the smallest edit to the generator call that passes the new argument; say so in the PR description
 
