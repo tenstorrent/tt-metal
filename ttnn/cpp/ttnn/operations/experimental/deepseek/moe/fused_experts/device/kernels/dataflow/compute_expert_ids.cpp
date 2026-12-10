@@ -769,8 +769,13 @@ void kernel_main() {
             // name expert 0 (a valid weight address, so the fetch cannot run off the compile-time address
             // table) with an all-zero weight column, contributing nothing to any token. They do cost one
             // redundant weight fetch each, so passing the exact union size is still the fast path.
+            // Non-persistent, they also carry kFePadSlot, which tells the readers to skip their weight reads.
             for (uint32_t i = n; i < num_routed_slots; ++i) {
+#if defined(FE_PERSISTENT)
                 ids[i] = 0;  // the weight region for these slots was zeroed above
+#else
+                ids[i] = kFePadSlot;  // expert 0, unread; the weight region for these slots was zeroed above
+#endif
             }
             if constexpr (kSharedSlot != 0u) {
                 // The shared expert: the last slot, weight exactly 1 for every row (not renormalized or scaled).

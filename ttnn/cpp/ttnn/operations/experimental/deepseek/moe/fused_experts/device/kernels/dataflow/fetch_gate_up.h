@@ -26,6 +26,14 @@
 #define FE_WEIGHT_ADDR(ct_idx) kernel_compile_time_args[(ct_idx)]
 #endif
 
+// A routed slot past the union (several rows, fewer distinct experts than num_active): compute_expert_ids names it
+// expert 0 with this bit set, at weight 0. Its weight reads are skipped -- the reserve is still pushed, holding the
+// previous expert's (finite) slice, so the slot's output is 0 * finite == 0 -- which saves a whole expert's DRAM
+// traffic per unused slot. Non-persistent only (the persistent op takes the hits' addresses, not their ids).
+constexpr uint32_t kFePadSlot = 0x80000000u;
+#define FE_SLOT_EXPERT(v) ((v) & ~kFePadSlot)
+#define FE_SLOT_IS_PAD(v) (((v) & kFePadSlot) != 0u)
+
 // Shared dataflow helpers for the fused-experts pipeline (used by every DM kernel).
 //
 // The selected experts are processed in BLOCKS of `experts_block`, and the pipeline below runs once
@@ -134,11 +142,13 @@ inline void fetch_weight_one(
     // The layer changes per iteration, so the leader broadcasts the hits' addresses with their ids:
     // here `ct_w_addr_base` is where they start in cb_bcast, in hit order.
     const uint32_t w_addr = ids[ct_w_addr_base + i];
+    constexpr bool pad = false;
 #else
-    const uint32_t expert = ids[i];
+    const uint32_t slot = ids[i];
+    const bool pad = FE_SLOT_IS_PAD(slot);
     // Weight base addresses live in the compile-time args (in expert-id order); index the
     // resident kernel_compile_time_args array by the runtime-selected expert id directly.
-    const uint32_t w_addr = FE_WEIGHT_ADDR(ct_w_addr_base + expert);
+    const uint32_t w_addr = FE_WEIGHT_ADDR(ct_w_addr_base + FE_SLOT_EXPERT(slot));
 #endif
     const auto w = TensorAccessor(weight_args, w_addr);
 
@@ -147,6 +157,9 @@ inline void fetch_weight_one(
     // Read the slice's piece p (or, reverse_pieces, its piece pieces - 1 - p: the compute takes them in that order)
     // into L1 at `dst`, tagged with `trid`.
     auto issue_piece = [&](uint32_t slot_p, uint32_t dst, uint32_t trid) {
+        if (pad) {
+            return;
+        }
         const uint32_t p = reverse_pieces ? pieces - 1u - slot_p : slot_p;
         const uint32_t piece_end = (p + 1u) * piece_bytes;
         for (uint32_t b = p * piece_bytes; b < piece_end;) {
@@ -214,6 +227,9 @@ inline void issue_weight_part(
 #if defined(FE_PERSISTENT)
     const uint32_t w_addr = ids[ct_w_addr_base + i];
 #else
+    if (FE_SLOT_IS_PAD(ids[i])) {
+        return;
+    }
     const uint32_t w_addr = FE_WEIGHT_ADDR(ct_w_addr_base + ids[i]);
 #endif
     const auto w = TensorAccessor(weight_args, w_addr);
@@ -262,8 +278,10 @@ inline bool issue_weight_reads_if_room(
     CoreLocalMem<volatile uint32_t> ids(cb_bcast.get_write_ptr());
 #if defined(FE_PERSISTENT)
     const uint32_t w_addr = ids[ct_w_addr_base + i];
+    constexpr bool pad = false;
 #else
-    const uint32_t w_addr = FE_WEIGHT_ADDR(ct_w_addr_base + ids[i]);
+    const bool pad = FE_SLOT_IS_PAD(ids[i]);
+    const uint32_t w_addr = FE_WEIGHT_ADDR(ct_w_addr_base + FE_SLOT_EXPERT(ids[i]));
 #endif
     const auto w = TensorAccessor(weight_args, w_addr);
     ShardView w_shard(w);
@@ -271,7 +289,7 @@ inline bool issue_weight_reads_if_room(
     const uint32_t reserve_bytes = reserve_tiles * tile_bytes;
     cb_weights.reserve_back(n * reserve_tiles);
     uint32_t dst = cb_weights.get_write_ptr();
-    for (uint32_t s = 0; s < n; ++s) {
+    for (uint32_t s = 0; s < n && !pad; ++s) {
         noc.async_read(
             w_shard,
             CoreLocalMem<uint32_t>(dst),
@@ -1050,18 +1068,22 @@ inline void run_reader_loop(
                 for (uint32_t e = e0; e < e0 + ne; ++e) {
 #if defined(FE_PERSISTENT)
                     const uint32_t w_addr = ids[ct_down_addr_base + hit_of(e % my_experts)];
+                    constexpr bool pad = false;
 #else
-                    const uint32_t w_addr = FE_WEIGHT_ADDR(ct_down_addr_base + ids[hit_of(e % my_experts)]);
+                    const uint32_t slot = ids[hit_of(e % my_experts)];
+                    const bool pad = FE_SLOT_IS_PAD(slot);
+                    const uint32_t w_addr = FE_WEIGHT_ADDR(ct_down_addr_base + FE_SLOT_EXPERT(slot));
 #endif
                     const auto w = TensorAccessor(down_args, w_addr);
                     ShardView w_shard(w);
-                    noc.async_read<NocOptions::TXN_ID>(
-                        w_shard,
-                        CoreLocalMem<uint32_t>(dst),
-                        down_slice_tiles * down_tile_bytes,
-                        {.shard_id = down_local * shards_per_core + e / my_experts, .offset_bytes = 0},
-                        {.offset_bytes = 0},
-                        {.trid = trid});
+                    if (!pad)
+                        noc.async_read<NocOptions::TXN_ID>(
+                            w_shard,
+                            CoreLocalMem<uint32_t>(dst),
+                            down_slice_tiles * down_tile_bytes,
+                            {.shard_id = down_local * shards_per_core + e / my_experts, .offset_bytes = 0},
+                            {.offset_bytes = 0},
+                            {.trid = trid});
                     dst += entry_bytes;
                     if (dst >= cb_iface.fifo_limit) {
                         dst -= cb_iface.fifo_size;
@@ -1124,17 +1146,22 @@ inline void run_reader_loop(
                 for (uint32_t e = 0; e < n; ++e) {
 #if defined(FE_PERSISTENT)
                     const uint32_t w_addr = ids[ct_down_addr_base + hit_of(e % my_experts)];
+                    constexpr bool pad = false;
 #else
-                    const uint32_t w_addr = FE_WEIGHT_ADDR(ct_down_addr_base + ids[hit_of(e % my_experts)]);
+                    const uint32_t slot = ids[hit_of(e % my_experts)];
+                    const bool pad = FE_SLOT_IS_PAD(slot);
+                    const uint32_t w_addr = FE_WEIGHT_ADDR(ct_down_addr_base + FE_SLOT_EXPERT(slot));
 #endif
                     const auto w = TensorAccessor(down_args, w_addr);
                     ShardView w_shard(w);
-                    noc.async_read(
-                        w_shard,
-                        CoreLocalMem<uint32_t>(dst),
-                        down_slice_tiles * down_tile_bytes,
-                        {.shard_id = down_local * shards_per_core + e / my_experts, .offset_bytes = 0},
-                        {.offset_bytes = 0});
+                    if (!pad) {
+                        noc.async_read(
+                            w_shard,
+                            CoreLocalMem<uint32_t>(dst),
+                            down_slice_tiles * down_tile_bytes,
+                            {.shard_id = down_local * shards_per_core + e / my_experts, .offset_bytes = 0},
+                            {.offset_bytes = 0});
+                    }
                     dst += down_reserve_tiles * down_tile_bytes;
                     if (dst >= cb_iface.fifo_limit) {
                         dst -= cb_iface.fifo_size;
