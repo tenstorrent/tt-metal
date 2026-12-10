@@ -566,6 +566,214 @@ def _restore(cls):
     ST["orig"] = {}
 
 
+def _variants(name):
+    """the requests of a clip, tried in this order: (words, frames, references), and the rung it must pad to"""
+    if name == "b1":
+        return TOP_RUNG, [("two video+audio references (the same file twice), 328 frames", 328, ("va", "va")),
+                          ("one video+audio and one video-only reference, 328 frames", 328, ("va", "v")),
+                          ("two video+audio references, 311 frames", 311, ("va", "va"))]  # fmt: skip
+    if name == "b2":
+        return NEW_RUNG, [("task 1667's request: one full-length video+audio reference, 328 frames", 328, ("va",))]
+    return None, [("one video+audio reference, 96 frames (4 s)", 96, ("va",)),
+                  ("one video+audio reference, 90 frames", 90, ("va",))]  # fmt: skip
+
+
+def _file_sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for blk in iter(lambda: f.read(1 << 24), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def _find(obj, key):
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        for v in obj.values():
+            r = _find(v, key)
+            if r is not None:
+                return r
+    return None
+
+
+def _outputs(tri, result, name):
+    video = np.asarray(result.video)
+    fmt = getattr(result, "video_format", None)
+    per = WIDTH * HEIGHT * 3 // 2 if fmt == "yuv420" else WIDTH * HEIGHT * 3
+    sub = video[::8].astype(np.float32)
+    tri["video"] = {"shape": list(video.shape), "dtype": str(video.dtype), "format": fmt, "bytes": int(video.nbytes),
+                    "frames_out": round(video.nbytes / per, 3), "frames_asked": tri["frames"],
+                    "mean": round(float(sub.mean()), 2), "std": round(float(sub.std()), 2),
+                    "frame_to_frame_std_of_mean": round(float(sub.reshape(sub.shape[0], -1).mean(axis=1).std()), 3)}  # fmt: skip
+    del sub
+    audio = result.audio
+    audio = audio.detach().float().cpu().numpy() if torch.is_tensor(audio) else np.asarray(audio, dtype=np.float32)
+    audio = audio.reshape(-1, audio.shape[-1])
+    tri["audio"] = {"shape": list(audio.shape), "finite": bool(np.isfinite(audio).all()),
+                    "abs_max": round(float(np.abs(audio).max()), 4), "rms": round(float(np.sqrt((audio**2).mean())), 5),
+                    "rate": getattr(result, "audio_sampling_rate", None) or getattr(result, "sampling_rate", None)}  # fmt: skip
+    _verdict()
+    vb = np.ascontiguousarray(video)
+    ab = np.ascontiguousarray(audio.T).astype("<f4")
+    tri["sha256"] = {"frames": hashlib.sha256(vb.data).hexdigest(), "audio": hashlib.sha256(ab.tobytes()).hexdigest()}
+    _verdict()
+    if name != "b2":
+        return
+    cmp = {"against": str(T1667)}
+    tri["against_1667"] = cmp
+    try:
+        f0, a0 = T1667 / "frames.raw", T1667 / "audio.f32"
+        cmp["frames_bytes"] = [int(vb.nbytes), f0.stat().st_size]
+        cmp["audio_bytes"] = [int(ab.nbytes), a0.stat().st_size]
+        cmp["audio_equal"] = ab.nbytes == a0.stat().st_size and _file_sha(a0) == tri["sha256"]["audio"]
+        cmp["frames_equal"] = vb.nbytes == f0.stat().st_size and _file_sha(f0) == tri["sha256"]["frames"]
+        try:
+            cmp["noise_1667"] = _find(json.loads((T1667 / "arm.json").read_text()), "noise_sha256")
+        except Exception as e:
+            cmp["noise_1667"] = f"not read: {type(e).__name__}"
+        if not cmp["frames_equal"] and vb.nbytes == f0.stat().st_size:
+            old = np.memmap(f0, dtype=np.uint8, mode="r").reshape(vb.shape)
+            d = vb[::8].astype(np.float32) - np.asarray(old[::8], dtype=np.float32)
+            mse = float((d**2).mean())
+            cmp["psnr_db_every_8th_frame"] = None if mse == 0 else round(10 * float(np.log10(255.0**2 / mse)), 2)
+            cmp["max_abs_diff"] = int(np.abs(d).max())
+            cmp["share_bytes_equal"] = round(float((d == 0).mean()), 4)
+        if not cmp["audio_equal"] and ab.nbytes == a0.stat().st_size:
+            olda = np.fromfile(a0, dtype="<f4").reshape(ab.shape)
+            cmp["audio_max_abs_diff"] = round(float(np.abs(ab - olda).max()), 5)
+    except Exception as e:
+        cmp["error"] = f"{type(e).__name__}: {e}"[:300]
+    _verdict()
+
+
+def _clip(pipeline, name, prompt, refs):
+    want, variants = _variants(name)
+    rec = {"clip": name, "want_rung": want, "tries": [], "result": "running"}
+    ST["clips"].append(rec)
+    for words, frames, kinds in variants:
+        for k in kinds:
+            if k not in refs:
+                refs[k] = reference_from_video_file(EX / "ref.mp4", with_audio=(k == "va"))
+        left = DEADLINE - time.time() if DEADLINE else None
+        tri = {"request": words, "frames": frames, "width": WIDTH, "height": HEIGHT, "seed": SEED, "steps": [],
+               "events": [], "load1_start": _load1(), "mem_before": _mem(collect=True),
+               "left_s_at_start": None if left is None else round(left, 1), "result": "running",
+               "start_since_start_s": round(time.time() - ST["t0"], 1)}  # fmt: skip
+        rec["tries"].append(tri)
+        _verdict()
+        draw0 = pm.draw_request_latents
+
+        def draw(*a, _tri=tri, **kw):
+            res = draw0(*a, **kw)
+            try:
+                _, v, au = res
+                _tri["noise_sha256"] = {"video": _sha(v), "audio": _sha(au)}
+            except Exception as e:
+                _tri["noise_sha256"] = f"not read: {type(e).__name__}"
+            return res
+
+        def on_event(ev, _tri=tri):
+            t, kind = round(time.time() - CL["t0"], 2), type(ev).__name__
+            if kind == "DenoiseStep":
+                m = _mem()
+                _tri["steps"].append({"step": int(ev.step), "total": int(ev.total), "t": t, "free_mb": m.get("free_mb"),
+                                      "largest_free_mb": m.get("largest_free_mb")})  # fmt: skip
+                logger.info(f"T1682 clip {name} step {ev.step}/{ev.total} at {t} s free {m.get('free_mb')} "
+                            f"largest {m.get('largest_free_mb')}")  # fmt: skip
+            else:
+                _tri["events"].append([kind, str(getattr(ev, "name", "")), t])
+
+        logger.info(f"T1682 clip {name} starts: {words}; {tri['left_s_at_start']} s left")
+        CL.update(tri=tri, want=want, t0=time.time(), lines=[])
+        pm.draw_request_latents = draw
+        _STOP["armed"] = True
+        result = None
+        try:
+            result = pipeline(prompt, seed=SEED, on_event=on_event, num_frames=frames, height=HEIGHT, width=WIDTH,
+                              references=[refs[k] for k in kinds])  # fmt: skip
+        except KeyboardInterrupt:
+            tri.update(result="cut by the job's stop", s=round(time.time() - CL["t0"], 2))
+            rec["result"] = f"cut by the job's stop after {len(tri['steps'])} forwards"
+            CL["tri"] = None
+            _verdict()
+            raise
+        except _WrongRung as e:
+            tri.update(result="wrong rung", error=str(e))
+        except _Cut as e:
+            tri.update(result="cut", error=str(e))
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            refused = isinstance(e, ValueError) and "rung" not in tri
+            tri.update(result="refused before the first step" if refused else "error", error=msg[:800],
+                       oom="out of memory" in msg.lower())  # fmt: skip
+        finally:
+            pm.draw_request_latents = draw0
+            CL["tri"] = None
+            tri.setdefault("s", round(time.time() - CL["t0"], 2))
+            tri["load1_end"] = _load1()
+            tri["lines"] = [x[:200] for x in CL["lines"][:8]]
+        _STOP["armed"] = False  # what was read is written before a stop is taken
+        tri["mem_after"] = _mem()
+        free = [x["free_mb"] for x in tri["steps"] if isinstance(x.get("free_mb"), float)]
+        big = [x["largest_free_mb"] for x in tri["steps"] if isinstance(x.get("largest_free_mb"), float)]
+        ts = [tri.get("first_step_at_s")] + [x["t"] for x in tri["steps"]]
+        tri["step_s"] = [round(b - a, 2) for a, b in zip(ts, ts[1:])] if ts[0] is not None else []
+        tri["tightest_after_a_step"] = {"free_mb": min(free) if free else None, "largest_free_mb": min(big) if big else None,
+                                        "note": "read after each step; the peak inside a forward is not read"}  # fmt: skip
+        n = len(tri["steps"])
+        if result is not None:
+            tri["result"] = "ok"
+            try:
+                _outputs(tri, result, name)
+            except Exception as e:
+                tri["outputs_error"] = f"{type(e).__name__}: {e}"[:300]
+            del result
+        gc.collect()
+        _verdict()
+        if tri["result"] in ("wrong rung", "refused before the first step"):
+            continue
+        tight = tri["tightest_after_a_step"]
+        rec["result"] = (f"{tri['result']}: rung {tri.get('rung')}, {n} forwards, {tri['s']} s, tightest free "
+                         f"{tight['free_mb']} MB and largest free block {tight['largest_free_mb']} MB a bank"
+                         + (f", {tri.get('error', '')[:160]}" if tri["result"] != "ok" else ""))  # fmt: skip
+        _verdict()
+        return tri
+    rec["result"] = "no request of the list ran: " + "; ".join(f"{t['request']}: {t['result']} {t.get('error', '')[:120]}"
+                                                               for t in rec["tries"])  # fmt: skip
+    _verdict()
+    return None
+
+
+def _clips(pipeline, head):
+    for f in ("ref.mp4", "prompt.txt"):
+        if not (EX / f).is_file():
+            raise RuntimeError(f"T1682 the clip input is missing: {EX / f}")
+    prompt = (EX / "prompt.txt").read_text().strip()
+    traced = any(r["stage"] == "traces" and r["result"] == "ok" for r in ST["stages"])
+    if not traced:  # as task 1667 ran its clip: the audio decoder untraced, its buffers kept as for a trace
+        pipeline._warming_audio_trace, pipeline.trace_audio = True, False
+    ST["after"]["clips start"] = {"since_start_s": round(time.time() - ST["t0"], 1), "mem": _mem(collect=True),
+                                  "audio_trace_captured": traced, "trace_audio": bool(getattr(pipeline, "trace_audio", None)),
+                                  "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()[:16]}  # fmt: skip
+    least = {"b1": 150.0, "b2": 120.0, "b3": 45.0}
+    refs = {}
+    sink = logger.add(lambda m: CL["lines"].append(m.record["message"].rstrip()) if CL["tri"] is not None
+                      and "packed sequence" in m.record["message"] else None, level="INFO")  # fmt: skip
+    try:
+        for name in CLIPS:
+            left = DEADLINE - time.time() if DEADLINE else 1e9
+            if left < least.get(name, 60.0):
+                ST["clips"].append({"clip": name, "tries": [],
+                                    "result": f"not started: {left:.0f} s left, it needs {least.get(name, 60.0):.0f} s at least"})  # fmt: skip
+                _verdict()
+                continue
+            _clip(pipeline, name, prompt, refs)
+    finally:
+        logger.remove(sink)
+    _done(head + "; clips: " + "; ".join(f"{c['clip']}: {c['result']}" for c in ST["clips"]))
+
+
 def _run(mesh_device):
     ST["dev"], ST["t0"] = mesh_device, time.time()
     adapter = ADAPTERS / ADAPTER_FILE
@@ -626,7 +834,14 @@ def _run(mesh_device):
     ST["after"]["warm-up returned"] = {"s": round(time.time() - t1, 1), "mem": _mem()}
     _append("setup.jsonl", {"kind": "pipeline", "warmup_complete": True, "cached": cached,
                             "attrs": {a: getattr(pipeline, a, None) for a in ATTRS}, **ST["after"]["warm-up returned"]})  # fmt: skip
-    _done(f"{ST['verdict'] or 'no walk ran'}; the whole warm-up returned")
+    ran = {r["stage"]: r["result"] for r in ST["stages"]}
+    not_run = [f"{k} ({v[:60]})" for k, v in ran.items() if v != "ok"]
+    head = f"{ST['verdict'] or 'no walk ran'}; the warm-up returned, stages after the walk that ran: " \
+           f"{[k for k, v in ran.items() if v == 'ok']}, not run: {not_run}"  # fmt: skip
+    if not CLIPS:
+        _done(head)
+        return
+    _clips(pipeline, head)
 
 
 @pytest.fixture(autouse=True)

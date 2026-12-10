@@ -83,3 +83,12 @@ Exact next step: write drive1682.py, job1682.sh, stage1682.sh, plan1682.py, chai
   sha256 compare of b2 with 1667's files), then py_compile.
 - Not written yet: job1682.sh, stage1682.sh, plan1682.py, chain1682.sh (templates: ../t1679/). Nothing staged, no ledger
   entry, 0 of 6 device jobs used.
+
+## State 22:31 EST 12-09 (after compaction 7)
+
+- Driver part 2 applied (`/tmp/patch1682b.py`): `_variants`, `_outputs`, `_clip`, `_clips`; drive1682.py is 898 lines and compiles.
+  The clips run at the end of `_run` when `T1682_CLIPS` is set (b1, b2, b3); each try record has per-step memory rows,
+  step seconds, the rung, outputs (shape, frames, finite, sha256) and for b2 the compare with task 1667's files.
+- Left, in this order: job1682.sh, stage1682.sh, plan1682.py, chain1682.sh (templates ../t1679/), `bash -n` + `ttp killscan`,
+  commit; read-only box checks; stage; ledger entry; `ttp detach t1682-chain ...`; hand off `waiting`.
+- Nothing staged, no ledger entry, 0 of 6 device jobs used.
