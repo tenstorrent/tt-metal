@@ -35,6 +35,7 @@ from helpers.golden_generator.heavyweight.operations import (
     EltwiseBinaryGolden,
     In,
     OpConfig,
+    PackEffects,
     Reg,
 )
 from helpers.golden_generator.heavyweight.operations import golden as golden_module
@@ -95,7 +96,7 @@ def _stochastic_rounding():
         torch.rand(N),
         DataFormat.Float16_b,
         DataFormat.Float16_b,
-        stoch_rnd=StochasticRounding.All,
+        pack=PackEffects(stoch_rnd=StochasticRounding.All),
     )
 
 

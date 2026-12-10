@@ -19,6 +19,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Dest,
     Op,
     Reg,
+    ReuseDestLayout,
     Step,
     get_golden,
 )
@@ -315,8 +316,9 @@ def test_eltwise_binary_reuse_dest_quasar(
                 )
             ),
             dest_acc=dest_acc,
-            inner_dim=inner_dim,
-            output_tiles_in_block=output_tiles_in_block,
+            layout=ReuseDestLayout(
+                inner_dim=inner_dim, output_tiles_in_block=output_tiles_in_block
+            ),
             num_faces=num_faces,
             face_r_dim=face_r_dim,
         )
