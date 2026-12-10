@@ -1297,6 +1297,7 @@ def test_glm_packed_traced_matches_eager(
     runtime = TtPrefillRuntime(mesh_device, config, state_dict, rt_config)
     del state_dict
     if full_layers == "dispatch_from_chunk_1" and get_tt_ccl(mesh_device).sparse_kv_dispatch_planner is None:
+        runtime.release_trace()  # (its sub-device managers, before the mesh closes)
         pytest.skip("the dispatch does not serve this mesh: full layers always gather")
     cache_slots = rt_config.cache_num_users  # the users plus the traced forward's scratch slot
     mesh_shape = list(mesh_device.shape)
