@@ -1078,6 +1078,20 @@ def _random_side_adapter(model: TorchMiniMaxH3Block, rank: int, ratio: float = 0
     return adapter
 
 
+def _side_adapter_models(rank: int) -> tuple[TorchMiniMaxH3Block, dict[str, torch.Tensor], TorchMiniMaxH3Block]:
+    """A random base block, a random side adapter for it, and the block with the adapter merged into its weights."""
+    base = TorchMiniMaxH3Block(**REAL_BLOCK_CONFIG).to(torch.float32)
+    randomize_norm_weights(base)
+    base.eval()
+    adapter = _random_side_adapter(base, rank)
+    merged = copy.deepcopy(base)
+    with torch.no_grad():
+        for name in LORA_SIDE_LINEARS:
+            delta = adapter[f"{name}.lora_B.weight"].float() @ adapter[f"{name}.lora_A.weight"].float()
+            merged.get_submodule(name).weight += delta
+    return base, adapter, merged
+
+
 @GALAXY_RING
 def test_minimax_h3_transformer_block_lora_side(
     mesh_device: ttnn.MeshDevice,
@@ -1096,16 +1110,7 @@ def test_minimax_h3_transformer_block_lora_side(
     if is_fsdp:
         pytest.skip("the LoRA side branch runs without FSDP")
 
-    base = TorchMiniMaxH3Block(**REAL_BLOCK_CONFIG).to(torch.float32)
-    randomize_norm_weights(base)
-    base.eval()
-    adapter = _random_side_adapter(base, rank)
-    merged = copy.deepcopy(base)
-    with torch.no_grad():
-        for name in LORA_SIDE_LINEARS:
-            delta = adapter[f"{name}.lora_B.weight"].float() @ adapter[f"{name}.lora_A.weight"].float()
-            merged.get_submodule(name).weight += delta
-
+    base, adapter, merged = _side_adapter_models(rank)
     fixture = _block_setup(
         mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, 512, 256, 1280, torch_model=merged
     )
@@ -1196,6 +1201,7 @@ def test_minimax_h3_transformer_block_prepared_modulation(
 
 
 @GALAXY_RING_AND_LINE
+@pytest.mark.parametrize("lora_rank", [None, 128], ids=["base", "lora_side"])
 def test_minimax_h3_transformer_block_dynamic_length(
     mesh_device: ttnn.MeshDevice,
     sp_axis: int,
@@ -1203,18 +1209,28 @@ def test_minimax_h3_transformer_block_dynamic_length(
     num_links: int,
     is_fsdp: bool,
     topology: ttnn.Topology,
+    lora_rank: int | None,
     reset_seeds,
 ) -> None:
     """One dynamic-length block serves two lengths from one program set: warm at the capacity length, then
-    the shorter one must add no program; PCC against the reference at both."""
+    the shorter one must add no program; PCC against the reference at both. `lora_side` adds the unmerged LoRA
+    side branch, against the merged-weights reference."""
     from tt_py_test_utils_common.utils_for_testing import assert_program_cache_flat
 
     MIN_PCC = 0.9995
 
     skip_if_unsupported_num_links(mesh_device, num_links)
-    big = _block_setup(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, 512, 512, 3072)
+    torch_model, state, num_video = None, None, 1280
+    if lora_rank is not None:
+        if topology != ttnn.Topology.Ring or is_fsdp:
+            pytest.skip("the LoRA side branch runs on the ring without FSDP")
+        base, adapter, torch_model = _side_adapter_models(lora_rank)
+        state = {**base.state_dict(), **adapter}
+        # The rank matmuls orient their core grid by M > N; 288 rows keep ff1's (N = 256) on the capacity's side.
+        num_video = 1536
+    big = _block_setup(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, 512, 512, 3072, torch_model)
     small = _block_setup(
-        mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, 512, 256, 1280, torch_model=big.torch_model
+        mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, 512, 256, num_video, torch_model=big.torch_model
     )
     capacity = padded_sequence_length(big.seq_len, big.sp_factor)
     tt_model = MiniMaxH3TransformerBlock(
@@ -1222,8 +1238,9 @@ def test_minimax_h3_transformer_block_dynamic_length(
         dynamic_length=True,
         kv_gather_capacity=capacity,
         norm_row_capacity=capacity // big.sp_factor,
+        lora_rank=lora_rank,
     )
-    tt_model.load_torch_state_dict(big.torch_model.state_dict())
+    tt_model.load_torch_state_dict(state or big.torch_model.state_dict())
 
     def run(fixture: SimpleNamespace) -> None:
         assert_quality(fixture.torch_out, fixture.run(tt_model), pcc=MIN_PCC)
