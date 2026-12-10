@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "untilize_with_unpadding_device_operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/device_operation.hpp"
 
 #include <algorithm>
@@ -144,7 +145,6 @@ ttsl::hash::hash_t UntilizeWithUnpaddingDeviceOperation::compute_program_hash(
     // The kernels take the counts at run time and the buffers follow the row
     // width; the output end is the output shape, of which only the last dim
     // shapes the program.
-    const auto& layout = input.tensor_spec().tensor_layout();
     return tt::tt_metal::operation::hash_operation<UntilizeWithUnpaddingDeviceOperation>(
         factory.index(),
         operation_attributes.output_tensor_end.rank(),
@@ -155,13 +155,7 @@ ttsl::hash::hash_t UntilizeWithUnpaddingDeviceOperation::compute_program_hash(
         operation_attributes.enough_space_height,
         operation_attributes.sub_core_grids,
         operation_attributes.runtime_shapes,
-        layout.get_data_type(),
-        layout.get_page_config(),
-        layout.get_memory_config(),
-        layout.get_alignment(),
-        input.logical_shape().rank(),
-        input.logical_shape()[-1],
-        input.padded_shape()[-1]);
+        ttnn::operations::common::hash_spec_row_width(input));
 }
 
 void UntilizeWithUnpaddingDeviceOperation::validate_on_program_cache_miss(
