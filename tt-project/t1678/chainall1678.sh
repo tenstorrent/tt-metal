@@ -5,7 +5,9 @@
 #   all:  pull (skipped when kept), then on yyz2-c31u02, and only once its lock is no longer paused:
 #         chainref1678.sh (stages and starts the authors' fp32 forward 1 with a save per block), the device samples to
 #         $T/dev/<arm>, the wait for the reference (probe-ref1678.sh, one read every 3 min), cmpblk1678.py there at
-#         nice 19 and 4 threads, and the table fetched to $D/blk/.
+#         nice 19 and 4 threads, and the table fetched to $D/blk/. When the forward has ended (done or failed, or it
+#         could not be started) it removes FastH3's hold file $HOLD, which keeps task 1495's render loop off that host
+#         (coordinator's update of 21:45 EST 12-09: our forward first, then task 1495's render), and notes it.
 # Every ssh or rsync to yyz2-c31u02 runs under `ttp lock --shared yyz2-c31u02`, to yyz2-d30u08 under its lane lock.
 # Markers in $D/chainall make a second start resume. Last line: `CHAINALL1678 done rc=<n>` (0: what the mode asked
 # is kept). It signals nothing but its own children, resets nothing and opens no device.
@@ -20,6 +22,14 @@ say() { echo "[chainall1678 $(TZ=America/Toronto date '+%m-%d %H:%M EST')] $*"; 
 rep() { $TTP progress report result --key "chainall1678-$1" "$2" > /dev/null 2>&1 || true; }
 fin() { echo "CHAINALL1678 done rc=$1"; exit $1; }
 lk() { timeout 290 $TTP lock --shared $A -- timeout 280 "$@"; }
+HOLD=/home/smarton/fasth3/data/t1495/hold-yyz2-c31u02
+release() {  # release <why>: our forward no longer runs on $A, so task 1495's render may take the host
+  [ -e $M/hold-removed.ok ] && return 0
+  rm -f $HOLD; [ -e $HOLD ] && { say "FAILED to remove $HOLD"; return 1; }
+  touch $M/hold-removed.ok; say "hold removed: $HOLD ($1)"
+  $TTP note "task 1678: the CPU forward on $A has ended ($1); FastH3's hold file $HOLD is removed, task 1495's render may start there" > /dev/null 2>&1 \
+    || rep hold "hold file $HOLD removed ($1)"
+}
 INC=(--include=E.npy --include='B[0-9][0-9].npy' --include='R[0-9][0-9].npy' --include='layout-*.npy' --include=meta.json '--exclude=*')
 
 copy() {  # copy <label> <marker> <command...>: rsync in holds of under 5 min until it ends with 0
@@ -61,7 +71,9 @@ if [ ! -e $M/ref-started.ok ]; then
   WINDOW_WAIT=0 bash $H/chainref1678.sh >> $M/chainref.log 2>&1 < /dev/null
   last=$(grep -a '^CHAINREF1678' $M/chainref.log | tail -n 1)
   case $last in "CHAINREF1678 started"*) touch $M/ref-started.ok; say "$last"; rep ref-start "$last" ;;
-    *) say "FAILED: reference not started: ${last:-$(tail -n 1 $M/chainref.log | cut -c1-200)}"; fin 1 ;; esac
+    *) say "FAILED: reference not started: ${last:-$(tail -n 1 $M/chainref.log | cut -c1-200)}"
+       st=$(bash $H/probe-ref1678.sh 2> /dev/null); case $st in "REF1678 not done"*) say "the box does not say that no job of ours runs: the hold stays" ;;
+         *) release "it could not be started" ;; esac; fin 1 ;; esac
 fi
 
 # 3. the device samples to the box of the compare
@@ -74,16 +86,18 @@ for arm in $ARMS; do
     && HAVE="$HAVE $arm"
 done
 rep push "device samples on $A:$HAVE"
-case $HAVE in *arm-S*) ;; *) say "FAILED: arm-S's samples did not reach $A"; fin 1 ;; esac
+NOPUSH=0; case $HAVE in *arm-S*) ;; *) say "FAILED: arm-S's samples did not reach $A (the wait for the forward goes on, for the hold)"; NOPUSH=1 ;; esac
 
 # 4. the reference: wait for ref/DONE
 n=0
 while :; do
   out=$(bash $H/probe-ref1678.sh 2> /dev/null); rc=$?
   [ $rc = 0 ] && break
-  n=$((n + 1)); [ $n -gt 400 ] && { say "FAILED: the reference is not done after 20 h"; fin 1; }; sleep 180
+  n=$((n + 1)); [ $n -gt 400 ] && { say "FAILED: the reference is not done after 20 h (the hold stays: it may still run)"; fin 1; }; sleep 180
 done
 say "$out"; rep ref "$out"
+release "${out%%:*}"
+[ $NOPUSH = 1 ] && fin 1
 case $out in "REF1678 done"*) ;; *) say "FAILED: the reference ended without ref/DONE"; fin 1 ;; esac
 
 # 5. the compare on the box (started detached there, so a lost ssh does not end it), then the table
