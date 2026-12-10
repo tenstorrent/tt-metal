@@ -85,6 +85,21 @@ def generate_corner_case_input_dimensions(
     ]
 
 
+def wide_perf_input_dimensions(dimensions_list: List[List[int]]) -> List[int]:
+    """The widest (1 x max_tiles) of the dest-fill perf matrices."""
+    return max(dimensions_list, key=lambda dims: dims[1])
+
+
+def unpack_reduce_col_tilizeA_strided_math_fidelity(
+    pool_type: ReducePool, formats: FormatConfig
+) -> MathFidelity:
+    """GMPOOL (Max) ignores fidelity. Float Sum/Average use HiFi4, as on WH/BH; integer
+    inputs have no mantissa phases."""
+    if pool_type == ReducePool.Max or formats.input_format.is_integer():
+        return MathFidelity.LoFi
+    return MathFidelity.HiFi4
+
+
 def generate_unpack_reduce_col_tilizeA_strided_combinations(
     formats_list: List[FormatConfig],
     *,
@@ -131,8 +146,16 @@ def generate_unpack_reduce_col_tilizeA_strided_combinations(
                     if is_mx_unsupported_tile_dims(in_fmt, out_fmt, tile_dimensions):
                         continue
                     tile_shape = construct_tile_shape(tile_dimensions)
+                    # Perf keeps only the wide matrix: WH/BH perf can only run one row of
+                    # tiles, so a tall matrix has nothing to compare against there.
                     dimensions_list = (
-                        generate_perf_input_dimensions(acc, dest_sync, tile_shape)
+                        [
+                            wide_perf_input_dimensions(
+                                generate_perf_input_dimensions(
+                                    acc, dest_sync, tile_shape
+                                )
+                            )
+                        ]
                         if is_perf
                         else generate_corner_case_input_dimensions(
                             dest_sync, acc, tile_shape
@@ -235,7 +258,7 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
     tile_shape = construct_tile_shape(tile_dimensions)
     num_faces = tile_shape.total_num_faces()
     reduce_dim = ReduceDimension.Column
-    math_fidelity = MathFidelity.LoFi
+    math_fidelity = unpack_reduce_col_tilizeA_strided_math_fidelity(pool_type, formats)
 
     src_A, tile_cnt_A, _, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
