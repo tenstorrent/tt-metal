@@ -18,7 +18,8 @@ Bring-up simplifications, all marked BRINGUP:
   - block ids -> token ids (x16 + offset, causal tail) are expanded on host;
   - the latent stays bf16 (decode-exact E4M3 truncation lands with the KV hand-off);
   - the 4:1 pooling runs as small matmuls, not a dedicated op.
-Channel order: the latent and Q heads are [V192 | rope64]; rope columns are split-half (see weights.py).
+Channel order: the latent and Q heads are [V192 | rope64 interleaved pairs]; index keys/queries are rope-pairs
+leading (decode's order; see weights.py).
 """
 
 from __future__ import annotations
@@ -31,19 +32,24 @@ import ttnn
 from m4ref import M4Config, SyntheticM4Weights
 from m4ref.model import rope_cos_sin
 
-from .weights import latent_perm
+from .weights import index_perm, latent_perm
 
 SENTINEL = 0xFFFFFFFF
 FORCED = 1.0e30
 
 
-def _rotate_half_matrix(rot: int) -> torch.Tensor:
-    """R such that x @ R = [-x2, x1] for x = [x1, x2] (split-half)."""
-    h = rot // 2
+def _rotate_pairs_matrix(rot: int) -> torch.Tensor:
+    """R such that x @ R = [-x1, x0, -x3, x2, ...] (adjacent rope pairs)."""
     r = torch.zeros(rot, rot)
-    r[h:, :h] = -torch.eye(h)
-    r[:h, h:] = torch.eye(h)
+    i = torch.arange(0, rot, 2)
+    r[i + 1, i] = -1.0
+    r[i, i + 1] = 1.0
     return r
+
+
+def rope_rows(a: torch.Tensor) -> torch.Tensor:
+    """cos/sin [..., rot/2] -> [..., rot] in the device's adjacent-pair rope order (each frequency twice, in place)."""
+    return a.repeat_interleave(2, -1)
 
 
 class M4PrefillAttention:
@@ -81,16 +87,18 @@ class M4PrefillAttention:
         self.wo = up(aw["o"].float().T, weight_dtype)  # [128*192, H]
         self.q_gain = up(aw["q_gain"][perm].reshape(1, 1, -1, 32), layout=ttnn.ROW_MAJOR_LAYOUT)
         self.kv_gain = up(aw["kv_gain"][perm].reshape(1, 1, -1, 32), layout=ttnn.ROW_MAJOR_LAYOUT)
-        self.rot = up(_rotate_half_matrix(c.rotary_dim))
+        self.rot = up(_rotate_pairs_matrix(c.rotary_dim))
 
         iw = weights.indexer(layer)
-        self.wk_idx = up(iw["key"].float().T, indexer_dtype)  # [H, 128], raw residual input (no norm)
-        self.wq_idx = up(iw["query"].float().T, indexer_dtype)  # [H, 16*128]
         r, d = c.pool_ratio, c.idx_dim
-        self.pool_q = up((iw["pool_query"].float() * d**-0.5)[:, None], ttnn.float32)  # [128, 1]
-        self.idx_k_gain = up((1 + iw["k_norm"].float()).reshape(1, 1, -1, 32), layout=ttnn.ROW_MAJOR_LAYOUT)
-        self.idx_q_gain = up((1 + iw["q_norm"].float()).reshape(1, c.idx_heads, 1, d))
-        self.idx_rot = up(_rotate_half_matrix(c.idx_rotary_dim))
+        ip = index_perm(d, c.idx_rotary_dim)  # keys and queries in decode's channel order; q.k unchanged
+        self.wk_idx = up(iw["key"].float()[ip].T, indexer_dtype)  # [H, 128], raw residual input (no norm)
+        wq_idx = iw["query"].float().reshape(c.idx_heads, d, c.hidden)[:, ip].reshape(-1, c.hidden)
+        self.wq_idx = up(wq_idx.T, indexer_dtype)  # [H, 16*128]
+        self.pool_q = up((iw["pool_query"].float()[ip] * d**-0.5)[:, None], ttnn.float32)  # [128, 1]
+        self.idx_k_gain = up((1 + iw["k_norm"].float()[ip]).reshape(1, 1, -1, 32), layout=ttnn.ROW_MAJOR_LAYOUT)
+        self.idx_q_gain = up((1 + iw["q_norm"].float())[:, ip].reshape(1, c.idx_heads, 1, d))  # q_norm [16, 128]
+        self.idx_rot = up(_rotate_pairs_matrix(c.idx_rotary_dim))
         self.eps = c.eps
 
     # ------------------------------------------------------------------ helpers
@@ -102,7 +110,7 @@ class M4PrefillAttention:
                                memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def _rope(self, x, cos, sin, rot_mat, rot: int):
-        """YaRN on the trailing `rot` columns (split-half): x*cos + (x@R)*sin."""
+        """YaRN on the trailing `rot` columns (adjacent pairs): x*cos + (x@R)*sin."""
         width = x.shape[-1]
         start = [0] * (len(x.shape) - 1)
         end = list(x.shape)[:-1]
@@ -120,10 +128,10 @@ class M4PrefillAttention:
         t = total_tokens // sp
         pos = torch.arange(total_tokens)
         cos, sin = rope_cos_sin(c, c.rotary_dim, pos)  # [T, 32]
-        cs = lambda a: torch.cat((a, a), -1).reshape(sp, 1, t, -1)  # noqa: E731  split-half: same freq twice
+        cs = lambda a: rope_rows(a).reshape(sp, 1, t, -1)  # noqa: E731
         icos, isin = rope_cos_sin(c, c.idx_rotary_dim, pos)
         acos, asin = rope_cos_sin(c, c.idx_rotary_dim, pos[:: c.pool_ratio])  # group anchors = first position
-        ga = lambda a: torch.cat((a, a), -1).reshape(sp, 1, t // c.pool_ratio, -1)  # noqa: E731
+        ga = lambda a: rope_rows(a).reshape(sp, 1, t // c.pool_ratio, -1)  # noqa: E731
         return {
             "cos": self._shard_rows(cs(cos)), "sin": self._shard_rows(cs(sin)),
             "icos": self._shard_rows(cs(icos)), "isin": self._shard_rows(cs(isin)),
@@ -177,7 +185,7 @@ class M4PrefillAttention:
         return keys, raw
 
     def _rope_lead(self, x, cos, sin):
-        """Index heads keep logical order (rope = the LEADING idx_rotary_dim columns)."""
+        """Index heads: rope = the LEADING idx_rotary_dim columns, adjacent pairs (index_perm)."""
         c = self.cfg
         rot = c.idx_rotary_dim
         start = [0] * (len(x.shape) - 1)

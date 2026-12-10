@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax-M4 prefill weights from the shared synthetic reference (m4ref), in prefill's layouts.
 
-Latent column order: prefill stores the shared KV latent as [V192 | rope64] (rope in split-half order), so
-`ttnn.transformer.sparse_sdpa` reads V as the leading 192 columns. Q heads get the same permutation, which
-leaves q.k unchanged. Decode stores [rope64 interleaved | V192]; the KV hand-off converts between them.
+Channel order (the P/D byte contract, COORD 2026-12-10): the shared KV latent is [V192 | rope64 interleaved pairs],
+so `ttnn.transformer.sparse_sdpa` reads V as the leading 192 columns and the rope pairs are decode's
+`m4ref.rotary_permutation` order. Decode adopts the same V-first layout. Q heads get the same permutation, which
+leaves q.k unchanged. The pooled index keys (and index queries) are in decode's channel order too:
+`m4ref.rotary_permutation(idx_dim, idx_rotary_dim)` (rope pairs leading). RoPE on device is x*cos + (x@R)*sin with
+R the adjacent-pair rotation and cos/sin repeated per pair.
 """
 
 from __future__ import annotations
@@ -17,9 +20,19 @@ import torch
 from m4ref import M4Config, SyntheticM4Weights
 
 
+def _pairs(rotary_dim: int) -> torch.Tensor:
+    """Split-half rope columns -> adjacent pairs (x0, x32), (x1, x33), ... (m4ref.rotary_permutation's rope part)."""
+    return torch.arange(rotary_dim).reshape(2, rotary_dim // 2).T.flatten()
+
+
 def latent_perm(head_dim: int = 256, rotary_dim: int = 64) -> torch.Tensor:
-    """Logical [rope | V] -> prefill [V | rope]."""
-    return torch.cat((torch.arange(rotary_dim, head_dim), torch.arange(rotary_dim)))
+    """Logical [rope split-half | V] -> device [V | rope interleaved pairs]. Device column j = logical perm[j]."""
+    return torch.cat((torch.arange(rotary_dim, head_dim), _pairs(rotary_dim)))
+
+
+def index_perm(idx_dim: int = 128, idx_rotary_dim: int = 64) -> torch.Tensor:
+    """Logical index key/query [rope split-half | rest] -> device [rope interleaved pairs | rest] (decode's order)."""
+    return torch.cat((_pairs(idx_rotary_dim), torch.arange(idx_rotary_dim, idx_dim)))
 
 
 def m3_hf_config(cfg: M4Config) -> SimpleNamespace:

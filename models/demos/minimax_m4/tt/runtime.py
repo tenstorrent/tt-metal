@@ -7,8 +7,10 @@ prefill_chunk / set_layer_completion_sink / kv_migration_stages / build_kv_chunk
 M4Caches passed into every call. One chunk per forward (no packed forwards, no trace yet).
 
 Lookahead: layer l's index query reads layer (l-2)'s pre-FFN rows of the same tokens, so the runtime keeps the
-chunk's pre-FFN rows per layer while it runs the slice. Inside one rank that is all it needs. A pipeline boundary at
-layer b >= 2 must also ship pre-FFN of b-2 and b-1 (3 planes): not wired yet, so a split that needs it raises.
+chunk's pre-FFN rows per layer while it runs the slice. A pipeline boundary before layer b ships them on the D2D
+payload: [1, planes, cl, H] per chip, plane 0 the hidden, then pre-FFN of layers max(0, b-2) .. b-1 in order
+(`activation_planes(b)` = 1 + min(b, lookahead); MiniMaxM4PrefillAdapter.pipeline_activation_planes sizes the socket
+with the same function).
 """
 
 from __future__ import annotations
@@ -22,6 +24,12 @@ from loguru import logger
 import ttnn
 
 from .chunked import M4Caches, M4ChunkedLayer, allocate_m4_caches
+
+
+def activation_planes(boundary_layer_idx: int, lookahead: int = 2) -> int:
+    """D2D planes at a boundary before `boundary_layer_idx`: the hidden + the pre-FFN rows of the up-to-`lookahead`
+    layers before it, which the next rank's index queries read."""
+    return 1 + min(boundary_layer_idx, lookahead)
 
 
 @dataclass
@@ -55,8 +63,8 @@ class TtM4PrefillRuntime:
         sp = config.sp_factor
         assert config.chunk_size % (sp * cfg.block) == 0, "each chip's rows must be whole 16-token blocks"
         first, n = config.first_layer_idx, config.num_layers
-        if not config.is_last_rank and first + n >= 2:
-            raise NotImplementedError("pipeline boundaries past layer 1 need the 3-plane lookahead payload (TODO)")
+        self.in_planes = 1 if config.is_first_rank else activation_planes(first, cfg.lookahead)
+        self.out_planes = activation_planes(first + n, cfg.lookahead)
         t0 = time.perf_counter()
         self.layers = [
             M4ChunkedLayer(mesh_device, cfg, weights, l, seq_len_per_chip=config.chunk_size // sp,
@@ -85,13 +93,13 @@ class TtM4PrefillRuntime:
 
     def make_chunk_input(self, token_ids: list, actual_start: int = 0):
         """First rank: the chunk's token ids, SP-sharded uint32 [1,cl] per chip (block-cyclic rows of a chunk-aligned
-        start are contiguous slices). Other ranks: a zero activation placeholder [1,1,cl,H] per chip."""
+        start are contiguous slices). Other ranks: a zero activation placeholder [1,planes,cl,H] per chip."""
         cfg, sp = self.config, self.config.sp_factor
         cl = cfg.chunk_size // sp
         assert actual_start % cfg.chunk_size == 0, "BRINGUP: chunk-aligned starts only"
         if not cfg.is_first_rank:
-            return self._shard(torch.zeros(sp, 1, cl, self.cfg.hidden, dtype=torch.bfloat16), dtype=ttnn.bfloat16,
-                               layout=ttnn.TILE_LAYOUT)
+            return self._shard(torch.zeros(sp, self.in_planes, cl, self.cfg.hidden, dtype=torch.bfloat16),
+                               dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
         assert len(token_ids) == cfg.chunk_size, f"pad the chunk to chunk_size={cfg.chunk_size}"
         tok = torch.tensor(token_ids, dtype=torch.int32).reshape(sp, cl)
         return self._shard(tok, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
@@ -100,14 +108,30 @@ class TtM4PrefillRuntime:
         x = ttnn.embedding(tokens, self.embedding, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
         return ttnn.reshape(x, (1, 1, x.shape[-2], x.shape[-1]))
 
+    # ------------------------------------------------------------------ D2D planes
+    def _unpack(self, packed):
+        """[1,P,cl,H] -> hidden [1,1,cl,H] and {layer: pre-FFN [1,1,cl,H]} for layers first-(P-1) .. first-1."""
+        P, first = packed.shape[1], self.config.first_layer_idx
+        assert P == self.in_planes, f"inbound payload has {P} planes, rank expects {self.in_planes}"
+        shape = list(packed.shape)
+        plane = lambda j: ttnn.slice(packed, [0, j, 0, 0], [1, j + 1, shape[2], shape[3]])  # noqa: E731
+        return plane(0), {first - (P - 1) + (j - 1): plane(j) for j in range(1, P)}
+
+    def _pack(self, x, pre: dict):
+        end = self.config.first_layer_idx + self.config.num_layers
+        k = self.out_planes - 1
+        return ttnn.concat([x] + [pre[l] for l in range(end - k, end)], dim=1) if k else x
+
     # ------------------------------------------------------------------ forward
     def prefill_chunk(self, input_tensor, kv_cache: M4Caches, slot_id: int = 0, actual_start: int = 0,
                       actual_end: int = 0, request_id: int = 0, **_):
-        """Prefill one chunk [actual_start, actual_end) of user slot_id into kv_cache. Returns this rank's output
-        activation on a non-last rank, None on the last."""
+        """Prefill one chunk [actual_start, actual_end) of user slot_id into kv_cache. Returns this rank's D2D payload
+        [1,out_planes,cl,H] per chip on a non-last rank, None on the last."""
         cfg = self.config
-        x = self._embed(input_tensor) if cfg.is_first_rank else input_tensor
-        pre = {}
+        if cfg.is_first_rank:
+            x, pre = self._embed(input_tensor), {}
+        else:
+            x, pre = self._unpack(input_tensor)
         for i, layer in enumerate(self.layers):
             l = cfg.first_layer_idx + i
             q_src = self.cfg.query_source(l)
@@ -115,7 +139,7 @@ class TtM4PrefillRuntime:
             o = layer.forward_chunk(x, src, kv_cache, user=slot_id, layer_slot=i, start=actual_start,
                                     end=actual_end)
             pre[l], x = o["pre_ffn"], o["out"]
-            pre.pop(l - 2, None)
+            pre.pop(l - self.cfg.lookahead, None)  # layer l + 1 reads at most l + 1 - lookahead
             if self.taps is not None:
                 self.taps[l] = (o["pre_ffn"], o["out"])
             if self._sink is not None:
@@ -124,7 +148,7 @@ class TtM4PrefillRuntime:
         if cfg.is_last_rank:
             self.last_hidden = x if self.taps is not None else None
             return None
-        return x
+        return self._pack(x, pre)
 
     def compile(self, kv_cache: M4Caches) -> None:
         """Warm the program cache: a first chunk (start 0) and a cache-read chunk (start = chunk) on slot 0. Every
