@@ -28,7 +28,7 @@ def _read_ahead_threads():
 @pytest.mark.parametrize("depth", [1, 3, 8, 32])
 def test_read_ahead_yields_every_file_in_order(tmp_path, depth):
     paths = _write_files(tmp_path, 10)
-    with ttnn.read_ahead(paths, depth=depth) as files:
+    with ttnn.operations.core._read_ahead(paths, depth=depth) as files:
         assert list(files) == paths
     assert not _read_ahead_threads()
 
@@ -36,13 +36,13 @@ def test_read_ahead_yields_every_file_in_order(tmp_path, depth):
 def test_read_ahead_passes_through_unreadable_files(tmp_path):
     paths = _write_files(tmp_path, 3)
     paths.insert(1, tmp_path / "missing.bin")
-    with ttnn.read_ahead(paths) as files:
+    with ttnn.operations.core._read_ahead(paths) as files:
         assert list(files) == paths
 
 
 def test_read_ahead_stops_cleanly_on_early_exit(tmp_path):
     paths = _write_files(tmp_path, 20, size=1 << 20)
-    with ttnn.read_ahead(paths, depth=4) as files:
+    with ttnn.operations.core._read_ahead(paths, depth=4) as files:
         for i, _ in enumerate(files):
             if i == 1:
                 break
@@ -70,7 +70,7 @@ def test_read_ahead_stops_reads_in_flight_on_early_exit(tmp_path, monkeypatch):
         return n
 
     monkeypatch.setattr(os, "preadv", slow_preadv)
-    with ttnn.read_ahead(paths, depth=1) as files:
+    with ttnn.operations.core._read_ahead(paths, depth=1) as files:
         next(files)
 
     assert not _read_ahead_threads()
@@ -79,7 +79,7 @@ def test_read_ahead_stops_reads_in_flight_on_early_exit(tmp_path, monkeypatch):
 
 def test_read_ahead_rejects_zero_depth(tmp_path, expect_error):
     with expect_error(ValueError, "depth must be at least 1"):
-        with ttnn.read_ahead(_write_files(tmp_path, 1), depth=0):
+        with ttnn.operations.core._read_ahead(_write_files(tmp_path, 1), depth=0):
             pass
 
 
@@ -91,7 +91,7 @@ def test_read_ahead_load_tensor_round_trip(tmp_path):
         ttnn.dump_tensor(path, ttnn.from_torch(tensor, layout=ttnn.TILE_LAYOUT))
         paths.append(path)
 
-    with ttnn.read_ahead(paths, depth=2) as files:
+    with ttnn.operations.core._read_ahead(paths, depth=2) as files:
         loaded = [ttnn.to_torch(ttnn.load_tensor(path)) for path in files]
 
     for got, want in zip(loaded, expected):
@@ -144,7 +144,7 @@ def test_read_ahead_starts_reading_on_entry(tmp_path, monkeypatch):
     reader = _RecordingReader(gates=gates)
     monkeypatch.setattr(ttnn.operations.core, "_read_into_page_cache", reader)
 
-    with ttnn.read_ahead(paths, depth=depth) as files:
+    with ttnn.operations.core._read_ahead(paths, depth=depth) as files:
         assert reader.wait_started(depth)
         time.sleep(0.2)
         with reader.lock:
@@ -162,7 +162,7 @@ def test_read_ahead_bounds_lookahead_and_finishes_each_read_first(tmp_path, monk
     reader = _RecordingReader(delay=0.01)
     monkeypatch.setattr(ttnn.operations.core, "_read_into_page_cache", reader)
 
-    with ttnn.read_ahead(paths, depth=depth) as files:
+    with ttnn.operations.core._read_ahead(paths, depth=depth) as files:
         for i, path in enumerate(files):
             with reader.lock:
                 assert str(path) in reader.finished
@@ -188,7 +188,7 @@ def test_read_ahead_waits_for_a_slow_read(tmp_path, monkeypatch):
 
     releaser = threading.Thread(target=release_later)
     releaser.start()
-    with ttnn.read_ahead(paths, depth=2) as files:
+    with ttnn.operations.core._read_ahead(paths, depth=2) as files:
         first = next(files)
         assert released.is_set()
         assert str(first) == paths[0]

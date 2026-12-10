@@ -804,7 +804,7 @@ def _read_into_page_cache(file_name: str, stop: threading.Event) -> None:
 
 
 @contextlib.contextmanager
-def read_ahead(file_names, *, depth: int = 8):
+def _read_ahead(file_names, *, depth: int = 8):
     """Reads files into the page cache ahead of their use, so storage reads overlap the caller's loads.
 
     Loading many tensor files one by one leaves storage idle while each file uploads, and the upload
@@ -827,7 +827,7 @@ def read_ahead(file_names, *, depth: int = 8):
         Iterator[pathlib.Path]: each file name in order, once that file has been read.
 
     Example:
-        >>> with ttnn.read_ahead(paths) as files:
+        >>> with _read_ahead(paths) as files:
         ...     tensors = [ttnn.load_tensor(path, device=device) for path in files]
     """
     from concurrent.futures import ThreadPoolExecutor
