@@ -9,34 +9,29 @@
 // Pushes are ragged (source tiles per row vary), so a batch is clamped to the distance to the FIFO wrap: `slot` tracks
 // the absolute FIFO position and `pending * tile_bytes` addressing never crosses the wrap.
 //
-// The writer holds one input tile un-popped across rows, so reserving the full depth could wait on a slot only this
+// The writer holds one input tile un-popped across rows, so reserving the full depth could wait on an entry only this
 // kernel's progress frees; hence read_batch < input_cb_depth. Depth 1 reads one tile at a time: the writer pops its
 // held tile before it waits for the next one.
 #include <cstdint>
 #include <limits>
 
 #include "api/core_local_mem.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/data_movement/reshape_view/device/hostdevcommon/common.hpp"
 
 using ttnn::prim::detail::SegmentMapData;
 
 void kernel_main() {
-    const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t map_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t start_row = get_arg_val<uint32_t>(0);
-    const uint32_t end_row = get_arg_val<uint32_t>(1);
+    const uint32_t start_row = get_arg(args::start_row);
+    const uint32_t end_row = get_arg(args::end_row);
 
-    constexpr uint32_t map_page_bytes = get_named_compile_time_arg_val("map_page_bytes");
-    constexpr uint32_t tile_bytes = get_named_compile_time_arg_val("tile_bytes");
-    constexpr uint32_t map_cb = get_named_compile_time_arg_val("map_cb");
-    constexpr uint32_t input_cb = get_named_compile_time_arg_val("input_cb");
-    constexpr uint32_t read_batch = get_named_compile_time_arg_val("read_batch");
-    constexpr uint32_t input_cb_depth = get_named_compile_time_arg_val("input_cb_depth");
-    constexpr auto map_args = TensorAccessorArgs<0>();
-    constexpr auto input_args = TensorAccessorArgs<map_args.next_compile_time_args_offset()>();
+    constexpr uint32_t map_page_bytes = get_arg(args::map_page_bytes);
+    constexpr uint32_t tile_bytes = get_arg(args::tile_bytes);
+    constexpr uint32_t read_batch = get_arg(args::read_batch);
+    constexpr uint32_t input_cb_depth = get_arg(args::input_cb_depth);
     constexpr uint32_t max_entries = map_page_bytes / sizeof(SegmentMapData);
     static_assert(read_batch >= 1, "pipelined reader needs a positive batch");
     static_assert(
@@ -44,13 +39,13 @@ void kernel_main() {
         "writer holds one un-popped slot; a full-depth reserve deadlocks");
     static_assert(input_cb_depth % read_batch == 0, "full batches must not straddle the FIFO wrap");
 
-    const auto input_accessor = TensorAccessor(input_args, input_addr);
-    const auto map_accessor = TensorAccessor(map_args, map_addr);
+    const auto input_accessor = TensorAccessor(tensor::input);
+    const auto map_accessor = TensorAccessor(tensor::map);
     Noc noc;
-    CircularBuffer map_buffer(map_cb);
-    CircularBuffer input_buffer(input_cb);
+    DataflowBuffer map_buffer(dfb::map);
+    DataflowBuffer input_buffer(dfb::input);
 
-    // CB pointers start at slot 0 on every launch.
+    // DFB pointers start at entry 0 on every launch.
     uint32_t slot = 0;
     uint32_t pending = 0;
     uint32_t batch_capacity = 0;
