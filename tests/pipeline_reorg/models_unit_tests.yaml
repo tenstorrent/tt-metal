@@ -1296,6 +1296,9 @@
     bh_p150:
       timeout: 45
       tier: 1
+    bh_p150b_civ2:
+      timeout: 45
+      tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
   budget_type: unit
@@ -1312,6 +1315,9 @@
     bh_p150:
       timeout: 40
       tier: 1
+    bh_p150b_civ2:
+      timeout: 40
+      tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
   budget_type: unit
@@ -1326,6 +1332,9 @@
     # TODO: move to bh_quietbox_2 with the jobs above.
     bh_p150:
       timeout: 75  # two sizes, each compiling its own kernels from a cold cache (~60 min estimated from local cold timings)
+      tier: 1
+    bh_p150b_civ2:
+      timeout: 75
       tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
