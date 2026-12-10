@@ -1,0 +1,44 @@
+{
+  "dtype": [
+    "BFLOAT16",
+    "BFLOAT8_B",
+    "BFLOAT4_B",
+    "FLOAT32"
+  ],
+  "layout": [
+    "TILE",
+    "ROW_MAJOR"
+  ],
+  "rank": [
+    2,
+    3,
+    4,
+    5
+  ],
+  "alignment": [
+    "tile_aligned",
+    "h_non_aligned"
+  ],
+  "in_scheme": [
+    "interleaved",
+    "height_sharded",
+    "width_sharded",
+    "block_sharded",
+    "nd_sharded"
+  ],
+  "in_buffer": [
+    "dram",
+    "l1"
+  ],
+  "out_scheme": [
+    "interleaved",
+    "height_sharded",
+    "width_sharded",
+    "block_sharded",
+    "nd_sharded"
+  ],
+  "out_buffer": [
+    "dram",
+    "l1"
+  ]
+}
