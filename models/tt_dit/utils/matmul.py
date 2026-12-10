@@ -733,19 +733,30 @@ _ROW_INDEPENDENT_SHARED_CONFIGS: dict[str, tuple[tuple[int, int], dict[tuple[int
     "blackhole": ((11, 10), {}),
     "wormhole": ((8, 8), {}),
 }
-_row_independent_config_cache: dict[tuple, ttnn.MinimalMatmulConfig | None] = {}
+_row_independent_config_cache: dict[tuple, ttnn.MinimalMatmulConfig] = {}
+# The untuned config for a shape that has no measured entry pins the grid
+# orientation that the M > N rule gives at this row count. The largest inputs
+# take most of the device time, so the pin should suit large row counts. The
+# measurement in the commit that added MinimalMatmulConfig.transpose_core_grid
+# found both pinned orientations within a few percent of the M > N rule.
+_UNTUNED_REFERENCE_ROWS = 4096
 
 
 def _row_independent_matmul_config(
     K: int, N: int, core_grid, mesh_shape: tuple[int, ...] | None
-) -> ttnn.MinimalMatmulConfig | None:
+) -> ttnn.MinimalMatmulConfig:
     """Return one `MinimalMatmulConfig` for every row count of a (K, N) matmul
-    on a mesh, or None for a shape, grid or mesh the table has no config for.
+    on a mesh.
 
     `get_matmul_config` picks blocks by M and the op transposes its grid once M
     > N, so a matmul whose rows follow the image size compiles a new program at
     some sizes. This config is fixed per shape and pins the grid orientation, so
-    it compiles one program.
+    it compiles one program. It comes from the table of measured configs. A
+    shape, grid or mesh that the table has no entry for gets an untuned config
+    instead, with one warning per shape, grid and mesh. The untuned config uses the default
+    blocks, 8x8x8 with 2x2 subblocks, which do not depend on M and which
+    `minimal_matmul` runs at any row count. Only the N block shrinks to the
+    subblock width when N has fewer than 8 tiles, as in the default config.
     """
     mesh_shape = None if mesh_shape is None else tuple(mesh_shape)
     key = (K, N, core_grid.x, core_grid.y, mesh_shape)
@@ -759,24 +770,24 @@ def _row_independent_matmul_config(
             if (core_grid.x, core_grid.y) == grid and (K, N) in configs:
                 blocks = configs[(K, N)]
                 break
-        config = None
-        if blocks is not None:
-            m_block, k_block, n_block, subblock_h, subblock_w, transpose = blocks
-            config = ttnn.MinimalMatmulConfig(
-                M_block_size=m_block,
-                K_block_size=k_block,
-                N_block_size=n_block,
-                subblock_h=subblock_h,
-                subblock_w=subblock_w,
-                compute_with_storage_grid_size=core_grid,
-                transpose_core_grid=transpose,
-            )
-        else:
+        if blocks is None:
             log_warning(
-                f"No row-independent matmul config for (K, N) = ({K}, {N}) on a "
-                f"{core_grid.x}x{core_grid.y} grid and a {mesh_shape} mesh; its program depends on M"
+                f"No measured row-independent matmul config for (K, N) = ({K}, {N}) on a "
+                f"{core_grid.x}x{core_grid.y} grid and a {mesh_shape} mesh; using an untuned one"
             )
-        _row_independent_config_cache[key] = config
+            subblock_h, subblock_w = 2, 2
+            n_block = 8 if math.ceil(N / 32) >= 8 else subblock_w
+            blocks = (8, 8, n_block, subblock_h, subblock_w, _UNTUNED_REFERENCE_ROWS > N)
+        m_block, k_block, n_block, subblock_h, subblock_w, transpose = blocks
+        _row_independent_config_cache[key] = ttnn.MinimalMatmulConfig(
+            M_block_size=m_block,
+            K_block_size=k_block,
+            N_block_size=n_block,
+            subblock_h=subblock_h,
+            subblock_w=subblock_w,
+            compute_with_storage_grid_size=core_grid,
+            transpose_core_grid=transpose,
+        )
     return _row_independent_config_cache[key]
 
 
@@ -795,15 +806,15 @@ def get_matmul_config(
     `_compute_matmul_config`).
 
     `row_independent` is for a matmul whose row count follows the input size. It
-    returns the shape's one config for every M on the mesh of `mesh_shape`
-    (`_ROW_INDEPENDENT_CONFIGS`), so the op compiles one program, and takes
-    precedence over `default_block_size`, `use_heuristic` and `num_k_shards`. A
-    shape without one warns and gets the config for M.
+    returns one config for every M on the mesh of `mesh_shape`, so the op
+    compiles one program, and takes precedence over `default_block_size`,
+    `use_heuristic` and `num_k_shards`. The config is the measured one from
+    `_ROW_INDEPENDENT_CONFIGS` where the table has it, and an untuned one
+    otherwise (see `_row_independent_matmul_config`).
     """
-    if row_independent and core_grid is not None:
-        config = _row_independent_matmul_config(K, N, core_grid, mesh_shape)
-        if config is not None:
-            return config
+    if row_independent:
+        assert core_grid is not None, "row_independent needs the core grid"
+        return _row_independent_matmul_config(K, N, core_grid, mesh_shape)
     return _compute_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards)
 
 
