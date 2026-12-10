@@ -32,7 +32,14 @@ expert files; default every MoE layer 1 .. L - 1; "none": none), HY4_KV_THRESHOL
 HY4_KV_LAST_FULL, HY4_KV_REPORT (JSON path for the per-layer table), HY4_KV_DUMP (dir: the device's per-layer rows and
 picks as .pt, for later analysis). Debug, off by default: HY4_ROW_TAP (dir) with HY4_ROW_TAP_ROWS ("341,1732,...") and
 HY4_ROW_TAP_LAYERS ("0,16-51") saves those rows at every sublayer boundary of those layers (row_tap.py; the pass is
-eager here). Lines start with HY4_KVCHECK. Board only.
+eager here). HY4_KV_FINAL (a .pt path; needs HY4_KV_LAST_FULL=1): the stack's final hidden state of the prompt's last row
+(PrefillBridge keep_final_hidden / final_hidden: hc_head and the final norm, DFly2's hand-off, #68939) is saved there,
+and with HY4_KV_FINAL_PROMPTS (decode golden .pt files, comma-separated) each golden's prompt is then prefilled from
+position 0 into the same slot (after the caches were read) and its last row's final hidden state saved too. Debug, off
+by default: HY4_KV_FINAL_DUMP (dir; prompts of <= 4,096 tokens) also saves each such prompt's per-layer KV rows and
+full-indexer picks as <dir>/<golden stem>/{kvpe,picks}_layer{L}.pt (DFly2 reads layers 61..77) and, with
+HY4_KV_FINAL_TAP_LAYERS ("0-77"), a row tap of its last row at those layers in <dir>/<golden stem>/tap. Lines
+start with HY4_KVCHECK. Board only.
 
 Image prompts (#68940): HY4_KV_IMAGE names an image golden (``hy4-golden/image/<kind>``: ``prompt.safetensors``,
 ``vision.safetensors``) whose prompt is HY4_KV_GOLDEN's (``<kind>/prefill``). Its image pads' rows are replaced by the
@@ -69,6 +76,8 @@ RECORD_ONLY = os.environ.get("HY4_KV_RECORD_ONLY", "0") == "1"
 LAST_FULL = os.environ.get("HY4_KV_LAST_FULL", "0") == "1"
 IMAGE = os.environ.get("HY4_KV_IMAGE", "")
 IMAGE_VIT = os.environ.get("HY4_KV_IMAGE_VIT", "0") == "1"
+FINAL = os.environ.get("HY4_KV_FINAL", "")
+FINAL_PROMPTS = [v for v in os.environ.get("HY4_KV_FINAL_PROMPTS", "").split(",") if v]
 TAIL_ROWS = 512
 
 galaxy = pytest.mark.parametrize(
@@ -248,6 +257,8 @@ def test_prefill_golden_kv(mesh_device):
     logger.info(f"HY4_KVCHECK code {Path(__file__).resolve()} ttnn {Path(ttnn.__file__).resolve()}")
     image = embed_rows = None
     if IMAGE:
+        # the decode prompts are text: they would need the build's rope table back, which the image prompt rewrites
+        assert not FINAL_PROMPTS, "HY4_KV_FINAL_PROMPTS do not run after an image prompt (HY4_KV_IMAGE)"
         from models.demos.deepseek_v3_d_p.tt.hy4.image_input import EmbeddingRows
 
         image = load_image_prompt(Path(IMAGE), ids, meta)
@@ -280,7 +291,9 @@ def test_prefill_golden_kv(mesh_device):
         max_seq_len=max_seq,
         layout="tp32",
         kv_only_last_layer=not LAST_FULL,
+        keep_final_hidden=bool(FINAL),
     )
+    finals = {}
     report = {"label": label, "golden": str(golden), "layers": [], **stamps, "low_rank_norm_eps": eps}
     if image is not None:
         report["image"] = {"dir": IMAGE, "host_vit": IMAGE_VIT, "rope_delta": image.rope_delta}
@@ -324,6 +337,8 @@ def test_prefill_golden_kv(mesh_device):
                     ttnn.synchronize_device(mesh_device)
                 for layer, got in cap.picks.items():
                     picks.setdefault(layer, []).extend(got)
+                if FINAL and end == n:
+                    finals[golden.name] = {**bridge.final_hidden(n - 1 - start), "position": n - 1, "tokens": n}
         report["prefill_s"] = time.perf_counter() - t0
         bridge.lengths[0] = n
         t0 = time.perf_counter()
@@ -333,6 +348,39 @@ def test_prefill_golden_kv(mesh_device):
             f"HY4_KVCHECK prefilled {n} tokens in {report['prefill_s']:.1f} s (eager, picks to host included); "
             f"caches read in {report['read_s']:.1f} s"
         )
+        for path in FINAL_PROMPTS:
+            g = torch.load(path, map_location="cpu", weights_only=False)
+            check_golden_checkpoint(g["meta"])
+            p_ids = [int(t) for t in g["input_ids"][: int(g["meta"]["prompt_len"])]]
+            t0 = time.perf_counter()
+            final_dump = os.environ.get("HY4_KV_FINAL_DUMP", "")
+            if final_dump:  # debug: the prompt's KV rows, picks and a row tap of its last row (one chunk)
+                assert len(p_ids) <= pb.CHUNK, "HY4_KV_FINAL_DUMP takes prompts of one chunk"
+                pdir = Path(final_dump) / Path(path).stem
+                pdir.mkdir(parents=True, exist_ok=True)
+                p_layers = parse_layers(os.environ.get("HY4_KV_FINAL_TAP_LAYERS", ""))
+                p_tap = RowTap(mesh_device, [len(p_ids) - 1], p_layers, pdir / "tap") if p_layers else nullcontext()
+                with PickCapture(mesh_device, len(p_ids), 0) as p_cap, p_tap:
+                    m = bridge.prefill(p_ids, user=0)
+                p_host = bridge.read_host()
+                for layer in range(LAYERS):
+                    torch.save(p_host.latent(0, layer, m).to(torch.bfloat16), pdir / f"kvpe_layer{layer}.pt")
+                for layer, got in p_cap.picks.items():
+                    torch.save(got[0][1][:m, :topk].to(torch.int32), pdir / f"picks_layer{layer}.pt")
+                logger.info(f"HY4_KVCHECK {Path(path).name}: KV rows and picks of {m} tokens -> {pdir}")
+            else:
+                m = bridge.prefill(p_ids, user=0)
+            finals[Path(path).name] = {
+                **bridge.final_hidden((m - 1) % pb.CHUNK),
+                "position": m - 1,
+                "tokens": m,
+                "prefill_s": time.perf_counter() - t0,
+            }
+            logger.info(f"HY4_KVCHECK final hidden of {Path(path).name}: {m} tokens prefilled")
+        if FINAL:
+            Path(FINAL).parent.mkdir(parents=True, exist_ok=True)
+            torch.save(finals, FINAL)
+            logger.info(f"HY4_KVCHECK final hidden states of {sorted(finals)} -> {FINAL}")
     finally:
         bridge.close()
         if shared is not None:

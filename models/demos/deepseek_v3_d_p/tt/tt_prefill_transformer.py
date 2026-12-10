@@ -244,6 +244,12 @@ class TtPrefillTransformer(LightweightModule):
         self.first_layer_idx = first_layer_idx
         self.indexer_types = getattr(config, "indexer_types", None)
         self.last_indexer_indices = None
+        # keep_final_hidden (off by default; a caller sets it after the build): the last rank keeps the final hidden
+        # state of its last forward in ``final_hidden`` (the iHC head's output, then the final norm where the stack
+        # has one), for a caller that reads a row of it (Hy4's DFly2 hand-off, #68939). A kv-only last layer
+        # produces none.
+        self.keep_final_hidden = False
+        self.final_hidden = None
 
         # A tuple is per mesh axis (tt_ccl.per_axis_topology), so index it by the TP / SP axis.
         tp_topology = topology[tp_axis] if isinstance(topology, tuple) else topology
@@ -771,6 +777,9 @@ class TtPrefillTransformer(LightweightModule):
             if return_intermediates:
                 ttnn.synchronize_device(self.mesh_device)
                 intermediates["norm"] = self._to_host(h)
+
+        if self.keep_final_hidden:
+            self.final_hidden = h
 
         if return_intermediates and self.is_balanced:
             # Balanced (zigzag) SP shards the sequence in a permuted chunk order; restore the natural
