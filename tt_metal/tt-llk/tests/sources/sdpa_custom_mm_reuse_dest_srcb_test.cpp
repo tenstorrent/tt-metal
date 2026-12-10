@@ -104,7 +104,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
     const Operand& buffer_A                = params.buffer_A;
@@ -195,7 +194,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
 
     static_assert(SRC_TILE + (KT_DIM + 1) / 2 <= DST_TILE, "P preload would overlap the O accumulator at DST_TILE");
@@ -275,7 +273,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR    = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_PACK = params.TILE_SIZE_PACK;
     const Operand& buffer_Res          = params.buffer_Res;
 #endif

@@ -46,7 +46,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT           = params.TILE_CNT;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
@@ -115,7 +114,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const int num_faces_r_dim_A         = params.num_faces_r_dim_A;
@@ -177,7 +175,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const int num_faces_r_dim_A         = params.num_faces_r_dim_A;

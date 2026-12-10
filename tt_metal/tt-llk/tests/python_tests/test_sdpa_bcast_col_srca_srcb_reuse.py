@@ -155,6 +155,7 @@ def _run_sdpa_bcast_col_srca_srcb_reuse(
             "test_name": "sources/sdpa_bcast_col_srca_srcb_reuse_test.cpp",
             "formats": formats,
             "templates": [
+                LOOP_FACTOR(loop_factor),
                 MATH_FIDELITY(math_fidelity),
                 # The addrmod SETC16 requires a compile-time face count. The MOP's
                 # separate fixed inner-loop count remains in the C++ driver.
@@ -162,7 +163,6 @@ def _run_sdpa_bcast_col_srca_srcb_reuse(
             ],
             "runtimes": [
                 TILE_COUNT(tile_cnt),
-                LOOP_FACTOR(loop_factor),
             ],
             "variant_stimuli": StimuliConfig(
                 src_A,

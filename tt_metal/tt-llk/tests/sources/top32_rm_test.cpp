@@ -270,7 +270,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
     const Operand& buffer_B         = params.buffer_B;
     const std::uint32_t top32_row_elements = params.TOP32_ROW_ELEMENTS;
@@ -670,7 +669,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t top32_row_elements = params.TOP32_ROW_ELEMENTS;
 #else
     constexpr std::uint32_t top32_row_elements = TOP32_ROW_ELEMENTS;
@@ -835,7 +833,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR         = params.LOOP_FACTOR;
     const Operand& buffer_Res               = params.buffer_Res;
     const std::uint32_t top32_result_stride = params.TOP32_RESULT_STRIDE;
 #else

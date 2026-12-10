@@ -353,6 +353,7 @@ def test_pack_quasar(
         "test_name": "sources/quasar/pack_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             DEST_SYNC(dest_sync),
             RELU_TYPE(relu_type),
             *([PackBlockTest()] if pack_block_tiles is not None else []),
@@ -366,7 +367,6 @@ def test_pack_quasar(
             RELU_CONFIG(relu_config),
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
-            LOOP_FACTOR(loop_factor),
             generate_input_dim(
                 input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
             ),

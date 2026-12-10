@@ -554,6 +554,7 @@ def test_matmul(
     enable_2x_format = formats.register_format_hint is not None
 
     templates = [
+        LOOP_FACTOR(loop_factor),
         MATH_FIDELITY(math_fidelity),
         ENABLE_2X_FORMAT(enable_2x_format),
         ENABLE_DIRECT_INDEXING(enable_direct_indexing),
@@ -583,7 +584,6 @@ def test_matmul(
             input_A_shape.num_faces_c_dim,
             input_B_shape.num_faces_c_dim,
         ),
-        LOOP_FACTOR(loop_factor),
     ]
     variant_stimuli = IndependentMatmulStimuliConfig(
         stimuli_A,

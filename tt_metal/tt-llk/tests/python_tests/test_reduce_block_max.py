@@ -198,6 +198,7 @@ def _run_reduce_block_max(
         raise ValueError("perf_report must be provided when is_perf=True")
 
     templates = [
+        LOOP_FACTOR(loop_factor),
         REDUCE_BLOCK_CT_DIM(block_ct_dim),
         USE_RUNTIME(use_runtime),
         REINIT_MODE(_REINIT_DEFINE[reinit]),
@@ -209,7 +210,6 @@ def _run_reduce_block_max(
         TILE_COUNT(block_ct_dim),
         NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim),
         NUM_FACES_C_DIM(MAX_NUM_FACES_C_DIM),
-        LOOP_FACTOR(loop_factor),
     ]
     config_kwargs = (
         {} if is_perf else {"expected_nondeterministic": expected_nondeterministic}

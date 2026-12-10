@@ -154,14 +154,13 @@ def _run_unpack_transpose(
     test_config_kwargs = {
         "test_name": "sources/unpack_transpose_test.cpp",
         "formats": formats,
-        "templates": [],
+        "templates": [LOOP_FACTOR(loop_factor)],
         "runtimes": [
             TILE_COUNT(tile_count),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
             UNPACK_TRANS_FACES(unpack_transpose_faces),
             UNPACK_TRANS_WITHIN_FACE(unpack_transpose_within_face),
-            LOOP_FACTOR(loop_factor),
             UNPACK_REINIT_PERIOD(unpack_reinit_period),
         ],
         "variant_stimuli": StimuliConfig(

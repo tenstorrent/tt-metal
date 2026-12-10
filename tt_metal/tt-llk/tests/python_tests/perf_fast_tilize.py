@@ -75,11 +75,10 @@ def test_fast_tilize_perf(
         "sources/fast_tilize_test.cpp",
         formats,
         run_types=[PerfRunType.L1_TO_L1],
-        templates=[],
+        templates=[LOOP_FACTOR(loop_factor)],
         runtimes=[
             generate_input_dim(input_dimensions, input_dimensions),
             TILE_COUNT(tile_count),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(4),
         ],
         variant_stimuli=StimuliConfig(

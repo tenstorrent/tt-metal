@@ -168,6 +168,7 @@ def test_eltwise_unary_typecast_int32_quasar(formats, dest_sync, input_dimension
         "test_name": "sources/quasar/eltwise_unary_sfpu_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(1),
             MATH_OP(mathop=MathOperation.Typecast),
             APPROX_MODE(ApproximationMode.No),
             DATA_COPY_TYPE(DataCopyType.A2D),
@@ -186,7 +187,6 @@ def test_eltwise_unary_typecast_int32_quasar(formats, dest_sync, input_dimension
             NUM_FACES(num_faces),
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
-            LOOP_FACTOR(1),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

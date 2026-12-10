@@ -96,6 +96,14 @@ class RuntimeParameter(ABC):
 
 
 @dataclass
+class LOOP_FACTOR(TemplateParameter):
+    loop_factor: int = 1
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint32_t LOOP_FACTOR = {self.loop_factor};"
+
+
+@dataclass
 class THROTTLE_LEVEL(TemplateParameter):
     throttle_level: int = 0
 
@@ -1901,19 +1909,6 @@ class INPUT_DIMENSIONS(RuntimeParameter):
             f"std::uint32_t BLOCK_RT_DIM;",
         ]
         return "\n".join(lines), "IIII"
-
-
-@dataclass
-class LOOP_FACTOR(TemplateParameter, RuntimeParameter):
-    """Passed in ``templates`` it is a constexpr; in ``runtimes`` a RuntimeParams field."""
-
-    loop_factor: int = 1
-
-    def convert_to_cpp(self) -> str:
-        return f"constexpr std::uint32_t LOOP_FACTOR = {self.loop_factor};"
-
-    def convert_to_struct_fields(self) -> tuple[str, str]:
-        return f"std::uint32_t LOOP_FACTOR;", "I"
 
 
 @dataclass

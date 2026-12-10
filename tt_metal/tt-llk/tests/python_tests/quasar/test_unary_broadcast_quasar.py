@@ -227,6 +227,7 @@ def test_unary_broadcast_quasar(
     unpacker_sel = UnpackerEngine.UnpA if unpack_to_dest else UnpackerEngine.UnpB
 
     templates = [
+        LOOP_FACTOR(loop_factor),
         UNPACKER_ENGINE_SEL(unpacker_sel),
         BROADCAST_TYPE(broadcast_type),
         DEST_SYNC(dest_sync),
@@ -261,7 +262,6 @@ def test_unary_broadcast_quasar(
             TEST_FACE_DIMS(face_r_dim=face_r_dim, face_c_dim=FACE_C_DIM),
             NUM_FACES_R_DIM(num_faces_r_dim),
             NUM_FACES_C_DIM(num_faces_c_dim),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

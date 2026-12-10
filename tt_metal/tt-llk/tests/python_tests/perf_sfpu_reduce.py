@@ -19,10 +19,6 @@ SINGLE_TILE = [32, 32]
 # validity check accepts them.
 MULTI_TILE_DIMENSIONS = [[128, 32], [32, 128], [64, 64]]
 
-# Multi-tile shapes use the single loop factor 50, a point of the existing series.
-SINGLE_TILE_LOOP_FACTORS = list(range(10, 201, 10))
-MULTI_TILE_LOOP_FACTORS = [50]
-
 
 def perf_input_dimensions(mathop, formats):
     return [SINGLE_TILE] + [
@@ -30,14 +26,6 @@ def perf_input_dimensions(mathop, formats):
         for dim in MULTI_TILE_DIMENSIONS
         if is_valid_reduce_dimension(mathop, DestAccumulation.Yes, formats, dim)
     ]
-
-
-def perf_loop_factors(input_dimensions):
-    return (
-        SINGLE_TILE_LOOP_FACTORS
-        if input_dimensions == SINGLE_TILE
-        else MULTI_TILE_LOOP_FACTORS
-    )
 
 
 @pytest.mark.perf
@@ -53,7 +41,7 @@ def perf_loop_factors(input_dimensions):
     },
     input_dimensions=perf_input_dimensions,
     run_types=[[PerfRunType.MATH_ISOLATE]],
-    loop_factor=perf_loop_factors,
+    loop_factor=[50],
     is_perf=[True],
 )
 def test_perf_sfpu_reduce(
