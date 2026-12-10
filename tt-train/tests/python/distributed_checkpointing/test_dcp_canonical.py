@@ -320,3 +320,160 @@ def test_iter_and_canonical_validate_role_and_names(tmp_path, expect_error):
         list(dcp.iter_canonical(path, names=b"w"))
     with expect_error(TypeError, "str"):
         list(dcp.canonical_parameters(object(), names="w"))
+
+
+def test_iter_canonical_defaults_role_by_prefix(tmp_path):
+    """Omitting ``role`` defaults to ``'param'`` for ``model/`` prefixes and ``None`` for other prefixes such as
+    ``optimizer/``."""
+    w = arange((1, 1, 32, 32))
+    buf = arange((1, 1, 32, 32)) + 1
+    opt = arange((1, 1, 32, 32)) + 2
+    path = _write(
+        tmp_path,
+        {
+            "model/w": (w, TP2_ROWS, Identity(), w.shape),
+            "model/buf": (buf, TP2_ROWS, Identity(), buf.shape),
+            "optimizer/exp_avg/w": (opt, TP2_ROWS, Identity(), opt.shape),
+        },
+    )
+    index_path = tmp_path / "index.json"
+    index_json = json.loads(index_path.read_text())
+    index_json["state"]["model/buf"]["role"] = "buffer"
+    index_json["state"]["optimizer/exp_avg/w"]["role"] = "optimizer_state"
+    index_path.write_text(json.dumps(index_json))
+
+    assert [name for name, _ in dcp.iter_canonical(path)] == ["w"]
+    assert [name for name, _ in dcp.iter_canonical(path, prefix="model/", role=None)] == ["buf", "w"]
+    opt_items = list(dcp.iter_canonical(path, prefix="optimizer/"))
+    assert [name for name, _ in opt_items] == ["exp_avg/w"]
+    np.testing.assert_array_equal(opt_items[0][1], opt)
+    assert [name for name, _ in dcp.iter_canonical(path, prefix="")] == [
+        "model/buf",
+        "model/w",
+        "optimizer/exp_avg/w",
+    ]
+    assert list(dcp.iter_canonical(path, prefix="optimizer/", role="param")) == []
+
+
+def test_canonical_apis_resolve_tied_weight_aliases(tmp_path, expect_error, monkeypatch):
+    """A tied weight reachable under multiple ``live_keys`` can be requested or assigned by any of its names."""
+    arr = arange((1, 1, 32, 32))
+    single = world([R(), R()], (1, 1))
+    base_info = info("model/embedding/weight", single, arr.shape, Identity())
+    tied_info = type(base_info)(
+        **{
+            **base_info.__dict__,
+            "live_keys": ("model/embedding/weight", "model/head/weight"),
+        }
+    )
+    live = [LiveTensor("model/embedding/weight", SimpleNamespace(), tied_info)]
+
+    reads = []
+    monkeypatch.setattr(canonical_module, "check_fsdp_resharded", lambda model: None)
+    monkeypatch.setattr(canonical_module, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(canonical_module, "collect_model", lambda model: live)
+    monkeypatch.setattr(canonical_module, "local_coords", lambda: [(0, 0)])
+    monkeypatch.setattr(canonical_module, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(canonical_module, "_read_live", lambda lt, chunks: (reads.append(lt.key), arr)[1])
+
+    assert [n for n, _ in dcp.canonical_parameters(object())] == ["embedding/weight"]
+    reads.clear()
+    ((got_name, got_arr),) = dcp.canonical_parameters(object(), names=["head/weight"])
+    assert got_name == "head/weight"
+    np.testing.assert_array_equal(got_arr, arr)
+    assert reads == ["model/embedding/weight"]
+
+    reads.clear()
+    both = list(dcp.canonical_parameters(object(), names=["embedding/weight", "head/weight"]))
+    assert [n for n, _ in both] == ["embedding/weight", "head/weight"]
+    assert reads == ["model/embedding/weight"]  # read once even when both aliases are requested
+
+    placed = []
+    monkeypatch.setattr(canonical_module, "_place", lambda lt, shards, device, local: placed.append(lt.key))
+    monkeypatch.setattr(canonical_module, "check_label_unchanged", lambda lt, when: None)
+    dcp.assign_canonical(object(), {"head/weight": arr})
+    assert placed == ["model/embedding/weight"]
+
+    placed.clear()
+    with expect_error(CheckpointError, "same tied parameter"):
+        dcp.assign_canonical(object(), {"embedding/weight": arr, "head/weight": arr})
+    assert placed == []
+
+    # iter_canonical also resolves tied aliases from entry.live_keys, reading the entry once.
+    path = _write(tmp_path, {"model/embedding/weight": (arr, TP2_ROWS, Identity(), arr.shape)})
+    index_path = tmp_path / "index.json"
+    index_json = json.loads(index_path.read_text())
+    index_json["state"]["model/embedding/weight"]["live_keys"] = ["model/embedding/weight", "model/head/weight"]
+    index_path.write_text(json.dumps(index_json))
+
+    chunk_reads = []
+    real_read_chunks = canonical_module._read_chunks
+    monkeypatch.setattr(
+        canonical_module,
+        "_read_chunks",
+        lambda ckpt_dir, index, entry, files: (
+            chunk_reads.append(entry.key),
+            real_read_chunks(ckpt_dir, index, entry, files),
+        )[1],
+    )
+    ((name, got),) = dcp.iter_canonical(path, names=["head/weight"])
+    assert name == "head/weight"
+    np.testing.assert_array_equal(got, arr)
+    assert chunk_reads == ["model/embedding/weight"]
+
+    chunk_reads.clear()
+    both_ckpt = list(dcp.iter_canonical(path, names=["embedding/weight", "head/weight"]))
+    assert [n for n, _ in both_ckpt] == ["embedding/weight", "head/weight"]
+    assert chunk_reads == ["model/embedding/weight"]
+
+
+def test_assign_canonical_reports_partial_update_on_midway_failure(expect_error, monkeypatch):
+    """A failure after ``assign_canonical`` has updated at least one parameter reports that the model is partly
+    updated."""
+    arr = arange((1, 1, 32, 32))
+    single = world([R(), R()], (1, 1))
+    live = [
+        LiveTensor("model/a", SimpleNamespace(), info("model/a", single, arr.shape, Identity())),
+        LiveTensor("model/b", SimpleNamespace(), info("model/b", single, arr.shape, Identity())),
+    ]
+    monkeypatch.setattr(canonical_module, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(canonical_module, "collect_model", lambda model: live)
+    monkeypatch.setattr(canonical_module, "local_coords", lambda: [(0, 0)])
+    monkeypatch.setattr(canonical_module, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(canonical_module, "check_label_unchanged", lambda lt, when: None)
+
+    def fail_on_b(lt, shards, device, local):
+        if lt.key == "model/b":
+            raise RuntimeError("simulated device failure")
+
+    monkeypatch.setattr(canonical_module, "_place", fail_on_b)
+    with expect_error(
+        CheckpointError,
+        r"assign_canonical failed at b after 1 of 2 parameters were updated \(the first: a\); "
+        r"the model is partly updated: assign again or discard it",
+    ):
+        dcp.assign_canonical(object(), {"a": arr, "b": arr})
+
+    # A failure in check_label_unchanged after the first tensor was installed also counts it as updated.
+    monkeypatch.setattr(canonical_module, "_place", lambda lt, shards, device, local: None)
+    monkeypatch.setattr(
+        canonical_module,
+        "check_label_unchanged",
+        lambda lt, when: (_ for _ in ()).throw(RuntimeError("label drifted")),
+    )
+    with expect_error(
+        CheckpointError,
+        r"assign_canonical failed at a after 1 of 2 parameters were updated \(the first: a\); "
+        r"the model is partly updated",
+    ):
+        dcp.assign_canonical(object(), {"a": arr, "b": arr})
+
+    # A failure on the first tensor before placement completes on a non-shared mesh does not claim a partial update.
+    monkeypatch.setattr(canonical_module, "check_label_unchanged", lambda lt, when: None)
+    monkeypatch.setattr(
+        canonical_module,
+        "_place",
+        lambda lt, shards, device, local: (_ for _ in ()).throw(RuntimeError("failed immediately")),
+    )
+    with expect_error(CheckpointError, r"placing the parameters failed: RuntimeError: failed immediately"):
+        dcp.assign_canonical(object(), {"a": arr, "b": arr})
