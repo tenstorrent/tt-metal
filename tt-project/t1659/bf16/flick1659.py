@@ -16,8 +16,8 @@ from read1542 import Clip  # noqa: E402
 
 LO, HI = 24, 144
 out = []
-for name, path in (("reference", "/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/frames"),
-                   ("ours", "/home/smarton/fasth3/data/t1524/lxr-fl/frames.yuv")):
+for name, path in (("reference", os.environ.get("DEFECT_REF", "/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/frames")),
+                   ("ours", os.environ.get("DEFECT_OURS", "/home/smarton/fasth3/data/t1524/lxr-fl/frames.yuv"))):
     c = Clip(path)
     L = [c.luma(f)[::2, ::2] for f in range(LO - 1, HI + 1)]
     m = np.array([a.mean() for a in L])
@@ -30,5 +30,5 @@ for name, path in (("reference", "/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44
                % (name, LO, HI, d2m.mean(), d2m.max(), d1.mean(), d2.mean(), 100 * d2.mean() / d1.mean(),
                   " ".join("%.2f" % v for v in ph)))
 print("\n".join(out))
-with open("/home/smarton/fasth3/data/t1659/defect/ROWS-flicker.txt", "w") as fh:
+with open(os.path.join(os.environ.get("DEFECT_OUT", "/home/smarton/fasth3/data/t1659/defect"), "ROWS-flicker.txt"), "w") as fh:
     fh.write("\n".join(out) + "\n")

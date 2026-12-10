@@ -442,3 +442,51 @@ Next steps (a wake), in this order:
    with the project host (no FAILED, job alive on the box), relaunch the chain only (`go1659.sh` adopts the job).
 3. Ledger: #8728 (yyz2-c21u08 folder) after the fetch and read; #8772 (yyz2-c31u02 folder) as said above.
 4. Held: the per-block compare (coordinator's written go), nothing on f201.
+
+## Run 6587, about 10:00 EST 12-10: the HyperFlow reference is read; the rule PASSES
+
+- Chain `hf1659b` ended rc 0: the render on yyz2-c21u08 ended 08:40 EST 12-10, the fetch 09:44 EST (several rsync
+  route breaks, retried by the route rule). Reference: `/home/smarton/fasth3/data/t1659/ref-hfr-fl-s44/` (8 forwards,
+  final latent, 243 PNG frames, authors' export with sound, record.json: sigma grids equal to the device arm's,
+  `our_noise.equals_device_arm: true`, peak 167.7 GB). No `cpu.mp4` (no ffmpeg on the box; the PNG frames are the record).
+- RULE (written before the clip was opened: within 2 levels at frames 0, 8, 24): PASS. Brightness under the first
+  picture, authors' code on CPU / our device arm hfr-fl: frame 0 -2.19 / -3.05 (0.86 apart), frame 8 -5.78 / -5.82
+  (0.04), frame 24 -6.35 / -6.49 (0.14); frame 1 -3.82 / -4.27, 2 -4.87 / -5.02, 4 -5.66 / -5.75, 120 -7.68 / -8.00,
+  242 -3.74 / -4.05 (under the last picture -2.64 / -2.94). So the 3 to 6 levels of HyperFlow 8 steps with references
+  are the authors' recipe too, not a loss of our pipeline. File: `/home/smarton/fasth3/data/t1659/read/READ.txt`.
+- Latents (`cmp1659.py`, file `/home/smarton/fasth3/data/t1659/CMP-ours-authors-hfr.txt`): position ids equal by
+  tensor; pictures' clean rows PCC 0.99994 / 0.99995; final latent, all target rows, PCC 0.9939 (rms difference 0.1166
+  at std 1.0547); per latent frame 0.9998 at 0, 0.9994 at 71, 0.993-0.998 through the middle, weakest 0.9748 at latent
+  frame 36. The reference's forward-8 prediction against our final: 0.999 / 0.991 / 0.998 over latent frames 0-3 /
+  12-42 / 68-71 (the LightX2V twin read about 0.5 in 12-42).
+- Frames, ours against the reference's: RGB PSNR 42.8 dB at frame 0, 36-39 dB at 1-16, 34.7 at 24, 34.8 at 47, 29.4 at
+  64, 33.8 at 96, 23.1 at 120 (weakest), 27.8 at 144, 26.5 at 200, 31.3 at 236, 42.5 at 242. PSNR against the pictures:
+  frame 47 against the first picture 22.18 dB (authors') / 22.06 (ours); frame 120 against the last 18.00 / 17.84.
+- Sharpness and flicker (`bf16/defect1659.py`, `bf16/flick1659.py`, now with `DEFECT_REF/OURS/OUT/TAG`; files in
+  `/home/smarton/fasth3/data/t1659/defect-hfr/`): hair-scale detail of ours 103-107% of the reference's at all 13 frames
+  read, edge-scale 100-101%. Temporal second difference by span equal (1.68 / 1.66, 0.93 / 0.91, 1.81 / 1.77,
+  1.54 / 1.54, 2.16 / 2.12, ours / reference). Frames 24-144: mean-luma second difference 0.094 ours / 0.100 reference
+  (largest 0.519 / 0.689), frame difference 2.12 / 2.10, pixel second difference 1.72 / 1.67; no phase of frame mod 8
+  stands out in either.
+- Look (sheets `defect-hfr/sheet-ref-ours-hfr-fl.png`, `read/sheet-authors-hfr-ours-hfr-fl.png`): same scene, framing
+  and motion at frames 0, 8, 24, 47, 200, 242; no artifact, seam or blur in ours. At frame 120 the rabbit's paw is
+  already on the hose reel in ours and not yet in the reference's (a timing difference of the motion, the weakest
+  PSNR row); both stay wide.
+- Reading: with HyperFlow 8 steps on the references transformer our device clip is the authors' clip. So the
+  references-transformer forward, the anchored layout, the pictures' rows and the noise are right on the device; the
+  different middle of the LightX2V arm (task 1542: PCC about 0.5 in latent frames 12-42, forward 1 v PCC 0.7363) is
+  particular to LightX2V at 4 steps on this transformer, not a general fault of the references path.
+- Limits: one seed (44), one scene (ex4), one case. PCC and PSNR are a first pass; no VBench row was made (not in this
+  task's rule).
+- Also seen: the weakest latent frame of the HyperFlow pair (36, PCC 0.9748) lies in the same middle span (12-42)
+  where the LightX2V arm leaves the reference; with HyperFlow the difference stays small there.
+- Ledger #8728 (yyz2-c21u08): the fetch was checked complete by an rsync dry run (no file differs), no process of
+  ours in the folder, `/mnt/raid/smarton/fasth3-c21u08/cpu1659` (138 GB) removed at 09:55 EST 12-10 under the box's
+  shared lock at idle io class; entry closed.
+- Ledger #8772 (yyz2-c31u02, `/mnt/raid/smarton/fasth3-t1659`, 139 GB, ends 12-12 16:45 EST): KEPT, by the
+  coordinator's update of 18:45 PST 12-09 ("your folder on yyz2-c31u02 stays as it is"). Tasks 1678 and 1691 (both
+  done) run its venv, model parts, adapter and inputs through links in `/mnt/raid/smarton/fasth3-t1678/lnk`; the
+  LightX2V line is still open (task 1691: 'partly'), so a next CPU run there would need it. Nothing of ours runs in
+  it (process list at 09:52 EST). Removal is a follow-up of the hand-off: at the end of that line, or by the entry's end.
+- Nothing of task 1659 runs anywhere: chains `hf1659b` and `bf16c31b-1659` ended, the guards ended.
+- The task is finished. Held, not this task's: the cause of the LightX2V arm's gap (tasks 1678, 1691).

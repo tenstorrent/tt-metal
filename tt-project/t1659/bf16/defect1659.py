@@ -16,9 +16,11 @@ from PIL import Image, ImageDraw
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "t1542"))
 from read1542 import Clip  # noqa: E402
 
-REF = "/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/frames"
-OURS = "/home/smarton/fasth3/data/t1524/lxr-fl/frames.yuv"
-OUT = "/home/smarton/fasth3/data/t1659/defect"
+# The HyperFlow twin: DEFECT_REF, DEFECT_OURS, DEFECT_OUT and DEFECT_TAG (hfr-fl) name its pair.
+REF = os.environ.get("DEFECT_REF", "/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44/frames")
+OURS = os.environ.get("DEFECT_OURS", "/home/smarton/fasth3/data/t1524/lxr-fl/frames.yuv")
+OUT = os.environ.get("DEFECT_OUT", "/home/smarton/fasth3/data/t1659/defect")
+TAG = os.environ.get("DEFECT_TAG", "lxr-fl")
 ROWS = (0, 4, 8, 16, 24, 47, 64, 96, 120, 144, 200, 236, 242)
 SHEET = (8, 24, 47, 120)
 
@@ -68,7 +70,7 @@ def main():
             sheet.paste(im.crop((x0, y0, x0 + cw, y0 + ch)), (x, r * ch))
             d.text((x + 6, r * ch + 4), "%s 1:1 centre, frame %d" % (name, f), fill="yellow")
             x += cw
-    p = os.path.join(OUT, "sheet-ref-ours-lxr-fl.png")
+    p = os.path.join(OUT, "sheet-ref-ours-%s.png" % TAG)
     sheet.save(p)
     print("wrote %s" % p)
 
