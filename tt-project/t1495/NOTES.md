@@ -654,8 +654,8 @@ reboot -> launch both again (a new detach name each time).
 - Risk: the job's own time limit. 32,262 s of the 115,200 s are left; the limit is checked only before a piece, so
   the forward runs to its end (about 104,200 s used then), and the pieces after it have about 3 h. If decode and
   export need more, the job ends rc 77 at a piece boundary with state saved, go1495.sh writes `W/FAILED` and the wake
-  fires: then relaunch with a higher limit (`LIMIT_S=144000` in the env of the launch line, if go1495.sh hands it
-  to the job; else add it there), nothing is lost.
+  fires. The 32 h are the order's cap for a clip (spec update: "at most 32 hours"), so a run then does not raise
+  the limit by itself: it says how much is left (decode and export only, state saved) and asks for the extra hours.
 - Untouched: arm N's chain (go1495nh, pid 144361, still no host; it never starts ahead of W), Quad's files and
   processes, the box's chips. No sudo, no reset. Machine change #8478 ends 01:03 EST 12-13.
 - Next step at `W/CLIP` (wake1495.sh exits 0): as in "Run 6456" (rows1495.py line, the two look sheets, outcome by
