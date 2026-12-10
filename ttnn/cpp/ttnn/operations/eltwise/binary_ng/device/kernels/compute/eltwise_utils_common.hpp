@@ -29,36 +29,56 @@
 #define PROCESS_ACTIVATIONS_(op) PROCESS_##op##_ACTIVATIONS
 #define HAS_ACTIVATIONS(op) P_COMPL(IS_EMPTY(PROCESS_ACTIVATIONS(op, 0)))
 
-// Physical LHS means the tensor in c_0, not necessarily the mathematical LHS.
+// Physical LHS means the tensor in dfb::in_a, not necessarily the mathematical LHS.
 // This is a FORMAT reference, not necessarily the buffer supplying the next tile:
-// binary_ng_program_factory gives the LHS broadcast temporary (c_5) the same
-// format as the original LHS (c_0). With LHS activation, use its intermediate
-// (c_3), whose format can differ from c_0 (e.g. LOGADDEXP).
-#define BINARY_PHYSICAL_LHS_FORMAT_CB (HAS_ACTIVATIONS(LHS) ? tt::CBIndex::c_3 : tt::CBIndex::c_0)
+// binary_ng_program_factory gives the LHS broadcast temporary (dfb::bcast_a) the same
+// format as the original LHS (dfb::in_a). With LHS activation, use its intermediate
+// (dfb::lhs), whose format can differ from dfb::in_a (e.g. LOGADDEXP).
+// The host binds dfb::lhs / dfb::rhs exactly when the matching activation list is non-empty,
+// so the choice is made by the preprocessor: a DFB token exists only when its DFB is bound.
+#if HAS_ACTIVATIONS(LHS)
+#define BINARY_PHYSICAL_LHS_FORMAT_CB dfb::lhs
+#else
+#define BINARY_PHYSICAL_LHS_FORMAT_CB dfb::in_a
+#endif
 
 // FPU scalar-first kernels start SrcA from physical RHS (the scalar), and keep
 // that operand order in binary_tiles_init. Host activation defines are already
-// mapped to physical slots, so RHS selects c_1/c_4 here, not the logical RHS.
-// SFPU scalar-first kernels instead load c_0 first and swap DST operand indices;
+// mapped to physical slots, so RHS selects dfb::in_b/dfb::rhs here, not the logical RHS.
+// SFPU scalar-first kernels instead load dfb::in_a first and swap DST operand indices;
 // their preprocessing must continue to restore BINARY_PHYSICAL_LHS_FORMAT_CB.
 #if SCALAR_IS_LHS
-#define BINARY_FPU_SRCA_FORMAT_CB (HAS_ACTIVATIONS(RHS) ? tt::CBIndex::c_4 : tt::CBIndex::c_1)
+#if HAS_ACTIVATIONS(RHS)
+#define BINARY_FPU_SRCA_FORMAT_CB dfb::rhs
+#else
+#define BINARY_FPU_SRCA_FORMAT_CB dfb::in_b
+#endif
 #else
 #define BINARY_FPU_SRCA_FORMAT_CB BINARY_PHYSICAL_LHS_FORMAT_CB
 #endif
 
 #if defined(TRISC_UNPACK) && !HAS_ACTIVATIONS(LHS) && HAS_ACTIVATIONS(RHS)
-// With only RHS activation, preprocessing restores SrcA using c_0's settings,
-// even when LHS broadcast tiles are in c_5. If c_5 exists, its formats and tile
-// geometry must match c_0 so that restoration is safe. The 0xff value means
-// c_5 is unused, so there is nothing to check.
+// With only RHS activation, preprocessing restores SrcA using dfb::in_a's settings,
+// even when LHS broadcast tiles are in dfb::bcast_a. If dfb::bcast_a is bound, its formats
+// and tile geometry must match dfb::in_a so that restoration is safe. When it is not bound
+// there is nothing to check.
+namespace binary_ng_detail {
+template <typename BcastToken>
+constexpr bool lhs_bcast_matches_in_a(const BcastToken* bcast_a) {
+    if (bcast_a == nullptr) {
+        return true;
+    }
+    const uint32_t a = dfb::in_a;
+    const uint32_t s = *bcast_a;
+    return unpack_src_format[a] == unpack_src_format[s] && unpack_dst_format[a] == unpack_dst_format[s] &&
+           unpack_tile_num_faces[a] == unpack_tile_num_faces[s] &&
+           unpack_tile_face_r_dim[a] == unpack_tile_face_r_dim[s] && unpack_partial_face[a] == unpack_partial_face[s] &&
+           unpack_narrow_tile[a] == unpack_narrow_tile[s] && unpack_tile_r_dim[a] == unpack_tile_r_dim[s] &&
+           unpack_tile_c_dim[a] == unpack_tile_c_dim[s] && unpack_tile_size[a] == unpack_tile_size[s];
+}
+}  // namespace binary_ng_detail
 static_assert(
-    unpack_src_format[5] == 0xff ||
-        (unpack_src_format[0] == unpack_src_format[5] && unpack_dst_format[0] == unpack_dst_format[5] &&
-         unpack_tile_num_faces[0] == unpack_tile_num_faces[5] &&
-         unpack_tile_face_r_dim[0] == unpack_tile_face_r_dim[5] && unpack_partial_face[0] == unpack_partial_face[5] &&
-         unpack_narrow_tile[0] == unpack_narrow_tile[5] && unpack_tile_r_dim[0] == unpack_tile_r_dim[5] &&
-         unpack_tile_c_dim[0] == unpack_tile_c_dim[5] && unpack_tile_size[0] == unpack_tile_size[5]),
+    binary_ng_detail::lhs_bcast_matches_in_a(dfb::get_token_if_present<"bcast_a">()),
     "binary_ng: LHS broadcast buffer no longer matches the shared SrcA format reference");
 #endif
 

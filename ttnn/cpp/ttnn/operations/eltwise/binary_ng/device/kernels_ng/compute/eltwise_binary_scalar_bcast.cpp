@@ -9,18 +9,17 @@
 
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils_common.hpp"
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils.hpp"
-// DataflowBuffer for the op's own buffers; CircularBuffer (via eltwise_utils.hpp) is
-// still used for the shared preprocess_*_impl helper call sites (see PREPROCESS below).
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 ALWI void process_tile(
-    tt::CBIndex cb_bcast,
-    tt::CBIndex cb_llk_post,
-    tt::CBIndex cb_pre_lhs,
-    tt::CBIndex cb_post_lhs,
-    tt::CBIndex cb_pre_rhs,
-    tt::CBIndex cb_post_rhs,
-    tt::CBIndex cb_out,
+    uint32_t cb_bcast,
+    uint32_t cb_llk_post,
+    uint32_t cb_pre_lhs,
+    uint32_t cb_post_lhs,
+    uint32_t cb_pre_rhs,
+    uint32_t cb_post_rhs,
+    uint32_t cb_out,
     uint32_t freq,
     uint32_t tile_start,
     uint32_t num_tiles_per_cycle) {
@@ -64,9 +63,9 @@ ALWI void process_tile(
 
     PREPROCESS(
         BCAST_OP,
-        CircularBuffer(CB_PRE_BCAST),
-        CircularBuffer(CB_POST_BCAST),
-        CircularBuffer(cb_out),
+        DataflowBuffer(CB_PRE_BCAST),
+        DataflowBuffer(CB_POST_BCAST),
+        DataflowBuffer(cb_out),
         num_tiles_per_cycle);
     EXP_CB_POST_BCAST.wait_front(num_tiles_per_cycle);
 
@@ -77,9 +76,9 @@ ALWI void process_tile(
     for (uint32_t j = tile_start; j < freq; ++j) {
         PREPROCESS(
             OTHER_OP,
-            CircularBuffer(CB_PRE_OTHER),
-            CircularBuffer(CB_POST_OTHER),
-            CircularBuffer(cb_out),
+            DataflowBuffer(CB_PRE_OTHER),
+            DataflowBuffer(CB_POST_OTHER),
+            DataflowBuffer(cb_out),
             num_tiles_per_cycle);
         EXP_CB_POST_OTHER.wait_front(num_tiles_per_cycle);
 
@@ -104,33 +103,49 @@ ALWI void process_tile(
     EXP_CB_POST_BCAST.pop_front(num_tiles_per_cycle);
 }
 void kernel_main() {
-    uint32_t num_tiles = get_arg_val<uint32_t>(0);
-    uint32_t tile_freq = get_arg_val<uint32_t>(1);
-    uint32_t tile_start = get_arg_val<uint32_t>(2);
+    uint32_t num_tiles = get_arg(args::num_tiles);
+    uint32_t tile_freq = get_arg(args::tile_freq);
+    uint32_t tile_start = get_arg(args::tile_start);
 
-    constexpr uint32_t num_tiles_per_cycle = get_compile_time_arg_val(0);
+    constexpr uint32_t num_tiles_per_cycle = get_arg(args::num_tiles_per_cycle);
 
     if (num_tiles == 0) {
         return;
     }
 
-    constexpr auto cb_out = tt::CBIndex::c_2;
+    constexpr auto cb_out = dfb::out;
 
 #if SRC_BCAST
-    constexpr auto cb_bcast = tt::CBIndex::c_0;
-    constexpr auto cb_llk_post = tt::CBIndex::c_5;
+    constexpr auto cb_bcast = dfb::in_a;
+    constexpr auto cb_llk_post = dfb::bcast_a;
     constexpr auto cb_pre_lhs = cb_llk_post;
-    constexpr auto cb_pre_rhs = tt::CBIndex::c_1;
-    constexpr auto cb_post_lhs = HAS_ACTIVATIONS(LHS) ? tt::CBIndex::c_3 : cb_llk_post;
-    constexpr auto cb_post_rhs = HAS_ACTIVATIONS(RHS) ? tt::CBIndex::c_4 : tt::CBIndex::c_1;
+    constexpr auto cb_pre_rhs = dfb::in_b;
+#if HAS_ACTIVATIONS(LHS)
+    constexpr auto cb_post_lhs = dfb::lhs;
+#else
+    constexpr auto cb_post_lhs = cb_llk_post;
+#endif
+#if HAS_ACTIVATIONS(RHS)
+    constexpr auto cb_post_rhs = dfb::rhs;
+#else
+    constexpr auto cb_post_rhs = dfb::in_b;
+#endif
 #endif
 #if SRC_BCAST_B
-    constexpr auto cb_bcast = tt::CBIndex::c_1;
-    constexpr auto cb_llk_post = tt::CBIndex::c_6;
-    constexpr auto cb_pre_lhs = tt::CBIndex::c_0;
+    constexpr auto cb_bcast = dfb::in_b;
+    constexpr auto cb_llk_post = dfb::bcast_b;
+    constexpr auto cb_pre_lhs = dfb::in_a;
     constexpr auto cb_pre_rhs = cb_llk_post;
-    constexpr auto cb_post_lhs = HAS_ACTIVATIONS(LHS) ? tt::CBIndex::c_3 : tt::CBIndex::c_0;
-    constexpr auto cb_post_rhs = HAS_ACTIVATIONS(RHS) ? tt::CBIndex::c_4 : cb_llk_post;
+#if HAS_ACTIVATIONS(LHS)
+    constexpr auto cb_post_lhs = dfb::lhs;
+#else
+    constexpr auto cb_post_lhs = dfb::in_a;
+#endif
+#if HAS_ACTIVATIONS(RHS)
+    constexpr auto cb_post_rhs = dfb::rhs;
+#else
+    constexpr auto cb_post_rhs = cb_llk_post;
+#endif
 #endif
 
     compute_kernel_hw_startup(cb_post_lhs, cb_post_rhs, cb_out);

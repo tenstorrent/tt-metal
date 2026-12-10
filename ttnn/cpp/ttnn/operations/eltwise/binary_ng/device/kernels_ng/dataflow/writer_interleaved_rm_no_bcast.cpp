@@ -5,30 +5,27 @@
 
 #include "api/alignment.h"
 #include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 void kernel_main() {
-    uint32_t index = 0;
-    const uint32_t dst_addr = get_arg_val<uint32_t>(index++);
-    const uint32_t row_width_elements = get_arg_val<uint32_t>(index++);
-    const uint32_t dst_num_tiles = get_arg_val<uint32_t>(index++);
+    const uint32_t row_width_elements = get_arg(args::row_width_elements);
+    const uint32_t dst_num_tiles = get_arg(args::dst_num_tiles);
 
-    const uint32_t outD = get_arg_val<uint32_t>(index++);
-    const uint32_t outN = get_arg_val<uint32_t>(index++);
-    const uint32_t outC = get_arg_val<uint32_t>(index++);
-    const uint32_t outHt = get_arg_val<uint32_t>(index++);
-    const uint32_t outND = get_arg_val<uint32_t>(index++);
+    const uint32_t outD = get_arg(args::D);
+    const uint32_t outN = get_arg(args::N);
+    const uint32_t outC = get_arg(args::C);
+    const uint32_t outHt = get_arg(args::Ht);
+    const uint32_t outND = get_arg(args::cND);
 
-    const uint32_t current_block_start = get_arg_val<uint32_t>(index++);
-    const uint32_t rows_per_tile = get_arg_val<uint32_t>(index++);
-    const uint32_t page_size_arg = get_arg_val<uint32_t>(index++);
-    const uint32_t alignment = get_arg_val<uint32_t>(index++);
-    const uint32_t tiles_per_row = get_arg_val<uint32_t>(index++);
-    const uint32_t stride_size_bytes = get_arg_val<uint32_t>(index++);
+    const uint32_t current_block_start = get_arg(args::current_block_start);
+    const uint32_t rows_per_tile = get_arg(args::rows_per_tile);
+    const uint32_t alignment = get_arg(args::alignment);
+    const uint32_t tiles_per_row = get_arg(args::tiles_per_row);
+    const uint32_t stride_size_bytes = get_arg(args::stride_size_bytes);
 
-    constexpr auto cb_id_out = tt::CBIndex::c_2;
-    constexpr auto dst_args = TensorAccessorArgs<0>();
+    constexpr auto cb_id_out = dfb::out;
 
     Noc noc;
     DataflowBuffer dfb_out(cb_id_out);
@@ -36,12 +33,10 @@ void kernel_main() {
     constexpr uint32_t tile_bytes = get_tile_size(cb_id_out);
     constexpr uint32_t tile_hw = get_tile_hw(cb_id_out);
     constexpr uint32_t element_size = tile_bytes / tile_hw;
-    const uint32_t full_page_size = align(page_size_arg, alignment);
     const uint32_t row_width_bytes = row_width_elements * element_size;
 
-    // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
-    // program cache hits.
-    const auto dst = TensorAccessor(dst_args, dst_addr, full_page_size);
+    // The tensor bindings carry each row-major operand's aligned page size, refreshed on every dispatch.
+    const auto dst = TensorAccessor(tensor::dst);
 
     const uint32_t row_blocks_per_channel = (outHt + rows_per_tile - 1) / rows_per_tile;
 
