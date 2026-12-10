@@ -6,16 +6,23 @@
 
 ttnn must not import models or tests. models must not import tests.
 Notebook code cells are checked with the Python modules.
+
+With filenames, only those files are checked. This is what pre-commit passes.
+With no filenames, or when this script is among them, every tracked file under
+ttnn/ and models/ is scanned. A changed symlink target outside those trees is
+scanned through the link that points at it.
 """
 
 import ast
 import json
+import re
 import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+_SCRIPT = Path(__file__).resolve()
 _FORBIDDEN = {
     "ttnn": frozenset({"models", "tests"}),
     "models": frozenset({"tests"}),
@@ -28,6 +35,9 @@ _MODULE = "module"
 _LOADER = "loader"
 _DUNDER = "dunder"
 _PYTHON_CELL_MAGICS = frozenset({"%%capture", "%%prun", "%%time", "%%timeit"})
+_MAGIC_TOKEN = re.compile(r"^%{1,2}[A-Za-z_]")
+_SHELL_ASSIGN = re.compile(r"^(\s*)((?:[A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*)\s*=(?!=)\s*!!?(?!=).*$")
+_UNKNOWN = object()
 
 
 def _package(module_name):
@@ -80,6 +90,7 @@ class _Scope:
         self.kinds = {}
         self.globals = set()
         self.nonlocals = set()
+        self.deferred = []
 
 
 def _lookup(scope, name):
@@ -120,23 +131,96 @@ def _expr_kind(scope, node):
     return ""
 
 
-def _literal_module_argument(node):
+def _call_argument(node, index, keyword):
     # name= is the module when the positional argument is absent.
-    if node.args:
-        if isinstance(node.args[0], ast.Starred):
-            return None
-        argument = node.args[0]
-    else:
-        argument = None
-        for keyword in node.keywords:
-            if keyword.arg == "name":
-                argument = keyword.value
-                break
-        if argument is None:
-            return None
-    if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
-        return argument.value
+    positional = None
+    positional_unknown = False
+    for slot, arg in enumerate(node.args):
+        if isinstance(arg, ast.Starred):
+            positional_unknown = True
+            break
+        if slot == index:
+            positional = arg
+            break
+    if positional is not None:
+        return positional
+    found = None
+    keyword_unknown = False
+    for item in node.keywords:
+        if item.arg is None:
+            keyword_unknown = True
+        elif item.arg == keyword:
+            found = item.value
+    if found is not None:
+        return found
+    if positional_unknown or keyword_unknown:
+        return _UNKNOWN
     return None
+
+
+def _literal(node, kind):
+    if node is None or node is _UNKNOWN:
+        return node
+    if kind == "str" and isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if kind == "int" and isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    return _UNKNOWN
+
+
+def _resolve_relative(name, package, level):
+    if not isinstance(level, int) or level < 0 or not package:
+        return None
+    bits = package.rsplit(".", level - 1)
+    if len(bits) < level:
+        return None
+    base = bits[0]
+    return f"{base}.{name}" if name else base
+
+
+def _relative_level(name):
+    level = 0
+    for character in name:
+        if character != ".":
+            break
+        level += 1
+    return level, name[level:]
+
+
+def _resolved_dynamic_module(scope, node, file_package):
+    func = node.func
+    if isinstance(func, ast.Name):
+        kind = _lookup(scope, func.id)
+    elif (
+        isinstance(func, ast.Attribute)
+        and func.attr == "import_module"
+        and isinstance(func.value, ast.Name)
+        and _lookup(scope, func.value.id) == _MODULE
+    ):
+        kind = _LOADER
+    else:
+        return None
+    if kind not in (_LOADER, _DUNDER):
+        return None
+    raw_name = _literal(_call_argument(node, 0, "name"), "str")
+    if not isinstance(raw_name, str):
+        return None
+    if kind == _DUNDER:
+        level = _literal(_call_argument(node, 4, "level"), "int")
+        if level is None:
+            level = 0
+        if not isinstance(level, int) or level < 0:
+            return None
+        if level == 0:
+            return raw_name
+        return _resolve_relative(raw_name, file_package, level)
+    level, remainder = _relative_level(raw_name)
+    if level == 0:
+        return raw_name
+    package = _literal(_call_argument(node, 1, "package"), "str")
+    if not isinstance(package, str):
+        return None
+    return _resolve_relative(remainder, package, level)
 
 
 def _dynamic_label(scope, func):
@@ -156,8 +240,9 @@ def _dynamic_label(scope, func):
 
 
 class _ImportCollector(ast.NodeVisitor):
-    def __init__(self, forbidden):
+    def __init__(self, forbidden, package=None):
         self.forbidden = frozenset(forbidden)
+        self.package = package
         self.scope = _Scope("module", None)
         self.found = []
         self.cell = None
@@ -202,25 +287,54 @@ class _ImportCollector(ast.NodeVisitor):
             if arg is not None:
                 self._bind(arg.arg, "")
 
+    def _defer(self, node):
+        # The body runs later, so it sees bindings written below the definition.
+        defined_in = self.scope
+        owner = self.scope
+        while owner is not None and owner.kind in ("class", "comp"):
+            owner = owner.parent
+        if owner is None:
+            owner = defined_in
+        owner.deferred.append((defined_in, node, self.cell))
+
+    def _analyze_deferred(self, defined_in, node, cell):
+        saved_scope = self.scope
+        saved_cell = self.cell
+        self.scope = defined_in
+        self.cell = cell
+        self._push("function")
+        self._bind_arguments(node.args)
+        if isinstance(node, ast.Lambda):
+            self.visit(node.body)
+        else:
+            for statement in node.body:
+                self.visit(statement)
+        self._flush(self.scope)
+        self._pop()
+        self.scope = saved_scope
+        self.cell = saved_cell
+
+    def _flush(self, scope):
+        pending = scope.deferred
+        scope.deferred = []
+        for defined_in, node, cell in pending:
+            self._analyze_deferred(defined_in, node, cell)
+
+    def _finish(self):
+        self._flush(self.scope)
+
     def visit_FunctionDef(self, node):
         for decorator in node.decorator_list:
             self.visit(decorator)
         self._visit_signature(node)
         self._bind(node.name, "")
-        self._push("function")
-        self._bind_arguments(node.args)
-        for statement in node.body:
-            self.visit(statement)
-        self._pop()
+        self._defer(node)
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_Lambda(self, node):
         self._visit_signature(node)
-        self._push("function")
-        self._bind_arguments(node.args)
-        self.visit(node.body)
-        self._pop()
+        self._defer(node)
 
     def visit_ClassDef(self, node):
         for decorator in node.decorator_list:
@@ -366,17 +480,18 @@ class _ImportCollector(ast.NodeVisitor):
 
     def visit_Call(self, node):
         label = _dynamic_label(self.scope, node.func)
-        module_name = _literal_module_argument(node) if label is not None else None
-        if module_name is not None:
+        module_name = _resolved_dynamic_module(self.scope, node, self.package) if label is not None else None
+        if module_name:
             package = _package(module_name)
             if package in self.forbidden:
                 self._add(node.lineno, package, f"{label}({module_name!r})")
         self.generic_visit(node)
 
 
-def hits_in_tree(tree, forbidden):
-    collector = _ImportCollector(forbidden)
+def hits_in_tree(tree, forbidden, package=None):
+    collector = _ImportCollector(forbidden, package)
     collector.visit(tree)
+    collector._finish()
     return collector.found
 
 
@@ -433,26 +548,84 @@ def _tracked_scan_paths():
     return paths
 
 
+def _as_repo_path(arg):
+    path = Path(arg)
+    if not path.is_absolute():
+        path = _REPO_ROOT / path
+    return path
+
+
+def _requests_full_audit(argv):
+    for arg in argv:
+        try:
+            if _as_repo_path(arg).resolve() == _SCRIPT:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _symlinks_for_targets(targets):
+    wanted = set()
+    for path in targets:
+        try:
+            wanted.add(path.resolve())
+        except OSError:
+            continue
+    if not wanted:
+        return []
+    tracked = _tracked_scan_paths()
+    if tracked is None:
+        return None
+    matches = []
+    for path in tracked:
+        if not path.is_symlink():
+            continue
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved in wanted:
+            matches.append(path)
+    return matches
+
+
 def _selected_paths(argv):
     selected = []
+    seen = set()
+    external = []
     for arg in argv:
-        path = Path(arg)
-        if not path.is_absolute():
-            path = _REPO_ROOT / path
-        if not path.is_file() or path.suffix not in _SCAN_SUFFIXES:
+        path = _as_repo_path(arg)
+        if path.suffix not in _SCAN_SUFFIXES or not path.is_file():
             continue
         try:
             rel = _rel(path)
         except ValueError:
+            external.append(path)
             continue
         if _tree_name(rel) not in _FORBIDDEN:
+            external.append(path)
             continue
-        selected.append(path)
+        if rel not in seen:
+            seen.add(rel)
+            selected.append(path)
+    if not external:
+        return selected
+    # A target that lives outside ttnn/ and models/ is still scanned through its link.
+    links = _symlinks_for_targets(external)
+    if links is None:
+        return None
+    for link in links:
+        rel = _rel(link)
+        if rel not in seen:
+            seen.add(rel)
+            selected.append(link)
     return selected
 
 
 def _iter_paths(argv):
-    if not argv:
+    # No arguments, or this script among them, audits every tracked file in scope.
+    if not argv or _requests_full_audit(argv):
         return _tracked_scan_paths()
     return _selected_paths(argv)
 
@@ -464,26 +637,55 @@ def _magic_token(line):
     return stripped.split(None, 1)[0]
 
 
+def _is_magic_token(token):
+    return _MAGIC_TOKEN.match(token) is not None
+
+
+def _blank_line(line):
+    return "\n" if line.endswith("\n") else ""
+
+
+def _is_shell_statement(stripped):
+    return stripped.startswith("!") and not stripped.startswith("!=")
+
+
+def _shell_assignment(line):
+    newline = "\n" if line.endswith("\n") else ""
+    body = line[:-1] if newline else line
+    match = _SHELL_ASSIGN.match(body)
+    if not match:
+        return None
+    return f"{match.group(1)}{match.group(2)} = None{newline}"
+
+
 def _normalize_cell(source):
-    # A non-Python cell magic is not code. A line magic is blanked, except an import written after it.
+    # A non-Python cell magic or shell escape is not code. A line magic is blanked, except an import written after it.
     lines = source.splitlines(keepends=True)
     for index, line in enumerate(lines):
         token = _magic_token(line)
         if not token:
             continue
-        if token.startswith("%%") and token not in _PYTHON_CELL_MAGICS:
+        if _is_magic_token(token) and token.startswith("%%") and token not in _PYTHON_CELL_MAGICS:
             return ""
         if token in _PYTHON_CELL_MAGICS:
-            newline = "\n" if line.endswith("\n") else ""
-            lines[index] = newline
+            lines[index] = _blank_line(line)
         break
     normalized = []
     for line in lines:
-        stripped = line.lstrip()
-        if stripped.startswith("%%"):
-            normalized.append("\n" if line.endswith("\n") else "")
+        assignment = _shell_assignment(line)
+        if assignment is not None:
+            normalized.append(assignment)
             continue
-        if stripped.startswith("%") or stripped.startswith("!"):
+        stripped = line.lstrip()
+        token = _magic_token(line)
+        if _is_shell_statement(stripped):
+            indent = line[: len(line) - len(stripped)]
+            normalized.append(f"{indent}pass{_blank_line(line)}")
+            continue
+        if _is_magic_token(token) and token.startswith("%%"):
+            normalized.append(_blank_line(line))
+            continue
+        if _is_magic_token(token):
             pieces = stripped.split(None, 1)
             rest = pieces[1] if len(pieces) > 1 else ""
             if rest.startswith("import ") or rest.startswith("from "):
@@ -492,7 +694,7 @@ def _normalize_cell(source):
                     rest += "\n"
                 normalized.append(indent + rest)
             else:
-                normalized.append("\n" if line.endswith("\n") else "")
+                normalized.append(_blank_line(line))
             continue
         normalized.append(line)
     return "".join(normalized)
@@ -519,11 +721,22 @@ def _notebook_cells(text):
     for index, cell in enumerate(cells, start=1):
         if not isinstance(cell, dict) or cell.get("cell_type") != "code":
             continue
-        source = _normalize_cell(_cell_text(cell))
+        source = _cell_text(cell)
         if not source.strip():
             continue
         parsed.append((index, source))
     return parsed
+
+
+def _parse_notebook_source(source, filename):
+    # Parse the cell as written. Normalize magics and shell escapes only when that fails.
+    try:
+        return ast.parse(source, filename=filename)
+    except SyntaxError:
+        normalized = _normalize_cell(source)
+    if not normalized.strip():
+        return None
+    return ast.parse(normalized, filename=filename)
 
 
 def _notebook_hits(rel, text, forbidden):
@@ -536,13 +749,23 @@ def _notebook_hits(rel, text, forbidden):
     errors = []
     for index, source in cells:
         try:
-            tree = ast.parse(source, filename=f"{rel} cell {index}")
+            tree = _parse_notebook_source(source, f"{rel} cell {index}")
         except SyntaxError as exc:
             errors.append(f"{rel}:cell {index}:{exc.lineno or 0}: failed to parse ({exc.msg})")
             continue
+        if tree is None:
+            continue
         collector.cell = index
         collector.visit(tree)
+    collector._finish()
     return collector.found, errors
+
+
+def _package_of(rel):
+    # __package__ for models/sub/foo.py is models.sub, and an __init__.py keeps its directory.
+    if not rel.endswith(".py") or "/" not in rel:
+        return None
+    return rel.rsplit("/", 1)[0].replace("/", ".")
 
 
 def _hits_for_source(rel, suffix, text, forbidden):
@@ -552,7 +775,7 @@ def _hits_for_source(rel, suffix, text, forbidden):
         tree = ast.parse(text, filename=rel)
     except SyntaxError as exc:
         return [], [f"{rel}:{exc.lineno or 0}: failed to parse ({exc.msg})"]
-    return hits_in_tree(tree, forbidden), []
+    return hits_in_tree(tree, forbidden, _package_of(rel)), []
 
 
 def scan(argv):

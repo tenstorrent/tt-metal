@@ -108,8 +108,10 @@ repos:
       name: Forbid ttnn and models from importing across the layering boundary
       entry: python3 scripts/check_import_layering.py
       language: system
-      pass_filenames: false
-      # Editing the script rescans ttnn/ and models/, including notebooks and external symlink targets.
+      pass_filenames: true
+      types: []
+      types_or: [file, symlink]
+      # Changed files are scanned as given, including symlinks. No arguments, or this script, rescans both trees.
       files: |
         (?x)^(
           ttnn/.*\.(py|ipynb)|

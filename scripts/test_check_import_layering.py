@@ -35,9 +35,9 @@ _TESTS_FORMS = (
 )
 
 
-def statements(source, forbidden):
+def statements(source, forbidden, package=None):
     tree = ast.parse(textwrap.dedent(source))
-    hits = chk.hits_in_tree(tree, forbidden)
+    hits = chk.hits_in_tree(tree, forbidden, package)
     return [statement for _lineno, _package, statement in sorted(hits)]
 
 
@@ -276,6 +276,103 @@ def test_nonliteral_dynamic_import_is_ignored():
     )
 
 
+def test_loader_alias_below_the_definition_is_visible_in_the_body():
+    assert (
+        statements(
+            """
+        def load_models():
+            return load("models")
+
+        from importlib import import_module as load
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        def outer():
+            def inner():
+                return load("tests.foo")
+
+            from importlib import import_module as load
+            return inner()
+        """,
+            _MODELS,
+        )
+        == ["load('tests.foo')"]
+    )
+    assert (
+        statements(
+            """
+        class Box:
+            def fetch(self):
+                return load("models")
+
+        from importlib import import_module as load
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        load_models = lambda: load("models")
+
+        from importlib import import_module as load
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+
+
+def test_decorators_and_defaults_keep_definition_order():
+    assert (
+        statements(
+            """
+        @load("models")
+        def fetch():
+            return load("tests")
+
+        from importlib import import_module as load
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        def fetch(value=load("models")):
+            return value
+
+        from importlib import import_module as load
+        """,
+            _TTNN,
+        )
+        == []
+    )
+
+
+def test_relative_dynamic_imports_use_loader_arguments():
+    assert statements('__import__("tests", globals(), level=1)', _MODELS, package="models.sub") == []
+    assert statements('__import__("tests", level=2)', _MODELS, package="models") == []
+    assert statements('__import__("tests", globals(), level=0)', _MODELS) == ["__import__('tests')"]
+    assert statements('__import__("foo", level=1)', ("tests",), package="tests.sub") == ["__import__('tests.sub.foo')"]
+    assert statements('__import__("tests", level=level)', _MODELS) == []
+    assert statements('importlib.import_module(".sweep_framework", package="tests")', _MODELS) == [
+        "importlib.import_module('tests.sweep_framework')"
+    ]
+    assert statements('importlib.import_module(package="tests.bar", name="..foo")', _TTNN) == [
+        "importlib.import_module('tests.foo')"
+    ]
+    assert statements('importlib.import_module(".foo", package=anchor)', _MODELS) == []
+    assert statements('importlib.import_module("...tests", package="models")', _MODELS) == []
+
+
 def test_pins_are_empty():
     assert chk.PINS == {}
 
@@ -332,6 +429,43 @@ def test_notebook_line_magic_keeps_a_following_import():
     assert [statement for _lineno, _package, statement in hits] == ["import models"]
 
 
+def test_notebook_function_sees_loader_imported_in_a_later_cell():
+    text = _notebook(
+        [
+            {"cell_type": "code", "source": "def fetch():\n    return import_module('tests.foo')\n"},
+            {"cell_type": "code", "source": "from importlib import import_module\n"},
+        ]
+    )
+    hits, errors = chk._notebook_hits("models/example.ipynb", text, _MODELS)
+    assert errors == []
+    assert [(lineno, statement) for lineno, _package, statement in hits] == [((1, 2), "import_module('tests.foo')")]
+
+
+def test_notebook_modulo_continuation_stays_python():
+    text = _notebook(
+        [
+            {"cell_type": "code", "source": "remainder = (10\n    % 3)\nimport models\n"},
+            {"cell_type": "code", "source": ["%time\n", "remainder = (10\n", "    % 3)\n"]},
+        ]
+    )
+    hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
+    assert errors == []
+    assert [statement for _lineno, _package, statement in hits] == ["import models"]
+
+
+def test_notebook_shell_escape_is_not_an_import():
+    text = _notebook(
+        [
+            {"cell_type": "code", "source": "!echo import models\n"},
+            {"cell_type": "code", "source": "files = !ls\n"},
+            {"cell_type": "code", "source": "if ready:\n    !echo import tests\n"},
+        ]
+    )
+    hits, errors = chk._notebook_hits("models/example.ipynb", text, _MODELS)
+    assert errors == []
+    assert hits == []
+
+
 def test_notebook_import_module_binding_survives_later_cells():
     text = _notebook(
         [
@@ -351,6 +485,14 @@ def test_tracer_tutorial_notebook_has_no_layering_violation():
     assert chk.messages_over_pin(grouped, chk.PINS) == []
 
 
+def test_hook_scans_changed_files_and_symlinks():
+    body = hook_config._hook_body("check-import-layering")
+    assert "pass_filenames: true" in body
+    assert "pass_filenames: false" not in body
+    assert "types: []" in body
+    assert "types_or: [file, symlink]" in body
+
+
 def test_hook_filter_covers_notebooks_and_symlink_targets():
     pattern = hook_config._files_regex("check-import-layering")
     assert pattern.search("ttnn/tutorials/ttnn_tracer_model.ipynb")
@@ -368,26 +510,84 @@ def test_hook_filter_covers_notebooks_and_symlink_targets():
     assert external
 
 
-def test_full_scan_lists_tracked_python_and_notebooks_only():
-    scratch = chk._REPO_ROOT / "ttnn" / "_import_layering_untracked.py"
-    ignored_dir = chk._REPO_ROOT / "ttnn" / "build"
-    ignored = ignored_dir / "_import_layering_ignored.py"
-    created_build = not ignored_dir.exists()
-    ignored_dir.mkdir(parents=True, exist_ok=True)
-    scratch.write_text("import models\n", encoding="utf-8")
-    ignored.write_text("import models\n", encoding="utf-8")
-    try:
-        listed = [chk._rel(path) for path in chk._iter_paths([])]
-        assert "ttnn/_import_layering_untracked.py" not in listed
-        assert "ttnn/build/_import_layering_ignored.py" not in listed
-        output = subprocess.check_output(
-            ["git", "ls-files", "-z", "--", "ttnn", "models"],
-            cwd=chk._REPO_ROOT,
-        )
-        expected = sorted(raw.decode() for raw in output.split(b"\0") if raw.endswith((b".py", b".ipynb")))
-        assert listed == expected
-    finally:
-        scratch.unlink(missing_ok=True)
-        ignored.unlink(missing_ok=True)
-        if created_build:
-            ignored_dir.rmdir()
+def _git(repo, *args):
+    subprocess.check_call(["git", *args], cwd=repo)
+
+
+def test_full_scan_lists_tracked_files_in_a_temporary_repository(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    (repo / "ttnn").mkdir(parents=True)
+    (repo / "models").mkdir()
+    (repo / "tests").mkdir()
+    tracked = repo / "ttnn" / "tracked.py"
+    tracked.write_text("x = 1\n", encoding="utf-8")
+    other = repo / "ttnn" / "other.py"
+    other.write_text("import models\n", encoding="utf-8")
+    (repo / "models" / "tracked.ipynb").write_text("{}\n", encoding="utf-8")
+    (repo / "ttnn" / "note.txt").write_text("import models\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("ttnn/build/\n", encoding="utf-8")
+    target = repo / "tests" / "target.py"
+    target.write_text("import tests\n", encoding="utf-8")
+    link = repo / "models" / "link.py"
+    link.symlink_to("../tests/target.py")
+    _git(repo, "init", "-q")
+    _git(
+        repo,
+        "add",
+        "--",
+        "ttnn/tracked.py",
+        "ttnn/other.py",
+        "ttnn/note.txt",
+        "models/tracked.ipynb",
+        "models/link.py",
+        "tests/target.py",
+        ".gitignore",
+    )
+    ignored_dir = repo / "ttnn" / "build"
+    ignored_dir.mkdir()
+    (ignored_dir / "_import_layering_ignored.py").write_text("import models\n", encoding="utf-8")
+    (repo / "ttnn" / "_import_layering_untracked.py").write_text("import models\n", encoding="utf-8")
+    monkeypatch.setattr(chk, "_REPO_ROOT", repo)
+
+    def listed(argv):
+        paths = chk._iter_paths(argv)
+        assert paths is not None
+        return [chk._rel(path) for path in paths]
+
+    full = listed([])
+    assert "ttnn/tracked.py" in full
+    assert "ttnn/other.py" in full
+    assert "models/tracked.ipynb" in full
+    assert "models/link.py" in full
+    assert "ttnn/note.txt" not in full
+    assert "ttnn/_import_layering_untracked.py" not in full
+    assert "ttnn/build/_import_layering_ignored.py" not in full
+    assert "tests/target.py" not in full
+
+    staged = repo / "models" / "staged.py"
+    staged.write_text("x = 1\n", encoding="utf-8")
+    assert "models/staged.py" not in listed([])
+    _git(repo, "add", "--", "models/staged.py")
+    assert "models/staged.py" in listed([])
+
+    assert listed([str(tracked)]) == ["ttnn/tracked.py"]
+    assert listed([str(link)]) == ["models/link.py"]
+    assert listed([str(target)]) == ["models/link.py"]
+    unrelated = repo / "tests" / "unrelated.py"
+    unrelated.write_text("import tests\n", encoding="utf-8")
+    assert listed([str(unrelated)]) == []
+
+    grouped, errors = chk.scan([str(tracked)])
+    assert errors == []
+    assert chk.messages_over_pin(grouped, {}) == []
+    grouped, errors = chk.scan([str(other)])
+    assert errors == []
+    assert any("import models" in message for message in chk.messages_over_pin(grouped, {}))
+    grouped, errors = chk.scan([str(link)])
+    assert errors == []
+    assert any(message.startswith("models/link.py") for message in chk.messages_over_pin(grouped, {}))
+
+    script = os.path.abspath(chk.__file__)
+    audited = listed([script])
+    assert "ttnn/other.py" in audited
+    assert "ttnn/_import_layering_untracked.py" not in audited
