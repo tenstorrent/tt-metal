@@ -1,0 +1,50 @@
+{
+ "status": "done",
+ "summary": "Task 1666 (https://ttp.local/task/FastH3/1666 if the daemon links it; else `ttp task FastH3 show 1666`). Bodies left with the old trap: none that can run. Ported in place and dry-checked with task 1649's harness (static check and cases A to G, all ok): the bodies and drivers of tasks 1603, 1622, 1644, 1653, 1633, 1654, 1660, plus t1526/arm1526d.sh and t1467/flashtask1467.sh (their own dry scripts); t1467/job1467.sh passed bash -n only, and the 1653 driver is a hand port. Three bodies of finished task 1486 (author1486.sh, port1486.sh, prof1486.sh) still carry the old trap text and are not ported; commit 53a5bab7189d makes each refuse to run (exit 3 before anything opens) until ported. Lanes: yyz2-d30u08 done at 18:54 EST 12-09 under its lock between jobs (job1612.sh and job1637.sh with drivers replaced, job1631.sh, job1648.sh, job1653.sh moved aside as .pre-stoppath, none left runnable; ledger entry 8783, ends 2026-12-16). yyz2-c21u08: <C21 result line: replaced/aside, LEFT list, ledger entry id; clean-up of tasks 1634/1656: note posted and ledger entry 8583 closed, or not clean and what stays>. yyz2-d26u08 read only: no old-trap script. f201's normal path is NOT confirmed from a real job: f201 is in outage (a hook refuses ssh), every f201 step was skipped; ledger entry 8745 covers its files. Both other lanes' own pairs were read OK from a real job with wait1658.sh pick (yyz2-c21u08 job k1656t1-172823-base, yyz2-d30u08 job t1652-t1-194649-1: gate line, body-ends line, 1 passed, DONE). Ledger chore 7235: renewed in run 6431 to 2026-12-16 18:14 EST. No device job ran from this task.",
+ "no_push": "job bodies, notes and box files only",
+ "outcome": "kept",
+ "artifacts": [
+  "/home/smarton/fasth3/tt-metal/tt-project/t1666/NOTES.md",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1666/scratch/FINISH",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1666/box1666.sh",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1666/dry1666.sh",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1666/dry1526d.sh",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1666/dry1467t.sh"
+ ],
+ "metrics": {
+  "bodies_ported_and_dry_ok": 9,
+  "bodies_guarded_not_ported": 3,
+  "lanes_changed": "<1 or 2>",
+  "f201_confirmed": "no"
+ },
+ "tried": [
+  {
+   "title": "port by port1658.py and helpers, dry run per body",
+   "outcome": "kept",
+   "result": "9 bodies all ok (8 checks each)"
+  },
+  {
+   "title": "port1467task.py on t1486's port1486.sh and prof1486.sh",
+   "outcome": "rejected",
+   "result": "anchors missing; a guard that exits 3 instead"
+  }
+ ],
+ "context_gaps": [
+  "The spec's list of old bodies did not name t1486's author1486.sh, port1486.sh and prof1486.sh.",
+  "Whether om-f3-gbh02 and f202 hold old staged bodies was not in the spec; neither was read (f202 is frozen)."
+ ],
+ "followups": [
+  {
+   "title": "f201: read its first stop-path job once the outage ends",
+   "spec": "When the hook lets ssh to f201 through again (Quad's tray 4 check over) and a real FastH3 job has run f201's restaged pair: `bash tt-project/t1658/wait1658.sh pick f201 /home/smarton/fasth3-f201` and report gate line, body-ends line, passed, DONE. No device job of its own, no reset, no sudo. Ledger entry 8745 covers f201's files: close or renew it with the read. From task 1666 (follow-up 17712 of task 1658), which skipped every f201 step by order."
+  },
+  {
+   "title": "Port task 1486's three bodies to the stop path when a task needs them again",
+   "spec": "tt-project/t1486/author1486.sh, port1486.sh and prof1486.sh still have `trap 'true' TERM HUP INT`; commit 53a5bab7189d on fasth3-opt added a guard that exits 3. Only when a task wants to run or copy one: hand-port it by tt-project/t1658/PORT-STOPPATH.md (port1486.sh and prof1486.sh are of flashtask1467.sh's family, see tt-project/t1666/port1467task.py; author1486.sh runs the authors' test under `timeout -k` and needs its own stop), remove the guard, add a dry script after tt-project/t1666/dry1467t.sh. No device job needed for the port. Also read om-f3-gbh02's lane folder /mnt/sulphur/fasth3 for scripts with the old trap (read only), which task 1666 did not."
+  },
+  {
+   "title": "Read the first real job of the hand-ported pairs (job1653/drive1653.py, job1467.sh + flashtask1467.sh)",
+   "spec": "These ports of task 1666 passed the dry harness but have not run on a device. When a chain next runs one on a lane, read that job with `bash tt-project/t1658/wait1658.sh pick <alias> <folder>` (gate=1 body=1 passed=1, DONE) and note it; start no device job for it."
+  }
+ ]
+}

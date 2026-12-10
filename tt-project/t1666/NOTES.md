@@ -123,3 +123,25 @@ Next, in this order:
   inputs it can take: next, try it on both into `scratch/`; author1486.sh runs the authors' own test under
   `timeout -k`, which the stop-file port does not fit.
 - Exact next step: as in "State at 18:58 EST" (finish1666.sh once the c21u08 run ended, then the hand-off).
+
+## State at 19:06 EST (run 6439): everything but yyz2-c21u08 is done
+
+- `dry1467t` ended 0 at 19:04 EST: `t1467/flashtask1467.sh` all ok (static, A, B, C, D, E, G, F). With it every ported
+  body of this task has a dry run that passed, but `t1467/job1467.sh` (`bash -n` only: it is the lane's job script
+  around the task body, with no driver of its own).
+- Task 1486's three bodies (`t1486/author1486.sh`, `port1486.sh`, `prof1486.sh`) are NOT ported: `port1467task.py`
+  does not write them (anchors missing), and author1486.sh runs the authors' own test under `timeout -k`. Commit
+  53a5bab7189d put a guard before their first command: each prints `refused, this body still has the old trap` and
+  exits 3 before anything opens. A port by `t1658/PORT-STOPPATH.md` removes the guard. Their box, yyz2-d35u08, is no
+  lane of `harness/bin/fasth3-lanes.txt` today; it was not read.
+- yyz2-d26u08 (read only, 19:05 EST): 2 scripts under bin and tasks, none with the old trap. om-f3-gbh02 and f202
+  were not read (not in the spec's list; f202 is frozen). f201: outage, nothing read or changed, ledger entry 8745.
+- yyz2-c21u08: `box1666-c21u08-2` still waits on the lane's lock (ttproject post-land check, pid 2027929, shared,
+  since 18:46 EST; 23 min old at 19:04 EST).
+- The hand-off text for the end is drafted in `t1666/handoff-draft.json`: the wake runs
+  `bash tt-project/t1666/finish1666.sh`, reads `t1666/scratch/FINISH`, fills the `<C21 ...>` parts of the draft
+  (the lane's result line, its ledger entry from `scratch/stage-yyz2-c21u08/ledger.out`, whether 8583 is closed) and
+  writes it as its own run's result.json. Cases: FINISH exit 1 = still waiting (hand off `waiting` again with the
+  same probe); a c21u08 rc of 75 = start `box1666-c21u08-3` as in "State at 18:58 EST"; clean-up not clean = ledger
+  entry for task 1656's files (undo `bash tt-project/t1666/scratch/undo/undo1656.sh yyz2-c21u08`, 7 d), 8583 stays
+  open, follow-up named like follow-up 17776.
