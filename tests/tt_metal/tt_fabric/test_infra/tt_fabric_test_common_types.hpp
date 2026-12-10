@@ -243,9 +243,13 @@ struct ChannelTrimmingSettings {
 };
 
 // TODO(saturn-mock): temporary TT-sim-only kludge (see tt_fabric_test_saturn_mock.hpp). Set by `saturn_mock:` in a
-// group's fabric_setup (with `topology: AllToAll`): the group runs against the Saturn router on mocked modules of one
-// Quasar TT-sim chip instead of a real fabric.
+// group's fabric_setup (with `topology: AllToAll`, or a logical Linear / Ring / Mesh / Torus arrangement of the mocked
+// modules): the group runs against the Saturn router on mocked modules of one Quasar TT-sim chip instead of a real
+// fabric.
 struct SaturnMockFabricSetup {
+    // Logical arrangement of the modules for Linear / Ring / Mesh / Torus: {rows, columns}, row-major node ids. Empty:
+    // 1 x N for Linear / Ring, 2 x N/2 for Mesh / Torus (N = num_modules).
+    std::vector<uint32_t> grid;
     std::vector<std::string> axes{"Column"};  // module layouts ("Column" / "Row"); every test runs once per axis
     uint32_t num_modules = 0;                 // fabric nodes; 0 = as many as the grid fits for the axis
     bool common_queue = false;                // router common (spill) queue enabled
