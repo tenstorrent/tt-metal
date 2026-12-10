@@ -1,11 +1,11 @@
 #!/bin/bash
-# twin1694.sh: task 1694's one device job, picture only. Flash 10 s text 1344x768, 6 forwards, seeds 44/42/43 after a
+# twin1694.sh sends one picture-only device job: Flash 10 s text 1344x768, 6 forwards, seeds 44/42/43 following a
 # warm clip, on the tree of the landing head with the lane's build a29b7b89691c, through task 1686's job1686.sh as it
 # stands on the lane:
 #   fl1694-stock      key unset                           must equal task 1686's stock clips byte for byte
 #   fl1694-lofi-last  MINIMAX_H3_SDPA_LOFI_FORWARDS=6     must equal task 1686's lofi-last clips byte for byte
 # Both arms are one job: they share 570 s under one hold of the lane's lock (`ttp lock <box>`), the staging before
-# them in the same hold. Box: yyz2-c21u08; its lock not ours after 20 minutes of trying: yyz2-d30u08, and only that.
+# them in the same hold. Box order: yyz2-c21u08 first; yyz2-d30u08 only when the first box's lock stays busy 20 minutes.
 # No seconds rows are made or read. Nothing is sent twice: $D/state keeps the job's tag.
 #   twin1694.sh run       prep, lock, stage, job, fetch the records, verdict (start it with `ttp detach`)
 #   twin1694.sh prep      the prep alone (project host: the tree of the head and the two env files)
@@ -19,13 +19,13 @@ SHA=d9649bb06011aba0e8272a4565e38fc8c6602122; K=${SHA:0:12}; BK=a29b7b89691c
 PLAN=wmos-n243-f6-t-s44,mos-n243-f6-t-s44,mos-n243-f6-t-s42,mos-n243-f6-t-s43
 TREED="models tests tt_py_test_utils_common conftest.py pytest.ini"
 LABELS="fl1694-stock fl1694-lofi-last"
-# sha256 of each lane's job1686.sh and drive_flash1686.py as read at about 03:10 EST 12-10: yyz2-d30u08 has the later copies
+# A lane is used only when its job1686.sh and drive_flash1686.py carry these sha256 prefixes. yyz2-d30u08 holds later copies
 # (the soak step and two more arms; the flash step, the env file and the arm check of our two arms are the same)
 PINS_c21u08="99ba3c391c713149 10ea4856d613e49d "; PINS_d30u08="b1a47f79299f675d aad68daba3025356 "
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 RS=(nice -n 19 rsync -a --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH")
 FIRSTWAIT=$((20 * 60)); SECONDWAIT=$((75 * 60))
-say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
+twin_say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
 lane() { BOX=$1; T=/mnt/raid/smarton/fasth3-${BOX#yyz2-}; Q=$T/t1686; PINS=PINS_${BOX#yyz2-}; PINS=${!PINS}; }
 mkdir -p $D/stage/tasks $D/out $D/jobs || exit 1
 
@@ -100,7 +100,7 @@ if [ "${1:-}" = _locked ]; then
   exit $rc
 fi
 
-verdict() {  # the fetched records against task 1686's (latent 16 hex, frames and audio 40 hex)
+twin_verdict() {  # the fetched records against task 1686's (latent 16 hex, frames and audio 40 hex)
   python3 -I - $D $SHA $BK <<'EOF'
 import json, pathlib, sys
 d, sha, bk = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
@@ -145,20 +145,20 @@ print("\n".join([head] + lines))
 EOF
 }
 
-fetch() {  # the records and the job logs of both arms (small files; no clip is copied)
+twin_fetch() {  # the records and the job logs of both arms (small files; no clip is copied)
   lane $1
   for l in $LABELS; do
     mkdir -p $D/out/$l
-    "${RS[@]}" --include='results.jsonl' --include='run.log' --exclude='*' $BOX:$Q/out/$l/ $D/out/$l/ || say "fetch: $l from $BOX failed"
+    "${RS[@]}" --include='results.jsonl' --include='run.log' --exclude='*' $BOX:$Q/out/$l/ $D/out/$l/ || twin_say "fetch: $l from $BOX failed"
   done
-  "${RS[@]}" --include="$2-*/" --include="$2-*/flash.log" --exclude='*' $BOX:$Q/jobs/ $D/jobs/ || say "fetch: job logs from $BOX failed"
+  "${RS[@]}" --include="$2-*/" --include="$2-*/flash.log" --exclude='*' $BOX:$Q/jobs/ $D/jobs/ || twin_say "fetch: job logs from $BOX failed"
 }
 
 try_box() {  # try_box <box> <tag> <s to keep trying>: 0 = the lock was ours (rc of the job in RC); 1 = never ours
   local box=$1 tag=$2 max=$3 waited=0 holds=0 a0 rc
   lane $box
   $SSH $BOX "[ -e $T/READY ] && [ -e $T/DONE-build-$BK ] && [ -d $T/tree-$BK ] && [ -x $Q/job1686.sh ]" \
-    || { say "$box: the lane has no READY, build-$BK, tree-$BK or job1686.sh"; return 1; }
+    || { twin_say "$box: the lane has no READY, build-$BK, tree-$BK or job1686.sh"; return 1; }
   rm -f $D/got-lock
   while :; do
     a0=$(date +%s)
@@ -171,36 +171,36 @@ try_box() {  # try_box <box> <tag> <s to keep trying>: 0 = the lock was ours (rc
       # busy (75) or a soak not handed over (76) with no arm started: the hold is taken again, three holds at most
       holds=$((holds + 1))
       if { [ $rc = 75 ] || [ $rc = 76 ]; } && [ $holds -lt 3 ] && ! grep -q "^x sent $tag " $D/state 2> /dev/null; then
-        say "$box: hold $holds ended $rc with nothing sent; once more in 60 s"
+        twin_say "$box: hold $holds ended $rc with nothing sent; once more in 60 s"
         cp $D/$tag.log $D/$tag.hold$holds.log; rm -f $D/got-lock; sleep 60; continue
       fi
       RC=$rc; return 0
     fi
-    [ $rc = 75 ] || { say "$box: the lock call ended $rc before the job: $(tail -n 2 $D/$tag.log | tr '\n' ' ' | cut -c1-240)"; RC=$rc; return 0; }
+    [ $rc = 75 ] || { twin_say "$box: the lock call ended $rc before the job: $(tail -n 2 $D/$tag.log | tr '\n' ' ' | cut -c1-240)"; RC=$rc; return 0; }
     waited=$((waited + $(date +%s) - a0))
-    [ $waited -lt $max ] || { say "$box: its lock was not ours in $waited s"; return 1; }
-    say "$box: in use or its lock busy (75), $waited of $max s waited"
+    [ $waited -lt $max ] || { twin_say "$box: its lock was not ours in $waited s"; return 1; }
+    twin_say "$box: in use or its lock busy (75), $waited of $max s waited"
     sleep 20; waited=$((waited + 20))
   done
 }
 
 case ${1:-} in
-verdict) verdict; exit 0 ;;
+verdict) twin_verdict; exit 0 ;;
 run | prep) ;;
 *) echo "usage: twin1694.sh run|prep|verdict"; exit 2 ;;
 esac
 
 if grep -q '^x sent ' $D/state 2> /dev/null; then  # an earlier launch sent the job: nothing is sent twice
   read -r _ _ tag box <<< "$(grep '^x sent ' $D/state | tail -n 1)"
-  say "adopt: job $tag on $box was sent by an earlier launch; waiting until the job lock there is free"
+  twin_say "adopt: job $tag on $box was sent by an earlier launch; waiting until the job lock there is free"
   lane $box
   for _ in $(seq 60); do $SSH -n $BOX "flock -n $T/job.lock true" && break; sleep 15; done
-  fetch $box $tag; verdict; echo "TWIN-END adopted $tag $box"; exit 0
+  twin_fetch $box $tag; twin_verdict; echo "TWIN-END adopted $tag $box"; exit 0
 fi
 
 # prep, project host: the tree of the head with its sha256 list, and the two env files
 S=$D/stage
-[ "$(git -C $X rev-parse "$SHA^{commit}" 2> /dev/null)" = $SHA ] || { say "commit $SHA is not in $X"; exit 1; }
+[ "$(git -C $X rev-parse "$SHA^{commit}" 2> /dev/null)" = $SHA ] || { twin_say "commit $SHA is not in $X"; exit 1; }
 if [ ! -s $S/tree-$K.COMMIT ]; then
   rm -rf $S/tree-$K; mkdir -p $S/tree-$K || exit 1
   nice -n 19 git -C $X archive $SHA $TREED | nice -n 19 tar -x -C $S/tree-$K || exit 1
@@ -209,7 +209,7 @@ if [ ! -s $S/tree-$K.COMMIT ]; then
 fi
 printf 'T1593_TREE=tree-%s\nT1686_BUILD=%s\nT1588_BUILD=1\n' $K $BK > $S/tasks/stock-$K-$BK.env
 printf 'T1593_TREE=tree-%s\nT1686_BUILD=%s\nMINIMAX_H3_SDPA_LOFI_FORWARDS=6\nT1588_BUILD=1\n' $K $BK > $S/tasks/lofi-last-$K-$BK.env
-say "prep: tree-$K, $(wc -l < $S/tree-$K.sha256) files"
+twin_say "prep: tree-$K, $(wc -l < $S/tree-$K.sha256) files"
 [ $1 = run ] || exit 0
 
 tag=k1694-$(TZ=America/Toronto date +%H%M%S); RC=
@@ -222,7 +222,7 @@ if ! grep -q "^x sent $tag " $D/state 2> /dev/null; then
   echo "TWIN-END not-sent rc=$RC on $box: no arm was started (log $D/$tag.log)"; exit ${RC:-1}
 fi
 echo "x end $tag rc=$RC" >> $D/state
-fetch $box $tag
-verdict
+twin_fetch $box $tag
+twin_verdict
 echo "TWIN-END sent $tag $box rc=$RC verdict=$(head -n 1 $D/VERDICT)"
 exit 0

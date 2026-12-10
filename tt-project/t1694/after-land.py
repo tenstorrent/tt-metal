@@ -25,7 +25,7 @@ def edit(path, change):
     print("set", path)
 
 
-def serve(text):
+def serve_name_line(text):
     lines = text.split("\n")
     assert lines[0].startswith("serve: "), lines[0][:40]
     if lines[0].startswith("serve: " + sha):
@@ -57,7 +57,7 @@ def beyond(text):
     return text[:i] + new + text[k:]
 
 
-def table(text):
+def flash_table_landing(text):
     text = text.replace(
         "Not landed yet (see LANDING).", "The key is landed with no default; the cell default waits (see LANDING)."
     )
@@ -81,8 +81,8 @@ def table(text):
     return text[:i] + new + text[j:]
 
 
-edit("/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt", serve)
+edit("/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt", serve_name_line)
 edit("/home/smarton/fasth3/private/flash-cuts/FLASH-BEYOND.txt", beyond)
-edit("/home/smarton/fasth3/private/flash-cuts/t1686/TABLE.txt", table)
+edit("/home/smarton/fasth3/private/flash-cuts/t1686/TABLE.txt", flash_table_landing)
 r = subprocess.run(["/home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-serve-stale"], capture_output=True, text=True)
 print("serve-stale rc", r.returncode, (r.stdout or r.stderr).strip()[:300])
