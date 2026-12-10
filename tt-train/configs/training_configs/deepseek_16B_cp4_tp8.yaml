@@ -1,0 +1,28 @@
+# Context parallelism (ring attention) for DeepSeek-V2-Lite 16B on a Galaxy: mesh axis 0 is CP=4, axis 1 is TP=8,
+# and sparse_ep places the experts on TP. Each device holds 32768 / 4 = 8192 tokens of the sequence.
+# Data: tt-train/tools/dataset_to_tokens.py --text_file data/shakespeare.txt
+#   --hf_tokenizer deepseek-ai/DeepSeek-V2-Lite --output_file data/tokenized_shakespeare_deepseek_v2_lite
+training_config:
+  project_name: "tt_train_deepseek_16B_cp4_tp8"
+  seed: 5489
+  model_save_interval: 0
+  batch_size: 1
+  gradient_accumulation_steps: 1
+  max_steps: 20
+  use_clip_grad_norm: false
+  data_path: "data/tokenized_shakespeare_deepseek_v2_lite.yaml"
+  model_config: "${TT_METAL_RUNTIME_ROOT}/tt-train/configs/model_configs/moe/deepseek_16B_cp_32k.yaml"
+  optimizer:
+    type: AdamW
+    lr: 0.0001
+    beta1: 0.9
+    beta2: 0.999
+    epsilon: 1.0e-8
+    weight_decay: 0.01
+    amsgrad: false
+    stochastic_rounding: true
+device_config:
+  mesh_shape: [4, 8]
+  enable_cp: true
+  cp_sharding: zigzag
+  enable_tp: true
