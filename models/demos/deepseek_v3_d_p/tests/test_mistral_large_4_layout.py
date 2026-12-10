@@ -217,18 +217,14 @@ def test_users_that_fit_each_stage_at_the_1m_window(split, max_users):
 @pytest.mark.parametrize(
     "first, count, overrides, message",
     [
-        # The default cut 35: with the bf16 export copy each stage fits two.
+        # The default cut's stage 1 fits two (each cut's counts: test_users_that_fit_each_stage_at_the_1m_window).
         pytest.param(
-            0,
             35,
+            37,
             dict(num_users=3),
             "for 3 user slot\\(s\\) .* predicted to fit 2 user slot",
-            id="cut-35-stage0-3-users",
+            id="cut-35-stage1-3-users",
         ),
-        pytest.param(35, 37, dict(num_users=3), "predicted to fit 2 user slot", id="cut-35-stage1-3-users"),
-        # Other cuts: stage 0 of cut 36 and stage 1 of cut 34 (38 layers) fit two.
-        pytest.param(0, 36, dict(num_users=3), "predicted to fit 2 user slot", id="cut-36-stage0-3-users"),
-        pytest.param(34, 38, dict(num_users=3), "predicted to fit 2 user slot", id="cut-34-stage1-3-users"),
         pytest.param(
             0, 35, dict(chunk_size=5120), "measured at chunks up to 2560 tokens", id="chunk-larger-than-measured"
         ),
