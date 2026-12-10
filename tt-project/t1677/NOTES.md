@@ -76,3 +76,6 @@ yyz2-c28u02 (task 1446, `tt-project/t1446/NOTES.md` lines 96-97). Three clips (4
   `bin/job1677.sh` in the lane folder, 3 days).
 - 19:05 EST: the lock is held by Quad task 15554 (job b6smoke3) since 18:59 EST, my send waits with 1 ahead. Nothing opened.
   Hand-off `waiting` on the chain's rc file.
+- 19:06 EST: `pairs1677.sh <seed>...` written and tried on a 1 s test pair (1280x1156, labels read); `onpass1677.sh` runs it
+  for 52 and 51 into `.../sweep1668/t1677/` (log and still sheets `/home/smarton/fasth3/data/t1677/post/pairs/`). It is the
+  wait's `on_pass_cmd`; if `pairs.log` is missing at the wake, run `tt-project/t1677/onpass1677.sh` by hand.
