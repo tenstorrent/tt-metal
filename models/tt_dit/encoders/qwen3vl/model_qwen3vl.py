@@ -676,6 +676,8 @@ class Qwen3VlAttention(Module):
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if self._fused_rope:
+            # rotary_embedding_llama pairs adjacent channels: move the q/k projection rows and q/k norm weights to that
+            # layout here; `create_rope_tensors` moves cos/sin to match. Mixing the two layouts regresses PCC silently.
             perm = rope_halfsplit_to_interleaved_perm(self._head_dim)
             for key in ("q_proj.weight", "k_proj.weight"):
                 if key in state:
@@ -1050,11 +1052,6 @@ def prompt_warm_walk(
 def _apply_rope(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor, rotate_half) -> ttnn.Tensor:
     # Half-split RoPE (rotate_half), matching the HF reference layout directly. Holds PCC >=0.99
     # (real weights) and 0.9899-0.9953 per tapped layer (random init, bf16 error over 36 layers).
-    #
-    # Used when `fused_rope` is False. When it is True, Q/K + cos/sin are permuted to the interleaved
-    # (adjacent-pair) layout of the fused ttnn.experimental.rotary_embedding_llama
-    # (rope_halfsplit_to_interleaved*) instead: the q/k projection rows, the q/k norm weights and
-    # `create_rope_tensors` change together -- mixing the two layouts regresses PCC silently.
     return x * cos + rotate_half(x) * sin
 
 
@@ -1250,9 +1247,7 @@ def create_rope_tensors(
     position_ids: torch.Tensor | None = None,
     interleaved: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """`(cos, sin)` of shape `(batch, 1, seq, head_dim)` for the decoder's rotary embedding, in the half-split layout.
-    An encoder built with `fused_rope=False` takes these; one built with `fused_rope=True` takes the adjacent-pair
-    tables of its `create_rope_tensors` method instead.
+    """`(cos, sin)` of shape `(batch, 1, seq, head_dim)` for the decoder's rotary embedding.
 
     Args:
         position_ids: `(3, batch, sequence_length)` from [`mrope_position_ids`]. Defaults to the token
