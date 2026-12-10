@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
@@ -13,33 +14,28 @@
 #endif
 
 void kernel_main() {
-    uint32_t index = 0;
-    const uint32_t dst_addr = get_arg_val<uint32_t>(index++);
-    const uint32_t start_tile_id = get_arg_val<uint32_t>(index++);
-    const uint32_t dst_num_tiles = get_arg_val<uint32_t>(index++);
-    const uint32_t dst_shard_width = get_arg_val<uint32_t>(index++);
-    const uint32_t D = get_arg_val<uint32_t>(index++);
-    const uint32_t N = get_arg_val<uint32_t>(index++);
-    const uint32_t C = get_arg_val<uint32_t>(index++);
-    const uint32_t Ht = get_arg_val<uint32_t>(index++);
-    const uint32_t Wt = get_arg_val<uint32_t>(index++);
-    const uint32_t cND = get_arg_val<uint32_t>(index++);  // collapsed dims > 5
+    const uint32_t start_tile_id = get_arg(args::start_tile_id);
+    const uint32_t dst_num_tiles = get_arg(args::dst_num_tiles);
+    const uint32_t dst_shard_width = get_arg(args::dst_shard_width);
+    const uint32_t D = get_arg(args::D);
+    const uint32_t N = get_arg(args::N);
+    const uint32_t C = get_arg(args::C);
+    const uint32_t Ht = get_arg(args::Ht);
+    const uint32_t Wt = get_arg(args::Wt);
+    const uint32_t cND = get_arg(args::cND);  // collapsed dims > 5
 
     constexpr uint32_t onetile = 1;
 
-    constexpr auto cb_id_dst = tt::CBIndex::c_2;
-
     Noc noc;
-    DataflowBuffer dfb_dst(cb_id_dst);
 
 #if !DST_SHARDED
-    constexpr auto dst_args = TensorAccessorArgs<0, 0>();
+    // dfb::out exists in this kernel only when the output is not natively sharded: a sharded output is packed
+    // straight into its shard, and the host does not bind out to the writer.
+    DataflowBuffer dfb_dst(dfb::out);
     const uint32_t dst_tile_bytes = dfb_dst.get_entry_size();
-    const auto dst = TensorAccessor(dst_args, dst_addr);
-#endif
+    const auto dst = TensorAccessor(tensor::dst);
 
-#if !DST_SHARDED
-    constexpr bool has_sharding = get_compile_time_arg_val(dst_args.next_compile_time_args_offset()) == 1;
+    constexpr bool has_sharding = get_arg(args::has_sharding) == 1;
     const uint32_t HtWt = Ht * Wt;
 
     const uint32_t tiles_per_n = C * HtWt;
@@ -59,7 +55,7 @@ void kernel_main() {
 
 #if COL_GROUP_B
     // Same column-group order as the reader; 0 = page order.
-    const uint32_t group = get_arg_val<uint32_t>(10);
+    const uint32_t group = get_arg(args::col_group);
     if (group != 0) {
         uint32_t channel_base = start_tile_id / HtWt * HtWt;
         ColGroupWalk walk(start_tile_id % HtWt, Ht, Wt, group);

@@ -32,19 +32,14 @@
 #include "api/compute/bcast.h"
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils_common.hpp"
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils.hpp"
-// DataflowBuffer for the op's own buffers; CircularBuffer (via eltwise_utils.hpp) is
-// still used for the shared preprocess_*_impl helper call sites (see PREPROCESS below).
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
-template <typename ExpDfbBcastDFB, typename ExpDfbPreOtherDFB, typename ExpDfbPostOtherDFB, typename ExpDfbOutDFB>
 ALWI void process_tile(
-    ExpDfbBcastDFB& exp_dfb_bcast,
-    ExpDfbPreOtherDFB& exp_dfb_pre_other,
-    ExpDfbPostOtherDFB& exp_dfb_post_other,
-    ExpDfbOutDFB& exp_dfb_out,
-    tt::CBIndex cb_bcast,
-    tt::CBIndex cb_post_other,
-    tt::CBIndex cb_out,
+    uint32_t cb_bcast,
+    uint32_t cb_pre_other,
+    uint32_t cb_post_other,
+    uint32_t cb_out,
     uint32_t freq,
     uint32_t tile_start,
     uint32_t num_tiles_per_cycle ISCLOSE_RT_ARG_PARAMS) {
@@ -59,11 +54,19 @@ ALWI void process_tile(
     constexpr uint32_t other_dst_offset = 0;
 #endif
     constexpr auto cb_srca_home = BINARY_FPU_SRCA_FORMAT_CB;
+    DataflowBuffer exp_dfb_bcast(cb_bcast);
+    DataflowBuffer exp_dfb_post_other(cb_post_other);
+    DataflowBuffer exp_dfb_out(cb_out);
 
     exp_dfb_bcast.wait_front(num_tiles_per_cycle);
 
     for (uint32_t j = tile_start; j < freq; ++j) {
-        PREPROCESS(OTHER_OP, exp_dfb_pre_other, exp_dfb_post_other, exp_dfb_out, num_tiles_per_cycle);
+        PREPROCESS(
+            OTHER_OP,
+            DataflowBuffer(cb_pre_other),
+            DataflowBuffer(cb_post_other),
+            DataflowBuffer(cb_out),
+            num_tiles_per_cycle);
         exp_dfb_post_other.wait_front(num_tiles_per_cycle);
 
         exp_dfb_out.reserve_back(num_tiles_per_cycle);
@@ -112,48 +115,51 @@ ALWI void process_tile(
 }
 
 void kernel_main() {
-    uint32_t num_tiles = get_arg_val<uint32_t>(0);
-    uint32_t tile_freq = get_arg_val<uint32_t>(1);
-    uint32_t tile_start = get_arg_val<uint32_t>(2);
+    uint32_t num_tiles = get_arg(args::num_tiles);
+    uint32_t tile_freq = get_arg(args::tile_freq);
+    uint32_t tile_start = get_arg(args::tile_start);
 #ifdef ISCLOSE_OP
-    const uint32_t rtol_bits = get_arg_val<uint32_t>(ISCLOSE_RTOL_RT_ARG_IDX);
-    const uint32_t atol_bits = get_arg_val<uint32_t>(ISCLOSE_ATOL_RT_ARG_IDX);
+    const uint32_t rtol_bits = get_arg(args::rtol);
+    const uint32_t atol_bits = get_arg(args::atol);
 #endif
 
-    constexpr uint32_t num_tiles_per_cycle = get_compile_time_arg_val(0);
+    constexpr uint32_t num_tiles_per_cycle = get_arg(args::num_tiles_per_cycle);
 
     if (num_tiles == 0) {
         return;
     }
 
-    constexpr auto cb_out = tt::CBIndex::c_2;
+    constexpr auto cb_out = dfb::out;
 
 #if SRC_BCAST
 #if HAS_ACTIVATIONS(LHS)
 #error "LLK column broadcast of LHS does not support LHS activations"
 #endif
-    constexpr auto cb_bcast = tt::CBIndex::c_0;
-    constexpr auto cb_pre_other = tt::CBIndex::c_1;
-    constexpr auto cb_post_other = HAS_ACTIVATIONS(RHS) ? tt::CBIndex::c_4 : tt::CBIndex::c_1;
+    constexpr auto cb_bcast = dfb::in_a;
+    constexpr auto cb_pre_other = dfb::in_b;
+#if HAS_ACTIVATIONS(RHS)
+    constexpr auto cb_post_other = dfb::rhs;
+#else
+    constexpr auto cb_post_other = dfb::in_b;
+#endif
 #endif
 #if SRC_BCAST_B
 #if HAS_ACTIVATIONS(RHS)
 #error "LLK column broadcast of RHS does not support RHS activations"
 #endif
-    constexpr auto cb_bcast = tt::CBIndex::c_1;
-    constexpr auto cb_pre_other = tt::CBIndex::c_0;
-    constexpr auto cb_post_other = HAS_ACTIVATIONS(LHS) ? tt::CBIndex::c_3 : tt::CBIndex::c_0;
-#endif
-    constexpr auto cb_post_lhs = HAS_ACTIVATIONS(LHS) ? tt::CBIndex::c_3 : tt::CBIndex::c_0;
-
-    DataflowBuffer exp_dfb_bcast(cb_bcast);
-    DataflowBuffer exp_dfb_pre_other(cb_pre_other);
-#if (SRC_BCAST && HAS_ACTIVATIONS(RHS)) || (SRC_BCAST_B && HAS_ACTIVATIONS(LHS))
-    DataflowBuffer exp_dfb_post_other(cb_post_other);
+    constexpr auto cb_bcast = dfb::in_b;
+    constexpr auto cb_pre_other = dfb::in_a;
+#if HAS_ACTIVATIONS(LHS)
+    constexpr auto cb_post_other = dfb::lhs;
 #else
-    auto& exp_dfb_post_other = exp_dfb_pre_other;
+    constexpr auto cb_post_other = dfb::in_a;
 #endif
-    DataflowBuffer exp_dfb_out(cb_out);
+#endif
+#if HAS_ACTIVATIONS(LHS)
+    constexpr auto cb_post_lhs = dfb::lhs;
+#else
+    constexpr auto cb_post_lhs = dfb::in_a;
+#endif
 
     // SrcB stays on cb_bcast; SrcA switches to it only for unary_bcast (Wormhole MOVB2D needs it).
     compute_kernel_hw_startup(cb_post_lhs, cb_out);
@@ -172,11 +178,8 @@ void kernel_main() {
 
     for (uint32_t i = 0; i < complete_iterations; ++i, tile_start = 0) {
         process_tile(
-            exp_dfb_bcast,
-            exp_dfb_pre_other,
-            exp_dfb_post_other,
-            exp_dfb_out,
             cb_bcast,
+            cb_pre_other,
             cb_post_other,
             cb_out,
             tile_freq,
@@ -186,11 +189,8 @@ void kernel_main() {
 
     if (remaining_iterations > 0) {
         process_tile(
-            exp_dfb_bcast,
-            exp_dfb_pre_other,
-            exp_dfb_post_other,
-            exp_dfb_out,
             cb_bcast,
+            cb_pre_other,
             cb_post_other,
             cb_out,
             remaining_iterations,

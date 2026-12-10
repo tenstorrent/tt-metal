@@ -30,28 +30,33 @@
 #include "api/compute/logaddexp.h"
 #include "api/compute/logaddexp2.h"
 #include "api/compute/bcast.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils_common.hpp"
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils.hpp"
-#include "api/dataflow/circular_buffer.h"
 
 void kernel_main() {
-    uint32_t num_tiles = get_arg_val<uint32_t>(0);
+    uint32_t num_tiles = get_arg(args::num_tiles);
 #ifdef ISCLOSE_OP
-    const uint32_t rtol_bits = get_arg_val<uint32_t>(ISCLOSE_RTOL_RT_ARG_IDX);
-    const uint32_t atol_bits = get_arg_val<uint32_t>(ISCLOSE_ATOL_RT_ARG_IDX);
+    const uint32_t rtol_bits = get_arg(args::rtol);
+    const uint32_t atol_bits = get_arg(args::atol);
 #endif
 
-    constexpr uint32_t num_tiles_per_cycle = get_compile_time_arg_val(0);
+    constexpr uint32_t num_tiles_per_cycle = get_arg(args::num_tiles_per_cycle);
 
-    constexpr auto cb_out = tt::CBIndex::c_2;
-    CircularBuffer exp_cb_out(cb_out);
+    constexpr auto cb_out = dfb::out;
+    DataflowBuffer exp_cb_out(cb_out);
 
 #if SRC_BCAST
 #if HAS_ACTIVATIONS(LHS)
 #error "LLK row broadcast of LHS does not support LHS activations"
 #endif
-    constexpr auto cb_bcast = tt::CBIndex::c_0;
-    constexpr auto cb_other = HAS_ACTIVATIONS(RHS) ? tt::CBIndex::c_4 : tt::CBIndex::c_1;
+    constexpr auto cb_bcast = dfb::in_a;
+#if HAS_ACTIVATIONS(RHS)
+    constexpr auto cb_other = dfb::rhs;
+#else
+    constexpr auto cb_other = dfb::in_b;
+#endif
     constexpr uint32_t bcast_dst_offset = 0;
     constexpr uint32_t other_dst_offset = 1;
 #endif
@@ -59,16 +64,28 @@ void kernel_main() {
 #if HAS_ACTIVATIONS(RHS)
 #error "LLK row broadcast of RHS does not support RHS activations"
 #endif
-    constexpr auto cb_bcast = tt::CBIndex::c_1;
-    constexpr auto cb_other = HAS_ACTIVATIONS(LHS) ? tt::CBIndex::c_3 : tt::CBIndex::c_0;
+    constexpr auto cb_bcast = dfb::in_b;
+#if HAS_ACTIVATIONS(LHS)
+    constexpr auto cb_other = dfb::lhs;
+#else
+    constexpr auto cb_other = dfb::in_a;
+#endif
     constexpr uint32_t bcast_dst_offset = 1;
     constexpr uint32_t other_dst_offset = 0;
 #endif
-    constexpr auto cb_post_lhs = HAS_ACTIVATIONS(LHS) ? tt::CBIndex::c_3 : tt::CBIndex::c_0;
-    constexpr auto cb_post_rhs = HAS_ACTIVATIONS(RHS) ? tt::CBIndex::c_4 : tt::CBIndex::c_1;
+#if HAS_ACTIVATIONS(LHS)
+    constexpr auto cb_post_lhs = dfb::lhs;
+#else
+    constexpr auto cb_post_lhs = dfb::in_a;
+#endif
+#if HAS_ACTIVATIONS(RHS)
+    constexpr auto cb_post_rhs = dfb::rhs;
+#else
+    constexpr auto cb_post_rhs = dfb::in_b;
+#endif
 
-    CircularBuffer exp_cb_bcast(cb_bcast);
-    CircularBuffer exp_cb_other(cb_other);
+    DataflowBuffer exp_cb_bcast(cb_bcast);
+    DataflowBuffer exp_cb_other(cb_other);
 
     // SrcB stays on cb_bcast; SrcA switches to it only for unary_bcast (Wormhole MOVB2D needs it).
     constexpr auto cb_srca_home = BINARY_FPU_SRCA_FORMAT_CB;
@@ -84,8 +101,8 @@ void kernel_main() {
 #endif
 
     for (uint32_t tile_id = 0; tile_id < num_tiles; ++tile_id) {
-        PREPROCESS(LHS, CircularBuffer(tt::CBIndex::c_0), CircularBuffer(cb_post_lhs), exp_cb_out, num_tiles_per_cycle);
-        PREPROCESS(RHS, CircularBuffer(tt::CBIndex::c_1), CircularBuffer(cb_post_rhs), exp_cb_out, num_tiles_per_cycle);
+        PREPROCESS(LHS, DataflowBuffer(dfb::in_a), DataflowBuffer(cb_post_lhs), exp_cb_out, num_tiles_per_cycle);
+        PREPROCESS(RHS, DataflowBuffer(dfb::in_b), DataflowBuffer(cb_post_rhs), exp_cb_out, num_tiles_per_cycle);
         exp_cb_bcast.wait_front(num_tiles_per_cycle);
         exp_cb_other.wait_front(num_tiles_per_cycle);
 

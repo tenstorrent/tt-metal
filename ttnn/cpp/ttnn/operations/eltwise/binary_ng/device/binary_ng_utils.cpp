@@ -552,14 +552,10 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
             } else {
                 return {"binary_min_tile_init();", "binary_min_tile"};
             }
-        case QUANT: return {"quant_tile_init(get_arg_val<uint32_t>(QUANT_ZERO_POINT_RT_ARGS_IDX));", "quant_tile"};
+        case QUANT: return {"quant_tile_init(get_arg(args::zero_point));", "quant_tile"};
         case REQUANT:
-            return {
-                "requant_tile_init(get_arg_val<uint32_t>(QUANT_ZERO_POINT_RT_ARGS_IDX), "
-                "get_arg_val<uint32_t>(QUANT_OUT_ZERO_POINT_RT_ARGS_IDX));",
-                "requant_tile"};
-        case DEQUANT:
-            return {"dequant_tile_init(get_arg_val<uint32_t>(QUANT_ZERO_POINT_RT_ARGS_IDX));", "dequant_tile"};
+            return {"requant_tile_init(get_arg(args::zero_point), get_arg(args::out_zero_point));", "requant_tile"};
+        case DEQUANT: return {"dequant_tile_init(get_arg(args::zero_point));", "dequant_tile"};
         case XLOGY: return {"xlogy_binary_tile_init();", "xlogy_binary_tile"};
         case ATAN2: return {"atan2_binary_tile_init();", "atan2_binary_tile"};
         case NEXTAFTER:

@@ -12,21 +12,19 @@
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils_sfpu.hpp"
 #include "api/compute/bcast.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
-template <typename ExpDfbColDFB, typename ExpDfbRowDFB, typename ExpDfbOutDFB>
 ALWI void process_tile(
-    ExpDfbColDFB& exp_dfb_col,
-    ExpDfbRowDFB& exp_dfb_row,
-    ExpDfbOutDFB& exp_dfb_out,
-    tt::CBIndex cb_in0,
-    tt::CBIndex cb_in1,
-    tt::CBIndex cb_out,
+    uint32_t cb_in0,
+    uint32_t cb_in1,
+    uint32_t cb_out,
     const uint32_t scalar_value,
     const float* scalar_val,
     uint32_t freq,
     uint32_t tile_start,
     uint32_t num_tiles_per_cycle) {
     using namespace ckernel;
+    DataflowBuffer exp_dfb_out(cb_out);
 
     // DEST slots per tile (stride 3): [0] condition, [1] true, [2] false; the scalar fills the other.
 #if WHERE_TTS
@@ -51,6 +49,9 @@ ALWI void process_tile(
     constexpr uint32_t row_dst_offset = tensor_dst_offset;
     constexpr uint32_t col_dst_offset = 0;
 #endif
+
+    DataflowBuffer exp_dfb_col(CB_COL);
+    DataflowBuffer exp_dfb_row(CB_ROW);
 
     // compute_kernel_hw_startup is hoisted to kernel_main (must be the first Compute API call and run
     // exactly once); process_tile is called per iteration, so it only re-inits the op here.
@@ -118,30 +119,21 @@ ALWI void process_tile(
 }
 
 void kernel_main() {
-    uint32_t num_tiles = get_arg_val<uint32_t>(0);
-    uint32_t tile_freq = get_arg_val<uint32_t>(1);
-    uint32_t tile_start = get_arg_val<uint32_t>(2);
-    const uint32_t scalar_value = get_arg_val<uint32_t>(3);
+    uint32_t num_tiles = get_arg(args::num_tiles);
+    uint32_t tile_freq = get_arg(args::tile_freq);
+    uint32_t tile_start = get_arg(args::tile_start);
+    const uint32_t scalar_value = get_arg(args::scalar);
     const float* scalar_value_ptr = reinterpret_cast<const float*>(&scalar_value);
 
-    constexpr uint32_t num_tiles_per_cycle = get_compile_time_arg_val(0);
+    constexpr uint32_t num_tiles_per_cycle = get_arg(args::num_tiles_per_cycle);
 
     if (num_tiles == 0) {
         return;
     }
 
-    constexpr auto cb_in0 = tt::CBIndex::c_0;
-    constexpr auto cb_in1 = tt::CBIndex::c_1;
-    constexpr auto cb_out = tt::CBIndex::c_2;
-
-#if BCAST_INPUT
-    DataflowBuffer exp_dfb_col(cb_in1);
-    DataflowBuffer exp_dfb_row(cb_in0);
-#else
-    DataflowBuffer exp_dfb_col(cb_in0);
-    DataflowBuffer exp_dfb_row(cb_in1);
-#endif
-    DataflowBuffer exp_dfb_out(cb_out);
+    constexpr auto cb_in0 = dfb::in_a;
+    constexpr auto cb_in1 = dfb::in_b;
+    constexpr auto cb_out = dfb::out;
 
     // One-time hardware startup: must be the first Compute API call and run exactly once.
     compute_kernel_hw_startup(cb_in0, cb_out);
@@ -155,24 +147,11 @@ void kernel_main() {
 
     for (uint32_t i = 0; i < complete_iterations; ++i, tile_start = 0) {
         process_tile(
-            exp_dfb_col,
-            exp_dfb_row,
-            exp_dfb_out,
-            cb_in0,
-            cb_in1,
-            cb_out,
-            scalar_value,
-            scalar_value_ptr,
-            tile_freq,
-            tile_start,
-            num_tiles_per_cycle);
+            cb_in0, cb_in1, cb_out, scalar_value, scalar_value_ptr, tile_freq, tile_start, num_tiles_per_cycle);
     }
 
     if (remaining_iterations > 0) {
         process_tile(
-            exp_dfb_col,
-            exp_dfb_row,
-            exp_dfb_out,
             cb_in0,
             cb_in1,
             cb_out,
