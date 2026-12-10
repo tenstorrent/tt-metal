@@ -4,6 +4,7 @@
 from typing import List
 
 import pytest
+import torch
 from helpers.constraints import is_valid_quasar_dest_mode_conversion
 from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
@@ -54,6 +55,23 @@ INT16_FORMATS = (DataFormat.Int16, DataFormat.UInt16)
 # Largest magnitude a sign-magnitude Int8 holds. The packer clamps to +/- this.
 INT8_SATURATION_BOUND = 127
 
+# UInt16 values whose bit 15 is the SMAG16 sign bit: 0x8000 is -0 there, so a datapath that
+# canonicalizes -0 or sign-extends would change them. Seeded at the start of every face.
+UINT16_SIGN_BIT_SEEDS = (0x8000, 0x8001, 0xFFFF, 0x7FFF)
+
+
+def uint16_full_range_face(size, dtype, generator):
+    """Uniform over [0, 65535], with the bit-15 edge values seeded at the start of the face.
+
+    The default ramp tops out below 0x8000 here, where UInt16 and Int16 pack the same bytes, so
+    the UInt16 rows would only rerun the Int16 ones. This puts bit 15 in about half the data.
+    """
+    face = torch.randint(0, 1 << 16, (size,), generator=generator, dtype=torch.int32)
+    face[: len(UINT16_SIGN_BIT_SEEDS)] = torch.tensor(
+        UINT16_SIGN_BIT_SEEDS, dtype=torch.int32
+    )
+    return face.to(dtype)
+
 
 def stimuli_spec_for(formats: FormatConfig) -> StimuliSpec:
     """Stimuli that stay distinct across the whole tile for this format pair.
@@ -63,6 +81,8 @@ def stimuli_spec_for(formats: FormatConfig) -> StimuliSpec:
     tile. Sweep the signed 8-bit range at random instead, and overshoot it when the pack narrows
     so the saturation at both ends is exercised as well.
     """
+    if formats.input_format == DataFormat.UInt16:
+        return StimuliSpec(distribution=uint16_full_range_face)
     if DataFormat.Int8 not in (formats.input_format, formats.output_format):
         return StimuliSpec.sequential()
     narrowing = formats.input_format.is_32_bit()
