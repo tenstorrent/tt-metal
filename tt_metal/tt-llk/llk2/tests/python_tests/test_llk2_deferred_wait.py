@@ -14,6 +14,10 @@ configured, makes the kernel overwrite the output with NaN. Every case is checke
 With RELEASE_UNCONSUMED each round first takes an extra in0 block with wait_front_deferred and releases it with no op:
 that block holds values far off the real ones, so a release that does not pop hands it to the op, and one that does
 not wait is a wait count short.
+
+With REFILL each input buffer is one block (a ring the kernel refills every round): from the second round on, the
+pages an op reads before its wait hold the previous round's real values, and every round forgets the unpackers'
+configuration first, so the configure-before-wait probe checks every round's waits, not only the first's.
 """
 
 from dataclasses import dataclass
@@ -34,7 +38,17 @@ from helpers.utils import passed_test
 from llk2_common import TILE_DIM
 from llk2_paths import cpp_source, kernel_test_include_dirs
 
-OPS = {"add": 0, "sub": 1, "mul": 2, "matmul": 3, "reduce": 4, "copy": 5}
+OPS = {
+    "add": 0,
+    "sub": 1,
+    "mul": 2,
+    "matmul": 3,
+    "reduce": 4,
+    "copy": 5,
+    "copy_transpose": 6,  # copy<.transpose>
+    "copy_tilize": 7,  # copy<.tilize>: in0 stored row-major
+}
+COPIES = ("copy", "copy_transpose", "copy_tilize")
 N_ITER = 3
 CT_DIM = 2  # tile columns of in0, in1 and the output (reduce: in0 only; its output is one tile)
 KB_DIM = 2  # matmul: in0's tile columns, in1's tile rows
@@ -45,12 +59,14 @@ class LLK2_DEFERRED_WAIT(TemplateParameter):
     op: str
     defer: int
     release_unconsumed: bool
+    refill: bool
 
     def convert_to_cpp(self) -> str:
         return (
             f"constexpr std::uint32_t OP = {OPS[self.op]};\n"
             f"constexpr std::uint32_t DEFER = {self.defer};\n"
             f"constexpr bool RELEASE_UNCONSUMED = {str(self.release_unconsumed).lower()};\n"
+            f"constexpr bool REFILL = {str(self.refill).lower()};\n"
             f"constexpr std::uint32_t N_ITER = {N_ITER};\n"
             f"constexpr std::uint32_t CT_DIM = {CT_DIM};\n"
             f"constexpr std::uint32_t KB_DIM = {KB_DIM};"
@@ -84,19 +100,31 @@ def _round(op, generator):
         return x, w, golden
     x = _bf16(torch.rand(TILE_DIM, CT_DIM * TILE_DIM, generator=generator) * 4 - 2)
     w = _bf16(torch.rand(TILE_DIM, CT_DIM * TILE_DIM, generator=generator) * 4 - 2)
-    golden = {"add": x + w, "sub": x - w, "mul": x * w, "copy": x}[op]
+    if op == "copy_transpose":  # each tile transposed in place
+        golden = torch.cat(
+            [x[:, c * TILE_DIM : (c + 1) * TILE_DIM].T for c in range(CT_DIM)], dim=1
+        )
+        return x, w, golden
+    golden = {"add": x + w, "sub": x - w, "mul": x * w, "copy": x, "copy_tilize": x}[op]
     return x, w, golden
 
 
 def _cases():
+    """(op, defer, release_unconsumed, refill)."""
     cases = []
     for op in OPS:
-        for defer in (0, 1) if op == "copy" else (0, 1, 2, 3):
-            cases.append((op, defer, False))
+        for defer in (0, 1) if op in COPIES else (0, 1, 2, 3):
+            cases.append((op, defer, False, False))
     # Released with no op: after a deferred in0 (the op waits for the next one), and with both deferred.
     for op in ("add", "matmul", "reduce", "copy"):
-        cases.append((op, 1, True))
-    cases.append(("mul", 3, True))
+        cases.append((op, 1, True, False))
+    cases.append(("mul", 3, True, False))
+    # Refilled one-block buffers, every round's waits probed: the reference, each op on handles, and a release.
+    for op, defer in (("add", 0), ("add", 3), ("sub", 2), ("matmul", 3), ("reduce", 3)):
+        cases.append((op, defer, False, True))
+    for op in COPIES:
+        cases.append((op, 1, False, True))
+    cases.append(("mul", 3, True, True))
     return cases
 
 
@@ -107,9 +135,9 @@ def _cases():
 def test_llk2_deferred_wait(formats, case):
     if isinstance(case, tuple) and len(case) == 1:
         (case,) = case
-    op, defer, release_unconsumed = case
+    op, defer, release_unconsumed, refill = case
     generator = torch.Generator().manual_seed(
-        OPS[op] * 100 + defer * 10 + release_unconsumed
+        OPS[op] * 100 + defer * 10 + release_unconsumed + 5 * refill
     )
 
     in0_blocks, in1_blocks, goldens = [], [], []
@@ -118,7 +146,8 @@ def test_llk2_deferred_wait(formats, case):
         if release_unconsumed:
             # The block released unconsumed: far off every real value, so an op that reads it fails the golden.
             in0_blocks.append(_tiles(torch.full_like(x, 1000.0)))
-        in0_blocks.append(_tiles(x))
+        # copy<.tilize> reads in0 row-major: the block as rows, not tiles.
+        in0_blocks.append(x.flatten() if op == "copy_tilize" else _tiles(x))
         in1_blocks.append(_tiles(w))
         goldens.append(_tiles(golden))
     in0 = torch.cat(in0_blocks).to(torch.bfloat16)
@@ -132,7 +161,7 @@ def test_llk2_deferred_wait(formats, case):
         templates=[
             MATH_FIDELITY(MathFidelity.HiFi4),
             DEST_SYNC(),
-            LLK2_DEFERRED_WAIT(op, defer, release_unconsumed),
+            LLK2_DEFERRED_WAIT(op, defer, release_unconsumed, refill),
         ],
         runtimes=[],
         variant_stimuli=StimuliConfig(
@@ -156,6 +185,6 @@ def test_llk2_deferred_wait(formats, case):
     assert not torch.isnan(res.float()).any(), (
         "the kernel flagged a wait count or the configure-before-wait order (output overwritten with NaN)"
     )
-    if op in ("copy", "reduce"):
+    if op in COPIES or op == "reduce":
         assert torch.equal(res.float(), golden.float()), "an exact op differs from its golden"
     assert passed_test(golden, res, formats.output_format), "Assert against golden failed"

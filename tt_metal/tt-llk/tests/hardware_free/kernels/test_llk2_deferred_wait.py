@@ -15,9 +15,10 @@ LLK 2.0 deferred waits (``llk2/inc/common/compute_api/deferred.h``:
   handle's data from the RISC side (address, read_value), its views, the forms not
   ported, an op that takes no handle, and copying or assigning a handle (it is move-only;
   a moved-from handle used by an op or released is an LLK_ASSERT, checked in the host run).
-- The order in the code: the unpack thread's build of add with handles issues the
-  unpack configure, then the waits, then the first UNPACR; with ``wait_front`` the
-  waits come first.
+- The order in the code: the unpack thread's build of add, matmul and reduce with
+  handles issues the unpack configure, then the waits, then the first UNPACR; with
+  ``wait_front`` the waits come first. An op on a moved-from handle, asserts compiled
+  out, traps (ebreak) before any UNPACR.
 
 No card, no simulator.
 """
@@ -196,7 +197,7 @@ def test_deferred_wait_refuse_on_device_compiler(case):
 
 def _events(listing, function):
     """In `function` of an objdump -dr listing, in address order: 'cfg' for the configure-once check (the load of
-    unpack_programmed_for), 'wait' for a call of buffer_wait, 'unpack' for an UNPACR."""
+    unpack_programmed_for), 'wait' for a call of buffer_wait, 'unpack' for an UNPACR, 'trap' for an ebreak."""
     events, inside = [], False
     for line in listing.splitlines():
         if line.endswith(">:"):
@@ -206,7 +207,9 @@ def _events(listing, function):
             continue
         if not inside:
             continue
-        if re.search(r"R_RISCV_\w+\s+.*unpack_programmed_for", line):
+        if re.search(r"\bebreak\b", line):
+            events.append("trap")
+        elif re.search(r"R_RISCV_\w+\s+.*unpack_programmed_for", line):
             events.append("cfg")
         elif re.search(r"R_RISCV_CALL\w*\s+buffer_wait", line):
             events.append("wait")
@@ -215,10 +218,7 @@ def _events(listing, function):
     return events
 
 
-@needs_device_compiler
-@pytest.mark.parametrize("opt", ["-O2", "-O3"])
-def test_deferred_wait_configures_before_it_waits(tmp_path, opt):
-    """add on two handles: configure, then both waits, then the first UNPACR. With wait_front: both waits first."""
+def _order_listing(tmp_path, opt):
     obj = tmp_path / "order.o"
     built = subprocess.run(
         _device("-DLLK2_DEST_FP32=0", "-DEMIT_ORDER", "-DLLK_TRISC_UNPACK", opt, "-c", "-o", str(obj)),
@@ -226,14 +226,31 @@ def test_deferred_wait_configures_before_it_waits(tmp_path, opt):
         text=True,
     )
     assert built.returncode == 0, built.stderr
-    listing = subprocess.run(
-        [str(_OBJDUMP), "-dr", str(obj)], capture_output=True, text=True, check=True
-    ).stdout
-    deferred = _events(listing, "add_deferred")
-    plain = _events(listing, "add_wait_front")
+    return subprocess.run([str(_OBJDUMP), "-dr", str(obj)], capture_output=True, text=True, check=True).stdout
+
+
+@needs_device_compiler
+@pytest.mark.parametrize("opt", ["-O2", "-O3"])
+@pytest.mark.parametrize("op", ["add", "matmul", "reduce"])
+def test_deferred_wait_configures_before_it_waits(tmp_path, opt, op):
+    """op on two handles (add, matmul: in0 and in1; reduce: in and scaler): configure, then both waits, then the
+    first UNPACR. With wait_front: both waits first."""
+    listing = _order_listing(tmp_path, opt)
+    deferred = _events(listing, f"{op}_deferred")
+    plain = _events(listing, f"{op}_wait_front")
     for events in (deferred, plain):
         assert events.count("wait") == 2 and "cfg" in events and "unpack" in events, f"{events}\n{listing}"
+        assert "trap" not in events, f"a trap where no handle was moved from: {events}"
     first_unpack = deferred.index("unpack")
-    assert deferred.index("cfg") < deferred.index("wait"), f"add on handles: a wait before the configure: {deferred}"
-    assert max(i for i, e in enumerate(deferred) if e == "wait") < first_unpack, f"an UNPACR before a wait: {deferred}"
-    assert max(i for i, e in enumerate(plain) if e == "wait") < plain.index("cfg"), f"wait_front: {plain}"
+    assert deferred.index("cfg") < deferred.index("wait"), f"{op} on handles: a wait before the configure: {deferred}"
+    assert max(i for i, e in enumerate(deferred) if e == "wait") < first_unpack, f"{op}: an UNPACR before a wait: {deferred}"
+    assert max(i for i, e in enumerate(plain) if e == "wait") < plain.index("cfg"), f"{op} wait_front: {plain}"
+
+
+@needs_device_compiler
+@pytest.mark.parametrize("opt", ["-O2", "-O3"])
+def test_deferred_wait_empty_handle_traps_without_asserts(tmp_path, opt):
+    """add on a moved-from handle, built without ENABLE_LLK_ASSERT: an ebreak, and no UNPACR before it."""
+    events = _events(_order_listing(tmp_path, opt), "add_after_move")
+    assert "trap" in events, f"no trap for an empty handle: {events}"
+    assert "unpack" not in events[: events.index("trap")], f"an UNPACR before the trap: {events}"

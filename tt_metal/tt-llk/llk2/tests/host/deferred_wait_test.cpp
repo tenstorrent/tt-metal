@@ -175,6 +175,56 @@ extern "C" void add_wait_front(MarkedBuffer& a, MarkedBuffer& b, const Acc& acc)
     release(x);
     release(y);
 }
+
+// The same for matmul (in0 and in1 handles) and reduce (in and scaler handles): each op's both waits between its
+// configure and its first UNPACR.
+extern "C" void matmul_deferred(MarkedBuffer& a, MarkedBuffer& b, const Acc& acc)
+{
+    const auto x = wait_front_deferred<x_spec>(a);
+    const auto w = wait_front_deferred<w_spec>(b);
+    static_cast<void>(matmul(x, w, acc));
+    release(x);
+    release(w);
+}
+
+extern "C" void matmul_wait_front(MarkedBuffer& a, MarkedBuffer& b, const Acc& acc)
+{
+    const auto x = wait_front<x_spec>(a);
+    const auto w = wait_front<w_spec>(b);
+    static_cast<void>(matmul(x, w, acc));
+    release(x);
+    release(w);
+}
+
+extern "C" void reduce_deferred(MarkedBuffer& a, MarkedBuffer& b, const One& acc)
+{
+    const auto x = wait_front_deferred<x_spec>(a);
+    const auto s = wait_front_deferred<s_spec>(b);
+    static_cast<void>(reduce<reduce_modifiers {.kind = ReduceKind::Max}>(x, s, acc));
+    release(x);
+    release(s);
+}
+
+// An op on a moved-from handle, asserts compiled out (this build has no ENABLE_LLK_ASSERT): the trap (an ebreak)
+// before the op's waits and unpacks, not an unpack of the address the empty handle held.
+extern "C" void add_after_move(MarkedBuffer& a, MarkedBuffer& b, const Acc& acc)
+{
+    auto x       = wait_front_deferred<x_spec>(a);
+    const auto y = wait_front_deferred<x_spec>(b);
+    const auto z = std::move(x);
+    static_cast<void>(add(x, y, acc)); // x is empty
+    release(z);
+    release(y);
+}
+
+extern "C" void reduce_wait_front(MarkedBuffer& a, MarkedBuffer& b, const One& acc)
+{
+    const auto x = wait_front<x_spec>(a);
+    const auto s = wait_front<s_spec>(b);
+    static_cast<void>(reduce<reduce_modifiers {.kind = ReduceKind::Max}>(x, s, acc));
+    release(x);
+    release(s);
+}
 #endif
 
 namespace
