@@ -107,24 +107,28 @@ def wrap_axes():
     return _KNOWN_WRAP_AXES.get(system_mesh_shape(), ())
 
 
-def topology_feasible(topology, tp_axis, mesh_shape=None, fabric_config=FABRIC_CONFIG):
-    """None if this cluster can run the TP collectives as `topology` along `tp_axis`, else why not.
+def expected_topology(tp_axis, mesh_shape=None, fabric_config=FABRIC_CONFIG):
+    """The topology the op runs its TP collectives as along tp_axis: it follows the open fabric (ccl
+    get_axis_topology). Ring needs a group of 3 or more, a wrap along tp_axis on this cluster (a physical wrap link,
+    or the box's snake ring opened as one of ring_mock_meshes()) and a fabric that wraps tp_axis; else Linear."""
+    shape = mesh_shape or system_mesh_shape()
+    closes = tp_axis in wrap_axes() or (tuple(shape), tp_axis) in ring_mock_meshes()
+    if shape[tp_axis] >= 3 and closes and tp_axis in FABRIC_WRAP_AXES[fabric_config]:
+        return ttnn.Topology.Ring
+    return ttnn.Topology.Linear
 
-    A cell is emitted only if it exercises a DISTINCT topology on this cluster: a 2-device ring
-    is the same link pair as a 2-device line. A ring needs a wrap along tp_axis: a physical wrap
-    link, or the box's snake ring opened as one of ring_mock_meshes(), and a fabric that wraps tp_axis.
-    """
+
+def topology_feasible(topology, tp_axis, mesh_shape=None, fabric_config=FABRIC_CONFIG):
+    """None if the op runs the TP collectives along tp_axis as `topology` (None: any) on this cluster under
+    fabric_config, else why not. The op picks the topology from the fabric (expected_topology), so a cell labelled
+    with the other one cannot run here."""
     shape = mesh_shape or system_mesh_shape()
     size = shape[tp_axis]
     if size < 2:
         return f"tp_axis={tp_axis} has size {size}; nothing to reduce"
-    if topology == ttnn.Topology.Ring:
-        if size < 3:
-            return f"tp_axis={tp_axis} has size {size}; a 2-device ring is the line"
-        if tp_axis not in wrap_axes() and (tuple(shape), tp_axis) not in ring_mock_meshes():
-            return f"tp_axis={tp_axis} has no wrap link on this cluster"
-        if tp_axis not in FABRIC_WRAP_AXES[fabric_config]:
-            return f"{fabric_config} does not wrap tp_axis={tp_axis}"
+    picked = expected_topology(tp_axis, shape, fabric_config)
+    if topology is not None and topology != picked:
+        return f"the op runs tp_axis={tp_axis} as {picked} under {fabric_config} here"
     return None
 
 
@@ -178,7 +182,7 @@ def cell_feasible(inputs, axes, mesh_shape=None, fabric_config=FABRIC_CONFIG):
     """None if this cluster can run the cell, else why not: the TP collectives' topology along tp_axis under
     fabric_config, and the sequence splitting into whole tiles per TP rank."""
     mesh_shape = tuple(mesh_shape or system_mesh_shape())
-    why = topology_feasible(axes["topology"], tp_axis_of(axes["sp_axis"]), mesh_shape, fabric_config)
+    why = topology_feasible(axes.get("topology"), tp_axis_of(axes["sp_axis"]), mesh_shape, fabric_config)
     if why is not None:
         return why
     _, G = group_sizes(mesh_shape, axes["sp_axis"])
@@ -688,9 +692,9 @@ class IndexerCase:
         variant,
         fp32_dest_acc_en,
         sp_axis,
-        topology,
         num_links,
         mesh_device,
+        topology=None,
         extras=None,
         op=indexer_fused,
     ):
@@ -778,7 +782,11 @@ class IndexerCase:
             math_approx_mode=False,
             fp32_dest_acc_en=fp32_dest_acc_en,
         )
-        self.topology, self.num_links = topology, num_links
+        # The op picks the TP topology from the open fabric; a cell names the one it expects, checked here so its label
+        # matches what runs.
+        self.topology = expected_topology(self.tp_axis, self.mesh_shape, ttnn.get_fabric_config(mesh_device))
+        assert topology in (None, self.topology), f"the open fabric runs tp_axis={self.tp_axis} as {self.topology}"
+        self.num_links = num_links
 
     def _hidden(self, chunk):
         R, C = self.mesh_shape
@@ -846,7 +854,6 @@ class IndexerCase:
             epsilon=self.epsilon,
             rope_tensors=self.tt_rope,
             rotation=self.tt_rotation,
-            topology=self.topology,
             num_links=self.num_links,
             compute_kernel_config=self.compute_kernel_config,
         )
@@ -929,4 +936,4 @@ def run_indexer_fused(inputs, *, mesh_device, extras=None, **axes):
 
 def _axis_kwargs(axes):
     keys = ("dtype", "weight_dtype", "layout", "variant", "fp32_dest_acc_en", "sp_axis", "topology", "num_links")
-    return {k: axes[k] for k in keys}
+    return {k: axes[k] for k in keys if k in axes}

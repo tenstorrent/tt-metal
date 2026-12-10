@@ -3,23 +3,22 @@
 
 """ttnn.experimental.indexer_fused against a torch reference.
 
-- test_indexer_fused: every (shape, weight dtype, variant, fp32 DEST, sp_axis, topology, num_links) cell this cluster
-  can run on its system mesh, each over a three-chunk schedule (chunk starts not chunk-aligned, a partial last chunk):
+- test_indexer_fused: every (shape, weight dtype, variant, fp32 DEST, sp_axis, num_links) cell this cluster can run on
+  its system mesh, under the TP topology the open fabric gives (the op picks it; the cell's label is checked), each over a three-chunk schedule (chunk starts not chunk-aligned, a partial last chunk):
   q, head weights and the index-cache rows written, every other cache slot and layer untouched.
-- test_ring_mock: a TP group of all the box's devices (Ring and Linear) on a box without wrap links, opened as 1xN /
-  Nx1 under FABRIC_2D_TORUS_XY (the production TP group of 4 on a QuietBox 2).
+- test_ring_mock: a TP group of all the box's devices (a Ring) on a box without wrap links, opened as 1xN / Nx1 under
+  FABRIC_2D_TORUS_XY (the production TP group of 4 on a QuietBox 2).
 - test_production_payload: each model's production cell at its production fabric packet payload (Kimi K3.1's splits
   every k entry into two packets; the other tests run at the arch maximum, one packet per entry).
 - test_fabric_config: the models' cells under FABRIC_2D, FABRIC_2D_TORUS_X and FABRIC_2D_TORUS_Y (the rest of the suite
-  opens FABRIC_2D_TORUS_XY), with each topology the fabric allows along the TP axis.
-- test_ring_refused: topology=Ring along a TP axis the open fabric does not wrap is refused before anything runs, also
-  where the box's links would close the ring.
+  opens FABRIC_2D_TORUS_XY): Ring only along a TP axis the fabric wraps, Linear elsewhere, also where the box's links
+  would close the ring.
 - test_rows_per_chip_limit: on a TP group of 4, each model's largest rows-per-SP-chip size that fits L1 in one row block,
   checked for accuracy.
 - test_rows_beyond_one_block / test_row_blocks / test_row_blocks_trace_replay: twice that limit in the row blocks the op
   picks; row_blocks > 1 bit-identical to one block (Ring and Linear, blocks with no rows on some A cells); a call in row
   blocks traced and replayed.
-- post_commit marks the fast tier: one production cell per model on the TP ring, a Ring refusal and the input refusals.
+- post_commit marks the fast tier: one production cell per model on the TP ring and the input refusals.
 - Exact-encoding regressions: TP partials, head-weight row ownership, query head split, cache slot addressing,
   determinism, and a captured trace replayed over the chunk schedule.
 - Positions as host ints (scalar mode): bit-identical to tensors over the schedule, one program for every int
@@ -37,7 +36,6 @@ import torch
 import ttnn
 
 from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
-    FABRIC_WRAP_AXES,
     NUM_LAYERS,
     NUM_USERS,
     IndexerCase,
@@ -256,51 +254,6 @@ def test_fabric_config(fabric_config, mesh_shape, inputs, axes, mesh_device):
     run_indexer_fused(inputs, mesh_device=mesh_device, **axes)
 
 
-def _ring_refused_cells():
-    """Ring along every TP axis this box can close as a ring (FABRIC_CONFIG wraps it) under each other 2D fabric that
-    does not wrap it."""
-    meshes = [(None, sp_axis) for sp_axis in (0, 1)] + [(m, 1 - tp_axis) for m, tp_axis in ring_mock_meshes()]
-    inputs, variant = _RING_MOCK_CASES[0]
-    cases = []
-    for fabric in OTHER_FABRICS:
-        for mesh_shape, sp_axis in meshes:
-            axes = {
-                "dtype": ttnn.bfloat16,
-                "weight_dtype": ttnn.bfloat8_b,
-                "layout": ttnn.TILE_LAYOUT,
-                "variant": variant,
-                "fp32_dest_acc_en": True,
-                "sp_axis": sp_axis,
-                "topology": ttnn.Topology.Ring,
-                "num_links": 2,
-            }
-            if cell_feasible(inputs, axes, mesh_shape) is not None or tp_axis_of(sp_axis) in FABRIC_WRAP_AXES[fabric]:
-                continue
-            shape_id = "system" if mesh_shape is None else f"{mesh_shape[0]}x{mesh_shape[1]}"
-            fast = fabric == ttnn.FabricConfig.FABRIC_2D and mesh_shape is not None and mesh_shape[1] > 1
-            cases.append(
-                pytest.param(
-                    fabric,
-                    mesh_shape,
-                    inputs,
-                    axes,
-                    marks=[pytest.mark.post_commit] if fast else [],
-                    id=f"{str(fabric).split('.')[-1]}-{shape_id}-sp_axis={sp_axis}",
-                )
-            )
-    return cases
-
-
-@pytest.mark.parametrize("fabric_config,mesh_shape,inputs,axes", _ring_refused_cells())
-def test_ring_refused(fabric_config, mesh_shape, inputs, axes, mesh_device, expect_error):
-    """A Ring along a TP axis the fabric does not wrap is refused: the fabric was not opened to route that ring, even
-    where a cable closes it."""
-    assert ttnn.get_fabric_config(mesh_device) == fabric_config
-    case = IndexerCase(inputs, mesh_device=mesh_device, **axes)
-    with expect_error(ValueError, "topology=Ring needs a fabric that wraps the TP axis"):
-        case.call()
-
-
 # Largest rows per SP chip each model's production cell (bfloat8_b weights, 2 links) plans into L1 in one row block on a
 # TP group of 4 (above it the op runs the rows in more blocks). The chunk is these rows times the SP extent; production
 # runs 640 (4x4 stage) or fewer.
@@ -438,7 +391,7 @@ def test_row_blocks_trace_replay(mesh_shape, sp_axis, topology, model, rows, row
         ttnn.release_trace(mesh_device, tid)
 
 
-# ---- exact-encoding regressions: NoPE, bfloat8_b weights, fp32 DEST, Linear along TP, on the system mesh ----
+# ---- exact-encoding regressions: NoPE, bfloat8_b weights, fp32 DEST, the fabric's TP topology, on the system mesh ----
 
 REGRESSION_INPUTS = ((1, 1, 256, 1792), (1536, 4096))  # Kimi K3.1 dims, 256 rows per SP chip (row encodings stay < 256)
 _REGRESSION_AXES = dict(
@@ -447,7 +400,6 @@ _REGRESSION_AXES = dict(
     layout=ttnn.TILE_LAYOUT,
     variant="nope",
     fp32_dest_acc_en=True,
-    topology=ttnn.Topology.Linear,
     num_links=1,
 )
 REGRESSION_SP_AXES = [a for a in (0, 1) if cell_feasible(REGRESSION_INPUTS, {**_REGRESSION_AXES, "sp_axis": a}) is None]

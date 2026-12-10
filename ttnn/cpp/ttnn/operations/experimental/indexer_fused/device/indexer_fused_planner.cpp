@@ -21,6 +21,7 @@
 
 #include "kernels/indexer_fused_args.hpp"
 #include "kernels/indexer_fused_roles.hpp"
+#include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/tensor/types.hpp"
 
 namespace ttnn::operations::experimental::indexer_fused::planner {
@@ -435,20 +436,23 @@ std::array<uint32_t, 2> st_of(uint32_t row, uint32_t col, uint32_t sp_axis) {
     return sp_axis == 0 ? std::array<uint32_t, 2>{row, col} : std::array<uint32_t, 2>{col, row};
 }
 
-uint32_t discover_links(const tt::tt_metal::distributed::MeshDevice& mesh, uint32_t sp_axis, bool ring) {
+TpFabric discover_tp_fabric(const tt::tt_metal::distributed::MeshDevice& mesh, uint32_t sp_axis) {
     using tt::tt_metal::distributed::MeshCoordinate;
     const auto& shape = mesh.shape();
     const uint32_t rows = shape[0];
     const uint32_t cols = shape[1];
     // Keyed by the mesh id and shape (a reshape keeps the id), never walked per call: the hops are proved once.
-    std::vector<uint32_t> key{static_cast<uint32_t>(mesh.id()), rows, cols, sp_axis, static_cast<uint32_t>(ring)};
+    std::vector<uint32_t> key{static_cast<uint32_t>(mesh.id()), rows, cols, sp_axis};
     const std::lock_guard<std::mutex> lock(planner_mutex());
-    static std::map<std::vector<uint32_t>, uint32_t> cache;
+    static std::map<std::vector<uint32_t>, TpFabric> cache;
     if (const auto it = cache.find(key); it != cache.end()) {
         return it->second;
     }
     const uint32_t sp = sp_axis == 0 ? rows : cols;
     const uint32_t G = sp_axis == 0 ? cols : rows;
+    // The open fabric decides: what every other collective on this axis runs (the models' per_axis_topology).
+    const bool ring = ttnn::ccl::get_axis_topology(mesh, tt::tt_fabric::GetFabricConfig(mesh), 1 - sp_axis) ==
+                      tt::tt_fabric::Topology::Ring;
     // coord of (s, t)
     auto coord_of = [&](uint32_t s, uint32_t t) {
         return sp_axis == 0 ? std::array<uint32_t, 2>{s, t} : std::array<uint32_t, 2>{t, s};
@@ -490,7 +494,7 @@ uint32_t discover_links(const tt::tt_metal::distributed::MeshDevice& mesh, uint3
             }
         }
     }
-    const uint32_t result = n.value_or(0);
+    const TpFabric result{.ring = ring, .links = n.value_or(0)};
     cache.emplace(std::move(key), result);
     return result;
 }

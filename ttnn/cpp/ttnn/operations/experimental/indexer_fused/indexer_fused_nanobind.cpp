@@ -19,8 +19,6 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
-#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
-
 #include "device/indexer_fused_device_operation_types.hpp"
 #include "indexer_fused.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
@@ -82,7 +80,6 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
     double epsilon,
     const nb::object& rope_tensors,
     const std::optional<Tensor>& rotation,
-    tt::tt_fabric::Topology topology,
     std::optional<int32_t> num_links,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
@@ -109,7 +106,6 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
         epsilon,
         rope,
         rotation,
-        topology,
         num_links,
         compute_kernel_config,
         output_tensors,
@@ -179,13 +175,12 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             layer_idx (int): layer written in the cache, 0 <= layer_idx < num_layers.
             num_layers (int): layers interleaved in the cache.
             sp_axis (int): mesh axis of sequence parallelism (0 or 1).
-            tp_axis (int): 1 - sp_axis.
+            tp_axis (int): 1 - sp_axis. The TP collectives follow the open fabric along it: a ring where the fabric
+                wraps tp_axis with its closing link wired (FABRIC_2D_TORUS_X for axis 1, FABRIC_2D_TORUS_Y for axis
+                0, FABRIC_2D_TORUS_XY for both) and the group has 3 or more devices, a line otherwise.
             epsilon (float): LayerNorm epsilon. Defaults to 1e-6.
             rope_tensors (dict, optional): cos_matrix, sin_matrix, trans_matrix (bfloat16 TILE DRAM interleaved).
             rotation (ttnn.Tensor, optional): (128, 128) rotation, given together with rope_tensors.
-            topology (ttnn.Topology): Linear or Ring. Defaults to Linear. Ring on a TP group of 3 or more needs the
-                open fabric to wrap tp_axis with its closing link wired (FABRIC_2D_TORUS_X for axis 1,
-                FABRIC_2D_TORUS_Y for axis 0, FABRIC_2D_TORUS_XY for both); otherwise it is refused (ValueError).
             num_links (int, optional): fabric links per hop, 1 or 2; the usable links up to 2 when None.
             compute_kernel_config (ttnn.WormholeComputeKernelConfig, optional): defaults to HiFi2, fp32 DEST. HiFi2 or
                 higher and fp32_dest_acc_en=True are required.
@@ -225,7 +220,6 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("epsilon") = 1e-6,
             nb::arg("rope_tensors") = nb::none(),
             nb::arg("rotation") = nb::none(),
-            nb::arg("topology") = tt::tt_fabric::Topology::Linear,
             nb::arg("num_links") = nb::none(),
             nb::arg("compute_kernel_config") = nb::none(),
             nb::arg("output_tensors") = nb::none(),
@@ -252,7 +246,6 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("epsilon") = 1e-6,
             nb::arg("rope_tensors") = nb::none(),
             nb::arg("rotation") = nb::none(),
-            nb::arg("topology") = tt::tt_fabric::Topology::Linear,
             nb::arg("num_links") = nb::none(),
             nb::arg("compute_kernel_config") = nb::none(),
             nb::arg("output_tensors") = nb::none(),

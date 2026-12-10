@@ -9,19 +9,16 @@
 #include <string_view>
 #include <variant>
 
-#include <enchantum/enchantum.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/indestructible.hpp>
 
 #include "device/indexer_fused_device_operation.hpp"
 #include "device/indexer_fused_program_factory.hpp"
-#include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::experimental {
@@ -29,7 +26,6 @@ namespace ttnn::experimental {
 namespace {
 
 using namespace operations::experimental::indexer_fused;
-using tt::tt_fabric::Topology;
 using tt::tt_metal::BufferType;
 using tt::tt_metal::TensorMemoryLayout;
 
@@ -215,7 +211,6 @@ Resolved resolve(
     double epsilon,
     const std::optional<std::map<std::string, Tensor>>& rope_tensors,
     const std::optional<Tensor>& rotation,
-    Topology topology,
     std::optional<int32_t> num_links,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     std::optional<int32_t> row_blocks,
@@ -249,8 +244,9 @@ Resolved resolve(
         value_error(
             fmt::format("indexer_fused: the TP group (mesh axis {}) needs at least 2 devices, got {}", tp_axis, G));
     }
-    const bool ring = topology == Topology::Ring && G >= 3;
-    const uint32_t l_disc = planner::discover_links(*mesh, static_cast<uint32_t>(sp_axis), ring);
+    const planner::TpFabric tp_fabric = planner::discover_tp_fabric(*mesh, static_cast<uint32_t>(sp_axis));
+    const bool ring = tp_fabric.ring;
+    const uint32_t l_disc = tp_fabric.links;
     const int64_t links = num_links.has_value() ? *num_links : std::min<int64_t>(l_disc, 2);
 
     refuse_unless(hidden_states.dtype() == DataType::BFLOAT16, "dtype", hidden_states.dtype(), "[BFLOAT16]");
@@ -260,21 +256,6 @@ Resolved resolve(
         wq_b.dtype(),
         "[BFLOAT8_B, BFLOAT16]");
     refuse_unless(hidden_states.layout() == Layout::TILE, "layout", hidden_states.layout(), "[TILE]");
-    refuse_unless(
-        topology == Topology::Linear || topology == Topology::Ring,
-        "topology",
-        static_cast<int>(topology),
-        "[Linear, Ring]");
-    if (ring) {
-        const auto fabric_config = tt::tt_fabric::GetFabricConfig(*mesh);
-        if (ttnn::ccl::get_axis_topology(*mesh, fabric_config, tp_axis) != Topology::Ring) {
-            value_error(fmt::format(
-                "indexer_fused: topology=Ring needs a fabric that wraps the TP axis (mesh axis {}) with its closing "
-                "link wired; {} does not, use Linear",
-                tp_axis,
-                enchantum::to_string(fabric_config)));
-        }
-    }
     refuse_unless(links == 1 || links == 2, "num_links", links, "[1, 2]");
     refuse_unless(fp32_dest_acc_en, "fp32_dest_acc_en", fp32_dest_acc_en, "[True]");
     refuse_unless(
@@ -504,7 +485,6 @@ std::tuple<Tensor, Tensor> indexer_fused(
     double epsilon,
     const std::optional<std::map<std::string, Tensor>>& rope_tensors,
     const std::optional<Tensor>& rotation,
-    tt::tt_fabric::Topology topology,
     std::optional<int32_t> num_links,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
@@ -525,7 +505,6 @@ std::tuple<Tensor, Tensor> indexer_fused(
         epsilon,
         rope_tensors,
         rotation,
-        topology,
         num_links,
         compute_kernel_config,
         row_blocks,

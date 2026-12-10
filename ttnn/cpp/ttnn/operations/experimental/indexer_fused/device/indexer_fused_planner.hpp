@@ -168,9 +168,14 @@ uint32_t largest_divisor_le(uint32_t n, uint32_t cap);
 // The cores as merged rectangles.
 tt::tt_metal::CoreRangeSet merged(const std::vector<tt::tt_metal::CoreCoord>& cores);
 
-// Links usable on every hop of every TP group (discover_links), memoized per (mesh id, shape,
-// sp_axis, ring). Throws std::invalid_argument when a needed hop has no route or no link.
-uint32_t discover_links(const tt::tt_metal::distributed::MeshDevice& mesh, uint32_t sp_axis, bool ring);
+// The TP groups' fabric: ring when the open fabric wraps the TP axis with its closing link wired
+// (ccl::get_axis_topology; a group of 2 never rings), and the links usable on every hop of every group.
+struct TpFabric {
+    bool ring = false;
+    uint32_t links = 0;
+};
+// Memoized per (mesh id, shape, sp_axis). Throws std::invalid_argument when a needed hop has no route or no link.
+TpFabric discover_tp_fabric(const tt::tt_metal::distributed::MeshDevice& mesh, uint32_t sp_axis);
 
 // (s, t) of a mesh coordinate (row, col) for this sp_axis.
 std::array<uint32_t, 2> st_of(uint32_t row, uint32_t col, uint32_t sp_axis);
