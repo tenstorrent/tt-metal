@@ -187,7 +187,9 @@ struct MeshBufferReadDescriptor {
 
 struct MeshCoreDataReadDescriptor {
     ReadCoreDataDescriptor single_core_descriptor;
-    MeshCoordinate device_coord;
+    // Physical local device snapshotted under api_mutex_ so the completion reader does not
+    // touch MeshDeviceImpl::view_ concurrently with MeshDevice::reshape().
+    Device* device = nullptr;
 };
 
 FDMeshCommandQueue::FDMeshCommandQueue(
@@ -808,7 +810,7 @@ void FDMeshCommandQueue::enqueue_read_shard_from_core(
     // With stats on, the end event has to be issued before the wait.
     const bool wait_after_stats = blocking && host_transfer_stats_->enabled();
     this->submit_core_data_memcpy_request(
-        ReadCoreDataDescriptor(dst, size_bytes), address.device_coord, blocking && !wait_after_stats, sub_device_ids);
+        ReadCoreDataDescriptor(dst, size_bytes), device, blocking && !wait_after_stats, sub_device_ids);
     transfer_stats.close();
     if (wait_after_stats) {
         this->finish_nolock(sub_device_ids);
@@ -1081,11 +1083,11 @@ void FDMeshCommandQueue::submit_memcpy_request(
 
 void FDMeshCommandQueue::submit_core_data_memcpy_request(
     const ReadCoreDataDescriptor& read_descriptor,
-    const MeshCoordinate& device_coord,
+    Device* device,
     bool blocking,
     ttsl::Span<const SubDeviceId> sub_device_ids) {
     completion_queue_reads_.push(std::make_shared<MeshCompletionReaderVariant>(
-        std::in_place_type<MeshCoreDataReadDescriptor>, read_descriptor, device_coord));
+        std::in_place_type<MeshCoreDataReadDescriptor>, read_descriptor, device));
     this->increment_num_entries_in_completion_queue();
 
     if (blocking) {
@@ -1317,12 +1319,11 @@ void FDMeshCommandQueue::read_completion_queue_event(MeshReadEventDescriptor& re
 }
 
 void FDMeshCommandQueue::read_l1_data_from_completion_queue(MeshCoreDataReadDescriptor& read_l1_data_descriptor) {
-    if (!mesh_device_->impl().is_local(read_l1_data_descriptor.device_coord)) {
-        return;
-    }
-    Device* device = mesh_device_->impl().get_device(read_l1_data_descriptor.device_coord);
     device_dispatch::read_core_data_from_completion_queue(
-        read_l1_data_descriptor.single_core_descriptor, id_, device->sysmem_manager(), exit_condition_);
+        read_l1_data_descriptor.single_core_descriptor,
+        id_,
+        read_l1_data_descriptor.device->sysmem_manager(),
+        exit_condition_);
 }
 
 void FDMeshCommandQueue::reset_worker_state(

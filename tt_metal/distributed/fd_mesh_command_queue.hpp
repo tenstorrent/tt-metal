@@ -109,7 +109,7 @@ private:
 
     void submit_core_data_memcpy_request(
         const ReadCoreDataDescriptor& read_descriptor,
-        const MeshCoordinate& device_coord,
+        Device* device,
         bool blocking,
         ttsl::Span<const SubDeviceId> sub_device_ids = {});
 

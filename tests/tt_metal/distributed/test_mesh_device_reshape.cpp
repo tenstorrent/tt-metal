@@ -6,7 +6,9 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <tuple>
@@ -15,6 +17,8 @@
 
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "gmock/gmock.h"
 #include "hostdevcommon/common_values.hpp"
 #include <tt-metalium/mesh/mesh_config.hpp>
@@ -25,6 +29,7 @@
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/vocabulary/maybe_remote.hpp>
 #include "impl/context/metal_context.hpp"
+#include "tt_metal/distributed/fd_mesh_command_queue.hpp"
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "tests/tt_metal/test_utils/env_vars.hpp"
 #include <tt-metalium/data_formats/data_format.hpp>
@@ -315,6 +320,67 @@ TEST_F(MeshDeviceHybridReshapeTest, HybridL1MeshBufferDeallocatesAfterReshape) {
         },
         mesh_device_.get());
     EXPECT_EQ(reallocated->address(), allocated_addr);
+}
+
+class MeshDeviceReshapeCoreReadTest : public MeshDeviceFixtureBase {
+public:
+    MeshDeviceReshapeCoreReadTest() : MeshDeviceFixtureBase(Config{}) {}
+};
+
+TEST_F(MeshDeviceReshapeCoreReadTest, NonBlockingCoreReadCompletesAcrossReshape) {
+    auto* fd_cq = dynamic_cast<FDMeshCommandQueue*>(&mesh_device_->mesh_command_queue());
+    if (fd_cq == nullptr) {
+        GTEST_SKIP() << "Requires fast dispatch FDMeshCommandQueue";
+    }
+
+    const auto original_shape = mesh_device_->shape();
+    const size_t mesh_size = original_shape.mesh_size();
+    if (original_shape.dims() != 2 || mesh_size < 2) {
+        GTEST_SKIP() << "Mesh reshape requires a 2D mesh with at least 2 devices to change coordinate space";
+    }
+    const auto num_devices = static_cast<uint32_t>(mesh_size);
+    const auto reshaped = original_shape[0] == 1 ? MeshShape(num_devices, 1) : MeshShape(1, num_devices);
+
+    // Pick a local coordinate that becomes out of bounds after reshape so any stale coordinate lookup
+    // on the completion reader thread would fault or read the wrong device.
+    std::optional<MeshCoordinate> target_coord;
+    for (const auto& coord : mesh_device_->get_view().get_local_mesh_coord_range()) {
+        if (coord[0] >= reshaped[0] || coord[1] >= reshaped[1]) {
+            target_coord = coord;
+            break;
+        }
+    }
+    if (!target_coord.has_value()) {
+        GTEST_SKIP() << "No local coordinate changes out of bounds across reshape";
+    }
+
+    constexpr uint32_t kNumElements = 1024;
+    constexpr uint32_t kNumBytes = kNumElements * sizeof(uint32_t);
+    constexpr size_t kNumReads = 16;
+
+    std::vector<uint32_t> src_data(kNumElements);
+    std::iota(src_data.begin(), src_data.end(), 0x12340000u);
+
+    const CoreCoord virtual_core = mesh_device_->worker_core_from_logical_core(CoreCoord(0, 0));
+    const DeviceAddr l1_addr = MetalContext::instance().hal().get_dev_addr(
+        HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
+    const DeviceMemoryAddress addr{*target_coord, virtual_core, l1_addr};
+
+    fd_cq->enqueue_write_shard_to_core(addr, src_data.data(), kNumBytes, /*blocking=*/true);
+
+    std::vector<std::vector<uint32_t>> dst_buffers(kNumReads, std::vector<uint32_t>(kNumElements, 0));
+    for (auto& dst : dst_buffers) {
+        fd_cq->enqueue_read_shard_from_core(addr, dst.data(), kNumBytes, /*blocking=*/false);
+    }
+
+    // Mutate MeshDeviceImpl::view_ while the completion reader is still draining the non-blocking reads.
+    mesh_device_->reshape(reshaped);
+
+    Finish(*fd_cq);
+
+    for (const auto& dst : dst_buffers) {
+        EXPECT_EQ(dst, src_data);
+    }
 }
 
 }  // namespace
