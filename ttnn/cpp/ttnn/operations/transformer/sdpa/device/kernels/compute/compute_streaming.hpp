@@ -468,8 +468,8 @@ void sub_exp_first_col_blocks(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb,
     }
 }
 
-// SDPA_FIXED_MAX = c: exp(scale * s - c) replaces the running row max. The caller guarantees scale * s <= c, so the
-// online-softmax rescale is exactly 1 and the max CBs carry zero tiles.
+// SDPA_FIXED_MAX = c, the caller's score_bound: exp(scale * s - c) replaces the running row max. The caller guarantees
+// |scale * s| <= c, so the online-softmax rescale is exactly 1 and the max CBs carry zero tiles.
 #ifdef SDPA_FIXED_MAX
 constexpr bool kSdpaFixedMax = true;
 constexpr uint32_t kSdpaFixedMaxBits = SDPA_FIXED_MAX;
