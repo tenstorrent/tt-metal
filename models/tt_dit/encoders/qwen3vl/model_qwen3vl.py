@@ -676,8 +676,8 @@ class Qwen3VlAttention(Module):
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if self._fused_rope:
-            # rotary_embedding_llama pairs adjacent channels: move the q/k projection rows and q/k norm weights to that
-            # layout here; `create_rope_tensors` moves cos/sin to match. Mixing the two layouts regresses PCC silently.
+            # The q/k projection rows, the q/k norm weights and the cos/sin tables (`create_rope_tensors`) move to the
+            # adjacent-pair layout together; mixing the two layouts regresses PCC silently.
             perm = rope_halfsplit_to_interleaved_perm(self._head_dim)
             for key in ("q_proj.weight", "k_proj.weight"):
                 if key in state:
@@ -1247,7 +1247,7 @@ def create_rope_tensors(
     position_ids: torch.Tensor | None = None,
     interleaved: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """`(cos, sin)` of shape `(batch, 1, seq, head_dim)` for the decoder's rotary embedding.
+    """`(cos, sin)` of shape `(batch, 1, seq, head_dim)` for the decoder's rotary embedding, in the half-split layout.
 
     Args:
         position_ids: `(3, batch, sequence_length)` from [`mrope_position_ids`]. Defaults to the token
