@@ -11,7 +11,6 @@
 #include <nlohmann/json.hpp>
 
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
-#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_json_reader.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_serialize.hpp"
 
@@ -37,12 +36,11 @@ nlohmann::ordered_json make_capture_record_json(const CaptureRecord& record) {
 }
 
 CaptureRecord parse_capture_record(const nlohmann::ordered_json& document) {
-    return visualizer::JsonValueReader(document, k_record_document_name)
-        .read_object([](visualizer::JsonObjectReader& record_json) {
-            record_json.check("capture_version", visualizer::k_capture_version);
-            record_json.check("file_kind", std::string(visualizer::k_capture_file_kind));
-            return visualizer::take_struct_members<CaptureRecord>(record_json);
-        });
+    visualizer::require_exact_key(document, "capture_version", visualizer::k_capture_version, k_record_document_name);
+    visualizer::require_exact_key(
+        document, "file_kind", std::string(visualizer::k_capture_file_kind), k_record_document_name);
+    return visualizer::read_struct_members<CaptureRecord>(
+        document, {"capture_version", "file_kind"}, k_record_document_name);
 }
 
 }  // namespace tt::tt_fabric::capture

@@ -24,7 +24,7 @@ target_link_libraries(
         nlohmann_json::nlohmann_json
         TT::STL
     PRIVATE
-        fabric_visualizer_json_reader
+        fabric_visualizer_common
         BLAKE3::blake3
 )
 
