@@ -5,21 +5,22 @@
 #include <stdint.h>
 #include <algorithm>
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/scratchpad.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    const uint32_t output_stick_size = get_arg_val<uint32_t>(1);
-    const uint32_t input_stick_size = get_arg_val<uint32_t>(2);
-    const uint32_t stick_size_offset = get_arg_val<uint32_t>(3);
-    const uint32_t num_dims = get_arg_val<uint32_t>(4);
-    const uint32_t start_id = get_arg_val<uint32_t>(5);
-    const uint32_t num_sticks_per_core = get_arg_val<uint32_t>(6);
-    const uint32_t num_sticks_per_core_read = get_arg_val<uint32_t>(7);
-    const uint32_t num_read_per_barrier = get_arg_val<uint32_t>(8);
+    const uint32_t output_stick_size = get_arg(args::output_stick_size);
+    const uint32_t input_stick_size = get_arg(args::input_stick_size);
+    const uint32_t stick_size_offset = get_arg(args::stick_size_offset);
+    const uint32_t num_dims = get_arg(args::num_dims);
+    const uint32_t start_id = get_arg(args::start_id);
+    const uint32_t num_sticks_per_core = get_arg(args::num_sticks_per_core);
+    const uint32_t num_sticks_per_core_read = get_arg(args::num_sticks_per_core_read);
+    const uint32_t num_read_per_barrier = get_arg(args::num_read_per_barrier);
 
 #ifdef DEBUG
-    DPRINT("dst_addr: {}\n", dst_addr);
     DPRINT("output_stick_size: {}\n", output_stick_size);
     DPRINT("input_stick_size: {}\n", input_stick_size);
     DPRINT("stick_size_offset: {}\n", stick_size_offset);
@@ -30,11 +31,13 @@ void kernel_main() {
     DPRINT("num_read_per_barrier: {}\n", num_read_per_barrier);
 
 #endif
-    tt_l1_ptr uint32_t* num_unpadded_sticks = (tt_l1_ptr uint32_t*)(get_arg_addr(9));
-    volatile tt_l1_ptr uint32_t* num_padded_sticks = num_unpadded_sticks + num_dims;
-    volatile tt_l1_ptr uint32_t* id_per_dim_args = num_padded_sticks + num_dims;
-    volatile tt_l1_ptr uint32_t* rev_stride = id_per_dim_args + num_dims;
-    // Copied out of the RTA block: Metal 2.0 runtime args are read-only (get_vararg is by value).
+    // per_dim_args: 4 * num_dims words (unpadded and padded stick counts, this core's start index, stride per dim).
+    // Plain pointers, not the bounds-checked view: rev_stride[1] is read (unused) even when num_dims == 1.
+    const tt_l1_ptr uint32_t* num_unpadded_sticks = get_arg(args::per_dim_args).begin();
+    const volatile tt_l1_ptr uint32_t* num_padded_sticks = num_unpadded_sticks + num_dims;
+    const volatile tt_l1_ptr uint32_t* id_per_dim_args = num_padded_sticks + num_dims;
+    const volatile tt_l1_ptr uint32_t* rev_stride = id_per_dim_args + num_dims;
+    // Copied out of the RTA block: Metal 2.0 runtime args are read-only.
     constexpr uint32_t max_num_dims = 8;  // ttnn::MAX_NUM_DIMENSIONS
     ASSERT(num_dims <= max_num_dims);
     uint32_t id_per_dim[max_num_dims];
@@ -61,26 +64,22 @@ void kernel_main() {
     }
     DPRINT("\n");
 #endif
-    constexpr uint32_t cb_id_in = get_compile_time_arg_val(0);
-    constexpr uint32_t alignment_offset = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_id_out = get_compile_time_arg_val(2);
-    constexpr uint32_t page_begins_offset = get_compile_time_arg_val(3);
-    constexpr uint32_t element_size = get_compile_time_arg_val(4);
-    // Read-back rows sit out_row_stride apart (row bytes rounded up to the NoC alignment), so each row's L1
-    // address has the same alignment as its DRAM page.
-    constexpr uint32_t out_row_stride = get_compile_time_arg_val(5);
-    constexpr auto dst_args = TensorAccessorArgs<6>();
+    constexpr uint32_t alignment_offset = get_arg(args::alignment_offset);
+    constexpr uint32_t page_begins_offset = get_arg(args::page_begins_offset);
+    constexpr uint32_t element_size = get_arg(args::element_size);
 
-    // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
-    // program cache hits.
-    const auto s0 = TensorAccessor(dst_args, dst_addr, output_stick_size);
+    const auto s0 = TensorAccessor(tensor::dst);
     const uint32_t noc_write_size = std::min(output_stick_size, input_stick_size);
 
     Noc noc;
-    experimental::CB cb_in(cb_id_in);
+    DataflowBuffer dfb_in(dfb::in);
 #ifdef LAST_DIM_STRIDED
-    // cb_id_out is only allocated (and only used) when the last dim is strided.
-    experimental::CB cb_out(cb_id_out);
+    // scratch::out is only bound (and only used) when the last dim is strided. Each batch reads its output rows
+    // back, fills them in and writes them out behind both NoC barriers, so every batch starts at offset 0.
+    Scratchpad<volatile uint8_t> out_rows(scratch::out);
+    // Rows sit out_row_stride apart (row bytes rounded up to the NoC alignment), so each row's L1 address has the
+    // same alignment as its DRAM page.
+    constexpr uint32_t out_row_stride = get_arg(args::out_row_stride);
 #endif
 
     uint32_t dst_stick_id = start_id;
@@ -90,7 +89,6 @@ void kernel_main() {
     for (uint32_t iter = 0; iter < num_sticks_per_core_read and sticks_written < num_sticks_per_core; ++iter) {
 #ifdef LAST_DIM_STRIDED
         // read output rows in batches if striding on last dim
-        cb_out.reserve_back(num_read_per_barrier);
         uint32_t read_offset = 0;
         // Read-back must not consume the write loop's id_per_dim.
         uint32_t src_id_per_dim[max_num_dims];
@@ -99,7 +97,7 @@ void kernel_main() {
         }
         for (uint32_t i = 0; i < num_read_per_barrier and sticks_read < num_sticks_per_core; ++i) {
             sticks_read++;
-            noc.async_read(s0, cb_out, output_stick_size, {.page_id = src_stick_id}, {.offset_bytes = read_offset});
+            noc.async_read(s0, out_rows, output_stick_size, {.page_id = src_stick_id}, {.offset_bytes = read_offset});
             read_offset += out_row_stride;
             src_stick_id += rev_stride[1];
             for (uint32_t j = 0; j < num_dims; j++) {
@@ -113,13 +111,11 @@ void kernel_main() {
             }
         }
         noc.async_read_barrier();
-        cb_out.push_back(num_read_per_barrier);
 #endif
 
         // begin writing
-        cb_in.wait_front(num_read_per_barrier);
+        dfb_in.wait_front(num_read_per_barrier);
 #ifdef LAST_DIM_STRIDED
-        cb_out.wait_front(num_read_per_barrier);
         uint32_t output_offset = 0;
 #endif
         uint32_t src_offset = 0;
@@ -127,10 +123,9 @@ void kernel_main() {
             sticks_written++;
 #ifdef LAST_DIM_STRIDED
             // fill the read output row with the input with stride
-            volatile tt_l1_ptr uint8_t* out_stick = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(
-                cb_out.get_read_ptr() + output_offset + page_begins_offset);
+            volatile tt_l1_ptr uint8_t* out_stick = &out_rows[output_offset + page_begins_offset];
             volatile tt_l1_ptr uint8_t* in_stick =
-                reinterpret_cast<volatile tt_l1_ptr uint8_t*>(cb_in.get_read_ptr() + src_offset + alignment_offset);
+                reinterpret_cast<volatile tt_l1_ptr uint8_t*>(dfb_in.get_read_ptr() + src_offset + alignment_offset);
             uint32_t out_index = 0;
             for (uint32_t j = 0; j < input_stick_size / element_size; j++) {
                 // general writing for all data types byte by byte
@@ -139,11 +134,12 @@ void kernel_main() {
                 }
                 out_index += rev_stride[0];
             }
-            noc.async_write(cb_out, s0, output_stick_size, {.offset_bytes = output_offset}, {.page_id = dst_stick_id});
+            noc.async_write(
+                out_rows, s0, output_stick_size, {.offset_bytes = output_offset}, {.page_id = dst_stick_id});
             output_offset += out_row_stride;
 #else
             noc.async_write(
-                cb_in,
+                dfb_in,
                 s0,
                 noc_write_size,
                 {.offset_bytes = src_offset + alignment_offset},
@@ -169,11 +165,6 @@ void kernel_main() {
             }
         }
         noc.async_write_barrier();
-        cb_in.pop_front(num_read_per_barrier);
-#ifdef LAST_DIM_STRIDED
-        // cb_out is filled, read back, and written out within this iteration; pop it (after the
-        // write barrier) so the scratch CB is balanced each iteration.
-        cb_out.pop_front(num_read_per_barrier);
-#endif
+        dfb_in.pop_front(num_read_per_barrier);
     }
 }
