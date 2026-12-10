@@ -7,7 +7,7 @@
 #include <vector>
 
 #include <tt-metalium/vocabulary/device_types.hpp>
-#include <tt-metalium/experimental/fabric/fabric_telemetry.hpp>
+#include "tt_metal/fabric/fabric_telemetry.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <hostdevcommon/fabric_common.h>
 
@@ -39,7 +39,7 @@ struct FabricTelemetrySample {
  *
  * The returned samples contain both the static router metadata and (when enabled in firmware) the dynamic counters that
  * are maintained by the router.  Memory access and HAL-dependent conversions are handled internally so that
- * applications can rely entirely on the public `tt::tt_fabric` types.
+ * callers only deal with the plain `tt::tt_fabric` telemetry types.
  *
  * @param mesh_device Mesh device whose context the node belongs to.
  * @param fabric_node_id Logical fabric node identifier (mesh, chip) to query.

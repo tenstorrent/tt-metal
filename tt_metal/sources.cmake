@@ -49,7 +49,6 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/fabric/edm_fabric_counters.hpp
     api/tt-metalium/experimental/fabric/fabric.hpp
     api/tt-metalium/experimental/fabric/fabric_edm_types.hpp
-    api/tt-metalium/experimental/fabric/fabric_telemetry.hpp
     api/tt-metalium/experimental/fabric/fabric_types.hpp
     api/tt-metalium/experimental/fabric/link_health.hpp
     api/tt-metalium/experimental/fabric/mesh_graph.hpp

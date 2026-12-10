@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // NOTE:
-// This header is part of the public Metalium API.  Keep it independent from
-// generated HAL accessors so that downstream applications can rely on stable
-// telemetry data structures.
+// Keep this header independent from generated HAL accessors so the telemetry
+// data structures stay plain types; fabric_telemetry_converter.hpp unpacks the
+// generated accessor views into them.
 
 #pragma once
 
