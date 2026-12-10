@@ -8,7 +8,8 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/bcast.h"
 #include "api/compute/tilize.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
@@ -63,7 +64,7 @@ ALWI void UNTILIZE_TILES() {
 
 template <uint32_t num_tiles, uint32_t in0_cb, uint32_t out_cb>
 ALWI void TILIZE_ROWS(uint32_t sync_cb) {
-    CircularBuffer cb_sync(sync_cb);
+    DataflowBuffer cb_sync(sync_cb);
     cb_sync.wait_front(num_tiles);
     compute_kernel_lib::tilize<
         num_tiles,
@@ -78,22 +79,21 @@ ALWI void TILIZE_ROWS(uint32_t sync_cb) {
 void kernel_main() {
     constexpr uint32_t onetile = 1;
 
-    constexpr uint32_t in_cb = get_compile_time_arg_val(0);
-    constexpr uint32_t rotated_in_cb = get_compile_time_arg_val(1);
-    constexpr uint32_t cos_cb = get_compile_time_arg_val(2);
-    constexpr uint32_t sin_cb = get_compile_time_arg_val(3);
-    constexpr uint32_t scalar_cb = get_compile_time_arg_val(4);
-    constexpr uint32_t rotated_in_interm_cb = get_compile_time_arg_val(5);
-    constexpr uint32_t cos_interm_cb = get_compile_time_arg_val(6);
-    constexpr uint32_t sin_interm_cb = get_compile_time_arg_val(7);
-    constexpr uint32_t out_cb = get_compile_time_arg_val(8);
-    constexpr uint32_t num_rows = get_compile_time_arg_val(9);
-    constexpr uint32_t Wt = get_compile_time_arg_val(10);
-    constexpr uint32_t half_Wt = get_compile_time_arg_val(11);
-    constexpr bool kDecodeMode = get_compile_time_arg_val(12) != 0;
+    constexpr uint32_t in_cb = dfb::input;
+    constexpr uint32_t rotated_in_cb = dfb::rotated_input;
+    constexpr uint32_t cos_cb = dfb::cos;
+    constexpr uint32_t sin_cb = dfb::sin;
+    constexpr uint32_t scalar_cb = dfb::scalar;
+    constexpr uint32_t rotated_in_interm_cb = dfb::rotated_input_interm;
+    constexpr uint32_t cos_interm_cb = dfb::cos_interm;
+    constexpr uint32_t sin_interm_cb = dfb::sin_interm;
+    constexpr uint32_t out_cb = dfb::output;
+    constexpr uint32_t num_rows = get_arg(args::num_rows);
+    constexpr uint32_t Wt = get_arg(args::Wt);
+    constexpr uint32_t half_Wt = get_arg(args::half_Wt);
+    constexpr bool kDecodeMode = get_arg(args::decode_mode) != 0;
 
-    CircularBuffer cb_scalar(scalar_cb);
-    DataflowBuffer cb_scalar_dfb(scalar_cb);  // chain-side handle for the same buffer
+    DataflowBuffer cb_scalar(scalar_cb);  // FIFO and chain-side handle for the same buffer
     DataflowBuffer cb_in(in_cb);
     DataflowBuffer cb_rotated_in(rotated_in_cb);
     DataflowBuffer cb_rotated_in_interm(rotated_in_interm_cb);
@@ -103,12 +103,12 @@ void kernel_main() {
     cb_scalar.wait_front(onetile);
 
 #ifdef DECODE_MODE
-    constexpr uint32_t untilized_cos_cb = get_compile_time_arg_val(13);
-    constexpr uint32_t untilized_cos_sync_cb = get_compile_time_arg_val(14);
-    constexpr uint32_t untilized_sin_cb = get_compile_time_arg_val(15);
-    constexpr uint32_t untilized_sin_sync_cb = get_compile_time_arg_val(16);
-    constexpr uint32_t retilized_cos_cb = get_compile_time_arg_val(17);
-    constexpr uint32_t retilized_sin_cb = get_compile_time_arg_val(18);
+    constexpr uint32_t untilized_cos_cb = dfb::untilized_cos;
+    constexpr uint32_t untilized_cos_sync_cb = dfb::untilized_cos_sync;
+    constexpr uint32_t untilized_sin_cb = dfb::untilized_sin;
+    constexpr uint32_t untilized_sin_sync_cb = dfb::untilized_sin_sync;
+    constexpr uint32_t retilized_cos_cb = dfb::retilized_cos;
+    constexpr uint32_t retilized_sin_cb = dfb::retilized_sin;
     compute_kernel_hw_startup(sin_cb, scalar_cb, untilized_sin_cb);
     UNTILIZE_TILES<Wt, sin_cb, untilized_sin_cb>();
     UNTILIZE_TILES<Wt, cos_cb, untilized_cos_cb>();
@@ -138,10 +138,7 @@ void kernel_main() {
                         compute_kernel_lib::WaitPolicy::None,
                         compute_kernel_lib::PopPolicy::None),
                     compute_kernel_lib::output(rotated_in_interm_cb)>(
-                    compute_kernel_lib::IterationShape::tiles(onetile),
-                    cb_rotated_in,
-                    cb_scalar_dfb,
-                    cb_rotated_in_interm);
+                    compute_kernel_lib::IterationShape::tiles(onetile), cb_rotated_in, cb_scalar, cb_rotated_in_interm);
                 reconfig_data_format_srcb(scalar_cb, updated_sin_cb);
                 pack_reconfig_data_format(rotated_in_interm_cb, sin_interm_cb);
                 // Multiply rotated input by sin
