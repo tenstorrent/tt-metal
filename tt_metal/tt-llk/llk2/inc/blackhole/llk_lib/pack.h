@@ -646,6 +646,11 @@ constexpr bool pack_sum_switches_l1_acc(const pack_params& params)
 // MOP's programming between the Dest hand-off and the first PACR, on the pack thread's critical path when packs come
 // back to back (a single-buffered output). The pack thread therefore keeps, per kernel launch, the key of the P the
 // packer is programmed for (pack_programmed_for), and pack_configure_once<P> runs configure only when it differs.
+// The hit test compares one 32-bit word, the address of the key's tag (pack_config_tag<key>, pack_programmed_tag),
+// with a constant, and the hit is the fall-through: on a back-to-back pack every RISC-V instruction between the wait
+// for output space and the first PACR is on the critical path (evidence/opt.pack_launch: the 64-bit compare, its
+// stack reload and the out-of-line hit block cost ~10 cycles a pack on silicon). The 64-bit key stays the record
+// (the tile-count path compares it without the tile count); the tag is only its stand-in.
 //
 // What makes the record true:
 //   - It lives in the pack thread's .bss: 0 (nothing known) at every kernel launch (do_crt0 / do_crt1 zero it, as
@@ -750,10 +755,31 @@ constexpr bool pack_config_key_fits(const pack_params& params)
 /// In .bss: unknown at every launch.
 inline std::uint64_t pack_programmed_for = pack_unknown_configuration;
 
+/// One per configuration key, for the hit test: the address of pack_config_tag<key> stands for key in one 32-bit word
+/// (opt.matmul's tag pattern: non-const, so the linker never merges two of them; distinct keys are distinct template
+/// arguments, so distinct objects with distinct addresses).
+template <std::uint64_t Key>
+inline char pack_config_tag = 0;
+
+/// Pack thread, this kernel launch: &pack_config_tag<pack_programmed_for>, or nullptr when that is
+/// pack_unknown_configuration. Kept with pack_programmed_for; the hit test reads only this word. In .bss.
+inline const char* pack_programmed_tag = nullptr;
+
+namespace pack_key_check
+{
+// The tag stands for the key: one object per key value (a template argument), distinct objects for distinct keys.
+inline constexpr std::uint64_t key_base        = pack_config_key(base);
+inline constexpr std::uint64_t key_uint8       = pack_config_key(changed([](pack_params& p) { p.in_format = DataFormat::UInt8; }));
+inline constexpr std::uint64_t key_one_tile    = pack_config_key(changed([](pack_params& p) { p.tiles = 1; }));
+static_assert(&pack_config_tag<key_base> != &pack_config_tag<key_uint8>, "pack_config_tag: distinct keys, distinct tags (Int8 / UInt8)");
+static_assert(&pack_config_tag<key_base> != &pack_config_tag<key_one_tile>, "pack_config_tag: distinct keys, distinct tags (tile count)");
+} // namespace pack_key_check
+
 /// For pack-thread code that writes a register pack_configure writes: the next pack configures again.
 inline __attribute__((always_inline)) void pack_forget_configuration()
 {
     pack_programmed_for = pack_unknown_configuration;
+    pack_programmed_tag = nullptr;
 }
 
 /// pack_configure_once's miss for a reusable P (Q = pack_configure_params(P), key = pack_config_key(P), run_tiles =
@@ -795,7 +821,7 @@ inline __attribute__((always_inline)) void pack_configure_once()
     {
         static_assert(pack_config_key_fits(P), "pack_config_key: a field does not fit its byte");
         constexpr std::uint64_t key = pack_config_key(P);
-        if (pack_programmed_for == key)
+        if (__builtin_expect(pack_programmed_tag == &pack_config_tag<key>, 1))
         {
             // configure's one wait for the packer (see pack_configure). No counter reset: the counters are where
             // configure set them ("The address counters on a hit").
@@ -807,11 +833,12 @@ inline __attribute__((always_inline)) void pack_configure_once()
                       "pack_configure_params keeps what step 8 reads but the tile count");
         static_assert(pack_config_key_but_tiles(pack_configure_params(P)) == pack_config_key_but_tiles(P), "pack_configure_params changes only the tile count");
         pack_configure_miss<pack_configure_params(P)>(key, pack_run_tiles(P)); // another tile count only, or everything
+        pack_programmed_tag = &pack_config_tag<key>;                           // with pack_programmed_for = key
     }
     else
     {
         pack_configure_shared<P>();
-        pack_programmed_for = pack_unknown_configuration; // execute changes what configure wrote
+        pack_forget_configuration(); // execute changes what configure wrote
     }
 }
 
