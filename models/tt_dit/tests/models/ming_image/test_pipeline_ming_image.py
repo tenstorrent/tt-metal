@@ -109,8 +109,8 @@ def test_ming_image_pipeline(mesh_device: ttnn.MeshDevice) -> None:
         torch.save(pipe.last_latents, MING_OUT / f"p{i}_device_latents.pt")
         _result(
             f"p{i}_timing",
-            f"encode_s={tm.encode_s:.2f}|caption_s={tm.caption_s:.2f}|steps_s={sum(tm.step_s):.2f}|"
-            f"step_first_s={tm.step_s[0]:.2f}|step_warm_s={np.median(tm.step_s[1:]):.3f}|decode_s={tm.decode_s:.2f}|"
+            f"encode_s={tm.encode_s:.2f}|caption_s={tm.caption_s:.2f}|loop_s={tm.loop_s:.2f}|"
+            f"forwards={len(tm.step_s)}|step_s={tm.step_median():.3f}|decode_s={tm.decode_s:.2f}|"
             f"image_s={tm.total_s:.2f}",
         )
 

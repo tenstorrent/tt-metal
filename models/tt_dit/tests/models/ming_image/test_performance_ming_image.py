@@ -153,12 +153,14 @@ def test_ming_image_performance(mesh_device: ttnn.MeshDevice) -> None:
 
     # Sampling-loop variants, each warm (run once before): the stage 2 host loop (the reference for the others),
     # the device-resident loop, and the traced device loop. Each variant's final latents are compared with the
-    # host loop's (LATENTS lines); `image` is the default (best) variant.
-    variants = {"host": HOST, "device": DEVICE, "traced": TRACED, "bucket": BUCKET}
-    default = os.environ.get("MING_PERF_VARIANT", "bucket")
+    # host loop's (LATENTS lines). These sync the device after every step (per-step times); `default` is the
+    # pipeline's default configuration (BUCKET, steps not synced one by one), reported as `PERF|image...`.
+    variants = {"host": HOST, "device": DEVICE, "traced": TRACED, "bucket": BUCKET, "default": BUCKET}
+    default = os.environ.get("MING_PERF_VARIANT", "default")
     latents_of, image = {}, None
     for name, opts in variants.items():
-        if name != "host":
+        pipe.sync_steps = name != "default"
+        if name not in ("host", "default"):
             pipe(PROMPT, **kwargs, **opts)  # warm-up (compiles; captures the trace)
         t = time.time()
         img = pipe(PROMPT, **kwargs, **opts)
@@ -169,10 +171,10 @@ def test_ming_image_performance(mesh_device: ttnn.MeshDevice) -> None:
         _perf(f"image{suffix}", wall)
         _perf(f"image_encode{suffix}", tm.encode_s)
         _perf(f"image_caption{suffix}", tm.caption_s)
-        _perf(f"image_steps{suffix}", sum(tm.step_s))
+        _perf(f"image_steps{suffix}", sum(tm.step_s) if tm.steps_synced else tm.loop_s)
         _perf(f"image_loop{suffix}", tm.loop_s)
         _perf(f"image_forwards{suffix}", len(tm.step_s))
-        _perf(f"image_step_median{suffix}", float(np.median(tm.step_s)))
+        _perf(f"image_step_median{suffix}", tm.step_median())
         _perf(f"image_decode{suffix}", tm.decode_s)
         _perf(f"image_vae{suffix}", tm.vae_s)
         img.save(MING_OUT / f"perf_p0_{name}.png")
@@ -180,9 +182,10 @@ def test_ming_image_performance(mesh_device: ttnn.MeshDevice) -> None:
         if name == default:
             image, image_s = img, wall
     _compare("host_first_vs_host", first_latents, latents_of["host"])
-    for name in ("device", "traced", "bucket"):
+    for name in ("device", "traced", "bucket", "default"):
         _compare(f"{name}_vs_host", latents_of["host"], latents_of[name])
     _compare("traced_vs_device", latents_of["device"], latents_of["traced"])
+    pipe.sync_steps = True  # per-step times below
 
     # A new prompt length (the second prompt, never run before): its first image, which compiles (and captures)
     # for the new caption shapes. Bucketed first: the bucket's programs and trace already exist from the first
