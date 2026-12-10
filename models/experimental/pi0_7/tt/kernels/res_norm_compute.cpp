@@ -124,11 +124,16 @@ FORCE_INLINE void reduce(uint32_t cb_g, uint32_t rr_row) {
 void kernel_main() {
     const uint32_t rr_row = get_arg_val<uint32_t>(0);  // tile row this core reduces, or >= Mt
     const bool red = rr_row < Mt;
+#ifdef NORM_ONLY
+    compute_kernel_hw_startup(cb_xo, cb_xo, cb_sq);
+#else
     compute_kernel_hw_startup(cb_a, cb_a, cb_sq);
+#endif
     cb_wait_front(cb_j, 1);
     if (red) {
         cb_wait_front(cb_jw, 1);
     }
+#ifndef NORM_ONLY
     cb_wait_front(cb_a, Mt);
     cb_wait_front(cb_x, Mt);
     cb_wait_front(cb_w1, 1);
@@ -158,6 +163,7 @@ void kernel_main() {
     if constexpr (!HAS2) {
         return;
     }
+#endif
 
     // h = x' * r2 * w2 + b2
     cb_wait_front(cb_xo, Mt);

@@ -4,6 +4,8 @@
 // Fused residual RMSNorm pair: reader (NOC1). a, x and the x' output are width-sharded (one tile column per core, the
 // CBs sit on the shards); this core's tile of the norm weight vectors comes from interleaved tensors. J (ones) and, on
 // the reducers, Jw (1 / W) only need row 0 (only row 0 of their products is used): zero-filled tiles + 16 stores.
+// NORM_ONLY: no a / w1 / first norm; x' is this core's tile column of the interleaved [M, NC * 32] tensor at w1_addr,
+// read straight into the x' shard (TensorAccessorArgs of that tensor follow the weights').
 // Runtime args: w1_addr, w2_addr, b2_addr, c (core index = weight tile; c < Mt: reducer of tile row c)
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -24,8 +26,22 @@ void kernel_main() {
     constexpr uint32_t cb_a = 0, cb_x = 1, cb_w1 = 2, cb_w2 = 3, cb_b2 = 4, cb_j = 5, cb_jw = 10;
     const uint32_t tb = get_tile_size(cb_w1);
 
+#ifdef NORM_ONLY
+    constexpr uint32_t Mt_ = Mt, cb_xo = 16;
+    constexpr auto ta_x = TensorAccessorArgs<ta_w.next_compile_time_args_offset()>();
+    constexpr uint32_t NCOL = get_compile_time_arg_val(ta_x.next_compile_time_args_offset());
+    {
+        const uint32_t tx = get_tile_size(cb_xo);
+        const auto acc_x = TensorAccessor(ta_x, w1_addr, tx);
+        cb_reserve_back(cb_xo, Mt_);
+        for (uint32_t r = 0; r < Mt_; ++r) {
+            noc_async_read_page(r * NCOL + c, acc_x, get_write_ptr(cb_xo) + r * tx);
+        }
+    }
+#else
     cb_reserve_back(cb_w1, 1);
     noc_async_read_page(c, TensorAccessor(ta_w, w1_addr, tb), get_write_ptr(cb_w1));
+#endif
     if constexpr (HAS2) {
         cb_reserve_back(cb_w2, 1);
         cb_reserve_back(cb_b2, 1);
@@ -61,6 +77,10 @@ void kernel_main() {
     if (c < Mt) {
         cb_push_back(cb_jw, 1);
     }
+#ifdef NORM_ONLY
+    noc_async_read_barrier();
+    cb_push_back(cb_xo, Mt_);
+#else
     // a, x: already in place
     cb_reserve_back(cb_a, Mt);
     cb_push_back(cb_a, Mt);
@@ -68,6 +88,7 @@ void kernel_main() {
     cb_push_back(cb_x, Mt);
     noc_async_read_barrier();
     cb_push_back(cb_w1, 1);
+#endif
     if constexpr (HAS2) {
         cb_push_back(cb_w2, 1);
         cb_push_back(cb_b2, 1);

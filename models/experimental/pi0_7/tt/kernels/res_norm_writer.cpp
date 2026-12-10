@@ -148,6 +148,13 @@ void kernel_main() {
         ry[r] = get_arg_val<uint32_t>(a++);
     }
     constexpr uint32_t cb_g1 = 6, cb_g2 = 7, cb_r1 = 8, cb_r2 = 9;
+#ifdef NORM_ONLY
+    constexpr uint32_t PH2 = 1;  // the only phase
+    if (c < Mt) {
+        init_spare_rows(cb_g2);
+    }
+#else
+    constexpr uint32_t PH2 = 2;
     if (c < Mt) {
         init_spare_rows(cb_g1);
         if constexpr (HAS2) {
@@ -155,8 +162,9 @@ void kernel_main() {
         }
     }
     phase(cb_g1, cb_r1, get_semaphore(0), get_semaphore(2), get_semaphore(3), 1, c, rx, ry, rects, n_rects);
+#endif
     if constexpr (HAS2) {
-        phase(cb_g2, cb_r2, get_semaphore(1), get_semaphore(2), get_semaphore(3), 2, c, rx, ry, rects, n_rects);
+        phase(cb_g2, cb_r2, get_semaphore(1), get_semaphore(2), get_semaphore(3), PH2, c, rx, ry, rects, n_rects);
         const auto acc_h = TensorAccessor(ta_h, h_addr, get_tile_size(cb_h));  // h may be bf8
         for (uint32_t r = 0; r < Mt; ++r) {
             cb_wait_front(cb_h, 1);

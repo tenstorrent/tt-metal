@@ -31,6 +31,7 @@ from models.experimental.pi0_7.tt.fused_down import fused_down, shard_down
 from models.experimental.pi0_7.tt.fused_res_norm import fused_res_norm
 from models.experimental.pi0_7.tt import fused_mm64
 from models.experimental.pi0_7.tt.fused_pmlp import fused_gate_up_geglu, prefetch_spec, shard_gate_up
+from models.experimental.pi0_7.tt.fused_sp_down import fused_sp_down, shard_sp_down
 from models.experimental.pi0_7.tt.fused_qk_norm_rope import fused_qk_norm_rope, signed_sin
 
 from models.experimental.pi0_7.reference.torch_pi07 import (
@@ -150,6 +151,8 @@ class TtPi07:
         # fused up|gate kernel just before it (both NoCs, round-robin banks), from a per-core DRAM layout
         self.fused_down = self.fused_ugg and self.ex_shard and os.environ.get("PI07_FUSED_DOWN", "1") == "1"
         self.fused_resnorm = os.environ.get("PI07_FUSED_RESNORM", "1") == "1"  # tt/fused_res_norm.py
+        # ... also where a denoise stage starts: interleaved x -> sharded x + first pre norm (fused_res_norm(xi=...))
+        self.fused_norm_in = self.fused_resnorm and os.environ.get("PI07_FUSED_NORM_IN", "1") == "1"
         # tt/fused_pmlp.py: sequence-parallel prefix gate|up + GELU-multiply in one kernel streaming the weights from DRAM
         # (GELU-tanh and the multiply run on the pack thread's SFPU, overlapping the next block's matmul)
         self.fused_pmlp = self.sp and os.environ.get("PI07_FUSED_PMLP", "1") == "1"
@@ -162,6 +165,8 @@ class TtPi07:
         self.sp_resnorm = (
             self.sp and self.resid_dtype == ttnn.bfloat16 and os.environ.get("PI07_SP_RESNORM", "1") == "1"
         )
+        # tt/fused_sp_down.py: the prefix down matmul split over K on the whole grid, writing the sharded residual stream
+        self.fused_spdown = self.fused_pmlp and self.sp_resnorm and os.environ.get("PI07_FUSED_SPDOWN", "1") == "1"
         # tt/fused_mm64.py: expert qkv of layers 1.. with its weights read into L1 by the fused_down and norm programs
         # before it; PI07_QKV_PF_FRAC of each core's tiles by fused_down, the rest by the norm
         self.fused_qkv = self.fused_down and self.fused_resnorm and os.environ.get("PI07_FUSED_QKV", "1") == "1"
@@ -280,7 +285,9 @@ class TtPi07:
             wg, wu = w[p + "mlp.gate_proj.weight"], w[p + "mlp.up_proj.weight"]
             L["gate_up_sh"] = shard_gate_up(wg.T.contiguous(), wu.T.contiguous(), self.device, dtype=self.w_dtype)
             L["gate_up_n"] = wg.shape[0]
-        if ada and self.fused_down:
+        if not ada and self.fused_spdown:  # each core's (2 columns, k third) weight block contiguous in one bank
+            L["down_spd"] = shard_sp_down(w[p + "mlp.down_proj.weight"].T.contiguous(), self.device, dtype=self.w_dtype)
+        elif ada and self.fused_down:
             L["down_sd"] = shard_down(
                 pout(w[p + "mlp.down_proj.weight"]).T.contiguous(), self.device, dtype=self.w_dtype
             )
@@ -886,6 +893,8 @@ class TtPi07:
             h = fused_gate_up_geglu(
                 x, L["gate_up_sh"], n_out=L["gate_up_n"], out_dtype=self.sp_act_dtype, pf_chunks=pf[0]
             )
+            if "down_spd" in L:
+                return fused_sp_down(h, L["down_spd"], self._sp_ws()[0])
             return self._linear(h, L["down"])
         g = self._linear(x, L["gate"], act=ttnn.UnaryOpType.GELU_TANH, ck=self.mlp_cfg)  # Gemma3: gelu_pytorch_tanh
         h = ttnn.multiply(g, self._linear(x, L["up"], ck=self.mlp_cfg), memory_config=mc, dtype=self.sp_act_dtype)
@@ -971,6 +980,8 @@ class TtPi07:
         x = self._linear(x_t, self.act_in_w, self.act_in_b) if self.has_act_in else x_t
         L1 = ttnn.L1_MEMORY_CONFIG
         xm = self.ex_ws if self.ex_shard else L1  # residual stream memory
+        if self.ex_shard and self.fused_resnorm and self.fused_norm_in:  # x stays interleaved: see _velocity_fused
+            return self._velocity_fused(x, step, kvs, inp, x_in=True)
         if self.ex_shard:
             x = ttnn.to_memory_config(x, xm)
         if self.ex_shard and self.fused_resnorm:
@@ -994,13 +1005,25 @@ class TtPi07:
         """read layer 0's qkv weights into the fused_mm64 landing CB (see qkv0_pf)"""
         fused_mm64.prefetch(self.ex[0]["qkv_sd"])
 
-    def _velocity_fused(self, x, step, kvs, inp):
+    def _velocity_fused(self, x, step, kvs, inp, x_in=False):
         """velocity() with each post norm + residual add + the following pre norm in one kernel (tt/fused_res_norm.py):
         x, h = x + norm(a) * g, norm(x + norm(a) * g) * sc + sh; h (interleaved L1) feeds the next matmul."""
         cfg, mods = self.cfg, self.mods[step]
         n = len(self.ex_layers)
         pf0 = self.fused_qkv and self.qkv0_pf  # layer 0's qkv weights prefetched: bf8 h for fused_mm64
-        h = self._ex_norm(x, *mods[0]["input_layernorm"][:2], dtype=ttnn.bfloat8_b if pf0 else None)
+        if x_in:  # x interleaved (the received hidden state): sharded copy + first pre norm in one kernel
+            x, h = fused_res_norm(
+                None,
+                None,
+                None,
+                *mods[0]["input_layernorm"][:2],
+                eps=self.ex_eps,
+                h_dtype=ttnn.bfloat8_b if pf0 else ttnn.bfloat16,
+                xi=x,
+                mem=self.ex_ws,
+            )
+        else:
+            h = self._ex_norm(x, *mods[0]["input_layernorm"][:2], dtype=ttnn.bfloat8_b if pf0 else None)
         for j, (i, L) in enumerate(zip(self.ex_layers, self.ex)):
             g = cfg.is_global(i)
             rope = inp["suffix_rope_fused" if self.fused_qk else "suffix_rope"][g]

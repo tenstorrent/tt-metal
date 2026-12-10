@@ -1505,3 +1505,48 @@ of the expert layer (~39 µs at ~380 GB/s of ~104 µs); the rest is attention an
 | SigLIP SDPA at 1,024 tokens, re-swept (q 32-256 × k 128-512, HiFi2 / HiFi4, fast exp; 1 chip, traced tower) | 64 / 256 / HiFi4 stays best (15.08 ms tower); HiFi2 -0.5% at image PCC 0.9550 vs 0.9685, fast exp no change: SDPA is neither matmul- nor exp-bound |
 | Expert o projection inside the residual norm kernel after it (`fused_res_norm(o_w=)`, archived in `pi07_logs/fused_o_resnorm_2026-12-09/`): split over K on the 8×5 stream cores (core (lx, ly): K tiles lx/8 of the 8 output columns of row ly, fp32 partials sent to the column owners, no multicast of the 256 KB input), o weights bank-sharded per core block | exact (x' / h identical to stock). 1 chip 22.4 vs 22.8 µs for o + norm; in the 16-chip profile 21.7 vs 23.7 µs per layer, but the test 47.5 (min 47.4) vs 47.4 ms: inside noise, not kept. A first version multicasting the input from 8 senders was 40.9 µs (the senders serialize). The weight reads (2.8 MB, 40 cores, 5 per bank) end at 10-14 µs, ~200-280 GB/s |
 | Both residual norms from one reduction (`ONEPASS`: mean(x'^2) = mean(x^2) + 2 r1 mean(x aw) + r1^2 mean(aw^2) with aw = a w1, 4 row-sum sets per core, one gather / multicast round trip) | exact on 1 chip, but no faster (the reducer's extra steps cost the saved round trip), prefix norm 14.4 -> 17 µs (Mt = 5), 16-chip 47.7 ms, PCC 0.99918: dropped |
+
+### 2026-12-10: Prefix down matmul split over K; one kernel where a denoise stage starts (16-chip 47.4 -> 46.8 ms)
+
+**Prefix down (`tt/fused_sp_down.py`, `kernels/sp_down_*.cpp`, `PI07_FUSED_SPDOWN`).** The 160-row
+[160, 10240] x [10240, 2560] down matmul was 94 µs per layer (1D multicast on 10 × 8, one output column per core,
+bound by multicasting all 1.7 MB of h to every core). Its bf8 weights (27.9 MB) need ~72 µs at the DRAM rate. Now:
+- the 12 × 10 grid is three K groups of 40 cores (columns 0-3, 4-7, 8-11, K = 108 / 108 / 104 tiles); core i of a group
+  computes output columns 2i and 2i + 1 over its group's K range, so a group needs only its third of h (~590 KB, kept
+  in L1), gathered from interleaved L1 and multicast in 4-tile chunks by one sender;
+- each core's weights (both columns, its K range) are one contiguous block in one DRAM bank, streamed through a ring
+  (8 tiles per read, 2 in flight) on NOC0;
+- groups 1 and 2 send fp32 partials to group 0's core, which adds them and writes each bf16 column into the shard of
+  the core that owns it in the width-sharded residual stream.
+
+| 1 chip, traced | µs | Note |
+|---|---|---|
+| stock 1D matmul (model config) | 94.3 | |
+| first version, group senders in the top-left corner | 124-128 | zones: group 0's h gather ended at 112 µs, groups 1 / 2 at 56 / 75; the weights waited on it |
+| h page addresses stepped per row instead of a divide by the 120 L1 banks per page | 122-124 | not the bottleneck |
+| reads several chunks ahead with transaction ids | hang | (TensorAccessor page reads on BRISC) |
+| **senders in each group's right column, bottom row** | **77.3** | h arrives by 34-49 µs; weights end at 44-72 µs (~387 GB/s, near the DRAM ceiling) |
+| + partials added exactly (fp32 SFPU add, partial CB unpacked to fp32 DST) | 79.5 | the FPU add rounds both operands through 19-bit source registers |
+| LoFi | 75.6 | not taken |
+
+Two accuracy findings:
+- **Converting the resharded weight layout to bf8 directly rounds worse** than converting the interleaved weight
+  (relative weight error 7.6e-3 vs 7.0e-3), which showed up as 4× the output error against stock-quantized weights.
+  `shard_sp_down` now rounds through an interleaved host conversion first; the rounded values then convert exactly
+  (bit-identical to stock's weights). The other shard layouts (`shard_down`, `shard_gate_up`, `shard_upgate`,
+  `shard_cols`) convert the same way and are worth the same fix.
+- **The FPU partial add (DEST_TO_SRCA) cost actions PCC** on the real model (0.99924 -> 0.99917; on random data it
+  looked harmless: output error 1.70e-3 vs stock 1.72e-3). The exact SFPU add restores 0.99923 for +2 µs per layer.
+
+**Denoise stage start (`fused_res_norm(xi=..., mem=...)`, `NORM_ONLY` define, `PI07_FUSED_NORM_IN`).** Each stage
+began with interleaved -> width-sharded, sharded RMSNorm, sharded -> interleaved (11.0 µs traced on [64, 1280]). The
+residual-norm kernel now has a norm-only mode: its reader puts the received hidden state's tile column straight into
+the sharded x' output, and only the second norm phase runs. 6.1 µs, x' exact, h PCC vs torch 0.999995 (stock 0.999988),
+40 times per inference.
+
+| Traced, 16 chips | e2e | row 0 | denoise after | throughput | Actions PCC (new noise) |
+|---|---|---|---|---|---|
+| before | 47.4 ms | 29.5-29.9 | 17.5 | 30.3 | 0.99923 (0.99936) |
+| stage-start kernel only | 47.2 | 30.0 | 17.3 | 31.4 (run to run) | 0.99924 (0.99936) |
+| + prefix down, FPU partial add | 46.7 | 29.4 | 17.3 | 29.8 | 0.99917 (0.99931) |
+| **+ prefix down, exact partial add** | **46.8** | **29.5** | **17.3** | **29.9** | **0.99923 (0.99934)** |
