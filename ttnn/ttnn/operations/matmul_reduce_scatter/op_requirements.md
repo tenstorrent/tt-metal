@@ -148,7 +148,7 @@ STREAM flat. Bottleneck now: the Line edge link carries 3.4 MB/link at ~28 GB/s 
 38.5). Next: 14 KiB packets (scatter write across two cores' slots), finish_lag. Not done here: the link, not the
 compute stalls, is the critical path after the order change.
 
-### [ ] Refinement 4 — Speed up the matmul stage: subblock, tiling and the idle strip cells (flagged shape)
+### [x] Refinement 4 — Speed up the matmul stage: subblock, tiling and the idle strip cells (flagged shape)
 
 **Type**: perf
 
@@ -168,3 +168,12 @@ it is filed on the measured 22 µs matmul gap, not on the model's 1%.
 **Done when**: the `no_xfer + no_read` ablation (matmul only) moves toward 61.8 µs, the stand-in's fastest chip
 improves (measured / SOL, measured − SOL), the slowest chip does not regress, no regression across the guard set
 (including a HiFi3/HiFi4 case and a scatter_dim −2 case), golden green, precision baseline unchanged.
+
+**Outcome**: matmul-only ablation 83.4 → **79.0 µs** (1.35× → 1.28× SOL 61.8; −5.2%) from the per-piece line
+rotation (`LINE_ROTATE`, busiest core 48 → 46 tiles). The full op is flat at fastest 157.0 / slowest 161.9 µs (was
+156.8 / 162.4; 2.54× SOL, measured − SOL 95.2 µs) because it is transport-bound (transport only ≈ 120 µs). Guard:
+HiFi3 640×3072 222.2 → 215.7 µs, MiMo −2 and STREAM flat. DEST full sync (8-tile subblocks) measured flat on the
+flagged shape and +3.8% on the K-blocked STREAM guard, so it is parked as a live knob (`DEST_SYNC = "caller"`). C = 4
+is worse (199 µs full). The bf16-DEST probe shows the fp32 floor costs 0 µs, so no adder cores. Spare strip cells
+cannot lower the per-core tile max on this tile grid. The matmul now sits at its whole-tile cycle floor plus ~9 µs of
+scaffolding. Next: sub-line work splits or a smaller handshake floor, but only once the transport stops binding.

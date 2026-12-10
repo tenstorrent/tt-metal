@@ -20,3 +20,4 @@
 {"event":"refinement_complete","refinement":3,"outcome":"[x]","fastest_us":[212.6,156.7],"slowest_us":[217.2,162.5],"transport_only_us":[173,120.1],"ts":"2026-12-10T00:12:32+00:00"}
 {"event":"test_run","status":"pass","what":"R4 baseline","result":"full 156.8/162.4, matmul-only (no_xfer,no_read) 83.4 us","ts":"2026-12-10T01:42:14+00:00"}
 {"event":"test_run","status":"pass","what":"unit dir with LINE_ROTATE=piece, DEST_SYNC=caller","result":"115 passed 9 skipped","ts":"2026-12-10T02:03:13+00:00"}
+{"event":"test_run","status":"pass","what":"R4 final","result":"golden slice 248/248, ring mock 72/72, unit 115/115; mm-only 83.4->79.0, full flat 157.0/161.9; full sync parked (STREAM +3.8%); C=4 worse; bf16 DEST probe = fp32","ts":"2026-12-10T02:47:29+00:00"}

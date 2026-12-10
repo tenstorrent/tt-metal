@@ -235,3 +235,59 @@
     two 1×3 subblocks (A unpacked per subblock, 3-wide matmul_block calls). Full-sync DEST (8 fp32 tiles) makes it
     one 2×3 subblock. Prediction: matmul-only 83.4 → ~76–78 µs; the full op moves only by the first-piece matmul
     latency (it is transport-bound: transport-only 120.1 µs), so ≤ 2 µs.
+- What was done (one dispatch, no SUPPORTED change; both levers are live knobs in the program descriptor):
+  1. **Line rotation** (`LINE_ROTATE = "piece"`; `"none"` = the old split, `_PLAN_OVERRIDES["line_rotate"]`).
+     Piece (owner, ch) gives line idx the strip `(idx + owner·C + ch) % lines` of the ceil split. The short
+     remainder strip then moves to a different line for each piece, instead of staying on the last line for all of
+     them. Only on an axis whose operand is STREAMed (a resident A slab / STEP W window must keep its rows / cols
+     across items). The rotation is carried in the item word (bits 16–23: M | N << 4) and in the port unit word
+     (bits 8–15), and applied by the one `mrs::line_extent` / `line_offset` (host twin `_piece_rot`). It is the
+     same on every chip, so landing tiles still match their upstream core. Flagged shape: busiest core 48 → 46
+     tiles.
+  2. **DEST sync knob** (`DEST_SYNC`, `plan.full_sync` → `plan.sb_limit` 4 / 8, the single source for compute,
+     writer and spill sizing). It is **parked at `"caller"`** (the caller's dst_full_sync_en, half sync by default:
+     the same as before), because full sync regresses the K-blocked STREAM guard (see below).
+- Measured (eval/ccl_perf harness, flagged-shape Linear G = 4 stand-in, 5 experiments, fastest / slowest; raw JSON in
+  perf/r4/):
+
+  | Variant | matmul only (no_xfer,no_read) | full |
+  |---|---|---|
+  | R3 final (base) | 83.39 / 83.67 | 156.78 / 162.43 |
+  | DEST full sync (2×3 = one subblock) | 83.74 / 84.01 (flat) | 156.49 / 161.25 (flat) |
+  | **line rotation (kept)** | **79.04 / 79.39** | 156.96 / 161.92 (flat; compare: +0.2 / −0.9 µs, 0.1%) |
+  | rotation + C = 4 | 82.04 | 199.16 / 202.93 (worse) |
+  | probe: rotation + bf16 DEST (fp32 floor off; not kept) | 79.02 (= fp32) | — |
+
+  Full op: fastest **156.96 µs = 2.54× SOL 61.8 µs, measured − SOL = 95.2 µs** (unchanged; it is transport-bound).
+  Matmul stage: 83.4 → **79.0 µs = 1.28× its SOL 61.8 µs** (−4.4 µs, −5.2%).
+  - Guard set (fresh half-sync base → rotation, fastest / slowest, µs): 640×3072×7168 HiFi3 Linear
+    222.2 / 228.1 → **215.7 / 220.1** (−3%); MiMo 2048×2048×4096 sd −2 275.5 / 293.2 → 275.6 / 293.2 (flat;
+    W is resident in −2 so only the M axis rotates); STREAM 2560×8448×7168 1851.7 / 1940 → 1850.9 / 1970 (fastest
+    flat; that shape's slowest chip has a 11–35 µs stdev across runs). DEST full sync on the same set: HiFi3 flat,
+    MiMo 277.4 / 284.1 (fastest +0.7%, slowest −3%), **STREAM 1921.4 (+3.8%)**: with K-blocks every block packs
+    the fp32 spill, and full sync serializes that pack with the math. So the knob stays parked.
+  - Prediction vs device: the subblock prediction (83.4 → 76–78) was wrong. The matmul already runs at its
+    whole-tile cycle count: 48 tiles × Kt 64 × 32 cycles = 72.8 µs, plus the ~9.2 µs scaffolding floor measured in R2
+    (≈ 82 µs vs 83.4 measured). Subblock shape is not a cost here. The tiling arithmetic predicted −4.2% (48 → 46
+    tiles) and the device measured −5.2%. The calculator ranked C1/C4 behind or tied (no subblock or rotation in its
+    model). On device, C = 4 is worse once transport is included (smaller packets on the binding link) and also in
+    the matmul alone (+3 µs per-piece overhead).
+  - Not built: spare strip cells as matmul cores (calc: C2 98.4 = idle, C4 97.3 tie; on the tile grid 3 spare
+    cells per half can only take whole piece rows/cols, and any cut that lowers the rectangle's max leaves ≥ 27 tiles
+    per spare cell, above the 6 / 4 they would relieve). R4 adder cores: the bf16-DEST probe shows the fp32 floor
+    costs 0 µs in the matmul, so the condition the refinement set for them is not met.
+- Accuracy achieved: datapath unchanged (the same tiles, the same fp32 DEST adds; only which core computes which
+  strip changed). Unit suite 115/115 incl. the precision baseline (PCC ≥ 0.99999, relative RMS 0.0030–0.0051 on
+  [256×512×512, 512×1024×2048, 640×2048×7168, 640×8448×7168]).
+- Golden test progress: targeted slice 248/248 (every test_golden cell of 640×2048×7168, 2048×2048×4096,
+  640×3072×7168 + test_regression, bit-identical repeats) and test_ring_mock 72/72 (640×2048×7168, 2048×2048×4096,
+  640×1536×…). The full suite is the harness's run.
+- Issues encountered: the first rotation draft rotated both axes unconditionally. That would have moved a
+  resident A slab's rows between items (−1, CALL A), so it was restricted to STREAMed operands before any run.
+- Tests added: none (the unit suite and the ring mock run the rotated split on every STREAM-W case; "none" restores
+  the old split).
+- Bottleneck now: the full op is still transport-bound (transport only ≈ 120 µs, Line edge link ~28 GB/s, R3). The
+  matmul stage is at its whole-tile floor: 46 tiles × 64 × 32 cycles = 69.8 µs plus ~9 µs of scaffolding. To go
+  further it needs fewer tiles on the busiest core (46 vs 44.8 mean, or 42.3 with all 106 cells), i.e. sub-line
+  (non-rectangular) work splits, or a smaller fixed floor (per-window credit handshakes). Neither moves the full op
+  while the link binds, so the next round should work the transport (14 KiB packets, FABRIC_1D on Line).
