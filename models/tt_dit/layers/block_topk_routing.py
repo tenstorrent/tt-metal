@@ -18,7 +18,8 @@ run two phases on every core but the senders:
 * route, once every pool writer has signalled a program-wide barrier: shards are scored as they arrive, this device's
   first; per (head, 32 local Q blocks): fp32 scores against every global block, a running top-k over the candidate
   columns, the k-th value, the uint32 block mask and, optionally, the coarse attention output
-  ``softmax(Q̄ K̄ᵀ / sqrt(D)) V̄`` per block.
+  ``softmax(Q̄ K̄ᵀ / sqrt(D)) V̄`` per block. The unit's scores stay in L1 for the later passes when they fit beside
+  the sort buffer; otherwise every pass recomputes them from K, bit for bit.
 
 Global padded block ``s * nb_pad + b`` is block ``b`` of shard ``s``. A scored Q block keeps every candidate block
 whose fp32 score reaches its k-th largest candidate score (ties at the k-th value are all kept) plus every exempt
@@ -57,6 +58,8 @@ DENSE = 2.0**102
 SENTINEL = -(2.0**126)
 MASK_PAGE_TILES = 8
 KTH_INDEX_WORDS = 16
+# Column tiles per batch of score tiles (the compute kernel's SCORE_BATCH).
+SCORE_BATCH = 8
 N_CONST_TILES = 3 + TILE
 L1_CB_BUDGET = 1_300_000
 
@@ -384,6 +387,63 @@ class BlockTopKRouting:
         assert n < nx and ny > 1, (n, nx, ny)
         return [ttnn.CoreCoord(x, ny - 1) for x in range(nx - n, nx)]
 
+    def _cb_sizes(self, coarse: bool, resident: bool, pc: int) -> list[tuple]:
+        """(index, tiles, dtype) of the tile circular buffers on the pool and route cores. The unit's score tiles are
+        all resident, or one batch at a time when every pass recomputes them. p = exp(...) is produced and consumed in
+        chunks of ``pc`` column tiles; between chunks, and between the streamed row max's batches, partial sums spill
+        to cb 6 (on the senders, cb 6 is their packet buffer)."""
+        DT, NBGT = self.head_dim // TILE, self.n_blocks_pad // TILE
+        bf16, f32 = ttnn.bfloat16, ttnn.float32
+        sizes = [
+            (0, DT, bf16),
+            (1, 2 * DT, bf16),
+            (2, N_CONST_TILES, bf16),
+            (7, 2, f32),
+            (8, 2, f32),
+            (9, 1, f32),
+            (19, 1, f32),
+            (20, 1, f32),
+            (24, NBGT if resident else SCORE_BATCH, f32),
+            (25, self.kt, f32),
+            (26, 1, f32),
+            (28, 1, f32),
+        ]
+        if coarse:
+            sizes += [(10, 2, f32), (11, 2 * DT, bf16), (12, 1, f32), (13, 1, f32), (14, 1, f32), (15, 1, f32)]
+            sizes += [(17, 2 * DT, bf16), (18, 1, f32), (22, DT, bf16), (29, pc, f32)]
+            if pc < NBGT or not resident:
+                sizes.append((6, DT + 1, f32))
+        # The pool phase's buffers: data, pooling tiles, zero tile, full-block pooling table, output.
+        sizes += [(3, 3 * 4 * DT, bf16), (4, 3 * 4, bf16), (5, 1, bf16), (27, 32, bf16), (30, 2 * DT, bf16)]
+        return sizes
+
+    def _flag_bytes(self) -> int:
+        """The senders' page (block_pool_units.hpp SenderPage): the per-unit completion flags, the page's address in
+        its own 16 B word, then for the queue one request word and one 16 B reply word per pool core."""
+        nx, ny, _ = self._cores()
+        ncores = nx * ny - 2 * self.num_links
+        kv_units = 2 * self.num_heads * (self.nb_pad // TILE)
+        return (_round_up(kv_units, 4) + 4 + _round_up(ncores, 4) + 4 * ncores) * 4
+
+    def _l1_plan(self, coarse: bool) -> tuple[bool, int, int]:
+        """Whether the score tiles stay resident, the p chunk and the pool and route cores' L1 bytes: resident scores
+        with the widest chunk that fits ``L1_CB_BUDGET``, else streamed scores (recomputed per pass, bit for bit)."""
+        NBGT, MC = self.n_blocks_pad // TILE, min(MASK_PAGE_TILES, self.n_blocks_pad // TILE)
+        # The claimed units' pages and the end page.
+        units_bytes = (3 * self.num_heads * (self.nb_pad // TILE) + 1) * 16
+        fixed = 2 * TILE * MC * TILE * 4 + KTH_INDEX_WORDS * 4 + self.nb_pad * 4 + units_bytes + self._flag_bytes()
+
+        def total(resident: bool, pc: int) -> int:
+            tile_bytes = {ttnn.float32: TILE_BYTES_FP32, ttnn.bfloat16: TILE_BYTES_BF16}
+            return fixed + sum(n * tile_bytes[dt] for _, n, dt in self._cb_sizes(coarse, resident, pc))
+
+        plans = [(resident, pc) for resident in (True, False) for pc in range(NBGT, 0, -4) if NBGT % pc == 0]
+        resident, pc = next((p for p in plans if total(*p) <= L1_CB_BUDGET), plans[-1])
+        need = total(resident, pc)
+        if need > L1_CB_BUDGET:
+            raise ValueError(f"block_topk_route circular buffers need {need} B of L1 (> {L1_CB_BUDGET})")
+        return resident, pc, need
+
     def _programs(
         self,
         x: ttnn.Tensor,
@@ -412,58 +472,18 @@ class BlockTopKRouting:
         send_cores = ttnn.CoreRangeSet([ttnn.CoreRange(senders[0], senders[-1])])
         ncores = nx * ny - len(senders)
         units = H * NBPT
-        pool_units, kv_units = 3 * H * NBPT, 2 * H * NBPT
+        pool_units = 3 * H * NBPT
         scale = _f32_bits(1.0 / math.sqrt(D))
         pool_ct = [H, RT, DT, NBPT, nx, ny, pool_units, ncores, NBGT]
         ins = self._route_inputs(q_bar, kv_g)
         outs = [mask, coarse_out, self.kth_index.value]
         bf16, f32 = ttnn.bfloat16, ttnn.float32
         mask_page = TILE * MC * TILE * 4
-        sizes = [
-            (0, DT, bf16),
-            (1, 2 * DT, bf16),
-            (2, N_CONST_TILES, bf16),
-            (7, 2, f32),
-            (8, 2, f32),
-            (9, 1, f32),
-            (19, 1, f32),
-            (20, 1, f32),
-            (24, NBGT, f32),
-            (25, KT, f32),
-            (26, 1, f32),
-            (28, 1, f32),
-        ]
-        if coarse:
-            sizes += [(10, 2, f32), (11, 2 * DT, bf16), (12, 1, f32), (13, 1, f32), (14, 1, f32), (15, 1, f32)]
-            sizes += [(17, 2 * DT, bf16), (18, 1, f32), (22, DT, bf16)]
-        # The pool phase's buffers: data, pooling tiles, zero tile, full-block pooling table, output.
-        sizes += [(3, 3 * 4 * DT, bf16), (4, 3 * 4, bf16), (5, 1, bf16), (27, 32, bf16), (30, 2 * DT, bf16)]
-
-        # p = exp(...) is produced and consumed in chunks of PC column tiles; between chunks the DT + 1 partial
-        # sums spill to cb 6 (on the senders, cb 6 is their packet buffer).
-        def chunk_sizes(pc: int) -> list[tuple]:
-            if not coarse:
-                return []
-            return [(29, pc, f32)] + ([(6, DT + 1, f32)] if pc < NBGT else [])
-
-        # The claimed units' pages and the end page.
-        units_bytes = (pool_units + 1) * 16
-        # The senders' page (block_pool_units.hpp SenderPage): the per-unit completion flags, the page's address in its
-        # own 16 B word, then for the queue one request word and one 16 B reply word per pool core.
-        flag_bytes = (_round_up(kv_units, 4) + 4 + _round_up(ncores, 4) + 4 * ncores) * 4
-
-        def total(pc: int) -> int:
-            cb_bytes = sum(
-                n * (TILE_BYTES_FP32 if dt == f32 else TILE_BYTES_BF16) for _, n, dt in sizes + chunk_sizes(pc)
-            )
-            return cb_bytes + 2 * mask_page + KTH_INDEX_WORDS * 4 + self.nb_pad * 4 + units_bytes + flag_bytes
-
-        chunks = [pc for pc in range(NBGT, 0, -4) if NBGT % pc == 0]
-        PC = next((pc for pc in chunks if total(pc) <= L1_CB_BUDGET), chunks[-1])
-        if total(PC) > L1_CB_BUDGET:
-            raise ValueError(f"block_topk_route circular buffers need {total(PC)} B of L1 (> {L1_CB_BUDGET})")
-        sizes += chunk_sizes(PC)
-        ct = [H, NBPT, NBGT, DT, KT, MC, nx, ny, units, int(coarse), scale, RT, PC, ncores, int(self.force_diagonal)]
+        resident, PC, _ = self._l1_plan(coarse)
+        sizes = self._cb_sizes(coarse, resident, PC)
+        flag_bytes = self._flag_bytes()
+        ct = [H, NBPT, NBGT, DT, KT, MC, nx, ny, units, int(coarse), scale, RT, PC, ncores]
+        ct += [int(self.force_diagonal), int(resident)]
         reader_ct = ct + self._accessor_args(*ins) + pool_ct + self._accessor_args(x, x, x, self.pool_counts.value)
         writer_ct = ct + self._accessor_args(*outs) + pool_ct + self._accessor_args(q_bar, kv_g)
         cbs = [self._cb(i, n, cores, TILE_BYTES_FP32 if dt == f32 else TILE_BYTES_BF16, dt) for i, n, dt in sizes]
@@ -477,7 +497,7 @@ class BlockTopKRouting:
         cbs.append(self._cb(3, 1, send_cores, flag_bytes, ttnn.uint32))
         config = self._compute_config(full_sync=True)
         # Exact fp32 copies and transposes for every tile the selection reads (scores, sort buffers, biases) and for
-        # the reloaded coarse partial sums.
+        # the reloaded coarse partial sums and row max.
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for i in (6, 7, 8, 9, 19, 20, 24, 25, 26, 28):
             modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32

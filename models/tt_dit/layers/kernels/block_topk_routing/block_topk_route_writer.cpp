@@ -13,7 +13,7 @@
 // columns h * DT + n of coarse_out [1, 1, rows, H * D]. With DIAGONAL, every Q block 32 it + r also keeps
 // its own block: this device's shard is first in the column order, so that is word r of column c = it.
 //
-// Compile-time args: 0..14 as the compute kernel, then TensorAccessorArgs of block_mask, coarse_out and kth_index, then
+// Compile-time args: 0..15 as the compute kernel, then TensorAccessorArgs of block_mask, coarse_out and kth_index, then
 // the pool writer's.
 // Common runtime args: 0 block_mask address, 1 coarse_out address, 2 kth_index address, then the S shards in column
 // order, noc x, y of the gate core (0, 0), then the pool writer's.
@@ -52,7 +52,7 @@ void kernel_main() {
     constexpr uint32_t NB = (RT + 1) / 2;
     constexpr uint32_t NCORES = get_compile_time_arg_val(13);
     constexpr bool DIAGONAL = get_compile_time_arg_val(14) == 1;
-    constexpr auto mask_args = TensorAccessorArgs<15>();
+    constexpr auto mask_args = TensorAccessorArgs<16>();
     constexpr auto co_args = TensorAccessorArgs<mask_args.next_compile_time_args_offset()>();
     constexpr auto kidx_args = TensorAccessorArgs<co_args.next_compile_time_args_offset()>();
     constexpr uint32_t ROW_BYTES = MC * 32 * 4;
