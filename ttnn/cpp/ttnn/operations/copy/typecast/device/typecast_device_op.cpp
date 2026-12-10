@@ -202,16 +202,9 @@ ttsl::hash::hash_t TypecastDeviceOperation::compute_program_hash(
     const auto& input = tensor_args.input;
     if (!typecast_rm_chunked_is_shape_free(args, tensor_args)) {
         // The flag stays out of the full hash. Where it has no effect, the
-        // program is the same either way. A new field must be copied here too.
-        static_assert(reflect::size<TypecastParams>() == 8);
-        const TypecastParams without_flag{
-            .input_dtype = args.input_dtype,
-            .output_dtype = args.output_dtype,
-            .output_memory_config = args.output_memory_config,
-            .fp32_dest_acc_en = args.fp32_dest_acc_en,
-            .preserve_fp32_precision = args.preserve_fp32_precision,
-            .bfp8_pack_precise = args.bfp8_pack_precise,
-            .sub_core_grids = args.sub_core_grids};
+        // program is the same either way.
+        TypecastParams without_flag = args;
+        without_flag.runtime_shapes = false;
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<TypecastDeviceOperation>, without_flag, tensor_args);
     }
