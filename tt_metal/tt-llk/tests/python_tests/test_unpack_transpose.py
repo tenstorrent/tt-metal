@@ -40,10 +40,12 @@ UNPACK_TRANSPOSE_SWEEP = {
     ),
     "unpack_transpose_faces": [Transpose.No, Transpose.Yes],
     "unpack_transpose_within_face": [Transpose.No, Transpose.Yes],
-    # One half-Dest section of 16-bit tiles (8 tiles), the tile count Quasar perf runs.
+    # 8 tiles fill one half-Dest section (the Quasar perf tile count); 16 tiles
+    # span two sections, so packing the second block is checked against the golden.
     "input_dimensions": generate_perf_input_dimensions(
         DestAccumulation.No, DestSync.Half
-    )[:1],
+    )[:1]
+    + [[128, 128]],
     # Tiles between unpack_A_init calls: 0 inits once, 1 before every tile, 2 before every other tile.
     "unpack_reinit_period": [0, 1, 2],
 }
