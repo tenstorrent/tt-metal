@@ -21,7 +21,8 @@ import ttml
 from ttml.common.utils import permute_proj_rows, resolve_padded_load_shape, unpermute_proj_rows
 
 from .. import WeightTyingType
-from ..hf import BlockTransform, HfTensor, HfTensors, export_hf, export_hf_from_checkpoint
+from ..hf_layout import BlockTransform, HfTensor, HfTensors
+from ttml.export import export_hf, export_hf_from_checkpoint
 from . import Llama, LlamaConfig, compute_swiglu_intermediate_size
 
 # TTML stores a weight as 4-D (1, 1, out_features, in_features).
@@ -453,8 +454,8 @@ def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None)
     return {
         rule.param: HfTensors(
             tuple(HfTensor(_hf_name(source), shapes[source]) for source in rule.sources),
-            transform=rule.transform,
-            inverse=rule.inverse,
+            from_hf=rule.transform,
+            to_hf=rule.inverse,
         )
         for rule in _rules(config, names)
     }
@@ -470,7 +471,7 @@ def export_hf_model(
     """Write *model* as a HuggingFace Llama model directory, the inverse of ``load_from_safetensors``.
 
     q/k rows are permuted back, fused parameters split, vocab padding dropped, and a tied embedding written once; the
-    files are laid out by ``ttml.models.hf.export_hf``, which has the arguments and what it raises. The model may be
+    files are laid out by ``ttml.export.export_hf``, which has the arguments and what it raises. The model may be
     sharded over DP, FSDP or TP: each parameter is gathered and put in canonical layout first. A parameter with no HF
     tensor to write it to (an attention bias) fails the export instead of being dropped.
     """
@@ -486,7 +487,7 @@ def export_hf_checkpoint(
     dtype: np.dtype | type | None = None,
 ) -> Path:
     """Write the Llama in the dcp checkpoint at *ckpt_dir*, built from *config*, as a HuggingFace model directory,
-    on the host with no device (``ttml.models.hf.export_hf_from_checkpoint``)."""
+    on the host with no device (``ttml.export.export_hf_from_checkpoint``)."""
     return export_hf_from_checkpoint(
         ckpt_dir, lambda names: hf_layout(config, names), out_dir, hf_source_dir, max_shard_size, dtype
     )
