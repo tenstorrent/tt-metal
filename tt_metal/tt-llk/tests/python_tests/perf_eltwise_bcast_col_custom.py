@@ -26,6 +26,8 @@ from test_eltwise_bcast_col_custom import (
         ]
     ),
     mathop=[MathOperation.Elwsub, MathOperation.Elwmul],
+    # Narrowed to dest_acc=No, which measures every ct_dim; the functional dest_acc=Yes points
+    # (ct_dim <= 4) are correctness coverage only.
     dest_acc=[DestAccumulation.No],
     math_fidelity=ALL_MATH_FIDELITIES,
     broadcast_type=[BroadcastType.Column],
