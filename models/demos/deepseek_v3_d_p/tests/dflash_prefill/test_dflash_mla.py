@@ -292,7 +292,10 @@ def test_dflash_mla_k31_4x4_perf(mesh_device, device_params, num_links, chunk_gl
     mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_shape, dims=(2, 3))
 
     def _time_traced(step_fn, warmup=5, iters=20):
-        step_fn()
+        # Two eager warmup calls before capture: call 1 allocates persistent buffers (_reduced_accum,
+        # _tap_scratch, _target_hidden_gathered); call 2 compiles the steady-state in-place (out=) programs.
+        for _ in range(2):
+            step_fn()
         ttnn.synchronize_device(mesh_device)
         tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
         step_fn()
