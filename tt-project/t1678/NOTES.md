@@ -104,7 +104,7 @@ Next step at the wake:
    "..." -- bash tt-project/t1678/chainref1678.sh` (about 125 min at 24 threads), move the device samples (E, B00..B49,
    R*, layout files) to yyz2-c31u02 through the project host, run `cmpblk1678.py` there at nice 19, read the rule.
 
-## Run 6461 (20:50 EST 12-09): job A read; step 4 prepared, waits for yyz2-c31u02
+## Run 6461 (20:35 EST 12-09): job A read; step 4 prepared, waits for yyz2-c31u02
 
 Job A (the one device job so far, c1210-0117-1 on yyz2-d30u08, 20:19-20:22 EST 12-09, rc 0, device closed):
 `RESULT1678 S=ok O=ok twinS=equal`. Results fetched to `/home/smarton/fasth3/data/t1678/jobA/` (rows.json).
@@ -129,9 +129,9 @@ Done in this run:
   wait for the pause, chainref1678.sh, the samples to c31u02, the wait for ref/DONE, cmpblk1678.py there, the table
   to `/home/smarton/fasth3/data/t1678/blk/blk1678.json` and `.txt`). Markers in `/home/smarton/fasth3/data/t1678/chainall/`.
 - `chainall1678.sh pull` runs detached as `pull1678b` (run 6461): E, B00..B49, R*, layout files and meta.json of both
-  arms from yyz2-d30u08, in holds of its lane lock of at most 4 min (at 20:50 EST it queued behind task 1679's chain).
+  arms from yyz2-d30u08, in holds of its lane lock of at most 4 min (at 20:33 EST it was queued behind task 1679's chain).
   It touches no other box. Not needed for the next step: `all` resumes it.
-- `probe-go1678.sh`: exit 0 once c31u02's lock is no longer paused, or after 03:00 EST 12-10.
+- `probe-go1678.sh`: exit 0 once c31u02's lock is no longer paused, or after 01:00 EST 12-10 (the retry time the coordinator named).
 
 ### Next step (exactly)
 1. Read the coordinator's update (`ttp steer`): Quad's back note for yyz2-c31u02. Run
