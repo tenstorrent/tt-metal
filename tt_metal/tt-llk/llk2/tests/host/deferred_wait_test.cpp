@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 #if defined(DEVICE_OPS)
 // ckernel_globals.h declares it extern; the unpack context unpack.h flips (a kernel defines it).
@@ -89,6 +90,9 @@ inline constexpr bool has_address<T, std::void_t<decltype(std::declval<const T&>
 // The handle: not a Tensor, no address, the unpackers' L1 spec of x_spec's shape.
 static_assert(is_deferred_front<Handle> && !std::is_same_v<Handle, Tensor<Handle::spec>>);
 static_assert(!has_address<Handle> && has_address<Tensor<x_spec>>, "a handle gives no address");
+// Move-only: one handle per wait.
+static_assert(!std::is_copy_constructible_v<Handle> && !std::is_copy_assignable_v<Handle>, "a handle is not copied");
+static_assert(std::is_move_constructible_v<Handle> && !std::is_move_assignable_v<Handle>, "a handle is moved into a new one");
 static_assert(Handle::spec.storage == Storage::L1 && Handle::spec.thread == Thread::Unpack && Handle::spec.shape.sizes[TileX] == 2);
 // The ops' deferred overloads: on when some operand is a handle and every one is a Tensor or a handle.
 template <class... T>
@@ -235,6 +239,18 @@ namespace
 #else
 #error "case 22 needs DEVICE_OPS"
 #endif
+#elif EXPECT_FAIL == 23
+    const auto copy = h; // a second handle for the same wait
+    static_cast<void>(copy);
+#elif EXPECT_FAIL == 24
+    auto other = wait_front_deferred<x_spec>(buffer);
+    other      = h; // copy assignment
+#elif EXPECT_FAIL == 25
+    auto other = wait_front_deferred<x_spec>(buffer);
+    auto moved = wait_front_deferred<x_spec>(buffer);
+    other      = std::move(moved); // move assignment: other's pending pages would be dropped
+#elif EXPECT_FAIL == 26
+    [](auto by_value) { static_cast<void>(by_value); }(h); // passed by value: a copy
 #else
 #error "EXPECT_FAIL: no such case"
 #endif
@@ -275,6 +291,26 @@ int main()
         failed += in.waits != 0 || detail::operand_tensor(h).count != 3;
         release(h);
         failed += in.waits != 1 || in.waited != 3 || in.popped != 3;
+    }
+    // Moved: the new handle waits and pops; the moved-from one is empty, and an op's arrive on it or its release is an
+    // LLK_ASSERT that does nothing else.
+    {
+        Buffer in;
+        auto h                 = wait_front_deferred<x_spec>(in);
+        const int asserts      = llk_assert_failures;
+        auto moved             = std::move(h);
+        detail::arrive(moved); // waited before the move or after: the record moves with the pages
+        detail::arrive(h);
+        release(h);
+        failed += llk_assert_failures != asserts + 2 || in.waits != 1 || in.pops != 0;
+        release(moved);
+        failed += in.waits != 1 || in.pops != 1 || in.popped != 2 || llk_assert_failures != asserts + 2;
+        // Moved after an op waited: the new handle does not wait again.
+        auto w = wait_front_deferred<x_spec>(in);
+        detail::arrive(w);
+        auto w2 = std::move(w);
+        release(w2);
+        failed += in.waits != 2 || in.pops != 2 || llk_assert_failures != asserts + 2;
     }
     // A Tensor operand: arrive is nothing.
     {

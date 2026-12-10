@@ -13,7 +13,8 @@ LLK 2.0 deferred waits (``llk2/inc/common/compute_api/deferred.h``:
   give for Tensors.
 - Each ``-DEXPECT_FAIL=<n>`` case is refused with the message that says why: the
   handle's data from the RISC side (address, read_value), its views, the forms not
-  ported, an op that takes no handle.
+  ported, an op that takes no handle, and copying or assigning a handle (it is move-only;
+  a moved-from handle used by an op or released is an LLK_ASSERT, checked in the host run).
 - The order in the code: the unpack thread's build of add with handles issues the
   unpack configure, then the waits, then the first UNPACR; with ``wait_front`` the
   waits come first.
@@ -108,6 +109,10 @@ _MUST_NOT_COMPILE = {
     20: "conversion from",
     21: "no matching function for call to 'pack(",
     22: "no matching function for call to 'add(",
+    23: "use of deleted function",  # copy construction
+    24: "use of deleted function",  # copy assignment
+    25: "use of deleted function",  # move assignment
+    26: "use of deleted function",  # passed by value
 }
 _DEVICE_ONLY = {21, 22}
 

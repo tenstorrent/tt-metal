@@ -27,6 +27,9 @@
 //
 // Not ported: the conditional form (`when`), peek forms, an AbsentBuffer (use wait_front there), views of a handle.
 //
+// A handle is move-only (copy and assignment refused at compile time): one handle per wait. Moving leaves the source
+// empty; an op on an empty handle, or its release, is an LLK_ASSERT (no compile-time check can follow a move).
+//
 // The ops' part is compute_api/deferred_ops.h (device only); this file also compiles on the host (tests/host).
 
 #pragma once
@@ -51,11 +54,27 @@ struct DeferredAccess;
 
 /// An input tensor of spec S at the front of a Buffer whose wait has not been done yet: wait_front_deferred. It holds
 /// what the op needs once the pages are there, and nothing a kernel can read data through.
+///
+/// Move-only: one handle per wait, so the pages are waited for once and popped once. Copying is refused (a copy would
+/// carry its own "waited" record and wait again); so is assignment (it would drop the target's pending pages). A
+/// moved-from handle is empty (no buffer): an op on it or its release is an LLK_ASSERT and does nothing else; the
+/// handle it was moved into waits and pops.
 template <const Spec& S, class Buffer>
 class DeferredFront
 {
 public:
     static constexpr const auto& spec = S; ///< the spec of the tensor it stands for (the unpackers')
+
+    DeferredFront(const DeferredFront&)            = delete; ///< one handle per wait: move it instead
+    DeferredFront& operator=(const DeferredFront&) = delete;
+    DeferredFront& operator=(DeferredFront&&)      = delete; ///< would drop the target's pending pages
+
+    /// Takes over other's pages (waited or not); other is left empty.
+    constexpr DeferredFront(DeferredFront&& other) : tensor_(other.tensor_), buffer_(other.buffer_), pages_(other.pages_), waited_(other.waited_)
+    {
+        other.buffer_ = nullptr;
+        other.pages_  = 0;
+    }
 
 private:
     using Inner = Tensor<S>; // the tensor the op reads once the pages are there: NoRelease, the handle releases
@@ -109,23 +128,39 @@ struct DeferredAccess
         return h.tensor_;
     }
 
-    /// Waits for the handle's pages, once per handle.
+    /// Whether h holds pages (it was not moved from).
+    template <const Spec& S, class Buffer>
+    static constexpr bool holds(const DeferredFront<S, Buffer>& h)
+    {
+        return h.buffer_ != nullptr;
+    }
+
+    /// Waits for the handle's pages, once per handle. A moved-from handle: LLK_ASSERT, nothing else.
     template <const Spec& S, class Buffer>
     static inline __attribute__((always_inline)) void wait(const DeferredFront<S, Buffer>& h)
     {
-        if (!h.waited_)
+        LLK_ASSERT(holds(h), "a deferred handle used by an op after it was moved from");
+        if (holds(h) && !h.waited_)
         {
             h.buffer_->wait_front(h.pages_);
             h.waited_ = true;
         }
     }
 
-    /// Pops the handle's pages, after waiting for them if nothing has.
+    /// Pops the handle's pages, after waiting for them if nothing has. A moved-from handle: LLK_ASSERT, nothing else.
     template <const Spec& S, class Buffer>
     static inline __attribute__((always_inline)) void release(const DeferredFront<S, Buffer>& h)
     {
-        wait(h);
-        h.buffer_->pop_front(h.pages_);
+        LLK_ASSERT(holds(h), "a deferred handle released after it was moved from");
+        if (holds(h))
+        {
+            if (!h.waited_)
+            {
+                h.buffer_->wait_front(h.pages_);
+                h.waited_ = true;
+            }
+            h.buffer_->pop_front(h.pages_);
+        }
     }
 };
 
