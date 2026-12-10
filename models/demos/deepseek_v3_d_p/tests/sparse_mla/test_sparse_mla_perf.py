@@ -65,21 +65,15 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 MODES = ("untraced", "traced")
 # Host time of one chunk forward through device synchronization, in ms, per case: (warm untraced, warm traced, long
 # untraced, long traced), run as the CI jobs run them (LOGURU_LEVEL=ERROR, one pytest process per
-# model). Each run's measurement is the fastest untraced sample and the traced replay; a value averages its source
-# runs. Galaxy 4x4: the tray-half stage on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg.
-# Galaxy 4x4 subtorus: GLM-5.3 on the GLM chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a
-# subtorus-cabled Galaxy. GLM-5.3 Galaxy and Galaxy 4x4 subtorus, and K3.1 Galaxy 4x4: mean of CI runs on the SC1
-# high-power legs; K3.1 Galaxy: one such run. GLM-5.3 Galaxy 4x4 and K3.1 Galaxy 4x4 subtorus: estimates scaled from
-# one Galaxy. LoudBox: estimates from a dev LoudBox, scaled by the K3.1 CI / dev LoudBox ratio per mode (1.02 untraced,
-# 1.04 traced). K3.1 Galaxy 4x4 is the mean of two CI hosts with SP on mesh axis 0. The other Galaxy 4x4 and Galaxy 4x4
-# subtorus values were taken with SP on mesh axis 1; the boxes now run SP on axis 0 and those values are due a
-# re-centre from CI. GLM-5.3 Galaxy long traced, GLM-5.3 shared-layer Galaxy warm traced, every GLM-5.3 Galaxy 4x4
-# subtorus value and the shared-layer subtorus traced values: mean of two CI runs on two hosts with SP on mesh axis 0,
-# which read faster than the earlier centres.
+# model). Each run's measurement is the fastest untraced sample and the traced replay. Galaxy 4x4: the tray-half stage
+# on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg. Galaxy 4x4 subtorus: GLM-5.3 on the GLM
+# chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a subtorus-cabled Galaxy. GLM-5.3 Galaxy 4x4 and
+# K3.1 Galaxy 4x4 subtorus: estimates scaled from one Galaxy. LoudBox: estimates from a dev LoudBox, scaled by the
+# K3.1 CI / dev LoudBox ratio per mode (1.02 untraced, 1.04 traced).
 _TARGETS_MS = {
     "Galaxy": {
         "kimi_k3_1": (2.13, 1.76, 5.60, 5.26),
-        "glm_5_3": (2.37, 1.79, 5.98, 5.39),
+        "glm_5_3": (2.37, 1.73, 5.98, 5.39),
         "glm_5_3-no_indexer": (1.52, 1.11, 1.52, 1.16),
     },
     "Galaxy 4x4": {
@@ -111,8 +105,8 @@ MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untra
 REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
-        "L58-median": (2.51, 2.01, 6.27, 5.80),
-        "L42-max": (2.51, 2.02, 6.98, 6.52),
+        "L58-median": (2.51, 1.93, 6.27, 5.59),
+        "L42-max": (2.51, 2.02, 6.98, 6.29),
     },
     "glm_5_3-no_indexer": {
         "L58-median": (1.58, 1.19, 1.69, 1.23),
@@ -120,7 +114,7 @@ _REAL_TARGETS_MS = {
     },
     "kimi_k3_1": {
         "L31-median": (2.26, 1.96, 5.84, 5.53),
-        "L11-max": (2.38, 2.07, 5.99, 5.62),
+        "L11-max": (2.38, 1.99, 5.99, 5.62),
     },
 }
 PERF_TARGETS_MS = {
