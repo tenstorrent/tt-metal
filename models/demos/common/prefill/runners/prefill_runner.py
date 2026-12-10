@@ -1815,6 +1815,7 @@ def _write_model_descriptor(service_id: str, ack_shm_name: str) -> None:
         num_mtp_tokens=MTP_LEVELS,
         service_id=service_id,
         ack_shm_name=ack_shm_name,
+        media_mtp=ADAPTER.supports_media_mtp,
     )
     model_descriptor.write(path, doc)
     logger.info(f"[prefill] model descriptor -> {path}")

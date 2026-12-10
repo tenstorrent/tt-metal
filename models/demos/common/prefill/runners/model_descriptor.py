@@ -41,7 +41,10 @@ def prefill_descriptor(
     num_mtp_tokens: int,
     service_id: str,
     ack_shm_name: str,
+    media_mtp: bool = False,
 ) -> dict:
+    """media_mtp: the model's MTP drafts run on prompts with images (adapter supports_media_mtp); d-gen refuses an
+    image + MTP serving config without it."""
     return {
         "schema_version": SCHEMA_VERSION,
         "role": "prefill",
@@ -59,6 +62,7 @@ def prefill_descriptor(
             "sp_factor": sp_factor,
             "max_chunks_per_batch": max_chunks_per_batch,
             "num_mtp_tokens": num_mtp_tokens,
+            "media_mtp": bool(media_mtp),
         },
         "io": {"service_id": service_id, "ack_shm_name": ack_shm_name},
     }
