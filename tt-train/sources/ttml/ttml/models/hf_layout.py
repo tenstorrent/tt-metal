@@ -58,6 +58,8 @@ class HfTensors:
     def __post_init__(self) -> None:
         if not self.tensors:
             raise ValueError("HfTensors requires at least one HfTensor")
+        if len({t.name for t in self.tensors}) != len(self.tensors):
+            raise ValueError(f"{[t.name for t in self.tensors]}: duplicate HF tensor names in HfTensors")
         if (self.from_hf is None) != (self.to_hf is None):
             raise ValueError(f"{[t.name for t in self.tensors]}: from_hf and to_hf must both be set or both be None")
         if len({len(t.shape) for t in self.tensors}) > 1:
@@ -162,10 +164,11 @@ def check_fused_layout(name: str, held: HfTensors, transform: Any, tp_split: Seq
     except LayoutError as err:
         raise ValueError(f"{name}: its HF tensors ({names}) cannot split over {shards} TP shards: {err}") from None
     if transform != expected:
+        axis_label = "columns" if held.is_row_vector else "rows"
         raise ValueError(
-            f"{name}: dcp orders its rows as {transform.to_json()}, but the HF layout cuts them into {names} of "
-            f"{list(sizes)} rows, which over {shards} TP shards is {expected.to_json()}; the layer's fused_segments "
-            f"and the model's HF layout disagree"
+            f"{name}: dcp orders its {axis_label} as {transform.to_json()}, but the HF layout cuts them into {names} "
+            f"of {list(sizes)} {axis_label}, which over {shards} TP shards is {expected.to_json()}; the layer's "
+            f"fused_segments and the model's HF layout disagree"
         )
 
 

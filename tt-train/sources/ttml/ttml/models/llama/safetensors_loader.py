@@ -22,7 +22,6 @@ from ttml.common.utils import permute_proj_rows, resolve_padded_load_shape, unpe
 
 from .. import WeightTyingType
 from ..hf_layout import BlockTransform, HfTensor, HfTensors
-from ttml.export import export_hf, export_hf_from_checkpoint
 from . import Llama, LlamaConfig, compute_swiglu_intermediate_size
 
 # TTML stores a weight as 4-D (1, 1, out_features, in_features).
@@ -475,6 +474,8 @@ def export_hf_model(
     sharded over DP, FSDP or TP: each parameter is gathered and put in canonical layout first. A parameter with no HF
     tensor to write it to (an attention bias) fails the export instead of being dropped.
     """
+    from ttml.export import export_hf
+
     return export_hf(model, hf_layout(model.config, model.parameters()), out_dir, hf_source_dir, max_shard_size, dtype)
 
 
@@ -488,6 +489,8 @@ def export_hf_checkpoint(
 ) -> Path:
     """Write the Llama in the dcp checkpoint at *ckpt_dir*, built from *config*, as a HuggingFace model directory,
     on the host with no device (``ttml.export.export_hf_from_checkpoint``)."""
+    from ttml.export import export_hf_from_checkpoint
+
     return export_hf_from_checkpoint(
         ckpt_dir, lambda names: hf_layout(config, names), out_dir, hf_source_dir, max_shard_size, dtype
     )

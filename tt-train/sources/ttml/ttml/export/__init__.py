@@ -15,8 +15,6 @@ from .hf import (
     WEIGHTS_NAME,
     export_hf,
     export_hf_from_checkpoint,
-    to_hf,
-    to_hf_from_checkpoint,
     write_hf,
 )
 
@@ -26,7 +24,5 @@ __all__ = [
     "WEIGHTS_NAME",
     "export_hf",
     "export_hf_from_checkpoint",
-    "to_hf",
-    "to_hf_from_checkpoint",
     "write_hf",
 ]

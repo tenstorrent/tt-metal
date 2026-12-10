@@ -33,9 +33,10 @@ from ttml.models.llama import Llama, export_hf_checkpoint, export_hf_model, load
 pytestmark = pytest.mark.requires_device
 
 
-def test_fsdp_fp32_gathered_model_exports_fp32_without_downcasting(fsdp_mesh, tmp_path):
+def test_fsdp_fp32_gathered_model_refuses_until_resharded_then_exports_fp32(fsdp_mesh, tmp_path):
     """Under reshard_after_forward=False, a forward pass leaves FSDP modules holding BF16 gathered views while FP32
-    master shards sit in _cached_shards. export_hf must reshard first so dtype=None exports FP32, not BF16."""
+    master shards sit in _cached_shards. export_hf is a pure read and refuses until the caller reshards collectively,
+    then exports FP32 without downcasting."""
     source = tmp_path / "source"
     source.mkdir()
     hf = write_hf_checkpoint(source, hf_tensors(dtype=np.float32))
@@ -53,8 +54,16 @@ def test_fsdp_fp32_gathered_model_exports_fp32_without_downcasting(fsdp_mesh, tm
     ttml.autograd.AutoContext.get_instance().reset_graph()
     assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
 
-    export = export_hf_model(model, tmp_path / "export")
+    with pytest.raises(dcp.CheckpointError, match="reshard"):
+        export_hf_model(model, tmp_path / "export")
+    assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.UNSHARDED
+    assert not (tmp_path / "export").exists()
+
+    for block in model.blocks:
+        block.reshard()
     assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.SHARDED
+
+    export = export_hf_model(model, tmp_path / "export")
     assert_same_tensors(read_safetensors_dir(export), hf)
 
     dcp.save(str(tmp_path / "ckpt"), model=model)

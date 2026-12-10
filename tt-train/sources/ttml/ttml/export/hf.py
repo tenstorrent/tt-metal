@@ -10,9 +10,8 @@ identical across models: dtypes, sharding into ``model*.safetensors`` + ``model.
 ``save_pretrained`` lays them out, atomic replacement, and copying config and tokenizer files alongside.
 
 The parameters come in canonical layout (``ttml.distributed_checkpointing``): what a single-device, TP=1 model holds,
-without vocab padding. So the same writer exports a model trained with DP, FSDP or TP in-process (``export_hf`` /
-``to_hf``), and a dcp checkpoint on the host with no device (``export_hf_from_checkpoint`` /
-``to_hf_from_checkpoint``).
+without vocab padding. So the same writer exports a model trained with DP, FSDP or TP in-process (``export_hf``), and
+a dcp checkpoint on the host with no device (``export_hf_from_checkpoint``).
 """
 
 from __future__ import annotations
@@ -117,7 +116,7 @@ def write_hf(
             shapes[tensor.name] = tensor.shape
 
     out_path = Path(out_dir)
-    if out_path.exists() and not out_path.is_dir():
+    if (out_path.exists() or out_path.is_symlink()) and not out_path.is_dir():
         raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
     source_dir: Path | None = None
     if hf_source_dir is not None:
@@ -188,6 +187,9 @@ def write_hf(
                 [out_path / WEIGHTS_NAME, out_path / WEIGHTS_INDEX_NAME, *out_path.glob("model-*-of-*.safetensors")]
             )
         )
+        for candidate in [*(out_path / sf.name for sf in staged_files), *stale]:
+            if candidate.is_dir() and not candidate.is_symlink():
+                raise IsADirectoryError(f"cannot replace directory in out_dir with exported file: {candidate}")
         backup_path = staging_path / ".backup"
         backup_path.mkdir()
         backed_up: list[tuple[Path, Path]] = []
@@ -241,9 +243,9 @@ def export_hf(
             segments disagree with the HF tensors *layout* cuts it into (``check_fused_layout``).
     """
     from ttml.distributed_checkpointing import canonical_parameters
-    from ttml.distributed_checkpointing._state_dict import MODEL_PREFIX, collect_model, reshard_fsdp_modules
+    from ttml.distributed_checkpointing._state_dict import MODEL_PREFIX, check_fsdp_resharded, collect_model
 
-    reshard_fsdp_modules(model)
+    check_fsdp_resharded(model)
     parameters = model.parameters()
     _refuse_unmapped(parameters, layout)
     if missing := sorted(set(layout) - set(parameters)):
@@ -291,7 +293,7 @@ def export_hf_from_checkpoint(
         for key, entry in read_index(str(ckpt_dir)).entries.items()
         if key.startswith(MODEL_PREFIX) and entry.role == "param"
     }
-    resolved_layout = layout(params) if callable(layout) else layout
+    resolved_layout = layout(tuple(params)) if callable(layout) else layout
     _refuse_unmapped(params, resolved_layout)
     if missing := sorted(set(resolved_layout) - set(params)):
         raise RuntimeError(f"the checkpoint has no parameters {missing}")
@@ -309,16 +311,11 @@ def export_hf_from_checkpoint(
     return write_hf(iter_canonical(str(ckpt_dir)), ordered, out_dir, written, hf_source_dir, max_shard_size)
 
 
-to_hf = export_hf
-to_hf_from_checkpoint = export_hf_from_checkpoint
-
 __all__ = [
     "HF_CONFIG_FILES",
     "WEIGHTS_INDEX_NAME",
     "WEIGHTS_NAME",
     "export_hf",
     "export_hf_from_checkpoint",
-    "to_hf",
-    "to_hf_from_checkpoint",
     "write_hf",
 ]
