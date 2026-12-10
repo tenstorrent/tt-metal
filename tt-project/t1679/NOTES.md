@@ -89,3 +89,12 @@ Times are EST (America/Toronto). Run dir of the first run: tt-project/state/runs
 - tables arm `done` = phase 1 whole (every rung's tables bound or skipped, free memory after each) AND the top rung's forced run passed in phase 2. walk arm `done` = the tree's walk returned.
 - Chain (at most 3 started jobs): walk; walk again if the first only built a leaf; else tables; else walk. rc 0 or 7 or 255 -> next turn; other -> stop with log lines.
 - Next: write drive1679.py (from drive1667.py lines 21-233 + new wrappers), stage1679.sh, chain1679.sh; py_compile, bash -n, killscan; read-only box checks; ledger entry; `ttp detach t1679-chain`; `ttp obligation progress o569`; hand off waiting.
+
+## 20:17 EST state (7th compaction)
+- drive1679.py written (588 lines, py_compile OK, last line `# READY1679`): arms `walk` (the tree's own walk, one row
+  a rung) and `tables` (phase 1: every rung's tables bound, forced run ended before its first forward by `_TablesBound`
+  from `_before_step`; phase 2: the tree's own walk with all tables resident). Rows in `rungs.jsonl`, summary `arm.json`,
+  `done` holds the verdict line. Free DRAM (MB a bank) beside each row.
+- Left: fix job1679.sh header comment; stage1679.sh; chain1679.sh; bash -n + killscan; read-only box checks; ledger
+  entry; `ttp detach t1679-chain`; `ttp obligation progress o569`; hand off waiting.
+- 0 of 3 device jobs used; nothing written to any box yet.
