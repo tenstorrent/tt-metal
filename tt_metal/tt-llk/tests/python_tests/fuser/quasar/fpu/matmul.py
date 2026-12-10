@@ -42,7 +42,7 @@ class MatmulFpu(Fpu):
         src_a_shape = compute_unit.src_b.tile_shape.cpp_value
         src_a_format, src_b_format = fidelity_source_formats(compute_unit)
 
-        # MATH_ISOLATE runs no unpack: any non-first stage may have left SrcA/SrcB in another format (e.g. MOVD2A/B), see #69053.
+        # MATH_ISOLATE runs no unpack: any non-first stage may have left SrcA/SrcB in another format (e.g. MOVD2A/B).
         # A stage-1 matmul sharing an operation with a Src writer is not cleared (no Quasar yaml does this today).
         zero_src = (
             "ckernel::zerosrc();\n"
