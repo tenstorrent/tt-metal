@@ -180,26 +180,10 @@ def cached(build, name=None):
     return wrapper
 
 
-# The builders each aten_* operator calls (module, global name). aten_conv2d (NCHW), aten_group_norm and aten_layer_norm
-# keep their own plan caches; aten_reduce's build costs less than its key (the per-call plan object), so it builds.
+# The Python program-descriptor builders still in this tree (module, global name). Every other aten_* operator is
+# native C++ (ttnn.aten_*, its program cached by the device operation); aten_conv2d's NHWC core, which torch-tt
+# calls for 1-D convolutions, is Python.
 BUILDERS = [
-    ("aten_batch_norm.aten_batch_norm", "create_program_descriptor"),
-    ("aten_binary.aten_binary", "create_program_descriptor"),
-    ("aten_cat.aten_cat", "create_program_descriptor"),
-    ("aten_compare.aten_compare", "create_program_descriptor"),
-    ("aten_cumsum.aten_cumsum", "create_program_descriptor"),
-    ("aten_gather.aten_gather", "create_program_descriptor"),
-    ("aten_mm.aten_mm", "create_program_descriptor"),
-    ("aten_pool.aten_pool", "create_program_descriptor"),
-    ("aten_scatter.aten_scatter_program_descriptor", "create_program_descriptor"),
-    ("aten_softmax.aten_softmax", "create_program_descriptor"),
-    ("aten_sort.aten_sort", "create_program_descriptor"),
-    ("aten_strided_copy.aten_strided_copy", "create_program_descriptor"),
-    ("aten_strided_copy.aten_strided_copy", "create_transpose_window_descriptor"),
-    ("aten_strided_copy.aten_strided_copy", "create_row_shuffle_descriptor"),
-    ("aten_strided_copy.aten_strided_copy", "create_row_light_descriptor"),
-    ("aten_typecast.aten_typecast", "create_program_descriptor"),
-    ("aten_where.aten_where", "create_program_descriptor"),
     ("aten_conv2d.conv2d_nhwc", "create_program_descriptor"),
 ]
 INSTALLED = {}
