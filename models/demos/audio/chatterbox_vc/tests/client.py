@@ -3,20 +3,25 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Calls the server like the Podium worker does.  python tests/client.py URL REFERENCE.wav SPEECH.wav [SPEECH.wav ...]
-Sends the clips one after another, then all at once, and reports per-request latency."""
+Sends the clips one after another, then all at once, and reports per-request latency. The key is read from API_KEY."""
 
-import base64
 import concurrent.futures
-import json
+import os
 import sys
 import time
 import urllib.request
+import uuid
 
 
 def convert(url, ref, speech, out=None):
-    b = lambda p: base64.b64encode(open(p, "rb").read()).decode()  # noqa: E731
-    req = urllib.request.Request(f"{url}/convert", data=json.dumps({"speech": b(speech), "reference": b(ref)}).encode(),
-                                 headers={"Content-Type": "application/json"})
+    boundary = uuid.uuid4().hex
+    body = b""
+    for name, path in (("file", speech), ("reference", ref)):
+        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; filename="{name}.wav"\r\n'
+                 "Content-Type: audio/wav\r\n\r\n").encode() + open(path, "rb").read() + b"\r\n"
+    body += f"--{boundary}--\r\n".encode()
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}", "Authorization": f"Bearer {os.environ.get('API_KEY', '')}"}
+    req = urllib.request.Request(f"{url}/v1/audio/voice-conversion", data=body, headers=headers)
     t = time.perf_counter()
     wav = urllib.request.urlopen(req, timeout=300).read()
     dt = time.perf_counter() - t
@@ -28,7 +33,7 @@ def convert(url, ref, speech, out=None):
 def main(url, ref, clips):
     while True:
         try:
-            urllib.request.urlopen(f"{url}/ready", timeout=5)
+            urllib.request.urlopen(f"{url}/health", timeout=5)
             break
         except Exception:
             time.sleep(2)

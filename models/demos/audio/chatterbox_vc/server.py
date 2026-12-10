@@ -2,30 +2,35 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Chatterbox voice conversion on a Tenstorrent device, with the same HTTP API as playground/voice/server.py.
+"""Chatterbox voice conversion on a Tenstorrent device, following the tt-media-server API conventions.
 
-POST /convert takes {"speech": base64 WAV, "reference": base64 WAV} and answers the converted speech as a WAV.
-GET /ready answers 200 once the length buckets are compiled.
+    POST /v1/audio/voice-conversion   multipart: file (speech to convert), reference (voice sample); answers audio/wav
+    GET|HEAD /health                  200 {} when ready, 503 otherwise (vLLM / OpenAI compatible)
+    GET|HEAD /tt-liveness             liveness + readiness payload, no auth
+
+Auth is `Authorization: Bearer $API_KEY` (or NO_AUTH=1), as in tt-media-server. A request before the model is warm gets
+405 "Model is not ready", as there. /docs, /redoc and /openapi.json are served when ENVIRONMENT=development.
 
     python -m models.demos.audio.chatterbox_vc.server          # HOST/PORT env, default 127.0.0.1:8090
 
-One device conversion runs at a time (the lock covers only the device stage), while the host stages of other requests
-(audio load, S3 tokenizer, HiFT vocoder, watermark) overlap with it.
+One device conversion runs at a time (the lock is inside the pipeline and covers only the device stages), while the host
+stages of other requests (audio load, S3 tokenizer, vocoder source, watermark) overlap with it.
 """
 
-import base64
 import collections
 import hashlib
 import io
-import json
 import os
+import secrets
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import soundfile
 import torch
+import uvicorn
+from fastapi import Depends, FastAPI, File, HTTPException, Response, Security, UploadFile
+from fastapi.security import APIKeyHeader
 
 import ttnn
 from models.demos.audio.chatterbox_vc.tt.vc import TtChatterboxVC
@@ -33,24 +38,36 @@ from models.demos.audio.chatterbox_vc.tt.vc import TtChatterboxVC
 # Prompt (reference voice) is cut to 10 s = 250 tokens; speech is at most 30 s = 750 tokens.
 WARM_TOKENS = [int(t) for t in os.environ.get("CB_WARM_TOKENS", "384,512,640,768,896,1024").split(",") if t]
 VOICES = 32  # reference conditionings kept (by content hash)
+MAX_UPLOAD = 30 * 24000 * 2 + 4096  # a 30-second mono 24 kHz 16-bit WAV, plus header room
 
-WAV_BYTES = 30 * 24000 * 2 + 44  # two 30-second mono 24 kHz 16-bit WAVs in base64, plus room for the JSON
-MAX_BODY = 2 * 4 * -(-WAV_BYTES // 3) + 1024
+API_KEY = os.environ.get("API_KEY", "your-secret-key")
+NO_AUTH = os.environ.get("NO_AUTH", "").lower() in ("1", "true", "yes")
+api_key_header = APIKeyHeader(name="Authorization", auto_error=not NO_AUTH)
 
 ready = threading.Event()
 state = {}
+
+
+def get_api_key(key: str | None = Security(api_key_header)):
+    if NO_AUTH:
+        return None
+    if key is None or not secrets.compare_digest(key, f"Bearer {API_KEY}"):
+        raise HTTPException(status_code=401, detail="Invalid or missing API Key")
+    return key
 
 
 def load():
     from chatterbox.vc import ChatterboxVC  # noqa: PLC0415
 
     torch.set_num_threads(max(1, len(os.sched_getaffinity(0)) // 2))
-    device = ttnn.open_device(device_id=int(os.environ.get("CB_DEVICE", "0")), l1_small_size=262144, trace_region_size=1 << 30)
+    device = ttnn.open_device(
+        device_id=int(os.environ.get("CB_DEVICE", "0")), l1_small_size=262144, trace_region_size=1 << 30
+    )
     vc = TtChatterboxVC(device, ChatterboxVC.from_pretrained("cpu"))
     t0 = time.perf_counter()
     vc.warmup(WARM_TOKENS, list(range(128, 1537, 128)))
     print(f"warmed {WARM_TOKENS} token buckets in {time.perf_counter() - t0:.0f}s", flush=True)
-    state.update(vc=vc, lock=threading.Lock(), voices=collections.OrderedDict())
+    state.update(vc=vc, voices=collections.OrderedDict())
     prime(vc)
     ready.set()
 
@@ -82,55 +99,73 @@ def voice_for(reference_bytes, path):
     return rd
 
 
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.answer(200 if self.path == "/ready" and ready.is_set() else 503 if self.path == "/ready" else 404)
+development = os.environ.get("ENVIRONMENT", "").lower() == "development"
+app = FastAPI(
+    title="Chatterbox voice conversion",
+    version="1.0.0",
+    docs_url="/docs" if development else None,
+    redoc_url="/redoc" if development else None,
+    openapi_url="/openapi.json" if development else None,
+)
 
-    def do_POST(self):
-        if self.path != "/convert":
-            return self.answer(404)
-        if not ready.is_set():
-            return self.answer(503)
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY:
-            return self.answer(413)
-        try:
+
+@app.on_event("startup")
+def start_loading():
+    threading.Thread(target=load, daemon=True).start()  # readiness answers 503 / 405 meanwhile
+
+
+@app.api_route("/tt-liveness", methods=["GET", "HEAD"])
+def liveness():
+    return {"status": "alive", "model_ready": ready.is_set()}
+
+
+@app.api_route("/health", methods=["GET", "HEAD"])
+def health():
+    if not ready.is_set():
+        raise HTTPException(status_code=503, detail="Model not ready")
+    return {}
+
+
+@app.post(
+    "/v1/audio/voice-conversion",
+    response_class=Response,
+    responses={200: {"content": {"audio/wav": {}}, "description": "The speech in the reference voice, mono 24 kHz WAV"}},
+)
+def voice_conversion(
+    file: UploadFile = File(..., description="Speech to convert (a format libsndfile reads, e.g. WAV)"),
+    reference: UploadFile = File(..., description="Sample of the target voice; the first 10 seconds are used"),
+    _key: str | None = Depends(get_api_key),
+):
+    if not ready.is_set():
+        raise HTTPException(status_code=405, detail="Model is not ready")
+    speech_bytes, reference_bytes = file.file.read(MAX_UPLOAD + 1), reference.file.read(MAX_UPLOAD + 1)
+    if len(speech_bytes) > MAX_UPLOAD or len(reference_bytes) > MAX_UPLOAD:
+        raise HTTPException(status_code=413, detail="Audio is longer than 30 seconds")
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            speech_path, ref_path = (os.path.join(folder, f"{n}.wav") for n in ("speech", "reference"))
+            for path, data in ((speech_path, speech_bytes), (ref_path, reference_bytes)):
+                with open(path, "wb") as f:
+                    f.write(data)
+            vc = state["vc"]
+            rd = voice_for(reference_bytes, ref_path)
             t0 = time.perf_counter()
-            body = json.loads(self.rfile.read(length))
-            reference = base64.b64decode(body["reference"])
-            with tempfile.TemporaryDirectory() as folder:
-                speech_path, ref_path = (os.path.join(folder, f"{n}.wav") for n in ("speech", "reference"))
-                with open(speech_path, "wb") as f:
-                    f.write(base64.b64decode(body["speech"]))
-                with open(ref_path, "wb") as f:
-                    f.write(reference)
-                vc = state["vc"]
-                rd = voice_for(reference, ref_path)
-                t1 = time.perf_counter()
-                wav = vc.convert(speech_path, rd)
-                t2 = time.perf_counter()
+            wav = vc.convert(speech_path, rd)
             if os.environ.get("CB_LOG"):
-                print(f"request: parse+voice {t1 - t0:.3f}s convert {t2 - t1:.3f}s " +
+                print(f"request: convert {time.perf_counter() - t0:.3f}s " +
                       " ".join(f"{k} {v * 1000:.0f}" for k, v in vc.timings.items()), flush=True)
-            out = io.BytesIO()
-            soundfile.write(out, wav.squeeze(0).numpy(), vc.vc.sr, format="WAV")
-        except Exception as error:
-            self.log_error("Conversion failed: %r", error)
-            return self.answer(500)
-        self.answer(200, out.getvalue())
-
-    def answer(self, status, wav=b""):
-        self.send_response(status)
-        self.send_header("Content-Type", "audio/wav")
-        self.send_header("Content-Length", str(len(wav)))
-        self.end_headers()
-        self.wfile.write(wav)
+        out = io.BytesIO()
+        soundfile.write(out, wav.squeeze(0).numpy(), vc.vc.sr, format="WAV")
+    except HTTPException:
+        raise
+    except Exception as error:
+        print(f"Conversion failed: {error!r}", flush=True)
+        raise HTTPException(status_code=500, detail="Voice conversion failed") from error
+    return Response(content=out.getvalue(), media_type="audio/wav")
 
 
 def main():
-    server = ThreadingHTTPServer((os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "8090"))), Handler)
-    threading.Thread(target=load, daemon=True).start()  # /ready answers 503 meanwhile
-    server.serve_forever()
+    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "8090")), log_level="warning")
 
 
 if __name__ == "__main__":
