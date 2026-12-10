@@ -938,7 +938,7 @@ std::optional<std::string> set_route(
         return "a route with no hops";
     }
     const ChipSendType type = f.unicast ? ChipSendType::CHIP_UNICAST : ChipSendType::CHIP_MULTICAST;
-    const uint32_t start = start_hops == 0 ? 1 : start_hops;
+    const uint32_t start = start_hops == 0 || topo.is_2d() ? 1 : start_hops;
     f.dsts = topo.dsts_from_hops(f.src, hops, type, start);
     if (f.unicast && dest.device.has_value()) {
         TT_FATAL(
@@ -962,13 +962,19 @@ std::optional<std::string> set_route(
         f.route_dst_dev = f.dsts.front();
         return std::nullopt;
     }
+    size_t branch_nodes = 0;
     for (const auto& branch : topo.split_multicast_hops(hops)) {
+        branch_nodes += topo.branch_nodes(f.src, branch).size();
         auto get = [&](RoutingDirection d) { return branch.contains(d) ? branch.at(d) : 0u; };
         f.route_branches.push_back(mock::pack_range(
             get(RoutingDirection::E), get(RoutingDirection::W), get(RoutingDirection::N), get(RoutingDirection::S)));
     }
     if (f.route_branches.size() > mock::kMaxRouteBranches) {
         return fmt::format("{} multicast branches", f.route_branches.size());
+    }
+    if (branch_nodes != f.dsts.size()) {
+        // Every destination must get each packet once (its receiver checks one copy per packet).
+        return "multicast branches that reach the same nodes (N and S trunks on a 2-row torus)";
     }
     return std::nullopt;
 }
@@ -1023,9 +1029,12 @@ std::optional<std::string> make_flows(
             f.op = to_op(ntype);
             const auto& dest = pattern.destination.value();
             const uint32_t start_hops = pattern.mcast_start_hops.value_or(0);
-            if (start_hops != 0 && !topo.is_1d()) {
-                return topo.is_all_to_all() ? "mcast_start_hops (nothing forwards in AllToAll)"
-                                            : "mcast_start_hops on a 2D mesh (a 1D route field)";
+            if (topo.is_all_to_all() && start_hops != 0) {
+                return "mcast_start_hops (nothing forwards in AllToAll)";
+            }
+            // 2D multicast starts at the sender's neighbors: only the default start hop (1) has a meaning.
+            if (topo.is_2d() && start_hops > 1) {
+                return "mcast_start_hops > 1 on a 2D mesh (a 1D route field)";
             }
             if (dest.target_address.has_value() || dest.atomic_inc_address.has_value()) {
                 log_warning(tt::LogTest, "saturn_mock: ignoring explicit destination addresses (placed by the mock)");
