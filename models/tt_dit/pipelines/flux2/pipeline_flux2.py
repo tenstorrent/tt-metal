@@ -801,12 +801,8 @@ class Flux2Pipeline(PipelineAPIMixin):
         pixels = torch.from_numpy(np.asarray(image)).float()[None] / 127.5 - 1.0
         h_axis = self._vae_parallel.h_parallel.mesh_axis if self._vae_parallel.h_parallel is not None else None
         w_axis = self._vae_parallel.w_parallel.mesh_axis if self._vae_parallel.w_parallel is not None else None
-        # This is a workaround. It is converted to bfloat16 in torch, so
-        # from_torch converts nothing on the device. With float32 it would
-        # tilize, typecast and untilize there, and those programs take their
-        # per-core block count at compile time, so they would compile at every
-        # new reference size. Converting in ttnn on the host instead is slower
-        # (about 45 ms against 20 ms at 1024²).
+        # bfloat16 in torch, so from_torch does no device tilize/typecast, which compiles per size;
+        # converting in ttnn on the host is slower (about 45 ms against 20 ms at 1024²).
         tt_pixels = from_torch(
             pixels.to(torch.bfloat16),
             device=self._mesh_device,
