@@ -55,7 +55,7 @@ from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 
 ROOT = Path(os.environ.get("T1691_ROOT", "/mnt/raid/smarton/fasth3-d30u08/out/t1691"))
-JOB = "j1"  # t1691: one job (a second only to halve the patches, by the rule)
+JOB = "j2"  # the key of JOBS below (task 1663's job 2: LightX2V ref2v), unchanged
 ARM = os.environ.get("T1691_ARM", "arm-S")
 assert ARM in ("arm-S", "arm-F", "arm-P", "arm-Pc", "arm-H1", "arm-H2", "arm-H3"), ARM
 # t1691: the settings without a switch, patched on the built objects right before forward 1 (no tree change).
@@ -1205,6 +1205,8 @@ def _run(mesh_device):
                 try:
                     _write_json(arm_dir / "refusal.json", {
                         "arm": arm, "patch": PATCH, "chunks": CHUNKS, "memory": bool(MEMORY.search(text)), "error": text[:8000],
+                        "from_sdpa": bool((st.get("patches") or {}).get("sdpa_error")),
+                        "retry_chunks": bool("sdpa" in PATCH and not CHUNKS and (MEMORY.search(text) or (st.get("patches") or {}).get("sdpa_error"))),
                         "forwards": st.get("forwards"), "patches": st.get("patches"), "tree": SHA, "when": time.strftime("%F %T")})
                     logger.warning(f"T1691 refused {arm}: memory={bool(MEMORY.search(text))}: {text[:1200]}")
                 except Exception as e2:
