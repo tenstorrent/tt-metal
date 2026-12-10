@@ -337,6 +337,11 @@ __attribute__((noinline, optimize("Os"))) void run_handshakes() {
             } else {
                 notify_master_router(local_handshake_master_eth_chan, sync);
                 wait_for_notification<ENABLE_RISC_CPU_DATA_CACHE>(sync, num_local_edms, termination);
+                // REPRODUCER ONLY (F-R4-01), do not merge: stall a subordinate between its release by the master and
+                // its LOCAL_HANDSHAKE_COMPLETE store, so the host's READY_FOR_TRAFFIC (forwarded by the master with a
+                // single write) lands first and is then overwritten. Expected result: the fabric init times out with
+                // this router stuck at LOCAL_HANDSHAKE_COMPLETE. ~1 s at the Blackhole 1.35 GHz wall clock.
+                riscv_wait(1350u * 1000u * 1000u);
             }
             *edm_status() = tt::tt_fabric::EDMStatus::LOCAL_HANDSHAKE_COMPLETE;
             wait_for_notification<ENABLE_RISC_CPU_DATA_CACHE>(
