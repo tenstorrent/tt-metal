@@ -46,15 +46,24 @@ All times EST (America/Toronto).
 
 ## Next step (kept current)
 
-1. If the chain is not started: `ttp detach chain1677 --idle-ok "waits on the yyz2-d30u08 lock" --step none -- tt-project/t1677/chain1677.sh`,
-   then the ledger entry (`ttp machines change add yyz2-d30u08 ...`, expiry 3 days, undo: rm of `t1677/` and `bin/job1677.sh`).
+1. DONE 19:00 EST: chain started detached as `chain1677b`; ledger entry 8784 on yyz2-d30u08.
+   Wait check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/6436/chain1677b.rc`
+   (log `tt-project/state/runs/6436/chain1677b.log`; the first try's `chain1677.rc` is not the one to wait on).
 2. At the wake: read `chain/CHAIN-END`, `chain/job.result`, `chain/lane-jobs/<tag>/flash.log` (a failed job: quote its last 20
    lines and first error line), `post/kept/*.json`, the clip json files (latent_sha256, noise_sha256). Twin: seed 49 latent starts
    a00b0c79 and kept_min 0.62..0.72. `ttp note "FIRST: ..."` with the three kept shares.
 3. Pairs for 52 and 51 (author left, ours as served right, labelled, 1280 px; layout of task 1668's `pairmp4_1668.sh`) into
    `/home/smarton/fasth3/private/flash/firstlast-rung-shapes/sweep1668/t1677/`, through `fasth3-cpu`. Look at stills.
-4. Step 5 (one line): cost of a CPU render of the official code for this cell, from the records of earlier CPU references.
+4. Step 5: DONE (line below), goes into the hand-off as cell `cpu-cost`.
 5. result.json: verdict first line, `message` for the chat, cells, `no_push`; `ttp obligation receipt o569 "<evidence>"`.
+
+## Step 5: cost of a CPU render of the official code for this cell (sized 19:05 EST, nothing started)
+
+About 14 h per clip on yyz2-c21u08 (24 threads, fp32, peak about 175 GB of memory): scaled from task 1542's LightX2V
+first + last clip of the same length and token count (243 frames, 1344x768, 4 forwards: started 00:56 EST, forwards ended
+03:16 / 05:22 / 07:31 / 09:34 EST, about 125 min each, decode under 1.7 h; `tt-project/t1542/NOTES.md` lines 286-303).
+6 forwards: about 2.3 h + 5 x 2.1 h + 1.5 h decode. Flash itself was only timed shorter: 124 frames, 25.9 min a forward on
+yyz2-c28u02 (task 1446, `tt-project/t1446/NOTES.md` lines 96-97). Three clips (49, 52, 51) would be about 42 host hours.
 
 ## Log
 
@@ -62,3 +71,8 @@ All times EST (America/Toronto).
   the local file (1961 bytes, 7f0e4d9a9d79, cases ex4, mo). The ex4 entry is the same in both (read 19:03 EST). Chain stopped
   by `ttp detach --stop` in the prepare loop: no lock taken, nothing opened. Fix: the chain sends the local cases.json to
   `t1677/in/cases.json` and the job reads that one.
+- 19:00 EST: chain restarted detached as `chain1677b` (pid 3283478). 19:00:35 EST prepared (driver, job body, input check on the
+  lane), send 1 (`t1677-a1`) asks for the lock yyz2-d30u08. Ledger 8784 (my files on the lane, undo: rm of `t1677/` and
+  `bin/job1677.sh` in the lane folder, 3 days).
+- 19:05 EST: the lock is held by Quad task 15554 (job b6smoke3) since 18:59 EST, my send waits with 1 ahead. Nothing opened.
+  Hand-off `waiting` on the chain's rc file.
