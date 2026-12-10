@@ -7326,6 +7326,44 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     share), and the column merges' round robin by injection point instead of the merge rule's equal split of space.
   - Chip 0 against the bar (269523): the model ranks pcn 18 ibw 20's read slowest there too (1251 k vs 1231 / 1236 k);
     pcn 20 ibw 8 vs pcn 45 ibw 1 (0.5 % apart in the read) is decided in the op by the coupling (857 vs 866 us).
+  **Round 8 (2026-12-10): step 2 in the fluid; three reductions tried, none accepted.** In the flit model (ilsim3,
+  held-slot door) pcn 70 ibw 2 loses to door starvation, not links: every DRAM channel idles 36 % of the cycles (pcn 45
+  ibw 1 29 %), the row-11 doors' NIUs send 50 % (wait on the channel 17 %, lose arbitration 18-21 %); requests sit
+  behind the slow row-11 doors' held slots in the shared column / row buffers. A saturated network shows no loss: it
+  is the readers' block barriers with in-order head of line. (`fp_model/ibw/analysis/`)
+  - **One server per door** at its link share, merge chain from its own row (`pdfluid.py`): flat shares (the per-door
+    queues never fill), spans +3 .. +10 %, rows wrong.
+  - **One FIFO per door column with named doors** (the head waits while its door holds 8 reads; per-door drain;
+    `colfluid.py`): pcn 70 ibw 2 1072 k vs 1299 k measured (the price 1068 k), pcn 18 ibw 20 1123 k vs 1212 k, pcn 45
+    ibw 1 1125 k vs 1207 k: ranking wrong, no side difference.
+  - **Well-mixed router buffers** (a buffer moves as its most constrained next hop allows, round robin per output;
+    `satnet.py` saturated, `netmix.py` closed loop): no loss saturated; closed loop far too pessimistic (il_q27 column
+    9 +34 %, rows flat: mixing over-couples the head of line). The in-order version (`netfluid.py`) fragments and is
+    minutes a case. Decision (coordinator): a request-level discrete model in the planner's refinement (round 9).
+  **Round 9 (2026-12-10): the request-level read (`analysis/ilreq.cpp`, Python twin `ilreq.py`, bit-identical).**
+  Requests as units on NoC0, X then Y; per router input port two VC buffers of IL_BUF (16) and the NIU queue (ttsim's
+  16 + 4); an input port offers one VC a cycle (round robin), an output grants one port a cycle (round robin in RTL
+  order NIU, Y, X), except the east output of a row router: equal per reader (NTP 266622's measured row merge, §2.30):
+  smooth weighted round robin, X input by the readers routed through it, NIU by its own; the dateline twin (ttsim's
+  DL_TT); a hop takes NOC_HOP; doors accept while they hold fewer than IL_DOOR_RD reads, each held until its response's
+  tail has left the NIU; the channel streams a read in w_tb / door rate from accept + DOOR_LAT (= IL_RT - 29 NOC_HOP -
+  DELIVER: a request and its response cross one x ring and one y ring); responses are (w_tb / 64 + 1)-flit packets on
+  the response links (cut-through, one link one packet at a time); readers issue at IL_ISS0 / IL_ISS into the NIU queue
+  (stall when full), the block lands with its last response, the next starts on that and on the coupled loop's gate
+  (_simulate_il's gate_fn). No fitted constant.
+  - **Op prices** (request read in the coupled loop; us, measured in brackets): Galaxy chip 0 pcn 18 ibw 20 840-845
+    [890], pcn 20 ibw 8 837 [866], pcn 45 ibw 1 836-853 [857] (pcn 18 ibw 20 last, by 0.5 %); chip 1 pcn 45 ibw 1
+    867-886 [857], pcn 20 ibw 8 875 [881], pcn 18 ibw 20 870-878 [915], pcn 67 ibw 1 923 [880], pcn 70 ibw 2 922 [933];
+    QB2 p03t06 d1 / d2 / d3 pcn 122 ibw 2 1010 / 1042 / 995 [1059-1070, SKIPMM 1012-1043], d1 pcn 45 ibw 1 839-907
+    [858-860], pcn 20 ibw 8 852 [876-878]; p01t06 d1 pcn 122 ibw 2 993 [1022], pcn 20 ibw 8 898 [907], pcn 45 ibw 1
+    905-961 [909]; d0 pcn 45 ibw 1 843-848 [859], pcn 20 ibw 8 849 [872]. The fluid had pcn 122 ibw 2 at 805-866.
+  - **Free replays** (request vs measured; fluid in brackets): il_head on the Galaxy harvests -4.0 .. +3.9 % (-5 ..
+    -18 %); il_q27 all banks -3.4 / -4.9 %; tra -1.1 %; il_q27 column subsets -7 .. -11 %; QB2 pcn 122 ibw 2 +10 %
+    (d1) / +19 % (d0) in the free replay (the op is right: the coupled loop's gating lowers the concurrency). Open.
+  - **Cost:** C++ 0.4-1.0 s an il_head candidate, ~0.03 s an il_q27 one. The refinement band (every il candidate whose
+    fluid price is within the fluid's worst il underprice, 12.6 % on the Galaxy ops: fluid <= best / (1 - 0.126))
+    holds 796 / 802 il_head candidates on chip 1 (321 distinct reads), 758 / 785 on QB2 d1, 132 / 518 il_q27: minutes
+    a shape against the 1 s target. Reported; not wired in until the scope is decided.
 - **IBW-2: the launch order by column (§2.33); measured, not landed.** The kernel starts follow the physical column
   (row 3: x 10 0, 11 123, 7 158, 6 170, 13 234, 12 247, 5 310, 15 354, 14 364, 4 459, 3 465, 2 631, 1 639 cycles; rows
   4-7 +70 to +99; five dies within +-10; x 16 never measured); its source on the dispatch side is unknown. Giving each
