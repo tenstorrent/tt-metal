@@ -141,9 +141,15 @@ def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, 
     frozen_after_mutation = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=frozen)}
     train_step(model, optimizer, DIM)  # moves the trained parameters away from the checkpoint
     after_step = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=trained)}
+    assert any(not np.array_equal(after_step[n], saved[n]) for n in trained), "step must move trained weights"
     assert dcp.read_index(ckpt).trainable_only is True
     with expect_error(dcp.MissingKeyError, "trainable_only=True"):  # without the flag, the frozen ones
         dcp.load(ckpt, model=model, optimizer=optimizer)
+    # A full checkpoint loaded strictly with trainable_only=True explains the flag mismatch.
+    full_ckpt = str(tmp_path / "full")
+    dcp.save(full_ckpt, model=model, optimizer=optimizer)
+    with expect_error(dcp.UnexpectedKeyError, "trainable_only"):
+        dcp.load(full_ckpt, model=model, optimizer=optimizer, trainable_only=True)
     dcp.load(ckpt, model=model, optimizer=optimizer, trainable_only=True)
     for name, array in dcp.canonical_parameters(model, names=trained):
         np.testing.assert_array_equal(_as_float(array), saved[name], err_msg=name)
@@ -246,7 +252,7 @@ def test_canonical_apis_refuse_undeclared_tp_fused_weight(tp_mesh, tmp_path, exp
         list(dcp.iter_canonical(ckpt))
 
 
-def test_canonical_and_assign_reshard_gathered_fsdp_module(fsdp_mesh, expect_error):
+def test_canonical_refuses_and_assign_reshards_gathered_fsdp_module(fsdp_mesh, expect_error):
     """canonical_parameters refuses a still-gathered FSDP module without mutating it (the caller must reshard() on
     every rank first), while assign_canonical reshards gathered FSDP modules and frees _cached_shards early."""
     model = _Stack(DIM)

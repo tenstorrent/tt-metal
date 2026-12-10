@@ -266,7 +266,7 @@ def only_trainable(live: list[LiveTensor]) -> list[LiveTensor]:
         lt
         for lt in live
         if (lt.info.role != "param" or lt.tensor.get_requires_grad())
-        and (lt.info.role != "optimizer_state" or lt.info.ref not in frozen_keys)
+        and (lt.info.role != "optimizer_state" or lt.info.param_ref not in frozen_keys)
     ]
 
 
