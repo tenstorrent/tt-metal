@@ -9,6 +9,7 @@
 #include "api/debug/dprint.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "ttnn/operations/ccl/common/kernels/moe_utils.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/combine/device/kernels/dataflow/combine_send_descriptor.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/combine/device/kernels/dataflow/zero_init_common.hpp"
 
 #define ENABLE_COMBINE_DEBUG 0
@@ -169,14 +170,13 @@ void kernel_main() {
     // Per-untilizer semaphores (each scoped to just the (this sender, untilizer) pair):
     //   data_ready: untilizer ++ after each non-local row it writes into receive_buf.  We do
     //               wait(>=1) + atomic dec(-1) to consume exactly one per row.
-    //   credits:    init SLOTS_PER_UNTILIZER on untilizer's L1; we ++ untilizer's copy each time we free
-    //               a row slot in its 16-deep ring on our receive_buf.
+    //   credits:    on the untilizer; writer_combine ++ it per sent row.
     // Both the wait-side L1 ptr (on this sender) and the inc-side NOC address (on untilizer)
     // refer to the same logical sem; pair-scoped allocation guarantees the L1 offset is
     // identical on both cores.
     volatile tt_l1_ptr uint32_t* data_ready_sem_ptrs[num_untilizer_cores_group];
     [[maybe_unused]] uint64_t self_data_ready_noc_addrs[num_untilizer_cores_group];
-    uint64_t untilizer_credits_noc_addrs[num_untilizer_cores_group];
+    uint32_t untilizer_credits_l1[num_untilizer_cores_group];
     uint32_t untilizer_noc_x[num_untilizer_cores_group];
     uint32_t untilizer_noc_y[num_untilizer_cores_group];
     for (uint32_t c = 0; c < num_untilizer_cores_group; c++) {
@@ -185,10 +185,9 @@ void kernel_main() {
         untilizer_noc_x[c] = get_arg_val<uint32_t>(rt_args++);
         untilizer_noc_y[c] = get_arg_val<uint32_t>(rt_args++);
         uint32_t data_ready_l1 = get_semaphore(data_ready_semaphore_id);
-        uint32_t credits_l1 = get_semaphore(credits_semaphore_id);
         data_ready_sem_ptrs[c] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(data_ready_l1);
         self_data_ready_noc_addrs[c] = get_noc_addr(my_x[noc_index], my_y[noc_index], data_ready_l1);
-        untilizer_credits_noc_addrs[c] = get_noc_addr(untilizer_noc_x[c], untilizer_noc_y[c], credits_l1);
+        untilizer_credits_l1[c] = get_semaphore(credits_semaphore_id);
     }
 
 #if INIT_ZEROS
@@ -293,7 +292,7 @@ void kernel_main() {
         // with a local register-resident counter compare.
         uint32_t consumed[num_untilizer_cores_group];
         uint32_t ring_meta_addr[num_untilizer_cores_group][SLOTS_PER_UNTILIZER];
-        uint64_t buffer_scratch_noc_addr_table[num_untilizer_cores_group][SLOTS_PER_UNTILIZER];
+        uint32_t ring_slot_addr[num_untilizer_cores_group][SLOTS_PER_UNTILIZER];
         for (uint32_t c = 0; c < num_untilizer_cores_group; c++) {
             untilizer_finished[c] = false;
             consumed[c] = 0;
@@ -301,7 +300,7 @@ void kernel_main() {
             uint32_t out_addr = untilize_base + c * SLOTS_PER_UNTILIZER * aligned_output_page_size;
             for (uint32_t s = 0; s < SLOTS_PER_UNTILIZER; s++) {
                 ring_meta_addr[c][s] = meta_addr;
-                buffer_scratch_noc_addr_table[c][s] = get_noc_addr(out_addr);
+                ring_slot_addr[c][s] = out_addr;
                 meta_addr += aligned_dispatched_metadata_page_size;
                 out_addr += aligned_output_page_size;
             }
@@ -328,7 +327,6 @@ void kernel_main() {
                 uint32_t meta0 = ring_meta[0];
                 uint32_t meta1 = ring_meta[1];
                 uint32_t meta2 = ring_meta[2];
-                uint64_t buffer_scratch_noc_addr = buffer_scratch_noc_addr_table[c][slot];
                 read_slots[c] = (slot + 1) & SLOTS_PER_UNTILIZER_MASK;
 
                 if (meta0 == ROUTE_INFO_SENTINEL) {
@@ -343,47 +341,30 @@ void kernel_main() {
                 }
 
                 uint32_t dst_chip = meta0;
-                uint32_t output_page_idx = meta1 * num_experts_per_tok + meta2;
 
-                if constexpr (is_1d_topology<topology>()) {
-                    uint32_t route = get_route<topology, mesh_rows, mesh_cols>(linearized_mesh_coord, dst_chip);
-                    uint32_t distance =
-                        manhattan_distance<topology, mesh_rows, mesh_cols>(linearized_mesh_coord, dst_chip);
-
-                    cb_reserve_back(cb_route_info_id, 1);
-                    uint32_t cb_base = get_write_ptr(cb_route_info_id);
-                    volatile tt_l1_ptr uint32_t* route_info = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base);
-                    route_info[0] = route;
-                    route_info[1] = distance;
-                    route_info[2] = output_page_idx;
-                    // FABRIC_2D: writer recomputes the EDM direction from route_info[3] (dst_chip)
-                    // and ignores slots [0..1]. All four slots are written unconditionally so the
-                    // 2D writer doesn't see uninitialized garbage in the dst_chip slot.
-                    route_info[3] = dst_chip;
-                    {
-                        // DeviceZoneScopedN("sending-for-FABRIC-write");
-                        uint32_t output_dst = cb_base + l1_alignment;
-                        noc_async_read(buffer_scratch_noc_addr, output_dst, aligned_output_page_size);
-                        noc_async_read_barrier();
-                    }
-                    cb_push_back(cb_route_info_id, 1);
-                }
-                noc_semaphore_inc<true>(untilizer_credits_noc_addrs[c], 1);
+                // Writer sends from the slot, then credits it.
+                cb_reserve_back(cb_route_info_id, 1);
+                volatile tt_l1_ptr CombineSendDescriptor* send =
+                    reinterpret_cast<volatile tt_l1_ptr CombineSendDescriptor*>(get_write_ptr(cb_route_info_id));
+                send->route = get_route<topology, mesh_rows, mesh_cols>(linearized_mesh_coord, dst_chip);
+                send->distance = manhattan_distance<topology, mesh_rows, mesh_cols>(linearized_mesh_coord, dst_chip);
+                send->output_page_idx = meta1 * num_experts_per_tok + meta2;
+                send->dst_chip = dst_chip;
+                send->slot_addr = ring_slot_addr[c][slot];
+                send->credit_noc_x = untilizer_noc_x[c];
+                send->credit_noc_y = untilizer_noc_y[c];
+                send->credit_addr = untilizer_credits_l1[c];
+                cb_push_back(cb_route_info_id, 1);
             }
         }
     }
 
     // Push sentinel to signal writer that all dispatches are done
     cb_reserve_back(cb_route_info_id, 1);
-    volatile tt_l1_ptr uint32_t* route_info =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_route_info_id));
-    route_info[0] = ROUTE_INFO_SENTINEL;
-    route_info[1] = 0;
-    route_info[2] = 0;
-    route_info[3] = 0;
+    reinterpret_cast<volatile tt_l1_ptr CombineSendDescriptor*>(get_write_ptr(cb_route_info_id))->route =
+        ROUTE_INFO_SENTINEL;
     cb_push_back(cb_route_info_id, 1);
 
-    // The untilizer credit returns ask for posted atomics, but Blackhole issues every atomic as non-posted. Their
-    // responses must land before exit, or they leak into the next kernel's atomic counter.
+    // Drain the non-posted counter_ready multicast increment.
     noc_async_atomic_barrier();
 }

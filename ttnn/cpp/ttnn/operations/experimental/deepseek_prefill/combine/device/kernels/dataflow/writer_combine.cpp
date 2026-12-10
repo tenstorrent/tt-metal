@@ -13,6 +13,7 @@
 #include "tt_metal/fabric/hw/inc/linear/api.h"
 #include "ttnn/operations/ccl/common/kernels/moe_utils.hpp"
 #include "ttnn/operations/ccl/kernel_common/worker_routing_utils.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/combine/device/kernels/dataflow/combine_send_descriptor.hpp"
 
 // FABRIC_2D vs 1D dispatch is handled portably via ccl_routing_utils::fabric_set_line_unicast_route
 // (templated on packet-header type). Under 1D the helper consumes route_info.distance_in_hops,
@@ -277,9 +278,11 @@ void kernel_main() {
         //  Sentinel-terminated fabric send loop
         while (true) {
             cb_wait_front(cb_route_info_id, 1);
-            uint32_t cb_base = get_read_ptr(cb_route_info_id);
-            volatile tt_l1_ptr uint32_t* route_info = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base);
-            uint32_t route = route_info[0];
+            // The reader RISC wrote this descriptor.
+            invalidate_l1_cache();
+            const volatile tt_l1_ptr CombineSendDescriptor* send =
+                reinterpret_cast<const volatile tt_l1_ptr CombineSendDescriptor*>(get_read_ptr(cb_route_info_id));
+            const uint32_t route = send->route;
             {
                 // DeviceZoneScopedN("combine-waiting-for-route-info");
                 if (route == ROUTE_INFO_SENTINEL) {
@@ -287,24 +290,22 @@ void kernel_main() {
                     break;
                 }
             }
-            uint32_t distance = route_info[1];
-            uint32_t output_page_idx = route_info[2];
-            uint32_t output_data_addr = cb_base + l1_alignment;
+            const uint32_t distance = send->distance;
+            const uint32_t output_page_idx = send->output_page_idx;
+            const uint32_t slot_addr = send->slot_addr;
 
             DPRINT_COMBINE("Fabric send: route={} distance={} page_idx={}\n", route, distance, output_page_idx);
 
 #ifdef DEST_CHIP_ID
             {
                 // DeviceZoneScopedN("FABRIC-send");
-                // CB layout (written by reader_combine): [0]=route (1D EDM index), [1]=distance_hops,
-                // [2]=page_idx, [3]=dst_chip_index (2D only). Under 2D recompute the EDM direction
-                // from the destination since route_info[0] is 1D-style and doesn't match the 2D index.
+                // Under 2D, recompute the EDM direction from dst_chip.
                 ccl_routing_utils::line_unicast_route_info_t pkt_route_info{};
                 uint32_t fabric_route;
                 if constexpr (
                     std::is_same_v<PACKET_HEADER_TYPE, tt::tt_fabric::HybridMeshPacketHeader> ||
                     std::is_same_v<PACKET_HEADER_TYPE, tt::tt_fabric::UDMHybridMeshPacketHeader>) {
-                    const uint32_t dst_chip_device_id = route_info[3];
+                    const uint32_t dst_chip_device_id = send->dst_chip;
                     pkt_route_info.dst_chip_id = dest_chip_ids[dst_chip_device_id];
                     pkt_route_info.dst_mesh_id = dest_mesh_ids[dst_chip_device_id];
                     // TODO(#46174): drop the private tt_fabric_api.h dependency once
@@ -328,15 +329,16 @@ void kernel_main() {
                     output_addr_gen,
                     payload_sender,
                     unicast_packet_header,
-                    output_data_addr,
+                    slot_addr,
                     output_page_idx,
                     (int)aligned_output_page_size,
                     l1_alignment);
-                noc_async_writes_flushed();  // Ensure output data departed L1 before freeing CB slot
+                noc_async_writes_flushed();  // Row left the slot before its credit
             }
 #endif
 
-            // Pop the route-info CB, which also carries the output payload (merged CB).
+            // Free the untilizer's slot on this NoC.
+            noc_semaphore_inc<true>(get_noc_addr(send->credit_noc_x, send->credit_noc_y, send->credit_addr), 1);
             cb_pop_front(cb_route_info_id, 1);
         }
     }
