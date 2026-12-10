@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+"""``MiniMaxM4PrefillAdapter``: the MiniMax-M4 plug-in for the model-agnostic prefill runner.
+
+Glue only (see models/demos/common/prefill/docs/ADDING_A_PREFILL_MODEL.md): where the config and weights come from,
+how the caches are allocated (tt/chunked.py) and how the runtime is built (tt/runtime.py).
+
+M4 has no public weights. The model is built from the shared synthetic contract (m4ref, seed M4_SEED, default 51),
+the same weights decode uses, with the routed experts served from the node-local expert bank
+(tt/expert_bank.py). The config is /data/handrews/minimax-m4/config.json (PREFILL_HF_MODEL / M4_CONFIG override).
+
+Import-safety: the device / reference stack is imported lazily inside the methods.
+
+Env:
+  M4_CONFIG / PREFILL_HF_MODEL  config.json (file or its dir)
+  M4_SEED                       synthetic weight seed (default 51)
+  PREFILL_TTNN_CACHE            tilized weight cache root (default node-local /tmp/handrews-m4-prefill/wcache)
+  EXPERT_DTYPE                  bf4 (default) | bf8 routed experts
+  M4_LATENT_DTYPE               fp8 (default) | bf16 latent cache
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Optional
+
+from models.demos.common.prefill.adapter import PrefillModelAdapter, PrefillRunParams
+
+DEFAULT_CONFIG = "/data/handrews/minimax-m4/config.json"
+DEFAULT_CACHE = "/tmp/handrews-m4-prefill/wcache"
+# DeepSeek MoE fabric payload: the same profile the M4 layer / ring tests open the mesh with.
+_FABRIC_PAYLOAD = None
+
+
+def _config_path() -> str:
+    p = os.environ.get("M4_CONFIG") or os.environ.get("PREFILL_HF_MODEL") or DEFAULT_CONFIG
+    return str(Path(p) / "config.json") if Path(p).is_dir() else p
+
+
+def _m4config():
+    from m4ref import M4Config
+
+    return M4Config.load(_config_path())
+
+
+def model_dims() -> SimpleNamespace:
+    import json
+
+    raw = json.load(open(_config_path()))
+    raw = raw.get("text_config", raw)
+    return SimpleNamespace(
+        EMB_SIZE=raw["hidden_size"],
+        FABRIC_PAYLOAD_SIZE=raw["hidden_size"],
+        NUM_LAYERS=raw["num_hidden_layers"],
+        VOCAB_SIZE=raw["vocab_size"],
+    )
+
+
+class MiniMaxM4PrefillAdapter(PrefillModelAdapter):
+    name = "minimax_m4"
+    model_config = None  # set in __init__ (reads the config file; kept off the import path)
+    hf_model_default = DEFAULT_CONFIG
+    ttnn_cache_default = DEFAULT_CACHE
+    prefill_trace_default = ""  # no golden trace: synthetic weights, checks run against m4ref
+    default_gate_mode = "DEVICE_FP32"
+    # The D2D activation is the full hidden on every chip of the (SP, 1) stage.
+    pipeline_activation_emb_tp_sharded = False
+    supports_packed_forward = False
+
+    def __init__(self):
+        super().__init__()
+        self.model_config = model_dims()
+
+    def fabric_payload_size(self) -> int:
+        from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
+        from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload
+
+        return moe_fabric_payload(DeepSeekV3Config)
+
+    def pipeline_activation_planes(self, boundary_layer_idx: int) -> int:
+        """Layer l's index query reads layer (l-2)'s pre-FFN rows: a boundary at b >= 2 also carries b-2 and b-1."""
+        return 3 if boundary_layer_idx >= 2 else 1
+
+    def layer_split_boundaries(self, num_layers: int) -> Optional[set]:
+        """Until the 3-plane payload is wired (TtM4PrefillRuntime raises), a rank may only start at layer 0 or 1."""
+        return {0, 1}
+
+    def load_hf_config(self):
+        """M4Config as an HF-like namespace (the runner sets max_seq_len on it)."""
+        cfg = _m4config()
+        return SimpleNamespace(m4=cfg, hidden_size=cfg.hidden, num_hidden_layers=self.model_config.NUM_LAYERS,
+                               vocab_size=cfg.vocab, head_dim=cfg.head_dim)
+
+    def weight_cache_path(self, mesh_shape: tuple, sp_axis: int = 0) -> Optional[Path]:
+        if sp_axis != 0:
+            raise ValueError("MiniMax-M4 prefill runs SP on mesh axis 0 only")
+        sp, tp = mesh_shape
+        root = Path(os.environ.get("PREFILL_TTNN_CACHE") or self.ttnn_cache_default)
+        path = root / f"minimax_m4_seed{os.environ.get('M4_SEED', '51')}_{sp}x{tp}"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _runtime_config(self, params: PrefillRunParams):
+        import ttnn
+
+        from models.demos.minimax_m4.tt.runtime import M4RuntimeConfig
+
+        latent = {"fp8": ttnn.fp8_e4m3, "bf16": ttnn.bfloat16}[os.environ.get("M4_LATENT_DTYPE", "fp8")]
+        return M4RuntimeConfig(
+            num_layers=params.num_layers, first_layer_idx=params.first_layer_idx, is_first_rank=params.is_first_rank,
+            is_last_rank=params.is_last_rank, chunk_size=params.chunk_size, max_seq_len=params.max_seq_len,
+            num_users=params.num_users, mesh_shape=tuple(params.mesh_shape), sp_axis=params.sp_axis,
+            tp_axis=params.tp_axis, num_links=params.num_links, use_trace=params.use_trace,
+            forward_chunks=params.forward_chunks, latent_dtype=latent,
+        )
+
+    def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams):
+        from models.demos.minimax_m4.tt.runtime import allocate_runtime_caches
+
+        return allocate_runtime_caches(mesh_device, hf_config.m4, self._runtime_config(params))
+
+    def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
+        import ttnn
+
+        from models.demos.minimax_m4.tt.expert_bank import BankedSyntheticM4Weights
+        from models.demos.minimax_m4.tt.runtime import TtM4PrefillRuntime
+
+        cfg = hf_config.m4
+        layers = range(params.first_layer_idx, params.first_layer_idx + params.num_layers)
+        weights = BankedSyntheticM4Weights(cfg, seed=int(os.environ.get("M4_SEED", "51")), layers=list(layers))
+        expert = ttnn.bfloat4_b if os.environ.get("EXPERT_DTYPE", "bf4") == "bf4" else ttnn.bfloat8_b
+        return TtM4PrefillRuntime(mesh_device, cfg, weights, self._runtime_config(params),
+                                  weight_cache_path=params.weight_cache_path, expert_weight_dtype=expert)
