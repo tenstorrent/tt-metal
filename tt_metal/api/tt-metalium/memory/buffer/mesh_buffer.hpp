@@ -188,7 +188,6 @@ public:
     Buffer* get_device_buffer(const MeshCoordinate& device_coord) const;
 
     // Page placement chosen by the allocator. It doesn't depend on the device, so all device buffers share it.
-    // Each getter throws if none of the device buffers are local to this host.
 
     /// Alignment of the buffer's memory type, in bytes.
     uint32_t alignment() const;
@@ -198,7 +197,8 @@ public:
     uint32_t num_dev_pages() const;
     /// Total size of the pages on each device, aligned.
     DeviceAddr aligned_size() const;
-    /// Size the allocation takes in each bank.
+    /// Size the allocation takes in each bank. Throws if none of the device buffers are local to this host: the bank
+    /// count comes from a local allocator.
     DeviceAddr aligned_size_per_bank() const;
 
     // TODO: Remove this method, once there is no need to interop MeshBuffer with Buffer.
@@ -233,7 +233,7 @@ public:
         "2027-01-01.")]]
     std::pair<bool, bool> replicated_dims() const;
     uint32_t page_size() const { return device_local_config_.page_size; }
-    uint32_t num_pages() const { return page_size() == 0 ? 0 : device_local_size_ / page_size(); }
+    uint32_t num_pages() const;
 
 private:
     // The private members hold and take the deprecated MeshBufferConfig until ShardedBufferConfig is removed.

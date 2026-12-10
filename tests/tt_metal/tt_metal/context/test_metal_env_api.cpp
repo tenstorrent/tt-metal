@@ -18,6 +18,7 @@
 #include <vector>
 #include <tt_stl/cleanup.hpp>
 #include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
 #include <tt-metalium/execution/distributed.hpp>
@@ -88,6 +89,16 @@ TEST(MetalEnv, EnvQueriesMock) {
     EXPECT_NO_THROW(props.sfpu_eps());
     EXPECT_NO_THROW(props.sfpu_nan());
     EXPECT_NO_THROW(props.sfpu_inf());
+}
+
+TEST(MetalEnv, DevicePropertiesAlignmentByBufferType) {
+    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 1)});
+    const auto props = env.get_device_properties();
+    EXPECT_EQ(props.alignment(BufferType::DRAM), props.dram_alignment());
+    EXPECT_EQ(props.alignment(BufferType::TRACE), props.dram_alignment());
+    EXPECT_EQ(props.alignment(BufferType::L1), props.node_local_mem_alignment());
+    EXPECT_EQ(props.alignment(BufferType::L1_SMALL), props.node_local_mem_alignment());
+    EXPECT_ANY_THROW(props.alignment(BufferType::SYSTEM_MEMORY));
 }
 
 TEST(MetalEnv, DevicePropertiesCopyAndAssign) {

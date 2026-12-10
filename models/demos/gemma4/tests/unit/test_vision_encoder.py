@@ -7,7 +7,9 @@ import os
 import pytest
 import torch
 import torchvision.transforms as T
+import transformers
 from loguru import logger
+from packaging.version import Version
 from transformers import Gemma4ImageProcessor
 
 import ttnn
@@ -1198,7 +1200,12 @@ def test_unified_vision_embedder(mesh_device, num_valid, num_patches):
     pos[0, num_valid:] = -1  # padding patches
 
     with torch.no_grad():
-        ref = vis(pixel_values.to(torch.bfloat16), pos).float()[0]  # [P, text_hidden]
+        out = vis(pixel_values.to(torch.bfloat16), pos)
+    # transformers >= 5.16 returns BaseModelOutputWithPooling; its pooler_output is the tensor that 5.12 returns.
+    # TODO: drop the < 5.16 branch when tt_metal/python_env/requirements-dev.txt pins transformers >= 5.16 (now 5.12.1).
+    if Version(transformers.__version__) >= Version("5.16.0"):
+        out = out.pooler_output
+    ref = out.float()[0]  # [P, text_hidden]
 
     tt = Gemma4UnifiedVisionEmbedder(
         mesh_device,
