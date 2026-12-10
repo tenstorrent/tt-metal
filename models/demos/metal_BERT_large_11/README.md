@@ -43,10 +43,10 @@ Batch 8, `BFLOAT8_B-SHARDED`, full grid, Release build:
 
 | Card | End-to-end inference | Throughput | Device kernel time | Commit |
 |---|---|---|---|---|
-| Blackhole P100 (11x10) | 17.1 ms | 468 inputs/s | 11.7 ms (682 samples/s) | cf82b022924 |
-| Wormhole N150 (8x8) | 23.6 ms | 338 inputs/s | 20.3 ms (394 samples/s) | 0514ac2aff6 |
+| Blackhole P100 (11x10) | 17.3 ms | 463 inputs/s | 11.7 ms (682 samples/s) | 6822a368a0b |
+| Wormhole N150 (8x8) | 24.0 ms | 333 inputs/s | 20.3 ms (394 samples/s) | 6822a368a0b |
 
-On two P100 cores (`BFLOAT8_B-DRAM`, batch 7) one inference takes 439 ms.
+On two P100 cores (`BFLOAT8_B-DRAM`, batch 7) one inference takes 438 ms.
 
 - End-to-end inference time with the program cache, against a per-architecture target:
 
