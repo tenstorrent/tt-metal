@@ -79,6 +79,12 @@ _tt_device_try_chips() {
     done
 }
 
+# Release the chip locks _tt_device_try_chips took for "$@" (fds 20+).
+_tt_device_release_chips() {
+    local f
+    for ((f = 20; f < 20 + $#; f++)); do eval "exec ${f}<&-"; done
+}
+
 # A region waiting to reset the whole host (reset=host) writes its pid here; new leases hold off until it is done,
 # so busy neighbours cannot starve it (flock gives a waiting exclusive lock no priority over new shared ones).
 TT_DEVICE_RESET_PENDING="/tmp/tt-device.reset-pending"
@@ -102,12 +108,15 @@ _tt_device_lease_region() {
         if ! _tt_device_reset_pending; then
             for ((i = 0; i < n; i++)); do
                 IFS=$'\t' read -r name chips scope exports <<< "${TT_DEVICE_REGION_POOL[$(((start + i) % n))]}"
-                # reset=none: a dirty region was left by a hang and nothing here may reset it; skip it.
-                if [[ "$scope" == none && -e "$(_tt_device_dirty_flag_of "$chips")" ]]; then
-                    quarantined+=("$name")
-                    continue
-                fi
                 if _tt_device_try_chips ${chips//,/ }; then
+                    # reset=none: a run keeps its region's dirty flag while it runs and removes it when it ends
+                    # clean, so a flag on a region nobody holds was left by a hang (or a killed run), and nothing
+                    # here may reset it: release the chips and skip it. A busy region's flag is its run's own.
+                    if [[ "$scope" == none && -e "$(_tt_device_dirty_flag_of "$chips")" ]]; then
+                        _tt_device_release_chips ${chips//,/ }
+                        quarantined+=("$name")
+                        continue
+                    fi
                     eval "$exports"
                     _tt_device_use_chips "$chips"
                     TT_DEVICE_RESET_SCOPE="$scope"
