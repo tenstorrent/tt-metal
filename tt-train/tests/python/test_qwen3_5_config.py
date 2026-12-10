@@ -78,6 +78,14 @@ def test_model_rejects_more_deltanet_value_heads_than_the_backward_supports(expe
         Qwen3_5(Qwen3_5Config(linear_num_value_heads=48))
 
 
+def test_config_reads_top_level_rope_settings():
+    # older serialisation: no rope_parameters, partial_rotary_factor and rope_theta on the text config itself
+    text = {k: v for k, v in HF_9B["text_config"].items() if k != "rope_parameters"}
+    text.update(partial_rotary_factor=0.25, rope_theta=5_000_000.0)
+    cfg = create_qwen3_5_config_from_hf({"text_config": text}, max_sequence_length=2048)
+    assert cfg.rotary_dim == 64 and cfg.rope_theta == 5e6
+
+
 @pytest.mark.parametrize("name,blocks,tied", [("qwen3_5_08b", 24, True), ("qwen3_5_9b", 32, False)])
 def test_model_yaml_parses_into_the_qwen3_5_adapter(name, blocks, tied):
     yaml_config = yaml.safe_load((TT_TRAIN / "configs" / "model_configs" / f"{name}.yaml").read_text())

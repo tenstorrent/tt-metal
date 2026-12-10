@@ -534,7 +534,10 @@ def run_training(
     # owns sharding, not the trainer).
     if device_cfg.enable_fsdp:
         print("Sharding model...", flush=True)
-        replicate = device_cfg.fsdp_replicate_params or FSDP_REPLICATE_DEFAULTS.get(model_cfg.model_type, [])
+        replicate = device_cfg.fsdp_replicate_params
+        if "fsdp_replicate_params" not in (yaml_config.get("device_config") or {}):
+            # Not set: the model type's default (parameters too small to shard into whole tiles); [] shards all.
+            replicate = FSDP_REPLICATE_DEFAULTS.get(model_cfg.model_type, [])
         for block in model.blocks:
             ttml.fsdp.fully_shard(block, replicate=replicate)
         ttml.fsdp.fully_shard(model, replicate=replicate)

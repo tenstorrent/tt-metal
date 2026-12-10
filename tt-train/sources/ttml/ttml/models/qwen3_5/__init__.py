@@ -97,11 +97,17 @@ def create_qwen3_5_config_from_hf(
             else (lambda k, d=None: getattr(hf_config, k, d))
         )
         tie = get("tie_word_embeddings", tie)
-    rope = get("rope_parameters") or {}
+    # Newer configs nest the RoPE settings in rope_parameters; older ones keep them at the top level.
+    rope = {
+        "rope_type": get("rope_type", "default"),
+        "rope_theta": get("rope_theta", 10_000_000.0),
+        "partial_rotary_factor": get("partial_rotary_factor", 1.0),
+        **(get("rope_parameters") or {}),
+    }
     head_dim = get("head_dim") or get("hidden_size") // get("num_attention_heads")
-    rotary_dim = int(head_dim * rope.get("partial_rotary_factor", 1.0))
-    if rope.get("rope_type", "default") != "default":
-        raise ValueError(f"rope_type {rope.get('rope_type')!r} is not supported")
+    rotary_dim = int(head_dim * rope["partial_rotary_factor"])
+    if rope["rope_type"] != "default":
+        raise ValueError(f"rope_type {rope['rope_type']!r} is not supported")
     return Qwen3_5Config(
         hidden_size=get("hidden_size"),
         intermediate_size=get("intermediate_size"),
@@ -120,7 +126,7 @@ def create_qwen3_5_config_from_hf(
         vocab_size=get("vocab_size"),
         max_position_embeddings=max_sequence_length,
         rms_norm_eps=get("rms_norm_eps", 1e-6),
-        rope_theta=float(rope.get("rope_theta", 10_000_000.0)),
+        rope_theta=float(rope["rope_theta"]),
         runner_type=runner_type,
         weight_tying=WeightTyingType.Enabled if tie else WeightTyingType.Disabled,
     )

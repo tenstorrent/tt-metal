@@ -33,7 +33,7 @@ import ttnn
 PRECISION = {
     # fp32 master weights and AdamW moments, fp32 gradient sums (~20 GB per chip for the 9B on 8 Blackhole chips)
     "fp32-master": {"master_dtype": "float32", "reduce_dtype": "float32"},
-    # bf16 weights and moments, with stochastic rounding in AdamW (~18 GB per chip for the 9B on 4 chips)
+    # bf16 weights and moments, with stochastic rounding in AdamW (estimated ~18 GB per chip for the 9B on 4 chips)
     "bf16": None,
 }
 

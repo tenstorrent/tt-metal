@@ -129,11 +129,15 @@ def packed_collate(packs, *, eos_id: int, seq: int, num_v_heads: int, mapper) ->
 class PackedSFTTrainer(SFTTrainer):
     """SFTTrainer for ``PackedBatch`` batches: passes each batch's attention mask and DeltaNet isolation to the model."""
 
-    def _compute_loss(self, batch):
-        self.model.set_sequence_resets(batch.deltanet_reset, batch.conv_keep)
+    def train(self) -> None:
         try:
-            logits = self.model(batch.input_ids, batch.attention_mask)
-        finally:  # the forward has captured them; later forwards on the model must not inherit this batch's state
+            super().train()
+        finally:  # later (unpacked) use of the model must not inherit the last batch's packing state
             self.model.set_sequence_resets(None, None)
+
+    def _compute_loss(self, batch):
+        # Stays set through backward: RunnerType.MemoryEfficient re-runs each block's forward there.
+        self.model.set_sequence_resets(batch.deltanet_reset, batch.conv_keep)
+        logits = self.model(batch.input_ids, batch.attention_mask)
         loss = ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.NONE) * batch.loss_mask
         return ttml.ops.unary.mean(loss)

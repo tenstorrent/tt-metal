@@ -21,7 +21,7 @@ vision tower, MTP head, config and tokenizer copied through) to `runs/qwen3_5_gs
 | Option | Meaning |
 | --- | --- |
 | `--precision fp32-master` (default) | fp32 master weights and AdamW moments, fp32 gradient sums |
-| `--precision bf16` | bf16 weights and moments with stochastic rounding: fits the 9B on 4 chips (QB2) |
+| `--precision bf16` | bf16 weights and moments with stochastic rounding: about half the weight and optimizer memory (estimated to fit the 9B on 4 chips; not yet run) |
 | `--pack` | several examples per sequence, isolated from each other (block-diagonal attention mask, DeltaNet state reset and zeroed conv input at example boundaries); `ttml.models.qwen3_5.packing` |
 | `--block-reduce bf16` (default) | decoder layers reduce-scatter gradients in bf16; the embedding and LM head always do |
 
