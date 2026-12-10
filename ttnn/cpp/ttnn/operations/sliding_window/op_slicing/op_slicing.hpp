@@ -44,6 +44,10 @@ struct Op2DSliceConfig {
     uint32_t slice_width = 0;
 
     bool is_fixed() const { return slice_height > 0 && slice_width > 0; }
+
+    // Checks that slice_height and slice_width are both set or both unset, and
+    // that a fixed slice width is whole tiles.
+    void validate() const;
 };
 
 class OpSliceAttr {
