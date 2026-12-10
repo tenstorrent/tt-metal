@@ -2,7 +2,7 @@
 
 This document aims to explain our new approach to internal testing of supported models. It does not aim to replace the list of supported models in Tenstorrent hardware. Please refer to the main README file for that.
 
-TT-Metal uses a 3-tier system to classify models for CI testing. Each tier defines a different level of test coverage and frequency, allowing us to prioritize CI/CD resources where they matter most while maintaining broad coverage across the model portfolio.
+TT-Metal uses a 3-tier system to classify models for CI testing. Each tier defines a different level of test coverage and frequency, allowing us to prioritize CI/CD resources where they matter most while maintaining broad coverage across the model portfolio. Models that no longer need CI coverage are marked **Deprecated**: they stay in the test registries but do not run in CI.
 
 All models deemed supported by TT-Metal are guaranteed to be compatible with the latest software release, regardless of their tier. If a bug is introduced that breaks model compatibility, it will be addressed in order of priority according to its tier.
 
@@ -12,15 +12,15 @@ The current classification addresses both models and target systems. As such, th
 
 ## Coverage at a Glance
 
-| Test Type | Tier 1 | Tier 2 | Tier 3 |
-|-----------|--------|--------|--------|
-| End-to-End Tests | Full (perf, determinism, accuracy) | Full | Accuracy only |
-| Unit Tests | All required modules | All required modules | Most critical module only |
-| Sweep Tests | Comprehensive | Reduced | — |
-| Device OP Perf Tests | Yes | — | — |
-| vLLM Model Tests | Yes | Yes | Select&nbsp;models* |
-| PR/Merge Gate Tests | Yes | — | — |
-| Stress Tests | Yes | — | — |
+| Test Type | Tier 1 | Tier 2 | Tier 3 | Deprecated |
+|-----------|--------|--------|--------|------------|
+| End-to-End Tests | Full (perf, determinism, accuracy) | Full | Accuracy only | — |
+| Unit Tests | All required modules | All required modules | Most critical module only | — |
+| Sweep Tests | Comprehensive | Reduced | — | — |
+| Device OP Perf Tests | Yes | — | — | — |
+| vLLM Model Tests | Yes | Yes | Select&nbsp;models* | — |
+| PR/Merge Gate Tests | Yes | — | — | — |
+| Stress Tests | Yes | — | — | — |
 
 \* vLLM Model Tests run as a **single pipeline** covering a curated set of models across all tiers at one cadence (see [vLLM Model Tests](#vllm-model-tests)). The tier shown per model there mirrors its End-to-End/Unit tier and does **not** gate execution — so a few Tier 3 models (e.g. Gemma-4-E2B) are included too.
 
@@ -32,6 +32,9 @@ Tier 2 models share most test types with Tier 1 but at reduced scope. Sweep test
 
 ## Tier 3 — Minimum Coverage
 Tier 3 models are compatible with the latest TT-Metal releases but are not optimized for best performance. Testing is kept to the minimum needed to confirm the models remain functional and accurate: an end-to-end accuracy check and a unit test for the most critical module.
+
+## Deprecated — No CI Coverage
+Deprecated models do not run in any CI pipeline. Their test entries stay in the registry YAMLs with `tier: deprecated` on each SKU, so the commands remain available to run by hand. Deprecated models are not guaranteed to work with the latest TT-Metal release. To restore coverage, set the SKU back to a numbered tier.
 
 
 # Current Model Assignments

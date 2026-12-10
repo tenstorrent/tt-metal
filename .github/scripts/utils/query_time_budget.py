@@ -81,7 +81,7 @@ WORKFLOWS_DIR = os.path.join(REPO_ROOT, ".github", "workflows")
 
 # Share the bucket-resolution rule with the CI check so the two cannot diverge.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from verify_time_budget import load_tests, resolve_budget_key  # noqa: E402
+from verify_time_budget import DEPRECATED_TIER, load_tests, resolve_budget_key  # noqa: E402
 
 
 def target_budget_key(budgets, team, budget_type, tier):
@@ -117,6 +117,8 @@ def collect_allocations(tests_dir, budgets, team, budget_type, machine, tier=Non
                 continue
 
             entry_tier = sku_cfg.get("tier")
+            if entry_tier == DEPRECATED_TIER:
+                continue
             if tier is not None and entry_tier != tier:
                 continue
             if resolve_budget_key(budgets, team, budget_type, entry_tier) != wanted:
