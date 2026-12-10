@@ -87,3 +87,7 @@ beside each); fasth3-serve-stale prints nothing (rc 0); obligation o569 receipt 
 
 Next step: none in this task. Follow-up (in result.json): the cell default after the look at pairs (task 1693), with
 warm-up making both programs, the `lofi_steps` docstring and test comment corrected, and a background-stability row.
+
+Hand-off check (03:50 EST): the de-slop findings on tt-project/t1694/ answered in notes commits 48b04e590214 and
+b59f59b89b86 (function names unique, header comments state the rule; names and comments only, nothing run again).
+Left and explained in result.json: the fixed values of the two one-off scripts.
