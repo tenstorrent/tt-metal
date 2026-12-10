@@ -189,7 +189,7 @@ class Checkpoints:
 
     def save(self, trainer: Any, path: Optional[str] = None) -> str:
         """The trainer's ``checkpoint_saver``: write ``<output_dir>/ckpt-step-<N>`` for its current step; returns it."""
-        from ttml.models.hf import export_hf
+        from ttml.export import export_hf
         from ttml.models.peft import export_peft
         from ttml.trainers.dcp_checkpointing import tt_metal_version
 
