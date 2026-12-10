@@ -7364,6 +7364,31 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     fluid price is within the fluid's worst il underprice, 12.6 % on the Galaxy ops: fluid <= best / (1 - 0.126))
     holds 796 / 802 il_head candidates on chip 1 (321 distinct reads), 758 / 785 on QB2 d1, 132 / 518 il_q27: minutes
     a shape against the 1 s target. Reported; not wired in until the scope is decided.
+  **Round 10 (2026-12-10): the merge rule open; the row probe pre-registered; the exact speedups measured.**
+  - **The price ranges were candidates, not states:** pcn 45 ibw 1 at sub 1x1 vs 1x3 (padded), pcn 18 ibw 20 at 1x2
+    vs 1x3. The model is deterministic (launch phases from the 740-cycle skew). On the measured subblocks chip 1 prices
+    pcn 45 ibw 1 1x3 886.4 [857.5] behind pcn 18 ibw 20 1x2 878.2 [915]: a wrong order (not wired).
+  - **R vs W.** Round robin per output (ttsim, R) fits Galaxy (il_head free replays -3.7 .. +1 %, the west-later side
+    asymmetry; picks pcn 45 ibw 1 on chips 0 and 1) and underprices QB2 pcn 122 ibw 2 (919 vs 1022 on p01t06 d1);
+    equal per reader at row merges (NTP 266622, W) fits QB2 (993-1042 vs 1022-1070; pcn 45 ahead of pcn 20 on p03t06)
+    and flips Galaxy's side asymmetry. Choosing per platform would be a knob: stopped.
+  - **Router documentation** (NOC_Specification "VC allocation priorities"; bh noc deepdive "iSLIP Allocation", "VC
+    Buffers"): crossbar arbitration is flit-level round robin, priorities only in VC allocation (tt-metal's reads: static
+    VC 1, no NOC_CMD_ARB_PRIORITY, i.e. round robin); allocation is iSLIP (2-stage round robin, pointers on a winning
+    grant); an input port's VC buffers share 64 entries (1 per VC + 48, a VC up to 16). Both are ilreq options (I, P):
+    with one request VC per input port iSLIP equals R, and the pool binds only where responses cross a door-row turn
+    (small): neither settles R vs W; QB2's pcn 122 free replay stays +9 .. +16 % under every rule.
+  - **Row probe** (`scripts/mk_ibw10.py`, `ibw10_row.sh`; exabox 270147 Galaxy chip 0 / chip 1 harvests, 270148 QB2
+    p03t06 d1-d3): one row of readers, each reader one tile column (one bank), 32 reads a block, 20 blocks, into one door
+    (4 or 5), one door column, or all banks; rows 4 and 3; west / east / both sides. Predictions per rule (R, W, PW, I,
+    IP) written before the jobs: `results/pred10/` (13:27 UTC). Discriminating: chip 1 row 4, 12 readers into door 4:
+    R x 1 178 k .. x 7 119 k; W x 1 153 k .. x 7 181 k.
+  - **Exact speedups:** the full state (buffers, readers, doors, channels, links, pending responses, relative to t and
+    to each reader's block) never repeats for pcn 45 ibw 1 or pcn 18 ibw 20, and only in pcn 70 ibw 2's last 8 %
+    (the door channel's 23.1-cycle read time does not divide the 9-cycle step); reuse by layout covers < 1 % of the
+    cost. The screen (first m blocks, then the last period) is within 1 % at 32-64 of 160 blocks (pcn 45 ibw 1: 8
+    blocks +17 %, 16 +6 %, 32 +1.3 %, 64 -0.1 %). C++ 0.35-0.4 s an il_head candidate full, ~0.15 s screened; with
+    780-800 il_head candidates in the band (321 layouts) a cold shape is ~120-300 s, over the 5 s fallback: reported.
 - **IBW-2: the launch order by column (§2.33); measured, not landed.** The kernel starts follow the physical column
   (row 3: x 10 0, 11 123, 7 158, 6 170, 13 234, 12 247, 5 310, 15 354, 14 364, 4 459, 3 465, 2 631, 1 639 cycles; rows
   4-7 +70 to +99; five dies within +-10; x 16 never measured); its source on the dispatch side is unknown. Giving each
