@@ -26,7 +26,7 @@ namespace sfpu {
 // ---- copied from ckernel_sfpu_exp.h: calculate_exponential, the precise fp32-dest sfpi form, plus the vector guard
 template <bool is_fp32_dest_acc_en, bool SCALE_EN = false, int ITERATIONS = 8>
 inline void calculate_exponential_live(
-    const std::uint32_t pair_mask, const uint exp_base_scale_factor = p_sfpu::kCONST_1_FP16B) {
+    const std::uint32_t pair_mask, const uint exp_base_scale_factor = p_sfpu::kCONST_1_FP32) {
     static_assert(
         is_fp32_dest_acc_en, "the live-vector exp is the precise fp32-dest path (the bf16 path is a replay body)");
     // vectors 0 .. 2 * (last live pair + 1) - 1; 0 when the face pair holds no live row
@@ -39,7 +39,8 @@ inline void calculate_exponential_live(
     for (int d = 0; d < end; d++) {
         if ((pair_mask >> (d >> 1)) & 1u) {
             sfpi::vFloat val = sfpi::dst_reg[0];
-            sfpi::dst_reg[0] = _ckernel_sfpu_exp_accurate_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);
+            sfpi::dst_reg[0] =
+                _ckernel_sfpu_exp_accurate_fp32_scale_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);
         }
         sfpi::dst_reg++;
     }

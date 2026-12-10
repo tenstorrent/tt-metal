@@ -724,14 +724,29 @@ sfpi_inline sfpi::vFloat _sfpu_exp_(sfpi::vFloat val) {
     return val;
 }
 
-// SCALE_EN multiplies the input by exp_base_scale_factor, an fp32 bit pattern, before the exp.
+// SCALE_EN multiplies the input by exp_base_scale_factor, a float32 bit pattern, before the exp.
 template <bool SCALE_EN, bool is_fp32_dest_acc_en>
-sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_(sfpi::vFloat val, const std::uint32_t exp_base_scale_factor) {
+sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_fp32_scale_(
+    sfpi::vFloat val, const std::uint32_t exp_base_scale_factor) {
     if constexpr (SCALE_EN) {
         val = val * sfpi::vFloat(Converter::as_float(exp_base_scale_factor));
     }
     sfpi::vFloat result = _sfpu_exp_accurate_<is_fp32_dest_acc_en>(val);
     return result;
+}
+
+// SCALE_EN multiplies the input by exp_base_scale_factor, a bfloat16 bit pattern in the low 16 bits, before the exp.
+// _ckernel_sfpu_exp_accurate_ keeps its bfloat16 scale: kernels outside tt-metal (tt-blaze's SDPA and top-p
+// sampling, for example) call it directly with bfloat16 bits in a uint32_t. Reading those bits as float32 would
+// give a subnormal scale that flushes to zero, so they would silently compute exp(0) with no compile error. The
+// float32-scale form, which calculate_exponential (exp_tile, exp_scaled_tile) uses, has its own name:
+// _ckernel_sfpu_exp_accurate_fp32_scale_.
+template <bool SCALE_EN, bool is_fp32_dest_acc_en>
+sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_(sfpi::vFloat val, const std::uint32_t exp_base_scale_factor) {
+    if constexpr (SCALE_EN) {
+        val = val * sfpi::sFloat16b(exp_base_scale_factor);
+    }
+    return _ckernel_sfpu_exp_accurate_fp32_scale_<false, is_fp32_dest_acc_en>(val, p_sfpu::kCONST_1_FP32);
 }
 
 template <
@@ -757,7 +772,7 @@ void calculate_exponential(const std::uint32_t exp_base_scale_factor = p_sfpu::k
             for (int d = 0; d < ITERATIONS; d++) {
                 sfpi::vFloat val = sfpi::dst_reg[0];
                 sfpi::dst_reg[0] =
-                    _ckernel_sfpu_exp_accurate_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);
+                    _ckernel_sfpu_exp_accurate_fp32_scale_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);
                 sfpi::dst_reg++;
             }
 #else
