@@ -47,8 +47,9 @@ FLASH_TEXT_RUNG_MIN_TOKENS = {73728: 73386}
 # The floor rungs, by the same key, whose to_qkv and ff1 fused matmuls run the BALANCED pins while no all-gather matmul
 # mode is asked (the `agmm_mode` argument or MINIMAX_H3_AGMM_MODE; `accurate` there keeps the table on every request).
 # 77824 was measured on 10 s first + last clips at 1344x768: 0.48 s a call saved with the picture held on three seeds.
-# Text clips missed flicker, pulse and luma with these pins, so no text rung is here. 1536x672 and 768x1344 pack to
-# the same rung: 1536x672 missed flicker on its one pair and 768x1344 was not rendered, so those keep the table.
+# Text clips missed flicker, pulse and luma with these pins, so no text rung is here. The 10 s first + last request
+# packs to 77824 at 1536x672 too and to 82688 at 768x1344: each canvas was rendered with these pins on three seeds and
+# missed a picture line on a seed, so both keep the table.
 FLASH_BALANCED_RUNGS = {("t2va", 4, 8): (77824,)}
 FLASH_BALANCED_CANVAS = (768, 1344)
 # The other served canvas whose 10 s first + last request packs to that rung, where it reads the table: warmup runs the
