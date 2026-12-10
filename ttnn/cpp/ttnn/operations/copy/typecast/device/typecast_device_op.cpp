@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "typecast_device_op.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operation.hpp"
@@ -219,17 +220,10 @@ ttsl::hash::hash_t TypecastDeviceOperation::compute_program_hash(
     // sizes, and with fewer rows than cores the core set follows the row count,
     // so those stay in the key.
     const auto grid = input.device()->compute_with_storage_grid_size();
-    const uint32_t num_rows = input.physical_volume() / input.padded_shape()[-1];
+    const uint32_t num_rows = ttnn::operations::common::folded_rows(input);
     const uint32_t rows_key = num_rows >= grid.x * grid.y ? 0 : num_rows;
     return tt::tt_metal::operation::hash_operation<TypecastDeviceOperation>(
-        args,
-        input.dtype(),
-        input.memory_config(),
-        input.logical_shape().rank(),
-        input.padded_shape()[-1],
-        input.tensor_spec().page_config(),
-        input.tensor_spec().tensor_layout().get_alignment(),
-        rows_key);
+        args, ttnn::operations::common::hash_spec_row_width(input), rows_key);
 }
 
 bool TypecastDeviceOperation::skip_launch(
