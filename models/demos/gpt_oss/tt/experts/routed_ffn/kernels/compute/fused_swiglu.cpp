@@ -65,7 +65,8 @@
 #include "api/debug/kernel_profiler.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/bmm_fused_activation.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/kernels/adaptive_chunk.hpp"
+// (this directory's copies: the ttnn tree's adaptive_chunk.hpp is not the version these kernels were written against)
+#include "../adaptive_chunk.hpp"
 
 // WEIGHTS_TILE_TRANSPOSED: every weight tile (gate / up / down, the in1 operand of every matmul here) is stored
 // transposed within itself; the unpacker transposes it back as it loads it. The tile grid and the reader are unchanged.
@@ -123,7 +124,7 @@ constexpr uint32_t kWeightsTranspose = 0;
 #if !defined(FUSED_BINARY_ACT)
 #define FAST_SILU_GLU 1
 #define FUSED_BINARY_ACT 1
-#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/kernels/compute/fast_silu_glu_sfpu.h"
+#include "fast_silu_glu_sfpu.h"
 #endif  // !FUSED_BINARY_ACT
 
 namespace {

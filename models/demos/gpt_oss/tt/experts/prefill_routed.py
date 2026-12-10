@@ -25,15 +25,17 @@ a neighbour along it, which a 1xN mesh does not have.
 
 Numerics policy: LoFi, bf16 dest accumulation, bf8 activations, bf4 weights except the layers in
 ROUTED_PREFILL_BF8_LAYERS (layers 0 and 1), which hold bf8 weights. unified_routed_expert_moe hardcodes
-LoFi and bf16 dest (kFp32DestAccEn = false in unified_routed_expert_ffn_program_factory.cpp) and ignores
-compute_kernel_config, so this module does not pass one.
+LoFi and bf16 dest (FP32_DEST_ACC_EN = False in routed_ffn/plan.py, the port of the ttnn op's
+unified_routed_expert_ffn_program_factory.cpp kFp32DestAccEn) and rejects any other compute_kernel_config, so this
+module does not pass one.
 
 Only one sequence per call (batch 1, leading dims all 1); anything else runs the dense prefill path.
 
 TP mode (the batch-1 fused decode model, MLP.indexed_decode with the GPTQ split decode streams): the routed experts
 hold no weights of their own. Every device runs all experts on its TP quarter of the intermediate dimension (768
 padded columns at TP 4), reading the rounded (GPTQ, tile-transposed bfloat4_b) part of the decode experts' gate|up
-and down streams through a host-built page table (stream_pages.py; unified_routed_expert_moe weight_pages). Every
+and down streams through a host-built page table (stream_pages.py; unified_routed_expert_moe weight_pages, run by the
+model's own generic_op port of the op, routed_ffn/op.py, whose kernels live in routed_ffn/kernels). Every
 device computes every (token, expert) pair; its outputs are partial sums over its intermediate quarter, and the same
 closing reduction (all-reduce / reduce-scatter / per-user reduce) sums them. The down bias is non-zero on device 0
 only, so the sum adds it once. Placement (prefill_routed_placement.py) does not apply. The bf16 biases are the values
@@ -64,6 +66,7 @@ from models.demos.gpt_oss.settings import flag, setting
 
 from ..batched_prefill import batched_reduce_links, per_user_reduce, ring_reduce_scatter
 from .prefill_routed_placement import ROUTED_EXPERT_PLACEMENT, ROUTED_EXPERT_PLACEMENT_DEVICES
+from .routed_ffn import unified_routed_expert_moe as routed_ffn_moe
 from .tp_route import TpRoute
 
 ROUTED_PREFILL_ENV = "GPT_OSS_ROUTED_PREFILL"
@@ -1406,7 +1409,12 @@ class RoutedPrefillExperts:
         # Fresh ROW_MAJOR bf16 buffer out (output_row_major): the op untilizes its down-matmul output itself, so the
         # combine reads rows with no untilize of the whole buffer. Rows outside the expert regions stay uninitialized
         # except the spare row (zero_output_row), the row every non-local pair points at.
-        out_rm = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+        # TP mode (page-table weights): the model's own generic_op port of the op (routed_ffn/op.py, the same kernels);
+        # EP mode (per-expert weight tensors): the ttnn op.
+        expert_op = (
+            routed_ffn_moe if self._table_kwargs else ttnn.experimental.deepseek_prefill.unified_routed_expert_moe
+        )
+        out_rm = expert_op(
             x_rm,
             region_offsets,
             counts,
