@@ -713,6 +713,58 @@ def test_peer_exit(launcher, mode, exit_kind):
         assert_job(r, 1, code, {0, 2}, follows="the job goes on")
 
 
+def test_notify_preserves_surviving_ranks_worker(tmp_path):
+    """Rank 0 can use its worker after rank 1 fails and the wrapper reaps rank 1's worker."""
+    ready = tmp_path / "ready"
+    worker_pid = tmp_path / "failed-rank-worker.pid"
+    program = """
+import os, signal, subprocess, sys, threading, time
+from pathlib import Path
+
+ready, worker_pid = map(Path, sys.argv[1:])
+if os.environ["OMPI_COMM_WORLD_RANK"] == "1":
+    while not ready.exists():
+        time.sleep(0.02)
+    worker = subprocess.Popen(["sleep", "30"])
+    worker_pid.write_text(str(worker.pid))
+    sys.exit(3)
+
+notified = threading.Event()
+signal.signal(signal.SIGUSR1, lambda *_: notified.set())
+with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
+    ready.touch()
+    assert notified.wait(10)
+    orphan = Path("/proc") / worker_pid.read_text()
+    deadline = time.monotonic() + 10
+    while orphan.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not orphan.exists()
+    assert worker.communicate(b"alive", timeout=2)[0] == b"alive"
+    print("surviving worker responded", flush=True)
+"""
+    wrapper = ROOT / "build/tools/scaleout/tt-run-rank"
+    cmd = [
+        mpirun_path(),
+        "--allow-run-as-root",
+        "--oversubscribe",
+        "-np",
+        "2",
+        str(wrapper),
+        "--on-peer-exit",
+        "notify",
+        "--",
+        sys.executable,
+        "-c",
+        program,
+        str(ready),
+        str(worker_pid),
+    ]
+    r = run_case("notify_preserves_worker", {}, DEADLINE_END, cmd=cmd)
+    ended(r)
+    assert r.exit == 3 and "surviving worker responded" in r.log, str(r)
+    clean(r)
+
+
 def test_32_wrappers_hold_a_tool_connection_each():
     """F: 32 wrappers each connect to the PMIx server as a tool (none says it cannot); exit 0, nothing left."""
     r = job("F_scale", "mpirun", {"PROBE_NP": "32", "PROBE_VICTIM": "-1"}, DEADLINE_HANG)
