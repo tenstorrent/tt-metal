@@ -40,7 +40,7 @@ def _pcc(name, ref, got, bar):
 
 
 @pytest.mark.parametrize("layer", [0, 4], ids=["dense_L0", "moe_L4"])
-@pytest.mark.parametrize("total_tokens", [2048, 4096], ids=["T2048", "T4096"])
+@pytest.mark.parametrize("total_tokens", [2048, 4096, 8192], ids=["T2048", "T4096", "T8192"])
 @pytest.mark.parametrize(
     "mesh_device, device_params",
     [
@@ -65,12 +65,18 @@ def test_m4_layer_vs_ref(mesh_device, device_params, layer, total_tokens):
     x = torch.randn(total_tokens, cfg.hidden, generator=g).bfloat16()
     look = torch.randn(total_tokens, cfg.hidden, generator=g).bfloat16() if layer >= 2 else None
 
-    # M4_REF_EXPERT_QUANT=bf4|bf8: the reference uses host block-float-round-tripped routed experts (the device's
-    # weight quantization), so the gate measures the device path at equal weights. Unset: plain bf16 reference.
-    ref_quant = os.getenv("M4_REF_EXPERT_QUANT") or None
-    w_ref = BankedSyntheticM4Weights(cfg, seed=SEED, layers=[layer], quant=ref_quant) if ref_quant else w
-    ref = M4Reference(cfg, w_ref).layer(layer, x, look)
-    logger.info(f"reference experts: {ref_quant or 'bf16 (unquantized)'}")
+    ref = M4Reference(cfg, w).layer(layer, x, look)
+    # MoE gate (t4, 2026-12-10): the layer output is gated against a reference whose routed experts carry the
+    # device's weight quantization (host block-float round trip; M4 ships FP4 experts, so that is the honest target),
+    # and the bf16-reference PCC / rel-L2 is always reported alongside. M4_REF_EXPERT_QUANT=bf4 (default) | bf8 |
+    # none (gate against bf16). Attention outputs do not depend on the experts and use the bf16 reference.
+    ref_quant = os.getenv("M4_REF_EXPERT_QUANT", "bf4") if cfg.is_moe(layer) else "none"
+    ref_quant = None if ref_quant in ("", "none") else ref_quant
+    gate_out = ref.out
+    if ref_quant:
+        wq = BankedSyntheticM4Weights(cfg, seed=SEED, layers=[layer], quant=ref_quant)
+        gate_out = M4Reference(cfg, wq).ffn(layer, ref.pre_ffn)[0]
+    logger.info(f"layer-output gate reference: experts {ref_quant or 'bf16 (unquantized)'}")
     logger.info(f"reference L{layer} T={total_tokens} done")
 
     dut = M4PrefillLayer(
@@ -104,6 +110,9 @@ def test_m4_layer_vs_ref(mesh_device, device_params, layer, total_tokens):
     logger.info(f"block selection: exact-set tokens {frac:.4f}, mean overlap {ov:.4f}")
     results["selection"] = (ov > 0.98, ov)
     results["pre_ffn"] = _pcc("pre-FFN", ref.pre_ffn, _rows(mesh_device, out["pre_ffn"], sp), 0.99)
-    results["out"] = _pcc("layer output", ref.out, _rows(mesh_device, out["out"], sp), 0.99)
+    got_out = _rows(mesh_device, out["out"], sp)
+    if ref_quant:
+        _pcc("layer output vs bf16 ref (reported, not gated)", ref.out, got_out, 0.99)
+    results["out"] = _pcc(f"layer output vs {ref_quant or 'bf16'} ref (gated)", gate_out, got_out, 0.99)
     bad = {k: v[1] for k, v in results.items() if not v[0]}
     assert not bad, f"L{layer} T={total_tokens} failed: {bad}"
