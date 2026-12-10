@@ -306,7 +306,8 @@ static bool peer_failed_error(int rc) {
     int error_class = MPI_SUCCESS;
     MPI_Error_class(rc, &error_class);
 #if OMPI_HAS_ULFM
-    return error_class == MPIX_ERR_PROC_FAILED || error_class == MPIX_ERR_PROC_FAILED_PENDING;
+    return error_class == MPIX_ERR_PROC_FAILED || error_class == MPIX_ERR_PROC_FAILED_PENDING ||
+           error_class == MPIX_ERR_REVOKED;
 #else
     return false;
 #endif
@@ -541,9 +542,7 @@ static void handle_mpi_process_exit(int status, void*) {
         }
         if (job_stop::is_terminating()) {
             const auto failure = job_stop::rank_failure();
-            const bool graceful_interrupt =
-                failure ? (status == 128 + SIGINT && status == failure->code) : status == 128 + SIGTERM;
-            if (graceful_interrupt) {
+            if (status == (failure ? failure->code : 128 + SIGTERM)) {
                 rank_process::teardown(rank_process::ExitMode::FinishExitHandlers);
             } else {
                 rank_process::teardown();
@@ -560,9 +559,13 @@ static void handle_mpi_process_exit(int status, void*) {
 // Report uncaught exceptions before exiting so the wrapper can apply the job's peer-exit policy.
 [[noreturn]] static void handle_mpi_terminate() {
     std::string what = "unknown exception";
+    bool peer_exited = false;
     if (auto current = std::current_exception()) {
         try {
             std::rethrow_exception(current);
+        } catch (const PeerExitError& e) {
+            peer_exited = true;
+            what = e.what();
         } catch (const std::exception& e) {
             what = e.what();
         } catch (...) {
@@ -582,6 +585,11 @@ static void handle_mpi_process_exit(int status, void*) {
                 rank_control::fail(1, "uncaught C++ exception: " + what);
             }
             if (job_stop::in_rank_wrapper()) {
+                if (peer_exited) {
+                    // std::terminate does not unwind the mesh owner. Run the ordinary process exit handlers.
+                    const auto failure = job_stop::rank_failure();
+                    std::exit(failure ? failure->code : 128 + SIGTERM);
+                }
                 rank_process::teardown();
             }
         }
@@ -824,9 +832,26 @@ Rank MPIContext::rank() const { return Rank(rank_); }
 Size MPIContext::size() const { return Size(size_); }
 bool MPIContext::supports_fault_tolerance() const { return OMPI_HAS_ULFM; }
 void MPIContext::barrier(OperationTimeout timeout) const {
+    // A new wait on the failed communicator must still report the peer until the caller shrinks it.
+    WaitEvents events{comm_};
+    const auto start = std::chrono::steady_clock::now();
+    check_wait_interrupted(events, "barrier", std::nullopt, start, nullptr, true);
     MPI_Request req{};
-    MPI_CHECK(MPI_Ibarrier(comm_, &req));
-    wait_or_abort(comm_, req, "barrier", timeout, WaitRequest::Barrier);
+    const int rc = MPI_Ibarrier(comm_, &req);
+    if (rc != MPI_SUCCESS && peer_failed_error(rc) && job_stop::in_rank_wrapper()) {
+        wait_for_the_peers_signal(events);
+        check_wait_interrupted(events, "barrier", timeout, start, nullptr, true);
+    }
+    mpi_check(rc, "MPI_Ibarrier");
+    try {
+        wait_or_abort(comm_, req, "barrier", timeout, WaitRequest::Barrier);
+    } catch (const PeerExitError&) {
+        if (req != MPI_REQUEST_NULL) {
+            std::lock_guard lock(interrupted_barriers_mutex_);
+            interrupted_barriers_.push_back(req);
+        }
+        throw;
+    }
 }
 
 /* ---- point‑to‑point ---------------------------------------------------- */
@@ -1245,6 +1270,16 @@ void MPIContext::revoke_and_shrink() {
     MPI_Comm new_comm = MPI_COMM_NULL;
     MPI_Group new_group = MPI_GROUP_NULL;
     MPI_CHECK(MPIX_Comm_shrink(comm_, &new_comm));
+    {
+        std::lock_guard lock(interrupted_barriers_mutex_);
+        for (auto& request : interrupted_barriers_) {
+            const int rc = MPI_Wait(&request, MPI_STATUS_IGNORE);
+            if (rc != MPI_SUCCESS && !peer_failed_error(rc)) {
+                mpi_check(rc, "MPI_Wait on revoked barrier");
+            }
+        }
+        interrupted_barriers_.clear();
+    }
     MPI_Comm_group(new_comm, &new_group);
 
     MPI_Comm_set_errhandler(new_comm, MPI_ERRORS_RETURN);
@@ -1301,7 +1336,7 @@ std::size_t MPIContext::snoop_incoming_msg_size(Rank source, Tag tag, OperationT
 }
 
 MPIContext::~MPIContext() {
-    if (job_stop::stop_signal_seen() || was_mpi_finalized()) {
+    if (job_stop::is_terminating() || was_mpi_finalized()) {
         return;  // Collective communicator release is unsafe with an absent peer.
     }
     // comm_ vs group_: different object types. MPI_COMM_WORLD is predefined at MPI_Init; MPI_Finalize tears

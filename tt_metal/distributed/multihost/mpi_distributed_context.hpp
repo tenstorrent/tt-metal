@@ -6,7 +6,9 @@
 
 #include <mpi.h>
 #include <atomic>
+#include <mutex>
 #include <optional>
+#include <vector>
 #include "api/tt-metalium/mesh/multihost/distributed_context.hpp"
 
 namespace tt::tt_metal::distributed::multihost {
@@ -164,6 +166,9 @@ private:
     MPI_Group group_{MPI_GROUP_NULL};
     int rank_{0};
     int size_{0};
+    // MPI cannot cancel or free a live nonblocking collective. Complete interrupted barriers after revoke.
+    mutable std::mutex interrupted_barriers_mutex_;
+    mutable std::vector<MPI_Request> interrupted_barriers_;
 
     // View of MPI_COMM_WORLD, created by create() (not freed in destructor).
     inline static ContextPtr mpi_job_world_;

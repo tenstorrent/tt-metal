@@ -42,8 +42,20 @@ mesh, close it or let its scope end, and return 143 on STOP. TTNN's mesh context
 close from its `finally` block. A Python rank handling a direct Ctrl-C reports its
 `KeyboardInterrupt` to the wrapper before closing, preserving exit code 130. The [mesh close](../mesh_device.cpp) skips or leaves its cross-rank
 barrier after STOP and continues through the usual local device and runtime cleanup. A stopped rank
-skips `MPI_Finalize`. An uncaught C++ exception, a blocked native operation that still owns user buffers,
+skips `MPI_Finalize`. Other uncaught C++ exceptions, a blocked native operation that still owns user buffers,
 and a signal during MPI initialization or finalization can still require immediate exit.
+A surviving rank that catches `PeerExitError` can keep operating. Every survivor in the affected
+communicator must call `revoke_and_shrink()` before retrying its barrier. A barrier on the
+recovered communicator can complete even when no operation timeout was set.
+
+If `PeerExitError` escapes the workload under tt-run, the survivor reports its failure and skips
+`MPI_Finalize`. Python unwinds its mesh context manager and closes the mesh locally. In C++, an
+exception escaping `main` can reach `std::terminate` with the mesh owner still on the stack.
+The existing MetalContext exit hook calls `MeshDevice::close()` on remaining live rank meshes
+before destroying the contexts. The launcher retains the original failed rank's status.
+This recovery path requires a surviving wrapper to report the lost workload. Losing a host or its
+launcher daemon can end the job before survivors receive a peer notification.
+
 A clean rank still enters its usual finalize fence. A job-wide stop can interrupt that fence.
 ULFM can report a peer failure before the wrapper delivers its event. The MPI adapter gives the wrapper
 up to two seconds and otherwise reports the world ranks MPI knows have failed.

@@ -508,6 +508,7 @@ void MetalContext::register_handlers_locked() {
         std::atexit([]() {
             // Don't check device count because the destruction order is complicated and we can't guarantee that the
             // client isn't holding onto devices on process exit.
+            distributed::MeshDeviceImpl::close_remaining_rank_meshes();
             MetalContext::destroy_all_instances(false);
         });
         // Registered last so it runs before destroy_all_instances, and a signal arriving during that

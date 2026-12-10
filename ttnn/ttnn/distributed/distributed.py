@@ -699,6 +699,9 @@ def close_mesh_device(mesh_device):
     to its wrapper before continuing the normal device close.
     """
     exc = sys.exc_info()[1]
+    if isinstance(exc, ttnn.PeerExitError):
+        # An outer scope can still recover. Close locally without waiting on another rank to enter mesh close.
+        return ttnn._ttnn.multi_device.close_mesh_device(mesh_device, wait_for_peers=False)
     if exc is not None and not (isinstance(exc, SystemExit) and exc.code in (0, None)):
         if _report_rank_failure(exc) and not isinstance(exc, KeyboardInterrupt):
             ttnn._ttnn.multi_device.teardown()
@@ -732,7 +735,16 @@ def _install_rank_hooks():
     _rank_pid = os.getpid()
     previous_excepthook = sys.excepthook
 
+    exiting_after_peer = False
+
     def excepthook(etype, value, tb):
+        nonlocal exiting_after_peer
+        if isinstance(value, ttnn.PeerExitError) and os.getpid() == _rank_pid:
+            # A caller may recover outside a mesh scope. Only an exception escaping the application fails this rank.
+            exiting_after_peer = True
+            _report_rank_failure(value)
+            previous_excepthook(etype, value, tb)
+            return
         previous_excepthook(etype, value, tb)
         first_failure = _report_rank_failure(value)
         if isinstance(value, KeyboardInterrupt) and os.getpid() == _rank_pid:
@@ -751,9 +763,14 @@ def _install_rank_hooks():
         nonlocal seen_exits
         if signum is None:
             # CPython resets callable handlers to SIG_DFL before libc runs the MPI exit hook.
-            if os.getpid() == _rank_pid and signal.getsignal(signal.SIGTERM) is on_rank_signal:
+            if os.getpid() != _rank_pid:
+                return
+            if exiting_after_peer and signal.getsignal(signal.SIGUSR1) is on_rank_signal:
+                signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+            if signal.getsignal(signal.SIGTERM) is on_rank_signal:
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
-                ttnn._ttnn.multi_device.install_termination_handler(False)
+                if not exiting_after_peer:
+                    ttnn._ttnn.multi_device.install_termination_handler(False)
             return
         if signum == signal.SIGTERM:
             if os.getpid() != _rank_pid:
@@ -763,10 +780,10 @@ def _install_rank_hooks():
             # The wrapper and PRRTE can both deliver this STOP. Keep a second delivery from
             # interrupting finally or the native destructors during interpreter shutdown.
             signal.signal(signum, signal.SIG_IGN)
-            if isinstance(sys.exc_info()[1], KeyboardInterrupt):
+            if exiting_after_peer or isinstance(sys.exc_info()[1], KeyboardInterrupt):
                 return
             raise SystemExit(128 + signum)
-        if os.getpid() != _rank_pid:
+        if exiting_after_peer or os.getpid() != _rank_pid:
             return
         exits = ttnn._ttnn.multi_device.peer_exits()
         if len(exits) > seen_exits:

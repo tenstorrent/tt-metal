@@ -320,21 +320,39 @@ def test_peer_exit_notify_survivors_recover():
             "PROBE_ON_ERROR": "continue",
         },
         DEADLINE_END,
-        cmd=[
-            *context_cmd(binding=THREE_RANK_BINDING, mapping=None, ttrun_extra=("--on-peer-exit", "notify")),
-            "--operation-timeout",
-            "5",
-        ],
+        cmd=context_cmd(binding=THREE_RANK_BINDING, mapping=None, ttrun_extra=("--on-peer-exit", "notify")),
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
-    assert "did not complete within 5 s" not in r.log, r.log[-3000:]
     for original, recovered in [(0, 0), (2, 1)]:
         rc_contains(r, original, "PeerExitError")
+        rank_saw(r, original, "peer_still_failed_before_shrink")
         rank_saw(r, original, f"recover_size=2 rank={recovered}")
         rank_saw(r, original, "coll_barrier_after_shrink_rc=SUCCESS")
         reached(r, original, "main_exit")
     assert "stopping the job" not in r.log and "forced" not in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_uncaught_peer_exit_closes_mesh():
+    """Let PeerExitError escape main with a live mesh and verify runtime cleanup on the survivor."""
+    r = run_case(
+        "cpp_uncaught_peer_mesh",
+        {
+            "PROBE_SCENARIO": "sigkill",
+            "PROBE_COLL": "barrier",
+            "PROBE_ON_ERROR": "exit",
+            "TT_LOGGER_LEVEL": "info",
+            "TT_LOGGER_TYPES": "UMD",
+        },
+        DEADLINE_END,
+        cmd=mesh_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+    )
+    ended(r)
+    rc_contains(r, 0, "PeerExitError")
+    rank_saw(r, 0, "retained_mesh_closed_at_exit")
+    tore_down(r, ranks=(0,), reason="uncaught C++ exception")
+    assert r.exit == 137 and "Cluster destructor completed." in r.log, r.log[-4000:]
     clean(r)
 
 

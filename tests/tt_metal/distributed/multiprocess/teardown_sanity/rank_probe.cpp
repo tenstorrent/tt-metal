@@ -19,6 +19,8 @@
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 
+#include "distributed/mesh_device_impl.hpp"
+
 #include <cxxabi.h>
 
 #include <chrono>
@@ -44,6 +46,7 @@ namespace {
 const auto T0 = std::chrono::steady_clock::now();
 int g_rank = -1;  // the launch rank until the context exists, then the context's
 int g_size = 0;
+std::weak_ptr<tt::tt_metal::distributed::MeshDevice> observed_mesh;
 int g_file_rank = -1;  // the launch rank, for the marker files
 
 struct ProbeOptions {
@@ -303,6 +306,12 @@ void collectives(const DistributedContext& ctx, OperationTimeout timeout) {
             if (!peer || peer->rank != VICTIM || cursor.next()) {
                 throw std::runtime_error("unexpected peer-exit history after the barrier");
             }
+            try {
+                ctx.barrier();
+                throw std::runtime_error("barrier on the failed communicator unexpectedly succeeded");
+            } catch (const PeerExitError&) {
+                mark("peer_still_failed_before_shrink");
+            }
             timed("coll_revoke_and_shrink", [&] { DistributedContext::get_current_world()->revoke_and_shrink(); });
             mark("recover_size=" + std::to_string(*ctx.size()) + " rank=" + std::to_string(*ctx.rank()));
             if (*ctx.rank() > 0) {
@@ -391,10 +400,17 @@ int main(int argc, char** argv) {
             in_open_fault = std::thread([] { do_fault(); });  // a throw on this thread is std::terminate too
             in_open_fault.detach();
         }
+        // Register before mesh creation so the ordinary MetalContext exit hook runs first (LIFO).
+        std::atexit([] {
+            if (auto retained = observed_mesh.lock(); retained && retained->impl().is_closed()) {
+                mark("retained_mesh_closed_at_exit");
+            }
+        });
         auto t_open = std::chrono::steady_clock::now();
         mark("open_enter shape=" + std::to_string(rows) + "x" + std::to_string(cols));
         touch("open_enter");
         mesh = MeshDevice::create(MeshDeviceConfig(MeshShape(rows, cols)));
+        observed_mesh = mesh;
         mark(
             "open_done dt=" +
             std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - t_open).count()));

@@ -24,4 +24,7 @@ IDevice* get_device(const distributed::MeshDevice& mesh_device, const distribute
 // Returns the IDevice with physical id `physical_device_id`. Throws if it is not in the mesh or is remote.
 IDevice* get_device(const distributed::MeshDevice& mesh_device, ChipId physical_device_id);
 
+// Python can unwind out of the mesh scope before the application decides whether to recover from a peer exit.
+void close_mesh_device(distributed::MeshDevice& mesh_device, bool wait_for_peers);
+
 }  // namespace tt::tt_metal::internal
