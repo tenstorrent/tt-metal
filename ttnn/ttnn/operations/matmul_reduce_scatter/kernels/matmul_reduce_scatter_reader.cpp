@@ -334,7 +334,7 @@ void kernel_main() {
                         // so only the LOAD before that one must be done; otherwise every earlier one.
                         const uint32_t need =
                             (!w_single_slot && wmc_pos == wmc_last_pos + 1) ? (wmc_win > 0 ? wmc_win - 1 : 0) : wmc_win;
-                        {
+                        if constexpr (!mrs::ablate::NO_MCAST) {  // ablated: nothing is posted, nothing is freed
                             MaybeDeviceZoneScope("rd_w_freed");
                             do {
                                 invalidate_l1_cache();
