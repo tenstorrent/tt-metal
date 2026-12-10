@@ -11,7 +11,4 @@ namespace tt::tt_metal::distributed::multihost::rank_process {
 extern std::atomic<int> world_rank;
 void install_termination_handler();
 [[noreturn]] void teardown(const std::string& reason);
-
-// Terminate and reap helpers left behind by this launched rank.
-void cleanup_children();
 }  // namespace tt::tt_metal::distributed::multihost::rank_process
