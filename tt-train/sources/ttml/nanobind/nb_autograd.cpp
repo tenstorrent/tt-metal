@@ -45,7 +45,9 @@ void py_module_types(nb::module_& m) {
     // `_fsdp_managed`, `_fsdp_shard_dim`, `_fsdp_axis`) to a Tensor.
     nb::class_<Tensor>(m, "Tensor", nb::dynamic_attr());
     nb::class_<ParallelismContext>(m, "ParallelismContext");
+    nb::class_<ContextParallelConfig>(m, "ContextParallelConfig");
     nb::class_<DistributedConfig>(m, "DistributedConfig");
+    ttml::nanobind::util::export_enum<core::distributed::CpSharding>(m);
 }
 
 void py_module(nb::module_& m) {
@@ -110,6 +112,11 @@ void py_module(nb::module_& m) {
             "backward", &Tensor::backward, nb::arg("retain_graph"), "Call gradient function on graph nodes in reverse");
 
         py_tensor.def("is_grad_initialized", &Tensor::is_grad_initialized, "Check if gradient is initialized");
+        py_tensor.def(
+            "is_parameter",
+            &Tensor::is_parameter,
+            "Whether this tensor is a module parameter, the tensors whose gradients add up in fp32 under "
+            "precision.reduce_dtype: float32.");
         py_tensor.def(
             "assign",
             [](const TensorPtr& self, const TensorPtr& other) {
@@ -255,7 +262,10 @@ void py_module(nb::module_& m) {
         py_auto_context.def("get_gradient_mode", &AutoContext::get_gradient_mode, "Get gradient mode");
         py_auto_context.def(
             "open_device",
-            [](AutoContext& self, nb::object mesh_shape_obj, nb::object device_ids_obj) {
+            [](AutoContext& self,
+               nb::object mesh_shape_obj,
+               nb::object device_ids_obj,
+               std::size_t num_command_queues) {
                 tt::tt_metal::distributed::MeshShape mesh_shape(1, 1);
 
                 if (!mesh_shape_obj.is_none()) {
@@ -275,10 +285,11 @@ void py_module(nb::module_& m) {
                     device_ids = nb::cast<std::vector<int>>(device_ids_obj);
                 }
 
-                self.open_device(mesh_shape, device_ids);
+                self.open_device(mesh_shape, device_ids, num_command_queues);
             },
             nb::arg("mesh_shape") = nb::none(),
             nb::arg("device_ids") = nb::none(),
+            nb::arg("num_command_queues") = 1,
             "Open a mesh device");
         py_auto_context.def("close_device", &AutoContext::close_device, "Close mesh device");
         py_auto_context.def("get_device", &AutoContext::get_device, nb::rv_policy::reference, "Get mesh device");
@@ -369,14 +380,62 @@ void py_module(nb::module_& m) {
         py_parallelism_context.def("get_tp_size", &ParallelismContext::get_tp_size, "Get number of TP devices");
         py_parallelism_context.def("is_ddp_enabled", &ParallelismContext::is_ddp_enabled, "Check if DDP is enabled");
         py_parallelism_context.def("is_tp_enabled", &ParallelismContext::is_tp_enabled, "Check if TP is enabled");
+        py_parallelism_context.def(
+            "get_cp_axis",
+            [](const ParallelismContext& self) -> std::optional<uint32_t> { return self.get_cp_axis(); },
+            "Get CP axis (mesh dimension for context parallelism)");
+        py_parallelism_context.def("get_cp_size", &ParallelismContext::get_cp_size, "Get number of CP devices");
+        py_parallelism_context.def("is_cp_enabled", &ParallelismContext::is_cp_enabled, "Check if CP is enabled");
+        py_parallelism_context.def(
+            "get_cp_config",
+            [](const ParallelismContext& self) -> ContextParallelConfig { return self.get_cp_config(); },
+            "Get the context-parallel options");
+        py_parallelism_context.def(
+            "cp_token_order",
+            &ParallelismContext::cp_token_order,
+            nb::arg("seq_len"),
+            "Global position of each token in device order under the CP sharding; identity without CP. "
+            "x[..., order, :] lays a sequence out for sharding over the CP axis.");
     }
 
     {
         auto py_distributed_config = static_cast<nb::class_<DistributedConfig>>(m.attr("DistributedConfig"));
-        py_distributed_config.def(nb::init<>());
-        py_distributed_config.def(nb::init<bool, bool>(), nb::arg("enable_ddp") = false, nb::arg("enable_tp") = false);
+        py_distributed_config.def(
+            "__init__",
+            [](DistributedConfig* self, bool enable_ddp, bool enable_tp, std::optional<ContextParallelConfig> cp) {
+                new (self) DistributedConfig{.enable_ddp = enable_ddp, .enable_tp = enable_tp, .cp = cp};
+            },
+            nb::arg("enable_ddp") = false,
+            nb::arg("enable_tp") = false,
+            nb::arg("cp") = nb::none());
         py_distributed_config.def_rw("enable_ddp", &DistributedConfig::enable_ddp, "Enable data parallelism");
         py_distributed_config.def_rw("enable_tp", &DistributedConfig::enable_tp, "Enable tensor parallelism");
+        py_distributed_config.def_rw(
+            "cp", &DistributedConfig::cp, nb::arg("cp").none(), "Context-parallel options; None disables CP");
+    }
+
+    {
+        auto py_cp_config = static_cast<nb::class_<ContextParallelConfig>>(m.attr("ContextParallelConfig"));
+        py_cp_config.def(
+            "__init__",
+            [](ContextParallelConfig* self, bool reuse_forward_kv, core::distributed::CpSharding sharding) {
+                new (self) ContextParallelConfig{.reuse_forward_kv = reuse_forward_kv, .sharding = sharding};
+            },
+            nb::arg("reuse_forward_kv") = false,
+            nb::arg("sharding") = core::distributed::CpSharding::Contiguous);
+        py_cp_config.def_rw(
+            "reuse_forward_kv",
+            &ContextParallelConfig::reuse_forward_kv,
+            "Ring attention backward reads the forward's K/V instead of shifting them again");
+        py_cp_config.def_rw("sharding", &ContextParallelConfig::sharding, "How the sequence is split over the CP axis");
+        m.def(
+            "read_cp_config",
+            [](nb::dict device_config) {
+                return read_cp_config(ttml::nanobind::util::obj_to_yaml(device_config));
+            },
+            nb::arg("device_config"),
+            "Context-parallel options from a device_config dict (enable_cp, cp_sharding, cp_reuse_forward_kv); "
+            "None when CP is off");
     }
 
     // Module-level create_tensor functions for creating autograd tensors

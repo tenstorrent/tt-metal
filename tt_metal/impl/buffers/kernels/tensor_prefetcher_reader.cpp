@@ -31,13 +31,17 @@ namespace {
 // Reads each receiver's blocks from its slab in its lane's DRAM bank. Weights are receiver-contiguous, so
 // block `b` of a group is `b` blocks past the start of that group in the receiver's slab, every block is
 // ready, and a run of a group's blocks is one read. A grouped weight's slab stacks its groups, and the reader stages
-// the blocks of every selected group in ascending group order.
+// the blocks of every selected group in selection order: ascending for a mask, list order for an index list.
 class DramBlockSource {
 public:
     uint32_t plan_blocks(
         volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t e, const TensorStream& stream, uint32_t read_trid) {
         // Every lane names the same groups and the same selector.
-        return groups_.select(LanePage(slot, 0).entry(e), read_trid) * stream.block_count;
+        const LanePage page(slot, 0);
+        volatile tt_l1_ptr TensorPrefetcherEntry* entry = page.entry(e);
+        volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout = page.layout_of(entry);
+        return groups_.select(entry, layout->group_stride_bytes, layout->recv_stride_bytes, read_trid) *
+               stream.block_count;
     }
     void begin_tensor(
         volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t e, const TensorStream& stream, uint32_t /*blocks*/) {
