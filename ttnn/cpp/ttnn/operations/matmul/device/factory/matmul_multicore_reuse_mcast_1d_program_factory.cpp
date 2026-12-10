@@ -11,12 +11,13 @@
 #include <utility>
 
 #include "hostdevcommon/common_values.hpp"
+#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
@@ -240,7 +241,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
     // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
     // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded CBs are backed by the
     // tensor buffer and keep their natural page size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size = (in1_is_locally_sharded || use_global_cb)
@@ -1251,7 +1252,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
     // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
     // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded CBs are backed by the
     // tensor buffer and keep their natural page size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);
@@ -3277,7 +3278,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
 
     // Mask-mode sparsity (the sparse matmul): the in0 sender and the in1 sender/writer read the mask
     // page and skip the batches it zeroes, and the in0 receivers and compute loop num_batch_compute
-    // times. Their batch loops scan in0_B outer batches of batchB groups each.
+    // times. Their batch loops scan in0_B outer batches of batchB groups each. In indexed mode
+    // (num_active > 0) the "mask" is the group id list instead: the in0 sender reads nothing, the in1
+    // sender/writer reads the ids only to check them, and every kernel loops num_active times.
     const bool use_sparsity = sparsity.has_value();
     if (use_sparsity) {
         TT_FATAL(
@@ -3308,7 +3311,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
     // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded buffers are backed by the
     // tensor buffer and keep their natural entry size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size =
@@ -3520,6 +3523,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     const DFBSpecName INTERM0_ALIAS_DFB{"intermed0_reload_alias"};
     const DFBSpecName BIAS_DFB{"bias"};
     const DFBSpecName IN0_TRANSPOSED_DFB{"in0_transposed"};
+    const DFBSpecName BATCH_VALID_DFB{"batch_valid"};
 
     const ScratchpadSpecName SPARSITY_IN0_SCRATCH{"sparsity_in0"};
     const ScratchpadSpecName SPARSITY_IN1_SCRATCH{"sparsity_in1"};
@@ -3547,8 +3551,11 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     // the bias add keeps reading the partials buffer via SrcA. The alias is handed to the compute
     // kernel as the MM_PARTIALS_RELOAD_ALIAS define plus its own binding, which selects the alias
     // reload path there. Without bias the reload reads the partials buffer and the flag is set on it.
-    const bool bias_reload_alias =
-        fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 && bias_tensor.has_value();
+    // Quasar's buffers cannot move the alias's read pointer, so with a fused bias the reload stays on SrcA there
+    // (#67010).
+    const bool reload_partials_to_dest = fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 &&
+                                         !(device.arch() == tt::ARCH::QUASAR && bias_tensor.has_value());
+    const bool bias_reload_alias = reload_partials_to_dest && bias_tensor.has_value();
 
     // ------------------------------------------------------------------
     // Defines
@@ -3562,6 +3569,15 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     if (use_sparsity) {
         mm_kernel_in0_sender_writer_defines["SPARSITY"] = "1";
         mm_kernel_in1_sender_writer_defines["SPARSITY"] = "1";
+    }
+    // With get_batch_from_reader, each in0 kernel tells the compute kernel on its node, batch by batch,
+    // whether to skip the batch. Quasar has no mailbox from data movement cores to compute, so there the
+    // flags go through the batch_valid buffer (as in the sparse matmul factory).
+    const bool use_batch_valid_dfb =
+        use_sparsity && sparsity->get_batch_from_reader && device.arch() == tt::ARCH::QUASAR;
+    if (use_batch_valid_dfb) {
+        mm_kernel_in0_sender_writer_defines["BATCH_VALID_DFB"] = "1";
+        mm_kernel_defines["BATCH_VALID_DFB"] = "1";
     }
     if (bias_tensor.has_value()) {
         mm_kernel_defines["FUSE_BIAS"] = "1";
@@ -3824,6 +3840,17 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         });
     }
 
+    if (use_batch_valid_dfb) {
+        // One 16-bit flag per entry, read by compute with read_tile_value and never unpacked (Quasar has
+        // RawUInt16 but not UInt16). Two entries let an in0 kernel run a batch ahead of compute.
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = BATCH_VALID_DFB,
+            .entry_size = tt::tt_metal::hal::get_l1_alignment(),
+            .num_entries = 2,
+            .data_format_metadata = tt::DataFormat::RawUInt16,
+        });
+    }
+
     // The mask page, one copy per kernel that scans it. The in0 sender and the in1 sender/writer
     // share a node and each re-reads the mask pages on its own schedule, so each gets its own copy,
     // which it fills and reads itself. No kernel exchanges FIFO credits on a copy, so each copy is a
@@ -3985,7 +4012,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 {"batchB", use_sparsity ? sparsity->batchB : 0u},
                 {"bcast_A", use_sparsity ? static_cast<uint32_t>(sparsity->bcast_A) : 1u},
                 {"get_batch_from_reader", use_sparsity ? static_cast<uint32_t>(sparsity->get_batch_from_reader) : 0u},
-                {"num_active", 0u},
+                {"num_active", use_sparsity ? sparsity->num_active : 0u},
             };
             if (use_sparsity) {
                 cta.insert({"sparsity_pagesize", mask_aligned_page_size});
@@ -4026,6 +4053,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         };
 
     kernels.push_back(make_in0_sender_spec(IN0_SENDER, true, IN0_DFB));
+    // Only with sparsity, whose in0 is interleaved, so no no-work sender exists to bind it.
+    if (use_batch_valid_dfb) {
+        kernels.back().dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = BATCH_VALID_DFB,
+            .accessor_name = "batch_valid",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+    }
 
     // Both no-work senders work the relay buffer, not in0 (see its declaration above).
     if (has_in0_no_work_in_receiver_kernel) {
@@ -4062,6 +4097,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 },
             .hw_config = in0_sender_hw_config,
         });
+        if (use_batch_valid_dfb) {
+            kernels.back().compiler_options.defines["BATCH_VALID_DFB"] = "1";
+            kernels.back().dfb_bindings.push_back(DFBBinding{
+                .dfb_spec_name = BATCH_VALID_DFB,
+                .accessor_name = "batch_valid",
+                .endpoint_type = DFBEndpointType::PRODUCER,
+            });
+        }
     }
 
     // ---- in1 sender / output writer --------------------------------------
@@ -4122,7 +4165,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                     {"out_subblock_tile_count", out_subblock_w * out_subblock_h},
                     {"MtNt", M * N},
                     {"compact_output", use_sparsity ? static_cast<uint32_t>(sparsity->compact_output) : 0u},
-                    {"num_active", 0u},
+                    {"num_active", use_sparsity ? sparsity->num_active : 0u},
                 },
             .hw_config = in1_sender_hw_config,
         };
@@ -4197,7 +4240,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         // below: add a Float32 buffer to the compute kernel and it needs one here too.
         if (fp32_dest_acc_en) {
             const DFBSpecName marked = bias_reload_alias ? INTERM0_ALIAS_DFB : INTERM0_DFB;
-            const bool mark = interm0_data_format == tt::DataFormat::Float32;
+            const bool mark = reload_partials_to_dest;
             auto add_if_float32 = [&](const DFBSpecName& name, tt::DataFormat fmt) {
                 if (fmt != tt::DataFormat::Float32) {
                     return;
@@ -4279,6 +4322,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
             compute_dfb_bindings.push_back(DFBBinding{
                 .dfb_spec_name = IN0_TRANSPOSED_DFB,
                 .accessor_name = "in0_transposed",
+                .endpoint_type = DFBEndpointType::CONSUMER,
+            });
+        }
+
+        if (use_batch_valid_dfb) {
+            compute_dfb_bindings.push_back(DFBBinding{
+                .dfb_spec_name = BATCH_VALID_DFB,
+                .accessor_name = "batch_valid",
                 .endpoint_type = DFBEndpointType::CONSUMER,
             });
         }
@@ -5140,7 +5191,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
     // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
     // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded buffers are backed by the
     // tensor buffer and keep their natural entry size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);
