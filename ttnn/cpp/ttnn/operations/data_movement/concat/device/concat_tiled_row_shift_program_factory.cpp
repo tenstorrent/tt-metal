@@ -62,8 +62,10 @@ tt::tt_metal::ProgramRunArgs row_shift_run_args(
         row_varargs.push_back(input.get().padded_shape()[-2] / TILE_HEIGHT);
     }
 
-    // Every core of the grid, with an empty range where there are fewer tiles
-    // than cores, so that the core set does not follow the tile count.
+    // Splits the output tiles evenly over the grid: each core gets base tiles,
+    // and the first extra cores one more. The program runs on every core of the
+    // grid whatever the tile count, since its core set is compiled in, so with
+    // fewer tiles than cores the last cores get none.
     const CoreCoord grid = output.device().compute_with_storage_grid_size();
     const auto cores = grid_to_cores(grid.x * grid.y, grid.x, grid.y, /*row_wise=*/true);
     const uint32_t base = num_output_tiles / cores.size();
