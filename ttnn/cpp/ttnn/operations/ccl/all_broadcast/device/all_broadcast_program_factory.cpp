@@ -534,8 +534,8 @@ tt::tt_metal::ProgramRunArgs AllBroadcastProgramFactory::override_runtime_argume
     if (!all_broadcast_program_is_row_free(operation_attributes, input)) {
         return run_args;
     }
-    // A row-free program is tiled, so there is one width shard per row, and
-    // the kernels name the range after the tiles.
+    // A row-free program is tiled, so the kernels name the range after the
+    // tiles.
     tt::tt_metal::KernelRunArgs reader_run_args{.kernel = READER};
     tt::tt_metal::KernelRunArgs writer_run_args{.kernel = WRITER};
     const auto cores = link_worker_cores(operation_attributes, input);
