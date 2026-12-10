@@ -91,6 +91,13 @@ CMake entry to add. Name every collected callable `test_*`.
 7. Use existing `TemplateParameter`, `RuntimeParameter`, constraint, golden,
    and result helpers before adding new ones. Template/runtime struct order
    must match the generated C++ fields exactly.
+8. For an operand B format that differs from A
+   (`InputOutputFormat(..., input_format_B=...)`), use
+   `formats.input_format_B` for B's stimuli, golden format and
+   `StimuliConfig` slot; the pytest id then spells the formats `A+B->out`.
+   `MatmulGolden` reads a block-float operand as its L1 tile image, so write
+   that operand to L1 untilized and tilize only the others. Matmul unpacks
+   in1 into SrcA, so the kernel configures unpacker A with B's formats.
 
 ### C++
 

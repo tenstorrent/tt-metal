@@ -30,6 +30,8 @@ from helpers.llk_params import (
 from helpers.logger import logger
 from helpers.matmul_sweep import (
     MATMUL_CONFIG_AXES,
+    MATMUL_MIXED_B_FIDELITIES,
+    MATMUL_MIXED_B_FORMATS,
     MATMUL_TILE_SHAPE_PAIRS,
     MATMUL_TINY_IN0_PAIRS,
     ODD_REUSE_KT_DIMS,
@@ -86,6 +88,7 @@ from helpers.utils import passed_test
 def generate_format_aware_matmul_combinations(
     formats_list: List[FormatConfig],
     dest_acc_modes: List[DestAccumulation],
+    kt_dims=range(1, 5),
 ):
     """
     Generate matmul dimension combinations for multiple tiles.
@@ -105,7 +108,9 @@ def generate_format_aware_matmul_combinations(
             max_tiles = max_dest_tiles(
                 dest_acc == DestAccumulation.Yes or is_dest_acc_needed(fmt)
             )
-            dimensions_list = generate_matmul_dimension_combinations(max_tiles)
+            dimensions_list = generate_matmul_dimension_combinations(
+                max_tiles, kt_dims=kt_dims
+            )
             combinations.extend(
                 [
                     (
@@ -132,13 +137,26 @@ ALL_MATMUL_COMBINATIONS = generate_format_aware_matmul_combinations(
 )
 
 
+# Block-float in1 beside a wider in0 (MATMUL_MIXED_B_FORMATS) at K=4, the deepest K this
+# sweep has; test_perf_matmul measures the same formats at its long K.
+MIXED_B_MATMUL_COMBINATIONS = generate_format_aware_matmul_combinations(
+    MATMUL_MIXED_B_FORMATS, DEST_ACC_MODES, kt_dims=(4,)
+)
+
 MATMUL_AXIS_NAMES = ("formats", "dest_acc", "ct_dim", "rt_dim", "kt_dim")
 
+MATMUL_PARAMS = [
+    (math_fidelity, *combination)
+    for fidelities, combinations in (
+        (ALL_MATH_FIDELITIES, ALL_MATMUL_COMBINATIONS),
+        (MATMUL_MIXED_B_FIDELITIES, MIXED_B_MATMUL_COMBINATIONS),
+    )
+    for math_fidelity in fidelities
+    for combination in combinations
+]
 
-@parametrize(
-    math_fidelity=ALL_MATH_FIDELITIES,
-    **flat_axes(MATMUL_AXIS_NAMES, ALL_MATMUL_COMBINATIONS),
-)
+
+@parametrize(**flat_axes(("math_fidelity", *MATMUL_AXIS_NAMES), MATMUL_PARAMS))
 # Note: this test is used to test boot modes, that is why it has them piped as default arguments to the test itself
 def test_matmul(
     math_fidelity,
@@ -162,7 +180,7 @@ def test_matmul(
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_A_dimensions,
-        stimuli_format_B=formats.input_format,
+        stimuli_format_B=formats.input_format_B,
         input_dimensions_B=input_B_dimensions,
         spec_A=sfpu_false_spec,
         spec_B=sfpu_false_spec,
@@ -182,20 +200,18 @@ def test_matmul(
         # Golden cannot model FPU strided for tilized data computation, so we tilize output after computation
         tilize=True,
         input_A_format=formats.input_format,
-        input_B_format=formats.input_format,
+        input_B_format=formats.input_format_B,
     )
 
-    if formats.input_format != DataFormat.Bfp8_b:
-        tilized_A = tilize_block(
-            src_A, dimensions=input_A_dimensions, stimuli_format=formats.input_format
-        )
-        tilized_B = tilize_block(
-            src_B, dimensions=input_B_dimensions, stimuli_format=formats.input_format
-        )
-    else:
-        # BFP8 format requires special handling for tilization
-        tilized_A = src_A
-        tilized_B = src_B
+    def l1_image(src, dimensions, stimuli_format):
+        # MatmulGolden reads a block-float operand as the L1 tile image (it quantizes it in
+        # that order and untilizes it), so only the other formats are tilized here.
+        if stimuli_format.is_block_float():
+            return src
+        return tilize_block(src, dimensions=dimensions, stimuli_format=stimuli_format)
+
+    tilized_A = l1_image(src_A, input_A_dimensions, formats.input_format)
+    tilized_B = l1_image(src_B, input_B_dimensions, formats.input_format_B)
 
     # Parameters with one value per variant are templates.
     configuration = TestConfig(
@@ -225,7 +241,7 @@ def test_matmul(
             tilized_A.flatten(),
             formats.input_format,
             tilized_B.flatten(),
-            formats.input_format,
+            formats.input_format_B,
             formats.output_format,
             tile_count_A=tile_cnt_A,
             tile_count_B=tile_cnt_B,
