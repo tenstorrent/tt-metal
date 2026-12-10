@@ -122,7 +122,11 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
 
     bool tilized = input_tensor.layout() == ttnn::TILE_LAYOUT;
 
-    const uint32_t num_width_shards = num_width_shards_of(input_tensor);
+    uint32_t num_width_shards = 1;
+    if (!tilized && (input_tensor.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED ||
+                     input_tensor.memory_config().memory_layout() == TensorMemoryLayout::BLOCK_SHARDED)) {
+        num_width_shards = input_tensor.padded_shape()[-1] / input_tensor.memory_config().shard_spec()->shape[1];
+    }
     // Get OP Config, topology config
     auto [num_targets_forward, num_targets_backward] = ::ttnn::ccl::get_forward_backward_line_mcast_distance(
         ring_size, ring_index, operation_attributes.topology, true);
@@ -174,6 +178,9 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
         dfb_num_entries = 3 * num_rows_per_packet;
         dfb_page_size = buffer_page_size;
     }
+
+    // Tensor Info
+    const auto input_tensor_num_pages = input_tensor.mesh_buffer().num_pages();
 
     // KERNEL CREATION
     // Reader
@@ -344,8 +351,13 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
         barrier_core = mesh_device->worker_core_from_logical_core(core);
 
         // Set reader runtime args
-        const auto [input_tile_id_start, input_tile_id_end] =
-            link_page_range(input_tensor, operation_attributes.num_links, link);
+        uint32_t base_pages_per_worker = input_tensor_num_pages / operation_attributes.num_links;
+        if (!tilized) {
+            base_pages_per_worker = num_rows / operation_attributes.num_links;
+        }
+        uint32_t remainder = input_tensor_num_pages % operation_attributes.num_links;
+        uint32_t input_tile_id_start = (link * base_pages_per_worker) + std::min(link, remainder);
+        uint32_t input_tile_id_end = ((link + 1) * base_pages_per_worker) + std::min(link + 1, remainder);
 
         AddRuntimeArgsForNode(
             reader_run_args.runtime_arg_values,
@@ -477,40 +489,6 @@ ttnn::device_operation::MeshWorkloadArtifacts AllBroadcastProgramFactory::create
     }
 
     return artifacts;
-}
-
-bool all_broadcast_program_is_row_free(const AllBroadcastParams& operation_attributes, const Tensor& input) {
-    return input.layout() == ttnn::TILE_LAYOUT &&
-           input.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
-           operation_attributes.output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED;
-}
-
-void AllBroadcastProgramFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
-    const AllBroadcastParams& operation_attributes,
-    const Tensor& input,
-    std::vector<Tensor>& /*output_tensors*/,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
-    // Any other program keeps the rows in its hash, so a hit has the same
-    // page ranges. The buffer bindings have already patched the addresses.
-    // They always resolve because the op creates its outputs and takes one
-    // input, so no two tensor slots share a buffer. With this override the
-    // adapter skips its check for unpatchable aliased buffers, so an optional
-    // output tensor would need its address rewritten here.
-    if (!all_broadcast_program_is_row_free(operation_attributes, input)) {
-        return;
-    }
-    // A row-free program is tiled, so there is one width shard per row.
-    const auto cores = link_worker_cores(operation_attributes, input);
-    for (uint32_t link = 0; link < operation_attributes.num_links; link++) {
-        const auto [start, end] = link_page_range(input, operation_attributes.num_links, link);
-        auto& reader_args = tt::tt_metal::GetRuntimeArgs(program, kReaderKernel, cores[link]);
-        reader_args[1] = start;
-        reader_args[2] = end;
-        auto& writer_args = tt::tt_metal::GetRuntimeArgs(program, kWriterKernel, cores[link]);
-        writer_args[2] = start;
-        writer_args[3] = end;
-    }
 }
 
 }  // namespace ttnn::prim

@@ -141,7 +141,8 @@ bool typecast_rm_chunked_is_shape_free(const TypecastParams& args, const Typecas
     const auto& input = tensor_args.input;
     // A padded input keeps the full hash, since the kernels take its logical
     // and padded heights at compile time.
-    return args.runtime_shapes && input.layout() == Layout::ROW_MAJOR && !input.is_sharded() &&
+    return args.runtime_shapes && input.layout() == Layout::ROW_MAJOR &&
+           args.output_layout.value_or(Layout::ROW_MAJOR) == Layout::ROW_MAJOR && !input.is_sharded() &&
            !args.sub_core_grids.has_value() && !args.output_memory_config.is_sharded() &&
            !tensor_args.preallocated_output.has_value() && input.logical_volume() != 0 &&
            input.logical_shape() == input.padded_shape();

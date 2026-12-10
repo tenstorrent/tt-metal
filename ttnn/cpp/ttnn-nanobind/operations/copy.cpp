@@ -31,6 +31,7 @@ void bind_global_typecast(nb::module_& mod) {
             output_tensor (Optional[ttnn.Tensor]): Preallocated tensor to store the output.
             sub_core_grids (Optional[ttnn.CoreRangeSet]): Cores to run the operation on.
             output_layout (Optional[ttnn.Layout]): Layout of the output. Defaults to the input layout. A preallocated output_tensor must have this layout.
+            runtime_shapes (bool, optional): for a non-empty, unpadded interleaved ROW_MAJOR device tensor with an interleaved output and without sub_core_grids or a preallocated output, one program serves every row count of the same row width and rank from one row per core up, and a cache hit rewrites its per-core runtime args. Has no effect on other tensors. Defaults to `False`.
 
         Returns:
             ttnn.Tensor: The tensor with the given data type, layout and memory configuration.
@@ -71,14 +72,16 @@ void bind_global_typecast(nb::module_& mod) {
                 const std::optional<MemoryConfig>&,
                 const std::optional<Tensor>&,
                 const std::optional<CoreRangeSet>&,
-                const std::optional<Layout>&>(&ttnn::typecast),
+                const std::optional<Layout>&,
+                bool>(&ttnn::typecast),
             nb::arg("input_tensor"),
             nb::arg("dtype"),
             nb::kw_only(),
             nb::arg("memory_config") = nb::none(),
             nb::arg("output_tensor") = nb::none(),
             nb::arg("sub_core_grids") = nb::none(),
-            nb::arg("output_layout") = nb::none()),
+            nb::arg("output_layout") = nb::none(),
+            nb::arg("runtime_shapes") = false),
         ttnn::overload_t(
             nb::overload_cast<
                 const Tensor&,
@@ -87,7 +90,8 @@ void bind_global_typecast(nb::module_& mod) {
                 const std::optional<MemoryConfig>&,
                 const std::optional<Tensor>&,
                 const std::optional<CoreRangeSet>&,
-                const std::optional<Layout>&>(&ttnn::typecast),
+                const std::optional<Layout>&,
+                bool>(&ttnn::typecast),
             nb::arg("input_tensor"),
             nb::arg("input_dtype"),
             nb::arg("output_dtype"),
@@ -95,7 +99,8 @@ void bind_global_typecast(nb::module_& mod) {
             nb::arg("memory_config") = nb::none(),
             nb::arg("output_tensor") = nb::none(),
             nb::arg("sub_core_grids") = nb::none(),
-            nb::arg("output_layout") = nb::none()));
+            nb::arg("output_layout") = nb::none(),
+            nb::arg("runtime_shapes") = false));
 }
 
 }  // namespace

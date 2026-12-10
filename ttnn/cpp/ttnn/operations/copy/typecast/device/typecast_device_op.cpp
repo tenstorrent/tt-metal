@@ -245,7 +245,7 @@ ttsl::hash::hash_t TypecastDeviceOperation::compute_program_hash(
     if (!typecast_rm_chunked_is_shape_free(args, tensor_args)) {
         // The flag stays out of the full hash. Where it has no effect, the
         // program is the same either way. A new field must be copied here too.
-        static_assert(reflect::size<TypecastParams>() == 8);
+        static_assert(reflect::size<TypecastParams>() == 9);
         const TypecastParams without_flag{
             .input_dtype = args.input_dtype,
             .output_dtype = args.output_dtype,
@@ -253,7 +253,8 @@ ttsl::hash::hash_t TypecastDeviceOperation::compute_program_hash(
             .fp32_dest_acc_en = args.fp32_dest_acc_en,
             .preserve_fp32_precision = args.preserve_fp32_precision,
             .bfp8_pack_precise = args.bfp8_pack_precise,
-            .sub_core_grids = args.sub_core_grids};
+            .sub_core_grids = args.sub_core_grids,
+            .output_layout = args.output_layout};
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<TypecastDeviceOperation>, without_flag, tensor_args);
     }
@@ -296,7 +297,8 @@ Tensor typecast(
     bool bfp8_pack_precise,
     const std::optional<Tensor>& preallocated_output,
     const std::optional<CoreRangeSet>& sub_core_grids,
-    const std::optional<Layout>& output_layout) {
+    const std::optional<Layout>& output_layout,
+    bool runtime_shapes) {
     return ttnn::device_operation::launch<TypecastDeviceOperation>(
         TypecastParams{
             .input_dtype = input.dtype(),
@@ -307,6 +309,7 @@ Tensor typecast(
             .bfp8_pack_precise = bfp8_pack_precise,
             .sub_core_grids = sub_core_grids,
             .output_layout = output_layout,
+            .runtime_shapes = runtime_shapes,
         },
         TypecastInputs{.input = input, .preallocated_output = preallocated_output});
 }

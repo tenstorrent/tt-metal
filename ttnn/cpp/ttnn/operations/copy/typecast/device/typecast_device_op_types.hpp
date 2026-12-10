@@ -21,6 +21,9 @@ struct TypecastParams {
     const std::optional<CoreRangeSet> sub_core_grids = std::nullopt;
     // Unset keeps the input layout.
     const std::optional<tt::tt_metal::Layout> output_layout = std::nullopt;
+    // A row-major program serves every row count of the same row width and
+    // rank, and a hit rewrites its per-core args (see typecast_rm_chunked_is_shape_free).
+    const bool runtime_shapes = false;
 };
 
 struct TypecastInputs {

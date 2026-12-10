@@ -40,7 +40,8 @@ Tensor typecast_on_device(
     const MemoryConfig& output_memory_config,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids,
-    const std::optional<Layout>& output_layout = std::nullopt) {
+    const std::optional<Layout>& output_layout = std::nullopt,
+    bool runtime_shapes = false) {
     const DataType input_dtype = input_tensor.dtype();
     // Zero the implicit tile padding before packing to a block-float format: the pack reads whole
     // 16-lane blocks, padding included. The fill writes in place, so it must run on a copy to keep
@@ -69,7 +70,8 @@ Tensor typecast_on_device(
         bfp8_pack_precise,
         optional_output_tensor,
         sub_core_grids,
-        output_layout);
+        output_layout,
+        runtime_shapes);
 }
 
 bool row_major_pages_match(
@@ -88,10 +90,17 @@ Tensor typecast_device(
     const DataType& output_dtype,
     const MemoryConfig& output_memory_config,
     const std::optional<Tensor>& optional_output_tensor,
-    const std::optional<CoreRangeSet>& sub_core_grids) {
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    bool runtime_shapes = false) {
     if (row_major_pages_match(input_tensor, output_dtype, output_memory_config)) {
         return typecast_on_device(
-            input_tensor, output_dtype, output_memory_config, optional_output_tensor, sub_core_grids);
+            input_tensor,
+            output_dtype,
+            output_memory_config,
+            optional_output_tensor,
+            sub_core_grids,
+            std::nullopt,
+            runtime_shapes);
     }
     // Width or block sharded row-major pages hold part of a row; move through full-row DRAM pages.
     auto source = input_tensor;
@@ -99,10 +108,17 @@ Tensor typecast_device(
         source = ttnn::to_memory_config(input_tensor, ttnn::DRAM_MEMORY_CONFIG);
     }
     if (row_major_pages_match(source, output_dtype, output_memory_config)) {
-        return typecast_on_device(source, output_dtype, output_memory_config, optional_output_tensor, sub_core_grids);
+        return typecast_on_device(
+            source,
+            output_dtype,
+            output_memory_config,
+            optional_output_tensor,
+            sub_core_grids,
+            std::nullopt,
+            runtime_shapes);
     }
-    const auto interleaved =
-        typecast_on_device(source, output_dtype, ttnn::DRAM_MEMORY_CONFIG, std::nullopt, sub_core_grids);
+    const auto interleaved = typecast_on_device(
+        source, output_dtype, ttnn::DRAM_MEMORY_CONFIG, std::nullopt, sub_core_grids, std::nullopt, runtime_shapes);
     return ttnn::to_memory_config(interleaved, output_memory_config, std::nullopt, optional_output_tensor);
 }
 
@@ -192,7 +208,8 @@ inline Tensor typecast_impl(
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
-    const std::optional<Layout>& output_layout_arg = std::nullopt) {
+    const std::optional<Layout>& output_layout_arg = std::nullopt,
+    bool runtime_shapes = false) {
     // The layout changes only on request; a preallocated output in another layout is an error, not a retile.
     const auto output_layout = output_layout_arg.value_or(input_tensor.layout());
     TT_FATAL(
@@ -233,7 +250,8 @@ inline Tensor typecast_impl(
         return typecast_layout_change(
             input_tensor, output_dtype, output_layout, output_memory_config, optional_output_tensor, sub_core_grids);
     }
-    return typecast_device(input_tensor, output_dtype, output_memory_config, optional_output_tensor, sub_core_grids);
+    return typecast_device(
+        input_tensor, output_dtype, output_memory_config, optional_output_tensor, sub_core_grids, runtime_shapes);
 }
 
 }  // namespace ttnn::operations::copy::detail
@@ -246,7 +264,8 @@ Tensor typecast(
     const std::optional<MemoryConfig>& memory_config_arg,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids,
-    const std::optional<Layout>& output_layout) {
+    const std::optional<Layout>& output_layout,
+    bool runtime_shapes) {
     if (optional_output_tensor.has_value()) {
         TT_FATAL(
             output_dtype == optional_output_tensor.value().dtype(),
@@ -254,7 +273,7 @@ Tensor typecast(
     }
 
     return operations::copy::detail::typecast_impl(
-        input, output_dtype, memory_config_arg, optional_output_tensor, sub_core_grids, output_layout);
+        input, output_dtype, memory_config_arg, optional_output_tensor, sub_core_grids, output_layout, runtime_shapes);
 }
 
 Tensor typecast(
@@ -264,7 +283,8 @@ Tensor typecast(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids,
-    const std::optional<Layout>& output_layout) {
+    const std::optional<Layout>& output_layout,
+    bool runtime_shapes) {
     TT_FATAL(tt_input_dtype == input_tensor.dtype(), "input dtype and input tensor's dtype provided should match");
     if (optional_output_tensor.has_value()) {
         TT_FATAL(
@@ -272,7 +292,13 @@ Tensor typecast(
             "If both output dtype and output tensor provided dtype should match");
     }
     return operations::copy::detail::typecast_impl(
-        input_tensor, tt_output_dtype, memory_config, optional_output_tensor, sub_core_grids, output_layout);
+        input_tensor,
+        tt_output_dtype,
+        memory_config,
+        optional_output_tensor,
+        sub_core_grids,
+        output_layout,
+        runtime_shapes);
 }
 
 }  // namespace ttnn
