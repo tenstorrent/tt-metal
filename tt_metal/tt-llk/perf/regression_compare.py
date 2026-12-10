@@ -66,11 +66,12 @@ _HISTORY = None
 
 
 def _naming_history():
-    """``({old test name: current}, {current test: {old column: current column}})``.
+    """``({old test name: current}, {current test: {old column: current column}},
+    {current test: {column: value a run without it measured}})``.
 
-    Read from the schema catalog, the one place a rename is recorded. Without it
-    a renamed test or column would match no baseline point and pass unchecked, so
-    a missing catalog stops the run instead of being skipped.
+    Read from the schema catalog, the one place a rename or a new column's default
+    is recorded. Without it a renamed test or column would match no baseline point
+    and pass unchecked, so a missing catalog stops the run instead of being skipped.
     """
     global _HISTORY
     if _HISTORY is None:
@@ -80,7 +81,7 @@ def _naming_history():
                 "to match renamed tests and columns against the baseline"
             )
         catalog = runpy.run_path(str(SCHEMA_CATALOG))
-        tests, columns = {}, {}
+        tests, columns, defaults = {}, {}, {}
         for name in ("PERF_TEST_SCHEMAS", "PERF_TEST_SCHEMAS_QSR"):
             for current, entry in catalog[name].items():
                 tests.update(entry.get("test_name_aliases", {}))
@@ -91,7 +92,8 @@ def _naming_history():
                     for old, new in entry.get("aliases", {}).items()
                     if old not in live
                 }
-        _HISTORY = tests, columns
+                defaults[current] = dict(entry.get("column_defaults", {}))
+        _HISTORY = tests, columns, defaults
     return _HISTORY
 
 
@@ -124,6 +126,24 @@ def _canonical_columns(frame):
             if c in frame.columns and frame[c].isna().all()
         ]
     )
+
+
+def _fill_column_defaults(frame):
+    """Give a test's rows the catalog default of a column its run did not record.
+
+    A run from before the column existed measured the default, so it matches the
+    current run's default point instead of every point reading as new and missing.
+    """
+    column_defaults = _naming_history()[2]
+    for module in frame[MODULE_COL].dropna().unique():
+        rows = frame[MODULE_COL] == module
+        for col, value in column_defaults.get(module, {}).items():
+            if col not in frame.columns:
+                frame[col] = pd.NA
+            if frame.loc[rows, col].isna().all():
+                frame[col] = frame[col].astype(object)
+                frame.loc[rows, col] = value
+    return frame
 
 
 def _is_ignored(col):
@@ -215,7 +235,7 @@ def _read_frames(paths):
         if MODULE_COL not in frame.columns:
             frame[MODULE_COL] = _module_of(path)
         frame[MODULE_COL] = frame[MODULE_COL].map(_canonical_module)
-        frames.append(_canonical_columns(frame))
+        frames.append(_fill_column_defaults(_canonical_columns(frame)))
     return frames
 
 
