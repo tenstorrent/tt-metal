@@ -352,6 +352,8 @@ class Hy4PrefillReference:
         final_positions=None,
         start_state: dict | None = None,
         on_state=None,
+        inputs_embeds: torch.Tensor | None = None,
+        rope: tuple | None = None,
     ):
         """Prefill ``token_ids`` (1-D, positions 0..S-1) through layers ``[0, num_layers)``.
 
@@ -359,19 +361,29 @@ class Hy4PrefillReference:
         ``sink.on_final`` after a full-stack run; prefill is causal, so row ``p`` is the last row of the
         ``p + 1``-token prefix. ``start_state`` (``{"layer", "streams", "topk"}``) resumes after a saved
         layer; ``on_state(state)`` is offered the same dict after every layer so a long run can checkpoint.
+        ``inputs_embeds`` ``[S, D]`` replaces the token embedding (an image prompt: ``vision.scatter_image_rows``) and
+        ``rope`` = (cos, sin) ``[S, rope / 2]`` the one-axis angles (M-RoPE positions: ``vision.mrope_cos_sin``).
         """
         cfg = self.cfg
         n_layers = cfg.num_hidden_layers if num_layers is None else num_layers
         token_ids = torch.as_tensor(token_ids, dtype=torch.long).flatten()
         S = token_ids.numel()
-        cos, sin = rope_cos_sin(torch.arange(S), cfg.qk_rope_head_dim, cfg.rope_theta, self.rope_fp64)
+        if rope is not None:
+            cos, sin = rope
+            assert cos.shape == sin.shape == (S, cfg.qk_rope_head_dim // 2), (tuple(cos.shape), S)
+        else:
+            cos, sin = rope_cos_sin(torch.arange(S), cfg.qk_rope_head_dim, cfg.rope_theta, self.rope_fp64)
 
         if start_state is not None:
             first = start_state["layer"] + 1
             x4, topk = start_state["streams"], start_state["topk"]
         else:
             first, topk = 0, None
-            emb = self.ckpt.get("model.embed_tokens.weight")[token_ids].to(F32)
+            if inputs_embeds is not None:
+                assert inputs_embeds.shape == (S, cfg.hidden_size), (tuple(inputs_embeds.shape), S)
+                emb = inputs_embeds.to(F32)
+            else:
+                emb = self.ckpt.get("model.embed_tokens.weight")[token_ids].to(F32)
             x4 = emb.unsqueeze(1).expand(S, cfg.hc_mult, cfg.hidden_size).contiguous()
 
         pool = ThreadPoolExecutor(1) if self.prefetch else None
