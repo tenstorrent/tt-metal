@@ -39,7 +39,8 @@ With a wrapper, [tt-run-rank](../../../tools/scaleout/README_tt_run_rank.md) rea
 
 The workload owns graceful close. In C++, catch the interrupted wait at the boundary that owns the
 mesh, close it or let its scope end, and return 143 on STOP. TTNN's mesh context manager runs the same
-close from its `finally` block. The [mesh close](../mesh_device.cpp) skips or leaves its cross-rank
+close from its `finally` block. A Python rank handling a direct Ctrl-C reports its
+`KeyboardInterrupt` to the wrapper before closing, preserving exit code 130. The [mesh close](../mesh_device.cpp) skips or leaves its cross-rank
 barrier after STOP and continues through the usual local device and runtime cleanup. A stopped rank
 skips `MPI_Finalize`. An uncaught C++ exception, a blocked native operation that still owns user buffers,
 and a signal during MPI initialization or finalization can still require immediate exit.

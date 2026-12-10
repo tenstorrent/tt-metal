@@ -181,6 +181,10 @@ barrier while rank 1 delays joining. Signal delivery, rank attribution, exit cod
 checks accompany the close assertion. The native C++ test also interrupts two ranks waiting in different
 barriers. It checks that each mesh owner finishes closing before the process exits. The peer-death cases
 require the surviving rank to close even when its peer can never join the close barrier.
+Two Ctrl-C cases check that both mesh owners finish closing and the job returns 130. One signals
+the launcher of a C++ job. The other signals a Python rank, checks its wrapper reports the original
+`KeyboardInterrupt`, and checks that both cluster destructors finish after mesh close. The Python test observes the explicit
+native close. The C++ audit below also checks the return from `~MeshDevice()` on scope exit.
 
 The optional [GDB audit](audit_mesh_close.gdb) checks **function returns** in a C++ workload.
 It needs a symbol-bearing build and permission to debug a child process. From the repository root, run

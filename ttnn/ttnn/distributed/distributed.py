@@ -695,31 +695,30 @@ def close_mesh_device(mesh_device):
     """
     close_mesh_device(multi_device: ttnn.Multi) -> None:
 
-    Close the device and remove it from the device cache. In a job with peers, a close reached with an exception in
-    flight (the ``with`` / ``finally`` of a failing rank) goes to teardown instead (``_fail``).
+    Close the device and remove it from the device cache. A rank interrupted by Ctrl-C reports the failure
+    to its wrapper before continuing the normal device close.
     """
     exc = sys.exc_info()[1]
     if exc is not None and not (isinstance(exc, SystemExit) and exc.code in (0, None)):
-        _fail(exc)
+        if _report_rank_failure(exc) and not isinstance(exc, KeyboardInterrupt):
+            ttnn._ttnn.multi_device.teardown()
     return ttnn._ttnn.multi_device.close_mesh_device(mesh_device)
 
 
 _rank_pid = None  # the process that installed the rank hooks; a forked child inherits them and must not act
 
 
-def _fail(exc):
-    """This rank failed in Python (an exception unwinding into the mesh close, a KeyboardInterrupt, a sys.exit(n),
-    or an uncaught exception): tell its tt-run-rank wrapper why, so it stops the job, then go to teardown."""
+def _report_rank_failure(exc):
+    """Record the first failure and tell this rank's wrapper why the job should stop."""
     if os.getpid() != _rank_pid:
-        return
+        return False
     if isinstance(exc, SystemExit):
         code = exc.code if isinstance(exc.code, int) else 1
     else:
         code = 130 if isinstance(exc, KeyboardInterrupt) else 1
     text = " ".join(str(exc).split("backtrace:")[0].split())[:400]  # the wrapper reads one line
     reason = f"Python exception {type(exc).__name__}{': ' + text if text else ''}"
-    if ttnn._ttnn.multi_device.fail_rank(code, reason):
-        ttnn._ttnn.multi_device.teardown(reason)
+    return ttnn._ttnn.multi_device.fail_rank(code, reason)
 
 
 def _install_rank_hooks():
@@ -735,7 +734,14 @@ def _install_rank_hooks():
 
     def excepthook(etype, value, tb):
         previous_excepthook(etype, value, tb)
-        _fail(value)
+        first_failure = _report_rank_failure(value)
+        if isinstance(value, KeyboardInterrupt) and os.getpid() == _rank_pid:
+            # The owner is already unwinding. A later job-wide STOP must leave its cleanup running.
+            if signal.getsignal(signal.SIGTERM) is on_rank_signal:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            raise SystemExit(128 + signal.SIGINT)
+        if first_failure:
+            ttnn._ttnn.multi_device.teardown()
 
     sys.excepthook = excepthook
 
@@ -757,6 +763,8 @@ def _install_rank_hooks():
             # The wrapper and PRRTE can both deliver this STOP. Keep a second delivery from
             # interrupting finally or the native destructors during interpreter shutdown.
             signal.signal(signum, signal.SIG_IGN)
+            if isinstance(sys.exc_info()[1], KeyboardInterrupt):
+                return
             raise SystemExit(128 + signum)
         if os.getpid() != _rank_pid:
             return

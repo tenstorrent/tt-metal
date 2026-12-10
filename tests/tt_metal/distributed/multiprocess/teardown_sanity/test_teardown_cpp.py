@@ -104,8 +104,13 @@ def test_sigterm_outside_any_wait():
 
 @pytest.mark.parametrize(
     "sig,command",
-    [(signal.SIGINT, context_cmd), (signal.SIGTERM, context_cmd), (signal.SIGTERM, mesh_cmd)],
-    ids=["ctrl_c", "sigterm", "sigterm_with_mesh"],
+    [
+        (signal.SIGINT, context_cmd),
+        (signal.SIGTERM, context_cmd),
+        (signal.SIGTERM, mesh_cmd),
+        (signal.SIGINT, mesh_cmd),
+    ],
+    ids=["ctrl_c", "sigterm", "sigterm_with_mesh", "ctrl_c_with_mesh"],
 )
 def test_stop_at_ttrun(sig, command):
     """Ctrl-C or SIGTERM at tt-run while both ranks sit in a slow barrier: every rank enters teardown and the launcher returns 130 / 143."""

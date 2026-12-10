@@ -317,8 +317,9 @@ protected:
 namespace rank_process {
 void install_termination_handler(bool python_handles_stop = false);
 void set_world_rank(Rank rank);  // Cache MPI_COMM_WORLD rank for diagnostics during shutdown.
-// During normal process exit, the caller already has the correct status and can finish its exit handlers.
-void teardown(const std::string& reason, bool already_exiting = false);
+enum class ExitMode { ExitImmediately, FinishExitHandlers };
+// FinishExitHandlers is for the process exit hook when the rank is already exiting with its interrupt status.
+void teardown(ExitMode mode = ExitMode::ExitImmediately);
 }  // namespace rank_process
 
 }  // namespace tt::tt_metal::distributed::multihost

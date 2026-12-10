@@ -1211,14 +1211,14 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
             ReadMeshDeviceProfilerResults(*pimpl_wrapper, ProfilerReadState::LAST_FD_READ);
         }
 
-        if (distributed_context_ && !multihost::job_stop::stop_signal_seen()) {
+        if (distributed_context_ && !multihost::job_stop::is_terminating()) {
             try {
                 distributed_context_->barrier();
             } catch (const std::exception&) {
-                if (!multihost::job_stop::stop_signal_seen()) {
+                if (!multihost::job_stop::is_terminating()) {
                     throw;
                 }
-                // STOP interrupted this close barrier. Continue the usual local teardown.
+                // This rank or its job is stopping. Continue the usual local teardown.
             }
         }
 
