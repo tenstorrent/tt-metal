@@ -36,8 +36,13 @@ constexpr bool INDEX_OP_ROW_MAJOR  = TOPK_XL_INDEX_OP == 0;
 constexpr bool INDEX_OP_SEPARATE   = TOPK_XL_INDEX_OP == 1;
 constexpr bool INDEX_OP_REMOVE_MSB = TOPK_XL_INDEX_OP == 2;
 
+constexpr bool SORT_MODE_DISPATCH   = TOPK_XL_SORT_MODE == 0;
+constexpr bool SORT_MODE_GENERIC    = TOPK_XL_SORT_MODE == 1;
 constexpr bool SORT_MODE_EARLY_EXIT = TOPK_XL_SORT_MODE == 2;
 constexpr bool SORT_MODE_COLUMNS    = TOPK_XL_SORT_MODE == 3;
+
+constexpr bool CHUNK_BASE_STATIC       = TOPK_XL_CHUNK_BASE_MODE == 0;
+constexpr bool CHUNK_BASE_UPPER_STATIC = TOPK_XL_CHUNK_BASE_MODE == 1;
 
 #ifdef TOPK_XL_MOVE_SEGMENT
 constexpr bool MOVE_SEGMENT = true;
@@ -67,7 +72,7 @@ static_assert(!SORT_MODE_EARLY_EXIT || (TERMINAL && TOPK_XL_K >= 1024), "the ear
 static_assert(!TERMINAL || TOPK_XL_NUM_CHUNKS == 1, "the terminal index ops are single-chunk");
 static_assert(NUM_SEGMENTS <= 2, "the harness merges at most two fused segments");
 static_assert(!MOVE_SEGMENT || (TERMINAL && INDEX_OP_SEPARATE && TOPK_XL_K == 2048), "the segment move is a K = 2048 Separate flow");
-static_assert(!PRESORTED || (!COLUMNS && !SORT_MODE_EARLY_EXIT && TOPK_XL_SORT_MODE == 0), "a presorted stimulus replaces the dispatch sort only");
+static_assert(!PRESORTED || SORT_MODE_DISPATCH, "a presorted stimulus replaces the dispatch sort only");
 
 constexpr std::uint32_t LOCAL_SORT_SRCB_VALIDS = PRESORTED ? 0 : 1;
 
@@ -248,12 +253,12 @@ inline void local_sort(const std::uint32_t slot, const bool ascending)
     {
         return;
     }
-    llk_math_eltwise_unary_sfpu_topk_xl_init<KK, true>();
+    llk_math_eltwise_unary_sfpu_topk_xl_init<KK, true /*fused*/>();
     if constexpr (SORT_MODE_EARLY_EXIT || SORT_MODE_COLUMNS)
     {
         llk_math_eltwise_unary_sfpu_topk_xl_local_sort_generic<KK, true /*early_exit_K64*/>(slot, ascending);
     }
-    else if constexpr (TOPK_XL_SORT_MODE == 1)
+    else if constexpr (SORT_MODE_GENERIC)
     {
         llk_math_eltwise_unary_sfpu_topk_xl_local_sort_generic<KK, false /*early_exit_K64*/>(slot, ascending);
     }
@@ -293,11 +298,11 @@ inline void merge_and_rebuild(const std::uint32_t base, const bool ascending)
 
 inline void chunk_base_init()
 {
-    if constexpr (TOPK_XL_CHUNK_BASE_MODE == 0)
+    if constexpr (CHUNK_BASE_STATIC)
     {
         llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init_static<CHUNK_BASE_HI16, CHUNK_BASE_LO16>();
     }
-    else if constexpr (TOPK_XL_CHUNK_BASE_MODE == 1)
+    else if constexpr (CHUNK_BASE_UPPER_STATIC)
     {
         llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init_upper<CHUNK_BASE_HI16>(CHUNK_BASE_LO16);
     }
@@ -311,16 +316,16 @@ template <std::uint32_t KK>
 inline void columns_row()
 {
     // Descending columns merge with ascending ones, so every merged column is bitonic.
-    copy_chunk(0);
-    stamp(0);
-    local_sort<KK>(0, false /*ascending*/);
+    copy_chunk(0 /*slot*/);
+    stamp(0 /*slot*/);
+    local_sort<KK>(0 /*slot*/, false /*ascending*/);
     for (std::uint32_t chunk = 1; chunk < TOPK_XL_NUM_CHUNKS; ++chunk)
     {
         copy_chunk(FUSED_SLOT1);
         stamp(FUSED_SLOT1);
         local_sort<KK>(FUSED_SLOT1, true /*ascending*/);
-        llk_math_eltwise_unary_sfpu_topk_xl_merge<K, true>(0);
-        llk_math_eltwise_unary_sfpu_topk_xl_rebuild_columns<KK>(0, TOPK_XL_ASCENDING && chunk + 1 == TOPK_XL_NUM_CHUNKS);
+        llk_math_eltwise_unary_sfpu_topk_xl_merge<K, true /*fused*/>(0 /*dst_index*/);
+        llk_math_eltwise_unary_sfpu_topk_xl_rebuild_columns<KK>(0 /*dst_index*/, TOPK_XL_ASCENDING && chunk + 1 == TOPK_XL_NUM_CHUNKS);
     }
 }
 
@@ -345,7 +350,7 @@ inline void fused_e2e_row()
             llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_rt<K>(slot, chunk % SEGMENT_CHUNKS);
             if (chunk == first)
             {
-                llk_math_eltwise_unary_sfpu_topk_xl_init<K, true>();
+                llk_math_eltwise_unary_sfpu_topk_xl_init<K, true /*fused*/>();
             }
             else
             {
@@ -357,7 +362,7 @@ inline void fused_e2e_row()
             }
             if (chunk != first)
             {
-                merge_and_rebuild<true>(base, last_ascending && chunk == last);
+                merge_and_rebuild<true /*FUSED*/>(base, last_ascending && chunk == last);
             }
         }
 
@@ -374,7 +379,7 @@ inline void fused_e2e_row()
 
         if (segment > 0)
         {
-            merge_and_rebuild<false>(0, TOPK_XL_ASCENDING);
+            merge_and_rebuild<false /*FUSED*/>(0 /*base*/, TOPK_XL_ASCENDING);
         }
     }
 }
@@ -382,18 +387,18 @@ inline void fused_e2e_row()
 template <std::uint32_t KK>
 inline void fused_reduce_row()
 {
-    copy_chunk(0);
-    stamp(0);
-    local_sort<KK>(0, false /*ascending*/);
+    copy_chunk(0 /*slot*/);
+    stamp(0 /*slot*/);
+    local_sort<KK>(0 /*slot*/, false /*ascending*/);
     for (std::uint32_t chunk = 1; chunk < TOPK_XL_NUM_CHUNKS; ++chunk)
     {
         copy_chunk(FUSED_SLOT1);
         stamp(FUSED_SLOT1);
         local_sort<KK>(FUSED_SLOT1, true /*ascending*/);
-        merge_and_rebuild<true>(0, TOPK_XL_ASCENDING && chunk + 1 == TOPK_XL_NUM_CHUNKS);
+        merge_and_rebuild<true /*FUSED*/>(0 /*base*/, TOPK_XL_ASCENDING && chunk + 1 == TOPK_XL_NUM_CHUNKS);
     }
     llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_init(TOPK_XL_GROUP_SHIFT);
-    llk_math_eltwise_unary_sfpu_topk_xl_separate_indices<K, TOPK_XL_GROUP_ID>(0);
+    llk_math_eltwise_unary_sfpu_topk_xl_separate_indices<K, TOPK_XL_GROUP_ID>(0 /*dst_index*/);
 }
 
 template <std::uint32_t KK>
@@ -411,30 +416,30 @@ template <std::uint32_t KK>
 inline void classic_row()
 {
     chunk_base_init();
-    classic_chunk<KK>(0, false /*ascending*/);
+    classic_chunk<KK>(0 /*slot*/, false /*ascending*/);
     for (std::uint32_t chunk = 1; chunk < TOPK_XL_NUM_CHUNKS; ++chunk)
     {
         classic_chunk<KK>(UNFUSED_SLOT1, true /*ascending*/);
-        merge_and_rebuild<false>(0, TOPK_XL_ASCENDING && chunk + 1 == TOPK_XL_NUM_CHUNKS);
+        merge_and_rebuild<false /*FUSED*/>(0 /*base*/, TOPK_XL_ASCENDING && chunk + 1 == TOPK_XL_NUM_CHUNKS);
     }
     if constexpr (TOPK_XL_NUM_CHUNKS == 1)
     {
-        llk_math_eltwise_unary_sfpu_topk_xl_init<K, false>();
-        llk_math_eltwise_unary_sfpu_topk_xl_rebuild<K, false>(0, TOPK_XL_ASCENDING);
+        llk_math_eltwise_unary_sfpu_topk_xl_init<K, false /*fused*/>();
+        llk_math_eltwise_unary_sfpu_topk_xl_rebuild<K, false /*fused*/>(0 /*dst_index*/, TOPK_XL_ASCENDING);
     }
     llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices_init();
-    llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices<K>(0);
+    llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices<K>(0 /*dst_index*/);
 }
 
 template <std::uint32_t KK>
 inline void terminal_row()
 {
-    copy_chunk(0);
-    stamp(0);
-    local_sort<KK>(0, TOPK_XL_ASCENDING);
+    copy_chunk(0 /*slot*/);
+    stamp(0 /*slot*/);
+    local_sort<KK>(0 /*slot*/, TOPK_XL_ASCENDING);
     if constexpr (MOVE_SEGMENT)
     {
-        llk_math_eltwise_unary_sfpu_topk_large_indices_move_segment_result<KK>(0);
+        llk_math_eltwise_unary_sfpu_topk_large_indices_move_segment_result<KK>(0 /*dst_index*/);
     }
     if constexpr (INDEX_OP_SEPARATE)
     {
@@ -444,7 +449,7 @@ inline void terminal_row()
     else
     {
         llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values_init();
-        llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values<K>(0);
+        llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values<K>(0 /*dst_index*/);
     }
 }
 

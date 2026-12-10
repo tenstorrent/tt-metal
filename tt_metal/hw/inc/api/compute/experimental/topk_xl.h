@@ -50,6 +50,10 @@ namespace ckernel {
  * This implements a full bitonic sorting network for K elements,
  * with values and indices fused as (bf16 value | u16 index) in FP32 format.
  *
+ * On Quasar the face transposes inside need the ALU format that topk_xl_init
+ * or a reinit entry programs, and any FPU init (copy_tile_init included)
+ * resets it: run one of them after the last FPU init before this call.
+ *
  * Return value: None
  *
  * | Argument   | Description                                                                | Type     | Valid Range |
@@ -135,6 +139,10 @@ ALWI void topk_xl_merge(std::uint32_t idst) {
  *
  * This is part of a bitonic merge-sort algorithm for finding top-k.
  *
+ * On Quasar the face transposes inside need the ALU format that topk_xl_init
+ * or a reinit entry programs, and any FPU init (copy_tile_init included)
+ * resets it: run one of them after the last FPU init before this call.
+ *
  * Return value: None
  *
  * | Argument   | Description                                                                | Type     | Valid Range |
@@ -192,6 +200,12 @@ ALWI void topk_xl_rebuild_columns(std::uint32_t idst, bool ascending) {
  * above, callers should call this exactly once at the top of a query — and
  * once again at the fused → unfused mode switch in the extended 256K path.
  * The hot loop must not re-call this per stage.
+ *
+ * On Quasar this also programs the ALU format the local sort and rebuild
+ * transposes need. Any FPU init resets that format, copy_tile_init included,
+ * so after one call topk_xl_reinit_mop_after_copy (fused),
+ * topk_xl_reinit_unfused_rebuild_after_copy (unfused) or this init before the
+ * next topk_xl_local_sort or topk_xl_rebuild.
  */
 template <std::uint32_t K, bool fused = true>
 ALWI void topk_xl_init() {
@@ -402,6 +416,10 @@ ALWI void topk_xl_pack_supplied_indices(
  * per merge stage on the recv path. For fused = false it also reprograms the
  * unfused SFPLOADMACRO Sequence and Misc registers (a fused phase rewrites
  * them) and clobbers LREG0.
+ *
+ * On Quasar it reprograms the ALU format of the local sort and rebuild
+ * transposes instead. Call it after any FPU init, not only
+ * topk_xl_copy_tile_init, which Quasar does not have.
  */
 template <bool fused = true>
 ALWI void topk_xl_reinit_mop_after_copy() {
@@ -453,6 +471,9 @@ ALWI void topk_xl_add_lsb_indices_rt(std::uint32_t idst, std::uint32_t chunk_id)
  * ADDR_MOD_7 to zero advance after MATH hands the section to PACK, then run this
  * init before removing values. The default path relies on pack hw_configure having set ADDR_MOD_7 to zero
  * advance.
+ *
+ * On Quasar, which has no pack-thread SFPU, this runs on MATH (TRISC1) and is the
+ * common SFPU init; the remove itself programs ADDR_MOD_6.
  */
 ALWI void topk_xl_remove_msb_values_init() {
 #ifdef ARCH_QUASAR
@@ -476,6 +497,12 @@ ALWI void topk_xl_remove_msb_values_init() {
  * LREG0 and replay slots [0, 3), preserve ADDR_MOD_7 at zero advance, and drain
  * the SFPU stores before packing the result. These caller-owned requirements
  * are not established by the compatibility wrapper itself.
+ *
+ * On Quasar this runs on MATH (TRISC1), with no DST_SYNC_MODE requirement. The
+ * fused word there holds a two's-complement sort key, which this decodes back to
+ * the u16 index. It overwrites the value half while MATH still owns the section,
+ * so call it before handing the section to PACK: the Blackhole order (pack the
+ * value half, then remove, then pack the indices) is not available.
  *
  * | Argument   | Description                                                                | Type     | Valid Range |
  * Required |

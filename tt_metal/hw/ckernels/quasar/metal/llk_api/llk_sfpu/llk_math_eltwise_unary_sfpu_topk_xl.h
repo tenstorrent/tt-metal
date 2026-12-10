@@ -22,10 +22,10 @@ constexpr std::uint32_t topk_xl_tiles_per_sequence = K == 2048 ? 2 : 1;
 // The phase touches Dest tiles [dst_index, dst_index + SPAN).
 template <std::uint32_t SPAN>
 inline void topk_xl_assert_span(const std::uint32_t dst_index) {
-    LLK_ASSERT(
-        (dst_index + SPAN - 1 <
-         trisc::get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, trisc::DstTileShape::Tile32x32>()),
-        "topk_xl: the sequence runs past the last Dest tile");
+    constexpr std::uint32_t dest_tiles =
+        trisc::get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, trisc::DstTileShape::Tile32x32>();
+    static_assert(SPAN <= dest_tiles, "topk_xl: the phase spans more Dest tiles than this sync mode holds");
+    LLK_ASSERT(dst_index <= dest_tiles - SPAN, "topk_xl: the sequence runs past the last Dest tile");
 }
 
 // The local sort and rebuild transpose 32-bit Dest faces with MOVD2B/MOVB2D, which need the explicit MOV-ops ALU
@@ -35,11 +35,17 @@ inline void topk_xl_configure_alu_for_transposes() {
     _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, DST_ACCUM_MODE>(DataFormat::Float32, DataFormat::Float32);
 }
 
+// Templated so the check below fires where a phase is instantiated, not in every build that includes this header.
+template <typename>
+inline constexpr bool topk_xl_dest_is_32bit = DST_ACCUM_MODE;
+
 // Every phase runs once on the whole sequence, so it opens the SFPU at dst_index and calls the phase directly: through
 // _llk_math_eltwise_unary_sfpu_params_ it would be called from each face mode's site, which keeps it out of line.
 template <typename Phase>
 inline __attribute__((always_inline)) void topk_xl_run(
     const std::uint32_t dst_index, const Phase& phase, const VectorMode vector_mode = VectorMode::None) {
+    static_assert(
+        topk_xl_dest_is_32bit<Phase>, "topk_xl: the fused [bf16 | u16] words and INT32 moves need 32-bit Dest");
     LLK_ASSERT(vector_mode == VectorMode::None, "topk_xl: every phase runs once on the whole sequence");
     _llk_math_eltwise_sfpu_start_(dst_index);
     phase();
@@ -51,8 +57,9 @@ inline __attribute__((always_inline)) void topk_xl_run(
  *
  * @tparam K: Elements per sequence, values = <512/1024/2048>
  * @tparam fused: Fused or unfused layout
- * @note Programs @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT for the face transposes of the local sort and rebuild.
- *       Call it (or a reinit entry) after any FPU op that reprograms the ALU format, such as a datacopy.
+ * @note Programs @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT for the face transposes of the local sort and rebuild. Any
+ *       FPU init (a datacopy's included) resets it: after one, call this or a reinit entry before the local sort or
+ *       rebuild.
  * @note Each sort phase programs its own ADDR_MOD_6 and SFPU control register, so the layout of a later phase does
  *       not depend on which init ran last.
  */
@@ -71,6 +78,8 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_init() {
  * @param ascending: Direction of the final run
  * @param vector_mode: VectorMode::None; the kernel walks the whole sequence itself
  * @note The unpack thread posts one dummy SrcB valid per call, which this call consumes.
+ * @note Its face transposes need @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT: call
+ *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init or a reinit entry after the last FPU init before this.
  */
 template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_local_sort(
@@ -84,7 +93,8 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_local_sort(
  *
  * @tparam K: Elements per sequence, values = <512/1024/2048>; K >= 1024 with early_exit_K64
  * @tparam early_exit_K64: Stop once each column is sorted
- * @note Only the full sort consumes a dummy SrcB valid.
+ * @note Only the full sort consumes a dummy SrcB valid, and only it transposes faces, so only it needs the ALU format
+ *       note of @ref llk_math_eltwise_unary_sfpu_topk_xl_local_sort.
  */
 template <std::uint32_t K, bool early_exit_K64>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_local_sort_generic(
@@ -111,6 +121,8 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_merge(
  * @brief Restore a sorted run in direction `ascending` after a merge.
  *
  * @note The unpack thread posts one dummy SrcB valid per call, which this call consumes.
+ * @note Its face transposes need @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT: call
+ *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init or a reinit entry after the last FPU init before this.
  */
 template <std::uint32_t K, bool fused>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_rebuild(
@@ -131,6 +143,10 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_rebuild_columns(
     topk_xl_run(dst_index, [ascending] { sfpu::_topk_xl_rebuild_columns_<K>(ascending); }, vector_mode);
 }
 
+/**
+ * @brief Common SFPU init before @ref llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices: SFPU config register,
+ *        ADDR_MOD_7 and the Dest counters. The stamp programs its own ADDR_MOD_6.
+ */
 inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_init() { SFPU_UNARY_INIT(unused); }
 
 /**
@@ -146,12 +162,18 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices(std::uint32_t ds
     topk_xl_run(dst_index, [] { sfpu::_topk_xl_add_lsb_indices_<K, core_id, row_major>(); });
 }
 
-// A copy reprograms only the ALU format the transposes depend on: no MOP or ADDR_MOD state of these phases.
+/**
+ * @brief Reprogram the merge stages' state after a copy, instead of a full init.
+ *
+ * @note A copy reprograms only the ALU format the transposes depend on, no MOP or ADDR_MOD state of these phases;
+ *       this programs it back. Any FPU init resets it, not only a copy.
+ */
 template <bool fused>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy() {
     topk_xl_configure_alu_for_transposes();
 }
 
+/** @brief Unfused counterpart of @ref llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy. */
 inline void llk_math_eltwise_unary_sfpu_topk_xl_reinit_unfused_rebuild_after_copy() {
     topk_xl_configure_alu_for_transposes();
 }
@@ -167,31 +189,63 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_rt(std::uint32_t
     topk_xl_run(dst_index, [chunk_id] { sfpu::_topk_xl_add_lsb_indices_rt_<K>(chunk_id); });
 }
 
+/**
+ * @brief Common SFPU init before @ref llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values: SFPU config register,
+ *        ADDR_MOD_7 and the Dest counters. The phase programs its own ADDR_MOD_6.
+ */
 inline void llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values_init() { SFPU_UNARY_INIT(unused); }
 
-/** @brief Replace every fused word with its decoded `[0 | u16 index]`. */
+/**
+ * @brief Replace every fused word with its decoded `[0 | u16 index]`.
+ *
+ * @note Runs on the math thread, which overwrites the value half in place: call it before handing the section to
+ *       pack, and pack the values from an earlier section if they are needed.
+ */
 template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values(std::uint32_t dst_index) {
     topk_xl_assert_span<topk_xl_tiles_per_sequence<K>>(dst_index);
     topk_xl_run(dst_index, [] { sfpu::_topk_xl_remove_msb_values_<K>(); });
 }
 
-/** @param group_id_bit_shift: Position of group_id in the extended index, values = <0..16> */
+/**
+ * @brief Hold group_id_bit_shift in LREG12 for @ref llk_math_eltwise_unary_sfpu_topk_xl_separate_indices.
+ *
+ * @param group_id_bit_shift: Position of group_id in the extended index, values = <0..31>
+ */
 inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_init(std::uint32_t group_id_bit_shift) {
     llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(sfpu::_topk_xl_separate_indices_init_, group_id_bit_shift);
 }
 
-/** @param chunk_base: Index of the chunk's first element, ORed into each decoded index */
+/**
+ * @brief Hold chunk_base in LREG12 and the row-major decode masks in LREG13 / LREG14 for
+ *        @ref llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major.
+ *
+ * @param chunk_base: Index of the chunk's first element, ORed into each decoded index
+ */
 inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init(std::uint32_t chunk_base) {
     llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(sfpu::_topk_xl_separate_indices_row_major_init_, chunk_base);
 }
 
+/**
+ * @brief @ref llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init with the upper half of chunk_base
+ *        fixed at compile time.
+ *
+ * @tparam chunk_base_upper16: Bits [31:16] of chunk_base
+ * @param chunk_base_low16: Bits [15:0] of chunk_base
+ */
 template <std::uint32_t chunk_base_upper16>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init_upper(std::uint32_t chunk_base_low16) {
     llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init(
         (chunk_base_upper16 << 16) | (chunk_base_low16 & 0xFFFF));
 }
 
+/**
+ * @brief @ref llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init with chunk_base fixed at compile
+ *        time.
+ *
+ * @tparam chunk_base_upper16: Bits [31:16] of chunk_base
+ * @tparam chunk_base_lower16: Bits [15:0] of chunk_base
+ */
 template <std::uint32_t chunk_base_upper16, std::uint32_t chunk_base_lower16>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init_static() {
     llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init(
@@ -215,6 +269,10 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major(std::
     topk_xl_run(dst_index, [] { sfpu::_topk_xl_separate_indices_row_major_<K>(); });
 }
 
+/**
+ * @brief Hold the chunk id field mask in LREG12 and the row-major decode masks in LREG13 / LREG14 for the
+ *        separate_indices_row_major_global splits.
+ */
 inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_global_init() {
     llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(sfpu::_topk_xl_separate_indices_row_major_global_init_);
 }
@@ -246,6 +304,10 @@ inline void llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_st
     topk_xl_configure_alu_for_transposes();
 }
 
+/**
+ * @brief Common SFPU init before @ref llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices: SFPU
+ *        config register, ADDR_MOD_7 and the Dest counters. The phase programs its own ADDR_MOD_6.
+ */
 inline void llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices_init() { SFPU_UNARY_INIT(unused); }
 
 /** @brief Set the index of every exact -inf value of an unfused survivor to 0xFFFFFFFF. */
