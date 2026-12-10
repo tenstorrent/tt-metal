@@ -55,6 +55,9 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 // - 16 changed-fields header (implies 4's per-request conversion): each staging slot keeps a local copy of the
 //   command fields it holds and writes only those that differ; the NoC address is written every packet, as a real
 //   migration's changes (the benchmark posts the same request again, which would otherwise skip it).
+// - 32 local layout fields: the staging slots' addresses and each channel's max payload read once into local memory
+//   (they do not change while the service runs) instead of from the volatile layout in L1 on every packet; the pass
+//   top invalidates the L1 cache, so each such read is an L1 access.
 // - 8 non-blocking send (implies 1): a router write is issued only when the write command buffer is free; while the
 //   previous 8 KB streams out the loop goes on with retires, headers and reads instead of waiting for the buffer.
 #ifndef TEST_SERVICE_OPT
@@ -86,6 +89,7 @@ constexpr bool NONBLOCKING_SEND = (TEST_SERVICE_OPT & 8) != 0;
 constexpr bool DEFER_WRITE_CHECK = (TEST_SERVICE_OPT & 1) != 0 || NONBLOCKING_SEND;
 constexpr bool DEFER_READ_CHECK = (TEST_SERVICE_OPT & 2) != 0;
 constexpr bool CHANGED_FIELDS_HEADER = (TEST_SERVICE_OPT & 16) != 0;
+constexpr bool LOCAL_LAYOUT_FIELDS = (TEST_SERVICE_OPT & 32) != 0;
 constexpr bool LEAN_HEADER = (TEST_SERVICE_OPT & 4) != 0 || CHANGED_FIELDS_HEADER;
 
 constexpr uint32_t HEADER_BYTES = sizeof(PACKET_HEADER_TYPE);
@@ -125,6 +129,7 @@ struct ChannelState {
     uint32_t bytes_packetized;
     uint32_t replay_headers_written;
     uint32_t wait_start;
+    uint32_t max_payload;  // local copy of the channel entry's (local layout fields)
     bool packetizing;
     bool waiting;
     abi::Request req;
@@ -214,7 +219,12 @@ FORCE_INLINE uint32_t prof_now() {
 }
 
 FORCE_INLINE uint32_t trid_of(uint32_t index) { return index + 1; }
+// Local layout fields: each staging slot's address, read once at start.
+uint32_t staging_addr_local[abi::WINDOW];
 FORCE_INLINE uint32_t staging_of(uint32_t index) {
+    if constexpr (LOCAL_LAYOUT_FIELDS) {
+        return staging_addr_local[index];
+    }
     return header->staging_addr + index * header->staging_stride + HEADER_PAD;
 }
 
@@ -567,7 +577,13 @@ void start_packets_of(uint32_t c) {
         const uint32_t t_form = prof_now();
         pass_slot += t_form - t_slot;
         const uint32_t remaining = s.req.size - s.bytes_packetized;
-        const uint32_t payload = remaining < ch.max_payload ? remaining : ch.max_payload;
+        uint32_t max_payload;
+        if constexpr (LOCAL_LAYOUT_FIELDS) {
+            max_payload = s.max_payload;
+        } else {
+            max_payload = ch.max_payload;
+        }
+        const uint32_t payload = remaining < max_payload ? remaining : max_payload;
         const bool last = payload == remaining;
         const uint32_t index = tt::tt_fabric::wrap_increment_n<abi::WINDOW>(head, in_flight);
 
@@ -661,6 +677,7 @@ void open_channel(uint32_t c) {
     ChannelState& s = *new (&state(c)) ChannelState{};
     s.loaded = ch.consumed;
     s.consumed = ch.consumed;
+    s.max_payload = ch.max_payload;
     s.produced_seen = ch.consumed;
     s.conn.init<SERVICE_CORE_TYPE>(
         /*connected_to_persistent_fabric=*/true,
@@ -716,6 +733,7 @@ void kernel_main() {
         initialized[c] = false;
     }
     for (uint32_t i = 0; i < abi::WINDOW; i++) {
+        staging_addr_local[i] = header->staging_addr + i * header->staging_stride + HEADER_PAD;
         slot_route_valid[i] = false;
         header_copy[i].valid = false;
         header_copy[i].fused_valid = false;
