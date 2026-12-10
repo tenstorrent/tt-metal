@@ -43,6 +43,7 @@ void bind_concat(nb::module_& mod) {
             output_tensor (ttnn.Tensor, optional): Must be `None`. Defaults to `None`.
             groups (int, optional): When `groups` is set to a value greater than 1, the inputs are split into N `groups` partitions, and elements are interleaved from each group into the output tensor. Each group is processed independently, and elements from each group are concatenated in an alternating pattern based on the number of groups. This is useful for recombining grouped convolution outputs during residual concatenation. Defaults to `1`. Currently, groups > `1` is only supported for a width concat of two height-sharded tensors in L1.
             sub_core_grids (ttnn.CoreRangeSet, optional): Sub-core grid to use when the inputs and the output are interleaved (L1 or DRAM). If provided, the concatenation will run on the specified sub-core grid instead of the full compute grid. Defaults to `None`.
+            runtime_rows (bool, optional): one program serves every row count, so a change in the inputs' second-to-last dim is a program cache hit. Only for a last-dim concat of tiled, interleaved inputs whose widths are tile multiples into an interleaved output, with `groups` = 1 and no `sub_core_grids`. Defaults to `False`.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -79,7 +80,8 @@ void bind_concat(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("output_tensor").noconvert() = nb::none(),
         nb::arg("groups") = 1,
-        nb::arg("sub_core_grids") = nb::none());
+        nb::arg("sub_core_grids") = nb::none(),
+        nb::arg("runtime_rows") = false);
 
     // Bound with a plain def rather than ttnn::bind_function: the latter tags the callable for
     // auto_register_ttnn_cpp_operations, which would republish these as ttnn.* operations. They are

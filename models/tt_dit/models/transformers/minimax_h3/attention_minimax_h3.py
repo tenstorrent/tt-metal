@@ -183,7 +183,12 @@ class MiniMaxH3Attention(Module):
                 raise ValueError("the LoRA side branch needs the sequence-parallel DiT attention without FSDP or VSA")
             self._qkv_side_cols = col_suffix_cols(hidden_size // tp_factor, 3 * lora_rank, tp_factor)
             self._out_side_cols = col_suffix_cols(self.inner_dim // tp_factor, lora_rank, tp_factor)
-            down_kwargs = dict(mesh_device=mesh_device, mesh_axis=self.tp_mesh_axis, ccl_manager=ccl_manager)
+            down_kwargs = dict(
+                mesh_device=mesh_device,
+                mesh_axis=self.tp_mesh_axis,
+                ccl_manager=ccl_manager,
+                row_capacity=self.ag_row_capacity,
+            )
             self.to_qkv_down = LowRankDown(hidden_size, tp_factor * self._qkv_side_cols, reduce=True, **down_kwargs)
             self.to_out_down = LowRankDown(self.inner_dim, tp_factor * self._out_side_cols, reduce=True, **down_kwargs)
 
@@ -390,7 +395,7 @@ class MiniMaxH3Attention(Module):
         # length, as ff2 does.
         persistent = self.use_persistent_ccl_buffers and not self.dynamic_length
         u = down(x, dtype=x.dtype, use_persistent_buffer=persistent)
-        return ttnn.concat([x, u], dim=-1)
+        return ttnn.concat([x, u], dim=-1, runtime_rows=self.dynamic_length)
 
     # ------------------------------------------------------------------ helpers
 

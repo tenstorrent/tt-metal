@@ -26,7 +26,7 @@ import ttnn
 
 from ....layers.linear import _linear
 from ....layers.module import Module, Parameter
-from ....utils.matmul import _resolve_fused_mmrs_config
+from ....utils.matmul import _resolve_fused_mmrs_config, get_matmul_config, get_matmul_core_grid
 
 _TILE = 32
 
@@ -111,7 +111,10 @@ def mmrs_side_config(config, m: int, k: int, n: int, core_grid: ttnn.CoreCoord, 
 class LowRankDown(Module):
     """`x @ A^T` for a K-fractured `x`: A^T is [in, width] sharded on K over TP, so each device computes its partial
     of `A x`; `reduce` reduce-scatters the partials on the rank axis (column-parallel sites), otherwise they stay
-    per-device partials (row-parallel sites). Rows of A beyond the file's rank are zero."""
+    per-device partials (row-parallel sites). Rows of A beyond the file's rank are zero.
+
+    `row_capacity` (dynamic-length path): the matmul blocking is pinned at that many rows and the reduce-scatter runs
+    on the line topology, whose program takes the row count at run time, so every length shares one program each."""
 
     def __init__(
         self,
@@ -122,6 +125,7 @@ class LowRankDown(Module):
         mesh_device: ttnn.MeshDevice,
         mesh_axis: int,
         ccl_manager,
+        row_capacity: int | None = None,
     ) -> None:
         super().__init__()
         self.width = width
@@ -137,6 +141,12 @@ class LowRankDown(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
+        self.matmul_config = None
+        self.reduce_topology = None
+        if row_capacity is not None:
+            k = in_features // tuple(mesh_device.shape)[mesh_axis]
+            self.matmul_config = get_matmul_config(row_capacity, k, width, get_matmul_core_grid(mesh_device))
+            self.reduce_topology = ttnn.Topology.Linear
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         a = state.pop("weight", None)
@@ -152,10 +162,15 @@ class LowRankDown(Module):
             mesh_device=self.mesh_device,
             compute_kernel_config=self.compute_config,
             dtype=ttnn.bfloat16 if self.reduce else dtype,
+            matmul_config=self.matmul_config,
         )
         if self.reduce:
             p = self.ccl_manager.reduce_scatter(
-                p, dim=-1, mesh_axis=self.mesh_axis, use_persistent_buffer=use_persistent_buffer
+                p,
+                dim=-1,
+                mesh_axis=self.mesh_axis,
+                use_persistent_buffer=use_persistent_buffer,
+                topology=self.reduce_topology,
             )
             if dtype is not None and dtype != p.dtype:
                 p = ttnn.typecast(p, dtype)

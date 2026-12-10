@@ -231,7 +231,12 @@ class MiniMaxH3TransformerBlock(Module):
                 compute_kernel_config=self.mm_compute_kernel_config,
                 **linear_kwargs,
             )
-            down_kwargs = dict(mesh_device=mesh_device, mesh_axis=self.tp_mesh_axis, ccl_manager=ccl_manager)
+            down_kwargs = dict(
+                mesh_device=mesh_device,
+                mesh_axis=self.tp_mesh_axis,
+                ccl_manager=ccl_manager,
+                row_capacity=self.ag_row_capacity,
+            )
             self.ff1_down = LowRankDown(hidden_size, self.tp_factor * self._ff1_side_cols, reduce=True, **down_kwargs)
             self.ff2_down = LowRankDown(ffn_dim, lora_rank, reduce=False, **down_kwargs)
         self.adaln_proj = ColParallelLinear(
@@ -517,7 +522,7 @@ class MiniMaxH3TransformerBlock(Module):
         side = {}
         if self.lora_rank is not None:
             u = self.ff1_down(normed, dtype=normed.dtype, use_persistent_buffer=self.ff2_use_persistent_buffer)
-            normed = ttnn.concat([normed, u], dim=-1)
+            normed = ttnn.concat([normed, u], dim=-1, runtime_rows=self.dynamic_length)
             side["ff2_suffix"] = lambda h: self.ff2_down(h, dtype=h.dtype)
         if not self.use_fused_agmm and self.tp_factor > 1:
             normed = self.ccl_manager.all_gather(

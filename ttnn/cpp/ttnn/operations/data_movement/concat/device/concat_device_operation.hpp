@@ -34,7 +34,8 @@ struct ConcatDeviceOperation {
         ConcatS2SMultiProgramFactory,
         ConcatS2IProgramFactory,
         ConcatBlockShardedProgramFactory,
-        ConcatTiledUnalignedProgramFactory>;
+        ConcatTiledUnalignedProgramFactory,
+        ConcatRuntimeRowsProgramFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 
@@ -61,7 +62,8 @@ ttnn::prim::ConcatDeviceOperation::tensor_return_value_t concat(
     std::int64_t dim,
     unsigned int groups,
     const tt::tt_metal::MemoryConfig& output_mem_config,
-    const std::optional<ttnn::CoreRangeSet>& sub_core_grids = std::nullopt);
+    const std::optional<ttnn::CoreRangeSet>& sub_core_grids = std::nullopt,
+    bool runtime_rows = false);
 }  // namespace ttnn::prim
 
 namespace ttnn::operations::data_movement {
