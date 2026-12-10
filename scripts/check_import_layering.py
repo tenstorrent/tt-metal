@@ -97,7 +97,7 @@ class _Scope:
         self.kind = kind
         self.parent = parent
         self.kinds = {}
-        # Every kind this name has held. A later rebind must not erase an earlier loader.
+        # Assignments of this name, in order. A later rebind must not erase an earlier loader.
         self.seen = {}
         # During deferred analysis, the bindings a call may still observe. None uses kinds.
         self.possible = None
@@ -180,22 +180,6 @@ def _possible_kind(at_def, added):
     if not kinds:
         return None
     return _merge_kinds(kinds)
-
-
-def _breaks_this_loop(statements):
-    # A break in a nested loop or function does not skip this loop's else.
-    pending = list(statements)
-    while pending:
-        node = pending.pop()
-        if isinstance(node, ast.Break):
-            return True
-        if isinstance(
-            node,
-            (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.For, ast.AsyncFor, ast.While),
-        ):
-            continue
-        pending.extend(ast.iter_child_nodes(node))
-    return False
 
 
 def _merge_kinds(kinds):
@@ -343,17 +327,27 @@ class _ImportCollector(ast.NodeVisitor):
         self.package = package
         self.scope = _Scope("module", None)
         self.found = []
+        self._known_hits = set()
         self.cell = None
         # Writes from a deferred body that target an enclosing scope stay in these frames.
         self._frames = []
         self._writes = None
         self._anchor = None
+        # Break snapshots for the loop being visited. None means this statement is outside a loop.
+        self._break_states = None
+        self._record_seen = True
+        # While set, finally is checked again with uncaught bindings and does not record a second history.
+        self._widen_deferred = False
 
     def _add(self, lineno, package, statement):
         if self.cell is None:
-            self.found.append((lineno, package, statement))
+            item = (lineno, package, statement)
         else:
-            self.found.append(((self.cell, lineno), package, statement))
+            item = ((self.cell, lineno), package, statement)
+        if self._widen_deferred and item in self._known_hits:
+            return
+        self._known_hits.add(item)
+        self.found.append(item)
 
     def _binding_scope(self, name):
         scope = self.scope
@@ -382,7 +376,8 @@ class _ImportCollector(ast.NodeVisitor):
             self._writes.setdefault(target, {})[name] = stored
             return
         target.kinds[name] = stored
-        target.seen.setdefault(name, set()).add(stored)
+        if self._record_seen:
+            target.seen.setdefault(name, []).append(stored)
 
     def _snapshot_state(self):
         scopes = []
@@ -462,7 +457,21 @@ class _ImportCollector(ast.NodeVisitor):
             owner = owner.parent
         if owner is None:
             owner = defined_in
+        if self._widen_deferred and self._union_deferred_bindings(owner, node):
+            return
         owner.deferred.append((defined_in, node, self.cell, self._overlay_snapshot(), self._binding_snapshot()))
+
+    def _union_deferred_bindings(self, owner, node):
+        # The continuing pass already queued this body. Fold in bindings from an uncaught raise.
+        for _defined_in, deferred, _cell, _snapshot, binding_snapshot in owner.deferred:
+            if deferred is not node:
+                continue
+            kinds_at_def, _seen_at_def = binding_snapshot
+            for scope, kinds in kinds_at_def:
+                for name, kind in self._visible_kind_map(scope).items():
+                    kinds[name] = _merge_kinds([kinds.get(name, _ABSENT), kind])
+            return True
+        return False
 
     def _visible_kind_map(self, scope):
         if scope.possible is None:
@@ -472,13 +481,13 @@ class _ImportCollector(ast.NodeVisitor):
         return visible
 
     def _binding_snapshot(self):
-        # Copy the kinds a deferred body can already see. Later binds are added from seen.
+        # Kinds already visible, plus how many assignments each name has had.
         kinds = []
         seen = []
         scope = self.scope
         while scope is not None:
             kinds.append((scope, self._visible_kind_map(scope)))
-            seen.append((scope, {name: frozenset(values) for name, values in scope.seen.items()}))
+            seen.append((scope, {name: len(events) for name, events in scope.seen.items()}))
             scope = scope.parent
         return kinds, seen
 
@@ -494,7 +503,9 @@ class _ImportCollector(ast.NodeVisitor):
             names = set(visible_now) | set(scope.seen) | set(kinds_map.get(scope, {}))
             for name in names:
                 at_def = kinds_map.get(scope, {}).get(name, _ABSENT)
-                added = scope.seen.get(name, set()) - seen_map.get(scope, {}).get(name, frozenset())
+                # Assignments after the definition count even when this kind was seen before.
+                cursor = seen_map.get(scope, {}).get(name, 0)
+                added = scope.seen.get(name, [])[cursor:]
                 kind = _possible_kind(at_def, added)
                 if kind is not None:
                     possible[name] = kind
@@ -644,6 +655,20 @@ class _ImportCollector(ast.NodeVisitor):
         for name in _target_names(node.target):
             self._bind(name, "")
 
+    def _collect_breaks(self, statements):
+        saved = self._break_states
+        self._break_states = []
+        try:
+            for statement in statements:
+                self.visit(statement)
+            return list(self._break_states)
+        finally:
+            self._break_states = saved
+
+    def visit_Break(self, node):
+        if self._break_states is not None:
+            self._break_states.append(self._snapshot_state())
+
     def visit_For(self, node):
         self.visit(node.iter)
         scope = self.scope
@@ -651,24 +676,29 @@ class _ImportCollector(ast.NodeVisitor):
         for name in _target_names(node.target):
             self._bind(name, "")
         self.visit(node.target)
-        for statement in node.body:
-            self.visit(statement)
+        breaks = self._collect_breaks(node.body)
         ran = self._snapshot_state()
         # Zero iterations leave the target unchanged, so a later call can still use the loader.
         self._merge_branches(scope, incoming, ran, incoming)
-        if not node.orelse:
-            return
-        if not _breaks_this_loop(node.body):
+        if node.orelse and not breaks:
             for statement in node.orelse:
                 self.visit(statement)
             return
-        before_else = self._snapshot_state()
-        for statement in node.orelse:
-            self.visit(statement)
-        after_else = self._snapshot_state()
-        self._merge_branches(scope, before_else, after_else, ran)
+        if node.orelse:
+            for statement in node.orelse:
+                self.visit(statement)
+        if breaks:
+            # A break keeps the bindings from that point and skips the else clause.
+            self._collapse(scope, [self._snapshot_state(), *breaks])
 
     visit_AsyncFor = visit_For
+
+    def visit_While(self, node):
+        self.visit(node.test)
+        # A break in the body exits this loop. A break in else exits the enclosing loop.
+        self._collect_breaks(node.body)
+        for statement in node.orelse:
+            self.visit(statement)
 
     def visit_With(self, node):
         for item in node.items:
@@ -694,7 +724,9 @@ class _ImportCollector(ast.NodeVisitor):
         for statement in node.body:
             checkpoints.append(self._snapshot_state())
             self.visit(statement)
+        else_checkpoints = []
         for statement in node.orelse:
+            else_checkpoints.append(self._snapshot_state())
             self.visit(statement)
         success = self._snapshot_state()
         handler_states = []
@@ -707,8 +739,33 @@ class _ImportCollector(ast.NodeVisitor):
                 self.visit(handler)
                 handler_states.append(self._snapshot_state())
         self._collapse(scope, [success, *handler_states])
+        if not node.finalbody:
+            return
+        # An uncaught raise still runs finally, then propagates past the try.
+        exceptional = [*checkpoints, *else_checkpoints]
+        if not exceptional:
+            for statement in node.finalbody:
+                self.visit(statement)
+            return
+        continuing = self._snapshot_state()
         for statement in node.finalbody:
             self.visit(statement)
+        after_continuing = self._snapshot_state()
+        saved_record = self._record_seen
+        saved_widen = self._widen_deferred
+        self._record_seen = False
+        self._widen_deferred = True
+        try:
+            self._restore_state(continuing)
+            self._collapse(scope, exceptional)
+            exceptional_state = self._snapshot_state()
+            self._merge_branches(scope, continuing, continuing, exceptional_state)
+            for statement in node.finalbody:
+                self.visit(statement)
+        finally:
+            self._record_seen = saved_record
+            self._widen_deferred = saved_widen
+            self._restore_state(after_continuing)
 
     visit_TryStar = visit_Try
 
