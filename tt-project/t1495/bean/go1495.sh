@@ -190,7 +190,12 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be); RO
     case ",$(val rootdisks)," in *",$c,"*) echo "/mnt/raid/smarton is on disk $c, which also holds the root file system"; return ;; esac
   done
   if shared $b; then
-    [ "$(val rootfree)" -ge 300 ] 2> /dev/null || { echo "$(val rootfree) GB free on the box's root disk, 300 needed (the folder takes up to 100)"; return; }
+    # 300 GB before a first staging (the folder takes up to 100). Once this arm's folder is staged there its about
+    # 95 GB are in what is used, and a restart adds only the forwards left, the frames and the clip (a few GB): 60 GB
+    # (run 6580: after Quad's power cycle the root disk read 282 GB free, FastH3's lane models had grown, and the
+    # 300 GB rule kept arm W off its own box for 40 minutes)
+    rneed=300; ! has "staged.$b" || rneed=60
+    [ "$(val rootfree)" -ge $rneed ] 2> /dev/null || { echo "$(val rootfree) GB free on the box's root disk, $rneed needed (the folder takes up to 100; 60 once it is staged)"; return; }
     [ "$(val load | cut -d. -f1)" -le 32 ] 2> /dev/null || { echo "load $(val load) on the box, over half its cores"; return; }
   else
     [ "$(val free)" -ge 150 ] 2> /dev/null || { echo "$(val free) GB free under /mnt/raid/smarton, 150 needed"; return; }
